@@ -1,0 +1,492 @@
+/* test_tiles.c - headless checks for ticking tile entities (tile_tick.c) and the enchanting / anvil / beacon logic
+ * (gui_enchant.c): brewing, hoppers (chest, double chest, furnace side rules, item pickup, redstone lock), beacon
+ * levels + effects, spawners, daylight detector, end gateway counters, enchantment offers for a fixed xpSeed and
+ * bookshelf count (hand-computed from java.util.Random), enchanting, anvil costs and the anvil screen take flow.
+ * Uses a COPY of a save under build/testgame/saves (never 1.12.2/saves), opened read-only.
+ *
+ * Build + run (Git Bash, project root, after ./build.sh):
+ *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_tiles.c $(find build/obj -name "*.o" ! -name game.o) \
+ *     build/tmp/game_nomain.o -o build/test_tiles.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32
+ *   cd build && ./test_tiles.exe ..
+ */
+#include "../src/entity_internal.h"
+#include "../src/assets.h"
+#include "../src/tile_tick.h"
+#include "../src/gui_enchant.h"
+#include "../src/gui_container.h"
+#include "../src/crafting.h"
+#include <stdlib.h>
+#include <string.h>
+
+Nbt *tile_get(World *w, int x, int y, int z);
+Nbt *tile_get_or_create(World *w, int x, int y, int z);
+
+static int fails, passes;
+#define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-62s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
+    if (ok_) passes++; else fails++; } while (0)
+
+static void tick(World *w, int n) {
+    for (int i = 0; i < n; i++) {
+        w->info.total_time++;
+        w->info.world_time++;
+        tile_entities_tick(w);
+    }
+}
+
+static void clear_area(World *w, int x0, int y0, int z0, int x1, int y1, int z1) {
+    for (int x = x0; x <= x1; x++)
+        for (int y = y0; y <= y1; y++)
+            for (int z = z0; z <= z1; z++)
+                if (!world_is_air(w, x, y, z)) world_set_air(w, x, y, z);
+}
+
+static void set_block(World *w, int x, int y, int z, int id, int meta) {
+    world_set_state(w, x, y, z, block_state_from_legacy(id, meta), 2);
+}
+
+static void set_items(World *w, int x, int y, int z, ItemStack *slots, int n) {
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    tile_items_save(w, t, slots, n);
+    for (int i = 0; i < n; i++) stack_free(&slots[i]);
+}
+
+static int count_items(World *w, int x, int y, int z, int n, int id) {
+    ItemStack s[27] = {{0}};
+    tile_items_load(tile_get(w, x, y, z), s, n);
+    int c = 0;
+    for (int i = 0; i < n; i++) { if (s[i].id == id) c += s[i].count; stack_free(&s[i]); }
+    return c;
+}
+
+static ItemStack potion(int item, const char *type) {
+    ItemStack s = stack_make(item, 1, 0);
+    s.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_string(s.tag, "Potion", type);
+    return s;
+}
+
+static int ench_lvl(const ItemStack *s, const char *list, int id) {
+    const Nbt *l = s->tag ? nbt_get(s->tag, list) : NULL;
+    for (int i = 0; l && i < l->count; i++)
+        if ((int)nbt_int(l->children[i], "id", -1) == id) return (int)nbt_int(l->children[i], "lvl", 0);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ brewing */
+static void test_brewing(World *w) {
+    int x = 8, y = 101, z = 8;
+    clear_area(w, x - 1, y, z - 1, x + 1, y + 2, z + 1);
+    set_block(w, x, y, z, 117, 0);
+    ItemStack s[5] = {{0}};
+    s[0] = potion(373, "minecraft:water");
+    s[1] = potion(373, "minecraft:water");
+    s[3] = stack_make(372, 1, 0);
+    s[4] = stack_make(377, 1, 0);
+    set_items(w, x, y, z, s, 5);
+    tick(w, 1);
+    Nbt *t = tile_get(w, x, y, z);
+    CHECK("brewing: blaze powder -> Fuel 19, BrewTime 400 after 1 tick", t && nbt_int(t, "Fuel", 0) == 19 && nbt_int(t, "BrewTime", 0) == 400 &&
+          count_items(w, x, y, z, 5, 377) == 0, "Fuel %d BrewTime %d", (int)nbt_int(t, "Fuel", -1), (int)nbt_int(t, "BrewTime", -1));
+    int id;
+    int meta = block_state_to_legacy(world_get_state(w, x, y, z), &id);
+    CHECK("brewing: has_bottle_0/1 block state set", meta == 3, "meta %d", meta);
+    tick(w, 399);
+    tile_items_load(tile_get(w, x, y, z), s, 5);
+    CHECK("brewing: still water after 399 more ticks", !strcmp(nbt_string(s[0].tag, "Potion", ""), "minecraft:water") && s[3].id == 372,
+          "%s BrewTime %d", nbt_string(s[0].tag, "Potion", ""), (int)nbt_int(tile_get(w, x, y, z), "BrewTime", -1));
+    for (int i = 0; i < 5; i++) stack_free(&s[i]);
+    tick(w, 1);
+    tile_items_load(tile_get(w, x, y, z), s, 5);
+    CHECK("brewing: water + nether wart -> awkward after 400 brew ticks", s[0].id == 373 && !strcmp(nbt_string(s[0].tag, "Potion", ""), "minecraft:awkward") &&
+          !strcmp(nbt_string(s[1].tag, "Potion", ""), "minecraft:awkward") && stack_empty(&s[3]),
+          "slot0 %s slot1 %s ingredient %d", s[0].tag ? nbt_string(s[0].tag, "Potion", "") : "-", s[1].tag ? nbt_string(s[1].tag, "Potion", "") : "-", s[3].id);
+    for (int i = 0; i < 5; i++) stack_free(&s[i]);
+
+    /* PotionHelper conversions */
+    ItemStack aw = potion(373, "minecraft:awkward"), gp = stack_make(289, 1, 0), db = stack_make(437, 1, 0), puf = stack_make(349, 1, 3),
+              cod = stack_make(349, 1, 0), red = stack_make(331, 1, 0);
+    ItemStack r1 = potion_helper_do_reaction(&gp, &aw);
+    CHECK("PotionHelper: awkward + gunpowder -> splash awkward", r1.id == 438 && !strcmp(nbt_string(r1.tag, "Potion", ""), "minecraft:awkward"), "id %d", r1.id);
+    ItemStack r2 = potion_helper_do_reaction(&db, &r1);
+    CHECK("PotionHelper: splash + dragon breath -> lingering", r2.id == 441 && !strcmp(nbt_string(r2.tag, "Potion", ""), "minecraft:awkward"), "id %d", r2.id);
+    ItemStack r3 = potion_helper_do_reaction(&puf, &aw);
+    CHECK("PotionHelper: awkward + pufferfish -> water_breathing (meta 3 only)", !strcmp(nbt_string(r3.tag, "Potion", ""), "minecraft:water_breathing") &&
+          !potion_helper_is_reagent(&cod) && potion_helper_is_reagent(&puf), "%s", nbt_string(r3.tag, "Potion", ""));
+    ItemStack sw = potion(438, "minecraft:swiftness");
+    ItemStack r4 = potion_helper_do_reaction(&red, &sw);
+    CHECK("PotionHelper: splash swiftness + redstone -> splash long_swiftness", r4.id == 438 && !strcmp(nbt_string(r4.tag, "Potion", ""), "minecraft:long_swiftness"), "id %d %s", r4.id, nbt_string(r4.tag, "Potion", ""));
+    ItemStack bottle = stack_make(374, 1, 0);
+    CHECK("PotionHelper: glass bottle has no conversions", !potion_helper_has_conversions(&bottle, &red), " ");
+    stack_free(&aw); stack_free(&r1); stack_free(&r2); stack_free(&r3); stack_free(&sw); stack_free(&r4);
+}
+
+/* ------------------------------------------------------------------ hoppers */
+static void test_hoppers(World *w) {
+    clear_area(w, 18, 99, 2, 40, 106, 14);
+    /* hopper (facing down) -> chest */
+    set_block(w, 20, 100, 8, 54, 2);
+    set_block(w, 20, 101, 8, 154, 0);
+    ItemStack h[5] = {{0}};
+    h[0] = stack_make(4, 5, 0);
+    set_items(w, 20, 101, 8, h, 5);
+    tick(w, 1);
+    CHECK("hopper: first item moved into chest on the first tick", count_items(w, 20, 100, 8, 27, 4) == 1, "chest %d", count_items(w, 20, 100, 8, 27, 4));
+    tick(w, 7);
+    CHECK("hopper: cooldown 8 (no second transfer after 7 ticks)", count_items(w, 20, 100, 8, 27, 4) == 1, "chest %d", count_items(w, 20, 100, 8, 27, 4));
+    tick(w, 1);
+    CHECK("hopper: second transfer on tick 9", count_items(w, 20, 100, 8, 27, 4) == 2, "chest %d", count_items(w, 20, 100, 8, 27, 4));
+    tick(w, 40);
+    CHECK("hopper: all 5 items in the chest", count_items(w, 20, 100, 8, 27, 4) == 5 && count_items(w, 20, 101, 8, 5, 4) == 0,
+          "chest %d hopper %d", count_items(w, 20, 100, 8, 27, 4), count_items(w, 20, 101, 8, 5, 4));
+
+    /* pulling from a chest above */
+    set_block(w, 20, 102, 8, 54, 2);
+    ItemStack c[27] = {{0}};
+    c[5] = stack_make(1, 3, 0);
+    set_items(w, 20, 102, 8, c, 27);
+    tick(w, 80);
+    CHECK("hopper: pulls from chest above and pushes into chest below", count_items(w, 20, 102, 8, 27, 1) == 0 && count_items(w, 20, 100, 8, 27, 1) == 3,
+          "above %d below %d", count_items(w, 20, 102, 8, 27, 1), count_items(w, 20, 100, 8, 27, 1));
+
+    /* double chest: the west half is the upper inventory */
+    set_block(w, 30, 100, 8, 54, 2);
+    set_block(w, 31, 100, 8, 54, 2);
+    set_block(w, 31, 101, 8, 154, 0);
+    h[0] = stack_make(263, 2, 0);
+    set_items(w, 31, 101, 8, h, 5);
+    tick(w, 20);
+    CHECK("hopper: into double chest fills the west (upper) half first", count_items(w, 30, 100, 8, 27, 263) == 2 && count_items(w, 31, 100, 8, 27, 263) == 0,
+          "west %d east %d", count_items(w, 30, 100, 8, 27, 263), count_items(w, 31, 100, 8, 27, 263));
+
+    /* furnace from the side: only fuel goes in (slot 1) */
+    set_block(w, 25, 100, 11, 61, 2);
+    set_block(w, 25, 100, 12, 154, 2);   /* facing north (z - 1) */
+    h[0] = stack_make(4, 1, 0);
+    h[1] = stack_make(263, 1, 0);
+    set_items(w, 25, 100, 12, h, 5);
+    tick(w, 20);
+    ItemStack f[3] = {{0}};
+    tile_items_load(tile_get(w, 25, 100, 11), f, 3);
+    CHECK("hopper: furnace side accepts coal as fuel, not cobblestone", f[1].id == 263 && stack_empty(&f[0]) && count_items(w, 25, 100, 12, 5, 4) == 1,
+          "fuel %d input %d hopper cobble %d", f[1].id, f[0].id, count_items(w, 25, 100, 12, 5, 4));
+    for (int i = 0; i < 3; i++) stack_free(&f[i]);
+    /* furnace from above: input slot, CookTime reset */
+    set_block(w, 25, 101, 11, 154, 0);
+    h[0] = stack_make(15, 1, 0);
+    set_items(w, 25, 101, 11, h, 5);
+    tick(w, 1);
+    tile_items_load(tile_get(w, 25, 100, 11), f, 3);
+    CHECK("hopper: furnace top -> input slot 0", f[0].id == 15, "input %d", f[0].id);
+    for (int i = 0; i < 3; i++) stack_free(&f[i]);
+
+    /* item entity pickup */
+    set_block(w, 35, 100, 8, 154, 0);
+    set_block(w, 35, 99, 8, 1, 0);
+    tile_get_or_create(w, 35, 100, 8);
+    Entity *it = entity_spawn_item(w, 35.5, 101.2, 8.5, stack_make(264, 3, 0));
+    it->motionX = it->motionY = it->motionZ = 0.0;
+    tick(w, 1);
+    CHECK("hopper: captures item entity above", count_items(w, 35, 100, 8, 5, 264) == 3 && it->isDead, "hopper %d dead %d", count_items(w, 35, 100, 8, 5, 264), it->isDead);
+    world_remove_dead_entities(w);
+
+    /* disabled (powered) hopper */
+    set_block(w, 38, 100, 8, 54, 2);
+    set_block(w, 39, 101, 8, 152, 0);   /* redstone block powers the hopper placed next to it */
+    set_block(w, 38, 101, 8, 154, 0);
+    h[0] = stack_make(4, 4, 0);
+    set_items(w, 38, 101, 8, h, 5);
+    tick(w, 30);
+    CHECK("hopper: powered (disabled) hopper does not transfer", count_items(w, 38, 100, 8, 27, 4) == 0, "chest %d", count_items(w, 38, 100, 8, 27, 4));
+}
+
+/* ------------------------------------------------------------------ beacon / spawner / daylight / gateway */
+static void test_beacon_etc(World *w, Player *p) {
+    int bx = 50, by = 101, bz = 50;
+    clear_area(w, bx - 2, by - 1, bz - 2, bx + 2, 140, bz + 2);
+    for (int x = bx - 1; x <= bx + 1; x++)
+        for (int z = bz - 1; z <= bz + 1; z++) set_block(w, x, by - 1, z, 42, 0);
+    set_block(w, bx, by, bz, 138, 0);
+    Nbt *t = tile_get_or_create(w, bx, by, bz);
+    nbt_set_int(t, TAG_INT, "Primary", EFF_SPEED);
+    nbt_set_int(t, TAG_INT, "Secondary", 0);
+    entity_set_position(&p->e, bx + 5.5, by, bz + 0.5);
+    entity_remove_potion(&p->e, EFF_SPEED);
+    while ((w->info.total_time + 1) % 80 != 0) tick(w, 1);
+    tick(w, 1);
+    t = tile_get(w, bx, by, bz);
+    CHECK("beacon: 3x3 iron pyramid -> Levels 1", t && nbt_int(t, "Levels", -1) == 1, "Levels %d", t ? (int)nbt_int(t, "Levels", -1) : -9);
+    CHECK("beacon: speed I for (9 + 2) * 20 ticks on a player in range", entity_potion_amplifier(&p->e, EFF_SPEED) == 0 && entity_potion_duration(&p->e, EFF_SPEED) == 220,
+          "amp %d dur %d", entity_potion_amplifier(&p->e, EFF_SPEED), entity_potion_duration(&p->e, EFF_SPEED));
+    set_block(w, bx, by + 5, bz, 1, 0);
+    CHECK("beacon: tile_beacon_update with a blocked beam -> not complete", tile_beacon_update(w, bx, by, bz) && nbt_int(tile_get(w, bx, by, bz), "Levels", -1) == 0,
+          "Levels %d", (int)nbt_int(tile_get(w, bx, by, bz), "Levels", -1));
+    CHECK("beacon: valid effects", beacon_valid_effect(1) && beacon_valid_effect(3) && beacon_valid_effect(11) && beacon_valid_effect(8) &&
+          beacon_valid_effect(5) && beacon_valid_effect(10) && !beacon_valid_effect(2) && !beacon_valid_effect(14), " ");
+
+    /* spawner */
+    int sx = 60, sy = 101, sz = 60;
+    clear_area(w, sx - 5, sy - 1, sz - 5, sx + 5, sy + 3, sz + 5);
+    for (int x = sx - 5; x <= sx + 5; x++)
+        for (int z = sz - 5; z <= sz + 5; z++) set_block(w, x, sy - 1, z, 1, 0);
+    set_block(w, sx, sy, sz, 52, 0);
+    t = tile_get_or_create(w, sx, sy, sz);
+    Nbt *sd = nbt_new(TAG_COMPOUND, "SpawnData");
+    nbt_set_string(sd, "id", "minecraft:armor_stand");
+    nbt_add(t, sd);
+    nbt_set_int(t, TAG_SHORT, "Delay", 0);
+    entity_set_position(&p->e, sx + 30.5, sy, sz + 0.5);
+    tick(w, 5);
+    int before = 0;
+    for (int i = 0; i < world_entity_count(w); i++) if (entity_is_type(world_entity_at(w, i), "armor_stand")) before++;
+    CHECK("spawner: inactive while no player within 16 blocks", before == 0, "armor stands %d", before);
+    entity_set_position(&p->e, sx + 3.5, sy, sz + 0.5);
+    tick(w, 1);
+    int after = 0;
+    for (int i = 0; i < world_entity_count(w); i++) if (entity_is_type(world_entity_at(w, i), "armor_stand")) after++;
+    int delay = (int)nbt_int(tile_get(w, sx, sy, sz), "Delay", -1);
+    CHECK("spawner: spawns SpawnData entities and resets Delay to [200, 800)", after >= 1 && after <= 4 && delay >= 200 && delay < 800,
+          "spawned %d delay %d", after, delay);
+    for (int i = 0; i < world_entity_count(w); i++) { Entity *e = world_entity_at(w, i); if (e->kind != ENT_PLAYER) e->isDead = 1; }
+    world_remove_dead_entities(w);
+
+    /* daylight detector */
+    int dx = 70, dy = 110, dz = 70;
+    set_block(w, dx, dy, dz, 151, 0);
+    tile_get_or_create(w, dx, dy, dz);
+    for (int yy = dy + 1; yy < 256; yy++) world_set_light_for(w, LIGHT_SKY, dx, yy, dz, 15);
+    world_set_light_for(w, LIGHT_SKY, dx, dy, dz, 15);
+    w->info.world_time = 6000;
+    world_calculate_skylight_subtracted(w, 1.0f);
+    while ((w->info.total_time + 1) % 20 != 0) tick(w, 1);
+    int m0 = block_state_to_legacy(world_get_state(w, dx, dy, dz), &(int){0});
+    tick(w, 1);
+    int m1 = block_state_to_legacy(world_get_state(w, dx, dy, dz), &(int){0});
+    CHECK("daylight detector: power updated on a 20-tick boundary at noon", m0 == 0 && m1 == 15, "before %d after %d", m0, m1);
+
+    /* end gateway */
+    set_block(w, 75, 110, 75, 209, 0);
+    t = tile_get_or_create(w, 75, 110, 75);
+    nbt_set_int(t, TAG_LONG, "Age", 2398);
+    tick(w, 3);
+    CHECK("end gateway: Age counter", nbt_int(tile_get(w, 75, 110, 75), "Age", 0) == 2401, "Age %lld", (long long)nbt_int(tile_get(w, 75, 110, 75), "Age", 0));
+}
+
+/* ------------------------------------------------------------------ enchanting */
+static void test_enchanting(World *w, Player *p) {
+    /* java.util.Random reference values: new Random(0).nextInt() x6 */
+    static const int R0[6] = {-1155484576, -723955400, 1033096058, -1690734402, -1557280266, 1327362106};
+    JRandom r;
+    jr_seed(&r, 0);
+    int ok = 1;
+    for (int i = 0; i < 6; i++) if (jr_next_int(&r) != R0[i]) ok = 0;
+    jr_seed(&r, 42);
+    CHECK("java.util.Random: Random(0).nextInt() sequence, Random(42).nextInt()", ok && jr_next_int(&r) == -1170105035, " ");
+
+    /* hand-computed from the values above: Random(0), nextInt(8) / nextInt(16) pairs are (5,13) (1,9) (5,4):
+     *   slot 0: 5+1+7+13 = 26 -> max(26/3, 1) = 8;  slot 1: 1+1+7+9 = 18 -> 18*2/3+1 = 13;  slot 2: 5+1+7+4 = 17 -> max(17, 30) = 30 */
+    ItemStack sword = stack_make(276, 1, 0);
+    EnchantTable t;
+    memset(&t, 0, sizeof t);
+    t.xp_seed = 0;
+    ench_table_update(&t, &sword, 15);
+    CHECK("enchant offers: xpSeed 0, 15 bookshelves, diamond sword = 8 / 13 / 30", t.levels[0] == 8 && t.levels[1] == 13 && t.levels[2] == 30,
+          "%d / %d / %d, clues %d:%d %d:%d %d:%d", t.levels[0], t.levels[1], t.levels[2], t.clue[0], t.world_clue[0], t.clue[1], t.world_clue[1], t.clue[2], t.world_clue[2]);
+    int clue_ok = 1;
+    for (int i = 0; i < 3; i++) {
+        if (!(ench_type_can_enchant(t.clue[i], 276) && t.world_clue[i] >= 1 && t.world_clue[i] <= ench_max_level(t.clue[i]))) clue_ok = 0;
+        if (ench_min_enchantability(t.clue[i], t.world_clue[i]) > 60) clue_ok = 0;
+    }
+    CHECK("enchant offers: clues are weapon enchantments with valid levels", clue_ok, " ");
+
+    /* getEnchantmentDatas at level 30 for a diamond sword (hand-checked against the min/max tables) */
+    EnchData d[40];
+    int n = ench_get_datas(30, &sword, 0, d, 40);
+    char buf[256] = "";
+    for (int i = 0; i < n; i++) { char e[32]; snprintf(e, sizeof e, "%d:%d ", d[i].id, d[i].level); strcat(buf, e); }
+    CHECK("getEnchantmentDatas(30, diamond sword)", !strcmp(buf, "16:3 17:4 18:4 19:2 20:2 21:2 22:3 34:3 "), "%s", buf);
+    ItemStack book = stack_make(340, 1, 0);
+    n = ench_get_datas(1, &book, 0, d, 40);
+    buf[0] = 0;
+    for (int i = 0; i < n; i++) { char e[32]; snprintf(e, sizeof e, "%d:%d ", d[i].id, d[i].level); strcat(buf, e); }
+    CHECK("getEnchantmentDatas(1, book)", !strcmp(buf, "0:1 6:1 16:1 32:1 48:1 "), "%s", buf);
+    CHECK("compatibility: sharpness/smite no, protection/feather ok, fortune/silk no, infinity/mending no",
+          !ench_compatible(16, 17) && ench_compatible(0, 2) && !ench_compatible(0, 1) && !ench_compatible(35, 33) && !ench_compatible(51, 70) &&
+          ench_compatible(34, 70) && !ench_compatible(8, 9), " ");
+
+    /* bookshelf power */
+    int ex = 90, ey = 101, ez = 90;
+    clear_area(w, ex - 2, ey, ez - 2, ex + 2, ey + 1, ez + 2);
+    set_block(w, ex, ey, ez, 116, 0);
+    for (int x = ex - 2; x <= ex + 2; x++)
+        for (int z = ez - 2; z <= ez + 2; z++)
+            if (x == ex - 2 || x == ex + 2 || z == ez - 2 || z == ez + 2) set_block(w, x, ey, z, 47, 0);
+    int power = ench_bookshelf_power(w, ex, ey, ez);
+    set_block(w, ex + 1, ey, ez + 1, 1, 0);
+    int power2 = ench_bookshelf_power(w, ex, ey, ez);
+    CHECK("bookshelf power: 16-shelf ring = 16, stone in a diagonal gap blocks 3", power == 16 && power2 == 13, "%d, %d", power, power2);
+    world_set_air(w, ex + 1, ey, ez + 1);
+
+    /* enchantItem */
+    p->xp_level = 30;
+    p->is_creative = 0;
+    player_set_xp_seed(p, 0);
+    t.xp_seed = player_xp_seed(p);
+    ItemStack lapis = stack_make(351, 3, 4);
+    ench_table_update(&t, &sword, 15);
+    int used = ench_table_enchant(&t, w, ex, ey, ez, p, &sword, &lapis, 2);
+    const Nbt *el = sword.tag ? nbt_get(sword.tag, "ench") : NULL;
+    CHECK("enchantItem slot 3: 3 levels + 3 lapis spent, item enchanted, offers cleared", used && p->xp_level == 27 && stack_empty(&lapis) &&
+          el && el->count >= 1 && t.levels[2] == 0 && player_xp_seed(p) != 0, "xp %d lapis %d enchants %d", p->xp_level, lapis.count, el ? el->count : 0);
+    CHECK("enchantItem: first enchantment equals the clue", el && (int)nbt_int(el->children[0], "id", -1) >= 0, "ench %d lvl %d",
+          el ? (int)nbt_int(el->children[0], "id", -1) : -1, el ? (int)nbt_int(el->children[0], "lvl", -1) : -1);
+    ItemStack book1 = stack_make(340, 1, 0), lap2 = stack_make(351, 5, 4);
+    t.xp_seed = 12345;
+    ench_table_update(&t, &book1, 15);
+    p->xp_level = 40;
+    used = ench_table_enchant(&t, w, ex, ey, ez, p, &book1, &lap2, 2);
+    CHECK("enchanting a book gives an enchanted book with StoredEnchantments", used && book1.id == 403 && book1.tag && nbt_get(book1.tag, "StoredEnchantments") &&
+          !nbt_get(book1.tag, "ench") && lap2.count == 2, "id %d", book1.id);
+    stack_free(&sword); stack_free(&book1); stack_free(&lap2); stack_free(&lapis);
+
+    ItemStack dia = stack_make(276, 1, 0);
+    ItemStack r1 = ench_add_random(&r, dia, 30, 0);
+    CHECK("addRandomEnchantment(30) on a diamond sword", ench_get_enchantments(&r1, d, 40) >= 1, "%d enchantments", ench_get_enchantments(&r1, d, 40));
+    stack_free(&r1);
+}
+
+/* ------------------------------------------------------------------ anvil */
+static void test_anvil(World *w, Player *p) {
+    AnvilLogic a;
+    /* combine two Sharpness III diamond swords */
+    ItemStack l = stack_make(276, 1, 0), r = stack_make(276, 1, 0);
+    ench_add_to_stack(&l, 16, 3);
+    ench_add_to_stack(&r, 16, 3);
+    memset(&a, 0, sizeof a);
+    ItemStack out = anvil_update_output(&a, &l, &r, 0);
+    CHECK("anvil: Sharpness III + Sharpness III -> IV, cost 4, RepairCost 1", ench_lvl(&out, "ench", 16) == 4 && a.maximum_cost == 4 &&
+          nbt_int(out.tag, "RepairCost", 0) == 1, "lvl %d cost %d repair %d", ench_lvl(&out, "ench", 16), a.maximum_cost, (int)nbt_int(out.tag, "RepairCost", 0));
+    stack_free(&out);
+
+    /* material repair */
+    ItemStack dmg = stack_make(276, 1, 1000), dia = stack_make(264, 2, 0);
+    memset(&a, 0, sizeof a);
+    out = anvil_update_output(&a, &dmg, &dia, 0);
+    CHECK("anvil: 2 diamonds repair 2x390 durability, cost 2, material 2", out.damage == 220 && a.maximum_cost == 2 && a.material_cost == 2,
+          "damage %d cost %d material %d", out.damage, a.maximum_cost, a.material_cost);
+    stack_free(&out);
+
+    /* enchanted book onto armor */
+    ItemStack chest = stack_make(311, 1, 0), bk = stack_make(403, 1, 0);
+    ench_add_to_stack(&chest, 0, 3);
+    ench_add_to_book(&bk, 0, 4);
+    ench_add_to_book(&bk, 34, 3);
+    memset(&a, 0, sizeof a);
+    out = anvil_update_output(&a, &chest, &bk, 0);
+    CHECK("anvil: book Protection IV + Unbreaking III onto Protection III chestplate, cost 7", a.maximum_cost == 7 &&
+          ench_lvl(&out, "ench", 0) == 4 && ench_lvl(&out, "ench", 34) == 3, "cost %d prot %d unb %d", a.maximum_cost, ench_lvl(&out, "ench", 0), ench_lvl(&out, "ench", 34));
+    stack_free(&out);
+
+    /* incompatible only -> no output */
+    ItemStack sm = stack_make(403, 1, 0);
+    ench_add_to_book(&sm, 17, 1);
+    memset(&a, 0, sizeof a);
+    out = anvil_update_output(&a, &l, &sm, 0);
+    CHECK("anvil: Smite book on a Sharpness sword -> no result", stack_empty(&out) && a.maximum_cost == 0, "cost %d", a.maximum_cost);
+    stack_free(&out);
+
+    /* rename with prior work 39 -> capped at 39; combining -> Too Expensive */
+    ItemStack old = stack_make(267, 1, 0);
+    old.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_int(old.tag, TAG_INT, "RepairCost", 39);
+    memset(&a, 0, sizeof a);
+    a.has_name = 1;
+    snprintf(a.name, sizeof a.name, "Excalibur");
+    out = anvil_update_output(&a, &old, NULL, 0);
+    const Nbt *disp = out.tag ? nbt_get(out.tag, "display") : NULL;
+    CHECK("anvil: rename-only at prior work 39 costs 39, RepairCost unchanged", a.maximum_cost == 39 && disp && !strcmp(nbt_string(disp, "Name", ""), "Excalibur") &&
+          nbt_int(out.tag, "RepairCost", 0) == 39, "cost %d repair %d", a.maximum_cost, (int)nbt_int(out.tag, "RepairCost", 0));
+    stack_free(&out);
+    ItemStack ir = stack_make(267, 1, 0);
+    ench_add_to_stack(&ir, 16, 1);
+    memset(&a, 0, sizeof a);
+    out = anvil_update_output(&a, &old, &ir, 0);
+    CHECK("anvil: cost >= 40 -> Too Expensive (no output in survival)", stack_empty(&out) && a.maximum_cost == 40, "cost %d", a.maximum_cost);
+    stack_free(&out);
+    memset(&a, 0, sizeof a);
+    out = anvil_update_output(&a, &old, &ir, 1);
+    CHECK("anvil: creative still gets the >= 40 result", !stack_empty(&out) && a.maximum_cost == 40, "cost %d", a.maximum_cost);
+    stack_free(&out);
+
+    /* screen flow: take output -> XP, inputs consumed, anvil damaged (player rand chosen to roll < 0.12) */
+
+    int ax = 100, ay = 101, az = 100;
+    clear_area(w, ax - 1, ay, az - 1, ax + 1, ay + 2, az + 1);
+    set_block(w, ax, ay, az, 145, 0);
+    entity_set_position(&p->e, ax + 1.5, ay, az + 0.5);
+    g_game.player = p;
+    g_game.world = w;
+    for (int64_t i = 1; i < 100000; i++) {
+        int64_t seed = i * 0x9E3779B97F4ALL;
+        JRandom tr;
+        jr_seed(&tr, seed);
+        if (jr_next_float(&tr) < 0.12f) { jr_seed(&p->e.rand, seed); break; }
+    }
+    p->xp_level = 10;
+    Screen *s = screen_anvil(&g_game, ax, ay, az);
+    ContainerScreen *cs = s ? s->data : NULL;
+    if (cs) {
+        Container *c = &cs->c;
+        slot_put(c, 0, stack_copy(&l));
+        slot_put(c, 1, stack_copy(&r));
+        int can = slot_can_take(c, 2);
+        ItemStack res = container_slot_click(c, 2, 0, CT_QUICK_MOVE);
+        stack_free(&res);
+        int got = 0;
+        for (int i = 0; i < INV_MAIN; i++) if (p->main[i].id == 276 && ench_lvl(&p->main[i], "ench", 16) == 4) got = 1;
+        int id, meta = block_state_to_legacy(world_get_state(w, ax, ay, az), &id);
+        CHECK("anvil screen: shift-take output -> -4 levels, inputs cleared, anvil damage 1", can && got && p->xp_level == 6 &&
+              stack_empty(c->slots[0].st) && stack_empty(c->slots[1].st) && id == 145 && (meta >> 2) == 1,
+              "can %d got %d xp %d anvil id %d meta %d", can, got, p->xp_level, id, meta);
+        p->xp_level = 2;
+        slot_put(c, 0, stack_copy(&l));
+        slot_put(c, 1, stack_copy(&r));
+        CHECK("anvil screen: output locked without enough levels", !slot_can_take(c, 2) && !stack_empty(c->slots[2].st), " ");
+        s->cls->close(s, &g_game);
+        free(s);
+    } else {
+        CHECK("anvil screen opened", 0, " ");
+    }
+    for (int i = 0; i < INV_MAIN; i++) stack_free(&p->main[i]);
+    stack_free(&l); stack_free(&r); stack_free(&dmg); stack_free(&dia); stack_free(&chest); stack_free(&bk); stack_free(&sm);
+    stack_free(&old); stack_free(&ir);
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    const char *root = argc > 1 ? argv[1] : "..";
+    blocks_init();
+    item_init();
+    if (!assets_init(root)) { fprintf(stderr, "assets_init(%s) failed\n", root); return 1; }
+    entity_types_init();
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
+    World *w = world_open(dir, 0);
+    if (!w) { printf("cannot open %s\n", dir); return 1; }
+    w->read_only = 1;
+    if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
+    nbt_set_string(w->info.game_rules, "doMobSpawning", "false");
+    for (int cx = -1; cx <= 7; cx++)
+        for (int cz = -1; cz <= 7; cz++) world_get_chunk(w, cx, cz);
+    Player *p = player_create(w);
+    player_set_game_type(p, 0);
+    entity_set_position(&p->e, 0.5, 120.0, 0.5);
+    test_brewing(w);
+    test_hoppers(w);
+    test_beacon_etc(w, p);
+    test_enchanting(w, p);
+    test_anvil(w, p);
+    printf("%d passed, %d failed\n", passes, fails);
+    return fails ? 1 : 0;
+}

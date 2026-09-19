@@ -1,0 +1,121 @@
+/* maps.h - filled maps (net.minecraft.world.storage.MapData / MapStorage "map" data, ItemMap, ItemEmptyMap,
+ * MapColor + Block.getMapColor, RecipesMapCloning / RecipesMapExtending / RecipeBookCloning), map rendering
+ * (MapItemRenderer, ItemRenderer map branches, RenderItemFrame map branch) and written books (GuiScreenBook,
+ * ItemWritableBook / ItemWrittenBook, the MC|BEdit / MC|BSign server handling).
+ *
+ *   maps.c        MapData store (<save>/data/map_<id>.dat, idcounts.dat), exploration update, colours, crafting
+ *   render_map.c  128x128 map textures, first person / item frame drawing
+ *   gui_book.c    book screen and book NBT helpers
+ *
+ * The map store is global and keyed by the world's save directory, so it survives the World swap on a dimension
+ * change (all dimensions share <save>/data like vanilla's global MapStorage). A world with an empty dir or
+ * read_only set never writes files (ids are still allocated in memory). */
+#ifndef SC_MAPS_H
+#define SC_MAPS_H
+
+#include "item.h"
+#include "world.h"
+#include "game.h"
+
+#define ITEM_FILLED_MAP 358
+#define ITEM_EMPTY_MAP 395
+#define ITEM_WRITABLE_BOOK 386
+#define ITEM_WRITTEN_BOOK 387
+#define ITEM_PAPER 339
+
+/* MapDecoration.Type */
+enum { MAPDECO_PLAYER, MAPDECO_FRAME, MAPDECO_RED_MARKER, MAPDECO_BLUE_MARKER, MAPDECO_TARGET_X, MAPDECO_TARGET_POINT,
+       MAPDECO_PLAYER_OFF_MAP, MAPDECO_PLAYER_OFF_LIMITS, MAPDECO_MANSION, MAPDECO_MONUMENT, MAPDECO_COUNT };
+
+typedef struct MapDecoration {
+    char key[64];                /* mapDecorations map key (player name, "frame-<id>", Decorations tag id) */
+    int type;
+    signed char x, y, rotation;
+} MapDecoration;
+
+typedef struct MapData {
+    int id;                      /* map_<id> */
+    int x_center, z_center;
+    signed char dimension;
+    unsigned char tracking_position, unlimited_tracking;
+    signed char scale;           /* 0..4 */
+    uint8_t colors[16384];       /* colorIndex * 4 + brightness, row-major (x + z * 128) */
+    MapDecoration *decorations;  /* insertion ordered (LinkedHashMap) */
+    int deco_count, deco_cap;
+    int dirty;                   /* WorldSavedData.isDirty */
+    unsigned version;            /* bumped whenever colors change (texture upload trigger) */
+    int step;                    /* MapInfo.step of the local player */
+    int has_player_info;         /* local player is in playersArrayList */
+    /* render_map.c texture cache */
+    unsigned gl_texture, gl_version;
+} MapData;
+
+/* ---- MapColor ---- */
+extern const int MAP_COLOR_VALUES[64];   /* colorValue per index (0 for unused slots) */
+enum { MAPCOLOR_AIR = 0, MAPCOLOR_WATER = 12 };
+uint32_t map_color_argb(int color_byte);                  /* MapColor.COLORS[b/4].getMapColor(b&3), 0xAARRGGBB */
+/* Block.getMapColor(state, world, pos) -> MapColor index (0..51). w may be NULL (beds then use CLOTH). */
+int map_color_of_state(BState s, World *w, int x, int y, int z);
+
+/* ---- MapData / MapStorage ---- */
+void     mapdata_calculate_center(MapData *d, double x, double z, int scale);
+void     mapdata_read_nbt(MapData *d, const Nbt *data);    /* readFromNBT (the "data" compound) */
+Nbt     *mapdata_write_nbt(const MapData *d, const char *name); /* writeToNBT into a new compound */
+MapData *mapdata_new(int id);
+void     mapdata_free(MapData *d);
+void     mapdata_mark_pixel(MapData *d, int x, int z);     /* MapData.updateMapData: dirty + texture version */
+
+int      maps_unique_id(World *w);                         /* World.getUniqueDataId("map"), writes idcounts.dat */
+MapData *maps_get(World *w, int id);                       /* ItemMap.loadMapData: memory or data/map_<id>.dat, else NULL */
+MapData *maps_put(World *w, MapData *d);                   /* World.setData (store takes ownership, replaces same id) */
+/* ItemMap.getMapData: loads, or on a non-remote world creates a new scale 3 map around spawn and rewrites st->damage */
+MapData *maps_data_for_stack(World *w, ItemStack *st);
+/* ItemMap.setupNewMap: returns a filled_map stack with a new id */
+ItemStack maps_setup_new_map(World *w, double x, double z, int scale, int tracking, int unlimited);
+void     maps_save_all(World *w);                          /* MapStorage.saveAllData (dirty maps) */
+void     maps_free(World *w);                              /* saves, then drops all maps of this save dir (and textures) */
+
+/* ---- ItemMap behaviour ---- */
+void maps_update_map_data(World *w, Entity *viewer, MapData *d);                 /* ItemMap.updateMapData */
+void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st); /* MapData.updateVisiblePlayers */
+/* ItemMap.onUpdate for every filled map in the player's inventory (InventoryPlayer.decrementAnimations order);
+ * also applies the crafted-result tags map_scale_direction / map_tracking_position (ItemMap.onCreated). */
+void maps_tick_player(Player *p);
+/* ItemMap.onCreated on a stack just taken from a crafting result (optional: maps_tick_player does it lazily) */
+void maps_on_crafted(World *w, ItemStack *st);
+/* SPacketMaps (ItemMap client data) for a future multiplayer handler: deco = count * 3 bytes (type<<4|rot, x, y) */
+void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t *deco, int deco_count,
+                       int min_x, int min_z, int columns, int rows, const uint8_t *data);
+
+/* ---- item hooks ---- */
+/* item.c ic_right_click default: empty map (ItemEmptyMap), writable/written book. 1 SUCCESS, 0 PASS */
+int item_extra_right_click(const Item *it, World *w, Entity *player, int hand);
+/* crafting.c: special recipes (bookcloning, mapcloning, mapextending) checked before the JSON recipes.
+ * Returns 1 if a special recipe matched (out may still be empty, like vanilla's getCraftingResult). */
+int maps_crafting_match(const ItemStack *grid, int w, int h, ItemStack *out);
+/* crafting.c getRemainingItems for a matched special recipe; returns 1 if handled */
+int maps_crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remaining);
+/* Item.addInformation for filled maps and written books. Writes up to max lines (128 bytes each), returns count. */
+int maps_item_tooltip(const ItemStack *st, int advanced, char lines[][128], int max);
+/* ItemWrittenBook.getItemStackDisplayName: the title, or NULL for the default name */
+const char *book_display_name(const ItemStack *st);
+
+/* ---- books (gui_book.c) ---- */
+int  book_writable_valid(const Nbt *tag);                  /* ItemWritableBook.isNBTValid */
+int  book_written_valid(const Nbt *tag);                   /* ItemWrittenBook.validBookTagContents */
+/* NetHandlerPlayServer MC|BEdit: stores pages into the held writable book */
+void book_apply_edit(ItemStack *held, const char *const *pages, int count);
+/* NetHandlerPlayServer MC|BSign: turns the held writable book into a written book (pages to JSON text components) */
+int  book_apply_sign(ItemStack *held, const char *const *pages, int count, const char *title, const char *author);
+void book_resolve(ItemStack *st);                          /* ItemWrittenBook.resolveContents (simplified) */
+void book_json_text(const char *text, char *out, size_t n);/* ITextComponent.Serializer.componentToJson(TextComponentString) */
+void book_open(Player *p, int hand, int is_unsigned);      /* EntityPlayerSP.openBook -> GuiScreenBook */
+Screen *screen_book(Player *p, int hand, int is_unsigned);
+
+/* ---- rendering (render_map.c) ---- */
+void render_map_first_person(Player *p, float partial, float pitch, float equip, float swing);
+void render_map_first_person_side(Player *p, float equip, int right_side, float swing, const ItemStack *map);
+void render_map_in_frame(World *w, const ItemStack *map);
+void render_map_draw(MapData *d, int in_frame);            /* MapItemRenderer.renderMap */
+
+#endif

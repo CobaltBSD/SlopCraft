@@ -1,0 +1,485 @@
+/* tileentity.c - tile entity data. Tile entities live as NBT compounds inside Chunk.tile_entities_nbt, so data that
+ * is not interpreted yet (command blocks, spawners, structure blocks...) round-trips untouched. */
+#include "world.h"
+#include "entity.h"
+#include "player.h"
+#include "blocks_internal.h"
+#include "events.h"
+#include "crafting.h"
+#include "tile_tick.h"
+#include <stdlib.h>
+#include <string.h>
+
+Nbt *nbt_clone(const Nbt *t);  /* item.c */
+
+static const struct { int block; const char *id; int slots; } TE_TYPES[] = {
+    {54, "minecraft:chest", 27}, {146, "minecraft:chest", 27}, {61, "minecraft:furnace", 3}, {62, "minecraft:furnace", 3},
+    {23, "minecraft:dispenser", 9}, {158, "minecraft:dropper", 9}, {154, "minecraft:hopper", 5},
+    {117, "minecraft:brewing_stand", 5}, {130, "minecraft:ender_chest", 0}, {84, "minecraft:jukebox", 0},
+    {52, "minecraft:mob_spawner", 0}, {25, "minecraft:noteblock", 0}, {63, "minecraft:sign", 0}, {68, "minecraft:sign", 0},
+    {116, "minecraft:enchanting_table", 0}, {119, "minecraft:end_portal", 0}, {209, "minecraft:end_gateway", 0},
+    {138, "minecraft:beacon", 0}, {144, "minecraft:skull", 0}, {151, "minecraft:daylight_detector", 0},
+    {178, "minecraft:daylight_detector", 0}, {149, "minecraft:comparator", 0}, {150, "minecraft:comparator", 0},
+    {140, "minecraft:flower_pot", 0}, {176, "minecraft:banner", 0}, {177, "minecraft:banner", 0},
+    {137, "minecraft:command_block", 0}, {210, "minecraft:command_block", 0}, {211, "minecraft:command_block", 0},
+    {255, "minecraft:structure_block", 0}, {26, "minecraft:bed", 0}, {36, "minecraft:piston", 0},
+};
+
+static int te_type_index(int block_id) {
+    if (block_id >= 219 && block_id <= 234) return -2;
+    for (int i = 0; i < (int)(sizeof TE_TYPES / sizeof TE_TYPES[0]); i++) if (TE_TYPES[i].block == block_id) return i;
+    return -1;
+}
+
+static int te_slots(const char *id) {
+    if (!strcmp(id, "minecraft:shulker_box")) return 27;
+    for (int i = 0; i < (int)(sizeof TE_TYPES / sizeof TE_TYPES[0]); i++) if (!strcmp(TE_TYPES[i].id, id)) return TE_TYPES[i].slots;
+    return 0;
+}
+
+static Nbt **te_list(World *w, int x, int z, int create) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return NULL;
+    if (!c->tile_entities_nbt && create) {
+        c->tile_entities_nbt = nbt_new(TAG_LIST, "TileEntities");
+        c->tile_entities_nbt->list_type = TAG_COMPOUND;
+    }
+    return c->tile_entities_nbt ? &c->tile_entities_nbt : NULL;
+}
+
+Nbt *tile_get(World *w, int x, int y, int z) {
+    Nbt **l = te_list(w, x, z, 0);
+    if (!l) return NULL;
+    for (int i = 0; i < (*l)->count; i++) {
+        Nbt *t = (*l)->children[i];
+        if (nbt_int(t, "x", 0) == x && nbt_int(t, "y", -1) == y && nbt_int(t, "z", 0) == z) return t;
+    }
+    return NULL;
+}
+
+void tile_remove(World *w, int x, int y, int z) {
+    Nbt **l = te_list(w, x, z, 0);
+    if (!l) return;
+    Nbt *list = *l;
+    for (int i = 0; i < list->count; i++) {
+        Nbt *t = list->children[i];
+        if (nbt_int(t, "x", 0) == x && nbt_int(t, "y", -1) == y && nbt_int(t, "z", 0) == z) {
+            nbt_free(t);
+            memmove(list->children + i, list->children + i + 1, sizeof(Nbt *) * (size_t)(list->count - i - 1));
+            list->count--;
+            Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+            if (c) c->is_modified = 1;
+            return;
+        }
+    }
+}
+
+Nbt *tile_get_or_create(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (t) return t;
+    int bid = BS_ID(world_get_state(w, x, y, z));
+    int ti = te_type_index(bid);
+    if (ti == -1) return NULL;
+    Nbt **l = te_list(w, x, z, 1);
+    if (!l) return NULL;
+    t = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(t, "id", ti == -2 ? "minecraft:shulker_box" : TE_TYPES[ti].id);
+    nbt_set_int(t, TAG_INT, "x", x);
+    nbt_set_int(t, TAG_INT, "y", y);
+    nbt_set_int(t, TAG_INT, "z", z);
+    nbt_add(*l, t);
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (c) c->is_modified = 1;
+    return t;
+}
+
+/* called by world.c when a block changes: drop tile entities whose block no longer supports them */
+void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state) {
+    if (BS_ID(old_state) == BS_ID(new_state)) return;
+    if (te_type_index(BS_ID(old_state)) != -1 || tile_get(w, x, y, z)) tile_remove(w, x, y, z);
+    tile_rt_reset(w, x, y, z);
+}
+
+static void mark_dirty(World *w, int x, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (c) c->is_modified = 1;
+}
+
+/* tile_chest_viewers, tile_receive_client_event, tile_beacon_update: tile_tick.c */
+
+/* Runs one sign click command as the clicking player (TileEntitySign's ICommandSender: the player's name and entity,
+ * the sign's position, permission level 2, no command feedback). Registered by the owner of the command system;
+ * NULL means the command is dropped. */
+int (*g_sign_command_hook)(Entity *player, World *w, int x, int y, int z, const char *command);
+
+/* TileEntitySign.executeCommand (BlockSign.onBlockActivated): the top-level style of each of Text1..Text4 may carry a
+ * clickEvent of action run_command. Always returns 1 when there is a sign tile entity, so right-clicking a sign never
+ * falls through to item use / block placement. */
+int tile_sign_execute_command(World *w, int x, int y, int z, Entity *player) {
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return 0;
+    static const char *const keys[4] = {"Text1", "Text2", "Text3", "Text4"};
+    for (int i = 0; i < 4; i++) {
+        const char *text = nbt_string(t, keys[i], NULL);
+        if (!text || !strchr(text, '{')) continue;
+        JVal *j = json_parse(text);
+        const JVal *ce = j && j->type == J_OBJ ? json_get(j, "clickEvent") : NULL;
+        if (ce && ce->type == J_OBJ && !strcmp(json_str(ce, "action", ""), "run_command")) {
+            const char *cmd = json_str(ce, "value", NULL);
+            if (cmd && g_sign_command_hook && !w->is_remote) g_sign_command_hook(player, w, x, y, z, cmd);
+        }
+        if (j) json_free(j);
+    }
+    return 1;
+}
+
+/* TileEntityLockableLoot.fillWithLoot(player): the first access to a chest / trapped chest / dispenser / dropper /
+ * hopper / shulker box that still carries a LootTable rolls it into Items (loot.c) and drops the two tags. */
+void tile_fill_loot(World *w, int x, int y, int z, Entity *player) {
+    if (!w || w->is_remote) return;
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t || !nbt_get(t, "LootTable")) return;
+    int slots = te_slots(nbt_string(t, "id", ""));
+    float luck = player ? (float)entity_attribute(player, ATTR_LUCK) : 0.0f;   /* LootContext.Builder.withLuck */
+    if (loot_fill_tile(w, t, slots, luck)) mark_dirty(w, x, z);
+}
+
+const char *i18n(const char *key);   /* gui.c: returns the key if missing */
+void player_send_status_message(Entity *player, const char *translation_key, int action_bar);   /* glue.c */
+
+/* TileEntityLockable.getName for the default (unnamed) containers */
+static const char *default_container_key(const char *id, int double_chest) {
+    if (!strncmp(id, "minecraft:", 10)) id += 10;
+    if (!strcmp(id, "chest")) return double_chest ? "container.chestDouble" : "container.chest";
+    if (!strcmp(id, "dispenser")) return "container.dispenser";
+    if (!strcmp(id, "dropper")) return "container.dropper";
+    if (!strcmp(id, "hopper")) return "container.hopper";
+    if (!strcmp(id, "furnace")) return "container.furnace";
+    if (!strcmp(id, "brewing_stand")) return "container.brewing";
+    if (!strcmp(id, "beacon")) return "container.beacon";
+    if (!strcmp(id, "shulker_box")) return "container.shulkerBox";
+    return NULL;   /* not an ILockableContainer */
+}
+
+static const char *tile_lock(const Nbt *t) {
+    const Nbt *l = t ? nbt_get(t, "Lock") : NULL;
+    return l && l->type == TAG_STRING && l->str && l->str[0] ? l->str : NULL;   /* LockCode.isEmpty */
+}
+
+/* EntityPlayerMP.displayGUIChest / displayGui lock check plus fillWithLoot(player) of the opened tiles (both halves
+ * of a double chest). Returns 0 if the container is locked for this player: "container.isLocked" is shown on the
+ * action bar and block.chest.locked is played, exactly like the Java. */
+int tile_try_open(World *w, int x, int y, int z, Entity *player) {
+    if (!w || w->is_remote) return 1;
+    int bid = BS_ID(world_get_state(w, x, y, z));
+    int pos[2][3] = {{x, y, z}, {0, 0, 0}};
+    int n = 1;
+    if (bid == ID_CHEST || bid == ID_TRAPPED_CHEST) {
+        /* BlockChest.getContainer: the first same-type chest in N, E, S, W order; for WEST / NORTH the neighbour is the
+         * upper inventory of the InventoryLargeChest */
+        static const int dx[4] = {0, 1, 0, -1}, dz[4] = {-1, 0, 1, 0};
+        for (int i = 0; i < 4; i++) {
+            if (BS_ID(world_get_state(w, x + dx[i], y, z + dz[i])) != bid) continue;
+            int other[3] = {x + dx[i], y, z + dz[i]};
+            if (dx[i] < 0 || dz[i] < 0) {       /* neighbour first */
+                memcpy(pos[1], pos[0], sizeof pos[0]);
+                memcpy(pos[0], other, sizeof other);
+            } else {
+                memcpy(pos[1], other, sizeof other);
+            }
+            n = 2;
+            break;
+        }
+    }
+    Nbt *t0 = tile_get_or_create(w, pos[0][0], pos[0][1], pos[0][2]);
+    Nbt *t1 = n == 2 ? tile_get_or_create(w, pos[1][0], pos[1][1], pos[1][2]) : NULL;
+    const char *id = t0 ? nbt_string(t0, "id", "") : "";
+    int spectator = player && player->kind == ENT_PLAYER && player->player && player->player->game_type == 3;
+    /* InventoryLargeChest.isLocked = either half; getLockCode = the upper half's code */
+    int locked = tile_lock(t0) || (t1 && tile_lock(t1));
+    const char *code = tile_lock(t0);
+    if (default_container_key(id, n == 2) && locked && code && !spectator) {
+        ItemStack *held = player && player->player ? player_held(player->player) : NULL;
+        const Nbt *disp = held && !stack_empty(held) && held->tag ? nbt_get(held->tag, "display") : NULL;
+        const char *hname = disp ? nbt_string(disp, "Name", NULL) : NULL;
+        if (!hname || strcmp(hname, code) != 0) {               /* EntityPlayer.canOpen */
+            const char *name = nbt_string(t0, "CustomName", NULL);
+            if ((!name || !name[0]) && t1) name = nbt_string(t1, "CustomName", NULL);
+            if (!name || !name[0]) name = i18n(default_container_key(id, n == 2));
+            const char *fmt = i18n("container.isLocked");
+            const char *p = strstr(fmt, "%s");
+            int skip = 2;
+            if (!p && (p = strstr(fmt, "%1$s"))) skip = 4;
+            char msg[256];
+            if (p) snprintf(msg, sizeof msg, "%.*s%s%s", (int)(p - fmt), fmt, name, p + skip);
+            else snprintf(msg, sizeof msg, "%s", fmt);
+            player_send_status_message(player, msg, 1);        /* ChatType.GAME_INFO */
+            world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "block.chest.locked", SC_BLOCKS, 1.0f, 1.0f);
+            return 0;
+        }
+    }
+    for (int k = 0; k < n; k++) tile_fill_loot(w, pos[k][0], pos[k][1], pos[k][2], player);
+    return 1;
+}
+
+/* Container.calcRedstoneFromInventory over one or two tiles (InventoryLargeChest: 54 slots). */
+static int calc_redstone(World *w, const int pos[][3], int ntiles, int per_tile) {
+    int any = 0, total = ntiles * per_tile;
+    float f = 0.0f;
+    for (int k = 0; k < ntiles; k++) {
+        tile_fill_loot(w, pos[k][0], pos[k][1], pos[k][2], NULL);   /* getStackInSlot -> fillWithLoot(null) */
+        ItemStack s[27];
+        memset(s, 0, sizeof s);
+        tile_items_load(tile_get(w, pos[k][0], pos[k][1], pos[k][2]), s, per_tile);
+        for (int i = 0; i < per_tile; i++) {
+            if (!stack_empty(&s[i])) {
+                int lim = stack_max_size(&s[i]);          /* Math.min(getInventoryStackLimit() = 64, maxStackSize) */
+                f += (float)s[i].count / (float)(lim < 64 ? lim : 64);
+                any++;
+            }
+            stack_free(&s[i]);
+        }
+    }
+    f /= (float)total;
+    return (int)floor(f * 14.0f) + (any > 0 ? 1 : 0);
+}
+
+/* BlockContainer.getComparatorInputOverride / Container.calcRedstone. Chests use BlockChest.getContainer, which
+ * merges the adjacent chest of the same type into an InventoryLargeChest (the caller has already checked that the
+ * chest is not blocked). */
+int tile_comparator_output(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    int bid = BS_ID(world_get_state(w, x, y, z));
+    int chest = bid == ID_CHEST || bid == ID_TRAPPED_CHEST;
+    if (!t && !chest) return -1;                 /* a chest half without NBT yet may still pair with a full half */
+    int slots = chest ? 27 : te_slots(nbt_string(t, "id", ""));
+    if (slots > 0 && slots <= 27) {
+        int pos[2][3] = {{x, y, z}, {0, 0, 0}};
+        int n = 1;
+        if (bid == ID_CHEST || bid == ID_TRAPPED_CHEST) {
+            /* BlockChest.getContainer iterates EnumFacing.Plane.HORIZONTAL (N, E, S, W); the first half found is the
+             * one whose inventory comes first, which does not change the signal. */
+            static const int dx[4] = {0, 1, 0, -1}, dz[4] = {-1, 0, 1, 0};
+            for (int i = 0; i < 4; i++) {
+                if (BS_ID(world_get_state(w, x + dx[i], y, z + dz[i])) != bid) continue;
+                pos[1][0] = x + dx[i]; pos[1][1] = y; pos[1][2] = z + dz[i];
+                n = 2;
+                break;
+            }
+        }
+        return calc_redstone(w, (const int (*)[3])pos, n, slots);
+    }
+    if (!strcmp(nbt_string(t, "id", ""), "minecraft:jukebox")) {
+        /* BlockJukebox.getComparatorInputOverride: record item id + 1 - id(RECORD_13) */
+        Nbt *rec = nbt_get(t, "RecordItem");
+        if (!rec) return 0;
+        ItemStack s = stack_from_nbt(rec);
+        int v = s.id >= 2256 ? s.id - 2256 + 1 : 0;
+        stack_free(&s);
+        return v;
+    }
+    return 0;
+}
+
+/* InventoryHelper.dropInventoryItems (BlockContainer.breakBlock of chests, dispensers, hoppers, furnaces, brewing
+ * stands); getStackInSlot rolls a pending loot table first. */
+void tile_drop_inventory(World *w, int x, int y, int z) {
+    tile_fill_loot(w, x, y, z, NULL);
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t) return;
+    Nbt *items = nbt_get(t, "Items");
+    for (int i = 0; items && i < items->count; i++) {
+        ItemStack s = stack_from_nbt(items->children[i]);
+        if (stack_empty(&s)) { stack_free(&s); continue; }
+        /* InventoryHelper.spawnItemStack */
+        float fx = jr_next_float(&w->rand) * 0.8f + 0.1f, fy = jr_next_float(&w->rand) * 0.8f + 0.1f, fz = jr_next_float(&w->rand) * 0.8f + 0.1f;
+        while (s.count > 0) {
+            int n = jr_next_int_n(&w->rand, 21) + 10;
+            if (n > s.count) n = s.count;
+            ItemStack part = stack_copy(&s);
+            part.count = n;
+            s.count -= n;
+            Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
+            Entity *e = entity_spawn_item(w, x + fx, y + fy, z + fz, part);
+            e->motionX = jr_next_gaussian(&w->rand) * (double)0.05f;
+            e->motionY = jr_next_gaussian(&w->rand) * (double)0.05f + (double)0.2f;
+            e->motionZ = jr_next_gaussian(&w->rand) * (double)0.05f;
+        }
+        stack_free(&s);
+    }
+    Nbt *empty = nbt_new(TAG_LIST, "Items");
+    empty->list_type = TAG_COMPOUND;
+    nbt_add(t, empty);
+    mark_dirty(w, x, z);
+}
+
+void tile_set_custom_name(World *w, int x, int y, int z, const char *name) {
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t || !name) return;
+    nbt_set_string(t, "CustomName", name);
+    mark_dirty(w, x, z);
+}
+
+ItemStack tile_jukebox_get_record(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    Nbt *rec = t ? nbt_get(t, "RecordItem") : NULL;
+    if (!rec) { ItemStack e = {0}; return e; }
+    return stack_from_nbt(rec);
+}
+
+void tile_jukebox_set_record(World *w, int x, int y, int z, ItemStack s) {
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return;
+    if (stack_empty(&s)) {
+        Nbt *placeholder = nbt_new(TAG_COMPOUND, "RecordItem");
+        nbt_add(t, placeholder);
+        /* remove it by replacing with an empty compound then deleting */
+        for (int i = 0; i < t->count; i++)
+            if (t->children[i] == placeholder) { nbt_free(placeholder); memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1)); t->count--; break; }
+    } else {
+        nbt_add(t, stack_to_nbt(&s, "RecordItem"));
+    }
+    mark_dirty(w, x, z);
+}
+
+int tile_bed_color(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    return t ? (int)nbt_int(t, "color", 14) : -1;
+}
+
+ItemStack tile_banner_item(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    int base = t ? (int)nbt_int(t, "Base", 0) : 0;
+    ItemStack s = stack_make(425, 1, base);
+    Nbt *pat = t ? nbt_get(t, "Patterns") : NULL;
+    if (pat && pat->count > 0) {
+        s.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *bet = nbt_add(s.tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
+        Nbt *copy = nbt_clone(pat);
+        free(copy->name);
+        copy->name = xstrdup("Patterns");
+        nbt_add(bet, copy);
+    }
+    return s;
+}
+
+int tile_flower_pot_contents(World *w, int x, int y, int z, int *damage) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t) return -1;
+    *damage = (int)nbt_int(t, "Data", 0);
+    Nbt *item = nbt_get(t, "Item");
+    if (!item) return 0;
+    if (item->type == TAG_STRING) {
+        const Item *it = item_by_name(item->str);
+        return it ? it->id : 0;
+    }
+    return (int)item->v.i;
+}
+
+void tile_flower_pot_set(World *w, int x, int y, int z, int item_id, int damage) {
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return;
+    const Item *it = item_by_id(item_id);
+    char name[128];
+    snprintf(name, sizeof name, "minecraft:%s", it && item_id ? it->name : "air");
+    nbt_set_string(t, "Item", name);
+    nbt_set_int(t, TAG_INT, "Data", damage);
+    mark_dirty(w, x, z);
+}
+
+int tile_skull_type(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    return t ? (int)nbt_int(t, "SkullType", 0) : -1;
+}
+
+Nbt *tile_skull_owner(World *w, int x, int y, int z) {
+    /* Returns a copy the caller owns: the tile entity (and its Owner) is freed when the block is removed, so the
+     * compound must not be shared with a dropped item (TileEntitySkull.getPlayerProfile + NBTUtil.writeGameProfile). */
+    Nbt *t = tile_get(w, x, y, z);
+    Nbt *o = t ? nbt_get(t, "Owner") : NULL;
+    return o && o->type == TAG_COMPOUND ? nbt_clone(o) : NULL;
+}
+
+/* tile_shulker_animation_status / tile_shulker_progress / tile_shulker_on_harvested: tile_tick.c */
+
+static void copy_tag_as(Nbt *dst, const Nbt *src, const char *name) {
+    Nbt *c = nbt_clone(src);
+    free(c->name);
+    c->name = xstrdup(name);
+    nbt_add(dst, c);
+}
+
+/* BlockShulkerBox.breakBlock: if TileEntityShulkerBox.shouldDrop() (not broken by a creative player, or non-empty,
+ * or named, or still holding a loot table) the box drops with BlockEntityTag = saveToNbt (LootTable instead of Items
+ * while unrolled, CustomName, Lock) - an empty compound for an empty box - and the name as the display name. */
+int tile_shulker_make_drop(World *w, int x, int y, int z, int block_id, ItemStack *out) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t) return -1;
+    Nbt *items = nbt_get(t, "Items");
+    Nbt *loot = nbt_get(t, "LootTable");
+    const char *name = nbt_string(t, "CustomName", NULL);
+    if (name && !name[0]) name = NULL;                                  /* hasCustomName */
+    int nonempty = items && items->type == TAG_LIST && items->count > 0;
+    if (tile_shulker_destroyed_by_creative(w, x, y, z) && !nonempty && !name && !loot) return 0;
+    *out = stack_make(block_id, 1, 0);
+    out->tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *bet = nbt_add(out->tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
+    if (loot) {                                                         /* checkLootAndWrite */
+        copy_tag_as(bet, loot, "LootTable");
+        if (nbt_int(t, "LootTableSeed", 0) != 0) nbt_set_int(bet, TAG_LONG, "LootTableSeed", nbt_int(t, "LootTableSeed", 0));
+    } else if (nonempty) {
+        copy_tag_as(bet, items, "Items");
+    }
+    if (name) nbt_set_string(bet, "CustomName", name);
+    const Nbt *lock = nbt_get(t, "Lock");
+    if (lock && lock->type == TAG_STRING && lock->str && lock->str[0]) nbt_set_string(bet, "Lock", lock->str);
+    if (name) {
+        Nbt *disp = nbt_add(out->tag, nbt_new(TAG_COMPOUND, "display"));
+        nbt_set_string(disp, "Name", name);
+    }
+    return 1;
+}
+
+/* ItemBlock.setTileEntityNBT + bed/banner/skull specifics */
+int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *st, int extra) {
+    (void)player;
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return 0;
+    int bid = BS_ID(world_get_state(w, x, y, z));
+    if (bid == ID_BED) nbt_set_int(t, TAG_INT, "color", st->damage & 15);
+    if (bid == ID_STANDING_BANNER || bid == ID_WALL_BANNER) nbt_set_int(t, TAG_INT, "Base", st->damage & 15);
+    if (bid == ID_SKULL) {
+        nbt_set_int(t, TAG_BYTE, "SkullType", st->damage & 255);
+        nbt_set_int(t, TAG_BYTE, "Rot", extra & 255);
+        Nbt *owner = st->tag ? nbt_get(st->tag, "SkullOwner") : NULL;
+        if (owner && owner->type == TAG_COMPOUND) { Nbt *c = nbt_clone(owner); free(c->name); c->name = xstrdup("Owner"); nbt_add(t, c); }
+    }
+    /* ItemBlock.setTileEntityNBT runs before Block.onBlockPlacedBy, so a display name wins over BlockEntityTag. */
+    Nbt *bet = st->tag ? nbt_get(st->tag, "BlockEntityTag") : NULL;
+    int merged = bet && bet->type == TAG_COMPOUND;
+    for (int i = 0; merged && i < bet->count; i++) {
+        const char *n = bet->children[i]->name;
+        if (!n || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z")) continue;
+        nbt_add(t, nbt_clone(bet->children[i]));
+    }
+    int cmd = bid == 137 || bid == 210 || bid == 211;   /* command_block, repeating_command_block, chain_command_block */
+    if (cmd && !merged) {
+        /* BlockCommandBlock.onBlockPlacedBy without a BlockEntityTag: TrackOutput from the sendCommandFeedback rule,
+         * auto only for the chain command block */
+        const char *fb = w->info.game_rules ? nbt_string(w->info.game_rules, "sendCommandFeedback", "true") : "true";
+        nbt_set_int(t, TAG_BYTE, "TrackOutput", strcmp(fb, "false") != 0);
+        nbt_set_int(t, TAG_BYTE, "auto", bid == 211);
+    }
+    if (st->tag) {
+        /* onBlockPlacedBy name copies: BlockChest / Furnace / Dispenser(+Dropper) / Hopper / BrewingStand /
+         * ShulkerBox (every container with slots), BlockEnchantmentTable, BlockBeacon, BlockCommandBlock; the
+         * banner takes it in TileEntityBanner.setItemValues. */
+        Nbt *disp = nbt_get(st->tag, "display");
+        const char *name = disp ? nbt_string(disp, "Name", NULL) : NULL;
+        int named_kind = te_slots(nbt_string(t, "id", "")) > 0 || bid == 116 /* enchanting_table */ || bid == ID_BEACON || cmd ||
+                         bid == ID_STANDING_BANNER || bid == ID_WALL_BANNER;
+        if (name && named_kind) nbt_set_string(t, "CustomName", name);
+    }
+    mark_dirty(w, x, z);
+    return merged;
+}

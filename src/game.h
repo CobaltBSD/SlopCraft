@@ -1,0 +1,109 @@
+/* game.h - the client (net.minecraft.client.Minecraft): main loop state, screens, world session. */
+#ifndef SC_GAME_H
+#define SC_GAME_H
+
+#include "world.h"
+#include "player.h"
+#include "options.h"
+#include "platform.h"
+
+typedef struct Screen Screen;
+typedef struct Game Game;
+
+/* GuiScreen vtable. Coordinates are in scaled GUI pixels (ScaledResolution). */
+typedef struct ScreenClass {
+    const char *name;
+    void (*init)(Screen *s, Game *g);                        /* initGui: (re)layout; called on open and resize */
+    void (*draw)(Screen *s, Game *g, int mouse_x, int mouse_y, float partial);
+    void (*tick)(Screen *s, Game *g);                        /* updateScreen, 20 Hz */
+    void (*key)(Screen *s, Game *g, int key, uint32_t chr);  /* keyTyped: key = KEY_* or 0 with chr for text */
+    void (*mouse_down)(Screen *s, Game *g, int x, int y, int button);
+    void (*mouse_up)(Screen *s, Game *g, int x, int y, int button);
+    void (*mouse_drag)(Screen *s, Game *g, int x, int y, int button);
+    void (*wheel)(Screen *s, Game *g, int delta);
+    void (*close)(Screen *s, Game *g);                       /* onGuiClosed; free s->data */
+    int  pauses_game;                                        /* doesGuiPauseGame */
+} ScreenClass;
+
+struct Screen {
+    const ScreenClass *cls;
+    int width, height;          /* scaled size */
+    void *data;
+};
+
+typedef struct ChatLine { char text[512]; int created_tick; int id; } ChatLine;   /* id: GuiNewChat chatLineID, 0 = none */
+
+struct Game {
+    int running;
+    char root[1024];            /* game directory root containing libraries/, assets/, 1.12.2/ */
+    char game_dir[1100];        /* <root>/1.12.2 */
+    int display_width, display_height;
+    int scale_factor, scaled_width, scaled_height;   /* ScaledResolution */
+    int focused;
+    World *world;
+    Player *player;
+    Screen *screen;             /* NULL when in game */
+    int in_game_has_focus;
+    double tick_accum;
+    int64_t ticks;
+    float partial;
+    int left_click_counter, right_click_delay_timer;
+    RayHit hit;                 /* objectMouseOver */
+    int fps, frame_counter;
+    unsigned frame_id, chunk_req_frame;   /* chunk loading runs at most once per rendered frame */
+    int saving;                           /* an incremental autosave sweep is in progress */
+    int death_announced;                  /* the death message for the current death is in chat */
+    double fps_time;
+    int debug_fps_quads;
+    ChatLine chat[100];
+    int chat_count;
+    char status_message[256];
+    int status_message_time;
+    char title_overlay[256];    /* action bar */
+    int title_overlay_time;
+    int hotbar_highlight_ticks;
+    int prev_hotbar_item;
+    int is_game_paused;
+    int autosave_timer;
+    char world_folder[256];     /* folder name under saves/ */
+    int stats_open_container;   /* gui kind of open container or -1 */
+};
+
+extern Game g_game;
+
+/* screen management (Minecraft.displayGuiScreen) */
+void game_display_screen(Game *g, Screen *s);   /* NULL closes to game (or main menu when no world) */
+Screen *screen_new(const ScreenClass *cls, void *data);
+
+/* worlds */
+int  game_load_world(Game *g, const char *folder_name);   /* folder under saves/ */
+int  game_create_world(Game *g, const char *folder_name, const char *display_name, int64_t seed, int game_type, const char *generator);
+/* Full GuiCreateWorld settings (hardcore, cheats, structures, bonus chest, generator options) */
+int  game_create_world_with(Game *g, const char *folder_name, const char *display_name, const WorldSettings *ws);
+void game_leave_world(Game *g);                           /* saves & returns to main menu */
+void game_chat(Game *g, const char *fmt, ...);
+/* WorldClient.updateBlocks: the cave mood sound walk (called by run_tick); world_client_ambience_ticks reads
+ * ambienceTicks and sets it when set >= 0 (tests) */
+void world_client_update_blocks(Game *g);
+int  world_client_ambience_ticks(int set);
+/* GuiNewChat.printChatMessageWithOptionalDeletion: removes the earlier lines with the same non-zero id first */
+void game_chat_id(Game *g, int id, const char *text);
+void game_run_command(Game *g, const char *line);         /* "/gamemode 1" etc. */
+void game_screenshot(Game *g);
+
+/* screens implemented in gui_screens*.c */
+Screen *screen_main_menu(void);
+Screen *screen_world_select(void);
+Screen *screen_create_world(void);
+Screen *screen_pause(void);
+Screen *screen_options(Screen *parent);
+Screen *screen_video_settings(Screen *parent);
+Screen *screen_controls(Screen *parent);
+Screen *screen_chat(const char *initial);
+Screen *screen_inventory(void);            /* survival inventory or creative inventory depending on game mode */
+Screen *screen_container(int gui_kind, int x, int y, int z);
+Screen *screen_sign_editor(int x, int y, int z);
+Screen *screen_game_over(void);
+Screen *screen_loading(const char *title);
+
+#endif

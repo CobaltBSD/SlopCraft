@@ -1,0 +1,1130 @@
+\chapter{Items, recipes and loot}
+\label{ch:items}
+\begingroup\sloppy
+
+This chapter covers everything a player can hold: the item registry and the item stack, durability, mining and
+attack values, food, the use actions (eating, drinking, drawing a bow, blocking), what each item does when it is used
+on a block or in the air, the model property overrides and the enchantment glint, enchantments and the enchanting
+table, names and tooltips, crafting and smelting, loot tables, and the NBT of maps and books.
+
+The code lives in \src{item.c} (registry, stacks, mining, placement, right-click behaviour, names and tooltips),
+\src{item\_use.c} (the active hand), \src{item\_props.c} (model property getters), \src{item\_models.c} (the
+generated item-to-model table), \src{render\_glint.c}, \src{crafting.c} (recipes, smelting, fuel, furnace ticking),
+\src{loot.c}, \src{maps.c} and \src{gui\_book.c} (maps and books), and the enchantment half of \src{gui\_enchant.c}.
+Items whose use creates an entity --- boats, minecarts, spawn eggs, paintings, item frames, armour stands, end
+crystals, leads, throwables, fishing rods, fireworks --- are dispatched to the entity system
+(\src{mobs\_misc.c} and \src{projectiles.c}); only their item half is described here, and the entities themselves are
+in Chapter~\ref{ch:entities}.
+
+\section{The item registry}
+
+\subsection{Items}
+
+An item is a \texttt{struct Item} (\src{item.h}) with the fields vanilla's \java{Item} and its subclasses carry:
+
+\begin{longtable}{@{}p{0.28\linewidth}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Field} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{id} & numeric id: blocks keep their block id (0--255), items use 256--453 and the records 2256--2267 \\
+\texttt{name} & registry path, e.g.\ \texttt{iron\_pickaxe} (the namespace is always \texttt{minecraft}) \\
+\texttt{translation\_key} & \texttt{item.pickaxeIron}, \texttt{tile.stone}; the banner item uses \texttt{tile.banner} as vanilla does \\
+\texttt{cls} & the \texttt{ItemClass} hook table (below) \\
+\texttt{kind} & coarse class: generic, block, tool, food, armour, other \\
+\texttt{max\_stack}, \texttt{max\_damage}, \texttt{has\_subtypes} & \java{getItemStackLimit}, \java{getMaxDamage}, \java{getHasSubtypes} \\
+\texttt{block} & the placed block for \java{ItemBlock} subclasses \\
+\texttt{tool\_level}, \texttt{efficiency}, \texttt{attack\_damage} & from the tool material \\
+\texttt{food\_amount}, \texttt{saturation} & \java{ItemFood} values \\
+\texttt{armor\_slot}, \texttt{armor\_amount} & \java{EntityEquipmentSlot} index (0 feet \ldots\ 3 head) and damage reduction \\
+\bottomrule
+\end{longtable}
+
+A private extension (\texttt{ItemX} in \src{item.c}) adds the internal class tag (one of about fifty, standing in for
+vanilla's subclasses: \texttt{T\_PICKAXE}, \texttt{T\_SLAB}, \texttt{T\_BUCKET}, \ldots), two class arguments (block
+ids, material index, name mapper), enchantability, attack speed, armour toughness and the always-edible flag. The
+\texttt{ItemClass} table holds the virtual methods: \java{onItemUse}, \java{onItemRightClick},
+\java{getDestroySpeed}, \java{canHarvestBlock}, \java{getItemStackLimit}, \java{getHasSubtypes} and
+\java{ItemBlock.getMetadata}. Every item currently shares one class table whose functions switch on the class tag.
+
+\java{Item.registerItems} is reproduced as two tables. \texttt{BLOCK\_ITEMS} lists the 170 block items (including
+\texttt{air}, id 0, which is registered as the item of air like \java{ItemAir}); the sixteen shulker boxes (219--234)
+and sixteen glazed terracottas (235--250) are generated in a loop from the colour names. \texttt{ITEMS} lists the 209
+plain items. That gives 411 registered names, the same set as vanilla, and the order of the tables is the vanilla
+registration order. Registering an id twice is a fatal error.
+
+Lookups follow vanilla. \texttt{item\_by\_name} accepts \texttt{minecraft:stone}, \texttt{stone} and
+\texttt{MINECRAFT:Stone} (a \java{ResourceLocation} lowercases both parts), rejects any other namespace, and falls
+back to a numeric id for an unprefixed number (\java{Item.getByNameOrId}). \texttt{item\_from\_block} returns the air
+item for blocks that have no item (\java{Item.getItemFromBlock}), so code that turns blocks into drops or pick-block
+stacks sees an empty stack rather than a null.
+
+\subsection{Item stacks}
+
+\begin{lstlisting}
+struct ItemStack { int id; int count; int damage; Nbt *tag; int animations_to_go; };
+\end{lstlisting}
+
+The stack is a value type. \texttt{damage} is vanilla's \texttt{itemDamage}: the metadata of items with subtypes and
+the wear of damageable items. \texttt{animations\_to\_go} is \texttt{animationsToGo}, the client-only counter of the
+hotbar ``pop'' when items enter a slot; it is kept by copies, never saved and ignored by comparisons. A stack is empty when its id is 0 or its count is not positive, the two conditions of
+\java{ItemStack.isEmpty} that can arise here; there is no shared \texttt{EMPTY} singleton, so any zeroed struct is
+empty. \texttt{stack\_make} clamps a negative damage to 0 as \java{setItemDamage} does; \texttt{stack\_copy} deep-copies
+the tag and \texttt{stack\_free} releases it and zeroes the struct. Stacks own their tag.
+
+On disk a stack is the usual compound:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Key} & \textbf{Type} & \textbf{Content} \\
+\midrule
+\endhead
+\texttt{id} & string & \texttt{minecraft:<name>}, \texttt{minecraft:air} for an unknown item \\
+\texttt{Count} & byte & count, truncated to a signed byte \\
+\texttt{Damage} & short & damage; negative values read as 0 \\
+\texttt{tag} & compound & optional; copied verbatim \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{numeric item ids are accepted when reading}
+\java{ItemStack(NBTTagCompound)} only accepts a string \texttt{id}; a numeric id (the pre-1.8 format) reads as air.
+\texttt{stack\_from\_nbt} also accepts a numeric \texttt{id} of any integer type, so a very old or hand-edited save that
+still has numeric ids keeps its items here where vanilla would drop them. Stacks are always written with string ids.
+\end{deviation}
+
+\subsection{Stack sizes and merging}
+
+\texttt{stack\_max\_size} asks the item class, which returns the registered size. Most items stack to 64; the
+exceptions are:
+
+\begin{longtable}{@{}p{0.12\linewidth}p{0.82\linewidth}@{}}
+\toprule
+\textbf{Size} & \textbf{Items} \\
+\midrule
+\endhead
+16 & sign, bucket, snowball, egg, ender pearl, written book, armour stand, banner \\
+1 & every tool, weapon and armour piece, bow, fishing rod, carrot on a stick, shears, flint and steel, shield,
+    elytra, water/lava/milk bucket, mushroom/rabbit/beetroot stew, cake, bed, saddle, boats and minecarts, potions
+    (all three kinds), writable book, enchanted book, horse armour, totem, knowledge book, records, the sixteen
+    shulker boxes \\
+\bottomrule
+\end{longtable}
+
+\texttt{stack\_is\_stackable} is \java{ItemStack.isStackable}: the limit is above 1 and the stack is not a damaged
+damageable item. \texttt{stack\_can\_merge} requires the same id, equal damage when the item has subtypes, equal tags
+(\java{areItemStackTagsEqual}: both absent, or structurally equal compounds) and a stackable stack. Tag equality is a
+deep comparison: numbers by value, lists element by element, compounds key by key regardless of order.
+
+\section{Durability}
+
+\subsection{Materials}
+
+Tools take their numbers from \java{Item.ToolMaterial}:
+
+\begin{longtable}{@{}lrrrrr@{}}
+\toprule
+\textbf{Material} & \textbf{Harvest level} & \textbf{Uses} & \textbf{Efficiency} & \textbf{Damage bonus} & \textbf{Enchantability} \\
+\midrule
+\endhead
+wood    & 0 & 59   & 2.0  & 0.0 & 15 \\
+stone   & 1 & 131  & 4.0  & 1.0 & 5 \\
+iron    & 2 & 250  & 6.0  & 2.0 & 14 \\
+diamond & 3 & 1561 & 8.0  & 3.0 & 10 \\
+gold    & 0 & 32   & 12.0 & 0.0 & 22 \\
+\bottomrule
+\end{longtable}
+
+Armour takes its numbers from \java{ItemArmor.ArmorMaterial}. Durability is the material factor times the slot base
+13 (boots), 15 (leggings), 16 (chestplate) or 11 (helmet). Durability and armour points are given for boots,
+leggings, chestplate and helmet in that order:
+
+\begin{longtable}{@{}lrllrr@{}}
+\toprule
+\textbf{Material} & \textbf{Factor} & \textbf{Durability} & \textbf{Armour} & \textbf{Ench.} & \textbf{Tough.} \\
+\midrule
+\endhead
+leather   & 5  & 65 / 75 / 80 / 55     & 1 / 2 / 3 / 1 & 15 & 0 \\
+chainmail & 15 & 195 / 225 / 240 / 165 & 1 / 4 / 5 / 2 & 12 & 0 \\
+iron      & 15 & 195 / 225 / 240 / 165 & 2 / 5 / 6 / 2 & 9  & 0 \\
+gold      & 7  & 91 / 105 / 112 / 77   & 1 / 3 / 5 / 2 & 25 & 0 \\
+diamond   & 33 & 429 / 495 / 528 / 363 & 3 / 6 / 8 / 3 & 10 & 2 \\
+\bottomrule
+\end{longtable}
+
+The remaining damageable items are the bow (384), fishing rod (64), flint and steel (64), shears (238), carrot on a
+stick (25), shield (336) and elytra (432). A stack breaks when its damage \emph{exceeds} the maximum, so an item with
+maximum damage $n$ survives $n$ points of wear and breaks on the next, exactly as vanilla.
+
+\subsection{Taking damage}
+
+\texttt{stack\_damage\_item(stack, amount, entity)} is \java{ItemStack.damageItem} with
+\java{attemptDamageItem} inlined:
+
+\begin{enumerate}[nosep]
+  \item Nothing happens if the entity is a player in creative mode, or if the stack is not damageable
+        (\java{isItemStackDamageable}: a maximum damage above 0 and no \texttt{Unbreakable} byte set in the tag).
+  \item If \texttt{amount} is positive and the stack has Unbreaking (enchantment 34) at level $L$, each point is
+        rolled separately (\java{EnchantmentDurability.negateDamage}): for an \java{ItemArmor} a
+        \texttt{nextFloat() < 0.6} first lets the point through unconditionally; otherwise the point is negated when
+        \texttt{nextInt(L+1) > 0}. The negated points are subtracted, and if nothing remains the call ends. A tool
+        with Unbreaking III therefore loses on average one point in four; armour loses 0.6 + 0.4/4 = 70\,\% of
+        its points. The elytra is not \java{ItemArmor} and uses the tool rule.
+  \item The damage is added and the \texttt{item\_durability\_changed} advancement trigger fires for a player.
+  \item If the damage now exceeds the maximum, \java{EntityLivingBase.renderBrokenItemStack} runs (the
+        \texttt{entity.item.break} sound at pitch $0.8 + 0.4r$ and five item-crack particles from the eyes), the
+        count drops by one and the damage resets to 0. The caller clears the stack when the count reaches zero.
+\end{enumerate}
+
+\begin{deviation}{durability rolls use the world's random generator}
+Vanilla draws the Unbreaking rolls from the holding entity's own \texttt{Random} (\java{getRNG()}); here they come from
+the world's generator (a module-level generator is used when no entity is given). The distribution is the same; only
+the sequence of other random events sharing the world generator shifts. The same holds for the eating particles and
+sounds of the active hand (\ref{sec:items-use}), which vanilla draws from the entity generator and
+\texttt{Math.random}.
+\end{deviation}
+
+What costs durability, and how much:
+
+\begin{longtable}{@{}p{0.42\linewidth}p{0.52\linewidth}@{}}
+\toprule
+\textbf{Action} & \textbf{Wear} \\
+\midrule
+\endhead
+breaking a block with a pickaxe, axe or shovel & 1, only if the block's hardness is not 0 (\java{ItemTool.onBlockDestroyed}) \\
+breaking a block with a sword & 2 if the hardness is not 0 \\
+breaking any block with shears & 1, whatever the block \\
+hitting an entity with a pickaxe, axe or shovel & 2 (\java{ItemTool.hitEntity}) \\
+hitting an entity with a sword or hoe & 1 \\
+tilling with a hoe, making a path with a shovel & 1 \\
+using flint and steel on a block & 1, even when nothing was lit \\
+shooting a bow & 1 \\
+reeling in a fishing rod & 0 for an empty reel; 1 for a catch; 3 for an item or 5 for an entity on the hook; 2
+  if the bobber is stuck in the ground \\
+boosting a pig with a carrot on a stick & 7 \\
+blocking with a shield & see Chapter~\ref{ch:entities} \\
+wearing armour & see Chapter~\ref{ch:entities} \\
+\bottomrule
+\end{longtable}
+
+The inventory draws the durability bar for every damaged stack of a damageable item without \texttt{Unbreakable}: a 13-pixel bar whose length is
+$\mathrm{round}(13 - 13\,d/m)$ and whose hue is $\max(0, (m-d)/m)/3$ in HSV, over a black two-pixel background.
+
+\section{Mining and harvesting}
+
+\texttt{stack\_destroy\_speed} and \texttt{stack\_can\_harvest} dispatch to the class:
+
+\begin{longtable}{@{}p{0.12\linewidth}p{0.48\linewidth}p{0.34\linewidth}@{}}
+\toprule
+\textbf{Class} & \textbf{Destroy speed} & \textbf{Can harvest} \\
+\midrule
+\endhead
+pickaxe & efficiency on rock, iron and anvil material and on the 27 blocks of \java{ItemPickaxe.EFFECTIVE\_ON}; else 1 &
+  obsidian needs level 3; diamond and emerald ore and block, gold ore and block, redstone ore (lit or not) need 2;
+  iron ore and block, lapis ore and block need 1; any other rock, iron or anvil material yes \\
+axe & efficiency on wood, plants and vine material and on the 11 blocks of \java{ItemAxe.EFFECTIVE\_ON}; else 1 & no \\
+shovel & efficiency on the 12 blocks of \java{ItemSpade.EFFECTIVE\_ON} (clay, dirt, farmland, grass, gravel,
+  mycelium, sand, snow, snow layer, soul sand, grass path, concrete powder); else 1 & snow and snow layer \\
+sword & 15 on cobweb; 1.5 on plants, vine, coral, leaves and gourd material; else 1 & cobweb \\
+shears & 15 on cobweb and leaves material; 5 on wool; else 1 & cobweb, redstone wire, tripwire \\
+other & 1 & no \\
+\bottomrule
+\end{longtable}
+
+The player's dig speed (\java{EntityPlayer.getDigSpeed}, in \src{player.c}) starts from that value; if it is above
+1 and the held stack has Efficiency $e$, $e^2+1$ is added. Haste multiplies by $1 + 0.2(a+1)$ for amplifier $a$,
+Mining Fatigue by 0.3, 0.09, 0.0027 or $8.1\times10^{-4}$ for amplifiers 0, 1, 2 and 3 or more; being under water
+without Aqua Affinity on the helmet divides by 5, and so does not standing on the ground. The per-tick progress is
+the dig speed divided by the block hardness and by 30 when the player can harvest the block (the block's material does
+not require a tool, or the held item can harvest it), by 100 otherwise; negative hardness means unbreakable.
+Harvesting then applies Silk Touch (the block's own item where \java{canSilkHarvest} allows it) or Fortune; that part
+is described with the blocks in Chapter~\ref{ch:blocks}.
+
+\subsection{Attack values}
+
+Weapons and tools carry the main-hand attribute modifiers of vanilla. The table gives the modifier; the tooltip adds
+the player's base attack damage 1 and base attack speed 4, so a diamond sword reads ``7 Attack Damage, 1.6 Attack
+Speed''.
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Class} & \textbf{Attack damage modifier} & \textbf{Attack speed modifier} \\
+\midrule
+\endhead
+sword   & $3 + b$ & $-2.4$ \\
+pickaxe & $1 + b$ & $-2.8$ \\
+shovel  & $1.5 + b$ & $-3.0$ \\
+axe     & 6, 8, 8, 8, 6 (wood, stone, iron, diamond, gold) & $-3.2$, $-3.2$, $-3.1$, $-3.0$, $-3.0$ \\
+hoe     & 0 & $b + 1 - 4$ \\
+\bottomrule
+\end{longtable}
+
+Here $b$ is the material's damage bonus. The axe values replace the material bonus, as \java{ItemAxe} does.
+
+\section{Food}
+
+Food values come from the \java{ItemFood} constructors in \java{Item.registerItems}; the fish values from
+\java{ItemFishFood.FishType}:
+
+\begin{longtable}{@{}lrr@{\hspace{2em}}lrr@{}}
+\toprule
+\textbf{Item} & \textbf{Food} & \textbf{Sat.} & \textbf{Item} & \textbf{Food} & \textbf{Sat.} \\
+\midrule
+\endhead
+apple & 4 & 0.3 & cooked porkchop & 8 & 0.8 \\
+bread & 5 & 0.6 & raw porkchop & 3 & 0.3 \\
+golden apple (both) & 4 & 1.2 & steak & 8 & 0.8 \\
+mushroom stew & 6 & 0.6 & raw beef & 3 & 0.3 \\
+rabbit stew & 10 & 0.6 & cooked chicken & 6 & 0.6 \\
+beetroot soup & 6 & 0.6 & raw chicken & 2 & 0.3 \\
+cookie & 2 & 0.1 & cooked mutton & 6 & 0.8 \\
+melon slice & 2 & 0.3 & raw mutton & 2 & 0.3 \\
+carrot & 3 & 0.6 & cooked rabbit & 5 & 0.6 \\
+golden carrot & 6 & 1.2 & raw rabbit & 3 & 0.3 \\
+potato & 1 & 0.3 & cooked cod & 5 & 0.6 \\
+baked potato & 5 & 0.6 & cooked salmon & 6 & 0.8 \\
+poisonous potato & 2 & 0.3 & raw cod, raw salmon & 2 & 0.1 \\
+pumpkin pie & 8 & 0.3 & clownfish, pufferfish & 1 & 0.1 \\
+beetroot & 1 & 0.6 & rotten flesh & 4 & 0.1 \\
+chorus fruit & 4 & 0.3 & spider eye & 2 & 0.8 \\
+\bottomrule
+\end{longtable}
+
+Eating applies \java{FoodStats.addStats}: the food level becomes $\min(f + n, 20)$ and saturation
+$\min(s + 2 n \sigma, f')$, where $n$ and $\sigma$ are the table values and $f'$ the new food level. The
+\texttt{entity.player.burp} sound follows (volume 0.5, pitch $0.9 + 0.1r$), then the item's effects:
+
+\begin{longtable}{@{}p{0.26\linewidth}p{0.68\linewidth}@{}}
+\toprule
+\textbf{Item} & \textbf{Effect} \\
+\midrule
+\endhead
+golden apple & Regeneration II for 5\,s, then Absorption I for 2\,min \\
+enchanted golden apple & Regeneration II 20\,s, Resistance I 5\,min, Fire Resistance I 5\,min, Absorption IV 2\,min \\
+pufferfish & Poison IV 60\,s, Hunger III 15\,s, Nausea II 15\,s \\
+raw chicken & Hunger I 30\,s with probability 0.3 \\
+rotten flesh & Hunger I 30\,s with probability 0.8 \\
+spider eye & Poison I 5\,s (a \texttt{nextFloat() < 1.0} draw is still made) \\
+poisonous potato & Poison I 5\,s with probability 0.6 \\
+chorus fruit & up to 16 attempts to teleport within $\pm8$ blocks horizontally and $-8$ to $+7$ vertically (clamped
+  to 0--255), dismounting first; a successful attempt plays \texttt{item.chorus\_fruit.teleport} at both ends. A
+  20-tick cooldown follows either way. \\
+\bottomrule
+\end{longtable}
+
+The probability draws use the world generator, as \java{ItemFood.onFoodEaten} uses \texttt{world.rand}. Golden
+apples and chorus fruit can be eaten at full hunger (\java{setAlwaysEdible}); other food only when the food level is
+below 20. A creative player cannot start eating at all (\java{canEat} checks \texttt{disableDamage}), so food is never
+consumed in creative. The three stews return one bowl in place of the whole stack (\java{ItemSoup}).
+
+\section{The active hand}
+\label{sec:items-use}
+
+Items with a use action are held down rather than clicked. \texttt{item\_use\_action} and
+\texttt{item\_use\_duration} give \java{getItemUseAction} and \java{getMaxItemUseDuration}:
+
+\begin{longtable}{@{}llp{0.55\linewidth}@{}}
+\toprule
+\textbf{Action} & \textbf{Duration} & \textbf{Items} \\
+\midrule
+\endhead
+eat   & 32 & every food item \\
+drink & 32 & potion, milk bucket \\
+block & 72000 & shield \\
+bow   & 72000 & bow \\
+none  & 0 & everything else (splash and lingering potions are thrown, not drunk) \\
+\bottomrule
+\end{longtable}
+
+\src{item\_use.c} is the local player's half of \java{EntityLivingBase}'s active-hand machinery.
+\texttt{player\_set\_active\_hand} records the hand, a snapshot of the item and sets the use counter to the duration.
+Every tick \texttt{player\_update\_active\_hand} checks that the hand still holds the same item; while the counter is at
+most 25 and divisible by 4 it runs \java{updateItemUse} with 5 particles, then decrements, and at zero finishes the
+use. \java{updateItemUse} plays \texttt{entity.generic.drink} (volume 0.5, pitch $0.9 + 0.1r$) for drinks, or spawns
+item-crack particles from the mouth (rotated by pitch then yaw as \java{Vec3d.rotatePitch} / \java{rotateYaw}) and
+plays \texttt{entity.generic.eat} (volume 0.5 or 1, pitch $1 + 0.2(r_1 - r_2)$) for food. Finishing runs
+\java{updateItemUse} with 16 particles, fires the \texttt{consume\_item} advancement trigger and the
+\texttt{stat.useItem} statistic, and then:
+
+\begin{itemize}[nosep]
+  \item food: the food stats above, then one item is removed (stews become a bowl);
+  \item potions: every effect of the potion is applied (instant effects through \java{affectEntity} at full strength),
+        then outside creative one bottle is removed and a glass bottle is returned --- in place of the stack if it
+        is used up, otherwise added to the inventory and lost if the inventory is full, as vanilla;
+  \item milk: all effects are cleared and, outside creative, the used-up stack becomes an empty bucket.
+\end{itemize}
+
+Releasing the use key (\java{stopActiveHand}) matters only for the bow: \texttt{entity\_player\_release\_bow} computes
+the charge $f = t/20$, $f = (f^2 + 2f)/3$ capped at 1 (\java{ItemBow.getArrowVelocity}), does nothing below 0.1, and
+otherwise fires the arrow at velocity $3f$ (critical at full charge), applies Power, Punch and Flame, takes one point
+of durability and, unless in creative or shooting a plain arrow with Infinity, consumes one arrow. Ammunition is
+searched in the off hand, the main hand and then the inventory (\java{ItemBow.findAmmo}); arrows, spectral arrows and
+tipped arrows all count. The arrow itself is described in Chapter~\ref{ch:entities}.
+
+\begin{deviation}{the active item is tracked by id and damage}
+Vanilla compares the held stack with the active stack by identity: any replacement of the stack object --- switching to
+another hotbar slot that happens to hold the same food, for instance --- cancels the use. Here the hand is compared by
+item id and damage (damage is ignored for bows), so scrolling from one stack of bread to another stack of bread keeps
+eating, and a bow drawn in one slot stays drawn when the player switches to another bow.
+\end{deviation}
+
+\section{Using an item on a block}
+
+Right-clicking a block runs, in \src{player.c}, first the block's own activation (skipped when sneaking with
+something in either hand), then the entity-side item handler (\texttt{entity\_item\_use\_on\_block} in
+\src{mobs\_misc.c}: spawn eggs, leads, minecarts, paintings, item frames, armour stands, end crystals, firework
+rockets), and if that passes, \texttt{stack\_use\_on\_block} --- \java{ItemStack.onItemUse}. In creative mode the
+count and damage of the stack are restored afterwards, as \java{PlayerControllerMP.processRightClickBlock} does, so
+placing blocks never uses them up. The class hook returns 1 (success), 0 (pass) or $-1$ (fail) like
+\java{EnumActionResult}.
+
+\subsection{Block items}
+
+\java{ItemBlock.onItemUse} is ported line by line. If the clicked block is not replaceable the target moves one block
+out along the clicked face. Placement then needs a non-empty stack, permission to edit
+(\java{canPlayerEdit}, see below) and \java{World.mayPlace}: the block's default collision box, offset to the
+target, must not intersect a live entity that blocks placement; an anvil may replace a block of circuits material;
+otherwise the target's material must be replaceable and the block must accept the side. The state comes from the
+block's \java{getStateForPlacement} with the item's metadata, and is set with flags 11. If the block is really there
+afterwards, \java{setTileEntityNBT} copies the stack's \texttt{BlockEntityTag} into the new tile entity (with the
+per-type item values: bed colour, banner base and patterns, skull type and owner) and \java{onBlockPlacedBy} runs.
+The place sound is the block's sound type at volume $(v+1)/2$ and pitch $0.8p$, played at the block centre.
+
+The metadata passed to the block is \java{ItemBlock.getMetadata}: the item damage for the multi-texture blocks, wool
+and other colour blocks, grass and tall grass, slabs, snow and lily pads; damage \texttt{| 4} (no decay) for leaves;
+always 7 for pistons (\java{ItemPiston}); damage \texttt{<< 2} for anvils (\java{ItemAnvilBlock}); 0 otherwise.
+
+Slabs (\java{ItemSlab}) first try to complete a double slab: clicking the top of a bottom half or the bottom of a top
+half with the same variant, or clicking any face whose neighbour is a matching single slab, sets the double slab if no
+entity is in the way (flags 11) and plays its sound. Only then does the plain block path run. The variant of the item
+is its damage \texttt{\& 7} (wooden slabs accept 0--5, stone slabs 0--7; purpur and red sandstone slabs have one
+variant). The same rule decides \java{canPlaceBlockOnSide}, which the placement preview uses.
+
+Snow layers (\java{ItemSnow}) add a layer to an existing snow layer under eight layers --- the clicked block if its top
+was clicked, otherwise the one in front --- with flags 10 and a collision check, before falling back to the block path.
+
+\subsection{Other placing items}
+
+\begin{longtable}{@{}p{0.24\linewidth}p{0.70\linewidth}@{}}
+\toprule
+\textbf{Item} & \textbf{Behaviour (vanilla class)} \\
+\midrule
+\endhead
+string, sugar canes, cake, repeater, comparator, brewing stand, cauldron, flower pot &
+  \java{ItemBlockSpecial}: like a block item but always with metadata 0; a failed \java{setBlockState} fails the use. \\
+doors (six) & \java{ItemDoor}: top face only; the door faces the player's yaw; the hinge is on the right when the hit
+  point is on the right half of the block, then corrected from the neighbours --- a door on the left only, or more
+  solid blocks on the right, forces a right hinge, and the mirror conditions a left one; both halves are set with
+  flags 2, powered and open if either half is powered. \\
+bed & \java{ItemBed}: top face only; the foot goes on the clicked position (or above it), the head one block in the
+  player's facing; both must be replaceable or air and stand on top-solid blocks. The bed colour is copied into both
+  tile entities. \\
+sign, banner & \java{ItemSign} / \java{ItemBanner}: not from below; a standing variant with rotation
+  $\lfloor (\text{yaw}+180)\cdot16/360 + 0.5\rfloor \mathbin{\&} 15$ on a top face, otherwise a wall variant facing
+  out. A sign opens the text editor unless a \texttt{BlockEntityTag} was applied. Flags 11 for signs, 3 for banners. \\
+skull & \java{ItemSkull}: not from below; rotation $\lfloor \text{yaw}\cdot16/360 + 0.5\rfloor \mathbin{\&} 15$ on
+  top, the type and owner come from the item; placing a wither skull checks the wither pattern. \\
+seeds, nether wart & \java{ItemSeeds}: top face of farmland (soul sand for nether wart) with air above; flags 3. \\
+carrot, potato & \java{ItemSeedFood}: the same on farmland, flags 11. \\
+redstone & \java{ItemRedstone}: places wire where it can stay, flags 3. \\
+lily pad & \java{ItemLilyPad}: in the air, traces onto still water and places the pad above it. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Tools and other uses}
+
+\begin{itemize}
+  \item \textbf{Hoe} (\java{ItemHoe}): with air above and any face but the bottom, grass and grass path become
+        farmland, dirt becomes farmland and coarse dirt becomes dirt; podzol is untouched. The
+        \texttt{item.hoe.till} sound plays and one point of durability is taken.
+  \item \textbf{Shovel} (\java{ItemSpade}): grass with air above becomes a grass path, with
+        \texttt{item.shovel.flatten} and one point of durability.
+  \item \textbf{Flint and steel}: the block in front of the clicked face, if air, is set on fire
+        (\texttt{item.flintandsteel.use}, pitch $0.8 + 0.4r$), or a nether portal is lit if the frame is valid in the
+        overworld or the Nether. One point of durability is taken even when the target was not air.
+  \item \textbf{Fire charge} (\java{ItemFireball}): the same with \texttt{item.firecharge.use}, flags 3, and one charge
+        consumed outside creative.
+  \item \textbf{Bone meal} (white dye): grows any \java{IGrowable} that can grow, consumes one and plays event 2005.
+        \textbf{Cocoa beans} (brown dye): on the side of a jungle log, places a cocoa pod. Other dyes pass (sheep
+        dyeing is an entity interaction).
+  \item \textbf{Eye of ender} on an empty end portal frame: inserts the eye (flags 2), consumes it, spawns 16 smoke
+        particles and plays \texttt{block.end\_portal\_frame.fill}; if twelve filled frames now form the ring around a
+        $3\times3$ area, the portal blocks are set and event 1038 plays. The ring is searched directly rather than
+        through \java{BlockPattern}, with the same result.
+\end{itemize}
+
+\begin{deviation}{adventure mode: CanPlaceOn does not allow placement}
+\src{player.c} checks the stack's \texttt{CanPlaceOn} list in adventure mode (and \texttt{CanDestroy} when mining,
+which works), but the item classes then call their own stand-in for \java{EntityPlayer.canPlayerEdit}, which refuses
+every edit in adventure and spectator mode. The effect is that a block item or hoe carrying a \texttt{CanPlaceOn}
+list still cannot be used in adventure mode. The lists are shown in the tooltip as in vanilla.
+\end{deviation}
+
+\section{Using an item in the air}
+
+Right-clicking with nothing targeted, or after the block path passes, runs \texttt{player\_use\_item}: an item on
+cooldown does nothing (\java{CooldownTracker}, kept per player in \src{combat.c}); then the entity-side handler in
+\src{projectiles.c} runs for throwables, the fishing rod, boats, fireworks and dragon's breath; then the item's own
+\java{onItemRightClick}.
+
+\begin{longtable}{@{}p{0.22\linewidth}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Item} & \textbf{Behaviour} \\
+\midrule
+\endhead
+food & starts eating if the player can eat (always-edible items ignore hunger) \\
+potion, milk, shield & start the active hand \\
+bow & starts drawing only in creative or with ammunition (\java{findAmmo}) \\
+snowball, egg, ender pearl & thrown at velocity 1.5 with the throw sound (volume 0.5, pitch $0.4/(0.8 + 0.4r)$); one is
+  consumed outside creative; an ender pearl starts a 20-tick cooldown \\
+bottle o' enchanting & thrown with a $-20^\circ$ pitch offset at velocity 0.7 \\
+splash / lingering potion & thrown with a $-20^\circ$ offset at velocity 0.5, carrying a copy of the stack \\
+bucket & traces to the first liquid; a still water or lava source is removed (flags 11), \texttt{item.bucket.fill} or
+  \texttt{fill\_lava} plays, and the empty bucket turns into a full one --- the whole held stack if it was the last,
+  otherwise a new bucket to the inventory or the ground. Creative keeps the empty bucket unchanged. \\
+water / lava bucket & the target is the traced block if replaceable and hit from above, otherwise the block in front;
+  it must be air, non-solid or replaceable. In the Nether water evaporates (\texttt{block.fire.extinguish}, eight
+  large smoke particles); otherwise a non-liquid replaceable block is destroyed with drops, the empty sound plays and
+  flowing water or lava is set (flags 11). The bucket becomes empty outside creative. \\
+glass bottle & near a dragon's breath cloud (within 2 blocks) the cloud shrinks by 0.5 and the bottle becomes dragon's
+  breath; otherwise a traced water block fills it into a water bottle (\texttt{Potion: minecraft:water}) \\
+lily pad & see above \\
+armour, elytra & equips into the matching empty armour slot (the chest for the elytra) with the material's equip
+  sound, and empties the hand; an occupied slot fails \\
+eye of ender & passes when aimed at an end portal frame; otherwise finds the nearest stronghold and launches an eye
+  towards it, consuming one outside creative; with no stronghold nothing is thrown \\
+carrot on a stick & while riding a saddled pig with at least 7 durability left: boosts the pig and takes 7 damage; a
+  worn-out one becomes a fishing rod keeping the tag \\
+knowledge book & removed from the hand outside creative; fails without a \texttt{Recipes} list or if any name is not a
+  known recipe (logging ``Invalid recipe''); otherwise unlocks every listed recipe \\
+fishing rod & casts or reels in (Chapter~\ref{ch:entities}) \\
+boat & traces 5 blocks; refuses if an entity is in the way or the boat would collide; in water the boat is lowered by
+  0.12 \\
+firework rocket & boosts an elytra flight, consuming one outside creative; placing a rocket on a block is the block path \\
+empty map & creates a scale-0 tracking map centred on the player (\ref{sec:items-maps}) \\
+writable / written book & opens the book screen (\ref{sec:items-books}) \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{creative players use up some items}
+In vanilla single-player the integrated server restores the count and damage of the held stack after any right-click
+in creative mode (\java{PlayerInteractionManager.processRightClick}). Here each item handles creative mode itself, and
+three do not: equipping armour or an elytra by right-clicking empties the hand (vanilla keeps a copy in the hand), and
+using an empty map or filling a glass bottle from water uses one up. Throwables, buckets, the eye of ender, fireworks
+and the knowledge book behave as in vanilla.
+\end{deviation}
+
+\begin{deviation}{records cannot be put into a jukebox}
+\java{ItemRecord.onItemUse} has no counterpart in the item classes: a record passes when used on a jukebox, and the
+jukebox's insertion routine in \src{blocks\_containers.c} has no caller. An empty jukebox therefore cannot be filled by
+hand. A jukebox loaded from a save with a record plays and ejects it normally.
+\end{deviation}
+
+\section{Model property overrides}
+
+Item models with \texttt{overrides} (bows, compasses, clocks, shields, the elytra, fishing rods, damaged tools in
+resource packs) are resolved by \texttt{models\_get\_item\_overridden}: the overrides are tried from last to first and
+the first whose every predicate satisfies $\text{value}(\text{name}) \ge \text{threshold}$ wins, as
+\java{ItemOverrideList.applyOverride}. The values come from \texttt{prop\_get} in \src{item\_props.c}, which receives
+the stack, the holding entity (or none, for dropped items and item frames) and the world. A property the item does
+not register returns NaN, so a predicate naming it never matches, like a null \java{IItemPropertyGetter}.
+
+\begin{longtable}{@{}p{0.17\linewidth}p{0.77\linewidth}@{}}
+\toprule
+\textbf{Property} & \textbf{Value} \\
+\midrule
+\endhead
+\texttt{damaged} & only on damageable items: 1 if damaged and not \texttt{Unbreakable} \\
+\texttt{damage} & only on damageable items: $\mathrm{clamp}(d/m, 0, 1)$ \\
+\texttt{lefthanded} & 1 for a left-handed mob; 0 for the player and with no holder \\
+\texttt{cooldown} & the player's cooldown fraction for the item (\java{CooldownTracker.getCooldown}, partial tick 0) \\
+\texttt{pull} (bow) & $(72000 - \text{use count})/20$ while the holder's active item is a bow, else 0 \\
+\texttt{pulling} (bow) & 1 if this very stack is the holder's active item \\
+\texttt{blocking} (shield) & 1 if this very stack is the holder's active item \\
+\texttt{broken} (elytra) & 1 when damage $\ge 431$ (\java{ItemElytra.isUsable} fails) \\
+\texttt{cast} (fishing rod) & 1 if the player has a hook out and holds this rod in the main hand, or in the off hand
+  while the main hand holds no rod \\
+\texttt{angle} (compass) & in the overworld $0.5 - (\text{yaw}/360 - 0.25 - \mathrm{atan2}(\Delta z, \Delta x)/2\pi)$
+  towards the world spawn, elsewhere a random value; smoothed by the shared wobble (step 0.1 of the wrapped
+  difference, damping 0.8, once per world tick) \\
+\texttt{time} (clock) & in the overworld the celestial angle, elsewhere random; wobble damping 0.9 \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{compasses in item frames and left-handed players}
+A compass in an item frame always shows angle 0: frames are drawn without a holder, and vanilla's branch that uses
+the frame's own rotation (without wobble) is not reproduced. The \texttt{lefthanded} property of the local player is
+always 0 even with \texttt{mainHand:left}; no vanilla model uses it, so this is visible only with resource packs.
+\end{deviation}
+
+\section{The enchantment glint}
+
+\texttt{item\_has\_effect} in \src{render\_glint.c} is \java{Item.hasEffect} with its overrides. A stack has the
+glint if its tag has a non-empty \texttt{ench} list, or it is
+
+\begin{itemize}[nosep]
+  \item an enchanted golden apple (damage above 0),
+  \item a written book, an enchanted book, an end crystal, a bottle o' enchanting or a nether star
+        (\java{ItemSimpleFoiled}),
+  \item a potion, splash potion or lingering potion with any effect: a non-empty \texttt{CustomPotionEffects} list,
+        or a \texttt{Potion} other than \texttt{empty}, \texttt{water}, \texttt{mundane}, \texttt{thick} and
+        \texttt{awkward}. Tipped arrows never glint.
+\end{itemize}
+
+\texttt{render\_item\_glint} is \java{RenderItem.renderEffect}, called right after an item model is drawn in the GUI,
+in the hand, on the ground or on a mob: depth writes off, depth test \texttt{GL\_EQUAL}, lighting off,
+\texttt{textures/misc/enchanted\_item\_glint.png} bound, and the model's quads drawn twice through a texture matrix
+scaled by 8 --- once translated by $t/3000/8$ (milliseconds, modulo 3000) and rotated by $-50^\circ$, once translated
+by $-t/4873/8$ and rotated by $10^\circ$. Worn armour and elytras get the glint of \java{LayerArmorBase} instead: two
+passes scaled by 1/3, rotated by $30^\circ - 60^\circ i$ and scrolled by $(\text{age} + \text{partial})
+(0.001 + 0.003 i) \cdot 20$; the armour layer tests the stack's \texttt{ench} or \texttt{StoredEnchantments} list.
+
+\begin{deviation}{glint blending}
+Vanilla blends the glint with \texttt{glBlendFunc(GL\_SRC\_COLOR, GL\_ONE)}, which adds the square of the tinted
+texel. OpenGL~1.1 has no \texttt{GL\_SRC\_COLOR} source factor, so the glint is added linearly (\texttt{GL\_ONE,
+GL\_ONE}) with the tint pre-squared and scaled by 0.6, the ratio of the glint texture's mean square to its mean: items
+use $(0.151, 0.038, 0.384)$ for vanilla's $0x8040CC$, armour $(0.087, 0.022, 0.222)$ for $(0.38, 0.19, 0.608)$. The
+average brightness matches; the bright streaks are slightly softer and the dark parts slightly brighter.
+\end{deviation}
+
+\section{Enchantments}
+
+\subsection{The registry}
+
+The 30 enchantments of \java{Enchantment.registerEnchantments} are a table in \src{gui\_enchant.c}, in registry order
+(which is id order). $n$ is the level; ``+50'' means the maximum is $1 + 10n + 50$ (\java{Enchantment}'s default
+minimum plus 50).
+
+{\small\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}rlrrlll@{}}
+\toprule
+\textbf{Id} & \textbf{Name} & \textbf{Max} & \textbf{Weight} & \textbf{Type} & \textbf{Min. enchantability} & \textbf{Max.} \\
+\midrule
+\endhead
+0  & protection            & 4 & 10 & armour     & $1 + 11(n-1)$  & min $+ 11$ \\
+1  & fire\_protection      & 4 & 5  & armour     & $10 + 8(n-1)$  & min $+ 8$ \\
+2  & feather\_falling      & 4 & 5  & boots      & $5 + 6(n-1)$   & min $+ 6$ \\
+3  & blast\_protection     & 4 & 2  & armour     & $5 + 8(n-1)$   & min $+ 8$ \\
+4  & projectile\_protection & 4 & 5 & armour     & $3 + 6(n-1)$   & min $+ 6$ \\
+5  & respiration           & 3 & 2  & helmet     & $10n$          & min $+ 30$ \\
+6  & aqua\_affinity        & 1 & 2  & helmet     & 1              & 41 \\
+7  & thorns                & 3 & 1  & chestplate & $10 + 20(n-1)$ & +50 \\
+8  & depth\_strider        & 3 & 2  & boots      & $10n$          & min $+ 15$ \\
+9  & frost\_walker (T)     & 2 & 2  & boots      & $10n$          & min $+ 15$ \\
+10 & binding\_curse (T, C) & 1 & 1  & wearable   & 25             & 50 \\
+16 & sharpness             & 5 & 10 & sword      & $1 + 11(n-1)$  & min $+ 20$ \\
+17 & smite                 & 5 & 5  & sword      & $5 + 8(n-1)$   & min $+ 20$ \\
+18 & bane\_of\_arthropods  & 5 & 5  & sword      & $5 + 8(n-1)$   & min $+ 20$ \\
+19 & knockback             & 2 & 5  & sword      & $5 + 20(n-1)$  & +50 \\
+20 & fire\_aspect          & 2 & 2  & sword      & $10 + 20(n-1)$ & +50 \\
+21 & looting               & 3 & 2  & sword      & $15 + 9(n-1)$  & +50 \\
+22 & sweeping              & 3 & 2  & sword      & $5 + 9(n-1)$   & min $+ 15$ \\
+32 & efficiency            & 5 & 10 & digger     & $1 + 10(n-1)$  & +50 \\
+33 & silk\_touch           & 1 & 1  & digger     & 15             & +50 \\
+34 & unbreaking            & 3 & 5  & breakable  & $5 + 8(n-1)$   & +50 \\
+35 & fortune               & 3 & 2  & digger     & $15 + 9(n-1)$  & +50 \\
+48 & power                 & 5 & 10 & bow        & $1 + 10(n-1)$  & min $+ 15$ \\
+49 & punch                 & 2 & 2  & bow        & $12 + 20(n-1)$ & min $+ 25$ \\
+50 & flame                 & 1 & 2  & bow        & 20             & 50 \\
+51 & infinity              & 1 & 1  & bow        & 20             & 50 \\
+61 & luck\_of\_the\_sea    & 3 & 2  & fishing rod & $15 + 9(n-1)$ & +50 \\
+62 & lure                  & 3 & 2  & fishing rod & $15 + 9(n-1)$ & +50 \\
+70 & mending (T)           & 1 & 2  & breakable  & $25n$          & min $+ 50$ \\
+71 & vanishing\_curse (T, C) & 1 & 1 & all       & 25             & 50 \\
+\bottomrule
+\end{longtable}}
+
+T marks treasure enchantments (never offered by the table, only by loot with \texttt{treasure} set), C curses (shown
+in red). The weights are the rarities 10, 5, 2, 1 (common, uncommon, rare, very rare).
+
+The type decides what the enchanting table and \texttt{enchant\_with\_levels} may put on an item
+(\java{EnumEnchantmentType.canEnchantItem}): armour means any \java{ItemArmor}, the slot types one slot, sword any
+\java{ItemSword}, digger any \java{ItemTool} (pickaxes, shovels and axes, not hoes), breakable any item with a maximum
+damage and no subtypes, wearable armour, the elytra, skulls and pumpkins, and all any of these.
+\java{Enchantment.canApply}, used by the anvil and \texttt{enchant\_randomly}, additionally allows the damage
+enchantments on axes, Efficiency on shears, Unbreaking on any damageable stack and Thorns on any armour.
+
+Two enchantments are compatible when each accepts the other (\java{isCompatibleWith}): nothing combines with itself;
+two protections combine only if one of them is Feather Falling; the three damage enchantments exclude each other;
+Infinity excludes Mending; Frost Walker and Depth Strider exclude each other; Looting, Fortune and Luck of the Sea
+exclude Silk Touch and Silk Touch excludes Fortune.
+
+Enchantments live in the stack tag as vanilla stores them: a list \texttt{ench} (or \texttt{StoredEnchantments} on an
+enchanted book) of compounds with short \texttt{id} and short \texttt{lvl}. \java{ItemStack.addEnchantment} writes
+\texttt{(short)(byte)level} and appends; \java{ItemEnchantedBook.addEnchantment} raises the level of an existing entry
+instead of adding a second one. Reading keeps the first position of a repeated id and the last level.
+
+\subsection{The enchantment helper}
+
+The random enchantment code of \java{EnchantmentHelper} is ported exactly, including the order of random draws.
+
+\begin{itemize}
+  \item \textbf{Item enchantability} (\java{getItemEnchantability}): the tool or armour material's value, 1 for books,
+        bows and fishing rods, 0 for everything else, including hoes and shears.
+  \item \textbf{Enchantable} (\java{isItemEnchantable}): a book with count 1, or an item with stack size 1 that is
+        damageable; never an enchanted book; and not already enchanted.
+  \item \textbf{Slot levels} (\java{calcItemStackEnchantability}): with $p = \min(\text{bookshelves}, 15)$ and
+        $j = \mathit{nextInt}(8) + 1 + \lfloor p/2\rfloor + \mathit{nextInt}(p+1)$, the three slots offer
+        $\max(\lfloor j/3\rfloor, 1)$, $\lfloor 2j/3\rfloor + 1$ and $\max(j, 2p)$ levels; 0 if the item has no
+        enchantability.
+  \item \textbf{Building a list} (\java{buildEnchantmentList}): with enchantability $e$, the level becomes
+        $L + 1 + \mathit{nextInt}(\lfloor e/4\rfloor + 1) + \mathit{nextInt}(\lfloor e/4\rfloor + 1)$, then is
+        multiplied by $1 + 0.15(r_1 + r_2 - 1)$ and rounded (\texttt{Math.round} on floats), at least 1. The
+        candidates are, for every enchantment whose type fits (any, for a book) and that is not treasure unless
+        allowed, the highest level whose enchantability window contains the level. One is picked by weight; then,
+        while $\mathit{nextInt}(50) \le L$, the candidates incompatible with the last pick are removed, another is
+        picked, and $L$ is halved.
+  \item \textbf{Adding} (\java{addRandomEnchantment}): builds the list and writes it; a book becomes an enchanted book
+        with the enchantments stored.
+\end{itemize}
+
+\subsection{The enchanting table}
+
+\java{ContainerEnchantment} is ported in \src{gui\_enchant.c} (the screen itself is in Chapter~\ref{ch:gui}).
+Bookshelf power counts bookshelves on the ring two blocks out from the table (16 positions), at table height and one
+above; each is counted only if the block between it and the table is air on both levels. When the item slot changes to an enchantable
+item, the table's generator is seeded with the player's \texttt{xpSeed}, the three levels are rolled (a level below
+$i+1$ for slot $i$ is cleared), and for each non-zero slot the list is built with the generator reseeded to
+$\text{xpSeed} + i$; for a book with more than one entry a random one is dropped; a random entry of the list becomes the
+clue shown on the button. Because the seed is fixed, the offers are stable until the player enchants something.
+
+Enchanting slot $i$ needs $i+1$ lapis and at least $i+1$ levels and the slot's level (creative players need neither).
+The list is rebuilt from the same seed, so the result always matches the clue. The player loses $i+1$ levels (clamping
+at zero clears the experience) and gets a new \texttt{xpSeed} from their own generator; a book becomes an enchanted
+book; lapis is taken outside creative; \texttt{stat.itemEnchanted} and the \texttt{enchanted\_item} trigger fire; the
+offers are recomputed and \texttt{block.enchantment\_table.use} plays. The seed is saved in the player compound as
+\texttt{XpSeed}.
+
+The anvil (\java{ContainerRepair.updateRepairOutput}) is in the same file and is described with the other
+containers in Chapter~\ref{ch:gui}.
+
+\section{Names, rarity and tooltips}
+
+\texttt{item\_translation\_key} gives \java{getTranslationKey(stack)}: the base key plus a variant suffix for the
+multi-texture blocks (the \java{ItemMultiTexture} name mappers for stone, dirt, planks, saplings, sand, logs, sponge,
+sandstone, both flowers, silverfish blocks, stone bricks, walls, quartz, double plants, prismarine and anvils), the
+colour blocks and beds (\texttt{white} \ldots\ \texttt{black} by metadata), tall grass (\texttt{shrub},
+\texttt{grass}, \texttt{fern}), leaves and slabs, coal and charcoal, the four fish (raw or cooked), dyes (colour by
+dye damage, i.e.\ reversed) and skulls. Out-of-range metadata falls back to the first name as the vanilla mappers do.
+
+\texttt{item\_display\_name} is \java{Item.getItemStackDisplayName}: \texttt{<key>.name} translated (the key itself
+when there is no translation), trimmed, with these overrides:
+
+\begin{itemize}[nosep]
+  \item potions, splash and lingering potions and tipped arrows: \texttt{potion.effect.<base>},
+        \texttt{splash\_potion.effect.<base>} etc., where \texttt{<base>} is the potion type without its
+        \texttt{long\_} / \texttt{strong\_} prefix and unknown types are \texttt{empty};
+  \item banners \texttt{item.banner.<colour>.name} and shields \texttt{item.shield.<colour>.name} from the
+        \texttt{BlockEntityTag.Base} (a plain shield has its own name);
+  \item player heads with a \texttt{SkullOwner} (string or compound with \texttt{Name}): ``\emph{name}'s Head'';
+  \item spawn eggs: ``Spawn'' followed by the translated entity name from \texttt{EntityTag.id};
+  \item written books: the \texttt{title}.
+\end{itemize}
+
+A custom \texttt{display.Name} takes precedence and is shown in italics (\java{ItemStack.getDisplayName}).
+
+\texttt{item\_rarity\_code} is \java{getRarity(stack)}: enchanted items are rare (aqua); the golden apple is rare and
+the enchanted one epic (light purple); an enchanted book with stored enchantments is uncommon (yellow); records are
+rare; everything else is common (white). The tooltip's first line takes this colour, the rest are grey
+(\java{GuiScreen.getItemToolTip}).
+
+\texttt{item\_add\_information} provides \java{addInformation} for records (\texttt{item.record.<name>.desc}), firework
+rockets (\texttt{Flight} and each explosion, sub-lines indented by two spaces), firework stars (shape, colours with
+dye names or ``Custom'', ``Fade to'', Trail, Twinkle), banners and shields (up to six pattern lines), and potions
+(\java{PotionUtils.addPotionTooltip}: each effect with potency and duration --- scaled by 1 for potions,
+1/4 for lingering potions and 1/8 for tipped arrows --- in blue or red, then ``When Applied:'' and the attribute
+modifiers). Maps and written books add theirs from \src{maps.c}. The GUI assembles the full
+\java{ItemStack.getTooltip} (name, advanced id, information, enchantments, dye colour, lore, attribute modifiers,
+Unbreakable, CanDestroy and CanPlaceOn lists, advanced durability, registry name and tag count) as described in
+Chapter~\ref{ch:gui}.
+
+\begin{deviation}{shears show attack attributes}
+The tooltip's ``When in main hand'' block is generated for every item of the tool kind, and shears are registered in
+that kind. Shears therefore list ``1 Attack Damage'' and ``4 Attack Speed'', which vanilla's \java{ItemShears} (no
+attribute modifiers) does not.
+\end{deviation}
+
+\section{Crafting}
+
+\subsection{Recipe files}
+
+\texttt{crafting\_init} loads the recipes lazily on first use: every \texttt{.json} under
+\texttt{assets/\allowbreak minecraft/\allowbreak recipes/} in the client jar is parsed, in the order the jar lists them. The two recipe types of
+1.12.2 are read:
+
+\begin{lstlisting}
+{ "type": "crafting_shaped", "pattern": [ "XX", "X#", " #" ],
+  "key": { "#": { "item": "minecraft:stick" },
+           "X": { "item": "minecraft:cobblestone" } },
+  "result": { "item": "minecraft:stone_axe" } }
+{ "type": "crafting_shapeless",
+  "ingredients": [ { "item": "minecraft:dye", "data": 1 },
+                   { "item": "minecraft:wool", "data": 0 } ],
+  "result": { "item": "minecraft:wool", "data": 14 } }
+\end{lstlisting}
+
+An item reference is \java{ShapedRecipes.deserializeItem}: \texttt{item} must name a registered item other than air,
+\texttt{data} defaults to 0 but is mandatory for items with subtypes, and \texttt{count} (results only) defaults to 1.
+An ingredient is one reference or an array of alternatives. A pattern has one to three rows of equal length up to
+three; it is shrunk to its non-blank bounding box (\java{ShapedRecipes.shrink}) and every non-space character must be
+in \texttt{key}. A shapeless recipe has one to nine ingredients. A recipe that fails any of these checks is skipped;
+the \texttt{group} field (recipe book grouping) is not read. The recipe's name is its path, e.g.\
+\texttt{recipes/stick.json}; \texttt{crafting\_recipe\_exists} (\java{CraftingManager.getRecipe}) accepts
+\texttt{minecraft:stick} or \texttt{stick} for it, and the eleven dynamic recipe names.
+
+\java{Ingredient.apply} matches a stack when some alternative has the same item and either the data 32767 (the
+wildcard) or the same damage. A plain reference therefore has data 0 and does not match a damaged tool --- vanilla's
+behaviour.
+
+\subsection{Matching}
+
+\texttt{crafting\_find} is \java{CraftingManager.findMatchingRecipe} followed by \java{getCraftingResult}. The recipes
+are tried in vanilla's registration order --- the eleven dynamic recipes first, in the order \texttt{armordye},
+\texttt{bookcloning}, \texttt{mapcloning}, \texttt{mapextending}, \texttt{fireworks}, \texttt{repairitem},
+\texttt{tippedarrow}, \texttt{bannerduplicate}, \texttt{banneraddpattern}, \texttt{shielddecoration},
+\texttt{shulkerboxcoloring}, then the JSON recipes --- and the first that matches decides the result, which may be
+empty (a dynamic recipe can match and still produce nothing, as vanilla's can).
+
+A shaped recipe is tried at every offset that fits it inside the grid, first mirrored and then as written, exactly
+as \java{ShapedRecipes.matches}: every grid cell must match the recipe cell under it, and every cell outside the recipe
+must be empty. A shapeless recipe walks the grid row by row and gives each non-empty stack to the first unused
+ingredient that accepts it; any stack left without an ingredient, or any unused ingredient, fails. This first-fit walk
+is vanilla's and can reject arrangements a perfect matching would accept.
+
+\texttt{crafting\_remaining} is \java{getRemainingItems}: for a match, each slot's container item (a bucket for water,
+lava and milk buckets, a glass bottle for dragon's breath) plus the special cases below; with no match, a copy of the
+grid. Taking the result removes one of every stack and puts the remainders back, merging, or into the inventory or
+onto the ground.
+
+\begin{deviation}{recipe order and limited crafting}
+Vanilla reads the recipe directory with \texttt{Files.walk} over the jar's file system; here the jar's own listing
+order is used. Only recipes whose inputs overlap could resolve differently, and none in the vanilla set do in a way
+that matters. The \texttt{doLimitedCrafting} game rule is stored but not applied: every recipe can be crafted whether
+or not it is unlocked in the recipe book.
+\end{deviation}
+
+\subsection{Dynamic recipes}
+
+\paragraph{Armour dyeing (\java{RecipesArmorDyes}).}
+Exactly one leather armour piece (any other armour fails) and at least one dye, nothing else. The armour's current
+colour, if it has \texttt{display.color}, counts as one colour: its components as floats, their maximum times 255 added
+to a running ``brightness'' sum. Each dye adds the components of \java{EnumDyeColor.getColorComponentValues} times 255,
+truncated to ints. The average of each component and of the brightness are taken, each component is scaled by
+$\text{average brightness}/\max(\text{components})$ and truncated, and the result is written as
+\texttt{display.color}. A white leather cap plus red dye gives \texttt{0xB02E26}; adding yellow gives \texttt{0xD78331}.
+
+\paragraph{Fireworks (\java{RecipeFireworks}).}
+The grid may contain only gunpowder, firework stars, dyes, paper, glowstone dust, diamonds and the shape items (fire
+charge, feather, gold nugget, any skull), with at most three gunpowder and one paper. ``Effects'' are glowstone,
+diamonds, dyes and shape items together.
+\begin{itemize}[nosep]
+  \item \emph{Rocket}: gunpowder, one paper, no effects: three rockets with \texttt{Fireworks.Explosions} (copies of
+        each star's \texttt{Explosion}, if any stars) and \texttt{Flight} = number of gunpowder.
+  \item \emph{Star}: one gunpowder, no paper or stars, at least one dye, at most one shape item: a star whose
+        \texttt{Explosion} has \texttt{Flicker} (glowstone), \texttt{Trail} (diamond), \texttt{Colors} (the
+        \java{ItemDye.DYE\_COLORS} value of each dye in grid order) and \texttt{Type} 0 small ball, 1 large ball (fire
+        charge), 2 star (gold nugget), 3 creeper (skull), 4 burst (feather).
+  \item \emph{Fade}: one star with a tag and only dyes: a copy of the star with \texttt{FadeColors} added to its
+        \texttt{Explosion}. A star without an \texttt{Explosion} compound comes out unchanged, because vanilla writes
+        the colours into a detached compound.
+\end{itemize}
+
+\paragraph{Repair (\java{RecipeRepairItem}).}
+Exactly two stacks of count 1 of the same damageable item (maximum damage, no subtypes). The result has
+remaining durability $r_1 + r_2 + \lfloor 5m/100\rfloor$, capped at full, and no enchantments or name.
+
+\paragraph{Tipped arrows (\java{RecipeTippedArrow}).}
+Only in a $3\times3$ grid: a lingering potion in the centre and plain arrows in all eight other cells. Eight tipped
+arrows carry the potion's \texttt{Potion} (omitted for \texttt{empty}) and its \texttt{CustomPotionEffects}.
+
+\begin{deviation}{tipped arrow tags are copied, not re-serialized}
+Vanilla parses the lingering potion's effects and writes them back (\java{PotionEffect.writeCustomPotionEffectToNBT}),
+and resolves the \texttt{Potion} name through the registry, so an unprefixed name gains \texttt{minecraft:} and an
+unknown one is dropped. Here the \texttt{Potion} string and the \texttt{CustomPotionEffects} compounds are copied as
+stored. With potions made by the game the result is identical; hand-edited potions can differ in the saved NBT.
+\end{deviation}
+
+\paragraph{Banner duplication (\java{RecipesBanners.RecipeDuplicatePattern}).}
+Exactly two banners of the same base colour (damage \texttt{\& 15}), one with patterns and one without. The result is
+a copy of the patterned banner with count 1, and the patterned banner stays in the grid.
+
+\paragraph{Banner patterns (\java{RecipesBanners.RecipeAddPattern}).}
+One banner with fewer than six patterns, plus the ingredients of one \java{BannerPattern}, tested in the enum's
+order. The 30 shape patterns need a full $3\times3$ grid in which the dyes, all of the same colour, occupy exactly the
+pattern's cells (the banner sits in one of the blank cells). The eight item patterns --- curly border (vine), creeper
+(creeper head), bricks (brick block), skull (wither skeleton skull), flower (oxeye daisy), Mojang (enchanted golden
+apple) --- need their item and exactly one dye anywhere, in any grid size including the $2\times2$ inventory grid. The
+pattern is appended to \texttt{BlockEntityTag.Patterns} as \texttt{\{Pattern: <hash>, Color: <dye damage>\}}; the
+colour of the first dye in the grid is used.
+
+\paragraph{Shield decoration (\java{ShieldRecipes.Decoration}).}
+One undecorated shield (no \texttt{BlockEntityTag}) and one banner. The shield keeps its damage and receives a copy of
+the banner's \texttt{BlockEntityTag} with \texttt{Base} set to the banner's colour.
+
+\paragraph{Shulker box colouring (\java{ShulkerBoxRecipes.ShulkerBoxColoring}).}
+One shulker box of any colour and one dye. The result is the box of the dye's colour with a copy of the original tag,
+so its contents come along.
+
+\paragraph{Maps and books.}
+Book cloning, map cloning and map extending are implemented in \src{maps.c} and described in
+\ref{sec:items-maps} and \ref{sec:items-books}.
+
+\section{Smelting and fuel}
+
+\java{FurnaceRecipes} is a 67-entry table in \src{crafting.c}, compared entry by entry with the Java constructor:
+ores to ingots, gems and dusts, sand to glass, cobblestone to stone, stone bricks to cracked stone bricks, clay,
+cactus, logs to charcoal, food, netherrack, wet sponge, chorus fruit, cod and salmon, the iron and gold tools, armour
+and horse armour to nuggets, and the sixteen stained terracottas to glazed terracotta. Inputs match by item and
+damage with the 32767 wildcard. The experience of a result is looked up by output item and damage:
+
+\begin{longtable}{@{}lp{0.70\linewidth}@{}}
+\toprule
+\textbf{XP} & \textbf{Outputs} \\
+\midrule
+\endhead
+1.0  & gold ingot, diamond, emerald \\
+0.7  & iron ingot, redstone \\
+0.35 & cooked meats and fish, baked potato, hardened clay \\
+0.3  & brick \\
+0.2  & cactus green, lapis lazuli, nether quartz \\
+0.15 & charcoal, dry sponge \\
+0.1  & glass, stone, cracked stone bricks, nether brick, popped chorus fruit, coal, nuggets, glazed terracotta \\
+\bottomrule
+\end{longtable}
+
+Fuel burn times are \java{TileEntityFurnace.getItemBurnTime} in its order: wooden slabs 150, wool 100, carpet 67,
+ladder 300, wooden button 100, any other block item whose block is of wood material 300 (planks, logs, chests,
+fences, banners, \ldots), coal block 16000, wooden tools, swords and hoes 200, stick 100, bow and fishing rod 300,
+sign 200, coal and charcoal 1600, lava bucket 20000 (leaving an empty bucket), sapling and bowl 100, blaze rod 2400,
+wooden doors 200, boats 400. The furnace itself (\java{TileEntityFurnace.update}: 200-tick cook time, fuel taken only
+when something can smelt, cook progress falling back by 2 per tick when unlit, the wet sponge filling a bucket in the
+fuel slot) runs on the tile entity NBT.
+
+\begin{deviation}{smelting experience is given directly}
+\java{SlotFurnaceOutput.onCrafting} splits the experience into orbs that spawn at the player. Here the same amount,
+computed with vanilla's rounding (fractional parts awarded with the matching probability), is added to the player
+directly, so no orbs appear and no orb pickup sound plays.
+\end{deviation}
+
+\section{Loot tables}
+
+\subsection{Format and evaluation}
+
+Loot tables are the JSON files of \java{LootTableManager}, read on demand from
+\texttt{assets/\allowbreak minecraft/\allowbreak loot\_tables/\allowbreak <path>.json} in the client jar and cached by name. A name may carry the
+\texttt{minecraft:} prefix. \texttt{loot\_generate} is \java{LootTable.generateLootForPools}:
+
+\begin{lstlisting}
+{ "pools": [ { "rolls": {"min": 2, "max": 4}, "bonus_rolls": 0,
+    "conditions": [ ... ],
+    "entries": [ { "type": "item", "name": "minecraft:bone", "weight": 10, "quality": 0,
+                   "conditions": [ ... ],
+                   "functions": [ { "function": "set_count",
+                                    "count": {"min": 1, "max": 8},
+                                    "conditions": [ ... ] } ] },
+                 { "type": "loot_table", "name": "minecraft:gameplay/fishing/fish", "weight": 85 },
+                 { "type": "empty", "weight": 5 } ] } ] }
+\end{lstlisting}
+
+A range is a number or \texttt{\{min, max\}}. Integer draws are \java{RandomValueRange.generateInt}:
+\java{MathHelper.getInt(rand, floor(min), floor(max))}, which draws nothing when the bounds are equal; float draws are
+\java{MathHelper.nextFloat(rand, min, max)}.
+
+For each pool (\java{LootPool.generateLoot}): its conditions are tested; the roll count is the \texttt{rolls} draw plus
+$\lfloor \text{bonus\_rolls draw} \times \text{luck}\rfloor$. Each roll (\java{createLootRoll}) collects the entries
+whose conditions pass and whose effective weight $\max(\lfloor w + q \cdot \text{luck}\rfloor, 0)$ is positive (weight
+$w$ defaults to 1, quality $q$ to 0), draws one \texttt{nextInt(total)} and walks the entries subtracting weights. The
+chosen entry adds loot:
+
+\begin{itemize}[nosep]
+  \item \texttt{empty}: nothing;
+  \item \texttt{loot\_table}: the named table is generated with the same generator and context; a table already being
+        generated further up the chain is skipped with the vanilla warning ``Detected infinite loop in loot tables'';
+  \item \texttt{item}: a stack of one is created and each function whose own conditions pass is applied in order; a
+        non-empty result that reaches the item's stack size is split into full stacks (\java{LootEntryItem}).
+\end{itemize}
+
+Because every condition and function is evaluated in vanilla's order with the same generator, a table rolled from a
+given seed produces the same items as vanilla; the fishing and igloo tables are tested against an independent
+\texttt{java.util.Random} over hundreds of seeds, including the number of draws consumed.
+
+\subsection{Conditions and functions}
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Condition} & \textbf{Test} \\
+\midrule
+\endhead
+\texttt{killed\_by\_player} & a killer player is set, inverted by \texttt{inverse} \\
+\texttt{random\_chance} & \texttt{nextFloat() < chance} \\
+\texttt{random\_chance\_\allowbreak with\_\allowbreak looting} & \texttt{nextFloat() < chance + looting $\times$ looting\_multiplier}, looting
+  from the killer's main hand \\
+\texttt{entity\_properties} & the \texttt{entity} (\texttt{this}, \texttt{killer}, \texttt{killer\_player}) exists and
+  every property holds; \texttt{on\_fire} is the only property in 1.12.2 \\
+\texttt{entity\_scores} & not implemented: always fails \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}p{0.22\linewidth}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Function} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{set\_count} & count = integer draw of \texttt{count} \\
+\texttt{set\_data} & damage = integer draw of \texttt{data}; refused with a warning on damageable items \\
+\texttt{set\_damage} & damage = $\lfloor (1 - \text{float draw}) \cdot m\rfloor$; only on damageable items \\
+\texttt{enchant\_\allowbreak with\_\allowbreak levels} & \java{addRandomEnchantment} with the integer draw of \texttt{levels} and
+  \texttt{treasure}; books become enchanted books \\
+\texttt{enchant\_randomly} & one enchantment chosen uniformly from \texttt{enchantments}, or from every enchantment that
+  can apply (any for a book), at a uniform level from 1 to its maximum; a book becomes an enchanted book of count 1 \\
+\texttt{furnace\_smelt} & the smelting result with the original count (tags are lost, as vanilla) \\
+\texttt{looting\_enchant} & adds $\mathrm{round}(\text{looting} \times \text{float draw of } \texttt{count})$, capped at
+  \texttt{limit} if non-zero; nothing without a living killer or with looting 0 \\
+\texttt{set\_nbt} & parses \texttt{tag} as SNBT and merges it into the stack tag, compounds recursively
+  (\java{NBTTagCompound.merge}) \\
+\texttt{set\_attributes} & not implemented \\
+\bottomrule
+\end{longtable}
+
+Condition and function names are accepted with or without the \texttt{minecraft:} prefix. The context
+(\texttt{LootCtx}) holds the looted entity, the killer, the killer player and the luck; the mob drop, fishing and
+advancement reward callers fill it (Chapter~\ref{ch:entities}). There is no world reference in it; only
+\texttt{entity\_scores} would need one.
+
+\begin{deviation}{loot table sources and missing pieces}
+Tables come from the client jar only; a world's own \texttt{data/loot\_tables} directory, which vanilla reads first, is
+ignored. The \texttt{entity\_scores} condition (there is no scoreboard) and the \texttt{set\_attributes} function are
+not implemented; neither is used by the vanilla tables. The SNBT parser for \texttt{set\_nbt} is minimal --- no typed
+arrays such as \texttt{[I;1,2]} --- which covers the two vanilla uses. A malformed table is tolerated rather than
+rejected: an unknown enchantment name is skipped and a pool without \texttt{rolls} rolls once, where vanilla would fail
+to load the table.
+\end{deviation}
+
+\subsection{Filling containers}
+
+\texttt{loot\_fill\_slots} is \java{LootTable.fillInventory} with its random order intact:
+
+\begin{enumerate}[nosep]
+  \item generate the stacks;
+  \item list the empty slots and shuffle them (\java{Collections.shuffle}: for $i = n$ down to 2, swap $i-1$ with
+        \texttt{nextInt(i)});
+  \item \java{shuffleItems}: drop empty stacks and move every stack with count above 1 to a split list; while
+        (empty slots $-$ single stacks) $> 0$ --- a value vanilla never decrements, so in practice until the split list
+        is empty --- remove a random stack from the split list, split off \texttt{getInt(1, count/2)}, and put each
+        half back into the split list (if its count is above 1 and \texttt{nextBoolean()}) or into the item list;
+        append what is left and shuffle the item list;
+  \item place the items into the empty slots taken from the end of the shuffled list, warning ``Tried to over-fill a
+        container'' if they run out.
+\end{enumerate}
+
+\java{TileEntityLockableLoot.fillWithLoot} is \texttt{loot\_fill\_tile}. A container tile entity with a
+\texttt{LootTable} string rolls it the first time anything reads its inventory --- a player opening it (with the
+player's luck attribute), a hopper moving items in or out, a dispenser or dropper firing, a comparator reading it, or
+the block being broken ---
+and \texttt{LootTable} and \texttt{LootTableSeed} are removed in the process. The generator is seeded with the long
+\texttt{LootTableSeed}; world generation writes both keys (the seed only when non-zero) for the chests of dungeons,
+mineshafts, desert and jungle temples (and the jungle temple dispensers), nether fortresses, strongholds, village
+blacksmiths, igloos, woodland mansions, end cities and the bonus chest (Chapter~\ref{ch:worldgen}).
+Slot counts are 27 for chests and shulker boxes, 9 for dispensers and droppers, 5 for hoppers.
+
+An unseeded table (seed 0) uses a fresh seed. Vanilla takes it from \texttt{new Random()}; here it is drawn from the
+world's generator, which is equally unpredictable but advances that generator.
+
+\section{Maps}
+\label{sec:items-maps}
+
+A filled map is item 358 whose damage is the map id. Its data (\java{MapData}) is stored in
+\texttt{<world>/data/map\_<id>.dat}, a gzipped compound with a \texttt{data} compound:
+
+\begin{longtable}{@{}llp{0.52\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Type} & \textbf{Content} \\
+\midrule
+\endhead
+\texttt{dimension} & byte & dimension the map shows \\
+\texttt{xCenter}, \texttt{zCenter} & int & centre in blocks \\
+\texttt{scale} & byte & 0--4, clamped on load; each step doubles the blocks per pixel \\
+\texttt{width}, \texttt{height} & short & always written as 128; other sizes are centred on load \\
+\texttt{colors} & byte[16384] & colour index $\times 4$ + shade, row-major \\
+\texttt{trackingPosition} & byte & draw player markers; defaults to 1 when absent \\
+\texttt{unlimitedTracking} & byte & keep a marker for players far off the map \\
+\bottomrule
+\end{longtable}
+
+New ids come from \texttt{<world>/data/idcounts.dat}, an uncompressed compound with a short \texttt{map} holding the
+last id handed out (\java{World.getUniqueDataId}: the first map gets 0, every later one the stored value plus one); the
+file is rewritten on every allocation. The store is keyed by the save directory, so all dimensions share it as
+vanilla's global \java{MapStorage} does, and dirty maps are written with the world. The centre is
+\java{MapData.calculateMapCenter}: with $s = 128 \cdot 2^{\text{scale}}$, $\lfloor (x+64)/s\rfloor s + s/2 - 64$.
+
+Using an empty map creates a scale-0 map centred on the player with tracking on (\java{ItemMap.setupNewMap}); the
+empty map is used up and the new map replaces it or goes to the inventory. A map item whose id has no data is given a
+new scale-3 map centred on the world spawn when it first ticks. Every tick, each filled map in the player's inventory
+(main, armour and off hand, in that order) updates its player marker, loads \texttt{Decorations} markers from its tag
+(\texttt{id}, \texttt{type}, \texttt{x}, \texttt{z}, \texttt{rot}), and --- when selected or in the off hand ---
+explores the terrain (\java{ItemMap.updateMapData}): one column in sixteen per tick within the view radius
+($128/2^{\text{scale}}$, halved in the Nether) is recomputed from the most common map colour of the blocks it covers,
+shaded by the height difference with the previous column (with vanilla's dithering and the water depth rule), and a
+Nether map is filled with its hashed dirt/stone noise.
+
+Map crafting: \java{RecipesMapCloning} takes one filled map and $k$ empty maps and gives $k+1$ copies with the same id
+and tag. \java{RecipesMapExtending} is a filled map surrounded by eight paper in a $3\times3$ grid, allowed below
+scale 4 and not for explorer maps (those with a mansion or monument marker); the result is a copy tagged
+\texttt{map\_scale\_direction: 1}. When that tag (or \texttt{map\_tracking\_position}) is seen on a map, a new map id
+is allocated with the scale raised by one and the centre recomputed, or with tracking enabled, and the tag is removed
+(\java{ItemMap.onCreated}). Map rendering is in Chapter~\ref{ch:rendering}.
+
+\begin{deviation}{map differences}
+\java{ItemMap.onCreated} runs when a crafted map is taken from the result slot in vanilla; here it runs on the next
+inventory tick, so an extended map moved straight into a chest keeps its \texttt{map\_scale\_direction} tag until a
+player carries it again. Exploration skips chunks that are not loaded, where vanilla's server would load or generate
+them. Item frames holding a map are not tracked, so no green frame markers appear. The local player's marker is keyed
+by the fixed name ``Player''.
+\end{deviation}
+
+\section{Books}
+\label{sec:items-books}
+
+A writable book (386) stores its text in \texttt{pages}, a list of plain strings. A written book (387) has
+\texttt{title} (at most 32 UTF-16 units), \texttt{author}, \texttt{pages} as JSON text components, optional
+\texttt{generation} (0 original, 1 copy of original, 2 copy of copy, 3 tattered; shown in the tooltip under ``by
+\emph{author}'') and \texttt{resolved}. \java{ItemWritableBook.isNBTValid} requires a \texttt{pages} list whose
+strings are at most 32767 units long; \java{ItemWrittenBook.validBookTagContents} also requires the title and author.
+
+\java{GuiScreenBook} edits up to 50 pages of fewer than 256 characters that must wrap into $118 \times 128$ pixels. Saving
+(\texttt{MC|BEdit}) stores the pages with trailing empty pages removed; signing (\texttt{MC|BSign}) with a non-blank
+title of at most 16 characters replaces the held book with a written book whose tag is \texttt{author},
+\texttt{title} and \texttt{pages}, each page converted to \texttt{\{\textquotedbl{}text\textquotedbl{}:\textquotedbl{}\ldots\textquotedbl{}\}} with
+Gson's escaping (including
+the HTML-safe \texttt{\textbackslash u003c}-style escapes). In single-player this is applied to the held stack
+directly; online the packet is sent after updating the local stack.
+
+Opening a written book resolves it once (\java{ItemWrittenBook.resolveContents}): \texttt{resolved} is set and, if the
+tag is valid, a page that is not JSON or is a bare JSON string becomes a text component. \java{RecipeBookCloning}
+copies a written book with a tag onto $k$ writable books: $k$ written books with the tag and \texttt{generation}
+$+1$, allowed while the original's generation is below 2 (at 2 the recipe matches but gives nothing); the original
+stays in the grid.
+
+\begin{deviation}{book differences}
+Resolving keeps JSON components as written: vanilla parses them, evaluates selectors and scores for the reader, and
+writes them back normalized, so a book with \texttt{selector} or \texttt{score} components shows the raw component
+here. A book signed in single-player records the author ``Player'' rather than the profile name.
+\end{deviation}
+
+\section{Tests}
+
+\src{tests/test\_items.c} (54 checks) covers stack sizes, durability and subtypes of 57 items, enchantability and food
+values, shaped (including mirrored) and shapeless JSON recipes, every dynamic recipe with hand-computed results and
+negative cases, the fishing and igloo loot tables against a reference \texttt{java.util.Random} over 200 and 300 seeds,
+\texttt{enchant\_with\_levels}, \texttt{enchant\_randomly}, the \java{fillInventory} invariants and
+\texttt{loot\_fill\_tile}, and display names, rarity and tooltips against the language file.
+\src{tests/test\_maps.c} (38 checks) covers map colours, exploration updates, map NBT, the empty map, map cloning and
+extending, book cloning and book NBT.
+
+\endgroup
+
+\section{Parity tables}
+
+The tables below list every vanilla class of the item, crafting and loot packages with its status here, generated from
+\src{docs/parity/items.md}.
+
+\IfFileExists{ch/gen-items.tex}{\input{ch/gen-items}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}

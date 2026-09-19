@@ -1,0 +1,1847 @@
+\chapter{Blocks and tile entities}
+\label{ch:blocks}
+
+% Local to this chapter: long identifiers get extra stretch rather than overfull lines.
+\begingroup
+\tolerance=2000
+\emergencystretch=3em
+
+This chapter describes how blocks are represented, how the world changes them, and what every block family does when
+it is placed, ticked, powered, broken or used. It ports the integrated server's half of
+\java{net.minecraft.block} and \java{net.minecraft.tileentity}: the block state model, the registry, materials,
+shapes, placement, scheduled and random ticks, neighbour updates, redstone, pistons, liquids, fire, plants,
+containers and every tile entity, dispensers, and the multi-block patterns that build golems, the wither and the End
+portal.
+
+The state model, properties, materials, the \texttt{BlockClass} hook table and registration are in \src{block.h}
+and \src{block.c}; block access, neighbour notification, scheduled and random ticks and the redstone power queries in
+\src{world.c}. The block families are split by theme: \src{blocks\_terrain.c} (natural blocks, falling blocks, drops,
+the structure block), \src{blocks\_shapes.c} (stairs, slabs, fences, walls, panes, doors, trapdoors and other
+non-cubic blocks), \src{blocks\_plants.c} (everything that grows, and bone meal), \src{blocks\_liquids.c} (water,
+lava, fire and portals), \src{blocks\_redstone.c} (redstone components, command blocks, pistons, rails) and
+\src{blocks\_containers.c} (containers and the other tile entity blocks), with shared helpers in
+\src{blocks\_internal.h}. Tile entity storage is in \src{tileentity.c} and the ticking tile entities in
+\src{tile\_tick.c}; \src{dispense.c}, \src{block\_patterns.c}, \src{structure\_block.c}, \src{soundtype.c} and the
+block half of \src{explosion.c} complete the set.
+
+Everything in this chapter runs only in a local world. In multiplayer the server sends block changes and block events,
+and the client only draws them and animates tile entities (Chapter~\ref{ch:network}).
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Block states}
+
+\subsection{The state value}
+
+A block state is a \texttt{BState}, a 32-bit value holding the block id in the high 16 bits and an index into the
+block's property product in the low 16 bits (\texttt{BS\_MAKE}, \texttt{BS\_ID}, \texttt{BS\_INDEX}). The state of
+air is 0. This is the port of \java{IBlockState}, and it replaces the object graph that vanilla's
+\java{BlockStateContainer} builds with arithmetic, as summarised in Chapter~\ref{ch:architecture}.
+
+A property (\java{IProperty}) is a name, a value count and a table of value names in the spelling the blockstate
+files use: \texttt{Property} in \src{block.h}. Booleans are stored as 0 for \texttt{false} and 1 for \texttt{true};
+\texttt{facing} with six values uses the \texttt{Facing} order (down, up, north, south, west, east); the horizontal
+\texttt{facing} has north, south, west, east; integer properties such as \texttt{age}, \texttt{level} and
+\texttt{power} store the integer itself, except \texttt{layers} and \texttt{delay}, which start at 1 and store the
+value minus one. Two properties are the same property if they are the same object, or if they have the same name and
+the same value table, so a family can declare its own copy.
+
+When a block is registered, its properties are sorted by name --- vanilla keeps them in an
+\java{ImmutableSortedMap} --- and each gets a stride, with the \emph{last} property varying fastest:
+\[
+  \textit{index} = \sum_{k} v_k \cdot \textit{stride}_k, \qquad \textit{stride}_{n-1} = 1,\quad
+  \textit{stride}_k = \textit{stride}_{k+1}\cdot \textit{count}_{k+1}.
+\]
+The number of states is the product of the value counts; more than 65\,535 is a fatal error. Reading a property is
+a division and a remainder (\texttt{bs\_get}); \java{withProperty} replaces one digit (\texttt{bs\_with}, a no-op
+for a property the block does not have or an out-of-range value, where vanilla would throw); \java{cycleProperty}
+steps to the next value with wrap-around (\texttt{bs\_cycle}). The product includes properties that are never stored,
+only computed by \java{getActualState}: fence and wall connections, stair shapes, the snowy flag of grass, redstone
+wire sides and the like.
+
+\texttt{bs\_to\_string} produces vanilla's \java{BlockStateBase.toString} form,
+\texttt{minecraft:\allowbreak{}oak\_stairs[facing=east,\allowbreak{}half=bottom,\allowbreak{}shape=straight]}, and \texttt{bs\_parse} is its inverse; unknown
+keys and values are ignored and an unknown block gives air. A block's default state is set by its family after
+registration, as \java{setDefaultState} does.
+
+\subsection{Metadata}
+
+Chunks, items, commands and several NBT formats still use the pre-flattening pair of a block id and a four-bit
+metadata value, stored in a section as \texttt{id${<}{<}$4\,|\,meta} (Chapter~\ref{ch:architecture}). Every block
+class has the two vanilla converters, \java{getStateFromMeta} and \java{getMetaFromState}
+(\texttt{state\_from\_meta}, \texttt{meta\_from\_state}). Converting a stored value back into a state is subtle,
+because vanilla has two different answers and uses both:
+
+\begin{description}[nosep,style=nextline]
+  \item[\texttt{block\_state\_from\_legacy}] is \java{Block.BLOCK\_STATE\_IDS.getByValue}, the table vanilla uses
+    to read chunk sections, the chunk primer and the global palette. \java{Block.registerBlocks} fills it by walking
+    each block's valid states and putting \texttt{id${<}{<}$4\,|\,getMetaFromState(state)} for each, so the
+    \emph{last} state put for a metadata value wins. The walk is the property product in the order above, over each
+    property's allowed values in their declared order. \java{PropertyBool}'s values are
+    \java{ImmutableSet.of(true, false)}, the reverse of the order used here, so the table-building loop in
+    \texttt{blocks\_init} flips booleans while walking. The result is that every property not stored in the
+    metadata comes back at its last allowed value, and every unstored boolean comes back \texttt{false}: a loaded
+    fence has no connections and grass is not snowy until \java{getActualState} is asked, and the upper half of a
+    door has \texttt{open=false} and \texttt{facing=east}. That is vanilla behaviour and is kept deliberately.
+    Tripwire is the one exception vanilla makes: its entries are filled by calling \java{getStateFromMeta} for
+    metadata 0--14, and value 15 is left empty, so it loads as air.
+  \item[\texttt{block\_state\_from\_meta}] is \java{getStateFromMeta} itself: unstored properties keep their
+    \emph{default} values. It is used wherever vanilla goes through \java{getStateFromMeta} rather than the chunk
+    table: item damage values, command data values, falling-block and piston tile entity NBT, and the block-state
+    arguments of particles and sounds.
+\end{description}
+
+\texttt{block\_state\_to\_legacy} returns the metadata of a state. Anything the metadata cannot hold is lost when a
+block is written into a chunk, exactly as in vanilla.
+
+\subsection{Actual states}
+
+\texttt{world\_get\_state} returns the stored state; \texttt{world\_get\_actual\_state} runs the block's
+\texttt{actual\_state} hook (\java{getActualState}), which recomputes the unstored properties from the neighbours.
+Collision, rendering, model selection, commands and anything else vanilla computes from the actual state call the
+latter.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The registry}
+
+\subsection{Blocks and classes}
+
+\texttt{BLOCKS[4096]} holds a \texttt{Block} per registered id; \texttt{block\_by\_id} falls back to air for an
+unknown id, and \texttt{block\_by\_name} accepts names with or without the \texttt{minecraft:} prefix.
+\texttt{blocks\_init} calls the seven family registration functions, which register every vanilla 1.12.2 block under
+its vanilla id and name, from air (0) to the structure block (255). A \texttt{Block} carries:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Field} & \textbf{Vanilla counterpart} \\
+\midrule
+\endhead
+\texttt{id}, \texttt{name}, \texttt{translation\_key} & registry id, registry path, \java{getTranslationKey} \\
+\texttt{cls} & the class: a \texttt{BlockClass} hook table standing in for the Java subclass \\
+\texttt{material} & \java{Block.material} \\
+\texttt{hardness}, \texttt{resistance} & \java{blockHardness}, \java{blockResistance} \\
+\texttt{slipperiness} & \java{slipperiness}, 0.6 by default \\
+\texttt{light\_opacity}, \texttt{light\_value} & \java{lightOpacity}, \java{lightValue} \\
+\texttt{flags} & random ticking, \java{fullBlock}, \java{translucent}, \java{useNeighborBrightness}, has a tile
+  entity, no statistics, unbreakable \\
+\texttt{layer}, \texttt{sound}, \texttt{offset} & \java{getRenderLayer}, \java{getSoundType},
+  \java{getOffsetType} \\
+\texttt{props}, \texttt{prop\_stride}, \texttt{state\_count}, \texttt{default\_state} & the
+  \java{BlockStateContainer} \\
+\texttt{item\_id} & the \java{ItemBlock}, normally the block id \\
+\texttt{data}, \texttt{data\_int} & per-block constructor arguments (the variant family, the wood type, the powered
+  flavour of a repeater, and so on) \\
+\bottomrule
+\end{longtable}
+
+A \texttt{BlockClass} is a table of 53 function pointers: 22 queries (\java{IBlockProperties}), the model location
+used by the renderer, and 30 gameplay hooks (\java{IBlockBehaviors} and the overridable methods of \java{Block}).
+The families declare each class as a partial initialiser; \texttt{block\_register} completes it once, filling every
+empty slot from \texttt{BLOCK\_BASE}, which is vanilla's \java{Block} with its defaults: an opaque full cube, a unit
+bounding and collision box, render type \texttt{MODEL}, tick rate 10, a random tick that calls the scheduled tick,
+fall damage at full multiplier, the block itself as the drop with quantity 1 and damage 0, no power, no comparator
+output. The \texttt{java\_name} field names the Java class a table ports; the parity audit matches classes through
+it.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.66\linewidth}@{}}
+\caption{The \texttt{BlockClass} slots and the vanilla methods they port.}\\
+\toprule
+\textbf{Group} & \textbf{Slots (vanilla methods)} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Group} & \textbf{Slots (vanilla methods)} \\
+\midrule
+\endhead
+States & \texttt{state\_from\_meta}, \texttt{meta\_from\_state}, \texttt{actual\_state} \\
+Shape & \texttt{is\_opaque\_cube}, \texttt{is\_full\_cube}, \texttt{is\_full\_block}, \texttt{is\_top\_solid},
+  \texttt{is\_normal\_cube}, \texttt{bounding\_box}, \texttt{collision\_box}, \texttt{add\_collision\_boxes},
+  \texttt{face\_shape} (\java{getBlockFaceShape}), \texttt{get\_offset}, \texttt{can\_collide\_check},
+  \texttt{is\_passable} \\
+Rendering & \texttt{render\_type}, \texttt{should\_side\_render}, \texttt{ao\_light\_value},
+  \texttt{use\_neighbor\_brightness}, \texttt{model\_location}, \texttt{random\_display\_tick} \\
+Light & \texttt{light\_value}, \texttt{light\_opacity} \\
+Placement & \texttt{is\_replaceable}, \texttt{can\_place\_at} (\java{canPlaceBlockAt}), \texttt{can\_place\_on\_side},
+  \texttt{state\_for\_placement}, \texttt{on\_placed\_by} \\
+Lifecycle & \texttt{on\_block\_added}, \texttt{break\_block}, \texttt{on\_player\_destroy},
+  \texttt{on\_harvested} (\java{onBlockHarvested}) \\
+Updates & \texttt{neighbor\_changed}, \texttt{update\_tick}, \texttt{random\_tick}, \texttt{tick\_rate},
+  \texttt{event\_received} \\
+Interaction & \texttt{on\_activated}, \texttt{on\_clicked}, \texttt{on\_entity\_collision},
+  \texttt{on\_entity\_walk}, \texttt{on\_fallen\_upon}, \texttt{on\_landed} \\
+Redstone & \texttt{weak\_power}, \texttt{strong\_power}, \texttt{can\_provide\_power},
+  \texttt{has\_comparator\_output}, \texttt{comparator\_output} \\
+Mining and drops & \texttt{block\_hardness}, \texttt{item\_dropped}, \texttt{quantity\_dropped},
+  \texttt{damage\_dropped}, \texttt{pick\_item} (\java{getItem}) \\
+\bottomrule
+\end{longtable}
+
+Behaviour with no slot is dispatched by block id where vanilla calls it: \java{dropBlockAsItemWithChance} in
+\texttt{block\_drop\_as\_item} (\src{blocks\_terrain.c}), \java{harvestBlock} and the silk-touch and shears drops in
+\src{player.c}, \java{getPushReaction} in the piston code, and \java{getMapColor} in \src{maps.c}.
+
+\subsection{Registration}
+
+\texttt{block\_register} mirrors the Java constructor chain. It sets slipperiness 0.6, the solid render layer, the
+stone sound type and the block's own item, sorts and strides the properties, and then evaluates the same two
+constructor rules as \java{Block}: \java{fullBlock} is \java{isOpaqueCube} of the default state, and a full block
+gets light opacity 255; \java{translucent} is the negation of the material's \java{blocksLight}. The families then
+apply vanilla's builder calls with the same arithmetic:
+
+\begin{itemize}[nosep]
+  \item \java{setHardness}$(h)$ sets the hardness and raises the resistance to at least $5h$;
+  \item \java{setResistance}$(r)$ stores $3r$; the explosion code divides by 5 (\java{getExplosionResistance});
+  \item \java{setLightLevel}$(f)$ stores $\lfloor 15f\rfloor$;
+  \item \java{setBlockUnbreakable} sets hardness $-1$.
+\end{itemize}
+
+After every family has registered, the pass at the end of \java{Block.registerBlocks} runs: air never uses neighbour
+brightness, and every other block does if it is stairs, a slab, farmland or a grass path, is translucent, or has
+light opacity 0. The legacy table described above is built last.
+
+\subsection{Materials}
+
+The 36 materials of \java{Material} and its subclasses are constants in \src{block.c}. Each holds the flags vanilla
+queries: liquid, solid, blocks light, blocks movement, translucent, requires a tool, replaceable, opaque (derived as
+not translucent and blocks movement, \java{isOpaque}), the push reaction and flammability.
+
+\begin{longtable}{@{}lcccccccl@{}}
+\caption{Materials. Sol = \java{isSolid}, Light = \java{blocksLight}, Move = \java{blocksMovement},
+Tr = translucent, Tool = requires a tool, Rep = replaceable, Fl = burns; push reactions are those of
+\java{EnumPushReaction}.}\\
+\toprule
+\textbf{Material} & \textbf{Sol} & \textbf{Light} & \textbf{Move} & \textbf{Tr} & \textbf{Tool} & \textbf{Rep} &
+\textbf{Fl} & \textbf{Push} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Material} & \textbf{Sol} & \textbf{Light} & \textbf{Move} & \textbf{Tr} & \textbf{Tool} & \textbf{Rep} &
+\textbf{Fl} & \textbf{Push} \\
+\midrule
+\endhead
+air, structure void & & & & & & $\bullet$ & & normal \\
+fire & & & & & & $\bullet$ & & destroy \\
+water, lava & & $\bullet$ & & & & $\bullet$ & & destroy \\
+grass, ground, sand, clay, sponge & $\bullet$ & $\bullet$ & $\bullet$ & & & & & normal \\
+wood, cloth & $\bullet$ & $\bullet$ & $\bullet$ & & & & $\bullet$ & normal \\
+rock, iron, crafted snow & $\bullet$ & $\bullet$ & $\bullet$ & & $\bullet$ & & & normal \\
+anvil, barrier & $\bullet$ & $\bullet$ & $\bullet$ & & $\bullet$ & & & block \\
+piston & $\bullet$ & $\bullet$ & $\bullet$ & & & & & block \\
+leaves & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & & & $\bullet$ & destroy \\
+glass, ice & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & & & & normal \\
+TNT & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & & & $\bullet$ & normal \\
+redstone light, packed ice & $\bullet$ & $\bullet$ & $\bullet$ & & & & & normal \\
+coral, gourd, dragon egg, cake & $\bullet$ & $\bullet$ & $\bullet$ & & & & & destroy \\
+cactus & $\bullet$ & $\bullet$ & $\bullet$ & $\bullet$ & & & & destroy \\
+web & $\bullet$ & $\bullet$ & & & $\bullet$ & & & destroy \\
+plants, circuits & & & & & & & & destroy \\
+vine & & & & & & $\bullet$ & $\bullet$ & destroy \\
+carpet & & & & & & & $\bullet$ & normal \\
+snow (layer) & & & & $\bullet$ & $\bullet$ & $\bullet$ & & destroy \\
+portal & & & & & & & & block \\
+\bottomrule
+\end{longtable}
+
+\noindent Water and lava are liquids; \java{MaterialLiquid} does not override \java{blocksLight}, so both block light
+and neither block is \java{translucent}. Water has light opacity~3 (\java{setLightOpacity(3)} on both water blocks), so
+the registration pass does not give it \java{useNeighborBrightness}: light queries that honour neighbour brightness
+(\java{World.getLight} with neighbour checking, used by mob spawning, and the combined light that shades the water
+block itself) read a water block's own value, and the surface of water seen from below is drawn with the dimmer light
+inside the water. Lava is never given an opacity, keeps 0, and therefore does use neighbour brightness. The
+smooth-lighting code, which asks whether a corner block is translucent, treats both as solid corners. None of this
+reaches save files; the light values stored in chunks were already computed with opacity 3 for water.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Shapes, light and placement}
+
+\subsection{Bounding, collision and selection boxes}
+
+Every block has a \emph{bounding box} in block-local coordinates (\java{getBoundingBox}), the unit cube by default.
+The \emph{collision box} (\java{getCollisionBoundingBox}) defaults to the bounding box; a block without collision
+(plants, air, portals, wires) returns 0 from \texttt{collision\_box}, vanilla's \java{NULL\_AABB}. Blocks made of
+several boxes --- stairs, fences, walls, panes, cauldrons, hoppers, end portal frames with an eye, chorus plants,
+brewing stands, anvils --- override \texttt{add\_collision\_boxes} (\java{addCollisionBoxToList}), which adds every
+box that intersects the query mask. \texttt{world\_get\_collision\_boxes} gathers boxes from the blocks one beyond the
+query box on each side, skipping the corner columns and the top layer of the edges, as \java{World.getCollisionBoxes}
+does, and then adds entity boxes. While it runs, the entity being moved is published in
+\texttt{g\_block\_collision\_entity} for the one vanilla block that looks at it: lily pads have no collision box for
+boats.
+
+The selection outline and ray tracing use the bounding box: \texttt{world\_ray\_trace} is
+\java{World.rayTraceBlocks} with its 200-step voxel walk, the $-10^{-4}$ nudge for negative zero, the option to skip
+blocks without a collision box (portals are always tested), and \java{canCollideCheck}, which is where liquids opt
+in or out.
+
+Blocks with an offset type (flowers, tall grass, double plants) are shifted by \java{Block.getOffset}: a hash of
+the block's $x$ and $z$ (\java{MathHelper.getCoordinateRandom} with $y = 0$) gives
+$\big((h_{16..19}/15) - 0.5\big)\cdot 0.5$ in $x$ and $\big((h_{24..27}/15) - 0.5\big)\cdot 0.5$ in $z$, and for
+the \texttt{XYZ} type $\big((h_{20..23}/15) - 1\big)\cdot 0.2$ in $y$.
+
+\begin{deviation}{selection outlines of offset plants and cactus}
+Vanilla draws the selection outline from \java{getSelectedBoundingBox}, which is the bounding box moved to the block
+position and nothing else. The outline here is also moved by the block's random offset. A flower's bounding box
+already contains its offset, so its outline is shifted twice and no longer matches the box that is actually hit;
+tall grass and double plants, whose vanilla outlines ignore the offset, are outlined where the plant is drawn. A cactus
+is outlined as a full cube, where vanilla outlines its 1/16-inset shape; its collision box and contact damage are
+exact.
+\end{deviation}
+
+\java{getBlockFaceShape} (\texttt{face\_shape}) returns one of the eight \java{BlockFaceShape} values (solid, bowl,
+centre small, middle pole thin, centre, middle pole, centre big, middle pole thick, undefined); fences, walls and
+panes decide what to connect to with it, and torches, buttons, ladders, levers and signs whether they can attach.
+
+\subsection{Light}
+
+A block's light value is its stored \texttt{light\_value}; no class computes it from the state, because the states
+that glow differently are separate blocks, as in vanilla (lit and unlit furnaces, redstone lamps, redstone ore,
+redstone torches, powered and unpowered comparators). Light opacity is 255 for full blocks, 0 for most other
+blocks, and set explicitly where vanilla sets it: 1 for leaves, 3 for water and ice, 255 for slabs, stairs, farmland
+and grass paths. Changing a block to one of different opacity or light value relights the position
+(\texttt{world\_check\_light}, vanilla's flood fill; see Chapter~\ref{ch:architecture}).
+
+\subsection{Placement}
+
+Placing an \java{ItemBlock} (Chapter~\ref{ch:items}) asks the clicked block's \texttt{is\_replaceable}
+(\java{isReplaceable}, true only for air, tall grass, dead bushes, vines, double plants and snow of one layer)
+whether to place into it or next to it. \java{World.mayPlace} then requires that no entity is in the way, that the
+material at the position is replaceable, and that \texttt{can\_place\_on\_side} (\java{canPlaceBlockOnSide})
+agrees; its default is \texttt{can\_place\_at} (\java{canPlaceBlockAt}), whose default is again ``the material at
+the position is replaceable''. \texttt{state\_for\_placement} (\java{getStateForPlacement}) turns the item's
+metadata, the clicked face, the hit point and the placer into a state --- by default \java{getStateFromMeta} of the
+item damage --- and the state is set with flags 11. The item then applies its \texttt{BlockEntityTag} and name to the
+new tile entity (\java{ItemBlock.setTileEntityNBT}), and \texttt{on\_placed\_by} (\java{onBlockPlacedBy}) runs, where
+chests align with a neighbour, pistons and observers take their facing and structure blocks record their author.
+Doors, beds, signs, skulls and banners
+are placed by their own items. The block-specific rules are described with each family below.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Changing blocks}
+
+\subsection{Setting a state}
+
+\texttt{world\_set\_state} is \java{World.setBlockState}. Its flags are vanilla's: 1 notify neighbours, 2 send to
+clients, 4 do not re-render, 8 re-render on the main thread, 16 do not update observers. The call:
+
+\begin{enumerate}[nosep]
+  \item rejects positions outside $\pm30\,000\,000$ horizontally or outside $0\ldots255$;
+  \item sets the state in the chunk (\java{Chunk.setBlockState}, \texttt{chunk\_set\_state}): an unchanged state
+    returns at once; a missing section is created unless the new block is air; the section's block and random-tick
+    counters are updated; if the block (not only its state) changed, the old block's \texttt{break\_block} runs and
+    its tile entity is removed; height map and sky light are updated; and, again only for a new block,
+    \texttt{on\_block\_added} runs;
+  \item creates the tile entity of a new \java{ITileEntityProvider} block right away, so a comparator can read a
+    freshly placed chest and a \texttt{/setblock} spawner shows its mob;
+  \item relights the position if the opacity or light value changed;
+  \item tells the renderer and, with flag 2 in a populated chunk, the path finder (\java{notifyBlockUpdate}), so that
+    mobs whose path crosses the change re-plan;
+  \item with flag 1, calls \java{notifyNeighborsRespectDebug} with the \emph{old} block and then, if the new state
+    has comparator output, \java{updateComparatorOutputLevel}; without flag 1 and without flag 16, updates the
+    observers around the position.
+\end{enumerate}
+
+In a remote world the class hooks (\texttt{break\_block}, \texttt{on\_block\_added}, \texttt{neighbor\_changed})
+never run and no neighbours are notified; the chunk, the light and the renderer are still updated.
+\texttt{world\_destroy\_block} is \java{World.destroyBlock}: play event 2001 with \java{Block.getStateId}
+($\textit{id} + \textit{meta}\cdot 4096$) for the break particles and sound, optionally drop the block as items, and
+set air with flags 3.
+
+\subsection{Neighbour updates}
+
+\texttt{world\_notify\_neighbors} is \java{World.notifyNeighborsOfStateChange}: it calls \java{neighborChanged} on
+the six neighbours in the fixed order west, east, down, up, north, south, passing the block that changed and its
+position, and then, if asked, \java{updateObservingBlocksAt}, which visits the six neighbours in the same order and
+tells each observer found there. \texttt{world\_update\_comparator\_output}
+(\java{updateComparatorOutputLevel}) looks in the four horizontal directions for a comparator either adjacent or
+behind one normal cube in a loaded chunk, and sends it a neighbour change. Blocks that need the other vanilla
+variants --- \java{notifyNeighborsOfStateExcept}, the diode's update of the block in front and that block's
+neighbours, the rail's update of the block below --- call \texttt{world\_neighbor\_changed} directly in the same
+west, east, down, up, north, south order.
+
+\begin{deviation}{order of comparator updates}
+Vanilla visits the four directions in \java{EnumFacing.Plane.HORIZONTAL} order (north, east, south, west); the port
+visits them south, west, north, east. When one container is read by several comparators, their updates are scheduled
+in a different order, which only a circuit that depends on the order of same-tick comparator ticks can notice.
+\end{deviation}
+
+\subsection{Redstone power queries}
+
+The world-level power functions are \java{World}'s: \texttt{world\_get\_strong\_power} asks the block for its strong
+power on a side; \texttt{world\_get\_redstone\_power} (\java{getRedstonePower}) returns the strongest strong power
+reaching a normal cube from its six neighbours, or the block's weak power otherwise;
+\texttt{world\_is\_block\_powered} and \texttt{world\_get\_indirect\_power}
+(\java{isBlockPowered}, \java{getRedstonePowerFromNeighbors}) check all six sides, the latter stopping at 15. A
+normal cube (\java{isNormalCube}) is an opaque material, a full cube, and not a power source; a redstone block
+therefore conducts nothing, as in vanilla.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Ticks}
+
+\subsection{Scheduled ticks}
+\label{sec:blocks-scheduled}
+
+Scheduled block updates are \java{WorldServer}'s \java{NextTickListEntry} queue. An entry
+(\texttt{ScheduledTick}) is a position, a block id, a due time (the world's total time plus the delay), a priority
+and a serial number. Entries are ordered by due time, then priority (lower first), then serial number --- the
+\java{compareTo} of \java{NextTickListEntry}, whose \java{tickEntryID} is a global counter. Two entries are the same
+entry when they have the same position and the same block, and scheduling a duplicate does nothing, so the first
+schedule wins even if a later one asks for an earlier time. For the diodes and redstone torches the redstone code
+adds vanilla's \java{Block.isEqualTo} rule, under which the powered and unpowered repeater, comparator and torch count
+as one block.
+
+Every tick, after the weather and time, \texttt{tick\_updates} (\java{WorldServer.tickUpdates}) sorts the queue,
+takes every entry that is due, up to 65\,536 of them, out of the queue into a separate list, and runs them in order.
+An entry whose chunk is not loaded is scheduled again for the next tick; otherwise the block's \texttt{update\_tick}
+runs if the block at the position is still the scheduled block and not air. The world's \java{Random} is passed as
+the tick's random source. Entries are saved with their chunk under \texttt{TileTicks} as vanilla writes them:
+\texttt{i} (the block name), \texttt{x}, \texttt{y}, \texttt{z}, \texttt{t} (the delay remaining) and \texttt{p}
+(the priority).
+
+The priorities vanilla uses, all of which are ported, are: $-1$ for a repeater or comparator facing into another
+diode, and for a repeater turning on; $-2$ for a repeater turning off; $-3$ for a repeater whose output feeds another
+diode (Section~\ref{sec:blocks-diodes}); 0 for everything else.
+
+\begin{deviation}{scheduling near unloaded chunks}
+\java{WorldServer.updateBlockTick} accepts a new entry whenever the block's own chunk is loaded. Here the entry is
+dropped if any chunk within 8 blocks of the position is missing (the check vanilla applies only to immediate updates
+during world generation). A liquid, a redstone clock or a falling block right at the edge of the loaded area can
+therefore stop until something updates it again. An entry rescheduled because its chunk unloaded keeps its priority;
+vanilla reschedules it with priority 0.
+\end{deviation}
+
+\begin{deviation}{``tick pending'' means ``scheduled''}
+Repeaters and comparators skip an update when a tick is already pending (\java{isBlockTickPending}). In vanilla that
+checks only the entries taken out of the queue for the \emph{current} tick; here it checks the entries still in the
+queue. In almost every circuit the result is the same, because scheduling a duplicate is a no-op either way. It
+differs when a diode whose tick is due in the current batch is updated by an earlier entry of that batch: vanilla
+ignores the update, while here a second tick is scheduled, which can lengthen a pulse in a contrived circuit.
+\end{deviation}
+
+\subsection{Random ticks}
+
+\texttt{world\_random\_ticks} is the random-tick part of \java{WorldServer.updateBlocks}. For every loaded chunk
+within 8 chunks of the player's chunk in both $x$ and $z$, and for every 16-block section of it that contains at
+least one randomly ticking block, it draws \texttt{randomTickSpeed} positions (default 3) from the world's update
+LCG, $\textit{lcg} \leftarrow 3\,\textit{lcg} + 1013904223$ in 32-bit arithmetic, taking $r = \textit{lcg} \gg 2$ and
+the position $(r \mathbin{\&} 15,\ r\gg16 \mathbin{\&} 15,\ r\gg8 \mathbin{\&} 15)$ as $(x, y, z)$ within the
+section. If the block there ticks randomly its \texttt{random\_tick} runs with the world's \java{Random}. A value of
+\texttt{randomTickSpeed} of zero or less disables random ticks (the weather part below still runs). Which blocks
+tick randomly is given with each family below; a section keeps a count of them, as
+\java{ExtendedBlockStorage.needsRandomTick} does, so sections without any cost nothing.
+
+Before its random ticks, each chunk gets the weather part of \java{updateBlocks}, in vanilla's order so that the
+world's \java{Random} and the update LCG are drawn in the same sequence. First, during a thunderstorm, the lightning
+roll (\texttt{nextInt(100000)}, Chapter~\ref{ch:entities}). Then, with \texttt{nextInt(16)} $= 0$, one LCG step picks a
+column $(r \mathbin{\&} 15, r\gg8 \mathbin{\&} 15)$ and its precipitation height $h$ (one above the highest block that
+blocks movement or is a liquid, cached per column like \java{Chunk.getPrecipitationHeight}):
+
+\begin{itemize}[nosep]
+  \item the block at $h-1$ becomes ice if \java{canBlockFreezeNoWater} holds: biome temperature at that position below
+        0.15, block light below 10, still (level 0) water, and not water on all four sides --- so a pond freezes
+        from its edges inwards, in any weather;
+  \item while it rains, the air block at $h$ gets a snow layer if \java{canSnowAt} holds: temperature below 0.15,
+        block light below 10, and a snow layer could be placed there;
+  \item while it rains and the biome can rain (not snowy, rain enabled), the block at $h-1$ runs
+        \java{fillWithRain}; only the cauldron uses it, adding a level with chance 1/20 where the temperature is at
+        least 0.15.
+\end{itemize}
+
+\noindent Temperatures are \java{Biome.getTemperature(pos)}, which above $y = 64$ subtracts
+$(4\,n + y - 64)\cdot0.05/30$ with the per-column temperature noise $n$ (Chapter~\ref{ch:worldgen}).
+
+\begin{deviation}{random tick area}
+Vanilla random-ticks the chunks that a non-spectator player is within 128 blocks of (measured to the chunk centre),
+plus chunks that have never been ticked. Here the area is the $17\times17$-chunk square around the player, so chunks
+near its corners (up to about 180 blocks away) receive random ticks, lightning, ice and snow that vanilla would not
+give them, and the order in which chunks are visited, and therefore how the update LCG is consumed, differs.
+\end{deviation}
+
+\subsection{Block events}
+
+A block event (\java{World.addBlockEvent}, \java{BlockEventData}) is how a block schedules work for itself that
+must also reach clients: chests and shulker boxes report their viewer count, pistons extend and retract, note blocks
+play, spawners reset their timer, beacons and End gateways refresh. \texttt{world\_add\_block\_event} delivers the
+event at once to the block's \texttt{event\_received} if the block at the position is still the same block.
+
+\begin{deviation}{block events are not queued}
+\java{WorldServer} queues block events, drops duplicates, and runs them at the end of the world tick
+(\java{sendQueuedBlockEvents}), so a block that sends an event and then changes again in the same tick sees its
+event later and in its final state. Here events run immediately, in call order. Pistons are the exception that
+matters most, and the piston code queues its own events (Section~\ref{sec:blocks-pistons}). What remains
+observable is that a piston powered and unpowered again within one tick still moves, where vanilla drops the event
+because the piston is unpowered when it runs, and that several note blocks or other event sources triggered in one
+tick resolve in call order rather than after all block updates.
+\end{deviation}
+
+\subsection{Tile entity ticks}
+
+Tickable tile entities are updated once per tick after the entities (\java{World.updateEntities}): first all furnaces
+(\texttt{tile\_furnaces\_tick}, \src{crafting.c}), then every other ticking tile entity (\texttt{tile\_entities\_tick}),
+found by walking the loaded chunks and their tile entity lists. The kinds that tick are hoppers, brewing stands,
+beacons, spawners, daylight detectors, End gateways, chests and ender chests, shulker boxes and moving pistons.
+
+\begin{deviation}{tile entity update order}
+Vanilla ticks \java{World.tickableTileEntities} in the order the tile entities were loaded or created, with furnaces
+interleaved with the rest. Here furnaces all tick first, and the others tick in chunk-table order and then in each
+chunk's list order. Circuits whose timing depends on which of two hoppers or pistons updates first in a tick may
+behave differently; hopper chains are unaffected, because \java{TileEntityHopper}'s \texttt{tickedGameTime} rule
+exists precisely to make them independent of that order.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Drops and mining values}
+
+\subsection{Dropping a block}
+
+\texttt{block\_drop\_as\_item} is \java{Block.dropBlockAsItem}, that is \java{dropBlockAsItemWithChance} with chance
+1. It does nothing in a remote world. Blocks that override the Java method are dispatched by class name, in this
+order: air, barriers and structure voids drop nothing; an infested block releases a silverfish (with its spawn
+particles) instead of items; a spawner drops $15 + \texttt{nextInt}(15) + \texttt{nextInt}(15)$ experience; leaves
+roll their sapling and apple; crops, stems, Nether wart, cocoa and potatoes use their own rules
+(Section~\ref{sec:blocks-plants}); beds drop from the head; a moving piston drops the block it carries. Everything else
+takes the generic path: \java{quantityDropped} items, each after a \texttt{nextFloat} chance roll that always passes at
+chance 1, each \java{getItemDropped} with \java{damageDropped}. Ores then drop experience when the drop is not the ore
+itself (coal 0--2, diamond and emerald 3--7, lapis and quartz 2--5) and redstone ore always drops 1--5.
+
+\java{Block.spawnAsEntity} (\texttt{block\_spawn\_as\_entity}) places each stack at a random offset of 0.25--0.75 in
+every axis with the default pickup delay, and does nothing when \texttt{doTileDrops} is false. Experience goes
+through \java{dropXpOnBlockBreak}, split into orb sizes, also subject to \texttt{doTileDrops}.
+
+Mining itself --- dig speed, harvest tools, silk touch and shears --- belongs to the player and the items
+(Chapter~\ref{ch:items}); the silk-touch and shears drops are chosen in \src{player.c} before this function is called.
+
+\subsection{Hardness and resistance}
+
+The values are registered exactly as \java{Block.registerBlocks} and the block constructors set them. The explosion
+code uses the stored resistance divided by 5.
+
+\begin{longtable}{@{}p{0.52\linewidth}rrr@{}}
+\caption{Hardness and resistance of representative blocks. ``Stored'' is \java{blockResistance}
+($3\times$\java{setResistance}, at least $5\times$ hardness); ``Explosion'' is \java{getExplosionResistance}.}\\
+\toprule
+\textbf{Block} & \textbf{Hardness} & \textbf{Stored} & \textbf{Explosion} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Block} & \textbf{Hardness} & \textbf{Stored} & \textbf{Explosion} \\
+\midrule
+\endhead
+stone, stone bricks, prismarine, purpur & 1.5 & 30 & 6 \\
+cobblestone, mossy cobblestone, bricks, nether bricks & 2.0 & 30 & 6 \\
+dirt, sand, soul sand, concrete powder, ice, packed ice, magma, hay & 0.5 & 2.5 & 0.5 \\
+grass, mycelium, gravel, clay, sponge & 0.6 & 3 & 0.6 \\
+planks, wooden stairs, slabs, fences, gates & 2.0 & 15 & 3 \\
+logs & 2.0 & 10 & 2 \\
+leaves, snow block & 0.2 & 1 & 0.2 \\
+ores, lapis block & 3.0 & 15 & 3 \\
+gold block & 3.0 & 30 & 6 \\
+iron, diamond, emerald, redstone and coal blocks, iron bars & 5.0 & 30 & 6 \\
+glass, glass panes, glowstone, sea lantern & 0.3 & 1.5 & 0.3 \\
+wool, sandstone, quartz, end stone bricks & 0.8 & 4 & 0.8 \\
+netherrack & 0.4 & 2 & 0.4 \\
+end stone & 3.0 & 45 & 9 \\
+terracotta & 1.25 & 21 & 4.2 \\
+glazed terracotta & 1.4 & 7 & 1.4 \\
+concrete & 1.8 & 9 & 1.8 \\
+obsidian & 50 & 6000 & 1200 \\
+anvil & 5.0 & 6000 & 1200 \\
+wooden doors and trapdoors & 3.0 & 15 & 3 \\
+iron doors and trapdoors & 5.0 & 25 & 5 \\
+ladder & 0.4 & 2 & 0.4 \\
+carpet, snow layer & 0.1 & 0.5 & 0.1 \\
+bedrock, command and structure blocks, end portal (frame) & $-1$ & $1.8\times10^{7}$ & $3.6\times10^{6}$ \\
+torches, redstone, plants, slime block, end rod & 0 & 0 & 0 \\
+\bottomrule
+\end{longtable}
+
+\noindent Light levels come from \java{setLightLevel}; for example 15 for glowstone, jack o'lanterns, sea lanterns, beacons,
+End portals and gateways, fire and lava; 14 for torches and end rods; 13 for lit furnaces; 9 for lit redstone ore;
+7 for lit redstone torches and ender chests; 3 for magma; 1 for brewing stands and End portal frames.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Terrain blocks}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\caption{Terrain blocks (\src{blocks\_terrain.c}).}\\
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endhead
+Grass, mycelium & random tick (\java{BlockGrass.updateTick}): turn to dirt if the light above is below 4 and the block
+  above has opacity above 2; otherwise, with light at least 9 above, four attempts at
+  $(\texttt{nextInt}(3)-1, \texttt{nextInt}(5)-3, \texttt{nextInt}(3)-1)$ to convert plain dirt that has light at
+  least 4 and opacity at most 2 above it; grass skips targets in unloaded chunks, mycelium does not. Both show
+  \texttt{snowy} with snow above; mycelium emits town-aura particles. \\
+Dirt & dirt, coarse dirt, podzol; podzol is snowy under snow and drops dirt. \\
+Logs & axis from the clicked face; breaking one marks leaves within 4 blocks for a decay check. \\
+Leaves & random tick (\java{BlockLeaves.updateTick}) of leaves flagged \texttt{check\_decay}: a $32^3$ array of the
+  surroundings within 4 blocks is filled with 0 for logs, $-2$ for leaves and $-1$ for anything else, four passes
+  spread distances 1--4 from the logs through leaves, and leaves at distance $-1$ drop and vanish. Drops: a sapling
+  with chance $1/20$ ($1/40$ for jungle), less $2^{f+1}$ with fortune $f$ but at least $1/10$; an apple from oak and
+  dark oak with chance $1/200$, or $1/(200 - 10\cdot 2^{f})$ with fortune, at least $1/40$. Rain drips from the underside. \\
+Sand, gravel, concrete powder & \java{BlockFalling}: a scheduled check 2 ticks after placement or a neighbour change;
+  if the block below is air, fire or a liquid, a falling-block entity is spawned, or, if the area within 32 blocks is
+  not loaded, the block falls instantly to the first support. Dust particles below with chance $1/16$. Gravel drops
+  flint with chance $1/(10 - 3\min(f,3))$. Concrete powder hardens next to water on placement and on neighbour changes,
+  and when it lands in water. \\
+Ice & melts to water when the block light exceeds $11 - \textit{opacity}$, i.e.\ 8 (in the Nether it vanishes);
+  broken ice leaves water unless it is in the Nether or has nothing solid below. \\
+Frosted ice & ages 0--3; melts on a 20--40-tick schedule when \texttt{nextInt(3) == 0} or it has fewer than four
+  frosted neighbours, and the light exceeds $11 - \textit{age} - \textit{opacity}$; at age 3 it becomes water and advances
+  each frosted neighbour by one age step. \\
+Snow block, snow layer & melt at block light above 11; a snow block drops four snowballs. \\
+Sponge & \java{BlockSponge.absorb}: breadth-first over water, up to depth 6, stopping after more than 64 blocks; the
+  sponge becomes wet. \\
+Magma & hot-floor damage 1 unless the entity is fire-immune or wears Frost Walker boots; water above is removed with
+  the extinguish sound. \\
+Slime block & no fall damage unless sneaking; landing inverts the vertical motion (times 0.8 for non-living
+  entities); walking slows horizontal motion to $0.4 + 0.2|v_y|$. \\
+Soul sand & 7/8 high collision; entities inside move at 0.4 horizontally. \\
+Ores & lapis 4--8, redstone 4--5 plus \texttt{nextInt}$(f+1)$; other fortune bonus
+  $\max(0, \texttt{nextInt}(f+2)-1) + 1$ times the drop; lit redstone ore (on touch, walk or click) goes out on a
+  random tick. \\
+Glowstone, sea lantern, melon & 2--4 dust (max 4), 2--3 crystals (max 5), 3--7 slices (max 9), with fortune. \\
+Infested blocks & release a silverfish when broken; silk touch gives the disguise block. \\
+Pumpkin, glazed terracotta & face the placer; pumpkins need a top-solid block below and complete golems
+  (Section~\ref{sec:blocks-patterns}); glazed terracotta can be pushed but not pulled. \\
+Barrier, structure void & invisible; the barrier has full collision and drops nothing; the structure void has a small
+  bounding box, no collision, and is destroyed by pistons. \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{pumpkins in liquids}
+\java{BlockPumpkin.canPlaceBlockAt} asks whether the \emph{material} at the position is replaceable; the port asks
+the block's \java{isReplaceable}, which is false for water, lava, fire and snow of more than one layer. Pumpkins and
+jack o'lanterns therefore cannot be placed into water or lava here, which blocks building golems under water.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Shaped blocks}
+\label{sec:blocks-shapes}
+
+\subsection{Stairs and slabs}
+
+Stairs (\java{BlockStairs}) store \texttt{facing} and \texttt{half} (metadata: bit 2 for the top half, facing as
+$5 - (\textit{meta} \mathbin{\&} 3)$); their \texttt{shape} is computed (\java{getStairsShape}): if the block in
+front is stairs of the same half with a perpendicular facing, and the stairs on the far side of it are
+``different'', the shape is an outer corner, left or right by the facing of that block; the same test behind gives an
+inner corner; otherwise the stairs are straight. The collision boxes (\java{getCollisionBoxList}) are the half slab
+plus one quarter block for a straight or outer shape, or two for an inner one, chosen from eighteen fixed boxes. A
+stair placed against the underside of a block, or against a side above the middle, is upside down; it faces the
+placer. Face shapes are solid on the flat side, on the back of straight stairs and on both back faces of inner
+corners, and undefined elsewhere.
+
+Slabs (\java{BlockSlab} and its six subclasses, merged here into four tables) store the variant in bits 0--2 and the
+half in bit 3, which the double stone slabs use for \texttt{seamless} instead. Placement uses the same top/bottom rule
+as stairs; merging a slab into a double slab is done by the item. A double slab drops two half slabs. Half slabs have
+light opacity 255, like vanilla, but are not full blocks.
+
+\subsection{Fences, walls, panes and gates}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Block} & \textbf{Connections and boxes} \\
+\midrule
+\endhead
+Fence & connects to a solid face of a block that is not an exception (\java{isExceptBlockForAttachWithPiston}, plus
+  barriers, melons and pumpkins), or to a middle-pole face of the same material or a fence gate; post 0.375--0.625,
+  arms to the edges; collision 1.5 high. Right-clicking ties the player's leashed mobs to it, whatever is held. \\
+Wall & connects to thick middle poles, gate poles and solid faces of non-exceptions; the \texttt{up} post is shown
+  except on a straight north--south or east--west run with air above; straight sections are
+  0.3125--0.6875 thick and 0.875 high, the post 0.25--0.75; collision 1.5 high. \\
+Glass pane, iron bars & connect to thin middle poles and solid faces; centre 0.4375--0.5625; glass panes drop
+  nothing. \\
+Fence gate & \texttt{in\_wall} (lowered by 3/16) next to cobblestone walls along its axis; open, it has no collision;
+  closed, it is 1.5 high; opening turns it to face away from the player if needed; power opens and closes it (events
+  1008 and 1014). \\
+\bottomrule
+\end{longtable}
+
+\subsection{Doors, trapdoors and ladders}
+
+A door (\java{BlockDoor}) is two blocks. The lower half stores facing and \texttt{open}; the upper stores hinge and
+\texttt{powered}; \java{getActualState} copies each half's properties into the other. The door is 3/16 thick along
+the closed or open side. Clicking a wooden door toggles \texttt{open} on the lower half (event 1006 opening, 1012
+closing); iron doors (1005, 1011) only respond to power. A neighbour change of the lower half breaks the door if the
+upper half is missing or the block below is no longer top-solid; otherwise the door is powered if either half is, and
+a change of power from a power source opens or closes it. Only the lower half drops the item. Breaking either half in
+creative removes both without drops. A door is placed only below height 255, on a top-solid block, into two
+replaceable positions.
+
+Trapdoors (\java{BlockTrapDoor}) are 3/16 thick. Placed on a side face they take that facing and the upper or lower
+half by the hit point; placed on a top or bottom face they face the player, in the lower half on a top face and
+the upper half on a bottom face. Wooden trapdoors toggle on
+click (events 1007 and 1013), iron trapdoors only by power (1037 and 1036). They can be placed on any face.
+
+Ladders are 3/16 thick against a wall and attach to a solid face of a block that is neither a piston exception nor a
+power source; placement tries the clicked face, then north, east, south, west. Ladders, like torches, buttons,
+levers and signs, pop off when their support goes.
+
+\subsection{Other shaped blocks}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Block} & \textbf{Shape and behaviour} \\
+\midrule
+\endhead
+Carpet & 1/16 high; needs a non-air block below. \\
+Snow layer & $n/8$ high for $n$ layers, collision one layer lower; passable below 5 layers, top-solid at 8; not on ice,
+  packed ice or barriers; replaceable at one layer; melts at block light above 11. \\
+End rod & 0.375--0.625 along its axis; faces the clicked face, flipped when placed on another end rod facing the same
+  way; light 14. \\
+Anvil & falls like sand (tick rate 2); facing rotated from the placer; damage 0--2 in bits 2--3; the landing and
+  breaking sounds are events 1031 and 1029. \\
+Cake & $\frac{1}{16} + \frac{2b}{16}$ to $\frac{15}{16}$ wide for $b$ bites, half high; eating needs hunger and gives 2
+  food and 0.4 saturation; comparator output $2(7 - b)$. \\
+Grass path & 15/16 high; turns to dirt under a solid block; drops dirt. \\
+Cauldron & legs 5/16 high plus four 1/8 walls; filled by water buckets (level 3), emptied by buckets, used by bottles,
+  water bottles, dyed leather armour and banners (one pattern removed per use); extinguishes burning entities.
+  Rain filling is described under random ticks. \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{cake and cauldron statistics}
+Eating cake does not count \texttt{stat.cakeSlicesEaten}, and the cauldron, flower pot and banner washing statistics
+(\texttt{cauldronFilled}, \texttt{cauldronUsed}, \texttt{armorCleaned}, \texttt{bannerCleaned},
+\texttt{flowerPotted}) are never counted.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Plants}
+\label{sec:blocks-plants}
+
+\subsection{Bushes}
+
+Every plant that needs soil is a \java{BlockBush}: it has no collision box, and after any neighbour change and on
+every scheduled or random tick it checks \java{canBlockStay} and, if that fails, drops as an item and turns into air
+(\texttt{check\_and\_drop}). The soil rules (\java{canSustainBush}) are: grass, dirt and farmland for flowers, tall
+grass and saplings; farmland for crops and stems; soul sand for Nether wart; sand, terracotta, stained terracotta and
+dirt for dead bushes; still water (level 0) or ice for lily pads. Crops additionally need light: a light level of at
+least 8 or a view of the sky. Mushrooms stay on mycelium or podzol in any light, and elsewhere on a full block if
+the light is below 13.
+
+\begin{deviation}{crop and mushroom light checks use the darkened light level}
+\java{BlockCrops.canBlockStay} and \java{BlockMushroom.canBlockStay} call \java{World.getLight(pos)}, which ignores
+the night-time darkening of sky light (\java{skylightSubtracted}). The port calls the variant that subtracts it.
+At night, a crop that cannot see the sky and has no block light, but gets sky light from the side (under an overhang
+or in an open-sided barn), fails the ``at least 8'' test and pops off on its next random tick; vanilla keeps it. A
+mushroom, conversely, can be placed on an ordinary full block in the open at night, and spread there, because
+$15-11 < 13$; vanilla refuses. The growth checks, which use the neighbour-aware light with darkening in vanilla too,
+are exact.
+\end{deviation}
+
+Flowers, tall grass and double plants are offset in $x$ and $z$ by the position hash described earlier (tall grass
+also in $y$); a flower's bounding box follows its offset, as \java{BlockFlower.getBoundingBox} adds it.
+
+\subsection{Crops}
+
+Wheat, carrots, potatoes (age 0--7) and beetroots (age 0--3) share \java{BlockCrops} (\texttt{CROPS\_CLASS}). They
+tick randomly. \texttt{crops\_tick} (\java{BlockCrops.updateTick}) first checks that the crop may stay, then, if the
+light above is at least 9 and the crop is not ripe, advances the age by one with probability
+$1/(\lfloor 25/f\rfloor + 1)$, where $f$ is \java{getGrowthChance}:
+
+\begin{enumerate}[nosep]
+  \item $f = 1$;
+  \item each of the nine blocks below the crop and its eight neighbours adds 1 if it is farmland and 3 if it is moist
+        farmland, divided by 4 for the eight outer ones;
+  \item if the same crop grows both west or east and north or south of this one, $f$ is halved; otherwise, if it
+        grows on any diagonal, $f$ is halved.
+\end{enumerate}
+
+\noindent A crop in the middle of fully moist farmland with no crop around it has $f = 10$ and grows with
+probability $1/3$ per random tick; on dry farmland $f = 4$ and the probability is $1/7$. Beetroots skip the growth
+step on one tick in three (\java{BlockBeetroot.updateTick}: \texttt{nextInt(3) == 0} only runs the stay check).
+
+Bone meal adds \java{MathHelper.getInt}$(2,5)$ ages (one \texttt{nextInt(4)} draw), divided by 3 for beetroots, and
+caps the result at the maximum. A crop broken when ripe drops its product (wheat, carrot, potato, beetroot) and then
+makes $3 + \textit{fortune}$ attempts at an extra seed, each succeeding when $\texttt{nextInt}(2\cdot\textit{max})
+\le \textit{age}$ --- $8/14$ for the age-7 crops and $4/6$ for beetroots; an unripe crop drops one seed. Carrots and
+potatoes use their own item as the seed. A ripe potato also drops a poisonous potato with chance $1/50$.
+
+\subsection{Other growing plants}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\caption{Growth rules of the other plants (all on random ticks unless stated).}\\
+\toprule
+\textbf{Plant} & \textbf{Rule (vanilla method)} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Plant} & \textbf{Rule (vanilla method)} \\
+\midrule
+\endhead
+Sapling & \java{BlockSapling.updateTick}: light above at least 9 and \texttt{nextInt(7) == 0}; stage 0 becomes stage 1,
+  stage 1 grows the tree (below). \\
+Stems & \java{BlockStem.updateTick}: light at least 9, then with the crop growth chance: age $+1$ below 7; at age 7,
+  unless a fruit already stands beside it, one of the four horizontal neighbours (\texttt{nextInt(4)} over north,
+  east, south, west) that is air above farmland, dirt or grass receives a pumpkin or melon. \\
+Cactus, sugar cane & \java{BlockCactus.updateTick}, \java{BlockReed.updateTick}: with air above and fewer than three
+  blocks of the plant below, the age counts to 15; at 15 a new block is placed above and the age resets. A cactus
+  breaks if any horizontal neighbour is solid or lava, or it stands on anything but cactus or sand; sugar cane needs
+  sugar cane below, or grass, dirt or sand next to water or frosted ice. \\
+Nether wart & \java{BlockNetherWart.updateTick}: age $+1$ (to 3) with chance $1/10$. \\
+Cocoa & \java{BlockCocoa.updateTick}: pops off unless attached to a jungle log; age $+1$ (to 2) with chance $1/5$. \\
+Mushrooms & \java{BlockMushroom.updateTick}: with chance $1/25$, if fewer than five mushrooms of the same kind are
+  in the $9\times3\times9$ box around it, takes a four-step random walk ($\Delta x, \Delta z \in \{-1,0,1\}$,
+  $\Delta y = \texttt{nextInt(2)} - \texttt{nextInt(2)}$), moving only onto air where a mushroom could stay, and
+  places a new mushroom at the end. \\
+Vines & \java{BlockVine.updateTick}: acts on one tick in four; picks one of the six directions; grows up into air
+  with random sides, sideways onto a solid face or around a corner, or down into air or an existing vine below;
+  sideways growth is suppressed when five vines are already in the $9\times3\times9$ box. \\
+Chorus flower & \java{BlockChorusFlower.updateTick} (age 0--5): grows straight up while the stem below is short
+  (the chance falls with its height and rises near end stone), otherwise below age 4 branches into up to four
+  horizontal flowers of age $+1$; a flower that cannot grow dies (age 5, event 1034). The vanilla
+  \texttt{nextInt(1)} draw is kept. Chorus plants break on a scheduled tick one tick after losing support. \\
+Farmland & \java{BlockFarmland.updateTick}: moisture becomes 7 if water is within 4 blocks horizontally and at the
+  same level or one above, or it rains on the block above; otherwise it drops by one, and dry farmland with no crop
+  on it turns to dirt, pushing entities standing on it up. It also turns to dirt under a solid block. \\
+Grass, mycelium & Spread and decay are described with the terrain blocks. \\
+\bottomrule
+\end{longtable}
+
+Farmland is trampled (\java{onFallenUpon}) when a random float is below the fall distance minus 0.5, and the
+entity is a player, or a mob while \texttt{mobGriefing} is on, and its width squared times its height exceeds 0.512.
+
+\subsection{Trees}
+
+\java{BlockSapling.generateTree} is ported with its draw order. It always draws \texttt{nextInt(10)} first, then
+picks the generator by wood type:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Wood} & \textbf{Tree} \\
+\midrule
+\endhead
+Oak & a big oak (\java{WorldGenBigTree}) when the first draw was 0, else a small oak of height 4. \\
+Spruce & a mega pine or spruce (\java{WorldGenMegaPineTree}, the kind chosen by \texttt{nextBoolean}) if the sapling
+  is part of a $2\times2$ square of spruce saplings, else a spruce (\java{WorldGenTaiga2}). \\
+Birch & a birch. \\
+Jungle & a mega jungle tree (height 10, extra up to 20) from a $2\times2$ square, else a jungle bush tree of height
+  $4 + \texttt{nextInt(7)}$ without vines. \\
+Acacia & a savanna tree. \\
+Dark oak & a dark oak from a $2\times2$ square only; a single dark oak sapling never grows. \\
+\bottomrule
+\end{longtable}
+
+\noindent The $2\times2$ search tries the offsets $(0,0)$, $(0,-1)$, $(-1,0)$, $(-1,-1)$ in that order. The
+saplings are removed before generation and restored if the generator fails. The mega pine is the only tree placed
+without block updates. The generators themselves are shared with world generation (Chapter~\ref{ch:worldgen}).
+
+\subsection{Bone meal}
+
+\texttt{block\_try\_bonemeal} is \java{ItemDye.applyBonemeal} with the \java{IGrowable} methods of every growable
+block. Both the item and the dispenser call it with the world's random source.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Block} & \textbf{Effect} \\
+\midrule
+\endhead
+Sapling & with probability 0.45, one growth stage (so two successes grow a tree) \\
+Mushroom & with probability 0.4, a huge mushroom; the mushroom is restored if it does not fit \\
+Tall grass, fern & the double plant of the same kind, if it fits \\
+Crops, stems & $+$\java{getInt}$(2,5)$ ages (beetroots: divided by 3), capped \\
+Cocoa & $+1$ age, below age 2 \\
+Double flowers & drops one more of the same flower; never for double grass and large ferns \\
+Grass block & always usable; 128 random walks from the block above, walk $i$ taking $\lfloor i/16\rfloor$ steps of
+  $(\texttt{nextInt}(3)-1,\ (\texttt{nextInt}(3)-1)\cdot\texttt{nextInt}(3)/2,\ \texttt{nextInt}(3)-1)$ that must stay on
+  top of grass and out of normal cubes; a walk ending in air plants tall grass there, or with chance 1/8 the biome's
+  \java{pickRandomFlower} (plains tulips and daisies by noise, flower forest by noise, swamp blue orchids, otherwise
+  dandelion 2/3, poppy 1/3), if it can stay \\
+\bottomrule
+\end{longtable}
+
+\subsection{Drops}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Block} & \textbf{Drops} \\
+\midrule
+\endhead
+Tall grass & seeds with chance $1/8$ per roll, $1 + \texttt{nextInt}(2\,\textit{fortune}+1)$ rolls; itself with shears \\
+Dead bush & 0--2 sticks; itself with shears \\
+Cocoa & 3 cocoa beans when ripe, else 1 \\
+Nether wart & 1 unripe; ripe $2 + \texttt{nextInt}(3)$, plus $\texttt{nextInt}(\textit{fortune}+1)$ with fortune \\
+Stems & nothing, then three attempts at a seed, each when $\texttt{nextInt}(15) \le \textit{age}$ \\
+Chorus plant & 0--1 chorus fruit \\
+Chorus flower & itself when a player harvests it, nothing otherwise \\
+Cobweb & string; itself with shears or silk touch \\
+Vine & nothing; itself with shears \\
+Double plants & the upper half drops nothing; flowers drop themselves; double grass seeds with chance $1/8$; shears on
+  either half of double grass or a large fern give two of the small plant \\
+Huge mushroom & $\max(0, \texttt{nextInt}(10) - 7)$ small mushrooms \\
+\bottomrule
+\end{longtable}
+
+\noindent Pushing entities up when farmland turns to dirt is capped at 32 entities; vanilla pushes all of them. The
+dragon egg, also in \src{blocks\_plants.c}, falls like sand on a 5-tick schedule and teleports when clicked, drawing
+its random positions in vanilla's order; in single player its trail of portal particles is not shown, because
+vanilla draws those on the client's copy of the world, which does not exist here.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Liquids}
+\label{sec:blocks-liquids}
+
+\subsection{Levels and shape}
+
+Water and lava each have a flowing block (\java{BlockDynamicLiquid}: \texttt{flowing\_water}, 8;
+\texttt{flowing\_lava}, 10) and a still block (\java{BlockStaticLiquid}: \texttt{water}, 9; \texttt{lava}, 11). The
+\texttt{level} property is the metadata: 0 is a source, 1--7 flowing liquid of decreasing strength, and 8 or more a
+falling column ($8 + $ the level it fell from). Both have hardness 100 and drop nothing; water has light opacity 3,
+lava light level 15. Flowing water, flowing lava and still lava tick randomly; still water does not.
+
+\java{getLiquidHeightPercent} is $(\ell + 1)/9$ with levels of 8 and above counted as 0. The flow vector
+(\java{BlockLiquid.getFlow}) sums, over the four horizontal neighbours in north, east, south, west order, the
+direction weighted by the difference in rendered depth, looking one block down where the neighbour is open; a falling
+liquid next to a solid face (\java{causesDownwardCurrent}: not ice, not the same liquid, a solid face that is not a
+piston-exception block or stairs) adds a downward component of 6 before normalising. Entities in the liquid are
+pushed along it (\java{modifyAcceleration}). A liquid is only hit by ray traces that ask for liquids, and only at
+level 0.
+
+\subsection{Flow}
+
+The tick rate (\java{tickRate}) is 5 for water, and 30 for lava --- 10 in the Nether. \texttt{dynamic\_update\_tick}
+is \java{BlockDynamicLiquid.updateTick}:
+
+\begin{enumerate}[nosep]
+  \item The step is 2 for lava outside the Nether and 1 otherwise.
+  \item A non-source recomputes its level: the smallest level among same-liquid horizontal neighbours plus the step
+        (none, or 8 and above, means it dries up), or, with liquid above, the level of that liquid made falling. Two
+        or more adjacent water sources over a solid block or a water source make a new water source (the infinite
+        source rule; never for lava). Flowing lava that would get weaker slows down: with chance $3/4$ the next
+        tick is scheduled four times later.
+  \item An unchanged level turns the block still; a vanished one becomes air; otherwise the level is set and the
+        next tick scheduled.
+  \item The liquid flows down into the block below if it can, as a falling liquid; lava flowing onto water turns
+        the water into stone.
+  \item Otherwise, if it is a source or cannot flow down, it spreads horizontally with the next level, in the
+        directions \java{getPossibleFlowDirections} returns: those with the shortest path to a drop, searched to a
+        depth of 4 (2 for lava outside the Nether) without turning back, visited in \java{EnumSet} order (north,
+        south, west, east).
+\end{enumerate}
+
+A block stops a liquid (\java{isBlocked}) if it is a door, a standing sign, a ladder, sugar cane, a portal or
+structure void, or anything whose material blocks movement. Flowing into a non-air block that does not stop it first
+drops the block as items for water (\java{dropBlockAsItem}) or plays the extinguish sound for lava. The simulator used
+during world generation for springs is a separate copy of these rules (Chapter~\ref{ch:worldgen},
+Section~\ref{sec:wg-liquids}).
+
+A still liquid becomes flowing again on any neighbour change (\java{BlockStaticLiquid.updateLiquid}), keeping its
+level and scheduling a tick.
+
+\subsection{Mixing and lava fire}
+
+\java{BlockLiquid.checkForMixing} runs for lava when it is placed and when a neighbour changes: if water touches it
+on any side except below, a source becomes obsidian, levels 1--4 become cobblestone, and weaker or falling lava is
+left alone; the extinguish sound (volume 0.5, pitch $2.6 + (r_1 - r_2)\cdot0.8$) and eight large smoke particles
+mark the change.
+
+Still lava sets things alight on its random ticks when \texttt{doFireTick} is on
+(\java{BlockStaticLiquid.updateTick}): with $n = \texttt{nextInt(3)}$, a positive $n$ takes $n$ upward random steps
+of $(\texttt{nextInt}(3)-1, +1, \texttt{nextInt}(3)-1)$ and places fire in the first air block with a flammable
+neighbour, stopping at a solid block; $n = 0$ tries three blocks beside the lava and places fire above any that is
+flammable with air above.
+
+The random display tick adds the water ambience and suspended particles, lava pops and lava particles, and dripping
+particles under liquid resting on a solid block.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Fire}
+
+Fire (\java{BlockFire}, id 51) has an age of 0--15, ticks randomly and on a schedule of $30 + \texttt{nextInt}(10)$
+ticks, and burns forever on netherrack and magma, and on bedrock in the End. Its tables of encouragement (how
+readily fire spreads to a block's neighbours) and flammability (how readily the block itself burns away) are those
+of \java{BlockFire.init}:
+
+\begin{longtable}{@{}p{0.55\linewidth}rr@{}}
+\caption{Fire encouragement and flammability.}\\
+\toprule
+\textbf{Blocks} & \textbf{Encouragement} & \textbf{Flammability} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Blocks} & \textbf{Encouragement} & \textbf{Flammability} \\
+\midrule
+\endhead
+planks, wooden slabs, fences, fence gates, wooden stairs & 5 & 20 \\
+logs & 5 & 5 \\
+leaves & 30 & 60 \\
+bookshelf & 30 & 20 \\
+TNT & 15 & 100 \\
+tall grass, double plants, flowers, dead bush & 60 & 100 \\
+wool & 30 & 60 \\
+vines & 15 & 100 \\
+coal block & 5 & 5 \\
+hay bale, carpet & 60 & 20 \\
+\bottomrule
+\end{longtable}
+
+\noindent \texttt{fire\_update\_tick} (\java{BlockFire.updateTick}), when \texttt{doFireTick} is on:
+
+\begin{enumerate}[nosep]
+  \item Unsupported fire (no solid top below and no flammable neighbour) is removed --- but, as in vanilla, the tick
+        carries on.
+  \item Fire that is not permanent goes out in rain with probability $0.2 + 0.03\,\textit{age}$ if rain falls on it
+        or on one of its four horizontal neighbours.
+  \item Below age 15 the age grows by $\texttt{nextInt}(3)/2$; the next tick is scheduled.
+  \item Fire with no flammable neighbour dies if it has no solid block below or is older than 3; fire on a
+        non-flammable block at age 15 dies with chance $1/4$.
+  \item Each of the six neighbours may burn (\java{tryCatchFire}), with chance 300 for the horizontal ones and 250
+        for up and down, lowered by 50 in humid biomes (rainfall above 0.85): if
+        $\texttt{nextInt}(\textit{chance}) < \textit{flammability}$, the block becomes fire of age
+        $\min(15, \textit{age} + \texttt{nextInt}(5)/4)$ when $\texttt{nextInt}(\textit{age}+10) < 5$ and it is not
+        raining there, and air otherwise; TNT is primed instead of simply vanishing.
+  \item Fire spreads to air in the box $x\pm1$, $z\pm1$, $y-1\ldots y+4$: the chance divisor is 100, plus 100 for each
+        block above $y+1$; the odds are $(e + 40 + 7d)/(\textit{age} + 30)$, halved in humid biomes, where $e$ is the
+        highest encouragement around the target and $d$ the difficulty; the fire is placed when
+        $\texttt{nextInt}(\textit{divisor}) \le$ that value and no rain puts it out.
+\end{enumerate}
+
+Placing fire in the Overworld or the Nether first tries to light a Nether portal (\java{onBlockAdded}), and
+fire that has no support when placed is removed at once.
+
+Whether it rains at a position (\java{World.isRainingAt}) depends on the biome temperature at that height,
+including the per-column noise term above $y = 64$ described under random ticks; biomes the table does not know are
+treated as plains, as \java{Chunk.getBiome} falls back to plains.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Portals}
+
+\subsection{Nether portals}
+
+\java{BlockPortal} (id 90) has an \texttt{axis} of $x$ or $z$, no collision box, and a 0.25-thick bounding box along
+its axis. \java{BlockPortal.Size} is ported directly (\texttt{portal\_size\_init}): from the lighting position it
+descends to the bottom of the air, fire or portal column (at most 21 blocks), finds the obsidian on the left and right
+(at most 22 blocks each way), and measures the height by checking each row for obsidian at both ends until the row
+above is all obsidian. A frame is valid with an interior 2--21 wide and 3--21 high. \java{trySpawnPortal} tries the
+$x$ axis, then $z$, and fills the interior with portal blocks (flags 2) only if it contains no portal yet. A portal
+block whose frame no longer measures valid, or whose interior is no longer full of portal, turns to air.
+
+On random ticks in the Overworld, with \texttt{doMobSpawning} on, a portal block spawns a zombie pigman with
+probability $d/2000$ ($d$ the difficulty, 0--3) on the first solid block below it, if the block above that is not a
+normal cube, and gives it a portal cooldown of 300 ticks. Entities touching the block enter the portal
+(Chapter~\ref{ch:world} covers the teleport).
+
+\subsection{The End portal, frames and gateways}
+
+End portal frames (id 120) face the player who places them, carry an \texttt{eye} flag, are unbreakable
+(resistance $6\times10^6$) and give comparators 15 with an eye. Their collision box is 13/16 high, plus a centre box
+up to the top with an eye. End portals (id 119) are 3/4 high with no collision box and send an entity that touches them
+to the End; End gateways (id 209) are invisible, and their teleporting is done by their tile entity
+(Section~\ref{sec:blocks-tiles}).
+
+Inserting an eye of ender (\java{ItemEnderEye.onItemUse}) sets the eye, updates comparators, plays the fill sound, and
+then matches \java{BlockEndPortalFrame.getOrCreatePortalShape} from the clicked frame
+(Section~\ref{sec:blocks-patterns}): twelve frames with eyes around a $3\times3$ space, the north row facing south,
+the south row north, the west column east and the east column west --- every frame faces into the ring, which is what
+a player standing inside the ring places and how strongholds generate their portal rooms. A ring whose frames face
+outwards does not light. If a match is found, the $3\times3$ space at the pattern's front-top-left corner minus
+$(3, 0, 3)$ is filled with End portal blocks (flags 2) and event 1038 plays at its centre.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Redstone}
+\label{sec:blocks-redstone}
+
+\subsection{Redstone wire}
+
+\java{BlockRedstoneWire} (id 55) stores its \texttt{power} (0--15) in the metadata; its four side properties
+(\texttt{up}, \texttt{side}, \texttt{none}) are computed by \java{getActualState}. A wire needs a block below that is
+top-solid or glowstone and drops as an item otherwise.
+
+\paragraph{Power.} \texttt{wire\_calculate} is \java{calculateCurrentChanges}, called with the wire's own position
+as both source and target:
+
+\begin{enumerate}[nosep]
+  \item Start from the wire's current power $p$.
+  \item Switch the wire class's \java{canProvidePower} off, ask for the strongest power reaching the position from
+        its six neighbours (\java{getRedstonePowerFromNeighbors}) --- so wires do not count --- and switch it on
+        again. Call it $k$. If $k > 0$ and $k > p - 1$, then $p = k$.
+  \item Let $\ell$ be the strongest power of a wire among: the four horizontal neighbours (north, east, south,
+        west); the block above a horizontal neighbour, when that neighbour is a normal cube and the block above the
+        wire is not; and the block below a horizontal neighbour, when that neighbour is not a normal cube.
+  \item If $\ell > p$ the new power is $\ell - 1$; otherwise it is $p - 1$ (at least 0). If $k$ exceeds that
+        minus one, the power is $k$.
+  \item If the power changed, it is written with flags 2 (only if the block is still the same state), and the
+        position and its six neighbours are added to the set of blocks needing an update.
+\end{enumerate}
+
+\noindent Because a wire starts from its own power and loses one per recalculation, a line of wire that loses its
+source decays through the same repeated recalculation as in vanilla. \texttt{wire\_update\_surrounding}
+(\java{updateSurroundingRedstone}) then notifies every block in the set. Vanilla keeps that set in a
+\java{HashSet<BlockPos>}, so the notification order is the set's iteration order, which redstone contraptions can
+depend on. The port reproduces it: the positions are placed in the 16 buckets of an empty \java{HashMap} by
+\java{Vec3i.hashCode}, $h = (y + 31z)\cdot31 + x$, spread as $h \oplus (h \gg\!\!> 16)$ and masked with 15, and are
+visited bucket by bucket in insertion order. The set never holds more than seven positions, so the table is never
+resized.
+
+Placing a wire updates the wire, then notifies up and down, then the wires around it
+(\java{notifyWireNeighborsOfStateChange}); breaking one notifies all six neighbours first.
+
+\paragraph{Connections and output.} \java{canConnectTo} connects to wires always; to a repeater only along its axis;
+to an observer only on its output face; and to any other power source on any side. A side is \texttt{side} if it
+connects there, or if the neighbour is not a normal cube and a wire below it connects upward; it is \texttt{up} if
+the block above the wire is not a normal cube, the neighbour is top-solid or glowstone and a wire on top of it
+connects upward, and the neighbour is a normal cube (else \texttt{side}). The wire's weak power is its power upward
+and, sideways, its power only in the direction it points: to a side if it has no horizontal outputs at all, or if
+that side is an output and neither of the two perpendicular sides is. Strong power equals weak power. While the class
+flag is off (during the calculation above) the wire provides no power. The dust particles are coloured
+$r = 0.6f + 0.4$ (for $f = p/15$), $g = \max(0, 0.7f^2 - 0.5)$, $b = \max(0, 0.6f^2 - 0.7)$.
+
+\subsection{Repeaters and comparators}
+\label{sec:blocks-diodes}
+
+Both are \java{BlockRedstoneDiode}s with a powered and an unpowered block (repeater 94/93, comparator 150/149) and a
+\texttt{facing} pointing from output to input. Their input is \java{getRedstonePower} of the block behind in the
+facing direction, raised to the wire's power if a wire is there. Side inputs (\java{getPowerOnSide}) come from the two
+perpendicular neighbours, and only from ``alternate inputs'': any diode for a repeater, any power source for a
+comparator; a redstone block counts 15, a wire its power, anything else its strong power.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Rule} & \textbf{Repeater / comparator} \\
+\midrule
+\endhead
+Delay & repeater: $2 \times \texttt{delay}$ ticks (2, 4, 6, 8), cycled by right-clicking; comparator: 2 ticks \\
+Output & repeater: 15 while powered; comparator: the \texttt{OutputSignal} of its tile entity. Strong and weak power
+  are equal, only towards the front. \\
+Locking & a repeater with side power $> 0$ is locked: it ignores updates and ticks; \texttt{locked} is an actual-state
+  property only \\
+Comparator input & the block behind, or if that is a normal cube and gives less than 15, the block beyond it:
+  its comparator output, or, if that is air, exactly one item frame hanging there facing the comparator, giving 0 when
+  empty and $\textit{rotation} \bmod 8 + 1$ otherwise \\
+Comparator output & compare mode: the input if $\textit{input} \ge \textit{side}$, else 0; subtract mode:
+  $\max(\textit{input} - \textit{side}, 0)$. \java{shouldBePowered} is true at input 15, false at input 0, true
+  without side power, else $\textit{input} \ge \textit{side}$. \\
+Mode & right-clicking toggles compare/subtract with the click sound (pitch 0.55 for subtract, 0.5 for compare) \\
+\bottomrule
+\end{longtable}
+
+\paragraph{Scheduling.} \java{updateState} of a repeater schedules a tick when its powered flag disagrees with
+\java{shouldBePowered} and no tick is pending: priority $-3$ if its output faces another diode that does not face
+back into it (\java{isFacingTowardsRepeater}), else $-2$ if it is turning off, else $-1$. Its \java{updateTick}
+turns off a powered repeater that should not be powered, turns on an unpowered one unconditionally, and in that case,
+if it should not in fact be powered, schedules the powered block again after its delay at priority $-1$ --- which is
+how a repeater extends a short pulse to its delay. A comparator schedules a 2-tick update, at priority $-1$ facing a
+diode and 0 otherwise, whenever its calculated output differs from \texttt{OutputSignal} or its powered flag is wrong;
+the tick (\java{onStateChange}) stores the new output and, if it changed or the comparator is in compare mode, fixes
+the powered flag and notifies the block in front and that block's neighbours except back towards the comparator. A
+diode placed while its input is on schedules a 1-tick update. The ``tick pending'' test is described in
+Section~\ref{sec:blocks-scheduled}.
+
+\subsection{Redstone torches}
+
+The lit torch (76, light 7) gives weak power 15 to every side except the block it is attached to, and strong power
+only upward, into the block above. The unlit torch (75) gives nothing. A torch turns off when the block it is attached
+to is powered from the torch's side (\java{shouldBeOff}); neighbour changes schedule the 2-tick update.
+
+Burnout is \java{BlockRedstoneTorch}'s per-world list of toggles. Each tick of a torch first removes list entries more
+than 60 ticks old. Each time a lit torch turns off, an entry is added; if eight or more entries for that position
+remain, the torch is burnt out: it plays \texttt{block.redstone\_torch.burnout} (volume 0.5), shows five smoke
+particles and schedules a recheck after 160 ticks. A burnt-out torch does not relight while eight entries remain.
+
+\subsection{Other components}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\caption{Redstone components (\src{blocks\_redstone.c}).}\\
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endhead
+Redstone block & weak power 15 on every side, no strong power; not a normal cube, so it powers nothing through
+  blocks \\
+Lamp & turns on at once when powered (flags 2), turns off through a 4-tick scheduled update \\
+Buttons & stone 20 ticks, wood 30 ticks pressed; strong power 15 into the block they are attached to, weak 15 all
+  round; wooden buttons are also pressed by arrows in their box and stay pressed while one remains; click sounds
+  at volume 0.3, pitch 0.6 on and 0.5 off \\
+Lever & eight orientations (\java{EnumOrientation.forFacings}); placement tries the clicked face, then the
+  horizontal faces, then the floor; strong power into the attached block \\
+Pressure plates & wooden plates react to any entity, stone plates to living entities, neither to bats or
+  spectators; weighted plates count every non-spectator entity, giving $\lceil 15\min(n, m)/m\rceil$ with $m = 15$
+  (light) or 150 (heavy); detection box $x+\frac18\ldots x+\frac78$, $y\ldots y+\frac14$; tick rate 20 (weighted
+  10); 1/16 high, 1/32 when pressed; strong power only downward \\
+Tripwire hook & looks up to 41 blocks along its facing for an opposite hook, so a line holds at most 40 strings;
+  attached when every block between is tripwire, powered when any string is powered \\
+Tripwire & detected by any non-spectator entity except bats within the string's own box, rechecked every 10 ticks;
+  shears disarm it \\
+Note block & instrument from the block below: rock basedrum, sand snare, glass hat, wood bass, clay flute, gold block
+  bell, wool guitar, packed ice chime, bone block xylophone, anything else harp; plays only with air above; pitch
+  $2^{(n-12)/12}$ for note $n$ (0--24, cycled by right-clicking), volume 3; plays on a rising power edge and when
+  left-clicked \\
+TNT & primed when powered (on placement or neighbour change), by flint and steel or a fire charge, by a burning
+  arrow (the shooter becomes the igniter), by fire, or by an explosion \\
+Observer & a change of the block in front schedules a 2-tick update (priority 0) if none is pending; the tick turns
+  it on and schedules another, which turns it off: a 2-tick delay and a 2-tick pulse of strength 15 out of its back \\
+Daylight detector & every 20 ticks: $n = \textit{sky light} - \textit{darkening}$; inverted, $15 - n$; otherwise, for
+  $n > 0$, the sun angle $a$ is pulled 20\,\% towards noon and $n = \mathrm{round}(n\cos a)$; clamped to 0--15;
+  right-clicking swaps the normal and inverted blocks; weak power only \\
+Dispenser, dropper & a rising edge of power at the block or the block above (quasi-connectivity) schedules a 4-tick
+  update and sets \texttt{triggered}; the tick dispenses (Section~\ref{sec:blocks-dispense}) \\
+Hopper & enabled unless powered; points into the block it was placed against, or down when placed on top of or
+  under one \\
+\bottomrule
+\end{longtable}
+
+\noindent Note blocks keep \texttt{note} (a byte, clamped to 0--24 on every read) and \texttt{powered} (the last
+power state) in their tile entity, and play through a block event whose id is the instrument and parameter the note.
+
+\begin{deviation}{TNT priming}
+TNT set off by an explosion is primed with the normal 80-tick fuse and plays the priming sound; vanilla
+(\java{BlockTNT.onExplosionDestroy}) gives it a random fuse of 10--29 ticks and no sound, so chains of TNT go off
+about four times more slowly here. TNT primed by power, fire or flint and steel plays the priming sound twice, and the
+igniter is not remembered by the primed entity, so its explosion damage is not attributed to the player or shooter.
+Note-block statistics (\texttt{stat.noteblockPlayed}, \texttt{stat.noteblockTuned}) are never counted.
+\end{deviation}
+
+\subsection{Command blocks}
+
+Command blocks (\java{BlockCommandBlock}: impulse 137, repeating 210, chain 211) keep their state in the tile
+entity: \texttt{Command}, \texttt{SuccessCount}, \texttt{LastOutput}, \texttt{TrackOutput}, \texttt{powered},
+\texttt{auto}, \texttt{conditionMet}, \texttt{UpdateLastExecution}, \texttt{LastExecution} and \texttt{CustomName}.
+Their tick rate is 1. \java{neighborChanged} records the power; a rising edge on an impulse or repeating block that
+is not \texttt{auto} evaluates the condition and schedules a tick. The tick
+(\java{BlockCommandBlock.updateTick}):
+
+\begin{itemize}[nosep]
+  \item an impulse block runs its command if the condition is met, else sets \texttt{SuccessCount} to 0 if it is
+        conditional;
+  \item a repeating block re-evaluates the condition, runs if the previous evaluation was met, and schedules itself
+        again while powered or \texttt{auto};
+  \item after running, \java{executeChain} follows the facing through chain blocks, up to \texttt{maxCommandChainLength}
+        blocks, running each that is powered or \texttt{auto} and whose condition is met;
+  \item comparators are updated.
+\end{itemize}
+
+\noindent A conditional block's condition is met when the command block behind it has a positive
+\texttt{SuccessCount}. \java{CommandBlockBaseLogic.trigger} runs a command at most once per game tick
+(\texttt{LastExecution} equal to the world time blocks a second run, unless \texttt{UpdateLastExecution} is false),
+answers the command \texttt{Searge} with \texttt{\#itzlipofutzli}, and otherwise runs the command through the hook
+the command system registers; the sender, the output capture and \texttt{LastOutput} are described in
+Chapter~\ref{ch:commands}, Section~\ref{sec:cmd-blocks}. Opening the editor needs creative mode and a world with
+commands allowed (\java{canUseCommandBlock}).
+
+\begin{deviation}{command block details}
+A chain command block created without NBT (by \texttt{/setblock} or \texttt{/fill}) is not \texttt{auto} (``Needs
+Redstone''), where vanilla's \java{createNewTileEntity} makes it ``Always Active''; placing it from the item sets
+\texttt{auto} correctly. Commands longer than 511 bytes are truncated (vanilla allows 32\,500 characters).
+\texttt{LastOutput} keeps the previous run's text when a run produces none (vanilla clears it before every run), and
+is stored as a plain text component with the time stamp rather than a translation component. The \texttt{Searge}
+answer is stored even when \texttt{TrackOutput} is off and updates \texttt{LastExecution}; with
+\texttt{UpdateLastExecution} false, \texttt{LastExecution} is written as $-1$ where vanilla leaves it out.
+\texttt{CommandStats} set by \texttt{/stats} are saved but never applied to the scoreboard, and a command block's
+\texttt{CustomName} is not used as the sender's name.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Pistons}
+\label{sec:blocks-pistons}
+
+\subsection{Push reactions}
+
+\java{EnumPushReaction} decides what a piston does with a block. The reaction is the material's (normal, destroy,
+block --- see the material table) unless the block overrides \java{getPushReaction}: beds, doors, pressure plates,
+shulker boxes and structure voids are destroyed; end rods, ice, frosted ice and rails are pushed normally in spite of
+their materials; glazed terracotta can only be pushed (\texttt{PUSH\_ONLY}). No block uses \texttt{IGNORE}.
+\java{BlockPistonBase.canPush} (\texttt{piston\_can\_push}) then refuses obsidian; positions below 0 or above 255, and
+moves down from $y = 0$ or up from $y = 255$; extended pistons; any block with hardness $-1$ (bedrock, barriers, portals
+and their frames, command and structure blocks); blocks whose reaction is \texttt{BLOCK}; \texttt{PUSH\_ONLY} blocks
+when pulled; and any block with a tile entity whose reaction is not \texttt{DESTROY}. Chests, furnaces, hoppers,
+dispensers, note blocks, jukeboxes, beacons, signs, banners and daylight detectors are therefore immovable, while
+beds, shulker boxes, and the circuit-material skulls, flower pots and comparators are destroyed.
+
+\subsection{The structure helper}
+
+\java{BlockPistonStructureHelper} (\texttt{ph\_can\_move}) collects the blocks to move and the blocks to destroy. When
+extending it starts in front of the piston and moves in the facing direction; when retracting a sticky piston, it
+starts two blocks in front and moves back. If the first block cannot be pushed, a destroyable one goes on the destroy
+list and anything else stops the piston. Otherwise \java{addBlockLine} walks the line: it first walks backwards
+through slime blocks (the blocks a slime block drags along), then forwards until it meets air, a destroyable block
+(added to the destroy list) or an unpushable one (failure). At most \textbf{12} blocks may move; the thirteenth
+fails the whole move. Every slime block in the list then adds the lines of its four neighbours off the movement axis
+(\java{addBranchingBlocks}), and a line that runs into a block already listed reorders the list at the collision
+(\java{reorderListAtCollision}) so the move order stays correct.
+
+\subsection{Extending and retracting}
+
+\java{shouldBeExtended} is true if any face except the front receives power, the piston is powered from below, or
+the block \emph{above} the piston receives power from any side but below (quasi-connectivity).
+\java{checkForMove} runs on placement, neighbour changes and \java{onBlockAdded}: a powered, retracted piston whose
+structure can move sends block event 0 (extend) with the facing as parameter; an unpowered, extended piston sends
+event 1 (retract).
+
+\java{eventReceived} (\texttt{piston\_event\_now}) re-checks the power first: a piston that is powered again when
+its retract event runs just sets \texttt{extended}, and one that is unpowered when its extend event runs does nothing.
+Extending runs \java{doMove}:
+
+\begin{enumerate}[nosep]
+  \item the actual states of the blocks to move are recorded;
+  \item destroyed blocks drop as items and become air, last first;
+  \item moved blocks, last first, become air and a \texttt{piston\_extension} (\java{BlockPistonMoving}) appears one
+        step ahead carrying the block's state in a \java{TileEntityPiston};
+  \item a moving piston head appears in front of the piston;
+  \item neighbours are notified of the destroyed blocks, the moved blocks and the head;
+\end{enumerate}
+
+\noindent then the piston sets \texttt{extended} and plays \texttt{block.piston.extend} (volume 0.5, pitch
+$0.6 + 0.25r$). Retracting finishes the head at once if it is still moving out (\java{clearPistonTileEntity}, which
+is also what makes a very short pulse leave the pushed block behind), turns the piston itself into a moving block
+carrying the retracted piston, and, for a sticky piston, pulls the block two in front unless it is air, cannot be
+pushed back, or has a reaction other than normal (a moving block still extending in front is instead finished in place,
+which drops blocks from short pulses as in vanilla). A normal piston just removes its head. The sound is
+\texttt{block.piston.contract} (pitch $0.6 + 0.15r$).
+
+\subsection{Moving blocks}
+
+A moving block's tile entity stores \texttt{blockId} and \texttt{blockData} (the carried state), \texttt{facing},
+\texttt{progress}, \texttt{extending} and \texttt{source} (whether it is the piston's own head or base). Each tile tick
+(\java{TileEntityPiston.update}) advances the progress by 0.5; when the previous progress reached 1 the tile is
+removed and the carried state placed with flags 3, followed by a neighbour update of the new block. A block created
+during tick $T$ is therefore placed on the third tile tick, at $T+2$. The saved \texttt{progress} is the previous
+progress, as vanilla writes \java{lastProgress}.
+
+While it moves, the tile pushes entities (\java{moveCollidedEntities}): the collision boxes of the carried state, swept
+over the step, find the entities in the way, which are moved just clear of it plus 0.01 through
+\java{Entity.move} with \java{MoverType.PISTON}, whose per-tick total is clamped to $\pm0.51$ per axis. A moving slime
+block instead sets the velocity of every entity in its path to 1 in the direction of motion. A retracting source
+drags entities standing on the piston back within the base (\java{fixEntityWithinPistonBase}). The moving block's
+collision is the union of the carried shape at the current and previous progress; while retracting, the base's
+extended shape is added. Breaking a moving block drops what it carries.
+
+\begin{deviation}{piston edge cases}
+Pistons react to block events immediately rather than at the end of the tick
+(Section~\ref{sec:blocks-scheduled}). To keep chained pistons correct, a piston event raised while another piston
+event is running is queued and run afterwards in order, with exact duplicates removed, up to 64 queued events. A
+piston does not check the world border, so it pushes blocks across a border set with \texttt{/worldborder}. Spectators
+and marker armour stands are pushed and launched by slime (vanilla excludes both), and a moving block pushes at most
+128 entities.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Rails}
+
+Rails (\java{BlockRailBase}) are 1/8 high (1/2 when ascending), have no collision box, and need a top-solid block
+below. The plain rail (66) has the ten shapes of \java{EnumRailDirection}: north--south, east--west, four ascending,
+and four curves; powered (27), detector (28) and activator (157) rails have only the six straight and ascending
+shapes, and a \texttt{powered} bit in metadata bit 3. The \java{BlockRailBase.Rail} helper that connects rails is
+ported line by line: it finds neighbouring rails at the same height, one up and one down, drops connections that are
+no longer mutual, picks a new shape preferring curves in the order vanilla does (the order depends on whether the rail
+is powered), and updates neighbours whose shape changes. A rail pops off if its support or, when ascending, the block
+under its raised end is no longer top-solid.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Rail} & \textbf{Behaviour} \\
+\midrule
+\endhead
+Rail & recomputes its shape when a neighbouring power source changes and exactly three rails are adjacent. \\
+Powered, activator & powered when the block itself is powered, or when a chain of powered rails of the same kind
+  leads, within 8 rails along the track, to one whose block is powered (\java{findPoweredRailSignal}); golden and
+  activator rails do not power each other; on a change the block
+  below, and above if ascending, is notified. \\
+Detector & powered while an entity is in its box (inset 0.2, top at 0.8), rechecked every 20 ticks; weak power 15,
+  strong power 15 upward; updates comparators. \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{detector rails}
+Vanilla's detector rail reacts only to minecarts, and gives comparators the success count of a command block
+minecart or the fill level of a minecart with an inventory. The port was written before minecarts existed: it is
+powered by any entity --- players, mobs, dropped items --- and its comparator output is always 0.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Tile entities}
+\label{sec:blocks-tiles}
+
+\subsection{Storage}
+
+A tile entity is not an object here: it is its NBT compound, kept in the chunk's \texttt{TileEntities} list
+(\texttt{Chunk.tile\_entities\_nbt}) exactly as it will be saved. Code that needs a field reads or writes it in place.
+Anything the client does not interpret --- tags written by a newer tool, fields of a mod, the command statistics of a
+sign --- therefore survives a load and save untouched. The fields that vanilla keeps only in memory (the lid angle
+and viewer count of chests, a hopper's \texttt{tickedGameTime}, the brewing stand's remembered ingredient, the End
+gateway's teleport cooldown, a shulker box's animation, a moving piston's progress) live in a small position-keyed
+cache in \src{tile\_tick.c}, which is reset when the block at the position changes.
+
+\texttt{tile\_get\_or\_create} is \java{ITileEntityProvider.createNewTileEntity}: it adds a compound with the id and
+the position when the block has a tile entity type. \texttt{world\_set\_state} calls it whenever a block with a tile
+entity is placed, so the tile exists from the start, as in vanilla. When the block id at a position changes,
+\texttt{tile\_on\_block\_changed} removes the tile entity (after the old block's \java{breakBlock} has had a chance
+to drop its inventory). A furnace switching between lit and unlit keeps its tile by copying it across the change, as
+vanilla's \java{BlockFurnace.keepInventory} does.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\caption{Tile entity ids, their blocks, and the NBT keys the client reads (all tiles also have \texttt{id},
+\texttt{x}, \texttt{y}, \texttt{z}).}\\
+\toprule
+\textbf{Id (blocks)} & \textbf{Keys} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Id (blocks)} & \textbf{Keys} \\
+\midrule
+\endhead
+\texttt{chest} (chest, trapped chest) & \texttt{Items} (27), \texttt{CustomName}, \texttt{Lock}, \texttt{LootTable},
+  \texttt{LootTableSeed} \\
+\texttt{ender\_chest} & none; the contents are the player's \texttt{EnderItems} \\
+\texttt{furnace} (both) & \texttt{Items} (input, fuel, output), \texttt{BurnTime}, \texttt{CookTime},
+  \texttt{CookTimeTotal}, \texttt{CustomName}, \texttt{Lock} \\
+\texttt{dispenser}, \texttt{dropper} & \texttt{Items} (9), \texttt{CustomName}, \texttt{Lock}, \texttt{LootTable},
+  \texttt{LootTableSeed} \\
+\texttt{hopper} & \texttt{Items} (5), \texttt{TransferCooldown}, \texttt{CustomName}, \texttt{Lock},
+  \texttt{LootTable}, \texttt{LootTableSeed} \\
+\texttt{brewing\_stand} & \texttt{Items} (3 bottles, ingredient, fuel), \texttt{BrewTime}, \texttt{Fuel},
+  \texttt{CustomName}, \texttt{Lock} \\
+\texttt{beacon} & \texttt{Levels}, \texttt{Primary}, \texttt{Secondary}, \texttt{Lock}, \texttt{CustomName} \\
+\texttt{shulker\_box} (all 16) & \texttt{Items} (27), \texttt{CustomName}, \texttt{Lock}, \texttt{LootTable},
+  \texttt{LootTableSeed} \\
+\texttt{enchanting\_table} & \texttt{CustomName} \\
+\texttt{jukebox} & \texttt{RecordItem} \\
+\texttt{noteblock} & \texttt{note}, \texttt{powered} \\
+\texttt{sign} (standing, wall) & \texttt{Text1}--\texttt{Text4} (JSON text) \\
+\texttt{skull} & \texttt{SkullType}, \texttt{Rot}, \texttt{Owner} \\
+\texttt{banner} (standing, wall) & \texttt{Base}, \texttt{Patterns} (\texttt{Pattern}, \texttt{Color}),
+  \texttt{CustomName} \\
+\texttt{bed} & \texttt{color} (red, 14, when missing) \\
+\texttt{flower\_pot} & \texttt{Item} (name or legacy number), \texttt{Data} \\
+\texttt{mob\_spawner} & \texttt{Delay}, \texttt{MinSpawnDelay}, \texttt{MaxSpawnDelay}, \texttt{SpawnCount},
+  \texttt{MaxNearbyEntities}, \texttt{RequiredPlayerRange}, \texttt{SpawnRange}, \texttt{SpawnData},
+  \texttt{SpawnPotentials} \\
+\texttt{command\_block} (all three) & \texttt{Command}, \texttt{SuccessCount}, \texttt{LastOutput},
+  \texttt{TrackOutput}, \texttt{LastExecution}, \texttt{UpdateLastExecution}, \texttt{powered},
+  \texttt{conditionMet}, \texttt{auto} \\
+\texttt{structure\_block} & \texttt{name}, \texttt{author}, \texttt{metadata}, \texttt{posX}/\texttt{Y}/\texttt{Z},
+  \texttt{sizeX}/\texttt{Y}/\texttt{Z}, \texttt{rotation}, \texttt{mirror}, \texttt{mode}, \texttt{ignoreEntities},
+  \texttt{powered}, \texttt{showair}, \texttt{showboundingbox}, \texttt{integrity}, \texttt{seed} \\
+\texttt{end\_gateway} & \texttt{Age}, \texttt{ExitPortal} (\texttt{X}, \texttt{Y}, \texttt{Z}),
+  \texttt{ExactTeleport} \\
+\texttt{end\_portal} & none \\
+\texttt{comparator} & \texttt{OutputSignal} \\
+\texttt{daylight\_detector} & none \\
+\texttt{piston} (moving block) & \texttt{blockId}, \texttt{blockData}, \texttt{facing}, \texttt{progress},
+  \texttt{extending}, \texttt{source} \\
+\bottomrule
+\end{longtable}
+
+\noindent These are the 25 ids \java{TileEntity.register} knows. Placing a block from an item applies the item's
+\texttt{BlockEntityTag} (\java{ItemBlock.setTileEntityNBT}) and, for the containers, enchanting tables, beacons,
+command blocks and banners, copies the item's display name into \texttt{CustomName}; beds, banners and skulls also
+take their colour, base colour, skull type, rotation and owner from the item.
+
+\subsection{Locks, loot tables and comparators}
+
+\java{TileEntityLockable}: before a lockable container opens, its \texttt{Lock} string, if not empty, must equal the
+display name of the item in the player's main hand; spectators ignore locks. A refused player sees
+\texttt{container.isLocked} with the container's name on the action bar and hears \texttt{block.chest.locked}. A double
+chest is locked if either half is.
+
+\java{TileEntityLockableLoot.fillWithLoot}: a container that still carries \texttt{LootTable} rolls it into its
+\texttt{Items} (with \texttt{LootTableSeed} as the seed when non-zero, and the opening player's luck) the first time
+anything looks at its contents --- a player opening it, breaking it, a hopper, a dispenser or dropper, or a comparator
+reading it --- and then drops both tags.
+
+A comparator reading a container (\java{Container.calcRedstoneFromInventory}) gets
+$\lfloor 14 \cdot \frac{1}{n}\sum_i c_i / \min(64, m_i)\rfloor + [\text{any item}]$ for $n$ slots, where $c_i$ and
+$m_i$ are the count and maximum stack size of each stack; a double chest counts as one 54-slot inventory. Other
+comparator outputs: a jukebox gives the record's index (1--12), a cake $2(7-\textit{bites})$, an End portal frame 15
+with an eye, a cauldron its level, a command block its \texttt{SuccessCount}.
+
+Breaking a container drops its contents (\java{InventoryHelper.dropInventoryItems}: each stack split into pieces of
+10--30 at random offsets of 0.1--0.9, with a small Gaussian velocity) and updates comparators.
+
+\subsection{Containers and other tile entity blocks}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\caption{Blocks of \src{blocks\_containers.c}.}\\
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Block} & \textbf{Behaviour} \\
+\midrule
+\endhead
+Chest, trapped chest & \java{BlockChest}: faces the placer and turns a neighbouring chest to match; cannot be placed
+  next to a double chest or between two chests; connects with a chest of the same kind (the west or north half is the
+  first 27 slots); cannot be opened, and gives no comparator output, while a normal cube or a sitting ocelot is above
+  either half. A trapped chest gives weak power equal to its viewer count (at most 15) on every side, and strong power
+  into the block below. \\
+Ender chest & drops 8 obsidian (itself with silk touch); portal particles; light 7. \\
+Furnace & faces the placer (set by other means, away from a full neighbour); the lit furnace (light 13) crackles and drops the unlit
+  furnace. Smelting is described below. \\
+Crafting table, enchanting table & open their screens (Chapter~\ref{ch:gui}); the enchanting table shows letters
+  flying from each bookshelf in the ring two blocks away, unless the block between is not air. \\
+Jukebox & inserting a record starts it (event 1010); clicking again ejects it; breaking drops it. \\
+Mob spawner & drops nothing; experience as above. \\
+Brewing stand & the three \texttt{has\_bottle} properties follow the bottle slots. \\
+Beacon & a neighbour change refreshes the beacon at once and sends block event 1. \\
+Shulker boxes & sixteen colours (219--234); face the clicked face; open only when the lid has room; broken, they drop
+  as an item carrying \texttt{Items}, \texttt{CustomName}, \texttt{Lock} or the loot table in its
+  \texttt{BlockEntityTag}, except an empty, unnamed box broken in creative mode, which vanishes; a hopper never inserts
+  a shulker box into one. \\
+Bed & two halves; the foot redirects to the head; used outside the Overworld, or in a Nether biome, both halves are
+  removed and an explosion of size 5 with fire goes off at the head; otherwise it lets the player sleep or explains why
+  not; falling on a bed takes half damage, and entities bounce off it at $-0.66$ of their speed. \\
+Signs & standing (16 rotations) and wall signs; clicking always consumes the click and runs the text's click commands
+  (Chapter~\ref{ch:commands}, Section~\ref{sec:cmd-blocks}); placement needs a replaceable position without a cactus
+  beside it. \\
+Skull & six types; facing and a \texttt{nodrop} flag in the metadata, the rotation of a floor skull in \texttt{Rot};
+  broken in creative, it sets \texttt{nodrop}; drops itself with \texttt{SkullOwner} for a player head. A wither
+  skeleton skull completes the wither (Section~\ref{sec:blocks-patterns}). \\
+Banner & standing (16 rotations) and wall banners; they break when their support goes. \\
+Flower pot & accepts flowers, saplings, mushrooms, cacti, dead bushes and ferns; clicking takes the plant out; the
+  model's \texttt{contents} comes from the tile entity. \\
+\bottomrule
+\end{longtable}
+
+Container screens call \texttt{tile\_container\_use} when they open and close, once per half of a double chest; that
+is \java{openInventory} and \java{closeInventory}. Chests and ender chests count their viewers and send block event 1
+with the count; a trapped chest also notifies its neighbours and the block below. Their tile tick moves the lid by 0.1
+per tick and plays \texttt{block.chest.open} (or the ender chest's sound) when it starts to open and
+\texttt{block.chest.close} when it passes half-way closing, at volume 0.5 and pitch $0.9 + 0.1r$; in a double chest
+only the half without a partner to its west or north plays them, from the middle of the pair. Shulker boxes play
+their own open and close sounds from \texttt{tile\_container\_use}, animate their lid by 0.1 per tick, and push
+entities out of the space the opening lid sweeps (\java{TileEntityShulkerBox.moveCollidedEntities}), skipping area
+effect clouds.
+
+\subsection{Ticking tile entities}
+
+\paragraph{Hoppers.} \java{TileEntityHopper.update} decrements \texttt{TransferCooldown} and records the world time
+(\texttt{tickedGameTime}); only at zero does \java{updateHopper} run, and only while the hopper is enabled. It first
+tries to push one item out through its facing (\java{transferItemsOut}): unless the target is full as seen from that
+side, each non-empty slot in turn offers one item, which is inserted into the first slot that accepts it. Then, unless
+the hopper is full, it pulls (\java{pullItems}) one item from the inventory above through its bottom face, or else
+picks up the first item entity in the box $x\ldots x+1$, $y+\frac12\ldots y+2$, $z\ldots z+1$. Any transfer sets the
+cooldown to 8. When an item lands in an \emph{empty} hopper whose cooldown is not above 8, that hopper's cooldown is set
+to 8 --- or 7 if the item came from a hopper that ticked no later than it did in this tick, which is what makes
+chains of hoppers move one item every 8 ticks regardless of their update order.
+
+Sided inventories follow \java{ISidedInventory}: a furnace takes fuel from the sides and input from the top and gives
+its output (and an empty bucket in the fuel slot) from below; a brewing stand takes the ingredient from the top and
+bottles and blaze powder from the sides, and gives bottles from below; a shulker box refuses other shulker boxes.
+Chests (double chests as one inventory, even when blocked), dispensers, droppers, hoppers, furnaces, brewing stands
+and shulker boxes are inventories. Inserting into a furnace's empty input slot resets its cook time.
+
+\paragraph{Brewing stands.} \java{TileEntityBrewingStand.update}: with no fuel, one blaze powder gives 20 brews. When it
+can brew --- an ingredient that is a reagent (\java{PotionHelper.isReagent}) and a bottle it converts --- and it has
+fuel, it uses one fuel and starts a 400-tick brew, remembering the ingredient. The brew is cancelled if the recipe
+stops being valid or the ingredient changes; at zero, every bottle is converted
+(\java{PotionHelper.doReaction}, with vanilla's mix table), one ingredient is used, a container item (the bottle of
+dragon's breath) is left or dropped, and event 1035 plays.
+
+\paragraph{Beacons.} Every 80 ticks of world time (\java{updateBeacon}): the beam is complete if every block above up
+to the height limit is stained glass, a stained glass pane, bedrock, or has light opacity below 15. The level is the
+number of complete square layers of iron, gold, emerald or diamond blocks below (radius 1 to 4). With a complete beam,
+a level and a valid primary effect (speed, haste, resistance, jump boost, strength, regeneration), every player in the
+box that extends $10\ell + 10$ blocks around the beacon, and to the top of the world, gets the primary effect for
+$(9 + 2\ell)\cdot 20$ ticks, at amplifier 1 if $\ell = 4$ and the secondary effect equals the primary; at level 4
+with a different secondary, the secondary at amplifier 0.
+
+\paragraph{Spawners.} \java{MobSpawnerBaseLogic.updateSpawner} with the defaults of the Java class: delay 20 for a new
+spawner, 200--800 between spawns, 4 attempts, at most 6 nearby, activation within 16 blocks of a player, spawn range 4.
+Each attempt places the \texttt{SpawnData} entity at a random position within the range (or at its \texttt{Pos}),
+gives up and resets the timer if at least \texttt{MaxNearbyEntities} of that type are within the range, checks
+\java{getCanSpawnHere} and \java{isNotColliding} for mobs, calls \java{onInitialSpawn} when the data is just an id,
+spawns it with its passengers, and plays event 2004. A successful round resets the delay and picks the next entry of
+\texttt{SpawnPotentials} by weight.
+
+\paragraph{Furnaces.} \java{TileEntityFurnace.update} (\texttt{tile\_furnaces\_tick}, \src{crafting.c}): the burn
+time counts down; an idle furnace that can smelt burns a new fuel item (leaving its container, a bucket for lava); the
+cook time counts up to \texttt{CookTimeTotal} (200) and then smelts one item; without fuel the cook time falls by 2 per
+tick. A wet sponge dries in a furnace and fills a bucket in the fuel slot.
+
+\begin{longtable}{@{}p{0.70\linewidth}r@{}}
+\caption{Fuel burn times (\java{TileEntityFurnace.getItemBurnTime}).}\\
+\toprule
+\textbf{Fuel} & \textbf{Ticks} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Fuel} & \textbf{Ticks} \\
+\midrule
+\endhead
+lava bucket & 20\,000 \\
+coal block & 16\,000 \\
+blaze rod & 2\,400 \\
+coal, charcoal & 1\,600 \\
+boats & 400 \\
+wooden blocks (any block of wood material), ladder, bow, fishing rod & 300 \\
+wooden tools and weapons, signs, wooden doors & 200 \\
+wooden slabs & 150 \\
+sticks, saplings, bowls, wool, wooden buttons & 100 \\
+carpet & 67 \\
+\bottomrule
+\end{longtable}
+
+\paragraph{Daylight detectors and End gateways.} A daylight detector recalculates its power every 20 ticks of world
+time (above). An End gateway counts its \texttt{Age}; for the first 200 ticks it shows a spawning beam. When it is not
+cooling down, it teleports the first entity in its block to the \texttt{ExitPortal} --- found, and if necessary
+generated with an island, 1024 blocks out along the line from the origin in the End --- to the highest block near
+the exit, or exactly to it with \texttt{ExactTeleport}, and cools down for 40 ticks; every 2400 ticks it cools down
+anyway, with block event 1. Ender pearls landing in a gateway teleport their thrower through the same code.
+
+\begin{deviation}{tile entity details}
+\begin{itemize}[nosep,leftmargin=1.2em]
+  \item \emph{Banner names and picking.} A mined banner keeps its base colour and patterns as in vanilla: like
+        \java{PlayerInteractionManager.tryHarvestBlock}, the tile entity's item is taken before the block is removed
+        and handed to \java{BlockBanner.harvestBlock}; banners that pop off or are blown up keep theirs too. The
+        banner's custom name is not put back on the item, and picking a banner gives its base colour without
+        patterns.
+  \item \emph{Player heads.} A broken player head drops with a copy of its owner as \texttt{SkullOwner}, as vanilla
+        does; but a \texttt{SkullOwner} given as a plain name string
+        is ignored on placement (vanilla builds a profile from it), the legacy \texttt{ExtraType} key is not read,
+        and a head that carries only a name is never completed with skin data, which would need Mojang's profile
+        service.
+  \item \emph{Beacon names.} A beacon keeps the \texttt{CustomName} of the item it was placed from; vanilla does not
+        save it, so its screen says ``Beacon'' again after a reload.
+  \item \emph{Old and foreign data.} Tile entities saved with pre-1.11 ids (\texttt{Chest}, \texttt{Furnace}, \ldots)
+        are not converted, as vanilla's data fixer would convert them: most ticking kinds still tick, but furnaces
+        do not smelt, and comparators and loot tables do not see such containers. A jukebox with only the legacy
+        \texttt{Record} number holds nothing. A \texttt{LootTable} on a furnace, brewing stand or beacon is rolled
+        when it is opened; vanilla ignores it there.
+  \item \emph{Placing with NBT.} \texttt{BlockEntityTag} is merged one level deep (vanilla merges recursively) and is
+        applied for every player, while vanilla applies it to signs, spawners and command blocks only for operators;
+        a sign placed with a tag does not open its editor.
+  \item \emph{Signs.} Only a text component that is a single JSON object is checked for a click event; vanilla also
+        finds it in the first element of an array.
+  \item \emph{Chests.} Vanilla recounts a chest's viewers from the players' open screens every 200 ticks; here the
+        count comes only from screens opening and closing. A shulker box picked with the middle button in creative
+        mode is empty.
+  \item \emph{Hoppers.} Hoppers do not pull from or push into minecarts with chests or hoppers, and do not put
+        payment items into a beacon. A dropper facing a beacon spits the item out instead of doing nothing, and a
+        dropper inserting into an empty hopper does not set the hopper's cooldown.
+  \item \emph{Spawners.} A spawner whose saved NBT has no \texttt{Delay} starts at 20 (vanilla: 0); passengers are
+        placed in NBT order rather than through \java{readWorldEntityPos}; the nearby count matches the exact entity
+        type rather than the Java class and its subclasses.
+  \item \emph{End gateways.} A teleported entity loses its velocity and fall distance; vanilla keeps both (the
+        player's velocity is reset by the position packet in vanilla too).
+\end{itemize}
+\end{deviation}
+
+\subsection{Structure blocks}
+
+\java{TileEntityStructure} is ported in \src{structure\_block.c}. The mode is saved as \texttt{SAVE},
+\texttt{LOAD}, \texttt{CORNER} or \texttt{DATA} (a new block is in data mode); the offset is clamped to $\pm32$ and the
+size to 0--32. The editor (Chapter~\ref{ch:gui}) needs \java{canUseCommandBlock}; placing a block sets its author.
+A rising redstone edge triggers the mode: \texttt{SAVE} saves into the template cache without writing a file,
+\texttt{LOAD} places the template, \texttt{CORNER} drops the cached template, \texttt{DATA} does nothing.
+
+\begin{itemize}[nosep]
+  \item \emph{Save} (\java{takeBlocksFromWorld}): full blocks first, then blocks with tile entities, then the rest,
+        leaving out structure voids; entities unless ignored; a palette of full block states;
+        \texttt{DataVersion} 1343; written gzip-compressed to \texttt{structures/}\emph{name}\texttt{.nbt} in the
+        world folder.
+  \item \emph{Load}: copies the template's author and size; from the editor, a template of a different size only
+        resizes the block (``prepare''); otherwise it is placed with the block's mirror, rotation, integrity and
+        seed, entities unless ignored.
+  \item \emph{Detect size}: corner blocks with the same name within 80 blocks horizontally and at any height define
+        the box.
+  \item Templates are looked up in the cache, then the world's \texttt{structures} folder, then the game jar.
+\end{itemize}
+
+\begin{deviation}{structure blocks}
+Loading places the template with the world generation template code, which skips vanilla's final pass of neighbour
+notifications, so redstone and falling blocks in a loaded structure are not updated until something else touches
+them. Templates are not run through the data fixer; a seed of 0 with integrity below 1 uses the clock; one template
+cache is shared by all dimensions. A structure block that was placed and never edited is saved with only its author,
+so a vanilla client reading it sees offset $(0,0,0)$ and \texttt{ignoreEntities} false instead of the defaults.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Dispensers and droppers}
+\label{sec:blocks-dispense}
+
+\texttt{block\_dispense} (\src{dispense.c}) is \java{BlockDispenser.dispense} and \java{BlockDropper.dispense}. The
+block source (\java{BlockSourceImpl}) is a small structure of world, position, facing and tile entity; the dispense
+position is the block centre plus 0.7 in the facing direction. The slot is chosen by
+\java{TileEntityDispenser.getDispenseSlot}: over the non-empty slots, slot $i$ replaces the choice when
+$\texttt{nextInt}(k) = 0$ for the $k$-th non-empty slot, using the dispenser class's own random generator. No
+non-empty slot plays event 1001 (the failure click). A pending loot table is rolled first.
+
+A dropper puts one item of the chosen stack into the inventory in front (the same inventories as hoppers, entered
+through the face towards the dropper) silently, or, without an inventory, drops it with the default behaviour.
+A dispenser runs the behaviour registered for the item (\java{BlockDispenser.DISPENSE\_BEHAVIOR\_REGISTRY}), then plays
+the behaviour's sound event and event 2000 (smoke in the facing direction).
+
+The default behaviour (\java{BehaviorDefaultDispenseItem}) drops one item at the dispense position, lowered by 0.125
+when facing up or down and by 0.15625 otherwise, with speed $0.2 + 0.1\,\texttt{nextDouble}$ in the facing direction,
+0.2 upwards, and Gaussian noise of $0.0075 \times 6$ on each axis; event 1000.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\caption{Registered dispenser behaviours (\java{Bootstrap.registerDispenserBehaviors}).}\\
+\toprule
+\textbf{Items} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Items} & \textbf{Behaviour} \\
+\midrule
+\endhead
+Arrows, tipped and spectral arrows, eggs, snowballs & launched at velocity 1.1 with inaccuracy 6; event 1002 \\
+Bottle o' enchanting, splash and lingering potions & velocity 1.375, inaccuracy 3 \\
+Spawn eggs & spawn the egg's entity in front, 0.2 above the block; the egg is always used \\
+Fireworks & launched from the block in front; event 1004 \\
+Fire charges & a small fireball from 0.3 beyond the dispense position, accelerating along the facing with Gaussian
+  noise; event 1018 \\
+Boats & placed 1.125 blocks out, one block higher over water, level over air above water, else dropped \\
+Water and lava buckets & empty into the block in front (water evaporates in the Nether) and leave a bucket, else
+  dropped \\
+Empty bucket & picks up a source block of water or lava in front \\
+Flint and steel & sets fire to air in front (using durability) or primes TNT; otherwise fails \\
+Bone meal & bone meal on the block in front (event 2005); otherwise fails \\
+TNT & primed TNT in front \\
+Skulls, pumpkins & a wither skeleton skull completes a wither, a pumpkin a golem; otherwise equipped on an entity in
+  front, or failure \\
+Shulker boxes & placed in front, facing the dispenser's direction if the block below is air and up otherwise \\
+Armour, elytra, shields & equipped on the first living entity in front that can wear it, else dropped \\
+Minecarts (all six kinds) & placed on a rail in front (slightly above a flat rail, higher on a slope, or one block
+  lower over a rail below), else dropped \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{dispensers}
+\begin{itemize}[nosep,leftmargin=1.2em]
+  \item Items dropped by a dispenser or dropper have the 10-tick pickup delay of block drops; vanilla leaves it at 0,
+        so a player standing in front picks them up at once. Saves store \texttt{PickupDelay} 10.
+  \item Dispensed arrows cannot be picked up; vanilla sets their pickup status to allowed.
+  \item A wither skeleton skull is placed into any air block in front (with enough height and a non-peaceful
+        difficulty) without checking the wither's base pattern first; a pumpkin is placed, the golem attempted, and
+        the pumpkin removed again if no golem formed, which sends neighbour and observer updates vanilla does not.
+  \item An entity equipped by a dispenser drops the item with its normal chance rather than always.
+  \item Spawn eggs with extra NBT spawn without \java{onInitialSpawn} (no random equipment, baby or jockey rolls),
+        and any entity id in the egg is spawned.
+  \item A shulker box is not placed if any entity (an item, an arrow) is in the way; vanilla only counts entities
+        that prevent spawning.
+  \item Fallbacks to the default behaviour inside another behaviour (a boat, bucket or minecart that cannot be
+        placed) play the dispense sound and smoke once; vanilla plays them twice. A boat dispensed up or down gets a
+        yaw of $-90^\circ$ rather than $270^\circ$.
+  \item The slot generator is seeded with a fixed value at start-up, where vanilla's is seeded from the clock, so the
+        sequence of slot choices repeats from one session to the next.
+\end{itemize}
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Block patterns}
+\label{sec:blocks-patterns}
+
+\java{BlockPattern.match} is ported in \src{block\_patterns.c}: a pattern is a grid of cells (rows top to bottom, one
+layer deep), and matching tries every position of its front-top-left corner in the cube from the placed block to four
+blocks beyond it, and every pair of \emph{forwards} and \emph{up} directions that are not parallel, in
+\java{EnumFacing} order; the first match wins. A cell position is \java{translateOffset}: the corner moved down the
+\emph{up} axis by the row, along \emph{forwards}~$\times$~\emph{up} by the column, and along \emph{forwards} by the
+layer. The cell predicates are the block (\java{BlockMatcher}), air (\java{BlockMaterialMatcher}), and ``a pumpkin or
+jack o'lantern'' or ``a wither skeleton skull'' (checked on the skull's tile entity).
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.14\linewidth}>{\raggedright\arraybackslash}p{0.62\linewidth}@{}}
+\toprule
+\textbf{Pattern} & \textbf{Cells} & \textbf{Result} \\
+\midrule
+\endhead
+Snow golem & \texttt{\textasciicircum}, \texttt{\#}, \texttt{\#} & pumpkin on two snow blocks; tried first when a pumpkin
+  is placed (\java{BlockPumpkin.trySpawnGolem}); the blocks become air, a snow golem appears at the bottom, 120 snow
+  particles, the \texttt{summoned\_entity} trigger for players within 5 blocks \\
+Iron golem & \texttt{\textasciitilde\textasciicircum\textasciitilde}, \texttt{\#\#\#},
+  \texttt{\textasciitilde\#\textasciitilde} & pumpkin on a T of iron blocks with air in the lower corners; the golem
+  is marked \texttt{PlayerCreated} \\
+Wither & \texttt{\textasciicircum\textasciicircum\textasciicircum}, \texttt{\#\#\#},
+  \texttt{\textasciitilde\#\textasciitilde} & three wither skeleton skulls on a T of soul sand; checked when a skull
+  is placed at $y \ge 2$ outside peaceful difficulty (\java{BlockSkull.checkWitherSpawn}); the skulls are marked
+  \texttt{nodrop}, the blocks cleared, the wither faces along the pattern, starts its invulnerable charge, and
+  triggers \texttt{summoned\_entity} for players within 50 blocks \\
+\bottomrule
+\end{longtable}
+
+\noindent (\texttt{\textasciicircum} is the head, \texttt{\#} the body block, \texttt{\textasciitilde} air.) After a
+golem or wither is built, neighbours of every cleared cell are notified. The End portal ring is the fourth pattern,
+\texttt{?vvv?}, \texttt{>???<} three times, \texttt{?\textasciicircum\textasciicircum\textasciicircum?}, where
+\texttt{v}, \texttt{\textasciicircum}, \texttt{>} and \texttt{<} are frames with an eye facing north, south, west and
+east and \texttt{?} is anything; the facings are absolute, so the only horizontal fit of a ring is the one whose frames
+all face its centre. The candidate corners are visited in \java{BlockPos.getAllInBox} order ($x$ fastest, then $y$,
+then $z$) and the orientations in \java{EnumFacing} order, as in vanilla.
+
+\begin{deviation}{pattern matching}
+Cells in unloaded chunks read as air; vanilla treats them as not matching. Golems and
+the wither are created through the general summoning path, which gives them a random head yaw and calls
+\java{onInitialSpawn} (vanilla sets both angles to 0 and does not), so they can get the random follow-range bonus or
+be left-handed in their NBT.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Sound types}
+
+\java{SoundType} (\src{soundtype.c}) gives each block the five sounds \texttt{block.}\emph{n}\texttt{.break},
+\texttt{.step}, \texttt{.place}, \texttt{.hit} and \texttt{.fall}, a volume and a pitch. Breaking plays at
+$(\textit{volume}+1)/2$ and $0.8\,\textit{pitch}$, as does placing.
+
+\begin{longtable}{@{}llrr@{}}
+\toprule
+\textbf{Type} & \textbf{Sound name \emph{n}} & \textbf{Volume} & \textbf{Pitch} \\
+\midrule
+\endhead
+wood & wood & 1.0 & 1.0 \\
+ground & gravel & 1.0 & 1.0 \\
+plant & grass & 1.0 & 1.0 \\
+stone (the default) & stone & 1.0 & 1.0 \\
+metal & metal & 1.0 & 1.5 \\
+glass & glass & 1.0 & 1.0 \\
+cloth & cloth & 1.0 & 1.0 \\
+sand & sand & 1.0 & 1.0 \\
+snow & snow & 1.0 & 1.0 \\
+ladder & ladder & 1.0 & 1.0 \\
+anvil & anvil & 0.3 & 1.0 \\
+slime & slime & 1.0 & 1.0 \\
+\bottomrule
+\end{longtable}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Explosions}
+\label{sec:blocks-explosions}
+
+\texttt{world\_new\_explosion} in \src{explosion.c} ports \java{World.newExplosion} with
+\java{Explosion.doExplosionA} and \java{doExplosionB}. The block half is:
+
+\begin{enumerate}[nosep]
+  \item Rays are cast from the centre towards the $16^3 - 14^3 = 1352$ points on the surface of a
+        $16\times16\times16$ grid spanning $[-1,1]^3$, normalised. Each ray starts with an intensity of
+        $s\,(0.7 + 0.6\,r)$ for explosion size $s$ and a fresh \texttt{nextFloat} $r$, and advances in steps of 0.3
+        blocks, losing 0.225 per step plus $(R/5 + 0.3)\cdot 0.3$ in every non-air block, where $R$ is the stored
+        resistance. A block is affected while the intensity is still positive after its own subtraction.
+  \item An exploding entity can change the resistance. A blue (invulnerable) wither skull caps it at 0.8 for every
+        block the wither may destroy (\java{EntityWitherSkull.getExplosionResistance}).
+  \item The affected positions are collected into a set and visited in the iteration order of Java's
+        \java{HashSet} of \java{BlockPos} --- bucket order of \java{Vec3i.hashCode} spread and masked by the table
+        size, insertion order within a bucket --- so the drops consume the world's random numbers exactly as in
+        vanilla.
+  \item Entities are pushed and damaged (Chapter~\ref{ch:entities}); then the explosion sound (volume 4) and the
+        large or huge explosion particle play.
+  \item If the explosion breaks blocks, each affected position gets its two particles, and each non-air block other
+        than TNT drops through its own \java{dropBlockAsItemWithChance} with chance $1/s$ and fortune 0 (so crops
+        and stems add their seed rolls, leaves their saplings and apples, beds and banners their tile items, ores
+        and spawners experience, and infested blocks release a silverfish), is set to air with flags 3 (skulls,
+        shulker boxes, jukeboxes and flower pots drop their contents from \java{breakBlock} here), and TNT is
+        replaced by a primed TNT entity with a short fuse (\java{BlockTNT.onExplosionDestroy}).
+  \item If the explosion causes fire, every affected position that is now air, above a full block, becomes fire with
+        chance $1/3$.
+\end{enumerate}
+
+\begin{deviation}{explosion fire and TNT minecarts}
+The fire positions are drawn from a generator seeded with one draw from the world's random source, where vanilla uses an
+unseeded \java{java.util.Random}; nothing observable depends on it. An ignited TNT minecart does not protect rails:
+vanilla gives a rail, and any block under a rail, resistance 0 and refuses to destroy it
+(\java{EntityMinecartTNT.canExplosionDestroyBlock}), so the track under an exploding minecart survives; here it is
+destroyed like any other block.
+\end{deviation}
+
+\endgroup
+
+\section{Parity tables}
+
+The tables below are generated from the parity audit in \src{docs/parity/blocks.md}; they list every vanilla class of
+the block and tile entity packages with the place it is implemented and how closely it follows the Java client.
+
+\IfFileExists{ch/gen-blocks.tex}{\input{ch/gen-blocks}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}

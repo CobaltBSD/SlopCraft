@@ -1,0 +1,523 @@
+/* net.h - multiplayer client for vanilla 1.12.2 servers (protocol 340).
+ *
+ *   net_socket.c    sockets (Winsock / BSD), async connect with timeout, tiny thread / mutex helpers
+ *   net_protocol.c  VarInt / VarLong, PacketBuffer-style readers & writers, framing + zlib compression,
+ *                   AES/CFB8 stream encryption hookup, text component JSON -> section-sign formatted string,
+ *                   network chunk section (BlockStateContainer) decoding
+ *   net_crypto.c    SHA-1, Minecraft signed hex digest, AES-128 / CFB8, RSA (PKCS#1 v1.5) public key encryption
+ *   net_client.c    connection state machine (handshake -> login -> play), clientbound play packet handlers
+ *                   (NetHandlerPlayClient), server list ping (status protocol)
+ *   net_play.c      serverbound packets (PlayerControllerMP / EntityPlayerSP.onUpdateWalkingPlayer)
+ *   gui_multiplayer.c  GuiMultiplayer / server list (servers.dat) / add-edit server / direct connect /
+ *                   GuiConnecting / GuiDisconnected, and the game-side hooks (renderer, screens)
+ *
+ * Online-mode (Mojang session) authentication is NOT supported: the encryption handshake is performed, but
+ * the HTTPS "join" request to sessionserver.mojang.com is not, so online-mode servers reject the login. */
+#ifndef SC_NET_H
+#define SC_NET_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "util.h"
+#include "game.h"
+
+#define NET_PROTOCOL_VERSION 340
+#define NET_VERSION_NAME "1.12.2"
+#define NET_DEFAULT_PORT 25565
+
+/* ================================================================== game integration (called by game.c) */
+int  net_connect(Game *g, const char *host, int port);     /* shows GuiConnecting, starts async connection */
+void net_tick(Game *g);                                      /* start of run_tick: incoming packets + movement */
+void net_disconnect(Game *g, const char *reason);            /* reason NULL: user quit (no GuiDisconnected) */
+int  net_active(void);                                       /* connecting or connected */
+int  net_in_play(void);                                      /* world received (JoinGame done) */
+int  net_player_ready(void);   /* terrain loaded and the chunk under the player exists: tick the player */
+
+/* serverbound hooks, called from the player action code paths when net_active() */
+void net_send_dig(int status, int x, int y, int z, int face);
+void net_send_use_item_on_block(int x, int y, int z, int face, int hand, float hx, float hy, float hz);
+void net_send_use_item(int hand);
+void net_send_held_item(int slot);
+void net_send_swing(int hand);
+void net_send_chat(const char *msg);
+void net_send_entity_action(int action);
+void net_send_entity_action_aux(int action, int aux);   /* auxData: the horse jump boost 0..100 for START_RIDING_JUMP */
+void net_send_click_window(int window_id, int slot, int button, int mode, int action_number, const ItemStack *clicked);
+void net_send_close_window(int window_id);
+void net_send_creative_slot(int slot, const ItemStack *stack);
+void net_send_respawn(void);
+void net_send_update_sign(int x, int y, int z, const char *const lines[4]);
+void net_send_use_entity(int entity_id, int action, int hand, float hx, float hy, float hz); /* 0 interact 1 attack 2 interact_at */
+void net_send_player_abilities(int flying);
+void net_send_confirm_transaction(int window_id, int action_number, int accepted);
+void net_send_client_settings(void);
+short net_next_action_number(void);                          /* Container.getNextTransactionID for window clicks */
+void net_send_enchant_item(int window_id, int button);       /* CPacketEnchantItem (enchantment table button) */
+void net_send_tab_complete(const char *text, int assume_command, int has_pos, int x, int y, int z);
+void net_send_steer_boat(int left, int right);
+void net_send_vehicle_move(double x, double y, double z, float yaw, float pitch);
+void net_send_input(float strafe, float forward, int jump, int sneak);   /* CPacketInput (riding) */
+void net_send_spectate(const uint8_t uuid[16]);
+void net_send_resource_pack_status(int status);              /* 0 loaded, 1 declined, 2 failed, 3 accepted */
+void net_send_client_status(int action);                     /* 0 respawn, 1 request stats, 2 open inventory achievement */
+void net_send_seen_advancements(const char *opened_tab);      /* CPacketSeenAdvancements; NULL = CLOSED_SCREEN */
+void net_send_recipe_shown(int recipe_id);                   /* CPacketRecipeInfo SHOWN */
+void net_send_recipe_settings(int gui_open, int filtering_craftable);   /* CPacketRecipeInfo SETTINGS */
+void net_send_place_recipe(int window_id, int recipe_id, int make_all); /* CPacketPlaceRecipe */
+
+/* ---- custom payloads (CPacketCustomPayload); channel names are the vanilla "MC|..." ones ---- */
+void net_send_custom_payload(const char *channel, const uint8_t *data, size_t len);
+void net_send_book_edit(const ItemStack *book);              /* MC|BEdit  (GuiScreenBook.sendBookToServer) */
+void net_send_book_sign(const ItemStack *book);              /* MC|BSign */
+void net_send_trade_select(int recipe_index);                /* MC|TrSel  (GuiMerchant.setCurrentRecipeIndex) */
+void net_send_beacon(int primary_effect, int secondary_effect);  /* MC|Beacon (GuiBeacon done button) */
+void net_send_item_name(const char *name);                   /* MC|ItemName (GuiRepair name field) */
+void net_send_pick_item(int slot);                           /* MC|PickItem (container slot pick block) */
+/* MC|AutoCmd: command block (mode 0 sequence, 1 auto, 2 redstone); MC|AdvCmd: command block minecart editing */
+void net_send_command_block(int x, int y, int z, const char *command, int mode, int track_output, int conditional, int automatic);
+void net_send_command_minecart(int entity_id, const char *command, int track_output);
+
+/* CPacketPlayerDigging.Action */
+enum { DIG_START = 0, DIG_ABORT = 1, DIG_STOP = 2, DIG_DROP_ALL = 3, DIG_DROP_ITEM = 4, DIG_RELEASE_USE_ITEM = 5, DIG_SWAP_HANDS = 6 };
+/* CPacketEntityAction.Action */
+enum { EA_START_SNEAKING, EA_STOP_SNEAKING, EA_STOP_SLEEPING, EA_START_SPRINTING, EA_STOP_SPRINTING,
+       EA_START_RIDING_JUMP, EA_STOP_RIDING_JUMP, EA_OPEN_INVENTORY, EA_START_FALL_FLYING };
+/* ClickType */
+enum { CLICK_PICKUP, CLICK_QUICK_MOVE, CLICK_SWAP, CLICK_CLONE, CLICK_THROW, CLICK_QUICK_CRAFT, CLICK_PICKUP_ALL };
+
+Screen *screen_multiplayer(Screen *parent);
+/* Set by net_gui.c: builds the GuiContainer for an SPacketOpenWindow (NULL = unsupported, the window is closed). */
+extern Screen *(*net_container_screen_factory)(Game *g, int window_id, const char *type, const char *title, int slots);
+
+/* ================================================================== packet ids (EnumConnectionState registration order) */
+/* login */
+enum { LOGIN_S_DISCONNECT = 0x00, LOGIN_S_ENCRYPTION_REQUEST = 0x01, LOGIN_S_SUCCESS = 0x02, LOGIN_S_COMPRESSION = 0x03 };
+enum { LOGIN_C_START = 0x00, LOGIN_C_ENCRYPTION_RESPONSE = 0x01 };
+/* status */
+enum { STATUS_C_QUERY = 0x00, STATUS_C_PING = 0x01, STATUS_S_INFO = 0x00, STATUS_S_PONG = 0x01 };
+/* play, clientbound */
+enum {
+    SP_SPAWN_OBJECT = 0x00, SP_SPAWN_XP_ORB, SP_SPAWN_GLOBAL_ENTITY, SP_SPAWN_MOB, SP_SPAWN_PAINTING, SP_SPAWN_PLAYER,
+    SP_ANIMATION, SP_STATISTICS, SP_BLOCK_BREAK_ANIM, SP_UPDATE_TILE_ENTITY, SP_BLOCK_ACTION, SP_BLOCK_CHANGE,
+    SP_BOSS_BAR, SP_SERVER_DIFFICULTY, SP_TAB_COMPLETE, SP_CHAT, SP_MULTI_BLOCK_CHANGE, SP_CONFIRM_TRANSACTION,
+    SP_CLOSE_WINDOW, SP_OPEN_WINDOW, SP_WINDOW_ITEMS, SP_WINDOW_PROPERTY, SP_SET_SLOT, SP_COOLDOWN, SP_CUSTOM_PAYLOAD,
+    SP_CUSTOM_SOUND, SP_DISCONNECT, SP_ENTITY_STATUS, SP_EXPLOSION, SP_UNLOAD_CHUNK, SP_CHANGE_GAME_STATE, SP_KEEP_ALIVE,
+    SP_CHUNK_DATA, SP_EFFECT, SP_PARTICLES, SP_JOIN_GAME, SP_MAP, SP_ENTITY, SP_ENTITY_REL_MOVE, SP_ENTITY_LOOK_MOVE,
+    SP_ENTITY_LOOK, SP_MOVE_VEHICLE, SP_SIGN_EDITOR_OPEN, SP_PLACE_GHOST_RECIPE, SP_PLAYER_ABILITIES, SP_COMBAT_EVENT,
+    SP_PLAYER_LIST_ITEM, SP_PLAYER_POS_LOOK, SP_USE_BED, SP_RECIPE_BOOK, SP_DESTROY_ENTITIES, SP_REMOVE_ENTITY_EFFECT,
+    SP_RESOURCE_PACK, SP_RESPAWN, SP_ENTITY_HEAD_LOOK, SP_SELECT_ADVANCEMENT_TAB, SP_WORLD_BORDER, SP_CAMERA,
+    SP_HELD_ITEM_CHANGE, SP_DISPLAY_OBJECTIVE, SP_ENTITY_METADATA, SP_ENTITY_ATTACH, SP_ENTITY_VELOCITY,
+    SP_ENTITY_EQUIPMENT, SP_SET_EXPERIENCE, SP_UPDATE_HEALTH, SP_SCOREBOARD_OBJECTIVE, SP_SET_PASSENGERS, SP_TEAMS,
+    SP_UPDATE_SCORE, SP_SPAWN_POSITION, SP_TIME_UPDATE, SP_TITLE, SP_SOUND_EFFECT, SP_PLAYER_LIST_HEADER_FOOTER,
+    SP_COLLECT_ITEM, SP_ENTITY_TELEPORT, SP_ADVANCEMENT_INFO, SP_ENTITY_PROPERTIES, SP_ENTITY_EFFECT,
+    SP_COUNT
+};
+/* play, serverbound */
+enum {
+    CP_CONFIRM_TELEPORT = 0x00, CP_TAB_COMPLETE, CP_CHAT, CP_CLIENT_STATUS, CP_CLIENT_SETTINGS, CP_CONFIRM_TRANSACTION,
+    CP_ENCHANT_ITEM, CP_CLICK_WINDOW, CP_CLOSE_WINDOW, CP_CUSTOM_PAYLOAD, CP_USE_ENTITY, CP_KEEP_ALIVE, CP_PLAYER,
+    CP_PLAYER_POSITION, CP_PLAYER_POSITION_ROTATION, CP_PLAYER_ROTATION, CP_VEHICLE_MOVE, CP_STEER_BOAT,
+    CP_PLACE_RECIPE, CP_PLAYER_ABILITIES, CP_PLAYER_DIGGING, CP_ENTITY_ACTION, CP_INPUT, CP_RECIPE_INFO,
+    CP_RESOURCE_PACK_STATUS, CP_SEEN_ADVANCEMENTS, CP_HELD_ITEM_CHANGE, CP_CREATIVE_INVENTORY_ACTION, CP_UPDATE_SIGN,
+    CP_ANIMATION, CP_SPECTATE, CP_TRY_USE_ITEM_ON_BLOCK, CP_TRY_USE_ITEM,
+    CP_COUNT
+};
+
+/* ================================================================== sockets & threads (net_socket.c) */
+typedef intptr_t NetSocket;
+#define NET_INVALID_SOCKET ((NetSocket)-1)
+
+int       net_sock_init(void);
+NetSocket net_sock_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen); /* blocking */
+int       net_sock_send(NetSocket s, const uint8_t *p, size_t n);   /* bytes sent (0 = would block), -1 error */
+int       net_sock_recv(NetSocket s, uint8_t *p, size_t n);         /* bytes read (0 = would block), -1 closed/error */
+void      net_sock_close(NetSocket s);
+void      net_sock_set_blocking(NetSocket s, int blocking);
+NetSocket net_sock_listen(int *port);                                 /* 127.0.0.1, port 0 = pick a free one */
+NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
+int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
+
+typedef struct NetThread NetThread;
+NetThread *net_thread_start(void (*fn)(void *), void *arg);
+void       net_thread_join(NetThread *t);
+void       net_thread_detach(NetThread *t);                           /* frees the handle; the thread runs to completion */
+typedef struct NetMutex NetMutex;
+NetMutex  *net_mutex_new(void);
+void       net_mutex_lock(NetMutex *m);
+void       net_mutex_unlock(NetMutex *m);
+void       net_mutex_free(NetMutex *m);
+void       net_sleep_ms(int ms);
+double     net_time(void);                                            /* seconds, monotonic */
+
+/* Resolve + connect on a background thread (GuiConnecting's connector thread). */
+typedef struct NetConnector NetConnector;
+NetConnector *net_connector_start(const char *host, int port, int timeout_ms);
+int  net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen); /* 0 pending, 1 ok, -1 failed; frees on != 0 */
+void net_connector_cancel(NetConnector *c);                                          /* frees (socket closed if it connects) */
+
+/* ================================================================== crypto (net_crypto.c) */
+typedef struct { uint32_t h[5]; uint64_t total; uint8_t buf[64]; size_t n; } Sha1;
+void sha1_init(Sha1 *s);
+void sha1_update(Sha1 *s, const uint8_t *p, size_t n);
+void sha1_final(Sha1 *s, uint8_t out[20]);
+void sha1(const uint8_t *p, size_t n, uint8_t out[20]);
+/* new BigInteger(digest).toString(16): two's complement signed hex without leading zeros ("-7c9d...") */
+void mc_hex_digest(const uint8_t digest[20], char out[42]);
+/* NetHandlerLoginClient: sha1(serverId (ISO-8859-1) + secret + encoded public key) as signed hex */
+void mc_server_hash(const char *server_id, const uint8_t *secret, size_t secret_len, const uint8_t *pubkey, size_t pubkey_len, char out[42]);
+
+void aes128_expand_key(const uint8_t key[16], uint8_t rk[176]);
+void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16]);
+typedef struct { uint8_t rk[176]; uint8_t iv[16]; } Cfb8;
+void cfb8_init(Cfb8 *c, const uint8_t key[16], const uint8_t iv[16]);
+void cfb8_encrypt(Cfb8 *c, uint8_t *data, size_t n);   /* in place */
+void cfb8_decrypt(Cfb8 *c, uint8_t *data, size_t n);   /* in place */
+
+#define RSA_MAX_LIMBS 130   /* up to 4160-bit moduli */
+typedef struct { uint32_t n[RSA_MAX_LIMBS]; int limbs; size_t n_bytes; uint8_t e[RSA_MAX_LIMBS * 4]; size_t e_len; } RsaKey;
+int  rsa_key_set(RsaKey *k, const uint8_t *mod_be, size_t mod_len, const uint8_t *exp_be, size_t exp_len);
+int  rsa_key_from_der(RsaKey *k, const uint8_t *der, size_t len);  /* X.509 SubjectPublicKeyInfo or PKCS#1 RSAPublicKey */
+/* out = base^exp mod n, big endian, n_bytes long. base must be < n. Returns 0 on success. */
+int  rsa_modexp(const RsaKey *k, const uint8_t *base_be, size_t base_len, const uint8_t *exp_be, size_t exp_len, uint8_t *out);
+/* PKCS#1 v1.5 type 2 padding + public exponent. Returns ciphertext length (n_bytes) or -1. */
+int  rsa_encrypt_pkcs1(const RsaKey *k, const uint8_t *msg, size_t len, uint8_t *out, size_t out_cap);
+int  net_random_bytes(uint8_t *out, size_t n);
+
+/* ================================================================== protocol codecs (net_protocol.c) */
+int  net_varint_size(int32_t v);
+int  net_varint_encode(int32_t v, uint8_t *out);                            /* returns bytes (1..5) */
+int  net_varint_decode(const uint8_t *p, size_t len, int32_t *out);         /* >0 consumed, 0 incomplete, -1 too long */
+int  net_varlong_encode(int64_t v, uint8_t *out);                           /* 1..10 */
+int  net_varlong_decode(const uint8_t *p, size_t len, int64_t *out);
+int64_t net_pos_encode(int x, int y, int z);
+void net_pos_decode(int64_t v, int *x, int *y, int *z);
+
+/* writers append to a Buf (util.h) */
+void pw_u8(Buf *b, int v);
+void pw_bool(Buf *b, int v);
+void pw_i16(Buf *b, int v);
+void pw_i32(Buf *b, int32_t v);
+void pw_i64(Buf *b, int64_t v);
+void pw_f32(Buf *b, float v);
+void pw_f64(Buf *b, double v);
+void pw_varint(Buf *b, int32_t v);
+void pw_varlong(Buf *b, int64_t v);
+void pw_bytes(Buf *b, const uint8_t *p, size_t n);
+void pw_bytearray(Buf *b, const uint8_t *p, size_t n);   /* varint length + bytes */
+void pw_string(Buf *b, const char *s);
+void pw_position(Buf *b, int x, int y, int z);
+void pw_uuid(Buf *b, const uint8_t uuid[16]);
+void pw_nbt(Buf *b, const Nbt *compound);                  /* NULL writes TAG_End */
+void pw_slot(Buf *b, const ItemStack *s);                  /* short id (-1 empty), byte count, short damage, nbt */
+
+typedef struct { const uint8_t *data; size_t len, pos; int err; } PRead;
+void     pr_init(PRead *r, const uint8_t *data, size_t len);
+size_t   pr_remaining(const PRead *r);
+int      pr_u8(PRead *r);
+int      pr_i8(PRead *r);
+int      pr_bool(PRead *r);
+int      pr_i16(PRead *r);
+int      pr_u16(PRead *r);
+int32_t  pr_i32(PRead *r);
+int64_t  pr_i64(PRead *r);
+float    pr_f32(PRead *r);
+double   pr_f64(PRead *r);
+int32_t  pr_varint(PRead *r);
+int64_t  pr_varlong(PRead *r);
+int      pr_bytes(PRead *r, uint8_t *out, size_t n);
+const uint8_t *pr_ptr(PRead *r, size_t n);                  /* consumes n bytes, returns pointer or NULL */
+uint8_t *pr_bytearray(PRead *r, size_t *len, size_t max);   /* malloc'd */
+int      pr_string(PRead *r, char *out, size_t out_size, int max_chars);  /* truncates into out, returns byte length */
+char    *pr_string_alloc(PRead *r, int max_chars);          /* malloc'd, never NULL ("" on error) */
+void     pr_position(PRead *r, int *x, int *y, int *z);
+void     pr_uuid(PRead *r, uint8_t out[16]);
+Nbt     *pr_nbt(PRead *r);                                  /* NULL for TAG_End or error (err set on error) */
+ItemStack pr_slot(PRead *r);
+size_t   net_nbt_size(const uint8_t *p, size_t len);        /* length of one named tag, 0 if malformed/incomplete */
+
+/* uuid string "xxxxxxxx-xxxx-..." <-> bytes */
+void net_uuid_to_string(const uint8_t uuid[16], char out[37]);
+int  net_uuid_parse(const char *s, uint8_t out[16]);
+
+/* A framed connection: [varint length][ (varint data length)(zlib) ][varint id][payload], optionally AES/CFB8. */
+typedef struct NetConn {
+    NetSocket sock;
+    Buf in;                  /* decrypted, not yet parsed bytes */
+    size_t in_pos;
+    Buf out;                 /* encrypted bytes waiting for the socket */
+    size_t out_pos;
+    Buf frame;               /* last decoded packet (id + payload) */
+    int compression;         /* threshold, -1 disabled */
+    int encrypted;
+    Cfb8 enc, dec;
+    int closed;
+    char error[256];
+    uint64_t bytes_in, bytes_out, packets_in, packets_out;
+} NetConn;
+void net_conn_init(NetConn *c, NetSocket sock);
+void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
+int  net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len);   /* 0 ok, -1 error */
+int  net_conn_flush(NetConn *c);                               /* 0 ok (maybe partial), -1 error */
+int  net_conn_flush_blocking(NetConn *c, int timeout_ms);
+/* 1: packet in *id / *body (valid until the next call), 0: need more data, -1: error or closed (c->error) */
+int  net_conn_recv(NetConn *c, int *id, PRead *body);
+void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]);
+/* Frame helpers usable without a socket (tests, fake servers). */
+void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len);
+/* Decodes one frame at p. >0 consumed (packet appended to frame_out as id+payload), 0 incomplete, -1 error. */
+int  net_unframe_packet(const uint8_t *p, size_t len, int compression, Buf *frame_out, char *err, size_t errlen);
+
+/* ---- text components (ITextComponent.Serializer -> getFormattedText) ---- */
+extern const char *(*net_translate)(const char *key);        /* NULL: keys shown verbatim (I18n) */
+/* TextComponentKeybind: keybind id ("key.jump") -> the bound key's display name. NULL: the id is shown verbatim. */
+extern const char *(*net_keybind_name)(const char *keybind_id);
+/* TextComponentScore without a "value": scoreboard lookup (set by net_client.c). NULL / no score: "". */
+extern const char *(*net_score_lookup)(const char *entry, const char *objective);
+char *net_text_format_json(const char *json);                /* malloc'd formatted text; plain text if not JSON */
+char *net_text_format(const JVal *component);                /* malloc'd */
+void  net_strip_formatting(char *s);                         /* TextFormatting.getTextWithoutFormattingCodes, in place */
+
+/* ClickEvent.Action (open_file is never produced by a server; open_url is ignored by this client) */
+enum { NET_CLICK_NONE, NET_CLICK_OPEN_URL, NET_CLICK_OPEN_FILE, NET_CLICK_RUN_COMMAND, NET_CLICK_SUGGEST_COMMAND,
+       NET_CLICK_CHANGE_PAGE };
+/* One clickEvent / hoverEvent span of a formatted component (Style.getChatClickEvent / getChatHoverEvent). */
+typedef struct NetTextEvent {
+    int start, end;          /* byte range inside the formatted string */
+    int click;               /* NET_CLICK_* */
+    char value[256];         /* click value (command / url / page) */
+    char hover[512];         /* show_text hover text, already formatted; "" when absent */
+} NetTextEvent;
+/* Like net_text_format_json, but also records up to max click/hover spans; *count gets the number written. */
+char *net_text_format_events(const char *json, NetTextEvent *events, int max, int *count);
+
+/* ---- chunk sections (BlockStateContainer.read) ----
+ * Reads bits-per-block, palette and the packed long array into legacy (id << 4 | meta) values. 0 ok, -1 error. */
+int  net_read_block_states(PRead *r, uint16_t blocks[4096]);
+/* Encoder used by tests / fake servers: palette of distinct values, bits = max(4, ceil(log2 n)) (13 = global) */
+void net_write_block_states(Buf *b, const uint16_t blocks[4096]);
+
+/* ================================================================== client state (net_client.c) */
+typedef enum { NET_IDLE, NET_CONNECTING, NET_LOGIN, NET_PLAY } NetState;
+
+typedef struct NetPlayerInfo {
+    uint8_t uuid[16];
+    char name[17];
+    char display[256];        /* formatted display name or "" */
+    int game_mode, ping;
+} NetPlayerInfo;
+
+typedef struct NetBossBar {
+    uint8_t uuid[16];
+    int used;
+    char name[256];
+    float percent;
+    int color, overlay, flags;   /* flags: 1 darken sky, 2 end boss music, 4 fog */
+    unsigned serial;             /* insertion order (GuiBossOverlay's LinkedHashMap) */
+} NetBossBar;
+
+#define NET_MAX_BOSS_BARS 8
+#define NET_MAX_WINDOW_SLOTS 128
+
+/* ---- scoreboard (net.minecraft.scoreboard) ---- */
+#define NET_MAX_OBJECTIVES 16
+#define NET_MAX_SCORES 256
+#define NET_MAX_TEAMS 24
+#define NET_MAX_TEAM_MEMBERS 32
+#define NET_DISPLAY_SLOTS 19     /* 0 list, 1 sidebar, 2 belowName, 3..18 sidebar.team.<colour> */
+
+/* Name buffers hold readString(n)'s worst case of 4n UTF-8 bytes: score holders are often colour-coded fake
+ * entries whose section-sign colour codes take two bytes per sign. */
+typedef struct NetObjective {
+    int used;
+    char name[65];
+    char display[128];       /* formatted display name */
+    int render_type;         /* 0 integer, 1 hearts */
+} NetObjective;
+
+typedef struct NetScore {
+    int used;
+    char entry[161];         /* score holder (player name or entity name) */
+    char objective[65];
+    int value;
+} NetScore;
+
+typedef struct NetTeam {
+    int used;
+    char name[65];
+    char display[128], prefix[64], suffix[64];
+    int color;               /* TextFormatting index, 21 = reset/none */
+    int friendly_flags;      /* 1 friendly fire, 2 see friendly invisibles */
+    char visibility[32];     /* "always" / "hideForOtherTeams" / "hideForOwnTeam" / "never" */
+    char collision[32];
+    char members[NET_MAX_TEAM_MEMBERS][161];
+    int member_count;
+} NetTeam;
+
+/* ---- villager trades (MC|TrList) ---- */
+#define NET_MAX_TRADES 16
+typedef struct NetTrade {
+    ItemStack buy, buy2, sell;
+    int disabled, uses, max_uses;
+} NetTrade;
+
+/* ---- chat tab completion (SPacketTabComplete) ---- */
+#define NET_MAX_COMPLETIONS 64
+
+typedef struct NetClient {
+    NetState state;
+    NetConnector *connector;
+    NetConn conn;
+    Game *game;
+    char host[256];
+    int port;
+    char username[17];
+    char status[256];          /* GuiConnecting message */
+    double state_time, last_packet_time;
+    char server_brand[64];
+    /* JoinGame */
+    int entity_id, dimension, max_players, hardcore, difficulty, reduced_debug;
+    char level_type[17];
+    int done_loading_terrain;
+    int daylight_cycle;        /* 0 when the server sends a negative world time */
+    /* EntityPlayerSP.onUpdateWalkingPlayer */
+    double last_x, last_y, last_z;
+    float last_yaw, last_pitch;
+    int position_ticks, prev_on_ground, server_sprint, server_sneak, have_last;
+    int last_held_slot;        /* PlayerControllerMP.currentPlayerItem */
+    int server_flying;         /* PlayerCapabilities.isFlying as last agreed with the server (sendPlayerAbilities) */
+    /* inventory container (window 0) extras not stored in Player */
+    ItemStack craft[5];        /* 0 result, 1..4 crafting grid */
+    /* open container */
+    int window_id;             /* 0 = none/player inventory */
+    char window_type[64];
+    char window_title[256];
+    int window_slot_count, window_entity_id;
+    ItemStack window_items[NET_MAX_WINDOW_SLOTS];
+    int window_item_count;
+    int window_props[16];
+    short action_number;
+    int close_suppress;        /* the container screen already sent CPacketCloseWindow for this window */
+    /* villager trades of the open merchant window (MC|TrList) */
+    NetTrade trades[NET_MAX_TRADES];
+    int trade_count, trade_window, trade_serial;
+    /* HUD state */
+    char title[512], subtitle[512];
+    int title_fade_in, title_stay, title_fade_out, title_ticks;
+    char tab_header[1024], tab_footer[1024];
+    NetBossBar boss_bars[NET_MAX_BOSS_BARS];
+    NetPlayerInfo *players;
+    int player_count, player_cap;
+    double border_center_x, border_center_z, border_size;
+    /* scoreboard */
+    NetObjective objectives[NET_MAX_OBJECTIVES];
+    NetScore scores[NET_MAX_SCORES];
+    NetTeam teams[NET_MAX_TEAMS];
+    char display_slot[NET_DISPLAY_SLOTS][65];
+    /* chat tab completion */
+    char completions[NET_MAX_COMPLETIONS][80];
+    int completion_count, completion_serial;
+    /* spectator camera (SPacketCamera) and item use cooldowns (SPacketCooldown) */
+    int camera_entity_id;
+    struct { int item, ticks; } cooldowns[16];
+    /* stats (tests / debug screen) */
+    int keep_alives_answered, teleports_confirmed, chunks_received, chat_received;
+    int statistics_received, advancements_received, maps_received, payloads_ignored;
+    int effects_received, attributes_received, vehicle_moves, books_opened;
+    char last_chat[512];
+    char selected_advancement_tab[128];
+} NetClient;
+
+extern NetClient g_net;
+
+/* Hooks into the game / renderer / screens. gui_multiplayer.c installs the real ones in net_connect;
+ * headless drivers (tests) may leave any of them NULL. */
+typedef struct NetHooks {
+    void (*world_created)(Game *g, World *w);          /* after g->world / g->player are set (renderer init) */
+    void (*world_destroying)(Game *g, World *w);       /* before a world is freed (renderer shutdown) */
+    void (*disconnected)(Game *g, const char *reason); /* show GuiDisconnected (formatted reason) */
+    void (*status)(Game *g, const char *message);      /* connecting progress */
+    void (*terrain_loaded)(Game *g);                   /* first position packet: close GuiDownloadTerrain */
+    void (*download_terrain)(Game *g);                 /* show GuiDownloadTerrain (SPacketChangeGameState 4 / 0) */
+    void (*open_window)(Game *g, int window_id, const char *type, const char *title, int slots, int entity_id);
+    void (*close_window)(Game *g);
+    void (*window_items_changed)(Game *g, int window_id);
+    void (*open_sign_editor)(Game *g, int x, int y, int z);
+    void (*game_over)(Game *g, const char *death_message);
+    void (*show_credits)(Game *g);
+    void (*block_break_progress)(Game *g, int breaker_id, int x, int y, int z, int progress);
+    void (*chat)(Game *g, int type, const char *formatted);  /* default (NULL): game_chat / action bar */
+    /* called before ->chat / the default output: records the click / hover spans of the line (net_gui.c) */
+    void (*chat_events)(Game *g, int type, const char *formatted, const NetTextEvent *events, int count);
+    void (*window_property)(Game *g, int window_id, int property, int value);
+    void (*trade_list)(Game *g, int window_id);              /* MC|TrList applied to g_net.trades */
+    void (*tab_complete)(Game *g);                            /* SPacketTabComplete: g_net.completions filled */
+    void (*stop_sound)(Game *g, const char *category, const char *sound);  /* MC|StopSound ("" = all) */
+    void (*open_book)(Game *g, int hand);                     /* MC|BOpen: GuiScreenBook for the held written book */
+    /* SPacketTitle -> GuiIngame.displayTitle (same arguments: NULL / -1 = unchanged) and setOverlayMessage */
+    void (*display_title)(Game *g, const char *title, const char *subtitle, int fade_in, int stay, int fade_out);
+    void (*overlay_message)(Game *g, const char *text);       /* action bar (SPacketTitle ACTIONBAR, chat type 2) */
+} NetHooks;
+extern NetHooks g_net_hooks;
+
+/* Starts connecting without any GUI (tests use this directly). */
+int  net_client_start(Game *g, const char *host, int port, const char *username);
+void net_set_username(const char *name);
+/* ItemStack slot of the open container (or window 0) as synchronised by the server, NULL if out of range. */
+ItemStack *net_window_slot(int window_id, int slot);
+/* Container slot index -> Player storage for window 0 (PlayerContainer layout), NULL if not stored in Player. */
+ItemStack *net_player_container_slot(Player *p, int slot);
+
+/* ---- scoreboard queries (Scoreboard / ScorePlayerTeam), usable from the renderer and the HUD ---- */
+const NetObjective *net_objective(const char *name);
+const NetObjective *net_display_objective(int slot);             /* NULL when the slot shows nothing */
+int  net_score_value(const char *entry, const char *objective, int *out);   /* 1 if the score exists */
+const NetTeam *net_team_of(const char *entry);                   /* Scoreboard.getPlayersTeam */
+/* ScorePlayerTeam.formatPlayerName: prefix + colour + name + suffix. Returns out (name copied when no team). */
+const char *net_team_decorate(const char *entry, char *out, size_t n);
+/* Below-name display slot text for an entity name tag ("12 Health"); 0 when nothing should be drawn. */
+int  net_below_name_text(const char *entry, char *out, size_t n);
+/* Sidebar rows, highest score first (Scoreboard.getSortedScores, at most 15 rows as in GuiIngame). */
+int  net_sidebar_rows(const NetScore **rows, int max);
+const NetObjective *net_sidebar_objective(void);                /* team-colour sidebar slot, else slot 1 */
+
+/* ---- net_gui.c: server driven screens and overlays ---- */
+void net_gui_init(void);                                         /* installs net_container_screen_factory */
+void net_tab_overlay_draw(Game *g);                              /* GuiPlayerTabOverlay (player-list key held) */
+void net_scoreboard_draw(Game *g);                               /* GuiIngame.renderScoreboard sidebar (+ boss bars) */
+void net_boss_overlay_draw(Game *g);                             /* GuiBossOverlay for SPacketUpdateBossInfo */
+int  net_boss_overlay_flags(void);                                /* OR of the flags of the server's boss bars */
+/* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels). */
+int  net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n);   /* 1 if a tooltip should be shown */
+int  net_chat_click(Game *g, int mouse_x, int mouse_y);                        /* 1 if the click was consumed */
+
+/* ---- server list ping (GuiMultiplayer / ServerPinger), blocking ---- */
+typedef struct NetServerStatus {
+    int ok;
+    char error[256];
+    char motd[1024];           /* formatted */
+    char version_name[64];
+    int protocol;
+    int online, max;
+    char player_sample[1024];  /* names separated by '\n' */
+    uint8_t *favicon_png;      /* decoded PNG bytes (malloc'd) or NULL */
+    size_t favicon_len;
+    int64_t ping_ms;
+} NetServerStatus;
+int  net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus *out);
+void net_status_free(NetServerStatus *s);
+/* "host", "host:port", "[v6]:port" (ServerAddress.fromString) */
+void net_parse_address(const char *s, char *host, size_t host_len, int *port);
+uint8_t *net_base64_decode(const char *s, size_t *out_len);
+
+/* sound event registry id -> "entity.generic.explode" (SoundEvent.REGISTRY), NULL if unknown */
+const char *net_sound_name(int id);
+
+/* ---- entity_net.c helpers for the living-entity packets (NetHandlerPlayClient) ---- */
+int     entity_net_add_effect(Entity *e, int potion, int amplifier, int duration, int flags);   /* SPacketEntityEffect */
+int     entity_net_remove_effect(Entity *e, int potion);                                        /* SPacketRemoveEntityEffect */
+int     entity_net_attribute_begin(Entity *e, const char *name, double base);                   /* SPacketEntityProperties */
+void    entity_net_attribute_modifier(Entity *e, int attr, int64_t most, int64_t least, double amount, int op);
+Entity *entity_net_steered_vehicle(Entity *player);                                              /* SPacketMoveVehicle */
+void    entity_net_set_position_and_rotation(Entity *e, double x, double y, double z, float yaw, float pitch);
+
+#endif

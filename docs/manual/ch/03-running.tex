@@ -1,0 +1,72 @@
+\chapter{Running the client}
+\label{ch:running}
+
+\section{Game directory}
+
+The client expects the vanilla layout. By default the game directory is \texttt{<root>/1.12.2}, where \texttt{root}
+is the directory containing the client jar tree, and holds \texttt{saves/}, \texttt{options.txt},
+\texttt{screenshots/} and the rest exactly as the Java client leaves them. \texttt{--root} and \texttt{--gamedir}
+override both halves, which is how the test worlds under \src{build/testgame} are kept separate from real saves.
+
+\section{Command line}
+
+\begin{longtable}{@{}ll@{}}
+\toprule
+\textbf{Flag} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{--root DIR}            & directory holding the jar tree (default: next to the executable) \\
+\texttt{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
+\texttt{--world NAME}          & open a save immediately instead of the main menu \\
+\texttt{--new-world NAME SEED} & create a world and open it \\
+\texttt{--exec "/command"}     & run a command after the world loads (repeatable) \\
+\texttt{--look YAW PITCH}      & set the initial view direction \\
+\texttt{--width N --height N}  & window size (default $854 \times 480$) \\
+\texttt{--frames N}            & quit after N frames, printing an fps line each second \\
+\texttt{--screenshot FILE}     & write a PNG before quitting \\
+\texttt{--script FILE}         & run a frame-timed input script (below) \\
+\bottomrule
+\end{longtable}
+
+\section{Environment variables}
+
+\begin{longtable}{@{}ll@{}}
+\toprule
+\textbf{Variable} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{SC\_PROFILE=1}       & log a per-frame timing breakdown every 20 frames \\
+\texttt{SC\_NO\_OCCLUSION=1} & disable VisGraph occlusion culling (\S\ref{sec:culling}) \\
+\texttt{SC\_NO\_FACEGROUPS=1}& disable back-facing quad group skipping (\S\ref{sec:culling}) \\
+\texttt{SC\_PLEDGE=1}        & OpenBSD: restrict the process with \texttt{pledge(2)} \\
+\bottomrule
+\end{longtable}
+
+\section{The scripting harness}
+
+\texttt{--script} drives the client from a text file, one operation per line, prefixed by the frame number it runs
+on. Frame numbers must increase. It exists for automated visual testing: every screenshot in the development history
+was produced this way.
+
+\begin{lstlisting}
+2   cmd /gamemode creative     # run a command
+3   cmd /time set 1000
+5   look 45 20                 # yaw, pitch. POSITIVE PITCH LOOKS DOWN (vanilla convention)
+10  key 18                     # LWJGL key code, tapped
+11  keyup 18                   # release a held key
+12  char a                     # a typed character
+20  down 1                     # mouse button down: 0 left, 1 right
+22  up 1
+30  mouse 427 240              # cursor position in window pixels
+60  shot frame.png             # screenshot
+61  quit
+\end{lstlisting}
+
+Two practical notes. Under Git Bash, prefix the command with \texttt{MSYS\_NO\_PATHCONV=1} or arguments beginning
+with \texttt{/} are rewritten into Windows paths. And ticks advance in real time, so a screenshot taken at a fixed
+frame number lands at a different world state on a faster or slower machine; pin the camera with a \texttt{cmd /tp}
+immediately before the \texttt{shot} when comparing runs.
+
+\begin{deviation}{scripting}
+The scripting harness has no counterpart in the Java client.
+\end{deviation}

@@ -1,0 +1,7 @@
+# Store text with LF line endings (OpenBSD is the primary Unix target); shell scripts and the Makefile stay LF
+# in every checkout so they run under sh / gmake, including Git Bash on Windows.
+* text=auto
+*.sh text eol=lf
+Makefile text eol=lf
+*.png binary
+*.pdf binary

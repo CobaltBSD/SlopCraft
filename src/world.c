@@ -1,0 +1,1422 @@
+/* world.c - World / Chunk / WorldServer core: chunk cache, block access, heightmaps, lighting,
+ * neighbour notification, scheduled and random ticks, redstone queries, collision and ray tracing. */
+#include "world.h"
+#include "dragon_fight.h"
+#include "platform.h"   /* plat_time for the chunk loading budget */
+#include "entity.h"
+#include "gen.h"
+#include "blocks_internal.h"
+#include <time.h>
+#include <stdlib.h>
+#include <string.h>
+
+void section_recalc_refs(ChunkSection *s);
+void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state);
+Nbt *tile_get_or_create(World *w, int x, int y, int z);
+void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s);   /* pathfinding.c */
+void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
+void block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
+
+#define SEA_LEVEL 63
+static int light_update_list[32768];
+
+/* ------------------------------------------------------------------ world info (level.dat) */
+static void copy_str(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src ? src : ""); }
+
+static Nbt *ensure_game_rules(Nbt *data);
+static int info_from_nbt(WorldInfo *info, Nbt *root) {
+    Nbt *d = nbt_get(root, "Data");
+    if (!d) return 0;
+    memset(info, 0, sizeof *info);
+    copy_str(info->level_name, sizeof info->level_name, nbt_string(d, "LevelName", "World"));
+    info->seed = nbt_int(d, "RandomSeed", 0);
+    info->total_time = nbt_int(d, "Time", 0);
+    info->world_time = nbt_int(d, "DayTime", info->total_time);
+    info->spawn_x = (int)nbt_int(d, "SpawnX", 0);
+    info->spawn_y = (int)nbt_int(d, "SpawnY", 64);
+    info->spawn_z = (int)nbt_int(d, "SpawnZ", 0);
+    info->game_type = (int)nbt_int(d, "GameType", 0);
+    info->hardcore = (int)nbt_int(d, "hardcore", 0);
+    info->allow_commands = (int)nbt_int(d, "allowCommands", info->game_type == 1);
+    info->map_features = (int)nbt_int(d, "MapFeatures", 1);
+    info->difficulty = (int)nbt_int(d, "Difficulty", 2);
+    info->difficulty_locked = (int)nbt_int(d, "DifficultyLocked", 0);
+    info->initialized = (int)nbt_int(d, "initialized", 1);
+    copy_str(info->generator_name, sizeof info->generator_name, nbt_string(d, "generatorName", "default"));
+    copy_str(info->generator_options, sizeof info->generator_options, nbt_string(d, "generatorOptions", ""));
+    info->raining = (int)nbt_int(d, "raining", 0);
+    info->rain_time = (int)nbt_int(d, "rainTime", 0);
+    info->thundering = (int)nbt_int(d, "thundering", 0);
+    info->thunder_time = (int)nbt_int(d, "thunderTime", 0);
+    info->clear_weather_time = (int)nbt_int(d, "clearWeatherTime", 0);
+    info->player = nbt_get(d, "Player");
+    info->game_rules = ensure_game_rules(d);
+    info->raw = root;
+    return 1;
+}
+
+int world_load_info(const char *dir, WorldInfo *info) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/level.dat", dir);
+    Nbt *root = nbt_load_gzip(path);
+    if (root && info_from_nbt(info, root)) return 1;
+    nbt_free(root);
+    snprintf(path, sizeof path, "%s/level.dat_old", dir);
+    root = nbt_load_gzip(path);
+    if (root && info_from_nbt(info, root)) {
+        log_warn("%s/level.dat is unreadable, using level.dat_old", dir);
+        return 1;
+    }
+    nbt_free(root);
+    return 0;
+}
+
+/* GameRules value: "true"/"false" as 1/0, numbers as themselves, def when the rule is absent */
+int gamerule_int(World *w, const char *name, int def) {
+    const char *v = nbt_string(w->info.game_rules, name, NULL);
+    if (!v) return def;
+    if (!strcmp(v, "true")) return 1;
+    if (!strcmp(v, "false")) return 0;
+    return atoi(v);
+}
+
+/* GameRules: the 1.12.2 constructor's rules with their defaults, in the TreeMap (name) order WorldInfo writes them.
+ * Every level.dat vanilla writes carries the full compound; rules missing from an older or hand-made file are added
+ * with their defaults, as GameRules.readFromNBT leaves them. */
+static const char *const DEFAULT_RULES[][2] = {
+    {"announceAdvancements", "true"},
+    {"commandBlockOutput", "true"},
+    {"disableElytraMovementCheck", "false"},
+    {"doDaylightCycle", "true"},
+    {"doEntityDrops", "true"},
+    {"doFireTick", "true"},
+    {"doLimitedCrafting", "false"},
+    {"doMobLoot", "true"},
+    {"doMobSpawning", "true"},
+    {"doTileDrops", "true"},
+    {"doWeatherCycle", "true"},
+    {"gameLoopFunction", "-"},
+    {"keepInventory", "false"},
+    {"logAdminCommands", "true"},
+    {"maxCommandChainLength", "65536"},
+    {"maxEntityCramming", "24"},
+    {"mobGriefing", "true"},
+    {"naturalRegeneration", "true"},
+    {"randomTickSpeed", "3"},
+    {"reducedDebugInfo", "false"},
+    {"sendCommandFeedback", "true"},
+    {"showDeathMessages", "true"},
+    {"spawnRadius", "10"},
+    {"spectatorsGenerateChunks", "true"},
+};
+
+static Nbt *ensure_game_rules(Nbt *data) {
+    Nbt *r = nbt_get(data, "GameRules");
+    if (!r) { r = nbt_new(TAG_COMPOUND, "GameRules"); nbt_add(data, r); }
+    for (size_t i = 0; i < sizeof DEFAULT_RULES / sizeof DEFAULT_RULES[0]; i++)
+        if (!nbt_get(r, DEFAULT_RULES[i][0])) nbt_set_string(r, DEFAULT_RULES[i][0], DEFAULT_RULES[i][1]);
+    return r;
+}
+
+static void info_to_nbt(World *w) {
+    WorldInfo *in = &w->info;
+    if (!in->raw) {
+        in->raw = nbt_new(TAG_COMPOUND, "");
+        nbt_add(in->raw, nbt_new(TAG_COMPOUND, "Data"));
+    }
+    Nbt *d = nbt_get(in->raw, "Data");
+    nbt_set_string(d, "LevelName", in->level_name);
+    nbt_set_int(d, TAG_LONG, "RandomSeed", in->seed);
+    nbt_set_int(d, TAG_LONG, "Time", in->total_time);
+    nbt_set_int(d, TAG_LONG, "DayTime", in->world_time);
+    nbt_set_int(d, TAG_INT, "SpawnX", in->spawn_x);
+    nbt_set_int(d, TAG_INT, "SpawnY", in->spawn_y);
+    nbt_set_int(d, TAG_INT, "SpawnZ", in->spawn_z);
+    nbt_set_int(d, TAG_INT, "GameType", in->game_type);
+    nbt_set_int(d, TAG_BYTE, "hardcore", in->hardcore);
+    nbt_set_int(d, TAG_BYTE, "allowCommands", in->allow_commands);
+    nbt_set_int(d, TAG_BYTE, "MapFeatures", in->map_features);
+    nbt_set_int(d, TAG_BYTE, "Difficulty", in->difficulty);
+    nbt_set_int(d, TAG_BYTE, "DifficultyLocked", in->difficulty_locked);
+    nbt_set_int(d, TAG_BYTE, "initialized", 1);
+    nbt_set_string(d, "generatorName", in->generator_name);
+    nbt_set_string(d, "generatorOptions", in->generator_options);
+    nbt_set_int(d, TAG_INT, "generatorVersion", 1);
+    nbt_set_int(d, TAG_BYTE, "raining", in->raining);
+    nbt_set_int(d, TAG_INT, "rainTime", in->rain_time);
+    nbt_set_int(d, TAG_BYTE, "thundering", in->thundering);
+    nbt_set_int(d, TAG_INT, "thunderTime", in->thunder_time);
+    nbt_set_int(d, TAG_INT, "clearWeatherTime", in->clear_weather_time);
+    nbt_set_int(d, TAG_INT, "version", 19133);
+    nbt_set_int(d, TAG_INT, "DataVersion", 1343);
+    nbt_set_int(d, TAG_LONG, "LastPlayed", (int64_t)time(NULL) * 1000);
+    Nbt *ver = nbt_new(TAG_COMPOUND, "Version");
+    nbt_set_int(ver, TAG_INT, "Id", 1343);
+    nbt_set_string(ver, "Name", "1.12.2");
+    nbt_set_int(ver, TAG_BYTE, "Snapshot", 0);
+    nbt_add(d, ver);
+    in->player = nbt_get(d, "Player");
+    in->game_rules = ensure_game_rules(d);
+}
+
+static void save_level_dat(World *w) {
+    if (!w->dir[0] || w->read_only) return;
+    info_to_nbt(w);
+    char cur[1100], old[1100], tmp[1100];
+    snprintf(cur, sizeof cur, "%s/level.dat", w->dir);
+    snprintf(old, sizeof old, "%s/level.dat_old", w->dir);
+    snprintf(tmp, sizeof tmp, "%s/level.dat_new", w->dir);
+    if (!nbt_save_gzip(tmp, w->info.raw)) { log_warn("could not write %s", tmp); return; }
+    /* Read the new file back before it replaces anything: a bad write (full disk, a writer bug) must never
+     * turn a good level.dat into an unreadable one. */
+    Nbt *fresh = nbt_load_gzip(tmp);
+    int fresh_ok = fresh && nbt_get(fresh, "Data");
+    nbt_free(fresh);
+    if (!fresh_ok) { log_warn("%s did not read back, keeping the previous level.dat", tmp); remove(tmp); return; }
+    /* Only rotate the current level.dat into level.dat_old when it is valid, so a corrupt
+     * level.dat never replaces a good backup (vanilla rotates unconditionally). */
+    Nbt *check = nbt_load_gzip(cur);
+    if (check && nbt_get(check, "Data")) {
+        remove(old);
+        rename(cur, old);
+    } else {
+        remove(cur);
+    }
+    nbt_free(check);
+    rename(tmp, cur);
+}
+
+/* ------------------------------------------------------------------ chunk cache */
+static uint32_t chunk_hash(int cx, int cz) { return (uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u; }
+
+Chunk *world_get_chunk_if_loaded(World *w, int cx, int cz) {
+    if (!w->chunk_hash_cap) return NULL;
+    for (Chunk *c = w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)]; c; c = c->hash_next)
+        if (c->cx == cx && c->cz == cz) return c;
+    return NULL;
+}
+
+static void chunk_insert(World *w, Chunk *c) {
+    if ((w->chunk_count + 1) * 2 > w->chunk_hash_cap) {
+        int ncap = w->chunk_hash_cap ? w->chunk_hash_cap * 2 : 1024;
+        Chunk **nh = xcalloc((size_t)ncap, sizeof(Chunk *));
+        for (int i = 0; i < w->chunk_hash_cap; i++) {
+            Chunk *c2 = w->chunk_hash[i];
+            while (c2) {
+                Chunk *next = c2->hash_next;
+                uint32_t k = chunk_hash(c2->cx, c2->cz) & (uint32_t)(ncap - 1);
+                c2->hash_next = nh[k];
+                nh[k] = c2;
+                c2 = next;
+            }
+        }
+        free(w->chunk_hash);
+        w->chunk_hash = nh;
+        w->chunk_hash_cap = ncap;
+    }
+    uint32_t k = chunk_hash(c->cx, c->cz) & (uint32_t)(w->chunk_hash_cap - 1);
+    c->hash_next = w->chunk_hash[k];
+    w->chunk_hash[k] = c;
+    w->chunk_count++;
+}
+
+int world_is_chunk_loaded(World *w, int cx, int cz) { return world_get_chunk_if_loaded(w, cx, cz) != NULL; }
+
+static void region_dir(World *w, char *out, size_t n) {
+    if (w->dimension == 0) snprintf(out, n, "%s/region", w->dir);
+    else snprintf(out, n, "%s/DIM%d/region", w->dir, w->dimension);
+}
+
+static void chunk_free(Chunk *c) {
+    for (int i = 0; i < CHUNK_SECTIONS; i++) free(c->sections[i]);
+    nbt_free(c->entities_nbt);
+    nbt_free(c->tile_entities_nbt);
+    nbt_free(c->tile_ticks_nbt);
+    free(c);
+}
+
+static void chunk_generate_height_map(World *w, Chunk *c);
+
+Chunk *world_get_chunk(World *w, int cx, int cz) {
+    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    if (c) return c;
+    if (w->dir[0]) {
+        char rd[1100];
+        region_dir(w, rd, sizeof rd);
+        Nbt *root = region_read_chunk(rd, cx, cz);
+        if (root) {
+            c = chunk_from_nbt(w, root, cx, cz);
+            nbt_free(root);
+        }
+    }
+    int generated = 0;
+    if (!c) {
+        c = w->generator ? gen_generate_chunk(w->generator, w, cx, cz) : NULL;
+        if (!c) {
+            c = xcalloc(1, sizeof *c);
+            c->cx = cx; c->cz = cz;
+            memset(c->biomes, 0xFF, 256);
+        }
+        generated = 1;
+    }
+    c->loaded = 1;
+    for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
+    chunk_insert(w, c);
+    entities_load_chunk(w, c);
+    if (generated) {
+        chunk_generate_height_map(w, c);
+        world_generate_sky_light_map(w, c);
+        c->is_modified = 1;
+    } else {
+        int min = 1 << 30;
+        for (int i = 0; i < 256; i++) if (c->height_map[i] < min) min = c->height_map[i];
+        c->height_map_min = min;
+        for (int i = 0; i < 256; i++) c->precipitation_height[i] = -999;
+    }
+    /* MapGenStructure.recreateStructures: structure starts intersecting a chunk read from disk are rebuilt from the
+     * seed, so a structure spanning chunks generated in different sessions is completed consistently */
+    if (!generated && w->generator) gen_recreate_structures(w->generator, w, cx, cz);
+    if (w->generator) gen_populate_around(w->generator, w, cx, cz);
+    world_mark_render_dirty(w, cx * 16 - 1, 0, cz * 16 - 1, cx * 16 + 16, 255, cz * 16 + 16);
+    return c;
+}
+
+static int chunk_has_entities(const Chunk *c) {
+    return c->entities_nbt && c->entities_nbt->count > 0;
+}
+
+/* Marks the chunks that currently hold live entities. Rebuilding every chunk's entity NBT just to find out would
+ * cost more than the save itself, so this is one pass over the entity list instead (Chunk.hasEntities). */
+static void mark_entity_chunks(World *w) {
+    for (int i = 0; i < w->chunk_hash_cap; i++)
+        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) c->has_live_entities = 0;
+    int n = world_entity_count(w);
+    for (int i = 0; i < n; i++) {
+        Entity *e = world_entity_at(w, i);
+        if (!e || e->kind == ENT_PLAYER || e->isDead) continue;   /* the player lives in level.dat */
+        Chunk *c = world_get_chunk_if_loaded(w, floor_i(e->posX) >> 4, floor_i(e->posZ) >> 4);
+        if (c) c->has_live_entities = 1;
+    }
+}
+
+static int chunk_needs_saving(const Chunk *c) {
+    return c->is_modified || c->has_live_entities || chunk_has_entities(c);
+}
+
+static void chunk_save(World *w, Chunk *c) {
+    if (!w->dir[0] || w->read_only) return;
+    char rd[1100];
+    region_dir(w, rd, sizeof rd);
+    entities_save_chunk(w, c);
+    Nbt *n = chunk_to_nbt(w, c);
+    if (!region_write_chunk(rd, c->cx, c->cz, n)) log_warn("failed to save chunk %d,%d", c->cx, c->cz);
+    nbt_free(n);
+    c->is_modified = 0;
+}
+
+void world_unload_chunk(World *w, int cx, int cz) {
+    if (!w->chunk_hash_cap) return;
+    Chunk **pp = &w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)];
+    while (*pp) {
+        Chunk *c = *pp;
+        if (c->cx == cx && c->cz == cz) {
+            entities_unload_chunk(w, c);
+            /* Chunk.needsSaving: chunks holding entities are always rewritten */
+            if (c->is_modified || chunk_has_entities(c)) chunk_save(w, c);
+            *pp = c->hash_next;
+            w->chunk_count--;
+            chunk_free(c);
+            return;
+        }
+        pp = &c->hash_next;
+    }
+}
+
+void world_unload_far_chunks(World *w, int pcx, int pcz, int radius) {
+    for (int i = 0; i < w->chunk_hash_cap; i++) {
+        Chunk *c = w->chunk_hash[i];
+        while (c) {
+            Chunk *next = c->hash_next;
+            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) world_unload_chunk(w, c->cx, c->cz);
+            c = next;
+        }
+    }
+}
+
+/* Loads (generating if needed) up to max_per_call missing chunks nearest to (pcx, pcz). Generating one chunk also
+ * populates its neighbours and can take tens of milliseconds, so budget_seconds > 0 stops once that much time has
+ * been spent: the caller keeps its frame rate instead of stalling for a second when the player walks into new land. */
+void world_request_chunks_budget(World *w, int pcx, int pcz, int radius, int max_per_call, double budget_seconds) {
+    /* spiral outwards so the nearest chunks load first */
+    int loaded = 0;
+    double t0 = budget_seconds > 0.0 ? plat_time() : 0.0;
+    for (int r = 0; r <= radius && loaded < max_per_call; r++) {
+        for (int dx = -r; dx <= r && loaded < max_per_call; dx++) {
+            for (int dz = -r; dz <= r && loaded < max_per_call; dz++) {
+                if (abs(dx) != r && abs(dz) != r) continue;
+                if (!world_is_chunk_loaded(w, pcx + dx, pcz + dz)) {
+                    world_get_chunk(w, pcx + dx, pcz + dz);
+                    loaded++;
+                    if (budget_seconds > 0.0 && plat_time() - t0 >= budget_seconds) return;
+                }
+            }
+        }
+    }
+}
+
+void world_request_chunks(World *w, int pcx, int pcz, int radius, int max_per_call) {
+    world_request_chunks_budget(w, pcx, pcz, radius, max_per_call, 0.0);
+}
+
+int world_is_valid(int y) { return y >= 0 && y < 256; }
+
+static int pos_valid(int x, int y, int z) {
+    return x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000 && y >= 0 && y < 256;
+}
+
+int world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1) {
+    if (y1 < 0 || y0 >= 256) return 0;
+    x0 >>= 4; z0 >>= 4; x1 >>= 4; z1 >>= 4;
+    for (int cx = x0; cx <= x1; cx++)
+        for (int cz = z0; cz <= z1; cz++)
+            if (!world_is_chunk_loaded(w, cx, cz)) return 0;
+    return 1;
+}
+
+static int is_block_loaded(World *w, int x, int z) { return world_is_chunk_loaded(w, x >> 4, z >> 4); }
+
+/* ------------------------------------------------------------------ chunk-level block access */
+static BState chunk_get_state(const Chunk *c, int lx, int y, int lz) {
+    if (y < 0 || y >= 256) return BS_AIR;
+    ChunkSection *s = c->sections[y >> 4];
+    if (!s) return BS_AIR;
+    uint16_t v = s->blocks[((y & 15) << 8) | (lz << 4) | lx];
+    return v ? block_state_from_legacy(v >> 4, v & 15) : BS_AIR;
+}
+
+static int chunk_light_opacity(const Chunk *c, int lx, int y, int lz) { return blk_light_opacity(chunk_get_state(c, lx, y, lz)); }
+
+static int chunk_top_filled_segment(const Chunk *c) {
+    for (int i = CHUNK_SECTIONS - 1; i >= 0; i--) if (c->sections[i]) return c->sections[i]->y_base;
+    return 0;
+}
+
+static int nib(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
+static void set_nib(uint8_t *a, int i, int v) {
+    int sh = (i & 1) << 2;
+    a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
+}
+#define SIDX(lx, y, lz) ((((y) & 15) << 8) | ((lz) << 4) | (lx))
+
+static ChunkSection *new_section(World *w, int sy) {
+    ChunkSection *s = xcalloc(1, sizeof *s);
+    s->y_base = sy << 4;
+    if (w->has_sky_light) memset(s->sky_light, 0, sizeof s->sky_light);
+    return s;
+}
+
+static int chunk_can_see_sky(const Chunk *c, int lx, int y, int lz) { return y >= c->height_map[(lz << 4) | lx]; }
+
+static int chunk_get_light_for(World *w, const Chunk *c, LightType t, int lx, int y, int lz) {
+    ChunkSection *s = c->sections[y >> 4];
+    if (!s) return chunk_can_see_sky(c, lx, y, lz) ? (t == LIGHT_SKY ? 15 : 0) : 0;
+    if (t == LIGHT_SKY) return w->has_sky_light ? nib(s->sky_light, SIDX(lx, y, lz)) : 0;
+    return nib(s->block_light, SIDX(lx, y, lz));
+}
+
+static void notify_light_set(World *w, int x, int y, int z) {
+    if (w->on_light_change) w->on_light_change(w->listener_ctx, x, y, z);
+}
+
+void world_generate_sky_light_map(World *w, Chunk *c) {
+    int top = chunk_top_filled_segment(c);
+    c->height_map_min = 1 << 30;
+    for (int lx = 0; lx < 16; lx++) {
+        for (int lz = 0; lz < 16; lz++) {
+            c->precipitation_height[lx + (lz << 4)] = -999;
+            for (int y = top + 16; y > 0; y--) {
+                if (chunk_light_opacity(c, lx, y - 1, lz) == 0) continue;
+                c->height_map[(lz << 4) | lx] = y;
+                if (y < c->height_map_min) c->height_map_min = y;
+                break;
+            }
+            if (!w->has_sky_light) continue;
+            int light = 15, y = top + 16 - 1;
+            do {
+                int op = chunk_light_opacity(c, lx, y, lz);
+                if (op == 0 && light != 15) op = 1;
+                light -= op;
+                if (light > 0) {
+                    ChunkSection *s = c->sections[y >> 4];
+                    if (s) set_nib(s->sky_light, SIDX(lx, y, lz), light);
+                }
+            } while (--y > 0 && light > 0);
+        }
+    }
+    c->is_modified = 1;
+}
+
+static void chunk_generate_height_map(World *w, Chunk *c) {
+    (void)w;
+    int top = chunk_top_filled_segment(c);
+    c->height_map_min = 1 << 30;
+    for (int lx = 0; lx < 16; lx++)
+        for (int lz = 0; lz < 16; lz++) {
+            c->precipitation_height[lx + (lz << 4)] = -999;
+            for (int y = top + 16; y > 0; y--) {
+                if (chunk_light_opacity(c, lx, y - 1, lz) != 0) {
+                    c->height_map[(lz << 4) | lx] = y;
+                    if (y < c->height_map_min) c->height_map_min = y;
+                    break;
+                }
+            }
+        }
+}
+
+static int check_light_for(World *w, LightType t, int x, int y, int z);
+
+static void update_skylight_neighbor_height(World *w, int x, int z, int y0, int y1) {
+    if (y1 > y0 && world_is_area_loaded(w, x - 16, 0, z - 16, x + 16, 0, z + 16)) {
+        for (int y = y0; y < y1; y++) check_light_for(w, LIGHT_SKY, x, y, z);
+    }
+}
+
+static void chunk_relight_block(World *w, Chunk *c, int lx, int y, int lz) {
+    int old = c->height_map[(lz << 4) | lx] & 255;
+    int h = old;
+    if (y > old) h = y;
+    while (h > 0 && chunk_light_opacity(c, lx, h - 1, lz) == 0) h--;
+    if (h == old) return;
+    int wx = c->cx * 16 + lx, wz = c->cz * 16 + lz;
+    /* World.markBlocksDirtyVertical */
+    {
+        int a = h, b = old;
+        if (a > b) { int t = a; a = b; b = t; }
+        if (w->has_sky_light) for (int yy = a; yy <= b; yy++) check_light_for(w, LIGHT_SKY, wx, yy, wz);
+        world_mark_render_dirty(w, wx, a, wz, wx, b, wz);
+    }
+    c->height_map[(lz << 4) | lx] = h;
+    if (w->has_sky_light) {
+        if (h < old) {
+            for (int yy = h; yy < old; yy++) {
+                ChunkSection *s = c->sections[yy >> 4];
+                if (!s) continue;
+                set_nib(s->sky_light, SIDX(lx, yy, lz), 15);
+                notify_light_set(w, wx, yy, wz);
+            }
+        } else {
+            for (int yy = old; yy < h; yy++) {
+                ChunkSection *s = c->sections[yy >> 4];
+                if (!s) continue;
+                set_nib(s->sky_light, SIDX(lx, yy, lz), 0);
+                notify_light_set(w, wx, yy, wz);
+            }
+        }
+        int light = 15, hh = h;
+        while (hh > 0 && light > 0) {
+            int op = chunk_light_opacity(c, lx, --hh, lz);
+            if (op == 0) op = 1;
+            light -= op;
+            if (light < 0) light = 0;
+            ChunkSection *s = c->sections[hh >> 4];
+            if (s) set_nib(s->sky_light, SIDX(lx, hh, lz), light);
+        }
+    }
+    int n6 = c->height_map[(lz << 4) | lx];
+    int lo = n6, hi = old;
+    if (lo > hi) { int t = lo; lo = hi; hi = t; }
+    if (n6 < c->height_map_min) c->height_map_min = n6;
+    if (w->has_sky_light) {
+        static const int hdx[4] = {0, -1, 0, 1}, hdz[4] = {1, 0, -1, 0};
+        for (int i = 0; i < 4; i++) update_skylight_neighbor_height(w, wx + hdx[i], wz + hdz[i], lo, hi);
+        update_skylight_neighbor_height(w, wx, wz, lo, hi);
+    }
+    c->is_modified = 1;
+}
+
+/* Chunk.setBlockState. Returns previous state, or (BState)-1 when nothing changed. */
+static BState chunk_set_state(World *w, Chunk *c, int x, int y, int z, BState s) {
+    int lx = x & 15, lz = z & 15, col = (lz << 4) | lx;
+    if (y >= c->precipitation_height[col] - 1) c->precipitation_height[col] = -999;
+    int height = c->height_map[col];
+    BState old = chunk_get_state(c, lx, y, lz);
+    if (old == s) return (BState)-1;
+    const Block *nb = bs_block(s), *ob = bs_block(old);
+    ChunkSection *sec = c->sections[y >> 4];
+    int new_section_above_height = 0;
+    if (!sec) {
+        if (nb->id == 0) return (BState)-1;
+        sec = c->sections[y >> 4] = new_section(w, y >> 4);
+        new_section_above_height = y >= height;
+    }
+    int id;
+    int meta = block_state_to_legacy(s, &id);
+    uint16_t *cell = &sec->blocks[SIDX(lx, y, lz)];
+    int old_air = ob->material == &MAT_AIR, new_air = nb->material == &MAT_AIR;
+    if (!old_air) { sec->block_ref_count--; if (ob->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count--; }
+    if (!new_air) { sec->block_ref_count++; if (nb->flags & BF_TICKS_RANDOMLY) sec->tick_ref_count++; }
+    *cell = (uint16_t)((id << 4) | meta);
+    if (ob != nb && !w->is_remote) ob->cls->break_block(ob, w, x, y, z, old);
+    if (ob != nb) tile_on_block_changed(w, x, y, z, old, s);
+    uint16_t now = sec->blocks[SIDX(lx, y, lz)];
+    if (block_state_from_legacy(now >> 4, now & 15) >> 16 != (uint32_t)nb->id) return (BState)-1;
+    if (new_section_above_height) {
+        world_generate_sky_light_map(w, c);
+    } else {
+        int nop = blk_light_opacity(s), oop = blk_light_opacity(old);
+        if (nop > 0) {
+            if (y >= height) chunk_relight_block(w, c, lx, y + 1, lz);
+        } else if (y == height - 1) {
+            chunk_relight_block(w, c, lx, y, lz);
+        }
+        if (nop != oop && (nop < oop || chunk_get_light_for(w, c, LIGHT_SKY, lx, y, lz) > 0 ||
+                           chunk_get_light_for(w, c, LIGHT_BLOCK, lx, y, lz) > 0)) {
+            c->needs_sky_recheck = 1;
+            /* propagateSkylightOcclusion: vanilla defers to recheckGaps on the next chunk tick.
+             * We perform the neighbour-height check immediately for this column. */
+            int wx = c->cx * 16 + lx, wz = c->cz * 16 + lz;
+            int hcol = c->height_map[col];
+            static const int hdx[4] = {0, -1, 0, 1}, hdz[4] = {1, 0, -1, 0};
+            int lowest = 1 << 30;
+            for (int i = 0; i < 4; i++) {
+                Chunk *nc = world_get_chunk_if_loaded(w, (wx + hdx[i]) >> 4, (wz + hdz[i]) >> 4);
+                int v = nc ? nc->height_map_min : 0;
+                if (v < lowest) lowest = v;
+            }
+            for (int pass = -1; pass < 4; pass++) {
+                int px = pass < 0 ? wx : wx + hdx[pass], pz = pass < 0 ? wz : wz + hdz[pass];
+                int ref = pass < 0 ? lowest : hcol;
+                int nh = world_get_height(w, px, pz);
+                if (nh > ref) update_skylight_neighbor_height(w, px, pz, ref, nh + 1);
+                else if (nh < ref) update_skylight_neighbor_height(w, px, pz, nh, ref + 1);
+            }
+        }
+    }
+    if (ob != nb && !w->is_remote) nb->cls->on_block_added(nb, w, x, y, z, s);
+    c->is_modified = 1;
+    return old;
+}
+
+/* ------------------------------------------------------------------ world block access */
+BState world_get_state(World *w, int x, int y, int z) {
+    if (!pos_valid(x, y, z)) return BS_AIR;
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return BS_AIR;
+    return chunk_get_state(c, x & 15, y, z & 15);
+}
+
+BState world_get_actual_state(World *w, int x, int y, int z) {
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    return b->cls->actual_state(b, s, w, x, y, z);
+}
+
+int world_is_air(World *w, int x, int y, int z) { return blk_material(world_get_state(w, x, y, z)) == &MAT_AIR; }
+
+void world_check_light(World *w, int x, int y, int z) {
+    if (w->has_sky_light) check_light_for(w, LIGHT_SKY, x, y, z);
+    check_light_for(w, LIGHT_BLOCK, x, y, z);
+}
+
+static void observers_at(World *w, int x, int y, int z, const Block *changed) {
+    for (int f = 0; f < 6; f++) {
+        static const Facing order[6] = {FACE_WEST, FACE_EAST, FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH};
+        Facing o = order[f];
+        int nx = x + FACE_DX[o], ny = y + FACE_DY[o], nz = z + FACE_DZ[o];
+        if (BS_ID(world_get_state(w, nx, ny, nz)) == 218) block_observer_notify(w, nx, ny, nz, changed, x, y, z);
+    }
+}
+
+/* World.updateComparatorOutputLevel */
+void world_update_comparator_output(World *w, int x, int y, int z, const Block *nb) {
+    for (int i = 0; i < 4; i++) {
+        Facing f = HORIZONTAL[i];
+        int nx = x + FACE_DX[f], nz = z + FACE_DZ[f];
+        if (!is_block_loaded(w, nx, nz)) continue;
+        BState ns = world_get_state(w, nx, y, nz);
+        int nid = BS_ID(ns);
+        if (nid == 149 || nid == 150) {
+            world_neighbor_changed(w, nx, y, nz, nb, x, y, z);
+        } else if (blk_is_normal_cube(ns)) {
+            nx += FACE_DX[f]; nz += FACE_DZ[f];
+            ns = world_get_state(w, nx, y, nz);
+            nid = BS_ID(ns);
+            if (nid == 149 || nid == 150) world_neighbor_changed(w, nx, y, nz, nb, x, y, z);
+        }
+    }
+}
+
+int world_set_state(World *w, int x, int y, int z, BState s, int flags) {
+    if (!pos_valid(x, y, z)) return 0;
+    Chunk *c = world_get_chunk(w, x >> 4, z >> 4);
+    BState old = chunk_set_state(w, c, x, y, z, s);
+    if (old == (BState)-1) return 0;
+    /* Chunk.setBlockState: an ITileEntityProvider gets its tile entity right away (a /setblock spawner renders its
+     * mob, a placed chest can be read by comparators before anyone opens it) */
+    if (BS_ID(old) != BS_ID(s)) tile_get_or_create(w, x, y, z);
+    if (blk_light_opacity(s) != blk_light_opacity(old) || blk_light_value(s) != blk_light_value(old))
+        world_check_light(w, x, y, z);
+    /* the integrated client redraws for every change, whatever SET_SEND_TO_CLIENT says */
+    if (w->on_block_change) w->on_block_change(w->listener_ctx, x, y, z, old, s, flags);
+    /* World.notifyBlockUpdate -> PathWorldListener: mobs whose path crosses a changed collision box re-path */
+    if ((flags & SET_SEND_TO_CLIENT) && (!w->is_remote || !(flags & SET_NO_RERENDER)) && c->terrain_populated)
+        nav_on_block_update(w, x, y, z, old, s);
+    if (!w->is_remote && (flags & SET_NOTIFY_NEIGHBORS)) {
+        world_notify_neighbors(w, x, y, z, bs_block(old), 1);
+        const Block *nb = bs_block(s);
+        if (nb->cls->has_comparator_output(nb, s)) world_update_comparator_output(w, x, y, z, nb);
+    } else if (!w->is_remote && !(flags & SET_NO_OBSERVERS)) {
+        observers_at(w, x, y, z, bs_block(s));
+    }
+    return 1;
+}
+
+int world_set_air(World *w, int x, int y, int z) { return world_set_state(w, x, y, z, BS_AIR, 3); }
+
+int world_destroy_block(World *w, int x, int y, int z, int drop) {
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    if (b->material == &MAT_AIR) return 0;
+    world_play_event(w, NULL, 2001, x, y, z, (int)((uint32_t)b->id | ((uint32_t)b->cls->meta_from_state(b, s) << 12)));
+    if (drop) block_drop_as_item(b, w, x, y, z, s, 0);
+    return world_set_state(w, x, y, z, BS_AIR, 3);
+}
+
+void world_neighbor_changed(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz) {
+    if (w->is_remote) return;
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    b->cls->neighbor_changed(b, s, w, x, y, z, changed, fx, fy, fz);
+}
+
+void world_notify_neighbors(World *w, int x, int y, int z, const Block *changed, int update_observers) {
+    world_neighbor_changed(w, x - 1, y, z, changed, x, y, z);
+    world_neighbor_changed(w, x + 1, y, z, changed, x, y, z);
+    world_neighbor_changed(w, x, y - 1, z, changed, x, y, z);
+    world_neighbor_changed(w, x, y + 1, z, changed, x, y, z);
+    world_neighbor_changed(w, x, y, z - 1, changed, x, y, z);
+    world_neighbor_changed(w, x, y, z + 1, changed, x, y, z);
+    if (update_observers) observers_at(w, x, y, z, changed);
+}
+
+int world_get_height(World *w, int x, int z) {
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000) return SEA_LEVEL + 1;
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    return c ? c->height_map[((z & 15) << 4) | (x & 15)] : 0;
+}
+
+int world_get_top_solid_or_liquid(World *w, int x, int z) {
+    Chunk *c = world_get_chunk(w, x >> 4, z >> 4);
+    int y = chunk_top_filled_segment(c) + 16;
+    while (y >= 0) {
+        const Material *m = blk_material(chunk_get_state(c, x & 15, y - 1, z & 15));
+        if (m->blocks_movement && m != &MAT_LEAVES) break;
+        y--;
+    }
+    return y;
+}
+
+int world_get_biome(World *w, int x, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return 1;
+    int b = c->biomes[((z & 15) << 4) | (x & 15)];
+    if (b == 255) {
+        b = w->generator ? gen_biome_at(w->generator, x, z) : 1;
+        c->biomes[((z & 15) << 4) | (x & 15)] = (uint8_t)b;
+    }
+    return b;
+}
+
+/* ------------------------------------------------------------------ lighting */
+int world_get_light_for(World *w, LightType t, int x, int y, int z) {
+    if (y < 0) y = 0;
+    if (!pos_valid(x, y, z)) return t == LIGHT_SKY ? 15 : 0;
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return t == LIGHT_SKY ? 15 : 0;
+    return chunk_get_light_for(w, c, t, x & 15, y, z & 15);
+}
+
+void world_set_light_for(World *w, LightType t, int x, int y, int z, int v) {
+    if (!pos_valid(x, y, z)) return;
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return;
+    ChunkSection *s = c->sections[y >> 4];
+    if (!s) {
+        s = c->sections[y >> 4] = new_section(w, y >> 4);
+        world_generate_sky_light_map(w, c);
+    }
+    c->is_modified = 1;
+    if (t == LIGHT_SKY) { if (w->has_sky_light) set_nib(s->sky_light, SIDX(x & 15, y, z & 15), v); }
+    else set_nib(s->block_light, SIDX(x & 15, y, z & 15), v);
+    notify_light_set(w, x, y, z);
+}
+
+int world_can_see_sky(World *w, int x, int y, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    return c ? chunk_can_see_sky(c, x & 15, y, z & 15) : 0;
+}
+
+static int get_raw_light(World *w, int x, int y, int z, LightType t) {
+    if (t == LIGHT_SKY && world_can_see_sky(w, x, y, z)) return 15;
+    BState s = world_get_state(w, x, y, z);
+    int lv = blk_light_value(s);
+    int light = t == LIGHT_SKY ? 0 : lv;
+    int op = blk_light_opacity(s);
+    if (op >= 15 && lv > 0) op = 1;
+    if (op < 1) op = 1;
+    if (op >= 15) return 0;
+    if (light >= 14) return light;
+    static const Facing order[6] = {FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST};
+    for (int i = 0; i < 6; i++) {
+        Facing f = order[i];
+        int v = world_get_light_for(w, t, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f]) - op;
+        if (v > light) light = v;
+        if (light >= 14) return light;
+    }
+    return light;
+}
+
+static int check_light_for(World *w, LightType t, int x0, int y0, int z0) {
+    if (!world_is_area_loaded(w, x0 - 17, y0 - 17, z0 - 17, x0 + 17, y0 + 17, z0 + 17)) return 0;
+    const int cap = (int)(sizeof light_update_list / sizeof light_update_list[0]);
+    int head = 0, tail = 0;
+    int cur = world_get_light_for(w, t, x0, y0, z0);
+    int raw = get_raw_light(w, x0, y0, z0, t);
+    if (raw > cur) {
+        light_update_list[tail++] = 133152;
+    } else if (raw < cur) {
+        light_update_list[tail++] = 0x20820 | cur << 18;
+        while (head < tail) {
+            int e = light_update_list[head++];
+            int x = (e & 63) - 32 + x0, y = (e >> 6 & 63) - 32 + y0, z = (e >> 12 & 63) - 32 + z0;
+            int level = e >> 18 & 15;
+            if (world_get_light_for(w, t, x, y, z) != level) continue;
+            world_set_light_for(w, t, x, y, z, 0);
+            if (level <= 0 || abs(x - x0) + abs(y - y0) + abs(z - z0) >= 17) continue;
+            for (int f = 0; f < 6; f++) {
+                int nx = x + FACE_DX[f], ny = y + FACE_DY[f], nz = z + FACE_DZ[f];
+                int op = blk_light_opacity(world_get_state(w, nx, ny, nz));
+                if (op < 1) op = 1;
+                if (world_get_light_for(w, t, nx, ny, nz) != level - op || tail >= cap) continue;
+                light_update_list[tail++] = (nx - x0 + 32) | (ny - y0 + 32) << 6 | (nz - z0 + 32) << 12 | (level - op) << 18;
+            }
+        }
+        head = 0;
+    }
+    while (head < tail) {
+        int e = light_update_list[head++];
+        int x = (e & 63) - 32 + x0, y = (e >> 6 & 63) - 32 + y0, z = (e >> 12 & 63) - 32 + z0;
+        int stored = world_get_light_for(w, t, x, y, z);
+        int want = get_raw_light(w, x, y, z, t);
+        if (want == stored) continue;
+        world_set_light_for(w, t, x, y, z, want);
+        if (want <= stored) continue;
+        if (abs(x - x0) + abs(y - y0) + abs(z - z0) >= 17 || tail >= cap - 6) continue;
+#define ENQ(dx, dy, dz) light_update_list[tail++] = (x + (dx) - x0 + 32) + ((y + (dy) - y0 + 32) << 6) + ((z + (dz) - z0 + 32) << 12)
+        if (world_get_light_for(w, t, x - 1, y, z) < want) ENQ(-1, 0, 0);
+        if (world_get_light_for(w, t, x + 1, y, z) < want) ENQ(1, 0, 0);
+        if (world_get_light_for(w, t, x, y - 1, z) < want) ENQ(0, -1, 0);
+        if (world_get_light_for(w, t, x, y + 1, z) < want) ENQ(0, 1, 0);
+        if (world_get_light_for(w, t, x, y, z - 1) < want) ENQ(0, 0, -1);
+        if (world_get_light_for(w, t, x, y, z + 1) < want) ENQ(0, 0, 1);
+#undef ENQ
+    }
+    return 1;
+}
+
+int world_get_light_from_neighbors_for(World *w, LightType t, int x, int y, int z) {
+    if (!w->has_sky_light && t == LIGHT_SKY) return 0;
+    if (y < 0) y = 0;
+    if (!pos_valid(x, y, z) || !is_block_loaded(w, x, z)) return t == LIGHT_SKY ? 15 : 0;
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    if (b->cls->use_neighbor_brightness(b, s)) {
+        int v = world_get_light_for(w, t, x, y + 1, z);
+        int e = world_get_light_for(w, t, x + 1, y, z); if (e > v) v = e;
+        e = world_get_light_for(w, t, x - 1, y, z); if (e > v) v = e;
+        e = world_get_light_for(w, t, x, y, z + 1); if (e > v) v = e;
+        e = world_get_light_for(w, t, x, y, z - 1); if (e > v) v = e;
+        return v;
+    }
+    return world_get_light_for(w, t, x, y, z);
+}
+
+int world_get_combined_light(World *w, int x, int y, int z, int min_block_light) {
+    int sky = world_get_light_from_neighbors_for(w, LIGHT_SKY, x, y, z);
+    int blk = world_get_light_from_neighbors_for(w, LIGHT_BLOCK, x, y, z);
+    if (blk < min_block_light) blk = min_block_light;
+    return sky << 20 | blk << 4;
+}
+
+int world_get_light(World *w, int x, int y, int z, int check_neighbors) {
+    if (x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000) return 15;
+    if (check_neighbors) {
+        BState s = world_get_state(w, x, y, z);
+        const Block *b = bs_block(s);
+        if (b->cls->use_neighbor_brightness(b, s)) {
+            int v = world_get_light(w, x, y + 1, z, 0);
+            int e = world_get_light(w, x + 1, y, z, 0); if (e > v) v = e;
+            e = world_get_light(w, x - 1, y, z, 0); if (e > v) v = e;
+            e = world_get_light(w, x, y, z + 1, 0); if (e > v) v = e;
+            e = world_get_light(w, x, y, z - 1, 0); if (e > v) v = e;
+            return v;
+        }
+    }
+    if (y < 0) return 0;
+    if (y >= 256) y = 255;
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return 0;
+    ChunkSection *s = c->sections[y >> 4];
+    if (!s) return (w->has_sky_light && w->skylight_subtracted < 15) ? 15 - w->skylight_subtracted : 0;
+    int sky = w->has_sky_light ? nib(s->sky_light, SIDX(x & 15, y, z & 15)) : 0;
+    int blk = nib(s->block_light, SIDX(x & 15, y, z & 15));
+    sky -= w->skylight_subtracted;
+    return blk > sky ? blk : sky;
+}
+
+float world_get_celestial_angle(World *w, float partial) {
+    if (w->dimension == 1) return 0.0f;      /* WorldProviderEnd */
+    if (w->dimension == -1) return 0.5f;     /* WorldProviderHell */
+    int i = (int)(w->info.world_time % 24000LL);
+    float f = ((float)i + partial) / 24000.0f - 0.25f;
+    if (f < 0.0f) f += 1.0f;
+    if (f > 1.0f) f -= 1.0f;
+    float f1 = 1.0f - (float)((cos((double)f * M_PI) + 1.0) / 2.0);
+    return f + (f1 - f) / 3.0f;
+}
+
+static float rain_strength(World *w, float p) { return w->prev_rain_strength + (w->rain_strength - w->prev_rain_strength) * p; }
+static float thunder_strength(World *w, float p) {
+    return (w->prev_thunder_strength + (w->thunder_strength - w->prev_thunder_strength) * p) * rain_strength(w, p);
+}
+
+void world_calculate_skylight_subtracted(World *w, float partial) {
+    float a = world_get_celestial_angle(w, partial);
+    float f = 1.0f - (mh_cos(a * ((float)M_PI * 2)) * 2.0f + 0.5f);
+    f = clampf(f, 0.0f, 1.0f);
+    f = 1.0f - f;
+    f = (float)((double)f * (1.0 - (double)(rain_strength(w, partial) * 5.0f) / 16.0));
+    f = (float)((double)f * (1.0 - (double)(thunder_strength(w, partial) * 5.0f) / 16.0));
+    f = 1.0f - f;
+    w->skylight_subtracted = (int)(f * 11.0f);
+}
+
+float world_get_sun_brightness(World *w, float partial) {
+    float a = world_get_celestial_angle(w, partial);
+    float f = 1.0f - (mh_cos(a * ((float)M_PI * 2)) * 2.0f + 0.2f);
+    f = clampf(f, 0.0f, 1.0f);
+    f = 1.0f - f;
+    f = (float)((double)f * (1.0 - (double)(rain_strength(w, partial) * 5.0f) / 16.0));
+    f = (float)((double)f * (1.0 - (double)(thunder_strength(w, partial) * 5.0f) / 16.0));
+    return f * 0.8f + 0.2f;
+}
+
+int world_get_moon_phase(World *w) { return (int)((w->info.world_time / 24000LL % 8LL + 8LL) % 8LL); }
+
+/* ------------------------------------------------------------------ scheduled ticks (WorldServer) */
+static int tick_cmp(const ScheduledTick *a, const ScheduledTick *b) {
+    if (a->time != b->time) return a->time < b->time ? -1 : 1;
+    if (a->priority != b->priority) return a->priority < b->priority ? -1 : 1;
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+
+static int tick_qsort_cmp(const void *a, const void *b) { return tick_cmp(a, b); }
+
+int world_is_update_scheduled(World *w, int x, int y, int z, const Block *b) {
+    for (int i = 0; i < w->tick_count; i++) {
+        ScheduledTick *t = &w->ticks[i];
+        if (t->x == x && t->y == y && t->z == z && t->block_id == b->id) return 1;
+    }
+    return 0;
+}
+
+void world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
+    if (b->material == &MAT_AIR) return;
+    if (!world_is_area_loaded(w, x - 8, y - 8, z - 8, x + 8, y + 8, z + 8) && w->chunk_count) {
+        /* chunk_from_nbt schedules while its own chunk is not yet inserted; accept those */
+        if (world_is_chunk_loaded(w, x >> 4, z >> 4)) return;
+    }
+    for (int i = 0; i < w->tick_count; i++) {
+        ScheduledTick *t = &w->ticks[i];
+        if (t->x == x && t->y == y && t->z == z && t->block_id == b->id) return;
+    }
+    if (w->tick_count == w->tick_cap) {
+        w->tick_cap = w->tick_cap ? w->tick_cap * 2 : 256;
+        w->ticks = xrealloc(w->ticks, sizeof(ScheduledTick) * (size_t)w->tick_cap);
+    }
+    ScheduledTick *t = &w->ticks[w->tick_count++];
+    t->x = x; t->y = y; t->z = z;
+    t->block_id = b->id;
+    t->time = w->info.total_time + delay;
+    t->priority = priority;
+    t->order = w->tick_order++;
+}
+
+int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list) {
+    int n = 0;
+    for (int i = 0; i < w->tick_count; i++) {
+        ScheduledTick *t = &w->ticks[i];
+        if ((t->x >> 4) != cx || (t->z >> 4) != cz) continue;
+        Nbt *e = nbt_new(TAG_COMPOUND, NULL);
+        char name[128];
+        snprintf(name, sizeof name, "minecraft:%s", block_by_id(t->block_id)->name);
+        nbt_set_string(e, "i", name);
+        nbt_set_int(e, TAG_INT, "x", t->x);
+        nbt_set_int(e, TAG_INT, "y", t->y);
+        nbt_set_int(e, TAG_INT, "z", t->z);
+        nbt_set_int(e, TAG_INT, "t", t->time - w->info.total_time);
+        nbt_set_int(e, TAG_INT, "p", t->priority);
+        nbt_add(list, e);
+        n++;
+    }
+    return n;
+}
+
+static void tick_updates(World *w) {
+    if (!w->tick_count) return;
+    qsort(w->ticks, (size_t)w->tick_count, sizeof(ScheduledTick), tick_qsort_cmp);
+    int due = 0;
+    while (due < w->tick_count && due < 65536 && w->ticks[due].time <= w->info.total_time) due++;
+    if (!due) return;
+    ScheduledTick *run = xmalloc(sizeof(ScheduledTick) * (size_t)due);
+    memcpy(run, w->ticks, sizeof(ScheduledTick) * (size_t)due);
+    memmove(w->ticks, w->ticks + due, sizeof(ScheduledTick) * (size_t)(w->tick_count - due));
+    w->tick_count -= due;
+    for (int i = 0; i < due; i++) {
+        ScheduledTick *t = &run[i];
+        if (!world_is_area_loaded(w, t->x, t->y, t->z, t->x, t->y, t->z)) {
+            /* vanilla re-schedules entries whose chunk is not loaded */
+            world_schedule_update(w, t->x, t->y, t->z, block_by_id(t->block_id), 0, t->priority);
+            continue;
+        }
+        BState s = world_get_state(w, t->x, t->y, t->z);
+        const Block *b = bs_block(s);
+        if (b->material != &MAT_AIR && b->id == t->block_id) b->cls->update_tick(b, w, t->x, t->y, t->z, s, &w->rand);
+    }
+    free(run);
+}
+
+/* Chunk.getPrecipitationHeight (cached per column; reset by chunk_set_state like vanilla's -999): one above the
+ * highest block that blocks movement or is a liquid, -1 for an empty column. */
+int world_get_precipitation_height(World *w, int x, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c) return world_get_height(w, x, z);
+    int col = (x & 15) | (z & 15) << 4;
+    if (c->precipitation_height[col] != -999) return c->precipitation_height[col];
+    int top = -1;
+    for (int s = CHUNK_SECTIONS - 1; s >= 0; s--) if (c->sections[s]) { top = s * 16; break; }
+    int y = top + 15, found = -1;
+    while (y > 0 && found == -1) {
+        const Material *m = blk_material(chunk_get_state(c, x & 15, y, z & 15));
+        if (!m->blocks_movement && !m->liquid) y--;
+        else found = y + 1;
+    }
+    c->precipitation_height[col] = found;
+    return found;
+}
+
+float gen_biome_temperature_at(int id, int x, int y, int z);   /* gen_biome.c: Biome.getTemperature(BlockPos) */
+int   gen_biome_can_rain(int id);                                /* gen_biome.c: Biome.canRain */
+static int legacy_meta(BState s) { int id; return block_state_to_legacy(s, &id); }
+
+/* Biome.getTemperature(pos) at the biome of the column */
+static float temperature_at(World *w, int x, int y, int z) { return gen_biome_temperature_at(world_get_biome(w, x, z), x, y, z); }
+static int is_water_material(World *w, int x, int y, int z) { return blk_material(world_get_state(w, x, y, z)) == &MAT_WATER; }
+
+/* World.canBlockFreeze(pos, noWaterAdj = true) (canBlockFreezeNoWater): still-level water below block light 10 in a
+ * biome colder than 0.15 that is not enclosed by water on all four sides */
+static int can_block_freeze_no_water(World *w, int x, int y, int z) {
+    if (temperature_at(w, x, y, z) >= 0.15f) return 0;
+    if (y < 0 || y >= 256 || world_get_light_for(w, LIGHT_BLOCK, x, y, z) >= 10) return 0;
+    BState s = world_get_state(w, x, y, z);
+    if ((BS_ID(s) != ID_WATER && BS_ID(s) != ID_FLOWING_WATER) || legacy_meta(s) != 0) return 0;   /* LEVEL == 0 */
+    return !(is_water_material(w, x - 1, y, z) && is_water_material(w, x + 1, y, z) && is_water_material(w, x, y, z - 1) &&
+             is_water_material(w, x, y, z + 1));
+}
+
+/* World.canSnowAt(pos, checkLight = true) */
+static int can_snow_at(World *w, int x, int y, int z) {
+    if (temperature_at(w, x, y, z) >= 0.15f) return 0;
+    if (y < 0 || y >= 256 || world_get_light_for(w, LIGHT_BLOCK, x, y, z) >= 10) return 0;
+    if (blk_material(world_get_state(w, x, y, z)) != &MAT_AIR) return 0;
+    const Block *snow = block_by_id(ID_SNOW_LAYER);
+    return snow->cls->can_place_at(snow, w, x, y, z);
+}
+
+void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thundering);   /* mobs_misc.c: thunder */
+void cauldron_fill_with_rain(World *w, int x, int y, int z);                           /* blocks_containers.c */
+
+/* WorldServer.updateBlocks for the chunks around the player: per chunk the thunder roll, then with chance 1/16 the
+ * ice / snow / fillWithRain column (one update-LCG step), then randomTickSpeed LCG positions per ticking section */
+void world_random_ticks(World *w, int pcx, int pcz, int radius) {
+    int speed = gamerule_int(w, "randomTickSpeed", 3);
+    int raining = (double)w->rain_strength > 0.2;                                  /* World.isRaining */
+    int thundering = (double)(w->thunder_strength * w->rain_strength) > 0.9;       /* World.isThundering */
+    for (int i = 0; i < w->chunk_hash_cap; i++) {
+        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
+            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) continue;
+            lightning_weather_tick_chunk(w, c, raining, thundering);
+            if (jr_next_int_n(&w->rand, 16) == 0) {   /* "iceandsnow" */
+                w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
+                int r = w->update_lcg >> 2;
+                int x = c->cx * 16 + (r & 15), z = c->cz * 16 + (r >> 8 & 15);
+                int y = world_get_precipitation_height(w, x, z);
+                if (can_block_freeze_no_water(w, x, y - 1, z)) world_set_state(w, x, y - 1, z, block_by_id(ID_ICE)->default_state, SET_DEFAULT);
+                if (raining && can_snow_at(w, x, y, z)) world_set_state(w, x, y, z, block_by_id(ID_SNOW_LAYER)->default_state, SET_DEFAULT);
+                if (raining && gen_biome_can_rain(world_get_biome(w, x, z)) && BS_ID(world_get_state(w, x, y - 1, z)) == ID_CAULDRON)
+                    cauldron_fill_with_rain(w, x, y - 1, z);   /* Block.fillWithRain: only BlockCauldron overrides it */
+            }
+            if (speed <= 0) continue;
+            for (int si = 0; si < CHUNK_SECTIONS; si++) {
+                ChunkSection *s = c->sections[si];
+                if (!s || !s->tick_ref_count) continue;
+                for (int k = 0; k < speed; k++) {
+                    w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
+                    int r = w->update_lcg >> 2;
+                    int lx = r & 15, lz = r >> 8 & 15, ly = r >> 16 & 15;
+                    uint16_t v = s->blocks[(ly << 8) | (lz << 4) | lx];
+                    if (!v) continue;
+                    BState st = block_state_from_legacy(v >> 4, v & 15);
+                    const Block *b = bs_block(st);
+                    if (b->flags & BF_TICKS_RANDOMLY)
+                        b->cls->random_tick(b, w, c->cx * 16 + lx, s->y_base + ly, c->cz * 16 + lz, st, &w->rand);
+                }
+            }
+        }
+    }
+}
+
+void world_tick(World *w) {
+    w->info.total_time++;
+    if (gamerule_int(w, "doDaylightCycle", 1)) w->info.world_time++;
+    /* World.updateWeather: the clear-weather timer pins both timers to 1 or 2 so an active storm ends on the next
+     * decrement, and the regular timers then run in the same tick (no else). Strengths step in double precision. */
+    w->prev_rain_strength = w->rain_strength;
+    w->prev_thunder_strength = w->thunder_strength;
+    if (w->has_sky_light && w->dimension == 0) {
+        if (gamerule_int(w, "doWeatherCycle", 1)) {
+            if (w->info.clear_weather_time > 0) {
+                w->info.clear_weather_time--;
+                w->info.thunder_time = w->info.thundering ? 1 : 2;
+                w->info.rain_time = w->info.raining ? 1 : 2;
+            }
+            if (w->info.thunder_time <= 0) {
+                w->info.thunder_time = w->info.thundering ? jr_next_int_n(&w->rand, 12000) + 3600 : jr_next_int_n(&w->rand, 168000) + 12000;
+            } else if (--w->info.thunder_time <= 0) {
+                w->info.thundering = !w->info.thundering;
+            }
+            if (w->info.rain_time <= 0) {
+                w->info.rain_time = w->info.raining ? jr_next_int_n(&w->rand, 12000) + 12000 : jr_next_int_n(&w->rand, 168000) + 12000;
+            } else if (--w->info.rain_time <= 0) {
+                w->info.raining = !w->info.raining;
+            }
+        }
+        w->thunder_strength = clampf((float)((double)w->thunder_strength + (w->info.thundering ? 0.01 : -0.01)), 0, 1);
+        w->rain_strength = clampf((float)((double)w->rain_strength + (w->info.raining ? 0.01 : -0.01)), 0, 1);
+    }
+    world_calculate_skylight_subtracted(w, 1.0f);
+    tick_updates(w);
+}
+
+/* ------------------------------------------------------------------ redstone queries */
+int world_get_strong_power(World *w, int x, int y, int z, Facing f) {
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    return b->cls->strong_power(b, s, w, x, y, z, f);
+}
+
+static int strong_power_all(World *w, int x, int y, int z) {
+    static const Facing order[6] = {FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST};
+    int n = 0;
+    for (int i = 0; i < 6; i++) {
+        Facing f = order[i];
+        int v = world_get_strong_power(w, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f], f);
+        if (v > n) n = v;
+        if (n >= 15) return n;
+    }
+    return n;
+}
+
+int world_get_redstone_power(World *w, int x, int y, int z, Facing f) {
+    BState s = world_get_state(w, x, y, z);
+    if (blk_is_normal_cube(s)) return strong_power_all(w, x, y, z);
+    const Block *b = bs_block(s);
+    return b->cls->weak_power(b, s, w, x, y, z, f);
+}
+
+int world_is_side_powered(World *w, int x, int y, int z, Facing f) { return world_get_redstone_power(w, x, y, z, f) > 0; }
+
+int world_is_block_powered(World *w, int x, int y, int z) {
+    static const Facing order[6] = {FACE_DOWN, FACE_UP, FACE_NORTH, FACE_SOUTH, FACE_WEST, FACE_EAST};
+    for (int i = 0; i < 6; i++) {
+        Facing f = order[i];
+        if (world_get_redstone_power(w, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f], f) > 0) return 1;
+    }
+    return 0;
+}
+
+int world_get_indirect_power(World *w, int x, int y, int z) {
+    int n = 0;
+    for (int f = 0; f < 6; f++) {
+        int v = world_get_redstone_power(w, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f], (Facing)f);
+        if (v >= 15) return 15;
+        if (v > n) n = v;
+    }
+    return n;
+}
+
+int world_is_block_indirectly_powered(World *w, int x, int y, int z) { return world_get_indirect_power(w, x, y, z) > 0; }
+
+/* ------------------------------------------------------------------ collision / ray tracing */
+void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
+    int x0 = floor_i(area.minX) - 1, x1 = (int)ceil(area.maxX) + 1;
+    int y0 = floor_i(area.minY) - 1, y1 = (int)ceil(area.maxY) + 1;
+    int z0 = floor_i(area.minZ) - 1, z1 = (int)ceil(area.maxZ) + 1;
+    Entity *saved_entity = g_block_collision_entity;   /* Block.addCollisionBoxToList receives the entity */
+    g_block_collision_entity = e;
+    for (int x = x0; x < x1; x++) {
+        for (int z = z0; z < z1; z++) {
+            int edge_x = x == x0 || x == x1 - 1, edge_z = z == z0 || z == z1 - 1;
+            if ((edge_x && edge_z) || !is_block_loaded(w, x, z)) continue;
+            for (int y = y0; y < y1; y++) {
+                if ((edge_x || edge_z) && y == y1 - 1) continue;
+                BState s = world_get_state(w, x, y, z);
+                const Block *b = bs_block(s);
+                b->cls->add_collision_boxes(b, s, w, x, y, z, area, out);
+            }
+        }
+    }
+    g_block_collision_entity = saved_entity;
+    entity_collect_collision_boxes(w, e, area, out);
+}
+
+int world_collides_with_any(World *w, Entity *e, AABB area) {
+    BoxList l = {0};
+    world_get_collision_boxes(w, e, area, &l);
+    int hit = l.count > 0;
+    free(l.boxes);
+    return hit;
+}
+
+int world_is_material_in_bb(World *w, AABB bb, const Material *m) {
+    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    for (int x = x0; x < x1; x++)
+        for (int y = y0; y < y1; y++)
+            for (int z = z0; z < z1; z++)
+                if (blk_material(world_get_state(w, x, y, z)) == m) return 1;
+    return 0;
+}
+
+int world_contains_material(World *w, AABB bb, const Material *m) { return world_is_material_in_bb(w, bb, m); }
+
+int world_is_flammable_within(World *w, AABB bb) {
+    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    if (!world_is_area_loaded(w, x0, y0, z0, x1, y1, z1)) return 0;
+    for (int x = x0; x < x1; x++)
+        for (int y = y0; y < y1; y++)
+            for (int z = z0; z < z1; z++) {
+                int id = BS_ID(world_get_state(w, x, y, z));
+                if (id == 51 || id == 10 || id == 11) return 1;
+            }
+    return 0;
+}
+
+static int block_ray_trace(World *w, int x, int y, int z, BState s, Vec3d from, Vec3d to, RayHit *hit) {
+    const Block *b = bs_block(s);
+    AABB bb = b->cls->bounding_box(b, s, w, x, y, z);
+    Vec3d a = v3d(from.x - x, from.y - y, from.z - z), c = v3d(to.x - x, to.y - y, to.z - z);
+    Vec3d p;
+    Facing f;
+    if (!aabb_intercept(bb, a, c, &p, &f)) return 0;
+    hit->type = HIT_BLOCK;
+    hit->x = x; hit->y = y; hit->z = z;
+    hit->face = f;
+    hit->hit = v3d(p.x + x, p.y + y, p.z + z);
+    hit->entity = NULL;
+    return 1;
+}
+
+RayHit world_ray_trace(World *w, Vec3d from, Vec3d to, int stop_on_liquid, int ignore_no_box, int return_last) {
+    RayHit miss = {0};
+    RayHit last = {0};
+    miss.type = HIT_MISS;
+    last.type = HIT_MISS;
+    int have_last = 0;
+    if (isnan(from.x) || isnan(from.y) || isnan(from.z) || isnan(to.x) || isnan(to.y) || isnan(to.z)) return miss;
+    int ex = floor_i(to.x), ey = floor_i(to.y), ez = floor_i(to.z);
+    int x = floor_i(from.x), y = floor_i(from.y), z = floor_i(from.z);
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    AABB box;
+    RayHit hit;
+    if ((!ignore_no_box || b->cls->collision_box(b, s, w, x, y, z, &box)) && b->cls->can_collide_check(b, s, stop_on_liquid) &&
+        block_ray_trace(w, x, y, z, s, from, to, &hit))
+        return hit;
+    int steps = 200;
+    while (steps-- >= 0) {
+        if (isnan(from.x) || isnan(from.y) || isnan(from.z)) return miss;
+        if (x == ex && y == ey && z == ez) return return_last && have_last ? last : miss;
+        int mx = 1, my = 1, mz = 1;
+        double nx = 999.0, ny = 999.0, nz = 999.0;
+        if (ex > x) nx = x + 1.0; else if (ex < x) nx = x + 0.0; else mx = 0;
+        if (ey > y) ny = y + 1.0; else if (ey < y) ny = y + 0.0; else my = 0;
+        if (ez > z) nz = z + 1.0; else if (ez < z) nz = z + 0.0; else mz = 0;
+        double tx = 999.0, ty = 999.0, tz = 999.0;
+        double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+        if (mx) tx = (nx - from.x) / dx;
+        if (my) ty = (ny - from.y) / dy;
+        if (mz) tz = (nz - from.z) / dz;
+        if (tx == -0.0) tx = -1.0E-4;
+        if (ty == -0.0) ty = -1.0E-4;
+        if (tz == -0.0) tz = -1.0E-4;
+        Facing face;
+        if (tx < ty && tx < tz) {
+            face = ex > x ? FACE_WEST : FACE_EAST;
+            from = v3d(nx, from.y + dy * tx, from.z + dz * tx);
+        } else if (ty < tz) {
+            face = ey > y ? FACE_DOWN : FACE_UP;
+            from = v3d(from.x + dx * ty, ny, from.z + dz * ty);
+        } else {
+            face = ez > z ? FACE_NORTH : FACE_SOUTH;
+            from = v3d(from.x + dx * tz, from.y + dy * tz, nz);
+        }
+        x = floor_i(from.x) - (face == FACE_EAST);
+        y = floor_i(from.y) - (face == FACE_UP);
+        z = floor_i(from.z) - (face == FACE_SOUTH);
+        s = world_get_state(w, x, y, z);
+        b = bs_block(s);
+        if (ignore_no_box && b->material != &MAT_PORTAL && !b->cls->collision_box(b, s, w, x, y, z, &box)) continue;
+        if (b->cls->can_collide_check(b, s, stop_on_liquid)) {
+            if (block_ray_trace(w, x, y, z, s, from, to, &hit)) return hit;
+            continue;
+        }
+        last.type = HIT_MISS;
+        last.x = x; last.y = y; last.z = z;
+        last.face = face;
+        last.hit = from;
+        have_last = 1;
+    }
+    return return_last && have_last ? last : miss;
+}
+
+/* ------------------------------------------------------------------ misc */
+void world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, int z1) {
+    if (w->on_block_change) {
+        /* encode a range update as a special call with old == new == -1 */
+        for (int cx = (x0 - 1) >> 4; cx <= (x1 + 1) >> 4; cx++)
+            for (int cz = (z0 - 1) >> 4; cz <= (z1 + 1) >> 4; cz++) {
+                Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+                if (!c) continue;
+                for (int sy = (y0 - 1) >> 4; sy <= (y1 + 1) >> 4; sy++)
+                    if (sy >= 0 && sy < CHUNK_SECTIONS) c->dirty_sections[sy] = 1;
+            }
+    }
+}
+
+void world_add_block_event(World *w, int x, int y, int z, const Block *b, int id, int param) {
+    BState s = world_get_state(w, x, y, z);
+    if (BS_ID(s) == b->id) b->cls->event_received(b, s, w, x, y, z, id, param);
+}
+
+/* ------------------------------------------------------------------ lifecycle */
+static World *world_alloc(const char *dir, int dimension) {
+    World *w = xcalloc(1, sizeof *w);
+    snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
+    w->dimension = dimension;
+    w->has_sky_light = dimension == 0;
+    jr_seed(&w->rand, (int64_t)time(NULL));
+    w->update_lcg = jr_next_int(&w->rand);
+    return w;
+}
+
+World *world_open(const char *dir, int dimension) {
+    World *w = world_alloc(dir, dimension);
+    if (!world_load_info(dir, &w->info)) {
+        log_warn("no readable level.dat in %s", dir);
+        free(w);
+        return NULL;
+    }
+    w->rain_strength = w->prev_rain_strength = w->info.raining ? 1.0f : 0.0f;
+    w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
+    w->generator = gen_create(w->info.generator_name, w->info.generator_options, w->info.seed, dimension, w->info.map_features);
+    world_calculate_skylight_subtracted(w, 1.0f);
+    log_info("opened world '%s' (seed %lld, generator %s)", w->info.level_name, (long long)w->info.seed, w->info.generator_name);
+    return w;
+}
+
+/* WorldInfo(WorldSettings) + WorldServer.initialize: spawn search, then the bonus chest when asked for.
+ * Hardcore locks the difficulty at hard, as vanilla does. */
+World *world_create_with(const char *dir, const char *name, const WorldSettings *ws) {
+    dir_create(dir);
+    World *w = world_alloc(dir, 0);
+    copy_str(w->info.level_name, sizeof w->info.level_name, name);
+    w->info.seed = ws->seed;
+    w->info.game_type = ws->game_type;
+    w->info.hardcore = ws->hardcore;
+    w->info.allow_commands = ws->allow_commands;
+    w->info.map_features = ws->map_features;
+    w->info.difficulty = ws->hardcore ? 3 : 2;
+    if (ws->hardcore) w->info.difficulty_locked = 1;
+    copy_str(w->info.generator_name, sizeof w->info.generator_name, ws->generator ? ws->generator : "default");
+    copy_str(w->info.generator_options, sizeof w->info.generator_options, ws->generator_options ? ws->generator_options : "");
+    w->info.spawn_y = 64;
+    w->generator = gen_create(w->info.generator_name, w->info.generator_options, ws->seed, 0, w->info.map_features);
+    gen_find_spawn(w->generator, w, &w->info.spawn_x, &w->info.spawn_y, &w->info.spawn_z);
+    if (ws->bonus_chest) gen_create_bonus_chest(w);
+    save_level_dat(w);
+    return w;
+}
+
+World *world_create(const char *dir, const char *name, int64_t seed, int game_type, const char *generator) {
+    WorldSettings ws = {seed, game_type, 0, game_type == 1, 1, 0, generator, ""};
+    return world_create_with(dir, name, &ws);
+}
+
+void world_save_all(World *w) {
+    mark_entity_chunks(w);
+    for (int i = 0; i < w->chunk_hash_cap; i++)
+        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next)
+            if (chunk_needs_saving(c)) chunk_save(w, c);
+    dragon_fight_save(w);           /* DragonFightManager state into level.dat */
+    save_level_dat(w);
+}
+
+/* Autosave without the frame hitch of writing every loaded chunk at once: continues where the last call stopped and
+ * gives up after budget_seconds (AnvilChunkLoader's write queue does the same job on the vanilla server thread).
+ * Returns the number of chunks written; level.dat is written on the pass that completes the sweep. */
+int world_save_incremental(World *w, double budget_seconds) {
+    if (!w->dir[0] || w->read_only || w->chunk_hash_cap <= 0) return 0;
+    if (w->save_cursor <= 0) {
+        mark_entity_chunks(w);
+        w->save_cursor = 0;
+    }
+    double t0 = plat_time();
+    int saved = 0;
+    while (w->save_cursor < w->chunk_hash_cap) {
+        for (Chunk *c = w->chunk_hash[w->save_cursor]; c; c = c->hash_next)
+            if (chunk_needs_saving(c)) { chunk_save(w, c); saved++; }
+        w->save_cursor++;
+        if (plat_time() - t0 >= budget_seconds) return saved;
+    }
+    w->save_cursor = 0;             /* sweep complete */
+    dragon_fight_save(w);
+    save_level_dat(w);
+    return saved;
+}
+
+void world_close(World *w) {
+    if (!w) return;
+    world_save_all(w);
+    for (int i = 0; i < w->chunk_hash_cap; i++) {
+        Chunk *c = w->chunk_hash[i];
+        while (c) { Chunk *n = c->hash_next; chunk_free(c); c = n; }
+    }
+    free(w->chunk_hash);
+    free(w->ticks);
+    gen_destroy(w->generator);
+    nbt_free(w->info.raw);
+    region_close_all();
+    free(w);
+}

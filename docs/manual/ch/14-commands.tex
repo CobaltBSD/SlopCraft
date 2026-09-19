@@ -1,0 +1,928 @@
+\chapter{Commands}
+\label{ch:commands}
+
+% Local to this chapter: translation keys (\ckey) may break after dots, and long identifiers get extra stretch.
+\begingroup
+\tolerance=2000
+\emergencystretch=3em
+\DeclareUrlCommand\ckey{\urlstyle{tt}}
+
+The command system is the integrated server's \java{net.minecraft.command} package, ported class by class into
+\src{src/commands.c} behind the small API in \src{src/commands.h}. It covers the dispatcher
+(\java{CommandHandler} and \java{ServerCommandManager}), the argument helpers of \java{CommandBase}, the entity
+selector, the SNBT parser \java{JsonToNBT}, the function manager, tab completion, and 48 of the 50 commands the
+integrated server registers. This chapter describes how a command line travels through the system, the rules every
+command shares, each command's exact behaviour, and every place where the result differs from the Java client.
+
+\section{Where commands come from}
+
+A line typed into the chat screen that starts with a slash is handed to \texttt{game\_run\_command}
+(\src{src/game.c}). When the client is connected to a server the line is sent as a chat packet and the server runs it;
+nothing in this chapter applies. Otherwise the line, with the slash removed, goes to \texttt{commands\_execute}, which
+builds a sender for the local player and runs the dispatcher. The public entry points are:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.60\linewidth}@{}}
+\toprule
+\textbf{Function} & \textbf{Purpose} \\
+\midrule
+\endhead
+\texttt{commands\_execute} & Runs a line as the local player (\java{CommandHandler.executeCommand}). The success count
+  and the five \java{CommandResultStats} values of the last line are kept for \texttt{commands\_last\_success} and
+  \texttt{commands\_last\_stat}. \\
+\texttt{commands\_execute\_as} & Runs a line as an arbitrary sender: an optional entity, a position, permission level
+  2, and a feedback switch. For tests and other modules; command blocks and signs use their own senders
+  (Section~\ref{sec:cmd-blocks}). \\
+\texttt{commands\_tick} & \java{FunctionManager.update}: runs the function named by the \texttt{gameLoopFunction} game
+  rule. Called once per tick from the tick loop in \src{src/game.c}, after advancements and statistics. \\
+\texttt{commands\_tab\_complete} & \java{MinecraftServer.getTabCompletions}, used by the chat screen's
+  \java{TabCompleter} (\src{src/gui\_chat.c}). \\
+\texttt{commands\_match\_entities} & \java{EntitySelector.matchEntities} for other modules. \\
+\texttt{commands\_parse\_snbt}, \texttt{commands\_nbt\_to\_string} & \java{JsonToNBT.getTagFromJson} and
+  \java{NBTTagCompound.toString}. \\
+\bottomrule
+\end{longtable}
+
+The developer options \texttt{--script} (a \texttt{cmd} line in a script) and \texttt{--exec} run their commands
+through the same path, but temporarily set the world's \texttt{allowCommands} flag, so they have operator permission
+even in a world created without cheats. This is a testing aid, not vanilla behaviour, and is not reachable from the
+game's interface.
+
+\section{Dispatch}
+
+\subsection{Splitting and lookup}
+
+\texttt{run\_line} ports \java{CommandHandler.executeCommand}. The line is trimmed of every character up to and
+including the space (Java's \java{String.trim}), one leading slash is removed, and the rest is split with the
+semantics of \java{String.split(" ")}: every single space separates two arguments, so two consecutive spaces produce an
+empty argument in between, while empty arguments at the end are dropped. \texttt{/give\ \ @p stone} therefore has an
+empty first argument and fails as vanilla does. At most 256 words are kept.
+
+The first word is looked up, case-sensitively, among the command names and aliases (\texttt{?} for \texttt{help};
+\texttt{w} and \texttt{msg} for \texttt{tell}). An unknown name prints the red \ckey{commands.generic.notFound}; a
+command the sender may not use prints the red \ckey{commands.generic.permission}.
+
+\subsection{The username index}
+
+Some commands declare one argument position as the ``username index''
+(\java{ICommand.isUsernameIndex}): position 0 for \texttt{/kill}, \texttt{/tp}, \texttt{/teleport}, \texttt{/give},
+\texttt{/effect}, \texttt{/enchant}, \texttt{/tell}, \texttt{/spawnpoint}, \texttt{/clear}, \texttt{/testfor},
+\texttt{/execute}, \texttt{/tellraw}, \texttt{/title}, \texttt{/entitydata} and \texttt{/stopsound}; position 1 for
+\texttt{/gamemode} and \texttt{/xp}; 2 for \texttt{/playsound}; 10 for \texttt{/particle}; position 1 of
+\texttt{/replaceitem entity} and \texttt{/stats entity}; and position 1 of \texttt{/advancement grant}, \texttt{revoke}
+and \texttt{test}. Before running the command the dispatcher scans the arguments; the first one at a username index
+that is a selector able to match more than one entity (its \texttt{c} is not 1, which is the default for \texttt{@a}
+and \texttt{@e}) is expanded. The command then runs once per matched entity, with that argument replaced by the
+entity's UUID string, and the number of runs that did not throw is the success count. \texttt{AffectedEntities} is
+set to the number of matches, and no match at all is the red \ckey{commands.generic.selector.notFound}. Without
+expansion the command runs once and \texttt{AffectedEntities} is 1.
+
+\subsection{Errors}
+
+Vanilla signals every command failure with a \java{CommandException} subclass. Here a failure is a
+\texttt{longjmp} back to the dispatcher carrying the translation key and up to eight string arguments; a flag marks
+\java{WrongUsageException}. \java{CommandHandler.tryExecute} prints:
+
+\begin{itemize}[nosep]
+  \item a usage error as \ckey{commands.generic.usage} wrapping the translated usage string, in red
+        (\texttt{Usage: /give <player> <item> [amount] [data] [dataTag]});
+  \item any other \java{CommandException} as its translated key and arguments, in red;
+  \item an internal failure --- the places where the Java code would throw an unchecked exception such as
+        \java{ArrayIndexOutOfBoundsException} --- as \ckey{commands.generic.exception} (``An unknown error occurred
+        while attempting to perform this command'').
+\end{itemize}
+
+Red is the formatting code \S{}c at the start of the chat line. All numbers in messages are formatted the way Java's
+\java{String.valueOf} would format them: integers in decimal, doubles through a port of \java{Double.toString}
+(shortest round-trip digits, scientific notation below $10^{-3}$ and from $10^7$ on).
+
+\subsection{Feedback}
+
+Commands report success through \java{CommandBase.notifyCommandListener}, which the integrated server routes to
+\java{ServerCommandManager.notifyListener}. The port:
+
+\begin{enumerate}[nosep]
+  \item writes \texttt{[}\emph{sender}\texttt{: }\emph{message}\texttt{]} to the log when the game rule
+        \texttt{logAdminCommands} is true, where the sender is the sender entity's name or \texttt{@} when there is
+        none;
+  \item shows the message in the sender's chat unless the command passed flag 1 or the game rule
+        \texttt{sendCommandFeedback} is false.
+\end{enumerate}
+
+Vanilla also sends a grey italic copy to every other operator; single player has no other operators, so that part has
+no counterpart for commands the player types. The one case where the player is such an ``other operator'' is a
+command block, whose messages are echoed as described in Section~\ref{sec:cmd-blocks}. Some commands address the sender directly with \java{sendMessage} instead (\texttt{/seed},
+\texttt{/locate}, \texttt{/help}, the \texttt{/gamerule} listing, \texttt{/worldborder get}), and those lines are not
+affected by \texttt{sendCommandFeedback}.
+
+\section{Senders and permissions}
+
+A sender (\java{ICommandSender}) is a small structure: the entity (possibly none), whether the sender \emph{is} the
+local player rather than a wrapper around it, a position vector and a block position, the permission level, a
+feedback switch, the five result statistics, and a nesting depth. The kinds of sender are:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.26\linewidth}>{\raggedright\arraybackslash}p{0.68\linewidth}@{}}
+\toprule
+\textbf{Sender} & \textbf{Properties} \\
+\midrule
+\endhead
+The local player (\java{EntityPlayerMP}) & Position is the player's position; block position is
+  $(\lfloor x\rfloor, \lfloor y+0.5\rfloor, \lfloor z\rfloor)$, as \java{EntityPlayerMP.getPosition} adds half a block.
+  Permission level 4 when the world allows commands, 0 otherwise. \\
+\texttt{/execute} wrapper & \java{CommandSenderWrapper.withEntity}: the chosen entity and the given position, the
+  delegate's permission level, feedback only if the delegate has it and \texttt{commandBlockOutput} is true. \\
+\texttt{/function} wrapper & \java{computePositionVector()}\allowbreak\java{.withPermissionLevel(2)}\allowbreak\java{.withSendCommandFeedback(false)}:
+  the delegate's entity and position, permission at most 2, no chat output at all. \\
+\texttt{gameLoopFunction} sender & No entity, the origin, permission 2, no output. \\
+\texttt{commands\_execute\_as} & The given entity (or none) and position, permission 2, feedback as requested. \\
+\bottomrule
+\end{longtable}
+
+\java{EntityPlayerMP.canUseCommand} is ported as follows. The player may always use \texttt{/help}, \texttt{/me},
+\texttt{/tell}, \texttt{/trigger} and --- because the integrated server is not a dedicated one --- \texttt{/seed},
+whatever the level. Every other command needs the sender's level to be at least the command's
+\java{getRequiredPermissionLevel}. On the integrated server the owner of a world with cheats is an operator of level
+4 (\java{PlayerList.canSendCommands}, \java{IntegratedServer}'s op level); without cheats the level is 0, so only the
+five commands above run. Selectors additionally need level 1 (\java{canUseCommand(1, "@")}): in a world without
+cheats a selector matches nothing, so \texttt{/tell @p hi} reports that no player was found, exactly as in vanilla.
+A wrapper is not the player itself, so the five-command whitelist does not apply to it; it uses its level alone.
+
+\java{CommandBase.getCommandSenderAsPlayer} succeeds only for the player sender itself. A command run through
+\texttt{/execute} or a function with no player argument --- \texttt{/execute @p \textasciitilde{}
+\textasciitilde{} \textasciitilde{} gamemode 1} --- therefore fails with \ckey{commands.generic.player.unspecified},
+which is also what the Java server does.
+
+\section{Argument parsing}
+
+\subsection{Numbers and booleans}
+
+\java{CommandBase.parseInt} and \java{parseLong} follow \java{Integer.parseInt}: an optional sign, at least one
+digit, nothing else, and the value within the type's range; anything else is \ckey{commands.generic.num.invalid}.
+Bounds violations report \ckey{commands.generic.num.tooSmall} or \texttt{tooBig} with the value and the bound.
+\java{parseDouble} follows \java{Double.parseDouble}: leading and trailing control characters and spaces are ignored,
+a trailing \texttt{f}, \texttt{F}, \texttt{d} or \texttt{D} is accepted, exponents are accepted, and
+\texttt{NaN} and \texttt{Infinity} parse but are then rejected as invalid because the value must be finite. Bounded
+doubles print both numbers with \texttt{\%.2f}. \java{parseBoolean} accepts exactly \texttt{true}, \texttt{false},
+\texttt{1} and \texttt{0}.
+
+\subsection{Coordinates}
+
+\java{parseCoordinate} and the \java{parseDouble(base, \ldots)} overloads share one rule:
+
+\begin{itemize}[nosep]
+  \item a value starting with \texttt{\textasciitilde} is relative to the base (the sender's position for most
+        commands, the target entity's for \texttt{/tp} and \texttt{/execute}); \texttt{\textasciitilde} alone means the
+        base itself; a relative value whose base is \texttt{NaN} is invalid;
+  \item an absolute value without a decimal point is moved to the centre of its block (+0.5) when the argument is an
+        $x$ or $z$ coordinate of a command that centres (\texttt{/tp}, \texttt{/teleport}, \texttt{/summon},
+        \texttt{/particle}, \texttt{/playsound}, \texttt{/spreadplayers}, \texttt{/worldborder center}); $y$ is never
+        centred;
+  \item the result must lie within $\pm30\,000\,000$, with narrower bounds where a command asks for them ($y$ within
+        $\pm4096$ for \texttt{/tp} and \texttt{/teleport}); a bound of $(0,0)$ means unbounded, which
+        \texttt{/playsound} uses for $y$.
+\end{itemize}
+
+\java{parseBlockPos} makes a block position from three arguments. Its base is the sender's \emph{block} position, not
+its exact position, and $y$ must be in $0\ldots256$. The coordinates are floored after the arithmetic, so
+\texttt{\textasciitilde{} \textasciitilde{}-1 \textasciitilde} from a player standing on a block is the block under
+their feet.
+
+\java{CoordinateArg} keeps the result, the amount as typed, and whether it was relative, because \texttt{/tp} needs
+all three.
+
+\subsection{Blocks, block states and items}
+
+A block or item name is turned into a \java{ResourceLocation}: lowercased, with \texttt{minecraft:} added when no
+namespace is given. \java{getBlockByText} fails with \ckey{commands.give.block.notFound} and \java{getItemByText}
+with \ckey{commands.give.item.notFound}, both quoting the normalised name. \texttt{minecraft:air} is a valid item
+(\java{ItemAir}) and yields an empty stack.
+
+\java{convertArgToBlockState} accepts either a data value $0\ldots15$, mapped through the block's legacy metadata
+table, or a state string: \texttt{default}, or a comma-separated list of \texttt{property=value} pairs applied to the
+block's default state, where a repeated property overrides the earlier one as in the vanilla \java{HashMap}. An unknown
+property or value is \ckey{commands.generic.blockstate.invalid}. \java{convertArgToBlockStatePredicate}, used by
+\texttt{/testforblock}, \texttt{/execute detect}, \texttt{/clone filtered} and \texttt{/fill replace}, also accepts
+\texttt{*} and \texttt{-1} for any state; a number compares the metadata, and a property list compares only the
+listed properties.
+
+The chunk stores blocks as \texttt{id${<}{<}$4 | meta}, which cannot hold the properties vanilla computes only for
+the actual state (fence connections, stair shapes, snowy grass and so on). Two helpers keep the commands exact despite
+this: the state a command writes is first reduced to what storage keeps, and when a predicate or an error message
+needs a state, it is rebuilt the way \java{Block.getStateFromMeta} would --- default state plus the properties that
+the metadata determines. That is what vanilla's predicate sees, so \texttt{/testforblock} on a connected fence matches
+\texttt{east=false} exactly when the Java server would.
+
+\subsection{Text arguments}
+
+\java{buildString} rejoins the remaining arguments with single spaces, which also restores an empty argument as a
+double space. \java{getChatComponentFromNthArg} does the same, but when asked to it replaces each selector argument
+by the names of the matched entities joined by \texttt{", "} and a final \texttt{" and "}
+(\java{joinNiceString}); a selector matching nothing is \ckey{commands.generic.selector.notFound}.
+
+\subsection{Players and entities}
+
+\java{getPlayer} tries, in order: a selector matching exactly one player; a UUID string naming a loaded player; the
+player name, compared case-insensitively. \java{getEntity} tries a selector matching one entity of the wanted class,
+then the player name, then a UUID string. A string with five dash-separated parts that is not a valid UUID is
+\ckey{commands.generic.entity.invalidUuid}; anything else unmatched is \ckey{commands.generic.player.notFound} or
+\ckey{commands.generic.entity.notFound}. UUID parsing follows Java~8's \java{UUID.fromString}, including its
+acceptance of short components. The local player's name is the username given to the client, or \texttt{Player}.
+
+\section{Entity selectors}
+
+\java{EntitySelector} is ported completely for the 1.12 syntax. A selector is \texttt{@} followed by one of
+\texttt{p a r e s}, optionally followed by \texttt{[}\emph{arguments}\texttt{]} with no spaces (the vanilla
+\java{TOKEN\_PATTERN}). Arguments are split at commas, empty pieces are ignored, each piece is split at its first
+\texttt{=}, and a later duplicate replaces an earlier one. An argument name that is not in the list below, and does
+not start with \texttt{score\_}, is \ckey{commands.generic.selector_argument}. All numeric arguments are read with
+\java{MathHelper.getInt}, so an unparsable number silently falls back to the default.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.17\linewidth}>{\raggedright\arraybackslash}p{0.77\linewidth}@{}}
+\toprule
+\textbf{Argument} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{x}, \texttt{y}, \texttt{z} & Origin. Defaults to the sender's block position for boxes and radii; for distance
+  sorting the origin is the sender's exact position, or the given integer plus 0.5 for $x$ and $z$. \\
+\texttt{dx}, \texttt{dy}, \texttt{dz} & A box from the origin block extended by the deltas (negative deltas extend
+  backwards), one block larger than the span. Entities whose bounding boxes intersect it match. Any of the three
+  enables the box; missing ones are 0. \\
+\texttt{r}, \texttt{rm} & Maximum and minimum distance from the origin, compared as squares, each at least
+  $10^{-4}$. \texttt{r} also limits the query to a cube of side $2r+1$ around the origin block. \\
+\texttt{l}, \texttt{lm} & Maximum and minimum experience level; players only. \\
+\texttt{m} & Game mode by number, name or short name (\texttt{s c a sp}); \texttt{!} negates; players only. \\
+\texttt{c} & Count. Default 1 for \texttt{@p}, \texttt{@r} and \texttt{@s}, 0 (all) for \texttt{@a} and \texttt{@e}.
+  Negative values take from the far end. \\
+\texttt{type} & Entity type by registry name (\texttt{!} negates); \texttt{player} and \texttt{lightning\_bolt} are
+  also valid. An unknown type prints \ckey{commands.generic.entity.invalidType} in red and matches nothing. Honoured
+  by \texttt{@e}, \texttt{@r} and \texttt{@s}; \texttt{@p} and \texttt{@a} always select players. \\
+\texttt{name} & Exact name (custom name, player name, or the translated type name); \texttt{!} negates. \\
+\texttt{tag} & Entity tag in the \texttt{Tags} list; \texttt{tag=} matches entities with no tags, \texttt{tag=!}
+  entities with at least one; \texttt{!}\emph{name} negates. \\
+\texttt{team} & Team name; living entities only; \texttt{!} negates. See the deviation below. \\
+\texttt{score\_}\emph{obj}, \texttt{score\_}\emph{obj}\texttt{\_min} & Maximum and minimum score (default 1 when the
+  value does not parse). See the deviation below. \\
+\texttt{rx}, \texttt{rxm}, \texttt{ry}, \texttt{rym} & Pitch and yaw ranges in whole degrees, wrapped to
+  $[-180,180)$, defaults 0 and 359. A minimum greater than the maximum selects the range that wraps round. \\
+\bottomrule
+\end{longtable}
+
+Matching follows \java{EntitySelector.matchEntities} step by step:
+
+\begin{enumerate}[nosep]
+  \item \texttt{@s} tests only the sender's entity: the class, the box if any, and all predicates.
+  \item Otherwise the candidates come from one of five queries, chosen as vanilla's \java{filterResults} chooses
+        them: a box query when a delta is given, a radius cube when \texttt{r} is given, all players for
+        \texttt{@a}, living players for \texttt{@p} and for \texttt{@r} without \texttt{type}, and all living
+        entities for \texttt{@e} and for \texttt{@r} with \texttt{type}. Every query except the plain \texttt{@a} one
+        excludes dead entities (\java{EntitySelectors.IS\_ALIVE}), so \texttt{@a} still finds a player on the death
+        screen.
+  \item The predicates are applied in vanilla's order: type, level, game mode, team, scores, name, tag, radius,
+        rotation.
+  \item \texttt{@p}, \texttt{@a} and \texttt{@e} are sorted by squared distance from the origin with a stable sort;
+        \texttt{@r} is shuffled.
+  \item If \texttt{c} is 1, the selector is not \texttt{@r}, and the sender's own entity is among the matches, the
+        result is the sender alone.
+  \item A non-zero \texttt{c} truncates the list, after reversing it for a negative count.
+\end{enumerate}
+
+\begin{deviation}{selectors search only the current dimension}
+Vanilla looks for entities in every loaded dimension when a selector has no \texttt{x}, \texttt{y}, \texttt{z},
+\texttt{r}, \texttt{rm}, \texttt{dx}, \texttt{dy} or \texttt{dz} argument. Only one world is open here
+(Chapter~\ref{ch:world}), so only the entities of the dimension the player is in can match.
+\end{deviation}
+
+\begin{deviation}{team and score arguments see an empty scoreboard}
+Single player has no scoreboard. The \texttt{team} and \texttt{score\_} predicates consult the scoreboard mirror that
+the network code keeps for a remote server (\src{src/net\_client.c}), which is empty in single player. As a result
+\texttt{team=}\emph{name} and every \texttt{score\_} argument match nothing, \texttt{team=!}\emph{name} and
+\texttt{team=} match every living entity, and \texttt{team=!} matches nothing.
+\end{deviation}
+
+\section{NBT arguments}
+
+\subsection{JsonToNBT}
+
+Commands that accept a data tag parse it with a strict port of \java{JsonToNBT} (\texttt{commands\_parse\_snbt}),
+separate from the lenient SNBT reader that loot tables use (Chapter~\ref{ch:items}), because the commands must reject
+malformed input with vanilla's messages. The top level must be a compound. Keys and unquoted strings consist of
+letters, digits and \texttt{\_ - . +}; quoted strings allow the escapes \texttt{\textbackslash\textbackslash} and
+\texttt{\textbackslash"} only. An unquoted value is typed by the first matching rule:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Form} & \textbf{Type} & \textbf{Example} \\
+\midrule
+\endhead
+decimal with \texttt{f}/\texttt{F} & \texttt{TAG\_Float} & \texttt{1.5f} \\
+integer with \texttt{b}/\texttt{B}, $-128\ldots127$ & \texttt{TAG\_Byte} & \texttt{3b} \\
+integer with \texttt{l}/\texttt{L} & \texttt{TAG\_Long} & \texttt{10L} \\
+integer with \texttt{s}/\texttt{S}, $-32768\ldots32767$ & \texttt{TAG\_Short} & \texttt{7s} \\
+plain integer in \texttt{int} range & \texttt{TAG\_Int} & \texttt{42} \\
+decimal with \texttt{d}/\texttt{D} & \texttt{TAG\_Double} & \texttt{2d} \\
+decimal containing a point & \texttt{TAG\_Double} & \texttt{0.5} \\
+\texttt{true} / \texttt{false} (any case) & \texttt{TAG\_Byte} 1 / 0 & \\
+anything else & \texttt{TAG\_String} & \texttt{300b}, \texttt{abc} \\
+\bottomrule
+\end{longtable}
+
+An integer is \texttt{0} or starts with a non-zero digit, so \texttt{007} is a string, and a number out of its type's
+range (\texttt{300b}, \texttt{3000000000}) also becomes a string, as Java's \java{NumberFormatException} fallback
+makes it. Lists are \texttt{[}\ldots\texttt{]} and must be homogeneous; the typed arrays \texttt{[B;\ldots]},
+\texttt{[I;\ldots]} and \texttt{[L;\ldots]} take only elements of their element type. Errors carry vanilla's exact
+texts and context: the message, \texttt{at: }, up to 35 characters before the error position (prefixed with
+\texttt{...} when cut), and \texttt{<--[HERE]}, for example
+\texttt{Expected '\}' but got '<EOF>' at: \{a:1<--[HERE]}. The messages are \texttt{Expected key},
+\texttt{Expected non-empty key}, \texttt{Expected value}, \texttt{Expected '}\emph{c}\texttt{' but got
+'}\emph{c}\texttt{'}, \texttt{Invalid escape of '}\emph{c}\texttt{'}, \texttt{Missing termination quote},
+\texttt{Invalid array type '}\emph{c}\texttt{' found}, \texttt{Unable to insert }\emph{type}\texttt{ into
+}\emph{array type}, \texttt{Unable to insert }\emph{type}\texttt{ into ListTag of type }\emph{type} and
+\texttt{Trailing data found}. Each command wraps the message in its own \texttt{tagError} key.
+
+\subsection{Printing, merging and comparing}
+
+\texttt{/blockdata} and \texttt{/entitydata} print compounds with \java{NBTTagCompound.toString}'s 1.12 format:
+\texttt{\{key:value,\ldots\}}, keys quoted only when they contain characters outside the unquoted set, strings always
+quoted, numeric suffixes \texttt{b s L f d}, arrays as \texttt{[B;1B,2B]}, \texttt{[I;1,2]} and \texttt{[L;1L]}, floats
+and doubles through \java{Float.toString} and \java{Double.toString}.
+
+\java{NBTTagCompound.merge} is ported exactly: a compound merges recursively into an existing compound of the same
+name, and every other tag replaces the existing one in place. \java{NBTBase.equals} compares type and value; compounds
+compare as unordered maps; lists compare element by element.
+
+\java{NBTUtil.areNBTEquals(template, actual, true)} decides whether a data tag given to \texttt{/testfor},
+\texttt{/testforblock} or \texttt{/clear} matches. Every key of a template compound must match in the actual
+compound; every element of a template list must match \emph{some} element of the actual list, in any order; an empty
+template list matches only an empty list; everything else must be equal.
+
+\begin{deviation}{compound keys print in insertion order}
+Vanilla prints a compound's keys in \java{HashMap} iteration order; here they appear in the order they were added. The
+output of \texttt{/blockdata} and \texttt{/entitydata} can therefore list the same keys in a different order.
+Comparisons are unaffected.
+\end{deviation}
+
+\section{Command reference}
+
+The table lists every command in the order \java{ServerCommandManager} registers it. ``Lvl'' is the required
+permission level; $0^*$ marks the commands the local player may always use. The syntax is vanilla's usage string.
+Every command sets the success count; the notes mention the other result statistics (\texttt{AffectedBlocks},
+\texttt{AffectedEntities}, \texttt{AffectedItems}, \texttt{QueryResult}) where a command sets them.
+
+{\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.35\linewidth}>{\centering\arraybackslash}p{0.04\linewidth}>{\raggedright\arraybackslash}p{0.33\linewidth}@{}}
+\toprule
+\textbf{Command} & \textbf{Syntax} & \textbf{Lvl} & \textbf{Notes} \\
+\midrule
+\endhead
+\texttt{time} & \texttt{/time <set|add|query> <value>} & 2 & \texttt{set day}=1000, \texttt{night}=13000;
+  \texttt{query daytime|day|gametime} sets \texttt{QueryResult}. \\
+\texttt{gamemode} & \texttt{/gamemode <mode> [player]} & 2 & Name, short name or 0--3. \\
+\texttt{difficulty} & \texttt{/difficulty <new difficulty>} & 2 & Name, first letter (any case) or 0--3; hardcore
+  stays Hard. \\
+\texttt{defaultgamemode} & \texttt{/defaultgamemode <mode>} & 2 & Sets \texttt{GameType} in \texttt{level.dat}. \\
+\texttt{kill} & \texttt{/kill [player|entity]} & 2 & Works on creative players. \\
+\texttt{toggledownfall} & \texttt{/toggledownfall} & 2 & Flips \texttt{raining} only. \\
+\texttt{weather} & \texttt{/weather <clear|rain|thunder> [duration in seconds]} & 2 & Duration 1--1\,000\,000 s,
+  default random 300--899 s. \\
+\texttt{xp} & \texttt{/xp <amount> [player]} or \texttt{/xp <amount>L [player]} & 2 & Negative points refused;
+  \texttt{QueryResult} = old level or total. \\
+\texttt{tp} & \texttt{/tp [target player] <destination player>} or \texttt{/tp [target player] <x> <y> <z> [<yaw>
+  <pitch>]} & 2 & Relative to the target. \\
+\texttt{teleport} & \texttt{/teleport <entity> <x> <y> <z> [<y-rot> <x-rot>]} & 2 & Relative to the sender. \\
+\texttt{give} & \texttt{/give <player> <item> [amount] [data] [dataTag]} & 2 & \texttt{AffectedItems}. \\
+\texttt{replaceitem} & \texttt{/replaceitem entity <selector> <slot> <item> [amount] [data] [dataTag]} or
+  \texttt{/replaceitem block <x> <y> <z> <slot> \ldots} & 2 & \texttt{AffectedItems}; some slot groups unsupported. \\
+\texttt{stats} & \texttt{/stats <entity|block> \ldots\ <set|clear> <stat> [<selector> <objective>]} & 2 & Stored, never
+  evaluated (no scoreboard). \\
+\texttt{effect} & \texttt{/effect <player> <effect> [seconds] [amplifier] [hideParticles]} or \texttt{/effect <player>
+  clear} & 2 & Id or name; 0 seconds removes. \\
+\texttt{enchant} & \texttt{/enchant <player> <enchantment ID> [level]} & 2 & Held item of any living entity;
+  \texttt{AffectedItems}. \\
+\texttt{particle} & \texttt{/particle <name> <x> <y> <z> <xd> <yd> <zd> <speed> [count] [mode] [player] [params]} & 2 &
+  1.12 particle names. \\
+\texttt{me} & \texttt{/me <action ...>} & $0^*$ & \\
+\texttt{seed} & \texttt{/seed} & $0^*$ & Level 2, but always allowed in single player. \\
+\texttt{help}, \texttt{?} & \texttt{/help [page|command name]} & $0^*$ & Seven usages per page. \\
+\texttt{debug} & \texttt{/debug <start|stop>} & 3 & No profiler data. \\
+\texttt{tell}, \texttt{w}, \texttt{msg} & \texttt{/tell <player> <private message ...>} & $0^*$ & Not to oneself. \\
+\texttt{say} & \texttt{/say <message ...>} & 1 & Selectors expanded. \\
+\texttt{spawnpoint} & \texttt{/spawnpoint [player] [<x> <y> <z>]} & 2 & Forced spawn point. \\
+\texttt{setworldspawn} & \texttt{/setworldspawn [<x> <y> <z>]} & 2 & \\
+\texttt{gamerule} & \texttt{/gamerule <rule name> [value]} & 2 & Query sets \texttt{QueryResult}. \\
+\texttt{clear} & \texttt{/clear [player] [item] [data] [maxCount] [dataTag]} & 2 & \texttt{maxCount 0} only counts;
+  \texttt{AffectedItems}. \\
+\texttt{testfor} & \texttt{/testfor <player> [dataTag]} & 2 & Any entity. \\
+\texttt{spreadplayers} & \texttt{/spreadplayers <x> <z> <spreadDistance> <maxRange> <respectTeams true|false> <player
+  ...>} & 2 & \texttt{AffectedEntities}. \\
+\texttt{playsound} & \texttt{/playsound <sound> <source> <player> [x] [y] [z] [volume] [pitch] [minimumVolume]} & 2 &
+  \\
+\texttt{execute} & \texttt{/execute <entity> <x> <y> <z> <command>} or \texttt{/execute <entity> <x> <y> <z> detect
+  <x> <y> <z> <block> <dataValue|-1|state|*> <command>} & 2 & Nested up to 63 levels. \\
+\texttt{trigger} & \texttt{/trigger <objective> <add|set> <value>} & $0^*$ & Always fails in single player. \\
+\texttt{advancement} & \texttt{/advancement <grant|revoke|test> <player> \ldots} & 2 & Modes \texttt{only until from
+  through everything}. \\
+\texttt{recipe} & \texttt{/recipe <give|take> [player] <name|*>} & 2 & \texttt{take} not supported. \\
+\texttt{summon} & \texttt{/summon <entityname> [x] [y] [z] [dataTag]} & 2 & Lightning bolts too. \\
+\texttt{setblock} & \texttt{/setblock <x> <y> <z> <block> [dataValue|state] [oldBlockHandling] [dataTag]} & 2 &
+  \texttt{replace destroy keep}; \texttt{AffectedBlocks}. \\
+\texttt{fill} & \texttt{/fill <x1> <y1> <z1> <x2> <y2> <z2> <block> [dataValue|state] [oldBlockHandling] [dataTag]} & 2
+  & \texttt{replace destroy keep hollow outline}; 32\,768 blocks; \texttt{AffectedBlocks}. \\
+\texttt{clone} & \texttt{/clone <x1> <y1> <z1> <x2> <y2> <z2> <x> <y> <z> [maskMode] [cloneMode]} & 2 &
+  \texttt{replace masked filtered}, \texttt{normal force move}; 32\,768 blocks. \\
+\texttt{testforblocks} & \texttt{/testforblocks <x1> <y1> <z1> <x2> <y2> <z2> <x> <y> <z> [mode]} & 2 & \texttt{all}
+  or \texttt{masked}; 524\,288 blocks. \\
+\texttt{blockdata} & \texttt{/blockdata <x> <y> <z> <dataTag>} & 2 & \texttt{AffectedBlocks}. \\
+\texttt{testforblock} & \texttt{/testforblock <x> <y> <z> <block> [dataValue|-1|state|*] [dataTag]} & 2 &
+  \texttt{AffectedBlocks}. \\
+\texttt{tellraw} & \texttt{/tellraw <player> <raw json message>} & 2 & Selector and score components shown
+  unresolved. \\
+\texttt{worldborder} & \texttt{/worldborder <set|center|\allowbreak damage|warning|\allowbreak get|add> \ldots} & 2 & Stored only; there is
+  no border. \\
+\texttt{title} & \texttt{/title <player> title|subtitle|\allowbreak actionbar|clear|\allowbreak reset|times \ldots} & 2 & \\
+\texttt{entitydata} & \texttt{/entitydata <entity> <dataTag>} & 2 & Not on players. \\
+\texttt{stopsound} & \texttt{/stopsound <player> [source] [sound]} & 2 & \\
+\texttt{locate} & \texttt{/locate <feature>} & 2 & Features as in Chapter~\ref{ch:worldgen}. \\
+\texttt{reload} & \texttt{/reload} & 3 & Functions only. \\
+\texttt{function} & \texttt{/function <name> [if <selector>|unless <selector>]} & 2 & \\
+\bottomrule
+\end{longtable}
+}
+
+\texttt{/scoreboard} (level 2) and \texttt{/publish} (level 4), the other two commands of the integrated server, are
+not registered, so typing them gives ``Unknown command''. The fifteen commands that only a dedicated server registers
+--- \texttt{/ban}, \texttt{/ban-ip}, \texttt{/banlist}, \texttt{/deop}, \texttt{/kick}, \texttt{/list}, \texttt{/op},
+\texttt{/pardon}, \texttt{/pardon-ip}, \texttt{/save-all}, \texttt{/save-off}, \texttt{/save-on},
+\texttt{/setidletimeout}, \texttt{/stop} and \texttt{/whitelist} --- are unknown in vanilla single player as well.
+
+\section{Command behaviour in detail}
+
+This section records, per command, the behaviour that the reference table cannot hold: argument order, which checks
+come first (and so which error wins), which messages are sent, and the side effects.
+
+\subsection{World editing}
+
+\paragraph{\texttt{/setblock}} (\java{CommandSetBlock}) sets \texttt{AffectedBlocks} to 0, parses the position, block and
+optional state, then fails with \ckey{commands.setblock.outOfWorld} when the chunk is not loaded. A data tag
+(argument 7 on) is parsed only for blocks with a tile entity and is ignored otherwise. \texttt{destroy} breaks the old
+block with drops first and, when the new block is air, succeeds immediately; \texttt{keep} fails with
+\texttt{noChange} unless the position is air. The old block's inventory is emptied (\java{IInventory.clear}) so that
+replacing a chest does not spill it, the state is set with flag 2, and an unchanged block is
+\ckey{commands.setblock.noChange}. The data tag is then read into the tile entity with its \texttt{x y z} forced to
+the position, and neighbours are notified.
+
+\paragraph{\texttt{/fill}} (\java{CommandFill}) orders the corners, refuses volumes above 32\,768 blocks
+(\ckey{commands.fill.tooManyBlocks}) and $y$ outside $0\ldots255$, and checks that the chunks are loaded by sampling
+every 16 blocks along $x$ and $z$ at the height $y_2-y_1$ --- vanilla's check, including its oddities. A data tag
+is parsed only for tile-entity blocks. \texttt{replace} takes an optional block and state predicate (\texttt{-1} and
+\texttt{*} mean any) only when the fill block has no tile entity; otherwise the filter is ignored and every block is
+replaced. \texttt{destroy} breaks each old block with drops, \texttt{keep} skips non-air, \texttt{outline} skips the
+interior and \texttt{hollow} sets it to air without counting it. Blocks are visited $z$, then $y$, then $x$; each
+changed block is counted, the neighbours of every changed position are notified at the end, and zero changes is
+\ckey{commands.fill.failed}.
+
+\paragraph{\texttt{/clone}} (\java{CommandClone}) refuses more than 32\,768 blocks, overlapping source and
+destination unless the clone mode is \texttt{force} or \texttt{move}, $y$ outside the world, and unloaded chunks. It
+collects the source in three lists as vanilla does --- full blocks, tile-entity blocks (with a copy of their NBT), and
+everything else --- skipping air under \texttt{masked} and blocks that fail the filter under \texttt{filtered}. For
+\texttt{move} the source is cleared in vanilla's linked-list order: first every position is set to barrier with flag
+2, then to air with flag 3. The destination is then cleared to barriers in reverse order, the three lists are placed
+in order with flag 2, the tile entities receive their NBT and their state again, neighbours are notified in reverse
+order, and scheduled block ticks inside the source box are copied to the destination with their remaining delay and
+priority. Zero placed blocks is \ckey{commands.clone.failed}.
+
+\paragraph{\texttt{/testforblocks}} (\java{CommandCompare}) allows up to 524\,288 blocks, compares states, and for
+tile entities compares their NBT with \texttt{x y z} removed; \texttt{masked} ignores air in the source. The first
+difference is \ckey{commands.compare.failed}.
+
+\paragraph{\texttt{/testforblock}} (\java{CommandTestForBlock}) checks the block, then the state predicate, then the NBT
+template. A numeric data value that does not match reports the actual and expected metadata; a state string reports
+the full state (\java{IBlockState.toString}) and the string given.
+
+\paragraph{\texttt{/blockdata}} (\java{CommandBlockData}) merges the tag into the tile entity's compound, forces
+\texttt{x y z}, and refuses a merge that changes nothing with \ckey{commands.blockdata.failed}, printing the
+compound. The block is then redrawn and \texttt{AffectedBlocks} is 1.
+
+\begin{deviation}{\texttt{/blockdata} and \texttt{/testforblock} see the stored tile compound}
+Vanilla serialises the live tile entity with \java{TileEntity.writeToNBT}, which lists every field including those at
+their defaults. Here tile entities are their stored compounds, which may omit fields at default values. The compound
+printed by \texttt{/blockdata} can be shorter than vanilla's, a tag that only restates a default counts as a change
+instead of being refused, and a \texttt{/testforblock} template that names a default-valued field the compound does
+not hold fails.
+\end{deviation}
+
+\begin{deviation}{block names in \texttt{/testforblock} messages}
+The failure message names the blocks through their items' display names where an item exists, so it can say
+``White Wool'' where vanilla's \java{Block.getLocalizedName} says ``Wool''.
+\end{deviation}
+
+\subsection{Entities}
+
+\paragraph{\texttt{/summon}} (\java{CommandSummon}) parses an optional position (centred $x$ and $z$), fails with
+\ckey{commands.summon.outOfWorld} in an unloaded chunk, and handles \texttt{lightning\_bolt} (with or without
+namespace) by striking there. Any other name must be a registered entity type other than the player. With a data tag
+the tag's \texttt{id} is set to the name and the entity is created from the tag; without one, a mob also gets
+\java{EntityLiving.onInitialSpawn} (random equipment, variants). Failure is \ckey{commands.summon.failed}.
+
+\paragraph{\texttt{/entitydata}} (\java{CommandEntityData}) refuses players (\ckey{commands.entitydata.noPlayers}),
+serialises the entity as \java{CommandBase.entityToNBT} does (no \texttt{id}), merges the tag, and refuses a merge
+that changes nothing.
+
+\begin{deviation}{\texttt{/entitydata} replaces the entity}
+Vanilla calls \java{Entity.readFromNBT} on the existing object. Here the merged compound is loaded into a new entity
+with the same UUID, riders and vehicle, and the old one is removed. The runtime entity id changes, and AI state that
+is not saved --- current targets, paths, task timers --- starts afresh.
+\end{deviation}
+
+\paragraph{\texttt{/kill}} (\java{CommandKill}) without arguments kills the sender, which must be the player. Living
+entities take \java{Float.MAX\_VALUE} out-of-world damage, which also kills creative players; other entities are
+removed.
+
+\paragraph{\texttt{/tp} and \texttt{/teleport}} (\java{CommandTP}, \java{CommandTeleport}). \texttt{/tp} with one
+argument moves the sender to an entity, with two moves the first entity to the second; entities in different
+dimensions are \ckey{commands.tp.notSameDimension}. With 3 or 5 arguments the sender moves, with 4 or 6 the named
+entity; coordinates are relative to the entity that moves. \texttt{/teleport} always names the entity and interprets
+the coordinates relative to the sender; its rotation arguments are relative to the sender's entity when there is one.
+For a player, the move goes through the same path as \java{NetHandlerPlayServer.setPlayerLocation} and the client's
+\java{handlePlayerPosLook}: relative axes (only for \texttt{/tp}) are added to the current position and keep that
+axis's motion, absolute axes zero it, absolute angles are wrapped to $[-180,180)$, the pitch is clamped to $\pm90$, $x$
+and $z$ to $\pm3\cdot10^7$, and the player is dismounted. The head yaw is set to the angle as typed, which with a
+relative yaw is the offset rather than the result, as in vanilla. Other entities get wrapped angles and the result
+position. Finally any entity not flying with an elytra has its vertical motion zeroed and is marked on the ground.
+
+\paragraph{\texttt{/spreadplayers}} (\java{CommandSpreadPlayers}) parses the centre (block position base, centred),
+the spread distance ($\ge0$), the range ($\ge$ distance $+1$) and \texttt{respectTeams}, then collects the targets:
+selectors are expanded and plain names must be the player. It announces the spread, places the positions at random
+in the square, and iterates \java{spreadPositions} up to 10\,000 times: each position is pushed away from the average
+of the positions closer than the spread distance by a unit step (the length is computed in \texttt{float} as in
+vanilla), clamped to the square, and once nothing moves, every position over liquid, fire or the void is placed again
+at random. Entities land at the centre of their column on top of the highest non-air block. The success message and,
+for more than one position, the average distance to the nearest other position follow.
+
+\begin{deviation}{\texttt{/spreadplayers} without teams or a fresh random source}
+With \texttt{respectTeams true} every entity counts as belonging to the same (absent) team, so all targets share one
+position; vanilla does the same for entities without a team, but would separate real teams. The positions are drawn
+from a \java{java.util.Random} seeded from the clock instead of vanilla's unseeded \java{new Random()}; the
+distribution is the same.
+\end{deviation}
+
+\paragraph{\texttt{/effect}} (\java{CommandEffect}) accepts a numeric id or a registry name. The duration is in
+seconds (0--1\,000\,000), except for instant effects, where the number is used as ticks; the default is 30 seconds, or
+1 tick for instant effects. The amplifier is 0--255, and \texttt{true} (any case) as the fifth argument hides the
+particles. A duration of 0 removes the effect, failing if it is not active; \texttt{clear} removes everything,
+failing if nothing is active.
+
+\paragraph{\texttt{/enchant}} (\java{CommandEnchant}) works on the main-hand item of any living entity. It checks, in
+order: the enchantment exists (id or name), the hand is not empty, \java{Enchantment.canApply}, the level lies within
+1 and the enchantment's maximum, and the enchantment is compatible with every enchantment already on the item ---
+including itself, so an item cannot receive the same enchantment twice.
+
+\paragraph{\texttt{/testfor}} (\java{CommandTestFor}) matches the entity's NBT (players with \texttt{SelectedItem}
+added, as \java{entityToNBT} does) against the template.
+
+\subsection{Players and inventories}
+
+\paragraph{\texttt{/give}} (\java{CommandGive}) limits the amount to the item's maximum stack size and takes any
+integer as the data value. The stack is inserted with \java{InventoryPlayer.addItemStackToInventory}; if anything was
+inserted, the pickup sound plays at volume 0.2 and pitch $((r_1-r_2)\cdot0.7+1)\cdot2$. What does not fit is dropped
+from the player's eyes as \java{EntityPlayer.dropItem} throws it, with no pickup delay. \texttt{AffectedItems} is the
+number that went into the inventory. The message shows the item as \texttt{[}\emph{name}\texttt{]}.
+
+\begin{deviation}{\texttt{/give} details}
+Vanilla drops a one-tick ``fake'' item after a complete insertion so that the player sees the pickup animation; it
+is not spawned here. The item text in the message is aqua when the item is enchanted and white otherwise: other rarity
+colours (yellow, aqua, light purple for rare items) and the italics of a renamed item are missing. The pickup-sound
+pitch draws from the world's random generator instead of the player's own.
+\end{deviation}
+
+\paragraph{\texttt{/clear}} (\java{CommandClearInventory}) filters by item (\texttt{minecraft:air} matches nothing), data
+value ($-1$ for any), maximum count ($-1$ for all) and data tag template, visiting the main inventory, armour, off
+hand and finally the stack held on the cursor, as \java{InventoryPlayer.clearMatchingItems} does. \texttt{maxCount 0}
+counts without removing and answers \ckey{commands.clear.testing}. No matching items is
+\ckey{commands.clear.failure}.
+
+\paragraph{\texttt{/replaceitem}} (\java{CommandReplaceItem}) knows vanilla's slot names: \texttt{slot.container.0--53},
+\texttt{slot.hotbar.0--8}, \texttt{slot.inventory.0--26} (inventory slots 9--35), \texttt{slot.enderchest.0--26},
+\texttt{slot.villager.0--7}, \texttt{slot.horse.0--14}, \texttt{slot.weapon} (and \texttt{.mainhand},
+\texttt{.offhand}), \texttt{slot.armor.head|chest|legs|feet} and \texttt{slot.horse.saddle|armor|chest}; an unknown
+name is \ckey{commands.generic.parameter.invalid}. A number with a leading zero is not a slot. For players, armour
+slots accept only matching armour or elytra, and anything in the head slot. For mobs, a stack is accepted in its own
+slot, in either hand, or in the head slot (\java{EntityLiving.replaceItemInInventory}). For blocks, chests, trapped
+chests, dispensers, droppers, hoppers, furnaces, brewing stands and shulker boxes are containers; a slot past the end
+is silently ignored.
+
+\begin{deviation}{unsupported \texttt{/replaceitem} targets}
+Villager inventories (\texttt{slot.villager.*}), horse equipment and chests (\texttt{slot.horse.*}), and the player's
+ender chest (\texttt{slot.enderchest.*}) report \ckey{commands.replaceitem.failed}, because the command does not
+reach those inventories. A beacon is not treated as a container, so it reports \texttt{noContainer}. Armour stands
+accept items in slots their \texttt{DisabledSlots} lock.
+\end{deviation}
+
+\paragraph{\texttt{/xp}} (\java{CommandXP}) accepts points or levels (suffix \texttt{L} or \texttt{l}). Negative
+levels subtract, bottoming out at level 0 with no progress; negative points are
+\ckey{commands.xp.failure.widthdrawXp} (vanilla's spelling). Gaining levels to a multiple of five plays the level-up
+sound, at most once every 100 ticks, with volume $0.75\cdot\min(\text{level}/30, 1)$ (\java{addExperienceLevel}).
+
+\paragraph{\texttt{/gamemode}} (\java{CommandGameMode}) sets the mode, sends ``Your game mode has been updated to
+\ldots'' to the target when \texttt{sendCommandFeedback} is true, and passes flag 1 for the success message, so that
+message only reaches the log. \texttt{/defaultgamemode} (\java{CommandDefaultGameMode}) sets \texttt{GameType} in
+\texttt{level.dat}; the integrated server never forces the game mode, so the player's own mode is unchanged.
+
+\paragraph{\texttt{/spawnpoint}} (\java{CommandSetSpawnpoint}) takes zero, one or four arguments; two or three are a
+usage error. Without coordinates it uses the player's block position ($y+0.5$ floored). The spawn point is forced, so
+it does not need a bed (Chapter~\ref{ch:world}).
+
+\paragraph{\texttt{/advancement}} (\java{AdvancementCommand}) grants or revokes one advancement (\texttt{only}), its
+parents (\texttt{until}), its descendants (\texttt{from}), both (\texttt{through}) or all (\texttt{everything}),
+counting the advancements whose progress changed; \texttt{only} with a fifth argument grants or revokes one
+criterion. \texttt{test} checks an advancement or a criterion. Every message key and argument order is vanilla's.
+
+\paragraph{\texttt{/recipe}} (\java{RecipeCommand}) unlocks one recipe by name or all of them with \texttt{*}, through
+the advancement module's \texttt{recipe\_unlocked} trigger, and refuses a recipe already unlocked
+(\ckey{commands.recipe.alreadyHave}).
+
+\begin{deviation}{\texttt{/recipe take} and dynamic recipes}
+\texttt{take} answers \ckey{commands.generic.exception}, because the advancement module offers no way to lock a
+recipe again. The eleven dynamic recipes (\texttt{armordye}, \texttt{repairitem} and so on) are not in the recipe
+list, so naming one gives \ckey{commands.recipe.unknownrecipe} instead of vanilla's
+\ckey{commands.recipe.unsupported}.
+\end{deviation}
+
+\subsection{The world}
+
+\paragraph{\texttt{/time}} (\java{CommandTime}) changes the day time (\texttt{DayTime}), never the total time.
+\texttt{query daytime} is day time modulo 24\,000, \texttt{day} is day time divided by 24\,000, and \texttt{gametime}
+is the total time, each modulo \java{Integer.MAX\_VALUE}.
+
+\paragraph{\texttt{/weather}} (\java{CommandWeather}) sets the clear-weather timer (for \texttt{clear}) or the rain and
+thunder timers (for \texttt{rain} and \texttt{thunder}) to the duration, zeroes the others, and sets the raining and
+thundering flags. How the timers then evolve is described in Chapter~\ref{ch:world}.
+
+\begin{deviation}{\texttt{/weather} draws from the world's random generator}
+The default duration $(300 + \text{nextInt}(600))\cdot20$ ticks is drawn from the world's \java{Random}, where vanilla
+uses a fresh \java{new Random()}. The distribution is the same, but the draw advances the world's random sequence.
+\end{deviation}
+
+\paragraph{\texttt{/difficulty}} (\java{CommandDifficulty}) accepts \texttt{peaceful}, \texttt{easy},
+\texttt{normal}, \texttt{hard}, their first letters (case-insensitive) and 0--3. In a hardcore world the difficulty
+stays Hard, but the message names the difficulty requested, as vanilla's does.
+
+\paragraph{\texttt{/setworldspawn}} (\java{CommandSetDefaultSpawnpoint}) takes no arguments (the player's block
+position) or three; any other count is a usage error.
+
+\paragraph{\texttt{/gamerule}} (\java{CommandGameRule}) without arguments lists every rule, built-in and custom, sorted
+and joined with \java{joinNiceString}. With one argument it prints \emph{rule}\texttt{ = }\emph{value} and sets
+\texttt{QueryResult} to the value as an integer (\texttt{true} is 1, unparsable is 0); an unknown rule is
+\ckey{commands.gamerule.norule}. With more it joins the remaining arguments as the value, refuses anything but
+\texttt{true} or \texttt{false} for a boolean rule, and otherwise stores the value --- creating a custom rule when the
+name is new. Rules are strings in \texttt{level.dat}'s \texttt{GameRules} compound. The built-in rules and defaults are:
+
+\begin{longtable}{@{}lll@{\qquad}lll@{}}
+\toprule
+\textbf{Rule} & \textbf{Default} & & \textbf{Rule} & \textbf{Default} & \\
+\midrule
+\endhead
+\texttt{announceAdvancements} & \texttt{true} & & \texttt{logAdminCommands} & \texttt{true} & \\
+\texttt{commandBlockOutput} & \texttt{true} & & \texttt{maxCommandChainLength} & \texttt{65536} & \\
+\texttt{disableElytraMovementCheck} & \texttt{false} & & \texttt{maxEntityCramming} & \texttt{24} & \\
+\texttt{doDaylightCycle} & \texttt{true} & & \texttt{mobGriefing} & \texttt{true} & \\
+\texttt{doEntityDrops} & \texttt{true} & & \texttt{naturalRegeneration} & \texttt{true} & \\
+\texttt{doFireTick} & \texttt{true} & & \texttt{randomTickSpeed} & \texttt{3} & \\
+\texttt{doLimitedCrafting} & \texttt{false} & & \texttt{reducedDebugInfo} & \texttt{false} & \\
+\texttt{doMobLoot} & \texttt{true} & & \texttt{sendCommandFeedback} & \texttt{true} & \\
+\texttt{doMobSpawning} & \texttt{true} & & \texttt{showDeathMessages} & \texttt{true} & \\
+\texttt{doTileDrops} & \texttt{true} & & \texttt{spawnRadius} & \texttt{10} & \\
+\texttt{doWeatherCycle} & \texttt{true} & & \texttt{spectatorsGenerateChunks} & \texttt{true} & \\
+\texttt{gameLoopFunction} & \texttt{-} & & \texttt{keepInventory} & \texttt{false} & \\
+\bottomrule
+\end{longtable}
+
+The \texttt{reducedDebugInfo} rule reaches the debug screen as in vanilla. Vanilla sends entity status 22 or 23 to the
+player when it changes; the integrated client reads the rule directly, and a multiplayer client uses the Join Game
+flag and those statuses. Either the rule or the client option of the same name hides the coordinates, the block
+position and the debug crosshair axes.
+
+\paragraph{\texttt{/worldborder}} (\java{CommandWorldBorder}) implements every subcommand. \texttt{set} starts from
+the target size, \texttt{add} from the current diameter plus the time still remaining in a running transition; a
+duration makes the change gradual (``shrinking'' or ``growing'' message), linearly interpolated in real time as
+\java{WorldBorder} does. \texttt{center} takes a centred $x$ and $z$, \texttt{damage buffer|amount} and
+\texttt{warning time|distance} set the four parameters, and \texttt{get} reports the rounded diameter and sets
+\texttt{QueryResult}. The values live in \texttt{level.dat}'s \texttt{BorderCenterX}, \texttt{BorderCenterZ},
+\texttt{BorderSize}, \texttt{BorderSizeLerpTime}, \texttt{BorderSizeLerpTarget}, \texttt{BorderSafeZone},
+\texttt{BorderDamagePerBlock}, \texttt{BorderWarningBlocks} and \texttt{BorderWarningTime}, with vanilla's defaults (size
+$6\cdot10^7$, safe zone 5, damage 0.2 per block, warnings at 5 blocks and 15 seconds).
+
+\begin{deviation}{the world border exists only as data}
+The client has no world border: nothing is drawn, movement is not blocked, and no damage is dealt, whatever
+\texttt{/worldborder} sets.
+\end{deviation}
+
+\paragraph{\texttt{/seed}} (\java{CommandShowSeed}) prints the seed. \texttt{/locate} (\java{CommandLocate}) asks the
+chunk generator for the nearest \texttt{Stronghold}, \texttt{Monument}, \texttt{Village}, \texttt{Mansion},
+\texttt{EndCity}, \texttt{Fortress}, \texttt{Temple} or \texttt{Mineshaft} from the sender's block position and
+prints its $x$ and $z$; the search itself, including vanilla's inaccurate mineshaft search, is described in
+Chapter~\ref{ch:worldgen}.
+
+\subsection{Chat and titles}
+
+\paragraph{\texttt{/say}} (\java{CommandBroadcast}) prints \texttt{[}\emph{sender}\texttt{] }\emph{message} with
+selectors expanded; \texttt{/me} (\java{CommandEmote}) prints \texttt{* }\emph{sender message}, expanding selectors only
+when the sender is not the player. \texttt{/tell} (\java{CommandMessage}) refuses the player as its own target
+(\ckey{commands.message.sameTarget}), shows the grey italic ``whispers to you'' line to the target and the ``You
+whisper to'' line to the sender. The lines of \texttt{/say} and \texttt{/me} and the target's line of \texttt{/tell}
+reach the chat directly, not through command feedback, so they appear even when the sender is muted.
+
+\paragraph{\texttt{/tellraw}} (\java{CommandMessageRaw}) validates the JSON with the strictness of Gson's
+non-lenient reader and \java{ITextComponent.Serializer}: an object needs one of \texttt{text}, \texttt{translate},
+\texttt{score}, \texttt{selector} or \texttt{keybind}, and an array must not be empty. The component is rendered to
+formatted chat text by the same code that renders server chat (\texttt{net\_text\_format\_json}).
+
+\paragraph{\texttt{/title}} (\java{CommandTitle}) matches the action case-insensitively and, as
+\java{SPacketTitle.Type.byName} does, treats an unknown action as \texttt{title}. \texttt{title} and \texttt{subtitle}
+set the texts shown by the HUD; \texttt{actionbar} shows the unformatted text above the hotbar;
+\texttt{times} takes three integers (fade in, stay, fade out in ticks) and restarts a running title with them;
+\texttt{clear} removes the title; \texttt{reset} also restores the default times 10, 70 and 20.
+
+\begin{deviation}{text components are not resolved against the world}
+\java{TextComponentUtils.processComponent} replaces \texttt{selector} components by entity names and \texttt{score}
+components by scores before sending. Here \texttt{/tellraw} and \texttt{/title} render such components without
+resolving them. JSON syntax errors are reported as \texttt{malformed JSON}, \texttt{Unterminated object},
+\texttt{Unterminated array}, \texttt{Unterminated string} or \texttt{End of input} with the column, but the Gson path
+is always given as \texttt{\$}.
+\end{deviation}
+
+\paragraph{\texttt{/help}} (\java{CommandHelp}) sorts the commands the sender may use by name, shows page $n$ of
+seven usages each with a dark green header, a green footer on the first page, and treats a command name as a request
+for that command's usage (printed as a red usage error, as vanilla does). A number out of range is a number error;
+anything else is ``Unknown command''.
+
+\begin{deviation}{\texttt{/help} pages}
+There are 48 commands instead of 50, so an operator sees seven pages instead of eight, and the usage lines cannot be
+clicked to insert the command into the chat field.
+\end{deviation}
+
+\subsection{Sound and particles}
+
+\paragraph{\texttt{/playsound}} (\java{CommandPlaySound}) takes a sound event, a category (\texttt{master music record
+weather block hostile neutral player ambient voice}), a player, and optionally a centred position, a volume
+($\ge0$), a pitch ($0\ldots2$) and a minimum volume ($0\ldots1$). The sound is audible within $16\cdot\max(1,
+\text{volume})$ blocks; beyond that it fails with \ckey{commands.playsound.playerTooFar} unless a minimum volume is
+given, in which case it plays two blocks from the player in the sound's direction at the minimum volume. Omitting the
+player argument is an internal error, as it is in vanilla. \texttt{/stopsound} (\java{CommandStopSound}) stops all
+sounds, a category, or one sound in a category.
+
+\paragraph{\texttt{/particle}} (\java{CommandParticle}) takes the 1.12 names (\texttt{explode}, \texttt{reddust},
+\texttt{iconcrack}, \ldots), a centred position, offsets and speed, a count, \texttt{normal} or \texttt{force}, a
+player, and the parameters: two for \texttt{iconcrack} (item id and damage), one for \texttt{blockcrack},
+\texttt{blockdust} and \texttt{fallingdust}. The particles are spawned when the viewing player is within 32 blocks,
+or 512 with \texttt{force}, as \java{WorldServer.spawnParticle} decides; with count 0 one particle moves with velocity
+speed~$\times$~offset, otherwise each particle is displaced by a Gaussian times the offsets and given a Gaussian times
+the speed, as \java{NetHandlerPlayClient.handleParticles} does.
+
+\begin{deviation}{\texttt{/particle force}}
+On the Java client a forced particle also bypasses the renderer's 32-block limit and the ``Particles'' option. Here
+\texttt{force} only widens the server-side range; the particle renderer still discards particles more than 32 blocks
+from the camera and still thins them out on the ``Decreased'' and ``Minimal'' settings.
+\end{deviation}
+
+\subsection{Functions and \texttt{/execute}}
+
+\paragraph{\texttt{/execute}} (\java{CommandExecuteAt}) resolves the entity, parses the position relative to it, and
+with \texttt{detect} and more than ten arguments tests a block relative to that position. The rest of the line is run
+by a wrapper sender (above). Whatever goes wrong inside --- including the case where every invocation fails ---
+vanilla catches it and reports \ckey{commands.execute.failed} with the inner command and the entity's name; the
+port keeps that. \texttt{/execute} may nest 63 levels deep; the 64th level fails instead of overflowing the stack.
+
+\paragraph{Functions.} A function \texttt{ns:path} is the file
+\texttt{<world>/data/functions/ns/path.mcfunction}. Each line is trimmed; empty lines and lines starting with
+\texttt{\#} are skipped; every other line must begin with a known command name (without a slash), or the whole
+function is rejected with the log warning ``Couldn't read custom function \ldots: Unknown or invalid command \ldots''.
+For example:
+
+\begin{lstlisting}
+# data/functions/demo/fill_floor.mcfunction
+fill ~-3 ~-1 ~-3 ~3 ~-1 ~3 minecraft:glass
+say floor done
+\end{lstlisting}
+
+\java{FunctionManager.execute} is ported with its queue. The function's lines are pushed onto the front of a deque in
+reverse order and executed one at a time; a \texttt{/function} met while executing does not recurse but pushes its
+function onto the front, where it later expands into at most as many lines as the chain limit leaves room for. At most
+\texttt{maxCommandChainLength} entries are processed per call, and the queue is cleared afterwards. \texttt{/function}
+(\java{CommandFunction}) runs a function as the permission-2, muted wrapper and reports how many entries were
+processed; \texttt{if} and \texttt{unless} run it only when a selector does or does not match anything, answering
+\ckey{commands.function.skipped} otherwise. The \texttt{gameLoopFunction} rule names a function run every tick
+by \texttt{commands\_tick}. \texttt{/reload} (\java{CommandReload}) forgets every cached function, deferring that
+until the running function finishes.
+
+\begin{deviation}{functions load on first use}
+Vanilla reads every function when the world loads and on \texttt{/reload}, so a broken function is reported once and
+function names can be tab-completed. Here a function file is read the first time it is called and cached --- including
+the fact that it is missing --- until \texttt{/reload}. Function names are not offered by tab completion. A function
+run as \texttt{gameLoopFunction} has no sender name, so \texttt{/say} inside it prints \texttt{[@]} where vanilla
+prints the function's id. A \texttt{/function} queued inside another function reports 0 entries where vanilla reports
+$-1$; the report is muted, so this is visible only in the log.
+\end{deviation}
+
+\begin{deviation}{\texttt{/reload} reloads only functions}
+Vanilla's \texttt{/reload} also reloads advancements and loot tables from the world's data folder. Neither is read
+from the world folder here (Chapter~\ref{ch:items}), so there is nothing else to reload.
+\end{deviation}
+
+\subsection{Statistics, triggers and debugging}
+
+\paragraph{\texttt{/stats}} (\java{CommandStats}) parses its whole grammar and stores the result in the
+\texttt{CommandStats} compound as \java{CommandResultStats.writeStatsToNBT} writes it --- for each statistic a
+\emph{Stat}\texttt{Name} and \emph{Stat}\texttt{Objective} string --- on entities, signs and command blocks.
+\texttt{clear} removes the pair and drops the compound when it becomes empty. The player's own compound is kept in
+memory only and is not saved.
+
+\paragraph{\texttt{/trigger}} (\java{CommandTrigger}) checks that the sender is a player and that the objective exists,
+and answers \ckey{commands.trigger.invalidObjective} in single player because there are no objectives.
+
+\paragraph{\texttt{/debug}} (\java{CommandDebug}) records the real time and tick count on \texttt{start}, and on
+\texttt{stop} reports the elapsed seconds and ticks and writes \texttt{debug/profile-results-}\emph{date}\texttt{.txt}
+in the game directory with vanilla's header, the time and tick spans and the ticks per second.
+
+\begin{deviation}{scoreboard-dependent commands}
+There is no scoreboard in single player. \texttt{/scoreboard} is missing, \texttt{/stats} never updates a score,
+\texttt{/trigger} always fails, and the \texttt{team} and \texttt{score\_} selector arguments see nothing. Adding
+these needs a scoreboard store with its \texttt{data/scoreboard.dat} file.
+\end{deviation}
+
+\begin{deviation}{\texttt{/debug} has no profiler}
+The client has no profiler, so the section between \texttt{BEGIN PROFILE DUMP} and \texttt{END PROFILE DUMP} is empty,
+and the header's comment is always ``Shiny numbers!'' rather than one of vanilla's random remarks.
+\end{deviation}
+
+\section{Tab completion}
+
+\texttt{commands\_tab\_complete} ports \java{MinecraftServer.getTabCompletions} and every command's
+\java{getTabCompletions}. Text without a leading slash completes player names, as the chat screen asks it to. A single
+word after the slash completes the command names and aliases the sender may use, returned with the slash. Further
+words go to the command's completer, which offers what vanilla offers at each position: sub-commands and modes,
+player names, item, block and entity registry names (matching the path alone when nothing matches with the
+namespace), enchantment and effect names, particle names, sound categories, game rules (and \texttt{true} /
+\texttt{false} for boolean ones), advancements and their criteria, recipes, slot names and statistic names.
+Coordinate positions offer the corresponding coordinate of the block the player is looking at, or
+\texttt{\textasciitilde} when no block is targeted. Candidates are matched case-insensitively as prefixes
+(\java{CommandBase.doesStringStartWith}).
+
+\begin{deviation}{tab completion order and coverage}
+Command names are offered in alphabetical order; vanilla returns them in the iteration order of its command
+\java{HashMap}, so pressing Tab repeatedly cycles through them in a different order. Sound event names for
+\texttt{/playsound} and \texttt{/stopsound} and function names for \texttt{/function} are not completed.
+\end{deviation}
+
+\section{Commands from blocks}
+\label{sec:cmd-blocks}
+
+The block module implements command blocks (\java{CommandBlockBaseLogic.trigger}, the three modes, conditional
+chains, \texttt{maxCommandChainLength}, the \texttt{Searge} easter egg) and sign click events
+(\java{TileEntitySign.executeCommand}), and calls into the command system through two hooks declared in
+\src{src/blocks\_redstone.c} and \src{src/tileentity.c}. \texttt{commands\_init} registers both.
+
+\paragraph{Command blocks.} The hook runs the block's \texttt{Command} (a leading slash is dropped) with a sender that
+has no entity, stands at the centre of the block, and has permission level 2. It is not the player, so the
+five-command whitelist does not apply, and \texttt{@p} and the other selectors are measured from the block. The
+number of successful invocations becomes the block's \texttt{SuccessCount}, which comparators read. As in
+\java{CommandBlockBaseLogic.sendMessage}, every message the command sends to its sender --- success or error ---
+is captured instead of printed; the last one is stored, when \texttt{TrackOutput} is set, as the block's
+\texttt{LastOutput}, a JSON text component \texttt{\{"text":"[HH:mm:ss] }\emph{message}\texttt{"\}} stamped with the
+local time. While \texttt{commandBlockOutput} is true, each non-error message is also shown to the player as the
+grey italic \texttt{chat.type.admin} line \texttt{[@: }\emph{message}\texttt{]}, which is what an operator standing
+nearby sees in vanilla.
+
+\paragraph{Command block minecarts.} A minecart with a command block runs its command through the same function
+(\texttt{commands\_run\_logic}) when it rolls over a powered activator rail, at most once every four ticks, as
+\java{EntityMinecartCommandBlock.onActivatorRailPass} does. The sender is named \texttt{@}, stands at the cart's
+position, has the cart as its entity (so \texttt{@s} is the cart), and has permission level 2. \texttt{SuccessCount},
+\texttt{LastOutput} and \texttt{LastExecution} are kept in the cart's own command-logic NBT, and a second run in the same
+game tick is skipped. The editor screen for the cart (Chapter~\ref{ch:gui}) edits that NBT in place.
+
+For command blocks and command block minecarts alike the sender's name is \texttt{@}: \texttt{/say} prints \texttt{[@]}, and \texttt{/me} prints
+\texttt{* @}.
+
+\paragraph{Signs.} A \texttt{run\_command} click event runs with the clicking player as the sender's entity, the
+sign's centre as its position, permission level 2, and no output at all --- the sender of
+\java{TileEntitySign.executeCommand} discards every message. Because the entity is the player, \texttt{@s} and
+\texttt{@p} select the player who clicked.
+
+\begin{deviation}{command block output echo}
+Vanilla broadcasts only the messages that go through \java{notifyCommandListener}; replies a command sends straight to
+its sender (the seed, \texttt{/locate}'s result, \texttt{/help}'s pages) reach \texttt{LastOutput} but not the
+operators. Here every non-error message is echoed, so those replies appear in the chat as well. The echo always names
+the sender \texttt{@}; a command block renamed with a name tag or a \texttt{CustomName} is named in vanilla's echo and
+log line.
+\end{deviation}
+
+\begin{deviation}{\texttt{/help} in a command block}
+Vanilla answers \texttt{/help} from a command block with one of eleven ``Searge says'' lines. Here the block receives
+the ordinary help page.
+\end{deviation}
+
+\section{Parity tables}
+
+The tables below are generated from the parity audit in \src{docs/parity/commands.md}; they list each vanilla class of
+the command system with the place it is implemented and how closely it follows the Java client.
+
+\IfFileExists{ch/gen-commands.tex}{\input{ch/gen-commands}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}
+\endgroup

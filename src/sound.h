@@ -1,0 +1,27 @@
+/* sound.h - SoundHandler/SoundManager: sounds.json events, OGG Vorbis decoding, positional mixing, music. */
+#ifndef SC_SOUND_H
+#define SC_SOUND_H
+
+struct Entity;
+
+int  sound_init(const char *root);
+void sound_shutdown(void);
+/* event name as in sounds.json ("block.stone.break"); category SC_*; position in world space
+ * (ignored for SC_MASTER UI sounds). */
+void sound_play_at(const char *event, int category, float x, float y, float z, float volume, float pitch);
+/* per frame: listener position/orientation (SoundHandler.setListener) and channel gains */
+void sound_update(struct Entity *listener, float partial);
+/* per client tick while the game is not paused (Minecraft.runTick): MusicTicker.update and SoundHandler.update
+ * (SoundManager.updateAllSounds: playTime, delayed sounds) */
+void sound_tick(struct Entity *listener);
+void sound_stop_all(void);
+/* ISoundEventListener (SoundManager.addListener / removeListener): called on the game thread for every played sound
+ * event that exists in sounds.json, with its "subtitle" translation key (NULL when it has none), position (0,0,0 for
+ * non-positional sounds, like vanilla's ISound for UI / music), volume and whether it is positional (attenuated).
+ * Used by GuiSubtitleOverlay (gui_subtitle.c). */
+typedef void (*SoundPlayListener)(void *ctx, const char *event, const char *subtitle_key, float x, float y, float z,
+                                  float volume, int positional);
+void sound_add_listener(SoundPlayListener fn, void *ctx);
+void sound_remove_listener(SoundPlayListener fn, void *ctx);
+
+#endif

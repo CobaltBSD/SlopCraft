@@ -1,0 +1,53 @@
+\chapter{Introduction}
+\label{ch:intro}
+
+\section{What this program is}
+
+SlopCraft plays Minecraft 1.12.2 worlds. It opens the vanilla game directory, reads the client jar for textures,
+block models, blockstate definitions, loot tables, recipes and language files, reads the asset index for sounds, and
+loads and saves ordinary 1.12.2 saves: Anvil region files, \src{level.dat}, player data, map items, advancement and
+statistics files. A world created by the Java client can be opened here and then opened again in the Java client.
+
+Everything between those files and the screen is implemented in this repository: decompression, PNG and JSON and NBT
+parsing, Ogg~Vorbis decoding, the block and item registries, world generation, entity simulation and AI, lighting,
+rendering, the GUI, the command system, and the 1.12.2 network protocol including its AES and SHA-1 handshake.
+
+\section{What it is not}
+
+\begin{itemize}[nosep]
+  \item It is not a mod loader, a launcher, or a server. It is a client.
+  \item It does not authenticate with Mojang. Multiplayer works against servers in offline mode; a server in online
+        mode will reject the login.
+  \item It does not download anything at runtime, including player skins. Every player is drawn with the default
+        skin.
+  \item Realms is not implemented.
+\end{itemize}
+
+\section{Target platforms}
+
+The primary Unix target is \textbf{OpenBSD}: Xlib and GLX for the window and context, sndio for audio, everything
+from base with no packages required. The same Xlib front end builds on other Unix systems, where ALSA replaces
+sndio. There is also a Win32 front end (WGL and \texttt{waveOut}) used for development.
+
+The renderer targets \textbf{OpenGL 1.1} and nothing above it. That is a deliberate constraint: it keeps the client
+running on plain software rasterisers, including the Windows ``GDI Generic'' implementation used on the development
+machine. Several visual differences from the Java client follow from it, and each one is marked as a deviation where
+it appears.
+
+\section{How behaviour was ported}
+
+For each system, the corresponding classes in \src{tools/src-mcp} were read and reimplemented, method by method,
+keeping vanilla's arithmetic --- including its use of \texttt{java.util.Random}, whose exact sequence is reproduced
+by \src{src/mathx.c} so that world generation, loot, and mob behaviour can match draw for draw. Where the C code
+departs from the Java, the departure is recorded in \src{docs/parity} and appears in this manual as a deviation.
+
+Three kinds of departure recur, and it is worth naming them once:
+
+\begin{enumerate}[nosep]
+  \item \textbf{Renderer limits.} OpenGL 1.1 has no shaders, no framebuffer objects, no multitexturing and no vertex
+        buffer objects. Effects that vanilla implements with them are either done differently on the CPU or omitted.
+  \item \textbf{Client-only scope.} Vanilla's single-player runs a full integrated server. Here the same logic runs
+        in-process without the server/client split, so anything that exists only to serialise state between the two
+        halves has no counterpart.
+  \item \textbf{Online services.} Skins, Realms, authentication and resource-pack downloads are not implemented.
+\end{enumerate}

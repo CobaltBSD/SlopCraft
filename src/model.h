@@ -1,0 +1,89 @@
+/* model.h - block/item model loading and baking (ModelBakery, ModelBlock, FaceBakery, blockstate json incl. multipart)
+ * plus the block texture atlas (TextureMap). */
+#ifndef SC_MODEL_H
+#define SC_MODEL_H
+
+#include <stdint.h>
+#include "block.h"
+#include "mathx.h"
+
+/* A baked quad in block-local coordinates (0..1 cube space, may exceed for some models). */
+typedef struct BakedQuad {
+    float pos[4][3];
+    float uv[4][2];          /* atlas UVs */
+    Facing face;             /* EnumFacing of the quad after rotation (for culling/shading) */
+    int8_t tint_index;       /* -1 = none */
+    uint8_t shade;           /* apply directional diffuse shading */
+    int8_t cull_face;        /* -1 = none, else Facing: skip when that neighbour side is hidden */
+    uint16_t sprite;         /* sprite index in the atlas */
+} BakedQuad;
+
+typedef struct BakedModel {
+    BakedQuad *quads;        /* general (cullface == -1) and face quads all together */
+    int quad_count;
+    uint8_t ambient_occlusion;
+    uint8_t gui_3d;
+    uint16_t particle_sprite;
+    /* item display transforms (ItemCameraTransforms): gui, ground, fixed, thirdperson_right, firstperson_right, head */
+    float display[6][9];     /* rotation xyz, translation xyz, scale xyz */
+    uint8_t has_display[6];
+    int builtin;             /* builtin/entity or builtin/generated */
+} BakedModel;
+
+/* A variant list with weights (random selection per block position like WeightedBakedModel),
+ * or a multipart combination resolved per state. */
+typedef struct ModelVariantSet {
+    BakedModel **models;
+    int *weights;
+    int count;
+    int total_weight;
+} ModelVariantSet;
+
+typedef struct Sprite {
+    char name[96];           /* e.g. "blocks/stone" */
+    int x, y, w, h;          /* pixels in atlas (w,h = one frame) */
+    float u0, v0, u1, v1;
+    int frame_count;
+    uint8_t *frames;         /* RGBA for all frames (w*h*4*frame_count) if animated, else NULL */
+    int *frame_order; int *frame_time; int anim_len; int interpolate;
+    int anim_index, anim_tick;
+} Sprite;
+
+typedef struct TextureAtlas {
+    int width, height, mip_levels;
+    uint8_t *pixels;         /* RGBA level 0 */
+    Sprite *sprites;
+    int sprite_count;
+    unsigned int gl_texture;
+} TextureAtlas;
+
+extern TextureAtlas g_block_atlas;
+
+/* Loads blockstates for all registered blocks, all referenced models, builds the atlas.
+ * Call after blocks_init() and assets_init(). Does not require a GL context; upload separately. */
+int  models_init(void);
+void models_upload_atlas(int mipmap_levels);      /* requires GL context */
+void models_tick_animations(void);
+/* Item model with its "overrides" applied (ItemOverrideList); prop returns the named item property (IItemPropertyGetter)
+ * for the stack being drawn, e.g. "pull", "angle", "time". item_props.c provides the getters. */
+typedef float (*ItemPropertyFn)(const char *name, void *ctx);
+/* ctx, when not NULL, must begin with a `const ItemStack *` (the stack being drawn); its NBT tints (dyed leather,
+ * potion colour, ...) are stashed for blockrender_item_model via render_item_tint_context. */
+const BakedModel *models_get_item_overridden(int item_id, int damage, ItemPropertyFn prop, void *ctx);                /* TextureMap.updateAnimations (call each client tick) */
+void models_shutdown(void);
+
+/* Model for a block state (after actual_state), selecting the weighted variant using the block position
+ * the same way vanilla does (MathHelper.getPositionRandom). Returns NULL for invisible/builtin states.
+ * `out` receives up to max quad-list pointers for multipart (each part a BakedModel). Returns part count. */
+int  models_get_for_state(BState actual, int x, int y, int z, const BakedModel **out, int max);
+/* Item model by item registry name and damage ("minecraft:stone" meta 1 => "granite" etc) */
+const BakedModel *models_get_item(int item_id, int damage);
+/* item model name for (item id, damage): installed by item_models.c (RenderItem.registerItems table) */
+void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage));
+const Sprite *models_sprite(int index);
+int  models_find_sprite(const char *name);        /* "blocks/water_still" -> index or -1 */
+const Sprite *models_missing_sprite(void);
+/* Particle sprite for a state (for breaking particles / digging) */
+const Sprite *models_particle_sprite(BState actual);
+
+#endif

@@ -1,0 +1,1188 @@
+\chapter{World generation}
+\label{ch:worldgen}
+\setlength{\emergencystretch}{2.5em}% long identifiers; reset at the end of the chapter
+
+The world generator is a port of \java{net.\allowbreak{}minecraft.\allowbreak{}world.\allowbreak{}gen} and \java{net.\allowbreak{}minecraft.\allowbreak{}world.\allowbreak{}biome} from the
+1.12.2 client jar. Its goal is stronger than ``similar looking terrain'': for a given seed and world type it must
+place the same block in the same position as the Java game, including the parts of vanilla that depend on the order
+in which chunks happen to be loaded. Almost every feature in the game draws from a shared \java{java.\allowbreak{}util.\allowbreak{}Random},
+so a single extra or missing draw moves every later feature in a chunk; the port is therefore organised around
+reproducing the sequence of random draws exactly, and the rest of this chapter is written from that point of view.
+
+The code lives in eleven files, all sharing the internal header \src{src/\allowbreak{}gen\_\allowbreak{}biome.\allowbreak{}h}:
+
+\begin{longtable}{@{}p{0.25\linewidth}p{0.69\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Contents} \\
+\midrule
+\endhead
+\src{gen.c}            & Generator creation per world type and dimension, the biome provider, population
+                         (\java{Chunk.\allowbreak{}populate}), the spawn search, the debug world, and the world-access helpers
+                         (\texttt{gw\_*}) that features use to read and write blocks. \\
+\src{gen\_\allowbreak{}noise.\allowbreak{}c}     & The four noise generators. \\
+\src{gen\_\allowbreak{}layer.\allowbreak{}c}     & The \java{GenLayer} biome stack, \java{IntCache} and \java{BiomeCache}. \\
+\src{gen\_\allowbreak{}biome.\allowbreak{}c}     & The biome registry, temperatures and colours, surface building
+                         (\java{Biome.\allowbreak{}gen\allowbreak{}Terrain\allowbreak{}Blocks} and its overrides), and the legacy-id block and material
+                         tables the generator uses instead of the block registry. \\
+\src{gen\_\allowbreak{}overworld.\allowbreak{}c} & \java{Chunk\allowbreak{}Generator\allowbreak{}Overworld} and \java{Chunk\allowbreak{}Generator\allowbreak{}Settings}. \\
+\src{gen\_\allowbreak{}carvers.\allowbreak{}c}   & \java{MapGenBase}, \java{MapGenCaves}, \java{Map\allowbreak{}Gen\allowbreak{}Ravine}, \java{Map\allowbreak{}Gen\allowbreak{}Caves\allowbreak{}Hell}. \\
+\src{gen\_\allowbreak{}features.\allowbreak{}c}  & Every \java{WorldGen*} feature, \java{Biome\allowbreak{}Decorator}, every biome's \java{decorate},
+                         tree, flower and grass selection, the bonus chest, and the emulation of immediate block
+                         ticks during population. \\
+\src{gen\_\allowbreak{}structures.\allowbreak{}c} & The eight structure families, their pieces, and the \java{Structure\allowbreak{}Component},
+                         \java{Structure\allowbreak{}Bounding\allowbreak{}Box} and \java{Template} framework they share (about 7600 lines). \\
+\src{gen\_flat.c}      & \java{Chunk\allowbreak{}Generator\allowbreak{}Flat}, \java{Flat\allowbreak{}Generator\allowbreak{}Info}, \java{Flat\allowbreak{}Layer\allowbreak{}Info}. \\
+\src{gen\_hell.c}      & \java{Chunk\allowbreak{}Generator\allowbreak{}Hell} and the Nether features. \\
+\src{gen\_end.c}       & \java{Chunk\allowbreak{}Generator\allowbreak{}End}, the outer islands, chorus plants, gateways and the obsidian
+                         spikes. \\
+\bottomrule
+\end{longtable}
+
+Two further files are related but belong to other systems: \src{treegen.c} grows trees and huge mushrooms from
+saplings (the block code calls it; world generation has its own tree code in \src{gen\_\allowbreak{}features.\allowbreak{}c}), and
+\src{end\_\allowbreak{}gateway.\allowbreak{}c} implements \java{Tile\allowbreak{}Entity\allowbreak{}End\allowbreak{}Gateway}'s teleport, including the exit portal it builds on first
+use. The generator deliberately does not depend on the block registry: it works in legacy
+\texttt{(id${<}{<}$4)\,|\,meta} values, as the Java \java{ChunkPrimer} effectively does, and keeps its own tables of
+materials, light opacity, full-cube and solid-face properties. The only exceptions are structure templates, whose
+palettes name block states, and the debug world, which enumerates every state.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The generator interface}
+
+\src{gen.h} is the whole public interface. It corresponds to \java{IChunk\allowbreak{}Generator} plus the few
+\java{WorldServer} and \java{Biome\allowbreak{}Provider} entry points that the rest of the client needs:
+
+\begin{longtable}{@{}p{0.36\linewidth}p{0.58\linewidth}@{}}
+\toprule
+\textbf{Function} & \textbf{Vanilla counterpart} \\
+\midrule
+\endhead
+\texttt{gen\_create}, \texttt{gen\_\allowbreak{}destroy} & the generator's constructor (\java{World\allowbreak{}Provider.\allowbreak{}create\allowbreak{}Chunk\allowbreak{}Generator}) \\
+\texttt{gen\_\allowbreak{}generate\_\allowbreak{}chunk} & \java{IChunk\allowbreak{}Generator.\allowbreak{}generate\allowbreak{}Chunk} \\
+\texttt{gen\_\allowbreak{}populate\_\allowbreak{}around} & \java{Chunk.\allowbreak{}populate(IChunk\allowbreak{}Provider, IChunk\allowbreak{}Generator)} \\
+\texttt{gen\_\allowbreak{}recreate\_\allowbreak{}structures} & \java{IChunk\allowbreak{}Generator.\allowbreak{}recreate\allowbreak{}Structures} \\
+\texttt{gen\_\allowbreak{}biome\_\allowbreak{}at} & \java{Biome\allowbreak{}Provider.\allowbreak{}get\allowbreak{}Biome} \\
+\texttt{structs\_\allowbreak{}find\_\allowbreak{}nearest} & \java{IChunk\allowbreak{}Generator.\allowbreak{}get\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos} \\
+\texttt{gen\_\allowbreak{}find\_\allowbreak{}spawn} & \java{World\allowbreak{}Server.\allowbreak{}create\allowbreak{}Spawn\allowbreak{}Position} \\
+\texttt{gen\_\allowbreak{}create\_\allowbreak{}bonus\_\allowbreak{}chest} & \java{World\allowbreak{}Server.\allowbreak{}create\allowbreak{}Bonus\allowbreak{}Chest} \\
+\bottomrule
+\end{longtable}
+
+\texttt{gen\_create} takes \texttt{level.dat}'s \texttt{generator\allowbreak{}Name}, \texttt{generator\allowbreak{}Options}, the seed, the
+dimension and the \texttt{MapFeatures} flag. The dimension decides first: $-1$ makes the Nether generator with the
+single biome Hell, $1$ the End generator with the single biome The End. In the overworld the generator name selects
+the kind:
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.34\linewidth}p{0.28\linewidth}@{}}
+\toprule
+\textbf{\texttt{generator\allowbreak{}Name}} & \textbf{Generator} & \textbf{Biome provider} \\
+\midrule
+\endhead
+\texttt{default}            & overworld & layer stack \\
+\texttt{largeBiomes}        & overworld & layer stack with biome size 6 \\
+\texttt{amplified}          & overworld (amplified heights) & layer stack \\
+\texttt{customized}         & overworld with \texttt{generator\allowbreak{}Options} as JSON & layer stack with its sizes \\
+\texttt{default\_\allowbreak{}1\_\allowbreak{}1}      & overworld & layer stack with the 1.1 biome set \\
+\texttt{flat}               & superflat & single biome from the preset \\
+\texttt{debug\_\allowbreak{}all\_\allowbreak{}block\_\allowbreak{}states} & debug & single biome Plains \\
+\bottomrule
+\end{longtable}
+
+\noindent Any other name is treated as \texttt{default}, as a \texttt{null} result of \java{World\allowbreak{}Type.\allowbreak{}by\allowbreak{}Name}
+is in vanilla. The generator object holds everything a vanilla generator holds: the seed, the parsed
+\java{Chunk\allowbreak{}Generator\allowbreak{}Settings}, the layer stack, the generator's own \java{Random}, the noise generators, the
+per-dimension state (flat layers, Nether and End noise, the End spike table) and the structure generators.
+
+\begin{deviation}{\texttt{generator\allowbreak{}Version} is ignored}
+Vanilla reads \texttt{generator\allowbreak{}Version} from \texttt{level.dat} and turns \texttt{default} with version 0 --- or with
+no version tag at all --- into \texttt{default\_\allowbreak{}1\_\allowbreak{}1} (\java{World\allowbreak{}Type.\allowbreak{}get\allowbreak{}World\allowbreak{}Type\allowbreak{}For\allowbreak{}Generator\allowbreak{}Version}). The client
+ignores the tag when loading and always writes version 1. A save that vanilla would continue with the 1.1 biome set
+(worlds from before Beta~1.8, or a hand-written \texttt{level.dat} without the tag) is continued here with the
+current set, so new chunks would not match the old ones. Relatedly, \java{WorldType.byName} ignores case, while the
+names here must match exactly; \texttt{level.dat} files written by either client use the exact names above.
+\end{deviation}
+
+\subsection{When chunks are generated and populated}
+
+Generation happens in \texttt{world\_\allowbreak{}get\_\allowbreak{}chunk} in \src{world.c}, which is also the only way the rest of the client
+obtains a chunk. The sequence follows \java{Chunk\allowbreak{}Provider\allowbreak{}Server.\allowbreak{}provide\allowbreak{}Chunk}:
+
+\begin{enumerate}[nosep]
+  \item If the chunk is loaded, it is returned.
+  \item Otherwise it is read from its region file. If that succeeds, \texttt{gen\_\allowbreak{}recreate\_\allowbreak{}structures} runs for it
+        (\java{Chunk\allowbreak{}Provider\allowbreak{}Server.\allowbreak{}load\allowbreak{}Chunk\allowbreak{}From\allowbreak{}File} calls \java{recreate\allowbreak{}Structures}), so that the structure starts
+        within eight chunks exist again before anything around the chunk is populated.
+  \item Otherwise \texttt{gen\_\allowbreak{}generate\_\allowbreak{}chunk} builds it; the height map and sky light are computed by the world, and
+        the chunk is marked modified.
+  \item Either way, \texttt{gen\_\allowbreak{}populate\_\allowbreak{}around} runs.
+\end{enumerate}
+
+Population follows \java{Chunk.\allowbreak{}populate(IChunk\allowbreak{}Provider, IChunk\allowbreak{}Generator)} exactly. A chunk $(x,z)$ is populated when
+it and its neighbours at $(x{+}1,z)$, $(x,z{+}1)$ and $(x{+}1,z{+}1)$ are all loaded, because decoration writes into
+the $16\times16$ area offset by $(+8,+8)$, which spans those four chunks. Loading a chunk therefore checks the four
+$2\times2$ squares it belongs to, in vanilla's order: itself; its west neighbour; its north neighbour; its
+north-west neighbour. \java{Chunk.\allowbreak{}populate(IChunk\allowbreak{}Generator)} then either calls \java{generate\allowbreak{}Structures} (for a
+chunk that is already populated; only the overworld uses this, for ocean monuments in chunks inhabited for less than
+3600 ticks) or marks the chunk populated and lit, runs \java{Chunk.\allowbreak{}check\allowbreak{}Light}, and calls the dimension's
+\java{populate}.
+
+Features read and write blocks through \texttt{gw\_get} and \texttt{gw\_set}, which go through
+\texttt{world\_\allowbreak{}get\_\allowbreak{}chunk}. A feature that reaches outside the loaded area therefore loads or generates the chunk it
+touches, and that chunk may in turn complete a $2\times2$ square and be populated in the middle of the first
+population --- vanilla's ``cascading'' generation. This is reproduced deliberately, together with its side effects:
+the overworld generator uses one \java{Random} for both \java{generate\allowbreak{}Chunk} and \java{populate}, so a chunk
+generated in the middle of a population reseeds it and changes every later draw of the outer population, exactly as
+in vanilla. Several other pieces of mutable state are shared the same way (section~\ref{sec:wg-shared}). Worlds that
+vanilla generates with cascades are reproduced only if chunks are requested in the same order, which is why the
+tests generate in a fixed order.
+
+\begin{deviation}{generation shares the frame}
+Vanilla generates on the integrated server's thread. Here generation runs on the one simulation thread inside the
+chunk loader's time budget (Chapter~\ref{ch:architecture}), so new terrain appears a little later when moving fast.
+The order in which chunks are requested --- and hence the cascade behaviour --- follows the player's position the same
+way it does on the server.
+\end{deviation}
+
+\section{Random numbers}
+
+\texttt{java.\allowbreak{}util.\allowbreak{}Random} is ported bit for bit in \src{mathx.c} (\texttt{JRandom}): the 48-bit linear congruential
+generator with multiplier \texttt{0x5DEECE66D} and increment 11, the scrambled seed, \java{next(bits)},
+\java{nextInt()}, \java{next\allowbreak{}Int(bound)} with the power-of-two shortcut and the rejection loop, \java{nextLong} as two
+32-bit halves, \java{nextFloat} (24 bits), \java{nextDouble} (26 + 27 bits), \java{nextBoolean} and
+\java{next\allowbreak{}Gaussian}. \src{gen\_\allowbreak{}biome.\allowbreak{}h} adds \texttt{gr\_int} and friends, which are the same algorithms, and a set of
+helpers for Java's integer semantics that C lacks: wrapping 32- and 64-bit multiplication and addition
+(\texttt{ji\_mul}, \texttt{jl\_mul}, \ldots), Java's saturating \texttt{(int)} and \texttt{(long)} casts of doubles
+(NaN becomes 0), and \java{Math\allowbreak{}Helper.\allowbreak{}floor}, \java{ceil}, \java{lfloor} and \java{clampedLerp}. \java{Math\allowbreak{}Helper.\allowbreak{}sin}
+and \java{cos} use the same 65536-entry float table. Every \texttt{gen\_*.c} file disables floating-point contraction
+so that no fused multiply-add changes a result, and every Java expression that evaluates two random calls as operands
+(for example \texttt{rand.\allowbreak{}next\allowbreak{}Int(4) - rand.\allowbreak{}next\allowbreak{}Int(4)}) is written with explicit temporaries, because C leaves the
+order of evaluation unspecified where Java guarantees left to right.
+
+Every \java{Random} the generator creates is seeded exactly as in vanilla. Table~\ref{tab:wg-seeds} lists them.
+
+\begin{longtable}{@{}p{0.40\linewidth}p{0.54\linewidth}@{}}
+\caption{Seeds of every \java{Random} used by world generation. $s$ is the world seed; products and sums wrap as
+Java \texttt{long}; $\oplus$ is exclusive or.}\label{tab:wg-seeds}\\
+\toprule
+\textbf{Use} & \textbf{Seed} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Use} & \textbf{Seed} \\
+\midrule
+\endhead
+Noise generators of every dimension & $s$, drawn in constructor order \\
+\java{generate\allowbreak{}Chunk} (overworld, Nether, End) & $x\cdot341873128712 + z\cdot132897987541$ \\
+Overworld and superflat \java{populate} & $a = \lfloor\texttt{nextLong}/2\rfloor\cdot2+1$ and $b$ likewise from
+  \texttt{Random}($s$); then $(x a + z b)\oplus s$ \\
+Nether and End \java{populate} & not reseeded: continues from the last \java{generate\allowbreak{}Chunk} \\
+Carvers and structure scan (\java{MapGenBase}) & $a,b$ = two \texttt{nextLong} of \texttt{Random}($s$); for each
+  chunk $(i,j)$ in range 8: $(i a)\oplus(j b)\oplus s$ \\
+\java{World.\allowbreak{}set\allowbreak{}Random\allowbreak{}Seed}$(x,z,\textit{salt})$ (structure grids) & $x\cdot341873128712 + z\cdot132897987541 + s +
+  \textit{salt}$ \\
+Nether fortress region $(r_x, r_z)$ & $(r_x \oplus (r_z \ll 4)) \oplus s$, then one \texttt{nextInt()} \\
+Ocean monument start & reseeded like \java{MapGenBase} for its own chunk \\
+End city rotation and ground check & $x + z\cdot10387313$ (32-bit \texttt{int}) \\
+Stronghold ring & \texttt{Random}($s$) \\
+End spikes & $\texttt{Random}(s).\texttt{nextLong}() \mathbin{\&} \texttt{0xFFFF}$ \\
+Fossils (\java{Chunk.\allowbreak{}get\allowbreak{}Random\allowbreak{}With\allowbreak{}Seed}) & $(s + x^2\cdot4987142 + x\cdot5947611 + z^2\cdot4392871 +
+  z\cdot389711) \oplus 987234911$, where $x^2\cdot4987142$, $x\cdot5947611$, $z^2$ and $z\cdot389711$ are 32-bit
+  \texttt{int} products \\
+Template integrity (\java{Placement\allowbreak{}Settings.\allowbreak{}get\allowbreak{}Random}) & the same position hash without $s$ \\
+Mesa clay bands & $s$; pillar noise: the \emph{previous} world seed seen by that biome (0 at first) \\
+Biome temperature and grass-colour noise & 1234 and 2345 \\
+Spawn search & $s$ \\
+Bonus chest, End decoration, villager professions, crystal yaw & \java{World.rand} \\
+Layer stack & its own 64-bit LCG (section~\ref{sec:wg-layers}) \\
+\bottomrule
+\end{longtable}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Noise}
+
+\src{gen\_\allowbreak{}noise.\allowbreak{}c} ports the four noise classes double for double.
+
+\java{Noise\allowbreak{}Generator\allowbreak{}Improved} is Perlin's improved noise. Its constructor draws three offsets
+$\texttt{nextDouble}\cdot256$ and shuffles a 256-entry permutation with \texttt{next\allowbreak{}Int(256 - i) + i}, duplicated to
+512 entries. \java{populate\allowbreak{}Noise\allowbreak{}Array} fills a block of samples, adding $v/\textit{amplitude}$ to each; it has vanilla's
+two paths: a two-dimensional one when the y size is 1 (which uses the separate 2D gradient table for the first corner
+and the 3D table for the others, a quirk kept as is) and a three-dimensional one that recomputes the corner gradients
+only when the integer y cell changes. The fade curve is $6t^5-15t^4+10t^3$.
+
+\java{Noise\allowbreak{}Generator\allowbreak{}Octaves} sums $n$ improved generators. Octave $i$ is sampled at the requested coordinates scaled
+by $2^{-i}$ and weighted by $2^{i}$. Before sampling, the x and z origins are split into integer and fractional
+parts, and the integer parts are reduced modulo 16777216 ($2^{24}$) --- the ``16777216 wrap'' that keeps coordinates
+far from the origin precise and produces vanilla's repeating terrain beyond 16 million blocks. The y origin is not
+wrapped. The two-dimensional overload samples y at 10 with a scale of 1, and ignores its exponent argument as vanilla
+does.
+
+\java{Noise\allowbreak{}Generator\allowbreak{}Simplex} is two-dimensional simplex noise with the usual skew constants
+$F_2 = \frac12(\sqrt3-1)$ and $G_2=(3-\sqrt3)/6$, twelve gradients, and a result scaled by 70.
+\java{Noise\allowbreak{}Generator\allowbreak{}Perlin} sums simplex octaves: \java{getValue} adds octave $i$ at scale $2^{-i}$ divided by
+$2^{-i}$; \java{getRegion} fills a grid, using a frequency factor $d_5$ and an amplitude factor $d_6$ (default 0.5)
+with the fixed weight $0.55/\textit{amplitude}$.
+
+The octave counts used by each generator, in the order they consume the seeded \java{Random}, are:
+
+\begin{longtable}{@{}p{0.18\linewidth}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Generator} & \textbf{Noise, in construction order} \\
+\midrule
+\endhead
+Overworld & min limit 16, max limit 16, main 8, surface (simplex) 4, scale 10, depth 16, forest 8 octaves.
+            The scale and forest noise are unused but constructed, because their draws matter. \\
+Nether    & min limit 16, max limit 16, main 8, soul sand / gravel 4, netherrack depth 4, scale 10, depth 16. \\
+End       & two limit noises of 16, main 8, 10, 16, then one simplex generator for the outer islands. \\
+Biomes    & temperature noise: 1 simplex octave from \texttt{Random(1234)}; grass colour noise (also swamp water and
+            plains flowers): 1 octave from \texttt{Random(2345)}. \\
+Mesa      & clay band offset: 1 octave; pillars: 4 octaves; pillar roof: 1 octave. \\
+\bottomrule
+\end{longtable}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Biomes}
+
+\subsection{The biome layer stack}
+\label{sec:wg-layers}
+
+The overworld's biome map comes from \java{Gen\allowbreak{}Layer.\allowbreak{}initialize\allowbreak{}All\allowbreak{}Biome\allowbreak{}Generators}, rebuilt in \src{gen\_\allowbreak{}layer.\allowbreak{}c} as an
+explicit graph of layer nodes. Each layer has a base seed derived from its salt $c$ by three rounds of
+$b \leftarrow b\,(b\cdot6364136223846793005 + 1442695040888963407) + c$ starting from $b=c$. \java{init\allowbreak{}World\allowbreak{}Gen\allowbreak{}Seed}
+mixes the world seed with the base seed the same way, and \java{init\allowbreak{}Chunk\allowbreak{}Seed}$(x,z)$ mixes $x$, $z$, $x$, $z$ into
+it; \java{nextInt}$(n)$ returns $(\textit{chunkSeed} \gg 24) \bmod n$ made non-negative and advances the chunk seed.
+
+The stack, from the coarsest layer (one cell per 4096 blocks) down, with the salt of each layer:
+
+\begin{longtable}{@{}lp{0.29\linewidth}p{0.12\linewidth}p{0.44\linewidth}@{}}
+\toprule
+& \textbf{Layer} & \textbf{Salt} & \textbf{Effect} \\
+\midrule
+\endhead
+1  & \java{Gen\allowbreak{}Layer\allowbreak{}Island}             & 1    & land with chance 1/10; the cell at the origin is always land \\
+2  & \java{Gen\allowbreak{}Layer\allowbreak{}Fuzzy\allowbreak{}Zoom}          & 2000 & zoom $\times2$, each new cell a random one of four \\
+3  & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Island}          & 1    & grows and erodes coastlines \\
+4  & \java{Gen\allowbreak{}Layer\allowbreak{}Zoom}               & 2001 & zoom $\times2$, the mode of four or random \\
+5--7 & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Island}        & 2, 50, 70 & \\
+8  & \java{Gen\allowbreak{}Layer\allowbreak{}Remove\allowbreak{}Too\allowbreak{}Much\allowbreak{}Ocean} & 2    & ocean surrounded by ocean becomes land with chance 1/2 \\
+9  & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Snow}            & 2    & land becomes warm (4/6), cold (1/6) or icy (1/6) \\
+10 & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Island}          & 3    & \\
+11 & \java{Gen\allowbreak{}Layer\allowbreak{}Edge} COOL\_WARM    & 2    & warm next to cold or icy becomes temperate \\
+12 & \java{Gen\allowbreak{}Layer\allowbreak{}Edge} HEAT\_ICE     & 2    & icy next to warm or temperate becomes cold \\
+13 & \java{Gen\allowbreak{}Layer\allowbreak{}Edge} SPECIAL       & 3    & 1/13 of land cells get a ``special'' flag 1--15 in bits 8--11 \\
+14--15 & \java{Gen\allowbreak{}Layer\allowbreak{}Zoom}           & 2002, 2003 & \\
+16 & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Island}          & 4    & \\
+17 & \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Mushroom\allowbreak{}Island}  & 5    & ocean surrounded by ocean becomes Mushroom Island with chance 1/100 \\
+18 & \java{Gen\allowbreak{}Layer\allowbreak{}Deep\allowbreak{}Ocean}          & 4    & ocean with four ocean neighbours becomes Deep Ocean \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{river branch (from layer 18)}} \\
+R1 & \java{Gen\allowbreak{}Layer\allowbreak{}River\allowbreak{}Init}          & 100  & land gets $\texttt{nextInt}(299999)+2$ \\
+R2 & \java{Gen\allowbreak{}Layer\allowbreak{}Zoom} $\times2$, then $\times\textit{riverSize}$ & 1000+$i$ & \\
+R3 & \java{Gen\allowbreak{}Layer\allowbreak{}River}              & 1    & River where a cell differs from a neighbour, land values compared as $2 + (v \mathbin{\&} 1)$ \\
+R4 & \java{Gen\allowbreak{}Layer\allowbreak{}Smooth}             & 1000 & \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{biome branch (from layer 18)}} \\
+B1 & \java{Gen\allowbreak{}Layer\allowbreak{}Biome}              & 200  & climates to biomes (below) \\
+B2 & \java{Gen\allowbreak{}Layer\allowbreak{}Zoom} $\times2$     & 1000, 1001 & \\
+B3 & \java{Gen\allowbreak{}Layer\allowbreak{}Biome\allowbreak{}Edge}          & 1000 & edge biomes \\
+B4 & \java{Gen\allowbreak{}Layer\allowbreak{}Hills}              & 1000 & hills and mutations, driven by R1 zoomed twice \\
+B5 & \java{Gen\allowbreak{}Layer\allowbreak{}Rare\allowbreak{}Biome}          & 1001 & Plains becomes Sunflower Plains with chance 1/57 \\
+B6 & \java{Gen\allowbreak{}Layer\allowbreak{}Zoom} $\times\textit{biomeSize}$ & 1000+$i$ & after the first: \java{Gen\allowbreak{}Layer\allowbreak{}Add\allowbreak{}Island}(3); after
+     the second (or the first if the size is 1): \java{Gen\allowbreak{}Layer\allowbreak{}Shore}(1000) \\
+B7 & \java{Gen\allowbreak{}Layer\allowbreak{}Smooth}             & 1000 & \\
+\midrule
+M  & \java{Gen\allowbreak{}Layer\allowbreak{}River\allowbreak{}Mix}           & 100  & rivers over biomes: the result at 1:4, used for terrain \\
+V  & \java{Gen\allowbreak{}Layer\allowbreak{}Voronoi\allowbreak{}Zoom}        & 10   & jittered $\times4$ zoom to one cell per block \\
+\bottomrule
+\end{longtable}
+
+\java{Gen\allowbreak{}Layer\allowbreak{}Biome} maps the climates: warm $\to$ Desert, Desert, Desert, Savanna, Savanna, Plains (or, in
+\texttt{default\_\allowbreak{}1\_\allowbreak{}1}, Desert, Forest, Extreme Hills, Swampland, Plains, Taiga); temperate $\to$ Forest, Roofed
+Forest, Extreme Hills, Plains, Birch Forest, Swampland; cold $\to$ Forest, Extreme Hills, Taiga, Plains; icy $\to$ Ice
+Plains three times and Cold Taiga. A special flag turns warm into Mesa Plateau F (2/3) or Mesa Plateau (1/3),
+temperate into Jungle, and cold into Mega Taiga. Oceans and Mushroom Island pass through, and a customized world's
+\texttt{fixedBiome} replaces every cell, oceans included (it is ignored for \texttt{default\_\allowbreak{}1\_\allowbreak{}1}, as vanilla clears the settings
+there).
+
+\java{Gen\allowbreak{}Layer\allowbreak{}Hills} is the only layer with two inputs. The second is the river-init noise zoomed twice; a value
+$v \ge 2$ with $(v-2) \bmod 29 = 1$ turns a biome into its mutation (Sunflower Plains, Flower Forest, \ldots), and
+$(v-2)\bmod29 = 0$ forces a hill variant that is then mutated too. Otherwise 1 in 3 cells try the hills table:
+Desert $\to$ Desert Hills, Forest $\to$ Forest Hills, Birch Forest $\to$ Birch Forest Hills, Roofed Forest $\to$
+Plains, Taiga $\to$ Taiga Hills, Mega Taiga $\to$ Mega Taiga Hills, Cold Taiga $\to$ Cold Taiga Hills, Plains $\to$
+Forest Hills (1/3) or Forest, Ice Plains $\to$ Ice Mountains, Jungle $\to$ Jungle Hills, Ocean $\to$ Deep Ocean,
+Extreme Hills $\to$ Extreme Hills+, Savanna $\to$ Savanna Plateau, the mesa plateaus $\to$ Mesa, and Deep Ocean $\to$
+Plains or Forest (1/3). The new biome is kept only if at least three of the four neighbours are the same biome.
+
+A notable vanilla quirk is reproduced on purpose: \java{Gen\allowbreak{}Layer\allowbreak{}Hills} overrides nothing in \java{init\allowbreak{}World\allowbreak{}Gen\allowbreak{}Seed},
+so the two zoom layers on its river input are never seeded with the world seed and draw from a seed built from the
+coordinates alone. Only \java{Gen\allowbreak{}Layer\allowbreak{}River\allowbreak{}Mix} seeds both of its inputs. The port builds the same graph and calls
+\java{init\allowbreak{}World\allowbreak{}Gen\allowbreak{}Seed} only on the river mix and the Voronoi layer, as vanilla does, so the unseeded pair stays
+unseeded.
+
+\java{Gen\allowbreak{}Layer\allowbreak{}Biome\allowbreak{}Edge} turns Extreme Hills next to a biome of an incompatible temperature class into Extreme Hills
+Edge; the mesa plateaus and Mega Taiga into Mesa and Taiga where they meet another biome; Desert next to Ice Plains
+into Extreme Hills+; and Swampland next to Desert, Cold Taiga or Ice Plains into Plains and next to Jungle into Jungle
+Edge. \java{Gen\allowbreak{}Layer\allowbreak{}Shore} adds Mushroom Island Shore, Jungle Edge (next to anything a jungle may not border) or
+Beach, Stone Beach next to Extreme Hills, Cold Beach for snowy biomes, Desert around a Mesa not surrounded by mesa, and
+Beach for every other land biome touching an ocean except rivers and swamps. \java{Gen\allowbreak{}Layer\allowbreak{}River\allowbreak{}Mix} keeps Ocean and Deep Ocean,
+turns river cells into Frozen River over Ice Plains, Mushroom Island Shore over mushroom biomes, and River otherwise.
+
+The size parameters are those of vanilla: biome size 4 and river size 4 by default; 6 for \texttt{largeBiomes};
+\texttt{biomeSize} and \texttt{riverSize} from the JSON for a \texttt{customized} world with non-empty options.
+\texttt{amplified} uses the default stack.
+
+\java{IntCache} is replaced by a bump allocator that is reset at the start and end of every top-level request. Every
+layer writes every cell it later reads, so vanilla's reuse of stale arrays is not observable and this is not a
+difference. \java{BiomeCache} is a direct-mapped table of 1024 per-chunk entries of the Voronoi layer instead of
+vanilla's expiring hash map; being a pure cache it returns exactly what the provider would.
+
+The biome provider (\java{Biome\allowbreak{}Provider}) exposes three queries: \java{get\allowbreak{}Biomes\allowbreak{}For\allowbreak{}Generation} (the river-mix layer at
+1:4, used by terrain and by structure biome checks), \java{getBiomes} (the Voronoi layer, cached for aligned
+$16\times16$ requests) and \java{getBiome} (through the cache). \java{are\allowbreak{}Biomes\allowbreak{}Viable} and \java{find\allowbreak{}Biome\allowbreak{}Position}
+(reservoir sampling over the 1:4 grid, one \texttt{nextInt}$(n+1)$ per matching cell after the first) are ported with
+their draw counts; for single-biome worlds \java{Biome\allowbreak{}Provider\allowbreak{}Single.\allowbreak{}find\allowbreak{}Biome\allowbreak{}Position} draws two
+\texttt{nextInt}$(2r+1)$ when the biome is allowed. The Nether, the End, superflat and the debug world use a single
+biome.
+
+\subsection{The biome registry}
+
+\texttt{gen\_\allowbreak{}biomes\_\allowbreak{}init} registers the 62 biomes of \java{Biome.\allowbreak{}register\allowbreak{}Biomes} with their numeric ids, registry
+names, display names, base height, height variation, temperature, rainfall, precipitation, water colour
+(\texttt{0xE0FFAE}, decimal 14745518, for both swamps; white otherwise) and mutation links. Every value was diffed
+against the Java.
+
+{\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}r>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.17\linewidth}lrrrrl@{}}
+\caption{The biome registry. Height and variation are \java{baseHeight} and \java{height\allowbreak{}Variation}; precipitation is
+snow, rain, or none.}\label{tab:wg-biomes}\\
+\toprule
+\textbf{Id} & \textbf{Registry name} & \textbf{Name} & \textbf{Class} & \textbf{Height} & \textbf{Var.} &
+\textbf{Temp.} & \textbf{Rain} & \textbf{Prec.} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Id} & \textbf{Registry name} & \textbf{Name} & \textbf{Class} & \textbf{Height} & \textbf{Var.} &
+\textbf{Temp.} & \textbf{Rain} & \textbf{Prec.} \\
+\midrule
+\endhead
+0 & \texttt{ocean} & Ocean & Ocean & $-$1 & 0.1 & 0.5 & 0.5 & rain \\
+1 & \texttt{plains} & Plains & Plains & 0.125 & 0.05 & 0.8 & 0.4 & rain \\
+2 & \texttt{desert} & Desert & Desert & 0.125 & 0.05 & 2 & 0 & -- \\
+3 & \texttt{extreme\_\allowbreak{}hills} & Extreme Hills & Hills & 1 & 0.5 & 0.2 & 0.3 & rain \\
+4 & \texttt{forest} & Forest & Forest & 0.1 & 0.2 & 0.7 & 0.8 & rain \\
+5 & \texttt{taiga} & Taiga & Taiga & 0.2 & 0.2 & 0.25 & 0.8 & rain \\
+6 & \texttt{swampland} & Swampland & Swamp & $-$0.2 & 0.1 & 0.8 & 0.9 & rain \\
+7 & \texttt{river} & River & River & $-$0.5 & 0 & 0.5 & 0.5 & rain \\
+8 & \texttt{hell} & Hell & Hell & 0.1 & 0.2 & 2 & 0 & -- \\
+9 & \texttt{sky} & The End & End & 0.1 & 0.2 & 0.5 & 0.5 & -- \\
+10 & \texttt{frozen\_\allowbreak{}ocean} & FrozenOcean & Ocean & $-$1 & 0.1 & 0 & 0.5 & snow \\
+11 & \texttt{frozen\_\allowbreak{}river} & FrozenRiver & River & $-$0.5 & 0 & 0 & 0.5 & snow \\
+12 & \texttt{ice\_\allowbreak{}flats} & Ice Plains & Snow & 0.125 & 0.05 & 0 & 0.5 & snow \\
+13 & \texttt{ice\_\allowbreak{}mountains} & Ice Mountains & Snow & 0.45 & 0.3 & 0 & 0.5 & snow \\
+14 & \texttt{mushroom\_\allowbreak{}island} & MushroomIsland & MushroomIsland & 0.2 & 0.3 & 0.9 & 1 & rain \\
+15 & \texttt{mushroom\_\allowbreak{}island\_\allowbreak{}shore} & MushroomIsland\-Shore & MushroomIsland & 0 & 0.025 & 0.9 & 1 & rain \\
+16 & \texttt{beaches} & Beach & Beach & 0 & 0.025 & 0.8 & 0.4 & rain \\
+17 & \texttt{desert\_\allowbreak{}hills} & DesertHills & Desert & 0.45 & 0.3 & 2 & 0 & -- \\
+18 & \texttt{forest\_\allowbreak{}hills} & ForestHills & Forest & 0.45 & 0.3 & 0.7 & 0.8 & rain \\
+19 & \texttt{taiga\_\allowbreak{}hills} & TaigaHills & Taiga & 0.45 & 0.3 & 0.25 & 0.8 & rain \\
+20 & \texttt{smaller\_\allowbreak{}extreme\_\allowbreak{}hills} & Extreme Hills Edge & Hills & 0.8 & 0.3 & 0.2 & 0.3 & rain \\
+21 & \texttt{jungle} & Jungle & Jungle & 0.1 & 0.2 & 0.95 & 0.9 & rain \\
+22 & \texttt{jungle\_\allowbreak{}hills} & JungleHills & Jungle & 0.45 & 0.3 & 0.95 & 0.9 & rain \\
+23 & \texttt{jungle\_\allowbreak{}edge} & JungleEdge & Jungle & 0.1 & 0.2 & 0.95 & 0.8 & rain \\
+24 & \texttt{deep\_\allowbreak{}ocean} & Deep Ocean & Ocean & $-$1.8 & 0.1 & 0.5 & 0.5 & rain \\
+25 & \texttt{stone\_\allowbreak{}beach} & Stone Beach & StoneBeach & 0.1 & 0.8 & 0.2 & 0.3 & rain \\
+26 & \texttt{cold\_\allowbreak{}beach} & Cold Beach & Beach & 0 & 0.025 & 0.05 & 0.3 & snow \\
+27 & \texttt{birch\_\allowbreak{}forest} & Birch Forest & Forest & 0.1 & 0.2 & 0.6 & 0.6 & rain \\
+28 & \texttt{birch\_\allowbreak{}forest\_\allowbreak{}hills} & Birch Forest Hills & Forest & 0.45 & 0.3 & 0.6 & 0.6 & rain \\
+29 & \texttt{roofed\_\allowbreak{}forest} & Roofed Forest & Forest & 0.1 & 0.2 & 0.7 & 0.8 & rain \\
+30 & \texttt{taiga\_\allowbreak{}cold} & Cold Taiga & Taiga & 0.2 & 0.2 & $-$0.5 & 0.4 & snow \\
+31 & \texttt{taiga\_\allowbreak{}cold\_\allowbreak{}hills} & Cold Taiga Hills & Taiga & 0.45 & 0.3 & $-$0.5 & 0.4 & snow \\
+32 & \texttt{redwood\_\allowbreak{}taiga} & Mega Taiga & Taiga & 0.2 & 0.2 & 0.3 & 0.8 & rain \\
+33 & \texttt{redwood\_\allowbreak{}taiga\_\allowbreak{}hills} & Mega Taiga Hills & Taiga & 0.45 & 0.3 & 0.3 & 0.8 & rain \\
+34 & \texttt{extreme\_\allowbreak{}hills\_\allowbreak{}with\_\allowbreak{}trees} & Extreme Hills+ & Hills & 1 & 0.5 & 0.2 & 0.3 & rain \\
+35 & \texttt{savanna} & Savanna & Savanna & 0.125 & 0.05 & 1.2 & 0 & -- \\
+36 & \texttt{savanna\_\allowbreak{}rock} & Savanna Plateau & Savanna & 1.5 & 0.025 & 1 & 0 & -- \\
+37 & \texttt{mesa} & Mesa & Mesa & 0.1 & 0.2 & 2 & 0 & -- \\
+38 & \texttt{mesa\_\allowbreak{}rock} & Mesa Plateau F & Mesa & 1.5 & 0.025 & 2 & 0 & -- \\
+39 & \texttt{mesa\_\allowbreak{}clear\_\allowbreak{}rock} & Mesa Plateau & Mesa & 1.5 & 0.025 & 2 & 0 & -- \\
+127 & \texttt{void} & The Void & Void & 0.1 & 0.2 & 0.5 & 0.5 & -- \\
+129 & \texttt{mutated\_\allowbreak{}plains} & Sunflower Plains & Plains & 0.125 & 0.05 & 0.8 & 0.4 & rain \\
+130 & \texttt{mutated\_\allowbreak{}desert} & Desert M & Desert & 0.225 & 0.25 & 2 & 0 & -- \\
+131 & \texttt{mutated\_\allowbreak{}extreme\_\allowbreak{}hills} & Extreme Hills M & Hills & 1 & 0.5 & 0.2 & 0.3 & rain \\
+132 & \texttt{mutated\_\allowbreak{}forest} & Flower Forest & Forest & 0.1 & 0.4 & 0.7 & 0.8 & rain \\
+133 & \texttt{mutated\_\allowbreak{}taiga} & Taiga M & Taiga & 0.3 & 0.4 & 0.25 & 0.8 & rain \\
+134 & \texttt{mutated\_\allowbreak{}swampland} & Swampland M & Swamp & $-$0.1 & 0.3 & 0.8 & 0.9 & rain \\
+140 & \texttt{mutated\_\allowbreak{}ice\_\allowbreak{}flats} & Ice Plains Spikes & Snow & 0.425 & 0.45 & 0 & 0.5 & snow \\
+149 & \texttt{mutated\_\allowbreak{}jungle} & Jungle M & Jungle & 0.2 & 0.4 & 0.95 & 0.9 & rain \\
+151 & \texttt{mutated\_\allowbreak{}jungle\_\allowbreak{}edge} & JungleEdge M & Jungle & 0.2 & 0.4 & 0.95 & 0.8 & rain \\
+155 & \texttt{mutated\_\allowbreak{}birch\_\allowbreak{}forest} & Birch Forest M & Forest & 0.2 & 0.4 & 0.6 & 0.6 & rain \\
+156 & \texttt{mutated\_\allowbreak{}birch\_\allowbreak{}forest\_\allowbreak{}hills} & Birch Forest Hills M & Forest & 0.55 & 0.5 & 0.6 & 0.6 & rain \\
+157 & \texttt{mutated\_\allowbreak{}roofed\_\allowbreak{}forest} & Roofed Forest M & Forest & 0.2 & 0.4 & 0.7 & 0.8 & rain \\
+158 & \texttt{mutated\_\allowbreak{}taiga\_\allowbreak{}cold} & Cold Taiga M & Taiga & 0.3 & 0.4 & $-$0.5 & 0.4 & snow \\
+160 & \texttt{mutated\_\allowbreak{}redwood\_\allowbreak{}taiga} & Mega Spruce Taiga & Taiga & 0.2 & 0.2 & 0.25 & 0.8 & rain \\
+161 & \texttt{mutated\_\allowbreak{}redwood\_\allowbreak{}taiga\_\allowbreak{}hills} & Redwood Taiga Hills M & Taiga & 0.2 & 0.2 & 0.25 & 0.8 & rain \\
+162 & \texttt{mutated\_\allowbreak{}extreme\_\allowbreak{}hills\_\allowbreak{}with\_\allowbreak{}trees} & Extreme Hills+ M & Hills & 1 & 0.5 & 0.2 & 0.3 & rain \\
+163 & \texttt{mutated\_\allowbreak{}savanna} & Savanna M & SavannaMutated & 0.3625 & 1.225 & 1.1 & 0 & -- \\
+164 & \texttt{mutated\_\allowbreak{}savanna\_\allowbreak{}rock} & Savanna Plateau M & SavannaMutated & 1.05 & 1.2125 & 1 & 0 & -- \\
+165 & \texttt{mutated\_\allowbreak{}mesa} & Mesa (Bryce) & Mesa & 0.1 & 0.2 & 2 & 0 & -- \\
+166 & \texttt{mutated\_\allowbreak{}mesa\_\allowbreak{}rock} & Mesa Plateau F M & Mesa & 0.45 & 0.3 & 2 & 0 & -- \\
+167 & \texttt{mutated\_\allowbreak{}mesa\_\allowbreak{}clear\_\allowbreak{}rock} & Mesa Plateau M & Mesa & 0.45 & 0.3 & 2 & 0 & -- \\
+\bottomrule
+\end{longtable}}
+
+A mutated biome's id is its parent's plus 128. The layer code needs a few derived properties, all computed as in
+\java{Biome}: the temperature category (ocean for the ocean class, cold below 0.2, warm from 1.0, temperate
+otherwise), \java{is\allowbreak{}Biome\allowbreak{}Oceanic} (Ocean, Deep Ocean, Frozen Ocean), and \java{biomes\allowbreak{}Equal\allowbreak{}Or\allowbreak{}Mesa\allowbreak{}Plateau} (the same
+biome, the two mesa plateaus, or the same class).
+
+\java{Biome.\allowbreak{}get\allowbreak{}Temperature(pos)} lowers the base temperature above $y=64$ by
+$(4\,n(x/8, z/8) + y - 64)\cdot0.05/30$, where $n$ is the temperature noise; the value decides snow versus rain and
+freezing in population. Grass and foliage colours are looked up in the colormaps from the clamped temperature and
+rainfall, with the class overrides: swamp grass is 5011004 or 6975545 depending on the grass noise at
+$0.0225\,(x,z)$ and swamp foliage 6975545; mesa grass 9470285 and foliage 10387789; Roofed Forest grass is averaged
+with 2634762. The renderer's 3$\times$3 averaging (\java{Biome\allowbreak{}Color\allowbreak{}Helper}) lives in \src{render\_\allowbreak{}colors.\allowbreak{}c}.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Overworld terrain}
+
+\subsection{Settings}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Settings} is parsed from \texttt{generator\allowbreak{}Options} by \texttt{gen\_\allowbreak{}settings\_\allowbreak{}parse}, which reads
+the same 79 keys in the same order as vanilla's JSON deserializer. Like vanilla, a key of the wrong type aborts the
+rest of the parse but keeps the values read so far, and invalid JSON or an empty string yields the defaults. After \texttt{fixedBiome} is read, a value of 38 or more, or below $-1$, becomes
+$-1$, and a value of 8 or more is shifted up by two (the customization screen's list skips Hell and The End). The
+settings are parsed for every overworld type, not only \texttt{customized}, as in vanilla; the layer stack uses
+them only for \texttt{customized}.
+
+\begin{longtable}{@{}p{0.34\linewidth}r@{\hspace{2.5em}}p{0.34\linewidth}r@{}}
+\caption{Customized-world keys and their defaults (excluding the ores, below).}\label{tab:wg-settings}\\
+\toprule
+\textbf{Key} & \textbf{Default} & \textbf{Key} & \textbf{Default} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Key} & \textbf{Default} & \textbf{Key} & \textbf{Default} \\
+\midrule
+\endhead
+\texttt{coordinate\allowbreak{}Scale}         & 684.412 & \texttt{seaLevel}         & 63 \\
+\texttt{heightScale}             & 684.412 & \texttt{useCaves}         & true \\
+\texttt{lower\allowbreak{}Limit\allowbreak{}Scale}         & 512     & \texttt{useDungeons}      & true \\
+\texttt{upper\allowbreak{}Limit\allowbreak{}Scale}         & 512     & \texttt{dungeon\allowbreak{}Chance}    & 8 \\
+\texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}X}        & 200     & \texttt{use\allowbreak{}Strongholds}   & true \\
+\texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Z}        & 200     & \texttt{useVillages}      & true \\
+\texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Exponent} & 0.5     & \texttt{use\allowbreak{}Mine\allowbreak{}Shafts}    & true \\
+\texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}X}         & 80      & \texttt{useTemples}       & true \\
+\texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Y}         & 160     & \texttt{use\allowbreak{}Monuments}     & true \\
+\texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Z}         & 80      & \texttt{useMansions}      & true \\
+\texttt{baseSize}                & 8.5     & \texttt{useRavines}       & true \\
+\texttt{stretchY}                & 12      & \texttt{use\allowbreak{}Water\allowbreak{}Lakes}    & true \\
+\texttt{biome\allowbreak{}Depth\allowbreak{}Weight}        & 1       & \texttt{water\allowbreak{}Lake\allowbreak{}Chance}  & 4 \\
+\texttt{biome\allowbreak{}Depth\allowbreak{}Offset}        & 0       & \texttt{use\allowbreak{}Lava\allowbreak{}Lakes}     & true \\
+\texttt{biome\allowbreak{}Scale\allowbreak{}Weight}        & 1       & \texttt{lava\allowbreak{}Lake\allowbreak{}Chance}   & 80 \\
+\texttt{biome\allowbreak{}Scale\allowbreak{}Offset}        & 0       & \texttt{use\allowbreak{}Lava\allowbreak{}Oceans}    & false \\
+\texttt{fixedBiome}              & $-1$    & \texttt{biomeSize}        & 4 \\
+                                 &         & \texttt{riverSize}        & 4 \\
+\bottomrule
+\end{longtable}
+
+\texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Exponent} is read and stored but has no effect, because the two-dimensional noise overload it
+is passed to ignores it --- in vanilla too. The ore keys are \texttt{\textit{ore}Size}, \texttt{\textit{ore}Count},
+\texttt{\textit{ore}MinHeight} and \texttt{\textit{ore}MaxHeight} for dirt, gravel, granite, diorite, andesite, coal,
+iron, gold, redstone and diamond, and \texttt{lapisSize}, \texttt{lapisCount}, \texttt{lapis\allowbreak{}Center\allowbreak{}Height},
+\texttt{lapisSpread}; their defaults are in table~\ref{tab:wg-ores}.
+
+\begin{deviation}{malformed customized options}
+The type checks are looser than vanilla's \java{JsonUtils} in two places. A number written as a string
+(\texttt{\textquotedbl{}seaLevel\textquotedbl{}:\textquotedbl{}70\textquotedbl{}}) is accepted here, where vanilla stops parsing at that key. A boolean written as a number
+stops parsing here, where vanilla reads it as false and continues, and a boolean string is true here only when it is
+exactly \texttt{\textquotedbl{}true\textquotedbl{}}, where vanilla also accepts other capitalisations. Options written by the customization screen
+never contain such values, so only hand-edited worlds are affected.
+\end{deviation}
+
+\subsection{The density field}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Overworld.\allowbreak{}generate\allowbreak{}Chunk} seeds the generator's \java{Random} with the chunk seed, then calls
+\java{set\allowbreak{}Blocks\allowbreak{}In\allowbreak{}Chunk}, \java{replace\allowbreak{}Biome\allowbreak{}Blocks}, the carvers and the structure generators.
+
+\java{set\allowbreak{}Blocks\allowbreak{}In\allowbreak{}Chunk} asks the provider for the 10$\times$10 generation biomes around the chunk (1:4, starting two
+cells out) and builds a density field of $5\times33\times5$ samples with \java{generate\allowbreak{}Heightmap} at
+$(4c_x, 0, 4c_z)$. For each column the $5\times5$ neighbouring biomes are blended with the weights
+$10/\sqrt{i^2+j^2+0.2}$ (as \texttt{float}):
+\begin{align*}
+  d_b &= \textit{depthOffset} + \textit{baseHeight}\cdot\textit{depthWeight},\\
+  s_b &= \textit{scaleOffset} + \textit{variation}\cdot\textit{scaleWeight}
+\end{align*}
+(the \texttt{biome*} keys of table~\ref{tab:wg-settings}); amplified worlds replace positive $d_b$ with $1+2d_b$ and
+$s_b$ with $1+4s_b$, each weight is divided by $d_b+2$, and halved when the neighbour is higher than the centre biome.
+The averages give the scale $0.9\,\bar s + 0.1$ and the depth $(4\bar d - 1)/8$. The depth noise ($d/8000$, folded,
+stretched and clamped as in vanilla) adds $0.2\,d$ to the depth, which is then multiplied by $\textit{baseSize}/8$;
+the level where density crosses zero is $\textit{baseSize} + 4\,\textit{depth}$. For each of the 33 vertical samples
+$k$ the density is
+\[
+  \operatorname{clampedLerp}\!\Big(\frac{\textit{min}}{L_{\textrm{low}}}, \frac{\textit{max}}{L_{\textrm{up}}},
+  \frac{\textit{main}/10+1}{2}\Big) - \frac{(k-\textit{level})\cdot\textit{stretchY}\cdot128/256}{\textit{scale}}
+\]
+where $L_{\textrm{low}}$ and $L_{\textrm{up}}$ are \texttt{lower\allowbreak{}Limit\allowbreak{}Scale} and \texttt{upper\allowbreak{}Limit\allowbreak{}Scale}; the offset
+term is quadrupled when negative, and the top three samples ($k>29$) are faded towards $-10$. The main noise is
+sampled with the step \texttt{coordinate\allowbreak{}Scale} divided by \texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}X} and \texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Z}
+horizontally and \texttt{heightScale} divided by \texttt{main\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Y} vertically; the two limit noises with
+\texttt{coordinate\allowbreak{}Scale} and \texttt{heightScale} themselves; and the depth noise with \texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}X}
+and \texttt{depth\allowbreak{}Noise\allowbreak{}Scale\allowbreak{}Z}.
+
+The field is interpolated trilinearly to blocks, 4 blocks per sample horizontally and 8 vertically. Positive density
+becomes stone; non-positive density below \texttt{seaLevel} becomes water, or lava when \texttt{use\allowbreak{}Lava\allowbreak{}Oceans} is
+set.
+
+\subsection{Surface}
+
+\java{replace\allowbreak{}Biome\allowbreak{}Blocks} samples the surface noise (\java{getRegion} at 1/16 over the chunk) and calls each column's
+biome's \java{gen\allowbreak{}Terrain\allowbreak{}Blocks}. The generic \java{Biome.\allowbreak{}generate\allowbreak{}Biome\allowbreak{}Terrain} walks down from $y=255$:
+\begin{itemize}[nosep]
+  \item $y \le \texttt{nextInt}(5)$ becomes bedrock (one draw per level, which is why the bedrock floor is ragged);
+  \item the first stone below air gets the biome's top block, the following $n = \lfloor \textit{noise}/3 + 3 +
+        0.25\,\texttt{nextDouble}\rfloor$ stones its filler block;
+  \item with $n \le 0$ the column is bare stone; near sea level ($y$ from 59 to 64) the top and filler are restored;
+        under water the top is water, or ice where the temperature at that height is below 0.15;
+  \item surfaces deeper than $\textit{sea} - 7 - n$ get gravel instead;
+  \item after a sand filler runs out, sandstone (red sandstone under red sand) continues for
+        $\texttt{nextInt}(4) + \max(0, y-63)$ blocks.
+\end{itemize}
+\java{replaceBiomeBlocks} calls the biome of column $(j,i)$ with the surface noise of column $(j,i)$ but passes the
+world position $(16c_x+i,\ 16c_z+j)$, and \java{genTerrainBlocks} writes to primer column
+\texttt{(z \& 15, x \& 15)}, which is $(j,i)$ again. The blocks land in the right column, but every position-dependent
+lookup inside \java{genTerrainBlocks} --- the temperature that decides between ice and water, the swamp noise, the mesa
+band offset --- is made at the column mirrored across the chunk's diagonal. (\java{BiomeMesa} swaps the low bits back
+for its pillar noise, so the Bryce pillars are not mirrored.) This vanilla quirk is reproduced.
+
+The biome classes override this: Extreme Hills uses stone (noise $>1$, except Extreme Hills+ and Extreme Hills Edge)
+or gravel (noise outside
+$[-1,2]$, mutated only) as top and filler; Mega Taiga uses coarse dirt (noise $>1.75$) or podzol (noise $>-0.95$);
+Savanna M uses stone ($>1.75$) or coarse dirt ($>-0.5$); Swampland turns stone at $y=62$ into water where the grass
+noise at $(x/4,z/4)$ is positive and adds a lily pad above where it is below 0.12. These overrides assign the Java
+biome object's mutable \java{topBlock} and \java{fillerBlock}, so the last assignment is what caves see when they
+restore grass --- also reproduced. Beaches, Desert and Mesa use sand, Stone Beach stone, Mushroom Island mycelium, Ice
+Plains Spikes snow blocks, and the End biome dirt.
+
+\java{BiomeMesa} replaces the walk entirely. Its 64 clay bands are generated from \texttt{Random}($s$): hardened
+clay, then orange bands every 1--5 levels, 2--5 runs each of yellow (1--3 long), brown (2--4) and red (1--3), and 3--5
+single white bands with light grey neighbours at random. The band for $(x,y)$ is offset by
+$\operatorname{round}(2\,n(x/512, x/512))$ --- vanilla passes $x$ twice. Bryce mesas raise stone pillars from the
+pillar noise capped by the roof noise, up to $64 + \lceil 50|r|\rceil + 14$. Mesa Plateau F puts coarse dirt or
+grass above $y = 86 + 2n$; above $\textit{sea}+3+n$ the surface is orange clay outside $y\in[64,127]$ and band or
+hardened clay inside; below, red sand over orange clay. Only the first 15 stone blocks are processed (all of them for
+Bryce), counting stone only.
+
+A vanilla quirk worth knowing: \java{BiomeMesa} creates its pillar noise from its \emph{previous} world seed field,
+which is 0 the first time the biome is used in a session. Bryce spires therefore depend on which worlds were opened
+before in the same run of the game. The client keeps that state per biome for the whole process and reproduces it.
+
+\subsection{Carvers}
+
+\java{Map\allowbreak{}Gen\allowbreak{}Base.\allowbreak{}generate} visits every chunk within 8 of the one being generated, seeds its \java{Random} per chunk
+(table~\ref{tab:wg-seeds}), and lets the carver start tunnels there that may reach the current chunk.
+
+\java{MapGenCaves} starts $\texttt{nextInt}(\texttt{nextInt}(\texttt{nextInt}(15)+1)+1)$ caves per chunk, but only
+with chance 1/7. Each has a start at a random block of the chunk and
+$y=\texttt{nextInt}(\texttt{nextInt}(120)+8)$; with chance 1/4 it first carves a room (width $1+6f$, vertical scale
+0.5) and adds $\texttt{nextInt}(4)$ tunnels. A tunnel has yaw $2\pi f$, pitch $(f-0.5)/4$, width $2f+f$ (widened by
+$3f^2+1$ with chance 1/10) and length $112 - \texttt{nextInt}(28)$. Each step moves one block along the direction,
+decays pitch by 0.92 (steep tunnels, 1/6) or 0.7, integrates the yaw and pitch rates (decay 0.75 and 0.9, random
+kicks of $4\Delta$ and $2\Delta$), splits into two narrower tunnels at a random step between a quarter and three
+quarters of the length when wider than 1, skips 1 step in 4, and gives up once it can no longer reach the chunk. A
+step carves an ellipsoid of radius $1.5+\sin(\pi\,\textit{step}/\textit{length})\cdot\textit{width}$, clamped to
+$y\in[1,248]$, unless the box contains water. Stone, dirt, grass, (stained) hardened clay, (red) sandstone, mycelium
+and snow layers are carved, and sand or gravel unless water is above; at $y\le10$ the carved block becomes lava.
+Where grass or mycelium was removed above dirt, the dirt becomes the biome's top block.
+
+\java{Map\allowbreak{}Gen\allowbreak{}Ravine} starts one ravine per chunk with chance 1/50 at $y=\texttt{nextInt}(\texttt{nextInt}(40)+8)+20$,
+with width $2(2f+f)$ and vertical scale 3. Its steps change direction more slowly (rates scaled by 0.05, decays 0.8
+and 0.5), jitter the radii by $0.75$--$1$, and carve with a per-level width table (a new value $1+f^2$ with chance 1/3
+per level, squared) that gives ravine walls their ledges. Only stone, dirt and grass are carved, and a carved block
+at $y\le10$ becomes flowing lava.
+
+\java{Map\allowbreak{}Gen\allowbreak{}Caves\allowbreak{}Hell} (Nether) uses $\texttt{nextInt}(\texttt{nextInt}(\texttt{nextInt}(10)+1)+1)$ with chance 1/5,
+$y=\texttt{nextInt}(128)$, doubled tunnel widths, vertical scale 0.5 for all tunnels, a lava check instead of the water
+check, a ceiling of 120, and carves only netherrack, dirt and grass.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Population}
+
+\subsection{Overworld order}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Overworld.\allowbreak{}populate} runs, for chunk $(c_x,c_z)$ with $b=(16c_x, 16c_z)$:
+\begin{enumerate}[nosep]
+  \item the biome at $b+(16,16)$ is taken as the chunk's biome;
+  \item the \java{Random} is reseeded with the populate seed;
+  \item with map features on, each structure generator's \java{generate\allowbreak{}Structure} places the pieces that intersect
+        the $16\times16$ area at $b+8$ (mineshaft, village, stronghold, temple, monument, mansion); a village placed
+        in this chunk suppresses lakes;
+  \item a water lake with chance $1/\texttt{water\allowbreak{}Lake\allowbreak{}Chance}$ (not in Desert or Desert Hills) at a random block of
+        the area and $y=\texttt{nextInt}(256)$;
+  \item a lava lake with chance $1/(\texttt{lava\allowbreak{}Lake\allowbreak{}Chance}/10)$ at $y = \texttt{nextInt}(\texttt{nextInt}(248)+8)$,
+        kept only below sea level or with a further chance $1/(\texttt{lava\allowbreak{}Lake\allowbreak{}Chance}/8)$;
+  \item \texttt{dungeon\allowbreak{}Chance} dungeon attempts at $y=\texttt{nextInt}(256)$;
+  \item the biome's \java{decorate};
+  \item \java{World\allowbreak{}Entity\allowbreak{}Spawner.\allowbreak{}perform\allowbreak{}World\allowbreak{}Gen\allowbreak{}Spawning}, the initial animals (Chapter~\ref{ch:entities});
+  \item over the area, water at the precipitation height freezes where \java{can\allowbreak{}Block\allowbreak{}Freeze} allows, and snow
+        layers are placed where \java{canSnowAt} allows.
+\end{enumerate}
+
+Lakes (\java{World\allowbreak{}Gen\allowbreak{}Lakes}) sink to the first non-air block, build a blob of 4--7 ellipsoids in a
+$16\times8\times16$ box, refuse to generate if the rim has liquid above the midline or non-solid, non-matching blocks
+below it, then fill the lower half with the liquid, clear the upper half, turn exposed dirt into grass or mycelium,
+give lava lakes a partial stone rim, and freeze water lakes where the biome is cold. Dungeons
+(\java{World\allowbreak{}Gen\allowbreak{}Dungeons}) have an interior of 5 or 7 blocks along each horizontal axis, need a solid floor and
+ceiling and one to five wall openings, get cobblestone walls and a floor that is mossy cobblestone at 3/4 of its
+blocks, up to two chests (three tries each, placed against exactly one
+wall and turned by \java{BlockChest}'s facing rules) with the loot table \texttt{minecraft:\allowbreak{}chests/\allowbreak{}simple\_\allowbreak{}dungeon},
+and a spawner whose mob is drawn from skeleton, zombie, zombie, spider.
+
+\subsection{Liquids placed during population}
+\label{sec:wg-liquids}
+
+\java{World\allowbreak{}Gen\allowbreak{}Liquids} (springs) and the Nether's \java{World\allowbreak{}Gen\allowbreak{}Hell\allowbreak{}Lava} place a flowing liquid and then call
+\java{World.\allowbreak{}immediate\allowbreak{}Block\allowbreak{}Tick}, which runs \java{Block\allowbreak{}Dynamic\allowbreak{}Liquid.\allowbreak{}update\allowbreak{}Tick} at once with every scheduled update
+inside it also executed immediately. The spring therefore flows to its full extent during population, and its lava
+may mix with water into stone, cobblestone or obsidian. \src{gen\_\allowbreak{}features.\allowbreak{}c} emulates this with a small block-update
+simulator: flowing and still liquids with vanilla's level arithmetic, the slope search for flow directions (distance 4,
+or 2 for overworld lava), EnumSet iteration order, mixing, falling sand and gravel (which fall instantly during
+population), and the neighbour checks of the plants a flow can wash away. The first tick draws from the populate
+\java{Random} as in vanilla.
+
+\begin{deviation}{springs do not drop items}
+When an immediate flow replaces a plant or other non-solid block, vanilla drops it as an item entity and draws from
+\java{World.rand}; the simulator replaces the block without dropping anything, and nested ticks use a fixed stand-in
+for \java{World.rand}. The terrain is the same; a freshly generated chunk just lacks the occasional item lying near a
+spring.
+\end{deviation}
+
+\subsection{Biome decoration}
+
+\java{Biome\allowbreak{}Decorator.\allowbreak{}decorate} records the chunk position in the decorator and runs \java{gen\allowbreak{}Decorations}. The order
+and every draw are vanilla's:
+
+\begin{enumerate}[nosep]
+  \item ores (below);
+  \item sand discs (\java{World\allowbreak{}Gen\allowbreak{}Sand}, radius 7), clay discs (radius 4) and gravel discs (radius 6), each at the
+        top solid-or-liquid block of a random column of the area;
+  \item trees: \textit{treesPerChunk}, plus one with chance \textit{extraTreeChance}, each at the height of a random
+        column, of the kind the biome picks; mega pines and spruces then put podzol around themselves
+        (\java{generate\allowbreak{}Saplings});
+  \item big mushrooms;
+  \item flowers at $y=\texttt{nextInt}(h+32)$, of the type the biome picks for that position;
+  \item grass (tall grass or fern), dead bushes and lily pads at $y=\texttt{nextInt}(2h)$ (lily pads then sink
+        through air);
+  \item per \textit{mushroomsPerChunk}: a brown mushroom with chance 1/4 at the surface, a red one with chance 1/8;
+        then one more of each with the same chances;
+  \item reeds: \textit{reedsPerChunk} attempts, then always 10 more;
+  \item a pumpkin patch with chance 1/32;
+  \item cacti;
+  \item 50 water springs at $y=\texttt{nextInt}(\texttt{nextInt}(248)+8)$ and 20 lava springs at
+        $y=\texttt{nextInt}(\texttt{nextInt}(\texttt{nextInt}(240)$ $+\,8)+8)$.
+\end{enumerate}
+Here $h$ is the height of the column. Loops whose height bound is not positive skip the draw of $y$ but not the draws
+of $x$ and $z$, and the short-circuit evaluation of the mushroom conditions determines which draws happen --- both
+are reproduced.
+
+\begin{longtable}{@{}lrrrr@{}}
+\caption{Ore generation (\java{Biome\allowbreak{}Decorator.\allowbreak{}generate\allowbreak{}Ores}, in order) with the default settings.
+\java{gen\allowbreak{}Standard\allowbreak{}Ore1} places \textit{count} veins at $y\in[\textit{min},\textit{max})$;
+lapis uses \java{gen\allowbreak{}Standard\allowbreak{}Ore2}, $y = \texttt{nextInt}(s)+\texttt{nextInt}(s)+c-s$.}\label{tab:wg-ores}\\
+\toprule
+\textbf{Block} & \textbf{Vein size} & \textbf{Veins} & \textbf{Min $y$} & \textbf{Max $y$} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Block} & \textbf{Vein size} & \textbf{Veins} & \textbf{Min $y$} & \textbf{Max $y$} \\
+\midrule
+\endhead
+Dirt         & 33 & 10 & 0 & 256 \\
+Gravel       & 33 &  8 & 0 & 256 \\
+Diorite      & 33 & 10 & 0 & 80 \\
+Granite      & 33 & 10 & 0 & 80 \\
+Andesite     & 33 & 10 & 0 & 80 \\
+Coal ore     & 17 & 20 & 0 & 128 \\
+Iron ore     &  9 & 20 & 0 & 64 \\
+Gold ore     &  9 &  2 & 0 & 32 \\
+Redstone ore &  8 &  8 & 0 & 16 \\
+Diamond ore  &  8 &  1 & 0 & 16 \\
+Lapis ore    &  7 &  1 & \multicolumn{2}{r}{centre 16, spread 16} \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Extras}} \\
+Gold ore (Mesa family) & 9 & 20 & 32 & 80 \\
+Emerald ore (Extreme Hills family) & 1 & 3--8 & 4 & 32 \\
+Monster egg (Extreme Hills family) & 9 & 7 & 0 & 64 \\
+Nether quartz ore & 14 & 16 & 10 & 118 \\
+Magma block & 33 & 4 & 27 & 37 \\
+\bottomrule
+\end{longtable}
+
+\noindent Equal minimum and maximum are widened by one as in vanilla, and reversed ones swapped. A vein
+(\java{World\allowbreak{}Gen\allowbreak{}Minable}) is a chain of spheres along a random line of length $\textit{size}/4$, mixing float and double
+arithmetic exactly as the Java does; overworld veins replace only stone, granite, diorite and andesite, Nether veins
+netherrack, End veins end stone. The ore settings are the world's \texttt{generator\allowbreak{}Options}, so a customized world's
+ores apply in every dimension (the End decorator's ores find no stone). The decorator parses them once, when the
+generator is created, where vanilla parses the same string on every call; the values are the same.
+
+\begin{longtable}{@{}p{0.20\linewidth}p{0.74\linewidth}@{}}
+\caption{Decorator counts by biome class (vanilla constructors). The base values are: trees 0, extra tree chance
+0.1, flowers 2, grass 1, sand 3, gravel 1, clay 1, everything else 0.}\label{tab:wg-deco}\\
+\toprule
+\textbf{Class} & \textbf{Changes} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Class} & \textbf{Changes} \\
+\midrule
+\endhead
+Plains      & extra tree chance 0.05; flowers 4, grass 10 --- rewritten per chunk to 15 and 5 where the grass noise at
+              $(b+8)/200$ is below $-0.8$ \\
+Desert      & trees $-999$, dead bushes 2, reeds 50, cacti 10 \\
+Hills       & Extreme Hills+ and Extreme Hills Edge: trees 3 \\
+Forest      & trees 10, grass 2; Flower Forest trees 6, flowers 100, grass 1; Roofed Forest trees $-999$ (its trees
+              come from its own grid) \\
+Taiga       & trees 10; mega taigas grass 7, dead bushes 1, mushrooms 3; others grass 1, mushrooms 1 \\
+Swamp       & trees 2, flowers 1, dead bushes 1, mushrooms 8, reeds 10, lily pads 4, sand 0, gravel 0, grass 5 \\
+Mushroom    & trees, flowers, grass $-100$; mushrooms 1, big mushrooms 1 \\
+Beach, Stone Beach & trees $-999$ \\
+Jungle      & trees 50 (edges 2), grass 25, flowers 4 \\
+Savanna     & trees 1, flowers 4, grass 20; Savanna M trees 2, flowers 2, grass 5 \\
+Mesa        & trees $-999$ (Mesa Plateau F: 5), dead bushes 20, reeds 3, cacti 5, flowers 0 \\
+\bottomrule
+\end{longtable}
+
+Each biome class's \java{decorate} adds features around the decorator:
+\begin{itemize}[nosep]
+  \item \textbf{Plains} places 7 double tall grass clusters (when the flower rewrite does not apply) and, for
+        Sunflower Plains, 10 sunflower clusters before decorating.
+  \item \textbf{Desert} decorates, then places a desert well with chance 1/1000 one block above the surface and a
+        fossil with chance 1/64.
+  \item \textbf{Extreme Hills} decorates, then tries $3+\texttt{nextInt}(6)$ single emerald ores in stone at
+        $y\in[4,32)$ and 7 monster-egg veins.
+  \item \textbf{Forest}: Roofed Forest first plants a $4\times4$ grid of dark oaks (2/3) or other trees, with a big
+        mushroom instead at 1/20; every forest then places $\texttt{nextInt}(5)-3$ (Flower Forest: $+2$) double plant
+        clusters of lilac, rose bush or peony, each stopping at its first success in five tries.
+  \item \textbf{Taiga}: mega taigas place 0--2 mossy cobblestone boulders; all place 7 large fern clusters.
+  \item \textbf{Ice Plains Spikes} places 3 ice spikes and 2 packed ice paths before decorating.
+  \item \textbf{Jungle} decorates, then places a melon patch and 50 vine columns from $y=128$ down.
+  \item \textbf{Savanna} (not M) places 7 double tall grass clusters before decorating.
+  \item \textbf{Swampland} decorates, then places a fossil with chance 1/64.
+  \item \textbf{The Void} decorates only chunks within 32 blocks of the spawn point, with a $33\times33$ stone
+        platform whose centre under the spawn point is cobblestone.
+  \item \textbf{Hell} decorates nothing; \textbf{The End} runs the End decorator (section~\ref{sec:wg-end}).
+\end{itemize}
+
+Trees are chosen by \java{get\allowbreak{}Random\allowbreak{}Tree\allowbreak{}Feature}: the default is a big oak with chance 1/10, else an oak. Plains use
+big oaks 1/3 of the time; Extreme Hills spruces 2/3; forests birches (always in Birch Forest, 1/5 elsewhere), dark
+oaks (2/3 in Roofed Forest) and tall-or-normal birches in the mutated birch forests; taigas pines 1/3 and spruces
+otherwise, mega taigas a mega tree 1/3 of the time (mega spruce always in Mega Spruce Taiga, 1/13 in Mega Taiga);
+swamps swamp oaks; snowy biomes spruces; jungles a big oak 1/10, a bush 1/2, a mega jungle tree 1/3 (not at edges),
+otherwise a jungle tree of height $4+\texttt{nextInt}(7)$ with vines and cocoa; savannas acacias 4/5; mesas oaks.
+Flowers come from \java{pick\allowbreak{}Random\allowbreak{}Flower}: plains use the grass noise at $(x,z)/200$ --- tulips below $-0.8$,
+otherwise poppy, azure bluet or oxeye daisy (2/3) or dandelion; Flower Forest maps the noise at $(x,z)/48$ onto the
+flower types, with blue orchids turned into poppies; swamps always blue orchids; everything else dandelions (2/3) or
+poppies. Taigas grow ferns 4/5 of the time and jungles 1/4.
+
+Every tree generator of \java{net.\allowbreak{}minecraft.\allowbreak{}world.\allowbreak{}gen.\allowbreak{}feature} has its own port in \src{gen\_\allowbreak{}features.\allowbreak{}c}: oak and
+jungle trees with trunk vines, hanging vines and cocoa (\java{World\allowbreak{}Gen\allowbreak{}Trees}), \java{World\allowbreak{}Gen\allowbreak{}Big\allowbreak{}Tree},
+\java{World\allowbreak{}Gen\allowbreak{}Birch\allowbreak{}Tree}, \java{World\allowbreak{}Gen\allowbreak{}Taiga1} and \java{World\allowbreak{}Gen\allowbreak{}Taiga2}, \java{World\allowbreak{}Gen\allowbreak{}Swamp},
+\java{World\allowbreak{}Gen\allowbreak{}Shrub}, \java{World\allowbreak{}Gen\allowbreak{}Huge\allowbreak{}Trees} with \java{World\allowbreak{}Gen\allowbreak{}Mega\allowbreak{}Jungle} and \java{World\allowbreak{}Gen\allowbreak{}Mega\allowbreak{}Pine\allowbreak{}Tree},
+\java{World\allowbreak{}Gen\allowbreak{}Savanna\allowbreak{}Tree}, \java{World\allowbreak{}Gen\allowbreak{}Canopy\allowbreak{}Tree}, and \java{World\allowbreak{}Gen\allowbreak{}Big\allowbreak{}Mushroom}. The remaining features --- dead
+bushes, tall grass, flowers, bushes, reeds, pumpkins, cacti, melons, vines, double plants, lily pads, block blobs, ice
+spikes and paths, desert wells, fossils --- are ported with their attempt counts (64 for flowers and bushes, 128 for
+tall grass, 64 for double plants, melons and pumpkins, 20 for reeds, 10 for cacti and lily pads, 4 for dead
+bushes) and their placement rules.
+
+\subsection{Shared mutable state}
+\label{sec:wg-shared}
+
+Vanilla keeps several pieces of state in static or per-biome objects that one population can change while another
+is suspended in a cascade. Because they change later draws or positions, the port keeps them in the same scope:
+\begin{itemize}[nosep]
+  \item \java{Biome\allowbreak{}Decorator.\allowbreak{}chunk\allowbreak{}Pos}, one per biome instance. \java{decorate} throws ``Already decorating'' only if
+        its \texttt{decorating} flag is set, and 1.12.2 never sets it, so a cascade that decorates a chunk of the same
+        biome overwrites the position, and the rest of the outer decoration lands in the inner chunk. Reproduced.
+  \item The flower generator's current flower, likewise per biome.
+  \item \java{Biome.\allowbreak{}DOUBLE\_\allowbreak{}PLANT\_\allowbreak{}GENERATOR}'s plant type, shared by all biomes.
+  \item \java{Biome.\allowbreak{}BIG\_\allowbreak{}TREE\_\allowbreak{}FEATURE}, one shared \java{World\allowbreak{}Gen\allowbreak{}Big\allowbreak{}Tree} whose height limit, leaf distance, base
+        position and random state persist between uses.
+  \item The overworld generator's \java{Random}, used by both generation and population (see above).
+  \item The biome objects' \java{topBlock} and \java{fillerBlock}, and the mesa seed fields.
+  \item \java{Structure\allowbreak{}Stronghold\allowbreak{}Pieces}' static piece weights and their \java{instances\allowbreak{}Spawned} counters.
+\end{itemize}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Structures}
+
+\subsection{Framework}
+
+Each structure type is a \java{Map\allowbreak{}Gen\allowbreak{}Structure}, whose \java{generate} is \java{Map\allowbreak{}Gen\allowbreak{}Base.\allowbreak{}generate} over the range-8
+neighbourhood with \java{recursive\allowbreak{}Generate}: for each chunk not already in the structure map, one \texttt{nextInt()}
+is drawn, \java{can\allowbreak{}Spawn\allowbreak{}Structure\allowbreak{}At\allowbreak{}Coords} decides, and if it succeeds \java{get\allowbreak{}Structure\allowbreak{}Start} builds the complete
+\java{Structure\allowbreak{}Start} --- every component, as bounding boxes and parameters --- and stores it. Nothing is placed yet.
+\java{generate\allowbreak{}Structure}, called from \java{populate} with the shared populate \java{Random}, then iterates the
+structure map and lets every start whose bounding box intersects the $16\times16$ population area place its
+components clipped to that area. Components that report failure (a mineshaft piece touching liquid, for example) are
+removed from the start.
+
+Because the populate \java{Random} is shared and several starts can intersect one chunk, the order of that iteration
+matters. Vanilla's structure map is a fastutil \java{Long2Object\allowbreak{}Open\allowbreak{}Hash\allowbreak{}Map} keyed by
+$(x \mathbin{\&} \texttt{0xFFFFFFFF}) \mid (z \ll 32)$; \src{gen\_\allowbreak{}structures.\allowbreak{}c} contains an emulation of it --- the
+mixing function \java{HashCommon.mix}, the expected size 1024 and load factor 0.75, linear probing, the rehash growth, and the
+iteration from the highest slot down --- so that starts are visited in exactly vanilla's order.
+
+Pieces are ported as \java{Structure\allowbreak{}Component} subclasses with vanilla's coordinate transforms (facing and
+\java{get\allowbreak{}XWith\allowbreak{}Offset}/\java{get\allowbreak{}ZWith\allowbreak{}Offset}), \java{Structure\allowbreak{}Bounding\allowbreak{}Box} arithmetic
+(\java{get\allowbreak{}Component\allowbreak{}To\allowbreak{}Add\allowbreak{}Bounding\allowbreak{}Box}, intersection, expansion), and the helpers \java{fill\allowbreak{}With\allowbreak{}Blocks},
+\java{fill\allowbreak{}With\allowbreak{}Randomized\allowbreak{}Blocks}, \java{randomly\allowbreak{}Place\allowbreak{}Block}, \java{replace\allowbreak{}Air\allowbreak{}And\allowbreak{}Liquid\allowbreak{}Downwards},
+\java{clear\allowbreak{}Current\allowbreak{}Position\allowbreak{}Blocks\allowbreak{}Upwards}, \java{generate\allowbreak{}Chest}, \java{create\allowbreak{}Dispenser} and \java{generate\allowbreak{}Door}.
+Block states that pieces rotate or mirror (stairs, torches, doors, rails, vines, logs, \ldots) are transformed on
+their legacy metadata.
+
+Newer structures (igloos, fossils, end cities, mansions) are built from \texttt{.nbt} templates read from the client
+jar (\texttt{assets/\allowbreak{}minecraft/\allowbreak{}structures/\allowbreak{}}). \java{Template.\allowbreak{}add\allowbreak{}Blocks\allowbreak{}To\allowbreak{}World} is ported with rotation, mirror, a
+replaced block (\texttt{structure\_\allowbreak{}void} or air), the placement box, integrity with its position- or seed-derived
+\java{Random}, stored tile-entity data (including the rotation of skulls, which the end ship's dragon head needs),
+and entities. Data structure blocks (markers such as \texttt{Chest}, \texttt{Sentry} and \texttt{Mage}) are delivered in
+the iteration order of the \java{Hash\allowbreak{}Map<Block\allowbreak{}Pos,String>} vanilla returns from \java{get\allowbreak{}Data\allowbreak{}Blocks}, including the
+table resizes that change that order, because the chest markers draw loot seeds from the populate \java{Random}.
+
+\begin{deviation}{template entity UUIDs}
+Template entities (in world generation: the villager and zombie villager of an igloo basement) get a UUID derived
+from their position instead of a random one. Two worlds with the same seed therefore give those entities the same
+UUIDs.
+\end{deviation}
+
+\begin{deviation}{custom templates in the save}
+Vanilla's \java{Template\allowbreak{}Manager} looks in the world's \texttt{structures/} folder before the jar, so a save can
+replace, for example, \texttt{endcity/\allowbreak{}ship}. Templates here come only from the jar.
+\end{deviation}
+
+\subsection{Placement}
+
+\begin{longtable}{@{}p{0.15\linewidth}p{0.20\linewidth}p{0.17\linewidth}p{0.40\linewidth}@{}}
+\caption{Where structures can start. Grid structures pick one chunk per cell of \textit{spacing} chunks, offset by
+\texttt{nextInt}$(\textit{spacing}-\textit{separation})$ per axis (averaged over two draws where noted) from
+\java{World.\allowbreak{}set\allowbreak{}Random\allowbreak{}Seed} with the salt.}\label{tab:wg-structs}\\
+\toprule
+\textbf{Structure} & \textbf{Grid} & \textbf{Salt} & \textbf{Condition} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Structure} & \textbf{Grid} & \textbf{Salt} & \textbf{Condition} \\
+\midrule
+\endhead
+Village & 32 / 8 & 10387312 & biome at the chunk centre (radius 0) Plains, Desert, Savanna or Taiga; the start must
+  have more than two non-road components \\
+Temple (scattered feature) & 32 / 8 & 14357617 & biome at the chunk centre: Desert, Desert Hills (pyramid), Jungle,
+  Jungle Hills (jungle temple), Swampland (witch hut), Ice Plains, Cold Taiga (igloo) \\
+Ocean monument & 32 / 5, averaged & 10387313 & Deep Ocean everywhere within 16 blocks and only ocean or river
+  biomes within 29 \\
+Woodland mansion & 80 / 20, averaged & 10387319 & Roofed Forest (or M) within 32 blocks; the lowest of four ground
+  heights of the start chunk at least 60 \\
+End city & 20 / 11, averaged & 10387313 & more than 64 chunks from the origin, on an island
+  (island height $\ge 0$), ground at least 60 \\
+Mineshaft & every chunk & --- & $\texttt{nextDouble} < 0.004$ and $\texttt{nextInt}(80) < \max(|c_x|,|c_z|)$ \\
+Nether fortress & regions of $16\times16$ chunks & see table~\ref{tab:wg-seeds} & chance 1/3 per region, at chunk
+  $(16r_x + 4 + \texttt{nextInt}(8),\ 16r_z + 4 + \texttt{nextInt}(8))$ \\
+Stronghold & rings & --- & 128 positions (below) \\
+\bottomrule
+\end{longtable}
+
+Strongholds use \java{Map\allowbreak{}Gen\allowbreak{}Stronghold.\allowbreak{}generate\allowbreak{}Positions}, run the first time any position is needed: starting from a
+random angle, position $i$ lies at distance $4d + 6dr + (f - 0.5)\cdot2.5d$ chunks ($d=32$, $r$ the ring) and is moved
+to a biome with positive base height within 112 blocks when one is found. The first ring holds 3, and each new ring
+grows the count by $2\cdot\textit{spread}/(r+1)$ and turns by a random angle. With the defaults the first ring lies
+between 88 and 168 chunks from the origin.
+
+The overworld generator enables each structure by its \texttt{use*} setting and runs them in vanilla's order
+(mineshaft, village, stronghold, temple, monument, mansion) when map features are on; the Nether always has
+fortresses and the End always has end cities (the End's population places them only with map features on, the
+Nether's regardless, because the Nether's \java{populate} calls \java{generate\allowbreak{}Structure} unconditionally for starts
+already in the map). The ocean monument is also placed by \java{generate\allowbreak{}Structures} for already-populated chunks,
+tracked per start by the set of processed chunks.
+
+\subsection{The structure families}
+
+\paragraph{Mineshafts} (\java{Structure\allowbreak{}Mineshaft\allowbreak{}Pieces}) start with a room at $y=50$ and branch recursively into
+corridors (70\%), stairs (10\%) and crossings (20\%) up to depth 8 and 80 blocks from the room. Mesa mineshafts use
+dark oak and are raised until their top is $5+h/2$ blocks above sea level ($h$ the height of the whole mineshaft);
+others are sunk below sea level with \java{mark\allowbreak{}Available\allowbreak{}Height}. Corridors get
+supports with torches (1/20 each side), cobwebs where it is dark, rails (1/3 of corridors), chest minecarts with
+chance 1/100 per support and side --- spawned as \texttt{minecraft:\allowbreak{}chest\_\allowbreak{}minecart} entities with
+\texttt{LootTable} \texttt{minecraft:\allowbreak{}chests/\allowbreak{}abandoned\_\allowbreak{}mineshaft} and the drawn \texttt{Loot\allowbreak{}Table\allowbreak{}Seed} --- and in 1 of
+23 non-rail corridors a cave spider spawner. Pieces that would touch liquid are dropped.
+
+\paragraph{Villages} (\java{Structure\allowbreak{}Village\allowbreak{}Pieces}) start from a well at $(16c_x+2, 64, 16c_z+2)$ with a random
+facing, choose the biome style (sandstone for deserts, acacia for savannas, spruce for taigas) and a zombie village with
+chance 1/50, and grow roads and houses from vanilla's weighted list: small house (weight 4), church (20), library
+(20), hut (3), butcher's (15), large and small fields (3 each), blacksmith (15), and large house (8), each with a
+limit drawn from vanilla's ranges for the village size (0 by default, 1 in superflat). Roads follow the terrain: grass becomes grass path, water
+becomes planks, and sand or sandstone becomes gravel over cobblestone. Houses place their villagers when the villager's position is
+populated: the blacksmith (profession 3) 1, the large house 2, the butcher's 2 (the first a butcher), the hut 1, the
+library (profession 1) 1, the church (profession 2) 1, the small house 1. Every non-zombie villager draws
+\texttt{World.\allowbreak{}rand.\allowbreak{}next\allowbreak{}Int(6)} whether or not the house overrides the profession. Zombie villages spawn zombie
+villagers and have no doors or wall torches. The blacksmith's chest gets \texttt{minecraft:\allowbreak{}chests/\allowbreak{}village\_\allowbreak{}blacksmith}.
+
+\paragraph{Temples} (\java{Component\allowbreak{}Scattered\allowbreak{}Feature\allowbreak{}Pieces}): the desert pyramid ($21\times15\times21$, its box at
+$y=64$ regardless of the ground) with its TNT trap and four chests eleven blocks below (\texttt{minecraft:\allowbreak{}chests/\allowbreak{}desert\_\allowbreak{}pyramid}); the jungle temple ($12\times10\times15$)
+with its tripwire and lever puzzle, two dispensers (\texttt{minecraft:\allowbreak{}chests/\allowbreak{}jungle\_\allowbreak{}temple\_\allowbreak{}dispenser}) and two chests
+(\texttt{minecraft:\allowbreak{}chests/\allowbreak{}jungle\_\allowbreak{}temple}); the witch hut ($7\times7\times9$) with its persistent witch; and the igloo
+($7\times5\times8$), which with chance 1/2 has a ladder shaft of $4+\texttt{nextInt}(8)$ segments down to a basement
+with a chest (\texttt{minecraft:\allowbreak{}chests/\allowbreak{}igloo\_\allowbreak{}chest}) and the template's villager and zombie villager. The hut, jungle
+temple and igloo sit on the average ground level of the part of their box in the first chunk populated. A vanilla
+quirk kept: the igloo discards its placement box, so the whole igloo is placed by the first chunk that populates it.
+
+\paragraph{Strongholds} (\java{Structure\allowbreak{}Stronghold\allowbreak{}Pieces}) start with a spiral staircase and grow from the static
+weighted list: straight corridor 40, prison 5 (limit 5), left and right turns 20 each, room crossing 10 (6), straight
+stairs 5 (5), spiral stairs 5 (5), five-way crossing 5 (4), chest corridor 5 (4), library 10 (2, not before depth 5),
+and portal room 20 (1, not before depth 6). The start is regenerated until it contains a portal room, and sunk below
+sea level. The portal room has 12 frames, each with an eye of ender with chance 1/10 (all twelve light the portal) and
+a silverfish spawner. Chests: libraries \texttt{minecraft:\allowbreak{}chests/\allowbreak{}stronghold\_\allowbreak{}library} (one, or two in a large
+library), crossings \texttt{minecraft:\allowbreak{}chests/\allowbreak{}stronghold\_\allowbreak{}crossing}, chest corridors
+\texttt{minecraft:\allowbreak{}chests/\allowbreak{}stronghold\_\allowbreak{}corridor}. Walls use cracked, mossy and plain stone bricks and silverfish stone at
+vanilla's ratios.
+
+\paragraph{Ocean monuments} (\java{Structure\allowbreak{}Ocean\allowbreak{}Monument\allowbreak{}Pieces}) are $58\times58$ buildings from $y=39$ to 61,
+centred on the start chunk. \java{generate\allowbreak{}Room\allowbreak{}Graph} lays out the $5\times5\times3$ room grid and its connections, the
+fitters combine rooms into single, double and simple variants, and the wings and penthouse are added. Water is
+placed below sea level and air above. Three elder guardians are spawned, one in each wing and one in the penthouse,
+by whichever chunk's population covers their position.
+
+\paragraph{Woodland mansions} (\java{Woodland\allowbreak{}Mansion\allowbreak{}Pieces}) lay out an $11\times11$ grid of floors, place the rooms
+from the \texttt{mansion/} templates, fill below the foundation with cobblestone, and handle the data markers: chests
+facing as named get \texttt{minecraft:\allowbreak{}chests/\allowbreak{}woodland\_\allowbreak{}mansion}, \texttt{Mage} spawns a persistent evoker and
+\texttt{Warrior} a persistent vindicator.
+
+\paragraph{Nether fortresses} (\java{Structure\allowbreak{}Nether\allowbreak{}Bridge\allowbreak{}Pieces}) start with a bridge crossing at $y$ 64 and grow
+from the primary list (bridge straight 30, bridge crossing 10 (4), room crossing 10 (4), stairs room 10 (3),
+monster throne 5 (2), castle entrance 5 (1)) and, inside the castle, the secondary list (corridor 25, small crossing
+15 (5), left and right turn 5 each (10), corridor stairs 10 (3), T-crossing 7 (2), nether wart room 5 (2)), up to
+depth 30 and 112 blocks; the start is then moved to a random height between 48 and 70. The castle's left and right turns hold
+a chest (\texttt{minecraft:\allowbreak{}chests/\allowbreak{}nether\_\allowbreak{}bridge}) with chance 1/3, the throne a blaze spawner, and the stalk room nether wart
+on soul sand; the entrance's lava is ticked immediately like a spring.
+
+\paragraph{End cities} (\java{Structure\allowbreak{}End\allowbreak{}City\allowbreak{}Pieces}) grow recursively from a house tower through towers, bridges and
+fat towers, with at most one ship, to depth 8, rejecting overlapping generations. Chest markers get
+\texttt{minecraft:\allowbreak{}chests/\allowbreak{}end\_\allowbreak{}city\_\allowbreak{}treasure}, \texttt{Sentry} markers spawn a shulker attached at the marker
+(\texttt{APX}, \texttt{APY}, \texttt{APZ}, \texttt{AttachFace} 0), and the ship's \texttt{Elytra} marker spawns an
+item frame holding an elytra facing the rotated south.
+
+\paragraph{Fossils} (\java{World\allowbreak{}Gen\allowbreak{}Fossils}) are not a structure type but use templates: one of four spines and four
+skulls with a random rotation, sunk 15--24 blocks below the lowest ground of their footprint (at least $y=10$),
+placed with integrity 0.9 and then their coal variant with integrity 0.1, all from their own \java{Random}.
+
+\subsection{Tile entity and entity data written}
+
+Generation writes tile entities straight into the chunk's tile entity list: chests and trapped chests get
+\texttt{LootTable} and, when non-zero, \texttt{Loot\allowbreak{}Table\allowbreak{}Seed} (as \java{Tile\allowbreak{}Entity\allowbreak{}Lockable\allowbreak{}Loot.\allowbreak{}set\allowbreak{}Loot\allowbreak{}Table} writes
+them); dispensers the same; spawners a \texttt{SpawnData} compound with the mob's \texttt{id}, everything else being
+left to the defaults the spawner applies on load. The loot is rolled when a player first opens the container, by the
+loot code (Chapter~\ref{ch:items}). Structure mobs go through the entity module's structure-mob hook, which runs
+\java{on\allowbreak{}Initial\allowbreak{}Spawn}, sets professions and makes them persistent where vanilla does; entities that need more than a
+position (chest minecarts, shulkers, the elytra frame, template entities, ender crystals) are built as their save
+compound and loaded like \java{Anvil\allowbreak{}Chunk\allowbreak{}Loader.\allowbreak{}read\allowbreak{}World\allowbreak{}Entity}. None of this draws from the populate \java{Random}
+beyond what vanilla draws.
+
+\subsection{Missing persistence}
+
+\begin{deviation}{structure starts are not saved}
+Vanilla saves every structure start to \texttt{data/\allowbreak{}Village.\allowbreak{}dat}, \texttt{data/\allowbreak{}Temple.\allowbreak{}dat} and so on
+(\java{Map\allowbreak{}Gen\allowbreak{}Structure\allowbreak{}Data}) and loads them before generating. Those files are neither written nor read. Starts are
+rebuilt from the seed instead: \java{recreate\allowbreak{}Structures} runs for every chunk loaded from disk, which recreates every
+start within eight chunks. The observable differences are small but real. Per-piece state --- how many villagers a
+house has spawned, whether a witch hut's witch or a chest corridor's chest was placed --- starts from zero after a
+restart, which matters only for a piece whose chunks were populated in different sessions. The set and order of
+starts in the map can differ from a vanilla session that loaded them, and with it the order in which overlapping
+starts draw from the populate \java{Random}. The End has no \java{recreate\allowbreak{}Structures}, so an end city piece in a
+chunk that was saved unpopulated is lost if no new chunk near its start is generated before that chunk is populated.
+Worlds created by vanilla keep their \texttt{.dat} files untouched.
+\end{deviation}
+
+\subsection{Locating structures}
+
+\texttt{structs\_\allowbreak{}find\_\allowbreak{}nearest} serves \texttt{/locate} (Chapter~\ref{ch:commands}), eyes of ender, and the
+structure spawn lists. It is vanilla's \java{get\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos} with \texttt{find\allowbreak{}Unexplored} false: strongholds
+return the nearest of the precomputed ring positions; villages, temples, monuments, mansions and end cities use
+\java{find\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos\allowbreak{}By\allowbreak{}Spacing} over up to 100 rings of grid cells with their own spacing, separation and salt;
+mineshafts and fortresses scan chunks outward over up to 1000 rings. The mineshaft scan seeds its \java{Random} with
+$(x\oplus z)\oplus s$, not with the generation seed --- so vanilla's \texttt{/\allowbreak{}locate Mineshaft} usually points at a chunk
+without one, and so does the client's. The result is the centre of the structure's chunk.
+
+\begin{deviation}{\texttt{/locate} of a disabled structure}
+In a customized world with, say, \texttt{useVillages} false, vanilla's overworld generator still owns a village
+generator and \texttt{/\allowbreak{}locate Village} still answers; eyes of ender likewise still fly with \texttt{use\allowbreak{}Strongholds}
+false. Here a disabled structure type is not found. Conversely, in a superflat world created with structures off
+but a preset that names them, vanilla has no structure generators and finds nothing, while the client finds them.
+\end{deviation}
+
+\begin{deviation}{structure spawn lists}
+\java{get\allowbreak{}Possible\allowbreak{}Creatures} replaces the monster list inside witch huts, ocean monuments and Nether fortresses by
+asking the structure generator whether the position is inside a component. The spawner (Chapter~\ref{ch:entities})
+approximates this with the distance to the nearest structure of that kind and, for fortresses, a nether brick floor;
+the advancement location test (\java{is\allowbreak{}Inside\allowbreak{}Structure}) looks for characteristic blocks. Mobs can therefore appear
+slightly outside or fail to appear at the edge of a structure where vanilla's bounding-box test would decide
+otherwise.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The Nether}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Hell} builds a $5\times17\times5$ density field at $(4c_x, 0, 4c_z)$ with scales 684.412 and
+2053.236 (main noise $684.412/80$, $2053.236/60$), a vertical profile --- $2\cos(6\pi k/17)$, lowered by $10(4-d)^3$ within $d<4$ samples of the floor
+and ceiling --- subtracted from the noise, and a fade to $-10$ in the top three samples. Interpolated, positive density is netherrack and
+everything below $y=32$ (sea level $63/2+1$) is lava. \java{build\allowbreak{}Surfaces} uses the soul sand and gravel noises (with
+a $0.2\,\texttt{nextDouble}$ jitter each) and the depth noise to put soul sand, gravel over netherrack, or netherrack
+at surfaces between $y=60$ and 65; where the depth is not positive the column is bare netherrack, and a surface
+below $y=64$ that would be air is filled with lava. Bedrock covers the top and bottom five levels with the usual
+per-level draws. The Nether caves follow, then fortress
+starts when map features are on.
+
+Population does not reseed the generator's \java{Random}: it continues from wherever the last \java{generate\allowbreak{}Chunk}
+left it, so Nether decoration depends on the order chunks were generated, in vanilla and here. The order is: fortress
+pieces; 8 lava springs in netherrack (\java{World\allowbreak{}Gen\allowbreak{}Hell\allowbreak{}Lava}, ticked immediately); fire patches, glowstone clusters
+(\java{World\allowbreak{}Gen\allowbreak{}Glow\allowbreak{}Stone1}) --- both loops re-evaluate their random bound on every iteration, as vanilla's
+\texttt{for} condition does --- then 10 more glowstone clusters (\java{World\allowbreak{}Gen\allowbreak{}Glow\allowbreak{}Stone2}, identical in 1.12.2); a
+brown and a red mushroom each with chance 1/2; 16 quartz veins; 4 magma veins around $y$ 27--36; 16 hidden lava
+sources enclosed in netherrack; and the (empty) Hell decorator.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The End}
+\label{sec:wg-end}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}End} builds a $3\times33\times3$ field at $(2c_x, 0, 2c_z)$ with doubled horizontal scale,
+interpolated by 8 horizontally and 4 vertically. \java{get\allowbreak{}Island\allowbreak{}Height\allowbreak{}Value} gives the central island
+$100 - 8\sqrt{x^2+z^2}$ (in half-chunks, clamped to $[-100,80]$), and outside 64 chunks adds outer islands wherever the
+island simplex noise at a chunk is below $-0.9$, each with a size factor $(|x|\cdot3439 + |z|\cdot147) \bmod 13 + 9$.
+Samples are faded to $-3000$ towards the top and to $-30$ at the bottom. Positive density is end stone; there is no
+surface building.
+
+Population, again without reseeding: end city pieces (with map features); the biome's decorator on
+\java{World.rand}, as vanilla passes it; then, outside 64 chunks, small floating end islands (\java{World\allowbreak{}Gen\allowbreak{}End\allowbreak{}Island},
+with chance 1/14 where the island value is below $-20$, and a second with chance 1/4), up to four chorus plants on
+islands higher than 40, and with chance 1/700 an end gateway 3--9 blocks above the ground. A generated gateway is a
+bedrock frame around the gateway block, whose tile entity is written with \texttt{Age} 0, \texttt{ExitPortal}
+$(100,50,0)$ --- \java{World\allowbreak{}Provider\allowbreak{}End.\allowbreak{}get\allowbreak{}Spawn\allowbreak{}Coordinate} --- and \texttt{Exact\allowbreak{}Teleport} 1.
+
+The End decorator (\java{Biome\allowbreak{}End\allowbreak{}Decorator}) runs the ores, then the obsidian spikes. The ten spikes are computed once
+per seed: the list $0..9$ is shuffled with \java{Collections.\allowbreak{}shuffle} using the 16-bit key of table~\ref{tab:wg-seeds};
+spike $i$ stands at $42\,(\cos\theta_i, \sin\theta_i)$, $\theta_i = 2(-\pi+\pi i/10)$, truncated to integers, with
+radius $2+l/3$ and
+height $76+3l$ for its list value $l$, guarded by an iron bar cage when $l$ is 1 or 2. A spike is built by the chunk
+that contains its north-west corner: an obsidian cylinder, air cleared above $y=65$ up to ten blocks over the top,
+the cage, bedrock on top, and an ender crystal (\texttt{ShowBottom} 1) with a yaw of $360\,f$ from the decorator's
+\java{Random}. The exit portal and the dragon are the dragon fight's business (Chapter~\ref{ch:entities}).
+
+When a player first uses a gateway without a stored exit, \src{end\_\allowbreak{}gateway.\allowbreak{}c} ports
+\java{Tile\allowbreak{}Entity\allowbreak{}End\allowbreak{}Gateway.\allowbreak{}find\allowbreak{}Exit\allowbreak{}Portal}: it walks along the gateway's direction from the origin to 1024 blocks,
+steps back or forward in 16-block steps to find the first chunk with terrain, picks the end stone block closest to the
+origin with two free blocks above, or, if there is none, grows an end island at $y=75$, and builds the partner gateway
+ten blocks above the highest block nearby.
+
+\begin{deviation}{fallback island of a gateway}
+The fallback island's \java{Random} is seeded from the exit position with $x$ and $z$ swapped relative to
+\java{Block\allowbreak{}Pos.\allowbreak{}to\allowbreak{}Long} (which puts $x$ in the high 26 bits). When a gateway finds no end stone and has to make its own
+landing island, the island has a different shape from vanilla's. Gateways generated with the world are unaffected.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Superflat}
+
+\java{Flat\allowbreak{}Generator\allowbreak{}Info.\allowbreak{}create\allowbreak{}Flat\allowbreak{}Generator\allowbreak{}From\allowbreak{}String} parses \texttt{generator\allowbreak{}Options} of the form
+\begin{center}
+\texttt{\textit{version};\textit{layers};\textit{biome};\textit{features}}
+\end{center}
+A string without semicolons is a version-0 layer list. Versions outside 0--3, an empty layer list or any invalid
+layer yield the default preset: bedrock, two dirt, grass, Plains, and a village. Layers are comma separated, from the
+bottom. In version 3 a layer is \texttt{[\textit{count}*]\textit{namespace}:\textit{name}[:\textit{meta}]} or
+\texttt{[\textit{count}*]\textit{name}[:\textit{meta}]} (the namespaced reading is tried first); in older versions
+\texttt{[\textit{count}x]\textit{id}[:\textit{meta}]}. Counts are clipped so the column ends at 256, metadata outside
+0--15 becomes 0, and air always has metadata 0. The biome is a numeric id (default 1). Features are comma separated,
+lower-cased names with optional space-separated parameters in parentheses; a preset without a features field
+implies a village, as in vanilla:
+
+\begin{longtable}{@{}p{0.20\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Feature} & \textbf{Parameters and effect} \\
+\midrule
+\endhead
+\texttt{village}       & \texttt{size} (default 1 in superflat, minimum 0), \texttt{distance} (default 32, minimum 9) \\
+\texttt{biome\_1}      & temples; \texttt{distance} (32, minimum 9) \\
+\texttt{mineshaft}     & \texttt{chance} (0.004) \\
+\texttt{stronghold}    & \texttt{distance} (32.0, minimum 1.0), \texttt{count} (128, minimum 1), \texttt{spread} (3,
+                         minimum 1) \\
+\texttt{oceanmonument} & \texttt{spacing} (32, minimum 1), \texttt{separation} (5, minimum 1) \\
+\texttt{lake}          & water lakes with chance 1/4 \\
+\texttt{lava\_lake}    & lava lakes with chance 1/8, kept below sea level or with chance 1/10 \\
+\texttt{dungeon}       & 8 dungeon attempts \\
+\texttt{decoration}    & the biome's decoration \\
+\bottomrule
+\end{longtable}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Flat} fills every chunk with the layer column, and its sea level is the height of the column up to
+its last non-air layer (air layers between solid ones count). The structure generators live in a \java{HashMap} keyed
+by name, whose iteration order is Monument, Temple, Village, Mineshaft, Stronghold; that order is used for both
+generation and population. Population reseeds like the overworld, places structures, then lakes, lava lakes, dungeons
+and decoration. Decoration is skipped when every layer is air, unless the biome is The Void. The spawn search uses an
+average ground level of 4.
+
+\begin{deviation}{unknown superflat biome}
+A preset whose biome id is not a registered biome gets Plains here; vanilla's
+\java{Biome.\allowbreak{}get\allowbreak{}Biome(id, Biomes.\allowbreak{}DEFAULT)} falls back to Ocean.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The debug world}
+
+\java{Chunk\allowbreak{}Generator\allowbreak{}Debug} places a barrier floor at $y=60$ and, at $y=70$, every block state of the game on a grid:
+states sit on odd coordinates with $x,z>0$, the state index is $\lfloor x/2\rfloor\cdot w + \lfloor z/2\rfloor$ with
+$w = \lceil\sqrt{n}\rceil$ for $n$ states, and nothing is populated. The list is built from the block registry in id
+order, each block's states as the product of its properties sorted by name with the last property varying fastest,
+and boolean properties reordered to list \texttt{true} first as \java{Property\allowbreak{}Bool} does. States that differ only in
+properties that are not stored in metadata collapse to one stored block, as they do in a vanilla chunk. The spawn is
+$(0,1,0)$.
+
+\begin{deviation}{debug world ordering}
+The grid position of a state is correct only if every non-boolean property of the registry lists its values in the
+same order as vanilla's property. The registry follows vanilla's order by convention, but this has not been checked
+property by property, so individual states may sit in different cells.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Spawn point and bonus chest}
+
+\texttt{gen\_\allowbreak{}find\_\allowbreak{}spawn} ports \java{World\allowbreak{}Server.\allowbreak{}create\allowbreak{}Spawn\allowbreak{}Position}, which runs once when a world is created. It
+seeds a \java{Random} with the world seed and calls \java{find\allowbreak{}Biome\allowbreak{}Position}$(0,0,256)$ for Forest, Plains, Taiga,
+Taiga Hills, Forest Hills, Jungle and Jungle Hills; without a match it logs ``Unable to find spawn biome'' and starts at
+$(8,8)$. It then takes up to 1000 random steps of $\texttt{nextInt}(64)-\texttt{nextInt}(64)$ per axis until
+\java{can\allowbreak{}Coordinate\allowbreak{}Be\allowbreak{}Spawn} holds: the Void biome always qualifies, otherwise the first non-air block above sea level
+must be grass. Checking a column generates and populates the chunks around it, so the search itself shapes the
+cascade order near spawn --- in vanilla too. The spawn height is the average ground level: sea level $+1$, or 4 in
+superflat. The debug world spawns at $(0,1,0)$.
+
+When the create-world screen's \emph{Bonus Chest} option is on (it is ignored in hardcore), \texttt{world\_\allowbreak{}create\_\allowbreak{}with}
+then calls \texttt{gen\_\allowbreak{}create\_\allowbreak{}bonus\_\allowbreak{}chest}, which is \java{World\allowbreak{}Server.\allowbreak{}create\allowbreak{}Bonus\allowbreak{}Chest}: up to ten attempts at
+$\textit{spawn} + \texttt{nextInt}(6) - \texttt{nextInt}(6)$ per axis on \java{World.rand}, each running
+\java{World\allowbreak{}Generator\allowbreak{}Bonus\allowbreak{}Chest} one block above the top solid-or-liquid block. The generator sinks through air and
+leaves, then makes four tries within $\pm3$ horizontally and $\pm2$ vertically for an air block on a solid top, places
+a chest with \texttt{minecraft:\allowbreak{}chests/\allowbreak{}spawn\_\allowbreak{}bonus\_\allowbreak{}chest} and a drawn seed, and puts torches on the free sides.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Testing}
+
+\src{tests/\allowbreak{}test\_\allowbreak{}gen.\allowbreak{}c} links the generator with a minimal in-memory world and checks it without the block registry
+(Chapter~\ref{ch:testing}): reference values of \java{java.\allowbreak{}util.\allowbreak{}Random}, the biome table, biome ids along a line and
+at fixed points, surface heights at named coordinates, chunk hashes, repeated population, the spawn search, ore
+counts, \texttt{/locate} results with vanilla-derived invariants, a mesa chunk's surface, and each structure type
+populated around its location with checks on loot tables, villagers, the witch, the three elder guardians, illagers
+and the portal frames, as well as the ten End spikes and crystals. The values pinned there were taken from the Java
+client for the same seeds.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Parity tables}
+
+The tables below classify every class of \java{net.\allowbreak{}minecraft.\allowbreak{}world.\allowbreak{}gen} and \java{net.\allowbreak{}minecraft.\allowbreak{}world.\allowbreak{}biome}, and the
+related entry points elsewhere, as ported exactly, simplified or missing; they are generated from
+\src{docs/\allowbreak{}parity/\allowbreak{}worldgen.\allowbreak{}md}.
+
+\IfFileExists{ch/gen-worldgen.tex}{\input{ch/gen-worldgen}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/\allowbreak{}gen/\allowbreak{}parity\_\allowbreak{}to\_\allowbreak{}tex.\allowbreak{}py}.}}
+\setlength{\emergencystretch}{0pt}

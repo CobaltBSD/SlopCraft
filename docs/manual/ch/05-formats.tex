@@ -1,0 +1,120 @@
+\chapter{File formats}
+\label{ch:formats}
+
+Every format the client touches is decoded and encoded by code in \src{src/}. This chapter describes what each
+implementation accepts, what it writes, and where its output differs byte-for-byte from what the Java client would
+write --- which matters, because the goal is that a world can move freely between the two.
+
+\section{Compression}
+
+\src{compress.c} implements DEFLATE decoding (RFC~1951) with the zlib and gzip wrappers, and an encoder. The decoder
+handles stored, fixed-Huffman and dynamic-Huffman blocks and is exercised against every compressed entry in the
+client jar.
+
+The encoder emits fixed-Huffman blocks with LZ77 matching over a hash chain. Its output is valid DEFLATE that any
+reader, including Java's \java{Inflater}, accepts.
+
+\begin{deviation}{compressed bytes}
+Java uses zlib's default compression, which chooses dynamic Huffman tables and a different match search. The
+compressed bytes this client writes to region files and \texttt{level.dat} are therefore not identical to what the
+Java client would write for the same data, and are typically somewhat larger. The decompressed contents are what
+matter to either client, and those are unaffected.
+\end{deviation}
+
+\section{The client jar}
+
+\src{zip.c} reads the central directory of the jar and inflates entries on demand. Only reading is supported; the
+jar is never modified. \src{assets.c} layers the resource lookup on top: jar entries under
+\texttt{assets/minecraft/} first, then objects named in the asset index (sounds and language files) from the
+\texttt{assets/objects} store.
+
+\section{PNG}
+
+\src{png.c} decodes every colour type at bit depths 1--16, with and without Adam7 interlacing, to 8-bit RGBA. It
+writes RGBA8 images (screenshots) with the compressor above. It is tested against every PNG in the jar.
+
+\section{JSON}
+
+\src{json.c} is deliberately lenient: it accepts comments and trailing commas, both of which appear in the asset
+JSON Mojang ships. It does not preserve key order beyond the order of appearance, which is all the models,
+blockstates, advancements and loot tables require.
+
+\section{NBT}
+
+\src{nbt.c} reads and writes all thirteen tag types including long arrays, big-endian, with strings in Java's
+modified UTF-8 (\java{DataOutput.writeUTF}). In memory strings are ordinary UTF-8; on disk a character above
+U+FFFF is written as a surrogate pair of two three-byte sequences (six bytes) and U+0000 as the two bytes
+\texttt{C0~80}. Reading joins surrogate pairs back into one character and keeps \texttt{C0~80} as it is, so a C string
+never ends early. The two conversions are exact inverses, so a string written by the Java client --- a name
+containing an emoji, for instance --- round-trips byte for byte.
+
+\begin{deviation}{over-long strings}
+Java's \java{writeUTF} refuses a string whose encoding exceeds 65\,535 bytes, and the save fails with an exception.
+Here such a string is cut at the last whole character before that limit and the save goes ahead. No vanilla data
+comes near the limit; only hand-edited NBT could.
+\end{deviation}
+
+The client also accepts SNBT --- the text form used in commands, such as \texttt{\{Saddle:1b\}} --- through
+\texttt{nbt\_parse\_snbt}.
+
+\section{Region files}
+
+\src{region.c} implements the Anvil format: 4\,KiB sectors, a location and timestamp table, and per-chunk records of
+a length, a compression type, and the compressed NBT. It reads compression types~1 (gzip) and~2 (zlib) and writes
+type~2, as vanilla does.
+
+\begin{deviation}{region files are opened for writing only when a chunk is saved}
+Vanilla's \java{RegionFileCache} opens every region file it touches read-write, which updates the file even when a
+world is only being viewed. Here a region file is opened for writing only when a chunk in it is actually saved, so
+opening a world and looking around changes nothing on disk.
+\end{deviation}
+
+Chunk NBT is converted by \texttt{chunk\_from\_nbt} and \texttt{chunk\_to\_nbt}, which handle sections, the legacy
+block \texttt{Add} arrays, block and sky light, the height map, biomes, the populated and light-populated flags,
+\texttt{InhabitedTime}, tile entities, tile ticks and entities.
+
+Like \java{AnvilChunkLoader.\allowbreak writeChunkToNBT}, \texttt{chunk\_to\_nbt} builds the chunk compound afresh from
+the chunk's state. It holds \texttt{DataVersion} 1343 and a \texttt{Level} compound with these keys:
+
+\begin{quote}\raggedright
+\texttt{xPos}, \texttt{zPos}, \texttt{LastUpdate}, \texttt{HeightMap}, \texttt{TerrainPopulated},
+\texttt{LightPopulated}, \texttt{InhabitedTime}, \texttt{Sections}, \texttt{Biomes}, \texttt{Entities},
+\texttt{TileEntities}, and \texttt{TileTicks} when there are any.
+\end{quote}
+
+Only the \texttt{Entities} and \texttt{TileEntities} lists are carried through verbatim when the client has not
+replaced them. Any other tag that another tool added to a chunk is dropped when the chunk is saved, as it is by
+vanilla.
+
+\section{level.dat}
+
+\texttt{level.dat} is gzip-compressed NBT. When it cannot be read, the client falls back to the backup,
+\texttt{level.dat\_old}, as vanilla does. A save writes \texttt{level.dat\_new} and reads it back before anything is replaced; the current file
+is rotated into \texttt{level.dat\_old} only if it is itself valid. The exact sequence is in
+Chapter~\ref{ch:network}.
+
+\begin{deviation}{level.dat rotation}
+Vanilla renames the current \texttt{level.dat} to \texttt{level.dat\_old} and \texttt{level.dat\_new} to
+\texttt{level.dat} without checking either. A failed write can therefore replace a good file with a bad one, and a
+corrupt current file overwrites the last good backup. This client verifies the new file and the current one first,
+and keeps the good copies.
+\end{deviation}
+
+In single player the local player's data --- position, inventory, health, experience, abilities, and so on --- lives
+in \texttt{level.dat} under \texttt{Data.Player}, as in vanilla.
+
+\section{Other files}
+
+\begin{longtable}{@{}p{0.34\linewidth}p{0.60\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Notes} \\
+\midrule
+\endhead
+\texttt{data/map\_<id>.dat}, \texttt{data/idcounts.dat} & filled-map data (Chapter~\ref{ch:items}) \\
+\texttt{advancements/<uuid>.json} & advancement progress, vanilla format and date strings \\
+\texttt{stats/<uuid>.json}        & statistics, vanilla format \\
+\texttt{data/villages.dat}        & village data \\
+\texttt{options.txt}              & read and written in vanilla's key order; unknown keys are preserved \\
+\texttt{screenshots/*.png}        & named with vanilla's date pattern \\
+\bottomrule
+\end{longtable}

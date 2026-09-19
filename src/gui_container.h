@@ -1,0 +1,167 @@
+/* gui_container.h - internal header shared by gui_inventory.c and gui_containers.c:
+ * Container / Slot (net.minecraft.inventory) and GuiContainer (net.minecraft.client.gui.inventory) framework. */
+#ifndef SC_GUI_CONTAINER_H
+#define SC_GUI_CONTAINER_H
+
+#include "gui.h"
+#include "crafting.h"
+
+/* ClickType */
+enum { CT_PICKUP, CT_QUICK_MOVE, CT_SWAP, CT_CLONE, CT_THROW, CT_QUICK_CRAFT, CT_PICKUP_ALL };
+
+/* slot behaviour kinds (Slot subclasses) */
+enum {
+    SK_NORMAL, SK_ARMOR, SK_OFFHAND, SK_CRAFT_RESULT, SK_FURNACE_OUT, SK_FURNACE_FUEL, SK_POTION, SK_BREW_INGREDIENT,
+    SK_BREW_FUEL, SK_SHULKER, SK_LOCKED, SK_BEACON_PAYMENT, SK_ENCHANT_ITEM, SK_ENCHANT_LAPIS, SK_OUTPUT,
+    SK_CUSTOM   /* isItemValid / getSlotStackLimit delegated to Container.custom_valid / custom_limit (gui_entity.c) */
+};
+
+/* inventory identities (Slot.inventory) */
+enum { INV_PLAYER = 1, INV_CRAFT_MATRIX, INV_CRAFT_RESULT, INV_TILE, INV_TILE2, INV_CREATIVE, INV_DESTROY, INV_OTHER };
+
+#define MAX_SLOTS 100
+
+typedef struct CSlot {
+    ItemStack *st;
+    int x, y;
+    int kind, inv, index;
+    int armor_type;     /* SK_ARMOR: EntityEquipmentSlot index 0 feet .. 3 head */
+} CSlot;
+
+typedef struct Container Container;
+struct Container {
+    CSlot slots[MAX_SLOTS];
+    int count;
+    int drag_mode, drag_event;
+    int drag_slots[MAX_SLOTS], drag_count;
+    Game *g;
+    ItemStack (*transfer)(Container *c, int index);            /* transferStackInSlot, returns a copy (caller frees) */
+    void (*changed)(Container *c, int index);                   /* inventory markDirty / onCraftMatrixChanged */
+    void (*on_take)(Container *c, int index, ItemStack *taken); /* Slot.onTake extra behaviour */
+    int  (*can_merge_slot)(Container *c, int index);
+    int  (*can_drag_into)(Container *c, int index);
+    int  (*custom_valid)(Container *c, int index, const ItemStack *st);   /* SK_CUSTOM slots; NULL = any item */
+    int  (*custom_limit)(Container *c, int index);                        /* SK_CUSTOM slots; NULL = 64 */
+    int  (*custom_can_take)(Container *c, int index);                     /* extra Slot.canTakeStack check; NULL = yes */
+    void *owner;
+    int dirty;                                                  /* set whenever any slot changed */
+    int removed;                                                /* items removed from output slots (SlotFurnaceOutput.removeCount) */
+};
+
+/* ---- stack helpers ---- */
+void      st_normalize(ItemStack *s);                 /* frees and zeroes an empty stack */
+ItemStack st_split(ItemStack *s, int n);              /* ItemStack.splitStack */
+int       st_item_equal(const ItemStack *a, const ItemStack *b);  /* isItemEqual (id + damage) */
+void      st_set(ItemStack *dst, ItemStack src);      /* frees dst, takes ownership of src */
+
+/* ---- player helpers ---- */
+void player_toss_stack(Player *p, ItemStack st, int trace_item);   /* EntityPlayer.dropItem(stack, false, trace) */
+void player_place_back(Player *p, ItemStack st);                   /* InventoryPlayer.placeItemBackInInventory */
+int  equipment_slot_for(const ItemStack *st);                      /* EntityLiving.getSlotForItemStack: 0 feet..3 head, 4 offhand, -1 main */
+
+/* ---- Container ---- */
+void container_init(Container *c, Game *g);
+int  container_add(Container *c, ItemStack *st, int inv, int index, int x, int y, int kind);
+void container_add_player_inventory(Container *c, Player *p, int x0, int y0);   /* 27 main + 9 hotbar (hotbar at y0 + 58) */
+ItemStack container_slot_click(Container *c, int slot, int button, int type);    /* returns a copy (caller frees) */
+int  container_merge(Container *c, ItemStack *st, int start, int end, int reverse);
+int  container_can_add_to_slot(Container *c, int slot, const ItemStack *st, int ignore_count);
+void container_compute_stack_size(int drag_count, int mode, ItemStack *st, int existing);
+int  slot_is_valid(Container *c, int i, const ItemStack *st);
+int  slot_item_limit(Container *c, int i, const ItemStack *st);
+int  slot_can_take(Container *c, int i);
+void slot_put(Container *c, int i, ItemStack st);
+ItemStack slot_decr(Container *c, int i, int n);
+/* generic transferStackInSlot for "tile slots [0,n) then player inventory" containers (chest/dispenser/hopper/shulker) */
+ItemStack transfer_tile_then_player(Container *c, int index, int tile_slots, int check_count);
+
+/* ---- GuiContainer ---- */
+typedef struct ContainerScreen ContainerScreen;
+struct ContainerScreen {
+    Container c;
+    int kind;
+    int xsize, ysize, left, top;
+    int hovered;
+    int drag_splitting, drag_button, drag_limit, drag_remnant, ignore_mouse_up;
+    int split_slots[MAX_SLOTS], split_count;
+    double last_click_time;
+    int last_click_slot, last_click_button, double_click;
+    ItemStack shift_clicked;
+    int event_button, last_mx, last_my;
+    const char *texture;
+    void (*draw_bg)(ContainerScreen *cs, Game *g, int mx, int my, float partial);
+    void (*draw_fg)(ContainerScreen *cs, Game *g, int mx, int my);
+    void (*handle_click)(ContainerScreen *cs, Game *g, int slot, int button, int type);
+    void (*on_close)(ContainerScreen *cs, Game *g);
+    void (*after_click)(ContainerScreen *cs, Game *g);        /* persist tile inventories after a click */
+    int  (*clicked_outside)(ContainerScreen *cs, int mx, int my);
+    int  (*on_tick)(ContainerScreen *cs, Game *g);            /* return 1 if the screen was replaced/closed */
+    void (*layout)(ContainerScreen *cs, Game *g);            /* initGui extra (after guiLeft/guiTop) */
+    /* --- recipe book agent: first refusal on input, so GuiRecipeBook can swallow clicks and typing --- */
+    int  (*pre_click)(ContainerScreen *cs, Game *g, int mx, int my, int button);   /* 1 = consumed */
+    int  (*pre_key)(ContainerScreen *cs, Game *g, int key, uint32_t chr);          /* 1 = consumed */
+    void *ext;
+};
+
+extern const ScreenClass CONTAINER_SCREEN_CLASS;
+ContainerScreen *container_screen_alloc(int kind);
+Screen *container_screen_open(ContainerScreen *cs);
+void cs_init(Screen *s, Game *g);
+void cs_draw(Screen *s, Game *g, int mx, int my, float partial);     /* drawDefaultBackground + GuiContainer.drawScreen + tooltip */
+void cs_draw_container(ContainerScreen *cs, Game *g, int mx, int my, float partial); /* GuiContainer.drawScreen only */
+void cs_tick(Screen *s, Game *g);
+void cs_key(Screen *s, Game *g, int key, uint32_t chr);
+void cs_mouse_down(Screen *s, Game *g, int x, int y, int button);
+void cs_mouse_up(Screen *s, Game *g, int x, int y, int button);
+void cs_mouse_drag(Screen *s, Game *g, int x, int y, int button);
+void cs_close(Screen *s, Game *g);
+int  cs_slot_at(ContainerScreen *cs, int mx, int my);
+int  cs_point_in_region(ContainerScreen *cs, int x, int y, int w, int h, int mx, int my);
+void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type);
+void cs_render_hovered_tooltip(ContainerScreen *cs, Game *g, int mx, int my);
+void cs_draw_label(const char *s, int x, int y);                     /* fontRenderer.drawString(..., 0x404040) */
+void cs_track_mouse_motion(ContainerScreen *cs, Game *g, int mx, int my);
+
+/* ---- crafting grids (InventoryCrafting + InventoryCraftResult + SlotCrafting) ---- */
+typedef struct CraftState {
+    ItemStack grid[9];
+    int w, h;
+    ItemStack result;
+    int first_grid_slot;   /* container slot index of grid[0] */
+} CraftState;
+void craft_recompute(CraftState *cs);
+void craft_on_take(Container *c, CraftState *cs);                 /* SlotCrafting.onTake: consume grid, keep remaining items */
+void craft_return_grid(CraftState *cs, Player *p);                /* Container.clearContainer */
+ItemStack transfer_player_inventory(Container *c, int index);     /* ContainerPlayer.transferStackInSlot */
+void build_player_container(Container *c, Player *p, CraftState *craft);
+
+/* ---- recipe book agent: GuiRecipeBook inside a crafting GuiContainer (gui_recipebook.c) ---- */
+typedef struct RecipeBook RecipeBook;
+RecipeBook *recipe_book_create(CraftState *craft);           /* the crafting grid the book fills */
+void recipe_book_free(RecipeBook *rb);
+/* GuiContainer.initGui: returns the guiLeft the window should use (updateScreenPosition) */
+int  recipe_book_layout(RecipeBook *rb, ContainerScreen *cs, Game *g, int screen_w, int screen_h);
+int  recipe_book_visible(const RecipeBook *rb);
+void recipe_book_toggle(RecipeBook *rb, ContainerScreen *cs, Game *g);
+int  recipe_book_narrow(const RecipeBook *rb);               /* widthTooNarrow: the book covers the window */
+void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my);          /* panel + buttons */
+void recipe_book_draw_ghost(RecipeBook *rb, ContainerScreen *cs, Game *g);                    /* over the slots */
+void recipe_book_draw_tooltip(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my);
+int  recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my, int button);
+int  recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr);
+void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
+void recipe_book_slot_clicked(RecipeBook *rb, int slot);     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
+/* the toggle button drawn by the container screen itself (GuiButtonImage 10) */
+void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my);
+int  recipe_book_button_hit(int x, int y, int mx, int my);
+/* RecipeBookClient grouping and GuiRecipeOverlay state, for tests */
+int  recipe_book_list_count(void);                           /* RecipeLists over all tabs */
+int  recipe_book_list_size(int list);                        /* recipes in one RecipeList */
+int  recipe_book_list_of(int recipe);                        /* the RecipeList holding a recipe index, -1 none */
+int  recipe_book_overlay_open(RecipeBook *rb, int *x, int *y, int *n);   /* 1 while GuiRecipeOverlay is visible */
+
+/* ---- misc ---- */
+void gui_draw_item_with_text(const ItemStack *st, int x, int y, const char *text);
+void gui_draw_atlas_sprite(const char *sprite_name, int x, int y);   /* 16x16 atlas sprite (empty armor slot icons) */
+
+#endif

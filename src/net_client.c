@@ -1,0 +1,2447 @@
+/* net_client.c - the multiplayer connection state machine (GuiConnecting / NetHandlerLoginClient) and the clientbound
+ * play packet handlers (NetHandlerPlayClient), applied to the local World (is_remote = 1) / Player. Nothing in here
+ * touches OpenGL or screens directly: renderer and GUI reactions go through g_net_hooks (installed by
+ * gui_multiplayer.c), so the whole client can be driven headlessly. Also: the server list ping (ServerPinger). */
+#include "net.h"
+#include "world.h"
+#include "player.h"
+#include "entity.h"
+#include "events.h"
+#include "options.h"
+#include "stats.h"          /* SPacketStatistics */
+#include "advancements.h"   /* SPacketAdvancementInfo */
+#include "maps.h"           /* SPacketMaps */
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+
+NetClient g_net;
+NetHooks g_net_hooks;
+
+/* provided elsewhere in the game */
+void section_recalc_refs(ChunkSection *s);                 /* region.c */
+Nbt *tile_get_or_create(World *w, int x, int y, int z);    /* tileentity.c */
+Nbt *nbt_clone(const Nbt *t);                              /* item.c */
+
+#define NET_ENTITIES 1   /* multiplayer entity synchronisation (entity_net.c) */
+
+#ifdef NET_ENTITIES
+/* entity system (entity*.c); the multiplayer entry points are declared in entity.h (entity_net.c) */
+Entity *entity_create_by_name(World *w, const char *name);   /* entity_internal.h */
+void    world_set_entity_state(Entity *e, int state);         /* entity_internal.h */
+#endif
+
+/* SoundEvent.REGISTRY in registration order (network sound ids) */
+static const char *const SOUND_NAMES[] = {
+    "ambient.cave", "block.anvil.break", "block.anvil.destroy", "block.anvil.fall", "block.anvil.hit",
+    "block.anvil.land", "block.anvil.place", "block.anvil.step", "block.anvil.use", "block.brewing_stand.brew",
+    "block.chest.close", "block.chest.locked", "block.chest.open", "block.chorus_flower.death",
+    "block.chorus_flower.grow", "block.cloth.break", "block.cloth.fall", "block.cloth.hit", "block.cloth.place",
+    "block.cloth.step", "block.comparator.click", "block.dispenser.dispense", "block.dispenser.fail",
+    "block.dispenser.launch", "block.enchantment_table.use", "block.end_gateway.spawn", "block.end_portal.spawn",
+    "block.end_portal_frame.fill", "block.enderchest.close", "block.enderchest.open", "block.fence_gate.close",
+    "block.fence_gate.open", "block.fire.ambient", "block.fire.extinguish", "block.furnace.fire_crackle",
+    "block.glass.break", "block.glass.fall", "block.glass.hit", "block.glass.place", "block.glass.step",
+    "block.grass.break", "block.grass.fall", "block.grass.hit", "block.grass.place", "block.grass.step",
+    "block.gravel.break", "block.gravel.fall", "block.gravel.hit", "block.gravel.place", "block.gravel.step",
+    "block.iron_door.close", "block.iron_door.open", "block.iron_trapdoor.close", "block.iron_trapdoor.open",
+    "block.ladder.break", "block.ladder.fall", "block.ladder.hit", "block.ladder.place", "block.ladder.step",
+    "block.lava.ambient", "block.lava.extinguish", "block.lava.pop", "block.lever.click", "block.metal.break",
+    "block.metal.fall", "block.metal.hit", "block.metal.place", "block.metal.step",
+    "block.metal_pressureplate.click_off", "block.metal_pressureplate.click_on", "block.note.basedrum",
+    "block.note.bass", "block.note.bell", "block.note.chime", "block.note.flute", "block.note.guitar",
+    "block.note.harp", "block.note.hat", "block.note.pling", "block.note.snare", "block.note.xylophone",
+    "block.piston.contract", "block.piston.extend", "block.portal.ambient", "block.portal.travel",
+    "block.portal.trigger", "block.redstone_torch.burnout", "block.sand.break", "block.sand.fall", "block.sand.hit",
+    "block.sand.place", "block.sand.step", "block.shulker_box.close", "block.shulker_box.open", "block.slime.break",
+    "block.slime.fall", "block.slime.hit", "block.slime.place", "block.slime.step", "block.snow.break",
+    "block.snow.fall", "block.snow.hit", "block.snow.place", "block.snow.step", "block.stone.break",
+    "block.stone.fall", "block.stone.hit", "block.stone.place", "block.stone.step", "block.stone_button.click_off",
+    "block.stone_button.click_on", "block.stone_pressureplate.click_off", "block.stone_pressureplate.click_on",
+    "block.tripwire.attach", "block.tripwire.click_off", "block.tripwire.click_on", "block.tripwire.detach",
+    "block.water.ambient", "block.waterlily.place", "block.wood.break", "block.wood.fall", "block.wood.hit",
+    "block.wood.place", "block.wood.step", "block.wood_button.click_off", "block.wood_button.click_on",
+    "block.wood_pressureplate.click_off", "block.wood_pressureplate.click_on", "block.wooden_door.close",
+    "block.wooden_door.open", "block.wooden_trapdoor.close", "block.wooden_trapdoor.open", "enchant.thorns.hit",
+    "entity.armorstand.break", "entity.armorstand.fall", "entity.armorstand.hit", "entity.armorstand.place",
+    "entity.arrow.hit", "entity.arrow.hit_player", "entity.arrow.shoot", "entity.bat.ambient", "entity.bat.death",
+    "entity.bat.hurt", "entity.bat.loop", "entity.bat.takeoff", "entity.blaze.ambient", "entity.blaze.burn",
+    "entity.blaze.death", "entity.blaze.hurt", "entity.blaze.shoot", "entity.boat.paddle_land",
+    "entity.boat.paddle_water", "entity.bobber.retrieve", "entity.bobber.splash", "entity.bobber.throw",
+    "entity.cat.ambient", "entity.cat.death", "entity.cat.hiss", "entity.cat.hurt", "entity.cat.purr",
+    "entity.cat.purreow", "entity.chicken.ambient", "entity.chicken.death", "entity.chicken.egg",
+    "entity.chicken.hurt", "entity.chicken.step", "entity.cow.ambient", "entity.cow.death", "entity.cow.hurt",
+    "entity.cow.milk", "entity.cow.step", "entity.creeper.death", "entity.creeper.hurt", "entity.creeper.primed",
+    "entity.donkey.ambient", "entity.donkey.angry", "entity.donkey.chest", "entity.donkey.death",
+    "entity.donkey.hurt", "entity.egg.throw", "entity.elder_guardian.ambient", "entity.elder_guardian.ambient_land",
+    "entity.elder_guardian.curse", "entity.elder_guardian.death", "entity.elder_guardian.death_land",
+    "entity.elder_guardian.flop", "entity.elder_guardian.hurt", "entity.elder_guardian.hurt_land",
+    "entity.enderdragon.ambient", "entity.enderdragon.death", "entity.enderdragon.flap", "entity.enderdragon.growl",
+    "entity.enderdragon.hurt", "entity.enderdragon.shoot", "entity.enderdragon_fireball.explode",
+    "entity.endereye.death", "entity.endereye.launch", "entity.endermen.ambient", "entity.endermen.death",
+    "entity.endermen.hurt", "entity.endermen.scream", "entity.endermen.stare", "entity.endermen.teleport",
+    "entity.endermite.ambient", "entity.endermite.death", "entity.endermite.hurt", "entity.endermite.step",
+    "entity.enderpearl.throw", "entity.evocation_fangs.attack", "entity.evocation_illager.ambient",
+    "entity.evocation_illager.cast_spell", "entity.evocation_illager.death", "entity.evocation_illager.hurt",
+    "entity.evocation_illager.prepare_attack", "entity.evocation_illager.prepare_summon",
+    "entity.evocation_illager.prepare_wololo", "entity.experience_bottle.throw", "entity.experience_orb.pickup",
+    "entity.firework.blast", "entity.firework.blast_far", "entity.firework.large_blast",
+    "entity.firework.large_blast_far", "entity.firework.launch", "entity.firework.shoot", "entity.firework.twinkle",
+    "entity.firework.twinkle_far", "entity.generic.big_fall", "entity.generic.burn", "entity.generic.death",
+    "entity.generic.drink", "entity.generic.eat", "entity.generic.explode", "entity.generic.extinguish_fire",
+    "entity.generic.hurt", "entity.generic.small_fall", "entity.generic.splash", "entity.generic.swim",
+    "entity.ghast.ambient", "entity.ghast.death", "entity.ghast.hurt", "entity.ghast.scream", "entity.ghast.shoot",
+    "entity.ghast.warn", "entity.guardian.ambient", "entity.guardian.ambient_land", "entity.guardian.attack",
+    "entity.guardian.death", "entity.guardian.death_land", "entity.guardian.flop", "entity.guardian.hurt",
+    "entity.guardian.hurt_land", "entity.horse.ambient", "entity.horse.angry", "entity.horse.armor",
+    "entity.horse.breathe", "entity.horse.death", "entity.horse.eat", "entity.horse.gallop", "entity.horse.hurt",
+    "entity.horse.jump", "entity.horse.land", "entity.horse.saddle", "entity.horse.step", "entity.horse.step_wood",
+    "entity.hostile.big_fall", "entity.hostile.death", "entity.hostile.hurt", "entity.hostile.small_fall",
+    "entity.hostile.splash", "entity.hostile.swim", "entity.husk.ambient", "entity.husk.death", "entity.husk.hurt",
+    "entity.husk.step", "entity.illusion_illager.ambient", "entity.illusion_illager.cast_spell",
+    "entity.illusion_illager.death", "entity.illusion_illager.hurt", "entity.illusion_illager.mirror_move",
+    "entity.illusion_illager.prepare_blindness", "entity.illusion_illager.prepare_mirror", "entity.irongolem.attack",
+    "entity.irongolem.death", "entity.irongolem.hurt", "entity.irongolem.step", "entity.item.break",
+    "entity.item.pickup", "entity.itemframe.add_item", "entity.itemframe.break", "entity.itemframe.place",
+    "entity.itemframe.remove_item", "entity.itemframe.rotate_item", "entity.leashknot.break",
+    "entity.leashknot.place", "entity.lightning.impact", "entity.lightning.thunder", "entity.lingeringpotion.throw",
+    "entity.llama.ambient", "entity.llama.angry", "entity.llama.chest", "entity.llama.death", "entity.llama.eat",
+    "entity.llama.hurt", "entity.llama.spit", "entity.llama.step", "entity.llama.swag", "entity.magmacube.death",
+    "entity.magmacube.hurt", "entity.magmacube.jump", "entity.magmacube.squish", "entity.minecart.inside",
+    "entity.minecart.riding", "entity.mooshroom.shear", "entity.mule.ambient", "entity.mule.chest",
+    "entity.mule.death", "entity.mule.hurt", "entity.painting.break", "entity.painting.place",
+    "entity.parrot.ambient", "entity.parrot.death", "entity.parrot.eat", "entity.parrot.fly", "entity.parrot.hurt",
+    "entity.parrot.imitate.blaze", "entity.parrot.imitate.creeper", "entity.parrot.imitate.elder_guardian",
+    "entity.parrot.imitate.enderdragon", "entity.parrot.imitate.enderman", "entity.parrot.imitate.endermite",
+    "entity.parrot.imitate.evocation_illager", "entity.parrot.imitate.ghast", "entity.parrot.imitate.husk",
+    "entity.parrot.imitate.illusion_illager", "entity.parrot.imitate.magmacube", "entity.parrot.imitate.polar_bear",
+    "entity.parrot.imitate.shulker", "entity.parrot.imitate.silverfish", "entity.parrot.imitate.skeleton",
+    "entity.parrot.imitate.slime", "entity.parrot.imitate.spider", "entity.parrot.imitate.stray",
+    "entity.parrot.imitate.vex", "entity.parrot.imitate.vindication_illager", "entity.parrot.imitate.witch",
+    "entity.parrot.imitate.wither", "entity.parrot.imitate.wither_skeleton", "entity.parrot.imitate.wolf",
+    "entity.parrot.imitate.zombie", "entity.parrot.imitate.zombie_pigman", "entity.parrot.imitate.zombie_villager",
+    "entity.parrot.step", "entity.pig.ambient", "entity.pig.death", "entity.pig.hurt", "entity.pig.saddle",
+    "entity.pig.step", "entity.player.attack.crit", "entity.player.attack.knockback", "entity.player.attack.nodamage",
+    "entity.player.attack.strong", "entity.player.attack.sweep", "entity.player.attack.weak",
+    "entity.player.big_fall", "entity.player.breath", "entity.player.burp", "entity.player.death",
+    "entity.player.hurt", "entity.player.hurt_drown", "entity.player.hurt_on_fire", "entity.player.levelup",
+    "entity.player.small_fall", "entity.player.splash", "entity.player.swim", "entity.polar_bear.ambient",
+    "entity.polar_bear.baby_ambient", "entity.polar_bear.death", "entity.polar_bear.hurt", "entity.polar_bear.step",
+    "entity.polar_bear.warning", "entity.rabbit.ambient", "entity.rabbit.attack", "entity.rabbit.death",
+    "entity.rabbit.hurt", "entity.rabbit.jump", "entity.sheep.ambient", "entity.sheep.death", "entity.sheep.hurt",
+    "entity.sheep.shear", "entity.sheep.step", "entity.shulker.ambient", "entity.shulker.close",
+    "entity.shulker.death", "entity.shulker.hurt", "entity.shulker.hurt_closed", "entity.shulker.open",
+    "entity.shulker.shoot", "entity.shulker.teleport", "entity.shulker_bullet.hit", "entity.shulker_bullet.hurt",
+    "entity.silverfish.ambient", "entity.silverfish.death", "entity.silverfish.hurt", "entity.silverfish.step",
+    "entity.skeleton.ambient", "entity.skeleton.death", "entity.skeleton.hurt", "entity.skeleton.shoot",
+    "entity.skeleton.step", "entity.skeleton_horse.ambient", "entity.skeleton_horse.death",
+    "entity.skeleton_horse.hurt", "entity.slime.attack", "entity.slime.death", "entity.slime.hurt",
+    "entity.slime.jump", "entity.slime.squish", "entity.small_magmacube.death", "entity.small_magmacube.hurt",
+    "entity.small_magmacube.squish", "entity.small_slime.death", "entity.small_slime.hurt", "entity.small_slime.jump",
+    "entity.small_slime.squish", "entity.snowball.throw", "entity.snowman.ambient", "entity.snowman.death",
+    "entity.snowman.hurt", "entity.snowman.shoot", "entity.spider.ambient", "entity.spider.death",
+    "entity.spider.hurt", "entity.spider.step", "entity.splash_potion.break", "entity.splash_potion.throw",
+    "entity.squid.ambient", "entity.squid.death", "entity.squid.hurt", "entity.stray.ambient", "entity.stray.death",
+    "entity.stray.hurt", "entity.stray.step", "entity.tnt.primed", "entity.vex.ambient", "entity.vex.charge",
+    "entity.vex.death", "entity.vex.hurt", "entity.villager.ambient", "entity.villager.death", "entity.villager.hurt",
+    "entity.villager.no", "entity.villager.trading", "entity.villager.yes", "entity.vindication_illager.ambient",
+    "entity.vindication_illager.death", "entity.vindication_illager.hurt", "entity.witch.ambient",
+    "entity.witch.death", "entity.witch.drink", "entity.witch.hurt", "entity.witch.throw", "entity.wither.ambient",
+    "entity.wither.break_block", "entity.wither.death", "entity.wither.hurt", "entity.wither.shoot",
+    "entity.wither.spawn", "entity.wither_skeleton.ambient", "entity.wither_skeleton.death",
+    "entity.wither_skeleton.hurt", "entity.wither_skeleton.step", "entity.wolf.ambient", "entity.wolf.death",
+    "entity.wolf.growl", "entity.wolf.howl", "entity.wolf.hurt", "entity.wolf.pant", "entity.wolf.shake",
+    "entity.wolf.step", "entity.wolf.whine", "entity.zombie.ambient", "entity.zombie.attack_door_wood",
+    "entity.zombie.attack_iron_door", "entity.zombie.break_door_wood", "entity.zombie.death", "entity.zombie.hurt",
+    "entity.zombie.infect", "entity.zombie.step", "entity.zombie_horse.ambient", "entity.zombie_horse.death",
+    "entity.zombie_horse.hurt", "entity.zombie_pig.ambient", "entity.zombie_pig.angry", "entity.zombie_pig.death",
+    "entity.zombie_pig.hurt", "entity.zombie_villager.ambient", "entity.zombie_villager.converted",
+    "entity.zombie_villager.cure", "entity.zombie_villager.death", "entity.zombie_villager.hurt",
+    "entity.zombie_villager.step", "item.armor.equip_chain", "item.armor.equip_diamond", "item.armor.equip_elytra",
+    "item.armor.equip_generic", "item.armor.equip_gold", "item.armor.equip_iron", "item.armor.equip_leather",
+    "item.bottle.empty", "item.bottle.fill", "item.bottle.fill_dragonbreath", "item.bucket.empty",
+    "item.bucket.empty_lava", "item.bucket.fill", "item.bucket.fill_lava", "item.chorus_fruit.teleport",
+    "item.elytra.flying", "item.firecharge.use", "item.flintandsteel.use", "item.hoe.till", "item.shield.block",
+    "item.shield.break", "item.shovel.flatten", "item.totem.use", "music.creative", "music.credits", "music.dragon",
+    "music.end", "music.game", "music.menu", "music.nether", "record.11", "record.13", "record.blocks", "record.cat",
+    "record.chirp", "record.far", "record.mall", "record.mellohi", "record.stal", "record.strad", "record.wait",
+    "record.ward", "ui.button.click", "ui.toast.in", "ui.toast.out", "ui.toast.challenge_complete", "weather.rain",
+    "weather.rain.above",
+};
+static const int SOUND_EVENT_COUNT = (int)(sizeof SOUND_NAMES / sizeof SOUND_NAMES[0]);
+
+#define PACKET_TIME_BUDGET 0.040   /* seconds of packet handling per tick before deferring to the next one */
+#define READ_TIMEOUT 30.0          /* ReadTimeoutHandler(30) */
+
+/* ================================================================== helpers */
+static void set_status(Game *g, const char *msg) {
+    snprintf(g_net.status, sizeof g_net.status, "%s", msg);
+    if (g_net_hooks.status) g_net_hooks.status(g, msg);
+}
+
+static const char *tr(const char *key, const char *fallback) {
+    const char *s = net_translate ? net_translate(key) : NULL;
+    return s && strcmp(s, key) ? s : fallback;
+}
+
+static void send_packet(int id, Buf *b) {
+    if (g_net.state == NET_LOGIN || g_net.state == NET_PLAY) net_conn_send(&g_net.conn, id, b->data, b->len);
+    buf_free(b);
+}
+
+static void set_stack(ItemStack *dst, ItemStack src) {
+    stack_free(dst);
+    *dst = src;
+}
+
+void net_set_username(const char *name) {
+    snprintf(g_net.username, sizeof g_net.username, "%s", name && name[0] ? name : "Player");
+}
+
+int net_active(void) { return g_net.state != NET_IDLE; }
+int net_in_play(void) { return g_net.state == NET_PLAY && g_net.game && g_net.game->world; }
+
+int net_player_ready(void) {
+    Game *g = g_net.game;
+    if (!net_in_play() || !g->player || !g_net.done_loading_terrain) return 0;
+    Entity *e = &g->player->e;
+    return world_get_chunk_if_loaded(g->world, (int)floor(e->posX) >> 4, (int)floor(e->posZ) >> 4) != NULL;
+}
+
+/* ================================================================== world lifecycle */
+static World *create_remote_world(Game *g, int dimension, int game_type, int difficulty, int hardcore, const char *level_type) {
+    World *w = xcalloc(1, sizeof *w);
+    w->dimension = dimension;
+    w->has_sky_light = dimension == 0;
+    w->is_remote = 1;
+    w->read_only = 1;
+    jr_seed(&w->rand, (int64_t)(net_time() * 1000003.0));
+    w->update_lcg = jr_next_int(&w->rand);
+    snprintf(w->info.level_name, sizeof w->info.level_name, "MpServer");
+    snprintf(w->info.generator_name, sizeof w->info.generator_name, "%s", level_type && level_type[0] ? level_type : "default");
+    w->info.game_type = game_type;
+    w->info.difficulty = difficulty;
+    w->info.hardcore = hardcore;
+    w->info.spawn_x = 8; w->info.spawn_y = 64; w->info.spawn_z = 8;
+    w->info.initialized = 1;
+    w->game = g;
+    world_calculate_skylight_subtracted(w, 1.0f);
+    return w;
+}
+
+static void destroy_world(Game *g, World *w, int free_player) {
+    if (!w) return;
+    if (g_net_hooks.world_destroying) g_net_hooks.world_destroying(g, w);
+    Player *p = g->player;
+    if (p && p->e.world == w) world_remove_entity_ptr(w, &p->e);
+    world_free_entities(w);
+    world_close(w);
+    if (g->world == w) g->world = NULL;
+    if (free_player && p) {
+        player_free(p);
+        g->player = NULL;
+    }
+}
+
+static void clear_trades(void);          /* custom payload section */
+static void scoreboard_clear(void);
+static const char *score_lookup(const char *entry, const char *objective);
+
+static void clear_window(void) {
+    for (int i = 0; i < NET_MAX_WINDOW_SLOTS; i++) stack_free(&g_net.window_items[i]);
+    clear_trades();
+    g_net.window_item_count = 0;
+    g_net.window_id = 0;
+    g_net.window_type[0] = 0;
+    g_net.window_title[0] = 0;
+    g_net.window_slot_count = 0;
+    memset(g_net.window_props, 0, sizeof g_net.window_props);
+}
+
+static void reset_session_state(void) {
+    clear_window();
+    scoreboard_clear();
+    for (int i = 0; i < 5; i++) stack_free(&g_net.craft[i]);
+    free(g_net.players);
+    g_net.players = NULL;
+    g_net.player_count = g_net.player_cap = 0;
+    memset(g_net.boss_bars, 0, sizeof g_net.boss_bars);
+    g_net.title[0] = g_net.subtitle[0] = 0;
+    g_net.title_ticks = 0;
+    g_net.title_fade_in = 10; g_net.title_stay = 70; g_net.title_fade_out = 20;   /* GuiIngame.setDefaultTitlesTimes */
+    g_net.tab_header[0] = g_net.tab_footer[0] = 0;
+    g_net.done_loading_terrain = 0;
+    g_net.have_last = 0;
+    g_net.last_x = g_net.last_y = g_net.last_z = 0;
+    g_net.last_yaw = g_net.last_pitch = 0;
+    g_net.position_ticks = g_net.prev_on_ground = g_net.server_sprint = g_net.server_sneak = 0;
+    g_net.server_flying = 0;
+    g_net.last_held_slot = 0;
+    g_net.action_number = 0;
+    g_net.daylight_cycle = 1;
+    g_net.keep_alives_answered = g_net.teleports_confirmed = g_net.chunks_received = g_net.chat_received = 0;
+    g_net.statistics_received = g_net.advancements_received = g_net.maps_received = g_net.payloads_ignored = 0;
+    g_net.effects_received = g_net.attributes_received = g_net.vehicle_moves = g_net.books_opened = 0;
+    g_net.last_chat[0] = 0;
+    g_net.server_brand[0] = 0;
+    g_net.completion_count = g_net.completion_serial = 0;
+    g_net.camera_entity_id = 0;
+    g_net.close_suppress = 0;
+    g_net.selected_advancement_tab[0] = 0;
+    memset(g_net.cooldowns, 0, sizeof g_net.cooldowns);
+}
+
+/* ================================================================== connect / disconnect */
+int net_client_start(Game *g, const char *host, int port, const char *username) {
+    if (g_net.state != NET_IDLE) net_disconnect(g, NULL);
+    reset_session_state();
+    g_net.game = g;
+    snprintf(g_net.host, sizeof g_net.host, "%s", host);
+    g_net.port = port > 0 ? port : NET_DEFAULT_PORT;
+    if (username) net_set_username(username);
+    else if (!g_net.username[0]) net_set_username("Player");
+    g_net.conn.sock = NET_INVALID_SOCKET;
+    g_net.conn.closed = 1;
+    net_score_lookup = score_lookup;   /* TextComponentScore resolution for chat components */
+    g_net.connector = net_connector_start(g_net.host, g_net.port, 10000);
+    g_net.state = NET_CONNECTING;
+    g_net.state_time = net_time();
+    log_info("net: connecting to %s, %d as %s", g_net.host, g_net.port, g_net.username);
+    set_status(g, tr("connect.connecting", "Connecting to the server..."));
+    return 1;
+}
+
+void net_disconnect(Game *g, const char *reason) {
+    if (!g) g = g_net.game;
+    if (g_net.state == NET_IDLE && !(g && g->world && g->world->is_remote)) return;
+    if (g_net.connector) { net_connector_cancel(g_net.connector); g_net.connector = NULL; }
+    if (!g_net.conn.closed || g_net.conn.sock != NET_INVALID_SOCKET) {
+        net_conn_flush_blocking(&g_net.conn, 200);
+        net_conn_close(&g_net.conn);
+    }
+    g_net.state = NET_IDLE;
+    if (reason) log_info("net: disconnected: %s", reason);
+    else log_info("net: disconnected");
+    if (g && g->world && g->world->is_remote) destroy_world(g, g->world, 1);
+    reset_session_state();
+    if (reason && g && g_net_hooks.disconnected) g_net_hooks.disconnected(g, reason);
+}
+
+static void disconnect_json(Game *g, const char *json) {
+    char *s = net_text_format_json(json);
+    net_disconnect(g, s);
+    free(s);
+}
+
+/* ================================================================== serverbound helpers used by handlers */
+static void send_brand_and_settings(void) {
+    net_send_client_settings();
+    Buf data = {0};
+    pw_string(&data, "vanilla");   /* ClientBrandRetriever.getClientModName */
+    net_send_custom_payload("MC|Brand", data.data, data.len);
+    buf_free(&data);
+}
+
+/* ================================================================== login */
+static void handle_login(Game *g, int id, PRead *r) {
+    switch (id) {
+    case LOGIN_S_DISCONNECT: {
+        char *json = pr_string_alloc(r, 32767);
+        disconnect_json(g, json);
+        free(json);
+        return;
+    }
+    case LOGIN_S_ENCRYPTION_REQUEST: {
+        char server_id[64];
+        pr_string(r, server_id, sizeof server_id, 20);
+        size_t key_len, token_len;
+        uint8_t *key = pr_bytearray(r, &key_len, 4096);
+        uint8_t *token = pr_bytearray(r, &token_len, 1024);
+        RsaKey rsa;
+        uint8_t secret[16], enc_secret[1024], enc_token[1024];
+        if (r->err || !key || !token || rsa_key_from_der(&rsa, key, key_len) != 0 || !net_random_bytes(secret, 16)) {
+            free(key); free(token);
+            net_disconnect(g, "Invalid encryption request from server");
+            return;
+        }
+        char hash[42];
+        mc_server_hash(server_id, secret, 16, key, key_len, hash);
+        /* NetHandlerLoginClient would now POST to sessionserver.mojang.com/session/minecraft/join with the
+         * access token and this hash. SlopCraft has no Mojang account support, so online-mode servers will
+         * answer with "Failed to verify username!". */
+        log_warn("net: server requested encryption (server hash %s); Mojang session authentication is not supported", hash);
+        set_status(g, tr("connect.encrypting", "Encrypting..."));
+        int n1 = rsa_encrypt_pkcs1(&rsa, secret, 16, enc_secret, sizeof enc_secret);
+        int n2 = rsa_encrypt_pkcs1(&rsa, token, token_len, enc_token, sizeof enc_token);
+        free(key); free(token);
+        if (n1 < 0 || n2 < 0) { net_disconnect(g, "Encryption failed"); return; }
+        Buf b = {0};
+        pw_bytearray(&b, enc_secret, (size_t)n1);
+        pw_bytearray(&b, enc_token, (size_t)n2);
+        send_packet(LOGIN_C_ENCRYPTION_RESPONSE, &b);
+        net_conn_enable_encryption(&g_net.conn, secret);
+        return;
+    }
+    case LOGIN_S_SUCCESS: {
+        char uuid[64], name[32];
+        pr_string(r, uuid, sizeof uuid, 36);
+        pr_string(r, name, sizeof name, 16);
+        log_info("net: logged in as %s (%s)", name, uuid);
+        g_net.state = NET_PLAY;
+        g_net.state_time = net_time();
+        set_status(g, tr("connect.joining", "Joining world..."));
+        return;
+    }
+    case LOGIN_S_COMPRESSION:
+        g_net.conn.compression = pr_varint(r);
+        if (g_net.conn.compression < 0) g_net.conn.compression = -1;
+        return;
+    default:
+        net_disconnect(g, "Bad packet id during login");
+        return;
+    }
+}
+
+/* ================================================================== chunks */
+static void chunk_height_map(Chunk *c) {
+    int top = 0;
+    for (int i = CHUNK_SECTIONS - 1; i >= 0; i--) if (c->sections[i]) { top = c->sections[i]->y_base; break; }
+    c->height_map_min = 1 << 30;
+    for (int lz = 0; lz < 16; lz++)
+        for (int lx = 0; lx < 16; lx++) {
+            int h = 0;
+            for (int y = top + 16; y > 0; y--) {
+                ChunkSection *s = c->sections[(y - 1) >> 4];
+                if (!s) continue;
+                uint16_t v = s->blocks[(((y - 1) & 15) << 8) | (lz << 4) | lx];
+                if (!v) continue;
+                if (blk_light_opacity(block_state_from_legacy(v >> 4, v & 15)) != 0) { h = y; break; }
+            }
+            c->height_map[(lz << 4) | lx] = h;
+            c->precipitation_height[lx + (lz << 4)] = -999;
+            if (h < c->height_map_min) c->height_map_min = h;
+        }
+}
+
+static void merge_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
+    if (!tag || tag->type != TAG_COMPOUND) return;
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return;
+    for (int i = 0; i < tag->count; i++) {
+        const Nbt *c = tag->children[i];
+        if (!c->name) continue;
+        nbt_add(t, nbt_clone(c));
+    }
+}
+
+static void handle_chunk_data(Game *g, PRead *r) {
+    World *w = g->world;
+    int cx = pr_i32(r), cz = pr_i32(r);
+    int full = pr_bool(r);
+    int mask = pr_varint(r);
+    int32_t size = pr_varint(r);
+    if (!r->err && size > 0x200000) {
+        /* SPacketChunkData.readPacketData throws; the decoder's DecoderException reaches NetworkManager.exceptionCaught,
+         * which closes the connection with disconnect.genericReason "Internal Exception: " + the exception */
+        net_disconnect(g, "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.RuntimeException: "
+                          "Chunk Packet trying to allocate too much memory on read.");
+        return;
+    }
+    if (r->err || size < 0) return;
+    const uint8_t *data = pr_ptr(r, (size_t)size);
+    if (!data) return;
+    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    if (!c && !full) return;   /* vanilla writes into the empty chunk and loses the data */
+    if (!c) {
+        c = world_get_chunk(w, cx, cz);   /* no save dir, no generator: an empty chunk */
+    } else if (full) {
+        nbt_free(c->tile_entities_nbt);
+        c->tile_entities_nbt = NULL;
+    }
+    PRead cr;
+    pr_init(&cr, data, (size_t)size);
+    for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
+        if (!(mask & (1 << sy))) {
+            if (full && c->sections[sy]) { free(c->sections[sy]); c->sections[sy] = NULL; }
+            continue;
+        }
+        ChunkSection *s = c->sections[sy];
+        if (!s) {
+            s = c->sections[sy] = xcalloc(1, sizeof *s);
+            s->y_base = sy << 4;
+        }
+        if (net_read_block_states(&cr, s->blocks) != 0) break;
+        pr_bytes(&cr, s->block_light, 2048);
+        if (w->has_sky_light) pr_bytes(&cr, s->sky_light, 2048);
+        section_recalc_refs(s);
+    }
+    if (full) pr_bytes(&cr, c->biomes, 256);
+    if (cr.err) log_warn("net: malformed chunk data for %d,%d", cx, cz);
+    c->terrain_populated = 1;
+    c->light_populated = 1;
+    c->is_modified = 0;
+    c->loaded = 1;
+    chunk_height_map(c);
+    for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
+    int32_t n = pr_varint(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        Nbt *t = pr_nbt(r);
+        if (t) merge_tile_entity(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
+        nbt_free(t);
+    }
+    world_mark_render_dirty(w, cx * 16, 0, cz * 16, cx * 16 + 15, 255, cz * 16 + 15);
+    g_net.chunks_received++;
+}
+
+static BState state_from_id(int32_t id) {
+    return block_state_from_legacy((id >> 4) & 0xFFF, id & 15);
+}
+
+static void set_block_remote(World *w, int x, int y, int z, int32_t state_id) {
+    if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return;
+    world_set_state(w, x, y, z, state_from_id(state_id), 3);
+}
+
+/* ================================================================== inventory */
+ItemStack *net_player_container_slot(Player *p, int slot) {
+    if (!p) return NULL;
+    if (slot >= 0 && slot <= 4) return &g_net.craft[slot];
+    if (slot >= 5 && slot <= 8) return &p->armor[8 - slot];          /* 5 head .. 8 feet; armor[0] = feet */
+    if (slot >= 9 && slot <= 35) return &p->main[slot];
+    if (slot >= 36 && slot <= 44) return &p->main[slot - 36];
+    if (slot == 45) return &p->offhand;
+    return NULL;
+}
+
+static int window_container_size(void) {
+    if (g_net.window_slot_count > 0) return g_net.window_slot_count;
+    const char *t = g_net.window_type;
+    if (!strcmp(t, "minecraft:crafting_table")) return 10;
+    if (!strcmp(t, "minecraft:enchanting_table")) return 2;
+    if (!strcmp(t, "minecraft:anvil") || !strcmp(t, "minecraft:villager") || !strcmp(t, "minecraft:furnace")) return 3;
+    if (!strcmp(t, "minecraft:beacon")) return 1;
+    if (!strcmp(t, "minecraft:brewing_stand") || !strcmp(t, "minecraft:hopper")) return 5;
+    return 0;
+}
+
+ItemStack *net_window_slot(int window_id, int slot) {
+    Game *g = g_net.game;
+    if (window_id == 0) return g ? net_player_container_slot(g->player, slot) : NULL;
+    if (window_id != g_net.window_id || slot < 0 || slot >= NET_MAX_WINDOW_SLOTS) return NULL;
+    return &g_net.window_items[slot];
+}
+
+/* player inventory part of an open container mirrors InventoryPlayer (the slots share the same inventory) */
+static void window_mirror_player(Player *p, int slot, const ItemStack *st) {
+    int base = window_container_size();
+    if (!p || slot < base) return;
+    int k = slot - base;
+    ItemStack *dst = k < 27 ? &p->main[9 + k] : k < 36 ? &p->main[k - 27] : NULL;
+    if (dst) set_stack(dst, stack_copy(st));
+}
+
+static void window_set(Player *p, int window_id, int slot, ItemStack st) {
+    if (window_id == 0) {
+        ItemStack *dst = net_player_container_slot(p, slot);
+        if (dst) set_stack(dst, st); else stack_free(&st);
+        return;
+    }
+    if (window_id != g_net.window_id || slot < 0 || slot >= NET_MAX_WINDOW_SLOTS) { stack_free(&st); return; }
+    window_mirror_player(p, slot, &st);
+    set_stack(&g_net.window_items[slot], st);
+    if (slot >= g_net.window_item_count) g_net.window_item_count = slot + 1;
+}
+
+/* ================================================================== sounds / particles / explosions */
+const char *net_sound_name(int id) {
+    return id >= 0 && id < SOUND_EVENT_COUNT ? SOUND_NAMES[id] : NULL;
+}
+
+static int particle_arg_count(int type) {
+    if (type == PT_ITEM_CRACK) return 2;
+    if (type == PT_BLOCK_CRACK || type == PT_BLOCK_DUST || type == PT_FALLING_DUST) return 1;
+    return 0;
+}
+
+static void handle_particles(Game *g, PRead *r) {
+    World *w = g->world;
+    int type = pr_i32(r);
+    pr_bool(r);   /* long distance */
+    float x = pr_f32(r), y = pr_f32(r), z = pr_f32(r);
+    float ox = pr_f32(r), oy = pr_f32(r), oz = pr_f32(r);
+    float speed = pr_f32(r);
+    int count = pr_i32(r);
+    if (type < 0 || type > PT_SPIT) type = PT_BARRIER;
+    int args[2] = {0, 0};
+    for (int i = 0; i < particle_arg_count(type); i++) args[i] = pr_varint(r);
+    if (r->err) return;
+    /* ITEM_CRACK carries (item id, metadata); the particle system packs them as id | damage << 16 */
+    int param = type == PT_ITEM_CRACK ? (args[0] & 0xFFFF) | (args[1] << 16) : args[0];
+    if (count == 0) {
+        world_spawn_particle(w, type, x, y, z, (double)(speed * ox), (double)(speed * oy), (double)(speed * oz), param);
+        return;
+    }
+    if (count > 2000) count = 2000;
+    for (int i = 0; i < count; i++) {
+        double dx = jr_next_gaussian(&w->rand) * ox, dy = jr_next_gaussian(&w->rand) * oy, dz = jr_next_gaussian(&w->rand) * oz;
+        double vx = jr_next_gaussian(&w->rand) * speed, vy = jr_next_gaussian(&w->rand) * speed, vz = jr_next_gaussian(&w->rand) * speed;
+        world_spawn_particle(w, type, x + dx, y + dy, z + dz, vx, vy, vz, param);
+    }
+}
+
+static void handle_explosion(Game *g, PRead *r) {
+    World *w = g->world;
+    float x = pr_f32(r), y = pr_f32(r), z = pr_f32(r), strength = pr_f32(r);
+    int32_t n = pr_i32(r);
+    int bx = (int)x, by = (int)y, bz = (int)z;
+    if (n < 0 || (size_t)n * 3 > pr_remaining(r)) return;
+    const uint8_t *recs = pr_ptr(r, (size_t)n * 3);
+    float mx = pr_f32(r), my = pr_f32(r), mz = pr_f32(r);
+    if (r->err) return;
+    /* Explosion.doExplosionB(true) on the client */
+    world_play_sound(w, NULL, x, y, z, "entity.generic.explode", SC_BLOCKS, 4.0f,
+                     (1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f) * 0.7f);
+    world_spawn_particle(w, strength >= 2.0f ? PT_EXPLOSION_HUGE : PT_EXPLOSION_LARGE, x, y, z, 1.0, 0.0, 0.0, 0);
+    for (int32_t i = 0; i < n; i++) {
+        int px = bx + (int8_t)recs[i * 3], py = by + (int8_t)recs[i * 3 + 1], pz = bz + (int8_t)recs[i * 3 + 2];
+        /* per affected block: an explosion puff drifting outwards and a smoke particle (spawnParticles = true) */
+        double d = (double)((float)px + jr_next_float(&w->rand));
+        double d2 = (double)((float)py + jr_next_float(&w->rand));
+        double d3 = (double)((float)pz + jr_next_float(&w->rand));
+        double d4 = d - x, d5 = d2 - y, d6 = d3 - z;
+        double d7 = (double)sqrtf((float)(d4 * d4 + d5 * d5 + d6 * d6));   /* MathHelper.sqrt(double) -> float */
+        if (d7 > 0.0) { d4 /= d7; d5 /= d7; d6 /= d7; }
+        double d8 = 0.5 / (d7 / (double)strength + 0.1);
+        d8 *= (double)(jr_next_float(&w->rand) * jr_next_float(&w->rand) + 0.3f);
+        d4 *= d8; d5 *= d8; d6 *= d8;
+        world_spawn_particle(w, PT_EXPLOSION_NORMAL, (d + x) / 2.0, (d2 + y) / 2.0, (d3 + z) / 2.0, d4, d5, d6, 0);
+        world_spawn_particle(w, PT_SMOKE_NORMAL, d, d2, d3, d4, d5, d6, 0);
+        if (blk_material(world_get_state(w, px, py, pz)) != &MAT_AIR) set_block_remote(w, px, py, pz, 0);
+    }
+    Player *p = g->player;
+    if (p) { p->e.motionX += mx; p->e.motionY += my; p->e.motionZ += mz; }
+}
+
+/* ================================================================== player list / boss bars */
+static NetPlayerInfo *player_info(const uint8_t uuid[16], int create) {
+    for (int i = 0; i < g_net.player_count; i++) if (!memcmp(g_net.players[i].uuid, uuid, 16)) return &g_net.players[i];
+    if (!create) return NULL;
+    if (g_net.player_count == g_net.player_cap) {
+        g_net.player_cap = g_net.player_cap ? g_net.player_cap * 2 : 32;
+        g_net.players = xrealloc(g_net.players, sizeof(NetPlayerInfo) * (size_t)g_net.player_cap);
+    }
+    NetPlayerInfo *pi = &g_net.players[g_net.player_count++];
+    memset(pi, 0, sizeof *pi);
+    memcpy(pi->uuid, uuid, 16);
+    return pi;
+}
+
+static void handle_player_list(PRead *r) {
+    int action = pr_varint(r);
+    int n = pr_varint(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        uint8_t uuid[16];
+        pr_uuid(r, uuid);
+        switch (action) {
+        case 0: {
+            NetPlayerInfo tmp;
+            memset(&tmp, 0, sizeof tmp);
+            pr_string(r, tmp.name, sizeof tmp.name, 16);
+            int props = pr_varint(r);
+            for (int k = 0; k < props && !r->err; k++) {
+                free(pr_string_alloc(r, 32767));
+                free(pr_string_alloc(r, 32767));
+                if (pr_bool(r)) free(pr_string_alloc(r, 32767));
+            }
+            tmp.game_mode = pr_varint(r);
+            tmp.ping = pr_varint(r);
+            if (pr_bool(r)) {
+                char *json = pr_string_alloc(r, 32767);
+                char *s = net_text_format_json(json);
+                snprintf(tmp.display, sizeof tmp.display, "%s", s);
+                free(s); free(json);
+            }
+            if (r->err) return;
+            NetPlayerInfo *pi = player_info(uuid, 1);
+            memcpy(tmp.uuid, uuid, 16);
+            *pi = tmp;
+            break;
+        }
+        case 1: { int gm = pr_varint(r); NetPlayerInfo *pi = player_info(uuid, 0); if (pi) pi->game_mode = gm; break; }
+        case 2: { int ping = pr_varint(r); NetPlayerInfo *pi = player_info(uuid, 0); if (pi) pi->ping = ping; break; }
+        case 3: {
+            char disp[256] = "";
+            if (pr_bool(r)) {
+                char *json = pr_string_alloc(r, 32767);
+                char *s = net_text_format_json(json);
+                snprintf(disp, sizeof disp, "%s", s);
+                free(s); free(json);
+            }
+            NetPlayerInfo *pi = player_info(uuid, 0);
+            if (pi) snprintf(pi->display, sizeof pi->display, "%s", disp);
+            break;
+        }
+        case 4: {
+            NetPlayerInfo *pi = player_info(uuid, 0);
+            if (pi) {
+                int idx = (int)(pi - g_net.players);
+                memmove(pi, pi + 1, sizeof(NetPlayerInfo) * (size_t)(g_net.player_count - idx - 1));
+                g_net.player_count--;
+            }
+            break;
+        }
+        default: return;
+        }
+    }
+}
+
+static void handle_boss_bar(PRead *r) {
+    uint8_t uuid[16];
+    pr_uuid(r, uuid);
+    int op = pr_varint(r);
+    NetBossBar *bar = NULL;
+    for (int i = 0; i < NET_MAX_BOSS_BARS; i++) if (g_net.boss_bars[i].used && !memcmp(g_net.boss_bars[i].uuid, uuid, 16)) bar = &g_net.boss_bars[i];
+    if (op == 0 && !bar) {
+        for (int i = 0; i < NET_MAX_BOSS_BARS; i++) if (!g_net.boss_bars[i].used) { bar = &g_net.boss_bars[i]; break; }
+        if (!bar) return;
+        static unsigned boss_serial;
+        memset(bar, 0, sizeof *bar);
+        bar->used = 1;
+        bar->serial = ++boss_serial;
+        memcpy(bar->uuid, uuid, 16);
+    }
+    if (!bar) return;
+    char *json, *s;
+    switch (op) {
+    case 0:
+        json = pr_string_alloc(r, 32767); s = net_text_format_json(json);
+        snprintf(bar->name, sizeof bar->name, "%s", s); free(s); free(json);
+        bar->percent = pr_f32(r);
+        bar->color = pr_varint(r);
+        bar->overlay = pr_varint(r);
+        bar->flags = pr_u8(r);
+        break;
+    case 1: bar->used = 0; break;
+    case 2: bar->percent = pr_f32(r); break;
+    case 3:
+        json = pr_string_alloc(r, 32767); s = net_text_format_json(json);
+        snprintf(bar->name, sizeof bar->name, "%s", s); free(s); free(json);
+        break;
+    case 4: bar->color = pr_varint(r); bar->overlay = pr_varint(r); break;
+    case 5: bar->flags = pr_u8(r); break;
+    default: break;
+    }
+}
+
+/* ================================================================== scoreboard (Scoreboard / ScorePlayerTeam) */
+static NetObjective *objective_find(const char *name, int create) {
+    NetObjective *slot = NULL;
+    for (int i = 0; i < NET_MAX_OBJECTIVES; i++) {
+        if (g_net.objectives[i].used) {
+            if (!strcmp(g_net.objectives[i].name, name)) return &g_net.objectives[i];
+        } else if (!slot) {
+            slot = &g_net.objectives[i];
+        }
+    }
+    if (!create || !slot) return NULL;
+    memset(slot, 0, sizeof *slot);
+    slot->used = 1;
+    snprintf(slot->name, sizeof slot->name, "%s", name);
+    return slot;
+}
+
+const NetObjective *net_objective(const char *name) { return name && name[0] ? objective_find(name, 0) : NULL; }
+
+const NetObjective *net_display_objective(int slot) {
+    if (slot < 0 || slot >= NET_DISPLAY_SLOTS || !g_net.display_slot[slot][0]) return NULL;
+    return objective_find(g_net.display_slot[slot], 0);
+}
+
+static NetScore *score_find(const char *entry, const char *objective, int create) {
+    NetScore *slot = NULL;
+    for (int i = 0; i < NET_MAX_SCORES; i++) {
+        if (g_net.scores[i].used) {
+            if (!strcmp(g_net.scores[i].entry, entry) && !strcmp(g_net.scores[i].objective, objective)) return &g_net.scores[i];
+        } else if (!slot) {
+            slot = &g_net.scores[i];
+        }
+    }
+    if (!create || !slot) return NULL;
+    memset(slot, 0, sizeof *slot);
+    slot->used = 1;
+    snprintf(slot->entry, sizeof slot->entry, "%s", entry);
+    snprintf(slot->objective, sizeof slot->objective, "%s", objective);
+    return slot;
+}
+
+int net_score_value(const char *entry, const char *objective, int *out) {
+    if (!entry || !objective) return 0;
+    NetScore *s = score_find(entry, objective, 0);
+    if (!s) return 0;
+    if (out) *out = s->value;
+    return 1;
+}
+
+/* String.compareToIgnoreCase for the ASCII range (score holders are player names / plain labels) */
+static int compare_ignore_case(const char *a, const char *b) {
+    for (;; a++, b++) {
+        int ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb || !ca) return ca - cb;
+    }
+}
+
+/* Score.SCORE_COMPARATOR: ascending by value, ties by name, reversed and case-insensitive */
+static int score_before(const NetScore *a, const NetScore *b) {
+    if (a->value != b->value) return a->value < b->value;
+    return compare_ignore_case(b->entry, a->entry) < 0;
+}
+
+/* GuiIngame.renderGameOverlay: the sidebar of the player's team colour (sidebar.team.<colour>) wins over "sidebar" */
+const NetObjective *net_sidebar_objective(void) {
+    const NetTeam *t = net_team_of(g_net.username);
+    if (t && t->color >= 0 && t->color < 16) {
+        const NetObjective *o = net_display_objective(3 + t->color);
+        if (o) return o;
+    }
+    return net_display_objective(1);
+}
+
+/* GuiIngame.renderScoreboard: getSortedScores (ascending), holders starting with '#' dropped, then - when more than
+ * 15 remain - Iterables.skip(filtered, sorted.size() - 15): the skip count uses the unfiltered size (vanilla quirk) */
+int net_sidebar_rows(const NetScore **rows, int max) {
+    const NetObjective *o = net_sidebar_objective();
+    if (!o || max <= 0) return 0;
+    const NetScore *all[NET_MAX_SCORES];
+    int total = 0, n = 0;
+    for (int i = 0; i < NET_MAX_SCORES; i++)
+        if (g_net.scores[i].used && !strcmp(g_net.scores[i].objective, o->name)) all[total++] = &g_net.scores[i];
+    for (int i = 1; i < total; i++) {   /* insertion sort */
+        const NetScore *k = all[i];
+        int j = i - 1;
+        while (j >= 0 && score_before(k, all[j])) { all[j + 1] = all[j]; j--; }
+        all[j + 1] = k;
+    }
+    const NetScore *filtered[NET_MAX_SCORES];
+    for (int i = 0; i < total; i++) if (all[i]->entry[0] != '#') filtered[n++] = all[i];
+    int skip = n > 15 ? total - 15 : 0;
+    if (skip > n) skip = n;
+    int out = 0;
+    for (int i = skip; i < n && out < max; i++) rows[out++] = filtered[i];
+    return out;
+}
+
+static NetTeam *team_find(const char *name, int create) {
+    NetTeam *slot = NULL;
+    for (int i = 0; i < NET_MAX_TEAMS; i++) {
+        if (g_net.teams[i].used) {
+            if (!strcmp(g_net.teams[i].name, name)) return &g_net.teams[i];
+        } else if (!slot) {
+            slot = &g_net.teams[i];
+        }
+    }
+    if (!create || !slot) return NULL;
+    memset(slot, 0, sizeof *slot);
+    slot->used = 1;
+    slot->color = 21;   /* TextFormatting.RESET */
+    snprintf(slot->name, sizeof slot->name, "%s", name);
+    return slot;
+}
+
+const NetTeam *net_team_of(const char *entry) {
+    if (!entry || !entry[0]) return NULL;
+    for (int i = 0; i < NET_MAX_TEAMS; i++) {
+        NetTeam *t = &g_net.teams[i];
+        if (!t->used) continue;
+        for (int k = 0; k < t->member_count; k++) if (!strcmp(t->members[k], entry)) return t;
+    }
+    return NULL;
+}
+
+/* ScorePlayerTeam.formatPlayerName: the team colour is part of the prefix (CommandScoreboard sets both) */
+const char *net_team_decorate(const char *entry, char *out, size_t n) {
+    const NetTeam *t = net_team_of(entry);
+    if (!t) snprintf(out, n, "%s", entry ? entry : "");
+    else snprintf(out, n, "%s%s%s", t->prefix, entry, t->suffix);
+    return out;
+}
+
+int net_below_name_text(const char *entry, char *out, size_t n) {
+    const NetObjective *o = net_display_objective(2);
+    int value;
+    if (!o || !net_score_value(entry, o->name, &value)) return 0;
+    snprintf(out, n, "%d %s", value, o->display);
+    return 1;
+}
+
+/* TextComponentScore fallback (net_protocol.c) */
+static const char *score_lookup(const char *entry, const char *objective) {
+    static char buf[16];
+    int value;
+    if (!net_score_value(entry, objective, &value)) return "";
+    snprintf(buf, sizeof buf, "%d", value);
+    return buf;
+}
+
+static void scoreboard_clear(void) {
+    memset(g_net.objectives, 0, sizeof g_net.objectives);
+    memset(g_net.scores, 0, sizeof g_net.scores);
+    memset(g_net.teams, 0, sizeof g_net.teams);
+    memset(g_net.display_slot, 0, sizeof g_net.display_slot);
+}
+
+static void handle_scoreboard_objective(PRead *r) {
+    char name[65], value[128] = "", type[65] = "";
+    pr_string(r, name, sizeof name, 16);
+    int mode = pr_u8(r);
+    if (mode == 0 || mode == 2) {
+        pr_string(r, value, sizeof value, 32);
+        pr_string(r, type, sizeof type, 16);
+    }
+    if (r->err || !name[0]) return;
+    if (mode == 1) {
+        NetObjective *o = objective_find(name, 0);
+        if (o) o->used = 0;
+        for (int i = 0; i < NET_MAX_SCORES; i++)
+            if (g_net.scores[i].used && !strcmp(g_net.scores[i].objective, name)) g_net.scores[i].used = 0;
+        for (int i = 0; i < NET_DISPLAY_SLOTS; i++)
+            if (!strcmp(g_net.display_slot[i], name)) g_net.display_slot[i][0] = 0;
+        return;
+    }
+    NetObjective *o = objective_find(name, 1);
+    if (!o) return;
+    snprintf(o->display, sizeof o->display, "%s", value);
+    o->render_type = !strcmp(type, "hearts");
+}
+
+static void handle_update_score(PRead *r) {
+    char entry[161], objective[65];
+    pr_string(r, entry, sizeof entry, 40);
+    int action = pr_varint(r);
+    pr_string(r, objective, sizeof objective, 16);
+    int value = action != 1 ? pr_varint(r) : 0;
+    if (r->err || !entry[0]) return;
+    if (action == 1) {
+        for (int i = 0; i < NET_MAX_SCORES; i++) {
+            NetScore *s = &g_net.scores[i];
+            if (s->used && !strcmp(s->entry, entry) && (!objective[0] || !strcmp(s->objective, objective))) s->used = 0;
+        }
+        return;
+    }
+    NetScore *s = score_find(entry, objective, 1);
+    if (s) s->value = value;
+}
+
+static void handle_display_objective(PRead *r) {
+    int pos = pr_u8(r);
+    char name[65];
+    pr_string(r, name, sizeof name, 16);
+    if (r->err || pos < 0 || pos >= NET_DISPLAY_SLOTS) return;
+    snprintf(g_net.display_slot[pos], sizeof g_net.display_slot[pos], "%s", name);
+}
+
+static void team_drop_member(const char *entry) {
+    for (int i = 0; i < NET_MAX_TEAMS; i++) {
+        NetTeam *t = &g_net.teams[i];
+        if (!t->used) continue;
+        for (int k = 0; k < t->member_count; k++)
+            if (!strcmp(t->members[k], entry)) {
+                memmove(t->members[k], t->members[k + 1], sizeof t->members[0] * (size_t)(t->member_count - k - 1));
+                t->member_count--;
+                k--;
+            }
+    }
+}
+
+static void handle_teams(PRead *r) {
+    char name[65];
+    pr_string(r, name, sizeof name, 16);
+    int mode = pr_u8(r);
+    if (r->err || !name[0]) return;
+    if (mode == 1) {
+        NetTeam *t = team_find(name, 0);
+        if (t) t->used = 0;
+        return;
+    }
+    NetTeam *t = team_find(name, mode == 0);
+    char display[128], prefix[64], suffix[64], vis[129], coll[129];
+    int flags = 0, color = 21;
+    if (mode == 0 || mode == 2) {
+        pr_string(r, display, sizeof display, 32);
+        pr_string(r, prefix, sizeof prefix, 16);
+        pr_string(r, suffix, sizeof suffix, 16);
+        flags = pr_u8(r);
+        pr_string(r, vis, sizeof vis, 32);
+        pr_string(r, coll, sizeof coll, 32);
+        color = pr_u8(r);
+        if (r->err) return;
+        if (t) {
+            snprintf(t->display, sizeof t->display, "%s", display);
+            snprintf(t->prefix, sizeof t->prefix, "%s", prefix);
+            snprintf(t->suffix, sizeof t->suffix, "%s", suffix);
+            snprintf(t->visibility, sizeof t->visibility, "%s", vis);
+            snprintf(t->collision, sizeof t->collision, "%s", coll);
+            t->friendly_flags = flags;
+            t->color = color;
+        }
+    }
+    if (mode == 0 || mode == 3 || mode == 4) {
+        int n = pr_varint(r);
+        for (int i = 0; i < n && !r->err; i++) {
+            char entry[161];
+            pr_string(r, entry, sizeof entry, 40);
+            if (r->err) return;
+            if (mode == 4) { team_drop_member(entry); continue; }
+            if (!t) continue;
+            team_drop_member(entry);   /* Scoreboard.addPlayerToTeam removes the player from its previous team */
+            if (t->member_count < NET_MAX_TEAM_MEMBERS) snprintf(t->members[t->member_count++], sizeof t->members[0], "%s", entry);
+        }
+    }
+}
+
+/* ================================================================== custom payloads (SPacketCustomPayload) */
+static void clear_trades(void) {
+    for (int i = 0; i < NET_MAX_TRADES; i++) {
+        stack_free(&g_net.trades[i].buy);
+        stack_free(&g_net.trades[i].buy2);
+        stack_free(&g_net.trades[i].sell);
+    }
+    g_net.trade_count = 0;
+    g_net.trade_window = 0;
+}
+
+/* MerchantRecipeList.readFromBuf */
+static void handle_trade_list(Game *g, PRead *r) {
+    int window = pr_i32(r);
+    int n = pr_u8(r);
+    NetTrade tmp[NET_MAX_TRADES];
+    memset(tmp, 0, sizeof tmp);
+    int count = 0;
+    for (int i = 0; i < n && !r->err; i++) {
+        ItemStack buy = pr_slot(r), sell = pr_slot(r), buy2 = stack_make(0, 0, 0);
+        if (pr_bool(r)) buy2 = pr_slot(r);
+        int disabled = pr_bool(r), uses = pr_i32(r), max_uses = pr_i32(r);
+        if (r->err || count >= NET_MAX_TRADES) {
+            stack_free(&buy); stack_free(&sell); stack_free(&buy2);
+            continue;
+        }
+        tmp[count].buy = buy; tmp[count].sell = sell; tmp[count].buy2 = buy2;
+        tmp[count].disabled = disabled; tmp[count].uses = uses; tmp[count].max_uses = max_uses;
+        count++;
+    }
+    if (r->err) {
+        for (int i = 0; i < count; i++) { stack_free(&tmp[i].buy); stack_free(&tmp[i].buy2); stack_free(&tmp[i].sell); }
+        return;
+    }
+    clear_trades();
+    memcpy(g_net.trades, tmp, sizeof tmp);
+    g_net.trade_count = count;
+    g_net.trade_window = window;
+    g_net.trade_serial++;
+    if (g_net_hooks.trade_list) g_net_hooks.trade_list(g, window);
+}
+
+static void handle_custom_payload(Game *g, PRead *r) {
+    char channel[32];
+    pr_string(r, channel, sizeof channel, 20);
+    if (r->err) return;
+    if (!strcmp(channel, "MC|Brand")) {
+        pr_string(r, g_net.server_brand, sizeof g_net.server_brand, 32767);
+    } else if (!strcmp(channel, "MC|TrList")) {
+        handle_trade_list(g, r);
+    } else if (!strcmp(channel, "MC|BOpen")) {
+        /* the server confirmed a right click with a written book (ItemWrittenBook.onItemRightClick) */
+        int hand = pr_varint(r);
+        Player *p = g->player;
+        if (r->err || !p || hand < 0 || hand > 1) return;
+        const ItemStack *held = hand == 1 ? &p->offhand : &p->main[p->current_item];
+        if (held->id != 387 || held->count <= 0) return;   /* Items.WRITTEN_BOOK */
+        g_net.books_opened++;
+        if (g_net_hooks.open_book) g_net_hooks.open_book(g, hand);
+    } else if (!strcmp(channel, "MC|StopSound")) {
+        char category[64] = "", sound[257] = "";
+        pr_string(r, category, sizeof category, 32767);
+        pr_string(r, sound, sizeof sound, 256);
+        if (!r->err && g_net_hooks.stop_sound) g_net_hooks.stop_sound(g, category, sound);
+    } else {
+        /* unknown channel (mods, MC|DebugPath, ...): PacketBuffer is released without reading it */
+        g_net.payloads_ignored++;
+    }
+}
+
+/* ================================================================== entities (NET_ENTITIES) */
+#ifdef NET_ENTITIES
+static int skip_metadata_value(PRead *r, int type) {
+    switch (type) {
+    case 0: case 6: pr_u8(r); break;
+    case 1: case 10: case 12: pr_varint(r); break;
+    case 2: pr_f32(r); break;
+    case 3: case 4: free(pr_string_alloc(r, 32767)); break;
+    case 5: { ItemStack s = pr_slot(r); stack_free(&s); break; }
+    case 7: pr_f32(r); pr_f32(r); pr_f32(r); break;
+    case 8: pr_i64(r); break;
+    case 9: if (pr_bool(r)) pr_i64(r); break;
+    case 11: if (pr_bool(r)) pr_ptr(r, 16); break;
+    case 13: nbt_free(pr_nbt(r)); break;
+    default: r->err = 1; return 0;
+    }
+    return !r->err;
+}
+
+static void read_metadata(PRead *r, Entity *e) {
+    for (;;) {
+        int index = pr_u8(r);
+        if (r->err || index == 255) return;
+        int type = pr_varint(r);
+        size_t start = r->pos;
+        if (!skip_metadata_value(r, type)) return;
+        if (e) entity_apply_metadata(e, index, type, r->data + start, r->pos - start);
+    }
+}
+
+static Entity *net_entity(Game *g, int id) {
+    if (g->player && g->player->e.id == id) return &g->player->e;
+    return world_entity_by_id(g->world, id);
+}
+
+/* WorldClient.addEntityToWorld + EntityTracker.updateServerPosition */
+static void add_network_entity(Game *g, Entity *e, int id, double x, double y, double z, float yaw, float pitch) {
+    if (!e) return;
+    entity_set_location_and_angles(e, x, y, z, yaw, pitch);
+    world_add_entity_id(g->world, e, id);   /* the server's id (keeps the world's id index consistent) */
+    entity_net_set_server_pos(e, x, y, z);
+}
+
+static void remove_network_entity(Game *g, int id) {
+    Entity *e = world_entity_by_id(g->world, id);
+    if (!e || (g->player && e == &g->player->e)) return;
+    world_remove_entity_ptr(g->world, e);
+    entity_free(e);
+}
+
+/* NetHandlerPlayClient.handleSpawnObject: object type (+ data for minecarts) -> entity registry name */
+static const char *object_entity_name(int type, int data) {
+    static const char *const MINECARTS[7] = {"minecraft:minecart", "minecraft:chest_minecart", "minecraft:furnace_minecart",
+        "minecraft:tnt_minecart", "minecraft:spawner_minecart", "minecraft:hopper_minecart", "minecraft:commandblock_minecart"};
+    switch (type) {
+    case 1: return "minecraft:boat";
+    case 2: return "minecraft:item";
+    case 3: return "minecraft:area_effect_cloud";
+    case 10: return data >= 0 && data < 7 ? MINECARTS[data] : MINECARTS[0];
+    case 50: return "minecraft:tnt";
+    case 51: return "minecraft:ender_crystal";
+    case 60: return "minecraft:arrow";
+    case 61: return "minecraft:snowball";
+    case 62: return "minecraft:egg";
+    case 63: return "minecraft:fireball";
+    case 64: return "minecraft:small_fireball";
+    case 65: return "minecraft:ender_pearl";
+    case 66: return "minecraft:wither_skull";
+    case 67: return "minecraft:shulker_bullet";
+    case 68: return "minecraft:llama_spit";
+    case 70: return "minecraft:falling_block";
+    case 71: return "minecraft:item_frame";
+    case 72: return "minecraft:eye_of_ender_signal";
+    case 73: return "minecraft:potion";
+    case 75: return "minecraft:xp_bottle";
+    case 76: return "minecraft:fireworks_rocket";
+    case 77: return "minecraft:leash_knot";
+    case 78: return "minecraft:armor_stand";
+    case 79: return "minecraft:evocation_fangs";
+    case 90: return "minecraft:fishing_bobber";
+    case 91: return "minecraft:spectral_arrow";
+    case 93: return "minecraft:dragon_fireball";
+    default: return NULL;
+    }
+}
+
+/* ParticleEmitter (EffectRenderer.emitParticleAtEntity): 16 tries inside a sphere around the middle of the entity,
+ * each particle moving outwards and slightly up; once from the constructor and then on the next two particle ticks */
+static struct { int entity, type, age; } g_emitters[32];
+
+static void emit_once(Game *g, int i) {
+    World *w = g->world;
+    Entity *e = w ? net_entity(g, g_emitters[i].entity) : NULL;
+    if (!e) { g_emitters[i].age = 0; return; }
+    for (int k = 0; k < 16; k++) {
+        double d0 = jr_next_float(&w->rand) * 2.0f - 1.0f, d1 = jr_next_float(&w->rand) * 2.0f - 1.0f;
+        double d2 = jr_next_float(&w->rand) * 2.0f - 1.0f;
+        if (d0 * d0 + d1 * d1 + d2 * d2 > 1.0) continue;
+        double x = e->posX + d0 * (double)e->width / 4.0;
+        double y = e->bb.minY + (double)(e->height / 2.0f) + d1 * (double)e->height / 4.0;
+        double z = e->posZ + d2 * (double)e->width / 4.0;
+        world_spawn_particle(w, g_emitters[i].type, x, y, z, d0, d1 + 0.2, d2, 0);
+    }
+    g_emitters[i].age--;
+}
+
+static void add_emitter(Game *g, int entity_id, int type) {
+    for (int i = 0; i < 32; i++)
+        if (g_emitters[i].age <= 0) {
+            g_emitters[i].entity = entity_id; g_emitters[i].type = type; g_emitters[i].age = 3;
+            emit_once(g, i);
+            return;
+        }
+}
+
+static void tick_emitters(Game *g) {
+    for (int i = 0; i < 32; i++) if (g_emitters[i].age > 0) emit_once(g, i);
+}
+
+static int handle_entity_packet(Game *g, int id, PRead *r) {
+    World *w = g->world;
+    switch (id) {
+    case SP_SPAWN_OBJECT: {
+        int eid = pr_varint(r);
+        uint8_t uuid[16]; pr_uuid(r, uuid);
+        int type = pr_i8(r);
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        float pitch = pr_i8(r) * 360 / 256.0f, yaw = pr_i8(r) * 360 / 256.0f;
+        int data = pr_i32(r);
+        int vx = pr_i16(r), vy = pr_i16(r), vz = pr_i16(r);
+        if (r->err) return 1;
+        remove_network_entity(g, eid);
+        const char *name = object_entity_name(type, data);
+        Entity *e = name ? entity_create_by_name(w, name) : NULL;
+        if (!e) return 1;
+        if (type == 70) e->fallTile = block_state_from_legacy(data & 4095, (data >> 12) & 15);
+        add_network_entity(g, e, eid, x, y, z, yaw, pitch);
+        if (type == 71 || type == 77) {
+            /* EntityItemFrame (data = horizontal facing) / EntityLeashKnot: placed on their block */
+            entity_net_init_hanging(e, (int)floor(x), (int)floor(y), (int)floor(z), type == 71 ? data : 0, NULL);
+            data = 0;
+        }
+        if (type == 90 || type == 63 || type == 64 || type == 66 || type == 67 || type == 70 || type == 73 || type == 75 || type == 93)
+            data = 0;   /* handleSpawnObject clears the data of these types before its velocity check */
+        if (data > 0 || type == 68) { e->motionX = vx / 8000.0; e->motionY = vy / 8000.0; e->motionZ = vz / 8000.0; }
+        return 1;
+    }
+    case SP_SPAWN_XP_ORB: {
+        int eid = pr_varint(r);
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        int value = pr_i16(r);
+        if (r->err) return 1;
+        remove_network_entity(g, eid);
+        Entity *e = entity_create_by_name(w, "minecraft:xp_orb");
+        add_network_entity(g, e, eid, x, y, z, 0, 0);
+        entity_set_int(e, "xp_orb.value", value);
+        return 1;
+    }
+    case SP_SPAWN_GLOBAL_ENTITY: {
+        int eid = pr_varint(r);
+        int type = pr_i8(r);
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        if (r->err || type != 1) return 1;
+        remove_network_entity(g, eid);
+        Entity *e = entity_create_by_name(w, "minecraft:lightning_bolt");
+        if (!e) return 1;
+        add_network_entity(g, e, eid, x, y, z, 0, 0);
+        /* EntityLightningBolt on the client: the flash / thunder only, fire and damage are server-side */
+        entity_set_int(e, "lightning.effect_only", 1);
+        entity_set_int(e, "lightning.state", 2);
+        entity_set_int(e, "lightning.living_time", jr_next_int_n(&w->rand, 3) + 1);
+        entity_set_int(e, "lightning.seed", jr_next_int(&w->rand));
+        return 1;
+    }
+    case SP_SPAWN_MOB: {
+        int eid = pr_varint(r);
+        uint8_t uuid[16]; pr_uuid(r, uuid);
+        int type = pr_varint(r);
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        float yaw = pr_i8(r) * 360 / 256.0f, pitch = pr_i8(r) * 360 / 256.0f, head = pr_i8(r) * 360 / 256.0f;
+        int vx = pr_i16(r), vy = pr_i16(r), vz = pr_i16(r);
+        if (r->err) return 1;
+        remove_network_entity(g, eid);
+        Entity *e = entity_create_by_legacy_id(w, type, 0);
+        add_network_entity(g, e, eid, x, y, z, yaw, pitch);
+        if (e) {
+            /* handleSpawnMob: body and head yaw both come from the head pitch byte */
+            e->rotationYawHead = e->prevRotationYawHead = head;
+            e->renderYawOffset = e->prevRenderYawOffset = head;
+            e->motionX = vx / 8000.0; e->motionY = vy / 8000.0; e->motionZ = vz / 8000.0;
+        }
+        read_metadata(r, e);
+        return 1;
+    }
+    case SP_SPAWN_PAINTING: {
+        int eid = pr_varint(r);
+        uint8_t uuid[16]; pr_uuid(r, uuid);
+        char title[32]; pr_string(r, title, sizeof title, 13);
+        int x, y, z; pr_position(r, &x, &y, &z);
+        int facing = pr_u8(r);
+        if (r->err) return 1;
+        remove_network_entity(g, eid);
+        Entity *e = entity_create_by_name(w, "minecraft:painting");
+        if (!e) return 1;
+        add_network_entity(g, e, eid, x + 0.5, y + 0.5, z + 0.5, (float)(facing * 90), 0);
+        entity_net_init_hanging(e, x, y, z, facing, title);   /* EntityPainting(world, pos, facing, title) */
+        return 1;
+    }
+    case SP_SPAWN_PLAYER: {
+        int eid = pr_varint(r);
+        uint8_t uuid[16]; pr_uuid(r, uuid);
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        float yaw = pr_i8(r) * 360 / 256.0f, pitch = pr_i8(r) * 360 / 256.0f;
+        if (r->err) return 1;
+        remove_network_entity(g, eid);
+        Entity *e = entity_create_by_name(w, "minecraft:player");   /* EntityOtherPlayerMP: kind ENT_PLAYER, player NULL */
+        if (e) {
+            e->eyeHeight = 1.62f;
+            e->uuid_most = e->uuid_least = 0;
+            for (int i = 0; i < 8; i++) {
+                e->uuid_most = (int64_t)(((uint64_t)e->uuid_most << 8) | uuid[i]);
+                e->uuid_least = (int64_t)(((uint64_t)e->uuid_least << 8) | uuid[8 + i]);
+            }
+        }
+        add_network_entity(g, e, eid, x, y, z, yaw, pitch);
+        if (e) e->rotationYawHead = e->prevRotationYawHead = e->renderYawOffset = e->prevRenderYawOffset = yaw;
+        read_metadata(r, e);
+        return 1;
+    }
+    case SP_ANIMATION: {
+        size_t start = r->pos;
+        int eid = pr_varint(r);
+        if (g->player && eid == g->player->e.id) { r->pos = start; return 0; }   /* local player (wake up): handle_play */
+        Entity *e = net_entity(g, eid);
+        int anim = pr_u8(r);
+        if (!e || r->err) return 1;
+        if (anim == 0 || anim == 3) { e->swingProgressInt = -1; e->isSwingInProgress = 1; e->swinging_hand = anim == 3; }
+        else if (anim == 1) { e->hurtTime = e->maxHurtTime = 10; }
+        else if (anim == 4 || anim == 5) add_emitter(g, eid, anim == 4 ? PT_CRIT : PT_CRIT_MAGIC);   /* critical / sharpness hit */
+        return 1;
+    }
+    case SP_ENTITY: pr_varint(r); return 1;
+    case SP_ENTITY_REL_MOVE: case SP_ENTITY_LOOK_MOVE: case SP_ENTITY_LOOK: {
+        Entity *e = net_entity(g, pr_varint(r));
+        int dx = 0, dy = 0, dz = 0;
+        if (id != SP_ENTITY_LOOK) { dx = pr_i16(r); dy = pr_i16(r); dz = pr_i16(r); }
+        float yaw = 0, pitch = 0;
+        if (id != SP_ENTITY_REL_MOVE) { yaw = pr_i8(r) * 360 / 256.0f; pitch = pr_i8(r) * 360 / 256.0f; }
+        int on_ground = pr_bool(r);
+        if (!e || r->err || (g->player && e == &g->player->e)) return 1;
+        entity_net_move_relative(e, dx, dy, dz, id != SP_ENTITY_REL_MOVE, yaw, pitch, on_ground);   /* serverPos += d, interpolate */
+        return 1;
+    }
+    case SP_ENTITY_TELEPORT: {
+        Entity *e = net_entity(g, pr_varint(r));
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        float yaw = pr_i8(r) * 360 / 256.0f, pitch = pr_i8(r) * 360 / 256.0f;
+        int on_ground = pr_bool(r);
+        if (!e || r->err || (g->player && e == &g->player->e)) return 1;
+        entity_net_teleport(e, x, y, z, yaw, pitch, on_ground);
+        return 1;
+    }
+    case SP_ENTITY_HEAD_LOOK: {
+        Entity *e = net_entity(g, pr_varint(r));
+        float yaw = pr_i8(r) * 360 / 256.0f;
+        if (e && !r->err) e->rotationYawHead = yaw;
+        return 1;
+    }
+    case SP_ENTITY_VELOCITY: {
+        Entity *e = net_entity(g, pr_varint(r));
+        int vx = pr_i16(r), vy = pr_i16(r), vz = pr_i16(r);
+        if (e && !r->err) { e->motionX = vx / 8000.0; e->motionY = vy / 8000.0; e->motionZ = vz / 8000.0; }
+        return 1;
+    }
+    case SP_DESTROY_ENTITIES: {
+        int n = pr_varint(r);
+        for (int i = 0; i < n && !r->err; i++) remove_network_entity(g, pr_varint(r));
+        return 1;
+    }
+    case SP_ENTITY_METADATA: {
+        Entity *e = net_entity(g, pr_varint(r));
+        read_metadata(r, e);
+        return 1;
+    }
+    case SP_ENTITY_EQUIPMENT: {
+        Entity *e = net_entity(g, pr_varint(r));
+        int slot = pr_varint(r);
+        ItemStack st = pr_slot(r);
+        if (e && !r->err) entity_set_equipment(e, slot, st);
+        else stack_free(&st);
+        return 1;
+    }
+    case SP_ENTITY_STATUS: {
+        size_t start = r->pos;
+        Entity *e = net_entity(g, pr_i32(r));
+        int op = pr_i8(r);
+        if (r->err || !e || e->player) { r->pos = start; return 0; }   /* the local player's statuses: handle_play */
+        if (e->lv && (op == 2 || op == 33 || op == 36 || op == 37)) {
+            /* EntityLivingBase.handleStatusUpdate: hurt animation (hurt sounds are not played) */
+            e->limbSwingAmount = 1.5f;
+            e->hurtResistantTime = 20;
+            e->hurtTime = e->maxHurtTime = 10;
+            e->attackedAtYaw = 0.0f;
+        } else if (e->lv && op == 3) {
+            e->health = 0.0f;   /* death animation; the corpse is removed after 20 ticks */
+        } else if (op == 4 && entity_is_type(e, "evocation_fangs")) {
+            /* EntityEvokerFangs.handleStatusUpdate(4): the bite starts (attack sound unless silent, client countdown) */
+            entity_set_int(e, "fangs.client_side_attack_started", 1);
+        } else {
+            world_set_entity_state(e, op);
+        }
+        return 1;
+    }
+    case SP_COLLECT_ITEM: {
+        int item = pr_varint(r);
+        pr_varint(r);
+        pr_varint(r);
+        Entity *e = world_entity_by_id(w, item);
+        if (e && !r->err) {
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, e->kind == ENT_XP_ORB ? "entity.experience_orb.pickup" : "entity.item.pickup",
+                             SC_PLAYERS, e->kind == ENT_XP_ORB ? 0.1f : 0.2f,
+                             (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * (e->kind == ENT_XP_ORB ? 0.35f : 1.4f) + (e->kind == ENT_XP_ORB ? 0.9f : 2.0f));
+            remove_network_entity(g, item);
+        }
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+#endif
+
+/* ================================================================== play packets */
+static void handle_join_game(Game *g, PRead *r) {
+    int eid = pr_i32(r);
+    int gm = pr_u8(r);
+    int hardcore = (gm & 8) != 0;
+    gm &= ~8;
+    int dim = pr_i32(r);
+    int difficulty = pr_u8(r);
+    int max_players = pr_u8(r);
+    char level_type[17];
+    pr_string(r, level_type, sizeof level_type, 16);
+    int reduced = pr_bool(r);
+    if (r->err) { net_disconnect(g, "Malformed Join Game packet"); return; }
+    if (g->world) destroy_world(g, g->world, 1);
+    reset_session_state();
+    g_net.entity_id = eid;
+    g_net.dimension = dim;
+    g_net.max_players = max_players;
+    g_net.hardcore = hardcore;
+    g_net.difficulty = difficulty;
+    g_net.reduced_debug = reduced;
+    snprintf(g_net.level_type, sizeof g_net.level_type, "%s", level_type);
+    World *w = create_remote_world(g, dim, gm, difficulty, hardcore, level_type);
+    g->world = w;
+    Player *p = player_create(w);
+    world_remove_entity_ptr(w, &p->e);       /* re-register under the server's entity id */
+    world_add_entity_id(w, &p->e, eid);
+    p->e.dimension = dim;
+    player_set_game_type(p, gm > 3 ? 0 : gm);
+    g_net.server_flying = p->is_flying;   /* the server derives the same capabilities from the game mode */
+    entity_set_position(&p->e, 8.5, 64.0, 8.5);
+    g->player = p;
+    log_info("net: joined game: entity %d, dimension %d, game mode %d, difficulty %d, level type %s", eid, dim, gm, difficulty, level_type);
+    if (g_net_hooks.world_created) g_net_hooks.world_created(g, w);
+    send_brand_and_settings();
+}
+
+static void handle_respawn(Game *g, PRead *r) {
+    int dim = pr_i32(r);
+    int difficulty = pr_u8(r);
+    int gm = pr_u8(r);
+    char level_type[17];
+    pr_string(r, level_type, sizeof level_type, 16);
+    if (r->err || !g->world || !g->player) return;
+    Player *p = g->player;
+    if (dim != g_net.dimension) {
+        g_net.done_loading_terrain = 0;
+        World *ow = g->world;
+        World *nw = create_remote_world(g, dim, gm, difficulty, ow->info.hardcore, level_type);
+        nw->on_block_change = ow->on_block_change;
+        nw->on_light_change = ow->on_light_change;
+        nw->listener_ctx = ow->listener_ctx;
+        world_remove_entity_ptr(ow, &p->e);
+        g->world = NULL;
+        destroy_world(g, ow, 0);
+        g->world = nw;
+        world_add_entity_id(nw, &p->e, g_net.entity_id);
+        p->e.dimension = dim;
+        g_net.dimension = dim;
+        clear_window();
+        if (g_net_hooks.world_created) g_net_hooks.world_created(g, nw);
+    }
+    /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP */
+    g->world->info.difficulty = difficulty;
+    p->dead = 0;
+    p->e.isDead = 0;
+    p->e.health = 20.0f;
+    p->e.deathTime = 0;
+    p->e.hurtTime = 0;
+    p->e.fire = 0;
+    p->e.fallDistance = 0;
+    p->e.motionX = p->e.motionY = p->e.motionZ = 0;
+    p->is_hitting = 0;
+    player_set_game_type(p, gm > 3 ? 0 : gm);
+    g_net.server_flying = p->is_flying;
+    g_net.have_last = 0;
+}
+
+static void handle_player_pos_look(Game *g, PRead *r) {
+    double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+    float yaw = pr_f32(r), pitch = pr_f32(r);
+    int flags = pr_u8(r);
+    int teleport_id = pr_varint(r);
+    Player *p = g->player;
+    if (r->err || !p) return;
+    Entity *e = &p->e;
+    if (flags & 0x01) x += e->posX; else e->motionX = 0;
+    if (flags & 0x02) y += e->posY; else e->motionY = 0;
+    if (flags & 0x04) z += e->posZ; else e->motionZ = 0;
+    if (flags & 0x08) yaw += e->rotationYaw;       /* Y_ROT */
+    if (flags & 0x10) pitch += e->rotationPitch;   /* X_ROT */
+    /* Entity.setPositionAndRotation */
+    e->prevPosX = x; e->prevPosY = y; e->prevPosZ = z;
+    entity_set_position(e, x, y, z);
+    e->lastTickPosX = x; e->lastTickPosY = y; e->lastTickPosZ = z;
+    pitch = pitch < -90.0f ? -90.0f : pitch > 90.0f ? 90.0f : pitch;
+    e->rotationYaw = e->prevRotationYaw = fmodf(yaw, 360.0f);
+    e->rotationPitch = e->prevRotationPitch = fmodf(pitch, 360.0f);
+    Buf b = {0};
+    pw_varint(&b, teleport_id);
+    send_packet(CP_CONFIRM_TELEPORT, &b);
+    g_net.teleports_confirmed++;
+    b = (Buf){0};
+    pw_f64(&b, e->posX);
+    pw_f64(&b, e->bb.minY);
+    pw_f64(&b, e->posZ);
+    pw_f32(&b, e->rotationYaw);
+    pw_f32(&b, e->rotationPitch);
+    pw_bool(&b, 0);
+    send_packet(CP_PLAYER_POSITION_ROTATION, &b);
+    if (!g_net.done_loading_terrain) {
+        g_net.done_loading_terrain = 1;
+        if (g_net_hooks.terrain_loaded) g_net_hooks.terrain_loaded(g);
+    }
+}
+
+static void handle_chat(Game *g, PRead *r) {
+    char *json = pr_string_alloc(r, 32767);
+    int type = pr_i8(r);
+    NetTextEvent events[16];
+    int event_count = 0;
+    char *text = net_text_format_events(json, events, 16, &event_count);
+    free(json);
+    g_net.chat_received++;
+    snprintf(g_net.last_chat, sizeof g_net.last_chat, "%s", text);
+    if (g_net_hooks.chat_events) g_net_hooks.chat_events(g, type, text, events, event_count);
+    if (g_net_hooks.chat) {
+        g_net_hooks.chat(g, type, text);
+    } else if (type == 2) {
+        if (g_net_hooks.overlay_message) g_net_hooks.overlay_message(g, text);
+        else { snprintf(g->title_overlay, sizeof g->title_overlay, "%s", text); g->title_overlay_time = 60; }
+    } else {
+        game_chat(g, "%s", text);
+    }
+    free(text);
+}
+
+/* GuiIngame.displayTitle, including its quirks: the fields of a TIMES-less packet read as 0, so CLEAR zeroes the
+ * fade times (a later title stays invisible until the server sends TIMES again), and RESET keeps the subtitle. */
+static void display_title(Game *g, const char *title, const char *subtitle, int fade_in, int stay, int fade_out) {
+    if (!title && !subtitle && fade_in < 0 && stay < 0 && fade_out < 0) {
+        g_net.title[0] = g_net.subtitle[0] = 0;
+        g_net.title_ticks = 0;
+    } else if (title) {
+        snprintf(g_net.title, sizeof g_net.title, "%s", title);
+        g_net.title_ticks = g_net.title_fade_in + g_net.title_stay + g_net.title_fade_out;
+    } else if (subtitle) {
+        snprintf(g_net.subtitle, sizeof g_net.subtitle, "%s", subtitle);
+    } else {
+        if (fade_in >= 0) g_net.title_fade_in = fade_in;
+        if (stay >= 0) g_net.title_stay = stay;
+        if (fade_out >= 0) g_net.title_fade_out = fade_out;
+        if (g_net.title_ticks > 0) g_net.title_ticks = g_net.title_fade_in + g_net.title_stay + g_net.title_fade_out;
+    }
+    if (g_net_hooks.display_title) g_net_hooks.display_title(g, title, subtitle, fade_in, stay, fade_out);
+}
+
+static void handle_title(Game *g, PRead *r) {
+    int action = pr_varint(r);
+    char *json, *s;
+    switch (action) {
+    case 0: case 1: case 2:
+        json = pr_string_alloc(r, 32767);
+        s = net_text_format_json(json);
+        if (!r->err) {
+            if (action == 0) display_title(g, s, NULL, -1, -1, -1);
+            else if (action == 1) display_title(g, NULL, s, -1, -1, -1);
+            else if (g_net_hooks.overlay_message) g_net_hooks.overlay_message(g, s);   /* setOverlayMessage(s, false) */
+            else { snprintf(g->title_overlay, sizeof g->title_overlay, "%s", s); g->title_overlay_time = 60; }
+        }
+        free(s); free(json);
+        break;
+    case 3: {
+        int a = pr_i32(r), b = pr_i32(r), c = pr_i32(r);
+        if (!r->err) display_title(g, NULL, NULL, a, b, c);
+        break;
+    }
+    case 4:
+        display_title(g, NULL, NULL, 0, 0, 0);          /* CLEAR */
+        break;
+    case 5:                                             /* RESET: displayTitle("", "", -1, -1, -1) + default times */
+        display_title(g, "", "", -1, -1, -1);
+        g_net.title_fade_in = 10; g_net.title_stay = 70; g_net.title_fade_out = 20;
+        if (g_net_hooks.display_title) g_net_hooks.display_title(g, NULL, NULL, 10, 70, 20);
+        break;
+    default: break;
+    }
+}
+
+static void handle_change_game_state(Game *g, PRead *r) {
+    int state = pr_u8(r);
+    float value = pr_f32(r);
+    World *w = g->world;
+    Player *p = g->player;
+    if (r->err || !p) return;
+    int iv = (int)floor(value + 0.5f);
+    switch (state) {
+    case 0: game_chat(g, "%s", tr("tile.bed.notValid", "Your home bed was missing or obstructed")); break;
+    case 1: w->info.raining = 1; w->rain_strength = w->prev_rain_strength = 0.0f; break;
+    case 2: w->info.raining = 0; w->rain_strength = w->prev_rain_strength = 1.0f; break;
+    case 3: player_set_game_type(p, iv < 0 || iv > 3 ? 0 : iv); w->info.game_type = p->game_type; break;
+    case 4:
+        /* 0: respawn right away behind GuiDownloadTerrain; 1: GuiWinGame, which respawns when closed; others: nothing */
+        if (iv == 1) {
+            if (g_net_hooks.show_credits) g_net_hooks.show_credits(g);
+            else net_send_respawn();
+        } else if (iv == 0) {
+            net_send_respawn();
+            if (g_net_hooks.download_terrain) g_net_hooks.download_terrain(g);
+        }
+        break;
+    case 6:
+        world_play_sound(w, NULL, p->e.posX, p->e.posY + player_get_eye_height(p), p->e.posZ, "entity.arrow.hit_player", SC_PLAYERS, 0.18f, 0.45f);
+        break;
+    case 7: w->rain_strength = w->prev_rain_strength = value; break;
+    case 8: w->thunder_strength = w->prev_thunder_strength = value; break;
+    case 10:
+        world_spawn_particle(w, PT_MOB_APPEARANCE, p->e.posX, p->e.posY, p->e.posZ, 0, 0, 0, 0);
+        world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.elder_guardian.curse", SC_HOSTILE, 1.0f, 1.0f);
+        break;
+    default: break;
+    }
+}
+
+/* SPacketMaps -> maps.c (MapItemRenderer sees the new colours on the next frame) */
+static void handle_map(Game *g, PRead *r) {
+    int id = pr_varint(r);
+    int scale = pr_i8(r);
+    int tracking = pr_bool(r);
+    int deco_count = pr_varint(r);
+    if (r->err || deco_count < 0 || deco_count > 256) return;
+    uint8_t deco[256 * 3];
+    for (int i = 0; i < deco_count && !r->err; i++) {
+        deco[i * 3] = (uint8_t)pr_u8(r);               /* type << 4 | rotation */
+        deco[i * 3 + 1] = (uint8_t)pr_i8(r);
+        deco[i * 3 + 2] = (uint8_t)pr_i8(r);
+    }
+    int columns = pr_u8(r), rows = 0, min_x = 0, min_z = 0;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (columns > 0) {
+        rows = pr_u8(r);
+        min_x = pr_u8(r);
+        min_z = pr_u8(r);
+        data = pr_bytearray(r, &len, 16384);
+        if (!data || len < (size_t)columns * (size_t)rows) { free(data); return; }
+    }
+    if (!r->err && g->world) {
+        maps_apply_packet(g->world, id, scale, tracking, deco, deco_count, min_x, min_z, columns, rows, data);
+        g_net.maps_received++;
+    }
+    free(data);
+}
+
+static void json_quoted(Buf *b, const char *s) {
+    buf_push(b, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') { buf_push(b, "\\", 1); buf_push(b, (const char *)p, 1); }
+        else if (*p < 0x20) { char e[8]; snprintf(e, sizeof e, "\\u%04x", *p); buf_push(b, e, 6); }
+        else buf_push(b, (const char *)p, 1);
+    }
+    buf_push(b, "\"", 1);
+}
+
+/* SPacketAdvancementInfo. The advancement definitions are not used (the client loads the same files from the jar):
+ * only the progress is applied, through the vanilla progress JSON that advancements.c already parses. */
+static void handle_advancement_info(PRead *r) {
+    int first_sync = pr_bool(r);
+    int n = pr_varint(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        free(pr_string_alloc(r, 32767));                       /* id */
+        if (pr_bool(r)) free(pr_string_alloc(r, 32767));        /* parent id */
+        if (pr_bool(r)) {                                       /* DisplayInfo */
+            free(pr_string_alloc(r, 32767));                    /* title component */
+            free(pr_string_alloc(r, 32767));                    /* description component */
+            ItemStack icon = pr_slot(r);
+            stack_free(&icon);
+            pr_varint(r);                                       /* FrameType */
+            int flags = pr_i32(r);
+            if (flags & 1) free(pr_string_alloc(r, 32767));      /* background texture */
+            pr_f32(r); pr_f32(r);                                /* tree x / y */
+        }
+        int criteria = pr_varint(r);
+        for (int k = 0; k < criteria && !r->err; k++) free(pr_string_alloc(r, 32767));
+        int reqs = pr_varint(r);
+        for (int k = 0; k < reqs && !r->err; k++) {
+            int m = pr_varint(r);
+            for (int j = 0; j < m && !r->err; j++) free(pr_string_alloc(r, 32767));
+        }
+    }
+    int removed = pr_varint(r);
+    for (int i = 0; i < removed && !r->err; i++) free(pr_string_alloc(r, 32767));
+    int progress = pr_varint(r);
+    if (r->err || progress < 0) return;
+    if (first_sync) adv_reset_progress();
+    Buf json = {0};
+    buf_push(&json, "{", 1);
+    int written = 0;
+    for (int i = 0; i < progress && !r->err; i++) {
+        char *id = pr_string_alloc(r, 32767);
+        int criteria = pr_varint(r);
+        Buf entry = {0};
+        int obtained = 0, total = 0;
+        for (int k = 0; k < criteria && !r->err; k++) {
+            char *name = pr_string_alloc(r, 32767);
+            total++;
+            if (pr_bool(r)) {
+                int64_t millis = pr_i64(r);
+                char stamp[64];
+                if (!adv_format_date(millis / 1000, stamp, sizeof stamp)) snprintf(stamp, sizeof stamp, "1970-01-01 00:00:00 +0000");
+                if (obtained) buf_push(&entry, ",", 1);
+                json_quoted(&entry, name);
+                buf_push(&entry, ":", 1);
+                json_quoted(&entry, stamp);
+                obtained++;
+            }
+            free(name);
+        }
+        if (!r->err && obtained > 0) {
+            if (written) buf_push(&json, ",", 1);
+            json_quoted(&json, id);
+            buf_push(&json, ":{\"criteria\":{", 13);
+            buf_push(&json, entry.data, entry.len);
+            buf_push(&json, "},\"done\":", 9);
+            buf_push(&json, obtained >= total ? "true}" : "false}", obtained >= total ? 5 : 6);
+            written++;
+            g_net.advancements_received++;
+        }
+        buf_free(&entry);
+        free(id);
+    }
+    buf_push(&json, "}", 1);
+    buf_push(&json, "", 1);
+    if (written) adv_progress_from_json((const char *)json.data);
+    buf_free(&json);
+}
+
+static void handle_play(Game *g, int id, PRead *r) {
+    World *w = g->world;
+    Player *p = g->player;
+    if (!w && id != SP_JOIN_GAME && id != SP_DISCONNECT && id != SP_KEEP_ALIVE && id != SP_CUSTOM_PAYLOAD &&
+        id != SP_PLAYER_LIST_ITEM && id != SP_SERVER_DIFFICULTY && id != SP_PLAYER_LIST_HEADER_FOOTER && id != SP_BOSS_BAR &&
+        id != SP_CHAT && id != SP_SCOREBOARD_OBJECTIVE && id != SP_UPDATE_SCORE && id != SP_DISPLAY_OBJECTIVE &&
+        id != SP_TEAMS && id != SP_TAB_COMPLETE && id != SP_STATISTICS && id != SP_ADVANCEMENT_INFO &&
+        id != SP_SELECT_ADVANCEMENT_TAB)
+        return;   /* world-bound packet before Join Game */
+#ifdef NET_ENTITIES
+    if (w && handle_entity_packet(g, id, r)) return;
+#endif
+    switch (id) {
+    case SP_JOIN_GAME: handle_join_game(g, r); break;
+    case SP_KEEP_ALIVE: {
+        int64_t k = pr_i64(r);
+        Buf b = {0};
+        pw_i64(&b, k);
+        send_packet(CP_KEEP_ALIVE, &b);
+        g_net.keep_alives_answered++;
+        break;
+    }
+    case SP_DISCONNECT: {
+        char *json = pr_string_alloc(r, 32767);
+        disconnect_json(g, json);
+        free(json);
+        break;
+    }
+    case SP_CHUNK_DATA: handle_chunk_data(g, r); break;
+    case SP_UNLOAD_CHUNK: {
+        int cx = pr_i32(r), cz = pr_i32(r);
+        if (r->err) break;
+        Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+        if (c) {
+            c->is_modified = 0;
+            world_mark_render_dirty(w, cx * 16, 0, cz * 16, cx * 16 + 15, 255, cz * 16 + 15);
+            world_unload_chunk(w, cx, cz);
+        }
+        break;
+    }
+    case SP_BLOCK_CHANGE: {
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        int32_t st = pr_varint(r);
+        if (!r->err) set_block_remote(w, x, y, z, st);
+        break;
+    }
+    case SP_MULTI_BLOCK_CHANGE: {
+        int cx = pr_i32(r), cz = pr_i32(r);
+        int n = pr_varint(r);
+        for (int i = 0; i < n && !r->err; i++) {
+            int h = pr_u8(r), yy = pr_u8(r);
+            int32_t st = pr_varint(r);
+            if (r->err) break;
+            set_block_remote(w, cx * 16 + ((h >> 4) & 15), yy, cz * 16 + (h & 15), st);
+        }
+        break;
+    }
+    case SP_SPAWN_POSITION: {
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        if (r->err) break;
+        p->spawn_x = x; p->spawn_y = y; p->spawn_z = z;
+        p->has_spawn = 1;
+        p->spawn_forced = 1;
+        w->info.spawn_x = x; w->info.spawn_y = y; w->info.spawn_z = z;
+        break;
+    }
+    case SP_TIME_UPDATE: {
+        int64_t total = pr_i64(r), time = pr_i64(r);
+        if (r->err) break;
+        w->info.total_time = total;
+        /* WorldClient.setWorldTime: negative time = doDaylightCycle false */
+        if (time < 0) { w->info.world_time = -time; g_net.daylight_cycle = 0; }
+        else { w->info.world_time = time; g_net.daylight_cycle = 1; }
+        break;
+    }
+    case SP_PLAYER_POS_LOOK: handle_player_pos_look(g, r); break;
+    case SP_PLAYER_ABILITIES: {
+        int flags = pr_i8(r);
+        float fly = pr_f32(r), walk = pr_f32(r);
+        if (r->err) break;
+        p->disable_damage = (flags & 1) != 0;
+        p->is_flying = (flags & 2) != 0;
+        g_net.server_flying = p->is_flying;
+        p->allow_flying = (flags & 4) != 0;
+        p->is_creative = (flags & 8) != 0;
+        p->fly_speed = fly;
+        p->walk_speed = walk;
+        break;
+    }
+    case SP_HELD_ITEM_CHANGE: {
+        int slot = pr_i8(r);
+        if (!r->err && slot >= 0 && slot < 9) p->current_item = slot;
+        break;
+    }
+    case SP_SET_SLOT: {
+        int window = pr_i8(r);
+        int slot = pr_i16(r);
+        ItemStack st = pr_slot(r);
+        if (r->err) { stack_free(&st); break; }
+        if (window == -1) set_stack(&p->cursor, st);
+        else if (window == -2) {
+            ItemStack *dst = slot >= 0 && slot < INV_MAIN ? &p->main[slot] : slot >= 36 && slot < 40 ? &p->armor[slot - 36] : slot == 40 ? &p->offhand : NULL;
+            if (dst) set_stack(dst, st); else stack_free(&st);
+        } else {
+            if (window == 0 && slot >= 36 && slot < 45 && !stack_empty(&st)) {
+                /* handleSetSlot: a hotbar stack that appeared or grew bobs for 5 frames (pick-up animation) */
+                const ItemStack *old = &p->main[slot - 36];
+                if (stack_empty(old) || old->count < st.count) st.animations_to_go = 5;
+            }
+            window_set(p, window, slot, st);
+        }
+        if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
+        break;
+    }
+    case SP_WINDOW_ITEMS: {
+        int window = pr_u8(r);
+        int n = pr_i16(r);
+        for (int i = 0; i < n && !r->err; i++) {
+            ItemStack st = pr_slot(r);
+            if (r->err) { stack_free(&st); break; }
+            window_set(p, window, i, st);
+        }
+        if (window != 0 && window == g_net.window_id && n <= NET_MAX_WINDOW_SLOTS) g_net.window_item_count = n;
+        if (g_net_hooks.window_items_changed) g_net_hooks.window_items_changed(g, window);
+        break;
+    }
+    case SP_OPEN_WINDOW: {
+        int window = pr_u8(r);
+        char type[64];
+        pr_string(r, type, sizeof type, 32);
+        char *json = pr_string_alloc(r, 32767);
+        int slots = pr_u8(r);
+        int entity = !strcmp(type, "EntityHorse") ? pr_i32(r) : 0;
+        char *title = net_text_format_json(json);
+        free(json);
+        if (!r->err) {
+            clear_window();
+            g_net.window_id = window;
+            snprintf(g_net.window_type, sizeof g_net.window_type, "%s", type);
+            snprintf(g_net.window_title, sizeof g_net.window_title, "%s", title);
+            g_net.window_slot_count = slots;
+            g_net.window_entity_id = entity;
+            if (g_net_hooks.open_window) g_net_hooks.open_window(g, window, type, title, slots, entity);
+        }
+        free(title);
+        break;
+    }
+    case SP_CLOSE_WINDOW:
+        pr_u8(r);
+        clear_window();
+        if (p) stack_free(&p->cursor);   /* EntityPlayerSP.closeScreenAndDropStack: the cursor stack is discarded */
+        if (g_net_hooks.close_window) g_net_hooks.close_window(g);
+        break;
+    case SP_WINDOW_PROPERTY: {
+        int window = pr_u8(r), prop = pr_i16(r), value = pr_i16(r);
+        if (r->err) break;
+        if (window == g_net.window_id && prop >= 0 && prop < 16) g_net.window_props[prop] = value;
+        if (g_net_hooks.window_property) g_net_hooks.window_property(g, window, prop, value);
+        break;
+    }
+    case SP_CONFIRM_TRANSACTION: {
+        int window = pr_u8(r), action = pr_i16(r), accepted = pr_bool(r);
+        if (!r->err && !accepted && (window == 0 || window == g_net.window_id)) net_send_confirm_transaction(window, action, 1);
+        break;
+    }
+    case SP_UPDATE_HEALTH: {
+        float health = pr_f32(r);
+        int food = pr_varint(r);
+        float sat = pr_f32(r);
+        if (r->err) break;
+        if (health < p->e.health) { p->last_damage_ticks = 0; p->e.hurtTime = p->e.maxHurtTime = 10; }
+        p->e.health = health;
+        p->food.food_level = food;
+        p->food.saturation = sat;
+        if (health <= 0.0f) p->dead = 1;
+        break;
+    }
+    case SP_SET_EXPERIENCE: {
+        float bar = pr_f32(r);
+        int level = pr_varint(r), total = pr_varint(r);
+        if (r->err) break;
+        p->xp = bar; p->xp_level = level; p->xp_total = total;
+        break;
+    }
+    case SP_CHAT: handle_chat(g, r); break;
+    case SP_EXPLOSION: handle_explosion(g, r); break;
+    case SP_EFFECT: {
+        int type = pr_i32(r);
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        int data = pr_i32(r);
+        int server_wide = pr_bool(r);
+        if (r->err) break;
+        if (!server_wide) { world_play_event(w, NULL, type, x, y, z, data); break; }
+        /* World.playBroadcastSound -> RenderGlobal.broadcastSound: heard at full volume from 2 blocks towards the source */
+        if (!p || (type != 1023 && type != 1028 && type != 1038)) break;
+        double dx = x - p->e.posX, dy = y - p->e.posY, dz = z - p->e.posZ, d = sqrt(dx * dx + dy * dy + dz * dz);
+        double sx = p->e.posX, sy = p->e.posY, sz = p->e.posZ;
+        if (d > 0.0) { sx += dx / d * 2.0; sy += dy / d * 2.0; sz += dz / d * 2.0; }
+        world_play_sound(w, NULL, sx, sy, sz, type == 1023 ? "entity.wither.spawn" : type == 1038 ? "block.end_portal.spawn" : "entity.enderdragon.death",
+                         SC_HOSTILE, type == 1028 ? 5.0f : 1.0f, 1.0f);
+        break;
+    }
+    case SP_SOUND_EFFECT: {
+        int sid = pr_varint(r), cat = pr_varint(r);
+        int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+        float vol = pr_f32(r), pitch = pr_f32(r);
+        const char *name = net_sound_name(sid);
+        if (!r->err && name) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, name, cat, vol, pitch);
+        break;
+    }
+    case SP_CUSTOM_SOUND: {
+        char name[257];
+        pr_string(r, name, sizeof name, 256);
+        int cat = pr_varint(r);
+        int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+        float vol = pr_f32(r), pitch = pr_f32(r);
+        const char *n = strncmp(name, "minecraft:", 10) ? name : name + 10;
+        if (!r->err) world_play_sound(w, NULL, x / 8.0, y / 8.0, z / 8.0, n, cat, vol, pitch);
+        break;
+    }
+    case SP_PARTICLES: handle_particles(g, r); break;
+    case SP_CHANGE_GAME_STATE: handle_change_game_state(g, r); break;
+    case SP_RESPAWN: handle_respawn(g, r); break;
+    case SP_BLOCK_ACTION: {
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        int a = pr_u8(r), b = pr_u8(r);
+        int block = pr_varint(r) & 0xFFF;
+        if (!r->err && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) world_add_block_event(w, x, y, z, block_by_id(block), a, b);
+        break;
+    }
+    case SP_BLOCK_BREAK_ANIM: {
+        int breaker = pr_varint(r);
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        int progress = pr_i8(r);
+        if (!r->err && g_net_hooks.block_break_progress) g_net_hooks.block_break_progress(g, breaker, x, y, z, progress);
+        break;
+    }
+    case SP_UPDATE_TILE_ENTITY: {
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        pr_u8(r);
+        Nbt *t = pr_nbt(r);
+        if (!r->err && t && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
+            merge_tile_entity(w, t, x, y, z);
+            world_mark_render_dirty(w, x, y, z, x, y, z);
+        }
+        nbt_free(t);
+        break;
+    }
+    case SP_SIGN_EDITOR_OPEN: {
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        if (!r->err && g_net_hooks.open_sign_editor) g_net_hooks.open_sign_editor(g, x, y, z);
+        break;
+    }
+    case SP_COMBAT_EVENT: {
+        int ev = pr_varint(r);
+        if (ev == 2) {
+            int player_id = pr_varint(r);
+            pr_i32(r);
+            char *json = pr_string_alloc(r, 32767);
+            char *msg = net_text_format_json(json);
+            if (!r->err && p && player_id == p->e.id) {
+                p->dead = 1;
+                if (g_net_hooks.game_over) g_net_hooks.game_over(g, msg);
+            }
+            free(msg); free(json);
+        }
+        break;
+    }
+    case SP_SERVER_DIFFICULTY: {
+        int d = pr_u8(r);
+        g_net.difficulty = d;
+        if (w) w->info.difficulty = d;
+        break;
+    }
+    case SP_TITLE: handle_title(g, r); break;
+    case SP_PLAYER_LIST_HEADER_FOOTER: {
+        char *h = pr_string_alloc(r, 32767), *f = pr_string_alloc(r, 32767);
+        char *hs = net_text_format_json(h), *fs = net_text_format_json(f);
+        snprintf(g_net.tab_header, sizeof g_net.tab_header, "%s", hs);
+        snprintf(g_net.tab_footer, sizeof g_net.tab_footer, "%s", fs);
+        free(h); free(f); free(hs); free(fs);
+        break;
+    }
+    case SP_PLAYER_LIST_ITEM: handle_player_list(r); break;
+    case SP_BOSS_BAR: handle_boss_bar(r); break;
+    case SP_WORLD_BORDER: {
+        int action = pr_varint(r);
+        if (action == 0) g_net.border_size = pr_f64(r);
+        else if (action == 1) { pr_f64(r); g_net.border_size = pr_f64(r); pr_varlong(r); }
+        else if (action == 2) { g_net.border_center_x = pr_f64(r); g_net.border_center_z = pr_f64(r); }
+        else if (action == 3) { g_net.border_center_x = pr_f64(r); g_net.border_center_z = pr_f64(r); pr_f64(r); g_net.border_size = pr_f64(r); }
+        break;
+    }
+    case SP_CUSTOM_PAYLOAD: handle_custom_payload(g, r); break;
+    case SP_RESOURCE_PACK: {
+        /* server resource packs are not downloaded: answer DECLINED (ServerData.ServerResourceMode.DISABLED) */
+        char url[256], hash[64];
+        pr_string(r, url, sizeof url, 32767);
+        pr_string(r, hash, sizeof hash, 40);
+        Buf b = {0};
+        pw_varint(&b, 1);
+        send_packet(CP_RESOURCE_PACK_STATUS, &b);
+        break;
+    }
+    case SP_SCOREBOARD_OBJECTIVE: handle_scoreboard_objective(r); break;
+    case SP_UPDATE_SCORE: handle_update_score(r); break;
+    case SP_DISPLAY_OBJECTIVE: handle_display_objective(r); break;
+    case SP_TEAMS: handle_teams(r); break;
+    case SP_TAB_COMPLETE: {
+        int n = pr_varint(r);
+        g_net.completion_count = 0;
+        for (int i = 0; i < n && !r->err; i++) {
+            char s[128];
+            pr_string(r, s, sizeof s, 32767);
+            if (!r->err && g_net.completion_count < NET_MAX_COMPLETIONS)
+                snprintf(g_net.completions[g_net.completion_count++], sizeof g_net.completions[0], "%s", s);
+        }
+        g_net.completion_serial++;
+        if (g_net_hooks.tab_complete) g_net_hooks.tab_complete(g);
+        break;
+    }
+    case SP_STATISTICS: {
+        int n = pr_varint(r);
+        for (int i = 0; i < n && !r->err; i++) {
+            char name[160];
+            pr_string(r, name, sizeof name, 32767);
+            int value = pr_varint(r);
+            if (r->err) break;
+            stat_set(name, value);
+            g_net.statistics_received++;
+        }
+        break;
+    }
+    case SP_ADVANCEMENT_INFO: handle_advancement_info(r); break;
+    case SP_SELECT_ADVANCEMENT_TAB: {
+        g_net.selected_advancement_tab[0] = 0;
+        if (pr_bool(r)) pr_string(r, g_net.selected_advancement_tab, sizeof g_net.selected_advancement_tab, 32767);
+        break;
+    }
+    case SP_MAP: handle_map(g, r); break;
+    case SP_CAMERA: {
+        int eid = pr_varint(r);
+        if (!r->err) g_net.camera_entity_id = eid;
+        break;
+    }
+    case SP_COOLDOWN: {
+        int item = pr_varint(r), ticks = pr_varint(r);
+        if (r->err) break;
+        int slot = -1;
+        for (int i = 0; i < 16; i++) {
+            if (g_net.cooldowns[i].item == item) { slot = i; break; }
+            if (slot < 0 && g_net.cooldowns[i].ticks == 0) slot = i;
+        }
+        if (slot >= 0) { g_net.cooldowns[slot].item = item; g_net.cooldowns[slot].ticks = ticks; }
+        /* handleCooldown: the player's CooldownTracker (item bar sweep, ender pearl / chorus fruit / shield lockout) */
+        if (p) { if (ticks == 0) player_cooldown_remove(&p->e, item); else player_cooldown_set(&p->e, item, ticks); }
+        break;
+    }
+    case SP_SET_PASSENGERS: {
+        int vehicle_id = pr_varint(r);
+        int n = pr_varint(r);
+        Entity *vehicle = world_entity_by_id(w, vehicle_id);
+        if (p && vehicle_id == p->e.id) vehicle = &p->e;
+        int ids[8];
+        if (n < 0) break;
+        for (int i = 0; i < n && !r->err; i++) {
+            int pid = pr_varint(r);
+            if (i < 8) ids[i] = pid;
+        }
+        if (r->err || !vehicle) break;
+        if (n > 8) n = 8;
+        /* SPacketSetPassengers: passengers not listed any more dismount, the listed ones start riding */
+        for (int i = vehicle->passenger_count - 1; i >= 0; i--) {
+            Entity *pe = vehicle->passengers[i];
+            int keep = 0;
+            for (int k = 0; k < n; k++) if (pe && pe->id == ids[k]) keep = 1;
+            if (!keep && pe) entity_dismount(pe);
+        }
+        for (int k = 0; k < n; k++) {
+            Entity *pe = world_entity_by_id(w, ids[k]);
+            if (p && ids[k] == p->e.id) pe = &p->e;
+            if (pe && pe->riding != vehicle) entity_start_riding(pe, vehicle, 1);
+        }
+        break;
+    }
+    case SP_ENTITY_ATTACH: {
+        /* SPacketEntityAttach is only used for leads in 1.12 (vehicles go through SPacketSetPassengers) */
+        int eid = pr_i32(r), holder = pr_i32(r);
+        if (r->err) break;
+        Entity *e = world_entity_by_id(w, eid);
+        if (!e) break;
+        Entity *h = holder >= 0 ? world_entity_by_id(w, holder) : NULL;
+        if (p && holder == p->e.id) h = &p->e;
+        entity_set_int(e, "leash.leashed", h != NULL);
+        entity_set_int(e, "leash.holder_id", h ? holder : 0);
+        entity_set_int(e, "leash.knot", h && h->kind == ENT_HANGING);
+        break;
+    }
+    case SP_ENTITY_EFFECT: {
+        int eid = pr_varint(r);
+        int potion = pr_i8(r), amplifier = pr_i8(r);
+        int duration = pr_varint(r);
+        int flags = pr_i8(r);
+        if (r->err) break;
+        if (entity_net_add_effect(net_entity(g, eid), potion, amplifier, duration, flags)) g_net.effects_received++;
+        break;
+    }
+    case SP_REMOVE_ENTITY_EFFECT: {
+        int eid = pr_varint(r);
+        int potion = pr_u8(r);
+        if (!r->err) entity_net_remove_effect(net_entity(g, eid), potion);
+        break;
+    }
+    case SP_ENTITY_PROPERTIES: {
+        Entity *e = net_entity(g, pr_varint(r));
+        int32_t n = pr_i32(r);
+        for (int32_t i = 0; i < n && !r->err; i++) {
+            char name[257];
+            pr_string(r, name, sizeof name, 64);
+            double base = pr_f64(r);
+            int mods = pr_varint(r);
+            int attr = r->err ? -1 : entity_net_attribute_begin(e, name, base);
+            for (int k = 0; k < mods && !r->err; k++) {
+                uint8_t u[16];
+                pr_uuid(r, u);
+                double amount = pr_f64(r);
+                int op = pr_i8(r);
+                int64_t most = 0, least = 0;
+                for (int j = 0; j < 8; j++) { most = (int64_t)(((uint64_t)most << 8) | u[j]); least = (int64_t)(((uint64_t)least << 8) | u[8 + j]); }
+                if (!r->err && attr >= 0) entity_net_attribute_modifier(e, attr, most, least, amount, op);
+            }
+            if (attr >= 0) g_net.attributes_received++;
+        }
+        break;
+    }
+    case SP_MOVE_VEHICLE: {
+        double x = pr_f64(r), y = pr_f64(r), z = pr_f64(r);
+        float yaw = pr_f32(r), pitch = pr_f32(r);
+        Entity *v = r->err || !p ? NULL : entity_net_steered_vehicle(&p->e);
+        if (!v) break;
+        entity_net_set_position_and_rotation(v, x, y, z, yaw, pitch);
+        net_send_vehicle_move(v->posX, v->posY, v->posZ, v->rotationYaw, v->rotationPitch);
+        g_net.vehicle_moves++;
+        break;
+    }
+    case SP_PLACE_GHOST_RECIPE: case SP_RECIPE_BOOK:
+        break;   /* the recipe book is client-local here: nothing to apply */
+    case SP_USE_BED: {
+        int eid = pr_varint(r);
+        int x, y, z;
+        pr_position(r, &x, &y, &z);
+        if (!r->err && p && eid == p->e.id) { p->sleeping = 1; p->bed_x = x; p->bed_y = y; p->bed_z = z; p->sleep_timer = 0; }
+        break;
+    }
+    case SP_ANIMATION: {
+        int eid = pr_varint(r);
+        int anim = pr_u8(r);
+        if (!r->err && p && eid == p->e.id && anim == 2) p->sleeping = 0;   /* wake up */
+        break;
+    }
+    case SP_ENTITY_STATUS: {
+        int eid = pr_i32(r);
+        int op = pr_i8(r);
+        if (r->err || !p || eid != p->e.id) break;
+        if (op == 35) world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "item.totem.use", SC_PLAYERS, 1.0f, 1.0f);
+        else if (op == 22 || op == 23) g_net.reduced_debug = op == 22;   /* EntityPlayer: reducedDebugInfo gamerule */
+        break;
+    }
+    default:
+        break;   /* statistics, recipes, advancements, scoreboard, maps, cooldowns, vehicles: ignored */
+    }
+}
+
+/* ================================================================== walking player (EntityPlayerSP.onUpdateWalkingPlayer) */
+static void update_walking_player(Game *g) {
+    Player *p = g->player;
+    Entity *e = &p->e;
+    int sprint = e->sprinting != 0;
+    if (sprint != g_net.server_sprint) {
+        net_send_entity_action(sprint ? EA_START_SPRINTING : EA_STOP_SPRINTING);
+        g_net.server_sprint = sprint;
+    }
+    int sneak = entity_is_sneaking(e) != 0;
+    if (sneak != g_net.server_sneak) {
+        net_send_entity_action(sneak ? EA_START_SNEAKING : EA_STOP_SNEAKING);
+        g_net.server_sneak = sneak;
+    }
+    double dx = e->posX - g_net.last_x, dy = e->bb.minY - g_net.last_y, dz = e->posZ - g_net.last_z;
+    double dyaw = (double)e->rotationYaw - g_net.last_yaw, dpitch = (double)e->rotationPitch - g_net.last_pitch;
+    g_net.position_ticks++;
+    int moved = dx * dx + dy * dy + dz * dz > 9.0E-4 || g_net.position_ticks >= 20;
+    int rotated = dyaw != 0.0 || dpitch != 0.0;
+    Buf b = {0};
+    if (moved && rotated) {
+        pw_f64(&b, e->posX); pw_f64(&b, e->bb.minY); pw_f64(&b, e->posZ);
+        pw_f32(&b, e->rotationYaw); pw_f32(&b, e->rotationPitch); pw_bool(&b, e->onGround);
+        send_packet(CP_PLAYER_POSITION_ROTATION, &b);
+    } else if (moved) {
+        pw_f64(&b, e->posX); pw_f64(&b, e->bb.minY); pw_f64(&b, e->posZ); pw_bool(&b, e->onGround);
+        send_packet(CP_PLAYER_POSITION, &b);
+    } else if (rotated) {
+        pw_f32(&b, e->rotationYaw); pw_f32(&b, e->rotationPitch); pw_bool(&b, e->onGround);
+        send_packet(CP_PLAYER_ROTATION, &b);
+    } else if (g_net.prev_on_ground != e->onGround) {
+        pw_bool(&b, e->onGround);
+        send_packet(CP_PLAYER, &b);
+    }
+    if (moved) {
+        g_net.last_x = e->posX; g_net.last_y = e->bb.minY; g_net.last_z = e->posZ;
+        g_net.position_ticks = 0;
+    }
+    if (rotated) { g_net.last_yaw = e->rotationYaw; g_net.last_pitch = e->rotationPitch; }
+    g_net.prev_on_ground = e->onGround;
+}
+
+/* ================================================================== tick */
+void net_tick(Game *g) {
+    if (g_net.state == NET_IDLE) return;
+    g_net.game = g;
+    if (g_net.state == NET_CONNECTING) {
+        NetSocket s;
+        char err[256];
+        int r = net_connector_poll(g_net.connector, &s, err, sizeof err);
+        if (r == 0) return;
+        g_net.connector = NULL;
+        if (r < 0) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "%s: %s", tr("connect.failed", "Failed to connect to the server"), err);
+            net_disconnect(g, msg);
+            return;
+        }
+        net_conn_init(&g_net.conn, s);
+        g_net.state = NET_LOGIN;
+        g_net.state_time = g_net.last_packet_time = net_time();
+        Buf b = {0};
+        pw_varint(&b, NET_PROTOCOL_VERSION);
+        pw_string(&b, g_net.host);
+        pw_i16(&b, g_net.port);
+        pw_varint(&b, 2);
+        send_packet(0x00, &b);
+        b = (Buf){0};
+        pw_string(&b, g_net.username);
+        send_packet(LOGIN_C_START, &b);
+        set_status(g, tr("connect.authorizing", "Logging in..."));
+    }
+    double start = net_time();
+    for (;;) {
+        int id;
+        PRead body;
+        int r = net_conn_recv(&g_net.conn, &id, &body);
+        if (r == 0) break;
+        if (r < 0) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "%s", g_net.conn.error[0] ? g_net.conn.error : "Connection lost");
+            net_disconnect(g, msg);
+            return;
+        }
+        g_net.last_packet_time = net_time();
+        NetState st = g_net.state;
+        if (st == NET_LOGIN) handle_login(g, id, &body);
+        else handle_play(g, id, &body);
+        if (g_net.state == NET_IDLE) return;
+        if (net_time() - start > PACKET_TIME_BUDGET) break;
+    }
+#ifdef NET_ENTITIES
+    /* WorldClient.updateEntities: interpolation / client animation of the server's entities (entity_net.c).
+     * Runs here once per game tick, so run_tick must not also call world_tick_entities for a remote world. */
+    if (g_net.state == NET_PLAY && g->world && g->world->is_remote && g_net.done_loading_terrain) {
+        entity_net_tick_remote(g->world);
+        tick_emitters(g);
+    }
+#endif
+    if (g_net.state == NET_PLAY && g->world && g->player && net_player_ready()) {
+        Player *p = g->player;
+        /* PlayerControllerMP.syncCurrentPlayItem */
+        if (p->current_item != g_net.last_held_slot) {
+            g_net.last_held_slot = p->current_item;
+            net_send_held_item(p->current_item);
+        }
+        /* EntityPlayerSP.sendPlayerAbilities: every local change of isFlying (double jump, landing) */
+        if ((p->is_flying != 0) != (g_net.server_flying != 0)) {
+            g_net.server_flying = p->is_flying;
+            net_send_player_abilities(p->is_flying);
+        }
+        if (p->e.riding) {
+            /* EntityPlayerSP.onUpdate while riding: look + steering input every tick, the vehicle's position when this
+             * player controls it; no position packets and no sprint / sneak entity actions */
+            Buf b = {0};
+            pw_f32(&b, p->e.rotationYaw); pw_f32(&b, p->e.rotationPitch); pw_bool(&b, p->e.onGround);
+            send_packet(CP_PLAYER_ROTATION, &b);
+            net_send_input(p->input.move_strafe, p->input.move_forward, p->input.jump, p->input.sneak);
+            Entity *v = entity_net_steered_vehicle(&p->e);
+            if (v) net_send_vehicle_move(v->posX, v->posY, v->posZ, v->rotationYaw, v->rotationPitch);
+        } else {
+            update_walking_player(g);
+        }
+    }
+    if (g->world && g->world->is_remote) {
+        if (g_net.title_ticks > 0) g_net.title_ticks--;
+    }
+    if (net_conn_flush(&g_net.conn) < 0 && g_net.state != NET_IDLE) {
+        net_disconnect(g, g_net.conn.error[0] ? g_net.conn.error : "Connection lost");
+        return;
+    }
+    if (net_time() - g_net.last_packet_time > READ_TIMEOUT) net_disconnect(g, tr("disconnect.timeout", "Timed out"));
+}
+
+/* ================================================================== server list ping */
+void net_status_free(NetServerStatus *s) {
+    free(s->favicon_png);
+    s->favicon_png = NULL;
+    s->favicon_len = 0;
+}
+
+static int wait_packet(NetConn *c, int *id, PRead *body, double deadline) {
+    for (;;) {
+        int r = net_conn_recv(c, id, body);
+        if (r != 0) return r;
+        int left = (int)((deadline - net_time()) * 1000.0);
+        if (left <= 0) { snprintf(c->error, sizeof c->error, "Timed out"); return -1; }
+        net_sock_wait_readable(c->sock, left > 100 ? 100 : left);
+    }
+}
+
+int net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus *out) {
+    memset(out, 0, sizeof *out);
+    out->protocol = -1;
+    char err[256];
+    double deadline = net_time() + timeout_ms / 1000.0;
+    NetSocket s = net_sock_connect(host, port, timeout_ms, err, sizeof err);
+    if (s == NET_INVALID_SOCKET) { snprintf(out->error, sizeof out->error, "%s", err); return 0; }
+    NetConn c;
+    net_conn_init(&c, s);
+    Buf b = {0};
+    pw_varint(&b, NET_PROTOCOL_VERSION);
+    pw_string(&b, host);
+    pw_i16(&b, port);
+    pw_varint(&b, 1);
+    net_conn_send(&c, 0x00, b.data, b.len);
+    buf_free(&b);
+    net_conn_send(&c, STATUS_C_QUERY, NULL, 0);
+    net_conn_flush_blocking(&c, timeout_ms);
+    int id;
+    PRead body;
+    int ok = 0;
+    if (wait_packet(&c, &id, &body, deadline) == 1 && id == STATUS_S_INFO) {
+        char *json = pr_string_alloc(&body, 32767);
+        JVal *v = json_parse(json);
+        if (v && v->type == J_OBJ) {
+            const JVal *desc = json_get(v, "description");
+            if (desc) {
+                char *m = net_text_format(desc);
+                snprintf(out->motd, sizeof out->motd, "%s", m);
+                free(m);
+            }
+            const JVal *players = json_get(v, "players");
+            if (players) {
+                out->online = (int)json_num(players, "online", 0);
+                out->max = (int)json_num(players, "max", 0);
+                const JVal *sample = json_get(players, "sample");
+                if (sample && sample->type == J_ARR) {
+                    size_t k = 0;
+                    for (int i = 0; i < sample->count && k + 20 < sizeof out->player_sample; i++) {
+                        const char *name = json_str(sample->items[i], "name", "");
+                        k += (size_t)snprintf(out->player_sample + k, sizeof out->player_sample - k, "%s%s", i ? "\n" : "", name);
+                    }
+                }
+            }
+            const JVal *ver = json_get(v, "version");
+            if (ver) {
+                snprintf(out->version_name, sizeof out->version_name, "%s", json_str(ver, "name", ""));
+                out->protocol = (int)json_num(ver, "protocol", -1);
+            }
+            const char *fav = json_str(v, "favicon", NULL);
+            if (fav && !strncmp(fav, "data:image/png;base64,", 22)) out->favicon_png = net_base64_decode(fav + 22, &out->favicon_len);
+            ok = 1;
+        } else {
+            snprintf(out->error, sizeof out->error, "Invalid server status response");
+        }
+        json_free(v);
+        free(json);
+    } else {
+        snprintf(out->error, sizeof out->error, "%s", c.error[0] ? c.error : "Unexpected response");
+    }
+    if (ok) {
+        double t0 = net_time();
+        b = (Buf){0};
+        pw_i64(&b, (int64_t)(t0 * 1000.0));
+        net_conn_send(&c, STATUS_C_PING, b.data, b.len);
+        buf_free(&b);
+        net_conn_flush_blocking(&c, timeout_ms);
+        if (wait_packet(&c, &id, &body, deadline) == 1 && id == STATUS_S_PONG) out->ping_ms = (int64_t)((net_time() - t0) * 1000.0 + 0.5);
+        else out->ping_ms = -1;
+    }
+    net_conn_close(&c);
+    out->ok = ok;
+    return ok;
+}

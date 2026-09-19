@@ -1,0 +1,2171 @@
+/* advancements.c - net.minecraft.advancements for the integrated server: AdvancementManager / AdvancementList (jar
+ * JSON files, parent resolution in the HashMap iteration order of the vanilla loader so tree layouts match),
+ * AdvancementTreeNode (Walker / Buchheim tree layout), AdvancementProgress + CriterionProgress (JSON progress file),
+ * PlayerAdvancements (grant, rewards, chat announcement, visibility), CriteriaTriggers with ItemPredicate,
+ * EntityPredicate, LocationPredicate, DistancePredicate, MobEffectsPredicate, NBTPredicate, EnchantmentPredicate,
+ * DamagePredicate and DamageSourcePredicate. Simplifications are marked "simplified". */
+#include "advancements.h"
+#include "stats.h"
+#include "entity_internal.h"
+#include "assets.h"
+#include "gen_biome.h"
+#include "gui.h"
+#include "gui_enchant.h"
+#include "crafting.h"
+#include "net.h"
+#include <math.h>
+#include <time.h>
+
+#define NO_DIM 99
+
+/* ================================================================== small helpers */
+static void norm_id(const char *in, char *out, size_t n) {
+    if (!in) { if (n) out[0] = 0; return; }
+    if (strchr(in, ':')) snprintf(out, n, "%s", in);
+    else snprintf(out, n, "minecraft:%s", in);
+}
+
+static const char *strip_ns(const char *s) { return s && !strncmp(s, "minecraft:", 10) ? s + 10 : s; }
+
+static int dim_by_name(const char *s) {
+    s = strip_ns(s);
+    if (!s) return NO_DIM;
+    if (!strcmp(s, "overworld")) return 0;
+    if (!strcmp(s, "the_nether")) return -1;
+    if (!strcmp(s, "the_end")) return 1;
+    return NO_DIM - 1;   /* unknown: never matches */
+}
+
+typedef struct { char *data; size_t len, cap; } SBuf;
+static void sb_put(SBuf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2 + 64;
+        b->data = xrealloc(b->data, b->cap);
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = 0;
+}
+static void sb_str(SBuf *b, const char *s) { sb_put(b, s, strlen(s)); }
+static void sb_json_str(SBuf *b, const char *s) {
+    sb_put(b, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char esc[8];
+        if (*p == '"' || *p == '\\') { esc[0] = '\\'; esc[1] = (char)*p; sb_put(b, esc, 2); }
+        else if (*p < 0x20) { snprintf(esc, sizeof esc, "\\u%04x", *p); sb_str(b, esc); }
+        else sb_put(b, (const char *)p, 1);
+    }
+    sb_put(b, "\"", 1);
+}
+
+/* ================================================================== MinMaxBounds */
+typedef struct { int has_min, has_max; float min, max; } MinMax;
+
+static MinMax mm_parse(const JVal *v) {
+    MinMax m = {0, 0, 0.0f, 0.0f};
+    if (!v || v->type == J_NULL) return m;
+    if (v->type == J_NUM) { m.has_min = m.has_max = 1; m.min = m.max = (float)v->num; return m; }
+    if (v->type != J_OBJ) return m;
+    JVal *a = json_get(v, "min"), *b = json_get(v, "max");
+    if (a && a->type == J_NUM) { m.has_min = 1; m.min = (float)a->num; }
+    if (b && b->type == J_NUM) { m.has_max = 1; m.max = (float)b->num; }
+    return m;
+}
+static int mm_set(const MinMax *m) { return m->has_min || m->has_max; }
+static int mm_test(const MinMax *m, float f) {
+    if (m->has_min && m->min > f) return 0;
+    return !(m->has_max && m->max < f);
+}
+static int mm_test_sq(const MinMax *m, double d) {
+    if (m->has_min && (double)(m->min * m->min) > d) return 0;
+    return !(m->has_max && (double)(m->max * m->max) < d);
+}
+
+/* ================================================================== NBTPredicate (NBTUtil.areNBTEquals partial) */
+static int nbt_partial_equal(const Nbt *a, const Nbt *b) {
+    if (a == b) return 1;
+    if (!a) return 1;
+    if (!b) return 0;
+    if (a->type != b->type) return 0;
+    if (a->type == TAG_COMPOUND) {
+        for (int i = 0; i < a->count; i++) {
+            const Nbt *ca = a->children[i];
+            if (!ca->name || !nbt_partial_equal(ca, nbt_get(b, ca->name))) return 0;
+        }
+        return 1;
+    }
+    if (a->type == TAG_LIST) {
+        if (a->count == 0) return b->count == 0;
+        for (int i = 0; i < a->count; i++) {
+            int found = 0;
+            for (int j = 0; j < b->count && !found; j++) found = nbt_partial_equal(a->children[i], b->children[j]);
+            if (!found) return 0;
+        }
+        return 1;
+    }
+    switch (a->type) {
+    case TAG_BYTE: case TAG_SHORT: case TAG_INT: case TAG_LONG: return a->v.i == b->v.i;
+    case TAG_FLOAT: return (float)a->v.d == (float)b->v.d;
+    case TAG_DOUBLE: return a->v.d == b->v.d;
+    case TAG_STRING: return !strcmp(a->str ? a->str : "", b->str ? b->str : "");
+    case TAG_BYTE_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->bytes, b->bytes, (size_t)a->count));
+    case TAG_INT_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->ints, b->ints, sizeof(int32_t) * (size_t)a->count));
+    case TAG_LONG_ARRAY: return a->count == b->count && (!a->count || !memcmp(a->longs, b->longs, sizeof(int64_t) * (size_t)a->count));
+    default: return 1;
+    }
+}
+
+static Nbt *nbt_pred_parse(const JVal *v, int *present) {
+    *present = 0;
+    if (!v || v->type == J_NULL) return NULL;
+    *present = 1;
+    if (v->type != J_STR) return NULL;
+    Nbt *t = nbt_parse_snbt(v->str);
+    if (!t) log_warn("advancements: invalid nbt predicate %s", v->str);
+    return t;
+}
+
+/* NBTPredicate.test(NBTBase): a tag of NULL matches only ANY */
+static int nbt_pred_test(int present, const Nbt *pred, const Nbt *tag) {
+    if (!present) return 1;
+    if (!tag) return 0;
+    return !pred || nbt_partial_equal(pred, tag);
+}
+
+/* ================================================================== ItemPredicate */
+typedef struct { int ench; MinMax levels; } EnchPred;     /* ench -1: any */
+
+typedef struct {
+    int item;                  /* -1 any, -2 unknown item (never matches) */
+    int has_data, data;
+    MinMax count, durability;
+    EnchPred *ench;
+    int ench_count;
+    int has_potion;
+    char potion[64];
+    int nbt_present;
+    Nbt *nbt;
+} ItemPred;
+
+static int ench_by_name(const char *name) {
+    name = strip_ns(name);
+    for (int i = 0; i < ench_count(); i++) {
+        int id = ench_id_at(i);
+        const char *n = ench_registry_name(id);
+        if (n && !strcmp(n, name)) return id;
+    }
+    return -2;
+}
+
+static void item_pred_parse(ItemPred *ip, const JVal *v) {
+    memset(ip, 0, sizeof *ip);
+    ip->item = -1;
+    if (!v || v->type != J_OBJ) return;
+    ip->count = mm_parse(json_get(v, "count"));
+    ip->durability = mm_parse(json_get(v, "durability"));
+    JVal *d = json_get(v, "data");
+    if (d && d->type == J_NUM) { ip->has_data = 1; ip->data = (int)d->num; }
+    ip->nbt = nbt_pred_parse(json_get(v, "nbt"), &ip->nbt_present);
+    const char *item = json_str(v, "item", NULL);
+    if (item) {
+        const Item *it = item_by_name(item);
+        if (!it) log_warn("advancements: unknown item '%s'", item);
+        ip->item = it ? it->id : -2;
+    }
+    JVal *en = json_get(v, "enchantments");
+    if (en && en->type == J_ARR && en->count > 0) {
+        ip->ench = xcalloc((size_t)en->count, sizeof(EnchPred));
+        ip->ench_count = en->count;
+        for (int i = 0; i < en->count; i++) {
+            const JVal *e = en->items[i];
+            ip->ench[i].ench = -1;
+            const char *name = json_str(e, "enchantment", NULL);
+            if (name) ip->ench[i].ench = ench_by_name(name);
+            ip->ench[i].levels = mm_parse(json_get(e, "levels"));
+        }
+    }
+    const char *potion = json_str(v, "potion", NULL);
+    if (potion) { ip->has_potion = 1; norm_id(potion, ip->potion, sizeof ip->potion); }
+}
+
+static void item_pred_free(ItemPred *ip) {
+    free(ip->ench);
+    nbt_free(ip->nbt);
+}
+
+/* EnchantmentHelper.getEnchantments (enchanted books use StoredEnchantments) */
+static const Nbt *stack_ench_list(const ItemStack *st) {
+    if (!st->tag) return NULL;
+    return nbt_get(st->tag, st->id == 403 ? "StoredEnchantments" : "ench");
+}
+
+static int ench_pred_test(const EnchPred *ep, const ItemStack *st) {
+    const Nbt *l = stack_ench_list(st);
+    if (ep->ench != -1) {
+        int found = 0, lvl = 0;
+        for (int i = 0; l && i < l->count; i++)
+            if (nbt_int(l->children[i], "id", -1) == ep->ench) { found = 1; lvl = (int)nbt_int(l->children[i], "lvl", 0); }
+        return found && mm_test(&ep->levels, (float)lvl);
+    }
+    for (int i = 0; l && i < l->count; i++)
+        if (mm_test(&ep->levels, (float)nbt_int(l->children[i], "lvl", 0))) return 1;
+    return 0;
+}
+
+static int item_pred_test(const ItemPred *ip, const ItemStack *st) {
+    int empty = stack_empty(st);
+    int id = empty ? 0 : st->id;
+    if (ip->item == -2) return 0;
+    if (ip->item >= 0 && id != ip->item) return 0;
+    if (ip->has_data && (empty ? 0 : st->damage) != ip->data) return 0;
+    if (!mm_test(&ip->count, (float)(empty ? 0 : st->count))) return 0;
+    const Item *it = empty ? NULL : item_by_id(id);
+    int max = it ? it->max_damage : 0;
+    int unbreakable = !empty && st->tag && nbt_int(st->tag, "Unbreakable", 0);
+    int damageable = max > 0 && !unbreakable;
+    if (mm_set(&ip->durability) && !damageable) return 0;
+    if (!mm_test(&ip->durability, (float)(max - (empty ? 0 : st->damage)))) return 0;
+    if (!nbt_pred_test(ip->nbt_present, ip->nbt, empty ? NULL : st->tag)) return 0;
+    for (int i = 0; i < ip->ench_count; i++)
+        if (empty || !ench_pred_test(&ip->ench[i], st)) return 0;
+    if (ip->has_potion) {
+        char have[64];
+        const char *p = !empty && st->tag ? nbt_string(st->tag, "Potion", NULL) : NULL;
+        norm_id(p ? p : "minecraft:empty", have, sizeof have);
+        if (strcmp(have, ip->potion)) return 0;
+    }
+    return 1;
+}
+
+/* ================================================================== Location / Distance / MobEffects predicates */
+typedef struct {
+    MinMax x, y, z;
+    int dim;                  /* NO_DIM any */
+    int biome;                /* -1 any, -2 unknown */
+    char feature[32];
+} LocPred;
+
+typedef struct { MinMax x, y, z, horizontal, absolute; } DistPred;
+
+typedef struct { int potion; MinMax amplifier, duration; int ambient, visible; } EffPred;   /* -1 any */
+typedef struct { int present; EffPred *e; int count; } EffectsPred;
+
+static int biome_by_name(const char *name) {
+    gen_biomes_init();
+    name = strip_ns(name);
+    for (int i = 0; i < 256; i++)
+        if (gen_biomes[i].valid && gen_biomes[i].reg_name && !strcmp(gen_biomes[i].reg_name, name)) return i;
+    return -2;
+}
+
+static void loc_pred_parse(LocPred *lp, const JVal *v) {
+    memset(lp, 0, sizeof *lp);
+    lp->dim = NO_DIM;
+    lp->biome = -1;
+    if (!v || v->type != J_OBJ) return;
+    JVal *pos = json_get(v, "position");
+    if (pos) {
+        lp->x = mm_parse(json_get(pos, "x"));
+        lp->y = mm_parse(json_get(pos, "y"));
+        lp->z = mm_parse(json_get(pos, "z"));
+    }
+    const char *d = json_str(v, "dimension", NULL);
+    if (d) lp->dim = dim_by_name(d);
+    const char *f = json_str(v, "feature", NULL);
+    if (f) snprintf(lp->feature, sizeof lp->feature, "%s", f);
+    const char *b = json_str(v, "biome", NULL);
+    if (b) {
+        lp->biome = biome_by_name(b);
+        if (lp->biome == -2) log_warn("advancements: unknown biome '%s'", b);
+    }
+}
+
+/* ChunkProviderServer.isInsideStructure - simplified: the structure start bounding boxes are not kept by the world
+ * generator, so a structure counts when characteristic blocks surround the position. */
+static int inside_feature(World *w, const char *feature, int x, int y, int z) {
+    static const int FORTRESS[] = {112, 113, 114, 0}, END_CITY[] = {201, 202, 203, 204, 205, 0};
+    static const int STRONGHOLD[] = {98, 109, 120, 0}, MONUMENT[] = {168, 169, 0}, TEMPLE[] = {24, 48, 0};
+    const int *ids = NULL;
+    int dim = 0, radius = 3, need = 3;
+    if (!strcmp(feature, "Fortress")) { ids = FORTRESS; dim = -1; }
+    else if (!strcmp(feature, "EndCity")) { ids = END_CITY; dim = 1; }
+    else if (!strcmp(feature, "Stronghold")) { ids = STRONGHOLD; need = 6; }
+    else if (!strcmp(feature, "Monument")) { ids = MONUMENT; need = 6; }
+    else if (!strcmp(feature, "Temple")) { ids = TEMPLE; need = 8; }
+    if (!ids || w->dimension != dim) return 0;
+    int found = 0;
+    for (int dx = -radius; dx <= radius; dx++)
+        for (int dy = -radius; dy <= radius; dy++)
+            for (int dz = -radius; dz <= radius; dz++) {
+                if (y + dy < 0 || y + dy > 255) continue;
+                if (!world_get_chunk_if_loaded(w, (x + dx) >> 4, (z + dz) >> 4)) continue;
+                int id = BS_ID(world_get_state(w, x + dx, y + dy, z + dz));
+                for (const int *p = ids; *p; p++)
+                    if (id == *p && ++found >= need) return 1;
+            }
+    return 0;
+}
+
+static int loc_pred_test(const LocPred *lp, World *w, float x, float y, float z) {
+    if (!mm_test(&lp->x, x) || !mm_test(&lp->y, y) || !mm_test(&lp->z, z)) return 0;
+    if (lp->dim != NO_DIM && (!w || lp->dim != w->dimension)) return 0;
+    int bx = (int)floor(x), by = (int)floor(y), bz = (int)floor(z);
+    if (lp->biome != -1) {
+        if (lp->biome == -2 || !w || world_get_biome(w, bx, bz) != lp->biome) return 0;
+    }
+    if (lp->feature[0] && (!w || !inside_feature(w, lp->feature, bx, by, bz))) return 0;
+    return 1;
+}
+
+static void dist_pred_parse(DistPred *dp, const JVal *v) {
+    memset(dp, 0, sizeof *dp);
+    if (!v || v->type != J_OBJ) return;
+    dp->x = mm_parse(json_get(v, "x"));
+    dp->y = mm_parse(json_get(v, "y"));
+    dp->z = mm_parse(json_get(v, "z"));
+    dp->horizontal = mm_parse(json_get(v, "horizontal"));
+    dp->absolute = mm_parse(json_get(v, "absolute"));
+}
+
+static int dist_pred_test(const DistPred *dp, double x0, double y0, double z0, double x1, double y1, double z1) {
+    float f = (float)(x0 - x1), f2 = (float)(y0 - y1), f3 = (float)(z0 - z1);
+    if (!(mm_test(&dp->x, fabsf(f)) && mm_test(&dp->y, fabsf(f2)) && mm_test(&dp->z, fabsf(f3)))) return 0;
+    if (!mm_test_sq(&dp->horizontal, (double)(f * f + f3 * f3))) return 0;
+    return mm_test_sq(&dp->absolute, (double)(f * f + f2 * f2 + f3 * f3));
+}
+
+static int tri_bool(const JVal *o, const char *key) {
+    JVal *v = json_get(o, key);
+    return v && v->type == J_BOOL ? v->boolean : -1;
+}
+
+static void effects_pred_parse(EffectsPred *ep, const JVal *v) {
+    memset(ep, 0, sizeof *ep);
+    if (!v || v->type == J_NULL) return;
+    ep->present = 1;
+    if (v->type != J_OBJ) return;
+    ep->e = xcalloc((size_t)(v->count ? v->count : 1), sizeof(EffPred));
+    for (int i = 0; i < v->count; i++) {
+        EffPred *e = &ep->e[ep->count++];
+        e->potion = potion_id_by_name(v->keys[i]);
+        if (!e->potion) { log_warn("advancements: unknown effect '%s'", v->keys[i]); e->potion = -2; }
+        e->amplifier = mm_parse(json_get(v->items[i], "amplifier"));
+        e->duration = mm_parse(json_get(v->items[i], "duration"));
+        e->ambient = tri_bool(v->items[i], "ambient");
+        e->visible = tri_bool(v->items[i], "visible");
+    }
+}
+
+static int effects_pred_test(const EffectsPred *ep, Entity *e) {
+    if (!ep->present) return 1;
+    if (!e || !entity_is_living(e)) return 0;
+    for (int i = 0; i < ep->count; i++) {
+        const EffPred *p = &ep->e[i];
+        const Effect *found = NULL;
+        for (int k = 0; e->lv && k < e->lv->effect_count; k++)
+            if (e->lv->effects[k].potion == p->potion) found = &e->lv->effects[k];
+        if (!found) return 0;
+        if (!mm_test(&p->amplifier, (float)found->amplifier)) return 0;
+        if (!mm_test(&p->duration, (float)found->duration)) return 0;
+        if (p->ambient >= 0 && p->ambient != (found->ambient != 0)) return 0;
+        if (p->visible >= 0 && p->visible != (found->particles != 0)) return 0;
+    }
+    return 1;
+}
+
+/* ================================================================== EntityPredicate / Damage predicates */
+typedef struct {
+    int present;
+    char type[64];            /* "" any */
+    DistPred distance;
+    LocPred location;
+    EffectsPred effects;
+    int nbt_present;
+    Nbt *nbt;
+} EntityPred;
+
+static void entity_pred_parse(EntityPred *ep, const JVal *v) {
+    memset(ep, 0, sizeof *ep);
+    loc_pred_parse(&ep->location, NULL);
+    if (!v || v->type == J_NULL) return;
+    ep->present = 1;
+    if (v->type != J_OBJ) return;
+    const char *type = json_str(v, "type", NULL);
+    if (type) {
+        norm_id(type, ep->type, sizeof ep->type);
+        if (strcmp(ep->type, "minecraft:player") && !entity_type_by_name(ep->type))
+            log_warn("advancements: unknown entity type '%s'", type);
+    }
+    dist_pred_parse(&ep->distance, json_get(v, "distance"));
+    loc_pred_parse(&ep->location, json_get(v, "location"));
+    effects_pred_parse(&ep->effects, json_get(v, "effects"));
+    ep->nbt = nbt_pred_parse(json_get(v, "nbt"), &ep->nbt_present);
+}
+
+static void entity_pred_free(EntityPred *ep) {
+    free(ep->effects.e);
+    nbt_free(ep->nbt);
+}
+
+/* CommandBase.entityToNBT */
+static Nbt *entity_nbt(Entity *e) {
+    if (e->kind == ENT_PLAYER && e->player) return player_save(e->player, "");
+    return entity_to_nbt(e, "");
+}
+
+static int entity_pred_test(const EntityPred *ep, Player *p, Entity *e) {
+    if (!ep->present) return 1;
+    if (!e) return 0;
+    if (ep->type[0] && strcmp(entity_type_name(e), ep->type)) return 0;
+    if (!dist_pred_test(&ep->distance, p->e.posX, p->e.posY, p->e.posZ, e->posX, e->posY, e->posZ)) return 0;
+    if (!loc_pred_test(&ep->location, p->e.world, (float)e->posX, (float)e->posY, (float)e->posZ)) return 0;
+    if (!effects_pred_test(&ep->effects, e)) return 0;
+    if (ep->nbt_present) {
+        Nbt *t = entity_nbt(e);
+        int ok = nbt_pred_test(1, ep->nbt, t);
+        nbt_free(t);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    int present;
+    int flag[7];              /* is_projectile, is_explosion, bypasses_armor, bypasses_invulnerability, bypasses_magic,
+                               * is_fire, is_magic (-1 any) */
+    EntityPred direct, source;
+} DmgSrcPred;
+
+static const char *const DS_KEYS[7] = {"is_projectile", "is_explosion", "bypasses_armor", "bypasses_invulnerability",
+                                       "bypasses_magic", "is_fire", "is_magic"};
+static const unsigned DS_BITS[7] = {DS_PROJECTILE, DS_EXPLOSION, DS_UNBLOCKABLE, DS_CREATIVE, DS_ABSOLUTE, DS_FIRE, DS_MAGIC};
+
+static void dmgsrc_pred_parse(DmgSrcPred *dp, const JVal *v) {
+    memset(dp, 0, sizeof *dp);
+    for (int i = 0; i < 7; i++) dp->flag[i] = -1;
+    entity_pred_parse(&dp->direct, NULL);
+    entity_pred_parse(&dp->source, NULL);
+    if (!v || v->type == J_NULL) return;
+    dp->present = 1;
+    for (int i = 0; i < 7; i++) dp->flag[i] = tri_bool(v, DS_KEYS[i]);
+    entity_pred_parse(&dp->direct, json_get(v, "direct_entity"));
+    entity_pred_parse(&dp->source, json_get(v, "source_entity"));
+}
+
+static int dmgsrc_pred_test(const DmgSrcPred *dp, Player *p, const DamageSource *s) {
+    if (!dp->present) return 1;
+    unsigned flags = s ? s->flags : 0;
+    /* DamageSource.isExplosion also covers the named explosion sources */
+    if (s && (s->type == DMG_EXPLOSION_PLAYER || (s->name && !strncmp(s->name, "explosion", 9)))) flags |= DS_EXPLOSION;
+    for (int i = 0; i < 7; i++)
+        if (dp->flag[i] >= 0 && dp->flag[i] != ((flags & DS_BITS[i]) != 0)) return 0;
+    if (!entity_pred_test(&dp->direct, p, s ? s->immediate : NULL)) return 0;
+    return entity_pred_test(&dp->source, p, s ? s->source : NULL);
+}
+
+typedef struct {
+    int present;
+    MinMax dealt, taken;
+    EntityPred source;
+    int blocked;              /* -1 any */
+    DmgSrcPred type;
+} DamagePred;
+
+static void damage_pred_parse(DamagePred *dp, const JVal *v) {
+    memset(dp, 0, sizeof *dp);
+    dp->blocked = -1;
+    entity_pred_parse(&dp->source, NULL);
+    dmgsrc_pred_parse(&dp->type, NULL);
+    if (!v || v->type == J_NULL) return;
+    dp->present = 1;
+    dp->dealt = mm_parse(json_get(v, "dealt"));
+    dp->taken = mm_parse(json_get(v, "taken"));
+    dp->blocked = tri_bool(v, "blocked");
+    entity_pred_parse(&dp->source, json_get(v, "source_entity"));
+    dmgsrc_pred_parse(&dp->type, json_get(v, "type"));
+}
+
+static int damage_pred_test(const DamagePred *dp, Player *p, const DamageSource *s, float dealt, float taken, int blocked) {
+    if (!dp->present) return 1;
+    if (!mm_test(&dp->dealt, dealt) || !mm_test(&dp->taken, taken)) return 0;
+    if (!entity_pred_test(&dp->source, p, s ? s->source : NULL)) return 0;
+    if (dp->blocked >= 0 && dp->blocked != (blocked != 0)) return 0;
+    return dmgsrc_pred_test(&dp->type, p, s);
+}
+
+/* block + state properties (EnterBlockTrigger / PlacedBlockTrigger) */
+typedef struct { int block; int prop_count; char **prop_names, **prop_values; } BlockPred;   /* block -1 any, -2 unknown */
+
+static void block_pred_parse(BlockPred *bp, const JVal *cond) {
+    memset(bp, 0, sizeof *bp);
+    bp->block = -1;
+    const char *name = json_str(cond, "block", NULL);
+    if (name) {
+        const Block *b = block_by_name(name);
+        if (!b) log_warn("advancements: unknown block '%s'", name);
+        bp->block = b ? b->id : -2;
+    }
+    JVal *st = json_get(cond, "state");
+    if (st && st->type == J_OBJ && st->count > 0) {
+        bp->prop_names = xcalloc((size_t)st->count, sizeof(char *));
+        bp->prop_values = xcalloc((size_t)st->count, sizeof(char *));
+        for (int i = 0; i < st->count; i++) {
+            bp->prop_names[i] = xstrdup(st->keys[i]);
+            const JVal *val = st->items[i];
+            char buf[32];
+            if (val->type == J_STR) snprintf(buf, sizeof buf, "%s", val->str);
+            else if (val->type == J_BOOL) snprintf(buf, sizeof buf, "%s", val->boolean ? "true" : "false");
+            else if (val->type == J_NUM) snprintf(buf, sizeof buf, "%d", (int)val->num);
+            else buf[0] = 0;
+            bp->prop_values[i] = xstrdup(buf);
+            bp->prop_count++;
+        }
+    }
+}
+
+static void block_pred_free(BlockPred *bp) {
+    for (int i = 0; i < bp->prop_count; i++) { free(bp->prop_names[i]); free(bp->prop_values[i]); }
+    free(bp->prop_names);
+    free(bp->prop_values);
+}
+
+static int block_pred_test(const BlockPred *bp, BState s) {
+    if (bp->block == -2) return 0;
+    if (bp->block >= 0 && BS_ID(s) != bp->block) return 0;
+    const Block *b = bs_block(s);
+    for (int i = 0; i < bp->prop_count; i++) {
+        const Property *prop = NULL;
+        for (int k = 0; k < b->prop_count; k++) if (!strcmp(b->props[k]->name, bp->prop_names[i])) prop = b->props[k];
+        const char *have = prop ? bs_value_name(s, prop) : NULL;
+        if (!have || strcmp(have, bp->prop_values[i])) return 0;
+    }
+    return 1;
+}
+
+/* ================================================================== trigger instances */
+struct AdvConditions {
+    ItemPred item;
+    ItemPred *items;
+    int item_count;
+    MinMax occupied, full, empty;
+    MinMax levels, level, durability, delta, duration, distance_mm;
+    EntityPred entity, parent, partner, child, zombie, villager;
+    DmgSrcPred killing_blow;
+    DamagePred damage;
+    LocPred location, entered, exited;
+    DistPred distance;
+    EffectsPred effects;
+    BlockPred block;
+    int from_dim, to_dim;
+    char recipe[112];
+    int has_potion;
+    char potion[64];
+};
+
+static const struct { const char *name; AdvTrigger t; } TRIGGER_NAMES[] = {
+    {"impossible", TRIG_IMPOSSIBLE}, {"player_killed_entity", TRIG_PLAYER_KILLED_ENTITY},
+    {"entity_killed_player", TRIG_ENTITY_KILLED_PLAYER}, {"enter_block", TRIG_ENTER_BLOCK},
+    {"inventory_changed", TRIG_INVENTORY_CHANGED}, {"recipe_unlocked", TRIG_RECIPE_UNLOCKED},
+    {"player_hurt_entity", TRIG_PLAYER_HURT_ENTITY}, {"entity_hurt_player", TRIG_ENTITY_HURT_PLAYER},
+    {"enchanted_item", TRIG_ENCHANTED_ITEM}, {"brewed_potion", TRIG_BREWED_POTION},
+    {"construct_beacon", TRIG_CONSTRUCT_BEACON}, {"used_ender_eye", TRIG_USED_ENDER_EYE},
+    {"summoned_entity", TRIG_SUMMONED_ENTITY}, {"bred_animals", TRIG_BRED_ANIMALS}, {"location", TRIG_LOCATION},
+    {"slept_in_bed", TRIG_SLEPT_IN_BED}, {"cured_zombie_villager", TRIG_CURED_ZOMBIE_VILLAGER},
+    {"villager_trade", TRIG_VILLAGER_TRADE}, {"item_durability_changed", TRIG_ITEM_DURABILITY_CHANGED},
+    {"levitation", TRIG_LEVITATION}, {"changed_dimension", TRIG_CHANGED_DIMENSION}, {"tick", TRIG_TICK},
+    {"tame_animal", TRIG_TAME_ANIMAL}, {"placed_block", TRIG_PLACED_BLOCK}, {"consume_item", TRIG_CONSUME_ITEM},
+    {"effects_changed", TRIG_EFFECTS_CHANGED}, {"used_totem", TRIG_USED_TOTEM}, {"nether_travel", TRIG_NETHER_TRAVEL},
+    {"filled_bucket", TRIG_FILLED_BUCKET},
+};
+
+static AdvTrigger trigger_by_name(const char *s) {
+    s = strip_ns(s);
+    for (size_t i = 0; s && i < sizeof TRIGGER_NAMES / sizeof TRIGGER_NAMES[0]; i++)
+        if (!strcmp(TRIGGER_NAMES[i].name, s)) return TRIGGER_NAMES[i].t;
+    return TRIG_UNKNOWN;
+}
+
+static AdvConditions *cond_parse(AdvTrigger t, const JVal *c) {
+    AdvConditions *ac = xcalloc(1, sizeof *ac);
+    const JVal *none = NULL;
+    item_pred_parse(&ac->item, none);
+    entity_pred_parse(&ac->entity, none);
+    entity_pred_parse(&ac->parent, none);
+    entity_pred_parse(&ac->partner, none);
+    entity_pred_parse(&ac->child, none);
+    entity_pred_parse(&ac->zombie, none);
+    entity_pred_parse(&ac->villager, none);
+    dmgsrc_pred_parse(&ac->killing_blow, none);
+    damage_pred_parse(&ac->damage, none);
+    loc_pred_parse(&ac->location, none);
+    loc_pred_parse(&ac->entered, none);
+    loc_pred_parse(&ac->exited, none);
+    block_pred_parse(&ac->block, none);
+    ac->from_dim = ac->to_dim = NO_DIM;
+    if (!c || c->type != J_OBJ) return ac;
+    item_pred_parse(&ac->item, json_get(c, "item"));
+    JVal *items = json_get(c, "items");
+    if (items && items->type == J_ARR && items->count > 0) {
+        ac->items = xcalloc((size_t)items->count, sizeof(ItemPred));
+        ac->item_count = items->count;
+        for (int i = 0; i < items->count; i++) item_pred_parse(&ac->items[i], items->items[i]);
+    }
+    JVal *slots = json_get(c, "slots");
+    if (slots) {
+        ac->occupied = mm_parse(json_get(slots, "occupied"));
+        ac->full = mm_parse(json_get(slots, "full"));
+        ac->empty = mm_parse(json_get(slots, "empty"));
+    }
+    ac->levels = mm_parse(json_get(c, "levels"));
+    ac->level = mm_parse(json_get(c, "level"));
+    ac->durability = mm_parse(json_get(c, "durability"));
+    ac->delta = mm_parse(json_get(c, "delta"));
+    ac->duration = mm_parse(json_get(c, "duration"));
+    if (t == TRIG_USED_ENDER_EYE) ac->distance_mm = mm_parse(json_get(c, "distance"));
+    else dist_pred_parse(&ac->distance, json_get(c, "distance"));
+    entity_pred_parse(&ac->entity, json_get(c, "entity"));
+    entity_pred_parse(&ac->parent, json_get(c, "parent"));
+    entity_pred_parse(&ac->partner, json_get(c, "partner"));
+    entity_pred_parse(&ac->child, json_get(c, "child"));
+    entity_pred_parse(&ac->zombie, json_get(c, "zombie"));
+    entity_pred_parse(&ac->villager, json_get(c, "villager"));
+    dmgsrc_pred_parse(&ac->killing_blow, json_get(c, "killing_blow"));
+    damage_pred_parse(&ac->damage, json_get(c, "damage"));
+    if (t == TRIG_LOCATION || t == TRIG_SLEPT_IN_BED) loc_pred_parse(&ac->location, c);   /* PositionTrigger */
+    else loc_pred_parse(&ac->location, json_get(c, "location"));
+    loc_pred_parse(&ac->entered, json_get(c, "entered"));
+    loc_pred_parse(&ac->exited, json_get(c, "exited"));
+    effects_pred_parse(&ac->effects, json_get(c, "effects"));
+    block_pred_parse(&ac->block, c);
+    const char *s;
+    if ((s = json_str(c, "from", NULL))) ac->from_dim = dim_by_name(s);
+    if ((s = json_str(c, "to", NULL))) ac->to_dim = dim_by_name(s);
+    if ((s = json_str(c, "recipe", NULL))) norm_id(s, ac->recipe, sizeof ac->recipe);
+    if ((s = json_str(c, "potion", NULL))) { ac->has_potion = 1; norm_id(s, ac->potion, sizeof ac->potion); }
+    return ac;
+}
+
+static void cond_free(AdvConditions *ac) {
+    if (!ac) return;
+    item_pred_free(&ac->item);
+    for (int i = 0; i < ac->item_count; i++) item_pred_free(&ac->items[i]);
+    free(ac->items);
+    entity_pred_free(&ac->entity); entity_pred_free(&ac->parent); entity_pred_free(&ac->partner);
+    entity_pred_free(&ac->child); entity_pred_free(&ac->zombie); entity_pred_free(&ac->villager);
+    entity_pred_free(&ac->killing_blow.direct); entity_pred_free(&ac->killing_blow.source);
+    entity_pred_free(&ac->damage.source); entity_pred_free(&ac->damage.type.direct); entity_pred_free(&ac->damage.type.source);
+    free(ac->effects.e);
+    block_pred_free(&ac->block);
+    free(ac);
+}
+
+/* ================================================================== registry */
+typedef struct { Advancement *a; int ci; } Listener;
+typedef struct { int result_id, result_data; char name[112]; } RecipeInfo;
+
+static struct {
+    int loaded;
+    Advancement **list;
+    int count;
+    Advancement **roots;       /* all roots (with and without display) in AdvancementList order */
+    int root_count;
+    StrMap by_id;
+    Listener *listeners[TRIG_COUNT];
+    int listener_count[TRIG_COUNT];
+    RecipeInfo *recipes;       /* recipes named by recipe_unlocked criteria / rewards */
+    int recipe_count;
+    StrMap unlocked;           /* recipe book: RecipeBook.recipes */
+    StrMap new_recipes;        /* RecipeBook.newRecipes (value non-NULL = new) */
+    int book_gui_open, book_filtering;   /* RecipeBook.isGuiOpen / isFilteringCraftable */
+    int dirty;
+} R;
+
+/* java.lang.String.hashCode (ASCII ids) */
+static int32_t java_hash(const char *s, size_t n) {
+    uint32_t h = 0;
+    for (size_t i = 0; i < n; i++) h = 31u * h + (uint8_t)s[i];
+    return (int32_t)h;
+}
+
+/* bucket of a ResourceLocation key in a java.util.HashMap of the given capacity */
+static uint32_t rl_bucket(const char *id, uint32_t cap) {
+    const char *colon = strchr(id, ':');
+    size_t nl = colon ? (size_t)(colon - id) : 9;
+    const char *ns = colon ? id : "minecraft";
+    const char *path = colon ? colon + 1 : id;
+    uint32_t h = (uint32_t)(31 * java_hash(ns, nl) + java_hash(path, strlen(path)));
+    h ^= h >> 16;
+    return h & (cap - 1);
+}
+
+static uint32_t hashmap_capacity(int entries) {
+    uint32_t cap = 16;
+    while ((double)entries > 0.75 * cap) cap *= 2;
+    return cap;
+}
+
+typedef struct { Advancement *a; char parent[112]; uint32_t bucket; int order; } Pending;
+
+static int pending_cmp(const void *x, const void *y) {
+    const Pending *a = x, *b = y;
+    if (a->bucket != b->bucket) return a->bucket < b->bucket ? -1 : 1;
+    return a->order - b->order;
+}
+
+typedef struct { char **paths; int count, cap; } PathList;
+static void collect_path(void *ctx, const char *path) {
+    PathList *l = ctx;
+    size_t n = strlen(path);
+    if (n < 5 || strcmp(path + n - 5, ".json")) return;
+    if (l->count == l->cap) { l->cap = l->cap ? l->cap * 2 : 256; l->paths = xrealloc(l->paths, sizeof(char *) * (size_t)l->cap); }
+    l->paths[l->count++] = xstrdup(path);
+}
+
+static void add_child(Advancement *parent, Advancement *child) {
+    parent->children = xrealloc(parent->children, sizeof(Advancement *) * (size_t)(parent->child_count + 1));
+    parent->children[parent->child_count++] = child;
+}
+
+static int criterion_index(const Advancement *a, const char *name) {
+    for (int i = 0; i < a->criteria_count; i++) if (!strcmp(a->criteria[i].name, name)) return i;
+    return -1;
+}
+
+static const char *frame_names[3] = {"task", "challenge", "goal"};
+
+/* Advancement.Builder.deserialize; returns NULL on errors (vanilla skips the file) */
+static Advancement *parse_advancement(const char *id, JVal *root, char *parent_out, size_t parent_n) {
+    parent_out[0] = 0;
+    if (!root || root->type != J_OBJ) return NULL;
+    JVal *crit = json_get(root, "criteria");
+    if (!crit || crit->type != J_OBJ || crit->count == 0) { log_warn("advancements: %s has no criteria", id); return NULL; }
+    Advancement *a = xcalloc(1, sizeof *a);
+    snprintf(a->id, sizeof a->id, "%s", id);
+    const char *parent = json_str(root, "parent", NULL);
+    if (parent) norm_id(parent, parent_out, parent_n);
+    JVal *disp = json_get(root, "display");
+    if (disp && disp->type == J_OBJ) {
+        a->has_display = 1;
+        a->title = json_get(disp, "title");
+        a->description = json_get(disp, "description");
+        JVal *icon = json_get(disp, "icon");
+        const char *item = json_str(icon, "item", NULL);
+        const Item *it = item ? item_by_name(item) : NULL;
+        if (item && !it) log_warn("advancements: %s: unknown icon item %s", id, item);
+        a->icon = stack_make(it ? it->id : 1, 1, (int)json_num(icon, "data", 0));
+        const char *bg = json_str(disp, "background", NULL);
+        if (bg) snprintf(a->background, sizeof a->background, "%s", strip_ns(bg));
+        const char *frame = json_str(disp, "frame", "task");
+        for (int i = 0; i < 3; i++) if (!strcmp(frame, frame_names[i])) a->frame = (AdvFrame)i;
+        a->show_toast = json_bool(disp, "show_toast", 1);
+        a->announce_to_chat = json_bool(disp, "announce_to_chat", 1);
+        a->hidden = json_bool(disp, "hidden", 0);
+    }
+    a->criteria_count = crit->count;
+    a->criteria = xcalloc((size_t)crit->count, sizeof(AdvCriterion));
+    for (int i = 0; i < crit->count; i++) {
+        AdvCriterion *c = &a->criteria[i];
+        c->name = xstrdup(crit->keys[i]);
+        const char *trig = json_str(crit->items[i], "trigger", "");
+        c->trigger = trigger_by_name(trig);
+        if (c->trigger == TRIG_UNKNOWN) log_warn("advancements: %s: unsupported trigger %s", id, trig);
+        c->cond = cond_parse(c->trigger, json_get(crit->items[i], "conditions"));
+    }
+    JVal *req = json_get(root, "requirements");
+    if (req && req->type == J_ARR && req->count > 0) {
+        a->requirement_count = req->count;
+        a->requirements = xcalloc((size_t)req->count, sizeof(int *));
+        a->requirement_len = xcalloc((size_t)req->count, sizeof(int));
+        for (int i = 0; i < req->count; i++) {
+            const JVal *g = req->items[i];
+            int n = g && g->type == J_ARR ? g->count : 0;
+            a->requirements[i] = xcalloc((size_t)(n ? n : 1), sizeof(int));
+            for (int k = 0; k < n; k++) {
+                int ci = g->items[k]->type == J_STR ? criterion_index(a, g->items[k]->str) : -1;
+                if (ci < 0) log_warn("advancements: %s: unknown required criterion", id);
+                else a->requirements[i][a->requirement_len[i]++] = ci;
+            }
+        }
+    } else {
+        a->requirement_count = a->criteria_count;
+        a->requirements = xcalloc((size_t)a->criteria_count, sizeof(int *));
+        a->requirement_len = xcalloc((size_t)a->criteria_count, sizeof(int));
+        for (int i = 0; i < a->criteria_count; i++) {
+            a->requirements[i] = xcalloc(1, sizeof(int));
+            a->requirements[i][0] = i;
+            a->requirement_len[i] = 1;
+        }
+    }
+    JVal *rew = json_get(root, "rewards");
+    if (rew && rew->type == J_OBJ) {
+        a->reward_experience = (int)json_num(rew, "experience", 0);
+        JVal *loot = json_get(rew, "loot"), *rec = json_get(rew, "recipes");
+        if (loot && loot->type == J_ARR && loot->count > 0) {
+            a->reward_loot = xcalloc((size_t)loot->count, sizeof(char *));
+            for (int i = 0; i < loot->count; i++)
+                if (loot->items[i]->type == J_STR) a->reward_loot[a->reward_loot_count++] = xstrdup(loot->items[i]->str);
+        }
+        if (rec && rec->type == J_ARR && rec->count > 0) {
+            a->reward_recipes = xcalloc((size_t)rec->count, sizeof(char *));
+            for (int i = 0; i < rec->count; i++) {
+                if (rec->items[i]->type != J_STR) continue;
+                char nm[112];
+                norm_id(rec->items[i]->str, nm, sizeof nm);
+                a->reward_recipes[a->reward_recipe_count++] = xstrdup(nm);
+            }
+        }
+    }
+    return a;
+}
+
+/* ---- AdvancementTreeNode ---- */
+typedef struct TNode TNode;
+struct TNode {
+    Advancement *adv;
+    TNode *parent, *sibling, *ancestor, *thread;
+    int index;
+    TNode **children;
+    int child_count;
+    int x;
+    float y, mod, change, shift;
+    TNode *all_next;
+};
+static TNode *tn_all;
+
+static TNode *tn_build(TNode *self, Advancement *a, TNode *prev);
+
+static TNode *tn_new(Advancement *a, TNode *parent, TNode *sibling, int index, int x) {
+    TNode *t = xcalloc(1, sizeof *t);
+    t->adv = a; t->parent = parent; t->sibling = sibling; t->index = index; t->ancestor = t; t->x = x; t->y = -1.0f;
+    t->all_next = tn_all;
+    tn_all = t;
+    TNode *prev = NULL;
+    for (int i = 0; i < a->child_count; i++) prev = tn_build(t, a->children[i], prev);
+    return t;
+}
+
+static TNode *tn_build(TNode *self, Advancement *a, TNode *prev) {
+    if (a->has_display) {
+        prev = tn_new(a, self, prev, self->child_count + 1, self->x + 1);
+        self->children = xrealloc(self->children, sizeof(TNode *) * (size_t)(self->child_count + 1));
+        self->children[self->child_count++] = prev;
+    } else {
+        for (int i = 0; i < a->child_count; i++) prev = tn_build(self, a->children[i], prev);
+    }
+    return prev;
+}
+
+static TNode *tn_first_child(TNode *t) { return t->thread ? t->thread : t->child_count ? t->children[0] : NULL; }
+static TNode *tn_last_child(TNode *t) { return t->thread ? t->thread : t->child_count ? t->children[t->child_count - 1] : NULL; }
+
+static void tn_move_subtree(TNode *self, TNode *other, float f) {
+    float f2 = (float)(other->index - self->index);
+    if (f2 != 0.0f) {
+        other->change -= f / f2;
+        self->change += f / f2;
+    }
+    other->shift += f;
+    other->y += f;
+    other->mod += f;
+}
+
+static TNode *tn_get_ancestor(TNode *self, TNode *node, TNode *def) {
+    if (self->ancestor && node->parent)
+        for (int i = 0; i < node->parent->child_count; i++)
+            if (node->parent->children[i] == self->ancestor) return self->ancestor;
+    return def;
+}
+
+static TNode *tn_apportion(TNode *self, TNode *def) {
+    if (!self->sibling) return def;
+    TNode *in_right = self, *out_right = self, *in_left = self->sibling, *out_left = self->parent->children[0];
+    float s_ir = self->mod, s_or = self->mod, s_il = in_left->mod, s_ol = out_left->mod;
+    while (tn_last_child(in_left) && tn_first_child(in_right)) {
+        in_left = tn_last_child(in_left);
+        in_right = tn_first_child(in_right);
+        out_left = tn_first_child(out_left);
+        out_right = tn_last_child(out_right);
+        out_right->ancestor = self;
+        float f5 = in_left->y + s_il - (in_right->y + s_ir) + 1.0f;
+        if (f5 > 0.0f) {
+            tn_move_subtree(tn_get_ancestor(in_left, self, def), self, f5);
+            s_ir += f5;
+            s_or += f5;
+        }
+        s_il += in_left->mod;
+        s_ir += in_right->mod;
+        s_ol += out_left->mod;
+        s_or += out_right->mod;
+    }
+    if (tn_last_child(in_left) && !tn_last_child(out_right)) {
+        out_right->thread = tn_last_child(in_left);
+        out_right->mod += s_il - s_or;
+    } else {
+        if (tn_first_child(in_right) && !tn_first_child(out_left)) {
+            out_left->thread = tn_first_child(in_right);
+            out_left->mod += s_ir - s_ol;
+        }
+        def = self;
+    }
+    return def;
+}
+
+static void tn_execute_shifts(TNode *t) {
+    float f = 0.0f, f2 = 0.0f;
+    for (int i = t->child_count - 1; i >= 0; i--) {
+        TNode *c = t->children[i];
+        c->y += f;
+        c->mod += f;
+        f += c->shift + (f2 += c->change);
+    }
+}
+
+static void tn_first_walk(TNode *t) {
+    if (t->child_count == 0) {
+        t->y = t->sibling ? t->sibling->y + 1.0f : 0.0f;
+        return;
+    }
+    TNode *def = NULL;
+    for (int i = 0; i < t->child_count; i++) {
+        TNode *c = t->children[i];
+        tn_first_walk(c);
+        def = tn_apportion(c, def ? def : c);
+    }
+    tn_execute_shifts(t);
+    float f = (t->children[0]->y + t->children[t->child_count - 1]->y) / 2.0f;
+    if (t->sibling) {
+        t->y = t->sibling->y + 1.0f;
+        t->mod = t->y - f;
+    } else {
+        t->y = f;
+    }
+}
+
+static float tn_second_walk(TNode *t, float f, int n, float f2) {
+    t->y += f;
+    t->x = n;
+    if (t->y < f2) f2 = t->y;
+    for (int i = 0; i < t->child_count; i++) f2 = tn_second_walk(t->children[i], f + t->mod, n + 1, f2);
+    return f2;
+}
+
+static void tn_third_walk(TNode *t, float f) {
+    t->y += f;
+    for (int i = 0; i < t->child_count; i++) tn_third_walk(t->children[i], f);
+}
+
+static void tn_update_position(TNode *t) {
+    t->adv->x = (float)t->x;
+    t->adv->y = t->y;
+    for (int i = 0; i < t->child_count; i++) tn_update_position(t->children[i]);
+}
+
+static void layout_root(Advancement *root) {
+    tn_all = NULL;
+    TNode *t = tn_new(root, NULL, NULL, 1, 0);
+    tn_first_walk(t);
+    float f = tn_second_walk(t, 0.0f, 0, t->y);
+    if (f < 0.0f) tn_third_walk(t, -f);
+    tn_update_position(t);
+    while (tn_all) {
+        TNode *n = tn_all->all_next;
+        free(tn_all->children);
+        free(tn_all);
+        tn_all = n;
+    }
+}
+
+/* recipe result lookup for unlocking recipes by crafting */
+static void register_recipe(const char *name) {
+    for (int i = 0; i < R.recipe_count; i++) if (!strcmp(R.recipes[i].name, name)) return;
+    RecipeInfo ri;
+    memset(&ri, 0, sizeof ri);
+    snprintf(ri.name, sizeof ri.name, "%s", name);
+    ri.result_id = -1;
+    char path[160];
+    snprintf(path, sizeof path, "recipes/%s.json", strip_ns(name));
+    size_t len;
+    char *txt = (char *)assets_load("minecraft", path, &len);
+    if (txt) {
+        JVal *j = json_parse(txt);
+        JVal *res = json_get(j, "result");
+        const char *item = json_str(res, "item", NULL);
+        const Item *it = item ? item_by_name(item) : NULL;
+        if (it) { ri.result_id = it->id; ri.result_data = (int)json_num(res, "data", -1); }
+        json_free(j);
+        free(txt);
+    }
+    R.recipes = xrealloc(R.recipes, sizeof(RecipeInfo) * (size_t)(R.recipe_count + 1));
+    R.recipes[R.recipe_count++] = ri;
+}
+
+static int root_order(const Advancement *a) {
+    static const char *const PREF[] = {"minecraft:story/root", "minecraft:nether/root", "minecraft:end/root",
+                                       "minecraft:adventure/root", "minecraft:husbandry/root"};
+    for (int i = 0; i < 5; i++) if (!strcmp(a->id, PREF[i])) return i;
+    return 5;
+}
+
+int advancements_init(void) {
+    if (R.loaded) return R.count;
+    R.loaded = 1;
+    PathList paths = {0};
+    assets_list("minecraft", "advancements/", collect_path, &paths);
+    Pending *pend = xcalloc((size_t)(paths.count ? paths.count : 1), sizeof(Pending));
+    int np = 0;
+    for (int i = 0; i < paths.count; i++) {
+        size_t len;
+        char *txt = (char *)assets_load("minecraft", paths.paths[i], &len);
+        if (!txt) continue;
+        char id[112];
+        const char *rel = paths.paths[i] + strlen("advancements/");
+        snprintf(id, sizeof id, "minecraft:%.*s", (int)(strlen(rel) - 5), rel);
+        JVal *root = json_parse(txt);
+        free(txt);
+        Pending *p = &pend[np];
+        p->a = parse_advancement(id, root, p->parent, sizeof p->parent);
+        if (!p->a) { json_free(root); continue; }
+        if (p->a->has_display) p->a->json = root;
+        else json_free(root);
+        p->order = np++;
+    }
+    for (int i = 0; i < paths.count; i++) free(paths.paths[i]);
+    free(paths.paths);
+    /* AdvancementList.loadAdvancements over a HashMap: iteration in bucket order, repeated passes */
+    uint32_t cap = hashmap_capacity(np);
+    for (int i = 0; i < np; i++) pend[i].bucket = rl_bucket(pend[i].a->id, cap);
+    qsort(pend, (size_t)np, sizeof(Pending), pending_cmp);
+    R.list = xcalloc((size_t)(np ? np : 1), sizeof(Advancement *));
+    int remaining = np;
+    while (remaining > 0) {
+        int progress = 0;
+        for (int i = 0; i < np; i++) {
+            Pending *p = &pend[i];
+            if (!p->a) continue;
+            Advancement *parent = NULL;
+            if (p->parent[0]) {
+                parent = strmap_get(&R.by_id, p->parent);
+                if (!parent) continue;
+            }
+            Advancement *a = p->a;
+            a->parent = parent;
+            if (parent) add_child(parent, a);
+            else {
+                R.roots = xrealloc(R.roots, sizeof(Advancement *) * (size_t)(R.root_count + 1));
+                R.roots[R.root_count++] = a;
+            }
+            strmap_put(&R.by_id, a->id, a);
+            R.list[R.count++] = a;
+            p->a = NULL;
+            remaining--;
+            progress = 1;
+        }
+        if (!progress) {
+            for (int i = 0; i < np; i++)
+                if (pend[i].a) { log_warn("advancements: couldn't load %s (parent %s)", pend[i].a->id, pend[i].parent); }
+            break;
+        }
+    }
+    for (int i = 0; i < np; i++) {
+        Advancement *a = pend[i].a;   /* unresolved parent: dropped like vanilla */
+        if (!a) continue;
+        for (int k = 0; k < a->criteria_count; k++) { free(a->criteria[k].name); cond_free(a->criteria[k].cond); }
+        for (int k = 0; k < a->requirement_count; k++) free(a->requirements[k]);
+        for (int k = 0; k < a->reward_loot_count; k++) free(a->reward_loot[k]);
+        for (int k = 0; k < a->reward_recipe_count; k++) free(a->reward_recipes[k]);
+        free(a->criteria); free(a->requirements); free(a->requirement_len); free(a->reward_loot); free(a->reward_recipes);
+        json_free(a->json);
+        free(a);
+    }
+    free(pend);
+    for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) layout_root(R.roots[i]);
+    /* trigger listener index + recipes */
+    for (int i = 0; i < R.count; i++) {
+        Advancement *a = R.list[i];
+        for (int k = 0; k < a->criteria_count; k++) {
+            AdvTrigger t = a->criteria[k].trigger;
+            R.listeners[t] = xrealloc(R.listeners[t], sizeof(Listener) * (size_t)(R.listener_count[t] + 1));
+            R.listeners[t][R.listener_count[t]++] = (Listener){a, k};
+            if (t == TRIG_RECIPE_UNLOCKED && a->criteria[k].cond->recipe[0]) register_recipe(a->criteria[k].cond->recipe);
+        }
+        for (int k = 0; k < a->reward_recipe_count; k++) register_recipe(a->reward_recipes[k]);
+    }
+    log_info("advancements: loaded %d advancements (%d roots, %d recipes)", R.count, R.root_count, R.recipe_count);
+    return R.count;
+}
+
+int adv_count(void) { advancements_init(); return R.count; }
+Advancement *adv_at(int i) { advancements_init(); return i >= 0 && i < R.count ? R.list[i] : NULL; }
+
+Advancement *adv_get(const char *id) {
+    advancements_init();
+    char nm[160];
+    norm_id(id, nm, sizeof nm);
+    return strmap_get(&R.by_id, nm);
+}
+
+static int root_cmp(const void *x, const void *y) {
+    const Advancement *a = *(Advancement *const *)x, *b = *(Advancement *const *)y;
+    int oa = root_order(a), ob = root_order(b);
+    return oa != ob ? oa - ob : strcmp(a->id, b->id);
+}
+
+int adv_root_count(void) {
+    advancements_init();
+    int n = 0;
+    for (int i = 0; i < R.root_count; i++) n += R.roots[i]->has_display;
+    return n;
+}
+
+Advancement *adv_root_at(int idx) {
+    advancements_init();
+    static Advancement **sorted;
+    static int sorted_n = -1;
+    if (sorted_n < 0) {
+        sorted = xcalloc((size_t)(R.root_count + 1), sizeof(Advancement *));
+        sorted_n = 0;
+        for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) sorted[sorted_n++] = R.roots[i];
+        qsort(sorted, (size_t)sorted_n, sizeof(Advancement *), root_cmp);
+    }
+    return idx >= 0 && idx < sorted_n ? sorted[idx] : NULL;
+}
+
+/* ================================================================== text components */
+static void comp_append(SBuf *b, const JVal *v, int depth);
+
+static void format_translation(SBuf *b, const char *fmt, const JVal *with, int depth) {
+    int next = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p == '%' && p[1] == '%') { sb_put(b, "%", 1); p++; continue; }
+        if (*p == '%') {
+            const char *q = p + 1;
+            int idx = -1;
+            if (*q >= '1' && *q <= '9' && q[1] == '$') { idx = *q - '1'; q += 2; }
+            if (*q == 's' || *q == 'd') {
+                if (idx < 0) idx = next++;
+                if (with && with->type == J_ARR && idx < with->count) comp_append(b, with->items[idx], depth + 1);
+                p = q;
+                continue;
+            }
+        }
+        sb_put(b, p, 1);
+    }
+}
+
+static void comp_append(SBuf *b, const JVal *v, int depth) {
+    if (!v || depth > 8) return;
+    if (v->type == J_STR) { sb_str(b, v->str); return; }
+    if (v->type == J_NUM) { char t[32]; snprintf(t, sizeof t, "%g", v->num); sb_str(b, t); return; }
+    if (v->type == J_ARR) { for (int i = 0; i < v->count; i++) comp_append(b, v->items[i], depth + 1); return; }
+    if (v->type != J_OBJ) return;
+    static const char *const COLORS[16] = {"black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold",
+                                           "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white"};
+    const char *color = json_str(v, "color", NULL);
+    for (int i = 0; color && i < 16; i++)
+        if (!strcmp(color, COLORS[i])) { char c[4] = {(char)0xC2, (char)0xA7, "0123456789abcdef"[i], 0}; sb_str(b, c); }
+    const char *text = json_str(v, "text", NULL), *tr = json_str(v, "translate", NULL);
+    if (text) sb_str(b, text);
+    else if (tr) format_translation(b, i18n(tr), json_get(v, "with"), depth);
+    JVal *extra = json_get(v, "extra");
+    if (extra) comp_append(b, extra, depth + 1);
+}
+
+static void comp_text(const JVal *v, char *out, int n) {
+    SBuf b = {0};
+    comp_append(&b, v, 0);
+    snprintf(out, (size_t)n, "%s", b.data ? b.data : "");
+    free(b.data);
+}
+
+void adv_title(const Advancement *a, char *out, int n) {
+    if (a && a->has_display) comp_text(a->title, out, n);
+    else snprintf(out, (size_t)n, "%s", a ? a->id : "");
+}
+
+void adv_description(const Advancement *a, char *out, int n) {
+    if (a && a->has_display) comp_text(a->description, out, n);
+    else if (n > 0) out[0] = 0;
+}
+
+/* ================================================================== progress */
+static int group_done(const Advancement *a, int g) {
+    for (int k = 0; k < a->requirement_len[g]; k++) if (a->criteria[a->requirements[g][k]].obtained) return 1;
+    return 0;
+}
+
+int adv_is_done(const Advancement *a) {
+    if (!a || a->requirement_count == 0) return 0;
+    for (int g = 0; g < a->requirement_count; g++) if (!group_done(a, g)) return 0;
+    return 1;
+}
+
+int adv_has_progress(const Advancement *a) {
+    for (int i = 0; a && i < a->criteria_count; i++) if (a->criteria[i].obtained) return 1;
+    return 0;
+}
+
+static int completed_groups(const Advancement *a) {
+    int n = 0;
+    for (int g = 0; g < a->requirement_count; g++) n += group_done(a, g);
+    return n;
+}
+
+float adv_percent(const Advancement *a) {
+    if (!a || a->criteria_count == 0 || a->requirement_count == 0) return 0.0f;
+    return (float)completed_groups(a) / (float)a->requirement_count;
+}
+
+int adv_progress_text(const Advancement *a, char *out, int n) {
+    if (n > 0) out[0] = 0;
+    if (!a || a->criteria_count == 0 || a->requirement_count <= 1) return 0;
+    return snprintf(out, (size_t)n, "%d/%d", completed_groups(a), a->requirement_count);
+}
+
+static int completed_children_or_self(const Advancement *a) {
+    if (adv_is_done(a)) return 1;
+    for (int i = 0; i < a->child_count; i++) if (completed_children_or_self(a->children[i])) return 1;
+    return 0;
+}
+
+int adv_is_visible(Advancement *a) {
+    for (int n = 0; a && n <= 2; a = a->parent, n++) {
+        if (n == 0 && completed_children_or_self(a)) return 1;
+        if (!a->has_display) return 0;
+        if (adv_is_done(a)) return 1;
+        if (a->hidden) return 0;
+    }
+    return 0;
+}
+
+/* ClientAdvancementManager view: the advancements sent to the client (visible ones) in the order its AdvancementList
+ * adds them (HashMap bucket order of SPacketAdvancementInfo, repeated passes until parents resolve) */
+int adv_visible_list(Advancement ***out) {
+    advancements_init();
+    Pending *pend = xcalloc((size_t)(R.count + 1), sizeof(Pending));
+    int n = 0;
+    for (int i = 0; i < R.count; i++) {
+        if (!adv_is_visible(R.list[i])) continue;
+        pend[n].a = R.list[i];
+        pend[n].order = i;
+        n++;
+    }
+    uint32_t cap = hashmap_capacity(n);
+    for (int i = 0; i < n; i++) pend[i].bucket = rl_bucket(pend[i].a->id, cap);
+    qsort(pend, (size_t)n, sizeof(Pending), pending_cmp);
+    Advancement **list = xcalloc((size_t)(n + 1), sizeof(Advancement *));
+    int count = 0, progress = 1;
+    while (progress) {
+        progress = 0;
+        for (int i = 0; i < n; i++) {
+            Advancement *a = pend[i].a;
+            if (!a) continue;
+            int ok = !a->parent;
+            for (int k = 0; !ok && k < count; k++) ok = list[k] == a->parent;
+            if (!ok) continue;
+            list[count++] = a;
+            pend[i].a = NULL;
+            progress = 1;
+        }
+    }
+    free(pend);
+    *out = list;
+    return count;
+}
+
+void adv_reset_progress(void) {
+    advancements_init();
+    for (int i = 0; i < R.count; i++)
+        for (int k = 0; k < R.list[i]->criteria_count; k++) { R.list[i]->criteria[k].obtained = 0; R.list[i]->criteria[k].obtained_time = 0; }
+    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
+    strmap_free(&R.unlocked);
+    memset(&R.unlocked, 0, sizeof R.unlocked);
+    strmap_free(&R.new_recipes);
+    memset(&R.new_recipes, 0, sizeof R.new_recipes);
+    R.book_gui_open = R.book_filtering = 0;
+    R.dirty = 0;
+}
+
+/* ---- dates: "yyyy-MM-dd HH:mm:ss Z" ---- */
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+static int64_t tm_as_utc(const struct tm *t) {
+    return days_from_civil((int64_t)t->tm_year + 1900, (unsigned)(t->tm_mon + 1), (unsigned)t->tm_mday) * 86400 +
+           t->tm_hour * 3600 + t->tm_min * 60 + t->tm_sec;
+}
+
+int adv_format_date(int64_t t, char *out, int n) {
+    time_t tt = (time_t)t;
+    struct tm *lt = localtime(&tt);
+    if (!lt) return snprintf(out, (size_t)n, "1970-01-01 00:00:00 +0000");
+    struct tm l = *lt;
+    long off = (long)((tm_as_utc(&l) - t) / 60);
+    char sign = off < 0 ? '-' : '+';
+    if (off < 0) off = -off;
+    return snprintf(out, (size_t)n, "%04d-%02d-%02d %02d:%02d:%02d %c%02ld%02ld", l.tm_year + 1900, l.tm_mon + 1, l.tm_mday,
+                    l.tm_hour, l.tm_min, l.tm_sec, sign, off / 60, off % 60);
+}
+
+int adv_parse_date(const char *s, int64_t *t) {
+    int y, mo, d, h, mi, se;
+    char sign = '+';
+    int oh = 0, om = 0;
+    if (!s || sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return 0;
+    const char *z = strrchr(s, ' ');
+    int has_zone = 0;
+    if (z && (z[1] == '+' || z[1] == '-') && strlen(z + 2) >= 4) {
+        sign = z[1];
+        oh = (z[2] - '0') * 10 + (z[3] - '0');
+        om = (z[4] - '0') * 10 + (z[5] - '0');
+        has_zone = 1;
+    }
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+    tmv.tm_year = y - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = d; tmv.tm_hour = h; tmv.tm_min = mi; tmv.tm_sec = se;
+    int64_t v = tm_as_utc(&tmv);
+    if (has_zone) v -= (sign == '-' ? -1 : 1) * (oh * 3600 + om * 60);
+    else { tmv.tm_isdst = -1; v = (int64_t)mktime(&tmv); }
+    *t = v;
+    return 1;
+}
+
+int adv_progress_from_json(const char *text) {
+    advancements_init();
+    JVal *j = text ? json_parse(text) : NULL;
+    if (!j || j->type != J_OBJ) { json_free(j); return 0; }
+    int applied = 0;
+    for (int i = 0; i < j->count; i++) {
+        Advancement *a = adv_get(j->keys[i]);
+        if (!a) { log_warn("advancements: ignored advancement '%s' in progress file - it doesn't exist anymore?", j->keys[i]); continue; }
+        JVal *crit = json_get(j->items[i], "criteria");
+        for (int k = 0; crit && crit->type == J_OBJ && k < crit->count; k++) {
+            int ci = criterion_index(a, crit->keys[k]);
+            if (ci < 0 || crit->items[k]->type != J_STR) continue;
+            int64_t t;
+            if (!adv_parse_date(crit->items[k]->str, &t)) { log_warn("advancements: invalid datetime %s", crit->items[k]->str); continue; }
+            a->criteria[ci].obtained = 1;
+            a->criteria[ci].obtained_time = t;
+        }
+        applied++;
+    }
+    json_free(j);
+    return applied;
+}
+
+char *adv_progress_to_json(void) {
+    advancements_init();
+    SBuf b = {0};
+    int first = 1;
+    sb_str(&b, "{");
+    for (int i = 0; i < R.count; i++) {
+        Advancement *a = R.list[i];
+        if (!adv_has_progress(a)) continue;
+        sb_str(&b, first ? "\n  " : ",\n  ");
+        first = 0;
+        sb_json_str(&b, a->id);
+        sb_str(&b, ": {\n    \"criteria\": {");
+        int cf = 1;
+        for (int k = 0; k < a->criteria_count; k++) {
+            if (!a->criteria[k].obtained) continue;
+            char date[64];
+            adv_format_date(a->criteria[k].obtained_time, date, sizeof date);
+            sb_str(&b, cf ? "\n      " : ",\n      ");
+            cf = 0;
+            sb_json_str(&b, a->criteria[k].name);
+            sb_str(&b, ": ");
+            sb_json_str(&b, date);
+        }
+        sb_str(&b, "\n    },\n    \"done\": ");
+        sb_str(&b, adv_is_done(a) ? "true" : "false");
+        sb_str(&b, "\n  }");
+    }
+    sb_str(&b, first ? "}" : "\n}");
+    return b.data;
+}
+
+/* ================================================================== granting, rewards, announcements */
+static int world_ok(Player *p) { return p && p->e.world && !p->e.world->is_remote; }
+
+static const char *player_name(void) { return g_net.username[0] ? g_net.username : "Player"; }
+
+static void apply_rewards(Player *p, Advancement *a) {
+    if (!world_ok(p)) return;
+    if (a->reward_experience) player_add_experience(p, a->reward_experience);
+    int picked = 0;
+    for (int i = 0; i < a->reward_loot_count; i++) {
+        ItemStack out[64];
+        LootCtx ctx;
+        memset(&ctx, 0, sizeof ctx);
+        ctx.looted = &p->e;
+        int n = loot_generate(a->reward_loot[i], &p->e.rand, &ctx, out, 64);
+        for (int k = 0; k < n; k++) {
+            player_add_item(p, &out[k]);
+            if (out[k].count > 0) {
+                Entity *it = entity_spawn_item(p->e.world, p->e.posX, p->e.posY + 0.3, p->e.posZ, out[k]);
+                if (it) it->pickupDelay = 0;
+            } else {
+                stack_free(&out[k]);
+                picked = 1;
+            }
+        }
+    }
+    if (picked) {
+        World *w = p->e.world;
+        world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
+                         ((jr_next_float(&p->e.rand) - jr_next_float(&p->e.rand)) * 0.7f + 1.0f) * 2.0f);
+    }
+    for (int i = 0; i < a->reward_recipe_count; i++) adv_trigger_recipe_unlocked(p, a->reward_recipes[i]);
+}
+
+static void on_completed(Player *p, Advancement *a) {
+    apply_rewards(p, a);
+    if (!a->has_display) return;
+    World *w = p ? p->e.world : NULL;
+    Game *g = w ? (Game *)w->game : NULL;
+    if (a->announce_to_chat && g && gamerule_bool(w, "announceAdvancements", 1)) {
+        char title[256], disp[320], key[64];
+        adv_title(a, title, sizeof title);
+        const char *col = a->frame == FRAME_CHALLENGE ? "\xC2\xA7" "5" : "\xC2\xA7" "a";
+        snprintf(disp, sizeof disp, "%s[%s]\xC2\xA7r", col, title);
+        snprintf(key, sizeof key, "chat.type.advancement.%s", frame_names[a->frame]);
+        game_chat(g, "%s", i18n_fmt(key, player_name(), disp, NULL, NULL, NULL, NULL, NULL, NULL));
+    }
+    if (a->show_toast && (!w || !w->is_remote)) toasts_add_advancement(a);
+}
+
+static int grant_index(Player *p, Advancement *a, int ci) {
+    AdvCriterion *c = &a->criteria[ci];
+    if (c->obtained) return 0;
+    int was_done = adv_is_done(a);
+    c->obtained = 1;
+    c->obtained_time = (int64_t)time(NULL);
+    R.dirty = 1;
+    if (!was_done && adv_is_done(a)) on_completed(p, a);
+    return 1;
+}
+
+int adv_grant(Player *p, Advancement *a, const char *criterion) {
+    if (!a) return 0;
+    int ci = criterion_index(a, criterion);
+    return ci >= 0 ? grant_index(p, a, ci) : 0;
+}
+
+int adv_revoke(Advancement *a, const char *criterion) {
+    int ci = a ? criterion_index(a, criterion) : -1;
+    if (ci < 0 || !a->criteria[ci].obtained) return 0;
+    a->criteria[ci].obtained = 0;
+    R.dirty = 1;
+    return 1;
+}
+
+int adv_recipe_unlocked(const char *recipe) {
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    return strmap_get(&R.unlocked, nm) != NULL;
+}
+
+int adv_unlocked_recipe_count(void) { return (int)R.unlocked.count; }
+
+int adv_recipe_is_new(const char *recipe) {
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    return strmap_get(&R.new_recipes, nm) != NULL;
+}
+
+void adv_recipe_mark_seen(const char *recipe) {
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    if (strmap_get(&R.new_recipes, nm)) strmap_put(&R.new_recipes, nm, NULL);
+}
+
+int adv_recipe_book_gui_open(void) { return R.book_gui_open; }
+int adv_recipe_book_filtering(void) { return R.book_filtering; }
+void adv_recipe_book_set_settings(int gui_open, int filtering) { R.book_gui_open = gui_open != 0; R.book_filtering = filtering != 0; }
+
+/* CraftingManager.REGISTRY name of recipe index i ("recipes/stick.json" -> "minecraft:stick") */
+static void book_recipe_name(int i, char *out, size_t n) {
+    const char *p = crafting_recipe_name(i);
+    if (!strncmp(p, "recipes/", 8)) p += 8;
+    snprintf(out, n, "minecraft:%s", p);
+    char *dot = strrchr(out, '.');
+    if (dot && !strcmp(dot, ".json")) *dot = 0;
+}
+
+Nbt *adv_recipe_book_write(const char *name) {
+    Nbt *t = nbt_new(TAG_COMPOUND, name);
+    nbt_set_int(t, TAG_BYTE, "isGuiOpen", R.book_gui_open);
+    nbt_set_int(t, TAG_BYTE, "isFilteringCraftable", R.book_filtering);
+    /* getRecipes / getDisplayedRecipes: the set bits in registry order */
+    Nbt *rl = nbt_list("recipes", TAG_STRING), *dl = nbt_list("toBeDisplayed", TAG_STRING);
+    int total = crafting_recipe_count();
+    char nm[160];
+    for (int i = 0; i < total; i++) {
+        book_recipe_name(i, nm, sizeof nm);
+        if (strmap_get(&R.unlocked, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(rl, s); }
+    }
+    for (int i = 0; i < total; i++) {
+        book_recipe_name(i, nm, sizeof nm);
+        if (strmap_get(&R.new_recipes, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(dl, s); }
+    }
+    nbt_add(t, rl);
+    nbt_add(t, dl);
+    return t;
+}
+
+static int book_known_recipe(const char *nm) {
+    int total = crafting_recipe_count();
+    char buf[160];
+    for (int i = 0; i < total; i++) { book_recipe_name(i, buf, sizeof buf); if (!strcmp(buf, nm)) return 1; }
+    return 0;
+}
+
+void adv_recipe_book_read(const Nbt *t) {
+    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
+    strmap_free(&R.unlocked);
+    memset(&R.unlocked, 0, sizeof R.unlocked);
+    strmap_free(&R.new_recipes);
+    memset(&R.new_recipes, 0, sizeof R.new_recipes);
+    R.book_gui_open = R.book_filtering = 0;
+    if (!t || t->type != TAG_COMPOUND) return;
+    R.book_gui_open = nbt_int(t, "isGuiOpen", 0) != 0;
+    R.book_filtering = nbt_int(t, "isFilteringCraftable", 0) != 0;
+    char nm[112];
+    const Nbt *rl = nbt_get(t, "recipes");
+    for (int i = 0; rl && rl->type == TAG_LIST && i < rl->count; i++) {
+        const Nbt *s = rl->children[i];
+        if (s->type != TAG_STRING || !s->str) continue;
+        norm_id(s->str, nm, sizeof nm);
+        if (!book_known_recipe(nm)) { log_info("Tried to load unrecognized recipe: %s removed now.", nm); continue; }
+        if (!strmap_get(&R.unlocked, nm)) strmap_put(&R.unlocked, nm, xstrdup(nm));   /* unlock */
+    }
+    const Nbt *dl = nbt_get(t, "toBeDisplayed");
+    for (int i = 0; dl && dl->type == TAG_LIST && i < dl->count; i++) {
+        const Nbt *s = dl->children[i];
+        if (s->type != TAG_STRING || !s->str) continue;
+        norm_id(s->str, nm, sizeof nm);
+        if (!book_known_recipe(nm)) { log_info("Tried to load unrecognized recipe: %s removed now.", nm); continue; }
+        strmap_put(&R.new_recipes, nm, (void *)1);   /* markNew */
+    }
+}
+
+/* ================================================================== trigger dispatch */
+typedef int (*CondTest)(const AdvConditions *c, Player *p, void *ctx);
+
+static int has_listeners(AdvTrigger t) {
+    for (int i = 0; i < R.listener_count[t]; i++) {
+        const Listener *l = &R.listeners[t][i];
+        if (!l->a->criteria[l->ci].obtained && !adv_is_done(l->a)) return 1;
+    }
+    return 0;
+}
+
+static void fire(Player *p, AdvTrigger t, CondTest test, void *ctx) {
+    if (!world_ok(p)) return;
+    advancements_init();
+    int n = R.listener_count[t];
+    if (n == 0) return;
+    Listener *hits = NULL;
+    int hit_count = 0;
+    for (int i = 0; i < n; i++) {
+        const Listener *l = &R.listeners[t][i];
+        if (l->a->criteria[l->ci].obtained || adv_is_done(l->a)) continue;
+        if (!test(l->a->criteria[l->ci].cond, p, ctx)) continue;
+        hits = xrealloc(hits, sizeof(Listener) * (size_t)(hit_count + 1));
+        hits[hit_count++] = *l;
+    }
+    for (int i = 0; i < hit_count; i++) grant_index(p, hits[i].a, hits[i].ci);
+    free(hits);
+}
+
+/* ---- per trigger tests ---- */
+static int t_always(const AdvConditions *c, Player *p, void *ctx) { (void)c; (void)p; (void)ctx; return 1; }
+
+static int t_inventory(const AdvConditions *c, Player *p, void *ctx) {
+    (void)ctx;
+    int full = 0, empty = 0, occupied = 0;
+    char matched[64];
+    int n = c->item_count < 64 ? c->item_count : 64;
+    memset(matched, 0, sizeof matched);
+    ItemStack *slots[INV_MAIN + INV_ARMOR + 1];
+    int ns = 0;
+    for (int i = 0; i < INV_MAIN; i++) slots[ns++] = &p->main[i];
+    for (int i = 0; i < INV_ARMOR; i++) slots[ns++] = &p->armor[i];
+    slots[ns++] = &p->offhand;
+    for (int i = 0; i < ns; i++) {
+        ItemStack *st = slots[i];
+        if (stack_empty(st)) { empty++; continue; }
+        occupied++;
+        if (st->count >= stack_max_size(st)) full++;
+        for (int k = 0; k < n; k++) if (!matched[k] && item_pred_test(&c->items[k], st)) matched[k] = 1;
+    }
+    if (!mm_test(&c->full, (float)full) || !mm_test(&c->empty, (float)empty) || !mm_test(&c->occupied, (float)occupied)) return 0;
+    for (int k = 0; k < n; k++) if (!matched[k]) return 0;
+    return 1;
+}
+
+static int t_location(const AdvConditions *c, Player *p, void *ctx) {
+    (void)ctx;
+    return loc_pred_test(&c->location, p->e.world, (float)p->e.posX, (float)p->e.posY, (float)p->e.posZ);
+}
+
+typedef struct { Entity *e; const DamageSource *s; } KillCtx;
+static int t_killed(const AdvConditions *c, Player *p, void *ctx) {
+    KillCtx *k = ctx;
+    if (!dmgsrc_pred_test(&c->killing_blow, p, k->s)) return 0;
+    return entity_pred_test(&c->entity, p, k->e);
+}
+
+typedef struct { Entity *e; const DamageSource *s; float dealt, taken; int blocked; } HurtCtx;
+static int t_player_hurt_entity(const AdvConditions *c, Player *p, void *ctx) {
+    HurtCtx *h = ctx;
+    if (!damage_pred_test(&c->damage, p, h->s, h->dealt, h->taken, h->blocked)) return 0;
+    return entity_pred_test(&c->entity, p, h->e);
+}
+static int t_entity_hurt_player(const AdvConditions *c, Player *p, void *ctx) {
+    HurtCtx *h = ctx;
+    return damage_pred_test(&c->damage, p, h->s, h->dealt, h->taken, h->blocked);
+}
+
+static int t_recipe(const AdvConditions *c, Player *p, void *ctx) { (void)p; return !strcmp(c->recipe, (const char *)ctx); }
+
+static int t_enter_block(const AdvConditions *c, Player *p, void *ctx) { (void)p; return block_pred_test(&c->block, *(BState *)ctx); }
+
+typedef struct { int x, y, z; BState s; const ItemStack *item; } PlaceCtx;
+static int t_placed(const AdvConditions *c, Player *p, void *ctx) {
+    PlaceCtx *pc = ctx;
+    if (!block_pred_test(&c->block, pc->s)) return 0;
+    if (!loc_pred_test(&c->location, p->e.world, (float)pc->x, (float)pc->y, (float)pc->z)) return 0;
+    return item_pred_test(&c->item, pc->item);
+}
+
+static int t_item(const AdvConditions *c, Player *p, void *ctx) { (void)p; return item_pred_test(&c->item, (const ItemStack *)ctx); }
+
+typedef struct { Entity *a, *b, *child; } BredCtx;
+static int t_bred(const AdvConditions *c, Player *p, void *ctx) {
+    BredCtx *b = ctx;
+    if (!entity_pred_test(&c->child, p, b->child)) return 0;
+    return (entity_pred_test(&c->parent, p, b->a) && entity_pred_test(&c->partner, p, b->b)) ||
+           (entity_pred_test(&c->parent, p, b->b) && entity_pred_test(&c->partner, p, b->a));
+}
+
+static int t_entity(const AdvConditions *c, Player *p, void *ctx) { return entity_pred_test(&c->entity, p, (Entity *)ctx); }
+
+typedef struct { int from, to; } DimCtx;
+static int t_dimension(const AdvConditions *c, Player *p, void *ctx) {
+    (void)p;
+    DimCtx *d = ctx;
+    if (c->from_dim != NO_DIM && c->from_dim != d->from) return 0;
+    return c->to_dim == NO_DIM || c->to_dim == d->to;
+}
+
+typedef struct { double x, y, z; int duration; } PosCtx;
+static int t_nether_travel(const AdvConditions *c, Player *p, void *ctx) {
+    PosCtx *e = ctx;
+    World *w = p->e.world;
+    if (!loc_pred_test(&c->entered, w, (float)e->x, (float)e->y, (float)e->z)) return 0;
+    if (!loc_pred_test(&c->exited, w, (float)p->e.posX, (float)p->e.posY, (float)p->e.posZ)) return 0;
+    return dist_pred_test(&c->distance, e->x, e->y, e->z, p->e.posX, p->e.posY, p->e.posZ);
+}
+
+static int t_levitation(const AdvConditions *c, Player *p, void *ctx) {
+    PosCtx *e = ctx;
+    if (!dist_pred_test(&c->distance, e->x, e->y, e->z, p->e.posX, p->e.posY, p->e.posZ)) return 0;
+    return mm_test(&c->duration, (float)e->duration);
+}
+
+static int t_beacon(const AdvConditions *c, Player *p, void *ctx) { (void)p; return mm_test(&c->level, (float)*(int *)ctx); }
+static int t_ender_eye(const AdvConditions *c, Player *p, void *ctx) { (void)p; return mm_test_sq(&c->distance_mm, *(double *)ctx); }
+
+typedef struct { Entity *villager; const ItemStack *item; } TradeCtx;
+static int t_trade(const AdvConditions *c, Player *p, void *ctx) {
+    TradeCtx *t = ctx;
+    return entity_pred_test(&c->villager, p, t->villager) && item_pred_test(&c->item, t->item);
+}
+
+static int t_brewed(const AdvConditions *c, Player *p, void *ctx) {
+    (void)p;
+    return !c->has_potion || !strcmp(c->potion, (const char *)ctx);
+}
+
+typedef struct { const ItemStack *item; int n; } ItemIntCtx;
+static int t_enchanted(const AdvConditions *c, Player *p, void *ctx) {
+    (void)p;
+    ItemIntCtx *e = ctx;
+    return item_pred_test(&c->item, e->item) && mm_test(&c->levels, (float)e->n);
+}
+
+static int t_durability(const AdvConditions *c, Player *p, void *ctx) {
+    (void)p;
+    ItemIntCtx *e = ctx;
+    if (!item_pred_test(&c->item, e->item)) return 0;
+    const Item *it = item_by_id(e->item->id);
+    int max = it ? it->max_damage : 0;
+    if (!mm_test(&c->durability, (float)(max - e->n))) return 0;
+    return mm_test(&c->delta, (float)(e->item->damage - e->n));
+}
+
+static int t_effects(const AdvConditions *c, Player *p, void *ctx) { (void)ctx; return effects_pred_test(&c->effects, &p->e); }
+
+static int t_cured(const AdvConditions *c, Player *p, void *ctx) {
+    BredCtx *b = ctx;
+    return entity_pred_test(&c->zombie, p, b->a) && entity_pred_test(&c->villager, p, b->b);
+}
+
+/* ---- public trigger API ---- */
+void adv_trigger_inventory_changed(Player *p) { fire(p, TRIG_INVENTORY_CHANGED, t_inventory, NULL); }
+void adv_trigger_location(Player *p) { fire(p, TRIG_LOCATION, t_location, NULL); }
+void adv_trigger_slept_in_bed(Player *p) { fire(p, TRIG_SLEPT_IN_BED, t_location, NULL); }
+void adv_trigger_tick(Player *p) { if (R.listener_count[TRIG_TICK]) fire(p, TRIG_TICK, t_always, NULL); }
+
+void adv_trigger_player_killed_entity(Player *p, Entity *killed, const DamageSource *src) {
+    KillCtx k = {killed, src};
+    fire(p, TRIG_PLAYER_KILLED_ENTITY, t_killed, &k);
+}
+
+void adv_trigger_entity_killed_player(Player *p, Entity *killer, const DamageSource *src) {
+    KillCtx k = {killer, src};
+    fire(p, TRIG_ENTITY_KILLED_PLAYER, t_killed, &k);
+}
+
+void adv_trigger_player_hurt_entity(Player *p, Entity *victim, const DamageSource *src, float dealt, float taken, int blocked) {
+    HurtCtx h = {victim, src, dealt, taken, blocked};
+    fire(p, TRIG_PLAYER_HURT_ENTITY, t_player_hurt_entity, &h);
+}
+
+void adv_trigger_entity_hurt_player(Player *p, const DamageSource *src, float dealt, float taken, int blocked) {
+    HurtCtx h = {&p->e, src, dealt, taken, blocked};
+    fire(p, TRIG_ENTITY_HURT_PLAYER, t_entity_hurt_player, &h);
+}
+
+void adv_trigger_recipe_unlocked(Player *p, const char *recipe) {
+    if (!world_ok(p) || !recipe) return;
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    if (!strmap_get(&R.unlocked, nm)) {
+        strmap_put(&R.unlocked, nm, xstrdup(nm));
+        strmap_put(&R.new_recipes, nm, (void *)1);   /* RecipeBookServer.add: markNew */
+        /* NetHandlerPlayClient.handleRecipeBook (ADD): RecipeToast.addOrUpdate with the recipe's output */
+        register_recipe(nm);
+        for (int i = 0; i < R.recipe_count; i++) {
+            const RecipeInfo *ri = &R.recipes[i];
+            if (strcmp(ri->name, nm)) continue;
+            if (ri->result_id > 0) toasts_add_recipe(ri->result_id, ri->result_data < 0 ? 0 : ri->result_data);
+            break;
+        }
+    }
+    fire(p, TRIG_RECIPE_UNLOCKED, t_recipe, nm);
+}
+
+void adv_trigger_enter_block(Player *p, BState state) { fire(p, TRIG_ENTER_BLOCK, t_enter_block, &state); }
+
+void adv_trigger_placed_block(Player *p, int x, int y, int z, const ItemStack *item) {
+    if (!world_ok(p)) return;
+    ItemStack none = {0};
+    PlaceCtx pc = {x, y, z, world_get_state(p->e.world, x, y, z), item ? item : &none};
+    fire(p, TRIG_PLACED_BLOCK, t_placed, &pc);
+}
+
+void adv_trigger_consume_item(Player *p, const ItemStack *item) {
+    if (item) fire(p, TRIG_CONSUME_ITEM, t_item, (void *)item);
+}
+
+void adv_trigger_bred_animals(Player *p, Entity *parent, Entity *partner, Entity *child) {
+    BredCtx b = {parent, partner, child};
+    fire(p, TRIG_BRED_ANIMALS, t_bred, &b);
+}
+
+void adv_trigger_tame_animal(Player *p, Entity *animal) { fire(p, TRIG_TAME_ANIMAL, t_entity, animal); }
+
+void adv_trigger_changed_dimension(Player *p, int from, int to) {
+    DimCtx d = {from, to};
+    fire(p, TRIG_CHANGED_DIMENSION, t_dimension, &d);
+}
+
+void adv_trigger_nether_travel(Player *p, double x, double y, double z) {
+    PosCtx c = {x, y, z, 0};
+    fire(p, TRIG_NETHER_TRAVEL, t_nether_travel, &c);
+}
+
+void adv_trigger_construct_beacon(Player *p, int levels) { fire(p, TRIG_CONSTRUCT_BEACON, t_beacon, &levels); }
+void adv_trigger_used_ender_eye(Player *p, double d) { fire(p, TRIG_USED_ENDER_EYE, t_ender_eye, &d); }
+void adv_trigger_summoned_entity(Player *p, Entity *e) { fire(p, TRIG_SUMMONED_ENTITY, t_entity, e); }
+
+void adv_trigger_villager_trade(Player *p, Entity *villager, const ItemStack *item) {
+    ItemStack none = {0};
+    TradeCtx t = {villager, item ? item : &none};
+    fire(p, TRIG_VILLAGER_TRADE, t_trade, &t);
+}
+
+void adv_trigger_brewed_potion(Player *p, const char *potion_type) {
+    char nm[64];
+    norm_id(potion_type ? potion_type : "empty", nm, sizeof nm);
+    fire(p, TRIG_BREWED_POTION, t_brewed, nm);
+}
+
+void adv_trigger_enchanted_item(Player *p, const ItemStack *item, int levels) {
+    ItemIntCtx c = {item, levels};
+    if (item) fire(p, TRIG_ENCHANTED_ITEM, t_enchanted, &c);
+}
+
+void adv_trigger_filled_bucket(Player *p, const ItemStack *item) { if (item) fire(p, TRIG_FILLED_BUCKET, t_item, (void *)item); }
+void adv_trigger_effects_changed(Player *p) { fire(p, TRIG_EFFECTS_CHANGED, t_effects, NULL); }
+
+void adv_trigger_cured_zombie_villager(Player *p, Entity *zombie, Entity *villager) {
+    BredCtx b = {zombie, villager, NULL};
+    fire(p, TRIG_CURED_ZOMBIE_VILLAGER, t_cured, &b);
+}
+
+void adv_trigger_levitation(Player *p, double x, double y, double z, int duration) {
+    PosCtx c = {x, y, z, duration};
+    fire(p, TRIG_LEVITATION, t_levitation, &c);
+}
+
+void adv_trigger_used_totem(Player *p, const ItemStack *item) { if (item) fire(p, TRIG_USED_TOTEM, t_item, (void *)item); }
+
+void adv_trigger_item_durability_changed(Player *p, const ItemStack *item, int new_damage) {
+    ItemIntCtx c = {item, new_damage};
+    if (item) fire(p, TRIG_ITEM_DURABILITY_CHANGED, t_durability, &c);
+}
+
+/* ================================================================== event hooks */
+static Player *as_local_player(Entity *e) {
+    return e && e->kind == ENT_PLAYER && e->player && world_ok(e->player) ? e->player : NULL;
+}
+
+void adv_on_death(Entity *victim, const DamageSource *src) {
+    if (!victim) return;
+    Player *vp = as_local_player(victim);
+    Entity *killer = src ? src->source : NULL;
+    if (vp) {
+        stat_add(vp, "stat.deaths", 1);
+        stat_set("stat.timeSinceDeath", 0);
+        if (killer && killer->kind != ENT_PLAYER) stat_add_entity(vp, "stat.entityKilledBy.", killer);
+        adv_trigger_entity_killed_player(vp, killer, src);
+        return;
+    }
+    /* EntityLivingBase.onDeath -> killer.awardKillScore: the attacking player (arrows: the shooter) */
+    Player *kp = as_local_player(killer);
+    if (!kp) return;
+    if (victim->kind == ENT_PLAYER) stat_add(kp, "stat.playerKills", 1);
+    else stat_add(kp, "stat.mobKills", 1);
+    stat_add_entity(kp, "stat.killEntity.", victim);
+    adv_trigger_player_killed_entity(kp, victim, src);
+}
+
+void adv_on_damage(Entity *victim, const DamageSource *src, float dealt, float taken, int blocked) {
+    Player *vp = as_local_player(victim);
+    if (vp) {
+        /* stat.damageTaken is recorded where the health is actually lost (entity_living.c damage_entity) */
+        adv_trigger_entity_hurt_player(vp, src, dealt, taken, blocked);
+    }
+    Player *ap = as_local_player(src ? src->source : NULL);
+    if (ap && victim != &ap->e) {
+        /* stat.damageDealt is recorded by the melee attack (combat.c player_attack_entity), not per damage event */
+        adv_trigger_player_hurt_entity(ap, victim, src, dealt, taken, blocked);
+    }
+}
+
+static Player *player_by_uuid(World *w, int64_t most, int64_t least) {
+    Game *g = w ? (Game *)w->game : NULL;
+    Player *p = g ? g->player : NULL;
+    if (p && p->e.world == w && p->e.uuid_most == most && p->e.uuid_least == least && world_ok(p)) return p;
+    return NULL;
+}
+
+void adv_on_bred(Entity *parent, Entity *partner, Entity *child) {
+    if (!parent) return;
+    Player *p = NULL;
+    if (parent->lv && parent->lv->has_love_cause) p = player_by_uuid(parent->world, parent->lv->love_most, parent->lv->love_least);
+    if (!p && partner && partner->lv && partner->lv->has_love_cause)
+        p = player_by_uuid(partner->world, partner->lv->love_most, partner->lv->love_least);
+    if (!p) return;
+    stat_add(p, "stat.animalsBred", 1);
+    adv_trigger_bred_animals(p, parent, partner, child);
+}
+
+void adv_on_tamed(Entity *animal, Entity *player) {
+    Player *p = as_local_player(player);
+    if (p) adv_trigger_tame_animal(p, animal);
+}
+
+void adv_on_summoned(Entity *e, double range) {
+    if (!e || !e->world) return;
+    Game *g = (Game *)e->world->game;
+    Player *p = g ? g->player : NULL;
+    if (!p || p->e.world != e->world || !world_ok(p)) return;
+    AABB box = aabb_grow(e->bb, range, range, range);
+    if (aabb_intersects(box, p->e.bb)) adv_trigger_summoned_entity(p, e);
+}
+
+void adv_on_cured(Entity *zombie, Entity *villager, int64_t most, int64_t least) {
+    Player *p = zombie ? player_by_uuid(zombie->world, most, least) : NULL;
+    if (p) adv_trigger_cured_zombie_villager(p, zombie, villager);
+}
+
+void adv_on_trade(Entity *villager, Entity *player, const ItemStack *sold) {
+    Player *p = as_local_player(player);
+    if (!p) return;
+    stat_add(p, "stat.tradedWithVillager", 1);
+    adv_trigger_villager_trade(p, villager, sold);
+}
+
+void adv_on_totem(Entity *e, const ItemStack *totem) {
+    Player *p = as_local_player(e);
+    if (!p) return;
+    stat_add_item(p, "stat.useItem.", totem->id, 1);
+    adv_trigger_used_totem(p, totem);
+}
+
+void adv_on_crafted(Player *p, const ItemStack *grid, int w, int h) {
+    if (!world_ok(p) || !grid) return;
+    advancements_init();
+    ItemStack out;
+    if (crafting_find(grid, w, h, &out) < 0 || stack_empty(&out)) { stack_free(&out); return; }
+    stat_add_item(p, "stat.craftItem.", out.id, out.count);
+    /* SlotCrafting.onCrafting -> unlockRecipes (recipes known through advancements are matched by result) */
+    for (int i = 0; i < R.recipe_count; i++) {
+        const RecipeInfo *ri = &R.recipes[i];
+        if (ri->result_id == out.id && (ri->result_data < 0 || ri->result_data == out.damage) && !adv_recipe_unlocked(ri->name))
+            adv_trigger_recipe_unlocked(p, ri->name);
+    }
+    stack_free(&out);
+}
+
+/* ---- item use bracketing ---- */
+static void count_buckets(Player *p, int out[3]) {
+    static const int IDS[3] = {326, 327, 335};
+    for (int k = 0; k < 3; k++) out[k] = 0;
+    for (int i = 0; i < INV_MAIN; i++)
+        for (int k = 0; k < 3; k++) if (p->main[i].count > 0 && p->main[i].id == IDS[k]) out[k] += p->main[i].count;
+    for (int k = 0; k < 3; k++) if (p->offhand.count > 0 && p->offhand.id == IDS[k]) out[k] += p->offhand.count;
+}
+
+void adv_use_begin(AdvUseSnapshot *s, Player *p, int hand, int x, int y, int z, int face) {
+    memset(s, 0, sizeof *s);
+    if (!world_ok(p)) return;
+    ItemStack *st = hand ? &p->offhand : player_held(p);
+    s->p = p; s->hand = hand; s->x = x; s->y = y; s->z = z; s->face = face; s->valid = 1;
+    s->id = stack_empty(st) ? 0 : st->id;
+    s->count = stack_empty(st) ? 0 : st->count;
+    s->damage = stack_empty(st) ? 0 : st->damage;
+    if (face >= 0 && face < 6) {
+        World *w = p->e.world;
+        s->at = world_get_state(w, x, y, z);
+        s->adj = world_get_state(w, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face]);
+    }
+    count_buckets(p, s->buckets);
+}
+
+void adv_use_end(AdvUseSnapshot *s, int result) {
+    if (!s->valid || !s->id || result <= 0 || !world_ok(s->p)) return;
+    Player *p = s->p;
+    World *w = p->e.world;
+    ItemStack *st = s->hand ? &p->offhand : player_held(p);
+    ItemStack used = stack_make(s->id, s->count, s->damage);
+    int changed = stack_empty(st) || st->id != s->id || st->count != s->count || st->damage != s->damage;
+    /* placed block: the clicked block (replaceable) or the neighbour on the clicked face changed */
+    if (s->face >= 0 && s->face < 6) {
+        int px = -1, py = -1, pz = -1, placed = 0;
+        int ax = s->x + FACE_DX[s->face], ay = s->y + FACE_DY[s->face], az = s->z + FACE_DZ[s->face];
+        if (world_get_state(w, s->x, s->y, s->z) != s->at && !world_is_air(w, s->x, s->y, s->z)) { px = s->x; py = s->y; pz = s->z; placed = 1; }
+        else if (world_get_state(w, ax, ay, az) != s->adj && !world_is_air(w, ax, ay, az)) { px = ax; py = ay; pz = az; placed = 1; }
+        /* simplified: any item use that put a block into the world (ItemBlock, seeds, redstone, signs, beds, buckets,
+         * flint and steel ...); tools (hoes / shovels changing the ground) are excluded */
+        const Item *it = item_by_id(s->id);
+        if (placed && (changed || p->is_creative) && it && (it->kind != ITEM_TOOL || s->id == 259))
+            adv_trigger_placed_block(p, px, py, pz, &used);
+    }
+    /* ItemBucket: a filled bucket replaced the empty one or was added to the inventory */
+    if (s->id == 325) {
+        static const int IDS[3] = {326, 327, 335};
+        int now[3];
+        count_buckets(p, now);
+        for (int k = 0; k < 3; k++) {
+            if (now[k] > s->buckets[k]) {
+                ItemStack filled = stack_make(IDS[k], 1, 0);
+                adv_trigger_filled_bucket(p, &filled);
+                break;
+            }
+        }
+    }
+    if (changed || p->is_creative) stat_add_item(p, "stat.useItem.", s->id, 1);
+    stack_free(&used);
+}
+
+/* ================================================================== session tick / persistence */
+typedef struct { int x, y, z, levels; } BeaconSeen;
+
+static struct {
+    Player *player;
+    World *world;
+    int dimension;
+    uint32_t inv_hash; int have_inv;
+    uint32_t eff_hash;
+    double last_x, last_y, last_z;
+    int have_nether; double nether_x, nether_y, nether_z;
+    int levitating; double lev_x, lev_y, lev_z; int lev_since;
+    int sleeping;
+    BeaconSeen beacons[64];
+    int beacon_count;
+} S;
+
+static uint32_t mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+static uint32_t inventory_hash(Player *p) {
+    uint32_t h = 2166136261u;
+    ItemStack *slots[INV_MAIN + INV_ARMOR + 1];
+    int ns = 0;
+    for (int i = 0; i < INV_MAIN; i++) slots[ns++] = &p->main[i];
+    for (int i = 0; i < INV_ARMOR; i++) slots[ns++] = &p->armor[i];
+    slots[ns++] = &p->offhand;
+    for (int i = 0; i < ns; i++) {
+        const ItemStack *s = slots[i];
+        int e = stack_empty(s);
+        h = mix(h, e ? 0u : (uint32_t)s->id);
+        h = mix(h, e ? 0u : (uint32_t)s->count);
+        h = mix(h, e ? 0u : (uint32_t)s->damage);
+        h = mix(h, e || !s->tag ? 0u : (uint32_t)s->tag->count + 1u);
+    }
+    return h;
+}
+
+static uint32_t effects_hash(Entity *e) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; e->lv && i < e->lv->effect_count; i++) {
+        const Effect *ef = &e->lv->effects[i];
+        h = mix(h, (uint32_t)ef->potion);
+        h = mix(h, (uint32_t)ef->amplifier);
+        h = mix(h, (uint32_t)(ef->ambient | ef->particles << 1));
+    }
+    return h;
+}
+
+static void check_beacons(Player *p) {
+    World *w = p->e.world;
+    int pcx = floor_i(p->e.posX) >> 4, pcz = floor_i(p->e.posZ) >> 4;
+    for (int cx = pcx - 1; cx <= pcx + 1; cx++)
+        for (int cz = pcz - 1; cz <= pcz + 1; cz++) {
+            Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+            if (!c || !c->tile_entities_nbt) continue;
+            for (int i = 0; i < c->tile_entities_nbt->count; i++) {
+                const Nbt *t = c->tile_entities_nbt->children[i];
+                const char *id = nbt_string(t, "id", "");
+                if (strcmp(strip_ns(id), "beacon") && strcmp(id, "Beacon")) continue;
+                int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", 0), z = (int)nbt_int(t, "z", 0);
+                int levels = (int)nbt_int(t, "Levels", -1);
+                BeaconSeen *b = NULL;
+                for (int k = 0; k < S.beacon_count; k++)
+                    if (S.beacons[k].x == x && S.beacons[k].y == y && S.beacons[k].z == z) b = &S.beacons[k];
+                if (!b) {
+                    if (S.beacon_count == 64) S.beacon_count = 0;
+                    b = &S.beacons[S.beacon_count++];
+                    b->x = x; b->y = y; b->z = z;
+                    b->levels = nbt_get(t, "Levels") ? levels : -1;
+                    continue;
+                }
+                if (levels > b->levels) {
+                    /* TileEntityBeacon.updateSegmentColors: players in (x, y - 4, z)..(x, y, z) grown by 10 / 5 / 10 */
+                    AABB box = aabb((double)x - 10.0, (double)(y - 4) - 5.0, (double)z - 10.0, (double)x + 10.0, (double)y + 5.0, (double)z + 10.0);
+                    if (aabb_intersects(box, p->e.bb)) adv_trigger_construct_beacon(p, levels);
+                }
+                b->levels = levels;
+            }
+        }
+}
+
+void advancements_tick(Game *g) {
+    Player *p = g ? g->player : NULL;
+    World *w = g ? g->world : NULL;
+    if (!p || !w || w->is_remote || p->e.world != w) return;
+    advancements_init();
+    Entity *e = &p->e;
+    if (S.player != p) {
+        memset(&S, 0, sizeof S);
+        S.player = p;
+        S.dimension = w->dimension;
+        S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
+        S.eff_hash = effects_hash(e);
+        S.sleeping = p->sleeping;
+    }
+    /* PlayerList.transferPlayerToDimension / EntityPlayerMP.changeDimension */
+    if (w->dimension != S.dimension) {
+        int from = S.dimension, to = w->dimension;
+        if (from == 0 && to == -1) { S.have_nether = 1; S.nether_x = S.last_x; S.nether_y = S.last_y; S.nether_z = S.last_z; }
+        else if (from != -1 && to != 0) S.have_nether = 0;
+        S.dimension = to;
+        S.beacon_count = 0;
+        adv_trigger_changed_dimension(p, from, to);
+        if (to == 0 && from == -1 && S.have_nether) adv_trigger_nether_travel(p, S.nether_x, S.nether_y, S.nether_z);
+    }
+    if (p->dead) { S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ; return; }
+    adv_trigger_tick(p);
+    /* potion effects: EntityPlayerMP.onNewPotionEffect / onChangedPotionEffect / onFinishedPotionEffect */
+    uint32_t eh = effects_hash(e);
+    int lev = entity_potion_amplifier(e, EFF_LEVITATION) >= 0;
+    if (lev && !S.levitating) { S.levitating = 1; S.lev_x = e->posX; S.lev_y = e->posY; S.lev_z = e->posZ; S.lev_since = e->ticksExisted; }
+    else if (!lev) S.levitating = 0;
+    if (eh != S.eff_hash) { S.eff_hash = eh; adv_trigger_effects_changed(p); }
+    if (S.levitating) adv_trigger_levitation(p, S.lev_x, S.lev_y, S.lev_z, e->ticksExisted - S.lev_since);
+    if (e->ticksExisted % 20 == 0) adv_trigger_location(p);
+    /* ContainerPlayer slot changes */
+    uint32_t ih = inventory_hash(p);
+    if (!S.have_inv || ih != S.inv_hash) { S.have_inv = 1; S.inv_hash = ih; adv_trigger_inventory_changed(p); }
+    /* Entity.doBlockCollisions -> onInsideBlock */
+    if (has_listeners(TRIG_ENTER_BLOCK)) {
+        AABB bb = e->bb;
+        int x0 = floor_i(bb.minX + 0.001), y0 = floor_i(bb.minY + 0.001), z0 = floor_i(bb.minZ + 0.001);
+        int x1 = floor_i(bb.maxX - 0.001), y1 = floor_i(bb.maxY - 0.001), z1 = floor_i(bb.maxZ - 0.001);
+        if (world_is_area_loaded(w, x0, y0, z0, x1, y1, z1))
+            for (int x = x0; x <= x1; x++)
+                for (int y = y0; y <= y1; y++)
+                    for (int z = z0; z <= z1; z++) adv_trigger_enter_block(p, world_get_state(w, x, y, z));
+    }
+    if (p->sleeping && !S.sleeping) adv_trigger_slept_in_bed(p);
+    S.sleeping = p->sleeping;
+    if (e->ticksExisted % 20 == 0 && has_listeners(TRIG_CONSTRUCT_BEACON)) check_beacons(p);
+    S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
+}
+
+static int progress_path(Game *g, const char *sub, char *out, size_t n) {
+    World *w = g ? g->world : NULL;
+    Player *p = g ? g->player : NULL;
+    if (!w || !p || w->is_remote || !w->dir[0]) return 0;
+    char uuid[40];
+    uuid_to_string(p->e.uuid_most, p->e.uuid_least, uuid);
+    snprintf(out, n, "%s/%s/%s.json", w->dir, sub, uuid);
+    return 1;
+}
+
+void advancements_load(Game *g) {
+    advancements_init();
+    adv_reset_progress();
+    toasts_clear();
+    memset(&S, 0, sizeof S);
+    char path[1300];
+    if (!progress_path(g, "advancements", path, sizeof path)) return;
+    size_t len;
+    char *txt = (char *)file_read(path, &len);
+    if (txt) {
+        int n = adv_progress_from_json(txt);
+        log_info("advancements: loaded progress of %d advancements from %s", n, path);
+        free(txt);
+    }
+    R.dirty = 0;
+}
+
+void advancements_save(Game *g) {
+    char path[1300], dir[1300];
+    if (!progress_path(g, "advancements", path, sizeof path) || g->world->read_only || !R.loaded) return;
+    snprintf(dir, sizeof dir, "%s/advancements", g->world->dir);
+    dir_create(dir);
+    char *json = adv_progress_to_json();
+    if (!file_write(path, (const uint8_t *)json, strlen(json))) log_warn("advancements: couldn't save %s", path);
+    free(json);
+    R.dirty = 0;
+}

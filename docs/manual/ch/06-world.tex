@@ -1,0 +1,81 @@
+\chapter{The world}
+\label{ch:world}
+
+This chapter covers the parts of the simulation that are not specific to blocks, items or entities: chunks, time,
+weather, game rules, dimensions, and the local player's life cycle.
+
+\section{Chunks}
+
+Chunks live in a hash table keyed by chunk coordinates (\src{world.c}). A chunk is loaded from its region file if
+present, generated otherwise, then populated once all the neighbours population needs are present --- vanilla's
+rule. Chunks far from the player are unloaded every second and saved on the way out if they changed or hold entities.
+
+The radius the integrated server keeps loaded is the render distance clamped to 3--32 chunks, as
+\java{PlayerChunkMap.setPlayerViewRadius} clamps it; chunks are unloaded two chunks beyond that. At a render
+distance of 2 the world around the player therefore still loads, and its entities still tick, three chunks out.
+
+\section{Time and the tick}
+
+A tick advances \texttt{Time} always and \texttt{DayTime} when \texttt{doDaylightCycle} is true, updates the weather,
+recomputes the sky light subtraction, runs scheduled block updates, and then random ticks in the chunks around the
+player at the rate set by \texttt{randomTickSpeed}.
+
+\section{Weather}
+
+\java{World.updateWeather} is ported exactly, including the behaviour that surprises most people reading it: while
+the clear-weather timer set by \texttt{/weather clear} runs, the rain and thunder timers are pinned to 1 or 2 each
+tick so that an active storm ends on the next decrement, and the ordinary timers still run in the same tick. Rain and
+thunder strength step by 0.01 per tick in double precision and are clamped to $[0,1]$. With \texttt{doWeatherCycle}
+false the timers stop, and only the strengths move toward the current state.
+
+\section{Game rules}
+
+Game rules are stored in \texttt{level.dat} as vanilla stores them, as strings, and every rule round-trips whether or
+not the client acts on it. The rules the simulation reads are:
+
+\begin{longtable}{@{}ll@{}}
+\toprule
+\textbf{Rule} & \textbf{Effect here} \\
+\midrule
+\endhead
+\texttt{doDaylightCycle}          & day time advances \\
+\texttt{doWeatherCycle}           & weather timers run \\
+\texttt{randomTickSpeed}          & random ticks per section per tick \\
+\texttt{doFireTick}               & fire spreads and burns out \\
+\texttt{mobGriefing}              & mobs change blocks \\
+\texttt{doMobSpawning}            & natural spawning \\
+\texttt{doMobLoot}, \texttt{doEntityDrops} & mob and entity drops, experience \\
+\texttt{keepInventory}            & the inventory and experience survive death \\
+\texttt{naturalRegeneration}      & health regenerates from food \\
+\texttt{spawnRadius}              & random offset when spawning at the world spawn \\
+\texttt{spectatorsGenerateChunks} & whether a spectator loads new chunks \\
+\texttt{maxEntityCramming}        & crowding damage \\
+\texttt{reducedDebugInfo}         & the debug screen hides coordinates \\
+\texttt{announceAdvancements}     & advancement chat messages \\
+\bottomrule
+\end{longtable}
+
+\section{Death and respawn}
+
+When the player dies, \java{EntityPlayer.onDeath} runs: unless \texttt{keepInventory} is set or the player is a
+spectator, items enchanted with Curse of Vanishing are destroyed and every remaining stack --- main inventory, armour,
+off hand, in that order --- is thrown from the eyes in a random direction with vanilla's speed and a 40-tick pickup
+delay. The body is given a small backward motion away from the last attack. Twenty ticks later, experience orbs worth
+$\min(7 \times \text{level}, 100)$ drop, split into vanilla's orb sizes.
+
+On respawn, a bed spawn point is used only if the bed is still there and has a safe exit; a forced spawn point only if
+the two blocks there are passable. Otherwise the chat shows ``Your home bed was missing or obstructed'', the spawn point
+is forgotten, and the player appears at the world spawn --- offset at random by up to \texttt{spawnRadius} blocks
+outside adventure mode, as vanilla's \java{EntityPlayerMP} constructor does.
+
+\section{Dimensions}
+
+The Nether and the End are separate \texttt{World} objects with their own region directories (\texttt{DIM-1},
+\texttt{DIM1}), as in vanilla. Nether portals are lit, validated and linked by a port of \java{Teleporter}: an
+existing portal within 128 blocks is reused, otherwise one is built, with the Nether's 1:8 coordinate scale. Entering
+the End places the obsidian platform; leaving it through the exit portal returns the player to their spawn point.
+
+\begin{deviation}{only the player changes dimension}
+Mobs and items that enter a portal stay where they are. Vanilla moves them into the other dimension. The entity side
+tracks portal time as vanilla does, but only one world is open at a time here, so there is nowhere to put them.
+\end{deviation}

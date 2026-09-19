@@ -1,0 +1,1341 @@
+\chapter{User interface}
+\label{ch:gui}
+
+% Local to this chapter: translation keys (\gkey) may break after dots, and long identifiers get extra stretch.
+\begingroup
+\tolerance=2000
+\emergencystretch=3em
+\DeclareUrlCommand\gkey{\urlstyle{tt}}
+
+This chapter covers everything the client draws on top of the world or instead of it: the font renderer and the
+translation table, the drawing helpers and widgets every screen is built from, the in-game overlay
+(\java{GuiIngame}), the chat, every screen from the title menu to the container screens, the recipe book, the
+spectator menu, the subtitles overlay and the toasts, and the options file. The code is spread over these files:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.67\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Contents} \\
+\midrule
+\endhead
+\src{gui.c}, \src{gui.h} & \java{FontRenderer}, \java{I18n}, \java{Gui}, \java{GuiButton}, \java{GuiSlider},
+  \java{GuiTextField}, items in slots and their tooltips, potion icon tables, and the whole HUD (\java{GuiIngame},
+  \java{GuiNewChat}, \java{GuiOverlayDebug}, \java{GuiBossOverlay}). \\
+\src{gui\_screens.h}, \src{gui\_menus.c} & The button list, \java{GuiSlot}, \java{GuiYesNo}, the title screen, world
+  selection, world creation, the pause and death screens, loading and error screens. \\
+\src{gui\_options.c}, \src{options.c} & \java{GuiOptions} and all its sub screens; \java{GameSettings} loading and
+  saving, key bindings. \\
+\src{gui\_customize.c} & The superflat and customized world editors and their preset lists. \\
+\src{gui\_chat.c} & \java{GuiChat}, \java{GuiSleepMP}, the chat scroll position and tab completion. \\
+\src{gui\_multiplayer.c}, \src{net\_lan.c}, \src{net\_gui.c} & The server list, \texttt{servers.dat}, server pinging,
+  LAN discovery, connecting and disconnected screens; the server-driven container screens, player list, scoreboard
+  sidebar, server boss bars and chat click events. \\
+\src{gui\_container.h}, \src{gui\_inventory.c} & \java{Container}, \java{Slot}, \java{GuiContainer}, the survival and
+  creative inventories. \\
+\src{gui\_containers.c}, \src{gui\_enchant.c}, \src{gui\_entity.c} & Block and entity container screens: chests,
+  crafting table, furnace, dispenser, hopper, shulker box, brewing stand, enchanting table, anvil, beacon, villager,
+  horse, minecart chest and hopper. \\
+\src{gui\_recipebook.c} & \java{GuiRecipeBook} and its parts. \\
+\src{gui\_sign.c}, \src{gui\_book.c}, \src{gui\_command.c} & The sign editor, the book screen, the command block,
+  command block minecart and structure block editors. \\
+\src{gui\_advancements.c}, \src{gui\_credits.c} & The advancements screen and the toasts; the end poem and credits. \\
+\src{gui\_spectator.c}, \src{gui\_subtitle.c} & The spectator hotbar menu; the subtitles overlay. \\
+\bottomrule
+\end{longtable}
+
+The statistics screen (\java{GuiStats}) lives with the statistics in \src{stats.c}, and the map texture renderer with
+the maps; the book screen's NBT rules are described in Section~\ref{sec:items-books}.
+
+\section{Screens and input}
+
+\subsection{The screen object}
+
+Vanilla's \java{GuiScreen} is a class hierarchy; here a screen is a small structure --- a pointer to a class, the
+scaled width and height, and an opaque data pointer --- and a class is a table of function pointers
+(\src{game.h}):
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Member} & \textbf{Vanilla counterpart and use} \\
+\midrule
+\endhead
+\texttt{name} & The vanilla class name. The HUD tests it to find out whether the chat is open
+  (\java{GuiNewChat.getChatOpen}), and scripts use it in logs. \\
+\texttt{init} & \java{initGui}: lays out buttons and fields from the current width and height. Called when the screen
+  opens and again after every window resize, so it must keep its state across calls. \\
+\texttt{draw} & \java{drawScreen}, with the mouse in scaled coordinates and the partial tick. \\
+\texttt{tick} & \java{updateScreen}, 20 times a second from the tick loop. \\
+\texttt{key} & \java{keyTyped}. A key press arrives as \texttt{key} with \texttt{chr} 0, a typed character as
+  \texttt{key} 0 with the code point, so text fields see both kinds of event. \\
+\texttt{mouse\_down}, \texttt{mouse\_up}, \texttt{mouse\_drag}, \texttt{wheel} & \java{mouseClicked},
+  \java{mouseReleased}, \java{mouseClickMove} and the wheel part of \java{handleMouseInput}. \\
+\texttt{close} & \java{onGuiClosed}; also frees the data. \\
+\texttt{pauses\_game} & \java{doesGuiPauseGame}. \\
+\bottomrule
+\end{longtable}
+
+\texttt{game\_display\_screen} (\src{game.c}) is \java{Minecraft.displayGuiScreen}. It closes and frees the current
+screen, substitutes the title screen when asked to close with no world loaded and the death screen when the player is
+dead, releases every key binding, sets the new screen's size, runs its \texttt{init}, and releases or grabs the mouse
+(\java{setIngameNotInFocus} / \java{setIngameFocus}; grabbing sets the left-click counter to 10000 as vanilla does).
+
+\subsection{Scaled resolution}
+
+All screens work in scaled pixels (\java{ScaledResolution}). The scale factor starts at 1 and grows while the next
+factor still leaves at least $320 \times 240$ scaled pixels and stays below the GUI scale option (0, ``Auto'', means no
+limit). With \texttt{forceUnicodeFont} an odd factor above 1 is reduced by one, so the half-pixel unicode glyphs land
+on whole pixels. The scaled width and height are the window size divided by the factor, rounded up. The overlay
+projection is vanilla's \java{setupOverlayRendering}: an orthographic box $0 \ldots w$ by $0 \ldots h$ (the exact
+quotients, not the rounded sizes) with depth $1000 \ldots 3000$, and the model view moved to $z = -2000$.
+
+Mouse positions are window pixels divided by the factor. A resize event recomputes the resolution and runs the open
+screen's \texttt{init} again; the video settings screen and the language screen recompute it themselves after a GUI
+scale or unicode font change.
+
+\subsection{Routing input}
+
+The platform layer delivers key, character, mouse and wheel events. \texttt{handle\_event} in \src{game.c} sends them
+to the open screen if there is one. F11 toggles full screen even while a screen is open. Without a screen and with a
+world, a key press updates the key binding state (\java{KeyBinding.setKeyBindState} and \java{onTick}) and runs the
+in-game shortcuts:
+
+\begin{itemize}[nosep]
+  \item Escape opens the pause menu; F1 toggles the HUD, F3 the debug screen; the perspective, screenshot and full
+        screen bindings do what their names say;
+  \item the hotbar keys select a slot, or, for a spectator, go to the spectator menu (\java{GuiSpectator.onHotbarSelected});
+  \item with F3 held, A reloads all chunks, H toggles advanced tooltips and N switches between creative and spectator
+        mode (see the deviation in Section~\ref{sec:gui-debug}).
+\end{itemize}
+
+Once per tick, \texttt{process\_key\_binds} (\java{Minecraft.processKeyBinds}) opens the inventory, the
+advancements screen, the chat (with an empty line or with a slash for the command key), swaps the hands, drops the
+held item (the whole stack with left Control) and handles attacking, using and picking. A mouse click on the world
+while the window is not focused only grabs the mouse. The wheel scrolls the hotbar, or for a spectator scrolls the
+spectator menu when it is open and otherwise changes the flying speed in steps of 0.005 between 0 and 0.2, as
+\java{Minecraft.runTickMouse} does. The middle button of a spectator opens or activates the spectator menu instead of
+picking a block.
+
+\begin{deviation}{riding a horse, the inventory key opens the player's inventory}
+Vanilla asks the server for the horse's inventory when the inventory key is pressed while riding
+(\java{EntityPlayerSP.sendHorseInventory}). Here the key always opens the player's own inventory; the horse
+screen is reached by right-clicking the horse.
+\end{deviation}
+
+\subsection{Pausing}
+
+In single player a screen whose class pauses the game stops the world: the tick loop skips everything after the screen
+tick, the partial tick used for drawing is frozen at 0, and all sounds are paused on the edge and resumed when the
+screen closes (\java{SoundHandler.pauseSounds}). Connected to a server nothing pauses. The flags follow vanilla:
+the chat, sleeping, death, container, connecting, disconnected, loading and structure editor screens do not pause;
+menus, options, the sign and book editors, the advancements and statistics screens and the credits do.
+
+\subsection{Navigation between screens}
+
+Vanilla screens keep a reference to the screen that opened them and return to that very object. Here a screen is freed
+as soon as it is replaced, so ``back'' means building a new screen of the parent's class. The options screens record
+the class of their parent (and the options screen's own parent), and \texttt{screen\_recreate} rebuilds the title
+screen, the pause menu, the world list, the create world screen, the death screen or the options screen from it. The
+create world screen keeps its fields in a static structure so that a trip to the superflat or customized editor
+returns to the same values.
+
+\begin{deviation}{returning to a screen rebuilds it}
+Coming back from a sub screen gives a fresh instance: the title screen draws a new splash text, lists start at their
+top, and the server list pings every server again. Vanilla shows the old instance with its state.
+\end{deviation}
+
+\section{Text}
+
+\subsection{Glyphs}
+
+\java{FontRenderer} is ported in \src{gui.c}. Strings are UTF-8 and are decoded one code point at a time. There are
+two glyph sources:
+
+\begin{itemize}
+  \item \textbf{The default font}, \texttt{textures/font/ascii.png}: a $16 \times 16$ grid of the 256 characters of
+        vanilla's glyph table (\texttt{ASCII\_TABLE}) --- accented capitals and other Latin letters in 0--24, blanks in
+        25--31, printable ASCII in 32--126, and code page~437's upper half in 128--255. \texttt{font\_init} measures each
+        cell as \java{readFontTexture} does: scanning columns from the right for a pixel with non-zero alpha, the
+        width of cell $i$ is $\lfloor 0.5 + c \cdot (8/w_c)\rfloor + 1$, where $c$ is the index of the rightmost
+        non-empty column plus one and $w_c$ the cell width in texture pixels. The space is always 4 wide.
+  \item \textbf{Unicode pages}, \texttt{textures/font/unicode\_page\_}\emph{hh}\texttt{.png} for the high byte
+        \emph{hh}, each a $16 \times 16$ grid of 16-pixel cells drawn at half size. \texttt{font/glyph\_sizes.bin}
+        (65536 bytes) gives each code point's first column in the high nibble and last column in the low nibble; the
+        advance is $(\text{last} + 1 - \text{first})/2 + 1$ and a zero byte means ``no glyph''.
+\end{itemize}
+
+\java{getCharWidth} (\texttt{font\_char\_width}) returns $-1$ for the section sign, 4 for the space, the measured width
+for characters in the table unless the unicode flag is set, and the unicode width otherwise. Code points above U+FFFF
+have no glyph.
+
+A default glyph is a triangle strip from the texel $(u, v) = (8(i \bmod 16), 8\lfloor i/16\rfloor)$, $w - 1.01$
+texels wide and 7.99 high on a 128-texel texture; a unicode glyph is 15.98 texels high and drawn at half its texel
+size, starting at its first column. Italic text shears the quad: the top edge moves one pixel right, the bottom edge one
+pixel left.
+
+\subsection{Colours and formatting codes}
+
+The 32-entry colour table is built as vanilla builds it: for index $i$ let $j = 85 \cdot \text{bit}_3(i)$, and
+each channel is $170 \cdot \text{bit} + j$ for bits 2, 1 and 0 (red, green, blue); entry 6 adds 85 to red (gold,
+\texttt{\#FFAA00} rather than dark yellow); entries 16--31 are the same colours divided by 4, used for shadows.
+
+\texttt{render\_string} is \java{renderString} plus \java{renderStringAtPos}. A colour whose top six alpha bits are
+all zero is made opaque. The shadow pass uses $((c \mathbin{\&} \texttt{0xFCFCFC}) \gg 2) \mathbin{|} (c
+\mathbin{\&} \texttt{0xFF000000})$. A section sign followed by a character looks the character up, case-insensitively,
+in \texttt{0123456789abcdefklmnor}:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.2\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Code} & \textbf{Effect} \\
+\midrule
+\endhead
+\texttt{0}--\texttt{9}, \texttt{a}--\texttt{f}, unknown & Clears all styles and sets colour $n$ ($n + 16$ in the
+  shadow pass); an unknown character counts as \texttt{f}. The alpha of the string is kept. \\
+\texttt{k} & Obfuscated: each glyph in the table is replaced by a random one of the same width, drawn from the
+  font's own \texttt{java.util.Random} (reseeded by the credits screen for every line). \\
+\texttt{l} & Bold: the glyph is drawn a second time one pixel (half a pixel in unicode mode) to the right and the
+  advance grows by one. \\
+\texttt{m} & Strikethrough: a quad from $y+3$ to $y+4$ across the advance. \\
+\texttt{n} & Underline: a quad from $x-1$ to the end of the advance, $y+8$ to $y+9$. \\
+\texttt{o} & Italic. \\
+\texttt{r} & Clears all styles and restores the string's colour. \\
+\bottomrule
+\end{longtable}
+
+In the shadow pass, glyphs that come from a unicode page (every glyph in unicode mode) are drawn one step up and to
+the left --- one pixel, or half a pixel in unicode mode --- which is vanilla's way of keeping the thin unicode shadow
+close to the glyph. After each glyph the pen advances by the integer part of the advance. \texttt{font\_draw\_shadow}
+(\java{drawStringWithShadow}) draws the shadow pass at $(x+1, y+1)$ and then the text, and returns the larger end
+position; \texttt{font\_draw\_centered} subtracts half the width.
+
+\subsection{Measuring, trimming and wrapping}
+
+\texttt{font\_width} is \java{getStringWidth}, including its quirks: a section sign that is not the last character
+consumes the next one, \texttt{l} turns bold on and \texttt{r} off (a colour code does \emph{not} turn bold off here,
+unlike when drawing), bold adds one pixel per glyph, and a section sign at the very end counts $-1$.
+\texttt{font\_trim} is \java{trimStringToWidth} from the left: format codes are copied but cost nothing, and it stops
+before the character that would exceed the width.
+
+\texttt{font\_wrap} is \java{wrapFormattedStringToWidth}. \texttt{size\_string\_to\_width} (\java{sizeStringToWidth})
+finds where a line of at most $w$ pixels ends: at a newline, at the last space before the overflowing character, or at
+that character when the line has no space. The line is cut there, the space or newline at the cut is dropped, and the
+next line starts with \java{getFormatFromString} of the cut text --- the last colour code followed by every style code
+after it --- so a colour and bold carry over the break. The result is the lines joined by newlines.
+
+\begin{deviation}{font}
+\begin{itemize}[nosep,leftmargin=1.2em]
+  \item \S{}r restores the string's colour. Vanilla restores it with the red, blue and green components swapped
+        (\java{GlStateManager.color(red, blue, green, alpha)}), so text after \S{}r in a coloured string such as a
+        yellow title is drawn in the wrong colour there and correctly here.
+  \item The unicode flag follows the ``Force Unicode Font'' option only. Vanilla also sets it for languages marked
+        as unicode (Chinese, Japanese, Korean and others), which shrinks Latin text and changes the GUI scale rule.
+  \item There is no bidirectional reordering; Arabic and Hebrew text is drawn left to right.
+  \item A single glyph wider than the wrap width is put on a line of its own. Vanilla recurses forever on it.
+\end{itemize}
+\end{deviation}
+
+\subsection{Translations}
+
+\texttt{i18n\_load} reads \texttt{lang/en\_us.lang} and then, if another language is selected, that language's file
+over it, so missing keys fall back to English as in vanilla's \java{Locale}. Lines are \texttt{key=value}; lines
+starting with \texttt{\#} are ignored. \texttt{i18n} returns the key itself when it is missing. \texttt{i18n\_fmt}
+substitutes up to eight string arguments for \texttt{\%s} and \texttt{\%d}, positional \texttt{\%1\$s}, and
+\texttt{\%\%}; results live in eight rotating static buffers of 512 bytes, enough for the expressions the screens
+build.
+
+\subsection{The standard galactic alphabet}
+
+The enchanting table's random names use a second font, \texttt{textures/font/ascii\_sga.png}, measured the same way
+(\src{gui\_enchant.c}). Names are built as
+\java{EnchantmentNameParts.\allowbreak{}generateNewRandomName}: three or four words
+drawn from vanilla's list of 75 words with a generator seeded by the table's seed with the low four bits cleared,
+wrapped with the normal font's widths and cut to two lines, then drawn with the alphabet font.
+
+\section{Drawing helpers and widgets}
+
+\subsection{Rectangles, textures and backgrounds}
+
+The helpers mirror \java{Gui}: \texttt{gui\_draw\_rect} swaps reversed corners and fills with a blended ARGB colour;
+\texttt{gui\_draw\_gradient} shades from a top colour to a bottom colour; \texttt{gui\_draw\_tex} is
+\java{drawTexturedModalRect} on a 256-texel texture; \texttt{gui\_draw\_tex\_scaled} is
+\java{drawScaledCustomSizeModalRect}. \texttt{gui\_draw\_background} tiles
+\texttt{options\_background.png} at 32 pixels per repeat in grey 64; \texttt{gui\_draw\_default\_background}
+(\java{drawDefaultBackground}) draws that dirt when no world is loaded and otherwise a gradient from
+\texttt{0xC0101010} to \texttt{0xD0101010} over the world.
+
+\subsection{Tooltips}
+
+\texttt{gui\_draw\_tooltip} is \java{drawHoveringText}. The box starts at $(x+12, y-12)$; its height is 8, plus 2 and
+10 per further line when there is more than one; it flips to the left of the cursor ($-28 - w$) when it would leave
+the right edge, and moves up when its bottom plus 6 would leave the screen. It is drawn from nine gradients: five for
+the \texttt{0xF0100010} background, and a border fading from \texttt{0x505000FF} to half that brightness. The first
+line is followed by 2 extra pixels.
+
+Item tooltips are built by \texttt{gui\_item\_tooltip\_lines}, the port of \java{ItemStack.getTooltip} described in
+Chapter~\ref{ch:items}, and coloured as \java{GuiScreen.getItemToolTip} does: the first line in the item's rarity
+colour, the others prefixed with \S{}7.
+
+\subsection{Items in slots}
+
+\texttt{gui\_draw\_item} is \java{RenderItem.renderItemAndEffectIntoGUI}: the item's baked model is placed at
+$(x+8, y+8, 150)$, flipped vertically, scaled by 16, given its \texttt{gui} display transform, lit with
+\java{RenderHelper.enableGUIStandardItemLighting} (two directional lights at $(0.2, 1, -0.7)$ and $(-0.2, 1, 0.7)$
+rotated by $-30^\circ$ and $165^\circ$, diffuse 0.6, ambient 0.4) when the model is 3D, and drawn with the enchantment
+glint if the stack has one. Built-in models (chests, banners, shields, skulls) go through the tile entity item
+renderer.
+
+\texttt{gui\_draw\_item\_overlay} is \java{renderItemOverlayIntoGUI}:
+
+\begin{itemize}[nosep]
+  \item a count other than 1 is drawn with shadow, right-aligned at $x + 17$, $y + 9$;
+  \item a damaged damageable item without \texttt{Unbreakable} gets the durability bar: a black
+        $13 \times 2$ strip at $(x+2, y+13)$ and a $\text{round}(13 - 13d/m) \times 1$ bar coloured
+        \java{MathHelper.hsvToRGB}$(\max(0, 1 - d/m)/3, 1, 1)$, green at full health turning to red;
+  \item an item on cooldown (ender pearl, chorus fruit, shield) gets a translucent white curtain
+        (\texttt{0x7FFFFFFF}) covering the remaining fraction from the bottom.
+\end{itemize}
+
+\subsection{Buttons and sliders}
+
+A \texttt{Button} has an id, a rectangle, a label and the enabled, visible and hovered flags. \texttt{button\_draw}
+draws two halves from \texttt{widgets.png} --- the left half from $u = 0$ and the right half from $u = 200 - w/2$ ---
+at $v = 46 + 20s$, where $s$ is 0 when disabled, 2 when hovered and 1 otherwise, and centres the label at
+$y + (h-8)/2$ in \texttt{0xE0E0E0}, \texttt{0xA0A0A0} when disabled or \texttt{0xFFFFA0} when hovered. A
+\texttt{ButtonList} (\java{GuiScreen.buttonList}) presses the first enabled, visible button under a left click and
+plays \texttt{ui.button.click} at volume 0.25, like \java{PositionedSoundRecord.getMasterRecord}.
+
+A slider draws its track with the disabled texture and a thumb of two 4-pixel halves at
+$x + \lfloor v(w - 8)\rfloor$ from $v = 66$. Pressing starts a drag; while dragging the value is
+$(m_x - x - 4)/(w - 8)$ clamped to $[0, 1]$. Option sliders (\java{GuiOptionSlider}) turn the value into the option's
+range, snap it to the option's step (\java{Options.snapToStep}), store it and turn it back, so the thumb jumps between
+steps. Sound sliders store the volume and save \texttt{options.txt} on every change and play the click when released
+rather than when pressed, as \java{GuiScreenOptionsSounds.Button} does.
+
+\subsection{Text fields}
+
+A \texttt{TextField} (\java{GuiTextField}) keeps up to 32500 bytes of UTF-8 text, a cursor, a horizontal scroll offset
+and a blink counter. With its background it draws a \texttt{0xFFA0A0A0} frame around black, and the text at $x + 4$,
+vertically centred, in \texttt{0xE0E0E0} or \texttt{0x707070} when disabled. The visible part is the text from the
+scroll offset trimmed to the inner width. While focused, and for three ticks out of every six, the cursor is a
+\texttt{0xFFD0D0D0} bar one pixel wide inside the text or an underscore at its end. Typing inserts any character except
+controls, delete and the section sign (\java{ChatAllowedCharacters.isAllowedCharacter}) if it fits the maximum
+length; Backspace and Delete remove a whole code point; the arrows, Home and End move; Control+V pastes the clipboard
+through the same filter. A click focuses the field and places the cursor at the clicked character.
+
+\begin{deviation}{text fields have no selection}
+There is no selection: Shift with the arrows, Control+A and dragging select nothing, and Control+C and Control+X do
+nothing. Control with the arrows and Backspace does not jump or delete by words. The maximum length counts UTF-8 bytes,
+not UTF-16 units, so a field of 256 characters (the chat) holds fewer non-ASCII characters than in vanilla.
+\end{deviation}
+
+\subsection{Scrolling lists}
+
+\texttt{ScrollList} is \java{GuiSlot} with the drawing callback of \java{GuiListExtended}. It has a width and height,
+a top and bottom edge, a slot height, a list width (220 by default, widened by each screen as vanilla overrides
+\java{getListWidth}), the scroll bar's $x$, the scroll amount, and the selected index. The content height is
+$n \cdot h_s$ plus a header; the amount is clamped to $[0, \max(0, \text{content} - (\text{bottom} - \text{top} - 4))]$.
+Entry $i$ is drawn at $y = \text{top} + 4 - \text{amount} + i h_s$ and $x$ centred on the list width.
+\texttt{sl\_index\_at} is \java{getSlotIndexFromScreenCoords}. Drawing follows \java{drawScreen}: the dark dirt
+(grey 32) scrolled with the list, the entries, the selection box (\texttt{0xFF808080} frame around black), the full
+bright dirt strips above and below the list, 4-pixel shadows at both edges, and, when the content is taller than the
+list, a scroll bar of height $\text{clamp}(s^2/\text{content}, 32, s - 8)$ for a list of height $s$.
+
+Dragging inside the list scrolls it by the mouse movement; grabbing the scroll bar scales the movement so the bar
+follows the mouse. The wheel scrolls half a slot per notch. Clicking an entry selects it; the screens implement double
+clicks (250\,ms) and icon clicks themselves, as the vanilla list entries do.
+
+\subsection{Confirmation dialogs}
+
+\texttt{screen\_yes\_no} is \java{GuiYesNo}: a title at $y = 70$, a message wrapped to the width minus 50 from $y = 90$,
+and two 150-pixel buttons at $h/6 + 96$. A delay in ticks keeps both buttons disabled for that long (the death screen's
+``title screen'' confirmation uses 20). The callback receives yes or no, an id and a string argument, and usually
+opens the next screen itself. Escape closes the dialog to the game.
+
+\section{The in-game overlay}
+
+\subsection{Order of drawing}
+
+Each frame, after the world, \texttt{render\_frame} sets up the overlay projection and calls, in order,
+\texttt{dimension\_render\_overlay} (a portal swirl from the dimension code, see below), \texttt{hud\_draw}
+(\java{GuiIngame.renderGameOverlay}), the multiplayer scoreboard sidebar and boss bars, and the player list while its
+key is held; then the open screen; then the toasts. \texttt{hud\_draw} follows vanilla's order:
+
+\begin{enumerate}[nosep]
+  \item the vignette (fancy graphics only), the pumpkin overlay and the portal swirl;
+  \item nothing more if F1 has hidden the HUD;
+  \item the hotbar, or the spectator menu for a spectator;
+  \item the crosshair and the attack indicator;
+  \item the boss bar;
+  \item in survival and adventure: armour, hearts, food and air;
+  \item the mount's hearts; the sleep fade;
+  \item the horse jump bar or the experience bar;
+  \item the selected item's name, or the spectator menu's label;
+  \item the potion icons; the debug screen;
+  \item the action bar; the subtitles; the title and subtitle;
+  \item the chat.
+\end{enumerate}
+
+\texttt{hud\_tick} runs once per unpaused tick (\java{GuiIngame.updateTick}): it counts the update counter, the action
+bar and title timers, and the selected item's display time.
+
+\subsection{Vignette, pumpkin and portal}
+
+With fancy graphics the vignette (\texttt{textures/misc/vignette.png}) is multiplied over the screen with
+\texttt{(ZERO, ONE\_MINUS\_SRC\_COLOR)} in a grey that follows $1 - $ the brightness at the player: each frame the grey
+moves 1\,\% of the way towards the target (\java{prevVignetteBrightness}, starting at 1), so dark places darken the
+edges slowly. A pumpkin worn on the head in first person covers the screen with \texttt{pumpkinblur.png}. While the
+player stands in a nether portal and has no nausea, the portal texture is drawn over the screen with alpha
+$t = \text{timeInPortal}$ interpolated by the partial tick, remapped as $t^4 \cdot 0.8 + 0.2$ below 1.
+
+\begin{deviation}{overlays}
+\begin{itemize}[nosep,leftmargin=1.2em]
+  \item The vignette has no world border warning: vanilla tints it cyan-red ($0, f, f$) as the player approaches the
+        border within the warning distance or time.
+  \item F1 hides the HUD but not these three overlays. Vanilla does not run \java{renderGameOverlay} at all while the
+        HUD is hidden and no screen is open.
+  \item The dimension code draws a second portal swirl before the HUD, without the nausea check. The swirl is
+        therefore drawn twice (more opaque than vanilla's) normally, and once with nausea, where vanilla draws none.
+\end{itemize}
+\end{deviation}
+
+\subsection{Hotbar}
+
+The hotbar is \java{renderHotbar}: the $182 \times 22$ bar from \texttt{widgets.png} centred at the bottom, the
+$24 \times 22$ selection frame at $w/2 - 92 + 20k$, and the nine stacks at $(w/2 - 88 + 20i, h - 19)$. An item in the
+off hand gets a $29 \times 24$ slot on the side opposite the main hand (left of the bar for a right-handed player, from
+$u = 24$; right of it from $u = 53$) with the stack at $w/2 - 117$ or $w/2 + 101$.
+
+\java{renderHotbarItem} gives a stack that has just received items a short ``pop'': with $f = \text{animationsToGo} -
+\text{partialTicks}$ and $s = 1 + f/5$, the item (not its count) is scaled by $1/s$ horizontally and $(s+1)/2$
+vertically about $(x + 8, y + 12)$. \texttt{player\_add\_item} sets \texttt{animations\_to\_go} to 5 when a pickup grows
+an existing stack or fills an empty slot (\java{InventoryPlayer.addResource}); in multiplayer a set-slot packet does
+the same for a hotbar stack that appeared or grew; the player tick counts it down on every inventory slot. The counter
+is copied with the stack, never saved and ignored when stacks are compared.
+
+\subsection{Crosshair and attack indicator}
+
+In first person the crosshair is the $16 \times 16$ icon at the screen centre, blended with
+\texttt{(ONE\_MINUS\_DST\_COLOR, ONE\_MINUS\_SRC\_COLOR)} so it inverts what is behind it. With the attack indicator
+set to ``Crosshair'', a $16 \times 4$ cooldown bar is drawn under it while the attack strength is below 1 (the filled
+part $\lfloor 17f\rfloor$ wide), and when the player looks at a living entity with a full swing and an attack period
+above 5 ticks, the $16 \times 16$ full-strength icon instead. With ``Hotbar'' the indicator is an $18 \times 18$
+clock beside the hotbar on the off-hand side, filled from the bottom by $\lfloor 19f\rfloor$ pixels.
+
+\begin{deviation}{crosshair}
+A spectator sees the crosshair whenever the cursor hits a block or an entity; vanilla shows it only over an entity or
+a block with an inventory. With the debug screen open, vanilla replaces the crosshair by three coloured axes; here the
+normal crosshair stays.
+\end{deviation}
+
+\subsection{Boss bars}
+
+\java{GuiBossOverlay} draws a bar as \java{BossInfoClient}: the 182-pixel background for the bar's colour from
+\texttt{textures/gui/bars.png} at $v = 10c$, the notch overlay at $v = 80 + 10(o - 1)$ for the 6, 10, 12 or 20 notch
+styles, the filled part $\lfloor 183p\rfloor$ wide five pixels below in the texture, and the name centred nine pixels
+above. The first bar is at $y = 12$. In single player the bar comes from \texttt{entity\_boss\_bar}: the nearest
+wither within 80 blocks horizontally, or the ender dragon for players within 192 blocks of the End's centre. On a server
+the bars come from the boss bar packets, in the order the server added them, 19 pixels apart, stopping once the next
+would start below a third of the screen.
+
+\begin{deviation}{one boss bar in single player}
+Single player shows only the nearest boss's bar. Vanilla shows one bar per boss that includes the player, stacked.
+\end{deviation}
+
+\subsection{Health, armour, food and air}
+
+\java{renderPlayerStats} is ported with its arithmetic intact. With $H = \lceil\text{health}\rceil$, the maximum
+health $M$ and the absorption $A = \lceil\text{absorption}\rceil$, the hearts need $r = \lceil (M + A)/20 \rceil$ rows,
+spaced $\max(10 - (r - 2), 3)$ pixels apart, starting at $y = h - 39$ from $x = w/2 - 91$. The armour row sits above the
+top heart row.
+
+\begin{itemize}
+  \item \textbf{Blink.} When the health drops (or rises) while the player is invulnerable after damage, the hearts
+        blink for 20 (or 10) update ticks: the container uses the highlighted sprite, and the lost half-hearts are shown
+        in white on top. The last health value is refreshed after one second of real time without change.
+  \item \textbf{Shaking.} With $H \le 4$ every heart moves down by a random 0 or 1 pixel, from a generator seeded with
+        $\text{updateCounter} \times 312871$ each frame. With regeneration the heart at index
+        $\text{updateCounter} \bmod \lceil M + 5\rceil$ is raised by two pixels, unless absorption hearts are shown.
+  \item \textbf{Variants.} Poison selects the green hearts ($u + 36$), wither the black ones ($u + 72$); a hardcore
+        world uses the second texture row ($v = 45$). Absorption hearts (golden, $u + 144$, half at $u + 153$) fill the
+        top of the bar before the red ones.
+  \item \textbf{Armour.} Ten icons on the left: full, half or empty for every two points of the armour value.
+  \item \textbf{Food.} Ten icons from the right end, hidden while riding a living entity. Hunger uses the green
+        icons. When the saturation is zero every icon jumps by $-1$, 0 or $+1$ on update ticks where
+        $\text{counter} \bmod (3F + 1) = 0$.
+  \item \textbf{Air.} While the eye block is water, $\lceil 10(a - 2)/300\rceil$ full bubbles and, for the air just
+        about to be lost, one popping bubble, right-aligned above the food.
+  \item \textbf{Mount.} Riding a living entity replaces the food by the mount's hearts: up to 30 hearts in rows of 10,
+        each row 10 pixels above the previous.
+\end{itemize}
+
+Below that come the sleep fade --- a \texttt{0x101020} rectangle with alpha $220 \cdot \min(t/100, 1)$ for the sleep
+timer $t$, fading back out over the ten ticks after $t$ passes 100 --- and the experience bar: 182 pixels at $h - 29$ filled by
+$\lfloor 183 \cdot \text{progress}\rfloor$, and the level in \texttt{8453920} (bright green) with a one-pixel black
+outline drawn four times, at $h - 35$. While riding a horse the bar shows the jump charge instead ($v = 84$ and 89).
+
+\begin{deviation}{status bars}
+Any horse, donkey, mule, undead horse or llama replaces the experience bar with the jump bar, saddled or not; vanilla
+requires a mount that can jump (\java{IJumpingMount.canJump}, i.e.\ a saddled horse). The air bubbles appear whenever
+the block at the eyes is water; vanilla also requires the eyes to be below the water surface inside that block.
+\end{deviation}
+
+\subsection{Selected item name}
+
+\java{GuiIngame.updateTick} keeps the name on screen for 40 ticks after the held stack changes. A change is a
+different item, different NBT, or a different metadata on an item that cannot take damage, so wearing a tool down
+does not show its name again. The name is the display name, in italics when renamed, centred at $h - 59$ ($h - 45$
+outside survival and adventure) with alpha $\min(256 t/10, 255)$. It is hidden when \texttt{heldItemTooltips} is false in \texttt{options.txt}.
+
+\subsection{Potion icons}
+
+The active effects are sorted by \java{PotionEffect.compareTo} (ambient last; by duration unless both are longer than
+32147 ticks or both ambient; then by liquid colour) and walked from the largest. Effects that have an icon and show
+particles are drawn from the right edge of the screen, 25 pixels apart: beneficial ones on the top row ($y = 1$),
+harmful ones on the second ($y = 27$). The $24 \times 24$ frame comes from \texttt{inventory.png} ($u = 141$, or 165 for
+ambient beacon effects) and the $18 \times 18$ icon from the icon index. In the last ten seconds a non-ambient icon
+flickers with the alpha $\text{clamp}(d/100, 0, 0.5) + \cos(d\pi/5) \cdot \text{clamp}((10 - d/20)/40, 0, 0.25)$.
+
+\subsection{Action bar and titles}
+
+The action bar message (\java{setOverlayMessage}) lasts 60 ticks and is drawn without shadow, centred at $h - 72$, with
+alpha $\min(255 t/20, 255)$ and not at all below 9. It comes from \texttt{/title actionbar}, from game messages such as
+``You can only sleep at night'', and from the server's chat and title packets.
+
+Titles are \java{GuiIngame.displayTitle}. The state is a title, a subtitle, a timer and three durations (fade in 10,
+stay 70, fade out 20 by default). \texttt{hud\_display\_title} handles four cases in vanilla's order:
+
+\begin{enumerate}[nosep]
+  \item no text and three non-negative durations: the durations are set, and a title that is showing restarts with
+        the new total;
+  \item a title: the text is set and the timer starts at the sum of the durations;
+  \item a subtitle: the subtitle text is replaced; the timer is not touched, so a subtitle alone never shows;
+  \item anything else: both texts are cleared and the timer stops.
+\end{enumerate}
+
+While the timer runs, the alpha rises linearly over the fade-in, stays at 255 and falls over the fade-out; below 9
+nothing is drawn. The title is drawn with shadow at four times the size with its top 40 pixels above the screen
+centre, the subtitle at twice the size with its top 10 pixels below it. \texttt{/title \ldots\ times} passes its three numbers straight
+through; \texttt{clear} passes three $-1$s. On a server the packet decoder applies vanilla's field defaults first:
+a clear packet carries no durations, so it arrives with zeros and zeroes the durations; a reset sets an empty title
+with the old durations and then the defaults.
+
+\begin{deviation}{titles}
+Vanilla's third branch sets each non-negative duration separately; here durations of mixed sign
+(\texttt{/title @p times -1 40 -1}) clear the title instead. \texttt{/title reset} in single player clears both texts
+and restores the default durations; vanilla restarts an empty title and keeps showing the old subtitle for the
+remaining time. The record ``Now playing'' message, whose colour cycles through the hues
+(\java{setRecordPlayingMessage}), is implemented but nothing calls it: a jukebox shows no message.
+\end{deviation}
+
+\subsection{Chat}
+\label{sec:gui-chat-hud}
+
+The chat overlay is \java{GuiNewChat.drawChat}. Messages are kept in \texttt{Game.chat}, at most 100, each with the
+tick it arrived. Every frame the displayed lines are rebuilt from the messages, newest first: each message is wrapped
+to $\lfloor W/s\rfloor$, where the chat width $W = \lfloor 280 c_w + 40\rfloor$ and $s$ is the chat scale, so a change of
+width or scale rewraps everything as \java{refreshChat} does. The number of lines shown is
+$\lfloor 160 c_h + 20\rfloor / 9$, with the focused height while the chat screen is open and the unfocused height
+otherwise.
+
+The overlay's origin is $(2, h - 40)$, scaled by $s$. A line $k$ from the bottom is drawn at $-9k$ on a background
+from $x = -2$ to $\lceil W/s\rceil + 4$. Closed, a line fades after 200 ticks: with age $a$, the alpha is
+$255 \cdot \text{clamp}(10(1 - a/200), 0, 1)^2$; open, every line is opaque. Both are multiplied by the opacity
+$0.9o + 0.1$; the background uses half the text alpha, and lines with alpha 3 or less are skipped. While the chat is
+open and there are more lines than fit, a two-pixel scroll bar is drawn three pixels left of the chat. ``Hidden''
+visibility hides the overlay completely.
+
+\texttt{hud\_chat\_line\_at} is \java{getChatComponent}: it maps the mouse to a displayed line and a pixel column in
+the full message, for server chat components with click and hover events.
+
+\begin{deviation}{chat overlay}
+The scroll bar is always blue: vanilla turns it red when lines arrive while the view is scrolled, and scrolls the
+view by one line to keep it in place, which is not done here. ``Commands only'' visibility shows everything, and the
+``Colors'' option does not strip formatting. Vanilla keeps 100 messages and at most 100 wrapped lines; here 100
+messages are kept and all their lines can be scrolled to.
+\end{deviation}
+
+\subsection{The debug screen}
+\label{sec:gui-debug}
+
+F3 shows \java{GuiOverlayDebug}. The left column is:
+
+\begin{itemize}[nosep]
+  \item \texttt{Minecraft 1.12.2 (1.12.2/vanilla)};
+  \item the frame rate line of \java{Minecraft.debug}: frames per second, chunk updates, and \texttt{T:} with the frame
+        limit (\texttt{inf} at 260), \texttt{vsync}, \texttt{fast} and the cloud mode;
+  \item \texttt{C:} visible and total chunk sections with the render distance, \texttt{E:} entities,
+        \texttt{P:} particles, and the chunk cache size;
+  \item after a blank line, either \texttt{Chunk-relative:} (reduced mode) or \texttt{XYZ}, \texttt{Block},
+        \texttt{Chunk}, \texttt{Facing} with the direction name, yaw and pitch, and, inside a loaded chunk,
+        \texttt{Biome}, \texttt{Light} (combined, sky, block) and \texttt{Local Difficulty}, computed as
+        \java{DifficultyInstance} from the world time, the chunk's inhabited time and the moon phase; then
+        \texttt{Looking at} for a targeted block; ``Outside of world...'' elsewhere;
+  \item the two help lines.
+\end{itemize}
+
+The right column has the display size and the GL vendor, renderer and version, and --- unless reduced --- the
+targeted block's name and its actual state's properties, \texttt{true} in green and \texttt{false} in red. Each line
+has a \texttt{0x90505050} background and is drawn without shadow in \texttt{0xE0E0E0}.
+
+Reduced mode (\java{Minecraft.isReducedDebug}) applies when the ``Reduced Debug Info'' option is on, or when the world
+asks for it: in single player the \texttt{reducedDebugInfo} game rule is read directly; on a server the flag comes from
+the join packet and from entity status 22 and 23, which the server sends when the game rule changes.
+
+\begin{deviation}{debug screen}
+\begin{itemize}[nosep,leftmargin=1.2em]
+  \item The entity line counts all entities as rendered, and the renderer statistics \texttt{L:}, \texttt{pC:},
+        \texttt{pU:}, \texttt{aB:} and \texttt{B:} are zero. The right column has no Java version, memory or CPU
+        lines. There is no lagometer or profiler chart.
+  \item F3 toggles the screen when pressed; vanilla toggles it on release, and not at all if F3 was used as a modifier,
+        so F3+H here also opens the debug screen.
+  \item Only F3+A, F3+H and F3+N exist (vanilla also has B, C, D, F, G, P, Q and T), and their feedback is a plain
+        \texttt{[Debug]:} chat line. F3+N switches any mode other than spectator to spectator and spectator to
+        creative, without the permission check; vanilla needs permission level 2 and only swaps creative and
+        spectator.
+\end{itemize}
+\end{deviation}
+
+\subsection{Scoreboard and player list}
+
+On a server the sidebar objective is drawn by \texttt{net\_scoreboard\_draw} (\src{net\_gui.c}): up to 15 scores,
+names decorated with their team prefix and suffix, values in red, the objective's name centred on top. The player list
+(\java{GuiPlayerTabOverlay}) is drawn while its key is held: players sorted with spectators last, up to 20 rows per
+column, a score column when an objective is in the list slot, ping bars, and the header and footer wrapped to the
+screen width minus 50.
+
+\begin{deviation}{scoreboard and player list}
+Single player has no client scoreboard, so neither the sidebar nor the player list ever appears there (vanilla shows
+the list in single player when an objective is set). The sidebar is centred on $h/2 + 9n/2$ rather than $h/2 +
+9n/3$, sits two pixels further left, and has one title background instead of the title and separator rectangles.
+\end{deviation}
+
+\subsection{Subtitles}
+
+\java{GuiSubtitleOverlay} (\src{gui\_subtitle.c}) registers itself as a sound listener while ``Show Subtitles'' is on.
+Every sound event with a \texttt{subtitle} in \texttt{sounds.json} adds its translated text, or refreshes the line with
+the same text (new position, timer restarted). In single player, where every world sound is reported, a positional
+sound farther than 16 blocks (16 times the volume for louder sounds) is ignored, which is the range within which the
+server would have sent it (\java{PlayerList.sendToAllNearExcept}).
+
+Lines live 3\,s. They share one width --- the widest text plus ``\texttt{<}'', ``\texttt{>}'' and two spaces --- and
+stack upwards from $h - 30$ at the right edge on \texttt{0xCC000000} boxes. The text fades from grey 255 to 75 over its
+life (\java{MathHelper.clampedLerp}). A sound that is not in front of the player (the negated look vector dotted with
+the direction to it at most 0.5) gets an arrow on the side it comes from, from the sign of the side vector's dot
+product.
+
+\subsection{Toasts}
+
+\java{GuiToast} (\src{gui\_advancements.c}) has five slots on the right edge, 32 pixels apart, fed from a queue. A toast
+slides in over 600\,ms (the visible fraction squared), plays \texttt{ui.toast.in}, stays until it asks to hide, and
+slides out with \texttt{ui.toast.out}. Toasts are hidden with F1.
+
+\begin{itemize}
+  \item \textbf{Advancement toast}: the $160 \times 32$ frame, the advancement's icon, ``Advancement Made!'',
+        ``Goal Reached!'' or ``Challenge Complete!'' in yellow (purple for challenges), and the title. A title too long
+        for one line is shown in two phases: the heading alone for 1.5\,s, fading out, then the wrapped title fading
+        in. Challenges play \texttt{ui.toast.challenge\_complete}. The toast hides after 5\,s. It is added when an
+        advancement with \texttt{show\_toast} is completed in single player.
+  \item \textbf{Recipe toast}: ``New Recipes Unlocked!'' and ``Check your recipe book'', the icon cycling through
+        the unlocked outputs over 5\,s. A newly unlocked recipe joins a recipe toast that is showing or waiting instead
+        of adding another (\java{RecipeToast.addOrUpdate}); the advancements code adds one whenever a recipe is
+        unlocked.
+\end{itemize}
+
+\subsection{The spectator menu}
+
+\java{GuiSpectator} and the \texttt{spectator} package are ported in \src{gui\_spectator.c}. A spectator opens the
+menu with a hotbar key or the middle button. It has nine slots over the hotbar texture: the root page offers ``Teleport
+to Player'' and ``Teleport to Team Member''; slot 7 is the next-page arrow (enabled only when more entries follow), slot 8
+closes, and from the second page slot 0 is the previous-page arrow; each page holds six entries. The first press of a
+slot's key selects it, a second press activates it; the wheel moves the selection over enabled entries; the middle
+button activates the selection. The menu slides down and closes when nothing was selected for 5\,s, fading over the
+last 2\,s. The selected entry's name, or the page's prompt, is drawn at $h - 35$.
+
+The player page lists the tab list's non-spectators sorted by UUID (\java{UUID.compareTo}, signed), with the face
+and hat of their default skin; selecting one sends the spectate packet. The team page lists the scoreboard's teams
+that have a listed member, each a square in the prefix colour with a random member's face. In single player the only
+listed player is the local player, who is a spectator, so the player page is empty and drawn disabled, exactly as in
+vanilla.
+
+\section{Chat, sleeping and tab completion}
+
+\java{GuiChat} (\src{gui\_chat.c}) is an unbordered text field of 256 bytes along the bottom of the screen on a
+\texttt{0x80000000} strip, focused and unable to lose focus. The keys are vanilla's:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Effect} \\
+\midrule
+\endhead
+Enter & Trims the line; if it is not empty it is added to the history and sent: a line starting with a slash runs as a
+  command (Chapter~\ref{ch:commands}), other text goes to the server or, in single player, is printed as
+  \texttt{<Player> }\emph{text}. The screen closes. \\
+Escape & Closes the screen. \\
+Up, Down & Walk the history. Leaving the newest position saves the line being typed and returning restores it. \\
+Page Up, Page Down & Scroll the chat by one page minus one line. \\
+Tab & Completes the word before the cursor (below). \\
+Wheel & Scrolls seven lines, or one with Shift. \\
+\bottomrule
+\end{longtable}
+
+A left click on a server chat component runs its click event: \texttt{run\_command} sends the command,
+\texttt{suggest\_command} reopens the chat with the text, and \texttt{open\_url} prints the address in grey instead of
+opening a browser. Hovering shows the hover text as a tooltip.
+
+Tab completion follows \java{TabCompleter}. In single player the candidates come from the integrated command system
+(\texttt{commands\_tab\_complete}); on a server a tab-complete packet is sent and the answer is used on the next Tab.
+The first Tab of a new request replaces the word with the candidates' common prefix if that is longer than the word
+(ignoring case); otherwise, and on every further Tab, the word is replaced by the next candidate in turn. When there
+is more than one candidate, the list is printed as a chat line separated by commas. Any other key starts a new
+request.
+
+\java{GuiSleepMP} is the same screen with a ``Leave Bed'' button at $(w/2 - 100, h - 40)$. The game opens it on the
+first tick the player is asleep with no screen open. Enter sends the line and keeps the screen; Escape and the
+button wake the player (in single player directly, on a server with the stop-sleeping action); the screen closes itself
+once the player is out of bed.
+
+\begin{deviation}{chat screen}
+The history keeps the last 100 lines of the session; vanilla keeps every line. In single player the echo uses the
+fixed name ``Player''. The chat key opens the chat even when the chat is hidden (vanilla refuses). The completion list
+is printed as a new line on every Tab; vanilla replaces the previous list line.
+\end{deviation}
+
+\section{Title screen and worlds}
+
+\subsection{Title screen}
+
+\java{GuiMainMenu} (\src{gui\_menus.c}) draws the panorama, a white-to-clear and a clear-to-black gradient, the logo,
+the edition banner, the splash text, the version and copyright lines and the buttons: Singleplayer and Multiplayer at
+$h/4 + 48$ and $+24$, the disabled Realms button, Options and Quit Game side by side at $h/4 + 132$, and the language
+button (a globe from \texttt{widgets.png}, $v = 106$, hover $+20$) left of Options. Escape does nothing.
+
+The logo is two 155-pixel halves of \texttt{title/minecraft.png}; with probability $10^{-4}$ it is assembled from four
+pieces so that it reads ``Minceraft''. The splash is a random non-empty line of \texttt{texts/splashes.txt}, never the
+line about never appearing, and ``Merry X-mas!'', ``Happy new year!'' or ``OOoooOOOoooo! Spooky!'' on 24 December,
+1 January and 31 October. It is drawn in yellow at $(w/2 + 90, 70)$, rotated $-20^\circ$ and pulsing with the scale
+$(1.8 - |\sin(2\pi t)| \cdot 0.1) \cdot 100 / (\text{width} + 32)$ over each second. Clicking the copyright line, which
+is underlined while hovered, shows the credits without the poem.
+
+\begin{deviation}{title screen}
+The panorama is the six \texttt{panorama\_}\emph{n}\texttt{.png} faces of a cube seen through a $120^\circ$ frustum,
+rotating and swaying as in vanilla, but drawn once and sharp; vanilla renders it into a small texture 64 times with
+jitter and blurs it. The Realms button is present but disabled.
+\end{deviation}
+
+\subsection{World selection}
+
+\java{GuiWorldSelection} lists every folder under \texttt{saves} that contains \texttt{level.dat} or
+\texttt{level.dat\_old}. An entry shows the level name (or ``World $n$''), the folder and the last played date, and the
+game mode (``Hardcore Mode!'' in dark red), ``Cheats'' and the version: unmarked for 1.12.2 (data version 1343), in
+red for newer and italic for older saves; an old storage format shows ``Must be converted!''. An unreadable
+\texttt{level.dat} gives a grey entry marked as corrupted. Worlds are sorted by last played time, newest first.
+Hovering an entry highlights its icon and shows the play arrow, or a warning icon with a tooltip for snapshots and
+newer versions. Clicking the icon or double-clicking (250\,ms) plays; a newer world first asks for confirmation.
+
+The buttons are Play Selected World, Create New World, Edit, Delete, Re-Create and Cancel. Delete asks, then deletes
+the folder recursively. Edit opens \java{GuiWorldEdit} (rename, which writes \texttt{LevelName} into
+\texttt{level.dat}; reset icon, which deletes \texttt{icon.png}; open folder, disabled). Re-Create opens the create world
+screen filled from the world (\java{recreateFromExistingWorld}): ``Copy of'' the name, the seed, the type, structures,
+cheats, generator options and mode. A world that fails to load shows \java{GuiErrorScreen} with
+``Unable to load worlds'': a red gradient, the title at $y = 90$, the message at 110 and a Cancel button at 140 that
+returns to the title screen; Escape does nothing.
+
+\begin{deviation}{world list}
+Every world shows the unknown-server picture; the world's own \texttt{icon.png} is not loaded. The date is always
+written as \texttt{M/D/YY h:mm AM}, not in the locale's short format.
+\end{deviation}
+
+\subsection{Creating a world}
+
+\java{GuiCreateWorld} has two pages. The first has the name field (32 characters), the resulting folder name, the game
+mode button with its two description lines, and ``More World Options''. The mode cycles Survival, Hardcore, Creative;
+unless the player touched the cheats button, choosing Creative turns cheats on and the others off, and Hardcore disables
+the cheats and bonus chest buttons. The second page has the seed field, Generate Structures, World Type, Allow
+Cheats, Bonus Chest, and Customize for superflat and customized worlds. The world type cycles default, superflat, large
+biomes, amplified and customized, and reaches the debug type only while Shift is held; the debug type forces spectator
+mode and hides the other options; amplified shows its warning under the button.
+
+The folder name is \java{GuiCreateWorld.getUncollidingSaveDirName}: the trimmed name with the characters
+\texttt{/ \textbackslash{} : * ? \textquotedbl{} < > |}, backquote and control characters replaced by underscores, ``World'' if empty,
+dots replaced as well, Windows device names such as \texttt{CON} wrapped in underscores, and a dash appended until no
+world of that name exists. Create reads the seed as \java{Long.parseLong} and uses it unless it is 0; any other text
+uses \java{String.hashCode}; an empty field uses a random seed. It then builds the world settings --- seed, mode,
+hardcore, cheats only without hardcore, structures, bonus chest only without hardcore, generator and generator options
+--- and generates the world with them from the first chunk.
+
+\begin{deviation}{folder names}
+An existing folder without a readable \texttt{level.dat} is also treated as taken, so it is never overwritten; vanilla
+only checks for a loadable world.
+\end{deviation}
+
+\subsection{Superflat and customized editors}
+
+\java{GuiCreateFlatWorld} (\src{gui\_customize.c}) edits the superflat preset string
+(\java{FlatGeneratorInfo}, version 3: layers bottom to top, biome id, structures with options) with a layer list, add,
+edit and remove buttons, and \java{GuiFlatPresets}: the nine presets (Classic Flat, Tunnelers' Dream, Water World,
+Overworld, Snowy Kingdom, Bottomless Pit, Desert, Redstone Ready, The Void) with their item icons, and an editable
+string that can be pasted.
+
+\java{GuiCustomizeWorldScreen} edits the customized generator's JSON (the settings are described in
+Chapter~\ref{ch:worldgen}) on four pages of sliders and toggles laid out like vanilla's \java{GuiPageButtonList}:
+basic settings, ores, and two pages of noise parameters. It has Previous Page and Next Page, Defaults with a confirmation,
+Randomize, and Presets, which opens \java{GuiScreenCustomizePresets} with the seven presets (Water World, Isle Land,
+Caver's Delight, Mountain Madness, Drought, Caves of Chaos, Good Luck) and an editable JSON string.
+
+\begin{deviation}{customized presets}
+The preset list shows an item icon beside each name instead of vanilla's $32 \times 32$ preview pictures from
+\texttt{textures/gui/presets}.
+\end{deviation}
+
+\subsection{Loading screens}
+
+Loading, saving and downloading terrain share one screen (\java{GuiDownloadTerrain} and \java{GuiScreenWorking}): the dirt
+background and one centred line at $h/2 - 50$, such as ``Loading world'', ``Generating world'' or ``Loading terrain''. It shows no
+progress stages.
+
+\section{Options}
+
+\subsection{The options screen}
+
+\java{GuiOptions} (\src{gui\_options.c}) has the FOV slider, then with a world the difficulty button and the lock
+(\java{GuiLockIconButton}, \texttt{widgets.png} $v = 146$/166/186 for normal, hovered and disabled), or without one the
+Realms notifications toggle; below them Skin Customization, Music \& Sounds, Video Settings, Controls, Language, Chat
+Settings, Resource Packs, and a disabled Snooper Settings, and Done. The difficulty cycles through the four levels.
+The lock asks for confirmation, then locks the difficulty for good. A hardcore world's difficulty cannot be changed.
+Leaving saves \texttt{options.txt}.
+
+\begin{deviation}{difficulty on a server}
+On a server the difficulty button and the lock stay enabled and change only the client's copy of the world
+information; vanilla disables them outside single player.
+\end{deviation}
+
+\subsection{Option values and labels}
+
+Option buttons and sliders share the table of \java{GameSettings.Options}: translation key, float or boolean, and for
+floats the range and step. Labels are \java{GameSettings.getKeyBinding}:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Option} & \textbf{Label} \\
+\midrule
+\endhead
+FOV ($30 \ldots 110$, step 1) & ``Normal'' at 70, ``Quake Pro'' at 110, else the number. Stored as $(f - 70)/40$. \\
+Sensitivity & ``*yawn*'' at 0, ``HYPERSPEED!!!'' at 1, else $200v$\,\%. \\
+Brightness & ``Moody'' at 0, ``Bright'' at 1, else $+100v$\,\%. \\
+Max framerate ($10 \ldots 260$, step 10) & ``Unlimited'' at 260, else ``$n$ fps''. \\
+Render distance ($2 \ldots 32$) & ``$n$ chunks''. \\
+Mipmap levels ($0 \ldots 4$) & ``OFF'' at 0, else the number. \\
+Chat opacity & $(90v + 10)$\,\%. \\
+Chat heights, chat width & $\lfloor 160v + 20\rfloor$\,px and $\lfloor 280v + 40\rfloor$\,px. \\
+Other floats & ``OFF'' at 0, else $100v$\,\%. \\
+Booleans & ON or OFF. \\
+Enumerations & GUI scale Auto/Small/Normal/Large; particles All/Decreased/Minimal; smooth lighting OFF/Minimum/Maximum;
+  clouds OFF/Fast/Fancy; attack indicator OFF/Crosshair/Hotbar; chat Shown/Commands Only/Hidden; graphics Fancy/Fast;
+  main hand Left/Right. \\
+\bottomrule
+\end{longtable}
+
+Changing the graphics, smooth lighting, render distance or mipmap level rebuilds the chunk meshes (and the atlas's
+mipmaps); full screen and vsync apply at once; the unicode font reloads the glyph widths and recomputes the scale.
+
+\subsection{Sub screens}
+
+\begin{itemize}
+  \item \textbf{Video settings} (\java{GuiVideoSettings}): a two-column scrolling list (\java{GuiOptionsRowList}) of
+        graphics, render distance, smooth lighting, max framerate, 3D anaglyph, view bobbing, GUI scale, attack
+        indicator, brightness, clouds, particles, full screen, vsync and mipmap levels. Vanilla builds the list without
+        ``Use VBOs'' when the driver has no vertex buffer objects and stops copying at that entry, which also drops
+        the last entry, entity shadows; this renderer has no VBOs, so the list ends the same way. Changing the GUI scale
+        lays the screen out again. The anaglyph setting lasts for the session only and is always saved as off.
+  \item \textbf{Music \& sounds} (\java{GuiScreenOptionsSounds}): a full-width master slider, the nine other
+        categories in two columns (``OFF'' at 0, else a percentage), and Show Subtitles.
+  \item \textbf{Controls} (\java{GuiControls}): invert mouse, sensitivity, touchscreen (stored, no effect) and auto-jump
+        at the top, then \java{GuiKeyBindingList}: the bindings sorted by category (movement, gameplay, inventory,
+        creative, multiplayer, UI, miscellaneous) and within a category by translated name, each with its name, a
+        75-pixel button showing the key and a 50-pixel Reset button that is enabled only for a changed key. A key shared
+        with another binding is shown in red; the binding being changed shows as \texttt{> KEY <} in yellow. The next
+        key, character (as code $256 + c$) or mouse button (as $-100 + b$) becomes the binding; Escape unbinds it.
+        ``Reset Keys'' is enabled when any binding differs from its default.
+  \item \textbf{Language} (\java{GuiLanguage}): every \texttt{lang/*.lang} file of the assets, sorted by code, shown
+        as ``name (region)'' from the file's own \texttt{language.name} and \texttt{language.region} keys, plus the
+        Force Unicode Font toggle. Clicking a language loads it, saves the options and lays the screen out again.
+  \item \textbf{Chat settings} (\java{ScreenChatOptions}): chat visibility, colours, web links, prompt on links,
+        opacity, scale, focused and unfocused height, width, reduced debug info, and the narrator, disabled.
+  \item \textbf{Skin customization} (\java{GuiCustomizeSkin}): the seven model parts (cape, jacket, sleeves, trouser
+        legs, hat) and the main hand. The parts are stored as \texttt{modelPart\_}\emph{part} lines in
+        \texttt{options.txt}; skins are not downloaded, so only the main hand changes what is drawn.
+  \item \textbf{Resource packs} (\java{GuiScreenResourcePacks}): two empty panels and a note that only the vanilla
+        assets are used; the open-folder button is disabled.
+\end{itemize}
+
+\begin{deviation}{options screens}
+The chat scale's label reads $(90v + 10)$\,\% like the opacity; vanilla shows ``OFF'' at 0 and $100v$\,\% otherwise.
+The chat colour, link and link prompt options are stored and sent to servers but change nothing locally. In the skin
+screen the Done button is at $h/6 + 168$ instead of $h/6 + 96$. Key names come from a built-in table of the common
+LWJGL names: other keys show as \texttt{\#}\emph{code}, mouse buttons as an untranslated ``Button $n$'', and bound
+characters as their code rather than the character.
+\end{deviation}
+
+\subsection{The options file}
+
+\texttt{options.txt} in the game directory is read and written in vanilla's format, one \texttt{key:value} per line,
+so the same file works with the Java client. The keys the client uses:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.60\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Meaning, default} \\
+\midrule
+\endhead
+\texttt{version} & Written as 1343; ignored on reading. \\
+\texttt{invertYMouse}, \texttt{mouseSensitivity} & false, 0.5 \\
+\texttt{fov}, \texttt{gamma} & $(f - 70)/40$, default 0 (70 degrees); brightness 0 \\
+\texttt{renderDistance} & 12, clamped to $2 \ldots 32$ on reading \\
+\texttt{guiScale}, \texttt{particles} & 0 (auto), 0 (all) \\
+\texttt{bobView}, \texttt{maxFps}, \texttt{fancyGraphics} & true, 120, true \\
+\texttt{ao} & 2; \texttt{true} and \texttt{false} from old files read as 2 and 0 \\
+\texttt{renderClouds} & \texttt{true} (fancy), \texttt{fast} or \texttt{false} \\
+\texttt{lang} & \texttt{en\_us} \\
+\texttt{chatVisibility}, \texttt{chatColors}, \texttt{chatLinks}, \texttt{chatLinksPrompt} & 0, true, true, true \\
+\texttt{chatOpacity}, \texttt{chatScale}, \texttt{chatWidth} & 1.0 each \\
+\texttt{chatHeightFocused}, \texttt{chatHeightUnfocused} & 1.0, 0.44366196 \\
+\texttt{fullscreen}, \texttt{enableVsync} & false, true \\
+\texttt{advancedItemTooltips}, \texttt{heldItemTooltips} & false, true \\
+\texttt{pauseOnLostFocus}, \texttt{hideServerAddress} & true, false \\
+\texttt{mipmapLevels}, \texttt{forceUnicodeFont}, \texttt{reducedDebugInfo} & 4, false, false \\
+\texttt{entityShadows}, \texttt{mainHand}, \texttt{attackIndicator} & true, \texttt{right}, 1 \\
+\texttt{showSubtitles}, \texttt{autoJump}, \texttt{difficulty} & false, true, 2 \\
+\texttt{key\_}\emph{name} & LWJGL key code; negative values are mouse buttons ($-100$ left, $-99$ right, $-98$
+  middle). \\
+\texttt{soundCategory\_}\emph{category} & volume $0 \ldots 1$ for master, music, record, weather, block, hostile,
+  neutral, player, ambient, voice \\
+\bottomrule
+\end{longtable}
+
+\texttt{saturation}, \texttt{anaglyph3d} and \texttt{fboEnable} are written with fixed values (\texttt{0.0},
+\texttt{false}, \texttt{true}) and ignored on reading. Every other line --- \texttt{resourcePacks},
+\texttt{lastServer}, \texttt{snooperEnabled}, \texttt{touchscreen}, \texttt{realmsNotifications}, the model parts and
+anything a newer client adds --- is kept verbatim (up to 8\,KiB) and written back, so no setting of the Java client is
+lost by running this one. The file is saved when an options screen closes and when the game exits.
+
+\section{Multiplayer screens}
+
+\subsection{The server list}
+
+\java{GuiMultiplayer} (\src{gui\_multiplayer.c}) shows the saved servers, then a ``Scanning for games on your local
+network'' entry with its \texttt{O o o} animation (300\,ms steps), then the LAN worlds found so far. The buttons are
+Join Server, Direct Connect, Add Server, Edit, Delete, Refresh and Cancel; Join is enabled for saved and LAN entries,
+Edit and Delete only for saved ones. F5 refreshes, Up and Down move the selection (skipping the scan entry), Shift+Up
+and Shift+Down move a saved server, and Enter joins.
+
+A saved server entry (\java{ServerListEntryNormal}) shows the $32 \times 32$ icon (the server's favicon, or
+\texttt{unknown\_server.png}), the name, up to two lines of the MOTD wrapped to the list width, the player count, and
+the ping bars from \texttt{icons.png}: five bars under 150\,ms, fewer up to 1000\,ms, a red cross when unreachable, and
+an animation while pinging. The version appears in red instead of the player count when the protocol differs; tooltips
+over the bars and the count show the ping in milliseconds or the reason, and the sample of player names. Hovering the
+icon shows the join arrow and the move arrows; clicking them joins or moves the server (with Shift to the top or the
+bottom). A double click (250\,ms) joins.
+
+Each server is pinged once per screen by a background thread with a 5\,s timeout. A changed favicon is stored in the
+list, which is then saved. A LAN entry (\java{ServerListEntryLanDetected}) shows ``LAN World'', the announced MOTD and
+the address, or ``(Hidden)'' when \texttt{hideServerAddress} is set.
+
+\subsection{servers.dat}
+
+The saved list is \texttt{servers.dat} in the game directory, an uncompressed NBT file (a gzip-compressed one is also
+accepted on reading):
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.24\linewidth}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.50\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Type} & \textbf{Content} \\
+\midrule
+\endhead
+\texttt{servers} & list of compounds & one per server, in display order \\
+\quad\texttt{name} & string & the display name \\
+\quad\texttt{ip} & string & address, optionally with \texttt{:}\emph{port} \\
+\quad\texttt{icon} & string & optional; base64 PNG of the $64 \times 64$ favicon \\
+\quad\texttt{acceptTextures} & byte & optional; 1 enabled, 0 disabled, absent means ``prompt'' \\
+\bottomrule
+\end{longtable}
+
+\subsection{Adding, editing and connecting}
+
+\java{GuiScreenAddServer} has the name (32 characters, default ``Minecraft Server'') and address (128) fields, Tab to
+switch between them, the server resource pack mode (Prompt, Enabled, Disabled), and Done, enabled when both fields
+are filled. \java{GuiScreenServerList} (direct connect) has one address field.
+
+Joining parses the address, leaves a single-player world if one is loaded, installs the network hooks and opens
+\java{GuiConnecting}: ``Connecting to the server...'' until the connection is up, then ``Logging in...'', with a
+Cancel button at $h/4 + 132$ that aborts and returns to the server list. Escape does nothing there. When the connection
+ends, \java{GuiDisconnected} shows ``Failed to connect to the server'' or ``Connection Lost'' in grey above the reason
+wrapped to $w - 50$, and a button at $\min(h/2 + t/2 + 9, h - 30)$ back to the server list; Escape does nothing. The
+username comes from the \texttt{SLOPCRAFT\_USERNAME} environment variable.
+
+\begin{deviation}{server list}
+The direct-connect address is remembered only for the session; vanilla stores it as \texttt{lastServer} in
+\texttt{options.txt}. The address field has no validation of internationalized host names.
+\end{deviation}
+
+\subsection{LAN discovery}
+
+\java{LanServerDetector} (\src{net\_lan.c}) joins the multicast group 224.0.2.60 on port 4445 on a non-blocking
+socket and is polled on every tick of the server list, instead of running a thread. A world opened to LAN announces
+itself every 1.5\,s with \texttt{[MOTD]}\emph{motd}\texttt{[/MOTD][AD]}\emph{port}\texttt{[/AD]}. The MOTD is
+\java{getMotdFromPingResponse} (``missing no'' without markers) and the port \java{getAdFromPingResponse}, which rejects
+a message with a second \texttt{[/MOTD]}. Each sender address and port is listed once; repeats only refresh the time
+it was last seen. The list flags when it changed, and the screen copies it then. The detector starts with the server
+list and stops when the list closes.
+
+\section{In-game menus}
+
+\subsection{Pause menu}
+
+\java{GuiIngameMenu} has Back to Game ($h/4 + 8$), Advancements and Statistics ($h/4 + 32$), Options and Open to LAN
+($h/4 + 80$, the latter disabled) and Save and Quit to Title ($h/4 + 104$), which saves the world and returns to the title
+screen. On a server the same button disconnects and opens the server list.
+
+\begin{deviation}{pause menu on a server}
+On a server the quit button keeps the label ``Save and Quit to Title''; vanilla labels it ``Disconnect''.
+\end{deviation}
+
+\subsection{Death screen}
+
+\java{GuiGameOver} fills the screen with a gradient from \texttt{0x60500000} to \texttt{0xA0803030} and shows
+``You died!'' (``Game over!'' in hardcore) at twice the size, the death message captured when the screen opened, and
+``Score:'' with the score in yellow. The two buttons are disabled for the first 20 ticks. Normally they are ``Respawn'' and
+``Title screen'', which asks for confirmation (with a 20 tick button delay) and offers to respawn instead. In hardcore they
+are ``Spectate world'' and ``Delete world'' (``Leave server'' on a server). ``Spectate world'' does what
+\java{NetHandlerPlayServer.processClientStatus} does on a hardcore server: the player respawns in spectator mode and
+the \texttt{spectatorsGenerateChunks} game rule is set to \texttt{false}. ``Delete world'', despite its label, deletes
+nothing in 1.12.2: it saves and closes the world and returns to the title screen, and so does this client. In single
+player the death message also goes to the chat when \texttt{showDeathMessages} is true. Escape does nothing.
+
+Like vanilla's \java{WorldInfo}, every \texttt{level.dat} carries the full \texttt{GameRules} compound: rules missing
+from a file are filled in with their defaults when the world is loaded or created, so the rule can always be set.
+
+\subsection{End poem and credits}
+
+\java{GuiWinGame} (\src{gui\_credits.c}) prepares its text once. For the poem, \texttt{texts/end.txt} is read line by
+line; \texttt{PLAYERNAME} is replaced by the player's name, and every \S{}f\S{}k\S{}a\S{}b marker becomes \S{}f\S{}k
+and three to six \texttt{X} drawn from one \texttt{java.util.Random(8124371)}, so it shows as scrambled text; each line
+is wrapped to 274 pixels and followed by an empty line, and eight empty lines separate the poem from the credits.
+\texttt{texts/credits.txt} follows with tabs turned into four spaces; lines starting with \texttt{[C]} are centred.
+
+The screen scrolls a dirt background, darkened and brightening in and out, with the logo and edition banner at
+$h + 50$ above the text, 12 pixels per line, the last line stopping in the middle of the screen, and the vignette on
+top. Obfuscated text is reseeded per line. The poem scrolls at 0.5 pixels per time unit and the credits alone at 0.75;
+while the screen is open the music is \texttt{music.credits}. Escape or the end of the text closes the screen and runs
+its completion action.
+
+The credits appear from the title screen's copyright line, from the server's game state packet (value 1, followed by
+a respawn request), and in single player the first time a player leaves the End through the exit portal:
+\texttt{game\_change\_dimension} sees the request to leave the End, sets \texttt{seen\_credits} (saved as
+\texttt{seenCredits} in the player compound), queues the exit and shows the poem and credits; the player is moved to
+the overworld when they finish. While the exit is queued further portal contact is ignored, and later exits go straight
+to the overworld (\java{EntityPlayerMP.changeDimension} and \java{queuedEndExit}).
+
+\begin{deviation}{credits speed}
+Vanilla advances the scroll by the partial tick of each frame; in single player that value is frozen while the game is
+paused, so the speed depends on the frame rate. Here the scroll advances 20 units per real second when the game is
+paused, and by the partial tick otherwise.
+\end{deviation}
+
+\subsection{Advancements and statistics}
+
+\java{GuiScreenAdvancements} (\src{gui\_advancements.c}) draws the $252 \times 140$ window from
+\texttt{advancements/window.png}, the selected tab's contents inside, and the tabs around it (\java{AdvancementTabType}:
+eight above, eight below, five left, five right, 26 at most) with their root icons and title tooltips. A tab tiles its
+background, draws the connecting lines and the frames (task, goal, challenge; obtained or not), and scrolls by
+dragging. Hovering an advancement shows its title bar, the description wrapped to the optimal width and the progress.
+With nothing to show it says ``There doesn't seem to be anything here...'' with a sad face. The screen rebuilds its
+tabs every ten ticks, so progress made while it is open appears; Escape or the advancements key closes it.
+
+\java{GuiStats} is described with the statistics; it has the General, Blocks, Items and Mobs lists with sortable
+columns.
+
+\section{Containers}
+
+\subsection{Model}
+
+A \texttt{Container} (\src{gui\_container.h}) is \java{Container}: up to 100 slots, the drag state, and callbacks that
+stand in for the subclass methods --- \texttt{transfer} (\java{transferStackInSlot}), \texttt{changed}
+(\java{onCraftMatrixChanged} and \java{markDirty}), \texttt{on\_take}, \texttt{can\_merge\_slot},
+\texttt{can\_drag\_into} and three for custom slot rules. A slot (\texttt{CSlot}) is a pointer to the \texttt{ItemStack}
+it shows --- in the player's inventory, a tile entity's copy, an entity's storage or the screen's own array --- its
+position, a kind that selects the \java{Slot} subclass behaviour, and the inventory and index it belongs to:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Kind} & \textbf{Rules} \\
+\midrule
+\endhead
+normal & anything, stack limit 64 \\
+armour & only items for that armour slot (\java{EntityLiving.getSlotForItemStack}), limit 1; an item with Curse of
+  Binding cannot be taken out outside creative \\
+off hand & anything; empty shows the shield outline \\
+crafting result, output & nothing can be put in \\
+furnace fuel & fuel or an empty bucket; a bucket stacks to 1 \\
+potion, brewing ingredient, brewing fuel & bottles and potions (limit 1), brewing ingredients, blaze powder \\
+shulker box & anything except shulker boxes \\
+beacon payment & emerald, diamond, gold or iron ingot, limit 1 \\
+enchanting item, lapis & any item, limit 1; lapis lazuli only \\
+locked & the creative list slots \\
+\bottomrule
+\end{longtable}
+
+\subsection{Clicking}
+
+\texttt{container\_slot\_click} is \java{Container.slotClick}, ported case by case and tested:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.18\linewidth}>{\raggedright\arraybackslash}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Click type} & \textbf{Behaviour} \\
+\midrule
+\endhead
+\texttt{PICKUP} & Outside the window (slot $-999$): drop the cursor stack, or one item with the right button. On a
+  slot: an empty cursor takes the whole stack or the larger half; a cursor on an empty slot puts all or one item, up to
+  the slot's limit; different items swap if the cursor fits; equal items add all or one, up to the limits; an output
+  slot adds its whole stack to a matching cursor if it fits. \\
+\texttt{QUICK\_MOVE} & Shift-click: calls the container's transfer rule and repeats it while it keeps returning the
+  same item. \\
+\texttt{SWAP} & Number key: exchanges the slot with that hotbar slot, splitting to the slot's limit and moving what
+  no longer fits into the inventory or the world. \\
+\texttt{CLONE} & Pick block in creative: a full stack of the slot's item on the cursor. \\
+\texttt{THROW} & Drop key over a slot: one item, or the stack with Control. \\
+\texttt{QUICK\_CRAFT} & Dragging: start (mode 0 split evenly, 1 one each, 2 full stacks in creative), add slots that
+  can take the cursor, and finish by distributing $\lfloor n/k\rfloor$, one, or a full stack to each slot and leaving
+  the rest on the cursor. \\
+\texttt{PICKUP\_ALL} & Double click: gathers matching items into the cursor, first from partial stacks and then from
+  full ones, forwards or backwards by button. \\
+\bottomrule
+\end{longtable}
+
+\texttt{container\_merge} is \java{mergeItemStack}: first onto matching stacks in the range, then into the first empty
+valid slot. Every container has its vanilla transfer rule: tile slots to the player's inventory from the end, the
+inventory to the tile slots, and between the main inventory and the hotbar for everything else, with the special
+routes of each screen (armour to its slot, fuel to the furnace's fuel slot, lapis to the enchanting table, and so on).
+
+\subsection{The container screen}
+
+\java{GuiContainer} (\src{gui\_inventory.c}) centres an $x_s \times y_s$ window (176 by 166 unless the screen says
+otherwise) and draws, in order: the dimmed background, the screen's background layer, every slot --- its stack, or
+while dragging the preview of what the slot will get with the count in yellow when capped, a white highlight on drag
+targets, and the empty armour and shield outlines --- then a translucent white highlight over the hovered slot with
+alpha writes disabled, the foreground layer (titles in \texttt{0x404040}), the cursor stack (showing what will remain
+after a drag, or a yellow 0), and the hovered stack's tooltip.
+
+The mouse handling is vanilla's state machine. Pressing with an empty cursor clicks at once: pick block clones,
+Shift quick-moves, outside the window throws, otherwise picks up; the release is then ignored. Pressing with a stack
+on the cursor starts a potential drag with that button; moving over slots that can take the cursor adds them; the
+release either distributes (start, one \texttt{QUICK\_CRAFT} per slot, end) or, if no slot was added, clicks the slot
+under the mouse. Releasing on the same slot within 250\,ms with the same button is a double click: it gathers
+(\texttt{PICKUP\_ALL}), or with Shift quick-moves every stack of the same inventory that matches the stack that was
+Shift-clicked. The number keys swap the hovered slot with a hotbar slot, the pick block key clones and the drop key
+throws. Escape or the inventory key closes the screen; closing drops the cursor stack into the world.
+
+Screens backed by a block check every tick that the block is still there and within 8 blocks, and close otherwise;
+entity screens check that the entity is alive and in range. Tile inventories are reloaded from the tile entity before
+every click and written back after it, so a furnace or hopper ticking behind the screen is never overwritten with
+stale data. On a server every click is sent with an action number and the server's window replaces the local
+container.
+
+\subsection{Player inventory}
+
+\java{GuiInventory} shows the $2 \times 2$ crafting grid and its result, the armour and off-hand slots, and the player
+model at $(51, 75)$, scale 30, turning to follow the mouse. The recipe book button sits at
+$(x_0 + 104, h/2 - 22)$. While the book is closed, active effects are listed left of the window
+(\java{InventoryEffectRenderer}): a $140 \times 32$ panel per effect from \texttt{inventory.png} with the icon, the name
+with level II to IV, and the remaining time as m:ss in grey (\texttt{**:**} above 32767 ticks), 33 pixels apart,
+compressed to $132/(n-1)$ with more than five effects. Closing returns the crafting grid to the inventory. In creative
+the creative inventory opens instead, and the survival screen switches to it if the mode changes while open.
+
+\subsection{Creative inventory}
+
+\java{GuiContainerCreative} is a $195 \times 136$ window with twelve tabs, six above and six below, drawn from
+\texttt{creative\_inventory/tabs.png} with their icons: building blocks, decorations, redstone, transportation, saved
+hotbars, search; miscellaneous, food, tools, combat, brewing, survival inventory. The item tabs show a $9 \times 5$ grid
+over the tab's list (from the generated creative item table), scrolled with the scroll bar or the wheel, above the
+hotbar. Clicking a list slot takes a copy (a full stack with Shift or the middle button). With a stack on the cursor, a left
+click over the same item adds one (fills the stack with Shift), a right click removes one, and a left click anywhere
+else in the list deletes the cursor stack. Number keys copy a full stack to the hotbar.
+
+The search tab has an 80-pixel unbordered field; a stack matches when the lower-cased query is part of one of its
+tooltip lines (without formatting), or, for a query containing a colon, part of its registry name
+(\java{SearchTreeManager}). The chat key opens the search tab from any other tab. The survival inventory tab shows the
+armour, off hand and inventory in their creative positions and a destroy slot: dropping a stack there deletes it, and
+Shift-clicking it clears the whole inventory. With active effects the window moves right to
+$160 + (w - 195 - 200)/2$ and the effect panels are drawn beside it.
+
+\begin{deviation}{no saved hotbars}
+Saved hotbars are not implemented. The saved-hotbar tab always shows the nine ``Save toolbar with C+1'' placeholders, and
+the save and load toolbar keys (C and X with a number) do nothing; no \texttt{hotbar.nbt} is written.
+\end{deviation}
+
+\subsection{Recipe book}
+
+\java{GuiRecipeBook} (\src{gui\_recipebook.c}) slides out left of the inventory and crafting table screens, moving the
+window to $177 + (w - x_s - 200)/2$; on a screen too narrow for both it covers the window instead. Recipes are grouped
+as \java{RecipeBookClient} groups them: per tab (search, building blocks, redstone, equipment, miscellaneous), the
+recipes that share a \texttt{group} in their JSON form one list, the others a list each. A list is shown when it has a
+recipe in the book that fits the grid; it counts as craftable when the player has the ingredients.
+
+The page (\java{RecipeBookPage}) holds 20 buttons in a $5 \times 4$ grid with page arrows and an \emph{n/m} counter
+when there is more than one page. A button (\java{GuiButtonRecipe}) is green when something in its list is craftable
+and red otherwise, shows a stacked frame when the list has several recipes, and cycles through them every 30 time
+units, frozen while Control is held. The search field keeps the lists with a result whose display name contains the
+text (vanilla's recipe search tree also matches the other tooltip lines and the registry name); the toggle
+(\java{GuiButtonToggle}) shows craftable recipes only. Clicking a craftable recipe places it into the grid from the inventory (with Shift as many
+times as the ingredients allow), and clicking one whose ingredients are missing shows it as translucent ghost items over the grid (\java{GhostRecipe}) until a slot is clicked. A right click
+on a list with several recipes opens \java{GuiRecipeOverlay}: small buttons with the ingredients at 0.42 scale,
+craftable ones first, in four columns for up to 16 entries and five beyond, kept near the book's centre; a left click on
+an entry uses it and any other click closes the overlay.
+
+\begin{deviation}{recipe book}
+A recipe is in the book when the advancements code has unlocked it in this session or when its ingredients are at
+hand; there is no per-player \texttt{recipeBook} data, so there is no highlight for new recipes, and the book opens
+closed and unfiltered every time (vanilla remembers both). A recipe's tab is derived from its result item, since items
+carry no creative tab here. Placement is done locally, as there is no integrated server to send the placement request
+to.
+\end{deviation}
+
+\subsection{Block containers}
+
+\begin{itemize}
+  \item \textbf{Chests} (\java{GuiChest}): three or six rows from \texttt{generic\_54.png}; a double chest joins the
+        two tiles (\java{InventoryLargeChest}); the ender chest shows the player's 27-slot ender inventory, saved with
+        the player as \texttt{EnderItems}; minecart chests use the cart's storage. The title is the custom name, if any.
+        Opening and closing count the players using the tile, which animates the lid, powers trapped chests and plays
+        the sounds.
+  \item \textbf{Crafting table} (\java{GuiCrafting}): a $3 \times 3$ grid, the result slot, and the recipe book button at
+        $(x_0 + 5, h/2 - 49)$. The grid is returned to the inventory on closing.
+  \item \textbf{Furnace} (\java{GuiFurnace}): the flame shows the remaining burn time as a fraction of the current
+        fuel's burn time, the arrow the cooking progress. Taking the output awards the smelting experience for the
+        items removed, with the fractional part as a chance. Putting a different item in the input restarts the cooking
+        time.
+  \item \textbf{Dispenser and dropper} (\java{GuiDispenser}): $3 \times 3$. \textbf{Hopper}: five slots, also for
+        minecart hoppers. \textbf{Shulker box} (\java{GuiShulkerBox}): 27 slots that refuse shulker boxes.
+  \item \textbf{Brewing stand} (\java{GuiBrewingStand}): three bottle slots, the ingredient and the blaze powder slot;
+        the fuel bar ($18 \times 4$, from 20 charges), the progress arrow over 400 ticks and the bubbles animation.
+        Taking a potion out fires the \texttt{brewed\_potion} trigger.
+\end{itemize}
+
+\begin{deviation}{furnace experience}
+The experience from the furnace output is added to the player directly instead of spawning experience orbs, and the
+fractional chance uses the C library's generator.
+\end{deviation}
+
+\subsection{Enchanting table}
+
+\java{GuiEnchantment} (\src{gui\_enchant.c}; the enchanting algorithm itself is in Chapter~\ref{ch:items}) has the
+item and lapis slots, the animated book, and three offers. The book is the \texttt{ModelBook} drawn in its own
+$320 \times 240$ viewport with a perspective of $90^\circ$; it opens while an offer exists and flips its pages
+towards a random target whenever the item changes (\java{GuiEnchantment.tickBook}). Each offer is a $108 \times 19$
+button with the level cost on the right and a random name in the standard galactic alphabet (seeded from the table's
+seed, so the names stay while the offers stay). An offer the player cannot afford is drawn dark, with the name in the
+darkened colour and the cost in dark green; an affordable one lights up yellow under the mouse. The tooltip shows the
+clue (``\emph{enchantment level} . . . ?''), and outside creative the lapis and level requirements, in red when not
+met. Clicking an offer enchants the item.
+
+\subsection{Anvil}
+
+\java{GuiRepair} has the two input slots, the output, and the name field (35 characters, 103 pixels, unbordered) at
+$(x_0 + 62, y_0 + 24)$, enabled only while there is an item in the left slot; putting an item there fills the field
+with its name. \texttt{anvil\_update\_output} is \java{ContainerRepair.updateRepairOutput}:
+
+\begin{enumerate}
+  \item The base cost $b$ is the sum of the \texttt{RepairCost} of both inputs.
+  \item \textbf{Material repair.} If the left item is damageable and the right item is its repair material, each
+        material item repairs $\min(\text{damage}, \text{max}/4)$ and costs one level; nothing to repair gives no
+        output. The number used is the material cost.
+  \item \textbf{Combining.} Otherwise the right item must be an enchanted book with enchantments or the same
+        damageable item. For two damageable items the result's remaining durability is the sum of both plus 12\,\% of
+        the maximum, and repairing costs 2. Each enchantment of the right item is merged: equal levels give the level
+        plus one, otherwise the higher; it must apply to the item (anything goes in creative or on a book), and every
+        incompatible enchantment already on the item costs one level and rejects it. An accepted enchantment is capped at
+        its maximum and costs its rarity factor (1 common, 2 uncommon, 4 rare, 8 very rare; halved, at least 1, from a
+        book) times the level; a stack of more than one item makes the cost 40. If every enchantment was rejected there
+        is no output.
+  \item \textbf{Renaming.} A blank name removes a custom name, a name different from the current display name sets
+        it; either costs 1.
+  \item The level cost is $b$ plus the costs above. If nothing but renaming was done and it would cost 40 or more, it
+        costs 39. At 40 or more outside creative there is no output (``Too Expensive!'').
+  \item The output's \texttt{RepairCost} becomes the larger of both inputs' costs, doubled plus one unless only
+        renaming was done.
+\end{enumerate}
+
+The cost is drawn at the right in green, or in red when the player cannot pay or the repair is too expensive, with the
+three-sided shadow vanilla uses. Taking the output takes the levels, clears the left slot and uses up the material or
+the right slot; outside creative the anvil is damaged with probability 0.12 (destroyed after the third step, with the
+destroy sound), otherwise the use sound plays. Closing returns the inputs.
+
+\subsection{Beacon}
+
+\java{GuiBeacon} is a $230 \times 219$ window with the payment slot, the four payment item icons, and $22 \times 22$
+buttons: Speed and Haste for one level of pyramid, Resistance and Jump Boost for two, Strength for three, and on the
+right Regeneration and the primary effect at level II for four; buttons above the pyramid's level are disabled. The
+confirm button needs a payment and a primary effect; it consumes one payment item and stores \texttt{Primary} and
+\texttt{Secondary} in the tile entity. The buttons appear once the tile reports its \texttt{Levels}. The payment is
+dropped when the screen closes.
+
+\subsection{Villager trading}
+
+\java{GuiMerchant} (\src{gui\_entity.c}) shows the selected trade's two inputs and output at the top with arrows to
+move between trades, the two payment slots and the result slot. The result is filled when the payment matches the
+selected trade (\java{MerchantRecipeList.canRecipeBeUsed}, with NBT compared as a subset); taking it pays the trade and
+counts a use. A used-up trade is crossed out, with the tooltip ``Trade something else to unlock!''. The screen closes when the villager
+is no longer trading with the player; closing drops the payment items.
+
+\subsection{Horses and llamas}
+
+\java{GuiScreenHorseInventory} has the saddle and armour slots (a carpet slot for llamas) where the animal has them,
+up to three rows of chest columns for donkeys, mules and llamas, and the animal model turning to follow the mouse.
+Armour, carpet and saddle validity follow the animal type. The screen closes when the animal dies, moves away or loses
+its chest.
+
+\subsection{Signs, books, command blocks and structure blocks}
+
+\java{GuiEditSign} (\src{gui\_sign.c}) edits four lines of at most 90 pixels each. The line being edited blinks as
+\texttt{> text <}; Up, Down and Enter move between lines. The text is written back as \texttt{\{\textquotedbl{}text\textquotedbl{}:\ldots\}}
+components when the screen closes, and on a server the update packet is sent.
+
+\begin{deviation}{sign editor}
+The sign board is drawn flat from \texttt{sign.png} at the size vanilla's 3D model has on this screen. Closing
+rewrites all four lines as plain text components, so formatting and click events on lines that were not edited are
+lost; vanilla replaces only the edited lines.
+\end{deviation}
+
+\java{GuiScreenBook} is described in Section~\ref{sec:items-books}.
+
+\java{GuiCommandBlock} (\src{gui\_command.c}) has the 300-pixel command field (32500 characters) with tab completion,
+the five selector help lines, the previous output with the O/X button that toggles tracking, and the mode
+(Impulse, Chain, Repeat), condition (Conditional, Unconditional) and activation (Needs Redstone, Always Active)
+buttons. Everything but Cancel is disabled until the tile's data has been read. Done applies the vanilla server
+handler (\texttt{MC|AutoCmd}): the player must be in creative with cheats on; the block becomes the command block of the
+chosen mode, keeping its facing and taking the new conditional flag; the command, output tracking and \texttt{auto}
+are stored, the last output is dropped when not tracking, turning \texttt{auto} on schedules the first run, and
+``Command set'' is printed. On a server the payload is sent instead. \java{GuiEditCommandBlockMinecart} is the same
+screen without the mode buttons, opened by right-clicking the cart; in single player the cart is re-created from its NBT
+with the new command.
+
+\java{GuiEditStructure} edits a structure block in its four modes: save (name, position, size, detect, include
+entities, show air, save), load (name, position, integrity and seed, include entities, mirror, the four rotations,
+show bounding box, load), corner (name) and data (custom data). The mode button cycles the modes and switches the
+block's state at once; Cancel restores the original values. Positions are clamped to $\pm 32$, sizes to $0 \ldots 32$
+and the integrity to $[0, 1]$; illegal characters in the name become underscores. Save, load and detect run the
+structure block's template operations and print their result.
+
+\section{Tests}
+
+\src{tests/test\_gui.c} (113 checks) covers the glyph widths of 25 characters against the vanilla font, a unicode
+glyph width, the \java{getStringWidth} quirks (bold, colour, reset, trailing section sign), trimming, wrapping (spaces,
+carried colour and bold, a colour resetting styles, newlines, long words, a glyph wider than the line),
+\java{Container.slotClick} for pick-up, all three drag modes, double-click gathering, swapping and cloning,
+\java{ContainerPlayer.transferStackInSlot}, the potion icon and beneficial tables and the duration format, the ender
+inventory round trip, the spectator menu, LAN announcement parsing and the LAN list, the credits text preparation, the
+subtitle refresh, the hotbar pop counter and the recipe book grouping. The screens themselves were checked with
+scripted runs and screenshots, listed at the end of the parity report.
+
+\section{Parity tables}
+
+The tables below are generated from the parity audit in \src{docs/parity/gui.md} and list every vanilla class of the
+user interface and the container package with the place it is implemented and how closely it follows the Java client.
+
+\IfFileExists{ch/gen-gui.tex}{\input{ch/gen-gui}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}
+\endgroup

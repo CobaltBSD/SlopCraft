@@ -1,0 +1,1934 @@
+\chapter{Entities}
+\label{ch:entities}
+\begingroup\sloppy
+
+This chapter covers everything in the world that is not a block: the entity data model and registry, the tick,
+movement and collision, living entities (health, attributes, armour, potion effects), damage and combat, experience,
+the AI task system and path finding, every mob, breeding and taming, villagers and villages, natural spawning and mob
+spawners, projectiles, vehicles, hanging entities, dropped items and experience orbs, leashes, the ender dragon fight,
+the player's hunger and abilities, and death. The multiplayer side --- entities driven by a server's packets --- is
+described in Section~\ref{sec:net-entities}; this chapter describes the simulation the integrated server runs.
+
+The code is split by vanilla package:
+
+\begin{longtable}{@{}p{0.25\linewidth}p{0.69\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Contents} \\
+\midrule
+\endhead
+\src{entity.h}, \src{entity\_internal.h} & the public API (creation, ticking, queries, combat, renderer accessors) and the
+  shared internals (the virtual method table, the living block, AI and path-finding types) \\
+\src{entity.c} & \java{Entity}: movement and collision, water and lava, the entity list, chunk load and save,
+  the world entity tick, ray tracing; dropped items, falling blocks and primed TNT \\
+\src{entity\_types.c} & \java{EntityList}: the registry and the default resolution of virtual methods \\
+\src{entity\_living.c} & \java{EntityLivingBase}, \java{EntityLiving}, \java{EntityAgeable}, \java{EntityAnimal},
+  \java{EntityTameable}: attributes, damage, death and drops, despawning, the move, look, jump and body helpers,
+  the \java{EntityAITasks} runner, living NBT \\
+\src{entity\_ai.c} & the generic \java{EntityAI*} tasks and \java{RandomPositionGenerator} \\
+\src{pathfinding.c} & \java{PathFinder}, the three node processors and the four navigators \\
+\src{combat.c} & \java{DamageSource}, \java{CombatRules}, the combat part of \java{EnchantmentHelper},
+  \java{CombatTracker}, player attacks and interaction, experience, item cooldowns, adventure-mode checks \\
+\src{potion.c} & \java{Potion}, \java{PotionEffect}, \java{PotionType}, \java{PotionUtils} \\
+\src{mobs\_hostile.c}, \src{mobs\_hostile2.c} & monsters, including the wither; \src{mobs\_hostile2.c} also holds the
+  ender dragon entity and the boss bars \\
+\src{mobs\_passive.c}, \src{mobs\_passive2.c} & animals, villagers and golems \\
+\src{mobs\_misc.c} & experience orbs, boats, minecarts, hanging entities, armour stands, lightning, area effect clouds,
+  fireworks, end crystals, eyes of ender \\
+\src{projectiles.c} & arrows, throwables, fireballs, llama spit, shulker bullets, the fishing hook, the bow \\
+\src{spawner.c} & \java{WorldEntitySpawner}, the biome spawn lists, the spawner minecart's \java{MobSpawnerBaseLogic} \\
+\src{village.c} & \java{VillageCollection}, \java{Village}, \java{VillageDoorInfo}, \java{VillageSiege} \\
+\src{leash.c} & leashes and leash knots \\
+\src{dragon\_fight.c} & \java{DragonFightManager}, \java{DragonSpawnManager}, \java{EntityDragon} and its eleven phases \\
+\src{explosion.c} & \java{Explosion} (blocks and entities) \\
+\src{player.c}, \src{glue.c} & the local player: movement input, hunger, digging, placing, sleeping, death \\
+\src{entity\_net.c} & the multiplayer client side (Chapter~\ref{ch:network}) \\
+\bottomrule
+\end{longtable}
+
+\section{The entity data model}
+
+\subsection{The entity struct}
+
+Vanilla builds entities as a deep Java class hierarchy (\java{Entity} $\to$ \java{EntityLivingBase} $\to$
+\java{EntityLiving} $\to$ \java{EntityCreature} $\to$ \java{EntityAgeable} $\to$ \java{EntityAnimal} $\to$
+\java{EntityTameable} $\to$ \java{EntityWolf}). Here there is one \texttt{struct Entity} (\src{entity.h}) with three
+extension points:
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Part} & \textbf{Contents} \\
+\midrule
+\endhead
+\texttt{struct Entity} & the fields every \java{Entity} has, grouped as identity (\texttt{kind}, \texttt{id},
+  \texttt{world}, \texttt{type}, the UUID, the entity's own \texttt{Random}, the custom name, the dimension),
+  position and motion (current, previous and last-tick positions, motion, yaw and pitch, the bounding box, width,
+  height, eye and step height, the piston deltas), state (on ground, the three collided flags, web, water, no-clip,
+  dead, air-borne, fire immunity, fall distance, walked distance, \texttt{ticksExisted}, fire ticks,
+  \texttt{hurtResistantTime}, air, sneaking, sprinting, invisible, silent, no gravity, glowing, invulnerable, the
+  portal counters) and riding (the vehicle and up to four passengers). The health, hurt and death timers, movement
+  inputs, limb swing and arm swing of \java{EntityLivingBase} also live here, as do the payloads of the simplest
+  entities (the item stack of a dropped item, the block of a falling block, the TNT fuse). \\
+\texttt{struct Living} (\texttt{e->lv}) & the \java{EntityLivingBase} and \java{EntityLiving} state: the attribute
+  instances, active effects, the two hand and four armour slots and their drop chances, absorption, last damage,
+  revenge and attack targets, the active hand, elytra state, the AI task lists, the move, look and jump helpers,
+  the navigator, the senses cache, the path-node maluses, the home position, the leash, the shoulder parrots, and
+  the \java{EntityAgeable} / \java{EntityAnimal} / \java{EntityTameable} fields (growing age, love, owner,
+  sitting). Allocated for every living type; players get one lazily. \\
+\texttt{e->data} & a block of \texttt{type->data\_size} bytes of per-type state, the fields of the concrete class
+  (\texttt{WolfData}, \texttt{CartData}, \texttt{DragonData}, \ldots) \\
+\texttt{struct Player} & the local player; embeds the \texttt{Entity} as its first member, adds the capabilities,
+  inventory, food, experience, input, sleeping and digging state (Section~\ref{sec:ent-player}) \\
+\bottomrule
+\end{longtable}
+
+\texttt{kind} is a coarse tag: player, item, experience orb, falling block, TNT, arrow, ``other'' (every living
+mob and the armour stand), projectile, vehicle, hanging and miscellaneous. Behaviour is chosen through the type's
+virtual method table, not the kind.
+
+\subsection{The virtual method table}
+
+\texttt{struct EntityVT} (\src{entity\_internal.h}) has 95 function pointers, one per overridable vanilla method,
+and \texttt{nav\_kind}, which selects the navigator. A type fills in only what it overrides; at registration
+\texttt{resolve} in \src{entity\_types.c} fills every empty slot with the generic implementation for the type's
+flags --- a living type gets \texttt{living\_tick}, \texttt{living\_attack\_from}, \texttt{living\_travel} (or the
+flying variant for \texttt{ETF\_FLYING}), and so on; animals also get the default breeding item (wheat), mate test
+and the 0.14 riding offset of \java{EntityAnimal.getYOffset}. The slots fall into three groups:
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Group} & \textbf{Slots (vanilla method)} \\
+\midrule
+\endhead
+\java{Entity} & \texttt{construct} (constructor, \java{applyEntityAttributes}, \java{initEntityAI}),
+  \texttt{tick} (\java{onUpdate}), \texttt{read\_nbt} / \texttt{write\_nbt}, \texttt{attack\_from}
+  (\java{attackEntityFrom}), \texttt{process\_interact}, \texttt{collide\_with\_player}, \texttt{can\_be\_collided\_with},
+  \texttt{can\_be\_pushed}, \texttt{collision\_box\_vs}, \texttt{solid\_box}, \texttt{fall}, \texttt{eye\_height},
+  \texttt{apply\_collision}, \texttt{mounted\_y\_offset}, \texttt{y\_offset}, \texttt{update\_passenger},
+  \texttt{can\_fit\_passenger}, \texttt{controlling\_passenger}, \texttt{on\_struck\_by\_lightning},
+  \texttt{on\_kill\_entity}, \texttt{hit\_by\_entity}, \texttt{set\_dead}; plus C-only slots for freeing the data
+  block, forgetting pointers to a removed entity, and the renderer and network accessors \\
+\java{Entity\allowbreak{}Living\allowbreak{}Base}, \java{Entity\allowbreak{}Living} & \texttt{living\_update} (\java{onLivingUpdate}),
+  \texttt{update\_ai\_tasks}, \texttt{on\_death}, \texttt{on\_death\_update}, \texttt{drop\_loot},
+  \texttt{drop\_few\_items}, \texttt{drop\_equipment}, \texttt{loot\_table}, \texttt{experience}, the ambient,
+  hurt, death and step sounds, volume and pitch, \texttt{talk\_interval}, \texttt{can\_despawn},
+  \texttt{can\_spawn\_here}, \texttt{is\_not\_colliding}, \texttt{max\_spawned\_in\_chunk},
+  \texttt{block\_path\_weight}, \texttt{on\_initial\_spawn}, \texttt{attack\_entity\_as\_mob},
+  \texttt{ranged\_attack}, \texttt{knock\_back}, \texttt{creature\_attribute}, \texttt{jump},
+  \texttt{jump\_motion}, \texttt{travel}, \texttt{is\_potion\_applicable}, the face speeds,
+  \texttt{can\_attack}, \texttt{is\_on\_same\_team}, the target setters, \texttt{max\_fall\_height},
+  \texttt{water\_slow\_down}, the four helpers (move, look, jump, body), \texttt{can\_be\_leashed},
+  \texttt{update\_equipment\_from\_item} \\
+\java{EntityAgeable} and below & \texttt{create\_child}, \texttt{is\_breeding\_item}, \texttt{can\_mate\_with},
+  \texttt{on\_growing\_adult}, \texttt{set\_scale\_for\_age}, \texttt{should\_attack\_entity},
+  \texttt{eat\_grass\_bonus}, \texttt{setup\_tamed\_ai} \\
+\bottomrule
+\end{longtable}
+
+A vanilla \texttt{instanceof} test becomes a flag test (\texttt{ETF\_MONSTER} for \java{IMob}, \texttt{ETF\_ANIMAL},
+\texttt{ETF\_TAMEABLE}, \texttt{ETF\_GOLEM}, \texttt{ETF\_WATER}, \ldots) or, for single classes, a name test.
+
+\subsection{Ids, UUIDs and random generators}
+
+\texttt{world\_add\_entity} (\java{World.spawnEntity}) assigns the numeric id from a per-world counter starting at
+1; entities are found by id through a hash table and by UUID by a linear scan. Each entity has its own
+\java{Random}. Vanilla seeds it with \texttt{new Random()}; here every entity draws its seed from one module-level
+stream, so creating an entity never touches the world generator --- which matters, because many vanilla sequences
+(spawning, loot) depend on how often \texttt{World.rand} is called. The UUID is
+\java{MathHelper.getRandomUUID(rand)} from the entity's own generator. Attribute-modifier UUIDs, which vanilla takes
+from \java{ThreadLocalRandom}, come from a third, time-seeded generator.
+
+\begin{deviation}{entity ids and UUIDs}
+Vanilla numbers entities with a global counter starting at 0 that never resets; here the counter is per world and
+starts at 1. Ids are never saved, so this is only visible in debugging output and in multiplayer (where the server's
+ids are used anyway). Because the per-entity seed stream starts from a fixed value, the UUIDs of new entities are the
+same from run to run; vanilla's are unpredictable.
+\end{deviation}
+
+\subsection{Common NBT}
+
+\texttt{entity\_to\_nbt} is \java{Entity.writeToNBTOptional}. Every entity writes the keys of
+\java{Entity.writeToNBT}:
+
+\begin{longtable}{@{}p{0.28\linewidth}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Content} \\
+\midrule
+\endhead
+\texttt{id} & registry name, \texttt{minecraft:zombie} \\
+\texttt{Pos}, \texttt{Motion}, \texttt{Rotation} & double lists, float list; on load a motion component above 10 in
+  magnitude is zeroed \\
+\texttt{FallDistance}, \texttt{Fire}, \texttt{Air}, \texttt{OnGround} & float, short, short, byte \\
+\texttt{Dimension}, \texttt{Invulnerable}, \texttt{PortalCooldown} & int, byte, int \\
+\texttt{UUIDMost}, \texttt{UUIDLeast} & longs \\
+\texttt{CustomName}, \texttt{CustomNameVisible}, \texttt{Silent}, \texttt{NoGravity}, \texttt{Glowing} & written only
+  when set \\
+\texttt{Passengers} & the riders, recursively (players excluded) \\
+\bottomrule
+\end{longtable}
+
+Living entities add \texttt{Health}, \texttt{HurtTime}, \texttt{HurtByTimestamp}, \texttt{DeathTime},
+\texttt{AbsorptionAmount}, \texttt{Attributes} (Section~\ref{sec:ent-attributes}), \texttt{ActiveEffects} (a list of
+\texttt{Id}, \texttt{Amplifier}, \texttt{Duration}, \texttt{Ambient}, \texttt{ShowParticles}) and
+\texttt{FallFlying}. Mobs add \texttt{CanPickUpLoot}, \texttt{PersistenceRequired}, \texttt{ArmorItems},
+\texttt{HandItems}, \texttt{ArmorDropChances}, \texttt{HandDropChances}, \texttt{Leashed} and \texttt{Leash},
+\texttt{LeftHanded}, \texttt{DeathLootTable} and \texttt{DeathLootTableSeed}, and \texttt{NoAI}. Ageable mobs add
+\texttt{Age} and \texttt{ForcedAge}, animals \texttt{InLove} and \texttt{LoveCauseMost}/\texttt{Least}, tameable
+mobs \texttt{OwnerUUID} (the pre-1.8 \texttt{Owner} name is read) and \texttt{Sitting}. The per-type keys are
+listed with each entity below.
+
+Saving is a merge: the compound an entity was loaded from is kept, the freshly written keys replace their old
+values, and keys on a removal list are deleted when the fresh write omits them. Everything the client does not model
+therefore survives a load and save unchanged --- \texttt{Tags} (which the \texttt{tag=} selector argument in \src{commands.c} reads from this
+copy),\texttt{CommandStats}, \texttt{Team}, and whole entities whose id is unknown,
+which are kept verbatim as ``unknown'' entities and written back.
+
+\begin{deviation}{keys kept but not acted on}
+\texttt{Team} is preserved but ignored (there are no scoreboard teams), and so is an item stack's
+\texttt{AttributeModifiers} tag: equipment contributes only the armour, toughness, attack damage and attack speed of
+the item itself. A dropped item never writes \texttt{Owner} or \texttt{Thrower}, and both are removed when a loaded
+item is saved again, so an item reserved for one player by a command becomes free for anyone.
+\end{deviation}
+
+\section{The entity registry}
+
+\java{EntityList} is the table of \texttt{struct EntityType} in \src{entity\_types.c}, filled by a registration
+function in each mob file. An entry holds the legacy numeric id, the registry name, the pre-1.11 name (still used
+for translation keys, \texttt{entity.Zombie.name}, and for old saves), the size, the spawn egg colours, the natural
+spawning category, the kind, the virtual method table, the size of the data block, the default loot table and the
+\texttt{ETF\_*} flags. All 83 numbered vanilla entities are registered, plus the lightning bolt and the fishing
+bobber (which have no number) and an internal ``unknown'' type. Lookups accept \texttt{minecraft:zombie},
+\texttt{zombie} and \texttt{Zombie}. Eye height is not part of the registry: it is the type's \texttt{eye\_height}
+override or $0.85 \times$ height, as in \java{Entity.getEyeHeight}.
+
+\begin{longtable}{@{}rp{0.3\linewidth}lcp{0.24\linewidth}@{}}
+\caption{Registered entities (M monster, C creature, A ambient, W water creature; egg = spawn egg).}\\
+\toprule
+\textbf{Id} & \textbf{Name} & \textbf{Size} & \textbf{Cat.} & \textbf{Notes} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Id} & \textbf{Name} & \textbf{Size} & \textbf{Cat.} & \textbf{Notes} \\
+\midrule
+\endhead
+1 & item & $0.25 \times 0.25$ & & \\
+2 & xp\_orb & $0.5 \times 0.5$ & & \\
+3 & area\_effect\_cloud & $6.0 \times 0.5$ & & fire immune \\
+4 & elder\_guardian & $1.9975 \times 1.9975$ & M & egg \\
+5 & wither\_skeleton & $0.7 \times 2.4$ & M & egg, fire immune \\
+6 & stray & $0.6 \times 1.99$ & M & egg \\
+7 & egg & $0.25 \times 0.25$ & & \\
+8 & leash\_knot & $0.375 \times 0.5$ & & never saved \\
+9 & painting & $0.5 \times 0.5$ & & \\
+10 & arrow & $0.5 \times 0.5$ & & \\
+11 & snowball & $0.25 \times 0.25$ & & \\
+12 & fireball & $1.0 \times 1.0$ & & \\
+13 & small\_fireball & $0.3125 \times 0.3125$ & & \\
+14 & ender\_pearl & $0.25 \times 0.25$ & & \\
+15 & eye\_of\_ender\_signal & $0.25 \times 0.25$ & & \\
+16 & potion & $0.25 \times 0.25$ & & \\
+17 & xp\_bottle & $0.25 \times 0.25$ & & \\
+18 & item\_frame & $0.5 \times 0.5$ & & \\
+19 & wither\_skull & $0.3125 \times 0.3125$ & & \\
+20 & tnt & $0.98 \times 0.98$ & & fire immune \\
+21 & falling\_block & $0.98 \times 0.98$ & & \\
+22 & fireworks\_rocket & $0.25 \times 0.25$ & & \\
+23 & husk & $0.6 \times 1.95$ & M & egg \\
+24 & spectral\_arrow & $0.5 \times 0.5$ & & \\
+25 & shulker\_bullet & $0.3125 \times 0.3125$ & & \\
+26 & dragon\_fireball & $1.0 \times 1.0$ & & \\
+27 & zombie\_villager & $0.6 \times 1.95$ & M & egg \\
+28, 29 & skeleton\_horse, zombie\_horse & $1.3964844 \times 1.6$ & C & egg \\
+30 & armor\_stand & $0.5 \times 1.975$ & & living, no AI \\
+31, 32 & donkey, mule & $1.3964844 \times 1.6$ & C & egg \\
+33 & evocation\_fangs & $0.5 \times 0.8$ & & \\
+34 & evocation\_illager & $0.6 \times 1.95$ & M & egg \\
+35 & vex & $0.4 \times 0.8$ & M & egg, fire immune \\
+36 & vindication\_illager & $0.6 \times 1.95$ & M & egg \\
+37 & illusion\_illager & $0.6 \times 1.95$ & M & egg colours (see below) \\
+40 & commandblock\_minecart & $0.98 \times 0.7$ & & \\
+41 & boat & $1.375 \times 0.5625$ & & \\
+42--47 & minecart, chest\_minecart, furnace\_minecart, tnt\_minecart, hopper\_minecart, spawner\_minecart
+  & $0.98 \times 0.7$ & & \\
+50 & creeper & $0.6 \times 1.7$ & M & egg \\
+51 & skeleton & $0.6 \times 1.99$ & M & egg \\
+52 & spider & $1.4 \times 0.9$ & M & egg \\
+53 & giant & $3.6 \times 10.8$ & M & \\
+54 & zombie & $0.6 \times 1.95$ & M & egg \\
+55 & slime & $0.51 \times 0.51$ per size & M & egg \\
+56 & ghast & $4.0 \times 4.0$ & M & egg, flying, fire immune \\
+57 & zombie\_pigman & $0.6 \times 1.95$ & M & egg, fire immune \\
+58 & enderman & $0.6 \times 2.9$ & M & egg \\
+59 & cave\_spider & $0.7 \times 0.5$ & M & egg \\
+60 & silverfish & $0.4 \times 0.3$ & M & egg \\
+61 & blaze & $0.6 \times 1.8$ & M & egg, fire immune \\
+62 & magma\_cube & $0.51 \times 0.51$ per size & M & egg, fire immune \\
+63 & ender\_dragon & $16 \times 8$ & M & boss, flying, fire immune \\
+64 & wither & $0.9 \times 3.5$ & M & boss, fire immune \\
+65 & bat & $0.5 \times 0.9$ & A & egg \\
+66 & witch & $0.6 \times 1.95$ & M & egg \\
+67 & endermite & $0.4 \times 0.3$ & M & egg \\
+68 & guardian & $0.85 \times 0.85$ & M & egg \\
+69 & shulker & $1.0 \times 1.0$ & M & egg, golem, fire immune \\
+90 & pig & $0.9 \times 0.9$ & C & egg \\
+91 & sheep & $0.9 \times 1.3$ & C & egg \\
+92 & cow & $0.9 \times 1.4$ & C & egg \\
+93 & chicken & $0.4 \times 0.7$ & C & egg \\
+94 & squid & $0.8 \times 0.8$ & W & egg \\
+95 & wolf & $0.6 \times 0.85$ & C & egg, tameable \\
+96 & mooshroom & $0.9 \times 1.4$ & C & egg \\
+97 & snowman & $0.7 \times 1.9$ & & golem \\
+98 & ocelot & $0.6 \times 0.7$ & C & egg, tameable \\
+99 & villager\_golem & $1.4 \times 2.7$ & & golem \\
+100 & horse & $1.3964844 \times 1.6$ & C & egg \\
+101 & rabbit & $0.4 \times 0.5$ & C & egg \\
+102 & polar\_bear & $1.3 \times 1.4$ & C & egg \\
+103 & llama & $0.9 \times 1.87$ & C & egg \\
+104 & llama\_spit & $0.25 \times 0.25$ & & \\
+105 & parrot & $0.5 \times 0.9$ & C & egg, tameable, flying \\
+120 & villager & $0.6 \times 1.95$ & & egg \\
+200 & ender\_crystal & $2.0 \times 2.0$ & & \\
+--- & lightning\_bolt, fishing\_bobber & & & never saved \\
+\bottomrule
+\end{longtable}
+
+Babies are half size (\java{EntityAgeable.setScale}); slimes and magma cubes scale with their size.
+
+\begin{deviation}{registry details}
+The lookup also accepts the post-1.12 names \texttt{iron\_golem}, \texttt{snow\_golem}, \texttt{evoker},
+\texttt{vindicator}, \texttt{illusioner} and \texttt{end\_crystal}, so \texttt{/summon iron\_golem} works here and
+fails in vanilla. The illusioner has spawn egg colours although vanilla 1.12 registers none; the only effect is that
+kills of it are counted in the statistics. The lightning bolt has size $0 \times 0$ rather than the default
+$0.6 \times 1.8$, and dropped items, experience orbs and end crystals have eye heights of 0.125, 0 and 0 instead of
+0.2125, 0.425 and 1.7 --- which only moves the point from which they are ray-traced for line of sight.
+\end{deviation}
+
+\section{The entity tick}
+\label{sec:ent-tick}
+
+The integrated server tick (\src{game.c}) runs the player, then \java{WorldServer.tick} (time, weather, scheduled
+block updates, and \java{updateBlocks}: per chunk the thunderstorm lightning roll, ice and snow, and the random ticks),
+then \texttt{world\_tick\_entities}, then tile entities. \texttt{world\_tick\_entities}
+runs natural spawning and the village tick, then one pass over the world's entity
+list, then the per-player extras (effects, item and experience pickup from the box grown by $(1, 0.5, 1)$, mob
+collisions, shoulder parrots), and finally removes dead entities in one batch.
+
+Each entity is ticked by \texttt{tick\_one}, a port of \java{World.updateEntityWithOptionalForce}: it copies the
+last-tick position and rotation, returns unless the chunks within 32 blocks are loaded, increments
+\texttt{ticksExisted}, and runs the type's \texttt{tick}. A rider is ticked through its vehicle
+(\java{Entity.updateRidden}: motion zeroed, own tick, then the vehicle's \java{updatePassenger}); an entity whose
+chunk changed is moved to the new chunk if that chunk is loaded. \texttt{ticksExisted} is incremented only here: in
+earlier versions minecarts, hanging entities and end crystals also incremented it in their own tick, so anything
+timed by it (the command minecart's four-tick rail cooldown, for one) ran twice as fast; now it advances once per
+tick for every entity, as in vanilla. Non-living entities below $y = -64$
+are removed; living ones take void damage in their own tick.
+
+\paragraph{How far entities tick.} The world keeps one flat list of entities; an entity's chunk is only recorded in
+it. The integrated server loads chunks within the \emph{server view distance}, which is the render distance clamped
+to 3--32 as \java{PlayerChunkMap.setPlayerViewRadius} clamps it, and unloads chunks beyond that distance plus two
+every second, saving their entities into the chunk. Because of the 32-block rule an entity ticks only when every chunk
+within two of its own is loaded, so with view distance $r$ the ticking area reaches $r-2$ chunks from the player:
+at least the $3 \times 3$ chunks around the player, even at render distance 2. (Before the clamp was added, render
+distance 2 left only the player's own chunk ticking, and the entities around the player froze.) Entities in the ring
+between $r-2$ and the unload distance are kept and saved but not ticked, exactly as in vanilla.
+
+\begin{deviation}{tick order}
+Vanilla ticks weather effects (lightning) in a separate pass that ignores the loaded-area test, runs spawning and
+villages inside \java{WorldServer.tick} before any entity, removes dead entities as it goes, and repairs a NaN
+position before ticking. Here lightning bolts are ordinary entities in the list, spawning and villages run at the
+start of the entity pass, removal is batched, and positions are not checked for NaN. The tail of
+\java{EntityLivingBase.updateRidden} (clearing the fall distance of a mob that rides) is not ported, so a mob that has
+been riding keeps the fall distance it had when it mounted. Vehicles carry at most four passengers.
+\end{deviation}
+
+\paragraph{Despawning.} \java{EntityLiving.despawnEntity} runs in the AI step of every mob that is not persistent:
+beyond 128 blocks from the nearest player the mob is removed if \texttt{can\_despawn}; beyond 32 blocks, after 600
+idle ticks, it is removed with chance 1/800 per tick; within 32 blocks the idle counter resets. Monsters add 2 to the
+idle counter in light above 0.5 (\java{EntityMob.onLivingUpdate}) and are removed outright on peaceful. Animals,
+golems and villagers return false from \texttt{can\_despawn}; a mob that picked up an item, was named with a name
+tag or was placed by a structure is persistent.
+
+\begin{deviation}{despawning of named mobs and spectators}
+A mob with any custom name never despawns here. In vanilla only the name tag makes a mob persistent; a mob named by
+\texttt{/summon} or hatched from a renamed spawn egg still despawns. A spectator also counts as the nearest player,
+so a spectator keeps the mobs around it from despawning, which vanilla's \java{NOT\_SPECTATING} filter prevents.
+\end{deviation}
+
+\section{Movement and collision}
+
+\subsection{Entity.move}
+
+\texttt{entity\_move} is \java{Entity.move} line by line:
+
+\begin{enumerate}[nosep]
+  \item \java{MoverType.SHULKER\_BOX} makes a shulker teleport; a no-clip entity just offsets its box.
+  \item \java{MoverType.PISTON} adds the move to the per-tick running sum of each axis and clamps that sum to
+        $\pm 0.51$ (the \texttt{pistonDeltas}, reset every game tick); a result below $10^{-5}$ is dropped.
+  \item In a cobweb the move is scaled by $(0.25, 0.05, 0.25)$ and the motion zeroed; entering a web resets the fall
+        distance (spiders are exempt, \java{EntitySpider.setInWeb}).
+  \item A sneaking player on the ground is kept on its edge: each horizontal component is reduced in steps of 0.05
+        while the box moved by it and lowered by the step height would have nothing to stand on.
+  \item The move is clipped against the block and entity collision boxes (boats, shulkers and minecarts) in the
+        order $y$, $x$, $z$.
+  \item If the entity has a step height, was on the ground (or is moving down onto it) and was blocked
+        horizontally, the move is retried raised by the step height, both with the step first and with the
+        horizontal move first; the longer horizontal result wins and the box is lowered back onto the ground.
+  \item \texttt{collidedHorizontally}, \texttt{collidedVertically} and \texttt{onGround} are set; the block under the
+        entity is sampled 0.2 below its feet (the block below that if it is a fence, wall or gate).
+  \item \java{updateFallState}: on landing the block's \java{onFallenUpon} runs (which calls \texttt{fall}) and the
+        fall distance resets, landing dust scales with the distance; while falling, the fall distance grows by the
+        downward move.
+  \item The blocked components of the motion are zeroed, \java{onLanded} lets slime blocks bounce, step sounds
+        play every 1.0 of walked distance, and \java{doBlockCollisions} calls every block the shrunken box touches.
+  \item Fire and lava in the box shrunk by 0.001 deal 1 point of fire damage (\java{dealFireDamage}, skipped for
+        fire-immune entities) and, when dry, count up the fire timer; rain or water puts the entity out.
+\end{enumerate}
+
+Step heights are 0.6 for players and mobs, 1.0 for the horse family, endermen and a pig being steered (0.5 for
+an unsteered pig), and 0 for everything that is not living, including the armour stand.
+
+Fire immunity (\java{isImmuneToFire}: blazes, ghasts, magma cubes, zombie pigmen, wither skeletons, vexes, shulkers,
+the wither, the ender dragon, primed TNT and area effect clouds) is tested where vanilla tests it: by
+\java{dealFireDamage} in step~10, by \java{setOnFireFromLava}, and by the burning timer, which such entities lose four
+ticks at a time without damage. As in vanilla, \java{attackEntityFrom} itself does not look at it (only the Fire
+Resistance effect blocks fire damage there), and \java{isBurning} and therefore \java{canRenderOnFire} are false for
+fire-immune entities, so they never show the burning overlay.
+
+\begin{deviation}{sneaking edges and rain}
+The sneaking edge test applies to every move of the player, not only its own movement (vanilla restricts it to
+\java{MoverType.SELF} and \java{PLAYER}), and players are put out only by water, not by rain.
+\end{deviation}
+
+\subsection{Travel}
+
+\texttt{entity\_travel} is \java{EntityLivingBase.travel}. The acceleration from the strafe and forward inputs is
+applied by \java{moveRelative}; the rest is:
+
+\begin{longtable}{@{}p{0.16\linewidth}p{0.78\linewidth}@{}}
+\toprule
+\textbf{Medium} & \textbf{Per tick} \\
+\midrule
+\endhead
+water & acceleration 0.02, horizontal drag 0.8 (a type may override it: 0.98 for polar bears), vertical drag 0.8,
+  gravity 0.02; Depth Strider $d$ (at most 3, halved in the air) moves the drag towards 0.546 and the acceleration
+  towards the land speed by $d/3$; hitting a wall with room above gives a 0.3 hop \\
+lava & acceleration 0.02, drag 0.5 on all axes, gravity 0.02, the same hop \\
+land and air & slipperiness $s = 0.91 \times$ the block's slipperiness on the ground (0.6 by default, 0.8 slime,
+  0.98 ice, packed ice and frosted ice), 0.91 in the air; acceleration $l \cdot 0.16277136/s^3$ on the ground and the
+  jump movement factor (0.02, 0.026 sprinting) in the air; on a ladder or vine the horizontal motion is clamped to
+  $\pm0.15$, the fall is limited to $-0.15$ per tick (0 for a sneaking player) and climbing into it gives 0.2;
+  Levitation $a$ pulls the vertical motion towards $0.05(a+1)$ by a fifth, otherwise gravity 0.08; then vertical
+  drag 0.98 and horizontal drag $s$ \\
+\bottomrule
+\end{longtable}
+
+Soul sand multiplies the horizontal motion by 0.4 on contact. Flying mobs (\java{EntityFlying.travel}: ghast) use
+0.02 acceleration and 0.91 drag on all three axes, 0.8 in water and 0.5 in lava, and never take fall damage.
+
+\texttt{tests/test\_physics.c} measures the player against values computed from the Java: resting height, walking
+4.3171, sprinting 5.6123 and sneaking 1.2952 blocks per second, a jump apex of 1.2522 blocks, the fall velocity after
+40 ticks towards the terminal $-3.92$ blocks per tick, not walking off an edge while sneaking, and stepping onto a
+slab.
+
+\subsection{Water, lava, air and the void}
+
+\java{handleWaterMovement} tests the box shrunk by 0.4 vertically and 0.001 horizontally; flowing water pushes the
+entity along the normalised flow vector by 0.014 per tick (\java{World.handleMaterialAcceleration}), except water
+mobs and flying players. Entering water plays the splash (bubble and splash particles and a sound whose volume grows
+with the speed) and resets the fall distance and fire. Lava is tested with the box shrunk by $(0.1, 0.4, 0.1)$; it
+deals 4 lava damage, sets the entity on fire for 15 seconds and halves the fall distance.
+
+A burning entity takes 1 fire damage every 20 ticks (fire-immune entities lose their fire at 4 ticks per tick).
+\java{setFire($n$)} gives $20n$ ticks, reduced by $\lfloor 20n \cdot 0.15 L\rfloor$ for Fire Protection $L$.
+Air starts at 300; under water, without Water Breathing or the ability to breathe water, it drops by one per tick
+unless Respiration $L$ skips the tick (\texttt{nextInt($L$+1) > 0}); at $-20$ the entity takes 2 drowning damage and
+8 bubbles appear and the counter returns to 0. Water mobs suffer the same rule out of water. A mob inside an opaque
+block takes 1 suffocation damage per tick. Below $y = -64$ a living entity takes 4 void damage per tick.
+
+Portal handling follows \java{Entity.setPortal}: the portal counter increases while the entity stands in a nether
+portal, a non-player travels after one tick, and the cooldown is 300 ticks (10 for players). Chapter~\ref{ch:world}
+explains why only the player actually changes dimension.
+
+\subsection{Falling}
+
+\java{EntityLivingBase.fall} deals $\lceil (d - 3 - j) \times m\rceil$ fall damage, where $d$ is the fall distance,
+$j$ the Jump Boost level ($a+1$) and $m$ the block's multiplier: 0.2 on hay bales, 0 on slime blocks (1 when
+sneaking), half the distance on a bed. Chickens, ocelots, parrots, bats, blazes, ghasts, magma cubes, golems
+(including shulkers) and the wither override \java{fall} to take none; horses take $\lceil (d/2 - 3) m \rceil$ and
+pass the same damage to their riders (llamas only from 6 blocks); a TNT minecart falling 3 blocks or more explodes.
+Feather Falling reduces the damage through the protection enchantments (Section~\ref{sec:ent-armour}). Landing
+spawns block dust scaled by $\min(0.2 + \lceil d-3\rceil/15, 2.5)$.
+
+\section{Living entities}
+
+\subsection{Attributes}
+\label{sec:ent-attributes}
+
+\java{SharedMonsterAttributes} and the two class-specific attributes are an enum with a table of name, default and
+range (\src{entity\_living.c}):
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Attribute} & \textbf{Default} & \textbf{Min} & \textbf{Max} \\
+\midrule
+\endhead
+\texttt{generic.maxHealth} & 20 & 0 & 1024 \\
+\texttt{generic.followRange} & 32 & 0 & 2048 \\
+\texttt{generic.knockbackResistance} & 0 & 0 & 1 \\
+\texttt{generic.movementSpeed} & 0.7 & 0 & 1024 \\
+\texttt{generic.flyingSpeed} & 0.4 & 0 & 1024 \\
+\texttt{generic.attackDamage} & 2 & 0 & 2048 \\
+\texttt{generic.attackSpeed} & 4 & 0 & 1024 \\
+\texttt{generic.armor} & 0 & 0 & 30 \\
+\texttt{generic.armorToughness} & 0 & 0 & 20 \\
+\texttt{generic.luck} & 0 & $-1024$ & 1024 \\
+\texttt{zombie.spawnReinforcements} & 0 & 0 & 1 \\
+\texttt{horse.jumpStrength} & 0.7 & 0 & 2 \\
+\bottomrule
+\end{longtable}
+
+An entity registers the attributes its class registers: every living entity gets maximum health, knockback
+resistance, movement speed, armour and toughness; mobs add a follow range of 16; monsters (other than slimes, magma
+cubes and ghasts) add an attack damage of 2; the player adds attack damage 1, attack speed 4 and luck, with movement
+speed 0.1. Each instance holds a base value and up to eight modifiers (UUID, name, amount, operation, and whether it is
+saved). \java{ModifiableAttributeInstance.computeValue} is followed exactly: $v = b + \sum a_0$, then
+$v' = v + \sum v\,a_1$, then $v' \mathrel{*}= \prod (1 + a_2)$, then the range clamp. NBT is the vanilla
+\texttt{Attributes} list of \texttt{Name}, \texttt{Base} and \texttt{Modifiers} (\texttt{Name}, \texttt{Amount},
+\texttt{Operation}, \texttt{UUIDMost}, \texttt{UUIDLeast}); unknown names and operations outside 0--2 are skipped
+on load. The modifiers the game adds itself --- potion effects (Table~\ref{tab:ent-potions}), the zombie baby speed
+boost, the random spawn bonuses, the zombie leader bonus, the endermen's and pigmen's attacking speed boost, the
+witch's drinking penalty, the shulker's closed-shell armour --- use vanilla's names, UUIDs and operations.
+
+Equipment is not applied as modifiers. \texttt{entity\_attribute} adds the armour and toughness of each armour
+piece in its own slot and the attack damage and speed of the main-hand item to the operation-0 sum; the result is the
+same as vanilla's modifiers with the fixed item UUIDs, but those modifiers never appear in the entity's
+\texttt{Attributes}, and an item's own \texttt{AttributeModifiers} tag is ignored. Sprinting likewise is not the
+vanilla $+30\,\%$ operation-2 modifier: the player's land speed is multiplied by 1.3 directly, which is the same number
+while no other modifier is present.
+
+\begin{deviation}{the player's speed and jump ignore potion effects}
+The player's walking speed is its \texttt{walkSpeed} ability (0.1) times 1.3 when sprinting; it never reads the
+movement speed attribute, so Speed and Slowness change the attribute (and the field of view) but not how fast the
+player walks. The player's jump is a fixed 0.42 plus the sprint boost, without the $0.1(a+1)$ of Jump Boost, so the
+effect lowers fall damage but does not raise the jump. Mobs use \java{EntityLivingBase.jump} and their attributes and
+are not affected.
+\end{deviation}
+
+\subsection{Health, damage and invulnerability ticks}
+
+\texttt{living\_attack\_from} is \java{EntityLivingBase.attackEntityFrom} with the \java{EntityPlayer} override
+folded in:
+
+\begin{enumerate}[nosep]
+  \item An invulnerable entity ignores everything but \texttt{/kill} and the void; a type may refuse other sources
+        (\java{isEntityInvulnerable}); an animal falls out of love; a creative or spectator player, a dead player
+        or an entity at 0 health ignores the hit. The idle timer resets.
+  \item A player drops its shoulder parrots and wakes up. Difficulty-scaled damage to a player is 0 on peaceful,
+        $\min(f/2+1, f)$ on easy, $f$ on normal and $1.5f$ on hard; a hit scaled to 0 is ignored.
+  \item Fire damage is ignored with Fire Resistance.
+  \item An anvil or falling block damages the helmet by $\lfloor 4f + 2f\,r\rfloor$ and is reduced by a quarter.
+  \item A player blocks with a shield raised for at least 5 ticks when the attacker (the immediate entity, else
+        the source) is in front (Section~\ref{sec:ent-shields}).
+  \item Invulnerability ticks: a hit while \texttt{hurtResistantTime} is above half its maximum of 20 only deals
+        the amount by which it exceeds the last damage, and then only if it does; otherwise the full amount is
+        dealt, \texttt{hurtResistantTime} becomes 20, and the hurt animation (\texttt{hurtTime} 10) starts.
+  \item The attacker becomes the revenge target; a player attacker (or a tamed wolf) sets \texttt{recentlyHit} to
+        100 ticks, which later decides whether experience and rare loot drop.
+  \item On a full hit, knockback of strength 0.4 is applied away from the source (a random direction without
+        one), unless the entity resists it (\texttt{nextDouble() < knockbackResistance}).
+  \item If the health reaches 0, a Totem of Undying in either hand saves the entity; otherwise it dies
+        (\java{onDeath}, Section~\ref{sec:ent-death}). The hurt or death sound plays.
+\end{enumerate}
+
+\java{damageEntity} then applies, in order, armour (unless the source bypasses it), Resistance and the protection
+enchantments (unless the damage is absolute), the witch's own reduction, and absorption; the remaining damage adds
+exhaustion to a player, is recorded in the combat tracker and the \texttt{damageTaken} statistic, and is taken from
+the health.
+
+\java{knockBack(source, strength, x, z)} halves the current horizontal motion and subtracts $(x, z)/|(x,z)| \times
+\textit{strength}$; on the ground it also halves the vertical motion and adds the strength, capping the result at 0.4.
+
+The Totem of Undying (either hand, not against the void) is used up: health becomes 1, all effects are removed,
+Regeneration II for 900 ticks and Absorption II for 100 ticks are given, and entity state 35 plays the totem sound and
+particles.
+
+\begin{deviation}{shield sound and client effects}
+The block sound plays for every blocked hit (vanilla sends it with the full-hit entity state only), and the random
+direction of knockback without a source uses the world generator rather than \java{Math.random}. The hurt, block,
+thorns, drown and burn entity states are not broadcast; the local client plays their sounds and flash directly, so
+only a remote observer would notice.
+\end{deviation}
+
+\subsection{Armour and protection}
+\label{sec:ent-armour}
+
+Armour is \java{CombatRules.getDamageAfterAbsorb} exactly:
+\[ f' = f \left(1 - \frac{\min(20, \max(a/5, \; a - f/(2 + t/4)))}{25}\right) \]
+with $a$ the armour points (at most 30) and $t$ the toughness (at most 20). A player's armour pieces each lose
+$\max(1, \lfloor f/4 \rfloor)$ durability per hit that armour applies to. Resistance $n$ then multiplies the damage by
+$(25 - 5(n+1))/25$ (not against the void). The protection enchantments of all four armour pieces are summed into a
+modifier $m$ (\java{EnchantmentHelper.getEnchantmentModifierDamage}, every entry of each piece's \texttt{ench} list),
+clamped to 0--20, and the damage is multiplied by $1 - m/25$ (\java{CombatRules.getDamageAfterMagicAbsorb}); 1.12
+has no random factor here. Each entry contributes, by \java{EnchantmentProtection.calcModifierDamage}, its level $L$
+for Protection, $2L$ for Fire Protection against fire, $3L$ for Feather Falling against falls, $2L$ for Blast
+Protection against explosions and $2L$ for Projectile Protection against projectiles, and nothing against damage that
+harms creative players (the void). Four pieces of Protection IV thus give 16, i.e.\ 64\,\% less damage; Feather
+Falling IV on top of that reaches the cap of 20 (80\,\%) for falls.
+
+\begin{deviation}{blast protection knockback}
+The fire-time and blast knockback reductions ($-15\,\%$ per level) have the 1.12 form, but the blast one is never
+applied (Section~\ref{sec:ent-explosions}).
+\end{deviation}
+
+\subsection{Potion effects}
+
+The effect registry in \src{potion.c} is \java{Potion.registerPotions}. Attribute modifiers are multiplied by
+$a+1$ for amplifier $a$ and are applied and removed only on the server world, like
+\java{EntityLivingBase.onNewPotionEffect}.
+
+\begin{longtable}{@{}rlllp{0.4\linewidth}@{}}
+\caption{Potion effects. B = harmful, I = instant; modifiers are per level.}\label{tab:ent-potions}\\
+\toprule
+\textbf{Id} & \textbf{Name} & \textbf{Colour} & \textbf{Flags} & \textbf{Modifier or action} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Id} & \textbf{Name} & \textbf{Colour} & \textbf{Flags} & \textbf{Modifier or action} \\
+\midrule
+\endhead
+1 & speed & \texttt{7CAFC6} & & movement speed $+20\,\%$ (op 2) \\
+2 & slowness & \texttt{5A6C81} & B & movement speed $-15\,\%$ (op 2) \\
+3 & haste & \texttt{D9C043} & & attack speed $+10\,\%$ (op 2); dig speed \\
+4 & mining\_fatigue & \texttt{4A4217} & B & attack speed $-10\,\%$ (op 2); dig speed \\
+5 & strength & \texttt{932423} & & attack damage $+3$ (op 0) \\
+6 & instant\_health & \texttt{F82423} & I & heal $4 \ll a$ (damage to undead) \\
+7 & instant\_damage & \texttt{430A09} & B, I & magic damage $6 \ll a$ (heal undead) \\
+8 & jump\_boost & \texttt{22FF4C} & & jump $+0.1(a+1)$, fall distance $-(a+1)$ \\
+9 & nausea & \texttt{551D4A} & B & client screen warp \\
+10 & regeneration & \texttt{CD5CAB} & & heal 1 every $50 \gg a$ ticks \\
+11 & resistance & \texttt{99453A} & & damage $-20\,\%$ per level \\
+12 & fire\_resistance & \texttt{E49A3A} & & ignore fire damage \\
+13 & water\_breathing & \texttt{2E5299} & & no air loss \\
+14 & invisibility & \texttt{7F8392} & & hidden; detection range $\times 0.7\max(0.1, \textit{armour worn})$ \\
+15 & blindness & \texttt{1F1F23} & B & fog; no critical hits \\
+16 & night\_vision & \texttt{1F1FA1} & & light map \\
+17 & hunger & \texttt{587653} & B & exhaustion $0.005(a+1)$ per tick \\
+18 & weakness & \texttt{484D48} & B & attack damage $-4$ (op 0) \\
+19 & poison & \texttt{4E9331} & B & 1 magic damage every $25 \gg a$ ticks, not below 1 health \\
+20 & wither & \texttt{352A27} & B & 1 wither damage every $40 \gg a$ ticks \\
+21 & health\_boost & \texttt{F87D23} & & max health $+4$ (op 0); health clamped on removal \\
+22 & absorption & \texttt{2552A5} & & $4(a+1)$ absorption \\
+23 & saturation & \texttt{F82423} & I & food $+(a+1)$, saturation $+2(a+1)$ every tick \\
+24 & glowing & \texttt{94A061} & & outline \\
+25 & levitation & \texttt{CEFFFF} & B & rise towards $0.05(a+1)$ per tick \\
+26 & luck & \texttt{339900} & & luck $+1$ \\
+27 & unluck & \texttt{C0A44D} & B & luck $-1$ \\
+\bottomrule
+\end{longtable}
+
+An interval of 0 ($a$ large enough) fires every tick; the instant effects fire while their duration is at least 1,
+so a saturation effect from a command feeds every tick. Undead mobs cannot receive Regeneration or Poison, and the
+wither and the dragon no effect at all. \java{PotionEffect.combine} takes the new amplifier and duration when the amplifier
+is higher, the longer duration at an equal amplifier, and otherwise only makes an ambient effect non-ambient; the modifiers are removed and re-applied
+at the new amplifier.
+
+Each tick every active effect performs its action when ready and counts down; at 0 it is removed. The particle
+colour is the average of the RGB colours of the effects that show particles, each weighted by $a+1$ (3694022,
+\texttt{385DC6}, when there are none); particles appear on half the ticks (one in fifteen for invisible entities, a
+further one in five and fainter when every effect is ambient, as from a beacon). Effects are saved as
+\texttt{ActiveEffects}; a negative amplifier reads as 0 and \texttt{ShowParticles} defaults to true.
+
+\java{PotionType} lists every 1.12 potion; the durations in ticks are:
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Potion} & \textbf{Normal} & \textbf{Long} & \textbf{Strong (II)} \\
+\midrule
+\endhead
+night vision, invisibility, fire resistance, water breathing & 3600 & 9600 & --- \\
+leaping, swiftness, strength & 3600 & 9600 & 1800 \\
+slowness, weakness & 1800 & 4800 & --- \\
+poison & 900 & 1800 & 432 \\
+regeneration & 900 & 1800 & 450 \\
+healing, harming & instant & --- & instant \\
+luck & 6000 & --- & --- \\
+water, mundane, thick, awkward & no effect & & \\
+\bottomrule
+\end{longtable}
+
+Drinking applies the type's effects and the stack's \texttt{CustomPotionEffects}; milk clears all effects. Splash
+potions (\src{potion.c}) affect living entities within 4 blocks of the impact with a factor $1 - d/4$ (1 for the
+entity hit directly): instant effects heal or harm $\lfloor k \cdot (4 \ll a) + 0.5\rfloor$ or
+$\lfloor k \cdot (6 \ll a) + 0.5 \rfloor$, other effects get $k$ times their duration and are skipped below 20 ticks.
+A splashed water bottle puts out fire at the impact face and its four horizontal neighbours and hurts endermen and
+blazes. Lingering potions leave an area effect cloud (Section~\ref{sec:ent-misc}).
+
+\subsection{Jumping, swimming and climbing}
+
+\java{EntityLivingBase.jump} sets the vertical motion to the type's jump motion (0.42 by default), adds $0.1(a+1)$
+for Jump Boost, and while sprinting pushes 0.2 along the facing direction. A mob jumps when its jump flag is set and
+it is on the ground and has waited 10 ticks since the last jump; in water or lava the jump flag adds 0.04 per tick
+instead (the magma cube $0.22 + 0.05\,\textit{size}$ in lava). Horizontal motion below 0.003 is zeroed first, as in
+\java{onLivingUpdate}.
+
+\subsection{Elytra}
+
+\java{EntityLivingBase} flag 7 is \texttt{fall\_flying}. A player starts gliding when jump is pressed in the air,
+not riding, falling, not flying and wearing an elytra with at least two durability left. The glide is the branch of
+\java{travel} for flag 7, ported formula for formula: with pitch $\theta$, look vector $\ell$ and horizontal speed
+$v$,
+
+\begin{enumerate}[nosep]
+  \item the fall distance is held at 1 while falling slower than 0.5;
+  \item $c = \cos^2\theta \cdot \min(1, |\ell|/0.4)$ and the vertical motion gains $-0.08 + 0.06c$;
+  \item when falling, $-0.1c$ of the vertical motion is converted to horizontal motion along the look;
+  \item when looking up, $u = 0.04\,v \sin(-\theta)$ is taken from the horizontal motion and $3.2u$ added to the
+        vertical motion;
+  \item the horizontal motion turns towards the look direction by 10\,\% per tick;
+  \item drag 0.99 horizontally and 0.98 vertically, then \java{move};
+  \item losing more than 0.3 of horizontal speed in a collision deals $10\,\Delta v - 3$ \texttt{flyIntoWall} damage;
+        landing ends the glide.
+\end{enumerate}
+
+The elytra loses one durability every 20 ticks of flight. A firework rocket used while gliding boosts the player
+(Section~\ref{sec:ent-misc}). The local player's gliding sound fades in over 20 ticks after a silent 20 and follows
+the speed.
+
+\begin{deviation}{elytra trigonometry and enchantment slots}
+The glide uses the C library's sine and cosine; vanilla uses the 65536-entry lookup table of \java{MathHelper}. The
+difference is below $10^{-4}$ per tick and only shows over very long glides. Depth Strider and Respiration are read
+from every armour slot rather than the boots or helmet, which only matters for enchantments applied by command.
+\end{deviation}
+
+\section{Damage sources and combat}
+
+\subsection{Damage sources}
+
+A \texttt{DamageSource} (\src{entity.h}) has a type id, the vanilla \texttt{damageType} name, the immediate and the
+true source entity, a flag set and the exhaustion it causes (\java{getHungerDamage}). The static sources of
+\java{DamageSource} are:
+
+\begin{longtable}{@{}p{0.5\linewidth}p{0.3\linewidth}r@{}}
+\toprule
+\textbf{Name} & \textbf{Flags} & \textbf{Exhaustion} \\
+\midrule
+\endhead
+\texttt{inFire}, \texttt{lava}, \texttt{hotFloor} & fire & 0.1 \\
+\texttt{onFire} & fire, bypasses armour & 0 \\
+\texttt{lightningBolt}, \texttt{cactus}, \texttt{anvil}, \texttt{fallingBlock} & --- & 0.1 \\
+\texttt{fall}, \texttt{inWall}, \texttt{cramming}, \texttt{drown}, \texttt{flyIntoWall}, \texttt{generic},
+  \texttt{wither}, \texttt{dragonBreath} & bypasses armour & 0 \\
+\texttt{outOfWorld} & bypasses armour, hurts creative players & 0 \\
+\texttt{starve} & bypasses armour, absolute & 0 \\
+\texttt{magic} & bypasses armour, magic & 0 \\
+\texttt{explosion} & explosion, difficulty scaled & 0.1 \\
+\texttt{fireworks} & explosion & 0.1 \\
+\bottomrule
+\end{longtable}
+
+The entity sources are \texttt{mob} and \texttt{player} (melee, exhaustion 0.1), \texttt{arrow}, \texttt{thrown}
+and \texttt{fireball} (projectile; a fireball without a shooter is \texttt{onFire}), \texttt{indirectMagic}
+(potions, fangs, guardian beams; bypasses armour), \texttt{thorns}, \texttt{explosion.player} (an explosion placed by
+a living entity) and the llama's spit (an indirect \texttt{mob} projectile). As in
+\java{EntityDamageSource.isDifficultyScaled}, a source is difficulty scaled when the entity that deals it is living
+and not a player, so mob hits, mob thorns and mob explosions scale with difficulty while arrows, thrown items,
+fireballs, potions and fangs do not.
+
+\subsection{Player attacks}
+
+\texttt{player\_attack\_entity} is \java{EntityPlayer.attackTargetEntityWithCurrentItem}:
+
+\begin{enumerate}[nosep]
+  \item The cooldown period is $20/\textit{attackSpeed}$ ticks and the strength
+        $s = \mathrm{clamp}((t + 0.5)/\textit{period}, 0, 1)$, $t$ being the ticks since the last swing (reset by
+        the swing, a miss, and changing the held item).
+  \item The base damage is the attack damage attribute; the enchantment bonus is Sharpness $1 + 0.5(L-1)$ (i.e.\
+        $0.5L + 0.5$), Smite $2.5L$ against undead or Bane of Arthropods $2.5L$ against arthropods. The base is
+        multiplied by $0.2 + 0.8s^2$ and the bonus by $s$.
+  \item A strong hit is $s > 0.9$. A strong sprinting hit adds one knockback level and stops the sprint.
+  \item A critical hit needs a strong hit while falling, off the ground, not on a ladder, not in water, not blind,
+        not riding, not sprinting, against a living target; it multiplies the base damage by 1.5.
+  \item A sweep needs a strong hit that is neither critical nor a sprint knockback, on the ground, having moved less
+        than the land speed this tick, with a sword.
+  \item Fire Aspect sets an unburnt target alight for one second before the hit, so it counts as burning.
+  \item On a successful hit: knockback $0.5 \times$ level; the sweep hits every other living entity within the
+        target's box grown by $(1, 0.25, 1)$ and 3 blocks of the player for $1 + r\,f$ with Sweeping Edge ratio
+        $r = 1 - 1/(L+1)$ and knockback 0.4, with the sweep sound and particle; crit, strong or weak sounds; thorns,
+        Bane's Slowness IV for $20 + \texttt{nextInt}(10L)$ ticks, the item's \java{hitEntity} wear; Fire Aspect
+        $4L$ seconds; damage indicator particles, one per two points above 2; the \texttt{damageDealt} statistic;
+        exhaustion 0.1.
+  \item On a miss, the \texttt{nodamage} sound, and the fire from step 6 is put out.
+\end{enumerate}
+
+Sweeps hit the player's own pets: only scoreboard teams exempt an entity in vanilla, and there are none. Mobs attack
+through \java{EntityMob.attackEntityAsMob}: the attack damage attribute plus the weapon's bonus, knockback
+$0.5 \times$ level (slowing the attacker to 0.6 of its speed), Fire Aspect, and the target's thorns. An axe that lands on
+a shield user who is not blocking has a $25\,\% + 5\,\%$ per Efficiency level chance to put the shield on cooldown.
+
+\begin{deviation}{attack particles}
+The crit particles are one burst of 16; vanilla's particle emitter repeats for three ticks. The damage indicator
+particles have no vertical velocity; vanilla's have a Gaussian spread of 0.2 on every axis. Clicking a target that
+cannot be attacked (an item or experience orb) also resets the attack cooldown.
+\end{deviation}
+
+\subsection{Shields}
+\label{sec:ent-shields}
+
+A shield blocks when it has been raised in the active hand for at least 5 ticks, the damage is positive and not
+armour-bypassing, and the attacker is in front: the horizontal vector to it has a positive dot product with the look
+vector. A blocked hit deals no damage; a hit of 3 or more damages the shield by $1 + \lfloor f \rfloor$ (breaking it
+with \texttt{item.shield.break}); a living melee attacker is knocked back by 0.5; and an axe always disables the
+shield (\java{EntityPlayer.disableShield}): a 100-tick cooldown on the shield item, the shield lowered, and the break
+sound. The item cooldown tracker (\java{CooldownTracker}, per player) also holds the 20-tick ender pearl and chorus
+fruit cooldowns; an item on cooldown does nothing when used.
+
+\subsection{Thorns}
+
+\java{EnchantmentThorns.onUserHurt} runs once per enchanted equipment stack of the victim, and once more for the
+victim's main hand when the attacker is a player (a vanilla quirk of \java{applyThornEnchantments}): with chance
+$0.15L$ the attacker takes $L - 10$ damage for $L > 10$, otherwise $1 + \texttt{nextInt}(4)$, as \texttt{thorns}
+damage; a random enchanted armour piece loses 3 durability on a hit and 1 on a miss. A guardian's spikes deal their
+own 2 points of thorns damage to a melee attacker while it is not moving.
+
+\subsection{Explosions}
+\label{sec:ent-explosions}
+
+The entity half of \java{Explosion.doExplosionA} (\src{explosion.c}) takes every entity except the exploder in the
+box of twice the power around the centre, and for those within that distance computes the exposure (the fraction
+of rays from points of the entity's box that reach the centre, \java{getBlockDensity}) and
+$i = (1 - d/2p) \times \textit{exposure}$. The entity takes $\lfloor (i^2 + i)/2 \times 7 \times 2p + 1 \rfloor$
+explosion damage and is pushed by $i$ along the direction from the centre to its eyes. The damage source is
+\texttt{explosion.player} naming the exploder when that is living (creeper, ghast fireball's shooter, wither), plain
+\texttt{explosion} otherwise. Spectators and flying creative players are not pushed.
+
+\begin{deviation}{explosions and entities}
+Blast Protection's knockback reduction ($-15\,\%$ per level, \java{EnchantmentProtection.getBlastDamageReduction})
+is never applied, so mobs in blast-protection armour are thrown as far as unarmoured ones (a vanilla player's own
+knockback is not reduced either, because the client applies the unreduced value from the packet). Invisible armour
+stands are not immune. Primed TNT does not remember who lit it, so its explosion is always plain
+\texttt{explosion}: a TNT death reads ``blew up'' rather than ``was blown up by'' the player, and a mob killed by
+player-lit TNT drops no player-kill experience or loot.
+\end{deviation}
+
+\subsection{Death messages}
+
+\java{CombatTracker} (\src{combat.c}) records every hit with the source, the health, the damage, the fall distance
+and whether the victim was on a ladder, vines or in water. The message picks the most relevant entry the vanilla way
+--- the largest fall of more than 5 blocks, or the entry whose fall context was set --- and the attacker that dealt
+most damage (a player that dealt at least a third of that wins); it produces \texttt{death.attack.<type>}, its
+\texttt{.player} variant when the victim was last fighting someone, its \texttt{.item} variant for a named weapon,
+and the \texttt{death.fell.accident.*}, \texttt{assist}, \texttt{finish} and \texttt{killer} forms. The tracker is
+reset after 100 ticks out of combat (300 in combat). A tamed pet's death message is sent to its owner.
+
+\begin{deviation}{death message text}
+Messages are plain text: the names are captured when the damage is taken, and the \texttt{[item]} of a named weapon
+has no hover tooltip. The tracker entry is recorded before the health is lowered (vanilla records it after), which
+only changes whether a lethal first hit counts as ``in combat''.
+\end{deviation}
+
+\section{Experience}
+
+A player's level bar needs $7 + 2L$ points below level 15, $37 + 5(L - 15)$ below 30 and $112 + 9(L - 30)$ above
+(\java{xpBarCap}); \java{addExperience} adds to the bar and to \texttt{XpTotal} and levels up as often as needed;
+every fifth level plays the level-up sound at volume $0.75\min(L/30, 1)$.
+
+Mobs give \java{getExperiencePoints}: animals and water mobs $1 + \texttt{nextInt}(3)$ (from the world generator),
+other mobs their \texttt{experienceValue} plus $1 + \texttt{nextInt}(3)$ for each equipment slot that holds an item
+with a drop chance of at most 1; baby zombies 2.5 times as much. Experience drops only if the mob was hit by a player
+in the last 100 ticks, can drop loot (a monster, or not a baby) and \texttt{doMobLoot} is true. Breeding gives
+$1 + \texttt{nextInt}(7)$, a trade $3 + \texttt{nextInt}(4)$ (+5 when it unlocks new trades), bottles o' enchanting
+$3 + \texttt{nextInt}(5) + \texttt{nextInt}(5)$, the dragon 12000 the first time and 500 afterwards, smelting and
+fishing their own amounts.
+
+Experience is spawned as orbs split into the sizes of \java{EntityXPOrb.getXPSplit}: 2477, 1237, 617, 307, 149, 73,
+37, 17, 7, 3 and 1. An orb (\src{mobs\_misc.c}) falls at 0.03 per tick with drag 0.98, bounces in lava, lives 6000
+ticks, and flies towards the nearest player within 8 blocks with an acceleration of $(1 - d/8)^2 \times 0.1$.
+A player collects one orb every 2 ticks; Mending repairs 2 durability per point from a random damaged mending item in
+the hands or armour before the rest goes to the bar.
+
+\begin{deviation}{Mending choice}
+Vanilla picks a random item with Mending among all equipment and gives it nothing if it is undamaged; here the pick
+is among damaged Mending items only, so a damaged item is repaired even when an undamaged Mending item is also worn.
+\end{deviation}
+
+\section{Death and drops}
+\label{sec:ent-death}
+
+\java{EntityLivingBase.onDeath} tells the killer (\java{onKillEntity}: the wither's healing, the zombie's villager
+conversion, statistics and advancements), then, for a monster or an adult, with \texttt{doMobLoot}, drops the loot.
+\java{dropLoot} evaluates the entity's \texttt{DeathLootTable} (with its seed) or the type's table through the loot
+system of Chapter~\ref{ch:items}, passing the killer player and its luck when the mob was recently hit by a player;
+types without a table use their own \java{dropFewItems} (the wither's nether star). Then \java{dropEquipment}: for
+the slots in the order main hand, off hand, feet, legs, chest, head, an item without Curse of Vanishing drops when
+its chance exceeds 1 (items the mob picked up or was given by a dispenser), or when the mob was hit by a player and
+$\texttt{nextFloat} - 0.01\,\textit{looting} < \textit{chance}$ (0.085 by default); a damageable item that was not
+guaranteed drops with random wear. After 20 ticks of the death animation the experience is dropped, the entity is
+removed and 20 poof particles appear.
+
+The per-mob loot is listed with the mobs. The player's death is described in Section~\ref{sec:ent-player} and
+Chapter~\ref{ch:world}.
+
+\section{Artificial intelligence}
+
+\subsection{The task runner}
+
+A vanilla \java{EntityAIBase} subclass becomes an \texttt{AITaskClass} (\src{entity\_internal.h}): a name, the default
+mutex bits and six functions (\java{shouldExecute}, \java{shouldContinueExecuting} --- defaulting to
+\java{shouldExecute} --- \java{isInterruptible}, \java{startExecuting}, \java{resetTask}, \java{updateTask}). A
+running task is an \texttt{AITask}, which merges vanilla's \java{EntityAITaskEntry} (priority, mutex, running) with
+the task object: generic parameter fields (speeds, distances, chances, flags, a target class filter, a predicate,
+tempt items) and scratch state (targets, path, timers, positions). Mob files set the parameters on the returned task
+and may add hooks (a melee attack override, an extra start condition) or define their own classes for vanilla's inner
+tasks. Each mob has two lists, \texttt{tasks} and \texttt{targetTasks}, filled by its \texttt{construct}, in the
+order and with the priorities of its \java{initEntityAI}.
+
+\texttt{ai\_tasks\_update} is \java{EntityAITasks.onUpdateTasks} with \texttt{tickRate} 3. Every third tick it walks
+the tasks in registration order: a running task that can no longer run (\texttt{canUse} fails or
+\java{shouldContinueExecuting} is false) is reset; an idle task whose \texttt{canUse} and \java{shouldExecute} pass is
+started. On the other ticks only \java{shouldContinueExecuting} is checked. Every tick, \java{updateTask} runs for
+the running tasks in the order they started. \texttt{canUse} is vanilla's: a task may run if no disabled control flag
+overlaps its mutex bits and, for every other running task, either the two share no mutex bit or the new task has a
+strictly higher priority (a smaller number) and the other is interruptible. The mutex bits are 1 (move), 2 (look) and
+4 (jump or swim). Every five ticks \java{EntityLiving.onUpdate} disables bits 1, 2 and 4 while the mob is steered
+by a mob riding it (a skeleton horseman's horse) and bit 4 while it sits in a boat.
+
+The AI step of a mob (\java{updateEntityActionState}) runs, in order: the idle counter and despawn check, the senses
+cache reset, the target tasks, the tasks, the navigator, \java{updateAITasks} of the type, the rider's path handed to
+its mount, and the move, look and jump helpers.
+
+\subsection{Tasks}
+
+\begin{longtable}{@{}p{0.29\linewidth}cp{0.57\linewidth}@{}}
+\caption{The generic AI tasks (\src{entity\_ai.c}); M = mutex bits.}\\
+\toprule
+\textbf{Vanilla class} & \textbf{M} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Vanilla class} & \textbf{M} & \textbf{Behaviour} \\
+\midrule
+\endhead
+\java{Swimming} & 4 & jump with chance 0.8 in water or lava; lets the navigator float \\
+\java{Wander}, \java{WanderAvoidWater} & 1 & while idle less than 100 ticks, one in 120 (or the given chance):
+  a random target 10 blocks around, 7 up and down; the avoid-water variant prefers land (15/7 when in water) \\
+\java{WanderAvoidWaterFlying} & 1 & parrots: land 15/15 over water, else a tree top within 3 blocks \\
+\java{LookIdle} & 3 & chance 0.02: look in a random direction for $20 + \texttt{nextInt}(20)$ ticks \\
+\java{WatchClosest} (\java{2}) & 2 (3) & chance 0.02: watch the nearest entity of a class within a distance for
+  $40 + \texttt{nextInt}(40)$ ticks \\
+\java{Panic} & 1 & when hurt or burning: run to water within 5 blocks when burning, else a random spot 5/4 away \\
+\java{Mate} & 3 & in love: find a partner within 8, breed after 60 ticks together \\
+\java{Tempt} & 3 & follow a player within 10 holding a tempting item; stop at 2.5; 100-tick cooldown; some mobs are
+  scared off by sudden player movement \\
+\java{FollowParent} & 0 & a baby follows the nearest adult of its class between 3 and 16 blocks \\
+\java{EatGrass} & 7 & one in 1000 (50 for a lamb): eat the grass below or in front for 40 ticks \\
+\java{AttackMelee} & 3 & path to the target, re-path every $4$--$10$ ticks (longer when far), hit every 20 ticks
+  within $(2w)^2 + w_t$; the zombie variant raises its arms \\
+\java{AttackRanged} & 3 & ranged attack every $\lfloor f(\max - \min) + \min\rfloor$ ticks once seen for 20 ticks \\
+\java{AttackRangedBow} & 3 & skeletons: strafe after 20 ticks in sight, back off inside a quarter of the range,
+  shoot after drawing for 20 ticks \\
+\java{AvoidEntity} & 1 & flee from a class within a distance to a spot 16/7 away, faster when within 7 \\
+\java{LeapAtTarget} & 5 & one in five, target 2--4 blocks away: leap with the given upward motion \\
+\java{MoveTowardsRestriction} & 1 & back towards the home area \\
+\java{MoveTowardsTarget} & 1 & towards the attack target within a distance \\
+\java{FleeSun} & 1 & a burning undead under the open sky by day finds a spot out of the sky within 10 blocks \\
+\java{RestrictSun} & 0 & paths avoid the open sky by day while bare-headed \\
+\java{HurtByTarget} & 1 & target the attacker, optionally alerting mobs of its class within the follow range
+  (10 vertically); forget after 300 unseen ticks \\
+\java{Nearest\allowbreak{}Attackable\allowbreak{}Target} & 1 & one in 10 (or the given chance): the nearest entity of a class within the
+  follow range (4 vertically); sneaking players count at 0.8 of the range, invisible ones less, wearing the mob's
+  own head halves it \\
+\java{TargetNonTamed} & 1 & as above while untamed \\
+\java{Find\allowbreak{}Entity\allowbreak{}Nearest\allowbreak{}Player}, \java{Find\allowbreak{}Entity\allowbreak{}Nearest} & 0 &
+  slimes (players and iron golems) and ghasts (players) target the nearest within the follow range \\
+\java{Sit} & 5 & a tamed mob told to sit \\
+\java{FollowOwner}, \java{FollowOwnerFlying} & 3 & follow the owner beyond a distance, teleport next to it beyond
+  12 blocks \\
+\java{OwnerHurtByTarget}, \java{OwnerHurtTarget} & 1 & defend and assist the owner \\
+\java{Beg} & 2 & wolves: tilt the head at a player holding a bone or meat \\
+\java{OpenDoor}, \java{RestrictOpenDoor} & 0 & open a wooden door on the path for 20 ticks; villagers stay in at
+  night \\
+\java{BreakDoor} & 0 & zombies on hard with \texttt{mobGriefing}: break a wooden door in 240 ticks \\
+\java{MoveIndoors}, \java{MoveThroughVillage} & 1 & villager movement between doors \\
+\java{CreeperSwell} & 1 & swell within 3 blocks, stop beyond 7 or out of sight \\
+\java{OcelotAttack}, \java{OcelotSit} & 3, 5 & ocelot attack; sit on chests, lit furnaces and beds \\
+\java{LookAtVillager}, \java{DefendVillage}, \java{FollowGolem} & 3, 1, 3 & iron golem and village children \\
+\java{Play}, \java{VillagerMate}, \java{HarvestFarmland} & 1, 3, 5 & villager life \\
+\java{TradePlayer}, \java{LookAtTradePlayer}, \java{VillagerInteract} & 5, 2, 3 & trading; sharing food \\
+\java{RunAroundLikeCrazy} & 1 & taming an untamed horse by riding it \\
+\java{SkeletonRiders} & 0 & the skeleton trap horse \\
+\java{Follow} & 3 & parrots follow other mobs \\
+\java{LandOnOwnersShoulder} & 0 & parrots; not interruptible once seated \\
+\java{LlamaFollowCaravan} & 1 & llamas follow the llama in front \\
+\bottomrule
+\end{longtable}
+
+The inner task classes of the mobs (the enderman's stare and block tasks, the blaze, ghast and guardian attacks, the
+slime's hop and float, the silverfish summon and hide, the vex, evoker and illusioner spells, the shulker peek and
+attack, the rabbit's farm raid and panic, the llama's and polar bear's targets, the squid's swim, the wither's
+do-nothing) are defined in the mob files with the same shape and run in the same runner. The target tasks share
+\java{EntityAITarget}: the target must stay within the follow range and in sight (forgotten after 60 unseen ticks
+unless the task says otherwise), and a ``nearby only'' task re-checks every $10 + \texttt{nextInt}(5)$ ticks that a
+path ends within 1.5 blocks of the target.
+
+\subsection{Helpers and senses}
+
+\java{EntityMoveHelper} has the actions wait, move-to (turn at most 90 degrees per tick towards the point and set the
+forward speed; jump when the point is higher than the step height and within the mob's width), strafe (used by
+skeletons; falls back to forward movement when the strafe target is not walkable) and jumping. The flying helper
+(parrots) limits yaw and pitch to 10 degrees per tick and uses the flying speed in the air. Ghasts, slimes, guardians,
+vexes and rabbits have their own helpers. \java{EntityLookHelper} turns the head towards its point at the given yaw
+and pitch speeds (10 and 40 by default) and otherwise back towards the body; while the mob has a path the head stays
+within 75 degrees of the body. \java{EntityBodyHelper} turns the body with the movement, and when idle lets it
+follow the head after 10 ticks. \java{EntitySenses} caches the ``can see'' answers (a ray from eye to eye) for one AI
+tick.
+
+\begin{deviation}{AI details}
+There are no scoreboard teams, so a target task never ends because the target joined the mob's team, and teams
+never protect an entity from being targeted. A rider hands its mount a copy of its path instead of the same object,
+so the two advance through it separately (visible only on jockeys). The senses cache holds 16 entries per answer
+(beyond that the answer is recomputed, not cached) and at most 64 tasks can run at once; neither limit is reached by
+any vanilla mob.
+\end{deviation}
+
+\section{Path finding}
+
+\subsection{Node types}
+
+\texttt{PathNodeType} and its malus table are vanilla's:
+
+\begin{longtable}{@{}lr@{\hspace{3em}}lr@{}}
+\toprule
+\textbf{Type} & \textbf{Malus} & \textbf{Type} & \textbf{Malus} \\
+\midrule
+\endhead
+BLOCKED & $-1$ & DANGER\_FIRE & 8 \\
+OPEN & 0 & DAMAGE\_FIRE & 16 \\
+WALKABLE & 0 & DANGER\_CACTUS & 8 \\
+TRAPDOOR & 0 & DAMAGE\_CACTUS & $-1$ \\
+FENCE & $-1$ & DANGER\_OTHER & 8 \\
+LAVA & $-1$ & DAMAGE\_OTHER & $-1$ \\
+WATER & 8 & DOOR\_OPEN & 0 \\
+RAIL & 0 & DOOR\_WOOD\_CLOSED & $-1$ \\
+ & & DOOR\_IRON\_CLOSED & $-1$ \\
+\bottomrule
+\end{longtable}
+
+A negative malus is impassable. Mobs override single entries (\java{setPathPriority}): endermen avoid water ($-1$),
+blazes treat water as impassable, lava as 8 and fire as free, chickens do not mind water (0), and following owners
+and parrots set water to 0 while they follow.
+
+\java{WalkNodeProcessor} classifies a block (\java{getPathNodeTypeRaw}): air is OPEN; trapdoors and lily pads
+TRAPDOOR; fire DAMAGE\_FIRE; cactus DAMAGE\_CACTUS; doors by material and state; rails RAIL; fences, walls and closed
+gates FENCE; water WATER; lava LAVA; other passable blocks OPEN; everything else BLOCKED. An OPEN block above a solid
+block becomes WALKABLE, above fire or magma DAMAGE\_FIRE, above cactus DAMAGE\_CACTUS; a WALKABLE block next to fire
+or cactus becomes DANGER\_FIRE or DANGER\_CACTUS. For a mob wider than a block the types of its whole footprint
+($\lfloor w+1\rfloor \times \lfloor h+1\rfloor \times \lfloor w+1\rfloor$) are combined: any fence wins, then the first
+impassable type, then the most expensive. A closed wooden door is walkable for a mob that can open and enter doors,
+an open door blocked for one that cannot enter them, and a rail counts as a fence unless the mob stands on rails.
+
+The neighbours of a point are the four horizontal directions, then the four diagonals (a diagonal only when both
+adjacent sides are open or costly). A neighbour may be up to the step height higher --- one block for most mobs ---
+when the floor rises by at most 1.125 and the head room is free; an open neighbour is followed down while the mob
+could fall that far: 3 blocks without a target, and with one $3 + \max(0, \lfloor h - 0.33\,h_{\max}\rfloor -
+4(3 - \textit{difficulty}))$ (a creeper with a target: $3 + h - 1$).
+
+\java{FlyingNodeProcessor} uses all 6 faces and the 12 edge diagonals, adds 1 to the cost of walkable nodes so
+fliers prefer the air, and treats the air over lava, magma and fire as DAMAGE\_FIRE. \java{SwimNodeProcessor} accepts
+only points whose whole box is water and uses the 6 faces.
+
+\subsection{The search}
+
+\java{PathFinder.findPath} is an A* search over those nodes with a binary heap (\java{PathHeap}, ported
+operation by operation): at most 199 nodes are expanded, the step cost is the Manhattan distance plus the malus, the
+heuristic the Manhattan distance to the target plus the malus, and a node is only accepted within the follow range of
+the start and of the target. If the target is not reached, the path leads to the point closest to it; if that is the
+start, there is no path.
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Navigator} & \textbf{Behaviour} \\
+\midrule
+\endhead
+ground & the default: moves an air target down to the ground and a solid one up, starts from the water surface for
+  swimmers, can enter doors; a path point is reached within $w/2$ (or $0.75 - w/2$ for small mobs); corners are cut
+  when the straight line is safe to walk; in sunlight-avoiding mobs the path is cut before the first open-sky point \\
+climber & spiders: as ground, and with no path walks straight at the target block and climbs \\
+swimmer & guardians and squid: looks up to 6 points ahead when there is a clear line \\
+flying & parrots: goes straight to the next point unless blocked \\
+\bottomrule
+\end{longtable}
+
+A navigator that has not moved 1.5 blocks in 100 ticks, or has spent three times the expected time on one point,
+drops its path. \java{PathWorldListener}: when a block's collision box changes near the remaining part of a path, the
+path is recomputed at once if the last recomputation was more than 20 ticks ago, otherwise at the next opportunity.
+
+\begin{deviation}{path finding}
+The stuck timeout counts world ticks at 50\,ms each instead of reading the system clock, so it differs only when the
+server lags. The search reads the live world instead of a \java{ChunkCache} copy; inside the search range the result
+is the same. The point table is keyed by exact coordinates instead of vanilla's lossy hash, whose collisions are at
+least 128 blocks apart and never within one search. \java{EntityAIBreakDoor} computes the breaking progress but no
+crack is drawn on the door. The node pool holds 65536 points, far more than 199 expansions can create.
+\end{deviation}
+
+\section{Mobs}
+\label{sec:ent-mobs}
+
+\subsection{Common behaviour}
+
+\java{EntityLiving.onInitialSpawn} gives every mob a follow-range bonus of a Gaussian $\times 5\,\%$ (operation 1)
+and a 5\,\% chance to be left-handed. \java{setEquipmentBasedOnDifficulty} gives armour with chance $0.15c$ ($c$ the
+clamped regional difficulty): the tier is $\texttt{nextInt}(2)$ raised by three separate 9.5\,\% chances (leather,
+gold, chain, iron, diamond), filling feet to head and stopping after each piece with chance 0.25 (0.1 on hard).
+\java{setEnchantmentBasedOnDifficulty} enchants the main hand with chance $0.25c$ and each armour piece with chance
+$0.5c$ at level $5 + c \cdot \texttt{nextInt}(18)$. Mobs that can pick up loot swap in better weapons and armour
+(\java{updateEquipmentIfNeeded}); a picked-up item always drops and makes the mob persistent. Monsters need a light
+level test to spawn and deal their attack damage through \java{EntityMob.attackEntityAsMob}; undead mobs are hurt by
+Instant Health and healed by Instant Damage and cannot be poisoned or regenerate. Unless noted otherwise a mob's loot
+table is \texttt{minecraft:entities/<name>} (the iron golem's is \texttt{entities/iron\_golem}, the mooshroom's
+\texttt{entities/mushroom\_cow}).
+
+\subsection{Monsters}
+
+\begin{longtable}{@{}p{0.2\linewidth}rllp{0.21\linewidth}r@{}}
+\caption{Monster attributes (speed is the movement speed attribute; follow range 16 unless given; XP is
+\texttt{experienceValue}).}\\
+\toprule
+\textbf{Mob} & \textbf{Health} & \textbf{Speed} & \textbf{Damage} & \textbf{Other} & \textbf{XP} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Mob} & \textbf{Health} & \textbf{Speed} & \textbf{Damage} & \textbf{Other} & \textbf{XP} \\
+\midrule
+\endhead
+zombie, husk, zombie villager & 20 & 0.23 & 3 & armour 2, follow 35, reinforcement chance to 0.1 & 5 \\
+zombie pigman & 20 & 0.23 & 5 & armour 2, follow 35 & 5 \\
+giant & 100 & 0.5 & 50 & no AI & 5 \\
+skeleton, stray & 20 & 0.25 & 2 & & 5 \\
+wither skeleton & 20 & 0.25 & 4 & & 5 \\
+creeper & 20 & 0.25 & --- & & 5 \\
+spider & 16 & 0.3 & 2 & & 5 \\
+cave spider & 12 & 0.3 & 2 & & 5 \\
+enderman & 40 & 0.3 & 7 & follow 64 & 5 \\
+silverfish & 8 & 0.25 & 1 & & 5 \\
+endermite & 8 & 0.25 & 2 & & 3 \\
+witch & 26 & 0.25 & --- & & 5 \\
+blaze & 20 & 0.23 & 6 & follow 48 & 10 \\
+ghast & 10 & --- & --- & follow 100 & 5 \\
+slime & $s^2$ & $0.2 + 0.1s$ & $s$ if $s > 1$ & & $s$ \\
+magma cube & $s^2$ & $0.2 + 0.1s$ & $s + 2$ & armour $3s$ & $s$ \\
+guardian & 30 & 0.5 & 6 & & 10 \\
+elder guardian & 80 & 0.3 & 8 & & 10 \\
+shulker & 30 & --- & --- & armour $+20$ while closed & 5 \\
+vex & 14 & --- & 4 & & 3 \\
+evoker & 24 & 0.5 & --- & follow 12 & 10 \\
+vindicator & 24 & 0.35 & 5 & follow 12 & 5 \\
+illusioner & 32 & 0.5 & --- & follow 18 & 5 \\
+wither & 300 & 0.6 & --- & armour 4, follow 40 & 50 \\
+ender dragon & 200 & --- & --- & & 12000 / 500 \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}p{0.17\linewidth}p{0.77\linewidth}@{}}
+\caption{Monster behaviour.}\\
+\toprule
+\textbf{Mob} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Mob} & \textbf{Behaviour} \\
+\midrule
+\endhead
+zombie family & Burns in daylight unless a baby or a husk (a helmet takes the wear instead). In 5\,\% of spawn packs
+  every zombie is a baby (half size, $+50\,\%$ speed, 2.5 times the XP); a few babies ride chickens. Break doors with
+  chance $0.1c$; a leader ($0.05c$) has more health and reinforcement chance. Main hand: an iron sword (one in three)
+  or shovel with chance 0.05 on hard, 0.01 otherwise. On hard, a hurt zombie calls a reinforcement 7--40 blocks away.
+  A burning zombie with an empty hand sets its target alight with chance $0.3c$; a husk's bare hand gives Hunger for
+  $140 \times$ the regional difficulty ticks. A villager killed by a zombie becomes a zombie villager always on hard, half the time on normal.
+  A zombie villager with Weakness fed a golden apple is cured in 3600--6000 ticks (faster near iron bars and beds).
+  On 31 October a quarter wear a pumpkin or jack o'lantern. Pigmen are neutral: hitting one angers every pigman in
+  the follow range for 400--799 ticks; they get a gold sword and never burn \\
+skeleton family & Bow attack every 20 ticks on hard, 40 otherwise, within 15 blocks, strafing; melee at speed 1.2
+  without a bow. Burns in daylight, flees the sun, avoids wolves. An arrow's base damage is $2k + 0.11 \times$
+  difficulty plus a Gaussian of 0.25, $k$ being the draw factor; strays' arrows give Slowness for 600 ticks, wither skeletons' arrows burn and their
+  melee withers for 200 ticks; an off-hand tipped or spectral arrow is shot as such. Strays spawn only under the
+  open sky; wither skeletons hold a stone sword \\
+creeper & Swells within 3 blocks, explodes after 30 ticks with radius 3 (6 when charged), destroying blocks with
+  \texttt{mobGriefing}, and leaves a cloud of its own potion effects. Lightning charges it. Flint and steel ignites
+  it. A fall shortens the fuse. Killed by a skeleton it drops a music disc; killed by a charged creeper it drops a
+  head (one per charged creeper), as do zombies, skeletons and wither skeletons \\
+spider, cave spider & Climb walls; neutral in light (brightness at least 0.5: no new target, and a target is dropped
+  with chance 1/100 per tick); leap 0.4. 1\,\% spawn with a skeleton rider. On hard, with chance $0.1c$, the whole
+  spawn pack gets one permanent effect (Speed, Strength, Regeneration or Invisibility). A cave spider's bite poisons
+  for 7 seconds on normal and 15 on hard; its \java{onInitialSpawn} does nothing \\
+enderman & Teleports up to 32 blocks when hurt by an indirect source (which it ignores), in daylight, in water or
+  rain (1 damage per tick while wet) and when stared at nearby. A player looking at its head (dot product above
+  $1 - 0.025/d$, no pumpkin) angers it. With \texttt{mobGriefing} it picks up one of 15 block types (one in 20) and
+  places it (one in 2000); it drops what it carries. It attacks player-spawned endermites \\
+silverfish, endermite & A hurt silverfish wakes the silverfish in nearby monster eggs after 20 ticks; an idle one
+  hides in stone, cobblestone or stone bricks. An endermite from an ender pearl is player-spawned; endermites die
+  after 2400 ticks unless persistent \\
+witch & Drinks water breathing, fire resistance, healing or swiftness when in need (32 ticks, $-0.25$ speed), throws
+  harming, slowness (target 8 or more away), poison (target health 8 or more) or weakness splash potions every 60
+  ticks within 10 blocks; takes 15\,\% of magic damage and none from its own potions. Lightning turns a villager
+  into a witch \\
+blaze & Hovers towards its target's height, falls slowly, shoots three small fireballs 6 ticks apart after a
+  60-tick charge (100-tick pause), melee within 2 blocks; hurt by water and rain \\
+ghast & Flies at random within 16 blocks, fires a large fireball (power \texttt{ExplosionPower}, default 1) 20 ticks
+  after a warning; a fireball deflected by a player back at it deals 1000 damage. Spawns with chance 1/20, one per
+  chunk \\
+slime, magma cube & Sizes 1, 2 or 4; split into 2--4 of half the size on death; hop every 10--29 ticks (a third
+  when aggressive; four times as long for magma cubes). Slimes drop slimeballs only at size 1, magma cubes cream only
+  above size 1. Slimes spawn in swamps with $50 < y < 70$ depending on the moon phase, and in slime chunks
+  below $y = 40$ \\
+guardians & Beam attack after 80 ticks (elder 60): 1 magic damage (+2 on hard, +2 for the elder) plus the attack
+  damage. The elder gives Mining Fatigue III for 6000 ticks to survival players within 50 blocks every 1200 ticks.
+  Spikes return 2 damage while still \\
+shulker & Attached to a block face; peeks and fires a homing bullet every 20--110 ticks within 20 blocks; arrows
+  bounce off while closed; below half health it teleports with chance 1/4; a piston or opening shulker box moves it.
+  Never despawns \\
+vex & No clip, no gravity; lives 30--119 seconds, then takes 1 damage per second; iron sword; charges its target \\
+evoker & Summons 3 vexes (if fewer than $1 + \texttt{nextInt}(8)$ are near), fangs (16 in a line or two rings,
+  6 damage each), turns blue sheep red with \texttt{mobGriefing}; avoids players within 8. Drops a totem \\
+vindicator & Iron axe; a vindicator named Johnny attacks every living thing except armour stands \\
+illusioner & Bow, mirror images (Invisibility 1200 ticks) and Blindness (400 ticks) on a new target when the regional
+  difficulty exceeds 2; no loot \\
+wither & Spawns invulnerable for 220 ticks, healing, then explodes with power 7. Main head and two side heads shoot
+  skulls (8 damage, Wither II for 10 s on normal and 40 on hard, explosion 1; a blue invulnerable skull with chance
+  0.001 breaks blocks up to obsidian). Breaks blocks around it 20 ticks after being hurt; regenerates 1 per second;
+  below half health arrows cannot hurt it. Drops a nether star that does not despawn soon \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{monster details}
+A zombie's reinforcement modifiers are merged into one saved modifier after the eighth, which gives the same value.
+An enderman's stare sound plays when its target is set, not on the client's data change, so in multiplayer everyone
+nearby hears it. A slime's size change on a multiplayer client does not snap its yaw or splash. The silverfish's
+\java{setRenderYawOffset} override is missing, visible only for a silverfish riding a boat. A vex remembers its owner
+by id, so an owner that was unloaded is forgotten. On a client world the shulker has no 6-tick teleport slide. A
+spider's skeleton rider and a baby zombie's chicken advance through a copied path (see the AI deviation).
+\end{deviation}
+
+\subsection{Animals and other passive mobs}
+
+\begin{longtable}{@{}p{0.22\linewidth}llp{0.36\linewidth}@{}}
+\caption{Passive mob attributes. Animals give 1--3 XP; villagers, golems and bats none.}\\
+\toprule
+\textbf{Mob} & \textbf{Health} & \textbf{Speed} & \textbf{Other} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Mob} & \textbf{Health} & \textbf{Speed} & \textbf{Other} \\
+\midrule
+\endhead
+pig & 10 & 0.25 & \\
+cow, mooshroom & 10 & 0.2 & \\
+sheep & 8 & 0.23 & \\
+chicken & 4 & 0.25 & chicken jockey 10 XP \\
+rabbit & 3 & 0.3 & killer bunny: armour 8, damage 8 \\
+wolf & 8 (tamed 20) & 0.3 & damage 4 \\
+ocelot & 10 & 0.3 & damage 3 \\
+horse & 15--30 & 0.1125--0.3375 & jump strength 0.4--1.0 \\
+donkey, mule & 15--30 & 0.175 & jump strength 0.5 \\
+zombie horse, skeleton horse & 15 & 0.2 & jump rolled like a horse \\
+llama & 15--30 & 0.175 & jump strength 0.5, follow 40, strength 1--5 \\
+parrot & 6 & 0.2 & flying speed 0.4 \\
+polar bear & 30 & 0.25 & damage 6, follow 20 \\
+bat & 6 & & \\
+squid & 10 & & \\
+villager & 20 & 0.5 & \\
+iron golem & 100 & 0.25 & knockback resistance 1, damage 7--21 \\
+snow golem & 4 & 0.2 & \\
+\bottomrule
+\end{longtable}
+
+\begin{longtable}{@{}p{0.17\linewidth}p{0.77\linewidth}@{}}
+\caption{Passive mob behaviour.}\\
+\toprule
+\textbf{Mob} & \textbf{Behaviour} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Mob} & \textbf{Behaviour} \\
+\midrule
+\endhead
+pig & Tempted and bred by carrots, potatoes and beetroot; a saddled pig is steered with a carrot on a stick at
+  $0.225 \times$ its speed, boosted for 140--980 ticks (speed $\times (1 + 1.15\sin(\pi t/T))$), costing the stick 7
+  durability; drops its saddle; lightning makes it a zombie pigman with a gold sword \\
+cow, mooshroom & A bucket milks a cow; a bowl gives a mooshroom stew; shears turn a mooshroom into a cow and drop 5
+  red mushrooms. Mooshrooms spawn on mycelium \\
+sheep & Eats grass (regrowing wool, a lamb ages a minute); shears give 1--3 wool; spawn colours black, grey and light
+  grey 5\,\% each, brown 3\,\%, pink 1 in 500 of the rest, white otherwise; lambs take a colour mixed from their
+  parents' dyes; each colour has its own loot table (\texttt{entities/sheep/<colour>}), a shorn sheep
+  \texttt{entities/sheep} \\
+chicken & Lays an egg every 6000--11999 ticks (not babies or jockeys); falls slowly; bred with seeds \\
+rabbit & Hops; type by biome (snowy: 80\,\% white, 20\,\% black-and-white; desert gold; else 50\,\% brown, 40\,\%
+  salt-and-pepper, 10\,\% black), the rest of a spawn pack babies of the first's type; eats ripe carrots with
+  \texttt{mobGriefing}; flees players, wolves and monsters; the killer bunny (type 99) attacks everything \\
+wolf & Tamed with bones (1 in 3); sits on command; begs; heals on meat; dye changes the collar; wild wolves hunt
+  sheep, rabbits and skeletons and flee strong llamas; angers when attacked; shakes water off; up to 8 per chunk \\
+ocelot & Tamed with raw fish (1 in 3, only while tempted within 3 blocks) into one of three cats; flees players
+  while wild; tamed cats sit on chests, furnaces and beds; creepers avoid ocelots; spawn on grass or leaves at
+  $y \ge 63$, one in 7 with two kittens; untamed ones may despawn after 2400 ticks \\
+horses & Tamed by riding (temper against $\texttt{nextInt}(100)$, +5 per failure); fed wheat, sugar, hay, apples,
+  golden carrots and apples for health, growth and temper; saddle, armour (5, 7, 11 protection for iron, gold,
+  diamond) and chests (donkeys, mules); jump power bar; skeleton trap horses spawn four skeleton horsemen and vanish
+  after 18000 ticks \\
+llama & Caravans follow a lead llama; spits (1 damage) at attackers once; defends against wild wolves; carpets;
+  strength sets the inventory size (3 per level) \\
+parrot & Tamed with seeds (1 in 10); cookies kill it; imitates nearby monsters' sounds; dances near a playing
+  jukebox; lands on its owner's shoulder \\
+polar bear & Neutral; attacks players near its cubs, rears up; a hurt cub calls adults; the first bear of a spawn pack
+  is an adult, the rest cubs \\
+bat & Hangs from ceilings and wakes when a survival player approaches; spawns below $y$ 63 in darkness (more
+  generously from 20 October to 3 November) \\
+squid & Swims at random, spawns with $45 < y < 63$ \\
+iron golem & Built by players or spawned by villages; attacks monsters (not creepers) and, for a village golem,
+  players with bad reputation; throws its target up by 0.4; offers roses to villager children \\
+snow golem & Throws snowballs at monsters; hurt by water and warm biomes; leaves snow where the temperature is below
+  0.8 (with \texttt{mobGriefing}); shears remove its pumpkin \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{passive mob details}
+The bat turns with the C library's \texttt{atan2} rather than \java{MathHelper.atan2}. A squid's generator is not
+reseeded with $1 + $ its entity id (ids are only assigned when it is added to the world), and on a client the
+rotation wrap has no status-19 reset. A name tag or saddle click that does nothing does not swing the arm. Sheep
+colour mixing uses a fixed table of the two-dye recipes rather than asking the crafting manager, with the same
+results for the vanilla recipes. Cartographers never offer explorer maps (below).
+\end{deviation}
+
+\subsection{Breeding and taming}
+
+An adult animal fed its breeding item (wheat by default; pigs carrots, potatoes and beetroot; chickens seeds; rabbits
+carrots, golden carrots and dandelions; wolves any meat; ocelots raw fish) enters love mode for 600 ticks; a baby fed
+it grows up by 10\,\% of the remaining time. \java{EntityAIMate} pairs two animals in love within 8 blocks that
+\java{canMateWith} each other; after 60 ticks together the parents' age becomes 6000 (the breeding cooldown) and a
+child with age $-24000$ appears with $1 + \texttt{nextInt}(7)$ XP (with \texttt{doMobLoot}), the
+\texttt{animalsBred} statistic and the \texttt{bred\_animals} trigger for the player who caused the love. Hurting an
+animal ends its love. A spawn egg used on an animal of its own kind spawns a baby.
+
+Horses breed with golden carrots and golden apples once tamed, adult and at full health; a horse and a donkey give a
+mule; the foal's health, jump and speed are each the average of both parents and a fresh roll, and its coat mixes the
+parents'. Llamas breed with hay; the child's strength is $1 + \texttt{nextInt}(\max(s_1, s_2))$, plus one with chance
+3\,\%. Wolves and ocelots breed only when both are tamed (wolves not sitting). Taming sets the owner, makes the mob sit,
+plays the heart particles (smoke on failure) and triggers \texttt{tame\_animal}; a tamed mob follows and defends its
+owner, and its death is reported to the owner in chat. Because there are no scoreboard teams, a player's sweeping
+attack also hits its own pets, exactly as in vanilla without teams.
+
+\section{Villagers and villages}
+
+\subsection{Professions and trades}
+
+A villager has a profession 0--5 (farmer, librarian, priest, blacksmith, butcher, nitwit; read modulo 6) and a
+career within it:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Profession} & \textbf{Careers (NBT \texttt{Career})} & \textbf{Levels} \\
+\midrule
+\endhead
+0 farmer & 1 farmer, 2 fisherman, 3 shepherd, 4 fletcher & 4, 2, 2, 2 \\
+1 librarian & 1 librarian, 2 cartographer & 6, 4 \\
+2 priest & 1 cleric & 4 \\
+3 blacksmith & 1 armorer, 2 weapon smith, 3 tool smith & 4, 3, 3 \\
+4 butcher & 1 butcher, 2 leatherworker & 2, 3 \\
+5 nitwit & 1 nitwit & none \\
+\bottomrule
+\end{longtable}
+
+The trade lists are vanilla's \java{DEFAULT\_TRADE\_LIST\_MAP}, reproduced in the same order so that every price is
+rolled in the same random sequence. For example, a farmer's first level buys 18--22 wheat, 15--19 potatoes and 15--19
+carrots for an emerald and sells 2--4 bread for one; an armorer's third level buys 3--4 diamonds and sells an
+enchanted diamond chestplate for 16--19 emeralds. The trade classes are those of \java{EntityVillager}:
+\java{EmeraldForItems}, \java{ListItemForEmeralds} (a negative price range means several items for one emerald),
+\java{ItemAndEmeraldToItem}, \java{ListEnchantedItemForEmeralds} (enchanted at level $5 + \texttt{nextInt}(15)$
+without treasure) and \java{ListEnchantedBookForEmeralds} (a random enchantment, treasure allowed, level
+$1$--max, costing $2 + \texttt{nextInt}(5 + 10L) + 3L$ emeralds, doubled for treasure, at most 64).
+
+A villager without trades picks a random career and gets the first level's trades when first opened
+(\java{populateBuyingList}); each later call appends the next level's. A new trade can be used 7 times.
+\java{useRecipe} spawns $3 + \texttt{nextInt}(4)$ XP; the first use of a trade, or one use in five, arms a restock:
+40 ticks after the customer leaves, every exhausted trade gets $2$--$12$ more uses, the next level unlocks, the
+villager gains Regeneration for 200 ticks, its village reputation for the buyer rises by 1, and 5 more XP is given.
+Emeralds paid are added to \texttt{Riches}.
+
+A villager has 8 inventory slots and picks up bread, potatoes, carrots, wheat, seeds, beetroot and beetroot seeds.
+It becomes willing to mate by eating 3 bread or 12 carrots or potatoes, throws half its food to villagers that want
+more (a farmer turns wheat into bread to do so), and farmers harvest and replant crops. A villager mates only when the village has fewer
+villagers than 35\,\% of its doors and is not in its 3600-tick pause after a death. Lightning turns a villager into a
+witch; zombies convert them (Section~\ref{sec:ent-mobs}); cured zombie villagers keep their profession and raise every
+player's reputation in their village by 5. Hitting a villager costs 1 reputation (3 for a baby), killing one 2.
+
+NBT: \texttt{Profession}, \texttt{Career}, \texttt{CareerLevel}, \texttt{Riches}, \texttt{Willing},
+\texttt{Inventory} and \texttt{Offers.Recipes}, each recipe with \texttt{buy}, \texttt{buyB}, \texttt{sell},
+\texttt{uses}, \texttt{maxUses} and \texttt{rewardExp}. The trading screen itself is in Chapter~\ref{ch:gui}.
+
+\begin{deviation}{no explorer maps}
+Cartographers' fourth level (the ocean and woodland explorer maps) is not offered: the prices are still rolled so the
+random sequence stays in step, but the structure search and map decoration that the maps need are not available.
+\texttt{/replaceitem} cannot reach a villager's inventory (slots 300--307) or a horse's saddle, armour and chest
+slots (400, 401, 499, 500 and up); vanilla's \java{replaceItemInInventory} overrides for those are not ported.
+\end{deviation}
+
+\subsection{Villages}
+
+\java{VillageCollection} (\src{village.c}) keeps a queue of villager positions; each tick one is processed, and the
+$32 \times 8 \times 32$ box around it is scanned for wooden doors. For each door the side with less sky (counted
+over 5 blocks) is inside; a door with equal counts is ignored. A new door joins the nearest village within 32 blocks
+of its edge or founds a new one. A village's centre is the average door position and its radius the distance to the
+farthest door plus one, at least 32.
+
+Each village tick drops doors that are gone or have seen no villager for 1200 ticks, forgets aggressors after 300
+ticks, counts villagers every 20 ticks and golems every 30. With fewer golems than a tenth of the villagers, more than
+20 doors and one chance in 7000, an iron golem spawns at a random clear spot near the centre. Reputation is kept per
+player UUID, between $-30$ and 10; at $-15$ or below the village's golems attack the player. Villagers go home at
+night, stay behind closed doors, and use the door with the fewest recent users.
+
+\java{VillageSiege}: at midnight (the celestial angle between 0.5 and 0.501) one night in ten, a village with at
+least 10 doors and 20 villagers, whose last new door is at least 20 ticks old, is besieged: 20 zombies spawn, 2 ticks apart, near a random point
+on its rim.
+
+Villages are saved in \texttt{data/villages.dat} (\texttt{villages\_nether.dat}, \texttt{villages\_end.dat}) with the
+vanilla keys (\texttt{Tick}, \texttt{Villages} with \texttt{PopSize}, \texttt{Radius}, \texttt{Golems},
+\texttt{Stable}, \texttt{MTick}, the centre and door sums, \texttt{Doors} and \texttt{Players}).
+
+\begin{deviation}{village details}
+Reputation entries are matched by UUID and a UUID that is not a known player is kept, where vanilla drops UUIDs its
+profile cache does not know; old name-keyed entries are read. Villagers and golems remember their village by id, so a
+village that was removed reads as none instead of a stale object. At most 16 aggressors are remembered. The siege
+zombie's regional difficulty is taken at the village rather than at $(0, 0, 0)$, as vanilla does by accident, which
+can change its equipment on hard.
+\end{deviation}
+
+\section{Natural spawning}
+
+\subsection{WorldEntitySpawner}
+
+\java{WorldEntitySpawner.findChunksForSpawning} runs every tick with \texttt{doMobSpawning}: monsters when the
+difficulty is not peaceful, animals only every 400 ticks. Each non-spectator player marks the $17 \times 17$ chunks
+around it; all of them count towards the cap, and the loaded ones that are not on the edge are eligible. For each
+category the mob count (not counting persistent mobs) is compared with $\textit{cap} \times \textit{chunks}/289$:
+
+\begin{longtable}{@{}llrl@{}}
+\toprule
+\textbf{Category} & \textbf{Mobs} & \textbf{Cap} & \textbf{Placement} \\
+\midrule
+\endhead
+monster & every \java{IMob} & 70 & on the ground, dark \\
+creature & animals & 10 & on the ground \\
+ambient & bats & 15 & on the ground \\
+water creature & squid & 5 & in water \\
+\bottomrule
+\end{longtable}
+
+Below the cap, each eligible chunk gets one random position whose $y$ is \texttt{nextInt} of the column's height plus
+one, rounded up to a multiple of 16. If that block is not a normal cube, three packs are tried; each takes $\lceil 4\,\texttt{Math.random}()
+\rceil$ steps of $\texttt{nextInt}(6) - \texttt{nextInt}(6)$ in $x$ and $z$. A position is skipped within 24 blocks of
+a player or the world spawn. The first valid position picks a weighted entry from the biome's list (or the structure's:
+witch huts spawn witches, ocean monuments guardians, nether fortresses blazes, pigmen, wither skeletons, skeletons and
+magma cubes); later positions must allow the same entry. The mob must pass the placement test (\java{IN\_WATER}:
+water here and below and no cube above; \java{ON\_GROUND}: a solid top below that is not bedrock or barrier, and no
+cube, power source, liquid or rail at the feet or head), its own \java{getCanSpawnHere} and \java{isNotColliding};
+then \java{onInitialSpawn} runs with one group-data object shared by the pack, and the mob is added. A chunk stops
+after \java{getMaxSpawnedInChunk} mobs (4; wolves 8, horses 6, ghasts 1).
+
+The monster light test (\java{EntityMob.isValidLightLevel}) fails when the sky light exceeds $\texttt{nextInt}(32)$
+and passes when the combined light (with the sky darkened to 10 during a thunderstorm) is at most
+$\texttt{nextInt}(8)$. Animals need grass below and light above 8. The per-mob rules are:
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Mob} & \textbf{Spawn rule} \\
+\midrule
+\endhead
+mooshroom & mycelium below, light above 8 \\
+ocelot & two in three pass; grass or leaves below, $y \ge 63$ \\
+parrot & leaves, grass or a log below, or air with light above 8 where the animal rule holds \\
+bat & below $y = 63$; the light must not exceed \texttt{nextInt}(4), or \texttt{nextInt}(7) around Halloween; half of
+  the attempts fail outside that season \\
+squid & $45 < y < 63$ \\
+slime & swamp (biome 6) with $50 < y < 70$, a coin flip, the moon phase and darkness; or one in ten in a slime chunk
+  below 40; superflat worlds reject three tries in four \\
+ghast & one in 20 \\
+zombie pigman, magma cube & not on peaceful; no light test \\
+blaze, silverfish, endermite & the monster rules without the light test; silverfish and endermites not within 5
+  blocks of a player \\
+husk, stray & under the open sky \\
+guardian & one in 20 or out of the sky's view, in water \\
+\bottomrule
+\end{longtable}
+
+World generation spawns animals once per chunk (\java{performWorldGenSpawning}): while $\texttt{nextFloat} < 0.1$
+(0.07 in the ice plains and ice mountains) a pack of the biome's creatures is placed on the ground within the chunk, sharing one
+group-data object.
+
+\begin{deviation}{spawning}
+Eligible chunks are the loaded chunks around players rather than those the server has sent to clients, and there is
+no world border test; within the server view distance the two are the same. The nether fortress list applies where
+the block below is nether brick and a fortress lies within 112 blocks, instead of inside a fortress piece. When a mob
+fails the second collision test the chunk limit falls back to 4 instead of that mob's own limit. The biome lists
+differ in three places: jungle edges also spawn ocelots, the savanna plateau lacks llamas, and the ice plains list
+strays before skeletons (same odds, different pick for a given roll); and the squid, bat and ocelot height tests use
+sea level 63 instead of the world's (different only in customized worlds).
+\end{deviation}
+
+\subsection{Mob spawners}
+
+The spawner block has its own port of \java{MobSpawnerBaseLogic} in \src{tile\_tick.c} (Chapter~\ref{ch:blocks}); the
+spawner minecart uses the copy in \src{spawner.c}. Both follow vanilla: a delay of 200--799 ticks, 4 attempts,
+spawn range 4, at most 6 of the same type within the range, active only with a player within 16 blocks. A spawn
+position is \texttt{Pos} from \texttt{SpawnData} or random within the range at $y-1$ to $y+1$; the mob must pass
+\java{getCanSpawnHere} and \java{isNotColliding}, and runs \java{onInitialSpawn} when \texttt{SpawnData} names only an
+id. After a spawn the next entry is drawn from \texttt{SpawnPotentials} by weight. The keys are \texttt{Delay},
+\texttt{MinSpawnDelay}, \texttt{MaxSpawnDelay}, \texttt{SpawnCount}, \texttt{MaxNearbyEntities},
+\texttt{RequiredPlayerRange}, \texttt{SpawnRange}, \texttt{SpawnData} and \texttt{SpawnPotentials}.
+
+\begin{deviation}{spawner minecart}
+A spawner minecart without \texttt{SpawnData} spawns nothing and saves no spawner keys (vanilla defaults to a pig).
+Passengers in \texttt{SpawnData} are not spawned, at most 64 nearby entities are counted, the spawn yaw is rolled
+before the nearby-entity test instead of after it (so a full spawner shifts the random sequence), and the client is
+not told when the delay resets.
+\end{deviation}
+
+\section{Projectiles}
+
+\java{IProjectile.shoot} normalises the direction, adds a Gaussian of $0.0075 \times$ inaccuracy per axis, scales by
+the velocity and sets the rotation; a thrown projectile also inherits the thrower's horizontal motion (and vertical
+motion when the thrower is in the air). \java{ProjectileHelper.forwardsRaycast} finds the first block or entity
+(grown by 0.3) along the motion, skipping the shooter for the first ticks. All projectile damage is not difficulty
+scaled.
+
+\begin{longtable}{@{}p{0.17\linewidth}p{0.17\linewidth}p{0.6\linewidth}@{}}
+\caption{Projectiles: gravity and drag per tick, and what a hit does.}\\
+\toprule
+\textbf{Entity} & \textbf{Gravity, drag} & \textbf{Impact} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Entity} & \textbf{Gravity, drag} & \textbf{Impact} \\
+\midrule
+\endhead
+arrow & 0.05; 0.99, water 0.6 & $\lceil |v| \times \textit{damage}\rceil$ (damage 2), a critical arrow adds
+  $\texttt{nextInt}(n/2 + 2)$; Punch pushes $0.6L$ horizontally and 0.1 up; a burning arrow sets the target alight
+  for 5 s (not endermen); a refused hit bounces back at $-0.1$; sticks in blocks (shake 7) for 1200 ticks, ending
+  0.05 short of the face; picked up per \texttt{pickup} (disallowed, allowed, creative only) \\
+spectral arrow & as arrow & Glowing for \texttt{Duration} (200) ticks \\
+tipped arrow & as arrow & the potion's effects at $\max(d/8, 1)$ and its custom effects at full length; custom
+  effects wear off after 600 ticks in the ground \\
+snowball & 0.03; 0.99, water 0.8 & 3 damage to blazes, 0 to everything else \\
+egg & as snowball & 1 in 8 a chick, 1 in 32 of those four \\
+ender pearl & as snowball & teleports the thrower (dismounting it) with 5 fall damage; 5\,\% chance of a
+  player-spawned endermite; through an end gateway the thrower is teleported by the gateway; 20-tick cooldown \\
+splash / lingering potion & 0.05 & splash within 4 blocks, or a cloud (radius 3, shrinking by 0.5 per use, wait 10);
+  water bottles put out fire \\
+bottle o' enchanting & 0.07 & $3 + \texttt{nextInt}(5) + \texttt{nextInt}(5)$ experience \\
+large fireball & none, accel.; 0.95, water 0.8 & 6 damage and an explosion of \texttt{ExplosionPower} (fire and
+  block damage with \texttt{mobGriefing}); a player's hit deflects it along the player's look \\
+small fireball & as large & 5 fire damage and 5 s of fire (not to fire-immune mobs); fire on the block it hits \\
+dragon fireball & as large & a dragon's-breath cloud (radius 3 growing to 7 over 600 ticks, Instant Damage II) \\
+wither skull & as large; 0.73 if blue & 8 damage (the wither heals 5 on a kill), Wither II for 10 s (normal) or
+  40 s (hard), explosion 1 \\
+shulker bullet & 0.04 without a target & steers along the axes towards its target; 4 damage and Levitation for
+  200 ticks; destroyed by any hit \\
+llama spit & 0.06; 0.99 & 1 damage \\
+fishing bobber & 0.03 out of water; 0.92 & see below \\
+\bottomrule
+\end{longtable}
+
+\paragraph{The bow.} \java{ItemBow.onPlayerStoppedUsing} computes the draw $f = t/20$, $f = (f^2 + 2f)/3$ capped at
+1, and shoots nothing below 0.1. The arrow flies at $3f$ with inaccuracy 1, is critical at full draw, gets
+$0.5L + 0.5$ damage for Power, knockback $L$ for Punch, 100 ticks of fire for Flame, and costs the bow one durability.
+Arrows are taken from the off hand, the main hand, then the inventory; with Infinity or in creative a plain arrow is
+not used up and can only be picked up in creative. Snowballs, eggs and pearls are thrown at 1.5, bottles o'
+enchanting at 0.7 and potions at 0.5 (both 20 degrees upwards).
+
+\paragraph{Fishing.} The bobber (\java{EntityFishHook}) flies, then bobs on the real liquid surface. The wait is
+$100$--$600$ ticks minus $100 \times$ Lure, then a fish approaches for 20--80 ticks and bites for 20--40.
+Reeling in a bite rolls the fishing loot table with Luck of the Sea; a hooked entity is pulled towards the player by
+0.1 of the distance. The rod loses 1 for a catch, 3 for an item, 5 for an entity and 2 when the bobber is stuck in
+the ground. The bobber breaks beyond 32 blocks, when the rod is no longer held, and is never saved.
+
+\begin{deviation}{projectiles}
+Pistons moving an arrow stuck in a block do not update its block position. There is no hit ping sound
+(\java{SPacketChangeGameState} 6) when an arrow hits a player. A thrown item's \texttt{ownerName} is saved as the
+literal ``Player'' and after a reload resolves to the first player in the world. A pearl that changes dimension keeps
+its thrower. On a client the pull-in of a hooked player comes from the simulated motion change rather than entity
+state 31.
+\end{deviation}
+
+\section{Vehicles}
+
+\subsection{Minecarts}
+
+\java{EntityMinecart} and its six subclasses are one type family (\src{mobs\_misc.c}). On a rail the cart follows
+\java{moveAlongTrack}: gravity 0.04, a slope adds $\pm 0.0078125$, the motion is redirected along the rail, a rider
+pressing forward adds 0.1 when the cart is nearly still, drag is 0.997 with a passenger and 0.96 without, and the
+speed is capped at the maximum speed (0.4). A powered rail adds 0.06 in the direction of travel, or kicks a still
+cart away from a solid block at 0.02; an unpowered one brakes (halving the speed, stopping it below 0.03). Off the
+rails the speed is capped and halved on the ground or multiplied by 0.95 in the air. Hits add $10 \times$ the damage
+to a damage value that decays by 1 per tick; above 40 the cart breaks and drops the minecart item and its block
+(with \texttt{doEntityDrops}; a creative player's hit just removes it). Carts push each other and other entities, and
+a moving empty rideable cart picks up the mobs it runs into (not players or iron golems).
+
+\begin{longtable}{@{}p{0.18\linewidth}p{0.76\linewidth}@{}}
+\toprule
+\textbf{Cart} & \textbf{Behaviour and NBT} \\
+\midrule
+\endhead
+rideable & a powered activator rail throws out the passenger and makes the cart wobble \\
+chest & 27 slots, \texttt{Items} or \texttt{LootTable}; the contents drop when it breaks \\
+furnace & coal adds 3600 ticks of fuel (at most 32000); clicking sets the push direction away from the player;
+  pushed, it has drag 0.8 plus the push, else 0.98; smoke while burning; \texttt{PushX}, \texttt{PushZ},
+  \texttt{Fuel} \\
+TNT & a powered activator rail lights an 80-tick fuse; the explosion power is $4 + 1.5\,r \min(v, 5)$ for speed
+  $v$; a fall of 3 blocks or more explodes it; \texttt{TNTFuse} \\
+hopper & 5 slots; pulls items from the container above and picks up item entities within its box grown by 0.25;
+  a powered activator rail disables it (\texttt{Enabled}); \texttt{TransferCooldown}. Vanilla's 1.12.2 bug that
+  resets the transfer cooldown every tick unless the cart is at $(0,0,0)$ is reproduced \\
+spawner & runs the spawner logic at its block (Section~\ref{sec:ent-mobs}, mob spawners) \\
+command block & see below \\
+\bottomrule
+\end{longtable}
+
+All carts save \texttt{CustomDisplayTile}, \texttt{DisplayTile}, \texttt{DisplayData} and \texttt{DisplayOffset}.
+The cart makes the vanilla rolling and riding sounds (\java{MovingSoundMinecart}: volume $0.7 \times$ the speed
+capped at 0.5; \java{MovingSoundMinecartRiding} for the rider, $0.75 \times$ the speed capped at 1).
+
+\paragraph{Command block minecarts.} \java{EntityMinecartCommandBlock} keeps a \java{CommandBlockBaseLogic} as an NBT
+compound on the cart (\texttt{minecart\_command\_nbt}) with the keys \texttt{Command}, \texttt{SuccessCount},
+\texttt{LastOutput}, \texttt{TrackOutput}, \texttt{CustomName}, \texttt{UpdateLastExecution} and
+\texttt{LastExecution}, all of which round-trip. \java{onActivatorRailPass} runs the command when the cart is on a
+powered activator rail and at least 4 ticks have passed since its last run (\texttt{cart\_command\_trigger}): the
+command goes to \texttt{commands\_run\_logic} in \src{commands.c} with a sender named \texttt{@} that stands at the
+cart and has the cart as its entity, permission level 2; at most once per game tick (\texttt{LastExecution}); the
+number of successes becomes \texttt{SuccessCount} and, while \texttt{TrackOutput} is set, the last message becomes
+\texttt{LastOutput}. Clicking the cart as a player who may use command blocks (creative with cheats) opens the command
+editor, which edits that compound in place --- the command, and \texttt{TrackOutput}, clearing \texttt{LastOutput}
+when tracking is turned off. The command side is described in Section~\ref{sec:cmd-blocks}.
+
+\begin{deviation}{minecarts}
+The furnace minecart's maximum speed is 0.4, like the other carts; vanilla's is 0.2, so it travels twice as fast
+here. A TNT minecart's explosion also starts fires; a TNT cart destroyed by fire, an explosion or while moving
+explodes at once instead of after a random 0--38 tick fuse, so chains of carts explode together; and running into a
+wall at speed does not set it off. The command minecart's sender is always named \texttt{@} (a custom name is not
+used), \texttt{LastOutput} is not cleared before a run that prints nothing, \texttt{LastExecution} is updated even
+when \texttt{UpdateLastExecution} is false, and there is no ``Searge'' easter egg.
+\end{deviation}
+
+\subsection{Boats}
+
+\java{EntityBoat} has the six wood types (\texttt{Type}: oak, spruce, birch, jungle, acacia, dark\_oak) and the
+states in water, under water, under flowing water, on land and in the air. Per tick: gravity 0.04 (7\,\%-strength
+downward drift under flowing water); momentum 0.9 in water and air, 0.45 under water, and on land the block's
+slipperiness (halved for a player passenger); buoyancy $0.06153846$ per unit of submersion, then a 0.75 damping.
+Paddling turns by 1 degree per tick and accelerates 0.04 forward or 0.005 backward (0.005 when only turning).
+Passengers are thrown out after 60 ticks under water. A boat holds two passengers and picks up narrow living
+non-player, non-water mobs it touches. Damage above 40 breaks it into its boat item; landing after a fall of more
+than 3 blocks breaks it into 3 planks of its wood and 2 sticks.
+
+\section{Hanging entities and armour stands}
+
+\java{EntityHanging} places paintings, item frames and leash knots on a block face; every 100 ticks it checks that
+there is no block collision, that the wall behind it is solid (or a diode) and that no other hanging entity overlaps,
+and otherwise breaks, dropping its item with \texttt{doEntityDrops}. Paintings choose at random among the 26 motives
+that fit (\texttt{Motive}):
+
+\begin{longtable}{@{}lp{0.72\linewidth}@{}}
+\toprule
+\textbf{Size (px)} & \textbf{Motives} \\
+\midrule
+\endhead
+$16 \times 16$ & Kebab, Aztec, Alban, Aztec2, Bomb, Plant, Wasteland \\
+$32 \times 16$ & Pool, Courbet, Sea, Sunset, Creebet \\
+$16 \times 32$ & Wanderer, Graham \\
+$32 \times 32$ & Match, Bust, Stage, Void, SkullAndRoses, Wither \\
+$64 \times 32$ & Fighters \\
+$64 \times 64$ & Pointer, Pigscene, BurningSkull \\
+$64 \times 48$ & Skeleton, DonkeyKong \\
+\bottomrule
+\end{longtable}
+
+An item frame holds one item (\texttt{Item}, \texttt{ItemRotation} 0--7, \texttt{ItemDropChance} 1.0); clicking it
+rotates the item, hitting it pops the item out, and a dropped map loses its frame decoration. Hanging entities save
+\texttt{Facing} and \texttt{TileX}/\texttt{TileY}/\texttt{TileZ}.
+
+The armour stand (\java{EntityArmorStand}) is a living entity without AI. It saves \texttt{ArmorItems},
+\texttt{HandItems}, \texttt{Invisible}, \texttt{Small}, \texttt{ShowArms}, \texttt{DisabledSlots},
+\texttt{NoBasePlate}, \texttt{Marker} and the six rotations of \texttt{Pose} (only those that differ from the
+defaults). A player's click puts the held item into the slot at the height clicked, or takes it; two punches within 5
+ticks, or any arrow, break it and drop the stand item; fire wears it down; a creative player removes it at once;
+lightning does nothing to it.
+
+\begin{deviation}{armour stand slots}
+\texttt{DisabledSlots} bit $n$ is tested against this client's slot order (main hand, off hand, feet, legs, chest,
+head) rather than vanilla's slot index (main hand, feet, legs, chest, head, off hand), and the $+8$ (no placing) and
+$+16$ (no taking) bits are ignored. The common all-locked value 2039583 still locks everything, but a map that
+locks only some slots locks the wrong ones here.
+\end{deviation}
+
+\section{Items, falling blocks and TNT}
+
+\paragraph{Dropped items.} \java{EntityItem} (\src{entity.c}) spawns with a random motion from \java{Math.random},
+5 health and a pickup delay (10 by default, 40 for a player's throw). Each tick: gravity 0.04, pushed out of solid
+blocks, drag 0.98 (times the slipperiness on the ground), a bounce of $-0.5$ on landing, and every 25 ticks or on
+entering a new block it merges with equal stacks within 0.5 blocks and jumps out of lava. It despawns at age 6000
+(an age of $-32768$ never despawns, a delay of 32767 is never picked up). Fire and lava destroy it, except a nether
+star, which also survives explosions. NBT: \texttt{Health}, \texttt{Age}, \texttt{PickupDelay}, \texttt{Item}. A
+player picks items up from its box grown by $(1, 0.5, 1)$.
+
+\paragraph{Falling blocks.} \java{EntityFallingBlock} removes its block on the first tick, falls at 0.04 per tick
+with drag 0.98, and on landing places the block where it may (\java{World.mayPlace}; anvils may replace circuits),
+merging \texttt{TileEntityData} into the new tile entity, or drops it as an item. Concrete powder hardens
+when it enters water, including a fast fall traced through the water. An anvil hurts entities it lands on by
+$\min(\lfloor n \cdot 2 \rfloor, 40)$ for a fall of $n = \lceil d - 1\rceil$ blocks and is damaged with chance
+$0.05 + 0.05n$. After 100 ticks outside the world height, or 600 ticks, it drops as an item. NBT: \texttt{Block},
+\texttt{Data}, \texttt{Time}, \texttt{DropItem}, \texttt{HurtEntities}, \texttt{FallHurtAmount},
+\texttt{FallHurtMax}, \texttt{TileEntityData}; an unknown block becomes sand.
+
+\paragraph{Primed TNT.} \java{EntityTNTPrimed} gets a random horizontal push of 0.02 and 0.2 upwards, falls at 0.04
+with drag 0.98, and after its \texttt{Fuse} (80 ticks) explodes with power 4 at one sixteenth of its height.
+
+\section{Other entities}
+\label{sec:ent-misc}
+
+\begin{longtable}{@{}p{0.2\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Entity} & \textbf{Behaviour} \\
+\midrule
+\endhead
+lightning bolt & sets fire at the strike and four random neighbours (normal and hard, \texttt{doFireTick}), flashes
+  again one to three times, and strikes entities within 3 blocks horizontally and 3 down to 9 up: 5 damage and fire, and the
+  per-type reactions (pig to zombie pigman, villager to witch, creeper charged); thunderstorms strike near players
+  (see the deviation below) \\
+area effect cloud & radius, radius on use, radius per tick, wait time (20), duration (600), reapplication delay (20);
+  every 5 ticks applies its effects to the living entities inside, instant effects at half strength and others at a
+  quarter of their duration; a dragon's-breath cloud can be bottled \\
+firework rocket & flies for $10 \times \textit{flight} + \texttt{nextInt}(6) + \texttt{nextInt}(7)$ ticks,
+  accelerating (horizontal $\times 1.15$, vertical $+0.04$); explodes into its \texttt{Fireworks} effects and deals
+  $5 + 2n$ to entities within 5 blocks, falling off with distance; a rocket used while gliding follows and boosts
+  the player \\
+end crystal & keeps fire burning under itself in the End; any damage except from the dragon makes it explode with
+  power 6; heals the dragon (below); \texttt{BeamTarget}, \texttt{ShowBottom} \\
+eye of ender & flies towards the nearest stronghold (at most 12 blocks ahead, 8 up) for 80 ticks, then drops as an
+  item four times in five or shatters \\
+evoker fangs & bite after their warm-up for 6 magic damage, then vanish \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{lightning}
+Thunderstorm strikes are rolled over all loaded chunks in one pass instead of inside each chunk's random-tick loop,
+so the world's random sequence differs during storms, and bolts tick in list order rather than before all other
+entities. The sky flash is client state and is not saved.
+\end{deviation}
+
+\section{Leashes}
+
+\src{leash.c} ports the leash part of \java{EntityLiving} and \java{EntityCreature}, \java{EntityLeashKnot} and
+\java{ItemLead}. A mob can be leashed if it is not already leashed and is not a monster; bats, angry wolves and
+villagers cannot, horses can if they are not undead. A lead used on a mob attaches it (one lead used unless in
+creative); clicking your leashed mob again releases it and drops the lead. Using a lead on a fence moves every mob you
+lead within 7 blocks onto a knot there. Each tick a leashed creature's home becomes the holder's position with radius
+5; beyond 10 blocks the leash breaks and drops a lead; beyond 6 the mob is pulled by $0.4\,d|d|$ per axis; otherwise it
+walks towards the holder, stopping 2 blocks short (llamas at speed 2). A sitting tamed mob only breaks the leash.
+\texttt{Leashed} and \texttt{Leash} (the holder's UUID, or the knot's \texttt{X}, \texttt{Y}, \texttt{Z}) are saved;
+on load the holder is searched within 10 blocks or the knot recreated, otherwise the lead drops. Knots are never
+saved; they are recreated from the leashed mobs.
+
+\section{The ender dragon fight}
+
+\src{dragon\_fight.c} ports \java{DragonFightManager}, \java{DragonSpawnManager}, \java{EntityDragon} and its eleven
+phases, \java{WorldGenEndPodium} and \java{WorldGenSpikes}.
+
+\paragraph{The fight manager.} The state is saved in \texttt{level.dat} under \texttt{DragonFight}:
+\texttt{DragonKilled}, \texttt{PreviouslyKilled}, \texttt{DragonUUIDMost}/\texttt{Least}, \texttt{IsRespawning},
+\texttt{ExitPortalLocation} and \texttt{Gateways}, the list of the twenty gateway positions not yet used, shuffled
+with the world seed. The manager ticks while a player is within 192 blocks of $(0, 128, 0)$; if the dragon has not
+been seen for 1200 ticks a new one is created, and the living crystals are counted every 100 ticks. When the dragon
+dies the exit portal is activated, the dragon egg placed on the first kill, and the next gateway opened at
+$(\lfloor 96\cos\alpha\rfloor, 75, \lfloor 96\sin\alpha\rfloor)$, $\alpha = 2(-\pi + 0.15708\,n)$.
+
+\paragraph{Spikes and crystals.} The ten obsidian spikes stand on a circle of radius 42 with radius $2 + i/3$ and
+height $76 + 3i$ in the shuffled order; two of them are caged in iron bars. A crystal stands on each. The dragon, every
+tick with a one-in-ten roll, picks the nearest crystal within 32 blocks and is healed 1 point every 10 ticks through
+its beam; destroying that crystal deals the dragon 10 damage.
+
+\paragraph{Phases.}
+
+\begin{longtable}{@{}rlp{0.62\linewidth}@{}}
+\toprule
+\textbf{Id} & \textbf{Phase} & \textbf{Behaviour} \\
+\midrule
+\endhead
+0 & holding pattern & circles on a 24-node path (one in 8 reverses); at the end of a path lands with chance
+  $1/(\textit{crystals} + 3)$, else may strafe a player within 64 blocks \\
+1 & strafe player & flies at a player and fires a dragon fireball when aligned within 10 degrees, then circles again \\
+2 & landing approach & paths to the podium \\
+3 & landing & descends onto the podium, then scans \\
+4 & takeoff & climbs away; circles once 10 blocks from the podium \\
+5 & sitting, flaming & breathes a dragon's-breath cloud (radius 5, 200 ticks, Instant Damage I) for 200 ticks; takes
+  off after four breaths \\
+6 & sitting, scanning & turns towards a player within 20 blocks and attacks after 25 ticks; with nobody for 100 ticks
+  takes off or charges a player within 150 \\
+7 & sitting, attacking & growls, and after 40 ticks flames \\
+8 & charging player & dives at a player, then circles again \\
+9 & dying & flies to the podium, explodes in particles and drops its experience \\
+10 & hover & the phase a dragon is created in until the manager starts the fight \\
+\bottomrule
+\end{longtable}
+
+The phase is saved as \texttt{DragonPhase}. The dragon has 200 health; a hit not on the head deals
+$f/4 + \min(f, 1)$, only damage from players and explosions counts, arrows are set on fire and ignored while it sits,
+and losing a quarter of its health while sitting makes it take off. Its wings knock entities away and deal 5 damage,
+its head and neck deal 10, and with \texttt{mobGriefing} it breaks every block its body touches except barriers,
+obsidian, end stone, bedrock, iron bars, command blocks and the portal and gateway blocks. Dying takes 200 ticks and
+gives 12000 experience on the first kill and 500 afterwards. The boss bar is pink and has no notches.
+
+\paragraph{Respawning.} Placing an end crystal on each of the four sides of the exit portal starts
+\java{DragonSpawnManager}: the crystals' beams point up, then for 40 ticks at each of the ten spikes in turn, which
+are cleared, blown up (power 5) and rebuilt with a new invulnerable crystal; then the four crystals explode (power 6)
+and a new dragon spawns. Destroying one of the four crystals during the sequence aborts it.
+
+\begin{deviation}{the dragon}
+The dragon is one entity, not a \java{MultiPartEntityPart} per body part: the parts' boxes are tracked for the wing
+and head attacks and for breaking blocks, but a player's hit is never a head hit, so every melee hit is reduced to a
+quarter. Potions, fangs and void damage do nothing to it; \texttt{/kill} removes it at once and still runs the portal
+logic; the death sound is the generic one. The first-kill test is taken from the fight state, so a dragon killed
+outside the End also counts as a first kill and gives 12000. During the respawn the pillar explosions start fires and
+the final crystal explosions break blocks --- the reverse of vanilla, where neither does --- and after the dragon is
+dead four crystals put on the portal by any means, \texttt{/summon} included, start a respawn.
+\end{deviation}
+
+\section{The player}
+\label{sec:ent-player}
+
+The local player (\src{player.c}) is both vanilla's \java{EntityPlayerSP} (input, movement) and the integrated
+server's \java{EntityPlayerMP} (hunger, damage, digging results). Its living state is created lazily, so the whole
+damage, potion and combat machinery above applies to it unchanged.
+
+\subsection{Abilities and inventory}
+
+\java{PlayerCapabilities} are \texttt{invulnerable}, \texttt{flying}, \texttt{mayfly}, \texttt{instabuild},
+\texttt{mayBuild}, \texttt{flySpeed} (0.05) and \texttt{walkSpeed} (0.1), saved in the \texttt{abilities} compound
+and set by the game mode: creative may fly, builds instantly and is invulnerable; spectator flies, passes through
+blocks and is invulnerable; adventure may not build. Flying moves at the fly speed (doubled when sprinting) and keeps
+0.6 of the vertical motion; a creative player stops flying on landing.
+
+\java{InventoryPlayer} is 36 main slots (the hotbar is 0--8), 4 armour slots and the off hand, saved in
+\texttt{Inventory} with slots 0--35, 100--103 and 150, plus \texttt{SelectedItemSlot}; the ender chest has its own
+27 slots. Picking up an item fills matching stacks first and then the first empty slot, and plays the hotbar pop.
+The player's save data is described in Section~\ref{sec:net-saves}.
+
+\subsection{Hunger}
+
+\java{FoodStats} holds the food level (20), saturation (5), exhaustion and a timer. When exhaustion exceeds 4, 4 is
+taken off and one point of saturation, or if there is none one food point (not on peaceful), is lost. With
+\texttt{naturalRegeneration}: at food 20 with saturation the player heals $\min(s, 6)/6$ every 10 ticks for that much
+exhaustion; at food 18 or more it heals 1 every 80 ticks for 6 exhaustion; at food 0 it takes 1 starvation damage every
+80 ticks while its health is above 10, on normal while it is above 1, and on hard always. Sprinting needs food above 6. Exhaustion
+(capped at 40) comes from:
+
+\begin{longtable}{@{}p{0.36\linewidth}p{0.58\linewidth}@{}}
+\toprule
+\textbf{Action} & \textbf{Exhaustion} \\
+\midrule
+\endhead
+jump, sprinting jump & 0.05, 0.2 \\
+swimming or walking in water & 0.01 per metre \\
+sprinting & 0.1 per metre \\
+attacking & 0.1 \\
+breaking a block & 0.005 \\
+taking damage & the source's value (0.1 for most, 0 for armour-bypassing damage) \\
+Hunger effect & $0.005(a+1)$ per tick \\
+regeneration from food & as above \\
+\bottomrule
+\end{longtable}
+
+Eating is described with the items in Chapter~\ref{ch:items}. On peaceful the player regains 1 health every 20 ticks
+and 1 food point every 10.
+
+\begin{deviation}{hunger}
+Health regenerates from food only up to 20, not up to the maximum health, so the extra hearts of Health Boost are
+never refilled; peaceful regeneration also stops at 20 and ignores \texttt{naturalRegeneration}. Food stats are not
+updated at all in creative mode. Jumping, sprinting, swimming and breaking blocks add exhaustion even in creative and
+spectator mode (vanilla's \java{addExhaustion} ignores invulnerable players); nothing consumes it there, but after
+switching to survival up to 40 stored exhaustion drains ten points of saturation or food at once.
+\end{deviation}
+
+\subsection{Digging and placing}
+
+\texttt{player\_dig\_speed} is \java{EntityPlayer.getDigSpeed}: the held item's destroy speed, plus $e^2 + 1$ for
+Efficiency $e$ when that speed exceeds 1, times $1 + 0.2(a+1)$ for Haste, times 0.3, 0.09, 0.0027 or
+$8.1 \times 10^{-4}$ for Mining Fatigue 0, 1, 2 and 3 or more, divided by 5 with the eyes in water without Aqua
+Affinity and by 5 again off the ground. The progress per tick is that speed divided by the hardness and by 30 when the
+block can be harvested, by 100 when not (\java{Block.getPlayerRelativeBlockHardness}). The tools themselves are in
+Chapter~\ref{ch:items}.
+
+In adventure mode \java{EntityPlayer.canPlayerEdit} lets an item change the world only next to a block its
+\texttt{CanPlaceOn} list names, and \java{PlayerControllerMP} lets the player start digging only blocks the main-hand
+item's \texttt{CanDestroy} list names.
+
+\begin{deviation}{adventure mode cannot break blocks}
+The final step of digging (\texttt{player\_destroy\_block}) also refuses when the player may not build, which is
+always the case in adventure mode. An adventure player can therefore start digging a block its tool's
+\texttt{CanDestroy} allows, but the block never breaks; in vanilla it does.
+\end{deviation}
+
+\subsection{Sleeping}
+
+\java{EntityPlayer.trySleep} (\src{glue.c}) refuses when the player is already asleep or dead, outside the
+overworld, during the day (the sky darkening below 4, so a thunderstorm allows sleep), with the bed more than 3 blocks
+away horizontally or 2 vertically, or with a hostile mob that prevents rest (an angry pigman, any other
+\java{EntityMob}) within 8 blocks horizontally and 5 vertically. Otherwise the player lies down and the bed becomes
+its spawn point. After 100 ticks asleep at night the time jumps to the next morning and the player wakes at the bed's
+safe exit.
+
+\begin{deviation}{sleeping}
+Sleeping through the night advances the time even when \texttt{doDaylightCycle} is false, and does not end rain or
+thunder (vanilla clears the weather when \texttt{doWeatherCycle} is true). The distance test uses the clicked bed
+half without the facing offset, a riding player is not dismounted first, and a sleeper is not woken when the bed is
+removed or day breaks by other means.
+\end{deviation}
+
+\subsection{Death}
+
+\java{EntityPlayer.onDeath} and respawning are described in Chapter~\ref{ch:world}: unless \texttt{keepInventory}
+is set, Curse of Vanishing items are destroyed and everything else is thrown out; after 20 ticks experience orbs worth
+$\min(7L, 100)$ drop. The death message comes from the combat tracker.
+
+\begin{deviation}{death experience}
+The dropped experience also requires \texttt{doMobLoot}; vanilla drops a player's experience regardless of that
+rule.
+\end{deviation}
+
+\subsection{Shoulder parrots and cooldowns}
+
+A tamed parrot that lands on the player is stored as NBT in \texttt{ShoulderEntityLeft} or
+\texttt{ShoulderEntityRight} and removed from the world; it is released again when the player falls, swims, rides,
+flies in creative or is hit. \java{CooldownTracker} is ticked with the player (ender pearls and chorus fruit 20 ticks,
+the shield 100 after an axe).
+
+\section{Tests}
+
+\src{tests/test\_mobs.c} holds the entity tests (\texttt{test\_mobs [root [group]]} runs one group). Beyond the
+original checks --- the NBT round trip and loading of a real save, zombie path finding and damage, cow milking, creeper
+explosions, skeleton shooting, experience levelling, night spawning within the caps, leashes, elytra motion against
+hand-computed values, the TNT minecart fuse, the village NBT round trip, fishing wait times and Lure, the structure
+spawn lists, potion effects, thorns, love mode, shields, death messages, 99 base attribute values, slime sizes, the
+pearl cooldown, axes against shields, bottling dragon's breath and the adventure-mode item lists --- the audit groups
+compare values computed by hand from the Java for the path finder (node classification, sized node types, path
+shapes, falls, re-pathing), the AI tasks, every mob family, projectiles and leashes, structure mobs, and the framework
+(piston moves, falling blocks, concrete powder, the untouched world generator), and a group of hooks tests spawn-pack
+group data, sleeping, difficulty scaling, statistics, the wither skull, village reputation, gateways, command blocks
+and structure blocks. \src{tests/test\_dragon.c} (70 checks) covers the fight manager, the crystals, the gateways and
+the exit portal. \src{tests/test\_physics.c} measures player movement (above) and \src{tests/test\_integration.c}
+walks the player through a loaded world. None of the tests covers the deviations marked in this chapter, which were
+found by reading the code against the Java.
+
+\endgroup
+
+\section{Parity tables}
+
+The tables below are generated from the parity audit in \src{docs/parity/entities.md}; they list every vanilla class
+of the entity, AI, path-finding, potion and village packages with the place it is implemented and how closely it
+follows the Java client.
+
+\IfFileExists{ch/gen-entities.tex}{\input{ch/gen-entities}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}

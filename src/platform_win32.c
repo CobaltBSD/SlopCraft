@@ -1,0 +1,728 @@
+/* platform_win32.c - Win32 + WGL implementation of platform.h.
+ * Legacy (compatibility) OpenGL context, raw-input mouse look, LWJGL2 key codes. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "platform.h"
+#include "util.h"
+
+#ifndef WM_MOUSEHWHEEL
+#define WM_MOUSEHWHEEL 0x020E
+#endif
+#ifndef MAPVK_VK_TO_VSC
+#define MAPVK_VK_TO_VSC 0
+#endif
+#ifndef HID_USAGE_PAGE_GENERIC
+#define HID_USAGE_PAGE_GENERIC ((USHORT)0x01)
+#endif
+#ifndef HID_USAGE_GENERIC_MOUSE
+#define HID_USAGE_GENERIC_MOUSE ((USHORT)0x02)
+#endif
+
+#define EVQ_SIZE 1024
+
+static struct {
+    HINSTANCE inst;
+    HWND hwnd;
+    HDC hdc;
+    HGLRC glrc;
+    int width, height;
+    int focused;
+    int close_requested;
+
+    Event queue[EVQ_SIZE];
+    int q_head, q_count;
+    int pumped;
+
+    unsigned char keys[KEY_COUNT];
+    unsigned char buttons[MOUSE_BUTTONS];
+    int mouse_x, mouse_y;
+    int wheel_accum;
+    WCHAR high_surrogate;
+    int captured_buttons;
+
+    int grabbed;
+    int clip_active;
+    long raw_dx, raw_dy;
+    int have_abs;
+    long last_abs_x, last_abs_y;
+
+    int (WINAPI *swap_interval)(int);
+    int vsync_known;
+
+    int fullscreen;
+    WINDOWPLACEMENT saved_placement;
+    LONG saved_style, saved_exstyle;
+
+    int timer_period_set;
+
+    char *clip_buf;
+    size_t clip_cap;
+} W;
+
+static const WCHAR CLASS_NAME[] = L"SlopCraftWindowClass";
+static LARGE_INTEGER qpc_freq, qpc_start;   /* outside W: survives plat_init reset */
+
+/* ------------------------------------------------------------------ events */
+
+static void push_event(const Event *e) {
+    if (W.q_count == EVQ_SIZE) {           /* overflow: drop the oldest */
+        W.q_head = (W.q_head + 1) % EVQ_SIZE;
+        W.q_count--;
+    }
+    W.queue[(W.q_head + W.q_count) % EVQ_SIZE] = *e;
+    W.q_count++;
+}
+
+static void emit_key(int code, int down, int repeat) {
+    Event e;
+    if (code <= 0 || code >= KEY_COUNT) return;
+    memset(&e, 0, sizeof e);
+    e.type = down ? EV_KEY_DOWN : EV_KEY_UP;
+    e.key = code;
+    e.repeat = repeat;
+    e.x = W.mouse_x; e.y = W.mouse_y;
+    e.focused = W.focused;
+    W.keys[code] = (unsigned char)(down ? 1 : 0);
+    push_event(&e);
+}
+
+static void emit_button(int button, int down) {
+    Event e;
+    if (button < 0 || button >= MOUSE_BUTTONS) return;
+    memset(&e, 0, sizeof e);
+    e.type = down ? EV_MOUSE_DOWN : EV_MOUSE_UP;
+    e.key = button;
+    e.x = W.mouse_x; e.y = W.mouse_y;
+    e.focused = W.focused;
+    W.buttons[button] = (unsigned char)(down ? 1 : 0);
+    push_event(&e);
+
+    /* keep receiving button-up events when the pointer leaves the window */
+    if (down) {
+        if (W.captured_buttons++ == 0) SetCapture(W.hwnd);
+    } else if (W.captured_buttons > 0) {
+        if (--W.captured_buttons == 0) ReleaseCapture();
+    }
+}
+
+static void emit_char(uint32_t cp) {
+    Event e;
+    if (cp < 32 || cp == 127) return;   /* control characters are reported as key events */
+    memset(&e, 0, sizeof e);
+    e.type = EV_CHAR;
+    e.chr = cp;
+    e.focused = W.focused;
+    push_event(&e);
+}
+
+static void release_all_input(void) {
+    int i;
+    for (i = 0; i < KEY_COUNT; i++)
+        if (W.keys[i]) emit_key(i, 0, 0);
+    for (i = 0; i < MOUSE_BUTTONS; i++)
+        if (W.buttons[i]) emit_button(i, 0);
+    if (W.captured_buttons) { W.captured_buttons = 0; ReleaseCapture(); }
+    W.high_surrogate = 0;
+}
+
+/* ------------------------------------------------------------- mouse grab */
+
+static void apply_clip(void) {
+    RECT r;
+    POINT tl, br;
+    if (!W.hwnd) return;
+    if (W.grabbed && W.focused) {
+        GetClientRect(W.hwnd, &r);
+        tl.x = r.left; tl.y = r.top;
+        br.x = r.right; br.y = r.bottom;
+        ClientToScreen(W.hwnd, &tl);
+        ClientToScreen(W.hwnd, &br);
+        r.left = tl.x; r.top = tl.y; r.right = br.x; r.bottom = br.y;
+        ClipCursor(&r);
+        W.clip_active = 1;
+    } else if (W.clip_active) {
+        ClipCursor(NULL);
+        W.clip_active = 0;
+    }
+}
+
+static void recenter_cursor(void) {
+    POINT p, c;
+    if (!W.grabbed || !W.focused) return;
+    c.x = W.width / 2; c.y = W.height / 2;
+    W.mouse_x = c.x; W.mouse_y = c.y;
+    ClientToScreen(W.hwnd, &c);
+    if (GetCursorPos(&p) && (p.x != c.x || p.y != c.y))
+        SetCursorPos(c.x, c.y);
+}
+
+static void set_focus(int f) {
+    Event e;
+    f = f ? 1 : 0;
+    if (f == W.focused) return;
+    W.focused = f;
+    if (!f) release_all_input();
+    W.raw_dx = W.raw_dy = 0;
+    W.have_abs = 0;
+    apply_clip();
+    if (f && W.grabbed) { SetCursor(NULL); recenter_cursor(); }
+    memset(&e, 0, sizeof e);
+    e.type = EV_FOCUS;
+    e.focused = f;
+    push_event(&e);
+}
+
+/* -------------------------------------------------------------- keyboard */
+
+static int translate_key(WPARAM vk, LPARAM lp) {
+    int sc = (int)((lp >> 16) & 0xFF);
+    int ext = (int)((lp >> 24) & 1);
+    if (sc == 0) sc = (int)MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC) & 0xFF;
+    if (sc == 0) return 0;
+    /* NumLock arrives as extended 0x45, Pause as plain 0x45 (LWJGL: NUMLOCK 69, PAUSE 197). */
+    if (sc == 0x45) return ext ? 0x45 : 0xC5;
+    if (vk == VK_PAUSE) return 0xC5;
+    return ext ? (0x80 | sc) : sc;
+}
+
+/* --------------------------------------------------------------- wndproc */
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE: {
+        Event e;
+        memset(&e, 0, sizeof e);
+        e.type = EV_CLOSE;
+        push_event(&e);
+        W.close_requested = 1;
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_SETFOCUS:  set_focus(1); return 0;
+    case WM_KILLFOCUS: set_focus(0); return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) set_focus(0);
+        break;
+
+    case WM_SYSCOMMAND:
+        /* suppress the Alt / F10 menu mode which would stall the main loop */
+        if ((wp & 0xFFF0) == SC_KEYMENU) return 0;
+        if (((wp & 0xFFF0) == SC_SCREENSAVE || (wp & 0xFFF0) == SC_MONITORPOWER) && W.fullscreen) return 0;
+        break;
+
+    case WM_SIZE: {
+        int w = LOWORD(lp), h = HIWORD(lp);
+        if (wp != SIZE_MINIMIZED && w > 0 && h > 0 && (w != W.width || h != W.height)) {
+            Event e;
+            W.width = w; W.height = h;
+            memset(&e, 0, sizeof e);
+            e.type = EV_RESIZE;
+            e.x = w; e.y = h;
+            e.focused = W.focused;
+            push_event(&e);
+        }
+        apply_clip();
+        return 0;
+    }
+    case WM_MOVE:
+        apply_clip();
+        break;
+
+    case WM_SETCURSOR:
+        if (W.grabbed && W.focused && LOWORD(lp) == HTCLIENT) {
+            SetCursor(NULL);
+            return TRUE;
+        }
+        break;
+
+    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+    case WM_KEYUP:   case WM_SYSKEYUP: {
+        int down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+        int code = translate_key(wp, lp);
+        if (code > 0 && code < KEY_COUNT) {
+            if (down) {
+                int repeat = ((lp >> 30) & 1) || W.keys[code];
+                emit_key(code, 1, repeat);
+            } else {
+                /* Print Screen only delivers key-up: synthesize the press. */
+                if (!W.keys[code] && wp == VK_SNAPSHOT) emit_key(code, 1, 0);
+                emit_key(code, 0, 0);
+            }
+        }
+        if (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) break;   /* keep Alt+F4 working */
+        return 0;
+    }
+
+    case WM_CHAR: case WM_SYSCHAR: {
+        WCHAR c = (WCHAR)wp;
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            W.high_surrogate = c;
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            if (W.high_surrogate)
+                emit_char(0x10000u + (((uint32_t)W.high_surrogate - 0xD800u) << 10) + ((uint32_t)c - 0xDC00u));
+            W.high_surrogate = 0;
+        } else {
+            W.high_surrogate = 0;
+            emit_char((uint32_t)c);
+        }
+        if (msg == WM_SYSCHAR) break;
+        return 0;
+    }
+    case WM_UNICHAR:
+        if (wp == UNICODE_NOCHAR) return TRUE;
+        emit_char((uint32_t)wp);
+        return 0;
+
+    case WM_MOUSEMOVE:
+        if (!W.grabbed) {
+            W.mouse_x = (int)(short)LOWORD(lp);
+            W.mouse_y = (int)(short)HIWORD(lp);
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN: emit_button(MOUSE_LEFT, 1);   return 0;
+    case WM_LBUTTONUP:   emit_button(MOUSE_LEFT, 0);   return 0;
+    case WM_RBUTTONDOWN: emit_button(MOUSE_RIGHT, 1);  return 0;
+    case WM_RBUTTONUP:   emit_button(MOUSE_RIGHT, 0);  return 0;
+    case WM_MBUTTONDOWN: emit_button(MOUSE_MIDDLE, 1); return 0;
+    case WM_MBUTTONUP:   emit_button(MOUSE_MIDDLE, 0); return 0;
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
+        int b = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
+        emit_button(b, msg == WM_XBUTTONDOWN);
+        return TRUE;
+    }
+
+    case WM_MOUSEWHEEL: {
+        int notches;
+        W.wheel_accum += GET_WHEEL_DELTA_WPARAM(wp);
+        notches = W.wheel_accum / WHEEL_DELTA;
+        if (notches != 0) {
+            Event e;
+            W.wheel_accum -= notches * WHEEL_DELTA;
+            memset(&e, 0, sizeof e);
+            e.type = EV_MOUSE_WHEEL;
+            e.wheel = notches;
+            e.x = W.mouse_x; e.y = W.mouse_y;
+            e.focused = W.focused;
+            push_event(&e);
+        }
+        return 0;
+    }
+
+    case WM_INPUT: {
+        RAWINPUT raw;
+        UINT size = sizeof raw;
+        if (W.grabbed && W.focused &&
+            GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+            raw.header.dwType == RIM_TYPEMOUSE) {
+            if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
+                /* remote desktop / tablets: convert absolute positions to deltas */
+                int vd = (raw.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+                int sw = GetSystemMetrics(vd ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+                int sh = GetSystemMetrics(vd ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+                long ax = (long)((double)raw.data.mouse.lLastX / 65535.0 * sw);
+                long ay = (long)((double)raw.data.mouse.lLastY / 65535.0 * sh);
+                if (W.have_abs) { W.raw_dx += ax - W.last_abs_x; W.raw_dy += ay - W.last_abs_y; }
+                W.last_abs_x = ax; W.last_abs_y = ay;
+                W.have_abs = 1;
+            } else {
+                W.raw_dx += raw.data.mouse.lLastX;
+                W.raw_dy += raw.data.mouse.lLastY;
+            }
+        }
+        break;   /* DefWindowProc performs cleanup for WM_INPUT */
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* ------------------------------------------------------------------- init */
+
+static WCHAR *utf8_to_wide(const char *s) {
+    int n;
+    WCHAR *w;
+    if (!s) s = "";
+    n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) { w = xmalloc(sizeof(WCHAR)); w[0] = 0; return w; }
+    w = xmalloc((size_t)n * sizeof(WCHAR));
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+
+typedef const char *(WINAPI *WglExtStringARB)(HDC);
+typedef const char *(WINAPI *WglExtStringEXT)(void);
+
+static int has_ext(const char *list, const char *name) {
+    size_t n = strlen(name);
+    const char *p = list;
+    if (!list) return 0;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == 0)) return 1;
+        p += n;
+    }
+    return 0;
+}
+
+static int valid_proc(PROC p) {
+    intptr_t v = (intptr_t)p;
+    return !(v == 0 || v == 1 || v == 2 || v == 3 || v == -1);
+}
+
+static void lookup_swap_interval(void) {
+    const char *exts = NULL;
+    PROC p = wglGetProcAddress("wglGetExtensionsStringARB");
+    int ext_known = 0;
+    if (valid_proc(p)) {
+        exts = ((WglExtStringARB)(void *)p)(W.hdc);
+    } else {
+        p = wglGetProcAddress("wglGetExtensionsStringEXT");
+        if (valid_proc(p)) exts = ((WglExtStringEXT)(void *)p)();
+    }
+    if (exts) ext_known = 1;
+    if (!ext_known || has_ext(exts, "WGL_EXT_swap_control")) {
+        p = wglGetProcAddress("wglSwapIntervalEXT");
+        if (valid_proc(p)) W.swap_interval = (int (WINAPI *)(int))(void *)p;
+    }
+    if (!W.swap_interval) log_warn("platform: WGL_EXT_swap_control unavailable, vsync cannot be changed");
+}
+
+int plat_init(const char *title, int width, int height) {
+    WNDCLASSEXW wc;
+    PIXELFORMATDESCRIPTOR pfd;
+    RECT r;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    DWORD exstyle = WS_EX_APPWINDOW;
+    WCHAR *wtitle;
+    int fmt, x, y, ww, wh;
+    RAWINPUTDEVICE rid;
+
+    memset(&W, 0, sizeof W);
+    if (width <= 0) width = 854;
+    if (height <= 0) height = 480;
+
+    SetProcessDPIAware();
+    if (timeBeginPeriod(1) == TIMERR_NOERROR) W.timer_period_set = 1;
+    plat_time();   /* establish the time base */
+
+    W.inst = GetModuleHandleW(NULL);
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = W.inst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wc.lpszClassName = CLASS_NAME;
+    if (!RegisterClassExW(&wc)) {
+        log_warn("platform: RegisterClassEx failed (%lu)", (unsigned long)GetLastError());
+        return 0;
+    }
+
+    r.left = 0; r.top = 0; r.right = width; r.bottom = height;
+    AdjustWindowRectEx(&r, style, FALSE, exstyle);
+    ww = r.right - r.left;
+    wh = r.bottom - r.top;
+    x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
+    y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+
+    wtitle = utf8_to_wide(title);
+    W.hwnd = CreateWindowExW(exstyle, CLASS_NAME, wtitle, style, x, y, ww, wh, NULL, NULL, W.inst, NULL);
+    free(wtitle);
+    if (!W.hwnd) {
+        log_warn("platform: CreateWindowEx failed (%lu)", (unsigned long)GetLastError());
+        UnregisterClassW(CLASS_NAME, W.inst);
+        return 0;
+    }
+    W.hdc = GetDC(W.hwnd);
+
+    memset(&pfd, 0, sizeof pfd);
+    pfd.nSize = sizeof pfd;
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cAlphaBits = 8;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+    fmt = ChoosePixelFormat(W.hdc, &pfd);
+    if (!fmt || !SetPixelFormat(W.hdc, fmt, &pfd)) {
+        log_warn("platform: pixel format selection failed (%lu)", (unsigned long)GetLastError());
+        plat_shutdown();
+        return 0;
+    }
+    DescribePixelFormat(W.hdc, fmt, sizeof pfd, &pfd);
+    W.glrc = wglCreateContext(W.hdc);
+    if (!W.glrc || !wglMakeCurrent(W.hdc, W.glrc)) {
+        log_warn("platform: failed to create OpenGL context (%lu)", (unsigned long)GetLastError());
+        plat_shutdown();
+        return 0;
+    }
+    log_info("platform: pixel format %d: color %d, alpha %d, depth %d, stencil %d",
+             fmt, pfd.cColorBits, pfd.cAlphaBits, pfd.cDepthBits, pfd.cStencilBits);
+    if (pfd.dwFlags & PFD_GENERIC_FORMAT)
+        log_warn("platform: using the generic (software) OpenGL implementation");
+
+    lookup_swap_interval();
+
+    /* raw mouse input for grabbed mouse look */
+    rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+    rid.usUsage = HID_USAGE_GENERIC_MOUSE;
+    rid.dwFlags = 0;
+    rid.hwndTarget = W.hwnd;
+    if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
+        log_warn("platform: RegisterRawInputDevices failed (%lu)", (unsigned long)GetLastError());
+
+    GetClientRect(W.hwnd, &r);
+    W.width = r.right - r.left;
+    W.height = r.bottom - r.top;
+
+    ShowWindow(W.hwnd, SW_SHOW);
+    UpdateWindow(W.hwnd);
+    SetForegroundWindow(W.hwnd);
+    SetFocus(W.hwnd);
+    if (GetFocus() == W.hwnd && !W.focused) set_focus(1);
+    return 1;
+}
+
+void plat_shutdown(void) {
+    if (W.clip_active) { ClipCursor(NULL); W.clip_active = 0; }
+    if (W.hwnd) {
+        RAWINPUTDEVICE rid;
+        rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+        rid.usUsage = HID_USAGE_GENERIC_MOUSE;
+        rid.dwFlags = RIDEV_REMOVE;
+        rid.hwndTarget = NULL;
+        RegisterRawInputDevices(&rid, 1, sizeof rid);
+    }
+    if (W.glrc) {
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(W.glrc);
+        W.glrc = NULL;
+    }
+    if (W.hdc && W.hwnd) { ReleaseDC(W.hwnd, W.hdc); W.hdc = NULL; }
+    if (W.hwnd) { DestroyWindow(W.hwnd); W.hwnd = NULL; }
+    if (W.inst) { UnregisterClassW(CLASS_NAME, W.inst); W.inst = NULL; }
+    if (W.timer_period_set) { timeEndPeriod(1); W.timer_period_set = 0; }
+    free(W.clip_buf);
+    W.clip_buf = NULL;
+    W.clip_cap = 0;
+}
+
+/* ----------------------------------------------------------------- events */
+
+static void pump_messages(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            Event e;
+            memset(&e, 0, sizeof e);
+            e.type = EV_CLOSE;
+            push_event(&e);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (W.focused) {
+        /* With both Shift keys held, releasing one produces no event: poll the real state. */
+        if (W.keys[KEY_LSHIFT] && !(GetAsyncKeyState(VK_LSHIFT) & 0x8000)) emit_key(KEY_LSHIFT, 0, 0);
+        if (W.keys[KEY_RSHIFT] && !(GetAsyncKeyState(VK_RSHIFT) & 0x8000)) emit_key(KEY_RSHIFT, 0, 0);
+        recenter_cursor();
+    }
+}
+
+int plat_poll_event(Event *ev) {
+    if (W.q_count == 0 && !W.pumped) {
+        pump_messages();
+        W.pumped = 1;
+    }
+    if (W.q_count == 0) {
+        W.pumped = 0;   /* next poll cycle pumps again */
+        return 0;
+    }
+    *ev = W.queue[W.q_head];
+    W.q_head = (W.q_head + 1) % EVQ_SIZE;
+    W.q_count--;
+    return 1;
+}
+
+void plat_swap_buffers(void) {
+    if (W.hdc) SwapBuffers(W.hdc);
+}
+
+void plat_get_size(int *w, int *h) {
+    if (w) *w = W.width;
+    if (h) *h = W.height;
+}
+
+void plat_set_vsync(int on) {
+    if (W.swap_interval) W.swap_interval(on ? 1 : 0);
+}
+
+void plat_set_fullscreen(int on) {
+    on = on ? 1 : 0;
+    if (!W.hwnd || on == W.fullscreen) return;
+    if (on) {
+        MONITORINFO mi;
+        HMONITOR mon = MonitorFromWindow(W.hwnd, MONITOR_DEFAULTTONEAREST);
+        memset(&mi, 0, sizeof mi);
+        mi.cbSize = sizeof mi;
+        W.saved_placement.length = sizeof W.saved_placement;
+        if (!GetWindowPlacement(W.hwnd, &W.saved_placement) || !GetMonitorInfoW(mon, &mi)) return;
+        W.saved_style = GetWindowLongW(W.hwnd, GWL_STYLE);
+        W.saved_exstyle = GetWindowLongW(W.hwnd, GWL_EXSTYLE);
+        SetWindowLongW(W.hwnd, GWL_STYLE, (W.saved_style & ~(LONG)WS_OVERLAPPEDWINDOW) | (LONG)WS_POPUP);
+        SetWindowPos(W.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        W.fullscreen = 1;
+    } else {
+        SetWindowLongW(W.hwnd, GWL_STYLE, W.saved_style);
+        SetWindowLongW(W.hwnd, GWL_EXSTYLE, W.saved_exstyle);
+        SetWindowPlacement(W.hwnd, &W.saved_placement);
+        SetWindowPos(W.hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        W.fullscreen = 0;
+    }
+    apply_clip();
+    recenter_cursor();
+}
+
+int plat_key_down(int key) {
+    return (key > 0 && key < KEY_COUNT) ? W.keys[key] : 0;
+}
+
+int plat_mouse_down(int button) {
+    return (button >= 0 && button < MOUSE_BUTTONS) ? W.buttons[button] : 0;
+}
+
+void plat_get_mouse(int *x, int *y) {
+    if (x) *x = W.mouse_x;
+    if (y) *y = W.mouse_y;
+}
+
+void plat_grab_mouse(int grab) {
+    grab = grab ? 1 : 0;
+    if (!W.hwnd || grab == W.grabbed) return;
+    W.grabbed = grab;
+    W.raw_dx = W.raw_dy = 0;
+    W.have_abs = 0;
+    if (grab) {
+        if (W.focused) SetCursor(NULL);
+        recenter_cursor();
+    } else {
+        POINT p;
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+        if (GetCursorPos(&p) && ScreenToClient(W.hwnd, &p)) { W.mouse_x = p.x; W.mouse_y = p.y; }
+    }
+    apply_clip();
+}
+
+void plat_mouse_delta(int *dx, int *dy) {
+    if (W.grabbed && W.focused) {
+        if (dx) *dx = (int)W.raw_dx;
+        if (dy) *dy = (int)W.raw_dy;
+    } else {
+        if (dx) *dx = 0;
+        if (dy) *dy = 0;
+    }
+    W.raw_dx = W.raw_dy = 0;
+}
+
+double plat_time(void) {
+    LARGE_INTEGER now;
+    if (qpc_freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&qpc_freq);
+        QueryPerformanceCounter(&qpc_start);
+    }
+    QueryPerformanceCounter(&now);
+    return (double)(now.QuadPart - qpc_start.QuadPart) / (double)qpc_freq.QuadPart;
+}
+
+void plat_sleep_ms(int ms) {
+    Sleep(ms > 0 ? (DWORD)ms : 0);
+}
+
+/* -------------------------------------------------------------- clipboard */
+
+static int open_clipboard(void) {
+    int i;
+    for (i = 0; i < 10; i++) {
+        if (OpenClipboard(W.hwnd)) return 1;
+        Sleep(2);
+    }
+    return 0;
+}
+
+const char *plat_clipboard_get(void) {
+    HANDLE h;
+    const WCHAR *ws;
+    int n;
+    if (!W.clip_buf) { W.clip_cap = 1; W.clip_buf = xmalloc(1); }
+    W.clip_buf[0] = 0;
+    if (!open_clipboard()) return W.clip_buf;
+    h = GetClipboardData(CF_UNICODETEXT);
+    if (h && (ws = (const WCHAR *)GlobalLock(h)) != NULL) {
+        n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, NULL, 0, NULL, NULL);
+        if (n > 0) {
+            char *src, *dst;
+            if ((size_t)n > W.clip_cap) {
+                W.clip_buf = xrealloc(W.clip_buf, (size_t)n);
+                W.clip_cap = (size_t)n;
+            }
+            WideCharToMultiByte(CP_UTF8, 0, ws, -1, W.clip_buf, n, NULL, NULL);
+            /* CRLF -> LF */
+            for (src = dst = W.clip_buf; *src; src++)
+                if (!(src[0] == '\r' && src[1] == '\n')) *dst++ = *src;
+            *dst = 0;
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return W.clip_buf;
+}
+
+void plat_clipboard_set(const char *utf8) {
+    WCHAR *wide, *out;
+    HGLOBAL mem;
+    size_t len, lf = 0, i, j;
+    if (!utf8) utf8 = "";
+    wide = utf8_to_wide(utf8);
+    len = wcslen(wide);
+    for (i = 0; i < len; i++)
+        if (wide[i] == L'\n' && (i == 0 || wide[i - 1] != L'\r')) lf++;
+    mem = GlobalAlloc(GMEM_MOVEABLE, (len + lf + 1) * sizeof(WCHAR));
+    if (!mem) { free(wide); return; }
+    out = (WCHAR *)GlobalLock(mem);
+    if (!out) { GlobalFree(mem); free(wide); return; }
+    for (i = j = 0; i < len; i++) {           /* LF -> CRLF */
+        if (wide[i] == L'\n' && (i == 0 || wide[i - 1] != L'\r')) out[j++] = L'\r';
+        out[j++] = wide[i];
+    }
+    out[j] = 0;
+    GlobalUnlock(mem);
+    free(wide);
+    if (!open_clipboard()) { GlobalFree(mem); return; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+    CloseClipboard();
+}

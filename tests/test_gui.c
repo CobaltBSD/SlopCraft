@@ -1,0 +1,371 @@
+/* test_gui.c - headless checks for the GUI domain (gui.c, gui_inventory.c, gui_containers.c):
+ *   FontRenderer glyph widths read from the real ascii.png / glyph_sizes.bin against the vanilla default pack,
+ *   getStringWidth bold / section-sign quirks, trimStringToWidth, wrapFormattedStringToWidth (word breaks and the
+ *   colour / style carried onto the next line), Container.slotClick for PICKUP (left / right, merge, swap),
+ *   QUICK_CRAFT (even split, one each), PICKUP_ALL (two passes, full stacks last), SWAP with a hotbar key, CLONE,
+ *   ContainerPlayer.transferStackInSlot (hotbar <-> main, armour to its slot), the potion icon table
+ *   (Potion.setIconIndex) and Potion.getPotionDurationString, the ender chest "EnderItems" round trip, the spectator
+ *   menu (SpectatorMenu slots, selection, scrolling, close), LanServerDetector parsing / LanServerList, the GuiWinGame
+ *   text (PLAYERNAME, Random(8124371) scrambling, 274 px wrap), GuiSubtitleOverlay de-duplication,
+ *   ItemStack.animationsToGo and the RecipeBookClient grouping.
+ * Usage: test_gui [root]   (root = directory containing assets; default "..")
+ * Build (Git Bash, project root, after ./build.sh):
+ *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
+ *     build/tmp/game_nomain.o -o build/test_gui.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && (cd build && ./test_gui.exe ..) */
+#include "../src/gui_container.h"
+#include "../src/entity.h"
+#include "../src/assets.h"
+#include "../src/gui_screens.h"
+#include "../src/crafting.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void entity_types_init(void);
+
+static int fails, passes;
+#define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-64s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
+    if (ok_) passes++; else fails++; } while (0)
+
+#define SS "\xC2\xA7"   /* section sign */
+
+/* ------------------------------------------------------------------ font */
+static void test_font(void) {
+    /* FontRenderer.readFontTexture on the vanilla ascii.png: glyph pixel width + 1 (space fixed at 4) */
+    static const struct { char c; int w; } W[] = {
+        {' ', 4}, {'!', 2}, {'\'', 3}, {',', 2}, {'.', 2}, {':', 2}, {';', 2}, {'|', 2}, {'i', 2}, {'l', 3}, {'t', 4},
+        {'I', 4}, {'[', 4}, {']', 4}, {'f', 5}, {'k', 5}, {'(', 5}, {')', 5}, {'<', 5}, {'>', 5}, {'a', 6}, {'W', 6},
+        {'0', 6}, {'@', 7}, {'~', 7},
+    };
+    for (size_t i = 0; i < sizeof W / sizeof W[0]; i++) {
+        char what[64];
+        snprintf(what, sizeof what, "getCharWidth('%c')", W[i].c);
+        int got = font_char_width((uint32_t)(unsigned char)W[i].c);
+        CHECK(what, got == W[i].w, "got %d want %d", got, W[i].w);
+    }
+    CHECK("getCharWidth(section sign) == -1", font_char_width(0xA7) == -1, "got %d", font_char_width(0xA7));
+    /* unicode page glyph: CJK U+4E00 from glyph_sizes.bin: (end + 1 - start) / 2 + 1 */
+    int cjk = font_char_width(0x4E00);
+    CHECK("getCharWidth(U+4E00) from glyph_sizes.bin", cjk >= 7 && cjk <= 9, "got %d", cjk);
+    CHECK("getStringWidth(\"Hello\")", font_width("Hello") == 6 + 6 + 3 + 3 + 6, "got %d", font_width("Hello"));
+    CHECK("getStringWidth bold adds 1 per glyph", font_width(SS "lab") == 14, "got %d", font_width(SS "lab"));
+    CHECK("getStringWidth colour code keeps bold", font_width(SS "l" SS "ca") == 7, "got %d", font_width(SS "l" SS "ca"));
+    CHECK("getStringWidth reset clears bold", font_width(SS "la" SS "ra") == 13, "got %d", font_width(SS "la" SS "ra"));
+    CHECK("getStringWidth trailing section sign counts -1", font_width("a" SS) == 5, "got %d", font_width("a" SS));
+
+    char out[256];
+    font_trim("Hello World", 20, out, sizeof out);
+    CHECK("trimStringToWidth(\"Hello World\", 20)", !strcmp(out, "Hell"), "got '%s'", out);
+    font_trim(SS "cabc", 12, out, sizeof out);
+    CHECK("trimStringToWidth keeps codes, costs nothing", !strcmp(out, SS "cab"), "got '%s'", out);
+
+    int n = font_wrap("aaa bbb ccc", 40, out, sizeof out);
+    CHECK("wrapFormattedStringToWidth breaks at the space", n == 2 && !strcmp(out, "aaa bbb\nccc"), "got %d '%s'", n, out);
+    n = font_wrap(SS "c" SS "lred bold text", 60, out, sizeof out);
+    CHECK("wrap carries colour + bold to the next line", n == 2 && !strcmp(out, SS "c" SS "lred bold\n" SS "c" SS "ltext"), "got %d '%s'", n, out);
+    n = font_wrap(SS "a" SS "l" SS "b green?", 12, out, sizeof out);
+    CHECK("wrap: a colour code resets the carried styles", strstr(out, "\n" SS "b") != NULL, "got '%s'", out);
+    n = font_wrap("one\ntwo", 200, out, sizeof out);
+    CHECK("wrap honours newlines", n == 2 && !strcmp(out, "one\ntwo"), "got %d '%s'", n, out);
+    n = font_wrap("abcdefghij", 13, out, sizeof out);
+    CHECK("wrap splits inside a long word", n == 5 && !strncmp(out, "ab\ncd\n", 6), "got %d '%s'", n, out);
+    n = font_wrap("W", 2, out, sizeof out);
+    CHECK("wrap never loops on a glyph wider than the line", n == 1 && !strcmp(out, "W"), "got %d '%s'", n, out);
+}
+
+/* ------------------------------------------------------------------ Container.slotClick */
+static Player *P;
+static ItemStack slots[6];
+static Container C;
+
+static int id_of(const char *name) { const Item *it = item_by_name(name); return it ? it->id : -1; }
+static void reset(void) {
+    for (int i = 0; i < 6; i++) stack_free(&slots[i]);
+    stack_free(&P->cursor);
+    for (int i = 0; i < 9; i++) stack_free(&P->main[i]);
+    container_init(&C, &g_game);
+    for (int i = 0; i < 6; i++) container_add(&C, &slots[i], INV_OTHER, i, i * 18, 0, SK_NORMAL);
+}
+static void put(int i, const char *name, int n) { stack_free(&slots[i]); slots[i] = stack_make(id_of(name), n, 0); }
+static void cursor(const char *name, int n) { stack_free(&P->cursor); P->cursor = stack_make(id_of(name), n, 0); }
+static void click(int slot, int button, int type) { ItemStack r = container_slot_click(&C, slot, button, type); stack_free(&r); }
+static int cnt(const ItemStack *s) { return stack_empty(s) ? 0 : s->count; }
+
+static void test_slot_click(void) {
+    int stone = id_of("stone"), dirt = id_of("dirt");
+    reset(); put(0, "stone", 32); click(0, 0, CT_PICKUP);
+    CHECK("PICKUP left: whole stack to the cursor", cnt(&P->cursor) == 32 && cnt(&slots[0]) == 0, "cursor %d slot %d", cnt(&P->cursor), cnt(&slots[0]));
+    reset(); put(0, "stone", 33); click(0, 1, CT_PICKUP);
+    CHECK("PICKUP right: takes the larger half", cnt(&P->cursor) == 17 && cnt(&slots[0]) == 16, "cursor %d slot %d", cnt(&P->cursor), cnt(&slots[0]));
+    reset(); cursor("stone", 5); click(1, 1, CT_PICKUP);
+    CHECK("PICKUP right on empty slot: places one", cnt(&P->cursor) == 4 && cnt(&slots[1]) == 1, "cursor %d slot %d", cnt(&P->cursor), cnt(&slots[1]));
+    reset(); put(0, "stone", 60); cursor("stone", 10); click(0, 0, CT_PICKUP);
+    CHECK("PICKUP left onto same item: fills to 64", cnt(&P->cursor) == 6 && cnt(&slots[0]) == 64, "cursor %d slot %d", cnt(&P->cursor), cnt(&slots[0]));
+    reset(); put(0, "stone", 3); cursor("dirt", 7); click(0, 0, CT_PICKUP);
+    CHECK("PICKUP onto a different item swaps", P->cursor.id == stone && cnt(&P->cursor) == 3 && slots[0].id == dirt && cnt(&slots[0]) == 7,
+          "cursor %d x%d slot %d x%d", P->cursor.id, cnt(&P->cursor), slots[0].id, cnt(&slots[0]));
+
+    /* QUICK_CRAFT (drag): start (0), add slots (1), end (2); mode in bits 2-3 */
+    reset(); cursor("stone", 64);
+    click(-999, 0 | 0 << 2, CT_QUICK_CRAFT);
+    for (int s = 0; s < 3; s++) click(s, 1 | 0 << 2, CT_QUICK_CRAFT);
+    click(-999, 2 | 0 << 2, CT_QUICK_CRAFT);
+    CHECK("QUICK_CRAFT mode 0: even split 64 over 3", cnt(&slots[0]) == 21 && cnt(&slots[1]) == 21 && cnt(&slots[2]) == 21 && cnt(&P->cursor) == 1,
+          "%d %d %d cursor %d", cnt(&slots[0]), cnt(&slots[1]), cnt(&slots[2]), cnt(&P->cursor));
+    reset(); cursor("stone", 10); put(1, "stone", 5);
+    click(-999, 0 | 1 << 2, CT_QUICK_CRAFT);
+    for (int s = 0; s < 3; s++) click(s, 1 | 1 << 2, CT_QUICK_CRAFT);
+    click(-999, 2 | 1 << 2, CT_QUICK_CRAFT);
+    CHECK("QUICK_CRAFT mode 1: one per slot, onto existing", cnt(&slots[0]) == 1 && cnt(&slots[1]) == 6 && cnt(&slots[2]) == 1 && cnt(&P->cursor) == 7,
+          "%d %d %d cursor %d", cnt(&slots[0]), cnt(&slots[1]), cnt(&slots[2]), cnt(&P->cursor));
+    reset(); cursor("stone", 2);
+    click(-999, 0, CT_QUICK_CRAFT);
+    for (int s = 0; s < 3; s++) click(s, 1, CT_QUICK_CRAFT);
+    click(-999, 2, CT_QUICK_CRAFT);
+    CHECK("QUICK_CRAFT: no more slots than items", cnt(&slots[0]) == 1 && cnt(&slots[1]) == 1 && cnt(&slots[2]) == 0 && cnt(&P->cursor) == 0,
+          "%d %d %d cursor %d", cnt(&slots[0]), cnt(&slots[1]), cnt(&slots[2]), cnt(&P->cursor));
+    reset(); cursor("stone", 64);
+    P->is_creative = 0;
+    click(-999, 0 | 2 << 2, CT_QUICK_CRAFT);
+    click(0, 1 | 2 << 2, CT_QUICK_CRAFT);
+    click(-999, 2 | 2 << 2, CT_QUICK_CRAFT);
+    CHECK("QUICK_CRAFT mode 2 (clone drag) refused outside creative", cnt(&slots[0]) == 0 && cnt(&P->cursor) == 64, "slot %d cursor %d", cnt(&slots[0]), cnt(&P->cursor));
+
+    /* PICKUP_ALL (double click): partial stacks first, full stacks only in the second pass */
+    reset(); cursor("stone", 10); put(0, "stone", 5); put(1, "stone", 64); put(2, "stone", 7); put(3, "dirt", 9);
+    click(4, 0, CT_PICKUP_ALL);
+    CHECK("PICKUP_ALL: partial stacks, then the full one", cnt(&P->cursor) == 64 && cnt(&slots[0]) == 0 && cnt(&slots[1]) == 22 &&
+          cnt(&slots[2]) == 0 && cnt(&slots[3]) == 9, "cursor %d slots %d %d %d %d", cnt(&P->cursor), cnt(&slots[0]), cnt(&slots[1]), cnt(&slots[2]), cnt(&slots[3]));
+
+    /* SWAP (number key over a slot) */
+    reset(); put(2, "dirt", 4); click(2, 3, CT_SWAP);
+    CHECK("SWAP: slot to empty hotbar slot 3", P->main[3].id == dirt && cnt(&P->main[3]) == 4 && cnt(&slots[2]) == 0, "hotbar %d slot %d", cnt(&P->main[3]), cnt(&slots[2]));
+    reset(); put(2, "dirt", 4); P->main[0] = stack_make(stone, 9, 0); click(2, 0, CT_SWAP);
+    CHECK("SWAP: exchanges with an occupied hotbar slot", P->main[0].id == dirt && slots[2].id == stone && cnt(&slots[2]) == 9, "hotbar %d slot %d", P->main[0].id, slots[2].id);
+
+    /* CLONE (middle click) */
+    reset(); put(0, "dirt", 3); P->is_creative = 1; click(0, 2, CT_CLONE);
+    CHECK("CLONE in creative: full stack on the cursor", P->cursor.id == dirt && cnt(&P->cursor) == 64 && cnt(&slots[0]) == 3, "cursor %d", cnt(&P->cursor));
+    reset(); put(0, "dirt", 3); P->is_creative = 0; click(0, 2, CT_CLONE);
+    CHECK("CLONE in survival does nothing", cnt(&P->cursor) == 0, "cursor %d", cnt(&P->cursor));
+
+    /* ContainerPlayer.transferStackInSlot (shift click) */
+    for (int i = 0; i < 6; i++) stack_free(&slots[i]);
+    CraftState craft;
+    memset(&craft, 0, sizeof craft);
+    craft.w = craft.h = 2;
+    craft.first_grid_slot = 1;
+    Container pc;
+    container_init(&pc, &g_game);
+    build_player_container(&pc, P, &craft);
+    for (int i = 0; i < INV_MAIN; i++) stack_free(&P->main[i]);
+    P->main[0] = stack_make(stone, 20, 0);                 /* hotbar 0 = container slot 36 */
+    ItemStack r = container_slot_click(&pc, 36, 0, CT_QUICK_MOVE);
+    stack_free(&r);
+    CHECK("shift-click hotbar -> first main inventory slot", cnt(&P->main[0]) == 0 && P->main[9].id == stone && cnt(&P->main[9]) == 20,
+          "hotbar %d main9 %d", cnt(&P->main[0]), cnt(&P->main[9]));
+    r = container_slot_click(&pc, 9, 0, CT_QUICK_MOVE);
+    stack_free(&r);
+    CHECK("shift-click main -> hotbar", cnt(&P->main[9]) == 0 && cnt(&P->main[0]) == 20, "main9 %d hotbar %d", cnt(&P->main[9]), cnt(&P->main[0]));
+    int helmet = id_of("iron_helmet");
+    stack_free(&P->main[0]);
+    P->main[0] = stack_make(helmet, 1, 0);
+    r = container_slot_click(&pc, 36, 0, CT_QUICK_MOVE);
+    stack_free(&r);
+    CHECK("shift-click a helmet goes to the head slot", P->armor[3].id == helmet && cnt(&P->main[0]) == 0, "head %d", P->armor[3].id);
+    stack_free(&P->armor[3]);
+}
+
+/* ------------------------------------------------------------------ potions / ender chest */
+static void test_misc(void) {
+    CHECK("icon speed (0,0)", gui_potion_icon_index(EFF_SPEED) == 0, "%d", gui_potion_icon_index(EFF_SPEED));
+    CHECK("icon regeneration (7,0)", gui_potion_icon_index(EFF_REGENERATION) == 7, "%d", gui_potion_icon_index(EFF_REGENERATION));
+    CHECK("icon jump boost (2,1)", gui_potion_icon_index(EFF_JUMP_BOOST) == 10, "%d", gui_potion_icon_index(EFF_JUMP_BOOST));
+    CHECK("icon health boost (7,2)", gui_potion_icon_index(EFF_HEALTH_BOOST) == 23, "%d", gui_potion_icon_index(EFF_HEALTH_BOOST));
+    CHECK("instant health has no icon", gui_potion_icon_index(EFF_INSTANT_HEALTH) == -1, "%d", gui_potion_icon_index(EFF_INSTANT_HEALTH));
+    CHECK("instant damage is 'beneficial' (vanilla quirk)", gui_potion_beneficial(EFF_INSTANT_DAMAGE) == 1, "");
+    CHECK("glowing is not beneficial", gui_potion_beneficial(EFF_GLOWING) == 0, "");
+    char d[16];
+    CHECK("duration 3:00", !strcmp(gui_potion_duration_string(3600, d, sizeof d), "3:00"), "%s", d);
+    CHECK("duration 0:09", !strcmp(gui_potion_duration_string(199, d, sizeof d), "0:09"), "%s", d);
+    CHECK("duration **:** past 32767", !strcmp(gui_potion_duration_string(40000, d, sizeof d), "**:**"), "%s", d);
+
+    ItemStack *ender = gui_ender_items();
+    stack_free(&ender[4]);
+    ender[4] = stack_make(id_of("diamond"), 12, 0);
+    Nbt *tag = nbt_new(TAG_COMPOUND, "");
+    gui_ender_items_save(tag);
+    stack_free(&ender[4]);
+    gui_ender_items_load(tag);
+    CHECK("EnderItems save / load round trip", ender[4].id == id_of("diamond") && ender[4].count == 12, "id %d n %d", ender[4].id, ender[4].count);
+    Nbt *list = nbt_get(tag, "EnderItems");
+    CHECK("EnderItems entries carry Slot", list && list->count == 1 && nbt_int(list->children[0], "Slot", -1) == 4, "");
+    gui_ender_items_load(NULL);
+    CHECK("load without EnderItems clears", stack_empty(&ender[4]), "");
+    nbt_free(tag);
+}
+
+/* ------------------------------------------------------------------ parity pass 2: spectator menu, LAN, credits, ... */
+static void test_spectator(void) {
+    P->game_type = 3;   /* the local player is the only tab list entry and a spectator: nobody to teleport to */
+    CHECK("spectator menu starts closed", !gui_spectator_menu_active(), "");
+    gui_spectator_hotbar_selected(4);   /* the first key press only opens the menu */
+    CHECK("hotbar key opens the menu, nothing selected", gui_spectator_menu_active() && gui_spectator_selected_slot() == -1, "sel %d", gui_spectator_selected_slot());
+    CHECK("root slot 0 = teleport to player", !strcmp(gui_spectator_slot_name(0), i18n("spectatorMenu.teleport")), "%s", gui_spectator_slot_name(0));
+    CHECK("root slot 1 = teleport to team", !strcmp(gui_spectator_slot_name(1), i18n("spectatorMenu.team_teleport")), "%s", gui_spectator_slot_name(1));
+    CHECK("slots 2..6 empty", !gui_spectator_slot_name(2)[0] && !gui_spectator_slot_name(6)[0], "");
+    CHECK("slot 7 next page, disabled", !strcmp(gui_spectator_slot_name(7), i18n("spectatorMenu.next_page")) && !gui_spectator_slot_enabled(7), "");
+    CHECK("slot 8 close, enabled", !strcmp(gui_spectator_slot_name(8), i18n("spectatorMenu.close")) && gui_spectator_slot_enabled(8), "");
+    CHECK("single player: no players to teleport to (spectators are skipped)", !gui_spectator_slot_enabled(0), "");
+    CHECK("single player: no teams", !gui_spectator_slot_enabled(1), "");
+    gui_spectator_hotbar_selected(0);
+    CHECK("selecting a disabled category highlights it", gui_spectator_selected_slot() == 0, "sel %d", gui_spectator_selected_slot());
+    gui_spectator_hotbar_selected(0);
+    CHECK("selecting it again does not enter it", gui_spectator_selected_slot() == 0 && gui_spectator_page() == 0, "");
+    gui_spectator_hotbar_selected(3);
+    CHECK("an empty slot cannot be selected", gui_spectator_selected_slot() == 0, "sel %d", gui_spectator_selected_slot());
+    gui_spectator_scroll(1);
+    CHECK("scrolling skips empty and disabled slots (0 -> 8)", gui_spectator_selected_slot() == 8, "sel %d", gui_spectator_selected_slot());
+    gui_spectator_scroll(1);
+    CHECK("scrolling past the end keeps the selection", gui_spectator_selected_slot() == 8, "sel %d", gui_spectator_selected_slot());
+    gui_spectator_middle_click();
+    CHECK("middle click activates the selection (close)", !gui_spectator_menu_active(), "");
+    gui_spectator_middle_click();
+    CHECK("middle click with the menu closed opens it", gui_spectator_menu_active() && gui_spectator_selected_slot() == -1, "");
+    gui_spectator_hotbar_selected(8);
+    gui_spectator_hotbar_selected(8);
+    CHECK("close via its hotbar key (twice)", !gui_spectator_menu_active(), "");
+    P->game_type = 0;
+    gui_spectator_hotbar_selected(0);
+    CHECK("a non-spectator local player makes the category usable", gui_spectator_slot_enabled(0), "");
+    gui_spectator_hotbar_selected(0);
+    gui_spectator_hotbar_selected(0);
+    CHECK("entering the category lists the local player", gui_spectator_selected_slot() == -1 && !strcmp(gui_spectator_slot_name(0), "Player"),
+          "sel %d name %s", gui_spectator_selected_slot(), gui_spectator_slot_name(0));
+    gui_spectator_hotbar_selected(8);
+    gui_spectator_hotbar_selected(8);
+}
+
+static void test_lan(void) {
+    char motd[256], ad[64];
+    CHECK("LAN ping parse", lan_parse_ping("[MOTD]My World[/MOTD][AD]51234[/AD]", motd, sizeof motd, ad, sizeof ad) &&
+          !strcmp(motd, "My World") && !strcmp(ad, "51234"), "%s / %s", motd, ad);
+    CHECK("LAN ping without [MOTD]: 'missing no'", !lan_parse_ping("hello", motd, sizeof motd, ad, sizeof ad) && !strcmp(motd, "missing no"), "%s", motd);
+    CHECK("LAN ping with two [/MOTD] is rejected", !lan_parse_ping("[MOTD]a[/MOTD]b[/MOTD][AD]1[/AD]", motd, sizeof motd, ad, sizeof ad), "");
+    CHECK("LAN ping without [AD] is rejected", !lan_parse_ping("[MOTD]a[/MOTD]", motd, sizeof motd, ad, sizeof ad), "");
+    lan_clear();
+    lan_add_server("[MOTD]World A[/MOTD][AD]25565[/AD]", "192.168.0.7");
+    lan_add_server("[MOTD]World A again[/MOTD][AD]25565[/AD]", "192.168.0.7");
+    lan_add_server("[MOTD]World B[/MOTD][AD]4000[/AD]", "192.168.0.8");
+    lan_add_server("junk", "192.168.0.9");
+    const LanServer *a = lan_server_at(0);
+    CHECK("LanServerList: one entry per ip:port, junk ignored", lan_server_count() == 2 && a && !strcmp(a->address, "192.168.0.7:25565") &&
+          !strcmp(a->motd, "World A"), "n %d", lan_server_count());
+    CHECK("LanServerList.wasUpdated", lan_was_updated(), "");
+    lan_set_not_updated();
+    lan_add_server("[MOTD]World A[/MOTD][AD]25565[/AD]", "192.168.0.7");
+    CHECK("a repeat announcement does not set wasUpdated", !lan_was_updated(), "");
+    lan_clear();
+}
+
+static void test_credits(void) {
+    char **lines = NULL;
+    int n = gui_win_game_lines(1, "Tester", &lines);
+    int found_name = 0, scrambled = 0, marker = 0, centred = 0, too_wide = 0;
+    for (int i = 0; i < n; i++) {
+        if (strstr(lines[i], "Tester")) found_name = 1;
+        if (strstr(lines[i], "PLAYERNAME")) found_name = -1000;
+        if (strstr(lines[i], SS "f" SS "k" SS "a" SS "b")) marker = 1;
+        if (strstr(lines[i], SS "f" SS "kXXX")) scrambled = 1;
+        if (!strncmp(lines[i], "[C]", 3)) centred = 1;
+        if (font_width(lines[i]) > 274 && strncmp(lines[i], "[C]", 3)) too_wide = 1;
+    }
+    CHECK("end poem + credits loaded", n > 500, "%d lines", n);
+    CHECK("PLAYERNAME replaced by the session name", found_name == 1, "%d", found_name);
+    CHECK("scramble markers replaced by section-f section-k + 3..6 X", scrambled && !marker, "scrambled %d marker %d", scrambled, marker);
+    CHECK("credits keep their [C] centring prefix", centred, "");
+    CHECK("every line wrapped to 274 px", !too_wide, "");
+    /* java.util.Random(8124371): the first scrambled run has nextInt(4) + 3 X */
+    int first = -1;
+    for (int i = 0; i < n && first < 0; i++) {
+        const char *k = strstr(lines[i], SS "f" SS "k");
+        if (k) { first = 0; k += 6; while (k[first] == 'X') first++; }
+    }
+    JRandom r;
+    jr_seed(&r, 8124371LL);
+    int want = jr_next_int_n(&r, 4) + 3;
+    CHECK("first scrambled run length from Random(8124371)", first == want, "got %d want %d", first, want);
+    for (int i = 0; i < n; i++) free(lines[i]);
+    free(lines);
+    char **c2 = NULL;
+    int n2 = gui_win_game_lines(0, "Tester", &c2);
+    CHECK("credits alone are shorter than poem + credits", n2 > 0 && n2 < n, "%d vs %d", n2, n);
+    for (int i = 0; i < n2; i++) free(c2[i]);
+    free(c2);
+}
+
+static int nbt_has_anim(const ItemStack *s) {
+    Nbt *t = stack_to_nbt(s, NULL);
+    int has = t && nbt_get(t, "animationsToGo") != NULL;
+    nbt_free(t);
+    return has;
+}
+
+static void test_subtitles_and_pop(void) {
+    int before = gui_subtitles_count();
+    gui_subtitles_sound_played("subtitles.entity.cow.ambient", 0, 64, 0);
+    gui_subtitles_sound_played("subtitles.entity.cow.ambient", 5, 64, 0);
+    gui_subtitles_sound_played("subtitles.entity.pig.ambient", 0, 64, 5);
+    gui_subtitles_sound_played(NULL, 0, 64, 0);
+    CHECK("subtitles: same text refreshes, no key adds nothing", gui_subtitles_count() == before + 2, "%d", gui_subtitles_count() - before);
+    ItemStack s = stack_make(id_of("stone"), 1, 0);
+    CHECK("ItemStack.animationsToGo starts at 0", s.animations_to_go == 0, "");
+    s.animations_to_go = 5;
+    ItemStack c = stack_copy(&s);
+    CHECK("ItemStack.copy keeps animationsToGo", c.animations_to_go == 5, "");
+    for (int i = 0; i < 7; i++) stack_tick_animation(&c);
+    CHECK("updateAnimation counts down to 0", c.animations_to_go == 0, "%d", c.animations_to_go);
+    CHECK("animationsToGo is not written to NBT", !nbt_has_anim(&s), "");
+    CHECK("animationsToGo does not affect stacking", stack_can_merge(&s, &c), "");
+    stack_free(&s);
+    stack_free(&c);
+}
+
+static void test_recipe_lists(void) {
+    int oak = -1, birch = -1, stick = -1;
+    for (int i = 0; i < crafting_recipe_count(); i++) {
+        const char *n = crafting_recipe_name(i);
+        if (strstr(n, "/oak_planks.json")) oak = i;
+        if (strstr(n, "/birch_planks.json")) birch = i;
+        if (strstr(n, "/stick.json")) stick = i;
+    }
+    int lo = recipe_book_list_of(oak), lb = recipe_book_list_of(birch), ls = recipe_book_list_of(stick);
+    CHECK("planks share one RecipeList (group planks)", oak >= 0 && lo >= 0 && lo == lb, "oak %d birch %d", lo, lb);
+    CHECK("the planks list holds all six woods", recipe_book_list_size(lo) == 6, "%d", recipe_book_list_size(lo));
+    CHECK("an ungrouped recipe is a list of its own", ls >= 0 && ls != lo && recipe_book_list_size(ls) == 1, "%d", recipe_book_list_size(ls));
+    CHECK("fewer lists than recipes", recipe_book_list_count() < crafting_recipe_count(), "%d / %d", recipe_book_list_count(), crafting_recipe_count());
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    const char *root = argc > 1 ? argv[1] : "..";
+    blocks_init();
+    item_init();
+    if (!assets_init(root)) { fprintf(stderr, "assets_init(%s) failed\n", root); return 1; }
+    entity_types_init();
+    font_init(0);
+    P = calloc(1, sizeof *P);
+    g_game.player = P;
+    test_font();
+    test_slot_click();
+    test_misc();
+    crafting_init();
+    test_spectator();
+    test_lan();
+    test_credits();
+    test_subtitles_and_pop();
+    test_recipe_lists();
+    printf("%d passed, %d failed\n", passes, fails);
+    return fails ? 1 : 0;
+}

@@ -1,0 +1,903 @@
+/* net_protocol.c - PacketBuffer (VarInt/VarLong/String/BlockPos/UUID/NBT/ItemStack), NettyVarint21FrameDecoder /
+ * Encoder, NettyCompressionDecoder / Encoder, the encrypting codec hookup, ITextComponent JSON formatting and the
+ * network form of BlockStateContainer (palette + BitArray). */
+#include "net.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define SECT "\xC2\xA7"
+
+/* ================================================================== VarInt / VarLong / BlockPos */
+int net_varint_size(int32_t v) {
+    uint32_t u = (uint32_t)v;
+    int n = 1;
+    while (u >= 0x80) { u >>= 7; n++; }
+    return n;
+}
+
+int net_varint_encode(int32_t v, uint8_t *out) {
+    uint32_t u = (uint32_t)v;
+    int n = 0;
+    do {
+        uint8_t b = (uint8_t)(u & 0x7F);
+        u >>= 7;
+        if (u) b |= 0x80;
+        out[n++] = b;
+    } while (u);
+    return n;
+}
+
+int net_varint_decode(const uint8_t *p, size_t len, int32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 5; i++) {
+        if ((size_t)i >= len) return 0;
+        v |= (uint32_t)(p[i] & 0x7F) << (7 * i);
+        if (!(p[i] & 0x80)) { *out = (int32_t)v; return i + 1; }
+    }
+    return -1;   /* "VarInt too big" */
+}
+
+int net_varlong_encode(int64_t v, uint8_t *out) {
+    uint64_t u = (uint64_t)v;
+    int n = 0;
+    do {
+        uint8_t b = (uint8_t)(u & 0x7F);
+        u >>= 7;
+        if (u) b |= 0x80;
+        out[n++] = b;
+    } while (u);
+    return n;
+}
+
+int net_varlong_decode(const uint8_t *p, size_t len, int64_t *out) {
+    uint64_t v = 0;
+    for (int i = 0; i < 10; i++) {
+        if ((size_t)i >= len) return 0;
+        v |= (uint64_t)(p[i] & 0x7F) << (7 * i);
+        if (!(p[i] & 0x80)) { *out = (int64_t)v; return i + 1; }
+    }
+    return -1;
+}
+
+int64_t net_pos_encode(int x, int y, int z) {
+    return (int64_t)(((uint64_t)(x & 0x3FFFFFF) << 38) | ((uint64_t)(y & 0xFFF) << 26) | (uint64_t)(z & 0x3FFFFFF));
+}
+
+void net_pos_decode(int64_t v, int *x, int *y, int *z) {
+    uint64_t u = (uint64_t)v;
+    int32_t xx = (int32_t)(u >> 38), yy = (int32_t)((u >> 26) & 0xFFF), zz = (int32_t)(u & 0x3FFFFFF);
+    if (xx >= 1 << 25) xx -= 1 << 26;
+    if (yy >= 1 << 11) yy -= 1 << 12;
+    if (zz >= 1 << 25) zz -= 1 << 26;
+    *x = xx; *y = yy; *z = zz;
+}
+
+/* ================================================================== writers */
+void pw_u8(Buf *b, int v) { uint8_t c = (uint8_t)v; buf_push(b, &c, 1); }
+void pw_bool(Buf *b, int v) { pw_u8(b, v ? 1 : 0); }
+void pw_i16(Buf *b, int v) { uint8_t t[2] = {(uint8_t)(v >> 8), (uint8_t)v}; buf_push(b, t, 2); }
+void pw_i32(Buf *b, int32_t v) {
+    uint32_t u = (uint32_t)v;
+    uint8_t t[4] = {(uint8_t)(u >> 24), (uint8_t)(u >> 16), (uint8_t)(u >> 8), (uint8_t)u};
+    buf_push(b, t, 4);
+}
+void pw_i64(Buf *b, int64_t v) {
+    uint64_t u = (uint64_t)v;
+    uint8_t t[8];
+    for (int i = 0; i < 8; i++) t[i] = (uint8_t)(u >> (56 - 8 * i));
+    buf_push(b, t, 8);
+}
+void pw_f32(Buf *b, float v) { uint32_t u; memcpy(&u, &v, 4); pw_i32(b, (int32_t)u); }
+void pw_f64(Buf *b, double v) { uint64_t u; memcpy(&u, &v, 8); pw_i64(b, (int64_t)u); }
+void pw_varint(Buf *b, int32_t v) { uint8_t t[5]; buf_push(b, t, (size_t)net_varint_encode(v, t)); }
+void pw_varlong(Buf *b, int64_t v) { uint8_t t[10]; buf_push(b, t, (size_t)net_varlong_encode(v, t)); }
+void pw_bytes(Buf *b, const uint8_t *p, size_t n) { if (n) buf_push(b, p, n); }
+void pw_bytearray(Buf *b, const uint8_t *p, size_t n) { pw_varint(b, (int32_t)n); pw_bytes(b, p, n); }
+void pw_string(Buf *b, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    pw_varint(b, (int32_t)n);
+    pw_bytes(b, (const uint8_t *)s, n);
+}
+void pw_position(Buf *b, int x, int y, int z) { pw_i64(b, net_pos_encode(x, y, z)); }
+void pw_uuid(Buf *b, const uint8_t uuid[16]) { buf_push(b, uuid, 16); }
+
+void pw_nbt(Buf *b, const Nbt *c) {
+    if (!c) { pw_u8(b, 0); return; }
+    size_t n;
+    uint8_t *raw = nbt_serialize(c, &n);
+    pw_bytes(b, raw, n);
+    free(raw);
+}
+
+void pw_slot(Buf *b, const ItemStack *s) {
+    if (!s || stack_empty(s)) { pw_i16(b, -1); return; }
+    pw_i16(b, s->id);
+    pw_u8(b, s->count);
+    pw_i16(b, s->damage);
+    pw_nbt(b, s->tag);
+}
+
+/* ================================================================== readers */
+void pr_init(PRead *r, const uint8_t *data, size_t len) { r->data = data; r->len = len; r->pos = 0; r->err = 0; }
+size_t pr_remaining(const PRead *r) { return r->pos < r->len ? r->len - r->pos : 0; }
+
+const uint8_t *pr_ptr(PRead *r, size_t n) {
+    if (r->err || n > pr_remaining(r)) { r->err = 1; r->pos = r->len; return NULL; }
+    const uint8_t *p = r->data + r->pos;
+    r->pos += n;
+    return p;
+}
+
+int pr_bytes(PRead *r, uint8_t *out, size_t n) {
+    const uint8_t *p = pr_ptr(r, n);
+    if (!p) { if (n) memset(out, 0, n); return 0; }
+    memcpy(out, p, n);
+    return 1;
+}
+
+int pr_u8(PRead *r) { const uint8_t *p = pr_ptr(r, 1); return p ? p[0] : 0; }
+int pr_i8(PRead *r) { return (int)(int8_t)pr_u8(r); }
+int pr_bool(PRead *r) { return pr_u8(r) != 0; }
+int pr_u16(PRead *r) { const uint8_t *p = pr_ptr(r, 2); return p ? (p[0] << 8 | p[1]) : 0; }
+int pr_i16(PRead *r) { return (int)(int16_t)pr_u16(r); }
+int32_t pr_i32(PRead *r) {
+    const uint8_t *p = pr_ptr(r, 4);
+    return p ? (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) : 0;
+}
+int64_t pr_i64(PRead *r) {
+    const uint8_t *p = pr_ptr(r, 8);
+    if (!p) return 0;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return (int64_t)v;
+}
+float pr_f32(PRead *r) { uint32_t u = (uint32_t)pr_i32(r); float f; memcpy(&f, &u, 4); return f; }
+double pr_f64(PRead *r) { uint64_t u = (uint64_t)pr_i64(r); double d; memcpy(&d, &u, 8); return d; }
+
+int32_t pr_varint(PRead *r) {
+    if (r->err) return 0;
+    int32_t v;
+    int n = net_varint_decode(r->data + r->pos, pr_remaining(r), &v);
+    if (n <= 0) { r->err = 1; r->pos = r->len; return 0; }
+    r->pos += (size_t)n;
+    return v;
+}
+
+int64_t pr_varlong(PRead *r) {
+    if (r->err) return 0;
+    int64_t v;
+    int n = net_varlong_decode(r->data + r->pos, pr_remaining(r), &v);
+    if (n <= 0) { r->err = 1; r->pos = r->len; return 0; }
+    r->pos += (size_t)n;
+    return v;
+}
+
+uint8_t *pr_bytearray(PRead *r, size_t *len, size_t max) {
+    int32_t n = pr_varint(r);
+    if (n < 0 || (size_t)n > max) { r->err = 1; *len = 0; return NULL; }
+    const uint8_t *p = pr_ptr(r, (size_t)n);
+    if (!p) { *len = 0; return NULL; }
+    uint8_t *out = xmalloc((size_t)n + 1);
+    memcpy(out, p, (size_t)n);
+    out[n] = 0;
+    *len = (size_t)n;
+    return out;
+}
+
+static const uint8_t *pr_string_raw(PRead *r, int max_chars, size_t *len) {
+    int32_t n = pr_varint(r);
+    if (n < 0 || (int64_t)n > (int64_t)max_chars * 4) { r->err = 1; *len = 0; return NULL; }
+    const uint8_t *p = pr_ptr(r, (size_t)n);
+    *len = p ? (size_t)n : 0;
+    return p;
+}
+
+int pr_string(PRead *r, char *out, size_t out_size, int max_chars) {
+    size_t n;
+    const uint8_t *p = pr_string_raw(r, max_chars, &n);
+    if (out_size == 0) return (int)n;
+    size_t k = n < out_size - 1 ? n : out_size - 1;
+    if (p) memcpy(out, p, k);
+    else k = 0;
+    out[k] = 0;
+    return (int)n;
+}
+
+char *pr_string_alloc(PRead *r, int max_chars) {
+    size_t n;
+    const uint8_t *p = pr_string_raw(r, max_chars, &n);
+    char *s = xmalloc(n + 1);
+    if (p) memcpy(s, p, n);
+    s[p ? n : 0] = 0;
+    return s;
+}
+
+void pr_position(PRead *r, int *x, int *y, int *z) { net_pos_decode(pr_i64(r), x, y, z); }
+void pr_uuid(PRead *r, uint8_t out[16]) { pr_bytes(r, out, 16); }
+
+/* ---- NBT sizing (so that NBT embedded in a packet can be handed to nbt_parse) ---- */
+static int nbt_skip_payload(const uint8_t *p, size_t len, size_t *pos, int type, int depth) {
+    if (depth > 512) return 0;
+#define NEED(n) do { if ((size_t)(n) > len - *pos) return 0; } while (0)
+    switch (type) {
+    case TAG_END: return 1;
+    case TAG_BYTE: NEED(1); *pos += 1; return 1;
+    case TAG_SHORT: NEED(2); *pos += 2; return 1;
+    case TAG_INT: case TAG_FLOAT: NEED(4); *pos += 4; return 1;
+    case TAG_LONG: case TAG_DOUBLE: NEED(8); *pos += 8; return 1;
+    case TAG_BYTE_ARRAY: case TAG_INT_ARRAY: case TAG_LONG_ARRAY: {
+        NEED(4);
+        int32_t n = (int32_t)((uint32_t)p[*pos] << 24 | (uint32_t)p[*pos + 1] << 16 | (uint32_t)p[*pos + 2] << 8 | p[*pos + 3]);
+        *pos += 4;
+        if (n < 0) return 0;
+        uint64_t sz = (uint64_t)n * (type == TAG_BYTE_ARRAY ? 1u : type == TAG_INT_ARRAY ? 4u : 8u);
+        if (sz > len - *pos) return 0;
+        *pos += (size_t)sz;
+        return 1;
+    }
+    case TAG_STRING: {
+        NEED(2);
+        size_t n = (size_t)(p[*pos] << 8 | p[*pos + 1]);
+        *pos += 2;
+        NEED(n);
+        *pos += n;
+        return 1;
+    }
+    case TAG_LIST: {
+        NEED(5);
+        int et = p[*pos];
+        int32_t n = (int32_t)((uint32_t)p[*pos + 1] << 24 | (uint32_t)p[*pos + 2] << 16 | (uint32_t)p[*pos + 3] << 8 | p[*pos + 4]);
+        *pos += 5;
+        if (n < 0 || et > TAG_LONG_ARRAY) return 0;
+        for (int32_t i = 0; i < n; i++) if (!nbt_skip_payload(p, len, pos, et, depth + 1)) return 0;
+        return 1;
+    }
+    case TAG_COMPOUND:
+        for (;;) {
+            NEED(1);
+            int t = p[(*pos)++];
+            if (t == TAG_END) return 1;
+            if (t > TAG_LONG_ARRAY) return 0;
+            NEED(2);
+            size_t n = (size_t)(p[*pos] << 8 | p[*pos + 1]);
+            *pos += 2;
+            NEED(n);
+            *pos += n;
+            if (!nbt_skip_payload(p, len, pos, t, depth + 1)) return 0;
+        }
+    default: return 0;
+    }
+#undef NEED
+}
+
+size_t net_nbt_size(const uint8_t *p, size_t len) {
+    if (len < 1) return 0;
+    int type = p[0];
+    if (type == TAG_END) return 1;
+    if (type > TAG_LONG_ARRAY || len < 3) return 0;
+    size_t pos = 1;
+    size_t n = (size_t)(p[1] << 8 | p[2]);
+    pos += 2;
+    if (n > len - pos) return 0;
+    pos += n;
+    if (!nbt_skip_payload(p, len, &pos, type, 0)) return 0;
+    return pos;
+}
+
+Nbt *pr_nbt(PRead *r) {
+    if (r->err) return NULL;
+    size_t avail = pr_remaining(r);
+    if (avail < 1) { r->err = 1; return NULL; }
+    if (r->data[r->pos] == TAG_END) { r->pos++; return NULL; }
+    size_t n = net_nbt_size(r->data + r->pos, avail);
+    if (n == 0 || n > 2097152) { r->err = 1; r->pos = r->len; return NULL; }
+    Nbt *t = nbt_parse(r->data + r->pos, n);
+    r->pos += n;
+    if (!t) r->err = 1;
+    return t;
+}
+
+ItemStack pr_slot(PRead *r) {
+    ItemStack s;
+    memset(&s, 0, sizeof s);
+    int id = pr_i16(r);
+    if (id < 0 || r->err) return s;
+    s.id = id;
+    s.count = pr_i8(r);
+    s.damage = pr_i16(r);
+    s.tag = pr_nbt(r);
+    if (r->err) { nbt_free(s.tag); memset(&s, 0, sizeof s); }
+    return s;
+}
+
+/* ================================================================== uuid / base64 / addresses */
+void net_uuid_to_string(const uint8_t u[16], char out[37]) {
+    static const char HEX[] = "0123456789abcdef";
+    int k = 0;
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) out[k++] = '-';
+        out[k++] = HEX[u[i] >> 4];
+        out[k++] = HEX[u[i] & 15];
+    }
+    out[k] = 0;
+}
+
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int net_uuid_parse(const char *s, uint8_t out[16]) {
+    int n = 0, hi = -1;
+    for (; *s && n < 16; s++) {
+        if (*s == '-') continue;
+        int v = hexval((unsigned char)*s);
+        if (v < 0) return 0;
+        if (hi < 0) hi = v;
+        else { out[n++] = (uint8_t)(hi << 4 | v); hi = -1; }
+    }
+    return n == 16;
+}
+
+uint8_t *net_base64_decode(const char *s, size_t *out_len) {
+    size_t n = strlen(s);
+    uint8_t *out = xmalloc(n * 3 / 4 + 4);
+    size_t k = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)s[i], v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break;
+        else continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out[k++] = (uint8_t)(acc >> bits); }
+    }
+    *out_len = k;
+    return out;
+}
+
+void net_parse_address(const char *s, char *host, size_t host_len, int *port) {
+    *port = NET_DEFAULT_PORT;
+    while (*s == ' ') s++;
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", s);
+    size_t tl = strlen(tmp);
+    while (tl > 0 && tmp[tl - 1] == ' ') tmp[--tl] = 0;
+    if (tmp[0] == '[') {
+        char *e = strchr(tmp, ']');
+        if (e) {
+            *e = 0;
+            snprintf(host, host_len, "%s", tmp + 1);
+            if (e[1] == ':' && e[2]) { int p = atoi(e + 2); if (p > 0 && p <= 65535) *port = p; }
+            return;
+        }
+    }
+    char *c1 = strchr(tmp, ':');
+    if (c1 && !strchr(c1 + 1, ':')) {
+        *c1 = 0;
+        char *end;
+        long p = strtol(c1 + 1, &end, 10);
+        if (end != c1 + 1 && *end == 0 && p > 0 && p <= 65535) *port = (int)p;
+    }
+    snprintf(host, host_len, "%s", tmp);
+}
+
+/* ================================================================== framing / compression / connection */
+#define MAX_PACKET 2097152
+
+void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len) {
+    Buf body = {0};
+    pw_varint(&body, id);
+    pw_bytes(&body, payload, len);
+    if (compression >= 0) {
+        Buf c = {0};
+        if (body.len < (size_t)compression) {
+            pw_varint(&c, 0);
+            pw_bytes(&c, body.data, body.len);
+        } else {
+            size_t zn;
+            uint8_t *z = zlib_compress(body.data, body.len, &zn);
+            pw_varint(&c, (int32_t)body.len);
+            pw_bytes(&c, z, zn);
+            free(z);
+        }
+        buf_free(&body);
+        body = c;
+    }
+    pw_varint(out, (int32_t)body.len);
+    pw_bytes(out, body.data, body.len);
+    buf_free(&body);
+}
+
+int net_unframe_packet(const uint8_t *p, size_t len, int compression, Buf *frame_out, char *err, size_t errlen) {
+    int32_t flen;
+    /* NettyVarint21FrameDecoder: at most 3 length bytes */
+    int n = net_varint_decode(p, len < 3 ? len : 3, &flen);
+    if (n == 0) {
+        if (len >= 3) { snprintf(err, errlen, "length wider than 21-bit"); return -1; }
+        return 0;
+    }
+    if (n < 0 || flen < 0) { snprintf(err, errlen, "length wider than 21-bit"); return -1; }
+    if ((size_t)flen > len - (size_t)n) return 0;
+    const uint8_t *body = p + n;
+    frame_out->len = 0;
+    if (compression < 0) {
+        pw_bytes(frame_out, body, (size_t)flen);
+    } else {
+        int32_t dlen;
+        int m = net_varint_decode(body, (size_t)flen, &dlen);
+        if (m <= 0) { snprintf(err, errlen, "bad compressed frame header"); return -1; }
+        if (dlen == 0) {
+            pw_bytes(frame_out, body + m, (size_t)flen - (size_t)m);
+        } else {
+            if (dlen < compression) { snprintf(err, errlen, "Badly compressed packet - size of %d is below server threshold of %d", dlen, compression); return -1; }
+            if (dlen > MAX_PACKET) { snprintf(err, errlen, "Badly compressed packet - size of %d is larger than protocol maximum of %d", dlen, MAX_PACKET); return -1; }
+            size_t out_n;
+            uint8_t *u = zlib_decompress(body + m, (size_t)flen - (size_t)m, &out_n);
+            if (!u || out_n != (size_t)dlen) { free(u); snprintf(err, errlen, "Badly compressed packet (inflate failed)"); return -1; }
+            pw_bytes(frame_out, u, out_n);
+            free(u);
+        }
+    }
+    return n + flen;
+}
+
+void net_conn_init(NetConn *c, NetSocket sock) {
+    memset(c, 0, sizeof *c);
+    c->sock = sock;
+    c->compression = -1;
+    if (sock != NET_INVALID_SOCKET) net_sock_set_blocking(sock, 0);
+}
+
+void net_conn_close(NetConn *c) {
+    if (c->sock != NET_INVALID_SOCKET) net_sock_close(c->sock);
+    c->sock = NET_INVALID_SOCKET;
+    buf_free(&c->in);
+    buf_free(&c->out);
+    buf_free(&c->frame);
+    c->in_pos = c->out_pos = 0;
+    c->closed = 1;
+}
+
+void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]) {
+    cfb8_init(&c->enc, secret, secret);
+    cfb8_init(&c->dec, secret, secret);
+    c->encrypted = 1;
+}
+
+int net_conn_flush(NetConn *c) {
+    if (c->closed || c->sock == NET_INVALID_SOCKET) return -1;
+    while (c->out_pos < c->out.len) {
+        int r = net_sock_send(c->sock, c->out.data + c->out_pos, c->out.len - c->out_pos);
+        if (r < 0) { c->closed = 1; snprintf(c->error, sizeof c->error, "Connection reset (send failed)"); return -1; }
+        if (r == 0) break;
+        c->out_pos += (size_t)r;
+        c->bytes_out += (uint64_t)r;
+    }
+    if (c->out_pos == c->out.len) { c->out.len = 0; c->out_pos = 0; }
+    else if (c->out_pos > 1 << 16) {
+        memmove(c->out.data, c->out.data + c->out_pos, c->out.len - c->out_pos);
+        c->out.len -= c->out_pos;
+        c->out_pos = 0;
+    }
+    return 0;
+}
+
+int net_conn_flush_blocking(NetConn *c, int timeout_ms) {
+    double end = net_time() + timeout_ms / 1000.0;
+    while (!c->closed && c->out_pos < c->out.len) {
+        if (net_conn_flush(c) < 0) return -1;
+        if (c->out_pos >= c->out.len) break;
+        if (net_time() > end) return -1;
+        net_sleep_ms(1);
+    }
+    return c->closed ? -1 : 0;
+}
+
+int net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
+    if (c->closed) return -1;
+    size_t start = c->out.len;
+    net_frame_packet(&c->out, c->compression, id, payload, len);
+    if (c->encrypted) cfb8_encrypt(&c->enc, c->out.data + start, c->out.len - start);
+    c->packets_out++;
+    return net_conn_flush(c);
+}
+
+int net_conn_recv(NetConn *c, int *id, PRead *body) {
+    for (;;) {
+        size_t avail = c->in.len - c->in_pos;
+        if (avail > 0) {
+            char err[200];
+            int r = net_unframe_packet(c->in.data + c->in_pos, avail, c->compression, &c->frame, err, sizeof err);
+            if (r < 0) {
+                snprintf(c->error, sizeof c->error, "%s", err);
+                c->closed = 1;
+                return -1;
+            }
+            if (r > 0) {
+                c->in_pos += (size_t)r;
+                if (c->in_pos == c->in.len) { c->in.len = 0; c->in_pos = 0; }
+                else if (c->in_pos > 1 << 20) {
+                    memmove(c->in.data, c->in.data + c->in_pos, c->in.len - c->in_pos);
+                    c->in.len -= c->in_pos;
+                    c->in_pos = 0;
+                }
+                int32_t pid;
+                int m = net_varint_decode(c->frame.data, c->frame.len, &pid);
+                if (m <= 0) { snprintf(c->error, sizeof c->error, "Bad packet id"); c->closed = 1; return -1; }
+                *id = pid;
+                pr_init(body, c->frame.data + m, c->frame.len - (size_t)m);
+                c->packets_in++;
+                return 1;
+            }
+        }
+        if (c->closed || c->sock == NET_INVALID_SOCKET) {
+            if (!c->error[0]) snprintf(c->error, sizeof c->error, "End of stream");
+            return -1;
+        }
+        buf_reserve(&c->in, 65536);
+        int n = net_sock_recv(c->sock, c->in.data + c->in.len, 65536);
+        if (n == 0) return 0;
+        if (n < 0) {
+            c->closed = 1;
+            snprintf(c->error, sizeof c->error, "End of stream");
+            /* loop once more: complete frames already buffered are still delivered */
+            if (c->in.len - c->in_pos == 0) return -1;
+            continue;
+        }
+        if (c->encrypted) cfb8_decrypt(&c->dec, c->in.data + c->in.len, (size_t)n);
+        c->in.len += (size_t)n;
+        c->bytes_in += (uint64_t)n;
+    }
+}
+
+/* ================================================================== text components */
+const char *(*net_translate)(const char *key);
+const char *(*net_keybind_name)(const char *keybind_id);
+const char *(*net_score_lookup)(const char *entry, const char *objective);
+
+/* clickEvent / hoverEvent collection (only used by net_text_format_events; evc is NULL otherwise) */
+typedef struct EvCtx { NetTextEvent *events; int max, count; } EvCtx;
+
+typedef struct {
+    int color;
+    signed char bold, italic, underlined, strikethrough, obfuscated;
+    EvCtx *evc;
+    int ev;          /* index into evc->events of the enclosing span, -1 = none */
+} TStyle;
+
+static const char *const COLOR_NAMES[] = {
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
+    "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white"
+};
+
+static void style_apply(TStyle *st, const JVal *v) {
+    if (!v || v->type != J_OBJ) return;
+    const JVal *c = json_get(v, "color");
+    if (c && c->type == J_STR) {
+        for (int i = 0; i < 16; i++) if (!strcmp(c->str, COLOR_NAMES[i])) st->color = i;
+        if (!strcmp(c->str, "reset")) st->color = 16;
+    }
+    static const char *const flags[5] = {"bold", "italic", "underlined", "strikethrough", "obfuscated"};
+    signed char *dst[5] = {&st->bold, &st->italic, &st->underlined, &st->strikethrough, &st->obfuscated};
+    for (int i = 0; i < 5; i++) {
+        const JVal *f = json_get(v, flags[i]);
+        if (f && f->type == J_BOOL) *dst[i] = (signed char)(f->boolean ? 1 : 0);
+        else if (f && f->type == J_STR) *dst[i] = (signed char)(!strcmp(f->str, "true"));
+    }
+}
+
+static void style_code(const TStyle *st, Buf *out) {
+    static const char CODES[] = "0123456789abcdef";
+    char tmp[32];
+    int k = 0;
+    if (st->color >= 0 && st->color < 16) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = CODES[st->color]; }
+    else if (st->color == 16) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'r'; }
+    if (st->bold == 1) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'l'; }
+    if (st->italic == 1) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'o'; }
+    if (st->underlined == 1) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'n'; }
+    if (st->obfuscated == 1) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'k'; }
+    if (st->strikethrough == 1) { tmp[k++] = '\xC2'; tmp[k++] = '\xA7'; tmp[k++] = 'm'; }
+    buf_push(out, tmp, (size_t)k);
+}
+
+static void emit_text(const TStyle *st, const char *text, size_t n, Buf *out) {
+    if (n == 0) return;
+    size_t begin = out->len;
+    style_code(st, out);
+    buf_push(out, text, n);
+    buf_push(out, SECT "r", 3);
+    if (st->evc && st->ev >= 0 && st->ev < st->evc->count) {
+        NetTextEvent *e = &st->evc->events[st->ev];
+        if (e->start < 0) e->start = (int)begin;
+        e->end = (int)out->len;
+    }
+}
+
+static void format_component(const JVal *v, const TStyle *parent, Buf *out, int depth);
+
+/* Style.setChatClickEvent / setChatHoverEvent: opens a new span inheriting the enclosing one. */
+static void style_events(TStyle *st, const JVal *v) {
+    EvCtx *c = st->evc;
+    if (!c || !v || v->type != J_OBJ) return;
+    const JVal *ce = json_get(v, "clickEvent"), *he = json_get(v, "hoverEvent");
+    if ((!ce || ce->type != J_OBJ) && (!he || he->type != J_OBJ)) return;
+    if (c->count >= c->max) return;
+    NetTextEvent *e = &c->events[c->count];
+    memset(e, 0, sizeof *e);
+    e->start = e->end = -1;
+    if (st->ev >= 0 && st->ev < c->count) {
+        const NetTextEvent *p = &c->events[st->ev];   /* inherit the half that is not overridden */
+        e->click = p->click;
+        snprintf(e->value, sizeof e->value, "%s", p->value);
+        snprintf(e->hover, sizeof e->hover, "%s", p->hover);
+    }
+    if (ce && ce->type == J_OBJ) {
+        static const char *const ACTIONS[] = {"", "open_url", "open_file", "run_command", "suggest_command", "change_page"};
+        const char *act = json_str(ce, "action", "");
+        e->click = NET_CLICK_NONE;
+        for (int i = 1; i <= NET_CLICK_CHANGE_PAGE; i++) if (!strcmp(act, ACTIONS[i])) e->click = i;
+        snprintf(e->value, sizeof e->value, "%s", json_str(ce, "value", ""));
+    }
+    if (he && he->type == J_OBJ && !strcmp(json_str(he, "action", ""), "show_text")) {
+        const JVal *val = json_get(he, "value");
+        if (val) {
+            char *s = net_text_format(val);     /* nested formatting never collects events (evc is NULL there) */
+            snprintf(e->hover, sizeof e->hover, "%s", s);
+            free(s);
+        }
+    }
+    st->ev = c->count++;
+}
+
+static void primitive_text(const JVal *v, char *tmp, size_t n) {
+    if (!v) { tmp[0] = 0; return; }
+    switch (v->type) {
+    case J_STR: snprintf(tmp, n, "%s", v->str); break;
+    case J_NUM:
+        if (v->num == (double)(int64_t)v->num) snprintf(tmp, n, "%lld", (long long)(int64_t)v->num);
+        else snprintf(tmp, n, "%g", v->num);
+        break;
+    case J_BOOL: snprintf(tmp, n, "%s", v->boolean ? "true" : "false"); break;
+    default: tmp[0] = 0; break;
+    }
+}
+
+static void format_translation(const char *fmt, const JVal *with, const TStyle *st, Buf *out, int depth) {
+    size_t len = strlen(fmt), lit = 0;
+    int next_arg = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (fmt[i] != '%') { i++; continue; }
+        /* %(?:(\d+)\$)?([A-Za-z%]|$) */
+        size_t j = i + 1;
+        int explicit_idx = -1;
+        size_t d = j;
+        while (d < len && fmt[d] >= '0' && fmt[d] <= '9') d++;
+        if (d > j && d < len && fmt[d] == '$') { explicit_idx = atoi(fmt + j) - 1; j = d + 1; }
+        char conv = j < len ? fmt[j] : 0;
+        if (conv != 0 && conv != '%' && conv != 's') { i++; continue; }  /* not a supported placeholder */
+        emit_text(st, fmt + lit, i - lit, out);
+        if (conv == '%') {
+            emit_text(st, "%", 1, out);
+        } else if (conv == 's') {
+            int idx = explicit_idx >= 0 ? explicit_idx : next_arg++;
+            const JVal *arg = with && with->type == J_ARR && idx >= 0 && idx < with->count ? with->items[idx] : NULL;
+            if (arg && (arg->type == J_OBJ || arg->type == J_ARR)) {
+                format_component(arg, st, out, depth + 1);
+            } else if (arg) {
+                char tmp[1024];
+                primitive_text(arg, tmp, sizeof tmp);
+                emit_text(st, tmp, strlen(tmp), out);
+            }
+        }
+        j = conv ? j + 1 : j;
+        i = lit = j;
+    }
+    emit_text(st, fmt + lit, len - lit, out);
+}
+
+static void format_component(const JVal *v, const TStyle *parent, Buf *out, int depth) {
+    if (!v || depth > 64) return;
+    if (v->type == J_STR || v->type == J_NUM || v->type == J_BOOL) {
+        char tmp[4096];
+        primitive_text(v, tmp, sizeof tmp);
+        emit_text(parent, tmp, strlen(tmp), out);
+        return;
+    }
+    if (v->type == J_ARR) {
+        /* first element is the parent, the rest are its siblings (style inherited from the first) */
+        if (v->count == 0) return;
+        const JVal *first = v->items[0];
+        TStyle st = *parent;
+        if (first && first->type == J_OBJ) { style_apply(&st, first); style_events(&st, first); }
+        format_component(first, parent, out, depth + 1);
+        for (int i = 1; i < v->count; i++) format_component(v->items[i], &st, out, depth + 1);
+        return;
+    }
+    if (v->type != J_OBJ) return;
+    TStyle st = *parent;
+    style_apply(&st, v);
+    style_events(&st, v);
+    const JVal *t;
+    if ((t = json_get(v, "text"))) {
+        char tmp[4096];
+        primitive_text(t, tmp, sizeof tmp);
+        emit_text(&st, tmp, strlen(tmp), out);
+    } else if ((t = json_get(v, "translate")) && t->type == J_STR) {
+        const char *fmt = net_translate ? net_translate(t->str) : t->str;
+        if (!fmt) fmt = t->str;
+        format_translation(fmt, json_get(v, "with"), &st, out, depth);
+    } else if ((t = json_get(v, "score")) && t->type == J_OBJ) {
+        /* TextComponentScore.getUnformattedComponentText: the resolved value, else the scoreboard lookup */
+        const JVal *val = json_get(t, "value");
+        const char *s = val && val->type == J_STR ? val->str : NULL;
+        if (!s && net_score_lookup) s = net_score_lookup(json_str(t, "name", ""), json_str(t, "objective", ""));
+        if (!s) s = "";
+        emit_text(&st, s, strlen(s), out);
+    } else if ((t = json_get(v, "selector")) && t->type == J_STR) {
+        /* TextComponentSelector: the server resolves selectors, the client shows the pattern verbatim */
+        emit_text(&st, t->str, strlen(t->str), out);
+    } else if ((t = json_get(v, "keybind")) && t->type == J_STR) {
+        /* TextComponentKeybind.getUnformattedComponentText: GameSettings.getKeyDisplayString */
+        const char *s = net_keybind_name ? net_keybind_name(t->str) : NULL;
+        if (!s) s = t->str;
+        emit_text(&st, s, strlen(s), out);
+    }
+    const JVal *extra = json_get(v, "extra");
+    if (extra && extra->type == J_ARR)
+        for (int i = 0; i < extra->count; i++) format_component(extra->items[i], &st, out, depth + 1);
+}
+
+char *net_text_format(const JVal *component) {
+    Buf out = {0};
+    TStyle st = {-1, -1, -1, -1, -1, -1, NULL, -1};
+    format_component(component, &st, &out, 0);
+    buf_push(&out, "", 1);
+    return (char *)out.data;
+}
+
+char *net_text_format_events(const char *json, NetTextEvent *events, int max, int *count) {
+    if (count) *count = 0;
+    if (!json) return xstrdup("");
+    if (!events || max <= 0) return net_text_format_json(json);
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{' && *p != '[' && *p != '"') return xstrdup(json);
+    JVal *v = json_parse(json);
+    if (!v) return xstrdup(json);
+    EvCtx c = {events, max, 0};
+    Buf out = {0};
+    TStyle st = {-1, -1, -1, -1, -1, -1, &c, -1};
+    format_component(v, &st, &out, 0);
+    buf_push(&out, "", 1);
+    json_free(v);
+    int k = 0;                                   /* drop spans that never emitted any text */
+    for (int i = 0; i < c.count; i++) {
+        if (events[i].start < 0) continue;
+        if (k != i) events[k] = events[i];
+        k++;
+    }
+    if (count) *count = k;
+    return (char *)out.data;
+}
+
+char *net_text_format_json(const char *json) {
+    if (!json) return xstrdup("");
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '{' || *p == '[' || *p == '"') {
+        JVal *v = json_parse(json);
+        if (v) {
+            char *s = net_text_format(v);
+            json_free(v);
+            return s;
+        }
+    }
+    /* JsonUtils lenient: a bare word is a primitive string */
+    return xstrdup(json);
+}
+
+void net_strip_formatting(char *s) {
+    char *w = s;
+    for (char *r = s; *r;) {
+        if ((unsigned char)r[0] == 0xC2 && (unsigned char)r[1] == 0xA7 && r[2]) { r += 3; continue; }
+        *w++ = *r++;
+    }
+    *w = 0;
+}
+
+/* ================================================================== BlockStateContainer */
+static int effective_bits(int bits) {
+    if (bits <= 4) return 4;
+    if (bits <= 8) return bits;
+    return 13;  /* BlockStatePaletteRegistry: MathHelper.log2DeBruijn(Block.BLOCK_STATE_IDS.size()) */
+}
+
+int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
+    int raw_bits = pr_u8(r);
+    int bits = effective_bits(raw_bits);
+    int32_t palette[256];
+    int palette_len = 0;
+    int global = bits > 8;
+    if (!global) {
+        int32_t n = pr_varint(r);
+        if (n < 0 || n > 256) { r->err = 1; return -1; }
+        for (int i = 0; i < n; i++) palette[i] = pr_varint(r);
+        palette_len = n;
+    } else {
+        pr_varint(r);   /* registry palette: length 0 */
+    }
+    int32_t longs = pr_varint(r);
+    size_t need = (size_t)((4096 * bits + 63) / 64);
+    if (longs < 0 || (size_t)longs * 8 > pr_remaining(r)) { r->err = 1; return -1; }
+    const uint8_t *data = pr_ptr(r, (size_t)longs * 8);
+    if (!data || r->err) return -1;
+    uint64_t mask = (1ull << bits) - 1;
+    for (int i = 0; i < 4096; i++) {
+        uint64_t bit = (uint64_t)i * (uint64_t)bits;
+        size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
+        int off = (int)(bit % 64);
+        uint64_t v = 0;
+        if (start < (size_t)longs) {
+            uint64_t w = 0;
+            for (int k = 0; k < 8; k++) w = (w << 8) | data[start * 8 + k];
+            v = (w >> off) & mask;
+            if (end != start && end < (size_t)longs) {
+                uint64_t w2 = 0;
+                for (int k = 0; k < 8; k++) w2 = (w2 << 8) | data[end * 8 + k];
+                v = (v | (w2 << (64 - off))) & mask;
+            }
+        }
+        int32_t id;
+        if (global) id = (int32_t)v;
+        else id = (int64_t)v < palette_len ? palette[v] : 0;   /* out-of-palette: air (vanilla: null -> air) */
+        blocks[i] = (uint16_t)(id & 0xFFFF);
+    }
+    (void)need;
+    return 0;
+}
+
+void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
+    int32_t palette[256];
+    int n = 0, overflow = 0;
+    for (int i = 0; i < 4096 && !overflow; i++) {
+        int found = 0;
+        for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { found = 1; break; }
+        if (!found) { if (n == 256) overflow = 1; else palette[n++] = blocks[i]; }
+    }
+    int bits = 4;
+    while (!overflow && (1 << bits) < n) bits++;
+    int global = overflow || bits > 8;
+    if (global) bits = 13;
+    pw_u8(b, bits);
+    if (!global) {
+        pw_varint(b, n);
+        for (int i = 0; i < n; i++) pw_varint(b, palette[i]);
+    } else {
+        pw_varint(b, 0);
+    }
+    size_t longs = (size_t)((4096 * bits + 63) / 64);
+    uint64_t *data = xcalloc(longs, sizeof(uint64_t));
+    for (int i = 0; i < 4096; i++) {
+        uint64_t v = blocks[i];
+        if (!global) for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { v = (uint64_t)k; break; }
+        uint64_t bit = (uint64_t)i * (uint64_t)bits;
+        size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
+        int off = (int)(bit % 64);
+        data[start] |= v << off;
+        if (end != start) data[end] |= v >> (64 - off);
+    }
+    pw_varint(b, (int32_t)longs);
+    for (size_t i = 0; i < longs; i++) pw_i64(b, (int64_t)data[i]);
+    free(data);
+}

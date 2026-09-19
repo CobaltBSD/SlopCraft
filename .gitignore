@@ -1,0 +1,24 @@
+# Mojang's game files and the player's worlds: never part of the repository
+/1.12.2/
+/assets/
+/libraries/
+
+# Third-party toolchains, the JDK, MCP mappings and decompiled Minecraft source
+/tools/*
+!/tools/gen/
+!/tools/remap.py
+
+# Build output, test worlds and screenshots
+/build/
+*.o
+*.exe
+__pycache__/
+
+# LaTeX build products (the generated ch/gen-*.tex tables are kept so the manual builds without Python)
+/docs/manual/*.aux
+/docs/manual/*.fdb_latexmk
+/docs/manual/*.fls
+/docs/manual/*.log
+/docs/manual/*.out
+/docs/manual/*.toc
+/docs/manual/*.pdf

@@ -1,0 +1,1819 @@
+/* gui.c - FontRenderer, I18n, Gui helpers, GuiButton/GuiSlider/GuiTextField, GUI item rendering and GuiIngame (HUD). */
+#include "maps.h"
+#include "entity.h"
+#include "render_tile.h"
+#include "gui.h"
+#include "textures.h"
+#include "assets.h"
+#include "model.h"
+#include "render.h"
+#include "render_world.h"
+#include "blocks_internal.h"
+#include "particles.h"
+#include "net.h"
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+void sound_play_ui(const char *name, float pitch);
+const char *item_translation_key(const ItemStack *s);
+int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
+static uint32_t hsv_to_rgb(float h, float s, float v);         /* MathHelper.hsvToRGB (below) */
+
+/* ------------------------------------------------------------------ UTF-8 */
+static uint32_t utf8_next(const char **p) {
+    const uint8_t *s = (const uint8_t *)*p;
+    uint32_t c = s[0];
+    int n = 1;
+    if (c >= 0xF0 && s[1] && s[2] && s[3]) { c = (c & 7) << 18 | (s[1] & 63) << 12 | (s[2] & 63) << 6 | (s[3] & 63); n = 4; }
+    else if (c >= 0xE0 && s[1] && s[2]) { c = (c & 15) << 12 | (s[1] & 63) << 6 | (s[2] & 63); n = 3; }
+    else if (c >= 0xC0 && s[1]) { c = (c & 31) << 6 | (s[1] & 63); n = 2; }
+    *p += n;
+    return c;
+}
+
+/* ------------------------------------------------------------------ font */
+static const uint16_t ASCII_TABLE[256] = {
+    0xC0, 0xC1, 0xC2, 0xC8, 0xCA, 0xCB, 0xCD, 0xD3, 0xD4, 0xD5, 0xDA, 0xDF, 0xE3, 0xF5, 0x11F, 0x130,
+    0x131, 0x152, 0x153, 0x15E, 0x15F, 0x174, 0x175, 0x17E, 0x207, 0, 0, 0, 0, 0, 0, 0,
+    ' ', '!', '"', '#', '$', '%', '&', '\'', '(', ')', '*', '+', ',', '-', '.', '/',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', ';', '<', '=', '>', '?',
+    '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O',
+    'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '[', '\\', ']', '^', '_',
+    '`', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
+    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '{', '|', '}', '~', 0,
+    0xC7, 0xFC, 0xE9, 0xE2, 0xE4, 0xE0, 0xE5, 0xE7, 0xEA, 0xEB, 0xE8, 0xEF, 0xEE, 0xEC, 0xC4, 0xC5,
+    0xC9, 0xE6, 0xC6, 0xF4, 0xF6, 0xF2, 0xFB, 0xF9, 0xFF, 0xD6, 0xDC, 0xF8, 0xA3, 0xD8, 0xD7, 0x192,
+    0xE1, 0xED, 0xF3, 0xFA, 0xF1, 0xD1, 0xAA, 0xBA, 0xBF, 0xAE, 0xAC, 0xBD, 0xBC, 0xA1, 0xAB, 0xBB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x3B1, 0x3B2, 0x393, 0x3C0, 0x3A3, 0x3C3, 0x3BC, 0x3C4, 0x3A6, 0x398, 0x3A9, 0x3B4, 0x221E, 0x2205, 0x2208, 0x2229,
+    0x2261, 0xB1, 0x2265, 0x2264, 0x2320, 0x2321, 0xF7, 0x2248, 0xB0, 0x2219, 0xB7, 0x221A, 0x207F, 0xB2, 0x25A0, 0,
+};
+
+static int char_width[256];
+static uint8_t glyph_width[65536];
+static int color_code[32];
+static int unicode_flag;
+static JRandom font_rand;
+
+static int ascii_index(uint32_t c) {
+    if (c == 0) return -1;
+    for (int i = 0; i < 256; i++) if (ASCII_TABLE[i] == c) return i;
+    return -1;
+}
+
+void font_set_random_seed(int64_t seed) { jr_seed(&font_rand, seed); }
+
+void font_init(int force_unicode) {
+    unicode_flag = force_unicode;
+    jr_seed(&font_rand, 0);
+    int w, h;
+    uint8_t *px = tex_pixels("textures/font/ascii.png", &w, &h);
+    if (px) {
+        int ch = h / 16, cw = w / 16;
+        float scale = 8.0f / (float)cw;
+        for (int i = 0; i < 256; i++) {
+            int col = i % 16, row = i / 16;
+            int x;
+            for (x = cw - 1; x >= 0; x--) {
+                int empty = 1;
+                for (int y = 0; y < ch && empty; y++)
+                    if (px[((row * cw + y) * w + col * cw + x) * 4 + 3]) empty = 0;
+                if (!empty) break;
+            }
+            x++;
+            char_width[i] = (int)(0.5 + (double)((float)x * scale)) + 1;
+        }
+        char_width[32] = 4;
+        free(px);
+    }
+    size_t n;
+    uint8_t *g = assets_load("minecraft", "font/glyph_sizes.bin", &n);
+    if (g) { memcpy(glyph_width, g, n < 65536 ? n : 65536); free(g); }
+    for (int i = 0; i < 32; i++) {
+        int j = (i >> 3 & 1) * 85;
+        int r = (i >> 2 & 1) * 170 + j, gg = (i >> 1 & 1) * 170 + j, b = (i & 1) * 170 + j;
+        if (i == 6) r += 85;
+        if (i >= 16) { r /= 4; gg /= 4; b /= 4; }
+        color_code[i] = (r & 255) << 16 | (gg & 255) << 8 | (b & 255);
+    }
+}
+
+int font_char_width(uint32_t c) {
+    if (c == 0xA7) return -1;
+    if (c == ' ') return 4;
+    int idx = ascii_index(c);
+    if (c > 0 && idx != -1 && !unicode_flag) return char_width[idx];
+    if (c < 65536 && glyph_width[c]) {
+        int gw = glyph_width[c], start = gw >> 4, end = (gw & 15) + 1;
+        return (end - start) / 2 + 1;
+    }
+    return 0;
+}
+
+int font_width(const char *s) {
+    int w = 0, bold = 0;
+    const char *p = s;
+    while (*p) {
+        uint32_t c = utf8_next(&p);
+        int cw = font_char_width(c);
+        if (cw < 0 && *p) {
+            uint32_t code = utf8_next(&p);
+            if (code == 'l' || code == 'L') bold = 1;
+            else if (code == 'r' || code == 'R') bold = 0;
+            cw = 0;
+        }
+        w += cw;
+        if (bold && cw > 0) w++;
+    }
+    return w;
+}
+
+typedef struct { float x, y; float r, g, b, a; int bold, italic, random, strike, underline; } FontState;
+
+static float render_default_char(FontState *st, int idx) {
+    int u = idx % 16 * 8, v = idx / 16 * 8;
+    int k = st->italic ? 1 : 0;
+    int l = char_width[idx];
+    float f = (float)l - 0.01f;
+    tex_bind("textures/font/ascii.png");
+    glBegin(GL_TRIANGLE_STRIP);
+    glTexCoord2f((float)u / 128.0f, (float)v / 128.0f); glVertex3f(st->x + k, st->y, 0);
+    glTexCoord2f((float)u / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
+    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, (float)v / 128.0f); glVertex3f(st->x + f - 1.0f + k, st->y, 0);
+    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x + f - 1.0f - k, st->y + 7.99f, 0);
+    glEnd();
+    return (float)l;
+}
+
+static float render_unicode_char(FontState *st, uint32_t c) {
+    if (c >= 65536) return 0.0f;
+    int gw = glyph_width[c];
+    if (!gw) return 0.0f;
+    char path[64];
+    snprintf(path, sizeof path, "textures/font/unicode_page_%02x.png", c / 256);
+    tex_bind(path);
+    float start = (float)(gw >> 4), end = (float)((gw & 15) + 1);
+    float u = (float)(c % 16 * 16) + start, v = (float)((c & 255) / 16 * 16);
+    float wd = end - start - 0.02f;
+    float k = st->italic ? 1.0f : 0.0f;
+    glBegin(GL_TRIANGLE_STRIP);
+    glTexCoord2f(u / 256.0f, v / 256.0f); glVertex3f(st->x + k, st->y, 0);
+    glTexCoord2f(u / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
+    glTexCoord2f((u + wd) / 256.0f, v / 256.0f); glVertex3f(st->x + wd / 2.0f + k, st->y, 0);
+    glTexCoord2f((u + wd) / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x + wd / 2.0f - k, st->y + 7.99f, 0);
+    glEnd();
+    return (end - start) / 2.0f + 1.0f;
+}
+
+static float render_char(FontState *st, uint32_t c) {
+    if (c == ' ') return 4.0f;
+    int idx = ascii_index(c);
+    if (idx != -1 && !unicode_flag) return render_default_char(st, idx);
+    return render_unicode_char(st, c);
+}
+
+static void draw_line_quad(float x0, float y0, float x1, float y1) {
+    glDisable(GL_TEXTURE_2D);
+    glBegin(GL_QUADS);
+    glVertex2f(x0, y1); glVertex2f(x1, y1); glVertex2f(x1, y0); glVertex2f(x0, y0);
+    glEnd();
+    glEnable(GL_TEXTURE_2D);
+}
+
+static int render_string(const char *s, float x, float y, uint32_t color, int shadow) {
+    if (!s) return 0;
+    if ((color & 0xFC000000u) == 0) color |= 0xFF000000u;
+    if (shadow) color = (color & 0xFCFCFC) >> 2 | (color & 0xFF000000u);
+    FontState st = {0};
+    st.r = (float)(color >> 16 & 255) / 255.0f;
+    st.g = (float)(color >> 8 & 255) / 255.0f;
+    st.b = (float)(color & 255) / 255.0f;
+    st.a = (float)(color >> 24 & 255) / 255.0f;
+    glColor4f(st.r, st.g, st.b, st.a);
+    st.x = x; st.y = y;
+    const char *p = s;
+    while (*p) {
+        uint32_t c = utf8_next(&p);
+        if (c == 0xA7 && *p) {
+            const char *q = p;
+            uint32_t code = utf8_next(&q);
+            static const char codes[] = "0123456789abcdefklmnor";
+            if (code >= 'A' && code <= 'Z') code += 32;
+            const char *f = code < 128 ? strchr(codes, (int)code) : NULL;
+            int n = f && code ? (int)(f - codes) : -1;
+            if (n < 16) {
+                st.random = st.bold = st.strike = st.underline = st.italic = 0;
+                if (n < 0 || n > 15) n = 15;
+                if (shadow) n += 16;
+                int cc = color_code[n];
+                glColor4f((float)(cc >> 16) / 255.0f, (float)(cc >> 8 & 255) / 255.0f, (float)(cc & 255) / 255.0f, st.a);
+            } else if (n == 16) st.random = 1;
+            else if (n == 17) st.bold = 1;
+            else if (n == 18) st.strike = 1;
+            else if (n == 19) st.underline = 1;
+            else if (n == 20) st.italic = 1;
+            else if (n == 21) {
+                st.random = st.bold = st.strike = st.underline = st.italic = 0;
+                glColor4f(st.r, st.g, st.b, st.a);
+            }
+            p = q;
+            continue;
+        }
+        int idx = ascii_index(c);
+        if (st.random && idx != -1) {
+            int w0 = font_char_width(c);
+            uint32_t c2;
+            do { c2 = ASCII_TABLE[jr_next_int_n(&font_rand, 256)]; } while (w0 != font_char_width(c2));
+            c = c2;
+        }
+        float half = unicode_flag ? 0.5f : 1.0f;
+        int shift = (c == 0 || idx == -1 || unicode_flag) && shadow;
+        if (shift) { st.x -= half; st.y -= half; }
+        float adv = render_char(&st, c);
+        if (shift) { st.x += half; st.y += half; }
+        if (st.bold) {
+            st.x += half;
+            if (shift) { st.x -= half; st.y -= half; }
+            render_char(&st, c);
+            st.x -= half;
+            if (shift) { st.x += half; st.y += half; }
+            adv += 1.0f;
+        }
+        if (st.strike) draw_line_quad(st.x, st.y + (float)(FONT_HEIGHT / 2) - 1.0f, st.x + adv, st.y + (float)(FONT_HEIGHT / 2));
+        if (st.underline) draw_line_quad(st.x - 1.0f, st.y + (float)FONT_HEIGHT - 1.0f, st.x + adv, st.y + (float)FONT_HEIGHT);
+        st.x += (float)(int)adv;
+    }
+    return (int)st.x;
+}
+
+int font_draw(const char *s, float x, float y, uint32_t color) {
+    glEnable(GL_ALPHA_TEST);
+    return render_string(s, x, y, color, 0);
+}
+
+int font_draw_shadow(const char *s, float x, float y, uint32_t color) {
+    glEnable(GL_ALPHA_TEST);
+    int a = render_string(s, x + 1.0f, y + 1.0f, color, 1);
+    int b = render_string(s, x, y, color, 0);
+    return a > b ? a : b;
+}
+
+void font_draw_centered(const char *s, int cx, int y, uint32_t color) { font_draw_shadow(s, (float)(cx - font_width(s) / 2), (float)y, color); }
+
+/* FontRenderer.trimStringToWidth(text, width, false): the format code after a section sign is copied but costs
+ * nothing; stops as soon as the running width reaches the limit. */
+void font_trim(const char *s, int width, char *out, int len) {
+    int w = 0, code_next = 0, bold = 0, n = 0;
+    const char *p = s;
+    while (*p && w < width) {
+        const char *start = p;
+        uint32_t c = utf8_next(&p);
+        int cw = font_char_width(c);
+        if (code_next) {
+            code_next = 0;
+            if (c == 'l' || c == 'L') bold = 1;
+            else if (c == 'r' || c == 'R') bold = 0;
+        } else if (cw < 0) {
+            code_next = 1;
+        } else {
+            w += cw;
+            if (bold) w++;
+        }
+        if (w > width) break;
+        int bytes = (int)(p - start);
+        if (n + bytes >= len) break;
+        memcpy(out + n, start, (size_t)bytes);
+        n += bytes;
+    }
+    out[n] = 0;
+}
+
+static int is_format_color(uint32_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int is_format_special(uint32_t c) { return (c >= 'k' && c <= 'o') || (c >= 'K' && c <= 'O') || c == 'r' || c == 'R'; }
+
+/* FontRenderer.sizeStringToWidth: byte index where a line of at most `width` pixels ends (at the last space when the
+ * line has to be broken inside a word, at a newline, or at the end) */
+static int size_string_to_width(const char *s, int width) {
+    const char *p = s, *space = NULL;
+    int w = 0, bold = 0;
+    while (*p) {
+        const char *c0 = p;
+        uint32_t c = utf8_next(&p);
+        if (c == 0xA7) {
+            if (*p) {
+                uint32_t code = utf8_next(&p);
+                if (code == 'l' || code == 'L') bold = 1;
+                else if (code == 'r' || code == 'R' || is_format_color(code)) bold = 0;
+            }
+            continue;
+        }
+        if (c == '\n') return (int)(c0 - s);
+        if (c == ' ') space = c0;
+        w += font_char_width(c);
+        if (bold) w++;
+        if (w > width) return (int)((space && space < c0 ? space : c0) - s);
+    }
+    return (int)(p - s);
+}
+
+/* FontRenderer.getFormatFromString over the first n bytes: the last colour plus the style codes after it */
+static void format_from_string(const char *s, int n, char *out, int len) {
+    int k = 0;
+    out[0] = 0;
+    for (int i = 0; i + 2 < n; i++) {
+        if ((uint8_t)s[i] != 0xC2 || (uint8_t)s[i + 1] != 0xA7) continue;
+        uint32_t c = (uint8_t)s[i + 2];
+        if (is_format_color(c)) k = 0;
+        else if (!is_format_special(c)) continue;
+        if (k + 4 < len) { out[k++] = (char)0xC2; out[k++] = (char)0xA7; out[k++] = (char)c; out[k] = 0; }
+    }
+}
+
+/* FontRenderer.wrapFormattedStringToWidth / listFormattedStringToWidth: lines joined by '\n', each continuation
+ * line starting with the colour and styles in effect where the previous one was cut */
+int font_wrap(const char *s, int width, char *out, int len) {
+    static char cur[8192], next[8192];
+    snprintf(cur, sizeof cur, "%s", s);
+    int n = 0, lines = 1;
+    out[0] = 0;
+    for (;;) {
+        int L = (int)strlen(cur);
+        int i = size_string_to_width(cur, width);
+        if (L <= i) {
+            if (n + L + 1 < len) { memcpy(out + n, cur, (size_t)L); n += L; }
+            break;
+        }
+        int skip = cur[i] == ' ' || cur[i] == '\n';
+        /* first glyph after any leading format codes */
+        const char *g0 = cur;
+        while ((uint8_t)g0[0] == 0xC2 && (uint8_t)g0[1] == 0xA7 && g0[2]) { g0 += 2; utf8_next(&g0); }
+        if (i <= (int)(g0 - cur) && !skip) {   /* a single glyph wider than the line: vanilla would recurse forever */
+            const char *q = g0;
+            if (*q) utf8_next(&q);
+            i = (int)(q - cur);
+            if (i >= L) { if (n + L + 1 < len) { memcpy(out + n, cur, (size_t)L); n += L; } break; }
+            skip = cur[i] == ' ' || cur[i] == '\n';
+        }
+        if (n + i + 2 >= len) break;
+        memcpy(out + n, cur, (size_t)i);
+        n += i;
+        out[n++] = '\n';
+        lines++;
+        char fmt[64];
+        format_from_string(cur, i, fmt, sizeof fmt);
+        snprintf(next, sizeof next, "%s%s", fmt, cur + i + skip);
+        memcpy(cur, next, sizeof cur);
+    }
+    out[n] = 0;
+    return lines;
+}
+
+/* ------------------------------------------------------------------ i18n */
+static StrMap lang_map;
+
+void i18n_load(const char *lang) {
+    strmap_free(&lang_map);
+    const char *langs[2] = {"en_us", lang};
+    for (int li = 0; li < 2; li++) {
+        if (li == 1 && !strcmp(lang, "en_us")) break;
+        char path[64];
+        snprintf(path, sizeof path, "lang/%s.lang", langs[li]);
+        size_t n;
+        char *text = (char *)assets_load("minecraft", path, &n);
+        if (!text) continue;
+        char *line = text;
+        while (line && *line) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            size_t l = strlen(line);
+            if (l && line[l - 1] == '\r') line[l - 1] = 0;
+            char *eq = strchr(line, '=');
+            if (eq && line[0] != '#') {
+                *eq = 0;
+                char *old = strmap_get(&lang_map, line);
+                free(old);
+                strmap_put(&lang_map, line, xstrdup(eq + 1));
+            }
+            line = nl ? nl + 1 : NULL;
+        }
+        free(text);
+    }
+}
+
+const char *i18n(const char *key) {
+    const char *v = strmap_get(&lang_map, key);
+    return v ? v : key;
+}
+
+const char *i18n_fmt(const char *key, ...) {
+    static char bufs[8][512];
+    static int slot;
+    char *out = bufs[slot++ & 7];
+    const char *fmt = i18n(key);
+    const char *args[8] = {0};
+    va_list ap;
+    va_start(ap, key);
+    for (int i = 0; i < 8; i++) args[i] = va_arg(ap, const char *);
+    va_end(ap);
+    int n = 0, next = 0;
+    for (const char *p = fmt; *p && n < 510; p++) {
+        if (*p == '%' && p[1] == '%') { out[n++] = '%'; p++; continue; }
+        if (*p == '%') {
+            int idx = -1;
+            const char *q = p + 1;
+            if (*q >= '1' && *q <= '9' && q[1] == '$') { idx = *q - '1'; q += 2; }
+            if (*q == 's' || *q == 'd') {
+                if (idx < 0) idx = next++;
+                const char *a = idx < 8 && args[idx] ? args[idx] : "";
+                n += snprintf(out + n, 512 - (size_t)n, "%s", a);
+                if (n > 510) n = 510;
+                p = q;
+                continue;
+            }
+        }
+        out[n++] = *p;
+    }
+    out[n] = 0;
+    return out;
+}
+
+/* ------------------------------------------------------------------ drawing helpers */
+void gui_begin_2d(Game *g) {
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, (double)g->display_width / g->scale_factor, (double)g->display_height / g->scale_factor, 0.0, 1000.0, 3000.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glTranslatef(0.0f, 0.0f, -2000.0f);
+    glDisable(GL_FOG);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    glColor4f(1, 1, 1, 1);
+}
+
+void gui_draw_rect(int x0, int y0, int x1, int y1, uint32_t c) {
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    glEnable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4ub((uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c, (uint8_t)(c >> 24));
+    glBegin(GL_QUADS);
+    glVertex2i(x0, y1); glVertex2i(x1, y1); glVertex2i(x1, y0); glVertex2i(x0, y0);
+    glEnd();
+    glEnable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+}
+
+void gui_draw_gradient(int x0, int y0, int x1, int y1, uint32_t top, uint32_t bottom) {
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glShadeModel(GL_SMOOTH);
+    glBegin(GL_QUADS);
+    glColor4ub((uint8_t)(top >> 16), (uint8_t)(top >> 8), (uint8_t)top, (uint8_t)(top >> 24));
+    glVertex2i(x1, y0); glVertex2i(x0, y0);
+    glColor4ub((uint8_t)(bottom >> 16), (uint8_t)(bottom >> 8), (uint8_t)bottom, (uint8_t)(bottom >> 24));
+    glVertex2i(x0, y1); glVertex2i(x1, y1);
+    glEnd();
+    glShadeModel(GL_FLAT);
+    glDisable(GL_BLEND);
+    glEnable(GL_ALPHA_TEST);
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
+}
+
+void gui_draw_tex(int x, int y, int u, int v, int w, int h) {
+    const float f = 0.00390625f;
+    glBegin(GL_QUADS);
+    glTexCoord2f(u * f, (v + h) * f); glVertex2i(x, y + h);
+    glTexCoord2f((u + w) * f, (v + h) * f); glVertex2i(x + w, y + h);
+    glTexCoord2f((u + w) * f, v * f); glVertex2i(x + w, y);
+    glTexCoord2f(u * f, v * f); glVertex2i(x, y);
+    glEnd();
+}
+
+void gui_draw_tex_scaled(int x, int y, float u, float v, int w, int h, int uw, int vh, float tw, float th) {
+    float fu = 1.0f / tw, fv = 1.0f / th;
+    glBegin(GL_QUADS);
+    glTexCoord2f(u * fu, (v + vh) * fv); glVertex2i(x, y + h);
+    glTexCoord2f((u + uw) * fu, (v + vh) * fv); glVertex2i(x + w, y + h);
+    glTexCoord2f((u + uw) * fu, v * fv); glVertex2i(x + w, y);
+    glTexCoord2f(u * fu, v * fv); glVertex2i(x, y);
+    glEnd();
+}
+
+void gui_draw_background(Game *g, int tint) {
+    glDisable(GL_FOG);
+    tex_bind("textures/gui/options_background.png");
+    glColor4f(1, 1, 1, 1);
+    float w = (float)g->scaled_width, h = (float)g->scaled_height;
+    glBegin(GL_QUADS);
+    glColor4ub(64, 64, 64, 255);
+    glTexCoord2f(0.0f, h / 32.0f + tint); glVertex2f(0, h);
+    glTexCoord2f(w / 32.0f, h / 32.0f + tint); glVertex2f(w, h);
+    glTexCoord2f(w / 32.0f, (float)tint); glVertex2f(w, 0);
+    glTexCoord2f(0.0f, (float)tint); glVertex2f(0, 0);
+    glEnd();
+    glColor4f(1, 1, 1, 1);
+}
+
+void gui_draw_default_background(Game *g) {
+    if (g->world) gui_draw_gradient(0, 0, g->scaled_width, g->scaled_height, 0xC0101010u, 0xD0101010u);
+    else gui_draw_background(g, 0);
+}
+
+/* ------------------------------------------------------------------ items in GUI */
+static void apply_display(const BakedModel *m, int slot) {
+    if (!m->has_display[slot]) return;
+    const float *d = m->display[slot];
+    glTranslatef(d[3], d[4], d[5]);
+    glRotatef(d[0], 1, 0, 0);
+    glRotatef(d[1], 0, 1, 0);
+    glRotatef(d[2], 0, 0, 1);
+    glScalef(d[6], d[7], d[8]);
+}
+
+static void gui_item_lighting(int on) {
+    if (!on) { glDisable(GL_LIGHTING); glDisable(GL_LIGHT0); glDisable(GL_LIGHT1); glDisable(GL_COLOR_MATERIAL); return; }
+    /* RenderHelper.enableGUIStandardItemLighting */
+    glPushMatrix();
+    glLoadIdentity();
+    glRotatef(-30.0f, 0.0f, 1.0f, 0.0f);
+    glRotatef(165.0f, 1.0f, 0.0f, 0.0f);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_LIGHT1);
+    glEnable(GL_COLOR_MATERIAL);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    float l0[4] = {0.2f, 1.0f, -0.7f, 0.0f}, l1[4] = {-0.2f, 1.0f, 0.7f, 0.0f};
+    float n0 = (float)sqrt(0.04 + 1 + 0.49);
+    for (int i = 0; i < 3; i++) { l0[i] /= n0; l1[i] /= n0; }
+    float dif[4] = {0.6f, 0.6f, 0.6f, 1.0f}, zero[4] = {0, 0, 0, 1}, amb[4] = {0.4f, 0.4f, 0.4f, 1.0f};
+    glLightfv(GL_LIGHT0, GL_POSITION, l0);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+    glLightfv(GL_LIGHT0, GL_AMBIENT, zero);
+    glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
+    glLightfv(GL_LIGHT1, GL_POSITION, l1);
+    glLightfv(GL_LIGHT1, GL_DIFFUSE, dif);
+    glLightfv(GL_LIGHT1, GL_AMBIENT, zero);
+    glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
+    glShadeModel(GL_FLAT);
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+    glPopMatrix();
+}
+
+const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *world);   /* item_props.c */
+int  item_has_effect(const ItemStack *st);                                             /* render_glint.c */
+void render_item_glint(const BakedModel *m);
+
+void gui_draw_item(const ItemStack *st, int x, int y) {
+    if (stack_empty(st)) return;
+    const BakedModel *m = item_model_for(st, g_game.player ? &g_game.player->e : NULL, g_game.world);
+    if (!m) return;
+    glPushMatrix();
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(1, 1, 1, 1);
+    glTranslatef((float)x, (float)y, 100.0f + 50.0f);
+    glTranslatef(8.0f, 8.0f, 0.0f);
+    glScalef(1.0f, -1.0f, 1.0f);
+    glScalef(16.0f, 16.0f, 16.0f);
+    glEnable(GL_NORMALIZE);
+    gui_item_lighting(m->gui_3d);
+    apply_display(m, 0);
+    glTranslatef(-0.5f, -0.5f, -0.5f);
+    glEnable(GL_DEPTH_TEST);
+    if (m->builtin == 1) {
+        render_item_stack_builtin(st, 0);
+        glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    } else {
+        blockrender_item_model(m, st->id, st->damage, 1.0f);
+        if (item_has_effect(st)) render_item_glint(m);
+    }
+    glDisable(GL_DEPTH_TEST);
+    gui_item_lighting(0);
+    glDisable(GL_NORMALIZE);
+    glDisable(GL_BLEND);
+    glPopMatrix();
+    glColor4f(1, 1, 1, 1);
+}
+
+void gui_draw_item_overlay(const ItemStack *st, int x, int y) {
+    if (stack_empty(st)) return;
+    glDisable(GL_DEPTH_TEST);
+    if (st->count != 1) {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%d", st->count);
+        font_draw_shadow(buf, (float)(x + 19 - 2 - font_width(buf)), (float)(y + 6 + 3), 0xFFFFFF);
+    }
+    /* ItemStack.isItemDamaged: damageable (max damage, not Unbreakable) and damaged */
+    const Item *it = item_by_id(st->id);
+    if (it && it->max_damage > 0 && st->damage > 0 && !(st->tag && nbt_int(st->tag, "Unbreakable", 0))) {
+        float dmg = (float)st->damage, max = (float)it->max_damage;
+        float health = fmaxf(0.0f, (max - dmg) / max);
+        int bar = (int)lroundf(13.0f - dmg * 13.0f / max);
+        uint32_t rgb = hsv_to_rgb(health / 3.0f, 1.0f, 1.0f);
+        gui_draw_rect(x + 2, y + 13, x + 15, y + 15, 0xFF000000u);
+        gui_draw_rect(x + 2, y + 13, x + 2 + bar, y + 14, 0xFF000000u | rgb);
+    }
+    /* CooldownTracker.getCooldown: white translucent curtain from the bottom (ender pearl, chorus fruit, shield) */
+    if (g_game.player) {
+        float f = player_cooldown_fraction(&g_game.player->e, st->id, g_game.partial);
+        if (f > 0.0f) {
+            int top = y + (int)floorf(16.0f * (1.0f - f));
+            gui_draw_rect(x, top, x + 16, top + (int)ceilf(16.0f * f), 0x7FFFFFFFu);
+        }
+    }
+}
+
+/* ItemStack.getDisplayName: display.Name, else Item.getItemStackDisplayName (item.c: potion / banner / skull /
+ * spawn egg / written book overrides included) */
+char *gui_item_display_name(const ItemStack *st, char *out, int len) {
+    Nbt *disp = st->tag ? nbt_get(st->tag, "display") : NULL;
+    const char *custom = disp ? nbt_string(disp, "Name", NULL) : NULL;
+    if (custom) { snprintf(out, (size_t)len, "%s", custom); return out; }
+    return item_display_name(st, out, len);
+}
+
+void gui_draw_tooltip(Game *g, const char *const *lines, int count, int x, int y) {
+    if (count <= 0) return;
+    int w = 0;
+    for (int i = 0; i < count; i++) { int lw = font_width(lines[i]); if (lw > w) w = lw; }
+    int tx = x + 12, ty = y - 12, h = 8;
+    if (count > 1) h += 2 + (count - 1) * 10;
+    if (tx + w > g->scaled_width) tx -= 28 + w;
+    if (ty + h + 6 > g->scaled_height) ty = g->scaled_height - h - 6;
+    uint32_t bg = 0xF0100010u, b0 = 0x505000FFu, b1 = (b0 & 0xFEFEFE) >> 1 | (b0 & 0xFF000000u);
+    gui_draw_gradient(tx - 3, ty - 4, tx + w + 3, ty - 3, bg, bg);
+    gui_draw_gradient(tx - 3, ty + h + 3, tx + w + 3, ty + h + 4, bg, bg);
+    gui_draw_gradient(tx - 3, ty - 3, tx + w + 3, ty + h + 3, bg, bg);
+    gui_draw_gradient(tx - 4, ty - 3, tx - 3, ty + h + 3, bg, bg);
+    gui_draw_gradient(tx + w + 3, ty - 3, tx + w + 4, ty + h + 3, bg, bg);
+    gui_draw_gradient(tx - 3, ty - 3 + 1, tx - 3 + 1, ty + h + 3 - 1, b0, b1);
+    gui_draw_gradient(tx + w + 2, ty - 3 + 1, tx + w + 3, ty + h + 3 - 1, b0, b1);
+    gui_draw_gradient(tx - 3, ty - 3, tx + w + 3, ty - 3 + 1, b0, b0);
+    gui_draw_gradient(tx - 3, ty + h + 2, tx + w + 3, ty + h + 3, b1, b1);
+    for (int i = 0; i < count; i++) {
+        font_draw_shadow(lines[i], (float)tx, (float)ty, 0xFFFFFFFF);
+        if (i == 0) ty += 2;
+        ty += 10;
+    }
+}
+
+float item_attack_speed(const Item *it);                     /* item.c */
+float item_armor_toughness(const Item *it);
+void  ench_translated_name(int id, int level, char *out, int len);   /* gui_enchant.c */
+
+/* DecimalFormat("#.##") */
+static void fmt_decimal(double d, char *out, size_t n) {
+    snprintf(out, n, "%.2f", d);
+    char *dot = strchr(out, '.');
+    if (!dot) return;
+    char *e = out + strlen(out) - 1;
+    while (e > dot && *e == '0') *e-- = 0;
+    if (e == dot) *e = 0;
+}
+
+#define TIP_MAX 40
+typedef struct { char text[TIP_MAX][256]; int n; } TipLines;
+static void tip_add(TipLines *t, const char *fmt, ...) {
+    if (t->n >= TIP_MAX) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(t->text[t->n++], sizeof t->text[0], fmt, ap);
+    va_end(ap);
+}
+
+static void tip_modifier(TipLines *t, double amount, int base_attr, const char *attr_name) {
+    char num[32];
+    const char *name = i18n(attr_name);
+    if (base_attr) {
+        fmt_decimal(amount, num, sizeof num);
+        tip_add(t, " %s", i18n_fmt("attribute.modifier.equals.0", num, name));
+    } else if (amount > 0.0) {
+        fmt_decimal(amount, num, sizeof num);
+        tip_add(t, "§" "9 %s", i18n_fmt("attribute.modifier.plus.0", num, name));
+    } else if (amount < 0.0) {
+        fmt_decimal(-amount, num, sizeof num);
+        tip_add(t, "§" "c %s", i18n_fmt("attribute.modifier.take.0", num, name));
+    }
+}
+
+/* ItemStack.getTooltip */
+/* Block.getLocalizedName incl. the overrides of BlockStone / BlockPrismarine / BlockSapling (default variant),
+ * BlockBanner, BlockBrewingStand, BlockDoor, BlockFlowerPot, BlockRedstoneComparator / Repeater and BlockSkull */
+static const char *block_localized_name(const Block *b) {
+    static char key[160];
+    const char *n = b->name;
+    size_t l = strlen(n);
+    if (!strcmp(n, "stone")) return i18n("tile.stone.stone.name");
+    if (!strcmp(n, "prismarine")) return i18n("tile.prismarine.rough.name");
+    if (!strcmp(n, "sapling")) return i18n("tile.sapling.oak.name");
+    if (!strcmp(n, "standing_banner") || !strcmp(n, "wall_banner")) return i18n("item.banner.white.name");
+    if (!strcmp(n, "brewing_stand")) return i18n("item.brewingStand.name");
+    if (!strcmp(n, "flower_pot")) return i18n("item.flowerPot.name");
+    if (strstr(n, "comparator")) return i18n("item.comparator.name");
+    if (strstr(n, "repeater")) return i18n("item.diode.name");
+    if (!strcmp(n, "skull")) return i18n("tile.skull.skeleton.name");
+    if (l > 5 && !strcmp(n + l - 5, "_door")) { snprintf(key, sizeof key, "item.%s.name", b->translation_key); return i18n(key); }
+    snprintf(key, sizeof key, "tile.%s.name", b->translation_key);
+    return i18n(key);
+}
+
+/* ItemStack.getTooltip + GuiScreen.getItemToolTip (rarity colour on the first line, grey on the rest) */
+static void tip_block_list(TipLines *t, const ItemStack *st, const char *key, const char *title_key) {
+    Nbt *list = nbt_get(st->tag, key);
+    if (!list || list->type != TAG_LIST || list->count == 0) return;
+    tip_add(t, "%s", "");
+    tip_add(t, "\xC2\xA7" "7%s", i18n(title_key));
+    for (int i = 0; i < list->count; i++) {
+        const char *name = list->children[i]->str;
+        const Block *b = name ? block_by_name(name) : NULL;
+        if (b) {
+            tip_add(t, "\xC2\xA7" "8%s", block_localized_name(b));
+        } else {
+            tip_add(t, "\xC2\xA7" "8missingno");
+        }
+    }
+}
+
+int gui_item_tooltip_lines(const ItemStack *st, char out[][256], int max) {
+    TipLines t;
+    t.n = 0;
+    char name[256];
+    Nbt *disp = st->tag ? nbt_get(st->tag, "display") : NULL;
+    int custom_name = disp && nbt_get(disp, "Name");
+    if (custom_name) gui_item_display_name(st, name, sizeof name);
+    else item_display_name(st, name, sizeof name);
+    const Item *it = item_by_id(st->id);
+    int hide = st->tag ? (int)nbt_int(st->tag, "HideFlags", 0) : 0;
+    char first[256];
+    snprintf(first, sizeof first, "%s%s", custom_name ? "\xC2\xA7" "o" : "", name);
+    if (g_options.advanced_tooltips && it) {
+        if (it->has_subtypes) tip_add(&t, "%s\xC2\xA7r (#%04d/%d)", first, st->id, st->damage);
+        else tip_add(&t, "%s\xC2\xA7r (#%04d)", first, st->id);
+    } else if (!custom_name && st->id == 358) {
+        tip_add(&t, "%s\xC2\xA7r #%d", first, st->damage);
+    } else {
+        tip_add(&t, "%s\xC2\xA7r", first);
+    }
+    char buf[256];
+    if ((hide & 0x20) == 0) {
+        /* Item.addInformation: maps / written books, enchanted books, then the item agent's list (potions, tipped
+         * arrows, records, fireworks, firework stars, banners, shields) */
+        char extra[8][128];
+        int ne = maps_item_tooltip(st, g_options.advanced_tooltips, extra, 8);
+        for (int i = 0; i < ne; i++) tip_add(&t, "%s", extra[i]);
+        if (st->tag && st->id == 403) {
+            Nbt *stored = nbt_get(st->tag, "StoredEnchantments");
+            for (int i = 0; stored && i < stored->count; i++) {
+                Nbt *e = stored->children[i];
+                ench_translated_name((int)nbt_int(e, "id", 0), (int)nbt_int(e, "lvl", 0), buf, sizeof buf);
+                if (buf[0]) tip_add(&t, "%s", buf);
+            }
+        }
+        ne = item_add_information(st, g_options.advanced_tooltips, extra, 8);
+        for (int i = 0; i < ne; i++) tip_add(&t, "%s", extra[i]);
+    }
+    if (st->tag) {
+        Nbt *ench = nbt_get(st->tag, "ench");
+        if ((hide & 1) == 0)
+            for (int i = 0; ench && i < ench->count; i++) {
+                Nbt *e = ench->children[i];
+                ench_translated_name((int)nbt_int(e, "id", 0), (int)nbt_int(e, "lvl", 0), buf, sizeof buf);
+                if (buf[0]) tip_add(&t, "%s", buf);
+            }
+        if (disp) {
+            Nbt *color = nbt_get(disp, "color");
+            if (color && color->type == TAG_INT) {
+                if (g_options.advanced_tooltips) {
+                    char hex[16];
+                    snprintf(hex, sizeof hex, "#%06X", (unsigned)(color->v.i & 0xFFFFFF));
+                    tip_add(&t, "%s", i18n_fmt("item.color", hex));
+                } else {
+                    tip_add(&t, "\xC2\xA7" "o%s", i18n("item.dyed"));
+                }
+            }
+            Nbt *lore = nbt_get(disp, "Lore");
+            for (int i = 0; lore && lore->type == TAG_LIST && i < lore->count; i++)
+                if (lore->children[i]->str) tip_add(&t, "\xC2\xA7" "5\xC2\xA7" "o%s", lore->children[i]->str);
+        }
+    }
+    /* attribute modifiers per equipment slot (MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD) */
+    if (it && (hide & 2) == 0) {
+        if (it->kind == ITEM_TOOL) {
+            tip_add(&t, "%s", "");
+            tip_add(&t, "%s", i18n("item.modifiers.mainhand"));
+            int sharp = 0;
+            Nbt *ench = st->tag ? nbt_get(st->tag, "ench") : NULL;
+            for (int i = 0; ench && i < ench->count; i++)
+                if (nbt_int(ench->children[i], "id", -1) == 16) sharp = (int)nbt_int(ench->children[i], "lvl", 0);
+            double bonus = sharp > 0 ? 1.0 + (double)(sharp - 1 > 0 ? sharp - 1 : 0) * 0.5 : 0.0;
+            tip_modifier(&t, (double)it->attack_damage + 1.0 + bonus, 1, "attribute.name.generic.attackDamage");
+            tip_modifier(&t, (double)item_attack_speed(it) + 4.0, 1, "attribute.name.generic.attackSpeed");
+        } else if (it->kind == ITEM_ARMOR && it->armor_slot >= 0 && it->armor_slot < 4) {
+            static const char *const slots[4] = {"item.modifiers.feet", "item.modifiers.legs", "item.modifiers.chest", "item.modifiers.head"};
+            tip_add(&t, "%s", "");
+            tip_add(&t, "%s", i18n(slots[it->armor_slot]));
+            tip_modifier(&t, (double)it->armor_amount, 0, "attribute.name.generic.armor");
+            tip_modifier(&t, (double)item_armor_toughness(it), 0, "attribute.name.generic.armorToughness");
+        }
+    }
+    if (st->tag && nbt_int(st->tag, "Unbreakable", 0) && (hide & 4) == 0) tip_add(&t, "\xC2\xA7" "9%s", i18n("item.unbreakable"));
+    if (st->tag && (hide & 8) == 0) tip_block_list(&t, st, "CanDestroy", "item.canBreak");
+    if (st->tag && (hide & 16) == 0) tip_block_list(&t, st, "CanPlaceOn", "item.canPlace");
+    if (g_options.advanced_tooltips && it) {
+        if (it->max_damage > 0 && st->damage > 0) {
+            char a[16], b[16];
+            snprintf(a, sizeof a, "%d", it->max_damage - st->damage);
+            snprintf(b, sizeof b, "%d", it->max_damage);
+            tip_add(&t, "%s", i18n_fmt("item.durability", a, b));
+        }
+        tip_add(&t, "\xC2\xA7" "8minecraft:%s", it->name);
+        if (st->tag) {
+            char c[16];
+            snprintf(c, sizeof c, "%d", st->tag->count);
+            tip_add(&t, "\xC2\xA7" "8%s", i18n_fmt("item.nbt_tags", c));
+        }
+    }
+    /* GuiScreen.getItemToolTip */
+    int n = 0;
+    for (int i = 0; i < t.n && n < max; i++, n++) {
+        if (i == 0) snprintf(out[n], 256, "\xC2\xA7%c%s", (char)item_rarity_code(st), t.text[i]);
+        else snprintf(out[n], 256, "\xC2\xA7" "7%s", t.text[i]);
+    }
+    return n;
+}
+
+void gui_draw_item_tooltip(Game *g, const ItemStack *st, int x, int y) {
+    static char text[TIP_MAX][256];
+    const char *lines[TIP_MAX];
+    int n = gui_item_tooltip_lines(st, text, TIP_MAX);
+    for (int i = 0; i < n; i++) lines[i] = text[i];
+    gui_draw_tooltip(g, lines, n, x, y);
+}
+
+/* ------------------------------------------------------------------ widgets */
+void gui_play_click(void) { sound_play_ui("ui.button.click", 1.0f); }
+
+void button_init(Button *b, int id, int x, int y, int w, int h, const char *label) {
+    memset(b, 0, sizeof *b);
+    b->id = id; b->x = x; b->y = y; b->w = w; b->h = h;
+    b->enabled = b->visible = 1;
+    snprintf(b->label, sizeof b->label, "%s", label);
+}
+
+void button_draw(Button *b, int mx, int my) {
+    if (!b->visible) return;
+    tex_bind("textures/gui/widgets.png");
+    glColor4f(1, 1, 1, 1);
+    b->hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
+    int state = !b->enabled ? 0 : b->hovered ? 2 : 1;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gui_draw_tex(b->x, b->y, 0, 46 + state * 20, b->w / 2, b->h);
+    gui_draw_tex(b->x + b->w / 2, b->y, 200 - b->w / 2, 46 + state * 20, b->w / 2, b->h);
+    glDisable(GL_BLEND);
+    uint32_t color = !b->enabled ? 0xA0A0A0 : b->hovered ? 0xFFFFA0 : 0xE0E0E0;
+    font_draw_centered(b->label, b->x + b->w / 2, b->y + (b->h - 8) / 2, color);
+}
+
+int button_hit(const Button *b, int mx, int my) {
+    return b->enabled && b->visible && mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
+}
+
+void slider_draw(Slider *s, int mx, int my) {
+    Button *b = &s->b;
+    if (!b->visible) return;
+    int en = b->enabled;
+    b->enabled = 0;   /* slider track uses the disabled button texture */
+    int hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
+    tex_bind("textures/gui/widgets.png");
+    glColor4f(1, 1, 1, 1);
+    gui_draw_tex(b->x, b->y, 0, 46, b->w / 2, b->h);
+    gui_draw_tex(b->x + b->w / 2, b->y, 200 - b->w / 2, 46, b->w / 2, b->h);
+    b->enabled = en;
+    int kx = b->x + (int)(s->value * (float)(b->w - 8));
+    gui_draw_tex(kx, b->y, 0, 66, 4, 20);
+    gui_draw_tex(kx + 4, b->y, 196, 66, 4, 20);
+    font_draw_centered(b->label, b->x + b->w / 2, b->y + (b->h - 8) / 2, hovered ? 0xFFFFA0 : 0xE0E0E0);
+}
+
+int slider_press(Slider *s, int mx, int my) {
+    if (!button_hit(&s->b, mx, my)) return 0;
+    s->dragging = 1;
+    slider_drag(s, mx);
+    return 1;
+}
+
+void slider_drag(Slider *s, int mx) {
+    if (!s->dragging) return;
+    s->value = clampf((float)(mx - (s->b.x + 4)) / (float)(s->b.w - 8), 0.0f, 1.0f);
+}
+
+void textfield_init(TextField *t, int x, int y, int w, int h, int max_len) {
+    memset(t, 0, sizeof *t);
+    t->x = x; t->y = y; t->w = w; t->h = h;
+    t->max_len = max_len > TEXTFIELD_MAX ? TEXTFIELD_MAX : max_len;
+    t->enabled = t->bordered = 1;
+}
+
+void textfield_set(TextField *t, const char *s) {
+    snprintf(t->text, (size_t)t->max_len + 1, "%s", s);
+    t->cursor = t->sel_end = (int)strlen(t->text);
+}
+
+void textfield_tick(TextField *t) { t->cursor_counter++; }
+
+void textfield_draw(TextField *t) {
+    if (t->bordered) {
+        gui_draw_rect(t->x - 1, t->y - 1, t->x + t->w + 1, t->y + t->h + 1, 0xFFA0A0A0u);
+        gui_draw_rect(t->x, t->y, t->x + t->w, t->y + t->h, 0xFF000000u);
+    }
+    int tx = t->bordered ? t->x + 4 : t->x, ty = t->bordered ? t->y + (t->h - 8) / 2 : t->y;
+    uint32_t color = t->enabled ? 0xE0E0E0 : 0x707070;
+    if (t->line_scroll > (int)strlen(t->text)) t->line_scroll = (int)strlen(t->text);
+    char visible[256];
+    int inner = t->bordered ? t->w - 8 : t->w;
+    font_trim(t->text + t->line_scroll, inner, visible, sizeof visible);
+    int cur = t->cursor - t->line_scroll;
+    char before[256];
+    snprintf(before, sizeof before, "%.*s", cur < 0 ? 0 : cur, visible);
+    int end = font_draw_shadow(visible, (float)tx, (float)ty, color);
+    (void)end;
+    int cx = tx + font_width(before);
+    if (t->focused && t->cursor_counter / 6 % 2 == 0 && cur >= 0 && cur <= (int)strlen(visible)) {
+        if (t->cursor < (int)strlen(t->text)) gui_draw_rect(cx, ty - 1, cx + 1, ty + 1 + FONT_HEIGHT, 0xFFD0D0D0u);
+        else font_draw_shadow("_", (float)cx, (float)ty, color);
+    }
+}
+
+static void textfield_scroll(TextField *t) {
+    int inner = t->bordered ? t->w - 8 : t->w;
+    if (t->cursor < t->line_scroll) t->line_scroll = t->cursor;
+    for (;;) {
+        char tmp[256];
+        snprintf(tmp, sizeof tmp, "%.*s", t->cursor - t->line_scroll, t->text + t->line_scroll);
+        if (font_width(tmp) <= inner || t->line_scroll >= t->cursor) break;
+        t->line_scroll++;
+    }
+}
+
+int textfield_key(TextField *t, int key, uint32_t chr) {
+    if (!t->focused) return 0;
+    int len = (int)strlen(t->text);
+    if (key == KEY_BACK) {
+        if (t->cursor > 0) {
+            int start = t->cursor - 1;
+            while (start > 0 && (t->text[start] & 0xC0) == 0x80) start--;
+            memmove(t->text + start, t->text + t->cursor, (size_t)(len - t->cursor + 1));
+            t->cursor = start;
+        }
+    } else if (key == KEY_DELETE) {
+        if (t->cursor < len) {
+            int e = t->cursor + 1;
+            while (e < len && (t->text[e] & 0xC0) == 0x80) e++;
+            memmove(t->text + t->cursor, t->text + e, (size_t)(len - e + 1));
+        }
+    } else if (key == KEY_LEFT) {
+        if (t->cursor > 0) { t->cursor--; while (t->cursor > 0 && (t->text[t->cursor] & 0xC0) == 0x80) t->cursor--; }
+    } else if (key == KEY_RIGHT) {
+        if (t->cursor < len) { t->cursor++; while (t->cursor < len && (t->text[t->cursor] & 0xC0) == 0x80) t->cursor++; }
+    } else if (key == KEY_HOME) {
+        t->cursor = 0;
+    } else if (key == KEY_END) {
+        t->cursor = len;
+    } else if (key == KEY_V && (plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL))) {
+        const char *clip = plat_clipboard_get();
+        for (const char *p = clip; p && *p; ) {
+            uint32_t c = utf8_next(&p);
+            if (c >= 32 && c != 127 && c != 0xA7) textfield_key(t, 0, c);
+        }
+    } else if (chr >= 32 && chr != 127 && chr != 0xA7) {
+        char enc[5];
+        int n;
+        if (chr < 0x80) { enc[0] = (char)chr; n = 1; }
+        else if (chr < 0x800) { enc[0] = (char)(0xC0 | chr >> 6); enc[1] = (char)(0x80 | (chr & 63)); n = 2; }
+        else { enc[0] = (char)(0xE0 | chr >> 12); enc[1] = (char)(0x80 | (chr >> 6 & 63)); enc[2] = (char)(0x80 | (chr & 63)); n = 3; }
+        if (len + n <= t->max_len) {
+            memmove(t->text + t->cursor + n, t->text + t->cursor, (size_t)(len - t->cursor + 1));
+            memcpy(t->text + t->cursor, enc, (size_t)n);
+            t->cursor += n;
+        }
+    } else {
+        return 0;
+    }
+    textfield_scroll(t);
+    return 1;
+}
+
+void textfield_click(TextField *t, int mx, int my, int button) {
+    t->focused = mx >= t->x && mx < t->x + t->w && my >= t->y && my < t->y + t->h;
+    if (t->focused && button == 0) {
+        int rel = mx - t->x - (t->bordered ? 4 : 0);
+        char tmp[256];
+        font_trim(t->text + t->line_scroll, rel, tmp, sizeof tmp);
+        t->cursor = t->line_scroll + (int)strlen(tmp);
+    }
+}
+
+/* ------------------------------------------------------------------ potion effects (Potion / PotionEffect) */
+/* Potion.setIconIndex(col, row) -> statusIconIndex = col + row * 8; -1 = hasStatusIcon() == false. */
+static const signed char POTION_ICON[EFF_COUNT] = {
+    [EFF_SPEED] = 0, [EFF_SLOWNESS] = 1, [EFF_HASTE] = 2, [EFF_MINING_FATIGUE] = 3, [EFF_STRENGTH] = 4,
+    [EFF_INSTANT_HEALTH] = -1, [EFF_INSTANT_DAMAGE] = -1, [EFF_JUMP_BOOST] = 10, [EFF_NAUSEA] = 11,
+    [EFF_REGENERATION] = 7, [EFF_RESISTANCE] = 14, [EFF_FIRE_RESISTANCE] = 15, [EFF_WATER_BREATHING] = 16,
+    [EFF_INVISIBILITY] = 8, [EFF_BLINDNESS] = 13, [EFF_NIGHT_VISION] = 12, [EFF_HUNGER] = 9, [EFF_WEAKNESS] = 5,
+    [EFF_POISON] = 6, [EFF_WITHER] = 17, [EFF_HEALTH_BOOST] = 23, [EFF_ABSORPTION] = 18, [EFF_SATURATION] = -1,
+    [EFF_GLOWING] = 20, [EFF_LEVITATION] = 19, [EFF_LUCK] = 21, [EFF_UNLUCK] = 22,
+};
+/* Potion.isBeneficial(): set by setBeneficial(), not the inverse of isBadEffect (instant_damage is "beneficial"). */
+static const unsigned char POTION_GOOD[EFF_COUNT] = {
+    [EFF_SPEED] = 1, [EFF_HASTE] = 1, [EFF_STRENGTH] = 1, [EFF_INSTANT_HEALTH] = 1, [EFF_INSTANT_DAMAGE] = 1,
+    [EFF_JUMP_BOOST] = 1, [EFF_REGENERATION] = 1, [EFF_RESISTANCE] = 1, [EFF_FIRE_RESISTANCE] = 1,
+    [EFF_WATER_BREATHING] = 1, [EFF_INVISIBILITY] = 1, [EFF_NIGHT_VISION] = 1, [EFF_HEALTH_BOOST] = 1,
+    [EFF_ABSORPTION] = 1, [EFF_SATURATION] = 1, [EFF_LUCK] = 1,
+};
+
+int gui_potion_icon_index(int potion) { return potion > 0 && potion < EFF_COUNT ? POTION_ICON[potion] : -1; }
+int gui_potion_beneficial(int potion) { return potion > 0 && potion < EFF_COUNT ? POTION_GOOD[potion] : 0; }
+
+/* PotionEffect.compareTo (ascending) */
+static int effect_cmp(const void *pa, const void *pb) {
+    const GuiEffect *a = pa, *b = pb;
+    if (a->ambient != b->ambient) return a->ambient - b->ambient;
+    if (!((a->duration > 32147 && b->duration > 32147) || (a->ambient && b->ambient))) {
+        if (a->duration != b->duration) return a->duration < b->duration ? -1 : 1;
+    }
+    int ca = potion_liquid_color(a->potion), cb = potion_liquid_color(b->potion);
+    return ca < cb ? -1 : ca > cb ? 1 : 0;
+}
+
+int gui_player_effects(Game *g, GuiEffect *out, int max) {
+    if (!g->player) return 0;
+    const Entity *e = &g->player->e;
+    int total = entity_effect_count(e), n = 0;
+    for (int i = 0; i < total && n < max; i++) {
+        PotionSpec ps;
+        if (!entity_effect_at(e, i, &ps)) continue;
+        out[n].potion = ps.potion;
+        out[n].duration = ps.duration;
+        out[n].amplifier = ps.amplifier;
+        out[n].ambient = ps.ambient;
+        out[n].particles = ps.particles;
+        n++;
+    }
+    qsort(out, (size_t)n, sizeof *out, effect_cmp);
+    return n;
+}
+
+/* Potion.getPotionDurationString: "m:ss" of duration * factor, or "**:**" past 32767 ticks */
+const char *gui_potion_duration_string(int ticks, char *out, int len) {
+    if (ticks > 32767) { snprintf(out, (size_t)len, "**:**"); return out; }
+    int s = ticks / 20;
+    snprintf(out, (size_t)len, "%d:%02d", s / 60, s % 60);
+    return out;
+}
+
+float gui_player_absorption(Game *g) { return g->player ? entity_absorption(&g->player->e) : 0.0f; }
+
+/* ------------------------------------------------------------------ HUD */
+static int hud_update_counter, hud_player_health, hud_last_health, hud_health_counter;
+static double hud_last_time;
+static char highlight_name[256];
+static int highlight_ticks;
+static ItemStack highlight_stack;
+/* GuiIngame title / subtitle (SPacketTitle) */
+static char hud_title[256], hud_subtitle[256];
+static int hud_titles_timer, hud_title_fade_in = 10, hud_title_display = 70, hud_title_fade_out = 20;
+static int hud_overlay_animate;
+
+/* GuiIngame.displayTitle: no text and three non-negative times = new timings (a running title restarts with them);
+ * a title starts the timer; a subtitle only replaces the subtitle; anything else (CLEAR / RESET) clears both. */
+void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out) {
+    if (!title && !subtitle && fade_in >= 0 && stay >= 0 && fade_out >= 0) {
+        hud_title_fade_in = fade_in;
+        hud_title_display = stay;
+        hud_title_fade_out = fade_out;
+        if (hud_titles_timer > 0) hud_titles_timer = hud_title_fade_in + hud_title_display + hud_title_fade_out;
+    } else if (title) {
+        snprintf(hud_title, sizeof hud_title, "%s", title);
+        hud_titles_timer = hud_title_fade_in + hud_title_display + hud_title_fade_out;
+    } else if (subtitle) {
+        snprintf(hud_subtitle, sizeof hud_subtitle, "%s", subtitle);
+    } else {
+        hud_title[0] = hud_subtitle[0] = 0;
+        hud_titles_timer = 0;
+    }
+}
+
+void hud_set_overlay_message(Game *g, const char *msg, int animate_color) {
+    snprintf(g->title_overlay, sizeof g->title_overlay, "%s", msg ? msg : "");
+    g->title_overlay_time = 60;
+    hud_overlay_animate = animate_color;
+}
+
+/* MathHelper.hsvToRGB */
+static uint32_t hsv_to_rgb(float h, float s, float v) {
+    int i = (int)(h * 6.0f) % 6;
+    float f = h * 6.0f - (float)(int)(h * 6.0f);
+    float p = v * (1.0f - s), q = v * (1.0f - f * s), t = v * (1.0f - (1.0f - f) * s);
+    float r, g, b;
+    switch (i) {
+    case 0: r = v; g = t; b = p; break;
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = t; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = t; g = p; b = v; break;
+    case 5: r = v; g = p; b = q; break;
+    default: r = g = b = 0; break;
+    }
+    int ri = clampi((int)(r * 255.0f), 0, 255), gi = clampi((int)(g * 255.0f), 0, 255), bi = clampi((int)(b * 255.0f), 0, 255);
+    return (uint32_t)(ri << 16 | gi << 8 | bi);
+}
+
+/* ItemStack.hasDisplayName: display.Name present */
+static int stack_has_display_name(const ItemStack *st) {
+    const Nbt *d = st->tag ? nbt_get(st->tag, "display") : NULL;
+    return d && nbt_get(d, "Name") != NULL;
+}
+
+/* EntityPlayer.isRidingHorse(): riding an AbstractHorse. */
+static int hud_riding_horse(const Player *p) {
+    Entity *m = p->e.riding;
+    if (!m) return 0;
+    static const char *const HORSES[] = {"horse", "donkey", "mule", "skeleton_horse", "zombie_horse", "llama"};
+    for (int i = 0; i < 6; i++) if (entity_is_type(m, HORSES[i])) return 1;
+    return 0;
+}
+/* EntityPlayerSP.getHorseJumpPower(): the charge accumulated by the jump key in player.c */
+static float hud_horse_jump_power(const Player *p) { return player_horse_jump_power(p); }
+
+void hud_tick(Game *g) {
+    hud_update_counter++;
+    Player *p = g->player;
+    if (!p) return;
+    if (g->title_overlay_time > 0) g->title_overlay_time--;
+    if (hud_titles_timer > 0 && --hud_titles_timer <= 0) { hud_title[0] = hud_subtitle[0] = 0; }
+    /* GuiIngame.updateTick: the name reappears when the held item changes (item, NBT, or metadata of an item that
+     * cannot take damage - wearing a tool down does not count) */
+    ItemStack *held = player_held(p);
+    if (stack_empty(held)) {
+        highlight_ticks = 0;
+    } else {
+        const Item *it = item_by_id(held->id);
+        int damageable = it && it->max_damage > 0 && !(held->tag && nbt_int(held->tag, "Unbreakable", 0));
+        if (!stack_empty(&highlight_stack) && held->id == highlight_stack.id && stack_tags_equal(held, &highlight_stack) &&
+            (damageable || held->damage == highlight_stack.damage)) {
+            if (highlight_ticks > 0) highlight_ticks--;
+        } else {
+            highlight_ticks = 40;
+        }
+    }
+    stack_free(&highlight_stack);
+    highlight_stack = stack_copy(held);
+    if (!stack_empty(held)) {
+        /* renderSelectedItem: a renamed item is shown in italics */
+        int off = 0;
+        if (stack_has_display_name(held)) { memcpy(highlight_name, "\xC2\xA7" "o", 3); off = 3; }
+        gui_item_display_name(held, highlight_name + off, (int)sizeof highlight_name - off);
+    }
+}
+
+/* GuiOverlayDebug.renderDebugInfoLeft / Right */
+static void debug_column(char lines[][256], int n, int right_side, int sw) {
+    for (int i = 0; i < n; i++) {
+        if (!lines[i][0]) continue;
+        int wdt = font_width(lines[i]);
+        int x = right_side ? sw - 2 - wdt : 2, y = 2 + FONT_HEIGHT * i;
+        gui_draw_rect(x - 1, y - 1, x + wdt + 1, y + FONT_HEIGHT - 1, 0x90505050u);
+        font_draw(lines[i], (float)x, (float)y, 0xE0E0E0);
+    }
+}
+
+/* GuiOverlayDebug: reduced when the option is set or when EntityPlayer.hasReducedDebug() (the reducedDebugInfo game
+ * rule, sent as entity status 22/23; in multiplayer the Join Game packet flag) */
+static int debug_info_reduced(Game *g) {
+    if (g_options.reduced_debug_info) return 1;
+    if (net_active()) return g_net.reduced_debug;
+    return g->world && gamerule_int(g->world, "reducedDebugInfo", 0);
+}
+
+static void draw_debug(Game *g) {
+    Player *p = g->player;
+    World *w = g->world;
+    Entity *e = &p->e;
+    char lines[32][256];
+    int n = 0;
+    ChunkStats cs;
+    chunks_stats(&cs);
+    int reduced = debug_info_reduced(g);
+    int bx = floor_i(e->posX), by = floor_i(e->bb.minY), bz = floor_i(e->posZ);
+    int ents = world_entity_count(w);
+    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/vanilla)");
+    /* Minecraft.debug */
+    char tpart[32];
+    if (g_options.max_fps >= 260) snprintf(tpart, sizeof tpart, "inf"); else snprintf(tpart, sizeof tpart, "%d", g_options.max_fps);
+    snprintf(lines[n++], 256, "%d fps (%d chunk update%s) T: %s%s%s%s", g->fps, cs.sections_built_last, cs.sections_built_last == 1 ? "" : "s",
+             tpart, g_options.vsync ? " vsync" : "", g_options.fancy_graphics ? "" : " fast",
+             g_options.render_clouds == 0 ? "" : g_options.render_clouds == 1 ? " fast-clouds" : " fancy-clouds");
+    /* RenderGlobal.getDebugInfoRenders / getDebugInfoEntities */
+    snprintf(lines[n++], 256, "C: %d/%d D: %d, L: 0, pC: 000, pU: 0, aB: 0", cs.sections_visible, cs.sections_total, g_options.render_distance);
+    snprintf(lines[n++], 256, "E: %d/%d, B: 0", ents, ents);
+    snprintf(lines[n++], 256, "P: %d. T: All: %d", particles_count(), ents);
+    snprintf(lines[n++], 256, "MultiplayerChunkCache: %d, %d", w->chunk_count, w->chunk_count);
+    lines[n++][0] = 0;
+    if (reduced) {
+        snprintf(lines[n++], 256, "Chunk-relative: %d %d %d", bx & 15, by & 15, bz & 15);
+    } else {
+        snprintf(lines[n++], 256, "XYZ: %.3f / %.5f / %.3f", e->posX, e->bb.minY, e->posZ);
+        snprintf(lines[n++], 256, "Block: %d %d %d", bx, by, bz);
+        snprintf(lines[n++], 256, "Chunk: %d %d %d in %d %d %d", bx & 15, by & 15, bz & 15, bx >> 4, by >> 4, bz >> 4);
+        static const char *const dirs[4] = {"south (Towards positive Z)", "west (Towards negative X)", "north (Towards negative Z)", "east (Towards positive X)"};
+        int hd = floor_i((double)(e->rotationYaw * 4.0f / 360.0f) + 0.5) & 3;
+        snprintf(lines[n++], 256, "Facing: %s (%.1f / %.1f)", dirs[hd], wrap_degrees(e->rotationYaw), wrap_degrees(e->rotationPitch));
+        if (!world_is_chunk_loaded(w, bx >> 4, bz >> 4) || by < 0 || by >= 256) {
+            snprintf(lines[n++], 256, "Outside of world...");
+        } else {
+            const char *gen_biome_name(int id);
+            snprintf(lines[n++], 256, "Biome: %s", gen_biome_name(world_get_biome(w, bx, bz)));
+            snprintf(lines[n++], 256, "Light: %d (%d sky, %d block)", world_get_light(w, bx, by, bz, 0),
+                     world_get_light_for(w, LIGHT_SKY, bx, by, bz), world_get_light_for(w, LIGHT_BLOCK, bx, by, bz));
+            /* World.getDifficultyForLocation -> DifficultyInstance */
+            static const float MOON[8] = {1.0f, 0.75f, 0.5f, 0.25f, 0.0f, 0.25f, 0.5f, 0.75f};
+            Chunk *ch = world_get_chunk_if_loaded(w, bx >> 4, bz >> 4);
+            int diff = w->info.difficulty;
+            float add = 0.0f;
+            if (diff != 0) {
+                int hard = diff == 3;
+                float f1 = 0.75f;
+                float f2 = clampf(((float)w->info.world_time - 72000.0f) / 1440000.0f, 0.0f, 1.0f) * 0.25f;
+                f1 += f2;
+                float f3 = clampf((float)(ch ? ch->inhabited_time : 0) / 3600000.0f, 0.0f, 1.0f) * (hard ? 1.0f : 0.75f);
+                f3 += clampf(MOON[world_get_moon_phase(w) & 7] * 0.25f, 0.0f, f2);
+                if (diff == 1) f3 *= 0.5f;
+                f1 += f3;
+                add = (float)diff * f1;
+            }
+            float clamped = add < 2.0f ? 0.0f : add > 4.0f ? 1.0f : (add - 2.0f) / 2.0f;
+            snprintf(lines[n++], 256, "Local Difficulty: %.2f // %.2f (Day %lld)", add, clamped, (long long)(w->info.world_time / 24000));
+        }
+        if (g->hit.type == HIT_BLOCK) snprintf(lines[n++], 256, "Looking at: %d %d %d", g->hit.x, g->hit.y, g->hit.z);
+    }
+    lines[n++][0] = 0;
+    snprintf(lines[n++], 256, "Debug: Pie [shift]: hidden FPS [alt]: hidden");
+    snprintf(lines[n++], 256, "For help: press F3 + Q");
+    debug_column(lines, n, 0, g->scaled_width);
+
+    /* right column: system information, then the targeted block state */
+    char right[40][256];
+    int m = 0;
+    snprintf(right[m++], 256, "Display: %dx%d (%s)", g->display_width, g->display_height, (const char *)glGetString(GL_VENDOR));
+    snprintf(right[m++], 256, "%s", (const char *)glGetString(GL_RENDERER));
+    snprintf(right[m++], 256, "%s", (const char *)glGetString(GL_VERSION));
+    if (!reduced && g->hit.type == HIT_BLOCK) {
+        BState s = world_get_actual_state(w, g->hit.x, g->hit.y, g->hit.z);
+        const Block *b = bs_block(s);
+        right[m++][0] = 0;
+        snprintf(right[m++], 256, "minecraft:%s", b->name);
+        for (int i = 0; i < b->prop_count && m < 40; i++) {
+            const Property *pr = b->props[i];
+            const char *val = pr->values[bs_get(s, pr)];
+            const char *color = !strcmp(val, "true") ? "\xC2\xA7" "a" : !strcmp(val, "false") ? "\xC2\xA7" "c" : "";
+            snprintf(right[m++], 256, "%s: %s%s", pr->name, color, val);
+        }
+    }
+    debug_column(right, m, 1, g->scaled_width);
+}
+
+int chat_scroll_offset(void);   /* gui_chat.c (GuiNewChat.scrollPos) */
+
+/* GuiNewChat.drawnChatLines: every message split to the chat width (GuiUtilRenderComponents.splitText), newest
+ * line first. Rebuilt from Game.chat each frame, so a change of chat width or scale re-wraps like refreshChat. */
+#define CHAT_DRAWN_MAX 1024
+typedef struct { char text[512]; int created_tick; int msg; int col0; } DrawnChatLine;
+static DrawnChatLine g_drawn[CHAT_DRAWN_MAX];
+static int g_drawn_count;
+int hud_chat_drawn_lines;          /* read by gui_chat.c to clamp GuiNewChat.scroll */
+int hud_chat_line_count = 10;      /* GuiNewChat.getLineCount of the last frame */
+
+static int chat_is_open(Game *g) {
+    return g->screen && g->screen->cls->name &&
+           (!strcmp(g->screen->cls->name, "GuiChat") || !strcmp(g->screen->cls->name, "GuiSleepMP"));
+}
+static float chat_scale(void) { return g_options.chat_scale; }
+static int chat_width(void) { return (int)floorf(g_options.chat_width * 280.0f + 40.0f); }     /* calculateChatboxWidth */
+static int chat_line_count(Game *g) {                                                           /* getLineCount */
+    float h = chat_is_open(g) ? g_options.chat_height_focused : g_options.chat_height_unfocused;
+    return (int)floorf(h * 160.0f + 20.0f) / 9;
+}
+
+static void build_drawn_chat(Game *g) {
+    static char wrapped[4096];
+    int wrap_w = (int)floorf((float)chat_width() / chat_scale());
+    g_drawn_count = 0;
+    for (int i = g->chat_count - 1; i >= 0 && g_drawn_count < CHAT_DRAWN_MAX; i--) {
+        font_wrap(g->chat[i].text, wrap_w, wrapped, sizeof wrapped);
+        /* the pieces go in bottom-up: last piece of the newest message is the bottom line */
+        const char *pieces[64];
+        int np = 0;
+        pieces[np++] = wrapped;
+        for (char *q = wrapped; *q && np < 64; q++) if (*q == '\n') { *q = 0; pieces[np++] = q + 1; }
+        int col = 0, cols[64];
+        for (int k = 0; k < np; k++) { cols[k] = col; col += font_width(pieces[k]); }
+        for (int k = np - 1; k >= 0 && g_drawn_count < CHAT_DRAWN_MAX; k--) {
+            DrawnChatLine *d = &g_drawn[g_drawn_count++];
+            snprintf(d->text, sizeof d->text, "%s", pieces[k]);
+            d->created_tick = g->chat[i].created_tick;
+            d->msg = i;
+            d->col0 = cols[k];
+        }
+    }
+    hud_chat_drawn_lines = g_drawn_count;
+    hud_chat_line_count = chat_line_count(g);
+}
+
+/* GuiNewChat.getChatComponent: the message under the mouse (scaled GUI pixels) and the pixel column inside its full
+ * text, or -1. For net_gui.c's hover / click events. */
+int hud_chat_line_at(Game *g, int mouse_x, int mouse_y, int *out_col) {
+    if (!chat_is_open(g)) return -1;
+    float scale = chat_scale();
+    int x = (int)floorf((float)(mouse_x - 2) / scale);
+    int y = (int)floorf((float)(g->scaled_height - 40 - mouse_y) / scale);
+    if (x < 0 || y < 0) return -1;
+    build_drawn_chat(g);
+    int lines = hud_chat_line_count < g_drawn_count ? hud_chat_line_count : g_drawn_count;
+    if (x > (int)floorf((float)chat_width() / scale) || y >= FONT_HEIGHT * lines + lines) return -1;
+    int idx = y / FONT_HEIGHT + chat_scroll_offset();
+    if (idx < 0 || idx >= g_drawn_count) return -1;
+    if (x > font_width(g_drawn[idx].text)) return -1;
+    if (out_col) *out_col = g_drawn[idx].col0 + x;
+    return g_drawn[idx].msg;
+}
+
+static void draw_chat(Game *g) {
+    if (g_options.chat_visibility == 2) return;       /* EnumChatVisibility.HIDDEN */
+    build_drawn_chat(g);
+    int n6 = hud_chat_line_count, n7 = g_drawn_count;
+    if (n7 <= 0) return;
+    float opacity = g_options.chat_opacity * 0.9f + 0.1f;
+    int open = chat_is_open(g);
+    int scroll = open ? chat_scroll_offset() : 0;
+    if (scroll > n7 - n6) scroll = n7 - n6;
+    if (scroll < 0) scroll = 0;
+    float scale = chat_scale();
+    int n8 = (int)ceilf((float)chat_width() / scale);
+    glPushMatrix();
+    glTranslatef(0.0f, (float)(g->scaled_height - 48), 0.0f);
+    glTranslatef(2.0f, 8.0f, 0.0f);
+    glScalef(scale, scale, 1.0f);
+    int shown = 0;
+    for (int k = 0; k + scroll < n7 && k < n6; k++) {
+        DrawnChatLine *d = &g_drawn[k + scroll];
+        int age = (int)g->ticks - d->created_tick;
+        if (age >= 200 && !open) continue;
+        double f = clampd((1.0 - (double)age / 200.0) * 10.0, 0.0, 1.0);
+        f *= f;
+        int alpha = open ? 255 : (int)(255.0 * f);
+        alpha = (int)((float)alpha * opacity);
+        shown++;
+        if (alpha <= 3) continue;
+        int y = -k * 9;
+        gui_draw_rect(-2, y - 9, n8 + 4, y, (uint32_t)(alpha / 2) << 24);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        font_draw_shadow(d->text, 0.0f, (float)(y - 8), 0xFFFFFFu + ((uint32_t)alpha << 24));
+    }
+    /* the scroll bar while the chat is open */
+    if (open) {
+        glTranslatef(-3.0f, 0.0f, 0.0f);
+        int total = n7 * FONT_HEIGHT + n7;
+        int visible = shown * FONT_HEIGHT + shown;
+        int pos = scroll * visible / n7;
+        int len = total > 0 ? visible * visible / total : 0;
+        if (total != visible) {
+            int a = pos > 0 ? 170 : 96;
+            uint32_t col = 0x3333AAu;     /* 0xCC3333 only when lines arrived while scrolled (isScrolled) */
+            gui_draw_rect(0, -pos, 2, -pos - len, col + ((uint32_t)a << 24));
+            gui_draw_rect(2, -pos, 1, -pos - len, 0xCCCCCCu + ((uint32_t)a << 24));
+        }
+    }
+    glPopMatrix();
+}
+
+/* GuiIngame.renderHotbarItem: a stack that just received items (animationsToGo) is squashed horizontally and
+ * stretched vertically about (x + 8, y + 12) for 5 ticks; the count / durability overlay is not scaled. */
+static void hud_hotbar_item(const ItemStack *st, int x, int y, float partial) {
+    if (stack_empty(st)) return;
+    float f = (float)st->animations_to_go - partial;
+    if (f > 0.0f) {
+        float s = 1.0f + f / 5.0f;
+        glPushMatrix();
+        glTranslatef((float)(x + 8), (float)(y + 12), 0.0f);
+        glScalef(1.0f / s, (s + 1.0f) / 2.0f, 1.0f);
+        glTranslatef((float)(-(x + 8)), (float)(-(y + 12)), 0.0f);
+    }
+    gui_draw_item(st, x, y);
+    if (f > 0.0f) glPopMatrix();
+    gui_draw_item_overlay(st, x, y);
+}
+
+void hud_draw(Game *g, float partial) {
+    Player *p = g->player;
+    if (!p) return;
+    int sw = g->scaled_width, sh = g->scaled_height;
+    gui_begin_2d(g);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    /* vignette (fancy graphics) - GuiIngame.renderVignette(player.getBrightness()) */
+    if (g_options.fancy_graphics) {
+        float bright = clampf(1.0f - entity_brightness(&p->e), 0.0f, 1.0f);
+        static float vignette = 1.0f;
+        vignette = (float)((double)vignette + (double)(bright - vignette) * 0.01);
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
+        glColor4f(vignette, vignette, vignette, 1.0f);
+        tex_bind("textures/misc/vignette.png");
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
+        glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
+        glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
+        glTexCoord2f(0, 0); glVertex2f(0, 0);
+        glEnd();
+        glDepthMask(GL_TRUE);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1, 1, 1, 1);
+    }
+    /* GuiIngame.renderPumpkinOverlay: a carved pumpkin worn on the head, first person only */
+    if (g_options.third_person_view == 0 && p->armor[3].id == 86) {
+        glDepthMask(GL_FALSE);
+        glDisable(GL_ALPHA_TEST);
+        glColor4f(1, 1, 1, 1);
+        tex_bind("textures/misc/pumpkinblur.png");
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 1); glVertex2f(0, (float)sh);
+        glTexCoord2f(1, 1); glVertex2f((float)sw, (float)sh);
+        glTexCoord2f(1, 0); glVertex2f((float)sw, 0);
+        glTexCoord2f(0, 0); glVertex2f(0, 0);
+        glEnd();
+        glDepthMask(GL_TRUE);
+        glEnable(GL_ALPHA_TEST);
+    }
+    /* GuiIngame.renderPortal: the nether portal swirl while standing in a portal (suppressed by nausea) */
+    {
+        float tp = p->prev_time_in_portal + (p->time_in_portal - p->prev_time_in_portal) * partial;
+        if (tp > 0.0f && entity_potion_duration(&p->e, EFF_NAUSEA) <= 0) {
+            if (tp < 1.0f) { tp *= tp; tp *= tp; tp = tp * 0.8f + 0.2f; }
+            int idx = models_find_sprite("blocks/portal");
+            const Sprite *sp = idx >= 0 ? models_sprite(idx) : NULL;
+            if (sp) {
+                glDisable(GL_ALPHA_TEST);
+                glDepthMask(GL_FALSE);
+                glColor4f(1, 1, 1, tp);
+                glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+                glBegin(GL_QUADS);
+                glTexCoord2f(sp->u0, sp->v1); glVertex2f(0, (float)sh);
+                glTexCoord2f(sp->u1, sp->v1); glVertex2f((float)sw, (float)sh);
+                glTexCoord2f(sp->u1, sp->v0); glVertex2f((float)sw, 0);
+                glTexCoord2f(sp->u0, sp->v0); glVertex2f(0, 0);
+                glEnd();
+                glDepthMask(GL_TRUE);
+                glEnable(GL_ALPHA_TEST);
+                glColor4f(1, 1, 1, 1);
+            }
+        }
+    }
+    if (g_options.hide_gui) { glDisable(GL_BLEND); return; }
+    int spectator = p->game_type == 3;
+    int off_left = g_options.main_hand_right;    /* getPrimaryHand().opposite() == LEFT */
+    if (!spectator) {
+        /* hotbar */
+        tex_bind("textures/gui/widgets.png");
+        glColor4f(1, 1, 1, 1);
+        gui_draw_tex(sw / 2 - 91, sh - 22, 0, 0, 182, 22);
+        gui_draw_tex(sw / 2 - 91 - 1 + p->current_item * 20, sh - 22 - 1, 0, 22, 24, 22);
+        if (!stack_empty(&p->offhand)) {
+            if (off_left) gui_draw_tex(sw / 2 - 91 - 29, sh - 23, 24, 22, 29, 24);
+            else          gui_draw_tex(sw / 2 + 91, sh - 23, 53, 22, 29, 24);
+        }
+        for (int i = 0; i < 9; i++) hud_hotbar_item(&p->main[i], sw / 2 - 90 + i * 20 + 2, sh - 16 - 3, partial);
+        if (!stack_empty(&p->offhand))
+            hud_hotbar_item(&p->offhand, off_left ? sw / 2 - 91 - 26 : sw / 2 + 91 + 10, sh - 16 - 3, partial);
+        /* attackIndicator == 2 ("hotbar"): the cooldown clock beside the hotbar */
+        if (g_options.attack_indicator == 2) {
+            float f = player_attack_strength(p, 0.0f);
+            if (f < 1.0f) {
+                int y = sh - 20, x = off_left ? sw / 2 + 91 + 6 : sw / 2 - 91 - 22;
+                int fill = (int)(f * 19.0f);
+                tex_bind("textures/gui/icons.png");
+                glColor4f(1, 1, 1, 1);
+                gui_draw_tex(x, y, 0, 94, 18, 18);
+                gui_draw_tex(x, y + 18 - fill, 18, 112 - fill, 18, fill);
+            }
+        }
+    } else {
+        gui_spectator_draw_hotbar(g, partial);   /* GuiSpectator.renderTooltip replaces the hotbar */
+    }
+    /* crosshair (GuiIngame.renderAttackIndicator) */
+    glEnable(GL_BLEND);
+    tex_bind("textures/gui/icons.png");
+    if (g_options.third_person_view == 0 && !(spectator && g->hit.type == HIT_MISS)) {
+        if (g_options.show_debug_info && !debug_info_reduced(g)) {
+            /* debug crosshair axes */
+        }
+        glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_COLOR);
+        glColor4f(1, 1, 1, 1);
+        gui_draw_tex(sw / 2 - 7, sh / 2 - 7, 0, 0, 16, 16);
+        if (g_options.attack_indicator == 1) {
+            float f = player_attack_strength(p, 0.0f);
+            int full = 0;
+            if (g->hit.type == HIT_ENTITY && g->hit.entity && f >= 1.0f) {
+                full = (float)(20.0 / entity_attribute(&p->e, ATTR_ATTACK_SPEED)) > 5.0f && entity_is_alive(g->hit.entity);
+            }
+            int x = sw / 2 - 8, y = sh / 2 - 7 + 16;
+            if (full) {
+                gui_draw_tex(x, y, 68, 94, 16, 16);
+            } else if (f < 1.0f) {
+                gui_draw_tex(x, y, 36, 94, 16, 4);
+                gui_draw_tex(x, y, 52, 94, (int)(f * 17.0f), 4);
+            }
+        }
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    /* GuiBossOverlay */
+    {
+        BossBarInfo bar = entity_boss_bar(g->world, &p->e);
+        if (bar.visible) {
+            int x = sw / 2 - 91, y = 12;
+            tex_bind("textures/gui/bars.png");
+            glColor4f(1, 1, 1, 1);
+            gui_draw_tex(x, y, 0, bar.color * 5 * 2, 182, 5);
+            if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2, 182, 5);
+            int w = (int)(bar.percent * 183.0f);
+            if (w > 0) {
+                gui_draw_tex(x, y, 0, bar.color * 5 * 2 + 5, w, 5);
+                if (bar.overlay > 0) gui_draw_tex(x, y, 0, 80 + (bar.overlay - 1) * 5 * 2 + 5, w, 5);
+            }
+            const char *name = bar.name ? bar.name : "";
+            font_draw_shadow(name, (float)(sw / 2 - font_width(name) / 2), (float)(y - 9), 0xFFFFFF);
+            tex_bind("textures/gui/icons.png");
+        }
+    }
+    int survival = p->game_type == 0 || p->game_type == 2;
+    if (survival) {
+        tex_bind("textures/gui/icons.png");
+        glColor4f(1, 1, 1, 1);
+        int health = (int)ceil(p->e.health);
+        int blink = hud_health_counter > hud_update_counter && (hud_health_counter - hud_update_counter) / 3 % 2 == 1;
+        double now = plat_time();
+        if (health < hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 20; }
+        else if (health > hud_player_health && p->e.hurtResistantTime > 0) { hud_last_time = now; hud_health_counter = hud_update_counter + 10; }
+        if (now - hud_last_time > 1.0) { hud_player_health = health; hud_last_health = health; hud_last_time = now; }
+        hud_player_health = health;
+        int last = hud_last_health;
+        JRandom r;
+        jr_seed(&r, (int64_t)hud_update_counter * 312871);
+        int left = sw / 2 - 91, right = sw / 2 + 91, top = sh - 39;
+        float max_health = entity_max_health(&p->e);
+        int absorb = (int)ceil(gui_player_absorption(g));
+        int rows = (int)ceil((max_health + (float)absorb) / 2.0f / 10.0f);
+        int row_h = 10 - (rows - 2) > 3 ? 10 - (rows - 2) : 3;
+        int armor_y = top - (rows - 1) * row_h - 10;
+        int air_y = top - 10;
+        int absorb_left = absorb;
+        int armor = 0;
+        for (int i = 0; i < INV_ARMOR; i++) {
+            const Item *it = item_by_id(p->armor[i].id);
+            if (!stack_empty(&p->armor[i]) && it) armor += it->armor_amount;
+        }
+        /* the heart that bobs up as regeneration ticks round the bar */
+        int regen_heart = -1;
+        if (entity_potion_duration(&p->e, EFF_REGENERATION) > 0)
+            regen_heart = hud_update_counter % (int)ceil(max_health + 5.0f);
+        /* poison tints the hearts yellow-green, wither black */
+        int heart_u = 16;
+        if (entity_potion_duration(&p->e, EFF_POISON) > 0) heart_u += 36;
+        else if (entity_potion_duration(&p->e, EFF_WITHER) > 0) heart_u += 72;
+        for (int i = 0; i < 10 && armor > 0; i++) {
+            int x = left + i * 8;
+            if (i * 2 + 1 < armor) gui_draw_tex(x, armor_y, 34, 9, 9, 9);
+            if (i * 2 + 1 == armor) gui_draw_tex(x, armor_y, 25, 9, 9, 9);
+            if (i * 2 + 1 > armor) gui_draw_tex(x, armor_y, 16, 9, 9, 9);
+        }
+        int hardcore = g->world->info.hardcore ? 5 : 0;
+        for (int i = (int)ceil((max_health + (float)absorb) / 2.0f) - 1; i >= 0; i--) {
+            int row = (int)ceil((float)(i + 1) / 10.0f) - 1;
+            int x = left + i % 10 * 8, y = top - row * row_h;
+            if (health <= 4) y += jr_next_int_n(&r, 2);
+            if (absorb_left <= 0 && i == regen_heart) y -= 2;
+            gui_draw_tex(x, y, 16 + blink * 9, 9 * hardcore, 9, 9);
+            if (blink) {
+                if (i * 2 + 1 < last) gui_draw_tex(x, y, heart_u + 54, 9 * hardcore, 9, 9);
+                if (i * 2 + 1 == last) gui_draw_tex(x, y, heart_u + 63, 9 * hardcore, 9, 9);
+            }
+            if (absorb_left > 0) {
+                /* golden absorption hearts are drawn over the normal row, highest first */
+                if (absorb_left == absorb && absorb % 2 == 1) { gui_draw_tex(x, y, heart_u + 153, 9 * hardcore, 9, 9); absorb_left--; }
+                else { gui_draw_tex(x, y, heart_u + 144, 9 * hardcore, 9, 9); absorb_left -= 2; }
+                continue;
+            }
+            if (i * 2 + 1 < health) gui_draw_tex(x, y, heart_u + 36, 9 * hardcore, 9, 9);
+            if (i * 2 + 1 == health) gui_draw_tex(x, y, heart_u + 45, 9 * hardcore, 9, 9);
+        }
+        /* the food bar is replaced by the mount's health while riding a living entity */
+        int riding_living = p->e.riding && p->e.riding->lv;
+        if (!riding_living) {
+            int food = p->food.food_level;
+            int hunger_icon = entity_potion_duration(&p->e, EFF_HUNGER) > 0 ? 13 : 0;
+            int food_u = 16 + (hunger_icon ? 36 : 0);
+            for (int i = 0; i < 10; i++) {
+                int y = top;
+                if (p->food.saturation <= 0.0f && hud_update_counter % (food * 3 + 1) == 0) y += jr_next_int_n(&r, 3) - 1;
+                int x = right - i * 8 - 9;
+                gui_draw_tex(x, y, 16 + hunger_icon * 9, 27, 9, 9);
+                if (i * 2 + 1 < food) gui_draw_tex(x, y, food_u + 36, 27, 9, 9);
+                if (i * 2 + 1 == food) gui_draw_tex(x, y, food_u + 45, 27, 9, 9);
+            }
+        }
+        /* air bubbles: only while the head is actually submerged (Entity.isInsideOfMaterial(WATER)) */
+        {
+            int ex = floor_i(p->e.posX), ey = floor_i(p->e.posY + (double)p->e.eyeHeight), ez = floor_i(p->e.posZ);
+            if (blk_material(world_get_state(g->world, ex, ey, ez)) == &MAT_WATER) {
+                int air = p->e.air;
+                int full = (int)ceil((double)(air - 2) * 10.0 / 300.0), partial_b = (int)ceil((double)air * 10.0 / 300.0) - full;
+                for (int i = 0; i < full + partial_b; i++) {
+                    if (i < full) gui_draw_tex(right - i * 8 - 9, air_y, 16, 18, 9, 9);
+                    else gui_draw_tex(right - i * 8 - 9, air_y, 25, 18, 9, 9);
+                }
+            }
+        }
+    }
+    /* GuiIngame.renderMountHealth: the ridden mob's hearts in place of the food bar */
+    if (p->e.riding && p->e.riding->lv) {
+        Entity *m = p->e.riding;
+        tex_bind("textures/gui/icons.png");
+        glColor4f(1, 1, 1, 1);
+        int mh = (int)ceil(m->health);
+        int hearts = (int)(entity_max_health(m) + 0.5f) / 2;
+        if (hearts > 30) hearts = 30;
+        int y = sh - 39, rx = sw / 2 + 91, base = 0;
+        while (hearts > 0) {
+            int n = hearts < 10 ? hearts : 10;
+            hearts -= n;
+            for (int i = 0; i < n; i++) {
+                int x = rx - i * 8 - 9;
+                gui_draw_tex(x, y, 52, 9, 9, 9);
+                if (i * 2 + 1 + base < mh) gui_draw_tex(x, y, 88, 9, 9, 9);
+                if (i * 2 + 1 + base == mh) gui_draw_tex(x, y, 97, 9, 9, 9);
+            }
+            y -= 10;
+            base += 20;
+        }
+    }
+    /* sleep fade (drawn under the experience bar and item name, like GuiIngame) */
+    if (p->sleep_timer > 0) {
+        float f = (float)p->sleep_timer / 100.0f;
+        if (f > 1.0f) f = 1.0f - (float)(p->sleep_timer - 100) / 10.0f;
+        glDisable(GL_ALPHA_TEST);
+        gui_draw_rect(0, 0, sw, sh, (uint32_t)((int)(220.0f * f) << 24) | 0x101020);
+        glEnable(GL_ALPHA_TEST);
+    }
+    /* riding a horse replaces the experience bar with the jump charge bar */
+    if (survival || hud_riding_horse(p)) {
+        tex_bind("textures/gui/icons.png");
+        glColor4f(1, 1, 1, 1);
+        int bar_x = sw / 2 - 91;
+        float jump = hud_riding_horse(p) ? hud_horse_jump_power(p) : -1.0f;
+        if (jump >= 0.0f) {
+            int filled = (int)(jump * 183.0f), y = sh - 32 + 3;
+            gui_draw_tex(bar_x, y, 0, 84, 182, 5);
+            if (filled > 0) gui_draw_tex(bar_x, y, 0, 89, filled, 5);
+        } else if (survival) {
+            int cap = p->xp_level >= 30 ? 112 + (p->xp_level - 30) * 9 : p->xp_level >= 15 ? 37 + (p->xp_level - 15) * 5 : 7 + p->xp_level * 2;
+            if (cap > 0) {
+                int filled = (int)(p->xp * 183.0f);
+                int y = sh - 32 + 3;
+                gui_draw_tex(bar_x, y, 0, 64, 182, 5);
+                if (filled > 0) gui_draw_tex(bar_x, y, 0, 69, filled, 5);
+            }
+            if (p->xp_level > 0) {
+                char lvl[16];
+                snprintf(lvl, sizeof lvl, "%d", p->xp_level);
+                int x = (sw - font_width(lvl)) / 2, y = sh - 31 - 4;
+                font_draw(lvl, (float)(x + 1), (float)y, 0);
+                font_draw(lvl, (float)(x - 1), (float)y, 0);
+                font_draw(lvl, (float)x, (float)(y + 1), 0);
+                font_draw(lvl, (float)x, (float)(y - 1), 0);
+                font_draw(lvl, (float)x, (float)y, 8453920);
+            }
+        }
+    }
+    /* selected item name (GuiSpectator.renderSelectedItem for spectators) */
+    if (spectator) gui_spectator_draw_selected(g);
+    else if (g_options.held_item_tooltips && highlight_ticks > 0 && !stack_empty(player_held(p))) {
+        int alpha = (int)((float)highlight_ticks * 256.0f / 10.0f);
+        if (alpha > 255) alpha = 255;
+        if (alpha > 0) {
+            int x = (sw - font_width(highlight_name)) / 2, y = sh - 59;
+            if (!survival) y += 14;
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            font_draw_shadow(highlight_name, (float)x, (float)y, 0xFFFFFF | (uint32_t)(alpha << 24));
+        }
+    }
+    /* GuiIngame.renderPotionEffects: beneficial icons along the top right, harmful ones on a second row */
+    {
+        GuiEffect eff[GUI_MAX_EFFECTS];
+        int n = gui_player_effects(g, eff, GUI_MAX_EFFECTS);
+        int good = 0, bad = 0;
+        if (n > 0) {
+            tex_bind("textures/gui/container/inventory.png");
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        for (int k = n - 1; k >= 0; k--) {          /* Ordering.natural().reverse() */
+            const GuiEffect *ef = &eff[k];
+            int icon = gui_potion_icon_index(ef->potion);
+            if (icon < 0 || !ef->particles) continue;
+            int x = sw, y = 1;
+            if (gui_potion_beneficial(ef->potion)) x -= 25 * ++good;
+            else { x -= 25 * ++bad; y += 26; }
+            glColor4f(1, 1, 1, 1);
+            float a = 1.0f;
+            /* PotionEffect.getIsAmbient (beacon effects) picks the ambient frame */
+            if (entity_potion_ambient(&p->e, ef->potion) > 0) gui_draw_tex(x, y, 165, 166, 24, 24);
+            else {
+                gui_draw_tex(x, y, 141, 166, 24, 24);
+                if (ef->duration <= 200) {
+                    int left_s = 10 - ef->duration / 20;
+                    a = clampf((float)ef->duration / 10.0f / 5.0f * 0.5f, 0.0f, 0.5f) +
+                        cosf((float)ef->duration * (float)M_PI / 5.0f) * clampf((float)left_s / 10.0f * 0.25f, 0.0f, 0.25f);
+                }
+            }
+            glColor4f(1, 1, 1, a);
+            gui_draw_tex(x + 3, y + 3, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+        }
+        glColor4f(1, 1, 1, 1);
+    }
+    if (g_options.show_debug_info) draw_debug(g);
+    /* action bar / record "Now playing" (the latter cycles through hues) */
+    if (g->title_overlay_time > 0) {
+        float t = (float)g->title_overlay_time - partial;
+        int alpha = (int)(t * 255.0f / 20.0f);
+        if (alpha > 255) alpha = 255;
+        if (alpha > 8) {
+            uint32_t col = 0xFFFFFF;
+            if (hud_overlay_animate) col = hsv_to_rgb(t / 50.0f, 0.7f, 0.6f) & 0xFFFFFF;
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            font_draw(g->title_overlay, (float)(sw / 2 - font_width(g->title_overlay) / 2), (float)(sh - 68 - 4), col | (uint32_t)alpha << 24);
+        }
+    }
+    gui_subtitles_draw(g);   /* GuiSubtitleOverlay.renderSubtitles */
+    /* title (4x) and subtitle (2x) centred on the screen */
+    if (hud_titles_timer > 0) {
+        float t = (float)hud_titles_timer - partial;
+        int alpha = 255;
+        if (hud_titles_timer > hud_title_fade_out + hud_title_display) {
+            float in = (float)(hud_title_fade_in + hud_title_display + hud_title_fade_out) - t;
+            alpha = hud_title_fade_in > 0 ? (int)(in * 255.0f / (float)hud_title_fade_in) : 255;
+        }
+        if (hud_titles_timer <= hud_title_fade_out) alpha = hud_title_fade_out > 0 ? (int)(t * 255.0f / (float)hud_title_fade_out) : 0;
+        alpha = clampi(alpha, 0, 255);
+        if (alpha > 8) {
+            uint32_t a = (uint32_t)alpha << 24;
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glPushMatrix();
+            glTranslatef((float)(sw / 2), (float)(sh / 2), 0.0f);
+            glPushMatrix();
+            glScalef(4.0f, 4.0f, 4.0f);
+            font_draw_shadow(hud_title, (float)(-font_width(hud_title) / 2), -10.0f, 0xFFFFFF | a);
+            glPopMatrix();
+            glPushMatrix();
+            glScalef(2.0f, 2.0f, 2.0f);
+            font_draw_shadow(hud_subtitle, (float)(-font_width(hud_subtitle) / 2), 5.0f, 0xFFFFFF | a);
+            glPopMatrix();
+            glPopMatrix();
+        }
+    }
+    glDisable(GL_ALPHA_TEST);
+    glEnable(GL_BLEND);
+    draw_chat(g);
+    glEnable(GL_ALPHA_TEST);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+}

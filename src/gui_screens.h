@@ -1,0 +1,122 @@
+/* gui_screens.h - internal helpers shared by gui_menus.c / gui_options.c / gui_chat.c / gui_sign.c:
+ * GuiScreen button list, GuiSlot scrolling list, GuiYesNo and screen re-creation for "back" navigation. */
+#ifndef SC_GUI_SCREENS_H
+#define SC_GUI_SCREENS_H
+
+#include "gui.h"
+
+/* ---- GuiScreen.buttonList ---- */
+#define MAX_BUTTONS 48
+typedef struct ButtonList {
+    Button b[MAX_BUTTONS];
+    int n;
+    int selected;          /* index of the pressed button (GuiScreen.selectedButton) or -1 */
+} ButtonList;
+void    bl_clear(ButtonList *l);
+Button *bl_add(ButtonList *l, int id, int x, int y, int w, int h, const char *label);
+Button *bl_find(ButtonList *l, int id);
+void    bl_draw(ButtonList *l, int mx, int my);
+/* GuiScreen.mouseClicked: returns the pressed button (click sound played) or NULL */
+Button *bl_press(ButtonList *l, int mx, int my, int button);
+
+/* ---- GuiSlot / GuiListExtended ---- */
+typedef struct ScrollList ScrollList;
+struct ScrollList {
+    int width, height, top, bottom, left, right;
+    int slot_height, header_padding;
+    int list_width, scrollbar_x;
+    float amount;
+    int initial_click_y;
+    float scroll_multiplier;
+    int enabled;
+    int mouse_x, mouse_y;
+    int size;
+    int selected;          /* isSelected index (selection box), -1 none */
+    int show_selection_box;
+    void *ctx;
+    /* drawEntry(index, x, y, listWidth, slotHeight(-4), mouseX, mouseY, hovered) */
+    void (*draw_entry)(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered);
+};
+void sl_init(ScrollList *l, int width, int height, int top, int bottom, int slot_height, int list_width, int scrollbar_x);
+void sl_draw(ScrollList *l, Game *g, int mx, int my);                 /* GuiSlot.drawScreen + handleMouseInput drag/scroll */
+int  sl_index_at(ScrollList *l, int mx, int my);                       /* getSlotIndexFromScreenCoords */
+int  sl_mouse_in_bounds(ScrollList *l, int my);                        /* isMouseYWithinSlotBounds */
+int  sl_entry_x(ScrollList *l);                                        /* left + width/2 - listWidth/2 + 2 */
+int  sl_entry_y(ScrollList *l, int index);
+void sl_wheel(ScrollList *l, int delta);
+
+/* ---- GuiYesNo ---- */
+typedef void (*YesNoCallback)(Game *g, int yes, int id, const char *arg);
+Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, const char *yes, const char *no, int id, const char *arg, int button_delay);
+
+/* ---- navigation: recreate a screen of a known class (screens are freed when replaced) ---- */
+extern const ScreenClass MAIN_MENU_CLASS, WORLD_SELECT_CLASS, CREATE_WORLD_CLASS, PAUSE_CLASS, GAME_OVER_CLASS;
+extern const ScreenClass OPTIONS_CLASS, VIDEO_SETTINGS_CLASS, CONTROLS_CLASS, SOUNDS_CLASS;
+Screen *screen_recreate(const ScreenClass *cls, const ScreenClass *parent_cls);
+Screen *screen_options_for(const ScreenClass *parent_cls);
+const ScreenClass *screen_options_parent(const Screen *options_screen);
+Screen *screen_sounds(Screen *parent);
+
+/* ---- gui_customize.c: the world generator editors reached from GuiCreateWorld's "Customize" button ---- */
+Screen *screen_create_flat_world(const char *preset);        /* GuiCreateFlatWorld */
+Screen *screen_customize_world(const char *settings);        /* GuiCustomizeWorldScreen */
+/* GuiCreateWorld keeps its state across a trip to those screens (screens are freed when replaced) */
+Screen *screen_create_world_resume(void);
+void gui_create_world_set_options(const char *generator_options);
+const char *gui_create_world_options(void);
+
+/* ---- gui_options.c: sub screens of GuiOptions ---- */
+Screen *screen_language(Screen *parent);        /* GuiLanguage */
+Screen *screen_chat_options(Screen *parent);    /* GuiScreenOptionsChat */
+Screen *screen_resource_packs(Screen *parent);  /* GuiScreenResourcePacks (stub: no packs supported) */
+Screen *screen_skin_customisation(Screen *parent);  /* GuiCustomizeSkin */
+
+/* ---- gui_chat.c ---- */
+/* net.minecraft.util.TabCompleter, shared by GuiChat (ChatTabCompleter: hasTargetBlock = false, the target is the
+ * block under the crosshair, the candidates are printed as chat line 1) and the command block editors (hasTargetBlock
+ * = true, the target is the command block). Single player asks commands_tab_complete_at directly (the integrated
+ * server's answer); on a server CPacketTabComplete is sent and tabcomp_poll applies SPacketTabComplete. */
+#define TC_MAX 64
+typedef struct TabCompleter {
+    int has_target_block;      /* hasTargetBlock */
+    int chat;                  /* ChatTabCompleter: getTargetBlockPos = objectMouseOver, complete() prints the list */
+    int did_complete, requested, idx, count;
+    char words[TC_MAX][64];
+    int serial;                /* g_net.completion_serial when the request was sent (multiplayer) */
+    int tx, ty, tz;            /* getTargetBlockPos of a command block editor */
+} TabCompleter;
+void tabcomp_key(TabCompleter *tc, TextField *t, int key);   /* keyTyped prologue: resetRequested, complete / resetDidComplete */
+void tabcomp_poll(TabCompleter *tc, TextField *t);           /* ITabCompleter.setCompletions from SPacketTabComplete */
+/* GuiNewChat scroll offset used by the HUD chat drawing (scrollChat / resetScroll) */
+int  chat_scroll_offset(void);
+void chat_scroll(int lines);
+void chat_reset_scroll(void);
+int  gui_screen_is_chat(const Screen *s);          /* GuiChat or its subclass GuiSleepMP (GuiNewChat.getChatOpen) */
+
+/* ---- net_lan.c: LanServerDetector / LanServerList for GuiMultiplayer ---- */
+#define LAN_MAX_SERVERS 64
+typedef struct LanServer {           /* LanServerInfo */
+    char motd[256];
+    char address[320];               /* "<sender ip>:<announced port>" */
+    double last_seen;
+    double last_click;               /* ServerListEntryLanDetected.lastClickTime (GUI copy only) */
+} LanServer;
+int  lan_detector_start(void);       /* joins 224.0.2.60:4445 and clears the list; 0 = unavailable (logged) */
+void lan_detector_stop(void);
+int  lan_detector_running(void);
+void lan_detector_poll(void);        /* receives pending announcements (call every tick) */
+int  lan_was_updated(void);          /* LanServerList.getWasUpdated / setWasNotUpdated */
+void lan_set_not_updated(void);
+int  lan_server_count(void);
+const LanServer *lan_server_at(int i);
+void lan_clear(void);
+/* ThreadLanServerPing.getMotdFromPingResponse / getAdFromPingResponse; returns 1 when the announcement has a port */
+int  lan_parse_ping(const char *msg, char *motd, size_t motd_len, char *ad, size_t ad_len);
+void lan_add_server(const char *msg, const char *host_address);   /* LanServerList.addServer */
+
+/* ---- misc ---- */
+void gui_save_options(Game *g);
+void gui_draw_string(const char *s, int x, int y, uint32_t color);    /* Gui.drawString (with shadow) */
+void gui_panorama_draw(Game *g, float timer);                           /* GuiMainMenu.renderSkybox, simplified */
+
+#endif

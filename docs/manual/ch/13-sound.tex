@@ -1,0 +1,373 @@
+\chapter{Sound}
+\label{ch:sound}
+
+\begingroup
+\tolerance=2000
+\emergencystretch=3em
+
+The Java client plays sound through three layers: \java{SoundHandler} and \java{SoundManager} in
+\java{net.\allowbreak minecraft.\allowbreak client.\allowbreak audio}, the paulscode \java{SoundSystem} library with its JOrbis codec, and OpenAL through
+LWJGL. SlopCraft keeps the first layer as a port and replaces the other two with its own code: an Ogg Vorbis decoder
+written from the specification (\src{src/vorbis.c}), a software mixer (\src{src/sound.c}), and a thin output backend
+per operating system. Where OpenAL's behaviour is observable --- the linear distance model, pitch as a playback-rate
+change --- it is reproduced; where it is not reproduced, the difference is listed below.
+
+\section{Structure}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.67\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Role} \\
+\midrule
+\endhead
+\src{sound.c}, \src{sound.h} & \java{SoundHandler}, \java{SoundManager}, \java{SoundEventAccessor},
+  \java{MusicTicker}: the \texttt{sounds.json} registry, variant selection, voice allocation, gains, the mixer, music,
+  delayed sounds, pause, listeners. \\
+\src{audio.h} & The backend interface (open a stereo 16-bit device and pull audio from a callback), a mutex and a
+  thread wrapper, a monotonic clock, and the extra \src{sound.c} entry points that \src{sound.h} does not export. \\
+\src{audio\_win32.c} & Windows: \texttt{waveOut}. \\
+\src{audio\_sndio.c} & OpenBSD and NetBSD, and any system with \texttt{libsndio}: sndio. The primary Unix backend. \\
+\src{audio\_alsa.c} & Other Unix systems: ALSA. \\
+\src{vorbis.c}, \src{vorbis.h} & Ogg container parsing and a Vorbis~I decoder. \\
+\src{soundtype.c} & \java{SoundType}: the volume, pitch and five event names of each block sound type. \\
+\src{gui\_subtitle.c} & \java{GuiSubtitleOverlay}, a sound listener (Chapter~\ref{ch:gui}). \\
+\bottomrule
+\end{longtable}
+
+The backend is chosen at build time. \src{build.sh} and the \texttt{Makefile} build \src{audio\_win32.c} on Windows,
+\src{audio\_sndio.c} on OpenBSD and NetBSD, and \src{audio\_alsa.c} elsewhere; \texttt{make AUDIO=alsa} or
+\texttt{AUDIO=sndio ./build.sh} overrides the choice. The link flags are \texttt{-lwinmm}, \texttt{-lsndio} and
+\texttt{-lasound} respectively, plus \texttt{-lpthread} on Unix.
+
+\subsection{Threads}
+
+Sound uses up to three threads:
+
+\begin{description}[style=nextline,leftmargin=1.5em]
+  \item[Game thread] Every public call: looking up an event, choosing a variant, allocating a voice, computing its
+        gains from the listener, and the music ticker.
+  \item[Loader thread] Reads \texttt{.ogg} files. A non-streaming sound is decoded completely into a PCM cache the
+        first time it is played; a streaming sound (\texttt{"stream": true}, which is music and records) gets a
+        decoder opened for it. Neither ever blocks the game thread.
+  \item[Output thread] Owned by the backend. It calls the mixer for a block of samples and hands the block to the
+        device.
+\end{description}
+
+All shared state --- the voices, the cache entries, the load queue --- is guarded by one mutex. The mixer holds it
+while it mixes one block of at most 1024 frames.
+
+\section{The registry: \texttt{sounds.json}}
+
+At start-up \java{SoundHandler.onResourceManagerReload} is reproduced for the one resource domain there is:
+\texttt{minecraft/sounds.json} is read through the asset index, and every event becomes an entry that holds a list of
+sound definitions and an optional subtitle key. The file format is vanilla's:
+
+\begin{lstlisting}
+"block.stone.break": {
+  "sounds": [ "dig/stone1", "dig/stone2",
+              { "name": "dig/stone3", "volume": 0.9, "pitch": 1.2, "weight": 2 } ],
+  "subtitle": "subtitles.block.generic.break"
+}
+\end{lstlisting}
+
+A definition is a plain string (the file) or an object with \texttt{name}, \texttt{volume} (default 1),
+\texttt{pitch} (1), \texttt{weight} (1), \texttt{stream} (false) and \texttt{type}. \texttt{type} is \texttt{file}
+or \texttt{event}; any other value is logged and the definition dropped. A file name \texttt{dig/stone1} means
+\texttt{sounds/dig/stone1.ogg} in the \texttt{minecraft} domain, and \texttt{ns:path} selects another domain. As in
+\java{SoundHandler.loadSoundResource} and \java{validateSoundResource}, definitions with a volume, pitch or weight that
+is not positive are skipped, and so are files that do not exist; the log reports the number of events, sounds and
+missing files. An event entry with \texttt{"replace": true} discards the definitions collected so far, and a new or
+replaced event takes its subtitle from the entry. The event name may carry the \texttt{minecraft:} prefix or not.
+
+\java{SoundEventAccessor} picks a variant with one random draw over the sum of the weights. A definition of type
+\texttt{event} refers to another event; it counts with the total weight of that event, and when it is chosen the
+choice continues inside the referenced event, multiplying the volume and pitch of the reference into the result.
+References nest up to 16 levels.
+
+\begin{deviation}{no resource packs}
+Vanilla merges \texttt{sounds.json} from every resource domain of every active resource pack, which is what
+\texttt{replace} exists for. The client has no resource packs (Chapter~\ref{ch:gui}), so only the game's own file is
+read and \texttt{replace} matters only within it.
+\end{deviation}
+
+\section{Playing a sound}
+
+\subsection{Categories}
+
+Every sound belongs to one of vanilla's ten \java{SoundCategory} values, each with a volume slider in the Music \&
+Sounds options stored in \texttt{options.txt} under \texttt{soundCategory\_}\emph{name}:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Category} & \textbf{Option key} & \textbf{Used for} \\
+\midrule
+\endhead
+Master & \texttt{soundCategory\_master} & overall level; interface sounds \\
+Music & \texttt{soundCategory\_music} & background music \\
+Jukebox/Noteblocks & \texttt{soundCategory\_record} & records, note blocks \\
+Weather & \texttt{soundCategory\_weather} & rain, thunder \\
+Blocks & \texttt{soundCategory\_block} & block sounds \\
+Hostile Creatures & \texttt{soundCategory\_hostile} & hostile mobs \\
+Friendly Creatures & \texttt{soundCategory\_neutral} & other mobs, minecarts \\
+Players & \texttt{soundCategory\_player} & players, elytra \\
+Ambient/Environment & \texttt{soundCategory\_ambient} & bats, fireworks, ambience \\
+Voice/Speech & \texttt{soundCategory\_voice} & unused in 1.12.2 \\
+\bottomrule
+\end{longtable}
+
+\subsection{\texttt{SoundManager.playSound}}
+
+The world plays a sound through \texttt{world\_play\_sound}, which the game routes to \texttt{sound\_play\_at}; entities
+use their own category (players PLAYERS, living entities as their type says, everything else NEUTRAL). Interface
+sounds use \texttt{sound\_play\_ui}, which is \java{PositionedSoundRecord.getMasterRecord}: category MASTER, volume
+0.25, no attenuation. \texttt{sound\_play\_ex} is the general form, with the attenuation type as a parameter.
+
+A request goes through the steps of \java{SoundManager.playSound}, in its order:
+
+\begin{enumerate}[nosep]
+  \item The event is looked up. An unknown event logs ``unable to play unknown soundEvent'' once per name and stops.
+  \item Every registered \java{ISoundEventListener} is told about the sound, with its subtitle key, position,
+        requested volume and attenuation. This happens before any volume check, as in vanilla, and even without an
+        output device, so subtitles work on a machine without sound.
+  \item Nothing more happens when there is no device or the master volume is 0.
+  \item A variant is chosen; an event with nothing to choose from logs ``unable to play empty soundEvent'' once.
+  \item The volume is the requested volume times the variant's volume (\java{ISound.getVolume}). If
+        $\mathrm{clamp}(v \cdot c, 0, 1) = 0$, where $c$ is the category's level (1 for MASTER), the sound is skipped.
+  \item The attenuation distance is 16 blocks, multiplied by the volume when that is above 1 --- which is how
+        thunder (volume 10\,000) is heard across the map and a jukebox (volume 4) across 64 blocks.
+  \item The pitch is the requested pitch times the variant's pitch, clamped to $[0.5, 2]$.
+  \item A voice is allocated and the sound starts.
+\end{enumerate}
+
+Sounds that were decoded before start at once. The first time a non-streaming sound is played, its decoding is
+queued on the loader thread and the voice stays silent until the samples are ready, then starts from the beginning;
+decoded sounds stay cached until the game exits. A streaming sound likewise waits for its decoder to open.
+
+\subsection{Voices}
+
+The mixer has 247 voices for normal sounds and 8 for streaming ones. When all voices of a kind are busy the oldest one
+is stopped and reused, which is also what paulscode does.
+
+\begin{deviation}{more simultaneous sounds}
+paulscode's default configuration, which 1.12.2 does not change, has 28 normal and 4 streaming sources. In very busy
+scenes --- a large explosion chain, a mob farm --- vanilla drops sounds that SlopCraft still plays.
+\end{deviation}
+
+\subsection{Gain, distance and panning}
+
+For every voice the game thread computes a left and a right gain whenever the listener moves (every frame) or the
+sound changes:
+
+\[ g = \mathrm{clamp}(v \cdot c,\ 0,\ 1) \cdot m \cdot a, \qquad
+   a = \begin{cases} 1 - d / D & d < D \\ 0 & d \ge D \end{cases} \]
+
+where $v$ is the sound's volume, $c$ its category level, $m$ the master level, $d$ the distance from the listener to
+the sound, and $D$ the attenuation distance from step 6. This is paulscode's LINEAR model, computed on the gain rather
+than by OpenAL, so it applies to stereo sounds as well; sounds without attenuation (music, interface sounds, the sounds
+of the minecart the player is riding) have $a = 1$. Category and master sliders take effect on playing sounds
+immediately, and setting the master level to 0 stops every sound, as \java{SoundHandler.setSoundLevel} does.
+
+The listener is \java{SoundManager.setListener}: the player's interpolated position at eye height and interpolated
+yaw, updated every frame. A mono positional sound is then panned with a constant-power law: with $p \in [-1, 1]$ the
+component of the direction to the sound along the listener's right-hand axis,
+$g_L = g\cdot\min(1, \sqrt2\cos\theta)$ and $g_R = g\cdot\min(1, \sqrt2\sin\theta)$ for
+$\theta = (p+1)\pi/4$, so a sound straight ahead plays at full gain in both ears. Stereo sounds are not panned. When
+there is no player (the main menu) positional sounds are not attenuated.
+
+\begin{deviation}{panning uses only the listener's yaw}
+OpenAL positions a mono source in three dimensions using the full listener orientation. The mixer knows only the yaw
+and pans by the horizontal offset, so a sound directly above or below the player is heard as if it were level with
+them, and turning the head up or down does not change the balance. The distance attenuation, and therefore the
+loudness, is exact.
+\end{deviation}
+
+\subsection{Mixing}
+
+The output runs at 44\,100\,Hz, stereo, signed 16-bit. For each block the mixer walks the voices; each one reads its
+source with a step of $r_{\mathrm{src}} / 44100 \cdot \text{pitch}$ frames per output frame and interpolates linearly
+between neighbouring samples, which converts the source rate and applies the pitch in one pass --- a pitch of 2 plays
+twice as fast and an octave higher, as OpenAL's \texttt{AL\_PITCH} does. Gains move linearly from their previous to
+their new values across the block, so moving sounds and slider changes do not click. The voices are summed in floating
+point and clipped to 16 bits. A voice whose source is exhausted is freed.
+
+Streaming voices decode on demand inside the mixer: before each block, enough frames for the block at the current
+pitch are decoded into the voice's buffer and the frames already played are dropped, so a several-minute music track
+never exists as a whole in memory.
+
+\subsection{Stopping, pausing and delays}
+
+\texttt{sound\_stop(event, category)} is \java{SoundManager.stop}: an empty event matches every sound and a negative
+category every category; \texttt{/stopsound} and the jukebox use it. \texttt{sound\_stop\_all} stops everything.
+
+\java{SoundManager.pauseAllSounds} and \java{resumeAllSounds} hold every playing voice at its position and let it
+continue later. New sounds started while paused --- the button clicks of the pause menu --- play normally.
+
+\begin{deviation}{what pauses sound}
+The game pauses sounds when a screen that pauses the game opens in single player, and resumes them when it closes
+(\src{src/game.c}). Vanilla pauses them only when the pause menu opens, from Escape or from losing focus, and resumes
+them when any screen closes back to the game. The difference shows on the other game-pausing screens: the
+advancements and statistics screens, the sign editor and the book screen silence the world here and not in
+vanilla.
+\end{deviation}
+
+\java{SoundManager.playDelayedSound} starts a sound a number of ticks later; \texttt{sound\_play\_delayed} keeps up to
+64 pending sounds. \java{WorldClient.playSound} with its distance delay uses it for firework blasts and twinkles:
+beyond 10 blocks the sound arrives $\sqrt{d^2}/40$ seconds late, as sound travels at 40 blocks per second in
+Minecraft.
+
+\section{Music}
+
+\java{MusicTicker} is ported with its constants. The music type is \java{Minecraft.getAmbientMusicType}: the credits
+while the end credits are shown, the menu music without a player, the Nether music in the Nether, the End music (or
+the dragon music while the boss bar asks for it) in the End, the creative music for a creative player who may fly,
+and the game music otherwise.
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Type} & \textbf{Event} & \textbf{Delay between tracks (ticks)} \\
+\midrule
+\endhead
+menu & \texttt{music.menu} & 20--600 \\
+game & \texttt{music.game} & 12\,000--24\,000 \\
+creative & \texttt{music.creative} & 1\,200--3\,600 \\
+credits & \texttt{music.credits} & 0 \\
+nether & \texttt{music.nether} & 1\,200--3\,600 \\
+dragon & \texttt{music.dragon} & 0 \\
+end & \texttt{music.end} & 6\,000--24\,000 \\
+\bottomrule
+\end{longtable}
+
+Each tick: if a track is playing and the type has changed, the track stops and the countdown is set at random between
+0 and half the new type's minimum delay; when the current track has ended, the countdown becomes the smaller of its
+value and a random delay in the type's range; the countdown is capped at the type's maximum; and when nothing plays
+and the countdown runs out, a track of the type starts in the MUSIC category, at volume 1 and pitch 1, without
+attenuation, and the countdown is set to \java{Integer.MAX\_VALUE}. The first countdown after start-up is 100 ticks.
+
+\begin{deviation}{the music ticker's clock and the dragon music}
+The ticker, and the delayed sounds above, count 50\,ms steps of real time rather than client ticks, so both keep
+running while the game is paused, where vanilla's stop. Nothing sets the flag that asks for the boss music, so the
+dragon fight is accompanied by the ordinary End music rather than \texttt{music.dragon}.
+\end{deviation}
+
+\paragraph{Records.} A jukebox's world event 1010 stops every sound in the record category and, for a record item,
+starts \texttt{record.}\emph{name} at the centre of the jukebox with volume 4, which gives the 64-block range of
+vanilla's \java{PositionedSoundRecord.getRecordSoundRecord}. Nearby parrots start or stop dancing at the same time.
+
+\section{Moving sounds}
+
+\java{ITickableSound} sounds are updated every tick with a new position, volume and pitch. \texttt{sound\_update\_handle}
+applies them, keeping the variant's own volume and pitch factors chosen when the sound started. The four vanilla moving
+sounds are driven from the entity ticks through \texttt{moving\_sound\_update} (\src{src/mobs\_misc.c}), each with
+vanilla's formula:
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.25\linewidth}>{\raggedright\arraybackslash}p{0.69\linewidth}@{}}
+\toprule
+\textbf{Sound} & \textbf{Behaviour} \\
+\midrule
+\endhead
+\java{ElytraSound} & \texttt{item.elytra.flying}, PLAYERS, attenuated, for the local player from the start of an elytra
+  flight. With $s$ the speed, the volume is $\mathrm{clamp}((s/2)^2, 0, 1)$ when $s \ge 0.01$, silent for the first 20
+  ticks and faded in over the next 20; the pitch is $1 + (\text{volume} - 0.8)$ above volume 0.8, else 1. It stops 20
+  ticks after the flight ends, or on death. \\
+\java{GuardianSound} & \texttt{entity.guardian.attack}, HOSTILE, not attenuated, while a guardian aims its beam: volume
+  $f^2$ and pitch $0.7 + 0.5f$, with $f$ the progress of the attack. It stops when the guardian dies or loses its
+  target. \\
+\java{MovingSound\allowbreak Minecart} & \texttt{entity.minecart.riding}, NEUTRAL, attenuated, for every minecart: volume
+  $0.7\cdot\mathrm{clamp}(s, 0, 0.5)$ for a horizontal speed $s \ge 0.01$. \\
+\java{MovingSound\allowbreak Minecart\allowbreak Riding} & \texttt{entity.minecart.inside}, NEUTRAL, not attenuated, while the player rides a
+  minecart: volume $0.75\cdot\mathrm{clamp}(s, 0, 1)$; it stops on dismounting. \\
+\bottomrule
+\end{longtable}
+
+\begin{deviation}{looping moving sounds}
+The vanilla moving sounds repeat with a delay of 0, which paulscode turns into a seamlessly looping source. Here a
+moving sound that reaches its end is started again on the next tick, so every loop has a gap of up to 50\,ms and
+chooses its variant again. A moving sound whose volume has dropped to 0 is not restarted until it is audible again.
+\end{deviation}
+
+\section{Ambient sounds}
+
+Rain is \java{EntityRenderer.addRainParticles}: once per tick, when splash particles were spawned and a random draw
+$\mathrm{nextInt}(3)$ is below an increasing counter, a sound plays at one of the splash positions ---
+\texttt{weather.rain.above} at volume 0.1 and pitch 0.5 when that position is above the player's head, otherwise
+\texttt{weather.rain} at volume 0.2 and pitch 1 (\src{src/render\_entities.c}). Block sounds come from each block
+type's \java{SoundType} (\src{src/soundtype.c}); metal plays at pitch 1.5 and the anvil at volume 0.3. Mob ambient,
+hurt and death sounds are part of the entity system (Chapter~\ref{ch:entities}).
+
+\begin{deviation}{no cave ambience}
+\java{WorldClient.playMoodSoundAndCheckLight} occasionally plays \texttt{ambient.cave} at a dark air block near the
+player. It is not implemented, so the cave sounds never play.
+\end{deviation}
+
+\section{Subtitles}
+
+The subtitle overlay (\java{GuiSubtitleOverlay}, \src{src/gui\_subtitle.c}) registers as a listener while the ``Show
+Subtitles'' option is on and receives every sound that has a subtitle key. Because the single-player world reports
+every sound, not only the ones a server would send, the overlay applies the server's range itself: a positional sound
+further than $16\cdot\max(1, \text{volume})$ blocks from the player is ignored, as \java{PlayerList.sendToAllNearExcept}
+would never have sent it. The overlay's layout is described in Chapter~\ref{ch:gui}.
+
+\section{The Vorbis decoder}
+
+\src{src/vorbis.c} decodes Ogg Vorbis from memory. It was written from the Xiph.org Vorbis~I and Ogg specifications
+and replaces paulscode's JOrbis codec.
+
+\paragraph{Ogg.} Pages are found by their capture pattern \texttt{OggS}; a page with a stream structure version other
+than 0 is skipped, the first page fixes the logical stream's serial number, and pages of other streams are ignored.
+Packets are reassembled from the lacing values across page boundaries; a continued packet whose beginning was lost is
+dropped. Page checksums are not verified. The granule position of the last page gives the total length, and the
+final packet is trimmed to it, as the specification requires.
+
+\paragraph{Vorbis.} The three header packets are parsed: identification (channels, rate, the two block sizes),
+comments (skipped) and setup (codebooks, floors, residues, mappings, modes). Codebooks are decoded through a
+1024-entry table for codes of up to ten bits and a search for longer ones; vector-quantised codebooks of lookup type 1
+and 2 are expanded. An audio packet goes through the standard pipeline: mode and window selection, floor~1 decoding
+per channel, propagation of ``no residue'' flags through channel coupling, residue decoding (types 0, 1 and 2), inverse
+coupling, the floor curve multiplied into the residue, an inverse MDCT computed as a DCT-IV with a complex FFT of
+quarter size, windowing, and overlap-add with the previous block. Output is floating point, converted to 16 bits with
+rounding and clipping.
+
+\paragraph{Robustness.} The decoder never trusts the stream: every table index and length is checked, reading past
+the end of a packet yields zero bits and sets an end-of-packet flag, and a truncated file simply ends early. Floor
+type~0, which no Minecraft asset uses, is detected and rejected with \texttt{VORBIS\_ERR\_FLOOR0}.
+
+\section{Output backends}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.78\linewidth}@{}}
+\toprule
+\textbf{Backend} & \textbf{Behaviour} \\
+\midrule
+\endhead
+sndio & \texttt{sio\_open(SIO\_\allowbreak DEVANY)} for playback, 16-bit signed native-endian stereo at 44\,100\,Hz, an application
+  buffer of about 50\,ms and blocks of 512 frames. The thread mixes a block and writes it with \texttt{sio\_write}.
+  When the device goes away (\texttt{sio\_eof}, for example because \texttt{sndiod} restarted) it is closed and opened
+  again after 200\,ms; if that fails, sound stops for the rest of the session. \\
+ALSA & The \texttt{default} PCM, S16\_LE interleaved stereo at 44\,100\,Hz with resampling allowed and 60\,ms of
+  latency, written in periods of 512 frames with \texttt{snd\_pcm\_writei}; underruns are recovered with
+  \texttt{snd\_pcm\_recover}. \\
+waveOut & The wave mapper with four buffers of 1024 frames (about 23\,ms each) and event callbacks; a
+  time-critical-priority thread refills each buffer as the driver finishes with it. \\
+\bottomrule
+\end{longtable}
+
+If no device can be opened, the game logs that sound is disabled and runs silently; the registry is still loaded, so
+subtitles keep working. sndio may grant a sample rate slightly different from the one requested; rates within 1\% of
+44\,100\,Hz are accepted and the mixer keeps producing 44\,100\,Hz, so such a device plays up to 1\% fast or slow.
+
+\section{Testing without a device}
+
+The development machine has no sound hardware, so \texttt{sound\_init\_offline} starts everything except the device
+and \texttt{sound\_mix\_offline} pulls blocks from the mixer directly. \src{tests/test\_sound\_mix.c} uses it to check
+the output sample by sample against the decoded source with hand-computed gains: pass-through, category and master
+levels, volume clamping, attenuation at 8 blocks and with volume 2, silence out of range, resampling at pitch 2 and
+0.5, pitch clamping, pause and resume, and the rejection of zero-volume and unknown events.
+\src{tests/test\_sound\_play.c} runs the whole path --- registry, loader thread, panning direction, streamed menu music
+and the music ticker --- into a WAV file. \src{tests/test\_vorbis.c} decodes real assets and checks lengths against the
+granule positions, streaming against one-shot decoding, the inverse MDCT against a direct computation, and survival of
+truncated and bit-flipped files; with \texttt{--all} it decodes every sound in the asset index.
+
+\section{Parity tables}
+
+The tables below are generated from the parity audit in \src{docs/parity/sound.md}.
+
+\IfFileExists{ch/gen-sound.tex}{\input{ch/gen-sound}}{\emph{The parity tables for this chapter have not been generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}
+\endgroup

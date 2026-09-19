@@ -1,0 +1,137 @@
+/* item_use.c - EntityLivingBase active hand for the local player: setActiveHand / updateActiveHand / updateItemUse /
+ * onItemUseFinish / stopActiveHand (food, drinks, bows, shields). */
+#include "player.h"
+#include "world.h"
+#include "blocks_internal.h"
+#include "events.h"
+#include "advancements.h"   /* advancements + statistics hooks */
+#include <stdlib.h>
+#include <string.h>
+
+int   item_use_action(const ItemStack *s);     /* 0 none, 1 eat, 2 drink, 3 block, 4 bow */
+int   item_use_duration(const ItemStack *s);
+int   stack_food_heal(const ItemStack *s);
+float stack_food_saturation(const ItemStack *s);
+void  entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks);   /* projectiles (mob system) */
+void  entity_food_effects(Entity *player, const ItemStack *food);                  /* golden apples, pufferfish... */
+void  entity_potion_drink(Entity *player, const ItemStack *potion);                /* potion / milk effects */
+
+static int active_hand = -1;
+static ItemStack active_snapshot;
+
+enum { ITEM_BUCKET = 325, ITEM_MILK_BUCKET = 335, ITEM_GLASS_BOTTLE = 374, ITEM_POTION = 373, ITEM_BOWL = 281,
+       ITEM_MUSHROOM_STEW = 282, ITEM_RABBIT_STEW = 413, ITEM_BEETROOT_SOUP = 436 };
+
+static ItemStack *hand_stack(Player *p, int hand) { return hand ? &p->offhand : &p->main[p->current_item]; }
+
+int player_is_hand_active(Player *p) { return active_hand >= 0; }
+int player_active_hand(Player *p) { return active_hand; }
+
+void player_set_active_hand(Entity *e, int hand) {
+    if (e->kind != ENT_PLAYER || !e->player) return;
+    Player *p = e->player;
+    ItemStack *st = hand_stack(p, hand);
+    if (stack_empty(st) || active_hand >= 0) return;
+    active_hand = hand;
+    active_snapshot = *st;
+    active_snapshot.tag = NULL;
+    p->item_in_use_count = item_use_duration(st);
+}
+
+static void reset_active_hand(Player *p) {
+    active_hand = -1;
+    p->item_in_use_count = 0;
+}
+
+static void update_item_use(Player *p, ItemStack *st, int particles) {
+    World *w = p->e.world;
+    Entity *e = &p->e;
+    int action = item_use_action(st);
+    if (action == 2) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.drink", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
+    if (action == 1) {
+        for (int i = 0; i < particles; i++) {
+            float yaw = -e->rotationYaw * ((float)M_PI / 180.0f), pitch = -e->rotationPitch * ((float)M_PI / 180.0f);
+            double vx = ((double)jr_next_float(&w->rand) - 0.5) * 0.1, vy = jr_next_double(&w->rand) * 0.1 + 0.1, vz = 0.0;
+            /* rotatePitch then rotateYaw */
+            double c = cos(pitch), s = sin(pitch);
+            double ty = vy * c + vz * s, tz = vz * c - vy * s;
+            vy = ty; vz = tz;
+            c = cos(yaw); s = sin(yaw);
+            double tx = vx * c + vz * s; tz = vz * c - vx * s;
+            vx = tx; vz = tz;
+            double px = ((double)jr_next_float(&w->rand) - 0.5) * 0.3, py = (double)(-jr_next_float(&w->rand)) * 0.6 - 0.3, pz = 0.6;
+            c = cos(pitch); s = sin(pitch);
+            ty = py * c + pz * s; tz = pz * c - py * s;
+            py = ty; pz = tz;
+            c = cos(yaw); s = sin(yaw);
+            tx = px * c + pz * s; tz = pz * c - px * s;
+            px = tx; pz = tz;
+            world_spawn_particle(w, PT_ITEM_CRACK, px + e->posX, py + e->posY + e->eyeHeight, pz + e->posZ, vx, vy + 0.05, vz,
+                                 st->id | (st->damage << 16));
+        }
+        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.eat", SC_PLAYERS,
+                         0.5f + 0.5f * (float)jr_next_int_n(&w->rand, 2), (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f + 1.0f);
+    }
+}
+
+static void finish_item_use(Player *p) {
+    ItemStack *st = hand_stack(p, active_hand);
+    if (stack_empty(st)) { reset_active_hand(p); return; }
+    adv_trigger_consume_item(p, st); stat_add_item(p, "stat.useItem.", st->id, 1);   /* advancements + stats: onItemUseFinish */
+    update_item_use(p, st, 16);
+    World *w = p->e.world;
+    Entity *e = &p->e;
+    int action = item_use_action(st);
+    if (action == 1) {
+        /* ItemFood.onItemUseFinish -> FoodStats.addStats(item, stack) */
+        int heal = stack_food_heal(st);
+        float sat = stack_food_saturation(st);
+        p->food.food_level = p->food.food_level + heal < 20 ? p->food.food_level + heal : 20;
+        float nsat = p->food.saturation + (float)heal * sat * 2.0f;
+        p->food.saturation = nsat < (float)p->food.food_level ? nsat : (float)p->food.food_level;
+        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.burp", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
+        entity_food_effects(e, st);
+        int id = st->id;
+        if (!p->is_creative) st->count--;   /* ItemFood shrinks unconditionally, but creative players cannot start eating */
+        /* ItemSoup.onItemUseFinish returns a new bowl whatever was left of the stack */
+        if (id == ITEM_MUSHROOM_STEW || id == ITEM_RABBIT_STEW || id == ITEM_BEETROOT_SOUP) { stack_free(st); *st = stack_make(ITEM_BOWL, 1, 0); }
+    } else if (action == 2) {
+        int id = st->id;
+        entity_potion_drink(e, st);
+        if (!p->is_creative) {
+            st->count--;
+            int empty = id == ITEM_MILK_BUCKET ? ITEM_BUCKET : ITEM_GLASS_BOTTLE;
+            if (st->count <= 0) { stack_free(st); *st = stack_make(empty, 1, 0); }
+            else if (id != ITEM_MILK_BUCKET) {   /* ItemPotion: addItemStackToInventory, a full inventory loses the bottle */
+                ItemStack rest = stack_make(empty, 1, 0);
+                if (!player_add_item(p, &rest)) stack_free(&rest);
+            }
+        }
+    }
+    if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
+    reset_active_hand(p);
+}
+
+/* EntityLivingBase.updateActiveHand, called from player_tick */
+void player_update_active_hand(Player *p) {
+    if (active_hand < 0) return;
+    ItemStack *st = hand_stack(p, active_hand);
+    if (stack_empty(st) || st->id != active_snapshot.id || (st->damage != active_snapshot.damage && item_use_action(st) != 4)) {
+        reset_active_hand(p);
+        return;
+    }
+    if (p->item_in_use_count <= 25 && p->item_in_use_count % 4 == 0) update_item_use(p, st, 5);
+    if (--p->item_in_use_count <= 0) finish_item_use(p);
+}
+
+/* EntityLivingBase.stopActiveHand (use key released) */
+void player_stop_active_hand(Player *p) {
+    if (active_hand < 0) return;
+    ItemStack *st = hand_stack(p, active_hand);
+    if (!stack_empty(st) && item_use_action(st) == 4) {
+        int max = item_use_duration(st);
+        entity_player_release_bow(&p->e, st, max - p->item_in_use_count);
+        if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
+    }
+    reset_active_hand(p);
+}

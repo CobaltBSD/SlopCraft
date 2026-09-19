@@ -1,0 +1,66 @@
+\chapter{Performance}
+\label{ch:performance}
+
+\section{The constraint}
+
+The renderer uses OpenGL 1.1 only, so it must stay usable on a software rasteriser. On the development machine that
+is Windows' ``GDI Generic'' implementation, which is slow enough to make every wasted pixel and every wasted vertex
+visible in a measurement. On OpenBSD with Mesa, the same code runs on llvmpipe or on a hardware driver through DRI.
+
+Because there is no server thread, chunk loading, world generation and saving share the frame with rendering. Both
+are time-budgeted so they cannot stall a frame (Chapter~\ref{ch:architecture}).
+
+\section{Two culling passes}
+\label{sec:culling}
+
+\subsection{VisGraph occlusion}
+
+This is vanilla's own algorithm (\java{VisGraph}, used by \java{RenderGlobal.setupTerrain}). When a chunk section is
+meshed, the 16$^3$ cube is flood filled through its non-opaque cells, recording which of the six faces each connected
+region touches; the result is a 36-bit set saying, for every pair of faces, whether one can see out through the
+other. Drawing then walks outwards from the camera's own section, entering a neighbour only through a face pair the
+set allows, never turning back toward the camera, and only into sections inside the view frustum. Underground and
+behind walls, most sections are never reached.
+
+\subsection{Back-facing quad groups}
+
+After a section is meshed, its quads are sorted into seven groups: one per axis-aligned facing, plus one for quads
+that are not flat on an axis (crossed plant models, fluid surfaces, slanted faces). Each group records the range of
+plane coordinates its quads occupy. At draw time a group whose faces all point away from the camera --- the camera
+is below every upward face, say --- is not submitted at all.
+
+The test suite checks this cannot hide anything: \src{tests/test\_render\_chunks.c} verifies that every quad sits in
+the group matching its own geometric normal, that its plane lies inside the recorded range, and that no quad which
+would be visible from a camera on the far side of the group is ever skipped.
+
+\begin{deviation}{quad grouping}
+Vanilla submits a section's layer as one buffer and lets the GPU discard back faces. Here the same quads are grouped
+by facing and whole groups are skipped on the CPU. The image is identical; only the submission differs.
+\end{deviation}
+
+\subsection{Measured effect}
+
+On the development machine, a wooded test world at render distance~16, measured with \texttt{SC\_PROFILE=1}:
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+& \textbf{Both passes off} & \textbf{Both passes on} \\
+\midrule
+\endhead
+Frame rate              & 6--7\,fps   & 8\,fps \\
+Quads submitted         & $\approx$200\,000 & $\approx$45\,000 \\
+Sections drawn          & $\approx$400 & $\approx$260 \\
+Solid layer             & 85\,ms      & 52\,ms \\
+\bottomrule
+\end{longtable}
+
+The quad count falls by more than a factor of four while the frame time falls by much less, which says what the
+bottleneck is: on this rasteriser the cost is per-pixel fill, and culling only removes submission and transform
+work. Hardware drivers and llvmpipe shift that balance considerably.
+
+\section{Profiling}
+
+\texttt{SC\_PROFILE=1} logs a breakdown every 20 frames: chunk meshing (\texttt{update}), the solid, leaves and
+cutout layers with their submitted quad counts, entities, sky and clouds, the remainder including the HUD and the
+buffer swap, and the time spent in world ticks. A frame rate that alternates between smooth and very slow usually
+shows up as a large \texttt{ticks} figure, which points at chunk generation or saving rather than at drawing.

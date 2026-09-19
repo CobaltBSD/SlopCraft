@@ -1,0 +1,59 @@
+\chapter{Testing}
+\label{ch:testing}
+
+\section{How correctness is checked}
+
+There are three kinds of check in this project, and they answer different questions.
+
+\begin{description}[style=nextline,nosep]
+  \item[Headless tests] Programs under \src{tests/} that link parts of the client and assert against values taken
+        from, or hand-computed from, the Java source. This is where exactness lives: physics constants, random
+        sequences, NBT round-trips, recipe matching, packet codecs.
+  \item[Scripted runs] The real client driven by \texttt{--script} (Chapter~\ref{ch:running}), producing screenshots
+        that are then looked at. This is how rendering, GUI layout and ``does the game actually play'' are judged.
+  \item[Round-trip checks] Reading vanilla saves and writing them back, comparing bytes where vanilla would produce
+        identical output, and recording where it would not.
+\end{description}
+
+Every test file's header comment carries its own build command; they are deliberately self-contained rather than
+driven by a single runner, because they link different subsets of the client.
+
+\section{The suite}
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.64\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{Covers} \\
+\midrule
+\endhead
+\src{test\_core.c}            & inflate/deflate, zip, PNG, JSON, NBT against every such file in the client jar \\
+\src{test\_physics.c}         & player movement against vanilla reference values: walking, sprinting, sneaking,
+                                jumping, falling, sneak-edge, slab step-up \\
+\src{test\_blocks.c}          & block state round-trips, properties, redstone behaviour \\
+\src{test\_render\_chunks.c}  & chunk meshing, face culling, smooth lighting against hand-computed ambient
+                                occlusion, fluid heights, and the face-group safety property \\
+\src{test\_models\_entity.c}  & every registered entity model: part and box counts, texture sizes, UVs \\
+\src{test\_gen.c}             & world generation determinism for fixed seeds \\
+\src{test\_mobs.c}            & entity loading and saving, AI, combat, spawning, leashes, elytra, villages \\
+\src{test\_dispense.c}        & dispenser and dropper behaviours, including slot selection against a known
+                                \texttt{java.util.Random} sequence \\
+\src{test\_tiles.c}           & brewing, hoppers, beacons, spawners, enchanting offers, anvil costs \\
+\src{test\_maps.c}            & map colours and exploration, map NBT, book signing \\
+\src{test\_advancements.c}    & advancement loading, triggers, progress files, statistics files \\
+\src{test\_dragon.c}          & stronghold location, End generation, dragon phases, gateways \\
+\src{test\_net.c}             & protocol codecs, compression, crypto, and a loopback fake server exercising the
+                                client state machine \\
+\src{test\_vorbis.c}, \src{test\_sound\_play.c} & Ogg~Vorbis decoding and the sound mixer \\
+\src{test\_platform.c}        & the platform layer against the window and input contract \\
+\src{test\_integration.c}     & opening real saves read-only and walking around in them \\
+\bottomrule
+\end{longtable}
+
+\section{Rules for test worlds}
+
+Tests and scripted runs never touch the user's saves. They use copies under \src{build/testgame/saves}, worlds
+created on the spot with \texttt{--new-world}, or worlds opened with the world's \texttt{read\_only} flag set, which
+suppresses every write including region files and \texttt{level.dat}.
+
+\begin{deviation}{read-only worlds}
+The Java client has no read-only mode. It exists here so tests can open real saves without altering them.
+\end{deviation}

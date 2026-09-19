@@ -1,0 +1,92 @@
+\chapter{Architecture}
+\label{ch:architecture}
+
+\section{Shape of the program}
+
+The client is a single process with one simulation thread and, when a device is available, one audio thread. There
+is no server/client split: the world is simulated in the same process that draws it, and the multiplayer path
+replaces the simulation with packets from a remote server rather than running alongside it.
+
+\src{src/game.c} holds the main loop, a direct port of \java{Minecraft.runGameLoop}. Each iteration:
+
+\begin{enumerate}[nosep]
+  \item accumulates elapsed real time into a tick counter at 20\,Hz, capped at ten ticks so a slow frame cannot
+        spiral;
+  \item runs that many world ticks (\java{Minecraft.runTick});
+  \item renders one frame with the leftover fraction as the interpolation factor (\java{partialTicks});
+  \item swaps buffers, then sleeps if a frame rate limit applies and vsync is off.
+\end{enumerate}
+
+\section{Module map}
+
+\begin{longtable}{@{}p{0.30\linewidth}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Files} & \textbf{Responsibility} \\
+\midrule
+\endhead
+\src{util.c}, \src{compress.c}, \src{zip.c}, \src{png.c}, \src{json.c}, \src{nbt.c}, \src{vorbis.c} &
+  Formats: logging and allocation, inflate/deflate, jar reading, PNG, JSON, NBT, Ogg~Vorbis. No third-party code. \\
+\src{mathx.c} &
+  Vectors, bounding boxes, facings, matrices, and a bit-exact \texttt{java.util.Random} plus vanilla's sine table. \\
+\src{platform\_x11.c}, \src{platform\_win32.c}, \src{audio\_*.c} &
+  Window, input, GL context, clipboard, timing; audio device backends. The interface is \src{platform.h} and
+  \src{audio.h}; key codes are LWJGL~2 codes, as in vanilla's options file. \\
+\src{assets.c}, \src{model.c}, \src{textures.c} &
+  Reading the jar and asset index; blockstate and model loading and baking; the block atlas and its mip chain;
+  animated sprites. \\
+\src{block.c}, \src{blocks\_*.c}, \src{block\_patterns.c}, \src{dispense.c} &
+  The block registry, block states as a property product, and every block class's behaviour. \\
+\src{item.c}, \src{item\_*.c}, \src{crafting.c}, \src{loot.c}, \src{maps.c} &
+  Items, their use behaviour and model property overrides, recipes, loot tables, filled maps. \\
+\src{world.c}, \src{region.c}, \src{tileentity.c}, \src{tile\_tick.c}, \src{explosion.c} &
+  Chunk storage, block access, lighting, scheduled and random ticks, Anvil I/O, tile entities and their ticking. \\
+\src{gen*.c} &
+  World generation: noise, biome layers, terrain, carvers, decoration, structures, the flat and End generators. \\
+\src{entity*.c}, \src{mobs\_*.c}, \src{projectiles.c}, \src{combat.c}, \src{potion.c}, \src{pathfinding.c},
+\src{spawner.c}, \src{village.c}, \src{leash.c}, \src{dragon\_fight.c} &
+  The entity framework, AI tasks, every mob, projectiles, damage, potions, path finding, spawning, villages, and the
+  dragon fight. \\
+\src{player.c}, \src{item\_use.c}, \src{glue.c} &
+  The local player: movement, food, inventory, digging, interaction. \\
+\src{render\_*.c}, \src{model\_entity*.c}, \src{particles.c}, \src{biome\_colors.c} &
+  Chunk meshing and drawing, entity and tile entity renderers, items, particles, sky, weather, the lightmap. \\
+\src{gui*.c}, \src{options.c} &
+  Font rendering, widgets, HUD, every screen, and the options file. \\
+\src{net\_*.c}, \src{entity\_net.c} &
+  The 1.12.2 protocol: framing, compression, encryption, login, and the play-state handlers. \\
+\src{advancements.c}, \src{stats.c}, \src{commands.c} &
+  Advancements and their triggers, statistics, and the command system. \\
+\bottomrule
+\end{longtable}
+
+\section{Block states}
+
+A block state is a single 32-bit value: the block id in the high half and an index into that block's property
+product in the low half. Properties are sorted by name and the last property varies fastest, which is the same
+ordering vanilla uses when it builds \java{BlockStateContainer}. Chunk storage keeps the legacy
+\texttt{(id${<}{<}$4)\,|\,meta} form on disk and maps through a table on load, so a state that vanilla cannot
+represent in four bits is never written.
+
+\section{Ticking and the world}
+
+\src{world.c} holds chunks in a hash table keyed by chunk coordinates. A tick runs, in vanilla's order: weather,
+time, scheduled block updates, random ticks in the chunks around the player, entity updates, tile entity updates,
+then particles and the lightmap. Lighting is vanilla's flood fill (\java{World.checkLightFor} and
+\java{relightBlock}), computed on the simulation thread as blocks change.
+
+Chunk loading and saving are bounded in time rather than in count, which is a deliberate difference:
+
+\begin{deviation}{chunk loading and autosave are time-budgeted}
+Vanilla's integrated server loads, generates and saves chunks on its own thread, so the client's frame rate is only
+indirectly affected. Here that work happens on the one thread, so it is capped: chunk loading runs at most once per
+rendered frame with a 10\,ms budget, and the autosave sweeps the chunk table a few milliseconds at a time across
+successive ticks instead of writing every loaded chunk at once. The visible effect is that terrain appears slightly
+later when flying fast, in exchange for a steady frame rate.
+\end{deviation}
+
+\section{Multiplayer}
+
+When connected, the world becomes a remote world: block changes, entities, time and weather come from packets, and
+the local simulation is limited to what the vanilla client also does for itself (particles, animation, the local
+player's prediction). The same GUI and rendering code serves both cases; container screens switch to server-driven
+state, so the local block-activation path yields to \java{SPacketOpenWindow}.

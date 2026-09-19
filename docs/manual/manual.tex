@@ -1,0 +1,112 @@
+% SlopCraft manual. Build with: ./build.sh  (latexmk -pdf manual.tex)
+\documentclass[11pt,a4paper,openany]{book}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.6cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+% Subsection numbers such as 12.10.13 need a slightly wider number box in the table of contents.
+\makeatletter\renewcommand*\l@subsection{\@dottedtocline{2}{3.8em}{3.6em}}\makeatother
+
+\definecolor{codebg}{gray}{0.96}
+\definecolor{rulegray}{gray}{0.55}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=none,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=0.6em,
+  aboveskip=0.8em,
+  belowskip=0.8em,
+}
+
+\newcommand{\src}[1]{\texttt{#1}}          % a file in this project
+\newcommand{\java}[1]{\texttt{#1}}         % a vanilla class
+\newcommand{\gl}[1]{\texttt{#1}}           % an OpenGL entry point
+
+% A deviation from vanilla. Everything the manual claims is different from the Java client is marked with this so the
+% differences chapter can be read on its own.
+\newenvironment{deviation}[1]%
+  {\par\medskip\noindent\begingroup\color{rulegray}\rule{\linewidth}{0.4pt}\endgroup\par\nobreak
+   \noindent\textbf{Deviation: #1}\par\nobreak\smallskip\noindent\ignorespaces}%
+  {\par\nobreak\noindent\begingroup\color{rulegray}\rule{\linewidth}{0.4pt}\endgroup\par\medskip}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE,RO]{\thepage}
+\fancyhead[RE]{\leftmark}
+\fancyhead[LO]{\rightmark}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\Huge SlopCraft\\[0.4em]\large A Minecraft 1.12.2 client in C99\\[1.2em]
+       \normalsize Implementation manual and catalogue of differences from the Java client}
+\author{}
+\date{}
+
+\begin{document}
+\frontmatter
+\maketitle
+
+\chapter*{About this manual}
+\addcontentsline{toc}{chapter}{About this manual}
+
+SlopCraft is a reimplementation of the Minecraft 1.12.2 client in C99. It reads the original game files --- the
+client jar, its asset index, and vanilla save directories --- and implements the game itself from scratch: no Java,
+no third-party C libraries, and no code taken from the original binary. Behaviour was ported by reading the
+decompiled, MCP-named 1.12.2 sources under \src{tools/src-mcp}, which were produced statically from the client jar
+with \src{tools/remap.py} and CFR.
+
+This manual documents what the client does, how it is put together, and --- in as much detail as the code allows ---
+every place where it behaves differently from the Java client. Those places are marked like this:
+
+\begin{deviation}{example}
+A short statement of what a player, a save file, or a server would observe differently, and why.
+\end{deviation}
+
+The per-system chapters are derived from the parity audit under \src{docs/parity}, which classifies every vanilla
+class in a system as ported exactly, simplified, or missing. Chapter~\ref{ch:differences} collects the deviations in
+one place.
+
+\tableofcontents
+
+\mainmatter
+
+\input{ch/01-introduction}
+\input{ch/02-building}
+\input{ch/03-running}
+\input{ch/04-architecture}
+\input{ch/05-formats}
+\input{ch/06-world}
+\input{ch/07-blocks}
+\input{ch/08-items}
+\input{ch/09-entities}
+\input{ch/10-worldgen}
+\input{ch/11-rendering}
+\input{ch/12-gui}
+\input{ch/13-sound}
+\input{ch/14-commands}
+\input{ch/15-network}
+\input{ch/16-performance}
+\input{ch/17-testing}
+\input{ch/18-differences}
+
+\appendix
+\input{ch/A1-files}
+
+\end{document}

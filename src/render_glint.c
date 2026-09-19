@@ -1,0 +1,97 @@
+/* render_glint.c - the enchantment glint (RenderItem.renderEffect) and Item.hasEffect for GUI, held and dropped items. */
+#include "render.h"
+#include "model.h"
+#include "item.h"
+#include "textures.h"
+#include "platform.h"
+#include "util.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* Item.hasEffect with the ItemAppleGold / ItemEnchantedBook / ItemEndCrystal / ItemExpBottle / ItemPotion /
+ * ItemSimpleFoiled (nether star) overrides */
+int item_has_effect(const ItemStack *st) {
+    if (!st || st->id <= 0 || st->count <= 0) return 0;
+    if (st->tag) {
+        Nbt *ench = nbt_get(st->tag, "ench");
+        if (ench && ench->count > 0) return 1;
+    }
+    switch (st->id) {
+    case 322: return st->damage > 0;                        /* enchanted golden apple */
+    case 387: case 403: case 426: case 384: case 399: return 1;   /* written book, enchanted book, end crystal, bottle o' enchanting, nether star */
+    case 373: case 438: case 441: {                         /* potions: any effect */
+        if (!st->tag) return 0;
+        Nbt *custom = nbt_get(st->tag, "CustomPotionEffects");
+        if (custom && custom->count > 0) return 1;
+        const char *p = nbt_string(st->tag, "Potion", "");
+        if (!strncmp(p, "minecraft:", 10)) p += 10;
+        return *p && strcmp(p, "empty") && strcmp(p, "water") && strcmp(p, "mundane") && strcmp(p, "thick") && strcmp(p, "awkward");
+    }
+    default: return 0;
+    }
+}
+
+/* The glint is blended with glBlendFunc(GL_SRC_COLOR, GL_ONE): the framebuffer gains (texel * colour)^2 per channel.
+ * GL 1.1 (GDI Generic) has no GL_SRC_COLOR source factor, but (texel * colour)^2 = texel^2 * colour^2, so the same sum
+ * is drawn with GL_ONE, GL_ONE from a copy of the texture whose RGB channels are squared, tinted by the squared
+ * colour. The texture is sampled nearest either way (the .mcmeta blur is not applied, see textures.c), so each
+ * fragment gets the square of the texel vanilla would use; only the 8-bit rounding of texel^2 differs. */
+void render_bind_glint_squared(void) {
+    static Texture t;
+    if (!t.id) {
+        int w, h;
+        uint8_t *px = tex_pixels("textures/misc/enchanted_item_glint.png", &w, &h);
+        if (!px) { tex_bind("textures/misc/enchanted_item_glint.png"); return; }
+        for (int i = 0; i < w * h; i++)
+            for (int c = 0; c < 3; c++) px[i * 4 + c] = (uint8_t)((px[i * 4 + c] * px[i * 4 + c] + 127) / 255);
+        t = tex_create(px, w, h, 0, 0);
+        free(px);
+    }
+    glBindTexture(GL_TEXTURE_2D, t.id);
+}
+
+static void glint_pass(const BakedModel *m, double period_ms, float direction, float rotation) {
+    long long now = (long long)(plat_time() * 1000.0);
+    float f = (float)(now % (long long)period_ms) / (float)period_ms / 8.0f;
+    glMatrixMode(GL_TEXTURE);
+    glPushMatrix();
+    glScalef(8.0f, 8.0f, 8.0f);
+    glTranslatef(direction * f, 0.0f, 0.0f);
+    glRotatef(rotation, 0.0f, 0.0f, 1.0f);
+    glMatrixMode(GL_MODELVIEW);
+    /* renderModel(model, -8372020): colour 0x8040CC, squared for the squared texture */
+    glColor4f((128.0f / 255.0f) * (128.0f / 255.0f), (64.0f / 255.0f) * (64.0f / 255.0f), (204.0f / 255.0f) * (204.0f / 255.0f), 1.0f);
+    glBegin(GL_QUADS);
+    for (int i = 0; i < m->quad_count; i++) {
+        const BakedQuad *q = &m->quads[i];
+        for (int v = 0; v < 4; v++) {
+            glTexCoord2f(q->uv[v][0], q->uv[v][1]);
+            glVertex3f(q->pos[v][0], q->pos[v][1], q->pos[v][2]);
+        }
+    }
+    glEnd();
+    glMatrixMode(GL_TEXTURE);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+}
+
+/* RenderItem.renderEffect: call right after drawing the item model with the same modelview */
+void render_item_glint(const BakedModel *m) {
+    if (!m || m->quad_count <= 0) return;
+    GLboolean lighting = glIsEnabled(GL_LIGHTING), blend = glIsEnabled(GL_BLEND);
+    glDepthMask(GL_FALSE);
+    glDepthFunc(GL_EQUAL);
+    glDisable(GL_LIGHTING);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);   /* GL_SRC_COLOR, GL_ONE with the squared texture and colour */
+    render_bind_glint_squared();
+    glint_pass(m, 3000.0, 1.0f, -50.0f);
+    glint_pass(m, 4873.0, -1.0f, 10.0f);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (!blend) glDisable(GL_BLEND);
+    if (lighting) glEnable(GL_LIGHTING);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glColor4f(1, 1, 1, 1);
+}

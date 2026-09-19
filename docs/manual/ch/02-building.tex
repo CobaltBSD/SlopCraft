@@ -1,0 +1,98 @@
+\chapter{Building}
+\label{ch:building}
+
+\section{Requirements}
+
+The build needs a C99 compiler and, on Unix, the X11 and OpenGL development files plus an audio library. There are no
+other dependencies: every format the client reads is decoded by code in \src{src/}.
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Platform} & \textbf{Window / GL} & \textbf{Audio} \\
+\midrule
+\endhead
+OpenBSD (primary)     & Xlib + GLX from Xenocara (base) & sndio (base), \texttt{-lsndio} \\
+NetBSD                & Xlib + GLX                      & sndio \\
+Linux, FreeBSD        & Xlib + GLX                      & ALSA, \texttt{-lasound} \\
+Windows               & WGL                             & \texttt{waveOut}, \texttt{-lwinmm} \\
+\bottomrule
+\end{longtable}
+
+\section{OpenBSD}
+
+\begin{lstlisting}
+./build.sh            # produces build/slopcraft
+\end{lstlisting}
+
+OpenBSD's \texttt{make} is not GNU make, and the \src{Makefile} uses GNU constructs. \src{build.sh} therefore uses
+\texttt{gmake} when it is installed and otherwise compiles the sources directly, in parallel, with no make at all.
+With gmake available, \texttt{gmake} works too, and \texttt{gmake AUDIO=alsa} forces the ALSA backend.
+
+The build picks up OpenBSD specifics automatically:
+
+\begin{itemize}[nosep]
+  \item X11 headers and libraries from \texttt{/usr/X11R6}, ports headers from \texttt{/usr/local}.
+  \item sndio rather than ALSA (\src{src/audio\_sndio.c}).
+  \item \texttt{\_POSIX\_C\_SOURCE} is \emph{not} defined; on OpenBSD it would hide parts of libc the client uses.
+        It is defined on Linux, where the reverse is true.
+  \item \texttt{arc4random\_buf} supplies the random bytes for the multiplayer handshake
+        (\src{src/net\_crypto.c}); elsewhere \texttt{/dev/urandom} is read.
+\end{itemize}
+
+\subsection{pledge}
+
+\src{src/game.c} can call \texttt{pledge(2)} once the window, assets and audio device are open. It is \textbf{off by
+default} and enabled with \texttt{SC\_PLEDGE=1}, because a promise that is too narrow kills the process outright
+rather than failing a call, and the exact set depends on which GL driver is in use. The promise list is:
+
+\begin{lstlisting}
+stdio rpath wpath cpath tmppath flock unix sendfd recvfd inet dns prot_exec drm audio
+\end{lstlisting}
+
+\begin{itemize}[nosep]
+  \item \texttt{prot\_exec} --- Mesa's llvmpipe JIT.
+  \item \texttt{drm} --- direct rendering through \texttt{/dev/dri}.
+  \item \texttt{sendfd}, \texttt{recvfd} --- GLX/DRI3 and Present pass buffer descriptors to the X server, and the
+        server passes descriptors back. Without these a DRI3 client is killed on its first buffer exchange.
+  \item \texttt{unix} --- the X11 and \texttt{sndiod} sockets; \texttt{audio} --- sndio's device path;
+        \texttt{inet}, \texttt{dns} --- multiplayer.
+\end{itemize}
+
+\texttt{unveil(2)} is deliberately not used: Mesa loads drivers, and writes its shader cache, from paths that vary
+between systems and drivers.
+
+\begin{deviation}{sandboxing}
+The Java client does no sandboxing. \texttt{pledge} is an addition here, not a parity feature, and is off unless
+asked for.
+\end{deviation}
+
+\section{Other Unix systems}
+
+The same command builds:
+
+\begin{lstlisting}
+./build.sh            # gmake, GNU make, or a direct compile
+gmake AUDIO=alsa      # explicit backend choice
+\end{lstlisting}
+
+\section{Windows}
+
+From Git Bash, with the bundled llvm-mingw toolchain in \src{tools/}:
+
+\begin{lstlisting}
+./build.sh            # produces build/slopcraft.exe
+\end{lstlisting}
+
+\section{Checking the Unix front end from another OS}
+
+The Xlib and sndio code can be type-checked without X11 or sndio installed. \src{build/unixstubs} contains minimal
+\texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h} and \texttt{alsa/asoundlib.h} headers, and
+\src{build/unixcheck/*.c} are wrappers that include the real system headers first and then compile the guarded
+bodies against the stubs:
+
+\begin{lstlisting}
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Ibuild/unixstubs build/unixcheck/check_x11.c
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Ibuild/unixstubs build/unixcheck/check_sndio.c
+\end{lstlisting}
+
+This is a compile check only. It catches signature and constant mistakes; it says nothing about runtime behaviour.

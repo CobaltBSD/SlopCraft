@@ -1,0 +1,121 @@
+/* util.c - logging, allocation, file IO, buffers, string map. */
+#include "util.h"
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
+static void vlog(const char *prefix, const char *fmt, va_list ap) {
+    fputs(prefix, stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+void log_info(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[INFO] ", fmt, ap); va_end(ap); }
+void log_warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[WARN] ", fmt, ap); va_end(ap); }
+void fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[FATAL] ", fmt, ap); va_end(ap); exit(1); }
+
+void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) fatal("out of memory (%zu)", n); return p; }
+void *xcalloc(size_t n, size_t sz) { void *p = calloc(n ? n : 1, sz ? sz : 1); if (!p) fatal("out of memory"); return p; }
+void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) fatal("out of memory (%zu)", n); return p; }
+char *xstrdup(const char *s) { size_t n = strlen(s) + 1; char *d = xmalloc(n); memcpy(d, s, n); return d; }
+
+uint8_t *file_read(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0) { fclose(f); return NULL; }
+    uint8_t *d = xmalloc((size_t)n + 1);
+    size_t got = fread(d, 1, (size_t)n, f);
+    fclose(f);
+    d[got] = 0;
+    if (len) *len = got;
+    return d;
+}
+
+int file_write(const char *path, const uint8_t *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t w = fwrite(data, 1, len, f);
+    fclose(f);
+    return w == len;
+}
+
+int file_exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
+
+int dir_create(const char *path) {
+#ifdef _WIN32
+    return _mkdir(path) == 0;
+#else
+    return mkdir(path, 0755) == 0;
+#endif
+}
+
+void buf_reserve(Buf *b, size_t extra) {
+    if (b->len + extra <= b->cap) return;
+    size_t nc = b->cap ? b->cap : 256;
+    while (nc < b->len + extra) nc *= 2;
+    b->data = xrealloc(b->data, nc);
+    b->cap = nc;
+}
+
+void buf_push(Buf *b, const void *src, size_t n) {
+    buf_reserve(b, n);
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+void buf_free(Buf *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
+
+uint32_t hash_str(const char *s) {
+    uint32_t h = 2166136261u;
+    while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+    return h;
+}
+
+static void strmap_grow(StrMap *m) {
+    uint32_t oc = m->cap;
+    char **ok = m->keys; void **ov = m->vals;
+    m->cap = oc ? oc * 2 : 64;
+    m->keys = xcalloc(m->cap, sizeof(char *));
+    m->vals = xcalloc(m->cap, sizeof(void *));
+    m->count = 0;
+    for (uint32_t i = 0; i < oc; i++) if (ok[i]) {
+        uint32_t j = hash_str(ok[i]) & (m->cap - 1);
+        while (m->keys[j]) j = (j + 1) & (m->cap - 1);
+        m->keys[j] = ok[i]; m->vals[j] = ov[i]; m->count++;
+    }
+    free(ok); free(ov);
+}
+
+void strmap_put(StrMap *m, const char *key, void *val) {
+    if ((m->count + 1) * 2 >= m->cap) strmap_grow(m);
+    uint32_t j = hash_str(key) & (m->cap - 1);
+    while (m->keys[j]) {
+        if (!strcmp(m->keys[j], key)) { m->vals[j] = val; return; }
+        j = (j + 1) & (m->cap - 1);
+    }
+    m->keys[j] = xstrdup(key); m->vals[j] = val; m->count++;
+}
+
+void *strmap_get(const StrMap *m, const char *key) {
+    if (!m->cap) return NULL;
+    uint32_t j = hash_str(key) & (m->cap - 1);
+    while (m->keys[j]) {
+        if (!strcmp(m->keys[j], key)) return m->vals[j];
+        j = (j + 1) & (m->cap - 1);
+    }
+    return NULL;
+}
+
+void strmap_free(StrMap *m) {
+    for (uint32_t i = 0; i < m->cap; i++) free(m->keys[i]);
+    free(m->keys); free(m->vals);
+    memset(m, 0, sizeof *m);
+}

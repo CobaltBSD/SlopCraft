@@ -1,0 +1,735 @@
+/* entity_net.c - the multiplayer client side of the entity system (WorldClient / NetHandlerPlayClient entity parts):
+ * creating entities from SPacketSpawnMob ids, applying EntityDataManager entries (1.12.2 DataParameter layout per
+ * class), equipment, server positions and Entity.setPositionAndRotationDirect interpolation, and the client-only
+ * entity update for remote worlds (no AI, no server physics). Per-type state is written through the EntityVT
+ * set_int / set_float / set_stack hooks of the mob files (same keys as the renderer accessors in entity.h). */
+#include "entity_internal.h"
+#include "net.h"
+#include <math.h>
+
+/* DataSerializers registration order (1.12.2) */
+enum { SER_BYTE, SER_VARINT, SER_FLOAT, SER_STRING, SER_TEXT, SER_ITEM, SER_BOOL, SER_ROTATIONS, SER_POS, SER_OPT_POS,
+       SER_FACING, SER_OPT_UUID, SER_OPT_BLOCK, SER_NBT };
+
+typedef struct {
+    int type;
+    int i;                  /* byte (signed), varint, boolean, facing, block state id, "present" for optionals */
+    float f, rot[3];
+    char *s;
+    ItemStack stack;        /* owned until a handler takes it (then zeroed) */
+    int x, y, z;
+    int64_t most, least;
+} MetaValue;
+
+static int read_value(MetaValue *v, int type, PRead *r) {
+    memset(v, 0, sizeof *v);
+    v->type = type;
+    switch (type) {
+    case SER_BYTE: v->i = pr_i8(r); break;
+    case SER_VARINT: case SER_FACING: case SER_OPT_BLOCK: v->i = pr_varint(r); break;
+    case SER_FLOAT: v->f = pr_f32(r); break;
+    case SER_STRING: case SER_TEXT: v->s = pr_string_alloc(r, 32767); break;
+    case SER_ITEM: v->stack = pr_slot(r); break;
+    case SER_BOOL: v->i = pr_bool(r); break;
+    case SER_ROTATIONS: v->rot[0] = pr_f32(r); v->rot[1] = pr_f32(r); v->rot[2] = pr_f32(r); break;
+    case SER_POS: pr_position(r, &v->x, &v->y, &v->z); v->i = 1; break;
+    case SER_OPT_POS: v->i = pr_bool(r); if (v->i) pr_position(r, &v->x, &v->y, &v->z); break;
+    case SER_OPT_UUID:
+        v->i = pr_bool(r);
+        if (v->i) {
+            uint8_t u[16];
+            pr_uuid(r, u);
+            for (int k = 0; k < 8; k++) { v->most = (int64_t)(((uint64_t)v->most << 8) | u[k]); v->least = (int64_t)(((uint64_t)v->least << 8) | u[8 + k]); }
+        }
+        break;
+    case SER_NBT: nbt_free(pr_nbt(r)); break;
+    default: return 0;
+    }
+    return !r->err;
+}
+
+static const char *short_name(const Entity *e) {
+    const char *n = entity_type_name(e);
+    return !strncmp(n, "minecraft:", 10) ? n + 10 : n;
+}
+#define IS(n, s) (!strcmp((n), (s)))
+
+/* Block.getStateId (id | meta << 12) -> renderer key encoding (id << 4 | meta), 0 = none */
+static int state_key(int sid) { return sid ? ((sid & 4095) << 4) | ((sid >> 12) & 15) : 0; }
+
+/* ------------------------------------------------------------------ setters */
+int entity_set_int(Entity *e, const char *key, int value) {
+    if (!e || !key || !e->type) return 0;
+    const EntityVT *vt = entity_vt(e);
+    return vt->set_int ? vt->set_int(e, key, value) : 0;
+}
+
+int entity_set_float(Entity *e, const char *key, float value) {
+    if (!e || !key || !e->type) return 0;
+    const EntityVT *vt = entity_vt(e);
+    return vt->set_float ? vt->set_float(e, key, value) : 0;
+}
+
+int entity_set_stack(Entity *e, const char *key, ItemStack stack) {
+    if (!e || !key || !e->type) return 0;
+    const EntityVT *vt = entity_vt(e);
+    return vt->set_stack ? vt->set_stack(e, key, stack) : 0;
+}
+
+/* moves v->stack into a set_stack hook; the stack is freed by the caller when not taken */
+static void give_stack(Entity *e, const char *key, MetaValue *v) {
+    if (v->type != SER_ITEM) return;
+    if (entity_set_stack(e, key, v->stack)) memset(&v->stack, 0, sizeof v->stack);
+}
+
+/* ------------------------------------------------------------------ creation */
+Entity *entity_create_by_legacy_id(World *w, int type_id, int object_data) {
+    (void)object_data;
+    const EntityType *t = entity_type_by_legacy_id(type_id);
+    /* NetHandlerPlayClient.handleSpawnMob casts to EntityLivingBase: only living types */
+    if (!t || !(t->flags & ETF_LIVING) || (t->flags & ETF_UNKNOWN)) return NULL;
+    Entity *e = entity_create(w, t);
+    if (e && e->lv) living_enable_persistence(e);
+    return e;
+}
+
+void entity_set_equipment(Entity *e, int slot, ItemStack stack) {
+    /* the local player's equipment comes from its inventory window */
+    if (!e || slot < EQ_MAINHAND || slot > EQ_HEAD || e->player || !e->lv) { stack_free(&stack); return; }
+    living_set_slot(e, slot, stack);
+}
+
+/* ------------------------------------------------------------------ EntityDataManager entries */
+/* Entity: 0 flags, 1 air, 2 custom name, 3 custom name visible, 4 silent, 5 no gravity */
+static void apply_entity(Entity *e, int index, const MetaValue *v, int local) {
+    switch (index) {
+    case 0: {
+        if (v->type != SER_BYTE) return;
+        int f = v->i & 0xFF;
+        if (!local) {
+            e->sneaking = (f & 0x02) != 0;
+            e->sprinting = (f & 0x08) != 0;
+            /* Entity.isBurning on a remote world: fire > 0 || getFlag(0) */
+            e->fire = (f & 0x01) ? (e->fire > 0 ? e->fire : 1) : 0;
+            if (e->lv) e->lv->fall_flying = (f & 0x80) != 0;
+        }
+        e->invisible = (f & 0x20) != 0;
+        e->glowing = (f & 0x40) != 0;
+        return;
+    }
+    case 1: if (v->type == SER_VARINT && !local) e->air = v->i; return;
+    case 2:
+        if (v->type != SER_STRING) return;
+        free(e->custom_name);
+        e->custom_name = v->s && v->s[0] ? xstrdup(v->s) : NULL;
+        return;
+    case 3: if (v->type == SER_BOOL) e->custom_name_visible = v->i; return;
+    case 4: if (v->type == SER_BOOL) e->silent = v->i; return;
+    case 5: if (v->type == SER_BOOL) e->no_gravity = v->i; return;
+    default: return;
+    }
+}
+
+/* EntityLivingBase: 6 hand states, 7 health, 8 potion color, 9 potion ambient, 10 arrows */
+static void apply_living_base(Entity *e, int index, const MetaValue *v, int local) {
+    Living *lv = e->lv;
+    switch (index) {
+    case 6: {
+        if (v->type != SER_BYTE || local) return;
+        int active = (v->i & 1) != 0, hand = (v->i & 2) ? 1 : 0;
+        if (!active) { lv->active_hand = -1; lv->item_in_use_count = 0; }
+        else if (lv->active_hand != hand) {
+            /* EntityLivingBase.notifyDataManagerChange(HAND_STATES) on the client */
+            lv->active_hand = hand;
+            int d = item_use_duration(entity_equipment(e, hand ? EQ_OFFHAND : EQ_MAINHAND));
+            lv->item_in_use_count = d > 0 ? d : 72000;
+        }
+        return;
+    }
+    case 7: if (v->type == SER_FLOAT && !local) e->health = v->f; return;   /* local: SPacketUpdateHealth */
+    case 8: if (v->type == SER_VARINT) lv->potion_color = v->i; return;
+    case 9: if (v->type == SER_BOOL) lv->potion_ambient = v->i; return;
+    case 10: if (v->type == SER_VARINT) lv->arrow_count = v->i; return;
+    default: return;
+    }
+}
+
+static void set_owner(Entity *e, const MetaValue *v) {
+    if (v->type != SER_OPT_UUID) return;
+    e->lv->has_owner = v->i;
+    e->lv->owner_most = v->i ? v->most : 0;
+    e->lv->owner_least = v->i ? v->least : 0;
+}
+
+/* EntityAgeable (12 baby) and its subclasses */
+static void apply_ageable(Entity *e, const char *n, int index, MetaValue *v) {
+    Living *lv = e->lv;
+    if (index == 12) {
+        if (v->type == SER_BOOL && (lv->growing_age < 0) != (v->i != 0)) ageable_set_growing_age(e, v->i ? -1 : 0);
+        return;
+    }
+    int horse = IS(n, "horse"), chest_horse = IS(n, "donkey") || IS(n, "mule") || IS(n, "llama");
+    if (horse || chest_horse || IS(n, "zombie_horse") || IS(n, "skeleton_horse")) {
+        /* AbstractHorse: 13 status, 14 owner; EntityHorse: 15 variant, 16 armor; AbstractChestHorse: 15 chest;
+         * EntityLlama: 16 strength, 17 carpet color, 18 variant */
+        if (index == 13 && v->type == SER_BYTE) entity_set_int(e, "horse.status", v->i & 0xFF);
+        else if (index == 14) set_owner(e, v);
+        else if (horse && index == 15 && v->type == SER_VARINT) entity_set_int(e, "horse.variant", v->i);
+        else if (horse && index == 16 && v->type == SER_VARINT) entity_set_int(e, "horse.armor", v->i);
+        else if (chest_horse && index == 15 && v->type == SER_BOOL) entity_set_int(e, "horse.chest", v->i);
+        else if (IS(n, "llama") && v->type == SER_VARINT) {
+            if (index == 16) entity_set_int(e, "llama.strength", v->i);
+            else if (index == 17) entity_set_int(e, "llama.carpet", v->i);
+            else if (index == 18) entity_set_int(e, "llama.variant", v->i);
+        }
+        return;
+    }
+    if (IS(n, "pig")) {
+        if (index == 13 && v->type == SER_BOOL) entity_set_int(e, "pig.saddled", v->i);
+        /* EntityPig.notifyDataManagerChange(BOOST_TIME) on the client: boosting, boostTime 0, totalBoostTime */
+        if (index == 14 && v->type == SER_VARINT) entity_set_int(e, "pig.total_boost_time", v->i);
+        return;
+    }
+    if (IS(n, "rabbit")) { if (index == 13 && v->type == SER_VARINT) entity_set_int(e, "rabbit.type", v->i); return; }
+    if (IS(n, "polar_bear")) { if (index == 13 && v->type == SER_BOOL) entity_set_int(e, "polar_bear.standing", v->i); return; }
+    if (IS(n, "sheep")) {
+        if (index == 13 && v->type == SER_BYTE) { entity_set_int(e, "sheep.color", v->i & 15); entity_set_int(e, "sheep.sheared", (v->i & 16) != 0); }
+        return;
+    }
+    if (IS(n, "villager")) { if (index == 13 && v->type == SER_VARINT) entity_set_int(e, "villager.profession", v->i); return; }
+    if (IS(n, "wolf") || IS(n, "ocelot") || IS(n, "parrot")) {
+        /* EntityTameable: 13 flags (1 sitting, 2 wolf angry, 4 tamed), 14 owner */
+        if (index == 13 && v->type == SER_BYTE) {
+            lv->sitting = (v->i & 1) != 0;
+            lv->tamed = (v->i & 4) != 0;
+            if (IS(n, "wolf")) entity_set_int(e, "wolf.angry", (v->i & 2) != 0);
+        } else if (index == 14) {
+            set_owner(e, v);
+        } else if (IS(n, "ocelot")) {
+            if (index == 15 && v->type == SER_VARINT) entity_set_int(e, "cat.type", v->i);
+        } else if (IS(n, "parrot")) {
+            if (index == 15 && v->type == SER_VARINT) entity_set_int(e, "parrot.variant", v->i);
+        } else {
+            if (index == 15 && v->type == SER_FLOAT) entity_set_float(e, "wolf.data_health", v->f);
+            else if (index == 16 && v->type == SER_BOOL) entity_set_int(e, "wolf.begging", v->i);
+            else if (index == 17 && v->type == SER_VARINT) entity_set_int(e, "wolf.collar", 15 - (v->i & 15));   /* dye damage */
+        }
+    }
+}
+
+/* EntityLiving subclasses (index >= 12) */
+static void apply_mob(Entity *e, int index, MetaValue *v) {
+    const char *n = short_name(e);
+    if (e->type && (e->type->flags & ETF_AGEABLE)) { apply_ageable(e, n, index, v); return; }
+    if (IS(n, "bat")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "bat.hanging", v->i & 1); return; }
+    if (IS(n, "villager_golem")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "iron_golem.player_created", v->i & 1); return; }
+    if (IS(n, "snowman")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "snowman.pumpkin", (v->i & 0x10) != 0); return; }
+    if (IS(n, "shulker")) {
+        /* 12 attached face, 13 attached block pos, 14 peek tick, 15 color */
+        if (index == 12 && v->type == SER_FACING) entity_set_int(e, "shulker.attach_face", v->i);
+        else if (index == 14 && v->type == SER_BYTE) entity_set_int(e, "shulker.peek", v->i);
+        else if (index == 15 && v->type == SER_BYTE) entity_set_int(e, "shulker.color", v->i & 0xFF);
+        return;
+    }
+    if (IS(n, "blaze")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "blaze.on_fire", v->i & 1); return; }
+    if (IS(n, "creeper")) {
+        if (index == 12 && v->type == SER_VARINT) entity_set_int(e, "creeper.state", v->i);
+        else if (index == 13 && v->type == SER_BOOL) entity_set_int(e, "creeper.powered", v->i);
+        else if (index == 14 && v->type == SER_BOOL) entity_set_int(e, "creeper.ignited", v->i);
+        return;
+    }
+    if (IS(n, "guardian") || IS(n, "elder_guardian")) {
+        if (index == 12 && v->type == SER_BOOL) entity_set_int(e, "guardian.moving", v->i);
+        else if (index == 13 && v->type == SER_VARINT) entity_set_int(e, "guardian.target_id", v->i);
+        return;
+    }
+    if (IS(n, "evocation_illager") || IS(n, "vindication_illager") || IS(n, "illusion_illager")) {
+        if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "illager.aggressive", v->i & 1);
+        else if (index == 13 && v->type == SER_BYTE && !IS(n, "vindication_illager")) entity_set_int(e, "evoker.spell", v->i);
+        return;
+    }
+    if (IS(n, "skeleton") || IS(n, "stray") || IS(n, "wither_skeleton")) {
+        if (index == 12 && v->type == SER_BOOL) e->lv->swinging_arms = v->i;
+        return;
+    }
+    if (IS(n, "spider") || IS(n, "cave_spider")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "spider.climbing", v->i & 1); return; }
+    if (IS(n, "witch")) { if (index == 12 && v->type == SER_BOOL) entity_set_int(e, "witch.drinking", v->i); return; }
+    if (IS(n, "zombie") || IS(n, "husk") || IS(n, "zombie_villager") || IS(n, "zombie_pigman")) {
+        /* EntityZombie: 12 child, 13 villager type (unused), 14 arms raised; EntityZombieVillager: 15 converting, 16 profession */
+        if (index == 12 && v->type == SER_BOOL) entity_set_int(e, "zombie.child", v->i);
+        else if (index == 14 && v->type == SER_BOOL) entity_set_int(e, "zombie.arms_raised", v->i);
+        else if (IS(n, "zombie_villager") && index == 15 && v->type == SER_BOOL) entity_set_int(e, "zombie.converting", v->i);
+        else if (IS(n, "zombie_villager") && index == 16 && v->type == SER_VARINT) entity_set_int(e, "zombie.villager_profession", v->i);
+        return;
+    }
+    if (IS(n, "enderman")) {
+        if (index == 12 && v->type == SER_OPT_BLOCK) entity_set_int(e, "enderman.carried_state", state_key(v->i));
+        else if (index == 13 && v->type == SER_BOOL) entity_set_int(e, "enderman.screaming", v->i);
+        return;
+    }
+    if (IS(n, "ender_dragon")) { if (index == 12 && v->type == SER_VARINT) entity_set_int(e, "dragon.phase", v->i); return; }
+    if (IS(n, "wither")) {
+        if (index >= 12 && index <= 14 && v->type == SER_VARINT) {
+            char key[20];
+            snprintf(key, sizeof key, "wither.target%d", index - 12);
+            entity_set_int(e, key, v->i);
+        } else if (index == 15 && v->type == SER_VARINT) {
+            entity_set_int(e, "wither.invulnerable", v->i);
+        }
+        return;
+    }
+    if (IS(n, "ghast")) { if (index == 12 && v->type == SER_BOOL) entity_set_int(e, "ghast.attacking", v->i); return; }
+    if (IS(n, "slime") || IS(n, "magma_cube")) { if (index == 12 && v->type == SER_VARINT) entity_set_int(e, "slime.size", v->i); return; }
+    if (IS(n, "vex")) { if (index == 12 && v->type == SER_BYTE) entity_set_int(e, "vex.charging", v->i & 1); return; }
+}
+
+static void apply_living(Entity *e, int index, MetaValue *v, int local) {
+    if (index <= 10) { apply_living_base(e, index, v, local); return; }
+    Living *lv = e->lv;
+    if (e->kind == ENT_PLAYER) {
+        /* EntityPlayer: 11 absorption, 12 score, 13 skin parts, 14 main hand, 15 / 16 shoulder entities */
+        if (local) return;
+        if (index == 11 && v->type == SER_FLOAT) lv->absorption_amount = v->f;
+        else if (index == 14 && v->type == SER_BYTE) lv->left_handed = v->i == 0;
+        return;
+    }
+    const char *n = short_name(e);
+    if (IS(n, "armor_stand")) {
+        /* 11 status (1 small, 4 arms, 8 no base plate, 16 marker), 12..17 head/body/left arm/right arm/left leg/right leg */
+        static const char *const PARTS[6] = {"head", "body", "left_arm", "right_arm", "left_leg", "right_leg"};
+        if (index == 11 && v->type == SER_BYTE) {
+            entity_set_int(e, "armor_stand.small", (v->i & 1) != 0);
+            entity_set_int(e, "armor_stand.show_arms", (v->i & 4) != 0);
+            entity_set_int(e, "armor_stand.no_baseplate", (v->i & 8) != 0);
+            entity_set_int(e, "armor_stand.marker", (v->i & 16) != 0);
+        } else if (index >= 12 && index <= 17 && v->type == SER_ROTATIONS) {
+            char key[48];
+            for (int a = 0; a < 3; a++) {
+                snprintf(key, sizeof key, "armor_stand.%s.%c", PARTS[index - 12], "xyz"[a]);
+                entity_set_float(e, key, v->rot[a]);
+            }
+        }
+        return;
+    }
+    if (!lv->is_mob) return;
+    if (index == 11) {
+        /* EntityLiving AI flags: 1 no AI, 2 left handed */
+        if (v->type == SER_BYTE) { lv->no_ai = (v->i & 1) != 0; lv->left_handed = (v->i & 2) != 0; }
+        return;
+    }
+    apply_mob(e, index, v);
+}
+
+/* non-living entities */
+static void apply_object(Entity *e, int index, MetaValue *v) {
+    const char *n = short_name(e);
+    if (e->kind == ENT_ITEM) {
+        if (index == 6 && v->type == SER_ITEM) { stack_free(&e->item); e->item = v->stack; memset(&v->stack, 0, sizeof v->stack); }
+        return;
+    }
+    if (e->kind == ENT_ARROW) {
+        if (index == 6 && v->type == SER_BYTE) entity_set_int(e, "arrow.critical", v->i & 1);
+        else if (index == 7 && v->type == SER_VARINT && IS(n, "arrow")) entity_set_int(e, "arrow.color", v->i);
+        return;
+    }
+    if (e->kind == ENT_TNT) { if (index == 6 && v->type == SER_VARINT) e->fuse = v->i; return; }
+    if (IS(n, "potion")) { if (index == 6) give_stack(e, "thrown.item", v); return; }
+    if (IS(n, "wither_skull")) { if (index == 6 && v->type == SER_BOOL) entity_set_int(e, "wither_skull.invulnerable", v->i); return; }
+    if (IS(n, "fireworks_rocket")) { if (index == 6) give_stack(e, "firework.item", v); return; }   /* 7 boosted entity */
+    if (IS(n, "item_frame")) {
+        if (index == 6) give_stack(e, "item_frame.item", v);
+        else if (index == 7 && v->type == SER_VARINT) entity_set_int(e, "item_frame.rotation", v->i);
+        return;
+    }
+    if (IS(n, "ender_crystal")) { if (index == 7 && v->type == SER_BOOL) entity_set_int(e, "end_crystal.show_bottom", v->i); return; }
+    if (IS(n, "boat")) {
+        /* 6 time since hit, 7 forward direction, 8 damage, 9 type, 10 / 11 paddles */
+        switch (index) {
+        case 6: if (v->type == SER_VARINT) entity_set_int(e, "boat.time_since_hit", v->i); break;
+        case 7: if (v->type == SER_VARINT) entity_set_int(e, "boat.forward_direction", v->i); break;
+        case 8: if (v->type == SER_FLOAT) entity_set_float(e, "boat.damage", v->f); break;
+        case 9: if (v->type == SER_VARINT) entity_set_int(e, "boat.type", v->i); break;
+        case 10: if (v->type == SER_BOOL) entity_set_int(e, "boat.paddle_left_moving", v->i); break;
+        case 11: if (v->type == SER_BOOL) entity_set_int(e, "boat.paddle_right_moving", v->i); break;
+        default: break;
+        }
+        return;
+    }
+    if (e->kind == ENT_VEHICLE) {
+        /* EntityMinecart: 6 rolling amplitude, 7 rolling direction, 8 damage, 9 display tile, 10 offset, 11 show block;
+         * furnace 12 powered; command block 12 command, 13 last output */
+        switch (index) {
+        case 6: if (v->type == SER_VARINT) entity_set_int(e, "minecart.rolling_amplitude", v->i); break;
+        case 7: if (v->type == SER_VARINT) entity_set_int(e, "minecart.rolling_direction", v->i); break;
+        case 8: if (v->type == SER_FLOAT) entity_set_float(e, "minecart.damage", v->f); break;
+        case 9: if (v->type == SER_VARINT) entity_set_int(e, "minecart.display_state", state_key(v->i)); break;
+        case 10: if (v->type == SER_VARINT) entity_set_int(e, "minecart.display_offset", v->i); break;
+        case 11: if (v->type == SER_BOOL) entity_set_int(e, "minecart.custom_display", v->i); break;
+        case 12: if (v->type == SER_BOOL && IS(n, "furnace_minecart")) entity_set_int(e, "minecart.powered", v->i); break;
+        default: break;
+        }
+        return;
+    }
+}
+
+void entity_apply_metadata(Entity *e, int index, int type, const uint8_t *data, size_t len) {
+    if (!e || !data || index < 0) return;
+    PRead r;
+    pr_init(&r, data, len);
+    MetaValue v;
+    if (read_value(&v, type, &r)) {
+        int local = e->player != NULL;   /* the local EntityPlayerSP: client-predicted state is not overwritten */
+        if (index <= 5) apply_entity(e, index, &v, local);
+        else if (e->lv) apply_living(e, index, &v, local);
+        else if (e->type && !(e->type->flags & ETF_UNKNOWN)) apply_object(e, index, &v);
+    }
+    free(v.s);
+    stack_free(&v.stack);
+}
+
+/* ------------------------------------------------------------------ positions */
+static int64_t fixed_pos(double v) { return (int64_t)floor(v * 4096.0); }   /* EntityTracker.getPositionLong */
+
+void entity_net_set_server_pos(Entity *e, double x, double y, double z) {
+    if (!e) return;
+    e->server_pos_x = fixed_pos(x);
+    e->server_pos_y = fixed_pos(y);
+    e->server_pos_z = fixed_pos(z);
+}
+
+void entity_net_set_position_direct(Entity *e, double x, double y, double z, float yaw, float pitch, int increments) {
+    if (!e) return;
+    int steps;
+    if (e->kind == ENT_HANGING) return;                            /* EntityPainting / item frames stay on their block */
+    if (e->lv || e->kind == ENT_PLAYER) {
+        if (entity_is_type(e, "shulker")) { e->interp_steps = 0; return; }   /* EntityShulker ignores moves */
+        steps = increments;                                        /* EntityLivingBase / EntityOtherPlayerMP */
+    } else if (e->kind == ENT_VEHICLE) {
+        steps = entity_is_type(e, "boat") ? 10 : increments + 2;   /* EntityBoat.lerpSteps / EntityMinecart.turnProgress */
+    } else {
+        entity_set_position(e, x, y, z);                           /* Entity.setPositionAndRotationDirect */
+        e->rotationYaw = fmodf(yaw, 360.0f);
+        e->rotationPitch = fmodf(pitch, 360.0f);
+        return;
+    }
+    e->interp_x = x; e->interp_y = y; e->interp_z = z;
+    e->interp_yaw = yaw; e->interp_pitch = pitch;
+    e->interp_steps = steps;
+}
+
+void entity_net_move_relative(Entity *e, int dx, int dy, int dz, int rotating, float yaw, float pitch, int on_ground) {
+    if (!e) return;
+    e->server_pos_x += dx;
+    e->server_pos_y += dy;
+    e->server_pos_z += dz;
+    double x = (double)e->server_pos_x / 4096.0, y = (double)e->server_pos_y / 4096.0, z = (double)e->server_pos_z / 4096.0;
+    entity_net_set_position_direct(e, x, y, z, rotating ? yaw : e->rotationYaw, rotating ? pitch : e->rotationPitch, 3);
+    e->onGround = on_ground;
+}
+
+void entity_net_teleport(Entity *e, double x, double y, double z, float yaw, float pitch, int on_ground) {
+    if (!e) return;
+    entity_net_set_server_pos(e, x, y, z);
+    if (fabs(e->posX - x) >= 0.03125 || fabs(e->posY - y) >= 0.015625 || fabs(e->posZ - z) >= 0.03125)
+        entity_net_set_position_direct(e, x, y, z, yaw, pitch, 3);
+    else
+        entity_net_set_position_direct(e, e->posX, e->posY, e->posZ, yaw, pitch, 0);
+    e->onGround = on_ground;
+}
+
+void entity_net_init_hanging(Entity *e, int x, int y, int z, int facing, const char *motive) {
+    if (!e || !e->type || e->kind != ENT_HANGING) return;
+    const EntityVT *vt = entity_vt(e);
+    if (!vt->read_nbt) return;
+    /* same fields as EntityHanging.readEntityFromNBT: sets the hanging position, facing and bounding box */
+    entity_set_position(e, x + 0.5, y + 0.5, z + 0.5);
+    Nbt *t = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_int(t, TAG_INT, "TileX", x);
+    nbt_set_int(t, TAG_INT, "TileY", y);
+    nbt_set_int(t, TAG_INT, "TileZ", z);
+    nbt_set_int(t, TAG_BYTE, "Facing", facing & 3);
+    if (motive) nbt_set_string(t, "Motive", motive);
+    vt->read_nbt(e, t);
+    nbt_free(t);
+    e->prevPosX = e->lastTickPosX = e->posX;
+    e->prevPosY = e->lastTickPosY = e->posY;
+    e->prevPosZ = e->lastTickPosZ = e->posZ;
+    e->prevRotationYaw = e->rotationYaw;
+    entity_net_set_server_pos(e, e->posX, e->posY, e->posZ);
+}
+
+/* ------------------------------------------------------------------ client-side update */
+static void set_rotation(Entity *e, float yaw, float pitch) {
+    e->rotationYaw = fmodf(yaw, 360.0f);
+    e->rotationPitch = fmodf(pitch, 360.0f);
+}
+
+/* one interpolation step toward the packet position (EntityLivingBase.onLivingUpdate, EntityBoat.tickLerp,
+ * EntityMinecart.onUpdate client branch); returns 0 when there is nothing to interpolate */
+static int interpolate(Entity *e) {
+    if (e->interp_steps <= 0) return 0;
+    double n = (double)e->interp_steps;
+    double x = e->posX + (e->interp_x - e->posX) / n;
+    double y = e->posY + (e->interp_y - e->posY) / n;
+    double z = e->posZ + (e->interp_z - e->posZ) / n;
+    double dyaw = wrapd((double)e->interp_yaw - (double)e->rotationYaw);
+    float yaw = (float)((double)e->rotationYaw + dyaw / n);
+    float pitch = (float)((double)e->rotationPitch + ((double)e->interp_pitch - (double)e->rotationPitch) / n);
+    e->interp_steps--;
+    entity_set_position(e, x, y, z);
+    set_rotation(e, yaw, pitch);
+    return 1;
+}
+
+/* EntityLivingBase.updateDistance (non-EntityLiving: players, armor stands) */
+static float update_distance(Entity *e, float f, float f2) {
+    float f3 = wrapf(f - e->renderYawOffset);
+    e->renderYawOffset += f3 * 0.3f;
+    float f4 = wrapf(e->rotationYaw - e->renderYawOffset);
+    int back = f4 < -90.0f || f4 >= 90.0f;
+    if (f4 < -75.0f) f4 = -75.0f;
+    if (f4 >= 75.0f) f4 = 75.0f;
+    e->renderYawOffset = e->rotationYaw - f4;
+    if (f4 * f4 > 2500.0f) e->renderYawOffset += f4 * 0.2f;
+    if (back) f2 *= -1.0f;
+    return f2;
+}
+
+static void wrap_prev(float cur, float *prev) {
+    while (cur - *prev < -180.0f) *prev -= 360.0f;
+    while (cur - *prev >= 180.0f) *prev += 360.0f;
+}
+
+/* EntityLivingBase.onUpdate / EntityOtherPlayerMP.onUpdate with isServerWorld() == false */
+static void tick_living(Entity *e) {
+    Living *lv = e->lv;
+    const EntityVT *vt = entity_vt(e);
+    /* Entity.onEntityUpdate */
+    e->prevDistanceWalkedModified = e->distanceWalkedModified;
+    e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
+    e->prevRotationPitch = e->rotationPitch;
+    e->prevRotationYaw = e->rotationYaw;
+    /* EntityLivingBase.onEntityUpdate, client parts */
+    e->prevSwingProgress = e->swingProgress;
+    e->prevCameraPitch = e->cameraPitch;
+    if (e->hurtTime > 0) e->hurtTime--;
+    if (e->hurtResistantTime > 0) e->hurtResistantTime--;
+    if (e->health <= 0.0f) {
+        /* onDeathUpdate: the client removes the corpse after 20 ticks too (the dragon waits for the server) */
+        if (++e->deathTime >= 20 && !entity_is_type(e, "ender_dragon")) e->isDead = 1;
+    }
+    lv->prev_moved_distance = lv->moved_distance;
+    e->prevRenderYawOffset = e->renderYawOffset;
+    e->prevRotationYawHead = e->rotationYawHead;
+    /* EntityLivingBase.onUpdate: active item countdown, stuck arrows */
+    if (lv->active_hand >= 0 && lv->item_in_use_count > 0) lv->item_in_use_count--;
+    if (lv->arrow_count > 0) {
+        if (lv->arrow_hit_timer <= 0) lv->arrow_hit_timer = 20 * (30 - lv->arrow_count);
+        if (--lv->arrow_hit_timer <= 0) lv->arrow_count--;
+    }
+    /* onLivingUpdate: interpolation instead of AI + travel */
+    if (e->jumpTicks > 0) e->jumpTicks--;
+    if (!interpolate(e)) { e->motionX *= 0.98; e->motionY *= 0.98; e->motionZ *= 0.98; }
+    if (fabs(e->motionX) < 0.003) e->motionX = 0.0;
+    if (fabs(e->motionY) < 0.003) e->motionY = 0.0;
+    if (fabs(e->motionZ) < 0.003) e->motionZ = 0.0;
+    if (vt->swing_progress) vt->swing_progress(e);
+    /* travel(): limb swing is updated on both sides */
+    e->prevLimbSwingAmount = e->limbSwingAmount;
+    {
+        double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
+        double dy = e->type && (e->type->flags & ETF_FLYING) ? e->posY - e->prevPosY : 0.0;
+        float f = (float)sqrt(dx * dx + dy * dy + dz * dz) * 4.0f;
+        if (f > 1.0f) f = 1.0f;
+        e->limbSwingAmount += (f - e->limbSwingAmount) * 0.4f;
+        e->limbSwing += e->limbSwingAmount;
+    }
+    /* body yaw (EntityLivingBase.onUpdate) */
+    double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
+    float f = (float)(dx * dx + dz * dz);
+    float f2 = e->renderYawOffset, f3 = 0.0f, f4 = 0.0f;
+    lv->prev_on_ground_speed_factor = lv->on_ground_speed_factor;
+    if (f > 0.0025000002f) {
+        f4 = 1.0f;
+        f3 = (float)sqrt(f) * 3.0f;
+        float f5 = (float)atan2(dz, dx) * 57.295776f - 90.0f;
+        float f6 = absf(wrapf(e->rotationYaw) - f5);
+        f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
+    }
+    if (e->swingProgress > 0.0f) f2 = e->rotationYaw;
+    if (!e->onGround) f4 = 0.0f;
+    lv->on_ground_speed_factor += (f4 - lv->on_ground_speed_factor) * 0.3f;
+    if (lv->is_mob && vt->body_helper) vt->body_helper(e);   /* EntityLiving.updateDistance -> EntityBodyHelper */
+    else f3 = update_distance(e, f2, f3);
+    wrap_prev(e->rotationYaw, &e->prevRotationYaw);
+    wrap_prev(e->renderYawOffset, &e->prevRenderYawOffset);
+    wrap_prev(e->rotationPitch, &e->prevRotationPitch);
+    wrap_prev(e->rotationYawHead, &e->prevRotationYawHead);
+    lv->moved_distance += f3;
+}
+
+/* EntityItem / EntityXPOrb / EntityTNTPrimed / EntityFallingBlock client motion (gravity, collisions, friction) */
+static void tick_physics(Entity *e, double gravity, double ground_friction) {
+    if (!e->no_gravity) e->motionY -= gravity;
+    entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
+    double f = 0.98;
+    if (e->onGround) f = ground_friction;
+    e->motionX *= f;
+    e->motionY *= 0.98;
+    e->motionZ *= f;
+    if (e->onGround) e->motionY *= -0.5;
+}
+
+/* EntityArrow / EntityThrowable / fireballs: straight-line flight until a block is hit (the server corrects the rest) */
+static void tick_projectile(Entity *e, double gravity, double drag, int face_motion) {
+    if (e->motionX == 0.0 && e->motionY == 0.0 && e->motionZ == 0.0) return;
+    double nx = e->posX + e->motionX, ny = e->posY + e->motionY, nz = e->posZ + e->motionZ;
+    World *w = e->world;
+    if (w) {
+        const Material *m = blk_material(world_get_state(w, floor_i(nx), floor_i(ny), floor_i(nz)));
+        if (m->blocks_movement && !m->liquid) { e->motionX = e->motionY = e->motionZ = 0.0; return; }
+    }
+    entity_set_position(e, nx, ny, nz);
+    if (face_motion) {
+        double h = sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
+        e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.2957763671875);
+        e->rotationPitch = (float)(atan2(e->motionY, h) * 57.2957763671875);
+        wrap_prev(e->rotationYaw, &e->prevRotationYaw);
+        wrap_prev(e->rotationPitch, &e->prevRotationPitch);
+    }
+    e->motionX *= drag; e->motionY *= drag; e->motionZ *= drag;
+    if (!e->no_gravity) e->motionY -= gravity;
+}
+
+static void tick_vehicle(Entity *e, const char *n) {
+    const EntityVT *vt = entity_vt(e);
+    int iv;
+    float fv;
+    if (IS(n, "boat")) {
+        /* EntityBoat.onUpdate client parts: hit wobble decay, paddle animation, lerp */
+        if (vt->get_int && vt->get_int(e, "boat.time_since_hit", &iv) && iv > 0) entity_set_int(e, "boat.time_since_hit", iv - 1);
+        if (vt->get_float && vt->get_float(e, "boat.damage", &fv) && fv > 0.0f) entity_set_float(e, "boat.damage", fv - 1.0f);
+        static const char *const MOVING[2] = {"boat.paddle_left_moving", "boat.paddle_right_moving"};
+        static const char *const PADDLE[2] = {"boat.paddle_left", "boat.paddle_right"};
+        for (int i = 0; i < 2; i++) {
+            int moving = vt->get_int && vt->get_int(e, MOVING[i], &iv) && iv;
+            float p = 0.0f;
+            if (vt->get_float) vt->get_float(e, PADDLE[i], &p);
+            entity_set_float(e, PADDLE[i], moving ? (float)((double)p + 0.39269908169872414) : 0.0f);
+        }
+        interpolate(e);
+        return;
+    }
+    /* EntityMinecart.onUpdate client branch */
+    if (vt->get_int && vt->get_int(e, "minecart.rolling_amplitude", &iv) && iv > 0) entity_set_int(e, "minecart.rolling_amplitude", iv - 1);
+    if (vt->get_float && vt->get_float(e, "minecart.damage", &fv) && fv > 0.0f) entity_set_float(e, "minecart.damage", fv - 1.0f);
+    if (!interpolate(e)) {
+        entity_set_position(e, e->posX, e->posY, e->posZ);
+        set_rotation(e, e->rotationYaw, e->rotationPitch);
+    }
+}
+
+static void tick_object(Entity *e) {
+    const char *n = short_name(e);
+    e->prevDistanceWalkedModified = e->distanceWalkedModified;
+    e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
+    e->prevRotationPitch = e->rotationPitch;
+    e->prevRotationYaw = e->rotationYaw;
+    switch (e->kind) {
+    case ENT_VEHICLE: tick_vehicle(e, n); break;
+    case ENT_ITEM:
+        if (e->age != -32768) e->age++;
+        tick_physics(e, 0.04, 0.6 * 0.98);
+        break;
+    case ENT_XP_ORB: tick_physics(e, 0.03, 0.6 * 0.98); break;
+    case ENT_FALLING_BLOCK: e->fuse++; tick_physics(e, 0.04, 0.98); break;
+    case ENT_TNT: tick_physics(e, 0.04, 0.7); if (e->fuse > 0) e->fuse--; break;
+    case ENT_ARROW: tick_projectile(e, 0.05, 0.99, 1); break;
+    case ENT_PROJECTILE:
+        if (IS(n, "fireball") || IS(n, "small_fireball") || IS(n, "dragon_fireball") || IS(n, "wither_skull") ||
+            IS(n, "shulker_bullet") || IS(n, "fireworks_rocket"))
+            tick_projectile(e, 0.0, 1.0, 0);
+        else if (!IS(n, "fishing_bobber"))
+            tick_projectile(e, IS(n, "potion") ? 0.05 : IS(n, "xp_bottle") ? 0.07 : IS(n, "llama_spit") ? 0.06 : 0.03, 0.99, 1);
+        break;
+    case ENT_MISC:
+        if (IS(n, "lightning_bolt")) entity_vt(e)->tick(e);   /* effect-only bolt: state countdown + thunder sounds */
+        else if (IS(n, "eye_of_ender_signal")) tick_projectile(e, 0.0, 1.0, 0);
+        else if (IS(n, "evocation_fangs")) entity_set_int(e, "fangs.client_tick", 1);   /* client lifeTicks + crit burst */
+        break;
+    default: break;
+    }
+}
+
+void entity_net_tick_remote(World *w) {
+    if (!w) return;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->player || e->isDead) continue;   /* the local player is ticked by player.c */
+        e->lastTickPosX = e->posX; e->lastTickPosY = e->posY; e->lastTickPosZ = e->posZ;
+        e->ticksExisted++;
+        if (e->lv) tick_living(e);
+        else if (e->type && !(e->type->flags & ETF_UNKNOWN)) tick_object(e);
+        if (e->posY < -64.0 && !e->lv) e->isDead = 1;
+    }
+    world_remove_dead_entities(w);
+}
+
+/* ------------------------------------------------------------------ potion effects / attributes / vehicles */
+/* NetHandlerPlayClient.handleEntityEffect: only living entities; Potion.getPotionById(signed byte) */
+int entity_net_add_effect(Entity *e, int potion, int amplifier, int duration, int flags) {
+    if (!e || (!e->lv && e->kind != ENT_PLAYER) || potion <= 0) return 0;
+    entity_add_potion(e, potion, duration, amplifier, (flags & 1) != 0, (flags & 2) != 0);
+    return 1;
+}
+
+/* handleRemoveEntityEffect: EntityLivingBase.removeActivePotionEffect */
+int entity_net_remove_effect(Entity *e, int potion) {
+    if (!e || (!e->lv && e->kind != ENT_PLAYER)) return 0;
+    entity_remove_potion(e, potion);
+    return 1;
+}
+
+/* handleEntityProperties, one snapshot: setBaseValue + removeAllModifiers. Returns the attribute index for the
+ * modifiers that follow, -1 when the entity is not living or the attribute is unknown to this client (vanilla
+ * registers an ad-hoc RangedAttribute for those; nothing here would read it). */
+int entity_net_attribute_begin(Entity *e, const char *name, double base) {
+    if (!e || (!e->lv && e->kind != ENT_PLAYER)) return -1;
+    int a = attribute_by_name(name);
+    if (a < 0) return -1;
+    living_set_base(e, a, base);
+    e->lv->attr[a].mod_count = 0;
+    return a;
+}
+
+void entity_net_attribute_modifier(Entity *e, int attr, int64_t most, int64_t least, double amount, int op) {
+    if (!e || !e->lv || attr < 0 || attr >= ATTR_COUNT) return;
+    living_add_modifier(e, attr, most, least, "Unknown synced attribute modifier", amount, op, 0);
+}
+
+/* handleMoveVehicle: Entity.getLowestRidingEntity, and canPassengerSteer (the controlling passenger is the first
+ * one, and only boats and rideable animals have one: minecarts return null from getControllingPassenger). */
+Entity *entity_net_steered_vehicle(Entity *player) {
+    if (!player) return NULL;
+    Entity *v = player;
+    while (v->riding) v = v->riding;
+    if (v == player || v->passenger_count <= 0 || v->passengers[0] != player) return NULL;
+    if (v->kind == ENT_VEHICLE && !IS(short_name(v), "boat")) return NULL;   /* minecarts */
+    if (v->kind != ENT_VEHICLE && !v->lv) return NULL;
+    return v;
+}
+
+/* Entity.setPositionAndRotation */
+void entity_net_set_position_and_rotation(Entity *e, double x, double y, double z, float yaw, float pitch) {
+    if (!e) return;
+    if (x < -3.0E7) x = -3.0E7; else if (x > 3.0E7) x = 3.0E7;
+    if (z < -3.0E7) z = -3.0E7; else if (z > 3.0E7) z = 3.0E7;
+    if (pitch < -90.0f) pitch = -90.0f; else if (pitch > 90.0f) pitch = 90.0f;
+    e->prevPosX = x; e->prevPosY = y; e->prevPosZ = z;
+    e->prevRotationYaw = yaw;
+    e->prevRotationPitch = pitch;
+    e->interp_steps = 0;
+    entity_set_position(e, x, y, z);
+    e->rotationYaw = fmodf(yaw, 360.0f);       /* setRotation */
+    e->rotationPitch = fmodf(pitch, 360.0f);
+}

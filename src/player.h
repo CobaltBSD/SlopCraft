@@ -1,0 +1,117 @@
+/* player.h - the local player (EntityPlayer / EntityPlayerSP / PlayerCapabilities / FoodStats /
+ * InventoryPlayer / PlayerControllerMP block digging). */
+#ifndef SC_PLAYER_H
+#define SC_PLAYER_H
+
+#include "entity.h"
+
+#define INV_MAIN 36
+#define INV_ARMOR 4
+
+typedef struct {
+    float move_strafe, move_forward;
+    int jump, sneak;
+    int forward_down, back_down, left_down, right_down;
+} MovementInput;
+
+typedef struct {
+    int food_level;
+    float saturation, exhaustion;
+    int food_timer;
+    int prev_food_level;
+} FoodStats;
+
+typedef struct Player {
+    Entity e;
+    /* PlayerCapabilities */
+    int disable_damage, is_flying, allow_flying, is_creative, allow_edit;
+    float fly_speed, walk_speed;
+    int game_type;
+    /* inventory */
+    ItemStack main[INV_MAIN];
+    ItemStack armor[INV_ARMOR];
+    ItemStack offhand;
+    ItemStack cursor;            /* item held by the mouse in container screens */
+    int current_item;
+    FoodStats food;
+    int xp_level, xp_total; float xp;
+    int score;
+    /* EntityPlayerSP */
+    MovementInput input;
+    int sprint_toggle_timer, fly_toggle_timer, sprinting_ticks_left;
+    float camera_yaw, prev_camera_yaw;
+    float render_arm_yaw, render_arm_pitch, prev_render_arm_yaw, prev_render_arm_pitch;
+    float time_in_portal, prev_time_in_portal;
+    int auto_jump_time, auto_jump_enabled;
+    int sprint_key_down;
+    int prev_jump_input;
+    /* sleeping */
+    int sleeping, sleep_timer, bed_x, bed_y, bed_z;
+    int spawn_x, spawn_y, spawn_z, spawn_forced, has_spawn;
+    /* PlayerControllerMP digging */
+    int dig_x, dig_y, dig_z, is_hitting;
+    float cur_block_damage, prev_block_damage, step_sound_counter;
+    int block_hit_delay;
+    int dig_face;
+    /* interaction */
+    int right_click_delay;
+    float equipped_progress, prev_equipped_progress;
+    int item_in_use_count;
+    int dead, respawn_ticks;
+    int death_handled;          /* EntityPlayer.onDeath has run for the current death */
+    int seen_credits;           /* EntityPlayerMP.seenCredits ("seenCredits"): the end poem was shown once */
+    int horse_jump_counter;     /* EntityPlayerSP.horseJumpPowerCounter */
+    float horse_jump_power;     /* EntityPlayerSP.horseJumpPower: the HUD jump bar, 0..1 */
+    int last_damage_ticks;
+    float last_damage;
+    /* entity system (combat.c): attack cooldown, XP sounds, fishing */
+    int ticks_since_last_swing;
+    int last_held_id, last_held_damage;
+    int last_xp_sound;
+    int xp_orb_cooldown;
+    struct Entity *fishing_hook;
+} Player;
+
+Player *player_create(World *w);
+void    player_free(Player *p);
+void    player_load(Player *p, const Nbt *tag);     /* EntityPlayer.readEntityFromNBT */
+Nbt    *player_save(const Player *p, const char *name);
+void    player_load_recipe_book(Player *p, const Nbt *tag); /* "recipeBook", after advancements_load */
+void    player_load_vehicle(Player *p, const Nbt *tag);     /* "RootVehicle": re-spawns the vehicle and remounts it */
+void    player_remove_vehicle_on_logout(Player *p);         /* PlayerList.playerLoggedOut: vehicle leaves the world */
+void    player_spawn_at_world_spawn(Player *p);
+void    player_set_game_type(Player *p, int type);
+
+/* per-tick (20 Hz) update of the local player: input must be filled before calling */
+void    player_tick(Player *p);
+ItemStack *player_held(Player *p);
+float   player_dig_speed(Player *p, BState s);                  /* EntityPlayer.getDigSpeed */
+int     player_can_harvest(Player *p, BState s);
+float   player_relative_hardness(Player *p, BState s, int x, int y, int z); /* Block.getPlayerRelativeBlockHardness */
+
+/* PlayerControllerMP */
+void    player_click_block(Player *p, int x, int y, int z, Facing face);
+int     player_damage_block(Player *p, int x, int y, int z, Facing face);   /* continue digging, returns 1 while digging */
+void    player_reset_digging(Player *p);
+int     player_destroy_block(Player *p, int x, int y, int z);
+int     player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand);
+int     player_use_item(Player *p, int hand);
+void    player_pick_block(Player *p, int x, int y, int z);
+int     player_add_item(Player *p, ItemStack *stack);   /* InventoryPlayer.addItemStackToInventory, returns 1 if fully added */
+void    player_drop_item(Player *p, int full_stack);
+float   player_horse_jump_power(const Player *p);       /* 0..1 while charging a horse jump */
+void    player_swing_arm(Player *p);
+void    player_respawn(Player *p);
+float   player_get_eye_height(const Player *p);
+
+/* Client-side reactions to game logic (GUIs, chat); set by the game. */
+typedef struct ClientHooks {
+    void *ctx;
+    void (*open_container)(void *ctx, Player *p, int x, int y, int z, int gui_kind);
+    void (*open_sign_editor)(void *ctx, Player *p, int x, int y, int z);
+    void (*status_message)(void *ctx, Player *p, const char *translation_key, int action_bar);
+    void (*change_dimension)(void *ctx, Entity *e, int dimension);
+} ClientHooks;
+extern ClientHooks g_client_hooks;
+
+#endif
