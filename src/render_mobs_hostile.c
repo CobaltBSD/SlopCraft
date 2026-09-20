@@ -658,8 +658,10 @@ static const char *const SHULKER_TEX[16] = {
 
 static const char *shulker_texture(LivingRenderer *r, Entity *e) {
     (void)r;
-    int c = ent_int(e, "shulker.color", 16);
-    if (c == 16) c = 10;   /* EntityShulker.DEFAULT_COLOR = PURPLE */
+    /* getColor() is EnumDyeColor.byMetadata(COLOR), and byMetadata maps everything outside 0..15 to index 0, white.
+     * The purple default belongs to entityInit (shulker_construct sets it), not here: a shulker whose Color really
+     * is out of range is white in vanilla. */
+    int c = ent_int(e, "shulker.color", 0);
     if (c < 0 || c > 15) c = 0;
     return SHULKER_TEX[c];
 }

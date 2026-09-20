@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 Options g_options;
 
@@ -73,6 +74,9 @@ void options_defaults(Options *o) {
     o->attack_indicator = 1;
     o->auto_jump = 1;
     for (int i = 0; i < 10; i++) o->sound_volume[i] = 1.0f;
+    o->fbo_enable = o->snooper_enabled = o->use_vbo = o->use_native_transport = o->realms_notifications = 1;
+    for (int i = 0; i < 7; i++) o->model_parts[i] = 1;   /* setModelParts starts with every part */
+    o->tutorial_step = TUTORIAL_MOVEMENT;
     for (int i = 0; i < KB_COUNT; i++) {
         o->keys[i].name = KEY_DEFAULTS[i].name;
         o->keys[i].category = KEY_DEFAULTS[i].category;
@@ -80,15 +84,32 @@ void options_defaults(Options *o) {
     }
 }
 
+const char *const TUTORIAL_STEP_NAMES[6] = {"movement", "find_tree", "punch_tree", "open_inventory", "craft_planks", "none"};
+const char *const MODEL_PART_NAMES[7] = {"cape", "jacket", "left_sleeve", "right_sleeve", "left_pants_leg", "right_pants_leg", "hat"};
+
 static int parse_bool(const char *v) { return !strcmp(v, "true"); }
+
+/* GameSettings.parseFloat: "true" / "false" count as 1 / 0 */
+static float parse_float(const char *v) { return !strcmp(v, "true") ? 1.0f : !strcmp(v, "false") ? 0.0f : (float)atof(v); }
+
+/* JsonUtils.gsonDeserialize(GSON, value, List<String>): a JSON array of strings; anything else leaves the list empty */
+static void parse_pack_list(const char *v, char (*items)[256], int *count) {
+    *count = 0;
+    JVal *j = json_parse(v);
+    if (j && j->type == J_ARR)
+        for (int i = 0; i < j->count && *count < OPT_MAX_PACKS; i++)
+            if (j->items[i] && j->items[i]->type == J_STR) snprintf(items[(*count)++], 256, "%s", j->items[i]->str);
+    json_free(j);
+}
 
 void options_load(Options *o, const char *path) {
     options_defaults(o);
     size_t len;
     char *text = (char *)file_read(path, &len);
     if (!text) return;
-    size_t extra_len = 0;
     char *line = text;
+    /* GameSettings.loadOptions: every "key:value" line (split at the first colon) is applied; unknown keys are dropped
+     * and not written back by saveOptions */
     while (line && *line) {
         char *nl = strpbrk(line, "\r\n");
         if (nl) *nl = 0;
@@ -96,60 +117,79 @@ void options_load(Options *o, const char *path) {
         if (colon) {
             *colon = 0;
             const char *k = line, *v = colon + 1;
-            int known = 1;
-            /* written verbatim by options_save; without this they would pile up in "extra" on every round trip */
-            if (!strcmp(k, "saturation") || !strcmp(k, "anaglyph3d") || !strcmp(k, "fboEnable")) { /* ignored */ }
+            if (!strcmp(k, "mouseSensitivity")) o->mouse_sensitivity = parse_float(v);
+            else if (!strcmp(k, "fov")) o->fov = parse_float(v);
+            else if (!strcmp(k, "gamma")) o->gamma = parse_float(v);
+            else if (!strcmp(k, "saturation")) o->saturation = parse_float(v);
             else if (!strcmp(k, "invertYMouse")) o->invert_mouse = parse_bool(v);
-            else if (!strcmp(k, "mouseSensitivity")) o->mouse_sensitivity = (float)atof(v);
-            else if (!strcmp(k, "fov")) o->fov = (float)atof(v);
-            else if (!strcmp(k, "gamma")) o->gamma = (float)atof(v);
-            else if (!strcmp(k, "renderDistance")) o->render_distance = atoi(v);
-            else if (!strcmp(k, "guiScale")) o->gui_scale = atoi(v);
-            else if (!strcmp(k, "particles")) o->particles = atoi(v);
+            else if (!strcmp(k, "renderDistance")) o->render_distance = (int)parse_float(v);
+            else if (!strcmp(k, "guiScale")) o->gui_scale = (int)parse_float(v);
+            else if (!strcmp(k, "particles")) o->particles = (int)parse_float(v);
             else if (!strcmp(k, "bobView")) o->bob_view = parse_bool(v);
-            else if (!strcmp(k, "maxFps")) o->max_fps = atoi(v);
-            else if (!strcmp(k, "difficulty")) o->difficulty = atoi(v);
+            else if (!strcmp(k, "anaglyph3d")) o->anaglyph = parse_bool(v);
+            else if (!strcmp(k, "maxFps")) o->max_fps = (int)parse_float(v);
+            else if (!strcmp(k, "fboEnable")) o->fbo_enable = parse_bool(v);
+            else if (!strcmp(k, "difficulty")) o->difficulty = (int)parse_float(v) & 3;
             else if (!strcmp(k, "fancyGraphics")) o->fancy_graphics = parse_bool(v);
+            else if (!strcmp(k, "tutorialStep")) {
+                o->tutorial_step = TUTORIAL_NONE;   /* TutorialSteps.getTutorial: unknown names are NONE */
+                for (int i = 0; i < 6; i++) if (!strcmp(v, TUTORIAL_STEP_NAMES[i])) o->tutorial_step = i;
+            }
             else if (!strcmp(k, "ao")) o->ao = !strcmp(v, "true") ? 2 : !strcmp(v, "false") ? 0 : atoi(v);
-            else if (!strcmp(k, "renderClouds")) o->render_clouds = !strcmp(v, "true") ? 2 : !strcmp(v, "fast") ? 1 : 0;
+            else if (!strcmp(k, "renderClouds")) {
+                if (!strcmp(v, "true")) o->render_clouds = 2;
+                else if (!strcmp(v, "false")) o->render_clouds = 0;
+                else if (!strcmp(v, "fast")) o->render_clouds = 1;
+            }
+            else if (!strcmp(k, "attackIndicator")) {
+                if (!strcmp(v, "0")) o->attack_indicator = 0;
+                else if (!strcmp(v, "1")) o->attack_indicator = 1;
+                else if (!strcmp(v, "2")) o->attack_indicator = 2;
+            }
+            else if (!strcmp(k, "resourcePacks")) parse_pack_list(v, o->resource_packs, &o->resource_pack_count);
+            else if (!strcmp(k, "incompatibleResourcePacks")) parse_pack_list(v, o->incompatible_packs, &o->incompatible_pack_count);
+            else if (!strcmp(k, "lastServer")) snprintf(o->last_server, sizeof o->last_server, "%s", v);
             else if (!strcmp(k, "lang")) snprintf(o->lang, sizeof o->lang, "%s", v);
-            else if (!strcmp(k, "chatVisibility")) o->chat_visibility = atoi(v);
+            else if (!strcmp(k, "chatVisibility")) o->chat_visibility = atoi(v) >= 0 && atoi(v) <= 2 ? atoi(v) : 0;
             else if (!strcmp(k, "chatColors")) o->chat_colors = parse_bool(v);
             else if (!strcmp(k, "chatLinks")) o->chat_links = parse_bool(v);
             else if (!strcmp(k, "chatLinksPrompt")) o->chat_links_prompt = parse_bool(v);
-            else if (!strcmp(k, "chatOpacity")) o->chat_opacity = (float)atof(v);
-            else if (!strcmp(k, "chatHeightFocused")) o->chat_height_focused = (float)atof(v);
-            else if (!strcmp(k, "chatHeightUnfocused")) o->chat_height_unfocused = (float)atof(v);
-            else if (!strcmp(k, "chatScale")) o->chat_scale = (float)atof(v);
-            else if (!strcmp(k, "chatWidth")) o->chat_width = (float)atof(v);
+            else if (!strcmp(k, "chatOpacity")) o->chat_opacity = parse_float(v);
+            else if (!strcmp(k, "snooperEnabled")) o->snooper_enabled = parse_bool(v);
             else if (!strcmp(k, "fullscreen")) o->fullscreen = parse_bool(v);
             else if (!strcmp(k, "enableVsync")) o->vsync = parse_bool(v);
+            else if (!strcmp(k, "useVbo")) o->use_vbo = parse_bool(v);
             else if (!strcmp(k, "hideServerAddress")) o->hide_server_address = parse_bool(v);
             else if (!strcmp(k, "advancedItemTooltips")) o->advanced_tooltips = parse_bool(v);
             else if (!strcmp(k, "pauseOnLostFocus")) o->pause_on_lost_focus = parse_bool(v);
+            else if (!strcmp(k, "touchscreen")) o->touchscreen = parse_bool(v);
+            else if (!strcmp(k, "overrideHeight")) o->override_height = atoi(v);
+            else if (!strcmp(k, "overrideWidth")) o->override_width = atoi(v);
             else if (!strcmp(k, "heldItemTooltips")) o->held_item_tooltips = parse_bool(v);
+            else if (!strcmp(k, "chatHeightFocused")) o->chat_height_focused = parse_float(v);
+            else if (!strcmp(k, "chatHeightUnfocused")) o->chat_height_unfocused = parse_float(v);
+            else if (!strcmp(k, "chatScale")) o->chat_scale = parse_float(v);
+            else if (!strcmp(k, "chatWidth")) o->chat_width = parse_float(v);
             else if (!strcmp(k, "mipmapLevels")) o->mipmap_levels = atoi(v);
             else if (!strcmp(k, "forceUnicodeFont")) o->force_unicode_font = parse_bool(v);
             else if (!strcmp(k, "reducedDebugInfo")) o->reduced_debug_info = parse_bool(v);
+            else if (!strcmp(k, "useNativeTransport")) o->use_native_transport = parse_bool(v);
             else if (!strcmp(k, "entityShadows")) o->entity_shadows = parse_bool(v);
             else if (!strcmp(k, "mainHand")) o->main_hand_right = strcmp(v, "left") != 0;
-            else if (!strcmp(k, "attackIndicator")) o->attack_indicator = atoi(v);
             else if (!strcmp(k, "showSubtitles")) o->show_subtitles = parse_bool(v);
+            else if (!strcmp(k, "realmsNotifications")) o->realms_notifications = parse_bool(v);
+            else if (!strcmp(k, "enableWeakAttacks")) o->enable_weak_attacks = parse_bool(v);
             else if (!strcmp(k, "autoJump")) o->auto_jump = parse_bool(v);
+            else if (!strcmp(k, "narrator")) o->narrator = atoi(v);
             else if (!strncmp(k, "key_", 4)) {
-                known = 0;
                 for (int i = 0; i < KB_COUNT; i++)
-                    if (!strcmp(k + 4, o->keys[i].name)) { o->keys[i].code = atoi(v); known = 1; }
+                    if (!strcmp(k + 4, o->keys[i].name)) o->keys[i].code = atoi(v);
             } else if (!strncmp(k, "soundCategory_", 14)) {
-                known = 0;
                 for (int i = 0; i < 10; i++)
-                    if (!strcmp(k + 14, SOUND_CATEGORY_NAMES[i])) { o->sound_volume[i] = (float)atof(v); known = 1; }
-            } else {
-                known = 0;
-            }
-            if (!known && strcmp(k, "version")) {
-                int n = snprintf(o->extra + extra_len, sizeof o->extra - extra_len, "%s:%s\n", k, v);
-                if (n > 0 && extra_len + (size_t)n < sizeof o->extra) extra_len += (size_t)n;
+                    if (!strcmp(k + 14, SOUND_CATEGORY_NAMES[i])) o->sound_volume[i] = parse_float(v);
+            } else if (!strncmp(k, "modelPart_", 10)) {
+                for (int i = 0; i < 7; i++)
+                    if (!strcmp(k + 10, MODEL_PART_NAMES[i])) o->model_parts[i] = parse_bool(v);
             }
         }
         if (!nl) break;
@@ -161,28 +201,144 @@ void options_load(Options *o, const char *path) {
     if (o->render_distance > 32) o->render_distance = 32;
 }
 
+/* Float.toString: the shortest decimal that reads back as the same float, "1.0" style between 1e-3 and 1e7, else
+ * computerized scientific notation ("1.0E-4") */
+void options_java_float(float f, char *out, int n) {
+    if (f != f) { snprintf(out, (size_t)n, "NaN"); return; }
+    if (f == 0.0f) { snprintf(out, (size_t)n, "%s", signbit(f) ? "-0.0" : "0.0"); return; }
+    char buf[48];
+    for (int p = 1; p <= 9; p++) {
+        snprintf(buf, sizeof buf, "%.*e", p - 1, (double)f);
+        if ((float)strtod(buf, NULL) == f) break;
+    }
+    /* buf: [-]d.ddde[+-]xx */
+    int neg = buf[0] == '-';
+    char digits[16];
+    int nd = 0;
+    const char *e = buf + neg;
+    for (; *e && *e != 'e'; e++) if (*e >= '0' && *e <= '9' && nd < 15) digits[nd++] = *e;
+    while (nd > 1 && digits[nd - 1] == '0') nd--;
+    digits[nd] = 0;
+    int exp10 = *e ? atoi(e + 1) : 0;
+    char res[64];
+    int k = 0;
+    if (neg) res[k++] = '-';
+    double a = fabs((double)f);
+    if (a >= 1e-3 && a < 1e7) {
+        if (exp10 >= 0) {
+            for (int i = 0; i <= exp10; i++) res[k++] = i < nd ? digits[i] : '0';
+            res[k++] = '.';
+            if (nd > exp10 + 1) for (int i = exp10 + 1; i < nd; i++) res[k++] = digits[i];
+            else res[k++] = '0';
+        } else {
+            res[k++] = '0';
+            res[k++] = '.';
+            for (int i = 0; i < -exp10 - 1; i++) res[k++] = '0';
+            for (int i = 0; i < nd; i++) res[k++] = digits[i];
+        }
+        res[k] = 0;
+    } else {
+        res[k++] = digits[0];
+        res[k++] = '.';
+        if (nd > 1) for (int i = 1; i < nd; i++) res[k++] = digits[i];
+        else res[k++] = '0';
+        res[k] = 0;
+        snprintf(res + k, sizeof res - (size_t)k, "E%d", exp10);
+    }
+    snprintf(out, (size_t)n, "%s", res);
+}
+
+/* Gson.toJson(List<String>): HTML-safe escaping of < > & = ' plus the JSON escapes */
+void options_json_list(char (*items)[256], int count, char *out, int n) {
+    int k = 0;
+    #define PUT(c) do { if (k < n - 1) out[k++] = (c); } while (0)
+    PUT('[');
+    for (int i = 0; i < count; i++) {
+        if (i) PUT(',');
+        PUT('"');
+        for (const unsigned char *s = (const unsigned char *)items[i]; *s; s++) {
+            char esc[8];
+            const char *rep = NULL;
+            switch (*s) {
+            case '"': rep = "\\\""; break;
+            case '\\': rep = "\\\\"; break;
+            case '\t': rep = "\\t"; break;
+            case '\b': rep = "\\b"; break;
+            case '\n': rep = "\\n"; break;
+            case '\r': rep = "\\r"; break;
+            case '\f': rep = "\\f"; break;
+            case '<': case '>': case '&': case '=': case '\'':
+                snprintf(esc, sizeof esc, "\\u%04x", *s);
+                rep = esc;
+                break;
+            default:
+                if (*s < 0x20) {
+                    snprintf(esc, sizeof esc, "\\u%04x", *s);
+                    rep = esc;
+                } else if (s[0] == 0xE2 && s[1] == 0x80 && (s[2] == 0xA8 || s[2] == 0xA9)) {   /* U+2028 / U+2029 */
+                    snprintf(esc, sizeof esc, "\\u%04x", s[2] == 0xA8 ? 0x2028 : 0x2029);
+                    rep = esc;
+                    s += 2;
+                }
+                break;
+            }
+            if (rep) for (; *rep; rep++) PUT(*rep);
+            else PUT((char)*s);
+        }
+        PUT('"');
+    }
+    PUT(']');
+    out[k] = 0;
+    #undef PUT
+}
+
+/* GameSettings.saveOptions: every field in vanilla's order */
 void options_save(const Options *o, const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) { log_warn("could not save %s", path); return; }
     #define B(x) ((x) ? "true" : "false")
-    fprintf(f, "version:1343\ninvertYMouse:%s\nmouseSensitivity:%g\nfov:%g\ngamma:%g\nsaturation:0.0\nrenderDistance:%d\n",
-            B(o->invert_mouse), o->mouse_sensitivity, o->fov, o->gamma, o->render_distance);
-    fprintf(f, "guiScale:%d\nparticles:%d\nbobView:%s\nanaglyph3d:false\nmaxFps:%d\nfboEnable:true\ndifficulty:%d\n",
-            o->gui_scale, o->particles, B(o->bob_view), o->max_fps, o->difficulty);
-    fprintf(f, "fancyGraphics:%s\nao:%d\nrenderClouds:%s\nlang:%s\nchatVisibility:%d\nchatColors:%s\nchatLinks:%s\n",
-            B(o->fancy_graphics), o->ao, o->render_clouds == 2 ? "true" : o->render_clouds == 1 ? "fast" : "false", o->lang,
-            o->chat_visibility, B(o->chat_colors), B(o->chat_links));
-    fprintf(f, "chatLinksPrompt:%s\nchatOpacity:%g\nfullscreen:%s\nenableVsync:%s\nadvancedItemTooltips:%s\npauseOnLostFocus:%s\n",
-            B(o->chat_links_prompt), o->chat_opacity, B(o->fullscreen), B(o->vsync), B(o->advanced_tooltips), B(o->pause_on_lost_focus));
-    fprintf(f, "hideServerAddress:%s\n", B(o->hide_server_address));
-    fprintf(f, "heldItemTooltips:%s\nchatHeightFocused:%g\nchatHeightUnfocused:%g\nchatScale:%g\nchatWidth:%g\nmipmapLevels:%d\n",
-            B(o->held_item_tooltips), o->chat_height_focused, o->chat_height_unfocused, o->chat_scale, o->chat_width, o->mipmap_levels);
-    fprintf(f, "forceUnicodeFont:%s\nreducedDebugInfo:%s\nentityShadows:%s\nmainHand:%s\nattackIndicator:%d\nshowSubtitles:%s\nautoJump:%s\n",
-            B(o->force_unicode_font), B(o->reduced_debug_info), B(o->entity_shadows), o->main_hand_right ? "right" : "left",
-            o->attack_indicator, B(o->show_subtitles), B(o->auto_jump));
-    fputs(o->extra, f);
+    char f1[32], f2[32], f3[32], f4[32];
+    static char list[OPT_MAX_PACKS * 300];
+    options_java_float(o->mouse_sensitivity, f1, sizeof f1);
+    options_java_float(o->fov, f2, sizeof f2);
+    options_java_float(o->gamma, f3, sizeof f3);
+    options_java_float(o->saturation, f4, sizeof f4);
+    fprintf(f, "version:1343\ninvertYMouse:%s\nmouseSensitivity:%s\nfov:%s\ngamma:%s\nsaturation:%s\nrenderDistance:%d\n",
+            B(o->invert_mouse), f1, f2, f3, f4, o->render_distance);
+    fprintf(f, "guiScale:%d\nparticles:%d\nbobView:%s\nanaglyph3d:%s\nmaxFps:%d\nfboEnable:%s\ndifficulty:%d\n",
+            o->gui_scale, o->particles, B(o->bob_view), B(o->anaglyph), o->max_fps, B(o->fbo_enable), o->difficulty);
+    fprintf(f, "fancyGraphics:%s\nao:%d\nrenderClouds:%s\n", B(o->fancy_graphics), o->ao,
+            o->render_clouds == 2 ? "true" : o->render_clouds == 1 ? "fast" : "false");
+    options_json_list((char (*)[256])o->resource_packs, o->resource_pack_count, list, (int)sizeof list);
+    fprintf(f, "resourcePacks:%s\n", list);
+    options_json_list((char (*)[256])o->incompatible_packs, o->incompatible_pack_count, list, (int)sizeof list);
+    fprintf(f, "incompatibleResourcePacks:%s\n", list);
+    options_java_float(o->chat_opacity, f1, sizeof f1);
+    fprintf(f, "lastServer:%s\nlang:%s\nchatVisibility:%d\nchatColors:%s\nchatLinks:%s\nchatLinksPrompt:%s\nchatOpacity:%s\n",
+            o->last_server, o->lang, o->chat_visibility, B(o->chat_colors), B(o->chat_links), B(o->chat_links_prompt), f1);
+    fprintf(f, "snooperEnabled:%s\nfullscreen:%s\nenableVsync:%s\nuseVbo:%s\nhideServerAddress:%s\nadvancedItemTooltips:%s\n",
+            B(o->snooper_enabled), B(o->fullscreen), B(o->vsync), B(o->use_vbo), B(o->hide_server_address), B(o->advanced_tooltips));
+    fprintf(f, "pauseOnLostFocus:%s\ntouchscreen:%s\noverrideWidth:%d\noverrideHeight:%d\nheldItemTooltips:%s\n",
+            B(o->pause_on_lost_focus), B(o->touchscreen), o->override_width, o->override_height, B(o->held_item_tooltips));
+    options_java_float(o->chat_height_focused, f1, sizeof f1);
+    options_java_float(o->chat_height_unfocused, f2, sizeof f2);
+    options_java_float(o->chat_scale, f3, sizeof f3);
+    options_java_float(o->chat_width, f4, sizeof f4);
+    fprintf(f, "chatHeightFocused:%s\nchatHeightUnfocused:%s\nchatScale:%s\nchatWidth:%s\nmipmapLevels:%d\n", f1, f2, f3, f4,
+            o->mipmap_levels);
+    fprintf(f, "forceUnicodeFont:%s\nreducedDebugInfo:%s\nuseNativeTransport:%s\nentityShadows:%s\nmainHand:%s\n",
+            B(o->force_unicode_font), B(o->reduced_debug_info), B(o->use_native_transport), B(o->entity_shadows),
+            o->main_hand_right ? "right" : "left");
+    fprintf(f, "attackIndicator:%d\nshowSubtitles:%s\nrealmsNotifications:%s\nenableWeakAttacks:%s\nautoJump:%s\n",
+            o->attack_indicator, B(o->show_subtitles), B(o->realms_notifications), B(o->enable_weak_attacks), B(o->auto_jump));
+    fprintf(f, "narrator:%d\ntutorialStep:%s\n", o->narrator,
+            TUTORIAL_STEP_NAMES[o->tutorial_step >= 0 && o->tutorial_step < 6 ? o->tutorial_step : TUTORIAL_NONE]);
     for (int i = 0; i < KB_COUNT; i++) fprintf(f, "key_%s:%d\n", o->keys[i].name, o->keys[i].code);
-    for (int i = 0; i < 10; i++) fprintf(f, "soundCategory_%s:%g\n", SOUND_CATEGORY_NAMES[i], o->sound_volume[i]);
+    for (int i = 0; i < 10; i++) {
+        options_java_float(o->sound_volume[i], f1, sizeof f1);
+        fprintf(f, "soundCategory_%s:%s\n", SOUND_CATEGORY_NAMES[i], f1);
+    }
+    for (int i = 0; i < 7; i++) fprintf(f, "modelPart_%s:%s\n", MODEL_PART_NAMES[i], B(o->model_parts[i]));
     #undef B
     fclose(f);
 }
@@ -211,29 +367,59 @@ void keys_unpress_all(Options *o) {
     for (int i = 0; i < KB_COUNT; i++) { o->keys[i].pressed = 0; o->keys[i].press_time = 0; }
 }
 
+/* I18n for the mouse button names; set by the GUI (gui.c), NULL shows the keys */
+const char *(*options_translate)(const char *key);
+
+/* GameSettings.getKeyDisplayString: mouse buttons translated, keyboard codes by LWJGL's Keyboard.getKeyName (the
+ * KEY_* field names without "KEY_", the deprecated *WIN aliases skipped), typed characters (code - 256) upper-cased.
+ * A code LWJGL has no name for gives null, which the buttons draw as nothing. */
 const char *key_display_name(int code) {
-    static char buf[32];
-    if (code < 0) { snprintf(buf, sizeof buf, "Button %d", code + 101); return buf; }
+    static char buf[64];
+    if (code < 0) {
+        const char *key = code == -100 ? "key.mouse.left" : code == -99 ? "key.mouse.right" : code == -98 ? "key.mouse.middle" : NULL;
+        const char *t = key && options_translate ? options_translate(key) : key;
+        if (t) return t;
+        const char *fmt = options_translate ? options_translate("key.mouseButton") : "Button %1$s";
+        char num[16];
+        snprintf(num, sizeof num, "%d", code + 101);
+        const char *at = strstr(fmt, "%1$s");
+        size_t skip = 4;
+        if (!at) { at = strstr(fmt, "%s"); skip = 2; }
+        if (at) snprintf(buf, sizeof buf, "%.*s%s%s", (int)(at - fmt), fmt, num, at + skip);
+        else snprintf(buf, sizeof buf, "%s", fmt);
+        return buf;
+    }
     static const char *const names[256] = {
-        [KEY_ESCAPE] = "ESCAPE", [KEY_1] = "1", [KEY_2] = "2", [KEY_3] = "3", [KEY_4] = "4", [KEY_5] = "5", [KEY_6] = "6",
-        [KEY_7] = "7", [KEY_8] = "8", [KEY_9] = "9", [KEY_0] = "0", [KEY_MINUS] = "MINUS", [KEY_EQUALS] = "EQUALS",
-        [KEY_BACK] = "BACK", [KEY_TAB] = "TAB", [KEY_Q] = "Q", [KEY_W] = "W", [KEY_E] = "E", [KEY_R] = "R", [KEY_T] = "T",
-        [KEY_Y] = "Y", [KEY_U] = "U", [KEY_I] = "I", [KEY_O] = "O", [KEY_P] = "P", [KEY_LBRACKET] = "LBRACKET",
-        [KEY_RBRACKET] = "RBRACKET", [KEY_RETURN] = "RETURN", [KEY_LCONTROL] = "LCONTROL", [KEY_A] = "A", [KEY_S] = "S",
-        [KEY_D] = "D", [KEY_F] = "F", [KEY_G] = "G", [KEY_H] = "H", [KEY_J] = "J", [KEY_K] = "K", [KEY_L] = "L",
-        [KEY_SEMICOLON] = "SEMICOLON", [KEY_APOSTROPHE] = "APOSTROPHE", [KEY_GRAVE] = "GRAVE", [KEY_LSHIFT] = "LSHIFT",
-        [KEY_BACKSLASH] = "BACKSLASH", [KEY_Z] = "Z", [KEY_X] = "X", [KEY_C] = "C", [KEY_V] = "V", [KEY_B] = "B",
-        [KEY_N] = "N", [KEY_M] = "M", [KEY_COMMA] = "COMMA", [KEY_PERIOD] = "PERIOD", [KEY_SLASH] = "SLASH",
-        [KEY_RSHIFT] = "RSHIFT", [KEY_MULTIPLY] = "MULTIPLY", [KEY_LMENU] = "LMENU", [KEY_SPACE] = "SPACE",
-        [KEY_CAPITAL] = "CAPITAL", [KEY_F1] = "F1", [KEY_F2] = "F2", [KEY_F3] = "F3", [KEY_F4] = "F4", [KEY_F5] = "F5",
-        [KEY_F6] = "F6", [KEY_F7] = "F7", [KEY_F8] = "F8", [KEY_F9] = "F9", [KEY_F10] = "F10", [KEY_F11] = "F11",
-        [KEY_F12] = "F12", [KEY_RCONTROL] = "RCONTROL", [KEY_RMENU] = "RMENU", [KEY_HOME] = "HOME", [KEY_UP] = "UP",
-        [KEY_PRIOR] = "PRIOR", [KEY_LEFT] = "LEFT", [KEY_RIGHT] = "RIGHT", [KEY_END] = "END", [KEY_DOWN] = "DOWN",
-        [KEY_NEXT] = "NEXT", [KEY_INSERT] = "INSERT", [KEY_DELETE] = "DELETE",
+        [0x00] = "NONE", [0x01] = "ESCAPE", [0x02] = "1", [0x03] = "2", [0x04] = "3", [0x05] = "4", [0x06] = "5",
+        [0x07] = "6", [0x08] = "7", [0x09] = "8", [0x0A] = "9", [0x0B] = "0", [0x0C] = "MINUS", [0x0D] = "EQUALS",
+        [0x0E] = "BACK", [0x0F] = "TAB", [0x10] = "Q", [0x11] = "W", [0x12] = "E", [0x13] = "R", [0x14] = "T",
+        [0x15] = "Y", [0x16] = "U", [0x17] = "I", [0x18] = "O", [0x19] = "P", [0x1A] = "LBRACKET", [0x1B] = "RBRACKET",
+        [0x1C] = "RETURN", [0x1D] = "LCONTROL", [0x1E] = "A", [0x1F] = "S", [0x20] = "D", [0x21] = "F", [0x22] = "G",
+        [0x23] = "H", [0x24] = "J", [0x25] = "K", [0x26] = "L", [0x27] = "SEMICOLON", [0x28] = "APOSTROPHE",
+        [0x29] = "GRAVE", [0x2A] = "LSHIFT", [0x2B] = "BACKSLASH", [0x2C] = "Z", [0x2D] = "X", [0x2E] = "C",
+        [0x2F] = "V", [0x30] = "B", [0x31] = "N", [0x32] = "M", [0x33] = "COMMA", [0x34] = "PERIOD", [0x35] = "SLASH",
+        [0x36] = "RSHIFT", [0x37] = "MULTIPLY", [0x38] = "LMENU", [0x39] = "SPACE", [0x3A] = "CAPITAL",
+        [0x3B] = "F1", [0x3C] = "F2", [0x3D] = "F3", [0x3E] = "F4", [0x3F] = "F5", [0x40] = "F6", [0x41] = "F7",
+        [0x42] = "F8", [0x43] = "F9", [0x44] = "F10", [0x45] = "NUMLOCK", [0x46] = "SCROLL", [0x47] = "NUMPAD7",
+        [0x48] = "NUMPAD8", [0x49] = "NUMPAD9", [0x4A] = "SUBTRACT", [0x4B] = "NUMPAD4", [0x4C] = "NUMPAD5",
+        [0x4D] = "NUMPAD6", [0x4E] = "ADD", [0x4F] = "NUMPAD1", [0x50] = "NUMPAD2", [0x51] = "NUMPAD3",
+        [0x52] = "NUMPAD0", [0x53] = "DECIMAL", [0x57] = "F11", [0x58] = "F12", [0x64] = "F13", [0x65] = "F14",
+        [0x66] = "F15", [0x67] = "F16", [0x68] = "F17", [0x69] = "F18", [0x70] = "KANA", [0x71] = "F19",
+        [0x79] = "CONVERT", [0x7B] = "NOCONVERT", [0x7D] = "YEN", [0x8D] = "NUMPADEQUALS", [0x90] = "CIRCUMFLEX",
+        [0x91] = "AT", [0x92] = "COLON", [0x93] = "UNDERLINE", [0x94] = "KANJI", [0x95] = "STOP", [0x96] = "AX",
+        [0x97] = "UNLABELED", [0x9C] = "NUMPADENTER", [0x9D] = "RCONTROL", [0xA7] = "SECTION", [0xB3] = "NUMPADCOMMA",
+        [0xB5] = "DIVIDE", [0xB7] = "SYSRQ", [0xB8] = "RMENU", [0xC4] = "FUNCTION", [0xC5] = "PAUSE", [0xC7] = "HOME",
+        [0xC8] = "UP", [0xC9] = "PRIOR", [0xCB] = "LEFT", [0xCD] = "RIGHT", [0xCF] = "END", [0xD0] = "DOWN",
+        [0xD1] = "NEXT", [0xD2] = "INSERT", [0xD3] = "DELETE", [0xDA] = "CLEAR", [0xDB] = "LMETA", [0xDC] = "RMETA",
+        [0xDD] = "APPS", [0xDE] = "POWER", [0xDF] = "SLEEP",
     };
-    if (code == 0) return "NONE";
-    if (code < 256 && names[code]) return names[code];
-    snprintf(buf, sizeof buf, "#%d", code);
+    if (code < 256) return names[code] ? names[code] : "";
+    /* String.format("%c", (char)(code - 256)).toUpperCase() (ASCII case mapping; other characters as they are) */
+    uint32_t c = (uint32_t)(code - 256) & 0xFFFF;
+    if (c >= 'a' && c <= 'z') c -= 32;
+    if (c < 0x80) snprintf(buf, sizeof buf, "%c", (char)c);
+    else if (c < 0x800) snprintf(buf, sizeof buf, "%c%c", (char)(0xC0 | c >> 6), (char)(0x80 | (c & 63)));
+    else snprintf(buf, sizeof buf, "%c%c%c", (char)(0xE0 | c >> 12), (char)(0x80 | (c >> 6 & 63)), (char)(0x80 | (c & 63)));
     return buf;
 }
 

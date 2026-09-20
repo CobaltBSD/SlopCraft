@@ -12,6 +12,7 @@ typedef struct VillageCollection {
     int positions[65][3]; int pos_count;
     VillageDoor **new_doors; int new_count, new_cap;
     Village **villages; int village_count, village_cap;
+    Village **detached; int detached_count, detached_cap;   /* removed villages still reachable by id */
     VillageDoor **all_doors; int all_count, all_cap;     /* every door ever allocated (freed with the collection) */
     int tick;
     int loaded;
@@ -32,6 +33,7 @@ static Village *village_new(void) {
 static void village_free(Village *v) {
     free(v->doors);
     free(v->reps);
+    free(v->aggr);
     free(v);
 }
 
@@ -55,7 +57,8 @@ static VillageCollection *col_for(World *w) {
 static void col_free(VillageCollection *c) {
     for (int k = 0; k < c->all_count; k++) free(c->all_doors[k]);
     for (int k = 0; k < c->village_count; k++) village_free(c->villages[k]);
-    free(c->all_doors); free(c->new_doors); free(c->villages);
+    for (int k = 0; k < c->detached_count; k++) village_free(c->detached[k]);
+    free(c->all_doors); free(c->new_doors); free(c->villages); free(c->detached);
     memset(c, 0, sizeof *c);
 }
 
@@ -347,9 +350,8 @@ static void village_tick_one(VillageCollection *c, Village *v) {
     }
     if (changed) update_radius_center(v);
     for (int i = 0; i < v->aggr_count; i++) {
-        if (entity_is_alive(v->aggressors[i]) && abs(c->tick - v->aggr_time[i]) <= 300) continue;
-        memmove(&v->aggressors[i], &v->aggressors[i + 1], sizeof(Entity *) * (size_t)(v->aggr_count - i - 1));
-        memmove(&v->aggr_time[i], &v->aggr_time[i + 1], sizeof(int) * (size_t)(v->aggr_count - i - 1));
+        if (!v->aggr[i].gone && entity_is_alive(v->aggr[i].e) && abs(c->tick - v->aggr[i].time) <= 300) continue;
+        memmove(&v->aggr[i], &v->aggr[i + 1], sizeof *v->aggr * (size_t)(v->aggr_count - i - 1));
         v->aggr_count--; i--;
     }
     if (c->tick % 20 == 0) {
@@ -392,8 +394,14 @@ void village_tick(World *w) {
     for (int i = 0; i < c->village_count; i++) village_tick_one(c, c->villages[i]);
     for (int i = 0; i < c->village_count; i++) {
         if (c->villages[i]->door_count > 0) continue;
-        if (c->siege_village == c->villages[i]) { c->siege_village = NULL; c->siege_setup = 0; }
-        village_free(c->villages[i]);
+        /* audit: the removed village was freed, so golems / villagers / the siege holding it saw none; vanilla keeps
+         * using the dead object (no longer ticked: its aggressors and reputations freeze) */
+        if (c->detached_count == c->detached_cap) {
+            c->detached_cap = c->detached_cap ? c->detached_cap * 2 : 4;
+            c->detached = xrealloc(c->detached, sizeof(Village *) * (size_t)c->detached_cap);
+        }
+        c->villages[i]->detached = 1;
+        c->detached[c->detached_count++] = c->villages[i];
         memmove(&c->villages[i], &c->villages[i + 1], sizeof(Village *) * (size_t)(c->village_count - i - 1));
         c->village_count--; i--;
     }
@@ -455,22 +463,31 @@ int village_door_is_inside_side(const VillageDoor *d, int x, int y, int z) {
     return a * FACE_DX[d->inside] + b * FACE_DZ[d->inside] >= 0;
 }
 
+/* Village.addOrRenewAgressor (audit: at most 16 were remembered) */
 void village_add_aggressor(Village *v, Entity *e) {
-    for (int i = 0; i < v->aggr_count; i++) if (v->aggressors[i] == e) { v->aggr_time[i] = v->tick; return; }
-    if (v->aggr_count >= 16) return;
-    v->aggressors[v->aggr_count] = e;
-    v->aggr_time[v->aggr_count++] = v->tick;
+    for (int i = 0; i < v->aggr_count; i++) if (!v->aggr[i].gone && v->aggr[i].e == e) { v->aggr[i].time = v->tick; return; }
+    if (v->aggr_count == v->aggr_cap) {
+        v->aggr_cap = v->aggr_cap ? v->aggr_cap * 2 : 8;
+        v->aggr = xrealloc(v->aggr, sizeof *v->aggr * (size_t)v->aggr_cap);
+    }
+    memset(&v->aggr[v->aggr_count], 0, sizeof *v->aggr);
+    v->aggr[v->aggr_count].e = e;
+    v->aggr[v->aggr_count++].time = v->tick;
 }
 
+/* Village.findNearestVillageAggressor (the last of equally near ones). A gone aggressor of a detached village can be
+ * the nearest; NULL is returned for it, which EntityAIDefendVillage treats exactly like the unsuitable dead entity. */
 Entity *village_nearest_aggressor(Village *v, Entity *e) {
     double bd = 1.7976931348623157E308;
-    Entity *best = NULL;
+    int best = -1;
     for (int i = 0; i < v->aggr_count; i++) {
-        double d = entity_dist_sq(v->aggressors[i], e);
+        const struct VillageAggressor *a = &v->aggr[i];
+        double d = a->gone ? (a->x - e->posX) * (a->x - e->posX) + (a->y - e->posY) * (a->y - e->posY) + (a->z - e->posZ) * (a->z - e->posZ)
+                           : entity_dist_sq(a->e, e);
         if (d > bd) continue;
-        best = v->aggressors[i]; bd = d;
+        best = i; bd = d;
     }
-    return best;
+    return best < 0 || v->aggr[best].gone ? NULL : v->aggr[best].e;
 }
 
 /* ------------------------------------------------------------------ Village.playerReputation */
@@ -554,21 +571,32 @@ Village *village_by_id(World *w, int id) {
     if (!id) return NULL;
     VillageCollection *c = col_for(w);
     for (int i = 0; i < c->village_count; i++) if (c->villages[i]->id == id) return c->villages[i];
+    for (int i = 0; i < c->detached_count; i++) if (c->detached[i]->id == id) return c->detached[i];
     return NULL;
 }
 
 int village_is_mating_season(const Village *v) { return v->no_breed_ticks == 0 || v->tick - v->no_breed_ticks >= 3600; }
 void village_end_mating_season(Village *v) { v->no_breed_ticks = v->tick; }
 
+/* An entity leaves the world: live villages drop it (their next tick would, as it is no longer alive); a detached
+ * village keeps it as a gone entry at its last position */
 void villages_forget_entity(World *w, Entity *gone) {
     VillageCollection *c = col_for(w);
     for (int i = 0; i < c->village_count; i++) {
         Village *v = c->villages[i];
         for (int k = 0; k < v->aggr_count; k++) {
-            if (v->aggressors[k] != gone) continue;
-            memmove(&v->aggressors[k], &v->aggressors[k + 1], sizeof(Entity *) * (size_t)(v->aggr_count - k - 1));
-            memmove(&v->aggr_time[k], &v->aggr_time[k + 1], sizeof(int) * (size_t)(v->aggr_count - k - 1));
+            if (v->aggr[k].gone || v->aggr[k].e != gone) continue;
+            memmove(&v->aggr[k], &v->aggr[k + 1], sizeof *v->aggr * (size_t)(v->aggr_count - k - 1));
             v->aggr_count--; k--;
+        }
+    }
+    for (int i = 0; i < c->detached_count; i++) {
+        Village *v = c->detached[i];
+        for (int k = 0; k < v->aggr_count; k++) {
+            if (v->aggr[k].gone || v->aggr[k].e != gone) continue;
+            v->aggr[k].gone = 1;
+            v->aggr[k].e = NULL;
+            v->aggr[k].x = gone->posX; v->aggr[k].y = gone->posY; v->aggr[k].z = gone->posZ;
         }
     }
 }
@@ -640,8 +668,10 @@ static void siege_spawn_zombie(VillageCollection *c) {
     if (!v || !siege_find_spawn_pos(c, v, c->siege_x, c->siege_y, c->siege_z, &x, &y, &z)) return;
     Entity *e = entity_create(w, entity_type_by_name("zombie"));
     if (!e) return;
+    /* VillageSiege.spawnZombie: onInitialSpawn runs on the new zombie still at (0, 0, 0) (regional difficulty there, the
+     * chicken-jockey search around the origin), before the yaw roll and the placement (audit: was after, at the spot) */
+    entity_after_spawn_init(e);
     entity_set_location_and_angles(e, x, y, z, jr_next_float(&w->rand) * 360.0f, 0.0f);
-    entity_vt(e)->on_initial_spawn(e, difficulty_clamped_at(w, x, y, z));
     world_add_entity(w, e);
     living_set_home(e, v->cx, v->cy, v->cz, v->radius);
 }

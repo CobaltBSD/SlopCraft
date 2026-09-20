@@ -25,7 +25,7 @@ driven by a single runner, because they link different subsets of the client.
 \textbf{File} & \textbf{Covers} \\
 \midrule
 \endhead
-\src{test\_core.c}            & inflate/deflate, zip, PNG, JSON, NBT against every such file in the client jar \\
+\src{test\_core.c}            & inflate/deflate, PNG, JSON, NBT against every such file among the default resources \\
 \src{test\_physics.c}         & player movement against vanilla reference values: walking, sprinting, sneaking,
                                 jumping, falling, sneak-edge, slab step-up \\
 \src{test\_blocks.c}          & block state round-trips, properties, redstone behaviour \\
@@ -40,13 +40,38 @@ driven by a single runner, because they link different subsets of the client.
 \src{test\_maps.c}            & map colours and exploration, map NBT, book signing \\
 \src{test\_advancements.c}    & advancement loading, triggers, progress files, statistics files \\
 \src{test\_dragon.c}          & stronghold location, End generation, dragon phases, gateways \\
-\src{test\_net.c}             & protocol codecs, compression, crypto, and a loopback fake server exercising the
-                                client state machine \\
-\src{test\_vorbis.c}, \src{test\_sound\_play.c} & Ogg~Vorbis decoding and the sound mixer \\
+\src{test\_net.c}             & protocol codecs, compression, crypto, packet ids, and a loopback fake server
+                                exercising the client state machine \\
+\src{test\_server.c}          & the server's listening socket, \java{NetHandlerHandshakeTCP} and
+                                \java{NetHandlerStatusServer} driven over a real socket, plus MD5, offline UUIDs
+                                and the JSON text components \\
+\src{test\_items.c}           & item behaviour, durability, enchanting and crafting results \\
+\src{test\_commands.c}        & command parsing, selectors and execution \\
+\src{test\_gui.c}             & font metrics, container slot clicks, options round-trips, the resource pack
+                                repository \\
+\src{test\_particles.c}       & particle textures, lifetimes and motion against the vanilla particle classes \\
+\src{test\_saves.c}           & region files, \java{AnvilSaveConverter}, \src{level.dat} and the data fixer \\
+\src{test\_deflate.c}         & every chunk and \texttt{.dat} file in the test worlds recompressed and compared
+                                byte for byte with what vanilla wrote \\
+\src{test\_vorbis.c}, \src{test\_sound\_mix.c}, \src{test\_sound\_play.c} & Ogg~Vorbis decoding and the sound mixer \\
 \src{test\_platform.c}        & the platform layer against the window and input contract \\
 \src{test\_integration.c}     & opening real saves read-only and walking around in them \\
 \bottomrule
 \end{longtable}
+
+\section{Where to run them from}
+
+The tests take the game root as an argument and default it differently, so the working directory matters. Most of
+them default it to \texttt{..} and must be run from \src{build/}; the ones that default it to the current directory
+--- \src{test\_core}, \src{test\_vorbis}, \src{test\_sound\_mix}, \src{test\_gen}, \src{test\_net},
+\src{test\_deflate} and \src{test\_saves} --- run from the project root. Running a test from the wrong directory
+fails with missing assets or an empty world list, which looks like a real defect but is not; check the directory
+before investigating such a failure.
+
+Three of them are not quick. \src{test\_saves} walks every chunk of every region file, which takes hours over a
+large world --- its third argument bounds the region count, as in \texttt{test\_saves build/testgame/saves - 2}.
+\src{test\_deflate} recompresses every chunk in every test world. \src{test\_platform} opens a window and runs
+until it is closed, and \src{test\_sound\_play} needs an audio device.
 
 \section{Rules for test worlds}
 

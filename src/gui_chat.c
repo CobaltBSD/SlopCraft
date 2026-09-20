@@ -3,30 +3,61 @@
  * single player, CPacketTabComplete on a server) and the GuiNewChat scroll position used by the HUD chat drawing.
  *
  * Lines starting with '/' run through game_run_command, anything else is sent as chat (or echoed as
- * "<Player> message" in single player). Chat components that would open a web browser are never followed: the URL
- * is printed as plain text instead (net_gui.c does the same for server side click events). */
+ * "<Player> message" in single player). Clicking a chat component runs GuiScreen.handleComponentClick: web links
+ * (only with "Web Links" on) go through GuiConfirmOpenLink when "Prompt on Links" is on, then to the platform opener;
+ * file links (the screenshot message) open directly.
+ *
+ * Also NarratorChatListener: the narrator needs a text-to-speech engine, which this client does not have, so it
+ * behaves like vanilla with the unsupported-platform Narrator (NarratorDummy): never active, the option reads
+ * "Not available", and toggling it only shows the "Narrator Disabled / Not available" toast. */
 #include "gui_screens.h"
 #include "net.h"
 #include "commands.h"
+#include "scoreboard.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_SENT 100
-
 void player_wake_up(Player *p);   /* glue.c */
 
-static char g_sent[MAX_SENT][257];
-static int g_sent_count;
+/* GuiNewChat.sentMessages: every line sent since the chat was last cleared */
+static char **g_sent;
+static int g_sent_count, g_sent_cap;
 
 /* GuiNewChat.addToSentMessages: skips repeats of the last entry */
 static void add_sent(const char *msg) {
     if (g_sent_count > 0 && !strcmp(g_sent[g_sent_count - 1], msg)) return;
-    if (g_sent_count == MAX_SENT) {
-        memmove(g_sent, g_sent + 1, sizeof g_sent[0] * (MAX_SENT - 1));
-        g_sent_count--;
+    if (g_sent_count == g_sent_cap) {
+        g_sent_cap = g_sent_cap ? g_sent_cap * 2 : 64;
+        g_sent = xrealloc(g_sent, sizeof *g_sent * (size_t)g_sent_cap);
     }
-    snprintf(g_sent[g_sent_count++], sizeof g_sent[0], "%s", msg);
+    g_sent[g_sent_count++] = xstrdup(msg);
+}
+
+/* GuiNewChat.clearChatMessages: the lines, and with sent the input history too (GuiMainMenu / GuiMultiplayer) */
+void gui_chat_clear(Game *g, int sent) {
+    g->chat_count = 0;
+    chat_reset_scroll();
+    if (!sent) return;
+    for (int i = 0; i < g_sent_count; i++) free(g_sent[i]);
+    g_sent_count = 0;
+}
+
+/* ================================================================== NarratorChatListener (unsupported platform) */
+int narrator_active(void) { return 0; }   /* Narrator.active(): no text-to-speech engine */
+
+/* NarratorChatListener.announceMode: clear + say (nothing to speak through), then the SystemToast */
+void narrator_announce_mode(int mode) {
+    static const char *const MODES[4] = {"options.narrator.off", "options.narrator.all", "options.narrator.chat",
+                                         "options.narrator.system"};
+    char title[256];
+    if (narrator_active()) {
+        snprintf(title, sizeof title, "%s", i18n(mode == 0 ? "narrator.toast.disabled" : "narrator.toast.enabled"));
+        toasts_system(SYSTEM_TOAST_NARRATOR_TOGGLE, title, mode == 0 ? NULL : i18n(MODES[mode & 3]));
+    } else {
+        snprintf(title, sizeof title, "%s", i18n("narrator.toast.disabled"));
+        toasts_system(SYSTEM_TOAST_NARRATOR_TOGGLE, title, i18n("options.narrator.notavailable"));
+    }
 }
 
 /* ---- GuiNewChat.scroll / resetScroll: how many lines the HUD chat is scrolled back ---- */
@@ -172,16 +203,17 @@ typedef struct {
     ButtonList buttons;
 } ChatData;
 
+/* GuiChat.initGui (also on a resize, which starts over from the default text like vanilla) */
 static void chat_init(Screen *s, Game *g) {
     (void)g;
     ChatData *d = s->data;
-    char keep[257];
-    snprintf(keep, sizeof keep, "%s", d->inited ? d->input.text : d->initial);
-    if (!d->inited) d->history_cursor = g_sent_count;
+    d->history_cursor = g_sent_count;
     textfield_init(&d->input, 4, s->height - 12, s->width - 4, 12, 256);
     d->input.bordered = 0;
     d->input.focused = 1;
-    textfield_set(&d->input, keep);
+    textfield_set(&d->input, d->initial);
+    memset(&d->comp, 0, sizeof d->comp);   /* a new ChatTabCompleter */
+    d->comp.chat = 1;
     d->inited = 1;
     bl_clear(&d->buttons);
     if (d->sleep) bl_add(&d->buttons, 1, s->width / 2 - 100, s->height - 40, 200, 20, i18n("multiplayer.stopSleeping"));
@@ -214,13 +246,21 @@ static void chat_history(ChatData *d, int dir) {
     d->history_cursor = n;
 }
 
-/* GuiScreen.sendChatMessage */
-static void send_message(Game *g, const char *msg) {
-    add_sent(msg);
+/* GuiScreen.sendChatMessage(msg, addToChat) */
+static void send_message_ex(Game *g, const char *msg, int add_to_history) {
+    if (add_to_history) add_sent(msg);
     if (msg[0] == '/') game_run_command(g, msg);
     else if (net_active()) net_send_chat(msg);
-    else game_chat(g, "<Player> %s", msg);
+    else if (g->player) {
+        /* NetHandlerPlayServer.processChatMessage: chat.type.text with the player's display name, formatted by its
+         * scoreboard team (commands agent) */
+        char name[160];
+        sb_display_name(&g->player->e, sb_player_name(), name, sizeof name);
+        game_chat(g, "%s", i18n_fmt("chat.type.text", name, msg));
+    }
 }
+
+static void send_message(Game *g, const char *msg) { send_message_ex(g, msg, 1); }
 
 /* GuiNewChat.getLineCount: one visible page of the chat window */
 static int chat_page_lines(void) { return hud_chat_line_count; }
@@ -272,19 +312,73 @@ static void chat_draw(Screen *s, Game *g, int mx, int my, float partial) {
     gui_draw_rect(2, s->height - 14, s->width - 2, s->height - 2, 0x80000000u);
     textfield_draw(&d->input);
     bl_draw(&d->buttons, mx, my);
-    /* GuiChat.drawScreen: the hover text of the chat component under the cursor (server driven chat only) */
+    /* GuiChat.drawScreen: the hover text of the chat component under the cursor */
     char tip[512];
-    if (net_active() && net_chat_hover(g, mx, my, tip, sizeof tip)) {
+    if (net_chat_hover(g, mx, my, tip, sizeof tip)) {
         const char *lines[1] = {tip};
         gui_draw_tooltip(g, lines, 1, mx, my);
     }
 }
 
+/* GuiScreen.confirmClicked(31102009): open the remembered link on "Yes", then show this chat screen again (initGui
+ * restores its default text) */
+static char g_clicked_link[512];
+static void link_confirmed(Game *g, int yes, int id, const char *arg) {
+    if (id != 31102009) return;
+    if (yes && g_clicked_link[0]) plat_open_url(g_clicked_link);
+    g_clicked_link[0] = 0;
+    game_display_screen(g, arg[0] == 'S' ? screen_sleep_mp() : screen_chat(arg + 1));
+}
+
+/* java.net.URI: the scheme ("alpha *( alpha / digit / + / - / . )" before ':') or 0 when the text is not a URI */
+static int uri_scheme(const char *s, char *scheme, size_t n) {
+    for (const unsigned char *c = (const unsigned char *)s; *c; c++)
+        if (*c <= ' ' || strchr("\"<>\\^`{|}", *c)) return 0;   /* URISyntaxException: illegal character */
+    scheme[0] = 0;
+    const char *colon = strchr(s, ':');
+    if (!colon || colon == s || !isalpha((unsigned char)s[0])) return 1;   /* relative: no scheme */
+    for (const char *c = s; c < colon; c++)
+        if (!isalnum((unsigned char)*c) && *c != '+' && *c != '-' && *c != '.') return 1;
+    size_t l = (size_t)(colon - s) < n - 1 ? (size_t)(colon - s) : n - 1;
+    for (size_t i = 0; i < l; i++) scheme[i] = (char)tolower((unsigned char)s[i]);   /* toLowerCase(Locale.ROOT) */
+    scheme[l] = 0;
+    return 1;
+}
+
+/* GuiScreen.handleComponentClick; returns 1 when the click was used */
+static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
+    ChatData *d = s->data;
+    if (!ev || ev->click == NET_CLICK_NONE) return 0;
+    if (plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)) return 0;   /* insertion only (not kept here) */
+    switch (ev->click) {
+    case NET_CLICK_OPEN_URL: {
+        if (!g_options.chat_links) return 0;
+        char scheme[32];
+        if (!uri_scheme(ev->value, scheme, sizeof scheme) || !scheme[0] || (strcmp(scheme, "http") && strcmp(scheme, "https"))) {
+            log_warn("Can't open url for %s", ev->value);   /* URISyntaxException: missing / unsupported protocol */
+            return 1;
+        }
+        if (g_options.chat_links_prompt) {
+            char arg[260];
+            snprintf(arg, sizeof arg, "%c%s", d->sleep ? 'S' : 'C', d->initial);
+            snprintf(g_clicked_link, sizeof g_clicked_link, "%s", ev->value);
+            game_display_screen(g, screen_confirm_open_link(link_confirmed, ev->value, 31102009, arg, 0));
+        } else {
+            plat_open_url(ev->value);
+        }
+        return 1;
+    }
+    case NET_CLICK_OPEN_FILE: plat_open_url(ev->value); return 1;
+    case NET_CLICK_SUGGEST_COMMAND: textfield_set(&d->input, ev->value); return 1;   /* GuiChat.setText(text, true) */
+    case NET_CLICK_RUN_COMMAND: send_message_ex(g, ev->value, 0); return 1;
+    default: log_warn("Don't know how to handle click event %d", ev->click); return 1;
+    }
+}
+
 static void chat_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ChatData *d = s->data;
-    /* GuiChat.mouseClicked -> handleComponentClick. net_gui.c prints URLs as plain text instead of opening a
-     * browser, and this client never launches one either. */
-    if (button == 0 && net_active() && net_chat_click(g, x, y)) return;
+    /* GuiChat.mouseClicked: the chat component under the mouse first */
+    if (button == 0 && handle_component_click(s, g, chat_event_at(g, x, y))) return;
     textfield_click(&d->input, x, y, button);
     Button *b = bl_press(&d->buttons, x, y, button);
     if (b && b->id == 1) { sleep_wake(g); return; }

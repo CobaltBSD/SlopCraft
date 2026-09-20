@@ -2,6 +2,7 @@
  * and EntityRenderer.updateCameraAndRender / renderWorldPass orchestration. */
 #include "game.h"
 #include "gui.h"
+#include "gui_screens.h"   /* [gui] narrator / options save for dispatchKeypresses */
 #include "render.h"
 #include "render_world.h"
 #include "textures.h"
@@ -17,6 +18,9 @@
 #include "maps.h"
 #include "advancements.h"
 #include "commands.h"
+#include "scoreboard.h"
+#include "anvil_convert.h"
+#include "dragon_fight.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +38,7 @@ void player_wake_up(Player *p);
 void render_entities(World *w, Player *p, float partial, const Frustum *f);
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 void render_hand(Game *g, float partial);
+int  rm_toggle_debug_bounding_box(void);   /* render_mobs.c: RenderManager.setDebugBoundingBox (F3+B) */
 void render_block_damage(Game *g, float partial);
 void render_weather(Game *g, float partial);
 void biome_colors_init(void);
@@ -58,7 +63,7 @@ static void update_scaled(Game *g) {
     int scale = 1;
     int limit = g_options.gui_scale ? g_options.gui_scale : 1000;
     while (scale < limit && g->display_width / (scale + 1) >= 320 && g->display_height / (scale + 1) >= 240) scale++;
-    if (g_options.force_unicode_font && scale % 2 != 0 && scale != 1) scale--;
+    if (gui_is_unicode() && scale % 2 != 0 && scale != 1) scale--;   /* ScaledResolution: Minecraft.isUnicode */
     g->scale_factor = scale;
     g->scaled_width = (g->display_width + scale - 1) / scale;
     g->scaled_height = (g->display_height + scale - 1) / scale;
@@ -297,6 +302,7 @@ static RenderSettings render_settings(void) {
 static void start_session(Game *g, World *w) {
     g->world = w;
     w->game = g;
+    world_session_lock(w);          /* SaveHandler constructor: setSessionLock */
     w->on_block_change = on_block_change;
     w->on_light_change = on_light_change;
     w->listener_ctx = g;
@@ -311,6 +317,8 @@ static void start_session(Game *g, World *w) {
     } else {
         player_spawn_at_world_spawn(p);
     }
+    log_info("gl: %s | %s | %s", (const char *)glGetString(GL_VENDOR),
+             (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     RenderSettings rs = render_settings();
     chunks_init(w, &rs);
     rw_set_nether_brightness(w->dimension);
@@ -326,9 +334,49 @@ static void start_session(Game *g, World *w) {
     game_display_screen(g, NULL);
 }
 
+/* MinecraftServer.convertMapIfNeeded (IntegratedServer.loadAllWorlds): the server's IProgressUpdate only logs
+ * "Converting... N%" at most once a second; Minecraft.launchIntegratedServer meanwhile redraws its
+ * LoadingScreenRenderer every 200 ms with "Loading world" and the server's user message menu.convertingLevel
+ * ("Converting world"), without a progress bar. The conversion runs synchronously here, so its progress callback
+ * presents those frames and drains the window's events (resize / close / focus are applied, input is dropped).
+ * SC_CONVERT_SHOT=<file.png> (developer aid) saves the first converting frame. */
+typedef struct { Game *g; double log_time, draw_time; int shot_done; } ConvertProgress;
+static void handle_event(Game *g, const Event *ev);
+static void take_screenshot_to(Game *g, const char *path);
+
+static void convert_draw(ConvertProgress *cp) {
+    gui_draw_loading_screen(cp->g, i18n("menu.loadingLevel"), i18n("menu.convertingLevel"), -1);
+    const char *shot = getenv("SC_CONVERT_SHOT");
+    if (shot && shot[0] && !cp->shot_done) { take_screenshot_to(cp->g, shot); cp->shot_done = 1; }
+    plat_swap_buffers();
+    cp->draw_time = plat_time();
+}
+
+static void convert_progress(void *ctx, int percent) {
+    ConvertProgress *cp = ctx;
+    double now = plat_time();
+    if (now - cp->log_time >= 1.0) { cp->log_time = now; log_info("Converting... %d%%", percent); }
+    Event ev;
+    while (plat_poll_event(&ev))
+        if (ev.type == EV_RESIZE || ev.type == EV_CLOSE || ev.type == EV_FOCUS) handle_event(cp->g, &ev);
+    if (now - cp->draw_time >= 0.2) convert_draw(cp);
+}
+
+static void convert_map_if_needed(Game *g, const char *dir) {
+    if (!anvil_is_old_map_format(dir)) return;
+    log_info("Converting map!");
+    ConvertProgress cp = {g, plat_time(), 0.0, 0};
+    convert_draw(&cp);
+    anvil_convert_map_format(dir, convert_progress, &cp);
+}
+
 int game_load_world(Game *g, const char *folder) {
+    /* [gui] Minecraft.launchIntegratedServer: loadWorld(null) first (a world is still loaded behind the title screen
+     * after a hardcore "Delete World") */
+    if (g->world && !g->world->is_remote) game_leave_world(g);
     char dir[1400];
     snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, folder);
+    convert_map_if_needed(g, dir);
     World *w = world_open(dir, 0);
     if (!w) return 0;
     /* the player may have saved in the Nether or the End */
@@ -345,6 +393,7 @@ int game_load_world(Game *g, const char *folder) {
 }
 
 int game_create_world_with(Game *g, const char *folder, const char *name, const WorldSettings *ws) {
+    if (g->world && !g->world->is_remote) game_leave_world(g);   /* [gui] launchIntegratedServer: loadWorld(null) */
     char dir[1400];
     snprintf(dir, sizeof dir, "%s/saves", g->game_dir);
     dir_create(dir);
@@ -361,8 +410,17 @@ int game_create_world(Game *g, const char *folder, const char *name, int64_t see
     return game_create_world_with(g, folder, name, &ws);
 }
 
+void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c: UUID.toString */
+
+/* IntegratedPlayerList.writePlayerData for the host: hostPlayerData (level.dat's Player, written with the next
+ * level.dat) and SaveHandler.writePlayerData (playerdata/<uuid>.dat) */
 static void save_player_into_level(Game *g) {
     World *w = g->world;
+    char uuid[40];
+    uuid_to_string(g->player->e.uuid_most, g->player->e.uuid_least, uuid);
+    Nbt *file = player_save(g->player, "");
+    world_write_player_data(w, file, uuid);
+    nbt_free(file);
     if (!w->info.raw) return;
     Nbt *data = nbt_get(w->info.raw, "Data");
     if (!data) return;
@@ -377,6 +435,7 @@ void game_leave_world(Game *g) {
     stat_add(g->player, "stat.leaveGame", 1);
     advancements_save(g);
     stats_save(g);
+    sb_close();                 /* ScoreboardSaveData (commands agent): save, forget, clear the client mirror */
     save_player_into_level(g);
     player_remove_vehicle_on_logout(g->player);
     chunks_shutdown();
@@ -386,6 +445,7 @@ void game_leave_world(Game *g) {
     Player *p = g->player;
     g->player = NULL;
     world_save_all(w);          /* entities are written into their chunks before they are freed */
+    dragon_fight_free(NULL);    /* the integrated server is gone: the End's DragonFightManager goes with it */
     maps_free(w);
     world_free_entities(w);
     world_close(w);
@@ -416,8 +476,9 @@ static double reach(Player *p) { return p->is_creative ? 5.0 : 4.5; }
 
 static void update_mouse_over(Game *g, float partial) {
     Player *p = g->player;
-    Vec3d eye = entity_eye_pos(&p->e, partial);
-    Vec3d look = entity_look(&p->e, partial);
+    Entity *view = rw_view_entity(p);   /* rendering (rnd): EntityRenderer.getMouseOver casts from the view entity */
+    Vec3d eye = entity_eye_pos(view, partial);
+    Vec3d look = entity_look(view, partial);
     Vec3d end = v3d_add(eye, v3d_scale(look, reach(p)));
     g->hit = world_ray_trace(g->world, eye, end, 0, 0, 1);
     if (g->hit.type == HIT_MISS) memset(&g->hit, 0, sizeof g->hit);
@@ -428,7 +489,7 @@ static void update_mouse_over(Game *g, float partial) {
         block_dist = sqrt(dx * dx + dy * dy + dz * dz);
     }
     Vec3d hit_pos;
-    Entity *target = world_ray_trace_entities(g->world, &p->e, eye, end, block_dist, &hit_pos);
+    Entity *target = world_ray_trace_entities(g->world, view, eye, end, block_dist, &hit_pos);
     if (target) {
         double dx = hit_pos.x - eye.x, dy = hit_pos.y - eye.y, dz = hit_pos.z - eye.z;
         if (!p->is_creative && dx * dx + dy * dy + dz * dz > 9.0) {
@@ -446,8 +507,10 @@ static void click_mouse(Game *g) {
     Player *p = g->player;
     if (g->left_click_counter > 0) return;
     if (g->hit.type == HIT_ENTITY && g->hit.entity) {
-        if (p->game_type != 3) player_attack_entity(p, g->hit.entity);
+        /* PlayerControllerMP.attackEntity: CPacketUseEntity ATTACK, then the local attack */
         if (net_active()) net_send_use_entity(g->hit.entity->id, 1, 0, 0, 0, 0);
+        if (p->game_type != 3) player_attack_entity(p, g->hit.entity);
+        else rw_spectate_click(p, g->hit.entity);   /* rendering (rnd): EntityPlayerMP.setSpectatingEntity */
     } else if (g->hit.type == HIT_BLOCK) {
         if (blk_material(world_get_state(g->world, g->hit.x, g->hit.y, g->hit.z)) != &MAT_AIR) {
             player_click_block(p, g->hit.x, g->hit.y, g->hit.z, g->hit.face);
@@ -463,17 +526,33 @@ static void right_click_mouse(Game *g) {
     Player *p = g->player;
     if (p->is_hitting) return;
     g->right_click_delay_timer = 4;
+    /* EntityPlayerSP.isRowingBoat: riding a boat with a movement key held (set by updateRidden) */
+    if (p->e.riding && entity_is_type(p->e.riding, "boat") &&
+        (p->input.left_down || p->input.right_down || p->input.forward_down || p->input.back_down))
+        return;
     for (int hand = 0; hand < 2; hand++) {
         ItemStack *st = hand ? &p->offhand : player_held(p);
         if (g->hit.type == HIT_ENTITY && g->hit.entity) {
-            if (net_active()) net_send_use_entity(g->hit.entity->id, 0, hand, 0, 0, 0);
-            if (player_interact_entity(p, g->hit.entity, hand)) { player_swing_arm(p); return; }
+            Entity *t = g->hit.entity;
+            /* PlayerControllerMP.interactWithEntity(player, entity, ray, hand): CPacketUseEntity INTERACT_AT with the
+             * hit position relative to the entity, then Entity.applyPlayerInteraction; only EntityArmorStand
+             * overrides it, and on the client it answers SUCCESS unless it is a marker or a name tag is held. The
+             * integrated server's armour stand swap is part of the stand's own interaction here. */
+            if (net_active()) {
+                net_send_use_entity(t->id, 2, hand, (float)(g->hit.hit.x - t->posX), (float)(g->hit.hit.y - t->posY),
+                                    (float)(g->hit.hit.z - t->posZ));
+                if (p->game_type != 3 && entity_is_type(t, "armor_stand") && !entity_get_int(t, "armor_stand.marker", 0) &&
+                    !(!stack_empty(st) && st->id == 421))
+                    return;
+                net_send_use_entity(t->id, 0, hand, 0, 0, 0);   /* interactWithEntity(player, entity, hand) */
+            }
+            if (player_interact_entity(p, t, hand)) return;   /* EntityPlayer.interactOn: no swing */
         }
-        if (g->hit.type == HIT_BLOCK) {
+        if (g->hit.type == HIT_BLOCK && blk_material(world_get_state(g->world, g->hit.x, g->hit.y, g->hit.z)) != &MAT_AIR) {
             int before = st->count;
             int r = player_use_item_on_block(p, g->hit.x, g->hit.y, g->hit.z, g->hit.face, g->hit.hit, hand);
             if (r) {
-                player_swing_arm(p);
+                player_swing_hand(p, hand);
                 if (!stack_empty(st) && (st->count != before || p->is_creative)) p->equipped_progress = 0.0f;
                 return;
             }
@@ -485,6 +564,7 @@ static void right_click_mouse(Game *g) {
 
 static void middle_click_mouse(Game *g) {
     if (g->hit.type == HIT_BLOCK) player_pick_block(g->player, g->hit.x, g->hit.y, g->hit.z);
+    else if (g->hit.type == HIT_ENTITY && g->hit.entity) player_pick_entity(g->player, g->hit.entity);
 }
 
 static void send_click_block(Game *g, int left) {
@@ -503,22 +583,57 @@ static void send_click_block(Game *g, int left) {
 }
 
 /* ------------------------------------------------------------------ input */
+/* [gui] Minecraft.dispatchKeypresses (in game before the key is handled, in a GUI after GuiScreen.keyTyped; never for
+ * repeats): the fullscreen and screenshot keys, and ctrl+B cycling the narrator */
+static void dispatch_keypresses(Game *g, int key) {
+    if (key == 0) return;
+    if (key == g_options.keys[KB_FULLSCREEN].code) {
+        g_options.fullscreen = !g_options.fullscreen;
+        plat_set_fullscreen(g_options.fullscreen);
+    } else if (key == g_options.keys[KB_SCREENSHOT].code) {
+        game_screenshot(g);
+    } else if (key == KEY_B && (plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL))) {
+        /* setOptionValue(NARRATOR, 1): without a text-to-speech engine the mode stays off and the toast says so */
+        g_options.narrator = narrator_active() ? (g_options.narrator + 1) % 4 : 0;
+        narrator_announce_mode(g_options.narrator);
+        gui_save_options(g);
+        if (g->screen && g->screen->cls->init && !strcmp(g->screen->cls->name, "ScreenChatOptions"))
+            g->screen->cls->init(g->screen, g);   /* ScreenChatOptions.updateNarratorButton */
+    }
+}
+
+static int script_f3_held;   /* rendering (rnd): the script op "f3 <key>" presses a key with F3 held */
+
 static void handle_key_in_game(Game *g, int key) {
     Player *p = g->player;
     if (key == KEY_ESCAPE) { display_in_game_menu(g); return; }
-    if (plat_key_down(KEY_F3)) {
+    if (plat_key_down(KEY_F3) || script_f3_held) {
         switch (key) {
         case KEY_A: chunks_settings_changed(&(RenderSettings){g_options.render_distance, g_options.ao, g_options.fancy_graphics, g_options.mipmap_levels, 1}); game_chat(g, "[Debug]: Reloading all chunks"); return;
         case KEY_H: g_options.advanced_tooltips = !g_options.advanced_tooltips; game_chat(g, "[Debug]: Advanced tooltips: %s", g_options.advanced_tooltips ? "shown" : "hidden"); return;
         case KEY_N: player_set_game_type(p, p->game_type == 3 ? 1 : 3); return;
+        /* rendering (rnd): Minecraft.processKeyF3 B (RenderManager.setDebugBoundingBox) and G (chunk borders) */
+        case KEY_B: {
+            int on = rm_toggle_debug_bounding_box();
+            game_chat(g, "\xc2\xa7" "e\xc2\xa7" "l%s\xc2\xa7" "r %s", i18n("debug.prefix"), i18n(on ? "debug.show_hitboxes.on" : "debug.show_hitboxes.off"));
+            return;
+        }
+        case KEY_G: {
+            int on = rw_toggle_chunk_borders();
+            game_chat(g, "\xc2\xa7" "e\xc2\xa7" "l%s\xc2\xa7" "r %s", i18n("debug.prefix"), i18n(on ? "debug.chunk_boundaries.on" : "debug.chunk_boundaries.off"));
+            return;
+        }
         default: break;
         }
     }
     if (key == KEY_F1) g_options.hide_gui = !g_options.hide_gui;
     if (key == KEY_F3) g_options.show_debug_info = !g_options.show_debug_info;
-    if (key == g_options.keys[KB_TOGGLE_PERSPECTIVE].code) g_options.third_person_view = (g_options.third_person_view + 1) % 3;
-    if (key == g_options.keys[KB_SCREENSHOT].code) game_screenshot(g);
-    if (key == g_options.keys[KB_FULLSCREEN].code) { g_options.fullscreen = !g_options.fullscreen; plat_set_fullscreen(g_options.fullscreen); }
+    if (key == g_options.keys[KB_TOGGLE_PERSPECTIVE].code) {
+        g_options.third_person_view = (g_options.third_person_view + 1) % 3;
+        /* rendering (rnd): processKeyBinds reloads the view entity's shader in first person, drops it in third */
+        if (g_options.third_person_view == 0) post_load_entity_shader(rw_view_entity(p));
+        else if (g_options.third_person_view == 1) post_load_entity_shader(NULL);
+    }
     for (int i = 0; i < 9; i++) {
         if (key != g_options.keys[KB_HOTBAR_1 + i].code) continue;
         if (p->game_type == 3) gui_spectator_hotbar_selected(i);   /* GuiSpectator.onHotbarSelected */
@@ -532,6 +647,7 @@ static void process_key_binds(Game *g) {
     while (key_is_pressed(&g_options, KB_INVENTORY)) {
         /* PlayerControllerMP.isRidingHorse: EntityPlayerSP.sendHorseInventory instead of GuiInventory */
         if (p->e.riding && horse_open_inventory(p->e.riding, &p->e)) continue;
+        tutorial_open_inventory();   /* [gui] Tutorial.openInventory */
         game_display_screen(g, screen_inventory());
     }
     while (key_is_pressed(&g_options, KB_ADVANCEMENTS)) game_display_screen(g, screen_advancements());
@@ -552,8 +668,10 @@ static void process_key_binds(Game *g) {
             player_drop_item(p, all);
         }
     }
-    while (key_is_pressed(&g_options, KB_CHAT)) game_display_screen(g, screen_chat(""));
-    if (!g->screen && key_is_pressed(&g_options, KB_COMMAND)) game_display_screen(g, screen_chat("/"));
+    if (g_options.chat_visibility != 2) {   /* [gui] Minecraft.processKeyBinds: not while the chat is Hidden */
+        while (key_is_pressed(&g_options, KB_CHAT)) game_display_screen(g, screen_chat(""));
+        if (!g->screen && key_is_pressed(&g_options, KB_COMMAND)) game_display_screen(g, screen_chat("/"));
+    }
     if (g->screen) return;
     int using_item = player_is_hand_active(p);
     if (using_item) {
@@ -594,9 +712,12 @@ static void handle_event(Game *g, const Event *ev) {
     case EV_KEY_DOWN:
         if (g->screen) {
             if (g->screen->cls->key) g->screen->cls->key(g->screen, g, ev->key, 0);
-            if (ev->key == KEY_F11) { g_options.fullscreen = !g_options.fullscreen; plat_set_fullscreen(g_options.fullscreen); }
+            if (!ev->repeat) dispatch_keypresses(g, ev->key);   /* [gui] after GuiScreen.keyTyped */
+            if (ev->key == KEY_F4 && !ev->repeat) post_switch_use_shader();   /* rendering (rnd): runTickKeyboard F4 */
         } else if (g->world) {
+            if (ev->key == KEY_F4 && !ev->repeat) post_switch_use_shader();   /* rendering (rnd): switchUseShader */
             if (!ev->repeat) {
+                dispatch_keypresses(g, ev->key);   /* [gui] runTickKeyboard: before the key is handled */
                 keys_set_state(&g_options, ev->key, 1);
                 keys_on_press(&g_options, ev->key);
                 handle_key_in_game(g, ev->key);
@@ -661,6 +782,8 @@ static void update_movement_input(Game *g) {
     mi->move_strafe = (float)(l - r);
     mi->forward_down = f; mi->back_down = b; mi->left_down = l; mi->right_down = r;
     mi->jump = !g->screen && key_is_down(&g_options, KB_JUMP);
+    /* rendering (rnd): EntityPlayerSP.isCurrentViewEntity - no walking or jumping while the camera is elsewhere */
+    if (rw_view_entity(p) != &p->e) { mi->move_forward = mi->move_strafe = 0.0f; mi->jump = 0; }
     mi->sneak = !g->screen && key_is_down(&g_options, KB_SNEAK);
     if (mi->sneak) {
         mi->move_strafe = (float)((double)mi->move_strafe * 0.3);
@@ -668,6 +791,7 @@ static void update_movement_input(Game *g) {
     }
     p->sprint_key_down = !g->screen && key_is_down(&g_options, KB_SPRINT);
     if (player_is_hand_active(p)) { mi->move_strafe *= 0.2f; mi->move_forward *= 0.2f; }
+    tutorial_handle_movement(mi->forward_down, mi->back_down, mi->left_down, mi->right_down, mi->jump);   /* [gui] */
 }
 
 /* ------------------------------------------------------------------ WorldClient.updateBlocks: cave mood sounds
@@ -795,6 +919,7 @@ static void run_tick(Game *g) {
     net_tick(g);
     if (g->right_click_delay_timer > 0) g->right_click_delay_timer--;
     if (g->screen && g->screen->cls->tick) g->screen->cls->tick(g->screen, g);
+    if (g->world && g->player) tutorial_on_mouse_hover(g);   /* [gui] Minecraft.runTick after getMouseOver */
     if (!g->world || !g->player) { sound_tick(NULL); return; }   /* the menus: MusicTicker + SoundHandler.update */
     Player *p = g->player;
     World *w = g->world;
@@ -803,7 +928,8 @@ static void run_tick(Game *g) {
     /* EntityPlayerMP.onDeath: the CombatTracker message goes to chat when showDeathMessages is on */
     if (p->dead && !g->death_announced) {
         g->death_announced = 1;
-        if (!remote && gamerule_int(w, "showDeathMessages", 1)) {
+        /* scoreboard team deathMessageVisibility (commands agent): only "always" (or no team) reaches the dying player */
+        if (!remote && gamerule_int(w, "showDeathMessages", 1) && sb_death_message_shown(&p->e)) {
             char msg[256];
             entity_death_message(&p->e, msg, sizeof msg);
             if (msg[0]) game_chat(g, "%s", msg);
@@ -823,7 +949,11 @@ static void run_tick(Game *g) {
     g->is_game_paused = pauses;
     if (g->is_game_paused) return;
     /* MusicTicker.update + SoundHandler.update; getAmbientMusicType asks GuiBossOverlay.shouldPlayEndBossMusic */
-    sound_set_end_boss_music((net_active() ? net_boss_overlay_flags() : entity_boss_bar(w, &p->e).all_flags) & 2);
+    {   /* rendering (rnd): GuiBossOverlay flags drive the music, the sky darkening and the boss fog */
+        int boss_flags = net_active() ? net_boss_overlay_flags() : entity_boss_bar(w, &p->e).all_flags;
+        sound_set_end_boss_music(boss_flags & 2);
+        rw_set_boss_flags(boss_flags);
+    }
     sound_tick(&p->e);
     hud_tick(g);
     rw_tick(w, p);
@@ -842,10 +972,12 @@ static void run_tick(Game *g) {
     /* player first (client), then the integrated server world tick */
     if (!remote || net_player_ready()) {
         player_tick(p);
+        rw_spectate_tick(p);   /* rendering (rnd): EntityPlayerMP.onUpdate follows the spectated entity */
         if (!remote) maps_tick_player(p);
         dimension_tick(g);
         if (g->world != w) return;   /* nether portal switched worlds */
     }
+    tutorial_update(g);              /* [gui] Minecraft.runTick: after updateEntities, before world.tick */
     world_client_update_blocks(g);   /* WorldClient.tick -> updateBlocks (client side, also in single player) */
     if (remote) {
         /* WorldClient: the server drives blocks, weather and entities */
@@ -854,7 +986,6 @@ static void run_tick(Game *g) {
         world_calculate_skylight_subtracted(w, 1.0f);
         particles_tick(w);
         models_tick_animations();
-        chunks_set_lightmap(rw_update_lightmap(w, p, 1.0f));
         g->ticks++;
         return;
     }
@@ -865,7 +996,9 @@ static void run_tick(Game *g) {
     }
     world_tick(w);
     world_random_ticks(w, pcx, pcz, 8);
+    world_send_queued_block_events(w);   /* [blocks] WorldServer.tick ends with sendQueuedBlockEvents */
     world_tick_entities(w);
+    tutorial_sp_detect_changes(p);    /* [gui] EntityPlayerMP.onUpdate: openContainer.detectAndSendChanges */
     advancements_tick(g);
     stats_tick(g);
     commands_tick(g);                 /* gameLoopFunction */
@@ -873,7 +1006,6 @@ static void run_tick(Game *g) {
     tile_entities_tick(w);
     particles_tick(w);
     models_tick_animations();
-    chunks_set_lightmap(rw_update_lightmap(w, p, 1.0f));
     if (pending_dimension != -2) {
         int d = pending_dimension;
         pending_dimension = -2;
@@ -892,8 +1024,9 @@ static void run_tick(Game *g) {
         maps_save_all(w);
         advancements_save(g);
         stats_save(g);
+        sb_save();              /* ScoreboardSaveData (commands agent) */
     }
-    if (g->ticks % 20 == 0) world_unload_far_chunks(w, pcx, pcz, server_view_distance() + 2);
+    world_unload_far_chunks(w, pcx, pcz, server_view_distance() + 2);   /* budgeted, every tick */
     g->ticks++;
 }
 
@@ -901,7 +1034,9 @@ static void run_tick(Game *g) {
 static void render_world(Game *g, float partial) {
     World *w = g->world;
     Player *p = g->player;
-    Entity *e = &p->e;
+    Entity *e = rw_view_entity(p);   /* rendering (rnd): Minecraft.renderViewEntity (spectator camera) */
+    /* rendering (rnd): EntityRenderer.renderWorld -> updateLightmap on the first frame after a tick */
+    if (rw_lightmap_update_needed()) chunks_set_lightmap(rw_update_lightmap(w, p, partial));
     glViewport(0, 0, g->display_width, g->display_height);
     glEnable(GL_CULL_FACE);
     rw_update_fog_color(w, p, partial);
@@ -910,6 +1045,8 @@ static void render_world(Game *g, float partial) {
     double cx = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial;
     double cy = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial;
     double cz = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial;
+    /* cy is the feet position, as the camera matrix wants; the face-group test needs the eye (getPositionEyes) */
+    chunks_set_eye_height(rw_camera_eye_height(p, partial));
     Frustum fr;
     frustum_from_gl(&fr);
     double t_sky0 = plat_time();
@@ -933,30 +1070,50 @@ static void render_world(Game *g, float partial) {
         glPopMatrix();
         glMatrixMode(GL_MODELVIEW);
     }
+    static double prof_sky, prof_cloud; static int prof_split = -1;
+    if (prof_split < 0) prof_split = getenv("SC_PROFILE_SKY") != NULL;
+    if (prof_split) { glFinish(); prof_sky += plat_time() - t_sky0; }
+    double t_cl = plat_time();
     rw_setup_fog(w, p, 0, partial);
     glShadeModel(GL_SMOOTH);
-    if (cy + e->eyeHeight < 128.0) rw_render_clouds(w, p, partial);
+    rw_render_clouds_check(w, p, partial, g->display_width, g->display_height, 0);
+    if (prof_split) {
+        glFinish();
+        prof_cloud += plat_time() - t_cl;
+        static int n;
+        if (++n % 20 == 0) { log_info("sky %.1f clouds %.1f ms/frame", prof_sky * 50, prof_cloud * 50); prof_sky = prof_cloud = 0; }
+    }
     rw_setup_fog(w, p, 0, partial);
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
     glColor4f(1, 1, 1, 1);
     static double prof[8];
-    if (getenv("SC_PROFILE")) { glFinish(); prof[5] += plat_time() - t_sky0; }
+    static int profiling = -1, prof_sync = -1;
+    if (profiling < 0) profiling = getenv("SC_PROFILE") != NULL;
+    /* SC_PROFILE alone attributes GPU time to each bucket by draining the pipeline; with SC_PROFILE_CPU the
+     * glFinish calls are left out so the buckets measure what the CPU spends submitting instead. */
+    if (prof_sync < 0) prof_sync = profiling && getenv("SC_PROFILE_CPU") == NULL;
+    if (profiling) { if (prof_sync) glFinish(); prof[5] += plat_time() - t_sky0; }
     static int prof_frames;
     double t0 = plat_time();
     chunks_update(cx, cy, cz, 0.008);
     double t1 = plat_time();
     glDisable(GL_ALPHA_TEST);
     int quads = chunks_draw_layer(LAYER_SOLID, cx, cy, cz, &fr);
-    glFinish();
+    /* These glFinish calls only exist to attribute GPU time to the right profile bucket. Outside SC_PROFILE they
+     * must not run: each one blocks the CPU until the GPU has drained, so the CPU cannot build the next frame
+     * while the GPU works and the whole pipeline runs serially. */
+    if (prof_sync) glFinish();
     double t2 = plat_time();
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, 0.5f);
     int qm = chunks_draw_layer(LAYER_CUTOUT_MIPPED, cx, cy, cz, &fr);
-    glFinish();
+    if (prof_sync) glFinish();
     double t2b = plat_time();
+    models_atlas_no_mipmap();   /* rendering (rnd): setBlurMipmap(false, false) around the CUTOUT layer */
     int qc = chunks_draw_layer(LAYER_CUTOUT, cx, cy, cz, &fr);
+    models_restore_atlas_filter();
     quads += qm + qc;
-    glFinish();
+    if (prof_sync) glFinish();
     double t3 = plat_time();
     static int prof_quads[3];
     prof_quads[0] += quads - qm - qc; prof_quads[1] += qm; prof_quads[2] += qc;
@@ -964,11 +1121,12 @@ static void render_world(Game *g, float partial) {
     glShadeModel(GL_FLAT);
     glAlphaFunc(GL_GREATER, 0.1f);
     double t4 = plat_time();
-    render_entities(w, p, partial, &fr);
-    render_tile_entities(w, p, partial, &fr);
+    /* rendering (rnd): RenderGlobal.renderEntities draws the entities (items, falling blocks and TNT included) before
+     * the tile entities */
     render_world_entities(w, p, partial, &fr);
-    if (getenv("SC_PROFILE")) {
-        glFinish();
+    render_tile_entities(w, p, partial, &fr);
+    if (profiling) {
+        if (prof_sync) glFinish();
         prof[4] += plat_time() - t4;
         if (++prof_frames % 20 == 0) {
             log_info("profile/frame ms: update %.1f solid %.1f (%dq) leaves %.1f (%dq) cutout %.1f (%dq) entities %.1f "
@@ -988,6 +1146,7 @@ static void render_world(Game *g, float partial) {
         rw_draw_selection(w, p, &g->hit, partial);
         glEnable(GL_ALPHA_TEST);
     }
+    rw_render_debug(w, p, partial);   /* rendering (rnd): DebugRenderer.renderDebug (F3+G chunk borders) */
     render_block_damage(g, partial);
     rw_setup_fog(w, p, 0, partial);
     particles_render(w, p, partial);
@@ -1003,11 +1162,13 @@ static void render_world(Game *g, float partial) {
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glDisable(GL_FOG);
-    if (cy + e->eyeHeight >= 128.0) rw_render_clouds(w, p, partial);
+    rw_render_clouds_check(w, p, partial, g->display_width, g->display_height, 1);
     g->debug_fps_quads = quads;
     glClear(GL_DEPTH_BUFFER_BIT);
     render_hand(g, partial);
 }
+
+static void create_world_icon(Game *g);
 
 static void render_frame(Game *g, float partial) {
     glViewport(0, 0, g->display_width, g->display_height);
@@ -1015,6 +1176,7 @@ static void render_frame(Game *g, float partial) {
         if (g->in_game_has_focus && !g->screen) {
             int dx, dy;
             plat_mouse_delta(&dx, &dy);
+            tutorial_handle_mouse(dx, dy);   /* [gui] EntityRenderer.updateCameraAndRender */
             float f = g_options.mouse_sensitivity * 0.6f + 0.2f;
             float f1 = f * f * f * 8.0f;
             float yaw = (float)dx * f1, pitch = (float)dy * f1 * (g_options.invert_mouse ? -1.0f : 1.0f);
@@ -1025,10 +1187,19 @@ static void render_frame(Game *g, float partial) {
             e->rotationPitch = clampf(e->rotationPitch, -90.0f, 90.0f);
             e->prevRotationPitch += e->rotationPitch - op;
             e->prevRotationYaw += e->rotationYaw - oy;
+            if (e->riding) entity_apply_orientation(e->riding, e);   /* [entities] Entity.turn: applyOrientationToEntity */
         }
+        if (net_active()) rw_set_view_entity(g_net.camera_entity_id);   /* rendering (rnd): SPacketCamera */
         update_mouse_over(g, partial);
+        post_view_entity(rw_view_entity(g->player));   /* rendering (rnd): setRenderViewEntity -> loadEntityShader */
         render_world(g, partial);
+        /* EntityRenderer.updateCameraAndRender takes the world icon here, between renderWorld and the first
+         * setupOverlayRendering, so it holds the world alone and not the crosshair, hotbar or chat. */
+        create_world_icon(g);
+        post_apply(g->display_width, g->display_height);   /* rendering (rnd): ShaderGroup.render before the GUI */
         gui_begin_2d(g);
+        /* rendering (rnd): EntityRenderer.renderItemActivation comes before GuiIngame.renderGameOverlay */
+        if (!g_options.hide_gui || g->screen) rw_render_item_activation(g->scaled_width, g->scaled_height, partial);
         dimension_render_overlay(g, partial);
         hud_draw(g, partial);
         net_scoreboard_draw(g);
@@ -1060,14 +1231,37 @@ void game_screenshot(Game *g) {
         memcpy(flip + (size_t)y * w * 4, px + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
         for (int x = 0; x < w; x++) flip[((size_t)y * w + x) * 4 + 3] = 255;
     }
-    char dir[1200], path[1300], stamp[64];
+    char dir[1200], path[1300], stamp[64], name[96];
     snprintf(dir, sizeof dir, "%s/screenshots", g->game_dir);
     dir_create(dir);
     time_t t = time(NULL);
     strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", localtime(&t));
-    snprintf(path, sizeof path, "%s/%s.png", dir, stamp);
-    if (png_write(path, flip, w, h)) game_chat(g, "%s", i18n_fmt("screenshot.success", stamp));
-    else game_chat(g, "%s", i18n_fmt("screenshot.failure", "write error"));
+    /* [gui] ScreenShotHelper.getTimestampedPNGFileForDirectory: the first free "<stamp>[_n].png" */
+    for (int i = 1;; i++) {
+        if (i == 1) snprintf(name, sizeof name, "%s.png", stamp);
+        else snprintf(name, sizeof name, "%s_%d.png", stamp, i);
+        snprintf(path, sizeof path, "%s/%s", dir, name);
+        if (!file_exists(path)) break;
+    }
+    if (png_write(path, flip, w, h)) {
+        /* TextComponentString(file name) underlined with ClickEvent(OPEN_FILE, absolute path) */
+        char link[160], msg[512];
+        snprintf(link, sizeof link, "\xC2\xA7n%s\xC2\xA7r", name);
+        snprintf(msg, sizeof msg, "%s", i18n_fmt("screenshot.success", link));
+        game_chat(g, "%s", msg);
+        const char *at = strstr(msg, link);
+        if (at) {
+            NetTextEvent ev;
+            memset(&ev, 0, sizeof ev);
+            ev.start = (int)(at - msg);
+            ev.end = ev.start + (int)strlen(link);
+            ev.click = NET_CLICK_OPEN_FILE;
+            snprintf(ev.value, sizeof ev.value, "%s", path);
+            chat_add_events(msg, &ev, 1);
+        }
+    } else {
+        game_chat(g, "%s", i18n_fmt("screenshot.failure", "write error"));
+    }
     free(px);
     free(flip);
 }
@@ -1075,7 +1269,9 @@ void game_screenshot(Game *g) {
 /* ------------------------------------------------------------------ input scripts (automated testing)
  * Lines: "<frame> key <KEYCODE>" | "<frame> keyup <KEYCODE>" | "<frame> down <button>" | "<frame> up <button>" |
  *        "<frame> char <codepoint>" | "<frame> look <yaw> <pitch>" | "<frame> cmd /..." | "<frame> shot <file.png>" |
- *        "<frame> mouse <x> <y>" (window pixels) | "<frame> quit" */
+ *        "<frame> mouse <x> <y>" (window pixels) | "<frame> quit"
+ *        developer ops: "wheel <n>", "cheats <0|1>", "pickup <item id>", "sound <event> <dx> <dz>",
+ *        "open credits|cmd|struct|cart <x y z>|structhit|carthit|error" (see tests/scripts) */
 typedef struct { int frame; char op[16]; char arg[256]; } ScriptLine;
 static ScriptLine *script;
 static int script_count, script_pos;
@@ -1108,6 +1304,43 @@ static void take_screenshot_to(Game *g, const char *path) {
     free(flip);
 }
 
+/* EntityRenderer.updateCameraAndRender: in single player, at most once a second, EntityRenderer.createWorldIcon
+ * takes a screenshot, centre-crops it to a square, scales that to 64x64 and writes it to
+ * MinecraftServer.getWorldIconFile() (<savedir>/icon.png) - but only once the world is actually drawn
+ * (renderedChunks > 10 && hasNoChunkUpdates) and only while isWorldIconSet() is still false. */
+static void create_world_icon(Game *g) {
+    static double last_attempt;
+    if (!g->world || g->world->is_remote || g->world->read_only || !g->world->dir[0]) return;
+    double now = plat_time();
+    if (now - last_attempt < 1.0) return;
+    last_attempt = now;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/icon.png", g->world->dir);
+    if (file_exists(path)) return;                      /* MinecraftServer.isWorldIconSet */
+    ChunkStats cs;
+    chunks_stats(&cs);
+    if (cs.sections_visible <= 10 || cs.sections_built_last != 0) return;
+    int w = g->display_width, h = g->display_height;
+    if (w <= 0 || h <= 0) return;
+    uint8_t *px = xmalloc((size_t)w * h * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    int side = w < h ? w : h, ox = (w - side) / 2, oy = (h - side) / 2;
+    uint8_t *ico = xmalloc(64 * 64 * 4);
+    for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+            int sx = ox + x * side / 64;
+            int sy = oy + (63 - y) * side / 64;         /* glReadPixels reads bottom-up */
+            const uint8_t *s = px + ((size_t)sy * (size_t)w + (size_t)sx) * 4;
+            uint8_t *d = ico + ((size_t)y * 64 + (size_t)x) * 4;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+        }
+    }
+    if (!png_write(path, ico, 64, 64)) log_warn("Couldn't save auto screenshot");
+    free(ico);
+    free(px);
+}
+
 static void script_run(Game *g, int frame) {
     while (script_pos < script_count && script[script_pos].frame <= frame) {
         ScriptLine *l = &script[script_pos++];
@@ -1118,6 +1351,11 @@ static void script_run(Game *g, int frame) {
         int my = script_mouse_y >= 0 ? script_mouse_y : g->display_height / 2;
         if (!strcmp(l->op, "key")) { ev.type = EV_KEY_DOWN; ev.key = atoi(l->arg); handle_event(g, &ev); }
         else if (!strcmp(l->op, "keyup")) { ev.type = EV_KEY_UP; ev.key = atoi(l->arg); handle_event(g, &ev); }
+        else if (!strcmp(l->op, "f3")) {   /* rendering (rnd): "f3 <KEYCODE>" = the key with F3 held (F3+G, F3+B) */
+            ev.type = EV_KEY_DOWN; ev.key = atoi(l->arg);
+            script_f3_held = 1; handle_event(g, &ev); script_f3_held = 0;
+            ev.type = EV_KEY_UP; handle_event(g, &ev);
+        }
         else if (!strcmp(l->op, "char")) { ev.type = EV_CHAR; ev.chr = (uint32_t)atoi(l->arg); handle_event(g, &ev); }
         else if (!strcmp(l->op, "down")) { ev.type = EV_MOUSE_DOWN; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; g->in_game_has_focus = 1; handle_event(g, &ev); }
         else if (!strcmp(l->op, "up")) { ev.type = EV_MOUSE_UP; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; handle_event(g, &ev); }
@@ -1132,6 +1370,32 @@ static void script_run(Game *g, int frame) {
         else if (!strcmp(l->op, "cmd")) run_command_as_operator(g, l->arg);
         else if (!strcmp(l->op, "shot")) take_screenshot_to(g, l->arg);
         else if (!strcmp(l->op, "quit")) g->running = 0;
+        else if (!strcmp(l->op, "wheel")) { ev.type = EV_MOUSE_WHEEL; ev.wheel = atoi(l->arg); handle_event(g, &ev); }
+        else if (!strcmp(l->op, "cheats") && g->world) g->world->info.allow_commands = atoi(l->arg) != 0;
+        else if (!strcmp(l->op, "pickup") && g->player) {   /* gives 3 of an item id, as if picked up */
+            ItemStack st = stack_make(atoi(l->arg), 3, 0);
+            if (!player_add_item(g->player, &st)) stack_free(&st);
+        }
+        else if (!strcmp(l->op, "sound") && g->player) {    /* "sound <event> <dx> <dz>": a sound beside the player */
+            char name[128] = "";
+            float dx = 0.0f, dz = 0.0f;
+            sscanf(l->arg, "%127s %f %f", name, &dx, &dz);
+            sound_play_at(name, SC_NEUTRAL, (float)g->player->e.posX + dx, (float)g->player->e.posY, (float)g->player->e.posZ + dz, 1.0f, 1.0f);
+        }
+        else if (!strcmp(l->op, "open")) {                  /* opens a screen that has no key of its own */
+            char what[32] = "";
+            int a = 0, b = 0, c = 0;
+            sscanf(l->arg, "%31s %d %d %d", what, &a, &b, &c);
+            Screen *s = NULL;
+            if (!strcmp(what, "credits")) s = screen_win_game(a, NULL);
+            else if (!strcmp(what, "cmd")) s = screen_container(30, a, b, c);
+            else if (!strcmp(what, "struct")) s = screen_container(31, a, b, c);
+            else if (!strcmp(what, "structhit")) s = screen_container(31, g->hit.x, g->hit.y, g->hit.z);
+            else if (!strcmp(what, "carthit") && g->hit.entity) s = screen_container(104, g->hit.entity->id, 0, 0);
+            else if (!strcmp(what, "cart")) s = screen_container(104, a, b, c);
+            else if (!strcmp(what, "error")) s = screen_error(i18n("selectWorld.unable_to_load"), "Test message");
+            if (s) game_display_screen(g, s);
+        }
     }
 }
 
@@ -1142,11 +1406,14 @@ int game_script_mouse(int *x, int *y) {
 }
 
 /* ------------------------------------------------------------------ main */
+/* The root holds resources/ (default resources imported from the client jar) and assets/ (the asset index). */
 static void find_root(char *out, size_t n, const char *argv0) {
     const char *candidates[] = {".", "..", "../..", NULL};
     for (int i = 0; candidates[i]; i++) {
         char probe[1200];
-        snprintf(probe, sizeof probe, "%s/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar", candidates[i]);
+        snprintf(probe, sizeof probe, "%s/resources/index.txt", candidates[i]);
+        if (file_exists(probe)) { snprintf(out, n, "%s", candidates[i]); return; }
+        snprintf(probe, sizeof probe, "%s/assets/indexes/1.12.json", candidates[i]);
         if (file_exists(probe)) { snprintf(out, n, "%s", candidates[i]); return; }
     }
     /* relative to the executable */
@@ -1169,7 +1436,8 @@ static void find_root(char *out, size_t n, const char *argv0) {
  * call, and the exact set depends on the GL driver in use. Set SC_PLEDGE=1 to turn it on. */
 static void drop_privileges(void) {
     if (!getenv("SC_PLEDGE")) return;
-    if (pledge("stdio rpath wpath cpath tmppath flock unix sendfd recvfd inet dns prot_exec drm audio", NULL) == -1)
+    /* proc exec: the link / folder opener forks xdg-open (plat_open_url) */
+    if (pledge("stdio rpath wpath cpath tmppath flock unix sendfd recvfd inet dns proc exec prot_exec drm audio", NULL) == -1)
         log_warn("pledge failed (%s); continuing unrestricted", strerror(errno));
 }
 #else
@@ -1180,7 +1448,7 @@ int main(int argc, char **argv) {
     Game *g = &g_game;
     memset(g, 0, sizeof *g);
     const char *world_arg = NULL, *root_arg = NULL, *shot_arg = NULL;
-    const char *gamedir_arg = NULL, *new_world_arg = NULL, *new_seed_arg = NULL;
+    const char *gamedir_arg = NULL, *new_world_arg = NULL, *new_seed_arg = NULL, *import_arg = NULL;
     const char *exec_args[16];
     int exec_count = 0;
     float look_yaw = 0, look_pitch = 0;
@@ -1196,11 +1464,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--exec") && i + 1 < argc && exec_count < 16) exec_args[exec_count++] = argv[++i];
         else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_load(argv[++i]);
         else if (!strcmp(argv[i], "--gamedir") && i + 1 < argc) gamedir_arg = argv[++i];
+        else if (!strcmp(argv[i], "--import-jar") && i + 1 < argc) import_arg = argv[++i];
         else if (!strcmp(argv[i], "--new-world") && i + 2 < argc) { new_world_arg = argv[++i]; new_seed_arg = argv[++i]; }
         else if (!strcmp(argv[i], "--look") && i + 2 < argc) { look_yaw = (float)atof(argv[++i]); look_pitch = (float)atof(argv[++i]); have_look = 1; }
+        /* net.minecraft.client.main.Main's --username: the launcher owns the session name in vanilla, so it arrives
+         * on the command line. Without it the name is "Player", which a server that knows the account under another
+         * spelling will refuse. */
+        else if (!strcmp(argv[i], "--username") && i + 1 < argc) net_set_username(argv[++i]);
+    }
+    if (!g_net.username[0]) {
+        const char *env = getenv("SLOPCRAFT_USERNAME");
+        if (env && env[0]) net_set_username(env);
     }
     if (root_arg) snprintf(g->root, sizeof g->root, "%s", root_arg);
     else find_root(g->root, sizeof g->root, argv[0]);
+    /* one-time setup: copy the default resources out of the vanilla client jar, then exit */
+    if (import_arg) return assets_import_jar(import_arg, g->root) ? 0 : 1;
     if (gamedir_arg) snprintf(g->game_dir, sizeof g->game_dir, "%s", gamedir_arg);
     else snprintf(g->game_dir, sizeof g->game_dir, "%s/1.12.2", g->root);
     char opt_path[1300];
@@ -1210,7 +1489,11 @@ int main(int argc, char **argv) {
 
     blocks_init();
     item_init();
-    if (!assets_init(g->root)) fatal("could not open the Minecraft 1.12.2 client jar under %s", g->root);
+    if (!assets_init(g->root))
+        fatal("no default resources under %s/resources: import them once with --import-jar <minecraft-1.12.2-client.jar>",
+              g->root);
+    resourcepacks_init(g);            /* [gui] ResourcePackRepository: the packs selected in options.txt stack on top */
+    i18n_load(g_options.lang);        /* LanguageManager first: Minecraft.isUnicode decides the GUI scale */
     if (!models_init()) fatal("model loading failed");
     item_models_init();
     if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
@@ -1221,8 +1504,7 @@ int main(int argc, char **argv) {
     models_upload_atlas(g_options.mipmap_levels);
     rw_init();
     biome_colors_init();
-    font_init(g_options.force_unicode_font);
-    i18n_load(g_options.lang);
+    font_init(gui_is_unicode());      /* FontRenderer.setUnicodeFlag(Minecraft.isUnicode()) */
     commands_init();                  /* also registers the command block and sign click command hooks */
     sound_init(g->root);
     g_event_hooks.ctx = g;
@@ -1267,6 +1549,7 @@ int main(int argc, char **argv) {
     while (g->running) {
         Event ev;
         while (plat_poll_event(&ev)) handle_event(g, &ev);
+        net_poll(g);                /* Minecraft.runGameLoop: the queued packet tasks, every frame before the ticks */
         double now = plat_time();
         g->tick_accum += (now - last) * 20.0;
         last = now;
@@ -1326,6 +1609,7 @@ int main(int argc, char **argv) {
         if (g->player) player_remove_vehicle_on_logout(g->player);
         advancements_save(g);
         stats_save(g);
+        sb_close();             /* ScoreboardSaveData (commands agent) */
         chunks_shutdown();
         maps_free(g->world);
         world_close(g->world);

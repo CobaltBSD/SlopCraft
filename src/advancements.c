@@ -9,6 +9,7 @@
 #include "entity_internal.h"
 #include "assets.h"
 #include "gen_biome.h"
+#include "gen.h"        /* structs_position_in_structure: the location predicate's "feature" test */
 #include "gui.h"
 #include "gui_enchant.h"
 #include "crafting.h"
@@ -280,30 +281,17 @@ static void loc_pred_parse(LocPred *lp, const JVal *v) {
     }
 }
 
-/* ChunkProviderServer.isInsideStructure - simplified: the structure start bounding boxes are not kept by the world
- * generator, so a structure counts when characteristic blocks surround the position. */
+/* ChunkProviderServer.isInsideStructure -> MapGenStructure.isInsideStructure: the saved structure start whose
+ * bounding box contains the position.
+ *
+ * This used to count characteristic blocks around the position, because the start boxes were not reachable from
+ * here. They are now (structs_position_in_structure), and the old heuristic granted the advancement for any
+ * build made of the right blocks: standing inside a hand-made end portal ring put six end_portal_frame blocks in
+ * the 7x7x7 box and earned "Eye Spy" without a stronghold anywhere near. Stone brick did the same, and Fortress /
+ * EndCity had the same flaw with nether brick and purpur. */
 static int inside_feature(World *w, const char *feature, int x, int y, int z) {
-    static const int FORTRESS[] = {112, 113, 114, 0}, END_CITY[] = {201, 202, 203, 204, 205, 0};
-    static const int STRONGHOLD[] = {98, 109, 120, 0}, MONUMENT[] = {168, 169, 0}, TEMPLE[] = {24, 48, 0};
-    const int *ids = NULL;
-    int dim = 0, radius = 3, need = 3;
-    if (!strcmp(feature, "Fortress")) { ids = FORTRESS; dim = -1; }
-    else if (!strcmp(feature, "EndCity")) { ids = END_CITY; dim = 1; }
-    else if (!strcmp(feature, "Stronghold")) { ids = STRONGHOLD; need = 6; }
-    else if (!strcmp(feature, "Monument")) { ids = MONUMENT; need = 6; }
-    else if (!strcmp(feature, "Temple")) { ids = TEMPLE; need = 8; }
-    if (!ids || w->dimension != dim) return 0;
-    int found = 0;
-    for (int dx = -radius; dx <= radius; dx++)
-        for (int dy = -radius; dy <= radius; dy++)
-            for (int dz = -radius; dz <= radius; dz++) {
-                if (y + dy < 0 || y + dy > 255) continue;
-                if (!world_get_chunk_if_loaded(w, (x + dx) >> 4, (z + dz) >> 4)) continue;
-                int id = BS_ID(world_get_state(w, x + dx, y + dy, z + dz));
-                for (const int *p = ids; *p; p++)
-                    if (id == *p && ++found >= need) return 1;
-            }
-    return 0;
+    if (!w || !w->generator) return 0;
+    return structs_position_in_structure(w->generator, w, feature, x, y, z);
 }
 
 static int loc_pred_test(const LocPred *lp, World *w, float x, float y, float z) {
@@ -1497,6 +1485,58 @@ static void book_recipe_name(int i, char *out, size_t n) {
     if (dot && !strcmp(dot, ".json")) *dot = 0;
 }
 
+/* A new RecipeBookClient (NetHandlerPlayClient.handleJoinGame creates the player with an empty book). */
+void adv_recipe_book_clear(void) {
+    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
+    strmap_free(&R.unlocked);
+    memset(&R.unlocked, 0, sizeof R.unlocked);
+    strmap_free(&R.new_recipes);
+    memset(&R.new_recipes, 0, sizeof R.new_recipes);
+    R.book_gui_open = R.book_filtering = 0;
+}
+
+/* NetHandlerPlayClient.handleRecipeBook: the settings, then REMOVE (lock), INIT (unlock all, then markNew the
+ * displayed ones) or ADD (unlock + markNew + RecipeToast.addOrUpdate per recipe). Ids are CraftingManager.REGISTRY ids;
+ * the 11 special recipes (0..10) are dynamic, which RecipeBook.unlock skips; unknown ids are ignored (vanilla fails on
+ * the null recipe). */
+void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *ids, int n, const int *shown, int m) {
+    R.book_gui_open = gui_open != 0;
+    R.book_filtering = filtering != 0;
+    int total = crafting_recipe_count();
+    char nm[160];
+    for (int i = 0; i < n; i++) {
+        int idx = ids[i] - 11;
+        if (idx < 0 || idx >= total) continue;
+        book_recipe_name(idx, nm, sizeof nm);
+        if (state == 2) {                                                  /* REMOVE: lock */
+            if (strmap_get(&R.unlocked, nm)) { free(strmap_get(&R.unlocked, nm)); strmap_put(&R.unlocked, nm, NULL); }
+            if (strmap_get(&R.new_recipes, nm)) strmap_put(&R.new_recipes, nm, NULL);
+            continue;
+        }
+        if (!strmap_get(&R.unlocked, nm)) strmap_put(&R.unlocked, nm, xstrdup(nm));
+        if (state == 1) {                                                  /* ADD */
+            strmap_put(&R.new_recipes, nm, (void *)1);
+            ItemStack out;
+            if (crafting_recipe_result(idx, &out) && !stack_empty(&out)) toasts_add_recipe(out.id, out.damage);
+            stack_free(&out);
+        }
+    }
+    for (int i = 0; state == 0 && i < m; i++) {
+        int idx = shown[i] - 11;
+        if (idx < 0 || idx >= total) continue;
+        book_recipe_name(idx, nm, sizeof nm);
+        strmap_put(&R.new_recipes, nm, (void *)1);
+    }
+    if (state == 2) {   /* drop the locked names so the unlocked count stays right */
+        StrMap keep;
+        memset(&keep, 0, sizeof keep);
+        for (uint32_t i = 0; i < R.unlocked.cap; i++)
+            if (R.unlocked.keys && R.unlocked.keys[i] && R.unlocked.vals[i]) strmap_put(&keep, R.unlocked.keys[i], R.unlocked.vals[i]);
+        strmap_free(&R.unlocked);
+        R.unlocked = keep;
+    }
+}
+
 Nbt *adv_recipe_book_write(const char *name) {
     Nbt *t = nbt_new(TAG_COMPOUND, name);
     nbt_set_int(t, TAG_BYTE, "isGuiOpen", R.book_gui_open);
@@ -2079,20 +2119,38 @@ static void check_beacons(Player *p) {
         }
 }
 
+/* the per-player tracker state (S) starts over for a new player object */
+static void tracker_init(Player *p) {
+    Entity *e = &p->e;
+    memset(&S, 0, sizeof S);
+    S.player = p;
+    S.dimension = e->world ? e->world->dimension : 0;
+    S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
+    S.eff_hash = effects_hash(e);
+    S.sleeping = p->sleeping;
+}
+
+/* EntityPlayerMP.enteredNetherPosition (saved as "enteredNetherPosition" {x, y, z}) */
+int adv_entered_nether(Player *p, double out[3]) {
+    if (!p || S.player != p || !S.have_nether) return 0;
+    out[0] = S.nether_x; out[1] = S.nether_y; out[2] = S.nether_z;
+    return 1;
+}
+
+void adv_set_entered_nether(Player *p, double x, double y, double z) {
+    if (!p) return;
+    if (S.player != p) tracker_init(p);
+    S.have_nether = 1;
+    S.nether_x = x; S.nether_y = y; S.nether_z = z;
+}
+
 void advancements_tick(Game *g) {
     Player *p = g ? g->player : NULL;
     World *w = g ? g->world : NULL;
     if (!p || !w || w->is_remote || p->e.world != w) return;
     advancements_init();
     Entity *e = &p->e;
-    if (S.player != p) {
-        memset(&S, 0, sizeof S);
-        S.player = p;
-        S.dimension = w->dimension;
-        S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
-        S.eff_hash = effects_hash(e);
-        S.sleeping = p->sleeping;
-    }
+    if (S.player != p) tracker_init(p);
     /* PlayerList.transferPlayerToDimension / EntityPlayerMP.changeDimension */
     if (w->dimension != S.dimension) {
         int from = S.dimension, to = w->dimension;

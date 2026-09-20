@@ -2,6 +2,7 @@
  * lists, EntitySpawnPlacementRegistry, and structure mob placement for world generation. */
 #include "entity_internal.h"
 #include "gen.h"
+#include "gen_biome.h"   /* ChunkGenerator.sea_level */
 
 typedef struct { const char *name; int weight, min, max; } SpawnEntry;
 typedef struct { SpawnEntry e[12]; int n; } SpawnList;
@@ -28,13 +29,6 @@ static void structure_monsters(const char *const *names, const int *weights, con
     for (int i = 0; i < n; i++) add(out, names[i], weights[i], mins[i], maxs[i]);
 }
 
-static int nearest_structure_within(World *w, const char *name, int x, int z, int lo, int hi) {
-    if (!w->generator) return 0;
-    int sx, sz;
-    if (!structs_find_nearest(w->generator, w, name, x, z, &sx, &sz)) return 0;
-    int dx = x - sx, dz = z - sz;
-    return dx >= lo && dx <= hi && dz >= lo && dz <= hi;
-}
 
 /* 1 if a structure list was written to out */
 static int structure_spawn_list(World *w, int cat, int x, int y, int z, SpawnList *out) {
@@ -42,30 +36,34 @@ static int structure_spawn_list(World *w, int cat, int x, int y, int z, SpawnLis
     if (w->dimension == -1) {
         /* ChunkGeneratorHell.getPossibleCreatures: MapGenNetherBridge.getSpawnList */
         if (BS_ID(world_get_state(w, x, y - 1, z)) != 112) return 0;   /* nether_brick */
-        if (!nearest_structure_within(w, "Fortress", x, z, -112, 112)) return 0;
+        if (!structs_position_in_structure(w->generator, w, "Fortress", x, y, z)) return 0;
         static const char *const names[] = {"blaze", "zombie_pigman", "wither_skeleton", "skeleton", "magma_cube"};
         static const int weights[] = {10, 5, 8, 2, 3}, mins[] = {2, 4, 5, 5, 4}, maxs[] = {3, 4, 5, 5, 4};
         structure_monsters(names, weights, mins, maxs, 5, out);
         return 1;
     }
     if (w->dimension != 0 || !w->info.map_features) return 0;
-    /* MapGenScatteredFeature.isSwampHut: a scattered feature ("Temple") whose first component is a SwampHut, which is
-     * exactly the scattered feature generated in a swampland biome. The hut fits inside its structure chunk. */
-    int biome = world_get_biome(w, x, z);
-    if ((biome == 6 || biome == 134) && nearest_structure_within(w, "Temple", x, z, -8, 7)) {
+    /* ChunkGeneratorOverworld.getPossibleCreatures asks isSwampHut / isPositionInStructure, which look the position
+     * up in the structure map. Using getNearestStructurePos here instead would both scan outwards over thousands of
+     * chunk positions (it dominated the entity tick) and answer a different question. */
+    if (structs_is_swamp_hut(w->generator, w, x, y, z)) {
         static const char *const names[] = {"witch"};
         static const int weights[] = {1}, mins[] = {1}, maxs[] = {1};
         structure_monsters(names, weights, mins, maxs, 1, out);
         return 1;
     }
-    /* StructureOceanMonument: the start's bounding box is 58x58 starting at (cx * 16 + 8 - 29) */
-    if (nearest_structure_within(w, "Monument", x, z, -29, 28)) {
+    if (structs_position_in_structure(w->generator, w, "Monument", x, y, z)) {
         static const char *const names[] = {"guardian"};
         static const int weights[] = {1}, mins[] = {2}, maxs[] = {4};
         structure_monsters(names, weights, mins, maxs, 1, out);
         return 1;
     }
     return 0;
+}
+
+/* World.getSeaLevel: 63 unless the generator set it (customized worlds, flat worlds) */
+int world_sea_level(World *w) {
+    return w && w->generator ? ((ChunkGenerator *)w->generator)->sea_level : 63;
 }
 
 static void biome_spawn_list(int biome, int cat, SpawnList *out) {
@@ -133,14 +131,16 @@ static void biome_spawn_list(int biome, int cat, SpawnList *out) {
         break;
     case 12: case 13:                             /* ice plains / mountains */
         if (cat == CAT_CREATURE) { out->n = 0; add(out, "rabbit", 10, 2, 3); add(out, "polar_bear", 1, 1, 2); }
-        if (cat == CAT_MONSTER) { remove_named(out, "skeleton"); add(out, "stray", 80, 4, 4); add(out, "skeleton", 20, 4, 4); }
+        /* BiomeSnow: the skeleton entry is re-added first, then the stray (audit: the other order) */
+        if (cat == CAT_MONSTER) { remove_named(out, "skeleton"); add(out, "skeleton", 20, 4, 4); add(out, "stray", 80, 4, 4); }
         break;
     case 21: case 22: case 23:                    /* jungle */
-        if (cat == CAT_MONSTER) add(out, "ocelot", 2, 1, 1);
+        if (cat == CAT_MONSTER && biome != 23 && biome != 151) add(out, "ocelot", 2, 1, 1);   /* BiomeJungle: not the edges */
         if (cat == CAT_CREATURE) { add(out, "parrot", 40, 1, 2); add(out, "chicken", 10, 4, 4); }
         break;
     case 35: case 36:                             /* savanna */
         if (cat == CAT_CREATURE) { add(out, "horse", 1, 2, 6); add(out, "donkey", 1, 1, 1); }
+        if (cat == CAT_CREATURE && biome == 36) add(out, "llama", 8, 4, 4);   /* BiomeSavanna: base height above 1.1 */
         break;
     default: break;
     }
@@ -310,14 +310,15 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                     const EntityVT *vt = entity_vt(e);
                     if (vt->can_spawn_here(e) && vt->is_not_colliding(e)) {
                         entity_after_spawn_init_group(e, &group);
+                        int failed = 0;
                         if (vt->is_not_colliding(e)) {
                             spawned++;
                             world_add_entity(w, e);
                         } else {
-                            entity_free(e);
-                            e = NULL;
+                            failed = 1;   /* setDead: the entity still answers getMaxSpawnedInChunk (audit: 4) */
                         }
-                        int max = e ? vt->max_spawned_in_chunk(e) : 4;
+                        int max = vt->max_spawned_in_chunk(e);
+                        if (failed) entity_free(e);
                         if (spawned >= max) { done_chunk = 1; break; }
                     } else {
                         entity_free(e);
@@ -403,6 +404,7 @@ void mob_spawner_init(MobSpawnerLogic *s) {
     s->min_delay = 200; s->max_delay = 800; s->spawn_count = 4;
     s->max_nearby = 6; s->activating_range = 16; s->spawn_range = 4;
     s->spawn_data = nbt_new(TAG_COMPOUND, "SpawnData");
+    nbt_set_string(s->spawn_data, "id", "minecraft:pig");   /* new WeightedSpawnerEntity(): {id: "minecraft:pig"} */
     s->spawn_weight = 1;
 }
 
@@ -438,7 +440,8 @@ static void spawner_pick_potential(MobSpawnerLogic *s, World *w) {
 }
 
 void mob_spawner_read(MobSpawnerLogic *s, const Nbt *t, World *w) {
-    s->spawn_delay = (int)(int16_t)nbt_int(t, "Delay", s->spawn_delay);
+    /* NBTTagCompound.getShort returns 0 for a missing key, so these read 0, not the current value */
+    s->spawn_delay = (int)(int16_t)nbt_int(t, "Delay", 0);
     nbt_free(s->potentials); s->potentials = NULL;
     const Nbt *sp = nbt_get(t, "SpawnPotentials");
     if (sp && sp->type == TAG_LIST) s->potentials = nbt_clone(sp);
@@ -452,12 +455,12 @@ void mob_spawner_read(MobSpawnerLogic *s, const Nbt *t, World *w) {
     }
     if (nbt_has(t, "MinSpawnDelay")) {
         s->min_delay = (int)(int16_t)nbt_int(t, "MinSpawnDelay", s->min_delay);
-        s->max_delay = (int)(int16_t)nbt_int(t, "MaxSpawnDelay", s->max_delay);
-        s->spawn_count = (int)(int16_t)nbt_int(t, "SpawnCount", s->spawn_count);
+        s->max_delay = (int)(int16_t)nbt_int(t, "MaxSpawnDelay", 0);
+        s->spawn_count = (int)(int16_t)nbt_int(t, "SpawnCount", 0);
     }
     if (nbt_has(t, "MaxNearbyEntities")) {
         s->max_nearby = (int)(int16_t)nbt_int(t, "MaxNearbyEntities", s->max_nearby);
-        s->activating_range = (int)(int16_t)nbt_int(t, "RequiredPlayerRange", s->activating_range);
+        s->activating_range = (int)(int16_t)nbt_int(t, "RequiredPlayerRange", 0);
     }
     if (nbt_has(t, "SpawnRange")) s->spawn_range = (int)(int16_t)nbt_int(t, "SpawnRange", s->spawn_range);
 }
@@ -492,40 +495,80 @@ static void spawner_reset_timer(MobSpawnerLogic *s, World *w) {
     spawner_pick_potential(s, w);
 }
 
+/* AnvilChunkLoader.readWorldEntityPos(tag, world, x, y, z, false): the entity (with its own rotation) and, recursively,
+ * its "Passengers" at the same spot, not yet in the world */
+static Entity *spawner_read_entity(World *w, const Nbt *tag, double x, double y, double z) {
+    Entity *e = entity_create_from_nbt(w, tag, 0);
+    if (!e) return NULL;
+    if (e->type && (e->type->flags & ETF_UNKNOWN)) { entity_free(e); return NULL; }
+    entity_set_location_and_angles(e, x, y, z, e->rotationYaw, e->rotationPitch);
+    return e;
+}
+
+/* AnvilChunkLoader.spawnEntity: the entity, then its passengers (each riding it), recursively */
+static void spawner_spawn_with_passengers(World *w, Entity *e, const Nbt *tag, double x, double y, double z) {
+    world_add_entity(w, e);
+    const Nbt *pl = nbt_get(tag, "Passengers");
+    if (!pl || pl->type != TAG_LIST) return;
+    for (int i = 0; i < pl->count; i++) {
+        Entity *p = spawner_read_entity(w, pl->children[i], x, y, z);
+        if (!p) continue;
+        spawner_spawn_with_passengers(w, p, pl->children[i], x, y, z);
+        entity_start_riding(p, e, 1);
+    }
+}
+
+/* World.getEntitiesWithinAABB(entity.getClass(), box): instances of the class, subclasses included (a zombie spawner
+ * counts husks, zombie villagers and pigmen; spiders count cave spiders; slimes magma cubes; cows mooshrooms;
+ * guardians elder guardians) */
+static int spawner_is_instance(const Entity *o, const EntityType *t) {
+    if (!o->type || o->kind == ENT_PLAYER) return 0;
+    if (o->type == t) return 1;
+    static const char *const SUB[][2] = {
+        {"zombie", "husk"}, {"zombie", "zombie_villager"}, {"zombie", "zombie_pigman"}, {"spider", "cave_spider"},
+        {"slime", "magma_cube"}, {"cow", "mooshroom"}, {"guardian", "elder_guardian"},
+    };
+    for (size_t i = 0; i < sizeof SUB / sizeof SUB[0]; i++)
+        if (entity_is_type(o, SUB[i][1]) && !strncmp(t->name, "minecraft:", 10) && !strcmp(t->name + 10, SUB[i][0])) return 1;
+    return 0;
+}
+
+/* MobSpawnerBaseLogic.updateSpawner (server side). audit: a cart without SpawnData spawned nothing (vanilla: a pig), the
+ * yaw was rolled before the nearby count (vanilla: after), at most 64 neighbours were counted, only the exact type
+ * counted, and SpawnData passengers were not spawned */
 void mob_spawner_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz) {
     if (!world_is_any_player_within(w, bx + 0.5, by + 0.5, bz + 0.5, s->activating_range)) return;
     if (s->spawn_delay == -1) spawner_reset_timer(s, w);
     if (s->spawn_delay > 0) { s->spawn_delay--; return; }
-    const char *id = s->spawn_data ? nbt_string(s->spawn_data, "id", NULL) : NULL;
-    if (!id || !*id) return;
-    const EntityType *type = entity_type_by_name(id);
-    if (!type) return;
-    /* the "SpawnData holds nothing but id" case gets onInitialSpawn (getSize() == 1) */
-    int only_id = s->spawn_data->count == 1;
     int any = 0;
-    const Nbt *pos = nbt_get(s->spawn_data, "Pos");
-    int pn = pos && pos->type == TAG_LIST ? pos->count : 0;
     for (int i = 0; i < s->spawn_count; i++) {
+        const Nbt *pos = nbt_get(s->spawn_data, "Pos");
+        int pn = pos && pos->type == TAG_LIST && pos->list_type == TAG_DOUBLE ? pos->count : 0;   /* getTagList("Pos", 6) */
         double x = pn >= 1 ? pos->children[0]->v.d : (double)bx + (jr_next_double(&w->rand) - jr_next_double(&w->rand)) * (double)s->spawn_range + 0.5;
         double y = pn >= 2 ? pos->children[1]->v.d : (double)(by + jr_next_int_n(&w->rand, 3) - 1);
         double z = pn >= 3 ? pos->children[2]->v.d : (double)bz + (jr_next_double(&w->rand) - jr_next_double(&w->rand)) * (double)s->spawn_range + 0.5;
-        Entity *e = entity_create_from_nbt(w, s->spawn_data, 0);
+        const char *id = nbt_string(s->spawn_data, "id", NULL);
+        const EntityType *type = id ? entity_type_by_name(id) : NULL;
+        Entity *e = type ? spawner_read_entity(w, s->spawn_data, x, y, z) : NULL;
         if (!e) return;
-        entity_set_location_and_angles(e, x, y, z, jr_next_float(&w->rand) * 360.0f, 0.0f);
-        /* getEntitiesWithinAABB(entity.getClass(), box.grow(spawnRange)).size() >= maxNearbyEntities */
         AABB box = aabb_grow(aabb(bx, by, bz, bx + 1, by + 1, bz + 1), s->spawn_range, s->spawn_range, s->spawn_range);
-        Entity *list[64];
-        int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 64), near = 0;
-        for (int k = 0; k < n; k++) if (list[k]->type == type) near++;
+        int near = 0;
+        for (int k = 0; k < world_entity_count(w); k++) {
+            Entity *o = world_entity_at(w, k);
+            if (!o->isDead && aabb_intersects(o->bb, box) && spawner_is_instance(o, e->type)) near++;
+        }
         if (near >= s->max_nearby) { entity_free(e); spawner_reset_timer(s, w); return; }
-        if (e->lv && e->lv->is_mob) {
+        entity_set_location_and_angles(e, e->posX, e->posY, e->posZ, jr_next_float(&w->rand) * 360.0f, 0.0f);
+        int mob = e->lv && e->lv->is_mob;
+        if (mob) {
             const EntityVT *vt = entity_vt(e);
             if (!vt->can_spawn_here(e) || !vt->is_not_colliding(e)) { entity_free(e); continue; }
-            if (only_id) vt->on_initial_spawn(e, difficulty_clamped_at(w, (int)e->posX, (int)e->posY, (int)e->posZ));
+            const Nbt *idt = nbt_get(s->spawn_data, "id");
+            if (s->spawn_data->count == 1 && idt && idt->type == TAG_STRING) entity_after_spawn_init(e);
         }
-        world_add_entity(w, e);
+        spawner_spawn_with_passengers(w, e, s->spawn_data, x, y, z);
         world_play_event(w, NULL, 2004, bx, by, bz, 0);
-        if (e->lv) living_spawn_explosion_particles(e);
+        if (mob) living_spawn_explosion_particles(e);
         any = 1;
     }
     if (any) spawner_reset_timer(s, w);

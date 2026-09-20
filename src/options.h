@@ -19,6 +19,14 @@ typedef struct KeyBinding {
     int press_time;         /* pending presses (KeyBinding.isPressed consumes one) */
 } KeyBinding;
 
+#define OPT_MAX_PACKS 64
+
+/* TutorialSteps, in enum order */
+enum { TUTORIAL_MOVEMENT, TUTORIAL_FIND_TREE, TUTORIAL_PUNCH_TREE, TUTORIAL_OPEN_INVENTORY, TUTORIAL_CRAFT_PLANKS,
+       TUTORIAL_NONE };
+extern const char *const TUTORIAL_STEP_NAMES[6];
+extern const char *const MODEL_PART_NAMES[7];
+
 typedef struct Options {
     int invert_mouse;
     float mouse_sensitivity;
@@ -43,9 +51,23 @@ typedef struct Options {
     int show_subtitles, auto_jump;
     int hide_server_address;   /* GameSettings.hideServerAddress (options.txt only; the LAN list hides addresses) */
     float sound_volume[10];
+    /* the remaining GameSettings fields, saved in vanilla's order (saveOptions) */
+    float saturation;
+    int anaglyph, fbo_enable, snooper_enabled, use_vbo, touchscreen, override_width, override_height;
+    int use_native_transport, realms_notifications, enable_weak_attacks;
+    int narrator;              /* GameSettings.narrator: 0 off, 1 all, 2 chat, 3 system */
+    int tutorial_step;         /* TutorialSteps ordinal: 0 movement .. 4 craft_planks, 5 none */
+    int model_parts[7];        /* EnumPlayerModelParts: cape, jacket, left_sleeve, right_sleeve, left_pants_leg,
+                                  right_pants_leg, hat */
+    char last_server[256];
+    /* resourcePacks / incompatibleResourcePacks: pack file names, bottom of the stack first (JSON lists in
+     * options.txt) */
+    char resource_packs[OPT_MAX_PACKS][256];
+    int resource_pack_count;
+    char incompatible_packs[OPT_MAX_PACKS][256];
+    int incompatible_pack_count;
     int third_person_view;  /* not saved */
     int show_debug_info, hide_gui, smooth_camera;
-    char extra[8192];       /* unknown lines preserved verbatim */
     KeyBinding keys[KB_COUNT];
 } Options;
 
@@ -55,12 +77,17 @@ void options_defaults(Options *o);
 void options_load(Options *o, const char *path);
 void options_save(const Options *o, const char *path);
 float options_fov_degrees(const Options *o);
+/* Float.toString (e.g. 1.0, 0.44366196, 1.0E-4) */
+void options_java_float(float f, char *out, int n);
+/* Gson.toJson(List<String>) with Gson's default HTML-safe escaping, e.g. ["a.zip","b=c"] */
+void options_json_list(char (*items)[256], int count, char *out, int n);
 /* KeyBinding.onTick / setKeyBindState */
 void keys_on_press(Options *o, int code);
 void keys_set_state(Options *o, int code, int down);
 int  key_is_pressed(Options *o, KeyBindId k);   /* consumes one press */
 int  key_is_down(const Options *o, KeyBindId k);
 void keys_unpress_all(Options *o);
-const char *key_display_name(int code);
+const char *key_display_name(int code);                /* GameSettings.getKeyDisplayString */
+extern const char *(*options_translate)(const char *key);  /* I18n.format for the mouse button names (set by gui.c) */
 
 #endif

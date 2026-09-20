@@ -55,6 +55,7 @@ static struct {
     int grabbed;
     int clip_active;
     long raw_dx, raw_dy;
+    int abs_device;         /* the last raw mouse packet carried an absolute position, not a delta */
     int have_abs;
     long last_abs_x, last_abs_y;
 
@@ -330,16 +331,26 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             GetRawInputData((HRAWINPUT)lp, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
             raw.header.dwType == RIM_TYPEMOUSE) {
             if (raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
-                /* remote desktop / tablets: convert absolute positions to deltas */
+                /* Remote desktop, virtual machines and tablets report where the pointer is rather than how far it
+                 * moved, so the delta is the difference between consecutive reports. plat_mouse_delta pulls the
+                 * cursor back to the middle of the window before it reaches an edge, which keeps the pointer from
+                 * running out of screen part way through a turn; that warp shows up here as one large jump, so
+                 * steps bigger than a quarter of the screen re-baseline instead of turning the view. */
                 int vd = (raw.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
                 int sw = GetSystemMetrics(vd ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
                 int sh = GetSystemMetrics(vd ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
                 long ax = (long)((double)raw.data.mouse.lLastX / 65535.0 * sw);
                 long ay = (long)((double)raw.data.mouse.lLastY / 65535.0 * sh);
-                if (W.have_abs) { W.raw_dx += ax - W.last_abs_x; W.raw_dy += ay - W.last_abs_y; }
-                W.last_abs_x = ax; W.last_abs_y = ay;
+                if (W.have_abs) {
+                    long dx = ax - W.last_abs_x, dy = ay - W.last_abs_y;
+                    if (labs(dx) < sw / 4 && labs(dy) < sh / 4) { W.raw_dx += dx; W.raw_dy += dy; }
+                }
+                W.last_abs_x = ax;
+                W.last_abs_y = ay;
                 W.have_abs = 1;
+                W.abs_device = 1;
             } else {
+                W.abs_device = 0;
                 W.raw_dx += raw.data.mouse.lLastX;
                 W.raw_dy += raw.data.mouse.lLastY;
             }
@@ -578,6 +589,15 @@ void plat_set_vsync(int on) {
     if (W.swap_interval) W.swap_interval(on ? 1 : 0);
 }
 
+/* An OpenGL entry point above 1.1. wglGetProcAddress only resolves extension functions, so fall back to the
+ * opengl32 export table for anything that is actually part of the 1.1 DLL. */
+void *plat_gl_proc(const char *name) {
+    PROC p = wglGetProcAddress(name);
+    if (valid_proc(p)) return (void *)p;
+    HMODULE m = GetModuleHandleA("opengl32.dll");
+    return m ? (void *)GetProcAddress(m, name) : NULL;
+}
+
 void plat_set_fullscreen(int on) {
     on = on ? 1 : 0;
     if (!W.hwnd || on == W.fullscreen) return;
@@ -639,6 +659,18 @@ void plat_grab_mouse(int grab) {
 
 void plat_mouse_delta(int *dx, int *dy) {
     if (W.grabbed && W.focused) {
+        /* An absolute-position device (remote desktop, a VM, a tablet) can only travel as far as the screen, so a
+         * long turn runs out of room: the view stops part way and will not tilt all the way up. Pull the cursor
+         * back to the middle of the window once it leaves the central half, well before the clip rectangle stops
+         * it, so there is always at least a quarter of the window of travel left in every direction. The deltas
+         * themselves still come from the raw stream in WM_INPUT, which ignores the resulting jump. */
+        if (W.abs_device) {
+            POINT p;
+            int mx = W.width / 4, my = W.height / 4;
+            if (GetCursorPos(&p) && ScreenToClient(W.hwnd, &p) &&
+                (p.x < mx || p.x > W.width - mx || p.y < my || p.y > W.height - my))
+                recenter_cursor();
+        }
         if (dx) *dx = (int)W.raw_dx;
         if (dy) *dy = (int)W.raw_dy;
     } else {
@@ -725,4 +757,38 @@ void plat_clipboard_set(const char *utf8) {
     EmptyClipboard();
     if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
     CloseClipboard();
+}
+
+/* "scheme:" in the RFC 3986 sense, and at least two characters so a drive letter ("C:\...") is not one */
+static int has_url_scheme(const char *s) {
+    const char *p = s;
+    if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z'))) return 0;
+    for (p++; (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+              *p == '+' || *p == '.' || *p == '-'; p++) {}
+    return *p == ':' && p - s > 1;
+}
+
+/* OpenGlHelper.openFile ("cmd.exe /C start") / Desktop.browse: ShellExecuteA with the "open" verb. shell32 is loaded on
+ * first use, so neither the game nor the tests have to link it. */
+int plat_open_url(const char *target) {
+    typedef HINSTANCE (WINAPI *ShellExecuteAFn)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, INT);
+    static ShellExecuteAFn shell_execute;
+    char full[MAX_PATH * 2];
+    if (!target || !*target) return 0;
+    /* OpenGlHelper.openFile starts from file.getAbsolutePath(). The callers hand us paths like
+     * "./1.12.2/resourcepacks", and the shell opens neither a relative nor a forward-slashed one: make it absolute
+     * and native first. Anything carrying a URL scheme (http:, https:, mailto:) goes through untouched. */
+    if (!has_url_scheme(target) && _fullpath(full, target, sizeof full)) {
+        for (char *q = full; *q; q++) if (*q == '/') *q = '\\';
+        target = full;
+    }
+    if (!shell_execute) {
+        HMODULE m = LoadLibraryA("shell32.dll");
+        FARPROC p = m ? GetProcAddress(m, "ShellExecuteA") : NULL;
+        if (p) shell_execute = (ShellExecuteAFn)(void *)p;
+    }
+    if (!shell_execute) { log_warn("platform: ShellExecuteA unavailable, cannot open %s", target); return 0; }
+    INT_PTR r = (INT_PTR)shell_execute(NULL, "open", target, NULL, NULL, SW_SHOWNORMAL);
+    if (r <= 32) { log_warn("platform: could not open %s (error %d)", target, (int)r); return 0; }
+    return 1;
 }

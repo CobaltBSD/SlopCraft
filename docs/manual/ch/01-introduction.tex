@@ -3,8 +3,9 @@
 
 \section{What this program is}
 
-SlopCraft plays Minecraft 1.12.2 worlds. It opens the vanilla game directory, reads the client jar for textures,
-block models, blockstate definitions, loot tables, recipes and language files, reads the asset index for sounds, and
+SlopCraft plays Minecraft 1.12.2 worlds. It opens the vanilla game directory, reads the default resources imported once
+from the client jar (textures, block models, blockstate definitions, loot tables, recipes and language files; no jar
+is read at run time), reads the asset index for sounds, and
 loads and saves ordinary 1.12.2 saves: Anvil region files, \src{level.dat}, player data, map items, advancement and
 statistics files. A world created by the Java client can be opened here and then opened again in the Java client.
 

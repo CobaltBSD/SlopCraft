@@ -1,0 +1,15 @@
+40 cmd /gamemode 0
+45 cmd /time set 1000
+50 cmd /give @p water_bucket
+55 cmd /give @p iron_chestplate
+60 look 0 90
+140 down 1
+142 up 1
+170 shot water.png
+175 key 3
+180 look 0 -80
+190 down 1
+192 up 1
+200 key 18
+220 shot inv.png
+230 quit

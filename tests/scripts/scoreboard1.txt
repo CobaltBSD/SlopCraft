@@ -1,0 +1,40 @@
+40 cmd /gamemode creative
+42 cmd /time set day
+44 cmd /tp @p 0.5 ~ 0.5 0 0
+50 cmd /scoreboard objectives add kills dummy Mob Kills
+52 cmd /scoreboard players set Alice kills 5
+54 cmd /scoreboard players set Bob kills 3
+56 cmd /scoreboard players set Player kills 7
+58 cmd /scoreboard players set #hidden kills 99
+60 cmd /scoreboard objectives setdisplay sidebar kills
+62 cmd /scoreboard teams add red Red
+64 cmd /scoreboard teams option red color red
+66 cmd /scoreboard teams join red Bob
+68 cmd /scoreboard objectives add hp health Health
+70 cmd /scoreboard objectives setdisplay list hp
+72 cmd /summon zombie ~ ~ ~4 {CustomName:"Zed",CustomNameVisible:1b,NoAI:1b}
+74 cmd /scoreboard teams join red @e[type=zombie]
+76 cmd /summon zombie ~2 ~ ~4 {CustomName:"Hid",CustomNameVisible:1b,NoAI:1b,Tags:["hid"]}
+78 cmd /scoreboard teams add hide
+80 cmd /scoreboard teams option hide nametagVisibility never
+82 cmd /scoreboard teams join hide @e[tag=hid]
+84 cmd /say hello from the team
+86 cmd /scoreboard teams join red Player
+88 cmd /say now on red
+100 mouse 427 155
+101 down 0
+102 up 0
+120 shot build/cmd/sb_sidebar.png
+130 key 15
+140 shot build/cmd/sb_tab.png
+142 keyup 15
+150 cmd /scoreboard objectives setdisplay list kills
+160 key 15
+170 shot build/cmd/sb_tab_int.png
+172 keyup 15
+180 cmd /scoreboard teams option red color blue
+182 cmd /scoreboard objectives add blueside dummy Blue Side
+184 cmd /scoreboard players set Zed blueside 1
+186 cmd /scoreboard objectives setdisplay sidebar.team.blue blueside
+200 shot build/cmd/sb_teamside.png
+210 quit

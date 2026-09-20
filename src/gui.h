@@ -20,7 +20,9 @@ void font_trim(const char *s, int width, char *out, int out_len);
 int  font_wrap(const char *s, int width, char *out, int out_len);
 
 /* ---- I18n (lang/en_us.lang or selected language) ---- */
-void i18n_load(const char *lang);
+void i18n_load(const char *lang);                                        /* also re-reads on a resource reload */
+int  i18n_is_unicode(void);                                               /* Locale.isUnicode */
+int  gui_is_unicode(void);                                                /* Minecraft.isUnicode (+ forceUnicodeFont) */
 const char *i18n(const char *key);                                        /* returns key if missing */
 const char *i18n_fmt(const char *key, ...);                               /* %s/%d/%1$s formats; static rotating buffer */
 
@@ -97,6 +99,17 @@ Screen *screen_sleep_mp(void);
 /* RecipeToast.addOrUpdate (gui_advancements.c): "New Recipes Unlocked!" toast cycling through the unlocked outputs.
  * advancements.c calls it where a recipe becomes unlocked (adv_trigger_recipe_unlocked). */
 void toasts_add_recipe(int item_id, int damage);
+/* SystemToast.addOrUpdate (type: 0 TUTORIAL_HINT, 1 NARRATOR_TOGGLE); subtitle may be NULL */
+enum { SYSTEM_TOAST_TUTORIAL_HINT, SYSTEM_TOAST_NARRATOR_TOGGLE };
+void toasts_system(int type, const char *title, const char *subtitle);
+/* TutorialToast (icon: 0 MOVEMENT_KEYS, 1 MOUSE, 2 TREE, 3 RECIPE_BOOK, 4 WOODEN_PLANKS) queued on the GuiToast; the
+ * handle drives TutorialToast.hide / setProgress while the toast is queued or visible */
+enum { TOAST_ICON_MOVEMENT_KEYS, TOAST_ICON_MOUSE, TOAST_ICON_TREE, TOAST_ICON_RECIPE_BOOK, TOAST_ICON_WOODEN_PLANKS };
+int  toasts_add_tutorial(int icon, const char *title, const char *subtitle, int has_progress);
+void toasts_tutorial_hide(int id);
+void toasts_tutorial_progress(int id, float progress);
+int  toasts_tutorial_visible(int id);   /* still queued or on screen (tests) */
+int  toasts_queued_count(void);         /* visible + queued toasts (tests) */
 
 /* ---- GuiSpectator + SpectatorMenu (gui_spectator.c). game.c routes spectator input here (Minecraft.java):
  *   processKeyBinds, hotbar key i while spectating      : gui_spectator_hotbar_selected(i);   (instead of current_item)
@@ -115,6 +128,24 @@ int  gui_spectator_selected_slot(void);
 int  gui_spectator_page(void);
 const char *gui_spectator_slot_name(int slot);
 int  gui_spectator_slot_enabled(int slot);
+
+/* ---- resource packs (gui_resourcepacks.c) ---- */
+void resourcepacks_init(Game *g);          /* new ResourcePackRepository: the packs selected in options.txt */
+void game_refresh_resources(Game *g);      /* Minecraft.refreshResources: every resource listener reloads */
+
+/* ---- Tutorial (tutorial.c; see its header for the vanilla call sites) ---- */
+void tutorial_update(Game *g);
+void tutorial_handle_movement(int forward, int back, int left, int right, int jump);
+void tutorial_handle_mouse(int dx, int dy);
+void tutorial_on_mouse_hover(Game *g);
+void tutorial_on_hit_block(World *w, int x, int y, int z, BState state, float progress);
+void tutorial_open_inventory(void);
+void tutorial_handle_set_slot(const ItemStack *st);
+void tutorial_client_stats_updated(void);        /* SPacketStatistics reached the client's StatisticsManager */
+int  tutorial_current_step(void);                 /* TutorialSteps ordinal of the running step, -1 none */
+void tutorial_set_step(int step);                 /* Tutorial.setStep */
+void tutorial_sp_resync(Player *p);               /* single player: a click changed slots (no SPacketSetSlot) */
+void tutorial_sp_detect_changes(Player *p);       /* single player: detectAndSendChanges after the server tick */
 
 /* ---- GuiSubtitleOverlay (gui_subtitle.c): registers itself with sound.c while "Show Subtitles" is on ---- */
 void gui_subtitles_draw(Game *g);

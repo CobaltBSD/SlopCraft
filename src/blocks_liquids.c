@@ -101,7 +101,9 @@ static int causes_downward_current(const Material *m, World *w, int x, int y, in
     if (b->material == m) return 0;
     if (f == FACE_UP) return 1;
     if (b->material == &MAT_ICE) return 0;
-    int exc = block_is_exception_for_attaching(b) || (b->cls->java_name && !strcmp(b->cls->java_name, "BlockStairs"));
+    /* isExceptBlockForAttachWithPiston, not the plain isExceptionBlockForAttaching: pistons count too */
+    int exc = block_is_exception_for_attaching(b) || b->id == ID_PISTON || b->id == ID_STICKY_PISTON ||
+              b->id == ID_PISTON_HEAD || (b->cls->java_name && !strcmp(b->cls->java_name, "BlockStairs"));
     return !exc && b->cls->face_shape(b, s, w, x, y, z, f) == SHAPE_SOLID;
 }
 

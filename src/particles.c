@@ -52,7 +52,9 @@ enum {
     PK_FOOTSTEP,         /* ParticleFootStep */
     PK_FW_STARTER,       /* ParticleFirework.Starter (emitter, draws nothing) */
     PK_FW_OVERLAY,       /* ParticleFirework.Overlay (the flash) */
-    PK_NONE              /* spawned but never drawn (ITEM_TAKE, MOB_APPEARANCE) */
+    PK_ITEM_PICKUP,      /* ParticleItemPickup: the collected entity flying into the collector */
+    PK_MOB_APPEARANCE,   /* ParticleMobAppearance: the elder guardian face */
+    PK_NONE              /* spawned but never drawn */
 };
 
 typedef struct {
@@ -82,6 +84,10 @@ typedef struct {
     uint8_t expired;
     uint8_t trail, twinkle;                /* ParticleFirework.Spark */
     int fw_slot;                           /* ParticleFirework.Starter: index into fw_rockets */
+    Entity *snap;                          /* ParticleItemPickup: copy of the collected entity (owned) */
+    int target_id;                         /* ParticleItemPickup: the collector */
+    double tx, ty, tz, ltx, lty, ltz;      /* the collector's pos / lastTickPos when last seen */
+    float y_off;                           /* ParticleItemPickup.yOffset */
 } Particle;
 
 /* the Explosions list of a rocket being shown by a Starter, copied out of the NBT */
@@ -95,15 +101,36 @@ static FwRocket fw_rockets[32];
 
 float liquid_height_percent(int level);   /* blocks_liquids.c */
 
-#define MAX_PARTICLES 4000
-static Particle parts[MAX_PARTICLES];
-static int part_count;
+/* ParticleManager.fxLayers: every live particle in one array in insertion order; the layer and depth list a particle
+ * belongs to (list_of) decide the draw passes and the 16384-per-list cap. New particles wait in the queue
+ * (ParticleManager.queue) until the end of the next particles_tick, so they are neither ticked nor drawn before. */
+#define LIST_CAP 16384
+static Particle *parts;
+static int part_count, part_cap;
+static Particle *pqueue;
+static int queue_count, queue_cap;
+/* ParticleManager.particleEmitters */
+typedef struct { int entity_id, type, age, lifetime; double x, min_y, z; float width, height; } Emitter;
+static Emitter *emitters;
+static int emitter_count, emitter_cap;
 static JRandom prand;
 static int prand_ready;
 /* camera position cached by particles_render, used for RenderGlobal.spawnParticle0's 32-block range cull */
 static double cam_px, cam_py, cam_pz;
 static float cam_yaw;
 static int cam_valid;
+static Player *cam_player;   /* the viewer of the last frame: range checks use its render view entity's position */
+
+/* RenderGlobal.spawnParticle0 / WorldClient.playSound: the render view entity's current position */
+static int view_pos(double *x, double *y, double *z) {
+    if (cam_player) {
+        Entity *v = rw_view_entity(cam_player);
+        if (v) { *x = v->posX; *y = v->posY; *z = v->posZ; return 1; }
+    }
+    if (!cam_valid) return 0;
+    *x = cam_px; *y = cam_py; *z = cam_pz;
+    return 1;
+}
 
 static void prand_init(void) { if (!prand_ready) { jr_seed(&prand, 42); prand_ready = 1; } }
 static double rnd(void) { prand_init(); return jr_next_double(&prand); }
@@ -113,10 +140,12 @@ static float rndf(void) { prand_init(); return jr_next_float(&prand); }
 
 /* Particle(World, x, y, z): no motion, jitter/scale/maxAge randomisation, 0.2x0.2 box. */
 static Particle *new_particle3(double x, double y, double z) {
-    Particle *p;
     prand_init();
-    if (part_count < MAX_PARTICLES) p = &parts[part_count++];
-    else p = &parts[jr_next_int_n(&prand, MAX_PARTICLES)];
+    if (queue_count == queue_cap) {
+        queue_cap = queue_cap ? queue_cap * 2 : 256;
+        pqueue = xrealloc(pqueue, sizeof *pqueue * (size_t)queue_cap);
+    }
+    Particle *p = &pqueue[queue_count++];
     memset(p, 0, sizeof *p);
     p->x = p->px = x; p->y = p->py = y; p->z = p->pz = z;
     p->r = p->g = p->b = p->a = 1.0f;
@@ -202,12 +231,58 @@ void particles_add_block_hit(World *w, int x, int y, int z, Facing face) {
     }
     Particle *p = add_digging(w, px, py, pz, 0, 0, 0, b->cls->actual_state(b, s, w, x, y, z), x, y, z, 0);
     /* multiplyVelocity(0.2f).multipleParticleScaleBy(0.6f) */
-    p->mx *= 0.2; p->my = (p->my - 0.1) * 0.2 + 0.1; p->mz *= 0.2;
+    p->mx *= (double)0.2f; p->my = (p->my - (double)0.1f) * (double)0.2f + (double)0.1f; p->mz *= (double)0.2f;
     p->scale *= 0.6f;
     set_size(p, 0.2f * 0.6f, 0.2f * 0.6f);
 }
 
 /* ------------------------------------------------------------------ spawn */
+
+/* World.getClosestPlayer(x, y, z, distance, false): the nearest player within distance (spectators count) */
+static Entity *closest_player(World *w, double x, double y, double z, double dist) {
+    Entity *best = NULL;
+    double bd = -1.0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind != ENT_PLAYER || e->isDead) continue;
+        double dx = e->posX - x, dy = e->posY - y, dz = e->posZ - z, d = dx * dx + dy * dy + dz * dz;
+        if ((dist < 0.0 || d < dist * dist) && (bd == -1.0 || d < bd)) { bd = d; best = e; }
+    }
+    return best;
+}
+
+/* the item / orb / arrow a pickup spawned ITEM_TAKE for: the entity standing exactly at (x, y, z) */
+static Entity *find_collected(World *w, double x, double y, double z, int collector) {
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->id == collector || e->kind == ENT_PLAYER) continue;
+        if (e->posX == x && e->posY == y && e->posZ == z) return e;
+    }
+    return NULL;
+}
+
+/* a detached copy of a collected entity for ParticleItemPickup: the per-type state and the stack are duplicated,
+ * links to other entities and NBT are dropped; count > 0 is the number of items taken (SPacketCollectItem amount) */
+static Entity *snapshot_entity(const Entity *src, int count) {
+    Entity *e = xmalloc(sizeof *e);
+    *e = *src;
+    e->raw_nbt = NULL;
+    e->custom_name = NULL;
+    e->lv = NULL;
+    e->riding = NULL;
+    memset(e->passengers, 0, sizeof e->passengers);
+    e->passenger_count = 0;
+    e->player = NULL;
+    e->item = stack_copy(&src->item);
+    if (count > 0 && e->kind == ENT_ITEM) e->item.count = count;
+    e->data = NULL;
+    if (src->data && src->type && src->type->data_size) {
+        e->data = xmalloc(src->type->data_size);
+        memcpy(e->data, src->data, src->type->data_size);
+    }
+    e->isDead = 0;
+    return e;
+}
 
 /* EnumParticleTypes.shouldIgnoreRange */
 static int ignores_range(int type) {
@@ -315,16 +390,18 @@ static void fw_burst(const Particle *st, int ei) {
 /* WorldClient.playSound(..., distanceDelay = true): beyond 10 blocks the sound arrives sqrt(d)/40 seconds late */
 static void fw_sound(const char *ev, const Particle *p, float pitch) {
     int delay = 0;
-    if (cam_valid) {
-        double dx = cam_px - p->x, dy = cam_py - p->y, dz = cam_pz - p->z, d = dx * dx + dy * dy + dz * dz;
+    double vx, vy, vz;
+    if (view_pos(&vx, &vy, &vz)) {
+        double dx = vx - p->x, dy = vy - p->y, dz = vz - p->z, d = dx * dx + dy * dy + dz * dz;
         if (d > 100.0) delay = (int)(sqrt(d) / 40.0 * 20.0);
     }
     sound_play_delayed(ev, SC_AMBIENT, (float)p->x, (float)p->y, (float)p->z, 20.0f, pitch, delay);
 }
 
 static int fw_far(const Particle *p) {
-    if (!cam_valid) return 1;
-    double dx = cam_px - p->x, dy = cam_py - p->y, dz = cam_pz - p->z;
+    double vx, vy, vz;
+    if (!view_pos(&vx, &vy, &vz)) return 1;
+    double dx = vx - p->x, dy = vy - p->y, dz = vz - p->z;
     return !(dx * dx + dy * dy + dz * dz < 256.0);
 }
 
@@ -409,10 +486,15 @@ void particles_firework(World *w, double x, double y, double z, double vx, doubl
 }
 
 void particles_spawn(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param) {
-    /* RenderGlobal.spawnParticle0: cull beyond 32 blocks and honour the particles option */
-    if (!ignores_range(type)) {
-        if (cam_valid) {
-            double dx = cam_px - x, dy = cam_py - y, dz = cam_pz - z;
+    /* RenderGlobal.spawnParticle0: cull beyond 32 blocks and honour the particles option, unless the type ignores the
+     * range or the caller asked for it (ignoreRange: SPacketParticles' long distance flag); ParticleItemPickup is
+     * added with addEffect directly, so neither applies to it */
+    int long_distance = (type & PT_FLAG_LONG_DISTANCE) != 0;
+    type &= ~PT_FLAG_LONG_DISTANCE;
+    if (!ignores_range(type) && !long_distance && type != PT_ITEM_TAKE) {
+        double vx0, vy0, vz0;
+        if (view_pos(&vx0, &vy0, &vz0)) {
+            double dx = vx0 - x, dy = vy0 - y, dz = vz0 - z;
             if (dx * dx + dy * dy + dz * dz > 1024.0) return;
         }
         if (particle_level_drops()) return;
@@ -461,7 +543,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
         float f = type == PT_SMOKE_LARGE ? 2.5f : 1.0f;
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_SMOKE;
-        p->mx = p->mx * 0.1 + vx; p->my = p->my * 0.1 + vy; p->mz = p->mz * 0.1 + vz;
+        p->mx = p->mx * (double)0.1f + vx; p->my = p->my * (double)0.1f + vy; p->mz = p->mz * (double)0.1f + vz;
         p->r = p->g = p->b = (float)(rnd() * (double)0.3f);
         p->scale *= 0.75f * f;
         p->o_size = p->scale;
@@ -514,7 +596,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_LAVA: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_LAVA;
-        p->mx *= 0.8; p->mz *= 0.8;
+        p->mx *= (double)0.8f; p->mz *= (double)0.8f;
         p->my = rndf() * 0.4f + 0.05f;
         p->scale *= rndf() * 2.0f + 0.2f;
         p->o_size = p->scale;
@@ -525,7 +607,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_REDSTONE: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_REDSTONE;
-        p->mx *= 0.1; p->my *= 0.1; p->mz *= 0.1;
+        p->mx *= (double)0.1f; p->my *= (double)0.1f; p->mz *= (double)0.1f;
         float cr = vx == 0.0 ? 1.0f : (float)vx, cg = (float)vy, cb = (float)vz;
         float f5 = rndf() * 0.4f + 0.6f;
         p->r = ((float)(rnd() * (double)0.2f) + 0.8f) * cr * f5;
@@ -539,7 +621,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_SNOW_SHOVEL: {
         Particle *p = new_particle6(x, y, z, vx, vy, vz);
         p->type = type; p->kind = PK_SNOW_SHOVEL;
-        p->mx = p->mx * 0.1 + vx; p->my = p->my * 0.1 + vy; p->mz = p->mz * 0.1 + vz;
+        p->mx = p->mx * (double)0.1f + vx; p->my = p->my * (double)0.1f + vy; p->mz = p->mz * (double)0.1f + vz;
         p->r = p->g = p->b = 1.0f - (float)(rnd() * (double)0.3f);
         p->scale *= 0.75f;
         p->o_size = p->scale;
@@ -549,7 +631,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_CLOUD: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_CLOUD;
-        p->mx = p->mx * 0.1 + vx; p->my = p->my * 0.1 + vy; p->mz = p->mz * 0.1 + vz;
+        p->mx = p->mx * (double)0.1f + vx; p->my = p->my * (double)0.1f + vy; p->mz = p->mz * (double)0.1f + vz;
         p->r = p->g = p->b = 1.0f - (float)(rnd() * (double)0.3f);
         p->scale *= 0.75f * 2.5f;
         p->o_size = p->scale;
@@ -559,7 +641,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_CRIT: case PT_CRIT_MAGIC: case PT_DAMAGE_INDICATOR: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_CRIT;
-        p->mx *= 0.1; p->my *= 0.1; p->mz *= 0.1;
+        p->mx *= (double)0.1f; p->my *= (double)0.1f; p->mz *= (double)0.1f;
         p->mx += vx * 0.4; p->my += (type == PT_DAMAGE_INDICATOR ? vy + 1.0 : vy) * 0.4; p->mz += vz * 0.4;
         p->r = p->g = p->b = (float)(rnd() * (double)0.3f + (double)0.6f);
         p->scale *= 0.75f;
@@ -573,7 +655,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_HEART: case PT_VILLAGER_ANGRY: {
         Particle *p = new_particle6(x, type == PT_VILLAGER_ANGRY ? y + 0.5 : y, z, 0, 0, 0);
         p->type = type; p->kind = PK_HEART;
-        p->mx *= 0.01; p->my *= 0.01; p->mz *= 0.01;
+        p->mx *= (double)0.01f; p->my *= (double)0.01f; p->mz *= (double)0.01f;
         p->my += 0.1;
         p->scale *= 0.75f * 2.0f;
         p->o_size = p->scale;
@@ -584,7 +666,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_NOTE: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_NOTE;
-        p->mx *= 0.01; p->my *= 0.01; p->mz *= 0.01;
+        p->mx *= (double)0.01f; p->my *= (double)0.01f; p->mz *= (double)0.01f;
         p->my += 0.2;
         float n = (float)vx;
         p->r = mh_sin((n + 0.0f) * 6.2831855f) * 0.65f + 0.35f;
@@ -625,8 +707,8 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_SPELL: case PT_SPELL_INSTANT: case PT_SPELL_MOB: case PT_SPELL_MOB_AMBIENT: case PT_SPELL_WITCH: {
         Particle *p = new_particle6(x, y, z, 0.5 - rnd(), vy, 0.5 - rnd());
         p->type = type; p->kind = PK_SPELL; p->disable_depth = 1;
-        p->my *= 0.2;
-        if (vx == 0.0 && vz == 0.0) { p->mx *= 0.1; p->mz *= 0.1; }
+        p->my *= (double)0.2f;
+        if (vx == 0.0 && vz == 0.0) { p->mx *= (double)0.1f; p->mz *= (double)0.1f; }
         p->scale *= 0.75f;
         p->max_age = (int)(8.0 / (rnd() * 0.8 + 0.2));
         p->tex_base = (type == PT_SPELL_INSTANT || type == PT_SPELL_WITCH) ? 144 : 128;
@@ -658,7 +740,7 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
         p->tex_index = 0;
         set_size(p, 0.02f, 0.02f);
         p->scale *= rndf() * 0.6f + 0.5f;
-        p->mx *= 0.02; p->my *= 0.02; p->mz *= 0.02;
+        p->mx *= (double)0.02f; p->my *= (double)0.02f; p->mz *= (double)0.02f;
         p->max_age = (int)(20.0 / (rnd() * 0.8 + 0.2));
         if (type == PT_VILLAGER_HAPPY) { p->tex_index = 82; p->r = p->g = p->b = 1.0f; }
         break;
@@ -678,14 +760,14 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     case PT_WATER_DROP: case PT_WATER_SPLASH: {
         Particle *p = new_particle6(x, y, z, 0, 0, 0);
         p->type = type; p->kind = PK_RAIN;
-        p->mx *= 0.3; p->my = rnd() * (double)0.2f + (double)0.1f; p->mz *= 0.3;
+        p->mx *= (double)0.3f; p->my = rnd() * (double)0.2f + (double)0.1f; p->mz *= (double)0.3f;
         p->tex_index = 19 + jr_next_int_n(&prand, 4);
         set_size(p, 0.01f, 0.01f);
         p->gravity = 0.06f;
         p->max_age = (int)(8.0 / (rnd() * 0.8 + 0.2));
         if (type == PT_WATER_SPLASH) {
             p->gravity = 0.04f;
-            p->tex_index = 19 + (p->tex_index - 19 + 1) % 4;    /* nextTextureIndexX */
+            p->tex_index += 1;   /* nextTextureIndexX is a plain ++, so 19..22 becomes 20..23 with no wrap */
             if (vy == 0.0 && (vx != 0.0 || vz != 0.0)) { p->mx = vx; p->my = vy + 0.1; p->mz = vz; }
         }
         break;
@@ -797,11 +879,32 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
         p->collide = 0;
         break;
     }
-    case PT_ITEM_TAKE: case PT_MOB_APPEARANCE: {
-        Particle *p = new_particle3(x, y, z);
-        p->type = type; p->kind = PK_NONE; p->layer = 3;
-        p->max_age = type == PT_ITEM_TAKE ? 3 : 30;
-        p->collide = 0;
+    case PT_ITEM_TAKE: {
+        /* NetHandlerPlayClient.handleCollectItem -> ParticleItemPickup(world, item, collector, 0.5f): the pickup code
+         * spawns this at the collected entity's exact position while it is still in the world (vx = the collector's
+         * id, param = the number of items taken, 0 for orbs and arrows); the entity is copied because the world
+         * removes it right after, as the client does */
+        Entity *it = find_collected(w, x, y, z, (int)vx);
+        if (!it) break;
+        Particle *p = new_particle6(it->posX, it->posY, it->posZ, it->motionX, it->motionY, it->motionZ);
+        p->type = type; p->kind = PK_ITEM_PICKUP; p->layer = 3; p->collide = 0;
+        p->max_age = 3;
+        p->snap = snapshot_entity(it, param);
+        p->target_id = (int)vx;
+        p->y_off = 0.5f;
+        Entity *t = world_entity_by_id(w, p->target_id);
+        if (t) { p->tx = t->posX; p->ty = t->posY; p->tz = t->posZ; p->ltx = t->lastTickPosX; p->lty = t->lastTickPosY; p->ltz = t->lastTickPosZ; }
+        else { p->tx = p->ltx = x; p->ty = p->lty = y; p->tz = p->ltz = z; }
+        break;
+    }
+    case PT_MOB_APPEARANCE: {
+        /* ParticleMobAppearance: motionless, no gravity, 30 ticks, white */
+        Particle *p = new_particle6(x, y, z, 0, 0, 0);
+        p->type = type; p->kind = PK_MOB_APPEARANCE; p->layer = 3;
+        p->r = p->g = p->b = 1.0f;
+        p->mx = p->my = p->mz = 0.0;
+        p->gravity = 0.0f;
+        p->max_age = 30;
         break;
     }
     default: {
@@ -855,8 +958,9 @@ static double surface_height(World *w, Particle *p, int *is_liquid_or_solid) {
     return (double)by + bb.maxY;
 }
 
+/* getMaterial() != Material.WATER (lava does not keep bubbles alive) */
 static int in_water(World *w, Particle *p) {
-    return blk_material(world_get_state(w, floor_i(p->x), floor_i(p->y), floor_i(p->z)))->liquid;
+    return blk_material(world_get_state(w, floor_i(p->x), floor_i(p->y), floor_i(p->z))) == &MAT_WATER;
 }
 
 static void tick_one(World *w, Particle *p) {
@@ -866,8 +970,8 @@ static void tick_one(World *w, Particle *p) {
         if (p->age++ >= p->max_age) { p->expired = 1; return; }
         p->my -= 0.04 * (double)p->gravity;
         move(w, p);
-        p->mx *= 0.98; p->my *= 0.98; p->mz *= 0.98;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_SMOKE: case PK_REDSTONE:
@@ -876,8 +980,8 @@ static void tick_one(World *w, Particle *p) {
         if (p->kind == PK_SMOKE) p->my += 0.004;
         move(w, p);
         if (p->y == p->py) { p->mx *= 1.1; p->mz *= 1.1; }
-        p->mx *= 0.96; p->my *= 0.96; p->mz *= 0.96;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.96f; p->my *= (double)0.96f; p->mz *= (double)0.96f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_EXPLOSION:
@@ -885,8 +989,8 @@ static void tick_one(World *w, Particle *p) {
         p->tex_index = 7 - p->age * 8 / p->max_age;
         p->my += 0.004;
         move(w, p);
-        p->mx *= 0.9; p->my *= 0.9; p->mz *= 0.9;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.9f; p->my *= (double)0.9f; p->mz *= (double)0.9f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         if (p->type == PT_SPIT) p->my -= 0.004 + 0.04 * (double)p->gravity;
         break;
 
@@ -895,23 +999,31 @@ static void tick_one(World *w, Particle *p) {
         p->tex_index = 7 - p->age * 8 / p->max_age;
         p->my -= 0.03;
         move(w, p);
-        p->mx *= 0.99; p->my *= 0.99; p->mz *= 0.99;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.99f; p->my *= (double)0.99f; p->mz *= (double)0.99f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
-    case PK_CLOUD:
-        if (p->age++ >= p->max_age) { p->expired = 1; return; }
+    case PK_CLOUD: {
+        if (p->age++ >= p->max_age) p->expired = 1;   /* ParticleCloud keeps moving in its last tick */
         p->tex_index = 7 - p->age * 8 / p->max_age;
         move(w, p);
-        p->mx *= 0.96; p->my *= 0.96; p->mz *= 0.96;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.96f; p->my *= (double)0.96f; p->mz *= (double)0.96f;
+        /* World.getClosestPlayer(x, y, z, 2.0, false): a cloud above the feet of a player within 2 blocks is pulled
+         * down to them and takes on their vertical motion */
+        Entity *pl = closest_player(w, p->x, p->y, p->z, 2.0);
+        if (pl && p->y > pl->bb.minY) {
+            p->y += (pl->bb.minY - p->y) * 0.2;
+            p->my += (pl->motionY - p->my) * 0.2;
+        }
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
+    }
 
     case PK_FLAME:
         if (p->age++ >= p->max_age) { p->expired = 1; return; }
         move(w, p);
-        p->mx *= 0.96; p->my *= 0.96; p->mz *= 0.96;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.96f; p->my *= (double)0.96f; p->mz *= (double)0.96f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_LAVA: {
@@ -920,8 +1032,8 @@ static void tick_one(World *w, Particle *p) {
         if (rndf() > f) particles_spawn(w, PT_SMOKE_NORMAL, p->x, p->y, p->z, p->mx, p->my, p->mz, 0);
         p->my -= 0.03;
         move(w, p);
-        p->mx *= 0.999; p->my *= 0.999; p->mz *= 0.999;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.999f; p->my *= (double)0.999f; p->mz *= (double)0.999f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
     }
 
@@ -930,9 +1042,9 @@ static void tick_one(World *w, Particle *p) {
         move(w, p);
         p->g = (float)((double)p->g * 0.96);
         p->b = (float)((double)p->b * 0.9);
-        p->mx *= 0.7; p->my *= 0.7; p->mz *= 0.7;
-        p->my -= 0.02;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.7f; p->my *= (double)0.7f; p->mz *= (double)0.7f;
+        p->my -= (double)0.02f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_HEART: case PK_NOTE:
@@ -940,10 +1052,10 @@ static void tick_one(World *w, Particle *p) {
         move(w, p);
         if (p->y == p->py) { p->mx *= 1.1; p->mz *= 1.1; }
         {
-            double d = p->kind == PK_HEART ? 0.86 : 0.66;
+            double d = p->kind == PK_HEART ? (double)0.86f : (double)0.66f;
             p->mx *= d; p->my *= d; p->mz *= d;
         }
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_PORTAL: {
@@ -976,8 +1088,8 @@ static void tick_one(World *w, Particle *p) {
         p->my += 0.004;
         move(w, p);
         if (p->y == p->py) { p->mx *= 1.1; p->mz *= 1.1; }
-        p->mx *= 0.96; p->my *= 0.96; p->mz *= 0.96;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        p->mx *= (double)0.96f; p->my *= (double)0.96f; p->mz *= (double)0.96f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_SUSPEND:
@@ -995,7 +1107,7 @@ static void tick_one(World *w, Particle *p) {
     case PK_BUBBLE:
         p->my += 0.002;
         move(w, p);
-        p->mx *= 0.85; p->my *= 0.85; p->mz *= 0.85;
+        p->mx *= (double)0.85f; p->my *= (double)0.85f; p->mz *= (double)0.85f;
         if (!in_water(w, p)) { p->expired = 1; return; }
         if (p->max_age-- <= 0) { p->expired = 1; return; }
         break;
@@ -1003,11 +1115,11 @@ static void tick_one(World *w, Particle *p) {
     case PK_RAIN: {
         p->my -= (double)p->gravity;
         move(w, p);
-        p->mx *= 0.98; p->my *= 0.98; p->mz *= 0.98;
+        p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
         if (p->max_age-- <= 0) { p->expired = 1; return; }
         if (p->on_ground) {
             if (rnd() < 0.5) { p->expired = 1; return; }
-            p->mx *= 0.7; p->mz *= 0.7;
+            p->mx *= (double)0.7f; p->mz *= (double)0.7f;
         }
         int hit; double top = surface_height(w, p, &hit);
         if (hit && p->y < top) { p->expired = 1; return; }
@@ -1017,7 +1129,7 @@ static void tick_one(World *w, Particle *p) {
     case PK_WAKE: {
         p->my -= (double)p->gravity;
         move(w, p);
-        p->mx *= 0.98; p->my *= 0.98; p->mz *= 0.98;
+        p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
         int n = 60 - p->max_age;
         float f = (float)n * 0.001f;
         set_size(p, f, f);
@@ -1042,7 +1154,7 @@ static void tick_one(World *w, Particle *p) {
             p->tex_index = 112;
         }
         move(w, p);
-        p->mx *= 0.98; p->my *= 0.98; p->mz *= 0.98;
+        p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
         if (p->max_age-- <= 0) { p->expired = 1; return; }
         if (p->on_ground) {
             if (!p->lava) {
@@ -1050,7 +1162,7 @@ static void tick_one(World *w, Particle *p) {
                 p->expired = 1; return;
             }
             p->tex_index = 114;
-            p->mx *= 0.7; p->mz *= 0.7;
+            p->mx *= (double)0.7f; p->mz *= (double)0.7f;
         }
         int hit; double top = surface_height(w, p, &hit);
         if (hit && p->y < top) { p->expired = 1; return; }
@@ -1071,7 +1183,7 @@ static void tick_one(World *w, Particle *p) {
         p->my += (double)p->y_accel;
         move(w, p);
         p->mx *= (double)p->friction; p->my *= (double)p->friction; p->mz *= (double)p->friction;
-        if (p->on_ground) { p->mx *= 0.7; p->mz *= 0.7; }
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         /* Spark.onUpdate: trailing sparks leave a motionless half-aged copy every other tick in their first half */
         if (p->trail && p->age < p->max_age / 2 && (p->age + p->max_age) % 2 == 0) {
             Particle src = *p;
@@ -1099,8 +1211,8 @@ static void tick_one(World *w, Particle *p) {
         if (p->bob) p->my += 0.002;
         move(w, p);
         if (p->y == p->py) { p->mx *= 1.1; p->mz *= 1.1; }
-        p->mx *= 0.96; p->mz *= 0.96;
-        if (p->bob) p->my *= 0.96;
+        p->mx *= (double)0.96f; p->mz *= (double)0.96f;
+        if (p->bob) p->my *= (double)0.96f;
         break;
 
     case PK_FALLING_DUST:
@@ -1130,6 +1242,21 @@ static void tick_one(World *w, Particle *p) {
 
     case PK_FOOTSTEP:
         if (++p->life >= p->lifetime) { p->expired = 1; return; }
+        break;
+
+    case PK_ITEM_PICKUP:   /* ParticleItemPickup.onUpdate: only ages; remember where the collector is */
+        {
+            Entity *t = world_entity_by_id(w, p->target_id);
+            if (t) { p->tx = t->posX; p->ty = t->posY; p->tz = t->posZ; p->ltx = t->lastTickPosX; p->lty = t->lastTickPosY; p->ltz = t->lastTickPosZ; }
+        }
+        if (++p->age == p->max_age) p->expired = 1;
+        break;
+
+    case PK_MOB_APPEARANCE:   /* the plain Particle.onUpdate with no motion and no gravity */
+        if (p->age++ >= p->max_age) { p->expired = 1; return; }
+        move(w, p);
+        p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
+        if (p->on_ground) { p->mx *= (double)0.7f; p->mz *= (double)0.7f; }
         break;
 
     case PK_NONE:
@@ -1165,32 +1292,120 @@ static void demo_spawn(World *w) {
     }
 }
 
-void particles_tick(World *w) {
-    if (getenv("SC_PARTICLE_DEMO")) demo_spawn(w);
-    /* ParticleManager.updateEffects: tick every live particle; particles spawned during the tick (lava smoke,
-     * huge-explosion children, drip splashes) are queued and only join the lists afterwards, untouched this tick. */
-    int n = part_count;
-    for (int i = 0; i < n; i++) {
-        Particle *p = &parts[i];
-        if (p->expired) continue;
-        p->px = p->x; p->py = p->y; p->pz = p->z;
-        tick_one(w, p);
-    }
-    int j = 0;
-    for (int i = 0; i < part_count; i++)
-        if (!parts[i].expired) { if (j != i) parts[j] = parts[i]; j++; }
-    part_count = j;
+/* the fxLayers list a particle lives in: layer * 2 + (shouldDisableDepth ? 0 : 1). ParticleExplosionHuge (layer 1)
+ * and ParticleFirework.Starter (layer 0) draw nothing and are kept in layer 4 here, but count against their lists. */
+static int list_of(const Particle *p) {
+    int layer = p->kind == PK_EXPLOSION_HUGE ? 1 : p->kind == PK_FW_STARTER ? 0 : p->layer;
+    return layer * 2 + (p->disable_depth ? 0 : 1);
 }
 
-void particles_clear(void) { part_count = 0; }
+static void particle_release(Particle *p) {
+    if (p->snap) {
+        stack_free(&p->snap->item);
+        free(p->snap->data);
+        free(p->snap);
+        p->snap = NULL;
+    }
+}
 
+/* ParticleEmitter.onUpdate: 16 tries at points inside a sphere scaled to the entity's box, then age */
+static void emitter_update(World *w, Emitter *em) {
+    Entity *e = world_entity_by_id(w, em->entity_id);
+    if (e) {   /* a removed entity keeps its last position, like the reference vanilla holds */
+        em->x = e->posX; em->min_y = e->bb.minY; em->z = e->posZ; em->width = e->width; em->height = e->height;
+    }
+    for (int i = 0; i < 16; i++) {
+        double d3 = (double)(rndf() * 2.0f - 1.0f), d2 = (double)(rndf() * 2.0f - 1.0f), d = (double)(rndf() * 2.0f - 1.0f);
+        if (d3 * d3 + d2 * d2 + d * d > 1.0) continue;
+        double x = em->x + d3 * (double)em->width / 4.0;
+        double y = em->min_y + (double)(em->height / 2.0f) + d2 * (double)em->height / 4.0;
+        double z = em->z + d * (double)em->width / 4.0;
+        particles_spawn(w, em->type, x, y, z, d3, d2 + 0.2, d, 0);
+    }
+    em->age++;
+}
+
+void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime) {
+    if (!w || !e) return;
+    if (emitter_count == emitter_cap) {
+        emitter_cap = emitter_cap ? emitter_cap * 2 : 16;
+        emitters = xrealloc(emitters, sizeof *emitters * (size_t)emitter_cap);
+    }
+    Emitter *em = &emitters[emitter_count++];
+    memset(em, 0, sizeof *em);
+    em->entity_id = e->id;
+    em->type = type;
+    em->lifetime = lifetime;
+    em->x = e->posX; em->min_y = e->bb.minY; em->z = e->posZ; em->width = e->width; em->height = e->height;
+    emitter_update(w, em);   /* the constructor runs onUpdate once */
+}
+
+void particles_tick(World *w) {
+    if (getenv("SC_PARTICLE_DEMO")) demo_spawn(w);
+    /* ParticleManager.updateEffects: tick the lists layer by layer (depth-mask-off list first) in insertion order;
+     * particles spawned meanwhile (lava smoke, huge-explosion children, drip splashes, everything the world and entity
+     * ticks spawned since the last call) wait in the queue */
+    for (int list = 0; list < 8; list++)
+        for (int i = 0; i < part_count; i++) {
+            Particle *p = &parts[i];
+            if (p->expired || list_of(p) != list) continue;
+            p->px = p->x; p->py = p->y; p->pz = p->z;
+            tick_one(w, p);
+        }
+    int j = 0;
+    for (int i = 0; i < part_count; i++) {
+        if (parts[i].expired) { particle_release(&parts[i]); continue; }
+        if (j != i) parts[j] = parts[i];
+        j++;
+    }
+    part_count = j;
+    /* then the emitters */
+    for (int i = 0; i < emitter_count; i++) emitter_update(w, &emitters[i]);
+    j = 0;
+    for (int i = 0; i < emitter_count; i++)
+        if (emitters[i].age < emitters[i].lifetime) emitters[j++] = emitters[i];
+    emitter_count = j;
+    /* then the queue joins the lists; a list at 16384 drops its oldest particle for each new one, so it ends up with
+     * the newest 16384 of old + new */
+    if (queue_count) {
+        if (part_count + queue_count > part_cap) {
+            while (part_count + queue_count > part_cap) part_cap = part_cap ? part_cap * 2 : 1024;
+            parts = xrealloc(parts, sizeof *parts * (size_t)part_cap);
+        }
+        memcpy(parts + part_count, pqueue, sizeof *pqueue * (size_t)queue_count);
+        part_count += queue_count;
+        queue_count = 0;
+        int total[8] = {0}, drop[8];
+        for (int i = 0; i < part_count; i++) total[list_of(&parts[i])]++;
+        int any = 0;
+        for (int l = 0; l < 8; l++) { drop[l] = total[l] > LIST_CAP ? total[l] - LIST_CAP : 0; any |= drop[l]; }
+        if (any) {
+            j = 0;
+            for (int i = 0; i < part_count; i++) {
+                int l = list_of(&parts[i]);
+                if (drop[l] > 0) { drop[l]--; particle_release(&parts[i]); continue; }
+                if (j != i) parts[j] = parts[i];
+                j++;
+            }
+            part_count = j;
+        }
+    }
+}
+
+void particles_clear(void) {
+    cam_player = NULL;
+    cam_valid = 0;
+    for (int i = 0; i < part_count; i++) particle_release(&parts[i]);
+    for (int i = 0; i < queue_count; i++) particle_release(&pqueue[i]);
+    part_count = queue_count = emitter_count = 0;
+}
 /* ------------------------------------------------------------------ rendering */
 
 /* Particle.getBrightnessForRender with the per-class overrides, resolved to an RGB multiplier. */
 static void brightness(World *w, const Particle *p, float partial, float *lr, float *lg, float *lb) {
     int packed;
     switch (p->kind) {
-    case PK_SIMPLE_ANIM: case PK_EXPLOSION_LARGE: case PK_SWEEP:
+    case PK_SIMPLE_ANIM:   /* ParticleSimpleAnimated.getBrightnessForRender: 15728880 */
         packed = 0xF000F0;
         break;
     case PK_DIGGING: {
@@ -1294,36 +1509,143 @@ static void emit_quad(const Particle *p, const Billboard *bb, float px, float py
     }
 }
 
+/* ---- FX layer 3 (renderLitParticles): each class binds its own texture and sets its own state */
+float world_light_brightness(World *w, int x, int y, int z);   /* World.getLightBrightness */
+/* ParticleItemPickup / ParticleMobAppearance draw an entity through the RenderManager (render_entities.c) */
+void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow);
+void render_particle_mob_appearance(World *w, Entity *view, float partial, float age_frac);
+void rm_lighting_off(void);
+
+static void render_lit(World *w, const Particle *p, const Billboard *bb, double cx, double cy, double cz, float partial,
+                       Entity *view) {
+    switch (p->kind) {
+    case PK_EXPLOSION_LARGE: case PK_SWEEP: {
+        /* ParticleExplosionLarge / ParticleSweepAttack: colour 1, lighting off, lightmap (0, 240) = block light 15 */
+        int n = p->kind == PK_SWEEP ? (int)(((float)p->life + partial) * 3.0f / (float)p->lifetime)
+                                    : (int)(((float)p->life + partial) * 15.0f / (float)p->lifetime);
+        if (n > (p->kind == PK_SWEEP ? 7 : 15)) return;
+        tex_bind(p->kind == PK_SWEEP ? "textures/entity/sweep.png" : "textures/entity/explosion.png");
+        float u0 = (float)(n % 4) / 4.0f, u1 = u0 + 0.24975f, v0, v1, scale, ys;
+        if (p->kind == PK_SWEEP) { v0 = (float)(n / 2) / 2.0f; v1 = v0 + 0.4995f; scale = 1.0f * p->size; ys = 0.5f; }
+        else { v0 = (float)(n / 4) / 4.0f; v1 = v0 + 0.24975f; scale = 2.0f * p->size; ys = 1.0f; }
+        float px = (float)(p->px + (p->x - p->px) * partial - cx);
+        float py = (float)(p->py + (p->y - p->py) * partial - cy);
+        float pz = (float)(p->pz + (p->z - p->pz) * partial - cz);
+        glDisable(GL_LIGHTING);
+        uint32_t lm = rw_lightmap_argb(0xF0);
+        glColor4f(p->r * (float)(lm >> 16 & 255) / 255.0f, p->g * (float)(lm >> 8 & 255) / 255.0f,
+                  p->b * (float)(lm & 255) / 255.0f, 1.0f);
+        glBegin(GL_QUADS);
+        emit_quad(p, bb, px, py, pz, scale, u0, v0, u1, v1, partial, ys);
+        glEnd();
+        break;
+    }
+    case PK_FOOTSTEP: {
+        /* ParticleFootStep: World.getLightBrightness at the print, fading out over the last half of its 200 ticks;
+         * the lightmap multiplies in at the print's own light (vanilla's vertex format has no lightmap coordinate, so
+         * it uses whatever coordinate the last drawn entity left behind) */
+        float f8 = ((float)p->life + partial) / (float)p->lifetime;
+        f8 *= f8;
+        float f7 = 2.0f - f8 * 2.0f;
+        if (f7 > 1.0f) f7 = 1.0f;
+        f7 *= 0.2f;
+        glDisable(GL_LIGHTING);
+        float px = (float)(p->x - cx), py = (float)(p->y - cy), pz = (float)(p->z - cz);
+        float f13 = world_light_brightness(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
+        float lr, lg, lb;
+        brightness(w, p, partial, &lr, &lg, &lb);
+        tex_bind("textures/particle/footprint.png");
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(f13 * lr, f13 * lg, f13 * lb, f7);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 1.0f); glVertex3f(px - 0.125f, py, pz + 0.125f);
+        glTexCoord2f(1.0f, 1.0f); glVertex3f(px + 0.125f, py, pz + 0.125f);
+        glTexCoord2f(1.0f, 0.0f); glVertex3f(px + 0.125f, py, pz - 0.125f);
+        glTexCoord2f(0.0f, 0.0f); glVertex3f(px - 0.125f, py, pz - 0.125f);
+        glEnd();
+        glDisable(GL_BLEND);
+        break;
+    }
+    case PK_ITEM_PICKUP: {
+        /* ParticleItemPickup.renderParticle: the entity eases (t^2) from where it was taken to the collector's
+         * interpolated position + yOffset, lit by the particle's own brightness */
+        if (!p->snap) return;
+        float f7 = ((float)p->age + partial) / (float)p->max_age;
+        f7 *= f7;
+        double ix = p->snap->posX, iy = p->snap->posY, iz = p->snap->posZ;
+        double tx = p->ltx + (p->tx - p->ltx) * (double)partial;
+        double ty = p->lty + (p->ty - p->lty) * (double)partial + (double)p->y_off;
+        double tz = p->ltz + (p->tz - p->ltz) * (double)partial;
+        double x = ix + (tx - ix) * (double)f7, y = iy + (ty - iy) * (double)f7, z = iz + (tz - iz) * (double)f7;
+        int light = world_is_chunk_loaded(w, floor_i(p->x) >> 4, floor_i(p->z) >> 4)
+                  ? world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0) : 0;
+        glColor4f(1, 1, 1, 1);
+        render_particle_entity(p->snap, x - cx, y - cy, z - cz, p->snap->rotationYaw, partial, light, 1);
+        break;
+    }
+    case PK_MOB_APPEARANCE:
+        render_particle_mob_appearance(w, view, partial, ((float)p->age + partial) / (float)p->max_age);
+        break;
+    default:
+        break;
+    }
+}
+
 void particles_render(World *w, Player *pl, float partial) {
-    Entity *e = &pl->e;
+    Entity *e = rw_view_entity(pl);   /* interpPos: the render view entity */
     double cx = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial;
     double cy = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial;
     double cz = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial;
     cam_px = cx; cam_py = cy; cam_pz = cz; cam_yaw = e->rotationYaw; cam_valid = 1;
+    cam_player = pl;
     if (!part_count) return;
 
-    float yaw = e->rotationYaw * 0.017453292f, pitch = e->rotationPitch * 0.017453292f;
+    /* ActiveRenderInfo.updateRenderInfo(mc.player, ...): the billboard follows the local player's rotation, also while
+     * the camera looks from a spectated entity, and flips its X/Z vectors in the third-person front view */
+    float yaw = pl->e.rotationYaw * 0.017453292f, pitch = pl->e.rotationPitch * 0.017453292f;
     Billboard bb;
     bb.rx = mh_cos(yaw);
     bb.rz = mh_sin(yaw);
     bb.ryz = -bb.rz * mh_sin(pitch);
     bb.rxy = bb.rx * mh_sin(pitch);
     bb.ry = mh_cos(pitch);
-    /* renderLitParticles builds its vectors from the entity directly; ActiveRenderInfo (layers 0/1) flips the X/Z
-     * vectors in the third-person front view (thirdPersonView == 2) */
-    Billboard bb_lit = bb;
     if (g_options.third_person_view == 2) { bb.rx = -bb.rx; bb.rz = -bb.rz; }
-    /* Entity.getLook: the camera view direction used to spin ParticleFallingDust */
-    bb.lx = -mh_sin(yaw) * mh_cos(pitch);
-    bb.ly = -mh_sin(pitch);
-    bb.lz = mh_cos(yaw) * mh_cos(pitch);
+    /* Particle.cameraViewDir = view entity.getLook(partial): the axis ParticleFallingDust spins around */
+    {
+        Vec3d look = entity_look(e, partial);
+        bb.lx = (float)look.x; bb.ly = (float)look.y; bb.lz = (float)look.z;
+    }
+    /* renderLitParticles builds its vectors from the view entity's rotation, never flipped */
+    Billboard bb_lit;
+    {
+        float ly = e->rotationYaw * 0.017453292f, lp = e->rotationPitch * 0.017453292f;
+        bb_lit.rx = mh_cos(ly);
+        bb_lit.rz = mh_sin(ly);
+        bb_lit.ryz = -bb_lit.rz * mh_sin(lp);
+        bb_lit.rxy = bb_lit.rx * mh_sin(lp);
+        bb_lit.ry = mh_cos(lp);
+        bb_lit.lx = bb.lx; bb_lit.ly = bb.ly; bb_lit.lz = bb.lz;
+    }
 
+    /* ---- EntityRenderer.renderWorldPass: renderLitParticles (FX layer 3) comes first. Blending is off there (each
+     * class turns on what it needs), depth writes are on and the alpha test is at 0.1. */
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    for (int list = 6; list < 8; list++)
+        for (int i = 0; i < part_count; i++) {
+            const Particle *p = &parts[i];
+            if (p->layer != 3 || list_of(p) != list) continue;
+            render_lit(w, p, &bb_lit, cx, cy, cz, partial, e);
+        }
+    rm_lighting_off();
+
+    /* ---- renderParticles: FX layers 0 (particles.png) and 1 (block atlas); within each, shouldDisableDepth first */
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glAlphaFunc(GL_GREATER, 0.003921569f);
     glDisable(GL_LIGHTING);
-
-    /* FX layers 0 (particles.png) and 1 (block atlas); within each, shouldDisableDepth first */
     for (int layer = 0; layer < 2; layer++) {
         for (int pass = 0; pass < 2; pass++) {
             int any = 0;
@@ -1336,6 +1658,7 @@ void particles_render(World *w, Player *pl, float partial) {
             glDepthMask(pass == 0 ? GL_FALSE : GL_TRUE);
             if (layer == 0) tex_bind("textures/particle/particles.png");
             else glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+            glColor4f(1, 1, 1, 1);
             glBegin(GL_QUADS);
             for (int i = 0; i < part_count; i++) {
                 const Particle *p = &parts[i];
@@ -1380,84 +1703,23 @@ void particles_render(World *w, Player *pl, float partial) {
         }
     }
     glDepthMask(GL_TRUE);
-
-    /* FX layer 3: the classes that bind their own texture (renderLitParticles) */
-    int have_exp = 0, have_sweep = 0;
-    for (int i = 0; i < part_count; i++) {
-        if (parts[i].kind == PK_EXPLOSION_LARGE) have_exp = 1;
-        else if (parts[i].kind == PK_SWEEP) have_sweep = 1;
-    }
-    glDepthMask(GL_FALSE);
-    if (have_exp) {
-        tex_bind("textures/entity/explosion.png");
-        glBegin(GL_QUADS);
-        for (int i = 0; i < part_count; i++) {
-            const Particle *p = &parts[i];
-            if (p->kind != PK_EXPLOSION_LARGE) continue;
-            int frame = (int)(((float)p->life + partial) * 15.0f / (float)p->lifetime);
-            if (frame > 15) continue;
-            float u0 = (float)(frame % 4) / 4.0f, u1 = u0 + 0.24975f;
-            float v0 = (float)(frame / 4) / 4.0f, v1 = v0 + 0.24975f;
-            float scale = 2.0f * p->size;
-            float px = (float)(p->px + (p->x - p->px) * partial - cx);
-            float py = (float)(p->py + (p->y - p->py) * partial - cy);
-            float pz = (float)(p->pz + (p->z - p->pz) * partial - cz);
-            glColor4f(p->r, p->g, p->b, 1.0f);
-            emit_quad(p, &bb_lit, px, py, pz, scale, u0, v0, u1, v1, partial, 1.0f);
-        }
-        glEnd();
-    }
-    if (have_sweep) {
-        tex_bind("textures/entity/sweep.png");
-        glBegin(GL_QUADS);
-        for (int i = 0; i < part_count; i++) {
-            const Particle *p = &parts[i];
-            if (p->kind != PK_SWEEP) continue;
-            int frame = (int)(((float)p->life + partial) * 3.0f / (float)p->lifetime);
-            if (frame > 7) continue;
-            float u0 = (float)(frame % 4) / 4.0f, u1 = u0 + 0.24975f;
-            float v0 = (float)(frame / 2) / 2.0f, v1 = v0 + 0.4995f;
-            float scale = 1.0f * p->size;
-            float px = (float)(p->px + (p->x - p->px) * partial - cx);
-            float py = (float)(p->py + (p->y - p->py) * partial - cy);
-            float pz = (float)(p->pz + (p->z - p->pz) * partial - cz);
-            glColor4f(p->r, p->g, p->b, 1.0f);
-            emit_quad(p, &bb_lit, px, py, pz, scale, u0, v0, u1, v1, partial, 0.5f);
-        }
-        glEnd();
-    }
-    for (int i = 0; i < part_count; i++) {
-        const Particle *p = &parts[i];
-        if (p->kind != PK_FOOTSTEP) continue;
-        float f8 = ((float)p->life + partial) / (float)p->lifetime;
-        f8 *= f8;
-        float f7 = 2.0f - f8 * 2.0f;
-        if (f7 > 1.0f) f7 = 1.0f;
-        f7 *= 0.2f;
-        float lr, lg, lb;
-        brightness(w, p, partial, &lr, &lg, &lb);
-        float px = (float)(p->x - cx), py = (float)(p->y - cy), pz = (float)(p->z - cz);
-        tex_bind("textures/particle/footprint.png");
-        glColor4f(lr, lg, lb, f7);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 1.0f); glVertex3f(px - 0.125f, py, pz + 0.125f);
-        glTexCoord2f(1.0f, 1.0f); glVertex3f(px + 0.125f, py, pz + 0.125f);
-        glTexCoord2f(1.0f, 0.0f); glVertex3f(px + 0.125f, py, pz - 0.125f);
-        glTexCoord2f(0.0f, 0.0f); glVertex3f(px - 0.125f, py, pz - 0.125f);
-        glEnd();
-    }
-
-    glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glAlphaFunc(GL_GREATER, 0.1f);
     glColor4f(1, 1, 1, 1);
 }
-
 /* ------------------------------------------------------------------ test hooks */
 
-int particles_count(void) { return part_count; }
+/* the live particles followed by the queued ones (index part_count.. = the queue) */
+int particles_count(void) { return part_count + queue_count; }
+int particles_queued(void) { return queue_count; }
+void particles_debug_motion(int i, double *mx, double *my, double *mz) {
+    const Particle *p = i < part_count ? &parts[i] : &pqueue[i - part_count];
+    if (mx) *mx = p->mx;
+    if (my) *my = p->my;
+    if (mz) *mz = p->mz;
+}
 void particles_debug_get(int i, int *type, double *x, double *y, double *z, float *r, float *g, float *b, int *tex) {
-    const Particle *p = &parts[i];
+    const Particle *p = i < part_count ? &parts[i] : &pqueue[i - part_count];
     if (type) *type = p->type;
     if (x) *x = p->x;
     if (y) *y = p->y;

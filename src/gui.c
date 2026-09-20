@@ -2,6 +2,7 @@
 #include "maps.h"
 #include "entity.h"
 #include "render_tile.h"
+#include "render_mobs.h"    /* g_rm: the GUI item pass has to neutralise the folded-in lightmap */
 #include "gui.h"
 #include "textures.h"
 #include "assets.h"
@@ -371,37 +372,106 @@ int font_wrap(const char *s, int width, char *out, int len) {
     return lines;
 }
 
-/* ------------------------------------------------------------------ i18n */
+/* ------------------------------------------------------------------ i18n (Locale / LanguageManager) */
 static StrMap lang_map;
+static int g_locale_unicode;
 
+/* Locale.loadLocaleData: "key=value" lines (value up to the end, '=' allowed), '#' comments, and every %d / %.2f
+ * style argument rewritten to %s (PATTERN "%(\d+\$)?[\d\.]*[df]" -> "%$1s") */
+static void lang_parse_copy(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx; (void)len;
+    const char *line = (const char *)data;
+    while (line && *line) {
+        const char *end = line;
+        while (*end && *end != '\n' && *end != '\r') end++;   /* IOUtils.readLines: \n, \r\n or \r */
+        const char *eq = line[0] != '#' ? memchr(line, '=', (size_t)(end - line)) : NULL;
+        if (eq && end > line) {
+            char key[256];
+            size_t kl = (size_t)(eq - line);
+            if (kl >= sizeof key) kl = sizeof key - 1;
+            memcpy(key, line, kl);
+            key[kl] = 0;
+            Buf v = {0};
+            for (const char *p = eq + 1; p < end; p++) {
+                if (*p == '%') {
+                    const char *q = p + 1;
+                    const char *dig = q;
+                    while (q < end && *q >= '0' && *q <= '9') q++;
+                    const char *pos_end = q < end && *q == '$' && q > dig ? q + 1 : dig;   /* (\d+\$)? */
+                    q = pos_end;
+                    while (q < end && ((*q >= '0' && *q <= '9') || *q == '.')) q++;
+                    if (q < end && (*q == 'd' || *q == 'f')) {
+                        buf_push(&v, "%", 1);
+                        buf_push(&v, dig, (size_t)(pos_end - dig));
+                        buf_push(&v, "s", 1);
+                        p = q;
+                        continue;
+                    }
+                }
+                buf_push(&v, p, 1);
+            }
+            buf_push(&v, "", 1);
+            free(strmap_get(&lang_map, key));
+            strmap_put(&lang_map, key, v.data);
+        }
+        line = *end == '\r' && end[1] == '\n' ? end + 2 : *end ? end + 1 : end;
+    }
+}
+
+/* Locale.checkUnicode: more than a tenth of the UTF-16 units in all values are outside Latin-1 */
+static void lang_check_unicode(void) {
+    long wide = 0, total = 0;
+    for (uint32_t i = 0; i < lang_map.cap; i++) {
+        if (!lang_map.keys[i]) continue;
+        const unsigned char *s = lang_map.vals[i];
+        while (*s) {
+            uint32_t cp = *s;
+            int n = cp < 0x80 ? 1 : (cp >> 5) == 6 ? 2 : (cp >> 4) == 14 ? 3 : (cp >> 3) == 30 ? 4 : 1;
+            if (n == 2) cp = (cp & 0x1F) << 6 | (s[1] & 0x3F);
+            else if (n == 3) cp = (cp & 0x0F) << 12 | (s[1] & 0x3F) << 6 | (s[2] & 0x3F);
+            else if (n == 4) cp = 0x10000;
+            for (int k = 1; k < n; k++) if (!s[k]) { n = k; break; }
+            int units = cp >= 0x10000 ? 2 : 1;
+            total += units;
+            if (cp >= 0x100) wide += units;
+            s += n;
+        }
+    }
+    g_locale_unicode = (double)((float)wide / (float)total) > 0.1;
+}
+
+/* LanguageManager.onResourceManagerReload -> Locale.loadLocaleDataFiles(["en_us", current]): each language file of
+ * every resource domain (minecraft, realms, then the packs' own), every copy from the default resources up */
 void i18n_load(const char *lang) {
+    options_translate = i18n;
+    for (uint32_t i = 0; i < lang_map.cap; i++) if (lang_map.keys[i]) free(lang_map.vals[i]);
     strmap_free(&lang_map);
     const char *langs[2] = {"en_us", lang};
     for (int li = 0; li < 2; li++) {
         if (li == 1 && !strcmp(lang, "en_us")) break;
         char path[64];
         snprintf(path, sizeof path, "lang/%s.lang", langs[li]);
-        size_t n;
-        char *text = (char *)assets_load("minecraft", path, &n);
-        if (!text) continue;
-        char *line = text;
-        while (line && *line) {
-            char *nl = strchr(line, '\n');
-            if (nl) *nl = 0;
-            size_t l = strlen(line);
-            if (l && line[l - 1] == '\r') line[l - 1] = 0;
-            char *eq = strchr(line, '=');
-            if (eq && line[0] != '#') {
-                *eq = 0;
-                char *old = strmap_get(&lang_map, line);
-                free(old);
-                strmap_put(&lang_map, line, xstrdup(eq + 1));
+        const char *domains[34];
+        int nd = 0;
+        domains[nd++] = "minecraft";
+        domains[nd++] = "realms";
+        for (int p = 0; p < assets_active_pack_count(); p++) {
+            const AssetPack *pk = assets_active_pack_at(p);
+            for (int d = 0; d < pk->domain_count && nd < 34; d++) {
+                int seen = 0;
+                for (int k = 0; k < nd && !seen; k++) seen = !strcmp(domains[k], pk->domains[d]);
+                if (!seen) domains[nd++] = pk->domains[d];
             }
-            line = nl ? nl + 1 : NULL;
         }
-        free(text);
+        for (int d = 0; d < nd; d++) assets_load_all(domains[d], path, lang_parse_copy, NULL);
     }
+    lang_check_unicode();
 }
+
+int i18n_is_unicode(void) { return g_locale_unicode; }
+
+/* Minecraft.isUnicode: the language is mostly outside Latin-1, or "Force Unicode Font" is on */
+int gui_is_unicode(void) { return g_locale_unicode || g_options.force_unicode_font; }
 
 const char *i18n(const char *key) {
     const char *v = strmap_get(&lang_map, key);
@@ -414,9 +484,25 @@ const char *i18n_fmt(const char *key, ...) {
     char *out = bufs[slot++ & 7];
     const char *fmt = i18n(key);
     const char *args[8] = {0};
+    /* Read exactly as many arguments as the translation actually consumes. Reading a fixed eight is undefined
+     * behaviour for the callers that pass fewer - it walks off the end of the argument list into whatever is next
+     * on the stack - and the values it invents are then used as char pointers. */
+    int need = 0, seq = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') continue;
+        if (p[1] == '%') { p++; continue; }
+        const char *q = p + 1;
+        int idx = -1;
+        if (*q >= '1' && *q <= '9' && q[1] == '$') { idx = *q - '1'; q += 2; }
+        if (*q != 's' && *q != 'd') continue;
+        if (idx < 0) idx = seq++;
+        if (idx + 1 > need) need = idx + 1;
+        p = q;
+    }
+    if (need > 8) need = 8;
     va_list ap;
     va_start(ap, key);
-    for (int i = 0; i < 8; i++) args[i] = va_arg(ap, const char *);
+    for (int i = 0; i < need; i++) args[i] = va_arg(ap, const char *);
     va_end(ap);
     int n = 0, next = 0;
     for (const char *p = fmt; *p && n < 510; p++) {
@@ -597,7 +683,18 @@ void gui_draw_item(const ItemStack *st, int x, int y) {
     glTranslatef(-0.5f, -0.5f, -0.5f);
     glEnable(GL_DEPTH_TEST);
     if (m->builtin == 1) {
+        /* TileEntityItemStackRenderer.renderByItem goes through TileEntityRendererDispatcher's no-lightmap
+         * overload, because EntityRenderer.disableLightmap() has turned the lightmap unit off for the whole GUI
+         * pass; RenderItem.renderItem then only sets colour white. Here the lightmap is folded into glColor via
+         * g_rm.light (rm_color), and nothing on this path resets it - it keeps whatever the last block entity of
+         * the world pass left behind, which is black for anything in shadow. Same idiom as gui_entity.c's
+         * draw_entity_on_screen and render_player.c. */
+        RenderMgr saved = g_rm;
+        g_rm.light[0] = g_rm.light[1] = g_rm.light[2] = 1.0f;
+        g_rm.alpha = 0.0f;
+        g_rm.overlay_active = 0;
         render_item_stack_builtin(st, 0);
+        g_rm = saved;
         glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
     } else {
         blockrender_item_model(m, st->id, st->damage, 1.0f);
@@ -645,6 +742,9 @@ char *gui_item_display_name(const ItemStack *st, char *out, int len) {
     Nbt *disp = st->tag ? nbt_get(st->tag, "display") : NULL;
     const char *custom = disp ? nbt_string(disp, "Name", NULL) : NULL;
     if (custom) { snprintf(out, (size_t)len, "%s", custom); return out; }
+    /* [entities] display.LocName (ItemStack.setTranslatableName, e.g. filled_map.monument on explorer maps) */
+    const char *loc = disp ? nbt_string(disp, "LocName", NULL) : NULL;
+    if (loc) { snprintf(out, (size_t)len, "%s", i18n(loc)); return out; }
     return item_display_name(st, out, len);
 }
 
@@ -924,6 +1024,60 @@ void slider_drag(Slider *s, int mx) {
     s->value = clampf((float)(mx - (s->b.x + 4)) / (float)(s->b.w - 8), 0.0f, 1.0f);
 }
 
+/* ------------------------------------------------------------------ GuiTextField
+ * The text is UTF-8; positions (cursor, sel_end, line_scroll) are byte offsets on code point boundaries, while the
+ * maximum length counts UTF-16 units like String.length(). */
+
+/* FontRenderer.trimStringToWidth(text, width, true): the byte offset where the longest suffix that fits starts */
+static int font_trim_reverse_start(const char *s, int width) {
+    int len = (int)strlen(s), w = 0, code_next = 0, bold = 0, start = len;
+    int i = len;
+    while (i > 0 && w < width) {
+        int b = i - 1;
+        while (b > 0 && ((unsigned char)s[b] & 0xC0) == 0x80) b--;
+        const char *p = s + b;
+        uint32_t c = utf8_next(&p);
+        int cw = font_char_width(c);
+        if (code_next) {
+            code_next = 0;
+            if (c == 'l' || c == 'L') bold = 1;
+            else if (c == 'r' || c == 'R') bold = 0;
+        } else if (cw < 0) {
+            code_next = 1;
+        } else {
+            w += cw;
+            if (bold) w++;
+        }
+        if (w > width) break;
+        start = b;
+        i = b;
+    }
+    return start;
+}
+
+static int u16_units(const char *s, int bytes) {   /* String.length() of the first `bytes` bytes */
+    int n = 0;
+    for (int i = 0; i < bytes && s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c & 0xC0) == 0x80) continue;
+        n += c >= 0xF0 ? 2 : 1;
+    }
+    return n;
+}
+
+static int tf_len(const TextField *t) { return (int)strlen(t->text); }
+static int tf_prev(const TextField *t, int i) { if (i > 0) i--; while (i > 0 && ((unsigned char)t->text[i] & 0xC0) == 0x80) i--; return i; }
+static int tf_next(const TextField *t, int i) {
+    int len = tf_len(t);
+    if (i < len) i++;
+    while (i < len && ((unsigned char)t->text[i] & 0xC0) == 0x80) i++;
+    return i;
+}
+static int tf_inner_width(const TextField *t) { return t->bordered ? t->w - 8 : t->w; }   /* getWidth */
+static int ctrl_down(void) { return plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL); }
+static int shift_down(void) { return plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT); }
+static int alt_down(void) { return plat_key_down(KEY_LMENU) || plat_key_down(KEY_RMENU); }
+
 void textfield_init(TextField *t, int x, int y, int w, int h, int max_len) {
     memset(t, 0, sizeof *t);
     t->x = x; t->y = y; t->w = w; t->h = h;
@@ -931,102 +1085,243 @@ void textfield_init(TextField *t, int x, int y, int w, int h, int max_len) {
     t->enabled = t->bordered = 1;
 }
 
-void textfield_set(TextField *t, const char *s) {
-    snprintf(t->text, (size_t)t->max_len + 1, "%s", s);
-    t->cursor = t->sel_end = (int)strlen(t->text);
+/* setSelectionPos: clamps, then keeps the selection end inside the visible part (lineScrollOffset) */
+static void tf_set_selection_pos(TextField *t, int n) {
+    int len = tf_len(t);
+    if (n > len) n = len;
+    if (n < 0) n = 0;
+    t->sel_end = n;
+    if (t->line_scroll > len) t->line_scroll = len;
+    int wdt = tf_inner_width(t);
+    char vis[TEXTFIELD_MAX + 1];
+    font_trim(t->text + t->line_scroll, wdt, vis, sizeof vis);
+    int end = (int)strlen(vis) + t->line_scroll;
+    if (n == t->line_scroll) t->line_scroll -= len - font_trim_reverse_start(t->text, wdt);
+    if (n > end) t->line_scroll += n - end;
+    else if (n <= t->line_scroll) t->line_scroll -= t->line_scroll - n;
+    if (t->line_scroll < 0) t->line_scroll = 0;
+    if (t->line_scroll > len) t->line_scroll = len;
+    while (t->line_scroll > 0 && ((unsigned char)t->text[t->line_scroll] & 0xC0) == 0x80) t->line_scroll--;
+}
+
+static void tf_set_cursor(TextField *t, int n) {   /* setCursorPosition */
+    int len = tf_len(t);
+    t->cursor = n < 0 ? 0 : n > len ? len : n;
+    tf_set_selection_pos(t, t->cursor);
+}
+
+static void tf_move_cursor_by(TextField *t, int chars) {   /* moveCursorBy: from the selection end */
+    int p = t->sel_end;
+    for (; chars < 0; chars++) p = tf_prev(t, p);
+    for (; chars > 0; chars--) p = tf_next(t, p);
+    tf_set_cursor(t, p);
+}
+
+void textfield_set(TextField *t, const char *s) {   /* setText: cut to the maximum length, cursor to the end */
+    int bytes = 0, units = 0;
+    while (s[bytes]) {
+        const char *p = s + bytes;
+        uint32_t c = utf8_next(&p);
+        int u = c >= 0x10000 ? 2 : 1;
+        if (units + u > t->max_len || (int)(p - s) > TEXTFIELD_MAX) break;
+        units += u;
+        bytes = (int)(p - s);
+    }
+    memcpy(t->text, s, (size_t)bytes);
+    t->text[bytes] = 0;
+    tf_set_cursor(t, bytes);
+}
+
+/* writeText: ChatAllowedCharacters.filterAllowedCharacters, replaces the selection, stops at the maximum length */
+static void tf_write(TextField *t, const char *s) {
+    char filtered[TEXTFIELD_MAX + 1];
+    int fn = 0;
+    for (const char *p = s; *p && fn < TEXTFIELD_MAX - 4;) {
+        const char *st = p;
+        uint32_t c = utf8_next(&p);
+        if (c < 32 || c == 127 || c == 0xA7) continue;
+        memcpy(filtered + fn, st, (size_t)(p - st));
+        fn += (int)(p - st);
+    }
+    filtered[fn] = 0;
+    int lo = t->cursor < t->sel_end ? t->cursor : t->sel_end, hi = t->cursor < t->sel_end ? t->sel_end : t->cursor;
+    int len = tf_len(t);
+    int room = t->max_len - u16_units(t->text, len) + u16_units(t->text + lo, hi - lo);
+    int take = 0, units = 0;
+    while (filtered[take]) {
+        const char *p = filtered + take;
+        uint32_t c = utf8_next(&p);
+        int u = c >= 0x10000 ? 2 : 1;
+        if (units + u > room || len - (hi - lo) + (int)(p - filtered) > TEXTFIELD_MAX) break;
+        units += u;
+        take = (int)(p - filtered);
+    }
+    memmove(t->text + lo + take, t->text + hi, (size_t)(len - hi + 1));
+    memcpy(t->text + lo, filtered, (size_t)take);
+    t->sel_end = lo;   /* moveCursorBy(start - selectionEnd + inserted) from the selection end */
+    tf_set_cursor(t, lo + take);
+}
+
+static void tf_delete_from_cursor(TextField *t, int chars) {   /* deleteFromCursor */
+    if (!t->text[0]) return;
+    if (t->sel_end != t->cursor) { tf_write(t, ""); return; }
+    int a = t->cursor, b = t->cursor;
+    for (int i = 0; i < -chars; i++) a = tf_prev(t, a);
+    for (int i = 0; i < chars; i++) b = tf_next(t, b);
+    memmove(t->text + a, t->text + b, strlen(t->text + b) + 1);
+    if (chars < 0) tf_set_cursor(t, a);   /* moveCursorBy(n) from the old selection end (= cursor) */
+}
+
+/* getNthWordFromPosWS(n, pos, skipWs=true) */
+static int tf_nth_word(const TextField *t, int n, int pos) {
+    int len = tf_len(t);
+    for (int i = 0; i < (n < 0 ? -n : n); i++) {
+        if (n < 0) {
+            while (pos > 0 && t->text[pos - 1] == ' ') pos--;
+            while (pos > 0 && t->text[pos - 1] != ' ') pos--;
+        } else {
+            const char *sp = strchr(t->text + pos, ' ');
+            if (!sp) { pos = len; continue; }
+            pos = (int)(sp - t->text);
+            while (pos < len && t->text[pos] == ' ') pos++;
+        }
+    }
+    return pos;
+}
+
+static void tf_delete_words(TextField *t, int n) {   /* deleteWords */
+    if (!t->text[0]) return;
+    if (t->sel_end != t->cursor) { tf_write(t, ""); return; }
+    int target = tf_nth_word(t, n, t->cursor);
+    int a = target < t->cursor ? target : t->cursor, b = target < t->cursor ? t->cursor : target;
+    memmove(t->text + a, t->text + b, strlen(t->text + b) + 1);
+    if (target < t->cursor) tf_set_cursor(t, a);
+}
+
+static void tf_copy_selection(TextField *t) {   /* GuiScreen.setClipboardString(getSelectedText()) */
+    int lo = t->cursor < t->sel_end ? t->cursor : t->sel_end, hi = t->cursor < t->sel_end ? t->sel_end : t->cursor;
+    char *sel = xmalloc((size_t)(hi - lo) + 1);
+    memcpy(sel, t->text + lo, (size_t)(hi - lo));
+    sel[hi - lo] = 0;
+    plat_clipboard_set(sel);
+    free(sel);
 }
 
 void textfield_tick(TextField *t) { t->cursor_counter++; }
 
+/* GuiTextField.drawTextBox, with the selection drawn in OR_REVERSE logic-op blue */
 void textfield_draw(TextField *t) {
     if (t->bordered) {
         gui_draw_rect(t->x - 1, t->y - 1, t->x + t->w + 1, t->y + t->h + 1, 0xFFA0A0A0u);
         gui_draw_rect(t->x, t->y, t->x + t->w, t->y + t->h, 0xFF000000u);
     }
-    int tx = t->bordered ? t->x + 4 : t->x, ty = t->bordered ? t->y + (t->h - 8) / 2 : t->y;
     uint32_t color = t->enabled ? 0xE0E0E0 : 0x707070;
-    if (t->line_scroll > (int)strlen(t->text)) t->line_scroll = (int)strlen(t->text);
-    char visible[256];
-    int inner = t->bordered ? t->w - 8 : t->w;
-    font_trim(t->text + t->line_scroll, inner, visible, sizeof visible);
-    int cur = t->cursor - t->line_scroll;
-    char before[256];
-    snprintf(before, sizeof before, "%.*s", cur < 0 ? 0 : cur, visible);
-    int end = font_draw_shadow(visible, (float)tx, (float)ty, color);
-    (void)end;
-    int cx = tx + font_width(before);
-    if (t->focused && t->cursor_counter / 6 % 2 == 0 && cur >= 0 && cur <= (int)strlen(visible)) {
-        if (t->cursor < (int)strlen(t->text)) gui_draw_rect(cx, ty - 1, cx + 1, ty + 1 + FONT_HEIGHT, 0xFFD0D0D0u);
-        else font_draw_shadow("_", (float)cx, (float)ty, color);
+    int len = tf_len(t);
+    if (t->line_scroll > len) t->line_scroll = len;
+    int n2 = t->cursor - t->line_scroll, n3 = t->sel_end - t->line_scroll;
+    static char vis[TEXTFIELD_MAX + 1];
+    font_trim(t->text + t->line_scroll, tf_inner_width(t), vis, sizeof vis);
+    int vlen = (int)strlen(vis);
+    int in_view = n2 >= 0 && n2 <= vlen;
+    int blink = t->focused && t->cursor_counter / 6 % 2 == 0 && in_view;
+    int n4 = t->bordered ? t->x + 4 : t->x, n5 = t->bordered ? t->y + (t->h - 8) / 2 : t->y;
+    int n6 = n4;
+    if (n3 > vlen) n3 = vlen;
+    char part[TEXTFIELD_MAX + 1];
+    if (vlen) {
+        snprintf(part, sizeof part, "%.*s", in_view ? n2 : vlen, vis);
+        n6 = font_draw_shadow(part, (float)n6, (float)n5, color);
+    }
+    int bar = t->cursor < len || u16_units(t->text, len) >= t->max_len;
+    int n7 = n6;
+    if (!in_view) n7 = n2 > 0 ? n4 + t->w : n4;
+    else if (bar) { n7--; n6--; }
+    if (vlen && in_view && n2 < vlen) n6 = font_draw_shadow(vis + n2, (float)n6, (float)n5, color);
+    if (blink) {
+        if (bar) gui_draw_rect(n7, n5 - 1, n7 + 1, n5 + 1 + FONT_HEIGHT, 0xFFD0D0D0u);
+        else font_draw_shadow("_", (float)n7, (float)n5, color);
+    }
+    if (n3 != n2) {
+        snprintf(part, sizeof part, "%.*s", n3 < 0 ? 0 : n3, vis);
+        int n8 = n4 + font_width(part);
+        int x0 = n7, y0 = n5 - 1, x1 = n8 - 1, y1 = n5 + 1 + FONT_HEIGHT;   /* drawSelectionBox */
+        if (x0 < x1) { int k = x0; x0 = x1; x1 = k; }
+        if (y0 < y1) { int k = y0; y0 = y1; y1 = k; }
+        if (x1 > t->x + t->w) x1 = t->x + t->w;
+        if (x0 > t->x + t->w) x0 = t->x + t->w;
+        glDisable(GL_TEXTURE_2D);
+        glColor4f(0.0f, 0.0f, 1.0f, 1.0f);
+        glEnable(GL_COLOR_LOGIC_OP);
+        glLogicOp(GL_OR_REVERSE);
+        glBegin(GL_QUADS);
+        glVertex2i(x0, y1); glVertex2i(x1, y1); glVertex2i(x1, y0); glVertex2i(x0, y0);
+        glEnd();
+        glDisable(GL_COLOR_LOGIC_OP);
+        glEnable(GL_TEXTURE_2D);
+        glColor4f(1, 1, 1, 1);
     }
 }
 
-static void textfield_scroll(TextField *t) {
-    int inner = t->bordered ? t->w - 8 : t->w;
-    if (t->cursor < t->line_scroll) t->line_scroll = t->cursor;
-    for (;;) {
-        char tmp[256];
-        snprintf(tmp, sizeof tmp, "%.*s", t->cursor - t->line_scroll, t->text + t->line_scroll);
-        if (font_width(tmp) <= inner || t->line_scroll >= t->cursor) break;
-        t->line_scroll++;
-    }
-}
-
+/* GuiTextField.textboxKeyTyped: returns 1 when the key was used */
 int textfield_key(TextField *t, int key, uint32_t chr) {
     if (!t->focused) return 0;
-    int len = (int)strlen(t->text);
-    if (key == KEY_BACK) {
-        if (t->cursor > 0) {
-            int start = t->cursor - 1;
-            while (start > 0 && (t->text[start] & 0xC0) == 0x80) start--;
-            memmove(t->text + start, t->text + t->cursor, (size_t)(len - t->cursor + 1));
-            t->cursor = start;
-        }
-    } else if (key == KEY_DELETE) {
-        if (t->cursor < len) {
-            int e = t->cursor + 1;
-            while (e < len && (t->text[e] & 0xC0) == 0x80) e++;
-            memmove(t->text + t->cursor, t->text + e, (size_t)(len - e + 1));
-        }
-    } else if (key == KEY_LEFT) {
-        if (t->cursor > 0) { t->cursor--; while (t->cursor > 0 && (t->text[t->cursor] & 0xC0) == 0x80) t->cursor--; }
-    } else if (key == KEY_RIGHT) {
-        if (t->cursor < len) { t->cursor++; while (t->cursor < len && (t->text[t->cursor] & 0xC0) == 0x80) t->cursor++; }
-    } else if (key == KEY_HOME) {
-        t->cursor = 0;
-    } else if (key == KEY_END) {
-        t->cursor = len;
-    } else if (key == KEY_V && (plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL))) {
-        const char *clip = plat_clipboard_get();
-        for (const char *p = clip; p && *p; ) {
-            uint32_t c = utf8_next(&p);
-            if (c >= 32 && c != 127 && c != 0xA7) textfield_key(t, 0, c);
-        }
-    } else if (chr >= 32 && chr != 127 && chr != 0xA7) {
-        char enc[5];
-        int n;
-        if (chr < 0x80) { enc[0] = (char)chr; n = 1; }
-        else if (chr < 0x800) { enc[0] = (char)(0xC0 | chr >> 6); enc[1] = (char)(0x80 | (chr & 63)); n = 2; }
-        else { enc[0] = (char)(0xE0 | chr >> 12); enc[1] = (char)(0x80 | (chr >> 6 & 63)); enc[2] = (char)(0x80 | (chr & 63)); n = 3; }
-        if (len + n <= t->max_len) {
-            memmove(t->text + t->cursor + n, t->text + t->cursor, (size_t)(len - t->cursor + 1));
-            memcpy(t->text + t->cursor, enc, (size_t)n);
-            t->cursor += n;
-        }
-    } else {
-        return 0;
+    int ctrl_only = ctrl_down() && !shift_down() && !alt_down();   /* GuiScreen.isKeyComboCtrl* */
+    if (key == KEY_A && ctrl_only) { tf_set_cursor(t, tf_len(t)); tf_set_selection_pos(t, 0); return 1; }
+    if (key == KEY_C && ctrl_only) { tf_copy_selection(t); return 1; }
+    if (key == KEY_V && ctrl_only) { if (t->enabled) tf_write(t, plat_clipboard_get() ? plat_clipboard_get() : ""); return 1; }
+    if (key == KEY_X && ctrl_only) { tf_copy_selection(t); if (t->enabled) tf_write(t, ""); return 1; }
+    switch (key) {
+    case KEY_LEFT:
+        if (shift_down()) tf_set_selection_pos(t, ctrl_down() ? tf_nth_word(t, -1, t->sel_end) : tf_prev(t, t->sel_end));
+        else if (ctrl_down()) tf_set_cursor(t, tf_nth_word(t, -1, t->cursor));
+        else tf_move_cursor_by(t, -1);
+        return 1;
+    case KEY_RIGHT:
+        if (shift_down()) tf_set_selection_pos(t, ctrl_down() ? tf_nth_word(t, 1, t->sel_end) : tf_next(t, t->sel_end));
+        else if (ctrl_down()) tf_set_cursor(t, tf_nth_word(t, 1, t->cursor));
+        else tf_move_cursor_by(t, 1);
+        return 1;
+    case KEY_BACK:
+        if (t->enabled) { if (ctrl_down()) tf_delete_words(t, -1); else tf_delete_from_cursor(t, -1); }
+        return 1;
+    case KEY_DELETE:
+        if (t->enabled) { if (ctrl_down()) tf_delete_words(t, 1); else tf_delete_from_cursor(t, 1); }
+        return 1;
+    case KEY_HOME:
+        if (shift_down()) tf_set_selection_pos(t, 0); else tf_set_cursor(t, 0);
+        return 1;
+    case KEY_END:
+        if (shift_down()) tf_set_selection_pos(t, tf_len(t)); else tf_set_cursor(t, tf_len(t));
+        return 1;
+    default: break;
     }
-    textfield_scroll(t);
-    return 1;
+    if (key == 0 && chr >= 32 && chr != 127 && chr != 0xA7) {   /* ChatAllowedCharacters.isAllowedCharacter */
+        if (t->enabled) {
+            char enc[5];
+            int n;
+            if (chr < 0x80) { enc[0] = (char)chr; n = 1; }
+            else if (chr < 0x800) { enc[0] = (char)(0xC0 | chr >> 6); enc[1] = (char)(0x80 | (chr & 63)); n = 2; }
+            else if (chr < 0x10000) { enc[0] = (char)(0xE0 | chr >> 12); enc[1] = (char)(0x80 | (chr >> 6 & 63)); enc[2] = (char)(0x80 | (chr & 63)); n = 3; }
+            else { enc[0] = (char)(0xF0 | chr >> 18); enc[1] = (char)(0x80 | (chr >> 12 & 63)); enc[2] = (char)(0x80 | (chr >> 6 & 63)); enc[3] = (char)(0x80 | (chr & 63)); n = 4; }
+            enc[n] = 0;
+            tf_write(t, enc);
+        }
+        return 1;
+    }
+    return 0;
 }
 
+/* GuiTextField.mouseClicked (canLoseFocus); setFocused restarts the blink when the field gains focus */
 void textfield_click(TextField *t, int mx, int my, int button) {
-    t->focused = mx >= t->x && mx < t->x + t->w && my >= t->y && my < t->y + t->h;
+    int inside = mx >= t->x && mx < t->x + t->w && my >= t->y && my < t->y + t->h;
+    if (inside && !t->focused) t->cursor_counter = 0;
+    t->focused = inside;
     if (t->focused && button == 0) {
         int rel = mx - t->x - (t->bordered ? 4 : 0);
-        char tmp[256];
-        font_trim(t->text + t->line_scroll, rel, tmp, sizeof tmp);
-        t->cursor = t->line_scroll + (int)strlen(tmp);
+        static char vis[TEXTFIELD_MAX + 1], tmp[TEXTFIELD_MAX + 1];
+        font_trim(t->text + t->line_scroll, tf_inner_width(t), vis, sizeof vis);
+        font_trim(vis, rel, tmp, sizeof tmp);
+        tf_set_cursor(t, t->line_scroll + (int)strlen(tmp));
     }
 }
 
@@ -1161,6 +1456,9 @@ static int hud_riding_horse(const Player *p) {
 }
 /* EntityPlayerSP.getHorseJumpPower(): the charge accumulated by the jump key in player.c */
 static float hud_horse_jump_power(const Player *p) { return player_horse_jump_power(p); }
+
+/* GuiIngame.getUpdateCounter (commands agent: the tab list health blink in net_gui.c) */
+int gui_ingame_update_counter(void) { return hud_update_counter; }
 
 void hud_tick(Game *g) {
     hud_update_counter++;

@@ -388,6 +388,15 @@ void entity_apply_metadata(Entity *e, int index, int type, const uint8_t *data, 
 }
 
 /* ------------------------------------------------------------------ positions */
+/* Entity.canPassengerSteer on the client: getControllingPassenger (the first passenger of a boat, a pig or an
+ * AbstractHorse; null for every other entity) is the local EntityPlayerSP, whose isUser() is true. */
+int entity_net_can_passenger_steer(const Entity *e) {
+    if (!e || e->passenger_count <= 0 || !e->passengers[0] || !e->passengers[0]->player) return 0;
+    const char *n = short_name(e);
+    return IS(n, "boat") || IS(n, "pig") || IS(n, "horse") || IS(n, "donkey") || IS(n, "mule") || IS(n, "llama") ||
+           IS(n, "zombie_horse") || IS(n, "skeleton_horse");
+}
+
 static int64_t fixed_pos(double v) { return (int64_t)floor(v * 4096.0); }   /* EntityTracker.getPositionLong */
 
 void entity_net_set_server_pos(Entity *e, double x, double y, double z) {
@@ -422,6 +431,7 @@ void entity_net_move_relative(Entity *e, int dx, int dy, int dz, int rotating, f
     e->server_pos_x += dx;
     e->server_pos_y += dy;
     e->server_pos_z += dz;
+    if (entity_net_can_passenger_steer(e)) return;   /* the vehicle this client drives keeps its own position */
     double x = (double)e->server_pos_x / 4096.0, y = (double)e->server_pos_y / 4096.0, z = (double)e->server_pos_z / 4096.0;
     entity_net_set_position_direct(e, x, y, z, rotating ? yaw : e->rotationYaw, rotating ? pitch : e->rotationPitch, 3);
     e->onGround = on_ground;
@@ -430,6 +440,7 @@ void entity_net_move_relative(Entity *e, int dx, int dy, int dz, int rotating, f
 void entity_net_teleport(Entity *e, double x, double y, double z, float yaw, float pitch, int on_ground) {
     if (!e) return;
     entity_net_set_server_pos(e, x, y, z);
+    if (entity_net_can_passenger_steer(e)) return;
     if (fabs(e->posX - x) >= 0.03125 || fabs(e->posY - y) >= 0.015625 || fabs(e->posZ - z) >= 0.03125)
         entity_net_set_position_direct(e, x, y, z, yaw, pitch, 3);
     else
@@ -527,13 +538,21 @@ static void tick_living(Entity *e) {
         if (lv->arrow_hit_timer <= 0) lv->arrow_hit_timer = 20 * (30 - lv->arrow_count);
         if (--lv->arrow_hit_timer <= 0) lv->arrow_count--;
     }
-    /* onLivingUpdate: interpolation instead of AI + travel */
+    /* onLivingUpdate: interpolation instead of AI + travel, except for the mount this client steers
+     * (newPosRotationIncrements is ignored while canPassengerSteer(), and travel() moves it with the rider's input) */
+    int steer = entity_net_can_passenger_steer(e);
     if (e->jumpTicks > 0) e->jumpTicks--;
-    if (!interpolate(e)) { e->motionX *= 0.98; e->motionY *= 0.98; e->motionZ *= 0.98; }
+    if (steer || !interpolate(e)) { e->motionX *= 0.98; e->motionY *= 0.98; e->motionZ *= 0.98; }
     if (fabs(e->motionX) < 0.003) e->motionX = 0.0;
     if (fabs(e->motionY) < 0.003) e->motionY = 0.0;
     if (fabs(e->motionZ) < 0.003) e->motionZ = 0.0;
     if (vt->swing_progress) vt->swing_progress(e);
+    if (steer && vt->travel) {
+        /* AbstractHorse.travel / EntityPig.travel with canPassengerSteer(): full movement, limb swing included */
+        e->moveStrafing *= 0.98f;
+        e->moveForward *= 0.98f;
+        vt->travel(e, e->moveStrafing, e->moveVertical, e->moveForward);
+    } else {
     /* travel(): limb swing is updated on both sides */
     e->prevLimbSwingAmount = e->limbSwingAmount;
     {
@@ -543,6 +562,7 @@ static void tick_living(Entity *e) {
         if (f > 1.0f) f = 1.0f;
         e->limbSwingAmount += (f - e->limbSwingAmount) * 0.4f;
         e->limbSwing += e->limbSwingAmount;
+    }
     }
     /* body yaw (EntityLivingBase.onUpdate) */
     double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
@@ -605,6 +625,15 @@ static void tick_vehicle(Entity *e, const char *n) {
     const EntityVT *vt = entity_vt(e);
     int iv;
     float fv;
+    if (IS(n, "boat") && entity_net_can_passenger_steer(e) && vt->tick) {
+        /* EntityBoat.onUpdate with canPassengerSteer() on the client: the full boat physics with the rider's input
+         * (controlBoat), then CPacketSteerBoat with the two paddle states. The packet goes out before the move in
+         * vanilla; nothing between them changes the paddle states, so sending after the tick is the same packet. */
+        vt->tick(e);
+        net_send_steer_boat(vt->get_int && vt->get_int(e, "boat.paddle_left_moving", &iv) && iv,
+                            vt->get_int && vt->get_int(e, "boat.paddle_right_moving", &iv) && iv);
+        return;
+    }
     if (IS(n, "boat")) {
         /* EntityBoat.onUpdate client parts: hit wobble decay, paddle animation, lerp */
         if (vt->get_int && vt->get_int(e, "boat.time_since_hit", &iv) && iv > 0) entity_set_int(e, "boat.time_since_hit", iv - 1);
@@ -713,10 +742,68 @@ Entity *entity_net_steered_vehicle(Entity *player) {
     if (!player) return NULL;
     Entity *v = player;
     while (v->riding) v = v->riding;
-    if (v == player || v->passenger_count <= 0 || v->passengers[0] != player) return NULL;
-    if (v->kind == ENT_VEHICLE && !IS(short_name(v), "boat")) return NULL;   /* minecarts */
-    if (v->kind != ENT_VEHICLE && !v->lv) return NULL;
-    return v;
+    return v != player && entity_net_can_passenger_steer(v) ? v : NULL;
+}
+
+static float status_pitch(Entity *e) { return (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f; }
+
+/* EntityLivingBase.handleStatusUpdate (with EntityPlayer's sounds) for the statuses every living entity shares: 2 / 33
+ * / 36 / 37 hurt, 3 death, 29 / 30 shield block / break, 46 teleport (EntityLivingBase: 128 portal particles along
+ * the move). On a client world Entity.playSound plays nothing (WorldClient.playSound ignores a null player; the server
+ * sends those sounds), except for the local EntityPlayerSP, which overrides playSound; so only the local player makes
+ * the hurt, thorns, death and shield sounds here. Returns 1 when op is one of these. */
+int entity_net_living_status(Entity *e, int op) {
+    if (!e || (!e->lv && e->kind != ENT_PLAYER)) return 0;
+    int local = e->player != NULL;
+    World *w = e->world;
+    switch (op) {
+    case 2: case 33: case 36: case 37:
+        e->limbSwingAmount = 1.5f;
+        e->hurtResistantTime = 20;                                   /* maxHurtResistantTime */
+        e->hurtTime = e->maxHurtTime = 10;
+        e->attackedAtYaw = 0.0f;
+        if (local) {
+            if (op == 33) entity_play_sound(e, "enchant.thorns.hit", 1.0f, status_pitch(e));
+            /* EntityPlayer.getHurtSound: ON_FIRE (37), DROWN (36), otherwise the plain hurt sound */
+            entity_play_sound(e, op == 37 ? "entity.player.hurt_on_fire" : op == 36 ? "entity.player.hurt_drown" : "entity.player.hurt",
+                              1.0f, status_pitch(e));
+        }
+        return 1;
+    case 3:
+        if (local) entity_play_sound(e, "entity.player.death", 1.0f, status_pitch(e));
+        e->health = 0.0f;
+        if (local) {
+            /* EntityPlayer.onDeath (cause GENERIC): the body hops and slides away from attackedAtYaw */
+            e->motionY = 0.10000000149011612;
+            e->motionX = (double)(-mh_cos((e->attackedAtYaw + e->rotationYaw) * 0.017453292f) * 0.1f);
+            e->motionZ = (double)(-mh_sin((e->attackedAtYaw + e->rotationYaw) * 0.017453292f) * 0.1f);
+        }
+        return 1;
+    case 29:
+        if (local && w) entity_play_sound(e, "item.shield.block", 1.0f, 0.8f + jr_next_float(&w->rand) * 0.4f);
+        return 1;
+    case 30:
+        if (local && w) entity_play_sound(e, "item.shield.break", 0.8f, 0.8f + jr_next_float(&w->rand) * 0.4f);
+        return 1;
+    case 46:
+        for (int j = 0; j < 128 && w; j++) {
+            double d = (double)j / 127.0;
+            float f = (jr_next_float(&e->rand) - 0.5f) * 0.2f, f1 = (jr_next_float(&e->rand) - 0.5f) * 0.2f,
+                  f2 = (jr_next_float(&e->rand) - 0.5f) * 0.2f;
+            double x = e->prevPosX + (e->posX - e->prevPosX) * d + (jr_next_double(&e->rand) - 0.5) * (double)e->width * 2.0;
+            double y = e->prevPosY + (e->posY - e->prevPosY) * d + jr_next_double(&e->rand) * (double)e->height;
+            double z = e->prevPosZ + (e->posZ - e->prevPosZ) * d + (jr_next_double(&e->rand) - 0.5) * (double)e->width * 2.0;
+            world_spawn_particle(w, PT_PORTAL, x, y, z, (double)f, (double)f1, (double)f2, 0);
+        }
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* EntityLivingBase.lastDamage (EntityPlayerSP.setPlayerSPHealth) */
+void entity_net_set_last_damage(Entity *e, float f) {
+    if (e && e->lv) e->lv->last_damage = f;
 }
 
 /* Entity.setPositionAndRotation */

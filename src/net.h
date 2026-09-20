@@ -6,7 +6,8 @@
  *                   network chunk section (BlockStateContainer) decoding
  *   net_crypto.c    SHA-1, Minecraft signed hex digest, AES-128 / CFB8, RSA (PKCS#1 v1.5) public key encryption
  *   net_client.c    connection state machine (handshake -> login -> play), clientbound play packet handlers
- *                   (NetHandlerPlayClient), server list ping (status protocol)
+ *                   (NetHandlerPlayClient), server list ping (status protocol), the server resource pack
+ *                   (handleResourcePack: level:// packs, the PROMPT screen, CPacketResourcePackStatus)
  *   net_play.c      serverbound packets (PlayerControllerMP / EntityPlayerSP.onUpdateWalkingPlayer)
  *   gui_multiplayer.c  GuiMultiplayer / server list (servers.dat) / add-edit server / direct connect /
  *                   GuiConnecting / GuiDisconnected, and the game-side hooks (renderer, screens)
@@ -27,7 +28,19 @@
 
 /* ================================================================== game integration (called by game.c) */
 int  net_connect(Game *g, const char *host, int port);     /* shows GuiConnecting, starts async connection */
+/* Minecraft.setCurrentServerData / getCurrentServerData, as far as handleResourcePackSend needs it: the joined
+ * server's ServerData.ServerResourceMode (ServerData.acceptTextures in servers.dat). gui_multiplayer.c sets it
+ * before net_connect; direct connect and LAN worlds leave it at PROMPT, as vanilla's fresh ServerData does. */
+#define NET_RESOURCE_PROMPT   (-1)
+#define NET_RESOURCE_DISABLED 0
+#define NET_RESOURCE_ENABLED  1
+void net_set_server_resource_mode(int mode);
+int  net_server_resource_mode(void);
+/* the answer to the ->resource_pack_prompt GuiYesNo: accepts (and applies) or declines the pack the server sent,
+ * and moves the server out of PROMPT the way GuiYesNoCallback.confirmClicked does. */
+void net_resource_pack_confirm(int accept);
 void net_tick(Game *g);                                      /* start of run_tick: incoming packets + movement */
+void net_poll(Game *g);      /* every frame (Minecraft.runGameLoop's scheduled tasks): connector + all arrived packets */
 void net_disconnect(Game *g, const char *reason);            /* reason NULL: user quit (no GuiDisconnected) */
 int  net_active(void);                                       /* connecting or connected */
 int  net_in_play(void);                                      /* world received (JoinGame done) */
@@ -38,6 +51,7 @@ void net_send_dig(int status, int x, int y, int z, int face);
 void net_send_use_item_on_block(int x, int y, int z, int face, int hand, float hx, float hy, float hz);
 void net_send_use_item(int hand);
 void net_send_held_item(int slot);
+void net_sync_held_item(void);                               /* PlayerControllerMP.syncCurrentPlayItem */
 void net_send_swing(int hand);
 void net_send_chat(const char *msg);
 void net_send_entity_action(int action);
@@ -134,6 +148,8 @@ int       net_sock_recv(NetSocket s, uint8_t *p, size_t n);         /* bytes rea
 void      net_sock_close(NetSocket s);
 void      net_sock_set_blocking(NetSocket s, int blocking);
 NetSocket net_sock_listen(int *port);                                 /* 127.0.0.1, port 0 = pick a free one */
+NetSocket net_sock_listen_on(const char *ip, int *port);              /* NULL / "" = every interface (server-ip=) */
+int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* the peer's dotted-quad address */
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
 int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
 
@@ -152,7 +168,9 @@ double     net_time(void);                                            /* seconds
 /* Resolve + connect on a background thread (GuiConnecting's connector thread). */
 typedef struct NetConnector NetConnector;
 NetConnector *net_connector_start(const char *host, int port, int timeout_ms);
-int  net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen); /* 0 pending, 1 ok, -1 failed; frees on != 0 */
+/* 0 pending, 1 ok, -1 failed; frees on != 0. host / port (optional) get the address actually used: the SRV target
+ * and port when port 25565 had a _minecraft._tcp record. */
+int  net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen, char *host, size_t host_len, int *port);
 void net_connector_cancel(NetConnector *c);                                          /* frees (socket closed if it connects) */
 
 /* ================================================================== crypto (net_crypto.c) */
@@ -423,6 +441,9 @@ typedef struct NetClient {
     int keep_alives_answered, teleports_confirmed, chunks_received, chat_received;
     int statistics_received, advancements_received, maps_received, payloads_ignored;
     int effects_received, attributes_received, vehicle_moves, books_opened;
+    int recipe_book_packets, ghost_recipes;   /* SPacketRecipeBook / SPacketPlaceGhostRecipe handled */
+    int valid_health;          /* EntityPlayerSP.hasValidHealth (a fresh player on join / respawn) */
+    int permission_level;      /* EntityPlayerSP.permissionLevel (entity status 24..28) */
     char last_chat[512];
     char selected_advancement_tab[128];
 } NetClient;
@@ -456,6 +477,13 @@ typedef struct NetHooks {
     /* SPacketTitle -> GuiIngame.displayTitle (same arguments: NULL / -1 = unchanged) and setOverlayMessage */
     void (*display_title)(Game *g, const char *title, const char *subtitle, int fade_in, int stay, int fade_out);
     void (*overlay_message)(Game *g, const char *text);       /* action bar (SPacketTitle ACTIONBAR, chat type 2) */
+    void (*place_ghost_recipe)(Game *g, int recipe);          /* SPacketPlaceGhostRecipe: crafting recipe index */
+    void (*stats_updated)(Game *g);                           /* SPacketStatistics applied (IProgressMeter) */
+    /* SPacketResourcePackSend with the server in PROMPT mode: show the GuiYesNo of
+     * multiplayer.texturePrompt.line1 / line2 and answer with net_resource_pack_confirm. */
+    void (*resource_pack_prompt)(Game *g);
+    /* a server pack was applied or dropped: Minecraft.refreshResources (gui_resourcepacks.c) */
+    void (*resources_reloaded)(Game *g);
 } NetHooks;
 extern NetHooks g_net_hooks;
 
@@ -486,9 +514,10 @@ void net_tab_overlay_draw(Game *g);                              /* GuiPlayerTab
 void net_scoreboard_draw(Game *g);                               /* GuiIngame.renderScoreboard sidebar (+ boss bars) */
 void net_boss_overlay_draw(Game *g);                             /* GuiBossOverlay for SPacketUpdateBossInfo */
 int  net_boss_overlay_flags(void);                                /* OR of the flags of the server's boss bars */
-/* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels). */
+/* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels), in single player too. */
 int  net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n);   /* 1 if a tooltip should be shown */
-int  net_chat_click(Game *g, int mouse_x, int mouse_y);                        /* 1 if the click was consumed */
+const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y);          /* the click / hover span, or NULL */
+void chat_add_events(const char *formatted, const NetTextEvent *events, int count);   /* styles of a chat line */
 
 /* ---- server list ping (GuiMultiplayer / ServerPinger), blocking ---- */
 typedef struct NetServerStatus {
@@ -502,11 +531,23 @@ typedef struct NetServerStatus {
     uint8_t *favicon_png;      /* decoded PNG bytes (malloc'd) or NULL */
     size_t favicon_len;
     int64_t ping_ms;
+    int legacy;                /* answered only the pre-1.7 ping (ServerPinger.tryCompatibilityPing): protocol -1 */
 } NetServerStatus;
 int  net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus *out);
 void net_status_free(NetServerStatus *s);
 /* "host", "host:port", "[v6]:port" (ServerAddress.fromString) */
 void net_parse_address(const char *s, char *host, size_t host_len, int *port);
+
+/* ---- net_dns.c: ServerAddress.getServerAddress (the _minecraft._tcp SRV record) ---- */
+/* Port 25565 only: host / port become the SRV target and port when DNS has a record, else they stay. Blocking (up to
+ * one second per name server), so it runs on the connector / pinger thread. */
+void net_resolve_server_address(char *host, size_t host_len, int *port);
+int  net_srv_lookup(const char *host, char *target, size_t tcap, int *port);   /* system name servers */
+int  net_srv_lookup_with(const char (*servers)[64], int nservers, int dns_port, const char *host, char *target,
+                         size_t tcap, int *port, int timeout_ms);
+size_t net_dns_make_query(const char *name, int xid, uint8_t *out, size_t cap);
+/* 1 SRV found, 0 answer without SRV, -2 NXDOMAIN, -1 error; *truncated = TC bit */
+int  net_dns_parse_srv(const uint8_t *m, size_t len, int xid, char *target, size_t tcap, int *port, int *truncated);
 uint8_t *net_base64_decode(const char *s, size_t *out_len);
 
 /* sound event registry id -> "entity.generic.explode" (SoundEvent.REGISTRY), NULL if unknown */
@@ -518,6 +559,13 @@ int     entity_net_remove_effect(Entity *e, int potion);                        
 int     entity_net_attribute_begin(Entity *e, const char *name, double base);                   /* SPacketEntityProperties */
 void    entity_net_attribute_modifier(Entity *e, int attr, int64_t most, int64_t least, double amount, int op);
 Entity *entity_net_steered_vehicle(Entity *player);                                              /* SPacketMoveVehicle */
+int     entity_net_can_passenger_steer(const Entity *e);   /* Entity.canPassengerSteer: the local player controls e */
+/* EntityPlayer.getName for a player entity: the GameProfile name (other players: from the player list entry at spawn;
+ * the local player: the session name); NULL for non-players */
+const char *net_player_entity_name(const Entity *e);
+void    entity_net_set_last_damage(Entity *e, float f);   /* EntityLivingBase.lastDamage */
+/* EntityLivingBase.handleStatusUpdate hurt (2/33/36/37), death (3), shield (29/30), teleport (46); 1 if handled */
+int     entity_net_living_status(Entity *e, int op);
 void    entity_net_set_position_and_rotation(Entity *e, double x, double y, double z, float yaw, float pitch);
 
 #endif

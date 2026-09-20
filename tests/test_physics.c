@@ -1,4 +1,13 @@
-/* test_physics.c - checks player movement against vanilla 1.12.2 reference values on a flat stone platform. */
+/* test_physics.c - checks player movement against vanilla 1.12.2 reference values on a flat stone platform.
+ *
+ * Build + run from the project root (Git Bash), after ./build.sh:
+ *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+ *   mkdir -p build/tmp
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_physics.c $(find build/obj -name "*.o" ! -name game.o) \
+ *     build/tmp/game_nomain.o -o build/test_physics.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     && (cd build && ./test_physics.exe ..)
+ */
 #include "../src/world.h"
 #include "../src/player.h"
 #include "../src/assets.h"

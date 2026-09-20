@@ -1,0 +1,14 @@
+20 down 2
+21 up 2
+30 cmd give this_is_a_very_long_bogus_item_name_that_should_wrap_across_two_lines_of_the_chat_window_when_rendered_by_the_hud 1
+32 cmd time set 1000
+34 mouse 427 155
+36 down 0
+37 up 0
+40 shot hud_chat_closed.png
+42 key 20
+50 shot hud_chat_open.png
+52 key 1
+56 key 61
+66 shot hud_debug.png
+68 quit

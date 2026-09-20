@@ -5,7 +5,7 @@
  * Build (Git Bash, project root):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_render_chunks.c src/render_util.c \
  *     src/render_colors.c src/render_block.c src/render_chunks.c src/world.c src/region.c src/block.c src/mathx.c \
- *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c \
+ *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c src/datafix.c \
  *     -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32
  */
 #include "../src/render.h"
@@ -24,6 +24,7 @@ Entity *world_entity_at(World *w, int i) { (void)w; (void)i; return 0; }
 #include "../src/gen.h"
 #include "../src/assets.h"
 #include "../src/item.h"
+#include "../src/options.h"    /* g_options: render_chunks.c reads Options.useVbo */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -40,6 +41,12 @@ void lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]
 /* ======================================================================== stubs */
 
 int g_leaves_fancy = 1;
+
+/* render_chunks.c reads Options.useVbo and resolves the ARB_vertex_buffer_object entry points through the platform
+ * layer. Neither options.c nor a platform backend is linked here and there is no GL context, so useVbo stays 0 and
+ * the vertex buffer path is never taken; the test only exercises the meshing, which is context-free. */
+Options g_options;
+void *plat_gl_proc(const char *name) { (void)name; return NULL; }
 
 static BState air_actual(const Block *b, BState s, World *w, int x, int y, int z) { return s; }
 static int d_false(const Block *b, BState s) { return 0; }
@@ -77,6 +84,8 @@ void world_spawn_particle(World *w, int type, double x, double y, double z, doub
 int block_is_exception_for_attaching(const Block *b) { return 0; }
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) { return NULL; }
 void gen_destroy(ChunkGenerator *g) {}
+int gen_chunk_check_light(ChunkGenerator *g, struct World *w, struct Chunk *c) { return 1; }
+void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out) { for (int i = 0; i < w * h; i++) out[i] = 1; }
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz) { return NULL; }
 void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
@@ -90,6 +99,10 @@ void lightning_weather_tick_chunk(World *w, struct Chunk *c, int raining, int th
 float gen_biome_temperature_at(int id, int x, int y, int z) { return 0.8f; }
 int gen_biome_can_rain(int id) { return 1; }
 void cauldron_fill_with_rain(World *w, int x, int y, int z) {}
+/* render_colors.c resource-pack generation counter, and world.c's save-side structure data hooks */
+int assets_generation(void) { return 0; }
+void structs_save_data(ChunkGenerator *g, struct World *w) {}
+void (*structs_file_writer)(const char *path, const struct Nbt *root, int via_tmp);
 
 /* ---- model system stub: unit cube for stone, like FaceBakery output of block/cube_all ---- */
 static Sprite g_sprites[6];

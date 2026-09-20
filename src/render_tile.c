@@ -267,6 +267,12 @@ static GLuint banner_texture(int shield, int base_dmg, const Nbt *patterns) {
         if (kl < (int)sizeof key - 16) kl += snprintf(key + kl, sizeof key - (size_t)kl, "%s%d", hash, col);
     }
     double now = plat_time();
+    static int cache_gen = -1;
+    if (cache_gen != assets_generation()) {   /* [gui] resource packs changed: the layered textures are rebuilt */
+        for (int i = 0; i < g_banner_count; i++) { glDeleteTextures(1, &g_banner_cache[i].tex); free(g_banner_cache[i].key); }
+        g_banner_count = 0;
+        cache_gen = assets_generation();
+    }
     for (int i = 0; i < g_banner_count; i++)
         if (!strcmp(g_banner_cache[i].key, key)) { g_banner_cache[i].last_use = now; return g_banner_cache[i].tex; }
     int slot = g_banner_count;
@@ -287,6 +293,32 @@ static GLuint banner_texture(int shield, int base_dmg, const Nbt *patterns) {
     return g_banner_cache[slot].tex;
 }
 
+/* ------------------------------------------------------------------ destroy stages
+ * TileEntitySpecialRenderer.DESTROY_STAGES: with a breaking stage the chest, ender chest, shulker box, sign, skull and
+ * bed renderers draw their model once more with textures/blocks/destroy_stage_N.png, the texture matrix scaled to the
+ * model texture's size in 16 px tiles and moved by 1/16 */
+static int g_destroy = -1;
+
+static int bind_or_destroy(const char *tex, float su, float sv) {
+    if (g_destroy < 0) { rm_bind(tex); return 0; }
+    char p[64];
+    snprintf(p, sizeof p, "textures/blocks/destroy_stage_%d.png", g_destroy);
+    rm_bind(p);
+    glMatrixMode(GL_TEXTURE);
+    glPushMatrix();
+    glScalef(su, sv, 1.0f);
+    glTranslatef(0.0625f, 0.0625f, 0.0625f);
+    glMatrixMode(GL_MODELVIEW);
+    return 1;
+}
+
+static void destroy_end(int pushed) {
+    if (!pushed) return;
+    glMatrixMode(GL_TEXTURE);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+}
+
 /* ------------------------------------------------------------------ models */
 static ModelChest *m_chest(void) { return (ModelChest *)model_get("ModelChest"); }
 static ModelChest *m_large_chest(void) { return (ModelChest *)model_get("ModelLargeChest"); }
@@ -298,9 +330,9 @@ static void chest_draw(int large, int n2, int xpos_adj, int zpos_adj, const char
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    rm_bind(tex);
+    int dst = bind_or_destroy(tex, large ? 8.0f : 4.0f, 4.0f);
     glPushMatrix();
-    rm_color(1.0f, 1.0f, 1.0f, alpha);
+    if (!dst) rm_color(1.0f, 1.0f, 1.0f, alpha);
     glTranslatef(d, d2 + 1.0f, d3 + 1.0f);
     glScalef(1.0f, -1.0f, -1.0f);
     glTranslatef(0.5f, 0.5f, 0.5f);
@@ -319,6 +351,7 @@ static void chest_draw(int large, int n2, int xpos_adj, int zpos_adj, const char
     mdl_chest_render_all(m);
     glPopMatrix();
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
+    destroy_end(dst);
 }
 
 static float ts_lid(const TileState *t, float partial) { return t ? t->prev_lid + (t->lid - t->prev_lid) * partial : 0.0f; }
@@ -351,7 +384,7 @@ static void shulker_draw(int color, int facing, float progress, float d, float d
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
     glDisable(GL_CULL_FACE);
-    rm_bind(tex);
+    int dst = bind_or_destroy(tex, 4.0f, 4.0f);
     glPushMatrix();
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
     glTranslatef(d + 0.5f, d2 + 1.5f, d3 + 0.5f);
@@ -375,6 +408,7 @@ static void shulker_draw(int color, int facing, float progress, float d, float d
     glEnable(GL_CULL_FACE);
     glPopMatrix();
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
+    destroy_end(dst);
 }
 
 static void render_shulker_box(World *w, int x, int y, int z, BState s, float d, float d2, float d3, float partial) {
@@ -408,7 +442,7 @@ static void render_sign(World *w, const Nbt *t, BState s, float d, float d2, flo
         glTranslatef(0.0f, -0.3125f, -0.4375f);
         m->stick->show = 0;
     }
-    rm_bind("textures/entity/sign.png");
+    int dst = bind_or_destroy("textures/entity/sign.png", 4.0f, 2.0f);
     glPushMatrix();
     glScalef(0.6666667f, -0.6666667f, -0.6666667f);
     mdl_sign_render(m);
@@ -417,7 +451,7 @@ static void render_sign(World *w, const Nbt *t, BState s, float d, float d2, flo
     glScalef(0.010416667f, -0.010416667f, 0.010416667f);
     glNormal3f(0.0f, 0.0f, -0.010416667f);
     glDepthMask(GL_FALSE);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4 && !dst; i++) {   /* no text in the destroy pass */
         char key[8], text[1024], wrapped[1024];
         snprintf(key, sizeof key, "Text%d", i + 1);
         sign_line(nbt_string(t, key, NULL), text, sizeof text);
@@ -431,6 +465,7 @@ static void render_sign(World *w, const Nbt *t, BState s, float d, float d2, flo
     glDepthMask(GL_TRUE);
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
     glPopMatrix();
+    destroy_end(dst);
 }
 
 /* ------------------------------------------------------------------ TileEntityBannerRenderer */
@@ -502,15 +537,17 @@ static const char *skull_player_texture(const Nbt *owner) {
 
 void render_tile_skull(float f, float f2, float f3, int facing, float f4, int n, const Nbt *owner, float f5) {
     Model *model = model_get("ModelSkeletonHead");
+    const char *tex;
     switch (n) {
-    default: rm_bind("textures/entity/skeleton/skeleton.png"); break;
-    case 1: rm_bind("textures/entity/skeleton/wither_skeleton.png"); break;
-    case 2: rm_bind("textures/entity/zombie/zombie.png"); model = model_get("ModelHumanoidHead"); break;
-    case 3: model = model_get("ModelHumanoidHead"); rm_bind(skull_player_texture(owner)); break;
-    case 4: rm_bind("textures/entity/creeper/creeper.png"); break;
-    case 5: rm_bind("textures/entity/enderdragon/dragon.png"); model = model_get("ModelDragonHead"); break;
+    default: tex = "textures/entity/skeleton/skeleton.png"; break;
+    case 1: tex = "textures/entity/skeleton/wither_skeleton.png"; break;
+    case 2: tex = "textures/entity/zombie/zombie.png"; model = model_get("ModelHumanoidHead"); break;
+    case 3: model = model_get("ModelHumanoidHead"); tex = skull_player_texture(owner); break;
+    case 4: tex = "textures/entity/creeper/creeper.png"; break;
+    case 5: tex = "textures/entity/enderdragon/dragon.png"; model = model_get("ModelDragonHead"); break;
     }
     if (!model) return;
+    int dst = bind_or_destroy(tex, 4.0f, 2.0f);
     glPushMatrix();
     glDisable(GL_CULL_FACE);
     if (facing == FACE_UP) {
@@ -534,6 +571,7 @@ void render_tile_skull(float f, float f2, float f3, int facing, float f4, int n,
     model_render(model, NULL, f5, 0.0f, 0.0f, f4, 0.0f, 0.0625f);
     if (n == 3 && !blend) glDisable(GL_BLEND);
     glPopMatrix();
+    destroy_end(dst);
 }
 
 static void render_skull(World *w, int x, int y, int z, const Nbt *t, BState s, float d, float d2, float d3, float partial) {
@@ -579,8 +617,11 @@ static void render_bed(World *w, const Nbt *t, BState s, float d, float d2, floa
     (void)w;
     int meta = block_meta(s);
     int color = nbt_get(t, "color") ? (int)nbt_int(t, "color", 14) : 14;
-    bind_bed(color);
+    int dst = 0;
+    if (g_destroy >= 0) dst = bind_or_destroy(NULL, 4.0f, 4.0f);
+    else bind_bed(color);
     bed_piece((meta & 8) != 0, d, d2, d3, meta & 3);
+    destroy_end(dst);
 }
 
 /* ------------------------------------------------------------------ TileEntityBeaconRenderer */
@@ -827,23 +868,26 @@ static void end_portal_draw(World *w, int x, int y, int z, int gateway, double d
     glColor4f(1, 1, 1, 1);
 }
 
+int *tile_gateway_cooldown(World *w, int x, int y, int z);   /* tile_tick.c: TileEntityEndGateway.teleportCooldown */
+
 static void render_end_gateway(World *w, int x, int y, int z, const Nbt *t, float d, float d2, float d3, float partial) {
     GLboolean fog = glIsEnabled(GL_FOG);
     glDisable(GL_FOG);
-    TileState *ts = ts_get(x, y, z);
-    /* no client tick for gateways: age = stored Age + ticks since first seen; teleport cooldown is not tracked */
-    int64_t age = nbt_int(t, "Age", 0) + (w->info.total_time - ts->created_tick);
-    if (age < 200) {
+    /* TileEntityEndGateway: the Age the tile tick advances and the teleport cooldown (40 after every teleport and
+     * every 2400 ticks, the block event 1 the client receives) */
+    int64_t age = nbt_int(t, "Age", 0);
+    int cooldown = *tile_gateway_cooldown(w, x, y, z);
+    int spawning = age < 200, cooling = cooldown > 0;
+    if (spawning || cooling) {
         glAlphaFunc(GL_GREATER, 0.1f);
         rm_bind("textures/entity/end_gateway_beam.png");
-        float f3 = ((float)age + partial) / 200.0f;
-        if (f3 < 0.0f) f3 = 0.0f;
-        if (f3 > 1.0f) f3 = 1.0f;
-        double d4 = 256.0 - d2;
+        float f3 = spawning ? clampf(((float)age + partial) / 200.0f, 0.0f, 1.0f)           /* getSpawnPercent */
+                            : 1.0f - clampf(((float)cooldown - partial) / 40.0f, 0.0f, 1.0f);   /* getCooldownPercent */
+        double d4 = spawning ? 256.0 - d2 : 50.0;
         f3 = mh_sin(f3 * PI_F);
         int n2 = floor_i((double)f3 * d4);
         float col[3];
-        dye_components(2, col);   /* MAGENTA */
+        dye_components(spawning ? 2 : 10, col);   /* MAGENTA while spawning, PURPLE while cooling down */
         beam_segment(d, d2, d3, partial, f3, (double)w->info.total_time, 0, n2, col, 0.15, 0.175);
         beam_segment(d, d2, d3, partial, f3, (double)w->info.total_time, 0, -n2, col, 0.15, 0.175);
     }
@@ -1010,13 +1054,19 @@ static void render_spawner(World *w, int x, int y, int z, const Nbt *t, float d,
     glTranslatef(0.0f, -0.2f, 0.0f);
     glRotatef(-30.0f, 1.0f, 0.0f, 0.0f);
     glScalef(f2, f2, f2);
-    /* setLocationAndAngles(..., 0, 0); the entity sits at the spawner so its brightness is the spawner's */
-    e->posX = e->prevPosX = e->lastTickPosX = (double)x + 0.5;
-    e->posY = e->prevPosY = e->lastTickPosY = (double)y;
-    e->posZ = e->prevPosZ = e->lastTickPosZ = (double)z + 0.5;
+    /* renderMob: setLocationAndAngles(d, d2, d3, 0, 0) with the camera-relative render position, like vanilla (the
+     * lightmap stays the one the dispatcher set for the spawner; what reads the entity's own position - the shadow and
+     * name tag distance checks, Entity.getBrightness - sees those small coordinates), then renderEntity(..., false) */
+    e->posX = e->prevPosX = e->lastTickPosX = (double)x - g_cam_x;
+    e->posY = e->prevPosY = e->lastTickPosY = (double)y - g_cam_y;
+    e->posZ = e->prevPosZ = e->lastTickPosZ = (double)z - g_cam_z;
+    {
+        float hw = e->width / 2.0f;
+        e->bb = aabb(e->posX - hw, e->posY, e->posZ - hw, e->posX + hw, e->posY + e->height, e->posZ + hw);
+    }
     e->rotationYaw = e->prevRotationYaw = 0.0f;
     e->rotationPitch = e->prevRotationPitch = 0.0f;
-    rm_render_entity(e, 0.0, 0.0, 0.0, 0.0f, partial, 0);
+    rm_render_entity(e, 0.0, 0.0, 0.0, 0.0f, partial, 1);
     glPopMatrix();
 }
 
@@ -1072,7 +1122,170 @@ void render_tile_set_chest_open(int x, int y, int z, int open) {
 
 /* ------------------------------------------------------------------ TileEntityRendererDispatcher */
 typedef enum { TE_NONE, TE_CHEST, TE_ENDER_CHEST, TE_SHULKER, TE_SIGN, TE_BANNER, TE_SKULL, TE_BED, TE_BEACON,
-               TE_END_PORTAL, TE_END_GATEWAY, TE_ENCHANT, TE_PISTON, TE_SPAWNER } TeKind;
+               TE_END_PORTAL, TE_END_GATEWAY, TE_ENCHANT, TE_PISTON, TE_SPAWNER, TE_STRUCTURE } TeKind;
+
+/* ------------------------------------------------------------------ TileEntityStructureRenderer
+ * For players who may use command blocks (and spectators): a SAVE or LOAD structure block with a size of at least 1
+ * shows its (mirrored, rotated) bounding box when in SAVE mode or with "show bounding box"; SAVE mode with "show air"
+ * also marks every air (blue) and structure void (red) block inside it with a small black-outlined box. Full bright,
+ * no fog, blended. */
+int player_can_use_command_block(Entity *player);   /* glue.c */
+
+static int nbt_enum(const Nbt *t, const char *key, const char *const *names, int n, int def) {
+    const char *v = nbt_string(t, key, "");
+    for (int i = 0; i < n; i++) if (!strcmp(names[i], v)) return i;
+    return def;
+}
+
+static void struct_box(double d, double d2, double d3, double d4, double d5, double d6) {
+    /* renderBox: the strip's first and last vertices use BufferBuilder.color(float) with 223 and 0, which overflows
+     * into (33, 255, 255, 222); both only start or end the strip */
+    glLineWidth(2.0f);
+    glBegin(GL_LINE_STRIP);
+#define SV(x, y, z, r, g, b, a) (glColor4ub(r, g, b, a), glVertex3d(x, y, z))
+    SV(d, d2, d3, 33, 255, 255, 222);
+    SV(d, d2, d3, 223, 223, 223, 255);
+    SV(d4, d2, d3, 223, 127, 127, 255);
+    SV(d4, d2, d6, 223, 223, 223, 255);
+    SV(d, d2, d6, 223, 223, 223, 255);
+    SV(d, d2, d3, 127, 127, 223, 255);
+    SV(d, d5, d3, 127, 223, 127, 255);
+    SV(d4, d5, d3, 223, 223, 223, 255);
+    SV(d4, d5, d6, 223, 223, 223, 255);
+    SV(d, d5, d6, 223, 223, 223, 255);
+    SV(d, d5, d3, 223, 223, 223, 255);
+    SV(d, d5, d6, 223, 223, 223, 255);
+    SV(d, d2, d6, 223, 223, 223, 255);
+    SV(d4, d2, d6, 223, 223, 223, 255);
+    SV(d4, d5, d6, 223, 223, 223, 255);
+    SV(d4, d5, d3, 223, 223, 223, 255);
+    SV(d4, d2, d3, 223, 223, 223, 255);
+    SV(d4, d2, d3, 33, 255, 255, 222);
+#undef SV
+    glEnd();
+    glLineWidth(1.0f);
+}
+
+/* RenderGlobal.drawBoundingBox into an open line strip */
+static void struct_bb(double d, double d2, double d3, double d4, double d5, double d6, float r, float g, float b, float a) {
+#define BV(x, y, z, al) (glColor4f(r, g, b, al), glVertex3d(x, y, z))
+    BV(d, d2, d3, 0.0f); BV(d, d2, d3, a); BV(d4, d2, d3, a); BV(d4, d2, d6, a); BV(d, d2, d6, a); BV(d, d2, d3, a);
+    BV(d, d5, d3, a); BV(d4, d5, d3, a); BV(d4, d5, d6, a); BV(d, d5, d6, a); BV(d, d5, d3, a);
+    BV(d, d5, d6, 0.0f); BV(d, d2, d6, a); BV(d4, d5, d6, 0.0f); BV(d4, d2, d6, a); BV(d4, d5, d3, 0.0f);
+    BV(d4, d2, d3, a); BV(d4, d2, d3, 0.0f);
+#undef BV
+}
+
+/* renderInvisibleBlocks: the black 3 px pass, then the coloured 1 px pass */
+static void struct_invisible(World *w, int x, int y, int z, const int pos[3], const int size[3], double d, double d2,
+                             double d3, int outline) {
+    glLineWidth(outline ? 3.0f : 1.0f);
+    glBegin(GL_LINE_STRIP);
+    int x0 = x + pos[0], y0 = y + pos[1], z0 = z + pos[2];
+    BState air_s = block_by_id(0)->default_state, void_s = block_by_id(217)->default_state;
+    for (int bx = x0; bx <= x0 + size[0] - 1; bx++)
+        for (int by = y0; by <= y0 + size[1] - 1; by++)
+            for (int bz = z0; bz <= z0 + size[2] - 1; bz++) {
+                BState s = world_get_state(w, bx, by, bz);
+                int air = s == air_s, vd = s == void_s;
+                if (!air && !vd) continue;
+                float f = air ? 0.05f : 0.0f;
+                double a0 = (double)((float)(bx - x) + 0.45f) + d - (double)f;
+                double b0 = (double)((float)(by - y) + 0.45f) + d2 - (double)f;
+                double c0 = (double)((float)(bz - z) + 0.45f) + d3 - (double)f;
+                double a1 = (double)((float)(bx - x) + 0.55f) + d + (double)f;
+                double b1 = (double)((float)(by - y) + 0.55f) + d2 + (double)f;
+                double c1 = (double)((float)(bz - z) + 0.55f) + d3 + (double)f;
+                if (outline) struct_bb(a0, b0, c0, a1, b1, c1, 0.0f, 0.0f, 0.0f, 1.0f);
+                else if (air) struct_bb(a0, b0, c0, a1, b1, c1, 0.5f, 0.5f, 1.0f, 1.0f);
+                else struct_bb(a0, b0, c0, a1, b1, c1, 1.0f, 0.25f, 0.25f, 1.0f);
+            }
+    glEnd();
+}
+
+static void render_structure(World *w, int x, int y, int z, const Nbt *t, float fd, float fd2, float fd3) {
+    Player *pl = g_viewer;
+    if (!pl || (!player_can_use_command_block(&pl->e) && pl->game_type != 3)) return;
+    static const char *const MODES[4] = {"SAVE", "LOAD", "CORNER", "DATA"};
+    static const char *const ROTS[4] = {"NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"};
+    static const char *const MIRRORS[3] = {"NONE", "LEFT_RIGHT", "FRONT_BACK"};
+    int mode = nbt_enum(t, "mode", MODES, 4, 3);
+    int pos[3] = {clampi((int)nbt_int(t, "posX", 0), -32, 32), clampi((int)nbt_int(t, "posY", 0), -32, 32),
+                  clampi((int)nbt_int(t, "posZ", 0), -32, 32)};
+    int size[3] = {clampi((int)nbt_int(t, "sizeX", 0), 0, 32), clampi((int)nbt_int(t, "sizeY", 0), 0, 32),
+                   clampi((int)nbt_int(t, "sizeZ", 0), 0, 32)};
+    if (size[0] < 1 || size[1] < 1 || size[2] < 1) return;
+    if (mode != 0 && mode != 1) return;
+    int rot = nbt_enum(t, "rotation", ROTS, 4, 0), mirror = nbt_enum(t, "mirror", MIRRORS, 3, 0);
+    int show_bb = nbt_int(t, "showboundingbox", 0) != 0, show_air = nbt_int(t, "showair", 0) != 0;
+    double d = fd, d2 = fd2, d3 = fd3;
+    double d11 = pos[0], d12 = pos[2];
+    double d13 = d2 + (double)pos[1] - 0.01, d14 = d13 + (double)size[1] + 0.02;
+    double d9, d8, d7, d6, d5, d4;
+    switch (mirror) {
+    case 1: d9 = (double)size[0] + 0.02; d8 = -((double)size[2] + 0.02); break;
+    case 2: d9 = -((double)size[0] + 0.02); d8 = (double)size[2] + 0.02; break;
+    default: d9 = (double)size[0] + 0.02; d8 = (double)size[2] + 0.02; break;
+    }
+    switch (rot) {
+    case 1:
+        d7 = d + (d8 < 0.0 ? d11 - 0.01 : d11 + 1.0 + 0.01);
+        d6 = d3 + (d9 < 0.0 ? d12 + 1.0 + 0.01 : d12 - 0.01);
+        d5 = d7 - d8; d4 = d6 + d9;
+        break;
+    case 2:
+        d7 = d + (d9 < 0.0 ? d11 - 0.01 : d11 + 1.0 + 0.01);
+        d6 = d3 + (d8 < 0.0 ? d12 - 0.01 : d12 + 1.0 + 0.01);
+        d5 = d7 - d9; d4 = d6 - d8;
+        break;
+    case 3:
+        d7 = d + (d8 < 0.0 ? d11 + 1.0 + 0.01 : d11 - 0.01);
+        d6 = d3 + (d9 < 0.0 ? d12 - 0.01 : d12 + 1.0 + 0.01);
+        d5 = d7 + d8; d4 = d6 - d9;
+        break;
+    default:
+        d7 = d + (d9 < 0.0 ? d11 + 1.0 + 0.01 : d11 - 0.01);
+        d6 = d3 + (d8 < 0.0 ? d12 + 1.0 + 0.01 : d12 - 0.01);
+        d5 = d7 + d9; d4 = d6 + d8;
+        break;
+    }
+    GLint shade;
+    glGetIntegerv(GL_SHADE_MODEL, &shade);
+    glShadeModel(GL_FLAT);   /* the block entity pass is flat-shaded: each segment takes its end vertex's colour */
+    glDisable(GL_FOG);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (mode == 0 || show_bb) struct_box(d7, d13, d6, d5, d14, d4);
+    if (mode == 0 && show_air) {
+        struct_invisible(w, x, y, z, pos, size, d, d2, d3, 1);
+        struct_invisible(w, x, y, z, pos, size, d, d2, d3, 0);
+    }
+    glLineWidth(1.0f);
+    glShadeModel((GLenum)shade);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_FOG);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+}
+
+int render_damaged_list(int (*out)[4], int max);   /* render_entities.c: RenderGlobal.damagedBlocks */
+
+/* the block entity compound at x/y/z in its chunk's list (NULL when none) */
+static const Nbt *tile_find_nbt(World *w, int x, int y, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (!c || !c->tile_entities_nbt) return NULL;
+    const Nbt *list = c->tile_entities_nbt;
+    for (int i = 0; i < list->count; i++) {
+        const Nbt *t = list->children[i];
+        if (t->type == TAG_COMPOUND && nbt_int(t, "x", 0) == x && nbt_int(t, "y", 0) == y && nbt_int(t, "z", 0) == z) return t;
+    }
+    return NULL;
+}
 
 static TeKind te_kind(const char *id) {
     if (!strncmp(id, "minecraft:", 10)) id += 10;
@@ -1082,7 +1295,7 @@ static TeKind te_kind(const char *id) {
         {"skull", TE_SKULL}, {"Skull", TE_SKULL}, {"bed", TE_BED}, {"beacon", TE_BEACON}, {"Beacon", TE_BEACON},
         {"end_portal", TE_END_PORTAL}, {"Airportal", TE_END_PORTAL}, {"end_gateway", TE_END_GATEWAY}, {"EndGateway", TE_END_GATEWAY},
         {"enchanting_table", TE_ENCHANT}, {"EnchantTable", TE_ENCHANT}, {"piston", TE_PISTON}, {"Piston", TE_PISTON},
-        {"mob_spawner", TE_SPAWNER}, {"MobSpawner", TE_SPAWNER},
+        {"mob_spawner", TE_SPAWNER}, {"MobSpawner", TE_SPAWNER}, {"structure_block", TE_STRUCTURE}, {"Structure", TE_STRUCTURE},
     };
     for (int i = 0; i < (int)(sizeof K / sizeof K[0]); i++) if (!strcmp(K[i].n, id)) return K[i].k;
     return TE_NONE;
@@ -1103,6 +1316,7 @@ static int kind_matches_block(TeKind k, int id) {
     case TE_ENCHANT: return id == ID_ENCHANTING_TABLE;
     case TE_PISTON: return id == ID_PISTON_EXTENSION;
     case TE_SPAWNER: return id == 52;
+    case TE_STRUCTURE: return id == 255;
     default: return 0;
     }
 }
@@ -1113,7 +1327,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
     g_viewer = viewer;
 
     g_frame++;
-    Entity *e = &viewer->e;
+    Entity *e = rw_view_entity(viewer);   /* TileEntityRendererDispatcher.entity: the render view entity */
     g_cam_x = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial;
     g_cam_y = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial;
     g_cam_z = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial;
@@ -1149,6 +1363,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
                 double dx = (double)x + 0.5 - g_cam_x, dy = (double)y + 0.5 - g_cam_y, dz = (double)z + 0.5 - g_cam_z;
                 int global = k == TE_BEACON || k == TE_END_GATEWAY;
                 if (dx * dx + dy * dy + dz * dz >= (global ? 65536.0 : 4096.0)) continue;
+                if (k == TE_STRUCTURE) global = 1;   /* isGlobalRenderer: drawn whether or not its chunk is in view */
                 float d = (float)((double)x - g_cam_x), d2 = (float)((double)y - g_cam_y), d3 = (float)((double)z - g_cam_z);
                 if (!global && !frustum_box_visible(fr, d - 1.0f, d2 - 1.0f, d3 - 1.0f, d + 2.0f, d2 + 2.0f, d3 + 2.0f)) continue;
                 BState s = world_get_state(w, x, y, z);
@@ -1175,6 +1390,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
                 case TE_ENCHANT: render_enchanting_table(x, y, z, d, d2, d3, partial); break;
                 case TE_PISTON: render_piston(w, x, y, z, t, d, d2, d3, partial); break;
                 case TE_SPAWNER: render_spawner(w, x, y, z, t, d, d2, d3, partial); break;
+                case TE_STRUCTURE: render_structure(w, x, y, z, t, d, d2, d3); break;
                 default: break;
                 }
                 glEnable(GL_CULL_FACE);
@@ -1182,6 +1398,57 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
                 glAlphaFunc(GL_GREATER, 0.1f);
             }
         }
+
+    /* RenderGlobal.renderEntities, after the block entities: those with hasCustomBreakingProgress are drawn again with
+     * their breaking stage, blended DST_COLOR / SRC_COLOR with polygon offset -3 (preRenderDamagedBlocks); a chest's
+     * stage goes to the chest that draws the double chest */
+    int dmg[64][4];
+    int nd = render_damaged_list(dmg, 64);
+    if (nd > 0) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-3.0f, -3.0f);
+        glEnable(GL_ALPHA_TEST);
+        glAlphaFunc(GL_GREATER, 0.1f);
+        for (int i = 0; i < nd; i++) {
+            int x = dmg[i][0], y = dmg[i][1], z = dmg[i][2];
+            BState s = world_get_state(w, x, y, z);
+            int id = BS_ID(s);
+            int custom = id == ID_CHEST || id == ID_TRAPPED_CHEST || id == ID_ENDER_CHEST || id == ID_STANDING_SIGN ||
+                         id == ID_WALL_SIGN || id == ID_SKULL || id == ID_BED || (id >= 219 && id <= 234);
+            if (!custom) continue;
+            if (id == ID_CHEST || id == ID_TRAPPED_CHEST) {   /* adjacentChestXNeg, then adjacentChestZNeg */
+                if (BS_ID(world_get_state(w, x - 1, y, z)) == id) x--;
+                else if (BS_ID(world_get_state(w, x, y, z - 1)) == id) z--;
+                s = world_get_state(w, x, y, z);
+            }
+            const Nbt *t = tile_find_nbt(w, x, y, z);
+            if (!t) continue;
+            double dx = (double)x + 0.5 - g_cam_x, dy = (double)y + 0.5 - g_cam_y, dz = (double)z + 0.5 - g_cam_z;
+            if (dx * dx + dy * dy + dz * dz >= 4096.0) continue;
+            float d = (float)((double)x - g_cam_x), d2 = (float)((double)y - g_cam_y), d3 = (float)((double)z - g_cam_z);
+            rm_lighting(1);
+            rm_set_light_packed(world_get_combined_light(w, x, y, z, 0));
+            rm_color(1.0f, 1.0f, 1.0f, 1.0f);
+            g_destroy = dmg[i][3];
+            switch (te_kind(nbt_string(t, "id", ""))) {
+            case TE_CHEST: render_chest(w, x, y, z, s, d, d2, d3, partial); break;
+            case TE_ENDER_CHEST: render_ender_chest(w, x, y, z, s, d, d2, d3, partial); break;
+            case TE_SHULKER: render_shulker_box(w, x, y, z, s, d, d2, d3, partial); break;
+            case TE_SIGN: render_sign(w, t, s, d, d2, d3); break;
+            case TE_SKULL: render_skull(w, x, y, z, t, s, d, d2, d3, partial); break;
+            case TE_BED: render_bed(w, t, s, d, d2, d3); break;
+            default: break;
+            }
+            g_destroy = -1;
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+        }
+        glPolygonOffset(0.0f, 0.0f);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthMask(GL_TRUE);
+    }
 
     rm_lighting(was_lit);
     glDisable(GL_BLEND);

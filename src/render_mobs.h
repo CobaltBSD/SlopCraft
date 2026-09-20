@@ -34,6 +34,7 @@ typedef struct RenderMgr {
     float light[3];                /* current lightmap RGB (0..1) */
     int overlay_active;            /* hurt/colour multiplier pass requested */
     float overlay[4];
+    float alpha;                   /* colour alpha multiplier for rm_color (0 = 1): ParticleMobAppearance's fade */
 } RenderMgr;
 extern RenderMgr g_rm;
 
@@ -43,6 +44,7 @@ void rm_set_light_packed(int packed);                         /* sky<<20 | block
 void rm_fullbright(void);                                     /* = rm_set_light_packed(0xF000F0) */
 void rm_bind(const char *path);                               /* textures/entity/... */
 void rm_lighting(int on);                                     /* RenderHelper.enable/disableStandardItemLighting */
+void rm_lighting_off(void);                                   /* = rm_lighting(0) */
 float rm_interp_rot(float prev, float cur, float partial);    /* RenderLivingBase.interpolateRotation */
 int  rm_entity_light(Entity *e);                              /* Entity.getBrightnessForRender */
 float rm_entity_brightness(Entity *e);                        /* Entity.getBrightness */
@@ -113,6 +115,8 @@ void render_register(const EntityRenderDef *def);
 const EntityRenderDef *render_lookup(const char *type);
 /* RenderManager.renderEntity: renders e at camera-relative x/y/z incl. shadow/fire/name */
 void rm_render_entity(Entity *e, double x, double y, double z, float yaw, float partial, int shadow_and_fire);
+/* RenderManager.setDebugBoundingBox (F3+B): returns the new state */
+int  rm_toggle_debug_bounding_box(void);
 
 /* group registration functions (weak in render_mobs.c) */
 void render_mobs_register_passive(void);

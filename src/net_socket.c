@@ -190,7 +190,9 @@ int net_sock_recv(NetSocket s, uint8_t *p, size_t n) {
 
 int net_sock_wait_readable(NetSocket s, int timeout_ms) { return wait_fd(RAW(s), 0, timeout_ms); }
 
-NetSocket net_sock_listen(int *port) {
+/* ip NULL or "" binds every interface (the server's default server-ip=), otherwise a dotted-quad address;
+ * *port 0 picks a free one and is filled in with what was bound. */
+NetSocket net_sock_listen_on(const char *ip, int *port) {
     if (!net_sock_init()) return NET_INVALID_SOCKET;
     RawSock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #ifdef _WIN32
@@ -203,9 +205,12 @@ NetSocket net_sock_listen(int *port) {
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(0x7F000001);
+    if (!ip || !*ip) a.sin_addr.s_addr = htonl(INADDR_ANY);
+    else if (!strcmp(ip, "localhost")) a.sin_addr.s_addr = htonl(0x7F000001);
+    else a.sin_addr.s_addr = inet_addr(ip);
     a.sin_port = htons((unsigned short)(port ? *port : 0));
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 4) != 0) {
+    /* SOMAXCONN: the server accepts the whole backlog each tick, unlike the 4 the test listener needs */
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, SOMAXCONN) != 0) {
         net_sock_close((NetSocket)s);
         return NET_INVALID_SOCKET;
     }
@@ -213,6 +218,20 @@ NetSocket net_sock_listen(int *port) {
     getsockname(s, (struct sockaddr *)&a, &al);
     if (port) *port = ntohs(a.sin_port);
     return (NetSocket)s;
+}
+
+NetSocket net_sock_listen(int *port) { return net_sock_listen_on("localhost", port); }
+
+/* EntityPlayerMP.getPlayerIP / the "/1.2.3.4:5678" of SocketAddress.toString */
+int net_sock_peer_ip(NetSocket s, char *out, size_t n) {
+    struct sockaddr_in a;
+    socklen_t al = sizeof a;
+    if (!n) return 0;
+    out[0] = 0;
+    if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
+    const char *p = inet_ntoa(a.sin_addr);
+    snprintf(out, n, "%s", p ? p : "");
+    return out[0] != 0;
 }
 
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms) {
@@ -362,6 +381,8 @@ struct NetConnector {
     int done, cancelled;
     NetSocket sock;
     char err[256];
+    char resolved_host[256];   /* ServerAddress after the SRV lookup: what the handshake names */
+    int resolved_port;
 };
 
 static void connector_free(NetConnector *c) {
@@ -372,12 +393,19 @@ static void connector_free(NetConnector *c) {
 static void connector_main(void *arg) {
     NetConnector *c = arg;
     char err[256];
-    NetSocket s = net_sock_connect(c->host, c->port, c->timeout_ms, err, sizeof err);
+    /* ServerAddress.fromString: port 25565 goes through the _minecraft._tcp SRV record first */
+    char host[256];
+    int port = c->port;
+    snprintf(host, sizeof host, "%s", c->host);
+    net_resolve_server_address(host, sizeof host, &port);
+    NetSocket s = net_sock_connect(host, port, c->timeout_ms, err, sizeof err);
     net_mutex_lock(c->lock);
     int cancelled = c->cancelled;
     if (!cancelled) {
         c->sock = s;
         snprintf(c->err, sizeof c->err, "%s", err);
+        snprintf(c->resolved_host, sizeof c->resolved_host, "%s", host);
+        c->resolved_port = port;
         c->done = 1;
     }
     net_mutex_unlock(c->lock);
@@ -403,7 +431,7 @@ NetConnector *net_connector_start(const char *host, int port, int timeout_ms) {
     return c;
 }
 
-int net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen) {
+int net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen, char *host, size_t host_len, int *port) {
     net_mutex_lock(c->lock);
     int done = c->done;
     net_mutex_unlock(c->lock);
@@ -411,6 +439,8 @@ int net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen
     net_thread_join(c->thread);
     NetSocket s = c->sock;
     if (err && errlen) snprintf(err, errlen, "%s", c->err);
+    if (host && host_len && c->resolved_host[0]) snprintf(host, host_len, "%s", c->resolved_host);
+    if (port && c->resolved_port > 0) *port = c->resolved_port;
     connector_free(c);
     *out = s;
     return s == NET_INVALID_SOCKET ? -1 : 1;

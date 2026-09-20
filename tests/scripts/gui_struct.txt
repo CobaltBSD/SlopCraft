@@ -1,0 +1,41 @@
+40 cheats 1
+42 cmd gamemode 1
+44 cmd setblock ~ ~ ~2 structure_block 0
+50 look 0 35
+60 open structhit
+62 mouse 168 390
+64 down 0
+65 up 0
+70 char 104
+71 char 46
+72 char 111
+73 char 117
+74 char 115
+75 char 101
+80 shot struct_save.png
+82 down 0
+83 up 0
+88 mouse 400 390
+90 down 0
+91 up 0
+95 mouse 427 390
+96 down 0
+97 up 0
+100 shot struct_load.png
+102 mouse 168 390
+104 down 0
+105 up 0
+110 shot struct_corner.png
+112 down 0
+113 up 0
+114 down 0
+115 up 0
+116 mouse 268 440
+118 down 0
+119 up 0
+125 key 61
+130 shot struct_done.png
+140 key 61
+142 open structhit
+150 shot struct_reopen.png
+160 quit

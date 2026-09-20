@@ -6,6 +6,7 @@
 #include "entity_internal.h"
 #include "particles.h"
 #include "audio.h"
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);   /* glue.c */
@@ -22,11 +23,24 @@ static void shrink_unless_creative(Entity *player, ItemStack *st) {
     st->count--;
     if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
 }
+/* ItemStack.hasDisplayName -> setCustomNameTag(getDisplayName()) (an empty name counts too) */
 static void apply_custom_name_from_stack(Entity *e, const ItemStack *st) {
     if (!st->tag) return;
     const Nbt *disp = nbt_get(st->tag, "display");
-    const char *name = disp ? nbt_string(disp, "Name", NULL) : NULL;
-    if (name && *name) { free(e->custom_name); e->custom_name = xstrdup(name); }
+    const Nbt *n = disp ? nbt_get(disp, "Name") : NULL;
+    if (n && n->type == TAG_STRING) { free(e->custom_name); e->custom_name = xstrdup(n->str ? n->str : ""); }
+}
+
+/* NBTTagCompound.merge: every tag of src replaces the same-named one of dst, except that two compounds merge */
+static void nbt_merge_compound(Nbt *dst, const Nbt *src) {
+    for (int i = 0; i < src->count; i++) {
+        const Nbt *c = src->children[i];
+        if (!c->name) continue;
+        Nbt *d = nbt_get(dst, c->name);
+        if (c->type == TAG_COMPOUND && d && d->type == TAG_COMPOUND) { nbt_merge_compound(d, c); continue; }
+        if (d) nbt_remove(dst, c->name);
+        nbt_add(dst, nbt_clone(c));
+    }
 }
 
 /* ================================================================== XP orbs */
@@ -62,11 +76,12 @@ Entity *entity_spawn_xp_orb(World *w, double x, double y, double z, int value) {
 
 static void xp_construct(Entity *e) { XD(e)->health = 5; }
 
+/* EntityXPOrb.onUpdate (audit: it stopped after a death in Entity.onEntityUpdate and its target search counted
+ * spectators) */
 static void xp_tick(Entity *e) {
     World *w = e->world;
     XpData *d = XD(e);
     entity_base_update(e);
-    if (e->isDead) return;
     if (e->pickupDelay > 0) e->pickupDelay--;
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     if (!e->no_gravity) e->motionY -= 0.029999999329447746;
@@ -80,7 +95,7 @@ static void xp_tick(Entity *e) {
     Entity *closest = d->closest_id ? world_entity_by_id(w, d->closest_id) : NULL;
     if (d->target_color < d->color - 20 + e->id % 100) {
         if (!closest || entity_dist_sq(closest, e) > 64.0) {
-            closest = world_closest_player(w, e->posX, e->posY, e->posZ, 8.0, 0);
+            closest = world_closest_player(w, e->posX, e->posY, e->posZ, 8.0, 1);   /* getClosestPlayerToEntity: NOT_SPECTATING */
             d->closest_id = closest ? closest->id : 0;
         }
         d->target_color = d->color;
@@ -112,20 +127,21 @@ static void xp_tick(Entity *e) {
 }
 
 static int xp_attack_from(Entity *e, const DamageSource *s, float amount) {
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     e->velocity_changed = 1;
     XD(e)->health = (int)((float)XD(e)->health - amount);
     if (XD(e)->health <= 0) entity_set_dead(e);
     return 0;
 }
 
-/* EnchantmentHelper.getEnchantedItem(MENDING): a random damaged equipment piece with mending */
+/* EnchantmentHelper.getEnchantedItem(MENDING): a random piece of equipment (EntityEquipmentSlot order) that has
+ * Mending, damaged or not (audit: only damaged ones were candidates) */
 static ItemStack *mending_item(Entity *player) {
     ItemStack *cand[6];
     int n = 0;
     for (int s = 0; s < 6; s++) {
         ItemStack *st = living_slot(player, s);
-        if (stack_empty(st) || st->damage <= 0 || ench_level(st, 70) <= 0) continue;
+        if (stack_empty(st) || ench_level(st, 70) <= 0) continue;
         cand[n++] = st;
     }
     return n ? cand[jr_next_int_n(&player->rand, n)] : NULL;
@@ -136,13 +152,10 @@ void xp_orb_tick_pickup(Entity *e, Entity *player) {
     if (!p || e->isDead) return;
     if (e->pickupDelay != 0 || p->xp_orb_cooldown != 0) return;
     p->xp_orb_cooldown = 2;
-    World *w = e->world;
-    world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.experience_orb.pickup", SC_PLAYERS, 0.1f,
-                     0.5f * ((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.7f + 1.8f));
-    world_spawn_particle(w, PT_ITEM_TAKE, e->posX, e->posY, e->posZ, (double)player->id, 0, 0, 0);
+    entity_on_item_pickup(player, e, 1);   /* onItemPickup(this, 1): the client's sound at the orb */
     XpData *d = XD(e);
     ItemStack *st = mending_item(player);
-    if (st) {
+    if (st && st->damage > 0) {   /* isItemDamaged */
         int j = d->value * 2 < st->damage ? d->value * 2 : st->damage;
         d->value -= j / 2;
         st->damage -= j;
@@ -488,7 +501,10 @@ static void cloud_tick(Entity *e) {
         }
     }
     PotionSpec sp[32];
+    /* EntityAreaEffectCloud.onUpdate quarters the duration of the potion TYPE's effects only; the custom
+     * `effects` list is appended afterwards with addAll and keeps its durations. */
     int n = d->potion[0] ? potion_type_effects(d->potion, sp, 16) : 0;
+    const int n_type = n;
     for (int i = 0; i < d->effect_count && n < 32; i++) {
         sp[n].potion = d->effects[i].potion; sp[n].duration = d->effects[i].duration; sp[n].amplifier = d->effects[i].amplifier;
         sp[n].ambient = d->effects[i].ambient; sp[n].particles = d->effects[i].particles; n++;
@@ -507,7 +523,8 @@ static void cloud_tick(Entity *e) {
         if (d->hit_count < MAX_CLOUD_HITS) { d->hit_ids[d->hit_count] = t->id; d->hit_until[d->hit_count] = e->ticksExisted + d->reapplication_delay; d->hit_count++; }
         for (int k = 0; k < n; k++) {
             if (potion_is_instant(sp[k].potion)) potion_apply_instant(t, sp[k].potion, sp[k].amplifier, e, owner, 0.5);
-            else entity_add_potion(t, sp[k].potion, sp[k].duration / 4, sp[k].amplifier, sp[k].ambient, sp[k].particles);
+            else entity_add_potion(t, sp[k].potion, k < n_type ? sp[k].duration / 4 : sp[k].duration,
+                                   sp[k].amplifier, sp[k].ambient, sp[k].particles);
         }
         if (d->radius_on_use != 0.0f) {
             f += d->radius_on_use;
@@ -759,7 +776,8 @@ static void boat_break_on_fall(Entity *e) {
     for (int i = 0; i < 2; i++) entity_drop_item(e, stack_make(280, 1, 0), 0.0f);
 }
 
-static int boat_team_filter(Entity *o, void *ctx) { (void)ctx; return entity_can_be_pushed(o); }
+/* getTeamCollisionPredicate(boat) (commands agent: scoreboard team collisionRule) */
+static int boat_team_filter(Entity *o, void *ctx) { return entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
 static void boat_tick(Entity *e) {
     BoatData *d = BOD(e);
@@ -767,7 +785,7 @@ static void boat_tick(Entity *e) {
     d->prev_status = d->status;
     d->status = boat_get_status(e);
     d->out_of_control = (d->status == BS_UNDER_WATER || d->status == BS_UNDER_FLOWING_WATER) ? d->out_of_control + 1.0f : 0.0f;
-    if (d->out_of_control >= 60.0f) entity_remove_passengers(e);
+    if (!w->is_remote && d->out_of_control >= 60.0f) entity_remove_passengers(e);
     if (d->time_since_hit > 0) d->time_since_hit--;
     if (d->damage_taken > 0.0f) d->damage_taken -= 1.0f;
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
@@ -782,7 +800,7 @@ static void boat_tick(Entity *e) {
     /* updateFallState */
     if (!e->riding) {
         if (e->onGround) {
-            if (e->fallDistance > 3.0f && d->status == BS_ON_LAND && !was_on_ground) {
+            if (e->fallDistance > 3.0f && d->status == BS_ON_LAND && !was_on_ground && !w->is_remote) {
                 entity_set_dead(e);
                 boat_break_on_fall(e);
             }
@@ -806,7 +824,7 @@ static void boat_tick(Entity *e) {
     }
     entity_do_block_collisions(e);
     Entity *list[32];
-    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, -0.01f, 0.2f), boat_team_filter, NULL, list, 32);
+    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, -0.01f, 0.2f), boat_team_filter, e, list, 32);
     Entity *ctrl = e->passenger_count ? e->passengers[0] : NULL;
     int can_pick = !(ctrl && ctrl->kind == ENT_PLAYER);
     for (int i = 0; i < n; i++) {
@@ -823,7 +841,7 @@ static void boat_tick(Entity *e) {
 
 static int boat_attack_from(Entity *e, const DamageSource *s, float amount) {
     BoatData *d = BOD(e);
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (e->isDead) return 1;
     if (s->source && entity_is_passenger_of(s->source, e)) return 0;
     d->forward_dir = -d->forward_dir;
@@ -851,6 +869,21 @@ static int boat_box_vs(Entity *e, Entity *other, AABB *out) { (void)e; if (!enti
 static int boat_pushable(const Entity *e) { (void)e; return 1; }
 static double boat_mounted(Entity *e) { (void)e; return -0.1; }
 static int boat_can_fit(Entity *e, Entity *p) { (void)p; return e->passenger_count < 2; }
+/* EntityBoat.applyYawToEntity: the passenger's body follows the boat and its yaw stays within 105 degrees of it */
+static void boat_apply_yaw(Entity *e, Entity *p) {
+    entity_set_render_yaw_offset(p, e->rotationYaw);   /* silverfish / endermite turn too */
+    float g = wrapf(p->rotationYaw - e->rotationYaw);
+    float g2 = clampf(g, -105.0f, 105.0f);
+    p->prevRotationYaw += g2 - g;
+    p->rotationYaw += g2 - g;
+    p->rotationYawHead = p->rotationYaw;
+}
+
+/* Entity.turn's ridingEntity.applyOrientationToEntity(this): only EntityBoat overrides it (applyYawToEntity) */
+void entity_apply_orientation(Entity *vehicle, Entity *passenger) {
+    if (vehicle && passenger && vehicle->kind == ENT_VEHICLE && entity_is_type(vehicle, "boat")) boat_apply_yaw(vehicle, passenger);
+}
+
 static void boat_update_passenger(Entity *e, Entity *p) {
     BoatData *d = BOD(e);
     int idx = 0;
@@ -867,15 +900,10 @@ static void boat_update_passenger(Entity *e, Entity *p) {
     entity_set_position(p, e->posX + vx, e->posY + (double)f1, e->posZ + vz);
     p->rotationYaw += d->delta_rotation;
     p->rotationYawHead += d->delta_rotation;
-    p->renderYawOffset = e->rotationYaw;
-    float g = wrapf(p->rotationYaw - e->rotationYaw);
-    float g2 = clampf(g, -105.0f, 105.0f);
-    p->prevRotationYaw += g2 - g;
-    p->rotationYaw += g2 - g;
-    p->rotationYawHead = p->rotationYaw;
+    boat_apply_yaw(e, p);
     if (p->type && (p->type->flags & ETF_ANIMAL) && e->passenger_count > 1) {
         int j = p->id % 2 == 0 ? 90 : 270;
-        p->renderYawOffset += (float)j;
+        entity_set_render_yaw_offset(p, p->renderYawOffset + (float)j);
         p->rotationYawHead += (float)j;
     }
 }
@@ -1010,7 +1038,8 @@ ItemStack *minecart_inventory(Entity *e, int *count) {
     return *count ? d->items : NULL;
 }
 
-static double cart_max_speed(Entity *e) { return CAD(e)->mtype == MC_FURNACE ? 0.4 : 0.4; }
+/* EntityMinecart.getMaximumSpeed 0.4; EntityMinecartFurnace 0.2 (audit: the furnace cart used 0.4) */
+static double cart_max_speed(Entity *e) { return CAD(e)->mtype == MC_FURNACE ? 0.2 : 0.4; }
 
 static int cart_get_pos(Entity *e, double x, double y, double z, Vec3d *out) {
     World *w = e->world;
@@ -1037,7 +1066,7 @@ static void cart_apply_drag(Entity *e) {
     if (d->mtype == MC_FURNACE) {
         double d0 = d->push_x * d->push_x + d->push_z * d->push_z;
         if (d0 > 1.0E-4) {
-            d0 = sqrt(d0);
+            d0 = (double)(float)sqrt(d0);   /* MathHelper.sqrt */
             d->push_x /= d0; d->push_z /= d0;
             e->motionX *= 0.800000011920929; e->motionY *= 0.0; e->motionZ *= 0.800000011920929;
             e->motionX += d->push_x * 1.0; e->motionZ += d->push_z * 1.0;
@@ -1080,7 +1109,7 @@ static void cart_move_along_track(Entity *e, int bx, int by, int bz, BState s) {
     }
     if (brake) {
         double v = sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-        if (v < 0.03) { e->motionX = 0; e->motionY = 0; e->motionZ = 0; }
+        if (v < 0.03) { e->motionX *= 0.0; e->motionY *= 0.0; e->motionZ *= 0.0; }
         else { e->motionX *= 0.5; e->motionY *= 0.0; e->motionZ *= 0.5; }
     }
     double d7 = bx + 0.5 + (*m)[0][0] * 0.5, d6 = bz + 0.5 + (*m)[0][2] * 0.5;
@@ -1093,15 +1122,6 @@ static void cart_move_along_track(Entity *e, int bx, int by, int bz, BState s) {
     e->posX = d7 + d10 * d3;
     e->posZ = d6 + d11 * d3;
     entity_set_position(e, e->posX, e->posY, e->posZ);
-    if (cd->mtype == MC_FURNACE) {
-        double p = cd->push_x * cd->push_x + cd->push_z * cd->push_z;
-        if (p > 1.0E-4 && e->motionX * e->motionX + e->motionZ * e->motionZ > 0.001) {
-            p = sqrt(p);
-            cd->push_x /= p; cd->push_z /= p;
-            if (cd->push_x * e->motionX + cd->push_z * e->motionZ < 0.0) { cd->push_x = 0.0; cd->push_z = 0.0; }
-            else { double q = p / cart_max_speed(e); cd->push_x *= q; cd->push_z *= q; }
-        }
-    }
     double mx = e->motionX, mz = e->motionZ;
     if (e->passenger_count) { mx *= 0.75; mz *= 0.75; }
     double max = cart_max_speed(e);
@@ -1137,6 +1157,17 @@ static void cart_move_along_track(Entity *e, int bx, int by, int bz, BState s) {
             else if (blk_is_normal_cube(world_get_state(w, bx, by, bz + 1))) e->motionZ = -0.02;
         }
     }
+    /* EntityMinecartFurnace.moveAlongTrack: after the base move, the push is renormalised to the cart's speed (dropped
+     * when it points against the motion). audit: it ran before the move, with a double sqrt */
+    if (cd->mtype == MC_FURNACE) {
+        double p = cd->push_x * cd->push_x + cd->push_z * cd->push_z;
+        if (p > 1.0E-4 && e->motionX * e->motionX + e->motionZ * e->motionZ > 0.001) {
+            p = (double)(float)sqrt(p);
+            cd->push_x /= p; cd->push_z /= p;
+            if (cd->push_x * e->motionX + cd->push_z * e->motionZ < 0.0) { cd->push_x = 0.0; cd->push_z = 0.0; }
+            else { double q = p / cart_max_speed(e); cd->push_x *= q; cd->push_z *= q; }
+        }
+    }
 }
 
 static void cart_move_derailed(Entity *e) {
@@ -1148,31 +1179,70 @@ static void cart_move_derailed(Entity *e) {
     if (!e->onGround) { e->motionX *= (double)0.95f; e->motionY *= (double)0.95f; e->motionZ *= (double)0.95f; }
 }
 
+/* EntityMinecartTNT.explodeCart: World.createExplosion(cart, ..., damagesTerrain) - no fire (audit: it set fires) */
 static void cart_explode(Entity *e, double speed_sq) {
     World *w = e->world;
+    if (w->is_remote) return;
     double d = sqrt(speed_sq);
     if (d > 5.0) d = 5.0;
-    world_new_explosion(w, e, e->posX, e->posY, e->posZ, (float)(4.0 + jr_next_double(R(e)) * 1.5 * d), 1, 1);
+    world_new_explosion(w, e, e->posX, e->posY, e->posZ, (float)(4.0 + jr_next_double(R(e)) * 1.5 * d), 0, 1);
     entity_set_dead(e);
+}
+
+/* EntityMinecartTNT.ignite: fuse 80, entity state 10, the primed sound (BLOCKS; a silent cart makes none) */
+static void cart_tnt_ignite(Entity *e) {
+    CartData *d = CAD(e);
+    d->tnt_fuse = 80;
+    if (e->world->is_remote) return;
+    world_set_entity_state(e, 10);
+    if (!e->silent) world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, "entity.tnt.primed", SC_BLOCKS, 1.0f, 1.0f);
+}
+
+/* String.equalsIgnoreCase for ASCII */
+static int strncasecmp_ascii(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return x - y;
+        if (!x) return 0;
+    }
+    return 0;
 }
 
 /* CommandBlockBaseLogic.trigger for the cart's logic: at most once per world tick (LastExecution), the cart as the
  * sender entity, SuccessCount and (while TrackOutput) LastOutput kept in the logic's NBT */
 int commands_run_logic(World *w, Entity *entity, double x, double y, double z, const char *command, char *out, int out_len);
+/* CommandBlockBaseLogic.trigger: lastExecution is the saved LastExecution only while UpdateLastExecution is set (else
+ * -1); the "Searge" easter egg answers #itzlipofutzli (SuccessCount 1, no LastExecution update); otherwise LastOutput
+ * is cleared, the command runs (SuccessCount; while TrackOutput the last message becomes LastOutput) and LastExecution
+ * is the world time, or dropped (-1, not saved) when UpdateLastExecution is false. audit: LastOutput survived a silent
+ * run, LastExecution was always written, there was no easter egg */
 static void cart_command_trigger(Entity *e) {
     World *w = e->world;
     Nbt *t = minecart_command_nbt(e);
     if (!t || w->is_remote) return;
     int64_t now = w->info.total_time;
-    if (nbt_get(t, "LastExecution") && nbt_int(t, "LastExecution", 0) == now) return;
+    int update = nbt_int(t, "UpdateLastExecution", 1) != 0;
+    int64_t last = update && nbt_has(t, "LastExecution") ? nbt_int(t, "LastExecution", -1) : -1;
+    if (now == last) return;
+    int track = nbt_int(t, "TrackOutput", 1) != 0;
+    const char *stored = nbt_string(t, "Command", "");
+    if (strlen(stored) == 6 && !strncasecmp_ascii(stored, "Searge", 6)) {   /* "Searge".equalsIgnoreCase */
+        if (track) nbt_set_string(t, "LastOutput", "{\"text\":\"#itzlipofutzli\"}");
+        nbt_set_int(t, TAG_INT, "SuccessCount", 1);
+        return;
+    }
     char cmd[512], out[1024] = "";
-    snprintf(cmd, sizeof cmd, "%s", nbt_string(t, "Command", ""));
+    snprintf(cmd, sizeof cmd, "%s", stored);
+    nbt_remove(t, "LastOutput");   /* this.lastOutput = null */
     int n = commands_run_logic(w, e, e->posX, e->posY, e->posZ, cmd, out, (int)sizeof out);
     t = minecart_command_nbt(e);
     if (!t) return;
-    if (out[0] && nbt_int(t, "TrackOutput", 1)) nbt_set_string(t, "LastOutput", out);
+    if (out[0] && track) nbt_set_string(t, "LastOutput", out);
     nbt_set_int(t, TAG_INT, "SuccessCount", n);
-    nbt_set_int(t, TAG_LONG, "LastExecution", now);
+    if (update && now > 0) nbt_set_int(t, TAG_LONG, "LastExecution", now);   /* written only when > 0 */
+    else nbt_remove(t, "LastExecution");
 }
 
 static void cart_activator(Entity *e, int x, int y, int z, int powered) {
@@ -1181,9 +1251,7 @@ static void cart_activator(Entity *e, int x, int y, int z, int powered) {
         if (e->passenger_count) entity_remove_passengers(e);
         if (d->rolling_amp == 0) { d->rolling_dir = -d->rolling_dir; d->rolling_amp = 10; d->damage = 50.0f; e->velocity_changed = 1; }
     } else if (d->mtype == MC_TNT && powered && d->tnt_fuse < 0) {
-        d->tnt_fuse = 80;
-        world_set_entity_state(e, 10);
-        entity_play_sound(e, "entity.tnt.primed", 1.0f, 1.0f);
+        cart_tnt_ignite(e);
     } else if (d->mtype == MC_HOPPER) {
         d->hopper_enabled = !powered;
     } else if (d->mtype == MC_COMMAND && powered && e->ticksExisted - d->activator_cooldown >= 4) {
@@ -1345,7 +1413,8 @@ Entity *minecart_container_at(World *w, int x, int y, int z) {
     return NULL;
 }
 
-static int cart_team_filter(Entity *o, void *ctx) { (void)ctx; return entity_can_be_pushed(o); }
+/* getTeamCollisionPredicate(cart) (commands agent: scoreboard team collisionRule) */
+static int cart_team_filter(Entity *o, void *ctx) { return entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
 /* audit: MovingSoundMinecart (started for every cart in the client world, WorldClient.onEntityAdded) and
  * MovingSoundMinecartRiding (EntityPlayerSP.startRiding on a cart; no attenuation) */
@@ -1380,19 +1449,6 @@ static void cart_tick_body(Entity *e) {
     if (e->posY < -64.0) { entity_set_dead(e); return; }
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     e->prevRotationYaw = e->rotationYaw; e->prevRotationPitch = e->rotationPitch;
-    if (d->mtype == MC_FURNACE) {
-        if (d->fuel > 0) d->fuel--;
-        if (d->fuel <= 0) { d->push_x = 0.0; d->push_z = 0.0; }
-        if (d->fuel > 0 && jr_next_int_n(R(e), 4) == 0)
-            world_spawn_particle(w, PT_SMOKE_LARGE, e->posX, e->posY + 0.8, e->posZ, 0, 0, 0, 0);
-    }
-    if (d->mtype == MC_TNT && d->tnt_fuse > 0) {
-        d->tnt_fuse--;
-        world_spawn_particle(w, PT_SMOKE_NORMAL, e->posX, e->posY + 0.5, e->posZ, 0, 0, 0, 0);
-    } else if (d->mtype == MC_TNT && d->tnt_fuse == 0) {
-        cart_explode(e, e->motionX * e->motionX + e->motionZ * e->motionZ);
-        return;
-    }
     if (!e->no_gravity) e->motionY -= (double)0.04f;
     int bx = floor_i(e->posX), by = floor_i(e->posY), bz = floor_i(e->posZ);
     if (is_rail(world_get_state(w, bx, by - 1, bz))) by--;
@@ -1414,7 +1470,7 @@ static void cart_tick_body(Entity *e) {
     if (dy < -170.0 || dy >= 170.0) { e->rotationYaw += 180.0f; d->in_reverse = !d->in_reverse; }
     entity_set_rotation(e, e->rotationYaw, e->rotationPitch);
     Entity *list[32];
-    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, 0.0, 0.2f), cart_team_filter, NULL, list, 32);
+    int n = world_entities_in_aabb(w, e, aabb_grow(e->bb, 0.2f, 0.0, 0.2f), cart_team_filter, e, list, 32);
     if (d->mtype == MC_RIDEABLE && e->motionX * e->motionX + e->motionZ * e->motionZ > 0.01) {
         for (int i = 0; i < n; i++) {
             Entity *o = list[i];
@@ -1434,8 +1490,27 @@ static void cart_tick_body(Entity *e) {
         }
     }
     entity_handle_water_movement(e);
-    if (e->fire > 0) { e->fire--; }
-    if (entity_is_in_lava(e)) { entity_attack(e, DMG_LAVA, 4.0f); entity_set_fire(e, 15); }
+    /* the subclasses' onUpdate after super.onUpdate (audit: the furnace fuel and the TNT fuse ran before the move, and
+     * carts burnt / took lava damage like other entities, which EntityMinecart's own onUpdate never does) */
+    if (d->mtype == MC_FURNACE) {
+        if (d->fuel > 0) d->fuel--;
+        if (d->fuel <= 0) { d->push_x = 0.0; d->push_z = 0.0; }
+        if (d->fuel > 0 && jr_next_int_n(R(e), 4) == 0)
+            world_spawn_particle(w, PT_SMOKE_LARGE, e->posX, e->posY + 0.8, e->posZ, 0, 0, 0, 0);
+    }
+    if (d->mtype == MC_TNT) {
+        if (d->tnt_fuse > 0) {
+            d->tnt_fuse--;
+            world_spawn_particle(w, PT_SMOKE_NORMAL, e->posX, e->posY + 0.5, e->posZ, 0, 0, 0, 0);
+        } else if (d->tnt_fuse == 0) {
+            cart_explode(e, e->motionX * e->motionX + e->motionZ * e->motionZ);
+        }
+        /* running into a wall at speed sets it off */
+        if (e->collidedHorizontally) {
+            double sp = e->motionX * e->motionX + e->motionZ * e->motionZ;
+            if (sp >= 0.009999999776482582) cart_explode(e, sp);
+        }
+    }
     if (d->mtype == MC_HOPPER && !e->isDead) cart_hopper_tick(e);
     /* EntityMinecartMobSpawner.onUpdate: the logic runs at the cart's own block position */
     if (d->mtype == MC_SPAWNER && !e->isDead && d->spawner_ready && !w->is_remote)
@@ -1457,9 +1532,12 @@ static void cart_apply_collision(Entity *e, Entity *o) {
     int other_cart = o->kind == ENT_VEHICLE && o->data && strstr(entity_type_name(o), "minecart");
     if (other_cart) {
         double ex = o->posX - e->posX, ez = o->posZ - e->posZ;
-        double l1 = sqrt(ex * ex + ez * ez);
-        double cx = cos((double)(e->rotationYaw * RAD)), cz = sin((double)(e->rotationYaw * RAD));
-        double dot = l1 > 0 ? fabs((ex / l1) * cx + (ez / l1) * cz) : 0.0;
+        double l1 = (double)(float)sqrt(ex * ex + ez * ez);   /* Vec3d.normalize: MathHelper.sqrt, ZERO below 1e-4 */
+        if (l1 < 1.0E-4) { ex = 0.0; ez = 0.0; } else { ex /= l1; ez /= l1; }
+        double cx = (double)mh_cos(e->rotationYaw * RAD), cz = (double)mh_sin(e->rotationYaw * RAD);
+        double l2 = (double)(float)sqrt(cx * cx + cz * cz);
+        if (l2 < 1.0E-4) { cx = 0.0; cz = 0.0; } else { cx /= l2; cz /= l2; }
+        double dot = fabs(ex * cx + ez * cz);
         if (dot < (double)0.8f) return;
         double d8 = o->motionX + e->motionX, d9 = o->motionZ + e->motionZ;
         int of = CAD(o)->mtype == MC_FURNACE, sf = CAD(e)->mtype == MC_FURNACE;
@@ -1484,13 +1562,39 @@ static void cart_apply_collision(Entity *e, Entity *o) {
     }
 }
 
+/* InventoryHelper.spawnItemStack with InventoryHelper's own static Random: a 0.1..0.9 offset, parts of 10..30 */
+static void inventory_helper_spawn(World *w, double x, double y, double z, ItemStack st) {
+    static JRandom r;
+    static int init;
+    if (!init) { jr_seed(&r, 0x5DEECE66DLL ^ 31337LL); init = 1; }
+    float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
+    while (st.count > 0) {
+        int n = jr_next_int_n(&r, 21) + 10;
+        if (n > st.count) n = st.count;
+        ItemStack part = stack_copy(&st);
+        part.count = n;
+        st.count -= n;
+        Entity *it = entity_spawn_item(w, x + (double)fx, y + (double)fy, z + (double)fz, part);
+        it->motionX = jr_next_gaussian(&r) * (double)0.05f;
+        it->motionY = jr_next_gaussian(&r) * (double)0.05f + (double)0.2f;
+        it->motionZ = jr_next_gaussian(&r) * (double)0.05f;
+    }
+    stack_free(&st);
+}
+
 static void cart_kill(Entity *e, const DamageSource *s) {
     CartData *d = CAD(e);
     World *w = e->world;
     if (d->mtype == MC_TNT) {
+        /* EntityMinecartTNT.killMinecart: fire, an explosion or speed ignite it (fuse nextInt(20) + nextInt(20)) and
+         * it stays; audit: it exploded at once */
         double sp = e->motionX * e->motionX + e->motionZ * e->motionZ;
         if (ds_is_fire(s) || (s->flags & DS_EXPLOSION) || sp >= 0.009999999776482582) {
-            if (d->tnt_fuse < 0) { d->tnt_fuse = 0; cart_explode(e, sp); return; }
+            if (d->tnt_fuse < 0) {
+                cart_tnt_ignite(e);
+                d->tnt_fuse = jr_next_int_n(R(e), 20) + jr_next_int_n(R(e), 20);
+            }
+            return;
         }
     }
     entity_set_dead(e);
@@ -1506,19 +1610,23 @@ static void cart_kill(Entity *e, const DamageSource *s) {
     int extra = d->mtype == MC_CHEST ? 54 : d->mtype == MC_FURNACE ? 61 : d->mtype == MC_TNT ? 46 : d->mtype == MC_HOPPER ? 154 : 0;
     /* EntityMinecartFurnace / EntityMinecartTNT.killMinecart: the block is not dropped when killed by an explosion */
     if ((d->mtype == MC_FURNACE || d->mtype == MC_TNT) && (s->flags & DS_EXPLOSION)) extra = 0;
-    if (extra) entity_drop_item(e, stack_make(extra, 1, 0), 0.0f);
+    /* EntityMinecartContainer.killMinecart: InventoryHelper.dropInventoryItems (audit: dropped like entityDropItem),
+     * then the subclass's own block (chest / hopper after the contents) */
     for (int i = 0; i < 27; i++) {
         if (stack_empty(&d->items[i])) continue;
-        entity_drop_item(e, d->items[i], 0.0f);
+        inventory_helper_spawn(w, e->posX, e->posY, e->posZ, d->items[i]);
         memset(&d->items[i], 0, sizeof d->items[i]);
     }
+    if (extra) entity_drop_item(e, stack_make(extra, 1, 0), 0.0f);
 }
 
 static int cart_attack_from(Entity *e, const DamageSource *s, float amount) {
     CartData *d = CAD(e);
     if (e->isDead) return 1;
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
-    if (d->mtype == MC_TNT && s->immediate && (s->immediate->kind == ENT_ARROW) && entity_is_burning(s->immediate) && d->tnt_fuse < 0) {
+    if (entity_invulnerable_to(e, s)) return 0;
+    /* EntityMinecartTNT.attackEntityFrom: a burning arrow explodes it (lit or not), then EntityMinecart's handling of
+     * the now dead cart returns true */
+    if (d->mtype == MC_TNT && s->immediate && (s->immediate->kind == ENT_ARROW) && entity_is_burning(s->immediate)) {
         cart_explode(e, s->immediate->motionX * s->immediate->motionX + s->immediate->motionY * s->immediate->motionY + s->immediate->motionZ * s->immediate->motionZ);
         return 1;
     }
@@ -1573,13 +1681,15 @@ Nbt *minecart_command_nbt(Entity *e) {
     return d->command_nbt;
 }
 
+/* EntityMinecartTNT.fall (3 blocks set it off), then Entity.fall: the passengers fall too (audit: riders took no fall
+ * damage with their cart) */
 static void cart_fall(Entity *e, float dist, float mult) {
     CartData *d = CAD(e);
     if (d->mtype == MC_TNT && dist >= 3.0f) {
         float f = dist / 10.0f;
         cart_explode(e, (double)(f * f));
     }
-    (void)mult;
+    for (int i = 0; i < e->passenger_count; i++) entity_fall(e->passengers[i], dist, mult);
 }
 
 static int cart_solid_box(Entity *e, AABB *out) { (void)e; (void)out; return 0; }
@@ -1862,7 +1972,7 @@ static void hang_tick(Entity *e) {
 
 static int hang_attack_from(Entity *e, const DamageSource *s, float amount) {
     (void)amount;
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (is_frame(e) && !(s->flags & DS_EXPLOSION) && !stack_empty(&HGD(e)->item)) {
         HangData *d = HGD(e);
         int creative = s->source && s->source->kind == ENT_PLAYER && s->source->player && s->source->player->is_creative;
@@ -2024,14 +2134,15 @@ static const float DEFAULT_POSE[6][3] = {{0, 0, 0}, {0, 0, 0}, {-10, 0, -10}, {-
 static const char *POSE_NAMES[6] = {"Head", "Body", "LeftArm", "RightArm", "LeftLeg", "RightLeg"};
 static const char *POSE_KEYS[6] = {"head", "body", "left_arm", "right_arm", "left_leg", "right_leg"};
 
+/* EntityArmorStand.setSize: 0.5 x 1.975 scaled by 0 for a marker, 0.5 for a small stand (isChild) and 1 otherwise
+ * (Entity.setSize: a smaller box is re-centred, a larger one grows from its corner); onUpdate's marker change also sets
+ * preventEntitySpawning = !marker. audit: re-centred the box after every change */
 static void stand_update_size(Entity *e) {
     StandData *d = STD(e);
-    double x = e->posX, y = e->posY, z = e->posZ;
-    if (d->marker) entity_set_size(e, 0.0f, 0.0f);
-    else if (d->small) entity_set_size(e, 0.25f, 0.9875f);
-    else entity_set_size(e, 0.5f, 1.975f);
-    entity_set_position(e, x, y, z);
-    e->eyeHeight = d->small ? 0.9875f * 0.5f : 1.975f * 0.9f;
+    float f = d->marker ? 0.0f : d->small ? 0.5f : 1.0f;
+    entity_set_size(e, 0.5f * f, 1.975f * f);
+    e->prevent_spawning = !d->marker;
+    e->eyeHeight = entity_get_eye_height(e);
 }
 static void stand_construct(Entity *e) {
     StandData *d = STD(e);
@@ -2044,100 +2155,145 @@ static void stand_tick(Entity *e) {
     StandData *d = STD(e);
     (void)d;
 }
+/* EntityArmorStand.playParticles: WorldServer.spawnParticle(BLOCK_DUST, ..., 10, w / 4, h / 4, w / 4, 0.05, planks) */
+static void stand_particles(Entity *e) {
+    world_server_particles(e->world, PT_BLOCK_DUST, e->posX, e->posY + (double)e->height / 1.5, e->posZ, 10,
+                           (double)(e->width / 4.0f), (double)(e->height / 4.0f), (double)(e->width / 4.0f), 0.05, ID_PLANKS);
+}
+/* EntityArmorStand.playBrokenSound: world.playSound(null, ...) (heard even from a silent stand) */
+static void stand_broken_sound(Entity *e) {
+    world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, "entity.armorstand.break", living_sound_category(e), 1.0f, 1.0f);
+}
+/* EntityArmorStand.dropContents: the break sound, then hands and armour as Block.spawnAsEntity one block up */
 static void stand_drop_contents(Entity *e) {
     Living *lv = e->lv;
-    for (int i = 0; i < 2; i++) if (!stack_empty(&lv->hands[i])) { entity_drop_item(e, lv->hands[i], 0.0f); memset(&lv->hands[i], 0, sizeof(ItemStack)); }
-    for (int i = 0; i < 4; i++) if (!stack_empty(&lv->armor[i])) { entity_drop_item(e, lv->armor[i], 0.0f); memset(&lv->armor[i], 0, sizeof(ItemStack)); }
+    int bx = floor_i(e->posX), by = floor_i(e->posY) + 1, bz = floor_i(e->posZ);
+    stand_broken_sound(e);
+    for (int i = 0; i < 2; i++) if (!stack_empty(&lv->hands[i])) { block_spawn_as_entity(e->world, bx, by, bz, lv->hands[i]); memset(&lv->hands[i], 0, sizeof(ItemStack)); }
+    for (int i = 0; i < 4; i++) if (!stack_empty(&lv->armor[i])) { block_spawn_as_entity(e->world, bx, by, bz, lv->armor[i]); memset(&lv->armor[i], 0, sizeof(ItemStack)); }
 }
-static void stand_break(Entity *e) {
-    entity_play_sound(e, "entity.armorstand.break", 1.0f, 1.0f);
-    for (int i = 0; i < 10; i++)
-        world_spawn_particle(e->world, PT_BLOCK_DUST, e->posX, e->posY + (double)e->height / 1.5, e->posZ, (double)(e->width / 4.0f),
-                             (double)(e->height / 4.0f), (double)(e->width / 4.0f), 5);
-    entity_drop_item(e, stack_make(416, 1, 0), 0.0f);
-    stand_drop_contents(e);
-    entity_set_dead(e);
+/* EntityArmorStand.damageArmorStand */
+static void stand_damage(Entity *e, float f) {
+    float h = e->health - f;
+    if (h <= 0.5f) { stand_drop_contents(e); entity_set_dead(e); }
+    else living_set_health(e, h);
 }
+/* EntityArmorStand.attackEntityFrom: always false (a player's hit plays the no-damage sound); an invisible stand
+ * (canInteract) cannot be hurt; arrows are removed and break it at once, player punches within 5 ticks break it
+ * (dropBlock: the item, then the contents), a creative player's punch removes it. audit: the hit sound was played at
+ * full volume here, arrows survived, invisible stands could be hurt and the drops used the entity drop position */
 static int stand_attack_from(Entity *e, const DamageSource *s, float amount) {
     StandData *d = STD(e);
     World *w = e->world;
-    if (e->isDead) return 0;
+    (void)amount;
+    if (w->is_remote || e->isDead) return 0;
     if (s->type == DMG_OUT_OF_WORLD) { entity_set_dead(e); return 0; }
-    if ((e->invulnerable && !(s->flags & DS_CREATIVE)) || d->marker) return 0;
+    if (entity_invulnerable_to(e, s) || e->invisible || d->marker) return 0;
     if (s->flags & DS_EXPLOSION) { stand_drop_contents(e); entity_set_dead(e); return 0; }
     if (s->type == DMG_IN_FIRE) {
-        if (entity_is_burning(e)) { e->health -= 0.15f; if (e->health <= 0.5f) { stand_drop_contents(e); entity_set_dead(e); } }
+        if (entity_is_burning(e)) stand_damage(e, 0.15f);
         else entity_set_fire(e, 5);
         return 0;
     }
-    if (s->type == DMG_ON_FIRE && e->health > 0.5f) {
-        e->health -= 4.0f;
-        if (e->health <= 0.5f) { stand_drop_contents(e); entity_set_dead(e); }
+    if (s->type == DMG_ON_FIRE && e->health > 0.5f) { stand_damage(e, 4.0f); return 0; }
+    int arrow = s->name && !strcmp(s->name, "arrow"), player = s->name && !strcmp(s->name, "player");
+    if (!arrow && !player) return 0;
+    if (s->immediate && s->immediate->kind == ENT_ARROW) entity_set_dead(s->immediate);
+    if (s->source && s->source->kind == ENT_PLAYER && s->source->player && !s->source->player->allow_edit) return 0;
+    if (ds_is_creative_player(s)) {
+        stand_broken_sound(e);
+        stand_particles(e);
+        entity_set_dead(e);
         return 0;
     }
-    int arrow = s->immediate && s->immediate->kind == ENT_ARROW;
-    if (!strcmp(s->name ? s->name : "", "player") || arrow) {
-        if (s->source && s->source->kind == ENT_PLAYER && s->source->player && !s->source->player->allow_edit) return 0;
-        if (s->source && s->source->kind == ENT_PLAYER && s->source->player && s->source->player->is_creative) {
-            entity_play_sound(e, "entity.armorstand.break", 1.0f, 1.0f);
-            entity_set_dead(e);
-            return 0;
-        }
-        int64_t now = w->info.total_time;
-        if (now - d->last_punch > 5 && !arrow) {
-            world_set_entity_state(e, 32);
-            entity_play_sound(e, "entity.armorstand.hit", 1.0f, 1.0f);
-            d->last_punch = now;
-        } else {
-            stand_break(e);
-        }
-        return 1;
+    int64_t now = w->info.total_time;
+    if (now - d->last_punch <= 5 || arrow) {
+        block_spawn_as_entity(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), stack_make(416, 1, 0));   /* dropBlock */
+        stand_drop_contents(e);
+        stand_particles(e);
+        entity_set_dead(e);
+    } else {
+        world_set_entity_state(e, 32);   /* client: the hit sound (0.3) */
+        d->last_punch = now;
     }
-    (void)amount;
     return 0;
 }
-static int stand_interact(Entity *e, Entity *player, int hand) {
+/* EntityEquipmentSlot.getSlotIndex by EQ_* (main hand 0, off hand 5, feet 1, legs 2, chest 3, head 4): the bit of
+ * DisabledSlots that locks the slot; + 8 forbids taking an item out, + 16 forbids putting one in */
+static const int STAND_SLOT_INDEX[6] = {0, 5, 1, 2, 3, 4};
+static int stand_disabled(const StandData *d, int slot) { return (d->disabled_slots & (1 << STAND_SLOT_INDEX[slot])) != 0; }
+/* EntityArmorStand.getClickedSlot: the hit height (doubled for a small stand) picks feet / chest / legs / head when
+ * that slot holds something, else the main hand */
+static int stand_clicked_slot(Entity *e, double y) {
+    int small = STD(e)->small;
+    double d = small ? y * 2.0 : y;
+    if (d >= 0.1 && d < 0.1 + (small ? 0.8 : 0.45) && !stack_empty(living_slot(e, EQ_FEET))) return EQ_FEET;
+    if (d >= 0.9 + (small ? 0.3 : 0.0) && d < 0.9 + (small ? 1.0 : 0.7) && !stack_empty(living_slot(e, EQ_CHEST))) return EQ_CHEST;
+    if (d >= 0.4 && d < 0.4 + (small ? 1.0 : 0.8) && !stack_empty(living_slot(e, EQ_LEGS))) return EQ_LEGS;
+    if (d >= 1.6 && !stack_empty(living_slot(e, EQ_HEAD))) return EQ_HEAD;
+    return EQ_MAINHAND;
+}
+/* EntityArmorStand.swapItem */
+static void stand_swap(Entity *e, Entity *player, int slot, ItemStack *held) {
     StandData *d = STD(e);
-    if (d->marker || (player->player && player->player->game_type == 3)) return 0;
-    ItemStack *held = living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND);
-    int slot;
-    if (!stack_empty(held)) {
-        slot = living_slot_for_item(held);
-        if (slot < 2 && !d->show_arms) return 0;
-    } else {
-        /* pick the slot from the height of the look ray (applyPlayerInteraction hit vector) */
-        Vec3d from = entity_eye_pos(player, 1.0f), look = entity_look(player, 1.0f);
-        Vec3d to = v3d_add(from, v3d_scale(look, 5.0));
-        Vec3d hv; Facing f;
-        double hy = 0.5;
-        if (aabb_intercept(e->bb, from, to, &hv, &f)) hy = (hv.y - e->posY) / (d->small ? 0.5 : 1.0);
-        slot = EQ_MAINHAND;
-        if (hy >= 0.1 && hy < 0.55 && !stack_empty(living_slot(e, EQ_FEET))) slot = EQ_FEET;
-        else if (hy >= 0.9 && hy < 1.6 && !stack_empty(living_slot(e, EQ_CHEST))) slot = EQ_CHEST;
-        else if (hy >= 0.4 && hy < 1.2 && !stack_empty(living_slot(e, EQ_LEGS))) slot = EQ_LEGS;
-        else if (hy >= 1.6 && !stack_empty(living_slot(e, EQ_HEAD))) slot = EQ_HEAD;
-        else if (stack_empty(living_slot(e, EQ_MAINHAND)) && !stack_empty(living_slot(e, EQ_OFFHAND))) slot = EQ_OFFHAND;
-    }
-    if (d->disabled_slots & (1 << slot)) return 1;
     ItemStack *cur = living_slot(e, slot);
+    int si = STAND_SLOT_INDEX[slot];
+    if (!stack_empty(cur) && (d->disabled_slots & (1 << (si + 8)))) return;
+    if (stack_empty(cur) && (d->disabled_slots & (1 << (si + 16)))) return;
     if (entity_is_creative(player) && stack_empty(cur) && !stack_empty(held)) {
         ItemStack c = stack_copy(held);
         c.count = 1;
         living_set_slot(e, slot, c);
-        return 1;
+        return;
     }
     if (!stack_empty(held) && held->count > 1) {
-        if (!stack_empty(cur)) return 1;
+        if (!stack_empty(cur)) return;
         ItemStack c = stack_copy(held);
         c.count = 1;
         living_set_slot(e, slot, c);
         held->count--;
-        return 1;
+        return;
     }
-    ItemStack tmp = *cur;
-    *cur = *held;
-    *held = tmp;
+    ItemStack old = *cur;
+    memset(cur, 0, sizeof *cur);
+    living_set_slot(e, slot, *held);   /* setItemStackToSlot(slot, held) */
+    *held = old;                       /* player.setHeldItem(hand, old) */
+}
+/* EntityArmorStand.applyPlayerInteraction (the hit point comes from the player's look ray). 1 SUCCESS, 0 PASS / FAIL.
+ * audit: DisabledSlots was tested against the EQ_* order and its +8 / +16 bits were ignored, a name tag was swallowed,
+ * an empty hand picked the off hand when the main hand was empty, and the small stand used the large heights */
+static int stand_interact(Entity *e, Entity *player, int hand) {
+    StandData *d = STD(e);
+    ItemStack *held = living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND);
+    if (d->marker || (!stack_empty(held) && held->id == 421)) return 0;             /* PASS: name tags name it */
+    if (e->world->is_remote || (player->player && player->player->game_type == 3)) return 1;
+    int item_slot = living_slot_for_item(held);
+    if (stack_empty(held)) {
+        Vec3d from = entity_eye_pos(player, 1.0f), look = entity_look(player, 1.0f);
+        Vec3d to = v3d_add(from, v3d_scale(look, 5.0));
+        Vec3d hv; Facing f;
+        double hy = 0.0;
+        if (aabb_intercept(e->bb, from, to, &hv, &f)) hy = hv.y - e->posY;
+        int clicked = stand_clicked_slot(e, hy);
+        int slot = stand_disabled(d, clicked) ? item_slot : clicked;
+        if (!stack_empty(living_slot(e, slot))) stand_swap(e, player, slot, held);
+    } else {
+        if (stand_disabled(d, item_slot)) return 0;                                    /* FAIL */
+        if ((item_slot == EQ_MAINHAND || item_slot == EQ_OFFHAND) && !d->show_arms) return 0;
+        stand_swap(e, player, item_slot, held);
+    }
     return 1;
+}
+/* EntityArmorStand.setItemStackToSlot: playEquipSound (the armour material's sound, the elytra's, else generic) */
+static void stand_on_set_slot(Entity *e, int slot, const ItemStack *st) {
+    (void)slot;
+    if (stack_empty(st)) return;
+    static const char *const MAT[5] = {"item.armor.equip_leather", "item.armor.equip_chain", "item.armor.equip_iron",
+                                       "item.armor.equip_diamond", "item.armor.equip_gold"};
+    const char *snd = "item.armor.equip_generic";
+    if (st->id >= 298 && st->id <= 317) snd = MAT[(st->id - 298) / 4];
+    else if (st->id == 443) snd = "item.armor.equip_elytra";
+    entity_play_sound(e, snd, 1.0f, 1.0f);
 }
 static void stand_read(Entity *e, const Nbt *t) {
     StandData *d = STD(e);
@@ -2215,7 +2371,8 @@ static const char *stand_hurt(Entity *e, const DamageSource *s) { (void)e; (void
 static const char *stand_death(Entity *e) { (void)e; return "entity.armorstand.break"; }
 static void stand_fall(Entity *e, float d, float m) { (void)e; (void)d; (void)m; }
 static int stand_potion_ok(Entity *e, int p) { (void)e; (void)p; return 1; }
-static float stand_eye(const Entity *e) { return STD(e)->small ? 0.9875f * 0.5f : 1.975f * 0.9f; }
+/* EntityArmorStand.getEyeHeight: isChild (small) ? height * 0.5 : height * 0.9 (0 for a marker) */
+static float stand_eye(const Entity *e) { return STD(e)->small ? e->height * 0.5f : e->height * 0.9f; }
 /* EntityArmorStand.onStruckByLightning is empty in 1.12: the stand is not broken (and not set on fire) */
 static void stand_lightning(Entity *e, Entity *b) { (void)e; (void)b; }
 /* EntityArmorStand.getYOffset: 0 for a marker, else 0.1f (seat offset when riding) */
@@ -2249,6 +2406,7 @@ const EntityVT ARMOR_STAND_VT = {
     .can_be_pushed = stand_pushable, .can_be_collided_with = stand_collidable, .apply_collision = stand_no_collide,
     .hurt_sound = stand_hurt, .death_sound = stand_death, .fall = stand_fall, .is_potion_applicable = stand_potion_ok,
     .eye_height = stand_eye, .on_struck_by_lightning = stand_lightning, .y_offset = stand_y_offset,
+    .on_set_slot = stand_on_set_slot,
 };
 
 /* ================================================================== fireworks */
@@ -2432,7 +2590,7 @@ static void crystal_tick(Entity *e) {
 }
 static int crystal_attack_from(Entity *e, const DamageSource *s, float amount) {
     (void)amount;
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (s->source && entity_is_type(s->source, "ender_dragon")) return 0;
     if (!e->isDead) {
         entity_set_dead(e);
@@ -2541,46 +2699,53 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
     if (!w || !player || stack_empty(stack)) return 0;
     (void)hand;
     int id = stack->id;
-    if (id == 383) {   /* spawn egg */
+    if (id == 383) {   /* spawn egg: ItemMonsterPlacer.onItemUse */
         if (BS_ID(world_get_state(w, x, y, z)) == 52) return 0;   /* spawner tile entities are owned by blocks_containers.c */
+        int px = x + FACE_OFF[face][0], py = y + FACE_OFF[face][1], pz = z + FACE_OFF[face][2];
+        if (!player_can_edit(player, px, py, pz, face, stack)) return -1;
         const Nbt *et = stack->tag ? nbt_get(stack->tag, "EntityTag") : NULL;
         const char *name = et ? nbt_string(et, "id", NULL) : NULL;
-        if (!name) return 0;
-        const EntityType *t = entity_type_by_name(name);
-        if (!t || (t->flags & ETF_UNKNOWN)) return 0;
-        BState clicked = world_get_state(w, x, y, z);
-        int px = x + FACE_OFF[face][0], py = y + FACE_OFF[face][1], pz = z + FACE_OFF[face][2];
+        const EntityType *t = name ? entity_type_by_name(name) : NULL;
+        /* spawnCreature: only ids with an egg (EntityList.ENTITY_EGGS) that make an EntityLiving; otherwise nothing
+         * happens but the use still succeeds */
+        if (!t || (t->flags & ETF_UNKNOWN) || !(t->flags & ETF_LIVING) || !(t->egg_primary || t->egg_secondary) || !t->vt) return 1;
+        /* getYOffset: the top of the block collision boxes in the column from one block below the spawn position up to
+         * its top, relative to it (bottom slab below: -0.5, fence below: +0.5); audit: only fences on an up face */
         double yoff = 0.0;
-        if (face == FACE_UP) {
-            const Block *b = bs_block(clicked);
-            AABB box;
-            if (b->cls->collision_box(b, clicked, w, x, y, z, &box) && box.maxY > 1.0) yoff = 0.5;
+        {
+            AABB col = aabb(px, py - 1.0, pz, px + 1.0, py + 1.0, pz + 1.0);
+            BoxList l = {0};
+            world_get_collision_boxes(w, NULL, col, &l);
+            if (l.count > 0) {
+                double d = col.minY;
+                for (int i = 0; i < l.count; i++) if (l.boxes[i].maxY > d) d = l.boxes[i].maxY;
+                yoff = d - (double)py;
+            }
+            free(l.boxes);
         }
         Entity *e = entity_create(w, t);
-        if (!e) return -1;
+        if (!e) return 1;
         float yaw = wrapf(jr_next_float(&w->rand) * 360.0f);
         entity_set_location_and_angles(e, px + 0.5, py + yoff, pz + 0.5, yaw, 0.0f);
         if (e->lv) { e->rotationYawHead = yaw; e->renderYawOffset = yaw; }
         entity_after_spawn_init(e);
-        /* applyItemEntityDataToEntity: EntityTag merged over the entity's own NBT */
+        world_add_entity(w, e);
+        if (e->lv) living_play_living_sound(e);
+        /* then the stack's display name (hasDisplayName), then applyItemEntityDataToEntity: EntityTag merged over the
+         * entity's own NBT (NBTTagCompound.merge, nested compounds merged) and read back; the tag's UUID wins.
+         * audit: the name was applied after the tag, the living sound came last, a named egg made the mob persistent */
+        apply_custom_name_from_stack(e, stack);
         if (et && et->count > 1) {
             Nbt *cur = entity_to_nbt(e, NULL);
             if (cur) {
-                for (int i = 0; i < et->count; i++) {
-                    const Nbt *c = et->children[i];
-                    if (!c->name || !strcmp(c->name, "id") || !strcmp(c->name, "UUIDMost") || !strcmp(c->name, "UUIDLeast")) continue;
-                    nbt_remove(cur, c->name);
-                    nbt_add(cur, nbt_clone(c));
-                }
-                Entity *ne = entity_create_from_nbt(w, cur, 0);
+                nbt_merge_compound(cur, et);
+                nbt_set_string(cur, "id", e->type->name);
+                nbt_remove(cur, "Passengers");
+                Entity *ne = entity_create_from_nbt(w, cur, 1);
                 nbt_free(cur);
-                if (ne) { entity_free(e); e = ne; }
+                if (ne) { e->isDead = 1; e = ne; }   /* the replaced object leaves the world with no death */
             }
         }
-        apply_custom_name_from_stack(e, stack);
-        if (e->custom_name && e->lv) living_enable_persistence(e);
-        world_add_entity(w, e);
-        if (e->lv) living_play_living_sound(e);
         shrink_unless_creative(player, stack);
         return 1;
     }
@@ -2605,7 +2770,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
     if (id == 321 || id == 389) {
         if (face == FACE_DOWN || face == FACE_UP) return -1;
         int px = x + FACE_OFF[face][0], py = y, pz = z + FACE_OFF[face][2];
-        if (player->player && !player->player->allow_edit) return -1;
+        if (!player_can_edit(player, px, py, pz, face, stack)) return -1;   /* [blocks] canPlayerEdit(pos.offset(facing)) */
         Entity *e = entity_create_by_name(w, id == 321 ? "painting" : "item_frame");
         if (!e) return -1;
         HangData *d = HGD(e);

@@ -102,26 +102,12 @@ static int except_attach_piston(const Block *b) {
 }
 /* Block.canPlaceBlockAt default */
 static int mat_replaceable_at(World *w, int x, int y, int z) { return blk_material(world_get_state(w, x, y, z))->replaceable; }
-/* Block.isEqualTo / isAssociatedBlock-aware pending tick check */
-static int assoc_id(int id) {
-    switch (id) {
-    case ID_UNPOWERED_REPEATER: return ID_POWERED_REPEATER;
-    case ID_POWERED_REPEATER: return ID_UNPOWERED_REPEATER;
-    case ID_UNPOWERED_COMPARATOR: return ID_POWERED_COMPARATOR;
-    case ID_POWERED_COMPARATOR: return ID_UNPOWERED_COMPARATOR;
-    case ID_UNLIT_REDSTONE_TORCH: return ID_REDSTONE_TORCH;
-    case ID_REDSTONE_TORCH: return ID_UNLIT_REDSTONE_TORCH;
-    default: return id;
-    }
-}
-static int tick_pending(World *w, int x, int y, int z, const Block *b) {
-    if (world_is_update_scheduled(w, x, y, z, b)) return 1;
-    int a = assoc_id(b->id);
-    return a != b->id && world_is_update_scheduled(w, x, y, z, block_by_id(a));
-}
-/* WorldServer.updateBlockTick: entries equal by Block.isEqualTo are not added twice */
+/* WorldServer.isBlockTickPending: only an entry of the batch tickUpdates is running that has not ticked yet (an entry
+ * due on a later tick is not "pending"; updateBlockTick then finds it and adds nothing). Block.isEqualTo (powered /
+ * unpowered diodes, lit / unlit torches) is applied by world.c. */
+static int tick_pending(World *w, int x, int y, int z, const Block *b) { return world_is_block_tick_pending(w, x, y, z, b); }
+/* WorldServer.updateBlockTick: entries equal by Block.isEqualTo are not added twice (world.c) */
 static void schedule(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
-    if (assoc_id(b->id) != b->id && tick_pending(w, x, y, z, b)) return;
     world_schedule_update(w, x, y, z, b, delay, priority);
 }
 static int is_wire(BState s) { return BS_ID(s) == ID_REDSTONE_WIRE; }
@@ -1592,6 +1578,8 @@ static void note_neighbor(const Block *b, BState s, World *w, int x, int y, int 
         tile_set_int_field(w, x, y, z, TAG_BYTE, "powered", powered);
     }
 }
+void stat_add(struct Player *p, const char *name, int amount);   /* stats.c: EntityPlayer.addStat */
+static void note_stat(Entity *e, const char *name) { if (e && e->kind == ENT_PLAYER && e->player) stat_add(e->player, name, 1); }
 static int note_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(b, s, player, hand, face, hx, hy, hz);
     if (w->is_remote) return 1;
@@ -1599,13 +1587,15 @@ static int note_activated(const Block *b, World *w, int x, int y, int z, BState 
     int n = (note_pitch(w, x, y, z) + 1) % 25;            /* TileEntityNote.changePitch */
     tile_set_int_field(w, x, y, z, TAG_BYTE, "note", n);
     note_trigger(w, x, y, z, n);
+    note_stat(player, "stat.noteblockTuned");
     return 1;
 }
 static void note_clicked(const Block *b, World *w, int x, int y, int z, Entity *player) {
-    UNUSED(b, player);
+    UNUSED(b);
     if (w->is_remote) return;
     if (!tile_get_or_create(w, x, y, z)) return;
     note_trigger(w, x, y, z, note_pitch(w, x, y, z));
+    note_stat(player, "stat.noteblockPlayed");
 }
 static int note_event(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
     UNUSED(b, s);
@@ -1632,8 +1622,7 @@ static void tnt_explode(World *w, int x, int y, int z, BState s, Entity *igniter
     if (w->is_remote) return;
     if (bs_get(s, &PROP_EXPLODE) != 1) return;
     double px = (double)((float)x + 0.5f), py = (double)y, pz = (double)((float)z + 0.5f);
-    entity_spawn_tnt(w, px, py, pz, igniter);
-    world_play_sound(w, NULL, px, py, pz, "entity.tnt.primed", SC_BLOCKS, 1.0f, 1.0f);
+    entity_spawn_tnt(w, px, py, pz, igniter);   /* [entities] plays the primed sound itself (it was heard twice) */
 }
 static void tnt_player_destroy(const Block *b, World *w, int x, int y, int z, BState s) { UNUSED(b); tnt_explode(w, x, y, z, s, NULL); }
 static void tnt_added(const Block *b, World *w, int x, int y, int z, BState s) {
@@ -2526,7 +2515,9 @@ static int piston_do_move(const Block *b, World *w, int x, int y, int z, Facing 
     free(h);
     return 1;
 }
-static int piston_event_now(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
+/* BlockPistonBase.eventReceived. Events raised while it runs (the head or a moved block notifying another piston)
+ * are queued by world_add_block_event and run by world_send_queued_block_events after the current batch. */
+static int piston_event(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
     Facing f = (Facing)bs_get(s, &PROP_FACING);
     if (!w->is_remote) {
         int should = piston_should_extend(w, x, y, z, f);
@@ -2562,38 +2553,6 @@ static int piston_event_now(const Block *b, BState s, World *w, int x, int y, in
     }
     play_at(w, NULL, x, y, z, "block.piston.contract", 0.5f, jr_next_float(&w->rand) * 0.15f + 0.6f);
     return 1;
-}
-/* WorldServer.addBlockEvent / sendQueuedBlockEvents for pistons. world.c fires block events synchronously, so a
- * piston event raised while another piston event is running (the head or a moved block notifying a piston) would
- * run nested inside it. Vanilla queues it (dropping exact duplicates, BlockEventData.equals) and runs it after the
- * current one, FIFO, skipping it if the block at that position is no longer the same block (World.fireBlockEvent). */
-typedef struct { World *w; int x, y, z, block, id, param; } QueuedPistonEvent;
-static QueuedPistonEvent g_piston_events[64];
-static int g_piston_event_count, g_piston_event_depth;
-static int piston_event(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
-    if (g_piston_event_depth > 0) {
-        for (int i = 0; i < g_piston_event_count; i++) {
-            const QueuedPistonEvent *q = &g_piston_events[i];
-            if (q->w == w && q->x == x && q->y == y && q->z == z && q->block == b->id && q->id == id && q->param == param) return 1;
-        }
-        if (g_piston_event_count < 64) {
-            QueuedPistonEvent q = {w, x, y, z, b->id, id, param};
-            g_piston_events[g_piston_event_count++] = q;
-        }
-        return 1;
-    }
-    g_piston_event_depth++;
-    int r = piston_event_now(b, s, w, x, y, z, id, param);
-    while (g_piston_event_count > 0) {
-        QueuedPistonEvent q = g_piston_events[0];
-        memmove(g_piston_events, g_piston_events + 1, sizeof g_piston_events[0] * (size_t)(--g_piston_event_count));
-        BState qs = world_get_state(q.w, q.x, q.y, q.z);
-        if (BS_ID(qs) != q.block) continue;
-        const Block *qb = bs_block(qs);
-        piston_event_now(qb, qs, q.w, q.x, q.y, q.z, q.id, q.param);
-    }
-    g_piston_event_depth--;
-    return r;
 }
 static AABB piston_bb(const Block *b, BState s, World *w, int x, int y, int z) {
     UNUSED(b, w, x, y, z);

@@ -15,6 +15,7 @@
 #include "../src/assets.h"
 #include "../src/crafting.h"
 #include "../src/gui_enchant.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -434,6 +435,98 @@ static void test_loot(void) {
 }
 
 
+/* ------------------------------------------------------------------ SetAttributes + per-world loot tables */
+void loot_set_world_dir(const char *save_dir);
+static float jfloat(JR *r) { return (float)jnext(r, 24) / (float)(1 << 24); }
+static void test_set_attributes(const char *root) {
+    /* LootTableManager reads <world>/data/loot_tables/<namespace>/<path>.json before the built-in tables */
+    char dir[512], path[640];
+    const char *parts[] = {"build", "build/tmp", "build/tmp/loot_world", "build/tmp/loot_world/data",
+                           "build/tmp/loot_world/data/loot_tables", "build/tmp/loot_world/data/loot_tables/minecraft",
+                           "build/tmp/loot_world/data/loot_tables/minecraft/test"};
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) { snprintf(path, sizeof path, "%s/%s", root, parts[i]); dir_create(path); }
+    snprintf(dir, sizeof dir, "%s/build/tmp/loot_world", root);
+    snprintf(path, sizeof path, "%s/data/loot_tables/minecraft/test/attrs.json", dir);
+    const char *json =
+        "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:diamond_sword\",\"functions\":["
+        "{\"function\":\"set_attributes\",\"modifiers\":["
+        "{\"name\":\"A\",\"attribute\":\"generic.movementSpeed\",\"operation\":\"multiply_base\",\"amount\":{\"min\":0.1,\"max\":0.5},"
+        "\"slot\":[\"mainhand\",\"offhand\",\"head\"],\"id\":\"01234567-89ab-cdef-0123-456789abcdef\"},"
+        "{\"name\":\"B\",\"attribute\":\"generic.attackDamage\",\"operation\":\"addition\",\"amount\":5,\"slot\":\"mainhand\","
+        "\"id\":\"11111111-2222-3333-4444-555555555555\"}]}]}]}]}";
+    file_write(path, (const uint8_t *)json, strlen(json));
+    snprintf(path, sizeof path, "%s/data/loot_tables/minecraft/chests/igloo_chest.json", dir);   /* override of a built-in */
+    snprintf(dir, sizeof dir, "%s/build/tmp/loot_world/data/loot_tables/minecraft/chests", root);
+    dir_create(dir);
+    const char *igloo = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\"}]}]}";
+    file_write(path, (const uint8_t *)igloo, strlen(igloo));
+    snprintf(dir, sizeof dir, "%s/build/tmp/loot_world", root);
+    loot_set_world_dir(dir);
+
+    LootCtx ctx = {0};
+    ItemStack out[8];
+    int ok = 1;
+    int64_t bad = 0;
+    static const char *const SLOT[3] = {"mainhand", "offhand", "head"};
+    for (int64_t seed = 1; seed <= 100 && ok; seed++) {
+        JRandom r; jr_seed(&r, seed);
+        int n = loot_generate("minecraft:test/attrs", &r, &ctx, out, 8);
+        JR ref; jr_init(&ref, seed);
+        (void)jint(&ref, 1);                              /* entry pick (total weight 1) */
+        int slot = jint(&ref, 3);                          /* modifier A: slot, then amount */
+        float amount = jfloat(&ref) * (0.5f - 0.1f) + 0.1f;
+        (void)jint(&ref, 1);                               /* modifier B: a single slot still draws; a fixed amount does not */
+        const Nbt *l = n == 1 ? sub(&out[0], "AttributeModifiers") : NULL;
+        if (!l || l->count != 2) { ok = 0; bad = seed; break; }
+        const Nbt *a = l->children[0], *b = l->children[1];
+        ok = !strcmp(nbt_string(a, "Name", ""), "A") && !strcmp(nbt_string(a, "AttributeName", ""), "generic.movementSpeed") &&
+             nbt_int(a, "Operation", -1) == 1 && nbt_double(a, "Amount", 0) == (double)amount &&
+             !strcmp(nbt_string(a, "Slot", ""), SLOT[slot]) &&
+             nbt_int(a, "UUIDMost", 0) == 0x0123456789ABCDEFLL && nbt_int(a, "UUIDLeast", 0) == 0x0123456789ABCDEFLL &&
+             nbt_get(a, "Amount")->type == TAG_DOUBLE && nbt_get(a, "UUIDMost")->type == TAG_LONG &&
+             !strcmp(nbt_string(b, "Slot", ""), "mainhand") && nbt_int(b, "Operation", -1) == 0 && nbt_double(b, "Amount", 0) == 5.0 &&
+             nbt_int(b, "UUIDMost", 0) == 0x1111111122223333LL && nbt_int(b, "UUIDLeast", 0) == 0x4444555555555555LL;
+        JRandom after = r;
+        if (ok && jr_next_int(&after) != jnext(&ref, 32)) ok = 0;   /* same number of draws */
+        if (!ok) bad = seed;
+        /* ItemStack.getAttributeModifiers: the NBT list replaces the sword's own modifiers, filtered by Slot */
+        if (ok) {
+            ItemAttrMod m[8];
+            int k = stack_attribute_modifiers(&out[0], EQ_MAINHAND, m, 8);
+            int want = slot == 0 ? 2 : 1;
+            if (k != want || strcmp(m[k - 1].attr, "generic.attackDamage") || m[k - 1].amount != 5.0 || m[k - 1].is_default) { ok = 0; bad = -seed; }
+        }
+        for (int i = 0; i < n; i++) stack_free(&out[i]);
+    }
+    CHECK("set_attributes: NBT, slot pick and amount vs java.util.Random reference", ok, "seed %lld", (long long)bad);
+
+    JRandom r; jr_seed(&r, 5);
+    int n = loot_generate("minecraft:chests/igloo_chest", &r, &ctx, out, 8);
+    CHECK("per-world data/loot_tables overrides a built-in table", n == 1 && out[0].id == id_of("stick"), "n %d id %d", n, n ? out[0].id : -1);
+    for (int i = 0; i < n; i++) stack_free(&out[i]);
+    jr_seed(&r, 5);
+    n = loot_generate("minecraft:chests/bad.name", &r, &ctx, out, 8);
+    CHECK("a table name with a period is the empty table", n == 0, "n %d", n);
+    loot_set_world_dir("");
+    jr_seed(&r, 5);
+    n = loot_generate("minecraft:chests/igloo_chest", &r, &ctx, out, 8);
+    CHECK("another save directory gets a fresh table cache", n >= 2 && out[n - 1].id == id_of("golden_apple"), "n %d", n);
+    for (int i = 0; i < n; i++) stack_free(&out[i]);
+
+    /* default modifiers: diamond sword main hand only; diamond chestplate only in the chest slot, both UUID halves set */
+    ItemStack sw = mk("diamond_sword", 1, 0), cp = mk("diamond_chestplate", 1, 0), sh = mk("shears", 1, 0);
+    ItemAttrMod m[8];
+    int k1 = stack_attribute_modifiers(&sw, EQ_MAINHAND, m, 8);
+    int ok1 = k1 == 2 && m[0].amount == 6.0 && fabs(m[1].amount + 2.4) < 1e-6 && m[0].most == (int64_t)0xCB3F55D3645C4F38ULL && m[0].is_default;
+    int k2 = stack_attribute_modifiers(&sw, EQ_OFFHAND, m, 8);
+    int k3 = stack_attribute_modifiers(&cp, EQ_CHEST, m, 8);
+    int ok3 = k3 == 2 && m[0].amount == 8.0 && m[1].amount == 2.0 && !strcmp(m[1].attr, "generic.armorToughness");
+    int k4 = stack_attribute_modifiers(&cp, EQ_MAINHAND, m, 8), k5 = stack_attribute_modifiers(&sh, EQ_MAINHAND, m, 8);
+    CHECK("getAttributeModifiers defaults: sword main hand, armour own slot, shears none", ok1 && k2 == 0 && ok3 && k4 == 0 && k5 == 0,
+          "%d %d %d %d %d", k1, k2, k3, k4, k5);
+    stack_free(&sw); stack_free(&cp); stack_free(&sh);
+}
+
 /* ------------------------------------------------------------------ names and tooltips (en_us) */
 static void test_names_tooltips(void) {
     i18n_load("en_us");
@@ -505,6 +598,7 @@ int main(int argc, char **argv) {
     test_json_recipes();
     test_special_recipes();
     test_loot();
+    test_set_attributes(root);
     test_names_tooltips();
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

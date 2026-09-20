@@ -23,8 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_NORMAL 247
-#define MAX_STREAM 8
+/* paulscode SoundSystemConfig defaults (Minecraft sets no others): 28 normal and 4 streaming sources */
+#define MAX_NORMAL 28
+#define MAX_STREAM 4
 #define MAX_CHANNELS (MAX_NORMAL + MAX_STREAM)
 #define LOAD_QUEUE 512
 #define MIX_CHUNK 1024
@@ -190,16 +191,44 @@ static void split_sound_location(const char *name, char *ns, size_t nsz, char *p
     }
 }
 
-static int load_sounds_json(void) {
-    size_t len;
-    uint8_t *txt = assets_load("minecraft", "sounds.json", &len);
-    if (!txt) { log_warn("sound: sounds.json not found"); return 0; }
-    JVal *root = json_parse((const char *)txt);
-    free(txt);
-    if (!root || root->type != J_OBJ) { log_warn("sound: invalid sounds.json"); json_free(root); return 0; }
+/* SoundEvent.REGISTRY.getKeys() for /playsound and /stopsound tab completion (commands agent): the sounds.json event
+ * names as "minecraft:<event>" in file order, read once on first use (no audio device needed) */
+int sound_event_names(const char *const **out) {
+    static char **names;
+    static int count, done;
+    if (!done) {
+        done = 1;
+        size_t len;
+        uint8_t *txt = assets_load("minecraft", "sounds.json", &len);
+        JVal *root = txt ? json_parse((const char *)txt) : NULL;
+        free(txt);
+        for (int i = 0; root && root->type == J_OBJ && i < root->count; i++) {
+            char b[160];
+            snprintf(b, sizeof b, "minecraft:%s", strip_ns(root->keys[i]));
+            names = xrealloc(names, sizeof(char *) * (size_t)(count + 1));
+            names[count++] = xstrdup(b);
+        }
+        json_free(root);
+    }
+    *out = (const char *const *)names;
+    return count;
+}
+
+/* one sounds.json of a domain (SoundHandler.onResourceManagerReload reads every copy, default resources first, then
+ * the resource packs bottom up; "replace" drops what the lower copies defined) */
+typedef struct { const char *domain; int nevents, nsounds, missing; } SoundsJsonLoad;
+
+static void load_sounds_copy(void *ctx, const uint8_t *data, size_t data_len) {
+    SoundsJsonLoad *ld = ctx;
+    (void)data_len;
+    JVal *root = json_parse((const char *)data);
+    if (!root || root->type != J_OBJ) { log_warn("sound: invalid sounds.json"); json_free(root); return; }
     int nevents = 0, nsounds = 0, missing = 0;
     for (int i = 0; i < root->count; i++) {
-        const char *evname = strip_ns(root->keys[i]);
+        char evbuf[128];
+        snprintf(evbuf, sizeof evbuf, "%s%s%s", strcmp(ld->domain, "minecraft") ? ld->domain : "",
+                 strcmp(ld->domain, "minecraft") ? ":" : "", root->keys[i]);   /* new ResourceLocation(domain, key) */
+        const char *evname = strip_ns(evbuf);
         JVal *entry = root->items[i];
         if (!entry || entry->type != J_OBJ) continue;
         JVal *arr = json_get(entry, "sounds");
@@ -252,8 +281,29 @@ static int load_sounds_json(void) {
         }
     }
     json_free(root);
-    log_info("sound: %d sound events, %d sounds (%d missing files)", nevents, nsounds, missing);
-    return nevents > 0;
+    ld->nevents += nevents;
+    ld->nsounds += nsounds;
+    ld->missing += missing;
+}
+
+static int load_sounds_json(void) {
+    SoundsJsonLoad ld = {"minecraft", 0, 0, 0};
+    if (!assets_load_all("minecraft", "sounds.json", load_sounds_copy, &ld)) { log_warn("sound: sounds.json not found"); return 0; }
+    /* the other domains of the selected resource packs */
+    for (int i = 0; i < assets_active_pack_count(); i++) {
+        const AssetPack *pk = assets_active_pack_at(i);
+        for (int d = 0; d < pk->domain_count; d++) {
+            int seen = !strcmp(pk->domains[d], "minecraft");
+            for (int j = 0; j < i && !seen; j++)
+                for (int k = 0; k < assets_active_pack_at(j)->domain_count && !seen; k++)
+                    seen = !strcmp(assets_active_pack_at(j)->domains[k], pk->domains[d]);
+            if (seen) continue;
+            ld.domain = pk->domains[d];
+            assets_load_all(pk->domains[d], "sounds.json", load_sounds_copy, &ld);
+        }
+    }
+    log_info("sound: %d sound events, %d sounds (%d missing files)", ld.nevents, ld.nsounds, ld.missing);
+    return ld.nevents > 0;
 }
 
 static int event_weight(const SoundEvt *ev, int depth) {
@@ -333,15 +383,28 @@ static void compute_gains(Channel *c) {
     if (!c->gains_started) { c->cur_gl = gl; c->cur_gr = gr; }
 }
 
+/* paulscode Library.getNextChannel: from the round-robin position, the first channel whose source is not playing (a
+ * finished or a paused one); when all are playing, the channel at the position is taken over (no Minecraft sound has
+ * priority). The position moves past the channel handed out. */
+static int next_channel[2];
+
 static Channel *channel_alloc(int stream) {
-    int lo = stream ? MAX_NORMAL : 0, hi = stream ? MAX_CHANNELS : MAX_NORMAL;
-    Channel *oldest = NULL;
-    for (int i = lo; i < hi; i++) {
-        if (!S.ch[i].active) return &S.ch[i];
-        if (!oldest || S.ch[i].seq < oldest->seq) oldest = &S.ch[i];
+    int lo = stream ? MAX_NORMAL : 0, n = stream ? MAX_STREAM : MAX_NORMAL;
+    int *next = &next_channel[stream ? 1 : 0];
+    int k = *next;
+    for (int i = 0; i < n; i++) {
+        Channel *c = &S.ch[lo + k];
+        if (!c->active || c->paused) {
+            *next = (k + 1) % n;
+            channel_release(c);
+            return c;
+        }
+        k = (k + 1) % n;
     }
-    channel_release(oldest);     /* like paulscode: steal the oldest source when all are busy */
-    return oldest;
+    k = *next;
+    *next = (k + 1) % n;
+    channel_release(&S.ch[lo + k]);
+    return &S.ch[lo + k];
 }
 
 static Pcm *pcm_get(const char *ns, const char *path) {
@@ -555,6 +618,7 @@ static void mix_callback(void *user, int16_t *out, int frames) {
 static int sound_init_common(int offline) {
     if (S.inited) return S.device != 0;
     memset(&S, 0, sizeof S);
+    next_channel[0] = next_channel[1] = 0;
     S.rng = (uint32_t)(audio_time_seconds() * 1000003.0) | 1u;
     S.next_id = 1;
     S.time_until_next_music = 100;
@@ -600,14 +664,7 @@ void sound_mix_offline(int16_t *out, int frames) {
 
 int sound_available(void) { return S.inited && S.device == 1; }
 
-void sound_shutdown(void) {
-    if (!S.inited) return;
-    if (S.device == 1) audio_device_close();
-    S.device = 0;
-    S.quit = 1;
-    if (S.loader) audio_thread_join(S.loader);
-    S.loader = NULL;
-    for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+static void free_registry(void) {
     for (uint32_t i = 0; i < S.events.cap; i++) {
         if (!S.events.keys[i]) continue;
         SoundEvt *ev = S.events.vals[i];
@@ -624,6 +681,36 @@ void sound_shutdown(void) {
         free(p);
     }
     strmap_free(&S.pcm);
+}
+
+/* SoundHandler.onResourceManagerReload + SoundManager.reloadSoundSystem (resource packs changed): every sound stops,
+ * the decoded sounds are dropped and sounds.json is read again from the new resource stack. The loader thread is
+ * stopped meanwhile so nothing it holds is freed under it. */
+void sound_reload(void) {
+    if (!S.inited || !S.lock) return;
+    S.quit = 1;
+    if (S.loader) audio_thread_join(S.loader);
+    S.loader = NULL;
+    audio_mutex_lock(S.lock);
+    for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+    S.q_head = S.q_tail = 0;
+    free_registry();   /* MusicTicker notices on its next update that the current music stopped */
+    audio_mutex_unlock(S.lock);
+    load_sounds_json();
+    S.quit = 0;
+    S.loader = audio_thread_start(loader_main, NULL);
+    if (!S.loader) log_warn("sound: could not restart the loader thread");
+}
+
+void sound_shutdown(void) {
+    if (!S.inited) return;
+    if (S.device == 1) audio_device_close();
+    S.device = 0;
+    S.quit = 1;
+    if (S.loader) audio_thread_join(S.loader);
+    S.loader = NULL;
+    for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+    free_registry();
     strmap_free(&S.warned);
     audio_mutex_destroy(S.lock);
     free(S.mixbuf);

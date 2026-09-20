@@ -39,9 +39,9 @@ static inline float absf(float v) { return v < 0 ? -v : v; }
 #define RAD (float)(M_PI / 180.0)
 
 /* ------------------------------------------------------------------ attributes / potions */
-#define MAX_ATTR_MODS 8
 typedef struct { int64_t uuid_most, uuid_least; char name[48]; double amount; int op; int saved; } AttrMod;
-typedef struct { int registered; double base; AttrMod mods[MAX_ATTR_MODS]; int mod_count; } Attr;
+/* ModifiableAttributeInstance: the modifier list grows without limit (freed with the entity) */
+typedef struct { int registered; double base; AttrMod *mods; int mod_count, mod_cap; } Attr;
 typedef struct { int potion, duration, amplifier, ambient, particles; } Effect;
 typedef struct { uint32_t handle; } MovingSnd;   /* audit: see moving_sound_update */
 #define MAX_EFFECTS 28
@@ -359,6 +359,12 @@ struct EntityVT {
     void  (*body_helper)(Entity *e);
     int   (*can_be_leashed)(Entity *e, Entity *player);
     void  (*update_equipment_from_item)(Entity *e, Entity *item);    /* updateEquipmentIfNeeded */
+    /* setItemStackToSlot override, called by living_set_slot after the stack is stored (AbstractSkeleton's combat
+     * task switch, EntityArmorStand's equip sound) */
+    void  (*on_set_slot)(Entity *e, int slot, const ItemStack *st);
+    /* Entity.replaceItemInInventory (/replaceitem entity slot numbers): 1 = stored (ownership of *st taken), 0 = refused;
+     * NULL = the EntityLiving default (hand 98 / 99 and armour 100..103) for living entities, refused otherwise */
+    int   (*replace_item)(Entity *e, int slot, ItemStack *st);
     void  (*swing_progress)(Entity *e);                              /* updateArmSwingProgress override */
     int   (*arm_swing_end)(Entity *e);
     /* EntityAgeable / EntityAnimal / EntityTameable */
@@ -415,7 +421,8 @@ void  living_stop_elytra(Entity *e);
 void  living_travel_flying(Entity *e, float strafe, float vertical, float forward);   /* EntityFlying.travel */
 int   living_total_armor(Entity *e);
 ItemStack *living_slot(Entity *e, int slot);     /* EQ_* (players map to their inventory) */
-void  living_set_slot(Entity *e, int slot, ItemStack st);  /* takes ownership */
+void  living_set_slot(Entity *e, int slot, ItemStack st);  /* takes ownership; setItemStackToSlot incl. on_set_slot */
+int   living_replace_item_default(Entity *e, int slot, ItemStack *st);   /* EntityLiving.replaceItemInInventory */
 void  living_set_drop_chance(Entity *e, int slot, float chance);   /* EntityLiving.setDropChance */
 int   living_slot_for_item(const ItemStack *s);  /* EntityLiving.getSlotForItemStack */
 void  living_set_equipment_based_on_difficulty(Entity *e, float clamped);
@@ -534,6 +541,8 @@ int   ench_fire_time(Entity *e, int ticks);
 double ench_blast_reduction(Entity *e, double amount);
 void  combat_apply_thorns(Entity *victim, Entity *attacker);
 int   ds_is_fire(const DamageSource *s);
+int   ds_is_creative_player(const DamageSource *s);                  /* DamageSource.isCreativePlayer */
+int   entity_invulnerable_to(const Entity *e, const DamageSource *s); /* Entity.isEntityInvulnerable */
 int   player_is_creative(const Entity *e);
 void  entity_add_exhaustion(Entity *e, float f);
 void  xp_orb_tick_pickup(Entity *orb, Entity *player);
@@ -577,6 +586,11 @@ Entity *entity_lowest_riding(Entity *e);
 int   entity_is_riding_same(Entity *a, Entity *b);
 int   entity_is_being_ridden(const Entity *e);
 void  entity_set_rotation(Entity *e, float yaw, float pitch);
+void  entity_set_render_yaw_offset(Entity *e, float f);            /* Entity.setRenderYawOffset (+ overrides) */
+void  entity_do_water_splash(Entity *e);                             /* Entity.doWaterSplashEffect */
+/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed, param) (client offsets from a client stream) */
+void  world_server_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz,
+                             double speed, int param);
 void  entity_forget_references(World *w, Entity *gone);
 int   entity_is_player(const Entity *e);
 struct Player *entity_player(Entity *e);
@@ -593,6 +607,7 @@ typedef struct SpawnGroupData { int kind; int value; } SpawnGroupData;
 void  entity_after_spawn_init_group(Entity *e, SpawnGroupData *g);   /* onInitialSpawn(difficulty, g) */
 SpawnGroupData *entity_spawn_group(void);      /* g of the onInitialSpawn running now (NULL = null data) */
 int   entity_is_entity_mob(const Entity *e);    /* instanceof EntityMob (IMob minus slimes, ghast, shulker, dragon) */
+typedef struct TntData { int placer_id; } TntData;   /* EntityTNTPrimed.tntPlacedBy (by id) */
 int   world_difficulty(World *w);
 double entity_center_y(const Entity *e);
 Entity *world_player_by_uuid(World *w, int64_t most, int64_t least);
@@ -631,6 +646,7 @@ int   spawner_can_creature_type_spawn_at(int placement, World *w, int x, int y, 
 /* IChunkGenerator.getPossibleCreatures: the spawn list at a position, structures (swamp hut / ocean monument /
  * nether fortress) overriding the biome's. Returns the number of entries written. */
 int   spawner_possible_creatures(World *w, int cat, int x, int y, int z, const char **names, int *weights, int max);
+int   world_sea_level(World *w);                 /* World.getSeaLevel (spawner.c) */
 
 /* ------------------------------------------------------------------ MobSpawnerBaseLogic (spawner.c)
  * Shared between TileEntityMobSpawner and EntityMinecartMobSpawner: mob_spawner_read / _write use vanilla's own tag

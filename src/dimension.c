@@ -199,6 +199,7 @@ static void move_player_to_world(Game *g, World *nw) {
 
 static int end_exit_queued;   /* EntityPlayerMP.queuedEndExit */
 void game_change_dimension(Game *g, int dim);
+static int g_respawning;   /* recreatePlayerEntity, not a portal transfer */
 static void end_exit_after_credits(Game *g) {
     end_exit_queued = 0;
     if (g->world && g->world->dimension == 1) game_change_dimension(g, 1);
@@ -233,6 +234,7 @@ void game_change_dimension(Game *g, int dim) {
     dragon_fight_free(ow);
     World *nw = world_open(ow->dir, dim);
     if (!nw) { game_chat(g, "Could not open dimension %d", dim); return; }
+    nw->session_lock_time = ow->session_lock_time;   /* one SaveHandler (and session.lock) for every dimension */
     nw->info.total_time = ow->info.total_time;
     nw->info.world_time = ow->info.world_time;
     nw->info.raining = ow->info.raining;
@@ -248,11 +250,12 @@ void game_change_dimension(Game *g, int dim) {
     world_free_entities(ow);
     world_close(ow);
     g->world = nw;
-    /* PlayerList.transferEntityToWorld */
-    if (dim == -1) { x = clampd(x / 8.0, -29999872.0, 29999872.0); z = clampd(z / 8.0, -29999872.0, 29999872.0); }
-    else if (dim == 0 && from == -1) { x = clampd(x * 8.0, -29999872.0, 29999872.0); z = clampd(z * 8.0, -29999872.0, 29999872.0); }
-    if (dim == 1) { x = 100.0; y = 50.0; z = 0.0; }
-    if (from == 1 && dim == 0) {
+    /* PlayerList.transferEntityToWorld. A respawn is recreatePlayerEntity, not a portal transfer: no coordinate
+     * scaling, no portal placement, and player_respawn does the bed / world-spawn placement afterwards. */
+    if (!g_respawning && dim == -1) { x = clampd(x / 8.0, -29999872.0, 29999872.0); z = clampd(z / 8.0, -29999872.0, 29999872.0); }
+    else if (!g_respawning && dim == 0 && from == -1) { x = clampd(x * 8.0, -29999872.0, 29999872.0); z = clampd(z * 8.0, -29999872.0, 29999872.0); }
+    if (!g_respawning && dim == 1) { x = 100.0; y = 50.0; z = 0.0; }
+    if (!g_respawning && from == 1 && dim == 0) {
         /* leaving the End: respawn at the bed or world spawn (credits screen omitted) */
         if (p->has_spawn) { x = p->spawn_x + 0.5; y = p->spawn_y + 0.1; z = p->spawn_z + 0.5; }
         else { x = nw->info.spawn_x + 0.5; z = nw->info.spawn_z + 0.5; world_get_chunk(nw, floor_i(x) >> 4, floor_i(z) >> 4); y = world_get_top_solid_or_liquid(nw, floor_i(x), floor_i(z)); }
@@ -260,7 +263,7 @@ void game_change_dimension(Game *g, int dim) {
     x = clampd(x, -29999872.0 + 16, 29999872.0 - 16);
     entity_set_position(&p->e, x, y, z);
     world_request_chunks(nw, floor_i(x) >> 4, floor_i(z) >> 4, 3, 1000);
-    if (!(from == 1 && dim == 0)) place_in_portal(nw, &p->e, yaw);
+    if (!g_respawning && !(from == 1 && dim == 0)) place_in_portal(nw, &p->e, yaw);
     p->e.prevPosX = p->e.lastTickPosX = p->e.posX;
     p->e.prevPosY = p->e.lastTickPosY = p->e.posY;
     p->e.prevPosZ = p->e.lastTickPosZ = p->e.posZ;
@@ -269,6 +272,20 @@ void game_change_dimension(Game *g, int dim) {
     rw_set_nether_brightness(dim);
     ps.have_last = 0;
     log_info("changed dimension %d -> %d at %.1f %.1f %.1f", from, dim, p->e.posX, p->e.posY, p->e.posZ);
+}
+
+/* NetHandlerPlayServer.processClientStatus(PERFORM_RESPAWN) -> PlayerList.recreatePlayerEntity(player, 0, ...):
+ * a dead player is always recreated in dimension 0, and the bed spawn is validated against that world. Without the
+ * world switch player_respawn ran against the dimension the player died in and put them back in the Nether or the
+ * End at the overworld's spawn coordinates. */
+void game_respawn_player(Game *g) {
+    if (!g || !g->player) return;
+    if (g->world && g->world->dimension != 0) {
+        g_respawning = 1;
+        game_change_dimension(g, 0);
+        g_respawning = 0;
+    }
+    player_respawn(g->player);
 }
 
 /* called once per client tick after player_tick */

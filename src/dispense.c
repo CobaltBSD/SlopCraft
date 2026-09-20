@@ -326,12 +326,20 @@ static ItemStack inv_put_all(Inv *dest, ItemStack s, int side) {
 }
 
 /* ------------------------------------------------------------------ BehaviorDefaultDispenseItem */
-/* BehaviorDefaultDispenseItem.doDispense. NOTE: entity.c's EntityItem constructor draws four world.rand
- * doubles where vanilla uses Math.random(), so the world RNG stream shifts relative to vanilla. */
+/* BehaviorDefaultDispenseItem.doDispense (the EntityItem constructor draws from Math.random, not world.rand) */
+void living_set_drop_chance(Entity *e, int slot, float chance);   /* entity_living.c: EntityLiving.setDropChance */
 static void do_dispense(World *w, ItemStack st, int spread, Facing f, double px, double py, double pz) {
     py -= (f == FACE_DOWN || f == FACE_UP) ? 0.125 : 0.15625;
+    if (stack_empty(&st)) {
+        /* an EntityItem of an empty stack is spawned and dies on its first update: only the motion draws remain */
+        stack_free(&st);
+        (void)jr_next_double(&w->rand);
+        for (int i = 0; i < 3; i++) (void)jr_next_gaussian(&w->rand);
+        return;
+    }
     Entity *e = entity_spawn_item(w, px, py, pz, st);
     if (!e) return;
+    e->pickupDelay = 0;   /* new EntityItem(...) spawned directly: no setDefaultPickupDelay */
     double d4 = jr_next_double(&w->rand) * 0.1 + 0.2;
     e->motionX = (double)FACE_DX[f] * d4;
     e->motionY = (double)0.2f;
@@ -440,10 +448,8 @@ static int slot_for_item(const ItemStack *st) {
     return EQ_MAINHAND;
 }
 
-/* EntitySelectors.ArmoredMob: alive EntityLivingBase with an empty target slot that can receive the item.
- * NOTE: EntityLiving.canPickUpLoot() is not reachable through entity.h; entity_get_int("can_pick_up_loot")
- * returns the default 0 until that key is added, so mobs are skipped and only players / armor stands are
- * equipped (that is the common dispenser use anyway). */
+/* EntitySelectors.ArmoredMob (+ NOT_SPECTATING): alive EntityLivingBase with an empty target slot; an EntityLiving
+ * needs canPickUpLoot, an armour stand or a player always takes it. */
 typedef struct { const ItemStack *armor; } ArmorCtx;
 static int armored_mob(Entity *e, void *ctx) {
     const ArmorCtx *c = ctx;
@@ -464,7 +470,9 @@ static int dispense_armor(const Src *s, ItemStack *st) {
     if (n <= 0) return 0;
     Entity *target = list[0];
     int slot = slot_for_item(st);
-    entity_set_equipment(target, slot, st_split(st, 1));   /* setDropChance(slot, 2.0f) is not exposed */
+    entity_set_equipment(target, slot, st_split(st, 1));
+    if (target->kind != ENT_PLAYER && !entity_is_type(target, "armor_stand"))   /* EntityLiving.setDropChance(slot, 2.0f) */
+        living_set_drop_chance(target, slot, 2.0f);
     return 1;
 }
 
@@ -540,16 +548,18 @@ static int dispense_shulker_box(const Src *s, ItemStack *st) {
     return 1;
 }
 
-/* BehaviorDispenseOptional for Items.SKULL */
+/* BehaviorDispenseOptional for Items.SKULL: an air block where canDispenserPlace (the wither base) holds gets the skull
+ * (ItemSkull-style profile / type, rotation from the facing) and checkWitherSpawn; otherwise ItemArmor.dispenseArmor,
+ * which fails when it returns an empty stack (no mob, or the last item was put on) */
+int block_skull_can_dispenser_place(World *w, int x, int y, int z, int skull_meta);   /* block_patterns.c */
+int block_pumpkin_can_dispenser_place(World *w, int x, int y, int z);
 static int dispense_skull(const Src *s, ItemStack *st) {
     World *w = s->w;
     int ox, oy, oz;
     src_offset(s, &ox, &oy, &oz);
-    /* BlockSkull.canDispenserPlace: only a wither skeleton skull that completes the wither base pattern */
-    int can = st->damage == 1 && oy >= 2 && w->info.difficulty != 0;
-    if (world_is_air(w, ox, oy, oz) && can) {
+    if (world_is_air(w, ox, oy, oz) && block_skull_can_dispenser_place(w, ox, oy, oz, st->damage)) {
         const Block *skull = block_by_id(ID_SKULL);
-        world_set_state(w, ox, oy, oz, bs_with(skull->default_state, &PROP_FACING, FACE_UP), SET_DEFAULT | SET_SEND_TO_CLIENT);
+        world_set_state(w, ox, oy, oz, bs_with(skull->default_state, &PROP_FACING, FACE_UP), SET_DEFAULT);
         int rot = facing_horizontal_index(FACE_OPPOSITE[s->facing]) * 4;
         ItemStack one = st_split(st, 1);
         tile_entity_apply_item(w, ox, oy, oz, NULL, &one, rot);
@@ -557,29 +567,21 @@ static int dispense_skull(const Src *s, ItemStack *st) {
         block_skull_check_wither_spawn(w, ox, oy, oz);
         return 1;
     }
-    return dispense_armor(s, st);
+    return dispense_armor(s, st) && !stack_empty(st);
 }
 
-/* BehaviorDispenseOptional for Blocks.PUMPKIN */
+/* BehaviorDispenseOptional for Blocks.PUMPKIN: placed (flag 3, onBlockAdded builds the golem) only where
+ * canDispenserPlace finds a golem base, else ItemArmor.dispenseArmor */
 static int dispense_pumpkin(const Src *s, ItemStack *st) {
     World *w = s->w;
     int ox, oy, oz;
     src_offset(s, &ox, &oy, &oz);
-    if (world_is_air(w, ox, oy, oz)) {
-        const Block *p = block_by_id(ID_PUMPKIN);
-        world_set_state(w, ox, oy, oz, p->default_state, SET_DEFAULT | SET_SEND_TO_CLIENT);
-        /* BlockPumpkin.canDispenserPlace checks the base pattern first and onBlockAdded spawns the golem;
-         * placing first and calling trySpawnGolem has the same effect, but the pumpkin stays when no golem
-         * forms, so undo it in that case to match canDispenserPlace == false. */
-        block_pumpkin_try_spawn_golem(w, ox, oy, oz);
-        if (BS_ID(world_get_state(w, ox, oy, oz)) == ID_PUMPKIN) {
-            world_set_state(w, ox, oy, oz, BS_AIR, SET_DEFAULT | SET_SEND_TO_CLIENT);
-        } else {
-            st_shrink(st, 1);
-            return 1;
-        }
+    if (world_is_air(w, ox, oy, oz) && block_pumpkin_can_dispenser_place(w, ox, oy, oz)) {
+        world_set_state(w, ox, oy, oz, block_by_id(ID_PUMPKIN)->default_state, SET_DEFAULT);
+        st_shrink(st, 1);
+        return 1;
     }
-    return dispense_armor(s, st);
+    return dispense_armor(s, st) && !stack_empty(st);
 }
 
 /* BehaviorDispenseOptional for Items.FLINT_AND_STEEL */
@@ -617,7 +619,7 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
         if (a) {
             entity_set_position(a, px, py, pz);
             if (behavior == B_TIPPED_ARROW) arrow_set_from_item(a, st);
-            /* vanilla also sets pickupStatus = ALLOWED; projectiles.c has no setter for it yet */
+            entity_set_int(a, "arrow.pickup", 1);   /* entityarrow.pickupStatus = EntityArrow.PickupStatus.ALLOWED */
             dispense_projectile(s, a, st, 1.1f, 6.0f);
         }
         return EV_DISPENSE_LAUNCH;
@@ -760,7 +762,9 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
     case B_SHULKER_BOX:
         return dispense_shulker_box(s, st) ? EV_DISPENSE : EV_DISPENSE_FAIL;
     case B_ARMOR:
-        if (!dispense_armor(s, st)) default_dispense_stack(s, st);
+        /* ItemArmor.DISPENSER_BEHAVIOR: dispenseArmor's result empty (no mob, or the last item was put on) -> the
+         * default behaviour, which with an empty stack still plays the dispense sound and particles */
+        if (!dispense_armor(s, st) || stack_empty(st)) default_dispense_stack(s, st);
         return EV_DISPENSE;
     case B_MINECART: {
         double mx = src_x(s) + (double)FACE_DX[f] * 1.125;

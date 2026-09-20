@@ -2,6 +2,7 @@
  * crafting recipes (see maps.h). */
 #include "maps.h"
 #include "entity.h"
+#include "gen_biome.h"   /* gen_provider_biomes, biome_get (ItemMap.renderBiomePreviewMap) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@ Nbt *tile_get(World *w, int x, int y, int z);                      /* tileentity
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);    /* item.c */
 Nbt *nbt_clone(const Nbt *t);                                     /* item.c */
 void player_toss_stack(Player *p, ItemStack st, int trace);       /* gui_inventory.c: EntityPlayer.dropItem */
+static void nbt_remove_child(Nbt *c, const char *name);
 
 #define PLAYER_NAME "Player"
 
@@ -454,6 +456,89 @@ ItemStack maps_setup_new_map(World *w, double x, double z, int scale, int tracki
     d->dirty = 1;
     maps_put(w, d);
     return st;
+}
+
+/* [entities] ItemMap.renderBiomePreviewMap (EntityVillager.TreasureMapForEmeralds): paints the explorer map from the
+ * biome provider at full resolution (BiomeProvider.getBiomes, uncached): water biomes (base height < 0) get ADOBE
+ * stripes near the shore, land next to water a BROWN outline; everything else stays unexplored. */
+void maps_render_biome_preview(World *w, ItemStack *st) {
+    if (!w || !st || st->id != ITEM_FILLED_MAP || !w->generator) return;
+    MapData *d = maps_data_for_stack(w, st);
+    if (!d || w->dimension != d->dimension) return;
+    int n = 1 << d->scale, n2 = d->x_center, n3 = d->z_center, size = 128 * n;
+    int *b = xmalloc(sizeof(int) * (size_t)size * (size_t)size);
+    gen_provider_biomes(w->generator, (n2 / n - 64) * n, (n3 / n - 64) * n, size, size, b);
+    gen_biomes_init();
+    #define BH(ix, jz) (biome_get(b[(ix) * n + (jz) * n * 128 * n]) ? biome_get(b[(ix) * n + (jz) * n * 128 * n])->base_height : 0.0f)
+    for (int i = 0; i < 128; ++i) {
+        for (int j = 0; j < 128; ++j) {
+            int color = MC_AIR, shade = 3, n7 = 8;
+            if (i > 0 && j > 0 && i < 127 && j < 127) {
+                if (BH(i - 1, j - 1) >= 0.0f) --n7;
+                if (BH(i - 1, j + 1) >= 0.0f) --n7;
+                if (BH(i - 1, j) >= 0.0f) --n7;
+                if (BH(i + 1, j - 1) >= 0.0f) --n7;
+                if (BH(i + 1, j + 1) >= 0.0f) --n7;
+                if (BH(i + 1, j) >= 0.0f) --n7;
+                if (BH(i, j - 1) >= 0.0f) --n7;
+                if (BH(i, j + 1) >= 0.0f) --n7;
+                if (BH(i, j) < 0.0f) {
+                    color = MC_ADOBE;
+                    if (n7 > 7 && j % 2 == 0) {
+                        shade = (i + (int)(mh_sin((float)j + 0.0f) * 7.0f)) / 8 % 5;
+                        if (shade == 3) shade = 1;
+                        else if (shade == 4) shade = 0;
+                    } else if (n7 > 7) {
+                        color = MC_AIR;
+                    } else if (n7 > 5) {
+                        shade = 1;
+                    } else if (n7 > 3) {
+                        shade = 0;
+                    } else if (n7 > 1) {
+                        shade = 0;
+                    }
+                } else if (n7 > 0) {
+                    color = MC_BROWN;
+                    shade = n7 > 3 ? 1 : 3;
+                }
+            }
+            if (color == MC_AIR) continue;
+            d->colors[i + j * 128] = (uint8_t)(color * 4 + shade);
+            mapdata_mark_pixel(d, i, j);
+        }
+    }
+    #undef BH
+    free(b);
+}
+
+/* [entities] MapData.addTargetDecoration: appends {type, id, x, z, rot 180} to the stack's "Decorations" list and, for
+ * the mansion / monument icons, sets display.MapColor (the item tint) */
+void maps_add_target_decoration(ItemStack *st, int x, int z, const char *key, int type) {
+    if (!st->tag) st->tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *list = nbt_get(st->tag, "Decorations");
+    if (!list || list->type != TAG_LIST) {
+        if (list) nbt_remove_child(st->tag, "Decorations");
+        list = nbt_new(TAG_LIST, "Decorations");
+        list->list_type = TAG_COMPOUND;
+        nbt_add(st->tag, list);
+    }
+    Nbt *c = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_int(c, TAG_BYTE, "type", type);
+    nbt_set_string(c, "id", key);
+    nbt_set_double(c, TAG_DOUBLE, "x", (double)x);
+    nbt_set_double(c, TAG_DOUBLE, "z", (double)z);
+    nbt_set_double(c, TAG_DOUBLE, "rot", 180.0);
+    nbt_add(list, c);
+    int color = type == MAPDECO_MANSION ? 5393476 : type == MAPDECO_MONUMENT ? 3830373 : -1;
+    if (color >= 0) {
+        Nbt *disp = nbt_get(st->tag, "display");
+        if (!disp || disp->type != TAG_COMPOUND) {
+            if (disp) nbt_remove_child(st->tag, "display");
+            disp = nbt_new(TAG_COMPOUND, "display");
+            nbt_add(st->tag, disp);
+        }
+        nbt_set_int(disp, TAG_INT, "MapColor", color);
+    }
 }
 
 void maps_save_all(World *w) {

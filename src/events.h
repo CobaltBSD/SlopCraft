@@ -19,6 +19,8 @@ enum {
     PT_ITEM_TAKE = 40, PT_MOB_APPEARANCE = 41, PT_DRAGON_BREATH = 42, PT_END_ROD = 43, PT_DAMAGE_INDICATOR = 44,
     PT_SWEEP_ATTACK = 45, PT_FALLING_DUST = 46, PT_TOTEM = 47, PT_SPIT = 48
 };
+/* or-ed into a particle type: World.spawnParticle(type, ignoreRange = true, ...) (SPacketParticles long distance) */
+#define PT_FLAG_LONG_DISTANCE 0x10000
 
 /* damage source ids used by entity_attack */
 enum { DMG_GENERIC = 0, DMG_IN_FIRE = 1, DMG_ON_FIRE = 2, DMG_LAVA = 3, DMG_FALL = 4, DMG_OUT_OF_WORLD = 5,

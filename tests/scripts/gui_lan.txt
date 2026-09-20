@@ -1,0 +1,10 @@
+20 mouse 427 284
+22 down 0
+23 up 0
+60 shot lan1.png
+200 shot lan2.png
+202 mouse 300 150
+204 down 0
+205 up 0
+215 shot lan3.png
+220 quit

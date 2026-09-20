@@ -314,8 +314,10 @@ static int render_model(BlockCtx *c, const BakedModel **parts, int np, int smoot
         for (int p = 0; p < np && !has; p++)
             for (int i = 0; i < parts[p]->quad_count; i++) if (parts[p]->quads[i].cull_face == f) { has = 1; break; }
         if (!has) continue;
-        const Block *sb = bs_block(c->stored);
-        if (!sb->cls->should_side_render(sb, c->stored, c->w, c->x, c->y, c->z, (Facing)f)) continue;
+        /* BlockRendererDispatcher.renderBlock reassigns iBlockState to getActualState before handing it to
+         * renderModel, so BlockModelRenderer's shouldSideBeRendered check is on the ACTUAL state, not the stored
+         * one. It matters wherever shouldSideBeRendered reads a property getActualState computes. */
+        if (!c->b->cls->should_side_render(c->b, c->s, c->w, c->x, c->y, c->z, (Facing)f)) continue;
         int light = use_ao ? 0 : render_packed_light(c->w, c->s, c->x + FACE_DX[f], c->y + FACE_DY[f], c->z + FACE_DZ[f]);
         for (int p = 0; p < np; p++)
             for (int i = 0; i < parts[p]->quad_count; i++) {

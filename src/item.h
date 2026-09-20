@@ -73,6 +73,11 @@ char *item_display_name(const ItemStack *s, char *out, int len);
 int item_add_information(const ItemStack *s, int advanced, char lines[][128], int max);
 /* Item.getRarity(stack).color as the formatting code character ('f', 'e', 'b', 'd') for the tooltip's first line */
 int item_rarity_code(const ItemStack *s);
+/* ItemStack.getAttributeModifiers(slot) (slot = EQ_MAINHAND .. EQ_HEAD): the "AttributeModifiers" NBT list, else the
+ * item's defaults (is_default: Item.ATTACK_DAMAGE_MODIFIER / ATTACK_SPEED_MODIFIER / ItemArmor.ARMOR_MODIFIERS). */
+typedef struct { char attr[64]; int64_t most, least; double amount; int op, is_default; } ItemAttrMod;
+int  stack_attribute_modifiers(const ItemStack *s, int slot, ItemAttrMod *out, int max);
+const char *equipment_slot_name(int slot);                           /* EntityEquipmentSlot.getName */
 Nbt *stack_to_nbt(const ItemStack *s, const char *name);
 ItemStack stack_from_nbt(const Nbt *c);
 

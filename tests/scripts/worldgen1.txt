@@ -1,0 +1,16 @@
+3 cmd /gamemode spectator
+4 cmd /time set 6000
+5 cmd /gamerule doDaylightCycle false
+6 cmd /tp -776 100 790
+7 look 0 45
+220 shot wg_village.png
+221 cmd /tp -760 80 660
+222 look 0 50
+420 shot wg_swamphut.png
+421 cmd /tp 1304 90 760
+422 look 0 50
+640 shot wg_monument.png
+641 cmd /tp -1032 110 600
+642 look 0 45
+880 shot wg_mansion.png
+881 quit

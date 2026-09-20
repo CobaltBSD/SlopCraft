@@ -9,6 +9,8 @@
 #include "textures.h"
 #include "assets.h"
 #include "crafting.h"
+#include "scoreboard.h"
+#include "net.h"            /* CPacketClientStatus REQUEST_STATS */
 #include <math.h>
 #include <limits.h>
 
@@ -50,6 +52,7 @@ void stat_add(Player *p, const char *name, int amount) {
     long long v = (long long)e->value + amount;
     e->value = v > INT_MAX ? INT_MAX : v < INT_MIN ? INT_MIN : (int)v;
     ST.dirty = 1;
+    sb_on_stat(name, amount);   /* commands agent: EntityPlayerMP.addStat -> the stat criteria's scores (scoreboard.c) */
 }
 
 /* The tenths-of-a-heart counters, added as Math.round(amount * 10.0f):
@@ -429,6 +432,44 @@ static const char *const GENERAL[] = {
 };
 #define N_GENERAL ((int)(sizeof GENERAL / sizeof GENERAL[0]))
 
+/* scoreboard.c (commands agent): IScoreCriteria.INSTANCES gets a ScoreCriteriaStat from every StatBase constructor, in
+ * creation order - the general stats (StatList's static fields), killEntity / entityKilledBy for each spawn egg
+ * (EntityList.ENTITY_EGGS), then StatList.init's mining, use, break, craft and pickup / drop stats. They are made
+ * before replaceAllSimilarBlocks merges them, so merged-away names (stat.mineBlock.minecraft.grass) are criteria too. */
+void stats_each_criteria(void (*cb)(void *ctx, const char *name), void *ctx) {
+    char b[200];
+    for (int i = 0; i < N_GENERAL; i++) cb(ctx, GENERAL[i]);
+    for (int i = 0; i < entity_type_count(); i++) {
+        const EntityType *t = entity_type_at(i);
+        if (!has_egg(t)) continue;
+        snprintf(b, sizeof b, "stat.killEntity.%s", t->old_name);
+        cb(ctx, b);
+        snprintf(b, sizeof b, "stat.entityKilledBy.%s", t->old_name);
+        cb(ctx, b);
+    }
+    for (int id = 1; id < 4096; id++) {
+        if (!base_exists(SK_MINE, id)) continue;
+        const Item *it = item_from_block(BLOCKS[id]);
+        if (!it || !it->name) continue;
+        snprintf(b, sizeof b, "%sminecraft.%s", PREFIXES[SK_MINE], it->name);
+        cb(ctx, b);
+    }
+    static const int KINDS[3] = {SK_USE, SK_BREAK, SK_CRAFT};
+    for (int k = 0; k < 3; k++)
+        for (int id = 1; id < 32000; id++) {
+            if (!base_exists(KINDS[k], id)) continue;
+            snprintf(b, sizeof b, "%sminecraft.%s", PREFIXES[KINDS[k]], item_by_id(id)->name);
+            cb(ctx, b);
+        }
+    for (int id = 1; id < 32000; id++) {
+        if (!base_exists(SK_PICKUP, id)) continue;
+        snprintf(b, sizeof b, "%sminecraft.%s", PREFIXES[SK_PICKUP], item_by_id(id)->name);
+        cb(ctx, b);
+        snprintf(b, sizeof b, "%sminecraft.%s", PREFIXES[SK_DROP], item_by_id(id)->name);
+        cb(ctx, b);
+    }
+}
+
 typedef struct {
     ButtonList buttons;
     int mode;                  /* 0 general, 1 blocks, 2 items, 3 mobs */
@@ -438,6 +479,7 @@ typedef struct {
     const EntityType **mobs;
     int mob_count;
     int sort_column[2], sort_order[2], header_pressed[2];
+    int downloading;           /* GuiStats.doesGuiPauseGame: waiting for SPacketStatistics (servers only) */
 } StatsData;
 
 static StatsData *g_stats_data;
@@ -605,7 +647,29 @@ static void draw_mob_entry(ScrollList *l, int i, int x, int y, int w, int h, int
     font_draw_shadow(l2, (float)(x + 2), (float)(y + 1 + FONT_HEIGHT * 2), killed ? 0x909090 : 0x606060);
 }
 
+static void stats_layout(Screen *s, Game *g);
+static Screen *g_stats_screen;
+
+/* GuiStats.initGui: CPacketClientStatus REQUEST_STATS, and "Downloading statistics..." until the answer arrives
+ * (onStatsUpdated). The integrated server of a single-player world answers within the tick, so there the lists are
+ * shown at once. */
 static void stats_init(Screen *s, Game *g) {
+    StatsData *d = s->data;
+    g_stats_screen = s;
+    d->downloading = net_active();
+    if (d->downloading) net_send_client_status(1);
+    stats_layout(s, g);
+}
+
+/* IProgressMeter.onStatsUpdated (NetHandlerPlayClient.handleStatistics with GuiStats open) */
+void stats_screen_updated(void) {
+    Screen *s = g_stats_screen;
+    if (!s || !s->data || !((StatsData *)s->data)->downloading) return;
+    ((StatsData *)s->data)->downloading = 0;
+    stats_layout(s, &g_game);
+}
+
+static void stats_layout(Screen *s, Game *g) {
     (void)g;
     StatsData *d = s->data;
     g_stats_data = d;
@@ -652,6 +716,13 @@ static void stats_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)partial;
     StatsData *d = s->data;
     g_stats_data = d;
+    if (d->downloading) {
+        static const char *const LOADING[7] = {"oooooo", "Oooooo", "oOoooo", "ooOooo", "oooOoo", "ooooOo", "oooooO"};
+        gui_draw_default_background(g);
+        font_draw_centered(i18n("multiplayer.downloadingStats"), s->width / 2, s->height / 2, 0xFFFFFF);
+        font_draw_centered(LOADING[(int)((int64_t)(plat_time() * 1000.0) / 150 % 7)], s->width / 2, s->height / 2 + FONT_HEIGHT * 2, 0xFFFFFF);
+        return;
+    }
     ScrollList *l = &d->lists[d->mode];
     sl_draw(l, g, mx, my);
     if ((d->mode == 1 || d->mode == 2) && my >= l->top && my <= l->bottom) {
@@ -676,6 +747,7 @@ static void stats_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 static void stats_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     StatsData *d = s->data;
+    if (d->downloading) return;   /* no buttons or lists yet */
     Button *b = bl_press(&d->buttons, mx, my, button);
     if (b) {
         switch (b->id) {
@@ -711,6 +783,7 @@ static void stats_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void stats_wheel(Screen *s, Game *g, int delta) {
     (void)g;
     StatsData *d = s->data;
+    if (d->downloading) return;
     sl_wheel(&d->lists[d->mode], delta);
 }
 
@@ -719,6 +792,7 @@ static void stats_close(Screen *s, Game *g) {
     StatsData *d = s->data;
     if (!d) return;
     if (g_stats_data == d) g_stats_data = NULL;
+    if (g_stats_screen == s) g_stats_screen = NULL;
     free(d->ids[0]); free(d->ids[1]); free(d->mobs);
     free(d);
     s->data = NULL;

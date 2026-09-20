@@ -1,0 +1,76 @@
+/* netty 4.1 ByteBuf API subset (big-endian, heap backed), written from scratch for SlopCraft. */
+package io.netty.buffer;
+
+import java.nio.charset.Charset;
+
+public abstract class ByteBuf implements Comparable<ByteBuf> {
+    public abstract int capacity();
+    public abstract ByteBuf capacity(int n);
+    public abstract int readerIndex();
+    public abstract ByteBuf readerIndex(int i);
+    public abstract int writerIndex();
+    public abstract ByteBuf writerIndex(int i);
+    public abstract int readableBytes();
+    public abstract int writableBytes();
+    public abstract boolean isReadable();
+    public abstract boolean isReadable(int n);
+    public abstract ByteBuf clear();
+    public abstract ByteBuf markReaderIndex();
+    public abstract ByteBuf resetReaderIndex();
+    public abstract ByteBuf markWriterIndex();
+    public abstract ByteBuf resetWriterIndex();
+    public abstract ByteBuf ensureWritable(int n);
+    public abstract ByteBuf skipBytes(int n);
+    public abstract byte getByte(int i);
+    public abstract short getUnsignedByte(int i);
+    public abstract short getShort(int i);
+    public abstract int getInt(int i);
+    public abstract long getLong(int i);
+    public abstract ByteBuf setByte(int i, int v);
+    public abstract ByteBuf setInt(int i, int v);
+    public abstract boolean readBoolean();
+    public abstract byte readByte();
+    public abstract short readUnsignedByte();
+    public abstract short readShort();
+    public abstract int readUnsignedShort();
+    public abstract int readMedium();
+    public abstract int readInt();
+    public abstract long readUnsignedInt();
+    public abstract long readLong();
+    public abstract char readChar();
+    public abstract float readFloat();
+    public abstract double readDouble();
+    public abstract ByteBuf readBytes(byte[] dst);
+    public abstract ByteBuf readBytes(byte[] dst, int off, int len);
+    public abstract ByteBuf readBytes(int len);
+    public abstract ByteBuf readBytes(ByteBuf dst);
+    public abstract ByteBuf readBytes(ByteBuf dst, int len);
+    public abstract ByteBuf readSlice(int len);
+    public abstract CharSequence readCharSequence(int len, Charset cs);
+    public abstract ByteBuf writeBoolean(boolean v);
+    public abstract ByteBuf writeByte(int v);
+    public abstract ByteBuf writeShort(int v);
+    public abstract ByteBuf writeMedium(int v);
+    public abstract ByteBuf writeInt(int v);
+    public abstract ByteBuf writeLong(long v);
+    public abstract ByteBuf writeChar(int v);
+    public abstract ByteBuf writeFloat(float v);
+    public abstract ByteBuf writeDouble(double v);
+    public abstract ByteBuf writeBytes(byte[] src);
+    public abstract ByteBuf writeBytes(byte[] src, int off, int len);
+    public abstract ByteBuf writeBytes(ByteBuf src);
+    public abstract ByteBuf writeBytes(ByteBuf src, int len);
+    public abstract ByteBuf writeZero(int len);
+    public abstract int writeCharSequence(CharSequence s, Charset cs);
+    public abstract boolean hasArray();
+    public abstract byte[] array();
+    public abstract int arrayOffset();
+    public abstract ByteBuf copy();
+    public abstract ByteBuf slice();
+    public abstract ByteBuf duplicate();
+    public abstract String toString(Charset cs);
+    public abstract boolean release();
+    public abstract ByteBuf retain();
+    public abstract int refCnt();
+    public int compareTo(ByteBuf o) { return Integer.compare(readableBytes(), o.readableBytes()); }
+}

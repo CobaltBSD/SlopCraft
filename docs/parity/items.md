@@ -22,6 +22,7 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.item.ItemAir` — src/item.c:140 — id 0 registered as the item of air; empty stacks resolve to it.
 - `net.minecraft.item.ItemAnvilBlock` — src/item.c:562 — placement metadata is the damage shifted left by 2, and the intact / slightlyDamaged / veryDamaged names.
 - `net.minecraft.item.ItemAppleGold` — src/item.c:410 — 4 hunger, 1.2 saturation, always edible, subtypes; RARE / EPIC rarity (src/item.c:1022); effects in src/potion.c:366, glint in src/render_glint.c:12.
+- `net.minecraft.item.ItemArmor` — src/item.c:2004 — material table (durability factor x {13,15,16,11}, reduction, enchantability, toughness) exact; right click equips into an empty armour slot with the material's equip sound; in creative the held piece stays in the hand (PlayerInteractionManager.processRightClick restore, src/player.c:931).
 - `net.minecraft.item.ItemArmorStand` — src/mobs_misc.c:2552 — placement on the clicked face (entity half ported with the entity system); max stack 16.
 - `net.minecraft.item.ItemArrow` — src/item.c:1996 — arrow, spectral and tipped arrows count as bow ammo; the arrow entity is created in src/projectiles.c.
 - `net.minecraft.item.ItemAxe` — src/item.c:1269 — ATTACK_DAMAGES {6,8,8,8,6} / ATTACK_SPEEDS {-3.2,-3.2,-3.1,-3.0,-3.0}, the 11 effective blocks and full speed on wood / plants / vine material.
@@ -43,6 +44,8 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.item.ItemDoor` — src/item.c:1584 — hinge side from the hit position and neighbouring doors / solid blocks, powered state, both halves.
 - `net.minecraft.item.ItemDye` — src/item.c:1767 — bone meal on growables, cocoa on jungle logs, reversed colour names; sheep dyeing is the entity interaction in src/combat.c:772.
 - `net.minecraft.item.ItemEgg` — src/projectiles.c:1658 — thrown at velocity 1.5, stack 16.
+- `net.minecraft.item.ItemElytra` — src/item.c:2004 — 432 durability, broken property at damage >= 431; right click equips into an empty chest slot with item.armor.equip_elytra; the creative restore (src/player.c:931) keeps it in the hand.
+- `net.minecraft.item.ItemEmptyMap` — src/maps.c:687 — creates a scale 0 tracking map at the player (tests/test_maps.c); in creative the empty-map count is restored (src/player.c:931), and a single empty map becomes the new map, as in vanilla.
 - `net.minecraft.item.ItemEnchantedBook` — src/item.c:1022 — max stack 1, glint, UNCOMMON when it stores enchantments; loot and fishing now produce real enchanted books.
 - `net.minecraft.item.ItemEndCrystal` — src/mobs_misc.c:2573 — placement on obsidian / bedrock with two free blocks above.
 - `net.minecraft.item.ItemEnderEye` — src/item.c:1827 — fills an end portal frame (16 smoke particles, portal detection) or flies towards the stronghold; eyes are now actually consumed.
@@ -55,6 +58,7 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.item.ItemFishingRod` — src/projectiles.c:1677 — cast / retract with bobber damage, lure and luck of the sea; enchantability 1 (src/item.c:622, was 0).
 - `net.minecraft.item.ItemFlintAndSteel` — src/item.c:1732 — fire or portal on the clicked face, 1 damage per use.
 - `net.minecraft.item.ItemFood` — src/item_use.c:77 — FoodStats.addStats (heal, heal * saturation * 2 capped at the food level), burp, eating particles, 32 tick use; effect chances in src/potion.c:366.
+- `net.minecraft.item.ItemGlassBottle` — src/item.c:1982 — water filling and dragon's breath bottling from the dragon's clouds (src/projectiles.c:1659, src/mobs_misc.c:425) work; in creative the bottle count is restored (src/player.c:931) and a single bottle turns into a water bottle, as in vanilla.
 - `net.minecraft.item.ItemHangingEntity` — src/mobs_misc.c:2528 — painting and item frame placement on the clicked face.
 - `net.minecraft.item.ItemHoe` — src/item.c:1696 — tills grass / grass path / dirt and coarse dirt to dirt, 1 damage; attack speed material + 1 - 4, enchantability 0.
 - `net.minecraft.item.ItemKnowledgeBook` — src/item.c:2046 — consumed unless creative, fails without a Recipes list or with an unknown recipe name, otherwise unlocks every listed recipe (was a stub).
@@ -71,6 +75,7 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.item.ItemPickaxe` — src/item.c:1294 — harvest levels per block (obsidian 3; diamond / emerald / gold / redstone 2; iron / lapis 1), rock / iron / anvil materials, the 27 effective blocks.
 - `net.minecraft.item.ItemPiston` — src/item.c:562 — placement metadata 7.
 - `net.minecraft.item.ItemPotion` — src/item_use.c:77 — drinking exact (a full inventory loses the bottle like vanilla); the name and effect / When Applied tooltip (src/item.c:1155) are generated, tested and shown.
+- `net.minecraft.item.ItemRecord` — src/item.c:1849 — "C418 - cat" line and RARE colour; onItemUse puts the record into an empty jukebox (copy of the stack), plays event 1010 with the item id, shrinks the stack and counts stat.recordPlayed; checked in a scripted run (/testforblock RecordItem).
 - `net.minecraft.item.ItemRedstone` — src/item.c:1757 — places redstone wire where it can stay.
 - `net.minecraft.item.ItemSaddle` — src/combat.c:772 — saddles adult unsaddled pigs with the saddle sound (entity side).
 - `net.minecraft.item.ItemSeedFood` — src/item.c:1679 — carrot and potato plant on farmland (flag 11) and are food.
@@ -79,6 +84,7 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.item.ItemShulkerBox` — src/item.c:632 — sixteen coloured boxes with max stack 1.
 - `net.minecraft.item.ItemSign` — src/item.c:1635 — standing sign with 16 rotations or wall sign, opens the editor unless BlockEntityTag was applied.
 - `net.minecraft.item.ItemSimpleFoiled` — src/render_glint.c:12 — the nether star always has the glint.
+- `net.minecraft.item.ItemSkull` — src/item.c:1659 — placement, rotation, the wither check, "Notch's Head" names and the SkullOwner handling of `onItemUse` (string or compound, see TileEntitySkull in the blocks chapter); `updateItemStackNBT` is a no-op in vanilla (it is handed the item compound, not its tag) and here; test (test_blocks).
 - `net.minecraft.item.ItemSlab` — src/item.c:1475 — merging into double slabs from either side, variant match, canPlaceBlockOnSide override.
 - `net.minecraft.item.ItemSnow` — src/item.c:1498 — stacking snow layers up to 8 with the collision check.
 - `net.minecraft.item.ItemSnowball` — src/projectiles.c:1657 — thrown, stack 16.
@@ -113,8 +119,10 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.world.storage.loot.LootPool` — src/loot.c:331 — conditions, rolls + floor(bonus_rolls * luck), weighted pick with one nextInt(total); igloo chest matched against an independent java.util.Random over 300 seeds.
 - `net.minecraft.world.storage.loot.LootTable` — src/loot.c:395 — generateLootForPools and fillInventory (randomized empty slots, splitting of multi-item stacks, Collections.shuffle) (fillInventory was missing).
 - `net.minecraft.world.storage.loot.LootTableList` — src/loot.c:14 — built-in table names resolve to assets/minecraft/loot_tables/<name>.json on demand.
+- `net.minecraft.world.storage.loot.LootTableManager` — src/loot.c:33 — tables from `<world>/data/loot_tables/<namespace>/<path>.json` first, then the default resources; a name with a period or a missing table is the empty table; one cache per save directory (`loot_set_world_dir`, installed through item_init); test (test_items). Malformed JSON is tolerated where vanilla rejects the table (unknown enchantment names skipped, missing rolls = 1, a bad set_attributes modifier skips the function).
 - `net.minecraft.world.storage.loot.RandomValueRange` — src/loot.c:30 — generateInt = getInt(floor(min), floor(max)), generateFloat = nextFloat range.
 - `net.minecraft.world.storage.loot.conditions.EntityHasProperty` — src/loot.c:59 — entity_properties with on_fire for this / killer / killer_player.
+- `net.minecraft.world.storage.loot.conditions.EntityHasScore` — src/loot.c:121 — entity_scores: every objective must exist, the entity (players by name, others by UUID) must have a score in it within the RandomValueRange; through the integrated server scoreboard (scoreboard.c) (test_commands: a world loot table with a score range).
 - `net.minecraft.world.storage.loot.conditions.KilledByPlayer` — src/loot.c:59 — including inverse.
 - `net.minecraft.world.storage.loot.conditions.LootCondition` — src/loot.c:86 — all conditions of a list must pass (testAllConditions).
 - `net.minecraft.world.storage.loot.conditions.LootConditionManager` — src/loot.c:59 — condition names with and without the minecraft: prefix.
@@ -125,6 +133,7 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.world.storage.loot.functions.LootFunction` — src/loot.c:287 — per-function conditions.
 - `net.minecraft.world.storage.loot.functions.LootFunctionManager` — src/loot.c:235 — function names with and without the minecraft: prefix.
 - `net.minecraft.world.storage.loot.functions.LootingEnchantBonus` — src/loot.c:235 — Math.round(level * count) with the limit.
+- `net.minecraft.world.storage.loot.functions.SetAttributes` — src/loot.c:309 — every modifier: its `id` UUID or a fresh random one (off the loot Random), `random.nextInt(slots.length)` (drawn also for a single slot), `amount.generateFloat`, appended by `addAttributeModifier` (Name, Amount, Operation, UUIDMost/Least, AttributeName, Slot); test (test_items, against a java.util.Random reference).
 - `net.minecraft.world.storage.loot.functions.SetCount` — src/loot.c:235 — count range.
 - `net.minecraft.world.storage.loot.functions.SetDamage` — src/loot.c:235 — floor((1 - f) * maxDamage), only on damageable stacks; fishing treasure durability tested.
 - `net.minecraft.world.storage.loot.functions.SetMetadata` — src/loot.c:235 — refused on damageable stacks; fishing/fish checked against java.util.Random over 200 seeds.
@@ -132,29 +141,20 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
 - `net.minecraft.world.storage.loot.properties.EntityOnFire` — src/loot.c:59 — burning test.
 - `net.minecraft.world.storage.loot.properties.EntityProperty` — src/loot.c:69 — property objects keyed by name.
 - `net.minecraft.world.storage.loot.properties.EntityPropertyManager` — src/loot.c:69 — on_fire is the only property in 1.12.2.
-- `net.minecraft.item.ItemArmor` — src/item.c:2004 — material table (durability factor x {13,15,16,11}, reduction, enchantability, toughness) exact; right click equips into an empty armour slot with the material's equip sound; in creative the held piece stays in the hand (PlayerInteractionManager.processRightClick restore, src/player.c:931).
-- `net.minecraft.item.ItemElytra` — src/item.c:2004 — 432 durability, broken property at damage >= 431; right click equips into an empty chest slot with item.armor.equip_elytra; the creative restore (src/player.c:931) keeps it in the hand.
-- `net.minecraft.item.ItemEmptyMap` — src/maps.c:687 — creates a scale 0 tracking map at the player (tests/test_maps.c); in creative the empty-map count is restored (src/player.c:931), and a single empty map becomes the new map, as in vanilla.
-- `net.minecraft.item.ItemGlassBottle` — src/item.c:1982 — water filling and dragon's breath bottling from the dragon's clouds (src/projectiles.c:1659, src/mobs_misc.c:425) work; in creative the bottle count is restored (src/player.c:931) and a single bottle turns into a water bottle, as in vanilla.
-- `net.minecraft.item.ItemRecord` — src/item.c:1849 — "C418 - cat" line and RARE colour; onItemUse puts the record into an empty jukebox (copy of the stack), plays event 1010 with the item id, shrinks the stack and counts stat.recordPlayed; checked in a scripted run (/testforblock RecordItem).
 
 ## Simplified
 - `net.minecraft.client.gui.GuiScreenBook` — src/gui_book.c:596 — editing, signing and reading work; written books resolve text components without selectors or scores (book_resolve, src/gui_book.c:129); a book signed in single player gets the author "Player".
 - `net.minecraft.item.ItemCompass` — src/item_props.c:102 — held compasses are exact; compasses in item frames always point at angle 0 because frames are drawn without a holder.
 - `net.minecraft.item.ItemShears` — src/item.c:1269 — speeds, harvesting and 1 damage per block exact; shears are registered as a tool, so the tooltip shows "1 Attack Damage" / "4 Attack Speed" lines (src/gui.c:816) that vanilla's ItemShears does not have.
-- `net.minecraft.item.ItemSkull` — src/item.c:1659 — placement, rotation, the wither check and "Notch's Head" names are exact; SkullOwner strings are not resolved to GameProfiles.
-- `net.minecraft.item.ItemStack` — src/item.c:815 — NBT load/save, damage with Unbreaking (armour skips 60%), Unbreakable, merging and the break sound / particles (renderBrokenItemStack) are exact; Unbreaking rolls use the world Random instead of the entity's; numeric ids are accepted on load; in adventure mode CanDestroy is honoured (src/combat.c:555) but CanPlaceOn is not, because the item classes' canPlayerEdit stand-in (src/item.c:1410) refuses every adventure-mode use after src/player.c has checked the list.
+- `net.minecraft.item.ItemStack` — src/item.c:815 — NBT load/save, damage with Unbreaking (armour skips 60%), Unbreakable, merging and the break sound / particles are exact; `getAttributeModifiers` (src/item.c:763: the AttributeModifiers list filtered by Slot, else the item's weapon / armour modifiers with their fixed UUIDs) feeds the entity's attributes (src/entity_living.c:93) with all three operations; CanDestroy and CanPlaceOn are honoured in adventure mode at the positions each item passes to `canPlayerEdit` (src/item.c:1484, src/player.c, src/mobs_misc.c); test (test_items, test_blocks). Unbreaking rolls use the world Random instead of the entity's; numeric ids are accepted on load; the tooltip's attribute lines still come from the item table (gui.c).
 - `net.minecraft.item.ItemWritableBook` — src/maps.c:687 — opens the book editor; the MC|BEdit payload is applied locally (no packet in single player).
 - `net.minecraft.item.ItemWrittenBook` — src/maps.c:846 — title as display name, generation tooltip, copy tiers; resolveContents does not evaluate selectors or scores.
 - `net.minecraft.item.crafting.CraftingManager.parseJsonRecipes` — src/crafting.c:169 — recipes load in the jar's listing order instead of Files.walk order; only recipes with overlapping inputs could resolve differently; the doLimitedCrafting game rule is not applied.
 - `net.minecraft.item.crafting.RecipeTippedArrow` — src/crafting.c:438 — 8 arrows around a lingering potion in a 3x3 grid give 8 tipped arrows with its Potion (was missing); the Potion string and CustomPotionEffects are copied as stored instead of being normalised and re-serialized, which a save file could show.
-- `net.minecraft.world.storage.loot.LootContext` — src/loot.c:331 — luck, looted entity, killer and killer player; no world reference (only entity_scores would need it).
-- `net.minecraft.world.storage.loot.LootTableManager` — src/loot.c:14 — tables come from the client jar only; per-world overrides in <world>/data/loot_tables are not read; malformed tables are tolerated (unknown enchantment names skipped, missing rolls = 1) instead of failing to load.
+- `net.minecraft.world.storage.loot.LootContext` — src/loot.c:331 — luck, looted entity, killer and killer player; entity_scores reads the integrated server scoreboard instead of a world reference.
 - `net.minecraft.world.storage.loot.functions.SetNBT` — src/loot.c:235 — NBTTagCompound.merge is recursive now; the SNBT parser is minimal (no typed arrays such as [I;1,2]), enough for the two vanilla uses.
 
 ## Missing
-- `net.minecraft.world.storage.loot.conditions.EntityHasScore` — not implemented — there is no scoreboard; unused by the vanilla tables (not done yet).
-- `net.minecraft.world.storage.loot.functions.SetAttributes` — not implemented — unused by the vanilla tables; a custom table using it would give no attribute modifiers (not done yet).
 
 ## Verified by
 - tests/test_items.c (54 checks): item table values for 57 items, enchantability and food values; JSON shaped (incl.
@@ -167,6 +167,6 @@ item_add_information) and are assembled into the tooltip by src/gui.c (GUI chapt
   tooltips against the en_us language file.
 - tests/test_maps.c (38 checks): map colours, map updates, map NBT, empty map use, map cloning / extending, book cloning
   and book NBT.
-- Scripted run (`--new-world itemtest1 777`, script build/itemtest/s1.txt): a water bucket used on the ground places
+- Scripted run (`--new-world itemtest1 777`, script tests/scripts/items1.txt): a water bucket used on the ground places
   water and turns into an empty bucket, and right-clicking an iron chestplate in the hotbar equips it
-  (build/itemtest/water.png, build/itemtest/inv.png).
+  (screenshots).

@@ -20,6 +20,8 @@ uint8_t *file_read(const char *path, size_t *len);  /* NULL on failure; buffer i
 int file_write(const char *path, const uint8_t *data, size_t len);
 int file_exists(const char *path);
 int dir_create(const char *path);
+int dir_create_all(const char *path);               /* File.mkdirs: every missing component, ok if it exists */
+int64_t util_wall_millis(void);                     /* System.currentTimeMillis (wall clock, ms) */
 
 typedef struct { uint8_t *data; size_t len, cap; } Buf;
 void buf_reserve(Buf *b, size_t extra);
@@ -94,6 +96,10 @@ struct Nbt {
     Nbt **children;
 };
 Nbt *nbt_parse(const uint8_t *data, size_t len);     /* raw (uncompressed) */
+/* java.util.HashMap (capacity 16, load factor 0.75) iteration order of n keys inserted in index order with the given
+ * hashCode()s; the writer puts every compound's children in this order (NBTTagCompound is a HashMap) */
+void java_hashmap_order(const int32_t *hash, int n, int *perm);
+int32_t java_string_hash(const char *utf8);            /* String.hashCode over UTF-16 code units */
 Nbt *nbt_load_gzip(const char *path);
 int  nbt_save_gzip(const char *path, const Nbt *root);
 uint8_t *nbt_serialize(const Nbt *root, size_t *len);

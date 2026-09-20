@@ -34,17 +34,25 @@ int item_has_effect(const ItemStack *st) {
 /* The glint is blended with glBlendFunc(GL_SRC_COLOR, GL_ONE): the framebuffer gains (texel * colour)^2 per channel.
  * GL 1.1 (GDI Generic) has no GL_SRC_COLOR source factor, but (texel * colour)^2 = texel^2 * colour^2, so the same sum
  * is drawn with GL_ONE, GL_ONE from a copy of the texture whose RGB channels are squared, tinted by the squared
- * colour. The texture is sampled nearest either way (the .mcmeta blur is not applied, see textures.c), so each
- * fragment gets the square of the texel vanilla would use; only the 8-bit rounding of texel^2 differs. */
+ * colour. The copy is filtered linearly like the original (enchanted_item_glint.png.mcmeta: blur), so between texels
+ * it interpolates the squares instead of squaring the interpolation: at most a quarter of the squared difference of
+ * two neighbouring texels brighter, plus the 8-bit rounding of texel^2. */
 void render_bind_glint_squared(void) {
     static Texture t;
+    static int t_gen = -1;
+    if (t.id && t_gen != assets_generation()) {   /* [gui] resource packs changed */
+        GLuint old = t.id;
+        glDeleteTextures(1, &old);
+        t.id = 0;
+    }
     if (!t.id) {
+        t_gen = assets_generation();
         int w, h;
         uint8_t *px = tex_pixels("textures/misc/enchanted_item_glint.png", &w, &h);
         if (!px) { tex_bind("textures/misc/enchanted_item_glint.png"); return; }
         for (int i = 0; i < w * h; i++)
             for (int c = 0; c < 3; c++) px[i * 4 + c] = (uint8_t)((px[i * 4 + c] * px[i * 4 + c] + 127) / 255);
-        t = tex_create(px, w, h, 0, 0);
+        t = tex_create(px, w, h, 1, 0);
         free(px);
     }
     glBindTexture(GL_TEXTURE_2D, t.id);

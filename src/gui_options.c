@@ -5,6 +5,7 @@
 #include "model.h"
 #include "textures.h"
 #include "assets.h"
+#include "net.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -44,6 +45,7 @@ static const OptDef OPTS[OPT_COUNT] = {
     [OPT_ENABLE_VSYNC] = {"options.vsync", 0, 1, 0, 1, 0},
     [OPT_USE_VBO] = {"options.vbo", 0, 1, 0, 1, 0},
     [OPT_TOUCHSCREEN] = {"options.touchscreen", 0, 1, 0, 1, 0},
+    [OPT_SNOOPER_ENABLED] = {"options.snooper", 0, 1, 0, 1, 0},
     [OPT_MIPMAP_LEVELS] = {"options.mipmapLevels", 1, 0, 0, 4, 1},
     [OPT_ENTITY_SHADOWS] = {"options.entityShadows", 0, 1, 0, 1, 0},
     [OPT_CHAT_VISIBILITY] = {"options.chat.visibility", 0, 0, 0, 1, 0},
@@ -64,41 +66,6 @@ static const OptDef OPTS[OPT_COUNT] = {
     [OPT_REALMS_NOTIFICATIONS] = {"options.realmsNotifications", 0, 1, 0, 1, 0},
     [OPT_AUTO_JUMP] = {"options.autoJump", 0, 1, 0, 1, 0},
 };
-
-static int g_anaglyph;   /* options.txt writer always stores anaglyph3d:false, so this is session-only */
-
-/* unknown options.txt lines (touchscreen, realmsNotifications...) live in g_options.extra */
-static int extra_get_bool(const char *name, int def) {
-    size_t nl = strlen(name);
-    for (const char *p = g_options.extra; p && *p;) {
-        if (!strncmp(p, name, nl) && p[nl] == ':') return !strncmp(p + nl + 1, "true", 4);
-        p = strchr(p, '\n');
-        if (p) p++;
-    }
-    return def;
-}
-
-static void extra_set_bool(const char *name, int v) {
-    char out[sizeof g_options.extra];
-    size_t n = 0, nl = strlen(name);
-    int found = 0;
-    for (const char *p = g_options.extra; p && *p;) {
-        const char *e = strchr(p, '\n');
-        size_t len = e ? (size_t)(e - p) + 1 : strlen(p);
-        if (!strncmp(p, name, nl) && p[nl] == ':') {
-            n += (size_t)snprintf(out + n, sizeof out - n, "%s:%s\n", name, v ? "true" : "false");
-            found = 1;
-        } else if (n + len < sizeof out) {
-            memcpy(out + n, p, len);
-            n += len;
-        }
-        if (n >= sizeof out) n = sizeof out - 1;
-        p = e ? e + 1 : NULL;
-    }
-    if (!found && n + nl + 8 < sizeof out) n += (size_t)snprintf(out + n, sizeof out - n, "%s:%s\n", name, v ? "true" : "false");
-    out[n < sizeof out ? n : sizeof out - 1] = 0;
-    memcpy(g_options.extra, out, sizeof out);
-}
 
 static float snap_clamp(int opt, float f) {
     const OptDef *d = &OPTS[opt];
@@ -168,17 +135,18 @@ static int opt_get_bool(int opt) {
     switch (opt) {
     case OPT_INVERT_MOUSE: return g_options.invert_mouse;
     case OPT_VIEW_BOBBING: return g_options.bob_view;
-    case OPT_ANAGLYPH: return g_anaglyph;
-    case OPT_FBO_ENABLE: return 1;
+    case OPT_ANAGLYPH: return g_options.anaglyph;
+    case OPT_FBO_ENABLE: return g_options.fbo_enable;
     case OPT_USE_FULLSCREEN: return g_options.fullscreen;
     case OPT_ENABLE_VSYNC: return g_options.vsync;
-    case OPT_USE_VBO: return 0;
-    case OPT_TOUCHSCREEN: return extra_get_bool("touchscreen", 0);
+    case OPT_USE_VBO: return g_options.use_vbo;
+    case OPT_TOUCHSCREEN: return g_options.touchscreen;
+    case OPT_SNOOPER_ENABLED: return g_options.snooper_enabled;
     case OPT_FORCE_UNICODE_FONT: return g_options.force_unicode_font;
     case OPT_REDUCED_DEBUG_INFO: return g_options.reduced_debug_info;
     case OPT_ENTITY_SHADOWS: return g_options.entity_shadows;
     case OPT_SHOW_SUBTITLES: return g_options.show_subtitles;
-    case OPT_REALMS_NOTIFICATIONS: return extra_get_bool("realmsNotifications", 1);
+    case OPT_REALMS_NOTIFICATIONS: return g_options.realms_notifications;
     case OPT_AUTO_JUMP: return g_options.auto_jump;
     case OPT_CHAT_COLOR: return g_options.chat_colors;
     case OPT_CHAT_LINKS: return g_options.chat_links;
@@ -245,7 +213,13 @@ static void opt_label(int opt, char *out, size_t n) {
     static const char *const CHATVIS[] = {"options.chat.visibility.full", "options.chat.visibility.system", "options.chat.visibility.hidden"};
     switch (opt) {
     case OPT_CHAT_VISIBILITY: snprintf(p, rem, "%s", pick_translation(CHATVIS, 3, g_options.chat_visibility)); return;
-    case OPT_NARRATOR: snprintf(p, rem, "%s", i18n("options.narrator.off")); return;
+    case OPT_NARRATOR: {
+        static const char *const NARRATOR[4] = {"options.narrator.off", "options.narrator.all", "options.narrator.chat",
+                                                "options.narrator.system"};
+        if (narrator_active()) snprintf(p, rem, "%s", pick_translation(NARRATOR, 4, g_options.narrator));
+        else snprintf(p, rem, "%s", i18n("options.narrator.notavailable"));
+        return;
+    }
     case OPT_MAIN_HAND: snprintf(p, rem, "%s", i18n(g_options.main_hand_right ? "options.mainHand.right" : "options.mainHand.left")); return;
     case OPT_GUI_SCALE: snprintf(p, rem, "%s", pick_translation(GUISCALES, 4, g_options.gui_scale)); break;
     case OPT_PARTICLES: snprintf(p, rem, "%s", pick_translation(PARTICLES, 3, g_options.particles)); break;
@@ -264,7 +238,7 @@ static void recompute_scaled(Game *g) {
     int scale = 1;
     int limit = g_options.gui_scale ? g_options.gui_scale : 1000;
     while (scale < limit && g->display_width / (scale + 1) >= 320 && g->display_height / (scale + 1) >= 240) scale++;
-    if (g_options.force_unicode_font && scale % 2 != 0 && scale != 1) scale--;
+    if (gui_is_unicode() && scale % 2 != 0 && scale != 1) scale--;
     g->scale_factor = scale;
     g->scaled_width = (g->display_width + scale - 1) / scale;
     g->scaled_height = (g->display_height + scale - 1) / scale;
@@ -279,16 +253,23 @@ static void opt_cycle(Game *g, int opt) {
     case OPT_PARTICLES: g_options.particles = (g_options.particles + 1) % 3; break;
     case OPT_VIEW_BOBBING: g_options.bob_view = !g_options.bob_view; break;
     case OPT_RENDER_CLOUDS: g_options.render_clouds = (g_options.render_clouds + 1) % 3; break;
-    case OPT_ANAGLYPH: g_anaglyph = !g_anaglyph; break;
+    case OPT_ANAGLYPH: g_options.anaglyph = !g_options.anaglyph; break;
+    case OPT_FBO_ENABLE: g_options.fbo_enable = !g_options.fbo_enable; break;
+    case OPT_SNOOPER_ENABLED: g_options.snooper_enabled = !g_options.snooper_enabled; break;
+    case OPT_NARRATOR:
+        /* only a working text-to-speech engine cycles the modes; otherwise the value drops to off */
+        g_options.narrator = narrator_active() ? (g_options.narrator + 1) % 4 : 0;
+        narrator_announce_mode(g_options.narrator);
+        break;
     case OPT_GRAPHICS: g_options.fancy_graphics = !g_options.fancy_graphics; apply_render_settings(g); break;
     case OPT_AMBIENT_OCCLUSION: g_options.ao = (g_options.ao + 1) % 3; apply_render_settings(g); break;
-    case OPT_TOUCHSCREEN: extra_set_bool("touchscreen", !extra_get_bool("touchscreen", 0)); break;
+    case OPT_TOUCHSCREEN: g_options.touchscreen = !g_options.touchscreen; break;
     case OPT_USE_FULLSCREEN: g_options.fullscreen = !g_options.fullscreen; plat_set_fullscreen(g_options.fullscreen); break;
     case OPT_ENABLE_VSYNC: g_options.vsync = !g_options.vsync; plat_set_vsync(g_options.vsync); break;
     case OPT_ENTITY_SHADOWS: g_options.entity_shadows = !g_options.entity_shadows; break;
     case OPT_ATTACK_INDICATOR: g_options.attack_indicator = (g_options.attack_indicator + 1) % 3; break;
     case OPT_SHOW_SUBTITLES: g_options.show_subtitles = !g_options.show_subtitles; break;
-    case OPT_REALMS_NOTIFICATIONS: extra_set_bool("realmsNotifications", !extra_get_bool("realmsNotifications", 1)); break;
+    case OPT_REALMS_NOTIFICATIONS: g_options.realms_notifications = !g_options.realms_notifications; break;
     case OPT_AUTO_JUMP: g_options.auto_jump = !g_options.auto_jump; break;
     case OPT_CHAT_VISIBILITY: g_options.chat_visibility = (g_options.chat_visibility + 1) % 3; break;
     case OPT_CHAT_COLOR: g_options.chat_colors = !g_options.chat_colors; break;
@@ -298,7 +279,7 @@ static void opt_cycle(Game *g, int opt) {
     case OPT_MAIN_HAND: g_options.main_hand_right = !g_options.main_hand_right; break;
     case OPT_FORCE_UNICODE_FONT:
         g_options.force_unicode_font = !g_options.force_unicode_font;
-        font_init(g_options.force_unicode_font);
+        font_init(gui_is_unicode());   /* setUnicodeFlag(isCurrentLocaleUnicode() || forceUnicodeFont) */
         recompute_scaled(g);
         break;
     default: break;
@@ -460,8 +441,7 @@ static void options_init(Screen *s, Game *g) {
     w_add(ws, W_BUTTON, 102, s->width / 2 - 155, s->height / 6 + 96 - 6, 150, 20, i18n("options.language"));
     w_add(ws, W_BUTTON, 103, s->width / 2 + 5, s->height / 6 + 96 - 6, 150, 20, i18n("options.chat.title"));
     w_add(ws, W_BUTTON, 105, s->width / 2 - 155, s->height / 6 + 120 - 6, 150, 20, i18n("options.resourcepack"));
-    /* the snooper collects hardware statistics for Mojang: there is nothing to show */
-    w_add(ws, W_BUTTON, 104, s->width / 2 + 5, s->height / 6 + 120 - 6, 150, 20, i18n("options.snooper.view"))->s.b.enabled = 0;
+    w_add(ws, W_BUTTON, 104, s->width / 2 + 5, s->height / 6 + 120 - 6, 150, 20, i18n("options.snooper.view"));
     w_add(ws, W_BUTTON, 200, s->width / 2 - 100, s->height / 6 + 168, 200, 20, i18n("gui.done"));
 }
 
@@ -512,6 +492,7 @@ static void options_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     case 102: gui_save_options(g); game_display_screen(g, screen_language(s)); return;
     case 103: gui_save_options(g); game_display_screen(g, screen_chat_options(s)); return;
     case 105: gui_save_options(g); game_display_screen(g, screen_resource_packs(s)); return;
+    case 104: gui_save_options(g); game_display_screen(g, screen_snooper(s)); return;
     case 110: gui_save_options(g); game_display_screen(g, screen_skin_customisation(s)); return;
     case 200: {
         const ScreenClass *parent = d->parent;
@@ -967,52 +948,45 @@ Screen *screen_controls(Screen *parent) {
 }
 
 /* ================================================================== GuiLanguage
- * The vanilla client reads the language names from each resource pack's pack.mcmeta; the 1.12.2 client jar does not
- * ship one, so the names come from the "language.name" / "language.region" keys inside every lang file (the same
- * values Mojang generates pack.mcmeta from). The list is built once and cached. */
+ * LanguageManager.parseLanguageMetadata: the "language" sections of the default pack.mcmeta (the asset index copy)
+ * and of each selected resource pack, the first definition of a code winning; GuiLanguage lists them sorted by code
+ * (Language.compareTo) as "name (region)". The list follows the resource stack (rebuilt when it changes). */
 typedef struct { char code[24], name[64], region[64]; } LangEntry;
 
 static LangEntry *g_langs;
-static int g_lang_count, g_langs_loaded;
+static int g_lang_count, g_langs_gen = -1;
 
-static void lang_collect(void *ctx, const char *path) {
-    (void)ctx;
-    size_t l = strlen(path);
-    if (l < 11 || strncmp(path, "lang/", 5) || strcmp(path + l - 5, ".lang")) return;
-    char code[24];
-    size_t n = l - 10;
-    if (n >= sizeof code) return;
-    memcpy(code, path + 5, n);
-    code[n] = 0;
+static void lang_add(const char *code, const char *name, const char *region) {
     for (int i = 0; i < g_lang_count; i++) if (!strcmp(g_langs[i].code, code)) return;
-    size_t len;
-    char *text = (char *)assets_load("minecraft", path, &len);
-    if (!text) return;
     g_langs = xrealloc(g_langs, sizeof(LangEntry) * (size_t)(g_lang_count + 1));
     LangEntry *e = &g_langs[g_lang_count++];
-    memset(e, 0, sizeof *e);
     snprintf(e->code, sizeof e->code, "%s", code);
-    for (char *line = text; line && *line;) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        if (!strncmp(line, "language.name=", 14)) snprintf(e->name, sizeof e->name, "%s", line + 14);
-        else if (!strncmp(line, "language.region=", 16)) snprintf(e->region, sizeof e->region, "%s", line + 16);
-        line = nl ? nl + 1 : NULL;
-    }
-    free(text);
-    if (!e->name[0]) snprintf(e->name, sizeof e->name, "%s", e->code);
-    size_t rl = strlen(e->region);
-    while (rl && (e->region[rl - 1] == '\r' || e->region[rl - 1] == ' ')) e->region[--rl] = 0;
-    size_t nl2 = strlen(e->name);
-    while (nl2 && (e->name[nl2 - 1] == '\r' || e->name[nl2 - 1] == ' ')) e->name[--nl2] = 0;
+    snprintf(e->name, sizeof e->name, "%s", name);
+    snprintf(e->region, sizeof e->region, "%s", region);
 }
 
 static int lang_cmp(const void *a, const void *b) { return strcmp(((const LangEntry *)a)->code, ((const LangEntry *)b)->code); }
 
 static void langs_load(void) {
-    if (g_langs_loaded) return;
-    g_langs_loaded = 1;
-    assets_list("minecraft", "lang/", lang_collect, NULL);
+    if (g_langs_gen == assets_generation()) return;
+    g_langs_gen = assets_generation();
+    free(g_langs);
+    g_langs = NULL;
+    g_lang_count = 0;
+    size_t len;
+    uint8_t *txt = assets_load_index_object("pack.mcmeta", &len);
+    JVal *j = txt ? json_parse((const char *)txt) : NULL;
+    free(txt);
+    JVal *l = j ? json_get(j, "language") : NULL;
+    for (int i = 0; l && l->type == J_OBJ && i < l->count; i++)
+        if (l->items[i] && l->items[i]->type == J_OBJ)
+            lang_add(l->keys[i], json_str(l->items[i], "name", ""), json_str(l->items[i], "region", ""));
+    json_free(j);
+    for (int p = 0; p < assets_active_pack_count(); p++) {
+        const AssetPack *pk = assets_active_pack_at(p);
+        for (int i = 0; i < pk->language_count; i++)
+            lang_add(pk->languages[i].code, pk->languages[i].name, pk->languages[i].region);
+    }
     if (g_lang_count > 1) qsort(g_langs, (size_t)g_lang_count, sizeof(LangEntry), lang_cmp);
 }
 
@@ -1022,8 +996,7 @@ static void language_draw_entry(ScrollList *l, int index, int x, int y, int w, i
     (void)l; (void)x; (void)w; (void)h; (void)mx; (void)my; (void)hovered;
     char line[160];
     const LangEntry *e = &g_langs[index];
-    if (e->region[0]) snprintf(line, sizeof line, "%s (%s)", e->name, e->region);
-    else snprintf(line, sizeof line, "%s", e->name);
+    snprintf(line, sizeof line, "%s (%s)", e->name, e->region);   /* Language.toString */
     font_draw_centered(line, g_game.scaled_width / 2, y + 1, 0xFFFFFF);
 }
 
@@ -1065,14 +1038,17 @@ static void language_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     if (button == 0 && sl_mouse_in_bounds(l, y)) {
         int idx = sl_index_at(l, x, y);
         if (idx >= 0 && idx < g_lang_count) {
-            l->selected = idx;
             l->enabled = 0;
-            if (strcmp(g_options.lang, g_langs[idx].code)) {
-                snprintf(g_options.lang, sizeof g_options.lang, "%s", g_langs[idx].code);
-                i18n_load(g_options.lang);
-                gui_save_options(g);
-                language_init(s, g);   /* GuiLanguage.List.elementClicked re-runs initGui */
-            }
+            /* GuiLanguage.List.elementClicked (also for the language already chosen): the language is set, every
+             * resource reloads, the font follows Minecraft.isUnicode, the options are saved */
+            snprintf(g_options.lang, sizeof g_options.lang, "%s", g_langs[idx].code);
+            game_refresh_resources(g);
+            font_init(gui_is_unicode());
+            gui_save_options(g);
+            recompute_scaled(g);
+            s->width = g->scaled_width;
+            s->height = g->scaled_height;
+            language_init(s, g);   /* the new labels (and the layout for a changed unicode scale) */
             return;
         }
     }
@@ -1181,7 +1157,8 @@ static void skin_part_label(int i, char *out, size_t n) {
     char key[64], opt[64];
     snprintf(key, sizeof key, "options.modelPart.%s", SKIN_PARTS[i]);
     snprintf(opt, sizeof opt, "modelPart_%s", SKIN_PARTS[i]);
-    snprintf(out, n, "%s: %s", i18n(key), i18n(extra_get_bool(opt, 1) ? "options.on" : "options.off"));
+    (void)opt;
+    snprintf(out, n, "%s: %s", i18n(key), i18n(g_options.model_parts[i] ? "options.on" : "options.off"));
 }
 
 static void skin_init(Screen *s, Game *g) {
@@ -1199,7 +1176,8 @@ static void skin_init(Screen *s, Game *g) {
     Widget *hand = w_option(ws, OPT_MAIN_HAND, s->width / 2 - 155 + n % 2 * 160, s->height / 6 + 24 * (n >> 1));
     hand->s.b.id = 100;
     hand->opt = OPT_MAIN_HAND;
-    w_add(ws, W_BUTTON, 200, s->width / 2 - 100, s->height / 6 + 168, 200, 20, i18n("gui.done"));
+    if (++n % 2 == 1) ++n;
+    w_add(ws, W_BUTTON, 200, s->width / 2 - 100, s->height / 6 + 24 * (n >> 1), 200, 20, i18n("gui.done"));
 }
 
 static void skin_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -1216,9 +1194,7 @@ static void skin_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     if (!wd) return;
     int id = wd->s.b.id;
     if (id >= 0 && id < 7) {
-        char opt[64];
-        snprintf(opt, sizeof opt, "modelPart_%s", SKIN_PARTS[id]);
-        extra_set_bool(opt, !extra_get_bool(opt, 1));
+        g_options.model_parts[id] = !g_options.model_parts[id];   /* GameSettings.switchModelPartEnabled */
         skin_part_label(id, wd->s.b.label, sizeof wd->s.b.label);
         gui_save_options(g);
     } else if (id == 100) {
@@ -1245,55 +1221,170 @@ Screen *screen_skin_customisation(Screen *parent) {
     return screen_new(&SKIN_CLASS, d);
 }
 
-/* ================================================================== GuiScreenResourcePacks (stub)
- * Resource packs are not loaded by this client: everything comes from the vanilla client jar and the asset index.
- * The screen still exists and says so instead of being a dead button. */
-typedef struct { Widgets ws; BackRef back; } PacksData;
+/* ================================================================== GuiSnooper
+ * The "Snooper Settings" screen: the description, the values the usage snooper would report (a TreeMap of
+ * Snooper.getCurrentStats, trimmed to width - 220) and the "Allow Snooper" toggle kept in options.txt. This client
+ * never sends anything (vanilla posted the map to snoop.minecraft.net every 15 minutes while enabled); the list holds
+ * the client values that exist without a Java VM. */
+#define SNOOP_MAX 48
+typedef struct {
+    Widgets ws;
+    BackRef back;
+    ScrollList list;
+    char keys[SNOOP_MAX][64], values[SNOOP_MAX][256];
+    int count;
+    char desc[2048];
+} SnooperData;
 
-static void packs_init(Screen *s, Game *g) {
-    (void)g;
-    PacksData *d = s->data;
+static char g_snooper_token[40];   /* Snooper.uniqueID: a random UUID per client run */
+
+static void snoop_add(SnooperData *d, const char *key, const char *value, int width) {
+    if (d->count >= SNOOP_MAX) return;
+    snprintf(d->keys[d->count], sizeof d->keys[0], "%s", key);
+    font_trim(value ? value : "", width - 220, d->values[d->count], sizeof d->values[0]);
+    d->count++;
+}
+
+static int snoop_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+static void snooper_draw_entry(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered) {
+    (void)x; (void)w; (void)h; (void)mx; (void)my; (void)hovered;
+    SnooperData *d = l->ctx;
+    font_draw(d->keys[index], 10.0f, (float)y, 0xFFFFFFFFu);
+    font_draw(d->values[index], 230.0f, (float)y, 0xFFFFFFFFu);
+}
+
+static void snooper_init(Screen *s, Game *g) {
+    SnooperData *d = s->data;
     Widgets *ws = &d->ws;
     ws->n = 0;
     ws->selected = -1;
-    w_add(ws, W_BUTTON, 2, s->width / 2 - 154, s->height - 48, 150, 20, i18n("resourcePack.openFolder"))->s.b.enabled = 0;
-    w_add(ws, W_BUTTON, 200, s->width / 2 + 4, s->height - 48, 150, 20, i18n("gui.done"));
+    font_wrap(i18n("options.snooper.desc"), s->width - 30, d->desc, sizeof d->desc);
+    char label[128];
+    opt_label(OPT_SNOOPER_ENABLED, label, sizeof label);
+    Widget *t = w_add(ws, W_OPTION, 1, s->width / 2 - 152, s->height - 30, 150, 20, label);
+    t->opt = OPT_SNOOPER_ENABLED;
+    w_add(ws, W_BUTTON, 2, s->width / 2 + 2, s->height - 30, 150, 20, i18n("gui.done"));
+    if (!g_snooper_token[0]) {
+        JRandom r;
+        jr_seed(&r, (int64_t)(plat_time() * 1e9));
+        uint32_t v[4];
+        for (int i = 0; i < 4; i++) v[i] = (uint32_t)jr_next_int(&r);
+        v[1] = (v[1] & 0xFFFF0FFFu) | 0x4000u;           /* version 4 */
+        v[2] = (v[2] & 0x3FFFFFFFu) | 0x80000000u;       /* IETF variant */
+        snprintf(g_snooper_token, sizeof g_snooper_token, "%08x-%04x-%04x-%04x-%04x%08x", v[0], v[1] >> 16, v[1] & 0xFFFF,
+                 v[2] >> 16, v[2] & 0xFFFF, v[3]);
+    }
+    /* Minecraft.addServerStatsToSnooper / addServerTypeToSnooper and Snooper.addOSData */
+    d->count = 0;
+    char buf[256];
+    int w = s->width;
+    snprintf(buf, sizeof buf, "%d", g->fps);
+    snoop_add(d, "fps", buf, w);
+    snoop_add(d, "vsync_enabled", g_options.vsync ? "true" : "false", w);
+    snoop_add(d, "display_type", g_options.fullscreen ? "fullscreen" : "windowed", w);
+    snoop_add(d, "current_action", g->world ? (net_active() ? "multiplayer" : "singleplayer") : "out_of_game", w);
+    snoop_add(d, "language", g_options.lang[0] ? g_options.lang : "en_us", w);
+    snoop_add(d, "endianness", "little", w);
+    snoop_add(d, "subtitles", g_options.show_subtitles ? "true" : "false", w);
+    snoop_add(d, "touch", g_options.touchscreen ? "touch" : "mouse", w);
+    snprintf(buf, sizeof buf, "%d", g_options.resource_pack_count);
+    snoop_add(d, "resource_packs", buf, w);
+    for (int i = 0; i < g_options.resource_pack_count && i < 16; i++) {
+        char k[32];
+        snprintf(k, sizeof k, "resource_pack[%d]", i);
+        snoop_add(d, k, g_options.resource_packs[i], w);
+    }
+    const char *glv = (const char *)glGetString(GL_VERSION), *glvend = (const char *)glGetString(GL_VENDOR);
+    snoop_add(d, "opengl_version", glv ? glv : "", w);
+    snoop_add(d, "opengl_vendor", glvend ? glvend : "", w);
+    snoop_add(d, "client_brand", "vanilla", w);
+    snoop_add(d, "launched_version", "1.12.2", w);
+    GLint maxtex = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxtex);
+    snprintf(buf, sizeof buf, "%d", (int)maxtex);
+    snoop_add(d, "gl_max_texture_size", buf, w);
+    snoop_add(d, "snooper_token", g_snooper_token, w);
+#if defined(_WIN32)
+    snoop_add(d, "os_name", "Windows", w);
+#elif defined(__OpenBSD__)
+    snoop_add(d, "os_name", "OpenBSD", w);
+#else
+    snoop_add(d, "os_name", "Linux", w);
+#endif
+    snoop_add(d, "os_architecture", sizeof(void *) == 8 ? "amd64" : "x86", w);
+    snoop_add(d, "version", "1.12.2", w);
+    snoop_add(d, "jvm_args", "0", w);
+    /* the TreeMap orders the keys; keys and values are separate arrays, so sort (key, value) rows together */
+    struct { char k[64]; char v[256]; } rows[SNOOP_MAX];
+    for (int i = 0; i < d->count; i++) { memcpy(rows[i].k, d->keys[i], 64); memcpy(rows[i].v, d->values[i], 256); }
+    qsort(rows, (size_t)d->count, sizeof rows[0], snoop_cmp);
+    /* "C " marks the client's snooper while an integrated server runs (whose own "S " entries are not listed) */
+    int integrated = g->world && !net_active();
+    for (int i = 0; i < d->count; i++) {
+        snprintf(d->keys[i], sizeof d->keys[0], "%s%s", integrated ? "C " : "", rows[i].k);
+        memcpy(d->values[i], rows[i].v, 256);
+    }
+    float amount = d->list.amount;
+    sl_init(&d->list, s->width, s->height, 80, s->height - 40, FONT_HEIGHT + 1, 220, s->width - 10);
+    d->list.amount = amount;
+    d->list.size = d->count;
+    d->list.ctx = d;
+    d->list.show_selection_box = 0;
+    d->list.draw_entry = snooper_draw_entry;
 }
 
-static void packs_draw(Screen *s, Game *g, int mx, int my, float partial) {
+static void snooper_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)partial;
-    PacksData *d = s->data;
+    SnooperData *d = s->data;
     gui_draw_default_background(g);
-    font_draw_centered(i18n("resourcePack.title"), s->width / 2, 16, 0xFFFFFF);
-    font_draw_centered(i18n("resourcePack.available.title"), s->width / 2 - 77, 40, 0xFFFFFF);
-    font_draw_centered(i18n("resourcePack.selected.title"), s->width / 2 + 77, 40, 0xFFFFFF);
-    gui_draw_rect(s->width / 2 - 154, 52, s->width / 2 - 4, s->height - 56, 0x80000000u);
-    gui_draw_rect(s->width / 2 + 4, 52, s->width / 2 + 154, s->height - 56, 0x80000000u);
-    font_draw_centered("Resource packs are not supported by this client.", s->width / 2, s->height / 2 - 14, 0xA0A0A0);
-    font_draw_centered("Everything is loaded from the vanilla 1.12.2 assets.", s->width / 2, s->height / 2 - 2, 0xA0A0A0);
+    sl_draw(&d->list, g, mx, my);
+    font_draw_centered(i18n("options.snooper.title"), s->width / 2, 8, 0xFFFFFF);
+    int y = 22;
+    char desc[2048];
+    snprintf(desc, sizeof desc, "%s", d->desc);
+    for (char *line = desc; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        font_draw_centered(line, s->width / 2, y, 0x808080);
+        y += FONT_HEIGHT;
+        line = nl ? nl + 1 : NULL;
+    }
     ws_draw(g, &d->ws, mx, my);
 }
 
-static void packs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
-    PacksData *d = s->data;
+static void snooper_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    SnooperData *d = s->data;
     Widget *wd = ws_press(g, &d->ws, x, y, button);
-    if (wd && wd->s.b.id == 200) {
+    if (!wd) return;
+    if (wd->s.b.id == 2) {
         BackRef back = d->back;
         gui_save_options(g);
         game_display_screen(g, backref_screen(back));
+    } else if (wd->s.b.id == 1) {
+        g_options.snooper_enabled = !g_options.snooper_enabled;   /* setOptionValue(SNOOPER_ENABLED, 1): no save */
+        opt_label(OPT_SNOOPER_ENABLED, wd->s.b.label, sizeof wd->s.b.label);
     }
 }
 
-static void packs_mouse_up(Screen *s, Game *g, int x, int y, int button) {
+static void snooper_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     (void)g; (void)x; (void)y;
-    ws_release(&((PacksData *)s->data)->ws, button);
+    ws_release(&((SnooperData *)s->data)->ws, button);
 }
 
-static const ScreenClass PACKS_CLASS = {"GuiScreenResourcePacks", packs_init, packs_draw, NULL, options_key,
-                                        packs_mouse_down, packs_mouse_up, NULL, NULL, options_close, 1};
+static void snooper_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((SnooperData *)s->data)->list, delta); }
 
-Screen *screen_resource_packs(Screen *parent) {
-    PacksData *d = xcalloc(1, sizeof *d);
+/* GuiScreen.keyTyped: ESC closes to the game without saving */
+static void snooper_key(Screen *s, Game *g, int key, uint32_t chr) {
+    (void)s; (void)chr;
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);
+}
+
+static const ScreenClass SNOOPER_CLASS = {"GuiSnooper", snooper_init, snooper_draw, NULL, snooper_key,
+                                          snooper_mouse_down, snooper_mouse_up, NULL, snooper_wheel, options_close, 1};
+
+Screen *screen_snooper(Screen *parent) {
+    SnooperData *d = xcalloc(1, sizeof *d);
     d->back = backref_from(parent);
-    return screen_new(&PACKS_CLASS, d);
+    return screen_new(&SNOOPER_CLASS, d);
 }

@@ -26,8 +26,21 @@ them are done on the CPU or omitted; the affected cases are listed in Chapter~\r
 \end{deviation}
 
 \begin{deviation}{no online services}
-Mojang authentication, skin and cape downloads, Realms, and resource-pack downloads are not implemented. Every
-player renders with the default skin, and servers in online mode reject the login.
+Mojang authentication, skin and cape downloads, and Realms are not implemented. Every player renders with the
+default skin, and servers in online mode reject the login. There is no HTTP client and no TLS stack, so a resource
+pack a server offers over \texttt{http://} or \texttt{https://} is answered \texttt{FAILED\_DOWNLOAD} rather than
+downloaded; a server that requires its pack will kick the player. Packs sent as \texttt{level://}, which come from
+the world's own save folder, are applied normally, and the per-server Enabled/Prompt/Disabled setting behaves as
+in vanilla (Chapter~\ref{ch:network}).
+\end{deviation}
+
+\begin{deviation}{server hosting is incomplete}
+Vanilla can host a world: single player opens it to LAN, and the dedicated server accepts players. Here the
+listening socket, the handshake and the server list ping are implemented, so the server answers a vanilla client's
+status request with its MOTD, version and player count --- but a client that asks to log in is disconnected with a
+message saying joining is not available. Everything past \java{NetHandlerLoginServer.tryAcceptPlayer} --- the
+player list, the play handler, the chunk map, the entity tracker, the server-side windows, \src{server.properties}
+and the operator and ban lists --- is not written yet. \src{src/server.h} lists the files each part belongs in.
 \end{deviation}
 
 \begin{deviation}{single-threaded simulation}

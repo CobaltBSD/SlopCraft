@@ -12,6 +12,7 @@
 #include "world.h"
 #include "block.h"
 #include "util.h"
+#include "datafix.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -702,7 +703,9 @@ typedef struct MapGenS {
     int sh_count, sh_spread, sh_ran;
     int *sh_cx, *sh_cz;
     int spacing, separation;        /* monument */
+    struct SData *sdata;            /* MapGenStructureData (gen_structures_io.inc); NULL until initializeStructureData */
 } MapGenS;
+typedef struct SData SData;
 
 struct StructGen {
     MapGenS gens[ST_COUNT];
@@ -1236,7 +1239,12 @@ static Template *template_get(const char *name) {
     Nbt *root = nbt_parse(raw, rawlen);
     free(raw);
     if (!root) return t;
-    template_parse(t, root);
+    /* TemplateManager.readTemplateFromStream: DataVersion 500 when there is no numeric one, then
+     * fixer.process(FixTypes.STRUCTURE) (old tile entity / entity ids in the jar's templates); a fixer exception makes
+     * readTemplate fail */
+    const Nbt *dv = nbt_get(root, "DataVersion");
+    if (!dv || dv->type < TAG_BYTE || dv->type > TAG_DOUBLE) nbt_set_int(root, TAG_INT, "DataVersion", 500);
+    if (datafix_process(DF_STRUCTURE, root)) template_parse(t, root);
     nbt_free(root);
     return t;
 }
@@ -1324,8 +1332,14 @@ static int s_biome(SCtx *c, int x, int z) {
 }
 
 /* MapGenStronghold.generatePositions */
+/* MapGenStructureData persistence (gen_structures_io.inc, included at the end of this file) */
+static void sd_init(SCtx *c);                   /* MapGenStructure.initializeStructureData */
+static void sd_set_start(MapGenS *m, Start *s); /* MapGenStructure.setStructureStart */
+static void sd_free(MapGenS *m);
+
 static void stronghold_positions(SCtx *c) {
     MapGenS *m = c->m;
+    sd_init(c);                     /* generatePositions: initializeStructureData(this.world) */
     int n = 0;
     LMapIter it = lmap_iter(&m->map);
     for (Start *s; (s = lmap_next(&it));) {
@@ -1509,6 +1523,7 @@ static Start *create_start(SCtx *c, int cx, int cz) {
 static void mapgen_structure_generate(SCtx *c, int cx, int cz) {
     MapGenS *m = c->m;
     const int range = 8;
+    sd_init(c);                     /* recursiveGenerate: initializeStructureData(world) (touches no Random) */
     jr_seed(&m->rand, c->g->seed);
     int64_t l1 = gr_long(&m->rand);
     int64_t l2 = gr_long(&m->rand);
@@ -1521,7 +1536,10 @@ static void mapgen_structure_generate(SCtx *c, int cx, int cz) {
             (void)gr_next(&m->rand);
             if (can_spawn(c, i, j)) {
                 Start *s = create_start(c, i, j);
-                if (s) lmap_put(&m->map, key, s);
+                if (s) {
+                    lmap_put(&m->map, key, s);
+                    if (s->sizeable) sd_set_start(m, s);
+                }
             }
         }
 }
@@ -1531,6 +1549,7 @@ static int mapgen_structure_populate(SCtx *c, JRandom *rand, int cx, int cz) {
     MapGenS *m = c->m;
     int x = (cx << 4) + 8, z = (cz << 4) + 8;
     int placed = 0;
+    sd_init(c);
     LMapIter it = lmap_iter(&m->map);
     for (Start *s; (s = lmap_next(&it));) {
         if (!s->sizeable) continue;
@@ -1550,6 +1569,7 @@ static int mapgen_structure_populate(SCtx *c, JRandom *rand, int cx, int cz) {
             s->processed[s->nprocessed++] = chunk_key(cx, cz);
         }
         placed = 1;
+        sd_set_start(m, s);
     }
     return placed;
 }
@@ -1649,6 +1669,7 @@ void structs_free(ChunkGenerator *g) {
     StructGen *sg = g->structs;
     if (!sg) return;
     for (int i = 0; i < ST_COUNT; i++) {
+        sd_free(&sg->gens[i]);
         lmap_free(&sg->gens[i].map);
         free(sg->gens[i].sh_cx);
         free(sg->gens[i].sh_cz);
@@ -1702,12 +1723,18 @@ static int struct_type_by_name(const char *name) {
     return -1;
 }
 
+/* [entities] findUnexplored and the World.rand side effect (added for EntityVillager.TreasureMapForEmeralds): with
+ * unexplored set, a candidate whose chunk World.isChunkGeneratedAt (the generated callback) is skipped; world_rand,
+ * when given, is left the way vanilla's World.setRandomSeed calls leave World.rand (the last candidate's cell, reseeded
+ * again by canSpawnStructureAtCoords and advanced by its offset draws). NULL = /locate's behaviour here. */
+typedef struct { int unexplored; int (*generated)(W *w, int cx, int cz); JRandom *world_rand; } FindOpts;
+
 /* MapGenStructure.findNearestStructurePosBySpacing (spacing, separation, salt, averaged offsets, 100 rings) */
 static int find_nearest_by_spacing(SCtx *c, int x, int z, int spacing, int separation, int salt, int averaged,
-                                   int *out_x, int *out_z) {
-    int n5 = x >> 4, n6 = z >> 4;
-    for (int i = 0; i <= 100; i++) {
-        for (int j = -i; j <= i; j++) {
+                                   const FindOpts *o, int *out_x, int *out_z) {
+    int n5 = x >> 4, n6 = z >> 4, found = 0, last_cx = 0, last_cz = 0;
+    for (int i = 0; i <= 100 && !found; i++) {
+        for (int j = -i; j <= i && !found; j++) {
             int edge_j = j == -i || j == i;
             for (int k = -i; k <= i; k++) {
                 int edge_k = k == -i || k == i;
@@ -1716,6 +1743,7 @@ static int find_nearest_by_spacing(SCtx *c, int x, int z, int spacing, int separ
                 if (n7 < 0) n7 -= spacing - 1;
                 if (n8 < 0) n8 -= spacing - 1;
                 int n9 = n7 / spacing, n10 = n8 / spacing;
+                last_cx = n9; last_cz = n10;
                 JRandom r;
                 world_set_random_seed(&r, c->g->seed, n9, n10, salt);
                 n9 *= spacing;
@@ -1727,13 +1755,22 @@ static int find_nearest_by_spacing(SCtx *c, int x, int z, int spacing, int separ
                     n9 += gr_int(&r, spacing - separation);
                     n10 += gr_int(&r, spacing - separation);
                 }
-                if (can_spawn(c, n9, n10)) { *out_x = (n9 << 4) + 8; *out_z = (n10 << 4) + 8; return 1; }
+                if (can_spawn(c, n9, n10)) {
+                    if (o && o->unexplored && o->generated && o->generated(c->w, n9, n10)) continue;   /* explored */
+                    *out_x = (n9 << 4) + 8; *out_z = (n10 << 4) + 8;
+                    found = 1;
+                    break;
+                }
                 if (i == 0) break;
             }
             if (i == 0) break;
         }
     }
-    return 0;
+    if (o && o->world_rand) {
+        world_set_random_seed(o->world_rand, c->g->seed, last_cx, last_cz, salt);
+        for (int n = 0; n < (averaged ? 4 : 2); n++) (void)gr_int(o->world_rand, spacing - separation);
+    }
+    return found;
 }
 
 /* MapGenMineshaft / MapGenNetherBridge.getNearestStructurePos: a plain outward chunk scan (1000 rings) */
@@ -1756,7 +1793,7 @@ static int find_nearest_by_chunk(SCtx *c, int x, int z, int seed_rand, int *out_
     return 0;
 }
 
-int structs_find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z, int *out_x, int *out_z) {
+static int find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z, const FindOpts *o, int *out_x, int *out_z) {
     StructGen *sg = g ? g->structs : NULL;
     if (!sg || !name || !out_x || !out_z) return 0;
     if (g->kind == GEN_OVERWORLD && !g->map_features) return 0;   /* ChunkGeneratorOverworld.mapFeaturesEnabled */
@@ -1785,13 +1822,48 @@ int structs_find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z
     }
     case ST_MINESHAFT: return find_nearest_by_chunk(&c, x, z, 1, out_x, out_z);
     case ST_FORTRESS: return find_nearest_by_chunk(&c, x, z, 0, out_x, out_z);
-    case ST_VILLAGE: return find_nearest_by_spacing(&c, x, z, m->distance, 8, 10387312, 0, out_x, out_z);
-    case ST_TEMPLE: return find_nearest_by_spacing(&c, x, z, m->temple_distance, 8, 14357617, 0, out_x, out_z);
-    case ST_MONUMENT: return find_nearest_by_spacing(&c, x, z, m->spacing, m->separation, 10387313, 1, out_x, out_z);
-    case ST_MANSION: return find_nearest_by_spacing(&c, x, z, 80, 20, 10387319, 1, out_x, out_z);
-    case ST_ENDCITY: return find_nearest_by_spacing(&c, x, z, 20, 11, 10387313, 1, out_x, out_z);
+    case ST_VILLAGE: return find_nearest_by_spacing(&c, x, z, m->distance, 8, 10387312, 0, o, out_x, out_z);
+    case ST_TEMPLE: return find_nearest_by_spacing(&c, x, z, m->temple_distance, 8, 14357617, 0, o, out_x, out_z);
+    case ST_MONUMENT: return find_nearest_by_spacing(&c, x, z, m->spacing, m->separation, 10387313, 1, o, out_x, out_z);
+    case ST_MANSION: return find_nearest_by_spacing(&c, x, z, 80, 20, 10387319, 1, o, out_x, out_z);
+    case ST_ENDCITY: return find_nearest_by_spacing(&c, x, z, 20, 11, 10387313, 1, o, out_x, out_z);
     default: return 0;
     }
+}
+
+int structs_find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z, int *out_x, int *out_z) {
+    return find_nearest(g, w, name, x, z, NULL, out_x, out_z);
+}
+
+/* MapGenStructure.getStructureAt: the loaded start whose bounding box contains the position. This is a lookup over
+ * the starts already in the structure map - unlike getNearestStructurePos, which scans outwards over chunk
+ * coordinates and is what /locate and the eye of ender use. getPossibleCreatures needs THIS one. */
+static Start *start_at(ChunkGenerator *g, W *w, int type, int x, int y, int z) {
+    StructGen *sg = g ? g->structs : NULL;
+    if (!sg) return NULL;
+    MapGenS *m = &sg->gens[type];
+    if (!m->enabled) return NULL;
+    SCtx c = {g, w, m};
+    sd_init(&c);
+    LMapIter it = lmap_iter(&m->map);
+    for (Start *s; (s = lmap_next(&it));) {
+        if (!s->sizeable) continue;
+        if (x < s->bb.x0 || x > s->bb.x1 || y < s->bb.y0 || y > s->bb.y1 || z < s->bb.z0 || z > s->bb.z1) continue;
+        return s;   /* StructureBoundingBox.isVecInside */
+    }
+    return NULL;
+}
+
+int structs_position_in_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
+    int type = struct_type_by_name(name);
+    return type >= 0 && start_at(g, w, type, x, y, z) != NULL;
+}
+
+
+int structs_find_nearest_ex(ChunkGenerator *g, W *w, const char *name, int x, int z, int unexplored,
+                            int (*generated)(W *w, int cx, int cz), JRandom *world_rand, int *out_x, int *out_z) {
+    FindOpts o = {unexplored, generated, world_rand};
+    return find_nearest(g, w, name, x, z, &o, out_x, out_z);
 }
 
 /* MapGenEndCity.getYPosForStructure */
@@ -4730,6 +4802,12 @@ static int village_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
 /* ================================================================== scattered features (MapGenScatteredFeature.Start,
  * ComponentScatteredFeaturePieces: DesertPyramid, JunglePyramid, SwampHut, Igloo) */
 enum { PK_TP_DESERT = 200, PK_TP_JUNGLE = 201, PK_TP_SWAMP = 202, PK_TP_IGLOO = 203 };
+
+/* MapGenScatteredFeature.isSwampHut: the scattered feature at this position whose first component is a SwampHut */
+int structs_is_swamp_hut(ChunkGenerator *g, W *w, int x, int y, int z) {
+    Start *s = start_at(g, w, ST_TEMPLE, x, y, z);
+    return s && s->pieces.count > 0 && s->pieces.items[0]->kind == PK_TP_SWAMP;
+}
 /* Feature fields */
 #define TP_HPOS(p) ((p)->v[0])
 #define TP_WIDTH(p) ((p)->v[1])
@@ -5471,6 +5549,10 @@ static void ec_marker(void *ctx, const char *marker, int x, int y, int z) {
         nbt_set_int(tag, TAG_INT, "APY", y);
         nbt_set_int(tag, TAG_INT, "APZ", z);
         nbt_set_int(tag, TAG_BYTE, "AttachFace", 0);
+        /* Vanilla builds this one with new EntityShulker(world) and never reads it from NBT, so COLOR keeps the
+         * value entityInit registered: DEFAULT_COLOR = EnumDyeColor.PURPLE, metadata 10. Spawning it through NBT
+         * here instead means readEntityFromNBT runs, and a missing "Color" reads as 0 - a white shulker. */
+        nbt_set_int(tag, TAG_BYTE, "Color", 10);
         gw_spawn_entity_nbt(mc->w, tag);
     } else if (!strncmp(marker, "Elytra", 6)) {
         /* new EntityItemFrame(world, pos, rotation.rotate(SOUTH)) holding an elytra */
@@ -7663,3 +7745,6 @@ static Start *mansion_create_start(SCtx *c, JRandom *rand, int cx, int cz) { (vo
 static int mansion_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *clip) { (void)c; (void)s; (void)p; (void)rand; (void)clip; return 1; }
 static void mansion_post_generate(SCtx *c, Start *s, const SBB *clip) { (void)c; (void)s; (void)clip; }
 #endif
+
+/* MapGenStructureData / MapGenStructureIO (needs every family above) */
+#include "gen_structures_io.inc"

@@ -4,6 +4,7 @@
 #include "entity_internal.h"
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "stats.h"          /* stat.damageTaken */
+#include "scoreboard.h"     /* scoreboard teams and criteria (commands agent) */
 #include <time.h>
 
 void player_wake_up(Player *p);   /* glue.c */
@@ -56,7 +57,10 @@ void living_add_modifier(Entity *e, int a, int64_t most, int64_t least, const ch
             return;
         }
     }
-    if (at->mod_count >= MAX_ATTR_MODS) return;
+    if (at->mod_count == at->mod_cap) {
+        at->mod_cap = at->mod_cap ? at->mod_cap * 2 : 4;
+        at->mods = xrealloc(at->mods, sizeof(AttrMod) * (size_t)at->mod_cap);
+    }
     AttrMod *m = &at->mods[at->mod_count++];
     m->uuid_most = most; m->uuid_least = least;
     snprintf(m->name, sizeof m->name, "%s", name ? name : "");
@@ -82,25 +86,30 @@ int living_has_modifier(const Entity *e, int a, int64_t most, int64_t least) {
     return 0;
 }
 
-static double item_attr_bonus(const Entity *e, int a) {
-    /* ItemStack.getAttributeModifiers for the equipment: armor points/toughness from worn armor,
-     * attack damage / speed from the held item (players only use the held item for attacks) */
-    double sum = 0.0;
-    if (a == ATTR_ARMOR || a == ATTR_ARMOR_TOUGHNESS) {
-        for (int s = EQ_FEET; s <= EQ_HEAD; s++) {
-            const ItemStack *st = entity_equipment(e, s);
-            if (stack_empty(st)) continue;
-            const Item *it = item_by_id(st->id);
-            if (!it || it->kind != ITEM_ARMOR || it->armor_slot != s - 2) continue;
-            sum += a == ATTR_ARMOR ? (double)it->armor_amount : (double)item_armor_toughness(it);
+/* [blocks] EntityLivingBase.onUpdate's equipment pass: AbstractAttributeMap.applyAttributeModifiers(
+ * ItemStack.getAttributeModifiers(slot)) for every slot in EntityEquipmentSlot order (item.c: the AttributeModifiers
+ * NBT list, else the item's own weapon / armor modifiers). A modifier with the UUID of one already present replaces
+ * it (removeModifier + applyModifier), so a later slot wins over an earlier one and over the entity's own. */
+static int equipment_mods(const Entity *e, int a, ItemAttrMod *out, int max) {
+    int n = 0;
+    ItemAttrMod tmp[16];
+    for (int s = EQ_MAINHAND; s <= EQ_HEAD; s++) {
+        const ItemStack *st = entity_equipment(e, s);
+        if (stack_empty(st)) continue;
+        int k = stack_attribute_modifiers(st, s, tmp, 16);
+        for (int i = 0; i < k; i++) {
+            if (attribute_by_name(tmp[i].attr) != a) continue;
+            int j = 0;
+            while (j < n && !(out[j].most == tmp[i].most && out[j].least == tmp[i].least)) j++;
+            if (j < n) out[j] = tmp[i];
+            else if (n < max) out[n++] = tmp[i];
         }
-    } else if (a == ATTR_ATTACK_DAMAGE || a == ATTR_ATTACK_SPEED) {
-        const ItemStack *st = entity_equipment(e, EQ_MAINHAND);
-        const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
-        if (it && it->kind == ITEM_TOOL) sum += a == ATTR_ATTACK_DAMAGE ? (double)it->attack_damage : (double)item_attack_speed(it);
-        else if (it && a == ATTR_ATTACK_SPEED && item_attack_speed(it) != 0.0f) sum += item_attack_speed(it);
     }
-    return sum;
+    return n;
+}
+static int mod_replaced(const AttrMod *m, const ItemAttrMod *im, int n) {
+    for (int i = 0; i < n; i++) if (im[i].most == m->uuid_most && im[i].least == m->uuid_least) return 1;
+    return 0;
 }
 
 double entity_attribute(const Entity *e, int a) {
@@ -109,12 +118,17 @@ double entity_attribute(const Entity *e, int a) {
     if (!lv && e->kind == ENT_PLAYER) lv = entity_living((Entity *)e);
     if (!lv || !lv->attr[a].registered) return 0.0;
     const Attr *at = &lv->attr[a];
+    ItemAttrMod im[24];
+    int nim = equipment_mods(e, a, im, 24);
+    /* ModifiableAttributeInstance.computeValue */
     double d = at->base;
-    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 0) d += at->mods[i].amount;
-    d += item_attr_bonus(e, a);
+    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 0 && !mod_replaced(&at->mods[i], im, nim)) d += at->mods[i].amount;
+    for (int i = 0; i < nim; i++) if (im[i].op == 0) d += im[i].amount;
     double d2 = d;
-    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 1) d2 += d * at->mods[i].amount;
-    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 2) d2 *= 1.0 + at->mods[i].amount;
+    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 1 && !mod_replaced(&at->mods[i], im, nim)) d2 += d * at->mods[i].amount;
+    for (int i = 0; i < nim; i++) if (im[i].op == 1) d2 += d * im[i].amount;
+    for (int i = 0; i < at->mod_count; i++) if (at->mods[i].op == 2 && !mod_replaced(&at->mods[i], im, nim)) d2 *= 1.0 + at->mods[i].amount;
+    for (int i = 0; i < nim; i++) if (im[i].op == 2) d2 *= 1.0 + im[i].amount;
     return clampd(d2, ATTRS[a].lo, ATTRS[a].hi);
 }
 
@@ -169,6 +183,8 @@ Living *entity_living(Entity *e) {
 void living_construct_player(Entity *e) {
     Living *lv = living_alloc(e);
     (void)lv;
+    /* EntityLivingBase constructor: three Math.random() draws (the yaw it sets is replaced by the player's own) */
+    for (int i = 0; i < 3; i++) (void)java_math_random();
     living_register_attr(e, ATTR_MAX_HEALTH, 20.0);
     living_register_attr(e, ATTR_KNOCKBACK_RESISTANCE, 0.0);
     living_register_attr(e, ATTR_MOVEMENT_SPEED, 0.1);
@@ -196,7 +212,11 @@ void living_construct(Entity *e) {
     living_register_attr(e, ATTR_ARMOR, 0.0);
     living_register_attr(e, ATTR_ARMOR_TOUGHNESS, 0.0);
     e->stepHeight = 0.6f;
-    e->rotationYaw = e->rotationYawHead = (float)(jr_next_double(&e->rand) * 6.2831854820251465);
+    /* EntityLivingBase constructor: randomUnused1, randomUnused2 and the yaw all come from Math.random() (audit: the
+     * yaw was drawn from the entity's own Random, which shifted every later draw of it) */
+    (void)java_math_random();
+    (void)java_math_random();
+    e->rotationYaw = e->rotationYawHead = (float)(java_math_random() * 6.2831854820251465);
     if (t && (t->flags & ETF_AI)) {
         lv->is_mob = 1;
         living_register_attr(e, ATTR_FOLLOW_RANGE, 16.0);
@@ -396,8 +416,9 @@ int living_is_on_same_team_default(Entity *e, Entity *other) {
     if (e->lv && e->lv->tamed && e->lv->has_owner && is_type_flag(e, ETF_TAMEABLE)) {
         Entity *owner = tameable_owner(e);
         if (other == owner) return 1;
+        if (owner && owner != e) return sb_entity_same_team(owner, other);   /* the owner (a player) is not tameable */
     }
-    return 0;
+    return sb_entity_same_team(e, other);   /* Entity.isOnSameTeam: scoreboard teams (commands agent) */
 }
 
 int living_can_be_collided_default(const Entity *e) { return !e->isDead; }
@@ -500,10 +521,39 @@ ItemStack *living_slot(Entity *e, int slot) {
     return &lv->armor[slot - 2];
 }
 
+/* EntityLiving.setItemStackToSlot (+ the type's override through on_set_slot) */
 void living_set_slot(Entity *e, int slot, ItemStack st) {
     ItemStack *s = living_slot(e, slot);
     if (s->tag != st.tag) stack_free(s);
     *s = st;
+    const EntityVT *vt = e->type ? entity_vt(e) : NULL;
+    if (vt && vt->on_set_slot) vt->on_set_slot(e, slot, s);
+}
+
+/* EntityLiving.replaceItemInInventory (also EntityArmorStand's, which is the same): slot 98 main hand, 99 off hand,
+ * 100 + EntityEquipmentSlot.getIndex() for feet / legs / chest / head; the stack must be empty, fit the slot
+ * (isItemStackInSlot: hands accept each other's items) or go on the head. Takes ownership of *st on success. */
+int living_replace_item_default(Entity *e, int slot, ItemStack *st) {
+    int eq;
+    if (slot == 98) eq = EQ_MAINHAND;
+    else if (slot == 99) eq = EQ_OFFHAND;
+    else if (slot >= 100 && slot <= 103) eq = EQ_FEET + (slot - 100);
+    else return 0;
+    if (!stack_empty(st) && eq != EQ_HEAD) {
+        int s2 = living_slot_for_item(st);
+        if (!(s2 == eq || (s2 == EQ_MAINHAND && eq == EQ_OFFHAND) || (s2 == EQ_OFFHAND && eq == EQ_MAINHAND))) return 0;
+    }
+    living_set_slot(e, eq, *st);
+    return 1;
+}
+
+/* Entity.replaceItemInInventory for /replaceitem entity (the EntityPlayer override stays in commands.c) */
+int entity_replace_item_in_inventory(Entity *e, int slot, ItemStack st) {
+    if (!e || !e->type || e->kind == ENT_PLAYER) return 0;
+    const EntityVT *vt = entity_vt(e);
+    if (vt->replace_item) return vt->replace_item(e, slot, &st);
+    if (!e->lv || !(e->type->flags & ETF_LIVING)) return 0;   /* Entity.replaceItemInInventory: false */
+    return living_replace_item_default(e, slot, &st);
 }
 
 /* EntityLiving.setDropChance: > 1.0 keeps the item on death and stops the mob from swapping it (dispensed armor
@@ -690,6 +740,7 @@ void living_update_equipment_default(Entity *e, Entity *item) {
     living_set_slot(e, slot, stack_copy(st));
     if (slot < 2) lv->hand_drop[slot] = 2.0f; else lv->armor_drop[slot - 2] = 2.0f;
     lv->persistence_required = 1;
+    entity_on_item_pickup(e, item, st->count);   /* onItemPickup(itemEntity, itemstack.getCount()) */
     item->isDead = 1;
     stack_free(&item->item);
     memset(&item->item, 0, sizeof item->item);
@@ -1154,10 +1205,12 @@ static void despawn_entity(Entity *e) {
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
     if (lv->persistence_required) { lv->idle_time = 0; return; }
-    Entity *p = world_closest_player(e->world, e->posX, e->posY, e->posZ, -1.0, 0);
+    /* World.getClosestPlayerToEntity(this, -1): NOT_SPECTATING; only persistenceRequired (name tags, picked-up items,
+     * structure mobs ...) protects a mob (audit: spectators counted and any custom name kept a mob) */
+    Entity *p = world_closest_player(e->world, e->posX, e->posY, e->posZ, -1.0, 1);
     if (!p) return;
     double d = entity_dist_sq(p, e);
-    int can = vt->can_despawn(e) && !(e->custom_name && e->custom_name[0]);
+    int can = vt->can_despawn(e);
     if (can && d > 16384.0) entity_set_dead(e);
     if (lv->idle_time > 600 && jr_next_int_n(&e->rand, 800) == 0 && d > 1024.0 && can) entity_set_dead(e);
     else if (d < 1024.0) lv->idle_time = 0;
@@ -1256,14 +1309,15 @@ void living_base_update(Entity *e) {
 }
 
 /* EntityLivingBase.collideWithNearbyEntities */
-static int push_filter(Entity *o, void *ctx) { (void)ctx; return entity_can_be_pushed(o); }
+/* getTeamCollisionPredicate(e) (commands agent: scoreboard team collisionRule) */
+static int push_filter(Entity *o, void *ctx) { return entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
 static void collide_with_nearby(Entity *e) {
     /* audit: EntityBat overrides collideWithNearbyEntities with nothing (skip_collide_with(e, NULL)) */
     const EntityVT *svt = e->kind != ENT_PLAYER && e->type ? entity_vt(e) : NULL;
     if (svt && svt->skip_collide_with && svt->skip_collide_with(e, NULL)) return;
     Entity *list[64];
-    int n = world_entities_in_aabb(e->world, e, e->bb, push_filter, NULL, list, 64);
+    int n = world_entities_in_aabb(e->world, e, e->bb, push_filter, e, list, 64);
     if (n <= 0) return;
     int cram = gamerule_int_value(e->world, "maxEntityCramming", 24);
     if (cram > 0 && n > cram - 1 && jr_next_int_n(&e->rand, 4) == 0) {
@@ -1445,7 +1499,9 @@ void living_on_living_update(Entity *e) {
     if (lv->is_mob && lv->can_pick_up_loot && !lv->dead && gamerule_bool(e->world, "mobGriefing", 1)) {
         Entity *items[32];
         int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 1.0, 0.0, 1.0), item_filter, NULL, items, 32);
-        for (int i = 0; i < n; i++) vt->update_equipment_from_item(e, items[i]);
+        /* updateEquipmentIfNeeded for each live item in reach; the EntityLiving version reports the pickup itself
+         * (onItemPickup), EntityVillager's does not (audit: every pickup showed the particle, none the sound) */
+        for (int i = 0; i < n; i++) if (!items[i]->isDead) vt->update_equipment_from_item(e, items[i]);
     }
     if (is_type_flag(e, ETF_AGEABLE)) {
         int n = lv->growing_age;
@@ -1594,7 +1650,7 @@ static float apply_potion_calcs(Entity *e, const DamageSource *s, float f) {
 
 static void damage_entity(Entity *e, const DamageSource *s, float f) {
     Living *lv = entity_living(e);
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return;
+    if (entity_invulnerable_to(e, s)) return;
     f = apply_armor(e, s, f);
     f = apply_potion_calcs(e, s, f);
     /* audit: EntityWitch.applyPotionDamageCalculations override (own potions 0, magic x0.15) - after armor/resistance,
@@ -1652,8 +1708,15 @@ void world_set_entity_state(Entity *e, int state) {
         }
         break;
     case 35: /* totem */
-        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "item.totem.use", living_sound_category(e), 1.0f, 1.0f);
-        for (int i = 0; i < 30; i++) world_spawn_particle(w, PT_TOTEM, e->posX, e->posY + e->height * 0.5, e->posZ, (jr_next_double(&e->rand) - 0.5) * 1.5, jr_next_double(&e->rand) * 1.0, (jr_next_double(&e->rand) - 0.5) * 1.5, 0);
+        /* NetHandlerPlayClient.handleEntityStatus 35: a 30-tick TOTEM emitter, the sound, and for the local player
+         * EntityRenderer.displayItemActivation(totem) (rendering: particles.c / render_world.c) */
+        {
+            void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);
+            void rw_totem_activation(Entity *e);
+            particles_emit_at_entity(w, e, PT_TOTEM, 30);
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "item.totem.use", living_sound_category(e), 1.0f, 1.0f);
+            rw_totem_activation(e);
+        }
         break;
     case 18: case 7: case 6: case 12: case 13: case 14: {
         int pt = state == 6 ? PT_SMOKE_NORMAL : state == 12 ? PT_HEART : state == 13 ? PT_VILLAGER_ANGRY : state == 14 ? PT_VILLAGER_HAPPY : PT_HEART;
@@ -1679,6 +1742,10 @@ void world_set_entity_state(Entity *e, int state) {
         break;
     }
     case 20: living_spawn_explosion_particles(e); break;
+    case 32:   /* EntityArmorStand.handleStatusUpdate: the punch sound at 0.3 (the client also copies punchCooldown) */
+        if (e->type && entity_is_type(e, "armor_stand"))
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.armorstand.hit", living_sound_category(e), 0.3f, 1.0f);
+        break;
     case 4: case 11: case 34:   /* audit: EntityIronGolem.handleStatusUpdate: attack swing (the client playSound is silent) / rose */
         if (e->type && entity_is_type(e, "villager_golem") && entity_vt(e)->set_int)
             entity_vt(e)->set_int(e, state == 4 ? "iron_golem.attack_timer" : "iron_golem.holding_rose", state == 4 ? 10 : state == 11 ? 400 : 0);
@@ -1715,9 +1782,12 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
     const EntityVT *vt = entity_vt(e);
     Player *p = entity_player(e);
     float adv_amount = f;   /* advancements: DamagePredicate dealt */
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (vt->is_invulnerable_to && vt->is_invulnerable_to(e, s)) return 0;
     if (e->type && (e->type->flags & ETF_ANIMAL)) lv->in_love = 0;   /* EntityAnimal.attackEntityFrom */
+    /* EntityPlayerMP.attackEntityFrom: a player source that may not attack this player (team friendlyFire off) does
+     * nothing (commands agent: scoreboard teams) */
+    if (p && s->source && s->source->kind == ENT_PLAYER && !sb_can_attack_player(s->source, e)) return 0;
     if (p) {
         if (p->disable_damage && !(s->flags & DS_CREATIVE)) return 0;
         if (p->dead) return 0;
@@ -1832,6 +1902,7 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
                 e->health = 0.0f;
                 combat_on_death(e);   /* EntityPlayerMP.onDeath: the death message is taken before the tracker resets */
                 adv_on_death(e, s);   /* advancements + stats: entity_killed_player, deaths */
+                sb_on_death(e, combat_death_attacker(e));   /* scoreboard deathCount (commands agent) */
                 if (s->source && s->source->type && entity_vt(s->source)->on_kill_entity) entity_vt(s->source)->on_kill_entity(s->source, e);
             } else {
                 const char *ds = vt->death_sound ? vt->death_sound(e) : NULL;
@@ -1930,6 +2001,7 @@ void living_on_death(Entity *e, const DamageSource *s) {
     lv->dead = 1;
     if (e->kind == ENT_PLAYER) return;
     adv_on_death(e, s);   /* advancements + stats: player_killed_entity, kills */
+    sb_on_death(e, combat_death_attacker(e));   /* awardKillScore: scoreboard kill criteria (commands agent) */
     int looting = 0;
     if (src && src->kind == ENT_PLAYER) looting = ench_max_level_held(src, 21);
     const EntityVT *vt = entity_vt(e);
@@ -2219,6 +2291,9 @@ void living_write_nbt(Entity *e, Nbt *t) {
 
 void living_read_nbt(Entity *e, const Nbt *t) {
     Living *lv = entity_living(e);
+    /* "Team": addPlayerToTeam(getCachedUniqueIdString(), team) (commands agent); not written back on save */
+    sb_read_entity_team(e, t);
+    if (e->raw_nbt) nbt_remove(e->raw_nbt, "Team");
     lv->absorption_amount = nbt_float(t, "AbsorptionAmount", 0.0f);
     if (lv->absorption_amount < 0.0f) lv->absorption_amount = 0.0f;
     Nbt *attrs = nbt_get(t, "Attributes");

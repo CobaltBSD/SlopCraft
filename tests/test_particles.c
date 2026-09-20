@@ -6,6 +6,7 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_particles.c src/particles.c \
  *     src/world.c src/region.c src/block.c src/mathx.c src/util.c src/compress.c src/zip.c src/png.c src/json.c \
  *     src/nbt.c src/blocks_liquids.c -o build/test_particles.exe -lopengl32 -lgdi32 -luser32
+ *   (not src/datafix.c: datafix_process is stubbed below, and linking both duplicates it)
  */
 #include "../src/render.h"
 #include "../src/blocks_internal.h"
@@ -37,8 +38,23 @@ int gen_biome_can_rain(int id) { (void)id; return 1; }
 void cauldron_fill_with_rain(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; }
 Entity *entity_summon(World *w, const char *name, double x, double y, double z) { return 0; }
 double plat_time(void) { return 0.0; }
-int world_entity_count(World *w) { return 0; }
-Entity *world_entity_at(World *w, int i) { return 0; }
+/* a small entity list for the entity-bound particles (cloud pull, emitters, item pickup) */
+static Entity *g_ents[4];
+static int g_ent_count;
+int world_entity_count(World *w) { return g_ent_count; }
+Entity *world_entity_at(World *w, int i) { return g_ents[i]; }
+Entity *world_entity_by_id(World *w, int id) {
+    for (int i = 0; i < g_ent_count; i++) if (g_ents[i]->id == id) return g_ents[i];
+    return 0;
+}
+Vec3d entity_look(const Entity *e, float partial) { return v3d(0, 0, 1); }
+Entity *rw_view_entity(Player *p) { return p ? &p->e : 0; }
+ItemStack stack_copy(const ItemStack *s) { return *s; }
+void stack_free(ItemStack *s) { (void)s; }
+float world_light_brightness(World *w, int x, int y, int z) { return 1.0f; }
+void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow) {}
+void render_particle_mob_appearance(World *w, Entity *view, float partial, float age_frac) {}
+void rm_lighting_off(void) {}
 
 Options g_options;
 TextureAtlas g_block_atlas;
@@ -81,6 +97,8 @@ void world_spawn_particle(World *w, int type, double x, double y, double z, doub
 int block_is_exception_for_attaching(const Block *b) { return 0; }
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) { return NULL; }
 void gen_destroy(ChunkGenerator *g) {}
+int gen_chunk_check_light(ChunkGenerator *g, struct World *w, struct Chunk *c) { return 1; }
+void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out) { for (int i = 0; i < w * h; i++) out[i] = 1; }
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz) { return NULL; }
 void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
@@ -88,6 +106,11 @@ void gen_find_spawn(ChunkGenerator *g, struct World *w, int *x, int *y, int *z) 
 void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 void gen_create_bonus_chest(struct World *w) {}
 void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {}
+/* world.c: save-side dependencies (data fixer, structure data files) */
+#include "../src/datafix.h"
+int datafix_process(DfType type, Nbt *tag) { (void)type; (void)tag; return 1; }
+void structs_save_data(ChunkGenerator *g, struct World *w) { (void)g; (void)w; }
+void (*structs_file_writer)(const char *path, const struct Nbt *root, int via_tmp);
 
 /* render-side dependencies of particles.c */
 static Sprite g_sprite;
@@ -159,7 +182,11 @@ int main(void) {
     get(0, &type, &x, &y, &z, &r, &g, &b, &tex);
     CHECK(type == PT_CRIT && tex == 65);
     CHECK(r >= 0.6f && r <= 0.9f && r == g && g == b);
+    CHECK(particles_queued() == 1);         /* ParticleManager.queue: joins the lists at the end of the next tick */
     float g0 = g, b0 = b;
+    particles_tick(w);                      /* joins, untouched */
+    get(0, NULL, NULL, NULL, NULL, &r, &g, &b, NULL);
+    CHECK(particles_queued() == 0 && particles_count() == 1 && g == g0 && b == b0);
     particles_tick(w);
     get(0, NULL, NULL, NULL, NULL, &r, &g, &b, NULL);
     CHECK(NEAR(g, g0 * 0.96, 1e-5) && NEAR(b, b0 * 0.9, 1e-5) && NEAR(r, g0, 1e-6));
@@ -175,7 +202,7 @@ int main(void) {
     particles_spawn(w, PT_DAMAGE_INDICATOR, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     get(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &tex);
     CHECK(tex == 67);
-    for (int i = 0; i < 20; i++) particles_tick(w);
+    for (int i = 0; i < 21; i++) particles_tick(w);   /* the joining tick + 20 */
     CHECK(particles_count() == 1);
     particles_tick(w);
     CHECK(particles_count() == 0);
@@ -203,6 +230,7 @@ int main(void) {
     particles_clear();
     particles_spawn(w, PT_SPELL_INSTANT, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     particles_tick(w);
+    particles_tick(w);
     get(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &tex);
     CHECK(tex >= 144 && tex <= 151);
     particles_clear();
@@ -221,6 +249,7 @@ int main(void) {
     get(0, NULL, &x, &y, &z, NULL, NULL, NULL, &tex);
     CHECK(tex >= 225 && tex <= 250);
     CHECK(NEAR(x, 1.5, 1e-9) && NEAR(y, 72.0, 1e-9) && NEAR(z, -0.5, 1e-9));
+    particles_tick(w);                      /* joins */
     particles_tick(w);                      /* age 0 -> f = 1: position = origin + v */
     particles_tick(w);                      /* age 1 */
     get(0, NULL, &x, &y, NULL, NULL, NULL, NULL, NULL);
@@ -236,7 +265,8 @@ int main(void) {
     particles_clear();
     particles_spawn(w, PT_EXPLOSION_HUGE, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     particles_tick(w);
-    CHECK(particles_count() == 1 + 6);
+    particles_tick(w);
+    CHECK(particles_count() == 1 + 6 && particles_queued() == 0);   /* children spawned this tick joined at its end */
     int large = 0;
     for (int i = 0; i < particles_count(); i++) { get(i, &type, NULL, NULL, NULL, NULL, NULL, NULL, NULL); large += type == PT_EXPLOSION_LARGE; }
     CHECK(large == 6);
@@ -289,6 +319,7 @@ int main(void) {
     particles_clear();
     particles_spawn(w, PT_TOTEM, 0.5, 70.0, 0.5, 0.0, 0.5, 0.0, 0);
     particles_tick(w);
+    particles_tick(w);
     get(0, NULL, NULL, &y, NULL, NULL, NULL, NULL, &tex);
     CHECK(tex >= 176 && tex <= 183);
     CHECK(NEAR(y, 70.0 + (0.5 - 0.05), 1e-6));     /* motionY += yAccel(-0.05) before the move */
@@ -298,6 +329,7 @@ int main(void) {
     particles_spawn(w, PT_WATER_BUBBLE, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     get(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &tex);
     CHECK(tex == 32);
+    particles_tick(w);
     particles_tick(w);
     CHECK(particles_count() == 0);
 
@@ -320,6 +352,7 @@ int main(void) {
         particles_clear();
         g_sounds = 0;
         particles_firework(w, 0.5, 90.0, 0.5, 0, 0, 0, fw);
+        particles_tick(w);
         particles_tick(w);
         CHECK(particles_count() == 1 + 98 + 1);
         CHECK(g_sounds == 1 && !strcmp(g_last_sound, "entity.firework.blast_far"));
@@ -348,6 +381,111 @@ int main(void) {
     for (int i = 0; i < 900; i++) particles_spawn(w, PT_FLAME, 0.5, 70.0, 0.5, 0, 0, 0, 0);
     CHECK(particles_count() > 520 && particles_count() < 680);
     g_options.particles = 0;
+
+    /* the motion multipliers are the float constants widened to double: ParticleCloud (double)0.96f */
+    {
+        particles_clear();
+        particles_spawn(w, PT_CLOUD, 0.5, 80.0, 0.5, 0.1, 0.0, 0.0, 0);
+        particles_tick(w);
+        double mx0, x0;
+        particles_debug_motion(0, &mx0, NULL, NULL);
+        get(0, NULL, &x0, NULL, NULL, NULL, NULL, NULL, NULL);
+        particles_tick(w);
+        double mx1, x1;
+        particles_debug_motion(0, &mx1, NULL, NULL);
+        get(0, NULL, &x1, NULL, NULL, NULL, NULL, NULL, NULL);
+        CHECK(mx1 == mx0 * (double)0.96f && x1 == x0 + mx0);
+    }
+
+    /* ParticleCloud: a cloud above the feet of a player within 2 blocks moves a fifth of the way down to them */
+    {
+        static Entity pl;
+        memset(&pl, 0, sizeof pl);
+        pl.kind = ENT_PLAYER; pl.id = 7;
+        pl.posX = 0.5; pl.posY = 70.0; pl.posZ = 0.5;
+        pl.bb = aabb(0.2, 70.0, 0.2, 0.8, 71.8, 0.8);
+        g_ents[0] = &pl; g_ent_count = 1;
+        particles_clear();
+        particles_spawn(w, PT_CLOUD, 0.5, 71.0, 0.5, 0.0, 0.0, 0.0, 0);
+        particles_tick(w);
+        double y0, my0;
+        get(0, NULL, NULL, &y0, NULL, NULL, NULL, NULL, NULL);
+        particles_debug_motion(0, NULL, &my0, NULL);
+        particles_tick(w);
+        get(0, NULL, NULL, &y, NULL, NULL, NULL, NULL, NULL);
+        double moved = y0 + my0;                        /* no collision in the air */
+        (void)moved;
+        CHECK(y < y0 - 0.19 && y > 70.0);               /* pulled a fifth of the way to the feet at y 70 */
+        g_ent_count = 0;
+    }
+
+    /* ParticleEmitter (crit hit): 16 tries in a sphere now and on each of the next 2 ticks, then gone */
+    {
+        static Entity tg;
+        memset(&tg, 0, sizeof tg);
+        tg.id = 9; tg.width = 0.6f; tg.height = 1.8f;
+        tg.posX = 0.5; tg.posY = 64.0; tg.posZ = 0.5;
+        tg.bb = aabb(0.2, 64.0, 0.2, 0.8, 65.8, 0.8);
+        g_ents[0] = &tg; g_ent_count = 1;
+        particles_clear();
+        particles_emit_at_entity(w, &tg, PT_CRIT, 3);
+        int n0 = particles_count();
+        CHECK(n0 > 0 && n0 <= 16);
+        particles_tick(w);
+        int n1 = particles_count();
+        CHECK(n1 > n0 && n1 <= 32);
+        particles_tick(w);
+        int n2 = particles_count();
+        CHECK(n2 > n1 && n2 <= 48);
+        particles_tick(w);                               /* the emitter is spent: nothing new */
+        CHECK(particles_queued() == 0);
+        int inside = 1;
+        for (int i = 0; i < particles_count(); i++) {
+            get(i, &type, &x, &y, &z, NULL, NULL, NULL, NULL);
+            if (type != PT_CRIT || fabs(x - 0.5) > 0.6 || y < 64.0 || y > 66.5) inside = 0;
+        }
+        CHECK(inside);
+        g_ent_count = 0;
+    }
+
+    /* ParticleItemPickup: found at the collected item's position, 3 ticks, never culled by the particle setting */
+    {
+        static Entity it, col;
+        memset(&it, 0, sizeof it); memset(&col, 0, sizeof col);
+        it.kind = ENT_ITEM; it.id = 11; it.posX = 2.25; it.posY = 64.0; it.posZ = 1.5;
+        it.item.id = 264; it.item.count = 5;
+        col.kind = ENT_PLAYER; col.id = 12; col.posX = 0.5; col.posY = 64.0; col.posZ = 0.5;
+        g_ents[0] = &it; g_ents[1] = &col; g_ent_count = 2;
+        g_options.particles = 2;
+        particles_clear();
+        particles_spawn(w, PT_ITEM_TAKE, 2.25, 64.0, 1.5, 12.0, 0, 0, 5);
+        CHECK(particles_count() == 1);
+        particles_spawn(w, PT_ITEM_TAKE, 9.0, 64.0, 9.0, 12.0, 0, 0, 1);   /* nothing stands there */
+        CHECK(particles_count() == 1);
+        g_options.particles = 0;
+        particles_tick(w);                               /* joins */
+        particles_tick(w); particles_tick(w);
+        CHECK(particles_count() == 1);
+        particles_tick(w);                               /* ++age == maxAge (3) */
+        CHECK(particles_count() == 0);
+        g_ent_count = 0;
+    }
+
+    /* ParticleMobAppearance: 30 ticks (age++ >= 30 expires on the 31st) */
+    particles_clear();
+    particles_spawn(w, PT_MOB_APPEARANCE, 0.5, 70.0, 0.5, 0, 0, 0, 0);
+    for (int i = 0; i < 31; i++) particles_tick(w);
+    CHECK(particles_count() == 1);
+    particles_tick(w);
+    CHECK(particles_count() == 0);
+
+    /* ParticleManager: a list holds at most 16384 particles and drops its oldest for each newcomer */
+    particles_clear();
+    for (int i = 0; i < 16390; i++) particles_spawn(w, PT_SUSPENDED_DEPTH, 0.0 + i * 0.001, 70.0, 0.5, 0, 0, 0, 0);
+    particles_tick(w);
+    CHECK(particles_count() == 16384);
+    get(0, NULL, &x, NULL, NULL, NULL, NULL, NULL, NULL);
+    CHECK(NEAR(x, 6 * 0.001, 1e-6));
 
     printf("test_particles: %d/%d checks passed\n", checks - fails, checks);
     return fails ? 1 : 0;

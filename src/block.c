@@ -359,6 +359,13 @@ static int d_pick_item(const Block *b, World *w, int x, int y, int z, BState s, 
     *damage = b->cls->damage_dropped(b, s);
     return b->item_id;
 }
+static AABB d_selected_box(const Block *b, BState s, World *w, int x, int y, int z) {
+    return b->cls->bounding_box(b, s, w, x, y, z);
+}
+static Nbt *d_pick_tag(const Block *b, World *w, int x, int y, int z, BState s) {
+    (void)b; (void)w; (void)x; (void)y; (void)z; (void)s;
+    return NULL;
+}
 static int d_event_received(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
     (void)b; (void)s; (void)w; (void)x; (void)y; (void)z; (void)id; (void)param;
     return 0;
@@ -420,6 +427,8 @@ const BlockClass BLOCK_BASE = {
     .event_received = d_event_received,
     .has_comparator_output = d_false,
     .comparator_output = d_comparator_output,
+    .pick_tag = d_pick_tag,
+    .selected_box = d_selected_box,
 };
 
 int blk_is_normal_cube(BState s) { const Block *b = bs_block(s); return b->cls->is_normal_cube(b, s); }

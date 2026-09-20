@@ -220,10 +220,19 @@ static Nbt *level_dragon_fight(World *w, int create) {
     return df;
 }
 
+/* DragonFightManager.scanForLegacyFight is a manager field, and the integrated server keeps one WorldServer (so one
+ * manager) for the End from the moment the world is loaded until it is closed. Here the End World is opened and
+ * closed on every visit, so the flag has to be remembered for the save instead: otherwise the scan re-runs each time
+ * the player re-enters, and its legacy branch ("a dragon is alive but there is no exit portal yet") sets that live
+ * dragon dead and creates a fresh full-health one on every trip. Cleared by dragon_fight_free(NULL), which
+ * game_leave_world calls - a reload really is a new server and does re-scan, as in vanilla. */
+static char g_legacy_scanned[1024];
+static int g_legacy_scanned_set;
+
 static void fight_read(DFight *f) {
     const Nbt *t = level_dragon_fight(f->w, 0);
     f->respawn_state = RS_NONE;
-    f->scan_for_legacy = 1;
+    f->scan_for_legacy = !(g_legacy_scanned_set && !strcmp(f->w->dir, g_legacy_scanned));
     if (t && nbt_has(t, "DragonKilled")) {
         if (nbt_has(t, "DragonUUIDMost") && nbt_has(t, "DragonUUIDLeast")) {
             f->dragon_most = nbt_int(t, "DragonUUIDMost", 0);
@@ -298,6 +307,7 @@ static DFight *fight_get(World *w) {
 
 void dragon_fight_free(World *w) {
     if (g_fight && (!w || g_fight->w == w)) { free(g_fight); g_fight = NULL; }
+    if (!w) { g_legacy_scanned[0] = 0; g_legacy_scanned_set = 0; }   /* the whole session is ending */
 }
 
 void dragon_fight_save(World *w) {
@@ -660,6 +670,8 @@ void dragon_fight_tick(World *w) {
         fight_load_chunks(f);
         end_spike_crystals_ensure(w);
         f->scan_for_legacy = 0;
+        snprintf(g_legacy_scanned, sizeof g_legacy_scanned, "%s", f->w->dir);
+        g_legacy_scanned_set = 1;
         int killed = has_dragon_been_killed(f);
         if (killed) {
             f->previously_killed = 1;
@@ -1481,7 +1493,7 @@ void dragon_fight_death_update(Entity *e) {
 /* EntityDragon.attackEntityFromPart */
 int dragon_fight_attack_from(Entity *e, const DamageSource *s, float amount, int is_head) {
     DragonData *d = DRD(e);
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     /* PhaseSittingBase.getAdjustedDamage: arrows are set on fire and do nothing */
     if (dragon_fight_phase_is_stationary(d->phase) && d->phase != DP_HOVER && s->immediate && s->immediate->kind == ENT_ARROW) {
         entity_set_fire(s->immediate, 1);

@@ -26,6 +26,7 @@
 #include "net.h"
 #include "events.h"
 #include "particles.h"
+#include "scoreboard.h"
 #include <setjmp.h>
 #include <math.h>
 #include <ctype.h>
@@ -36,6 +37,8 @@
 #include <float.h>
 #include <limits.h>
 #include <time.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 /* entry points of other modules that are not in their public headers (the project convention is a local
  * prototype, see crafting.c / dispense.c) */
@@ -47,6 +50,7 @@ int  potion_is_instant(int p);                            /* potion.c */
 int  potion_id_by_name(const char *n);                    /* potion.c */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out); /* gui.c */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);                          /* gui.c */
+void loot_set_world_dir(const char *save_dir);                                                     /* loot.c */
 
 #define SECT "\xC2\xA7"
 #define MAX_ARGS 256
@@ -226,11 +230,12 @@ static int str_ieq(const char *a, const char *b) {
     return !*a && !*b;
 }
 
-/* new ResourceLocation(s).toString(): lowercased, "minecraft:" namespace when none is given */
+/* new ResourceLocation(s).toString(): lowercased; ResourceLocation.splitObjectName keeps the text before the first ':'
+ * as the namespace only when it is at least two characters long ("a:b" and ":b" are minecraft:b) */
 static void resloc(const char *s, char *out, size_t n) {
     const char *colon = strchr(s, ':');
-    if (colon) snprintf(out, n, "%s", s);
-    else snprintf(out, n, "minecraft:%s", s);
+    if (colon && colon - s > 1) snprintf(out, n, "%s", s);
+    else snprintf(out, n, "minecraft:%s", colon ? colon + 1 : s);
     for (char *p = out; *p; p++) *p = (char)tolower((unsigned char)*p);
 }
 
@@ -494,6 +499,18 @@ static void sb_quote(SB *s, const char *t) {
     }
     sb_put(s, "\"");
 }
+static void sb_quote_json(SB *s, const char *t) {
+    sb_put(s, "\"");
+    char ch[8];
+    for (; *t; t++) {
+        unsigned char c = (unsigned char)*t;
+        if (c == '"' || c == '\\') { ch[0] = '\\'; ch[1] = (char)c; ch[2] = 0; }
+        else if (c < 0x20) snprintf(ch, sizeof ch, "\\u%04x", c);
+        else { ch[0] = (char)c; ch[1] = 0; }
+        sb_put(s, ch);
+    }
+    sb_put(s, "\"");
+}
 static void nbt_str(SB *s, const Nbt *t) {
     char num[64];
     switch (t->type) {
@@ -524,11 +541,17 @@ static void nbt_str(SB *s, const Nbt *t) {
         for (int i = 0; i < t->count; i++) { if (i) sb_put(s, ","); nbt_str(s, t->children[i]); }
         sb_put(s, "]");
         break;
-    case TAG_COMPOUND:
+    case TAG_COMPOUND: {
+        /* NBTTagCompound.tagMap is a HashMap: its key set comes in bucket order (the keys as put, in child order) */
+        int *ord = xmalloc(sizeof(int) * (size_t)(t->count ? t->count : 1));
+        int32_t *h = xmalloc(sizeof(int32_t) * (size_t)(t->count ? t->count : 1));
+        for (int i = 0; i < t->count; i++) h[i] = sb_java_hash(t->children[i]->name ? t->children[i]->name : "");
+        sb_java_order_hashes(h, t->count, ord);
         sb_put(s, "{");
-        for (int i = 0; i < t->count; i++) {
+        for (int j = 0; j < t->count; j++) {
+            int i = ord[j];
             const char *k = t->children[i]->name ? t->children[i]->name : "";
-            if (i) sb_put(s, ",");
+            if (j) sb_put(s, ",");
             int simple = k[0] != 0;
             for (const char *q = k; *q; q++) if (!sp_allowed(*q)) simple = 0;
             if (simple) sb_put(s, k); else sb_quote(s, k);
@@ -536,7 +559,10 @@ static void nbt_str(SB *s, const Nbt *t) {
             nbt_str(s, t->children[i]);
         }
         sb_put(s, "}");
+        free(ord);
+        free(h);
         break;
+    }
     default: sb_put(s, "END"); break;
     }
 }
@@ -633,8 +659,12 @@ typedef struct Sender {
     int depth;
     char *capture;         /* CommandBlockBaseLogic.sendMessage: the last message becomes LastOutput (NULL: chat) */
     int capture_len;
-    const char *admin_name; /* non-NULL: notifications are echoed to the player as chat.type.admin "[name: msg]" */
-    const char *name;      /* ICommandSender.getName override (a command block logic is "@") */
+    const char *name;      /* ICommandSender.getName override (a command block logic's CustomName, "@" by default) */
+    int broadcast;         /* sendCommandFeedback(): notifications also reach the other operators (the local player) */
+    int is_logic;          /* a CommandBlockBaseLogic: notifications reach it only while track_output is set */
+    int track_output;
+    Nbt *stats_holder;     /* CommandResultStats owner when it is not the sender entity (command block, sign) */
+    int no_stats;          /* setCommandStat does nothing (FunctionManager's game loop sender) */
 } Sender;
 
 typedef struct Cmd Cmd;
@@ -653,6 +683,8 @@ typedef struct X {
 
 static int g_last_success;
 static int g_last_stats[ST_COUNT];
+/* stands in for the fresh java.util.Random instances of CommandWeather, CommandSpreadPlayers and CommandHelp */
+static JRandom g_cmd_rand;
 
 /* rotating buffers for formatted arguments (Object... error / message arguments are strings here) */
 static char g_ring[96][128];
@@ -697,6 +729,24 @@ static void xusage(X *x, const char *key) {
     longjmp(x->jb, 1);
 }
 static void xinternal(X *x) { x->internal = 1; xfail(x, "commands.generic.exception", 0); }
+/* throw new WrongUsageException(key, args...) */
+static NORETURN void xusage_n(X *x, const char *key, int n, ...);
+static void xusage_n(X *x, const char *key, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    xthrowv(x, 1, key, n, ap);
+    va_end(ap);
+}
+/* rethrows the exception a nested invocation (a try block) caught */
+static NORETURN void xrethrow(X *x, const X *y);
+static void xrethrow(X *x, const X *y) {
+    memcpy(x->key, y->key, sizeof x->key);
+    memcpy(x->args, y->args, sizeof x->args);
+    x->nargs = y->nargs;
+    x->usage = y->usage;
+    x->internal = y->internal;
+    longjmp(x->jb, 1);
+}
 
 static const char *tr_args(const char *key, int n, const char *const *a) {
     const char *v[8] = {0};
@@ -709,15 +759,11 @@ static const char *tr_va(const char *key, int n, va_list ap) {
     return tr_args(key, n, v);
 }
 
-/* ICommandSender.sendMessage. A command block captures the text as its LastOutput instead of printing it, and
- * (ServerCommandManager.notifyListener with commandBlockOutput on) echoes non-error messages to the player as
- * chat.type.admin: gray italic "[@: message]". */
+/* ICommandSender.sendMessage. A command block captures the text as its LastOutput instead of printing it. */
 static void sender_message(Sender *s, const char *style, const char *text) {
     if (!s->feedback) return;
     if (!s->capture) { game_chat(s->g, "%s%s", style, text); return; }
     snprintf(s->capture, (size_t)s->capture_len, "%s%s", style, text);
-    if (s->admin_name && strncmp(style, SECT "c", 3) != 0)
-        game_chat(s->g, SECT "7" SECT "o%s", i18n_fmt("chat.type.admin", s->admin_name, text));
 }
 static void say_raw(Sender *s, const char *text) { sender_message(s, "", text); }
 static void say_tr(Sender *s, const char *style, const char *key, int n, ...) {
@@ -807,30 +853,74 @@ static const char *ent_name(const Entity *e) {
 /* Entity.getCachedUniqueIdString */
 static const char *ent_uuid(const Entity *e) { char *b = ring(); uuid_string(e->uuid_most, e->uuid_least, b, 128); return b; }
 
-/* ItemStack.getTextComponent: "[name]" (enchanted items in aqua like EnumRarity.RARE) */
+/* ItemStack.getTextComponent: "[" + getDisplayName() + "]" in the rarity colour (EnumRarity: white, yellow, aqua,
+ * light purple), the name italic when the stack has a display name. A white, unnamed stack is written without codes
+ * (white is the chat's default colour, so it looks the same). */
 static const char *stack_text(const ItemStack *st) {
     char name[200];
     if (stack_empty(st)) snprintf(name, sizeof name, "%s", i18n("tile.air.name")[0] && strcmp(i18n("tile.air.name"), "tile.air.name") ? i18n("tile.air.name") : "Air");
     else gui_item_display_name(st, name, sizeof name);
-    int ench = st->tag && nbt_get(st->tag, "ench");
+    const Nbt *disp = st->tag ? nbt_get(st->tag, "display") : NULL;
+    const Nbt *dn = disp && disp->type == TAG_COMPOUND ? nbt_get(disp, "Name") : NULL;
+    int renamed = dn && dn->type == TAG_STRING;                        /* hasDisplayName */
+    int code = stack_empty(st) ? 'f' : item_rarity_code(st);
     char *b = ring();
-    if (ench) snprintf(b, 128, SECT "b[%s]" SECT "r", name);
-    else snprintf(b, 128, "[%s]", name);
+    if (code == 'f' && !renamed) snprintf(b, 128, "[%s]", name);
+    else snprintf(b, 128, SECT "%c[" SECT "%c%s%s" SECT "r" SECT "%c]" SECT "r", code, code, renamed ? SECT "o" : "", name, code);
     return b;
 }
 
-/* notifyCommandListener (ServerCommandManager.notifyListener in single player) */
+/* ICommandSender.getName */
+static const char *sender_name(const Sender *s) { return s->name ? s->name : s->entity ? ent_name(s->entity) : "@"; }
+
+/* notifyCommandListener (ServerCommandManager.notifyListener in single player): when the sender's
+ * sendCommandFeedback() is on, every operator other than the sender - here the local player, an operator while cheats
+ * are on - gets the gray italic chat.type.admin "[name: message]"; then the sender itself gets the message unless flag
+ * 1 is set, gated by the sendCommandFeedback rule (a command block: its TrackOutput). */
 static void notify(X *x, int flags, const char *key, int n, ...) {
     va_list ap;
     va_start(ap, n);
-    const char *msg = tr_va(key, n, ap);
+    char msg[1024];
+    snprintf(msg, sizeof msg, "%s", tr_va(key, n, ap));
     va_end(ap);
     Sender *s = x->s;
-    if (rule_bool(s->w, "logAdminCommands")) log_info("[%s: %s]", s->entity ? ent_name(s->entity) : "@", msg);
-    if (!(flags & 1) && rule_bool(s->w, "sendCommandFeedback")) say_raw(s, msg);
+    if (s->broadcast && !s->is_player && s->g->player && s->w->info.allow_commands)
+        game_chat(s->g, SECT "7" SECT "o%s", i18n_fmt("chat.type.admin", sender_name(s), msg));
+    if (rule_bool(s->w, "logAdminCommands")) log_info("[%s: %s]", sender_name(s), msg);
+    int feedback = s->is_logic ? s->track_output : rule_bool(s->w, "sendCommandFeedback");
+    if (!(flags & 1) && feedback) say_raw(s, msg);
 }
 
-static void set_stat(Sender *s, int type, int v) { s->stats[type] = v; }
+static const char *get_entity_name(X *x, const char *s);
+static int is_selector(const char *s);
+/* ICommandSender.setCommandStat -> CommandResultStats.setCommandStatForSender: the "<Type>Name" holder of the sender's
+ * CommandStats, resolved like getEntityName by the sender with every permission, gets the value in the
+ * "<Type>Objective" objective - only when it already has a score there. Any CommandException ends it silently. */
+static void set_stat(Sender *s, int type, int v) {
+    s->stats[type] = v;
+    if (s->no_stats) return;
+    Nbt *holder = s->stats_holder ? s->stats_holder : s->entity ? s->entity->raw_nbt : NULL;
+    const Nbt *cs = holder ? nbt_get(holder, "CommandStats") : NULL;
+    if (!cs || cs->type != TAG_COMPOUND) return;
+    char kn[64], ko[64];
+    snprintf(kn, sizeof kn, "%sName", STAT_NAMES[type]);
+    snprintf(ko, sizeof ko, "%sObjective", STAT_NAMES[type]);
+    const Nbt *nm = nbt_get(cs, kn), *ob = nbt_get(cs, ko);
+    if (!nm || !ob || nm->type != TAG_STRING || ob->type != TAG_STRING || !nm->str || !ob->str || !nm->str[0] || !ob->str[0]) return;
+    char target[256], obj[128];
+    snprintf(target, sizeof target, "%s", nm->str);
+    snprintf(obj, sizeof obj, "%s", ob->str);
+    Sender s2 = *s;
+    s2.perm = 4;                                  /* canUseCommand is always true */
+    X y;
+    y.s = &s2; y.cmd = NULL; y.internal = 0; y.usage = 0;
+    if (setjmp(y.jb)) return;
+    char who[256];
+    snprintf(who, sizeof who, "%s", get_entity_name(&y, target));
+    SbObjective *o = sb_objective(obj);
+    if (!o || !sb_has_score(who, o)) return;
+    sb_score_set(sb_score(who, o), v);
+}
 
 /* ================================================================== 4. CommandBase helpers */
 
@@ -1211,10 +1301,10 @@ static int sel_pred(const SelPred *p, Entity *e) {
         int gt = e->player->game_type;
         if (p->mode_neg ? gt == p->mode_type : gt != p->mode_type) return 0;
     }
-    /* getTeamPredicates */
+    /* getTeamPredicates: EntityLivingBase.getTeam (players by name, others by UUID, tamed animals their owner's) */
     if (p->team) {
         if (!entity_is_living(e)) return 0;
-        const NetTeam *t = net_team_of(score_entry(e));
+        const SbTeam *t = sb_entity_team(e);
         const char *tn = t ? t->name : "";
         if ((strcmp(tn, p->team) == 0) == p->team_neg) return 0;
     }
@@ -1227,9 +1317,11 @@ static int sel_pred(const SelPred *p, Entity *e) {
         int want = mh_get_int(p->m->val[i], 1), is_min = 0;
         size_t ol = strlen(obj);
         if (ol > 4 && !strcmp(obj + ol - 4, "_min")) { is_min = 1; obj[ol - 4] = 0; }
-        if (!net_objective(obj)) return 0;
-        int v;
-        if (!net_score_value(score_entry(e), obj, &v)) return 0;
+        SbObjective *o = sb_objective(obj);
+        if (!o) return 0;
+        const char *entry = score_entry(e);
+        if (!sb_has_score(entry, o)) return 0;
+        int v = sb_score(entry, o)->value;
         if (v < want && is_min) return 0;
         if (v > want && !is_min) return 0;
     }
@@ -1503,7 +1595,9 @@ static char *chat_from_args(X *x, int argc, char **argv, int i, int expand) {
             if (n <= 0) { free(l); free(sb.b); xfail(x, "commands.generic.selector.notFound", 1, argv[k]); }
             for (int j = 0; j < n; j++) {
                 if (j > 0) sb_put(&sb, j == n - 1 ? " and " : ", ");
-                sb_put(&sb, ent_name(l[j]));
+                char dn[256];
+                entity_display_name(l[j], dn, sizeof dn);   /* EntitySelector.matchEntitiesToTextComponent: getDisplayName */
+                sb_put(&sb, dn);
             }
             free(l);
         } else sb_put(&sb, argv[k]);
@@ -1931,12 +2025,19 @@ static void c_debug(X *x, int argc, char **argv) {
         time_t t = time(NULL);
         strftime(stamp, sizeof stamp, "%Y-%m-%d_%H.%M.%S", localtime(&t));
         snprintf(path, sizeof path, "%s/profile-results-%s.txt", dir, stamp);
+        /* getWittyComment: System.nanoTime() % 14 */
+        static const char *const WITTY[14] = {"Shiny numbers!", "Am I not running fast enough? :(", "I'm working as hard as I can!",
+            "Will I ever be good enough for you? :(", "Speedy. Zoooooom!", "Hello world", "40% better than a crash report.",
+            "Now with extra numbers", "Now with less numbers", "Now with the same numbers",
+            "You should add flames to things, it makes them go faster!", "Do you feel the need for... optimization?",
+            "*cracks redstone whip*", "Maybe if you treated it better then it'll have more motivation to work faster! Poor server."};
+        long long nano = (long long)(plat_time() * 1.0e9);
         char text[1024];
         int len = snprintf(text, sizeof text,
-                           "---- Minecraft Profiler Results ----\n// Shiny numbers!\n\nTime span: %lld ms\nTick span: %d ticks\n"
+                           "---- Minecraft Profiler Results ----\n// %s\n\nTime span: %lld ms\nTick span: %d ticks\n"
                            "// This is approximately %.2f ticks per second. It should be 20 ticks per second\n\n"
                            "--- BEGIN PROFILE DUMP ---\n\n--- END PROFILE DUMP ---\n\n",
-                           ms, ticks, ms > 0 ? (float)ticks / ((float)ms / 1000.0f) : 0.0f);
+                           WITTY[(int)(nano % 14 < 0 ? -(nano % 14) : nano % 14)], ms, ticks, ms > 0 ? (float)ticks / ((float)ms / 1000.0f) : 0.0f);
         file_write(path, (const uint8_t *)text, (size_t)len);
         g_debug_on = 0;
         notify(x, 0, "commands.debug.stop", 2, S_fmt("%.2f", (float)ms / 1000.0f), S_int(ticks));
@@ -2158,6 +2259,10 @@ static void c_execute(X *x, int argc, char **argv) {
     sub.pos.x = d; sub.pos.y = d2; sub.pos.z = d3;
     sub.bx = floor_i(d); sub.by = floor_i(d2); sub.bz = floor_i(d3);
     sub.feedback = x->s->feedback && rule_bool(x->s->w, "commandBlockOutput");
+    sub.broadcast = sub.feedback;                  /* CommandSenderWrapper.withSendCommandFeedback */
+    sub.is_logic = 0;                              /* the wrapper is not the logic: the sendCommandFeedback rule applies */
+    sub.stats_holder = NULL;                       /* setCommandStat goes to the wrapper's entity */
+    sub.name = NULL;                               /* getName: the entity's */
     sub.depth = x->s->depth + 1;
     int ok = sub.depth < 64 ? run_line(&sub, cmd) : 0;
     char msg[320];
@@ -2242,8 +2347,9 @@ static void c_fill(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandFunction / FunctionManager / FunctionObject ---- */
-typedef struct Func { char id[160]; char **lines; int count; int valid; struct Func *next; } Func;
-static Func *g_funcs;
+typedef struct Func { char id[160]; char **lines; int count; struct Func *next; } Func;
+static Func *g_funcs;                  /* FunctionManager.functions, in load order */
+static int g_funcs_count, g_funcs_loaded;
 static char g_funcs_dir[1100];
 static int g_func_executing, g_funcs_stale;
 
@@ -2255,43 +2361,107 @@ static void funcs_free(void) {
         free(f->lines);
         free(f);
     }
+    g_funcs_count = 0;
+    g_funcs_loaded = 0;
 }
-/* FunctionManager.getFunction: <world>/data/functions/<namespace>/<path>.mcfunction, loaded on first use */
-static Func *func_get(World *w, const char *rl) {
-    if (strcmp(g_funcs_dir, w->dir)) { if (!g_func_executing) funcs_free(); snprintf(g_funcs_dir, sizeof g_funcs_dir, "%s", w->dir); }
-    for (Func *f = g_funcs; f; f = f->next) if (!strcmp(f->id, rl)) return f->valid ? f : NULL;
+/* FunctionObject.create over Files.readLines: trimmed lines, '#' comments and blank lines skipped, the first word of
+ * every other line must name a command (NULL, logged like loadFunctions' error, when one does not) */
+static Func *func_parse(const char *rl, char *text) {
     Func *f = xcalloc(1, sizeof *f);
     snprintf(f->id, sizeof f->id, "%s", rl);
-    f->next = g_funcs;
-    g_funcs = f;
-    const char *colon = strchr(rl, ':');
-    if (!w->dir[0] || !colon || strstr(rl, "..")) return NULL;
-    char path[1500];
-    snprintf(path, sizeof path, "%s/data/functions/%.*s/%s.mcfunction", w->dir, (int)(colon - rl), rl, colon + 1);
-    size_t len;
-    char *text = (char *)file_read(path, &len);
-    if (!text) return NULL;
-    f->valid = 1;
     for (char *line = text; line && *line; ) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        char *s = line;
-        while (*s && (unsigned char)*s <= ' ') s++;
-        size_t l = strlen(s);
-        while (l && (unsigned char)s[l - 1] <= ' ') s[--l] = 0;
-        if (l && s[0] != '#') {
+        char *nl = line + strcspn(line, "\r\n");
+        char *next = NULL;
+        if (*nl) { next = nl + 1 + (nl[0] == '\r' && nl[1] == '\n'); *nl = 0; }
+        char *t = line;
+        while (*t && (unsigned char)*t <= ' ') t++;
+        size_t l = strlen(t);
+        while (l && (unsigned char)t[l - 1] <= ' ') t[--l] = 0;
+        if (l && t[0] != '#') {
             char first[64];
             size_t k = 0;
-            while (s[k] && s[k] != ' ' && k + 1 < sizeof first) { first[k] = s[k]; k++; }
+            while (t[k] && t[k] != ' ' && k + 1 < sizeof first) { first[k] = t[k]; k++; }
             first[k] = 0;
-            if (!cmd_find(first)) { log_warn("Couldn't read custom function %s: Unknown or invalid command '%s'", rl, first); f->valid = 0; break; }
+            if (!cmd_find(first)) {
+                if (!strncmp(first, "//", 2))
+                    log_warn("Couldn't read custom function %s: Unknown or invalid command '%s' (if you intended to make a comment, use '#' not '//')", rl, first);
+                else if (first[0] == '/' && first[1])
+                    log_warn("Couldn't read custom function %s: Unknown or invalid command '%s' (did you mean '%s'? Do not use a preceding forwards slash.)", rl, first, first + 1);
+                else log_warn("Couldn't read custom function %s: Unknown or invalid command '%s'", rl, first);
+                for (int i = 0; i < f->count; i++) free(f->lines[i]);
+                free(f->lines);
+                free(f);
+                return NULL;
+            }
             f->lines = xrealloc(f->lines, sizeof(char *) * (size_t)(f->count + 1));
-            f->lines[f->count++] = xstrdup(s);
+            f->lines[f->count++] = xstrdup(t);
         }
-        line = nl ? nl + 1 : NULL;
+        line = next;
     }
-    free(text);
-    return f->valid ? f : NULL;
+    return f;
+}
+/* FileUtils.listFiles(functionDir, {"mcfunction"}, true): "<namespace>/<path>.mcfunction" becomes namespace:path
+ * (lower case, like new ResourceLocation(namespace, path)); files directly in functions/ are skipped */
+static void funcs_walk(const char *root, const char *rel) {
+    char dir[1600];
+    snprintf(dir, sizeof dir, "%s%s%s", root, rel[0] ? "/" : "", rel);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char sub[1600], full[1700];
+        snprintf(sub, sizeof sub, "%s%s%s", rel, rel[0] ? "/" : "", de->d_name);
+        snprintf(full, sizeof full, "%s/%s", root, sub);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { funcs_walk(root, sub); continue; }
+        size_t n = strlen(sub);
+        if (n < 11 || strcmp(sub + n - 11, ".mcfunction")) continue;
+        sub[n - 11] = 0;
+        char *slash = strchr(sub, '/');
+        if (!slash) continue;
+        char rl[160];
+        snprintf(rl, sizeof rl, "%.*s:%s", (int)(slash - sub), sub, slash + 1);
+        for (char *q = rl; *q; q++) *q = (char)tolower((unsigned char)*q);
+        size_t len;
+        char *text = (char *)file_read(full, &len);
+        if (!text) continue;
+        Func *f = func_parse(rl, text);
+        free(text);
+        if (!f) continue;
+        Func **pp = &g_funcs;                      /* functions.put: a later file with the same id replaces it */
+        while (*pp && strcmp((*pp)->id, rl)) pp = &(*pp)->next;
+        if (*pp) {
+            Func *old = *pp;
+            f->next = old->next;
+            *pp = f;
+            for (int i = 0; i < old->count; i++) free(old->lines[i]);
+            free(old->lines);
+            free(old);
+        } else { *pp = f; g_funcs_count++; }
+    }
+    closedir(d);
+}
+/* FunctionManager.reload / loadFunctions (WorldServer.init makes the manager of <world>/data/functions) */
+static void funcs_load(World *w) {
+    if (g_funcs_loaded && !strcmp(g_funcs_dir, w->dir)) return;
+    if (g_func_executing) return;
+    funcs_free();
+    g_funcs_loaded = 1;
+    snprintf(g_funcs_dir, sizeof g_funcs_dir, "%s", w->dir);
+    if (!w->dir[0]) return;
+    char root[1200];
+    snprintf(root, sizeof root, "%s/data/functions", w->dir);
+    if (!w->read_only) { char data[1200]; snprintf(data, sizeof data, "%s/data", w->dir); dir_create(data); dir_create(root); }
+    funcs_walk(root, "");
+    if (g_funcs_count) log_info("Loaded %d custom command functions", g_funcs_count);
+}
+/* FunctionManager.getFunction */
+static Func *func_get(World *w, const char *rl) {
+    funcs_load(w);
+    for (Func *f = g_funcs; f; f = f->next) if (!strcmp(f->id, rl)) return f;
+    return NULL;
 }
 
 typedef struct { Sender s; Func *f; const char *cmd; } QEntry;   /* f: FunctionEntry, else CommandEntry */
@@ -2324,7 +2494,7 @@ static int func_execute(Sender *s, Func *f) {
     }
     g_qn = 0;
     g_func_executing = 0;
-    if (g_funcs_stale) { funcs_free(); g_funcs_stale = 0; }
+    if (g_funcs_stale) { funcs_free(); g_funcs_stale = 0; funcs_load(s->w); }
     return n3;
 }
 /* CommandSenderWrapper.create(sender).computePositionVector().withPermissionLevel(2).withSendCommandFeedback(false) */
@@ -2333,6 +2503,8 @@ static Sender func_sender(const Sender *s) {
     f.is_player = 0;
     if (f.perm > 2) f.perm = 2;
     f.feedback = 0;
+    f.broadcast = 0;
+    f.is_logic = 0;
     f.depth = s->depth + 1;
     return f;
 }
@@ -2408,11 +2580,13 @@ static void c_gamerule(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandGive ---- */
-static void drop_from_player(Player *p, ItemStack st, int no_delay) {   /* EntityPlayer.dropItem(stack, false) */
+/* EntityPlayer.dropItem(stack, false, false): the player's own Random; 0 no delay, 1 the default 40, 2 a fake item
+ * (makeFakeItem: infinite pickup delay, age 5999 - it disappears on its next update) */
+static Entity *drop_from_player(Player *p, ItemStack st, int no_delay) {
     Entity *e = &p->e;
-    JRandom *r = &e->world->rand;
+    JRandom *r = &e->rand;
     Entity *it = entity_spawn_item(e->world, e->posX, e->posY - 0.3 + (double)entity_get_eye_height(e), e->posZ, st);
-    if (!it) return;
+    if (!it) return NULL;
     float f = 0.3f;
     float ys = sinf(e->rotationYaw * 0.017453292f), yc = cosf(e->rotationYaw * 0.017453292f);
     float ps = sinf(e->rotationPitch * 0.017453292f), pc = cosf(e->rotationPitch * 0.017453292f);
@@ -2423,7 +2597,9 @@ static void drop_from_player(Player *p, ItemStack st, int no_delay) {   /* Entit
     it->motionX += cos(f2) * f3;
     it->motionY += (jr_next_float(r) - jr_next_float(r)) * 0.1f;
     it->motionZ += sin(f2) * f3;
-    it->pickupDelay = no_delay ? 0 : 40;
+    it->pickupDelay = no_delay == 1 ? 0 : no_delay == 2 ? 32767 : 40;
+    if (no_delay == 2) it->age = 5999;
+    return it;
 }
 static void c_give(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.give.usage");
@@ -2441,20 +2617,23 @@ static void c_give(X *x, int argc, char **argv) {
         st.tag = tag;
     }
     ItemStack shown = stack_copy(&st);
-    shown.count = n;
     int added = !stack_empty(&st) && player_add_item(p, &st);
     if (added) {
-        JRandom *r = &p->e.world->rand;
+        JRandom *r = &p->e.rand;                      /* entityPlayerMP.getRNG() */
         float pitch = ((jr_next_float(r) - jr_next_float(r)) * 0.7f + 1.0f) * 2.0f;
         world_play_sound(p->e.world, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.pickup", SC_PLAYERS, 0.2f, pitch);
     }
     if (!added || !stack_empty(&st)) {
         set_stat(x->s, ST_ITEMS, n - (stack_empty(&st) ? 0 : st.count));
-        if (!stack_empty(&st)) drop_from_player(p, st, 1);
+        shown.count = st.count;                       /* the message shows what is left over */
+        if (!stack_empty(&st)) drop_from_player(p, st, 1);   /* setNoPickupDelay (the owner is the player) */
         else stack_free(&st);
     } else {
-        set_stat(x->s, ST_ITEMS, n);                  /* the 1-tick "fake item" of vanilla only animates; not spawned */
+        /* itemStack.setCount(1) and a fake item: the pickup animation's one-tick EntityItem */
+        set_stat(x->s, ST_ITEMS, n);
         stack_free(&st);
+        shown.count = 1;
+        if (!stack_empty(&shown)) drop_from_player(p, stack_copy(&shown), 2);
     }
     notify(x, 0, "commands.give.success", 3, stack_text(&shown), S_int(n), player_name());
     stack_free(&shown);
@@ -2466,6 +2645,15 @@ static int cmd_allowed(const Sender *s, const Cmd *c);
 static const char *cmd_usage(const Cmd *c);
 static const char *cmd_name(const Cmd *c);
 static void c_help(X *x, int argc, char **argv) {
+    if (x->s->is_logic) {                                    /* a CommandBlockBaseLogic sender */
+        static const char *const SEARGE[11] = {"Yolo", "Ask for help on twitter", "/deop @p", "Scoreboard deleted, commands blocked",
+            "Contact helpdesk for help", "/testfornoob @p", "/trigger warning", "Oh my god, it's full of stats",
+            "/kill @p[name=!Searge]", "Have you tried turning it off and on again?", "Sorry, no help today"};
+        char msg[128];
+        snprintf(msg, sizeof msg, "Searge says: %s", SEARGE[jr_next_int_n(&g_cmd_rand, 11) % 11]);
+        say_raw(x->s, msg);
+        return;
+    }
     const Cmd *list[96];
     int n = cmd_sorted(x->s, list);
     int pages = (n - 1) / 7;
@@ -2485,7 +2673,19 @@ static void c_help(X *x, int argc, char **argv) {
     }
     int end = (page + 1) * 7 < n ? (page + 1) * 7 : n;
     say_tr(x->s, SECT "2", "commands.help.header", 2, S_int(page + 1), S_int(pages + 1));
-    for (int i = page * 7; i < end; i++) say_raw(x->s, i18n(cmd_usage(list[i])));
+    for (int i = page * 7; i < end; i++) {
+        /* each usage line suggests "/<name> " when clicked (ClickEvent.Action.SUGGEST_COMMAND) */
+        const char *u = i18n(cmd_usage(list[i]));
+        say_raw(x->s, u);
+        if (x->s->feedback && !x->s->capture && u[0]) {
+            NetTextEvent ev;
+            memset(&ev, 0, sizeof ev);
+            ev.end = (int)strlen(u);
+            ev.click = NET_CLICK_SUGGEST_COMMAND;
+            snprintf(ev.value, sizeof ev.value, "/%s ", cmd_name(list[i]));
+            chat_add_events(u, &ev, 1);
+        }
+    }
     if (page == 0) say_tr(x->s, SECT "a", "commands.help.footer", 0);
 }
 
@@ -2511,7 +2711,15 @@ static void c_locate(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandEmote (/me), CommandBroadcast (/say), CommandMessage (/tell), CommandMessageRaw (/tellraw) ---- */
-static const char *sender_display(const Sender *s) { return s->name ? s->name : s->entity ? ent_name(s->entity) : "@"; }
+/* ICommandSender.getDisplayName: a named logic / function sender shows its name, an entity (the player, a wrapper's
+ * entity, the sign clicker) its team-formatted display name */
+static const char *sender_display(const Sender *s) {
+    if (s->name) return s->name;
+    if (!s->entity) return "@";
+    char *b = ring();
+    entity_display_name(s->entity, b, 128);
+    return b;
+}
 static void c_me(X *x, int argc, char **argv) {
     if (argc <= 0) xusage(x, "commands.me.usage");
     char *msg = chat_from_args(x, argc, argv, 0, !x->s->is_player);
@@ -2530,7 +2738,9 @@ static void c_tell(X *x, int argc, char **argv) {
     if (x->s->is_player && &p->e == x->s->entity) xfail(x, "commands.message.sameTarget", 0);
     char *msg = chat_from_args(x, argc, argv, 1, !x->s->is_player);
     player_say(x->s, SECT "7" SECT "o", i18n_fmt("commands.message.display.incoming", sender_display(x->s), msg));
-    say_tr(x->s, SECT "7" SECT "o", "commands.message.display.outgoing", 2, player_name(), msg);
+    char target[128];
+    entity_display_name(&p->e, target, sizeof target);
+    say_tr(x->s, SECT "7" SECT "o", "commands.message.display.outgoing", 2, target, msg);
     free(msg);
 }
 
@@ -2609,14 +2819,115 @@ static const char *json_component_error(const char *text) {
     json_free(v);
     return bad;
 }
+/* JSON text writer for the processed component tree */
+static void json_write(SB *b, const JVal *v) {
+    char num[64];
+    switch (v ? v->type : J_NULL) {
+    case J_STR: sb_quote_json(b, v->str ? v->str : ""); break;
+    case J_NUM: snprintf(num, sizeof num, "%.17g", v->num); sb_put(b, num); break;
+    case J_BOOL: sb_put(b, v->boolean ? "true" : "false"); break;
+    case J_ARR:
+        sb_put(b, "[");
+        for (int i = 0; i < v->count; i++) { if (i) sb_put(b, ","); json_write(b, v->items[i]); }
+        sb_put(b, "]");
+        break;
+    case J_OBJ:
+        sb_put(b, "{");
+        for (int i = 0; i < v->count; i++) {
+            if (i) sb_put(b, ",");
+            sb_quote_json(b, v->keys[i]);
+            sb_put(b, ":");
+            json_write(b, v->items[i]);
+        }
+        sb_put(b, "}");
+        break;
+    default: sb_put(b, "null"); break;
+    }
+}
+/* turns component c's "score" / "selector" key into a plain "text" with the given value (styles and siblings kept) */
+static void json_set_text(JVal *c, int key_index, const char *text) {
+    json_free(c->items[key_index]);
+    JVal *t = xcalloc(1, sizeof *t);
+    t->type = J_STR;
+    t->str = xstrdup(text);
+    c->items[key_index] = t;
+    free(c->keys[key_index]);
+    c->keys[key_index] = xstrdup("text");
+}
+/* TextComponentUtils.processComponent(sender, component, target): TextComponentScore names (a selector must match
+ * exactly one entity; "*" is the target) are resolved and, without a "value", read from the scoreboard;
+ * TextComponentSelector becomes the matched entities' display names ("" when none), in translation arguments and
+ * siblings too */
+static void process_component(X *x, JVal *c, Entity *target) {
+    if (!c) return;
+    if (c->type == J_ARR) { for (int i = 0; i < c->count; i++) process_component(x, c->items[i], target); return; }
+    if (c->type != J_OBJ) return;
+    for (int i = 0; i < c->count; i++) {
+        const char *k = c->keys[i];
+        JVal *v = c->items[i];
+        if (!strcmp(k, "score") && v->type == J_OBJ && !json_get(c, "text") && !json_get(c, "translate")) {
+            char name[200];
+            snprintf(name, sizeof name, "%s", json_str(v, "name", ""));
+            if (is_selector(name)) {
+                Entity *l[2];
+                int n = sel_match(x, name, CLS_ENTITY, l, 2);
+                if (n != 1) xfail(x, "commands.generic.selector.notFound", 1, name);
+                snprintf(name, sizeof name, "%s", is_player(l[0]) ? player_name() : ent_uuid(l[0]));
+            }
+            if (target && !strcmp(name, "*")) snprintf(name, sizeof name, "%s", ent_name(target));
+            const JVal *val = json_get(v, "value");
+            char value[32] = "";
+            if (val && val->type == J_STR && val->str && val->str[0]) snprintf(value, sizeof value, "%.31s", val->str);
+            else {                                       /* TextComponentScore.resolve */
+                SbObjective *o = sb_objective(json_str(v, "objective", ""));
+                if (o && sb_has_score(name, o)) snprintf(value, sizeof value, "%d", sb_score(name, o)->value);
+            }
+            json_set_text(c, i, value);
+        } else if (!strcmp(k, "selector") && v->type == J_STR && !json_get(c, "text") && !json_get(c, "translate") && !json_get(c, "score")) {
+            /* EntitySelector.matchEntitiesToTextComponent */
+            SB sb = {0};
+            sb_put(&sb, "");
+            if (is_selector(v->str)) {
+                Entity **l = xmalloc(sizeof(Entity *) * MAX_SEL);
+                int n = sel_match(x, v->str, CLS_ENTITY, l, MAX_SEL);
+                for (int j = 0; j < n; j++) {
+                    if (j > 0) sb_put(&sb, j == n - 1 ? " and " : ", ");
+                    char dn[256];
+                    entity_display_name(l[j], dn, sizeof dn);
+                    sb_put(&sb, dn);
+                }
+                free(l);
+            }
+            json_set_text(c, i, sb.b);
+            free(sb.b);
+        } else if ((!strcmp(k, "with") || !strcmp(k, "extra")) && v->type == J_ARR) {
+            for (int j = 0; j < v->count; j++) process_component(x, v->items[j], target);
+        }
+    }
+}
+/* ITextComponent.Serializer.jsonToComponent + processComponent, formatted; the result is malloc'd */
+static char *component_text(X *x, const char *json, Entity *target) {
+    JVal *v = json_parse(json);
+    if (!v) return net_text_format_json(json);
+    process_component(x, v, target);
+    SB sb = {0};
+    sb_put(&sb, "");
+    json_write(&sb, v);
+    json_free(v);
+    char *text = net_text_format_json(sb.b);
+    free(sb.b);
+    return text;
+}
 static void c_tellraw(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.tellraw.usage");
-    get_player(x, argv[0]);
+    Player *target = get_player(x, argv[0]);
     char *json = build_string(argc, argv, 1);
     const char *err = json_component_error(json);
     if (err) { char e[200]; snprintf(e, sizeof e, "%s", err); free(json); xfail(x, "commands.tellraw.jsonException", 1, e); }
-    char *text = net_text_format_json(json);
+    char buf[4096];
+    snprintf(buf, sizeof buf, "%s", json);
     free(json);
+    char *text = component_text(x, buf, &target->e);
     player_say(x->s, "", text ? text : "");
     free(text);
 }
@@ -2726,6 +3037,18 @@ static void recipe_rl(int i, char *out, size_t n) {
     char *dot = strrchr(out, '.');
     if (dot && !strcmp(dot, ".json")) *dot = 0;
 }
+/* CraftingManager's dynamic (special) recipes: registered, but not in the recipe book */
+static const char *const DYNAMIC_RECIPES[11] = {"armordye", "bookcloning", "mapcloning", "mapextending", "fireworks",
+    "repairitem", "tippedarrow", "bannerduplicate", "banneraddpattern", "shielddecoration", "shulkerboxcoloring"};
+/* EntityPlayerMP.resetRecipes -> RecipeBookServer.remove: lock the recipes (index -1: all of them) */
+static void recipe_lock(int index) {
+    int total = crafting_recipe_count();
+    int *ids = xmalloc(sizeof(int) * (size_t)(total ? total : 1));
+    int n = 0;
+    for (int i = 0; i < total; i++) if (index < 0 || i == index) ids[n++] = 11 + i;   /* CraftingManager.REGISTRY ids */
+    adv_recipe_book_apply(2, adv_recipe_book_gui_open(), adv_recipe_book_filtering(), ids, n, NULL, 0);
+    free(ids);
+}
 static void c_recipe(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.recipe.usage");
     int give = str_ieq(argv[0], "give"), take = str_ieq(argv[0], "take");
@@ -2743,7 +3066,8 @@ static void c_recipe(X *x, int argc, char **argv) {
                 for (int i = 0; i < crafting_recipe_count(); i++) { recipe_rl(i, rl, sizeof rl); if (!adv_recipe_unlocked(rl)) adv_trigger_recipe_unlocked(p, rl); }
                 notify(x, 0, "commands.recipe.give.success.all", 1, player_name());
             } else {
-                xinternal(x);   /* RecipeBook.lock is not reachable: advancements.c has no API to forget a recipe */
+                recipe_lock(-1);
+                notify(x, 0, "commands.recipe.take.success.all", 1, player_name());
             }
             continue;
         }
@@ -2751,7 +3075,14 @@ static void c_recipe(X *x, int argc, char **argv) {
         resloc(argv[2], want, sizeof want);
         int idx = -1;
         for (int i = 0; i < crafting_recipe_count() && idx < 0; i++) { recipe_rl(i, rl, sizeof rl); if (!strcmp(rl, want)) idx = i; }
-        if (idx < 0) xfail(x, "commands.recipe.unknownrecipe", 1, argv[2]);
+        if (idx < 0) {
+            for (int i = 0; i < 11; i++) {
+                char d[64];
+                snprintf(d, sizeof d, "minecraft:%s", DYNAMIC_RECIPES[i]);
+                if (!strcmp(d, want)) xfail(x, "commands.recipe.unsupported", 1, argv[2]);
+            }
+            xfail(x, "commands.recipe.unknownrecipe", 1, argv[2]);
+        }
         ItemStack out;
         crafting_recipe_result(idx, &out);
         char name[128];
@@ -2762,7 +3093,8 @@ static void c_recipe(X *x, int argc, char **argv) {
             adv_trigger_recipe_unlocked(p, want);
             notify(x, 0, "commands.recipe.give.success.one", 2, player_name(), name);
         } else {
-            xinternal(x);   /* see above: taking a single recipe needs a RecipeBook.lock API */
+            recipe_lock(idx);
+            notify(x, 0, "commands.recipe.take.success.one", 2, name, player_name());
         }
     }
 }
@@ -2770,7 +3102,12 @@ static void c_recipe(X *x, int argc, char **argv) {
 /* ---- CommandReload ---- */
 static void c_reload(X *x, int argc, char **argv) {
     if (argc > 0) xusage(x, "commands.reload.usage");
-    if (g_func_executing) g_funcs_stale = 1; else funcs_free();   /* FunctionManager.reload */
+    /* MinecraftServer.reload: LootTableManager.reloadLootTables (the <world>/data/loot_tables cache), then
+     * FunctionManager.reload; the advancement definitions come from the built-in files only here, so reloading them
+     * changes nothing */
+    loot_set_world_dir("");
+    loot_set_world_dir(x->s->w->dir);
+    if (g_func_executing) g_funcs_stale = 1; else { funcs_free(); funcs_load(x->s->w); }
     notify(x, 0, "commands.reload.success", 0);
 }
 
@@ -2817,17 +3154,9 @@ static int replace_item(Entity *e, int slot, ItemStack st) {
         }
         return 0;                                               /* ender chest (200+): no InventoryEnderChest here */
     }
-    if (!e->lv || !e->type || !(e->type->flags & ETF_LIVING)) return 0;
-    int eq;
-    if (slot == 98) eq = EQ_MAINHAND;
-    else if (slot == 99) eq = EQ_OFFHAND;
-    else if (slot >= 100 && slot <= 103) eq = EQ_FEET + (slot - 100);
-    else return 0;
-    int sfs = slot_for_stack(&st);
-    int in_slot = sfs == eq || (sfs == EQ_MAINHAND && eq == EQ_OFFHAND) || (sfs == EQ_OFFHAND && eq == EQ_MAINHAND);
-    if (!stack_empty(&st) && !in_slot && eq != EQ_HEAD) return 0;
-    entity_set_equipment(e, eq, st);
-    return 1;
+    /* [entities] EntityLiving / EntityArmorStand / EntityVillager (300..307) / AbstractHorse (400, 401, 500+) /
+     * AbstractChestHorse (499) overrides, incl. the AbstractSkeleton combat task switch (entity_living.c) */
+    return entity_replace_item_in_inventory(e, slot, st);
 }
 static int container_size(const char *id) {
     static const struct { const char *id; int n; } T[] = {
@@ -2896,6 +3225,551 @@ static void c_replaceitem(X *x, int argc, char **argv) {
     }
     set_stat(x->s, ST_ITEMS, count);
     notify(x, 0, "commands.replaceitem.success", 3, slot_name, S_int(count), shown);
+}
+
+/* ---- CommandScoreboard (the integrated server scoreboard in scoreboard.c) ---- */
+
+/* CommandBase.getPlayerName: the player's name, else the text (a selector error is rethrown) */
+static const char *get_player_name(X *x, const char *s) {
+    X y;
+    y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
+    if (!setjmp(y.jb)) { get_player(&y, s); return player_name(); }
+    if (is_selector(s)) xrethrow(x, &y);
+    return s;
+}
+/* CommandBase.getEntityName: a player's name, else an entity's UUID string, else the text itself; a selector that finds
+ * nothing (EntityNotFoundException) and every other CommandException are rethrown */
+static const char *get_entity_name(X *x, const char *s) {
+    X y;
+    y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
+    if (!setjmp(y.jb)) { get_player(&y, s); return player_name(); }
+    if (strcmp(y.key, "commands.generic.player.notFound")) xrethrow(x, &y);
+    X z;
+    z.s = x->s; z.cmd = x->cmd; z.internal = 0; z.usage = 0;
+    if (!setjmp(z.jb)) { Entity *e = get_entity(&z, s, CLS_ENTITY); return ent_uuid(e); }
+    if (strncmp(z.key, "commands.generic.entity.", 24) || is_selector(s)) xrethrow(x, &z);
+    return s;
+}
+
+/* String.length() in UTF-16 units */
+static int java_len(const char *s) {
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) if ((*p & 0xC0) != 0x80) n += *p >= 0xF0 ? 2 : 1;
+    return n;
+}
+
+/* getChatComponentFromNthArg(sender, args, n).getUnformattedText() (no selector expansion) */
+static char *arg_text(X *x, int argc, char **argv, int i) { return chat_from_args(x, argc, argv, i, 0); }
+
+static SbObjective *sb_obj_arg(X *x, const char *name, int writable) {                 /* convertToObjective */
+    SbObjective *o = sb_objective(name);
+    if (!o) xfail(x, "commands.scoreboard.objectiveNotFound", 1, name);
+    if (writable && sb_criteria_read_only(o->criteria)) xfail(x, "commands.scoreboard.objectiveReadOnly", 1, name);
+    return o;
+}
+static SbTeam *sb_team_arg(X *x, const char *name) {                                    /* convertToTeam */
+    SbTeam *t = sb_team(name);
+    if (!t) xfail(x, "commands.scoreboard.teamNotFound", 1, name);
+    return t;
+}
+
+/* HashSet<String> of names in insertion order, joined in the set's iteration order (joinNiceString(set.toArray())) */
+typedef struct { const char *v[MAX_SEL]; int n; } NameSet;
+static void nameset_add(NameSet *s, const char *name) {
+    for (int i = 0; i < s->n; i++) if (!strcmp(s->v[i], name)) return;
+    if (s->n < MAX_SEL) s->v[s->n++] = name;
+}
+static char *nameset_join(const NameSet *s) {
+    const char **ord = xmalloc(sizeof(char *) * (size_t)(s->n ? s->n : 1));
+    sb_java_order(s->v, s->n, ord);
+    size_t len = 1;
+    for (int i = 0; i < s->n; i++) len += strlen(ord[i]) + 5;
+    char *out = xmalloc(len);
+    join_nice(out, len, ord, s->n);
+    free(ord);
+    return out;
+}
+
+/* Entity.getTags / addTag / removeTag on the "Tags" list the entity keeps in raw_nbt */
+static Nbt *ent_tags(Entity *e, int create) {
+    Nbt *l = e->raw_nbt ? nbt_get(e->raw_nbt, "Tags") : NULL;
+    if ((!l || l->type != TAG_LIST) && create) {
+        if (!e->raw_nbt) e->raw_nbt = nbt_new(TAG_COMPOUND, NULL);
+        if (l) nbt_remove(e->raw_nbt, "Tags");
+        l = nbt_new(TAG_LIST, "Tags");
+        l->list_type = TAG_STRING;
+        nbt_add(e->raw_nbt, l);
+    }
+    return l && l->type == TAG_LIST ? l : NULL;
+}
+static int ent_tag_add(Entity *e, const char *tag) {
+    Nbt *l = ent_tags(e, 1);
+    if (l->count >= 1024) return 0;
+    int any;
+    if (ent_has_tag(e, tag, &any)) return 1;
+    Nbt *s = nbt_new(TAG_STRING, NULL);
+    free(s->str);
+    s->str = xstrdup(tag);
+    nbt_add(l, s);
+    return 1;
+}
+static int ent_tag_remove(Entity *e, const char *tag) {
+    Nbt *l = ent_tags(e, 0);
+    for (int i = 0; l && i < l->count; i++) {
+        if (l->children[i]->type != TAG_STRING || strcmp(l->children[i]->str, tag)) continue;
+        nbt_free(l->children[i]);
+        memmove(l->children + i, l->children + i + 1, sizeof(Nbt *) * (size_t)(l->count - i - 1));
+        l->count--;
+        return 1;
+    }
+    return 0;
+}
+
+static void sb_objectives_cmd(X *x, int argc, char **argv) {
+    Sender *s = x->s;
+    if (argc == 1) xusage(x, "commands.scoreboard.objectives.usage");
+    const char *sub = argv[1];
+    if (str_ieq(sub, "list")) {
+        SbObjective *objs[512];
+        int n = sb_objectives(objs, 512);
+        if (n == 0) xfail(x, "commands.scoreboard.objectives.list.empty", 0);
+        say_tr(s, SECT "2", "commands.scoreboard.objectives.list.count", 1, S_int(n));
+        for (int i = 0; i < n; i++)
+            say_tr(s, "", "commands.scoreboard.objectives.list.entry", 3, objs[i]->name, objs[i]->display, sb_criteria_name(objs[i]->criteria));
+    } else if (str_ieq(sub, "add")) {
+        if (argc < 4) xusage(x, "commands.scoreboard.objectives.add.usage");
+        const char *name = argv[2], *crit = argv[3];
+        int c = sb_criteria_find(crit);
+        if (c < 0) xusage_n(x, "commands.scoreboard.objectives.add.wrongType", 1, crit);
+        if (sb_objective(name)) xfail(x, "commands.scoreboard.objectives.add.alreadyExists", 1, name);
+        if (java_len(name) > 16) xfail(x, "commands.scoreboard.objectives.add.tooLong", 2, name, "16");
+        if (!name[0]) xusage(x, "commands.scoreboard.objectives.add.usage");
+        char *display = argc > 4 ? arg_text(x, argc, argv, 4) : NULL;
+        if (display && java_len(display) > 32) {
+            char d[320];
+            snprintf(d, sizeof d, "%s", display);
+            free(display);
+            xfail(x, "commands.scoreboard.objectives.add.displayTooLong", 2, d, "32");
+        }
+        SbObjective *o = sb_add_objective(name, c);
+        if (o && display && display[0]) sb_objective_set_display(o, display);
+        free(display);
+        notify(x, 0, "commands.scoreboard.objectives.add.success", 1, name);
+    } else if (str_ieq(sub, "remove")) {
+        if (argc != 3) xusage(x, "commands.scoreboard.objectives.remove.usage");
+        SbObjective *o = sb_obj_arg(x, argv[2], 0);
+        sb_remove_objective(o);
+        notify(x, 0, "commands.scoreboard.objectives.remove.success", 1, argv[2]);
+    } else {
+        if (!str_ieq(sub, "setdisplay")) xusage(x, "commands.scoreboard.objectives.usage");
+        if (argc != 3 && argc != 4) xusage(x, "commands.scoreboard.objectives.setdisplay.usage");
+        int slot = sb_slot_number(argv[2]);
+        SbObjective *o = argc == 4 ? sb_obj_arg(x, argv[3], 0) : NULL;
+        if (slot < 0) xfail(x, "commands.scoreboard.objectives.setdisplay.invalidSlot", 1, argv[2]);
+        sb_set_display_slot(slot, o);
+        char slot_name[64];
+        snprintf(slot_name, sizeof slot_name, "%s", sb_slot_name(slot));
+        if (o) notify(x, 0, "commands.scoreboard.objectives.setdisplay.successSet", 2, slot_name, o->name);
+        else notify(x, 0, "commands.scoreboard.objectives.setdisplay.successCleared", 1, slot_name);
+    }
+}
+
+/* the dataTag test of players set / add / remove / tag: areNBTEquals(tag, entityToNBT(entity), true) */
+static void sb_check_tag(X *x, Entity *e, int argc, char **argv, int i, const char *mismatch, const char *error, const char *name) {
+    char *text = build_string(argc, argv, i);
+    char err[256];
+    Nbt *tpl = commands_parse_snbt(text, err, sizeof err);
+    free(text);
+    if (!tpl) xfail(x, error, 1, err);
+    Nbt *act = entity_nbt(e);
+    int ok = nbt_template_match(tpl, act);
+    nbt_free(tpl);
+    nbt_free(act);
+    if (!ok) xfail(x, mismatch, 1, name);
+}
+
+static void sb_players_cmd(X *x, int argc, char **argv) {
+    Sender *s = x->s;
+    if (argc == 1) xusage(x, "commands.scoreboard.players.usage");
+    const char *sub = argv[1];
+    if (str_ieq(sub, "list")) {
+        if (argc > 3) xusage(x, "commands.scoreboard.players.list.usage");
+        if (argc > 2) {
+            const char *name = get_entity_name(x, argv[2]);
+            SbScore *sc[512];
+            int n = sb_entry_scores(name, sc, 512);
+            set_stat(s, ST_QUERY, n);
+            if (n == 0) xfail(x, "commands.scoreboard.players.list.player.empty", 1, name);
+            say_tr(s, SECT "2", "commands.scoreboard.players.list.player.count", 2, S_int(n), name);
+            for (int i = 0; i < n; i++)
+                say_tr(s, "", "commands.scoreboard.players.list.player.entry", 3, S_int(sc[i]->value), sc[i]->obj->display, sc[i]->obj->name);
+        } else {
+            const char **names = xmalloc(sizeof(char *) * 65536);
+            int n = sb_entries(names, 65536);
+            set_stat(s, ST_QUERY, n);
+            if (n == 0) { free(names); xfail(x, "commands.scoreboard.players.list.empty", 0); }
+            say_tr(s, SECT "2", "commands.scoreboard.players.list.count", 1, S_int(n));
+            size_t len = 1;
+            for (int i = 0; i < n; i++) len += strlen(names[i]) + 5;
+            char *out = xmalloc(len);
+            join_nice(out, len, names, n);
+            say_raw(s, out);
+            free(out);
+            free(names);
+        }
+        return;
+    }
+    int set = str_ieq(sub, "set"), add = str_ieq(sub, "add"), rem = str_ieq(sub, "remove");
+    if (set || add || rem) {
+        if (argc < 5) xusage(x, set ? "commands.scoreboard.players.set.usage" : add ? "commands.scoreboard.players.add.usage" : "commands.scoreboard.players.remove.usage");
+        const char *name = get_entity_name(x, argv[2]);
+        if (java_len(name) > 40) xfail(x, "commands.scoreboard.players.name.tooLong", 2, name, "40");
+        SbObjective *o = sb_obj_arg(x, argv[3], 1);
+        int v = set ? p_int(x, argv[4]) : p_int_b(x, argv[4], 0, INT_MAX);
+        if (argc > 5) {
+            Entity *e = get_entity(x, argv[2], CLS_ENTITY);
+            sb_check_tag(x, e, argc, argv, 5, "commands.scoreboard.players.set.tagMismatch", "commands.scoreboard.players.set.tagError", name);
+        }
+        SbScore *sc = sb_score(name, o);
+        if (set) sb_score_set(sc, v);
+        else if (add) sb_score_add(sc, v);
+        else sb_score_add(sc, (int)(0u - (unsigned)v));
+        notify(x, 0, "commands.scoreboard.players.set.success", 3, o->name, name, S_int(sc->value));
+        return;
+    }
+    if (str_ieq(sub, "reset")) {
+        if (argc != 3 && argc != 4) xusage(x, "commands.scoreboard.players.reset.usage");
+        const char *name = get_entity_name(x, argv[2]);
+        if (argc > 3) {
+            SbObjective *o = sb_obj_arg(x, argv[3], 0);
+            sb_reset_scores(name, o);
+            notify(x, 0, "commands.scoreboard.players.resetscore.success", 2, o->name, name);
+        } else {
+            sb_reset_scores(name, NULL);
+            notify(x, 0, "commands.scoreboard.players.reset.success", 1, name);
+        }
+        return;
+    }
+    if (str_ieq(sub, "enable")) {
+        if (argc != 4) xusage(x, "commands.scoreboard.players.enable.usage");
+        const char *name = get_player_name(x, argv[2]);
+        if (java_len(name) > 40) xfail(x, "commands.scoreboard.players.name.tooLong", 2, name, "40");
+        SbObjective *o = sb_obj_arg(x, argv[3], 0);
+        if (!sb_criteria_is_trigger(o->criteria)) xfail(x, "commands.scoreboard.players.enable.noTrigger", 1, o->name);
+        sb_score(name, o)->locked = 0;
+        notify(x, 0, "commands.scoreboard.players.enable.success", 2, o->name, name);
+        return;
+    }
+    if (str_ieq(sub, "test")) {
+        if (argc != 5 && argc != 6) xusage(x, "commands.scoreboard.players.test.usage");
+        const char *name = get_entity_name(x, argv[2]);
+        if (java_len(name) > 40) xfail(x, "commands.scoreboard.players.name.tooLong", 2, name, "40");
+        SbObjective *o = sb_obj_arg(x, argv[3], 0);
+        if (!sb_has_score(name, o)) xfail(x, "commands.scoreboard.players.test.notFound", 2, o->name, name);
+        int lo = !strcmp(argv[4], "*") ? INT_MIN : p_int(x, argv[4]);
+        int hi = argc <= 5 || !strcmp(argv[5], "*") ? INT_MAX : p_int_b(x, argv[5], lo, INT_MAX);
+        int v = sb_score(name, o)->value;
+        if (v < lo || v > hi) xfail(x, "commands.scoreboard.players.test.failed", 3, S_int(v), S_int(lo), S_int(hi));
+        notify(x, 0, "commands.scoreboard.players.test.success", 3, S_int(v), S_int(lo), S_int(hi));
+        return;
+    }
+    if (str_ieq(sub, "operation")) {
+        if (argc != 7) xusage(x, "commands.scoreboard.players.operation.usage");
+        const char *name = get_entity_name(x, argv[2]);
+        SbObjective *o = sb_obj_arg(x, argv[3], 1);
+        const char *op = argv[4];
+        const char *name2 = get_entity_name(x, argv[5]);
+        SbObjective *o2 = sb_obj_arg(x, argv[6], 0);
+        if (java_len(name) > 40) xfail(x, "commands.scoreboard.players.name.tooLong", 2, name, "40");
+        if (java_len(name2) > 40) xfail(x, "commands.scoreboard.players.name.tooLong", 2, name2, "40");
+        SbScore *a = sb_score(name, o);
+        if (!sb_has_score(name2, o2)) xfail(x, "commands.scoreboard.players.operation.notFound", 2, o2->name, name2);
+        SbScore *b = sb_score(name2, o2);
+        unsigned av = (unsigned)a->value, bv = (unsigned)b->value;
+        if (!strcmp(op, "+=")) sb_score_set(a, (int)(av + bv));
+        else if (!strcmp(op, "-=")) sb_score_set(a, (int)(av - bv));
+        else if (!strcmp(op, "*=")) sb_score_set(a, (int)(av * bv));
+        else if (!strcmp(op, "/=")) { if (b->value != 0) sb_score_set(a, b->value == -1 ? (int)(0u - av) : a->value / b->value); }
+        else if (!strcmp(op, "%=")) { if (b->value != 0) sb_score_set(a, b->value == -1 ? 0 : a->value % b->value); }
+        else if (!strcmp(op, "=")) sb_score_set(a, b->value);
+        else if (!strcmp(op, "<")) sb_score_set(a, a->value < b->value ? a->value : b->value);
+        else if (!strcmp(op, ">")) sb_score_set(a, a->value > b->value ? a->value : b->value);
+        else if (!strcmp(op, "><")) { int t = a->value; sb_score_set(a, b->value); sb_score_set(b, t); }
+        else xfail(x, "commands.scoreboard.players.operation.invalidOperation", 1, op);
+        notify(x, 0, "commands.scoreboard.players.operation.success", 0);
+        return;
+    }
+    if (!str_ieq(sub, "tag")) xusage(x, "commands.scoreboard.players.usage");
+    if (argc < 4) xusage(x, "commands.scoreboard.players.tag.usage");
+    const char *name = get_entity_name(x, argv[2]);
+    Entity *e = get_entity(x, argv[2], CLS_ENTITY);
+    const char *mode = argv[3];
+    if (!strcmp(mode, "list")) {
+        Nbt *l = ent_tags(e, 0);
+        const char *v[1024];
+        int n = 0;
+        for (int i = 0; l && i < l->count && n < 1024; i++) if (l->children[i]->type == TAG_STRING) v[n++] = l->children[i]->str;
+        if (n > 0) {
+            const char *ord[1024];
+            sb_java_order(v, n, ord);
+            say_tr(s, SECT "2", "commands.scoreboard.players.tag.list", 1, name);
+            size_t len = 1;
+            for (int i = 0; i < n; i++) len += strlen(ord[i]) + 5;
+            char *out = xmalloc(len);
+            join_nice(out, len, ord, n);
+            say_raw(s, out);
+            free(out);
+        }
+        set_stat(s, ST_QUERY, n);
+        return;
+    }
+    if (argc < 5) xusage(x, "commands.scoreboard.players.tag.usage");
+    const char *tag = argv[4];
+    if (argc > 5) sb_check_tag(x, e, argc, argv, 5, "commands.scoreboard.players.tag.tagMismatch", "commands.scoreboard.players.tag.tagError", name);
+    if (!strcmp(mode, "add")) {
+        if (!ent_tag_add(e, tag)) xfail(x, "commands.scoreboard.players.tag.tooMany", 1, "1024");
+        notify(x, 0, "commands.scoreboard.players.tag.success.add", 1, tag);
+    } else if (!strcmp(mode, "remove")) {
+        if (!ent_tag_remove(e, tag)) xfail(x, "commands.scoreboard.players.tag.notFound", 1, tag);
+        notify(x, 0, "commands.scoreboard.players.tag.success.remove", 1, tag);
+    } else xusage(x, "commands.scoreboard.players.tag.usage");
+}
+
+static void sb_teams_cmd(X *x, int argc, char **argv) {
+    Sender *s = x->s;
+    if (argc == 1) xusage(x, "commands.scoreboard.teams.usage");
+    const char *sub = argv[1];
+    if (str_ieq(sub, "list")) {
+        if (argc > 3) xusage(x, "commands.scoreboard.teams.list.usage");
+        if (argc > 2) {
+            SbTeam *t = sb_team_arg(x, argv[2]);
+            set_stat(s, ST_QUERY, t->member_count);
+            if (t->member_count == 0) xfail(x, "commands.scoreboard.teams.list.player.empty", 1, t->name);
+            say_tr(s, SECT "2", "commands.scoreboard.teams.list.player.count", 2, S_int(t->member_count), t->name);
+            const char **m = xmalloc(sizeof(char *) * (size_t)t->member_count);
+            int n = sb_team_members(t, m, t->member_count);
+            size_t len = 1;
+            for (int i = 0; i < n; i++) len += strlen(m[i]) + 5;
+            char *out = xmalloc(len);
+            join_nice(out, len, m, n);
+            say_raw(s, out);
+            free(out);
+            free(m);
+        } else {
+            SbTeam *teams[512];
+            int n = sb_teams(teams, 512);
+            set_stat(s, ST_QUERY, n);
+            if (n == 0) xfail(x, "commands.scoreboard.teams.list.empty", 0);
+            say_tr(s, SECT "2", "commands.scoreboard.teams.list.count", 1, S_int(n));
+            for (int i = 0; i < n; i++)
+                say_tr(s, "", "commands.scoreboard.teams.list.entry", 3, teams[i]->name, teams[i]->display, S_int(teams[i]->member_count));
+        }
+        return;
+    }
+    if (str_ieq(sub, "add")) {
+        if (argc < 3) xusage(x, "commands.scoreboard.teams.add.usage");
+        const char *name = argv[2];
+        if (sb_team(name)) xfail(x, "commands.scoreboard.teams.add.alreadyExists", 1, name);
+        if (java_len(name) > 16) xfail(x, "commands.scoreboard.teams.add.tooLong", 2, name, "16");
+        if (!name[0]) xusage(x, "commands.scoreboard.teams.add.usage");
+        char *display = argc > 3 ? arg_text(x, argc, argv, 3) : NULL;
+        if (display && java_len(display) > 32) {
+            char d[320];
+            snprintf(d, sizeof d, "%s", display);
+            free(display);
+            xfail(x, "commands.scoreboard.teams.add.displayTooLong", 2, d, "32");
+        }
+        SbTeam *t = sb_create_team(name);
+        if (t && display && display[0]) { free(t->display); t->display = xstrdup(display); sb_team_changed(t); }
+        free(display);
+        notify(x, 0, "commands.scoreboard.teams.add.success", 1, name);
+        return;
+    }
+    if (str_ieq(sub, "remove")) {
+        if (argc != 3) xusage(x, "commands.scoreboard.teams.remove.usage");
+        SbTeam *t = sb_team_arg(x, argv[2]);
+        char name[80];
+        snprintf(name, sizeof name, "%s", t->name);
+        sb_remove_team(t);
+        notify(x, 0, "commands.scoreboard.teams.remove.success", 1, name);
+        return;
+    }
+    if (str_ieq(sub, "empty")) {
+        if (argc != 3) xusage(x, "commands.scoreboard.teams.empty.usage");
+        SbTeam *t = sb_team_arg(x, argv[2]);
+        int n = t->member_count;
+        set_stat(s, ST_ENTITIES, n);
+        if (n == 0) xfail(x, "commands.scoreboard.teams.empty.alreadyEmpty", 1, t->name);
+        const char **m = xmalloc(sizeof(char *) * (size_t)n);
+        char **copy = xmalloc(sizeof(char *) * (size_t)n);
+        sb_team_members(t, m, n);
+        for (int i = 0; i < n; i++) copy[i] = xstrdup(m[i]);
+        for (int i = 0; i < n; i++) { sb_leave_team(copy[i], t); free(copy[i]); }
+        free(copy);
+        free(m);
+        notify(x, 0, "commands.scoreboard.teams.empty.success", 2, S_int(n), t->name);
+        return;
+    }
+    int join = str_ieq(sub, "join"), leave = str_ieq(sub, "leave");
+    if (join || leave) {
+        if (join && argc < 4 && (argc != 3 || !s->is_player)) xusage(x, "commands.scoreboard.teams.join.usage");
+        if (leave && argc < 3 && !s->is_player) xusage(x, "commands.scoreboard.teams.leave.usage");
+        const char *team = join ? argv[2] : NULL;
+        int n = join ? 3 : 2;
+        NameSet *ok = xcalloc(1, sizeof *ok), *bad = xcalloc(1, sizeof *bad);
+        char **owned = xmalloc(sizeof(char *) * MAX_SEL);
+        int nowned = 0;
+        Entity **l = xmalloc(sizeof(Entity *) * MAX_SEL);
+        volatile int failed = 0;
+        X y;
+        y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
+        if (setjmp(y.jb)) failed = 1;
+        else {
+            if (s->is_player && n == argc) {
+                const char *me = player_name();
+                int r = join ? sb_join_team(me, team) : sb_leave_teams(me);
+                if (r < 0) xinternal(&y);
+                nameset_add(r > 0 ? ok : bad, me);
+            } else {
+                while (n < argc) {
+                    const char *a = argv[n++];
+                    if (is_selector(a)) {
+                        int k = get_entity_list(&y, a, l, MAX_SEL);
+                        for (int i = 0; i < k; i++) {
+                            const char *nm = get_entity_name(&y, ent_uuid(l[i]));
+                            owned[nowned] = xstrdup(nm);
+                            nm = owned[nowned++];
+                            int r = join ? sb_join_team(nm, team) : sb_leave_teams(nm);
+                            if (r < 0) xinternal(&y);
+                            nameset_add(r > 0 ? ok : bad, nm);
+                        }
+                        continue;
+                    }
+                    const char *nm = get_entity_name(&y, a);
+                    owned[nowned] = xstrdup(nm);
+                    nm = owned[nowned++];
+                    int r = join ? sb_join_team(nm, team) : sb_leave_teams(nm);
+                    if (r < 0) xinternal(&y);
+                    nameset_add(r > 0 ? ok : bad, nm);
+                }
+            }
+        }
+        char *oks = failed ? NULL : nameset_join(ok), *bads = failed ? NULL : nameset_join(bad);
+        int nok = ok->n, nbad = bad->n;
+        char msg_ok[1024] = "", msg_bad[1024] = "";
+        if (oks) snprintf(msg_ok, sizeof msg_ok, "%s", oks);
+        if (bads) snprintf(msg_bad, sizeof msg_bad, "%s", bads);
+        free(oks); free(bads); free(ok); free(bad); free(l);
+        for (int i = 0; i < nowned; i++) free(owned[i]);
+        free(owned);
+        if (failed) xrethrow(x, &y);
+        if (nok > 0) {
+            set_stat(s, ST_ENTITIES, nok);
+            if (join) notify(x, 0, "commands.scoreboard.teams.join.success", 3, S_int(nok), team, msg_ok);
+            else notify(x, 0, "commands.scoreboard.teams.leave.success", 2, S_int(nok), msg_ok);
+        }
+        if (nbad > 0) {
+            if (join) xfail(x, "commands.scoreboard.teams.join.failure", 3, S_int(nbad), team, msg_bad);
+            xfail(x, "commands.scoreboard.teams.leave.failure", 2, S_int(nbad), msg_bad);
+        }
+        return;
+    }
+    if (!str_ieq(sub, "option")) xusage(x, "commands.scoreboard.teams.usage");
+    if (argc != 4 && argc != 5) xusage(x, "commands.scoreboard.teams.option.usage");
+    SbTeam *t = sb_team_arg(x, argv[2]);
+    char opt[64];
+    snprintf(opt, sizeof opt, "%s", argv[3]);
+    for (char *p = opt; *p; p++) *p = (char)tolower((unsigned char)*p);
+    int is_color = str_ieq(opt, "color"), is_ff = str_ieq(opt, "friendlyfire"), is_see = str_ieq(opt, "seeFriendlyInvisibles"),
+        is_tag = str_ieq(opt, "nametagVisibility"), is_death = str_ieq(opt, "deathMessageVisibility"), is_coll = str_ieq(opt, "collisionRule");
+    if (!(is_color || is_ff || is_see || is_tag || is_death || is_coll)) xusage(x, "commands.scoreboard.teams.option.usage");
+    /* the "Valid values" list of each option */
+    const char *vals[32];
+    int nv;
+    if (is_color) nv = sb_valid_colors(vals);
+    else if (is_ff || is_see) { vals[0] = "true"; vals[1] = "false"; nv = 2; }
+    else if (is_tag || is_death) nv = sb_visibility_names(vals);
+    else nv = sb_collision_names(vals);
+    char valid[512];
+    join_nice(valid, sizeof valid, vals, nv);
+    if (argc == 4) xusage_n(x, "commands.scoreboard.teams.option.noValue", 2, opt, valid);
+    const char *v = argv[4];
+    if (is_color) {
+        int f = sb_formatting_by_name(v);
+        if (f < 0 || sb_formatting_fancy(f)) xusage_n(x, "commands.scoreboard.teams.option.noValue", 2, opt, valid);
+        char code[8];
+        t->color = f;
+        snprintf(code, sizeof code, SECT "%c", sb_formatting_code(f));
+        free(t->prefix); t->prefix = xstrdup(code);
+        free(t->suffix); t->suffix = xstrdup(SECT "r");
+    } else if (is_ff || is_see) {
+        if (!str_ieq(v, "true") && !str_ieq(v, "false")) xusage_n(x, "commands.scoreboard.teams.option.noValue", 2, opt, valid);
+        if (is_ff) t->friendly_fire = str_ieq(v, "true"); else t->see_invisibles = str_ieq(v, "true");
+    } else if (is_tag || is_death) {
+        int e = sb_visibility_by_name(v);
+        if (e < 0) xusage_n(x, "commands.scoreboard.teams.option.noValue", 2, opt, valid);
+        if (is_tag) t->nametag = e; else t->death_messages = e;
+    } else {
+        int e = sb_collision_by_name(v);
+        if (e < 0) xusage_n(x, "commands.scoreboard.teams.option.noValue", 2, opt, valid);
+        t->collision = e;
+    }
+    sb_team_changed(t);
+    notify(x, 0, "commands.scoreboard.teams.option.success", 3, opt, t->name, v);
+}
+
+static void sb_exec(X *x, int argc, char **argv) {
+    if (argc < 1) xusage(x, "commands.scoreboard.usage");
+    if (str_ieq(argv[0], "objectives")) sb_objectives_cmd(x, argc, argv);
+    else if (str_ieq(argv[0], "players")) sb_players_cmd(x, argc, argv);
+    else if (str_ieq(argv[0], "teams")) sb_teams_cmd(x, argc, argv);
+    else xusage(x, "commands.scoreboard.usage");
+}
+
+/* CommandScoreboard.isUsernameIndex */
+static int sb_username_index(int argc, char **argv, int i) {
+    if (argc < 1) return 0;
+    if (str_ieq(argv[0], "players")) {
+        if (argc > 1 && str_ieq(argv[1], "operation")) return i == 2 || i == 5;
+        return i == 2;
+    }
+    return str_ieq(argv[0], "teams") && i == 2;
+}
+
+/* CommandScoreboard.execute: handleUserWildcards runs the command once per score holder in place of a lone "*" at a
+ * username index, printing each failure in red; AffectedEntities counts the successes */
+static void c_scoreboard(X *x, int argc, char **argv) {
+    int w = -1;
+    for (int i = 0; i < argc; i++) {
+        if (!sb_username_index(argc, argv, i) || strcmp(argv[i], "*")) continue;
+        if (w >= 0) xfail(x, "commands.scoreboard.noMultiWildcard", 0);
+        w = i;
+    }
+    if (w < 0) { sb_exec(x, argc, argv); return; }
+    const char **names = xmalloc(sizeof(char *) * 65536);
+    int n = sb_entries(names, 65536);
+    char **copy = xmalloc(sizeof(char *) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; i++) copy[i] = xstrdup(names[i]);
+    free(names);
+    char *orig = argv[w];
+    int ok = 0;
+    for (int i = 0; i < n; i++) {
+        argv[w] = copy[i];
+        X y;
+        y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
+        if (!setjmp(y.jb)) { sb_exec(&y, argc, argv); ok++; }
+        else if (y.internal) { argv[w] = orig; for (int k = 0; k < n; k++) free(copy[k]); free(copy); xrethrow(x, &y); }
+        else {
+            const char *a[8];
+            for (int k = 0; k < y.nargs; k++) a[k] = y.args[k];
+            sender_message(x->s, SECT "c", tr_args(y.key, y.nargs, a));
+        }
+    }
+    argv[w] = orig;
+    for (int i = 0; i < n; i++) free(copy[i]);
+    free(copy);
+    set_stat(x->s, ST_ENTITIES, ok);
+    if (ok == 0) xusage(x, "commands.scoreboard.allMatchesFailed");
 }
 
 /* ---- CommandSetBlock ---- */
@@ -3024,7 +3898,17 @@ static void c_spreadplayers(X *x, int argc, char **argv) {
     JRandom rnd;
     jr_seed(&rnd, (int64_t)time(NULL) * 1103515245LL);
     double x0 = cx - range, z0 = cz - range, x1 = cx + range, z1 = cz + range;
-    int np = teams ? 1 : n;                           /* no teams in single player: every entity is in the null team */
+    /* getNumberOfTeams: the distinct teams of the players (every other entity counts as the null team); their
+     * positions are handed out in order of first appearance (setPlayerPositions) */
+    const SbTeam **team_of = xmalloc(sizeof(SbTeam *) * (size_t)n), **team_keys = xmalloc(sizeof(SbTeam *) * (size_t)n);
+    int nteams = 0;
+    for (int k = 0; k < n; k++) {
+        team_of[k] = is_player(list[k]) ? sb_entity_team(list[k]) : NULL;
+        int seen = 0;
+        for (int t = 0; t < nteams && !seen; t++) seen = team_keys[t] == team_of[k];
+        if (!seen) team_keys[nteams++] = team_of[k];
+    }
+    int np = teams ? nteams : n;
     SPos *ps = xmalloc(sizeof(SPos) * (size_t)np);
     for (int k = 0; k < np; k++) sp_randomize(&ps[k], &rnd, x0, z0, x1, z1);
     /* spreadPositions */
@@ -3067,14 +3951,16 @@ static void c_spreadplayers(X *x, int argc, char **argv) {
         }
     }
     if (it >= 10000) {
-        free(ps); free(list);
+        free(ps); free(list); free(team_of); free(team_keys);
         xfail(x, teams ? "commands.spreadplayers.failure.teams" : "commands.spreadplayers.failure.players", 4,
               S_int(np), S_dbl(cx), S_dbl(cz), S_fmt("%.2f", mind));
     }
     /* setPlayerPositions */
     double sum = 0.0;
     for (int k = 0, pi = 0; k < n; k++) {
-        int idx = teams ? 0 : pi++;
+        int idx = pi;
+        if (teams) { idx = 0; while (team_keys[idx] != team_of[k]) idx++; }
+        else pi++;
         SPos pos = ps[idx];
         Entity *e = list[k];
         double px = (double)((float)floor_i(pos.x) + 0.5f), pz = (double)floor_i(pos.z) + 0.5;
@@ -3092,10 +3978,11 @@ static void c_spreadplayers(X *x, int argc, char **argv) {
     if (np > 1) say_tr(s, "", teams ? "commands.spreadplayers.info.teams" : "commands.spreadplayers.info.players", 2, S_fmt("%.2f", avg), S_int(it));
     free(ps);
     free(list);
+    free(team_of);
+    free(team_keys);
 }
 
 /* ---- CommandStats / CommandResultStats ---- */
-static Nbt *g_player_stats;          /* the player's CommandResultStats (not part of player.c's NBT) */
 static void c_stats(X *x, int argc, char **argv) {
     if (argc < 1) xusage(x, "commands.stats.usage");
     int block;
@@ -3128,8 +4015,9 @@ static void c_stats(X *x, int argc, char **argv) {
         holder = te;
     } else {
         Entity *e = get_entity(x, argv[1], CLS_ENTITY);
-        if (is_player(e)) { if (!g_player_stats) g_player_stats = nbt_new(TAG_COMPOUND, NULL); holder = g_player_stats; }
-        else { if (!e->raw_nbt) e->raw_nbt = nbt_new(TAG_COMPOUND, NULL); holder = e->raw_nbt; }
+        /* Entity.getCommandStats: kept in raw_nbt (player.c saves the player's) */
+        if (!e->raw_nbt) e->raw_nbt = nbt_new(TAG_COMPOUND, NULL);
+        holder = e->raw_nbt;
     }
     /* CommandResultStats.writeStatsToNBT layout: CommandStats{<Type>Name, <Type>Objective} */
     Nbt *cs = nbt_get(holder, "CommandStats");
@@ -3369,7 +4257,7 @@ static void c_title(X *x, int argc, char **argv) {
         if (!strcmp(argv[1], "title") || !strcmp(argv[1], "subtitle") || !strcmp(argv[1], "actionbar")) xusage(x, "commands.title.usage.title");
         if (!strcmp(argv[1], "times")) xusage(x, "commands.title.usage.times");
     }
-    get_player(x, argv[0]);
+    Player *target = get_player(x, argv[0]);
     const char *t = argv[1];
     int type = str_ieq(t, "title") ? 0 : str_ieq(t, "subtitle") ? 1 : str_ieq(t, "actionbar") ? 2 : str_ieq(t, "times") ? 3
              : str_ieq(t, "clear") ? 4 : str_ieq(t, "reset") ? 5 : 0;     /* SPacketTitle.Type.byName defaults to TITLE */
@@ -3391,8 +4279,10 @@ static void c_title(X *x, int argc, char **argv) {
     char *json = build_string(argc, argv, 2);
     const char *err = json_component_error(json);
     if (err) { char e[200]; snprintf(e, sizeof e, "%s", err); free(json); xfail(x, "commands.tellraw.jsonException", 1, e); }
-    char *text = net_text_format_json(json);
+    char buf[4096];
+    snprintf(buf, sizeof buf, "%s", json);
     free(json);
+    char *text = component_text(x, buf, &target->e);
     if (type == 0) hud_display_title(text ? text : "", NULL, -1, -1, -1);
     else if (type == 1) hud_display_title(NULL, text ? text : "", -1, -1, -1);
     else {                                            /* setOverlayMessage(component.getUnformattedText()) */
@@ -3412,7 +4302,7 @@ static void c_toggledownfall(X *x, int argc, char **argv) {
 static void c_weather(X *x, int argc, char **argv) {
     if (argc < 1 || argc > 2) xusage(x, "commands.weather.usage");
     World *w = x->s->w;
-    int n = (300 + jr_next_int_n(&w->rand, 600)) * 20;
+    int n = (300 + jr_next_int_n(&g_cmd_rand, 600)) * 20;   /* (300 + new Random().nextInt(600)) * 20 */
     if (argc >= 2) n = p_int_b(x, argv[1], 1, 1000000) * 20;
     WorldInfo *in = &w->info;
     if (str_ieq(argv[0], "clear")) {
@@ -3427,17 +4317,23 @@ static void c_weather(X *x, int argc, char **argv) {
     } else xusage(x, "commands.weather.usage");
 }
 
-/* ---- CommandTrigger (no server scoreboard in single player: objectives are only the multiplayer mirror) ---- */
+/* ---- CommandTrigger ---- */
 static void c_trigger(X *x, int argc, char **argv) {
     if (argc < 3) xusage(x, "commands.trigger.usage");
-    Entity *pe = x->s->entity;                         /* the player itself, or the wrapper's entity */
+    Entity *pe = x->s->entity;                         /* the player itself, or the wrapper's / sign's entity */
     if (!is_player(pe)) xfail(x, "commands.trigger.invalidPlayer", 0);
-    const NetObjective *o = net_objective(argv[0]);
-    if (!o) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
-    p_int(x, argv[2]);
-    int v;
-    if (!net_score_value(player_name(), argv[0], &v)) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
-    xfail(x, "commands.trigger.disabled", 1, argv[0]);   /* a mirrored score can not be unlocked or written here */
+    SbObjective *o = sb_objective(argv[0]);
+    if (!o || !sb_criteria_is_trigger(o->criteria)) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
+    int v = p_int(x, argv[2]);
+    const char *name = player_name();
+    if (!sb_has_score(name, o)) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
+    SbScore *sc = sb_score(name, o);
+    if (sc->locked) xfail(x, "commands.trigger.disabled", 1, argv[0]);
+    if (!strcmp(argv[1], "set")) sb_score_set(sc, v);
+    else if (!strcmp(argv[1], "add")) sb_score_add(sc, v);
+    else xfail(x, "commands.trigger.invalidMode", 1, argv[1]);
+    sc->locked = 1;
+    if (pe->player->game_type == 1) notify(x, 0, "commands.trigger.success", 3, argv[0], argv[1], argv[2]);
 }
 
 /* ---- CommandWorldBorder (WorldBorder state kept in level.dat's Border* keys) ---- */
@@ -3551,6 +4447,12 @@ static void c_worldborder(X *x, int argc, char **argv) {
     } else xusage(x, "commands.worldborder.usage");
 }
 
+/* ---- CommandPublishLocalServer: IntegratedServer.shareToLAN needs a LAN server, which this client does not have, so
+ * it always takes the null branch ---- */
+static void c_publish(X *x, int argc, char **argv) {
+    notify(x, 0, "commands.publish.failed", 0);
+}
+
 /* ---- CommandXP ---- */
 static void add_xp_levels(Player *p, int n) {          /* EntityPlayer.addExperienceLevel */
     p->xp_level += n;
@@ -3570,7 +4472,7 @@ static void c_xp(X *x, int argc, char **argv) {
     if (levels && len > 1) s[len - 1] = 0;
     int n = p_int(x, s);
     int neg = n < 0;
-    if (neg) n = -n;
+    if (neg) n = (int)(0u - (unsigned)n);
     Player *p = argc > 1 ? get_player(x, argv[1]) : sender_player(x);
     if (levels) {
         set_stat(x->s, ST_QUERY, p->xp_level);
@@ -3621,6 +4523,24 @@ static void sl_done(Comp *c, StrList *l, int rl) {
     free(l->v);
 }
 static void comp_players(Comp *c) { const char *n = player_name(); comp_match(c, &n, 1, 0); }
+/* getListOfStringsMatchingLastWord over a HashMap / HashSet key set whose keys were put in list order: String keys, or
+ * ResourceLocations (rl: their hashCode, and the path fallback of getListOfStringsMatchingLastWord) */
+static void comp_match_hashed(Comp *c, const char *const *list, int n, int rl) {
+    if (n <= 0) return;
+    int32_t *h = xmalloc(sizeof(int32_t) * (size_t)n);
+    int *idx = xmalloc(sizeof(int) * (size_t)n);
+    const char **ord = xmalloc(sizeof(char *) * (size_t)n);
+    for (int i = 0; i < n; i++) h[i] = rl ? sb_rl_hash(list[i]) : sb_java_hash(list[i]);
+    sb_java_order_hashes(h, n, idx);
+    for (int i = 0; i < n; i++) ord[i] = list[idx[i]];
+    comp_match(c, ord, n, rl);
+    free(ord); free(idx); free(h);
+}
+static void sl_done_hashed(Comp *c, StrList *l, int rl) {
+    comp_match_hashed(c, (const char *const *)l->v, l->n, rl);
+    for (int i = 0; i < l->n; i++) free(l->v[i]);
+    free(l->v);
+}
 static void comp_items(Comp *c) {
     StrList l = {0};
     char b[96];
@@ -3641,7 +4561,7 @@ static void comp_entities(Comp *c) {
         if (t && t->name && !(t->flags & ETF_UNKNOWN) && strcmp(t->name, "minecraft:player")) sl_add(&l, t->name);
     }
     sl_add(&l, "minecraft:lightning_bolt");
-    sl_done(c, &l, 1);
+    sl_done_hashed(c, &l, 1);                     /* EntityList.KNOWN_TYPES is a HashSet<ResourceLocation> */
 }
 static const char *const POTION_RL[] = {"minecraft:speed", "minecraft:slowness", "minecraft:haste", "minecraft:mining_fatigue",
     "minecraft:strength", "minecraft:instant_health", "minecraft:instant_damage", "minecraft:jump_boost", "minecraft:nausea",
@@ -3672,7 +4592,7 @@ static void t_advancement(Comp *c, int argc, char **a) {
         int mode = -1;
         for (int i = 0; i < 5; i++) if (!strcmp(ADV_MODES[i].name, a[2])) mode = i;
         if (mode >= 0 && mode != 4) {
-            if (argc == 4) { StrList l = {0}; for (int i = 0; i < adv_count(); i++) sl_add(&l, adv_at(i)->id); sl_done(c, &l, 1); return; }
+            if (argc == 4) { StrList l = {0}; for (int i = 0; i < adv_count(); i++) sl_add(&l, adv_at(i)->id); sl_done_hashed(c, &l, 1); return; }
             char rl[160];
             resloc(a[3], rl, sizeof rl);
             Advancement *ad = adv_get(rl);
@@ -3681,7 +4601,7 @@ static void t_advancement(Comp *c, int argc, char **a) {
     }
     if (!strcmp(a[0], "test")) {
         if (argc == 2) { comp_players(c); return; }
-        if (argc == 3) { StrList l = {0}; for (int i = 0; i < adv_count(); i++) sl_add(&l, adv_at(i)->id); sl_done(c, &l, 1); return; }
+        if (argc == 3) { StrList l = {0}; for (int i = 0; i < adv_count(); i++) sl_add(&l, adv_at(i)->id); sl_done_hashed(c, &l, 1); return; }
         char rl[160];
         resloc(a[2], rl, sizeof rl);
         Advancement *ad = argc == 4 ? adv_get(rl) : NULL;
@@ -3744,7 +4664,12 @@ static void t_fill(Comp *c, int argc, char **a) {
     else if (argc == 10 && !strcmp(a[8], "replace")) comp_blocks(c);
 }
 static void t_function(Comp *c, int argc, char **a) {
-    if (argc == 2) COMP(c, "if", "unless");
+    if (argc == 1) {
+        funcs_load(c->s->w);
+        StrList l = {0};
+        for (Func *f = g_funcs; f; f = f->next) sl_add(&l, f->id);
+        sl_done_hashed(c, &l, 1);
+    } else if (argc == 2) COMP(c, "if", "unless");
     else if (argc == 3) comp_players(c);
 }
 static void t_gamerule(Comp *c, int argc, char **a) {
@@ -3754,6 +4679,8 @@ static void t_gamerule(Comp *c, int argc, char **a) {
         for (int i = 0; i < RULE_COUNT; i++) sl_add(&l, RULES[i].name);
         Nbt *r = rules_nbt(w, 0);
         for (int i = 0; r && i < r->count; i++) if (r->children[i]->name && rule_index(r->children[i]->name) < 0) sl_add(&l, r->children[i]->name);
+        for (int i = 1; i < l.n; i++)            /* TreeMap order */
+            for (int j = i; j > 0 && strcmp(l.v[j - 1], l.v[j]) > 0; j--) { char *t = l.v[j]; l.v[j] = l.v[j - 1]; l.v[j - 1] = t; }
         sl_done(c, &l, 0);
     } else if (argc == 2 && rule_type(w, a[0]) == RULE_BOOL) COMP(c, "true", "false");
 }
@@ -3761,19 +4688,26 @@ static void t_give(Comp *c, int argc, char **a) { if (argc == 1) comp_players(c)
 static void t_help(Comp *c, int argc, char **a);
 static void t_locate(Comp *c, int argc, char **a) { if (argc == 1) COMP(c, "Stronghold", "Monument", "Village", "Mansion", "EndCity", "Fortress", "Temple", "Mineshaft"); }
 static void t_particle(Comp *c, int argc, char **a) {
-    if (argc == 1) comp_match(c, PARTICLE_NAMES, PARTICLE_COUNT, 0);
+    if (argc == 1) comp_match_hashed(c, PARTICLE_NAMES, PARTICLE_COUNT, 0);
     else if (argc > 1 && argc <= 4) comp_coord(c, argc, 1);
     else if (argc == 10) COMP(c, "normal", "force");
     else if (argc == 11) comp_players(c);
 }
+static void comp_sounds(Comp *c) {
+    const char *const *names;
+    int n = sound_event_names(&names);
+    comp_match(c, names, n, 1);
+}
 static void t_playsound(Comp *c, int argc, char **a) {
-    if (argc == 2) comp_match(c, SOUND_CATEGORIES, SC_COUNT, 0);
+    if (argc == 1) comp_sounds(c);
+    else if (argc == 2) comp_match_hashed(c, SOUND_CATEGORIES, SC_COUNT, 0);
     else if (argc == 3) comp_players(c);
     else if (argc > 3 && argc <= 6) comp_coord(c, argc, 3);
 }
 static void t_stopsound(Comp *c, int argc, char **a) {
     if (argc == 1) comp_players(c);
-    else if (argc == 2) comp_match(c, SOUND_CATEGORIES, SC_COUNT, 0);
+    else if (argc == 2) comp_match_hashed(c, SOUND_CATEGORIES, SC_COUNT, 0);
+    else if (argc == 3) comp_sounds(c);
 }
 static void t_recipe(Comp *c, int argc, char **a) {
     if (argc == 1) COMP(c, "give", "take");
@@ -3800,7 +4734,7 @@ static void t_replaceitem(Comp *c, int argc, char **a) {
         static const char *const F[] = {"slot.weapon", "slot.weapon.mainhand", "slot.weapon.offhand", "slot.armor.head", "slot.armor.chest",
                                         "slot.armor.legs", "slot.armor.feet", "slot.horse.saddle", "slot.horse.armor", "slot.horse.chest"};
         for (int i = 0; i < 10; i++) sl_add(&l, F[i]);
-        sl_done(c, &l, 0);
+        sl_done_hashed(c, &l, 0);
     } else if ((argc == 4 && ent) || (argc == 6 && blk)) comp_items(c);
 }
 static void t_setblock(Comp *c, int argc, char **a) {
@@ -3843,6 +4777,88 @@ static void t_title(Comp *c, int argc, char **a) {
     else if (argc == 2) COMP(c, "title", "subtitle", "actionbar", "times", "clear", "reset");
 }
 static void t_trigger(Comp *c, int argc, char **a) { if (argc == 2) COMP(c, "add", "set"); }
+/* CommandScoreboard.getTabCompletions */
+static void comp_objectives(Comp *c, int writable, int triggers) {        /* getObjectiveNames / getTriggerNames */
+    SbObjective *o[512];
+    const char *names[512];
+    int n = sb_objectives(o, 512), k = 0;
+    for (int i = 0; i < n; i++) {
+        if (writable && sb_criteria_read_only(o[i]->criteria)) continue;
+        if (triggers && !sb_criteria_is_trigger(o[i]->criteria)) continue;
+        names[k++] = o[i]->name;
+    }
+    comp_match(c, names, k, 0);
+}
+static void comp_holders(Comp *c) {                                       /* getScoreboard().getObjectiveNames() */
+    const char **names = xmalloc(sizeof(char *) * 65536);
+    int n = sb_entries(names, 65536);
+    comp_match(c, names, n, 0);
+    free(names);
+}
+static void comp_teams(Comp *c) {                                         /* getTeamNames() */
+    SbTeam *t[512];
+    const char *names[512];
+    int n = sb_teams(t, 512);
+    for (int i = 0; i < n; i++) names[i] = t[i]->name;
+    comp_match(c, names, n, 0);
+}
+static void t_scoreboard(Comp *c, int argc, char **a) {
+    if (argc == 1) { COMP(c, "objectives", "players", "teams"); return; }
+    if (str_ieq(a[0], "objectives")) {
+        if (argc == 2) { COMP(c, "list", "add", "remove", "setdisplay"); return; }
+        if (str_ieq(a[1], "add")) {
+            if (argc == 4) { const char **names; int n = sb_criteria_names(&names); comp_match(c, names, n, 0); }
+        } else if (str_ieq(a[1], "remove")) {
+            if (argc == 3) comp_objectives(c, 0, 0);
+        } else if (str_ieq(a[1], "setdisplay")) {
+            if (argc == 3) { const char *slots[SB_SLOTS]; int n = sb_slot_names(slots); comp_match(c, slots, n, 0); }
+            else if (argc == 4) comp_objectives(c, 0, 0);
+        }
+    } else if (str_ieq(a[0], "players")) {
+        if (argc == 2) { COMP(c, "set", "add", "remove", "reset", "list", "enable", "test", "operation", "tag"); return; }
+        if (str_ieq(a[1], "set") || str_ieq(a[1], "add") || str_ieq(a[1], "remove") || str_ieq(a[1], "reset")) {
+            if (argc == 3) comp_players(c);
+            else if (argc == 4) comp_objectives(c, 1, 0);
+        } else if (str_ieq(a[1], "enable")) {
+            if (argc == 3) comp_players(c);
+            else if (argc == 4) comp_objectives(c, 0, 1);
+        } else if (str_ieq(a[1], "list") || str_ieq(a[1], "test")) {
+            if (argc == 3) comp_holders(c);
+            else if (argc == 4 && str_ieq(a[1], "test")) comp_objectives(c, 0, 0);
+        } else if (str_ieq(a[1], "operation")) {
+            if (argc == 3) comp_holders(c);
+            else if (argc == 4) comp_objectives(c, 1, 0);
+            else if (argc == 5) COMP(c, "+=", "-=", "*=", "/=", "%=", "=", "<", ">", "><");
+            else if (argc == 6) comp_players(c);
+            else if (argc == 7) comp_objectives(c, 0, 0);
+        } else if (str_ieq(a[1], "tag")) {
+            if (argc == 3) comp_holders(c);
+            else if (argc == 4) COMP(c, "add", "remove", "list");
+        }
+    } else if (str_ieq(a[0], "teams")) {
+        if (argc == 2) { COMP(c, "add", "remove", "join", "leave", "empty", "list", "option"); return; }
+        if (str_ieq(a[1], "join")) {
+            if (argc == 3) comp_teams(c);
+            else if (argc >= 4) comp_players(c);
+        } else if (str_ieq(a[1], "leave")) {
+            comp_players(c);
+        } else if (str_ieq(a[1], "empty") || str_ieq(a[1], "list") || str_ieq(a[1], "remove")) {
+            if (argc == 3) comp_teams(c);
+        } else if (str_ieq(a[1], "option")) {
+            if (argc == 3) comp_teams(c);
+            else if (argc == 4) COMP(c, "color", "friendlyfire", "seeFriendlyInvisibles", "nametagVisibility", "deathMessageVisibility", "collisionRule");
+            else if (argc == 5) {
+                const char *v[32];
+                int n = 0;
+                if (str_ieq(a[3], "color")) n = sb_valid_colors(v);
+                else if (str_ieq(a[3], "nametagVisibility") || str_ieq(a[3], "deathMessageVisibility")) n = sb_visibility_names(v);
+                else if (str_ieq(a[3], "collisionRule")) n = sb_collision_names(v);
+                else if (str_ieq(a[3], "friendlyfire") || str_ieq(a[3], "seeFriendlyInvisibles")) { v[0] = "true"; v[1] = "false"; n = 2; }
+                comp_match(c, v, n, 0);
+            }
+        }
+    }
+}
 static void t_weather(Comp *c, int argc, char **a) { if (argc == 1) COMP(c, "clear", "rain", "thunder"); }
 static void t_worldborder(Comp *c, int argc, char **a) {
     if (argc == 1) COMP(c, "set", "center", "damage", "warning", "add", "get");
@@ -3855,7 +4871,7 @@ static void t_worldborder(Comp *c, int argc, char **a) {
 
 typedef void (*CmdFn)(X *x, int argc, char **argv);
 typedef void (*TabFn)(Comp *c, int argc, char **argv);
-enum { UIDX_NONE = -1, UIDX_ENTITY_SUB = -2, UIDX_ADVANCEMENT = -3 };
+enum { UIDX_NONE = -1, UIDX_ENTITY_SUB = -2, UIDX_ADVANCEMENT = -3, UIDX_SCOREBOARD = -4 };
 struct Cmd {
     const char *name, *alias1, *alias2;
     const char *usage;
@@ -3896,6 +4912,7 @@ static const Cmd COMMANDS[] = {
     {"testfor", NULL, NULL, "commands.testfor.usage", 2, c_testfor, 0, t_players1},
     {"spreadplayers", NULL, NULL, "commands.spreadplayers.usage", 2, c_spreadplayers, UIDX_NONE, t_spreadplayers},
     {"playsound", NULL, NULL, "commands.playsound.usage", 2, c_playsound, 2, t_playsound},
+    {"scoreboard", NULL, NULL, "commands.scoreboard.usage", 2, c_scoreboard, UIDX_SCOREBOARD, t_scoreboard},
     {"execute", NULL, NULL, "commands.execute.usage", 2, c_execute, 0, t_execute},
     {"trigger", NULL, NULL, "commands.trigger.usage", 0, c_trigger, UIDX_NONE, t_trigger},
     {"advancement", NULL, NULL, "commands.advancement.usage", 2, c_advancement, UIDX_ADVANCEMENT, t_advancement},
@@ -3915,6 +4932,7 @@ static const Cmd COMMANDS[] = {
     {"locate", NULL, NULL, "commands.locate.usage", 2, c_locate, UIDX_NONE, t_locate},
     {"reload", NULL, NULL, "commands.reload.usage", 3, c_reload, UIDX_NONE, NULL},
     {"function", NULL, NULL, "commands.function.usage", 2, c_function, UIDX_NONE, t_function},
+    {"publish", NULL, NULL, "commands.publish.usage", 4, c_publish, UIDX_NONE, NULL},   /* not a dedicated server */
 };
 #define COMMAND_COUNT ((int)(sizeof COMMANDS / sizeof COMMANDS[0]))
 
@@ -3941,28 +4959,47 @@ static int cmd_sorted(const Sender *s, const Cmd **out) {
         for (int j = i; j > 0 && strcmp(cmd_name(out[j - 1]), cmd_name(out[j])) > 0; j--) { const Cmd *t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
     return n;
 }
+/* CommandHandler.commandMap (a HashMap): each command's name, then its aliases, in registration order */
+static int command_keys(const char **out, const Cmd **cmds) {
+    const char *keys[COMMAND_COUNT * 3];
+    const Cmd *owner[COMMAND_COUNT * 3];
+    int n = 0;
+    for (int i = 0; i < COMMAND_COUNT; i++) {
+        keys[n] = COMMANDS[i].name; owner[n++] = &COMMANDS[i];
+        if (COMMANDS[i].alias1) { keys[n] = COMMANDS[i].alias1; owner[n++] = &COMMANDS[i]; }
+        if (COMMANDS[i].alias2) { keys[n] = COMMANDS[i].alias2; owner[n++] = &COMMANDS[i]; }
+    }
+    int32_t h[COMMAND_COUNT * 3];
+    int idx[COMMAND_COUNT * 3];
+    for (int i = 0; i < n; i++) h[i] = sb_java_hash(keys[i]);
+    sb_java_order_hashes(h, n, idx);
+    for (int i = 0; i < n; i++) { out[i] = keys[idx[i]]; if (cmds) cmds[i] = owner[idx[i]]; }
+    return n;
+}
 static void t_help(Comp *c, int argc, char **a) {
     if (argc != 1) return;
-    StrList l = {0};
-    for (int i = 0; i < COMMAND_COUNT; i++) {
-        sl_add(&l, COMMANDS[i].name);
-        if (COMMANDS[i].alias1) sl_add(&l, COMMANDS[i].alias1);
-        if (COMMANDS[i].alias2) sl_add(&l, COMMANDS[i].alias2);
-    }
-    sl_done(c, &l, 0);
+    const char *keys[COMMAND_COUNT * 3];
+    int n = command_keys(keys, NULL);
+    comp_match(c, keys, n, 0);
 }
 
 static int is_username_index(const Cmd *c, int argc, char **argv, int i) {
     if (c->uidx >= 0) return i == c->uidx;
     if (c->uidx == UIDX_ENTITY_SUB) return argc > 0 && !strcmp(argv[0], "entity") && i == 1;
+    if (c->uidx == UIDX_SCOREBOARD) return sb_username_index(argc, argv, i);
     if (c->uidx == UIDX_ADVANCEMENT)
         return argc > 1 && (!strcmp(argv[0], "grant") || !strcmp(argv[0], "revoke") || !strcmp(argv[0], "test")) && i == 1;
     return 0;
 }
 
 static void print_error(Sender *s, X *x) {
-    if (x->usage) say_tr(s, SECT "c", "commands.generic.usage", 1, i18n(x->key));
-    else {
+    if (x->usage) {
+        const char *a[8];
+        for (int i = 0; i < x->nargs; i++) a[i] = x->args[i];
+        char inner[640];
+        snprintf(inner, sizeof inner, "%s", tr_args(x->key, x->nargs, a));
+        say_tr(s, SECT "c", "commands.generic.usage", 1, inner);
+    } else {
         const char *a[8];
         for (int i = 0; i < x->nargs; i++) a[i] = x->args[i];
         const char *t = tr_args(x->key, x->nargs, a);
@@ -4063,15 +5100,28 @@ int commands_run_logic(World *w, Entity *entity, double x, double y, double z, c
     s.g = g;
     s.w = w;
     s.entity = entity;
-    s.name = "@";                     /* CommandBlockBaseLogic.getName: the custom name, "@" by default */
+    /* CommandBlockBaseLogic: getName is the CustomName ("@" by default), sendCommandFeedback the commandBlockOutput rule,
+     * notifications reach it while TrackOutput is set; its CommandStats are the tile's (a cart's: the entity's) */
+    Nbt *logic = entity ? minecart_command_nbt(entity) : tile_get(w, floor_i(x), floor_i(y), floor_i(z));
+    static char logic_name[4][256];
+    static int logic_depth;
+    char *nm = logic_name[logic_depth++ & 3];
+    const Nbt *cn = logic ? nbt_get(logic, "CustomName") : NULL;
+    snprintf(nm, 256, "%s", cn && cn->type == TAG_STRING && cn->str ? cn->str : "@");
+    s.name = nm;
+    s.is_logic = 1;
+    s.track_output = logic ? nbt_int(logic, "TrackOutput", 1) != 0 : 1;
+    s.broadcast = rule_bool(w, "commandBlockOutput");
+    s.stats_holder = entity ? NULL : logic;
     s.pos.x = x; s.pos.y = y; s.pos.z = z;
     s.bx = floor_i(x); s.by = floor_i(y); s.bz = floor_i(z);
     s.perm = 2;
     s.feedback = 1;
     s.capture = msg;
     s.capture_len = (int)sizeof msg;
-    s.admin_name = rule_bool(w, "commandBlockOutput") ? "@" : NULL;
     int n = run_line(&s, command[0] == '/' ? command + 1 : command);
+    logic_depth--;
+    sb_sync_client();
     if (out_len > 0) out[0] = 0;
     if (msg[0] && out_len > 32) {
         time_t now = time(NULL);
@@ -4105,7 +5155,10 @@ static int sign_command_run(Entity *player, World *w, int x, int y, int z, const
     s.pos.x = x + 0.5; s.pos.y = y + 0.5; s.pos.z = z + 0.5;
     s.bx = x; s.by = y; s.bz = z;
     s.perm = 2;
-    return run_line(&s, command[0] == '/' ? command + 1 : command);
+    s.stats_holder = tile_get(w, x, y, z);       /* TileEntitySign.stats */
+    int n = run_line(&s, command[0] == '/' ? command + 1 : command);
+    sb_sync_client();
+    return n;
 }
 
 extern int (*g_command_block_hook)(World *w, int x, int y, int z, const char *command, char *out, int out_len);
@@ -4116,6 +5169,7 @@ void commands_init(void) {
     if (done) return;
     done = 1;
     jr_seed(&g_particle_rand, (int64_t)time(NULL));
+    jr_seed(&g_cmd_rand, (int64_t)time(NULL) * 6364136223846793005LL + 1442695040888963407LL);
     g_command_block_hook = command_block_run;
     g_sign_command_hook = sign_command_run;
 }
@@ -4143,6 +5197,7 @@ int commands_execute(Game *g, const char *line) {
     sender_for_player(&s, g);
     g_last_success = run_line(&s, line);
     memcpy(g_last_stats, s.stats, sizeof g_last_stats);
+    sb_sync_client();
     return 1;
 }
 int commands_last_success(void) { return g_last_success; }
@@ -4163,25 +5218,38 @@ int commands_execute_as(Game *g, Entity *sender, double x, double y, double z, c
     int n = run_line(&s, line);
     g_last_success = n;
     memcpy(g_last_stats, s.stats, sizeof g_last_stats);
+    sb_sync_client();
     return n;
 }
 
 void commands_tick(Game *g) {
     if (!g || !g->world || g->world->is_remote) return;
     World *w = g->world;
+    /* EntityPlayerMP.onUpdateEntity's scoreboard criteria (health .. level) */
+    if (g->player) sb_player_tick(g->player);
+    funcs_load(w);                                   /* WorldServer.init: the FunctionManager loads every function */
     const char *id = rule_get(w, "gameLoopFunction");
-    if (!id || !strcmp(id, "-")) return;
-    char rl[160];
-    resloc(id, rl, sizeof rl);
-    Func *f = func_get(w, rl);
-    if (!f) return;
-    /* FunctionManager.gameLoopFunctionSender: no entity, origin, permission 2, no output */
-    Sender s;
-    memset(&s, 0, sizeof s);
-    s.g = g;
-    s.w = w;
-    s.perm = 2;
-    func_execute(&s, f);
+    Func *f = NULL;
+    static char loop_id[256];                        /* FunctionManager.currentGameLoopFunctionId */
+    if (id && strcmp(id, "-")) {
+        char rl[160];
+        resloc(id, rl, sizeof rl);
+        f = func_get(w, rl);
+        snprintf(loop_id, sizeof loop_id, "%s", id);
+    }
+    if (f) {
+        /* FunctionManager.gameLoopFunctionSender: named after the rule value, no entity, the origin, permission 2,
+         * sendMessage / setCommandStat do nothing, no feedback */
+        Sender s;
+        memset(&s, 0, sizeof s);
+        s.g = g;
+        s.w = w;
+        s.perm = 2;
+        s.name = loop_id;
+        s.no_stats = 1;
+        func_execute(&s, f);
+    }
+    sb_sync_client();                                /* ServerScoreboard's packets for this tick */
 }
 
 int commands_match_entities(Game *g, Entity *sender, const char *selector, Entity **out, int max) {
@@ -4240,18 +5308,12 @@ int commands_tab_complete_at(Game *g, const char *line, int has_target_block, co
     c.last = argv[argc - 1];
     if (!slash && !has_target_block) comp_players(&c);     /* plain chat: player names */
     else if (argc == 1) {
+        /* CommandHandler.getTabCompletions: the commandMap entries in HashMap order, when permitted */
         const char *names[COMMAND_COUNT * 3];
-        int n = 0;
-        for (int i = 0; i < COMMAND_COUNT; i++) {
-            if (!cmd_allowed(&s, &COMMANDS[i])) continue;
-            names[n++] = COMMANDS[i].name;
-            if (COMMANDS[i].alias1) names[n++] = COMMANDS[i].alias1;
-            if (COMMANDS[i].alias2) names[n++] = COMMANDS[i].alias2;
-        }
-        for (int i = 1; i < n; i++)
-            for (int j = i; j > 0 && strcmp(names[j - 1], names[j]) > 0; j--) { const char *t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; }
+        const Cmd *owner[COMMAND_COUNT * 3];
+        int n = command_keys(names, owner);
         for (int i = 0; i < n; i++)
-            if (starts_ci(c.last, names[i])) { char b[64]; snprintf(b, sizeof b, "%s%s", has_target_block ? "" : "/", names[i]); comp_put(&c, b); }
+            if (starts_ci(c.last, names[i]) && cmd_allowed(&s, owner[i])) { char b[64]; snprintf(b, sizeof b, "%s%s", has_target_block ? "" : "/", names[i]); comp_put(&c, b); }
     } else {
         const Cmd *cmd = cmd_find(argv[0]);
         if (cmd && cmd_allowed(&s, cmd) && cmd->tab) cmd->tab(&c, argc - 1, argv + 1);

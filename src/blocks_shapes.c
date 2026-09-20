@@ -1028,6 +1028,8 @@ static int player_can_eat(Entity *p) {
 static int cake_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face,
                           float hx, float hy, float hz) {
     if (!player_can_eat(player)) return 0;
+    void stat_add(Player *p, const char *name, int amount);   /* stats.c */
+    stat_add(player->player, "stat.cakeSlicesEaten", 1);      /* EntityPlayer.addStat(StatList.CAKE_SLICES_EATEN) */
     FoodStats *fs = &player->player->food;
     fs->food_level = fs->food_level + 2 < 20 ? fs->food_level + 2 : 20;
     float sat = fs->saturation + 2.0f * 0.1f * 2.0f;

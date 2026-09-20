@@ -1,0 +1,268 @@
+/* forge_jvm.c - the optional embedded JVM that runs Forge 1.12.2 mods (Forge compatibility layer, FORGE=1 builds).
+ *
+ * The JVM is loaded at run time: jvm.dll (Windows) or libjvm.so (Unix) is opened with LoadLibrary / dlopen from a
+ * Java home found in this order: the javaHome line of <gamedir>/slopcraft-forge.txt, $JAVA_HOME, the JDK bundled
+ * under <root>/tools/jdk-*, then the usual system locations (OpenBSD ports install /usr/local/jdk-17 and jdk-11).
+ * Nothing links against jvm.lib / libjvm, so a FORGE=1 binary still starts on a machine without Java; forge_boot
+ * then prints one line and the game runs unmodded.
+ *
+ * The game logic runs on one thread, which creates the JVM (and so is attached for the whole run). Every call into
+ * Java goes through fj_call_* helpers that log a pending Java exception with its stack trace and clear it, so a
+ * broken mod cannot take the game down; the Java side additionally catches per mod and disables the mod that threw. */
+#include "forge_internal.h"
+#include "../util.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <dirent.h>
+#endif
+
+JavaVM *fj_vm;
+JNIEnv *fj_env;
+static void *g_lib;
+
+typedef jint (JNICALL *CreateJavaVM_t)(JavaVM **, void **, void *);
+typedef jint (JNICALL *GetCreatedJavaVMs_t)(JavaVM **, jsize, jsize *);
+
+static int path_exists(const char *p) { return file_exists(p); }
+
+/* candidate library paths inside one Java home */
+static int find_libjvm(const char *home, char *out, size_t n) {
+#ifdef _WIN32
+    static const char *const rel[] = {"bin/server/jvm.dll", "bin/client/jvm.dll", "jre/bin/server/jvm.dll", "jre/bin/client/jvm.dll", NULL};
+#else
+    static const char *const rel[] = {"lib/server/libjvm.so", "lib/client/libjvm.so", "lib/amd64/server/libjvm.so",
+                                      "jre/lib/amd64/server/libjvm.so", "jre/lib/server/libjvm.so", "lib/aarch64/server/libjvm.so",
+                                      "jre/lib/i386/client/libjvm.so", "lib/libjvm.so", NULL};
+#endif
+    for (int i = 0; rel[i]; i++) {
+        snprintf(out, n, "%s/%s", home, rel[i]);
+        if (path_exists(out)) return 1;
+    }
+    return 0;
+}
+
+/* first directory matching <dir>/<prefix>* that holds a JVM */
+static int scan_dir_for_home(const char *dir, const char *prefix, char *home, size_t n, char *lib, size_t ln) {
+#ifdef _WIN32
+    char pat[1200];
+    snprintf(pat, sizeof pat, "%s/%s*", dir, prefix);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        snprintf(home, n, "%s/%s", dir, fd.cFileName);
+        if (find_libjvm(home, lib, ln)) { ok = 1; break; }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return ok;
+#else
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *e;
+    int ok = 0;
+    size_t pl = strlen(prefix);
+    while (!ok && (e = readdir(d))) {
+        if (strncmp(e->d_name, prefix, pl) || e->d_name[0] == '.') continue;
+        snprintf(home, n, "%s/%s", dir, e->d_name);
+        if (find_libjvm(home, lib, ln)) ok = 1;
+    }
+    closedir(d);
+    return ok;
+#endif
+}
+
+int fj_find_java(const char *setting, const char *root, char *home, size_t n, char *lib, size_t ln) {
+    if (setting && *setting) {
+        snprintf(home, n, "%s", setting);
+        if (find_libjvm(home, lib, ln)) return 1;
+        log_warn("forge: javaHome %s has no JVM library", setting);
+    }
+    const char *env = getenv("JAVA_HOME");
+    if (env && *env) {
+        snprintf(home, n, "%s", env);
+        if (find_libjvm(home, lib, ln)) return 1;
+    }
+    if (root) {
+        char tools[1100];
+        snprintf(tools, sizeof tools, "%s/tools", root);
+        if (scan_dir_for_home(tools, "jdk", home, n, lib, ln)) return 1;
+        if (scan_dir_for_home(tools, "jre", home, n, lib, ln)) return 1;
+    }
+#ifdef _WIN32
+    if (scan_dir_for_home("C:/Program Files/Java", "j", home, n, lib, ln)) return 1;
+    if (scan_dir_for_home("C:/Program Files/Eclipse Adoptium", "j", home, n, lib, ln)) return 1;
+#else
+    static const char *const homes[] = {"/usr/local/jdk-17", "/usr/local/jdk-21", "/usr/local/jdk-11", "/usr/local/jdk-1.8.0",
+                                        "/usr/lib/jvm/default-java", "/usr/lib/jvm/java-17-openjdk", "/usr/lib/jvm/java-11-openjdk",
+                                        "/usr/local/openjdk17", "/usr/local/openjdk11", NULL};
+    for (int i = 0; homes[i]; i++) {
+        snprintf(home, n, "%s", homes[i]);
+        if (find_libjvm(home, lib, ln)) return 1;
+    }
+    if (scan_dir_for_home("/usr/lib/jvm", "java-", home, n, lib, ln)) return 1;
+    if (scan_dir_for_home("/usr/local", "jdk", home, n, lib, ln)) return 1;
+#endif
+    return 0;
+}
+
+int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts, char *err, size_t errlen) {
+    if (fj_vm) return 1;
+#ifdef _WIN32
+    char bin[1200];
+    snprintf(bin, sizeof bin, "%s/bin", home);
+    SetDllDirectoryA(bin);   /* jvm.dll's own dependencies (vcruntime, jimage) live in <home>/bin */
+    g_lib = (void *)LoadLibraryExA(libpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    SetDllDirectoryA(NULL);
+    if (!g_lib) { snprintf(err, errlen, "could not load %s (error %lu)", libpath, (unsigned long)GetLastError()); return 0; }
+    CreateJavaVM_t create = (CreateJavaVM_t)(void (*)(void))GetProcAddress((HMODULE)g_lib, "JNI_CreateJavaVM");
+#else
+    g_lib = dlopen(libpath, RTLD_NOW | RTLD_GLOBAL);
+    if (!g_lib) { snprintf(err, errlen, "could not load %s (%s)", libpath, dlerror()); return 0; }
+    CreateJavaVM_t create;
+    *(void **)&create = dlsym(g_lib, "JNI_CreateJavaVM");
+#endif
+    if (!create) { snprintf(err, errlen, "%s has no JNI_CreateJavaVM", libpath); return 0; }
+    JavaVMOption opts[16];
+    int no = 0;
+    char cp[4200];
+    snprintf(cp, sizeof cp, "-Djava.class.path=%s", classpath);
+    opts[no++].optionString = cp;
+    opts[no++].optionString = "-Xrs";                 /* leave SIGINT / SIGTERM / console events to the game */
+    opts[no++].optionString = "-Dfile.encoding=UTF-8";
+    opts[no++].optionString = "-Djava.awt.headless=true";
+    /* user options from slopcraft-forge.txt (jvmArgs=-Xmx1G -Dfoo=bar), space separated */
+    static char extra[1024];
+    if (extra_opts && *extra_opts) {
+        snprintf(extra, sizeof extra, "%s", extra_opts);
+        for (char *t = strtok(extra, " "); t && no < 16; t = strtok(NULL, " ")) opts[no++].optionString = t;
+    }
+    for (int i = 0; i < no; i++) opts[i].extraInfo = NULL;
+    JavaVMInitArgs args;
+    memset(&args, 0, sizeof args);
+    args.version = JNI_VERSION_1_8;
+    args.nOptions = no;
+    args.options = opts;
+    args.ignoreUnrecognized = JNI_TRUE;
+    jint r = create(&fj_vm, (void **)&fj_env, &args);
+    if (r != JNI_OK) {
+        snprintf(err, errlen, "JNI_CreateJavaVM failed (%d)", (int)r);
+        fj_vm = NULL;
+        fj_env = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+/* the calling thread's JNIEnv (attaches threads other than the game thread; the game never calls from them) */
+JNIEnv *fj_get_env(void) {
+    if (!fj_vm) return NULL;
+    JNIEnv *env = NULL;
+    if ((*fj_vm)->GetEnv(fj_vm, (void **)&env, JNI_VERSION_1_8) == JNI_OK) return env;
+    if ((*fj_vm)->AttachCurrentThread(fj_vm, (void **)&env, NULL) != JNI_OK) return NULL;
+    return env;
+}
+
+void fj_detach_thread(void) {
+    if (fj_vm) (*fj_vm)->DetachCurrentThread(fj_vm);
+}
+
+void fj_shutdown(void) {
+    /* DestroyJavaVM waits for every non-daemon Java thread; mods' threads would hang the exit, so the VM is left to
+     * die with the process after the Java side has saved (Host.shutdown). */
+    fj_vm = NULL;
+    fj_env = NULL;
+}
+
+/* Logs and clears a pending exception with its Java stack trace (Throwable.printStackTrace goes to stderr).
+ * Returns 1 if there was one. */
+int fj_check(JNIEnv *env, const char *what) {
+    if (!env || !(*env)->ExceptionCheck(env)) return 0;
+    jthrowable ex = (*env)->ExceptionOccurred(env);
+    (*env)->ExceptionClear(env);
+    log_warn("forge: Java exception in %s", what);
+    if (ex) {
+        jclass tc = (*env)->FindClass(env, "java/lang/Throwable");
+        jmethodID pst = tc ? (*env)->GetMethodID(env, tc, "printStackTrace", "()V") : NULL;
+        if (pst) (*env)->CallVoidMethod(env, ex, pst);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (tc) (*env)->DeleteLocalRef(env, tc);
+        (*env)->DeleteLocalRef(env, ex);
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ string helpers */
+jstring fj_str(JNIEnv *env, const char *s) {
+    if (!s) return NULL;
+    /* NewStringUTF wants modified UTF-8; our strings are plain UTF-8 which only differs for NUL and
+     * supplementary characters, so go through a byte array + String(byte[], "UTF-8") when needed */
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 0xF0) {
+            size_t n = strlen(s);
+            jbyteArray b = (*env)->NewByteArray(env, (jsize)n);
+            (*env)->SetByteArrayRegion(env, b, 0, (jsize)n, (const jbyte *)s);
+            jclass sc = (*env)->FindClass(env, "java/lang/String");
+            jmethodID ctor = (*env)->GetMethodID(env, sc, "<init>", "([BLjava/lang/String;)V");
+            jstring cs = (*env)->NewStringUTF(env, "UTF-8");
+            jstring r = (jstring)(*env)->NewObject(env, sc, ctor, b, cs);
+            (*env)->DeleteLocalRef(env, b);
+            (*env)->DeleteLocalRef(env, cs);
+            (*env)->DeleteLocalRef(env, sc);
+            return r;
+        }
+    }
+    return (*env)->NewStringUTF(env, s);
+}
+
+/* copies a Java string as UTF-8 (modified UTF-8 for supplementary characters, which the game's font code accepts) */
+char *fj_cstr(JNIEnv *env, jstring s, char *out, size_t n) {
+    if (!n) return out;
+    out[0] = 0;
+    if (!s) return out;
+    const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+    if (!u) return out;
+    snprintf(out, n, "%s", u);
+    (*env)->ReleaseStringUTFChars(env, s, u);
+    return out;
+}
+
+char *fj_cstr_dup(JNIEnv *env, jstring s) {
+    if (!s) return NULL;
+    const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+    char *r = xstrdup(u ? u : "");
+    if (u) (*env)->ReleaseStringUTFChars(env, s, u);
+    return r;
+}
+
+/* ------------------------------------------------------------------ NBT across the boundary
+ * Java's NBTTagCompound is written in the same binary form as nbt_serialize (a named root compound), so compounds
+ * cross the boundary as byte[]: exact and free of lifetime questions. */
+jbyteArray fj_nbt_to_java(JNIEnv *env, const Nbt *t) {
+    if (!t) return NULL;
+    size_t n = 0;
+    uint8_t *d = nbt_serialize(t, &n);
+    if (!d) return NULL;
+    jbyteArray a = (*env)->NewByteArray(env, (jsize)n);
+    if (a) (*env)->SetByteArrayRegion(env, a, 0, (jsize)n, (const jbyte *)d);
+    free(d);
+    return a;
+}
+
+Nbt *fj_nbt_from_java(JNIEnv *env, jbyteArray a) {
+    if (!a) return NULL;
+    jsize n = (*env)->GetArrayLength(env, a);
+    if (n <= 0) return NULL;
+    uint8_t *d = xmalloc((size_t)n);
+    (*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *)d);
+    Nbt *t = nbt_parse(d, (size_t)n);
+    free(d);
+    return t;
+}

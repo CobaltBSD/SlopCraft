@@ -21,7 +21,11 @@ typedef struct Village {
     int hx, hy, hz;          /* centerHelper */
     int cx, cy, cz, radius;
     int last_add, tick, num_villagers, no_breed_ticks, num_golems;
-    Entity *aggressors[16]; int aggr_time[16]; int aggr_count;
+    /* Village.villageAgressors (unbounded). An aggressor removed from the world while its village is detached keeps its
+     * last position (gone): vanilla's dead object keeps the Java entity, which is still the nearest one but never a
+     * suitable target */
+    struct VillageAggressor { Entity *e; int time; int gone; double x, y, z; } *aggr; int aggr_count, aggr_cap;
+    int detached;            /* removed by VillageCollection.tick: kept for the entities that still hold it */
     int id;                  /* unique per process: entities remember their village by id (village_by_id) */
     VillageRep *reps; int rep_count;   /* Village.playerReputation */
 } Village;
@@ -47,7 +51,9 @@ int  village_modify_reputation_uuid(Village *v, int64_t most, int64_t least, int
 int  village_reputation_too_low(Village *v, Entity *player);            /* isPlayerReputationTooLow: <= -15 */
 void village_set_default_reputation(Village *v, int delta);             /* setDefaultPlayerReputation: every entry */
 Entity *village_nearest_target_player(Village *v, Entity *e);          /* getNearestTargetPlayer */
-Village *village_by_id(World *w, int id);                               /* NULL once the village was removed */
+/* the village a villager / golem / door task remembers: removed villages stay reachable (detached, no longer ticked,
+ * saved or found by village_nearest) until the world is closed, like the stale object vanilla entities keep */
+Village *village_by_id(World *w, int id);
 int  village_is_mating_season(const Village *v);
 void village_end_mating_season(Village *v);
 void villages_forget_entity(World *w, Entity *gone);

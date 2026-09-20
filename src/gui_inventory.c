@@ -48,7 +48,6 @@ static int ctrl_down(void) { return plat_key_down(KEY_LCONTROL) || plat_key_down
 
 /* ================================================================== player helpers */
 void player_toss_stack(Player *p, ItemStack st, int trace) {
-    (void)trace;
     if (stack_empty(&st)) { stack_free(&st); return; }
     Entity *e = &p->e;
     World *w = e->world;
@@ -56,14 +55,16 @@ void player_toss_stack(Player *p, ItemStack st, int trace) {
     Entity *it = entity_spawn_item(w, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, st);
     if (!it) return;
     it->pickupDelay = 40;
+    if (trace) entity_item_set_thrower(it, entity_player_name(e));   /* [entities] EntityPlayer.dropItem traceItem */
     float f = 0.3f;
     it->motionX = (double)(-mh_sin(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
     it->motionZ = (double)(mh_cos(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
     it->motionY = (double)(-mh_sin(e->rotationPitch * 0.017453292f) * f + 0.1f);
-    float a = jr_next_float(&w->rand) * 6.2831855f;
-    f = 0.02f * jr_next_float(&w->rand);
+    /* [entities] EntityPlayer.dropItem draws from the player's own Random (was World.rand) */
+    float a = jr_next_float(&e->rand) * 6.2831855f;
+    f = 0.02f * jr_next_float(&e->rand);
     it->motionX += cos((double)a) * (double)f;
-    it->motionY += (double)((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.1f);
+    it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
 }
 
@@ -474,6 +475,8 @@ void craft_recompute(CraftState *cs) {
     crafting_find(cs->grid, cs->w, cs->h, &out);
     cs->result = out;
     st_normalize(&cs->result);
+    /* Container.slotChangedCraftingGrid: the integrated server sends the result as an SPacketSetSlot */
+    if (!net_active()) tutorial_handle_set_slot(&cs->result);
 }
 
 void craft_on_take(Container *c, CraftState *cs) {
@@ -777,7 +780,10 @@ void cs_draw_container(ContainerScreen *cs, Game *g, int mx, int my, float parti
         const char *label = NULL;
         if (cs->drag_splitting && cs->split_count > 1) {
             st.count = cs->drag_remnant;
-            if (st.count <= 0) { snprintf(text, sizeof text, "\xC2\xA7" "e0"); label = text; }
+            /* GuiContainer.drawScreen sets the label to "§e0" here, but both renderItemAndEffectIntoGUI and
+             * renderItemOverlayIntoGUI return immediately for an empty stack, so vanilla draws nothing at all. */
+            if (st.count <= 0) { glPopMatrix(); return; }
+            (void)text;
         }
         glPushMatrix();
         glTranslatef(0.0f, 0.0f, 232.0f);
@@ -806,6 +812,7 @@ void cs_draw(Screen *s, Game *g, int mx, int my, float partial) {
 void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
     ItemStack r = container_slot_click(&cs->c, slot, button, type);
     if (net_active()) net_send_click_window(0, slot, button, type, net_next_action_number(), &r);
+    else tutorial_sp_resync(g->player);   /* processClickWindow: detectAndSendChanges with isChangingQuantityOnly */
     stack_free(&r);
     if (cs->c.dirty && cs->after_click) cs->after_click(cs, g);
     cs->c.dirty = 0;
@@ -1282,6 +1289,44 @@ static void creative_update_search(CreativeExt *x) {
     creative_scroll_to(x, 0.0f);
 }
 
+/* PlayerControllerMP.sendSlotPacket / sendPacketDropItem: CPacketCreativeInventoryAction, only in creative mode */
+static void creative_send_slot(Game *g, const ItemStack *st, int slot) {
+    if (net_active() && g->player && g->player->game_type == 1) net_send_creative_slot(slot, st);
+}
+static void creative_send_drop(Game *g, const ItemStack *st) {
+    if (!stack_empty(st)) creative_send_slot(g, st, -1);
+}
+
+/* The client's ContainerPlayer.inventoryItemStacks: what Container.detectAndSendChanges last saw. The CreativeCrafting
+ * listener the creative screen adds turns every change into sendSlotPacket; a new player object (respawn, dimension
+ * change) starts with an all-empty list, like a new ContainerPlayer. */
+static ItemStack g_inv_seen[46];
+static const Player *g_inv_seen_owner;
+
+static void creative_detect_and_send(Game *g) {
+    Player *p = g->player;
+    if (!p) return;
+    if (g_inv_seen_owner != p) {
+        for (int i = 0; i < 46; i++) stack_free(&g_inv_seen[i]);
+        memset(g_inv_seen, 0, sizeof g_inv_seen);
+        g_inv_seen_owner = p;
+    }
+    Container tmp;
+    container_init(&tmp, g);
+    build_player_container(&tmp, p, &g_player_craft);
+    for (int i = 0; i < tmp.count && i < 46; i++) {
+        const ItemStack *st = tmp.slots[i].st;
+        const ItemStack *seen = &g_inv_seen[i];
+        int equal = stack_empty(st) ? stack_empty(seen)                               /* ItemStack.areItemStacksEqual */
+                  : !stack_empty(seen) && st->id == seen->id && st->count == seen->count && st->damage == seen->damage &&
+                    stack_tags_equal(st, seen);
+        if (equal) continue;
+        stack_free(&g_inv_seen[i]);
+        g_inv_seen[i] = stack_empty(st) ? stack_make(0, 0, 0) : stack_copy(st);
+        creative_send_slot(g, &g_inv_seen[i], i);
+    }
+}
+
 static int creative_can_merge(Container *c, int i) { return c->slots[i].y > 90; }
 static int creative_can_drag(Container *c, int i) {
     return c->slots[i].inv == INV_PLAYER || (c->slots[i].y > 90 && c->slots[i].x <= 162);
@@ -1375,6 +1420,8 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
     if (slot >= 0 || g_selected_tab == TAB_INVENTORY || type == CT_QUICK_CRAFT) {
         if (slot >= 0 && !slot_can_take(&cs->c, slot)) return;
         if (slot >= 0 && slot == x->destroy_slot && quick) {
+            ItemStack none = stack_make(0, 0, 0);
+            for (int i = 0; i < 46; i++) creative_send_slot(g, &none, i);
             for (int i = 0; i < INV_MAIN; i++) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
             for (int i = 0; i < INV_ARMOR; i++) { stack_free(&p->armor[i]); memset(&p->armor[i], 0, sizeof p->armor[i]); }
             stack_free(&p->offhand); memset(&p->offhand, 0, sizeof p->offhand);
@@ -1386,14 +1433,18 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
                 memset(cursor, 0, sizeof *cursor);
             } else if (type == CT_THROW && slot >= 0 && !stack_empty(cs->c.slots[slot].st)) {
                 ItemStack t = slot_decr(&cs->c, slot, n2 == 0 ? 1 : stack_max_size(cs->c.slots[slot].st));
+                creative_send_drop(g, &t);
+                creative_send_slot(g, cs->c.slots[slot].st, slot);
                 player_toss_stack(p, t, 1);
             } else if (type == CT_THROW && !stack_empty(cursor)) {
                 ItemStack t = *cursor;
                 memset(cursor, 0, sizeof *cursor);
+                creative_send_drop(g, &t);
                 player_toss_stack(p, t, 1);
             } else {
                 ItemStack r = container_slot_click(&cs->c, slot >= 0 ? slot : n, n2, type);
                 stack_free(&r);
+                creative_detect_and_send(g);
             }
         } else if (type != CT_QUICK_CRAFT && slot >= 0 && cs->c.slots[slot].inv == INV_CREATIVE) {
             ItemStack *s3 = cs->c.slots[slot].st;
@@ -1402,6 +1453,7 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
                     ItemStack t = stack_copy(s3);
                     t.count = stack_max_size(&t);
                     st_set(&p->main[n2], t);
+                    creative_detect_and_send(g);
                 }
                 return;
             }
@@ -1417,6 +1469,7 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
                 if (!stack_empty(s3)) {
                     ItemStack t = stack_copy(s3);
                     t.count = n2 == 0 ? 1 : stack_max_size(&t);
+                    creative_send_drop(g, &t);
                     player_toss_stack(p, t, 1);
                 }
                 return;
@@ -1442,18 +1495,40 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
                 if (quick) cursor->count = stack_max_size(cursor);
             }
         } else {
-            /* hotbar slots / quick craft: the container click already drops thrown items once (the vanilla client
-             * additionally sends a creative drop packet which replaces the client-side drop) */
+            /* hotbar slots / quick craft (ContainerCreative: 45 creative slots, then the hotbar at 45..53). The
+             * container click already drops a thrown item once on the client; the server is told with the slot
+             * packets below, and a THROW whose slot still holds items also sends the creative drop (vanilla reads the
+             * clicked stack after the click, so throwing the last item of a stack sends no drop). */
             ItemStack r = container_slot_click(&cs->c, slot >= 0 ? slot : n, n2, type);
             stack_free(&r);
+            int size = cs->c.count;
+            if (((n2 >> 2) & 3) == 2) {                             /* Container.getDragEvent(n2) == 2 */
+                for (int i = 0; i < 9 && 45 + i < size; i++) creative_send_slot(g, cs->c.slots[45 + i].st, 36 + i);
+            } else if (slot >= 0) {
+                creative_send_slot(g, cs->c.slots[slot].st, slot - size + 9 + 36);
+                if (type == CT_SWAP && n2 >= 0 && n2 < 9) {
+                    creative_send_slot(g, &p->main[n2], 45 + n2 - size + 9 + 36);
+                } else if (type == CT_THROW && !stack_empty(cs->c.slots[slot].st)) {
+                    ItemStack t = stack_copy(cs->c.slots[slot].st);
+                    t.count = n2 == 0 ? 1 : stack_max_size(&t);
+                    creative_send_drop(g, &t);
+                    stack_free(&t);
+                }
+                creative_detect_and_send(g);
+            }
         }
     } else if (!stack_empty(cursor)) {
         if (n2 == 0) {
             ItemStack t = *cursor;
             memset(cursor, 0, sizeof *cursor);
+            creative_send_drop(g, &t);
             player_toss_stack(p, t, 1);
         }
-        if (n2 == 1) player_toss_stack(p, st_split(cursor, 1), 1);
+        if (n2 == 1) {
+            ItemStack t = st_split(cursor, 1);
+            creative_send_drop(g, &t);
+            player_toss_stack(p, t, 1);
+        }
     }
 }
 
@@ -1496,7 +1571,7 @@ static void creative_draw_tab(ContainerScreen *cs, int tab) {
 }
 
 static void creative_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)g; (void)mx; (void)my; (void)partial;
+    (void)partial;
     CreativeExt *x = cs->ext;
     for (int t = 0; t < 12; t++) if (t != g_selected_tab) creative_draw_tab(cs, t);
     tex_bind(tab_background(g_selected_tab));
@@ -1516,6 +1591,11 @@ static void creative_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, float
     if (tab_has_scrollbar(g_selected_tab))
         gui_draw_tex(sx, sy + (int)((float)(sy2 - sy - 17) * x->scroll), 232 + (creative_needs_scrollbars(x) ? 0 : 12), 0, 12, 15);
     creative_draw_tab(cs, g_selected_tab);
+    /* GuiContainerCreative.drawGuiContainerBackgroundLayer: the inventory tab ends with
+     * GuiInventory.drawEntityOnScreen(guiLeft + 88, guiTop + 45, 20, guiLeft + 88 - mouseX, guiTop + 45 - 30 - mouseY) */
+    if (g_selected_tab == TAB_INVENTORY)
+        render_player_inventory_preview(g->player, cs->left + 88, cs->top + 45, 20,
+                                        (float)(cs->left + 88 - mx), (float)(cs->top + 45 - 30 - my));
 }
 
 static void creative_draw_fg(ContainerScreen *cs, Game *g, int mx, int my) {
@@ -1658,6 +1738,7 @@ static void creative_layout(ContainerScreen *cs, Game *g) {
     textfield_init(&x->search, cs->left + 82, cs->top + 6, 80, FONT_HEIGHT, 50);
     x->search.bordered = 0;
     creative_set_tab(cs, g, keep_tab);
+    creative_detect_and_send(g);   /* inventoryContainer.addListener(CreativeCrafting) runs detectAndSendChanges */
 }
 
 static void creative_init(Screen *s, Game *g) {

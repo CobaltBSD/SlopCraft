@@ -18,6 +18,8 @@
 
 #include "platform.h"
 #include "util.h"
+#include <unistd.h>
+#include <sys/wait.h>
 
 #define EVQ_SIZE 1024
 
@@ -798,6 +800,12 @@ void plat_get_size(int *w, int *h) {
     if (h) *h = X.height;
 }
 
+/* An OpenGL entry point above 1.1 (ARB_vertex_buffer_object); glXGetProcAddressARB resolves both core and
+ * extension names, so no fallback is needed here. */
+void *plat_gl_proc(const char *name) {
+    return (void *)glXGetProcAddressARB((const GLubyte *)name);
+}
+
 void plat_set_vsync(int on) {
     int iv = on ? 1 : 0;
     if (!X.dpy) return;
@@ -972,4 +980,26 @@ void plat_clipboard_set(const char *utf8) {
         X.sel_text = NULL;
     }
     XFlush(X.dpy);
+}
+
+/* OpenGlHelper.openFile / GuiScreen.openWebLink: xdg-open in a detached grandchild (the double fork leaves no zombie),
+ * firefox when xdg-open is not installed. The child only execs; nothing of the game runs in it. */
+int plat_open_url(const char *target) {
+    pid_t pid, st;
+    int status = 0;
+    if (!target || !*target) return 0;
+    pid = fork();
+    if (pid < 0) { log_warn("platform: fork failed, cannot open %s", target); return 0; }
+    if (pid == 0) {
+        pid_t g = fork();
+        if (g == 0) {
+            setsid();
+            execlp("xdg-open", "xdg-open", target, (char *)NULL);
+            execlp("firefox", "firefox", target, (char *)NULL);
+            _exit(127);
+        }
+        _exit(g < 0 ? 1 : 0);
+    }
+    do st = waitpid(pid, &status, 0); while (st < 0 && errno == EINTR);
+    return st == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }

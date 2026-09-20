@@ -85,14 +85,14 @@ From Git Bash, with the bundled llvm-mingw toolchain in \src{tools/}:
 
 \section{Checking the Unix front end from another OS}
 
-The Xlib and sndio code can be type-checked without X11 or sndio installed. \src{build/unixstubs} contains minimal
+The Xlib and sndio code can be type-checked without X11 or sndio installed. \src{tools/unixcheck/stubs} contains minimal
 \texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h} and \texttt{alsa/asoundlib.h} headers, and
-\src{build/unixcheck/*.c} are wrappers that include the real system headers first and then compile the guarded
+\src{tools/unixcheck/*.c} are wrappers that include the real system headers first and then compile the guarded
 bodies against the stubs:
 
 \begin{lstlisting}
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Ibuild/unixstubs build/unixcheck/check_x11.c
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Ibuild/unixstubs build/unixcheck/check_sndio.c
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Itools/unixcheck/stubs tools/unixcheck/check_x11.c
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Itools/unixcheck/stubs tools/unixcheck/check_sndio.c
 \end{lstlisting}
 
 This is a compile check only. It catches signature and constant mistakes; it says nothing about runtime behaviour.

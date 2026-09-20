@@ -620,9 +620,18 @@ static char *cap_key(const char *prefix, const char *color) {
     return xstrdup(buf);
 }
 
+extern void (*g_tile_prepare_save_hook)(Nbt *list);    /* region.c */
+extern void (*g_world_dir_hook)(const char *save_dir);  /* world.c */
+void tile_prepare_save(Nbt *list);                      /* tileentity.c */
+void loot_set_world_dir(const char *save_dir);          /* loot.c */
+
 void item_init(void) {
     if (g_inited) return;
     g_inited = 1;
+    /* the world / chunk code reaches the tile entity and loot code through hooks, so programs that link world.c and
+     * region.c without them (render and particle tests) still link: every program with items installs them here */
+    g_tile_prepare_save_hook = tile_prepare_save;
+    g_world_dir_hook = loot_set_world_dir;
     for (int i = 0; i < 256; i++) g_block_item[i] = -1;
     for (int i = 0; i < COUNT(BLOCK_ITEMS); i++) {
         const BlockItemDef *d = &BLOCK_ITEMS[i];
@@ -729,6 +738,67 @@ int   item_is_block_item(const Item *it) { return it && IS_ITEMBLOCK(XI(it)->typ
 int   item_enchantability(const Item *it) { return it ? XI(it)->enchantability : 0; }
 float item_attack_speed(const Item *it) { return it ? XI(it)->attack_speed : 0.0f; }
 float item_armor_toughness(const Item *it) { return it ? XI(it)->toughness : 0.0f; }
+
+int uuid_from_string(const char *s, int64_t *most, int64_t *least);   /* entity.c: UUID.fromString */
+
+/* EntityEquipmentSlot.getName by EQ_* index */
+const char *equipment_slot_name(int slot) {
+    static const char *const N[6] = {"mainhand", "offhand", "feet", "legs", "chest", "head"};
+    return slot >= 0 && slot < 6 ? N[slot] : "";
+}
+
+static void attr_mod_put(ItemAttrMod *out, int *n, int max, const char *attr, const char *uuid, double amount, int op) {
+    if (*n >= max) return;
+    ItemAttrMod *m = &out[(*n)++];
+    snprintf(m->attr, sizeof m->attr, "%s", attr);
+    uuid_from_string(uuid, &m->most, &m->least);
+    m->amount = amount;
+    m->op = op;
+    m->is_default = 1;
+}
+
+/* ItemStack.getAttributeModifiers(slot): the stack's "AttributeModifiers" list when present (entries with a Slot
+ * other than this one, an empty Name, an Operation outside 0..2 or a zero UUID half are skipped), else
+ * Item.getItemAttributeModifiers (ItemSword / ItemTool / ItemHoe in the main hand, ItemArmor in its own slot). */
+int stack_attribute_modifiers(const ItemStack *s, int slot, ItemAttrMod *out, int max) {
+    int n = 0;
+    if (stack_empty(s)) return 0;
+    const Nbt *list = s->tag ? nbt_get(s->tag, "AttributeModifiers") : NULL;
+    if (list && list->type == TAG_LIST) {
+        for (int i = 0; i < list->count && n < max; i++) {
+            const Nbt *c = list->children[i];
+            if (c->type != TAG_COMPOUND) continue;
+            const Nbt *nm = nbt_get(c, "Name");
+            int op = (int)nbt_int(c, "Operation", 0);
+            if (!nm || nm->type != TAG_STRING || !nm->str || !nm->str[0] || op < 0 || op > 2) continue;   /* readAttributeModifierFromNBT -> null */
+            const Nbt *sl = nbt_get(c, "Slot");
+            if (sl && sl->type == TAG_STRING && strcmp(sl->str ? sl->str : "", equipment_slot_name(slot))) continue;
+            int64_t most = nbt_int(c, "UUIDMost", 0), least = nbt_int(c, "UUIDLeast", 0);
+            if (most == 0 || least == 0) continue;
+            ItemAttrMod *m = &out[n++];
+            snprintf(m->attr, sizeof m->attr, "%s", nbt_string(c, "AttributeName", ""));
+            m->most = most;
+            m->least = least;
+            m->amount = nbt_double(c, "Amount", 0.0);
+            m->op = op;
+            m->is_default = 0;
+        }
+        return n;
+    }
+    const Item *it = item_by_id(s->id);
+    if (!it) return 0;
+    int t = XI(it)->type;
+    if (slot == 0 && t >= T_PICKAXE && t <= T_HOE) {
+        attr_mod_put(out, &n, max, "generic.attackDamage", "CB3F55D3-645C-4F38-A497-9C13A33DB5CF", (double)it->attack_damage, 0);
+        attr_mod_put(out, &n, max, "generic.attackSpeed", "FA233E1C-4180-4865-B01B-BCCE9785ACA3", (double)XI(it)->attack_speed, 0);
+    } else if (t == T_ARMOR && slot == it->armor_slot + 2) {
+        static const char *const ARMOR_UUID[4] = {"845DB27C-C624-495F-8C9F-6020A9A58B6B", "D8499B04-0E66-4726-AB29-64469D734E0D",
+                                                  "9F3D476D-C118-4544-8365-64846904B48E", "2AD3F246-FEE1-4E67-B886-69FD380BB150"};
+        attr_mod_put(out, &n, max, "generic.armor", ARMOR_UUID[it->armor_slot], (double)it->armor_amount, 0);
+        attr_mod_put(out, &n, max, "generic.armorToughness", ARMOR_UUID[it->armor_slot], (double)XI(it)->toughness, 0);
+    }
+    return n;
+}
 
 static const Item *stack_item(const ItemStack *s) {
     if (stack_empty(s)) return item_by_id(0);
@@ -1408,10 +1478,10 @@ static int replaceable_at(World *w, int x, int y, int z) {
 static int meta_of(BState s) { int id; return block_state_to_legacy(s, &id); }
 
 /* EntityPlayer.canPlayerEdit: capabilities.allowEdit (false in adventure/spectator). CanPlaceOn tags are ignored. */
-static int can_edit(World *w, Entity *p) {
-    int gt = w->info.game_type;
-    return gt != 2 && gt != 3;
-}
+/* EntityPlayer.canPlayerEdit(pos, facing, stack) (combat.c): allowEdit, else the stack's CanPlaceOn must list the block
+ * at pos.offset(facing.getOpposite()); each item passes the pos vanilla passes */
+int player_can_edit(Entity *player, int x, int y, int z, int face, const ItemStack *st);
+static int can_edit_at(Entity *p, int x, int y, int z, Facing face) { return player_can_edit(p, x, y, z, (int)face, held()); }
 
 static int no_entity_collision(World *w, const Block *b, BState s, int x, int y, int z, int *has_box) {
     AABB box;
@@ -1438,7 +1508,7 @@ static int use_itemblock(const Item *it, Entity *p, World *w, int x, int y, int 
     if (!b) return 0;
     if (!replaceable_at(w, x, y, z)) { x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face]; }
     ItemStack *st = held();
-    if (stack_empty(st) || !can_edit(w, p) || !may_place(w, b, x, y, z, 0, face)) return -1;
+    if (stack_empty(st) || !can_edit_at(p, x, y, z, face) || !may_place(w, b, x, y, z, 0, face)) return -1;
     int meta = it->cls->metadata(it, st->damage);
     BState s = b->cls->state_for_placement(b, w, x, y, z, face, hx, hy, hz, meta, p);
     if (world_set_state(w, x, y, z, s, 11)) {
@@ -1477,7 +1547,7 @@ static int use_slab(const Item *it, Entity *p, World *w, int x, int y, int z, in
     ItemStack *st = held();
     if (!it->block) return 0;
     int single = it->block->id, dbl = XI(it)->arg;
-    if (stack_empty(st) || !can_edit(w, p)) return -1;
+    if (stack_empty(st) || !can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
     int variant = slab_item_variant(single, st->damage);
     BState here = world_get_state(w, x, y, z);
     if (BS_ID(here) == single) {
@@ -1498,7 +1568,7 @@ static int use_slab(const Item *it, Entity *p, World *w, int x, int y, int z, in
 
 static int use_snow(const Item *it, Entity *p, World *w, int x, int y, int z, int hand, Facing face, float hx, float hy, float hz) {
     ItemStack *st = held();
-    if (stack_empty(st) || !can_edit(w, p)) return -1;
+    if (stack_empty(st) || !can_edit_at(p, x, y, z, face)) return -1;
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
     int px = x, py = y, pz = z;
@@ -1548,7 +1618,7 @@ static int use_special(const Item *it, Entity *p, World *w, int x, int y, int z,
     if (!b) return 0;
     if (!replaceable_at(w, x, y, z)) { x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face]; }
     ItemStack *st = held();
-    if (stack_empty(st) || !can_edit(w, p) || !may_place(w, b, x, y, z, 0, face)) return -1;
+    if (stack_empty(st) || !can_edit_at(p, x, y, z, face) || !may_place(w, b, x, y, z, 0, face)) return -1;
     BState s = b->cls->state_for_placement(b, w, x, y, z, face, hx, hy, hz, 0, p);
     if (!world_set_state(w, x, y, z, s, 11)) return -1;
     s = world_get_state(w, x, y, z);
@@ -1587,7 +1657,7 @@ static int use_door(const Item *it, Entity *p, World *w, int x, int y, int z, Fa
     if (!door || face != FACE_UP) return -1;
     if (!replaceable_at(w, x, y, z)) y++;
     ItemStack *st = held();
-    if (!can_edit(w, p) || !door->cls->can_place_at(door, w, x, y, z)) return -1;
+    if (!can_edit_at(p, x, y, z, face) || !door->cls->can_place_at(door, w, x, y, z)) return -1;
     Facing f = facing_from_yaw(p->rotationYaw);
     int dx = FACE_DX[f], dz = FACE_DZ[f];
     int hinge = (dx < 0 && hz < 0.5f) || (dx > 0 && hz > 0.5f) || (dz < 0 && hx > 0.5f) || (dz > 0 && hx < 0.5f);
@@ -1613,7 +1683,7 @@ static int use_bed(Entity *p, World *w, int x, int y, int z, Facing face) {
     Facing f = HORIZONTAL[floor_i((double)(p->rotationYaw * 4.0f / 360.0f) + 0.5) & 3];
     int x2 = x + FACE_DX[f], z2 = z + FACE_DZ[f];
     ItemStack *st = held();
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x, y, z, face) || !can_edit_at(p, x2, y, z2, face)) return -1;
     const Block *other = blk_at(w, x2, y, z2);
     int other_repl = other->cls->is_replaceable(other, w, x2, y, z2);
     int ok1 = here_repl || world_is_air(w, x, y, z);
@@ -1641,7 +1711,7 @@ static int use_sign_like(Entity *p, World *w, int x, int y, int z, Facing face, 
     if (face == FACE_DOWN || (!b->material->solid && !repl) || (repl && face != FACE_UP)) return -1;
     x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
     ItemStack *st = held();
-    if (!can_edit(w, p) || !standing->cls->can_place_at(standing, w, x, y, z)) return -1;
+    if (!can_edit_at(p, x, y, z, face) || !standing->cls->can_place_at(standing, w, x, y, z)) return -1;
     if (w->is_remote) return 1;
     if (repl) y--;
     if (face == FACE_UP) {
@@ -1666,7 +1736,7 @@ static int use_skull(Entity *p, World *w, int x, int y, int z, Facing face) {
         x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
     }
     ItemStack *st = held();
-    if (!can_edit(w, p) || !skull->cls->can_place_at(skull, w, x, y, z)) return -1;
+    if (!can_edit_at(p, x, y, z, face) || !skull->cls->can_place_at(skull, w, x, y, z)) return -1;
     if (w->is_remote) return 1;
     world_set_state(w, x, y, z, bs_with(skull->default_state, &PROP_FACING, (int)face), 11);
     int rot = face == FACE_UP ? floor_i((double)(p->rotationYaw * 16.0f / 360.0f) + 0.5) & 15 : 0;
@@ -1679,7 +1749,7 @@ static int use_skull(Entity *p, World *w, int x, int y, int z, Facing face) {
 /* ------------------------------------------------------------------ farming / tools */
 static int use_seeds(const Item *it, Entity *p, World *w, int x, int y, int z, Facing face, int flags) {
     const Block *crop = block_or_null(XI(it)->arg);
-    if (!crop || face != FACE_UP || !can_edit(w, p) || BS_ID(world_get_state(w, x, y, z)) != XI(it)->arg2 || !world_is_air(w, x, y + 1, z))
+    if (!crop || face != FACE_UP || !can_edit_at(p, x, y + 1, z, face) || BS_ID(world_get_state(w, x, y, z)) != XI(it)->arg2 || !world_is_air(w, x, y + 1, z))
         return -1;
     world_set_state(w, x, y + 1, z, crop->default_state, flags);
     shrink(held(), 1);
@@ -1695,7 +1765,7 @@ static void hoe_till(Entity *p, World *w, int x, int y, int z, BState s) {
 }
 
 static int use_hoe(Entity *p, World *w, int x, int y, int z, Facing face) {
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
     BState s = world_get_state(w, x, y, z);
     int id = BS_ID(s);
     const Block *farmland = block_or_null(60);
@@ -1712,7 +1782,7 @@ static int use_hoe(Entity *p, World *w, int x, int y, int z, Facing face) {
 
 static int use_spade(Entity *p, World *w, int x, int y, int z, Facing face) {
     const Block *path = block_or_null(208);
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
     if (face == FACE_DOWN || blk_material(world_get_state(w, x, y + 1, z)) != &MAT_AIR || BS_ID(world_get_state(w, x, y, z)) != 2 || !path)
         return 0;
     sound_at(w, x, y, z, "item.shovel.flatten", CAT_BLOCKS, 1.0f, 1.0f);
@@ -1732,7 +1802,7 @@ static void ignite(World *w, int x, int y, int z, int flags) {
 
 static int use_flint(Entity *p, World *w, int x, int y, int z, Facing face) {
     x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x, y, z, face)) return -1;
     if (blk_material(world_get_state(w, x, y, z)) == &MAT_AIR) {
         float pitch = jr_next_float(&w->rand) * 0.4f + 0.8f;
         sound_at(w, x, y, z, "item.flintandsteel.use", CAT_BLOCKS, 1.0f, pitch);
@@ -1745,7 +1815,7 @@ static int use_flint(Entity *p, World *w, int x, int y, int z, Facing face) {
 static int use_fireball(Entity *p, World *w, int x, int y, int z, Facing face) {
     if (w->is_remote) return 1;
     x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x, y, z, face)) return -1;
     if (blk_material(world_get_state(w, x, y, z)) == &MAT_AIR) {
         float a = jr_next_float(&w->rand), b = jr_next_float(&w->rand);
         sound_at(w, x, y, z, "item.firecharge.use", CAT_BLOCKS, 1.0f, (a - b) * 0.2f + 1.0f);
@@ -1759,7 +1829,7 @@ static int use_redstone(Entity *p, World *w, int x, int y, int z, Facing face) {
     const Block *wire = block_or_null(55);
     if (!wire) return 0;
     if (!replaceable_at(w, x, y, z)) { x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face]; }
-    if (!(can_edit(w, p) && may_place(w, blk_at(w, x, y, z), x, y, z, 0, face) && wire->cls->can_place_at(wire, w, x, y, z))) return -1;
+    if (!(can_edit_at(p, x, y, z, face) && may_place(w, blk_at(w, x, y, z), x, y, z, 0, face) && wire->cls->can_place_at(wire, w, x, y, z))) return -1;
     world_set_state(w, x, y, z, wire->default_state, 3);
     shrink(held(), 1);
     return 1;
@@ -1767,7 +1837,7 @@ static int use_redstone(Entity *p, World *w, int x, int y, int z, Facing face) {
 
 static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float hx, float hy, float hz) {
     ItemStack *st = held();
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
     int dd = (st->damage >= 0 && st->damage < 16) ? st->damage : 0;  /* EnumDyeColor.byDyeDamage */
     if (dd == 15) {  /* white: bone meal */
         if (block_try_bonemeal(w, x, y, z, &w->rand)) {
@@ -1800,10 +1870,10 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
 int block_end_portal_try_create(World *w, int x, int y, int z);   /* block_patterns.c: BlockPattern portalShape */
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* blocks_redstone.c */
 
-static int use_ender_eye(Entity *p, World *w, int x, int y, int z) {
+static int use_ender_eye(Entity *p, World *w, int x, int y, int z, Facing face) {
     BState s = world_get_state(w, x, y, z);
     ItemStack *st = held();
-    if (!can_edit(w, p) || BS_ID(s) != 120 || (meta_of(s) & 4)) return -1;
+    if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face) || BS_ID(s) != 120 || (meta_of(s) & 4)) return -1;
     if (w->is_remote) return 1;
     world_set_state(w, x, y, z, block_state_from_legacy(120, meta_of(s) | 4), 2);
     world_update_comparator_output(w, x, y, z, bs_block(s));   /* World.updateComparatorOutputLevel */
@@ -1857,7 +1927,7 @@ static int ic_on_item_use(const Item *it, Entity *p, World *w, int x, int y, int
     case T_FIREBALL: return use_fireball(p, w, x, y, z, face);
     case T_REDSTONE: return use_redstone(p, w, x, y, z, face);
     case T_DYE: return use_dye(p, w, x, y, z, face, hx, hy, hz);
-    case T_ENDEREYE: return use_ender_eye(p, w, x, y, z);
+    case T_ENDEREYE: return use_ender_eye(p, w, x, y, z, face);
     case T_RECORD: return use_record(p, w, x, y, z);
     default: return 0;  /* PASS (minecart, painting, item frame, armor stand, end crystal, spawn egg, lead: stubbed) */
     }
@@ -1933,7 +2003,7 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
     RayHit h = player_ray_trace_liquid(p, empty);
     if (h.type != HIT_BLOCK) return 0;
     if (empty) {
-        if (!can_edit(w, p)) return -1;
+        if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return -1;
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER)) {
             world_set_state(w, h.x, h.y, h.z, BS_AIR, 11);
             world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "item.bucket.fill", CAT_PLAYERS, 1.0f, 1.0f);
@@ -1950,7 +2020,7 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
     }
     int x = h.x, y = h.y, z = h.z;
     if (!(replaceable_at(w, x, y, z) && h.face == FACE_UP)) { x += FACE_DX[h.face]; y += FACE_DY[h.face]; z += FACE_DZ[h.face]; }
-    if (!can_edit(w, p)) return -1;
+    if (!can_edit_at(p, x, y, z, h.face)) return -1;
     if (bucket_place(it, w, x, y, z)) {
         if (!entity_is_creative(p)) replace_held(st, stack_make(325, 1, 0));
         return 1;
@@ -1963,7 +2033,7 @@ static int rc_lilypad(const Item *it, World *w, Entity *p, int hand) {
     const Block *lily = block_or_null(111);
     RayHit h = player_ray_trace_liquid(p, 1);
     if (h.type != HIT_BLOCK) return 0;
-    if (!can_edit(w, p) || !lily) return -1;
+    if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face) || !lily) return -1;
     if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER) && world_is_air(w, h.x, h.y + 1, h.z)) {
         world_set_state(w, h.x, h.y + 1, h.z, lily->default_state, 11);
         if (!entity_is_creative(p)) shrink(st, 1);
@@ -1976,7 +2046,7 @@ static int rc_lilypad(const Item *it, World *w, Entity *p, int hand) {
 static int rc_bottle(World *w, Entity *p) {
     RayHit h = player_ray_trace_liquid(p, 1);
     if (h.type != HIT_BLOCK) return 0;
-    if (!can_edit(w, p)) return 0;
+    if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return 0;
     if (blk_material(world_get_state(w, h.x, h.y, h.z)) != &MAT_WATER) return 0;
     world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "item.bottle.fill", CAT_NEUTRAL, 1.0f, 1.0f);
     ItemStack n = stack_make(373, 1, 0);

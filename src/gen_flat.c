@@ -273,7 +273,7 @@ int flat_biome(const char *options) {
     FlatGen tmp;
     flat_parse(&tmp, options);
     gen_biomes_init();
-    return biome_valid(tmp.biome) ? tmp.biome : BIOME_PLAINS;
+    return biome_valid(tmp.biome) ? tmp.biome : BIOME_OCEAN;   /* Biome.getBiome(id, Biomes.DEFAULT): DEFAULT = OCEAN */
 }
 
 void flat_init(ChunkGenerator *g) {

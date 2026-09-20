@@ -326,15 +326,10 @@ static void zombie_tick(Entity *e) {
     living_tick(e);
 }
 
-/* new AttributeModifier(name, -0.05f, 0) on SPAWN_REINFORCEMENTS_CHANCE (a fresh random UUID each time). Only
- * MAX_ATTR_MODS modifiers fit, so once the list is full further charges are summed into an existing charge of the
- * same name - the attribute value stays the same as vanilla's growing list. */
+/* new AttributeModifier(name, -0.05f, 0) on SPAWN_REINFORCEMENTS_CHANCE (a fresh random UUID each time); every
+ * charge stays a separate saved modifier (audit: charges past the eighth were merged into one) */
 static void zombie_reinforcement_charge(Entity *e, const char *name) {
     const double amount = (double)-0.05f;
-    Attr *at = &e->lv->attr[ATTR_SPAWN_REINFORCEMENTS];
-    if (at->mod_count >= MAX_ATTR_MODS)
-        for (int i = 0; i < at->mod_count; i++)
-            if (!strcmp(at->mods[i].name, name)) { at->mods[i].amount += amount; return; }
     int64_t m, l;
     living_random_uuid(&m, &l);
     living_add_modifier(e, ATTR_SPAWN_REINFORCEMENTS, m, l, name, amount, 0, 1);
@@ -350,7 +345,7 @@ static int zombie_reinforcement_offset(JRandom *r) {
 static int zombie_attack_from(Entity *e, const DamageSource *s, float amount) {
     if (is_pigman(e)) {
         /* EntityPigZombie.attackEntityFrom, then super (EntityZombie) - pigmen use the reinforcement code as well */
-        if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+        if (entity_invulnerable_to(e, s)) return 0;
         if (s->source && s->source->kind == ENT_PLAYER) pigman_become_angry(e, s->source);
     }
     if (!living_attack_from(e, s, amount)) return 0;
@@ -843,15 +838,12 @@ static int skeleton_attack_as_mob(Entity *e, Entity *target) {
     return ok;
 }
 
-/* item pickup ends in setItemStackToSlot, whose AbstractSkeleton override re-runs setCombatTask for the MAINHAND
- * slot only (a picked-up helmet must not reset a running bow task) */
-static void skeleton_set_slot_hook(Entity *e, Entity *item) {
-    ItemStack *mh = living_slot(e, EQ_MAINHAND);
-    ItemStack before = *mh;
-    living_update_equipment_default(e, item);
-    mh = living_slot(e, EQ_MAINHAND);
-    if (mh->id != before.id || mh->count != before.count || mh->damage != before.damage || mh->tag != before.tag)
-        skeleton_set_combat_task(e);
+/* AbstractSkeleton.setItemStackToSlot: every MAINHAND store on the server re-runs setCombatTask (spawn equipment, item
+ * pickup, /replaceitem, the skeleton trap riders); other slots do not (a helmet must not reset a running bow task).
+ * audit: was hooked on item pickup only, so /replaceitem kept the old task */
+static void skeleton_set_slot_hook(Entity *e, int slot, const ItemStack *st) {
+    (void)st;
+    if (slot == EQ_MAINHAND && e->world && !e->world->is_remote) skeleton_set_combat_task(e);
 }
 
 static void skeleton_read(Entity *e, const Nbt *t) { (void)t; skeleton_set_combat_task(e); }
@@ -886,7 +878,7 @@ static void skeleton_on_death(Entity *e, const DamageSource *s) {
 #define SKELETON_VT_BASE \
     .construct = skeleton_construct, .tick = skeleton_tick, .living_update = skeleton_living_update, \
     .on_initial_spawn = skeleton_initial, .ranged_attack = skeleton_ranged, .attack_entity_as_mob = skeleton_attack_as_mob, \
-    .update_equipment_from_item = skeleton_set_slot_hook, .read_nbt = skeleton_read, .eye_height = skeleton_eye, \
+    .on_set_slot = skeleton_set_slot_hook, .read_nbt = skeleton_read, .eye_height = skeleton_eye, \
     .y_offset = skeleton_y_offset, .creature_attribute = undead_attr, .ambient_sound = skeleton_ambient, \
     .hurt_sound = skeleton_hurt, .death_sound = skeleton_death, .step_sound = skeleton_step, .loot_table = skeleton_loot, \
     .get_int = skeleton_get_int, .on_death = skeleton_on_death
@@ -1398,7 +1390,7 @@ static void enderman_update_ai(Entity *e) {
 
 /* Entity.isEntityInvulnerable */
 static int invulnerable_to(const Entity *e, const DamageSource *s) {
-    return e->invulnerable && s->type != DMG_OUT_OF_WORLD && !(s->flags & DS_CREATIVE);
+    return entity_invulnerable_to(e, s);
 }
 /* instanceof EntityDamageSourceIndirect: arrow, thrown, fireball/onFire, indirectMagic, causeIndirectDamage (spit) */
 static int ds_is_indirect(const DamageSource *s) {
@@ -1483,7 +1475,18 @@ static int enderman_set_int(Entity *e, const char *k, int v) {
         END(e)->carried = BS_ID(s) == 0 ? 0 : s;
         return 1;
     }
-    if (!strcmp(k, "enderman.screaming")) { END(e)->screaming = v != 0; return 1; }
+    if (!strcmp(k, "enderman.screaming")) {
+        EndermanData *d = END(e);
+        d->screaming = v != 0;
+        /* EntityEnderman.notifyDataManagerChange(SCREAMING) on a client: playEndermanSound (400-tick cooldown) */
+        if (d->screaming && e->world && e->world->is_remote && e->ticksExisted >= d->last_creepy_sound + 400) {
+            d->last_creepy_sound = e->ticksExisted;
+            if (!e->silent)
+                world_play_sound(e->world, NULL, e->posX, e->posY + (double)entity_get_eye_height(e), e->posZ, "entity.endermen.stare",
+                                 SC_HOSTILE, 2.5f, 1.0f);
+        }
+        return 1;
+    }
     return 0;
 }
 const EntityVT ENDERMAN_VT = {
@@ -2066,6 +2069,15 @@ static int is_magma(const Entity *e) { return entity_is_type(e, "magma_cube"); }
 
 static void slime_set_size(Entity *e, int size, int reset_health) {
     SlimeData *d = SLD(e);
+    if (size != d->size) {
+        /* EntityDataManager.set -> EntitySlime.notifyDataManagerChange (server and client, only on a real change):
+         * the body snaps to the head yaw and a slime in water may splash */
+        d->size = size;
+        entity_set_size(e, 0.51000005f * (float)size, 0.51000005f * (float)size);
+        e->rotationYaw = e->rotationYawHead;
+        e->renderYawOffset = e->rotationYawHead;
+        if (e->inWater && jr_next_int_n(R(e), 20) == 0) entity_do_water_splash(e);
+    }
     d->size = size;
     entity_set_size(e, 0.51000005f * (float)size, 0.51000005f * (float)size);
     entity_set_position(e, e->posX, e->posY, e->posZ);

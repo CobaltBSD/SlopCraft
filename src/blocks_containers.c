@@ -694,6 +694,9 @@ static void banner_remove_last_pattern(ItemStack *st) {  /* TileEntityBanner.rem
     }
 }
 
+void stat_add(struct Player *p, const char *name, int amount);   /* stats.c: EntityPlayer.addStat */
+static void block_stat(Entity *e, const char *name) { if (e && e->kind == ENT_PLAYER && e->player) stat_add(e->player, name, 1); }
+
 static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *p, int hand, Facing f, float hx, float hy, float hz) {
     UNUSED(f, hx, hy, hz);
     ItemStack *st = player_held_item(p, hand);
@@ -703,6 +706,7 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
     if (item == IT_WATER_BUCKET) {
         if (n < 3 && !w->is_remote) {
             if (!creative) player_set_held_item(p, hand, stack_make(IT_BUCKET, 1, 0));
+            block_stat(p, "stat.cauldronFilled");
             cauldron_set_level(b, w, x, y, z, s, 3);
             world_play_sound(w, NULL, sx, sy, sz, "item.bucket.empty", CAT_BLOCKS, 1.0f, 1.0f);
         }
@@ -714,6 +718,7 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
                 st->count--;
                 give_or_drop(p, hand, st, stack_make(IT_WATER_BUCKET, 1, 0));
             }
+            block_stat(p, "stat.cauldronUsed");
             cauldron_set_level(b, w, x, y, z, s, 0);
             world_play_sound(w, NULL, sx, sy, sz, "item.bucket.fill", CAT_BLOCKS, 1.0f, 1.0f);
         }
@@ -725,6 +730,7 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
                 ItemStack potion = stack_make(IT_POTION, 1, 0);
                 potion.tag = nbt_new(TAG_COMPOUND, "");
                 nbt_set_string(potion.tag, "Potion", "minecraft:water");
+                block_stat(p, "stat.cauldronUsed");
                 st->count--;
                 give_or_drop(p, hand, st, potion);
             }
@@ -735,7 +741,10 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
     }
     if (item == IT_POTION && is_water_potion(st)) {
         if (n < 3 && !w->is_remote) {
-            if (!creative) player_set_held_item(p, hand, stack_make(IT_GLASS_BOTTLE, 1, 0));
+            if (!creative) {
+                block_stat(p, "stat.cauldronUsed");
+                player_set_held_item(p, hand, stack_make(IT_GLASS_BOTTLE, 1, 0));
+            }
             world_play_sound(w, NULL, sx, sy, sz, "item.bottle.empty", CAT_BLOCKS, 1.0f, 1.0f);
             cauldron_set_level(b, w, x, y, z, s, n + 1);
         }
@@ -747,6 +756,7 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
         if (color && color->type == TAG_INT) {   /* ItemArmor.hasColor */
             nbt_remove(display, "color");
             cauldron_set_level(b, w, x, y, z, s, n - 1);
+            block_stat(p, "stat.armorCleaned");
             return 1;
         }
     }
@@ -755,6 +765,7 @@ static int cauldron_activated(const Block *b, World *w, int x, int y, int z, BSt
             ItemStack copy = stack_copy(st);
             copy.count = 1;
             banner_remove_last_pattern(&copy);
+            block_stat(p, "stat.bannerCleaned");
             if (!creative) {
                 st->count--;
                 cauldron_set_level(b, w, x, y, z, s, n - 1);
@@ -968,7 +979,7 @@ static void bed_drop(World *w, int x, int y, int z, BState s) {
     if (color < 0 && g_bed_harvest.w == w && g_bed_harvest.x == x && g_bed_harvest.y == y && g_bed_harvest.z == z)
         color = g_bed_harvest.color;
     g_bed_harvest.w = NULL;
-    block_spawn_as_entity(w, x, y, z, stack_make(IT_BED, 1, color >= 0 ? color : 14));
+    block_spawn_as_entity(w, x, y, z, stack_make(IT_BED, 1, color < 0 ? 14 : color < 16 ? color : 0));   /* EnumDyeColor.byMetadata */
 }
 /* called from block_drop_as_item (blocks_terrain.c) for every BlockBed drop */
 void block_bed_drop(World *w, int x, int y, int z, BState s) { if (!w->is_remote) bed_drop(w, x, y, z, s); }
@@ -1194,6 +1205,15 @@ static int banner_pick(const Block *b, World *w, int x, int y, int z, BState s, 
     stack_free(&st);
     return id;
 }
+/* BlockBanner.getItem: TileEntityBanner.getItem's patterns and custom name */
+static Nbt *banner_pick_tag(const Block *b, World *w, int x, int y, int z, BState s) {
+    UNUSED(b, s);
+    ItemStack st = tile_banner_item(w, x, y, z);
+    Nbt *tag = st.tag;
+    st.tag = NULL;
+    stack_free(&st);
+    return tag;
+}
 static void banner_drop(const Block *b, World *w, int x, int y, int z, BState s) {
     ItemStack st = tile_banner_item(w, x, y, z);
     if (stack_empty(&st)) block_drop_as_item(b, w, x, y, z, s, 0);
@@ -1227,7 +1247,7 @@ static AABB wall_banner_bb(const Block *b, BState s, World *w, int x, int y, int
 #define BANNER_COMMON \
     .is_opaque_cube = no, .is_full_cube = no, .render_type = render_invisible, .collision_box = no_collision, \
     .face_shape = shape_undefined, .is_passable = passable, .model_location = no_model, .can_place_at = sign_can_place, \
-    .item_dropped = banner_item_dropped, .pick_item = banner_pick, .event_received = container_event
+    .item_dropped = banner_item_dropped, .pick_item = banner_pick, .pick_tag = banner_pick_tag, .event_received = container_event
 
 static const BlockClass STANDING_BANNER = {
     .java_name = "BlockBannerStanding", BANNER_COMMON,
@@ -1263,6 +1283,7 @@ static int flower_pot_activated(const Block *b, World *w, int x, int y, int z, B
     if (cur == 0) {
         if (!can_be_potted(st)) return 0;
         tile_flower_pot_set(w, x, y, z, st->id, st->damage);
+        block_stat(p, "stat.flowerPotted");
         if (!entity_is_creative(p)) st->count--;
     } else {
         give_or_drop(p, hand, st, stack_make(cur, 1, dmg));

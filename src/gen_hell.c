@@ -172,6 +172,10 @@ Chunk *hell_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     if (g->map_features) structs_generate(g, w, cx, cz, p);
     Chunk *c = gen_chunk_from_primer(p, cx, cz);
     memset(c->biomes, BIOME_HELL, sizeof c->biomes);
+    /* ChunkGeneratorHell.generateChunk ends with chunk.resetRelightChecks(). The Nether has no sky light and
+     * Chunk.checkLight does nothing without it, so the terrain's lava, fire and glowstone are lit only by the
+     * relight sweep WorldServer.updateBlocks drives from this queue. */
+    c->queued_light_checks = 0;
     free(p);
     return c;
 }

@@ -73,6 +73,9 @@ MapData *maps_data_for_stack(World *w, ItemStack *st);
 /* ItemMap.setupNewMap: returns a filled_map stack with a new id */
 ItemStack maps_setup_new_map(World *w, double x, double z, int scale, int tracking, int unlimited);
 void     maps_save_all(World *w);                          /* MapStorage.saveAllData (dirty maps) */
+/* [entities] ItemMap.renderBiomePreviewMap and MapData.addTargetDecoration (explorer maps sold by cartographers) */
+void     maps_render_biome_preview(World *w, ItemStack *st);
+void     maps_add_target_decoration(ItemStack *st, int x, int z, const char *key, int type);
 void     maps_free(World *w);                              /* saves, then drops all maps of this save dir (and textures) */
 
 /* ---- ItemMap behaviour ---- */

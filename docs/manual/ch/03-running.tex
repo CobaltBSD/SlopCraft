@@ -4,7 +4,8 @@
 \section{Game directory}
 
 The client expects the vanilla layout. By default the game directory is \texttt{<root>/1.12.2}, where \texttt{root}
-is the directory containing the client jar tree, and holds \texttt{saves/}, \texttt{options.txt},
+is the directory containing \texttt{resources/} (the default resources) and \texttt{assets/} (the asset index),
+and the game directory holds \texttt{saves/}, \texttt{options.txt},
 \texttt{screenshots/} and the rest exactly as the Java client leaves them. \texttt{--root} and \texttt{--gamedir}
 override both halves, which is how the test worlds under \src{build/testgame} are kept separate from real saves.
 
@@ -15,8 +16,9 @@ override both halves, which is how the test worlds under \src{build/testgame} ar
 \textbf{Flag} & \textbf{Effect} \\
 \midrule
 \endhead
-\texttt{--root DIR}            & directory holding the jar tree (default: next to the executable) \\
+\texttt{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: found next to the executable) \\
 \texttt{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
+\texttt{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
 \texttt{--world NAME}          & open a save immediately instead of the main menu \\
 \texttt{--new-world NAME SEED} & create a world and open it \\
 \texttt{--exec "/command"}     & run a command after the world loads (repeatable) \\

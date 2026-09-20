@@ -107,6 +107,24 @@ static void notify_pattern(const Pattern *p, World *w, const PatternMatch *m) {
 static const Pattern SNOWMAN = {{"^", "#", "#"}, 1, 3, ID_SNOW, 0, 0};
 static const Pattern GOLEM = {{"~^~", "###", "~#~"}, 3, 3, 42 /* iron_block */, 0, 0};
 static const Pattern WITHER = {{"^^^", "###", "~#~"}, 3, 3, ID_SOUL_SAND, 1, 0};
+/* the base patterns of canDispenserPlace: ' ' matches anything (FactoryBlockPattern's default symbol) */
+static const Pattern SNOWMAN_BASE = {{" ", "#", "#"}, 1, 3, ID_SNOW, 0, 0};
+static const Pattern GOLEM_BASE = {{"~ ~", "###", "~#~"}, 3, 3, 42, 0, 0};
+static const Pattern WITHER_BASE = {{"   ", "###", "~#~"}, 3, 3, ID_SOUL_SAND, 0, 0};
+
+/* BlockPumpkin.canDispenserPlace: a snow golem or iron golem base (without the head) matches at pos */
+int block_pumpkin_can_dispenser_place(World *w, int x, int y, int z) {
+    PatternMatch m;
+    return pattern_match(&SNOWMAN_BASE, w, x, y, z, &m) || pattern_match(&GOLEM_BASE, w, x, y, z, &m);
+}
+/* BlockSkull.canDispenserPlace: a wither skeleton skull at y >= 2, not peaceful, and the wither base (soul sand T
+ * with air corners, the skull row anything) matches at pos */
+int block_skull_can_dispenser_place(World *w, int x, int y, int z, int skull_meta) {
+    PatternMatch m;
+    if (skull_meta != 1 || y < 2 || w->info.difficulty == 0 || w->is_remote) return 0;
+    return pattern_match(&WITHER_BASE, w, x, y, z, &m);
+}
+
 /* BlockEndPortalFrame.getOrCreatePortalShape: the facings are absolute, so the only horizontal fit of a ring whose
  * frames all face its centre is forwards = DOWN, up = SOUTH (the 'v' row is the south side, '>' the east side). */
 static const Pattern END_PORTAL = {{".vvv.", ">...<", ">...<", ">...<", ".^^^."}, 5, 5, 0, 0, 1};   /* "?" in vanilla */

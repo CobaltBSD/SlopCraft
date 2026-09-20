@@ -45,7 +45,8 @@ static int biome_avg(World *w, int x, int y, int z, int (*fn)(World *, int, int,
 
 /* ColorizerGrass.getGrassColor(0.5, 1.0): pixel (127,127) of textures/colormap/grass.png */
 static int grass_color_default(void) {
-    static int cached = -2;
+    static int cached = -2, cached_gen = -1;
+    if (cached_gen != assets_generation()) { cached = -2; cached_gen = assets_generation(); }   /* [gui] packs changed */
     if (cached == -2) {
         int w = 0, h = 0;
         uint8_t *px = assets_load_png("minecraft", "textures/colormap/grass.png", &w, &h);

@@ -4,9 +4,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <sys/timeb.h>
 #endif
+
+/* System.currentTimeMillis */
+int64_t util_wall_millis(void) {
+#ifdef _WIN32
+    struct __timeb64 tb;
+    _ftime64(&tb);
+    return (int64_t)tb.time * 1000 + tb.millitm;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return (int64_t)time(NULL) * 1000;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
 
 static void vlog(const char *prefix, const char *fmt, va_list ap) {
     fputs(prefix, stderr);
@@ -55,6 +70,25 @@ int dir_create(const char *path) {
 #else
     return mkdir(path, 0755) == 0;
 #endif
+}
+
+/* File.mkdirs: creates every missing component, not just the last one, and succeeds if the directory is already
+ * there. dir_create alone cannot make <world>/DIM-1/region, whose parent does not exist either. */
+int dir_create_all(const char *path) {
+    char buf[1900];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/' && *p != '\\') continue;
+        char c = *p;
+        *p = 0;
+        /* an empty leading component ("/usr") or a bare drive ("C:") is a root, not something to create */
+        if (p > buf + 1 && !(p == buf + 2 && buf[1] == ':') && !file_exists(buf) && !dir_create(buf)) {
+            *p = c;
+            return 0;
+        }
+        *p = c;
+    }
+    return file_exists(buf) || dir_create(buf);
 }
 
 void buf_reserve(Buf *b, size_t extra) {

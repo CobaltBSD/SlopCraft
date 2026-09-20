@@ -1,0 +1,162 @@
+/* server_internal.h - declarations shared by the server_*.c files (see server.h for the overview). */
+#ifndef SC_SERVER_INTERNAL_H
+#define SC_SERVER_INTERNAL_H
+
+#include "server.h"
+#include "entity_internal.h"
+#include "events.h"
+
+/* entry points of other modules without a public prototype (project convention: local prototypes) */
+Nbt *nbt_clone(const Nbt *t);                                  /* item.c */
+void nbt_remove(Nbt *c, const char *name);                     /* entity.c */
+Nbt *tile_get(World *w, int x, int y, int z);                  /* tileentity.c */
+Nbt *tile_get_or_create(World *w, int x, int y, int z);        /* tileentity.c */
+void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c */
+const char *i18n(const char *key);                             /* gui.c */
+void world_random_ticks(World *w, int pcx, int pcz, int radius);   /* world.c */
+void tile_furnaces_tick(World *w);                             /* tile_tick.c */
+void tile_entities_tick(World *w);
+void player_wake_up(Player *p);                                /* player.c / blocks */
+
+/* ChatType */
+enum { CHAT_CHAT = 0, CHAT_SYSTEM = 1, CHAT_GAME_INFO = 2 };
+
+/* Block.BLOCK_STATE_IDS (id << 4 | meta) and Block.getStateId (id | meta << 12) */
+int  sv_state_id(BState s);
+int  sv_block_state_id(BState s);
+int  sv_dim_index(int dim);
+World *sv_world(int dim);                                      /* the server's world of a dimension (NULL: not open) */
+World *sv_world_open(int dim);                                 /* opens it on demand */
+
+/* ------------------------------------------------------------------ server_chunks.c (PlayerChunkMap) */
+void sv_chunkmap_init(World *w, int view);
+void sv_chunkmap_free(World *w);
+void sv_chunkmap_rebind(World *old_w, World *new_w);
+void sv_chunkmap_add_player(ServerPlayer *sp);
+void sv_chunkmap_remove_player(ServerPlayer *sp, World *w);
+void sv_chunkmap_update_moving(ServerPlayer *sp);
+int  sv_chunkmap_watching(ServerPlayer *sp, World *w, int cx, int cz);
+int  sv_chunkmap_contains(World *w, int cx, int cz);
+void sv_chunkmap_set_view(World *w, int n);
+void sv_chunkmap_block_changed(World *w, int x, int y, int z);
+void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b);
+void sv_chunkmap_tick(World *w, double gen_budget_seconds);
+int  sv_chunkmap_near_player(World *w, int cx, int cz, int radius);
+int  sv_chunkmap_player_count(World *w);
+void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
+Nbt *sv_tile_update_tag(const Nbt *te);
+int  sv_tile_update_packet(Buf *b, World *w, int x, int y, int z);
+void sv_send_block_change(ServerPlayer *sp, World *w, int x, int y, int z);
+void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z);
+
+/* ------------------------------------------------------------------ server_track.c (EntityTracker) */
+void sv_track_init(World *w);
+void sv_track_free(World *w);
+void sv_track_tick(World *w);                                  /* EntityTracker.tick (+ new / removed entities) */
+void sv_track_player_added(ServerPlayer *sp);                  /* track(player) */
+void sv_track_player_removed(ServerPlayer *sp, World *w);      /* untrack + removePlayerFromTrackers */
+void sv_track_chunk_sent(ServerPlayer *sp, World *w, int cx, int cz);   /* sendLeashedEntitiesInChunk */
+void sv_track_send_to_tracking(Entity *e, int id, const Buf *b, int and_self);
+int  sv_track_is_tracking(ServerPlayer *sp, Entity *e);
+void sv_track_update_visibility(ServerPlayer *sp);             /* updateVisibility */
+void sv_track_set_view(World *w, int view);
+void sv_track_flush_removals(ServerPlayer *sp);                /* EntityPlayerMP.entityRemoveQueue */
+/* entity packets */
+void sv_write_metadata(Buf *b, Entity *e, int all);            /* EntityDataManager entries + 0xFF */
+void sv_write_properties(Buf *b, Entity *e);                   /* SPacketEntityProperties (watched attributes) */
+void sv_write_equipment(Buf *b, Entity *e, int slot);
+void sv_write_effect(Buf *b, int entity_id, int potion, int amplifier, int duration, int ambient, int particles);
+void sv_write_passengers(Buf *b, Entity *e);
+int  sv_entity_status(Entity *e, int status);                  /* WorldServer.setEntityState -> SPacketEntityStatus */
+void sv_entity_animation(Entity *e, int anim, int and_self);   /* SPacketAnimation */
+
+/* ------------------------------------------------------------------ server_send.c (clientbound packets) */
+void sv_send_join_game(ServerPlayer *sp);
+void sv_send_brand(ServerPlayer *sp);
+void sv_send_difficulty(ServerPlayer *sp);
+void sv_send_abilities(ServerPlayer *sp);
+void sv_send_held_item(ServerPlayer *sp);
+void sv_send_entity_status_self(ServerPlayer *sp, int status);
+void sv_send_time(ServerPlayer *sp, World *w);
+void sv_send_spawn_position(ServerPlayer *sp, World *w);
+void sv_send_game_state(ServerPlayer *sp, int reason, float value);
+void sv_send_world_border_init(ServerPlayer *sp);
+void sv_send_health(ServerPlayer *sp);
+void sv_send_experience(ServerPlayer *sp);
+void sv_send_respawn(ServerPlayer *sp, int dim, World *w);
+void sv_send_player_list_add(ServerPlayer *to, ServerPlayer *who);
+void sv_send_player_list_remove(ServerPlayer *to, ServerPlayer *who);
+void sv_send_player_list_gamemode(ServerPlayer *to, ServerPlayer *who);
+void sv_broadcast_player_list_latency(void);
+void sv_send_effects(ServerPlayer *sp);
+void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out);
+void sv_send_sound(ServerPlayer *sp, int sound_id, int category, double x, double y, double z, float vol, float pitch);
+void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z, float vol, float pitch);
+void sv_send_effect_packet(ServerPlayer *sp, int type, int x, int y, int z, int data, int global);
+void sv_send_particles(ServerPlayer *sp, int type, int long_distance, double x, double y, double z, float ox, float oy, float oz, float speed, int count, const int *args, int nargs);
+void sv_send_resource_pack(ServerPlayer *sp, const char *url, const char *hash);
+void sv_send_scoreboard(ServerPlayer *sp);
+void sv_send_advancements(ServerPlayer *sp, int reset);
+void sv_send_recipe_book(ServerPlayer *sp);
+void sv_send_statistics(ServerPlayer *sp);
+void sv_send_tab_complete(ServerPlayer *sp, char (*list)[64], int n);
+int  sv_sound_id(const char *name);                            /* SoundEvent.REGISTRY id, -1 unknown */
+void sv_send_all(int id, const Buf *b);                        /* PlayerList.sendPacketToAllPlayers (remote only) */
+void sv_send_all_in_dim(int dim, int id, const Buf *b);
+void sv_send_near(ServerPlayer *except, double x, double y, double z, double range, int dim, int id, const Buf *b);
+
+/* ------------------------------------------------------------------ server_players.c (PlayerList) */
+ServerPlayer *sv_host(void);                                   /* the host of a LAN world (NULL: dedicated) */
+void sv_player_tick(ServerPlayer *sp);                         /* NetHandlerPlayServer.update + EntityPlayerMP.onUpdate */
+void sv_player_sync(ServerPlayer *sp);                         /* onUpdateEntity's health / XP packets */
+void sv_player_set_game_type(ServerPlayer *sp, int gt);        /* EntityPlayerMP.setGameType */
+void sv_respawn(ServerPlayer *sp, int end_exit);               /* PlayerList.recreatePlayerEntity */
+void sv_change_dimension(ServerPlayer *sp, int dim);           /* EntityPlayerMP.changeDimension */
+void sv_player_update_moving(ServerPlayer *sp);                /* serverUpdateMovingPlayer */
+void sv_mark_active(ServerPlayer *sp);
+void sv_save_player(ServerPlayer *sp);
+void sv_player_list_update_game_types(void);
+int  sv_player_perm(ServerPlayer *sp);                         /* the op level used by canUseCommand */
+void sv_broadcast_system_tr(const char *key, const char *color, int n, const char *const *args);
+
+/* ------------------------------------------------------------------ server_window.c (containers) */
+void sv_window_init(ServerPlayer *sp);
+void sv_window_free(ServerPlayer *sp);
+void sv_window_tick(ServerPlayer *sp);                         /* detectAndSendChanges + canInteractWith */
+void sv_window_click(ServerPlayer *sp, PRead *r);              /* CPacketClickWindow */
+void sv_window_close(ServerPlayer *sp, int send);              /* closeScreen / closeContainer */
+void sv_window_confirm(ServerPlayer *sp, int window, int action, int accepted);
+void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st);
+void sv_window_enchant(ServerPlayer *sp, int window, int button);
+void sv_window_send_all(ServerPlayer *sp);                     /* sendContainerToPlayer(inventoryContainer) */
+void sv_window_open_block(ServerPlayer *sp, int x, int y, int z, int gui_kind);   /* g_client_hooks.open_container */
+void sv_window_open_entity(ServerPlayer *sp, Entity *e, int gui_kind);
+void sv_window_trade_select(ServerPlayer *sp, int index);
+void sv_window_beacon(ServerPlayer *sp, int primary, int secondary);
+void sv_window_item_name(ServerPlayer *sp, const char *name);
+void sv_window_place_recipe(ServerPlayer *sp, int window, int recipe, int make_all);
+int  sv_window_id(ServerPlayer *sp);                           /* openContainer.windowId */
+
+/* ------------------------------------------------------------------ server_props.c */
+void sv_props_defaults(ServerProps *p);
+int  sv_props_load(ServerProps *p, const char *path);          /* reads and (re)writes server.properties */
+int  sv_eula_check(const char *dir);
+void sv_userlists_load(void);
+void sv_userlist_save(ServerUserList *l);
+ServerUser *sv_userlist_find(ServerUserList *l, const char *uuid, const char *name);
+ServerUser *sv_userlist_add(ServerUserList *l);
+int  sv_userlist_remove(ServerUserList *l, ServerUser *u);
+void sv_usercache_add(const char *name, const char *uuid);
+int  sv_usercache_lookup(const char *name, char uuid[37], char real_name[17]);
+int  sv_is_banned(const char *uuid, const char *name, char *reason, size_t n);
+int  sv_is_ip_banned(const char *ip, char *reason, size_t n);
+
+/* ------------------------------------------------------------------ server_lan.c */
+int  sv_lan_start(const char *motd, int port);
+void sv_lan_stop(void);
+
+/* ------------------------------------------------------------------ server_commands.c */
+void sv_commands_register(void);                               /* dedicated server commands */
+void sv_console_command(const char *line);
+
+#endif

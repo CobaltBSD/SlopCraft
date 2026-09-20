@@ -22,6 +22,10 @@
 
 #define STR_ESCAPE "\xC2\xA7"
 
+/* GL_CLAMP_TO_EDGE: OpenGL 1.2, and GL_EXT_texture_edge_clamp before that. The GL 1.1 headers we build against do
+ * not declare it, but the value is the same either way. */
+#define SC_CLAMP_TO_EDGE 0x812F
+
 /* ================================================================== directory helpers */
 typedef struct { char name[256]; } DirName;
 
@@ -189,7 +193,7 @@ static void sl_handle_mouse(ScrollList *l, int mx, int my) {
         if (l->initial_click_y == -1) {
             int header_click = 0;
             if (my >= l->top && my <= l->bottom) {
-                int x0 = (l->width - l->list_width) / 2, x1 = (l->width + l->list_width) / 2;
+                int x0 = l->left + l->width / 2 - l->list_width / 2, x1 = l->left + l->width / 2 + l->list_width / 2;
                 int rel = my - l->top - l->header_padding + (int)l->amount - 4;
                 int idx = rel / l->slot_height;
                 if (!(idx < l->size && mx >= x0 && mx <= x1 && idx >= 0 && rel >= 0) && mx >= x0 && mx <= x1 && rel < 0) header_click = 1;
@@ -239,6 +243,7 @@ void sl_draw(ScrollList *l, Game *g, int mx, int my) {
     glColor4f(1, 1, 1, 1);
     glEnable(GL_ALPHA_TEST);
     int ex = sl_entry_x(l);
+    if (l->draw_header) l->draw_header(l, ex, l->top + 4 - (int)l->amount);
     for (int i = 0; i < l->size; i++) {
         int ey = sl_entry_y(l, i);
         int eh = l->slot_height - 4;
@@ -278,12 +283,20 @@ typedef struct {
     char line1[512], line2[1024], yes[128], no[128], arg[512];
     int id, delay;
     ButtonList buttons;
+    int link, show_warning;          /* GuiConfirmOpenLink */
+    char copy[128], warning[256];
 } YesNoData;
 
 static void yesno_init(Screen *s, Game *g) {
     (void)g;
     YesNoData *d = s->data;
     bl_clear(&d->buttons);
+    if (d->link) {   /* GuiConfirmOpenLink.initGui replaces the two option buttons */
+        bl_add(&d->buttons, 0, s->width / 2 - 50 - 105, s->height / 6 + 96, 100, 20, d->yes);
+        bl_add(&d->buttons, 2, s->width / 2 - 50, s->height / 6 + 96, 100, 20, d->copy);
+        bl_add(&d->buttons, 1, s->width / 2 - 50 + 105, s->height / 6 + 96, 100, 20, d->no);
+        return;
+    }
     Button *a = bl_add(&d->buttons, 0, s->width / 2 - 155, s->height / 6 + 96, 150, 20, d->yes);
     Button *b = bl_add(&d->buttons, 1, s->width / 2 - 155 + 160, s->height / 6 + 96, 150, 20, d->no);
     if (d->delay > 0) a->enabled = b->enabled = 0;
@@ -305,6 +318,7 @@ static void yesno_draw(Screen *s, Game *g, int mx, int my, float partial) {
         line = nl ? nl + 1 : NULL;
     }
     bl_draw(&d->buttons, mx, my);
+    if (d->link && d->show_warning) font_draw_centered(d->warning, s->width / 2, 110, 0xFFCCCC);   /* GuiConfirmOpenLink */
 }
 
 static void yesno_tick(Screen *s, Game *g) {
@@ -322,6 +336,7 @@ static void yesno_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     int yes = b->id == 0, id = d->id;
     char arg[512];
     snprintf(arg, sizeof arg, "%s", d->arg);
+    if (d->link && b->id == 2) plat_clipboard_set(d->line2);   /* GuiConfirmOpenLink.copyLinkToClipboard */
     cb(g, yes, id, arg);   /* may replace this screen: do not touch d afterwards */
 }
 
@@ -347,6 +362,18 @@ Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, co
     return screen_new(&YESNO_CLASS, d);
 }
 
+/* GuiConfirmOpenLink(callback, link, id, trusted) */
+Screen *screen_confirm_open_link(YesNoCallback cb, const char *link, int id, const char *arg, int trusted) {
+    Screen *s = screen_yes_no(cb, i18n(trusted ? "chat.link.confirmTrusted" : "chat.link.confirm"), link,
+                              i18n(trusted ? "chat.link.open" : "gui.yes"), i18n(trusted ? "gui.cancel" : "gui.no"), id, arg, 0);
+    YesNoData *d = s->data;
+    d->link = 1;
+    d->show_warning = !trusted;   /* the main menu's trusted link calls disableSecurityWarning */
+    snprintf(d->copy, sizeof d->copy, "%s", i18n("chat.copy"));
+    snprintf(d->warning, sizeof d->warning, "%s", i18n("chat.link.warning"));
+    return s;
+}
+
 /* ================================================================== panorama */
 void gui_panorama_draw(Game *g, float timer) {
     static const char *const PANORAMA[6] = {
@@ -369,7 +396,12 @@ void gui_panorama_draw(Game *g, float timer) {
     glLoadIdentity();
     glColor4f(1, 1, 1, 1);
     glRotatef(180.0f, 1.0f, 0.0f, 0.0f);
-    glRotatef(90.0f, 0.0f, 0.0f, 1.0f);
+    /* GuiMainMenu.drawPanorama also does rotate(90, 0,0,1) here, but that roll only exists because everything
+     * downstream of it transposes: drawPanorama renders into a 256x256 viewport, rotateAndBlurSkybox re-blits
+     * that capture seven times sampling s from the screen's y axis, and renderSkybox's final blit does the same
+     * (its u half-extent f3 comes from the height and its v half-extent f4 from the width). We draw straight to
+     * the screen with no framebuffer capture and no blur passes, so the roll has nothing to cancel it and the
+     * horizon comes out vertical. Drop it. */
     glDisable(GL_ALPHA_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
@@ -388,6 +420,13 @@ void gui_panorama_draw(Game *g, float timer) {
         tex_bind(PANORAMA[j]);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        /* The faces are drawn with texture coordinates of exactly 0 and 1, and the panorama PNGs have no .mcmeta,
+         * so TextureUtil leaves them GL_REPEAT: with GL_LINEAR the edge texel blends with the opposite edge of the
+         * same face and every cube seam draws as a bright line. Vanilla never shows it because drawPanorama's
+         * output goes through a 256x256 framebuffer and seven blur passes before it reaches the screen; drawing
+         * straight to the screen needs the edge clamped instead. */
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, SC_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, SC_CLAMP_TO_EDGE);
         glBegin(GL_QUADS);
         glTexCoord2f(0, 0); glVertex3f(-1, -1, 1);
         glTexCoord2f(1, 0); glVertex3f(1, -1, 1);
@@ -412,7 +451,38 @@ typedef struct {
     float roll;
     float panorama_timer;
     int copyright_w, copyright_x;
+    /* the "Old graphics card detected" notice (no OpenGL 2.0 and no shader + framebuffer support) */
+    char gl_warning1[128], gl_warning2[128];
+    int gl_x1, gl_y1, gl_x2, gl_y2, gl_w2;
 } MainMenuData;
+
+/* the GuiMainMenu object a sub screen returns to keeps its splash and logo roll (screen_main_menu_resume) */
+static char g_menu_splash[256];
+static float g_menu_roll;
+
+/* OpenGlHelper.initializeTextures: GLContext capabilities from the driver's version and extension strings */
+static int gl_has_ext(const char *exts, const char *name) {
+    size_t l = strlen(name);
+    for (const char *p = exts; p && (p = strstr(p, name)) != NULL; p += l)
+        if ((p == exts || p[-1] == ' ') && (p[l] == ' ' || p[l] == 0)) return 1;
+    return 0;
+}
+
+/* GuiMainMenu(): !OpenGL20 && !OpenGlHelper.areShadersSupported() */
+static int gl_old_card(void) {
+    const char *ver = (const char *)glGetString(GL_VERSION);
+    const char *exts = (const char *)glGetString(GL_EXTENSIONS);
+    if (!ver) return 0;
+    int major = atoi(ver), minor = 0;
+    const char *dot = strchr(ver, '.');
+    if (dot) minor = atoi(dot + 1);
+    int v = major * 10 + minor;
+    int gl14 = v >= 14 || gl_has_ext(exts, "GL_EXT_blend_func_separate");
+    int fbo = gl14 && (gl_has_ext(exts, "GL_ARB_framebuffer_object") || gl_has_ext(exts, "GL_EXT_framebuffer_object") || v >= 30);
+    int shaders = v >= 21 || (gl_has_ext(exts, "GL_ARB_vertex_shader") && gl_has_ext(exts, "GL_ARB_fragment_shader") &&
+                              gl_has_ext(exts, "GL_ARB_shader_objects"));
+    return v < 20 && !(fbo && shaders);
+}
 
 static void load_splash(char *out, size_t n) {
     snprintf(out, n, "missingno");
@@ -444,6 +514,10 @@ static void load_splash(char *out, size_t n) {
 static void main_menu_init(Screen *s, Game *g) {
     (void)g;
     MainMenuData *d = s->data;
+    if (!d->gl_warning1[0] && gl_old_card()) {
+        snprintf(d->gl_warning1, sizeof d->gl_warning1, "%s", i18n("title.oldgl1"));
+        snprintf(d->gl_warning2, sizeof d->gl_warning2, "%s", i18n("title.oldgl2"));
+    }
     time_t t = time(NULL);
     struct tm *lt = localtime(&t);
     if (lt) {
@@ -461,6 +535,14 @@ static void main_menu_init(Screen *s, Game *g) {
     bl_add(&d->buttons, 0, s->width / 2 - 100, y + 72 + 12, 98, 20, i18n("menu.options"));
     bl_add(&d->buttons, 4, s->width / 2 + 2, y + 72 + 12, 98, 20, i18n("menu.quit"));
     bl_add(&d->buttons, 5, s->width / 2 - 124, y + 72 + 12, 20, 20, "");   /* GuiButtonLanguage -> GuiLanguage */
+    if (d->gl_warning1[0]) {
+        int w1 = font_width(d->gl_warning1), w2 = font_width(d->gl_warning2), m = w1 > w2 ? w1 : w2;
+        d->gl_w2 = w2;
+        d->gl_x1 = (s->width - m) / 2;
+        d->gl_y1 = d->buttons.b[0].y - 24;
+        d->gl_x2 = d->gl_x1 + m;
+        d->gl_y2 = d->gl_y1 + 24;
+    }
 }
 
 static void main_menu_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -502,6 +584,11 @@ static void main_menu_draw(Screen *s, Game *g, int mx, int my, float partial) {
     gui_draw_string("Copyright Mojang AB. Do not distribute!", d->copyright_x, s->height - 10, 0xFFFFFFFFu);
     if (mx > d->copyright_x && mx < d->copyright_x + d->copyright_w && my > s->height - 10 && my < s->height)
         gui_draw_rect(d->copyright_x, s->height - 1, d->copyright_x + d->copyright_w, s->height, 0xFFFFFFFFu);
+    if (d->gl_warning1[0]) {
+        gui_draw_rect(d->gl_x1 - 2, d->gl_y1 - 2, d->gl_x2 + 2, d->gl_y2 - 1, 0x55200000u);
+        gui_draw_string(d->gl_warning1, d->gl_x1, d->gl_y1, 0xFFFFFFFFu);
+        gui_draw_string(d->gl_warning2, (s->width - d->gl_w2) / 2, d->buttons.b[0].y - 12, 0xFFFFFFFFu);
+    }
     bl_draw(&d->buttons, mx, my);
     /* GuiButtonLanguage icon */
     Button *lang = bl_find(&d->buttons, 5);
@@ -513,9 +600,22 @@ static void main_menu_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
 }
 
+#define OLDGL_LINK "https://help.mojang.com/customer/portal/articles/325948?ref=game"
+
+/* GuiMainMenu.confirmClicked(13): open the help page on "Open in browser", then back to this menu */
+static void oldgl_link_confirmed(Game *g, int yes, int id, const char *arg) {
+    (void)id; (void)arg;
+    if (yes) plat_open_url(OLDGL_LINK);
+    game_display_screen(g, screen_main_menu_resume());
+}
+
 static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     MainMenuData *d = s->data;
     Button *b = bl_press(&d->buttons, x, y, button);
+    if (!b && d->gl_warning1[0] && x >= d->gl_x1 && x <= d->gl_x2 && y >= d->gl_y1 && y <= d->gl_y2) {
+        game_display_screen(g, screen_confirm_open_link(oldgl_link_confirmed, OLDGL_LINK, 13, "", 1));
+        return;
+    }
     if (!b) {
         /* clicking the copyright line shows the credits without the poem (GuiWinGame(false, doNothing)) */
         if (x > d->copyright_x && x < d->copyright_x + d->copyright_w && y > s->height - 10 && y < s->height)
@@ -536,10 +636,29 @@ static void noop_key(Screen *s, Game *g, int key, uint32_t chr) { (void)s; (void
 
 const ScreenClass MAIN_MENU_CLASS = {"GuiMainMenu", main_menu_init, main_menu_draw, NULL, noop_key, main_menu_mouse_down, NULL, NULL, NULL, generic_close, 0};
 
+/* Minecraft.displayGuiScreen(GuiMainMenu / GuiMultiplayer): debug info off, chat lines and sent history cleared */
+void gui_menu_displayed(Game *g) {
+    g_options.show_debug_info = 0;
+    gui_chat_clear(g, 1);
+}
+
 Screen *screen_main_menu(void) {
     MainMenuData *d = xcalloc(1, sizeof *d);
     load_splash(d->splash, sizeof d->splash);
     d->roll = (float)rand() / ((float)RAND_MAX + 1.0f);
+    snprintf(g_menu_splash, sizeof g_menu_splash, "%s", d->splash);
+    g_menu_roll = d->roll;
+    gui_menu_displayed(&g_game);
+    return screen_new(&MAIN_MENU_CLASS, d);
+}
+
+/* back to the GuiMainMenu a sub screen was opened from: the same splash and logo */
+Screen *screen_main_menu_resume(void) {
+    if (!g_menu_splash[0]) return screen_main_menu();
+    MainMenuData *d = xcalloc(1, sizeof *d);
+    snprintf(d->splash, sizeof d->splash, "%s", g_menu_splash);
+    d->roll = g_menu_roll;
+    gui_menu_displayed(&g_game);
     return screen_new(&MAIN_MENU_CLASS, d);
 }
 
@@ -553,6 +672,8 @@ typedef struct {
     int version_id;
     int storage_version;
     int valid;
+    Texture icon;               /* GuiListWorldSelectionEntry.icon, from <savedir>/icon.png */
+    int has_icon;
 } WorldEntry;
 
 typedef struct {
@@ -572,8 +693,36 @@ static int world_entry_cmp(const void *a, const void *b) {
     return strcmp(x->folder, y->folder);
 }
 
-static void world_select_refresh(WorldSelectData *d, Game *g) {
+/* GuiListWorldSelectionEntry.loadServerIcon: <savedir>/icon.png, accepted only at 64x64 */
+static void world_entry_load_icon(WorldEntry *e, const char *dir) {
+    char path[1600];
+    snprintf(path, sizeof path, "%s/icon.png", dir);
+    size_t len;
+    uint8_t *png = file_read(path, &len);
+    if (!png) return;
+    int w, h;
+    uint8_t *rgba = png_decode(png, len, &w, &h);
+    free(png);
+    if (!rgba) return;
+    if (w == 64 && h == 64) {
+        e->icon = tex_create(rgba, w, h, 0, 1);
+        e->has_icon = 1;
+    } else {
+        log_warn("Invalid icon for world %s", e->folder);
+    }
+    free(rgba);
+}
+
+static void world_entries_free(WorldSelectData *d) {
+    for (int i = 0; i < d->count; i++)
+        if (d->entries[i].has_icon) glDeleteTextures(1, &d->entries[i].icon.id);
     free(d->entries);
+    d->entries = NULL;
+    d->count = 0;
+}
+
+static void world_select_refresh(WorldSelectData *d, Game *g) {
+    world_entries_free(d);
     d->entries = NULL;
     d->count = 0;
     char saves[1200];
@@ -601,14 +750,18 @@ static void world_select_refresh(WorldSelectData *d, Game *g) {
             e->cheats = info.allow_commands;
             Nbt *data = info.raw ? nbt_get(info.raw, "Data") : NULL;
             e->last_played = data ? nbt_int(data, "LastPlayed", 0) : 0;
-            e->storage_version = data ? (int)nbt_int(data, "version", 19133) : 19133;
+            e->storage_version = data ? (int)nbt_int(data, "version", 0) : 0;
             Nbt *ver = data ? nbt_get(data, "Version") : NULL;
             e->version_id = ver ? (int)nbt_int(ver, "Id", 0) : 0;
             snprintf(e->version_name, sizeof e->version_name, "%s", ver ? nbt_string(ver, "Name", "") : "");
             nbt_free(info.raw);
+            /* AnvilSaveConverter.getSaveList lists only McRegion (19132, shown as "must be converted") and Anvil
+             * (19133) worlds */
+            if (e->storage_version != 19132 && e->storage_version != 19133) { d->count--; continue; }
         } else {
             snprintf(e->name, sizeof e->name, "%s", dirs[i].name);
         }
+        world_entry_load_icon(e, dir);
     }
     free(dirs);
     if (d->count > 1) qsort(d->entries, (size_t)d->count, sizeof(WorldEntry), world_entry_cmp);
@@ -657,19 +810,21 @@ static void world_draw_entry(ScrollList *l, int index, int x, int y, int w, int 
             if (e->cheats) { size_t k = strlen(line3); snprintf(line3 + k, sizeof line3 - k, ", %s", i18n("selectWorld.cheats")); }
             const char *vn = e->version_name[0] ? e->version_name : i18n("selectWorld.versionUnknown");
             size_t k = strlen(line3);
-            if (e->version_id != 1343) {
-                if (e->version_id > 1343) snprintf(line3 + k, sizeof line3 - k, ", %s " STR_ESCAPE "c%s" STR_ESCAPE "r", i18n("selectWorld.version"), vn);
-                else snprintf(line3 + k, sizeof line3 - k, ", %s " STR_ESCAPE "o%s" STR_ESCAPE "r", i18n("selectWorld.version"), vn);
-            } else {
+            /* WorldSummary.markVersionInList() is askToOpenWorld(), i.e. versionId > 1343: only a world from a
+             * NEWER version is marked. An older one draws plainly, so vanilla's italic branch is dead in 1.12.2. */
+            if (e->version_id > 1343)
+                snprintf(line3 + k, sizeof line3 - k, ", %s " STR_ESCAPE "c%s" STR_ESCAPE "r", i18n("selectWorld.version"), vn);
+            else
                 snprintf(line3 + k, sizeof line3 - k, ", %s %s", i18n("selectWorld.version"), vn);
-            }
         }
     }
     font_draw(name, (float)(x + 32 + 3), (float)(y + 1), e->valid ? 0xFFFFFF : 0x808080);
     font_draw(line2, (float)(x + 32 + 3), (float)(y + FONT_HEIGHT + 3), 0x808080);
     font_draw(line3, (float)(x + 32 + 3), (float)(y + FONT_HEIGHT + FONT_HEIGHT + 3), 0x808080);
     glColor4f(1, 1, 1, 1);
-    tex_bind("textures/misc/unknown_server.png");
+    /* GuiListWorldSelectionEntry.drawEntry: bindTexture(icon != null ? iconLocation : ICON_MISSING) */
+    if (e->has_icon) glBindTexture(GL_TEXTURE_2D, e->icon.id);
+    else tex_bind("textures/misc/unknown_server.png");
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     gui_draw_tex_scaled(x, y, 0.0f, 0.0f, 32, 32, 32, 32, 32.0f, 32.0f);
@@ -683,15 +838,12 @@ static void world_draw_entry(ScrollList *l, int index, int x, int y, int w, int 
         tex_bind("textures/gui/world_selection.png");
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        if (e->version_id != 1343 && e->version_id != 0) {
+        /* GuiListWorldSelectionEntry.drawEntry: markVersionInList() is versionId > 1343, so only a world from a
+         * newer version gets the warning overlay. The snapshot (64.0f) branch is dead in 1.12.2. */
+        if (e->version_id > 1343) {
             gui_draw_tex_scaled(x, y, 32.0f, (float)v, 32, 32, 32, 32, 256.0f, 256.0f);
-            if (e->version_id > 1343) {
-                gui_draw_tex_scaled(x, y, 96.0f, (float)v, 32, 32, 32, 32, 256.0f, 256.0f);
-                if (rel < 32) snprintf(d->tooltip, sizeof d->tooltip, STR_ESCAPE "c%s\n" STR_ESCAPE "c%s", i18n("selectWorld.tooltip.fromNewerVersion1"), i18n("selectWorld.tooltip.fromNewerVersion2"));
-            } else {
-                gui_draw_tex_scaled(x, y, 64.0f, (float)v, 32, 32, 32, 32, 256.0f, 256.0f);
-                if (rel < 32) snprintf(d->tooltip, sizeof d->tooltip, STR_ESCAPE "6%s\n" STR_ESCAPE "6%s", i18n("selectWorld.tooltip.snapshot1"), i18n("selectWorld.tooltip.snapshot2"));
-            }
+            gui_draw_tex_scaled(x, y, 96.0f, (float)v, 32, 32, 32, 32, 256.0f, 256.0f);
+            if (rel < 32) snprintf(d->tooltip, sizeof d->tooltip, STR_ESCAPE "c%s\n" STR_ESCAPE "c%s", i18n("selectWorld.tooltip.fromNewerVersion1"), i18n("selectWorld.tooltip.fromNewerVersion2"));
         } else {
             gui_draw_tex_scaled(x, y, 0.0f, (float)v, 32, 32, 32, 32, 256.0f, 256.0f);
         }
@@ -789,7 +941,7 @@ static void world_select_mouse_down(Screen *s, Game *g, int x, int y, int button
     if (b) {
         const WorldEntry *e = d->list.selected >= 0 && d->list.selected < d->count ? &d->entries[d->list.selected] : NULL;
         switch (b->id) {
-        case 0: game_display_screen(g, screen_main_menu()); return;
+        case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* prevScreen */
         case 1: if (e) world_select_join(g, e); return;
         case 3: game_display_screen(g, screen_create_world()); return;
         case 2:
@@ -851,7 +1003,7 @@ static void world_select_key(Screen *s, Game *g, int key, uint32_t chr) {
 static void world_select_close(Screen *s, Game *g) {
     (void)g;
     WorldSelectData *d = s->data;
-    if (d) free(d->entries);
+    if (d) world_entries_free(d);
     free(d);
     s->data = NULL;
 }
@@ -880,15 +1032,13 @@ static void world_edit_init(Screen *s, Game *g) {
     snprintf(icon, sizeof icon, "%s/icon.png", dir);
     bl_clear(&d->buttons);
     bl_add(&d->buttons, 3, s->width / 2 - 100, s->height / 4 + 24 + 12, 200, 20, i18n("selectWorld.edit.resetIcon"))->enabled = file_exists(icon);
-    bl_add(&d->buttons, 4, s->width / 2 - 100, s->height / 4 + 48 + 12, 200, 20, i18n("selectWorld.edit.openFolder"))->enabled = 0;
+    bl_add(&d->buttons, 4, s->width / 2 - 100, s->height / 4 + 48 + 12, 200, 20, i18n("selectWorld.edit.openFolder"));
     bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 96 + 12, 200, 20, i18n("selectWorld.edit.save"));
     bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 120 + 12, 200, 20, i18n("gui.cancel"));
+    /* initGui reads the name from level.dat every time (a resize drops what was typed) */
     char text[256] = "";
-    if (d->inited) snprintf(text, sizeof text, "%s", d->name.text);
-    else {
-        WorldInfo info;
-        if (world_load_info(dir, &info)) { snprintf(text, sizeof text, "%s", info.level_name); nbt_free(info.raw); }
-    }
+    WorldInfo info;
+    if (world_load_info(dir, &info)) { snprintf(text, sizeof text, "%s", info.level_name); nbt_free(info.raw); }
     textfield_init(&d->name, s->width / 2 - 100, 60, 200, 20, 32);
     d->name.focused = 1;
     textfield_set(&d->name, text);
@@ -935,6 +1085,11 @@ static void world_edit_mouse_down(Screen *s, Game *g, int x, int y, int button) 
             snprintf(icon, sizeof icon, "%s/saves/%s/icon.png", g->game_dir, d->folder);
             remove(icon);
             b->enabled = 0;
+        }
+        if (b->id == 4) {   /* OpenGlHelper.openFile(the world folder) */
+            char dir[1400];
+            snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, d->folder);
+            plat_open_url(dir);
         }
         return;
     }
@@ -1081,10 +1236,7 @@ static void create_world_init(Screen *s, Game *g) {
     bl_add(&d->buttons, 5, s->width / 2 + 5, 100, 150, 20, i18n("selectWorld.mapType"))->visible = 0;
     bl_add(&d->buttons, 6, s->width / 2 - 155, 151, 150, 20, i18n("selectWorld.allowCommands"))->visible = 0;
     bl_add(&d->buttons, 8, s->width / 2 + 5, 120, 150, 20, i18n("selectWorld.customizeType"))->visible = 0;
-    if (d->hardcore) {
-        bl_find(&d->buttons, 6)->enabled = 0;
-        bl_find(&d->buttons, 7)->enabled = 0;
-    }
+    /* GuiCreateWorld.initGui does not disable these; hardcore only changes their on/off label (see cw_relabel). */
     textfield_init(&d->name_field, s->width / 2 - 100, 60, 200, 20, 32);
     d->name_field.focused = 1;
     textfield_set(&d->name_field, d->world_name);
@@ -1094,28 +1246,6 @@ static void create_world_init(Screen *s, Game *g) {
     calc_save_dir(d, g);
     cw_update_display(d);
     bl_find(&d->buttons, 0)->enabled = d->name_field.text[0] != 0;
-}
-
-/* Java String.hashCode over UTF-16 code units */
-static int32_t java_string_hash(const char *s) {
-    uint32_t h = 0;
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        uint32_t c = *p;
-        int n = 1;
-        if (c >= 0xF0 && p[1] && p[2] && p[3]) { c = (c & 7) << 18 | (p[1] & 63) << 12 | (p[2] & 63) << 6 | (p[3] & 63); n = 4; }
-        else if (c >= 0xE0 && p[1] && p[2]) { c = (c & 15) << 12 | (p[1] & 63) << 6 | (p[2] & 63); n = 3; }
-        else if (c >= 0xC0 && p[1]) { c = (c & 31) << 6 | (p[1] & 63); n = 2; }
-        p += n;
-        if (c >= 0x10000) {
-            c -= 0x10000;
-            h = 31 * h + (0xD800 + (c >> 10));
-            h = 31 * h + (0xDC00 + (c & 0x3FF));
-        } else {
-            h = 31 * h + c;
-        }
-    }
-    return (int32_t)h;
 }
 
 /* Long.parseLong: returns 1 on success */
@@ -1330,7 +1460,9 @@ Screen *screen_create_world_copy(const char *folder) {
         d->structures = info.map_features;
         d->allow_cheats = info.allow_commands;
         snprintf(d->generator_options, sizeof d->generator_options, "%s", info.generator_options);
-        if (info.hardcore) { snprintf(d->game_mode, sizeof d->game_mode, "hardcore"); d->hardcore = 1; }
+        /* GuiCreateWorld.recreateFromExistingWorld sets only the label; hardCoreMode stays false, so
+         * GameType.getByName("hardcore") falls back to SURVIVAL and bonus chest / cheats stay available. */
+        if (info.hardcore) snprintf(d->game_mode, sizeof d->game_mode, "hardcore");
         else if (info.game_type == 0 || info.game_type == 2) snprintf(d->game_mode, sizeof d->game_mode, "survival");
         else if (info.game_type == 1) snprintf(d->game_mode, sizeof d->game_mode, "creative");
         nbt_free(info.raw);
@@ -1434,7 +1566,7 @@ static void game_over_tick(Screen *s, Game *g) {
 
 static void respawn(Game *g) {
     if (net_active()) { net_send_respawn(); game_display_screen(g, NULL); return; }
-    if (g->player) player_respawn(g->player);
+    game_respawn_player(g);   /* recreatePlayerEntity(player, 0, ...): always back to the overworld */
     game_display_screen(g, NULL);
 }
 
@@ -1453,7 +1585,7 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         if (hardcore && g->player) {
             /* NetHandlerPlayServer.processClientStatus(PERFORM_RESPAWN) on a hardcore server: spectator mode and
              * spectatorsGenerateChunks false, then the normal respawn */
-            player_respawn(g->player);
+            game_respawn_player(g);
             player_set_game_type(g->player, 3);
             if (g->world->info.game_rules) nbt_set_string(g->world->info.game_rules, "spectatorsGenerateChunks", "false");
             game_display_screen(g, NULL);
@@ -1462,9 +1594,10 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         }
     } else if (b->id == 1) {
         if (hardcore) {
-            /* GuiGameOver.actionPerformed: the button says "Delete World" but 1.12.2 only goes to the title screen;
-             * the world is kept (here it is saved and closed first) */
-            game_leave_world(g);
+            /* GuiGameOver.actionPerformed: the button says "Delete World" but 1.12.2 only shows a new GuiMainMenu. The
+             * world is neither deleted nor unloaded: it keeps running behind the (non-pausing) title screen until
+             * another world or a server is opened, or the game quits, and is saved then. */
+            game_display_screen(g, screen_main_menu());
         } else {
             game_display_screen(g, screen_yes_no(game_over_confirm, i18n("deathScreen.quit.confirm"), "", i18n("deathScreen.titleScreen"),
                                                  i18n("deathScreen.respawn"), 0, NULL, 20));
@@ -1497,6 +1630,27 @@ Screen *screen_loading(const char *title) {
     LoadingData *d = xcalloc(1, sizeof *d);
     snprintf(d->title, sizeof d->title, "%s", title ? title : i18n("multiplayer.downloadingTerrain"));
     return screen_new(&LOADING_CLASS, d);
+}
+
+/* LoadingScreenRenderer.setLoadingProgress drawing (no framebuffer): the dark dirt background, a 100x2 bar when
+ * progress >= 0, currentlyDisplayedText and message centred with shadow. The caller presents the frame. */
+void gui_draw_loading_screen(Game *g, const char *title, const char *message, int progress) {
+    glViewport(0, 0, g->display_width, g->display_height);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gui_begin_2d(g);
+    int w = g->scaled_width, h = g->scaled_height;
+    gui_draw_background(g, 0);
+    if (progress >= 0) {
+        int x = w / 2 - 50, y = h / 2 + 16;
+        gui_draw_rect(x, y, x + 100, y + 2, 0xFF808080u);
+        gui_draw_rect(x, y, x + progress, y + 2, 0xFF80FF80u);
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    font_draw_shadow(title, (float)((w - font_width(title)) / 2), (float)(h / 2 - 4 - 16), 0xFFFFFF);
+    font_draw_shadow(message, (float)((w - font_width(message)) / 2), (float)(h / 2 - 4 + 8), 0xFFFFFF);
+    glDisable(GL_BLEND);
 }
 
 /* ================================================================== GuiErrorScreen */
@@ -1540,7 +1694,7 @@ Screen *screen_error(const char *title, const char *message) {
 /* ================================================================== navigation */
 Screen *screen_recreate(const ScreenClass *cls, const ScreenClass *parent_cls) {
     if (!cls) return NULL;
-    if (cls == &MAIN_MENU_CLASS) return screen_main_menu();
+    if (cls == &MAIN_MENU_CLASS) return screen_main_menu_resume();
     if (cls == &PAUSE_CLASS) return screen_pause();
     if (cls == &WORLD_SELECT_CLASS) return screen_world_select();
     if (cls == &CREATE_WORLD_CLASS) return screen_create_world();

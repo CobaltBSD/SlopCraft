@@ -150,7 +150,8 @@ void recipe_book_draw_tooltip(RecipeBook *rb, ContainerScreen *cs, Game *g, int 
 int  recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my, int button);
 int  recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr);
 void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
-void recipe_book_slot_clicked(RecipeBook *rb, int slot);     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
+void recipe_book_slot_clicked(RecipeBook *rb, int slot);
+void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
 /* the toggle button drawn by the container screen itself (GuiButtonImage 10) */
 void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my);
 int  recipe_book_button_hit(int x, int y, int mx, int my);

@@ -1,13 +1,14 @@
 /* test_gen.c - world generation tests without the block registry.
- * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c; the World / block-state functions the
+ * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c + datafix.c; the World / block-state functions the
  * generator needs are provided here by a minimal in-memory world that stores legacy (id << 4 | meta) values.
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_gen.exe tests/test_gen.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
  *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c && ./build/test_gen.exe
- * The structure section reads templates from libraries/.../minecraft-1.12.2-client.jar (data only) when present. */
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c && ./build/test_gen.exe
+ *   (datafix.c: templates go through the STRUCTURE data fixer like TemplateManager.readTemplateFromStream)
+ * The structure section reads templates from the imported default resources (resources/assets/...) when present. */
 #include "../src/gen.h"
 #include "../src/gen_biome.h"
 #include "../src/world.h"
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include <unistd.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -24,14 +26,14 @@ static int fails;
 /* ------------------------------------------------------------------ stubs for the linker */
 BState block_state_from_legacy(int id, int meta) { return BS_MAKE(id, meta); }
 BState bs_parse(const char *str) { (void)str; return BS_AIR; }                      /* templates need the registry */
-/* templates: read straight from the vanilla client jar when it is present (as the game does); block states then
+/* templates: read from the imported default resources when they are present (as the game does); block states then
  * come from gen_block_id_from_name (meta 0) because bs_parse needs the block registry */
-static Zip *jar;
+static int have_resources;   /* the default resources are imported */
 uint8_t *assets_load(const char *ns, const char *path, size_t *len) {
-    if (!jar) return NULL;
-    char name[512];
-    snprintf(name, sizeof name, "assets/%s/%s", ns && *ns ? ns : "minecraft", path);
-    return zip_read(jar, name, len);
+    if (!have_resources) return NULL;
+    char name[600];
+    snprintf(name, sizeof name, "resources/assets/%s/%s", ns && *ns ? ns : "minecraft", path);
+    return file_read(name, len);
 }
 int block_state_to_legacy(BState s, int *id) { if (id) *id = BS_ID(s); return BS_INDEX(s) & 15; }
 Block *BLOCKS[4096];      /* empty registry: the debug world generator then only places its barrier floor */
@@ -212,9 +214,324 @@ static int count_id(const Chunk *c, int id) {
     return n;
 }
 
+/* ------------------------------------------------------------------ MapGenStructureData / MapGenStructureIO */
+static const Nbt *sio_child(const Nbt *start, int i) {
+    const Nbt *l = nbt_get(start, "Children");
+    return l && l->type == TAG_LIST && i >= 0 && i < l->count ? l->children[i] : NULL;
+}
+static int sio_nchildren(const Nbt *start) {
+    const Nbt *l = nbt_get(start, "Children");
+    return l && l->type == TAG_LIST ? l->count : 0;
+}
+static const int32_t *sio_bb(const Nbt *t) {
+    const Nbt *b = nbt_get(t, "BB");
+    return b && b->type == TAG_INT_ARRAY && b->count == 6 ? b->ints : NULL;
+}
+static int sio_type(const Nbt *t, const char *k) { const Nbt *c = nbt_get(t, k); return c ? (int)c->type : -1; }
+static int sio_is(const Nbt *piece, const char *id) { return piece && !strcmp(nbt_string(piece, "id", ""), id); }
+/* the compound's keys in stored order, joined with spaces */
+static void sio_keys(const Nbt *t, char *out, size_t n) {
+    out[0] = 0;
+    for (int i = 0; t && i < t->count; i++) {
+        if (strlen(out) + strlen(t->children[i]->name) + 2 >= n) break;
+        if (i) strcat(out, " ");
+        strcat(out, t->children[i]->name);
+    }
+}
+static int sio_same_bytes(const Nbt *a, const Nbt *b) {
+    if (!a || !b) return 0;
+    size_t la = 0, lb = 0;
+    uint8_t *ba = nbt_serialize(a, &la), *bb = nbt_serialize(b, &lb);
+    int same = la == lb && !memcmp(ba, bb, la);
+    free(ba);
+    free(bb);
+    return same;
+}
+/* the start nearest to (ccx, ccz) within 8 chunks */
+static Nbt *sio_find_start(ChunkGenerator *g, const char *name, int ccx, int ccz, int *ocx, int *ocz) {
+    for (int r = 0; r <= 8; r++)
+        for (int dx = -r; dx <= r; dx++)
+            for (int dz = -r; dz <= r; dz++) {
+                if (abs(dx) != r && abs(dz) != r) continue;
+                Nbt *t = structs_start_nbt(g, name, ccx + dx, ccz + dz);
+                if (t) { *ocx = ccx + dx; *ocz = ccz + dz; return t; }
+            }
+    return NULL;
+}
+
+/* One run over the area around chunk (ccx, ccz): the centre chunk's terrain first (it creates every start within 8
+ * chunks, MapGenStructure.generate), optionally every start then replaced by its NBT round trip, then the (2R+1)^2
+ * area loaded and populated. Records the inner chunk hashes, the structure entities and the start's tags. */
+typedef struct {
+    uint32_t hash[32 * 32];
+    long prismarine;
+    int nspawned, villagers, reloaded, mismatches, scx, scz;
+    Nbt *fresh, *after;
+} SioRun;
+static void sio_run(World *w, int dim, const char *name, int ccx, int ccz, int R, int reload, SioRun *out) {
+    memset(out, 0, sizeof *out);
+    ChunkGenerator *g = gen_create("default", "", 1234567890123LL, dim, 1);
+    w->generator = g;
+    w->dimension = dim;
+    nspawned = 0;
+    Chunk *c = gen_generate_chunk(g, w, ccx, ccz);
+    for (int s = 0; s < 16; s++) free(c->sections[s]);
+    nbt_free(c->tile_entities_nbt);
+    free(c);
+    out->fresh = sio_find_start(g, name, ccx, ccz, &out->scx, &out->scz);
+    if (reload) out->reloaded = structs_debug_reload_starts(g, &out->mismatches);
+    for (int cx = ccx - R; cx <= ccx + R; cx++)
+        for (int cz = ccz - R; cz <= ccz + R; cz++) world_get_chunk(w, cx, cz);
+    int k = 0;
+    for (int cx = ccx - R + 1; cx < ccx + R; cx++)
+        for (int cz = ccz - R + 1; cz < ccz + R; cz++) {
+            Chunk *ch = world_get_chunk_if_loaded(w, cx, cz);
+            out->hash[k++] = chunk_hash(ch);
+            out->prismarine += count_id(ch, B_PRISMARINE) + count_id(ch, B_SEA_LANTERN);
+        }
+    out->nspawned = nspawned;
+    out->villagers = count_spawned("villager") + count_spawned("zombie_villager");
+    if (out->fresh) out->after = structs_start_nbt(g, name, out->scx, out->scz);
+    world_reset();
+    gen_destroy(g);
+    w->dimension = 0;
+}
+
+static void test_structure_io(World *w) {
+    /* HashMap order of NBTTagCompound keys, derived by hand: bucket = (h ^ h >>> 16) & 15 with h = String.hashCode,
+     * insertion order inside a bucket. "BB" = 66*31+66 = 2112 -> 0, "Type" -> 2, "Zombie" -> 5, "id" = 105*31+100 =
+     * 3355 -> 11, "VCount" -> 12, "GD" = 71*31+68 = 2269 -> 13, "HPos" -> 13 (inserted after GD), "O" = 79 -> 15;
+     * for the start: "Valid" -> 5, "ChunkZ" -> 8, "Children" -> 11 (after id), "ChunkX" -> 14. */
+    static const struct { const char *name; int dim, x, z, R; } S[] = {
+        {"Village", 0, -776, 824, 5}, {"Temple", 0, -760, 680, 3}, {"Mineshaft", 0, 1600, 1600, 5},
+        {"Stronghold", 0, -872, 1576, 5}, {"Monument", 0, 1304, 792, 4}, {"Mansion", 0, -1032, 632, 5},
+        {"Fortress", -1, 0, 0, 5}, {"EndCity", 1, 0, 0, 5},
+    };
+    char keys[512];
+    for (size_t si = 0; si < sizeof S / sizeof S[0]; si++) {
+        const char *name = S[si].name;
+        if ((!strcmp(name, "Mansion") || !strcmp(name, "EndCity")) && !have_resources) continue;
+        int fx = S[si].x, fz = S[si].z;
+        if (!strcmp(name, "Fortress") || !strcmp(name, "EndCity")) {
+            ChunkGenerator *g = gen_create("default", "", 1234567890123LL, S[si].dim, 1);
+            CHECK(structs_find_nearest(g, NULL, name, 0, 0, &fx, &fz));
+            gen_destroy(g);
+        }
+        SioRun *a = xcalloc(1, sizeof *a), *b = xcalloc(1, sizeof *b);
+        sio_run(w, S[si].dim, name, fx >> 4, fz >> 4, S[si].R, 0, a);
+        sio_run(w, S[si].dim, name, fx >> 4, fz >> 4, S[si].R, 1, b);
+        const Nbt *t = a->fresh, *p0 = sio_child(t, 0);
+        CHECK(t != NULL && p0 != NULL);
+        if (!t || !p0) { free(a); free(b); continue; }
+        int cx = a->scx, cz = a->scz;
+        printf("structure io %-10s start [%d,%d]: %d pieces, %d reloaded (%d NBT mismatches), entities %d/%d",
+               name, cx, cz, sio_nchildren(t), b->reloaded, b->mismatches, a->nspawned, b->nspawned);
+        /* the start compound (StructureStart.writeStructureComponentsToNBT) */
+        CHECK(!strcmp(nbt_string(t, "id", ""), name));
+        CHECK(nbt_int(t, "ChunkX", 0) == cx && nbt_int(t, "ChunkZ", 0) == cz);
+        CHECK(sio_type(t, "BB") == TAG_INT_ARRAY && sio_type(t, "Children") == TAG_LIST);
+        CHECK(sio_type(p0, "O") == TAG_INT && sio_type(p0, "GD") == TAG_INT && sio_bb(p0) != NULL);
+        /* NBT round trip, then the blocks generated from the read-back starts equal the originals' */
+        CHECK(b->reloaded > 0 && b->mismatches == 0);
+        CHECK(a->nspawned == b->nspawned);
+        int n = (2 * S[si].R - 1) * (2 * S[si].R - 1), same = 0;
+        for (int i = 0; i < n; i++) same += a->hash[i] == b->hash[i];
+        printf(", chunks identical %d/%d\n", same, n);
+        if (!strcmp(name, "Monument")) {
+            /* the read-back monument is rebuilt from its seed (wasCreated is not saved), which reseeds the populate
+             * Random like vanilla, so only the monument itself must match */
+            CHECK(a->prismarine > 1000 && a->prismarine == b->prismarine);
+        } else {
+            CHECK(same == n);
+        }
+        CHECK(sio_same_bytes(a->after, b->after));
+        const int32_t *bb = sio_bb(p0);
+        if (!strcmp(name, "Village")) {
+            CHECK(cx == -49 && cz == 51 && nbt_int(t, "Valid", 0) == 1 && sio_type(t, "Valid") == TAG_BYTE);
+            sio_keys(t, keys, sizeof keys);
+            CHECK(!strcmp(keys, "BB Valid ChunkZ id Children ChunkX"));
+            /* StructureVillagePieces.Start: Well(start, 0, rand, (cx << 4) + 2, (cz << 4) + 2), box y 64..78 */
+            CHECK(sio_is(p0, "ViStart") && nbt_int(p0, "GD", 9) == 0);
+            CHECK(bb && bb[0] == -782 && bb[1] == 64 && bb[2] == 818 && bb[3] == -777 && bb[4] == 78 && bb[5] == 823);
+            CHECK(nbt_int(p0, "HPos", 0) == -1 && nbt_int(p0, "VCount", 9) == 0 && sio_type(p0, "Type") == TAG_BYTE);
+            sio_keys(p0, keys, sizeof keys);
+            CHECK(!strcmp(keys, "BB Type Zombie id VCount GD HPos O"));
+            int paths = 0;
+            for (int i = 0; i < sio_nchildren(t); i++) {
+                const Nbt *q = sio_child(t, i);
+                const int32_t *qb = sio_bb(q);
+                if (!sio_is(q, "ViSR") || !qb) continue;
+                int xs = qb[3] - qb[0] + 1, zs = qb[5] - qb[2] + 1;
+                CHECK(nbt_int(q, "Length", 0) == (xs > zs ? xs : zs));   /* Path: max(getXSize, getZSize) */
+                paths++;
+            }
+            CHECK(paths > 0);
+            /* after generation: Village.villagersSpawned of every house adds up to the villagers spawned */
+            int vcount = 0;
+            for (int i = 0; i < sio_nchildren(a->after); i++) vcount += (int)nbt_int(sio_child(a->after, i), "VCount", 0);
+            CHECK(a->villagers > 0 && vcount == a->villagers);
+        } else if (!strcmp(name, "Temple")) {
+            /* the swamp hut: Feature(rand, cx * 16, 64, cz * 16, 7, 7, 9) */
+            CHECK(sio_is(p0, "TeSH") && nbt_int(p0, "Width", 0) == 7 && nbt_int(p0, "Height", 0) == 7 &&
+                  nbt_int(p0, "Depth", 0) == 9 && nbt_int(p0, "HPos", 0) == -1 && nbt_int(p0, "Witch", 9) == 0);
+            int o = (int)nbt_int(p0, "O", -1), axis_z = o == 0 || o == 2;
+            CHECK(bb && bb[0] == cx * 16 && bb[1] == 64 && bb[2] == cz * 16 && bb[4] == 70);
+            CHECK(bb && bb[3] - bb[0] + 1 == (axis_z ? 7 : 9) && bb[5] - bb[2] + 1 == (axis_z ? 9 : 7));
+            sio_keys(p0, keys, sizeof keys);
+            CHECK(!strcmp(keys, "BB Height id Witch GD Width HPos Depth O"));
+            CHECK(nbt_int(sio_child(a->after, 0), "Witch", 0) == 1);   /* the witch was spawned */
+        } else if (!strcmp(name, "Mineshaft")) {
+            /* Room(0, rand, (cx << 4) + 2, (cz << 4) + 2, type): no coordBaseMode, 8..13 wide */
+            CHECK(sio_is(p0, "MSRoom") && nbt_int(p0, "O", 0) == -1 && nbt_int(p0, "GD", 9) == 0);
+            CHECK(bb && bb[0] == cx * 16 + 2 && bb[2] == cz * 16 + 2 && bb[3] - bb[0] >= 7 && bb[3] - bb[0] <= 12);
+            CHECK(sio_type(p0, "MST") == TAG_INT && sio_type(p0, "Entrances") == TAG_LIST);
+            int corridors = 0;
+            for (int i = 1; i < sio_nchildren(t); i++) {
+                const Nbt *q = sio_child(t, i);
+                const int32_t *qb = sio_bb(q);
+                if (!qb) continue;
+                int o = (int)nbt_int(q, "O", -1);
+                if (sio_is(q, "MSCorridor")) {
+                    /* sectionCount = (axis Z ? zsize : xsize) / 5 */
+                    int len = o == 0 || o == 2 ? qb[5] - qb[2] + 1 : qb[3] - qb[0] + 1;
+                    CHECK(nbt_int(q, "Num", -1) == len / 5);
+                    CHECK(!(nbt_int(q, "hr", 0) && nbt_int(q, "sc", 0)));  /* hasSpiders = !hasRails && ... */
+                    corridors++;
+                } else if (sio_is(q, "MSCrossing")) {
+                    CHECK(o == -1 && nbt_int(q, "tf", 0) == (qb[4] - qb[1] + 1 > 3));
+                }
+            }
+            CHECK(corridors > 0);
+        } else if (!strcmp(name, "Stronghold")) {
+            /* Stairs2 -> Stairs(0, rand, (cx << 4) + 2, (cz << 4) + 2): source, OPENING, 5 x 11 x 5 */
+            CHECK(sio_is(p0, "SHStart") && nbt_int(p0, "Source", 0) == 1 && sio_type(p0, "Source") == TAG_BYTE);
+            CHECK(!strcmp(nbt_string(p0, "EntryDoor", ""), "OPENING") && nbt_int(p0, "GD", 9) == 0);
+            CHECK(bb && bb[0] == cx * 16 + 2 && bb[2] == cz * 16 + 2 && bb[3] - bb[0] == 4 && bb[4] - bb[1] == 10);
+            int portal = -1;
+            for (int i = 0; i < sio_nchildren(t); i++) if (sio_is(sio_child(t, i), "SHPR")) portal = i;
+            CHECK(portal > 0 && nbt_int(sio_child(t, portal), "Mob", 9) == 0);
+            CHECK(portal > 0 && nbt_int(sio_child(a->after, portal), "Mob", 0) == 1);   /* spawner placed */
+        } else if (!strcmp(name, "Monument")) {
+            /* MonumentBuilding(rand, cx * 16 + 8 - 29, cz * 16 + 8 - 29, facing): 58 x 23 x 58 at y 39 */
+            CHECK(sio_nchildren(t) == 1 && sio_is(p0, "OMB") && nbt_int(p0, "GD", 9) == 0);
+            CHECK(bb && bb[0] == cx * 16 - 21 && bb[1] == 39 && bb[2] == cz * 16 - 21 && bb[3] == cx * 16 + 36 &&
+                  bb[4] == 61 && bb[5] == cz * 16 + 36);
+            CHECK(p0->count == 4);                              /* Piece.writeStructureToNBT writes nothing */
+            const Nbt *pr = nbt_get(t, "Processed"), *pa = nbt_get(a->after, "Processed");
+            CHECK(pr && pr->type == TAG_LIST && pr->count == 0);
+            int inside = 1;
+            for (int i = 0; pa && i < pa->count; i++) {
+                int px = (int)nbt_int(pa->children[i], "X", 0) * 16 + 8, pz = (int)nbt_int(pa->children[i], "Z", 0) * 16 + 8;
+                if (px + 15 < bb[0] || px > bb[3] || pz + 15 < bb[2] || pz > bb[5]) inside = 0;
+            }
+            CHECK(pa && pa->count > 0 && inside);
+        } else if (!strcmp(name, "Mansion")) {
+            /* Placer.entrance: MansionTemplate "entrance" at the start position offset 9 towards rotation.rotate(WEST) */
+            static const char *const rots[4] = {"NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"};
+            static const int wdx[4] = {-9, 0, 9, 0}, wdz[4] = {0, -9, 0, 9};
+            int r = -1;
+            for (int i = 0; i < 4; i++) if (!strcmp(nbt_string(p0, "Rot", ""), rots[i])) r = i;
+            CHECK(sio_is(p0, "WMP") && !strcmp(nbt_string(p0, "Template", ""), "entrance"));
+            CHECK(!strcmp(nbt_string(p0, "Mi", ""), "NONE") && nbt_int(p0, "O", 0) == 2 && r >= 0);
+            if (r >= 0) CHECK(nbt_int(p0, "TPX", 0) == cx * 16 + 8 + wdx[r] && nbt_int(p0, "TPZ", 0) == cz * 16 + 8 + wdz[r]);
+            CHECK(nbt_int(p0, "TPY", 0) >= 61);
+        } else if (!strcmp(name, "Fortress")) {
+            /* StructureNetherBridgePieces.Start(rand, (cx << 4) + 2, (cz << 4) + 2): Crossing3 19 x 10 x 19 */
+            CHECK(sio_is(p0, "NeStart") && nbt_int(p0, "GD", 9) == 0 && p0->count == 4);
+            CHECK(bb && bb[0] == cx * 16 + 2 && bb[2] == cz * 16 + 2 && bb[3] - bb[0] == 18 && bb[4] - bb[1] == 9);
+            int ends = 0;
+            for (int i = 0; i < sio_nchildren(t); i++) {
+                const Nbt *q = sio_child(t, i);
+                if (sio_is(q, "NeBEF")) { CHECK(sio_type(q, "Seed") == TAG_INT); ends++; }
+                if (sio_is(q, "NeSCLT") || sio_is(q, "NeSCRT")) CHECK(sio_type(q, "Chest") == TAG_BYTE);
+                if (sio_is(q, "NeMT")) CHECK(nbt_int(q, "Mob", 9) == 0);
+            }
+            CHECK(ends > 0);
+        } else if (!strcmp(name, "EndCity")) {
+            /* startHouseTower: CityTemplate "base_floor" at (cx * 16 + 8, y, cz * 16 + 8), overwrite, rotation from
+             * new Random(cx + cz * 10387313); then "second_floor" at transform(-1, 0, -1), no overwrite */
+            static const char *const rots[4] = {"NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"};
+            static const int sdx[4] = {-1, 1, 1, -1}, sdz[4] = {-1, -1, 1, 1};
+            JRandom rr;
+            jr_seed(&rr, (int64_t)(cx + cz * 10387313));
+            int r = gr_int(&rr, 4);
+            const Nbt *p1 = sio_child(t, 1);
+            CHECK(sio_is(p0, "ECP") && !strcmp(nbt_string(p0, "Template", ""), "base_floor") && nbt_int(p0, "OW", 0) == 1);
+            CHECK(!strcmp(nbt_string(p0, "Rot", ""), rots[r]) && nbt_int(p0, "O", 0) == 2 && nbt_int(p0, "GD", 9) == 0);
+            CHECK(nbt_int(p0, "TPX", 0) == cx * 16 + 8 && nbt_int(p0, "TPZ", 0) == cz * 16 + 8 && nbt_int(p0, "TPY", 0) >= 60);
+            CHECK(sio_is(p1, "ECP") && !strcmp(nbt_string(p1, "Template", ""), "second_floor") && nbt_int(p1, "OW", 9) == 0);
+            CHECK(nbt_int(p1, "TPX", 0) == cx * 16 + 8 + sdx[r] && nbt_int(p1, "TPZ", 0) == cz * 16 + 8 + sdz[r] &&
+                  nbt_int(p1, "TPY", 0) == nbt_int(p0, "TPY", 1));
+        }
+        nbt_free(a->fresh); nbt_free(a->after); nbt_free(b->fresh); nbt_free(b->after);
+        free(a);
+        free(b);
+    }
+
+    /* save -> reload -> generate: <world>/data/Village.dat is written by structs_save_data and read back by the next
+     * generator (initializeStructureData); VCount comes back, so the villagers are not spawned a second time */
+    {
+        char dir[128], path[200], dpath[160];
+        snprintf(dir, sizeof dir, "build/test_gen_sd_%lu", (unsigned long)time(NULL) ^ (unsigned long)clock());
+        snprintf(dpath, sizeof dpath, "%s/data", dir);
+        snprintf(path, sizeof path, "%s/data/Village.dat", dir);
+        dir_create(dir);
+        snprintf(w->dir, sizeof w->dir, "%s", dir);
+        int counts[2] = {0, 0}, loaded[2] = {0, 0};
+        for (int pass = 0; pass < 2; pass++) {
+            ChunkGenerator *g = gen_create("default", "", 1234567890123LL, 0, 1);
+            w->generator = g;
+            nspawned = 0;
+            for (int cx = -49 - 4; cx <= -49 + 4; cx++)
+                for (int cz = 51 - 4; cz <= 51 + 4; cz++) world_get_chunk(w, cx, cz);
+            counts[pass] = count_spawned("villager") + count_spawned("zombie_villager");
+            loaded[pass] = structs_loaded_starts(g, "Village");
+            if (pass == 0) {
+                w->read_only = 1;
+                structs_save_data(g, w);                   /* read-only worlds never write */
+                CHECK(!file_exists(path));
+                w->read_only = 0;
+            }
+            structs_save_data(g, w);
+            world_reset();
+            gen_destroy(g);
+            CHECK(file_exists(path));
+        }
+        printf("structure io save/reload: villagers %d then %d, starts loaded %d then %d\n", counts[0], counts[1], loaded[0],
+               loaded[1]);
+        CHECK(counts[0] > 0 && counts[1] == 0);
+        CHECK(loaded[0] == 0 && loaded[1] > 0);
+        Nbt *root = nbt_load_gzip(path);
+        const Nbt *data = nbt_get(root, "data"), *features = nbt_get(data, "Features");
+        const Nbt *v = nbt_get(features, "[-49,51]");
+        CHECK(root && root->count == 1 && data && data->count == 1 && features && features->type == TAG_COMPOUND);
+        CHECK(v && !strcmp(nbt_string(v, "id", ""), "Village") && nbt_int(v, "Valid", 0) == 1);
+        int vcount = 0;
+        for (int i = 0; i < sio_nchildren(v); i++) vcount += (int)nbt_int(sio_child(v, i), "VCount", 0);
+        CHECK(vcount == counts[0]);
+        /* every start is keyed by formatChunkCoords(ChunkX, ChunkZ) */
+        for (int i = 0; features && i < features->count; i++) {
+            char key[40];
+            snprintf(key, sizeof key, "[%d,%d]", (int)nbt_int(features->children[i], "ChunkX", 0),
+                     (int)nbt_int(features->children[i], "ChunkZ", 0));
+            CHECK(!strcmp(key, features->children[i]->name));
+        }
+        nbt_free(root);
+        static const char *const files[] = {"Village", "Mineshaft", "Stronghold", "Temple", "Monument", "Mansion"};
+        for (int i = 0; i < 6; i++) {
+            snprintf(path, sizeof path, "%s/%s.dat", dpath, files[i]);
+            remove(path);
+        }
+        rmdir(dpath);
+        rmdir(dir);
+        w->dir[0] = 0;
+        w->generator = NULL;
+    }
+}
+
 int main(void) {
-    jar = zip_open("libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar");
-    if (!jar) printf("client jar not found: template structures (igloos, end cities, mansions, fossils) are skipped\n");
+    have_resources = file_exists("resources/index.txt");
+    if (!have_resources) printf("default resources not imported: template structures (igloos, end cities, mansions, fossils) are skipped\n");
     /* ---- java.util.Random known values ---- */
     JRandom r;
     jr_seed(&r, 0);
@@ -464,7 +781,7 @@ int main(void) {
             case 1: CHECK(loot_n > 0 || count_spawned("witch") > 0 || counts[B_SNOW] > 0); break;
             case 2: CHECK(counts[B_RAIL] > 0); CHECK(counts[B_WEB] > 0); break;
             case 3: CHECK(counts[B_PRISMARINE] > 1000); CHECK(count_spawned("elder_guardian") == 3); break;
-            case 4: if (jar) CHECK(loot_n > 0 && count_spawned("evocation_illager") + count_spawned("vindication_illager") > 0); break;
+            case 4: if (have_resources) CHECK(loot_n > 0 && count_spawned("evocation_illager") + count_spawned("vindication_illager") > 0); break;
             case 5: CHECK(counts[B_END_PORTAL_FRAME] == 12); CHECK(loot_n > 0); break;
             }
             world_reset();
@@ -529,7 +846,7 @@ int main(void) {
         printf("chunk 10,10 ores coal %d iron %d gold %d redstone %d diamond %d lapis %d, hash %08x\n", ores[0], ores[1],
                ores[2], ores[3], ores[4], ores[5], chunk_hash(c));
         CHECK(ores[0] == 172 && ores[1] == 82 && ores[2] == 56 && ores[3] == 22 && ores[4] == 0 && ores[5] == 11);
-        if (jar) CHECK(chunk_hash(c) == 0x9eeae6c7u);   /* desert fossils need the templates */
+        if (have_resources) CHECK(chunk_hash(c) == 0x9eeae6c7u);   /* desert fossils need the templates */
         world_reset();
         /* BiomeMesa.genTerrainBlocks only counts stone blocks towards its 15-block limit: the mesa surface near
          * (64,-128) is clay/sand, never bare stone */
@@ -572,6 +889,9 @@ int main(void) {
         w->dimension = 0;
     }
 
+    /* ---- structure starts saved to and read from <world>/data/<Name>.dat ---- */
+    test_structure_io(w);
+
     /* ---- other generators ---- */
     static const char *types[] = {"largeBiomes", "amplified", "customized", "default_1_1", "flat"};
     for (int i = 0; i < 5; i++) {
@@ -585,6 +905,13 @@ int main(void) {
         world_reset();
         gen_destroy(g);
     }
+    /* WorldProvider: Biome.getBiome(flatGeneratorInfo.getBiome(), Biomes.DEFAULT) - an unknown id is Ocean, a known one kept */
+    g = gen_create("flat", "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;200;", SEED, 0, 1);
+    CHECK(g->single_biome == 0);
+    gen_destroy(g);
+    g = gen_create("flat", "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;6;", SEED, 0, 1);
+    CHECK(g->single_biome == 6);
+    gen_destroy(g);
     for (int dim = -1; dim <= 1; dim += 2) {
         g = gen_create("default", "", SEED, dim, 1);
         w->generator = g;

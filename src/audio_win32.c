@@ -8,9 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include "audio.h"
+#include "util.h"   /* log_info */
 
+/* 4 x 1024 frames is ~23 ms per buffer and a ~93 ms ring at 44.1 kHz. Four buffers rather than two or three: the
+ * refill loop below takes the mixer lock, which the game thread also holds inside play_sound, so the extra slack
+ * absorbs lock contention and scheduling hiccups without underrunning. Shrinking the ring to shorten the latency
+ * was tried and produced audible breakup: at 512 frames a game thread running at 30 fps cannot always refill in
+ * time, and the audible delay is not here anyway (see the note in audio.h). The wait timeout must stay well under
+ * the ring, or a missed completion event becomes a guaranteed gap. */
 #define NUM_BUFFERS 4
-#define BUFFER_FRAMES 1024          /* ~23 ms each at 44.1 kHz */
+#define BUFFER_FRAMES 1024
 
 static struct {
     HWAVEOUT wo;
@@ -42,7 +49,7 @@ static DWORD WINAPI wave_thread(LPVOID arg) {
             W.inflight[i] = 1;
             W.next = (W.next + 1) % NUM_BUFFERS;
         }
-        WaitForSingleObject(W.event, 50);
+        WaitForSingleObject(W.event, 20);
     }
     return 0;
 }
@@ -80,6 +87,18 @@ int audio_device_open(int rate, AudioMixCallback cb, void *user) {
             CloseHandle(W.event);
             memset(&W, 0, sizeof W);
             return 0;
+        }
+    }
+    /* Which device the WAVE_MAPPER picked. Worth logging: on a remote desktop session it is "Remote Audio", and
+     * the redirection to the client adds far more latency than this ring does - the delay is not ours to shorten. */
+    {
+        UINT n = waveOutGetNumDevs();
+        log_info("audio: %d x %d frames (%.0f ms) buffered, %u waveOut device(s)", NUM_BUFFERS, BUFFER_FRAMES,
+                 (double)(NUM_BUFFERS * BUFFER_FRAMES) * 1000.0 / (double)rate, n);
+        for (UINT i = 0; i < n && i < 8; i++) {
+            WAVEOUTCAPSA caps;
+            if (waveOutGetDevCapsA(i, &caps, sizeof caps) == MMSYSERR_NOERROR)
+                log_info("audio:   device %u: %s", i, caps.szPname);
         }
     }
     W.open = 1;

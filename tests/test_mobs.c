@@ -14,11 +14,13 @@
 #include "../src/sound.h"
 #include "../src/audio.h"
 #include "../src/options.h"
+#include "../src/maps.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-void ench_add_to_stack(ItemStack *st, int id, int level);   /* gui_enchant.h (pulling in gui.h is not wanted here) */
+void ench_add_to_stack(ItemStack *st, int id, int level);
+ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */   /* gui_enchant.h (pulling in gui.h is not wanted here) */
 
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-58s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
@@ -1780,8 +1782,8 @@ static void test_audit_hostileA(const char *root) {
     }
     int ncharge = 0;
     double charge = hk ? hA_mod_sum(hk, ATTR_SPAWN_REINFORCEMENTS, "Zombie reinforcement caller charge", &ncharge) : 0.0;
-    CHECK("zombie reinforcements: plain zombies, -0.05f charges", hk && spawned > 0 && count_type_live(w, "husk") == husks_before &&
-          fabs(charge - spawned * (double)-0.05f) < 1e-9 && ncharge <= MAX_ATTR_MODS,
+    CHECK("zombie reinforcements: plain zombies, one -0.05f charge each", hk && spawned > 0 && count_type_live(w, "husk") == husks_before &&
+          fabs(charge - spawned * (double)-0.05f) < 1e-9 && ncharge == spawned,
           "spawned %d, husks %d->%d, charge %.12f (want %.12f) in %d modifiers", spawned, husks_before, count_type_live(w, "husk"),
           charge, spawned * (double)-0.05f, ncharge);
     set_rule(w, "doMobSpawning", "false");
@@ -2344,6 +2346,18 @@ static void test_audit_aiB(const char *root) {
 }
 
 /* ------------------------------------------------------------------ audit_passiveC: villager, iron golem, snow golem */
+/* World.isChunkGeneratedAt as EntityVillager.TreasureMapForEmeralds uses it (loaded, or saved in the region file) */
+static int tm_generated(World *w, int cx, int cz) {
+    if (world_get_chunk_if_loaded(w, cx, cz)) return 1;
+    if (!w->dir[0]) return 0;
+    char rd[1100];
+    if (w->dimension == 0) snprintf(rd, sizeof rd, "%s/region", w->dir);
+    else snprintf(rd, sizeof rd, "%s/DIM%d/region", w->dir, w->dimension);
+    Nbt *root = region_read_chunk(rd, cx, cz);
+    if (!root) return 0;
+    nbt_free(root);
+    return 1;
+}
 static Entity *pC_villager(World *w, double x, int prof, int career, int level, Nbt *extra) {
     Nbt *tag = extra ? extra : nbt_new(TAG_COMPOUND, NULL);
     nbt_set_int(tag, TAG_INT, "Profession", prof);
@@ -2394,17 +2408,46 @@ static void test_audit_passiveC(const char *root) {
               "orb %d want %d uses %d", orb ? entity_get_int(orb, "xp_orb.value", -1) : -1, xp, m[0].uses);
         kill_all_non_players(w);
     }
-    /* cartographer (Career 2) level 3 -> 4: two TreasureMapForEmeralds; the prices (nextInt(9), nextInt(13)) are rolled
-     * even though no explorer map offer is added */
+    /* cartographer (Career 2) level 3 -> 4: two TreasureMapForEmeralds (monument 12..20, mansion 16..28 emeralds + a
+     * compass). Each rolls its price from the villager's Random, then World.findNearestStructure(dest, BlockPos(villager),
+     * findUnexplored) - which reseeds World.rand - makes a scale 2 unlimited tracking map centred on the target with the
+     * biome preview, a "+" decoration of the monument / mansion type, display.MapColor and LocName; no offer without a
+     * structure. The expected targets come from the same search run beforehand. */
     {
         Entity *v = pC_villager(w, 4.5, 1, 2, 3, NULL);
         jr_seed(&v->rand, 4242);
         JRandom r; jr_seed(&r, 4242);
-        jr_next_int_n(&r, 9); jr_next_int_n(&r, 13);
+        int p1 = 12 + jr_next_int_n(&r, 9), p2 = 16 + jr_next_int_n(&r, 13);
+        int mx = 0, mz = 0, nx = 0, nz = 0;
+        JRandom wr1, wr2;
+        jr_seed(&wr1, 1); jr_seed(&wr2, 1);
+        int has_m = w->generator && structs_find_nearest_ex(w->generator, w, "Monument", 4, 20, 1, tm_generated, &wr1, &mx, &mz);
+        int has_n = w->generator && structs_find_nearest_ex(w->generator, w, "Mansion", 4, 20, 1, tm_generated, &wr2, &nx, &nz);
         int n = -1;
-        villager_get_recipes(v, &n);
+        MerchantRecipe *m = villager_get_recipes(v, &n);
         int want = jr_next_int(&r), got = jr_next_int(&v->rand);
-        CHECK("EntityVillager cartographer L4: treasure map price rolls kept", n == 0 && got == want, "n=%d rand %s", n, got == want ? "in step" : "OFF");
+        int wr_ok = !w->generator || jr_next_int(&wr2) == jr_next_int(&w->rand);
+        int ok = n == has_m + has_n && got == want && wr_ok;
+        for (int k = 0; ok && k < n; k++) {
+            int mon = has_m && k == 0;
+            const MerchantRecipe *t = &m[k];
+            const Nbt *deco = t->sell.tag ? nbt_get(t->sell.tag, "Decorations") : NULL;
+            const Nbt *d0 = deco && deco->count == 1 ? deco->children[0] : NULL;
+            const Nbt *disp = t->sell.tag ? nbt_get(t->sell.tag, "display") : NULL;
+            const char *loc = disp ? nbt_string(disp, "LocName", "") : "";
+            MapData *md = t->sell.id == ITEM_FILLED_MAP ? maps_get(w, t->sell.damage) : NULL;
+            int tx = mon ? mx : nx, tz = mon ? mz : nz, span = 128 * 4;
+            ok = t->buy1.id == item_by_name("emerald")->id && t->buy1.count == (mon ? p1 : p2) && t->buy2.id == item_by_name("compass")->id &&
+                 t->buy2.count == 1 && d0 && nbt_int(d0, "type", -1) == (mon ? MAPDECO_MONUMENT : MAPDECO_MANSION) &&
+                 !strcmp(nbt_string(d0, "id", ""), "+") && nbt_double(d0, "x", 0) == tx && nbt_double(d0, "z", 0) == tz &&
+                 nbt_double(d0, "rot", 0) == 180.0 && disp && nbt_int(disp, "MapColor", 0) == (mon ? 3830373 : 5393476) &&
+                 !strcmp(loc, mon ? "filled_map.monument" : "filled_map.mansion") && md && md->scale == 2 && md->tracking_position &&
+                 md->unlimited_tracking && md->x_center == (int)floor((tx + 64.0) / span) * span + span / 2 - 64 &&
+                 md->z_center == (int)floor((tz + 64.0) / span) * span + span / 2 - 64;
+        }
+        CHECK("EntityVillager cartographer L4: explorer maps (price, unexplored target, decoration, World.rand)", ok,
+              "n=%d (monument %d at %d,%d, mansion %d at %d,%d) villager rand %s, world rand %s", n, has_m, mx, mz, has_n, nx, nz,
+              got == want ? "in step" : "OFF", wr_ok ? "in step" : "OFF");
         kill_all_non_players(w);
     }
     /* getProfession = max(p % 6, 0): 7 -> 1 (NBT writes getProfession()); hasEnoughItems/wantsMoreFood use it:
@@ -3826,8 +3869,12 @@ static void test_sound_hooks(const char *root) {
     int hx = floor_i(g_heard_cave.x), hy = floor_i(g_heard_cave.y), hz = floor_i(g_heard_cave.z);
     double dx = g_heard_cave.x - p->e.posX, dy = g_heard_cave.y - p->e.posY, dz = g_heard_cave.z - p->e.posZ;
     double d = dx * dx + dy * dy + dz * dz;
+    /* the position comes from the unseeded updateLCG (new Random() in vanilla), so any dark air of the world qualifies -
+     * the covered layer or a cave of the world copy; check the rule itself, not the place (it was flaky) */
+    int dark_air = world_is_air(w, hx, hy, hz) && world_get_light_for(w, LIGHT_SKY, hx, hy, hz) == 0 &&
+                   world_get_light(w, hx, hy, hz, 0) <= 7;
     CHECK("sound_hooks: ambient.cave in dark air 2..16 blocks away, volume 0.7", g_heard_cave.count == 1 && sky == 0 && blk == 0 &&
-          (hy == 41 || hy == 42) && hx >= 16 && hx < 32 && hz >= 0 && hz < 16 && d > 4.0 && d < 256.0 && g_heard_cave.volume == 0.7f,
+          dark_air && d > 4.0 && d < 256.0 && g_heard_cave.volume == 0.7f,
           "after %d ticks at %d %d %d (d2 %.1f, sky %d)", ticks, hx, hy, hz, d, sky);
     CHECK("sound_hooks: ambienceTicks = rand(12000) + 6000 afterwards", after >= 6000 && after < 18000, "%d", after);
     /* while ambienceTicks runs down nothing plays */
@@ -3920,6 +3967,187 @@ static void test_player_actions(const char *root) {
     audit_close(w, p);
 }
 
+/* ------------------------------------------------------------------ parity_entities: the entity parity pass
+ * (replaceItemInInventory overrides, squid seed, armor stand slots, slime size notify, creative vs Invulnerable,
+ * EntityTracker ranges, ...). Values follow the Java; each check says which method it covers. */
+static int pe_has_task(Entity *e, const char *cls) { return hb_task_pri(e, 0, cls) >= 0; }
+
+static void test_parity_entities(const char *root) {
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+    Entity *pe = &p->e;
+    int emerald = item_by_name("emerald")->id, saddle = item_by_name("saddle")->id;
+    /* EntityVillager.replaceItemInInventory: EntityLiving's slots first (98 = main hand), then 300..307 */
+    {
+        Entity *v = entity_summon(w, "villager", 4.5, 100.0, 4.5);
+        int a = entity_replace_item_in_inventory(v, 300, stack_make(emerald, 3, 0));
+        int b = entity_replace_item_in_inventory(v, 307, stack_make(emerald, 99, 0));
+        ItemStack s308 = stack_make(emerald, 1, 0);
+        int c = entity_replace_item_in_inventory(v, 308, s308);
+        stack_free(&s308);
+        int d = entity_replace_item_in_inventory(v, 98, stack_make(267, 1, 0));
+        int n = 0;
+        ItemStack *inv = villager_inventory(v, &n);
+        CHECK("replaceitem villager: 300 / 307 inventory (count cut to 64), 308 refused, 98 main hand",
+              a && b && !c && d && n == 8 && inv[0].id == emerald && inv[0].count == 3 && inv[7].count == 64 &&
+              entity_equipment(v, EQ_MAINHAND)->id == 267, "%d %d %d %d n %d counts %d %d", a, b, c, d, n, inv[0].count, inv[7].count);
+        kill_all_non_players(w);
+    }
+    /* AbstractHorse / AbstractChestHorse.replaceItemInInventory: 400 saddle only, 401 armor that fits, 499 chest,
+     * 500 + i chest slots, no hand / armour slots */
+    {
+        Entity *h = entity_summon(w, "horse", 4.5, 100.0, 4.5);
+        ItemStack dirt = stack_make(3, 1, 0), sw = stack_make(267, 1, 0);
+        int s1 = entity_replace_item_in_inventory(h, 400, dirt);
+        int s2 = entity_replace_item_in_inventory(h, 400, stack_make(saddle, 1, 0));
+        int s3 = entity_replace_item_in_inventory(h, 401, stack_make(418, 1, 0));   /* golden horse armor */
+        int s4 = entity_replace_item_in_inventory(h, 98, sw);
+        int s5 = entity_replace_item_in_inventory(h, 500, dirt);
+        CHECK("replaceitem horse: saddle / armor accepted (saddled, armor 7), dirt as saddle, 98 and 500 refused",
+              !s1 && s2 && s3 && !s4 && !s5 && entity_get_int(h, "horse.saddled", 0) && entity_get_int(h, "horse.armor", 0) == 2 &&
+              entity_attribute(h, ATTR_ARMOR) == 7.0, "%d %d %d %d %d saddled %d armor %d (%.1f)", s1, s2, s3, s4, s5,
+              entity_get_int(h, "horse.saddled", 0), entity_get_int(h, "horse.armor", 0), entity_attribute(h, ATTR_ARMOR));
+        Entity *d = entity_summon(w, "donkey", 8.5, 100.0, 4.5);
+        int size = 0, cols = 0, flags = 0;
+        ItemStack *hi;
+        ItemStack horse_armor = stack_make(417, 1, 0), empty = stack_make(0, 0, 0);
+        int t1 = entity_replace_item_in_inventory(d, 401, horse_armor);
+        int t2 = entity_replace_item_in_inventory(d, 499, stack_make(ID_CHEST, 1, 0));
+        int t3 = entity_replace_item_in_inventory(d, 514, stack_make(3, 5, 0));
+        int t4 = entity_replace_item_in_inventory(d, 515, dirt);
+        hi = horse_inventory(d, &size, &cols, &flags);
+        int chest_size = size, last = hi && size == 17 ? hi[16].count : -1;
+        int t5 = entity_replace_item_in_inventory(d, 499, empty);
+        hi = horse_inventory(d, &size, &cols, &flags);
+        CHECK("replaceitem donkey: no armor, 499 adds the chest (17 slots, 514 last), empty 499 removes it and its items",
+              !t1 && t2 && t3 && !t4 && t5 && chest_size == 17 && last == 5 && size == 2 && hi && stack_empty(&hi[16]) &&
+              !entity_get_int(d, "horse.chest", 1), "%d %d %d %d %d size %d->%d last %d", t1, t2, t3, t4, t5, chest_size, size, last);
+        Entity *l = entity_summon(w, "llama", 12.5, 100.0, 4.5);
+        int u1 = entity_replace_item_in_inventory(l, 401, stack_make(171, 1, 14));   /* red carpet */
+        CHECK("replaceitem llama: 401 takes a carpet (decor colour 14)", u1 && entity_get_int(l, "llama.carpet", -1) == 14,
+              "%d carpet %d", u1, entity_get_int(l, "llama.carpet", -1));
+        stack_free(&dirt); stack_free(&sw); stack_free(&horse_armor);
+        kill_all_non_players(w);
+    }
+    /* AbstractSkeleton.setItemStackToSlot: a main-hand store from /replaceitem re-runs setCombatTask */
+    {
+        Entity *s = entity_summon(w, "skeleton", 4.5, 100.0, 4.5);
+        int bow0 = pe_has_task(s, "AttackRangedBow");
+        int ok1 = entity_replace_item_in_inventory(s, 98, stack_make(267, 1, 0));
+        int melee = pe_has_task(s, "SkeletonAttackMelee"), bow1 = pe_has_task(s, "AttackRangedBow");
+        int ok2 = entity_replace_item_in_inventory(s, 103, stack_make(3, 1, 0));   /* the head takes anything */
+        int ok3 = entity_replace_item_in_inventory(s, 98, stack_make(261, 1, 0));
+        int bow2 = pe_has_task(s, "AttackRangedBow"), melee2 = pe_has_task(s, "SkeletonAttackMelee");
+        CHECK("replaceitem skeleton: sword -> melee task, bow -> bow task (setCombatTask on MAINHAND)",
+              bow0 && ok1 && melee && !bow1 && ok2 && ok3 && bow2 && !melee2, "bow %d / %d melee %d / %d / %d", bow0, bow2, melee, bow1, melee2);
+        kill_all_non_players(w);
+    }
+    /* EntitySquid: rand.setSeed(1 + entityId) before rotationVelocity = 1 / (nextFloat + 1) * 0.2 */
+    {
+        Entity *q = entity_create(w, entity_type_by_name("squid"));
+        JRandom r;
+        jr_seed(&r, (int64_t)(1 + q->id));
+        float want = 1.0f / (jr_next_float(&r) + 1.0f) * 0.2f;
+        int next_ok = jr_next_int(&r) == jr_next_int(&q->rand);
+        /* the squid keeps rotationVelocity private; the roll speed is observable through the first living update */
+        CHECK("EntitySquid seeds its Random with 1 + entity id", next_ok && q->id > 0, "id %d want rv %.6f", q->id, want);
+        entity_free(q);
+    }
+    /* EntitySlime.notifyDataManagerChange: a size change snaps the body yaw to the head */
+    {
+        Entity *sl = entity_summon(w, "slime", 4.5, 100.0, 4.5);
+        entity_set_int(sl, "slime.size", 1);
+        sl->rotationYawHead = 30.0f; sl->rotationYaw = 100.0f; sl->renderYawOffset = 50.0f;
+        entity_set_int(sl, "slime.size", 3);
+        float y1 = sl->rotationYaw, r1 = sl->renderYawOffset;
+        sl->rotationYaw = 100.0f;
+        entity_set_int(sl, "slime.size", 3);   /* no change: no notify */
+        CHECK("EntitySlime size change snaps rotationYaw / renderYawOffset to the head (only on a change)",
+              y1 == 30.0f && r1 == 30.0f && sl->rotationYaw == 100.0f, "%.1f %.1f then %.1f", y1, r1, sl->rotationYaw);
+        kill_all_non_players(w);
+    }
+    /* Entity.isEntityInvulnerable: Invulnerable stops everything but the void and creative players */
+    {
+        Nbt *tag = nbt_new(TAG_COMPOUND, NULL);
+        nbt_set_int(tag, TAG_BYTE, "Invulnerable", 1);
+        Entity *z = entity_summon_nbt(w, "zombie", 4.5, 100.0, 4.5, tag);
+        nbt_free(tag);
+        DamageSource ds = ds_player(pe);
+        float h0 = z->health;
+        entity_attack_from(z, &ds, 4.0f);
+        float h1 = z->health;
+        player_set_game_type(p, 1);
+        z->hurtResistantTime = 0;
+        entity_attack_from(z, &ds, 4.0f);
+        float h2 = z->health;
+        player_set_game_type(p, 0);
+        CHECK("Invulnerable mob: a survival hit does nothing, a creative player's hit hurts (isCreativePlayer)",
+              h1 == h0 && h2 < h1, "%.1f %.1f %.1f", h0, h1, h2);
+        kill_all_non_players(w);
+    }
+    /* EntityArmorStand.applyPlayerInteraction / swapItem with DisabledSlots in EntityEquipmentSlot.getSlotIndex order
+     * (head = 4: +0 locked, +8 no taking out, +16 no putting in) */
+    {
+        int res[4], placed[4];
+        static const int DIS[4] = {0, 1 << 4, 1 << (4 + 16), 1 << 5};   /* none, head locked, head no-put, off hand locked */
+        for (int k = 0; k < 4; k++) {
+            Nbt *tag = nbt_new(TAG_COMPOUND, NULL);
+            nbt_set_int(tag, TAG_INT, "DisabledSlots", DIS[k]);
+            Entity *st = entity_summon_nbt(w, "armor_stand", 4.5 + k * 2, 100.0, 4.5, tag);
+            nbt_free(tag);
+            clear_inventory(p);
+            p->main[0] = stack_make(306, 1, 0);   /* iron helmet */
+            p->current_item = 0;
+            res[k] = entity_vt(st)->process_interact(st, pe, 0);
+            placed[k] = entity_equipment(st, EQ_HEAD)->id == 306 && stack_empty(&p->main[0]);
+        }
+        CHECK("armor stand DisabledSlots: head bit 4 locks, bit 20 forbids putting in, bit 5 (off hand) does not matter",
+              placed[0] && !placed[1] && !res[1] && !placed[2] && res[2] && placed[3], "placed %d %d %d %d res %d %d %d %d",
+              placed[0], placed[1], placed[2], placed[3], res[0], res[1], res[2], res[3]);
+        Entity *st = entity_summon(w, "armor_stand", 20.5, 100.0, 4.5);
+        clear_inventory(p);
+        p->main[0] = stack_make(421, 1, 0);   /* name tag: PASS */
+        int nt = entity_vt(st)->process_interact(st, pe, 0);
+        DamageSource ds = ds_player(pe);
+        st->invisible = 1;
+        int hit_inv = entity_attack_from(st, &ds, 1.0f);
+        int alive_inv = !st->isDead;
+        st->invisible = 0;
+        int hit = entity_attack_from(st, &ds, 1.0f);
+        CHECK("armor stand: a name tag passes, invisible stands ignore hits, a punch returns false (no-damage sound)",
+              !nt && !hit_inv && alive_inv && !hit && !st->isDead, "nt %d inv %d/%d hit %d dead %d", nt, hit_inv, alive_inv, hit, st->isDead);
+        clear_inventory(p);
+        kill_all_non_players(w);
+    }
+    /* EntityTracker: IAnimals 80, items 64, square in x / z, capped by view distance * 16 - 16 */
+    {
+        int saved = g_options.render_distance;
+        g_options.render_distance = 12;
+        reset_player(p, -40.5, 100.0, 8.5);
+        Entity *z1 = entity_summon(w, "zombie", -40.5 + 70.0, 100.0, 8.5 + 20.0);
+        Entity *z2 = entity_summon(w, "zombie", -40.5 + 79.0, 100.0, 8.5 - 20.0);
+        Entity *z3 = entity_summon(w, "zombie", -40.5 + 81.0, 100.0, 8.5);
+        Entity *it = entity_spawn_item(w, -40.5 + 66.0, 100.0, 8.5, stack_make(3, 1, 0));
+        Entity *it2 = entity_spawn_item(w, -40.5 + 60.0, 100.0, 8.5, stack_make(3, 1, 0));
+        world_tick_entities(w);
+        int a = entity_client_tracked(z1), b = entity_client_tracked(z2), c = entity_client_tracked(z3);
+        int d = entity_client_tracked(it), e2 = entity_client_tracked(it2);
+        g_options.render_distance = 4;   /* max 48: re-tested only after a move of more than 4 blocks */
+        world_tick_entities(w);
+        int kept = entity_client_tracked(z1);
+        reset_player(p, -40.5 + 5.0, 100.0, 8.5);
+        world_tick_entities(w);
+        int dropped = !entity_client_tracked(z1);
+        CHECK("EntityTracker: zombies within 80 (square), not 81; items within 64; view cap re-tested after a 4-block move",
+              a && b && !c && !d && e2 && kept && dropped, "%d %d %d %d %d kept %d dropped %d", a, b, c, d, e2, kept, dropped);
+        g_options.render_distance = saved;
+        reset_player(p, 24.5, 100.0, 8.5);
+        kill_all_non_players(w);
+    }
+    audit_close(w, p);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -3953,6 +4181,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("player_save", test_player_save(root));
     RUN_GROUP("sound_hooks", test_sound_hooks(root));
     RUN_GROUP("player_actions", test_player_actions(root));
+    RUN_GROUP("parity_entities", test_parity_entities(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

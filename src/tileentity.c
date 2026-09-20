@@ -12,6 +12,49 @@
 
 Nbt *nbt_clone(const Nbt *t);  /* item.c */
 
+/* local copies of entity.c's nbt_remove / UUID helpers: test_net links this file without the entity system */
+static void te_nbt_remove(Nbt *c, const char *name) {
+    if (!c || c->type != TAG_COMPOUND) return;
+    for (int i = 0; i < c->count; i++) {
+        if (c->children[i]->name && !strcmp(c->children[i]->name, name)) {
+            nbt_free(c->children[i]);
+            memmove(&c->children[i], &c->children[i + 1], sizeof(Nbt *) * (size_t)(c->count - i - 1));
+            c->count--;
+            return;
+        }
+    }
+}
+#define nbt_remove te_nbt_remove
+/* java.util.UUID.fromString (Java 8: five '-'-separated hex fields, Long.parseLong(field, 16) each) */
+static int te_uuid_parse(const char *s, int64_t *most, int64_t *least) {
+    uint64_t f[5];
+    const char *p = s;
+    for (int i = 0; i < 5; i++) {
+        int neg = 0;
+        if (*p == '+' || (*p == '-' && i == 0)) { neg = *p == '-'; p++; }
+        uint64_t v = 0;
+        int n = 0;
+        for (; *p && *p != '-'; p++, n++) {
+            int c = *p, d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0 || n >= 16) return 0;
+            v = v * 16 + (uint64_t)d;
+        }
+        if (n == 0) return 0;
+        f[i] = neg ? (uint64_t)0 - v : v;
+        if (i < 4) { if (*p != '-') return 0; p++; }
+        else if (*p) return 0;
+    }
+    *most = (int64_t)((f[0] & 0xFFFFFFFFULL) << 32 | (f[1] & 0xFFFFULL) << 16 | (f[2] & 0xFFFFULL));
+    *least = (int64_t)((f[3] & 0xFFFFULL) << 48 | (f[4] & 0xFFFFFFFFFFFFULL));
+    return 1;
+}
+/* UUID.toString */
+static void te_uuid_format(int64_t most, int64_t least, char *out) {
+    uint64_t m = (uint64_t)most, l = (uint64_t)least;
+    sprintf(out, "%08x-%04x-%04x-%04x-%012llx", (unsigned)(m >> 32), (unsigned)((m >> 16) & 0xFFFF), (unsigned)(m & 0xFFFF),
+            (unsigned)(l >> 48), (unsigned long long)(l & 0xFFFFFFFFFFFFULL));
+}
+
 static const struct { int block; const char *id; int slots; } TE_TYPES[] = {
     {54, "minecraft:chest", 27}, {146, "minecraft:chest", 27}, {61, "minecraft:furnace", 3}, {62, "minecraft:furnace", 3},
     {23, "minecraft:dispenser", 9}, {158, "minecraft:dropper", 9}, {154, "minecraft:hopper", 5},
@@ -74,6 +117,8 @@ void tile_remove(World *w, int x, int y, int z) {
     }
 }
 
+void tile_spawner_defaults(Nbt *t, const char *entity);
+
 Nbt *tile_get_or_create(World *w, int x, int y, int z) {
     Nbt *t = tile_get(w, x, y, z);
     if (t) return t;
@@ -87,10 +132,56 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z) {
     nbt_set_int(t, TAG_INT, "x", x);
     nbt_set_int(t, TAG_INT, "y", y);
     nbt_set_int(t, TAG_INT, "z", z);
+    if (bid == 52) tile_spawner_defaults(t, "minecraft:pig");   /* mob_spawner */
+    if (bid == 211) nbt_set_int(t, TAG_BYTE, "auto", 1);   /* BlockCommandBlock.createNewTileEntity: setAuto(chain) */
+    if (bid == 255) {
+        /* TileEntityStructure.writeToNBT of a new tile entity (position 0,1,0, mode DATA, ignoreEntities and
+         * showBoundingBox true, integrity 1): readFromNBT of a compound without these reads 0 / false instead */
+        nbt_set_string(t, "name", "");
+        nbt_set_string(t, "author", "");
+        nbt_set_string(t, "metadata", "");
+        nbt_set_int(t, TAG_INT, "posX", 0);
+        nbt_set_int(t, TAG_INT, "posY", 1);
+        nbt_set_int(t, TAG_INT, "posZ", 0);
+        nbt_set_int(t, TAG_INT, "sizeX", 0);
+        nbt_set_int(t, TAG_INT, "sizeY", 0);
+        nbt_set_int(t, TAG_INT, "sizeZ", 0);
+        nbt_set_string(t, "rotation", "NONE");
+        nbt_set_string(t, "mirror", "NONE");
+        nbt_set_string(t, "mode", "DATA");
+        nbt_set_int(t, TAG_BYTE, "ignoreEntities", 1);
+        nbt_set_int(t, TAG_BYTE, "powered", 0);
+        nbt_set_int(t, TAG_BYTE, "showair", 0);
+        nbt_set_int(t, TAG_BYTE, "showboundingbox", 1);
+        nbt_set_double(t, TAG_FLOAT, "integrity", 1.0);
+        nbt_set_int(t, TAG_LONG, "seed", 0);
+    }
     nbt_add(*l, t);
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (c) c->is_modified = 1;
     return t;
+}
+
+/* MobSpawnerBaseLogic.writeToNBT of a new TileEntityMobSpawner (spawnDelay 20, the constructor's defaults, spawnData
+ * {id: entity}, no potentials so SpawnPotentials holds spawnData with weight 1). A spawner read from NBT without a
+ * Delay tag starts at 0 (readFromNBT's getShort), so fresh ones need the fields written. */
+void tile_spawner_defaults(Nbt *t, const char *entity) {
+    nbt_set_int(t, TAG_SHORT, "Delay", 20);
+    nbt_set_int(t, TAG_SHORT, "MinSpawnDelay", 200);
+    nbt_set_int(t, TAG_SHORT, "MaxSpawnDelay", 800);
+    nbt_set_int(t, TAG_SHORT, "SpawnCount", 4);
+    nbt_set_int(t, TAG_SHORT, "MaxNearbyEntities", 6);
+    nbt_set_int(t, TAG_SHORT, "RequiredPlayerRange", 16);
+    nbt_set_int(t, TAG_SHORT, "SpawnRange", 4);
+    Nbt *sd = nbt_add(t, nbt_new(TAG_COMPOUND, "SpawnData"));
+    nbt_set_string(sd, "id", entity);
+    Nbt *pots = nbt_add(t, nbt_new(TAG_LIST, "SpawnPotentials"));
+    pots->list_type = TAG_COMPOUND;
+    Nbt *e = nbt_new(TAG_COMPOUND, NULL);
+    Nbt *ent = nbt_add(e, nbt_new(TAG_COMPOUND, "Entity"));
+    nbt_set_string(ent, "id", entity);
+    nbt_set_int(e, TAG_INT, "Weight", 1);
+    nbt_add(pots, e);
 }
 
 /* called by world.c when a block changes: drop tile entities whose block no longer supports them */
@@ -123,7 +214,11 @@ int tile_sign_execute_command(World *w, int x, int y, int z, Entity *player) {
         const char *text = nbt_string(t, keys[i], NULL);
         if (!text || !strchr(text, '{')) continue;
         JVal *j = json_parse(text);
-        const JVal *ce = j && j->type == J_OBJ ? json_get(j, "clickEvent") : NULL;
+        /* ITextComponent.Serializer: an array is its first element with the rest as siblings, so the line's style is
+         * that of the first element (recursively); a plain string has no style */
+        const JVal *top = j;
+        while (top && top->type == J_ARR) top = top->count > 0 ? top->items[0] : NULL;
+        const JVal *ce = top && top->type == J_OBJ ? json_get(top, "clickEvent") : NULL;
         if (ce && ce->type == J_OBJ && !strcmp(json_str(ce, "action", ""), "run_command")) {
             const char *cmd = json_str(ce, "value", NULL);
             if (cmd && g_sign_command_hook && !w->is_remote) g_sign_command_hook(player, w, x, y, z, cmd);
@@ -320,25 +415,25 @@ void tile_set_custom_name(World *w, int x, int y, int z, const char *name) {
     mark_dirty(w, x, z);
 }
 
-ItemStack tile_jukebox_get_record(World *w, int x, int y, int z) {
-    Nbt *t = tile_get(w, x, y, z);
-    Nbt *rec = t ? nbt_get(t, "RecordItem") : NULL;
-    if (!rec) { ItemStack e = {0}; return e; }
-    return stack_from_nbt(rec);
+/* BlockJukebox.TileEntityJukebox.readFromNBT: RecordItem, else the legacy int Record (Item.getItemById) when > 0 */
+static ItemStack jukebox_record_of(const Nbt *t) {
+    const Nbt *rec = t ? nbt_get(t, "RecordItem") : NULL;
+    if (rec && rec->type == TAG_COMPOUND) return stack_from_nbt(rec);
+    int legacy = t ? (int)nbt_int(t, "Record", 0) : 0;
+    if (legacy > 0 && item_by_id(legacy)) return stack_make(legacy, 1, 0);
+    ItemStack e = {0};
+    return e;
 }
+
+ItemStack tile_jukebox_get_record(World *w, int x, int y, int z) { return jukebox_record_of(tile_get(w, x, y, z)); }
 
 void tile_jukebox_set_record(World *w, int x, int y, int z, ItemStack s) {
     Nbt *t = tile_get_or_create(w, x, y, z);
-    if (!t) return;
-    if (stack_empty(&s)) {
-        Nbt *placeholder = nbt_new(TAG_COMPOUND, "RecordItem");
-        nbt_add(t, placeholder);
-        /* remove it by replacing with an empty compound then deleting */
-        for (int i = 0; i < t->count; i++)
-            if (t->children[i] == placeholder) { nbt_free(placeholder); memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1)); t->count--; break; }
-    } else {
-        nbt_add(t, stack_to_nbt(&s, "RecordItem"));
-    }
+    if (!t) { stack_free(&s); return; }
+    nbt_remove(t, "Record");                                  /* the legacy int was consumed by readFromNBT */
+    nbt_remove(t, "RecordItem");
+    if (!stack_empty(&s)) nbt_add(t, stack_to_nbt(&s, "RecordItem"));
+    stack_free(&s);                                           /* takes ownership of the record */
     mark_dirty(w, x, z);
 }
 
@@ -347,18 +442,38 @@ int tile_bed_color(World *w, int x, int y, int z) {
     return t ? (int)nbt_int(t, "color", 14) : -1;
 }
 
+/* NBTTagCompound.getTagList(key, 10): the list when it is empty or holds compounds, else NULL (an empty list) */
+static const Nbt *compound_list(const Nbt *c, const char *key) {
+    const Nbt *l = c ? nbt_get(c, key) : NULL;
+    return l && l->type == TAG_LIST && (l->count == 0 || l->list_type == TAG_COMPOUND) ? l : NULL;
+}
+/* ItemStack.hasDisplayName ? getDisplayName : NULL */
+static const char *stack_display_name(const ItemStack *st) {
+    const Nbt *d = st->tag ? nbt_get(st->tag, "display") : NULL;
+    const Nbt *n = d && d->type == TAG_COMPOUND ? nbt_get(d, "Name") : NULL;
+    return n && n->type == TAG_STRING ? (n->str ? n->str : "") : NULL;
+}
+static void copy_tag_as(Nbt *dst, const Nbt *src, const char *name);
+
+/* TileEntityBanner.getItem: ItemBanner.makeBanner(baseColor, patterns) (EnumDyeColor.byDyeDamage: out of range ->
+ * black; BlockEntityTag.Patterns only when there are some) plus the custom name as the display name. Empty when there
+ * is no tile entity (BlockBanner.getTileDataItemStack). */
 ItemStack tile_banner_item(World *w, int x, int y, int z) {
     Nbt *t = tile_get(w, x, y, z);
-    int base = t ? (int)nbt_int(t, "Base", 0) : 0;
-    ItemStack s = stack_make(425, 1, base);
-    Nbt *pat = t ? nbt_get(t, "Patterns") : NULL;
+    if (!t) return stack_make(0, 0, 0);
+    int base = (int)nbt_int(t, "Base", 0);
+    ItemStack s = stack_make(425, 1, base >= 0 && base < 16 ? base : 0);
+    const Nbt *pat = compound_list(t, "Patterns");
     if (pat && pat->count > 0) {
         s.tag = nbt_new(TAG_COMPOUND, "tag");
         Nbt *bet = nbt_add(s.tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
-        Nbt *copy = nbt_clone(pat);
-        free(copy->name);
-        copy->name = xstrdup("Patterns");
-        nbt_add(bet, copy);
+        copy_tag_as(bet, pat, "Patterns");
+    }
+    const char *name = nbt_string(t, "CustomName", NULL);
+    if (name && name[0]) {                                   /* hasCustomName -> setStackDisplayName */
+        if (!s.tag) s.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *disp = nbt_add(s.tag, nbt_new(TAG_COMPOUND, "display"));
+        nbt_set_string(disp, "Name", name);
     }
     return s;
 }
@@ -387,17 +502,167 @@ void tile_flower_pot_set(World *w, int x, int y, int z, int item_id, int damage)
     mark_dirty(w, x, z);
 }
 
+/* TileEntitySkull.skullType (NBTTagCompound.getByte("SkullType")); -1 without a tile */
 int tile_skull_type(World *w, int x, int y, int z) {
     Nbt *t = tile_get(w, x, y, z);
-    return t ? (int)nbt_int(t, "SkullType", 0) : -1;
+    return t ? (int)(int8_t)nbt_int(t, "SkullType", 0) : -1;
 }
 
+/* StringUtils.isBlank: NULL, empty or only whitespace (Character.isWhitespace in the ASCII range) */
+static int str_blank(const char *s) {
+    if (!s) return 1;
+    for (; *s; s++) if (!(*s == ' ' || (*s >= 9 && *s <= 13) || (*s >= 0x1C && *s <= 0x1F))) return 0;
+    return 1;
+}
+
+
+
+/* NBTUtil.readGameProfileFromNBT followed by NBTUtil.writeGameProfile, i.e. a GameProfile compound as vanilla holds
+ * and re-saves it: Name (a string, written when not empty), Id (UUID.fromString, rewritten as UUID.toString; dropped
+ * when malformed), Properties (per key, the compounds of its list as {Value, Signature when a string}). NULL when the
+ * profile is null: neither a valid Id nor a non-blank Name (the GameProfile constructor throws). Properties keys are
+ * kept in stored order (vanilla: NBTTagCompound hash order; only "textures" occurs in practice). */
+Nbt *game_profile_normalize(const Nbt *o, const char *name) {
+    if (!o || o->type != TAG_COMPOUND) return NULL;
+    const Nbt *n = nbt_get(o, "Name"), *id = nbt_get(o, "Id");
+    const char *nm = n && n->type == TAG_STRING ? (n->str ? n->str : "") : NULL;
+    int64_t most = 0, least = 0;
+    int has_id = id && id->type == TAG_STRING && id->str && te_uuid_parse(id->str, &most, &least);
+    if (!has_id && str_blank(nm)) return NULL;
+    Nbt *out = nbt_new(TAG_COMPOUND, name);
+    if (nm && nm[0]) nbt_set_string(out, "Name", nm);
+    if (has_id) {
+        char buf[40];
+        te_uuid_format(most, least, buf);
+        nbt_set_string(out, "Id", buf);
+    }
+    const Nbt *props = nbt_get(o, "Properties");
+    Nbt *po = NULL;
+    for (int i = 0; props && props->type == TAG_COMPOUND && i < props->count; i++) {
+        const Nbt *l = props->children[i];
+        if (!l->name || l->type != TAG_LIST || (l->count > 0 && l->list_type != TAG_COMPOUND)) continue;
+        Nbt *dst = NULL;
+        for (int k = 0; k < l->count; k++) {
+            const Nbt *c = l->children[k];
+            if (!po) po = nbt_new(TAG_COMPOUND, "Properties");
+            if (!dst) { dst = nbt_add(po, nbt_new(TAG_LIST, l->name)); dst->list_type = TAG_COMPOUND; }
+            Nbt *pc = nbt_new(TAG_COMPOUND, NULL);
+            const Nbt *v = nbt_get(c, "Value"), *sg = nbt_get(c, "Signature");
+            nbt_set_string(pc, "Value", v && v->type == TAG_STRING && v->str ? v->str : "");
+            if (sg && sg->type == TAG_STRING) nbt_set_string(pc, "Signature", sg->str ? sg->str : "");
+            nbt_add(dst, pc);
+        }
+    }
+    if (po) nbt_add(out, po);
+    return out;
+}
+
+/* TileEntitySkull.readFromNBT's playerProfile written back by writeGameProfile: only for skull type 3, from the Owner
+ * compound, else from the legacy ExtraType name (updatePlayerProfile cannot complete it: the profile lookup is an
+ * online service). Returns a copy the caller owns (named "Owner"), or NULL. */
 Nbt *tile_skull_owner(World *w, int x, int y, int z) {
-    /* Returns a copy the caller owns: the tile entity (and its Owner) is freed when the block is removed, so the
-     * compound must not be shared with a dropped item (TileEntitySkull.getPlayerProfile + NBTUtil.writeGameProfile). */
     Nbt *t = tile_get(w, x, y, z);
-    Nbt *o = t ? nbt_get(t, "Owner") : NULL;
-    return o && o->type == TAG_COMPOUND ? nbt_clone(o) : NULL;
+    if (!t || (int8_t)nbt_int(t, "SkullType", 0) != 3) return NULL;
+    const Nbt *o = nbt_get(t, "Owner");
+    if (o && o->type == TAG_COMPOUND) return game_profile_normalize(o, "Owner");
+    const char *extra = nbt_string(t, "ExtraType", NULL);
+    if (!extra || !extra[0]) return NULL;
+    Nbt *p = nbt_new(TAG_COMPOUND, "Owner");
+    nbt_set_string(p, "Name", extra);
+    return p;
+}
+
+/* TileEntity.writeToNBT for the chunk being saved (region.c passes the cloned TileEntities list): fields a vanilla
+ * tile entity holds but does not write are dropped, fields it rewrites are normalised. TileEntityBeacon writes no
+ * CustomName (a named beacon keeps its name only while loaded); TileEntitySkull writes Owner from its GameProfile
+ * (type 3 only, legacy ExtraType converted, see tile_skull_owner). */
+void tile_prepare_save(Nbt *list) {
+    for (int i = 0; list && i < list->count; i++) {
+        Nbt *t = list->children[i];
+        if (t->type != TAG_COMPOUND) continue;
+        const char *id = nbt_string(t, "id", "");
+        if (!strcmp(id, "minecraft:beacon")) nbt_remove(t, "CustomName");
+        if (!strcmp(id, "minecraft:jukebox") && nbt_get(t, "Record")) {
+            /* TileEntityJukebox.writeToNBT writes RecordItem only: a legacy Record becomes one */
+            ItemStack r = jukebox_record_of(t);
+            nbt_remove(t, "Record");
+            if (!stack_empty(&r) && !nbt_get(t, "RecordItem")) nbt_add(t, stack_to_nbt(&r, "RecordItem"));
+            stack_free(&r);
+        }
+        if (!strcmp(id, "minecraft:skull")) {
+            Nbt *o = NULL;
+            const Nbt *own = nbt_get(t, "Owner");
+            const char *extra = nbt_string(t, "ExtraType", NULL);
+            if ((int8_t)nbt_int(t, "SkullType", 0) == 3) {
+                if (own && own->type == TAG_COMPOUND) o = game_profile_normalize(own, "Owner");
+                else if (extra && extra[0]) { o = nbt_new(TAG_COMPOUND, "Owner"); nbt_set_string(o, "Name", extra); }
+            }
+            nbt_remove(t, "Owner");
+            nbt_remove(t, "ExtraType");
+            if (o) nbt_add(t, o);
+        }
+    }
+}
+
+/* TileEntity.writeToNBT of the CLIENT world's tile entity, which Minecraft.storeTEInStack (Ctrl + pick block in
+ * creative) reads. The client only knows what TileEntity.getUpdateTag sent: banners, beacons, beds, end gateways,
+ * flower pots, spawners (without SpawnPotentials, which the client logic writes back from SpawnData), pistons, signs,
+ * skulls and structure blocks send their full NBT; every other tile entity sends id and position, so the client
+ * writes an empty one (lockables add Lock "", containers an empty Items list and their zeroed counters). Command
+ * blocks are copied as stored (the client learns them from the editor's update packet). A remote world holds the
+ * server's update tags already and is copied as is. Returns a copy the caller owns, or NULL. */
+Nbt *tile_client_nbt(World *w, int x, int y, int z) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t) return NULL;
+    if (w->is_remote) return nbt_clone(t);
+    int bid = BS_ID(world_get_state(w, x, y, z));
+    const char *id = nbt_string(t, "id", "");
+    if (bid == ID_SKULL) {
+        Nbt *c = nbt_clone(t);
+        nbt_remove(c, "Owner");
+        nbt_remove(c, "ExtraType");
+        Nbt *o = tile_skull_owner(w, x, y, z);
+        if (o) nbt_add(c, o);
+        return c;
+    }
+    if (!strcmp(id, "minecraft:mob_spawner")) {
+        Nbt *c = nbt_clone(t);
+        nbt_remove(c, "SpawnPotentials");
+        const Nbt *sd = nbt_get(c, "SpawnData");
+        Nbt *list = nbt_add(c, nbt_new(TAG_LIST, "SpawnPotentials"));
+        list->list_type = TAG_COMPOUND;
+        Nbt *e = nbt_new(TAG_COMPOUND, NULL);                     /* WeightedSpawnerEntity(1, SpawnData).toCompoundTag */
+        if (sd && sd->type == TAG_COMPOUND) copy_tag_as(e, sd, "Entity");
+        nbt_set_int(e, TAG_INT, "Weight", 1);
+        nbt_add(list, e);
+        return c;
+    }
+    static const char *const FULL[] = {"minecraft:banner", "minecraft:beacon", "minecraft:bed", "minecraft:end_gateway",
+                                       "minecraft:flower_pot", "minecraft:piston", "minecraft:sign", "minecraft:structure_block",
+                                       "minecraft:command_block"};
+    for (size_t i = 0; i < sizeof FULL / sizeof FULL[0]; i++) if (!strcmp(id, FULL[i])) return nbt_clone(t);
+    Nbt *c = nbt_new(TAG_COMPOUND, NULL);                          /* TileEntity.writeInternal */
+    nbt_set_string(c, "id", id);
+    nbt_set_int(c, TAG_INT, "x", x);
+    nbt_set_int(c, TAG_INT, "y", y);
+    nbt_set_int(c, TAG_INT, "z", z);
+    int lockable = te_slots(id) > 0;                               /* TileEntityLockable: Lock from LockCode.EMPTY_CODE */
+    if (lockable) nbt_set_string(c, "Lock", "");
+    if (!strcmp(id, "minecraft:furnace")) {
+        nbt_set_int(c, TAG_SHORT, "BurnTime", 0);
+        nbt_set_int(c, TAG_SHORT, "CookTime", 0);
+        nbt_set_int(c, TAG_SHORT, "CookTimeTotal", 0);
+    }
+    if (!strcmp(id, "minecraft:brewing_stand")) nbt_set_int(c, TAG_SHORT, "BrewTime", 0);
+    if (lockable && strcmp(id, "minecraft:shulker_box")) {        /* ItemStackHelper.saveAllItems(..., true) */
+        Nbt *items = nbt_add(c, nbt_new(TAG_LIST, "Items"));
+        items->list_type = TAG_COMPOUND;
+    }
+    if (!strcmp(id, "minecraft:hopper")) nbt_set_int(c, TAG_INT, "TransferCooldown", 0);
+    if (!strcmp(id, "minecraft:brewing_stand")) nbt_set_int(c, TAG_BYTE, "Fuel", 0);
+    if (!strcmp(id, "minecraft:noteblock")) { nbt_set_int(c, TAG_BYTE, "note", 0); nbt_set_int(c, TAG_BYTE, "powered", 0); }
+    if (!strcmp(id, "minecraft:comparator")) nbt_set_int(c, TAG_INT, "OutputSignal", 0);
+    return c;
 }
 
 /* tile_shulker_animation_status / tile_shulker_progress / tile_shulker_on_harvested: tile_tick.c */
@@ -447,12 +712,45 @@ int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const 
     if (!t) return 0;
     int bid = BS_ID(world_get_state(w, x, y, z));
     if (bid == ID_BED) nbt_set_int(t, TAG_INT, "color", st->damage & 15);
-    if (bid == ID_STANDING_BANNER || bid == ID_WALL_BANNER) nbt_set_int(t, TAG_INT, "Base", st->damage & 15);
+    if (bid == ID_STANDING_BANNER || bid == ID_WALL_BANNER) {
+        /* ItemBanner.onItemUse -> TileEntityBanner.setItemValues(stack, false) (no ItemBlock.setTileEntityNBT):
+         * base from the metadata, BlockEntityTag.Patterns copied, the display name as CustomName */
+        nbt_set_int(t, TAG_INT, "Base", st->damage & 15);
+        nbt_remove(t, "Patterns");
+        nbt_remove(t, "CustomName");
+        const Nbt *bet = st->tag ? nbt_get(st->tag, "BlockEntityTag") : NULL;
+        const Nbt *pat = bet && bet->type == TAG_COMPOUND ? nbt_get(bet, "Patterns") : NULL;
+        if (pat && pat->type == TAG_LIST) {
+            if (compound_list(bet, "Patterns")) copy_tag_as(t, pat, "Patterns");
+            else { Nbt *l = nbt_add(t, nbt_new(TAG_LIST, "Patterns")); l->list_type = TAG_COMPOUND; }
+        }
+        const char *name = stack_display_name(st);
+        if (name && name[0]) nbt_set_string(t, "CustomName", name);
+        mark_dirty(w, x, z);
+        return 0;
+    }
     if (bid == ID_SKULL) {
-        nbt_set_int(t, TAG_BYTE, "SkullType", st->damage & 255);
-        nbt_set_int(t, TAG_BYTE, "Rot", extra & 255);
-        Nbt *owner = st->tag ? nbt_get(st->tag, "SkullOwner") : NULL;
-        if (owner && owner->type == TAG_COMPOUND) { Nbt *c = nbt_clone(owner); free(c->name); c->name = xstrdup("Owner"); nbt_add(t, c); }
+        /* ItemSkull.onItemUse / the dispenser's skull behaviour (no ItemBlock.setTileEntityNBT): metadata 3 ->
+         * setPlayerProfile(SkullOwner compound via readGameProfileFromNBT, or a non-blank SkullOwner string as the
+         * name), which also makes the type 3; any other metadata -> setType(meta), no profile. */
+        nbt_remove(t, "Owner");
+        nbt_remove(t, "ExtraType");
+        if (st->damage == 3) {
+            const Nbt *so = st->tag ? nbt_get(st->tag, "SkullOwner") : NULL;
+            Nbt *prof = NULL;
+            if (so && so->type == TAG_COMPOUND) prof = game_profile_normalize(so, "Owner");
+            else if (so && so->type == TAG_STRING && !str_blank(so->str)) {
+                prof = nbt_new(TAG_COMPOUND, "Owner");
+                nbt_set_string(prof, "Name", so->str);
+            }
+            nbt_set_int(t, TAG_BYTE, "SkullType", 3);
+            if (prof) nbt_add(t, prof);
+        } else {
+            nbt_set_int(t, TAG_BYTE, "SkullType", (int8_t)(st->damage & 255));
+        }
+        nbt_set_int(t, TAG_BYTE, "Rot", (int8_t)(extra & 255));
+        mark_dirty(w, x, z);
+        return 0;
     }
     /* ItemBlock.setTileEntityNBT runs before Block.onBlockPlacedBy, so a display name wins over BlockEntityTag. */
     Nbt *bet = st->tag ? nbt_get(st->tag, "BlockEntityTag") : NULL;
@@ -476,8 +774,7 @@ int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const 
          * banner takes it in TileEntityBanner.setItemValues. */
         Nbt *disp = nbt_get(st->tag, "display");
         const char *name = disp ? nbt_string(disp, "Name", NULL) : NULL;
-        int named_kind = te_slots(nbt_string(t, "id", "")) > 0 || bid == 116 /* enchanting_table */ || bid == ID_BEACON || cmd ||
-                         bid == ID_STANDING_BANNER || bid == ID_WALL_BANNER;
+        int named_kind = te_slots(nbt_string(t, "id", "")) > 0 || bid == 116 /* enchanting_table */ || bid == ID_BEACON || cmd;
         if (name && named_kind) nbt_set_string(t, "CustomName", name);
     }
     mark_dirty(w, x, z);

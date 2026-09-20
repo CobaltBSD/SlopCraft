@@ -53,6 +53,9 @@ void chunks_set_lightmap(const uint8_t *rgb256);
 /* Draws one layer with the atlas bound by the caller. Translucent layer is depth-sorted per section back-to-front
  * and per-quad sorted when the camera moves more than 1 block (RenderChunk.resortTransparency). Returns quads drawn. */
 int  chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_z, const Frustum *f);
+/* the view entity's eye height: cam_y above is the feet position (the modelview applies -eyeHeight separately),
+ * so the back-face group test needs this to know where the eye actually is. Set once per frame before drawing. */
+void chunks_set_eye_height(float eye);
 typedef struct { int sections_total, sections_visible, sections_built_last, quads; } ChunkStats;
 void chunks_stats(ChunkStats *out);
 

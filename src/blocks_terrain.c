@@ -16,6 +16,7 @@ enum { SOUND_CAT_BLOCKS = 4 };
 enum { DMG_HOT_FLOOR = 7 };   /* events.h DamageSource.HOT_FLOOR */
 enum { ENCH_FROST_WALKER_ = 9 };
 int ench_max_level_armor(Entity *e, int id);   /* combat.c: EnchantmentHelper.getMaxEnchantmentLevel over armor */
+int ench_level(const ItemStack *s, int id);     /* combat.c: EnchantmentHelper.getEnchantmentLevel */
 
 /* ------------------------------------------------------------------ properties */
 static const char *const V_STONE[] = {"stone", "granite", "smooth_granite", "diorite", "smooth_diorite", "andesite", "smooth_andesite"};
@@ -889,8 +890,10 @@ static const BlockClass CLS_STRUCTURE_VOID = {
 };
 
 static void magma_walk(const Block *b, World *w, int x, int y, int z, Entity *e) {
-    /* BlockMagma.onEntityWalk: living, not fire immune, no Frost Walker boots */
-    if (!e->isImmuneToFire && entity_is_living(e) && ench_max_level_armor(e, ENCH_FROST_WALKER_) <= 0) entity_attack(e, DMG_HOT_FLOOR, 1.0f);
+    /* BlockMagma.onEntityWalk: living, not fire immune, no Frost Walker (EnchantmentHelper.hasFrostWalkerEnchantment:
+     * getMaxEnchantmentLevel over the enchantment's slots, FEET only) */
+    if (!e->isImmuneToFire && entity_is_living(e) && ench_level(entity_equipment(e, EQ_FEET), ENCH_FROST_WALKER_) <= 0)
+        entity_attack(e, DMG_HOT_FLOOR, 1.0f);
 }
 static void magma_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) {
     int id = BS_ID(world_get_state(w, x, y + 1, z));
@@ -914,8 +917,8 @@ static BState hfacing_placement(const Block *b, World *w, int x, int y, int z, F
 }
 static int pumpkin_can_place(const Block *b, World *w, int x, int y, int z) {
     BState below = world_get_state(w, x, y - 1, z);
-    const Block *here = bs_block(world_get_state(w, x, y, z));   /* Block.isReplaceable (snow layers: only 1 layer) */
-    return here->cls->is_replaceable(here, w, x, y, z) && bs_block(below)->cls->is_top_solid(bs_block(below), below);
+    /* BlockPumpkin.canPlaceBlockAt: block.material.isReplaceable() (water, lava, fire, any snow layer, ...) */
+    return bs_block(world_get_state(w, x, y, z))->material->replaceable && bs_block(below)->cls->is_top_solid(bs_block(below), below);
 }
 void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z);   /* block_patterns.c */
 static void pumpkin_added(const Block *b, World *w, int x, int y, int z, BState s) { block_pumpkin_try_spawn_golem(w, x, y, z); }

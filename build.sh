@@ -54,7 +54,7 @@ running=0
 fail=0
 for f in $srcs; do
     o="build/obj/$(basename "${f%.c}").o"
-    if [ -f "$o" ] && [ "$o" -nt "$f" ] && [ -z "$(find src -name '*.h' -newer "$o" 2>/dev/null)" ]; then
+    if [ -f "$o" ] && [ "$o" -nt "$f" ] && [ -z "$(find src \( -name '*.h' -o -name '*.inc' \) -newer "$o" 2>/dev/null)" ]; then
         continue
     fi
     $CC $CFLAGS -c "$f" -o "$o" &

@@ -545,6 +545,8 @@ static const float G_PX[12] = {0.0f, 0.0f, 8.0f, -8.0f, -8.0f, 8.0f, 8.0f, -8.0f
 static const float G_PY[12] = {-8.0f, -8.0f, -8.0f, -8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 8.0f, 8.0f, 8.0f};
 static const float G_PZ[12] = {8.0f, -8.0f, 0.0f, 0.0f, -8.0f, -8.0f, 8.0f, 8.0f, 8.0f, -8.0f, 0.0f, 0.0f};
 
+int g_model_guardian_ghost;
+
 static float guardian_eye_height(const Entity *e) {
     const char *t = ent_type(e);
     if (!strcmp(t, "minecraft:guardian") || !strcmp(t, "minecraft:elder_guardian")) return e->height * 0.5f;
@@ -564,6 +566,7 @@ static void guardian_set_angles(Model *mm, float f, float f2, float f3, float f4
         tl = ent_float(e, "guardian.tail", 0.0f);
         tlp = ent_float(e, "guardian.prev_tail", tl);
     }
+    if (g_model_guardian_ghost) sp = spp = 1.0f;   /* EntityElderGuardian.setGhost: clientSideSpikesAnimation(O) = 1 */
     float f8 = (1.0f - (spp + (sp - spp) * f7)) * 0.55f;
     for (int i = 0; i < 12; i++) {
         MPart *s = m->spines[i];

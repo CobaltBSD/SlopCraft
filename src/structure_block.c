@@ -10,11 +10,14 @@
 #include "entity_internal.h"
 #include "assets.h"
 #include "gen.h"
+#include "datafix.h"
 #include <ctype.h>
 #include <time.h>
 
 Nbt *tile_get(World *w, int x, int y, int z);                 /* tileentity.c */
 Nbt *tile_get_or_create(World *w, int x, int y, int z);
+void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
+static void template_notify_pass(World *w, const Nbt *root, int x, int y, int z, int mirror, int rotation, int ignore_entities);
 extern int (*g_structure_block_action)(World *w, int x, int y, int z, int action);   /* gui_command.c (gui.h) */
 int player_can_use_command_block(Entity *player);             /* glue.c */
 void player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);   /* glue.c */
@@ -43,29 +46,26 @@ static const char *const MIRROR_NAMES[3] = {"NONE", "LEFT_RIGHT", "FRONT_BACK"};
 
 static int clampi_(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* readFromNBT; a compound that never went through writeToNBT (a freshly placed block) keeps the constructor defaults:
- * position (0, 1, 0), size 0, mode DATA, ignoreEntities and showBoundingBox true, integrity 1 */
+/* readFromNBT. A new tile entity's compound carries the constructor defaults (position 0,1,0, mode DATA,
+ * ignoreEntities true, integrity 1; tileentity.c writes them), so absent keys read as vanilla reads them: 0 / false,
+ * mode DATA, integrity 1. No tile entity at all is the constructor state. */
 static void st_read(const Nbt *t, StructTile *st) {
     memset(st, 0, sizeof *st);
-    st->pos[1] = 1;
     st->mode = SM_DATA;
-    st->ignore_entities = 1;
     st->integrity = 1.0f;
-    if (!t) return;
+    if (!t) { st->pos[1] = 1; st->ignore_entities = 1; return; }
     snprintf(st->name, sizeof st->name, "%s", nbt_string(t, "name", ""));
     snprintf(st->author, sizeof st->author, "%s", nbt_string(t, "author", ""));
-    if (nbt_has(t, "posX") || nbt_has(t, "posY") || nbt_has(t, "posZ")) {
-        st->pos[0] = clampi_((int)nbt_int(t, "posX", 0), -32, 32);
-        st->pos[1] = clampi_((int)nbt_int(t, "posY", 0), -32, 32);
-        st->pos[2] = clampi_((int)nbt_int(t, "posZ", 0), -32, 32);
-    }
+    st->pos[0] = clampi_((int)nbt_int(t, "posX", 0), -32, 32);
+    st->pos[1] = clampi_((int)nbt_int(t, "posY", 0), -32, 32);
+    st->pos[2] = clampi_((int)nbt_int(t, "posZ", 0), -32, 32);
     st->size[0] = clampi_((int)nbt_int(t, "sizeX", 0), 0, 32);
     st->size[1] = clampi_((int)nbt_int(t, "sizeY", 0), 0, 32);
     st->size[2] = clampi_((int)nbt_int(t, "sizeZ", 0), 0, 32);
     st->rotation = name_index(ROT_NAMES, 4, nbt_string(t, "rotation", ""), 0);
     st->mirror = name_index(MIRROR_NAMES, 3, nbt_string(t, "mirror", ""), 0);
     if (nbt_has(t, "mode")) st->mode = name_index(MODE_NAMES, 4, nbt_string(t, "mode", ""), SM_DATA);
-    if (nbt_has(t, "ignoreEntities")) st->ignore_entities = nbt_int(t, "ignoreEntities", 0) != 0;
+    st->ignore_entities = nbt_int(t, "ignoreEntities", 0) != 0;
     st->powered = nbt_int(t, "powered", 0) != 0;
     if (nbt_has(t, "integrity")) st->integrity = (float)nbt_double(t, "integrity", 1.0);
     st->seed = nbt_int(t, "seed", 0);
@@ -82,6 +82,17 @@ static void mark_dirty(World *w, int x, int y, int z) {
 typedef struct { char path[256]; Nbt *root; } CachedTemplate;
 static CachedTemplate *g_tpl;
 static int g_tpl_count;
+static char g_tpl_dir[1024];   /* the save the cache belongs to: SaveHandler holds one TemplateManager for all dimensions */
+
+/* a World of another save directory has another SaveHandler, so another (empty) TemplateManager */
+static void tpl_bind(World *w) {
+    if (!strcmp(g_tpl_dir, w->dir)) return;
+    for (int i = 0; i < g_tpl_count; i++) nbt_free(g_tpl[i].root);
+    free(g_tpl);
+    g_tpl = NULL;
+    g_tpl_count = 0;
+    snprintf(g_tpl_dir, sizeof g_tpl_dir, "%s", w->dir);
+}
 
 /* ResourceLocation: "ns:path" (namespace minecraft when absent), both lower-cased */
 static void resource_location(const char *name, char *ns, size_t nn, char *path, size_t pn) {
@@ -113,6 +124,7 @@ static CachedTemplate *tpl_put(const char *path, Nbt *root) {
 
 /* TemplateManager.get: cache, then readTemplate (the world's structures folder, falling back to the jar) */
 static const Nbt *tpl_get(World *w, const char *name) {
+    tpl_bind(w);
     char ns[128], path[256];
     resource_location(name, ns, sizeof ns, path, sizeof path);
     CachedTemplate *c = tpl_cached(path);
@@ -138,6 +150,8 @@ static const Nbt *tpl_get(World *w, const char *name) {
         if (!root) return NULL;
     }
     if (!nbt_has(root, "DataVersion")) nbt_set_int(root, TAG_INT, "DataVersion", 500);
+    /* then template.read(fixer.process(FixTypes.STRUCTURE, nbt)); a fixer exception makes readTemplate fail */
+    if (!datafix_process(DF_STRUCTURE, root)) { nbt_free(root); return NULL; }
     return tpl_put(path, root)->root;
 }
 
@@ -272,7 +286,7 @@ static int st_save(World *w, int x, int y, int z, int write) {
     if (st.mode != SM_SAVE || w->is_remote || !st.name[0]) return 0;
     char ns[128], path[256];
     resource_location(st.name, ns, sizeof ns, path, sizeof path);
-    const Nbt *old = tpl_get(w, st.name);
+    const Nbt *old = tpl_get(w, st.name);   /* binds the cache to this save */
     int start[3] = {x + st.pos[0], y + st.pos[1], z + st.pos[2]};
     Nbt *root = take_blocks(w, start, st.size, !st.ignore_entities, st.author, old);
     tpl_put(path, root);
@@ -312,7 +326,57 @@ static int st_load(World *w, int x, int y, int z, int require_same_size) {
     if (st.integrity < 1.0f && seed == 0) seed = (int64_t)time(NULL) * 1000;   /* new Random(System.currentTimeMillis()) */
     gen_template_place_nbt(w, root, x + st.pos[0], y + st.pos[1], z + st.pos[2], st.mirror, st.rotation, st.ignore_entities,
                            st.integrity, seed);
+    template_notify_pass(w, root, x + st.pos[0], y + st.pos[1], z + st.pos[2], st.mirror, st.rotation, st.ignore_entities);
     return 1;
+}
+
+/* Template.transformedBlockPos(pos, mirror, rotation) */
+static void transformed_pos(int x, int y, int z, int mirror, int rotation, int out[3]) {
+    int flag = 1;
+    if (mirror == 1) z = -z;             /* LEFT_RIGHT */
+    else if (mirror == 2) x = -x;        /* FRONT_BACK */
+    else flag = 0;
+    (void)flag;
+    switch (rotation) {
+    case 3: out[0] = z; out[1] = y; out[2] = -x; break;    /* COUNTERCLOCKWISE_90 */
+    case 1: out[0] = -z; out[1] = y; out[2] = x; break;    /* CLOCKWISE_90 */
+    case 2: out[0] = -x; out[1] = y; out[2] = -z; break;   /* CLOCKWISE_180 */
+    default: out[0] = x; out[1] = y; out[2] = z; break;
+    }
+}
+
+/* The second loop of Template.addBlocksToWorld, which the worldgen placement (gen_template_place_nbt) leaves out:
+ * for every block of the template (also those the integrity roll skipped) notifyNeighborsRespectDebug(pos, block,
+ * false) with the template's block, and TileEntity.markDirty (chunk modified, comparator update) where the block has
+ * tile entity data and a tile entity now stands. Skipped when addBlocksToWorld returns early (no blocks and no
+ * entities to place, or a size below 1). */
+static void template_notify_pass(World *w, const Nbt *root, int x, int y, int z, int mirror, int rotation, int ignore_entities) {
+    const Nbt *blocks = nbt_get(root, "blocks"), *palette = nbt_get(root, "palette"), *ents = nbt_get(root, "entities");
+    const Nbt *size = nbt_get(root, "size");
+    int nblocks = blocks && blocks->type == TAG_LIST ? blocks->count : 0;
+    int nents = ents && ents->type == TAG_LIST ? ents->count : 0;
+    int sz[3] = {0, 0, 0};
+    for (int i = 0; size && size->type == TAG_LIST && i < 3 && i < size->count; i++) sz[i] = (int)size->children[i]->v.i;
+    if ((nblocks == 0 && (ignore_entities || nents == 0)) || sz[0] < 1 || sz[1] < 1 || sz[2] < 1) return;
+    for (int i = 0; i < nblocks; i++) {
+        const Nbt *b = blocks->children[i];
+        const Nbt *pos = nbt_get(b, "pos");
+        if (!pos || pos->type != TAG_LIST || pos->count < 3) continue;
+        int si = (int)nbt_int(b, "state", 0);
+        const Nbt *ps = palette && palette->type == TAG_LIST && si >= 0 && si < palette->count ? palette->children[si] : NULL;
+        const Block *blk = ps ? block_by_name(nbt_string(ps, "Name", "minecraft:air")) : NULL;   /* NBTUtil.readBlockState */
+        if (!blk) blk = block_by_id(0);
+        int p[3];
+        transformed_pos((int)pos->children[0]->v.i, (int)pos->children[1]->v.i, (int)pos->children[2]->v.i, mirror, rotation, p);
+        p[0] += x; p[1] += y; p[2] += z;
+        world_notify_neighbors(w, p[0], p[1], p[2], blk, 0);
+        if (nbt_get(b, "nbt") && tile_get(w, p[0], p[1], p[2])) {
+            Chunk *c = world_get_chunk_if_loaded(w, p[0] >> 4, p[2] >> 4);
+            if (c) c->is_modified = 1;
+            const Block *here = bs_block(world_get_state(w, p[0], p[1], p[2]));
+            if (here->id != 0) world_update_comparator_output(w, p[0], p[1], p[2], here);
+        }
+    }
 }
 
 /* isStructureLoadable */
@@ -416,6 +480,7 @@ void structure_block_neighbor_changed(World *w, int x, int y, int z) {
         case SM_CORNER: {
             char ns[128], path[256];
             resource_location(st.name, ns, sizeof ns, path, sizeof path);
+            tpl_bind(w);
             CachedTemplate *c = tpl_cached(path);
             if (c) { nbt_free(c->root); *c = g_tpl[--g_tpl_count]; }   /* TemplateManager.remove */
             break;

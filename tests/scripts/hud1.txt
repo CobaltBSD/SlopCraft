@@ -1,0 +1,21 @@
+40 cmd gamemode 0
+42 cmd give golden_apple 1 1
+44 cmd give potion 1 0 {Potion:"minecraft:poison"}
+46 cmd give diamond_chestplate 1 0 {display:{Name:"Shiny"}}
+50 key 2
+55 look 0 -30
+60 down 1
+200 up 1
+210 key 3
+215 down 1
+330 up 1
+340 key 4
+345 shot hud_a.png
+350 key 18
+360 shot hud_inv.png
+362 key 1
+370 cmd gamemode 1
+380 key 18
+395 shot hud_creative_inv.png
+397 key 1
+400 quit

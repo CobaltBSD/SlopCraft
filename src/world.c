@@ -6,6 +6,8 @@
 #include "entity.h"
 #include "gen.h"
 #include "blocks_internal.h"
+#include "datafix.h"
+#include <ctype.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +26,18 @@ static int light_update_list[32768];
 static void copy_str(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src ? src : ""); }
 
 static Nbt *ensure_game_rules(Nbt *data);
+/* String.equalsIgnoreCase for ASCII names */
+static int str_casecmp(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 1;
+    return *a != *b;
+}
+
 static int info_from_nbt(WorldInfo *info, Nbt *root) {
     Nbt *d = nbt_get(root, "Data");
     if (!d) return 0;
+    /* SaveFormatOld.getWorldData: new WorldInfo(dataFixer.process(FixTypes.LEVEL, Data)) (the LEVEL walker fixes the
+     * Player tag as PLAYER); an exception is caught there and the file counts as unreadable */
+    if (!datafix_process(DF_LEVEL, d)) return 0;
     memset(info, 0, sizeof *info);
     copy_str(info->level_name, sizeof info->level_name, nbt_string(d, "LevelName", "World"));
     info->seed = nbt_int(d, "RandomSeed", 0);
@@ -42,8 +53,19 @@ static int info_from_nbt(WorldInfo *info, Nbt *root) {
     info->difficulty = (int)nbt_int(d, "Difficulty", 2);
     info->difficulty_locked = (int)nbt_int(d, "DifficultyLocked", 0);
     info->initialized = (int)nbt_int(d, "initialized", 1);
-    copy_str(info->generator_name, sizeof info->generator_name, nbt_string(d, "generatorName", "default"));
-    copy_str(info->generator_options, sizeof info->generator_options, nbt_string(d, "generatorOptions", ""));
+    /* WorldInfo(NBTTagCompound): WorldType.byName ignores case (unknown names become DEFAULT) and the versioned
+     * DEFAULT type with generatorVersion 0 (or none) is DEFAULT_1_1; generatorOptions is read only with a name */
+    copy_str(info->generator_name, sizeof info->generator_name, "default");
+    const char *gname = nbt_string(d, "generatorName", NULL);
+    if (gname) {
+        static const char *const types[] = {"default", "flat", "largeBiomes", "amplified", "customized",
+                                            "debug_all_block_states", "default_1_1"};
+        for (int i = 0; i < (int)(sizeof types / sizeof types[0]); i++)
+            if (!str_casecmp(types[i], gname)) { copy_str(info->generator_name, sizeof info->generator_name, types[i]); break; }
+        if (!strcmp(info->generator_name, "default") && nbt_int(d, "generatorVersion", 0) == 0)
+            copy_str(info->generator_name, sizeof info->generator_name, "default_1_1");
+        copy_str(info->generator_options, sizeof info->generator_options, nbt_string(d, "generatorOptions", ""));
+    }
     info->raining = (int)nbt_int(d, "raining", 0);
     info->rain_time = (int)nbt_int(d, "rainTime", 0);
     info->thundering = (int)nbt_int(d, "thundering", 0);
@@ -141,7 +163,7 @@ static void info_to_nbt(World *w) {
     nbt_set_int(d, TAG_BYTE, "initialized", 1);
     nbt_set_string(d, "generatorName", in->generator_name);
     nbt_set_string(d, "generatorOptions", in->generator_options);
-    nbt_set_int(d, TAG_INT, "generatorVersion", 1);
+    nbt_set_int(d, TAG_INT, "generatorVersion", strcmp(in->generator_name, "default") ? 0 : 1);   /* WorldType.getVersion */
     nbt_set_int(d, TAG_BYTE, "raining", in->raining);
     nbt_set_int(d, TAG_INT, "rainTime", in->rain_time);
     nbt_set_int(d, TAG_BYTE, "thundering", in->thundering);
@@ -159,14 +181,23 @@ static void info_to_nbt(World *w) {
     in->game_rules = ensure_game_rules(d);
 }
 
-static void save_level_dat(World *w) {
-    if (!w->dir[0] || w->read_only) return;
-    info_to_nbt(w);
+/* The file side of SaveHandler.saveWorldInfoWithPlayer, run on the chunk writer thread (vanilla writes level.dat
+ * on the server thread, never the render thread): compress, write level.dat_new, check it, rotate. */
+typedef struct { char dir[1024]; uint8_t *raw; size_t len; } LevelDatJob;
+
+static void level_dat_write(void *arg) {
+    LevelDatJob *j = arg;
     char cur[1100], old[1100], tmp[1100];
-    snprintf(cur, sizeof cur, "%s/level.dat", w->dir);
-    snprintf(old, sizeof old, "%s/level.dat_old", w->dir);
-    snprintf(tmp, sizeof tmp, "%s/level.dat_new", w->dir);
-    if (!nbt_save_gzip(tmp, w->info.raw)) { log_warn("could not write %s", tmp); return; }
+    snprintf(cur, sizeof cur, "%s/level.dat", j->dir);
+    snprintf(old, sizeof old, "%s/level.dat_old", j->dir);
+    snprintf(tmp, sizeof tmp, "%s/level.dat_new", j->dir);
+    size_t zn;
+    uint8_t *z = gzip_compress(j->raw, j->len, &zn);
+    int written = z && file_write(tmp, z, zn);
+    free(z);
+    free(j->raw);
+    free(j);
+    if (!written) { log_warn("could not write %s", tmp); return; }
     /* Read the new file back before it replaces anything: a bad write (full disk, a writer bug) must never
      * turn a good level.dat into an unreadable one. */
     Nbt *fresh = nbt_load_gzip(tmp);
@@ -186,15 +217,59 @@ static void save_level_dat(World *w) {
     rename(tmp, cur);
 }
 
+static void save_level_dat(World *w) {
+    if (!w->dir[0] || w->read_only) return;
+    info_to_nbt(w);
+    LevelDatJob *j = xcalloc(1, sizeof *j);
+    snprintf(j->dir, sizeof j->dir, "%s", w->dir);
+    j->raw = nbt_serialize(w->info.raw, &j->len);
+    if (!j->raw) { free(j); log_warn("could not serialise level.dat"); return; }
+    region_submit_job(level_dat_write, j);
+}
+
+/* SaveHandler.saveWorldInfo for a WorldInfo read with world_load_info, without opening the world
+ * (AnvilSaveConverter.convertMapFormat). info->raw stays owned by the caller. Returns 1 when level.dat exists. */
+int world_save_info(const char *dir, WorldInfo *info) {
+    World *w = xcalloc(1, sizeof *w);
+    snprintf(w->dir, sizeof w->dir, "%s", dir);
+    w->info = *info;
+    save_level_dat(w);
+    *info = w->info;
+    free(w);
+    /* save_level_dat queues the write on the chunk writer thread; vanilla's saveWorldInfo is synchronous, and the
+     * caller (AnvilSaveConverter.convertMapFormat) reads level.dat straight after, so wait for it to land. */
+    region_flush();
+    char cur[1100];
+    snprintf(cur, sizeof cur, "%s/level.dat", dir);
+    return file_exists(cur);
+}
+
 /* ------------------------------------------------------------------ chunk cache */
 static uint32_t chunk_hash(int cx, int cz) { return (uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u; }
 
+/* ChunkCache: the 3x3 columns a chunk mesh build is allowed to see, resolved by the game thread before the build is
+ * handed to a batcher thread. A worker must never walk the chunk hash - chunk_insert rehashes it, freeing the bucket
+ * array and rewriting every chunk's hash_next, which a concurrent reader would follow into freed memory. Vanilla has
+ * the same boundary for the same reason: RenderChunk reads through a ChunkCache built from world.getChunk() calls on
+ * the calling thread, and ChunkCache.getBlockState returns air for anything outside its array. */
+typedef WorldChunkView ChunkView;
+static __thread const ChunkView *tls_view;
+
 Chunk *world_get_chunk_if_loaded(World *w, int cx, int cz) {
+    const ChunkView *v = tls_view;
+    if (v) {
+        int dx = cx - v->cx0, dz = cz - v->cz0;
+        if (dx < 0 || dx > 2 || dz < 0 || dz > 2) return NULL;   /* outside the cache: air, as in vanilla */
+        return v->c[dz * 3 + dx];
+    }
     if (!w->chunk_hash_cap) return NULL;
     for (Chunk *c = w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)]; c; c = c->hash_next)
         if (c->cx == cx && c->cz == cz) return c;
     return NULL;
 }
+
+void world_chunk_view_begin(void *view) { tls_view = view; }
+void world_chunk_view_end(void) { tls_view = NULL; }
 
 static void chunk_insert(World *w, Chunk *c) {
     if ((w->chunk_count + 1) * 2 > w->chunk_hash_cap) {
@@ -235,6 +310,34 @@ static void chunk_free(Chunk *c) {
     free(c);
 }
 
+/* The chunk mesher builds on worker threads and reads the live chunks through a ChunkCache-style view, exactly as
+ * vanilla's RenderChunk does - vanilla's ChunkCache holds Chunk references and the garbage collector keeps them
+ * alive for as long as a worker is using them. Here that has to be explicit, and it covers more than the chunks a
+ * build names: the mesher reaches neighbours through world_get_chunk_if_loaded, which walks the chunk hash's
+ * buckets, so unlinking a chunk is only safe while its memory stays valid. Every unload therefore goes on a pending
+ * list, and world_free_unreferenced_chunks is called at a point where the batcher is idle - no build queued and
+ * none running - so no worker can be holding or traversing one. Only the game thread touches any of this. */
+static Chunk **g_pending_free;
+static int g_pending_free_count, g_pending_free_cap;
+
+void world_chunk_render_ref(Chunk *c, int delta) { if (c) c->render_refs += delta; }
+
+int world_pending_free_count(void) { return g_pending_free_count; }
+
+static void chunk_release(Chunk *c) {
+    if (g_pending_free_count == g_pending_free_cap) {
+        g_pending_free_cap = g_pending_free_cap ? g_pending_free_cap * 2 : 64;
+        g_pending_free = xrealloc(g_pending_free, sizeof(Chunk *) * (size_t)g_pending_free_cap);
+    }
+    g_pending_free[g_pending_free_count++] = c;
+}
+
+/* The caller guarantees no mesh build is queued or running. */
+void world_free_unreferenced_chunks(void) {
+    for (int i = 0; i < g_pending_free_count; i++) chunk_free(g_pending_free[i]);
+    g_pending_free_count = 0;
+}
+
 static void chunk_generate_height_map(World *w, Chunk *c);
 
 Chunk *world_get_chunk(World *w, int cx, int cz) {
@@ -245,7 +348,10 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
         region_dir(w, rd, sizeof rd);
         Nbt *root = region_read_chunk(rd, cx, cz);
         if (root) {
-            c = chunk_from_nbt(w, root, cx, cz);
+            /* AnvilChunkLoader.loadChunk: fixer.process(FixTypes.CHUNK, nbt); an exception out of the fixer reaches
+             * ChunkProviderServer.loadChunkFromFile's catch ("Couldn't load chunk"), which lets the chunk generate */
+            if (datafix_process(DF_CHUNK, root)) c = chunk_from_nbt(w, root, cx, cz);
+            else log_warn("Couldn't load chunk %d,%d: data fixer exception", cx, cz);
             nbt_free(root);
         }
     }
@@ -255,6 +361,7 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
         if (!c) {
             c = xcalloc(1, sizeof *c);
             c->cx = cx; c->cz = cz;
+            c->queued_light_checks = 4096;
             memset(c->biomes, 0xFF, 256);
         }
         generated = 1;
@@ -325,21 +432,34 @@ void world_unload_chunk(World *w, int cx, int cz) {
             if (c->is_modified || chunk_has_entities(c)) chunk_save(w, c);
             *pp = c->hash_next;
             w->chunk_count--;
-            chunk_free(c);
+            chunk_release(c);
             return;
         }
         pp = &c->hash_next;
     }
 }
 
+/* ChunkProviderServer.tick: unloads chunks outside the view distance, a limited amount per tick (vanilla takes up
+ * to 100 from its drop queue). Saving only serialises the chunk here (region.c writes it on the writer thread), and
+ * the sweep also stops after 2 ms and resumes on the next call, so walking into new land never stalls a frame. */
 void world_unload_far_chunks(World *w, int pcx, int pcz, int radius) {
-    for (int i = 0; i < w->chunk_hash_cap; i++) {
+    if (w->chunk_hash_cap <= 0) return;
+    double t0 = plat_time();
+    int unloaded = 0;
+    if (w->unload_cursor >= w->chunk_hash_cap) w->unload_cursor = 0;
+    for (int scanned = 0; scanned < w->chunk_hash_cap; scanned++) {
+        int i = w->unload_cursor;
         Chunk *c = w->chunk_hash[i];
         while (c) {
             Chunk *next = c->hash_next;
-            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) world_unload_chunk(w, c->cx, c->cz);
+            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) {
+                world_unload_chunk(w, c->cx, c->cz);
+                /* stop mid-bucket when the budget is spent; the rest of this bucket is next */
+                if (++unloaded >= 100 || plat_time() - t0 >= 0.002) return;
+            }
             c = next;
         }
+        w->unload_cursor = (w->unload_cursor + 1) % w->chunk_hash_cap;
     }
 }
 
@@ -448,7 +568,12 @@ void world_generate_sky_light_map(World *w, Chunk *c) {
                 light -= op;
                 if (light > 0) {
                     ChunkSection *s = c->sections[y >> 4];
-                    if (s) set_nib(s->sky_light, SIDX(lx, y, lz), light);
+                    if (s) {
+                        set_nib(s->sky_light, SIDX(lx, y, lz), light);
+                        /* Chunk.generateSkylightMap notifies for every nibble it writes; this runs on live chunks
+                         * from chunk_set_state, and without it already-built meshes keep the old sky light */
+                        notify_light_set(w, (c->cx << 4) + lx, y, (c->cz << 4) + lz);
+                    }
                 }
             } while (--y > 0 && light > 0);
         }
@@ -728,6 +853,29 @@ int world_get_biome(World *w, int x, int z) {
 }
 
 /* ------------------------------------------------------------------ lighting */
+/* Chunk.getBiome resolves a missing entry through the BiomeProvider, i.e. through the GenLayer stack - which has one
+ * shared scratch arena (IntCache in vanilla) and cannot be entered from two threads at once. The chunk mesher runs
+ * on the batcher threads and reads biomes for block tints, so every entry is resolved here, on the game thread,
+ * before a build that could touch this chunk is queued. */
+void world_ensure_biomes(World *w, Chunk *c) {
+    if (!c || c->biomes_ready) return;
+    c->biomes_ready = 1;
+    int missing = 0;
+    for (int i = 0; i < 256; i++) if (c->biomes[i] == 255) { missing = 1; break; }
+    if (!missing) return;
+    if (!w->generator) {
+        for (int i = 0; i < 256; i++) if (c->biomes[i] == 255) c->biomes[i] = 1;
+        return;
+    }
+    int ids[256];
+    gen_provider_biomes(w->generator, c->cx << 4, c->cz << 4, 16, 16, ids);
+    for (int lz = 0; lz < 16; lz++)
+        for (int lx = 0; lx < 16; lx++) {
+            int i = (lz << 4) | lx;
+            if (c->biomes[i] == 255) c->biomes[i] = (uint8_t)ids[i];
+        }
+}
+
 int world_get_light_for(World *w, LightType t, int x, int y, int z) {
     if (y < 0) y = 0;
     if (!pos_valid(x, y, z)) return t == LIGHT_SKY ? 15 : 0;
@@ -922,23 +1070,43 @@ static int tick_cmp(const ScheduledTick *a, const ScheduledTick *b) {
 
 static int tick_qsort_cmp(const void *a, const void *b) { return tick_cmp(a, b); }
 
+/* [blocks] Block.isEqualTo: the same block, or one isAssociatedBlock names (BlockRedstoneDiode.isSameDiode: the
+ * powered and unpowered repeater / comparator; BlockRedstoneTorch: lit and unlit torch) */
+static int tick_block_equal(int a, int b) {
+    if (a == b) return 1;
+    int lo = a < b ? a : b, hi = a < b ? b : a;
+    return hi == lo + 1 && (lo == 75 || lo == 93 || lo == 149);   /* unlit/lit torch, repeater, comparator */
+}
+
+/* WorldServer.isUpdateScheduled: the entry is in pendingTickListEntriesHashSet (NextTickListEntry.equals) */
 int world_is_update_scheduled(World *w, int x, int y, int z, const Block *b) {
     for (int i = 0; i < w->tick_count; i++) {
         ScheduledTick *t = &w->ticks[i];
-        if (t->x == x && t->y == y && t->z == z && t->block_id == b->id) return 1;
+        if (t->x == x && t->y == y && t->z == z && tick_block_equal(b->id, t->block_id)) return 1;
     }
     return 0;
 }
 
-void world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
-    if (b->material == &MAT_AIR) return;
-    if (!world_is_area_loaded(w, x - 8, y - 8, z - 8, x + 8, y + 8, z + 8) && w->chunk_count) {
-        /* chunk_from_nbt schedules while its own chunk is not yet inserted; accept those */
-        if (world_is_chunk_loaded(w, x >> 4, z >> 4)) return;
+/* [blocks] WorldServer.pendingTickListEntriesThisTick: the entries tickUpdates took this tick and has not run yet */
+static const World *g_run_world;
+static const ScheduledTick *g_run;
+static int g_run_pos, g_run_count;
+
+/* WorldServer.isBlockTickPending (BlockRedstoneDiode.updateState, BlockRedstoneComparator.onStateChange): only
+ * entries of the batch tickUpdates is running that have not been ticked yet; false outside tickUpdates */
+int world_is_block_tick_pending(World *w, int x, int y, int z, const Block *b) {
+    if (w != g_run_world) return 0;
+    for (int i = g_run_pos; i < g_run_count; i++) {
+        const ScheduledTick *t = &g_run[i];
+        if (t->x == x && t->y == y && t->z == z && tick_block_equal(b->id, t->block_id)) return 1;
     }
-    for (int i = 0; i < w->tick_count; i++) {
+    return 0;
+}
+
+static void tick_add(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
+    for (int i = 0; i < w->tick_count; i++) {             /* pendingTickListEntriesHashSet.contains */
         ScheduledTick *t = &w->ticks[i];
-        if (t->x == x && t->y == y && t->z == z && t->block_id == b->id) return;
+        if (t->x == x && t->y == y && t->z == z && tick_block_equal(b->id, t->block_id)) return;
     }
     if (w->tick_count == w->tick_cap) {
         w->tick_cap = w->tick_cap ? w->tick_cap * 2 : 256;
@@ -952,11 +1120,38 @@ void world_schedule_update(World *w, int x, int y, int z, const Block *b, int de
     t->order = w->tick_order++;
 }
 
+/* WorldServer.updateBlockTick: only when the block's chunk is loaded (World.isBlockLoaded: y 0..255); an entry equal
+ * to one already pending (same position, Block.isEqualTo) is not added. Air (never scheduled here) is skipped. */
+void world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
+    if (b->material == &MAT_AIR) return;
+    if (y < 0 || y >= 256 || !world_is_chunk_loaded(w, x >> 4, z >> 4)) return;
+    tick_add(w, x, y, z, b, delay, priority);
+}
+
+/* WorldServer.scheduleBlockUpdate: the chunk loader's TileTicks entries, added without the loaded check (the chunk
+ * is not in the world yet while it is read) */
+void world_schedule_block_update(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
+    if (b->material == &MAT_AIR) return;
+    tick_add(w, x, y, z, b, delay, priority);
+}
+
+/* WorldServer.getPendingBlockUpdates(chunk, false) for AnvilChunkLoader.writeChunkToNBT: every pending tick with
+ * x in [cx*16 - 2, cx*16 + 16) and z likewise (the chunk plus the two block columns west and north of it, which the
+ * neighbouring chunk saves as well), in pendingTickListEntriesTreeSet order (time, priority, tickEntryID) */
+static int collect_cmp(const void *a, const void *b) { return tick_cmp(*(ScheduledTick *const *)a, *(ScheduledTick *const *)b); }
+
 int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list) {
-    int n = 0;
+    int n = 0, x0 = cx * 16 - 2, z0 = cz * 16 - 2, x1 = cx * 16 + 16, z1 = cz * 16 + 16;
+    ScheduledTick **sel = NULL;
     for (int i = 0; i < w->tick_count; i++) {
         ScheduledTick *t = &w->ticks[i];
-        if ((t->x >> 4) != cx || (t->z >> 4) != cz) continue;
+        if (t->x < x0 || t->x >= x1 || t->z < z0 || t->z >= z1) continue;
+        if (n % 64 == 0) sel = xrealloc(sel, sizeof(ScheduledTick *) * (size_t)(n + 64));
+        sel[n++] = t;
+    }
+    if (n > 1) qsort(sel, (size_t)n, sizeof *sel, collect_cmp);
+    for (int k = 0; k < n; k++) {
+        const ScheduledTick *t = sel[k];
         Nbt *e = nbt_new(TAG_COMPOUND, NULL);
         char name[128];
         snprintf(name, sizeof name, "minecraft:%s", block_by_id(t->block_id)->name);
@@ -967,8 +1162,8 @@ int world_collect_ticks_for_chunk(World *w, int cx, int cz, Nbt *list) {
         nbt_set_int(e, TAG_INT, "t", t->time - w->info.total_time);
         nbt_set_int(e, TAG_INT, "p", t->priority);
         nbt_add(list, e);
-        n++;
     }
+    free(sel);
     return n;
 }
 
@@ -982,17 +1177,23 @@ static void tick_updates(World *w) {
     memcpy(run, w->ticks, sizeof(ScheduledTick) * (size_t)due);
     memmove(w->ticks, w->ticks + due, sizeof(ScheduledTick) * (size_t)(w->tick_count - due));
     w->tick_count -= due;
+    const World *prev_world = g_run_world;
+    const ScheduledTick *prev_run = g_run;
+    int prev_pos = g_run_pos, prev_count = g_run_count;
+    g_run_world = w; g_run = run; g_run_count = due;
     for (int i = 0; i < due; i++) {
         ScheduledTick *t = &run[i];
+        g_run_pos = i + 1;                                  /* iterator.remove() before the tick runs */
         if (!world_is_area_loaded(w, t->x, t->y, t->z, t->x, t->y, t->z)) {
-            /* vanilla re-schedules entries whose chunk is not loaded */
-            world_schedule_update(w, t->x, t->y, t->z, block_by_id(t->block_id), 0, t->priority);
+            /* scheduleUpdate(pos, block, 0): updateBlockTick drops it again, the chunk is not loaded */
+            world_schedule_update(w, t->x, t->y, t->z, block_by_id(t->block_id), 0, 0);
             continue;
         }
         BState s = world_get_state(w, t->x, t->y, t->z);
         const Block *b = bs_block(s);
-        if (b->material != &MAT_AIR && b->id == t->block_id) b->cls->update_tick(b, w, t->x, t->y, t->z, s, &w->rand);
+        if (b->material != &MAT_AIR && tick_block_equal(b->id, t->block_id)) b->cls->update_tick(b, w, t->x, t->y, t->z, s, &w->rand);
     }
+    g_run_world = prev_world; g_run = prev_run; g_run_pos = prev_pos; g_run_count = prev_count;
     free(run);
 }
 
@@ -1046,6 +1247,39 @@ static int can_snow_at(World *w, int x, int y, int z) {
 void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thundering);   /* mobs_misc.c: thunder */
 void cauldron_fill_with_rain(World *w, int x, int y, int z);                           /* blocks_containers.c */
 
+/* Chunk.enqueueRelightChecks: eight 16-block columns per tick, 4096 in all, re-running World.checkLight over the
+ * chunk's air blocks. queued_light_checks starts at 4096 (nothing queued) and only ChunkGeneratorHell resets it,
+ * which is how the Nether - where Chunk.checkLight does nothing for want of sky light - gets lit at all. */
+static void chunk_enqueue_relight_checks(World *w, Chunk *c) {
+    if (c->queued_light_checks >= 4096) return;
+    int bx = c->cx << 4, bz = c->cz << 4;
+    for (int i = 0; i < 8; i++) {
+        if (c->queued_light_checks >= 4096) return;
+        int sy = c->queued_light_checks % 16;
+        int lx = c->queued_light_checks / 16 % 16;
+        int lz = c->queued_light_checks / 256;
+        c->queued_light_checks++;
+        for (int j = 0; j < 16; j++) {
+            int y = (sy << 4) + j;
+            int edge = j == 0 || j == 15 || lx == 0 || lx == 15 || lz == 0 || lz == 15;
+            ChunkSection *s = c->sections[sy];
+            if ((s || !edge) && (!s || blk_material(chunk_get_state(c, lx, y, lz)) != &MAT_AIR)) continue;
+            int x = bx + lx, z = bz + lz;
+            for (int f = 0; f < 6; f++) {
+                int nx = x + FACE_DX[f], ny = y + FACE_DY[f], nz = z + FACE_DZ[f];
+                if (blk_light_value(world_get_state(w, nx, ny, nz)) > 0) world_check_light(w, nx, ny, nz);
+            }
+            world_check_light(w, x, y, z);
+        }
+    }
+}
+
+/* Chunk.onTick(false): a chunk whose terrain is populated but whose light never finished (checkLight bails out when
+ * the surrounding area is not loaded, which happens constantly during cascading population) retries every tick. */
+static void chunk_on_tick(World *w, Chunk *c) {
+    if (!c->light_populated && c->terrain_populated && w->generator) gen_chunk_check_light(w->generator, w, c);
+}
+
 /* WorldServer.updateBlocks for the chunks around the player: per chunk the thunder roll, then with chance 1/16 the
  * ice / snow / fillWithRain column (one update-LCG step), then randomTickSpeed LCG positions per ticking section */
 void world_random_ticks(World *w, int pcx, int pcz, int radius) {
@@ -1055,6 +1289,8 @@ void world_random_ticks(World *w, int pcx, int pcz, int radius) {
     for (int i = 0; i < w->chunk_hash_cap; i++) {
         for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
             if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) continue;
+            chunk_enqueue_relight_checks(w, c);     /* "checkNextLight" */
+            chunk_on_tick(w, c);                    /* "tickChunk" */
             lightning_weather_tick_chunk(w, c, raining, thundering);
             if (jr_next_int_n(&w->rand, 16) == 0) {   /* "iceandsnow" */
                 w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
@@ -1315,15 +1551,138 @@ void world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, i
     }
 }
 
+/* WorldServer.addBlockEvent: queued (an equal BlockEventData already in the current queue is dropped) and run by
+ * world_send_queued_block_events at the end of the world tick. A remote world (WorldClient, World.addBlockEvent)
+ * runs the event at once, as SPacketBlockAction does. */
+typedef struct BlockEventData { int x, y, z, block, id, param; } BlockEventData;
+
 void world_add_block_event(World *w, int x, int y, int z, const Block *b, int id, int param) {
-    BState s = world_get_state(w, x, y, z);
-    if (BS_ID(s) == b->id) b->cls->event_received(b, s, w, x, y, z, id, param);
+    if (!b) return;
+    if (w->is_remote) {
+        BState s = world_get_state(w, x, y, z);
+        if (BS_ID(s) == b->id) b->cls->event_received(b, s, w, x, y, z, id, param);
+        return;
+    }
+    int q = w->block_event_index;
+    BlockEventData d = {x, y, z, b->id, id, param};
+    for (int i = 0; i < w->block_event_count[q]; i++) {
+        const BlockEventData *e = &w->block_events[q][i];
+        if (e->x == x && e->y == y && e->z == z && e->block == d.block && e->id == id && e->param == param) return;
+    }
+    if (w->block_event_count[q] == w->block_event_cap[q]) {
+        w->block_event_cap[q] = w->block_event_cap[q] ? w->block_event_cap[q] * 2 : 16;
+        w->block_events[q] = xrealloc(w->block_events[q], sizeof(BlockEventData) * (size_t)w->block_event_cap[q]);
+    }
+    w->block_events[q][w->block_event_count[q]++] = d;
+}
+
+/* WorldServer.sendQueuedBlockEvents / fireBlockEvent: events added while a queue runs go to the other queue, which
+ * runs next; an event whose block has changed since it was queued is skipped. */
+void world_send_queued_block_events(World *w) {
+    while (w->block_event_count[w->block_event_index] > 0) {
+        int q = w->block_event_index;
+        w->block_event_index ^= 1;
+        for (int i = 0; i < w->block_event_count[q]; i++) {
+            BlockEventData d = w->block_events[q][i];
+            BState s = world_get_state(w, d.x, d.y, d.z);
+            if (BS_ID(s) != d.block) continue;
+            const Block *b = bs_block(s);
+            b->cls->event_received(b, s, w, d.x, d.y, d.z, d.id, d.param);
+        }
+        w->block_event_count[q] = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ SaveHandler: session lock and player files */
+int world_session_lock(World *w) {
+    if (!w || !w->dir[0] || w->read_only) return 0;
+    int64_t t = util_wall_millis();
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((uint64_t)t >> (56 - 8 * i));   /* DataOutputStream.writeLong */
+    char path[1100];
+    snprintf(path, sizeof path, "%s/session.lock", w->dir);
+    if (!file_write(path, b, 8)) { log_warn("Failed to check session lock, aborting"); return 0; }
+    w->session_lock_time = t;
+    return 1;
+}
+
+int world_check_session_lock(World *w) {
+    if (!w || !w->session_lock_time) return 1;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/session.lock", w->dir);
+    size_t len = 0;
+    uint8_t *b = file_read(path, &len);
+    if (!b || len < 8) {
+        free(b);
+        log_warn("Failed to check session lock, aborting");
+        return 0;
+    }
+    uint64_t t = 0;
+    for (int i = 0; i < 8; i++) t = t << 8 | b[i];
+    free(b);
+    if ((int64_t)t != w->session_lock_time) {
+        log_warn("The save is being accessed from another location, aborting");
+        return 0;
+    }
+    return 1;
+}
+
+/* CompressedStreamTools.writeCompressed on the chunk writer thread: the tag is serialised here (game thread), the
+ * gzip + write (and for playerdata the .tmp + rename of SaveHandler.writePlayerData) run in queue order behind the
+ * chunks, as the server thread does them outside the render thread */
+typedef struct { char path[1200]; uint8_t *raw; size_t len; int via_tmp; } NbtFileJob;
+
+static void nbt_file_job(void *arg) {
+    NbtFileJob *j = arg;
+    size_t zn;
+    uint8_t *z = gzip_compress(j->raw, j->len, &zn);
+    char tmp[1300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", j->path);
+    int ok = z && file_write(j->via_tmp ? tmp : j->path, z, zn);
+    if (ok && j->via_tmp) {
+        remove(j->path);
+        ok = rename(tmp, j->path) == 0;
+    }
+    if (!ok) log_warn("could not write %s", j->path);
+    free(z);
+    free(j->raw);
+    free(j);
+}
+
+void world_write_nbt_file(const char *path, const Nbt *root, int via_tmp) {
+    NbtFileJob *j = xcalloc(1, sizeof *j);
+    snprintf(j->path, sizeof j->path, "%s", path);
+    j->via_tmp = via_tmp;
+    j->raw = nbt_serialize(root, &j->len);
+    if (!j->raw) { free(j); return; }
+    region_submit_job(nbt_file_job, j);
+}
+
+int world_write_player_data(World *w, const Nbt *player, const char *uuid) {
+    if (!w || !w->dir[0] || w->read_only || !player || !uuid) return 0;
+    char dir[1100], dat[1200];
+    snprintf(dir, sizeof dir, "%s/playerdata", w->dir);
+    dir_create(dir);
+    snprintf(dat, sizeof dat, "%s/%s.dat", dir, uuid);
+    world_write_nbt_file(dat, player, 1);     /* <uuid>.dat.tmp, then renamed over <uuid>.dat */
+    return 1;
+}
+
+Nbt *world_read_player_data(World *w, const char *uuid) {
+    if (!w || !w->dir[0] || !uuid) return NULL;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/playerdata/%s.dat", w->dir, uuid);
+    return file_exists(path) ? nbt_load_gzip(path) : NULL;
 }
 
 /* ------------------------------------------------------------------ lifecycle */
+/* [blocks] loot.c loot_set_world_dir (WorldServer.init's LootTableManager(<dir>/data/loot_tables)), installed by
+ * item_init; NULL in programs without the loot code */
+void (*g_world_dir_hook)(const char *save_dir);
 static World *world_alloc(const char *dir, int dimension) {
     World *w = xcalloc(1, sizeof *w);
     snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
+    if (w->dir[0] && g_world_dir_hook) g_world_dir_hook(w->dir);   /* [blocks] per-world loot tables */
     w->dimension = dimension;
     w->has_sky_light = dimension == 0;
     jr_seed(&w->rand, (int64_t)time(NULL));
@@ -1337,6 +1696,13 @@ World *world_open(const char *dir, int dimension) {
         log_warn("no readable level.dat in %s", dir);
         free(w);
         return NULL;
+    }
+    /* AnvilSaveHandler.getChunkLoader: new File(worldDir, "DIM-1" / "DIM1").mkdirs() as the dimension is opened.
+     * Without it the first chunk save finds no <world>/DIM-1/region to write into. */
+    if (dimension != 0 && dir && dir[0]) {
+        char dd[1200];
+        snprintf(dd, sizeof dd, "%s/DIM%d", dir, dimension);
+        dir_create_all(dd);
     }
     w->rain_strength = w->prev_rain_strength = w->info.raining ? 1.0f : 0.0f;
     w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
@@ -1375,12 +1741,17 @@ World *world_create(const char *dir, const char *name, int64_t seed, int game_ty
 }
 
 void world_save_all(World *w) {
+    /* WorldServer.saveAllChunks -> saveLevel -> checkSessionLock: another game took the world over, nothing is saved
+     * (MinecraftServer.saveAllWorlds only logs the MinecraftException) */
+    if (!world_check_session_lock(w)) return;
     mark_entity_chunks(w);
     for (int i = 0; i < w->chunk_hash_cap; i++)
         for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next)
             if (chunk_needs_saving(c)) chunk_save(w, c);
     dragon_fight_save(w);           /* DragonFightManager state into level.dat */
     save_level_dat(w);
+    structs_file_writer = world_write_nbt_file;
+    structs_save_data(w->generator, w);     /* WorldServer.saveLevel: mapStorage.saveAllData() (structure starts) */
 }
 
 /* Autosave without the frame hitch of writing every loaded chunk at once: continues where the last call stopped and
@@ -1389,6 +1760,7 @@ void world_save_all(World *w) {
 int world_save_incremental(World *w, double budget_seconds) {
     if (!w->dir[0] || w->read_only || w->chunk_hash_cap <= 0) return 0;
     if (w->save_cursor <= 0) {
+        if (!world_check_session_lock(w)) return 0;   /* saveAllChunks: the lock is checked before anything is written */
         mark_entity_chunks(w);
         w->save_cursor = 0;
     }
@@ -1403,18 +1775,25 @@ int world_save_incremental(World *w, double budget_seconds) {
     w->save_cursor = 0;             /* sweep complete */
     dragon_fight_save(w);
     save_level_dat(w);
+    structs_file_writer = world_write_nbt_file;
+    structs_save_data(w->generator, w);
     return saved;
 }
 
 void world_close(World *w) {
     if (!w) return;
     world_save_all(w);
+    /* chunks_shutdown has stopped the batcher by now (and a program without a renderer never started one), so the
+     * chunks whose unload was held over can go too */
+    world_free_unreferenced_chunks();
     for (int i = 0; i < w->chunk_hash_cap; i++) {
         Chunk *c = w->chunk_hash[i];
         while (c) { Chunk *n = c->hash_next; chunk_free(c); c = n; }
     }
     free(w->chunk_hash);
     free(w->ticks);
+    free(w->block_events[0]);
+    free(w->block_events[1]);
     gen_destroy(w->generator);
     nbt_free(w->info.raw);
     region_close_all();

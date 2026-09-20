@@ -40,6 +40,9 @@ typedef struct Chunk {
     Nbt *tile_entities_nbt;
     Nbt *tile_ticks_nbt;
     struct Chunk *hash_next;
+    int render_refs;                        /* chunk mesh builds in flight that read this chunk (game thread only) */
+    uint8_t biomes_ready;                   /* every biomes[] entry resolved, so no reader needs the generator */
+    int queued_light_checks;                /* Chunk.queuedLightChecks: 4096 = nothing queued */
     uint8_t needs_sky_recheck;
     uint8_t dirty_sections[CHUNK_SECTIONS]; /* render dirtiness */
 } Chunk;
@@ -80,6 +83,7 @@ struct World {
     Chunk **chunk_hash;
     int chunk_hash_cap, chunk_count;
     int save_cursor;                        /* hash bucket the incremental autosave stopped at */
+    int unload_cursor;                      /* hash bucket world_unload_far_chunks looks at next */
     ScheduledTick *ticks; int tick_count, tick_cap; int64_t tick_order;
     int skylight_subtracted; /* World.skylightSubtracted */
     float rain_strength, prev_rain_strength, thunder_strength, prev_thunder_strength;
@@ -88,9 +92,13 @@ struct World {
     struct ChunkGenerator *generator;
     int is_remote;
     int read_only;          /* never write chunks or level.dat */
+    int64_t session_lock_time;   /* SaveHandler.initializationTime written to session.lock (0: no lock taken) */
     int capture_block_snapshots;
     struct EntityList *entities;
     void *game;             /* back pointer to Game */
+    /* WorldServer.blockEventQueue[2] / blockEventCacheIndex (world_add_block_event, world_send_queued_block_events) */
+    struct BlockEventData *block_events[2];
+    int block_event_count[2], block_event_cap[2], block_event_index;
 };
 
 /* lifecycle */
@@ -99,6 +107,18 @@ World *world_create(const char *save_dir, const char *name, int64_t seed, int ga
 void   world_save_all(World *w);
 void   world_close(World *w);                              /* saves and frees */
 int    world_load_info(const char *save_dir, WorldInfo *info);
+int    world_save_info(const char *save_dir, WorldInfo *info);   /* SaveHandler.saveWorldInfo without an open World */
+/* SaveHandler.setSessionLock: write the session start time (ms) to <dir>/session.lock; the game calls it once per play
+ * session (a dimension change carries session_lock_time over). No-op for read-only worlds. */
+int    world_session_lock(World *w);
+/* SaveHandler.checkSessionLock: 1 when session.lock still holds this session's time (or no lock was taken) */
+int    world_check_session_lock(World *w);
+/* SaveHandler.writePlayerData: playerdata/<uuid>.dat via <uuid>.dat.tmp (player NBT with an unnamed root) */
+int    world_write_player_data(World *w, const Nbt *player, const char *uuid);
+/* a gzipped NBT file written on the chunk writer thread (serialised now); via_tmp: <path>.tmp renamed over <path> */
+void   world_write_nbt_file(const char *path, const Nbt *root, int via_tmp);
+/* SaveHandler.readPlayerData (without the DataFixer step): NULL when there is no such file */
+Nbt   *world_read_player_data(World *w, const char *uuid);
 
 /* chunks */
 Chunk *world_get_chunk(World *w, int cx, int cz);         /* loads or generates */
@@ -127,6 +147,9 @@ void   world_request_chunks_budget(World *w, int cx, int cz, int radius, int max
 Nbt   *region_read_chunk(const char *region_dir, int cx, int cz);
 int    region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk);
 void   region_close_all(void);
+void   region_flush(void);            /* waits until every queued chunk save is on disk */
+int    region_pending_saves(void);
+void   region_submit_job(void (*fn)(void *arg), void *arg);   /* runs on the chunk writer thread, in queue order */
 Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz);
 Nbt   *chunk_to_nbt(World *w, const Chunk *c);
 
@@ -151,6 +174,21 @@ int    world_get_combined_light(World *w, int x, int y, int z, int min_block_lig
 int    world_get_light(World *w, int x, int y, int z, int check_neighbors);         /* with skylight subtracted */
 int    world_can_see_sky(World *w, int x, int y, int z);
 void   world_check_light(World *w, int x, int y, int z);
+/* Pins a chunk against unloading while an off-thread mesh build reads it (see chunk_release in world.c). Both calls
+ * are made by the game thread: +1 when a build is queued, -1 when its result is collected. */
+void   world_chunk_render_ref(Chunk *c, int delta);
+/* ChunkCache for an off-thread chunk mesh build: while a view is installed on this thread every chunk lookup is
+ * answered from its 3x3 array, so the batcher never walks the chunk hash the game thread may be rehashing. The
+ * argument is a WorldChunkView; anything outside the 3x3 reads as unloaded, exactly as ChunkCache returns air. */
+typedef struct WorldChunkView { int cx0, cz0; Chunk *c[9]; } WorldChunkView;
+void   world_chunk_view_begin(void *view);
+void   world_chunk_view_end(void);
+int    world_pending_free_count(void);           /* unloaded chunks still waiting for a quiet moment to be freed */
+/* Resolves every biome of a chunk on the game thread, so a batcher thread never has to enter the GenLayer stack. */
+void   world_ensure_biomes(World *w, Chunk *c);
+/* Frees the chunks whose unload was held over. The caller must know that no mesh build is queued or running, since
+ * a worker may be walking the chunk hash; render_chunks.c is the only caller and checks that. Game thread only. */
+void   world_free_unreferenced_chunks(void);
 void   world_generate_sky_light_map(World *w, Chunk *c);
 void   world_calculate_skylight_subtracted(World *w, float partial);
 float  world_get_celestial_angle(World *w, float partial);
@@ -161,10 +199,13 @@ int    world_get_moon_phase(World *w);
 void   world_notify_neighbors(World *w, int x, int y, int z, const Block *changed, int update_observers);
 void   world_neighbor_changed(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
 void   world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority);
-int    world_is_update_scheduled(World *w, int x, int y, int z, const Block *b);
+int    world_is_update_scheduled(World *w, int x, int y, int z, const Block *b);   /* WorldServer.isUpdateScheduled */
+int    world_is_block_tick_pending(World *w, int x, int y, int z, const Block *b); /* WorldServer.isBlockTickPending */
+void   world_schedule_block_update(World *w, int x, int y, int z, const Block *b, int delay, int priority); /* chunk load */
 void   world_tick(World *w);        /* scheduled ticks, random ticks, time, weather */
 void   world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_add_block_event(World *w, int x, int y, int z, const Block *b, int id, int param);
+void   world_send_queued_block_events(World *w);   /* WorldServer.sendQueuedBlockEvents, end of the world tick */
 
 /* redstone helpers (World.isBlockPowered etc.) */
 int    world_get_strong_power(World *w, int x, int y, int z, Facing f);

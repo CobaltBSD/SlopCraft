@@ -1,0 +1,6 @@
+20 down 2
+21 up 2
+30 cmd kill
+34 mouse 427 155
+60 shot hud_gameover.png
+62 quit

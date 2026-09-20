@@ -22,7 +22,16 @@ void net_send_client_settings(void) {
     send_pkt(CP_CLIENT_SETTINGS, &b);
 }
 
+/* PlayerControllerMP.syncCurrentPlayItem: CPacketHeldItemChange when the selected hotbar slot changed. Called once
+ * per tick (updateController) and before the packets whose vanilla senders call it first. */
+void net_sync_held_item(void) {
+    Game *g = g_net.game;
+    if (!can_send() || !g || !g->player) return;
+    if (g->player->current_item != g_net.last_held_slot) net_send_held_item(g->player->current_item);
+}
+
 void net_send_dig(int status, int x, int y, int z, int face) {
+    if (status == DIG_RELEASE_USE_ITEM) net_sync_held_item();   /* onStoppedUsingItem */
     Buf b = {0};
     pw_varint(&b, status);
     pw_position(&b, x, y, z);
@@ -31,6 +40,7 @@ void net_send_dig(int status, int x, int y, int z, int face) {
 }
 
 void net_send_use_item_on_block(int x, int y, int z, int face, int hand, float hx, float hy, float hz) {
+    net_sync_held_item();                                          /* processRightClickBlock */
     Buf b = {0};
     pw_position(&b, x, y, z);
     pw_varint(&b, face);
@@ -42,6 +52,7 @@ void net_send_use_item_on_block(int x, int y, int z, int face, int hand, float h
 }
 
 void net_send_use_item(int hand) {
+    net_sync_held_item();                                          /* processRightClick */
     Buf b = {0};
     pw_varint(&b, hand);
     send_pkt(CP_TRY_USE_ITEM, &b);
@@ -145,6 +156,7 @@ void net_send_update_sign(int x, int y, int z, const char *const lines[4]) {
 }
 
 void net_send_use_entity(int entity_id, int action, int hand, float hx, float hy, float hz) {
+    net_sync_held_item();                                          /* attackEntity / interactWithEntity */
     Buf b = {0};
     pw_varint(&b, entity_id);
     pw_varint(&b, action);

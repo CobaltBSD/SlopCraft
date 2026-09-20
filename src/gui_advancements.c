@@ -4,6 +4,7 @@
 #include "advancements.h"
 #include "gui.h"
 #include "textures.h"
+#include "net.h"            /* CPacketSeenAdvancements, SPacketSelectAdvancementsTab */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -381,17 +382,43 @@ static void rebuild(AdvScreen *d) {
     for (int k = 0; k < d->tab_count; k++) if (d->tabs[k].root == selected) d->selected = k;
 }
 
+/* ClientAdvancementManager.selectedTab: kept for the connection, so the screen reopens on the same tab. On a server
+ * it is g_net.selected_advancement_tab, which SPacketSelectAdvancementsTab also sets (setSelectedTab(tab, false)). */
+static char g_sp_selected_tab[128];
+static char *manager_tab(void) { return net_active() ? g_net.selected_advancement_tab : g_sp_selected_tab; }
+
+static int tab_by_id(const AdvScreen *d, const char *id) {
+    for (int k = 0; id && id[0] && k < d->tab_count; k++) if (!strcmp(d->tabs[k].root->id, id)) return k;
+    return -1;
+}
+
+/* ClientAdvancementManager.setSelectedTab(advancement, true): CPacketSeenAdvancements OPENED_TAB, then the new tab */
+static void select_tab(AdvScreen *d, int k) {
+    if (k < 0 || k >= d->tab_count) return;
+    if (net_active()) net_send_seen_advancements(d->tabs[k].root->id);
+    snprintf(manager_tab(), 128, "%s", d->tabs[k].root->id);
+    d->selected = k;
+}
+
+/* GuiScreenAdvancements.initGui: setListener hands over the manager's tab, then the first tab is chosen when there is
+ * none, and either way setSelectedTab(..., true) reports it (every initGui, a resize included) */
 static void adv_screen_init(Screen *s, Game *g) {
     (void)g;
     AdvScreen *d = s->data;
     rebuild(d);
+    d->selected = tab_by_id(d, manager_tab());
+    select_tab(d, d->selected < 0 ? 0 : d->selected);
 }
 
 static void adv_screen_tick(Screen *s, Game *g) {
     (void)g;
+    AdvScreen *d = s->data;
     /* progress may change while the screen is open (the game keeps ticking behind a non-pausing screen) */
     static int counter;
-    if (++counter % 10 == 0) rebuild(s->data);
+    if (++counter % 10 == 0) rebuild(d);
+    /* a tab selected by the server (SPacketSelectAdvancementsTab) while the screen is open: listener.setSelectedTab */
+    int k = tab_by_id(d, manager_tab());
+    if (manager_tab()[0] && k >= 0 && k != d->selected) d->selected = k;
 }
 
 static void adv_screen_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -465,7 +492,7 @@ static void adv_screen_mouse_down(Screen *s, Game *g, int mx, int my, int button
     if (button != 0) return;
     int wx = (s->width - WIN_W) / 2, wy = (s->height - WIN_H) / 2;
     for (int i = 0; i < d->tab_count; i++)
-        if (tab_mouse_over(&d->tabs[i], wx, wy, mx, my)) { d->selected = i; break; }
+        if (tab_mouse_over(&d->tabs[i], wx, wy, mx, my)) { select_tab(d, i); break; }
 }
 
 static void adv_screen_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -478,6 +505,7 @@ static void adv_screen_close(Screen *s, Game *g) {
     (void)g;
     AdvScreen *d = s->data;
     if (!d) return;
+    if (net_active()) net_send_seen_advancements(NULL);   /* onGuiClosed: CPacketSeenAdvancements.closedScreen() */
     free_tabs(d);
     free(d);
     s->data = NULL;
@@ -496,7 +524,8 @@ Screen *screen_advancements(void) {
 /* ================================================================== GuiToast / AdvancementToast / RecipeToast */
 #define RECIPE_TOAST_MAX 32
 typedef struct {
-    int kind;                              /* 0 AdvancementToast, 1 RecipeToast */
+    int kind;                              /* 0 AdvancementToast, 1 RecipeToast, 2 SystemToast, 3 TutorialToast */
+    int id;                                /* handle for the tutorial steps (toasts_tutorial_*) */
     const Advancement *adv;
     ItemStack outputs[RECIPE_TOAST_MAX];   /* RecipeToast.recipesOutputs (id / damage only) */
     int output_count, has_new_outputs;
@@ -504,6 +533,11 @@ typedef struct {
     double animation_time, visible_time;   /* ms, -1 unset */
     int hide;
     int played;
+    /* SystemToast (type, title, subtitle, newDisplay) and TutorialToast (icon, title, subtitle, progress bar) */
+    int sys_type, icon, has_subtitle, new_display, has_progress, toast_hide;
+    char title[256], subtitle[256];
+    double last_delta;
+    float displayed_progress, current_progress;
 } ToastInstance;
 
 static ToastInstance toast_slots[5];
@@ -541,6 +575,74 @@ void toasts_add_recipe(int item_id, int damage) {
 void toasts_clear(void) {
     memset(toast_used, 0, sizeof toast_used);
     toast_count = toast_head = 0;
+}
+
+/* GuiToast.getToast(class, type): a visible toast first, then the queue */
+static ToastInstance *toast_find(int kind, int sys_type, int id) {
+    for (int i = 0; i < 5; i++)
+        if (toast_used[i] && toast_slots[i].kind == kind && (id ? toast_slots[i].id == id : toast_slots[i].sys_type == sys_type))
+            return &toast_slots[i];
+    for (int i = 0; i < toast_count; i++) {
+        ToastInstance *t = &toast_queue[(toast_head + i) % 64];
+        if (t->kind == kind && (id ? t->id == id : t->sys_type == sys_type)) return t;
+    }
+    return NULL;
+}
+
+static void toast_set_text(ToastInstance *t, const char *title, const char *subtitle) {
+    snprintf(t->title, sizeof t->title, "%s", title ? title : "");
+    t->has_subtitle = subtitle != NULL;
+    snprintf(t->subtitle, sizeof t->subtitle, "%s", subtitle ? subtitle : "");
+}
+
+/* SystemToast.addOrUpdate: a toast of that type (visible or queued) gets the new text and restarts its 5 s */
+void toasts_system(int type, const char *title, const char *subtitle) {
+    ToastInstance *t = toast_find(2, type, 0);
+    if (t) {
+        toast_set_text(t, title, subtitle);
+        t->new_display = 1;
+        return;
+    }
+    if (toast_count == 64) return;
+    t = &toast_queue[(toast_head + toast_count++) % 64];
+    memset(t, 0, sizeof *t);
+    t->kind = 2;
+    t->sys_type = type;
+    toast_set_text(t, title, subtitle);
+}
+
+static int toast_next_id = 1;
+
+/* new TutorialToast(icon, title, subtitle, hasProgressBar) + GuiToast.add; returns a handle (0 when the queue is full) */
+int toasts_add_tutorial(int icon, const char *title, const char *subtitle, int has_progress) {
+    if (toast_count == 64) return 0;
+    ToastInstance *t = &toast_queue[(toast_head + toast_count++) % 64];
+    memset(t, 0, sizeof *t);
+    t->kind = 3;
+    t->id = toast_next_id++;
+    if (toast_next_id <= 0) toast_next_id = 1;
+    t->icon = icon;
+    t->has_progress = has_progress;
+    toast_set_text(t, title, subtitle);
+    return t->id;
+}
+
+void toasts_tutorial_hide(int id) {                       /* TutorialToast.hide */
+    ToastInstance *t = id ? toast_find(3, 0, id) : NULL;
+    if (t) t->toast_hide = 1;
+}
+
+void toasts_tutorial_progress(int id, float progress) {   /* TutorialToast.setProgress */
+    ToastInstance *t = id ? toast_find(3, 0, id) : NULL;
+    if (t) t->current_progress = progress;
+}
+
+int toasts_tutorial_visible(int id) { return id && toast_find(3, 0, id) != NULL; }
+
+int toasts_queued_count(void) {
+    int n = toast_count;
+    for (int i = 0; i < 5; i++) n += toast_used[i];
+    return n;
 }
 
 static double toast_visibility(const ToastInstance *t, double now) {
@@ -603,6 +705,55 @@ static int recipe_toast_draw(ToastInstance *t, double l) {
     return l - t->first_draw_time >= 5000.0;
 }
 
+/* SystemToast.draw; returns 1 = HIDE */
+static int system_toast_draw(ToastInstance *t, double l) {
+    if (t->new_display) { t->first_draw_time = l; t->new_display = 0; }
+    glColor4f(1, 1, 1, 1);
+    tex_bind("textures/gui/toasts.png");
+    gui_draw_tex(0, 0, 0, 64, 160, 32);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (!t->has_subtitle) {
+        font_draw(t->title, 18.0f, 12.0f, (uint32_t)-256);
+    } else {
+        font_draw(t->title, 18.0f, 7.0f, (uint32_t)-256);
+        font_draw(t->subtitle, 18.0f, 18.0f, (uint32_t)-1);
+    }
+    glDisable(GL_BLEND);
+    return l - t->first_draw_time >= 5000.0;
+}
+
+/* TutorialToast.draw (Icons.draw: 20 x 20 from toasts.png at 176 + column * 20, row * 20); returns 1 = HIDE */
+static int tutorial_toast_draw(ToastInstance *t, double l) {
+    static const int ICONS[5][2] = {{0, 0}, {1, 0}, {2, 0}, {0, 1}, {1, 1}};   /* MOVEMENT_KEYS, MOUSE, TREE, RECIPE_BOOK, WOODEN_PLANKS */
+    glColor4f(1, 1, 1, 1);
+    tex_bind("textures/gui/toasts.png");
+    gui_draw_tex(0, 0, 0, 96, 160, 32);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    int ic = t->icon >= 0 && t->icon < 5 ? t->icon : 0;
+    gui_draw_tex(6, 6, 176 + ICONS[ic][0] * 20, ICONS[ic][1] * 20, 20, 20);
+    if (!t->has_subtitle) {
+        font_draw(t->title, 30.0f, 12.0f, (uint32_t)-11534256);
+    } else {
+        font_draw(t->title, 30.0f, 7.0f, (uint32_t)-11534256);
+        font_draw(t->subtitle, 30.0f, 18.0f, (uint32_t)-16777216);
+    }
+    if (t->has_progress) {
+        gui_draw_rect(3, 28, 157, 29, 0xFFFFFFFFu);
+        double d = (l - t->last_delta) / 100.0;   /* MathHelper.clampedLerp(displayed, current, (float)(l - lastDelta) / 100) */
+        float s = (float)d;
+        float f = s < 0.0f ? t->displayed_progress : s > 1.0f ? t->current_progress
+                : t->displayed_progress + (t->current_progress - t->displayed_progress) * s;
+        uint32_t col = t->current_progress >= t->displayed_progress ? (uint32_t)-16755456 : (uint32_t)-11206656;
+        gui_draw_rect(3, 28, (int)(3.0f + 154.0f * f), 29, col);
+        t->displayed_progress = f;
+        t->last_delta = l;
+    }
+    glDisable(GL_BLEND);
+    return t->toast_hide;
+}
+
 /* GuiToast.ToastInstance.render; returns 1 when the toast finished */
 static int toast_render(ToastInstance *t, int width, int slot, double now) {
     if (t->animation_time < 0) {
@@ -612,7 +763,9 @@ static int toast_render(ToastInstance *t, int width, int slot, double now) {
     if (!t->hide && now - t->animation_time <= 600.0) t->visible_time = now;
     glPushMatrix();
     glTranslatef((float)width - 160.0f * (float)toast_visibility(t, now), (float)(slot * 32), (float)(500 + slot));
-    int hide = t->kind == 1 ? recipe_toast_draw(t, now - t->visible_time) : advancement_toast_draw(t, now - t->visible_time);
+    double l = now - t->visible_time;
+    int hide = t->kind == 1 ? recipe_toast_draw(t, l) : t->kind == 2 ? system_toast_draw(t, l)
+             : t->kind == 3 ? tutorial_toast_draw(t, l) : advancement_toast_draw(t, l);
     glPopMatrix();
     if (hide != t->hide) {
         t->animation_time = now - (double)(int)((1.0 - toast_visibility(t, now)) * 600.0);

@@ -1,11 +1,18 @@
-/* region.c - Anvil region files (RegionFile / RegionFileCache) and chunk <-> NBT (AnvilChunkLoader).
- * Unlike vanilla, files are only opened for writing when a chunk is actually saved, so viewing a world
- * never modifies it. */
+/* region.c - Anvil region files (RegionFile / RegionFileCache), chunk <-> NBT (AnvilChunkLoader) and the chunk
+ * writer thread (ThreadedFileIOBase). Unlike vanilla, files are only opened for writing when a chunk is actually
+ * saved, so viewing a world never modifies it. */
 #include "world.h"
 #include "entity.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #define SECTOR 4096
 #define MAX_OPEN_REGIONS 64
@@ -29,6 +36,41 @@ static void put_be32(uint8_t *p, int32_t v) {
     p[0] = (uint8_t)((uint32_t)v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
 }
 
+/* ------------------------------------------------------------------ locking */
+#ifdef _WIN32
+typedef CRITICAL_SECTION Mutex;
+typedef CONDITION_VARIABLE Cond;
+static void mutex_init(Mutex *m) { InitializeCriticalSection(m); }
+static void mutex_lock(Mutex *m) { EnterCriticalSection(m); }
+static void mutex_unlock(Mutex *m) { LeaveCriticalSection(m); }
+static void cond_init(Cond *c) { InitializeConditionVariable(c); }
+static void cond_wait(Cond *c, Mutex *m) { SleepConditionVariableCS(c, m, INFINITE); }
+static void cond_broadcast(Cond *c) { WakeAllConditionVariable(c); }
+#else
+typedef pthread_mutex_t Mutex;
+typedef pthread_cond_t Cond;
+static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
+static void mutex_lock(Mutex *m) { pthread_mutex_lock(m); }
+static void mutex_unlock(Mutex *m) { pthread_mutex_unlock(m); }
+static void cond_init(Cond *c) { pthread_cond_init(c, NULL); }
+static void cond_wait(Cond *c, Mutex *m) { pthread_cond_wait(c, m); }
+static void cond_broadcast(Cond *c) { pthread_cond_broadcast(c); }
+#endif
+
+/* files_lock guards the open region files (both threads use them); queue_lock guards the save queue. Lock order:
+ * queue_lock is never held while taking files_lock. */
+static Mutex files_lock, queue_lock;
+static Cond queue_cond;                 /* signalled when work arrives and when an entry has been written */
+static int locks_ready, writer_started;
+
+static void locks_init(void) {
+    if (locks_ready) return;
+    mutex_init(&files_lock);
+    mutex_init(&queue_lock);
+    cond_init(&queue_cond);
+    locks_ready = 1;
+}
+
 static void region_free(RegionFile *r) {
     if (!r) return;
     if (r->f) fclose(r->f);
@@ -37,7 +79,11 @@ static void region_free(RegionFile *r) {
 }
 
 void region_close_all(void) {
+    locks_init();
+    region_flush();
+    mutex_lock(&files_lock);
     for (int i = 0; i < MAX_OPEN_REGIONS; i++) { region_free(regions[i]); regions[i] = NULL; }
+    mutex_unlock(&files_lock);
 }
 
 static int region_load_header(RegionFile *r) {
@@ -76,7 +122,8 @@ static RegionFile *region_get(const char *dir, int rx, int rz, int for_write) {
         if (!strcmp(r->path, path)) {
             if (for_write && !r->writable) {
                 FILE *nf = fopen(path, "r+b");
-                if (!nf) nf = fopen(path, "w+b");
+                /* never fall back to "w+b" on a file that is already there: that truncates a whole region */
+                if (!nf && !file_exists(path)) nf = fopen(path, "w+b");
                 if (!nf) return NULL;
                 fclose(r->f);
                 r->f = nf;
@@ -89,8 +136,10 @@ static RegionFile *region_get(const char *dir, int rx, int rz, int for_write) {
         if (regions[lru] && r->last_use < regions[lru]->last_use) lru = i;
     }
     FILE *f = fopen(path, for_write ? "r+b" : "rb");
-    if (!f && for_write) {
-        dir_create(dir);
+    if (!f && for_write && !file_exists(path)) {
+        /* RegionFileCache.createOrLoadRegionFile: if (!file2.exists()) file2.mkdirs(). mkdirs, not mkdir -
+         * <world>/DIM-1/region is two levels deep and its parent does not exist either. */
+        dir_create_all(dir);
         f = fopen(path, "w+b");
     }
     if (!f) return NULL;
@@ -107,7 +156,153 @@ static RegionFile *region_get(const char *dir, int rx, int rz, int for_write) {
 
 static int region_dir_coord(int c) { return c >> 5; }  /* arithmetic shift == floor div 32 */
 
+/* ------------------------------------------------------------------ save queue (AnvilChunkLoader.chunksToSave) */
+/* A chunk being saved is serialised on the game thread, queued, and compressed and written by the writer thread,
+ * as vanilla's AnvilChunkLoader hands chunks to ThreadedFileIOBase: saving never stalls a frame. Until an entry has
+ * been written, reads of that chunk return the queued copy. */
+typedef struct PendingSave {
+    char dir[1100];
+    int cx, cz;
+    uint8_t *raw;                       /* uncompressed NBT */
+    size_t len;
+    int in_flight;                      /* taken by the writer */
+    void (*job)(void *arg);             /* non-NULL: a queued file job (region_submit_job) instead of a chunk */
+    void *job_arg;
+    struct PendingSave *next;
+} PendingSave;
+static PendingSave *queue_head, *queue_tail;
+
+static int region_write_compressed(const char *region_dir, int cx, int cz, const uint8_t *z, size_t zlen);
+
+#ifdef _WIN32
+static DWORD WINAPI writer_main(LPVOID arg)
+#else
+static void *writer_main(void *arg)
+#endif
+{
+    (void)arg;
+    for (;;) {
+        mutex_lock(&queue_lock);
+        PendingSave *e = queue_head;
+        while (e && e->in_flight) e = e->next;
+        while (!e) {
+            cond_wait(&queue_cond, &queue_lock);
+            for (e = queue_head; e && e->in_flight; e = e->next) {}
+        }
+        e->in_flight = 1;
+        mutex_unlock(&queue_lock);
+
+        if (e->job) {
+            e->job(e->job_arg);
+        } else {
+            size_t zlen;
+            uint8_t *z = zlib_compress(e->raw, e->len, &zlen);
+            mutex_lock(&files_lock);
+            if (!z || !region_write_compressed(e->dir, e->cx, e->cz, z, zlen)) log_warn("failed to save chunk %d,%d", e->cx, e->cz);
+            mutex_unlock(&files_lock);
+            free(z);
+        }
+
+        mutex_lock(&queue_lock);
+        PendingSave **pp = &queue_head, *prev = NULL;
+        while (*pp && *pp != e) { prev = *pp; pp = &(*pp)->next; }
+        if (*pp) {
+            *pp = e->next;
+            if (queue_tail == e) queue_tail = prev;
+        }
+        cond_broadcast(&queue_cond);
+        mutex_unlock(&queue_lock);
+        free(e->raw);
+        free(e);
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void writer_start(void) {
+    if (writer_started) return;
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 0, writer_main, NULL, 0, NULL);
+    if (!h) fatal("could not start the chunk writer thread");
+    CloseHandle(h);
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, writer_main, NULL) != 0) fatal("could not start the chunk writer thread");
+    pthread_detach(t);
+#endif
+    writer_started = 1;
+}
+
+/* Runs fn(arg) on the writer thread after everything queued before it (ThreadedFileIOBase.queueIO). Used for
+ * level.dat and other world files, so a save never blocks a frame on file system calls. */
+void region_submit_job(void (*fn)(void *arg), void *arg) {
+    locks_init();
+    PendingSave *e = xcalloc(1, sizeof *e);
+    e->cx = e->cz = 0x7FFFFFFF;         /* never matches a chunk lookup */
+    e->job = fn;
+    e->job_arg = arg;
+    mutex_lock(&queue_lock);
+    if (queue_tail) queue_tail->next = e; else queue_head = e;
+    queue_tail = e;
+    writer_start();
+    cond_broadcast(&queue_cond);
+    mutex_unlock(&queue_lock);
+}
+
+/* ThreadedFileIOBase.waitForFinish: returns once every queued chunk and job is done */
+void region_flush(void) {
+    locks_init();
+    mutex_lock(&queue_lock);
+    while (queue_head) cond_wait(&queue_cond, &queue_lock);
+    mutex_unlock(&queue_lock);
+}
+
+int region_pending_saves(void) {
+    locks_init();
+    mutex_lock(&queue_lock);
+    int n = 0;
+    for (PendingSave *e = queue_head; e; e = e->next) n++;
+    mutex_unlock(&queue_lock);
+    return n;
+}
+
+/* the newest queued copy of a chunk (malloc'd), or NULL */
+static uint8_t *queued_copy(const char *region_dir, int cx, int cz, size_t *len) {
+    mutex_lock(&queue_lock);
+    PendingSave *found = NULL;
+    for (PendingSave *e = queue_head; e; e = e->next)
+        if (!e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir)) found = e;
+    uint8_t *copy = NULL;
+    if (found) {
+        copy = xmalloc(found->len + 1);
+        memcpy(copy, found->raw, found->len);
+        *len = found->len;
+    }
+    mutex_unlock(&queue_lock);
+    return copy;
+}
+
+static Nbt *region_read_from_file(const char *region_dir, int cx, int cz);
+
 Nbt *region_read_chunk(const char *region_dir, int cx, int cz) {
+    locks_init();
+    size_t qlen;
+    uint8_t *q = queued_copy(region_dir, cx, cz, &qlen);
+    if (q) {
+        Nbt *t = nbt_parse(q, qlen);
+        free(q);
+        return t;
+    }
+    mutex_lock(&files_lock);
+    Nbt *t = region_read_from_file(region_dir, cx, cz);
+    mutex_unlock(&files_lock);
+    return t;
+}
+
+static Nbt *region_read_from_file(const char *region_dir, int cx, int cz) {
     RegionFile *r = region_get(region_dir, region_dir_coord(cx), region_dir_coord(cz), 0);
     if (!r) return NULL;
     int idx = (cx & 31) + (cz & 31) * 32;
@@ -131,15 +326,42 @@ Nbt *region_read_chunk(const char *region_dir, int cx, int cz) {
     return t;
 }
 
+/* AnvilChunkLoader.saveChunk -> addChunkToPending: serialise now, compress and write on the writer thread. A newer
+ * save of a chunk that is still waiting replaces the waiting copy. */
 int region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk) {
+    locks_init();
+    size_t rawlen;
+    uint8_t *raw = nbt_serialize(chunk, &rawlen);
+    if (!raw) return 0;
+    mutex_lock(&queue_lock);
+    for (PendingSave *e = queue_head; e; e = e->next)
+        if (!e->in_flight && !e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir)) {
+            free(e->raw);
+            e->raw = raw;
+            e->len = rawlen;
+            mutex_unlock(&queue_lock);
+            return 1;
+        }
+    PendingSave *e = xcalloc(1, sizeof *e);
+    snprintf(e->dir, sizeof e->dir, "%s", region_dir);
+    e->cx = cx;
+    e->cz = cz;
+    e->raw = raw;
+    e->len = rawlen;
+    if (queue_tail) queue_tail->next = e; else queue_head = e;
+    queue_tail = e;
+    writer_start();
+    cond_broadcast(&queue_cond);
+    mutex_unlock(&queue_lock);
+    return 1;
+}
+
+/* RegionFile.write: called with files_lock held (writer thread) */
+static int region_write_compressed(const char *region_dir, int cx, int cz, const uint8_t *z, size_t zlen) {
     RegionFile *r = region_get(region_dir, region_dir_coord(cx), region_dir_coord(cz), 1);
     if (!r) return 0;
-    size_t rawlen, zlen;
-    uint8_t *raw = nbt_serialize(chunk, &rawlen);
-    uint8_t *z = zlib_compress(raw, rawlen, &zlen);
-    free(raw);
     int needed = (int)((zlen + 5) / SECTOR + 1);
-    if (needed >= 256) { free(z); log_warn("chunk %d,%d too large to save", cx, cz); return 0; }
+    if (needed >= 256) { log_warn("chunk %d,%d too large to save", cx, cz); return 0; }
     int idx = (cx & 31) + (cz & 31) * 32;
     int32_t o = r->offsets[idx];
     int start = (int)((uint32_t)o >> 8), count = o & 0xFF;
@@ -167,7 +389,6 @@ int region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk)
     put_be32(sec, (int32_t)zlen + 1);
     sec[4] = 2;
     memcpy(sec + 5, z, zlen);
-    free(z);
     int ok = 1;
     fseek(r->f, 0, SEEK_END);
     long flen = ftell(r->f);
@@ -219,6 +440,7 @@ Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
     }
     Chunk *c = xcalloc(1, sizeof *c);
     c->cx = cx; c->cz = cz;
+    c->queued_light_checks = 4096;      /* Chunk.queuedLightChecks: a loaded chunk has nothing queued */
     Nbt *hm = nbt_get(lvl, "HeightMap");
     if (hm && hm->type == TAG_INT_ARRAY && hm->count == 256) memcpy(c->height_map, hm->ints, sizeof c->height_map);
     c->terrain_populated = nbt_int(lvl, "TerrainPopulated", 0) != 0;
@@ -267,7 +489,7 @@ Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
             if (iv && iv->type == TAG_STRING) b = block_by_name(iv->str);
             else if (iv) b = block_by_id((int)iv->v.i);
             if (!b) continue;
-            world_schedule_update(w, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0), b,
+            world_schedule_block_update(w, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0), b,
                                   (int)nbt_int(t, "t", 0), (int)nbt_int(t, "p", 0));
         }
     }
@@ -281,6 +503,10 @@ static Nbt *byte_array(const char *name, const uint8_t *d, int n) {
     t->count = n;
     return t;
 }
+
+/* [blocks] tileentity.c tile_prepare_save (TileEntity.writeToNBT differences: beacon name, skull Owner), installed by
+ * item_init; NULL in programs without the tile entity code */
+void (*g_tile_prepare_save_hook)(Nbt *list);
 
 static Nbt *clone_nbt(const Nbt *src, const char *name) {
     size_t n;
@@ -335,7 +561,10 @@ Nbt *chunk_to_nbt(World *w, const Chunk *c) {
     nbt_add(lvl, byte_array("Biomes", c->biomes, 256));
     if (c->entities_nbt) nbt_add(lvl, clone_nbt(c->entities_nbt, "Entities"));
     else { Nbt *l = nbt_new(TAG_LIST, "Entities"); l->list_type = TAG_COMPOUND; nbt_add(lvl, l); }
-    if (c->tile_entities_nbt) nbt_add(lvl, clone_nbt(c->tile_entities_nbt, "TileEntities"));
+    if (c->tile_entities_nbt) {
+        Nbt *tes = nbt_add(lvl, clone_nbt(c->tile_entities_nbt, "TileEntities"));
+        if (g_tile_prepare_save_hook) g_tile_prepare_save_hook(tes);   /* [blocks] */
+    }
     else { Nbt *l = nbt_new(TAG_LIST, "TileEntities"); l->list_type = TAG_COMPOUND; nbt_add(lvl, l); }
     Nbt *ticks = nbt_new(TAG_LIST, "TileTicks");
     ticks->list_type = TAG_COMPOUND;

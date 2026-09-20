@@ -15,6 +15,9 @@ void sound_update(struct Entity *listener, float partial);
  * (SoundManager.updateAllSounds: playTime, delayed sounds) */
 void sound_tick(struct Entity *listener);
 void sound_stop_all(void);
+void sound_reload(void);   /* resource packs changed: stop everything, re-read sounds.json, drop decoded sounds */
+/* SoundEvent.REGISTRY keys ("minecraft:block.stone.break", sounds.json order) for command tab completion */
+int  sound_event_names(const char *const **out);
 /* ISoundEventListener (SoundManager.addListener / removeListener): called on the game thread for every played sound
  * event that exists in sounds.json, with its "subtitle" translation key (NULL when it has none), position (0,0,0 for
  * non-positional sounds, like vanilla's ISound for UI / music), volume and whether it is positional (attenuated).

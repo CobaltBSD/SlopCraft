@@ -20,7 +20,7 @@ void entity_generic_tick(Entity *e) { entity_base_update(e); }
 
 int entity_generic_attack_from(Entity *e, const DamageSource *s, float amount) {
     (void)amount;
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     return 0;
 }
 
@@ -125,7 +125,7 @@ static void reg(const EntityType *t) {
 
 static const EntityType CORE_TYPES[] = {
     {1, "minecraft:item", "Item", 0.25f, 0.25f, 0, 0, CAT_MISC, ENT_ITEM, &ITEM_VT, 0, NULL, 0},
-    {20, "minecraft:tnt", "PrimedTnt", 0.98f, 0.98f, 0, 0, CAT_MISC, ENT_TNT, &TNT_VT, 0, NULL, ETF_IMMUNE_FIRE},   /* EntityTNTPrimed: isImmuneToFire */
+    {20, "minecraft:tnt", "PrimedTnt", 0.98f, 0.98f, 0, 0, CAT_MISC, ENT_TNT, &TNT_VT, sizeof(TntData), NULL, ETF_IMMUNE_FIRE},   /* EntityTNTPrimed: isImmuneToFire */
     {-1, "__unknown__", "Unknown", 0.0f, 0.0f, 0, 0, CAT_MISC, ENT_MISC, &UNKNOWN_VT, 0, NULL, ETF_UNKNOWN},
 };
 

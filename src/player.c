@@ -24,6 +24,9 @@ int player_xp_seed(Player *p);   /* gui_enchant.c */
 void horse_set_jump_power(Entity *e, int n);          /* mobs_passive2.c: IJumpingMount.setJumpPower */
 void gui_ender_items_load(const Nbt *player_tag);     /* gui_containers.c */
 void gui_ender_items_save(Nbt *player_tag);
+int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
+void tutorial_on_hit_block(World *w, int x, int y, int z, BState state, float progress);   /* tutorial.c */
+Nbt *tile_get(World *w, int x, int y, int z);                   /* tileentity.c */
 
 /* EntityPlayerSP.getHorseJumpPower, for the HUD jump bar */
 float player_horse_jump_power(const Player *p) { return p->horse_jump_power; }
@@ -60,6 +63,8 @@ void player_free(Player *p) {
     for (int i = 0; i < INV_ARMOR; i++) stack_free(&p->armor[i]);
     stack_free(&p->offhand);
     stack_free(&p->cursor);
+    stack_free(&p->dig_item);
+    nbt_free(p->e.raw_nbt);   /* Tags / CommandStats (commands agent) */
     free(p);
 }
 
@@ -105,9 +110,26 @@ void player_load(Player *p, const Nbt *t) {
     entity_player_read_shoulders(e, t);      /* ShoulderEntityLeft / ShoulderEntityRight */
     gui_ender_items_load(t);                 /* EnderItems (InventoryEnderChest) */
     p->seen_credits = nbt_int(t, "seenCredits", 0) != 0;
+    e->portal_cooldown = (int)nbt_int(t, "PortalCooldown", 0);   /* Entity.readFromNBT: timeUntilPortal */
+    const Nbt *np = nbt_get(t, "enteredNetherPosition");
+    if (np && np->type == TAG_COMPOUND)
+        adv_set_entered_nether(p, nbt_double(np, "x", 0.0), nbt_double(np, "y", 0.0), nbt_double(np, "z", 0.0));
     if (nbt_get(t, "UUIDMost") && nbt_get(t, "UUIDLeast")) {
         e->uuid_most = nbt_int(t, "UUIDMost", 0);
         e->uuid_least = nbt_int(t, "UUIDLeast", 0);
+    }
+    /* Entity.readFromNBT: the Tags set and the CommandStats (CommandResultStats) live in raw_nbt, where commands.c
+     * reads and writes them for every entity (commands agent) */
+    nbt_free(e->raw_nbt);
+    e->raw_nbt = NULL;
+    for (int k = 0; k < 2; k++) {
+        const Nbt *v = nbt_get(t, k ? "CommandStats" : "Tags");
+        if (!v || v->type != (k ? TAG_COMPOUND : TAG_LIST)) continue;
+        if (!e->raw_nbt) e->raw_nbt = nbt_new(TAG_COMPOUND, NULL);
+        Nbt *c = nbt_clone(v);
+        free(c->name);
+        c->name = xstrdup(k ? "CommandStats" : "Tags");
+        nbt_add(e->raw_nbt, c);
     }
     if (mot && mot->count == 3) {
         e->motionX = mot->children[0]->v.d; e->motionY = mot->children[1]->v.d; e->motionZ = mot->children[2]->v.d;
@@ -242,7 +264,16 @@ Nbt *player_save(const Player *p, const char *name) {
     nbt_set_int(t, TAG_LONG, "UUIDMost", e->uuid_most);
     nbt_set_int(t, TAG_LONG, "UUIDLeast", e->uuid_least);
     nbt_set_int(t, TAG_BYTE, "Invulnerable", e->invulnerable ? 1 : 0);
-    nbt_set_int(t, TAG_INT, "PortalCooldown", 0);
+    nbt_set_int(t, TAG_INT, "PortalCooldown", e->portal_cooldown);
+    /* Entity.writeToNBT: Tags when there are any, CommandStats when a stat is set (commands agent) */
+    for (int k = 0; e->raw_nbt && k < 2; k++) {
+        const Nbt *v = nbt_get(e->raw_nbt, k ? "CommandStats" : "Tags");
+        if (!v || v->count == 0) continue;
+        Nbt *c = nbt_clone(v);
+        free(c->name);
+        c->name = xstrdup(k ? "CommandStats" : "Tags");
+        nbt_add(t, c);
+    }
     /* EntityLivingBase.writeEntityToNBT: Health, HurtTime, HurtByTimestamp, DeathTime, AbsorptionAmount, Attributes
      * (equipment bonuses are not modifiers here, so nothing has to be taken off first), ActiveEffects, FallFlying */
     living_write_nbt((Entity *)e, t);
@@ -300,6 +331,14 @@ Nbt *player_save(const Player *p, const char *name) {
             nbt_add(t, rv);
         }
     }
+    double nether[3];
+    if (adv_entered_nether((Player *)p, nether)) {                /* EntityPlayerMP.enteredNetherPosition */
+        Nbt *np = nbt_new(TAG_COMPOUND, "enteredNetherPosition");
+        nbt_set_double(np, TAG_DOUBLE, "x", nether[0]);
+        nbt_set_double(np, TAG_DOUBLE, "y", nether[1]);
+        nbt_set_double(np, TAG_DOUBLE, "z", nether[2]);
+        nbt_add(t, np);
+    }
     nbt_add(t, adv_recipe_book_write("recipeBook"));
     return t;
 }
@@ -333,7 +372,12 @@ void player_spawn_at_world_spawn(Player *p) {
 }
 
 /* ------------------------------------------------------------------ food */
-static void add_exhaustion(Player *p, float f) { p->food.exhaustion = f + p->food.exhaustion < 40.0f ? p->food.exhaustion + f : 40.0f; }
+/* [entities] EntityPlayer.addExhaustion: nothing while capabilities.disableDamage (creative / spectator), then
+ * FoodStats.addExhaustion (capped at 40) */
+static void add_exhaustion(Player *p, float f) {
+    if (p->disable_damage || p->e.world->is_remote) return;
+    p->food.exhaustion = f + p->food.exhaustion < 40.0f ? p->food.exhaustion + f : 40.0f;
+}
 
 static void food_tick(Player *p) {
     FoodStats *fs = &p->food;
@@ -348,7 +392,8 @@ static void food_tick(Player *p) {
     int regen = 1;
     const char *rule = nbt_string(w->info.game_rules, "naturalRegeneration", "true");
     if (!strcmp(rule, "false")) regen = 0;
-    int should_heal = p->e.health > 0.0f && p->e.health < 20.0f;
+    /* [entities] EntityPlayer.shouldHeal: below the maximum health (Health Boost hearts refill too) */
+    int should_heal = p->e.health > 0.0f && p->e.health < entity_max_health(&p->e);
     if (regen && fs->saturation > 0.0f && should_heal && fs->food_level >= 20) {
         if (++fs->food_timer >= 10) {
             float f = fs->saturation < 6.0f ? fs->saturation : 6.0f;
@@ -554,21 +599,84 @@ static void living_update(Player *p) {
     (void)w;
 }
 
+/* [entities] InventoryPlayer.storeItemStack: the selected slot, the off hand (40), then the main inventory, for a
+ * slot that canMergeStacks (same item, damage, tags, stackable, below both limits); -1 none */
+static int inv_store_slot(Player *p, const ItemStack *st) {
+    ItemStack *cur = &p->main[p->current_item];
+    #define CAN_MERGE(s) (!stack_empty(s) && stack_can_merge((s), st) && (s)->count < stack_max_size(s) && (s)->count < 64)
+    if (CAN_MERGE(cur)) return p->current_item;
+    if (CAN_MERGE(&p->offhand)) return 40;
+    for (int i = 0; i < INV_MAIN; i++) if (CAN_MERGE(&p->main[i])) return i;
+    #undef CAN_MERGE
+    return -1;
+}
+
+static int inv_first_empty(Player *p) {
+    for (int i = 0; i < INV_MAIN; i++) if (stack_empty(&p->main[i])) return i;
+    return -1;
+}
+
+/* [entities] InventoryPlayer.addResource(slot, stack) / storePartialItemStack: returns what is left */
+static int inv_store_partial(Player *p, ItemStack *st) {
+    int slot = inv_store_slot(p, st);
+    if (slot < 0) slot = inv_first_empty(p);
+    if (slot < 0) return st->count;
+    ItemStack *dst = slot == 40 ? &p->offhand : &p->main[slot];
+    int i = st->count;
+    if (stack_empty(dst)) {
+        *dst = stack_copy(st);
+        dst->count = 0;
+    }
+    int j = i;
+    if (i > stack_max_size(dst) - dst->count) j = stack_max_size(dst) - dst->count;
+    if (j > 64 - dst->count) j = 64 - dst->count;
+    if (j == 0) return i;
+    dst->count += j;
+    dst->animations_to_go = 5;
+    return i - j;
+}
+
+/* [entities] InventoryPlayer.addItemStackToInventory = add(-1, stack): a damaged item takes the first empty slot, any
+ * other fills slot by slot while that makes progress. True when the last pass stored something (so a stack that
+ * only partly fits reports false), and in creative mode a stack that did not fit at all vanishes (true). */
+int player_inv_add_stack(Player *p, ItemStack *st) {
+    if (stack_empty(st)) return 0;
+    const Item *it = item_by_id(st->id);
+    if (it && it->max_damage > 0 && !(st->tag && nbt_int(st->tag, "Unbreakable", 0)) && st->damage > 0) {   /* isItemDamaged */
+        int j = inv_first_empty(p);
+        if (j >= 0) {
+            p->main[j] = stack_copy(st);
+            p->main[j].animations_to_go = 5;
+            st->count = 0;
+            return 1;
+        }
+        if (p->is_creative) { st->count = 0; return 1; }
+        return 0;
+    }
+    int i;
+    do {
+        i = st->count;
+        st->count = inv_store_partial(p, st);
+    } while (st->count > 0 && st->count < i);
+    if (st->count == i && p->is_creative) { st->count = 0; return 1; }
+    return st->count < i;
+}
+
+/* [entities] EntityItem.onCollideWithPlayer: no pickup delay, the Owner rule (nobody else until 200 ticks before it
+ * despawns), the inventory takes it; then onItemPickup (the client's sound and particle), the stat counts the whole
+ * stack. audit: a partly fitting stack counted as picked up, the Owner was ignored and the sound played at the player
+ * from World.rand */
 void player_try_pickup(Player *p, Entity *it) {
-    if (p->e.health <= 0.0f || it->pickupDelay > 0 || it->isDead) return;
+    if (p->e.health <= 0.0f || it->isDead || stack_empty(&it->item)) return;
     AABB area = aabb_grow(p->e.bb, 1.0, 0.5, 1.0);
     if (!aabb_intersects(area, it->bb)) return;
-    int before = it->item.count;
-    int id = it->item.id;
-    player_add_item(p, &it->item);
-    if (it->item.count < before) {
-        stat_add_item(p, "stat.pickup.", id, before - it->item.count);   /* stats */
-        World *w = p->e.world;
-        world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
-                         ((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.7f + 1.0f) * 2.0f);
-        world_spawn_particle(w, PT_ITEM_TAKE, it->posX, it->posY, it->posZ, (double)p->e.id, 0, 0, id);
-    }
-    if (it->item.count <= 0) it->isDead = 1;
+    if (it->pickupDelay != 0) return;
+    if (it->item_owner && 6000 - it->age > 200 && strcmp(it->item_owner, entity_player_name(&p->e))) return;
+    int n = it->item.count, id = it->item.id;
+    if (!player_inv_add_stack(p, &it->item)) return;
+    entity_on_item_pickup(&p->e, it, n);
+    if (it->item.count <= 0) { entity_set_dead(it); it->item.count = n; }
+    stat_add_item(p, "stat.pickup.", id, n);   /* stats */
 }
 
 void player_tick(Player *p) {
@@ -663,8 +771,9 @@ void player_tick(Player *p) {
     }
     /* EntityPlayer.onLivingUpdate */
     if (p->fly_toggle_timer > 0) p->fly_toggle_timer--;
-    if (w->info.difficulty == 0) {
-        if (e->health < 20.0f && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
+    /* [entities] peaceful regeneration needs naturalRegeneration and heals up to the maximum health */
+    if (w->info.difficulty == 0 && strcmp(nbt_string(w->info.game_rules, "naturalRegeneration", "true"), "false")) {
+        if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
     p->prev_camera_yaw = p->camera_yaw;
@@ -692,7 +801,7 @@ void player_tick(Player *p) {
     p->camera_yaw += (horiz - p->camera_yaw) * 0.4f;
     e->cameraPitch += (tilt - e->cameraPitch) * 0.8f;
     if (e->onGround && p->is_flying && p->game_type != 3) p->is_flying = 0;
-    if (!p->is_creative) food_tick(p);
+    if (!w->is_remote) food_tick(p);   /* [entities] FoodStats.onUpdate in every game mode (exhaustion gated above) */
     e->eyeHeight = player_get_eye_height(p);
     /* swing progress (EntityLivingBase.updateArmSwingProgress, 6 tick swing) */
     if (e->isSwingInProgress) {
@@ -712,16 +821,16 @@ void player_tick(Player *p) {
 /* ------------------------------------------------------------------ inventory */
 int player_add_item(Player *p, ItemStack *st) {
     if (stack_empty(st)) return 0;
-    if (p->is_creative && st->damage >= 0 && 0) { st->count = 0; return 1; }
     int max = stack_max_size(st);
-    /* storeItemStack: selected slot, offhand, then first matching slot */
+    /* storeItemStack: selected slot, off hand (slot 40), then the first matching slot */
     if (max > 1) {
-        int order[INV_MAIN + 1];
+        ItemStack *order[INV_MAIN + 1];
         int n = 0;
-        order[n++] = p->current_item;
-        for (int i = 0; i < INV_MAIN; i++) if (i != p->current_item) order[n++] = i;
+        order[n++] = &p->main[p->current_item];
+        order[n++] = &p->offhand;
+        for (int i = 0; i < INV_MAIN; i++) if (i != p->current_item) order[n++] = &p->main[i];
         for (int k = 0; k < n && st->count > 0; k++) {
-            ItemStack *s = &p->main[order[k]];
+            ItemStack *s = order[k];
             if (stack_empty(s) || !stack_can_merge(s, st)) continue;
             int space = max - s->count;
             if (space <= 0) continue;
@@ -738,6 +847,10 @@ int player_add_item(Player *p, ItemStack *st) {
         st->count -= p->main[i].count;
         p->main[i].animations_to_go = 5;
     }
+    /* InventoryPlayer.add: a creative player absorbs whatever would not fit. Vanilla has this twice - the
+     * undamaged path when a round stored nothing (`count == n2 && isCreativeMode`) and the damaged path when
+     * there was no empty slot (`n < 0 && isCreativeMode`) - and both set the count to 0 and return true. */
+    if (st->count > 0 && p->is_creative) { st->count = 0; return 1; }
     return st->count <= 0;
 }
 
@@ -753,24 +866,30 @@ void player_drop_item(Player *p, int full_stack) {
     World *w = e->world;
     Entity *it = entity_spawn_item(w, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, drop);
     it->pickupDelay = 40;
+    entity_item_set_thrower(it, entity_player_name(e));   /* [entities] dropItem(..., traceItem = true) */
     float f = 0.3f;
     it->motionX = (double)(-mh_sin(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
     it->motionZ = (double)(mh_cos(e->rotationYaw * 0.017453292f) * mh_cos(e->rotationPitch * 0.017453292f) * f);
     it->motionY = (double)(-mh_sin(e->rotationPitch * 0.017453292f) * f + 0.1f);
-    float a = jr_next_float(&w->rand) * 6.2831855f;
-    f = 0.02f * jr_next_float(&w->rand);
+    /* [entities] the player's own Random (audit: World.rand) */
+    float a = jr_next_float(&e->rand) * 6.2831855f;
+    f = 0.02f * jr_next_float(&e->rand);
     it->motionX += cos((double)a) * (double)f;
-    it->motionY += (double)((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.1f);
+    it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
 }
 
-void player_swing_arm(Player *p) {
+void player_swing_arm(Player *p) { player_swing_hand(p, 0); }
+
+/* EntityPlayerSP.swingArm(hand): EntityLivingBase.swingArm, then CPacketAnimation with that hand */
+void player_swing_hand(Player *p, int hand) {
     Entity *e = &p->e;
-    if (net_active()) net_send_swing(0);
     if (!e->isSwingInProgress || e->swingProgressInt >= 3 || e->swingProgressInt < 0) {
         e->swingProgressInt = -1;
         e->isSwingInProgress = 1;
+        e->swinging_hand = hand;
     }
+    if (net_active()) net_send_swing(hand);
 }
 
 /* ------------------------------------------------------------------ digging (PlayerControllerMP) */
@@ -845,14 +964,27 @@ static ItemStack silk_touch_drop(const Block *b, BState s) {
 ItemStack tile_banner_item(World *w, int x, int y, int z);   /* blocks_containers.c: TileEntityBanner.getItem */
 /* te_item: the tile entity's item captured before the block was removed (BlockBanner.harvestBlock drops
  * TileEntityBanner.getItem, patterns included); consumed here */
-static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int z, BState s, const ItemStack *tool, ItemStack *te_item) {
-    add_exhaustion(p, 0.005f);
-    stat_add_mined(p, s);   /* stats: Block.harvestBlock */
+static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int z, BState s, const ItemStack *tool, ItemStack *te_item,
+                          int te_named) {
+    if (te_named) {
+        /* [blocks] BlockContainer.harvestBlock with a custom-named tile entity (IWorldNameable.hasCustomName): the
+         * statistic and exhaustion, then new ItemStack(getItemDropped, quantityDropped) renamed, instead of the
+         * normal drops */
+        add_exhaustion(p, 0.005f);
+        stat_add_mined(p, s);
+        if (!stack_empty(te_item)) block_spawn_as_entity(w, x, y, z, *te_item);
+        memset(te_item, 0, sizeof *te_item);
+        return;
+    }
     if (!stack_empty(te_item)) {
+        /* [blocks] BlockBanner.harvestBlock with its tile entity only spawns TileEntityBanner.getItem: it does not
+         * call Block.harvestBlock, so there is no mined statistic and no exhaustion */
         block_spawn_as_entity(w, x, y, z, *te_item);
         memset(te_item, 0, sizeof *te_item);
         return;
     }
+    add_exhaustion(p, 0.005f);
+    stat_add_mined(p, s);   /* stats: Block.harvestBlock */
     if (block_plants_harvest(b, w, &p->e, x, y, z, s, tool)) return;
     if (can_silk_harvest(b) && ench_level(tool, ENCH_SILK_TOUCH) > 0) {
         block_spawn_as_entity(w, x, y, z, silk_touch_drop(b, s));
@@ -883,6 +1015,30 @@ int player_destroy_block(Player *p, int x, int y, int z) {
     b->cls->on_harvested(b, w, x, y, z, s, &p->e);
     /* PlayerInteractionManager.tryHarvestBlock: the tile entity is fetched before removeBlock */
     ItemStack te_item = b->id == 176 || b->id == 177 ? tile_banner_item(w, x, y, z) : stack_make(0, 0, 0);
+    if (b->id == 26 && bs_get(s, &PROP_BED_PART) == 0) {
+        /* [blocks] BlockBed.harvestBlock: the head with its TileEntityBed only spawns a bed of the tile colour (no
+         * statistic, no exhaustion); the foot goes through Block.harvestBlock and drops nothing */
+        int tile_bed_color(World *w, int x, int y, int z);   /* tileentity.c: -1 without a tile */
+        int color = tile_bed_color(w, x, y, z);
+        if (color >= 0) te_item = stack_make(355, 1, color < 16 ? color : 0);   /* EnumDyeColor.byMetadata */
+    }
+    /* [blocks] BlockContainer.harvestBlock: chests, furnaces, dispensers, droppers, hoppers, brewing stands, beacons and
+     * enchanting tables whose tile entity has a custom name (shulker boxes clear theirs in breakBlock) */
+    static const int NAMEABLE[] = {54, 146, 61, 62, 23, 158, 154, 117, 138, 116};
+    int te_named = 0;
+    for (size_t i = 0; i < sizeof NAMEABLE / sizeof NAMEABLE[0] && !te_named; i++) {
+        if (b->id != NAMEABLE[i]) continue;
+        const Nbt *t = tile_get(w, x, y, z);
+        const char *name = t ? nbt_string(t, "CustomName", NULL) : NULL;
+        if (!name || !name[0]) break;
+        int fortune = ench_level(held, ENCH_FORTUNE);
+        int item = b->cls->item_dropped(b, s, &w->rand, fortune);
+        te_named = 1;
+        if (item <= 0) break;                                          /* Items.AIR: nothing */
+        te_item = stack_make(item, b->cls->quantity_dropped(b, s, 0, &w->rand), 0);
+        te_item.tag = nbt_new(TAG_COMPOUND, "tag");
+        nbt_set_string(nbt_add(te_item.tag, nbt_new(TAG_COMPOUND, "display")), "Name", name);
+    }
     int ok = world_set_state(w, x, y, z, BS_AIR, 11);
     if (ok) b->cls->on_player_destroy(b, w, x, y, z, s);
     p->dig_y = -1;
@@ -890,7 +1046,7 @@ int player_destroy_block(Player *p, int x, int y, int z) {
     if (!p->is_creative) {
         /* Block.harvestBlock (the integrated server side): exhaustion + drops if harvestable */
         if (ok) {
-            if (player_can_harvest(p, s)) harvest_block(p, b, w, x, y, z, s, held, &te_item);
+            if (player_can_harvest(p, s)) harvest_block(p, b, w, x, y, z, s, held, &te_item, te_named);
         }
         stack_free(&te_item);   /* not harvested: the captured tile item is discarded */
         if (!stack_empty(held) && it && it->max_damage > 0) {
@@ -924,22 +1080,36 @@ static void click_block_creative(Player *p, int x, int y, int z, Facing face) {
     player_destroy_block(p, x, y, z);
 }
 
+/* PlayerControllerMP.isHittingPosition: the same block, and the held item still the one the digging started with
+ * (same item and tags, and the same metadata unless it is damageable) */
+static int is_hitting_position(Player *p, int x, int y, int z) {
+    const ItemStack *held = player_held(p), *was = &p->dig_item;
+    int same = stack_empty(was) && stack_empty(held);
+    if (!stack_empty(was) && !stack_empty(held)) {
+        const Item *it = item_by_id(held->id);
+        same = held->id == was->id && stack_tags_equal(held, was) && ((it && it->max_damage > 0) || held->damage == was->damage);
+    }
+    return p->dig_x == x && p->dig_y == y && p->dig_z == z && same;
+}
+
 void player_click_block(Player *p, int x, int y, int z, Facing face) {
     World *w = p->e.world;
     if (p->game_type == 3) return;
     if (!player_can_destroy_block(&p->e, x, y, z)) return;      /* adventure mode: CanDestroy */
     if (p->is_creative) {
+        tutorial_on_hit_block(w, x, y, z, world_get_state(w, x, y, z), 1.0f);   /* [gui] Tutorial.onHitBlock */
         if (net_active()) net_send_dig(DIG_START, x, y, z, face);
         click_block_creative(p, x, y, z, face);
         p->block_hit_delay = 5;
         return;
     }
-    if (p->is_hitting && p->dig_x == x && p->dig_y == y && p->dig_z == z) return;
+    if (p->is_hitting && is_hitting_position(p, x, y, z)) return;
     if (net_active()) {
         if (p->is_hitting) net_send_dig(DIG_ABORT, p->dig_x, p->dig_y, p->dig_z, p->dig_face);
         net_send_dig(DIG_START, x, y, z, face);
     }
     BState s = world_get_state(w, x, y, z);
+    tutorial_on_hit_block(w, x, y, z, s, 0.0f);   /* [gui] Tutorial.onHitBlock */
     const Block *b = bs_block(s);
     int solid = b->material != &MAT_AIR;
     /* extinguish fire in front of the face (the integrated server does this on START_DESTROY_BLOCK) */
@@ -955,6 +1125,8 @@ void player_click_block(Player *p, int x, int y, int z, Facing face) {
         p->is_hitting = 1;
         p->dig_x = x; p->dig_y = y; p->dig_z = z;
         p->dig_face = face;
+        stack_free(&p->dig_item);
+        p->dig_item = stack_empty(player_held(p)) ? stack_make(0, 0, 0) : stack_copy(player_held(p));
         p->cur_block_damage = 0.0f;
         p->step_sound_counter = 0.0f;
     }
@@ -962,15 +1134,17 @@ void player_click_block(Player *p, int x, int y, int z, Facing face) {
 
 int player_damage_block(Player *p, int x, int y, int z, Facing face) {
     World *w = p->e.world;
+    if (net_active()) net_sync_held_item();                     /* onPlayerDamageBlock: syncCurrentPlayItem */
     if (!player_can_destroy_block(&p->e, x, y, z)) return 0;    /* adventure mode: CanDestroy */
     if (p->block_hit_delay > 0) { p->block_hit_delay--; return 1; }
     if (p->is_creative) {
         p->block_hit_delay = 5;
+        tutorial_on_hit_block(w, x, y, z, world_get_state(w, x, y, z), 1.0f);   /* [gui] Tutorial.onHitBlock */
         if (net_active()) net_send_dig(DIG_START, x, y, z, face);
         click_block_creative(p, x, y, z, face);
         return 1;
     }
-    if (p->is_hitting && p->dig_x == x && p->dig_y == y && p->dig_z == z) {
+    if (p->is_hitting && is_hitting_position(p, x, y, z)) {
         BState s = world_get_state(w, x, y, z);
         const Block *b = bs_block(s);
         if (b->material == &MAT_AIR) { p->is_hitting = 0; return 0; }
@@ -979,6 +1153,7 @@ int player_damage_block(Player *p, int x, int y, int z, Facing face) {
             world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, sound_type_hit(b->sound), SC_NEUTRAL,
                              (sound_type_volume(b->sound) + 1.0f) / 8.0f, sound_type_pitch(b->sound) * 0.5f);
         p->step_sound_counter += 1.0f;
+        tutorial_on_hit_block(w, x, y, z, s, clampf(p->cur_block_damage, 0.0f, 1.0f));   /* [gui] Tutorial.onHitBlock */
         if (p->cur_block_damage >= 1.0f) {
             p->is_hitting = 0;
             if (net_active()) net_send_dig(DIG_STOP, x, y, z, face);
@@ -995,6 +1170,8 @@ int player_damage_block(Player *p, int x, int y, int z, Facing face) {
 
 void player_reset_digging(Player *p) {
     if (p->is_hitting) {
+        /* [gui] Tutorial.onHitBlock(-1) */
+        tutorial_on_hit_block(p->e.world, p->dig_x, p->dig_y, p->dig_z, world_get_state(p->e.world, p->dig_x, p->dig_y, p->dig_z), -1.0f);
         if (net_active()) net_send_dig(DIG_ABORT, p->dig_x, p->dig_y, p->dig_z, 0);
         p->is_hitting = 0;
         p->cur_block_damage = 0.0f;
@@ -1016,12 +1193,16 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
     }
     if (done || p->game_type == 3) return 1;
     if (stack_empty(st)) return 0;
-    if (p->game_type == 2) {
-        /* EntityPlayer.canPlayerEdit: in adventure mode an item may only change the world next to a block its
-         * CanPlaceOn list names. The target is where a block item would go: the clicked block when replaceable. */
-        const Block *cb = bs_block(world_get_state(w, x, y, z));
+    if (st->id == 383 || st->id == 416 || st->id == 426) {
+        /* [blocks] EntityPlayer.canPlayerEdit (without allowEdit the stack's CanPlaceOn must name the block at
+         * pos.offset(facing.getOpposite())) for the entity items entity_item_use_on_block places, at the pos each
+         * passes: ItemMonsterPlacer pos.offset(facing), ItemArmorStand the clicked block when replaceable (else
+         * offset), ItemEndCrystal pos.up(). Block and tool items check in item.c, hanging entities in mobs_misc.c;
+         * leads, minecarts and fireworks do not check. */
         int px = x, py = y, pz = z;
-        if (!cb->cls->is_replaceable(cb, w, x, y, z)) { px += FACE_DX[face]; py += FACE_DY[face]; pz += FACE_DZ[face]; }
+        const Block *cb = bs_block(world_get_state(w, x, y, z));
+        if (st->id == 426) py++;
+        else if (st->id == 383 || !cb->cls->is_replaceable(cb, w, x, y, z)) { px += FACE_DX[face]; py += FACE_DY[face]; pz += FACE_DZ[face]; }
         if (!player_can_edit(&p->e, px, py, pz, face, st)) return 0;
     }
     AdvUseSnapshot adv_use; adv_use_begin(&adv_use, p, hand, x, y, z, face);   /* advancements: placed_block / useItem */
@@ -1084,6 +1265,91 @@ int player_use_item(Player *p, int hand) {
     return r > 0;
 }
 
+/* InventoryPlayer.stackEqualExact */
+static int inv_stack_equal_exact(const ItemStack *a, const ItemStack *b) {
+    const Item *it = item_by_id(a->id);
+    return a->id == b->id && (!(it && it->has_subtypes) || a->damage == b->damage) && stack_tags_equal(a, b);
+}
+
+/* InventoryPlayer.getSlotFor */
+static int inv_get_slot_for(const Player *p, const ItemStack *st) {
+    for (int i = 0; i < INV_MAIN; i++)
+        if (!stack_empty(&p->main[i]) && inv_stack_equal_exact(st, &p->main[i])) return i;
+    return -1;
+}
+
+/* ItemStack.isItemEnchanted: a non-empty "ench" list */
+static int stack_is_enchanted(const ItemStack *st) {
+    const Nbt *l = st->tag ? nbt_get(st->tag, "ench") : NULL;
+    return l && l->type == TAG_LIST && l->count > 0;
+}
+
+/* InventoryPlayer.getBestHotbarSlot */
+static int inv_best_hotbar_slot(const Player *p) {
+    for (int i = 0; i < 9; i++) {
+        int n = (p->current_item + i) % 9;
+        if (stack_empty(&p->main[n])) return n;
+    }
+    for (int i = 0; i < 9; i++) {
+        int n = (p->current_item + i) % 9;
+        if (!stack_is_enchanted(&p->main[n])) return n;
+    }
+    return p->current_item;
+}
+
+/* InventoryPlayer.pickItem (run by the server for MC|PickItem) */
+static void inv_pick_item(Player *p, int n) {
+    p->current_item = inv_best_hotbar_slot(p);
+    ItemStack tmp = p->main[p->current_item];
+    p->main[p->current_item] = p->main[n];
+    p->main[n] = tmp;
+}
+
+/* InventoryPlayer.setPickedItemStack; takes ownership of st */
+static void inv_set_picked_item_stack(Player *p, ItemStack st) {
+    int n = inv_get_slot_for(p, &st);
+    if (n >= 0 && n < 9) { p->current_item = n; stack_free(&st); return; }
+    if (n == -1) {
+        p->current_item = inv_best_hotbar_slot(p);
+        if (!stack_empty(&p->main[p->current_item])) {
+            int n2 = -1;
+            for (int i = 0; i < INV_MAIN; i++) if (stack_empty(&p->main[i])) { n2 = i; break; }   /* getFirstEmptyStack */
+            if (n2 != -1) {
+                stack_free(&p->main[n2]);
+                p->main[n2] = p->main[p->current_item];
+                memset(&p->main[p->current_item], 0, sizeof(ItemStack));
+            }
+        }
+        stack_free(&p->main[p->current_item]);
+        p->main[p->current_item] = st;
+    } else {
+        inv_pick_item(p, n);
+        stack_free(&st);
+    }
+}
+
+/* The inventory half of Minecraft.middleClickMouse, after the picked stack is known (takes ownership of st). In
+ * creative the stack is placed with setPickedItemStack and the held slot is sent as CPacketCreativeInventoryAction
+ * (PlayerControllerMP.sendSlotPacket); otherwise a stack already in the hotbar is selected and one further up is
+ * asked for with MC|PickItem (PlayerControllerMP.pickItem), which the integrated server answers with
+ * InventoryPlayer.pickItem. */
+static void pick_finish(Player *p, ItemStack st) {
+    if (stack_empty(&st)) { stack_free(&st); return; }
+    int n = inv_get_slot_for(p, &st);
+    if (p->is_creative) {
+        inv_set_picked_item_stack(p, st);
+        if (net_active() && p->game_type == 1) net_send_creative_slot(36 + p->current_item, &p->main[p->current_item]);
+        return;
+    }
+    stack_free(&st);
+    if (n == -1) return;
+    if (n < 9) p->current_item = n;
+    else if (net_active()) net_send_pick_item(n);
+    else inv_pick_item(p, n);
+}
+
+/* Minecraft.middleClickMouse on a block: Block.getItem, and with Ctrl held in creative the tile entity's NBT stored
+ * in the stack (storeTEInStack: SkullOwner for player heads, otherwise BlockEntityTag plus the "(+NBT)" lore). */
 void player_pick_block(Player *p, int x, int y, int z) {
     World *w = p->e.world;
     BState s = world_get_state(w, x, y, z);
@@ -1092,27 +1358,63 @@ void player_pick_block(Player *p, int x, int y, int z) {
     int dmg = 0;
     int id = b->cls->pick_item(b, w, x, y, z, s, &dmg);
     if (id <= 0) return;
-    /* InventoryPlayer.setPickedItemStack */
-    for (int i = 0; i < 9; i++) {
-        if (p->main[i].id == id && p->main[i].damage == dmg && p->main[i].count > 0) { p->current_item = i; return; }
-    }
-    if (!p->is_creative) {
-        for (int i = 9; i < INV_MAIN; i++) {
-            if (p->main[i].id == id && p->main[i].damage == dmg && p->main[i].count > 0) {
-                ItemStack tmp = p->main[p->current_item];
-                p->main[p->current_item] = p->main[i];
-                p->main[i] = tmp;
-                return;
-            }
+    ItemStack st = stack_make(id, 1, dmg);
+    st.tag = b->cls->pick_tag(b, w, x, y, z, s);        /* [blocks] Block.getItem's NBT (banner patterns and name) */
+    /* [blocks] the client world's tile entity as TileEntity.writeToNBT writes it (tileentity.c) */
+    Nbt *tile_client_nbt(World *w, int x, int y, int z);
+    Nbt *te = p->is_creative && (plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL)) ? tile_client_nbt(w, x, y, z) : NULL;
+    if (te) {
+        if (!st.tag) st.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *copy = nbt_clone(id == 397 && nbt_get(te, "Owner") ? nbt_get(te, "Owner") : te);
+        free(copy->name);
+        if (id == 397 && nbt_get(te, "Owner")) {
+            copy->name = xstrdup("SkullOwner");            /* a fresh tag holding only SkullOwner */
+            nbt_free(st.tag);
+            st.tag = nbt_new(TAG_COMPOUND, "tag");
+            nbt_add(st.tag, copy);
+        } else {
+            copy->name = xstrdup("BlockEntityTag");
+            nbt_add(st.tag, copy);
+            Nbt *disp = nbt_new(TAG_COMPOUND, "display"); /* setTagInfo("display", ...) replaces it */
+            Nbt *lore = nbt_add(disp, nbt_new(TAG_LIST, "Lore"));
+            nbt_set_string(lore, NULL, "(+NBT)");
+            nbt_add(st.tag, disp);
         }
-        return;
+        nbt_free(te);
     }
-    int slot = -1;
-    for (int i = 0; i < 9; i++) if (stack_empty(&p->main[i])) { slot = i; break; }
-    if (slot < 0) slot = p->current_item;
-    else p->current_item = slot;
-    stack_free(&p->main[slot]);
-    p->main[slot] = stack_make(id, 1, dmg);
+    pick_finish(p, st);
+}
+
+/* Minecraft.middleClickMouse on an entity (creative only): paintings, leash knots, item frames (their item, or the
+ * frame), minecarts by type, boats by wood, armour stands, end crystals, otherwise the spawn egg of any type that has
+ * one (ItemMonsterPlacer.applyEntityIdToItemStack). */
+void player_pick_entity(Player *p, Entity *e) {
+    if (!e || !p->is_creative) return;
+    ItemStack st = stack_make(0, 0, 0);
+    if (entity_is_type(e, "painting")) st = stack_make(321, 1, 0);
+    else if (entity_is_type(e, "leash_knot")) st = stack_make(420, 1, 0);
+    else if (entity_is_type(e, "item_frame")) {
+        const ItemStack *shown = entity_display_item(e);
+        st = stack_empty(shown) ? stack_make(389, 1, 0) : stack_copy(shown);
+    } else if (!strncmp(entity_type_name(e), "minecraft:", 10) && strstr(entity_type_name(e), "minecart")) {
+        static const int MINECART_ITEMS[7] = {328, 342, 343, 407, 328, 408, 422};   /* by EntityMinecart.Type */
+        int t = entity_get_int(e, "minecart.type", 0);
+        st = stack_make(MINECART_ITEMS[t >= 0 && t < 7 ? t : 0], 1, 0);
+    } else if (entity_is_type(e, "boat")) {
+        static const int BOAT_ITEMS[6] = {333, 444, 445, 446, 447, 448};           /* EntityBoat.getItemBoat */
+        int t = entity_get_int(e, "boat.type", 0);
+        st = stack_make(BOAT_ITEMS[t >= 0 && t < 6 ? t : 0], 1, 0);
+    } else if (entity_is_type(e, "armor_stand")) st = stack_make(416, 1, 0);
+    else if (entity_is_type(e, "ender_crystal")) st = stack_make(426, 1, 0);
+    else {
+        const EntityType *t = e->type;                                              /* EntityList.ENTITY_EGGS */
+        if (!t || !(t->egg_primary || t->egg_secondary)) return;
+        st = stack_make(383, 1, 0);
+        st.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *et = nbt_add(st.tag, nbt_new(TAG_COMPOUND, "EntityTag"));
+        nbt_set_string(et, "id", t->name);
+    }
+    pick_finish(p, st);
 }
 
 /* EntityPlayer.dropItem(stack, dropAround = true, traceItem = false): used when the inventory spills on death */
@@ -1161,7 +1463,8 @@ void player_on_death(Player *p) {
 /* EntityLivingBase.onDeathUpdate at deathTime 20 with EntityPlayer.getExperiencePoints */
 static void drop_death_xp(Player *p) {
     Entity *e = &p->e;
-    if (keep_inventory(e->world) || p->game_type == 3 || !gamerule_int(e->world, "doMobLoot", 1)) return;
+    /* [entities] onDeathUpdate's isPlayer() branch ignores doMobLoot; getExperiencePoints: keepInventory / spectator */
+    if (keep_inventory(e->world) || p->game_type == 3) return;
     int xp = p->xp_level * 7;
     if (xp > 100) xp = 100;
     while (xp > 0) {

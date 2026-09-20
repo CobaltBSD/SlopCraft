@@ -4,6 +4,8 @@
 #include "advancements.h"   /* advancements hooks */
 #include "village.h"
 #include "net.h"      /* CPacketEntityAction OPEN_INVENTORY */
+#include "maps.h"     /* explorer maps (EntityVillager.TreasureMapForEmeralds) */
+#include "gen.h"      /* World.findNearestStructure */
 #include <time.h>
 #define ID_HAY_BLOCK_ID 170
 
@@ -1013,6 +1015,7 @@ static int horse_set_int(Entity *e, const char *k, int v) {
     }
     return 0;
 }
+static int horse_replace_item(Entity *e, int slot, ItemStack *st);
 #define HORSE_BASE(ctor) \
     .construct = ctor, .set_scale_for_age = horse_scale, .free_data = horse_free, .can_be_pushed = horse_can_be_pushed, \
     .fall = horse_fall, .attack_from = horse_attack_from, .ambient_sound = horse_ambient, .hurt_sound = horse_hurt, \
@@ -1022,7 +1025,8 @@ static int horse_set_int(Entity *e, const char *k, int v) {
     .update_passenger = horse_update_passenger, .mounted_y_offset = horse_mounted, .eye_height = horse_eye, \
     .creature_attribute = horse_creature_attr, .is_breeding_item = horse_breeding, .controlling_passenger = first_passenger, \
     .can_mate_with = horse_can_mate, .create_child = horse_child, .on_initial_spawn = horse_initial, .loot_table = horse_loot, \
-    .read_nbt = horse_read, .write_nbt = horse_write, .get_int = horse_get_int, .get_float = horse_get_float, .set_int = horse_set_int, .can_be_leashed = horse_can_leash
+    .read_nbt = horse_read, .write_nbt = horse_write, .get_int = horse_get_int, .get_float = horse_get_float, .set_int = horse_set_int, .can_be_leashed = horse_can_leash, \
+    .replace_item = horse_replace_item
 
 const EntityVT HORSE_VT = {HORSE_BASE(horse_construct)};
 const EntityVT DONKEY_VT = {HORSE_BASE(donkey_construct)};
@@ -1349,7 +1353,7 @@ static int bat_attack_from(Entity *e, const DamageSource *s, float f) {
 }
 static int bat_can_spawn(Entity *e) {
     int x = floor_i(e->posX), y = floor_i(e->bb.minY), z = floor_i(e->posZ);
-    if (y >= 63) return 0;
+    if (y >= world_sea_level(e->world)) return 0;
     int n = world_get_light(e->world, x, y, z, 1);
     int n2 = 4;
     time_t now = time(NULL);
@@ -1408,6 +1412,7 @@ static const AITaskClass AI_SQUID_MOVE = {"SquidMoveRandom", 0, squid_move_exec,
 static void squid_construct(Entity *e) {
     SquidData *d = DATA(e, SquidData);
     entity_set_size(e, 0.8f, 0.8f);
+    jr_seed(R(e), (int64_t)(1 + e->id));   /* this.rand.setSeed(1 + this.getEntityId()) (id from entity_init) */
     d->rot_velocity = 1.0f / (jr_next_float(R(e)) + 1.0f) * 0.2f;
     living_set_base(e, ATTR_MAX_HEALTH, 10.0);
     e->health = 10.0f;
@@ -1454,7 +1459,7 @@ static void squid_living_update(Entity *e) {
 }
 
 static void squid_travel(Entity *e, float s, float v, float f) { (void)s; (void)v; (void)f; entity_move(e, 0, e->motionX, e->motionY, e->motionZ); }
-static int squid_can_spawn(Entity *e) { return e->posY > 45.0 && e->posY < 63.0; }
+static int squid_can_spawn(Entity *e) { return e->posY > 45.0 && e->posY < (double)world_sea_level(e->world); }
 static float squid_eye(const Entity *e) { return e->height * 0.5f; }
 static const char *squid_ambient(Entity *e) { (void)e; return "entity.squid.ambient"; }
 static const char *squid_hurt(Entity *e, const DamageSource *s) { (void)e; (void)s; return "entity.squid.hurt"; }
@@ -1494,7 +1499,7 @@ static void bear_warning(Entity *e) {
 }
 static void bear_attack_hook(Entity *e, AITask *t, Entity *tg, double d) {
     BearData *b = DATA(e, BearData);
-    double reach = 4.0 + tg->width;
+    double reach = (double)(4.0f + tg->width);   /* getAttackReachSqr: float sum (audit: was a double sum) */
     if (d <= reach && t->timer2 <= 0) {
         t->timer2 = 20;
         entity_vt(e)->attack_entity_as_mob(e, tg);
@@ -1711,6 +1716,19 @@ int  ench_max_level(int id);
 int  ench_is_treasure(int id);
 void ench_add_to_book(ItemStack *st, int id, int level);
 
+/* World.isChunkGeneratedAt (ChunkProviderServer: loaded, or saved in the region file) for findUnexplored */
+static int chunk_generated_at(World *w, int cx, int cz) {
+    if (world_get_chunk_if_loaded(w, cx, cz)) return 1;
+    if (!w->dir[0]) return 0;
+    char rd[1100];
+    if (w->dimension == 0) snprintf(rd, sizeof rd, "%s/region", w->dir);
+    else snprintf(rd, sizeof rd, "%s/DIM%d/region", w->dir, w->dimension);
+    Nbt *root = region_read_chunk(rd, cx, cz);
+    if (!root) return 0;
+    nbt_free(root);
+    return 1;
+}
+
 static void populate_buying_list(Entity *e) {
     VillagerData *d = VD(e);
     JRandom *r = R(e);
@@ -1773,13 +1791,29 @@ static void populate_buying_list(Entity *e) {
             add_recipe(d, stack_make(item_id("book"), 1, 0), stack_make(emerald, n, 0), book);
             break;
         }
-        case TR_TREASURE_MAP:
-            /* audit: EntityVillager.TreasureMapForEmeralds rolls the price first (kept so the villager RNG stays in
-             * step), then needs World.findNearestStructure(dest, pos, findUnexplored = true) + ItemMap.setupNewMap /
-             * renderBiomePreviewMap / MapData.addTargetDecoration, which the structure and map code do not offer
-             * yet: the offer is left out, as vanilla does when no structure is found. */
-            (void)price(r, t->p1, t->p2);
+        case TR_TREASURE_MAP: {
+            /* EntityVillager.TreasureMapForEmeralds: the price from the villager's Random, then
+             * World.findNearestStructure(destination, new BlockPos(villager), findUnexplored = true) (which reseeds
+             * World.rand), a scale 2 tracking map centred on it with the biome preview, the "+" target decoration,
+             * the LocName filled_map.<destination> and emeralds + a compass as the price; no offer when nothing is
+             * found. */
+            int n = price(r, t->p1, t->p2);
+            World *w = e->world;
+            int sx, sz;
+            if (!w || w->is_remote || !w->generator ||
+                !structs_find_nearest_ex(w->generator, w, t->item, floor_i(e->posX), floor_i(e->posZ), 1,
+                                         chunk_generated_at, &w->rand, &sx, &sz))
+                break;
+            int monument = !strcmp(t->item, "Monument");
+            ItemStack map = maps_setup_new_map(w, (double)sx, (double)sz, 2, 1, 1);
+            maps_render_biome_preview(w, &map);
+            maps_add_target_decoration(&map, sx, sz, "+", monument ? MAPDECO_MONUMENT : MAPDECO_MANSION);
+            Nbt *disp = nbt_get(map.tag, "display");
+            if (!disp) { disp = nbt_new(TAG_COMPOUND, "display"); nbt_add(map.tag, disp); }
+            nbt_set_string(disp, "LocName", monument ? "filled_map.monument" : "filled_map.mansion");
+            add_recipe(d, stack_make(emerald, n, 0), stack_make(item_id("compass"), 1, 0), map);
             break;
+        }
         }
     }
 }
@@ -2153,6 +2187,19 @@ static int villager_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "villager.profession")) { VD(e)->profession = v; return 1; }   /* no trade list rebuild (client) */
     return 0;
 }
+/* EntityVillager.replaceItemInInventory: the EntityLiving hand / armour slots first, then slots 300..307 of the
+ * villager inventory (InventoryBasic.setInventorySlotContents: counts above 64 are cut to 64) */
+static int villager_replace_item(Entity *e, int slot, ItemStack *st) {
+    if (living_replace_item_default(e, slot, st)) return 1;
+    int n = slot - 300;
+    if (n < 0 || n >= 8) return 0;
+    VillagerData *d = VD(e);
+    stack_free(&d->inventory[n]);
+    d->inventory[n] = *st;
+    if (!stack_empty(&d->inventory[n]) && d->inventory[n].count > 64) d->inventory[n].count = 64;
+    return 1;
+}
+
 const EntityVT VILLAGER_VT = {
     .construct = villager_construct, .free_data = villager_free, .on_growing_adult = villager_on_growing_adult,
     .update_ai_tasks = villager_update_ai, .process_interact = villager_interact, .set_revenge_target = villager_set_revenge,
@@ -2160,7 +2207,7 @@ const EntityVT VILLAGER_VT = {
     .on_struck_by_lightning = villager_lightning, .update_equipment_from_item = villager_pickup, .read_nbt = villager_read,
     .write_nbt = villager_write, .can_despawn = no_despawn, .ambient_sound = villager_ambient, .hurt_sound = villager_hurt,
     .death_sound = villager_death, .loot_table = villager_loot, .eye_height = villager_eye, .can_be_leashed = villager_can_leash,
-    .get_int = villager_get_int, .set_int = villager_set_int,
+    .get_int = villager_get_int, .set_int = villager_set_int, .replace_item = villager_replace_item,
 };
 
 /* ================================================================== iron golem */
@@ -2438,6 +2485,48 @@ void horse_inventory_changed(Entity *e, const ItemStack *old_armor_stack) {
         entity_play_sound(e, "entity.horse.armor", 0.5f, 1.0f);
     if (d->htype == HT_LLAMA && d->carpet_color >= 0 && d->carpet_color != old_carpet)
         entity_play_sound(e, "entity.llama.swag", 0.5f, 1.0f);
+}
+
+/* AbstractHorse.replaceItemInInventory (+ AbstractChestHorse's slot 499); no EntityLiving hand / armour slots.
+ *   400 saddle: only a saddle (any horse, a llama too); 401: horse armour on a horse, a carpet on a llama (wearsArmor
+ *   && isArmor), so neither slot can be emptied this way; 500 + i: chest slot 2 + i while it exists; 499 (donkey, mule,
+ *   llama): an empty stack removes the chest, a chest stack adds one, initHorseChest dropping the contents without
+ *   drops or sounds. A stored stack goes through ContainerHorseChest (counts above 64 cut, onInventoryChanged). */
+static int horse_replace_item(Entity *e, int slot, ItemStack *st) {
+    HorseData *d = HD(e);
+    int size, cols, flags;
+    if (!horse_inventory(e, &size, &cols, &flags)) return 0;
+    int chest_horse = d->htype == HT_DONKEY || d->htype == HT_MULE || d->htype == HT_LLAMA;
+    if (chest_horse && slot == 499) {
+        int add = !d->chested && !stack_empty(st) && st->id == ID_CHEST, remove = d->chested && stack_empty(st);
+        if (add || remove) {
+            d->chested = add;
+            for (int i = 2; i < 17; i++) { stack_free(&d->items[i]); memset(&d->items[i], 0, sizeof d->items[i]); }
+            horse_update_slots(e);
+            stack_free(st);
+            return 1;
+        }
+    }
+    int n = slot - 400;
+    if (n >= 0 && n < 2) {
+        if (n == 0 && (stack_empty(st) || st->id != 329)) return 0;
+        if (n == 1) {
+            int wears = d->htype == HT_HORSE || d->htype == HT_LLAMA;
+            int armor = d->htype == HT_HORSE ? horse_armor_type(st) != 0 : !stack_empty(st) && st->id == ID_CARPET;
+            if (!wears || !armor) return 0;
+        }
+    } else {
+        n = slot - 500 + 2;
+        if (n < 2 || n >= size) return 0;
+    }
+    ItemStack old = d->items[1];
+    old.tag = NULL;              /* only the id is looked at */
+    stack_free(&d->items[n]);
+    d->items[n] = *st;
+    if (!stack_empty(&d->items[n]) && d->items[n].count > 64) d->items[n].count = 64;
+    horse_inventory_changed(e, &old);   /* the container's markDirty -> onInventoryChanged */
+    horse_update_slots(e);
+    return 1;
 }
 
 /* EntityVillager.verifySellingItem (InventoryMerchant.resetRecipeAndSlots; gui_entity.c) */

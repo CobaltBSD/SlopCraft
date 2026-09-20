@@ -300,7 +300,10 @@ static void rb_init_page_buttons(RecipeBook *rb) {
         for (int k = 0; k < l->n; k++) {
             if (!(rl_flags(rb, l->recipes[k]) & want)) continue;
             recipe_registry_name(l->recipes[k], reg, sizeof reg);
+            /* EntityPlayerSP.removeRecipeHighlight: markSeen + CPacketRecipeInfo SHOWN, only for a new recipe */
+            if (!adv_recipe_is_new(reg)) continue;
             adv_recipe_mark_seen(reg);
+            if (net_active()) net_send_recipe_shown(11 + l->recipes[k]);   /* CraftingManager.REGISTRY id */
         }
         rb->anim[i] = 15.0f;
     }
@@ -362,8 +365,12 @@ static void rb_update(RecipeBook *rb, Game *g) {
 }
 
 /* ---------------------------------------------------------------- lifecycle */
+/* the book of the open crafting screen (at most one exists): SPacketPlaceGhostRecipe goes to it */
+static RecipeBook *g_live_book;
+
 RecipeBook *recipe_book_create(CraftState *craft) {
     RecipeBook *rb = xcalloc(1, sizeof *rb);
+    g_live_book = rb;
     rb->craft = craft;
     rb->ghost = -1;
     rb->hovered = -1;
@@ -376,6 +383,7 @@ RecipeBook *recipe_book_create(CraftState *craft) {
 
 void recipe_book_free(RecipeBook *rb) {
     if (!rb) return;
+    if (g_live_book == rb) g_live_book = NULL;
     free(rb->list);
     free(rb->flags);
     free(rb);
@@ -783,8 +791,16 @@ static void recipe_clicked(RecipeBook *rb, ContainerScreen *cs, Game *g, int rec
     int craftable = (rl_flags(rb, recipe) & RF_CRAFTABLE) != 0;
     if (!craftable && rb->ghost == recipe) return;   /* clicking the ghost recipe again does nothing */
     rb->ghost = -1;
-    if (craftable) place_recipe(rb, cs, g, recipe, plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT));
-    else rb->ghost = recipe;                          /* the server answers with SPacketPlaceGhostRecipe */
+    int shift = plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT);
+    if (net_active()) {
+        /* PlayerControllerMP.func_194338_a: CPacketPlaceRecipe for the open container; the server fills the grid or
+         * answers with SPacketPlaceGhostRecipe */
+        net_send_place_recipe(g_net.window_id, 11 + recipe, shift);
+    } else if (craftable) {
+        place_recipe(rb, cs, g, recipe, shift);
+    } else {
+        rb->ghost = recipe;                           /* the integrated server answers with SPacketPlaceGhostRecipe */
+    }
     if (rb->narrow && button == 0) recipe_book_toggle(rb, cs, g);   /* !isOffsetNextToMainGUI: the book closes */
 }
 
@@ -880,4 +896,10 @@ int recipe_book_overlay_open(RecipeBook *rb, int *x, int *y, int *n) {
     if (y) *y = rb->ov_y;
     if (n) *n = rb->ov_n;
     return rb->ov_visible;
+}
+
+/* NetHandlerPlayClient.handlePlaceGhostRecipe -> GuiRecipeBook.setupGhostRecipe (recipe = crafting recipe index) */
+void recipe_book_server_ghost(int recipe) {
+    if (!g_live_book || recipe < 0 || recipe >= crafting_recipe_count()) return;
+    g_live_book->ghost = recipe;
 }

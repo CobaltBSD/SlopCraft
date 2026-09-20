@@ -748,7 +748,7 @@ attribute modifiers) does not.
 \subsection{Recipe files}
 
 \texttt{crafting\_init} loads the recipes lazily on first use: every \texttt{.json} under
-\texttt{assets/\allowbreak minecraft/\allowbreak recipes/} in the client jar is parsed, in the order the jar lists them. The two recipe types of
+\texttt{assets/\allowbreak minecraft/\allowbreak recipes/} among the default resources is parsed, in the order the jar listed them (\texttt{resources/index.txt}). The two recipe types of
 1.12.2 are read:
 
 \begin{lstlisting}
@@ -910,7 +910,7 @@ directly, so no orbs appear and no orb pickup sound plays.
 \subsection{Format and evaluation}
 
 Loot tables are the JSON files of \java{LootTableManager}, read on demand from
-\texttt{assets/\allowbreak minecraft/\allowbreak loot\_tables/\allowbreak <path>.json} in the client jar and cached by name. A name may carry the
+\texttt{assets/\allowbreak minecraft/\allowbreak loot\_tables/\allowbreak <path>.json} among the default resources and cached by name. A name may carry the
 \texttt{minecraft:} prefix. \texttt{loot\_generate} is \java{LootTable.generateLootForPools}:
 
 \begin{lstlisting}
@@ -981,7 +981,7 @@ given seed produces the same items as vanilla; the fishing and igloo tables are 
   \texttt{limit} if non-zero; nothing without a living killer or with looting 0 \\
 \texttt{set\_nbt} & parses \texttt{tag} as SNBT and merges it into the stack tag, compounds recursively
   (\java{NBTTagCompound.merge}) \\
-\texttt{set\_attributes} & not implemented \\
+\texttt{set\_attributes} & per modifier: its UUID or a fresh one, \java{nextInt(slots.length)}, the amount; appended to \texttt{AttributeModifiers} \\
 \bottomrule
 \end{longtable}
 
@@ -990,10 +990,10 @@ Condition and function names are accepted with or without the \texttt{minecraft:
 advancement reward callers fill it (Chapter~\ref{ch:entities}). There is no world reference in it; only
 \texttt{entity\_scores} would need one.
 
-\begin{deviation}{loot table sources and missing pieces}
-Tables come from the client jar only; a world's own \texttt{data/loot\_tables} directory, which vanilla reads first, is
-ignored. The \texttt{entity\_scores} condition (there is no scoreboard) and the \texttt{set\_attributes} function are
-not implemented; neither is used by the vanilla tables. The SNBT parser for \texttt{set\_nbt} is minimal --- no typed
+\begin{deviation}{malformed loot tables}
+Tables are read from the world's own \texttt{data/loot\_tables/<namespace>/<path>.json} first and then from the
+default resources, one cache per save directory, as \java{LootTableManager} does; a name containing a period is the
+empty table. The SNBT parser for \texttt{set\_nbt} is minimal --- no typed
 arrays such as \texttt{[I;1,2]} --- which covers the two vanilla uses. A malformed table is tolerated rather than
 rejected: an unknown enchantment name is skipped and a pool without \texttt{rolls} rolls once, where vanilla would fail
 to load the table.

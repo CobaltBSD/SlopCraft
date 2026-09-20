@@ -149,6 +149,10 @@ typedef struct BlockClass {
     int       (*event_received)(const Block *b, BState s, World *w, int x, int y, int z, int id, int param);
     int       (*has_comparator_output)(const Block *b, BState s);
     int       (*comparator_output)(const Block *b, BState s, World *w, int x, int y, int z);
+    /* the tag of the pick-block stack when Block.getItem adds NBT (BlockBanner, BlockShulkerBox); NULL for none */
+    struct Nbt *(*pick_tag)(const Block *b, World *w, int x, int y, int z, BState s);
+    /* Block.getSelectedBoundingBox (the outline, block-relative; default: bounding_box; BlockCactus overrides) */
+    AABB      (*selected_box)(const Block *b, BState s, World *w, int x, int y, int z);
 } BlockClass;
 
 enum {

@@ -5,6 +5,9 @@
 
 #include "model_entity.h"
 
+/* set while ParticleMobAppearance draws its ghost elder guardian (spikes fully in, EntityElderGuardian.setGhost) */
+extern int g_model_guardian_ghost;
+
 typedef struct ModelCreeper { Model base; MPart *head, *creeper_armor, *body, *leg1, *leg2, *leg3, *leg4; } ModelCreeper;
 Model *mdl_creeper_new(float delta);                    /* ModelCreeper(f) */
 

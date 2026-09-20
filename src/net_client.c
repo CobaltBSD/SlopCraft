@@ -11,6 +11,8 @@
 #include "stats.h"          /* SPacketStatistics */
 #include "advancements.h"   /* SPacketAdvancementInfo */
 #include "maps.h"           /* SPacketMaps */
+#include "assets.h"         /* SPacketResourcePackSend: the server pack stacks over the selected ones */
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -21,6 +23,7 @@ NetHooks g_net_hooks;
 
 /* provided elsewhere in the game */
 void section_recalc_refs(ChunkSection *s);                 /* region.c */
+void tutorial_handle_set_slot(const ItemStack *st);         /* tutorial.c */
 Nbt *tile_get_or_create(World *w, int x, int y, int z);    /* tileentity.c */
 Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 
@@ -171,7 +174,6 @@ static const char *const SOUND_NAMES[] = {
 };
 static const int SOUND_EVENT_COUNT = (int)(sizeof SOUND_NAMES / sizeof SOUND_NAMES[0]);
 
-#define PACKET_TIME_BUDGET 0.040   /* seconds of packet handling per tick before deferring to the next one */
 #define READ_TIMEOUT 30.0          /* ReadTimeoutHandler(30) */
 
 /* ================================================================== helpers */
@@ -259,8 +261,10 @@ static void clear_window(void) {
     memset(g_net.window_props, 0, sizeof g_net.window_props);
 }
 
+static void profile_names_clear(void);
 static void reset_session_state(void) {
     clear_window();
+    profile_names_clear();
     scoreboard_clear();
     for (int i = 0; i < 5; i++) stack_free(&g_net.craft[i]);
     free(g_net.players);
@@ -388,6 +392,13 @@ static void handle_login(Game *g, int id, PRead *r) {
         pr_string(r, uuid, sizeof uuid, 36);
         pr_string(r, name, sizeof name, 16);
         log_info("net: logged in as %s (%s)", name, uuid);
+        /* NetHandlerLoginClient.handleLoginSuccess adopts the profile the server assigns. A server (or a proxy in
+         * front of one) may hand back a different spelling of the name than we sent; keeping our own would leave
+         * the client's idea of itself out of step with the server's for chat, teams and the scoreboard. */
+        if (name[0] && strcmp(name, g_net.username)) {
+            log_warn("net: server assigned the name %s (we sent %s); using the server's", name, g_net.username);
+            net_set_username(name);
+        }
         g_net.state = NET_PLAY;
         g_net.state_time = net_time();
         set_status(g, tr("connect.joining", "Joining world..."));
@@ -433,6 +444,52 @@ static void merge_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
         if (!c->name) continue;
         nbt_add(t, nbt_clone(c));
     }
+}
+
+/* NetHandlerPlayClient.handleUpdateTileEntity: world.getTileEntity(pos) (created for a tile entity block), and only
+ * when the action names that tile entity's class (1 spawner, 2 command block, 3 beacon, 4 skull, 5 flower pot,
+ * 6 banner, 7 structure block, 8 end gateway, 9 sign, 10 shulker box, 11 bed) its readFromNBT runs. Tile entities are
+ * kept as their NBT here, so readFromNBT is a replacement of the compound, except for the keys that class only reads
+ * when present (kept when the update lacks them). */
+static void update_tile_entity(World *w, int action, const Nbt *tag, int x, int y, int z) {
+    static const char *const IDS[12] = {NULL, "minecraft:mob_spawner", "minecraft:command_block", "minecraft:beacon",
+                                        "minecraft:skull", "minecraft:flower_pot", "minecraft:banner",
+                                        "minecraft:structure_block", "minecraft:end_gateway", "minecraft:sign",
+                                        "minecraft:shulker_box", "minecraft:bed"};
+    if (!tag || tag->type != TAG_COMPOUND || action < 1 || action > 11) return;
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t || strcmp(nbt_string(t, "id", ""), IDS[action])) return;
+    Nbt *keep = nbt_new(TAG_COMPOUND, NULL);
+    const char *optional[4] = {NULL, NULL, NULL, NULL};
+    switch (action) {
+    case 1:   /* MobSpawnerBaseLogic.readFromNBT: nextSpawnData only from SpawnData, or from SpawnPotentials */
+        if (!nbt_get(tag, "SpawnData") && !(nbt_get(tag, "SpawnPotentials") && nbt_get(tag, "SpawnPotentials")->count > 0))
+            optional[0] = "SpawnData";
+        break;
+    case 2: optional[0] = "CustomName"; optional[1] = "TrackOutput"; optional[2] = "CommandStats"; break;
+    case 4: if (!nbt_get(tag, "ExtraType")) optional[0] = "Owner"; break;   /* the profile stays without Owner / ExtraType */
+    case 8: optional[0] = "ExitPortal"; break;
+    case 9: optional[0] = "CommandStats"; break;
+    case 10: optional[0] = "CustomName"; break;
+    default: break;
+    }
+    for (int k = 0; k < 4 && optional[k]; k++) {
+        const Nbt *old = nbt_get(t, optional[k]);
+        if (old && !nbt_get(tag, optional[k])) nbt_add(keep, nbt_clone(old));
+    }
+    /* TileEntity.readFromNBT takes x / y / z from the tag; id comes with it too (writeToNBT) */
+    for (int i = t->count - 1; i >= 0; i--) {
+        const char *n = t->children[i]->name;
+        if (n && (!strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z"))) continue;
+        nbt_free(t->children[i]);
+        memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1));
+        t->count--;
+    }
+    for (int i = 0; i < tag->count; i++) if (tag->children[i]->name) nbt_add(t, nbt_clone(tag->children[i]));
+    for (int i = 0; i < keep->count; i++) nbt_add(t, nbt_clone(keep->children[i]));
+    nbt_free(keep);
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (c) c->is_modified = 1;
 }
 
 static void handle_chunk_data(Game *g, PRead *r) {
@@ -564,10 +621,20 @@ static int particle_arg_count(int type) {
     return 0;
 }
 
+/* NetHandlerPlayClient.avRandomizer: one Random of its own, shared by handleParticles and handleCollectItem.
+ * It must not be world.rand - drawing from that would shift the world's stream and desynchronise everything
+ * else that reads it (explosion sound pitch, block animate ticks, weather). */
+static JRandom g_av_randomizer;
+static int g_av_seeded;
+static JRandom *av_rand(void) {
+    if (!g_av_seeded) { jr_seed(&g_av_randomizer, (int64_t)(net_time() * 1e9)); g_av_seeded = 1; }
+    return &g_av_randomizer;
+}
+
 static void handle_particles(Game *g, PRead *r) {
     World *w = g->world;
     int type = pr_i32(r);
-    pr_bool(r);   /* long distance */
+    int long_distance = pr_bool(r);   /* world.spawnParticle(type, ignoreRange, ...) */
     float x = pr_f32(r), y = pr_f32(r), z = pr_f32(r);
     float ox = pr_f32(r), oy = pr_f32(r), oz = pr_f32(r);
     float speed = pr_f32(r);
@@ -578,15 +645,16 @@ static void handle_particles(Game *g, PRead *r) {
     if (r->err) return;
     /* ITEM_CRACK carries (item id, metadata); the particle system packs them as id | damage << 16 */
     int param = type == PT_ITEM_CRACK ? (args[0] & 0xFFFF) | (args[1] << 16) : args[0];
+    int ptype = type | (long_distance ? PT_FLAG_LONG_DISTANCE : 0);
     if (count == 0) {
-        world_spawn_particle(w, type, x, y, z, (double)(speed * ox), (double)(speed * oy), (double)(speed * oz), param);
+        world_spawn_particle(w, ptype, x, y, z, (double)(speed * ox), (double)(speed * oy), (double)(speed * oz), param);
         return;
     }
-    if (count > 2000) count = 2000;
-    for (int i = 0; i < count; i++) {
-        double dx = jr_next_gaussian(&w->rand) * ox, dy = jr_next_gaussian(&w->rand) * oy, dz = jr_next_gaussian(&w->rand) * oz;
-        double vx = jr_next_gaussian(&w->rand) * speed, vy = jr_next_gaussian(&w->rand) * speed, vz = jr_next_gaussian(&w->rand) * speed;
-        world_spawn_particle(w, type, x + dx, y + dy, z + dz, vx, vy, vz, param);
+    JRandom *av = av_rand();
+    for (int i = 0; i < count; i++) {   /* every one of count, as vanilla (the particle manager caps the live ones) */
+        double dx = jr_next_gaussian(av) * ox, dy = jr_next_gaussian(av) * oy, dz = jr_next_gaussian(av) * oz;
+        double vx = jr_next_gaussian(av) * speed, vy = jr_next_gaussian(av) * speed, vz = jr_next_gaussian(av) * speed;
+        world_spawn_particle(w, ptype, x + dx, y + dy, z + dz, vx, vy, vz, param);
     }
 }
 
@@ -801,7 +869,8 @@ static int score_before(const NetScore *a, const NetScore *b) {
 
 /* GuiIngame.renderGameOverlay: the sidebar of the player's team colour (sidebar.team.<colour>) wins over "sidebar" */
 const NetObjective *net_sidebar_objective(void) {
-    const NetTeam *t = net_team_of(g_net.username);
+    /* the local player's name; "Player" in single player before any connection (commands agent: scoreboard mirror) */
+    const NetTeam *t = net_team_of(g_net.username[0] ? g_net.username : "Player");
     if (t && t->color >= 0 && t->color < 16) {
         const NetObjective *o = net_display_objective(3 + t->color);
         if (o) return o;
@@ -1043,6 +1112,91 @@ static void handle_trade_list(Game *g, PRead *r) {
     if (g_net_hooks.trade_list) g_net_hooks.trade_list(g, window);
 }
 
+/* ------------------------------------------------------------------ SPacketResourcePackSend
+ * NetHandlerPlayClient.handleResourcePack / validateResourcePackUrl / createDownloadCallback.  The pack a server
+ * sends stacks above the selected ones (assets_set_server_pack); level:// packs come out of the save folder, which
+ * is the only source this client can read: http(s) downloads need a TLS stack SlopCraft does not have, so those
+ * answer FAILED_DOWNLOAD, exactly as vanilla does when a download fails. */
+static char g_rp_url[1024], g_rp_hash[64];
+static int g_resource_mode = NET_RESOURCE_PROMPT;
+
+void net_set_server_resource_mode(int mode) { g_resource_mode = mode; }
+int net_server_resource_mode(void) { return g_resource_mode; }
+
+static void rp_status(int status) {   /* CPacketResourcePackStatus.Action */
+    Buf b = {0};
+    pw_varint(&b, status);
+    send_packet(CP_RESOURCE_PACK_STATUS, &b);
+}
+
+/* URLDecoder.decode of the part after "level://" */
+static void url_decode(const char *s, char *out, size_t n) {
+    size_t k = 0;
+    for (size_t i = 0; s[i] && k + 1 < n; i++) {
+        if (s[i] == '%' && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            char hex[3] = {s[i + 1], s[i + 2], 0};
+            out[k++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else if (s[i] == '+') out[k++] = ' ';
+        else out[k++] = s[i];
+    }
+    out[k] = 0;
+}
+
+/* validateResourcePackUrl: http / https / level only, and a level URL may not walk out of saves/ */
+static int rp_url_valid(const char *url) {
+    int level = !strncmp(url, "level://", 8);
+    if (!level && strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) return 0;
+    if (level) {
+        size_t l = strlen(url);
+        if (strstr(url, "..")) return 0;
+        if (l < 14 || strcmp(url + l - 14, "/resources.zip")) return 0;
+    }
+    return 1;
+}
+
+/* ACCEPTED, then the download callback's SUCCESSFULLY_LOADED / FAILED_DOWNLOAD */
+static void rp_apply(Game *g, const char *path) {
+    rp_status(3);
+    if (assets_set_server_pack(path)) {
+        log_info("resource pack: applied %s", path);
+        if (g_net_hooks.resources_reloaded) g_net_hooks.resources_reloaded(g);
+        rp_status(0);
+    } else {
+        log_warn("resource pack: %s could not be read", path);
+        rp_status(2);
+    }
+}
+
+static void rp_download(Game *g, const char *url, const char *hash) {
+    (void)hash;
+    log_warn("resource pack: cannot download %s (no HTTPS support); answering FAILED_DOWNLOAD", url);
+    rp_status(2);
+}
+
+static void handle_resource_pack(Game *g, const char *url, const char *hash) {
+    if (!rp_url_valid(url)) { rp_status(2); return; }
+    if (!strncmp(url, "level://", 8)) {
+        char rel[1024], path[1400];
+        url_decode(url + 8, rel, sizeof rel);
+        snprintf(path, sizeof path, "%s/saves/%s", assets_game_dir(), rel);
+        if (file_exists(path)) rp_apply(g, path);
+        else rp_status(2);
+        return;
+    }
+    snprintf(g_rp_url, sizeof g_rp_url, "%s", url);
+    snprintf(g_rp_hash, sizeof g_rp_hash, "%s", hash);
+    if (g_resource_mode == NET_RESOURCE_ENABLED) rp_download(g, url, hash);
+    else if (g_resource_mode == NET_RESOURCE_PROMPT && g_net_hooks.resource_pack_prompt) g_net_hooks.resource_pack_prompt(g);
+    else rp_status(1);   /* DISABLED, or PROMPT with no screen to ask on (headless) */
+}
+
+void net_resource_pack_confirm(int accept) {
+    g_resource_mode = accept ? NET_RESOURCE_ENABLED : NET_RESOURCE_DISABLED;
+    if (accept) rp_download(NULL, g_rp_url, g_rp_hash);
+    else rp_status(1);
+}
+
 static void handle_custom_payload(Game *g, PRead *r) {
     char channel[32];
     pr_string(r, channel, sizeof channel, 20);
@@ -1114,9 +1268,43 @@ static void add_network_entity(Game *g, Entity *e, int id, double x, double y, d
     entity_net_set_server_pos(e, x, y, z);
 }
 
+/* EntityOtherPlayerMP's GameProfile: handleSpawnPlayer takes it from the player list entry of the UUID at spawn time
+ * and keeps it for the entity's life (EntityPlayer.getName) */
+typedef struct { int entity_id; char name[17]; } ProfileName;
+static ProfileName *g_profile_names;
+static int g_profile_name_count, g_profile_name_cap;
+
+static void profile_name_set(int entity_id, const char *name) {
+    for (int i = 0; i < g_profile_name_count; i++)
+        if (g_profile_names[i].entity_id == entity_id) { snprintf(g_profile_names[i].name, 17, "%s", name); return; }
+    if (g_profile_name_count == g_profile_name_cap) {
+        g_profile_name_cap = g_profile_name_cap ? g_profile_name_cap * 2 : 16;
+        g_profile_names = xrealloc(g_profile_names, sizeof(ProfileName) * (size_t)g_profile_name_cap);
+    }
+    g_profile_names[g_profile_name_count].entity_id = entity_id;
+    snprintf(g_profile_names[g_profile_name_count].name, 17, "%s", name);
+    g_profile_name_count++;
+}
+
+static void profile_names_clear(void) { g_profile_name_count = 0; }
+
+static void profile_name_drop(int entity_id) {
+    for (int i = 0; i < g_profile_name_count; i++)
+        if (g_profile_names[i].entity_id == entity_id) { g_profile_names[i] = g_profile_names[--g_profile_name_count]; return; }
+}
+
+const char *net_player_entity_name(const Entity *e) {
+    if (!e || e->kind != ENT_PLAYER) return NULL;
+    if (e->player) return g_net.username[0] ? g_net.username : "Player";   /* the session's own profile */
+    for (int i = 0; i < g_profile_name_count; i++)
+        if (g_profile_names[i].entity_id == e->id) return g_profile_names[i].name;
+    return "Player";
+}
+
 static void remove_network_entity(Game *g, int id) {
     Entity *e = world_entity_by_id(g->world, id);
     if (!e || (g->player && e == &g->player->e)) return;
+    if (e->kind == ENT_PLAYER) profile_name_drop(id);
     world_remove_entity_ptr(g->world, e);
     entity_free(e);
 }
@@ -1287,6 +1475,8 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         if (r->err) return 1;
         remove_network_entity(g, eid);
         Entity *e = entity_create_by_name(w, "minecraft:player");   /* EntityOtherPlayerMP: kind ENT_PLAYER, player NULL */
+        const NetPlayerInfo *info = player_info(uuid, 0);            /* getPlayerInfo(uuid).getGameProfile() */
+        if (e) profile_name_set(eid, info ? info->name : "");
         if (e) {
             e->eyeHeight = 1.62f;
             e->uuid_most = e->uuid_least = 0;
@@ -1368,14 +1558,8 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         Entity *e = net_entity(g, pr_i32(r));
         int op = pr_i8(r);
         if (r->err || !e || e->player) { r->pos = start; return 0; }   /* the local player's statuses: handle_play */
-        if (e->lv && (op == 2 || op == 33 || op == 36 || op == 37)) {
-            /* EntityLivingBase.handleStatusUpdate: hurt animation (hurt sounds are not played) */
-            e->limbSwingAmount = 1.5f;
-            e->hurtResistantTime = 20;
-            e->hurtTime = e->maxHurtTime = 10;
-            e->attackedAtYaw = 0.0f;
-        } else if (e->lv && op == 3) {
-            e->health = 0.0f;   /* death animation; the corpse is removed after 20 ticks */
+        if (entity_net_living_status(e, op)) {
+            /* hurt / death / shield / teleport (the death animation removes the corpse after 20 ticks) */
         } else if (op == 4 && entity_is_type(e, "evocation_fangs")) {
             /* EntityEvokerFangs.handleStatusUpdate(4): the bite starts (attack sound unless silent, client countdown) */
             entity_set_int(e, "fangs.client_side_attack_started", 1);
@@ -1385,14 +1569,25 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         return 1;
     }
     case SP_COLLECT_ITEM: {
+        /* handleCollectItem: the pickup sound (from NetHandlerPlayClient.avRandomizer, its own Random), the item's
+         * stack count set to the amount picked up, a ParticleItemPickup flying it to the collector (the local player
+         * when the collector is unknown), then the entity leaves the world */
+        JRandom *av_randomizer = av_rand();   /* the same field handleParticles draws from */
         int item = pr_varint(r);
-        pr_varint(r);
-        pr_varint(r);
+        int collector_id = pr_varint(r);
+        int amount = pr_varint(r);
         Entity *e = world_entity_by_id(w, item);
         if (e && !r->err) {
-            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, e->kind == ENT_XP_ORB ? "entity.experience_orb.pickup" : "entity.item.pickup",
-                             SC_PLAYERS, e->kind == ENT_XP_ORB ? 0.1f : 0.2f,
-                             (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * (e->kind == ENT_XP_ORB ? 0.35f : 1.4f) + (e->kind == ENT_XP_ORB ? 0.9f : 2.0f));
+            Entity *collector = world_entity_by_id(w, collector_id);
+            if (!collector && g->player) collector = &g->player->e;
+            int orb = e->kind == ENT_XP_ORB;
+            float pitch = (jr_next_float(av_randomizer) - jr_next_float(av_randomizer)) * (orb ? 0.35f : 1.4f) + (orb ? 0.9f : 2.0f);
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, orb ? "entity.experience_orb.pickup" : "entity.item.pickup",
+                             SC_PLAYERS, orb ? 0.1f : 0.2f, pitch);
+            if (e->kind == ENT_ITEM) e->item.count = amount;
+            if (collector)
+                world_spawn_particle(w, PT_ITEM_TAKE, e->posX, e->posY, e->posZ, (double)collector->id, 0, 0,
+                                     e->kind == ENT_ITEM ? amount : 0);
             remove_network_entity(g, item);
         }
         return 1;
@@ -1416,6 +1611,9 @@ static void handle_join_game(Game *g, PRead *r) {
     pr_string(r, level_type, sizeof level_type, 16);
     int reduced = pr_bool(r);
     if (r->err) { net_disconnect(g, "Malformed Join Game packet"); return; }
+    /* createPlayer(..., client.player == null ? new RecipeBookClient() : the old book) */
+    if (!g->player) adv_recipe_book_clear();
+    g_net.valid_health = 0;          /* a new EntityPlayerSP */
     if (g->world) destroy_world(g, g->world, 1);
     reset_session_state();
     g_net.entity_id = eid;
@@ -1466,6 +1664,7 @@ static void handle_respawn(Game *g, PRead *r) {
         if (g_net_hooks.world_created) g_net_hooks.world_created(g, nw);
     }
     /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP */
+    g_net.valid_health = 0;
     g->world->info.difficulty = difficulty;
     p->dead = 0;
     p->e.isDead = 0;
@@ -1697,7 +1896,14 @@ static void handle_advancement_info(PRead *r) {
     for (int i = 0; i < removed && !r->err; i++) free(pr_string_alloc(r, 32767));
     int progress = pr_varint(r);
     if (r->err || progress < 0) return;
-    if (first_sync) adv_reset_progress();
+    if (first_sync) {
+        /* ClientAdvancementManager.read with firstSync: the advancement progress starts over; the recipe book is a
+         * separate object (RecipeBookClient) that SPacketRecipeBook INIT already filled, so it is kept */
+        Nbt *book = adv_recipe_book_write("recipeBook");
+        adv_reset_progress();
+        adv_recipe_book_read(book);
+        nbt_free(book);
+    }
     Buf json = {0};
     buf_push(&json, "{", 1);
     int written = 0;
@@ -1841,6 +2047,7 @@ static void handle_play(Game *g, int id, PRead *r) {
         int slot = pr_i16(r);
         ItemStack st = pr_slot(r);
         if (r->err) { stack_free(&st); break; }
+        tutorial_handle_set_slot(&st);   /* [gui] NetHandlerPlayClient.handleSetSlot: Tutorial.handleSetSlot first */
         if (window == -1) set_stack(&p->cursor, st);
         else if (window == -2) {
             ItemStack *dst = slot >= 0 && slot < INV_MAIN ? &p->main[slot] : slot >= 36 && slot < 40 ? &p->armor[slot - 36] : slot == 40 ? &p->offhand : NULL;
@@ -1912,8 +2119,28 @@ static void handle_play(Game *g, int id, PRead *r) {
         int food = pr_varint(r);
         float sat = pr_f32(r);
         if (r->err) break;
-        if (health < p->e.health) { p->last_damage_ticks = 0; p->e.hurtTime = p->e.maxHurtTime = 10; }
-        p->e.health = health;
+        /* EntityPlayerSP.setPlayerSPHealth (EntityLivingBase.setHealth clamps to [0, max health]) */
+        float max = (float)entity_attribute(&p->e, ATTR_MAX_HEALTH);
+        if (!g_net.valid_health) {
+            p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
+            g_net.valid_health = 1;
+        } else {
+            float f = p->e.health - health;
+            if (f <= 0.0f) {
+                p->e.health = health < 0.0f ? 0.0f : health > max ? max : health;
+                if (f < 0.0f) p->e.hurtResistantTime = 20 / 2;              /* maxHurtResistantTime / 2 */
+            } else {
+                entity_net_set_last_damage(&p->e, f);
+                p->e.hurtResistantTime = 20;
+                if (!p->e.invulnerable) {                                   /* damageEntity(GENERIC, f) */
+                    float nh = p->e.health - f;
+                    p->e.health = nh < 0.0f ? 0.0f : nh > max ? max : nh;
+                }
+                p->e.maxHurtTime = 10;
+                p->e.hurtTime = p->e.maxHurtTime;
+                p->last_damage_ticks = 0;
+            }
+        }
         p->food.food_level = food;
         p->food.saturation = sat;
         if (health <= 0.0f) p->dead = 1;
@@ -1985,10 +2212,10 @@ static void handle_play(Game *g, int id, PRead *r) {
     case SP_UPDATE_TILE_ENTITY: {
         int x, y, z;
         pr_position(r, &x, &y, &z);
-        pr_u8(r);
+        int action = pr_u8(r);
         Nbt *t = pr_nbt(r);
         if (!r->err && t && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
-            merge_tile_entity(w, t, x, y, z);
+            update_tile_entity(w, action, t, x, y, z);
             world_mark_render_dirty(w, x, y, z, x, y, z);
         }
         nbt_free(t);
@@ -2042,13 +2269,10 @@ static void handle_play(Game *g, int id, PRead *r) {
     }
     case SP_CUSTOM_PAYLOAD: handle_custom_payload(g, r); break;
     case SP_RESOURCE_PACK: {
-        /* server resource packs are not downloaded: answer DECLINED (ServerData.ServerResourceMode.DISABLED) */
-        char url[256], hash[64];
+        char url[1024], hash[64];
         pr_string(r, url, sizeof url, 32767);
         pr_string(r, hash, sizeof hash, 40);
-        Buf b = {0};
-        pw_varint(&b, 1);
-        send_packet(CP_RESOURCE_PACK_STATUS, &b);
+        if (!r->err) handle_resource_pack(g, url, hash);
         break;
     }
     case SP_SCOREBOARD_OBJECTIVE: handle_scoreboard_objective(r); break;
@@ -2078,6 +2302,7 @@ static void handle_play(Game *g, int id, PRead *r) {
             stat_set(name, value);
             g_net.statistics_received++;
         }
+        if (g_net_hooks.stats_updated) g_net_hooks.stats_updated(g);   /* IProgressMeter.onStatsUpdated */
         break;
     }
     case SP_ADVANCEMENT_INFO: handle_advancement_info(r); break;
@@ -2192,8 +2417,36 @@ static void handle_play(Game *g, int id, PRead *r) {
         g_net.vehicle_moves++;
         break;
     }
-    case SP_PLACE_GHOST_RECIPE: case SP_RECIPE_BOOK:
-        break;   /* the recipe book is client-local here: nothing to apply */
+    case SP_PLACE_GHOST_RECIPE: {
+        /* handlePlaceGhostRecipe: only for the open container (window id), shown by its GuiRecipeBook */
+        int window = pr_i8(r);
+        int recipe = pr_varint(r);
+        if (!r->err && window == g_net.window_id && recipe >= 11 && g_net_hooks.place_ghost_recipe)
+            g_net_hooks.place_ghost_recipe(g, recipe - 11);
+        g_net.ghost_recipes++;
+        break;
+    }
+    case SP_RECIPE_BOOK: {
+        /* handleRecipeBook: settings, then REMOVE / INIT / ADD of CraftingManager.REGISTRY ids */
+        int state = pr_varint(r);
+        int gui_open = pr_bool(r), filtering = pr_bool(r);
+        int n = pr_varint(r);
+        if (r->err || n < 0 || n > 65536) break;
+        int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) ids[i] = pr_varint(r);
+        int m = 0, *shown = NULL;
+        if (state == 0) {
+            m = pr_varint(r);
+            if (m < 0 || m > 65536) m = 0;
+            shown = xmalloc(sizeof(int) * (size_t)(m + 1));
+            for (int i = 0; i < m; i++) shown[i] = pr_varint(r);
+        }
+        if (!r->err && state >= 0 && state <= 2) adv_recipe_book_apply(state, gui_open, filtering, ids, n, shown, m);
+        g_net.recipe_book_packets++;
+        free(ids);
+        free(shown);
+        break;
+    }
     case SP_USE_BED: {
         int eid = pr_varint(r);
         int x, y, z;
@@ -2211,8 +2464,20 @@ static void handle_play(Game *g, int id, PRead *r) {
         int eid = pr_i32(r);
         int op = pr_i8(r);
         if (r->err || !p || eid != p->e.id) break;
-        if (op == 35) world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "item.totem.use", SC_PLAYERS, 1.0f, 1.0f);
-        else if (op == 22 || op == 23) g_net.reduced_debug = op == 22;   /* EntityPlayer: reducedDebugInfo gamerule */
+        /* EntityPlayerSP / EntityPlayer / EntityLivingBase.handleStatusUpdate for the local player */
+        if (op >= 24 && op <= 28) {
+            /* setPermissionLevel: canUseCommandBlock (creative + level 2) reads it through allow_commands */
+            g_net.permission_level = op - 24;
+            if (w) w->info.allow_commands = g_net.permission_level >= 2;
+        } else if (op == 22 || op == 23) {
+            g_net.reduced_debug = op == 22;                            /* reducedDebugInfo gamerule */
+        } else if (op == 9) {
+            player_item_use_finished(p);                               /* onItemUseFinish */
+        } else if (op == 35) {
+            world_set_entity_state(&p->e, 35);                         /* totem: emitter, sound, item activation */
+        } else if (!entity_net_living_status(&p->e, op)) {
+            world_set_entity_state(&p->e, op);
+        }
         break;
     }
     default:
@@ -2263,13 +2528,16 @@ static void update_walking_player(Game *g) {
 }
 
 /* ================================================================== tick */
-void net_tick(Game *g) {
+/* The connector, then every packet that has arrived (Minecraft.runGameLoop runs all the tasks the Netty thread queued,
+ * once per frame before the ticks). Called by the frame loop and at the start of net_tick. */
+void net_poll(Game *g) {
     if (g_net.state == NET_IDLE) return;
     g_net.game = g;
     if (g_net.state == NET_CONNECTING) {
         NetSocket s;
         char err[256];
-        int r = net_connector_poll(g_net.connector, &s, err, sizeof err);
+        /* the handshake names the address the connector resolved (the SRV target and port when there is one) */
+        int r = net_connector_poll(g_net.connector, &s, err, sizeof err, g_net.host, sizeof g_net.host, &g_net.port);
         if (r == 0) return;
         g_net.connector = NULL;
         if (r < 0) {
@@ -2292,7 +2560,6 @@ void net_tick(Game *g) {
         send_packet(LOGIN_C_START, &b);
         set_status(g, tr("connect.authorizing", "Logging in..."));
     }
-    double start = net_time();
     for (;;) {
         int id;
         PRead body;
@@ -2309,8 +2576,13 @@ void net_tick(Game *g) {
         if (st == NET_LOGIN) handle_login(g, id, &body);
         else handle_play(g, id, &body);
         if (g_net.state == NET_IDLE) return;
-        if (net_time() - start > PACKET_TIME_BUDGET) break;
     }
+}
+
+void net_tick(Game *g) {
+    if (g_net.state == NET_IDLE) return;
+    net_poll(g);
+    if (g_net.state == NET_IDLE || g_net.state == NET_CONNECTING) return;
 #ifdef NET_ENTITIES
     /* WorldClient.updateEntities: interpolation / client animation of the server's entities (entity_net.c).
      * Runs here once per game tick, so run_tick must not also call world_tick_entities for a remote world. */
@@ -2371,10 +2643,104 @@ static int wait_packet(NetConn *c, int *id, PRead *body, double deadline) {
     }
 }
 
+/* ServerPinger.tryCompatibilityPing: the pre-1.7 ping (0xFE 0x01 0xFA "MC|PingHost" with protocol 127, the host and
+ * the port, strings as UTF-16BE with a char count); a 0xFF kick answer "\u00a71\0protocol\0version\0motd\0online\0max"
+ * (split on NUL into at most 6 parts) fills the entry with version -1. Returns 1 when such an answer arrived. */
+static int legacy_ping(const char *host, int port, int timeout_ms, NetServerStatus *out) {
+    char err[256];
+    NetSocket s = net_sock_connect(host, port, timeout_ms, err, sizeof err);
+    if (s == NET_INVALID_SOCKET) return 0;
+    net_sock_set_blocking(s, 0);
+    Buf b = {0};
+    pw_u8(&b, 254); pw_u8(&b, 1); pw_u8(&b, 250);
+    static const char CH[] = "MC|PingHost";
+    pw_i16(&b, (int)strlen(CH));
+    for (const char *p = CH; *p; p++) pw_i16(&b, (unsigned char)*p);
+    size_t hl = strlen(host);                     /* ServerAddress.getIP: the ASCII (IDN) host, one char per byte */
+    pw_i16(&b, (int)(7 + 2 * hl));
+    pw_u8(&b, 127);
+    pw_i16(&b, (int)hl);
+    for (size_t i = 0; i < hl; i++) pw_i16(&b, (unsigned char)host[i]);
+    pw_i32(&b, port);
+    size_t sent = 0;
+    double deadline = net_time() + timeout_ms / 1000.0;
+    while (sent < b.len && net_time() < deadline) {
+        int n = net_sock_send(s, b.data + sent, b.len - sent);
+        if (n < 0) break;
+        sent += (size_t)n;
+        if (n == 0) net_sleep_ms(5);
+    }
+    buf_free(&b);
+    Buf in = {0};
+    int ok = 0;
+    while (sent && net_time() < deadline) {
+        uint8_t tmp[4096];
+        int n = net_sock_recv(s, tmp, sizeof tmp);
+        if (n < 0) break;
+        if (n == 0) { net_sock_wait_readable(s, 20); continue; }
+        buf_push(&in, tmp, (size_t)n);
+        if (in.len >= 3 && in.data[0] != 255) break;
+        if (in.len >= 3 && in.len >= 3 + (size_t)((in.data[1] << 8 | in.data[2]) * 2)) { ok = 1; break; }
+    }
+    net_sock_close(s);
+    if (!ok) { buf_free(&in); return 0; }
+    /* UTF-16BE -> UTF-8, NUL separated fields */
+    int chars = in.data[1] << 8 | in.data[2];
+    char *txt = xmalloc((size_t)chars * 3 + 1);
+    size_t o = 0;
+    for (int i = 0; i < chars; i++) {
+        unsigned cu = (unsigned)(in.data[3 + i * 2] << 8 | in.data[4 + i * 2]);
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < chars) {
+            unsigned lo = (unsigned)(in.data[5 + i * 2] << 8 | in.data[6 + i * 2]);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                unsigned cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00);
+                txt = xrealloc(txt, (size_t)chars * 3 + 8);
+                txt[o++] = (char)(0xF0 | cp >> 18); txt[o++] = (char)(0x80 | ((cp >> 12) & 63));
+                txt[o++] = (char)(0x80 | ((cp >> 6) & 63)); txt[o++] = (char)(0x80 | (cp & 63));
+                i++;
+                continue;
+            }
+        }
+        if (cu == 0) txt[o++] = 1;                          /* field separator (a real NUL would end the C string) */
+        else if (cu < 0x80) txt[o++] = (char)cu;
+        else if (cu < 0x800) { txt[o++] = (char)(0xC0 | cu >> 6); txt[o++] = (char)(0x80 | (cu & 63)); }
+        else { txt[o++] = (char)(0xE0 | cu >> 12); txt[o++] = (char)(0x80 | ((cu >> 6) & 63)); txt[o++] = (char)(0x80 | (cu & 63)); }
+    }
+    txt[o] = 0;
+    buf_free(&in);
+    char *part[6] = {0};
+    int np = 0;
+    char *p = txt;
+    part[np++] = p;
+    while (np < 6 && (p = strchr(p, 1)) != NULL) { *p++ = 0; part[np++] = p; }
+    int good = np == 6 && !strcmp(part[0], "\xC2\xA7" "1");   /* the 6th part keeps any further separators */
+    if (good) {
+        for (char *q = part[5]; *q; q++) if (*q == 1) *q = 0;
+        snprintf(out->version_name, sizeof out->version_name, "%s", part[2]);
+        snprintf(out->motd, sizeof out->motd, "%s", part[3]);
+        out->online = atoi(part[4]);                         /* MathHelper.getInt(s, -1) */
+        out->max = atoi(part[5]);
+        if (!part[4][0] || strspn(part[4], "-0123456789") != strlen(part[4])) out->online = -1;
+        if (!part[5][0] || strspn(part[5], "-0123456789") != strlen(part[5])) out->max = -1;
+        out->protocol = -1;
+        out->legacy = 1;
+        out->ping_ms = -1;
+        out->error[0] = 0;
+    }
+    free(txt);
+    return good;
+}
+
 int net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus *out) {
     memset(out, 0, sizeof *out);
     out->protocol = -1;
     char err[256];
+    /* ServerPinger.ping: ServerAddress.fromString, so a 25565 address goes through its SRV record, and the handshake
+     * carries the resolved host and port */
+    char rhost[256];
+    snprintf(rhost, sizeof rhost, "%s", host);
+    net_resolve_server_address(rhost, sizeof rhost, &port);
+    host = rhost;
     double deadline = net_time() + timeout_ms / 1000.0;
     NetSocket s = net_sock_connect(host, port, timeout_ms, err, sizeof err);
     if (s == NET_INVALID_SOCKET) { snprintf(out->error, sizeof out->error, "%s", err); return 0; }
@@ -2430,6 +2796,12 @@ int net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus 
         free(json);
     } else {
         snprintf(out->error, sizeof out->error, "%s", c.error[0] ? c.error : "Unexpected response");
+    }
+    if (!ok) {
+        /* INetHandlerStatusClient.onDisconnect without a status: the compatibility ping for pre-1.7 servers */
+        net_conn_close(&c);
+        out->ok = legacy_ping(host, port, timeout_ms, out);
+        return out->ok;
     }
     if (ok) {
         double t0 = net_time();

@@ -5,6 +5,7 @@
 #include "village.h"
 #include "gen_biome.h"      /* Biome.canRain (enableSnow / enableRain) for EntityAIMoveIndoors */
 #include "tile_tick.h"      /* TileEntityChest.numPlayersUsing for EntityAIOcelotSit */
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
 /* ------------------------------------------------------------------ helpers */
 static JRandom *RNG(Entity *e) { return &e->rand; }
@@ -154,6 +155,7 @@ static int target_continue_impl(Entity *e, AITask *t, int use_target_field) {
     Entity *tg = living_attack_target(e);
     if (!tg && use_target_field) tg = t->target;
     if (!tg || !entity_is_alive(tg) || tg->world != e->world) return 0;
+    { SbTeam *mine = sb_entity_team(e); if (mine && sb_entity_team(tg) == mine) return 0; }   /* same scoreboard team (commands agent) */
     double d = follow_range(e);
     if (entity_dist_sq(e, tg) > d * d) return 0;
     if (t->b1) {
@@ -981,6 +983,7 @@ static int fnp_cont(Entity *e, AITask *t) {
     (void)t;
     Entity *tg = living_attack_target(e);
     if (!tg || !entity_is_alive(tg) || disable_damage(tg)) return 0;
+    { SbTeam *mine = sb_entity_team(e); if (mine && sb_entity_team(tg) == mine) return 0; }   /* same scoreboard team (commands agent) */
     double d = follow_range(e);
     if (entity_dist_sq(e, tg) > d * d) return 0;
     return !(PL(tg) && PL(tg)->is_creative);
@@ -1216,7 +1219,10 @@ static int break_door_exec(Entity *e, AITask *t) {
     if (!gamerule_bool(e->world, "mobGriefing", 1)) return 0;
     return !door_is_open(e->world, t->bx, t->by, t->bz);
 }
+void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress);   /* render_entities.c */
 static void break_door_start(Entity *e, AITask *t) { door_interact_start(e, t); t->timer = 0; t->timer2 = -1; }
+/* EntityAIBreakDoor.resetTask: clear the cracks */
+static void break_door_reset(Entity *e, AITask *t) { world_send_block_break_progress(e->world, e->id, t->bx, t->by, t->bz, -1); }
 static int break_door_cont(Entity *e, AITask *t) {
     /* audit: Entity.getDistanceSq(BlockPos) measures to the block's corner (no +0.5) */
     double d = entity_dist_sq_xyz(e, (double)t->bx, (double)t->by, (double)t->bz);
@@ -1230,14 +1236,17 @@ static void break_door_update(Entity *e, AITask *t) {
     if (jr_next_int_n(RNG(e), 20) == 0) world_play_event(w, NULL, 1019, t->bx, t->by, t->bz, 0);
     t->timer++;
     int n = (int)((float)t->timer / 240.0f * 10.0f);
-    if (n != t->timer2) t->timer2 = n;
+    if (n != t->timer2) {
+        world_send_block_break_progress(w, e->id, t->bx, t->by, t->bz, n);   /* the door's cracks (render_entities.c) */
+        t->timer2 = n;
+    }
     if (t->timer == 240 && w->info.difficulty == 3) {
         world_set_air(w, t->bx, t->by, t->bz);
         world_play_event(w, NULL, 1021, t->bx, t->by, t->bz, 0);
         world_play_event(w, NULL, 2001, t->bx, t->by, t->bz, t->timer3 ? t->timer3 : ID_WOODEN_DOOR);   /* audit: getIdFromBlock(doorBlock) */
     }
 }
-const AITaskClass AI_BREAK_DOOR = {"BreakDoor", 0, break_door_exec, break_door_cont, NULL, break_door_start, NULL, break_door_update};
+const AITaskClass AI_BREAK_DOOR = {"BreakDoor", 0, break_door_exec, break_door_cont, NULL, break_door_start, break_door_reset, break_door_update};
 
 /* ------------------------------------------------------------------ village tasks */
 static int restrict_door_exec(Entity *e, AITask *t) {

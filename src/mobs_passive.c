@@ -2,6 +2,7 @@
  * EntityWolf, EntityOcelot (the rest of the passive mobs are in mobs_passive2.c). */
 #include "entity_internal.h"
 #include "gen_biome.h"   /* audit: GenBiome snow flag / class for EntityRabbit.getRandomRabbitType */
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
 /* item ids */
 enum { I_WHEAT = 296, I_CARROT = 391, I_POTATO = 392, I_BEETROOT = 434, I_CARROT_STICK = 398, I_SEEDS = 295, I_MELON_SEEDS = 362,
@@ -965,7 +966,7 @@ static void wolf_tick(Entity *e) {
 }
 
 static int wolf_attack_from(Entity *e, const DamageSource *s, float f) {
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     e->lv->ai_sit_flag = 0;
     Entity *src = s->source;
     if (src && src->kind != ENT_PLAYER && src->kind != ENT_ARROW) f = (f + 1.0f) / 2.0f;
@@ -1060,7 +1061,8 @@ static int wolf_should_attack(Entity *e, Entity *t, Entity *owner) {
     (void)e;
     if (entity_is_type(t, "creeper") || entity_is_type(t, "ghast")) return 0;
     if (entity_is_type(t, "wolf") && t->lv->tamed && tameable_owner(t) == owner) return 0;
-    /* player vs player: !owner.canAttackPlayer(target) — always allowed without scoreboard teams, so no test here */
+    /* player vs player: !owner.canAttackPlayer(target) (commands agent: scoreboard teams) */
+    if (t->kind == ENT_PLAYER && owner && owner->kind == ENT_PLAYER && !sb_can_attack_player(owner, t)) return 0;
     if (ai_type_matches(t, "*horse") && t->lv && t->lv->tamed) return 0;
     return 1;
 }
@@ -1180,7 +1182,7 @@ static const char *ocelot_hurt(Entity *e, const DamageSource *s) { (void)e; (voi
 static const char *ocelot_death(Entity *e) { (void)e; return "entity.cat.death"; }
 static int ocelot_attack_as_mob(Entity *e, Entity *t) { DamageSource s = ds_mob(e); return entity_attack_from(t, &s, 3.0f); }
 static int ocelot_attack_from(Entity *e, const DamageSource *s, float f) {
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     e->lv->ai_sit_flag = 0;
     return living_attack_from(e, s, f);
 }
@@ -1234,7 +1236,7 @@ static int ocelot_not_colliding(Entity *e) {
     free(l.boxes);
     if (!empty || world_contains_any_liquid(e->world, e->bb)) return 0;
     int x = floor_i(e->posX), y = floor_i(e->bb.minY), z = floor_i(e->posZ);
-    if (y < 63) return 0;
+    if (y < world_sea_level(e->world)) return 0;
     BState below = world_get_state(e->world, x, y - 1, z);
     return BS_ID(below) == ID_GRASS || blk_material(below) == &MAT_LEAVES;
 }

@@ -427,7 +427,23 @@ section. If the block there ticks randomly its \texttt{random\_tick} runs with t
 tick randomly is given with each family below; a section keeps a count of them, as
 \java{ExtendedBlockStorage.needsRandomTick} does, so sections without any cost nothing.
 
-Before its random ticks, each chunk gets the weather part of \java{updateBlocks}, in vanilla's order so that the
+Before its random ticks, each chunk gets the two light passes \java{updateBlocks} runs first.
+
+\texttt{checkNextLight} is \java{Chunk.enqueueRelightChecks}: eight of the chunk's $16\times16\times16$ positions per
+tick, 4096 in all, re-running \java{World.checkLight} on every air block and on any light-emitting neighbour of one.
+A chunk's queue starts full (nothing to do); only \java{ChunkGeneratorHell} empties it, with
+\java{Chunk.resetRelightChecks} at the end of \java{generateChunk}. That is the \emph{only} way the Nether's terrain
+lava, fire and glowstone are ever lit, because \java{Chunk.checkLight} returns at once in a dimension without sky
+light --- and terrain blocks come out of the chunk primer, never through \java{setBlockState}. Without this pass
+about a fifth of the Nether's exposed lava lights its surroundings; with it, essentially all of it does.
+
+\texttt{tickChunk} is \java{Chunk.onTick}: a chunk that is terrain-populated but whose \java{checkLight} never
+finished runs it again. \java{checkLight} gives up whenever the surrounding area is not loaded, which happens
+constantly while population cascades into neighbouring chunks, so without the retry a chunk generated at the edge of
+the loaded area keeps whatever partial light it got --- typically visible as a wrongly lit overhang over a water
+spring.
+
+Then comes the weather part of \java{updateBlocks}, in vanilla's order so that the
 world's \java{Random} and the update LCG are drawn in the same sequence. First, during a thunderstorm, the lightning
 roll (\texttt{nextInt(100000)}, Chapter~\ref{ch:entities}). Then, with \texttt{nextInt(16)} $= 0$, one LCG step picks a
 column $(r \mathbin{\&} 15, r\gg8 \mathbin{\&} 15)$ and its precipitation height $h$ (one above the highest block that
@@ -458,18 +474,14 @@ give them, and the order in which chunks are visited, and therefore how the upda
 
 A block event (\java{World.addBlockEvent}, \java{BlockEventData}) is how a block schedules work for itself that
 must also reach clients: chests and shulker boxes report their viewer count, pistons extend and retract, note blocks
-play, spawners reset their timer, beacons and End gateways refresh. \texttt{world\_add\_block\_event} delivers the
-event at once to the block's \texttt{event\_received} if the block at the position is still the same block.
-
-\begin{deviation}{block events are not queued}
-\java{WorldServer} queues block events, drops duplicates, and runs them at the end of the world tick
-(\java{sendQueuedBlockEvents}), so a block that sends an event and then changes again in the same tick sees its
-event later and in its final state. Here events run immediately, in call order. Pistons are the exception that
-matters most, and the piston code queues its own events (Section~\ref{sec:blocks-pistons}). What remains
-observable is that a piston powered and unpowered again within one tick still moves, where vanilla drops the event
-because the piston is unpowered when it runs, and that several note blocks or other event sources triggered in one
-tick resolve in call order rather than after all block updates.
-\end{deviation}
+play, spawners reset their timer, beacons and End gateways refresh. As in \java{WorldServer.addBlockEvent},
+\texttt{world\_add\_block\_event} queues the event, dropping it when an equal one (position, block, id and
+parameter) is already queued. \texttt{world\_send\_queued\_block\_events} (\java{sendQueuedBlockEvents}) runs
+the queue at the end of the world tick, after the scheduled and random ticks and before entities and tile entities
+update; events raised while a batch runs go to the other of the two queues and run as the next batch, and an event
+whose block has changed meanwhile is skipped (\java{fireBlockEvent}). So a piston powered and unpowered again within
+one tick does not move, and events raised by entities or tile entities run in the next tick. A remote (multiplayer)
+world runs an event at once, as the client does for \java{SPacketBlockAction}.
 
 \subsection{Tile entity ticks}
 
@@ -1313,10 +1325,7 @@ collision is the union of the carried shape at the current and previous progress
 extended shape is added. Breaking a moving block drops what it carries.
 
 \begin{deviation}{piston edge cases}
-Pistons react to block events immediately rather than at the end of the tick
-(Section~\ref{sec:blocks-scheduled}). To keep chained pistons correct, a piston event raised while another piston
-event is running is queued and run afterwards in order, with exact duplicates removed, up to 64 queued events. A
-piston does not check the world border, so it pushes blocks across a border set with \texttt{/worldborder}. Spectators
+A piston does not check the world border, so it pushes blocks across a border set with \texttt{/worldborder}. Spectators
 and marker armour stands are pushed and launched by slime (vanilla excludes both), and a moving block pushes at most
 128 entities.
 \end{deviation}

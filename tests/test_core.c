@@ -1,4 +1,10 @@
-/* test_core.c - smoke tests for the dependency-free core against real game files. */
+/* test_core.c - smoke tests for the dependency-free core against real game files.
+ *
+ * Build + run from the project root (Git Bash):
+ *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_core.c src/util.c src/compress.c \
+ *     src/json.c src/nbt.c src/png.c src/zip.c -o build/test_core.exe && ./build/test_core.exe
+ */
 #include "../src/util.h"
 #include <stdlib.h>
 #include <string.h>
@@ -10,13 +16,16 @@ int main(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : ".";
     char path[1024];
 
-    snprintf(path, sizeof path, "%s/libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar", root);
-    Zip *z = zip_open(path);
-    CHECK(z != NULL);
-    if (z) {
-        printf("jar entries: %d\n", z->count);
+    /* the default resources imported from the client jar (resources/index.txt lists them in the jar's order) */
+    snprintf(path, sizeof path, "%s/resources/index.txt", root);
+    size_t il;
+    char *list = (char *)file_read(path, &il);
+    CHECK(list != NULL);
+    if (list) {
         size_t n;
-        uint8_t *png = zip_read(z, "assets/minecraft/textures/blocks/grass_side.png", &n);
+        char file[1400];
+        snprintf(file, sizeof file, "%s/resources/assets/minecraft/textures/blocks/grass_side.png", root);
+        uint8_t *png = file_read(file, &n);
         CHECK(png != NULL);
         int w, h;
         uint8_t *rgba = png ? png_decode(png, n, &w, &h) : NULL;
@@ -24,29 +33,31 @@ int main(int argc, char **argv) {
         if (rgba) printf("grass_side 16x16 px0 = %d,%d,%d,%d\n", rgba[0], rgba[1], rgba[2], rgba[3]);
         free(rgba); free(png);
 
-        /* decode every png in the jar */
-        int ok = 0, total = 0;
-        for (int i = 0; i < z->count; i++) {
-            const char *nm = z->entries[i].name;
+        /* decode every png among the default resources */
+        int ok = 0, total = 0, files = 0;
+        for (char *nm = strtok(list, "\r\n"); nm; nm = strtok(NULL, "\r\n")) {
+            files++;
             size_t l = strlen(nm);
             if (l > 4 && !strcmp(nm + l - 4, ".png")) {
                 total++;
-                uint8_t *d = zip_read(z, nm, &n);
+                snprintf(file, sizeof file, "%s/resources/%s", root, nm);
+                uint8_t *d = file_read(file, &n);
                 uint8_t *img = d ? png_decode(d, n, &w, &h) : NULL;
                 if (img) ok++; else fprintf(stderr, "png failed: %s\n", nm);
                 free(img); free(d);
             }
         }
-        printf("png decoded %d/%d\n", ok, total);
+        printf("resource files: %d, png decoded %d/%d\n", files, ok, total);
         CHECK(ok == total);
 
         int jok = 0, jtotal = 0;
-        for (int i = 0; i < z->count; i++) {
-            const char *nm = z->entries[i].name;
+        char *list2 = (char *)file_read(path, &il);   /* strtok consumed the first copy */
+        for (char *nm = list2 ? strtok(list2, "\r\n") : NULL; nm; nm = strtok(NULL, "\r\n")) {
             size_t l = strlen(nm);
             if (l > 5 && !strcmp(nm + l - 5, ".json")) {
                 jtotal++;
-                uint8_t *d = zip_read(z, nm, &n);
+                snprintf(file, sizeof file, "%s/resources/%s", root, nm);
+                uint8_t *d = file_read(file, &n);
                 JVal *j = d ? json_parse((char *)d) : NULL;
                 if (j) jok++; else fprintf(stderr, "json failed: %s\n", nm);
                 json_free(j); free(d);
@@ -64,7 +75,8 @@ int main(int argc, char **argv) {
         CHECK(back && w == 3 && h == 3 && !memcmp(back, px, 36));
         free(back); free(rd);
         remove("test_rt.png");
-        zip_close(z);
+        free(list2);
+        free(list);
     }
 
     /* compression round trip on a large-ish buffer */

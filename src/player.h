@@ -53,6 +53,7 @@ typedef struct Player {
     float cur_block_damage, prev_block_damage, step_sound_counter;
     int block_hit_delay;
     int dig_face;
+    ItemStack dig_item;             /* PlayerControllerMP.currentItemHittingBlock (a copy) */
     /* interaction */
     int right_click_delay;
     float equipped_progress, prev_equipped_progress;
@@ -96,12 +97,22 @@ void    player_reset_digging(Player *p);
 int     player_destroy_block(Player *p, int x, int y, int z);
 int     player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand);
 int     player_use_item(Player *p, int hand);
-void    player_pick_block(Player *p, int x, int y, int z);
+void    player_pick_block(Player *p, int x, int y, int z);    /* Minecraft.middleClickMouse on a block */
+void    player_pick_entity(Player *p, Entity *e);             /* Minecraft.middleClickMouse on an entity (creative) */
 int     player_add_item(Player *p, ItemStack *stack);   /* InventoryPlayer.addItemStackToInventory, returns 1 if fully added */
+/* [entities] InventoryPlayer.addItemStackToInventory exactly (off hand merge, creative overflow vanishes, the vanilla
+ * return value: true only when the last pass stored something) - item / arrow pickups */
+int     player_inv_add_stack(Player *p, ItemStack *stack);
 void    player_drop_item(Player *p, int full_stack);
 float   player_horse_jump_power(const Player *p);       /* 0..1 while charging a horse jump */
 void    player_swing_arm(Player *p);
+void    player_swing_hand(Player *p, int hand);               /* EntityPlayerSP.swingArm(EnumHand) */
+void    player_item_use_finished(Player *p);                  /* entity status 9: EntityLivingBase.onItemUseFinish */
 void    player_respawn(Player *p);
+/* PlayerList.recreatePlayerEntity: moves the player back to dimension 0 first, then respawns. Use this rather than
+ * player_respawn from the death screen, or a player who died in the Nether or the End respawns there. */
+struct Game;
+void    game_respawn_player(struct Game *g);
 float   player_get_eye_height(const Player *p);
 
 /* Client-side reactions to game logic (GUIs, chat); set by the game. */

@@ -5,6 +5,7 @@
 #include "entity_internal.h"
 #include "advancements.h"
 #include "gen.h"
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 int end_gateway_teleport_entity(World *w, int x, int y, int z, Entity *e);   /* end_gateway.c */
@@ -456,9 +457,12 @@ static void arrow_tick(Entity *e) {
         d->ticks_in_air++;
         Entity *shooter = projectile_thrower(e);
         /* findEntityOnPath: ARROW_TARGETS (not spectating, alive, collidable), the shooter only after 5 ticks in air.
-         * audit: EntityPlayer.canAttackPlayer is true without scoreboard teams (the integrated server has PvP on),
-         * so a player's arrow does hit other players and, after 5 ticks, its own shooter. */
+         * audit: the integrated server has PvP on, so a player's arrow hits other players and, after 5 ticks, its own
+         * shooter - unless EntityPlayer.canAttackPlayer says no (a scoreboard team without friendlyFire, commands
+         * agent), which drops the hit. */
         RayHit h = proj_raycast_ex(e, d->ticks_in_air >= 5 ? NULL : shooter, 0.30000001192092896, RC_ALIVE);
+        if (h.type == HIT_ENTITY && h.entity && h.entity->kind == ENT_PLAYER && shooter && shooter->kind == ENT_PLAYER &&
+            !sb_can_attack_player(shooter, h.entity)) h.type = HIT_MISS;
         if (h.type != HIT_MISS) arrow_on_hit(e, &h);
         if (e->isDead) return;
         if (d->crit)
@@ -522,14 +526,11 @@ static void arrow_collide_with_player(Entity *e, Entity *player) {
     int ok = d->pickup == PK_ALLOWED || (d->pickup == PK_CREATIVE_ONLY && p->is_creative);
     if (d->pickup == PK_ALLOWED) {
         ItemStack st = arrow_stack(e);
-        if (!player_add_item(p, &st)) ok = 0;
+        if (!player_inv_add_stack(p, &st)) ok = 0;   /* InventoryPlayer.addItemStackToInventory */
         stack_free(&st);
     }
     if (ok) {
-        World *w = e->world;
-        world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
-                         ((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.7f + 1.0f) * 2.0f);
-        world_spawn_particle(w, PT_ITEM_TAKE, e->posX, e->posY, e->posZ, (double)player->id, 0, 0, 0);
+        entity_on_item_pickup(player, e, 1);   /* audit: the sound was at the player from World.rand */
         entity_set_dead(e);
     }
 }
@@ -598,6 +599,7 @@ static int arrow_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "arrow.shake")) { *o = d->shake; return 1; }
     if (!strcmp(k, "arrow.color")) { *o = d->color; return 1; }
     if (!strcmp(k, "arrow.spectral")) { *o = entity_is_type(e, "spectral_arrow"); return 1; }
+    if (!strcmp(k, "arrow.pickup")) { *o = d->pickup; return 1; }
     return 0;
 }
 static int proj_attack_from_arrow(Entity *e, const DamageSource *s, float amount) { (void)e; (void)s; (void)amount; return 0; }
@@ -607,6 +609,7 @@ static float zero_eye(const Entity *e) { (void)e; return 0.0f; }
 static int arrow_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "arrow.critical")) { PD(e)->crit = v != 0; return 1; }
     if (!strcmp(k, "arrow.color")) { PD(e)->color = v; PD(e)->fixed_color = v != -1; return 1; }
+    if (!strcmp(k, "arrow.pickup")) { PD(e)->pickup = v; return 1; }   /* [blocks] EntityArrow.pickupStatus ordinal */
     return 0;
 }
 const EntityVT ARROW_VT = {

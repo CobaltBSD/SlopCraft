@@ -1,0 +1,13 @@
+30 cmd gamemode 0
+32 cmd give pumpkin 1
+40 key 18
+50 mouse 281 372
+54 down 0
+55 up 0
+58 mouse 282 104
+60 down 0
+61 up 0
+64 shot hud_pump_inv.png
+66 key 1
+74 shot hud_pumpkin.png
+76 quit

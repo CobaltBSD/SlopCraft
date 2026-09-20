@@ -253,7 +253,8 @@ old version. SlopCraft does not try it; such a server shows ``Can't connect to s
 A world opened to LAN announces itself every 1.5 seconds with a UDP datagram
 \texttt{[MOTD]}\emph{motd}\texttt{[/MOTD][AD]}\emph{port}\texttt{[/AD]} sent to the multicast group
 \texttt{224.0.2.60}, port 4445. \src{net\_lan.c} is the listener side, vanilla's \java{ThreadLanServerFind} and
-\java{LanServerList}. SlopCraft can join LAN worlds but cannot open its own world to LAN.
+\java{LanServerList}. SlopCraft can join LAN worlds but cannot yet open its own world to LAN; what exists of the
+server side is described in Section~\ref{sec:net-hosting}.
 
 \texttt{lan\_detector\_start} opens a UDP socket with \texttt{SO\_REUSEADDR} (and \texttt{SO\_REUSEPORT} where it
 exists, so several clients on one machine can listen), binds it to port 4445 on every interface as
@@ -266,6 +267,69 @@ or a second \texttt{[/MOTD]}, makes the message invalid. The address is the send
 the advertised port. A new address is added (up to 64) and marks the list as updated; a repeated one only
 refreshes its last-seen time. Leaving the screen drops the group membership and closes the socket. Failing to bind
 or to join is logged, and the LAN section then simply stays in its scanning state.
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Server resource packs}
+\label{sec:net-resourcepacks}
+
+A server may send \java{SPacketResourcePackSend} with a URL and a SHA-1 hash. \texttt{handle\_resource\_pack} in
+\src{net\_client.c} is a port of \java{NetHandlerPlayClient.handleResourcePack}. The URL is validated first, as
+\java{validateResourcePackUrl} does: the scheme must be \texttt{http}, \texttt{https} or \texttt{level}, and a
+\texttt{level://} URL that contains \texttt{..} or does not end in \texttt{/resources.zip} is refused. A refused URL
+answers \texttt{FAILED\_DOWNLOAD} and nothing else happens.
+
+A \texttt{level://} pack is URL-decoded and read from \texttt{<gamedir>/saves/}; it is the pack a world carries in
+its own save folder. Otherwise the per-server \java{ServerData.ServerResourceMode} decides: Enabled accepts
+immediately, Disabled declines, and Prompt shows the \java{GuiYesNo} of
+\texttt{multiplayer.texturePrompt.line1} and \texttt{line2}. The answer sets the mode and is written back into
+\src{servers.dat} for that entry, exactly as \java{ServerList.saveSingleServer} does.
+
+The four replies are \java{CPacketResourcePackStatus.Action}: \texttt{SUCCESSFULLY\_LOADED}, \texttt{DECLINED},
+\texttt{FAILED\_DOWNLOAD} and \texttt{ACCEPTED}, sent in vanilla's order --- \texttt{ACCEPTED} when the pack is
+taken, then \texttt{SUCCESSFULLY\_LOADED} or \texttt{FAILED\_DOWNLOAD} once it has been applied or has failed. An
+applied pack is stacked above every pack the player selected and is deliberately not a repository entry, so it
+never appears in the resource pack screen; that mirrors \java{ResourcePackRepository.serverPackInstance}.
+
+\begin{deviation}{no pack downloads over HTTP}
+There is no HTTP client and no TLS in this project, so \texttt{http://} and \texttt{https://} packs are answered
+\texttt{FAILED\_DOWNLOAD} instead of being fetched and hash-checked. That is a reply vanilla also sends when a
+download fails, so nothing invalid reaches the server, but a server that requires its pack will kick the player.
+\texttt{level://} packs work.
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Hosting}
+\label{sec:net-hosting}
+
+\src{server.h} describes the whole 1.12.2 server --- the integrated server a LAN world runs and the dedicated
+server --- and names the file each part belongs in. What is implemented today is \src{server\_net.c}: the listening
+socket, the connection list, and the two handlers a client meets before it logs in.
+
+\texttt{server\_listen} binds a given address (empty for every interface, which is vanilla's blank
+\texttt{server-ip}) and a port, and puts the socket in non-blocking mode. \texttt{server\_network\_tick} is the
+whole network loop: it accepts everything waiting, polls each connection through the same \java{NetworkManager}
+framing the client uses, and drops the closed ones. Connections start in the handshake state.
+
+\java{NetHandlerHandshakeTCP} reads the protocol version, the address the client typed, the port and the requested
+next state; state 1 moves to status, state 2 to login, and anything else closes the connection as vanilla's
+``Invalid intention'' does. A login attempt whose protocol is not 340 is disconnected with
+\texttt{multiplayer.disconnect.outdated\_client} or \texttt{outdated\_server}, carrying \texttt{1.12.2}.
+
+\java{NetHandlerStatusServer} answers one \java{SPacketServerInfo} carrying the \java{ServerStatusResponse} JSON
+--- version name and protocol, player count and maximum, and the MOTD as a text component --- then echoes
+\java{SPacketPong} with the client's own timestamp and closes. A second status request on one connection closes it,
+as vanilla's \texttt{handled} flag does. This is enough for the server to appear in a real client's server list.
+
+Offline UUIDs are \java{UUID.nameUUIDFromBytes}(\texttt{"OfflinePlayer:"} + name): MD5 with the version~3 and
+variant~2 bits forced, which \src{server\_net.c} implements directly. \src{tests/test\_server.c} drives all of
+this over a real socket and checks the MD5 against the RFC~1321 vectors.
+
+\begin{deviation}{joining a SlopCraft server}
+A client that reaches the login state is disconnected with a message saying joining is not available yet.
+Everything from \java{NetHandlerLoginServer.tryAcceptPlayer} onwards --- the player list, the play handler, the
+chunk map, the entity tracker, the server-side windows, \src{server.properties} and the operator and ban lists ---
+is not written.
+\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The wire format}

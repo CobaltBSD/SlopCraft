@@ -1,0 +1,26 @@
+40 cmd gamemode 0
+42 cmd give @p log 4 0
+43 cmd give @p log 4 2
+44 cmd give @p log 4 1
+50 mouse 427 155
+52 key 18
+60 mouse 478 214
+62 down 0
+63 up 0
+70 mouse 354 114
+72 down 0
+73 up 0
+80 mouse 82 160
+82 down 0
+83 up 0
+90 mouse 154 160
+95 shot rb1.png
+100 down 1
+101 up 1
+110 shot rb2.png
+115 mouse 160 170
+120 shot rb3.png
+122 down 0
+123 up 0
+130 shot rb4.png
+140 quit

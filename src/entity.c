@@ -4,6 +4,8 @@
  * (items, falling blocks, primed TNT) and the renderer accessor dispatch. */
 #include "entity_internal.h"
 #include "village.h"
+#include "options.h"   /* render distance = the integrated server's view distance (EntityTracker) */
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
 typedef struct EntityList {
     Entity **items; int count, cap; int next_id;
@@ -12,6 +14,9 @@ typedef struct EntityList {
 
 EventHooks g_event_hooks;
 ItemStack g_entity_empty_stack;
+/* Entity.nextEntityID: the Entity constructor (entity_init) hands out the id from one counter shared by every world
+ * (ids start at 1 here because 0 means "none" in several accessors). EntitySquid seeds its Random with 1 + id. */
+static int g_next_entity_id;
 
 void dimension_entity_in_portal(Entity *e, int x, int y, int z);  /* dimension.c (lead) */
 void player_try_pickup(Player *p, Entity *item);                   /* player.c */
@@ -83,7 +88,7 @@ Entity *world_add_entity(World *w, Entity *e) {
         l->cap = l->cap ? l->cap * 2 : 64;
         l->items = xrealloc(l->items, sizeof(Entity *) * (size_t)l->cap);
     }
-    e->id = ++l->next_id;
+    if (!e->id) e->id = ++g_next_entity_id;   /* normally already set by entity_init (Entity.nextEntityID) */
     e->world = w;
     e->chunk_x = floor_i(e->posX) >> 4;   /* Chunk.addEntity: chunkCoordX / chunkCoordZ */
     e->chunk_z = floor_i(e->posZ) >> 4;
@@ -195,10 +200,13 @@ void entity_free(Entity *e) {
         nbt_free(lv->shoulder[0]);
         nbt_free(lv->shoulder[1]);
         free(lv->combat);
+        for (int i = 0; i < ATTR_COUNT; i++) free(lv->attr[i].mods);
         free(lv);
     }
     nbt_free(e->raw_nbt);
     free(e->custom_name);
+    free(e->item_owner);
+    free(e->item_thrower);
     free(e->data);
     free(e);
 }
@@ -316,7 +324,9 @@ Entity *world_entity_by_uuid(World *w, int64_t most, int64_t least) {
 
 /* entity solid boxes (boats, shulkers, minecarts vs other entities) */
 void entity_collect_collision_boxes(World *w, Entity *except, AABB area, BoxList *out) {
-    if (!w || !w->entities) return;
+    /* World.getCollisionBoxes(entity, box) adds entity boxes only for a non-null entity (audit: particle moves and
+     * the spawn egg's getYOffset, which pass null, hit boats and shulkers) */
+    if (!w || !w->entities || !except) return;
     EntityList *l = w->entities;
     AABB grown = aabb_grow(area, 0.25, 0.25, 0.25);
     for (int i = 0; i < l->count; i++) {
@@ -346,6 +356,32 @@ void world_spawn_particle(World *w, int type, double x, double y, double z, doub
     if (g_event_hooks.spawn_particle) g_event_hooks.spawn_particle(g_event_hooks.ctx, w, type, x, y, z, vx, vy, vz, param);
 }
 
+/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed, param) as the client sees it: players within 32
+ * blocks get SPacketParticles, and NetHandlerPlayClient.handleParticles spawns count particles at gaussian offsets
+ * (dx, dy, dz) with gaussian speeds, or one particle moving by speed * (dx, dy, dz) when count is 0. The offsets come
+ * from the client's own Random (a separate stream here), so the world random is untouched. */
+void world_server_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz,
+                            double speed, int param) {
+    static JRandom client_rand;
+    static int init;
+    if (!init) { jr_seed(&client_rand, 0x5DEECE66DLL ^ 1234567LL); init = 1; }
+    if (!w || w->is_remote) return;
+    int near = 0;
+    for (int i = 0; i < world_entity_count(w) && !near; i++) {
+        Entity *p = world_entity_at(w, i);
+        if (p->kind != ENT_PLAYER) continue;
+        double ex = p->posX - x, ey = p->posY - y, ez = p->posZ - z;
+        near = ex * ex + ey * ey + ez * ez <= 1024.0;
+    }
+    if (!near) return;
+    if (count == 0) { world_spawn_particle(w, type, x, y, z, speed * dx, speed * dy, speed * dz, param); return; }
+    for (int i = 0; i < count; i++) {
+        double ox = jr_next_gaussian(&client_rand) * dx, oy = jr_next_gaussian(&client_rand) * dy, oz = jr_next_gaussian(&client_rand) * dz;
+        double vx = jr_next_gaussian(&client_rand) * speed, vy = jr_next_gaussian(&client_rand) * speed, vz = jr_next_gaussian(&client_rand) * speed;
+        world_spawn_particle(w, type, x + ox, y + oy, z + oz, vx, vy, vz, param);
+    }
+}
+
 void entity_play_sound(Entity *e, const char *sound, float volume, float pitch) {
     if (!sound || e->silent) return;
     int cat = SC_NEUTRAL;
@@ -357,6 +393,7 @@ void entity_play_sound(Entity *e, const char *sound, float volume, float pitch) 
 /* ------------------------------------------------------------------ base entity */
 void entity_init(Entity *e, World *w, EntityKind kind) {
     memset(e, 0, sizeof *e);
+    e->id = ++g_next_entity_id;
     e->kind = kind;
     e->world = w;
     e->width = 0.6f;
@@ -405,6 +442,14 @@ void entity_set_position(Entity *e, double x, double y, double z) {
 void entity_set_rotation(Entity *e, float yaw, float pitch) {
     e->rotationYaw = fmodf(yaw, 360.0f);
     e->rotationPitch = fmodf(pitch, 360.0f);
+}
+
+/* Entity.setRenderYawOffset: a no-op for non-living entities, EntityLivingBase stores renderYawOffset, and
+ * EntitySilverfish / EntityEndermite also turn their body (rotationYaw = f) */
+void entity_set_render_yaw_offset(Entity *e, float f) {
+    if (!e->lv) return;
+    if (entity_is_type(e, "silverfish") || entity_is_type(e, "endermite")) e->rotationYaw = f;
+    e->renderYawOffset = f;
 }
 
 void entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch) {
@@ -599,7 +644,42 @@ static int hostile_swim_sounds(const Entity *e) {
     return !entity_is_type(e, "slime") && !entity_is_type(e, "magma_cube") && !entity_is_type(e, "ghast");
 }
 
+/* Entity.doWaterSplashEffect: volume from the controlling passenger's motion when ridden (x0.9) */
+void entity_do_water_splash(Entity *e) {
+    Entity *drv = e->passenger_count > 0 ? entity_controlling_passenger(e) : NULL;
+    Entity *m = drv ? drv : e;
+    float f = (float)sqrt(m->motionX * m->motionX * 0.20000000298023224 + m->motionY * m->motionY + m->motionZ * m->motionZ * 0.20000000298023224) * (drv ? 0.9f : 0.2f);
+    if (f > 1.0f) f = 1.0f;
+    const char *snd = e->kind == ENT_PLAYER ? "entity.player.splash"
+                    : hostile_swim_sounds(e) ? "entity.hostile.splash" : "entity.generic.splash";
+    entity_play_sound(e, snd, f, 1.0f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
+    float fy = (float)floor_i(e->bb.minY);
+    for (int i = 0; (float)i < 1.0f + e->width * 20.0f; i++) {
+        float a = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
+        float b = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
+        world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + a, fy + 1.0f, e->posZ + b, e->motionX, e->motionY - jr_next_float(&e->rand) * 0.2f, e->motionZ, 0);
+    }
+    for (int i = 0; (float)i < 1.0f + e->width * 20.0f; i++) {
+        float a = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
+        float b = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
+        world_spawn_particle(e->world, PT_WATER_SPLASH, e->posX + a, fy + 1.0f, e->posZ + b, e->motionX, e->motionY, e->motionZ, 0);
+    }
+}
+
 int entity_handle_water_movement(Entity *e) {
+    /* EntityXPOrb.handleWaterMovement: only the flow push (inWater stays false) */
+    if (e->kind == ENT_XP_ORB) return handle_material_acceleration(e->world, e->bb, &MAT_WATER, e);
+    /* EntityItem.handleWaterMovement: the whole box, a splash on entering, no fall distance or fire reset (audit: the
+     * generic handler was used) */
+    if (e->kind == ENT_ITEM) {
+        if (handle_material_acceleration(e->world, e->bb, &MAT_WATER, e)) {
+            if (!e->inWater && (e->ticksExisted > 1 || e->first_update_done)) entity_do_water_splash(e);
+            e->inWater = 1;
+        } else {
+            e->inWater = 0;
+        }
+        return e->inWater;
+    }
     if (e->riding && e->riding->type && e->riding->kind == ENT_VEHICLE && entity_is_type(e->riding, "boat")) {
         e->inWater = 0;
         return 0;
@@ -607,27 +687,7 @@ int entity_handle_water_movement(Entity *e) {
     AABB bb = aabb_grow(e->bb, 0.0, -0.4f, 0.0);
     bb = aabb_grow(bb, -0.001, -0.001, -0.001);
     if (handle_material_acceleration(e->world, bb, &MAT_WATER, e)) {
-        if (!e->inWater && e->ticksExisted > 1) {
-            /* Entity.doWaterSplashEffect: volume from the controlling passenger's motion when ridden (x0.9) */
-            Entity *drv = e->passenger_count > 0 ? entity_controlling_passenger(e) : NULL;
-            Entity *m = drv ? drv : e;
-            float f = (float)sqrt(m->motionX * m->motionX * 0.20000000298023224 + m->motionY * m->motionY + m->motionZ * m->motionZ * 0.20000000298023224) * (drv ? 0.9f : 0.2f);
-            if (f > 1.0f) f = 1.0f;
-            const char *snd = e->kind == ENT_PLAYER ? "entity.player.splash"
-                            : hostile_swim_sounds(e) ? "entity.hostile.splash" : "entity.generic.splash";
-            entity_play_sound(e, snd, f, 1.0f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
-            float fy = (float)floor_i(e->bb.minY);
-            for (int i = 0; (float)i < 1.0f + e->width * 20.0f; i++) {
-                float a = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
-                float b = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
-                world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + a, fy + 1.0f, e->posZ + b, e->motionX, e->motionY - jr_next_float(&e->rand) * 0.2f, e->motionZ, 0);
-            }
-            for (int i = 0; (float)i < 1.0f + e->width * 20.0f; i++) {
-                float a = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
-                float b = (jr_next_float(&e->rand) * 2.0f - 1.0f) * e->width;
-                world_spawn_particle(e->world, PT_WATER_SPLASH, e->posX + a, fy + 1.0f, e->posZ + b, e->motionX, e->motionY, e->motionZ, 0);
-            }
-        }
+        if (!e->inWater && (e->ticksExisted > 1 || e->first_update_done)) entity_do_water_splash(e);   /* !firstUpdate */
         e->fallDistance = 0.0f;
         e->inWater = 1;
         e->fire = 0;
@@ -826,7 +886,8 @@ void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
         e->motionX = e->motionY = e->motionZ = 0.0;
     }
     double odx = dx, ody = dy, odz = dz;
-    if (e->onGround && entity_is_sneaking(e) && e->kind == ENT_PLAYER) {
+    /* only MoverType.SELF / PLAYER moves stop at edges (audit: pistons and shulker boxes did too) */
+    if ((move_type == 0 || move_type == 1) && e->onGround && entity_is_sneaking(e) && e->kind == ENT_PLAYER) {
         while (dx != 0.0 && collisions_empty(e, aabb_offset(e->bb, dx, -e->stepHeight, 0.0))) { dx = sneak_step(dx); odx = dx; }
         while (dz != 0.0 && collisions_empty(e, aabb_offset(e->bb, 0.0, -e->stepHeight, dz))) { dz = sneak_step(dz); odz = dz; }
         while (dx != 0.0 && dz != 0.0 && collisions_empty(e, aabb_offset(e->bb, dx, -e->stepHeight, dz))) {
@@ -933,7 +994,9 @@ void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
     }
     entity_do_block_collisions(e);
     if (e->isDead) return;
-    int wet = e->kind == ENT_PLAYER ? e->inWater : entity_is_wet(e);
+    /* Entity.move: isWet (water or rain at the feet / head) for every entity (audit: players only counted water);
+     * isBurning excludes fire-immune entities */
+    int wet = entity_is_wet(e);
     if (world_is_flammable_within(w, aabb_grow(e->bb, -0.001, -0.001, -0.001))) {
         if (!e->isImmuneToFire) entity_attack(e, DMG_IN_FIRE, 1.0f);   /* Entity.dealFireDamage(1) */
         if (!wet) {
@@ -943,11 +1006,9 @@ void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
     } else if (e->fire <= 0) {
         e->fire = e->kind == ENT_PLAYER ? -20 : -1;
     }
-    if (wet && e->fire > 0) {
-        if (e->kind == ENT_PLAYER)
-            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.extinguish_fire", SC_PLAYERS, 0.7f, 1.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.4f);
-        else
-            entity_play_sound(e, "entity.generic.extinguish_fire", 0.7f, 1.6f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
+    if (wet && !e->isImmuneToFire && e->fire > 0) {
+        /* Entity.playSound with the entity's own Random (audit: players drew from World.rand) */
+        entity_play_sound(e, "entity.generic.extinguish_fire", 0.7f, 1.6f + (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.4f);
         e->fire = e->kind == ENT_PLAYER ? -20 : -1;
     }
 }
@@ -1196,15 +1257,17 @@ void entity_base_update(Entity *e) {
         if (e->lv) entity_attack(e, DMG_OUT_OF_WORLD, 4.0f);
         else entity_set_dead(e);
     }
+    e->first_update_done = 1;   /* Entity.firstUpdate = false */
 }
 
 void entity_set_dead(Entity *e) {
     if (!e) return;
     if (e->type) {
         const EntityVT *vt = entity_vt(e);
-        if (vt->set_dead) { vt->set_dead(e); return; }
+        if (vt->set_dead) { vt->set_dead(e); sb_entity_removed(e); return; }
     }
     e->isDead = 1;
+    sb_entity_removed(e);   /* ServerWorldEventHandler.onEntityRemoved -> Scoreboard.removeEntity (commands agent) */
 }
 
 /* Entity.applyEntityCollision */
@@ -1936,13 +1999,119 @@ static void tick_one(World *w, Entity *e) {
     }
 }
 
+/* ------------------------------------------------------------------ EntityTracker (integrated server -> local client)
+ * The single-player client only sees what the in-process server's EntityTracker sends it. EntityTracker.track gives each
+ * class a range (the first matching instanceof), capped by PlayerList.getEntityViewDistance() = view distance * 16 - 16,
+ * and EntityTrackerEntry.updatePlayerEntity starts tracking an entity once it is inside that range on both horizontal
+ * axes (a square, EntityTrackerEntry.isVisibleTo) and its chunk is watched by the player (or it forces its spawn: leash
+ * knots), and stops as soon as it leaves the range. The test runs when the entity was just added, when it moved more
+ * than 4 blocks since its last test, or when the player did (EntityTracker.tick). Lightning is not tracked: it is sent
+ * once to players within 512 blocks (WorldServer.addWeatherEffect). Entities the tracker does not know are never sent.
+ * Only drawing depends on it here (entity_client_tracked); the single entity copy is the server's. */
+static int tracking_range(const Entity *e) {
+    if (e->kind == ENT_PLAYER) return 512;
+    if (!e->type || (e->type->flags & ETF_UNKNOWN)) return 0;
+    static const struct { const char *n; int r; } T[] = {
+        {"fishing_bobber", 64}, {"arrow", 64}, {"spectral_arrow", 64}, {"small_fireball", 64}, {"fireball", 64},
+        {"wither_skull", 64}, {"dragon_fireball", 64}, {"snowball", 64}, {"llama_spit", 64}, {"ender_pearl", 64},
+        {"eye_of_ender_signal", 64}, {"egg", 64}, {"potion", 64}, {"xp_bottle", 64}, {"fireworks_rocket", 64}, {"item", 64},
+        {"minecart", 80}, {"chest_minecart", 80}, {"furnace_minecart", 80}, {"tnt_minecart", 80}, {"hopper_minecart", 80},
+        {"spawner_minecart", 80}, {"commandblock_minecart", 80}, {"boat", 80}, {"squid", 64}, {"wither", 80},
+        {"shulker_bullet", 80}, {"bat", 80}, {"ender_dragon", 160}, {"tnt", 160}, {"falling_block", 160},
+        {"painting", 160}, {"item_frame", 160}, {"leash_knot", 160}, {"armor_stand", 160}, {"xp_orb", 160},
+        {"area_effect_cloud", 160}, {"ender_crystal", 256}, {"evocation_fangs", 160},
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (entity_is_type(e, T[i].n)) return T[i].r;
+    return (e->type->flags & ETF_LIVING) ? 80 : 0;   /* IAnimals: every other mob */
+}
+
+static void tracker_update(Entity *e, Entity *pl, int view) {
+    int range = tracking_range(e), max = view * 16 - 16;
+    if (range > max) range = max;
+    double dx = pl->posX - e->posX, dz = pl->posZ - e->posZ;
+    int visible = range > 0 && dx >= -range && dx <= range && dz >= -range && dz <= range;
+    if (visible && e->tracked == 0) {
+        int pcx = floor_i(pl->posX) >> 4, pcz = floor_i(pl->posZ) >> 4;
+        int watched = abs(e->chunk_x - pcx) <= view && abs(e->chunk_z - pcz) <= view && world_is_chunk_loaded(e->world, e->chunk_x, e->chunk_z);
+        if (watched || entity_is_type(e, "leash_knot")) e->tracked = 1;
+    } else if (!visible && e->tracked) {
+        e->tracked = 0;
+    }
+}
+
+/* EntityTracker.tick for the local player (after the entity updates, like MinecraftServer.updateTimeLightAndEntities) */
+static void tracker_tick(World *w) {
+    Entity *pl = NULL;
+    for (int i = 0; i < world_entity_count(w) && !pl; i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_PLAYER && e->player) pl = e;
+    }
+    if (!pl) return;
+    int view = g_options.render_distance;   /* IntegratedServer: PlayerList.setViewDistance(renderDistanceChunks) */
+    if (view < 2) view = 2;
+    int player_moved = !pl->track_init || (pl->posX - pl->track_x) * (pl->posX - pl->track_x) + (pl->posY - pl->track_y) *
+                       (pl->posY - pl->track_y) + (pl->posZ - pl->track_z) * (pl->posZ - pl->track_z) > 16.0;
+    if (player_moved) { pl->track_init = 1; pl->track_x = pl->posX; pl->track_y = pl->posY; pl->track_z = pl->posZ; }
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e == pl || e->isDead) continue;
+        if (entity_is_type(e, "lightning_bolt")) {       /* sendToAllNearExcept(512) at spawn */
+            if (!e->track_init) {
+                double dx = pl->posX - e->posX, dy = pl->posY - e->posY, dz = pl->posZ - e->posZ;
+                e->tracked = dx * dx + dy * dy + dz * dz < 512.0 * 512.0;
+                e->track_init = 1;
+            }
+            continue;
+        }
+        double mx = e->posX - e->track_x, my = e->posY - e->track_y, mz = e->posZ - e->track_z;
+        int moved = !e->track_init || mx * mx + my * my + mz * mz > 16.0;
+        if (moved) { e->track_init = 1; e->track_x = e->posX; e->track_y = e->posY; e->track_z = e->posZ; }
+        if (moved || player_moved) tracker_update(e, pl, view);
+    }
+}
+
+int entity_client_tracked(const Entity *e) {
+    if (!e || !e->world || e->world->is_remote || e->kind == ENT_PLAYER) return 1;
+    return e->tracked == 1;
+}
+
+/* EntityLivingBase.onItemPickup: SPacketCollectItem to the players tracking the collected entity. The client
+ * (NetHandlerPlayClient.handleCollectItem) plays the pickup sound at the entity with its own Random (orbs: 0.1,
+ * (a - b) * 0.35 + 0.9; items and arrows: 0.2, (a - b) * 1.4 + 2.0), flies the ParticleItemPickup to the collector and
+ * removes the entity from its world, so an item the server keeps (a villager's partial pickup) stays invisible until
+ * the tracker sends it again. audit: the sound was played at the collector from World.rand, and mobs made none */
+void entity_on_item_pickup(Entity *collector, Entity *item, int amount) {
+    static JRandom av;
+    static int init;
+    if (!init) { jr_seed(&av, 0x5DEECE66DLL ^ 424242LL); init = 1; }
+    if (!collector || !item || item->isDead || !item->world || item->world->is_remote) return;
+    if (!entity_client_tracked(item)) return;
+    World *w = item->world;
+    if (item->kind == ENT_XP_ORB)
+        world_play_sound(w, NULL, item->posX, item->posY, item->posZ, "entity.experience_orb.pickup", SC_PLAYERS, 0.1f,
+                         (jr_next_float(&av) - jr_next_float(&av)) * 0.35f + 0.9f);
+    else
+        world_play_sound(w, NULL, item->posX, item->posY, item->posZ, "entity.item.pickup", SC_PLAYERS, 0.2f,
+                         (jr_next_float(&av) - jr_next_float(&av)) * 1.4f + 2.0f);
+    /* ParticleItemPickup (particles.c): vx = collector id, param = the packet's amount */
+    world_spawn_particle(w, PT_ITEM_TAKE, item->posX, item->posY, item->posZ, (double)collector->id, 0, 0, amount);
+    item->tracked = 2;
+}
+
 void world_tick_entities(World *w) {
     if (w->is_remote) { entity_net_tick_remote(w); return; }   /* client world: server-driven entities (entity_net.c) */
     world_spawn_tick(w);
     village_tick(w);
+    /* World.updateEntities: the weather effects (lightning bolts) tick before every other entity (audit: they ticked in
+     * entity-list order) */
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
-        if (e->kind == ENT_PLAYER || !e->type) continue;
+        if (e->kind == ENT_PLAYER || !e->type || !entity_is_type(e, "lightning_bolt")) continue;
+        if (!e->isDead) tick_one(w, e);
+    }
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_PLAYER || !e->type || entity_is_type(e, "lightning_bolt")) continue;
         if (e->riding) {
             if (!e->riding->isDead && entity_is_passenger_of(e, e->riding)) continue;
             entity_dismount(e);
@@ -1956,6 +2125,7 @@ void world_tick_entities(World *w) {
         entity_player_tick_extras(e->player);
     }
     world_remove_dead_entities(w);
+    tracker_tick(w);
 }
 
 /* ------------------------------------------------------------------ ray tracing (EntityRenderer.getMouseOver) */
@@ -2036,6 +2206,18 @@ Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stac
     return world_add_entity(w, e);
 }
 
+void entity_item_set_owner(Entity *e, const char *name) {
+    if (!e) return;
+    free(e->item_owner);
+    e->item_owner = name ? xstrdup(name) : NULL;
+}
+
+void entity_item_set_thrower(Entity *e, const char *name) {
+    if (!e) return;
+    free(e->item_thrower);
+    e->item_thrower = name ? xstrdup(name) : NULL;
+}
+
 void world_spawn_item(World *w, double x, double y, double z, ItemStack stack) {
     if (stack_empty(&stack)) return;
     Entity *e = entity_spawn_item(w, x, y, z, stack);
@@ -2048,43 +2230,51 @@ void entity_drop_item(Entity *e, ItemStack stack, float y_offset) {
     it->pickupDelay = 10;
 }
 
-static void item_merge_nearby(Entity *e) {
-    World *w = e->world;
-    AABB area = aabb_grow(e->bb, 0.5, 0.0, 0.5);
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *o = world_entity_at(w, i);
-        if (o == e || o->kind != ENT_ITEM || o->isDead || !aabb_intersects(o->bb, area)) continue;
-        if (e->isDead || e->pickupDelay == 32767 || o->pickupDelay == 32767 || e->age == -32768 || o->age == -32768) continue;
-        if (!stack_can_merge(&o->item, &e->item)) continue;
-        int max = stack_max_size(&o->item);
-        if (o->item.count < e->item.count) continue;
-        if (o->item.count + e->item.count > max) continue;
-        o->item.count += e->item.count;
-        o->pickupDelay = e->pickupDelay > o->pickupDelay ? e->pickupDelay : o->pickupDelay;
-        o->age = e->age < o->age ? e->age : o->age;
-        e->item.count = 0;
-        e->isDead = 1;
-    }
+/* EntityItem.combineItems(other): this stack joins the other one; when the other is smaller it tries the reverse
+ * (audit: the reverse direction was missing, so a larger stack never absorbed a smaller neighbour) */
+static int item_combine(Entity *e, Entity *o) {
+    if (o == e || !entity_is_alive(o) || !entity_is_alive(e)) return 0;
+    if (e->pickupDelay == 32767 || o->pickupDelay == 32767 || e->age == -32768 || o->age == -32768) return 0;
+    if (!stack_can_merge(&o->item, &e->item)) return 0;
+    if (o->item.count < e->item.count) return item_combine(o, e);
+    if (o->item.count + e->item.count > stack_max_size(&o->item)) return 0;
+    o->item.count += e->item.count;
+    o->pickupDelay = e->pickupDelay > o->pickupDelay ? e->pickupDelay : o->pickupDelay;
+    o->age = e->age < o->age ? e->age : o->age;
+    entity_set_dead(e);
+    return 1;
 }
 
+static int item_filter_any(Entity *o, void *ctx) { (void)ctx; return o->kind == ENT_ITEM; }
+
+/* EntityItem.searchForOtherItemsNearby: every EntityItem in the box grown by 0.5 horizontally (itself included) */
+static void item_merge_nearby(Entity *e) {
+    Entity *list[256];
+    int n = world_entities_in_aabb(e->world, NULL, aabb_grow(e->bb, 0.5, 0.0, 0.5), item_filter_any, NULL, list, 256);
+    for (int i = 0; i < n; i++) item_combine(e, list[i]);
+}
+
+/* EntityItem.onUpdate (audit: Entity.onUpdate ran after the movement instead of first, the lava bounce drew from
+ * World.rand, the merge was one-sided and the generic water handler was used) */
 static void tick_item(Entity *e) {
     World *w = e->world;
-    if (stack_empty(&e->item)) { e->isDead = 1; return; }
-    if (e->ride_cooldown > 0) e->ride_cooldown--;
+    if (stack_empty(&e->item)) { entity_set_dead(e); return; }
+    entity_base_update(e);   /* super.onUpdate(): Entity.onEntityUpdate (water, fire, lava, void) */
     if (e->pickupDelay > 0 && e->pickupDelay != 32767) e->pickupDelay--;
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
+    double mx0 = e->motionX, my0 = e->motionY, mz0 = e->motionZ;
     if (!e->no_gravity) e->motionY -= (double)0.04f;
-    e->noClip = entity_push_out_of_blocks(e, e->posX, (e->bb.minY + e->bb.maxY) / 2.0, e->posZ);
+    e->noClip = w->is_remote ? 0 : entity_push_out_of_blocks(e, e->posX, (e->bb.minY + e->bb.maxY) / 2.0, e->posZ);
     entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
     int moved = (int)e->prevPosX != (int)e->posX || (int)e->prevPosY != (int)e->posY || (int)e->prevPosZ != (int)e->posZ;
     if (moved || e->ticksExisted % 25 == 0) {
         if (blk_material(world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ))) == &MAT_LAVA) {
             e->motionY = (double)0.2f;
-            e->motionX = (double)((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f);
-            e->motionZ = (double)((jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f);
-            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.burn", SC_NEUTRAL, 0.4f, 2.0f + jr_next_float(&w->rand) * 0.4f);
+            e->motionX = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+            e->motionZ = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+            entity_play_sound(e, "entity.generic.burn", 0.4f, 2.0f + jr_next_float(&e->rand) * 0.4f);
         }
-        item_merge_nearby(e);
+        if (!w->is_remote) item_merge_nearby(e);
     }
     float slip = 0.98f;
     if (e->onGround) slip = bs_block(world_get_state(w, floor_i(e->posX), floor_i(e->bb.minY) - 1, floor_i(e->posZ)))->slipperiness * 0.98f;
@@ -2094,24 +2284,19 @@ static void tick_item(Entity *e) {
     if (e->onGround) e->motionY *= -0.5;
     if (e->age != -32768) e->age++;
     entity_handle_water_movement(e);
-    if (e->age >= 6000) e->isDead = 1;
-    if (stack_empty(&e->item)) e->isDead = 1;
-    /* Entity.onEntityUpdate fire / lava / void (EntityItem calls super.onUpdate first) */
-    if (e->fire > 0) {
-        if (e->isImmuneToFire) { e->fire -= 4; if (e->fire < 0) e->fire = 0; }
-        else { if (e->fire % 20 == 0) entity_attack(e, DMG_ON_FIRE, 1.0f); e->fire--; }
-    }
-    /* setOnFireFromLava: nothing for fire-immune entities */
-    if (!e->isDead && entity_is_in_lava(e) && !e->isImmuneToFire) { entity_attack(e, DMG_LAVA, 4.0f); entity_set_fire(e, 15); }
+    double dx = e->motionX - mx0, dy = e->motionY - my0, dz = e->motionZ - mz0;
+    if (!w->is_remote && dx * dx + dy * dy + dz * dz > 0.01) e->isAirBorne = 1;
+    if (!w->is_remote && e->age >= 6000) entity_set_dead(e);
 }
 
+/* EntityItem.attackEntityFrom (health is an int: (int)((float)health - f)) */
 static int item_attack_from(Entity *e, const DamageSource *s, float amount) {
     if (e->world && e->world->is_remote) return 0;   /* EntityItem.attackEntityFrom: server only */
-    if (e->invulnerable && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (!stack_empty(&e->item) && e->item.id == 399 && (s->flags & DS_EXPLOSION)) return 0;   /* nether star */
-    if (ds_is_fire(s) && e->isImmuneToFire) return 0;
-    e->health -= amount;
-    if (e->health <= 0.0f) e->isDead = 1;
+    e->velocity_changed = 1;
+    e->health = (float)(int)(e->health - amount);
+    if (e->health <= 0.0f) entity_set_dead(e);
     return 0;
 }
 
@@ -2123,16 +2308,21 @@ static void item_read(Entity *e, const Nbt *t) {
     e->health = (float)(int16_t)nbt_int(t, "Health", 0);
     e->age = (int16_t)nbt_int(t, "Age", 0);
     if (nbt_has(t, "PickupDelay")) e->pickupDelay = (int16_t)nbt_int(t, "PickupDelay", 0);
+    if (nbt_has(t, "Owner")) entity_item_set_owner(e, nbt_string(t, "Owner", ""));
+    if (nbt_has(t, "Thrower")) entity_item_set_thrower(e, nbt_string(t, "Thrower", ""));
     Nbt *it = nbt_get(t, "Item");
     stack_free(&e->item);
     e->item = it ? stack_from_nbt(it) : (ItemStack){0};
-    if (stack_empty(&e->item)) e->isDead = 1;
+    if (stack_empty(&e->item)) entity_set_dead(e);
 }
 
+/* EntityItem.writeEntityToNBT (audit: Owner / Thrower were not written and so were dropped on save) */
 static void item_write(Entity *e, Nbt *t) {
     nbt_set_int(t, TAG_SHORT, "Health", (int16_t)(int)e->health);
     nbt_set_int(t, TAG_SHORT, "Age", (int16_t)e->age);
     nbt_set_int(t, TAG_SHORT, "PickupDelay", (int16_t)e->pickupDelay);
+    if (e->item_thrower) nbt_set_string(t, "Thrower", e->item_thrower);
+    if (e->item_owner) nbt_set_string(t, "Owner", e->item_owner);
     if (!stack_empty(&e->item)) nbt_add(t, stack_to_nbt(&e->item, "Item"));
 }
 
@@ -2331,18 +2521,40 @@ const EntityVT FALLING_BLOCK_VT = {
 };
 
 /* ------------------------------------------------------------------ primed TNT */
-void entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter) {
-    (void)igniter;
+/* EntityTNTPrimed(world, x, y, z, placer): the launch angle from Math.random (audit: World.rand), fuse 80, and the
+ * placer (an EntityLivingBase) kept for Explosion.getExplosivePlacedBy: its kills are credited ("was blown up by") */
+static Entity *tnt_create(World *w, double x, double y, double z, Entity *placer) {
     Entity *e = entity_create(w, entity_type_by_name("minecraft:tnt"));
     entity_set_position(e, x, y, z);
-    float f = (float)(jr_next_double(&w->rand) * 6.2831854820251465);
+    float f = (float)(java_math_random() * 6.2831854820251465);
     e->motionX = (double)(-((float)sin(f)) * 0.02f);
     e->motionY = (double)0.2f;
     e->motionZ = (double)(-((float)cos(f)) * 0.02f);
     e->fuse = 80;
     e->prevPosX = x; e->prevPosY = y; e->prevPosZ = z;
+    if (placer && entity_is_living(placer) && e->data) ((TntData *)e->data)->placer_id = placer->id;
+    return e;
+}
+
+/* BlockTNT.explode / the dispenser: primed with the placer, plus the primed sound */
+void entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter) {
+    Entity *e = tnt_create(w, x, y, z, igniter);
     world_add_entity(w, e);
-    world_play_sound(w, NULL, x, y, z, "entity.tnt.primed", SC_BLOCKS, 1.0f, 1.0f);
+    world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.tnt.primed", SC_BLOCKS, 1.0f, 1.0f);
+}
+
+/* BlockTNT.onExplosionDestroy: the explosion's placer, fuse nextInt(80 / 4) + 80 / 8 from World.rand, no sound */
+void entity_spawn_tnt_chain(World *w, double x, double y, double z, Entity *placer) {
+    Entity *e = tnt_create(w, (double)(float)x, y, (double)(float)z, placer);
+    e->fuse = (int16_t)(jr_next_int_n(&w->rand, e->fuse / 4) + e->fuse / 8);
+    world_add_entity(w, e);
+}
+
+/* EntityTNTPrimed.getTntPlacedBy (NULL once the placer left the world) */
+Entity *entity_tnt_placer(Entity *tnt) {
+    if (!tnt || tnt->kind != ENT_TNT || !tnt->data || !tnt->world) return NULL;
+    int id = ((TntData *)tnt->data)->placer_id;
+    return id ? world_entity_by_id(tnt->world, id) : NULL;
 }
 
 static void tick_tnt(Entity *e) {

@@ -13,6 +13,8 @@
 #include "sound.h"
 #include "events.h"
 #include "options.h"
+#include "render_mobs.h"
+#include "model_entity_hostile.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +44,7 @@ static void standard_item_lighting(int on) {
     glLightfv(GL_LIGHT1, GL_DIFFUSE, dif);
     glLightfv(GL_LIGHT1, GL_AMBIENT, zero);
     glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
+    glShadeModel(GL_FLAT);              /* RenderHelper.enableStandardItemLighting: shadeModel(7424) */
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
 }
 
@@ -49,6 +52,14 @@ static float light_brightness(World *w, double x, double y, double z) {
     int packed = world_get_combined_light(w, floor_i(x), floor_i(y), floor_i(z), 0);
     uint32_t c = rw_lightmap_argb(packed);
     return (float)(((c >> 16 & 255) + (c >> 8 & 255) + (c & 255)) / 3) / 255.0f;
+}
+
+/* ItemRenderer.setLightmap: the lightmap at the eye position is a colour, not a grey level */
+static void light_rgb(World *w, double x, double y, double z, float *rgb) {
+    uint32_t c = rw_lightmap_argb(world_get_combined_light(w, floor_i(x), floor_i(y), floor_i(z), 0));
+    rgb[0] = (float)(c >> 16 & 255) / 255.0f;
+    rgb[1] = (float)(c >> 8 & 255) / 255.0f;
+    rgb[2] = (float)(c & 255) / 255.0f;
 }
 
 static void apply_display(const BakedModel *m, int slot, int left) {
@@ -149,101 +160,190 @@ static void render_held_item_first_person(Game *g, Player *p, float partial, int
     glPopMatrix();
 }
 
-void render_entities(World *w, Player *p, float partial, const Frustum *f) {
-    Entity *cam = &p->e;
-    double cx = cam->lastTickPosX + (cam->posX - cam->lastTickPosX) * partial;
-    double cy = cam->lastTickPosY + (cam->posY - cam->lastTickPosY) * partial;
-    double cz = cam->lastTickPosZ + (cam->posZ - cam->lastTickPosZ) * partial;
+/* ------------------------------------------------------------------ RenderEntityItem / RenderFallingBlock /
+ * RenderTNTPrimed, registered with the RenderManager (render_mobs.c) so they are drawn in entity-list order with the
+ * other entities, get their shadows (0.15 / 0.5 / 0.5) and can be drawn by ParticleItemPickup */
+static float rm_grey(void) { return (g_rm.light[0] + g_rm.light[1] + g_rm.light[2]) / 3.0f; }
+
+/* RenderEntityItem.doRender */
+static void item_entity_render(Entity *e, double x, double y, double z, float yaw, float partial) {
+    (void)yaw;
+    World *w = e->world ? e->world : g_rm.world;
+    const BakedModel *m = item_model_for(&e->item, NULL, w);
+    if (!m || stack_empty(&e->item)) return;
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glPushMatrix();
     glEnable(GL_NORMALIZE);
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
-        if (e->isDead || e->kind == ENT_PLAYER) continue;
-        double ex = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial - cx;
-        double ey = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial - cy;
-        double ez = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial - cz;
-        if (ex * ex + ey * ey + ez * ez > 64.0 * 64.0) continue;
-        if (!frustum_box_visible(f, (float)ex - 1, (float)ey - 1, (float)ez - 1, (float)ex + 1, (float)ey + 1, (float)ez + 1)) continue;
-        float bright = light_brightness(w, e->posX, e->posY + 0.1, e->posZ);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    standard_item_lighting(1);
+    float age = (float)e->age + partial;
+    float bob = mh_sin(age / 10.0f + e->hoverStart) * 0.1f + 0.1f;
+    float ground_y = m->has_display[1] ? m->display[1][7] : 1.0f;
+    glTranslatef((float)x, (float)y + bob + 0.25f * ground_y, (float)z);
+    glRotatef((age / 20.0f + e->hoverStart) * 57.295776f, 0, 1, 0);
+    int copies = e->item.count > 48 ? 5 : e->item.count > 32 ? 4 : e->item.count > 16 ? 3 : e->item.count > 1 ? 2 : 1;
+    /* random seeded with item id + metadata (187 for an empty stack) */
+    JRandom r;
+    jr_seed(&r, stack_empty(&e->item) ? 187 : (int64_t)(e->item.id + e->item.damage));
+    float gz = m->has_display[1] ? m->display[1][8] : 1.0f;
+    /* flat items: the copies are spread 0.09375 * ground scale apart along z, centred on the entity */
+    if (!m->gui_3d) glTranslatef(0.0f, 0.0f, -0.09375f * (float)(copies - 1) * 0.5f * gz);
+    float bright = rm_grey();
+    for (int k = 0; k < copies; k++) {
         glPushMatrix();
-        glTranslatef((float)ex, (float)ey, (float)ez);
-        if (e->kind == ENT_ITEM) {
-            const BakedModel *m = item_model_for(&e->item, NULL, w);
-            if (!m) { glPopMatrix(); continue; }
-            float age = (float)e->age + partial;
-            float bob = mh_sin(age / 10.0f + e->hoverStart) * 0.1f + 0.1f;
-            float ground_y = m->has_display[1] ? m->display[1][7] : 1.0f;
-            glTranslatef(0.0f, bob + 0.25f * ground_y, 0.0f);
-            glRotatef((age / 20.0f + e->hoverStart) * 57.295776f, 0, 1, 0);
-            int copies = e->item.count > 48 ? 5 : e->item.count > 32 ? 4 : e->item.count > 16 ? 3 : e->item.count > 1 ? 2 : 1;
-            /* RenderEntityItem.doRender: random seeded with item id + metadata (187 for an empty stack) */
-            JRandom r;
-            jr_seed(&r, stack_empty(&e->item) ? 187 : (int64_t)(e->item.id + e->item.damage));
-            float gz = m->has_display[1] ? m->display[1][8] : 1.0f;
-            /* flat items: the copies are spread 0.09375 * ground scale apart along z, centred on the entity */
-            if (!m->gui_3d) glTranslatef(0.0f, 0.0f, -0.09375f * (float)(copies - 1) * 0.5f * gz);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            standard_item_lighting(1);
-            for (int k = 0; k < copies; k++) {
-                glPushMatrix();
-                if (k > 0) {
-                    if (m->gui_3d) {
-                        float tx = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
-                        float ty = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
-                        float tz = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
-                        glTranslatef(tx, ty, tz);
-                    } else {
-                        float tx = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
-                        float ty = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
-                        glTranslatef(tx, ty, 0.0f);
-                    }
-                }
-                render_item_model(&e->item, NULL, w, 1, bright);
-                glPopMatrix();
-                if (!m->gui_3d) glTranslatef(0.0f, 0.0f, 0.09375f * gz);
-            }
-            standard_item_lighting(0);
-            glDisable(GL_BLEND);
-        } else if (e->kind == ENT_FALLING_BLOCK) {
-            glTranslatef(-0.5f, 0.0f, -0.5f);
-            int bx = floor_i(e->posX), by = floor_i(e->bb.maxY), bz = floor_i(e->posZ);
-            blockrender_model_immediate(e->fallTile, w, bx, by, bz, world_get_combined_light(w, bx, by, bz, 0), NULL, 1.0f);
-        } else if (e->kind == ENT_TNT) {
-            glTranslatef(0.0f, 0.5f, 0.0f);
-            float fuse = (float)e->fuse - partial + 1.0f;
-            if (fuse < 10.0f) {
-                float s = clampf(1.0f - fuse / 10.0f, 0.0f, 1.0f);
-                s = 1.0f + s * s * s * s * 0.3f;
-                glScalef(s, s, s);
-            }
-            glRotatef(-90.0f, 0, 1, 0);
-            glTranslatef(-0.5f, -0.5f, 0.5f);
-            glRotatef(90.0f, 0, 1, 0);
-            BState tnt = block_by_id(ID_TNT)->default_state;
-            int light = world_get_combined_light(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), 0);
-            blockrender_model_immediate(tnt, w, 0, 0, 0, light, NULL, 1.0f);
-            if (e->fuse / 5 % 2 == 0) {
-                glDisable(GL_TEXTURE_2D);
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_DST_ALPHA);
-                glColor4f(1.0f, 1.0f, 1.0f, (1.0f - (fuse / 100.0f)) * 0.8f);
-                glEnable(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset(-3.0f, -3.0f);
-                blockrender_model_immediate(tnt, w, 0, 0, 0, -1, NULL, (1.0f - (fuse / 100.0f)) * 0.8f);
-                glDisable(GL_POLYGON_OFFSET_FILL);
-                glDisable(GL_BLEND);
-                glEnable(GL_TEXTURE_2D);
-                glColor4f(1, 1, 1, 1);
-                glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+        if (k > 0) {
+            if (m->gui_3d) {
+                float tx = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+                float ty = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+                float tz = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+                glTranslatef(tx, ty, tz);
+            } else {
+                float tx = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
+                float ty = (jr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
+                glTranslatef(tx, ty, 0.0f);
             }
         }
+        render_item_model(&e->item, NULL, w, 1, bright);
         glPopMatrix();
+        if (!m->gui_3d) glTranslatef(0.0f, 0.0f, 0.09375f * gz);
     }
-    glDisable(GL_NORMALIZE);
+    glDisable(GL_BLEND);
+    glPopMatrix();
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
     glColor4f(1, 1, 1, 1);
 }
 
+/* RenderFallingBlock.doRender: model blocks only, and not once the same state stands at the entity's block */
+static void falling_block_render(Entity *e, double x, double y, double z, float yaw, float partial) {
+    (void)yaw; (void)partial;
+    World *w = e->world ? e->world : g_rm.world;
+    BState s = e->fallTile;
+    const Block *b = bs_block(s);
+    if (b->cls->render_type(b, s) != RENDER_MODEL) return;
+    if (w && world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ)) == s) return;
+    int bx = floor_i(e->posX), by = floor_i(e->bb.maxY), bz = floor_i(e->posZ);
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glPushMatrix();
+    glDisable(GL_LIGHTING);
+    /* translate(x - bx - 0.5, y - by, z - bz - 0.5) + the model at its block position = the model at x - 0.5 */
+    glTranslatef((float)(x - 0.5), (float)y, (float)(z - 0.5));
+    blockrender_model_immediate(s, w, bx, by, bz, w ? world_get_combined_light(w, bx, by, bz, 0) : 0xF000F0, NULL, 1.0f);
+    glEnable(GL_LIGHTING);
+    glPopMatrix();
+    glColor4f(1, 1, 1, 1);
+}
+
+/* RenderTNTPrimed.doRender: swells over the last 10 fuse ticks, white flash every other 5 ticks */
+static void tnt_render(Entity *e, double x, double y, double z, float yaw, float partial) {
+    (void)yaw;
+    World *w = e->world ? e->world : g_rm.world;
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glPushMatrix();
+    glTranslatef((float)x, (float)y + 0.5f, (float)z);
+    float fuse = (float)e->fuse - partial + 1.0f;
+    if (fuse < 10.0f) {
+        float s = clampf(1.0f - fuse / 10.0f, 0.0f, 1.0f);
+        s *= s;
+        s *= s;
+        s = 1.0f + s * 0.3f;
+        glScalef(s, s, s);
+    }
+    float flash = (1.0f - fuse / 100.0f) * 0.8f;
+    glRotatef(-90.0f, 0, 1, 0);
+    glTranslatef(-0.5f, -0.5f, 0.5f);
+    glRotatef(90.0f, 0, 1, 0);   /* BlockModelRenderer.renderModelBrightness */
+    BState tnt = block_by_id(ID_TNT)->default_state;
+    int light = w ? world_get_combined_light(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), 0) : 0xF000F0;
+    blockrender_model_immediate(tnt, w, 0, 0, 0, light, NULL, 1.0f);
+    if (e->fuse / 5 % 2 == 0) {
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_LIGHTING);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_DST_ALPHA);
+        glColor4f(1.0f, 1.0f, 1.0f, flash);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-3.0f, -3.0f);
+        blockrender_model_immediate(tnt, w, 0, 0, 0, -1, NULL, flash);
+        glPolygonOffset(0.0f, 0.0f);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glColor4f(1, 1, 1, 1);
+        glDisable(GL_BLEND);
+        glEnable(GL_LIGHTING);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    }
+    glPopMatrix();
+    glColor4f(1, 1, 1, 1);
+}
+
+void render_entities_register(void) {
+    EntityRenderDef d = {0};
+    d.type = "minecraft:item"; d.do_render = item_entity_render; d.shadow_size = 0.15f; d.shadow_opaque = 0.75f;
+    render_register(&d);
+    memset(&d, 0, sizeof d);
+    d.type = "minecraft:falling_block"; d.do_render = falling_block_render; d.shadow_size = 0.5f; d.shadow_opaque = 1.0f;
+    render_register(&d);
+    memset(&d, 0, sizeof d);
+    d.type = "minecraft:tnt"; d.do_render = tnt_render; d.shadow_size = 0.5f; d.shadow_opaque = 1.0f;
+    render_register(&d);
+}
+
+/* the former separate item / falling block / TNT pass: these now go through render_world_entities */
+void render_entities(World *w, Player *p, float partial, const Frustum *f) {
+    (void)w; (void)p; (void)partial; (void)f;
+}
+
+/* ParticleItemPickup.renderParticle -> RenderManager.renderEntity(item, x, y, z, yaw, partial, false): the collected
+ * entity (a detached copy) at camera-relative x/y/z, lit by the particle's brightness; standard item lighting stays on
+ * afterwards like vanilla leaves it */
+void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow) {
+    rm_set_light_packed(packed_light);
+    glEnable(GL_LIGHTING);
+    rm_render_entity(e, x, y, z, yaw, partial, shadow);
+    g_rm.overlay_active = 0;
+}
+
+/* ParticleMobAppearance.renderParticle: a ghost elder guardian (spikes in) in front of the camera, fading in and out
+ * with 0.05 + 0.5 sin(pi t), full bright, turning from 60 degrees above to 90 below the view over its 30 ticks */
+void render_particle_mob_appearance(World *w, Entity *view, float partial, float f8) {
+    static Entity *ghost;
+    static World *ghost_world;
+    if (!ghost || ghost_world != w) {
+        if (ghost) entity_free(ghost);
+        const EntityType *t = entity_type_by_name("minecraft:elder_guardian");
+        ghost = t ? entity_create(w, t) : NULL;
+        ghost_world = w;
+        if (!ghost) return;
+    }
+    ghost->rotationYaw = ghost->rotationYawHead = ghost->prevRotationYaw = ghost->prevRotationYawHead = 0.0f;
+    ghost->renderYawOffset = ghost->prevRenderYawOffset = 0.0f;
+    ghost->rotationPitch = ghost->prevRotationPitch = 0.0f;
+    float f10 = 0.05f + 0.5f * mh_sin(f8 * (float)M_PI);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    rm_fullbright();
+    glPushMatrix();
+    glTranslatef(0.0f, 1.8f, 0.0f);
+    glRotatef(180.0f - view->rotationYaw, 0.0f, 1.0f, 0.0f);
+    glRotatef(60.0f - 150.0f * f8 - view->rotationPitch, 1.0f, 0.0f, 0.0f);
+    glTranslatef(0.0f, -0.4f, -1.5f);
+    glScalef(0.42553192f, 0.42553192f, 0.42553192f);
+    float saved_alpha = g_rm.alpha;
+    g_rm.alpha = f10;
+    g_model_guardian_ghost = 1;
+    glDisable(GL_LIGHTING);
+    rm_render_entity(ghost, 0.0, 0.0, 0.0, 0.0f, partial, 0);
+    g_model_guardian_ghost = 0;
+    g_rm.alpha = saved_alpha;
+    g_rm.overlay_active = 0;
+    glPopMatrix();
+    glEnable(GL_DEPTH_TEST);
+    glColor4f(1, 1, 1, 1);
+}
 /* ------------------------------------------------------------------ first person (ItemRenderer) */
 static void render_arm(Game *g, Player *p, float equip, float swing) {
     const float s = g_options.main_hand_right ? 1.0f : -1.0f;
@@ -269,18 +369,21 @@ static void render_arm(Game *g, Player *p, float equip, float swing) {
     float tu = 40.0f, tv = 16.0f;
     if (s < 0) { tu = 32.0f; tv = 48.0f; }
     const float k = 1.0f / 64.0f;
-    float bright = light_brightness(g->world, p->e.posX, p->e.posY + p->e.eyeHeight, p->e.posZ);
-    glColor4f(bright, bright, bright, 1.0f);
+    float rgb[3];
+    light_rgb(g->world, p->e.posX, p->e.posY + p->e.eyeHeight, p->e.posZ, rgb);
+    glColor4f(rgb[0], rgb[1], rgb[2], 1.0f);
     glBegin(GL_QUADS);
-    /* ModelBox faces with the ModelRenderer texture layout (dx=4, dy=12, dz=4) */
+    /* ModelBox faces with the ModelRenderer texture layout (dx=4, dy=12, dz=4). TexturedQuad.draw emits a normal
+     * per quad; without them GL lighting (still on from standard_item_lighting) shades all six faces from whatever
+     * normal the world pass left behind, which floors the arm at the 0.4 light model ambient. */
     float dx = 4, dy = 12, dz = 4;
     #define V(u, v, x, y, z) glTexCoord2f((u) * k, (v) * k), glVertex3f(x, y, z)
-    /* east (+x) */ V(tu + dz + dx + dz, tv + dz, x1, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z1); V(tu + dz + dx, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z0);
-    /* west */ V(tu + dz, tv + dz, x0, y0, z1); V(tu, tv + dz, x0, y0, z0); V(tu, tv + dz + dy, x0, y1, z0); V(tu + dz, tv + dz + dy, x0, y1, z1);
-    /* down (y0) */ V(tu + dz + dx, tv, x1, y0, z1); V(tu + dz, tv, x0, y0, z1); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z0);
-    /* up (y1) */ V(tu + dz + dx + dx, tv + dz, x1, y1, z0); V(tu + dz + dx, tv + dz, x0, y1, z0); V(tu + dz + dx, tv, x0, y1, z1); V(tu + dz + dx + dx, tv, x1, y1, z1);
-    /* north */ V(tu + dz + dx, tv + dz, x1, y0, z0); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz, tv + dz + dy, x0, y1, z0); V(tu + dz + dx, tv + dz + dy, x1, y1, z0);
-    /* south */ V(tu + dz + dx + dz + dx, tv + dz, x0, y0, z1); V(tu + dz + dx + dz, tv + dz, x1, y0, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz + dx, tv + dz + dy, x0, y1, z1);
+    /* east (+x) */ glNormal3f(1, 0, 0);  V(tu + dz + dx + dz, tv + dz, x1, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z1); V(tu + dz + dx, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z0);
+    /* west */      glNormal3f(-1, 0, 0); V(tu + dz, tv + dz, x0, y0, z1); V(tu, tv + dz, x0, y0, z0); V(tu, tv + dz + dy, x0, y1, z0); V(tu + dz, tv + dz + dy, x0, y1, z1);
+    /* down (y0) */ glNormal3f(0, -1, 0); V(tu + dz + dx, tv, x1, y0, z1); V(tu + dz, tv, x0, y0, z1); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z0);
+    /* up (y1) */   glNormal3f(0, 1, 0);  V(tu + dz + dx + dx, tv + dz, x1, y1, z0); V(tu + dz + dx, tv + dz, x0, y1, z0); V(tu + dz + dx, tv, x0, y1, z1); V(tu + dz + dx + dx, tv, x1, y1, z1);
+    /* north */     glNormal3f(0, 0, -1); V(tu + dz + dx, tv + dz, x1, y0, z0); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz, tv + dz + dy, x0, y1, z0); V(tu + dz + dx, tv + dz + dy, x1, y1, z0);
+    /* south */     glNormal3f(0, 0, 1);  V(tu + dz + dx + dz + dx, tv + dz, x0, y0, z1); V(tu + dz + dx + dz, tv + dz, x1, y0, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz + dx, tv + dz + dy, x0, y1, z1);
     #undef V
     glEnd();
     glEnable(GL_CULL_FACE);
@@ -463,40 +566,180 @@ void render_hand(Game *g, float partial) {
     render_overlays(g, partial);
 }
 
-/* ------------------------------------------------------------------ block damage overlay */
+/* ------------------------------------------------------------------ RenderGlobal.damagedBlocks
+ * One DestroyBlockProgress per breaker entity id: the local player (PlayerControllerMP sends its own progress every
+ * tick), other players (SPacketBlockBreakAnim) and mobs breaking doors (EntityAIBreakDoor, through
+ * ServerWorldEventHandler in single player). Entries older than 400 cloud ticks are dropped every 20 ticks, entries
+ * more than 32 blocks from the camera when drawn. Kept in java.util.HashMap<Integer> iteration order (the key's bucket,
+ * then insertion order), which is the draw order. */
+typedef struct { int breaker, x, y, z, damage, tick, order; } DamagedBlock;
+#define MAX_DAMAGED 256
+static DamagedBlock damaged[MAX_DAMAGED];
+static int damaged_n, damaged_order;
+static int cloud_tick_counter;           /* RenderGlobal.cloudTickCounter (updateClouds, once per client tick) */
+static World *damaged_world;
+
+static void damaged_remove_at(int i) {
+    memmove(&damaged[i], &damaged[i + 1], sizeof damaged[0] * (size_t)(damaged_n - i - 1));
+    damaged_n--;
+}
+
+static void damaged_check_world(World *w) {
+    if (w != damaged_world) { damaged_n = 0; damaged_world = w; }   /* setWorldAndLoadRenderers clears the map */
+}
+
+/* RenderGlobal.sendBlockBreakProgress: progress 0..9 creates / moves / updates the breaker's entry, anything else
+ * removes it */
+void render_block_break_progress(int breaker, int x, int y, int z, int progress) {
+    int i;
+    for (i = 0; i < damaged_n; i++) if (damaged[i].breaker == breaker) break;
+    if (progress < 0 || progress >= 10) {
+        if (i < damaged_n) damaged_remove_at(i);
+        return;
+    }
+    if (i < damaged_n && (damaged[i].x != x || damaged[i].y != y || damaged[i].z != z)) {
+        /* a new DestroyBlockProgress for another block: HashMap.put replaces the value but keeps the node's place */
+        damaged[i].x = x; damaged[i].y = y; damaged[i].z = z;
+    }
+    if (i == damaged_n) {
+        if (damaged_n == MAX_DAMAGED) return;
+        DamagedBlock *d = &damaged[damaged_n++];
+        memset(d, 0, sizeof *d);
+        d->breaker = breaker; d->x = x; d->y = y; d->z = z;
+        d->order = damaged_order++;
+    }
+    damaged[i].damage = progress;
+    damaged[i].tick = cloud_tick_counter;
+}
+
+/* NetHooks.block_break_progress: NetHandlerPlayClient.handleBlockBreakAnim */
+void render_block_break_hook(Game *g, int breaker, int x, int y, int z, int progress) {
+    if (g && g->world) damaged_check_world(g->world);
+    render_block_break_progress(breaker, x, y, z, progress);
+}
+
+/* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler: in single player the local player sees another
+ * breaker's progress when the block is within 32 blocks of it */
+void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress) {
+    Player *p = g_game.player;
+    if (!p || p->e.world != w || p->e.id == breaker) return;
+    double dx = (double)x - p->e.posX, dy = (double)y - p->e.posY, dz = (double)z - p->e.posZ;
+    if (!(dx * dx + dy * dy + dz * dz < 1024.0)) return;
+    damaged_check_world(w);
+    render_block_break_progress(breaker, x, y, z, progress);
+}
+
+/* RenderGlobal.updateClouds: the counter and the 400-tick cleanup every 20 ticks */
+void render_damage_tick(void) {
+    ++cloud_tick_counter;
+    if (cloud_tick_counter % 20 == 0)
+        for (int i = 0; i < damaged_n;) {
+            if (cloud_tick_counter - damaged[i].tick > 400) damaged_remove_at(i);
+            else i++;
+        }
+}
+
+/* HashMap<Integer, V> iteration: buckets by (h ^ h >>> 16) & (capacity - 1), insertion order within a bucket; the
+ * table grows (x2 from 16) when size exceeds 3/4 of it */
+static int damaged_cmp_cap;
+static int damaged_bucket(int key) { unsigned h = (unsigned)key; h ^= h >> 16; return (int)(h & (unsigned)(damaged_cmp_cap - 1)); }
+static int damaged_cmp(const void *a, const void *b) {
+    const DamagedBlock *x = a, *y = b;
+    int bx = damaged_bucket(x->breaker), by = damaged_bucket(y->breaker);
+    if (bx != by) return bx < by ? -1 : 1;
+    return x->order < y->order ? -1 : x->order > y->order;
+}
+
+int render_damaged_count(void) { return damaged_n; }
+
+/* PlayerControllerMP.onPlayerDamageBlock / resetBlockRemoving: the local player's own entry */
+static void damaged_update_local(void) {
+    Player *p = g_game.player;
+    if (!p || !g_game.world) return;
+    damaged_check_world(g_game.world);
+    if (p->is_hitting && p->cur_block_damage > 0.0f)
+        render_block_break_progress(p->e.id, p->dig_x, p->dig_y, p->dig_z, (int)(p->cur_block_damage * 10.0f) - 1);
+    else
+        render_block_break_progress(p->e.id, 0, 0, 0, -1);
+}
+
+static void damaged_sort(void) {
+    int cap = 16;
+    while (damaged_n > cap * 3 / 4) cap *= 2;
+    damaged_cmp_cap = cap;
+    qsort(damaged, (size_t)damaged_n, sizeof damaged[0], damaged_cmp);
+}
+
+/* the entries (x, y, z, stage) in HashMap iteration order, for the block entity destroy pass */
+int render_damaged_list(int (*out)[4], int max) {
+    damaged_update_local();
+    damaged_sort();
+    int n = damaged_n < max ? damaged_n : max;
+    for (int i = 0; i < n; i++) {
+        out[i][0] = damaged[i].x; out[i][1] = damaged[i].y; out[i][2] = damaged[i].z; out[i][3] = damaged[i].damage;
+    }
+    return n;
+}
+
+/* RenderGlobal.drawBlockDamageTexture */
 void render_block_damage(Game *g, float partial) {
     Player *p = g->player;
-    if (!p->is_hitting || p->cur_block_damage <= 0.0f) return;
-    int stage = (int)(p->cur_block_damage * 10.0f) - 1;
-    if (stage < 0) return;
-    if (stage > 9) stage = 9;
-    char name[64];
-    snprintf(name, sizeof name, "blocks/destroy_stage_%d", stage);
-    int si = models_find_sprite(name);
-    if (si < 0) return;
-    Entity *e = &p->e;
+    World *w = g->world;
+    (void)p;
+    damaged_check_world(w);
+    damaged_update_local();
+    if (!damaged_n) return;
+    damaged_sort();
+    Entity *e = rw_view_entity(p);
     double cx = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial;
     double cy = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial;
     double cz = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial;
+    /* renderWorldPass: blend on, the atlas without mipmaps (setBlurMipmap(false, false)); preRenderDamagedBlocks:
+     * DST_COLOR / SRC_COLOR blending, colour (1, 1, 1, 0.5), polygon offset -3, alpha test 0.1 */
+    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_DST_COLOR, GL_SRC_COLOR);
+    glColor4f(1.0f, 1.0f, 1.0f, 0.5f);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-3.0f, -3.0f);
     glEnable(GL_ALPHA_TEST);
-    glDepthMask(GL_FALSE);
-    glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-    glPushMatrix();
-    glTranslatef((float)(p->dig_x - cx), (float)(p->dig_y - cy), (float)(p->dig_z - cz));
-    glColor4f(1, 1, 1, 0.5f);
-    BState s = world_get_actual_state(g->world, p->dig_x, p->dig_y, p->dig_z);
-    blockrender_model_immediate(s, g->world, p->dig_x, p->dig_y, p->dig_z, -1, models_sprite(si), 0.5f);
-    glPopMatrix();
-    glDepthMask(GL_TRUE);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    for (int i = 0; i < damaged_n;) {
+        DamagedBlock *d = &damaged[i];
+        double dx = (double)d->x - cx, dy = (double)d->y - cy, dz = (double)d->z - cz;
+        BState s = world_get_state(w, d->x, d->y, d->z);
+        int id = BS_ID(s);
+        /* chests, ender chests, signs and skulls show their stage through the block entity renderer */
+        if (id == 54 || id == 146 || id == 130 || id == 63 || id == 68 || id == 144) { i++; continue; }
+        if (dx * dx + dy * dy + dz * dz > 1024.0) { damaged_remove_at(i); continue; }
+        i++;
+        if (blk_material(s) == &MAT_AIR) continue;
+        char name[64];
+        snprintf(name, sizeof name, "blocks/destroy_stage_%d", d->damage);
+        int si = models_find_sprite(name);
+        if (si < 0) continue;
+        glPushMatrix();
+        glTranslatef((float)((double)d->x - cx), (float)((double)d->y - cy), (float)((double)d->z - cz));
+        BState actual = world_get_actual_state(w, d->x, d->y, d->z);
+        blockrender_model_immediate(actual, w, d->x, d->y, d->z, -1, models_sprite(si), 0.5f);
+        glPopMatrix();
+    }
+    glPolygonOffset(0.0f, 0.0f);
     glDisable(GL_POLYGON_OFFSET_FILL);
+    glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);
+    models_restore_atlas_filter();
 }
 
+/* the damage stage of the block entity at x/y/z for TileEntityRendererDispatcher (-1 when none): RenderGlobal
+ * .renderEntities draws hasCustomBreakingProgress block entities a second time with their destroy stage */
+int render_damage_stage_at(int x, int y, int z) {
+    for (int i = 0; i < damaged_n; i++)
+        if (damaged[i].x == x && damaged[i].y == y && damaged[i].z == z) return damaged[i].damage;
+    return -1;
+}
 /* ------------------------------------------------------------------ rain and snow */
 
 /* Chunk.getPrecipitationHeight: first block from the top that blocks movement or is liquid, cached per column in

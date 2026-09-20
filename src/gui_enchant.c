@@ -716,7 +716,9 @@ typedef int (*CharWidthFn)(int c);
 static int g_sga_width[256], g_sga_ready;
 
 static void sga_init(void) {
-    if (g_sga_ready) return;
+    static int sga_gen = -1;
+    if (g_sga_ready && sga_gen == assets_generation()) return;   /* FontRenderer.onResourceManagerReload */
+    sga_gen = assets_generation();
     g_sga_ready = 1;
     for (int i = 0; i < 256; i++) g_sga_width[i] = 6;
     int w, h;

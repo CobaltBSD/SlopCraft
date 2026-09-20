@@ -1,29 +1,67 @@
 /* loot.c - net.minecraft.world.storage.loot: LootTable / LootPool / LootEntry (item, loot_table, empty) evaluation of
- * the JSON tables in the client jar (assets/minecraft/loot_tables), LootTable.fillInventory and
+ * the JSON tables among the default resources (assets/minecraft/loot_tables), LootTable.fillInventory and
  * TileEntityLockableLoot.fillWithLoot. Functions: set_count, set_data, set_damage, furnace_smelt, looting_enchant,
- * set_nbt (SNBT, NBTTagCompound.merge), enchant_randomly, enchant_with_levels. Conditions: killed_by_player,
- * random_chance, random_chance_with_looting, entity_properties (on_fire). Not implemented (unused by the vanilla
- * tables): set_attributes, entity_scores. */
+ * set_nbt (SNBT, NBTTagCompound.merge), enchant_randomly, enchant_with_levels, set_attributes. Conditions:
+ * killed_by_player, random_chance, random_chance_with_looting, entity_properties (on_fire), entity_scores (the
+ * scoreboard in scoreboard.c). */
 #include "entity_internal.h"
 #include "assets.h"
 #include "crafting.h"
 #include "gui_enchant.h"
+#include "scoreboard.h"   /* entity_scores (commands agent) */
 
 static StrMap g_tables;
+static char g_world_tables[1100];   /* <world>/data/loot_tables, "" without a save */
+static JVal g_empty_table;          /* LootTable.EMPTY_LOOT_TABLE (no pools) */
 
+/* LootTableManager(new File(new File(worldDirectory, "data"), "loot_tables")), made by WorldServer.init: a new save
+ * directory gets a fresh manager (empty cache). */
+void loot_set_world_dir(const char *save_dir) {
+    char d[sizeof g_world_tables];
+    if (save_dir && save_dir[0]) snprintf(d, sizeof d, "%s/data/loot_tables", save_dir);
+    else d[0] = 0;
+    if (!strcmp(d, g_world_tables)) return;
+    snprintf(g_world_tables, sizeof g_world_tables, "%s", d);
+    for (uint32_t i = 0; i < g_tables.cap; i++)
+        if (g_tables.keys && g_tables.keys[i] && g_tables.vals[i] != &g_empty_table) json_free(g_tables.vals[i]);
+    strmap_free(&g_tables);
+    memset(&g_tables, 0, sizeof g_tables);
+}
+
+/* LootTableManager.Loader.load: a name with a period is the empty table; <world>/data/loot_tables/<namespace>/<path>.json
+ * first (an unreadable file is the empty table), then the built-in /assets/<namespace>/loot_tables/<path>.json. */
 static JVal *load_table(const char *name) {
     if (!name) return NULL;
     JVal *j = strmap_get(&g_tables, name);
-    if (j) return j;
-    const char *path = !strncmp(name, "minecraft:", 10) ? name + 10 : name;
+    if (j) return j == &g_empty_table ? NULL : j;
+    char ns[64] = "minecraft";
+    const char *path = name, *colon = strchr(name, ':');
+    if (colon) {
+        snprintf(ns, sizeof ns, "%.*s", (int)(colon - name < 63 ? colon - name : 63), name);
+        path = colon + 1;
+    }
+    if (strchr(path, '.')) { strmap_put(&g_tables, name, &g_empty_table); return NULL; }
+    uint8_t *data = NULL;
+    size_t len;
+    if (g_world_tables[0]) {
+        char file[1400];
+        snprintf(file, sizeof file, "%s/%s/%s.json", g_world_tables, ns, path);
+        data = file_read(file, &len);
+        if (data) {
+            j = json_parse((const char *)data);
+            free(data);
+            if (!j) log_warn("Couldn't load loot table %s from %s", name, file);
+            strmap_put(&g_tables, name, j ? j : &g_empty_table);
+            return j;
+        }
+    }
     char file[256];
     snprintf(file, sizeof file, "loot_tables/%s.json", path);
-    size_t len;
-    uint8_t *data = assets_load("minecraft", file, &len);
-    if (!data) { log_warn("loot table %s not found", name); return NULL; }
+    data = assets_load(ns, file, &len);
+    if (!data) { log_warn("Couldn't find resource table %s", name); strmap_put(&g_tables, name, &g_empty_table); return NULL; }
     j = json_parse((const char *)data);
     free(data);
-    if (j) strmap_put(&g_tables, name, j);
+    strmap_put(&g_tables, name, j ? j : &g_empty_table);
     return j;
 }
 
@@ -80,7 +118,25 @@ static int test_condition(const JVal *c, JRandom *rand, const LootCtx *ctx) {
         }
         return 1;
     }
-    return 0;   /* entity_scores and unknown conditions */
+    if (!strcmp(cond, "entity_scores")) {
+        /* EntityHasScore (commands agent): every objective must exist and the entity (players by name, others by UUID)
+         * must have a score in the RandomValueRange (min <= value <= max as floats) */
+        Entity *e = ctx_entity(ctx, json_str(c, "entity", "this"));
+        if (!e) return 0;
+        JVal *scores = json_get(c, "scores");
+        for (int i = 0; scores && scores->type == J_OBJ && i < scores->count; i++) {
+            SbObjective *o = sb_objective(scores->keys[i]);
+            if (!o) return 0;
+            char entry[64];
+            sb_entity_entry(e, entry, sizeof entry);
+            if (!sb_has_score(entry, o)) return 0;
+            Range r = range_of(scores->items[i], 0.0f);
+            float v = (float)sb_score(entry, o)->value;
+            if (!(v <= r.max && v >= r.min)) return 0;
+        }
+        return 1;
+    }
+    return 0;   /* unknown conditions */
 }
 
 static int test_all(const JVal *list, JRandom *rand, const LootCtx *ctx) {
@@ -232,6 +288,67 @@ static void enchant_randomly(const JVal *f, ItemStack *st, JRandom *rand) {
     }
 }
 
+/* SetAttributes.Modifier.getOperationFromInt */
+static int attr_operation(const char *s) {
+    if (!s) return -1;
+    if (!strcmp(s, "addition")) return 0;
+    if (!strcmp(s, "multiply_base")) return 1;
+    if (!strcmp(s, "multiply_total")) return 2;
+    return -1;
+}
+/* EntityEquipmentSlot.fromString */
+static int equipment_slot_from_string(const char *s) {
+    for (int i = 0; i < 6 && s; i++) if (!strcmp(equipment_slot_name(i), s)) return i;
+    return -1;
+}
+
+/* SetAttributes.apply: per modifier (in order) a UUID (the "id" field, else UUID.randomUUID(), which does not use the
+ * loot Random), then random.nextInt(slots.length) for the slot and amount.generateFloat(random); appended to the
+ * stack's AttributeModifiers list by ItemStack.addAttributeModifier (Name, Amount, Operation, UUIDMost / UUIDLeast,
+ * AttributeName, Slot). A malformed modifier makes vanilla reject the whole table; here the function is skipped. */
+static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
+    const JVal *mods = json_get(f, "modifiers");
+    if (!mods || mods->type != J_ARR || mods->count == 0) { log_warn("set_attributes: missing modifiers"); return; }
+    for (int i = 0; i < mods->count; i++) {                 /* deserialize everything first */
+        const JVal *m = mods->items[i];
+        const JVal *slot = m ? json_get(m, "slot") : NULL;
+        int ok = m && m->type == J_OBJ && json_str(m, "name", NULL) && json_str(m, "attribute", NULL) &&
+                 attr_operation(json_str(m, "operation", NULL)) >= 0 && json_get(m, "amount") && slot &&
+                 ((slot->type == J_STR && equipment_slot_from_string(slot->str) >= 0) || (slot->type == J_ARR && slot->count > 0));
+        for (int k = 0; ok && slot->type == J_ARR && k < slot->count; k++)
+            ok = slot->items[k]->type == J_STR && equipment_slot_from_string(slot->items[k]->str) >= 0;
+        int64_t most, least;
+        if (ok && json_get(m, "id") && !uuid_from_string(json_str(m, "id", ""), &most, &least)) ok = 0;
+        if (!ok) { log_warn("set_attributes: invalid modifier %d", i); return; }
+    }
+    for (int i = 0; i < mods->count; i++) {
+        const JVal *m = mods->items[i];
+        int64_t most, least;
+        if (json_get(m, "id")) uuid_from_string(json_str(m, "id", ""), &most, &least);
+        else living_random_uuid(&most, &least);
+        const JVal *slot = json_get(m, "slot");
+        int pick = jr_next_int_n(rand, slot->type == J_STR ? 1 : slot->count);   /* nextInt(1) still draws */
+        const char *slot_name = slot->type == J_STR ? slot->str : slot->items[pick]->str;
+        Range r = range_of(json_get(m, "amount"), 0.0f);
+        float amount = range_float(&r, rand);
+        if (!st->tag) st->tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *list = nbt_get(st->tag, "AttributeModifiers");
+        if (!list || list->type != TAG_LIST) {
+            if (list) nbt_remove(st->tag, "AttributeModifiers");
+            list = nbt_add(st->tag, nbt_new(TAG_LIST, "AttributeModifiers"));
+        }
+        Nbt *c = nbt_new(TAG_COMPOUND, NULL);
+        nbt_set_string(c, "Name", json_str(m, "name", ""));
+        nbt_set_double(c, TAG_DOUBLE, "Amount", (double)amount);
+        nbt_set_int(c, TAG_INT, "Operation", attr_operation(json_str(m, "operation", NULL)));
+        nbt_set_int(c, TAG_LONG, "UUIDMost", most);
+        nbt_set_int(c, TAG_LONG, "UUIDLeast", least);
+        nbt_set_string(c, "AttributeName", json_str(m, "attribute", ""));
+        nbt_set_string(c, "Slot", slot_name);
+        nbt_add(list, c);
+    }
+}
+
 static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const LootCtx *ctx) {
     const char *fn = json_str(f, "function", "");
     if (!strncmp(fn, "minecraft:", 10)) fn += 10;
@@ -271,6 +388,8 @@ static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const Lo
         st->count += (int)floor(v + 0.5f);
         int limit = (int)json_num(f, "limit", 0);
         if (limit != 0 && st->count > limit) st->count = limit;
+    } else if (!strcmp(fn, "set_attributes")) {
+        set_attributes(f, st, rand);
     } else if (!strcmp(fn, "set_nbt")) {
         const char *tag = json_str(f, "tag", NULL);
         if (!tag) return;

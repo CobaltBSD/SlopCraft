@@ -26,6 +26,8 @@ void stat_add_mined(Player *p, BState state);                                   
 void stat_add_entity(Player *p, const char *prefix, const Entity *e);          /* "stat.killEntity." / "stat.entityKilledBy." */
 int  stat_item_name(const char *prefix, int item_id, char *out, int n);         /* 0 if the item has no stat */
 const char *stat_format(const char *name, int value, char *out, int n);         /* IStatType formatting */
+/* every stat criteria name (IScoreCriteria.INSTANCES from StatBase), in StatBase creation order (scoreboard.c) */
+void stats_each_criteria(void (*cb)(void *ctx, const char *name), void *ctx);
 
 /* JSON {"stat.walkOneCm":123,...} */
 int   stats_from_json(const char *text);
@@ -36,6 +38,7 @@ void stats_save(Game *g);
 void stats_tick(Game *g);            /* play time, sneak time, time since death, movement distances, falls */
 void stats_on_jump(Player *p);       /* EntityPlayer.jump */
 
+void stats_screen_updated(void);     /* IProgressMeter.onStatsUpdated: SPacketStatistics with GuiStats open */
 Screen *screen_statistics(void);     /* GuiStats; "Done" returns to the pause menu when in a world */
 
 #endif

@@ -11,10 +11,12 @@
  *                       SPacketPlayerListHeaderFooter header / footer, drawn while the player-list key is held.
  *   scoreboard          GuiIngame.renderScoreboard sidebar plus the queries render_mobs.c uses for name tags
  *                       (team prefixes / suffixes and the below-name display slot).
- *   chat components     click (run_command / suggest_command; open_url is ignored) and hover (show_text) events of
- *                       the received chat lines, and CPacketTabComplete driven completion for the chat input.
+ *   chat components     the click and hover (show_text) events of the received chat lines, looked up by GuiChat
+ *                       (gui_chat.c runs GuiScreen.handleComponentClick), and CPacketTabComplete driven completion
+ *                       for the chat input.
  *
- * Nothing here is reachable in single player: every entry point returns early unless net_in_play(). */
+ * Nothing but the chat component lookup is reachable in single player: the other entry points return early unless
+ * net_in_play(). */
 #include "net.h"
 #include "gui.h"
 #include "gui_container.h"
@@ -25,9 +27,12 @@
 #include "audio.h"          /* sound_stop (MC|StopSound) */
 #include "events.h"         /* SoundCategory */
 #include "maps.h"           /* book_open (MC|BOpen) */
+#include "stats.h"          /* GuiStats.onStatsUpdated */
+#include "scoreboard.h"     /* single player scoreboard mirror and player name (commands agent) */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 #define SECT "\xC2\xA7"
 #define ICONS "textures/gui/icons.png"
@@ -48,6 +53,9 @@ typedef struct {
     /* GuiMerchant */
     int selected;
     Button next, prev;
+    int current_recipe;          /* [entities] InventoryMerchant.currentRecipe (index into g_net.trades, -1 none) */
+    int recipe_index;            /* [entities] InventoryMerchant.currentRecipeIndex (set by the MC|TrSel buttons) */
+    int resetting;
 } NetWinExt;
 
 static NetWinExt *ext(ContainerScreen *cs) { return cs->ext; }
@@ -366,22 +374,169 @@ static void horse_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial
 }
 
 /* ---- merchant (GuiMerchant, driven by MC|TrList / MC|TrSel) ------------------------------------------ */
+/* [entities] NpcMerchant: the client's stand-in merchant holds the MC|TrList recipes (g_net.trades). As on the vanilla
+ * client, InventoryMerchant recomputes the result slot from them whenever a payment slot changes or a trade is
+ * selected, SlotMerchantResult.onTake pays from the payment slots and NpcMerchant.useRecipe counts the use (a used-up
+ * trade shows its X until the server sends a new list); the server's slot updates still overwrite all three slots. */
+
+int nbt_equal(const Nbt *a, const Nbt *b);   /* item.c */
+
+/* NBTUtil.areNBTEquals(a, b, false): every tag of a is present (recursively) in b; list elements in any order */
+static int merchant_nbt_contained(const Nbt *a, const Nbt *b) {
+    if (a == b || !a) return 1;
+    if (!b || a->type != b->type) return 0;
+    if (a->type == TAG_COMPOUND) {
+        for (int i = 0; i < a->count; i++) {
+            const Nbt *ca = a->children[i];
+            if (!ca->name || !merchant_nbt_contained(ca, nbt_get(b, ca->name))) return 0;
+        }
+        return 1;
+    }
+    if (a->type == TAG_LIST) {
+        if (a->count == 0) return b->count == 0;
+        for (int i = 0; i < a->count; i++) {
+            int found = 0;
+            for (int j = 0; j < b->count && !found; j++) found = merchant_nbt_contained(a->children[i], b->children[j]);
+            if (!found) return 0;
+        }
+        return 1;
+    }
+    return nbt_equal(a, b);
+}
+
+/* MerchantRecipeList.areItemStacksExactlyEqual(input, recipe) */
+static int merchant_exactly_equal(const ItemStack *in, const ItemStack *recipe) {
+    int ein = stack_empty(in), er = stack_empty(recipe);
+    if (ein || er) return ein && er;
+    if (in->id != recipe->id || in->damage != recipe->damage) return 0;
+    return !recipe->tag || (in->tag && merchant_nbt_contained(recipe->tag, in->tag));
+}
+
+/* MerchantRecipe.isRecipeDisabled (a list entry flagged disabled arrives with its uses compensated to the maximum) */
+static int trade_disabled(const NetTrade *t) { return t->disabled || t->uses >= t->max_uses; }
+
+/* MerchantRecipeList.canRecipeBeUsed: the selected recipe only, or (index 0 / out of range) the first that fits */
+static int merchant_can_use(const ItemStack *a, const ItemStack *b, int n) {
+    int count = g_net.trade_count;
+    if (n > 0 && n < count) {
+        const NetTrade *r = &g_net.trades[n];
+        int second = !stack_empty(&r->buy2);
+        if (merchant_exactly_equal(a, &r->buy) && ((stack_empty(b) && !second) || (second && merchant_exactly_equal(b, &r->buy2))) &&
+            a->count >= r->buy.count && (!second || b->count >= r->buy2.count))
+            return n;
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        const NetTrade *r = &g_net.trades[i];
+        int second = !stack_empty(&r->buy2);
+        if (!merchant_exactly_equal(a, &r->buy) || a->count < r->buy.count) continue;
+        if ((second || !stack_empty(b)) && (!second || !merchant_exactly_equal(b, &r->buy2) || b->count < r->buy2.count)) continue;
+        return i;
+    }
+    return -1;
+}
+
+/* InventoryMerchant.resetRecipeAndSlots on the window's three slots (NpcMerchant.verifySellingItem does nothing) */
+static void merchant_reset(Container *c) {
+    NetWinExt *x = c->owner;
+    if (x->resetting || c->count < 3) return;
+    x->resetting = 1;
+    x->current_recipe = -1;
+    ItemStack empty = stack_make(0, 0, 0);
+    const ItemStack *a = c->slots[0].st, *b = c->slots[1].st;
+    ItemStack *out = c->slots[2].st;
+    if (stack_empty(a)) { a = b; b = &empty; }
+    int r = -1;
+    if (!stack_empty(a)) {
+        r = merchant_can_use(a, b, x->recipe_index);
+        if (r >= 0 && trade_disabled(&g_net.trades[r])) r = -1;
+        if (r < 0 && !stack_empty(b)) {
+            r = merchant_can_use(b, a, x->recipe_index);
+            if (r >= 0 && trade_disabled(&g_net.trades[r])) r = -1;
+        }
+    }
+    st_set(out, r >= 0 ? stack_copy(&g_net.trades[r].sell) : stack_make(0, 0, 0));
+    x->current_recipe = r;
+    x->resetting = 0;
+}
+
+static void merchant_changed(Container *c, int i) {
+    if (i == 0 || i == 1) merchant_reset(c);   /* InventoryMerchant.inventoryResetNeededOnSlotChange */
+}
+
+/* SlotMerchantResult.doTrade */
+static int merchant_do_trade(const NetTrade *r, ItemStack *a, ItemStack *b) {
+    if (stack_empty(a) || a->id != r->buy.id || a->count < r->buy.count) return 0;
+    if (!stack_empty(&r->buy2) && !stack_empty(b) && r->buy2.id == b->id && b->count >= r->buy2.count) {
+        a->count -= r->buy.count;
+        b->count -= r->buy2.count;
+        st_normalize(a);
+        st_normalize(b);
+        return 1;
+    }
+    if (stack_empty(&r->buy2) && stack_empty(b)) {
+        a->count -= r->buy.count;
+        st_normalize(a);
+        return 1;
+    }
+    return 0;
+}
+
+/* SlotMerchantResult.onTake: pay, NpcMerchant.useRecipe (incrementToolUses), then reset the slots */
+static void merchant_on_take(Container *c, int i, ItemStack *taken) {
+    (void)taken;
+    NetWinExt *x = c->owner;
+    if (i != 2 || c->count < 3) return;
+    int r = x->current_recipe;
+    if (r < 0 || r >= g_net.trade_count) return;
+    NetTrade *t = &g_net.trades[r];
+    if (merchant_do_trade(t, c->slots[0].st, c->slots[1].st) || merchant_do_trade(t, c->slots[1].st, c->slots[0].st)) {
+        t->uses++;
+        merchant_reset(c);
+    }
+}
+
+/* ContainerMerchant.transferStackInSlot (result to the inventory from the back, payment to the inventory, inventory
+ * between main and hotbar) */
+static ItemStack merchant_transfer(Container *c, int n) {
+    ItemStack ret = stack_make(0, 0, 0);
+    ItemStack *s2 = c->slots[n].st;
+    if (stack_empty(s2)) return ret;
+    ret = stack_copy(s2);
+    int fail;
+    if (n == 2) fail = !container_merge(c, s2, 3, 39, 1);
+    else if (n == 0 || n == 1) fail = !container_merge(c, s2, 3, 39, 0);
+    else if (n >= 3 && n < 30) fail = !container_merge(c, s2, 30, 39, 0);
+    else fail = n >= 30 && n < 39 && !container_merge(c, s2, 3, 30, 0);
+    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
+    st_normalize(s2);
+    c->dirty = 1;
+    if (c->changed) c->changed(c, n);
+    if (s2->count == ret.count) { stack_free(&ret); return stack_make(0, 0, 0); }
+    if (c->on_take) c->on_take(c, n, s2);
+    return ret;
+}
+
 static void merchant_layout(ContainerScreen *cs, Game *g) {
     (void)g;
     NetWinExt *x = ext(cs);
-    button_init(&x->next, 1, cs->left + 120 + 27, cs->top + 24, 12, 19, "");
-    button_init(&x->prev, 2, cs->left + 36 - 19, cs->top + 24, 12, 19, "");
+    button_init(&x->next, 1, cs->left + 120 + 27, cs->top + 24 - 1, 12, 19, "");
+    button_init(&x->prev, 2, cs->left + 36 - 19, cs->top + 24 - 1, 12, 19, "");
 }
 
+/* GuiMerchant.MerchantButton.drawButton: u 176 (+ width hovered, + 2 * width disabled), v 0 / height for back */
 static void merchant_arrow(Button *b, int forward, int mx, int my) {
     if (!b->visible) return;
     tex_bind("textures/gui/container/villager.png");
     glColor4f(1, 1, 1, 1);
-    int hovered = button_hit(b, mx, my);
-    int u = forward ? 0 : 0, v = 176 + (b->enabled ? (hovered ? 19 : 0) : 38);
-    gui_draw_tex(b->x, b->y, u + (forward ? 0 : 12), v, 12, 19);
+    int hovered = mx >= b->x && my >= b->y && mx < b->x + b->w && my < b->y + b->h;
+    int u = 176, v = forward ? 0 : b->h;
+    if (!b->enabled) u += b->w * 2;
+    else if (hovered) u += b->w;
+    gui_draw_tex(b->x, b->y, u, v, b->w, b->h);
 }
 
+/* GuiMerchant.drawGuiContainerBackgroundLayer (+ its buttons, drawn by GuiScreen.drawScreen) */
 static void merchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)g; (void)partial;
     NetWinExt *x = ext(cs);
@@ -389,11 +544,11 @@ static void merchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float part
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
     int count = g_net.trade_count;
-    int disabled = count > 0 && x->selected >= 0 && x->selected < count && g_net.trades[x->selected].disabled;
-    gui_draw_tex(cs->left + 83, cs->top + 21, disabled ? 25 : 0, 176 + 38, 28, 21);
-    x->next.visible = x->prev.visible = count > 1;
-    x->next.enabled = x->selected < count - 1;
-    x->prev.enabled = x->selected > 0;
+    if (count > 0 && x->selected >= 0 && x->selected < count && trade_disabled(&g_net.trades[x->selected])) {
+        gui_draw_tex(cs->left + 83, cs->top + 21, 212, 0, 28, 21);
+        gui_draw_tex(cs->left + 83, cs->top + 51, 212, 0, 28, 21);
+    }
+    x->next.visible = x->prev.visible = 1;
     merchant_arrow(&x->next, 1, mx, my);
     merchant_arrow(&x->prev, 0, mx, my);
 }
@@ -405,36 +560,67 @@ static void merchant_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
 }
 
+/* GuiMerchant.drawScreen: the selected trade's items with their tooltips, the "merchant.deprecated" hint */
+static void merchant_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    ContainerScreen *cs = s->data;
+    NetWinExt *x = ext(cs);
+    gui_draw_default_background(g);
+    cs_draw_container(cs, g, mx, my, partial);
+    int count = g_net.trade_count;
+    if (count > 0 && x->selected >= 0 && x->selected < count) {
+        const NetTrade *r = &g_net.trades[x->selected];
+        gui_draw_item_with_text(&r->buy, cs->left + 36, cs->top + 24, NULL);
+        if (!stack_empty(&r->buy2)) gui_draw_item_with_text(&r->buy2, cs->left + 62, cs->top + 24, NULL);
+        gui_draw_item_with_text(&r->sell, cs->left + 120, cs->top + 24, NULL);
+        glDisable(GL_DEPTH_TEST);
+        glColor4f(1, 1, 1, 1);
+        if (cs_point_in_region(cs, 36, 24, 16, 16, mx, my) && !stack_empty(&r->buy)) {
+            gui_draw_item_tooltip(g, &r->buy, mx, my);
+        } else if (!stack_empty(&r->buy2) && cs_point_in_region(cs, 62, 24, 16, 16, mx, my)) {
+            gui_draw_item_tooltip(g, &r->buy2, mx, my);
+        } else if (!stack_empty(&r->sell) && cs_point_in_region(cs, 120, 24, 16, 16, mx, my)) {
+            gui_draw_item_tooltip(g, &r->sell, mx, my);
+        } else if (trade_disabled(r) && (cs_point_in_region(cs, 83, 21, 28, 21, mx, my) || cs_point_in_region(cs, 83, 51, 28, 21, mx, my))) {
+            const char *line = i18n("merchant.deprecated");
+            gui_draw_tooltip(g, &line, 1, mx, my);
+        }
+    }
+    cs_render_hovered_tooltip(cs, g, mx, my);
+}
+
+/* GuiMerchant.actionPerformed: move the selection (clamped), ContainerMerchant.setCurrentRecipeIndex, MC|TrSel */
 static void merchant_select(ContainerScreen *cs, int index) {
     NetWinExt *x = ext(cs);
-    if (index < 0 || index >= g_net.trade_count || index == x->selected) return;
+    if (index >= g_net.trade_count) index = g_net.trade_count - 1;
+    if (index < 0) index = 0;
     x->selected = index;
+    x->recipe_index = index;
+    merchant_reset(&cs->c);
     net_send_trade_select(index);
-    gui_play_click();
 }
 
 static void merchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     NetWinExt *x = ext(cs);
-    if (x->next.visible && button_hit(&x->next, mx, my)) { merchant_select(cs, x->selected + 1); return; }
-    if (x->prev.visible && button_hit(&x->prev, mx, my)) { merchant_select(cs, x->selected - 1); return; }
+    if (button == 0 && x->next.enabled && button_hit(&x->next, mx, my)) { gui_play_click(); merchant_select(cs, x->selected + 1); return; }
+    if (button == 0 && x->prev.enabled && button_hit(&x->prev, mx, my)) { gui_play_click(); merchant_select(cs, x->selected - 1); return; }
     cs_mouse_down(s, g, mx, my, button);
 }
 
+/* GuiMerchant.updateScreen: the buttons follow the list (NpcMerchant.setRecipes replaces it) */
 static int merchant_tick(ContainerScreen *cs, Game *g) {
     NetWinExt *x = ext(cs);
     if (net_win_tick(cs, g)) return 1;
-    if (x->serial != g_net.trade_serial) {           /* a new MC|TrList arrived: clamp the selection */
-        x->serial = g_net.trade_serial;
-        if (x->selected >= g_net.trade_count) x->selected = g_net.trade_count > 0 ? g_net.trade_count - 1 : 0;
-    }
+    if (x->serial != g_net.trade_serial) x->serial = g_net.trade_serial;
+    x->next.enabled = x->selected < g_net.trade_count - 1;
+    x->prev.enabled = x->selected > 0;
     return 0;
 }
 
 static void cs_wheel_noop(Screen *s, Game *g, int delta) { (void)s; (void)g; (void)delta; }
 
 static const ScreenClass MERCHANT_CLASS = {
-    "GuiMerchant", cs_init, cs_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag,
+    "GuiMerchant", cs_init, merchant_draw, cs_tick, cs_key, merchant_mouse_down, cs_mouse_up, cs_mouse_drag,
     cs_wheel_noop, cs_close, 0
 };
 static const ScreenClass ENCHANT_CLASS = {
@@ -581,8 +767,13 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
     case NW_VILLAGER: {
         static const int XY[3 * 2] = {36, 53, 62, 53, 120, 53};
         x->container_slots = 3;
+        x->current_recipe = -1;
         add_server_slots(c, 3, XY);
+        if (c->count == 3) c->slots[2].kind = SK_OUTPUT;   /* [entities] SlotMerchantResult: nothing can be put in */
         container_add_player_inventory(c, g->player, 8, 84);
+        c->changed = merchant_changed;      /* [entities] InventoryMerchant / SlotMerchantResult (NpcMerchant) */
+        c->on_take = merchant_on_take;
+        c->transfer = merchant_transfer;
         cs->draw_bg = merchant_bg;
         cs->draw_fg = merchant_fg;
         cs->layout = merchant_layout;
@@ -623,13 +814,20 @@ static struct {
 } g_chat_events[64];
 static int g_chat_event_head;
 
-static void hook_chat_events(Game *g, int type, const char *formatted, const NetTextEvent *events, int count) {
-    (void)g;
-    if (type == 2 || count <= 0) return;                 /* action bar lines are not clickable */
+/* the click / hover styles of a chat line, keyed by its formatted text (server chat, and the single player messages
+ * that carry a ClickEvent such as ScreenShotHelper's OPEN_FILE link) */
+void chat_add_events(const char *formatted, const NetTextEvent *events, int count) {
+    if (count <= 0) return;
     int i = g_chat_event_head++ % 64;
     snprintf(g_chat_events[i].text, sizeof g_chat_events[i].text, "%s", formatted);
     g_chat_events[i].count = count > 8 ? 8 : count;
     memcpy(g_chat_events[i].events, events, sizeof events[0] * (size_t)g_chat_events[i].count);
+}
+
+static void hook_chat_events(Game *g, int type, const char *formatted, const NetTextEvent *events, int count) {
+    (void)g;
+    if (type == 2) return;                               /* action bar lines are not clickable */
+    chat_add_events(formatted, events, count);
 }
 
 static void hook_trade_list(Game *g, int window_id) {
@@ -662,6 +860,12 @@ static void hook_open_book(Game *g, int hand) {
     if (g && g->player) book_open(g->player, hand, 0);
 }
 
+/* SPacketStatistics -> GuiStats.onStatsUpdated when the statistics screen is open */
+static void hook_stats_updated(Game *g) { (void)g; stats_screen_updated(); }
+
+/* SPacketPlaceGhostRecipe -> the open screen's GuiRecipeBook.setupGhostRecipe */
+static void hook_place_ghost_recipe(Game *g, int recipe) { (void)g; recipe_book_server_ghost(recipe); }
+
 /* GameSettings.getKeyDisplayString for TextComponentKeybind */
 static const char *keybind_display(const char *id) {
     for (int i = 0; i < KB_COUNT; i++)
@@ -679,18 +883,50 @@ void net_gui_init(void) {
     g_net_hooks.download_terrain = hook_download_terrain;
     g_net_hooks.display_title = hook_display_title;
     g_net_hooks.overlay_message = hook_overlay_message;
+    g_net_hooks.place_ghost_recipe = hook_place_ghost_recipe;
+    g_net_hooks.stats_updated = hook_stats_updated;
     g_chat_event_head = 0;
     memset(g_chat_events, 0, sizeof g_chat_events);
 }
 
 /* ================================================================== GuiPlayerTabOverlay */
+/* (commands agent) renderPlayerlist port, shared by multiplayer and the single player scoreboard: in single player the
+ * NetHandlerPlayClient player info map holds the local player only, and GuiIngame shows the list only while a "list"
+ * objective is displayed. */
+int gui_ingame_update_counter(void);   /* gui.c: GuiIngame.getUpdateCounter */
+
+/* NetworkPlayerInfo's health animation state for drawScoreboardValues (per player name) */
+typedef struct { char name[17]; int used; int last_health, display_health; int64_t last_health_time, blink_time; int64_t visibility_id; } TabHealth;
+static TabHealth g_tab_health[128];
+static int64_t g_tab_last_opened;     /* lastTimeOpened (updatePlayerList(true) after a hidden frame) */
+static double g_tab_last_draw = -1.0;
+
+static TabHealth *tab_health(const char *name) {
+    TabHealth *free_slot = NULL;
+    for (int i = 0; i < 128; i++) {
+        if (g_tab_health[i].used && !strcmp(g_tab_health[i].name, name)) return &g_tab_health[i];
+        if (!g_tab_health[i].used && !free_slot) free_slot = &g_tab_health[i];
+    }
+    if (!free_slot) free_slot = &g_tab_health[0];
+    memset(free_slot, 0, sizeof *free_slot);
+    free_slot->used = 1;
+    snprintf(free_slot->name, sizeof free_slot->name, "%s", name);
+    return free_slot;
+}
+
+static const NetTeam *tab_team(const NetPlayerInfo *p) { return net_team_of(p->name); }
+
+/* ENTRY_ORDERING: non-spectators first, then team name, then profile name */
 static int cmp_players(const void *a, const void *b) {
     const NetPlayerInfo *pa = a, *pb = b;
-    if (pa->game_mode == 3 && pb->game_mode != 3) return 1;      /* spectators last */
-    if (pb->game_mode == 3 && pa->game_mode != 3) return -1;
+    if ((pa->game_mode != 3) != (pb->game_mode != 3)) return pa->game_mode != 3 ? -1 : 1;
+    const NetTeam *ta = tab_team(pa), *tb = tab_team(pb);
+    int c = strcmp(ta ? ta->name : "", tb ? tb->name : "");
+    if (c) return c;
     return strcmp(pa->name, pb->name);
 }
 
+/* drawPing(width, x, y): the bars sit at x + width - 11 */
 static void draw_ping(int ping, int x, int y) {
     int bars = ping < 0 ? 5 : ping < 150 ? 0 : ping < 300 ? 1 : ping < 600 ? 2 : ping < 1000 ? 3 : 4;
     tex_bind(ICONS);
@@ -698,44 +934,153 @@ static void draw_ping(int ping, int x, int y) {
     gui_draw_tex(x, y, 0, 176 + bars * 8, 10, 8);
 }
 
+/* getPlayerName: the list display name, else ScorePlayerTeam.formatPlayerName(team, name) */
+static void tab_player_name(const NetPlayerInfo *p, char *out, size_t n) {
+    if (p->display[0]) snprintf(out, n, "%s", p->display);
+    else net_team_decorate(p->name, out, n);
+}
+
+static int tab_score(const NetObjective *o, const char *name) {
+    int v = 0;
+    if (!net_score_value(name, o->name, &v)) v = 0;   /* getOrCreateScore: a missing score is 0 */
+    return v;
+}
+
+/* drawScoreboardValues */
+static void draw_scoreboard_values(Game *g, const NetObjective *o, int y, const char *name, int x0, int x1) {
+    int v = tab_score(o, name);
+    if (o->render_type == 1) {
+        TabHealth *h = tab_health(name);
+        int64_t now = (int64_t)(plat_time() * 1000.0);
+        int counter = gui_ingame_update_counter();
+        tex_bind(ICONS);
+        if (g_tab_last_opened == h->visibility_id) {
+            if (v < h->last_health) { h->last_health_time = now; h->blink_time = counter + 20; }
+            else if (v > h->last_health) { h->last_health_time = now; h->blink_time = counter + 10; }
+        }
+        if (now - h->last_health_time > 1000 || g_tab_last_opened != h->visibility_id) {
+            h->last_health = v;
+            h->display_health = v;
+            h->last_health_time = now;
+        }
+        h->visibility_id = g_tab_last_opened;
+        h->last_health = v;
+        int hearts = (int)ceilf((float)(v > h->display_health ? v : h->display_health) / 2.0f);
+        int a = (int)ceil((double)(v / 2)), b = (int)ceil((double)(h->display_health / 2));
+        int slots = a > b ? a : b;
+        if (slots < 10) slots = 10;
+        int blink = h->blink_time > counter && (h->blink_time - counter) / 3 % 2 == 1;
+        if (hearts > 0) {
+            float f = (float)(x1 - x0 - 4) / (float)slots;
+            if (f > 9.0f) f = 9.0f;
+            if (f > 3.0f) {
+                glColor4f(1, 1, 1, 1);
+                for (int i = hearts; i < slots; i++) gui_draw_tex((int)((float)x0 + (float)i * f), y, blink ? 25 : 16, 0, 9, 9);
+                for (int i = 0; i < hearts; i++) {
+                    int hx = (int)((float)x0 + (float)i * f);
+                    gui_draw_tex(hx, y, blink ? 25 : 16, 0, 9, 9);
+                    if (blink) {
+                        if (i * 2 + 1 < h->display_health) gui_draw_tex(hx, y, 70, 0, 9, 9);
+                        if (i * 2 + 1 == h->display_health) gui_draw_tex(hx, y, 79, 0, 9, 9);
+                    }
+                    if (i * 2 + 1 < v) gui_draw_tex(hx, y, i >= 10 ? 160 : 52, 0, 9, 9);
+                    if (i * 2 + 1 == v) gui_draw_tex(hx, y, i >= 10 ? 169 : 61, 0, 9, 9);
+                }
+            } else {
+                float f2 = (float)v / 20.0f;
+                if (f2 < 0.0f) f2 = 0.0f;
+                if (f2 > 1.0f) f2 = 1.0f;
+                uint32_t col = (uint32_t)((int)((1.0f - f2) * 255.0f) << 16 | (int)(f2 * 255.0f) << 8);
+                char s[48], num[40];
+                /* "" + (float)v / 2.0f: Float.toString of a half integer */
+                snprintf(num, sizeof num, "%.1f", (double)((float)v / 2.0f));
+                snprintf(s, sizeof s, "%s", num);
+                if (x1 - font_width("hp") - font_width(s) >= x0) snprintf(s, sizeof s, "%shp", num);
+                font_draw_shadow(s, (float)((x1 + x0) / 2 - font_width(s) / 2), (float)y, col | 0xFF000000u);
+            }
+        }
+        (void)g;
+    } else {
+        char s[32];
+        snprintf(s, sizeof s, "\xC2\xA7" "e%d", v);
+        font_draw_shadow(s, (float)(x1 - font_width(s)), (float)y, 0xFFFFFFFFu);
+    }
+}
+
 void net_tab_overlay_draw(Game *g) {
-    if (!net_in_play() || g_net.player_count <= 0) return;
-    NetPlayerInfo list[128];
-    int n = g_net.player_count > 128 ? 128 : g_net.player_count;
-    memcpy(list, g_net.players, sizeof list[0] * (size_t)n);
+    if (g_options.hide_gui) return;
+    NetPlayerInfo *list = xmalloc(sizeof(NetPlayerInfo) * 128);
+    int n = 0, integrated = 0;
+    const NetObjective *list_obj = net_display_objective(0);
+    if (net_in_play()) {
+        n = g_net.player_count > 128 ? 128 : g_net.player_count;
+        memcpy(list, g_net.players, sizeof list[0] * (size_t)n);
+    } else if (g->world && g->player && !g->world->is_remote) {
+        /* the integrated server's player list: the local player (ping 0) */
+        integrated = 1;
+        memset(&list[0], 0, sizeof list[0]);
+        snprintf(list[0].name, sizeof list[0].name, "%s", sb_player_name());
+        list[0].game_mode = g->player->game_type;
+        n = 1;
+    }
+    /* GuiIngame: in single player the list only shows for more than one player or a "list" objective */
+    if (n <= 0 || (integrated && n <= 1 && !list_obj)) { g_tab_last_draw = -1.0; free(list); return; }
+    /* updatePlayerList(true): lastTimeOpened is taken when the list becomes visible */
+    double now_s = plat_time();
+    if (g_tab_last_draw < 0.0 || now_s - g_tab_last_draw > 0.25) g_tab_last_opened = (int64_t)(now_s * 1000.0);
+    g_tab_last_draw = now_s;
     qsort(list, (size_t)n, sizeof list[0], cmp_players);
 
-    /* GuiPlayerTabOverlay.renderPlayerlist: at most 20 rows per column */
+    int name_width = 0, score_width = 0;
+    char (*labels)[256] = xmalloc(sizeof(*labels) * 128);
+    for (int i = 0; i < n; i++) {
+        tab_player_name(&list[i], labels[i], sizeof labels[i]);
+        int w = font_width(labels[i]);
+        if (w > name_width) name_width = w;
+        if (!list_obj || list_obj->render_type == 1) continue;
+        char sc[32];
+        snprintf(sc, sizeof sc, " %d", tab_score(list_obj, list[i].name));
+        w = font_width(sc);
+        if (w > score_width) score_width = w;
+    }
+    if (n > 80) n = 80;
     int rows = n, columns = 1;
     while (rows > 20) {
         columns++;
         rows = (n + columns - 1) / columns;
     }
-    int name_width = 0;
-    char labels[128][256];
-    for (int i = 0; i < n; i++) {
-        if (list[i].display[0]) snprintf(labels[i], sizeof labels[i], "%s", list[i].display);
-        else net_team_decorate(list[i].name, labels[i], sizeof labels[i]);
-        int w = font_width(labels[i]);
-        if (w > name_width) name_width = w;
-    }
-    const NetObjective *list_obj = net_display_objective(0);
-    int score_width = list_obj ? 20 : 0;
-    int column_width = name_width + 13 + score_width + 13;
+    int heads = integrated || g_net.conn.encrypted;
+    int obj_width = list_obj ? (list_obj->render_type == 1 ? 90 : score_width) : 0;
+    int sw = g->scaled_width;
+    int cw = columns * ((heads ? 9 : 0) + name_width + obj_width + 13);
+    if (cw > sw - 50) cw = sw - 50;
+    int column_width = cw / columns;
+    int left = sw / 2 - (column_width * columns + (columns - 1) * 5) / 2;
+    int y = 10;
     int total = column_width * columns + (columns - 1) * 5;
-    int left = (g->scaled_width - total) / 2;
-    int top = 10;
 
     char header[1024], footer[1024];
     int header_lines = 0, footer_lines = 0;
-    if (g_net.tab_header[0]) header_lines = font_wrap(g_net.tab_header, g->scaled_width - 50, header, sizeof header);
-    if (g_net.tab_footer[0]) footer_lines = font_wrap(g_net.tab_footer, g->scaled_width - 50, footer, sizeof footer);
+    if (net_in_play() && g_net.tab_header[0]) header_lines = font_wrap(g_net.tab_header, sw - 50, header, sizeof header);
+    if (net_in_play() && g_net.tab_footer[0]) footer_lines = font_wrap(g_net.tab_footer, sw - 50, footer, sizeof footer);
+    for (int pass = 0; pass < 2; pass++) {
+        const char *p = pass ? footer : header;
+        for (int i = 0; i < (pass ? footer_lines : header_lines); i++) {
+            char line[256];
+            const char *nl = strchr(p, '\n');
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (len >= sizeof line) len = sizeof line - 1;
+            memcpy(line, p, len);
+            line[len] = 0;
+            if (font_width(line) > total) total = font_width(line);
+            p = nl ? nl + 1 : p + len;
+        }
+    }
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    int y = top;
     if (header_lines > 0) {
-        gui_draw_rect(left - 1, y - 1, left + total + 1, y + header_lines * 9, 0x20000000u);
+        gui_draw_rect(sw / 2 - total / 2 - 1, y - 1, sw / 2 + total / 2 + 1, y + header_lines * 9, 0x80000000u);
         const char *p = header;
         for (int i = 0; i < header_lines; i++) {
             char line[256];
@@ -744,32 +1089,45 @@ void net_tab_overlay_draw(Game *g) {
             if (len >= sizeof line) len = sizeof line - 1;
             memcpy(line, p, len);
             line[len] = 0;
-            font_draw_shadow(line, (float)(g->scaled_width / 2 - font_width(line) / 2), (float)y, 0xFFFFFFFFu);
+            font_draw_shadow(line, (float)(sw / 2 - font_width(line) / 2), (float)y, 0xFFFFFFFFu);
             y += 9;
             p = nl ? nl + 1 : p + len;
         }
-        y += 1;
+        y++;
     }
-    int body_top = y;
+    gui_draw_rect(sw / 2 - total / 2 - 1, y - 1, sw / 2 + total / 2 + 1, y + rows * 9, 0x80000000u);
     for (int i = 0; i < n; i++) {
         int col = i / rows, row = i % rows;
-        int x = left + col * (column_width + 5);
-        int ry = body_top + row * 9;
-        gui_draw_rect(x, ry, x + column_width, ry + 8, 0x20000000u);
-        font_draw_shadow(labels[i], (float)(x + 1), (float)ry, 0xFFFFFFFFu);
-        if (list_obj) {
-            int value;
-            if (net_score_value(list[i].name, list_obj->name, &value)) {
-                char num[16];
-                snprintf(num, sizeof num, "%d", value);
-                font_draw_shadow(num, (float)(x + column_width - 13 - font_width(num)), (float)ry, 0xFFFF55FFu);
-            }
+        int x = left + col * column_width + col * 5;
+        int ry = y + row * 9;
+        glEnable(GL_BLEND);
+        gui_draw_rect(x, ry, x + column_width, ry + 8, 0x20FFFFFFu);
+        glColor4f(1, 1, 1, 1);
+        if (heads) {
+            /* the skin's face and (when worn) hat layer; Dinnerbone / Grumm wearing a cape are drawn upside down */
+            int flip = g->player && !strcmp(list[i].name, sb_player_name()) && g_options.model_parts[0] &&
+                       (!strcmp(list[i].name, "Dinnerbone") || !strcmp(list[i].name, "Grumm"));
+            tex_bind("textures/entity/steve.png");
+            gui_draw_tex_scaled(x, ry, 8.0f, (float)(8 + (flip ? 8 : 0)), 8, flip ? -8 : 8, 8, 8, 64.0f, 64.0f);
+            int is_me = g->player && !strcmp(list[i].name, sb_player_name());
+            if (is_me && g_options.model_parts[6])
+                gui_draw_tex_scaled(x, ry, 40.0f, (float)(8 + (flip ? 8 : 0)), 8, flip ? -8 : 8, 8, 8, 64.0f, 64.0f);
+            x += 9;
         }
-        draw_ping(list[i].ping, x + column_width - 11, ry);
+        if (list[i].game_mode == 3) {
+            char it[270];
+            snprintf(it, sizeof it, "\xC2\xA7" "o%s", labels[i]);
+            font_draw_shadow(it, (float)x, (float)ry, 0x90FFFFFFu);
+        } else font_draw_shadow(labels[i], (float)x, (float)ry, 0xFFFFFFFFu);
+        if (list_obj && list[i].game_mode != 3) {
+            int x0 = x + name_width + 1, x1 = x0 + obj_width;
+            if (x1 - x0 > 5) draw_scoreboard_values(g, list_obj, ry, list[i].name, x0, x1);
+        }
+        draw_ping(integrated ? 0 : list[i].ping, x - (heads ? 9 : 0) + column_width - 11, ry);
     }
-    y = body_top + rows * 9 + 1;
     if (footer_lines > 0) {
-        gui_draw_rect(left - 1, y, left + total + 1, y + footer_lines * 9 + 1, 0x20000000u);
+        y += rows * 9 + 1;
+        gui_draw_rect(sw / 2 - total / 2 - 1, y - 1, sw / 2 + total / 2 + 1, y + footer_lines * 9, 0x80000000u);
         const char *p = footer;
         for (int i = 0; i < footer_lines; i++) {
             char line[256];
@@ -778,12 +1136,14 @@ void net_tab_overlay_draw(Game *g) {
             if (len >= sizeof line) len = sizeof line - 1;
             memcpy(line, p, len);
             line[len] = 0;
-            font_draw_shadow(line, (float)(g->scaled_width / 2 - font_width(line) / 2), (float)(y + 1), 0xFFFFFFFFu);
+            font_draw_shadow(line, (float)(sw / 2 - font_width(line) / 2), (float)y, 0xFFFFFFFFu);
             y += 9;
             p = nl ? nl + 1 : p + len;
         }
     }
     glDisable(GL_BLEND);
+    free(labels);
+    free(list);
 }
 
 /* ================================================================== GuiIngame.renderScoreboard (sidebar) */
@@ -830,39 +1190,41 @@ void net_boss_overlay_draw(Game *g) {
     glColor4f(1, 1, 1, 1);
 }
 
+/* GuiIngame.renderScoreboard (commands agent: exact layout; also drawn for the single player scoreboard mirror).
+ * Both overlays belong to renderGameOverlay, so F1 hides them. */
 void net_scoreboard_draw(Game *g) {
-    if (!net_in_play()) return;
-    net_boss_overlay_draw(g);
+    if (g_options.hide_gui) return;
+    if (net_in_play()) net_boss_overlay_draw(g);
+    else if (!g->world || g->world->is_remote) return;
     const NetObjective *o = net_sidebar_objective();
     if (!o) return;
     const NetScore *rows[15];
     int n = net_sidebar_rows(rows, 15);
     if (n == 0) return;
     int width = font_width(o->display);
-    char values[15][16];
+    char names[15][320], values[15][24];
     for (int i = 0; i < n; i++) {
-        char decorated[320];
-        net_team_decorate(rows[i]->entry, decorated, sizeof decorated);
-        snprintf(values[i], sizeof values[i], "%d", rows[i]->value);
-        int w = font_width(decorated) + font_width(": ") + font_width(values[i]);
+        net_team_decorate(rows[i]->entry, names[i], sizeof names[i]);
+        snprintf(values[i], sizeof values[i], "\xC2\xA7" "c%d", rows[i]->value);
+        char line[360];
+        snprintf(line, sizeof line, "%s: %s", names[i], values[i]);
+        int w = font_width(line);
         if (w > width) width = w;
     }
-    int bottom = g->scaled_height / 2 + n * 9 / 2;
-    int right = g->scaled_width - 3;
-    int left = right - width - 2;
+    int bottom = g->scaled_height / 2 + n * 9 / 3;
+    int left = g->scaled_width - width - 3;
+    int right = g->scaled_width - 3 + 2;
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     for (int i = 0; i < n; i++) {
         int y = bottom - (i + 1) * 9;
-        char decorated[320];
-        net_team_decorate(rows[i]->entry, decorated, sizeof decorated);
         gui_draw_rect(left - 2, y, right, y + 9, 0x50000000u);
-        font_draw(decorated, (float)left, (float)y, 0x00FFFFFFu | 0xFF000000u);
-        font_draw(values[i], (float)(right - font_width(values[i])), (float)y, 0xFFFF5555u);
+        font_draw(names[i], (float)left, (float)y, 0xFFFFFFFFu);
+        font_draw(values[i], (float)(right - font_width(values[i])), (float)y, 0xFFFFFFFFu);
         if (i == n - 1) {   /* the title sits above the top row */
-            int ty = y - 9;
-            gui_draw_rect(left - 2, ty, right, ty + 9, 0x60000000u);
-            font_draw(o->display, (float)(left + width / 2 - font_width(o->display) / 2), (float)ty, 0xFFFFFFFFu);
+            gui_draw_rect(left - 2, y - 9 - 1, right, y - 1, 0x60000000u);
+            gui_draw_rect(left - 2, y - 1, right, y, 0x50000000u);
+            font_draw(o->display, (float)(left + width / 2 - font_width(o->display) / 2), (float)(y - 9), 0xFFFFFFFFu);
         }
     }
     glDisable(GL_BLEND);
@@ -881,7 +1243,7 @@ static int byte_offset_at(const char *s, int x) {
     return (int)strlen(s);
 }
 
-static const NetTextEvent *event_at(Game *g, int mouse_x, int mouse_y) {
+const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y) {
     int col = 0;
     int line = hud_chat_line_at(g, mouse_x, mouse_y, &col);   /* gui.c: the drawn (wrapped, scaled) chat layout */
     if (line < 0) return NULL;
@@ -899,30 +1261,9 @@ static const NetTextEvent *event_at(Game *g, int mouse_x, int mouse_y) {
 }
 
 int net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n) {
-    if (!net_in_play()) return 0;
-    const NetTextEvent *ev = event_at(g, mouse_x, mouse_y);
+    const NetTextEvent *ev = chat_event_at(g, mouse_x, mouse_y);
     if (!ev || !ev->hover[0]) return 0;
     snprintf(out, n, "%s", ev->hover);
     return 1;
-}
-
-int net_chat_click(Game *g, int mouse_x, int mouse_y) {
-    if (!net_in_play()) return 0;
-    const NetTextEvent *ev = event_at(g, mouse_x, mouse_y);
-    if (!ev) return 0;
-    switch (ev->click) {
-    case NET_CLICK_RUN_COMMAND:
-        net_send_chat(ev->value);
-        return 1;
-    case NET_CLICK_SUGGEST_COMMAND:
-        game_display_screen(g, screen_chat(ev->value));
-        return 1;
-    case NET_CLICK_OPEN_URL:
-        /* GuiScreen.handleComponentClick opens a browser; this client never launches one */
-        game_chat(g, "%s%s", SECT "7", ev->value);
-        return 1;
-    default:
-        return 0;
-    }
 }
 

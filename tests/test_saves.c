@@ -5,12 +5,11 @@
  *      data/<name>.dat is decompressed, parsed and re-serialised; the bytes must equal the decompressed input exactly
  *      (CompressedStreamTools read -> write is lossless, including tag order and modified UTF-8 strings).
  *   2. Chunk identity (AnvilChunkLoader.readChunkFromNBT -> writeChunkToNBT through region.c): chunk_from_nbt +
- *      chunk_to_nbt must give back the same Level compound. Compared tag by tag with compound key order ignored,
- *      because vanilla's NBTTagCompound is a HashMap (its on-disk key order is hash order, which this client does
- *      not reproduce). Where the input already uses our key order (chunks SlopCraft wrote) the serialised bytes
- *      must be identical too. LastUpdate is excluded (both games stamp the save time). TileTicks are compared as a
- *      set of the chunk's own ticks: vanilla's getPendingBlockUpdates(chunk) also copies the ticks of the two
- *      block columns west / north of the chunk into its list, those are counted and reported separately.
+ *      chunk_to_nbt must give back the same Level compound (compared tag by tag). nbt.c writes every compound in
+ *      java.util.HashMap iteration order, as NBTTagCompound does, so a chunk vanilla wrote (current DataVersion, no
+ *      typed empty list) must also come back byte for byte; LastUpdate is copied over (both games stamp the save
+ *      time). TileTicks follow WorldServer.getPendingBlockUpdates(chunk): the chunk's ticks plus those of the two
+ *      block columns west / north of it, in (time, priority, load order) order, duplicates dropped on load.
  *   3. RegionFile sector allocation: all chunks of a region are written with region_write_chunk into a fresh file
  *      under build/tmp, next to a simulation of RegionFile.write fed with the same compressed lengths; the offset
  *      tables must match, as must the in-place rewrite and the grow-and-move cases. Every chunk read back must
@@ -18,9 +17,18 @@
  *      Deflater (zlib level 6, dynamic Huffman) is not reproduced by compress.c (fixed Huffman), so vanilla and
  *      SlopCraft write different but equally valid zlib streams; the ratio is printed.
  *   4. stats/<uuid>.json: StatisticsManagerServer round trip (stats_from_json -> stats_to_json), compared as JSON.
+ *   5. AnvilSaveConverter (anvil_convert.c): a synthetic McRegion world written under build/tmp/anvil_conv is converted
+ *      and checked section by section (ids, Data / light nibble re-ordering, skipped empty sections, HeightMap,
+ *      biomes from the provider against src/gen, entity / tile lists), plus the skip / abort rules of convertChunks,
+ *      the progress sequence, level.dat_mcr and version 19133. Runs before the worlds.
+ *
+ *   5. The data fixer (datafix.c, DataFixesManager.createFixer): unit checks with hand-built pre-1.9 NBT for every fix
+ *      and walker, the strict JSON text conversion of signs and books; chunks older than DataVersion 1343 go through
+ *      the fixer before step 2, as in AnvilChunkLoader.loadChunk.
  *
  * Usage: test_saves [saves_dir [world|- [max_regions]]]   (default build/testgame/saves, all worlds; run from the
- *        project root)
+ *        project root). Running every world takes over half an hour: pass one world (e.g. flat_test).
+ *        test_saves --datafix runs only the data fixer unit checks.
  * Build (Git Bash, project root, after ./build.sh):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
@@ -29,6 +37,11 @@
 #include "world.h"
 #include "block.h"
 #include "stats.h"
+#include "datafix.h"
+#include "gen.h"
+#include "anvil_convert.h"
+#include <math.h>
+#include <unistd.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +53,8 @@ static int fails, checks;
 
 static struct {
     int worlds, regions, chunks, gzip_chunks, nbt_identical, chunk_semantic, chunk_bytes_same_order, chunk_bytes_identical;
+    int datafixed;
+    int reordered_inputs;
     int unknown_blocks, duplicate_ticks, old_data_version, numeric_tick_ids, defaults_added, mcr_files, typed_empty_lists, border_ticks, dat_files, dat_identical, alloc_regions, alloc_match, readback_ok, stats_files, stats_ok;
     size_t vanilla_zlib_bytes, our_zlib_bytes;
     int key_diffs[16];
@@ -79,14 +94,21 @@ static int nbt_payload_equal(const Nbt *a, const Nbt *b) {
 }
 static int nbt_equal(const Nbt *a, const Nbt *b) { return a && b && nbt_payload_equal(a, b); }
 
-/* same keys in the same order, recursively (then the serialised bytes must match exactly) */
-static int nbt_same_order(const Nbt *a, const Nbt *b) {
-    if (a->type != b->type || a->count != b->count) return 0;
-    if (a->type != TAG_COMPOUND && a->type != TAG_LIST) return 1;
-    for (int i = 0; i < a->count; i++) {
-        if (a->type == TAG_COMPOUND && strcmp(a->children[i]->name, b->children[i]->name)) return 0;
-        if (!nbt_same_order(a->children[i], b->children[i])) return 0;
+/* every compound's keys already in java.util.HashMap iteration order (what NBTTagCompound.write produces). A file
+ * that is not (older SlopCraft builds wrote insertion order) comes out reordered, in vanilla as here. */
+static int nbt_in_java_order(const Nbt *t) {
+    if (t->type == TAG_COMPOUND && t->count > 1) {
+        int n = t->count, ok = 1;
+        int32_t *h = malloc(sizeof(int32_t) * (size_t)n);
+        int *perm = malloc(sizeof(int) * (size_t)n);
+        for (int i = 0; i < n; i++) h[i] = java_string_hash(t->children[i]->name);
+        java_hashmap_order(h, n, perm);
+        for (int i = 0; i < n && ok; i++) ok = perm[i] == i;
+        free(h); free(perm);
+        if (!ok) return 0;
     }
+    if (t->type == TAG_COMPOUND || t->type == TAG_LIST)
+        for (int i = 0; i < t->count; i++) if (!nbt_in_java_order(t->children[i])) return 0;
     return 1;
 }
 
@@ -171,22 +193,23 @@ static int same_tick_target(const Nbt *a, const Nbt *b) {
            nbt_int(a, "z", 0) == nbt_int(b, "z", 0);
 }
 
+/* WorldServer.getPendingBlockUpdates(chunk): the chunk's own ticks and those of the two block columns west / north of
+ * it, in (time, priority, load order) order; a vanilla chunk re-saved alone gives back its list minus duplicates */
 static int ticks_match(const Nbt *orig, const Nbt *ours, int cx, int cz, int *border) {
-    int own = 0;
+    int kept = 0;
     for (int i = 0; orig && i < orig->count; i++) {
         const Nbt *t = orig->children[i];
-        if (!tick_in_chunk(t, cx, cz)) { (*border)++; continue; }
+        if (!tick_in_chunk(t, cx, cz)) (*border)++;
         int dup = 0;
         for (int k = 0; k < i && !dup; k++) dup = same_tick_target(orig->children[k], t);
         if (dup) { R.duplicate_ticks++; continue; }
-        own++;
         Nbt *tn = tick_normalised(t);
-        int found = 0;
-        for (int k = 0; ours && k < ours->count && !found; k++) found = nbt_equal(tn, ours->children[k]);
+        int same = ours && kept < ours->count && nbt_equal(tn, ours->children[kept]);
         nbt_free(tn);
-        if (!found) return 0;
+        if (!same) return 0;
+        kept++;
     }
-    return own == (ours ? ours->count : 0);
+    return kept == (ours ? ours->count : 0);
 }
 
 /* ---------------------------------------------------------------- vanilla RegionFile.write sector allocation */
@@ -257,6 +280,7 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
         uint8_t *ser = nbt_serialize(root, &sn);
         int same = sn == un && !memcmp(ser, raw, un);
         if (!same && has_typed_empty_list(root)) { R.typed_empty_lists++; same = 2; }   /* vanilla normalises too */
+        if (!same && !nbt_in_java_order(root)) { R.reordered_inputs++; same = 3; }       /* vanilla reorders too */
         CHECK(same, "%s chunk %d: NBT re-serialisation differs (%zu vs %zu bytes)", path, idx, sn, un);
         R.nbt_identical += same == 1;
         size_t zn;
@@ -266,14 +290,24 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
         free(ser);
         roots[idx] = root; raws[idx] = raw; raw_lens[idx] = un;
 
-        /* 2. chunk_from_nbt -> chunk_to_nbt */
+        /* 2. chunk_from_nbt -> chunk_to_nbt. AnvilChunkLoader.loadChunk runs the data fixer first (world.c does too),
+         * so a chunk from an older DataVersion is compared with its fixed NBT; those that a fix changed are counted */
         int cx = rx * 32 + (idx & 31), cz = rz * 32 + (idx >> 5);
-        const Nbt *lvl = nbt_get(root, "Level");
-        if (!lvl) continue;
+        Nbt *fixed = root;
+        if (!nbt_get(root, "DataVersion") || nbt_int(root, "DataVersion", -1) < 1343) {
+            fixed = nbt_parse(raw, un);
+            CHECK(datafix_process(DF_CHUNK, fixed), "%s chunk %d,%d: data fixer exception", path, cx, cz);
+            size_t fn, rn;
+            uint8_t *fd = nbt_serialize(fixed, &fn), *rd = nbt_serialize(root, &rn);
+            if (fn != rn || memcmp(fd, rd, rn)) R.datafixed++;
+            free(fd); free(rd);
+        }
+        const Nbt *lvl = nbt_get(fixed, "Level");
+        if (!lvl) { if (fixed != root) nbt_free(fixed); continue; }
         w->tick_count = 0;
-        Chunk *c = chunk_from_nbt(w, root, cx, cz);
+        Chunk *c = chunk_from_nbt(w, fixed, cx, cz);
         CHECK(c != NULL, "%s chunk %d,%d: chunk_from_nbt failed", path, cx, cz);
-        if (!c) continue;
+        if (!c) { if (fixed != root) nbt_free(fixed); continue; }
         Nbt *back = chunk_to_nbt(w, c);
         R.unknown_blocks += normalise_unknown_blocks(nbt_get(lvl, "Sections"));
         const Nbt *blvl = nbt_get(back, "Level");
@@ -329,13 +363,19 @@ static void test_region(World *w, const char *region_dir, const char *file, cons
         /* byte identity where the key order already agrees (LastUpdate copied over: it is a save timestamp) */
         Nbt *lu = nbt_get(blvl, "LastUpdate");
         if (lu) lu->v.i = nbt_int(lvl, "LastUpdate", 0);
-        if (all && nbt_same_order(root, back)) {
+        /* every compound is written in HashMap order, so a vanilla chunk (current DataVersion, no typed empty list, no
+         * duplicate ticks) re-saved from chunk_from_nbt must give back its own bytes */
+        if (all && fixed == root && nbt_in_java_order(root) && !has_typed_empty_list(root)) {
             R.chunk_bytes_same_order++;
             uint8_t *ours = nbt_serialize(back, &sn);
-            R.chunk_bytes_identical += sn == un && !memcmp(ours, raw, un);
+            int ident = sn == un && !memcmp(ours, raw, un);
+            R.chunk_bytes_identical += ident;
+            if (!ident && R.chunk_bytes_same_order - R.chunk_bytes_identical <= 3)
+                printf("  bytes differ after the round trip: %s chunk %d,%d (%zu vs %zu bytes)\n", path, cx, cz, sn, un);
             free(ours);
         }
         nbt_free(back);
+        if (fixed != root) nbt_free(fixed);
         for (int s = 0; s < CHUNK_SECTIONS; s++) free(c->sections[s]);
         nbt_free(c->entities_nbt); nbt_free(c->tile_entities_nbt); nbt_free(c->tile_ticks_nbt);
         free(c);
@@ -429,6 +469,7 @@ static void test_dat(const char *path) {
         uint8_t *ser = nbt_serialize(t, &sn);
         int same = sn == un && !memcmp(ser, raw, un);
         if (!same && has_typed_empty_list(t)) { R.typed_empty_lists++; same = 2; }
+        if (!same && !nbt_in_java_order(t)) { R.reordered_inputs++; same = 3; }
         CHECK(same, "%s: NBT re-serialisation differs", path);
         R.dat_identical += same == 1;
         if (gz) {   /* our gzip framing reads back to the same bytes */
@@ -534,10 +575,711 @@ static void test_world(const char *saves, const char *name) {
     test_stats_dir(p);
 }
 
+/* ---------------------------------------------------------------- 5. AnvilSaveConverter (McRegion -> Anvil) */
+/* A synthetic McRegion world is written under build/tmp/anvil_conv by hand (old 128-high chunks: Blocks x/z/y with y
+ * fastest, nibble arrays in the same order, HeightMap bytes), converted with anvil_convert_map_format and checked
+ * against values derived here directly from ChunkLoader.convertToAnvilFormat / AnvilSaveConverter. */
+static uint32_t conv_rng;
+static int conv_next(int n) { conv_rng = conv_rng * 1103515245u + 12345u; return (int)((conv_rng >> 16) % (uint32_t)n); }
+
+static void delete_tree_simple(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) { remove(path); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sub[1400];
+        snprintf(sub, sizeof sub, "%s/%s", path, e->d_name);
+        if (is_dir(sub)) delete_tree_simple(sub);
+        else remove(sub);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static Nbt *mk_bytes(const char *name, const uint8_t *d, int n) {
+    Nbt *t = nbt_new(TAG_BYTE_ARRAY, name);
+    t->bytes = malloc((size_t)n + 1);
+    memcpy(t->bytes, d, (size_t)n);
+    t->count = n;
+    return t;
+}
+
+typedef struct {
+    int x, z;
+    uint8_t blocks[32768], data[16384], sky[16384], light[16384], height[256];
+} OldChunk;
+
+/* old chunk: section 0 full of ids 1..255, 1 empty, 2 one id 200 block at (5, 40, 9), 3..6 empty, 7 one bedrock at
+ * (15, 127, 15); every nibble random (the skipped sections' nibbles must disappear with them) */
+static void old_chunk_fill(OldChunk *c, int x, int z, uint32_t seed) {
+    conv_rng = seed;
+    c->x = x; c->z = z;
+    memset(c->blocks, 0, sizeof c->blocks);
+    for (int bx = 0; bx < 16; bx++) for (int bz = 0; bz < 16; bz++) for (int y = 0; y < 16; y++)
+        c->blocks[bx << 11 | bz << 7 | y] = (uint8_t)(1 + conv_next(255));
+    c->blocks[5 << 11 | 9 << 7 | 40] = 200;
+    c->blocks[15 << 11 | 15 << 7 | 127] = 7;
+    for (int i = 0; i < 16384; i++) { c->data[i] = (uint8_t)conv_next(256); c->sky[i] = (uint8_t)conv_next(256); c->light[i] = (uint8_t)conv_next(256); }
+    for (int i = 0; i < 256; i++) c->height[i] = (uint8_t)(i == 7 ? 128 : conv_next(129));   /* 128 is -128 as a byte */
+}
+
+static Nbt *old_chunk_nbt(const OldChunk *c, int variant) {
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *l = nbt_add(root, nbt_new(TAG_COMPOUND, "Level"));
+    nbt_set_int(l, TAG_INT, "xPos", c->x);
+    nbt_set_int(l, TAG_INT, "zPos", c->z);
+    if (variant == 0) nbt_set_int(l, TAG_LONG, "LastUpdate", 123456789012LL);
+    else nbt_set_int(l, TAG_INT, "LastUpdate", 4242);                /* an int LastUpdate reads through getLong */
+    nbt_set_int(l, TAG_BYTE, "TerrainPopulated", variant == 0);
+    nbt_add(l, mk_bytes("Blocks", c->blocks, 32768));
+    nbt_add(l, mk_bytes("Data", c->data, 16384));
+    nbt_add(l, mk_bytes("SkyLight", c->sky, 16384));
+    nbt_add(l, mk_bytes("BlockLight", c->light, 16384));
+    nbt_add(l, mk_bytes("HeightMap", c->height, 256));
+    if (variant == 0) {
+        Nbt *ents = nbt_add(l, nbt_new(TAG_LIST, "Entities"));
+        Nbt *pig = nbt_add(ents, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(pig, "id", "Pig");
+        nbt_set_int(pig, TAG_SHORT, "Health", 10);
+        Nbt *tes = nbt_add(l, nbt_new(TAG_LIST, "TileEntities"));
+        Nbt *chest = nbt_add(tes, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(chest, "id", "Chest");
+        nbt_set_int(chest, TAG_INT, "x", c->x * 16 + 1);
+        nbt_set_int(chest, TAG_INT, "y", 10);
+        nbt_set_int(chest, TAG_INT, "z", c->z * 16 + 2);
+        Nbt *ticks = nbt_add(l, nbt_new(TAG_LIST, "TileTicks"));
+        Nbt *t = nbt_add(ticks, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_int(t, TAG_INT, "i", 8);
+        nbt_set_int(t, TAG_INT, "t", 5);
+        nbt_set_int(t, TAG_INT, "x", c->x * 16);
+        nbt_set_int(t, TAG_INT, "y", 60);
+        nbt_set_int(t, TAG_INT, "z", c->z * 16);
+    } else {
+        /* Entities as a list of ints: getTagList(.., 10) gives a new empty list; no TileEntities / TileTicks */
+        Nbt *ents = nbt_add(l, nbt_new(TAG_LIST, "Entities"));
+        nbt_set_int(ents, TAG_INT, NULL, 1);
+    }
+    return root;
+}
+
+/* McRegion file: 1024 offsets + 1024 timestamps, chunks as length, version, compressed payload in 4 KiB sectors */
+typedef struct { int x, z; Nbt *root; int version; int garbage; } McrChunk;
+static void write_mcr(const char *path, const McrChunk *ch, int n) {
+    Buf b = {0};
+    static const uint8_t zero[8192];
+    buf_push(&b, zero, 8192);
+    for (int i = 0; i < n; i++) {
+        size_t raw_len, z_len;
+        uint8_t *raw = nbt_serialize(ch[i].root, &raw_len);
+        uint8_t *z = ch[i].version == 1 ? gzip_compress(raw, raw_len, &z_len) : zlib_compress(raw, raw_len, &z_len);
+        free(raw);
+        if (ch[i].garbage) memset(z + 2, 0xFF, z_len > 40 ? 38 : z_len - 2);   /* corrupt deflate stream */
+        int start = (int)(b.len / 4096), sectors = (int)((z_len + 5) / 4096 + 1);
+        uint32_t len = (uint32_t)z_len + 1;
+        uint8_t head[5] = {(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len, (uint8_t)ch[i].version};
+        buf_push(&b, head, 5);
+        buf_push(&b, z, z_len);
+        free(z);
+        while (b.len % 4096) buf_push(&b, zero, 1);
+        uint32_t o = (uint32_t)start << 8 | (uint32_t)sectors;
+        uint8_t *op = b.data + (ch[i].x + ch[i].z * 32) * 4;
+        op[0] = (uint8_t)(o >> 24); op[1] = (uint8_t)(o >> 16); op[2] = (uint8_t)(o >> 8); op[3] = (uint8_t)o;
+    }
+    file_write(path, b.data, b.len);
+    buf_free(&b);
+}
+
+static int conv_progress[4096], conv_progress_n;
+static void conv_progress_cb(void *ctx, int p) { (void)ctx; if (conv_progress_n < 4096) conv_progress[conv_progress_n++] = p; }
+
+static void write_level(const char *dir, int version, const char *gen_name, int gen_version, const char *options, int64_t seed) {
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *d = nbt_add(root, nbt_new(TAG_COMPOUND, "Data"));
+    nbt_set_string(d, "LevelName", "Converted");
+    nbt_set_int(d, TAG_LONG, "RandomSeed", seed);
+    nbt_set_string(d, "generatorName", gen_name);
+    nbt_set_int(d, TAG_INT, "generatorVersion", gen_version);
+    if (options) nbt_set_string(d, "generatorOptions", options);
+    if (version) nbt_set_int(d, TAG_INT, "version", version);
+    nbt_set_int(d, TAG_INT, "SpawnX", 8);
+    nbt_set_int(d, TAG_INT, "SpawnY", 64);
+    nbt_set_int(d, TAG_INT, "SpawnZ", 8);
+    char p[1300];
+    snprintf(p, sizeof p, "%s/level.dat", dir);
+    nbt_save_gzip(p, root);
+    nbt_free(root);
+}
+
+static int old_nibble(const uint8_t *a, int x, int y, int z) { int i = x << 11 | z << 7 | y; return (a[i >> 1] >> ((i & 1) * 4)) & 15; }
+static int new_nibble(const uint8_t *a, int x, int y, int z) { int i = y << 8 | z << 4 | x; return (a[i >> 1] >> ((i & 1) * 4)) & 15; }
+
+/* the converted Level of an OldChunk: key set, sections (present exactly where the old ids are not all 0), block ids,
+ * Data / SkyLight / BlockLight re-ordered from x/z/y to y/z/x, HeightMap sign-extended, biomes as given */
+static void check_converted(const Nbt *root, const OldChunk *c, const uint8_t *biomes, int variant, const char *what) {
+    CHECK(root && root->type == TAG_COMPOUND, "%s: no chunk", what);
+    if (!root) return;
+    CHECK(root->count == 1 && !nbt_get(root, "DataVersion"), "%s: root holds only Level (no DataVersion)", what);
+    const Nbt *l = nbt_get(root, "Level");
+    CHECK(l && l->count == 10, "%s: Level has %d keys, expected 10", what, l ? l->count : -1);
+    if (!l) return;
+    static const char *const keys[10] = {"xPos", "zPos", "LastUpdate", "HeightMap", "TerrainPopulated", "Sections", "Biomes",
+                                         "Entities", "TileEntities", "TileTicks"};
+    for (int k = 0; k < 10; k++) CHECK(nbt_get(l, keys[k]) != NULL, "%s: Level.%s missing", what, keys[k]);
+    CHECK(nbt_int(l, "xPos", -99) == c->x && nbt_int(l, "zPos", -99) == c->z, "%s: position", what);
+    const Nbt *lu = nbt_get(l, "LastUpdate");
+    CHECK(lu && lu->type == TAG_LONG && lu->v.i == (variant == 0 ? 123456789012LL : 4242), "%s: LastUpdate", what);
+    const Nbt *tp = nbt_get(l, "TerrainPopulated");
+    CHECK(tp && tp->type == TAG_BYTE && tp->v.i == (variant == 0), "%s: TerrainPopulated", what);
+    const Nbt *hm = nbt_get(l, "HeightMap");
+    int hm_ok = hm && hm->type == TAG_INT_ARRAY && hm->count == 256;
+    for (int i = 0; hm_ok && i < 256; i++) if (hm->ints[i] != (int)(int8_t)c->height[i]) hm_ok = 0;
+    CHECK(hm_ok, "%s: HeightMap int array (sign-extended bytes)", what);
+    CHECK(hm_ok && hm->ints[7] == -128, "%s: height 128 stored as -128", what);
+    const Nbt *bi = nbt_get(l, "Biomes");
+    CHECK(bi && bi->type == TAG_BYTE_ARRAY && bi->count == 256 && !memcmp(bi->bytes, biomes, 256), "%s: Biomes", what);
+    const Nbt *secs = nbt_get(l, "Sections");
+    int expect_y[8], ne = 0;
+    for (int s = 0; s < 8; s++) {
+        int any = 0;
+        for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++) for (int y = 0; y < 16; y++) any |= c->blocks[x << 11 | z << 7 | (s * 16 + y)];
+        if (any) expect_y[ne++] = s;
+    }
+    CHECK(ne == 3 && expect_y[0] == 0 && expect_y[1] == 2 && expect_y[2] == 7, "%s: fixture sections", what);
+    CHECK(secs && secs->type == TAG_LIST && secs->count == ne, "%s: %d sections, expected %d (empty ones skipped)", what, secs ? secs->count : -1, ne);
+    for (int k = 0; secs && k < secs->count && k < ne; k++) {
+        const Nbt *s = secs->children[k];
+        int sy = expect_y[k];
+        CHECK(s->count == 5 && nbt_int(s, "Y", -1) == sy && !nbt_get(s, "Add"), "%s: section %d keys / Y (no Add)", what, k);
+        const Nbt *b = nbt_get(s, "Blocks"), *d = nbt_get(s, "Data"), *sl = nbt_get(s, "SkyLight"), *bl = nbt_get(s, "BlockLight");
+        if (!b || b->count != 4096 || !d || d->count != 2048 || !sl || sl->count != 2048 || !bl || bl->count != 2048) {
+            CHECK(0, "%s: section %d array sizes", what, sy);
+            continue;
+        }
+        int bad_b = 0, bad_d = 0, bad_s = 0, bad_l = 0;
+        for (int x = 0; x < 16; x++) for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) {
+            int oy = sy * 16 + y;
+            if (b->bytes[y << 8 | z << 4 | x] != c->blocks[x << 11 | z << 7 | oy]) bad_b++;
+            if (new_nibble(d->bytes, x, y, z) != old_nibble(c->data, x, oy, z)) bad_d++;
+            if (new_nibble(sl->bytes, x, y, z) != old_nibble(c->sky, x, oy, z)) bad_s++;
+            if (new_nibble(bl->bytes, x, y, z) != old_nibble(c->light, x, oy, z)) bad_l++;
+        }
+        CHECK(!bad_b && !bad_d && !bad_s && !bad_l, "%s: section %d: %d ids, %d data, %d sky, %d block light differ", what, sy, bad_b, bad_d, bad_s, bad_l);
+        if (sy == 2) CHECK(b->bytes[8 << 8 | 9 << 4 | 5] == 200, "%s: id 200 at (5, 40, 9)", what);
+    }
+    const Nbt *e = nbt_get(l, "Entities"), *te = nbt_get(l, "TileEntities"), *tt = nbt_get(l, "TileTicks");
+    if (variant == 0) {
+        CHECK(e && e->type == TAG_LIST && e->count == 1 && !strcmp(nbt_string(e->children[0], "id", ""), "Pig") &&
+              nbt_int(e->children[0], "Health", 0) == 10, "%s: Entities copied", what);
+        CHECK(te && te->count == 1 && !strcmp(nbt_string(te->children[0], "id", ""), "Chest") && nbt_int(te->children[0], "z", 0) == c->z * 16 + 2,
+              "%s: TileEntities copied", what);
+        CHECK(tt && tt->count == 1 && nbt_int(tt->children[0], "i", 0) == 8 && nbt_int(tt->children[0], "t", 0) == 5, "%s: TileTicks copied", what);
+    } else {
+        CHECK(e && e->type == TAG_LIST && e->count == 0, "%s: non-compound Entities list replaced by an empty list", what);
+        CHECK(te && te->type == TAG_LIST && te->count == 0 && tt && tt->type == TAG_LIST && tt->count == 0,
+              "%s: absent TileEntities / TileTicks written as empty lists", what);
+    }
+}
+
+/* offset table entry of an Anvil region (RegionFile.isChunkSaved) */
+static int32_t mca_offset(const char *path, int x, int z) {
+    size_t len;
+    uint8_t *d = file_read(path, &len);
+    int32_t o = 0;
+    if (d && len >= 4096) {
+        const uint8_t *p = d + (x + z * 32) * 4;
+        o = (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
+    }
+    free(d);
+    return o;
+}
+
+static int round_java(double v) { return (int)floor(v + 0.5); }
+
+static void test_converter(void) {
+    const int64_t SEED = 1234567890123LL;
+    const char *W = "build/tmp/anvil_conv/w1";
+    dir_create("build/tmp");
+    dir_create("build/tmp/anvil_conv");
+    delete_tree_simple(W);
+    dir_create(W);
+    char p[1400], q[1400];
+    snprintf(p, sizeof p, "%s/region", W); dir_create(p);
+    snprintf(p, sizeof p, "%s/DIM-1", W); dir_create(p);
+    snprintf(p, sizeof p, "%s/DIM-1/region", W); dir_create(p);
+    snprintf(p, sizeof p, "%s/DIM1", W); dir_create(p);
+    snprintf(p, sizeof p, "%s/DIM1/region", W); dir_create(p);
+    write_level(W, 19132, "default", 1, NULL, SEED);
+    snprintf(p, sizeof p, "%s/level.dat_old", W);
+    file_write(p, (const uint8_t *)"old", 3);
+    size_t lvl_len;
+    snprintf(p, sizeof p, "%s/level.dat", W);
+    uint8_t *lvl_bytes = file_read(p, &lvl_len);
+    CHECK(anvil_save_version(W) == 19132 && anvil_is_old_map_format(W), "fixture is a McRegion world");
+
+    static OldChunk a, b, c, d, e, f, nch, ech;
+    old_chunk_fill(&a, 0, 0, 1);
+    old_chunk_fill(&b, 1, 0, 2);
+    old_chunk_fill(&c, 3, 2, 3);        /* already in the .mca: must be left alone */
+    old_chunk_fill(&d, -1, 5, 4);       /* r.-1.0 local (31, 5), gzip-compressed */
+    old_chunk_fill(&e, 32, 0, 5);       /* r.1.0 (0, 0): converted before the corrupt (0, 1) ... */
+    old_chunk_fill(&f, 34, 0, 6);       /* ... r.1.0 (2, 0): never reached, the IOException ends the file */
+    old_chunk_fill(&nch, 0, 0, 7);
+    old_chunk_fill(&ech, 0, 0, 8);
+    McrChunk r00[5] = {{0, 0, old_chunk_nbt(&a, 0), 2, 0}, {1, 0, old_chunk_nbt(&b, 1), 2, 0}, {3, 2, old_chunk_nbt(&c, 0), 2, 0},
+                       {4, 4, old_chunk_nbt(&a, 0), 3, 0} /* unknown version byte: "Failed to fetch input stream" */,
+                       {6, 6, old_chunk_nbt(&a, 0), 2, 0}};
+    snprintf(p, sizeof p, "%s/region/r.0.0.mcr", W);
+    write_mcr(p, r00, 5);
+    McrChunk rm10[1] = {{31, 5, old_chunk_nbt(&d, 0), 1, 0}};
+    snprintf(p, sizeof p, "%s/region/r.-1.0.mcr", W);
+    write_mcr(p, rm10, 1);
+    McrChunk r10[3] = {{0, 0, old_chunk_nbt(&e, 0), 2, 0}, {0, 1, old_chunk_nbt(&e, 0), 2, 1}, {2, 0, old_chunk_nbt(&f, 0), 2, 0}};
+    snprintf(p, sizeof p, "%s/region/r.1.0.mcr", W);
+    write_mcr(p, r10, 3);
+    McrChunk rn[1] = {{0, 0, old_chunk_nbt(&nch, 0), 2, 0}}, re[1] = {{0, 0, old_chunk_nbt(&ech, 0), 2, 0}};
+    snprintf(p, sizeof p, "%s/DIM-1/region/r.0.0.mcr", W);
+    write_mcr(p, rn, 1);
+    snprintf(p, sizeof p, "%s/DIM1/region/r.0.0.mcr", W);
+    write_mcr(p, re, 1);
+    for (int i = 0; i < 5; i++) nbt_free(r00[i].root);
+    for (int i = 0; i < 3; i++) nbt_free(r10[i].root);
+    nbt_free(rm10[0].root); nbt_free(rn[0].root); nbt_free(re[0].root);
+    /* a chunk already saved in the .mca (isChunkSaved) is not converted again */
+    snprintf(p, sizeof p, "%s/region", W);
+    Nbt *marker = nbt_new(TAG_COMPOUND, "");
+    nbt_set_string(nbt_add(marker, nbt_new(TAG_COMPOUND, "Level")), "marker", "keep");
+    region_write_chunk(p, 3, 2, marker);
+    nbt_free(marker);
+    region_close_all();
+
+    conv_progress_n = 0;
+    CHECK(anvil_convert_map_format(W, conv_progress_cb, NULL) == 1, "convert returned 0");
+
+    /* level.dat_mcr is the old level.dat, level.dat the WorldInfo with version 19133, level.dat_old deleted */
+    size_t mcr_len;
+    snprintf(p, sizeof p, "%s/level.dat_mcr", W);
+    uint8_t *mcr_bytes = file_read(p, &mcr_len);
+    CHECK(mcr_bytes && lvl_bytes && mcr_len == lvl_len && !memcmp(mcr_bytes, lvl_bytes, lvl_len), "level.dat renamed to level.dat_mcr");
+    free(mcr_bytes); free(lvl_bytes);
+    CHECK(anvil_save_version(W) == 19133 && !anvil_is_old_map_format(W), "level.dat version 19133 after conversion");
+    snprintf(p, sizeof p, "%s/level.dat_old", W);
+    CHECK(!file_exists(p), "saveWorldInfo deleted level.dat_old");
+    snprintf(p, sizeof p, "%s/data", W);
+    CHECK(is_dir(p), "AnvilSaveHandler created data/");
+    WorldInfo wi;
+    memset(&wi, 0, sizeof wi);
+    CHECK(world_load_info(W, &wi) && !strcmp(wi.level_name, "Converted") && wi.seed == SEED && !strcmp(wi.generator_name, "default"),
+          "converted WorldInfo keeps name / seed / generator");
+    nbt_free(wi.raw);
+    static const char *const kept[5] = {"region/r.0.0.mcr", "region/r.-1.0.mcr", "region/r.1.0.mcr", "DIM-1/region/r.0.0.mcr", "DIM1/region/r.0.0.mcr"};
+    for (int i = 0; i < 5; i++) { snprintf(p, sizeof p, "%s/%s", W, kept[i]); CHECK(file_exists(p), "%s kept", kept[i]); }
+
+    /* biomes: the overworld BiomeProvider for the seed (what src/gen's generator reports for those columns), HELL and
+     * SKY in the other dimensions */
+    ChunkGenerator *gen = gen_create("default", "", SEED, 0, 1);
+    uint8_t bio[256];
+#define GEN_BIOMES(cx, cz) do { for (int bz = 0; bz < 16; bz++) for (int bx = 0; bx < 16; bx++) \
+        bio[bz << 4 | bx] = (uint8_t)gen_biome_at(gen, (cx) * 16 + bx, (cz) * 16 + bz); } while (0)
+    snprintf(p, sizeof p, "%s/region", W);
+    Nbt *ch;
+    GEN_BIOMES(0, 0);
+    ch = region_read_chunk(p, 0, 0); check_converted(ch, &a, bio, 0, "r.0.0 (0,0)"); nbt_free(ch);
+    GEN_BIOMES(1, 0);
+    ch = region_read_chunk(p, 1, 0); check_converted(ch, &b, bio, 1, "r.0.0 (1,0)"); nbt_free(ch);
+    GEN_BIOMES(-1, 5);
+    ch = region_read_chunk(p, -1, 5); check_converted(ch, &d, bio, 0, "r.-1.0 (31,5) gzip"); nbt_free(ch);
+    GEN_BIOMES(32, 0);
+    ch = region_read_chunk(p, 32, 0); check_converted(ch, &e, bio, 0, "r.1.0 (0,0)"); nbt_free(ch);
+    /* a wider sample of the provider: anvil_chunk_biomes against the generator's getBiome for 64 chunks */
+    AnvilBiomes ab;
+    anvil_biomes_init(&ab, "default", "", SEED, 0);
+    int bio_bad = 0, seen[256] = {0}, distinct = 0;
+    for (int cz = -40; cz < 40; cz += 10) for (int cx = -40; cx < 40; cx += 10) {
+        uint8_t got[256];
+        anvil_chunk_biomes(&ab, cx, cz, got);
+        GEN_BIOMES(cx, cz);
+        if (memcmp(got, bio, 256)) bio_bad++;
+        for (int i = 0; i < 256; i++) if (!seen[got[i]]++) distinct++;
+    }
+    anvil_biomes_free(&ab);
+    CHECK(bio_bad == 0 && distinct > 3, "converter biomes = generator biomes (%d chunks differ, %d distinct ids)", bio_bad, distinct);
+    gen_destroy(gen);
+    ch = region_read_chunk(p, 3, 2);
+    CHECK(ch && !strcmp(nbt_string(nbt_get(ch, "Level"), "marker", ""), "keep"), "chunk already in the .mca left alone");
+    nbt_free(ch);
+    snprintf(q, sizeof q, "%s/region/r.0.0.mca", W);
+    CHECK(mca_offset(q, 4, 4) == 0, "unreadable stream (version byte 3) skipped");
+    CHECK(mca_offset(q, 6, 6) != 0, "chunk after a skipped stream still converted");
+    snprintf(q, sizeof q, "%s/region/r.1.0.mca", W);
+    CHECK(mca_offset(q, 0, 0) != 0 && mca_offset(q, 0, 1) == 0 && mca_offset(q, 2, 0) == 0,
+          "an IOException ends the region file (rows after it are not converted)");
+    memset(bio, 8, sizeof bio);   /* Biomes.HELL */
+    snprintf(p, sizeof p, "%s/DIM-1/region", W);
+    ch = region_read_chunk(p, 0, 0); check_converted(ch, &nch, bio, 0, "nether"); nbt_free(ch);
+    memset(bio, 9, sizeof bio);   /* Biomes.SKY */
+    snprintf(p, sizeof p, "%s/DIM1/region", W);
+    ch = region_read_chunk(p, 0, 0); check_converted(ch, &ech, bio, 0, "end"); nbt_free(ch);
+    region_close_all();
+
+    /* progress: setLoadingProgress(0), then per file the row percentages of convertChunks (when above the file's
+     * start) and round(100 * files done / total); r.1.0.mcr (third) reports no rows, its IOException comes in row 0 */
+    int expect[1024], ne = 0, total = 5;
+    expect[ne++] = 0;
+    for (int n = 0; n < total; n++) {
+        if (n != 2)
+            for (int i = 0; i < 32; i++) {
+                int before = round_java(100.0 * (n * 1024) / (total * 1024)), now = round_java(100.0 * ((i + 1) * 32 + n * 1024) / (total * 1024));
+                if (now > before) expect[ne++] = now;
+            }
+        expect[ne++] = round_java(100.0 * (n + 1) / total);
+    }
+    int prog_ok = conv_progress_n == ne;
+    for (int i = 0; prog_ok && i < ne; i++) if (conv_progress[i] != expect[i]) prog_ok = 0;
+    CHECK(prog_ok, "progress sequence (%d calls, expected %d)", conv_progress_n, ne);
+    printf("converter: %d progress calls, last %d%%\n", conv_progress_n, conv_progress_n ? conv_progress[conv_progress_n - 1] : -1);
+
+    /* a flat world converts with BiomeProviderSingle(PLAINS), not the preset's biome; DEFAULT_1_1 (generatorVersion 0)
+     * uses the 1.1 GenLayerBiome and is saved as DEFAULT */
+    static const struct { const char *dir, *gen; int gen_version; const char *opts, *gen_type; } VAR[2] = {
+        {"build/tmp/anvil_conv/flat", "flat", 0, "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;2;", NULL},
+        {"build/tmp/anvil_conv/old11", "default", 0, NULL, "default_1_1"}};
+    for (int v = 0; v < 2; v++) {
+        delete_tree_simple(VAR[v].dir);
+        dir_create(VAR[v].dir);
+        snprintf(p, sizeof p, "%s/region", VAR[v].dir);
+        dir_create(p);
+        write_level(VAR[v].dir, 19132, VAR[v].gen, VAR[v].gen_version, VAR[v].opts, SEED);
+        /* the fixture chunk: for DEFAULT_1_1 one whose 1.1 biomes differ from the DEFAULT ones (they only differ in
+         * the warm climate zones) */
+        int tx = 5, tz = 7;
+        if (VAR[v].gen_type) {
+            ChunkGenerator *g11 = gen_create(VAR[v].gen_type, "", SEED, 0, 1), *gdef = gen_create("default", "", SEED, 0, 1);
+            int found = 0;
+            for (int k = 0; k < 64 * 64 && !found; k++) {
+                int cx = ((k & 63) - 32) * 8, cz = ((k >> 6) - 32) * 8;
+                for (int i = 0; i < 256 && !found; i++)
+                    if (gen_biome_at(g11, cx * 16 + (i & 15), cz * 16 + (i >> 4)) != gen_biome_at(gdef, cx * 16 + (i & 15), cz * 16 + (i >> 4))) {
+                        tx = cx; tz = cz; found = 1;
+                    }
+            }
+            gen_destroy(g11);
+            gen_destroy(gdef);
+            CHECK(found, "a chunk where DEFAULT_1_1 and DEFAULT biomes differ");
+        }
+        a.x = tx; a.z = tz;
+        McrChunk one[1] = {{tx, tz, old_chunk_nbt(&a, 0), 2, 0}};
+        one[0].x = tx & 31; one[0].z = tz & 31;
+        snprintf(p, sizeof p, "%s/region/r.%d.%d.mcr", VAR[v].dir, tx >> 5, tz >> 5);
+        write_mcr(p, one, 1);
+        nbt_free(one[0].root);
+        CHECK(anvil_convert_map_format(VAR[v].dir, NULL, NULL) == 1, "%s: convert", VAR[v].dir);
+        if (VAR[v].gen_type) {
+            gen = gen_create(VAR[v].gen_type, "", SEED, 0, 1);
+            GEN_BIOMES(tx, tz);
+            gen_destroy(gen);
+        } else {
+            memset(bio, 1, sizeof bio);   /* Biomes.PLAINS */
+        }
+        snprintf(p, sizeof p, "%s/region", VAR[v].dir);
+        ch = region_read_chunk(p, tx, tz);
+        check_converted(ch, &a, bio, 0, VAR[v].dir);
+        nbt_free(ch);
+        region_close_all();
+        memset(&wi, 0, sizeof wi);
+        CHECK(world_load_info(VAR[v].dir, &wi) && !strcmp(wi.generator_name, v == 0 ? "flat" : "default") &&
+              nbt_int(nbt_get(wi.raw, "Data"), "generatorVersion", -1) == (v == 0 ? 0 : 1), "%s: generator after conversion", VAR[v].dir);
+        nbt_free(wi.raw);
+    }
+#undef GEN_BIOMES
+    /* nothing to convert: a world without "version" (0) is old too and just gets a 19133 level.dat */
+    const char *E = "build/tmp/anvil_conv/empty";
+    delete_tree_simple(E);
+    dir_create(E);
+    write_level(E, 0, "default", 1, NULL, SEED);
+    CHECK(anvil_save_version(E) == 0 && anvil_is_old_map_format(E), "missing version is old");
+    conv_progress_n = 0;
+    CHECK(anvil_convert_map_format(E, conv_progress_cb, NULL) == 1 && conv_progress_n == 1 && conv_progress[0] == 0 &&
+          anvil_save_version(E) == 19133, "empty conversion");
+    CHECK(!anvil_is_old_map_format("build/tmp/anvil_conv/does_not_exist"), "no world: not old");
+    delete_tree_simple("build/tmp/anvil_conv");
+}
+
+/* ---------------------------------------------------------------- 5. data fixer (DataFixesManager.createFixer) */
+/* expected results are derived from the 1.12.2 fixes / walkers in tools/src-mcp/net/minecraft/util/datafix */
+static void snbt_dump(const Nbt *t, Buf *b) {
+    char tmp[64];
+    switch (t->type) {
+    case TAG_BYTE: snprintf(tmp, sizeof tmp, "%db", (int)t->v.i); break;
+    case TAG_SHORT: snprintf(tmp, sizeof tmp, "%ds", (int)t->v.i); break;
+    case TAG_INT: snprintf(tmp, sizeof tmp, "%d", (int)t->v.i); break;
+    case TAG_LONG: snprintf(tmp, sizeof tmp, "%lldL", (long long)t->v.i); break;
+    case TAG_FLOAT: snprintf(tmp, sizeof tmp, "%gf", t->v.d); break;
+    case TAG_DOUBLE: snprintf(tmp, sizeof tmp, "%gd", t->v.d); break;
+    case TAG_STRING: buf_push(b, "\"", 1); buf_push(b, t->str, strlen(t->str)); buf_push(b, "\"", 1); return;
+    case TAG_LIST: case TAG_COMPOUND:
+        buf_push(b, t->type == TAG_LIST ? "[" : "{", 1);
+        for (int i = 0; i < t->count; i++) {
+            if (i) buf_push(b, ",", 1);
+            if (t->type == TAG_COMPOUND) { buf_push(b, t->children[i]->name, strlen(t->children[i]->name)); buf_push(b, ":", 1); }
+            snbt_dump(t->children[i], b);
+        }
+        buf_push(b, t->type == TAG_LIST ? "]" : "}", 1);
+        return;
+    default: snprintf(tmp, sizeof tmp, "<array %d>", t->count); break;
+    }
+    buf_push(b, tmp, strlen(tmp));
+}
+static void snbt_print(const char *label, const Nbt *t) {
+    Buf b = {0};
+    if (t) snbt_dump(t, &b);
+    buf_push(&b, "", 1);
+    printf("    %s %s\n", label, t ? (char *)b.data : "(null)");
+    buf_free(&b);
+}
+/* datafix_process_version(type, in, version) must give expect (compound order ignored) */
+static void df_expect(const char *what, DfType type, int version, const char *in, const char *expect, int want_ok) {
+    Nbt *t = nbt_parse_snbt(in), *e = nbt_parse_snbt(expect);
+    CHECK(t && e, "datafix %s: bad test SNBT", what);
+    if (!t || !e) { nbt_free(t); nbt_free(e); return; }
+    int ok;
+    Nbt *r = datafix_process_version(type, t, version, &ok);
+    int eq = nbt_equal(r, e);
+    CHECK(ok == want_ok && (!want_ok || eq), "datafix %s (ok %d)", what, ok);
+    if (want_ok && !eq) { snbt_print("got   ", r); snbt_print("expect", e); }
+    nbt_free(r);
+    nbt_free(e);
+}
+static void df_json(const char *in, const char *expect, int want_ok) {
+    int ok;
+    char *j = datafix_strict_json(in, &ok);
+    CHECK(ok == want_ok && (!want_ok || !strcmp(j, expect)), "strict JSON of [%s]: got [%s] ok %d, expected [%s]", in, j, ok, expect);
+    free(j);
+}
+static void test_datafix(void) {
+    int f0 = fails;
+    /* SignStrictJSON / BookPagesStrictJSON text conversion (Gson 2.8.0 lenient reader, HTML-safe writer) */
+    df_json("", "{\"text\":\"\"}", 1);
+    df_json("null", "{\"text\":\"\"}", 1);
+    df_json("Hello", "{\"text\":\"Hello\"}", 1);
+    df_json("Don't <b> & a=b", "{\"text\":\"Don\\u0027t \\u003cb\\u003e \\u0026 a\\u003db\"}", 1);
+    df_json("tab\there", "{\"text\":\"tab\\there\"}", 1);
+    df_json("\"quoted\"", "{\"text\":\"quoted\"}", 1);
+    df_json("\"a\\u0041\\q\"", "{\"text\":\"aAq\"}", 1);                       /* 2.8.0: unknown escape = the char */
+    df_json("\"", "{\"text\":\"\\\"\"}", 1);                                    /* unterminated: kept as text */
+    df_json("\"12\" \"34\"", "{\"text\":\"12\"}", 1);                           /* only the first value is read */
+    df_json("{\"text\":\"a\",\"color\":\"red\"}", "{\"color\":\"red\",\"text\":\"a\"}", 1);
+    df_json("{\"text\":\"a\",\"color\":\"Red\"}", "{\"text\":\"a\"}", 1);         /* unknown colour name: null */
+    df_json("{\"text\":\"a\",\"color\":true}", "{\"text\":\"{\\\"text\\\":\\\"a\\\",\\\"color\\\":true}\"}", 1);
+    df_json("{\"text\":\"x\",\"bold\":\"TRUE\",\"italic\":0}", "{\"bold\":true,\"italic\":false,\"text\":\"x\"}", 1);
+    df_json("{text:'lenient';extra:[\"e\",{\"text\":\"f\"}]}", "{\"extra\":[{\"text\":\"e\"},{\"text\":\"f\"}],\"text\":\"lenient\"}", 1);
+    df_json("{\"translate\":\"k\",\"with\":[\"a\",{\"text\":\"b\",\"bold\":true},1,{\"text\":\"c\"}]}",
+            "{\"translate\":\"k\",\"with\":[\"a\",{\"bold\":true,\"text\":\"b\"},\"1\",\"c\"]}", 1);
+    df_json("{\"score\":{\"name\":\"n\",\"objective\":\"o\"}}", "{\"score\":{\"name\":\"n\",\"objective\":\"o\",\"value\":\"\"}}", 1);
+    df_json("{\"score\":{\"name\":\"n\"}}", "{\"text\":\"{\\\"score\\\":{\\\"name\\\":\\\"n\\\"}}\"}", 1);
+    df_json("{\"selector\":\"@p\",\"insertion\":\"i\"}", "{\"insertion\":\"i\",\"selector\":\"@p\"}", 1);
+    df_json("{\"keybind\":\"key.jump\"}", "{\"keybind\":\"key.jump\"}", 1);
+    df_json("{\"text\":\"x\",\"clickEvent\":{\"action\":\"open_file\",\"value\":\"v\"}}", "{\"text\":\"x\"}", 1);
+    df_json("{\"text\":\"x\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/say\"}}",
+            "{\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/say\"},\"text\":\"x\"}", 1);
+    df_json("{\"text\":\"x\",\"hoverEvent\":{\"action\":\"show_text\",\"value\":\"h\"}}",
+            "{\"hoverEvent\":{\"action\":\"show_text\",\"value\":{\"text\":\"h\"}},\"text\":\"x\"}", 1);
+    df_json("{\"text\":1.50}", "{\"text\":\"1.50\"}", 1);
+    df_json("{\"text\":\"x\",\"text\":\"y\"}", "{\"text\":\"y\"}", 1);            /* duplicate name: last value */
+    df_json("{\"text\":\"x\"}{}", "{\"text\":\"x\"}", 1);
+    df_json("{\"text\":\"x\",\"extra\":[]}", "{\"text\":\"{\\\"text\\\":\\\"x\\\",\\\"extra\\\":[]}\"}", 1);
+    df_json("{\"bogus\":1}", "{\"text\":\"{\\\"bogus\\\":1}\"}", 1);
+    df_json("{\"text\":\"a\" /* c */ }", "{\"text\":\"a\"}", 1);
+    df_json("{\"text\":{}}", "", 0);                              /* getAsString on an object: uncaught in vanilla */
+    df_json("{\"text\":[\"a\",\"b\"]}", "", 0);                   /* IllegalStateException at the top level */
+    df_json("{\"text\":\"a\",\"clickEvent\":\"x\"}", "", 0);      /* getAsJsonObject: ClassCastException */
+
+    /* ENTITY */
+    df_expect("EntityId", DF_ENTITY, -1, "{id:\"Zombie\"}", "{id:\"minecraft:zombie\"}", 1);
+    df_expect("ZombieSplit", DF_ENTITY, 701, "{id:\"Zombie\",ZombieType:1}", "{id:\"minecraft:zombie_villager\",Profession:0}", 1);
+    df_expect("ZombieSplit husk", DF_ENTITY, 701, "{id:\"Zombie\",ZombieType:6}", "{id:\"minecraft:husk\"}", 1);
+    df_expect("fix version not above the data's", DF_ENTITY, 702, "{id:\"Zombie\",ZombieType:6}", "{id:\"minecraft:zombie\",ZombieType:6}", 1);
+    df_expect("ZombieProfToType", DF_ENTITY, -1, "{id:\"Zombie\",IsVillager:1b,VillagerProfession:2}",
+              "{id:\"minecraft:zombie_villager\",Profession:1,VillagerProfession:2}", 1);
+    df_expect("ZombieProfToType farmer", DF_ENTITY, -1, "{id:\"Zombie\",IsVillager:1b,VillagerProfession:0}",
+              "{id:\"minecraft:zombie\",VillagerProfession:0}", 1);   /* ZombieType 0 is a plain zombie (vanilla) */
+    {
+        JRandom jr;
+        jr_seed(&jr, 12345);
+        int prof = jr_next_int_n(&jr, 6);
+        char want[160];
+        if (prof >= 1) snprintf(want, sizeof want, "{id:\"minecraft:zombie_villager\",Profession:%d,VillagerProfession:9}", prof - 1);
+        else snprintf(want, sizeof want, "{id:\"minecraft:zombie\",VillagerProfession:9}");
+        datafix_seed_random(12345);
+        df_expect("ZombieProfToType random", DF_ENTITY, -1, "{id:\"Zombie\",IsVillager:1b,VillagerProfession:9}", want, 1);
+    }
+    df_expect("HorseSplit donkey", DF_ENTITY, -1, "{id:\"EntityHorse\",Type:1}", "{id:\"minecraft:donkey\"}", 1);
+    df_expect("HorseSplit skeleton", DF_ENTITY, -1, "{id:\"EntityHorse\",Type:4}", "{id:\"minecraft:skeleton_horse\"}", 1);
+    df_expect("HorseSaddle", DF_ENTITY, -1, "{id:\"EntityHorse\",Type:0,Saddle:1b}",
+              "{id:\"minecraft:horse\",SaddleItem:{id:\"minecraft:saddle\",Count:1b,Damage:0s}}", 1);
+    df_expect("SkeletonSplit wither", DF_ENTITY, -1, "{id:\"Skeleton\",SkeletonType:1}", "{id:\"minecraft:wither_skeleton\"}", 1);
+    df_expect("SkeletonSplit stray", DF_ENTITY, -1, "{id:\"Skeleton\",SkeletonType:2}", "{id:\"minecraft:stray\"}", 1);
+    df_expect("ElderGuardianSplit", DF_ENTITY, -1, "{id:\"Guardian\",Elder:1b}", "{id:\"minecraft:elder_guardian\"}", 1);
+    df_expect("EntityHealth HealF", DF_ENTITY, -1, "{id:\"Cow\",HealF:7.5f,Health:7s}", "{id:\"minecraft:cow\",Health:7.5f}", 1);
+    df_expect("EntityHealth short", DF_ENTITY, -1, "{id:\"Pig\",Health:10s}", "{id:\"minecraft:pig\",Health:10.0f}", 1);
+    df_expect("EntityHealth other", DF_ENTITY, -1, "{id:\"Item\",Health:5s}", "{id:\"minecraft:item\",Health:5s}", 1);
+    df_expect("MinecartEntityTypes", DF_ENTITY, -1, "{id:\"Minecart\",Type:1}", "{id:\"minecraft:chest_minecart\"}", 1);
+    df_expect("ArmorStandSilent", DF_ENTITY, -1, "{id:\"ArmorStand\",Silent:1b}", "{id:\"minecraft:armor_stand\"}", 1);
+    df_expect("ArmorStandSilent marker", DF_ENTITY, -1, "{id:\"ArmorStand\",Silent:1b,Marker:1b}",
+              "{id:\"minecraft:armor_stand\",Silent:1b,Marker:1b}", 1);
+    df_expect("PaintingDirection", DF_ENTITY, -1, "{id:\"Painting\",Direction:1b,TileX:10,TileY:64,TileZ:5}",
+              "{id:\"minecraft:painting\",TileX:9,TileY:64,TileZ:5,Facing:1b}", 1);
+    df_expect("PaintingDirection frame", DF_ENTITY, -1, "{id:\"ItemFrame\",Direction:0b,TileX:1s,TileZ:1,ItemRotation:3b}",
+              "{id:\"minecraft:item_frame\",TileX:1,TileY:0,TileZ:2,ItemRotation:6b,Facing:0b}", 1);
+    df_expect("PaintingDirection Dir", DF_ENTITY, -1, "{id:\"ItemFrame\",Dir:-2b}", "{id:\"minecraft:item_frame\",Facing:2b}", 1);
+    df_expect("StringToUUID", DF_ENTITY, -1, "{id:\"Pig\",UUID:\"00000000-0000-0001-0000-000000000002\"}",
+              "{id:\"minecraft:pig\",UUID:\"00000000-0000-0001-0000-000000000002\",UUIDMost:1L,UUIDLeast:2L}", 1);
+    df_expect("StringToUUID malformed", DF_ENTITY, -1, "{id:\"Pig\",UUID:\"zz\"}", "{}", 0);
+    df_expect("EntityArmorAndHeld", DF_ENTITY, -1,
+              "{id:\"Zombie\",Equipment:[{id:1s,Count:1b},{},{},{},{id:\"minecraft:iron_helmet\"}],DropChances:[0.5f,0.0f,0.0f,0.0f,0.25f]}",
+              "{id:\"minecraft:zombie\",HandItems:[{id:\"minecraft:stone\",Count:1b},{}],ArmorItems:[{},{},{},{id:\"minecraft:iron_helmet\"}],"
+              "HandDropChances:[0.5f,0.0f],ArmorDropChances:[0.0f,0.0f,0.0f,0.25f]}", 1);
+    df_expect("RedundantChanceTags", DF_ENTITY, -1, "{id:\"Zombie\",HandDropChances:[0.0f,0.0f],ArmorDropChances:[0.0f,0.0f,0.0f,0.0f]}",
+              "{id:\"minecraft:zombie\"}", 1);
+    df_expect("RidingToPassengers", DF_ENTITY, -1, "{id:\"Zombie\",Riding:{id:\"Pig\",Riding:{id:\"Boat\"}}}",
+              "{id:\"minecraft:boat\",Passengers:[{id:\"minecraft:pig\",Passengers:[{id:\"minecraft:zombie\"}]}]}", 1);
+    /* the vehicle only gets the fixes after RidingToPassengers (135): MinecartEntityTypes (106) never reaches it */
+    df_expect("RidingToPassengers vehicle", DF_ENTITY, -1, "{id:\"Zombie\",Riding:{id:\"Minecart\",Type:1}}",
+              "{id:\"Minecart\",Type:1,Passengers:[{id:\"minecraft:zombie\"}]}", 1);
+    df_expect("ShulkerBoxEntityColor", DF_ENTITY, 807, "{id:\"minecraft:shulker\"}", "{id:\"minecraft:shulker\",Color:10b}", 1);
+    df_expect("minecart spawner", DF_ENTITY, -1, "{id:\"MinecartSpawner\",SpawnData:{id:\"Pig\"}}",
+              "{id:\"minecraft:spawner_minecart\",SpawnData:{id:\"minecraft:pig\"}}", 1);
+    df_expect("villager offers", DF_ENTITY, -1, "{id:\"Villager\",Offers:{Recipes:[{buy:{id:388s,Count:1b},sell:{id:1s,Count:1b}}]}}",
+              "{id:\"minecraft:villager\",Offers:{Recipes:[{buy:{id:\"minecraft:emerald\",Count:1b},sell:{id:\"minecraft:stone\",Count:1b}}]}}", 1);
+    df_expect("mob items", DF_ENTITY, -1, "{id:\"Skeleton\",HandItems:[{id:261s,Count:1b},{}]}",
+              "{id:\"minecraft:skeleton\",HandItems:[{id:\"minecraft:bow\",Count:1b},{}]}", 1);
+    df_expect("dropped item", DF_ENTITY, -1, "{id:\"Item\",Item:{id:4s,Count:3b}}", "{id:\"minecraft:item\",Item:{id:\"minecraft:cobblestone\",Count:3b}}", 1);
+    df_expect("chest horse items", DF_ENTITY, -1, "{id:\"EntityHorse\",Type:2,Items:[{id:3s,Slot:2b}]}",
+              "{id:\"minecraft:mule\",Items:[{id:\"minecraft:dirt\",Slot:2b}]}", 1);
+
+    /* BLOCK_ENTITY */
+    df_expect("TileEntityId", DF_BLOCK_ENTITY, -1, "{id:\"Trap\"}", "{id:\"minecraft:dispenser\"}", 1);
+    df_expect("SignStrictJSON", DF_BLOCK_ENTITY, -1, "{id:\"Sign\",Text1:\"Hi\",Text2:\"\",Text3:\"\\\"q\\\"\"}",
+              "{id:\"minecraft:sign\",Text1:\"{\\\"text\\\":\\\"Hi\\\"}\",Text2:\"{\\\"text\\\":\\\"\\\"}\",Text3:\"{\\\"text\\\":\\\"q\\\"}\","
+              "Text4:\"{\\\"text\\\":\\\"\\\"}\"}", 1);
+    df_expect("SpawnerEntityTypes", DF_BLOCK_ENTITY, -1,
+              "{id:\"MobSpawner\",EntityId:\"Skeleton\",x:1,y:2,z:3,SpawnPotentials:[{Type:\"Zombie\",Weight:1,Properties:{IsBaby:1b}},{Weight:2}]}",
+              "{id:\"minecraft:mob_spawner\",x:1,y:2,z:3,SpawnData:{id:\"minecraft:skeleton\"},"
+              "SpawnPotentials:[{Weight:1,Entity:{IsBaby:1b,id:\"minecraft:zombie\"}},{Weight:2,Entity:{}}]}", 1);
+    df_expect("SpawnerEntityTypes empty id", DF_BLOCK_ENTITY, -1, "{id:\"MobSpawner\",EntityId:\"\"}",
+              "{id:\"minecraft:mob_spawner\",SpawnData:{id:\"minecraft:pig\"}}", 1);
+    df_expect("chest items", DF_BLOCK_ENTITY, -1, "{id:\"Chest\",Items:[{id:1s,Count:1b,Slot:0b}]}",
+              "{id:\"minecraft:chest\",Items:[{id:\"minecraft:stone\",Count:1b,Slot:0b}]}", 1);
+    df_expect("jukebox record", DF_BLOCK_ENTITY, -1, "{id:\"RecordPlayer\",RecordItem:{id:2256s}}",
+              "{id:\"minecraft:jukebox\",RecordItem:{id:\"minecraft:record_13\"}}", 1);
+    df_expect("ShulkerBoxTileColor (never matches)", DF_BLOCK_ENTITY, 812, "{id:\"minecraft:shulker_box\",Color:3b}",
+              "{id:\"minecraft:shulker_box\",Color:3b}", 1);
+
+    /* ITEM_INSTANCE */
+    df_expect("ItemIntIDToString", DF_ITEM_INSTANCE, -1, "{id:1s,Count:1b,Damage:0s}", "{id:\"minecraft:stone\",Count:1b,Damage:0s}", 1);
+    df_expect("ItemIntIDToString unknown", DF_ITEM_INSTANCE, -1, "{id:999s}", "{id:999s}", 1);
+    df_expect("PotionItems", DF_ITEM_INSTANCE, -1, "{id:373s,Damage:16385s}",
+              "{id:\"minecraft:splash_potion\",Damage:0s,tag:{Potion:\"minecraft:regeneration\"}}", 1);
+    df_expect("PotionItems unknown", DF_ITEM_INSTANCE, -1, "{id:\"minecraft:potion\",Damage:7s}",
+              "{id:\"minecraft:potion\",Damage:0s,tag:{Potion:\"minecraft:water\"}}", 1);
+    df_expect("SpawnEggNames", DF_ITEM_INSTANCE, -1, "{id:383s,Damage:50s,Count:1b}",
+              "{id:\"minecraft:spawn_egg\",Count:1b,Damage:0s,tag:{EntityTag:{id:\"minecraft:creeper\"}}}", 1);
+    df_expect("EntityTag walker", DF_ITEM_INSTANCE, -1, "{id:\"minecraft:spawn_egg\",tag:{EntityTag:{id:\"EntityHorse\",Type:3}}}",
+              "{id:\"minecraft:spawn_egg\",tag:{EntityTag:{id:\"minecraft:zombie_horse\"}}}", 1);
+    df_expect("EntityTag armor stand", DF_ITEM_INSTANCE, -1, "{id:\"minecraft:armor_stand\",tag:{EntityTag:{Silent:1b}}}",
+              "{id:\"minecraft:armor_stand\",tag:{EntityTag:{}}}", 1);
+    df_expect("EntityTag riding", DF_ITEM_INSTANCE, -1, "{id:\"minecraft:spawn_egg\",tag:{EntityTag:{id:\"Zombie\",Riding:{id:\"Pig\"}}}}",
+              "{id:\"minecraft:spawn_egg\",tag:{EntityTag:{id:\"minecraft:zombie\"}}}", 1);
+    df_expect("BlockEntityTag walker", DF_ITEM_INSTANCE, -1, "{id:\"minecraft:chest\",tag:{BlockEntityTag:{Items:[{id:1s,Count:1b,Slot:0b}]}}}",
+              "{id:\"minecraft:chest\",tag:{BlockEntityTag:{Items:[{id:\"minecraft:stone\",Count:1b,Slot:0b}]}}}", 1);
+    df_expect("BookPagesStrictJSON", DF_ITEM_INSTANCE, 164, "{id:\"minecraft:written_book\",tag:{pages:[\"page one\",\"{\\\"text\\\":\\\"p2\\\"}\"]}}",
+              "{id:\"minecraft:written_book\",tag:{pages:[\"{\\\"text\\\":\\\"page one\\\"}\",\"{\\\"text\\\":\\\"p2\\\"}\"]}}", 1);
+    df_expect("CookedFishIDTypo", DF_ITEM_INSTANCE, 400, "{id:\"Cooked_Fished\"}", "{id:\"minecraft:cooked_fish\"}", 1);
+    df_expect("BannerItemColor", DF_ITEM_INSTANCE, 700, "{id:\"minecraft:banner\",Count:1b,Damage:0s,tag:{BlockEntityTag:{Base:4}}}",
+              "{id:\"minecraft:banner\",Count:1b,Damage:4s}", 1);
+    df_expect("BannerItemColor +NBT", DF_ITEM_INSTANCE, 700, "{id:\"minecraft:banner\",tag:{display:{Lore:[\"(+NBT)\"]},BlockEntityTag:{Base:4}}}",
+              "{id:\"minecraft:banner\",Damage:4s,tag:{display:{Lore:[\"(+NBT)\"]},BlockEntityTag:{Base:4}}}", 1);
+    df_expect("PotionWater", DF_ITEM_INSTANCE, 805, "{id:\"minecraft:tipped_arrow\"}", "{id:\"minecraft:tipped_arrow\",tag:{Potion:\"minecraft:water\"}}", 1);
+    df_expect("ShulkerBoxItemColor", DF_ITEM_INSTANCE, 812, "{id:\"minecraft:shulker_box\",tag:{BlockEntityTag:{Color:3,Items:[]}}}",
+              "{id:\"minecraft:light_blue_shulker_box\"}", 1);
+    df_expect("ShulkerBoxItemColor negative", DF_ITEM_INSTANCE, 812, "{id:\"minecraft:shulker_box\",tag:{BlockEntityTag:{Color:-1}}}", "{}", 0);
+    df_expect("TotemItemRename", DF_ITEM_INSTANCE, 819, "{id:\"minecraft:totem\"}", "{id:\"minecraft:totem_of_undying\"}", 1);
+    df_expect("BedItemColor", DF_ITEM_INSTANCE, 1124, "{id:\"minecraft:bed\",Damage:0s}", "{id:\"minecraft:bed\",Damage:14s}", 1);
+    df_expect("BedItemColor current", DF_ITEM_INSTANCE, 1125, "{id:\"minecraft:bed\",Damage:0s}", "{id:\"minecraft:bed\",Damage:0s}", 1);
+
+    /* PLAYER / LEVEL (through datafix_process: DataVersion gate) */
+    {
+        Nbt *d = nbt_parse_snbt("{Player:{Inventory:[{id:1s,Count:1b,Slot:0b}],EnderItems:[{id:2s,Count:1b,Slot:0b}],"
+                                "RootVehicle:{Entity:{id:\"Boat\"}},ShoulderEntityLeft:{id:\"Chicken\"}}}");
+        Nbt *e = nbt_parse_snbt("{Player:{Inventory:[{id:\"minecraft:stone\",Count:1b,Slot:0b}],EnderItems:[{id:\"minecraft:grass\",Count:1b,Slot:0b}],"
+                                "RootVehicle:{Entity:{id:\"minecraft:boat\"}},ShoulderEntityLeft:{id:\"minecraft:chicken\"}}}");
+        CHECK(datafix_process(DF_LEVEL, d) && nbt_equal(d, e), "datafix LEVEL Player");
+        if (!nbt_equal(d, e)) { snbt_print("got   ", d); snbt_print("expect", e); }
+        nbt_free(d); nbt_free(e);
+        d = nbt_parse_snbt("{DataVersion:1343,Player:{Inventory:[{id:1s,Count:1b,Slot:0b}]}}");
+        e = nbt_parse_snbt("{DataVersion:1343,Player:{Inventory:[{id:1s,Count:1b,Slot:0b}]}}");
+        CHECK(datafix_process(DF_LEVEL, d) && nbt_equal(d, e), "datafix LEVEL at 1343 untouched");
+        nbt_free(d); nbt_free(e);
+    }
+    /* CHUNK: walker over Level.Entities / TileEntities, AddBedTileEntity */
+    {
+        Nbt *root = nbt_parse_snbt("{DataVersion:1100,Level:{xPos:1,zPos:2,Entities:[{id:\"Zombie\",Riding:{id:\"Pig\"}}],"
+                                   "TileEntities:[{id:\"Chest\",x:16,y:64,z:32,Items:[{id:1s,Count:1b,Slot:0b}]}],Sections:[{Y:1b}]}}");
+        Nbt *sec = nbt_get(nbt_get(root, "Level"), "Sections")->children[0];
+        Nbt *blocks = nbt_new(TAG_BYTE_ARRAY, "Blocks");
+        blocks->count = 4096;
+        blocks->bytes = calloc(4096, 1);
+        blocks->bytes[0x123] = 26;                                             /* y 1, z 2, x 3 */
+        nbt_add(sec, blocks);
+        CHECK(datafix_process(DF_CHUNK, root), "datafix CHUNK ok");
+        Nbt *lvl = nbt_get(root, "Level");
+        /* at 1100 only AddBedTileEntity (1125) and BedItemColor apply: the rider, the chest id and its item stay */
+        Nbt *e = nbt_parse_snbt("{Level:{Entities:[{id:\"Zombie\",Riding:{id:\"Pig\"}}],"
+                                "TileEntities:[{id:\"Chest\",x:16,y:64,z:32,Items:[{id:1s,Count:1b,Slot:0b}]},"
+                                "{id:\"bed\",x:19,y:17,z:34}]}}");
+        const Nbt *el = nbt_get(e, "Level");
+        CHECK(nbt_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")) && nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")),
+              "datafix CHUNK at 1100");
+        if (!nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
+        nbt_free(e);
+        nbt_free(root);
+        /* version -1: every fix */
+        root = nbt_parse_snbt("{Level:{xPos:-1,zPos:0,Entities:[{id:\"Zombie\",Riding:{id:\"Pig\"}}],"
+                              "TileEntities:[{id:\"Chest\",x:-16,y:64,z:0,Items:[{id:1s,Count:1b,Slot:0b}]}],Sections:[{Y:1b}]}}");
+        sec = nbt_get(nbt_get(root, "Level"), "Sections")->children[0];
+        blocks = nbt_new(TAG_BYTE_ARRAY, "Blocks");
+        blocks->count = 4096;
+        blocks->bytes = calloc(4096, 1);
+        blocks->bytes[0x123] = 26;
+        nbt_add(sec, blocks);
+        CHECK(datafix_process(DF_CHUNK, root), "datafix CHUNK ok");
+        lvl = nbt_get(root, "Level");
+        e = nbt_parse_snbt("{Level:{Entities:[{id:\"minecraft:pig\",Passengers:[{id:\"minecraft:zombie\"}]}],"
+                           "TileEntities:[{id:\"minecraft:chest\",x:-16,y:64,z:0,Items:[{id:\"minecraft:stone\",Count:1b,Slot:0b}]},"
+                           "{id:\"bed\",x:-13,y:17,z:2}]}}");
+        el = nbt_get(e, "Level");
+        CHECK(nbt_equal(nbt_get(lvl, "Entities"), nbt_get(el, "Entities")), "datafix CHUNK entities");
+        CHECK(nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities")), "datafix CHUNK tile entities + bed");
+        if (!nbt_equal(nbt_get(lvl, "TileEntities"), nbt_get(el, "TileEntities"))) { snbt_print("got   ", lvl); snbt_print("expect", el); }
+        nbt_free(e);
+        nbt_free(root);
+    }
+    /* STRUCTURE (TemplateManager: DataVersion 500 for the jar's templates) */
+    df_expect("STRUCTURE", DF_STRUCTURE, 500, "{entities:[{nbt:{id:\"Villager\"}}],blocks:[{state:0,nbt:{id:\"MobSpawner\",SpawnData:{id:\"Spider\"}}},{state:1}]}",
+              "{entities:[{nbt:{id:\"minecraft:villager\"}}],blocks:[{state:0,nbt:{id:\"minecraft:mob_spawner\",SpawnData:{id:\"minecraft:spider\"}}},{state:1}]}", 1);
+    printf("data fixer unit checks: %s\n", fails == f0 ? "all passed" : "FAILURES above");
+}
+
 int main(int argc, char **argv) {
     const char *saves = argc > 1 ? argv[1] : "build/testgame/saves";
     if (strstr(saves, "1.12.2/saves")) { printf("refusing to run on the real saves folder\n"); return 2; }
     blocks_init();
+    test_datafix();
+    if (argc > 1 && !strcmp(argv[1], "--datafix")) {
+        printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_SAVES FAILED" : "TEST_SAVES PASSED");
+        return fails ? 1 : 0;
+    }
+    test_converter();
     DIR *dd = opendir(saves);
     if (!dd) { printf("no saves folder %s\n", saves); return 1; }
     struct dirent *e;
@@ -552,9 +1294,11 @@ int main(int argc, char **argv) {
            R.typed_empty_lists);
     printf("chunk_from_nbt -> chunk_to_nbt: %d / %d chunks equal as NBT (compound order ignored)\n", R.chunk_semantic, R.chunks);
     printf("   ... Level keys absent in the input and written with their default (vanilla does the same): %d\n", R.defaults_added);
-    printf("   ... same key order as ours:  %d, of those byte identical: %d\n", R.chunk_bytes_same_order, R.chunk_bytes_identical);
+    printf("   ... vanilla-ordered current chunks re-saved: %d, of those byte identical to the input: %d\n", R.chunk_bytes_same_order, R.chunk_bytes_identical);
+    printf("inputs not in HashMap key order (older SlopCraft files; re-saved in HashMap order, as vanilla does): %d\n", R.reordered_inputs);
     for (int k = 0; k < LEVEL_KEY_COUNT; k++) if (R.key_diffs[k]) printf("   Level.%s differs in %d chunks\n", LEVEL_KEYS[k], R.key_diffs[k]);
     printf("chunks from an older DataVersion (re-stamped 1343, as vanilla does): %d\n", R.old_data_version);
+    printf("   ... changed by the data fixer (compared with the fixed NBT): %d\n", R.datafixed);
     printf("numeric TileTicks block ids (pre-1.8) compared as their registry name: %d\n", R.numeric_tick_ids);
     printf("blocks with ids no state is registered for (read as air, in vanilla as here): %d\n", R.unknown_blocks);
     printf("duplicate TileTicks (same block and position; scheduling keeps the first, in vanilla as here): %d\n", R.duplicate_ticks);
@@ -563,7 +1307,7 @@ int main(int argc, char **argv) {
     printf("zlib bytes: input %zu, compress.c %zu (%.0f%%)\n", R.vanilla_zlib_bytes, R.our_zlib_bytes,
            R.vanilla_zlib_bytes ? 100.0 * (double)R.our_zlib_bytes / (double)R.vanilla_zlib_bytes : 0.0);
     printf("stats json round trips: %d / %d\n", R.stats_ok, R.stats_files);
-    printf("legacy McRegion .mcr files present (not read: AnvilSaveConverter is not implemented): %d\n", R.mcr_files);
+    printf("legacy McRegion .mcr files present (kept after conversion, not read by the round trips): %d\n", R.mcr_files);
     CHECK(R.chunks > 0, "no chunks found");
     CHECK(R.chunk_semantic == R.chunks, "chunk round trip differences (see above)");
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_SAVES FAILED" : "TEST_SAVES PASSED");

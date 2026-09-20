@@ -234,6 +234,12 @@ static int g_layered_count;
 
 /* LayeredTexture: draw each existing layer over a transparent image (Graphics.drawImage = SRC_OVER) */
 static GLuint layered_texture(const char *key, const char *const *layers, int n) {
+    static int cache_gen = -1;
+    if (cache_gen != assets_generation()) {   /* [gui] resource packs changed: rebuild the layered textures */
+        for (int i = 0; i < g_layered_count; i++) if (g_layered[i].id) glDeleteTextures(1, &g_layered[i].id);
+        g_layered_count = 0;
+        cache_gen = assets_generation();
+    }
     for (int i = 0; i < g_layered_count; i++) if (!strcmp(g_layered[i].key, key)) return g_layered[i].id;
     uint8_t *img = NULL;
     int W = 0, H = 0;

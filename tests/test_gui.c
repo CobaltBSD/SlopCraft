@@ -7,7 +7,11 @@
  *   (Potion.setIconIndex) and Potion.getPotionDurationString, the ender chest "EnderItems" round trip, the spectator
  *   menu (SpectatorMenu slots, selection, scrolling, close), LanServerDetector parsing / LanServerList, the GuiWinGame
  *   text (PLAYERNAME, Random(8124371) scrambling, 274 px wrap), GuiSubtitleOverlay de-duplication,
- *   ItemStack.animationsToGo and the RecipeBookClient grouping.
+ *   ItemStack.animationsToGo and the RecipeBookClient grouping; GameSettings.saveOptions / loadOptions (Float.toString,
+ *   Gson lists, vanilla order, unknown keys dropped), the resource pack repository (folder / zip / broken packs,
+ *   pack.mcmeta, namespaces, LegacyV2Adapter, the top pack winning, jar-only data, getAllResources, .mcmeta pairing)
+ *   with Locale merging, its %d rewrite and the unicode check, the tutorial steps (timings, SetSlot items, hit progress,
+ *   survival only) and the SystemToast / TutorialToast queue. The scratch files go to build/tmp_test_gui.
  * Usage: test_gui [root]   (root = directory containing assets; default "..")
  * Build (Git Bash, project root, after ./build.sh):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
@@ -18,6 +22,9 @@
 #include "../src/assets.h"
 #include "../src/gui_screens.h"
 #include "../src/crafting.h"
+#include "../src/net.h"
+#include "../src/options.h"
+#include "../src/advancements.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -347,6 +354,299 @@ static void test_recipe_lists(void) {
     CHECK("fewer lists than recipes", recipe_book_list_count() < crafting_recipe_count(), "%d / %d", recipe_book_list_count(), crafting_recipe_count());
 }
 
+/* ------------------------------------------------------------------ options.txt (GameSettings.saveOptions / loadOptions) */
+static void test_options(const char *dir) {
+    char f[64];
+    options_java_float(0.44366196f, f, sizeof f);
+    CHECK("Float.toString(0.44366196f)", !strcmp(f, "0.44366196"), "'%s'", f);
+    options_java_float(1.0f, f, sizeof f);
+    CHECK("Float.toString(1.0f)", !strcmp(f, "1.0"), "'%s'", f);
+    options_java_float(0.1f, f, sizeof f);
+    CHECK("Float.toString(0.1f)", !strcmp(f, "0.1"), "'%s'", f);
+    options_java_float(100.0f, f, sizeof f);
+    CHECK("Float.toString(100.0f)", !strcmp(f, "100.0"), "'%s'", f);
+    options_java_float(1.0e-4f, f, sizeof f);
+    CHECK("Float.toString(1.0E-4f)", !strcmp(f, "1.0E-4"), "'%s'", f);
+    options_java_float(0.0f, f, sizeof f);
+    CHECK("Float.toString(0.0f)", !strcmp(f, "0.0"), "'%s'", f);
+    char items[2][256] = {"a=b'<x>&", "q\"\\"};
+    char json[256];
+    options_json_list(items, 2, json, sizeof json);
+    CHECK("Gson list with HTML-safe escapes", !strcmp(json, "[\"a\\u003db\\u0027\\u003cx\\u003e\\u0026\",\"q\\\"\\\\\"]"), "%s", json);
+    options_json_list(items, 0, json, sizeof json);
+    CHECK("empty Gson list", !strcmp(json, "[]"), "%s", json);
+
+    char path[1200];
+    snprintf(path, sizeof path, "%s/options_rt.txt", dir);
+    FILE *fp = fopen(path, "w");
+    fputs("version:1343\nresourcePacks:[\"Faithful.zip\",\"a\\u003db\"]\nincompatibleResourcePacks:[\"Faithful.zip\"]\n"
+          "tutorialStep:punch_tree\nnarrator:0\nsnooperEnabled:false\nlastServer:mc.example.net\nmodelPart_hat:false\n"
+          "someModOption:42\nchatScale:0.5\nrenderDistance:6.0\n", fp);
+    fclose(fp);
+    Options o;
+    options_load(&o, path);
+    CHECK("resourcePacks read as a JSON list", o.resource_pack_count == 2 && !strcmp(o.resource_packs[1], "a=b"), "%d '%s'",
+          o.resource_pack_count, o.resource_packs[1]);
+    CHECK("tutorialStep read by name", o.tutorial_step == TUTORIAL_PUNCH_TREE, "%d", o.tutorial_step);
+    CHECK("snooperEnabled / lastServer / modelPart", !o.snooper_enabled && !strcmp(o.last_server, "mc.example.net") && !o.model_parts[6] && o.model_parts[0],
+          "%d '%s' %d", o.snooper_enabled, o.last_server, o.model_parts[6]);
+    CHECK("renderDistance goes through parseFloat", o.render_distance == 6, "%d", o.render_distance);
+    options_save(&o, path);
+    size_t n;
+    char *txt = (char *)file_read(path, &n);
+    if (txt) {   /* PrintWriter.println writes the platform line separator (CRLF on Windows) */
+        char *w = txt;
+        for (char *r = txt; *r; r++) if (*r != 13) *w++ = *r;
+        *w = 0;
+    }
+    CHECK("unknown keys are not written back", txt && !strstr(txt, "someModOption"), "");
+    CHECK("saveOptions writes the vanilla order", txt && strstr(txt, "renderClouds:") < strstr(txt, "resourcePacks:") &&
+          strstr(txt, "resourcePacks:") < strstr(txt, "incompatibleResourcePacks:") && strstr(txt, "lastServer:") < strstr(txt, "lang:") &&
+          strstr(txt, "autoJump:") < strstr(txt, "narrator:") && strstr(txt, "tutorialStep:punch_tree\n") < strstr(txt, "key_key.attack"),
+          "");
+    CHECK("floats written like Float.toString", txt && strstr(txt, "\nchatScale:0.5\n") && strstr(txt, "\nchatOpacity:1.0\n"), "");
+    CHECK("resourcePacks written with Gson escapes", txt && strstr(txt, "resourcePacks:[\"Faithful.zip\",\"a\\u003db\"]\n"), "");
+    CHECK("modelPart lines last", txt && strstr(txt, "soundCategory_voice") < strstr(txt, "modelPart_cape:true") &&
+          strstr(txt, "modelPart_hat:false\n"), "");
+    free(txt);
+    remove(path);
+}
+
+/* ------------------------------------------------------------------ resource packs (ResourcePackRepository, FallbackResourceManager) */
+static void put32(FILE *f, uint32_t v) { for (int i = 0; i < 4; i++) fputc((int)(v >> (8 * i)) & 255, f); }
+static void put16(FILE *f, uint32_t v) { fputc((int)v & 255, f); fputc((int)(v >> 8) & 255, f); }
+
+/* a stored (uncompressed) zip; zip.c does not check the CRC */
+static void write_zip(const char *path, const char *const *names, const char *const *data, int n) {
+    FILE *f = fopen(path, "wb");
+    uint32_t off[16];
+    for (int i = 0; i < n; i++) {
+        off[i] = (uint32_t)ftell(f);
+        uint32_t nl = (uint32_t)strlen(names[i]), dl = (uint32_t)strlen(data[i]);
+        put32(f, 0x04034b50); put16(f, 10); put16(f, 0); put16(f, 0); put16(f, 0); put16(f, 0);
+        put32(f, 0); put32(f, dl); put32(f, dl); put16(f, nl); put16(f, 0);
+        fwrite(names[i], 1, nl, f);
+        fwrite(data[i], 1, dl, f);
+    }
+    uint32_t cd = (uint32_t)ftell(f);
+    for (int i = 0; i < n; i++) {
+        uint32_t nl = (uint32_t)strlen(names[i]), dl = (uint32_t)strlen(data[i]);
+        put32(f, 0x02014b50); put16(f, 20); put16(f, 10); put16(f, 0); put16(f, 0); put16(f, 0); put16(f, 0);
+        put32(f, 0); put32(f, dl); put32(f, dl); put16(f, nl); put16(f, 0); put16(f, 0); put16(f, 0); put16(f, 0);
+        put32(f, 0); put32(f, off[i]);
+        fwrite(names[i], 1, nl, f);
+    }
+    uint32_t cdl = (uint32_t)ftell(f) - cd;
+    put32(f, 0x06054b50); put16(f, 0); put16(f, 0); put16(f, (uint32_t)n); put16(f, (uint32_t)n); put32(f, cdl); put32(f, cd); put16(f, 0);
+    fclose(f);
+}
+
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static int g_copies;
+static void count_copy(void *ctx, const uint8_t *d, size_t n) { (void)ctx; (void)d; (void)n; g_copies++; }
+
+static void test_resource_packs(const char *dir) {
+    char p[1400], q[1400];
+    snprintf(p, sizeof p, "%s/resourcepacks", dir);
+    dir_create(p);
+    /* a folder pack (format 3) on top: a lang override, a texture's .mcmeta only, recipes that must be ignored */
+    snprintf(p, sizeof p, "%s/resourcepacks/Top", dir);
+    dir_create(p);
+    snprintf(q, sizeof q, "%s/pack.mcmeta", p);
+    write_text(q, "{\"pack\":{\"pack_format\":3,\"description\":{\"text\":\"Top pack\",\"color\":\"green\"}},"
+                  "\"language\":{\"zz_zz\":{\"name\":\"Testish\",\"region\":\"Nowhere\",\"bidirectional\":false}}}");
+    const char *dirs[] = {"assets", "assets/minecraft", "assets/minecraft/lang", "assets/minecraft/textures",
+                          "assets/minecraft/recipes", "assets/Upper"};
+    for (int i = 0; i < 6; i++) { snprintf(q, sizeof q, "%s/%s", p, dirs[i]); dir_create(q); }
+    snprintf(q, sizeof q, "%s/assets/minecraft/lang/en_us.lang", p);
+    write_text(q, "gui.done=Done from Top\n#comment=x\ntest.format=%d of %.1f and %2$d\n");
+    snprintf(q, sizeof q, "%s/assets/minecraft/lang/zz_zz.lang", p);
+    write_text(q, "a=\xe6\xbc\xa2\xe5\xad\x97\xe6\xbc\xa2\xe5\xad\x97\n");
+    snprintf(q, sizeof q, "%s/assets/minecraft/textures/only_meta.png.mcmeta", p);
+    write_text(q, "{\"animation\":{}}");
+    snprintf(q, sizeof q, "%s/assets/minecraft/textures/lower_meta.png", p);
+    write_text(q, "top png");
+    snprintf(q, sizeof q, "%s/assets/minecraft/recipes/stick.json", p);
+    write_text(q, "{}");
+    /* a zip pack of format 2 (LegacyV2Adapter) below it */
+    const char *zn[] = {"pack.mcmeta", "assets/minecraft/lang/de_DE.lang", "assets/minecraft/textures/only_meta.png",
+                        "assets/minecraft/textures/lower_meta.png.mcmeta", "assets/minecraft/lang/en_US.lang"};
+    const char *zd[] = {"{\"pack\":{\"pack_format\":2,\"description\":\"Old\"}}", "gui.done=Fertig (alt)\n", "png bytes",
+                        "{\"x\":1}", "gui.cancel=Cancel from Old\ngui.done=Done from Old\n"};
+    snprintf(q, sizeof q, "%s/resourcepacks/Old.zip", dir);
+    write_zip(q, zn, zd, 5);
+    /* not packs: a zip without pack.mcmeta, a folder without one, a stray file */
+    const char *bn[] = {"readme.txt"};
+    const char *bd[] = {"x"};
+    snprintf(q, sizeof q, "%s/resourcepacks/Broken.zip", dir);
+    write_zip(q, bn, bd, 1);
+    snprintf(q, sizeof q, "%s/resourcepacks/NoMeta", dir);
+    dir_create(q);
+    snprintf(q, sizeof q, "%s/resourcepacks/notes.txt", dir);
+    write_text(q, "x");
+
+    assets_packs_rescan(dir);
+    AssetPack *top = NULL, *old = NULL;
+    for (int i = 0; i < assets_pack_count(); i++) {
+        if (!strcmp(assets_pack_at(i)->name, "Top")) top = assets_pack_at(i);
+        if (!strcmp(assets_pack_at(i)->name, "Old.zip")) old = assets_pack_at(i);
+    }
+    CHECK("repository lists the folder and zip packs only", assets_pack_count() == 2 && top && old, "%d", assets_pack_count());
+    if (!top || !old) return;
+    CHECK("pack_format read (3 / 2), zip is not a folder", top->format == 3 && old->format == 2 && top->folder && !old->folder && old->legacy_v2,
+          "%d %d", top->format, old->format);
+    char *desc = net_text_format(assets_pack_description(top));
+    CHECK("pack description is a text component", desc && strstr(desc, SS "a") && strstr(desc, "Top pack"), "'%s'", desc ? desc : "");
+    free(desc);
+    CHECK("upper-case namespaces are ignored", top->domain_count == 1 && !strcmp(top->domains[0], "minecraft"), "%d", top->domain_count);
+    CHECK("pack.mcmeta languages", top->language_count == 1 && !strcmp(top->languages[0].name, "Testish"), "%d", top->language_count);
+
+    AssetPack *stack[2] = {old, top};
+    assets_set_active_packs(stack, 2);
+    size_t n;
+    char *t = (char *)assets_load("minecraft", "lang/en_us.lang", &n);
+    CHECK("the top pack wins", t && strstr(t, "Done from Top"), "");
+    free(t);
+    t = (char *)assets_load("minecraft", "lang/de_de.lang", &n);
+    CHECK("LegacyV2Adapter maps lang/de_de.lang to lang/de_DE.lang", t && strstr(t, "Fertig (alt)"), "");
+    free(t);
+    t = (char *)assets_load("minecraft", "recipes/stick.json", &n);
+    CHECK("recipes come from the default resources only", t && strstr(t, "minecraft:stick"), "");
+    free(t);
+    g_copies = 0;
+    assets_load_all("minecraft", "lang/en_us.lang", count_copy, NULL);
+    CHECK("getAllResources: default + both packs", g_copies == 3, "%d", g_copies);
+    t = (char *)assets_load_mcmeta("minecraft", "textures/only_meta.png", &n);
+    CHECK(".mcmeta from a pack above the texture's pack", t && strstr(t, "animation"), "");
+    free(t);
+    t = (char *)assets_load_mcmeta("minecraft", "textures/lower_meta.png", &n);
+    CHECK("no .mcmeta from a pack below the texture's pack", !t, "");
+    free(t);
+    CHECK("assets_exists sees pack files", assets_exists("minecraft", "textures/only_meta.png"), "");
+
+    /* Locale: every copy merged bottom up, %d / %.1f rewritten to %s, the unicode check */
+    i18n_load("en_us");
+    CHECK("lang files merge (top overrides, lower keys kept)", !strcmp(i18n("gui.done"), "Done from Top") &&
+          !strcmp(i18n("gui.cancel"), "Cancel from Old") && !strcmp(i18n("menu.quit"), "Quit Game"), "'%s' '%s'", i18n("gui.done"), i18n("gui.cancel"));
+    CHECK("Locale PATTERN rewrites %d and %.1f", !strcmp(i18n("test.format"), "%s of %s and %2$s"), "'%s'", i18n("test.format"));
+    CHECK("English is not a unicode locale", !i18n_is_unicode(), "");
+    i18n_load("zz_zz");
+    CHECK("en_us stays loaded under another language", !strcmp(i18n("gui.done"), "Done from Top"), "");
+    CHECK("isUnicode when enough text is outside Latin-1", i18n_is_unicode() == 0, "one value among thousands");
+
+    assets_set_active_packs(NULL, 0);
+    i18n_load("en_us");
+    CHECK("packs removed: default text again", !strcmp(i18n("gui.done"), "Done"), "'%s'", i18n("gui.done"));
+}
+
+/* ------------------------------------------------------------------ tutorial (net.minecraft.client.tutorial) */
+static void tut_ticks(int n) { for (int i = 0; i < n; i++) tutorial_update(&g_game); }
+
+static void test_tutorial(void) {
+    static World fake_world;
+    World *saved_world = g_game.world;
+    g_game.world = &fake_world;
+    P->game_type = 0;
+    g_options.tutorial_step = TUTORIAL_MOVEMENT;
+    tut_ticks(1);   /* Tutorial.reload creates the step */
+    CHECK("the step comes from the option", tutorial_current_step() == TUTORIAL_MOVEMENT, "%d", tutorial_current_step());
+    tut_ticks(99);
+    CHECK("no movement toast before 100 ticks", toasts_queued_count() == 0, "%d", toasts_queued_count());
+    tut_ticks(1);
+    CHECK("the movement toast at 100 ticks", toasts_queued_count() == 1, "%d", toasts_queued_count());
+    for (int i = 0; i < 41; i++) { tutorial_handle_movement(1, 0, 0, 0, 0); tut_ticks(1); }
+    CHECK("41 ticks of movement do not finish the step alone", tutorial_current_step() == TUTORIAL_MOVEMENT, "%d", tutorial_current_step());
+    for (int i = 0; i < 40; i++) { tutorial_handle_mouse(1, 0); tut_ticks(1); }
+    CHECK("40 ticks of looking are not enough (> 40)", tutorial_current_step() == TUTORIAL_MOVEMENT, "");
+    tutorial_handle_mouse(0, -2);
+    tut_ticks(1);
+    CHECK("movement + looking -> FIND_TREE in survival", tutorial_current_step() == TUTORIAL_FIND_TREE && g_options.tutorial_step == TUTORIAL_FIND_TREE,
+          "%d", tutorial_current_step());
+    /* FindTreeStep: a log stack of any metadata arriving in a slot */
+    ItemStack birch = stack_make(17, 1, 2);
+    tutorial_handle_set_slot(&birch);
+    CHECK("SPacketSetSlot with a log -> CRAFT_PLANKS", tutorial_current_step() == TUTORIAL_CRAFT_PLANKS, "%d", tutorial_current_step());
+    /* CraftPlanksStep first tick: oak planks (metadata 0) in the inventory finish it; spruce planks do not */
+    P->main[0] = stack_make(5, 4, 1);
+    tut_ticks(1);
+    CHECK("spruce planks do not count for hasItemStack(PLANKS)", tutorial_current_step() == TUTORIAL_CRAFT_PLANKS, "");
+    ItemStack spruce = stack_make(5, 4, 1);
+    tutorial_handle_set_slot(&spruce);
+    CHECK("but any planks in a SetSlot do", tutorial_current_step() == TUTORIAL_NONE && g_options.tutorial_step == TUTORIAL_NONE, "%d", tutorial_current_step());
+    stack_free(&P->main[0]);
+    memset(&P->main[0], 0, sizeof P->main[0]);
+    /* PunchTreeStep: progress on a log, 1.0 moves on; non survival ends the tutorial */
+    tutorial_handle_set_slot(&spruce);   /* NONE ignores slots */
+    CHECK("the completed step ignores slots", tutorial_current_step() == TUTORIAL_NONE, "");
+    tutorial_set_step(TUTORIAL_PUNCH_TREE);
+    tut_ticks(2);
+    CHECK("setStep(PUNCH_TREE)", tutorial_current_step() == TUTORIAL_PUNCH_TREE, "%d", tutorial_current_step());
+    tutorial_on_hit_block(NULL, 0, 0, 0, BS_MAKE(1, 0), 0.5f);
+    CHECK("hitting stone does nothing", tutorial_current_step() == TUTORIAL_PUNCH_TREE, "");
+    tutorial_on_hit_block(NULL, 0, 0, 0, BS_MAKE(162, 0), 1.0f);
+    CHECK("a broken acacia log -> OPEN_INVENTORY", tutorial_current_step() == TUTORIAL_OPEN_INVENTORY, "%d", tutorial_current_step());
+    tutorial_open_inventory();
+    CHECK("opening the inventory -> CRAFT_PLANKS", tutorial_current_step() == TUTORIAL_CRAFT_PLANKS, "");
+    P->game_type = 1;
+    tut_ticks(1);
+    CHECK("creative ends the tutorial", tutorial_current_step() == TUTORIAL_NONE, "%d", tutorial_current_step());
+    P->game_type = 0;
+    g_game.world = saved_world;
+}
+
+/* ------------------------------------------------------------------ WorldInfo generator (worldgen domain, needs world.c) */
+static void write_level(const char *dir, const char *gen_name, int version) {
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *d = nbt_add(root, nbt_new(TAG_COMPOUND, "Data"));
+    nbt_set_string(d, "LevelName", "gen test");
+    if (gen_name) nbt_set_string(d, "generatorName", gen_name);
+    if (version >= 0) nbt_set_int(d, TAG_INT, "generatorVersion", version);
+    char path[1200];
+    snprintf(path, sizeof path, "%s/level.dat", dir);
+    nbt_save_gzip(path, root);
+    nbt_free(root);
+}
+
+static void test_world_type(const char *dir) {
+    char w[1200];
+    snprintf(w, sizeof w, "%s/gentype", dir);
+    dir_create(w);
+    static const struct { const char *name; int version; const char *want; } T[] = {
+        {"default", 1, "default"}, {"default", 0, "default_1_1"}, {"default", -1, "default_1_1"}, {"DEFAULT", 1, "default"},
+        {"FLAT", 0, "flat"}, {"largebiomes", 0, "largeBiomes"}, {"nonsense", 1, "default"}, {NULL, -1, "default"},
+    };
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+        write_level(w, T[i].name, T[i].version);
+        WorldInfo info;
+        int ok = world_load_info(w, &info);
+        char what[96];
+        snprintf(what, sizeof what, "WorldType.byName(%s) version %d", T[i].name ? T[i].name : "(none)", T[i].version);
+        CHECK(what, ok && !strcmp(info.generator_name, T[i].want), "'%s'", ok ? info.generator_name : "?");
+        if (ok) nbt_free(info.raw);
+    }
+    char path[1200];
+    snprintf(path, sizeof path, "%s/level.dat", w);
+    remove(path);
+}
+
+/* ------------------------------------------------------------------ toasts */
+static void test_toasts(void) {
+    toasts_clear();
+    toasts_system(SYSTEM_TOAST_NARRATOR_TOGGLE, "Narrator Disabled", "Not available");
+    toasts_system(SYSTEM_TOAST_NARRATOR_TOGGLE, "Narrator Disabled", "Not available");
+    CHECK("SystemToast.addOrUpdate keeps one toast per type", toasts_queued_count() == 1, "%d", toasts_queued_count());
+    int id = toasts_add_tutorial(TOAST_ICON_TREE, "Find a tree", NULL, 0);
+    CHECK("TutorialToast queued with a handle", id > 0 && toasts_tutorial_visible(id) && toasts_queued_count() == 2, "%d", id);
+    narrator_announce_mode(0);
+    CHECK("narrator without text-to-speech: the toggle toast is updated, not added", toasts_queued_count() == 2 && !narrator_active(), "");
+    toasts_clear();
+    CHECK("GuiToast.clear", !toasts_tutorial_visible(id) && toasts_queued_count() == 0, "");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -366,6 +666,18 @@ int main(int argc, char **argv) {
     test_credits();
     test_subtitles_and_pop();
     test_recipe_lists();
+    {   /* options.txt, resource packs and the tutorial write into a scratch game directory under build/ */
+        char dir[1100];
+        snprintf(dir, sizeof dir, "%s/build/tmp_test_gui", root);
+        dir_create(dir);
+        snprintf(g_game.game_dir, sizeof g_game.game_dir, "%s", dir);
+        options_defaults(&g_options);
+        test_options(dir);
+        test_resource_packs(dir);
+        test_tutorial();
+        test_toasts();
+        test_world_type(dir);
+    }
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
 }

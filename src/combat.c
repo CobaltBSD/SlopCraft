@@ -6,6 +6,7 @@
 #include "game.h"   /* game_chat (EntityTameable.onDeath owner message) */
 #include "net.h"    /* g_net.username: the local player's name */
 #include "stats.h"  /* stat.damageDealt */
+#include "scoreboard.h"   /* team-formatted display names (commands agent) */
 #include <float.h>
 
 void player_wake_up(Player *p);
@@ -87,6 +88,15 @@ DamageSource ds_explosion(Entity *exploder) {
 }
 
 int ds_is_fire(const DamageSource *s) { return (s->flags & DS_FIRE) != 0; }
+/* DamageSource.isCreativePlayer: the true source is a player in creative mode */
+int ds_is_creative_player(const DamageSource *s) {
+    return s && s->source && s->source->kind == ENT_PLAYER && s->source->player && s->source->player->is_creative;
+}
+/* Entity.isEntityInvulnerable(source): Invulnerable, except to the void and to creative players (audit: creative
+ * players were blocked too) */
+int entity_invulnerable_to(const Entity *e, const DamageSource *s) {
+    return e->invulnerable && s->type != DMG_OUT_OF_WORLD && !ds_is_creative_player(s);
+}
 
 /* ------------------------------------------------------------------ CombatRules */
 float combat_damage_after_absorb(float damage, float armor, float toughness) {
@@ -240,6 +250,7 @@ typedef struct CombatTracker {
     CombatEntry e[CT_MAX]; int n;
     int last_damage_time, combat_start, combat_end, in_combat, taking_damage;
     char death_msg[512]; int has_death_msg;
+    int death_attacker_id;  /* getAttackingEntity at onDeath (commands agent, scoreboard kill criteria) */
 } CombatTracker;
 
 static char g_player_name[64];
@@ -249,6 +260,12 @@ static const char *local_player_name(void) {
     return g_net.username[0] ? g_net.username : "Player";
 }
 
+/* EntityPlayer.getName (the profile name): the name a remote player entity carries, else the local player's */
+const char *entity_player_name(const Entity *e) {
+    if (e && e->kind == ENT_PLAYER && e->custom_name && e->custom_name[0]) return e->custom_name;
+    return local_player_name();
+}
+
 static CombatTracker *tracker(Entity *e) {
     Living *lv = entity_living(e);
     if (!lv->combat) lv->combat = xcalloc(1, sizeof *lv->combat);
@@ -256,10 +273,12 @@ static CombatTracker *tracker(Entity *e) {
 }
 
 /* Entity.getDisplayName (text only) */
+/* commands agent: ScorePlayerTeam.formatPlayerName(getTeam(), getName()) through the scoreboard (scoreboard.c) */
+static void team_name(Entity *e, const char *name, char *out, size_t n) { sb_display_name(e, name, out, n); }
 void entity_display_name(Entity *e, char *out, size_t n) {
     if (!e) { snprintf(out, n, "%s", i18n("entity.generic.name")); return; }
-    if (e->kind == ENT_PLAYER) { snprintf(out, n, "%s", e->custom_name && e->custom_name[0] ? e->custom_name : local_player_name()); return; }
-    if (e->custom_name && e->custom_name[0]) { snprintf(out, n, "%s", e->custom_name); return; }
+    if (e->kind == ENT_PLAYER) { team_name(e, e->custom_name && e->custom_name[0] ? e->custom_name : local_player_name(), out, n); return; }
+    if (e->custom_name && e->custom_name[0]) { team_name(e, e->custom_name, out, n); return; }
     if (entity_is_type(e, "villager")) {
         /* EntityVillager.getDisplayName: the career name */
         static const char *const CAREERS[6][4] = {
@@ -272,16 +291,23 @@ void entity_display_name(Entity *e, char *out, size_t n) {
             else if (career >= 1 && career <= 4) c = CAREERS[prof][career - 1];
         }
         char key[64];
-        if (c) snprintf(key, sizeof key, "entity.Villager.%s", c); else snprintf(key, sizeof key, "entity.Villager.name");
-        snprintf(out, n, "%s", i18n(key));
+        if (c) {
+            /* the career component takes the team colour as its style (commands agent) */
+            SbTeam *t = sb_entity_team(e);
+            snprintf(key, sizeof key, "entity.Villager.%s", c);
+            if (t) snprintf(out, n, "\xC2\xA7%c%s\xC2\xA7" "r", sb_formatting_code(t->color), i18n(key));
+            else snprintf(out, n, "%s", i18n(key));
+            return;
+        }
+        team_name(e, i18n("entity.Villager.name"), out, n);
         return;
     }
     /* EntityOcelot.getName: a tamed ocelot is a "Cat" */
-    if (entity_is_type(e, "ocelot") && e->lv && e->lv->tamed) { snprintf(out, n, "%s", i18n("entity.Cat.name")); return; }
+    if (entity_is_type(e, "ocelot") && e->lv && e->lv->tamed) { team_name(e, i18n("entity.Cat.name"), out, n); return; }
     char key[96];
     if (e->type && e->type->old_name && !(e->type->flags & ETF_UNKNOWN)) snprintf(key, sizeof key, "entity.%s.name", e->type->old_name);
     else snprintf(key, sizeof key, "entity.generic.name");
-    snprintf(out, n, "%s", i18n(key));
+    team_name(e, i18n(key), out, n);
 }
 
 /* ItemStack.getTextComponent for a stack with hasDisplayName(): "[" + name + "]"; "" when not custom-named */
@@ -463,9 +489,29 @@ static void build_death_message(Entity *e, const CombatTracker *t, char *out, si
 
 /* Snapshot the message at the moment of death (onDeath resets the tracker right after vanilla sends it); tamed pets
  * tell their owner (EntityTameable.onDeath, gated by showDeathMessages). */
+/* EntityLivingBase.getAttackingEntity: the best attacker, else attackingPlayer, else the revenge target (commands agent:
+ * the scoreboard kill criteria; a best attacker that is no longer in the world falls through to the others) */
+Entity *combat_attacking_entity(Entity *e) {
+    if (!e || !e->lv) return NULL;
+    const CombatTracker *t = e->lv->combat;
+    const CombatEntry *ba = t ? best_attacker(t) : NULL;
+    Entity *a = ba && e->world ? world_entity_by_id(e->world, ba->src_id) : NULL;
+    if (a) return a;
+    if (e->lv->attacking_player) return e->lv->attacking_player;
+    return e->lv->revenge_target;
+}
+/* getAttackingEntity as it was when onDeath ran (before the tracker reset) */
+Entity *combat_death_attacker(Entity *e) {
+    if (!e || !e->lv || !e->lv->combat) return NULL;
+    int id = e->lv->combat->death_attacker_id;
+    return id && e->world ? world_entity_by_id(e->world, id) : NULL;
+}
+
 void combat_on_death(Entity *e) {
     if (!e || !e->lv) return;
     CombatTracker *t = tracker(e);
+    Entity *attacker = combat_attacking_entity(e);
+    t->death_attacker_id = attacker ? attacker->id : 0;
     build_death_message(e, t, t->death_msg, sizeof t->death_msg);
     t->has_death_msg = 1;
     if (e->kind != ENT_PLAYER && e->lv->tamed && e->lv->has_owner && e->world && gamerule_bool(e->world, "showDeathMessages", 1)) {
@@ -555,6 +601,32 @@ void player_disable_shield(Entity *player, int forced) {
 }
 
 /* ------------------------------------------------------------------ adventure mode (CanDestroy / CanPlaceOn) */
+/* [blocks] Block.getBlockFromName: new ResourceLocation(name) (lower-cased, namespace minecraft when absent) when
+ * registered, else Integer.parseInt(name) through the defaulted registry (an unknown id is air), else null */
+static const Block *block_from_name_java(const char *name) {
+    char buf[256];
+    int n = 0;
+    for (; name[n] && n < 255; n++) buf[n] = (char)(name[n] >= 'A' && name[n] <= 'Z' ? name[n] - 'A' + 'a' : name[n]);
+    buf[n] = 0;
+    const char *colon = strchr(buf, ':');
+    if (!colon || (colon - buf == 9 && !strncmp(buf, "minecraft", 9))) {
+        const Block *b = block_by_name(colon ? colon + 1 : buf);
+        if (b) return b;
+    }
+    const char *p = name;                                 /* Integer.parseInt on the original text */
+    if (*p == '-' || *p == '+') p++;
+    if (!*p) return NULL;
+    long long v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return NULL;
+        v = v * 10 + (*p - '0');
+        if (v > 2147483648LL) return NULL;
+    }
+    if (name[0] == '-') v = -v;
+    if (v > 2147483647LL) return NULL;
+    return v >= 0 && v < 4096 && BLOCKS[v] ? BLOCKS[v] : block_by_id(0);
+}
+
 /* ItemStack.canDestroy / canPlaceOn: the stack's tag list of block names (Block.getBlockFromName) contains the block */
 static int stack_lists_block(const ItemStack *st, const char *key, const Block *b) {
     if (stack_empty(st) || !st->tag || !b) return 0;
@@ -563,7 +635,7 @@ static int stack_lists_block(const ItemStack *st, const char *key, const Block *
     for (int i = 0; i < l->count; i++) {
         const Nbt *s = l->children[i];
         if (s->type != TAG_STRING || !s->str) continue;
-        if (block_by_name(s->str) == b) return 1;
+        if (block_from_name_java(s->str) == b) return 1;
     }
     return 0;
 }
@@ -640,13 +712,12 @@ float player_attack_strength(Player *p, float partial) {
 
 void player_reset_attack_cooldown(Player *p) { p->ticks_since_last_swing = 0; }
 
+void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);   /* particles.c */
+
+/* EntityPlayer.onCriticalHit / onEnchantmentCritical -> SPacketAnimation(4 / 5) -> ParticleManager.emitParticleAtEntity:
+ * a 3-tick ParticleEmitter on the client (its own random, not the world's) (rendering) */
 static void spawn_crit_particles(World *w, Entity *target, int type) {
-    for (int i = 0; i < 16; i++) {
-        double dx = (double)(jr_next_float(&w->rand) * 2.0f - 1.0f), dy = (double)(jr_next_float(&w->rand) * 2.0f - 1.0f), dz = (double)(jr_next_float(&w->rand) * 2.0f - 1.0f);
-        if (dx * dx + dy * dy + dz * dz > 1.0) continue;
-        world_spawn_particle(w, type, target->posX + dx * (double)target->width / 4.0, target->bb.minY + (double)(target->height / 2.0f) + dy * (double)target->height / 4.0,
-                             target->posZ + dz * (double)target->width / 4.0, dx, dy + 0.2, dz, 0);
-    }
+    particles_emit_at_entity(w, target, type, 3);
 }
 
 static int can_be_attacked_with_item(Entity *t) {
@@ -850,7 +921,8 @@ int player_interact_entity(Player *p, Entity *target, int hand) {
 
 /* ------------------------------------------------------------------ per-tick player extras */
 static int collide_filter(Entity *o, void *ctx) { (void)ctx; return !o->isDead && o->kind != ENT_PLAYER; }
-static int push_filter(Entity *o, void *ctx) { (void)ctx; return o->kind != ENT_PLAYER && entity_can_be_pushed(o); }
+/* getTeamCollisionPredicate(player) (commands agent: scoreboard team collisionRule) */
+static int push_filter(Entity *o, void *ctx) { return o->kind != ENT_PLAYER && entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
 
 void entity_player_tick_extras(Player *p) {
     Entity *e = &p->e;
@@ -890,7 +962,7 @@ void entity_player_tick_extras(Player *p) {
         }
         /* collideWithNearbyEntities (player side) */
         if (!p->sleeping && !e->noClip) {
-            n = world_entities_in_aabb(w, e, e->bb, push_filter, NULL, list, 64);
+            n = world_entities_in_aabb(w, e, e->bb, push_filter, e, list, 64);
             for (int i = 0; i < n; i++) {
                 const EntityVT *vt = entity_vt(list[i]);
                 if (vt->apply_collision) vt->apply_collision(list[i], e);

@@ -780,7 +780,7 @@ static void spawner_update(World *w, int x, int y, int z) {
     if (BS_ID(world_get_state(w, x, y, z)) != B_MOB_SPAWNER) return;
     Nbt *t = tile_get(w, x, y, z);
     if (!t) return;
-    int delay = nbt_get(t, "Delay") ? (int)(int16_t)nbt_int(t, "Delay", 0) : 20;   /* new TileEntity: spawnDelay = 20 */
+    int delay = (int)(int16_t)nbt_int(t, "Delay", 0);   /* readFromNBT: getShort (a new tile entity writes 20, tileentity.c) */
     int min = 200, max = 800, count = 4, max_nearby = 6, player_range = 16, spawn_range = 4;
     if (nbt_get(t, "MinSpawnDelay")) {
         min = (int16_t)nbt_int(t, "MinSpawnDelay", 0);

@@ -221,6 +221,16 @@ static int sustains(const Block *b, BState soil) {
     }
 }
 
+/* World.getLight(pos) = Chunk.getLightSubtracted(pos, 0): the brighter of the stored sky and block light, without the
+ * night-time skylightSubtracted (world_get_light subtracts it) */
+static int light_unsubtracted(World *w, int x, int y, int z) {
+    if (y < 0) return 0;
+    if (y >= 256) y = 255;
+    int sky = w->has_sky_light ? world_get_light_for(w, LIGHT_SKY, x, y, z) : 0;
+    int blk = world_get_light_for(w, LIGHT_BLOCK, x, y, z);
+    return blk > sky ? blk : sky;
+}
+
 /* BlockBush.canBlockStay and its overrides */
 static int can_stay(const Block *b, World *w, int x, int y, int z, BState s) {
     switch (b->id) {
@@ -229,10 +239,10 @@ static int can_stay(const Block *b, World *w, int x, int y, int z, BState s) {
         BState below = st_at(w, x, y - 1, z);
         if (BS_ID(below) == ID_MYCELIUM) return 1;
         if (BS_ID(below) == ID_DIRT && named_get(below, "variant") == 2) return 1;  /* podzol */
-        return world_get_light(w, x, y, z, 0) < 13 && sustains(b, below);
+        return light_unsubtracted(w, x, y, z) < 13 && sustains(b, below);
     }
     case ID_WHEAT: case ID_CARROTS: case ID_POTATOES: case ID_BEETROOTS:
-        return (world_get_light(w, x, y, z, 0) >= 8 || world_can_see_sky(w, x, y, z)) && sustains(b, st_at(w, x, y - 1, z));
+        return (light_unsubtracted(w, x, y, z) >= 8 || world_can_see_sky(w, x, y, z)) && sustains(b, st_at(w, x, y - 1, z));
     case ID_WATERLILY: {
         if (y < 0 || y >= 256) return 0;
         BState below = st_at(w, x, y - 1, z);
@@ -604,17 +614,21 @@ static int is_raining_at(World *w, int x, int y, int z) { return world_is_rainin
 
 /* BlockFarmland.turnToDirt (also used by BlockGrassPath.updateBlockState in blocks_shapes.c): the block becomes
  * dirt and every entity inside the top 1/16 slice is pushed up out of it. */
+int entity_is_spectator(const Entity *e);   /* entity.c */
+static int not_spectating(Entity *e, void *ctx) { (void)ctx; return !entity_is_spectator(e); }
 void block_farmland_turn_to_dirt(World *w, int x, int y, int z) {
     world_set_state(w, x, y, z, block_by_id(ID_DIRT)->default_state, SET_DEFAULT);
     AABB box = aabb(x, y + 0.9375, z, x + 1.0, y + 1.0, z + 1.0);
-    Entity *list[32];
-    int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 32);
+    int cap = world_entity_count(w) + 1;                  /* every entity in the slice, not a fixed number */
+    Entity **list = xmalloc(sizeof *list * (size_t)cap);
+    int n = world_entities_in_aabb(w, NULL, box, not_spectating, NULL, list, cap);   /* EntitySelectors.NOT_SPECTATING */
     for (int i = 0; i < n; i++) {
         double h = box.maxY - box.minY;
         double d = box.maxY - list[i]->bb.minY;
         if (d > h) d = h;
         entity_set_position(list[i], list[i]->posX, list[i]->posY + d + 0.001, list[i]->posZ);
     }
+    free(list);
 }
 static void farmland_turn_to_dirt(World *w, int x, int y, int z) { block_farmland_turn_to_dirt(w, x, y, z); }
 static int farmland_has_crops(World *w, int x, int y, int z) {
@@ -723,6 +737,11 @@ static int ignore_age_model(const Block *b, BState s, char *file, int flen, char
     return 1;
 }
 
+/* BlockCactus.getSelectedBoundingBox: CACTUS_AABB (the ray trace keeps the full getBoundingBox) */
+static AABB cactus_selected_box(const Block *b, BState s, World *w, int x, int y, int z) {
+    UNUSED(b, s, w, x, y, z);
+    return aabb(0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375);
+}
 static const BlockClass CACTUS = {
     .java_name = "BlockCactus",
     .state_from_meta = age15_from_meta, .meta_from_state = age15_to_meta,
@@ -730,7 +749,7 @@ static const BlockClass CACTUS = {
     .collision_box = cactus_collision, .face_shape = shape_undefined, .model_location = ignore_age_model,
     .can_place_at = cactus_can_place_at, .neighbor_changed = cactus_neighbor_changed,
     .update_tick = cactus_update_tick, .random_tick = cactus_update_tick,
-    .on_entity_collision = cactus_collide,
+    .on_entity_collision = cactus_collide, .selected_box = cactus_selected_box,
 };
 
 /* ------------------------------------------------------------------ BlockReed */

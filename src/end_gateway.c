@@ -81,7 +81,9 @@ static int find_highest_block(World *w, int px, int py, int pz, int n, int allow
             if (i == 0 && j == 0 && !allow_bedrock) continue;
             for (int k = 255; k > (found ? by : 0); k--) {
                 BState s = world_get_state(w, px + i, k, pz + j);
-                if (!blk_full_cube(s) || !blk_opaque(s)) continue;
+                /* isBlockNormalCube = material.blocksMovement() && isFullCube(), which accepts glass, ice,
+                 * leaves and slime; isOpaqueCube does not. */
+                if (!blk_is_block_normal_cube(s)) continue;
                 if (!allow_bedrock && BS_ID(s) == ID_BEDROCK) continue;
                 found = 1;
                 bx = px + i; by = k; bz = pz + j;
@@ -102,8 +104,8 @@ static int find_spawnpoint_in_chunk(World *w, int cx, int cz, int *ox, int *oy, 
         for (int y = 30; y <= top; y++)
             for (int z = cz * 16; z <= cz * 16 + 15; z++) {
                 if (BS_ID(world_get_state(w, x, y, z)) != ID_END_STONE) continue;
-                if (blk_full_cube(world_get_state(w, x, y + 1, z)) && blk_opaque(world_get_state(w, x, y + 1, z))) continue;
-                if (blk_full_cube(world_get_state(w, x, y + 2, z)) && blk_opaque(world_get_state(w, x, y + 2, z))) continue;
+                if (blk_is_block_normal_cube(world_get_state(w, x, y + 1, z))) continue;
+                if (blk_is_block_normal_cube(world_get_state(w, x, y + 2, z))) continue;
                 double dx = x + 0.5, dy = y + 0.5, dz = z + 0.5;
                 double d2 = dx * dx + dy * dy + dz * dz;
                 if (found && !(d2 < best)) continue;

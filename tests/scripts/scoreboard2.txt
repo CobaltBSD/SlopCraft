@@ -1,0 +1,25 @@
+40 cmd /gamemode creative
+42 cmd /time set 6000
+43 cmd /fill ~-6 ~20 ~-3 ~6 ~20 ~9 glass
+44 cmd /tp @p ~ ~21 ~ 0 0
+46 cmd /gamerule doMobSpawning false
+50 cmd /summon zombie ~ ~ ~5 {CustomName:"Visible",CustomNameVisible:1b,NoAI:1b,Tags:["a"]}
+52 cmd /summon zombie ~-3 ~ ~5 {CustomName:"Hidden",CustomNameVisible:1b,NoAI:1b,Tags:["b"]}
+54 cmd /summon zombie ~3 ~ ~5 {CustomName:"Ghost",CustomNameVisible:1b,NoAI:1b,Tags:["c"],ActiveEffects:[{Id:14b,Amplifier:0b,Duration:99999,ShowParticles:0b}]}
+56 cmd /scoreboard teams add red Red
+58 cmd /scoreboard teams option red color red
+60 cmd /scoreboard teams join red @e[tag=a]
+62 cmd /scoreboard teams add hide
+64 cmd /scoreboard teams option hide nametagVisibility never
+66 cmd /scoreboard teams join hide @e[tag=b]
+68 cmd /scoreboard teams add mates
+70 cmd /scoreboard teams option mates color aqua
+72 cmd /scoreboard teams join mates @e[tag=c]
+74 cmd /scoreboard teams join mates Player
+100 mouse 427 155
+101 down 0
+102 up 0
+120 shot build/cmd/sb_names.png
+130 cmd /scoreboard teams leave Player
+150 shot build/cmd/sb_names2.png
+160 quit

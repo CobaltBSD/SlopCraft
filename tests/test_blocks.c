@@ -192,6 +192,9 @@ static void test_pressure_plate_sensitivity(void) {
 }
 
 /* ------------------------------------------------------------------ helpers for the tile / drop tests */
+/* WorldServer.sendQueuedBlockEvents: block events (pistons, chests, shulker boxes, note blocks) are queued and run at
+ * the end of the world tick, before the tile entities update. */
+static void flush_events(World *w) { world_send_queued_block_events(w); }
 static void tick_tiles(World *w, int n) {
     for (int i = 0; i < n; i++) {
         w->info.total_time++;
@@ -583,6 +586,9 @@ static void test_piston(World *w) {
     Entity *cow = spawn(w, "cow", X + 2.5, Y, Z + 0.5);
     double cow_x0 = cow ? cow->posX : 0.0;
     world_set_state(w, X - 1, Y, Z, block_by_id(152)->default_state, SET_DEFAULT);   /* power it */
+    int queued = BS_ID(world_get_state(w, X + 1, Y, Z)) == 1 && bs_get(world_get_state(w, X, Y, Z), &PROP_EXTENDED) == 0;
+    CHECK("piston extend: event 0 is queued, nothing moves before the end of the world tick", queued, "");
+    flush_events(w);
     int head0 = BS_ID(world_get_state(w, X + 1, Y, Z)), moved0 = BS_ID(world_get_state(w, X + 2, Y, Z));
     CHECK("piston extend: head and pushed block become piston_extension", head0 == 36 && moved0 == 36, "%d %d", head0, moved0);
     Nbt *t = tile_get(w, X + 2, Y, Z);
@@ -598,12 +604,27 @@ static void test_piston(World *w) {
                    "moved %.3f", cow->posX - cow_x0);
     if (cow) cow->isDead = 1;
 
+    /* a pulse that starts and ends inside one tick: event 0 finds the piston unpowered when it runs and is dropped */
+    clear_area(w, X - 2, Y, Z - 2, X + 6, Y + 2, Z + 2);
+    flush_events(w);                     /* the retract event the clearing queued (the old piston lost its power) */
+    set_block(w, X, Y, Z, 33, 5);
+    set_block(w, X + 1, Y, Z, 1, 0);
+    world_set_state(w, X - 1, Y, Z, block_by_id(152)->default_state, SET_DEFAULT);
+    world_set_air(w, X - 1, Y, Z);
+    flush_events(w);
+    tick_tiles(w, 3);
+    CHECK("piston: a 0-tick pulse inside one world tick does not move it", BS_ID(world_get_state(w, X, Y, Z)) == 33 &&
+          bs_get(world_get_state(w, X, Y, Z), &PROP_EXTENDED) == 0 && BS_ID(world_get_state(w, X + 1, Y, Z)) == 1, "");
+
     /* sticky piston, 1-tick pulse: the block still sliding out is dropped in place, not pulled back */
     clear_area(w, X - 2, Y, Z - 2, X + 6, Y + 2, Z + 2);
     set_block(w, X, Y, Z, 29, 5);
     set_block(w, X + 1, Y, Z, 1, 0);
     world_set_state(w, X - 1, Y, Z, block_by_id(152)->default_state, SET_DEFAULT);
-    world_set_air(w, X - 1, Y, Z);        /* retract before the extension finished */
+    flush_events(w);
+    tick_tiles(w, 1);
+    world_set_air(w, X - 1, Y, Z);        /* retract on the next tick, before the extension finished */
+    flush_events(w);
     tick_tiles(w, 3);
     int base = BS_ID(world_get_state(w, X, Y, Z)), ext = bs_get(world_get_state(w, X, Y, Z), &PROP_EXTENDED);
     int mid = BS_ID(world_get_state(w, X + 1, Y, Z)), far = BS_ID(world_get_state(w, X + 2, Y, Z));
@@ -634,6 +655,8 @@ static void test_container_use(World *w) {
     set_block(w, X, Y, Z, 219, 1);   /* white shulker box facing up */
     const Block *sb = block_by_id(219);
     tile_container_use(w, X, Y, Z, 1, NULL);
+    int st_queued = tile_shulker_animation_status(w, X, Y, Z);
+    flush_events(w);
     int st_open = tile_shulker_animation_status(w, X, Y, Z);
     tick_tiles(w, 5);
     float mid = tile_shulker_progress(w, X, Y, Z, 1.0f);
@@ -641,9 +664,10 @@ static void test_container_use(World *w) {
     int st_opened = tile_shulker_animation_status(w, X, Y, Z);
     AABB bb = sb->cls->bounding_box(sb, world_get_state(w, X, Y, Z), w, X, Y, Z);
     CHECK("shulker box: opening -> 0.5 after 5 ticks -> opened after 10, lid box 1.5 high",
-          st_open == 1 && fabs(mid - 0.5f) < 1e-4 && st_opened == 2 && fabs(bb.maxY - 1.5) < 1e-6,
+          st_queued == 0 && st_open == 1 && fabs(mid - 0.5f) < 1e-4 && st_opened == 2 && fabs(bb.maxY - 1.5) < 1e-6,
           "status %d, progress %.3f, status %d, maxY %.3f", st_open, mid, st_opened, bb.maxY);
     tile_container_use(w, X, Y, Z, -1, NULL);
+    flush_events(w);
     tick_tiles(w, 10);
     CHECK("shulker box: closes again", tile_shulker_animation_status(w, X, Y, Z) == 0 &&
           tile_shulker_progress(w, X, Y, Z, 1.0f) == 0.0f, "");
@@ -772,6 +796,231 @@ static void test_command_blocks(World *w) {
     clear_area(w, X - 2, Y, Z - 2, X + 5, Y + 2, Z + 2);
 }
 
+/* ------------------------------------------------------------------ tile entity items, harvesting, ticks, adventure */
+int  tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *st, int extra);
+ItemStack tile_banner_item(World *w, int x, int y, int z);
+Nbt *tile_skull_owner(World *w, int x, int y, int z);
+Nbt *tile_client_nbt(World *w, int x, int y, int z);
+void tile_prepare_save(Nbt *list);
+void tile_drop_inventory(World *w, int x, int y, int z);
+
+static int count_named(World *w, int id, const char *name) {
+    int n = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind != ENT_ITEM || e->isDead || e->item.id != id) continue;
+        const Nbt *d = e->item.tag ? nbt_get(e->item.tag, "display") : NULL;
+        if (!strcmp(d ? nbt_string(d, "Name", "") : "", name)) n += e->item.count;
+    }
+    return n;
+}
+static const Nbt *sub_tag(const Nbt *t, const char *a, const char *b) {
+    const Nbt *x = t ? nbt_get(t, a) : NULL;
+    return x && b ? nbt_get(x, b) : x;
+}
+
+static void test_tile_items(World *w, Player *p) {
+    enum { X = 120, Y = 5, Z = 40 };
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
+    floor_at(w, X - 3, Z - 3, X + 3, Z + 3, Y - 1);
+    kill_items(w);
+    p->game_type = 0; p->is_creative = 0; p->allow_edit = 1;
+
+    /* ItemBanner.onItemUse -> TileEntityBanner.setItemValues: metadata base, BlockEntityTag.Patterns only, name */
+    set_block(w, X, Y, Z, 176, 0);
+    ItemStack bi = stack_make(425, 1, 1);
+    bi.tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *bet = nbt_add(bi.tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
+    nbt_set_int(bet, TAG_INT, "Base", 7);
+    Nbt *pats = nbt_add(bet, nbt_new(TAG_LIST, "Patterns"));
+    Nbt *pc = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(pc, "Pattern", "bs");
+    nbt_set_int(pc, TAG_INT, "Color", 4);
+    nbt_add(pats, pc);
+    nbt_set_string(nbt_add(bi.tag, nbt_new(TAG_COMPOUND, "display")), "Name", "Flag");
+    tile_entity_apply_item(w, X, Y, Z, &p->e, &bi, 0);
+    stack_free(&bi);
+    Nbt *t = tile_get(w, X, Y, Z);
+    CHECK("banner placed: Base from the metadata, Patterns copied, CustomName", t && nbt_int(t, "Base", -1) == 1 &&
+          sub_tag(t, "Patterns", NULL) && sub_tag(t, "Patterns", NULL)->count == 1 && !strcmp(nbt_string(t, "CustomName", ""), "Flag"),
+          "Base %d", t ? (int)nbt_int(t, "Base", -1) : -9);
+    ItemStack it = tile_banner_item(w, X, Y, Z);
+    CHECK("TileEntityBanner.getItem keeps the patterns and the custom name", it.id == 425 && it.damage == 1 &&
+          sub_tag(it.tag, "BlockEntityTag", "Patterns") && !strcmp(nbt_string(sub_tag(it.tag, "display", NULL), "Name", ""), "Flag"), "");
+    stack_free(&it);
+    const Block *bb = block_by_id(176);
+    Nbt *ptag = bb->cls->pick_tag(bb, w, X, Y, Z, world_get_state(w, X, Y, Z));
+    CHECK("banner pick block: getItem's patterns and name", ptag && sub_tag(ptag, "BlockEntityTag", "Patterns") &&
+          !strcmp(nbt_string(sub_tag(ptag, "display", NULL), "Name", ""), "Flag"), "");
+    nbt_free(ptag);
+    float ex0 = p->food.exhaustion;
+    player_destroy_block(p, X, Y, Z);
+    CHECK("banner broken by hand: named patterned banner, no exhaustion (BlockBanner.harvestBlock)",
+          count_named(w, 425, "Flag") == 1 && p->food.exhaustion == ex0, "named %d exhaustion %.4f -> %.4f",
+          count_named(w, 425, "Flag"), ex0, p->food.exhaustion);
+    kill_items(w);
+
+    /* BlockContainer.harvestBlock: a named chest drops a renamed chest item (its contents spill from breakBlock) */
+    set_block(w, X, Y, Z, 54, 2);
+    t = tile_get_or_create(w, X, Y, Z);
+    nbt_set_string(t, "CustomName", "Box");
+    ItemStack slots[27];
+    memset(slots, 0, sizeof slots);
+    slots[0] = stack_make(1, 3, 0);
+    tile_items_save(w, t, slots, 27);
+    stack_free(&slots[0]);
+    ex0 = p->food.exhaustion;
+    player_destroy_block(p, X, Y, Z);
+    CHECK("named chest: drops a chest named Box plus its contents, with exhaustion", count_named(w, 54, "Box") == 1 &&
+          count_items(w, 1, -1) == 3 && fabsf(p->food.exhaustion - ex0 - 0.005f) < 1e-6f, "named %d stone %d",
+          count_named(w, 54, "Box"), count_items(w, 1, -1));
+    kill_items(w);
+
+    /* BlockBed.harvestBlock: the head with its tile entity spawns the coloured bed without exhaustion */
+    set_block(w, X, Y, Z, 26, 0);
+    set_block(w, X, Y, Z + 1, 26, 8);
+    nbt_set_int(tile_get_or_create(w, X, Y, Z + 1), TAG_INT, "color", 5);
+    ex0 = p->food.exhaustion;
+    player_destroy_block(p, X, Y, Z + 1);
+    CHECK("bed head broken by hand: a bed of the tile colour, no exhaustion", count_items(w, 355, 5) == 1 &&
+          count_items(w, 355, -1) == 1 && p->food.exhaustion == ex0, "lime %d all %d", count_items(w, 355, 5), count_items(w, 355, -1));
+    kill_items(w);
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
+
+    /* TileEntityBeacon.writeToNBT writes no CustomName; TileEntitySkull writes Owner from its GameProfile */
+    Nbt *list = nbt_new(TAG_LIST, "TileEntities");
+    Nbt *beacon = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(beacon, "id", "minecraft:beacon");
+    nbt_set_string(beacon, "CustomName", "Light");
+    nbt_add(list, beacon);
+    Nbt *sk = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(sk, "id", "minecraft:skull");
+    nbt_set_int(sk, TAG_BYTE, "SkullType", 3);
+    nbt_set_string(sk, "ExtraType", "Herobrine");
+    nbt_add(list, sk);
+    Nbt *sk0 = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(sk0, "id", "minecraft:skull");
+    nbt_set_int(sk0, TAG_BYTE, "SkullType", 0);
+    nbt_set_string(nbt_add(sk0, nbt_new(TAG_COMPOUND, "Owner")), "Name", "Steve");
+    nbt_add(list, sk0);
+    tile_prepare_save(list);
+    CHECK("chunk save: beacon CustomName dropped, legacy ExtraType -> Owner, Owner only on player heads",
+          !nbt_get(list->children[0], "CustomName") && !nbt_get(list->children[1], "ExtraType") &&
+          !strcmp(nbt_string(sub_tag(list->children[1], "Owner", NULL), "Name", ""), "Herobrine") && !nbt_get(list->children[2], "Owner"), "");
+    nbt_free(list);
+
+    /* ItemSkull.onItemUse: SkullOwner handling */
+    set_block(w, X, Y - 1, Z, 1, 0);
+    set_block(w, X, Y, Z, 144, 1);
+    ItemStack si = stack_make(397, 1, 3);
+    si.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_string(si.tag, "SkullOwner", "Steve");
+    tile_entity_apply_item(w, X, Y, Z, &p->e, &si, 4);
+    Nbt *own = tile_skull_owner(w, X, Y, Z);
+    CHECK("player head with a SkullOwner name: Owner {Name} only, type 3, Rot", own && own->count == 1 &&
+          !strcmp(nbt_string(own, "Name", ""), "Steve") && nbt_int(tile_get(w, X, Y, Z), "SkullType", -1) == 3 &&
+          nbt_int(tile_get(w, X, Y, Z), "Rot", -1) == 4, "");
+    nbt_free(own);
+    nbt_set_string(si.tag, "SkullOwner", "   ");
+    tile_entity_apply_item(w, X, Y, Z, &p->e, &si, 0);
+    CHECK("player head with a blank SkullOwner: no profile", tile_skull_owner(w, X, Y, Z) == NULL && !nbt_get(tile_get(w, X, Y, Z), "Owner"), "");
+    Nbt *so = nbt_add(si.tag, nbt_new(TAG_COMPOUND, "SkullOwner"));
+    nbt_set_string(so, "Name", "Alex");
+    nbt_set_string(so, "Id", "069A79F4-44E9-4726-A5BE-FCA90E38AAF5");
+    nbt_set_int(so, TAG_INT, "Junk", 1);
+    Nbt *props = nbt_add(so, nbt_new(TAG_COMPOUND, "Properties"));
+    Nbt *tex = nbt_add(props, nbt_new(TAG_LIST, "textures"));
+    Nbt *tv = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(tv, "Value", "abc");
+    nbt_add(tex, tv);
+    tile_entity_apply_item(w, X, Y, Z, &p->e, &si, 0);
+    own = tile_skull_owner(w, X, Y, Z);
+    CHECK("SkullOwner compound read and rewritten as a GameProfile (Id lower case, unknown keys dropped)", own &&
+          !strcmp(nbt_string(own, "Id", ""), "069a79f4-44e9-4726-a5be-fca90e38aaf5") && !nbt_get(own, "Junk") &&
+          !strcmp(nbt_string(own, "Name", ""), "Alex") &&
+          !strcmp(nbt_string(sub_tag(own, "Properties", "textures") ? sub_tag(own, "Properties", "textures")->children[0] : NULL, "Value", ""), "abc"),
+          "Id %s", own ? nbt_string(own, "Id", "") : "-");
+    nbt_free(own);
+    Nbt *cl = tile_client_nbt(w, X, Y, Z);
+    CHECK("Ctrl+pick of a player head sees the normalised Owner", cl && sub_tag(cl, "Owner", NULL) && !sub_tag(cl, "Owner", "Junk"), "");
+    nbt_free(cl);
+    stack_free(&si);
+    si = stack_make(397, 1, 2);                        /* a zombie head never takes a profile */
+    si.tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_string(nbt_add(si.tag, nbt_new(TAG_COMPOUND, "SkullOwner")), "Name", "Steve");
+    tile_entity_apply_item(w, X, Y, Z, &p->e, &si, 0);
+    CHECK("SkullOwner on a zombie head is ignored (setType)", nbt_int(tile_get(w, X, Y, Z), "SkullType", -1) == 2 &&
+          !nbt_get(tile_get(w, X, Y, Z), "Owner"), "");
+    stack_free(&si);
+    world_set_air(w, X, Y, Z);
+    kill_items(w);
+
+    /* Ctrl+pick: the client's chest tile entity only ever received id and position */
+    set_block(w, X, Y, Z, 54, 2);
+    t = tile_get_or_create(w, X, Y, Z);
+    nbt_set_string(t, "CustomName", "Box");
+    slots[0] = stack_make(1, 3, 0);
+    tile_items_save(w, t, slots, 27);
+    stack_free(&slots[0]);
+    cl = tile_client_nbt(w, X, Y, Z);
+    const Nbt *items = cl ? nbt_get(cl, "Items") : NULL;
+    CHECK("Ctrl+pick of a chest: the client tile writes Lock \"\" and an empty Items list only", cl && items && items->count == 0 &&
+          nbt_get(cl, "Lock") && !nbt_get(cl, "CustomName") && nbt_int(cl, "x", 0) == X, "");
+    nbt_free(cl);
+    tile_drop_inventory(w, X, Y, Z);
+    world_set_air(w, X, Y, Z);
+    kill_items(w);
+
+    /* TileEntityStructure: a new tile entity is written with the constructor defaults */
+    set_block(w, X, Y, Z, 255, 0);
+    t = tile_get_or_create(w, X, Y, Z);
+    CHECK("new structure block tile: posY 1, ignoreEntities, mode DATA, integrity 1", t && nbt_int(t, "posY", -1) == 1 &&
+          nbt_int(t, "ignoreEntities", 0) == 1 && !strcmp(nbt_string(t, "mode", ""), "DATA") && nbt_double(t, "integrity", 0) == 1.0, "");
+    world_set_air(w, X, Y, Z);
+
+    /* BlockCactus.getSelectedBoundingBox: the outline is CACTUS_AABB, the ray-trace box the full cube */
+    const Block *cac = block_by_id(81);
+    AABB sel = cac->cls->selected_box(cac, cac->default_state, w, X, Y, Z), ray = cac->cls->bounding_box(cac, cac->default_state, w, X, Y, Z);
+    CHECK("cactus outline 1/16 inset, bounding box full", sel.minX == 0.0625 && sel.maxX == 0.9375 && sel.maxY == 1.0 && sel.minZ == 0.0625 &&
+          ray.minX == 0.0 && ray.maxX == 1.0, "");
+
+    /* WorldServer.updateBlockTick: needs only the block's own chunk; equal entries (Block.isEqualTo) are not added
+     * twice; isBlockTickPending is false outside tickUpdates */
+    int cx = 1;
+    while (cx < 64 && world_is_chunk_loaded(w, cx + 1, 1)) cx++;
+    int ex = cx * 16 + 15, ez = 16 + 8, saved = w->tick_count;
+    world_schedule_update(w, ex, Y, ez, block_by_id(93), 2, 0);
+    int edge = w->tick_count - saved;
+    world_schedule_update(w, ex, Y, ez, block_by_id(94), 2, 0);
+    int assoc = w->tick_count - saved;
+    world_schedule_update(w, ex + 1, Y, ez, block_by_id(93), 2, 0);
+    int unloaded = w->tick_count - saved;
+    CHECK("scheduled tick next to an unloaded chunk kept; powered/unpowered repeater equal; none in an unloaded chunk",
+          edge == 1 && assoc == 1 && unloaded == 1 && world_is_update_scheduled(w, ex, Y, ez, block_by_id(94)) &&
+          !world_is_block_tick_pending(w, ex, Y, ez, block_by_id(93)), "edge %d assoc %d unloaded %d", edge, assoc, unloaded);
+    w->tick_count = saved;
+
+    /* EntityPlayer.canPlayerEdit in adventure mode: CanPlaceOn names the block the item is placed against */
+    set_block(w, X, Y - 1, Z, 1, 0);
+    set_block(w, X + 1, Y - 1, Z, 3, 0);
+    p->game_type = 2; p->allow_edit = 0;
+    stack_free(&p->main[p->current_item]);
+    p->main[p->current_item] = stack_make(4, 4, 0);
+    Nbt *cpo = nbt_add(p->main[p->current_item].tag = nbt_new(TAG_COMPOUND, "tag"), nbt_new(TAG_LIST, "CanPlaceOn"));
+    nbt_set_string(cpo, NULL, "minecraft:stone");
+    Vec3d hit = {0.5, 1.0, 0.5};
+    player_use_item_on_block(p, X, Y - 1, Z, FACE_UP, hit, 0);
+    int on_stone = BS_ID(world_get_state(w, X, Y, Z));
+    player_use_item_on_block(p, X + 1, Y - 1, Z, FACE_UP, hit, 0);
+    int on_dirt = BS_ID(world_get_state(w, X + 1, Y, Z));
+    CHECK("adventure: cobblestone with CanPlaceOn stone places on stone, not on dirt", on_stone == 4 && on_dirt == 0,
+          "on stone %d on dirt %d", on_stone, on_dirt);
+    p->game_type = 0; p->allow_edit = 1;
+    stack_free(&p->main[p->current_item]);
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 3, Z + 3);
+    floor_at(w, X - 3, Z - 3, X + 3, Z + 3, Y - 1);
+}
+
 World *g_test_world;
 
 int main(int argc, char **argv) {
@@ -814,6 +1063,7 @@ int main(int argc, char **argv) {
     test_loot_and_lock(w, p);
     test_double_plant_shears(w, p);
     test_command_blocks(w);
+    test_tile_items(w, p);
 
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

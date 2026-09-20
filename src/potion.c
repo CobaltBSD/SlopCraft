@@ -397,7 +397,9 @@ void entity_food_effects(Entity *player, const ItemStack *food) {
         double ox = player->posX, oy = player->posY, oz = player->posZ;
         for (int i = 0; i < 16; i++) {
             double x = player->posX + (jr_next_double(&player->rand) - 0.5) * 16.0;
-            double y = clampd(player->posY + (double)(jr_next_int_n(&player->rand, 16) - 8), 0.0, 255.0);
+            /* World.getActualHeight() - 1: the Nether is 128 tall, every other dimension 256 */
+            double y = clampd(player->posY + (double)(jr_next_int_n(&player->rand, 16) - 8), 0.0,
+                              (double)((w->dimension == -1 ? 128 : 256) - 1));
             double z = player->posZ + (jr_next_double(&player->rand) - 0.5) * 16.0;
             if (player->riding) entity_dismount(player);
             if (!living_attempt_teleport(player, x, y, z)) continue;

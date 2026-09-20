@@ -1,0 +1,13 @@
+20 mouse 800 472
+22 down 0
+23 up 0
+80 shot cred1.png
+400 shot cred2.png
+410 key 1
+430 shot cred3.png
+440 open credits 1
+600 shot poem1.png
+1200 shot poem2.png
+2400 shot poem3.png
+2410 key 1
+2430 quit

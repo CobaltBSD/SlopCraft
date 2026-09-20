@@ -1,0 +1,14 @@
+20 down 2
+21 up 2
+30 cmd give potion 1 0 {Potion:"minecraft:swiftness"}
+32 cmd give diamond_sword 1 0 {ench:[{id:16s,lvl:3s}],CanDestroy:["minecraft:stone"]}
+34 mouse 427 155
+36 down 0
+37 up 0
+40 key 18
+46 mouse 283 373
+52 shot hud_tip_potion.png
+54 mouse 319 373
+60 shot hud_tip_sword.png
+62 key 1
+64 quit

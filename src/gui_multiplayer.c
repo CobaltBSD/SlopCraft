@@ -422,6 +422,8 @@ static void mp_join(Game *g, MultiplayerData *d, int index) {
     char host[256];
     int port;
     net_parse_address(addr, host, sizeof host, &port);
+    /* Minecraft.setCurrentServerData: a LAN entry has no ServerData, so it keeps the fresh-ServerData default */
+    net_set_server_resource_mode(kind == ENTRY_NORMAL ? d->servers.items[index].accept_textures : NET_RESOURCE_PROMPT);
     net_connect(g, host, port);
 }
 
@@ -449,13 +451,25 @@ static void mp_move_down(MultiplayerData *d, Game *g, int n, int shift) {     /*
     if (d->list.selected == n) mp_select(d, n2);
 }
 
+/* GuiMultiplayer is re-displayed after its sub screens (add / edit / direct connect / delete): the LAN worlds found
+ * before stay listed, but the detector stopped in onGuiClosed is not started again (only the first initGui does) */
+static int g_mp_to_sub_screen, g_mp_resume;
+static LanServer g_lan_keep[LAN_MAX_SERVERS];
+static int g_lan_keep_count;
+
 static void mp_init(Screen *s, Game *g) {
     MultiplayerData *d = s->data;
     if (!d->loaded) {
         serverlist_load(&d->servers, g);
         d->loaded = 1;
         d->list.selected = -1;
-        lan_detector_start();   /* ThreadLanServerFind; a failure is logged and the scan entry just stays */
+        if (g_mp_resume) {
+            memcpy(d->lan, g_lan_keep, sizeof g_lan_keep[0] * (size_t)g_lan_keep_count);
+            d->lan_count = g_lan_keep_count;
+            g_mp_resume = 0;
+        } else {
+            lan_detector_start();   /* ThreadLanServerFind; a failure is logged and the scan entry just stays */
+        }
     }
     mp_sync_ping_array(d);
     int sel = d->list.selected;
@@ -517,6 +531,11 @@ static void mp_close(Screen *s, Game *g) {
     MultiplayerData *d = s->data;
     if (!d) return;
     lan_detector_stop();   /* onGuiClosed: lanServerDetector.interrupt() */
+    if (g_mp_to_sub_screen) {
+        g_lan_keep_count = d->lan_count;
+        memcpy(g_lan_keep, d->lan, sizeof g_lan_keep[0] * (size_t)d->lan_count);
+        g_mp_to_sub_screen = 0;
+    }
     mp_reset_all_pings(d);
     free(d->ping);
     serverlist_free(&d->servers);
@@ -528,6 +547,18 @@ static void mp_close(Screen *s, Game *g) {
 static Screen *screen_add_server(int edit_index, const ServerData *initial);
 static Screen *screen_direct_connect(void);
 
+/* back from a sub screen to the same GuiMultiplayer */
+static Screen *screen_multiplayer_resume(void) {
+    Screen *s = screen_multiplayer(NULL);
+    g_mp_resume = 1;
+    return s;
+}
+
+static void mp_to_sub_screen(Game *g, Screen *sub) {
+    g_mp_to_sub_screen = 1;
+    game_display_screen(g, sub);
+}
+
 static void mp_delete_confirm(Game *g, int yes, int id, const char *arg) {
     (void)arg;
     if (yes) {
@@ -537,7 +568,7 @@ static void mp_delete_confirm(Game *g, int yes, int id, const char *arg) {
         serverlist_save(&l, g);
         serverlist_free(&l);
     }
-    game_display_screen(g, screen_multiplayer(NULL));
+    game_display_screen(g, screen_multiplayer_resume());
 }
 
 static void mp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
@@ -546,19 +577,19 @@ static void mp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     int sel = d->list.selected;
     if (b) {
         switch (b->id) {
-        case 0: game_display_screen(g, screen_main_menu()); return;
+        case 0: game_display_screen(g, screen_main_menu_resume()); return;   /* parentScreen */
         case 1: mp_join(g, d, sel); return;
         case 2:
             if (mp_entry_kind(d, sel) == ENTRY_NORMAL) {
                 char q[256], warn[512];
                 snprintf(q, sizeof q, "%s", i18n("selectServer.deleteQuestion"));
                 snprintf(warn, sizeof warn, "'%s' %s", d->servers.items[sel].name, i18n("selectServer.deleteWarning"));
-                game_display_screen(g, screen_yes_no(mp_delete_confirm, q, warn, i18n("selectServer.deleteButton"), i18n("gui.cancel"), sel, NULL, 0));
+                mp_to_sub_screen(g, screen_yes_no(mp_delete_confirm, q, warn, i18n("selectServer.deleteButton"), i18n("gui.cancel"), sel, NULL, 0));
             }
             return;
-        case 3: game_display_screen(g, screen_add_server(-1, NULL)); return;
-        case 4: game_display_screen(g, screen_direct_connect()); return;
-        case 7: if (mp_entry_kind(d, sel) == ENTRY_NORMAL) game_display_screen(g, screen_add_server(sel, &d->servers.items[sel])); return;
+        case 3: mp_to_sub_screen(g, screen_add_server(-1, NULL)); return;
+        case 4: mp_to_sub_screen(g, screen_direct_connect()); return;
+        case 7: if (mp_entry_kind(d, sel) == ENTRY_NORMAL) mp_to_sub_screen(g, screen_add_server(sel, &d->servers.items[sel])); return;
         case 8: game_display_screen(g, screen_multiplayer(NULL)); return;
         default: return;
         }
@@ -663,6 +694,7 @@ Screen *screen_multiplayer(Screen *parent) {
     (void)parent;   /* screens are freed when replaced; "Cancel" returns to the main menu like GuiMultiplayer's parent */
     MultiplayerData *d = xcalloc(1, sizeof *d);
     d->list.selected = -1;
+    gui_menu_displayed(&g_game);   /* Minecraft.displayGuiScreen: GuiMultiplayer clears the chat */
     return screen_new(&MULTIPLAYER_CLASS, d);
 }
 
@@ -676,9 +708,14 @@ typedef struct {
     int inited;
 } AddServerData;
 
+static int address_has_part(const char *ip) {   /* String.split(":").length > 0 */
+    for (const char *p = ip; *p; p++) if (*p != ':') return 1;
+    return 0;
+}
+
 static void add_update(AddServerData *d) {
     Button *b = bl_find(&d->buttons, 0);
-    if (b) b->enabled = d->ip.text[0] && d->name.text[0];
+    if (b) b->enabled = d->ip.text[0] && address_has_part(d->ip.text) && d->name.text[0];
     Button *rp = bl_find(&d->buttons, 2);
     if (rp) {
         const char *mode = d->accept_textures < 0 ? "addServer.resourcePack.prompt" : d->accept_textures ? "addServer.resourcePack.enabled" : "addServer.resourcePack.disabled";
@@ -734,14 +771,14 @@ static void add_commit(Game *g, AddServerData *d) {
     sd->accept_textures = d->accept_textures;
     serverlist_save(&l, g);
     serverlist_free(&l);
-    game_display_screen(g, screen_multiplayer(NULL));
+    game_display_screen(g, screen_multiplayer_resume());
 }
 
 static void add_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     AddServerData *d = s->data;
     Button *b = bl_press(&d->buttons, x, y, button);
     if (b) {
-        if (b->id == 1) { game_display_screen(g, screen_multiplayer(NULL)); return; }
+        if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
         if (b->id == 0) { add_commit(g, d); return; }
         if (b->id == 2) { d->accept_textures = d->accept_textures < 0 ? 1 : d->accept_textures == 1 ? 0 : -1; add_update(d); }
         return;
@@ -750,15 +787,16 @@ static void add_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     textfield_click(&d->ip, x, y, button);
 }
 
+/* GuiScreenAddServer.keyTyped: no ESC; Tab flips both fields' focus; Enter presses "Done" with the enabled state from
+ * before this key; then Done is enabled for a name and an address that is not only colons */
 static void add_key(Screen *s, Game *g, int key, uint32_t chr) {
     AddServerData *d = s->data;
-    if (key == KEY_ESCAPE) { game_display_screen(g, screen_multiplayer(NULL)); return; }
     textfield_key(&d->name, key, chr);
     textfield_key(&d->ip, key, chr);
-    if (key == KEY_TAB) { d->name.focused = !d->name.focused; d->ip.focused = !d->name.focused; }
-    add_update(d);
+    if (key == KEY_TAB) { d->name.focused = !d->name.focused; d->ip.focused = !d->ip.focused; }
     Button *done = bl_find(&d->buttons, 0);
-    if ((key == KEY_RETURN) && done && done->enabled) add_commit(g, d);
+    if ((key == KEY_RETURN || key == 156) && done && done->enabled) { add_commit(g, d); return; }
+    add_update(d);
 }
 
 static void generic_free(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }
@@ -776,8 +814,6 @@ static Screen *screen_add_server(int edit_index, const ServerData *initial) {
 }
 
 /* ================================================================== GuiScreenServerList (direct connect) */
-static char g_last_server[256];
-
 typedef struct {
     ButtonList buttons;
     TextField ip;
@@ -786,14 +822,14 @@ typedef struct {
 
 static void direct_update(DirectData *d) {
     Button *b = bl_find(&d->buttons, 0);
-    if (b) b->enabled = d->ip.text[0] != 0;
+    if (b) b->enabled = d->ip.text[0] != 0 && address_has_part(d->ip.text);
 }
 
 static void direct_init(Screen *s, Game *g) {
     (void)g;
     DirectData *d = s->data;
     char text[256];
-    snprintf(text, sizeof text, "%s", d->inited ? d->ip.text : g_last_server);
+    snprintf(text, sizeof text, "%s", g_options.last_server);   /* initGui: setText(gameSettings.lastServer) */
     int w = s->width, h = s->height;
     bl_clear(&d->buttons);
     bl_add(&d->buttons, 0, w / 2 - 100, h / 4 + 96 + 12, 200, 20, i18n("selectServer.select"));
@@ -818,10 +854,10 @@ static void direct_draw(Screen *s, Game *g, int mx, int my, float partial) {
 static void direct_tick(Screen *s, Game *g) { (void)g; textfield_tick(&((DirectData *)s->data)->ip); }
 
 static void direct_go(Game *g, DirectData *d) {
-    snprintf(g_last_server, sizeof g_last_server, "%s", d->ip.text);
     char host[256];
     int port;
     net_parse_address(d->ip.text, host, sizeof host, &port);
+    net_set_server_resource_mode(NET_RESOURCE_PROMPT);   /* GuiScreenServerList makes a fresh ServerData */
     net_connect(g, host, port);
 }
 
@@ -829,24 +865,37 @@ static void direct_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     DirectData *d = s->data;
     Button *b = bl_press(&d->buttons, x, y, button);
     if (b) {
-        if (b->id == 1) { game_display_screen(g, screen_multiplayer(NULL)); return; }
+        if (b->id == 1) { game_display_screen(g, screen_multiplayer_resume()); return; }
         if (b->id == 0) { direct_go(g, d); return; }
         return;
     }
     textfield_click(&d->ip, x, y, button);
 }
 
+/* GuiScreenServerList.keyTyped: the field takes the key, else Enter presses "Join Server"; ESC does nothing */
 static void direct_key(Screen *s, Game *g, int key, uint32_t chr) {
     DirectData *d = s->data;
-    if (key == KEY_ESCAPE) { game_display_screen(g, screen_multiplayer(NULL)); return; }
-    textfield_key(&d->ip, key, chr);
-    direct_update(d);
-    Button *b = bl_find(&d->buttons, 0);
-    if (key == KEY_RETURN && b && b->enabled) direct_go(g, d);
+    if (textfield_key(&d->ip, key, chr)) {
+        direct_update(d);
+    } else if (key == KEY_RETURN || key == 156) {
+        Button *b = bl_find(&d->buttons, 0);
+        if (b && b->enabled) direct_go(g, d);
+    }
+}
+
+/* GuiScreenServerList.onGuiClosed: gameSettings.lastServer = the field, saveOptions */
+static void direct_close(Screen *s, Game *g) {
+    DirectData *d = s->data;
+    if (d) {
+        snprintf(g_options.last_server, sizeof g_options.last_server, "%s", d->ip.text);
+        gui_save_options(g);
+    }
+    free(d);
+    s->data = NULL;
 }
 
 static const ScreenClass DIRECT_CLASS = {"GuiScreenServerList", direct_init, direct_draw, direct_tick, direct_key,
-                                         direct_mouse_down, NULL, NULL, NULL, generic_free, 1};
+                                         direct_mouse_down, NULL, NULL, NULL, direct_close, 1};
 
 static Screen *screen_direct_connect(void) { return screen_new(&DIRECT_CLASS, xcalloc(1, sizeof(DirectData))); }
 
@@ -1029,6 +1078,32 @@ static void credits_done(Game *g) { (void)g; net_send_respawn(); }   /* CPacketC
 /* SPacketChangeGameState 4 with value 1: GuiWinGame(true, PERFORM_RESPAWN) */
 static void hook_credits(Game *g) { game_display_screen(g, screen_win_game(1, credits_done)); }
 
+/* SPacketResourcePackSend in PROMPT mode: GuiYesNo, then confirmClicked answers and stores the new mode on the
+ * server entry (ServerList.saveSingleServer). */
+static void resource_pack_confirmed(Game *g, int yes, int id, const char *arg) {
+    (void)id; (void)arg;
+    net_resource_pack_confirm(yes);
+    ServerList list = {0};
+    serverlist_load(&list, g);   /* the joined entry, matched by address, as ServerList.saveSingleServer does */
+    for (int i = 0; i < list.count; i++) {
+        char host[256];
+        int port;
+        net_parse_address(list.items[i].ip, host, sizeof host, &port);
+        if (!strcmp(host, g_net.host) && port == g_net.port) {
+            list.items[i].accept_textures = yes ? 1 : 0;
+            serverlist_save(&list, g);
+            break;
+        }
+    }
+    serverlist_free(&list);
+    game_display_screen(g, NULL);
+}
+
+static void hook_resource_pack_prompt(Game *g) {
+    game_display_screen(g, screen_yes_no(resource_pack_confirmed, i18n("multiplayer.texturePrompt.line1"),
+                                         i18n("multiplayer.texturePrompt.line2"), NULL, NULL, 0, NULL, 0));
+}
+
 static void hook_status(Game *g, const char *msg) { (void)g; (void)msg; }
 
 int net_connect(Game *g, const char *host, int port) {
@@ -1045,9 +1120,19 @@ int net_connect(Game *g, const char *host, int port) {
     g_net_hooks.open_sign_editor = hook_open_sign;
     g_net_hooks.game_over = hook_game_over;
     g_net_hooks.show_credits = hook_credits;
+    g_net_hooks.resource_pack_prompt = hook_resource_pack_prompt;
+    g_net_hooks.resources_reloaded = game_refresh_resources;
+    {   /* rendering (rnd): handleBlockBreakAnim -> RenderGlobal.sendBlockBreakProgress (render_entities.c) */
+        void render_block_break_hook(Game *g, int breaker, int x, int y, int z, int progress);
+        g_net_hooks.block_break_progress = render_block_break_hook;
+    }
     net_gui_init();   /* net_gui.c: container screen factory, chat components, keybind components */
     g_joined = 0;
-    const char *user = getenv("SLOPCRAFT_USERNAME");
+    /* The session name: --username (as net.minecraft.client.main.Main takes it from the launcher) has already been
+     * applied to g_net.username, and SLOPCRAFT_USERNAME still works as a fallback. Passing NULL keeps whichever
+     * of those was set, or "Player" when neither was. */
+    const char *user = g_net.username[0] ? g_net.username : getenv("SLOPCRAFT_USERNAME");
+    log_info("net: connecting to %s:%d as %s", host, port, user && user[0] ? user : "Player");
     char addr[300];
     snprintf(addr, sizeof addr, "%s:%d", host, port);
     game_display_screen(g, screen_connecting(addr));

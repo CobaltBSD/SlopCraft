@@ -4,6 +4,7 @@
 #include "entity_internal.h"
 #include "audio.h"
 #include "dragon_fight.h"
+#include "scoreboard.h"   /* scoreboard teams (commands agent) */
 #include <float.h>
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
@@ -477,10 +478,10 @@ static void sattack_update(Entity *e, AITask *t) {
 }
 static const AITaskClass AI_SHULKER_ATTACK = {"ShulkerAttack", 0, sattack_exec, NULL, NULL, sattack_start, sattack_reset, sattack_update};
 
-/* EntityShulker.AIDefenseAttack: IMob targets, only while the shulker is on a scoreboard team. This client has no
- * scoreboard teams (getTeam() is always null), so the task never starts. */
+/* EntityShulker.AIDefenseAttack: IMob targets, only while the shulker is on a scoreboard team (commands agent:
+ * scoreboard.c teams) */
 static int shulker_defense_pred(Entity *self, Entity *o) { (void)self; return o->type && (o->type->flags & ETF_MONSTER); }
-static int shulker_has_team(Entity *e, AITask *t) { (void)e; (void)t; return 0; }
+static int shulker_has_team(Entity *e, AITask *t) { (void)t; return sb_entity_team(e) != NULL; }
 /* EntityShulker.AIAttackNearest: not in peaceful (its getTargetableArea override is unused for EntityPlayer) */
 static int shulker_not_peaceful(Entity *e, AITask *t) { (void)t; return e->world->info.difficulty != 0; }
 
@@ -1156,14 +1157,21 @@ static void illager_ranged(Entity *e, Entity *target, float f) {
     projectile_shoot_arrow(e, target, f, 0);
     entity_play_sound(e, "entity.skeleton.shoot", 1.0f, 1.0f / (jr_next_float(R(e)) * 0.4f + 0.8f));
 }
-/* audit: every illager is on the team of every ILLAGER-attribute entity (no scoreboard teams here); only the evoker
- * adds vexes, and only through their owner (a vex with no owner - summoned, or reloaded - is not on its team) */
+/* EntityVindicator / EntityIllusionIllager / EntityEvoker.isOnSameTeam: the scoreboard team, else two ILLAGER-attribute
+ * entities that are both on no team; the evoker also asks about a vex's owner (a vex with no owner - summoned, or
+ * reloaded - is not on its team). Commands agent: scoreboard.c teams. */
 static int illager_same_team(Entity *e, Entity *other) {
     if (!other) return 0;
     if (other == e) return 1;
     if (living_is_on_same_team_default(e, other)) return 1;
-    if (is_evoker(e) && entity_is_type(other, "vex")) return VXD(other)->owner_id != 0;
-    return entity_is_living(other) && entity_vt(other)->creature_attribute && entity_vt(other)->creature_attribute(other) == CREATURE_ILLAGER;
+    if (is_evoker(e) && entity_is_type(other, "vex")) {
+        Entity *owner = VXD(other)->owner_id ? world_entity_by_id(e->world, VXD(other)->owner_id) : NULL;
+        if (!owner && VXD(other)->owner_id) return !sb_entity_team(e);   /* owner gone from the lookup: an illager, no team */
+        return owner ? illager_same_team(e, owner) : 0;
+    }
+    if (entity_is_living(other) && entity_vt(other)->creature_attribute && entity_vt(other)->creature_attribute(other) == CREATURE_ILLAGER)
+        return !sb_entity_team(e) && !sb_entity_team(other);
+    return 0;
 }
 static void illager_read(Entity *e, const Nbt *t) {
     IllagerData *d = ILD(e);
@@ -1556,7 +1564,7 @@ static void wither_update_ai(Entity *e) {
 static int wither_attack_from(Entity *e, const DamageSource *s, float amount) {
     WitherData *d = WTD(e);
     /* audit: isEntityInvulnerable (void damage passes); any EntityWither true source is ignored, not only itself */
-    if (e->invulnerable && s->type != DMG_OUT_OF_WORLD && !(s->flags & DS_CREATIVE)) return 0;
+    if (entity_invulnerable_to(e, s)) return 0;
     if (s->type == DMG_DROWN || (s->source && entity_is_type(s->source, "wither"))) return 0;
     if (d->invul > 0 && s->type != DMG_OUT_OF_WORLD) return 0;
     if (e->health <= entity_max_health(e) / 2.0f && s->immediate && (s->immediate->kind == ENT_ARROW || entity_is_type(s->immediate, "arrow") || entity_is_type(s->immediate, "spectral_arrow"))) return 0;

@@ -170,6 +170,16 @@ int crafting_init(void) {
     if (g_loaded) return g_recipe_count;
     g_loaded = 1;
     assets_list("minecraft", "recipes/", visit_recipe, NULL);
+    /* CraftingManager.parseJsonRecipes walks the jar's recipes folder through a zip FileSystem (JDK 8 ZipFileSystem),
+     * whose directory listing is the reverse of the jar's entry order, so CraftingManager.REGISTRY ids run backwards
+     * through the jar: recipe index i here is REGISTRY id 11 + i (after the 11 special recipes). That order decides
+     * which recipe matches first, the recipe book's lists, the saved recipeBook lists and the network recipe ids.
+     * Checked against vanilla-written playerdata: its recipeBook "recipes" list is in exactly this order. */
+    for (int i = 0, j = g_recipe_count - 1; i < j; i++, j--) {
+        Recipe t = g_recipes[i];
+        g_recipes[i] = g_recipes[j];
+        g_recipes[j] = t;
+    }
     log_info("loaded %d crafting recipes", g_recipe_count);
     return g_recipe_count;
 }

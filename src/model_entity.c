@@ -713,11 +713,12 @@ static void elytra_render(Model *mm, Entity *e, float f, float f2, float f3, flo
 Model *mdl_elytra_new(void) {
     ModelElytra *m = xcalloc(1, sizeof *m);
     model_init(&m->base, "ModelElytra", 64, 32);
-    m->right_wing = mp_new(&m->base, 22, 0);
-    mp_add_box(m->right_wing, -10.0f, 0.0f, 0.0f, 10, 20, 2, 1.0f);
+    /* ModelElytra: the LEFT wing is the un-mirrored box at -10, the RIGHT one the mirrored box at 0 */
     m->left_wing = mp_new(&m->base, 22, 0);
-    m->left_wing->mirror = 1;
-    mp_add_box(m->left_wing, 0.0f, 0.0f, 0.0f, 10, 20, 2, 1.0f);
+    mp_add_box(m->left_wing, -10.0f, 0.0f, 0.0f, 10, 20, 2, 1.0f);
+    m->right_wing = mp_new(&m->base, 22, 0);
+    m->right_wing->mirror = 1;
+    mp_add_box(m->right_wing, 0.0f, 0.0f, 0.0f, 10, 20, 2, 1.0f);
     m->base.render = elytra_render;
     m->base.set_angles = elytra_set_angles;
     return &m->base;

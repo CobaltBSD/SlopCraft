@@ -48,6 +48,8 @@ int     plat_poll_event(Event *ev);          /* returns 0 when queue empty */
 void    plat_swap_buffers(void);
 void    plat_get_size(int *w, int *h);
 void    plat_set_vsync(int on);
+/* Resolves an OpenGL entry point beyond 1.1 (ARB_vertex_buffer_object); NULL when the driver has no such function. */
+void   *plat_gl_proc(const char *name);
 void    plat_set_fullscreen(int on);
 int     plat_key_down(int key);
 int     plat_mouse_down(int button);
@@ -58,5 +60,9 @@ double  plat_time(void);                     /* seconds, monotonic */
 void    plat_sleep_ms(int ms);
 const char *plat_clipboard_get(void);
 void    plat_clipboard_set(const char *utf8);
+/* GuiScreen.openWebLink / OpenGlHelper.openFile: hands a URL ("https://...") or a file / folder path to the desktop's
+ * opener (Windows: ShellExecuteA "open"; Unix: xdg-open, falling back to firefox, in a detached child). Returns 1 when
+ * the request was handed over. Never called unless the player asked for it. */
+int     plat_open_url(const char *url_or_path);
 
 #endif

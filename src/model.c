@@ -594,9 +594,8 @@ static int sprite_load(int idx) {
     uint8_t *img = png_decode(png, len, &w, &h);
     free(png);
     if (!img) { log_warn("models: unable to decode %s", path); return 0; }
-    char mpath[272];
-    snprintf(mpath, sizeof mpath, "%s.mcmeta", path);
-    uint8_t *meta = assets_load("minecraft", mpath, &len);
+    /* [gui] FallbackResourceManager.getResource: the .mcmeta comes from the top-most pack at or above the texture's */
+    uint8_t *meta = assets_load_mcmeta("minecraft", path, &len);
     JVal *mj = NULL, *anim = NULL;
     if (meta) {
         mj = json_parse((const char *)meta);
@@ -2055,6 +2054,20 @@ static void upload_frame_levels(const Sprite *s, uint8_t **levels, int nlev) {
         if (w <= 0 || h <= 0) break;
         GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE, levels[l]);
     }
+}
+
+/* ITextureObject.setBlurMipmap(false, false) on the block atlas (renderWorldPass: the CUTOUT layer and the block
+ * damage overlays): nearest filtering without mipmaps; restoreLastBlurMipmap puts the mipmapped filter back */
+void models_atlas_no_mipmap(void) {
+    if (!gl_load() || !g_block_atlas.gl_texture) return;
+    GLCALL(BindTexture)(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+}
+
+void models_restore_atlas_filter(void) {
+    if (!gl_load() || !g_block_atlas.gl_texture) return;
+    GLCALL(BindTexture)(GL_TEXTURE_2D, g_block_atlas.gl_texture);
+    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, g_block_atlas.mip_levels > 0 ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
 }
 
 void models_upload_atlas(int mipmap_levels) {

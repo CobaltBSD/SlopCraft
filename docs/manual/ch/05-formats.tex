@@ -9,7 +9,7 @@ write --- which matters, because the goal is that a world can move freely betwee
 
 \src{compress.c} implements DEFLATE decoding (RFC~1951) with the zlib and gzip wrappers, and an encoder. The decoder
 handles stored, fixed-Huffman and dynamic-Huffman blocks and is exercised against every compressed entry in the
-client jar.
+client jar when the default resources are imported.
 
 The encoder emits fixed-Huffman blocks with LZ77 matching over a hash chain. Its output is valid DEFLATE that any
 reader, including Java's \java{Inflater}, accepts.
@@ -21,17 +21,28 @@ Java client would write for the same data, and are typically somewhat larger. Th
 matter to either client, and those are unaffected.
 \end{deviation}
 
-\section{The client jar}
+\section{Default resources}
 
-\src{zip.c} reads the central directory of the jar and inflates entries on demand. Only reading is supported; the
-jar is never modified. \src{assets.c} layers the resource lookup on top: jar entries under
-\texttt{assets/minecraft/} first, then objects named in the asset index (sounds and language files) from the
-\texttt{assets/objects} store.
+The Java client loads its default resources from its own jar. This client reads no jar at run time: the resources
+are imported once with \texttt{--import-jar <minecraft-1.12.2-client.jar>}, which uses \src{zip.c} (it reads the
+central directory and inflates entries; the jar is never modified) to copy every entry under \texttt{assets/} ---
+no classes --- into \texttt{<root>/resources/}, and writes \texttt{resources/index.txt}, the list of copied files in
+the order the jar stores them. The jar's root \texttt{pack.png} is copied as well: it is not under
+\texttt{assets/}, but \texttt{DefaultResourcePack.getPackImage} reads it from the classpath root, and it is the
+icon the \emph{Default} entry shows in the resource pack screen. A \texttt{resources/} tree imported before that
+clause existed has no \texttt{pack.png}; \src{assets.c} warns about this at startup, and the fix is to run
+\texttt{--import-jar} again.
+
+\src{assets.c} layers the resource lookup on top: files listed in \texttt{resources/index.txt} first, then
+objects named in the asset index (sounds and language files) from the \texttt{assets/objects} store. Directory
+listings (recipes, advancements, loot tables, structure templates) follow the order in \texttt{index.txt}. That is
+the order in which vanilla's walk over the jar's file system visits them, so for example recipe ids come out the
+same as in the Java client.
 
 \section{PNG}
 
 \src{png.c} decodes every colour type at bit depths 1--16, with and without Adam7 interlacing, to 8-bit RGBA. It
-writes RGBA8 images (screenshots) with the compressor above. It is tested against every PNG in the jar.
+writes RGBA8 images (screenshots) with the compressor above. It is tested against every PNG among the default resources.
 
 \section{JSON}
 

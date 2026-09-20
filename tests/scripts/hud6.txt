@@ -1,0 +1,6 @@
+20 shot hud_mainmenu.png
+22 mouse 198 404
+24 down 0
+25 up 0
+40 shot hud_lang.png
+42 quit

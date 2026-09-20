@@ -1,0 +1,62 @@
+/* Minecraft 1.12.2 API (with the Forge additions), written from scratch for SlopCraft. */
+package net.minecraft.block.state;
+
+import java.util.List;
+import javax.annotation.Nullable;
+import net.minecraft.block.material.EnumPushReaction;
+import net.minecraft.block.material.MapColor;
+import net.minecraft.block.material.Material;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.EnumBlockRenderType;
+import net.minecraft.util.EnumFacing;
+import net.minecraft.util.Mirror;
+import net.minecraft.util.Rotation;
+import net.minecraft.util.math.*;
+import net.minecraft.world.IBlockAccess;
+import net.minecraft.world.World;
+
+public interface IBlockProperties {
+    Material getMaterial();
+    boolean isFullBlock();
+    boolean canEntitySpawn(Entity entity);
+    int getLightOpacity();
+    int getLightOpacity(IBlockAccess world, BlockPos pos);
+    int getLightValue();
+    int getLightValue(IBlockAccess world, BlockPos pos);
+    boolean isTranslucent();
+    boolean useNeighborBrightness();
+    MapColor getMapColor(IBlockAccess world, BlockPos pos);
+    IBlockState withRotation(Rotation rot);
+    IBlockState withMirror(Mirror mirror);
+    boolean isFullCube();
+    boolean hasCustomBreakingProgress();
+    EnumBlockRenderType getRenderType();
+    int getPackedLightmapCoords(IBlockAccess world, BlockPos pos);
+    float getAmbientOcclusionLightValue();
+    boolean isBlockNormalCube();
+    boolean isNormalCube();
+    boolean canProvidePower();
+    int getWeakPower(IBlockAccess world, BlockPos pos, EnumFacing side);
+    boolean hasComparatorInputOverride();
+    int getComparatorInputOverride(World world, BlockPos pos);
+    float getBlockHardness(World world, BlockPos pos);
+    float getPlayerRelativeBlockHardness(EntityPlayer player, World world, BlockPos pos);
+    int getStrongPower(IBlockAccess world, BlockPos pos, EnumFacing side);
+    EnumPushReaction getPushReaction();
+    IBlockState getActualState(IBlockAccess world, BlockPos pos);
+    AxisAlignedBB getSelectedBoundingBox(World world, BlockPos pos);
+    boolean shouldSideBeRendered(IBlockAccess world, BlockPos pos, EnumFacing side);
+    boolean isOpaqueCube();
+    @Nullable AxisAlignedBB getCollisionBoundingBox(IBlockAccess world, BlockPos pos);
+    void addCollisionBoxToList(World world, BlockPos pos, AxisAlignedBB mask, List<AxisAlignedBB> list, @Nullable Entity entity, boolean isActualState);
+    AxisAlignedBB getBoundingBox(IBlockAccess world, BlockPos pos);
+    RayTraceResult collisionRayTrace(World world, BlockPos pos, Vec3d start, Vec3d end);
+    boolean isTopSolid();
+    boolean doesSideBlockRendering(IBlockAccess world, BlockPos pos, EnumFacing side);
+    boolean isSideSolid(IBlockAccess world, BlockPos pos, EnumFacing side);
+    boolean doesSideBlockChestOpening(IBlockAccess world, BlockPos pos, EnumFacing side);
+    Vec3d getOffset(IBlockAccess world, BlockPos pos);
+    boolean causesSuffocation();
+    BlockFaceShape getBlockFaceShape(IBlockAccess world, BlockPos pos, EnumFacing side);
+}

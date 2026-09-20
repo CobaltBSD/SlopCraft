@@ -14,7 +14,13 @@
 typedef void (*AudioMixCallback)(void *user, int16_t *out, int frames);
 
 /* Opens the default output device (stereo s16) and starts pulling audio. Returns 1 on success, 0 if no
- * device is available (nothing is started then). */
+ * device is available (nothing is started then). The backend logs the device names it found.
+ *
+ * On output latency: sound.c puts a newly played sound into the mix within about 1 ms once its ogg is decoded, and
+ * about 13 ms the first time (the loader thread decodes it), measured through sound_mix_offline. The backend adds
+ * its ring, 93 ms on Windows. Anything beyond that is below us - notably a remote desktop session, where the only
+ * device is "Remote Audio" and the redirection to the client buffers far more than this does. Shrinking the ring
+ * does not help there and costs audible breakup, so don't. */
 int  audio_device_open(int rate, AudioMixCallback cb, void *user);
 /* Stops the output thread (the callback is never invoked after this returns) and closes the device. */
 void audio_device_close(void);

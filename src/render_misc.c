@@ -1047,7 +1047,10 @@ static void nothing_render(Entity *e, double d, double d2, double d3, float f, f
 }
 
 /* ================================================================== registration */
+void render_entities_register(void);   /* render_entities.c: items, falling blocks, primed TNT */
+
 void render_misc_register(void) {
+    render_entities_register();
     g_shulker_bullet = model_get("ModelShulkerBullet");
     g_llama_spit = model_get("ModelLlamaSpit");
     g_leash_knot = model_get("ModelLeashKnot");

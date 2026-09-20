@@ -5,15 +5,15 @@
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_net.c src/net_protocol.c src/net_crypto.c \
- *     src/net_socket.c src/net_client.c src/net_play.c src/world.c src/region.c src/block.c src/tileentity.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c -o build/test_net.exe -lws2_32 \
+ *     src/net_socket.c src/net_dns.c src/net_client.c src/net_play.c src/world.c src/region.c src/block.c src/tileentity.c \
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c -o build/test_net.exe -lws2_32 \
  *     && ./build/test_net.exe
  *   (entity_net.c is the real multiplayer entity code; the rest of the entity system is stubbed below; stats.c /
  *    advancements.c / maps.c are stubbed too, and net_gui.c is not linked: it is pure OpenGL/screen code)
  *   (on Linux/BSD add -D_POSIX_C_SOURCE=200809L and use -lpthread -lm instead of -lws2_32)
  * Unit tests only:
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -DNET_TEST_UNIT_ONLY tests/test_net.c \
- *     src/net_protocol.c src/net_crypto.c src/net_socket.c src/util.c src/json.c src/nbt.c src/compress.c \
+ *     src/net_protocol.c src/net_crypto.c src/net_socket.c src/net_dns.c src/util.c src/json.c src/nbt.c src/compress.c \
  *     -o build/test_net_unit.exe -lws2_32 && ./build/test_net_unit.exe
  */
 #include "../src/net.h"
@@ -283,6 +283,186 @@ static void test_codecs(void) {
     CHECK_STR(host, "fe80::1"); CHECK(port == 25565);
     net_parse_address("host:notaport", host, sizeof host, &port);
     CHECK_STR(host, "host"); CHECK(port == 25565);
+}
+
+
+/* ================================================================== ServerAddress SRV lookup (net_dns.c) */
+#ifdef _WIN32
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+typedef SOCKET TestSock;
+#  define TEST_BAD_SOCK INVALID_SOCKET
+#  define test_sock_close closesocket
+#else
+#  include <sys/socket.h>
+#  include <sys/select.h>
+#  include <netinet/in.h>
+#  include <arpa/inet.h>
+#  include <unistd.h>
+typedef int TestSock;
+#  define TEST_BAD_SOCK (-1)
+#  define test_sock_close close
+#endif
+
+/* a fake name server on 127.0.0.x:port. mode 0 answers the SRV record, 1 answers with TC set and no records (the TCP
+ * listener on the same port answers in full), 2 answers NXDOMAIN, 3 never answers. */
+typedef struct { TestSock udp; NetSocket tcp; int mode, stop, served_udp, served_tcp; } FakeDns;
+
+static size_t dns_reply(const uint8_t *q, size_t qlen, int mode, int tcp, uint8_t *out) {
+    memcpy(out, q, qlen);
+    out[2] = 0x81 | (mode == 1 && !tcp ? 0x02 : 0);        /* QR, RD (+ TC) */
+    out[3] = 0x80 | (mode == 2 ? 3 : 0);                   /* RA, rcode */
+    size_t n = qlen;
+    if (mode == 2 || (mode == 1 && !tcp)) return n;
+    out[7] = 2;                                            /* two answers: a CNAME-like other type first, then SRV */
+    static const uint8_t other[] = {0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 4, 3, 'a', 'b', 'c'};   /* TXT */
+    memcpy(out + n, other, sizeof other); n += sizeof other;
+    static const uint8_t srv[] = {0xC0, 12, 0, 33, 0, 1, 0, 0, 1, 44, 0, 22, 0, 0, 0, 5, 0x63, 0xE2,
+                                  2, 'm', 'c', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'o', 'r', 'g', 0};
+    memcpy(out + n, srv, sizeof srv); n += sizeof srv;
+    return n;
+}
+
+static void fake_dns_main(void *arg) {
+    FakeDns *d = arg;
+    uint8_t q[600], r[800];
+    while (!d->stop) {
+        fd_set rs;
+        FD_ZERO(&rs);
+        FD_SET(d->udp, &rs);
+        struct timeval tv = {0, 20000};
+        if (select((int)d->udp + 1, &rs, NULL, NULL, &tv) > 0) {
+            struct sockaddr_storage from;
+            socklen_t fl = sizeof from;
+            int n = (int)recvfrom(d->udp, (char *)q, (int)sizeof q, 0, (struct sockaddr *)&from, &fl);
+            if (n > 12 && d->mode != 3) {
+                size_t rl = dns_reply(q, (size_t)n, d->mode, 0, r);
+                sendto(d->udp, (const char *)r, (int)rl, 0, (struct sockaddr *)&from, fl);
+            }
+            if (n > 0) d->served_udp++;
+        }
+        if (d->tcp != NET_INVALID_SOCKET) {
+            NetSocket c = net_sock_accept(d->tcp, 1);
+            if (c != NET_INVALID_SOCKET) {
+                net_sock_set_blocking(c, 1);
+                uint8_t lb[2];
+                if (recv((TestSock)c, (char *)lb, 2, 0) == 2) {
+                    int ql = lb[0] << 8 | lb[1], got = 0;
+                    while (got < ql) { int k = (int)recv((TestSock)c, (char *)q + got, ql - got, 0); if (k <= 0) break; got += k; }
+                    size_t rl = dns_reply(q, (size_t)ql, d->mode, 1, r + 2);
+                    r[0] = (uint8_t)(rl >> 8); r[1] = (uint8_t)rl;
+                    send((TestSock)c, (const char *)r, (int)rl + 2, 0);
+                    d->served_tcp++;
+                }
+                net_sock_close(c);
+            }
+        }
+    }
+}
+
+/* binds a fake server on ip:*port (port 0 picks one); returns 0 on failure */
+static int fake_dns_start(FakeDns *d, const char *ip, int *port, int mode, NetThread **t) {
+    memset(d, 0, sizeof *d);
+    d->mode = mode;
+    d->tcp = NET_INVALID_SOCKET;
+    d->udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (d->udp == TEST_BAD_SOCK) return 0;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)*port);
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    if (bind(d->udp, (struct sockaddr *)&a, sizeof a) != 0) { test_sock_close(d->udp); return 0; }
+    socklen_t al = sizeof a;
+    getsockname(d->udp, (struct sockaddr *)&a, &al);
+    *port = ntohs(a.sin_port);
+    if (mode == 1) {
+        int p = *port;
+        d->tcp = net_sock_listen(&p);                       /* 127.0.0.1, same port number */
+    }
+    *t = net_thread_start(fake_dns_main, d);
+    return *t != NULL;
+}
+
+static void fake_dns_stop(FakeDns *d, NetThread *t) {
+    d->stop = 1;
+    net_thread_join(t);
+    test_sock_close(d->udp);
+    if (d->tcp != NET_INVALID_SOCKET) net_sock_close(d->tcp);
+}
+
+static void test_dns(void) {
+    net_sock_init();
+    /* the query: id, RD, one question "_minecraft._tcp.mc.example.org" SRV IN */
+    uint8_t q[256];
+    size_t ql = net_dns_make_query("_minecraft._tcp.mc.example.org", 0x1234, q, sizeof q);
+    static const uint8_t want[] = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+                                   10, '_', 'm', 'i', 'n', 'e', 'c', 'r', 'a', 'f', 't', 4, '_', 't', 'c', 'p',
+                                   2, 'm', 'c', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'o', 'r', 'g', 0, 0, 33, 0, 1};
+    CHECK(ql == sizeof want && !memcmp(q, want, sizeof want));
+    uint8_t bad[64];
+    CHECK(net_dns_make_query("a..b", 1, bad, sizeof bad) == 0);  /* empty label */
+    /* replies: the first SRV record wins, formatted with the trailing dot (JNDI DnsName) */
+    uint8_t r[512];
+    char target[256];
+    int port = 0, tc = 0;
+    size_t rl = dns_reply(q, ql, 0, 0, r);
+    CHECK(net_dns_parse_srv(r, rl, 0x1234, target, sizeof target, &port, &tc) == 1);
+    CHECK_STR(target, "mc.example.org."); CHECK(port == 25570 && tc == 0);
+    CHECK(net_dns_parse_srv(r, rl, 0x4321, target, sizeof target, &port, &tc) == -1);   /* wrong id */
+    rl = dns_reply(q, ql, 2, 0, r);
+    CHECK(net_dns_parse_srv(r, rl, 0x1234, target, sizeof target, &port, &tc) == -2);   /* NXDOMAIN */
+    rl = dns_reply(q, ql, 1, 0, r);
+    CHECK(net_dns_parse_srv(r, rl, 0x1234, target, sizeof target, &port, &tc) == 0 && tc == 1);
+
+    /* against fake name servers on the loopback addresses */
+    FakeDns a, b;
+    NetThread *ta = NULL, *tb = NULL;
+    int dns_port = 0;
+    if (!fake_dns_start(&a, "127.0.0.1", &dns_port, 0, &ta)) { printf("dns: no UDP socket, lookup part skipped\n"); return; }
+    const char one[1][64] = {"127.0.0.1"};
+    port = 0;
+    CHECK(net_srv_lookup_with(one, 1, dns_port, "mc.example.org", target, sizeof target, &port, 1000) == 1);
+    CHECK_STR(target, "mc.example.org."); CHECK(port == 25570 && a.served_udp == 1);
+    /* a silent first server: its timeout passes, the second one answers */
+    int silent_ok = fake_dns_start(&b, "127.0.0.2", &dns_port, 3, &tb);
+    if (silent_ok) {
+        const char two[2][64] = {"127.0.0.2", "127.0.0.1"};
+        double t0 = net_time();
+        port = 0;
+        CHECK(net_srv_lookup_with(two, 2, dns_port, "mc.example.org", target, sizeof target, &port, 300) == 1);
+        double dt = net_time() - t0;
+        CHECK(port == 25570 && b.served_udp == 1 && a.served_udp == 2 && dt >= 0.25 && dt < 2.0);
+        fake_dns_stop(&b, tb);
+    }
+    /* NXDOMAIN from the first server ends the lookup: the second is not asked */
+    FakeDns nx;
+    NetThread *tn = NULL;
+    int nx_port = 0;
+    if (fake_dns_start(&nx, "127.0.0.1", &nx_port, 2, &tn)) {
+        const char nxs[1][64] = {"127.0.0.1"};
+        port = 1;
+        CHECK(net_srv_lookup_with(nxs, 1, nx_port, "none.example.org", target, sizeof target, &port, 500) == 0 && port == 1);
+        fake_dns_stop(&nx, tn);
+    }
+    fake_dns_stop(&a, ta);
+    /* a truncated UDP answer is asked again over TCP */
+    FakeDns tcd;
+    NetThread *tt = NULL;
+    int tc_port = 0;
+    if (fake_dns_start(&tcd, "127.0.0.1", &tc_port, 1, &tt)) {
+        const char tcs[1][64] = {"127.0.0.1"};
+        port = 0;
+        CHECK(tcd.tcp != NET_INVALID_SOCKET);
+        CHECK(net_srv_lookup_with(tcs, 1, tc_port, "mc.example.org", target, sizeof target, &port, 1000) == 1);
+        CHECK(port == 25570 && tcd.served_udp == 1 && tcd.served_tcp == 1);
+        fake_dns_stop(&tcd, tt);
+    }
+    /* ServerAddress: only port 25565 is looked up */
+    char host[64] = "localhost";
+    port = 25570;
+    net_resolve_server_address(host, sizeof host, &port);
+    CHECK_STR(host, "localhost"); CHECK(port == 25570);
 }
 
 /* ================================================================== framing + compression */
@@ -632,6 +812,11 @@ void lightning_weather_tick_chunk(World *w, Chunk *c, int raining, int thunderin
 float gen_biome_temperature_at(int id, int x, int y, int z) { (void)id; (void)x; (void)y; (void)z; return 0.8f; }
 int gen_biome_can_rain(int id) { (void)id; return 1; }
 void cauldron_fill_with_rain(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; }
+void tutorial_handle_set_slot(const ItemStack *st) { (void)st; }   /* tutorial.c (GUI) */
+/* net_client.c's SPacketResourcePackSend handler reaches into assets.c, which is not linked here (it would pull in
+ * the zip and PNG readers and the whole resource stack); the test never exercises a server resource pack. */
+const char *assets_game_dir(void) { return "1.12.2"; }
+int assets_set_server_pack(const char *path) { (void)path; return 0; }
 Game g_game;
 Options g_options;
 static const BlockClass AIR_CLASS = {.java_name = "BlockAir"};
@@ -710,6 +895,9 @@ void entities_unload_chunk(World *w, struct Chunk *c) {}
 /* entity registry stand-in: only the zombie (EntityList id 54), no per-type hooks */
 static const EntityType STUB_ZOMBIE = {54, "minecraft:zombie", "Zombie", 0.6f, 1.95f, 0, 0, CAT_MONSTER, ENT_OTHER, NULL, 0, NULL,
                                        ETF_LIVING | ETF_AI | ETF_MONSTER};
+/* the pig (EntityList id 90): getControllingPassenger is its first passenger, so the client steers it */
+static const EntityType STUB_PIG = {90, "minecraft:pig", "Pig", 0.9f, 0.9f, 0, 0, CAT_CREATURE, ENT_OTHER, NULL, 0, NULL,
+                                    ETF_LIVING | ETF_AI | ETF_ANIMAL | ETF_AGEABLE};
 static int stub_leash_leashed, stub_leash_holder;
 static int stub_set_int(Entity *e, const char *key, int value) {
     (void)e;
@@ -737,7 +925,7 @@ void entity_dismount(Entity *e) {
         }
     e->riding = NULL;
 }
-const EntityType *entity_type_by_legacy_id(int id) { return id == 54 ? &STUB_ZOMBIE : NULL; }
+const EntityType *entity_type_by_legacy_id(int id) { return id == 54 ? &STUB_ZOMBIE : id == 90 ? &STUB_PIG : NULL; }
 const EntityVT *entity_vt(const Entity *e) { return &STUB_VT; }
 const char *entity_type_name(const Entity *e) { return e->type ? e->type->name : e->kind == ENT_PLAYER ? "minecraft:player" : ""; }
 int entity_is_type(const Entity *e, const char *name) {
@@ -774,6 +962,13 @@ static int stub_equipment_set;
 void living_set_slot(Entity *e, int slot, ItemStack st) { stub_equipment_set = st.id; stack_free(&st); }
 void ageable_set_growing_age(Entity *e, int age) { e->lv->growing_age = age; }
 void world_set_entity_state(Entity *e, int state) {}
+static int stub_use_finished;
+void player_item_use_finished(Player *p) { (void)p; stub_use_finished++; }   /* item_use.c: entity status 9 */
+static char stub_last_entity_sound[64];
+void entity_play_sound(Entity *e, const char *sound, float volume, float pitch) {
+    (void)e; (void)volume; (void)pitch;
+    snprintf(stub_last_entity_sound, sizeof stub_last_entity_sound, "%s", sound);
+}
 Player *player_create(World *w) {
     Player *p = xcalloc(1, sizeof *p);
     p->e.kind = ENT_PLAYER;
@@ -817,7 +1012,7 @@ void tile_rt_reset(World *w, int x, int y, int z) {}
 int  tile_shulker_destroyed_by_creative(World *w, int x, int y, int z) { return 0; }
 void tile_items_load(const Nbt *tile, ItemStack *slots, int count) {}
 int  loot_fill_tile(World *w, Nbt *tile, int slot_count, float luck) { return 0; }
-double entity_attribute(const Entity *e, int attr) { return 0.0; }
+double entity_attribute(const Entity *e, int attr) { return attr == ATTR_MAX_HEALTH ? 20.0 : 0.0; }
 ItemStack *player_held(Player *p) { return &p->main[p->current_item]; }
 const char *i18n(const char *key) { return key; }
 void player_send_status_message(Entity *player, const char *translation_key, int action_bar) {}
@@ -845,7 +1040,10 @@ void living_set_base(Entity *e, int a, double base) {
 }
 void living_add_modifier(Entity *e, int a, int64_t most, int64_t least, const char *name, double amount, int op, int saved) {
     Attr *at = &e->lv->attr[a];
-    if (at->mod_count >= MAX_ATTR_MODS) return;
+    if (at->mod_count == at->mod_cap) {
+        at->mod_cap = at->mod_cap ? at->mod_cap * 2 : 4;
+        at->mods = xrealloc(at->mods, sizeof(AttrMod) * (size_t)at->mod_cap);
+    }
     AttrMod *m = &at->mods[at->mod_count++];
     m->uuid_most = most; m->uuid_least = least; m->amount = amount; m->op = op; m->saved = saved;
     snprintf(m->name, sizeof m->name, "%s", name);
@@ -877,11 +1075,15 @@ void entity_change_dimension(Entity *e, int dimension) {}
 int block_is_exception_for_attaching(const Block *b) { return 0; }
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) { return NULL; }
 void gen_destroy(ChunkGenerator *g) {}
+int gen_chunk_check_light(ChunkGenerator *g, struct World *w, struct Chunk *c) { return 1; }
+void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out) { for (int i = 0; i < w * h; i++) out[i] = 1; }
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz) { return NULL; }
 void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
 void gen_find_spawn(ChunkGenerator *g, struct World *w, int *x, int *y, int *z) {}
 void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void structs_save_data(ChunkGenerator *g, struct World *w) {}
+void (*structs_file_writer)(const char *path, const struct Nbt *root, int via_tmp);
 void gen_create_bonus_chest(struct World *w) {}
 
 /* stats.c / advancements.c / maps.c stand-ins: net_client.c feeds them from SPacketStatistics /
@@ -903,6 +1105,18 @@ int adv_progress_from_json(const char *text) {
     return 1;
 }
 int adv_format_date(int64_t t, char *out, int n) { snprintf(out, (size_t)n, "date:%lld", (long long)t); return 1; }
+/* the client's RecipeBook (advancements.c): what SPacketRecipeBook asked for */
+static int stub_book_clears, stub_book_state = -1, stub_book_gui, stub_book_filter, stub_book_ids[8], stub_book_n,
+           stub_book_shown[8], stub_book_m, stub_book_rw;
+void adv_recipe_book_clear(void) { stub_book_clears++; }
+void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *ids, int n, const int *shown, int m) {
+    stub_book_state = state; stub_book_gui = gui_open; stub_book_filter = filtering;
+    stub_book_n = n; stub_book_m = m;
+    for (int i = 0; i < n && i < 8; i++) stub_book_ids[i] = ids[i];
+    for (int i = 0; i < m && i < 8; i++) stub_book_shown[i] = shown[i];
+}
+Nbt *adv_recipe_book_write(const char *name) { stub_book_rw++; return nbt_new(TAG_COMPOUND, name); }
+void adv_recipe_book_read(const Nbt *tag) { (void)tag; stub_book_rw++; }
 static int stub_map_id = -1, stub_map_scale, stub_map_deco, stub_map_columns, stub_map_rows, stub_map_first;
 void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t *deco, int deco_count,
                        int min_x, int min_z, int columns, int rows, const uint8_t *data) {
@@ -946,6 +1160,13 @@ typedef struct {
     char seen_tab[64];
     double vehicle_x, vehicle_y, vehicle_z;
     float vehicle_yaw;
+    /* the senders wired in this pass: order counter, and what each one carried */
+    int seq, held_seq, use_item_seq, held_before_use;
+    int got_steer, steer_left, steer_right;
+    int got_interact_at, interact_at_entity, interact_at_hand;
+    float interact_at_x, interact_at_y, interact_at_z;
+    int got_request_stats, got_recipe_shown, recipe_shown_id, got_pick_item, pick_item_slot;
+    int got_creative, creative_slot, creative_item, creative_count;
 } FakeServer;
 
 static const char *TEST_N_HEX = "967777a4a7aac2ce972cf0db09c13177aa46db0593898ad10a761bd9bb1265b3aec193ffc439ecdf7f6dc6d53f6bf035a18e0bed065ae6e4457abe15e1b9b5fcba178233b399c0b824fe98d586502b924b5552774fd67aaca05dadf3aa0929fbb19fcfd988111376aec87a5792ae3809814f1719c370e75616eb29cb4ee5b1f3";
@@ -1255,6 +1476,31 @@ static void serve_login(FakeServer *fs, NetConn *c) {
     pw_string(&b, "red"); pw_u8(&b, 4); pw_varint(&b, 1); pw_string(&b, "Dave");   /* REMOVE_PLAYERS */
     srv_send(c, SP_TEAMS, &b);
 
+    /* ---- EntityPlayerSP.setPlayerSPHealth: the first value is taken as is, a drop hurts, a rise halves the
+     * hurt resistance ---- */
+    b = (Buf){0};
+    pw_f32(&b, 20.0f); pw_varint(&b, 20); pw_f32(&b, 5.0f);
+    srv_send(c, SP_UPDATE_HEALTH, &b);
+    b = (Buf){0};
+    pw_f32(&b, 14.0f); pw_varint(&b, 19); pw_f32(&b, 4.0f);
+    srv_send(c, SP_UPDATE_HEALTH, &b);
+    b = (Buf){0};
+    pw_f32(&b, 15.5f); pw_varint(&b, 18); pw_f32(&b, 3.0f);
+    srv_send(c, SP_UPDATE_HEALTH, &b);
+
+    /* ---- the recipe book (SPacketRecipeBook INIT, then ADD and REMOVE) and a ghost recipe for window 0 ---- */
+    b = (Buf){0};
+    pw_varint(&b, 0); pw_bool(&b, 1); pw_bool(&b, 0);
+    pw_varint(&b, 2); pw_varint(&b, 11); pw_varint(&b, 20);   /* unlocked */
+    pw_varint(&b, 1); pw_varint(&b, 20);                      /* displayed (new) */
+    srv_send(c, SP_RECIPE_BOOK, &b);
+    b = (Buf){0};
+    pw_u8(&b, 7); pw_varint(&b, 40);                          /* another window: ignored */
+    srv_send(c, SP_PLACE_GHOST_RECIPE, &b);
+    b = (Buf){0};
+    pw_u8(&b, 0); pw_varint(&b, 25);                          /* the player inventory: recipe index 14 */
+    srv_send(c, SP_PLACE_GHOST_RECIPE, &b);
+
     /* ---- a server driven container: open, fill, update one slot, a property and a rejected transaction ---- */
     b = (Buf){0};
     pw_u8(&b, 3);
@@ -1384,9 +1630,28 @@ static void serve_login(FakeServer *fs, NetConn *c) {
     { uint8_t u[16] = {0}; pw_uuid(&b, u); pw_f64(&b, 1.0); pw_u8(&b, 0); }
     srv_send(c, SP_ENTITY_PROPERTIES, &b);
 
-    /* ---- riding a server-steered vehicle (SPacketMoveVehicle -> CPacketVehicleMove echo) ---- */
+    /* ---- riding a zombie: Entity.canPassengerSteer is false (no controlling passenger), SPacketMoveVehicle is
+     * ignored and nothing is echoed ---- */
     b = (Buf){0};
-    pw_varint(&b, 1003); pw_uuid(&b, zuuid); pw_varint(&b, 54);
+    pw_varint(&b, 1005); pw_uuid(&b, zuuid); pw_varint(&b, 54);
+    pw_f64(&b, 4.5); pw_f64(&b, 64.0); pw_f64(&b, 4.5);
+    pw_u8(&b, 0); pw_u8(&b, 0); pw_u8(&b, 0);
+    pw_i16(&b, 0); pw_i16(&b, 0); pw_i16(&b, 0);
+    pw_u8(&b, 0xFF);
+    srv_send(c, SP_SPAWN_MOB, &b);
+    b = (Buf){0};
+    pw_varint(&b, 1005); pw_varint(&b, 1); pw_varint(&b, 42);
+    srv_send(c, SP_SET_PASSENGERS, &b);
+    b = (Buf){0};
+    pw_f64(&b, 77.0); pw_f64(&b, 77.0); pw_f64(&b, 77.0); pw_f32(&b, 0); pw_f32(&b, 0);
+    srv_send(c, SP_MOVE_VEHICLE, &b);
+    b = (Buf){0};
+    pw_varint(&b, 1005); pw_varint(&b, 0);
+    srv_send(c, SP_SET_PASSENGERS, &b);
+
+    /* ---- riding a pig the client steers (SPacketMoveVehicle -> CPacketVehicleMove echo) ---- */
+    b = (Buf){0};
+    pw_varint(&b, 1003); pw_uuid(&b, zuuid); pw_varint(&b, 90);
     pw_f64(&b, 6.5); pw_f64(&b, 64.0); pw_f64(&b, 6.5);
     pw_u8(&b, 0); pw_u8(&b, 0); pw_u8(&b, 0);
     pw_i16(&b, 0); pw_i16(&b, 0); pw_i16(&b, 0);
@@ -1439,6 +1704,16 @@ static void serve_login(FakeServer *fs, NetConn *c) {
     b = (Buf){0};
     pw_i32(&b, 42); pw_u8(&b, 22);
     srv_send(c, SP_ENTITY_STATUS, &b);
+    /* ---- statuses 9 (item use finished), 26 (op level 2) and 37 (hurt by fire: EntityPlayerSP plays its sound) ---- */
+    b = (Buf){0};
+    pw_i32(&b, 42); pw_u8(&b, 9);
+    srv_send(c, SP_ENTITY_STATUS, &b);
+    b = (Buf){0};
+    pw_i32(&b, 42); pw_u8(&b, 26);
+    srv_send(c, SP_ENTITY_STATUS, &b);
+    b = (Buf){0};
+    pw_i32(&b, 42); pw_u8(&b, 37);
+    srv_send(c, SP_ENTITY_STATUS, &b);
 
     /* ---- SPacketAnimation 4: critical hit particles around the zombie ---- */
     b = (Buf){0};
@@ -1480,12 +1755,39 @@ static void serve_login(FakeServer *fs, NetConn *c) {
                                  fs->got_click && fs->got_confirm && fs->got_trsel && fs->got_itemname &&
                                  fs->got_beacon && fs->got_enchant && fs->got_tab_complete && fs->got_bedit &&
                                  fs->got_close && fs->got_vehicle_move && fs->got_seen_adv && fs->got_recipe_settings &&
-                                 fs->got_place_recipe)) {
+                                 fs->got_place_recipe && fs->got_steer && fs->got_interact_at && fs->got_request_stats &&
+                                 fs->got_recipe_shown && fs->got_pick_item && fs->got_creative && fs->use_item_seq)) {
         int r = srv_wait(c, &id, &body, 0.2);
         if (r < 0) break;
         if (r == 0) continue;
+        fs->seq++;
         switch (id) {
         case CP_CONFIRM_TELEPORT: fs->got_teleport_confirm = 1; fs->teleport_id = pr_varint(&body); break;
+        case CP_STEER_BOAT: fs->got_steer = 1; fs->steer_left = pr_bool(&body); fs->steer_right = pr_bool(&body); break;
+        case CP_USE_ENTITY: {
+            int eid = pr_varint(&body), action = pr_varint(&body);
+            if (action == 2) {
+                fs->interact_at_x = pr_f32(&body); fs->interact_at_y = pr_f32(&body); fs->interact_at_z = pr_f32(&body);
+                fs->interact_at_hand = pr_varint(&body);
+                fs->interact_at_entity = eid;
+                fs->got_interact_at = !body.err && pr_remaining(&body) == 0;
+            }
+            break;
+        }
+        case CP_CLIENT_STATUS: if (pr_varint(&body) == 1) fs->got_request_stats = 1; break;
+        case CP_CREATIVE_INVENTORY_ACTION: {
+            fs->creative_slot = pr_i16(&body);
+            ItemStack st = pr_slot(&body);
+            fs->creative_item = st.id;
+            fs->creative_count = st.count;
+            stack_free(&st);
+            fs->got_creative = !body.err;
+            break;
+        }
+        case CP_TRY_USE_ITEM:   /* the held item change must be the packet right before */
+            fs->use_item_seq = fs->seq;
+            fs->held_before_use = fs->held_seq == fs->seq - 1 ? fs->held_slot : -1;
+            break;
         case CP_PLAYER_POSITION_ROTATION:
             if (!fs->got_pos_rot) {
                 fs->pos_x = pr_f64(&body); fs->pos_y = pr_f64(&body); fs->pos_z = pr_f64(&body);
@@ -1511,6 +1813,9 @@ static void serve_login(FakeServer *fs, NetConn *c) {
                 fs->got_beacon = 1;
                 fs->beacon_primary = pr_i32(&body);
                 fs->beacon_secondary = pr_i32(&body);
+            } else if (!strcmp(ch, "MC|PickItem")) {
+                fs->pick_item_slot = pr_varint(&body);
+                fs->got_pick_item = !body.err;
             } else if (!strcmp(ch, "MC|BEdit")) {
                 ItemStack st = pr_slot(&body);
                 fs->got_bedit = 1;
@@ -1521,7 +1826,7 @@ static void serve_login(FakeServer *fs, NetConn *c) {
         }
         case CP_CLIENT_SETTINGS: fs->got_settings = 1; break;
         case CP_CHAT: fs->got_chat = 1; pr_string(&body, fs->client_chat, sizeof fs->client_chat, 256); break;
-        case CP_HELD_ITEM_CHANGE: fs->got_held_item = 1; fs->held_slot = pr_i16(&body); break;
+        case CP_HELD_ITEM_CHANGE: fs->got_held_item = 1; fs->held_slot = pr_i16(&body); fs->held_seq = fs->seq; break;
         case CP_PLAYER_DIGGING: fs->got_dig = 1; break;
         case CP_CLICK_WINDOW: {
             fs->click_window = pr_u8(&body);
@@ -1547,7 +1852,10 @@ static void serve_login(FakeServer *fs, NetConn *c) {
             fs->got_seen_adv = !body.err && pr_remaining(&body) == 0;
             break;
         case CP_RECIPE_INFO:
-            if (pr_varint(&body) == 1) {
+            if (pr_varint(&body) == 0) {
+                fs->recipe_shown_id = pr_i32(&body);
+                fs->got_recipe_shown = !body.err && pr_remaining(&body) == 0;
+            } else {
                 fs->recipe_gui_open = pr_bool(&body);
                 fs->recipe_filter = pr_bool(&body);
                 fs->got_recipe_settings = !body.err && pr_remaining(&body) == 0;
@@ -1595,6 +1903,51 @@ static void serve_login(FakeServer *fs, NetConn *c) {
     b = (Buf){0};
     pw_string(&b, "{\"text\":\"Bye!\",\"color\":\"yellow\"}");
     srv_send(c, SP_DISCONNECT, &b);
+}
+
+/* a pre-1.7 server: the modern status handshake is dropped, then the 0xFE 0x01 ping gets a 0xFF kick with the
+ * "\u00a71" fields (ServerPinger.tryCompatibilityPing) */
+typedef struct { NetSocket listener; int port; int got_fe01fa; char host[64]; int host_port; } LegacyServer;
+static void legacy_server_main(void *arg) {
+    LegacyServer *ls = arg;
+    NetSocket c = net_sock_accept(ls->listener, 5000);    /* the modern ping: closed without an answer */
+    if (c != NET_INVALID_SOCKET) { net_sleep_ms(50); net_sock_close(c); }
+    c = net_sock_accept(ls->listener, 5000);
+    if (c == NET_INVALID_SOCKET) return;
+    net_sock_set_blocking(c, 1);
+    uint8_t req[512];
+    size_t n = 0;
+    double end = net_time() + 3.0;
+    while (n < 3 + 2 + 22 + 2 + 1 + 2 && net_time() < end) {
+        int k = net_sock_recv(c, req + n, sizeof req - n);
+        if (k < 0) break;
+        n += (size_t)k;
+    }
+    while (net_time() < end && n >= 32) {                 /* the rest: host chars + int port */
+        int hl = req[30] << 8 | req[31];
+        if (n >= (size_t)(32 + hl * 2 + 4)) {
+            for (int i = 0; i < hl && i < 63; i++) ls->host[i] = (char)req[33 + i * 2];
+            const uint8_t *pp = req + 32 + hl * 2;
+            ls->host_port = pp[0] << 24 | pp[1] << 16 | pp[2] << 8 | pp[3];
+            break;
+        }
+        int k = net_sock_recv(c, req + n, sizeof req - n);
+        if (k < 0) break;
+        n += (size_t)k;
+    }
+    ls->got_fe01fa = n >= 3 && req[0] == 0xFE && req[1] == 0x01 && req[2] == 0xFA && req[4] == 11 && req[6] == 'M';
+    static const char *const F[6] = {"\xA7\x31", "61", "1.6.4", "Old MOTD", "3", "10"};
+    uint8_t out[256];
+    size_t o = 3;
+    int chars = 0;
+    for (int f = 0; f < 6; f++) {
+        if (f) { out[o++] = 0; out[o++] = 0; chars++; }
+        for (const unsigned char *p = (const unsigned char *)F[f]; *p; p++) { out[o++] = 0; out[o++] = *p; chars++; }
+    }
+    out[0] = 0xFF; out[1] = (uint8_t)(chars >> 8); out[2] = (uint8_t)chars;
+    net_sock_send(c, out, o);
+    net_sleep_ms(50);
+    net_sock_close(c);
 }
 
 /* a second server that logs the client in and sends a chunk packet announcing more than 2 MiB of data */
@@ -1684,7 +2037,9 @@ typedef struct {
     int effects, attributes, vehicle_moves, books, speed_attr_ok, exploded_ok, fancy_score;
     double vehicle_x, vehicle_z;
     float vehicle_yaw, vehicle_pitch;
-    int vehicle_empty;
+    int vehicle_empty, zombie_mount_ok;
+    float health;
+    int hurt_resist, max_hurt, food;
     int title_calls, title_last_fade_in, title_ok, book_bob;
     char title_seen[64], subtitle_seen[64], overlay_seen[64];
 } ClientObs;
@@ -1701,6 +2056,9 @@ static void hook_display_title(Game *g, const char *title, const char *subtitle,
     if (!title && !subtitle) obs.title_last_fade_in = fade_in;
 }
 static void hook_overlay_message(Game *g, const char *text) { snprintf(obs.overlay_seen, sizeof obs.overlay_seen, "%s", text); }
+static int ghost_calls, ghost_recipe = -1, stats_updates;
+static void hook_ghost(Game *g, int recipe) { (void)g; ghost_calls++; ghost_recipe = recipe; }
+static void hook_stats_updated(Game *g) { (void)g; stats_updates++; }
 static void hook_disconnected(Game *g, const char *reason) { obs.disconnected++; snprintf(obs.reason, sizeof obs.reason, "%s", reason); }
 static void hook_world_destroying(Game *g, World *w) {
     obs.worlds_destroyed++;
@@ -1800,6 +2158,8 @@ static void hook_world_destroying(Game *g, World *w) {
                             a->mods[0].uuid_most == 0x662A6B8DDA3E4C1CLL && a->mods[0].uuid_least == (int64_t)0x881396EA6097278DULL &&
                             a->mods[0].amount == 0.30000001192092896;
     }
+    Entity *zmount = world_entity_by_id(w, 1005);
+    obs.zombie_mount_ok = zmount && zmount->posX == 4.5 && zmount->posZ == 4.5 && zmount->passenger_count == 0;
     Entity *veh = world_entity_by_id(w, 1003);
     if (veh) {
         obs.vehicle_x = veh->posX; obs.vehicle_z = veh->posZ;
@@ -1807,6 +2167,8 @@ static void hook_world_destroying(Game *g, World *w) {
         obs.vehicle_empty = veh->passenger_count == 0 && p && p->e.riding == NULL;
     }
     obs.exploded_ok = world_get_state(w, 2, 66, 2) == BS_AIR;
+    if (p) { obs.health = p->e.health; obs.hurt_resist = p->e.hurtResistantTime; obs.max_hurt = p->e.maxHurtTime;
+             obs.food = p->food.food_level; }
     if (p) obs.book_bob = p->main[4].id == 387 ? p->main[4].animations_to_go : -1;
     obs.title_ok = !strcmp(g_net.title, "Hello\xC2\xA7r") && !strcmp(g_net.subtitle, "sub\xC2\xA7r") && g_net.title_ticks == 0 &&
                    g_net.title_fade_in == 0 && g_net.title_stay == 0 && g_net.title_fade_out == 0;
@@ -1843,6 +2205,23 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(st.favicon_png && st.favicon_len == 8 && !memcmp(st.favicon_png, "\x89PNG\r\n\x1a\n", 8));
     CHECK(st.ping_ms >= 0 && st.ping_ms < 5000);
     net_status_free(&st);
+    {   /* 1b. the compatibility ping of a pre-1.7 server */
+        LegacyServer ls;
+        memset(&ls, 0, sizeof ls);
+        ls.listener = net_sock_listen(&ls.port);
+        NetThread *lt = ls.listener != NET_INVALID_SOCKET ? net_thread_start(legacy_server_main, &ls) : NULL;
+        CHECK(lt != NULL);
+        if (lt) {
+            CHECK(net_status_ping("127.0.0.1", ls.port, 3000, &st));
+            net_thread_join(lt);
+            CHECK(ls.got_fe01fa && !strcmp(ls.host, "127.0.0.1") && ls.host_port == ls.port);
+            CHECK(st.legacy && st.protocol == -1 && st.online == 3 && st.max == 10 && st.ping_ms == -1);
+            CHECK_STR(st.version_name, "1.6.4");
+            CHECK_STR(st.motd, "Old MOTD");
+            net_status_free(&st);
+        }
+        net_sock_close(ls.listener);
+    }
 
     /* 2. login (encryption + compression), play, get kicked */
     Game *g = &g_game;
@@ -1856,6 +2235,8 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     g_net_hooks.display_title = hook_display_title;
     g_net_hooks.overlay_message = hook_overlay_message;
     g_net_hooks.disconnected = hook_disconnected;
+    g_net_hooks.place_ghost_recipe = hook_ghost;
+    g_net_hooks.stats_updated = hook_stats_updated;
     CHECK(net_client_start(g, "127.0.0.1", fs.port, "Tester"));
     CHECK(net_active());
     int sent_chat = 0, ready_ticks = 0, sent_window_actions = 0;
@@ -1902,6 +2283,16 @@ void test_net_loopback(int *fails_io, int *checks_io) {
             net_send_seen_advancements("minecraft:story/root");
             net_send_recipe_settings(1, 0);
             net_send_place_recipe(3, 17, 1);
+            g->player->current_item = 6;                              /* syncCurrentPlayItem before the use */
+            net_send_use_item(0);
+            g->player->current_item = 4;                              /* and back */
+            net_sync_held_item();
+            net_send_steer_boat(1, 0);                                /* EntityBoat.onUpdate while steering */
+            net_send_use_entity(1000, 2, 1, 0.25f, 1.5f, -0.25f);     /* INTERACT_AT (armour stands) */
+            net_send_client_status(1);                                /* GuiStats: REQUEST_STATS */
+            net_send_recipe_shown(20);                                /* removeRecipeHighlight */
+            net_send_pick_item(12);                                   /* middle click, stack above the hotbar */
+            { ItemStack st = stack_make(1, 64, 0); net_send_creative_slot(36, &st); }
             sent_window_actions = 1;
         }
         net_sleep_ms(5);
@@ -2031,12 +2422,31 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(fs.vehicle_x == 10.25 && fs.vehicle_y == 65.0 && fs.vehicle_z == -3.5 && fs.vehicle_yaw == 90.0f);
     CHECK(obs.vehicle_x == 10.25 && obs.vehicle_z == -3.5 && obs.vehicle_yaw == 90.0f && obs.vehicle_pitch == 90.0f);
     CHECK(obs.vehicle_empty);
+    CHECK(obs.zombie_mount_ok);                                       /* a zombie mount is not steered: move ignored */
+    CHECK(obs.health == 15.5f && obs.max_hurt == 10 && obs.food == 18);   /* setPlayerSPHealth */
     CHECK(obs.books == 1);
     CHECK(obs.book_bob == 5);                                        /* SetSlot into an empty hotbar slot bobs */
     CHECK(g_net.reduced_debug == 1);                                 /* entity status 22 */
+    CHECK(stub_use_finished == 1);                                   /* 9: onItemUseFinish */
+    CHECK(g_net.permission_level == 2);                              /* 26: op level 2 */
+    CHECK_STR(stub_last_entity_sound, "entity.player.hurt_on_fire"); /* 37 on the local player */
     CHECK(fs.got_seen_adv && !strcmp(fs.seen_tab, "minecraft:story/root"));
     CHECK(fs.got_recipe_settings && fs.recipe_gui_open == 1 && fs.recipe_filter == 0);
     CHECK(fs.got_place_recipe && fs.place_window == 3 && fs.place_recipe == 17 && fs.place_all == 1);
+    CHECK(fs.got_steer && fs.steer_left == 1 && fs.steer_right == 0);
+    CHECK(fs.got_interact_at && fs.interact_at_entity == 1000 && fs.interact_at_hand == 1 && fs.interact_at_x == 0.25f &&
+          fs.interact_at_y == 1.5f && fs.interact_at_z == -0.25f);
+    CHECK(fs.got_request_stats && fs.got_recipe_shown && fs.recipe_shown_id == 20);
+    CHECK(fs.got_pick_item && fs.pick_item_slot == 12);
+    CHECK(fs.got_creative && fs.creative_slot == 36 && fs.creative_item == 1 && fs.creative_count == 64);
+    CHECK(fs.use_item_seq > 0 && fs.held_before_use == 6);           /* CPacketHeldItemChange first */
+    /* SPacketRecipeBook reached the recipe book; SPacketPlaceGhostRecipe only for the open window (0 here) */
+    CHECK(stub_book_clears == 1);                                    /* new RecipeBookClient on join */
+    CHECK(stub_book_state == 0 && stub_book_gui == 1 && stub_book_filter == 0 && stub_book_n == 2 &&
+          stub_book_ids[0] == 11 && stub_book_ids[1] == 20 && stub_book_m == 1 && stub_book_shown[0] == 20);
+    CHECK(stub_book_rw == 2);                                        /* kept across the first advancement sync */
+    CHECK(ghost_calls == 1 && ghost_recipe == 14 && g_net.ghost_recipes == 2);
+    CHECK(stats_updates == 1);                                       /* IProgressMeter.onStatsUpdated */
     CHECK(obs.exploded_ok);
     CHECK(wither_sound_ok);
     CHECK(obs.fancy_score == 3);
@@ -2120,6 +2530,7 @@ int main(void) {
     test_block_states();
     test_text();
     test_chat_components();
+    test_dns();
     printf("unit tests: %d checks, %d failures\n", checks, fails);
 #ifndef NET_TEST_UNIT_ONLY
     test_net_loopback(&fails, &checks);

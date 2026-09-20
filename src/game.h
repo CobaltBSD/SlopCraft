@@ -105,5 +105,7 @@ Screen *screen_container(int gui_kind, int x, int y, int z);
 Screen *screen_sign_editor(int x, int y, int z);
 Screen *screen_game_over(void);
 Screen *screen_loading(const char *title);
+/* LoadingScreenRenderer.setLoadingProgress (gui_menus.c): draws one loading frame; progress < 0 draws no bar */
+void gui_draw_loading_screen(Game *g, const char *title, const char *message, int progress);
 
 #endif

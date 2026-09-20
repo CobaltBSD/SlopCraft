@@ -251,6 +251,26 @@ static void test_beacon_etc(World *w, Player *p) {
     for (int i = 0; i < world_entity_count(w); i++) { Entity *e = world_entity_at(w, i); if (e->kind != ENT_PLAYER) e->isDead = 1; }
     world_remove_dead_entities(w);
 
+    /* MobSpawnerBaseLogic: a new spawner is written with spawnDelay 20 and the defaults; one read from NBT without a
+     * Delay tag starts at 0 (getShort) and spawns on its first update */
+    world_set_air(w, sx, sy, sz);
+    set_block(w, sx, sy, sz, 52, 0);
+    t = tile_get_or_create(w, sx, sy, sz);
+    CHECK("spawner: a new tile entity has Delay 20, MinSpawnDelay 200, SpawnData pig",
+          nbt_int(t, "Delay", -1) == 20 && nbt_int(t, "MinSpawnDelay", -1) == 200 && nbt_int(t, "RequiredPlayerRange", -1) == 16 &&
+          !strcmp(nbt_string(nbt_get(t, "SpawnData"), "id", ""), "minecraft:pig"), "Delay %d", (int)nbt_int(t, "Delay", -1));
+    nbt_remove(t, "Delay");
+    nbt_remove(t, "SpawnPotentials");
+    sd = nbt_new(TAG_COMPOUND, "SpawnData");
+    nbt_set_string(sd, "id", "minecraft:armor_stand");
+    nbt_add(t, sd);
+    tick(w, 1);
+    after = 0;
+    for (int i = 0; i < world_entity_count(w); i++) if (entity_is_type(world_entity_at(w, i), "armor_stand")) after++;
+    CHECK("spawner: NBT without Delay spawns on the first update", after >= 1, "spawned %d", after);
+    for (int i = 0; i < world_entity_count(w); i++) { Entity *e = world_entity_at(w, i); if (e->kind != ENT_PLAYER) e->isDead = 1; }
+    world_remove_dead_entities(w);
+
     /* daylight detector */
     int dx = 70, dy = 110, dz = 70;
     set_block(w, dx, dy, dz, 151, 0);

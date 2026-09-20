@@ -1,4 +1,4 @@
-/* zip.c - read-only zip archive access (the client jar and resource packs). */
+/* zip.c - read-only zip archive access: the one-time --import-jar of the default resources and zip resource packs. */
 #include "util.h"
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +64,7 @@ uint8_t *zip_read(Zip *z, const char *name, size_t *len) {
     size_t n = 0;
     uint8_t *out;
     if (e->method == 0) {
+        if (e->usize > e->csize) return NULL;   /* a stored entry cannot grow: do not read past its data */
         out = xmalloc(e->usize + 1u);
         memcpy(out, z->data + start, e->usize);
         out[e->usize] = 0;

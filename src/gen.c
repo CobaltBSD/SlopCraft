@@ -134,6 +134,7 @@ Chunk *gen_chunk_from_primer(const Primer *p, int cx, int cz) {
     }
     for (int i = 0; i < 256; i++) c->precipitation_height[i] = -999;
     memset(c->biomes, 0xFF, sizeof c->biomes);
+    c->queued_light_checks = 4096;      /* Chunk.queuedLightChecks: nothing queued until resetRelightChecks */
     return c;
 }
 
@@ -239,7 +240,9 @@ static int chunk_check_light_column(ChunkGenerator *g, World *w, Chunk *c, int l
         if (!seen || op != 0 || check_light_ret(w, wx, y, wz)) continue;
         return 0;
     }
-    for (; y > 0; --y)
+    /* Chunk.checkLight's second loop restarts from mutableBlockPos.getY(), the last Y the first loop actually
+     * visited - one above where the C loop variable ends up. */
+    for (++y; y > 0; --y)
         if (gen_light_value(LEG_ID(chunk_raw_get(c, lx, y, lz))) > 0) check_light_ret(w, wx, y, wz);
     return 1;
 }
@@ -272,17 +275,26 @@ static void chunk_check_light(ChunkGenerator *g, World *w, Chunk *c) {
     }
 }
 
+/* Chunk.checkLight(): marks the chunk populated and lit, then clears light_populated again if the sweep could not
+ * finish. Exported so WorldServer.updateBlocks -> Chunk.onTick can retry it on a chunk whose light never completed
+ * (checkLight gives up whenever the surrounding area is not loaded, which is routine during cascading population;
+ * without the retry the gap - a spring under an overhang, say - stays wrong for the life of the world). */
+int gen_chunk_check_light(ChunkGenerator *g, World *w, Chunk *c) {
+    c->terrain_populated = 1;
+    c->light_populated = 1;
+    chunk_check_light(g, w, c);
+    return c->light_populated;
+}
+
 /* Chunk.populate(IChunkGenerator) */
 static void populate_chunk(ChunkGenerator *g, World *w, Chunk *c) {
     if (c->terrain_populated) {
         if (g->kind == GEN_OVERWORLD && overworld_generate_structures(g, w, c, c->cx, c->cz)) c->is_modified = 1;
         return;
     }
-    /* Chunk.checkLight(): marks populated first (so re-entrant loads never populate twice). The relight pass itself
-     * is left to the world's lighting engine. */
-    c->terrain_populated = 1;
-    c->light_populated = 1;
-    chunk_check_light(g, w, c);
+    /* Chunk.checkLight(): marks populated first (so re-entrant loads never populate twice). When it cannot finish
+     * it leaves light_populated clear and WorldServer.updateBlocks -> Chunk.onTick retries it every tick. */
+    gen_chunk_check_light(g, w, c);
     int cx = c->cx, cz = c->cz;
     switch (g->kind) {
     case GEN_OVERWORLD: overworld_populate(g, w, cx, cz); break;
@@ -495,9 +507,24 @@ void gw_set_spawner_entity(World *w, int x, int y, int z, const char *entity) {
     if (gw_id(w, x, y, z) != B_MOB_SPAWNER) return;
     Nbt *t = gw_tile(w, x, y, z, "minecraft:mob_spawner");
     if (!t) return;
+    /* [blocks] the new TileEntityMobSpawner's writeToNBT: spawnDelay 20 and the constructor's defaults (a spawner read
+     * without Delay would start at 0), SpawnPotentials = [spawnData with weight 1] */
+    nbt_set_int(t, TAG_SHORT, "Delay", 20);
+    nbt_set_int(t, TAG_SHORT, "MinSpawnDelay", 200);
+    nbt_set_int(t, TAG_SHORT, "MaxSpawnDelay", 800);
+    nbt_set_int(t, TAG_SHORT, "SpawnCount", 4);
+    nbt_set_int(t, TAG_SHORT, "MaxNearbyEntities", 6);
+    nbt_set_int(t, TAG_SHORT, "RequiredPlayerRange", 16);
+    nbt_set_int(t, TAG_SHORT, "SpawnRange", 4);
     Nbt *sd = nbt_new(TAG_COMPOUND, "SpawnData");
     nbt_set_string(sd, "id", entity);
     nbt_add(t, sd);
+    Nbt *pots = nbt_add(t, nbt_new(TAG_LIST, "SpawnPotentials"));
+    pots->list_type = TAG_COMPOUND;
+    Nbt *pe = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(nbt_add(pe, nbt_new(TAG_COMPOUND, "Entity")), "id", entity);
+    nbt_set_int(pe, TAG_INT, "Weight", 1);
+    nbt_add(pots, pe);
 }
 
 /* Structure entities (villagers, witch, elder guardians, evokers, shulkers ...): entity.h's structure-mob hook

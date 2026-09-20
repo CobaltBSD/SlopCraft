@@ -36,6 +36,8 @@ struct ScrollList {
     void *ctx;
     /* drawEntry(index, x, y, listWidth, slotHeight(-4), mouseX, mouseY, hovered) */
     void (*draw_entry)(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered);
+    /* GuiSlot.drawListHeader(insideLeft, insideTop) when set (before the entries, under the overlays) */
+    void (*draw_header)(ScrollList *l, int x, int y);
 };
 void sl_init(ScrollList *l, int width, int height, int top, int bottom, int slot_height, int list_width, int scrollbar_x);
 void sl_draw(ScrollList *l, Game *g, int mx, int my);                 /* GuiSlot.drawScreen + handleMouseInput drag/scroll */
@@ -48,6 +50,9 @@ void sl_wheel(ScrollList *l, int delta);
 /* ---- GuiYesNo ---- */
 typedef void (*YesNoCallback)(Game *g, int yes, int id, const char *arg);
 Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, const char *yes, const char *no, int id, const char *arg, int button_delay);
+/* GuiConfirmOpenLink: "Yes" / "Copy to Clipboard" / "No" (trusted: "Open in browser" / copy / "Cancel" without the
+ * security warning); the callback gets yes = 1 only for the first button. Nothing is opened here. */
+Screen *screen_confirm_open_link(YesNoCallback cb, const char *link, int id, const char *arg, int trusted);
 
 /* ---- navigation: recreate a screen of a known class (screens are freed when replaced) ---- */
 extern const ScreenClass MAIN_MENU_CLASS, WORLD_SELECT_CLASS, CREATE_WORLD_CLASS, PAUSE_CLASS, GAME_OVER_CLASS;
@@ -114,6 +119,15 @@ void lan_clear(void);
 int  lan_parse_ping(const char *msg, char *motd, size_t motd_len, char *ad, size_t ad_len);
 void lan_add_server(const char *msg, const char *host_address);   /* LanServerList.addServer */
 
+/* ---- gui_menus.c ---- */
+Screen *screen_main_menu_resume(void);     /* back to the same GuiMainMenu (splash kept) */
+void gui_menu_displayed(Game *g);          /* displayGuiScreen(GuiMainMenu / GuiMultiplayer) side effects */
+/* ---- gui_chat.c: GuiNewChat.clearChatMessages and NarratorChatListener ---- */
+void gui_chat_clear(Game *g, int sent);
+int  narrator_active(void);                /* Narrator.active(): 0, no text-to-speech engine */
+void narrator_announce_mode(int mode);     /* NarratorChatListener.announceMode (the SystemToast) */
+/* ---- gui_options.c ---- */
+Screen *screen_snooper(Screen *parent);    /* GuiSnooper */
 /* ---- misc ---- */
 void gui_save_options(Game *g);
 void gui_draw_string(const char *s, int x, int y, uint32_t color);    /* Gui.drawString (with shadow) */

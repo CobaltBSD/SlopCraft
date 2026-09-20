@@ -1,5 +1,5 @@
 /* advancements.h - net.minecraft.advancements for the integrated (single player) server: AdvancementManager (JSON files
- * from the client jar under assets/minecraft/advancements), AdvancementTreeNode layout, PlayerAdvancements progress
+ * from the default resources under assets/minecraft/advancements), AdvancementTreeNode layout, PlayerAdvancements progress
  * (<world>/advancements/<uuid>.json), CriteriaTriggers with the critereon predicates, AdvancementRewards, plus the client
  * side GuiScreenAdvancements and GuiToast / AdvancementToast.
  *
@@ -110,6 +110,10 @@ void adv_recipe_book_set_settings(int gui_open, int filtering);   /* CPacketReci
  * of the player NBT. Read clears the book first; names CraftingManager does not know are dropped like vanilla. */
 Nbt *adv_recipe_book_write(const char *name);
 void adv_recipe_book_read(const Nbt *tag);
+/* multiplayer (NetHandlerPlayClient): a fresh RecipeBookClient on join, and SPacketRecipeBook (state 0 INIT, 1 ADD,
+ * 2 REMOVE; ids are CraftingManager.REGISTRY ids = 11 + crafting recipe index; shown only for INIT) */
+void adv_recipe_book_clear(void);
+void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *ids, int n, const int *shown, int m);
 
 /* ---------------------------------------------------------------- session */
 void advancements_load(Game *g);       /* <world>/advancements/<uuid>.json; resets progress first */
@@ -134,6 +138,9 @@ void adv_trigger_bred_animals(Player *p, Entity *parent, Entity *partner, Entity
 void adv_trigger_tame_animal(Player *p, Entity *animal);
 void adv_trigger_changed_dimension(Player *p, int from, int to);
 void adv_trigger_nether_travel(Player *p, double entered_x, double entered_y, double entered_z);
+/* EntityPlayerMP.enteredNetherPosition: 1 and the position while set (read / written with the player NBT) */
+int  adv_entered_nether(Player *p, double out[3]);
+void adv_set_entered_nether(Player *p, double x, double y, double z);
 void adv_trigger_construct_beacon(Player *p, int levels);
 void adv_trigger_used_ender_eye(Player *p, double stronghold_dist_sq);
 void adv_trigger_summoned_entity(Player *p, Entity *e);

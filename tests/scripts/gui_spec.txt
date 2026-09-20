@@ -1,0 +1,15 @@
+40 cmd gamemode 3
+50 mouse 427 155
+60 key 2
+70 shot spec1.png
+80 key 3
+90 shot spec2.png
+100 key 3
+110 shot spec3.png
+120 wheel -120
+130 shot spec4.png
+140 key 10
+150 key 10
+160 shot spec5.png
+400 shot spec6.png
+410 quit

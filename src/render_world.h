@@ -18,6 +18,43 @@ float rw_fov(World *w, Player *p, float partial, int use_setting);
 void rw_setup_camera(World *w, Player *p, float partial, int width, int height);
 void rw_render_sky(World *w, Player *p, float partial);
 void rw_render_clouds(World *w, Player *p, float partial);
-void rw_draw_selection(World *w, Player *p, const RayHit *hit, float partial);
+void rw_draw_selection(World *w, Player *p, const RayHit *hit, float partial);   /* checks isDrawBlockOutline itself */
+/* renderCloudsCheck: call with above = 0 before the terrain and above = 1 after the translucent layer */
+void rw_render_clouds_check(World *w, Player *p, float partial, int width, int height, int above);
+void rw_hurt_camera(Player *p, float partial);      /* EntityRenderer.hurtCameraEffect (render view entity) */
+void rw_apply_bobbing(Player *p, float partial);    /* EntityRenderer.applyBobbing (render view entity) */
+
+/* Minecraft.renderViewEntity: the entity the camera looks from. rw_set_view_entity(id) selects a spectated entity
+ * (0 = the player); rw_view_entity falls back to the player when that entity is missing or dead. */
+void    rw_set_view_entity(int id);
+/* single player: EntityPlayerMP.setSpectatingEntity (NULL = back to the player), the per-tick follow / sneak-to-stop,
+ * and the spectator's left click on an entity (returns 1 when it started spectating) */
+void    rw_spectate(Player *p, Entity *target);
+void    rw_spectate_tick(Player *p);
+int     rw_spectate_click(Player *p, Entity *target);
+int     rw_view_entity_id(void);
+Entity *rw_view_entity(Player *p);
+void    rw_view_pos(Player *p, float partial, double *x, double *y, double *z);   /* interpolated lastTickPos */
+float   rw_camera_eye_height(Player *p, float partial);   /* the -eye rw_setup_camera applies (getPositionEyes) */
+/* render_post.c: ShaderGroup for EntityRenderer.loadEntityShader (creeper / spider / enderman views, computed on the
+ * CPU from a glReadPixels of the finished world image and drawn back before the GUI) */
+void post_view_entity(const Entity *e);            /* Minecraft.setRenderViewEntity: loads on a change of entity */
+void post_load_entity_shader(const Entity *e);     /* EntityRenderer.loadEntityShader (NULL unloads) */
+void post_switch_use_shader(void);                 /* F4 */
+int  post_active(void);
+void post_apply(int width, int height);            /* ShaderGroup.render */
+/* GuiBossOverlay flags (1 darken sky, 2 end-boss music, 4 create fog) of the bars shown, set once per tick */
+void rw_set_boss_flags(int flags);
+/* DebugRenderer: F3+G (toggle returns the new state) and the per-frame draw after the selection box */
+int  rw_toggle_chunk_borders(void);
+int  rw_reduced_debug(World *w);                     /* Minecraft.isReducedDebug */
+void rw_render_debug(World *w, Player *p, float partial);
+/* EntityRenderer.displayItemActivation / renderItemActivation (the totem pop-up; rw_tick counts it down) */
+void rw_display_item_activation(const ItemStack *st);
+void rw_totem_activation(Entity *e);                  /* handleEntityStatus 35: only for the local player */
+void rw_render_item_activation(int scaled_w, int scaled_h, float partial);   /* after gui_begin_2d, before the HUD */
+/* EntityRenderer.lightmapUpdateNeeded: set by every rw_tick, cleared by rw_update_lightmap (renderWorld recomputes the
+ * lightmap on the first frame after each tick with that frame's partial tick) */
+int  rw_lightmap_update_needed(void);
 
 #endif

@@ -239,6 +239,66 @@ Nbt *nbt_set_string(Nbt *c, const char *name, const char *s) {
     Nbt *n = nbt_new(TAG_STRING, name); free(n->str); n->str = xstrdup(s); return nbt_add(c, n);
 }
 
+/* ---- java.util.HashMap iteration order (NBTTagCompound.tagMap) ---- */
+/* String.hashCode over the UTF-16 code units of a UTF-8 string */
+int32_t java_string_hash(const char *s) {
+    uint32_t h = 0;
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
+    while (*p) {
+        uint32_t cp;
+        if (*p < 0x80) cp = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) {
+            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            p += 4;
+        } else cp = *p++;
+        if (cp >= 0x10000) {
+            uint32_t v = cp - 0x10000;
+            h = h * 31u + (0xD800u + (v >> 10));
+            h = h * 31u + (0xDC00u + (v & 0x3FF));
+        } else {
+            h = h * 31u + cp;
+        }
+    }
+    return (int32_t)h;
+}
+
+/* Iteration order of a HashMap (default capacity 16, load factor 0.75) after inserting n distinct keys with the given
+ * hashCode()s in index order: writes the indices in iteration order to perm. The table size is replayed from the
+ * insertion history (putVal resizes when size exceeds the threshold, and treeifyBin resizes instead of treeifying
+ * while the table is smaller than 64); a bin keeps insertion order across resizes (resize splits bins stably). */
+void java_hashmap_order(const int32_t *hash, int n, int *perm) {
+    if (n <= 0) return;
+    uint32_t *spread = xmalloc(sizeof(uint32_t) * (size_t)n);
+    for (int i = 0; i < n; i++) spread[i] = (uint32_t)hash[i] ^ ((uint32_t)hash[i] >> 16);
+    int cap = 16, thr = 12;
+    int *cnt = xcalloc((size_t)cap, sizeof(int));
+    for (int i = 0; i < n; i++) {
+        int b = (int)(spread[i] & (uint32_t)(cap - 1));
+        int before = cnt[b]++;
+        int grow = 0;
+        /* putVal: a bin that already held 8 nodes -> treeifyBin, which resizes while the table is below 64 */
+        if (before >= 8 && cap < 64) { cap <<= 1; thr = cap / 4 * 3; grow = 1; }
+        if (i + 1 > thr) { cap <<= 1; thr = cap / 4 * 3; grow = 1; }   /* ++size > threshold */
+        if (grow) {
+            free(cnt);
+            cnt = xcalloc((size_t)cap, sizeof(int));
+            for (int k = 0; k <= i; k++) cnt[spread[k] & (uint32_t)(cap - 1)]++;
+        }
+    }
+    /* counting sort by bucket, stable */
+    int *start = xcalloc((size_t)cap + 1, sizeof(int));
+    for (int i = 0; i < n; i++) start[(spread[i] & (uint32_t)(cap - 1)) + 1]++;
+    for (int b = 0; b < cap; b++) start[b + 1] += start[b];
+    for (int i = 0; i < n; i++) perm[start[spread[i] & (uint32_t)(cap - 1)]++] = i;
+    free(start);
+    free(cnt);
+    free(spread);
+}
+
 /* ---- writing ---- */
 static void w8(Buf *b, uint8_t v) { buf_push(b, &v, 1); }
 static void w16(Buf *b, uint16_t v) { uint8_t t[2] = {(uint8_t)(v >> 8), (uint8_t)v}; buf_push(b, t, 2); }
@@ -278,14 +338,27 @@ static void write_payload(Buf *b, const Nbt *t) {
         w32(b, (uint32_t)t->count);
         for (int i = 0; i < t->count; i++) write_payload(b, t->children[i]);
         break;
-    case TAG_COMPOUND:
-        for (int i = 0; i < t->count; i++) {
-            w8(b, (uint8_t)t->children[i]->type);
-            wstr(b, t->children[i]->name);
-            write_payload(b, t->children[i]);
+    case TAG_COMPOUND: {
+        /* NBTTagCompound.write iterates its HashMap: the children (in insertion order here) come out in the map's
+         * bucket order. A compound read from a file vanilla wrote is already in that order and stays unchanged. */
+        int n = t->count, stack_perm[32];
+        int32_t stack_hash[32];
+        int *perm = n <= 32 ? stack_perm : xmalloc(sizeof(int) * (size_t)n);
+        int32_t *hash = n <= 32 ? stack_hash : xmalloc(sizeof(int32_t) * (size_t)n);
+        for (int i = 0; i < n; i++) hash[i] = java_string_hash(t->children[i]->name);
+        if (n > 1) java_hashmap_order(hash, n, perm);
+        else if (n == 1) perm[0] = 0;
+        for (int i = 0; i < n; i++) {
+            const Nbt *c = t->children[perm[i]];
+            w8(b, (uint8_t)c->type);
+            wstr(b, c->name);
+            write_payload(b, c);
         }
         w8(b, 0);
+        if (perm != stack_perm) free(perm);
+        if (hash != stack_hash) free(hash);
         break;
+    }
     default: break;
     }
 }

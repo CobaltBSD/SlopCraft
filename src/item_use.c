@@ -43,6 +43,8 @@ static void reset_active_hand(Player *p) {
     p->item_in_use_count = 0;
 }
 
+double java_math_random(void);   /* entity.c: the one shared Random behind java.lang.Math.random() */
+
 static void update_item_use(Player *p, ItemStack *st, int particles) {
     World *w = p->e.world;
     Entity *e = &p->e;
@@ -51,7 +53,9 @@ static void update_item_use(Player *p, ItemStack *st, int particles) {
     if (action == 1) {
         for (int i = 0; i < particles; i++) {
             float yaw = -e->rotationYaw * ((float)M_PI / 180.0f), pitch = -e->rotationPitch * ((float)M_PI / 180.0f);
-            double vx = ((double)jr_next_float(&w->rand) - 0.5) * 0.1, vy = jr_next_double(&w->rand) * 0.1 + 0.1, vz = 0.0;
+            /* EntityLivingBase.updateItemUse draws these from the ENTITY's Random, not world.rand; only the
+             * vertical velocity comes from Math.random(), which is a global Random of its own. */
+            double vx = ((double)jr_next_float(&e->rand) - 0.5) * 0.1, vy = java_math_random() * 0.1 + 0.1, vz = 0.0;
             /* rotatePitch then rotateYaw */
             double c = cos(pitch), s = sin(pitch);
             double ty = vy * c + vz * s, tz = vz * c - vy * s;
@@ -59,7 +63,9 @@ static void update_item_use(Player *p, ItemStack *st, int particles) {
             c = cos(yaw); s = sin(yaw);
             double tx = vx * c + vz * s; tz = vz * c - vx * s;
             vx = tx; vz = tz;
-            double px = ((double)jr_next_float(&w->rand) - 0.5) * 0.3, py = (double)(-jr_next_float(&w->rand)) * 0.6 - 0.3, pz = 0.6;
+            /* vanilla evaluates d (the y offset) before the x component of vec3d2, so the draws go in this order */
+            double py = (double)(-jr_next_float(&e->rand)) * 0.6 - 0.3;
+            double px = ((double)jr_next_float(&e->rand) - 0.5) * 0.3, pz = 0.6;
             c = cos(pitch); s = sin(pitch);
             ty = py * c + pz * s; tz = pz * c - py * s;
             py = ty; pz = tz;
@@ -70,7 +76,7 @@ static void update_item_use(Player *p, ItemStack *st, int particles) {
                                  st->id | (st->damage << 16));
         }
         world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.eat", SC_PLAYERS,
-                         0.5f + 0.5f * (float)jr_next_int_n(&w->rand, 2), (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f + 1.0f);
+                         0.5f + 0.5f * (float)jr_next_int_n(&e->rand, 2), (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
     }
 }
 
@@ -82,6 +88,10 @@ static void finish_item_use(Player *p) {
     World *w = p->e.world;
     Entity *e = &p->e;
     int action = item_use_action(st);
+    /* on a server's world the client runs the same onItemUseFinish, but every "!worldIn.isRemote" part (food and potion
+     * effects, milk's cure, the chorus teleport) and the null-player burp (WorldClient plays nothing for it; the server
+     * sends it) stay with the server */
+    int remote = w && w->is_remote;
     if (action == 1) {
         /* ItemFood.onItemUseFinish -> FoodStats.addStats(item, stack) */
         int heal = stack_food_heal(st);
@@ -89,15 +99,17 @@ static void finish_item_use(Player *p) {
         p->food.food_level = p->food.food_level + heal < 20 ? p->food.food_level + heal : 20;
         float nsat = p->food.saturation + (float)heal * sat * 2.0f;
         p->food.saturation = nsat < (float)p->food.food_level ? nsat : (float)p->food.food_level;
-        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.burp", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
-        entity_food_effects(e, st);
+        if (!remote) {
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.burp", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
+            entity_food_effects(e, st);
+        }
         int id = st->id;
         if (!p->is_creative) st->count--;   /* ItemFood shrinks unconditionally, but creative players cannot start eating */
         /* ItemSoup.onItemUseFinish returns a new bowl whatever was left of the stack */
         if (id == ITEM_MUSHROOM_STEW || id == ITEM_RABBIT_STEW || id == ITEM_BEETROOT_SOUP) { stack_free(st); *st = stack_make(ITEM_BOWL, 1, 0); }
     } else if (action == 2) {
         int id = st->id;
-        entity_potion_drink(e, st);
+        if (!remote) entity_potion_drink(e, st);
         if (!p->is_creative) {
             st->count--;
             int empty = id == ITEM_MILK_BUCKET ? ITEM_BUCKET : ITEM_GLASS_BOTTLE;
@@ -121,7 +133,14 @@ void player_update_active_hand(Player *p) {
         return;
     }
     if (p->item_in_use_count <= 25 && p->item_in_use_count % 4 == 0) update_item_use(p, st, 5);
-    if (--p->item_in_use_count <= 0) finish_item_use(p);
+    /* the countdown finishes the use only on the integrated server's side; a server's client waits for entity
+     * status 9 (player_item_use_finished) */
+    if (--p->item_in_use_count <= 0 && !(p->e.world && p->e.world->is_remote)) finish_item_use(p);
+}
+
+/* EntityPlayer.handleStatusUpdate(9) -> EntityLivingBase.onItemUseFinish (SPacketEntityStatus from the server) */
+void player_item_use_finished(Player *p) {
+    if (active_hand >= 0) finish_item_use(p);
 }
 
 /* EntityLivingBase.stopActiveHand (use key released) */

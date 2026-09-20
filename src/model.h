@@ -63,6 +63,8 @@ extern TextureAtlas g_block_atlas;
  * Call after blocks_init() and assets_init(). Does not require a GL context; upload separately. */
 int  models_init(void);
 void models_upload_atlas(int mipmap_levels);      /* requires GL context */
+void models_atlas_no_mipmap(void);                /* setBlurMipmap(false, false) on the atlas (binds it) */
+void models_restore_atlas_filter(void);           /* restoreLastBlurMipmap (binds the atlas) */
 void models_tick_animations(void);
 /* Item model with its "overrides" applied (ItemOverrideList); prop returns the named item property (IItemPropertyGetter)
  * for the stack being drawn, e.g. "pull", "angle", "time". item_props.c provides the getters. */

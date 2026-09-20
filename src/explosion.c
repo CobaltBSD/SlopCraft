@@ -11,6 +11,7 @@
 int world_entity_count(World *w);
 Entity *world_entity_at(World *w, int i);
 DamageSource ds_explosion(Entity *exploder);   /* combat.c */
+double ench_blast_reduction(Entity *e, double amount);   /* combat.c */
 
 typedef struct { int x, y, z; int32_t hash; int order; } EPos;
 
@@ -57,12 +58,40 @@ static int wither_can_destroy(int id) {
 /* exploder == null ? block.getExplosionResistance(null) : exploder.getExplosionResistance(explosion, world, pos, state).
  * Entity's default is the block's resistance / 5; EntityWitherSkull caps it at 0.8 for a blue (invulnerable) skull
  * on every block the wither may destroy. */
-static float exploder_resistance(Entity *exploder, const Block *b) {
+/* [entities] EntityMinecartTNT.getExplosionResistance / canExplosionDestroyBlock: an ignited TNT cart spares rails and
+ * the blocks under them (resistance 0, never destroyed) */
+static int is_rail_id(int id) { return id == 66 || id == 27 || id == 28 || id == 157; }
+static int tnt_cart_spares(World *w, Entity *exploder, int x, int y, int z, const Block *b) {
+    if (!exploder || !entity_is_type(exploder, "tnt_minecart") || entity_get_int(exploder, "minecart.fuse", -1) < 0) return 0;
+    return is_rail_id(b->id) || is_rail_id(BS_ID(world_get_state(w, x, y + 1, z)));
+}
+
+static float exploder_resistance(World *w, Entity *exploder, int x, int y, int z, const Block *b) {
     float f = b->resistance / 5.0f;
+    if (tnt_cart_spares(w, exploder, x, y, z, b)) return 0.0f;
     if (exploder && entity_is_type(exploder, "wither_skull") && entity_get_int(exploder, "wither_skull.invulnerable", 0) &&
         wither_can_destroy(b->id) && f > 0.8f)
         f = 0.8f;
     return f;
+}
+
+/* [entities] Explosion.getExplosivePlacedBy: a primed TNT's placer, a living exploder itself, else nobody */
+Entity *entity_tnt_placer(Entity *tnt);   /* entity.c */
+static Entity *explosive_placed_by(Entity *exploder) {
+    if (!exploder) return NULL;
+    if (exploder->kind == ENT_TNT) return entity_tnt_placer(exploder);
+    return entity_is_living(exploder) ? exploder : NULL;
+}
+
+/* [entities] the client random of NetHandlerPlayClient's Explosion.doExplosionB(true) (block particles) and the
+ * Explosion's own Random for fire (audit: both drew from World.rand, shifting the server's sequence) */
+static JRandom g_client_rand, g_fire_rand;
+static int g_rand_init;
+static void expl_rand_init(void) {
+    if (g_rand_init) return;
+    jr_seed(&g_client_rand, 0x5DEECE66DLL ^ 77777LL);
+    jr_seed(&g_fire_rand, 0x5DEECE66DLL ^ 99999LL);
+    g_rand_init = 1;
 }
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke) {
@@ -81,8 +110,8 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
                     int bx = floor_i(px), by = floor_i(py), bz = floor_i(pz);
                     BState s = world_get_state(w, bx, by, bz);
                     const Block *b = bs_block(s);
-                    if (b->material != &MAT_AIR) f -= (exploder_resistance(exploder, b) + 0.3f) * 0.3f;
-                    if (f > 0.0f) {
+                    if (b->material != &MAT_AIR) f -= (exploder_resistance(w, exploder, bx, by, bz, b) + 0.3f) * 0.3f;
+                    if (f > 0.0f && !tnt_cart_spares(w, exploder, bx, by, bz, b)) {   /* canExplosionDestroyBlock */
                         int32_t h = blockpos_hash(bx, by, bz);
                         int dup = 0;
                         for (int q = 0; q < n; q++) if (set[q].hash == h && set[q].x == bx && set[q].y == by && set[q].z == bz) { dup = 1; break; }
@@ -103,9 +132,12 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
     AABB area = aabb(floor_i(x - f2 - 1.0), floor_i(y - f2 - 1.0), floor_i(z - f2 - 1.0),
                      floor_i(x + f2 + 1.0), floor_i(y + f2 + 1.0), floor_i(z + f2 + 1.0));
     Vec3d center = v3d(x, y, z);
+    Entity *placer = explosive_placed_by(exploder);
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
         if (e == exploder || e->isDead || !aabb_intersects(e->bb, area)) continue;
+        /* [entities] Entity.isImmuneToExplosions: an invisible armor stand is skipped entirely */
+        if (e->type && entity_is_type(e, "armor_stand") && e->invisible) continue;
         double dist = sqrt((e->posX - x) * (e->posX - x) + (e->posY - y) * (e->posY - y) + (e->posZ - z) * (e->posZ - z)) / (double)f2;
         if (dist > 1.0) continue;
         double ex = e->posX - x, ey = e->posY + (double)e->eyeHeight - y, ez = e->posZ - z;
@@ -114,34 +146,58 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
         ex /= el; ey /= el; ez /= el;
         double density = world_block_density(w, center, e->bb);
         double impact = (1.0 - dist) * density;
-        /* DamageSource.causeExplosionDamage(explosion): "explosion.player" from getExplosivePlacedBy() (the exploder
-         * when it is an EntityLivingBase; a primed TNT's placer is not tracked, so TNT gives plain "explosion") */
-        DamageSource ds = ds_explosion(exploder && entity_is_living(exploder) ? exploder : NULL);
+        /* DamageSource.causeExplosionDamage(explosion): "explosion.player" from getExplosivePlacedBy() (a primed TNT's
+         * placer, a living exploder) */
+        DamageSource ds = ds_explosion(placer);
         entity_attack_from(e, &ds, (float)(int)((impact * impact + impact) / 2.0 * 7.0 * (double)f2 + 1.0));
-        if (e->kind == ENT_PLAYER && e->player && (e->player->game_type == 3 || (e->player->is_creative && e->player->is_flying))) continue;
-        e->motionX += ex * impact;
-        e->motionY += ey * impact;
-        e->motionZ += ez * impact;
+        if (e->kind == ENT_PLAYER && e->player) {
+            /* the client applies the SPacketExplosion knockback (unreduced) unless spectating or flying in creative */
+            if (e->player->game_type == 3 || (e->player->is_creative && e->player->is_flying)) continue;
+            e->motionX += (double)(float)(ex * impact);   /* SPacketExplosion carries floats */
+            e->motionY += (double)(float)(ey * impact);
+            e->motionZ += (double)(float)(ez * impact);
+            continue;
+        }
+        /* [entities] EnchantmentProtection.getBlastDamageReduction for living entities (audit: never applied) */
+        double push = entity_is_living(e) ? ench_blast_reduction(e, impact) : impact;
+        e->motionX += ex * push;
+        e->motionY += ey * push;
+        e->motionZ += ez * push;
     }
 
     /* ---- doExplosionB ---- */
     world_play_sound(w, NULL, x, y, z, "entity.generic.explode", SC_BLOCKS, 4.0f,
                      (1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f) * 0.7f);
-    world_spawn_particle(w, (size < 2.0f || !smoke) ? PT_EXPLOSION_LARGE : PT_EXPLOSION_HUGE, x, y, z, 1.0, 0.0, 0.0, 0);
+    /* [entities] the client's Explosion (SPacketExplosion, players within 64 blocks) always damagesTerrain: a big
+     * explosion shows EXPLOSION_HUGE even when the server's did not break blocks (then its block list is empty); its
+     * block particles use the client's World.rand (audit: LARGE for non-griefing explosions, particles from the server's
+     * World.rand) */
+    expl_rand_init();
+    int client = 0;
+    for (int i = 0; i < world_entity_count(w) && !client; i++) {
+        Entity *p = world_entity_at(w, i);
+        if (p->kind != ENT_PLAYER) continue;
+        double qx = p->posX - x, qy = p->posY - y, qz = p->posZ - z;
+        client = qx * qx + qy * qy + qz * qz < 4096.0;
+    }
+    if (client) world_spawn_particle(w, size < 2.0f ? PT_EXPLOSION_LARGE : PT_EXPLOSION_HUGE, x, y, z, 1.0, 0.0, 0.0, 0);
     if (smoke) {
         for (int i = 0; i < n; i++) {
             int bx = set[i].x, by = set[i].y, bz = set[i].z;
             BState s = world_get_state(w, bx, by, bz);
             const Block *b = bs_block(s);
-            double px = (float)bx + jr_next_float(&w->rand), py = (float)by + jr_next_float(&w->rand), pz = (float)bz + jr_next_float(&w->rand);
-            double dx = px - x, dy = py - y, dz = pz - z;
-            double d = (double)(float)sqrt(dx * dx + dy * dy + dz * dz);
-            dx /= d; dy /= d; dz /= d;
-            double scale = 0.5 / (d / (double)size + 0.1);
-            scale *= (double)(jr_next_float(&w->rand) * jr_next_float(&w->rand) + 0.3f);
-            dx *= scale; dy *= scale; dz *= scale;
-            world_spawn_particle(w, PT_EXPLOSION_NORMAL, (px + x) / 2.0, (py + y) / 2.0, (pz + z) / 2.0, dx, dy, dz, 0);
-            world_spawn_particle(w, PT_SMOKE_NORMAL, px, py, pz, dx, dy, dz, 0);
+            if (client) {
+                JRandom *cr = &g_client_rand;
+                double px = (float)bx + jr_next_float(cr), py = (float)by + jr_next_float(cr), pz = (float)bz + jr_next_float(cr);
+                double dx = px - x, dy = py - y, dz = pz - z;
+                double d = (double)(float)sqrt(dx * dx + dy * dy + dz * dz);
+                dx /= d; dy /= d; dz /= d;
+                double scale = 0.5 / (d / (double)size + 0.1);
+                scale *= (double)(jr_next_float(cr) * jr_next_float(cr) + 0.3f);
+                dx *= scale; dy *= scale; dz *= scale;
+                world_spawn_particle(w, PT_EXPLOSION_NORMAL, (px + x) / 2.0, (py + y) / 2.0, (pz + z) / 2.0, dx, dy, dz, 0);
+                world_spawn_particle(w, PT_SMOKE_NORMAL, px, py, pz, dx, dy, dz, 0);
+            }
             if (b->material == &MAT_AIR) continue;
             /* canDropFromExplosion (false only for TNT), then the block's own dropBlockAsItemWithChance(1/size, 0):
              * crop and stem seeds, leaves' saplings and apples, bed and banner items from the tile, ore and spawner
@@ -149,15 +205,16 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
             if (b->id != ID_TNT) block_drop_as_item_with_chance(b, w, bx, by, bz, s, 1.0f / size, 0);
             world_set_state(w, bx, by, bz, BS_AIR, 3);
             if (b->id == ID_TNT) {
-                /* BlockTNT.onExplosionDestroy: short random fuse */
-                void entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter);
-                entity_spawn_tnt(w, bx + 0.5, by, bz + 0.5, exploder);
+                /* BlockTNT.onExplosionDestroy: a primed TNT with the explosion's placer and a 10..29 tick fuse, no
+                 * sound (audit: fuse 80, the primed sound, the exploder itself as igniter) */
+                void entity_spawn_tnt_chain(World *w, double x, double y, double z, Entity *placer);
+                entity_spawn_tnt_chain(w, bx + 0.5, by, bz + 0.5, placer);
             }
         }
     }
     if (fire) {
-        JRandom r;
-        jr_seed(&r, jr_next_long(&w->rand));
+        JRandom r = g_fire_rand;   /* Explosion.random: new Random() per explosion */
+        jr_seed(&g_fire_rand, jr_next_long(&g_fire_rand));
         for (int i = 0; i < n; i++) {
             int bx = set[i].x, by = set[i].y, bz = set[i].z;
             if (blk_material(world_get_state(w, bx, by, bz)) != &MAT_AIR) continue;

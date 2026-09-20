@@ -117,6 +117,7 @@ struct Entity {
     BState fallTile;
     int fuse;
     struct Player *player; /* non-NULL for ENT_PLAYER */
+    char *item_owner, *item_thrower;   /* EntityItem.owner / thrower (player names, NULL = none) */
 
     /* ---- entity system extension (all zero for entities created the old way) ---- */
     const EntityType *type;       /* NULL only for players */
@@ -138,6 +139,12 @@ struct Entity {
     void *data;                   /* per-type state, type->data_size bytes */
     int chunk_x, chunk_z;         /* chunk the entity was last saved into / tracked in */
     int in_tick;
+    /* EntityTrackerEntry for the local player (entity.c): 0 not sent, 1 sent to the client, 2 still tracked by the server
+     * but removed on the client by an SPacketCollectItem (a partly picked-up item stays invisible until it is re-sent);
+     * where it was last tested */
+    int tracked, track_init;
+    double track_x, track_y, track_z;
+    int first_update_done;        /* !Entity.firstUpdate: set at the end of the first entity_base_update */
 
     /* ---- multiplayer client state (entity_net.c) ---- */
     int64_t server_pos_x, server_pos_y, server_pos_z;   /* Entity.serverPosX.. (EntityTracker fixed point, x * 4096) */
@@ -181,6 +188,9 @@ void    entity_set_dead(Entity *e);                       /* Entity.setDead */
 void    entity_free(Entity *e);                           /* frees a non-player entity not in any list */
 int     world_entity_count(World *w);
 Entity *world_entity_at(World *w, int i);
+/* EntityTracker: 1 when the integrated server has sent e to the local client (always 1 in a remote world and for
+ * players); renderers skip entities that are not tracked (range by class, capped by the view distance) */
+int     entity_client_tracked(const Entity *e);
 Entity *world_entity_by_id(World *w, int id);
 void    world_remove_dead_entities(World *w);
 void    world_free_entities(World *w);                    /* frees all non-player entities */
@@ -257,11 +267,22 @@ int    entity_can_see(Entity *e, Entity *other);      /* canEntityBeSeen */
 void   entity_play_sound(Entity *e, const char *sound, float volume, float pitch);
 void   entity_drop_item(Entity *e, ItemStack stack, float y_offset);  /* entityDropItem (takes ownership) */
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
+/* EntityItem.setOwner (only that player may pick it up until 10 s before it despawns; CommandGive's leftovers) and
+ * setThrower (EntityPlayer.dropItem with traceItem: the Q key); both saved as "Owner" / "Thrower". NULL clears. */
+void    entity_item_set_owner(Entity *item, const char *name);
+void    entity_item_set_thrower(Entity *item, const char *name);
+/* EntityLivingBase.onItemPickup(item / arrow / XP orb, amount): the SPacketCollectItem the local client gets while it
+ * tracks the collected entity - the pickup sound at the entity (client Random) and the ParticleItemPickup flying to
+ * the collector. Call before the collected entity is marked dead. */
+void    entity_on_item_pickup(Entity *collector, Entity *collected, int amount);
 /* Facing that a placer looks toward for piston-like placement (EnumFacing.getDirectionFromEntityLiving) */
 Facing entity_direction_from_living(int x, int y, int z, const Entity *placer);
 /* riding */
 int    entity_start_riding(Entity *e, Entity *vehicle, int force);
 void   entity_dismount(Entity *e);
+/* Entity.turn tail: ridingEntity.applyOrientationToEntity(this) (a boat keeps its rider within 105 degrees); call
+ * after the mouse turned a riding player */
+void   entity_apply_orientation(Entity *vehicle, Entity *passenger);
 /* the inventory key while riding: AbstractHorse.openGUI (or OPEN_INVENTORY to a server); 0 if not an AbstractHorse */
 int    horse_open_inventory(Entity *horse, Entity *player);
 void   entity_remove_passengers(Entity *e);
@@ -319,6 +340,7 @@ void  player_attack_entity(struct Player *p, Entity *target);          /* attack
 void  entity_death_message(Entity *e, char *out, size_t n);
 void  entity_display_name(Entity *e, char *out, size_t n);            /* Entity.getDisplayName, plain text */
 void  combat_set_player_name(const char *name);                       /* local player's name in messages (default: net username / "Player") */
+const char *entity_player_name(const Entity *player);                 /* EntityPlayer.getName */
 void  combat_clear_death_message(Entity *e);                          /* call on respawn */
 /* EntityPlayer.getCooldownTracker (CooldownTracker): ender pearl 20, chorus fruit 20, shield 100 after an axe hit.
  * Ticked by entity_player_tick_extras. fraction = remaining share of the cooldown (1 -> 0), as Item's "cooldown" property. */
@@ -538,6 +560,10 @@ Entity *entity_create_by_legacy_id(World *w, int type_id, int object_data);
 void  entity_apply_metadata(Entity *e, int index, int type, const uint8_t *data, size_t len);
 /* SPacketEntityEquipment: slot = EQ_* (EntityEquipmentSlot ordinal); takes ownership of stack */
 void  entity_set_equipment(Entity *e, int slot, ItemStack stack);
+/* Entity.replaceItemInInventory for a non-player entity (/replaceitem entity): slot is the command's slot number (98 / 99
+ * hands, 100..103 armour, 300..307 villager inventory, 400 saddle, 401 horse armour / llama carpet, 499 chest, 500..514
+ * chest slots). Returns 1 and takes ownership of st when stored, 0 (st untouched) when the entity refuses it. */
+int   entity_replace_item_in_inventory(Entity *e, int slot, ItemStack st);
 /* inverse of entity_get_int / entity_get_float for the keys a type supports; 1 if handled. set_stack takes ownership
  * on success (e.g. "item_frame.item", "firework.item", "thrown.item"). */
 int   entity_set_int(Entity *e, const char *key, int value);

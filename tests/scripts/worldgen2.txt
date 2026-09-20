@@ -1,0 +1,28 @@
+3 cmd /gamemode spectator
+4 cmd /time set 6000
+5 cmd /gamerule doDaylightCycle false
+6 cmd /tp 100 130 -170
+7 look 0 40
+200 mouse 427 155
+201 down 0
+202 up 0
+215 shot wg_mesa.png
+216 cmd /tp 256 150 150
+217 look 0 45
+400 mouse 427 155
+401 down 0
+402 up 0
+415 shot wg_mesaplateau.png
+416 cmd /tp 1304 90 760
+417 look 0 50
+640 mouse 427 155
+641 down 0
+642 up 0
+655 shot wg_monument.png
+656 cmd /tp -1032 110 600
+657 look 0 45
+880 mouse 427 155
+881 down 0
+882 up 0
+895 shot wg_mansion.png
+896 quit

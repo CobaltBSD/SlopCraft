@@ -1,0 +1,10 @@
+40 cmd gamemode 0
+42 mouse 427 155
+50 pickup 4
+51 shot pop1.png
+60 shot pop2.png
+70 open error
+80 shot err.png
+90 key 1
+100 shot err2.png
+110 quit
