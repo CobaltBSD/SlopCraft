@@ -1,7 +1,12 @@
 /* render_chunks.c - chunk section meshes (RenderGlobal / ViewFrustum / RenderChunk / ChunkRenderDispatcher in 1.12.2)
  * for OpenGL 1.1: per 16^3 section and RenderLayer a client-side interleaved T2F_C4UB_V3F array (positions relative
  * to the section origin) plus per-vertex base colour and lightmap coordinates used to recolour on the CPU when the
- * lightmap changes.
+ * lightmap changes. Uploaded once per rebuild through ARB_vertex_buffer_object where the driver has it.
+ *
+ * Meshes are built on a pool of chunk batcher threads, as vanilla's ChunkRenderDispatcher does; chunks_update is
+ * RenderGlobal.updateChunks and only collects finished work and queues more. A worker reads the live world through
+ * a WorldChunkView (the ChunkCache equivalent) and touches nothing the game thread can resize or free - see the
+ * batcher section below for what that costs and why each part of it is needed.
  *
  * Coordinate convention for chunks_draw_layer: the caller's modelview must contain only the camera rotation (camera at
  * the origin, like vanilla's RenderGlobal); each section is drawn with glTranslatef(origin - camera). The Frustum

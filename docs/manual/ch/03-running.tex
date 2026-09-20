@@ -19,6 +19,7 @@ override both halves, which is how the test worlds under \src{build/testgame} ar
 \texttt{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: found next to the executable) \\
 \texttt{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
 \texttt{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
+\texttt{--username NAME}       & the session name sent when joining a server (default \texttt{Player}), as \java{net.minecraft.client.main.Main} takes it from the launcher \\
 \texttt{--world NAME}          & open a save immediately instead of the main menu \\
 \texttt{--new-world NAME SEED} & create a world and open it \\
 \texttt{--exec "/command"}     & run a command after the world loads (repeatable) \\
@@ -38,8 +39,11 @@ override both halves, which is how the test worlds under \src{build/testgame} ar
 \midrule
 \endhead
 \texttt{SC\_PROFILE=1}       & log a per-frame timing breakdown every 20 frames \\
+\texttt{SC\_PROFILE\_CPU=1}  & with \texttt{SC\_PROFILE}, leave out the \texttt{glFinish} calls, so the buckets measure
+                               what the CPU spends submitting rather than what the GPU spends drawing \\
 \texttt{SC\_NO\_OCCLUSION=1} & disable VisGraph occlusion culling (\S\ref{sec:culling}) \\
 \texttt{SC\_NO\_FACEGROUPS=1}& disable back-facing quad group skipping (\S\ref{sec:culling}) \\
+\texttt{SLOPCRAFT\_USERNAME} & fallback for \texttt{--username} \\
 \texttt{SC\_PLEDGE=1}        & OpenBSD: restrict the process with \texttt{pledge(2)} \\
 \bottomrule
 \end{longtable}

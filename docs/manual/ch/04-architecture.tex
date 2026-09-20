@@ -3,9 +3,30 @@
 
 \section{Shape of the program}
 
-The client is a single process with one simulation thread and, when a device is available, one audio thread. There
-is no server/client split: the world is simulated in the same process that draws it, and the multiplayer path
-replaces the simulation with packets from a remote server rather than running alongside it.
+The client is a single process. One thread simulates and draws; the others do work that must not sit in a frame:
+one audio thread when a device is available (\src{audio\_win32.c} / \src{audio\_alsa.c}), one chunk writer
+(\src{region.c}), and a pool of chunk batcher threads that build section meshes (\src{render\_chunks.c},
+Chapter~\ref{ch:rendering}). Everything else --- world ticks, generation, entity updates, all of the GL calls ---
+belongs to the one simulation thread. There is no server/client split: the world is simulated in the same process
+that draws it, and the multiplayer path replaces the simulation with packets from a remote server rather than
+running alongside it.
+
+\begin{longtable}{@{}p{0.26\linewidth}p{0.66\linewidth}@{}}
+\toprule
+\textbf{Thread} & \textbf{Owns} \\
+\midrule
+\endhead
+simulation & the world, every registry, the GL context, and the chunk hash \\
+chunk batcher ($\times n$) & section mesh building; reads the world only through a \texttt{WorldChunkView} \\
+chunk writer & serialised chunks and region file I/O \\
+audio & the waveOut / ALSA ring, pulling from the mixer \\
+\bottomrule
+\end{longtable}
+
+\noindent The rule at every one of those boundaries is the same: a worker never mutates the world and never touches
+a structure the simulation thread can resize or free. Where vanilla can be careless because the garbage collector
+keeps objects alive --- \java{ChunkCache} holding live \java{Chunk} references across a mesh build is the obvious
+case --- this client has to make the lifetime explicit instead.
 
 \src{src/game.c} holds the main loop, a direct port of \java{Minecraft.runGameLoop}. Each iteration:
 
@@ -69,19 +90,31 @@ represent in four bits is never written.
 
 \section{Ticking and the world}
 
-\src{world.c} holds chunks in a hash table keyed by chunk coordinates. A tick runs, in vanilla's order: weather,
-time, scheduled block updates, random ticks in the chunks around the player, entity updates, tile entity updates,
-then particles and the lightmap. Lighting is vanilla's flood fill (\java{World.checkLightFor} and
-\java{relightBlock}), computed on the simulation thread as blocks change.
+\src{world.c} holds chunks in a hash table keyed by chunk coordinates. A tick runs, in vanilla's order: the two
+light passes of \java{WorldServer.updateBlocks} (\java{Chunk.enqueueRelightChecks} and \java{Chunk.onTick},
+Chapter~\ref{ch:blocks}), weather, time, scheduled block updates, random ticks in the chunks around the player,
+entity updates, tile entity updates, then particles and the lightmap. Lighting is vanilla's flood fill
+(\java{World.checkLightFor} and \java{relightBlock}), computed on the simulation thread as blocks change.
+
+The hash table is the simulation thread's, and \texttt{chunk\_insert} grows it by rehashing --- which frees the
+bucket array and rewrites every chunk's \texttt{hash\_next}. A batcher thread must therefore never walk it, so a
+mesh build reads the world through a \texttt{WorldChunkView}: the $3\times3$ columns it is allowed to see, resolved
+by the simulation thread before the build is queued, with anything outside reading as unloaded. That is what
+vanilla's \java{ChunkCache} is, and \java{ChunkCache.getBlockState} likewise answers air outside its array. Two
+consequences follow, both handled in \src{world.c}: a chunk cannot be freed while a build that named it is in
+flight (\texttt{world\_chunk\_render\_ref} pins it, and an unload waits on a pending list until the batcher is
+idle), and a worker must never enter the \java{GenLayer} stack, which has one shared scratch arena --- so a chunk's
+biomes are all resolved up front by \texttt{world\_ensure\_biomes}.
 
 Chunk loading and saving are bounded in time rather than in count, which is a deliberate difference:
 
 \begin{deviation}{chunk loading and autosave are time-budgeted}
 Vanilla's integrated server loads, generates and saves chunks on its own thread, so the client's frame rate is only
-indirectly affected. Here that work happens on the one thread, so it is capped: chunk loading runs at most once per
-rendered frame with a 10\,ms budget, and the autosave sweeps the chunk table a few milliseconds at a time across
-successive ticks instead of writing every loaded chunk at once. The visible effect is that terrain appears slightly
-later when flying fast, in exchange for a steady frame rate.
+indirectly affected. Meshing has its own threads here (Chapter~\ref{ch:rendering}), but generation does not: it
+runs on the simulation thread, so it is capped instead. Chunk loading runs at most once per rendered frame with a
+10\,ms budget, and the autosave sweeps the chunk table a few milliseconds at a time across successive ticks rather
+than writing every loaded chunk at once; only the serialised bytes go to the writer thread. The visible effect is
+that terrain appears slightly later when flying fast, in exchange for a steady frame rate.
 \end{deviation}
 
 \section{Multiplayer}

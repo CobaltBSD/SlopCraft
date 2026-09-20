@@ -1,5 +1,11 @@
 /* world.c - World / Chunk / WorldServer core: chunk cache, block access, heightmaps, lighting,
- * neighbour notification, scheduled and random ticks, redstone queries, collision and ray tracing. */
+ * neighbour notification, scheduled and random ticks, redstone queries, collision and ray tracing.
+ *
+ * Everything here belongs to the game thread, with one exception: the chunk mesher reads it from the batcher
+ * threads (render_chunks.c). That reading is confined to a WorldChunkView - the ChunkCache equivalent, a 3x3 block
+ * of columns resolved here before a build is queued - so a worker never walks the chunk hash, which chunk_insert
+ * rehashes in place, and never enters the generator, whose GenLayer stack has one shared arena. The lifetime half
+ * is world_chunk_render_ref and the pending-free list. */
 #include "world.h"
 #include "dragon_fight.h"
 #include "platform.h"   /* plat_time for the chunk loading budget */

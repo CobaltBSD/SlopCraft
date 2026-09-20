@@ -43,8 +43,21 @@ player list, the play handler, the chunk map, the entity tracker, the server-sid
 and the operator and ban lists --- is not written yet. \src{src/server.h} lists the files each part belongs in.
 \end{deviation}
 
-\begin{deviation}{single-threaded simulation}
-Chunk meshing, world generation and saving run on the main thread under time budgets rather than on worker threads.
+\begin{deviation}{no integrated server thread}
+Vanilla runs the whole integrated server on its own thread, so loading and generating chunks never costs the client
+a frame. Here only the work with a clean boundary has been moved off: section meshes go to the chunk batcher and
+serialised chunks to the writer, both as vanilla does. World generation stays on the simulation thread and is
+time-budgeted instead --- at most one pass per rendered frame with a 10\,ms cap --- so heavy terrain streaming shows
+up as terrain arriving later rather than as a stutter.
+\end{deviation}
+
+\begin{deviation}{audio and mouse latency depend on the session}
+Neither is the client's to fix. A sound reaches the mixer about 1\,ms after it is played, or 13\,ms the first time
+while its Ogg is decoded, and the output ring adds 93\,ms; anything beyond that belongs to the host's audio stack,
+and in a remote desktop session the only device is ``Remote Audio'' whose redirection buffers far more than this
+does. Likewise a mouse that reports an absolute position rather than a delta --- remote desktop, a virtual machine,
+a tablet --- can only travel as far as the screen, so \src{platform\_win32.c} pulls the cursor back to the middle
+of the window before it reaches an edge and ignores the resulting jump.
 \end{deviation}
 
 \section{Per-system differences}

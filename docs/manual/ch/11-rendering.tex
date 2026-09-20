@@ -341,20 +341,52 @@ block change and light change through callbacks installed in \src{game.c}, which
 changed range grown by one block in every direction, like \java{RenderGlobal.\allowbreak{}markBlocksForUpdate}. Chunks that are
 loaded, generated or received from a server start with every section dirty.
 
-\rid{chunks_update} runs once per frame, before drawing. It first frees the meshes of every column farther than the
-render distance plus one, or whose chunk is no longer loaded. It then collects every section within the render
-distance that is unbuilt or dirty, provided all eight neighbouring chunks of its column are loaded, sorts them by the
-squared distance from the camera to their centres, and builds them nearest first until 8\,ms have passed. Empty
-sections cost nothing and are always built; at least one non-empty section is built per frame even when the budget is
-already spent.
+\rid{chunks_update} runs once per frame, before drawing, and is \java{RenderGlobal.updateChunks}: it collects what
+the batcher threads finished and queues more, but builds nothing itself.
 
-\begin{deviation}{chunk meshing runs on the main thread}
-Vanilla builds the sections within 24~blocks of the camera immediately and hands the rest to
-\java{ChunkRenderDispatcher}'s worker threads, uploading finished buffers in \java{updateChunks} within the frame's
-remaining time. Here all meshing happens on the one thread, nearest first, within an 8\,ms budget per frame. The
-visible effect is that after a large change --- joining a world, teleporting, flying fast --- distant sections appear
-over several frames rather than as fast as the worker threads can produce them.
-\end{deviation}
+\begin{enumerate}[nosep]
+  \item \textbf{Collect.} Finished meshes are swapped into their sections --- the old meshes freed, the vertex
+        buffers invalidated so they are re-uploaded --- and the chunk references the build held are dropped. A
+        dirty flag set while the build was running survives the swap, so the section is queued again. This is
+        \java{ChunkRenderDispatcher.runChunkUploads}, and it is the only part of meshing the simulation thread pays
+        for.
+  \item \textbf{Free.} Chunks unloaded earlier are released, but only at a moment when nothing is queued and
+        nothing is running, since a worker may still be reading one.
+  \item \textbf{Drop.} The meshes of every column farther than the render distance plus one, or whose chunk is no
+        longer loaded, are freed --- unless a build for that column is still in flight.
+  \item \textbf{Queue.} Every section within the render distance that is unbuilt or dirty, and whose column has all
+        eight neighbouring chunks loaded, is sorted by the squared distance from the camera to its centre and
+        pushed to the batcher nearest first. The queue is kept to a few jobs per thread: it is sorted once, the
+        camera keeps moving, and a deep queue would spend its time on sections the player has already left.
+\end{enumerate}
+
+\subsection{The chunk batcher}
+
+Building a section mesh is the single most expensive thing the renderer does, and vanilla does not do it on the
+thread that draws. \java{ChunkRenderDispatcher} starts one \java{ChunkRenderWorker} per core (clamped by a
+heap-derived cap); \java{updateChunks} only enqueues and uploads. This client does the same, with one thread per
+core less one, capped at eight, so the simulation thread and the chunk writer keep a core of their own.
+
+A worker takes the nearest queued job, builds into the job's own buffers, and puts it on the finished list; the
+mesh only becomes visible when the simulation thread swaps it in, so drawing never sees a half-built section. What
+a worker reads is the live world, uncopied, exactly as vanilla's \java{ChunkCache} does --- and what vanilla gets
+for free from the garbage collector has to be arranged here:
+
+\begin{itemize}[nosep]
+  \item a build names the $3\times3$ columns it may read and they are pinned for its lifetime; an unload that
+        lands meanwhile waits (Chapter~\ref{ch:architecture});
+  \item every lookup goes through that \texttt{WorldChunkView} rather than the chunk hash, which the simulation
+        thread rehashes in place;
+  \item biomes are resolved before the job is queued, because the \java{GenLayer} stack has one shared arena;
+  \item nothing in the build path keeps scratch between calls.
+\end{itemize}
+
+\noindent What remains shared is a block or a light value changing while a worker reads it. That is a torn read of
+a single value, it produces at worst one momentarily wrong quad in a section that is about to be rebuilt anyway,
+and it is the same race vanilla accepts.
+
+The measured effect on the simulation thread, at render distance 7 on the reference machine: chunk update time per
+frame fell from 2.6--7.8\,ms to 0.1--1.5\,ms, and from up to 7.8\,ms to 0.1--0.8\,ms while terrain streams in.
 
 \begin{deviation}{neighbour chunks required for meshing}
 Vanilla's workers postpone a distant section until the four chunks sharing its column's edges are loaded, but build

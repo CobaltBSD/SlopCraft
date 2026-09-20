@@ -3,12 +3,17 @@
 
 \section{The constraint}
 
-The renderer uses OpenGL 1.1 only, so it must stay usable on a software rasteriser. On the development machine that
-is Windows' ``GDI Generic'' implementation, which is slow enough to make every wasted pixel and every wasted vertex
-visible in a measurement. On OpenBSD with Mesa, the same code runs on llvmpipe or on a hardware driver through DRI.
+The renderer uses OpenGL 1.1 only --- plus \texttt{ARB\_vertex\_buffer\_object} when the driver has it --- so it
+must stay usable on a software rasteriser. The culling measurements below were taken on Windows' ``GDI Generic''
+implementation, which is slow enough to make every wasted pixel and every wasted vertex visible; the machine has
+since been driven by a hardware driver (an AMD RX~590 reporting OpenGL~4.6), where the same passes still help but
+the balance shifts, as the note under the table says. On OpenBSD with Mesa the same code runs on llvmpipe or on a
+hardware driver through DRI.
 
-Because there is no server thread, chunk loading, world generation and saving share the frame with rendering. Both
-are time-budgeted so they cannot stall a frame (Chapter~\ref{ch:architecture}).
+Because there is no server thread, chunk loading and world generation share the frame with rendering, and are
+time-budgeted so they cannot stall it (Chapter~\ref{ch:architecture}). The two jobs big enough to be worth a thread
+of their own have one: section meshes are built by the chunk batcher (Chapter~\ref{ch:rendering}) and chunks are
+written by \src{region.c}'s writer.
 
 \section{Two culling passes}
 \label{sec:culling}
@@ -40,7 +45,8 @@ by facing and whole groups are skipped on the CPU. The image is identical; only 
 
 \subsection{Measured effect}
 
-On the development machine, a wooded test world at render distance~16, measured with \texttt{SC\_PROFILE=1}:
+A wooded test world at render distance~16 on the ``GDI Generic'' software rasteriser, measured with
+\texttt{SC\_PROFILE=1}:
 
 \begin{longtable}{@{}lrr@{}}
 \toprule
@@ -60,7 +66,22 @@ work. Hardware drivers and llvmpipe shift that balance considerably.
 
 \section{Profiling}
 
-\texttt{SC\_PROFILE=1} logs a breakdown every 20 frames: chunk meshing (\texttt{update}), the solid, leaves and
+\texttt{SC\_PROFILE=1} logs a breakdown every 20 frames: the chunk update (\texttt{update}), the solid, leaves and
 cutout layers with their submitted quad counts, entities, sky and clouds, the remainder including the HUD and the
 buffer swap, and the time spent in world ticks. A frame rate that alternates between smooth and very slow usually
-shows up as a large \texttt{ticks} figure, which points at chunk generation or saving rather than at drawing.
+shows up as a large \texttt{ticks} figure, which points at chunk generation rather than at drawing. \texttt{update}
+is now only the collect-and-queue half of meshing (Chapter~\ref{ch:rendering}), so it should sit well under a
+millisecond; if it does not, the batcher is finishing work faster than the frame can take it.
+
+By default each bucket ends with a \texttt{glFinish}, so the GPU time lands in the bucket that caused it. That
+serialises the pipeline and lowers the overall frame rate, which is why the calls are made only under
+\texttt{SC\_PROFILE}. \texttt{SC\_PROFILE\_CPU=1} leaves them out when the question is what the CPU is submitting.
+
+\section{Things that are not the client's to fix}
+
+Two measurements are worth keeping in mind before chasing a frame rate. With vsync on, the swap is paced by the
+display --- and in a remote desktop session that pacing is the session's, not the monitor's: the same build, same
+world, back to back, gave 29\,fps with \texttt{enableVsync:true} and 55--78\,fps with it off. And audio latency
+below the mixer belongs to the host: the client puts a sound into the mix about 1\,ms after it is played (13\,ms
+the first time, while its Ogg is decoded) and the output ring adds 93\,ms, but a redirected ``Remote Audio'' device
+buffers far more than that on top. Shrinking the ring to compensate was tried and only produced breakup.

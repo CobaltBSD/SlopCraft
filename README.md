@@ -61,11 +61,16 @@ order recipes and advancements load in, as in the Java client). The root directo
     build/slopcraft                      # main menu; saves are in 1.12.2/saves, options in 1.12.2/options.txt
     build/slopcraft --world "My World"   # load a save directly
 
+`--username NAME` sets the name sent when joining a server (default `Player`), the same argument
+`net.minecraft.client.main.Main` takes from the launcher; `SLOPCRAFT_USERNAME` is a fallback. A server that knows
+your account under a different spelling will refuse the default.
+
 Useful developer flags: `--gamedir DIR` (use another game directory), `--new-world NAME SEED`,
 `--exec "/command"`, `--script FILE` (frame-timed input: `key`, `down`, `up`, `look`, `cmd`, `shot`, `quit`),
 `--frames N --screenshot out.png`.
 
-Environment variables: `SC_PROFILE=1` prints a per-frame timing breakdown, `SC_NO_OCCLUSION=1` disables the
+Environment variables: `SC_PROFILE=1` prints a per-frame timing breakdown (`SC_PROFILE_CPU=1` alongside it drops
+the `glFinish` calls, so the buckets measure CPU submission instead of GPU time), `SC_NO_OCCLUSION=1` disables the
 VisGraph occlusion culling, `SC_NO_FACEGROUPS=1` disables back-face group skipping (both for comparison), and
 `SC_PLEDGE=1` is described above.
 
@@ -83,10 +88,20 @@ above every selected pack and never appears in the resource pack screen, as in v
 
 ## Performance
 
-The renderer targets OpenGL 1.1, so it runs on software rasterisers (the development machine has only Windows'
-"GDI Generic" GL). Two culling passes keep that usable: vanilla's VisGraph flood fill skips sections sealed off
+The renderer targets OpenGL 1.1, plus `ARB_vertex_buffer_object` when the driver offers it, so it still runs on a
+software rasteriser. Two culling passes keep that usable: vanilla's VisGraph flood fill skips sections sealed off
 from the camera, and each section's quads are grouped by facing so groups pointing away from the camera are never
-submitted. Together they cut the development machine's frame time about three-fold.
+submitted. Measured on Windows' "GDI Generic" GL, together they cut frame time about three-fold.
+
+Section meshes are built on a pool of chunk batcher threads, as vanilla's `ChunkRenderDispatcher` does, leaving the
+game thread only the upload: chunk update time per frame is 0.1–1.5 ms instead of 2.6–7.8 ms. World generation is
+still on the game thread under a 10 ms per-frame budget, so heavy terrain streaming shows up as terrain arriving
+later rather than as a stutter.
+
+Two limits are not the client's: with vsync on, the swap is paced by the session (29 fps against 55–78 fps with it
+off, same build and world, in a remote desktop session), and audio latency below the mixer belongs to the host
+audio stack — the client reaches the mixer in about 1 ms and its output ring adds 93 ms, but a redirected "Remote
+Audio" device buffers far more on top.
 
 ## Tests
 
