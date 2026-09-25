@@ -24,6 +24,7 @@
 #include "crafting.h"
 #include "gui_enchant.h"
 #include "net.h"
+#include "server.h"
 #include "events.h"
 #include "particles.h"
 #include "scoreboard.h"
@@ -665,6 +666,8 @@ typedef struct Sender {
     int track_output;
     Nbt *stats_holder;     /* CommandResultStats owner when it is not the sender entity (command block, sign) */
     int no_stats;          /* setCommandStat does nothing (FunctionManager's game loop sender) */
+    int is_console;        /* MinecraftServer itself: sendMessage goes to the server log, not to a chat window */
+    ServerPlayer *remote;  /* an EntityPlayerMP on the other end of a connection: sendMessage is an SPacketChat */
 } Sender;
 
 typedef struct Cmd Cmd;
@@ -759,9 +762,35 @@ static const char *tr_va(const char *key, int n, va_list ap) {
     return tr_args(key, n, v);
 }
 
-/* ICommandSender.sendMessage. A command block captures the text as its LastOutput instead of printing it. */
+/* strips the section-sign formatting codes: the server console is not a chat window (vanilla's log4j appender
+ * does the same through TextComponent.getUnformattedText) */
+static const char *strip_codes(const char *text, char *out, size_t n) {
+    size_t o = 0;
+    for (const char *p = text; *p && o + 1 < n; ) {
+        if ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA7 && p[2]) { p += 3; continue; }
+        out[o++] = *p++;
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* ICommandSender.sendMessage. A command block captures the text as its LastOutput instead of printing it; the
+ * dedicated server's console sender writes it to the server log. */
 static void sender_message(Sender *s, const char *style, const char *text) {
     if (!s->feedback) return;
+    if (s->is_console) {
+        char plain[1024];
+        char joined[1024];
+        snprintf(joined, sizeof joined, "%s%s", style, text);
+        sv_log("%s", strip_codes(joined, plain, sizeof plain));
+        return;
+    }
+    if (s->remote) {
+        char joined[1024];
+        snprintf(joined, sizeof joined, "%s%s", style, text);
+        sv_send_chat_text(s->remote, joined, 1);    /* ChatType.SYSTEM */
+        return;
+    }
     if (!s->capture) { game_chat(s->g, "%s%s", style, text); return; }
     snprintf(s->capture, (size_t)s->capture_len, "%s%s", style, text);
 }
@@ -774,7 +803,37 @@ static void say_tr(Sender *s, const char *style, const char *key, int n, ...) {
     sender_message(s, style, t);
 }
 /* the local player's sendMessage (reaches the chat even from a muted wrapper, like EntityPlayerMP.sendMessage) */
-static void player_say(Sender *s, const char *style, const char *text) { game_chat(s->g, "%s%s", style, text); }
+static void player_say(Sender *s, const char *style, const char *text) {
+    if (s->remote) { char j[1024]; snprintf(j, sizeof j, "%s%s", style, text); sv_send_chat_text(s->remote, j, 1); return; }
+    if (s->is_console) { sender_message(s, style, text); return; }
+    game_chat(s->g, "%s%s", style, text);
+}
+
+/* Entity.sendMessage on a named player rather than on the sender: CommandMessage's "incoming" half and
+ * CommandMessageRaw both deliver to the player the command names (CommandMessage.java, CommandMessageRaw.java),
+ * not to whoever typed it. With one player in the world the two are the same; with a second, /tell and /tellraw
+ * went to the sender and the target heard nothing. */
+static void send_to_player(Sender *s, Player *p, const char *style, const char *text) {
+    char line[1200];
+    snprintf(line, sizeof line, "%s%s", style, text);
+    ServerPlayer *sp = g_server.running && p ? sv_player_of(&p->e) : NULL;
+    if (sp) { sv_send_chat_text(sp, line, 1); return; }
+    if (s->is_console) { sender_message(s, style, text); return; }
+    game_chat(s->g, "%s", line);
+}
+
+/* PlayerList.sendMessage: to every player on the server and the console. CommandBroadcast (/say) and CommandEmote
+ * (/me) end here; player_say above is EntityPlayer.sendMessage, which reaches one player. Routing /say through
+ * that meant it went back to whoever typed it and to nobody else - a second player on a LAN world or a dedicated
+ * server never saw it. */
+static void broadcast_say(Sender *s, const char *style, const char *text) {
+    if (!server_is_running()) { player_say(s, style, text); return; }
+    char line[1200];
+    snprintf(line, sizeof line, "%s%s", style, text);
+    char *json = sv_text_json(line);
+    sv_broadcast_chat_json(json, 1);      /* ChatType.SYSTEM, as PlayerList.sendMessage sends it */
+    free(json);
+}
 
 /* ---- GameRules ---- */
 enum { RULE_BOOL, RULE_NUM, RULE_FUNC, RULE_ANY };
@@ -841,7 +900,12 @@ static int is_player(const Entity *e) { return e && e->kind == ENT_PLAYER && e->
 
 /* Entity.getName (players: the profile name; custom name; else entity.<name>.name) */
 static const char *ent_name(const Entity *e) {
-    if (is_player(e)) return player_name();
+    /* with a server running there is more than one player, so the name comes from the player list rather than
+     * from the local session (EntityPlayerMP.getName is its GameProfile's) */
+    if (is_player(e)) {
+        ServerPlayer *sp = g_server.running ? sv_player_of(e) : NULL;
+        return sp ? sp->name : player_name();
+    }
     if (e->custom_name && e->custom_name[0]) return e->custom_name;
     char key[128];
     snprintf(key, sizeof key, "entity.%s.name", e->type && e->type->old_name ? e->type->old_name : "generic");
@@ -886,6 +950,19 @@ static void notify(X *x, int flags, const char *key, int n, ...) {
     Sender *s = x->s;
     if (s->broadcast && !s->is_player && s->g->player && s->w->info.allow_commands)
         game_chat(s->g, SECT "7" SECT "o%s", i18n_fmt("chat.type.admin", sender_name(s), msg));
+    /* ServerCommandManager.notifyListener: every *other* operator connected to the server sees the same gray
+     * italic chat.type.admin line. Nothing runs here in single player - g_server.running is only set once a world
+     * is shared to LAN or the dedicated server is up. */
+    if (g_server.running && rule_bool(s->w, "sendCommandFeedback")) {
+        ServerPlayer *from = s->entity ? sv_player_of(s->entity) : NULL;
+        char line[1200];
+        snprintf(line, sizeof line, SECT "7" SECT "o%s", i18n_fmt("chat.type.admin", sender_name(s), msg));
+        for (int i = 0; i < g_server.player_count; i++) {
+            ServerPlayer *sp = g_server.players[i];
+            if (sp == from || !sp->c || sp->perm_level < 1) continue;
+            sv_send_chat_text(sp, line, 1);   /* ChatType.SYSTEM */
+        }
+    }
     if (rule_bool(s->w, "logAdminCommands")) log_info("[%s: %s]", sender_name(s), msg);
     int feedback = s->is_logic ? s->track_output : rule_bool(s->w, "sendCommandFeedback");
     if (!(flags & 1) && feedback) say_raw(s, msg);
@@ -1010,6 +1087,10 @@ static void p_blockpos(X *x, char **a, int i, int center, int out[3]) {
 }
 
 /* World.isBlockLoaded */
+/* EntityPlayerMP.setPositionAndUpdate: a command that moves a player must tell that player's client where it is
+ * now, or the next CPacketPlayer undoes the move (server_players.c; a no-op for the host and in single player). */
+void server_sync_player_position(Entity *e);
+
 static int block_loaded(World *w, int x, int y, int z) {
     return y >= 0 && y < 256 && x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000 &&
            world_is_chunk_loaded(w, x >> 4, z >> 4);
@@ -1019,25 +1100,59 @@ static int block_loaded(World *w, int x, int y, int z) {
 static const Block *p_block(X *x, const char *s) {
     char rl[160];
     resloc(s, rl, sizeof rl);
-    const Block *b = !strncmp(rl, "minecraft:", 10) ? block_by_name(rl + 10) : NULL;
+    /* A mod block's registry name is its whole "<modid>:<name>", so a namespace that is not minecraft is looked
+     * up unstripped rather than refused. There is no such name with no mods loaded, so this still fails. */
+    const Block *b = !strncmp(rl, "minecraft:", 10) ? block_by_name(rl + 10) : block_by_name(rl);
     if (!b) xfail(x, "commands.give.block.notFound", 1, rl);
     return b;
 }
-static const char *block_rl(const Block *b) { char *r = ring(); snprintf(r, 128, "minecraft:%s", b->name); return r; }
-
-/* Block.getLocalizedName (through the block's item where there is one) */
-static const char *block_local_name(const Block *b) {
-    const Item *it = item_from_block(b);
+static const char *block_rl(const Block *b) {
     char *r = ring();
-    if (it) {
-        ItemStack st = stack_make(it->id, 1, 0);
-        gui_item_display_name(&st, r, 128);
-    } else {
-        char key[128];
-        snprintf(key, sizeof key, "tile.%s.name", b->translation_key);
-        const char *v = i18n(key);
-        snprintf(r, 128, "%s", v == key ? key : v);
-    }
+    snprintf(r, 128, strchr(b->name, ':') ? "%s" : "minecraft:%s", b->name);   /* a mod block carries its own namespace */
+    return r;
+}
+
+/* Block.getLocalizedName (Block.java:749): I18n.translateToLocal(getTranslationKey() + ".name") - the block's own
+ * key, not its item's - overridden by thirteen block classes, each with a fixed key of its own. The table is that
+ * list. Going through the block's item instead (Item.getItemFromBlock) answered Items.AIR for every block that has
+ * no ItemBlock - bed, cake, cauldron, the repeaters and comparators, and the rest - so /testforblock's failure
+ * message called them all "Air"; and a key the language file does not have (tile.bed.name, tile.stone.name) comes
+ * back unchanged, exactly as I18n.translateToLocal leaves it. */
+static const char *block_local_name(const Block *b) {
+    static const struct { const char *block, *key; } OVERRIDE[] = {
+        {"stone",                "tile.stone.stone.name"},              /* BlockStone.java:34 */
+        {"sponge",               "tile.sponge.dry.name"},               /* BlockSponge.java:37 */
+        {"sapling",              "tile.sapling.oak.name"},              /* BlockSapling.java:55 */
+        {"prismarine",           "tile.prismarine.rough.name"},         /* BlockPrismarine.java:34 */
+        {"skull",                "tile.skull.skeleton.name"},           /* BlockSkull.java:75 */
+        {"stone_slab2",          "tile.stoneSlab2.red_sandstone.name"}, /* BlockStoneSlabNew.java:41 */
+        {"double_stone_slab2",   "tile.stoneSlab2.red_sandstone.name"},
+        {"cobblestone_wall",     "tile.cobbleWall.normal.name"},        /* BlockWall.java:87 */
+        {"brewing_stand",        "item.brewingStand.name"},             /* BlockBrewingStand.java:50 */
+        {"flower_pot",           "item.flowerPot.name"},                /* BlockFlowerPot.java:53 */
+        {"unpowered_repeater",   "item.diode.name"},                    /* BlockRedstoneRepeater.java:38 */
+        {"powered_repeater",     "item.diode.name"},
+        {"unpowered_comparator", "item.comparator.name"},               /* BlockRedstoneComparator.java:53 */
+        {"powered_comparator",   "item.comparator.name"},
+        {"standing_banner",      "item.banner.white.name"},             /* BlockBanner.java:43 */
+        {"wall_banner",          "item.banner.white.name"},
+        /* BlockDoor.java:75: the block's own key with "tile" replaced by "item" */
+        {"wooden_door",          "item.doorOak.name"},
+        {"iron_door",            "item.doorIron.name"},
+        {"spruce_door",          "item.doorSpruce.name"},
+        {"birch_door",           "item.doorBirch.name"},
+        {"jungle_door",          "item.doorJungle.name"},
+        {"acacia_door",          "item.doorAcacia.name"},
+        {"dark_oak_door",        "item.doorDarkOak.name"},
+    };
+    char key[160];
+    key[0] = 0;
+    for (size_t i = 0; i < sizeof OVERRIDE / sizeof OVERRIDE[0]; i++)
+        if (!strcmp(b->name, OVERRIDE[i].block)) { snprintf(key, sizeof key, "%s", OVERRIDE[i].key); break; }
+    if (!key[0]) snprintf(key, sizeof key, "tile.%s.name", b->translation_key);
+    char *r = ring();
+    const char *v = i18n(key);
+    snprintf(r, 128, "%s", v == key ? key : v);
     return r;
 }
 
@@ -1266,7 +1381,9 @@ static int ent_has_tag(const Entity *e, const char *tag, int *any) {
 }
 
 /* the scoreboard entry of an entity (players by name, everything else by UUID) */
-static const char *score_entry(const Entity *e) { return is_player(e) ? player_name() : ent_uuid(e); }
+/* Scoreboard.getPlayerName: EntityPlayerMP's own GameProfile name (ent_name), not the local session's - with
+ * a server running every player would otherwise share one scoreboard entry, in memory and in scoreboard.dat. */
+static const char *score_entry(const Entity *e) { return is_player(e) ? ent_name(e) : ent_uuid(e); }
 
 typedef struct {
     char kind;
@@ -1535,9 +1652,33 @@ static Entity *sel_one(X *x, const char *str, int cls) {
     return n == 1 ? out[0] : NULL;
 }
 
+/* CommandBase.getPlayer's last resort: PlayerList.getPlayerByUsername. With a server running that is the server's
+ * player list; without one there is a single player and it answers to the session name. A command a served player
+ * typed must never reach the local client's EntityPlayerSP - a different Player, in a different World, on a
+ * different thread once the server has one (server.h). */
 static Entity *player_by_name(Sender *s, const char *name) {
+    if (g_server.running) {
+        ServerPlayer *sp = sv_player_by_name(name);
+        if (sp && sp->p) return &sp->p->e;
+        if (s->remote) return NULL;
+    }
     Player *p = s->g->player;
     return p && str_ieq(name, player_name()) ? &p->e : NULL;
+}
+
+/* server_send.c: the two one-player effect packets the commands below need (server_internal.h is the server's
+ * own header, so the prototypes are repeated here, as the rest of this file repeats them) */
+void sv_send_particles(ServerPlayer *sp, int type, int long_distance, double x, double y, double z,
+                       float ox, float oy, float oz, float speed, int count, const int *args, int nargs);
+void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z,
+                          float vol, float pitch);
+void sv_player_set_game_type(ServerPlayer *sp, int gt);   /* EntityPlayerMP.setGameType */
+
+/* the connection to send a one-player effect over, or NULL for the local client (which plays it itself) */
+static ServerPlayer *served_player(Player *p) {
+    if (!g_server.running || !p) return NULL;
+    ServerPlayer *sp = sv_player_of(&p->e);
+    return sp && sp->c ? sp : NULL;
 }
 static Entity *entity_by_uuid(World *w, int64_t most, int64_t least) {
     for (int i = 0; i < world_entity_count(w); i++) {
@@ -1662,13 +1803,17 @@ static int adv_crit_index(const Advancement *a, const char *c) {
     return -1;
 }
 static int adv_perform(Player *p, Advancement *a, int grant) {
+    /* the progress is the target player's own: its PlayerAdvancements when the server serves it, the local
+     * client's otherwise (advancements.h) */
     if (grant) {
-        if (adv_is_done(a)) return 0;
-        for (int i = 0; i < a->criteria_count; i++) if (!a->criteria[i].obtained) adv_grant(p, a, a->criteria[i].name);
+        if (adv_player_is_done(p, a)) return 0;
+        for (int i = 0; i < a->criteria_count; i++)
+            if (!adv_player_obtained(p, a, i, NULL)) adv_grant(p, a, a->criteria[i].name);
         return 1;
     }
-    if (!adv_has_progress(a)) return 0;
-    for (int i = 0; i < a->criteria_count; i++) if (a->criteria[i].obtained) adv_revoke(a, a->criteria[i].name);
+    if (!adv_player_has_progress(p, a)) return 0;
+    for (int i = 0; i < a->criteria_count; i++)
+        if (adv_player_obtained(p, a, i, NULL)) adv_revoke(a, a->criteria[i].name);
     return 1;
 }
 static void adv_collect_children(Advancement *a, Advancement ***l, int *n) {
@@ -1696,9 +1841,9 @@ static void c_advancement(X *x, int argc, char **argv) {
             if (argc != 3) { snprintf(key, sizeof key, "%s.%s.usage", base, mn); xfail(x, key, 0); }
             int n = 0;
             for (int i = 0; i < adv_count(); i++) n += adv_perform(p, adv_at(i), grant);
-            if (n == 0) { snprintf(key, sizeof key, "%s.%s.failed", base, mn); xfail(x, key, 1, player_name()); }
+            if (n == 0) { snprintf(key, sizeof key, "%s.%s.failed", base, mn); xfail(x, key, 1, ent_name(&p->e)); }
             snprintf(key, sizeof key, "%s.%s.success", base, mn);
-            notify(x, 0, key, 2, player_name(), S_int(n));
+            notify(x, 0, key, 2, ent_name(&p->e), S_int(n));
             return;
         }
         if (argc < 4) { snprintf(key, sizeof key, "%s.%s.usage", base, mn); xfail(x, key, 0); }
@@ -1706,9 +1851,9 @@ static void c_advancement(X *x, int argc, char **argv) {
         if (mode == 0 && argc == 5) {
             if (adv_crit_index(a, argv[4]) < 0) xfail(x, "commands.advancement.criterionNotFound", 2, a->id, argv[4]);
             int ok = grant ? adv_grant(p, a, argv[4]) : adv_revoke(a, argv[4]);
-            if (!ok) { snprintf(key, sizeof key, "%s.criterion.failed", base); xfail(x, key, 3, a->id, player_name(), argv[4]); }
+            if (!ok) { snprintf(key, sizeof key, "%s.criterion.failed", base); xfail(x, key, 3, a->id, ent_name(&p->e), argv[4]); }
             snprintf(key, sizeof key, "%s.criterion.success", base);
-            notify(x, 0, key, 3, a->id, player_name(), argv[4]);
+            notify(x, 0, key, 3, a->id, ent_name(&p->e), argv[4]);
             return;
         }
         if (argc != 4) { snprintf(key, sizeof key, "%s.%s.usage", base, mn); xfail(x, key, 0); }
@@ -1722,26 +1867,26 @@ static void c_advancement(X *x, int argc, char **argv) {
         int n = 0;
         for (int i = 0; i < ln; i++) n += adv_perform(p, l[i], grant);
         free(l);
-        if (n == 0) { snprintf(key, sizeof key, "%s.%s.failed", base, mn); xfail(x, key, 2, a->id, player_name()); }
+        if (n == 0) { snprintf(key, sizeof key, "%s.%s.failed", base, mn); xfail(x, key, 2, a->id, ent_name(&p->e)); }
         snprintf(key, sizeof key, "%s.%s.success", base, mn);
-        notify(x, 0, key, 3, a->id, player_name(), S_int(n));
+        notify(x, 0, key, 3, a->id, ent_name(&p->e), S_int(n));
         return;
     }
     if (strcmp(argv[0], "test")) xusage(x, "commands.advancement.usage");
     if (argc == 3) {
-        get_player(x, argv[1]);
+        Player *tp = get_player(x, argv[1]);
         Advancement *a = find_adv(x, argv[2]);
-        if (!adv_is_done(a)) xfail(x, "commands.advancement.test.advancement.notDone", 2, player_name(), a->id);
-        notify(x, 0, "commands.advancement.test.advancement.success", 2, player_name(), a->id);
+        if (!adv_player_is_done(tp, a)) xfail(x, "commands.advancement.test.advancement.notDone", 2, ent_name(&tp->e), a->id);
+        notify(x, 0, "commands.advancement.test.advancement.success", 2, ent_name(&tp->e), a->id);
         return;
     }
     if (argc != 4) xusage(x, "commands.advancement.test.usage");
-    get_player(x, argv[1]);
+    Player *tp = get_player(x, argv[1]);
     Advancement *a = find_adv(x, argv[2]);
     int ci = adv_crit_index(a, argv[3]);
     if (ci < 0) xfail(x, "commands.advancement.criterionNotFound", 2, a->id, argv[3]);
-    if (!a->criteria[ci].obtained) xfail(x, "commands.advancement.test.criterion.notDone", 3, player_name(), a->id, argv[3]);
-    notify(x, 0, "commands.advancement.test.criterion.success", 3, player_name(), a->id, argv[3]);
+    if (!adv_player_obtained(tp, a, ci, NULL)) xfail(x, "commands.advancement.test.criterion.notDone", 3, ent_name(&tp->e), a->id, argv[3]);
+    notify(x, 0, "commands.advancement.test.criterion.success", 3, ent_name(&tp->e), a->id, argv[3]);
 }
 
 /* ---- CommandBlockData ---- */
@@ -1825,9 +1970,9 @@ static void c_clear(X *x, int argc, char **argv) {
     int n = clear_matching(p, item, meta, max, tag);
     nbt_free(tag);
     set_stat(x->s, ST_ITEMS, n);
-    if (n == 0) xfail(x, "commands.clear.failure", 1, player_name());
-    if (max == 0) say_tr(x->s, "", "commands.clear.testing", 2, player_name(), S_int(n));
-    else notify(x, 0, "commands.clear.success", 2, player_name(), S_int(n));
+    if (n == 0) xfail(x, "commands.clear.failure", 1, ent_name(&p->e));
+    if (max == 0) say_tr(x->s, "", "commands.clear.testing", 2, ent_name(&p->e), S_int(n));
+    else notify(x, 0, "commands.clear.success", 2, ent_name(&p->e), S_int(n));
 }
 
 /* ---- CommandClone ---- */
@@ -2057,11 +2202,19 @@ static void c_gamemode(X *x, int argc, char **argv) {
     if (argc <= 0) xusage(x, "commands.gamemode.usage");
     int t = gamemode_arg(x, argv[0]);
     Player *p = argc >= 2 ? get_player(x, argv[1]) : sender_player(x);
-    player_set_game_type(p, t);
+    /* CommandGameMode calls EntityPlayerMP.setGameType, not the capabilities directly: that is what sends
+     * SPacketChangeGameState(3) and the player-list update. Setting the server player alone left the client on
+     * its old game_type - after /gamemode 1 the client was game_type 3 with is_creative 1 (the abilities packet
+     * does arrive), and player_click_block then refused to break anything. */
+    ServerPlayer *gsp = g_server.running ? sv_player_of(&p->e) : NULL;
+    if (gsp) sv_player_set_game_type(gsp, t);
+    else player_set_game_type(p, t);
     const char *mode = i18n(GAMEMODE_KEYS[t]);
-    if (rule_bool(x->s->w, "sendCommandFeedback")) player_say(x->s, "", i18n_fmt("gameMode.changed", mode));
+    /* CommandGameMode: entityPlayerMP.sendMessage(gameMode.changed) - to the player whose mode changed, which is
+     * not the sender when /gamemode names somebody else. */
+    if (rule_bool(x->s->w, "sendCommandFeedback")) send_to_player(x->s, p, "", i18n_fmt("gameMode.changed", mode));
     if (x->s->is_player && &p->e == x->s->entity) notify(x, 1, "commands.gamemode.success.self", 1, mode);
-    else notify(x, 1, "commands.gamemode.success.other", 2, player_name(), mode);
+    else notify(x, 1, "commands.gamemode.success.other", 2, ent_name(&p->e), mode);
 }
 static void c_defaultgamemode(X *x, int argc, char **argv) {
     if (argc <= 0) xusage(x, "commands.defaultgamemode.usage");
@@ -2175,7 +2328,17 @@ static void c_enchant(X *x, int argc, char **argv) {
 static Nbt *entity_nbt(Entity *e) {
     Nbt *t;
     if (is_player(e)) {
+        /* EntityPlayer.writeToNBT writes InventoryEnderChest, and player_save reads it out of gui_containers.c's
+         * single global - which is the local client's box. A player the server serves has its own (server.h), and
+         * server_window.c only swaps the two around server_players.c's own load and save, so reading here without
+         * the swap reported the host's ender chest for every player. Borrow the array the way bind does, and put
+         * the global back; nothing is copied deeply, so no stack changes owner. */
+        ItemStack *box = server_player_ender_items(e), *global = gui_ender_items();
+        ItemStack saved[27];
+        int swapped = box && global && box != global;
+        if (swapped) { memcpy(saved, global, sizeof saved); memcpy(global, box, sizeof saved); }
         t = player_save(e->player, NULL);
+        if (swapped) memcpy(global, saved, sizeof saved);
         ItemStack *h = player_held(e->player);
         if (!stack_empty(h)) nbt_add(t, stack_to_nbt(h, "SelectedItem"));
     } else {
@@ -2635,7 +2798,7 @@ static void c_give(X *x, int argc, char **argv) {
         shown.count = 1;
         if (!stack_empty(&shown)) drop_from_player(p, stack_copy(&shown), 2);
     }
-    notify(x, 0, "commands.give.success", 3, stack_text(&shown), S_int(n), player_name());
+    notify(x, 0, "commands.give.success", 3, stack_text(&shown), S_int(n), ent_name(&p->e));
     stack_free(&shown);
 }
 
@@ -2723,13 +2886,13 @@ static const char *sender_display(const Sender *s) {
 static void c_me(X *x, int argc, char **argv) {
     if (argc <= 0) xusage(x, "commands.me.usage");
     char *msg = chat_from_args(x, argc, argv, 0, !x->s->is_player);
-    player_say(x->s, "", i18n_fmt("chat.type.emote", sender_display(x->s), msg));
+    broadcast_say(x->s, "", i18n_fmt("chat.type.emote", sender_display(x->s), msg));
     free(msg);
 }
 static void c_say(X *x, int argc, char **argv) {
     if (argc <= 0 || !argv[0][0]) xusage(x, "commands.say.usage");
     char *msg = chat_from_args(x, argc, argv, 0, 1);
-    player_say(x->s, "", i18n_fmt("chat.type.announcement", sender_display(x->s), msg));
+    broadcast_say(x->s, "", i18n_fmt("chat.type.announcement", sender_display(x->s), msg));
     free(msg);
 }
 static void c_tell(X *x, int argc, char **argv) {
@@ -2737,7 +2900,7 @@ static void c_tell(X *x, int argc, char **argv) {
     Player *p = get_player(x, argv[0]);
     if (x->s->is_player && &p->e == x->s->entity) xfail(x, "commands.message.sameTarget", 0);
     char *msg = chat_from_args(x, argc, argv, 1, !x->s->is_player);
-    player_say(x->s, SECT "7" SECT "o", i18n_fmt("commands.message.display.incoming", sender_display(x->s), msg));
+    send_to_player(x->s, p, SECT "7" SECT "o", i18n_fmt("commands.message.display.incoming", sender_display(x->s), msg));
     char target[128];
     entity_display_name(&p->e, target, sizeof target);
     say_tr(x->s, SECT "7" SECT "o", "commands.message.display.outgoing", 2, target, msg);
@@ -2872,7 +3035,7 @@ static void process_component(X *x, JVal *c, Entity *target) {
                 Entity *l[2];
                 int n = sel_match(x, name, CLS_ENTITY, l, 2);
                 if (n != 1) xfail(x, "commands.generic.selector.notFound", 1, name);
-                snprintf(name, sizeof name, "%s", is_player(l[0]) ? player_name() : ent_uuid(l[0]));
+                snprintf(name, sizeof name, "%s", is_player(l[0]) ? ent_name(l[0]) : ent_uuid(l[0]));
             }
             if (target && !strcmp(name, "*")) snprintf(name, sizeof name, "%s", ent_name(target));
             const JVal *val = json_get(v, "value");
@@ -2928,7 +3091,7 @@ static void c_tellraw(X *x, int argc, char **argv) {
     snprintf(buf, sizeof buf, "%s", json);
     free(json);
     char *text = component_text(x, buf, &target->e);
-    player_say(x->s, "", text ? text : "");
+    send_to_player(x->s, target, "", text ? text : "");
     free(text);
 }
 
@@ -2961,15 +3124,26 @@ static void c_particle(X *x, int argc, char **argv) {
     }
     int param = type == PT_ITEM_CRACK ? (params[0] & 0xFFFF) | (params[1] << 16) : params[0];
     /* WorldServer.spawnParticle -> the player within 32 (force: 512) blocks -> NetHandlerPlayClient.handleParticles */
-    Player *p = target ? target : s->g->player;
+    Player *p = target ? target : (s->remote ? (s->entity && is_player(s->entity) ? s->entity->player : NULL) : s->g->player);
     if (p) {
         double ex = p->e.posX - px, ey = p->e.posY - py, ez = p->e.posZ - pz, d = ex * ex + ey * ey + ez * ez;
         if (d <= 1024.0 || (force && d <= 262144.0)) {
-            if (count == 0) particles_spawn(s->w, type, px, py, pz, speed * dx, speed * dy, speed * dz, param);
-            else for (int i = 0; i < count; i++) {
-                double ox = jr_next_gaussian(&g_particle_rand) * dx, oy = jr_next_gaussian(&g_particle_rand) * dy, oz = jr_next_gaussian(&g_particle_rand) * dz;
-                double vx = jr_next_gaussian(&g_particle_rand) * speed, vy = jr_next_gaussian(&g_particle_rand) * speed, vz = jr_next_gaussian(&g_particle_rand) * speed;
-                particles_spawn(s->w, type, px + ox, py + oy, pz + oz, vx, vy, vz, param);
+            ServerPlayer *sp = served_player(p);
+            if (sp) {
+                /* one SPacketParticles with the count, as vanilla sends it; the client does the expansion */
+                int args[2];
+                int nargs = particle_arg_count(type);
+                args[0] = params[0];
+                args[1] = params[1];
+                sv_send_particles(sp, type, force, px, py, pz, (float)dx, (float)dy, (float)dz, (float)speed, count, args, nargs);
+            } else if (count == 0) {
+                particles_spawn(s->w, type, px, py, pz, speed * dx, speed * dy, speed * dz, param);
+            } else {
+                for (int i = 0; i < count; i++) {
+                    double ox = jr_next_gaussian(&g_particle_rand) * dx, oy = jr_next_gaussian(&g_particle_rand) * dy, oz = jr_next_gaussian(&g_particle_rand) * dz;
+                    double vx = jr_next_gaussian(&g_particle_rand) * speed, vy = jr_next_gaussian(&g_particle_rand) * speed, vz = jr_next_gaussian(&g_particle_rand) * speed;
+                    particles_spawn(s->w, type, px + ox, py + oy, pz + oz, vx, vy, vz, param);
+                }
             }
         }
     }
@@ -3001,17 +3175,21 @@ static void c_playsound(X *x, int argc, char **argv) {
     double range = vol > 1.0 ? vol * 16.0 : 16.0;
     double ex = px - p->e.posX, ey = py - p->e.posY, ez = pz - p->e.posZ, dist = sqrt(ex * ex + ey * ey + ez * ez);
     if (dist > range) {
-        if (minvol <= 0.0) xfail(x, "commands.playsound.playerTooFar", 1, player_name());
+        if (minvol <= 0.0) xfail(x, "commands.playsound.playerTooFar", 1, ent_name(&p->e));
         if (dist > 0.0) { px = p->e.posX + ex / dist * 2.0; py = p->e.posY + ey / dist * 2.0; pz = p->e.posZ + ez / dist * 2.0; }
         vol = minvol;
     }
     const char *ev = !strncmp(sound, "minecraft:", 10) ? sound + 10 : sound;
-    sound_play_at(ev, cat, (float)px, (float)py, (float)pz, (float)vol, (float)pitch);
-    notify(x, 0, "commands.playsound.success", 2, sound, player_name());
+    /* CommandPlaySound sends SPacketCustomSound to that one player; the local client has no connection and plays
+     * it itself (and must, because the server's thread may not touch the sound engine) */
+    ServerPlayer *sp = served_player(p);
+    if (sp) sv_send_custom_sound(sp, ev, cat, px, py, pz, (float)vol, (float)pitch);
+    else sound_play_at(ev, cat, (float)px, (float)py, (float)pz, (float)vol, (float)pitch);
+    notify(x, 0, "commands.playsound.success", 2, sound, ent_name(&p->e));
 }
 static void c_stopsound(X *x, int argc, char **argv) {
     if (argc < 1 || argc > 3) xusage(x, "commands.stopsound.usage");
-    get_player(x, argv[0]);
+    Player *p = get_player(x, argv[0]);   /* CommandStopSound names the player it was aimed at */
     const char *cat = "", *snd = "";
     int ci = -1;
     if (argc >= 2) {
@@ -3024,9 +3202,9 @@ static void c_stopsound(X *x, int argc, char **argv) {
     char ev[256];
     snprintf(ev, sizeof ev, "%s", !strncmp(snd, "minecraft:", 10) ? snd + 10 : snd);
     sound_stop(ev, ci);
-    if (!cat[0] && !snd[0]) notify(x, 0, "commands.stopsound.success.all", 1, player_name());
-    else if (!snd[0]) notify(x, 0, "commands.stopsound.success.soundSource", 2, cat, player_name());
-    else notify(x, 0, "commands.stopsound.success.individualSound", 3, snd, cat, player_name());
+    if (!cat[0] && !snd[0]) notify(x, 0, "commands.stopsound.success.all", 1, ent_name(&p->e));
+    else if (!snd[0]) notify(x, 0, "commands.stopsound.success.soundSource", 2, cat, ent_name(&p->e));
+    else notify(x, 0, "commands.stopsound.success.individualSound", 3, snd, cat, ent_name(&p->e));
 }
 
 /* ---- RecipeCommand ---- */
@@ -3064,10 +3242,10 @@ static void c_recipe(X *x, int argc, char **argv) {
             if (give) {
                 char rl[160];
                 for (int i = 0; i < crafting_recipe_count(); i++) { recipe_rl(i, rl, sizeof rl); if (!adv_recipe_unlocked(rl)) adv_trigger_recipe_unlocked(p, rl); }
-                notify(x, 0, "commands.recipe.give.success.all", 1, player_name());
+                notify(x, 0, "commands.recipe.give.success.all", 1, ent_name(&p->e));
             } else {
                 recipe_lock(-1);
-                notify(x, 0, "commands.recipe.take.success.all", 1, player_name());
+                notify(x, 0, "commands.recipe.take.success.all", 1, ent_name(&p->e));
             }
             continue;
         }
@@ -3088,13 +3266,13 @@ static void c_recipe(X *x, int argc, char **argv) {
         char name[128];
         gui_item_display_name(&out, name, sizeof name);
         stack_free(&out);
-        if (give == adv_recipe_unlocked(want)) xfail(x, give ? "commands.recipe.alreadyHave" : "commands.recipe.dontHave", 2, player_name(), name);
+        if (give == adv_recipe_unlocked(want)) xfail(x, give ? "commands.recipe.alreadyHave" : "commands.recipe.dontHave", 2, ent_name(&p->e), name);
         if (give) {
             adv_trigger_recipe_unlocked(p, want);
-            notify(x, 0, "commands.recipe.give.success.one", 2, player_name(), name);
+            notify(x, 0, "commands.recipe.give.success.one", 2, ent_name(&p->e), name);
         } else {
             recipe_lock(idx);
-            notify(x, 0, "commands.recipe.take.success.one", 2, name, player_name());
+            notify(x, 0, "commands.recipe.take.success.one", 2, name, ent_name(&p->e));
         }
     }
 }
@@ -3152,7 +3330,18 @@ static int replace_item(Entity *e, int slot, ItemStack st) {
             p->armor[slot - 100] = st;
             return 1;
         }
-        return 0;                                               /* ender chest (200+): no InventoryEnderChest here */
+        /* EntityPlayer.replaceItemInInventory (EntityPlayer.java:1706-1710): slot - 200 addresses
+         * InventoryEnderChest, which is what /replaceitem's slot.enderchest.0 .. 26 resolve to. A served player has
+         * its own box (server.h); the local client's is gui_containers.c's global. */
+        if (slot >= 200 && slot < 200 + 27) {
+            ItemStack *box = server_player_ender_items(&p->e);
+            if (!box) box = gui_ender_items();
+            if (!box) return 0;
+            stack_free(&box[slot - 200]);
+            box[slot - 200] = st;
+            return 1;
+        }
+        return 0;
     }
     /* [entities] EntityLiving / EntityArmorStand / EntityVillager (300..307) / AbstractHorse (400, 401, 500+) /
      * AbstractChestHorse (499) overrides, incl. the AbstractSkeleton combat task switch (entity_living.c) */
@@ -3199,6 +3388,23 @@ static void c_replaceitem(X *x, int argc, char **argv) {
         int size = te ? container_size(nbt_string(te, "id", "")) : 0;
         if (!size) { stack_free(&st); xfail(x, "commands.replaceitem.noContainer", 3, S_int(p[0]), S_int(p[1]), S_int(p[2])); }
         if (slot >= 0 && slot < size) {
+            /* CommandReplaceItem calls IInventory.setInventorySlotContents, so the container's own override runs.
+             * TileEntityFurnace's (TileEntityFurnace.java:80-92) restarts cooking when the input slot is given a
+             * different item: totalCookTime = getCookTime (200 in 1.12) and cookTime = 0. Writing the Items list
+             * without it left CookTimeTotal at whatever it was - 0 in a furnace the player has never filled by
+             * hand - and TileEntityFurnace.update's "cookTime == totalCookTime" then never comes true, so the
+             * furnace burned fuel for ever and smelted nothing. */
+            if (slot == 0 && !strcmp(nbt_string(te, "id", ""), "minecraft:furnace")) {
+                int st_item_equal(const ItemStack *a, const ItemStack *b);       /* gui_inventory.c */
+                int stack_tags_equal(const ItemStack *a, const ItemStack *b);    /* item.c */
+                ItemStack old[3] = {{0}};
+                tile_items_load(te, old, 3);
+                if (!(st_item_equal(&old[0], &st) && stack_tags_equal(&old[0], &st))) {
+                    nbt_set_int(te, TAG_SHORT, "CookTimeTotal", 200);
+                    nbt_set_int(te, TAG_SHORT, "CookTime", 0);
+                }
+                for (int i = 0; i < 3; i++) stack_free(&old[i]);
+            }
             Nbt *items = nbt_get(te, "Items");
             if (!items || items->type != TAG_LIST) { items = nbt_new(TAG_LIST, "Items"); items->list_type = TAG_COMPOUND; nbt_add(te, items); }
             for (int i = 0; i < items->count; i++)
@@ -3233,7 +3439,7 @@ static void c_replaceitem(X *x, int argc, char **argv) {
 static const char *get_player_name(X *x, const char *s) {
     X y;
     y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
-    if (!setjmp(y.jb)) { get_player(&y, s); return player_name(); }
+    if (!setjmp(y.jb)) { Player *q = get_player(&y, s); return ent_name(&q->e); }
     if (is_selector(s)) xrethrow(x, &y);
     return s;
 }
@@ -3242,7 +3448,7 @@ static const char *get_player_name(X *x, const char *s) {
 static const char *get_entity_name(X *x, const char *s) {
     X y;
     y.s = x->s; y.cmd = x->cmd; y.internal = 0; y.usage = 0;
-    if (!setjmp(y.jb)) { get_player(&y, s); return player_name(); }
+    if (!setjmp(y.jb)) { Player *q = get_player(&y, s); return ent_name(&q->e); }
     if (strcmp(y.key, "commands.generic.player.notFound")) xrethrow(x, &y);
     X z;
     z.s = x->s; z.cmd = x->cmd; z.internal = 0; z.usage = 0;
@@ -3626,7 +3832,7 @@ static void sb_teams_cmd(X *x, int argc, char **argv) {
         if (setjmp(y.jb)) failed = 1;
         else {
             if (s->is_player && n == argc) {
-                const char *me = player_name();
+                const char *me = s->entity ? ent_name(s->entity) : player_name();
                 int r = join ? sb_join_team(me, team) : sb_leave_teams(me);
                 if (r < 0) xinternal(&y);
                 nameset_add(r > 0 ? ok : bad, me);
@@ -3828,7 +4034,7 @@ static void c_spawnpoint(X *x, int argc, char **argv) {
     p->spawn_x = pos[0]; p->spawn_y = pos[1]; p->spawn_z = pos[2];
     p->spawn_forced = 1;
     p->has_spawn = 1;
-    notify(x, 0, "commands.spawnpoint.success", 4, player_name(), S_int(pos[0]), S_int(pos[1]), S_int(pos[2]));
+    notify(x, 0, "commands.spawnpoint.success", 4, ent_name(&p->e), S_int(pos[0]), S_int(pos[1]), S_int(pos[2]));
 }
 static void c_setworldspawn(X *x, int argc, char **argv) {
     int pos[3];
@@ -3965,6 +4171,7 @@ static void c_spreadplayers(X *x, int argc, char **argv) {
         Entity *e = list[k];
         double px = (double)((float)floor_i(pos.x) + 0.5f), pz = (double)floor_i(pos.z) + 0.5;
         entity_set_location_and_angles(e, px, sp_top(w, pos, NULL), pz, e->rotationYaw, e->rotationPitch);
+        server_sync_player_position(e);
         double best = DBL_MAX;
         for (int b = 0; b < np; b++) {
             if (b == idx) continue;
@@ -4073,7 +4280,11 @@ static void c_summon(X *x, int argc, char **argv) {
         if (!tag) xfail(x, "commands.summon.tagError", 1, err);
         nbt_set_string(tag, "id", name);                 /* also makes the tag non-empty: no onInitialSpawn */
     }
-    const EntityType *t = !strncmp(rl, "minecraft:", 10) ? entity_type_by_name(rl) : NULL;
+    /* CommandSummon: EntityList.isRegistered(new ResourceLocation(name)), which is namespace-agnostic - a mod
+     * entity is in the same registry and summons the same way. Requiring "minecraft:" here meant a mod mob
+     * could be registered, spawned by the game and saved, but never summoned. The exact-name test below is
+     * what keeps "zombie" from reaching a type registered under some other namespace. */
+    const EntityType *t = entity_type_by_name(rl);
     Entity *e = NULL;
     if (t && strcmp(t->name, "minecraft:player") && !strcmp(t->name, rl)) e = entity_summon_nbt(w, rl, px, py, pz, tag);
     nbt_free(tag);
@@ -4112,6 +4323,7 @@ static void teleport(Entity *e, Coord cx, Coord cy, Coord cz, Coord yaw, Coord p
         e->motionY = 0.0;
         e->onGround = 1;
     }
+    server_sync_player_position(e);
 }
 static void c_tp(X *x, int argc, char **argv) {
     if (argc < 1) xusage(x, "commands.tp.usage");
@@ -4127,6 +4339,7 @@ static void c_tp(X *x, int argc, char **argv) {
             e->motionX = e->motionY = e->motionZ = 0.0;
             entity_set_location_and_angles(e, to->posX, to->posY, to->posZ, to->rotationYaw, clampf(to->rotationPitch, -90.0f, 90.0f));
         } else entity_set_location_and_angles(e, to->posX, to->posY, to->posZ, to->rotationYaw, to->rotationPitch);
+        server_sync_player_position(e);
         notify(x, 0, "commands.tp.success", 2, ent_name(e), ent_name(to));
         return;
     }
@@ -4325,7 +4538,7 @@ static void c_trigger(X *x, int argc, char **argv) {
     SbObjective *o = sb_objective(argv[0]);
     if (!o || !sb_criteria_is_trigger(o->criteria)) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
     int v = p_int(x, argv[2]);
-    const char *name = player_name();
+    const char *name = ent_name(pe);
     if (!sb_has_score(name, o)) xfail(x, "commands.trigger.invalidObjective", 1, argv[0]);
     SbScore *sc = sb_score(name, o);
     if (sc->locked) xfail(x, "commands.trigger.disabled", 1, argv[0]);
@@ -4447,10 +4660,23 @@ static void c_worldborder(X *x, int argc, char **argv) {
     } else xusage(x, "commands.worldborder.usage");
 }
 
-/* ---- CommandPublishLocalServer: IntegratedServer.shareToLAN needs a LAN server, which this client does not have, so
- * it always takes the null branch ---- */
+/* ---- CommandPublishLocalServer: IntegratedServer.shareToLAN, which opens the listening socket of the integrated
+ * server (server.h) on a free port and keeps the current game mode and cheat setting ---- */
 static void c_publish(X *x, int argc, char **argv) {
-    notify(x, 0, "commands.publish.failed", 0);
+    Game *g = x->s->g;
+    /* single player is already running an IntegratedServer, so shareToLAN has nothing to start - only a socket to
+     * open (server.h).  A server that already has one reports the port it is on. */
+    if (g_server.port != 0) { notify(x, 0, "commands.publish.started", 1, S_int(g_server.port)); return; }
+    char err[256];
+    int port = argc > 0 ? atoi(argv[0]) : 0;    /* vanilla picks a free port; a port argument is a SlopCraft extra */
+    Player *sender = x->s->entity && is_player(x->s->entity) ? x->s->entity->player : (g ? g->player : NULL);
+    int game_type = sender ? sender->game_type : 0;
+    int cheats = x->s->w ? x->s->w->info.allow_commands : 0;
+    if (server_share_to_lan(g, port, game_type, cheats, err, sizeof err) != 0) {
+        notify(x, 0, "commands.publish.failed", 0);
+        return;
+    }
+    notify(x, 0, "commands.publish.started", 1, S_int(g_server.port));
 }
 
 /* ---- CommandXP ---- */
@@ -4476,13 +4702,13 @@ static void c_xp(X *x, int argc, char **argv) {
     Player *p = argc > 1 ? get_player(x, argv[1]) : sender_player(x);
     if (levels) {
         set_stat(x->s, ST_QUERY, p->xp_level);
-        if (neg) { add_xp_levels(p, -n); notify(x, 0, "commands.xp.success.negative.levels", 2, S_int(n), player_name()); }
-        else { add_xp_levels(p, n); notify(x, 0, "commands.xp.success.levels", 2, S_int(n), player_name()); }
+        if (neg) { add_xp_levels(p, -n); notify(x, 0, "commands.xp.success.negative.levels", 2, S_int(n), ent_name(&p->e)); }
+        else { add_xp_levels(p, n); notify(x, 0, "commands.xp.success.levels", 2, S_int(n), ent_name(&p->e)); }
     } else {
         set_stat(x->s, ST_QUERY, p->xp_total);
         if (neg) xfail(x, "commands.xp.failure.widthdrawXp", 0);
         player_add_experience(p, n);
-        notify(x, 0, "commands.xp.success", 2, S_int(n), player_name());
+        notify(x, 0, "commands.xp.success", 2, S_int(n), ent_name(&p->e));
     }
 }
 
@@ -4522,7 +4748,19 @@ static void sl_done(Comp *c, StrList *l, int rl) {
     for (int i = 0; i < l->n; i++) free(l->v[i]);
     free(l->v);
 }
-static void comp_players(Comp *c) { const char *n = player_name(); comp_match(c, &n, 1, 0); }
+/* getListOfStringsMatchingLastWord(args, server.getOnlinePlayerNames()): every player on the server, not only
+ * the local session's own name. */
+static void comp_players(Comp *c) {
+    if (g_server.running && g_server.player_count > 0) {
+        const char *names[64];
+        int n = g_server.player_count > 64 ? 64 : g_server.player_count;
+        for (int i = 0; i < n; i++) names[i] = g_server.players[i]->name;
+        comp_match(c, names, n, 0);
+        return;
+    }
+    const char *n = player_name();
+    comp_match(c, &n, 1, 0);
+}
 /* getListOfStringsMatchingLastWord over a HashMap / HashSet key set whose keys were put in list order: String keys, or
  * ResourceLocations (rl: their hashCode, and the path fallback of getListOfStringsMatchingLastWord) */
 static void comp_match_hashed(Comp *c, const char *const *list, int n, int rl) {
@@ -4545,13 +4783,13 @@ static void comp_items(Comp *c) {
     StrList l = {0};
     char b[96];
     sl_add(&l, "minecraft:air");
-    for (int id = 1; id < 4096; id++) { const Item *it = item_by_id(id); if (it && it->name) { snprintf(b, sizeof b, "minecraft:%s", it->name); sl_add(&l, b); } }
+    for (int id = 1; id < 4096; id++) { const Item *it = item_by_id(id); if (it && it->name) { snprintf(b, sizeof b, strchr(it->name, ':') ? "%s" : "minecraft:%s", it->name); sl_add(&l, b); } }
     sl_done(c, &l, 1);
 }
 static void comp_blocks(Comp *c) {
     StrList l = {0};
     char b[96];
-    for (int id = 0; id < BLOCK_COUNT_MAX; id++) if (BLOCKS[id]) { snprintf(b, sizeof b, "minecraft:%s", BLOCKS[id]->name); sl_add(&l, b); }
+    for (int id = 0; id < BLOCK_COUNT_MAX; id++) if (BLOCKS[id]) { snprintf(b, sizeof b, strchr(BLOCKS[id]->name, ':') ? "%s" : "minecraft:%s", BLOCKS[id]->name); sl_add(&l, b); }
     sl_done(c, &l, 1);
 }
 static void comp_entities(Comp *c) {
@@ -4879,66 +5117,102 @@ struct Cmd {
     CmdFn exec;
     int uidx;                 /* isUsernameIndex */
     TabFn tab;
+    /* the dedicated server's own commands (server_commands.c) cannot see X, Comp or the CommandBase helpers, so
+     * they are registered through commands_register_ext and run through these two instead. Never both. */
+    void (*exec_ext)(void *x, int argc, char **argv);
+    void (*tab_ext)(void *c, int argc, char **argv);
 };
 
 /* ServerCommandManager registration order */
 static const Cmd COMMANDS[] = {
-    {"time", NULL, NULL, "commands.time.usage", 2, c_time, UIDX_NONE, t_time},
-    {"gamemode", NULL, NULL, "commands.gamemode.usage", 2, c_gamemode, 1, t_gamemode},
-    {"difficulty", NULL, NULL, "commands.difficulty.usage", 2, c_difficulty, UIDX_NONE, t_difficulty},
-    {"defaultgamemode", NULL, NULL, "commands.defaultgamemode.usage", 2, c_defaultgamemode, UIDX_NONE, t_gamemode},
-    {"kill", NULL, NULL, "commands.kill.usage", 2, c_kill, 0, t_players1},
-    {"toggledownfall", NULL, NULL, "commands.downfall.usage", 2, c_toggledownfall, UIDX_NONE, NULL},
-    {"weather", NULL, NULL, "commands.weather.usage", 2, c_weather, UIDX_NONE, t_weather},
-    {"xp", NULL, NULL, "commands.xp.usage", 2, c_xp, 1, t_players2},
-    {"tp", NULL, NULL, "commands.tp.usage", 2, c_tp, 0, t_players12},
-    {"teleport", NULL, NULL, "commands.teleport.usage", 2, c_teleport, 0, t_teleport},
-    {"give", NULL, NULL, "commands.give.usage", 2, c_give, 0, t_give},
-    {"replaceitem", NULL, NULL, "commands.replaceitem.usage", 2, c_replaceitem, UIDX_ENTITY_SUB, t_replaceitem},
-    {"stats", NULL, NULL, "commands.stats.usage", 2, c_stats, UIDX_ENTITY_SUB, t_stats},
-    {"effect", NULL, NULL, "commands.effect.usage", 2, c_effect, 0, t_effect},
-    {"enchant", NULL, NULL, "commands.enchant.usage", 2, c_enchant, 0, t_enchant},
-    {"particle", NULL, NULL, "commands.particle.usage", 2, c_particle, 10, t_particle},
-    {"me", NULL, NULL, "commands.me.usage", 0, c_me, UIDX_NONE, t_players_any},
-    {"seed", NULL, NULL, "commands.seed.usage", 2, c_seed, UIDX_NONE, NULL},
-    {"help", "?", NULL, "commands.help.usage", 0, c_help, UIDX_NONE, t_help},
-    {"debug", NULL, NULL, "commands.debug.usage", 3, c_debug, UIDX_NONE, t_debug},
-    {"tell", "w", "msg", "commands.message.usage", 0, c_tell, 0, t_players_any},
-    {"say", NULL, NULL, "commands.say.usage", 1, c_say, UIDX_NONE, t_players_any1},
-    {"spawnpoint", NULL, NULL, "commands.spawnpoint.usage", 2, c_spawnpoint, 0, t_spawnpoint},
-    {"setworldspawn", NULL, NULL, "commands.setworldspawn.usage", 2, c_setworldspawn, UIDX_NONE, t_coords0},
-    {"gamerule", NULL, NULL, "commands.gamerule.usage", 2, c_gamerule, UIDX_NONE, t_gamerule},
-    {"clear", NULL, NULL, "commands.clear.usage", 2, c_clear, 0, t_clear},
-    {"testfor", NULL, NULL, "commands.testfor.usage", 2, c_testfor, 0, t_players1},
-    {"spreadplayers", NULL, NULL, "commands.spreadplayers.usage", 2, c_spreadplayers, UIDX_NONE, t_spreadplayers},
-    {"playsound", NULL, NULL, "commands.playsound.usage", 2, c_playsound, 2, t_playsound},
-    {"scoreboard", NULL, NULL, "commands.scoreboard.usage", 2, c_scoreboard, UIDX_SCOREBOARD, t_scoreboard},
-    {"execute", NULL, NULL, "commands.execute.usage", 2, c_execute, 0, t_execute},
-    {"trigger", NULL, NULL, "commands.trigger.usage", 0, c_trigger, UIDX_NONE, t_trigger},
-    {"advancement", NULL, NULL, "commands.advancement.usage", 2, c_advancement, UIDX_ADVANCEMENT, t_advancement},
-    {"recipe", NULL, NULL, "commands.recipe.usage", 2, c_recipe, UIDX_NONE, t_recipe},
-    {"summon", NULL, NULL, "commands.summon.usage", 2, c_summon, UIDX_NONE, t_summon},
-    {"setblock", NULL, NULL, "commands.setblock.usage", 2, c_setblock, UIDX_NONE, t_setblock},
-    {"fill", NULL, NULL, "commands.fill.usage", 2, c_fill, UIDX_NONE, t_fill},
-    {"clone", NULL, NULL, "commands.clone.usage", 2, c_clone, UIDX_NONE, t_clone},
-    {"testforblocks", NULL, NULL, "commands.compare.usage", 2, c_testforblocks, UIDX_NONE, t_testforblocks},
-    {"blockdata", NULL, NULL, "commands.blockdata.usage", 2, c_blockdata, UIDX_NONE, t_blockdata},
-    {"testforblock", NULL, NULL, "commands.testforblock.usage", 2, c_testforblock, UIDX_NONE, t_testforblock},
-    {"tellraw", NULL, NULL, "commands.tellraw.usage", 2, c_tellraw, 0, t_players1},
-    {"worldborder", NULL, NULL, "commands.worldborder.usage", 2, c_worldborder, UIDX_NONE, t_worldborder},
-    {"title", NULL, NULL, "commands.title.usage", 2, c_title, 0, t_title},
-    {"entitydata", NULL, NULL, "commands.entitydata.usage", 2, c_entitydata, 0, NULL},
-    {"stopsound", NULL, NULL, "commands.stopsound.usage", 2, c_stopsound, 0, t_stopsound},
-    {"locate", NULL, NULL, "commands.locate.usage", 2, c_locate, UIDX_NONE, t_locate},
-    {"reload", NULL, NULL, "commands.reload.usage", 3, c_reload, UIDX_NONE, NULL},
-    {"function", NULL, NULL, "commands.function.usage", 2, c_function, UIDX_NONE, t_function},
-    {"publish", NULL, NULL, "commands.publish.usage", 4, c_publish, UIDX_NONE, NULL},   /* not a dedicated server */
+    {"time", NULL, NULL, "commands.time.usage", 2, c_time, UIDX_NONE, t_time, NULL, NULL},
+    {"gamemode", NULL, NULL, "commands.gamemode.usage", 2, c_gamemode, 1, t_gamemode, NULL, NULL},
+    {"difficulty", NULL, NULL, "commands.difficulty.usage", 2, c_difficulty, UIDX_NONE, t_difficulty, NULL, NULL},
+    {"defaultgamemode", NULL, NULL, "commands.defaultgamemode.usage", 2, c_defaultgamemode, UIDX_NONE, t_gamemode, NULL, NULL},
+    {"kill", NULL, NULL, "commands.kill.usage", 2, c_kill, 0, t_players1, NULL, NULL},
+    {"toggledownfall", NULL, NULL, "commands.downfall.usage", 2, c_toggledownfall, UIDX_NONE, NULL, NULL, NULL},
+    {"weather", NULL, NULL, "commands.weather.usage", 2, c_weather, UIDX_NONE, t_weather, NULL, NULL},
+    {"xp", NULL, NULL, "commands.xp.usage", 2, c_xp, 1, t_players2, NULL, NULL},
+    {"tp", NULL, NULL, "commands.tp.usage", 2, c_tp, 0, t_players12, NULL, NULL},
+    {"teleport", NULL, NULL, "commands.teleport.usage", 2, c_teleport, 0, t_teleport, NULL, NULL},
+    {"give", NULL, NULL, "commands.give.usage", 2, c_give, 0, t_give, NULL, NULL},
+    {"replaceitem", NULL, NULL, "commands.replaceitem.usage", 2, c_replaceitem, UIDX_ENTITY_SUB, t_replaceitem, NULL, NULL},
+    {"stats", NULL, NULL, "commands.stats.usage", 2, c_stats, UIDX_ENTITY_SUB, t_stats, NULL, NULL},
+    {"effect", NULL, NULL, "commands.effect.usage", 2, c_effect, 0, t_effect, NULL, NULL},
+    {"enchant", NULL, NULL, "commands.enchant.usage", 2, c_enchant, 0, t_enchant, NULL, NULL},
+    {"particle", NULL, NULL, "commands.particle.usage", 2, c_particle, 10, t_particle, NULL, NULL},
+    {"me", NULL, NULL, "commands.me.usage", 0, c_me, UIDX_NONE, t_players_any, NULL, NULL},
+    {"seed", NULL, NULL, "commands.seed.usage", 2, c_seed, UIDX_NONE, NULL, NULL, NULL},
+    {"help", "?", NULL, "commands.help.usage", 0, c_help, UIDX_NONE, t_help, NULL, NULL},
+    {"debug", NULL, NULL, "commands.debug.usage", 3, c_debug, UIDX_NONE, t_debug, NULL, NULL},
+    {"tell", "w", "msg", "commands.message.usage", 0, c_tell, 0, t_players_any, NULL, NULL},
+    {"say", NULL, NULL, "commands.say.usage", 1, c_say, UIDX_NONE, t_players_any1, NULL, NULL},
+    {"spawnpoint", NULL, NULL, "commands.spawnpoint.usage", 2, c_spawnpoint, 0, t_spawnpoint, NULL, NULL},
+    {"setworldspawn", NULL, NULL, "commands.setworldspawn.usage", 2, c_setworldspawn, UIDX_NONE, t_coords0, NULL, NULL},
+    {"gamerule", NULL, NULL, "commands.gamerule.usage", 2, c_gamerule, UIDX_NONE, t_gamerule, NULL, NULL},
+    {"clear", NULL, NULL, "commands.clear.usage", 2, c_clear, 0, t_clear, NULL, NULL},
+    {"testfor", NULL, NULL, "commands.testfor.usage", 2, c_testfor, 0, t_players1, NULL, NULL},
+    {"spreadplayers", NULL, NULL, "commands.spreadplayers.usage", 2, c_spreadplayers, UIDX_NONE, t_spreadplayers, NULL, NULL},
+    {"playsound", NULL, NULL, "commands.playsound.usage", 2, c_playsound, 2, t_playsound, NULL, NULL},
+    {"scoreboard", NULL, NULL, "commands.scoreboard.usage", 2, c_scoreboard, UIDX_SCOREBOARD, t_scoreboard, NULL, NULL},
+    {"execute", NULL, NULL, "commands.execute.usage", 2, c_execute, 0, t_execute, NULL, NULL},
+    {"trigger", NULL, NULL, "commands.trigger.usage", 0, c_trigger, UIDX_NONE, t_trigger, NULL, NULL},
+    {"advancement", NULL, NULL, "commands.advancement.usage", 2, c_advancement, UIDX_ADVANCEMENT, t_advancement, NULL, NULL},
+    {"recipe", NULL, NULL, "commands.recipe.usage", 2, c_recipe, UIDX_NONE, t_recipe, NULL, NULL},
+    {"summon", NULL, NULL, "commands.summon.usage", 2, c_summon, UIDX_NONE, t_summon, NULL, NULL},
+    {"setblock", NULL, NULL, "commands.setblock.usage", 2, c_setblock, UIDX_NONE, t_setblock, NULL, NULL},
+    {"fill", NULL, NULL, "commands.fill.usage", 2, c_fill, UIDX_NONE, t_fill, NULL, NULL},
+    {"clone", NULL, NULL, "commands.clone.usage", 2, c_clone, UIDX_NONE, t_clone, NULL, NULL},
+    {"testforblocks", NULL, NULL, "commands.compare.usage", 2, c_testforblocks, UIDX_NONE, t_testforblocks, NULL, NULL},
+    {"blockdata", NULL, NULL, "commands.blockdata.usage", 2, c_blockdata, UIDX_NONE, t_blockdata, NULL, NULL},
+    {"testforblock", NULL, NULL, "commands.testforblock.usage", 2, c_testforblock, UIDX_NONE, t_testforblock, NULL, NULL},
+    {"tellraw", NULL, NULL, "commands.tellraw.usage", 2, c_tellraw, 0, t_players1, NULL, NULL},
+    {"worldborder", NULL, NULL, "commands.worldborder.usage", 2, c_worldborder, UIDX_NONE, t_worldborder, NULL, NULL},
+    {"title", NULL, NULL, "commands.title.usage", 2, c_title, 0, t_title, NULL, NULL},
+    {"entitydata", NULL, NULL, "commands.entitydata.usage", 2, c_entitydata, 0, NULL, NULL, NULL},
+    {"stopsound", NULL, NULL, "commands.stopsound.usage", 2, c_stopsound, 0, t_stopsound, NULL, NULL},
+    {"locate", NULL, NULL, "commands.locate.usage", 2, c_locate, UIDX_NONE, t_locate, NULL, NULL},
+    {"reload", NULL, NULL, "commands.reload.usage", 3, c_reload, UIDX_NONE, NULL, NULL, NULL},
+    {"function", NULL, NULL, "commands.function.usage", 2, c_function, UIDX_NONE, t_function, NULL, NULL},
+    {"publish", NULL, NULL, "commands.publish.usage", 4, c_publish, UIDX_NONE, NULL, NULL, NULL},   /* not a dedicated server */
 };
 #define COMMAND_COUNT ((int)(sizeof COMMANDS / sizeof COMMANDS[0]))
 
+/* DedicatedServer's extra commands, registered at startup by server_main.c. A client build never registers any,
+ * so single player's command set is exactly the table above. */
+#define MAX_EXT_COMMANDS 24
+static Cmd g_ext[MAX_EXT_COMMANDS];
+static int g_ext_count;
+#define ALL_COMMAND_MAX (COMMAND_COUNT + MAX_EXT_COMMANDS)
+
+void commands_register_ext(const CmdExt *list, int n) {
+    for (int i = 0; i < n; i++) {
+        if (g_ext_count >= MAX_EXT_COMMANDS) { log_warn("commands: no room for /%s", list[i].name); return; }
+        Cmd *c = &g_ext[g_ext_count++];
+        memset(c, 0, sizeof *c);
+        c->name = list[i].name;
+        c->alias1 = list[i].alias;
+        c->usage = list[i].usage;
+        c->level = list[i].level;
+        c->uidx = UIDX_NONE;
+        c->exec_ext = list[i].exec;
+        c->tab_ext = list[i].tab;
+    }
+}
+
+/* CommandHandler.commandMap's registration order: the built-in table, then whatever was registered on top */
+static int all_commands(const Cmd **out) {
+    int n = 0;
+    for (int i = 0; i < COMMAND_COUNT; i++) out[n++] = &COMMANDS[i];
+    for (int i = 0; i < g_ext_count; i++) out[n++] = &g_ext[i];
+    return n;
+}
+
 static const Cmd *cmd_find(const char *name) {                  /* commandMap (names and aliases, case sensitive) */
-    for (int i = 0; i < COMMAND_COUNT; i++) {
-        const Cmd *c = &COMMANDS[i];
+    const Cmd *all[ALL_COMMAND_MAX];
+    int n = all_commands(all);
+    for (int i = 0; i < n; i++) {
+        const Cmd *c = all[i];
         if (!strcmp(c->name, name) || (c->alias1 && !strcmp(c->alias1, name)) || (c->alias2 && !strcmp(c->alias2, name))) return c;
     }
     return NULL;
@@ -4953,24 +5227,28 @@ static int cmd_allowed(const Sender *s, const Cmd *c) {
 }
 /* getPossibleCommands sorted by name (CommandBase.compareTo) */
 static int cmd_sorted(const Sender *s, const Cmd **out) {
+    const Cmd *all[ALL_COMMAND_MAX];
+    int total = all_commands(all);
     int n = 0;
-    for (int i = 0; i < COMMAND_COUNT; i++) if (cmd_allowed(s, &COMMANDS[i])) out[n++] = &COMMANDS[i];
+    for (int i = 0; i < total; i++) if (cmd_allowed(s, all[i])) out[n++] = all[i];
     for (int i = 1; i < n; i++)
         for (int j = i; j > 0 && strcmp(cmd_name(out[j - 1]), cmd_name(out[j])) > 0; j--) { const Cmd *t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
     return n;
 }
 /* CommandHandler.commandMap (a HashMap): each command's name, then its aliases, in registration order */
 static int command_keys(const char **out, const Cmd **cmds) {
-    const char *keys[COMMAND_COUNT * 3];
-    const Cmd *owner[COMMAND_COUNT * 3];
+    const Cmd *all[ALL_COMMAND_MAX];
+    int total = all_commands(all);
+    const char *keys[ALL_COMMAND_MAX * 3];
+    const Cmd *owner[ALL_COMMAND_MAX * 3];
     int n = 0;
-    for (int i = 0; i < COMMAND_COUNT; i++) {
-        keys[n] = COMMANDS[i].name; owner[n++] = &COMMANDS[i];
-        if (COMMANDS[i].alias1) { keys[n] = COMMANDS[i].alias1; owner[n++] = &COMMANDS[i]; }
-        if (COMMANDS[i].alias2) { keys[n] = COMMANDS[i].alias2; owner[n++] = &COMMANDS[i]; }
+    for (int i = 0; i < total; i++) {
+        keys[n] = all[i]->name; owner[n++] = all[i];
+        if (all[i]->alias1) { keys[n] = all[i]->alias1; owner[n++] = all[i]; }
+        if (all[i]->alias2) { keys[n] = all[i]->alias2; owner[n++] = all[i]; }
     }
-    int32_t h[COMMAND_COUNT * 3];
-    int idx[COMMAND_COUNT * 3];
+    int32_t h[ALL_COMMAND_MAX * 3];
+    int idx[ALL_COMMAND_MAX * 3];
     for (int i = 0; i < n; i++) h[i] = sb_java_hash(keys[i]);
     sb_java_order_hashes(h, n, idx);
     for (int i = 0; i < n; i++) { out[i] = keys[idx[i]]; if (cmds) cmds[i] = owner[idx[i]]; }
@@ -4978,7 +5256,7 @@ static int command_keys(const char **out, const Cmd **cmds) {
 }
 static void t_help(Comp *c, int argc, char **a) {
     if (argc != 1) return;
-    const char *keys[COMMAND_COUNT * 3];
+    const char *keys[ALL_COMMAND_MAX * 3];
     int n = command_keys(keys, NULL);
     comp_match(c, keys, n, 0);
 }
@@ -5015,9 +5293,43 @@ static int try_exec(Sender *s, const Cmd *c, int argc, char **argv) {
     x.internal = 0;
     x.usage = 0;
     if (setjmp(x.jb)) { print_error(s, &x); return 0; }
-    c->exec(&x, argc, argv);
+    if (c->exec_ext) c->exec_ext(&x, argc, argv);
+    else c->exec(&x, argc, argv);
     return 1;
 }
+
+/* ---- the ABI server_commands.c runs through (see struct Cmd) ---- */
+void cmdx_fail(void *xp, const char *key, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    xthrowv(xp, 0, key, n, ap);
+    /* not reached: xthrowv longjmps */
+}
+void cmdx_usage(void *xp, const char *key) { xusage(xp, key); }
+void cmdx_notify(void *xp, const char *key, int n, ...) {
+    X *x = xp;
+    va_list ap;
+    va_start(ap, n);
+    const char *a[8] = {0};
+    for (int i = 0; i < n && i < 8; i++) a[i] = va_arg(ap, const char *);
+    va_end(ap);
+    notify(x, 0, key, n, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+}
+void cmdx_say(void *xp, const char *style, const char *key, int n, ...) {
+    X *x = xp;
+    va_list ap;
+    va_start(ap, n);
+    const char *a[8] = {0};
+    for (int i = 0; i < n && i < 8; i++) a[i] = va_arg(ap, const char *);
+    va_end(ap);
+    say_tr(x->s, style ? style : "", key, n, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+}
+void cmdx_say_raw(void *xp, const char *text) { say_raw(((X *)xp)->s, text); }
+Game *cmdx_game(void *xp) { return ((X *)xp)->s->g; }
+World *cmdx_world(void *xp) { return ((X *)xp)->s->w; }
+int cmdx_perm(void *xp) { return ((X *)xp)->s->perm; }
+const char *cmdx_sender_name(void *xp) { return sender_name(((X *)xp)->s); }
+void cmdx_complete(void *cp, const char *const *v, int n) { comp_match(cp, v, n, 0); }
 
 /* String.split(" "): trailing empty strings are removed, interior ones kept */
 static int java_split(char *buf, char **argv, int max) {
@@ -5059,7 +5371,14 @@ static int run_line(Sender *s, const char *line) {
     int uidx = -1;
     if (c) for (int i = 0; i < nargs; i++) if (is_username_index(c, nargs, args, i) && sel_multiple(&x, args[i])) { uidx = i; break; }
     if (!c) say_tr(s, SECT "c", "commands.generic.notFound", 0);
-    else if (!cmd_allowed(s, c)) say_tr(s, SECT "c", "commands.generic.permission", 0);
+    else if (!cmd_allowed(s, c)) {
+        /* The chat line is vanilla's; the log line is ours, and it exists because this message turning up with
+         * nothing typed has been reported and could not be reproduced. It names the command and the sender, so
+         * the next occurrence identifies its caller instead of being a mystery. */
+        log_info("command \"%s\" refused: sender %s has permission %d, %s needs %d", c->name,
+                 s->name ? s->name : (s->is_player ? "the player" : "?"), s->perm, c->name, c->level);
+        say_tr(s, SECT "c", "commands.generic.permission", 0);
+    }
     else if (uidx > -1) {
         list = xmalloc(sizeof(Entity *) * MAX_SEL);
         int k = sel_match(&x, args[uidx], CLS_ENTITY, list, MAX_SEL);
@@ -5200,6 +5519,56 @@ int commands_execute(Game *g, const char *line) {
     sb_sync_client();
     return 1;
 }
+/* MinecraftServer itself as an ICommandSender (DedicatedServer's console and RCON): getName() is "Server",
+ * getEntityWorld() is world 0, getPosition() is BlockPos.ORIGIN and canUseCommand() is always true, so the
+ * permission level is 4. Output goes to the server log instead of a chat window. */
+int commands_execute_console(Game *g, const char *line) { return commands_execute_console_in(g, g ? g->world : NULL, line); }
+
+/* the console of a server that owns its own worlds: the command runs on `w`, not on whatever the client is
+ * looking at (which for an integrated server is a WorldClient). */
+int commands_execute_console_in(Game *g, World *w, const char *line) {
+    if (!g || !w || !line) return 0;
+    commands_init();
+    Sender s;
+    memset(&s, 0, sizeof s);
+    s.g = g;
+    s.w = w;
+    s.name = "Server";
+    s.perm = 4;
+    s.feedback = 1;
+    s.is_console = 1;
+    s.broadcast = 1;
+    g_last_success = run_line(&s, line);
+    memcpy(g_last_stats, s.stats, sizeof g_last_stats);
+    sb_sync_client();
+    return g_last_success;
+}
+
+/* NetHandlerPlayServer.processChatMessage's command branch: the sender is that EntityPlayerMP, at its own
+ * position and world, with the permission level PlayerList.getPermissionLevel gave it, and every message the
+ * command produces is sent back to it as an SPacketChat rather than printed in the host's chat. */
+int commands_execute_remote(Game *g, ServerPlayer *sp, const char *line) {
+    if (!g || !line || !sp || !sp->p) return 0;
+    commands_init();
+    Sender s;
+    memset(&s, 0, sizeof s);
+    Entity *e = &sp->p->e;
+    s.g = g;
+    s.w = e->world ? e->world : g->world;
+    s.entity = e;
+    s.is_player = 1;
+    s.remote = sp;
+    s.pos.x = e->posX; s.pos.y = e->posY; s.pos.z = e->posZ;
+    int bp[3];
+    entity_blockpos(e, bp);
+    s.bx = bp[0]; s.by = bp[1]; s.bz = bp[2];
+    s.feedback = 1;
+    s.perm = sp->perm_level;
+    int n = run_line(&s, line);
+    sb_sync_client();
+    return n;
+}
+
 int commands_last_success(void) { return g_last_success; }
 int commands_last_stat(int type) { return type >= 0 && type < ST_COUNT ? g_last_stats[type] : 0; }
 
@@ -5222,11 +5591,8 @@ int commands_execute_as(Game *g, Entity *sender, double x, double y, double z, c
     return n;
 }
 
-void commands_tick(Game *g) {
-    if (!g || !g->world || g->world->is_remote) return;
-    World *w = g->world;
-    /* EntityPlayerMP.onUpdateEntity's scoreboard criteria (health .. level) */
-    if (g->player) sb_player_tick(g->player);
+/* FunctionManager's gameLoopFunction for one world (MinecraftServer.tick / WorldServer.tick) */
+static void commands_tick_world(Game *g, World *w) {
     funcs_load(w);                                   /* WorldServer.init: the FunctionManager loads every function */
     const char *id = rule_get(w, "gameLoopFunction");
     Func *f = NULL;
@@ -5249,7 +5615,22 @@ void commands_tick(Game *g) {
         s.no_stats = 1;
         func_execute(&s, f);
     }
+}
+
+void commands_tick(Game *g) {
+    if (!g || !g->world || g->world->is_remote) return;
+    /* EntityPlayerMP.onUpdateEntity's scoreboard criteria (health .. level) of the local player */
+    if (g->player) sb_player_tick(g->player);
+    commands_tick_world(g, g->world);
     sb_sync_client();                                /* ServerScoreboard's packets for this tick */
+}
+
+/* the same pass for a world the integrated or dedicated server owns.  The client's own world is a WorldClient
+ * there, so commands_tick above returns straight away and this is what runs the gameLoopFunction; the scoreboard
+ * criteria of each served player are ticked by the server's own per-player pass (server_progress.c). */
+void commands_tick_server(Game *g, World *w) {
+    if (!g || !w || w->is_remote) return;
+    commands_tick_world(g, w);
 }
 
 int commands_match_entities(Game *g, Entity *sender, const char *selector, Entity **out, int max) {
@@ -5309,14 +5690,17 @@ int commands_tab_complete_at(Game *g, const char *line, int has_target_block, co
     if (!slash && !has_target_block) comp_players(&c);     /* plain chat: player names */
     else if (argc == 1) {
         /* CommandHandler.getTabCompletions: the commandMap entries in HashMap order, when permitted */
-        const char *names[COMMAND_COUNT * 3];
-        const Cmd *owner[COMMAND_COUNT * 3];
+        const char *names[ALL_COMMAND_MAX * 3];
+        const Cmd *owner[ALL_COMMAND_MAX * 3];
         int n = command_keys(names, owner);
         for (int i = 0; i < n; i++)
             if (starts_ci(c.last, names[i]) && cmd_allowed(&s, owner[i])) { char b[64]; snprintf(b, sizeof b, "%s%s", has_target_block ? "" : "/", names[i]); comp_put(&c, b); }
     } else {
         const Cmd *cmd = cmd_find(argv[0]);
-        if (cmd && cmd_allowed(&s, cmd) && cmd->tab) cmd->tab(&c, argc - 1, argv + 1);
+        if (cmd && cmd_allowed(&s, cmd)) {
+            if (cmd->tab_ext) cmd->tab_ext(&c, argc - 1, argv + 1);
+            else if (cmd->tab) cmd->tab(&c, argc - 1, argv + 1);
+        }
     }
     free(argv);
     free(buf);

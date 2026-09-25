@@ -28,6 +28,9 @@
 
 /* ================================================================== game integration (called by game.c) */
 int  net_connect(Game *g, const char *host, int port);     /* shows GuiConnecting, starts async connection */
+/* Minecraft.launchIntegratedServer's client half for the split single player: installs the same NetHooks a
+ * multiplayer session uses and logs in to the integrated server over the loopback (net_client_start_local). */
+int  net_connect_local(Game *g);
 /* Minecraft.setCurrentServerData / getCurrentServerData, as far as handleResourcePackSend needs it: the joined
  * server's ServerData.ServerResourceMode (ServerData.acceptTextures in servers.dat). gui_multiplayer.c sets it
  * before net_connect; direct connect and LAN worlds leave it at PROMPT, as vanilla's fresh ServerData does. */
@@ -43,6 +46,14 @@ void net_tick(Game *g);                                      /* start of run_tic
 void net_poll(Game *g);      /* every frame (Minecraft.runGameLoop's scheduled tasks): connector + all arrived packets */
 void net_disconnect(Game *g, const char *reason);            /* reason NULL: user quit (no GuiDisconnected) */
 int  net_active(void);                                       /* connecting or connected */
+/* NetworkManager.provideLocalClient: join the integrated server already running in this process over a NetPipe.
+ * The caller has started it (server_start_split) and set up g_net_hooks. 1 ok, 0 with the reason logged. */
+int  net_client_start_local(Game *g, const char *username);
+int  net_is_local(void);                                     /* this session is that loopback one */
+/* NetworkSystem.addLocalEndpoint, installed by the integrated server while it runs (server.h's server_accept_local).
+ * A pointer rather than a direct call so the client half links without the server, as tests/test_net.c does. */
+struct NetConn;
+extern int (*net_local_endpoint)(struct NetConn *client, char *err, size_t errlen);
 int  net_in_play(void);                                      /* world received (JoinGame done) */
 int  net_player_ready(void);   /* terrain loaded and the chunk under the player exists: tick the player */
 
@@ -155,6 +166,7 @@ int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 reada
 
 typedef struct NetThread NetThread;
 NetThread *net_thread_start(void (*fn)(void *), void *arg);
+int        net_thread_is_current(NetThread *t);                       /* the caller is that thread */
 void       net_thread_join(NetThread *t);
 void       net_thread_detach(NetThread *t);                           /* frees the handle; the thread runs to completion */
 typedef struct NetMutex NetMutex;
@@ -257,7 +269,9 @@ size_t   net_nbt_size(const uint8_t *p, size_t len);        /* length of one nam
 void net_uuid_to_string(const uint8_t uuid[16], char out[37]);
 int  net_uuid_parse(const char *s, uint8_t out[16]);
 
-/* A framed connection: [varint length][ (varint data length)(zlib) ][varint id][payload], optionally AES/CFB8. */
+/* A framed connection: [varint length][ (varint data length)(zlib) ][varint id][payload], optionally AES/CFB8.
+ * A connection made with net_conn_init_pipe instead carries no frames at all - see NetPipe below. */
+typedef struct NetPipe NetPipe;
 typedef struct NetConn {
     NetSocket sock;
     Buf in;                  /* decrypted, not yet parsed bytes */
@@ -271,6 +285,8 @@ typedef struct NetConn {
     int closed;
     char error[256];
     uint64_t bytes_in, bytes_out, packets_in, packets_out;
+    NetPipe *pipe;           /* loopback (net_conn_init_pipe): sock is invalid and none of the fields above apply */
+    int pipe_side;           /* 0 or 1 */
 } NetConn;
 void net_conn_init(NetConn *c, NetSocket sock);
 void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
@@ -280,6 +296,28 @@ int  net_conn_flush_blocking(NetConn *c, int timeout_ms);
 /* 1: packet in *id / *body (valid until the next call), 0: need more data, -1: error or closed (c->error) */
 int  net_conn_recv(NetConn *c, int *id, PRead *body);
 void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]);
+
+/* ---- the loopback connection (NetworkManager.provideLocalClient / NetworkSystem.addLocalEndpoint) ----
+ * Vanilla's single player does not use a socket. The client and the integrated server are joined by a Netty
+ * LocalChannel whose pipeline holds nothing but the packet handler, so Packet objects are handed across as they
+ * are: no length framing, no zlib, no AES, no kernel. NetPipe is that in C. It is a pair of queues of
+ * already-serialised (id, payload) records - C has no Packet object to pass, so the payload is still written and
+ * re-read, but the framing, the compressor and the cipher are all skipped, and so is the socket.
+ *
+ * Both queues live under one mutex, so the two ends may sit on different threads; that is what makes this the
+ * transport a server thread would use. Ordering is FIFO per direction, which is the guarantee the protocol needs
+ * (a LocalChannel gives the same). Nothing is bounded: a side that never reads grows the peer's queue, exactly as
+ * an unread LocalChannel grows Netty's outbound buffer.
+ *
+ * Lifetime: net_pipe_new hands out two references, one per side, and each net_conn_init_pipe takes one. The pipe
+ * is freed when both ends have called net_conn_close, in either order. A send to an end that has closed fails the
+ * way a send to a reset socket does, so the disconnect paths above need no special case. */
+NetPipe *net_pipe_new(void);
+/* side 0 reads what side 1 writes and the other way round; takes one of the pipe's two references */
+void net_conn_init_pipe(NetConn *c, NetPipe *p, int side);
+int  net_conn_is_pipe(const NetConn *c);
+int  net_conn_pipe_pending(const NetConn *c);   /* packets this end has written that the peer has not taken */
+
 /* Frame helpers usable without a socket (tests, fake servers). */
 void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len);
 /* Decodes one frame at p. >0 consumed (packet appended to frame_out as id+payload), 0 incomplete, -1 error. */
@@ -388,6 +426,10 @@ typedef struct NetClient {
     Game *game;
     char host[256];
     int port;
+    /* NetworkManager.isLocalChannel: this session runs over a NetPipe to the integrated server in this process
+     * (the split single player). Everything else about it is an ordinary multiplayer session, but the GUI has to
+     * tell the two apart - leaving the world goes to the main menu, not to the server list. */
+    int local;
     char username[17];
     char status[256];          /* GuiConnecting message */
     double state_time, last_packet_time;

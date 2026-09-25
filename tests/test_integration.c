@@ -1,18 +1,22 @@
 /* test_integration.c - headless end-to-end check: registries, assets, model baking, world loading, player physics.
- * Opens a COPY of a save under build/testgame/saves (never 1.12.2/saves).
+ * World: the halloween copy under build/testgame/saves (tests/testworlds.h; never 1.12.2/saves). This one wants a
+ * save a real client wrote - real chunks, a real saved player - because loading one end to end is the point.
+ * Pass another declared world name as the second argument to open that one instead.
  *
- * Build + run from the project root (Git Bash), after ./build.sh:
+ * Build + run from the project root (Git Bash), after make:
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   mkdir -p build/tmp
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_integration.c $(find build/obj -name "*.o" ! -name game.o) \
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_integration.c $(find src -name "*.o" ! -name game.o) \
  *     build/tmp/game_nomain.o -o build/test_integration.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm \
  *     && (cd build && ./test_integration.exe ..)
  */
 #include "../src/world.h"
 #include "../src/player.h"
 #include "../src/model.h"
 #include "../src/assets.h"
+#include "testworlds.h"
 #include "../src/platform.h"
 #include <stdlib.h>
 #include <string.h>
@@ -48,10 +52,8 @@ int main(int argc, char **argv) {
     }
     printf("states with model locations: %d, missing models: %d\n", total, missing);
 
-    char dir[1024];
-    /* copies under build/testgame only: tests never open the real 1.12.2/saves */
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/%s", root, save);
-    World *w = world_open(dir, 0);
+    /* build/testgame only: tests never open the real 1.12.2/saves */
+    World *w = testworld_open(root, save);
     if (!w) return 1;
     w->read_only = 1;
     Player *p = player_create(w);

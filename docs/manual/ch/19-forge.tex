@@ -1,0 +1,241 @@
+\chapter{The Forge compatibility layer}
+\label{ch:forge}
+
+\section{What it is, and what it is not}
+
+SlopCraft's modding interface is the LuaJIT API. Beside it there is an \emph{optional} second one: an embedded Java
+virtual machine that loads Minecraft Forge 1.12.2 mods --- ordinary \texttt{.jar} files out of
+\src{<gamedir>/mods} --- and runs Forge Mod Loader's lifecycle on them. It is compiled in only by
+\flag{make forge}, and by a plain \flag{make} when it finds a JDK to build it with; a build without it is
+byte-for-byte the game it was before. See \emph{Building it, or not} below for why that is a probe and not simply
+always on.
+
+What works today, and is covered by \src{tests/test\_forge.c}:
+
+\begin{itemize}[nosep]
+  \item a JVM started inside the client's own process, found at run time and never linked against, so a
+        \flag{make forge} binary still starts and plays on a machine with no Java at all;
+  \item mod discovery: every \texttt{.jar} and \texttt{.zip} in \src{<gamedir>/mods} is scanned for the
+        \java{@Mod} annotation without loading a class, and \texttt{mcmod.info} supplies the metadata;
+  \item dependency ordering (\texttt{required-after}, \texttt{after}, \texttt{before}, \texttt{*}), with a mod whose
+        required dependency is missing left unloaded;
+  \item construction, \java{@Mod.Instance} and \java{@Mod.Metadata} injection, \java{@SidedProxy} injection and
+        \java{@Mod.EventBusSubscriber} registration;
+  \item the event bus, with priorities, cancellation, generic listeners and per-mod unregistration;
+  \item the lifecycle: construction, pre-initialisation, the registry events, initialisation, inter-mod comms,
+        post-initialisation, load complete;
+  \item per-mod logging through a log4j-shaped \java{Logger} that comes back across JNI into the game's own log;
+  \item containment: a mod that throws is logged with its stack trace and disabled, and the game carries on.
+\end{itemize}
+
+What does \emph{not} work, and this is the larger half:
+
+\begin{quote}
+  \textbf{A mod cannot touch the game.} \java{net.minecraft.block.Block}, \java{Item}, \java{World}, \java{Entity},
+  \java{EntityPlayer}, \java{TileEntity} and the rest either do not exist in the shim or exist as unfinished
+  sketches, and none of them is connected to SlopCraft's C data structures. A mod that registers a block, adds a
+  recipe, spawns an entity, subscribes to a world event or draws anything finds its registrations dropped and its
+  callbacks never called. The layer will load such a mod and run it through its whole lifecycle without the mod
+  having any effect on the game.
+\end{quote}
+
+That is stated this plainly because the intermediate state is the confusing one: the log will say
+\texttt{1 of 1 mod(s) loaded} for a mod that does nothing.
+
+\section{Shim, or real Minecraft?}
+
+There are only two ways to satisfy a Forge mod, and they are not compatible with each other.
+
+\begin{description}[style=nextline,nosep]
+  \item[Run Minecraft's own Java] Start the real \texttt{minecraft-1.12.2-client.jar} under LaunchWrapper with
+        Forge's transformers, exactly as the vanilla launcher does. Every class a mod calls is then the real one and
+        every mod works --- but the thing running the game is Minecraft, not SlopCraft. Two independent worlds, two
+        renderers and two sets of registries would have to be kept in step every tick, which is a harder problem
+        than either engine, and it would need Mojang's jar and Forge's jar present to play at all. This project
+        exists to be a Minecraft client, so this is the one option that defeats the purpose.
+  \item[Impersonate Minecraft's classes] Ship a shim: classes with vanilla's names and signatures whose bodies call
+        into SlopCraft through JNI. The mod links against \java{net.minecraft.block.Block}, and that \java{Block} is
+        a handle on a C block. Nothing of Mojang's is needed, there is one world and one renderer, and the layer can
+        be honest about what it does not implement.
+\end{description}
+
+SlopCraft takes the second, and \src{java/src} is that shim. The cost is that compatibility is exactly as good as
+the shim is complete, and that it never reaches 100\%: a mod that reaches for a field vanilla happens to have, or
+that reflects, or that ships a coremod ASM transformer rewriting vanilla bytecode, is out of reach by construction.
+
+\section{What loading a real mod would take}
+
+In dependency order, with what blocks each step.
+
+\begin{description}[style=nextline]
+  \item[1. A JVM in the process.] \emph{Done.} \src{src/forge/forge\_jvm.c} opens \texttt{jvm.dll} or
+        \texttt{libjvm.so} with \texttt{LoadLibrary}/\texttt{dlopen} from a Java home found at run time
+        (\texttt{slopcraft-forge.txt}, then \texttt{JAVA\_HOME}, then \src{tools/jdk-*}, then the system
+        locations) and calls \texttt{JNI\_CreateJavaVM} through a function pointer. Nothing links against
+        \texttt{jvm.lib}. The alternative --- a separate JVM process with an RPC bridge --- was not taken: every
+        block accessor a mod overrides is on the tick path, and a pipe round trip per block is not affordable.
+  \item[2. The classes the mod links against.] \emph{Partly done, and the bottleneck.} A released 1.12.2 mod is
+        compiled against SRG names (\texttt{func\_180495\_p}, \texttt{field\_70170\_p}), so the shim is written with
+        MCP names and reobfuscated by \src{java/tools/Reobf.java} using \src{tools/mcp}. That pipeline works. What
+        is missing is the classes: of the roughly 130 \java{net.minecraft} files in \src{java/src}, the hubs they
+        all need --- \java{Block}, \java{Item}, \java{World}, \java{IBlockAccess}, \java{Entity},
+        \java{EntityPlayer} --- were never written, and \flag{make -C java shim} still reports some 2100 errors.
+        Vanilla 1.12.2 has about 4000 classes; a useful subset is perhaps 300, each of which has to be both
+        signature-accurate and wired to the C side.
+  \item[3. Forge's own jar.] \emph{Not needed, and deliberately so.} The shim reimplements the Forge API rather
+        than loading \texttt{forge-1.12.2-14.23.5.2860-universal.jar}, so no Mojang or Forge file has to be
+        downloaded, and the layer has no licence question. The price is that every Forge class a mod touches has to
+        be written here.
+  \item[4. LaunchWrapper, coremods and transformers.] \emph{Not done, and mostly cannot be.} FML runs mods'
+        \java{IFMLLoadingPlugin} transformers over Minecraft's bytecode before the game starts. There is no
+        Minecraft bytecode here to transform. A transformer that patches a shim class would be patching a stub, and
+        one that patches vanilla is asking for code that does not exist. Mods that need a coremod are out of scope
+        permanently; the annotation is recognised so the layer can say so.
+  \item[5. The FML lifecycle.] \emph{Done} --- see the list at the top of this chapter.
+  \item[6. Registries and the event bus, bridged onto the C side.] \emph{The event bus is done; the registries are
+        not.} \src{slopcraft/forge/Registrar.java} is the seam and it is empty. Bridging it means SlopCraft's block,
+        item, entity, biome and recipe tables --- fixed-size C arrays indexed by numeric id --- growing at run time,
+        keeping a stable id mapping in the save and on the wire, and calling back into Java for every overridden
+        accessor of a modded block. That is an engine change, not a Java one, and it is the real work.
+  \item[7. Rendering.] \emph{Not done, and the hardest.} A mod that draws calls \java{Tessellator},
+        \java{BufferBuilder}, \java{RenderItem}, \java{ModelLoader}, \java{TileEntitySpecialRenderer} and the
+        \java{GlStateManager}, against a specific GL state machine and a specific vertex format, and expects to be
+        called from inside vanilla's render loop at a named point. SlopCraft's renderer has its own structure and
+        its own mesher, and none of those entry points exists. Even with registries bridged, a modded block would
+        be invisible until a model and mesh path exists for it.
+\end{description}
+
+\section{Building it, or not}
+\label{sec:forge-build}
+
+The layer costs a JDK at build time, twice over: \src{src/forge/*.c} include \texttt{jni.h}, and the Java half ---
+\src{build/slopcraft-forge.jar}, the shim mods are loaded against --- is compiled by \texttt{javac}, without which
+\java{forge\_boot} refuses to start. That is the whole of the cost, and everything else about the layer is free:
+
+\begin{itemize}[nosep]
+  \item the JVM is opened at run time and never linked against, so the binary still starts, and plays, on a
+        machine with no Java at all;
+  \item \java{forge\_boot} returns on its first line when there is no \texttt{.jar} in \src{<gamedir>/mods}, so it
+        costs one branch per run and no JVM is started;
+  \item \texttt{-DFORGE} reaches three calls in \src{src/game.c} and one log line in \src{src/mods.c}, so a game
+        with no mods behaves identically;
+  \item the whole layer is about 2.5 kB of the executable.
+\end{itemize}
+
+So the build \emph{probes} for a JDK, the same way it probes for LuaJIT (chapter~\ref{ch:building}), rather than
+leaving the layer out by default: a build that quietly omits it is exactly how a \texttt{.jar} in the mods folder
+comes to do nothing with nobody able to say why. \src{tools/gen/forge.sh} looks for \texttt{JAVA\_HOME} and then the
+bundled \src{tools/jdk-*}, and the build says which way it went:
+
+\begin{lstlisting}
+  make: Forge layer: in, .jar mods load (tools/jdk-17.0.20.1+1)
+  make: no JDK (set JAVA_HOME) - no Forge layer, so a .jar in mods/ is ignored; the Mods screen
+  make:   on the main menu says so per file (docs/manual ch. 19)
+\end{lstlisting}
+
+\flag{make forge} stays the explicit form. It fails when there is no JDK rather than quietly building a client
+without the layer, and it rebuilds the Java half rather than reusing the jar that is already there, which is what
+to run after changing anything under \src{java/}:
+
+\begin{lstlisting}
+  make                             the client, with the layer when a JDK is there
+  make forge                       the client with the layer, required, plus the Java side beside it
+  make -C java                     the Java side on its own
+\end{lstlisting}
+
+\paragraph{OpenBSD and BTCFI.} One platform note, and it is untested --- nobody here has an OpenBSD machine.
+OpenBSD enforces hardware branch-target control-flow integrity for every process (\S\ref{sec:btcfi}), and a JIT
+that emits code without landing pads dies of it with \texttt{SIGILL}. \src{src/forge/forge\_jvm.c} does not run
+\texttt{java}: it \texttt{dlopen}s \texttt{libjvm.so} into the client's own process. OpenBSD's
+\texttt{devel/jdk/17} and \texttt{devel/jdk/21} ports both set \texttt{USE\_NOBTCFI=Yes}, which marks
+\emph{their} \texttt{java} executable and says plainly that HotSpot's generated code is not landing-pad clean ---
+and that marking is a property of an executable, so it does not reach a program that loads the library for
+itself. Expect a \texttt{make forge} build that actually starts a JVM on OpenBSD amd64 or arm64 to need
+\texttt{make forge LDEXTRA=-Wl,-z,nobtcfi}, which gives up BTCFI for the whole process. Nothing else here is
+affected: with no jars in \src{<gamedir>/mods} no JVM is created, and a build without the layer contains none of
+this.
+
+\section{Using it}
+
+Running the result needs a JRE only if there are mods to load. Put mod jars in \src{<gamedir>/mods}. With no jars there, no
+JVM is started at all and nothing is said. Settings live in \src{<gamedir>/slopcraft-forge.txt}, one
+\texttt{key=value} per line:
+
+\begin{lstlisting}
+  enabled=0                        do not start Java at all
+  javaHome=/usr/local/jdk-17       use this JDK rather than searching for one
+  jar=/path/slopcraft-forge.jar    the API shim, if it is not beside the executable
+  jvmArgs=-Xmx1G -Dfoo=bar         extra JVM options
+\end{lstlisting}
+
+Nothing here is ever fatal: no Java, no shim jar, a mod that throws in its constructor, an exception crossing JNI
+--- each is one line in the log and a game that runs unmodded.
+
+\subsection{The example mod}
+
+\src{java/testmods/hellomod} is a complete Forge 1.12.2 mod, written the way a real one is --- \java{@Mod},
+\java{@Mod.Instance}, \java{@SidedProxy}, \java{@Mod.EventHandler}, \java{@SubscribeEvent} and an
+\texttt{mcmod.info} --- and its entire purpose is to prove that loading works. It touches no
+\java{net.minecraft} class, because \emph{it could not usefully touch one}: as the box above says, a Forge mod
+cannot yet change the game. What it does instead is log every FML callback as it arrives and write the sequence
+to \src{<gamedir>/config/hellomod-stages.txt}, which is what \src{tests/test\_forge.c} reads back.
+
+Build it and install it into a game directory:
+
+\begin{lstlisting}
+  make forge                       builds the client, the shim jar and build/testmods/hellomod.jar
+  make example-mods                copies it, and the Lua examples, into 1.12.2/mods
+  make example-mods GAMEDIR=build/testgame     into some other game directory
+\end{lstlisting}
+
+Starting the client then prints, from the mod's own logger:
+
+\begin{lstlisting}
+  [INFO] forge: Java ./tools/jdk-17.0.20.1+1
+  [INFO] forge: 1 mod(s): hellomod@1.0.0
+  [INFO] [hellomod/INFO] lifecycle: preInit
+  [INFO] [hellomod/INFO] Hello from Hello Mod v1.0.0, config would go in hellomod.cfg
+  [INFO] [hellomod/INFO] lifecycle: proxy=client
+  [INFO] [hellomod/INFO] lifecycle: newRegistry
+  [INFO] forge:   hellomod 1.0.0 (Hello Mod): loaded
+  [INFO] forge: 1 mod(s) from <gamedir>/mods (main menu -> Mods for the list)
+  [INFO] [hellomod/INFO] lifecycle: init
+  [INFO] [hellomod/INFO] lifecycle: postInit
+  [INFO] [hellomod/INFO] lifecycle: loadComplete
+  [INFO] [hellomod/INFO] every FML callback arrived, in order:
+           preInit,proxy=client,newRegistry,init,postInit,loadComplete
+\end{lstlisting}
+
+That log is the whole deliverable. Nothing appears in the world, and nothing is supposed to.
+
+\subsection{Seeing what loaded}
+
+A jar that loads silently cannot be told apart from one that did not load at all, so the layer says so twice: the
+lines above in the log, and the \textbf{Mods} button on the main menu (chapter~\ref{ch:gui}), which lists the
+Forge mods beside the Lua ones with their state --- \texttt{loaded}, or the error that disabled them.
+
+A client built \emph{without} the layer --- or one that has it but found no Java, or no shim jar --- does not ignore
+a mod jar in silence either. Every \texttt{.jar} in \src{<gamedir>/mods} that nothing loaded is listed on that same
+Mods screen, in red, by file name, with the reason and what to do:
+
+\begin{lstlisting}
+  hellomod.jar
+  Forge  -  not loaded
+  this build has no Forge layer, so .jar mods are ignored - rebuild with "make forge" (needs a JDK)
+\end{lstlisting}
+
+The other reasons it prints are \texttt{no slopcraft-forge.jar beside the client}, \texttt{no Java on this machine},
+a JVM that would not start, a shim jar that does not match the client, and the layer being turned off in
+\src{slopcraft-forge.txt}. It is \java{forge\_status} in \src{src/forge/forge\_main.c}, and \java{mods\_jar\_count} in
+\src{src/mods.c} is the list of files it applies to.
+
+\section{Is it worth finishing?}
+
+Steps 2, 6 and 7 above are each larger than everything done so far, and step 7 has no upper bound: matching
+vanilla's render loop closely enough for a drawing mod is matching vanilla's renderer. The LuaJIT API has none of
+these problems, because it is designed against SlopCraft's own structures rather than against the shape of somebody
+else's engine. The honest reading is that the Java layer is worth keeping as what it now is --- a working mod
+loader that can run a mod's lifecycle, useful for mods that are pure logic and configuration --- and that
+completing it to the point where an arbitrary CurseForge mod works is not a realistic goal beside the Lua API.
+Whatever effort the Forge layer does get is best spent on step 6, the registry bridge, because that is what turns
+``the mod loads'' into ``the mod adds something'', and because the Lua API needs the same dynamic registries.

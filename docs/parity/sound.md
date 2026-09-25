@@ -4,9 +4,11 @@
 This chapter covers `net.minecraft.client.audio` (SoundHandler, SoundManager, SoundRegistry, SoundList and its
 serializer, Sound, SoundEventAccessor, the ISound family, MusicTicker and the moving/tickable sounds) and the parts of
 `EntityRenderer`/`WorldClient` that start ambient sounds. The classes were listed from `tools/src-mcp` and compared with
-`src/sound.c` (registry, selection, mixer, music), `src/vorbis.c` (our Ogg Vorbis decoder, replacing paulscode's
-CodecJOrbis) and the output backends `src/audio_win32.c` (waveOut), `src/audio_sndio.c` (OpenBSD) and
-`src/audio_alsa.c` (the Makefile and build.sh pick sndio on OpenBSD/NetBSD, where it is the primary Unix backend, and ALSA
+`src/sound.c` (registry, selection, mixer, music), `src/vorbis.c` (Xiph's libvorbisfile, which the build requires,
+replacing paulscode's CodecJOrbis; it is not sample-exact with JOrbis and nothing in this audit depends on being
+so, since parity here is about which sound plays, when, and at what gain, not about which decoder produced the PCM)
+and the output backends `src/audio_win32.c` (waveOut), `src/audio_sndio.c` (OpenBSD) and
+`src/audio_alsa.c` (the Makefile picks sndio on OpenBSD/NetBSD, where it is the primary Unix backend, and ALSA
 elsewhere). paulscode SoundSystem + LWJGL OpenAL are replaced by our own software mixer; where OpenAL's
 behaviour matters (linear attenuation, pitch) it is reproduced. The development machine has no audio device, so the
 mixer is verified offline (the offline init and mix entry points of src/sound.c).

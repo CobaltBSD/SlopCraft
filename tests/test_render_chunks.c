@@ -6,7 +6,8 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_render_chunks.c src/render_util.c \
  *     src/render_colors.c src/render_block.c src/render_chunks.c src/world.c src/region.c src/block.c src/mathx.c \
  *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c src/datafix.c \
- *     -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32
+ *     -Itools/deps/include -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32 \
+ *     -Ltools/deps/lib -lpng -lz && ./build/test_render_chunks.exe
  */
 #include "../src/render.h"
 #include "../src/blocks_internal.h"
@@ -36,7 +37,13 @@ static int fails, checks;
 int  chunks_debug_build_section(World *w, int cx, int sy, int cz, int layer_quad_counts[LAYER_COUNT]);
 int  chunks_debug_vertex(int layer, int index, float out[10]);
 int  chunks_debug_group(int layer, int face, int *start, int *count, float *plane_min, float *plane_max);
+int  chunks_debug_resort(int cx, int sy, int cz, double cam_x, double cam_y, double cam_z);
+int  chunks_debug_group_faces_away(int layer, int face, float rx, float ry_eye, float rz);
+int  chunks_debug_rendered_sections(const int *layers, int n);
+int  chunks_debug_walk_reach(double cam_x, double cam_y, double cam_z, int spectator, int max_passes);
+int  chunks_debug_settle(double cam_x, double cam_y, double cam_z, int max_passes);
 void lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
+double render_now_seconds(void);
 
 /* ======================================================================== stubs */
 
@@ -91,6 +98,8 @@ void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
 void gen_find_spawn(ChunkGenerator *g, struct World *w, int *x, int *y, int *z) {}
 void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_warm_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_prewarm(void) {}
 void gen_create_bonus_chest(struct World *w) {}
 void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {}
 Nbt *tile_get_or_create(World *w, int x, int y, int z) { return NULL; }
@@ -204,6 +213,32 @@ static void put(World *w, int x, int y, int z, int id, int meta) {
 
 static void set_block_light(World *w, int x, int y, int z, int v) { set_nib(section_at(w, x, y, z)->block_light, sidx(x, y, z), v); }
 
+/* A world of (2*radius+1)^2 loaded chunks with one block of stone at y = 0 under all of them and air above, for
+ * the visibility-walk reach test. One block thick, so every column has geometry in exactly one section and the
+ * count the walk should reach is a number and not an estimate. */
+static World *make_flat_world(int radius) {
+    World *w = xcalloc(1, sizeof *w);
+    w->has_sky_light = 1;
+    w->chunk_hash_cap = 1024;
+    w->chunk_hash = xcalloc((size_t)w->chunk_hash_cap, sizeof(Chunk *));
+    for (int cx = -radius; cx <= radius; cx++)
+        for (int cz = -radius; cz <= radius; cz++) {
+            Chunk *c = xcalloc(1, sizeof *c);
+            c->cx = cx; c->cz = cz; c->loaded = 1;
+            memset(c->biomes, 1, sizeof c->biomes);
+            uint32_t h = chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1);
+            c->hash_next = w->chunk_hash[h];
+            w->chunk_hash[h] = c;
+            w->chunk_count++;
+        }
+    for (int cx = -radius; cx <= radius; cx++)
+        for (int cz = -radius; cz <= radius; cz++)
+            for (int lx = 0; lx < 16; lx++)
+                for (int lz = 0; lz < 16; lz++)
+                    put(w, cx * 16 + lx, 0, cz * 16 + lz, ID_STONE, 0);
+    return w;
+}
+
 static void clear_world(World *w) {
     for (int cx = -2; cx <= 2; cx++)
         for (int cz = -2; cz <= 2; cz++) {
@@ -227,6 +262,39 @@ static int find_quad(int layer, int count, int axis, float value, float a0, floa
         if (ok) return q * 4;
     }
     return -1;
+}
+
+/* Pump chunks_update until the batcher has nothing left to hand back, and return how many sections it collected
+ * altogether. The meshes are built on the batcher's threads, so a section queued by one call comes back on some
+ * later one, a few at a time; what a single call takes only measures the scheduler. */
+static int collect_all(void) {
+    /* A frame is a visibility walk and then a rebuild pass over what it reached (setupTerrain's renderInfos loop),
+     * so the settle has to run both: chunks_update on its own has no candidates to find. */
+    return chunks_debug_settle(8.0, 64.0, 8.0, 400);
+}
+
+/* The translucent layer must come out back to front: quad n's centre is never farther from the camera than quad
+ * n-1's. Positions from chunks_debug_vertex are relative to the section origin, so the camera is too. Reports the
+ * x of the first and last quad's centre, which says which end of a line of blocks is drawn first. */
+static void sorted_from(int nq, float cx, float cy, float cz, float *first_x, float *last_x) {
+    float prev = 3.4e38f;
+    int bad = 0;
+    for (int q = 0; q < nq; q++) {
+        float mx = 0, my = 0, mz = 0, v[10];
+        for (int k = 0; k < 4; k++) {
+            chunks_debug_vertex(LAYER_TRANSLUCENT, q * 4 + k, v);
+            mx += v[0] * 0.25f; my += v[1] * 0.25f; mz += v[2] * 0.25f;
+        }
+        float dx = mx - cx, dy = my - cy, dz = mz - cz;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > prev + 1e-3f) bad++;
+        prev = d2;
+        if (q == 0) *first_x = mx;
+        if (q == nq - 1) *last_x = mx;
+    }
+    printf("  sorted from (%g,%g,%g): %d out of order, first quad x %.2f last %.2f\n",
+           (double)cx, (double)cy, (double)cz, bad, (double)*first_x, (double)*last_x);
+    CHECK(bad == 0);
 }
 
 /* ======================================================================== tests */
@@ -369,18 +437,15 @@ int main(void) {
     clear_world(w);
     put(w, 8, 64, 8, ID_STONE, 0);
     put(w, 40, 64, 8, ID_STONE, 0);    /* chunk (2,0): neighbours not loaded -> not built */
-    chunks_update(8.0, 64.0, 8.0, 1.0);
-    ChunkStats cs;
-    chunks_stats(&cs);
-    printf("chunks_update: built %d\n", cs.sections_built_last);
-    CHECK(cs.sections_built_last == 1);
-    chunks_update(8.0, 64.0, 8.0, 1.0);
-    chunks_stats(&cs);
-    CHECK(cs.sections_built_last == 0);
-    chunks_mark_dirty(8, 64, 8, 8, 64, 8);
-    chunks_update(8.0, 64.0, 8.0, 1.0);
-    chunks_stats(&cs);
-    CHECK(cs.sections_built_last == 1);
+    int built = collect_all();
+    printf("chunks_update: built %d (the 3x3 columns whose own neighbours are loaded: %d)\n",
+           built, 9 * CHUNK_SECTIONS);
+    CHECK(built == 9 * CHUNK_SECTIONS);
+    CHECK(collect_all() == 0);
+    chunks_mark_dirty(8, 64, 8, 8, 64, 8);   /* expands by one block: sections y>>4 = 3 and 4 of column (0,0) */
+    int again = collect_all();
+    printf("after mark_dirty: rebuilt %d\n", again);
+    CHECK(again == 2);
     chunks_shutdown();
 
     /* 10. face groups: every quad sits in the group matching its own normal, inside the recorded plane range, and a
@@ -424,6 +489,46 @@ int main(void) {
     CHECK(grouped > 0 && group_fail == 0 && skip_fail == 0);
     chunks_shutdown();
 
+    /* 11. the translucent layer: quads come out back to front from the camera they were sorted for, and
+     * RenderGlobal.renderBlockLayer's rule - re-sort when the camera has moved more than one block from where it
+     * last sorted - decides when that order is redone. The layer lives in a vertex buffer now, so getting this
+     * wrong is not a wasted sort but a frame drawn in the wrong order. */
+    clear_world(w);
+    for (int x = 1; x <= 13; x += 2) put(w, x, 70, 8, ID_WATER, 0);   /* isolated sources, 2 apart, along x */
+    chunks_debug_build_section(w, 0, 4, 0, counts);
+    printf("translucent line: %d quads\n", counts[LAYER_TRANSLUCENT]);
+    CHECK(counts[LAYER_TRANSLUCENT] == 7 * (1 + 1 + 1 + 8));
+    {
+        /* the last quad's centre must never be farther from the camera than the one before it. Positions from
+         * chunks_debug_vertex are relative to the section origin, so the camera has to be too. */
+        int nq = counts[LAYER_TRANSLUCENT];
+        float first_mid = 0.0f, last_mid = 0.0f;
+
+        /* built with the camera at the section centre (chunks_debug_build_section) */
+        sorted_from(nq, 8.0f, 8.0f, 8.0f, &first_mid, &last_mid);
+
+        /* first call: nothing has been sorted yet, so the threshold is met however small the move */
+        CHECK(chunks_debug_resort(0, 4, 0, -50.0, 72.0, 8.0) == 1);
+        sorted_from(nq, -50.0f, 8.0f, 8.0f, &first_mid, &last_mid);
+        CHECK(first_mid > last_mid);        /* camera far to the west: the east end is drawn first */
+
+        /* half a block is not a block: the order is left alone, still the one sorted for x = -50 */
+        CHECK(chunks_debug_resort(0, 4, 0, -50.5, 72.0, 8.0) == 0);
+        sorted_from(nq, -50.0f, 8.0f, 8.0f, &first_mid, &last_mid);
+        CHECK(first_mid > last_mid);
+
+        /* 1.01 blocks is: sorted again, for a camera that has barely moved, so the order does not change */
+        CHECK(chunks_debug_resort(0, 4, 0, -51.01, 72.0, 8.0) == 1);
+        sorted_from(nq, -51.01f, 8.0f, 8.0f, &first_mid, &last_mid);
+        CHECK(first_mid > last_mid);
+
+        /* across to the other side: the order has to come out reversed */
+        CHECK(chunks_debug_resort(0, 4, 0, 70.0, 72.0, 8.0) == 1);
+        sorted_from(nq, 70.0f, 8.0f, 8.0f, &first_mid, &last_mid);
+        CHECK(first_mid < last_mid);        /* camera far to the east: the west end is drawn first */
+    }
+    chunks_shutdown();
+
     /* ---- ItemColors with NBT (render_colors.c item_stack_color_multiplier), values from ItemColors.init ---- */
     {
         ItemStack st = {0};
@@ -465,6 +570,109 @@ int main(void) {
         egg.tag = t3;
         CHECK(item_stack_color_multiplier(&egg, 0) == 894731 && item_stack_color_multiplier(&egg, 1) == 0);
         nbt_free(t3);
+    }
+
+    /* 12. the per-facing skip is conservative for EVERY eye, not only for one placed far behind each group.
+     * The skip has no vanilla counterpart - vanilla submits a section's whole layer and lets GL_CULL_FACE sort
+     * the facings out - so the only thing that makes it legitimate is that it can never drop a quad the GPU
+     * would have rasterised. That is what this sweeps: a section with geometry at several heights and depths,
+     * an eye at every point of a 9x9x9 grid running well outside the section in all three axes, and for every
+     * (eye, facing) where group_faces_away says skip, every quad of that group checked against that eye on its
+     * own plane. A quad facing the eye inside a skipped group would be a dropped pixel. */
+    clear_world(w);
+    for (int x = 2; x < 14; x++)
+        for (int z = 2; z < 14; z++) {
+            put(w, x, 64, z, ID_STONE, 0);                                  /* a floor at the section's y = 0 */
+            if ((x * 7 + z * 3) % 5 == 0) put(w, x, 68, z, ID_STONE, 0);    /* scattered blocks higher up */
+            if ((x + z) % 4 == 0) put(w, x, 74, z, ID_STONE, 0);            /* and higher again */
+        }
+    put(w, 7, 70, 7, ID_STONE, 0);                                          /* one block on its own in the middle */
+    chunks_debug_build_section(w, 0, 4, 0, counts);
+    {
+        static const float NORMAL[6][3] = {{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
+        int skips = 0, kept = 0, wrong = 0;
+        for (int ex = 0; ex < 9; ex++)
+            for (int ey = 0; ey < 9; ey++)
+                for (int ez = 0; ez < 9; ez++) {
+                    /* -8 .. 24 in steps of 4: outside the section on both sides of all three axes, and inside */
+                    float cx = -8.0f + 4.0f * ex, cy = -8.0f + 4.0f * ey, cz = -8.0f + 4.0f * ez;
+                    for (int face = 0; face < 6; face++) {
+                        int start, count;
+                        float pmin, pmax;
+                        chunks_debug_group(LAYER_SOLID, face, &start, &count, &pmin, &pmax);
+                        if (count == 0) continue;
+                        if (!chunks_debug_group_faces_away(LAYER_SOLID, face, cx, cy, cz)) { kept++; continue; }
+                        skips++;
+                        for (int i = start; i < start + count; i += 4) {
+                            float v[10];
+                            chunks_debug_vertex(LAYER_SOLID, i, v);
+                            /* the quad's own plane coordinate, and the eye's along the same axis */
+                            float plane = NORMAL[face][1] != 0 ? v[1] : NORMAL[face][2] != 0 ? v[2] : v[0];
+                            float eye = NORMAL[face][1] != 0 ? cy : NORMAL[face][2] != 0 ? cz : cx;
+                            float n = NORMAL[face][0] + NORMAL[face][1] + NORMAL[face][2];   /* +1 or -1 */
+                            if ((eye - plane) * n > 0.0f) wrong++;   /* front-facing, and it was skipped */
+                        }
+                    }
+                }
+        printf("facing skip sweep: %d eye/facing pairs skipped, %d kept, %d skipped quads faced the eye\n",
+               skips, kept, wrong);
+        CHECK(skips > 0 && kept > 0 && wrong == 0);
+        /* and the skip is not vacuous: an eye above the floor keeps its up faces and drops its down faces */
+        CHECK(chunks_debug_group_faces_away(LAYER_SOLID, FACE_DOWN, 8.0f, 20.0f, 8.0f) == 1);
+        CHECK(chunks_debug_group_faces_away(LAYER_SOLID, FACE_UP, 8.0f, 20.0f, 8.0f) == 0);
+        CHECK(chunks_debug_group_faces_away(LAYER_SOLID, FACE_DOWN, 8.0f, -20.0f, 8.0f) == 0);
+        CHECK(chunks_debug_group_faces_away(LAYER_SOLID, FACE_UP, 8.0f, -20.0f, 8.0f) == 1);
+        CHECK(chunks_debug_group_faces_away(LAYER_SOLID, 6, 8.0f, 20.0f, 8.0f) == 0);   /* never skipped */
+    }
+    chunks_shutdown();
+
+    /* 13. RenderGlobal.getRenderedChunks - the F3 overlay's "C:" numerator. A section counts when the walk
+     * reached it, it has been built (not CompiledChunk.DUMMY) and at least one of the four layers has geometry
+     * (!CompiledChunk.isEmpty()). It is the union over the layers, not the largest single layer's draw list:
+     * a section holding nothing but water is empty in the solid layer and vanilla counts it. */
+    {
+        int none[1] = {0};
+        int dummy[1] = {-1};
+        int solid[1] = {1 << LAYER_SOLID};
+        int water[1] = {1 << LAYER_TRANSLUCENT};
+        CHECK(chunks_debug_rendered_sections(none, 1) == 0);      /* built and empty: isEmpty() */
+        CHECK(chunks_debug_rendered_sections(dummy, 1) == 0);     /* reached but not built: DUMMY */
+        CHECK(chunks_debug_rendered_sections(solid, 1) == 1);
+        CHECK(chunks_debug_rendered_sections(water, 1) == 1);     /* translucent only still counts */
+        /* five sections: three solid-only, two water-only. The largest single layer's list is 3; the answer is 5 */
+        int mix[6] = {1 << LAYER_SOLID, 1 << LAYER_TRANSLUCENT, 1 << LAYER_SOLID,
+                      1 << LAYER_TRANSLUCENT, 1 << LAYER_SOLID, 0};
+        CHECK(chunks_debug_rendered_sections(mix, 6) == 5);
+        /* a section counts once however many layers it has geometry in */
+        int all[1] = {(1 << LAYER_COUNT) - 1};
+        CHECK(chunks_debug_rendered_sections(all, 1) == 1);
+        int cut[2] = {1 << LAYER_CUTOUT, 1 << LAYER_CUTOUT_MIPPED};
+        CHECK(chunks_debug_rendered_sections(cut, 2) == 2);
+        printf("getRenderedChunks: union over layers, 5 of the 6 mixed sections counted\n");
+    }
+
+    /* The visibility walk reaches the whole world in range with no GL under it.
+     *
+     * A section becomes passable to the walk because it is built, never because its geometry reached the GPU -
+     * there is no GL context here at all, so g_vbo_ok is 0, section_upload does nothing and Section.vbo_ok stays
+     * 0 for every section, exactly as in the headless build (src/gl_null.c) and on the OpenGL 1.1 path. If the
+     * walk ever came to depend on the upload it would stop at the frontier of what it had already drawn, queue
+     * nothing further and settle at a fixed fraction of the world - which from the outside looks just like a
+     * world that has finished loading. Here it is a number: one flat block of stone under every column, so every
+     * column has geometry in exactly one section, and the walk must reach (2r+1)^2 of them - the square the
+     * render distance covers - and must grow with the render distance rather than stick at a frontier. */
+    {
+        for (int pass = 0; pass < 2; pass++) {
+            int rd = pass ? 6 : 3;
+            /* one ring spare: a section is built only when all eight surrounding chunks are loaded */
+            World *fw = make_flat_world(rd + 1);
+            RenderSettings frs = {rd, 2, 1, 4, 1};
+            chunks_init(fw, &frs);
+            int reach = chunks_debug_walk_reach(8.0, 100.0, 8.0, 1, 20000);
+            int want = (2 * rd + 1) * (2 * rd + 1);
+            printf("walk reach, no GL, render distance %d: %d sections of a wanted %d\n", rd, reach, want);
+            CHECK(reach == want);
+        }
     }
 
     printf("%d checks, %d failures\n", checks, fails);

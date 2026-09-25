@@ -2,18 +2,22 @@
  * (gui_enchant.c): brewing, hoppers (chest, double chest, furnace side rules, item pickup, redstone lock), beacon
  * levels + effects, spawners, daylight detector, end gateway counters, enchantment offers for a fixed xpSeed and
  * bookshelf count (hand-computed from java.util.Random), enchanting, anvil costs and the anvil screen take flow.
- * Uses a COPY of a save under build/testgame/saves (never 1.12.2/saves), opened read-only.
+ * World: flat_test, the generated superflat world declared in tests/testworlds.h, opened read-only - never
+ * 1.12.2/saves. It is created on demand; tools/testworlds.sh makes the whole of build/testgame.
  *
- * Build + run (Git Bash, project root, after ./build.sh):
+ * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+ *   mkdir -p build/tmp
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_tiles.c $(find build/obj -name "*.o" ! -name game.o) \
- *     build/tmp/game_nomain.o -o build/test_tiles.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_tiles.c $(find src -name "*.o" ! -name game.o) \
+ *     build/tmp/game_nomain.o -o build/test_tiles.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_tiles.exe ..
  */
 #include "../src/entity_internal.h"
 #include "../src/assets.h"
 #include "../src/tile_tick.h"
+#include "testworlds.h"
 #include "../src/gui_enchant.h"
 #include "../src/gui_container.h"
 #include "../src/crafting.h"
@@ -490,10 +494,8 @@ int main(int argc, char **argv) {
     item_init();
     if (!assets_init(root)) { fprintf(stderr, "assets_init(%s) failed\n", root); return 1; }
     entity_types_init();
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
-    World *w = world_open(dir, 0);
-    if (!w) { printf("cannot open %s\n", dir); return 1; }
+    World *w = testworld_open(root, "flat_test");
+    if (!w) return 1;
     w->read_only = 1;
     if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
     nbt_set_string(w->info.game_rules, "doMobSpawning", "false");

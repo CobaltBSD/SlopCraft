@@ -4,11 +4,13 @@
  * progress JSON round trip + file save / load, statistics naming / merging / formatting and JSON round trip.
  * Uses a throw-away flat world under build/advtest/world (never 1.12.2/saves).
  *
- * Build + run (Git Bash, project root, after ./build.sh):
+ * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+ *   mkdir -p build/advtest
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/advtest/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_advancements.c $(find build/obj -name '*.o' ! -name game.o) \
- *     build/advtest/game_nomain.o -o build/test_advancements.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_advancements.c $(find src -name '*.o' ! -name game.o) \
+ *     build/advtest/game_nomain.o -o build/test_advancements.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_advancements.exe ..
  */
 #include "../src/advancements.h"
@@ -25,7 +27,8 @@ static int fails, passes;
 
 static int crit_obtained(const char *adv, const char *crit) {
     Advancement *a = adv_get(adv);
-    for (int i = 0; a && i < a->criteria_count; i++) if (!strcmp(a->criteria[i].name, crit)) return a->criteria[i].obtained;
+    for (int i = 0; a && i < a->criteria_count; i++)
+        if (!strcmp(a->criteria[i].name, crit)) return adv_player_obtained(NULL, a, i, NULL);
     return -1;
 }
 
@@ -195,7 +198,7 @@ int main(int argc, char **argv) {
     int done_before = 0, crit_before = 0;
     for (int i = 0; i < n; i++) {
         done_before += adv_is_done(adv_at(i));
-        for (int k = 0; k < adv_at(i)->criteria_count; k++) crit_before += adv_at(i)->criteria[k].obtained;
+        for (int k = 0; k < adv_at(i)->criteria_count; k++) crit_before += adv_player_obtained(NULL, adv_at(i), k, NULL);
     }
     adv_reset_progress();
     CHECK("reset clears progress", !adv_is_done(story), "%d", adv_is_done(story));
@@ -203,7 +206,7 @@ int main(int argc, char **argv) {
     int done_after = 0, crit_after = 0;
     for (int i = 0; i < n; i++) {
         done_after += adv_is_done(adv_at(i));
-        for (int k = 0; k < adv_at(i)->criteria_count; k++) crit_after += adv_at(i)->criteria[k].obtained;
+        for (int k = 0; k < adv_at(i)->criteria_count; k++) crit_after += adv_player_obtained(NULL, adv_at(i), k, NULL);
     }
     char *json2 = adv_progress_to_json();
     CHECK("progress JSON round trip", done_after == done_before && crit_after == crit_before && !strcmp(json, json2),

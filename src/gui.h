@@ -25,6 +25,8 @@ int  i18n_is_unicode(void);                                               /* Loc
 int  gui_is_unicode(void);                                                /* Minecraft.isUnicode (+ forceUnicodeFont) */
 const char *i18n(const char *key);                                        /* returns key if missing */
 const char *i18n_fmt(const char *key, ...);                               /* %s/%d/%1$s formats; static rotating buffer */
+void i18n_put(const char *key, const char *value);                        /* mods.c: add or replace one entry */
+int  i18n_has(const char *key);
 
 /* ---- drawing helpers (Gui / GuiScreen) in scaled GUI coordinates ---- */
 void gui_begin_2d(Game *g);                                               /* ortho setup like EntityRenderer.setupOverlayRendering */
@@ -178,6 +180,12 @@ Screen *screen_error(const char *title, const char *message);
 /* ---- HUD (GuiIngame) ---- */
 void hud_draw(Game *g, float partial);
 void hud_tick(Game *g);
+/* F3 extras: Minecraft.frameTimer.addFrame (call once per game loop iteration, feeds the Alt+F3 lagometer), the
+ * Shift+F3 profiler pie (Minecraft.displayDebugInfo, call after the frame is drawn and before the swap; it also
+ * turns the profiler on and off) and its 0-9 section navigation (updateDebugProfilerName) */
+void gui_frame_timer_mark(void);
+void gui_profiler_frame(Game *g);
+void gui_debug_profiler_select(int n);
 /* GuiNewChat.getChatComponent geometry: index into Game.chat of the message under the mouse while the chat is open,
  * and the pixel column inside that message's full text; -1 when none. */
 int  hud_chat_line_at(Game *g, int mouse_x, int mouse_y, int *out_col);

@@ -1,10 +1,11 @@
 /* render.h - world rendering: chunk meshes (RenderGlobal/RenderChunk/ChunkRenderDispatcher/BlockRendererDispatcher/
  * BlockModelRenderer/BlockFluidRenderer/BlockColors) and GL helpers shared by the frame renderer and GUI.
  *
- * GL requirements: OpenGL 1.1 fixed function only (client-side vertex arrays, glDrawArrays, display lists allowed).
- * No VBOs, no shaders, no multitexture. The lightmap (EntityRenderer.updateLightmap) is applied on the CPU:
- * every chunk vertex stores its base colour (tint * AO/shade) and interpolated lightmap coords (sky, block in 0..15
- * float space); colours are recomputed from the current 16x16 lightmap when it changes. */
+ * GL requirements: OpenGL 1.1 fixed function (client-side vertex arrays, glDrawArrays, display lists allowed), no
+ * shaders. The chunk renderer alone uses vertex buffers (1.5), multitexture (1.3) and glMultiDrawArrays (1.4) when
+ * the driver has them and falls back to 1.1 without. Every chunk vertex stores its base colour (tint * AO/shade) and
+ * interpolated lightmap coords (sky, block); terrain samples the lightmap (EntityRenderer.updateLightmap) as a
+ * texture on unit 1, or without multitexture recomputes vertex colours on the CPU when it changes. */
 #ifndef SC_RENDER_H
 #define SC_RENDER_H
 
@@ -56,8 +57,32 @@ int  chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam
 /* the view entity's eye height: cam_y above is the feet position (the modelview applies -eyeHeight separately),
  * so the back-face group test needs this to know where the eye actually is. Set once per frame before drawing. */
 void chunks_set_eye_height(float eye);
+/* setupTerrain's other inputs: EntityPlayer.isSpectator() of the local player and RenderGlobal.getViewVector. */
+void chunks_set_view(int spectator, float look_x, float look_y, float look_z);
 typedef struct { int sections_total, sections_visible, sections_built_last, quads; } ChunkStats;
 void chunks_stats(ChunkStats *out);
+/* SC_STREAMLOG's frontier diagnosis: over the render-distance square, how many loaded chunks have no Column at all
+ * (the walk stops dead at those), how many of their sections are unbuilt, how many have a build in flight, and how
+ * deep the batcher queue is. A world that has stopped growing short of its final section count is one of these
+ * four; which one says whose fault it is. Walks the square, so only an instrument. */
+void chunks_frontier(int *no_column, int *unbuilt, int *in_flight, int *queue_depth);
+/* SC_EDITLAG=1: the local player has just broken or placed the block at (x, y, z). The next rebuild of the section
+ * that holds it is timed from here and logged, which is how long that edit took to appear. Nothing but the log
+ * depends on it, and with SC_EDITLAG unset it returns on its first line. */
+void chunks_note_edit(int x, int y, int z);
+/* RenderChunk.renderChunksUpdated: sections rebuilt since the last call, which resets it (Minecraft.debug, 1/s) */
+int  chunks_take_updated_count(void);
+/* Frame-timing instrumentation (SC_FRAMELOG): seconds spent in the last frame in chunks_update (collect + queue),
+ * the visibility walk, list building/sorting, and GL submission (all layers), plus the walks run so far. */
+typedef struct { double update, walk, list, draw; int walks, uploads; double u_collect, u_free, u_cols, u_scan, u_queue;
+                 double u_drop; int dropped, repacks, repacks_cpu;
+                 /* draw_runs: the vertex ranges submitted and the regions bound over all four layers of a frame.
+                  * How many ranges one region's buffer breaks into says how densely the sections being drawn sit in
+                  * it, which is what a glMultiDrawArrays costs beyond its vertices. */
+                 int runs, regions; } ChunkTiming;
+    /* u_drop/dropped: the col_free half of u_cols. repacks/repacks_cpu: arena_repack calls this frame, and how
+     * many of them took the re-upload-from-the-CPU path rather than glCopyBufferSubData. */
+void chunks_timing(ChunkTiming *out);
 
 /* Block tint (BlockColors.colorMultiplier) for world blocks; x/y/z used for biome colours. Returns 0xRRGGBB. */
 int  block_color_multiplier(BState s, World *w, int x, int y, int z, int tint_index);

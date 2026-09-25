@@ -82,4 +82,14 @@ uint8_t *assets_load_mcmeta(const char *ns, const char *path, size_t *len);
 /* an asset index object by its key ("pack.mcmeta": the default pack's metadata with its language list) */
 uint8_t *assets_load_index_object(const char *key, size_t *len);
 
+/* ---- the mod layer (mods.c) ----
+ * One loader below everything else. It is asked only when neither a selected resource pack nor the default
+ * resources hold assets/<ns>/<path>, so a mod can add resources but never replace a vanilla one: the client's own
+ * assets always win, whatever a mod ships. The list callback does the same for assets_list, which is how a mod's
+ * item models reach the atlas stitcher. Both are NULL until mods_init installs them, and stay NULL in a build
+ * without Lua and in a run with no mods, where every lookup above is exactly what it was. */
+typedef uint8_t *(*AssetFallback)(void *ctx, const char *ns, const char *path, size_t *len);
+typedef void (*AssetFallbackList)(void *ctx, const char *ns, const char *dir_prefix, AssetVisitor fn, void *fn_ctx);
+void assets_set_fallback(AssetFallback fn, AssetFallbackList list, void *ctx);
+
 #endif

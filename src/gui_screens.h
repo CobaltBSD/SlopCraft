@@ -119,8 +119,14 @@ void lan_clear(void);
 int  lan_parse_ping(const char *msg, char *motd, size_t motd_len, char *ad, size_t ad_len);
 void lan_add_server(const char *msg, const char *host_address);   /* LanServerList.addServer */
 
+/* ---- server_lan.c: GuiShareToLan, the pause menu's "Open to LAN" ---- */
+Screen *screen_share_to_lan(void);
+
 /* ---- gui_menus.c ---- */
 Screen *screen_main_menu_resume(void);     /* back to the same GuiMainMenu (splash kept) */
+/* GuiModList, the main menu's "Mods" button: the Lua mods that loaded and failed, plus the Forge layer's jars */
+Screen *screen_mod_list(void);
+extern const ScreenClass MOD_LIST_CLASS;
 void gui_menu_displayed(Game *g);          /* displayGuiScreen(GuiMainMenu / GuiMultiplayer) side effects */
 /* ---- gui_chat.c: GuiNewChat.clearChatMessages and NarratorChatListener ---- */
 void gui_chat_clear(Game *g, int sent);

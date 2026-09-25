@@ -42,11 +42,12 @@ void  strmap_free(StrMap *m);
 uint8_t *inflate_raw(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len);
 uint8_t *zlib_decompress(const uint8_t *src, size_t src_len, size_t *out_len);
 uint8_t *gzip_decompress(const uint8_t *src, size_t src_len, size_t *out_len);
-/* Stored/fixed-huffman deflate producing valid zlib streams (used when writing saves). */
+/* DEFLATE at level 6 in a zlib or gzip wrapper: byte for byte what java.util.zip writes (used when writing saves). */
 uint8_t *zlib_compress(const uint8_t *src, size_t len, size_t *out_len);
 uint8_t *gzip_compress(const uint8_t *src, size_t len, size_t *out_len);
 uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n);
-uint32_t adler32(const uint8_t *p, size_t n);
+/* adler32 is compress.c's own business: it is only ever the zlib stream trailer, and the name would collide with
+ * the system zlib's, which that file includes. */
 
 /* ---- zip archives (zip.c) ---- */
 typedef struct ZipEntry { char *name; uint32_t offset, csize, usize; uint16_t method; } ZipEntry;
@@ -78,6 +79,7 @@ JVal *json_get(const JVal *obj, const char *key);
 const char *json_str(const JVal *v, const char *key, const char *def);
 double json_num(const JVal *v, const char *key, double def);
 int json_bool(const JVal *v, const char *key, int def);
+char *json_to_text(const JVal *v);   /* Gson's compact form (malloc'd); a text component as it crosses the wire */
 
 /* ---- NBT (nbt.c) ---- */
 typedef enum { TAG_END, TAG_BYTE, TAG_SHORT, TAG_INT, TAG_LONG, TAG_FLOAT, TAG_DOUBLE,
@@ -114,5 +116,17 @@ Nbt *nbt_add(Nbt *parent, Nbt *child);  /* appends to list/compound, replacing s
 Nbt *nbt_set_int(Nbt *c, TagType t, const char *name, int64_t v);
 Nbt *nbt_set_double(Nbt *c, TagType t, const char *name, double v);
 Nbt *nbt_set_string(Nbt *c, const char *name, const char *s);
+
+
+/* ------------------------------------------------------------------ the client-thread guard (server.h)
+ * The sound engine, the particle manager, the chat buffer, the renderer and the single-player statistics and
+ * advancements belong to the thread that runs the frame loop. Once the integrated server ticks on a thread of its
+ * own, a call into any of them from anywhere else is a bug - one that usually shows up much later, somewhere
+ * else. SC_THREADGUARD=1 turns each into one warning naming the function that was called and the thread it was
+ * called from; off (the default) each check is one predictable branch.
+ *   thread_guard_set_client   main(), once, on the thread that will render
+ *   thread_guard_client_only  at the top of a function that must only run there */
+void thread_guard_set_client(void);
+void thread_guard_client_only(const char *what);
 
 #endif

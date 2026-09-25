@@ -3,6 +3,7 @@
 #include "maps.h"
 #include "entity.h"
 #include "gen_biome.h"   /* gen_provider_biomes, biome_get (ItemMap.renderBiomePreviewMap) */
+#include "server.h"      /* server_player_name: map decorations are keyed by it */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,8 +158,11 @@ MapData *mapdata_new(int id) {
     return d;
 }
 
+static void map_infos_free(MapData *d);
+
 void mapdata_free(MapData *d) {
     if (!d) return;
+    map_infos_free(d);
     free(d->decorations);
     free(d);
 }
@@ -171,10 +175,68 @@ void mapdata_calculate_center(MapData *d, double x, double z, int scale) {
     d->z_center = b * n2 + n2 / 2 - 64;
 }
 
+/* MapData.MapInfo: what one player has not been sent yet.  Single player has none (the local client reads the
+ * MapData directly); a player the server serves gets one per map, which is the dirty rectangle SPacketMaps
+ * carries and the "step" ItemMap.updateMapData scans with. */
+typedef struct MapInfo {
+    Player *player;
+    int dirty, min_x, min_y, max_x, max_y, tick, step;
+    struct MapInfo *next;
+} MapInfo;
+
+static MapInfo *map_info(MapData *d, Player *p, int create) {
+    for (MapInfo *i = d->infos; i; i = i->next) if (i->player == p) return i;
+    if (!create) return NULL;
+    MapInfo *i = xcalloc(1, sizeof *i);
+    i->player = p;
+    i->dirty = 1;
+    i->max_x = i->max_y = 127;
+    i->next = d->infos;
+    d->infos = i;
+    return i;
+}
+
+static void map_infos_free(MapData *d) {
+    MapInfo *i = d->infos;
+    while (i) { MapInfo *next = i->next; free(i); i = next; }
+    d->infos = NULL;
+}
+
+/* MapData.MapInfo.update(x, z): the rectangle each watcher is owed grows to cover the pixel that changed */
 void mapdata_mark_pixel(MapData *d, int x, int z) {
-    (void)x; (void)z;
     d->dirty = 1;
     d->version++;
+    for (MapInfo *i = d->infos; i; i = i->next) {
+        if (i->dirty) {
+            if (x < i->min_x) i->min_x = x;
+            if (z < i->min_y) i->min_y = z;
+            if (x > i->max_x) i->max_x = x;
+            if (z > i->max_y) i->max_y = z;
+        } else {
+            i->dirty = 1;
+            i->min_x = i->max_x = x;
+            i->min_y = i->max_y = z;
+        }
+    }
+}
+
+/* MapData.MapInfo.getPacket: the whole dirty rectangle the first time, then decorations only every fifth tick */
+int maps_next_packet(Player *p, MapData *d, int *min_x, int *min_z, int *columns, int *rows) {
+    MapInfo *i = map_info(d, p, 1);
+    if (i->dirty) {
+        i->dirty = 0;
+        *min_x = i->min_x;
+        *min_z = i->min_y;
+        *columns = i->max_x + 1 - i->min_x;
+        *rows = i->max_y + 1 - i->min_y;
+        if (*columns <= 0 || *rows <= 0) { *columns = *rows = 0; }
+        return 1;
+    }
+    if (i->tick++ % 5 == 0) {
+        *min_x = *min_z = *columns = *rows = 0;
+        return 1;
+    }
+    return 0;
 }
 
 void mapdata_read_nbt(MapData *d, const Nbt *t) {
@@ -305,11 +367,41 @@ typedef struct {
     int count, cap;
     Nbt *idcounts;              /* compound of shorts */
 } MapStore;
-static MapStore g_store;
+/* MapStorage. Vanilla hangs one on each World (World.mapStorage, from the SaveHandler), and WorldServerMulti is
+ * handed the overworld's, so a save has exactly one on the server side. A split single player, though, has two
+ * Worlds in this process - the server's WorldServer and the client's WorldClient - and they must not share a
+ * store: the client's copy of a map is whatever SPacketMaps has told it, the server's is the file on disk. So the
+ * store hangs on the World (World.map_store, freed by maps_free) and store_bind points g_store at it. */
+static MapStore g_store_none;                   /* w == NULL: a scratch store bound to no directory */
+static MapStore *g_store_cur = &g_store_none;
+#define g_store (*g_store_cur)
 
 void (*g_maps_texture_free)(unsigned gl_texture);   /* set by render_map.c */
 
 static void store_path(const char *name, char *out, size_t n) { snprintf(out, n, "%s/data/%s.dat", g_store.dir, name); }
+
+/* the store a World reads and writes, if it has one. WorldServerMulti shares the overworld's (its derived_from),
+ * as vanilla does, so the Nether and the End see the same maps as the save they belong to. */
+static MapStore *store_of(World *w, int create) {
+    if (!w) return &g_store_none;
+    World *root = w;
+    while (root->derived_from) root = root->derived_from;
+    if (!root->map_store && create) root->map_store = xcalloc(1, sizeof(MapStore));
+    return (MapStore *)root->map_store;
+}
+
+/* a player logging out takes its MapInfos with it (PlayerList.playerLoggedOut) */
+void maps_forget_player(Player *p) {
+    MapStore *st = store_of(p ? p->e.world : NULL, 0);
+    if (!st) return;
+    for (int k = 0; k < st->count; k++) {
+        MapData *d = st->maps[k];
+        for (MapInfo **q = (MapInfo **)&d->infos; *q;) {
+            if ((*q)->player == p) { MapInfo *dead = *q; *q = dead->next; free(dead); }
+            else q = &(*q)->next;
+        }
+    }
+}
 
 static void store_drop(void) {
     for (int i = 0; i < g_store.count; i++) {
@@ -344,9 +436,11 @@ static void store_save_dirty(void) {
 }
 
 static void store_bind(World *w) {
-    const char *dir = w ? w->dir : "";
-    if (!g_store.bound || strcmp(dir, g_store.dir)) {
-        if (g_store.bound) { store_save_dirty(); store_drop(); }
+    World *root = w;
+    while (root && root->derived_from) root = root->derived_from;
+    const char *dir = root ? root->dir : "";
+    g_store_cur = store_of(w, 1);
+    if (!g_store.bound) {
         snprintf(g_store.dir, sizeof g_store.dir, "%s", dir);
         g_store.bound = 1;
         g_store.idcounts = nbt_new(TAG_COMPOUND, "");
@@ -542,15 +636,26 @@ void maps_add_target_decoration(ItemStack *st, int x, int z, const char *key, in
 }
 
 void maps_save_all(World *w) {
-    if (!w || !g_store.bound || strcmp(w->dir, g_store.dir)) return;
-    g_store.writable = w->dir[0] && !w->read_only && !w->is_remote;
+    MapStore *st = w ? store_of(w, 0) : NULL;
+    if (!st || !st->bound) return;
+    MapStore *prev = g_store_cur;
+    g_store_cur = st;
+    g_store.writable = st->dir[0] && !w->read_only && !w->is_remote;
     store_save_dirty();
+    g_store_cur = prev;
 }
 
 void maps_free(World *w) {
-    if (!w || !g_store.bound || strcmp(w->dir, g_store.dir)) return;
+    /* a WorldServerMulti only borrows the overworld's MapStorage, so closing one must not take it away */
+    if (!w || w->derived_from) return;
+    MapStore *st = store_of(w, 0);
+    if (!st) return;
     maps_save_all(w);
+    g_store_cur = st;
     store_drop();
+    w->map_store = NULL;
+    free(st);
+    g_store_cur = &g_store_none;
 }
 
 /* ================================================================== ItemMap.updateMapData */
@@ -658,14 +763,19 @@ static int player_has_stack(Player *p, const ItemStack *st) {   /* InventoryPlay
     return !stack_empty(&p->offhand) && stack_equal_exact(&p->offhand, st);
 }
 
+
 void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st) {
+    /* the decoration key is the player's own name (MapData.mapDecorations is keyed by it), so two players
+     * carrying the same map each get their own marker rather than moving one another's */
+    const char *key = server_player_name(&p->e);
+    if (!key) key = PLAYER_NAME;
     d->has_player_info = 1;
     int has = player_has_stack(p, st);
-    if (!has) deco_remove(d, PLAYER_NAME);
-    /* playersArrayList holds only the local player; item frames are not tracked (no FRAME markers) */
+    if (!has) deco_remove(d, key);
+    /* item frames are not tracked (no FRAME markers) */
     if (p->e.isDead || !has) d->has_player_info = 0;
     else if (w->dimension == d->dimension && d->tracking_position)
-        update_decorations(d, MAPDECO_PLAYER, w, PLAYER_NAME, p->e.posX, p->e.posZ, (double)p->e.rotationYaw);
+        update_decorations(d, MAPDECO_PLAYER, w, key, p->e.posX, p->e.posZ, (double)p->e.rotationYaw);
     Nbt *list = st->tag ? nbt_get(st->tag, "Decorations") : NULL;
     if (list && list->type == TAG_LIST) {
         for (int i = 0; i < list->count; i++) {

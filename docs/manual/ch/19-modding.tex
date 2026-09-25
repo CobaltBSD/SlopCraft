@@ -1,0 +1,544 @@
+\chapter{The Lua modding API}
+\label{ch:modding}
+
+\section{What it is}
+
+A mod is a directory or a \texttt{.zip} under \src{<gamedir>/mods} holding a manifest and some Lua. The client
+finds them at startup, sorts them by their declared dependencies, and runs each one's entry point in a shared
+LuaJIT state. From there a mod registers blocks and items, and listens on an event bus.
+
+The shape is Forge's, deliberately: registries filled during a load phase, an event bus with five priorities and
+cancellable events, and a lifecycle with named phases. None of Forge's code is here, and neither is most of its
+surface --- \S\ref{sec:modding-roadmap} is an honest list of what is missing. What is here works end to end: a
+mod can add a block with its own texture, model, hardness, light level and drops, add an item with a use
+behaviour, and react to ticks, block breaking, block placing, players joining and chat.
+
+The runtime is LuaJIT, and it is the one \emph{optional} dependency (Chapter~\ref{ch:building}). A client built
+without it has no mod loader: it says so once in the log for each mod it had to skip, and is otherwise exactly the
+client it was. \flag{--no-mods} does the same at run time.
+
+There is a third way to end up without a mod loader, and it is OpenBSD-only: a LuaJIT that has no branch-tracking
+landing pads in it raises \texttt{SIGILL} the first time the client enters its VM, because OpenBSD enforces BTCFI
+for every process. \src{src/mod\_lua.c} makes that first call with the signal caught, and on a fault it abandons
+the state, turns the Lua layer off and logs what happened and what to do about it --- so the outcome is the same
+``no mod loader, otherwise the client it was'' as a build without LuaJIT, rather than a dead process.
+\S\ref{sec:btcfi} is the whole story, including how to get the mods back.
+
+\begin{quote}
+\textbf{Nothing loaded, nothing happens.} With no mods directory, an empty one, \flag{--no-mods}, or a build
+without LuaJIT, every hook in the engine is a load, a compare and a branch. No allocation, no random draw, no
+change to entity or tick order. Vanilla behaviour is bit-identical, and \src{tests/test\_mods.c} asserts the
+inertness directly.
+\end{quote}
+
+\section{Where a mod lives}
+
+\begin{verbatim}
+<gamedir>/mods/
+    examplemod/            a directory, or examplemod.zip with the same layout inside
+        mod.json           the manifest
+        init.lua           the entry point
+        assets/
+            textures/blocks/copper_block.png
+            textures/items/copper_ingot.png
+            lang/en_us.lang            optional
+            models/block/*.json        optional: overrides the generated model
+            models/item/*.json         optional
+            blockstates/*.json         optional
+\end{verbatim}
+
+Three worked examples are in \src{docs/examples/mods}: \src{examplemod} (a block and an item),
+\src{blockguard} (nothing but events) and \src{copper\_tools} (a dependency on another mod). Between them
+they also show both creative-tab models: \src{examplemod} declares a tab of its own and puts its block and its
+ingot on it, and \src{copper\_tools} puts its lamp at the end of vanilla's \emph{Decoration Blocks} instead. Copy
+any of them into \src{<gamedir>/mods} and start the game, or let the Makefile do it:
+
+\begin{lstlisting}
+  make example-mods                            into 1.12.2/mods, the default game directory
+  make example-mods GAMEDIR=build/testgame     into some other one
+\end{lstlisting}
+
+That target also installs the example Forge mod when a build with a JDK has produced it
+(chapter~\ref{ch:forge}). Nothing else in the game directory is touched, and a mod is picked up on the next
+start --- there is no reload.
+
+With all four installed, the client shows four entries on the Mods screen, a \emph{Copper Lamp} at the end of
+vanilla's \emph{Decoration Blocks} tab, and an \emph{Example Mod} tab of its own on page 2 of the creative menu
+holding the \emph{Block of Copper} and the \emph{Copper Ingot}. Typing \texttt{copper} into the search tab finds all
+three.
+
+\subsection{Seeing what loaded}
+\label{sec:mods-visible}
+
+A mod that loads invisibly cannot be told apart from one that failed, so the loader is deliberately noisy about
+what it found. Every start prints one line naming the directory it searched, whatever the answer was:
+
+\begin{lstlisting}
+  [INFO] mods: 1.12.2/mods: 3 Lua mod(s) loaded, 0 failed, 2 blocks, 1 items
+         (main menu -> Mods for the list)
+  [INFO] mods: no Lua mods loaded: 1.12.2/mods does not exist (create it and put a
+         mod directory, .zip or .jar in it)
+\end{lstlisting}
+
+and each mod that loads, and each that does not, gets its own line with the reason. A \texttt{.jar} in the
+directory is a Forge mod rather than a Lua one, and is left to the Forge layer (chapter~\ref{ch:forge}).
+
+The main menu has a \textbf{Mods} button beside \textbf{Minecraft Realms}, in the place Forge puts its own. It
+lists every mod --- Lua and Forge together --- with its name, version, id or jar name and description; a mod that
+failed is listed in red with the error that stopped it. That includes a \texttt{.jar} nothing loaded: a client
+built without the Forge layer, or one that could not find a Java to run it, lists the file by name with the reason
+and what to do about it, rather than leaving the answer in a log line nobody reads. With nothing installed it
+names the directory to put mods in, which is the answer to the question that screen is usually opened to ask. The screen is
+\java{GuiModList} in \src{src/gui\_menus.c}.
+
+\subsection{The manifest}
+
+\src{mod.json} is a JSON object. Only \texttt{id} is required.
+
+\begin{longtable}{@{}p{0.20\linewidth}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Key} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{id}           & the mod's identity: lower-case letters, digits and underscore. It is the namespace of
+                        everything the mod registers, a path component inside the resource layer, and what other
+                        mods name in their dependencies. Required, and must be unique. \\
+\texttt{name}         & a human-readable name (default: the id) \\
+\texttt{version}      & a version string, shown in the log (default \texttt{0.0.0}). Nothing parses it yet. \\
+\texttt{description}  & one line \\
+\texttt{entry}        & the Lua file to run, relative to the mod root (default \texttt{init.lua}) \\
+\texttt{dependencies} & an array of mod ids. \texttt{"othermod"} is required --- this mod will not load without
+                        it --- and \texttt{"othermod?"} is optional, which only orders the load. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Load order, and what happens when it goes wrong}
+
+Mods are sorted by file name first, so the order is the same on every machine, and then by dependency: a mod loads
+after everything it depends on. Anything that cannot be placed is dropped, and every drop is reported in the log
+by mod id with a reason --- a required dependency that is not installed (named), a dependency that itself failed,
+a cycle, a duplicate id, a missing or unreadable \src{mod.json}, an id that is not usable, or a missing entry
+point. One bad mod never stops the others.
+
+An error \emph{inside} the Lua is reported the same way, with the file and the line:
+
+\begin{verbatim}
+[WARN] mods: broken: broken/init.lua:2: attempt to index local 't' (a nil value)
+stack traceback:
+        broken/init.lua:2: in main chunk
+\end{verbatim}
+
+\section{The lifecycle}
+
+\begin{description}[style=nextline,nosep]
+  \item[load] The entry point runs. This is the only time registration is allowed --- \texttt{sc.blocks.register}
+        and \texttt{sc.items.register} raise an error at any other time, because the block and item registries are
+        built once at startup and frozen. Forge's \texttt{preInit} plus the registry events.
+  \item[init] Fired at every mod once all of them have loaded, so a mod can look at what the others registered.
+  \item[ready] Fired after the resources, models and texture atlas are up. The first point at which the game is
+        fully built. Forge's \texttt{postInit} / \texttt{loadComplete}.
+  \item[shutdown] Fired on the way out.
+\end{description}
+
+Register a handler for any of them with \texttt{sc.on("ready", function() ... end)}.
+
+\section{The threading rule}
+
+\textbf{Lua runs on the game thread, and only on the game thread.} The chunk mesher
+(\src{render\_chunks.c}), the region writer (\src{region.c}), the socket readers and the audio mixer are
+separate threads; none of them fires an event or touches the Lua state. The integrated server ticks inside the
+client's \texttt{run\_tick} on the same thread, so server-side events are on the game thread too.
+
+This is enforced, not merely documented: \texttt{mods\_fire} records the game thread at startup and drops --- with
+one line in the log --- any event fired from another. The alternative is two threads inside one
+\texttt{lua\_State}, which corrupts it silently and crashes somewhere unrelated.
+
+The practical consequence for a mod author: a handler runs inside the tick. Work done there is time the server
+does not have. There is no timeout and no watchdog; an endless loop in a handler stalls the game.
+
+\section{The sandbox}
+
+Each mod gets its own global table, so one mod cannot see or overwrite another's globals, and a variable assigned
+at the top level of \src{init.lua} is that mod's alone. \texttt{MODID} is predefined in it.
+
+The standard library is opened and then cut down. What a mod gets:
+
+\begin{longtable}{@{}p{0.16\linewidth}p{0.78\linewidth}@{}}
+\toprule
+\textbf{} & \textbf{} \\
+\midrule
+\endhead
+kept     & the base library except \texttt{dofile}, \texttt{loadfile}, \texttt{require} and \texttt{module};
+           \texttt{coroutine}, \texttt{table}, \texttt{string}, \texttt{math}, \texttt{bit}, \texttt{jit};
+           \texttt{os.time}, \texttt{os.clock}, \texttt{os.date}, \texttt{os.difftime}; and \texttt{sc.*} \\
+removed  & \texttt{io}, \texttt{package} and the C loader, the \texttt{ffi}, \texttt{debug}, and the rest of
+           \texttt{os} (\texttt{execute}, \texttt{remove}, \texttt{rename}, \texttt{exit}, \texttt{getenv},
+           \texttt{tmpname}) \\
+replaced & \texttt{print}, which writes to the game log with the mod's id in front \\
+\bottomrule
+\end{longtable}
+
+Everything in \texttt{\_G} that is not on the kept list is deleted, rather than a list of things to remove being
+applied --- so a LuaJIT upgrade that adds a library arrives closed, not open. The FFI in particular has to go:
+\texttt{ffi.C.system} is a shell, and with it present the rest of the sandbox would mean nothing.
+
+Be plain about what this is. It stops accidents and a careless mod. It is not a defence against a mod written to
+be hostile: the code still runs in the game's address space, \texttt{loadstring} is still there, and a loop still
+stalls the tick. Install mods you trust.
+
+\section{Registries}
+
+\subsection{Blocks}
+
+\begin{verbatim}
+sc.blocks.register {
+    name         = "copper_block",   -- required; lower-case, digits, underscore
+    display_name = "Block of Copper",
+    texture      = "copper_block",   -- assets/textures/blocks/<texture>.png (default: name)
+    hardness     = 3.0,              -- default 1.5
+    resistance   = 30.0,             -- default hardness * 5
+    light        = 0,                -- 0..15, emitted light
+    opaque       = true,             -- false for a see-through block
+    sound        = "metal",          -- wood ground plant stone metal glass cloth sand snow ladder anvil slime
+    material     = "iron",           -- rock ground wood iron glass cloth sand plants clay ice
+    drops        = "examplemod:copper_ingot",  -- default: the block itself
+    drop_count   = 4,
+    creative_tab = "buildingBlocks", -- default: the mod's own tab (see below)
+}
+\end{verbatim}
+
+Returns the registry name, \texttt{"examplemod:copper\_block"}. That is what \texttt{/setblock},
+\texttt{/give} and \texttt{sc.world.set\_block} take, and what the block reports back through the event bus.
+
+Ids are taken from 256 upwards --- vanilla 1.12.2 stops at 255 --- so a mod block can never take an id a vanilla
+block wants. Its item form is created for it automatically and places the block exactly as a vanilla
+\java{ItemBlock} does.
+
+\subsection{Items}
+
+\begin{verbatim}
+sc.items.register {
+    name         = "copper_ingot",
+    display_name = "Copper Ingot",
+    texture      = "copper_ingot",   -- assets/textures/items/<texture>.png
+    max_stack    = 64,
+    creative_tab = "misc",                     -- default: the mod's own tab (see below)
+    on_use       = function(e) ... end,        -- right-click in the air
+    on_use_block = function(e) ... end,        -- right-click on a block; e.x/e.y/e.z are the block
+}
+\end{verbatim}
+
+Both callbacks return \texttt{true} when the mod handled the click, which is vanilla's
+\java{EnumActionResult.SUCCESS}. Item ids are taken from 2268 upwards, past vanilla's last item.
+
+The event carries the block position in \texttt{e.x}, \texttt{e.y} and \texttt{e.z}, the player's name in
+\texttt{e.player}, whether they were sneaking in \texttt{e.sneaking}, the dimension in \texttt{e.dimension}, and the
+side in \texttt{e.remote}.
+
+\begin{quote}
+\textbf{\texttt{e.remote} matters.} \java{ItemStack.onItemUse} runs on both sides --- the client predicts the use and
+the server performs it --- so a callback runs \emph{twice} for one click, exactly as a Forge item's does. A Forge
+mod tells the two apart with \java{if (!world.isRemote)}, and \texttt{e.remote} is that flag. Without the guard,
+anything the callback does with a side effect happens twice.
+\end{quote}
+
+Which side a mod wants depends on what it is doing: a screen belongs to the client
+(\texttt{e.remote} true), and changing the world or sending the player to another dimension belongs to the
+server (\texttt{e.remote} false). \src{docs/examples/mods/coppercraft} does both in one item.
+
+\subsection{Creative tabs}
+
+Registering a block or an item is not by itself enough to have it in the game. Vanilla's creative menu is built
+from a static table generated from 1.12.2 (\src{src/creative\_items.inc}), and an item nothing puts in a tab
+cannot be found in creative and cannot be obtained at all in survival --- it exists only for \texttt{/give}. So a
+mod says where its things belong, which is Forge's \java{setCreativeTab}, and it has the same two choices Forge
+gives:
+
+\begin{description}[style=nextline,nosep]
+  \item[One of vanilla's tabs] \texttt{creative\_tab = "decorations"}. The item is appended to the end of that
+        tab, after vanilla's own contents; nothing vanilla has is moved or renumbered. The nine tabs that hold
+        items are \texttt{buildingBlocks}, \texttt{decorations}, \texttt{redstone}, \texttt{transportation},
+        \texttt{misc}, \texttt{food}, \texttt{tools}, \texttt{combat} and \texttt{brewing}. (\texttt{hotbar},
+        \texttt{search} and \texttt{inventory} are vanilla's three non-item tabs and cannot be named.)
+  \item[A tab of the mod's own] Forge's \java{new CreativeTabs(MODID)}:
+\begin{verbatim}
+sc.creative.tab {
+    name         = "examplemod",              -- default: the mod's id
+    display_name = "Example Mod",             -- default: "name" from mod.json
+    icon         = "examplemod:copper_block", -- default: the first item on the tab
+}
+\end{verbatim}
+        A tab has to be declared before anything names it, the same order Forge needs, where the
+        \java{CreativeTabs} object is constructed before \java{setCreativeTab} is handed it. Its title comes from
+        \texttt{itemGroup.<name>}, vanilla's own key, so a mod that ships a \src{.lang} file translates it like
+        any other string.
+\end{description}
+
+\textbf{The default is a tab of the mod's own}, and that is one deliberate difference from Forge. A Forge item
+with no \java{setCreativeTab} appears in no tab at all, which is a trap: the mod loads, the log says so, the item
+is registered, and there is no way to find it. Writing \texttt{creative\_tab = "none"} asks for exactly that
+behaviour when a mod wants it --- a crafting intermediate nobody should be handed in creative, say.
+
+Whatever tab an item is on, the \emph{search} tab finds it, the same way it finds every vanilla item: by its
+tooltip text, and by its registry name when the query contains a colon
+(\texttt{examplemod:cop} matches, and so does \texttt{copper}).
+
+\subsection{Where the extra tabs go on the screen}
+
+The creative screen has room for twelve tabs and vanilla fills all twelve, so Forge pages them and so does this.
+Page 1 is vanilla's twelve in vanilla's positions; page 2 onwards is ten mod tabs each, in the ten positions that
+are not the right-hand column, with \emph{search} and \emph{inventory} staying in that column on every page so
+they are always one click away. The \texttt{<} and \texttt{>} buttons and the page number appear above the
+window only when there is more than one page --- that is, only when a mod added a tab. With no mods there is one
+page of twelve tabs and the screen is drawn exactly as it was before any of this existed;
+\src{tests/test\_mods.c} checks the registry side of that, and \src{src/gui\_inventory.c} carries the drawing
+side.
+
+\subsection{How textures, models and names reach the resource layer}
+
+A mod's \src{assets/} directory is a resource source below everything else. It is consulted only after the
+selected resource packs \emph{and} the client's own resources have both come up empty, so a mod can add resources
+under its own path but can never shadow a vanilla one, whatever it ships.
+
+The paths are the vanilla ones with the mod id spliced in, which is how two mods, and a mod and vanilla, stay out
+of each other's way: a block \texttt{examplemod:copper\_block} is looked up as
+\src{blockstates/examplemod/copper\_block.json}, \src{models/block/examplemod/copper\_block.json} and
+\src{textures/blocks/examplemod/copper\_block.png}, and each resolves to \src{assets/blockstates/...},
+\src{assets/models/block/...} and \src{assets/textures/blocks/...} inside the mod.
+
+The three JSON files are \emph{generated} when the mod does not ship them, so an ordinary cube needs a PNG and
+nothing else: the blockstate names one variant, the block model inherits vanilla's \texttt{block/cube\_all}, and
+the item model inherits the block model (or \texttt{item/generated} for a plain item). A mod that wants a shape of
+its own just puts the file in \src{assets/models/block/} and it wins.
+
+Names come either from \texttt{display\_name} or, for translations, from \src{assets/lang/<code>.lang} with the
+keys \texttt{tile.<modid>.<name>.name} and \texttt{item.<modid>.<name>.name}. The file wins over
+\texttt{display\_name}; a resource pack still wins over the file.
+
+\subsection{Entities}
+
+A mod mob is a vanilla mob with different numbers and a different skin. That is not a simplification of the
+API --- it is what the API can honestly offer: behaviour is virtual methods written in C, and a manifest cannot
+express one. \texttt{base} names the vanilla type whose virtual table the new one starts from, which is exactly
+what a Forge mob that extends \java{EntityZombie} inherits and what one that extends \java{EntityMob} writes out
+by hand.
+
+\begin{verbatim}
+sc.entities.register {
+  name          = "copper_golem",
+  display_name  = "Copper Golem",     -- also entity.<modid>.<name>.name in a .lang file
+  base          = "villager_golem",   -- the vanilla type it behaves like
+  model         = "villager_golem",   -- the vanilla type whose renderer it borrows (default: base)
+  texture       = "copper_golem",     -- re-skins that borrowed model (default: the borrowed skin)
+  category      = "creature",         -- monster, creature, ambient, water or misc
+  width = 1.4, height = 2.7,
+  health = 60, speed = 0.28, attack_damage = 9,
+  egg_primary = 0xB87333, egg_secondary = 0x4E9A70,
+}
+\end{verbatim}
+
+The type goes into \texttt{EntityList} beside the vanilla ones, so \texttt{/summon coppercraft:copper\_golem} works,
+the mob saves and loads by name, and it goes over the wire as an ordinary \texttt{SPacketSpawnMob}. Legacy ids are
+handed out from 300 upwards --- vanilla's highest is 200 --- so a mod can never take one, and the type id on the
+wire is a varint, so the width is not a problem for our own client. A vanilla client would not know the mob,
+which is equally true of Forge.
+
+The three attributes are applied after the base type's constructor has set the base's, which is where a Forge
+mob's \java{applyEntityAttributes} override puts them too. Omitting one keeps the base's value.
+
+Borrowing a renderer copies it, so a re-skin never changes the mob it was borrowed from. There is no spawn egg
+item yet: the colours are recorded and \texttt{/summon} is how you get one.
+
+\subsection{Dimensions}
+
+A dimension chooses one of the engine's four generators rather than bringing one of its own, for the same
+reason a mod mob borrows a model: a generator is a \java{ChunkGeneratorOverworld}-sized piece of work. A Forge
+\java{WorldProvider} in practice does the same thing --- it names a generator and supplies sky, fog and respawn
+rules, which are the fields here.
+
+\begin{verbatim}
+local DIM = sc.dimensions.register {
+  name             = "copper_flats",
+  display_name     = "The Copper Flats",
+  generator        = "flat",        -- overworld, flat, nether or end
+  flat_preset      = "3;minecraft:bedrock,2*minecraft:stone,minecraft:sandstone;2",
+  sky_color        = 0xB87333,
+  light_brightness = 0.05,
+  respawn_here     = false,
+}
+sc.player.change_dimension(DIM)   -- and 0, -1, 1 for the overworld, the nether and the end
+\end{verbatim}
+
+Ids are handed out from 2 upwards, beside the nether's $-1$ and the end's 1, and the chunks land in
+\src{DIM<n>} exactly as vanilla's do. Leave \texttt{id} out and the call returns the one it was given; pass one and
+that one is used, or the registration fails because another mod already has it. Asking for $-1$ or 1 is refused.
+
+\subsection{Screens}
+
+Forge's \java{IGuiHandler}: a mod calls \java{player.openGui} and FML asks the handler for a \java{Container} and a
+\java{GuiContainer}. A mod screen here is $rows \times 9$ slots over storage the mod owns, drawn on vanilla's
+\texttt{generic\_54} background, which is the shape of the large majority of Forge mod screens.
+
+\begin{verbatim}
+sc.gui.register {
+  name  = "forge",
+  title = "Copper Forge",      -- also container.<modid>.<name> in a .lang file
+  rows  = 3,                   -- 1 to 6
+  on_click = function() ... end,
+}
+sc.gui.open("forge")           -- from an item callback or an event handler, not while loading
+\end{verbatim}
+
+\texttt{on\_click} fires after a slot has changed, at the point \java{Container.detectAndSendChanges} occupies in
+vanilla: a mod sees the result of a move, as an \java{IInventory.markDirty} listener does, and cannot silently
+refuse one.
+
+The storage belongs to the screen definition, not to a block position --- one inventory per screen, like an ender
+chest rather than like a chest --- because per-position storage needs a tile entity, which is on the list in
+\S\ref{sec:modding-gaps} rather than here. A mod that wants two independent machines registers two screens.
+\texttt{sc.gui.open} opens the screen for the local player; there is no server-side container path yet, so a mod
+cannot open one for a remote player.
+
+\section{The event bus}
+
+\begin{verbatim}
+sc.on(event, handler [, { priority = "normal", receive_cancelled = false }])
+\end{verbatim}
+
+Priorities are \texttt{"highest"}, \texttt{"high"}, \texttt{"normal"}, \texttt{"low"}, \texttt{"lowest"}, and
+handlers run in that order; within one priority, in registration order. Once a handler cancels a cancellable
+event, later handlers are skipped unless they asked for \texttt{receive\_cancelled}. A handler cancels by setting
+\texttt{e.cancelled = true}; on an event that is not cancellable the flag is ignored.
+
+Every block and item name crossing into Lua is a full \texttt{"namespace:name"} --- \texttt{"minecraft:stone"},
+\texttt{"examplemod:copper\_block"} --- so a comparison is right about every block there is.
+
+\begin{longtable}{@{}p{0.20\linewidth}p{0.20\linewidth}p{0.50\linewidth}@{}}
+\toprule
+\textbf{Event} & \textbf{Cancellable} & \textbf{Fields on \texttt{e}} \\
+\midrule
+\endhead
+\texttt{tick}         & no  & \texttt{phase}: \texttt{"start"} or \texttt{"end"}. Fired around the whole tick,
+                              integrated server included, 20 times a second. \\
+\texttt{block\_break} & yes & \texttt{x, y, z}, \texttt{block}, \texttt{player}. Fired after the checks vanilla
+                              makes and before anything is done, so cancelling leaves the sound, the particles,
+                              the drops and the block itself alone. \\
+\texttt{block\_place} & yes & \texttt{x, y, z} (where the block would land), \texttt{item}, \texttt{player}.
+                              Cancelling means the click did nothing. \\
+\texttt{player\_join} & no  & \texttt{player}. Fired once the player is really in the world and on the player
+                              list. \\
+\texttt{chat}         & yes & \texttt{sender}, \texttt{message}. A handler may replace \texttt{e.message}; the
+                              replacement is re-checked for the characters vanilla refuses. \\
+\bottomrule
+\end{longtable}
+
+\section{The rest of the API}
+
+\begin{longtable}{@{}p{0.34\linewidth}p{0.60\linewidth}@{}}
+\toprule
+\textbf{Call} & \textbf{} \\
+\midrule
+\endhead
+\texttt{sc.log(...)}                       & a line in the game log, prefixed with the mod id.
+                                             \texttt{print} does the same. \\
+\texttt{sc.chat(text)}                     & a line in the chat window \\
+\texttt{sc.world.get\_block(x, y, z)}      & the block's registry name \\
+\texttt{sc.world.set\_block(x, y, z, name)}& sets it to that block's default state; raises if the name is
+                                             unknown \\
+\texttt{sc.mc\_version}                    & \texttt{"1.12.2"} \\
+\texttt{sc.api\_version}                   & \texttt{1}; it goes up when something here changes incompatibly \\
+\texttt{MODID}                             & the mod's own id \\
+\bottomrule
+\end{longtable}
+
+\texttt{sc.world} is only available inside an event or item handler, because that is the only time there is a
+world to talk about and the only time the game thread is certain.
+
+\section{The error boundary}
+
+Every call into Lua goes through \texttt{lua\_pcall} with a traceback handler. A mod that raises while loading is
+disabled and named; a mod that raises inside a handler is named once, its handlers stop being called, and every
+other mod carries on. A bad mod is a message in the log and a mod that stopped working, never a crash.
+
+\section{Where the code is}
+
+\begin{longtable}{@{}p{0.26\linewidth}p{0.68\linewidth}@{}}
+\toprule
+\textbf{File} & \textbf{} \\
+\midrule
+\endhead
+\src{src/mods.h}     & the whole contract: lifecycle, event bus, registries, and the rules above \\
+\src{src/mods.c}     & discovery, the manifest, dependency ordering, the resource layer, the registries, the bus \\
+\src{src/mod\_lua.c} & the LuaJIT state, the sandbox, the error boundary and the \texttt{sc.*} API. Compiles to
+                       stubs without LuaJIT. \\
+\src{tests/test\_mods.c} & the loader, every failure mode, the sandbox, the boundary, the bus and the registries \\
+\bottomrule
+\end{longtable}
+
+The engine's call sites are few and each begins with the same test: \texttt{game.c} (loading, the tick event,
+\flag{--no-mods}), \texttt{block.c} and \texttt{item.c} (the registries), \texttt{gui.c} (translations),
+\texttt{player.c} (breaking and placing), \texttt{server\_players.c} (joining), \texttt{server\_play.c} and
+\texttt{gui\_chat.c} (chat), \texttt{assets.c} (the resource layer) and \texttt{model.c} (mod item models).
+
+\section{What full Forge coverage still needs}
+\label{sec:modding-roadmap}
+
+What is above is a first slice. Forge 1.12.2 is much larger, and the honest way to say how much larger is in
+tiers, by how deeply each part reaches into the engine rather than by how much of it there is.
+
+\subsection*{Tier 1 --- mechanical}
+
+Work that the machinery above already supports and that is mostly typing: more block and item properties
+(tools, armour, food, fuel, block states with real properties, custom collision boxes), crafting, smelting and
+brewing recipes, the ore dictionary, sounds and particles, more events on the same bus
+(\texttt{player\_tick}, \texttt{entity\_damage}, \texttt{item\_pickup}, \texttt{explosion}, \texttt{world\_load},
+the twenty or so that cover most mods), and a configuration file per mod. None of this needs a new idea.
+
+\subsection*{Tier 2 --- new engine seams, but local ones}
+
+\begin{description}[style=nextline,nosep]
+  \item[Tile entities] A mod block with saved state. Needs a Lua-visible NBT value, a registration path through
+        \src{tileentity.c}, and a save/load round trip. Contained, and the natural next thing to build.
+  \item[Entity types] \src{entity\_types.c} is a fixed array of 128 with a vtable per type; mod entities need an
+        id range of their own, a Lua-driven AI hook, and --- for them to be visible --- a model and renderer,
+        which is where it stops being local.
+  \item[Worldgen hooks] \src{gen*.c} is a careful port whose value is that its random sequences match vanilla's
+        exactly. A mod-driven decorator has to be given its own \java{Random}, seeded from the chunk the way
+        vanilla seeds its own decorators, or it silently changes vanilla terrain. That constraint, not the API,
+        is the work.
+  \item[Commands] Mod-registered commands with tab completion, through \src{commands.c}.
+  \item[Loot tables and advancements] Both are data files; the resource layer above already carries them.
+\end{description}
+
+\subsection*{Tier 3 --- hard}
+
+\begin{description}[style=nextline,nosep]
+  \item[Capabilities] Forge's way of attaching arbitrary data to blocks, entities and item stacks, with an
+        interface-based lookup. In C this is a per-object property map plus a lifetime and serialisation story for
+        values that live in Lua. Doing it badly costs a pointer and an allocation on every entity.
+  \item[Network channels] A mod's own packets, and Forge's handshake that refuses a client whose mod list does not
+        match the server's. The protocol side is easy; deciding what a mod may send, and what happens when the
+        two sides disagree, is not. It also has to be reconcilable with the Forge layer (Chapter~\ref{ch:forge}),
+        because a mod on one side and a Forge mod on the other must agree on the wire.
+  \item[Client rendering hooks] Forge lets a mod draw. That means exposing something from
+        \src{render\_*.c} --- a HUD overlay, a custom block or entity renderer, a GUI screen --- and every one of
+        those runs inside the render loop and, for the mesher, on another thread. Given the threading rule above,
+        a Lua block renderer cannot simply be called from the mesher; it needs either a bake step on the game
+        thread or a separate state. This is the part most likely to need a design of its own.
+  \item[Coremods and ASM] Forge's escape hatch for patching vanilla bytecode. There is no equivalent here and
+        there will not be one; mods that rely on it are a job for the Forge layer.
+\end{description}
+
+\subsection*{Known gaps in what is already here}
+\label{sec:modding-gaps}
+
+\begin{itemize}[nosep]
+  \item Mod blocks are single-state full cubes. No properties, no custom shape, no tile entity.
+  \item Mod block ids above 255 are outside the 1.12.2 protocol's block-state range, so a mod block does not
+        survive being sent to a vanilla client. Single player and an integrated server are fine; multiplayer with
+        mod blocks is not yet.
+  \item A world saved with mod blocks depends on the mod being present, and on it getting the same ids back, when
+        the world is opened again. Ids are assigned in load order; a stable id map stored in the save is needed.
+  \item Registration is load-time only, and there is no reload. Changing a mod means restarting the game.
+  \item A mod cannot yet be given its own configuration file, nor read or write any file at all.
+\end{itemize}

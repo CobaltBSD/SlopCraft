@@ -11,12 +11,15 @@ The renderer draws everything the 1.12.2 client draws in the world: terrain, flu
 entities, held and dropped items, particles and the first-person hand. It is a port of the classes in
 \java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}renderer} and its sub-packages, of the entity models in
 \java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}model}, and of
-\java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}particle}, with one overriding constraint: the client uses
-OpenGL~1.1 and nothing else. The development machine's only OpenGL driver under Windows is the software ``GDI Generic''
-renderer, which implements exactly the 1.1 fixed-function pipeline, so the code may not rely on vertex buffer objects,
-shaders, framebuffer objects, multitexturing or any other later feature, even where they would be available on other
-machines. Most of the rendering code is a direct port that happens to fit inside that limit; the places where it does
-not fit are marked below with deviation boxes whose titles start with ``OpenGL~1.1''.
+\java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}particle}, with one overriding constraint: the baseline is
+OpenGL~1.1 fixed function, and the client must stay correct and playable on exactly that. The development machine's
+only OpenGL driver under Windows is the software ``GDI Generic'' renderer, which implements 1.1 and nothing above it,
+so no shaders, no framebuffer objects and no context above 1.1 are used anywhere. The chunk renderer alone asks for
+three named extensions by name at run time --- \texttt{ARB\_vertex\_buffer\_object}, multitexture
+(\gl{glActiveTexture} and \gl{glClientActiveTexture}) and \gl{glMultiDrawArrays} --- and has a 1.1 path for each when
+the driver does not resolve them (Section~\ref{sec:rend-gl11}). Everything else is plain 1.1. Most of the rendering
+code is a direct port that happens to fit inside that limit; the places where it does not fit are marked below with
+deviation boxes whose titles start with ``OpenGL~1.1''.
 
 This chapter describes the data structures and algorithms of every part of the renderer, names the vanilla class and
 method each piece ports, and lists every observable difference. GUI rendering (fonts, widgets, screens, the item slot
@@ -79,21 +82,58 @@ driver returns is used as a 1.1 context.
 After the context exists, \src{game.c} sets the state every later pass assumes: 2D texturing on, smooth shading, depth
 test with \gl{GL\_LEQUAL} and a clear depth of 1, alpha test \gl{GL\_GREATER}~0.1, and back faces culled.
 
+\subsection{Extensions resolved at run time}
+\label{sec:rend-exts}
+
+The context is used as a 1.1 context, but three entry points above 1.1 are asked for by name through
+\texttt{plat\_gl\_proc} (\texttt{wglGetProcAddress} with a \texttt{GetProcAddress} fallback on Windows,
+\texttt{glXGetProcAddressARB} on X11), once, at the first frame the chunk renderer draws. Each resolves to
+\texttt{NULL} on a driver that does not have it, and each has a 1.1 path behind it. Nothing else in the renderer ---
+the sky, entities, tile entities, items, particles, the GUI --- uses anything above 1.1 at all.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.33\linewidth}@{}}
+\toprule
+\textbf{Asked for} & \textbf{Used for} & \textbf{Without it} \\
+\midrule
+\endhead
+\texttt{ARB\_\allowbreak{}vertex\_\allowbreak{}buffer\_\allowbreak{}object} (GL~1.5): \gl{glGenBuffers}, \gl{glDeleteBuffers}, \gl{glBindBuffer},
+  \gl{glBufferData}, \gl{glBufferSubData} & The region vertex buffers that hold every opaque section's geometry
+  (Section~\ref{sec:rend-regions}). This is vanilla's \java{OpenGlHelper.\allowbreak{}useVbo} and obeys the same
+  \texttt{useVbo} option. & Client-side interleaved arrays re-specified from client memory every frame, as vanilla
+  falls back to; about 7\,MB a frame of solid geometry at render distance~16. \\
+Multitexture (GL~1.3): \gl{glActiveTexture}, \gl{glClientActiveTexture} & The lightmap as a $16\times16$ texture on
+  unit~1, which is what vanilla does (Section~\ref{sec:rend-lightmap}). & The lightmap is applied on the CPU: chunk
+  vertex colours are rewritten whenever it changes. Forced with \texttt{SC\_NO\_LIGHTMAP\_TEX=1}. \\
+\gl{glMultiDrawArrays} (GL~1.4) & One draw call per region and layer instead of one per face group
+  (Section~\ref{sec:rend-regions}). & One \gl{glDrawArrays} per face group. Forced with
+  \texttt{SC\_NO\_MULTIDRAW=1}. \\
+\gl{glCopyBufferSubData} (GL~3.1) & Growing a full region buffer on the GPU. & The region is repacked from the CPU
+  copies of its sections instead. \\
+\bottomrule
+\end{longtable}
+
+\noindent Which path was taken is logged at start-up: \texttt{chunks: lightmap texture on unit 1} or
+\texttt{applied on the CPU}, and \texttt{chunks: vertex buffers enabled} or \texttt{unavailable, using client
+arrays}.
+
 \subsection{What replaces the later features}
 
 Vanilla 1.12.2 detects capabilities in \java{OpenGlHelper} and chooses between several paths. The table lists what
-the client does instead of each feature that GL~1.1 lacks.
+the client does instead of each feature it is not willing to require. The first two rows are the fallbacks of
+Section~\ref{sec:rend-exts} and apply only on a driver that has not got the extension; the rest apply always.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.60\linewidth}@{}}
 \toprule
 \textbf{Vanilla} & \textbf{Here} \\
 \midrule
 \endhead
-Vertex buffer objects for chunk layers, sky and stars (\java{OpenGlHelper.\allowbreak{}useVbo}) & Chunk layers are client-side
-  interleaved arrays drawn with \gl{glInterleavedArrays}\texttt{(GL\_T2F\_C4UB\_V3F)} and \gl{glDrawArrays}; the sky
-  planes, the star field and every entity model part are display lists; everything else is immediate mode. \\
-The lightmap on texture unit~1 (\java{OpenGlHelper.\allowbreak{}lightmapTexUnit}) & Applied on the CPU: folded into chunk vertex
-  colours, into the current colour for entities, and into each particle's colour (Section~\ref{sec:rend-lightmap}). \\
+Vertex buffer objects for chunk layers, sky and stars (\java{OpenGlHelper.\allowbreak{}useVbo}) & Without the extension,
+  chunk layers are client-side interleaved arrays drawn with
+  \gl{glInterleavedArrays}\texttt{(GL\_T2F\_C4UB\_V3F)} and \gl{glDrawArrays}. The sky planes, the star field and
+  every entity model part are display lists in either case; everything else is immediate mode. \\
+The lightmap on texture unit~1 (\java{OpenGlHelper.\allowbreak{}lightmapTexUnit}) & Without multitexture, applied on the CPU:
+  folded into chunk vertex colours, and in every case into the current colour for entities and into each particle's
+  colour (Section~\ref{sec:rend-lightmap}). \\
 Texture environment combiners for the red hurt tint (\java{RenderLivingBase.\allowbreak{}setBrightness}) & A second depth-equal
   pass over the model (Section~\ref{sec:rend-living}). \\
 A framebuffer and the \texttt{entity\_outline} shader for glowing entities & The stencil buffer
@@ -116,10 +156,12 @@ two places, both for the enchantment glint; both are rewritten here. The block-b
 \texttt{(GL\_DST\_COLOR, GL\_SRC\_COLOR)} and the credits vignette's \texttt{(GL\_ZERO, GL\_ONE\_MINUS\_SRC\_COLOR)} are
 valid 1.1 combinations and are used unchanged.
 
-\begin{deviation}{OpenGL 1.1: no buffer objects}
-Terrain, sky and model geometry live in client memory and display lists instead of buffer objects. The submitted
-vertices are the same and the image is identical; only the transfer path differs. Chunk geometry is additionally split
-into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}), which also has no visible effect.
+\begin{deviation}{sky and model geometry are display lists}
+Vanilla puts the sky planes and the star field in buffer objects along with the chunk layers. Here only the chunk
+layers use them; the sky, the stars and every entity model part are display lists, and the rest is immediate mode.
+Chunk geometry is additionally split into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}) and
+batched per 8$\times$8-column region rather than per section (Section~\ref{sec:rend-regions}). The submitted vertices
+are the same in every case and the image is identical; only the transfer path differs.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -221,8 +263,8 @@ holds sixteen sections. Each section has, for every render layer, one mesh, a se
 revision of the lightmap its colours were last computed with; plus a built flag, a dirty flag, the 36-bit visibility
 set produced by the VisGraph flood fill, and the number of the last frame that reached it.
 
-A mesh (\texttt{RMesh}) is two parallel arrays. The first is what GL draws; the second keeps what the lightmap
-recolouring needs:
+A mesh (\texttt{RMesh}) is two parallel arrays. The first is the drawable vertex; the second carries the light
+coordinates and the unlit colour, which the lightmap texture samples with and the CPU fallback recolours from:
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.22\linewidth}>{\raggedright\arraybackslash}p{0.72\linewidth}@{}}
 \toprule
@@ -345,11 +387,17 @@ loaded, generated or received from a server start with every section dirty.
 the batcher threads finished and queues more, but builds nothing itself.
 
 \begin{enumerate}[nosep]
-  \item \textbf{Collect.} Finished meshes are swapped into their sections --- the old meshes freed, the vertex
-        buffers invalidated so they are re-uploaded --- and the chunk references the build held are dropped. A
-        dirty flag set while the build was running survives the swap, so the section is queued again. This is
-        \java{ChunkRenderDispatcher.runChunkUploads}, and it is the only part of meshing the simulation thread pays
-        for.
+  \item \textbf{Collect.} Finished meshes are swapped into their sections, the old meshes freed, the geometry
+        uploaded into the section's region buffer (Section~\ref{sec:rend-regions}), and the chunk references the
+        build held are dropped. A dirty flag set while the build was running survives the swap, so the section is
+        queued again. This is \java{ChunkRenderDispatcher.\allowbreak{}runChunkUploads}, and it is the only part of
+        meshing the simulation thread pays for. The upload happens here rather than lazily inside drawing, where a
+        single frame could otherwise take hundreds of uploads, and the step carries vanilla's own budget from
+        \java{EntityRenderer.\allowbreak{}updateCameraAndRender}:
+        $\tfrac{1}{4}\!\cdot\!1/\max(\min(\textit{fps},\,\textit{maxFramerate}),\,60)$ seconds, less what the frame
+        has already spent, with at least one upload always taken. Vanilla counts that from the start of
+        \java{runGameLoop}; here the count starts at the beginning of rendering, because the tick runs on this
+        thread and a slow tick would otherwise leave terrain one upload a frame.
   \item \textbf{Free.} Chunks unloaded earlier are released, but only at a moment when nothing is queued and
         nothing is running, since a worker may still be reading one.
   \item \textbf{Drop.} The meshes of every column farther than the render distance plus one, or whose chunk is no
@@ -385,6 +433,10 @@ for free from the garbage collector has to be arranged here:
 a single value, it produces at worst one momentarily wrong quad in a section that is about to be rebuilt anyway,
 and it is the same race vanilla accepts.
 
+The workers run below normal thread priority (\texttt{SC\_BATCHER\_NORMAL\_PRIORITY=1} leaves them at normal): on a
+four-core machine three busy batchers otherwise preempt the simulation thread for a scheduler quantum in the middle
+of a frame. The candidate scan over every section in range is skipped while the queue is already full.
+
 The measured effect on the simulation thread, at render distance 7 on the reference machine: chunk update time per
 frame fell from 2.6--7.8\,ms to 0.1--1.5\,ms, and from up to 7.8\,ms to 0.1--0.8\,ms while terrain streams in.
 
@@ -419,9 +471,22 @@ faces the region touches is recorded, and every ordered pair of those faces --- 
 is set in the 36-bit result (bit $6a+b$ for ``enter through $a$, leave through $b$''). A cell is opaque when its state
 is an opaque cube, the same test vanilla applies with \java{setOpaqueCube}.
 
-The walk is \java{RenderGlobal.\allowbreak{}setupTerrain}. It runs on the solid layer, the first layer drawn in a frame, and the
-result is reused for the other three layers. It starts at the camera's section and proceeds breadth first. From each
-section it tries the six neighbours, and skips a neighbour when:
+The walk is \java{RenderGlobal.\allowbreak{}setupTerrain}, ported step for step. It runs on the solid layer, the first layer
+drawn in a frame, and the result is reused for the other three layers, and it is recomputed only when something it
+depends on moved: the camera position, the view direction, the eye height, the frustum, the spectator flag, or
+\java{displayListEntitiesDirty} --- sections uploaded, dropped, or still waiting to be built.
+
+It starts at the section holding the \emph{eyes}. If the eyes are outside $0\le y<256$ it starts instead from every
+section of the top or the bottom row of the world that is inside the frustum. Otherwise
+\java{getVisibleFacings} floods the eye's own section from the eye's cell and records which faces that region
+reaches: if exactly one face is reached and it is the one behind the view direction, it is dropped, and if no face
+is left the render list is the eye's section alone --- unless the viewer is a spectator, who always walks. A
+spectator whose eyes are inside an opaque cube walks with \java{renderChunksMany} off, so neither the direction nor
+the VisGraph gating applies and everything in the frustum is drawn; this is what keeps caves and tunnels steady
+while clipping through rock. The horizontal distance limit is measured from the section holding the \emph{feet},
+as \java{setupTerrain}'s \texttt{blockPos} is.
+
+The walk then proceeds breadth first. From each section it tries the six neighbours, and skips a neighbour when:
 
 \begin{itemize}[nosep]
   \item the direction points back towards the camera, i.e.\ the opposite direction is already in the set of directions
@@ -437,22 +502,6 @@ section it tries the six neighbours, and skips a neighbour when:
 \noindent The sections reached, with geometry in the layer, are then sorted by the distance from the camera to their
 centres.
 
-\begin{deviation}{spectators inside blocks do not see through terrain}
-Vanilla turns occlusion off for the walk when a spectator's eyes are inside an opaque cube (\java{setupTerrain}'s
-\texttt{renderChunksMany} flag), so a spectator flying through stone sees caves and structures far away. That case is
-not ported: occlusion always applies, and a spectator inside solid rock sees little beyond the sections next to the
-camera.
-\end{deviation}
-
-\begin{deviation}{where the walk starts}
-Vanilla starts the walk at the section containing the eyes; if the eyes are outside $0\le y<256$ it starts from a
-whole horizontal layer of sections at the top or bottom of the world, and if the camera's own cell region is sealed off
-(\java{getVisibleFacings} finds no open face) it draws only the camera's section. Here the walk starts at the section
-containing the feet, with its $y$ index clamped to the world, and never takes the sealed-camera shortcut. The walk is
-also recomputed every frame, where vanilla reuses it while the camera stands still. None of this changes what can be
-seen from a normal position; it can change which sections are drawn when the camera is inside or outside the terrain.
-\end{deviation}
-
 \subsection{Per-facing quad groups}
 \label{sec:rend-facegroups}
 
@@ -465,9 +514,26 @@ and maximum plane coordinate of its quads, relative to the section origin.
 When a section is drawn, the camera position relative to the section decides which groups can have a front face
 towards the camera. The \texttt{DOWN} group is skipped when the camera is at or above the highest down-facing plane,
 \texttt{UP} when it is at or below the lowest up-facing plane, and likewise for the four horizontal facings; the
-seventh group is always drawn. Every skipped quad would have been discarded by GL's back-face culling anyway, so the
-picture does not change. The translucent layer is never grouped: it is re-sorted by distance as the camera moves and
-must stay in sorted order.
+seventh group is always drawn.
+
+Every skipped quad would have been discarded by GL's back-face culling anyway, so the picture does not change ---
+and since this pass has no vanilla counterpart, that is the only thing that makes it legitimate, so it is checked
+rather than asserted. A quad of facing $f$ at plane coordinate $p$ has its front towards the eye exactly when the
+eye is on $f$'s side of $p$: a down-facing quad is seen only from below it, an east-facing one only from east of
+it. The group test compares the eye against the \emph{extreme} of the group's range, so it rejects a group only
+when every quad in it fails that same comparison. \texttt{SC\_CULLCHECK=1} audits the bookkeeping behind that
+argument on the live scene: every quad of every rejected group is re-classified from its own four vertices and
+tested against the eye on its own plane, and a quad that faces the eye --- a pixel the pass could have cost --- is
+counted, as is a quad filed under a facing that is not its own. Over the benchmark scene at render distance~16 ---
+standing through a full yaw turn and pitch sweep (twice, the second time with the build this describes),
+travelling, and fourteen cameras on the built stained-glass and pool scene, four of them aimed along the horizon
+--- 75{,}106 frames skipped 17{,}129{,}470{,}833 quads between them, of which zero faced the eye and zero were
+misfiled. \src{tests/test\_render\_chunks.c} pins the same
+property without a GPU: it sweeps an eye over a 9$\times$9$\times$9 grid running well outside a section on all
+three axes and checks every quad of every group the test rejects at every one of those eyes.
+
+The translucent layer is never grouped: it is blended, so it is re-sorted by distance as the camera moves and every
+quad of it must stay in that one order.
 
 \subsection{Switches}
 
@@ -484,10 +550,34 @@ The following environment variables change rendering; they are meant for compari
 \texttt{SC\_NO\_FACEGROUPS} & When set to any value, sections built afterwards put all quads into the one ungrouped
   group, so every quad is submitted and left to GL's back-face culling. Read at every section build, so it affects
   sections as they are rebuilt. Default: unset, grouping on for the three opaque layers. \\
+\texttt{SC\_CULLCHECK} & When set to any value, audits the per-facing skip
+  (Section~\ref{sec:rend-facegroups}): every quad of every group the skip rejects is re-classified from its own
+  vertices and tested against the eye on its own plane, and the totals --- quads skipped, quads that faced the eye,
+  quads filed under the wrong facing --- are logged once a second. Only the last two may be non-zero, and if either
+  is, the skip is dropping something the GPU would have drawn. It walks several hundred thousand quads a frame, so
+  it is for checking the claim and not for play --- and it runs as a pass of its own beside the submission rather
+  than inside it, because written into the skip loop the compiler inlined it and the loop, which runs some sixteen
+  thousand times a frame, grew from 150 instructions to 230 and cost 3\,\% of the frame rate at render
+  distance~16 with the variable \emph{unset}. Default: unset. \\
+\texttt{SC\_NO\_LIGHTMAP\_TEX} & Forces the CPU lightmap path even where multitexture is available
+  (Section~\ref{sec:rend-lightmap}). \\
+\texttt{SC\_NO\_MULTIDRAW} & Does not resolve \gl{glMultiDrawArrays}, so a region issues one \gl{glDrawArrays} per
+  face group (Section~\ref{sec:rend-regions}). \\
+\texttt{SC\_TRANSVBO} & \texttt{0} keeps the translucent layer out of the region vertex buffers and draws it from
+  client memory one section at a time, which is what this client did before (Section~\ref{sec:rend-regions}); \texttt{1}
+  is the default. Both arms exist in one binary so the two can be measured and compared against each other. \\
+\texttt{SC\_NO\_ANIM} & When set to any value, animated sprites --- water, lava, fire, the portal --- stay on their
+  first frame. The animation advances with the tick, which is paced by the wall clock, so two runs of one binary
+  reach the same scripted frame with the sprites at different phases; this is for screenshot comparisons, where that
+  is tens of thousands of pixels of noise. \\
+\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY} & Leaves the chunk batcher threads at normal priority instead of below it. \\
 \texttt{SC\_FAST\_CLOUDS} & Draws the flat fast clouds even when the clouds option is Fancy. \\
 \texttt{SC\_PARTICLE\_DEMO} & Spawns a row of 22 particle types in front of the camera every second, for visual checks
   (Section~\ref{sec:rend-particles}). \\
 \texttt{SC\_PROFILE} & Logs a timing breakdown of the frame every 20 frames (Chapter~\ref{ch:performance}). \\
+\texttt{SC\_PROFILE\_SKY} & Splits the sky bucket of that breakdown into sky and clouds. \\
+\texttt{SC\_FRAMELOG} & Logs the frame-interval distribution once a second (Chapter~\ref{ch:performance}); at
+  \texttt{2} it also logs each spike with the chunk renderer's phases. \\
 \bottomrule
 \end{longtable}
 
@@ -495,17 +585,61 @@ The following environment variables change rendering; they are meant for compari
 \section{Drawing the layers}
 
 \rid{chunks_draw_layer} ports \java{RenderGlobal.\allowbreak{}renderBlockLayer} and \java{ChunkRenderContainer}. The block atlas is
-bound by the caller; the three client-side arrays are enabled once. For each visible section --- nearest first for the
-opaque layers, farthest first for the translucent one --- it recolours the mesh if the lightmap has changed since the
-section was last coloured (Section~\ref{sec:rend-lightmap}), translates by the section origin minus the camera,
-points \gl{glInterleavedArrays} at the mesh, and issues one \gl{glDrawArrays}\texttt{(GL\_QUADS, \ldots)} per face group
-that survives the facing test. It returns the number of quads submitted, which the debug screen shows.
+bound by the caller; the three client-side arrays are enabled once, and a fourth texture coordinate array on unit~1
+when the lightmap is a texture. It returns the number of quads submitted, which the debug screen shows.
+
+There are two paths. Where the driver has vertex buffers, every layer is drawn out of the region buffers below. On a
+driver without them --- the OpenGL~1.1 fallback --- every layer is drawn one section at a time: recolour the mesh if
+the lightmap has changed since the section was last coloured (Section~\ref{sec:rend-lightmap}), translate by the
+section origin minus the camera, point \gl{glInterleavedArrays} at the mesh in client memory, and issue one
+\gl{glDrawArrays}\texttt{(GL\_QUADS, \ldots)} per face group that survives the facing test.
+
+\subsection{Region vertex buffers}
+\label{sec:rend-regions}
+
+Vanilla's \java{VboRenderList} binds each \java{RenderChunk}'s own buffer, re-specifies the four vertex pointers and
+pushes a translation for every chunk and every layer. With a thousand sections and more in view --- render distance
+16 to 32 --- that per-section state change, not the geometry, is what the frame costs, because the driver revalidates
+its whole state at the draw call that follows it. Measured on the RX~590 at render distance~16: 1.9\,ms of terrain
+submission per frame, of which about half followed the matrix change and nearly all the rest the buffer and pointer
+change. Removing the matrix change alone halved the cost; removing both left 0.2\,ms.
+
+So the layers of every section in an 8$\times$8-column \emph{region} share one vertex buffer per layer, and
+vertex positions are stored relative to the region's corner. Drawing a region is then one matrix, one
+\gl{glBindBuffer}, one set of pointers, and one \gl{glMultiDrawArrays} over the visible face groups of all its visible
+sections --- with a \gl{glDrawArrays} per group where that call is missing. For the three opaque layers the visible
+sections of the walk are bucketed by region, in walk order, before the draw.
+
+The translucent layer cannot be bucketed that way: it is blended, so the order the sections are drawn in is visible,
+and that order is the walk's reversed --- farthest first --- across the whole render list, not region by region. What
+can still be saved is the state change. Walking the list backwards, a run of consecutive sections that happen to
+share a region is drawn as one matrix, one bind, one set of pointers and one \gl{glMultiDrawArrays} over their
+ranges in that region's buffer, and a new one begins whenever the region changes. That submits exactly the same
+ranges in exactly the same order, because \gl{glMultiDrawArrays} is defined as the same sequence of
+\gl{glDrawArrays}. Its uploads are done in a pass of their own before the ranges are collected, because an upload
+can grow or repack the region's buffer and move every section in it.
+
+Each region buffer is sub-allocated first fit from a free list. When a section's new mesh does not fit, the buffer
+grows on the GPU with \gl{glCopyBufferSubData}; when it is mostly free space it is reallocated instead and the live
+sections re-uploaded, packed, from their CPU copies. The uploaded vertex is a little wider than the drawn one: it
+carries the two lightmap coordinates after the position, so that the lightmap texture on unit~1 can read them
+(Section~\ref{sec:rend-lightmap}). On the CPU-lightmap path those two floats are unused and the colour is the lit
+one.
+
+The pixels are identical either way. At the same view at render distance~16, terrain submission fell from 1.9\,ms to
+0.3\,ms a frame.
 
 \paragraph{Translucency sorting.} Translucent quads are sorted with \java{BufferBuilder.\allowbreak{}sortVertexData}'s rule: by the
-squared distance from the camera to the quad's centre, farthest first, ties kept in their original order. A section is
+squared distance from the camera to the quad's centre, farthest first, ties kept in their original order. The camera
+for the sort is the \emph{eye}, \java{posY + getEyeHeight()}, which is what \java{ChunkRenderWorker} hands both
+\java{rebuildChunk} and \java{resortTransparency}; the ``has it moved a block'' test below is on the feet,
+\java{posY}, which is what \java{RenderGlobal} compares. A section is
 sorted when it is built. When the camera has moved more than one block since the last re-sort, the 15 nearest visible
 sections that contain translucent geometry are re-sorted, as vanilla schedules
-\java{updateTransparencyLater} for the first 15 in its render list.
+\java{updateTransparencyLater} for the first 15 in its render list; each of those sections' ranges in its region's
+vertex buffer is then written again, which is what vanilla's \java{RESORT\_TRANSPARENCY} task uploads. Standing
+still, nothing is sorted and nothing is uploaded and the layer is drawn straight out of the buffers --- which is the
+whole point of keeping it there, and is measured in Chapter~\ref{ch:performance}.
 
 \begin{deviation}{the cutout layer is mipmapped}
 Vanilla draws \texttt{CUTOUT} blocks --- glass, flowers, saplings, torches, rails and the like --- with mipmapping
@@ -548,14 +682,22 @@ down every tick.
 The lightmap is recomputed once per client tick, at the end of the tick, which is also vanilla's rate: vanilla sets
 \java{lightmapUpdateNeeded} in \java{updateTorchFlicker}, once per tick, and recomputes in the next frame.
 
-\subsection{Applying it without a second texture unit}
+\subsection{Applying it}
 
 Vanilla binds the lightmap as a $16\times16$ texture on a second texture unit and gives every vertex a second texture
 coordinate, the packed light. The texture matrix $\textit{scale}(1/256)\,\textit{translate}(8,8,8)$ maps a coordinate $c$
 in $0\ldots240$ to the texel centre $c/16$, and \gl{GL\_LINEAR} filtering with clamping blends the four nearest texels.
 Every fragment's colour is then the texel times the vertex colour times the lightmap sample.
 
-GL~1.1 has one texture unit, so the renderer does the lightmap's work on the CPU:
+Terrain does exactly that wherever multitexture resolves (Section~\ref{sec:rend-exts}). Texel $(s,t)$ of the
+$16\times16$ \gl{GL\_RGB8} texture is the entry for sky light $s$ and block light $t$, so a vertex's stored $(sky,
+block)$ pair is directly its unit-1 texture coordinate; the texture is re-uploaded with \gl{glTexSubImage2D} whenever
+the table changes, and unit~1 modulates with the same texture matrix vanilla uses. Everything else --- entities, tile
+entities, held and dropped items, weather and particles --- has a single light value per object and takes the lightmap
+colour for it from \rid{rw_lightmap_argb}, multiplying it into the current colour, as it did before.
+
+Without multitexture, and under \texttt{SC\_NO\_LIGHTMAP\_TEX=1}, terrain falls back to doing the lightmap's work on
+the CPU:
 
 \begin{itemize}[nosep]
   \item \rid{lightmap_sample} reproduces the texture lookup exactly: clamp $c/16$ to $[0,15]$ on both axes, and blend
@@ -563,26 +705,29 @@ GL~1.1 has one texture unit, so the renderer does the lightmap's work on the CPU
   \item \rid{chunks_set_lightmap} receives each new table. If no byte differs from the table currently applied by 3 or
         more, it is ignored; otherwise it becomes current and a revision counter is increased.
   \item When a section's layer is about to be drawn and its colours belong to an older revision, \texttt{recolour}
-        rewrites every vertex colour as base colour times lightmap sample, rounded. Integral light coordinates (the
-        usual case) are looked up in a $241\times241$ table of samples built once per revision; fractional ones are
-        sampled directly.
-  \item Entities, tile entities, held and dropped items, weather and particles take the lightmap colour for their light
-        value from \rid{rw_lightmap_argb} and multiply it into the current colour.
+        rewrites every vertex colour as base colour times lightmap sample, rounded, and the section is re-uploaded.
+        Integral light coordinates (the usual case) are looked up in a $241\times241$ table of samples built once per
+        revision; fractional ones are sampled directly.
 \end{itemize}
 
-\begin{deviation}{OpenGL 1.1: the lightmap is applied per vertex}
-Vanilla looks the lightmap up per fragment, interpolating the light coordinates across a face; here the lookup happens
-at the vertices and the resulting colours are interpolated. The corner colours are identical, but the gradient across
-a smoothly lit face is linear in colour rather than in light level, which can make light falloff across one block
-slightly softer or harder than in the Java client. Entities and particles have a single light value, so for them the
-result is the same.
+\noindent That path is why the texture one was written. Every lightmap change recoloured and re-uploaded every
+visible section on the simulation thread, and the sky drifting and the torch flicker change it several times a
+second: 1000--1300 buffer uploads and a 50--85\,ms frame at render distance~24.
+
+\begin{deviation}{OpenGL 1.1 fallback: the lightmap is applied per vertex}
+On the CPU fallback only, the lightmap is looked up at the vertices and the resulting colours are interpolated, where
+vanilla looks it up per fragment and interpolates the light coordinates. The corner colours are identical, but the
+gradient across a smoothly lit face is linear in colour rather than in light level, which can make light falloff
+across one block slightly softer or harder than in the Java client. With the lightmap texture the lookup is per
+fragment, as in vanilla. Entities and particles have a single light value, so for them the result is the same either
+way.
 \end{deviation}
 
-\begin{deviation}{OpenGL 1.1: small lightmap changes are not applied to terrain}
+\begin{deviation}{OpenGL 1.1 fallback: small lightmap changes are not applied to terrain}
 Recolouring every visible section is expensive on the CPU, and during sunrise and sunset the sky light drifts by a
-fraction of a level almost every tick. A new lightmap is therefore ignored for terrain while no entry differs from the
-one currently applied by 3/255 or more; the terrain can lag behind the exact lightmap by up to 2/255 per channel
-during dawn and dusk.
+fraction of a level almost every tick. On the fallback path a new lightmap is therefore ignored for terrain while no
+entry differs from the one currently applied by 3/255 or more, so the terrain can lag behind the exact lightmap by up
+to 2/255 per channel during dawn and dusk. The lightmap texture has no threshold and is always exact.
 \end{deviation}
 
 \begin{deviation}{lightmap timing and the boss darkening}
@@ -1165,11 +1310,15 @@ prismarine, magma and the command blocks.
 Three headless test programs cover the renderer without a window:
 
 \begin{itemize}[nosep]
-  \item \src{tests/test\_render\_chunks.c} builds a small world by hand with a stub unit-cube model and checks 50
+  \item \src{tests/test\_render\_chunks.c} builds a small world by hand with a stub unit-cube model and checks 77
         values: face culling between blocks, flat and smooth lighting against \java{AmbientOcclusionFace} values worked
         out by hand from the Java, fluid corner heights and quad counts, the flowing water top's UVs and tint, lightmap
-        sampling, the rebuild budget, that every quad lands in the face group matching its geometric normal and that no
-        visible quad is ever skipped, and the \java{ItemColors} NBT tints and the GUI tint stash.
+        sampling, the rebuild budget, the translucent layer's back-to-front order and the rule that redoes it, that
+        every quad lands in the face group matching its geometric normal and that no visible quad is ever skipped ---
+        swept over an eye at every point of a 9$\times$9$\times$9 grid running outside the section on all three axes,
+        so the skip is checked against every eye and not only one placed behind each group --- the counting rule behind
+        the F3 overlay's \texttt{C:} numerator (\java{getRenderedChunks}: the union over the four layers, DUMMY and
+        empty sections excluded), and the \java{ItemColors} NBT tints and the GUI tint stash.
   \item \src{tests/test\_particles.c} checks 40 values from the particle classes: textures, colours, lifetimes and decay
         factors, the portal and enchantment trajectories, huge explosions, drips, lava smoke, falling dust colours, note
         colours, totems, bubbles, collisions, the particle settings and a firework explosion.

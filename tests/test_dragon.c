@@ -8,19 +8,22 @@
  *   5. TileEntityEndGateway.teleportEntity: the far-island exit portal it generates and the gateway pair.
  *   6. ItemEnderEye.onItemRightClick: the stronghold lookup and the EntityEnderEye that flies towards it.
  *
- * Writes only into <root>/build/testgame/saves/dragontest (never 1.12.2/saves).
+ * World: dragontest (tests/testworlds.h), generated here from a pinned seed and the only test world that is
+ * written to. Never 1.12.2/saves. tools/testworlds.sh makes it too, so build/testgame is reproducible as a whole.
  *
- * Build + run (Git Bash, project root, after ./build.sh):
+ * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   mkdir -p build/tmp
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_dragon.c $(find build/obj -name "*.o" ! -name game.o) \
- *     build/tmp/game_nomain.o -o build/test_dragon.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_dragon.c $(find src -name "*.o" ! -name game.o) \
+ *     build/tmp/game_nomain.o -o build/test_dragon.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_dragon.exe ..
  */
 #include "../src/entity_internal.h"
 #include "../src/assets.h"
 #include "../src/dragon_fight.h"
+#include "testworlds.h"
 #include "../src/gen.h"
 
 #include <stdlib.h>
@@ -33,7 +36,7 @@ static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-58s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
     if (ok_) passes++; else fails++; } while (0)
 
-#define SEED 4242
+#define SEED 4242   /* must match the dragontest entry in tests/testworlds.h */
 
 /* ================================================================== 1. structure lookup */
 static int count_block_in_chunks(World *w, int cx0, int cz0, int cx1, int cz1, int id, int y0, int y1) {
@@ -413,12 +416,9 @@ int main(int argc, char **argv) {
     entity_types_init();
 
     char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/dragontest", root);
-    World *ow = world_open(dir, 0);
-    if (!ow) {
-        ow = world_create(dir, "dragontest", SEED, 1, "default");
-        if (!ow) { printf("cannot create %s\n", dir); return 1; }
-    }
+    testworld_dir(root, "dragontest", dir, sizeof dir);
+    World *ow = testworld_open(root, "dragontest");   /* created from the pinned seed if it is not there */
+    if (!ow) return 1;
     if (ow->info.seed != SEED) { printf("existing %s has seed %lld, delete it first\n", dir, (long long)ow->info.seed); return 1; }
     if (!ow->info.game_rules) ow->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
     nbt_set_string(ow->info.game_rules, "doMobSpawning", "false");

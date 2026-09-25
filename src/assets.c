@@ -543,6 +543,21 @@ static int default_exists(const char *ns, const char *path) {
     return strmap_get(&A.index, name) != NULL;
 }
 
+/* The mod layer (mods.c), installed once at startup and NULL in a build without it. It sits strictly *below*
+ * everything else: it is asked only after the resource packs and the default resources have both come up empty,
+ * so a mod can add resources under its own path but can never shadow a vanilla one, whatever it ships. With no
+ * mod loaded the pointer is NULL and every lookup here is the code that was here before. */
+static AssetFallback g_fallback;
+static void *g_fallback_ctx;
+
+static AssetFallbackList g_fallback_list;
+
+void assets_set_fallback(AssetFallback fn, AssetFallbackList list, void *ctx) {
+    g_fallback = fn;
+    g_fallback_list = list;
+    g_fallback_ctx = ctx;
+}
+
 uint8_t *assets_load(const char *ns, const char *path, size_t *len) {
     if (!ns || !*ns) ns = "minecraft";
     AssetPack *pk = pack_for(ns, path, -1);
@@ -550,7 +565,9 @@ uint8_t *assets_load(const char *ns, const char *path, size_t *len) {
         uint8_t *d = pack_load(pk, ns, path, len);
         if (d) return d;
     }
-    return default_load(ns, path, len);
+    uint8_t *d = default_load(ns, path, len);
+    if (!d && g_fallback) d = g_fallback(g_fallback_ctx, ns, path, len);
+    return d;
 }
 
 int assets_load_all(const char *ns, const char *path, AssetDataVisitor fn, void *ctx) {
@@ -559,6 +576,9 @@ int assets_load_all(const char *ns, const char *path, AssetDataVisitor fn, void 
     size_t len;
     uint8_t *d = default_load(ns, path, &len);
     if (d) { fn(ctx, d, len); free(d); n++; }
+    /* the mod layer is the bottom of the stack, so its copy is visited first: a resource pack's lang file still
+     * overwrites a mod's, which is the order i18n_load relies on */
+    if (g_fallback && (d = g_fallback(g_fallback_ctx, ns, path, &len)) != NULL) { fn(ctx, d, len); free(d); n++; }
     if (is_jar_only(path)) return n;
     char name[1100];
     for (int i = 0; i < g_active_count; i++) {
@@ -603,7 +623,12 @@ uint8_t *assets_load_loc(const char *location, size_t *len) {
 
 int assets_exists(const char *ns, const char *path) {
     if (!ns || !*ns) ns = "minecraft";
-    return pack_for(ns, path, -1) != NULL || default_exists(ns, path);
+    if (pack_for(ns, path, -1) != NULL || default_exists(ns, path)) return 1;
+    if (!g_fallback) return 0;
+    size_t len;
+    uint8_t *d = g_fallback(g_fallback_ctx, ns, path, &len);
+    free(d);
+    return d != NULL;
 }
 
 uint8_t *assets_load_png(const char *ns, const char *path, int *w, int *h) {
@@ -636,6 +661,7 @@ void assets_list(const char *ns, const char *dir_prefix, AssetVisitor fn, void *
         if (strmap_get(&A.file_set, rn)) continue;
         fn(ctx, k + ib);
     }
+    if (g_fallback_list) g_fallback_list(g_fallback_ctx, ns, dir_prefix ? dir_prefix : "", fn, ctx);
 }
 
 /* Creates every directory on the way to a file path (the last component is the file). */

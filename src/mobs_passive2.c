@@ -451,7 +451,11 @@ int horse_open_inventory(Entity *e, Entity *player) {
     int horse = 0;
     for (int i = 0; i < 6; i++) if (entity_is_type(e, H[i])) horse = 1;
     if (!horse) return 0;
-    if (net_active()) net_send_entity_action(EA_OPEN_INVENTORY);
+    /* The trap server.h names: both halves of a split single player live in one process, so net_active() is true
+     * for the server's EntityPlayerMP as well.  Testing it here would make NetHandlerPlayServer's OPEN_INVENTORY
+     * hand itself back the packet it had just read, for ever, inside one conn_poll.  The acting player's own
+     * world is what actually differs: a WorldClient tells the server, a WorldServer opens the window. */
+    if (player->world && player->world->is_remote) net_send_entity_action(EA_OPEN_INVENTORY);
     else if (e->data) horse_open_gui(e, player);
     return 1;
 }

@@ -4,6 +4,7 @@
 #include "gen_biome.h"
 #include "world.h"
 #include "util.h"
+#include "mods.h"   /* ModDimensionDef: types only, reached through the hook below */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +15,27 @@ struct Entity *entity_spawn_structure_mob(World *w, const char *name, double x, 
 struct Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world);
 
 /* ------------------------------------------------------------------ creation */
+/* Everything the generator initialises lazily, forced now, on the thread that creates the generator. A worker must
+ * never be the first caller of one of these: they are all "check a flag, then fill a table", which is exactly the
+ * shape that two threads corrupt. gen_create is the natural place, since it runs on the game thread and every
+ * generator - including a worker's own instance - is made there. */
+static void light_luts_init(void);
+void gen_noise_prewarm(void);     /* gen_noise.c */
+void datafix_prewarm(void);       /* datafix.c */
+
+void gen_prewarm(void) {
+    gen_biomes_init();      /* the biome registry (gen_biome.c) */
+    gen_noise_prewarm();    /* NoiseGeneratorSimplex's shared constants (gen_noise.c) */
+    light_luts_init();      /* the opacity / light-value tables used by the light sweep */
+    datafix_prewarm();      /* DataFixesManager.createFixer, which the structure templates go through */
+}
+
+/* mods.h: NULL in a program with no mod loader, which is every test that generates terrain - so a build with no
+ * mods goes down exactly the branches it went down before any of this existed. */
+const ModDimensionDef *(*g_mods_dimension_by_id_hook)(int id);
+
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) {
-    gen_biomes_init();
+    gen_prewarm();
     ChunkGenerator *g = xcalloc(1, sizeof *g);
     const char *name = generator_name ? generator_name : "default";
     g->seed = seed;
@@ -24,6 +44,7 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
     g->options = xstrdup(options ? options : "");
     g->single_biome = -1;
     g->sea_level = 63;
+    biome_surface_init(g);          /* this generator's own Biome.topBlock / fillerBlock (gen_biome.c) */
     g->spawn_y = 64;
     gen_settings_parse(&g->deco_settings, g->options);
 
@@ -34,6 +55,24 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
     else if (!strcmp(name, "default_1_1")) g->world_type = WT_DEFAULT_1_1;
     else if (!strcmp(name, "debug_all_block_states")) g->world_type = WT_DEBUG;
     else g->world_type = WT_DEFAULT;
+
+    /* A mod dimension (mods.h) picks one of the generators below rather than bringing one of its own, the way a
+     * Forge WorldProvider names a ChunkGenerator rather than writing one. Its own generatorOptions replace the
+     * world's for the flat generator, which is how a mod gets a layer stack of its own. */
+    if (dimension >= MOD_DIM_ID_FIRST && g_mods_dimension_by_id_hook) {
+        const ModDimensionDef *md = g_mods_dimension_by_id_hook(dimension);
+        if (md) {
+            switch (md->generator) {
+            case MOD_GEN_NETHER: dimension = -1; break;
+            case MOD_GEN_END:    dimension = 1; break;
+            case MOD_GEN_FLAT:
+                g->world_type = WT_FLAT;
+                if (md->flat_preset[0]) { free((void *)g->options); g->options = xstrdup(md->flat_preset); }
+                break;
+            default:             g->world_type = WT_DEFAULT; break;
+            }
+        }
+    }
 
     if (dimension == -1) {
         g->kind = GEN_HELL;
@@ -67,6 +106,7 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
 
 void gen_destroy(ChunkGenerator *g) {
     if (!g) return;
+    biome_surface_free(g);
     if (g->kind == GEN_OVERWORLD) structs_free(g);
     if (g->kind == GEN_FLAT) flat_free(g);
     if (g->kind == GEN_HELL) hell_free(g);
@@ -220,34 +260,53 @@ static int check_light_ret(World *w, int x, int y, int z) {
     return 1;
 }
 
-static uint16_t chunk_raw_get(const Chunk *c, int lx, int y, int lz) {
-    if (y < 0 || y >= 256) return 0;
-    const ChunkSection *s = c->sections[y >> 4];
-    return s ? s->blocks[((y & 15) << 8) | (lz << 4) | lx] : 0;
+/* gen_light_opacity / gen_light_value by legacy id, so the column sweep below reads a table instead of two switches
+ * per block */
+static uint8_t g_opacity_lut[4096], g_light_lut[4096];
+static int g_light_luts_ready;
+static void light_luts_init(void) {
+    if (g_light_luts_ready) return;
+    for (int id = 0; id < 4096; id++) {
+        g_opacity_lut[id] = (uint8_t)gen_light_opacity(id);
+        g_light_lut[id] = (uint8_t)gen_light_value(id);
+    }
+    g_light_luts_ready = 1;
 }
 
-/* Chunk.checkLight(int x, int z) */
+/* Chunk.checkLight(int x, int z). World.checkLight(pos) fails only when the 17-block area around pos is not loaded,
+ * and for a y inside the world that area's loaded state does not depend on y, so it is tested once per column rather
+ * than per block: the first check a column makes fails exactly when that one test does. Retried every tick on the
+ * chunks at the edge of the loaded area (Chunk.onTick), this sweep was 12 ms a tick at render distance 24. */
 static int chunk_check_light_column(ChunkGenerator *g, World *w, Chunk *c, int lx, int lz) {
+    light_luts_init();
     int top = 0;
     for (int i = CHUNK_SECTIONS - 1; i >= 0; i--) if (c->sections[i]) { top = c->sections[i]->y_base; break; }
     int seen = 0, solid_below_sea = 0;
     int wx = (c->cx << 4) + lx, wz = (c->cz << 4) + lz;
+    int area = -1;   /* the column's 17-block area: -1 not tested yet, 0 not loaded, 1 loaded */
     int y;
+    const int col = (lz << 4) | lx;
     for (y = top + 16 - 1; y > g->sea_level || (y > 0 && !solid_below_sea); --y) {
-        int op = gen_light_opacity(LEG_ID(chunk_raw_get(c, lx, y, lz)));
+        const ChunkSection *s = (unsigned)y < 256u ? c->sections[y >> 4] : NULL;
+        int op = s ? g_opacity_lut[LEG_ID(s->blocks[((y & 15) << 8) | col])] : 0;
         if (op == 255 && y < g->sea_level) solid_below_sea = 1;
         if (!seen && op > 0) { seen = 1; continue; }
-        if (!seen || op != 0 || check_light_ret(w, wx, y, wz)) continue;
-        return 0;
+        if (!seen || op != 0) continue;
+        if (area < 0) area = gw_is_area_loaded(w, wx - 17, y - 17, wz - 17, wx + 17, y + 17, wz + 17);
+        if (!area) return 0;
+        world_check_light(w, wx, y, wz);
     }
     /* Chunk.checkLight's second loop restarts from mutableBlockPos.getY(), the last Y the first loop actually
      * visited - one above where the C loop variable ends up. */
-    for (++y; y > 0; --y)
-        if (gen_light_value(LEG_ID(chunk_raw_get(c, lx, y, lz))) > 0) check_light_ret(w, wx, y, wz);
+    for (++y; y > 0; --y) {
+        const ChunkSection *s = (unsigned)y < 256u ? c->sections[y >> 4] : NULL;
+        if (!s) { y &= ~15; continue; }   /* an empty section emits no light: on to the top of the one below */
+        if (g_light_lut[LEG_ID(s->blocks[((y & 15) << 8) | col])] > 0) check_light_ret(w, wx, y, wz);
+    }
     return 1;
 }
 
-/* Chunk.checkLight() (without the deferred recheckGaps bookkeeping) */
+/* Chunk.checkLight(): the column sweep, checkLightSide on the four neighbours, then setSkylightUpdated */
 static void chunk_check_light(ChunkGenerator *g, World *w, Chunk *c) {
     if (!w->has_sky_light) return;
     int bx = c->cx << 4, bz = c->cz << 4;
@@ -273,6 +332,10 @@ static void chunk_check_light(ChunkGenerator *g, World *w, Chunk *c) {
             chunk_check_light_column(g, w, n, lx, lz);
         }
     }
+    /* setSkylightUpdated: every column flagged and recheckGaps(false) run at once. checkLight(x, z) above stops at
+     * the first full-opacity block below sea level, so the air under a ravine wall or a low overhang is reached only
+     * here, through the height difference to the neighbouring column. */
+    world_chunk_set_skylight_updated(w, c);
 }
 
 /* Chunk.checkLight(): marks the chunk populated and lit, then clears light_populated again if the sweep could not
@@ -305,6 +368,15 @@ static void populate_chunk(ChunkGenerator *g, World *w, Chunk *c) {
     }
     Chunk *again = world_get_chunk_if_loaded(w, cx, cz);
     if (again) again->is_modified = 1;
+}
+
+/* The structure-map half of ChunkGenerator*.generateChunk, split out so gen_generate_chunk stays a pure function of
+ * (seed, cx, cz) and can run on a worker. Vanilla runs it inside generateChunk, between the carvers and the primer
+ * becoming a Chunk; it takes the primer and ignores it, so only its place in the sequence of structure-map
+ * mutations matters, and world_get_chunk keeps that: warm first, then generate, then insert. */
+void gen_warm_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {
+    if (!g || !g->structs || !g->map_features) return;
+    structs_generate(g, w, cx, cz, NULL);
 }
 
 /* ChunkGeneratorOverworld/Flat/Hell/End.recreateStructures: every MapGenStructure.generate(world, x, z, null) */

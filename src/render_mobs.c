@@ -11,6 +11,7 @@
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
 #include "model.h"
 #include "blocks_internal.h"
+#include "mods.h"   /* ModEntityDef: types only, reached through the hooks below */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -167,7 +168,11 @@ void rm_render_item(Entity *holder, const ItemStack *st, int slot, int left) {
     glColor4f(1, 1, 1, 1);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    apply_transform_side(m, slot, left);
+    /* ItemCameraTransforms.getTransform: the left hand reads its own entry, not the right-hand one negated */
+    int xf = !left ? slot
+           : slot == XFS_THIRD_PERSON ? XFS_THIRD_PERSON_LEFT
+           : slot == XFS_FIRST_PERSON ? XFS_FIRST_PERSON_LEFT : slot;
+    apply_transform_side(m, xf, left);
     glTranslatef(-0.5f, -0.5f, -0.5f);
     if (m->builtin == 1) {
         if (render_item_stack_builtin) {
@@ -624,6 +629,43 @@ void render_register(const EntityRenderDef *def) {
 
 const EntityRenderDef *render_lookup(const char *type) { return type ? strmap_get(&g_renderers, type) : NULL; }
 
+/* Mod mobs (mods.h). Forge mods call RenderingRegistry.registerEntityRenderingHandler with a renderer of their
+ * own; a mod mob here borrows a vanilla one, because a renderer needs a ModelBase subclass written in C and a
+ * manifest cannot express one. Borrowing means copying the EntityRenderDef under the new registry name, and -
+ * when the mod gave a texture - copying the LivingRenderer too so the re-skin does not change the mob it was
+ * borrowed from. Reached through pointers because render_mobs.o is linked into programs with no mod loader. */
+int (*g_mods_entity_count_hook)(void);
+const ModEntityDef *(*g_mods_entity_at_hook)(int i);
+
+static void register_mod_renderers(void) {
+    int count = g_mods_entity_count_hook ? g_mods_entity_count_hook() : 0;
+    for (int i = 0; i < count; i++) {
+        const ModEntityDef *d = g_mods_entity_at_hook(i);
+        const EntityRenderDef *base;
+        EntityRenderDef def;
+        char full[160];
+        if (!d || d->legacy_id < 0) continue;
+        snprintf(full, sizeof full, "minecraft:%s", d->model[0] ? d->model : d->base);
+        base = render_lookup(full);
+        if (!base) base = render_lookup(d->model[0] ? d->model : d->base);
+        if (!base) { log_warn("mods: %s:%s has no renderer to borrow from \"%s\"", d->mod, d->name,
+                              d->model[0] ? d->model : d->base); continue; }
+        def = *base;
+        snprintf(full, sizeof full, "%s:%s", d->mod, d->name);
+        def.type = xstrdup(full);
+        if (d->texture[0] && base->living) {
+            LivingRenderer *r = xmalloc(sizeof *r);
+            char *tex = xmalloc(160);
+            *r = *base->living;
+            snprintf(tex, 160, "textures/entity/%s.png", d->texture);
+            r->texture = tex;
+            r->get_texture = NULL;          /* the borrowed one would answer with the borrowed mob's skin */
+            def.living = r;
+        }
+        render_register(&def);
+    }
+}
+
 void render_mobs_init(void) {
     if (g_inited) return;
     g_inited = 1;
@@ -633,6 +675,7 @@ void render_mobs_init(void) {
     if (render_mobs_register_passive) render_mobs_register_passive();
     if (render_mobs_register_hostile) render_mobs_register_hostile();
     if (render_misc_register) render_misc_register();
+    register_mod_renderers();      /* after the vanilla ones: a mod borrows from them */
 }
 
 /* ------------------------------------------------------------------ shadow & fire (Render) */

@@ -3,10 +3,11 @@
  *   (dir "" = no files), MapData NBT round trip in memory and through data/map_<id>.dat + idcounts.dat in a
  *   scratch directory under build/tmp, ItemEmptyMap right click, map crafting recipes, book edit/sign/resolve NBT.
  * Usage: test_maps [root]   (root = directory containing assets; default "..")
- * Build (Git Bash, project root, after ./build.sh):
+ * Build (Git Bash, project root, after make):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_maps.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
- *     build/tmp/game_nomain.o -o build/test_maps.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && (cd build && ./test_maps.exe ..) */
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_maps.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *     build/tmp/game_nomain.o -o build/test_maps.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_maps.exe ..) */
 #include "../src/maps.h"
 #include "../src/entity.h"
 #include "../src/assets.h"

@@ -17,8 +17,14 @@ distance of 2 the world around the player therefore still loads, and its entitie
 \section{Time and the tick}
 
 A tick advances \texttt{Time} always and \texttt{DayTime} when \texttt{doDaylightCycle} is true, updates the weather,
-recomputes the sky light subtraction, runs scheduled block updates, and then random ticks in the chunks around the
-player at the rate set by \texttt{randomTickSpeed}.
+recomputes the sky light subtraction, runs scheduled block updates, and then \java{WorldServer.updateBlocks}: a
+light check at the player's position offset by up to five blocks on each axis
+(\java{playerCheckLight}), then for every loaded chunk the two light passes ---
+\java{Chunk.\allowbreak{}enqueueRelightChecks} and \java{Chunk.onTick}, which retries an unfinished \java{checkLight} and works
+through the flagged sky-light gap columns --- and then, only in the chunks around the player, random ticks at the
+rate set by \texttt{randomTickSpeed} and the weather's ice, snow and lightning. Chapter~\ref{ch:blocks},
+Section~\ref{sec:blk-lightpasses}, describes the light passes; the chapter's ``random tick area'' deviation
+describes the difference in which chunks the second half reaches.
 
 \section{Weather}
 

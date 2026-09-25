@@ -190,7 +190,7 @@ static void guardian_beam_sound_tick(Entity *e) {
     if (!g->beam_sound_on) return;
     if (e->isDead || !g->target_id) { moving_sound_stop(&g->beam_sound); g->beam_sound_on = 0; return; }
     float f = (float)g->attack_time / (float)guardian_attack_duration(e);
-    moving_sound_update(&g->beam_sound, "entity.guardian.attack", SC_HOSTILE, e->posX, e->posY, e->posZ, f * f, 0.7f + 0.5f * f, 0);
+    moving_sound_update(e->world, &g->beam_sound, "entity.guardian.attack", SC_HOSTILE, e->posX, e->posY, e->posZ, f * f, 0.7f + 0.5f * f, 0);
 }
 
 static void guardian_free(Entity *e) { moving_sound_stop(&GD(e)->beam_sound); }
@@ -305,11 +305,25 @@ static float guardian_path_weight(Entity *e, int x, int y, int z) {
     if (blk_material(world_get_state(e->world, x, y, z)) == &MAT_WATER) return 10.0f + world_light_brightness(e->world, x, y, z) - 0.5f;
     return 0.5f - world_light_brightness(e->world, x, y, z);
 }
+/* World.canBlockSeeSky: below sea level the column from sea level down is checked with liquids counted as clear, so
+ * open water under the ocean surface "sees the sky" (plain canSeeSky stops at the water surface's height map) */
+static int can_block_see_sky(World *w, int x, int y, int z) {
+    int sea = world_sea_level(w);
+    if (y >= sea) return world_can_see_sky(w, x, y, z);
+    if (!world_can_see_sky(w, x, sea, z)) return 0;
+    for (int yy = sea - 1; yy > y; yy--) {
+        BState s = world_get_state(w, x, yy, z);
+        if (blk_light_opacity(s) > 0 && !blk_material(s)->liquid) return 0;
+    }
+    return 1;
+}
+
 static int guardian_can_spawn(Entity *e) {
     int x = floor_i(e->posX), y = floor_i(e->posY), z = floor_i(e->posZ);
     /* audit: EntityGuardian.isValidLightLevel() is true; EntityLiving.getCanSpawnHere: the block below must allow the
-     * spawn (only magma refuses, and guardians are not fire immune) */
-    return (jr_next_int_n(R(e), 20) == 0 || !world_can_see_sky(e->world, x, y, z)) && e->world->info.difficulty != 0 &&
+     * spawn (only magma refuses, and guardians are not fire immune). The sky test is canBlockSeeSky, not canSeeSky:
+     * with canSeeSky every spot under water passed and guardians filled the open water of the monument's box. */
+    return (jr_next_int_n(R(e), 20) == 0 || !can_block_see_sky(e->world, x, y, z)) && e->world->info.difficulty != 0 &&
            BS_ID(world_get_state(e->world, x, y - 1, z)) != 213 && guardian_path_weight(e, x, floor_i(e->bb.minY), z) >= 0.0f;
 }
 /* audit: checkNoEntityCollision && getCollisionBoxes(bb).isEmpty() (no liquid test) */
@@ -409,6 +423,7 @@ static void shulker_update_bb(Entity *e) {
     if (o[1] > 0) bb.maxY += d0; else if (o[1] < 0) bb.minY -= d0;
     if (o[2] > 0) bb.maxZ += d0; else if (o[2] < 0) bb.minZ -= d0;
     e->bb = bb;
+    entity_grid_update(e);
 }
 
 /* EntityShulker.tryTeleportToNewPosition. audit: no entity-collision test (getCollisionBoxes already lists entity

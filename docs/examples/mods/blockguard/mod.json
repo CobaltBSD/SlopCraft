@@ -1,0 +1,7 @@
+{
+    "id": "blockguard",
+    "name": "Block Guard",
+    "version": "1.0.0",
+    "description": "The event bus: cancelling a break, greeting a player, rewriting chat and counting ticks.",
+    "entry": "init.lua"
+}

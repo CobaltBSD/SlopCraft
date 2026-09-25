@@ -52,6 +52,8 @@ struct Item {
 };
 
 void item_init(void);
+/* mods.c: registers one mod item or one mod ItemBlock, from MOD_ITEM_ID_FIRST upwards. Returns the id or -1. */
+int  item_register_mod(const char *full_name, const char *translation_key, int block_id, int max_stack, int has_use);
 const Item *item_by_id(int id);                   /* NULL if unregistered */
 const Item *item_by_name(const char *name);
 const Item *item_from_block(const Block *b);

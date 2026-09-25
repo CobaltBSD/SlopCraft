@@ -2,7 +2,10 @@
  * colours, creature categories) and virtual method resolution with generic defaults. */
 #include "entity_internal.h"
 
-#define MAX_TYPES 128
+/* Vanilla 1.12.2 has 81 EntityList entries. The headroom above that is for mod types, which
+ * entity_type_register_mod appends after entity_types_init has filled the vanilla ones - so a mod can never
+ * displace a vanilla type, change its index, or take its legacy id. */
+#define MAX_TYPES 256
 
 static EntityType g_types[MAX_TYPES];
 static EntityVT g_vts[MAX_TYPES];
@@ -146,6 +149,30 @@ void entity_types_init(void) {
     g_player_vt = (EntityVT){.tick = player_tick_noop};
     resolve(&g_player_vt, &g_player_type);
     g_player_type.vt = &g_player_vt;
+}
+
+/* ------------------------------------------------------------------ mod types (mods.h)
+ *
+ * Forge creates an entity with EntityRegistry.registerModEntity, which hands FML a class, a registry name and
+ * a numeric id and puts the result in the same EntityList every vanilla mob is in. This is that call: the type
+ * lands in the same table, is found by entity_type_by_name, is spawned by /summon, saves and loads by name and
+ * goes over the wire as an ordinary SPacketSpawnMob (the type id there is a varint, so an id above 255 is not a
+ * problem for our own client; a vanilla client would not know the mob, which is true of Forge too).
+ *
+ * base is the vanilla type whose virtual methods the new one starts from - a mod mob is a zombie or a pig with
+ * different numbers unless and until the Lua side overrides something - and NULL means the generic defaults.
+ * Returns NULL when the table is full or the name is taken. */
+const EntityType *entity_type_register_mod(const EntityType *def, const EntityType *base) {
+    entity_types_init();
+    if (!def || !def->name) return NULL;
+    if (entity_type_by_name(def->name)) return NULL;
+    if (g_type_count >= MAX_TYPES) return NULL;
+    EntityType t = *def;
+    if (!t.vt && base) t.vt = base->vt;
+    if (!t.data_size && base) t.data_size = base->data_size;
+    int i = g_type_count;
+    reg(&t);
+    return g_type_count > i ? &g_types[i] : NULL;
 }
 
 static const char *strip_ns(const char *n) {

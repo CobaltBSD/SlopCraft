@@ -1,7 +1,9 @@
 /* gen_biome.c - Biome.registerBiomes table, biome colours/temperature, Biome.genTerrainBlocks (generic, hills,
  * taiga, swamp, savanna M, mesa) and the legacy-id block/material property tables used by world generation. */
 #include "gen_biome.h"
+#include "util.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __clang__
@@ -269,8 +271,11 @@ int gen_biome_water_color(int id) {
 }
 
 /* ------------------------------------------------------------------ terrain blocks */
-static void generate_biome_terrain(GenBiome *b, int id, int sea, JRandom *rand, Primer *p, int x, int z, double noise) {
-    uint16_t top = b->top_block, fill = b->filler_block;
+/* Biome.generateBiomeTerrain: topBlock / fillerBlock come from the caller's per-generator copy, which
+ * genTerrainBlocks may just have rewritten, exactly as the Java reads the instance fields it wrote. */
+static void generate_biome_terrain(GenBiome *b, int id, int sea, JRandom *rand, Primer *p, int x, int z, double noise,
+                                  uint16_t top_block, uint16_t filler_block) {
+    uint16_t top = top_block, fill = filler_block;
     int depth = -1;
     int n5 = jd2i(noise / 3.0 + 3.0 + gr_double(rand) * 0.25);
     int lx = x & 15, lz = z & 15;
@@ -287,8 +292,8 @@ static void generate_biome_terrain(GenBiome *b, int id, int sea, JRandom *rand, 
                 top = 0;
                 fill = LEG(B_STONE, 0);
             } else if (y >= sea - 4 && y <= sea + 1) {
-                top = b->top_block;
-                fill = b->filler_block;
+                top = top_block;
+                fill = filler_block;
             }
             if (y < sea && top == 0) top = biome_temperature_pos(id, x, y, z) < 0.15f ? LEG(B_ICE, 0) : LEG(B_WATER, 0);
             depth = n5;
@@ -314,20 +319,28 @@ static void generate_biome_terrain(GenBiome *b, int id, int sea, JRandom *rand, 
 }
 
 /* ---- mesa ---- */
-static struct {
+/* BiomeMesa's instance state. It lives on the ChunkGenerator rather than in a file-scope table, so two generators
+ * (one per worker) cannot tread on each other. Within one instance nothing about the sequencing changes, including
+ * the deliberate dependence of the pillar noise on the previous seed that instance saw. */
+struct MesaState {
     int64_t seed;
     int have_bands, have_pillars;
     int64_t pillar_seed;     /* BiomeMesa.worldSeed at the time the pillar noise was created */
     uint16_t bands[64];
     NoisePerlin band_offset, pillar, pillar_roof;
-} mesa_state[256];
+};
 
-static void mesa_generate_bands(int id, int64_t seed) {
-    uint16_t *bands = mesa_state[id].bands;
+static MesaState *mesa_for(ChunkGenerator *g, int id) {
+    if (!g->mesa[id]) g->mesa[id] = xcalloc(1, sizeof *g->mesa[id]);
+    return g->mesa[id];
+}
+
+static void mesa_generate_bands(MesaState *m, int64_t seed) {
+    uint16_t *bands = m->bands;
     for (int i = 0; i < 64; i++) bands[i] = LEG(B_HARDENED_CLAY, 0);
     JRandom r;
     jr_seed(&r, seed);
-    noise_perlin_init(&mesa_state[id].band_offset, &r, 1);
+    noise_perlin_init(&m->band_offset, &r, 1);
     for (int i = 0; i < 64; ++i) {
         i += gr_int(&r, 5) + 1;
         if (i < 64) bands[i] = LEG(B_STAINED_HARDENED_CLAY, 1);
@@ -357,37 +370,39 @@ static void mesa_generate_bands(int id, int64_t seed) {
             if (pos + k < 63 && gr_bool(&r)) bands[pos + k + 1] = LEG(B_STAINED_HARDENED_CLAY, 8);
         }
     }
-    mesa_state[id].have_bands = 1;
+    m->have_bands = 1;
 }
 
-static uint16_t mesa_band(int id, int x, int y, int z) {
+static uint16_t mesa_band(MesaState *m, int x, int y, int z) {
     (void)z;
-    double v = noise_perlin_value(&mesa_state[id].band_offset, (double)x / 512.0, (double)x / 512.0) * 2.0;
+    double v = noise_perlin_value(&m->band_offset, (double)x / 512.0, (double)x / 512.0) * 2.0;
     int off = (int)jd2l(floor(v + 0.5));
-    return mesa_state[id].bands[((y + off + 64) % 64 + 64) % 64];
+    return m->bands[((y + off + 64) % 64 + 64) % 64];
 }
 
-static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *rand, Primer *p, int x, int z, double noise) {
-    if (!mesa_state[id].have_bands || mesa_state[id].seed != seed) mesa_generate_bands(id, seed);
-    if (!mesa_state[id].have_pillars || mesa_state[id].seed != seed) {
+static void mesa_terrain(ChunkGenerator *g, GenBiome *b, int id, int64_t seed, int sea, JRandom *rand, Primer *p, int x, int z, double noise,
+                         uint16_t top_block, uint16_t filler_block) {
+    MesaState *m = mesa_for(g, id);
+    if (!m->have_bands || m->seed != seed) mesa_generate_bands(m, seed);
+    if (!m->have_pillars || m->seed != seed) {
         /* Java seeds the pillar noise with the *previous* BiomeMesa.worldSeed (0 on first use in a session). */
         JRandom r;
-        jr_seed(&r, mesa_state[id].have_pillars ? mesa_state[id].seed : 0);
-        noise_perlin_init(&mesa_state[id].pillar, &r, 4);
-        noise_perlin_init(&mesa_state[id].pillar_roof, &r, 1);
-        mesa_state[id].have_pillars = 1;
+        jr_seed(&r, m->have_pillars ? m->seed : 0);
+        noise_perlin_init(&m->pillar, &r, 4);
+        noise_perlin_init(&m->pillar_roof, &r, 1);
+        m->have_pillars = 1;
     }
-    mesa_state[id].seed = seed;
+    m->seed = seed;
     int bryce = b->subtype & 1, forest = (b->subtype & 2) != 0;
     double pillar_top = 0.0;
     if (bryce) {
         int px = (x & -16) + (z & 15);
         int pz = (z & -16) + (x & 15);
-        double v = noise_perlin_value(&mesa_state[id].pillar, (double)px * 0.25, (double)pz * 0.25);
+        double v = noise_perlin_value(&m->pillar, (double)px * 0.25, (double)pz * 0.25);
         double d3 = fabs(noise) < v ? fabs(noise) : v;
         if (d3 > 0.0) {
             pillar_top = d3 * d3 * 2.5;
-            double roof = fabs(noise_perlin_value(&mesa_state[id].pillar_roof, (double)px * 0.001953125, (double)pz * 0.001953125));
+            double roof = fabs(noise_perlin_value(&m->pillar_roof, (double)px * 0.001953125, (double)pz * 0.001953125));
             double cap = ceil(roof * 50.0) + 14.0;
             if (pillar_top > cap) pillar_top = cap;
             pillar_top += 64.0;
@@ -395,7 +410,7 @@ static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *ra
     }
     int lx = x & 15, lz = z & 15;
     uint16_t top = LEG(B_STAINED_HARDENED_CLAY, 0);
-    uint16_t fill = b->filler_block;
+    uint16_t fill = filler_block;
     int n6 = jd2i(noise / 3.0 + 3.0 + gr_double(rand) * 0.25);
     int cosflag = cos(noise / 3.0 * M_PI) > 0.0;
     int depth = -1, sandtop = 0, count = 0;
@@ -422,7 +437,7 @@ static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *ra
                     fill = LEG(B_STONE, 0);
                 } else if (y >= sea - 4 && y <= sea + 1) {
                     top = LEG(B_STAINED_HARDENED_CLAY, 0);
-                    fill = b->filler_block;
+                    fill = filler_block;
                 }
                 if (y < sea && top == 0) top = LEG(B_WATER, 0);
                 depth = n6 + (y - sea > 0 ? y - sea : 0);
@@ -431,10 +446,10 @@ static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *ra
                         primer_set(p, lz, y, lx, cosflag ? LEG(B_DIRT, 1) : LEG(B_GRASS, 0));
                     } else if (y > sea + 3 + n6) {
                         uint16_t v = (y < 64 || y > 127) ? LEG(B_STAINED_HARDENED_CLAY, 1)
-                                   : (cosflag ? LEG(B_HARDENED_CLAY, 0) : mesa_band(id, x, y, z));
+                                   : (cosflag ? LEG(B_HARDENED_CLAY, 0) : mesa_band(m, x, y, z));
                         primer_set(p, lz, y, lx, v);
                     } else {
-                        primer_set(p, lz, y, lx, b->top_block);
+                        primer_set(p, lz, y, lx, top_block);
                         sandtop = 1;
                     }
                 } else {
@@ -444,7 +459,7 @@ static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *ra
             } else if (depth > 0) {
                 --depth;
                 if (sandtop) primer_set(p, lz, y, lx, LEG(B_STAINED_HARDENED_CLAY, 1));
-                else primer_set(p, lz, y, lx, mesa_band(id, x, y, z));
+                else primer_set(p, lz, y, lx, mesa_band(m, x, y, z));
             }
         }
         ++count;
@@ -452,39 +467,43 @@ static void mesa_terrain(GenBiome *b, int id, int64_t seed, int sea, JRandom *ra
     (void)top;
 }
 
-void biome_gen_terrain_blocks(int id, int64_t world_seed, int sea, JRandom *rand, Primer *p, int x, int z, double noise) {
+/* Biome.genTerrainBlocks and its overrides. The Java writes this.topBlock / this.fillerBlock on the shared Biome
+ * instance; here the write lands in the calling generator's own copy (ChunkGenerator.surf), so the value is still
+ * read back by generateBiomeTerrain, by MapGenCaves.digBlock and by the decorators, but two generators running at
+ * once cannot overwrite each other's surface blocks. */
+void biome_gen_terrain_blocks(ChunkGenerator *g, int id, int64_t world_seed, int sea, JRandom *rand, Primer *p, int x, int z, double noise) {
     gen_biomes_init();
     GenBiome *b = biome_get(id);
     if (!b) b = &gen_biomes[BIOME_PLAINS], id = BIOME_PLAINS;
     switch (b->cls) {
     case BC_HILLS:
-        b->top_block = LEG(B_GRASS, 0);
-        b->filler_block = LEG(B_DIRT, 0);
+        g->surf[id].top = LEG(B_GRASS, 0);
+        g->surf[id].filler = LEG(B_DIRT, 0);
         if ((noise < -1.0 || noise > 2.0) && b->subtype == HILLS_MUTATED) {
-            b->top_block = LEG(B_GRAVEL, 0);
-            b->filler_block = LEG(B_GRAVEL, 0);
+            g->surf[id].top = LEG(B_GRAVEL, 0);
+            g->surf[id].filler = LEG(B_GRAVEL, 0);
         } else if (noise > 1.0 && b->subtype != HILLS_EXTRA_TREES) {
-            b->top_block = LEG(B_STONE, 0);
-            b->filler_block = LEG(B_STONE, 0);
+            g->surf[id].top = LEG(B_STONE, 0);
+            g->surf[id].filler = LEG(B_STONE, 0);
         }
         break;
     case BC_TAIGA:
         if (b->subtype == TAIGA_MEGA || b->subtype == TAIGA_MEGA_SPRUCE) {
-            b->top_block = LEG(B_GRASS, 0);
-            b->filler_block = LEG(B_DIRT, 0);
-            if (noise > 1.75) b->top_block = LEG(B_DIRT, 1);
-            else if (noise > -0.95) b->top_block = LEG(B_DIRT, 2);
+            g->surf[id].top = LEG(B_GRASS, 0);
+            g->surf[id].filler = LEG(B_DIRT, 0);
+            if (noise > 1.75) g->surf[id].top = LEG(B_DIRT, 1);
+            else if (noise > -0.95) g->surf[id].top = LEG(B_DIRT, 2);
         }
         break;
     case BC_SAVANNA:
         if (b->subtype) {
-            b->top_block = LEG(B_GRASS, 0);
-            b->filler_block = LEG(B_DIRT, 0);
+            g->surf[id].top = LEG(B_GRASS, 0);
+            g->surf[id].filler = LEG(B_DIRT, 0);
             if (noise > 1.75) {
-                b->top_block = LEG(B_STONE, 0);
-                b->filler_block = LEG(B_STONE, 0);
+                g->surf[id].top = LEG(B_STONE, 0);
+                g->surf[id].filler = LEG(B_STONE, 0);
             } else if (noise > -0.5) {
-                b->top_block = LEG(B_DIRT, 1);
+                g->surf[id].top = LEG(B_DIRT, 1);
             }
         }
         break;
@@ -504,12 +523,25 @@ void biome_gen_terrain_blocks(int id, int64_t world_seed, int sea, JRandom *rand
         break;
     }
     case BC_MESA:
-        mesa_terrain(b, id, world_seed, sea, rand, p, x, z, noise);
+        mesa_terrain(g, b, id, world_seed, sea, rand, p, x, z, noise, g->surf[id].top, g->surf[id].filler);
         return;
     default:
         break;
     }
-    generate_biome_terrain(b, id, sea, rand, p, x, z, noise);
+    generate_biome_terrain(b, id, sea, rand, p, x, z, noise, g->surf[id].top, g->surf[id].filler);
+}
+
+/* ChunkGenerator.surf starts as the registry defaults; from then on only this generator writes it. */
+void biome_surface_init(ChunkGenerator *g) {
+    gen_biomes_init();
+    for (int i = 0; i < 256; i++) {
+        g->surf[i].top = gen_biomes[i].top_block;
+        g->surf[i].filler = gen_biomes[i].filler_block;
+    }
+}
+
+void biome_surface_free(ChunkGenerator *g) {
+    for (int i = 0; i < 256; i++) { free(g->mesa[i]); g->mesa[i] = NULL; }
 }
 
 /* ------------------------------------------------------------------ block tables */

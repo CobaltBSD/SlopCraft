@@ -1,8 +1,14 @@
 /* test_vorbis.c - Ogg Vorbis decoder tests against real Minecraft sound assets.
  * usage: test_vorbis [root] [--all]   (root = game directory containing assets/, default ".")
  * Build (Git Bash, project root):
- *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_vorbis.exe tests/test_vorbis.c \
- *     src/vorbis.c src/assets.c src/util.c src/zip.c src/compress.c src/json.c src/png.c src/nbt.c */
+ *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include \
+ *     -o build/test_vorbis.exe tests/test_vorbis.c \
+ *     src/vorbis.c src/assets.c src/util.c src/zip.c src/compress.c src/json.c src/png.c src/nbt.c \
+ *     -Ltools/deps/lib -lvorbisfile -lvorbis -logg -lpng -lz
+ * src/vorbis.c is Xiph's libvorbisfile behind the vorbis.h API, so every check here is about that API's contract:
+ * channel count, sample rate, decoded length against the granule position, no NaNs, sane RMS and peak, and
+ * streaming equal to one-shot. Nothing compares samples with vanilla - jorbis is not sample-exact with libvorbis
+ * and nothing in the client depends on it being so. */
 #include "../src/vorbis.h"
 #include "../src/assets.h"
 #include "../src/util.h"
@@ -13,9 +19,6 @@
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
-
-double vorbis_imdct_selftest(int n);
-void vorbis_debug_stats(const VorbisFile *vf, int64_t *packets, int64_t *eop, int64_t *leftover);
 
 static int write_wav(const char *path, const int16_t *pcm, int64_t frames, int ch, int rate) {
     FILE *f = fopen(path, "wb");
@@ -60,15 +63,12 @@ static DecodeResult check_float_decode(const char *name, const uint8_t *d, size_
     r.rms = samples ? sqrt(sum / (double)samples) : 0;
     /* granule-derived length must match what we produced */
     VorbisFile *vf = vorbis_open(d, n, 0, NULL);
-    int64_t tf = vorbis_total_frames(vf), pk = 0, eop = 0, left = 0;
+    int64_t tf = vorbis_total_frames(vf);
     if (vf) {
         static float tmp[8192 * 2];
         while (vorbis_read_float(vf, tmp, 8192) > 0) {}
-        vorbis_debug_stats(vf, &pk, &eop, &left);
     }
     vorbis_close(vf);
-    /* a desynchronised bitstream shows up as packets overrunning their end or leaving whole bytes unread */
-    if (eop || left > pk / 50) { fprintf(stderr, "%s: %lld packets, %lld overran, %lld left bytes unread\n", name, (long long)pk, (long long)eop, (long long)left); nan++; }
     if (verbose)
         printf("%-40s ch=%d rate=%d frames=%lld (granule %lld) %.2fs rms=%.4f peak=%.3f nan=%lld decode %.3fs\n",
                name, r.ch, r.rate, (long long)r.frames, (long long)tf, r.rate ? (double)r.frames / r.rate : 0.0,
@@ -89,14 +89,7 @@ int main(int argc, char **argv) {
         else root = argv[i];
     }
 
-    /* 1. IMDCT against its definition for every legal block size */
-    for (int n = 64; n <= 8192; n *= 2) {
-        double e = vorbis_imdct_selftest(n);
-        printf("imdct n=%d max err %.3g\n", n, e);
-        CHECK(e < 1e-3 * (n / 64));
-    }
-
-    /* 2. garbage input */
+    /* 1. garbage input */
     {
         uint8_t junk[256];
         for (int i = 0; i < 256; i++) junk[i] = (uint8_t)(i * 37 + 11);
@@ -107,7 +100,7 @@ int main(int argc, char **argv) {
 
     assets_init(root);
 
-    /* 3. specific sounds */
+    /* 2. specific sounds */
     static const char *names[] = {"sounds/dig/stone1.ogg", "sounds/random/click.ogg", "sounds/mob/zombie/say1.ogg",
                                   "sounds/ambient/cave/cave1.ogg", "sounds/music/game/calm1.ogg"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
@@ -145,7 +138,7 @@ int main(int argc, char **argv) {
                 vorbis_close(vf);
             }
         }
-        /* 4. truncation / corruption robustness (not on the multi-MB music file for speed) */
+        /* 3. truncation / corruption robustness (not on the multi-MB music file for speed) */
         if (i < 2) {
             int opened = 0;
             size_t stepsz = n / 150 + 1;
@@ -175,7 +168,7 @@ int main(int argc, char **argv) {
         free(d);
     }
 
-    /* 5. optionally every non-music sound in the asset index */
+    /* 4. optionally every non-music sound in the asset index */
     if (all) {
         char path[1024];
         snprintf(path, sizeof path, "%s/assets/indexes/1.12.json", root);

@@ -63,6 +63,19 @@ and the bonus chest when a world is created, src/world.c:1254) are both in place
 - `net.minecraft.world.gen.FlatGeneratorInfo` — src/gen_flat.c:184 — version 2/3 preset strings, biome and structure option parsing.
 - `net.minecraft.world.gen.FlatLayerInfo` — src/gen_flat.c:109 — `NxBlock:meta` layers with min Y bookkeeping.
 - `net.minecraft.world.gen.IChunkGenerator` — src/gen.h:13 — generateChunk, populate, getNearestStructurePos (structs_find_nearest), generateStructures, recreateStructures (gen_recreate_structures).
+
+  Re-entrancy: `gen_generate_chunk` is a pure function of (seed, cx, cz) and of the `ChunkGenerator` it is given, so two
+  generators may run it at once, on different threads, for the same or different chunks. Vanilla's mutable `Biome`
+  instance fields (`topBlock`, `fillerBlock`, which `genTerrainBlocks` writes and `MapGenCaves.digBlock` and the
+  decorators read back) and `BiomeMesa`'s lazily built bands and pillar noise are per generator (`ChunkGenerator.surf`,
+  `ChunkGenerator.mesa`), not global; the structure-start warm-up that vanilla does inside `generateChunk` is hoisted
+  out into `gen_warm_structures`, which `world_get_chunk` calls first, on the thread that owns the world, because it
+  mutates the shared structure maps, reads live chunks and touches the structure data files; and `gen_prewarm` forces
+  every lazy init (biome registry, simplex constants, light tables, the data fixer) so that a worker is never the first
+  caller of one. `gen_populate_around` is unchanged and still belongs to the game thread: it writes blocks and entities
+  into live neighbouring chunks, and the decorator state in src/gen_features.c (`deco`, `sim_world_rand`,
+  `double_plant_type`) is still file scope. Generation is byte-identical either way; a 441-chunk hash sweep over eight
+  seeds, world types and dimensions is unchanged, and two generators running concurrently produce the same hashes.
 - `net.minecraft.world.gen.MapGenBase` — src/gen_carvers.c:289 — range 8 scan with the `i * l1 ^ j * l2 ^ seed` chunk seeds.
 - `net.minecraft.world.gen.MapGenCaves` — src/gen_carvers.c:25 — addTunnel/addRoom with every float constant, the branch point, the 1/4 skip, water check, lava below y 10 and grass restore from the biome's current top block; recursiveGenerate draw chain (src/gen_carvers.c:132).
 - `net.minecraft.world.gen.MapGenCavesHell` — src/gen_carvers.c:307 — Nether caves (lava check, y cap 120, netherrack only).
@@ -173,7 +186,7 @@ and the bonus chest when a world is created, src/world.c:1254) are both in place
 - `net.minecraft.world.gen.ChunkGeneratorDebug` — src/gen.c:148 — barrier floor and the full state grid at y 70 are generated from the block registry in id order with name-sorted properties, booleans reordered true-first like PropertyBool; the grid position of a state is exact only if every other property lists its values in vanilla's order, which the registry follows by convention but was not verified property by property. Needs the block registry, so the headless test only sees the floor.
 - `net.minecraft.world.gen.ChunkGeneratorSettings` (malformed values) — src/gen_overworld.c:59 — JsonUtils is looser here: a number written as a string is accepted (vanilla stops parsing at that key), a boolean written as a number stops the parse (vanilla reads false and continues), and a boolean string counts as true only when it is exactly the lower-case word true (vanilla's parseBoolean ignores case); only hand-edited generator options are affected.
 - `net.minecraft.world.gen.IChunkGenerator` (getNearestStructurePos) — src/gen_structures.c:1729 — /locate and eyes of ender fail for a structure type that is switched off (customized useVillages etc., or a superflat world created with structures off but a preset naming them); vanilla's overworld generator keeps every MapGenStructure and still answers, while its flat generator has none when structures are off.
-- `net.minecraft.world.gen.IChunkGenerator` (getPossibleCreatures, isInsideStructure) — src/spawner.c:40 — the structure spawn lists (witch huts, monuments, fortresses) test the distance to the nearest structure of that kind, and the advancement location test (src/advancements.c:285) looks for characteristic blocks, instead of vanilla's test against the stored component bounding boxes.
+- `net.minecraft.world.gen.IChunkGenerator` (getPossibleCreatures, isInsideStructure) — src/spawner.c:40 — the structure spawn lists (witch huts, monuments, fortresses) use the stored start and component bounding boxes as vanilla does; the advancement location test (src/advancements.c:285) looks for characteristic blocks instead of vanilla's bounding-box test.
 - `net.minecraft.world.gen.feature.WorldGenLiquids` (immediate flow) — src/gen_features.c:254 — the spring's immediate BlockDynamicLiquid ticks do not drop the block they wash away as an item, and nested ticks draw from a fixed stand-in for World.rand; the blocks placed are the same.
 - `net.minecraft.world.gen.structure.template.Template` (entity UUID, yaw) — src/gen_structures.c:922 — template entities (the igloo basement's villager and zombie villager) get a UUID derived from their position instead of UUID.randomUUID(); yaw uses Entity.getRotatedYaw/getMirroredYaw for every entity, which hanging entities override in vanilla, but no world-generation template contains one.
 - `net.minecraft.world.gen.structure.template.TemplateManager` — src/gen_structures.c:1129 — templates come only from the client jar; the world's `structures/` folder (custom saved structures, which vanilla consults first and which can replace a generated template) is not consulted.
@@ -181,6 +194,101 @@ and the bonus chest when a world is created, src/world.c:1254) are both in place
 ## Missing
 - `net.minecraft.world.gen.structure.MapGenStructureData` — not implemented — not done yet: structure starts are not saved to `data/<Structure>.dat`, so they are rebuilt from the seed after a restart; per-piece state (villagers already spawned, chests placed, witch spawned) restarts from zero, vanilla's reloaded start set and iteration order are not reproduced, and in the End (whose generator has no recreateStructures) an end city piece in a saved but unpopulated chunk is lost unless a new chunk near its start is generated first.
 - `net.minecraft.world.gen.structure.MapGenStructureIO` — not implemented — not done yet: the piece-name registry only serves structure NBT persistence (see MapGenStructureData).
+
+## Checked against real vanilla 1.12.2 output
+The worlds under `1.12.2/saves` were generated by the real vanilla 1.12.2 client, so their region files *are*
+vanilla's generator output. `tools/genverify.c` (build command and options in its header) reads a save directory,
+takes the seed, generator name, generator options and MapFeatures flag out of `level.dat`, regenerates every saved
+chunk with SlopCraft's generator and compares blocks, biomes, heightmaps and tile entities. It is re-runnable:
+
+    export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+    clang -std=c99 -O2 -Isrc -o build/genverify.exe tools/genverify.c src/gen*.c src/mathx.c src/util.c \
+      src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c -Itools/deps/include -Ltools/deps/lib -lz
+    ./build/genverify.exe "1.12.2/saves/New Worldtetett" --mode full --tile 32
+
+### What the tool refuses to count
+A saved chunk is only an oracle when nothing but the generator wrote it, so genverify skips:
+- chunks whose region-file zlib header is not vanilla's `78 9C` (something other than the vanilla client re-saved
+  them; the same signature tests/test_deflate.c uses). All 2464 chunks of `New Worldtesta` and 1029 of the 1043 in
+  `New Worldt2` are in this state.
+- chunks with `TerrainPopulated = 0`, and any chunk whose 5x5 neighbourhood is not fully populated: populate writes
+  from `(cx*16+8, cz*16+8)` outwards, so a chunk beside an unpopulated one is missing decoration that our
+  regeneration does produce.
+- chunks with a biome cell still at `-1`, which means vanilla never ran `generateChunk` on them (an empty chunk the
+  server created because something wrote a block into ungenerated space).
+And it normalises two things a world tick, not the generator, decides: the `CHECK_DECAY` bit of leaf metadata
+(every `WorldGen*Tree` places leaves with it clear, `breakBlock` sets it and the first `BlockLeaves.updateTick`
+clears it again) and flowing-vs-still fluid state. It also applies `BlockFalling.checkFallable` to its own output
+before comparing, because vanilla's scheduled block ticks always settle sand and gravel before the chunk is saved.
+
+### Results (all dimensions, `--mode full --tile 32`)
+| world | seed | dim | chunks compared | biome cells | bedrock | chunks identical | blocks differing |
+|---|---|---|---|---|---|---|---|
+| New Worldtetett | 7490535728224015589 | overworld | 5315 | 1360640 / 0 bad | 0 / 4082398 bad | 1779 (33.5%) | 0.212% |
+| New Worldtetett | 7490535728224015589 | nether | 523 | 133888 / 0 bad | 0 / 802901 bad | 178 (34.0%) | 0.444% |
+| New Worldtetett | 7490535728224015589 | end | 1712 | 438272 / 0 bad | 63 / 73 (the exit portal) | 1525 (89.1%) | 0.018% |
+| New Worldtest- | -629113658467158560 | overworld | 1576 | 403456 / 0 bad | 9 / 1210379 bad | 276 (17.5%) | 0.662% |
+| New Worlddsadsa | 444526517861560597 | overworld | 25 | 6400 / 0 bad | 0 / 19231 bad | 2 (8.0%) | 0.651% |
+| New Worldt2 (flat) | -6973213801566863191 | overworld | 14 | 3584 / 0 bad | 0 / 3584 bad | 13 (92.9%) | 0.002% |
+
+With `--any-writer` (counting the chunks SlopCraft re-saved, whose content it read back from vanilla's files but
+did not prove it preserved) New Worldtesta adds 1574 chunks at 39.1% identical, 0.216% of blocks differing and
+0 / 1208037 bedrock wrong, and New Worldt2 grows to 168 chunks at 99.4% identical with the same 21 differing
+blocks. Both agree with the worlds vanilla wrote last, which is the expected result if the round trip is faithful.
+
+The biome-only pass is cheap enough to run over every chunk of every world, including the ones genverify will not
+compare block for block: **2 469 120 biome cells over 9645 chunks in New Worldtetett, 998 400 over 3903 in New
+Worldtest-, 630 784 over 2464 in New Worldtesta, 267 008 over 1043 in New Worldt2 and 22 784 over 110 in New
+Worlddsadsa all match vanilla exactly** — the whole layer stack, the zoom and edge rules, the biome cache and
+`BiomeProvider.getBiomes`, at every coordinate those five worlds cover. Bedrock, which pins the chunk-seeded
+terrain Random and the surface builder, matches at 6.1 million candidate cells with 12 exceptions (3 in New
+Worldtetett's overworld, 9 in one chunk of New Worldtest- whose bedrock layer a dungeon's
+`WorldGenDungeons.setBlockToAir` carved into) plus the End's exit portal, which `DragonFightManager`, not the
+chunk generator, places (the End has no other bedrock, hence 63 of its 73 candidate cells).
+Solid-versus-air disagreement anywhere in the terrain — the number no fluid tick and no falling block can
+explain — is 0.0023% in New Worldtetett's overworld and 0.0094% in its nether.
+
+### What the residual difference is
+No generator bug was found. Each class of remaining difference was traced:
+- **World simulation, not generation.** Water and lava springs spread over hundreds of blocks after the chunk is
+  generated (`WorldGenLiquids` places one source block), lava meeting water becomes obsidian or cobblestone, sand
+  and gravel fall, grass spreads onto dirt and dies under trees, farmland takes on moisture, nether fire burns out
+  (the census for the nether shows vanilla with 2 fire blocks where our generator output has 776). genverify
+  normalises the cheap cases and reports the rest; none of it is the generator's output.
+- **`WorldGenBigTree.heightLimit` is JVM-global state in vanilla.** `Biome.BIG_TREE_FEATURE` is one
+  `protected static final` instance, `generate` only draws `5 + rand.nextInt(12)` when `heightLimit == 0`, and
+  nothing ever resets it, so every big oak in a session inherits the height of the first one. src/gen_features.c
+  reproduces the mechanism exactly (`BT.height_limit`), but the value depends on the session's history, not on the
+  seed. Forcing it to 16 for New Worldtesta and to a smaller value for New Worldtetett makes the oak-leaf and
+  horizontal-branch-log counts line up with vanilla in each; the sign of the difference flips between worlds,
+  which is what a session-global field predicts and a generator bug could not.
+- **`ChunkGeneratorHell.populate` never reseeds its Random.** Unlike the overworld it has no
+  `this.rand.setSeed(...)`; the populate draws continue from wherever `generateChunk` left the shared Random. Nether
+  decoration is therefore a function of the order chunks were generated in, and the magma and quartz blobs come out
+  displaced (about 39 000 and 27 000 blocks in each direction, symmetrically). src/gen_hell.c matches vanilla here;
+  the position simply cannot be reproduced from a save.
+- **Cross-chunk populate order.** A blob or tree from chunk A's populate and one from chunk B's can overlap; which
+  wins depends on which chunk was populated first, which is the player's walking order in vanilla. Running
+  genverify with `--tile 4` / `--tile 16` / `--tile 32` moves the whole-chunk-identical count by about 4%.
+
+## Not covered by the user's saves
+- **Superflat with a non-default preset**, `largeBiomes`, `amplified`, `customized`, `default_1_1` and the debug
+  world: none of the saves uses them, so the only superflat evidence is the default preset in New Worldt2.
+- **Structures that do not appear in the compared chunks**: no woodland mansion, ocean monument, stronghold,
+  igloo, desert well, desert or jungle temple or end city fell inside a chunk genverify could use, so their piece
+  layout and loot are still only checked against the Java source and by tests/test_gen.c's own pins. Nether
+  fortresses and mineshafts and villages do appear.
+- **The Nether's decoration**, for the reason above: only its terrain, surface and bedrock are verifiable.
+- **Leaf `CHECK_DECAY`, fluid flow state, farmland moisture, block-falling positions and grass spread** are
+  decided after generation and were deliberately excluded.
+- **`New Worldtest`**: its `level.dat` is not NBT any more and `level.dat_old` holds a player entity, so the seed
+  is unknown and its 4204 vanilla-written chunks cannot be used at all.
+- **`halloween - SolidState backup`** has a `level.dat_mcr`, i.e. it predates the Anvil format, so most of it was
+  generated by a Minecraft older than 1.7 with a different layer stack: 43939 of its 131134 overworld chunks match
+  our biomes (those are the parts explored in 1.12.2) and the rest do not, which is expected and not a parity
+  result. Its nether and end (640655 and 48236 chunks) match on biomes trivially, since those dimensions have one.
+- Generating fresh, untouched vanilla worlds would close the first three gaps. `tools/vanilla-ref` is the harness
+  for that and is blocked on missing Windows LWJGL natives.
 
 ## Verified by
 tests/test_gen.c (build command in its header; links only the generator plus a fake in-memory world and reads
@@ -195,5 +303,13 @@ guardians, illagers, rails/cobwebs and the 12 portal frames; ten End spikes with
 every world type and dimension. Scripted runs from build/ with seed 1234567890123
 (`--new-world wgaudit1 1234567890123 --script tests/scripts/worldgen1.txt` / `worldgen2.txt`, spectator fly-overs) produced
 screenshots of a village (houses, farms, well, villagers), a swamp hut with its witch, mesa bands and bryce
-spires, a mesa plateau, an ocean monument and a woodland mansion. `./build.sh` compiles every src/gen_*.c without
+spires, a mesa plateau, an ocean monument and a woodland mansion. `make` compiles every src/gen_*.c without
 warnings.
+
+tests/test_gen.c also carries a `VANILLA[]` table of 20 chunks read straight out of the region files vanilla
+1.12.2 wrote (three seeds, all three dimensions; produced with `genverify --emit-oracle`). For each it pins the
+hash of the chunk's `Biomes` array and of the bedrock mask at y 0..4 — the two things a saved chunk records that
+nothing after generation can change — plus one hash over the whole unpopulated terrain of those 20 chunks. A
+change to the layer stack, the chunk seeding of the terrain Random, the noise field, the surface builder, the
+carvers or the structure pieces written into the primer moves one of them; re-pinning is only correct after
+`genverify` still reports the numbers above against `1.12.2/saves`.

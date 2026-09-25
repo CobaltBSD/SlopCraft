@@ -30,10 +30,12 @@ The primary Unix target is \textbf{OpenBSD}: Xlib and GLX for the window and con
 from base with no packages required. The same Xlib front end builds on other Unix systems, where ALSA replaces
 sndio. There is also a Win32 front end (WGL and \texttt{waveOut}) used for development.
 
-The renderer targets \textbf{OpenGL 1.1} and nothing above it. That is a deliberate constraint: it keeps the client
+The renderer's baseline is \textbf{OpenGL 1.1} fixed function. That is a deliberate constraint: it keeps the client
 running on plain software rasterisers, including the Windows ``GDI Generic'' implementation used on the development
-machine. Several visual differences from the Java client follow from it, and each one is marked as a deviation where
-it appears.
+machine. The chunk renderer asks a driver for three things by name at run time --- vertex buffer objects,
+multitexture and \texttt{glMultiDrawArrays} --- and draws the same picture without any of them; nothing else in the
+client uses anything above 1.1. Several visual differences from the Java client follow from the baseline, and each
+one is marked as a deviation where it appears.
 
 \section{How behaviour was ported}
 
@@ -45,10 +47,28 @@ departs from the Java, the departure is recorded in \src{docs/parity} and appear
 Three kinds of departure recur, and it is worth naming them once:
 
 \begin{enumerate}[nosep]
-  \item \textbf{Renderer limits.} OpenGL 1.1 has no shaders, no framebuffer objects, no multitexturing and no vertex
-        buffer objects. Effects that vanilla implements with them are either done differently on the CPU or omitted.
+  \item \textbf{Renderer limits.} OpenGL 1.1 has no shaders and no framebuffer objects, and a driver that offers
+        nothing beyond it has no vertex buffer objects and no second texture unit either. Effects that vanilla
+        implements with them are either done differently on the CPU or omitted.
   \item \textbf{Client-only scope.} Vanilla's single-player runs a full integrated server. Here the same logic runs
         in-process without the server/client split, so anything that exists only to serialise state between the two
         halves has no counterpart.
   \item \textbf{Online services.} Skins, Realms, authentication and resource-pack downloads are not implemented.
 \end{enumerate}
+
+\section{Licence}
+
+SlopCraft's source is under the Zero-Clause BSD licence, \texttt{SPDX-License-Identifier: 0BSD}: it may be used,
+copied, modified and distributed for any purpose, with or without attribution, and it comes with no warranty. The
+full text is in \src{LICENSE}.
+
+That grant covers this repository's own code. It holds no Minecraft code and no Minecraft assets: the client reads
+the game files the user already owns, which remain subject to Mojang's terms, and the directories holding them are
+excluded from the repository.
+
+One file carries ported third-party code, which keeps its original terms: the strict-JSON reader and writer in
+\src{src/datafix.c} port a subset of Gson 2.8.0 (Apache License 2.0). Its notice is reproduced in \src{NOTICE}.
+
+The client also links four system libraries and requires them --- zlib, OpenSSL or LibreSSL, libpng and
+libogg/libvorbis (\S\ref{sec:syslibs}). None of their code is in this repository, so their licences apply to a
+binary that links them rather than to these sources; \src{NOTICE} lists them.

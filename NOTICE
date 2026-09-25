@@ -1,0 +1,40 @@
+SlopCraft is licensed under the Zero-Clause BSD licence (see LICENSE). One of its
+source files contains code ported from a third-party project. That portion stays
+under its original terms, which permit the use, modification and redistribution
+SlopCraft makes of it, and the notice below is reproduced to satisfy them.
+
+Separately, four modules are built on a system library and require it. Those
+libraries are not part of this repository and none of their code is copied into
+it - the build links whatever the system provides, or what "make deps" fetches
+and builds on Windows - so their terms attach to a binary that links them, not to
+these sources; whoever redistributes such a binary carries their notices with it.
+They are:
+
+  zlib (zlib licence)                       src/compress.c, the DEFLATE codec
+  OpenSSL 3 (Apache 2.0) or LibreSSL        src/net_crypto.c, the RSA half of
+    (ISC / OpenSSL licence)                 the login handshake
+  libpng (PNG Reference Library licence)    src/png.c
+  libogg and libvorbis (3-clause BSD)       src/vorbis.c
+
+================================================================================
+src/datafix.c - the strict-JSON handling that the sign and book data fixes need
+is a port of a subset of Gson 2.8.0 (the lenient JsonReader, the HTML-safe
+JsonWriter, and the text component and style (de)serializers).
+
+Gson is distributed under the Apache License, Version 2.0:
+
+  Copyright (C) 2008 Google Inc.
+
+  Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+  this file except in compliance with the License. You may obtain a copy of the
+  License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software distributed
+  under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+  CONDITIONS OF ANY KIND, either express or implied. See the License for the
+  specific language governing permissions and limitations under the License.
+
+The code in src/datafix.c is a modified port of those classes, as the Apache
+License permits, and this notice records that change.

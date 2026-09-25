@@ -176,3 +176,69 @@ int json_bool(const JVal *v, const char *key, int def) {
     JVal *x = json_get(v, key);
     return x && x->type == J_BOOL ? x->boolean : def;
 }
+
+/* ---- writing ----
+ * Gson's compact form (no spaces), which is what a text component crosses the wire as.  Numbers come back the way
+ * Java prints a double that happens to be integral ("1" rather than "1.0"), which is all the components carry. */
+static void jw_string(Buf *b, const char *s) {
+    buf_push(b, "\"", 1);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':  buf_push(b, "\\\"", 2); break;
+        case '\\': buf_push(b, "\\\\", 2); break;
+        case '\n': buf_push(b, "\\n", 2); break;
+        case '\r': buf_push(b, "\\r", 2); break;
+        case '\t': buf_push(b, "\\t", 2); break;
+        default:
+            if (*p < 0x20) {
+                char esc[8];
+                int n = snprintf(esc, sizeof esc, "\\u%04x", *p);
+                buf_push(b, esc, (size_t)n);
+            } else {
+                buf_push(b, (const char *)p, 1);
+            }
+        }
+    }
+    buf_push(b, "\"", 1);
+}
+
+static void jw_value(Buf *b, const JVal *v) {
+    if (!v) { buf_push(b, "null", 4); return; }
+    switch (v->type) {
+    case J_NULL: buf_push(b, "null", 4); break;
+    case J_BOOL: buf_push(b, v->boolean ? "true" : "false", v->boolean ? 4u : 5u); break;
+    case J_NUM: {
+        char num[40];
+        int n;
+        if (v->num == (double)(long long)v->num && v->num < 1e15 && v->num > -1e15)
+            n = snprintf(num, sizeof num, "%lld", (long long)v->num);
+        else
+            n = snprintf(num, sizeof num, "%.17g", v->num);
+        buf_push(b, num, (size_t)n);
+        break;
+    }
+    case J_STR: jw_string(b, v->str); break;
+    case J_ARR:
+        buf_push(b, "[", 1);
+        for (int i = 0; i < v->count; i++) { if (i) buf_push(b, ",", 1); jw_value(b, v->items[i]); }
+        buf_push(b, "]", 1);
+        break;
+    case J_OBJ:
+        buf_push(b, "{", 1);
+        for (int i = 0; i < v->count; i++) {
+            if (i) buf_push(b, ",", 1);
+            jw_string(b, v->keys[i]);
+            buf_push(b, ":", 1);
+            jw_value(b, v->items[i]);
+        }
+        buf_push(b, "}", 1);
+        break;
+    }
+}
+
+char *json_to_text(const JVal *v) {
+    Buf b = {0};
+    jw_value(&b, v);
+    buf_push(&b, "", 1);
+    return (char *)b.data;
+}

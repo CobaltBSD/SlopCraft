@@ -226,16 +226,30 @@ static void load(void);
 static void save_now(void);
 static void clear_all(void);
 
-/* the integrated server's scoreboard, loaded for the open save on first use */
+/* The scoreboard belongs to whoever owns the save: the server's overworld when one runs (which, once single
+ * player goes through the loopback, is always - and net_active() is then true for the client half of the same
+ * process, which is why that test only applies when no server runs), the client's own world otherwise. */
+World *server_overworld(void);   /* server_net.c; NULL when no server holds a world */
+
 static int live(void) {
-    World *w = g_game.world;
-    if (!w || w->is_remote || net_active()) return 0;
+    World *w = server_overworld();
+    if (!w) {
+        w = g_game.world;
+        if (net_active()) return 0;
+    }
+    if (!w || w->is_remote) return 0;
     if (!S.loaded || strcmp(S.dir, w->dir)) {
+        /* save_now and load both walk the scoreboard, and every walk starts by asking live() again: without this
+         * the "the world changed under us" branch would call itself until the stack ran out */
+        static int switching;
+        if (switching) return S.loaded;
+        switching = 1;
         if (S.loaded) { save_now(); clear_all(); }
         S.loaded = 1;
         snprintf(S.dir, sizeof S.dir, "%s", w->dir);
         load();
         S.client_dirty = 1;
+        switching = 0;
     }
     return 1;
 }
@@ -874,7 +888,11 @@ int sb_entity_same_team(Entity *e, Entity *other) {
     return t && t == sb_entity_team(other);
 }
 /* EntityPlayer.canAttackPlayer(target), for the attacker */
+int server_pvp_allowed(const Entity *victim);   /* server_net.c: EntityPlayerMP.canAttackPlayer's pvp check */
 int sb_can_attack_player(Entity *attacker, Entity *target) {
+    /* EntityPlayerMP.canAttackPlayer overrides the team rule with server.properties' pvp: on a server with
+     * pvp=false one player can never hurt another, whatever team they are on */
+    if (!server_pvp_allowed(target)) return 0;
     SbTeam *t = sb_entity_team(attacker);
     if (!t) return 1;
     if (t != sb_entity_team(target)) return 1;

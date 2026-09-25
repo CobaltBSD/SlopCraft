@@ -335,10 +335,16 @@ static void free_tabs(AdvScreen *d) {
 static void rebuild(AdvScreen *d) {
     Advancement *selected = d->selected >= 0 && d->selected < d->tab_count ? d->tabs[d->selected].root : NULL;
     int keep_x[MAX_TABS], keep_y[MAX_TABS], keep_c[MAX_TABS];
+    float keep_fade[MAX_TABS];
     Advancement *keep_root[MAX_TABS];
     int keep_n = d->tab_count;
     for (int i = 0; i < keep_n; i++) {
         keep_root[i] = d->tabs[i].root; keep_x[i] = d->tabs[i].scroll_x; keep_y[i] = d->tabs[i].scroll_y; keep_c[i] = d->tabs[i].centered;
+        /* A GuiAdvancementTab lives as long as the screen in vanilla - onUpdateAdvancementProgress mutates the
+         * existing GuiAdvancement rather than rebuilding anything - so its fade keeps converging on 0.3 while the
+         * cursor stays put. Rebuilding the tabs here every 10 ticks resets it, and the hover tint visibly
+         * sawtooths twice a second. */
+        keep_fade[i] = d->tabs[i].fade;
     }
     free_tabs(d);
     Advancement **list;
@@ -357,7 +363,7 @@ static void rebuild(AdvScreen *d) {
         t->max_x = t->max_y = -0x7FFFFFFF;
         adv_title(a, t->title, sizeof t->title);
         for (int k = 0; k < keep_n; k++)
-            if (keep_root[k] == a) { t->scroll_x = keep_x[k]; t->scroll_y = keep_y[k]; t->centered = keep_c[k]; }
+            if (keep_root[k] == a) { t->scroll_x = keep_x[k]; t->scroll_y = keep_y[k]; t->centered = keep_c[k]; t->fade = keep_fade[k]; }
         tab_add(t, a);
     }
     for (int i = 0; i < n; i++) {

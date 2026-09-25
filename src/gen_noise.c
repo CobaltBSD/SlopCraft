@@ -158,6 +158,8 @@ static void simplex_consts(void) {
     simplex_consts_ready = 1;
 }
 
+void gen_noise_prewarm(void) { simplex_consts(); }   /* force the lazy init on the caller's thread */
+
 void noise_simplex_init(NoiseSimplex *n, JRandom *r) {
     simplex_consts();
     n->xo = gr_double(r) * 256.0;

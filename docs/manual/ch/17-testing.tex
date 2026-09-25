@@ -9,7 +9,7 @@ There are three kinds of check in this project, and they answer different questi
   \item[Headless tests] Programs under \src{tests/} that link parts of the client and assert against values taken
         from, or hand-computed from, the Java source. This is where exactness lives: physics constants, random
         sequences, NBT round-trips, recipe matching, packet codecs.
-  \item[Scripted runs] The real client driven by \texttt{--script} (Chapter~\ref{ch:running}), producing screenshots
+  \item[Scripted runs] The real client driven by \flag{--script} (Chapter~\ref{ch:running}), producing screenshots
         that are then looked at. This is how rendering, GUI layout and ``does the game actually play'' are judged.
   \item[Round-trip checks] Reading vanilla saves and writing them back, comparing bytes where vanilla would produce
         identical output, and recording where it would not.
@@ -19,6 +19,10 @@ Every test file's header comment carries its own build command; they are deliber
 driven by a single runner, because they link different subsets of the client.
 
 \section{The suite}
+
+Before the first run, build the test worlds the suite opens: \texttt{make}, then
+\texttt{sh tools/testworlds.sh}. They live under \src{build/testgame/saves} and are declared in
+\src{tests/testworlds.h}; \S\ref{sec:testworlds} says what each one is and why.
 
 \begin{longtable}{@{}p{0.30\linewidth}p{0.64\linewidth}@{}}
 \toprule
@@ -42,9 +46,14 @@ driven by a single runner, because they link different subsets of the client.
 \src{test\_dragon.c}          & stronghold location, End generation, dragon phases, gateways \\
 \src{test\_net.c}             & protocol codecs, compression, crypto, packet ids, and a loopback fake server
                                 exercising the client state machine \\
-\src{test\_server.c}          & the server's listening socket, \java{NetHandlerHandshakeTCP} and
-                                \java{NetHandlerStatusServer} driven over a real socket, plus MD5, offline UUIDs
-                                and the JSON text components \\
+\src{test\_server.c}          & the server, end to end: the listening socket, \java{NetHandlerHandshakeTCP} and
+                                \java{NetHandlerStatusServer}, the login handshake, and then a client built
+                                straight on \texttt{NetConn} that joins and plays --- over a real socket and over
+                                the loopback \texttt{NetPipe}, against the same assertions. The join sequence
+                                packet for packet, chunk streaming, movement, digging, chat, the entity tracker,
+                                every container window, per-player statistics, advancements and the recipe book,
+                                the scoreboard, vehicles, spectating, filled maps, fall damage, a portal to the
+                                Nether and a respawn; plus MD5, offline UUIDs and the JSON text components \\
 \src{test\_items.c}           & item behaviour, durability, enchanting and crafting results \\
 \src{test\_commands.c}        & command parsing, selectors and execution \\
 \src{test\_gui.c}             & font metrics, container slot clicks, options round-trips, the resource pack
@@ -54,31 +63,241 @@ driven by a single runner, because they link different subsets of the client.
 \src{test\_deflate.c}         & every chunk and \texttt{.dat} file in the test worlds recompressed and compared
                                 byte for byte with what vanilla wrote \\
 \src{test\_vorbis.c}, \src{test\_sound\_mix.c}, \src{test\_sound\_play.c} & Ogg~Vorbis decoding and the sound mixer \\
-\src{test\_platform.c}        & the platform layer against the window and input contract \\
+\src{test\_platform.c}        & the platform layer against the window and input contract; built against the
+                                headless backend it runs unattended (\S\ref{sec:headless}) \\
 \src{test\_integration.c}     & opening real saves read-only and walking around in them \\
+\src{test\_forge.c}           & the optional Forge compatibility layer (Chapter~\ref{ch:forge}): a JVM started in
+                                the test's own process, a Forge-style mod jar discovered and loaded out of a game
+                                directory, and FML's whole lifecycle delivered to it in order. Needs
+                                \flag{make -C java} first and skips itself, successfully, when there is no JDK \\
 \bottomrule
 \end{longtable}
+
+\section{Checks the suite cannot make}
+
+Two properties of the integrated server are about a running client rather than a linked subset of it, so they are
+checked by scripted runs (Chapter~\ref{ch:running}) instead.
+
+\paragraph{The single-player walk-through.} A world created from a fixed seed and then played through off-screen:
+mine and place a block, open every container screen there is (chest, ender chest, crafting table, furnace,
+enchanting table, anvil, beacon, brewing stand, hopper, dispenser, shulker box, villager trading, a horse's
+inventory), ride a horse, fill a map, earn an advancement and a statistic, add a scoreboard objective, travel to
+the Nether through a portal and back through another, die and respawn from the death screen, place a chest --- then
+quit, reopen the save and find the chest, the score, the statistics file and the advancement still there. It runs
+in both shapes, with the server's tick on its own thread and on the frame loop, and the two have to agree.
+
+\paragraph{Streaming parity between the two shapes.} \flag{--no-server-thread} must not change what the client
+ends up with. The benchmark scene of Chapter~\ref{ch:performance} is held at render distances 8, 16, 24 and 32
+until the visible-section count stops moving, in both shapes and three times each; the settled counts (235, 745,
+1656 and 2742) and the chunks the server holds (289, 1089, 2401 and 4225) have to be identical across all of it.
+A shape that streams a different world is not a faster shape, and this is the check that had to pass before the
+thread could be the default.
+
+One trap this check turned up, which belongs to any scripted run and not to the server: how fast terrain arrives
+tracks the client's frame rate, because the chunk update runs inside the frame. A fresh game directory writes
+\texttt{maxFps:120}, and on Windows the frame limiter's sleep granularity turns that into some 55\,fps; at render
+distance~32 the visible-section count then stops at 1244 of 2742 and stays there, in either shape and in builds
+that predate the split. Uncapped, the same scene settles in about half a minute. A game directory a script drives
+should raise \texttt{maxFps}, or the run will photograph a world that is still arriving.
+
+\paragraph{And under the sanitisers.} The same walk-through, extended to 13\,000 frames and repeated six times,
+is run under AddressSanitizer with \texttt{SC\_THREADGUARD=1} (Chapter~\ref{ch:architecture}) in both shapes.
 
 \section{Where to run them from}
 
 The tests take the game root as an argument and default it differently, so the working directory matters. Most of
 them default it to \texttt{..} and must be run from \src{build/}; the ones that default it to the current directory
 --- \src{test\_core}, \src{test\_vorbis}, \src{test\_sound\_mix}, \src{test\_gen}, \src{test\_net},
-\src{test\_deflate} and \src{test\_saves} --- run from the project root. Running a test from the wrong directory
+\src{test\_deflate}, \src{test\_saves} and \src{test\_forge} --- run from the project root. Running a test from the wrong directory
 fails with missing assets or an empty world list, which looks like a real defect but is not; check the directory
 before investigating such a failure.
 
-Three of them are not quick. \src{test\_saves} walks every chunk of every region file, which takes hours over a
+Two of them are not quick. \src{test\_saves} walks every chunk of every region file, which takes hours over a
 large world --- its third argument bounds the region count, as in \texttt{test\_saves build/testgame/saves - 2}.
-\src{test\_deflate} recompresses every chunk in every test world. \src{test\_platform} opens a window and runs
-until it is closed, and \src{test\_sound\_play} needs an audio device.
+Both take their oracle from the one test world that is a copy of real vanilla output (\S\ref{sec:testworlds}); the
+generated worlds have no saved chunks for them to read.
+\src{test\_deflate} recompresses every chunk in every test world.
+
+Two more used to take over the machine, and no longer have to. \src{test\_platform} opened a window and ran until
+it was closed. Which of the three \src{platform.h} implementations it tests is now decided by which one is linked,
+and the recipe in its header --- the one the suite runs --- links the headless pair
+(\src{platform\_headless.c} and \src{gl\_null.c}, with \texttt{-Isrc/headless -DSC\_HEADLESS} and no GL or
+windowing library at all, \S\ref{sec:headless}). It then opens nothing, drives itself through
+\texttt{plat\_inject\_event} and \texttt{plat\_inject\_mouse}, checks the events and the state accessors against
+what it injected, and checks what the null GL promises the client: the matrix stack, the enable and fog state, the
+texture and list names, the strings, and a \texttt{glClear}/\texttt{glReadPixels} pair that gives back the clear
+colour and nothing else. It does not check a picture --- the headless build rasterises nothing, so there is none;
+for that, link the windowed backend instead, as the header explains, and watch it by eye. It runs 300 frames unless
+\flag{--frames} says otherwise, and \flag{--dump FILE} writes the raw RGBA of the final frame.
+\src{test\_sound\_play} plays through the audio device by default, but \flag{--offline} skips the device
+and takes the same path a machine with no sound card takes, which checks strictly more --- the mixed samples
+themselves, not merely that the device calls are harmless.
+
+\section{Comparing against the real client}
+\label{sec:vanillaref}
+
+A rendering question that the source does not settle --- ``is this colour right?'', ``does vanilla do this too?''
+--- can be answered by running the actual Java client beside this one on the same world, at the same coordinates,
+with the same \src{options.txt}, and measuring both pictures. \src{tools/vanilla-ref/} does that.
+\src{run-vanilla.sh} launches \java{net.minecraft.client.main.Main} from the user's own library tree, with the
+classpath and the launcher arguments a real 1.12.2 launch uses; \src{drive.c} stands in for the scripting harness
+the Java client does not have, finding the window by title and injecting keys with \texttt{SendInput} --- which is
+what LWJGL~2's DirectInput keyboard reads, where a posted message would be ignored. Screenshots come from the
+game's own \texttt{F2}, because that writes what the game rendered rather than what the compositor thinks the
+window looks like.
+
+None of it is part of the build and none of it ships: it needs the user's own \src{libraries/}, \src{assets/} and
+client jar, plus the LWJGL~2.9.4 natives for the platform, which are not in the repository. The natives are the
+one piece that has to be fetched: the library tree here was copied from a Linux install and carries only
+\src{liblwjgl.so} and friends, so on Windows the client died in \java{org.lwjgl.Sys} before opening a window until
+\src{lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar} and
+\src{jinput-platform-2.0.5-natives-windows.jar} were unpacked into \src{tools/vanilla-ref/natives/}.
+\src{tools/vanilla-ref/README.md} has the commands and says what else to put where. The game directory is
+\src{build/vanilla\_ref}; the user's \src{1.12.2/} is read for \src{options.txt} and never written, and
+\src{1.12.2/saves} is never touched at all.
+
+\src{session.sh} is the front door: it launches the client, waits for the window to exist rather than sleeping
+and hoping, replays a list of \src{drive.c} operations and then shuts the client down --- through ``Save and Quit
+to Title'' when a world is open, since that is what flushes the region files. It cannot leave the client running,
+which matters, because the client owns the screen while it is up. \src{newworld.sh} and \src{openworld.sh} sit on
+top of it for the two things every run starts with. Both work by clicking: 1.12.2's \java{GuiScreen} has no
+keyboard traversal for buttons at all, so a world cannot be created, or even chosen from the list, without a
+mouse. Positions come out of the MCP source and are doubled, since at 854x480 with \src{guiScale}~2 one GUI unit
+is two pixels.
+
+\begin{deviation}{driving vanilla}
+The Java client has no \flag{--script}. Everything the harness does, it does through the window: keystrokes and
+clicks injected with \texttt{SendInput}, and \texttt{F2} for the pictures. Four of its rules exist only because
+each was first learned as a run that reported complete success and had done nothing --- Git~Bash rewriting
+\texttt{"/time set 6000"} into a filesystem path before \src{drive.exe} sees it; \texttt{SendInput} going to
+whatever holds the foreground; a mouse wheel event scrolling half a row however many notches it carries, so the
+world \emph{next} to the one asked for gets opened and then edited; and \java{GuiTextField.mouseClicked} dropping
+the focus whenever any button is clicked, so the name and seed are typed nowhere.
+\end{deviation}
+
+The comparison is numeric, region by region --- the mean brightness of a named patch of the picture, not an
+impression of it, and a 3x3 grid of cell means rather than one whole-frame number, because that is what tells a
+difference spread over the whole picture from one that only bites at the edges. Two habits make a run
+reproducible: hide the HUD with \texttt{F1}, since the chat lines and the hotbar otherwise dominate a whole-frame
+mean and change under it, and let the world finish loading before the first shot, since a half-loaded chunk set
+reads darker and recovers as the terrain arrives. A difference that survives both is worth investigating; one
+that does not is an artefact of the measurement.
+
+\subsection{Reference data}
+
+Two directories hold what the harness has produced, so that a parity question starts from an image or a save
+rather than an argument. \src{build/vanilla-shots/} holds frames from the real client --- the main menu, the
+\texttt{F3} overlay, both inventory screens, a torch-lit chamber photographed at three distances, and the
+below-bedrock pair --- each with the coordinates, options and version that produced it.
+\src{build/vanilla-worlds/} holds five worlds \emph{generated by vanilla} on seed~1234567: \src{ref\_default},
+\src{ref\_largebiomes}, \src{ref\_amplified}, \src{ref\_superflat} and \src{ref\_nether}, each toured over a 3x3
+grid of teleports so that roughly 800x800 blocks around the origin are generated and contiguous. They are
+worldgen ground truth in a way the user's own saves cannot be: nothing has ever been built or dug in them, so a
+difference found against one of them is the generator and not a player. Both directories carry a
+\src{README.md} listing exactly what is in them.
+
+\subsection{What it settled: below the bedrock}
+
+The standing complaint was that ``below bedrock, all blocks turn black regardless of lighting, and that is not
+vanilla''. Three readings of the source failed to resolve it. One run of the real client did: it is vanilla.
+Looking straight up at the bedrock underside from $-6$ at noon, with the HUD on, vanilla reads $41.03/255$ in the
+centre of the frame and $25.8$ at the corners; this client reads $42.00$ and $25.5$. The edge darkening is
+\java{GuiIngame.renderVignette}, which is passed \java{this.mc.player.getBrightness()} --- below the bedrock that
+is zero, so the vignette runs at full strength. The blocks are not black and the lighting is not being ignored:
+the underside is $41/255$ in the middle of the frame in both clients, which is the bedrock texture times the
+$0.5$ down-face shade times the light-zero lightmap.
+
+The hunt did find a real bug, and it was in the measurement. \java{EntityRenderer.updateCameraAndRender} guards
+the whole overlay with \java{if (!this.mc.gameSettings.hideGUI || this.mc.currentScreen != null)}, so \texttt{F1}
+suppresses the vignette, the pumpkin blur and the portal swirl along with the hotbar. \src{hud\_draw} tested
+\src{hide\_gui} only \emph{after} drawing those three, so every \texttt{F1} screenshot came out with darkened
+edges that vanilla never produces --- $41.75$ in the centre falling to $25.5$ at the corners, against vanilla's
+flat $41.2$ across the whole frame. With the guard moved to the call site in \src{game.c}, where vanilla keeps
+it, the same frame is pixel-identical to vanilla's: none of the $1\,229\,760$ colour channels differ.
 
 \section{Rules for test worlds}
+\label{sec:testworlds}
 
-Tests and scripted runs never touch the user's saves. They use copies under \src{build/testgame/saves}, worlds
-created on the spot with \texttt{--new-world}, or worlds opened with the world's \texttt{read\_only} flag set, which
-suppresses every write including region files and \texttt{level.dat}.
+Tests and scripted runs never touch the user's saves. They use the worlds under \src{build/testgame/saves},
+opened with the world's \texttt{read\_only} flag set, which suppresses every write including region files and
+\texttt{level.dat}.
 
 \begin{deviation}{read-only worlds}
 The Java client has no read-only mode. It exists here so tests can open real saves without altering them.
 \end{deviation}
+
+Every one of those worlds is declared in \src{tests/testworlds.h} and built by \src{tools/testworlds.sh}. Nothing
+else creates them, and no test opens a world path of its own:
+
+\begin{verbatim}
+    make
+    sh tools/testworlds.sh
+\end{verbatim}
+
+\noindent
+The rule this enforces is that a test may not depend on state that nothing in the tree creates. It was written
+after the opposite happened: \src{build/testgame/saves} had been assembled by hand in an earlier session and never
+scripted, a clean-up of \src{build/} deleted it, and eight tests began failing for reasons that had nothing to do
+with the code they check. A fixture that only one machine has is a fixture that will be wrong on every other one.
+
+There are two kinds of world, and the difference matters.
+
+\emph{Generated} worlds --- \src{flat\_test}, \src{default\_test} and \src{dragontest} --- are made by the same
+\src{world\_create\_with} the game calls, from the seed, generator name and \texttt{generatorOptions} pinned in
+\src{tests/testworlds.h}. Nothing is copied and nothing is checked in: three numbers reproduce the world exactly on
+any machine. Only \texttt{level.dat} is written, a few hundred bytes; the chunks a test touches are generated on
+demand and, the world being read-only, never saved. \texttt{testworld\_open()} creates a generated world if it is
+not there, so one of them can never become stale hand-made state.
+
+\emph{Copied} worlds --- \src{halloween}, and only \src{halloween} --- exist because three tests need bytes that a
+real vanilla 1.12.2 client wrote, which by definition we cannot generate: \src{test\_core} round-trips its
+\texttt{level.dat} through our NBT reader and writer, \src{test\_mobs} loads the entities out of its region files
+and requires the list it writes back to be identical to the client's, and \src{test\_deflate} uses every chunk in
+them as a \java{java.util.zip.Deflater} oracle. The script copies a \emph{subset} --- \texttt{level.dat},
+\texttt{data/} and the four region files around the origin, about 20\,MB out of the 3.4\,GB the save takes --- from
+the save named at the top of \src{tools/testworlds.sh}; point \texttt{HALLOWEEN\_SRC} at another vanilla save to
+use that instead. A copied world is never created automatically: opening one that is missing fails with the
+directory, the save it comes from, why it has to be a copy, and the command that makes it.
+
+\begin{center}
+\begin{tabular}{@{}llp{0.52\textwidth}@{}}
+\toprule
+World & Kind & What it is for \\
+\midrule
+\src{flat\_test}    & generated & superflat, deep-ocean biome, bedrock + 2 dirt + grass, so everything above $y$ 4
+                                  is air and a test can place blocks at fixed coordinates. \src{test\_blocks},
+                                  \src{test\_dispense}, \src{test\_tiles}, \src{test\_physics} and most of
+                                  \src{test\_mobs} \\
+\src{default\_test} & generated & the normal overworld generator with map features on, for what a superflat world
+                                  cannot reach: \java{ChunkGeneratorFlat} can only make five structures, so the
+                                  cartographer's explorer-map trade --- which searches for a woodland mansion ---
+                                  has to run here \\
+\src{dragontest}    & generated & \src{test\_dragon}'s scratch world, the one test world that is written to \\
+\src{halloween}     & copied    & real vanilla output: \src{test\_core}, \src{test\_mobs} and \src{test\_deflate} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Pinning what the world would otherwise supply}
+
+A generated world starts at tick zero, with no player, no weather and no history. A copy of somebody's save does
+not, and a test that silently reads one of those values from \texttt{level.dat} passes or fails according to how
+long its author had played. So the test setup pins them next to each other rather than inheriting them: the
+difficulty, the rain and thunder strengths, the game rules, \java{World.getWorldTime} --- and
+\java{World.getTotalWorldTime}, which is the one that was being inherited. \java{EntityArmorStand} keeps a
+\java{punchCooldown} initialised to zero and breaks on a second punch within five ticks
+(\java{l - this.punchCooldown > 5L}); in a world whose total time is still zero the \emph{first} punch already
+satisfies that, so the stand shatters. That is correct behaviour in both clients, and the check that looked like it
+was testing the armour stand was really testing that the fixture had been played in for a while.
+
+The same lesson settled a second check. \src{test\_mobs} verifies that
+\java{EntityVillager.TreasureMapForEmeralds} leaves \java{World.rand} exactly where vanilla leaves it. Vanilla's
+\java{MapGenStructure.findNearestStructurePosBySpacing} reseeds \java{World.rand} through
+\java{World.setRandomSeed} at every candidate cell and draws two or four \java{nextInt} from it, so after a search
+\java{World.rand} holds the state of the last cell it looked at --- but only if the search runs at all.
+\java{ChunkGeneratorFlat} has no woodland mansion generator, so in a superflat world
+\java{World.findNearestStructure("Mansion", ...)} returns null without touching \java{World.rand}, which our
+\src{gen\_structures.c} reproduces exactly. The check was therefore vacuous in \src{flat\_test} and its expected
+value depended on which chunks the old fixture happened to have generated. It now runs in \src{default\_test},
+where both searches really happen and the set of already-generated chunks that \texttt{findUnexplored} skips is
+exactly the ones the test loads --- and it verifies both explorer maps instead of one.

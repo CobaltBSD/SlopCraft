@@ -316,7 +316,9 @@ Chunk *flat_generate(ChunkGenerator *g, World *w, int cx, int cz) {
         for (int x = 0; x < 16; x++)
             for (int z = 0; z < 16; z++) primer_set(p, x, y, z, f->column[y]);
     }
-    if (g->map_features) structs_generate(g, w, cx, cz, p);
+    /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
+     * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
+     * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
     Chunk *c = gen_chunk_from_primer(p, cx, cz);
     memset(c->biomes, g->single_biome >= 0 ? g->single_biome : BIOME_PLAINS, sizeof c->biomes);
     free(p);

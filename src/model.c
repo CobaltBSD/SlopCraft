@@ -22,6 +22,7 @@
 
 void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage));
 void models_set_mipmap_levels(int levels);
+int  models_gl_max_texture_size(void);   /* defined with the other GL entry points at the end of this file */
 int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);
 void models_stats(int *baked_models, int *baked_quads, int *variant_sets);
 
@@ -892,7 +893,11 @@ static int build_atlas(void) {
     }
     qsort(g_holders, (size_t)nh, sizeof(Holder), holder_cmp);
     StitchState st = {0};
-    st.max_w = st.max_h = 16384;
+    /* TextureMap.loadTextureAtlas: new Stitcher(Minecraft.getGLMaximumTextureSize(), ...). A high resolution pack
+     * can want more than the driver will give; vanilla then throws StitcherException ("Maybe try a lower
+     * resolution resourcepack?") and drops every pack, which is at least visible. Building an atlas the driver
+     * silently refuses is not. */
+    st.max_w = st.max_h = models_gl_max_texture_size();
     for (int i = 0; i < nh; i++) {
         if (!stitch_allocate(&st, i)) {
             log_warn("models: unable to fit %s into the atlas", A->sprites[g_holders[i].sprite].name);
@@ -1090,8 +1095,12 @@ static void bake_quad(BakedQuad *q, const MElem *e, const MFace *mf, Facing face
 }
 
 static void fill_display(BakedModel *bm, const MBlock *m) {
-    static const int order[6] = {XF_GUI, XF_GROUND, XF_FIXED, XF_TP_RIGHT, XF_FP_RIGHT, XF_HEAD};
-    for (int i = 0; i < 6; i++) {
+    /* render_mobs.h's XFS_ order. The two left-hand entries are carried through as their own transforms: vanilla
+     * reads firstperson_lefthand / thirdperson_lefthand from the model (falling back to the right-hand ones above,
+     * in parse_display) and applyTransformSide only negates translate X and rotate Y/Z on top of whichever it got. */
+    static const int order[8] = {XF_GUI, XF_GROUND, XF_FIXED, XF_TP_RIGHT, XF_FP_RIGHT, XF_HEAD,
+                                 XF_TP_LEFT, XF_FP_LEFT};
+    for (int i = 0; i < 8; i++) {
         const MXform *x = model_xform(m, order[i]);
         memcpy(bm->display[i], x->v, sizeof x->v);
         bm->has_display[i] = x->custom;
@@ -1725,6 +1734,13 @@ static StrMap g_item_cache;       /* "id:damage" -> BakedModel* */
 static StrMap g_item_name_cache;  /* model name -> BakedModel* */
 static BakedModel *g_missing_item;
 
+static const char *(*g_mod_item_resolver)(int item_id, int damage);
+
+void models_set_mod_item_name_resolver(const char *(*fn)(int item_id, int damage)) {
+    g_mod_item_resolver = fn;
+    strmap_free(&g_item_cache);
+}
+
 void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage)) {
     g_item_resolver = fn;
     /* cached results depend on the resolver: drop the id cache (models themselves stay cached by name) */
@@ -1910,6 +1926,9 @@ const BakedModel *models_get_item_overridden(int item_id, int damage, ItemProper
     const BakedModel *base = models_get_item(item_id, damage);
     if (!base || !prop) return base;
     const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
+    /* item_models.c's table names every vanilla item and nothing else, so a NULL here is either a vanilla item
+     * with no model or a mod item. Asking the mod resolver second means no vanilla answer can change. */
+    if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
     if (!name || !*name) return base;
     char norm[200], loc[220];
     norm_loc(name, norm, sizeof norm);
@@ -1935,6 +1954,7 @@ const BakedModel *models_get_item(int item_id, int damage) {
     BakedModel *bm = strmap_get(&g_item_cache, key);
     if (bm) return bm == &g_bake_null ? NULL : bm;
     const char *name = g_item_resolver ? g_item_resolver(item_id, damage) : default_item_resolver(item_id, damage);
+    if (!name && g_mod_item_resolver) name = g_mod_item_resolver(item_id, damage);
     bm = name && *name ? bake_item_by_name(name) : NULL;
     strmap_put(&g_item_cache, key, bm ? bm : &g_bake_null);
     return bm;
@@ -1952,7 +1972,12 @@ const BakedModel *models_get_item(int item_id, int damage) {
 #define GL_TEXTURE_MAX_LOD 0x813B
 #endif
 
-#ifdef _WIN32
+/* The headless build has no opengl32.dll to ask and must not load one: <GL/gl.h> is src/headless/GL/gl.h there and
+ * the calls below go straight to src/gl_null.c, like every other GL call in the tree. The terminal build
+ * (SC_SOFTGL) has an opengl32.dll on the machine but no context in it - its GL is src/gl_soft.c, and resolving
+ * these eight entry points from the system library instead would upload the atlas into nothing, leaving every
+ * block untextured. Both builds therefore take the plain branch and call the GL they are linked against. */
+#if defined(_WIN32) && !defined(SC_HEADLESS) && !defined(SC_SOFTGL)
 /* Resolved from opengl32.dll at upload time so this file links without -lopengl32 (headless tests). */
 static struct {
     int loaded;
@@ -1963,6 +1988,7 @@ static struct {
     void (APIENTRY *TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const GLvoid *);
     void (APIENTRY *TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const GLvoid *);
     void (APIENTRY *PixelStorei)(GLenum, GLint);
+    void (APIENTRY *GetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint *);
 } GLF;
 
 static int gl_load(void) {
@@ -1979,6 +2005,7 @@ static int gl_load(void) {
     GLSYM(TexImage2D, "glTexImage2D");
     GLSYM(TexSubImage2D, "glTexSubImage2D");
     GLSYM(PixelStorei, "glPixelStorei");
+    GLSYM(GetTexLevelParameteriv, "glGetTexLevelParameteriv");
 #undef GLSYM
     GLF.loaded = 1;
     return 1;
@@ -1988,6 +2015,24 @@ static int gl_load(void) {
 static int gl_load(void) { return 1; }
 #define GLCALL(fn) gl##fn
 #endif
+
+#ifndef GL_PROXY_TEXTURE_2D
+#define GL_PROXY_TEXTURE_2D 0x8064
+#endif
+
+/* Minecraft.getGLMaximumTextureSize: the largest square RGBA level the driver will actually accept, found by
+ * offering it to a proxy texture and halving until one sticks. GL_MAX_TEXTURE_SIZE alone can over-report.
+ * Without a GL context (the headless tests) there is nothing to ask, so fall back to the 1.12.2 starting value. */
+int models_gl_max_texture_size(void) {
+    if (!gl_load()) return 16384;
+    for (int i = 16384; i > 0; i >>= 1) {
+        GLCALL(TexImage2D)(GL_PROXY_TEXTURE_2D, 0, GL_RGBA, i, i, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        GLint w = 0;
+        GLCALL(GetTexLevelParameteriv)(GL_PROXY_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+        if (w) return i;
+    }
+    return 16384;
+}
 
 static float g_gamma[256];
 
@@ -2048,6 +2093,13 @@ static uint8_t **generate_mips(const uint8_t *lvl0, int w, int h, int levels) {
     return out;
 }
 
+/* Vanilla's TextureUtil.uploadTextureSub hands the driver GL_BGRA with GL_UNSIGNED_INT_8_8_8_8_REV, where this
+ * uploads GL_RGBA bytes. Uploading vanilla's way (with the swizzle our RGBA pixel data then needs, which vanilla
+ * does not, since its pixels are already ARGB ints) was built and measured here: on this AMD driver it made no
+ * difference at all to the animate phase of the tick, 3.42 against 3.44 ms, and the same for leaving the unpack
+ * alignment at 4. The cost of updateAnimations is the hundred-odd glTexSubImage2D calls themselves, not the
+ * format of any one of them, so the swizzle was taken out again rather than paid for nothing. The measurement is
+ * in the manual, chapter "Performance". */
 static void upload_frame_levels(const Sprite *s, uint8_t **levels, int nlev) {
     for (int l = 0; l <= nlev; l++) {
         int w = s->w >> l, h = s->h >> l;
@@ -2072,7 +2124,10 @@ void models_restore_atlas_filter(void) {
 
 void models_upload_atlas(int mipmap_levels) {
     TextureAtlas *A = &g_block_atlas;
-    if (!g_models_ready || !A->pixels) return;
+    if (!g_models_ready) return;
+    /* The atlas bitmap is released at the end of this function, so an upload has to follow a stitch. Every caller
+     * does; say so loudly rather than leaving the atlas black if one ever stops. */
+    if (!A->pixels) { log_warn("models: atlas upload without a preceding models_init"); return; }
     if (!gl_load()) { log_warn("models: OpenGL not available for atlas upload"); return; }
     gamma_init();
     int levels = clampi(mipmap_levels, 0, A->mip_levels);
@@ -2153,6 +2208,25 @@ void models_upload_atlas(int mipmap_levels) {
     for (int l = 1; l <= levels; l++) free(lv[l]);
     free(lv);
     g_uploaded_levels = levels;
+
+    /* ModelBakery.setupModelRegistry drops a sprite's pixel data once the atlas is built, and vanilla never keeps
+     * a whole-atlas bitmap at all - it uploads sprite by sprite. Both matter at high resolution: with a 512x pack
+     * the atlas is 8192x8192, so A->pixels alone is 256 MB and the mip chains another 32 MB. Everything freed here
+     * is rebuilt by models_init, which every caller of this function runs first.
+     *
+     * The level-0 frames (x->frames0) are NOT freed: ItemModelGenerator reads them to extrude an item model, and
+     * item models are baked lazily, long after the atlas is uploaded. */
+    for (int i = 0; i < A->sprite_count; i++) {
+        SpriteX *x = &g_spx[i];
+        if (!x->ok || x->animated || !x->mips) continue;   /* an animated sprite re-uploads from its mips each tick */
+        for (int l = 1; l <= x->mip_levels; l++) free(x->mips[0][l]);   /* mips[0][0] aliases frames0[0] */
+        free(x->mips[0]);
+        free(x->mips);
+        x->mips = NULL;
+        x->mip_levels = 0;
+    }
+    free(A->pixels);
+    A->pixels = NULL;
 }
 
 static int interpolate_color(double d, int a, int b) { return (int)(d * (double)a + (1.0 - d) * (double)b); }
@@ -2160,6 +2234,13 @@ static int interpolate_color(double d, int a, int b) { return (int)(d * (double)
 void models_tick_animations(void) {
     TextureAtlas *A = &g_block_atlas;
     if (!g_models_ready) return;
+    /* SC_NO_ANIM freezes every animated sprite on its first frame. It exists for screenshot comparisons: water,
+     * lava, fire and the portal advance with the tick, which is wall-clock paced, so the same scripted frame of
+     * two runs catches them at different phases and tens of thousands of pixels differ between two runs of one
+     * binary. With it set the only thing left moving is what the comparison is about. */
+    static int frozen = -1;
+    if (frozen < 0) frozen = getenv("SC_NO_ANIM") != NULL;
+    if (frozen) return;
     int gl = A->gl_texture && g_uploaded_levels >= 0 && gl_load();
     if (gl) GLCALL(BindTexture)(GL_TEXTURE_2D, A->gl_texture);
     for (int i = 0; i < A->sprite_count; i++) {

@@ -69,6 +69,7 @@ void game_refresh_resources(Game *g) {
         font_init(gui_is_unicode());
         biome_colors_init();
         particles_clear();
+        models_set_mipmap_levels(g_options.mipmap_levels);   /* TextureMap.setMipmapLevels, before the stitch */
         if (models_init()) break;
         log_warn("Caught error stitching, removing all assigned resourcepacks");
         assets_set_active_packs(NULL, 0);

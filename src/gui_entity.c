@@ -176,7 +176,7 @@ static int nbt_contained(const Nbt *a, const Nbt *b) {
 }
 
 /* MerchantRecipeList.areItemStacksExactlyEqual(input, recipe) */
-static int stacks_exactly_equal(const ItemStack *in, const ItemStack *recipe) {
+int merchant_stacks_exactly_equal(const ItemStack *in, const ItemStack *recipe) {
     int ein = stack_empty(in), er = stack_empty(recipe);
     if (ein || er) return ein && er;
     if (in->id != recipe->id || in->damage != recipe->damage) return 0;
@@ -194,11 +194,11 @@ static MerchantRecipe *recipes(ContainerScreen *cs, int *count) {
 static int recipe_disabled(const MerchantRecipe *r) { return r->uses >= r->max_uses; }
 
 /* MerchantRecipeList.canRecipeBeUsed */
-static int can_recipe_be_used(MerchantRecipe *list, int count, const ItemStack *a, const ItemStack *b, int n) {
+int merchant_can_recipe_be_used(MerchantRecipe *list, int count, const ItemStack *a, const ItemStack *b, int n) {
     if (n > 0 && n < count) {
         MerchantRecipe *r = &list[n];
         int second = !stack_empty(&r->buy2);
-        if (stacks_exactly_equal(a, &r->buy1) && ((stack_empty(b) && !second) || (second && stacks_exactly_equal(b, &r->buy2))) &&
+        if (merchant_stacks_exactly_equal(a, &r->buy1) && ((stack_empty(b) && !second) || (second && merchant_stacks_exactly_equal(b, &r->buy2))) &&
             a->count >= r->buy1.count && (!second || b->count >= r->buy2.count))
             return n;
         return -1;
@@ -206,8 +206,8 @@ static int can_recipe_be_used(MerchantRecipe *list, int count, const ItemStack *
     for (int i = 0; i < count; i++) {
         MerchantRecipe *r = &list[i];
         int second = !stack_empty(&r->buy2);
-        if (!stacks_exactly_equal(a, &r->buy1) || a->count < r->buy1.count) continue;
-        if ((second || !stack_empty(b)) && (!second || !stacks_exactly_equal(b, &r->buy2) || b->count < r->buy2.count)) continue;
+        if (!merchant_stacks_exactly_equal(a, &r->buy1) || a->count < r->buy1.count) continue;
+        if ((second || !stack_empty(b)) && (!second || !merchant_stacks_exactly_equal(b, &r->buy2) || b->count < r->buy2.count)) continue;
         return i;
     }
     return -1;
@@ -233,12 +233,12 @@ static void merchant_reset(ContainerScreen *cs) {
         int count;
         MerchantRecipe *list = recipes(cs, &count);
         if (list) {
-            int r = can_recipe_be_used(list, count, a, b, x->recipe_index);
+            int r = merchant_can_recipe_be_used(list, count, a, b, x->recipe_index);
             if (r >= 0 && !recipe_disabled(&list[r])) {
                 x->current_recipe = r;
                 set_result(x, stack_copy(&list[r].sell));
             } else if (!stack_empty(b)) {
-                r = can_recipe_be_used(list, count, b, a, x->recipe_index);
+                r = merchant_can_recipe_be_used(list, count, b, a, x->recipe_index);
                 if (r >= 0 && !recipe_disabled(&list[r])) {
                     x->current_recipe = r;
                     set_result(x, stack_copy(&list[r].sell));
@@ -259,7 +259,7 @@ static void merchant_changed(Container *c, int i) {
 }
 
 /* SlotMerchantResult.doTrade */
-static int do_trade(const MerchantRecipe *r, ItemStack *a, ItemStack *b) {
+int merchant_recipe_do_trade(const MerchantRecipe *r, ItemStack *a, ItemStack *b) {
     if (stack_empty(a) || a->id != r->buy1.id || a->count < r->buy1.count) return 0;
     if (!stack_empty(&r->buy2) && !stack_empty(b) && r->buy2.id == b->id && b->count >= r->buy2.count) {
         a->count -= r->buy1.count;
@@ -287,7 +287,7 @@ static void merchant_on_take(Container *c, int i, ItemStack *taken) {
     int r = x->current_recipe;
     if (!list || r < 0 || r >= count) return;
     MerchantRecipe rec = list[r];   /* the list may grow (new career tier) inside villager_use_recipe */
-    if (do_trade(&rec, &x->trade[0], &x->trade[1]) || do_trade(&rec, &x->trade[1], &x->trade[0])) {
+    if (merchant_recipe_do_trade(&rec, &x->trade[0], &x->trade[1]) || merchant_recipe_do_trade(&rec, &x->trade[1], &x->trade[0])) {
         adv_on_trade(merchant(cs), g_game.player ? &g_game.player->e : NULL, taken);   /* advancements + stats: villager_trade */
         villager_use_recipe(merchant(cs), r);
         merchant_reset(cs);

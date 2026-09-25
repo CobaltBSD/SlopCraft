@@ -6,6 +6,7 @@
 #include "textures.h"
 #include "model.h"
 #include "entity.h"
+#include "mods.h"           /* ModCreative: the mod items and mod tabs the creative menu shows, through a hook */
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -93,7 +94,7 @@ static int has_binding_curse(const ItemStack *st) {
 }
 
 /* ================================================================== slots */
-static Player *cplayer(Container *c) { return c->g ? c->g->player : NULL; }
+static Player *cplayer(Container *c) { return c->player ? c->player : c->g ? c->g->player : NULL; }
 
 int slot_is_valid(Container *c, int i, const ItemStack *st) {
     const CSlot *s = &c->slots[i];
@@ -810,6 +811,9 @@ void cs_draw(Screen *s, Game *g, int mx, int my, float partial) {
 }
 
 void cs_default_handle_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
+    /* NetHandlerPlayServer.processClickWindow: a spectator's click is never applied; the server answers with
+     * sendAllContents, undoing the client's own slotClick. On the integrated server nothing changes at all. */
+    if (!net_active() && g->player && g->player->game_type == 3) return;
     ItemStack r = container_slot_click(&cs->c, slot, button, type);
     if (net_active()) net_send_click_window(0, slot, button, type, net_next_action_number(), &r);
     else tutorial_sp_resync(g->player);   /* processClickWindow: detectAndSendChanges with isChangingQuantityOnly */
@@ -1154,6 +1158,39 @@ static const char *const TAB_LABELS[12] = {"buildingBlocks", "decorations", "red
 static int g_selected_tab = TAB_BUILDING;
 static ItemStack g_basic_inv[45];
 
+/* ---- mods in the creative menu ------------------------------------------------------------------------------
+ * A mod puts its items on one of the twelve tabs above or on a tab of its own; mods.h has the model and why the
+ * default is a tab of its own. The tabs of its own are numbered from MOD_TAB_FIRST (= 12) and Forge's answer to
+ * "a screen with room for twelve" is pages, which is what this is:
+ *
+ *   page 0        vanilla's twelve tabs, in vanilla's positions. This is the whole screen when no mod added one,
+ *                 and it is then identical, button for button, to the screen before any of this existed.
+ *   page 1, 2...  ten mod tabs each, in the ten positions that are not the right-hand column, plus search and
+ *                 inventory, which stay in the right-hand column on every page so they are always one click away.
+ *
+ * The < and > buttons above the window appear only when there is more than one page, i.e. only when a mod added
+ * a tab, so nothing new is drawn in a game with no mods.
+ */
+#define MOD_TABS_PER_PAGE 10
+
+const ModCreative *(*g_mods_creative_hook)(void);   /* mods.h; NULL in a program with no mod loader */
+
+static const ModCreative *mod_creative(void) {
+    static const ModCreative empty;
+    return g_mods_creative_hook ? g_mods_creative_hook() : &empty;
+}
+
+static int mod_tab_count(void) { return mod_creative()->tab_count; }
+
+static int creative_pages(void) {
+    int n = mod_tab_count();
+    return n ? 1 + (n + MOD_TABS_PER_PAGE - 1) / MOD_TABS_PER_PAGE : 1;
+}
+
+static int tab_page(int tab) { return tab < 12 ? 0 : 1 + (tab - MOD_TAB_FIRST) / MOD_TABS_PER_PAGE; }
+
+static int g_tab_page;      /* the page the tab strip is showing; 0 unless a mod added a tab */
+
 typedef struct {
     float scroll;
     int scrolling, was_clicking;
@@ -1163,6 +1200,7 @@ typedef struct {
     int item_count, item_cap;
     int destroy_slot;
     int has_effects;        /* InventoryEffectRenderer.hasActivePotionEffects */
+    Button prev_page, next_page;   /* only when a mod added a tab: see MOD_TABS_PER_PAGE above */
 } CreativeExt;
 
 static const char *tab_background(int tab) {
@@ -1170,11 +1208,50 @@ static const char *tab_background(int tab) {
          : tab == TAB_INVENTORY ? "textures/gui/container/creative_inventory/tab_inventory.png"
          : "textures/gui/container/creative_inventory/tab_items.png";
 }
-static int tab_column(int tab) { return tab % 6; }
-static int tab_top_row(int tab) { return tab < 6; }
-static int tab_right(int tab) { return tab_column(tab) == 5; }
+/* Position in the strip. A vanilla tab keeps vanilla's: six columns, top row 0..5 and bottom row 6..11. A mod
+ * tab takes one of the ten positions a page leaves free - five on top, five below - and never the right-hand
+ * column, which belongs to search and inventory on every page. */
+static int tab_column(int tab) { return tab < 12 ? tab % 6 : (tab - MOD_TAB_FIRST) % MOD_TABS_PER_PAGE % 5; }
+static int tab_top_row(int tab) { return tab < 12 ? tab < 6 : (tab - MOD_TAB_FIRST) % MOD_TABS_PER_PAGE < 5; }
+static int tab_right(int tab) { return tab < 12 && tab_column(tab) == 5; }
 static int tab_has_scrollbar(int tab) { return tab != TAB_INVENTORY; }
 static int tab_has_title(int tab) { return tab != TAB_INVENTORY; }
+
+/* The tabs the current page shows, in strip order. Page 0 is vanilla's twelve and nothing else, so every loop
+ * below walks exactly 0..11 in a game with no mods. */
+static int page_tabs(int *out, int max) {
+    int n = 0;
+    if (g_tab_page <= 0) {
+        for (int t = 0; t < 12 && n < max; t++) out[n++] = t;
+        return n;
+    }
+    for (int k = 0; k < MOD_TABS_PER_PAGE && n < max; k++) {
+        int t = MOD_TAB_FIRST + (g_tab_page - 1) * MOD_TABS_PER_PAGE + k;
+        if (t - MOD_TAB_FIRST >= mod_tab_count()) break;
+        out[n++] = t;
+    }
+    if (n < max) out[n++] = TAB_SEARCH;
+    if (n < max) out[n++] = TAB_INVENTORY;
+    return n;
+}
+
+/* itemGroup.<name>, vanilla's key for a tab title. A mod tab is keyed on the mod's own tab id and mods_lang put
+ * the label the mod gave under it, so a mod that ships a .lang file overrides it like any other string. */
+static void tab_label_key(int tab, char *out, size_t len) {
+    const ModCreative *mc = mod_creative();
+    int n = tab - MOD_TAB_FIRST;
+    if (tab < 12) snprintf(out, len, "itemGroup.%s", TAB_LABELS[tab]);
+    else if (n >= 0 && n < mc->tab_count) snprintf(out, len, "itemGroup.%s", mc->tabs[n].id);
+    else snprintf(out, len, "itemGroup.misc");
+}
+
+static ItemStack tab_icon_stack(int tab) {
+    const ModCreative *mc = mod_creative();
+    int n = tab - MOD_TAB_FIRST;
+    if (tab < 12) return stack_make(CREATIVE_TAB_ICONS[tab].icon_id, 1, CREATIVE_TAB_ICONS[tab].icon_damage);
+    if (n >= 0 && n < mc->tab_count && mc->tabs[n].icon_item) return stack_make(mc->tabs[n].icon_item, 1, 0);
+    return stack_make(0, 0, 0);
+}
 
 static ItemStack creative_make_stack(const CreativeEntry *e) {
     ItemStack st = stack_make(e->id, 1, e->damage);
@@ -1265,8 +1342,12 @@ static int creative_search_match(const ItemStack *st, const char *query) {
     }
     if (strchr(query, ':')) {
         const Item *it = item_by_id(st->id);
+        const char *name = it ? it->name : "";
         char reg[160];
-        snprintf(reg, sizeof reg, "minecraft:%s", it ? it->name : "");
+        /* a mod item's registry name already carries its namespace ("examplemod:copper_ingot"); only vanilla's
+         * bare names need "minecraft:" put in front of them */
+        if (strchr(name, ':')) snprintf(reg, sizeof reg, "%s", name);
+        else snprintf(reg, sizeof reg, "minecraft:%s", name);
         str_lower(reg);
         if (strstr(reg, query)) return 1;
     }
@@ -1284,6 +1365,18 @@ static void creative_update_search(CreativeExt *x) {
         ItemStack st = creative_make_stack(e);
         if (query[0] && !creative_search_match(&st, query)) { stack_free(&st); continue; }
         creative_push(x, st);
+    }
+    /* Every mod item is in the search tab whichever tab it lives on, the way vanilla's are: the search tree is
+     * built from all of them and not from one tab's contents. */
+    {
+        const ModCreative *mc = mod_creative();
+        for (int i = 0; i < mc->item_count; i++) {
+            ItemStack st;
+            if (!item_by_id(mc->items[i].item_id)) continue;
+            st = stack_make(mc->items[i].item_id, 1, 0);
+            if (query[0] && !creative_search_match(&st, query)) { stack_free(&st); continue; }
+            creative_push(x, st);
+        }
     }
     x->scroll = 0.0f;
     creative_scroll_to(x, 0.0f);
@@ -1341,6 +1434,7 @@ static void creative_set_tab(ContainerScreen *cs, Game *g, int tab) {
     CreativeExt *x = cs->ext;
     Player *p = g->player;
     g_selected_tab = tab;
+    g_tab_page = tab_page(tab);     /* selecting a tab brings its page up, so the selected tab is always drawn */
     cs->split_count = 0;
     creative_clear_items(x);
     if (tab == TAB_HOTBAR) {
@@ -1360,10 +1454,17 @@ static void creative_set_tab(ContainerScreen *cs, Game *g, int tab) {
             }
         }
     } else if (tab != TAB_SEARCH) {
-        for (int i = 0; i < N_CREATIVE; i++) {
-            const CreativeEntry *e = &CREATIVE_ITEMS[i];
-            if ((e->tabs & TB(tab)) && item_by_id(e->id)) creative_push(x, creative_make_stack(e));
-        }
+        const ModCreative *mc = mod_creative();
+        if (tab < 12)
+            for (int i = 0; i < N_CREATIVE; i++) {
+                const CreativeEntry *e = &CREATIVE_ITEMS[i];
+                if ((e->tabs & TB(tab)) && item_by_id(e->id)) creative_push(x, creative_make_stack(e));
+            }
+        /* Mod items come after vanilla's on a shared tab - a mod adds to the end of a tab, it does not shuffle
+         * what was there - and are the whole of a tab the mod owns. */
+        for (int i = 0; i < mc->item_count; i++)
+            if (mc->items[i].tab == tab && item_by_id(mc->items[i].item_id))
+                creative_push(x, stack_make(mc->items[i].item_id, 1, 0));
     }
     /* rebuild the slot list */
     container_init(&cs->c, g);
@@ -1562,7 +1663,7 @@ static void creative_draw_tab(ContainerScreen *cs, int tab) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     gui_draw_tex(x, y, u, v, 28, 32);
     glDisable(GL_BLEND);
-    ItemStack icon = stack_make(CREATIVE_TAB_ICONS[tab].icon_id, 1, CREATIVE_TAB_ICONS[tab].icon_damage);
+    ItemStack icon = tab_icon_stack(tab);
     x += 6;
     y += 8 + (top ? 1 : -1);
     gui_draw_item(&icon, x, y);
@@ -1573,7 +1674,8 @@ static void creative_draw_tab(ContainerScreen *cs, int tab) {
 static void creative_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)partial;
     CreativeExt *x = cs->ext;
-    for (int t = 0; t < 12; t++) if (t != g_selected_tab) creative_draw_tab(cs, t);
+    int tabs[16], nt = page_tabs(tabs, 16);
+    for (int i = 0; i < nt; i++) if (tabs[i] != g_selected_tab) creative_draw_tab(cs, tabs[i]);
     tex_bind(tab_background(g_selected_tab));
     glColor4f(1, 1, 1, 1);
     glEnable(GL_BLEND);
@@ -1601,10 +1703,22 @@ static void creative_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, float
 static void creative_draw_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     (void)cs; (void)g; (void)mx; (void)my;
     if (tab_has_title(g_selected_tab)) {
-        char key[64];
-        snprintf(key, sizeof key, "itemGroup.%s", TAB_LABELS[g_selected_tab]);
+        char key[96];
+        tab_label_key(g_selected_tab, key, sizeof key);
         cs_draw_label(i18n(key), 8, 6);
     }
+}
+
+/* The page arrows, above the tab strip, and only when there is more than one page - so in a game with no mods
+ * this sets visible = 0 and nothing new is ever drawn or clickable. */
+static void creative_layout_pages(ContainerScreen *cs) {
+    CreativeExt *x = cs->ext;
+    int many = creative_pages() > 1;
+    button_init(&x->prev_page, 0, cs->left, cs->top - 50, 20, 20, "<");
+    button_init(&x->next_page, 1, cs->left + cs->xsize - 20, cs->top - 50, 20, 20, ">");
+    x->prev_page.visible = x->next_page.visible = many;
+    x->prev_page.enabled = many && g_tab_page > 0;
+    x->next_page.enabled = many && g_tab_page < creative_pages() - 1;
 }
 
 static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -1622,15 +1736,27 @@ static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
     cs_draw_container(cs, g, mx, my, partial);
     if (x->has_effects) draw_effect_panels(g, cs->left, cs->top);
-    for (int t = 0; t < 12; t++) {
-        int tx, ty;
-        creative_tab_rect(cs, t, &tx, &ty);
-        if (cs_point_in_region(cs, tx + 3, ty + 3, 23, 27, mx, my)) {
-            char key[64];
-            snprintf(key, sizeof key, "itemGroup.%s", TAB_LABELS[t]);
-            const char *line = i18n(key);
-            gui_draw_tooltip(g, &line, 1, mx, my);
-            break;
+    creative_layout_pages(cs);
+    if (x->prev_page.visible) {
+        char page[32];
+        button_draw(&x->prev_page, mx, my);
+        button_draw(&x->next_page, mx, my);
+        snprintf(page, sizeof page, "%d / %d", g_tab_page + 1, creative_pages());
+        font_draw_centered(page, cs->left + cs->xsize / 2, cs->top - 44, 0xFFFFFF);
+    }
+    {
+        int tabs[16], nt = page_tabs(tabs, 16);
+        for (int i = 0; i < nt; i++) {
+            int tx, ty;
+            creative_tab_rect(cs, tabs[i], &tx, &ty);
+            if (cs_point_in_region(cs, tx + 3, ty + 3, 23, 27, mx, my)) {
+                char key[96];
+                const char *line;
+                tab_label_key(tabs[i], key, sizeof key);
+                line = i18n(key);
+                gui_draw_tooltip(g, &line, 1, mx, my);
+                break;
+            }
         }
     }
     if (x->destroy_slot >= 0 && g_selected_tab == TAB_INVENTORY &&
@@ -1644,9 +1770,19 @@ static void creative_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 static void creative_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
+    CreativeExt *x = cs->ext;
     if (button == 0) {
-        for (int t = 0; t < 12; t++)
-            if (creative_mouse_over_tab(cs, t, mx - cs->left, my - cs->top)) return;
+        int tabs[16], nt = page_tabs(tabs, 16);
+        creative_layout_pages(cs);
+        if (button_hit(&x->prev_page, mx, my) || button_hit(&x->next_page, mx, my)) {
+            gui_play_click();
+            g_tab_page += button_hit(&x->next_page, mx, my) ? 1 : -1;
+            if (g_tab_page < 0) g_tab_page = 0;
+            if (g_tab_page > creative_pages() - 1) g_tab_page = creative_pages() - 1;
+            return;
+        }
+        for (int i = 0; i < nt; i++)
+            if (creative_mouse_over_tab(cs, tabs[i], mx - cs->left, my - cs->top)) return;
     }
     cs_mouse_down(s, g, mx, my, button);
 }
@@ -1654,10 +1790,11 @@ static void creative_mouse_down(Screen *s, Game *g, int mx, int my, int button) 
 static void creative_mouse_up(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     if (button == 0) {
-        for (int t = 0; t < 12; t++) {
-            if (!creative_mouse_over_tab(cs, t, mx - cs->left, my - cs->top)) continue;
+        int tabs[16], nt = page_tabs(tabs, 16);
+        for (int i = 0; i < nt; i++) {
+            if (!creative_mouse_over_tab(cs, tabs[i], mx - cs->left, my - cs->top)) continue;
             if (cs->event_button == button) cs->event_button = -1;
-            creative_set_tab(cs, g, t);
+            creative_set_tab(cs, g, tabs[i]);
             return;
         }
     }

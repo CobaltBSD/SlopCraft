@@ -68,6 +68,7 @@ typedef struct Options {
     int incompatible_pack_count;
     int third_person_view;  /* not saved */
     int show_debug_info, hide_gui, smooth_camera;
+    int show_debug_profiler_chart, show_lagometer;   /* Shift+F3 / Alt+F3; not saved */
     KeyBinding keys[KB_COUNT];
 } Options;
 

@@ -153,3 +153,19 @@ void strmap_free(StrMap *m) {
     free(m->keys); free(m->vals);
     memset(m, 0, sizeof *m);
 }
+
+/* ------------------------------------------------------------------ the client-thread guard (util.h) */
+static int g_tg_enabled = -1;
+static __thread int g_tg_is_client;
+
+void thread_guard_set_client(void) { g_tg_is_client = 1; }
+
+void thread_guard_client_only(const char *what) {
+    if (g_tg_enabled < 0) g_tg_enabled = getenv("SC_THREADGUARD") != NULL;
+    if (!g_tg_enabled || g_tg_is_client) return;
+    static int reported[64];
+    static int nreported;
+    for (int i = 0; i < nreported; i++) if (reported[i] == (int)(intptr_t)what) return;   /* one per call site */
+    if (nreported < 64) reported[nreported++] = (int)(intptr_t)what;
+    log_warn("thread guard: %s was called off the client thread", what);
+}

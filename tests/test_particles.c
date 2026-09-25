@@ -5,7 +5,8 @@
  * Build (Git Bash, project root):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_particles.c src/particles.c \
  *     src/world.c src/region.c src/block.c src/mathx.c src/util.c src/compress.c src/zip.c src/png.c src/json.c \
- *     src/nbt.c src/blocks_liquids.c -o build/test_particles.exe -lopengl32 -lgdi32 -luser32
+ *     src/nbt.c src/blocks_liquids.c -Itools/deps/include -o build/test_particles.exe \
+ *     -lopengl32 -lgdi32 -luser32 -Ltools/deps/lib -lpng -lz
  *   (not src/datafix.c: datafix_process is stubbed below, and linking both duplicates it)
  */
 #include "../src/render.h"
@@ -43,6 +44,16 @@ static Entity *g_ents[4];
 static int g_ent_count;
 int world_entity_count(World *w) { return g_ent_count; }
 Entity *world_entity_at(World *w, int i) { return g_ents[i]; }
+int world_player_count(World *w) {
+    int n = 0;
+    for (int i = 0; i < g_ent_count; i++) n += g_ents[i]->kind == ENT_PLAYER;
+    return n;
+}
+Entity *world_player_at(World *w, int i) {
+    for (int k = 0; k < g_ent_count; k++)
+        if (g_ents[k]->kind == ENT_PLAYER && i-- == 0) return g_ents[k];
+    return 0;
+}
 Entity *world_entity_by_id(World *w, int id) {
     for (int i = 0; i < g_ent_count; i++) if (g_ents[i]->id == id) return g_ents[i];
     return 0;
@@ -104,6 +115,8 @@ void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
 void gen_find_spawn(ChunkGenerator *g, struct World *w, int *x, int *y, int *z) {}
 void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_warm_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_prewarm(void) {}
 void gen_create_bonus_chest(struct World *w) {}
 void nav_on_block_update(World *w, int x, int y, int z, BState old, BState s) {}
 /* world.c: save-side dependencies (data fixer, structure data files) */

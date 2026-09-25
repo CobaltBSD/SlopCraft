@@ -369,13 +369,27 @@ eating, and a bow drawn in one slot stays drawn when the player switches to anot
 
 \section{Using an item on a block}
 
-Right-clicking a block runs, in \src{player.c}, first the block's own activation (skipped when sneaking with
+Right-clicking a block first checks the build height, as
+\java{NetHandlerPlayServer.\allowbreak{}processTryUseItemOnBlock} does: at $y \ge 255$ on the top face, or $y \ge
+256$ on any other, the action bar shows ``Height limit for building is 256 blocks'' in red and nothing is placed.
+
+Past that it runs, in \src{player.c}, first the block's own activation (skipped when sneaking with
 something in either hand), then the entity-side item handler (\texttt{entity\_item\_use\_on\_block} in
 \src{mobs\_misc.c}: spawn eggs, leads, minecarts, paintings, item frames, armour stands, end crystals, firework
 rockets), and if that passes, \texttt{stack\_use\_on\_block} --- \java{ItemStack.onItemUse}. In creative mode the
 count and damage of the stack are restored afterwards, as \java{PlayerControllerMP.processRightClickBlock} does, so
 placing blocks never uses them up. The class hook returns 1 (success), 0 (pass) or $-1$ (fail) like
 \java{EnumActionResult}.
+
+A spectator takes none of that path. \java{PlayerInteractionManager.\allowbreak{}processRightClickBlock}'s spectator
+branch only offers the block to \java{EntityPlayerMP.displayGUIChest}, so a spectator's click opens a chest, trapped
+chest, furnace, brewing stand, beacon, hopper, dispenser, dropper or shulker box to look inside and does nothing at
+all on any other block. The lock is not checked, no stat, sound or chest lid follows, and a single container whose
+loot table has not been rolled yet answers \texttt{container.\allowbreak{}spectatorCantOpen} in red on the action
+bar rather than rolling it --- a double chest is not an \java{ILootContainer}, so it opens normally. The window that
+results is read-only: \java{processClickWindow}'s spectator branch drops every click and re-sends the contents. The
+same rule applies to entities (Chapter~\ref{ch:entities}): among 1.12.2's entities only the container minecarts are
+inventories, so a spectator can open a chest or hopper minecart and nothing else.
 
 \subsection{Block items}
 
@@ -1052,8 +1066,11 @@ A filled map is item 358 whose damage is the map id. Its data (\java{MapData}) i
 
 New ids come from \texttt{<world>/data/idcounts.dat}, an uncompressed compound with a short \texttt{map} holding the
 last id handed out (\java{World.getUniqueDataId}: the first map gets 0, every later one the stored value plus one); the
-file is rewritten on every allocation. The store is keyed by the save directory, so all dimensions share it as
-vanilla's global \java{MapStorage} does, and dirty maps are written with the world. The centre is
+file is rewritten on every allocation. The store hangs on the \java{World}, as vanilla's \java{World.mapStorage}
+does, and a \java{WorldServerMulti} is handed the overworld's, so every dimension of one save shares one
+\texttt{<world>/data}; dirty maps are written with the world. In single player the server's \java{WorldServer} and
+the client's \java{WorldClient} each keep their own, the first being the files on disk and the second whatever
+\java{SPacketMaps} has told it. The centre is
 \java{MapData.calculateMapCenter}: with $s = 128 \cdot 2^{\text{scale}}$, $\lfloor (x+64)/s\rfloor s + s/2 - 64$.
 
 Using an empty map creates a scale-0 map centred on the player with tracking on (\java{ItemMap.setupNewMap}); the

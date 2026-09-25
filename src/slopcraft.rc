@@ -1,0 +1,8 @@
+/* slopcraft.rc - Windows resources for build/slopcraft.exe: the executable's icon.
+ *
+ * slopcraft.ico is not in the repository. tools/gen/mkicon.sh generates it into build/ from vanilla's
+ * icons/icon_16x16.png and icons/icon_32x32.png (the pair Minecraft.setWindowIcon uses), found through the player's
+ * own asset index; the Makefile compiles this file with "windres -I build" only when its windows target found those
+ * assets and set RES_OBJ. The window's title-bar and taskbar icons are set at run time by platform_win32.c from the same two
+ * PNGs, and fall back to this resource (id 1) when the asset index lacks them. */
+1 ICON "slopcraft.ico"

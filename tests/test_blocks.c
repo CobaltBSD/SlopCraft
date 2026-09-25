@@ -2,19 +2,22 @@
  *
  * Covers the invariants a save file depends on (getStateFromMeta / getMetaFromState round-trips for every
  * registered block) plus hand-checked behaviour ported from the decompiled 1.12.2 client.
- * Uses a COPY of a save under build/testgame/saves (never 1.12.2/saves), opened read-only.
+ * World: flat_test, the generated superflat world declared in tests/testworlds.h, opened read-only - never
+ * 1.12.2/saves. It is created on demand; tools/testworlds.sh makes the whole of build/testgame.
  *
- * Build + run (Git Bash, project root, after ./build.sh):
+ * Build + run (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   mkdir -p build/tmp
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_blocks.c $(find build/obj -name "*.o" ! -name game.o) \
- *     build/tmp/game_nomain.o -o build/test_blocks.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_blocks.c $(find src -name "*.o" ! -name game.o) \
+ *     build/tmp/game_nomain.o -o build/test_blocks.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_blocks.exe ..
  */
 #include "../src/entity_internal.h"
 #include "../src/assets.h"
 #include "../src/tile_tick.h"
+#include "testworlds.h"
 #include "../src/crafting.h"
 #include <math.h>
 #include <stdlib.h>
@@ -1036,10 +1039,8 @@ int main(int argc, char **argv) {
     test_state_from_meta_defaults();
     test_full_block_flag();
 
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
-    World *w = world_open(dir, 0);
-    if (!w) { printf("cannot open %s\n", dir); return 1; }
+    World *w = testworld_open(root, "flat_test");
+    if (!w) return 1;
     w->read_only = 1;
     if (!w->info.game_rules) w->info.game_rules = nbt_new(TAG_COMPOUND, "GameRules");
     nbt_set_string(w->info.game_rules, "doMobSpawning", "false");

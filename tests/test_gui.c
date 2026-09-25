@@ -13,10 +13,11 @@
  *   with Locale merging, its %d rewrite and the unicode check, the tutorial steps (timings, SetSlot items, hit progress,
  *   survival only) and the SystemToast / TutorialToast queue. The scratch files go to build/tmp_test_gui.
  * Usage: test_gui [root]   (root = directory containing assets; default "..")
- * Build (Git Bash, project root, after ./build.sh):
+ * Build (Git Bash, project root, after make):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
- *     build/tmp/game_nomain.o -o build/test_gui.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && (cd build && ./test_gui.exe ..) */
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *     build/tmp/game_nomain.o -o build/test_gui.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_gui.exe ..) */
 #include "../src/gui_container.h"
 #include "../src/entity.h"
 #include "../src/assets.h"

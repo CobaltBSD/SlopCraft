@@ -1,0 +1,174 @@
+# SlopCraft dependency manifest - what tools/deps/fetch.sh downloads and what it must hash to.
+#
+# One record per library, in build order (libpng needs zlib, libvorbis needs libogg):
+#
+#	name  version  sha256  url  [directory]
+#
+# The optional fifth field is the directory the tarball unpacks to, when that is not "name-version". Only LuaJIT
+# needs it: its archive comes from a git forge and unpacks to LuaJIT-<commit>.
+#
+# The SHA-256 in this file is the authority. fetch.sh downloads the URL, hashes the bytes it got and refuses to
+# unpack anything that does not match, so changing a tarball upstream cannot change what gets built here without
+# this file changing too - and this file is in the repository, where a change to it shows up in the diff.
+#
+# WHAT THE HASHES ARE, AND WHAT THEY DO NOT PROVE
+#
+# Each hash below was copied by hand from the project's own published checksum list, and then confirmed against
+# the bytes actually downloaded on 2026-09-22. The lists:
+#
+#	zlib		https://zlib.net/              (the download page prints the SHA-256 beside each format)
+#	libpng		http://www.libpng.org/pub/png/libpng.html   ("SHA-256 checksums:")
+#	libogg		https://downloads.xiph.org/releases/ogg/SHA256SUMS
+#	libvorbis	https://downloads.xiph.org/releases/vorbis/SHA256SUMS
+#	libressl	https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/SHA256
+#
+# For zlib, libogg, libvorbis and libressl that list is served by the same host as the tarball, so on its own it
+# proves only that the download was not corrupted in transit - a host that served a bad tarball would serve a
+# matching bad hash. Three things narrow that gap, and none of them closes it completely:
+#
+#   1. GPG. zlib, libvorbis and libressl ship a detached signature, and fetch.sh checks it whenever gpg is
+#      installed. It fetches the signing key itself, by the fingerprint pinned below, into a keyring of its own
+#      under tools/deps/gnupg - from keyserver.ubuntu.com, falling back to keys.openpgp.org. Both are operated by
+#      neither zlib.net, Xiph nor OpenBSD, so for those three the check IS independent of the host that served
+#      the tarball. A signature made by any key other than the one pinned here is a hard failure, not a warning:
+#      a "Good signature" from a key nobody vouched for would prove nothing. Verified on 2026-09-22:
+#
+#		zlib-1.3.2.tar.gz.asc		5ED46A6721D365587791E2AA783FCD8E58BCAFBA  Mark Adler
+#		libvorbis-1.3.7.tar.gz.asc	B7B00AEE1F960EEA0FED66FB9259A8F2D2D44C84  Ralph Giles (Xiph.Org)
+#		libressl-4.3.2.tar.gz.asc	6F67522EC596C025B24549911FFAA0B24B708F96  Brent Cook (LibreSSL)
+#
+#      Two footnotes. The LibreSSL fingerprint is a signing subkey of Brent Cook's primary key
+#      A1EB079B8D3EB92B4EBD3139663AF51BD5E4D8D5, which is what a keyserver returns and what gpg reports as having
+#      made the signature - pinning the subkey is the tighter of the two. And the Xiph and LibreSSL keys have
+#      since expired. An expired key is not a revoked one: each signature was made while its key was valid, and
+#      gpg still reports the signature itself as good. fetch.sh accepts those two and says so rather than
+#      reporting them as unqualified passes.
+#
+#      libogg 1.3.6 is signed by nobody - Xiph stopped shipping .asc files for libogg after 1.3.4 - so there is
+#      no signature to check, only the two hosts below.
+#
+#   2. Two hosts. libpng is the good case by accident: libpng.org publishes the checksum and SourceForge serves
+#      the tarball, so the hash really does come from somewhere else. libogg, which has no signature at all, was
+#      cross-checked by hand against the identical tarball GitHub serves from the xiph/ogg release page
+#      (https://github.com/xiph/ogg/releases/download/v1.3.6/libogg-1.3.6.tar.gz): same 64 hex digits, different
+#      operator. fetch.sh does not repeat that check - it is recorded here as something a reviewer can redo.
+#
+#   3. None of this says the upstream source is free of bugs or of a backdoor committed years ago. It says the
+#      bytes built here are the bytes those five projects published, and that a later silent substitution would
+#      have to get past this file first.
+#
+# To move to a new upstream version: change the version, the URL and the SHA-256 here, in one commit, with the
+# new hash taken from the project's published list - then delete tools/deps/lib and re-run "make deps".
+
+zlib      1.3.2   bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16  https://zlib.net/zlib-1.3.2.tar.gz
+libpng    1.6.58  8c9b05b675ca7301a458df2c2e46f26e1d41ff36b8863f8c33530bc58c2e6225  https://download.sourceforge.net/libpng/libpng-1.6.58.tar.gz
+libogg    1.3.6   83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638  https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.gz
+libvorbis 1.3.7   0e982409a9c3fc82ee06e08205b1355e5c6aa4c36bca58146ef399621b0ce5ab  https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz
+libressl  4.3.2   edf01aee24c65d69e6a9efcb9d44bcda682ff9d4f3bbbd95e794e1dfa90847b5  https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.3.2.tar.gz
+luajit    2.1.1788856981  6e5fec07750add912e7c3eae0c194d24cd6d023714e1f04a0298a5b4819e4457  https://github.com/LuaJIT/LuaJIT/archive/c6ffc141a8762b41703f9287d63d93622a13dd8f.tar.gz  LuaJIT-c6ffc141a8762b41703f9287d63d93622a13dd8f
+
+# LuaJIT is the odd one out, and the pin above is weaker than the other five. It is worth saying why rather than
+# letting it look like the rest.
+#
+# LuaJIT stopped shipping release tarballs after 2.1.0-beta3 in 2017; https://luajit.org/download.html now says
+# only "LuaJIT is only made available as source code from a git repository", publishes no tarball, no checksum
+# list and no signature, and luajit.org/download/ returns 404 for every archive name it used to serve. There is
+# therefore nothing upstream to check a download against. What the record above pins instead:
+#
+#   * the git commit c6ffc141a8762b41703f9287d63d93622a13dd8f (v2.1 branch, 2026-09-08). A git commit id is a
+#     hash of the tree it names, so this identifies the source itself, independently of who serves it - anyone
+#     can run "git clone https://luajit.org/git/luajit.git && git checkout c6ffc14" and compare.
+#   * the SHA-256 of the source archive GitHub generates for that commit, confirmed on 2026-09-23 against both
+#     spellings of the URL (github.com/.../archive/<sha>.tar.gz and codeload.github.com/.../tar.gz/<sha>).
+#
+# What that does NOT prove: GitHub generates these archives on the fly, and although it has kept them
+# byte-stable for years it has never promised to. If this hash ever stops matching, do not assume an attack -
+# check the unpacked tree against the git commit first, and only then update the hash here. And the commit id
+# came from GitHub's API in the first place, so the two checks are not as independent as they look; the way to
+# close that is to fetch the commit from luajit.org's own git and compare, which a reviewer can do and this
+# script does not.
+#
+# This is exactly why LuaJIT is the one optional dependency (see the Makefile's REQUIRE fragment): a build
+# without it is a supported build, and no vanilla behaviour depends on it.
+#
+# HOW IT IS BUILT, AND WHY THE BRANCH-TRACKING FLAG IS THERE
+#
+# fetch.sh passes XCFLAGS=-DLUAJIT_ENABLE_CET_BR whenever the compiler is already generating branch-protected
+# code (it asks: __CET__ & 1 on x86, __ARM_FEATURE_BTI_DEFAULT & 1 on arm64), and passes nothing otherwise. That
+# flag is what makes LuaJIT put landing pads - endbr64, bti - at the targets of the indirect branches in its
+# assembly interpreter and in the machine code its JIT emits. It is off by default upstream because it costs
+# interpreter speed on every x64 CPU whether or not the feature is enforced (src/lj_arch.h says so in as many
+# words), which is why it has to be asked for.
+#
+# Without it, LuaJIT dies with SIGILL the first time it is entered on a system that enforces hardware
+# branch-target control-flow integrity - OpenBSD has done so in userland since 7.4, IBT on amd64 and BTI on
+# arm64 - and since that first entry is inside luaL_newstate, the client would fail during startup. The commit
+# pinned above is new enough to have the support: it is the same commit OpenBSD's lang/luajit port tracks, and
+# that port builds it with exactly this flag on amd64 and aarch64, which is how it was able to stop marking all
+# eleven of its consumers USE_NOBTCFI. The client also checks at run time and turns the Lua layer off rather
+# than dying if it finds a LuaJIT without the pads - see src/mod_lua.c and docs/manual ch. 2.
+
+# ---------------------------------------------------------------------------------------------------------------
+# MESA FOR WINDOWS - A THIRD-PARTY BINARY. NOT BUILT HERE. NOT FETCHED UNLESS ASKED FOR BY NAME.
+#
+# Everything above this line is source code that tools/deps/fetch.sh compiles on this machine with the same
+# compiler as the client. These two records are not. They are archives of DLLs that somebody else compiled, on
+# their machine, with their toolchain, and the only thing this file can do about that is pin exactly which bytes
+# are acceptable and be honest about what that is worth.
+#
+# What they are for (both optional; "make deps" does not fetch them and nothing in the client needs them):
+#
+#   * "make tty" on Windows then draws through Mesa - a real, conformant OpenGL - instead of src/gl_soft.c, this
+#     tree's own rasteriser. Mesa's Windows build does ship EGL and it does support EGL_MESA_platform_surfaceless
+#     with a desktop GL context, so src/gl_egl.c compiles and runs there unchanged.
+#   * the ordinary windowed build can be run on llvmpipe with no GPU driver involved, by putting Mesa's
+#     opengl32.dll beside the executable.
+#
+# WHAT THE HASHES PROVE, AND WHAT THEY CERTAINLY DO NOT
+#
+# They prove one thing: that the file downloaded is byte for byte the file that was downloaded from that URL on
+# 2026-09-23 and tested against this tree. A substitution after the fact - a compromised release, a re-uploaded
+# asset, a proxy in the middle - changes the hash and fetch.sh deletes the download and stops.
+#
+# They do not prove:
+#
+#   1. that the binary was built from the Mesa source it claims to be. Nobody outside mesa-dist-win can check
+#      that. The build is not reproducible, there is no attestation, and the archives are made on a maintainer's
+#      own machine. Running it means trusting that maintainer and their machine, in the same way that installing
+#      a distribution package does - which is the usual arrangement for a binary, and is exactly the arrangement
+#      the rest of this file was written to avoid.
+#   2. anything by a second party, because unlike zlib, libvorbis and LibreSSL there is no signature to check,
+#      and unlike libpng the checksum does not come from a different host - the project publishes no checksums at
+#      all. The hashes below were computed here, from the downloaded files, and nothing upstream corroborates
+#      them. That is strictly weaker than every other record in this file.
+#   3. that the DLLs are free of anything unpleasant. They are about 80MB of machine code, most of it LLVM, and
+#      nothing here reads it.
+#
+# So: it is pinned, it is reproducible in the weak sense that everyone gets the same bytes, it is checked on every
+# download, and it is a binary from the internet. A user who does not want that should simply never run
+# "sh tools/deps/fetch.sh mesa" - the tree has no other use for it, "make tty" falls back to src/gl_soft.c and
+# says so, and "make" and "make windows" never look at tools/deps/mesa at all. To get rid of it after the fact:
+# "rm -rf tools/deps/mesa tools/deps/.built-mesa" and delete build/mesa.
+#
+# Version 26.2.1 is mesa-dist-win's build of Mesa 26.2.1 (git-da14d65e44) with LLVM 22.1.8, the mingw-w64 flavour
+# rather than the MSVC one - the same ABI family as the bundled toolchain, and the one whose devel archive ships
+# mingw import libraries (libEGL.dll.a, opengl32.dll.a) rather than MSVC .lib files.
+#
+# Two archives, one release: "devel" is 1MB of headers and import libraries, "release" is 57MB of DLLs of which
+# four are installed. Both are .7z, which is the only format that project publishes; tools/deps/un7z.py reads it.
+#
+#   the release page      https://github.com/pal1000/mesa-dist-win/releases/tag/26.2.1
+#   what Mesa 26.2.1 is   https://docs.mesa3d.org/relnotes/26.2.1.html
+
+mesa         26.2.1
+mesa-devel   26.2.1  e4aad15f50ca12914d0e3e5c191f5ea006d5f1a042690cebfe2d85cc56eafe72  https://github.com/pal1000/mesa-dist-win/releases/download/26.2.1/mesa3d-26.2.1-devel-mingw.7z
+mesa-release 26.2.1  cbc2679d25a513ce02c79957f3c3eb9061ccf286dfd6495388687dc8a445964e  https://github.com/pal1000/mesa-dist-win/releases/download/26.2.1/mesa3d-26.2.1-release-mingw.7z
+
+# The detached signatures, for the three that have one. Same order of fields, minus the version: the URL is
+# fetched next to the tarball and checked against the pinned fingerprint.
+#
+#	sig  name  fingerprint  url
+
+sig zlib      5ED46A6721D365587791E2AA783FCD8E58BCAFBA  https://zlib.net/zlib-1.3.2.tar.gz.asc
+sig libvorbis B7B00AEE1F960EEA0FED66FB9259A8F2D2D44C84  https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.gz.asc
+sig libressl  6F67522EC596C025B24549911FFAA0B24B708F96  https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-4.3.2.tar.gz.asc

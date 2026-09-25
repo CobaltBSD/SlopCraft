@@ -2,11 +2,12 @@
  * a hand-built entity set in an in-memory flat world (dir "" = nothing is written), CommandBase number / coordinate /
  * block-state parsing and the vanilla chat output (translation keys, red errors, usage wrapping) of the commands.
  * Usage: test_commands [root]   (root = directory containing assets; default "..")
- * Build (Git Bash, project root, after ./build.sh):
+ * Build (Git Bash, project root, after make):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_commands.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
- *     build/tmp/game_nomain.o -o build/test_commands.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && (cd build && ./test_commands.exe ..) */
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_commands.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *     build/tmp/game_nomain.o -o build/test_commands.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_commands.exe ..) */
 #include "../src/commands.h"
 #include "../src/gui.h"
 #include "../src/entity.h"
@@ -14,6 +15,7 @@
 #include "../src/advancements.h"
 #include "../src/scoreboard.h"
 #include "../src/net.h"
+#include "../src/server.h"
 #include "../src/stats.h"
 #include "../src/entity_internal.h"
 #include <stdio.h>
@@ -323,6 +325,15 @@ static void test_commands(void) {
     CHECK("/testforblock", !strcmp(run("testforblock 10 4 10 dirt"), "Successfully found the block at 10, 4, 10"), "%s", last());
     CHECK("/testforblock wrong block", !strcmp(run("testforblock 10 4 10 stone"), RED "The block at 10, 4, 10 is Dirt (expected: Stone)"), "%s", last());
     CHECK("/testforblock wrong data", !strcmp(run("testforblock 10 4 10 dirt 2"), RED "The block at 10, 4, 10 had the data value of 0 (expected: 2)"), "%s", last());
+    /* Block.getLocalizedName (Block.java:749) is the block's own tile.<key>.name, not its item's - a block with no
+     * ItemBlock (Item.getItemFromBlock -> Items.AIR) must not be named "Air" here - except in the thirteen classes
+     * that override it with a key of their own, and except where the language file has no such key at all, which
+     * I18n.translateToLocal leaves untranslated. */
+    CHECK("/testforblock names a block with no item", !strcmp(run("testforblock 10 4 10 cauldron"), RED "The block at 10, 4, 10 is Dirt (expected: Cauldron)"), "%s", last());
+    CHECK("/testforblock names a repeater (BlockRedstoneRepeater override)", !strcmp(run("testforblock 10 4 10 unpowered_repeater"), RED "The block at 10, 4, 10 is Dirt (expected: Redstone Repeater)"), "%s", last());
+    CHECK("/testforblock names an iron door (BlockDoor override)", !strcmp(run("testforblock 10 4 10 iron_door"), RED "The block at 10, 4, 10 is Dirt (expected: Iron Door)"), "%s", last());
+    CHECK("/testforblock names stone (BlockStone override)", !strcmp(run("testforblock 10 4 10 stone"), RED "The block at 10, 4, 10 is Dirt (expected: Stone)"), "%s", last());
+    CHECK("/testforblock leaves a key the language file lacks alone", !strcmp(run("testforblock 10 4 10 bed"), RED "The block at 10, 4, 10 is Dirt (expected: tile.bed.name)"), "%s", last());
     CHECK("/clone", !strcmp(run("clone 10 4 10 12 6 12 20 4 20"), "27 blocks cloned") && BS_ID(world_get_state(w, 20, 4, 20)) == 3 && world_is_air(w, 21, 5, 21), "%s", last());
     CHECK("/testforblocks equal", !strcmp(run("testforblocks 10 4 10 12 6 12 20 4 20"), "27 blocks compared"), "%s", last());
     run("setblock 21 5 21 stone");
@@ -394,7 +405,31 @@ static void test_commands(void) {
     CHECK("/help 1 header (50 commands: 8 pages)", strstr(run("help"), "Tip: Use the <tab> key") != NULL && strstr(line_back(8), "--- Showing help page 1 of 8") != NULL, "%s", line_back(8));
     CHECK("/help give", !strcmp(run("help give"), RED "Usage: /give <player> <item> [amount] [data] [dataTag]"), "%s", last());
     CHECK("/help 99", !strcmp(run("help 99"), RED "The number you have entered (99) is too big, it must be at most 8"), "%s", last());
-    CHECK("/publish (no LAN server)", !strcmp(run("publish"), "Unable to host local game"), "%s", last());
+    /* CommandPublishLocalServer: single player is already running an IntegratedServer (server.h), and shareToLAN
+     * only opens its listening socket on a free port. Running it twice reports the port that is already open, and
+     * the server is stopped again so the rest of the suite is not listening on a socket. */
+    {
+        char err[256] = "", first[256];
+        WorldSettings pws = {0};
+        pws.seed = 42;
+        pws.game_type = 1;
+        pws.allow_commands = 1;
+        pws.generator = "flat";
+        pws.generator_options = "";
+        Game pg;
+        memset(&pg, 0, sizeof pg);
+        snprintf(pg.game_dir, sizeof pg.game_dir, "build/cmdtest");
+        int started = server_start_split(&pg, "build/cmdtest/pubworld", "pub", &pws, err, sizeof err) == 0;
+        CHECK("publish: the integrated server is running", started, "%s", err);
+        if (started) {
+            snprintf(first, sizeof first, "%s", run("publish"));
+            CHECK("/publish opens the integrated server's socket",
+                  strstr(first, "Local game hosted on port ") != NULL && g_server.port != 0, "%s", first);
+            CHECK("/publish again reports the same port", !strcmp(run("publish"), first), "%s", last());
+            server_stop();
+            CHECK("/publish then server_stop", !server_is_running(), "%d", server_is_running());
+        }
+    }
     CHECK("/help nope", !strcmp(run("help nope"), RED "Unknown command. Try /help for a list of commands"), "%s", last());
 
     /* spawn points, world border, stats, locate, particle, playsound, function, recipes, advancements */

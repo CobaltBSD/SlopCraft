@@ -16,6 +16,14 @@ void  gen_destroy(ChunkGenerator *g);
 /* Generates terrain for a chunk (ChunkGenerator.generateChunk), NOT populated. Returns malloc'd Chunk
  * with sections, biomes filled; heightmap/light computed by the caller. */
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz);
+/* The structure-start warm-up that ChunkGenerator*.generateChunk does inline. Call it immediately before
+ * gen_generate_chunk, on the thread that owns the world: it mutates the shared structure maps, reads live chunks
+ * and touches the structure data files, none of which is safe on a worker. */
+void  gen_warm_structures(ChunkGenerator *g, struct World *w, int cx, int cz);
+/* Force every lazy init the generator path has (biome registry, simplex constants, light tables, the data fixer,
+ * region.c's mutexes) on the calling thread. gen_create calls it; call it directly before starting any worker that
+ * will generate, so no worker is ever the first to touch one of them. */
+void  gen_prewarm(void);
 /* Chunk.populate(IChunkProvider, IChunkGenerator) logic: called after chunk (cx,cz) is loaded; populates
  * any chunk in the 2x2 neighbourhoods that now has all neighbours loaded and is not terrain_populated. */
 void  gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz);
@@ -36,6 +44,7 @@ int   structs_find_nearest(ChunkGenerator *g, struct World *w, const char *name,
  * already in the structure map. getPossibleCreatures uses these; structs_find_nearest is the outward scan behind
  * /locate and the eye of ender and is far too slow to call per spawn attempt. */
 int   structs_position_in_structure(ChunkGenerator *g, struct World *w, const char *name, int x, int y, int z);
+int   structs_inside_structure(ChunkGenerator *g, struct World *w, const char *name, int x, int y, int z); /* isInsideStructure: within a component */
 int   structs_is_swamp_hut(ChunkGenerator *g, struct World *w, int x, int y, int z);
 /* [entities] The same with World.findNearestStructure's findUnexplored (EntityVillager.TreasureMapForEmeralds): a
  * candidate whose chunk generated(w, cx, cz) reports as already generated is skipped (spaced structures only), and

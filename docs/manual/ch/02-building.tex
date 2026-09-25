@@ -3,8 +3,9 @@
 
 \section{Requirements}
 
-The build needs a C99 compiler and, on Unix, the X11 and OpenGL development files plus an audio library. There are no
-other dependencies: every format the client reads is decoded by code in \src{src/}.
+The build needs a C99 compiler; on Unix the X11 and OpenGL development files plus an audio library; and, on every
+platform, the four system libraries of \S\ref{sec:syslibs} --- zlib, OpenSSL or LibreSSL, libpng and
+libogg/libvorbis. There are no others: everything else the client reads is decoded by code in \src{src/}.
 
 \begin{longtable}{@{}lll@{}}
 \toprule
@@ -18,17 +19,385 @@ Windows               & WGL                             & \texttt{waveOut}, \tex
 \bottomrule
 \end{longtable}
 
-\section{OpenBSD}
+\section{make}
+
+There is no build script and no configure step: \texttt{make} alone builds the client on every supported system.
 
 \begin{lstlisting}
-./build.sh            # produces build/slopcraft
+make                  # build/slopcraft, or build/slopcraft.exe on Windows
+make -j8              # eight jobs; plain make already runs one job per CPU
+make headless         # build/slopcraft-headless: no window system, no GL
+make tty              # build/slopcraft-tty: no window system either, but a picture
+make forge            # the same client plus the optional Forge layer (Chapter 19); needs a JDK
+make clean
+make docs             # the manual; not part of the default target
 \end{lstlisting}
 
-OpenBSD's \texttt{make} is not GNU make, and the \src{Makefile} uses GNU constructs. \src{build.sh} therefore uses
-\texttt{gmake} when it is installed and otherwise compiles the sources directly, in parallel, with no make at all.
-With gmake available, \texttt{gmake} works too, and \texttt{gmake AUDIO=alsa} forces the ALSA backend.
+The \src{Makefile} is strictly POSIX --- no conditionals, no wildcards, no \texttt{\$(shell)}, none of GNU make's
+functions, no pattern rules and no \texttt{\$\textasciicircum} --- so OpenBSD's own \texttt{make} builds it, and so
+does GNU make or the mingw32-make that comes with the bundled Windows toolchain. What POSIX make cannot do is work
+out which front end to build. What it can do is run shell: a recipe is shell, so the default target looks at
+\texttt{uname}, picks the front end, and re-runs make on the plain \texttt{exe} target with the macros set. Naming
+a front end skips the detection:
 
-The build picks up OpenBSD specifics automatically:
+\begin{lstlisting}
+make windows          # WGL + waveOut
+make linux            # Xlib + GLX + ALSA   (make freebsd is the same)
+make openbsd          # Xlib + GLX + sndio  (make netbsd is the same)
+\end{lstlisting}
+
+\noindent Every macro can be overridden on the command line, and the override is passed through to the second make
+untouched; only the ones left alone are filled in by the detection:
+
+\begin{lstlisting}
+CC              the compiler (cc; clang or gcc on a Windows without cc)
+CFLAGS          warnings, optimisation, -Isrc; not platform specific
+PLATFORM_OBJ    src/platform_x11.o, src/platform_win32.o, or the two
+                objects of the headless front end below
+AUDIO_OBJ       src/audio_sndio.o, src/audio_alsa.o or src/audio_win32.o
+PLATFORM_LIBS   the link libraries and -L paths for that combination
+OSFLAGS         extra compiler flags: include paths, feature-test macros
+EXE             the executable (Windows appends .exe when the name has none)
+LIBFLAGS        the -I of the required system libraries below;
+                empty means "look for them"
+LIBLIBS         their link flags; empty means the same
+RES_OBJ         Windows only: the resource object with the executable's icon
+WINDRES         the resource compiler that builds it
+\end{lstlisting}
+
+\noindent \texttt{make CC=gcc} builds with gcc, and \texttt{AUDIO=alsa make} forces the ALSA backend on a system
+that would otherwise pick sndio (\texttt{make AUDIO\_OBJ=src/audio\_alsa.o PLATFORM\_LIBS='...'} is the long way).
+Running \texttt{make exe} with all of the macros set builds exactly one front end with no detection and no
+recursion at all.
+
+Objects are built beside their sources rather than under \src{build/obj}, because a POSIX inference rule cannot put
+them anywhere else; the headless tests link \texttt{\$(find src -name '*.o')} for the same reason. Every object
+depends on every header, so touching a header rebuilds the tree and touching one source rebuilds one object.
+
+\section{Required system libraries}
+\label{sec:syslibs}
+
+Four modules are built on a system library and require it. There is no second implementation of any of them in
+the tree, and nothing is vendored: the build links what the system provides.
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Library & Module & What it does \\
+\midrule
+zlib                 & \src{compress.c}    & DEFLATE, in both directions \\
+OpenSSL / LibreSSL   & \src{net\_crypto.c} & the bignum, PKCS\#1 padding and DER of the login RSA \\
+libpng               & \src{png.c}         & the PNG decoder and encoder \\
+libogg + libvorbis   & \src{vorbis.c}      & the Ogg reader and Vorbis decoder \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The case for each is different. zlib is the \emph{faithful} choice rather than a convenience: vanilla's
+\java{java.util.zip.Deflater} is zlib, so linking the real library reproduces the bytes vanilla writes to region
+files and \texttt{level.dat} by construction rather than by porting \texttt{deflate\_slow} and hoping
+(\S\ref{sec:compression}). \src{net\_crypto.c} and \src{png.c} are the security cases: both run on bytes somebody
+else chose --- a server's public key, an image out of a resource pack --- and both used to do their own parsing
+and their own allocation sizing. \src{vorbis.c} is the same argument applied to the \texttt{.ogg} files inside a
+resource pack, and it was also the largest of the four by some way. What stayed hand-written in
+\src{net\_crypto.c} is SHA-1 and AES-128 in CFB8: straight-line transforms over fixed-size buffers with no
+parsing and no attacker-chosen length, checked against the FIPS 180-4 and FIPS 197 known answers.
+
+Finding them is not a configure step; it is part of the default target's recipe, which is shell. For each library
+it asks \texttt{pkg-config} when there is one --- except on Windows once \src{tools/deps} exists, where that tree
+wins outright, so an MSYS2 \texttt{pkg-config} on the search path cannot quietly substitute its MSVCRT builds for
+the UCRT ones \texttt{make deps} compiled --- otherwise it works through the spellings its link flags go by, and
+either way it compiles \emph{and links} a two-line probe with the same compiler and the same platform flags the
+client is about to be built with --- so a cross build, or an OpenBSD whose ports live under \texttt{/usr/local},
+answers for itself. What it linked is printed once:
+
+\begin{lstlisting}
+$ make
+make: system libraries: -lz -lcrypto -lpng -lz -lvorbisfile -lvorbis -logg -lm
+\end{lstlisting}
+
+\noindent and it becomes part of the \src{build/.mode} stamp (\S\ref{sec:headlessbuild}), so changing the answer
+rebuilds the tree rather than linking objects compiled against two different sets of headers. A library that will
+not probe stops the build with a message naming it and saying where to get it: \texttt{make deps} on Windows,
+which fetches and builds all four into \src{tools/deps/}\{\texttt{include},\texttt{lib}\}, or the system package
+elsewhere (\texttt{apt install zlib1g-dev libssl-dev libpng-dev libvorbis-dev}; \texttt{pkg\_add png libvorbis}
+on OpenBSD, where zlib and LibreSSL are in base). Setting the macros by hand skips the search entirely:
+
+\begin{lstlisting}
+make LIBFLAGS=-I/opt/include \
+     LIBLIBS='-L/opt/lib -lz -lcrypto -lpng -lvorbisfile -lvorbis -logg'
+\end{lstlisting}
+
+\noindent The tests link the same libraries; each one's header comment carries its own build command, and on
+Windows those name \texttt{-Itools/deps/include} and \texttt{-Ltools/deps/lib}. No library's code is copied into
+this repository, so their licences apply to a binary that links them and not to these sources; \src{NOTICE} says
+so.
+
+\subsection{make deps, and why only on Windows}
+\label{sec:makedeps}
+
+Linux, FreeBSD, OpenBSD and NetBSD all ship these four, two of them in base on OpenBSD. There \texttt{make deps}
+is the wrong answer and the package manager is the right one; it would otherwise build a second private copy of
+libraries the system already has, which the probe would not even reach, because it finds the system ones first.
+
+Windows has no package manager to ask, and the bundled llvm-mingw toolchain carries none of the four, so
+\texttt{make deps} builds them. It runs \src{tools/deps/fetch.sh}, which fetches the five tarballs named in
+\src{tools/deps/manifest.txt} and builds each from source \emph{with the same bundled clang that is about to link
+the client}, installing into \src{tools/deps/include} and \src{tools/deps/lib}:
+
+\begin{lstlisting}
+make deps          # once; ten minutes or so from nothing
+make deps-clean    # remove tools/deps/{src,build,include,lib,gnupg}
+\end{lstlisting}
+
+\noindent Of those ten minutes, six are compiling --- five of them LibreSSL --- and the rest is fetching 50MB of
+tarballs; re-running when everything is already built takes ten seconds and builds nothing, because each library
+is stamped with the version it was built at and skipped until \src{manifest.txt} names a different one.
+
+Source rather than a prebuilt MSYS2 or vcpkg package for two reasons. A prebuilt binary has to be taken
+on trust, where a source tree can be read; and it was linked by some other toolchain, where anything built here
+has by construction the ABI of the compiler that will link it. libpng's own \texttt{pngtest} is run before libpng
+is installed, against the zlib built one step earlier, so the two are known to agree. LibreSSL rather than
+OpenSSL because its CMake build needs only \texttt{cmake} and \texttt{make}, while OpenSSL's Configure wants Perl
+and a build system of its own; the client links only \texttt{libcrypto}, where the two libraries' API is the same.
+
+Everything is built \emph{static}. \src{build/slopcraft.exe} therefore contains this code and imports nothing but
+the Windows system DLLs --- no \texttt{zlib1.dll}, no \texttt{libpng16-16.dll}, no MinGW runtime to ship beside
+it, which \texttt{llvm-readobj --coff-imports} will confirm.
+
+An MSYS2 or vcpkg tree already on \texttt{PATH} is found by the probe and used instead, which makes
+\texttt{make deps} unnecessary --- but the environment matters. The bundled toolchain targets \textbf{UCRT}
+(\texttt{x86\_64-w64-windows-gnu}), while MSYS2's \texttt{mingw64} packages are built against the older MSVCRT.
+Linking those into a UCRT executable mixes two C runtimes, and that does not reliably fail at link time: it goes
+wrong later, around \texttt{FILE *}, \texttt{errno} and anything carrying a file descriptor across the boundary.
+The \texttt{mingw-w64-ucrt-x86\_64-*} packages are the matching ones. \texttt{make deps} avoids the question
+altogether by compiling every library with the compiler that is going to link it.
+
+\subsection{What the download is checked against}
+
+\src{tools/deps/manifest.txt} pins an exact SHA-256 for every tarball, transcribed from the project's own
+published checksum list, and \src{fetch.sh} deletes and refuses to unpack anything that hashes differently. The
+point is less the hash than \emph{where it lives}: the manifest is in the repository, so a tarball quietly
+replaced upstream cannot change what is built here without a diff that a reviewer sees.
+
+Three of the five --- zlib, libvorbis and LibreSSL --- also publish a detached GPG signature, and \src{fetch.sh}
+checks it when \texttt{gpg} is installed, against the key fingerprint pinned in the manifest; a good signature
+from a key nobody pinned is refused, since it would prove nothing. For those three the check really is
+independent, because \src{fetch.sh} fetches the key by that fingerprint from a public keyserver ---
+\texttt{keyserver.ubuntu.com}, falling back to \texttt{keys.openpgp.org} --- and neither is operated by zlib.net,
+Xiph or OpenBSD. It goes into a keyring of the script's own under \src{tools/deps/gnupg}, never the caller's. Two
+of the three keys have since expired, which is not the same as revoked: each signature was made while its key was
+valid, and the script reports that rather than passing it off as an unqualified pass.
+
+Where it is weaker, the manifest says so. libogg 1.3.6 is signed by nobody, and its checksum list is served by
+the same host as the tarball --- so for that one the hash alone shows only that the download was not corrupted in
+transit, and the manifest records instead a by-hand cross-check against the byte-identical copy GitHub serves
+from the \texttt{xiph/ogg} release page. libpng is the accidental good case: libpng.org publishes the checksum
+and SourceForge serves the file. And none of it says anything about whether the upstream source is itself sound.
+
+\subsection{The one prebuilt thing: Mesa for Windows}
+\label{sec:depsmesa}
+
+Everything above is source that is compiled here. There is exactly one exception, it is opt-in, and it is not
+part of \texttt{make deps}:
+
+\begin{lstlisting}
+sh tools/deps/fetch.sh mesa       # about 90 seconds, 58MB downloaded
+sh tools/deps/fetch.sh mesa-dlls DIR   # copy the DLLs beside an executable in DIR
+\end{lstlisting}
+
+\noindent It downloads two archives from one release of the mesa-dist-win project
+(\texttt{github.com/pal1000/mesa-dist-win}) --- the \texttt{devel} one for the EGL headers and the mingw import
+libraries, the
+\texttt{release} one for the DLLs --- verifies both against SHA-256s pinned in \src{manifest.txt} exactly as the
+five tarballs are, and installs \texttt{libEGL.dll}, \texttt{opengl32.dll}, \texttt{libgallium\_wgl.dll} and
+\texttt{dxil.dll} plus \texttt{libEGL.dll.a}, \texttt{opengl32.dll.a} and \texttt{EGL/}, \texttt{KHR/} under
+\src{tools/deps/mesa}. The GL headers are deliberately not installed: \texttt{<GL/gl.h>} keeps coming from the
+toolchain, so linking EGL changes which driver draws and nothing else. What it enables is
+\S\ref{sec:ttygl}'s EGL path on Windows, and a windowed build that runs with no GPU driver at all
+(\S\ref{sec:runmesa}).
+
+The archives are \texttt{.7z}, which is all that project publishes, and Git Bash has no 7-Zip while Windows' own
+\texttt{bsdtar} reports ``LZMA codec is unsupported''. \src{tools/deps/un7z.py} reads them with nothing but the
+Python standard library: \texttt{lzma} does LZMA, LZMA2 and the branch filters, and the one coder it does not
+have --- BCJ2, 7-Zip's four-stream x86 branch converter --- is decoded in the script. Every file it writes is
+checked against the CRC32 the archive carries for it.
+
+\textbf{What this pin proves, and what it does not.} It proves that the bytes fetched are the bytes fetched here
+on 2026-09-23 and tested against this tree, and that a later substitution stops the download rather than
+silently changing what runs. It does not prove the DLLs were built from the Mesa source they claim to be: the
+build is not reproducible, there is no attestation, and mesa-dist-win publishes neither checksums nor signatures
+of its own --- so unlike zlib, libvorbis and LibreSSL, whose signatures are checked against a key fetched from a
+keyserver rather than from the download host, nothing here is corroborated by a second party. This is a binary
+from the internet, pinned. Opting out is not running that command: no target looks for \src{tools/deps/mesa}
+unless it is there, \texttt{make tty} falls back to \src{src/gl\_soft.c} and says so in one line, and
+\texttt{rm -rf tools/deps/mesa tools/deps/.built-mesa build/mesa} undoes it.
+
+\section{The headless front end}
+\label{sec:headlessbuild}
+
+\begin{lstlisting}
+make headless         # build/slopcraft-headless (.exe on Windows)
+\end{lstlisting}
+
+\noindent A fourth front end, beside the three windowed ones: the same client with
+\texttt{PLATFORM\_OBJ='src/platform\_headless.o src/gl\_null.o'}, \texttt{OSFLAGS} carrying
+\texttt{-Isrc/headless -DSC\_HEADLESS}, and \texttt{PLATFORM\_LIBS} holding the audio library and nothing else ---
+no \texttt{user32}, \texttt{gdi32} or \texttt{opengl32}, no \texttt{-lX11} and no \texttt{-lGL}. The
+\texttt{-Isrc/headless} is what makes that possible: \texttt{<GL/gl.h>} then resolves to \src{src/headless/GL/gl.h},
+the generated header in which the GL API is inline no-ops plus the few dozen calls \src{src/gl\_null.c} implements
+for real. The binary needs no display server and is meant for tests and scripted runs; what it can and cannot do is
+\S\ref{sec:headless}.
+
+Because objects live beside their sources, there is one \src{src/world.o} for the whole tree, and the headless
+front end compiles it differently from the windowed ones. Each front end therefore stamps \src{build/.mode} and
+clears the objects when the stamp it finds is not its own, so alternating between \texttt{make} and
+\texttt{make headless} costs a full rebuild and never a binary made of both. (\texttt{make exe}, where the caller
+passes every macro by hand, is not stamped: the objects are then the caller's business.) The tests that link
+\texttt{src/*.o} want the windowed objects, so run \texttt{make} again before them.
+
+\section{The terminal front end}
+\label{sec:ttybuild}
+
+\begin{lstlisting}
+make tty              # build/slopcraft-tty (.exe on Windows)
+\end{lstlisting}
+
+\noindent A fifth front end, and the second that needs no display server --- but this one draws.
+\texttt{PLATFORM\_OBJ} is \texttt{src/platform\_tty.o} plus an OpenGL, \texttt{OSFLAGS} carries
+\texttt{-DSC\_TTY}, and \texttt{PLATFORM\_LIBS} holds the audio library and whatever that OpenGL needs.
+\texttt{-DSC\_TTY} turns on \flag{--tty-mode}, \flag{--tty-size} and \flag{--tty-render} in \src{src/game.c}.
+What the binary can and cannot draw is \S\ref{sec:tty}.
+
+\subsection{Which OpenGL: EGL first, the rasteriser where there is none}
+\label{sec:ttygl}
+
+The terminal has nowhere to put a GL surface, so this front end needs a GL that draws into a buffer instead. Two
+files offer one, behind \src{src/gl\_fb.h}, and the Makefile probes for the first with the \texttt{REQUIRE}
+fragment's \texttt{try\_lib} --- the same compile-and-link test the four required libraries get:
+
+\begin{description}[nosep]
+  \item[EGL] \src{src/gl\_egl.c}: a \emph{real} OpenGL with no window system at all. It asks EGL for a
+        \emph{desktop} GL context with \texttt{eglBindAPI(EGL\_OPENGL\_API)} --- the client is fixed-function and
+        GLES has none --- on Mesa's surfaceless platform (\texttt{EGL\_PLATFORM\_SURFACELESS\_MESA}, falling back
+        to \texttt{eglGetDisplay(EGL\_DEFAULT\_DISPLAY)}), draws into a pbuffer, or into a framebuffer object
+        when the driver offers no pbuffer config, and reads the frame back with \texttt{glReadPixels} once a
+        frame. \texttt{PLATFORM\_OBJ} gains \src{src/gl\_egl.o} and the link line \texttt{-lEGL -lGL}. On a
+        machine with no GPU, Mesa's llvmpipe rasterises it: software still, but a conformant GL doing it,
+        threaded and vectorised, and the whole of GL rather than the subset below. Preferred, and taken wherever
+        \texttt{<EGL/egl.h>} and \texttt{<GL/gl.h>} compile and link --- on Linux and the BSDs, wherever Mesa is
+        installed.
+  \item[The rasteriser] \src{src/gl\_soft.c}: this tree's own, no GL library involved. \texttt{PLATFORM\_OBJ}
+        gains \src{src/gl\_soft.o}, \texttt{OSFLAGS} gains \texttt{-Isrc/soft -DSC\_SOFTGL}, and nothing is added
+        to the link line. \texttt{-Isrc/soft} makes \texttt{<GL/gl.h>} resolve to \src{src/soft/GL/gl.h},
+        generated by \src{tools/gen/gen\_softgl.py} in the same way as the headless header but with a far larger
+        allowlist: 130 entry points are declared there and implemented by \src{src/gl\_soft.c}, and what is left
+        an inline no-op is exactly what that rasteriser does not do. \texttt{-DSC\_SOFTGL} also keeps
+        \src{src/model.c} from resolving its eight texture entry points out of \texttt{opengl32.dll} on Windows,
+        which would upload the block atlas into a context that does not exist.
+\end{description}
+
+\noindent The choice is made when the client is built and not when it runs, for the same reason as the DRM front
+end's (\S\ref{sec:drmbuild}): \src{src/gl\_soft.c} defines \texttt{glBegin}, \texttt{glVertex3f} and the rest as
+real symbols, and so does \texttt{libGL}, so one binary links one or the other. Which one was built is printed by
+the build and is in the front end's start-up log:
+
+\begin{lstlisting}
+make tty                  # probe, and prefer EGL
+TTY_GL=soft make tty      # the rasteriser even on a machine with Mesa
+TTY_GL=egl make tty       # EGL, and fail rather than fall back
+\end{lstlisting}
+
+\noindent \textbf{Windows takes the rasteriser unless Mesa has been fetched.} This repository carries no Mesa and
+the bundled toolchain has no \texttt{<EGL/egl.h>}, so by default the probe fails, the build says so, and
+\src{src/gl\_soft.c} is linked. Nothing about \src{src/gl\_egl.c} is Unix-specific, though, and the way to prove
+that on Windows is \texttt{sh tools/deps/fetch.sh mesa} (\S\ref{sec:depsmesa}), which installs a
+\emph{prebuilt} Mesa under \src{tools/deps/mesa}. The probe then finds \texttt{<EGL/egl.h>} and
+\texttt{libEGL.dll.a} there, and Windows takes the same path as Linux: surfaceless platform, desktop GL context,
+pbuffer, llvmpipe. \src{src/gl\_egl.c} needed no change for it.
+
+\noindent That it works at all is worth one paragraph, because the obvious expectation is that it should not.
+On Windows the GL entry points a program calls --- \texttt{glClear}, \texttt{glReadPixels} and the rest --- are
+imported from an \texttt{opengl32.dll}, which is WGL's front door and knows nothing about EGL. Mesa's
+\texttt{libEGL.dll} and its \texttt{opengl32.dll} are, however, two thin front doors onto the same
+\texttt{libgallium\_wgl.dll}, so with \emph{Mesa's} \texttt{opengl32.dll} in the picture those entry points are
+dispatched to the context EGL made and everything behaves as it does on Unix. With the system's
+\texttt{opengl32.dll} they are Microsoft's GDI OpenGL instead, which answers \texttt{NULL} to
+\texttt{glGetString} and draws nothing. Windows looks for a DLL beside the \texttt{.exe} and then in
+\texttt{system32}, and never on \texttt{PATH} before \texttt{system32}, so \emph{beside the executable} is the
+only place that works: \texttt{make tty} therefore links this build into \src{build/mesa/} together with the four
+DLLs, and leaves \src{build/slopcraft.exe} alone --- dropping Mesa's \texttt{opengl32.dll} into \src{build/}
+would quietly take the ordinary windowed build off the GPU driver as well.
+
+\noindent \textbf{Why this target is two recipes.} \texttt{make tty} ends by running \texttt{make tty-link},
+which does the library probe, the mode stamp and the link. That is not a design flourish: a recipe is handed to
+the shell as one string, and the make bundled with the Windows toolchain truncates that string at 8\,kB, after
+which the shell runs the part it was given and stops --- printing which front end it chose, building nothing, and
+exiting zero. \texttt{REQUIRE} alone is 4.4\,kB of the budget and this is the one target that also has a GL to
+probe for. Split, each half is about half the limit. \texttt{tty-link} is not meant to be run by hand; it takes
+everything it needs in macros, exactly as \texttt{exe} does.
+
+This front end stamps \src{build/.mode} as \texttt{tty-egl} or \texttt{tty}, so the ways of compiling the tree ---
+\texttt{windowed}, \texttt{headless} and these two --- clear each other's objects and can never be linked
+together.
+
+\section{The DRM/KMS console front end}
+\label{sec:drmbuild}
+
+\begin{lstlisting}
+make drm                  # build/slopcraft-drm; probe, and prefer the hardware path
+DRM_GL=soft make drm      # the software path even on a machine that has Mesa
+DRM_GL=gbm make drm       # the hardware path, and fail rather than fall back
+\end{lstlisting}
+
+\noindent The game on a bare console: DRM/KMS mode setting with no X server, no Wayland compositor and no
+terminal. \textbf{Linux and OpenBSD only.} The mode setting would port to FreeBSD and NetBSD unchanged; the input
+would not, and a front end that half works on a machine with no other way to see anything is worse than one that
+refuses. \texttt{make drm} on any other system stops with that message.
+
+\texttt{PLATFORM\_OBJ} is \texttt{'src/platform\_drm.o src/drm\_input\_evdev.o src/drm\_input\_wscons.o'} (plus
+\src{src/gl\_soft.o} on the software path). Both input objects are always on the link line and the one that is
+not this system's compiles to nothing at all, so there is no per-host object list to keep in step.
+
+\subsection{Two rendering paths, chosen at build time}
+
+\begin{description}[nosep]
+  \item[Hardware] libdrm + GBM + EGL, asking EGL for a \emph{desktop} GL context with
+        \texttt{eglBindAPI(EGL\_OPENGL\_API)} so that the fixed-function renderer runs unchanged on the GPU.
+        \texttt{OSFLAGS} carries \texttt{-DSC\_DRM}, and the link line is \texttt{-ldrm -lgbm -lEGL -lGL}.
+        Chosen when GBM and EGL are found, which in practice means Mesa is installed.
+  \item[Software] DRM dumb buffers (\texttt{DRM\_IOCTL\_MODE\_CREATE\_DUMB}) mapped and scanned out directly,
+        with \src{src/gl\_soft.c} --- the same software rasteriser the terminal front end falls back to --- doing the
+        drawing. \texttt{OSFLAGS} carries \texttt{-Isrc/soft -DSC\_SOFTGL -DSC\_DRM -DSC\_DRM\_SOFT} and the link
+        line is \texttt{-ldrm} and the audio library. No Mesa, no EGL, no GBM: it works wherever DRM works,
+        including on a machine with no 3D driver at all. It is much slower, so it renders at 854x480 by default
+        and scales that up to the video mode (\flag{--drm-render} changes it).
+\end{description}
+
+\noindent The choice is made when the client is built and not when it runs, and that is forced rather than
+convenient: \src{src/gl\_soft.c} defines \texttt{glBegin}, \texttt{glVertex3f} and the rest as real symbols, and
+so does \texttt{libGL}. One binary can link one or the other. The only alternative would be to call every GL
+entry point in the client through a function pointer, which would slow the windowed builds down to pay for a case
+they do not have. So the probe happens in the Makefile, using the same \texttt{try\_lib} compile-and-link test the
+four required libraries get (\S\ref{sec:syslibs}): a GBM that is installed but not usable falls back to the software
+path rather than failing the build. Which path a binary is is printed at start-up, and a hardware build whose EGL
+turns out to offer only GLES says to rebuild with \texttt{DRM\_GL=soft} rather than pretending it can fall back.
+
+libdrm is required either way and is not vendored; \texttt{apt install libdrm-dev} on Debian, and it is in base on
+OpenBSD (with its headers under \texttt{/usr/X11R6/include/libdrm}, which the target adds). The dumb-buffer
+wrappers the software path calls --- \texttt{drmModeCreateDumbBuffer} and friends --- have been in libdrm since
+2.4.55.
+
+The two paths stamp \src{build/.mode} as \texttt{drm-gbm} and \texttt{drm-soft}, so they clear each other's
+objects as well as the windowed, headless and terminal builds' --- five ways of compiling the tree, none of which
+can ever be linked into the same binary.
+
+What the binary does at run time, which devices it opens and what permissions it needs is \S\ref{sec:drm}.
+
+\section{OpenBSD}
+
+OpenBSD is the primary Unix target: X11 and sndio are in base, so nothing has to be installed and \texttt{make}
+needs no arguments. The build picks up OpenBSD specifics automatically:
 
 \begin{itemize}[nosep]
   \item X11 headers and libraries from \texttt{/usr/X11R6}, ports headers from \texttt{/usr/local}.
@@ -39,31 +408,232 @@ The build picks up OpenBSD specifics automatically:
         (\src{src/net\_crypto.c}); elsewhere \texttt{/dev/urandom} is read.
 \end{itemize}
 
-\subsection{pledge}
+\subsection{BTCFI, and why LuaJIT is the thing it catches}
+\label{sec:btcfi}
 
-\src{src/game.c} can call \texttt{pledge(2)} once the window, assets and audio device are open. It is \textbf{off by
-default} and enabled with \texttt{SC\_PLEDGE=1}, because a promise that is too narrow kills the process outright
-rather than failing a call, and the exact set depends on which GL driver is in use. The promise list is:
+\textbf{None of this subsection was tested on OpenBSD.} It was diagnosed and written on a Windows machine, from
+OpenBSD's own source and ports tree and from LuaJIT's; what an OpenBSD user should check is at the end of it.
+
+OpenBSD 7.4 turned on hardware branch-target control-flow integrity in userland --- Intel IBT on amd64, ARM BTI
+on arm64, \emph{BTCFI} between them. An indirect call or jump whose target is not a landing pad instruction
+(\texttt{endbr64} on amd64, \texttt{bti} on arm64) raises \texttt{SIGILL} with \texttt{si\_code}
+\texttt{ILL\_BTCFI}. It is on for every process, and the only way out is the \texttt{PT\_OPENBSD\_NOBTCFI}
+program header, which the linker writes when it is given \texttt{-z nobtcfi}.
+
+Ordinary C is not the problem: OpenBSD's clang compiles everything with branch protection, so the client's own
+indirect calls land on \texttt{endbr64} without anyone asking. What is the problem is code that is not compiled
+by that clang --- hand-written assembly, and machine code written at run time. LuaJIT is both at once. Its
+interpreter is assembly with a threaded dispatch, so every bytecode ends in an indirect jump, and its JIT emits
+code into pages it maps itself. A LuaJIT without landing pads therefore faults on the very first entry into its
+VM, which is inside \texttt{luaL\_newstate} --- during start-up, before a window is up, which is what a report of
+``the game fails to initialize with \texttt{SIGILL}'' looks like.
+
+Two things that sound like fixes and are not. Turning the JIT compiler off does not help: the interpreter is the
+assembly with the indirect dispatch in it, so \texttt{LUAJIT\_DISABLE\_JIT} or an interpreter-only build faults
+in exactly the same place. And the \texttt{USE\_NOBTCFI} marking that OpenBSD's own \texttt{lang/luajit} port
+carried until 2025 does not reach this client: that header marks the port's \emph{own} executables, and a library
+linked into somebody else's binary brings nothing with it --- which is why eleven other ports that link LuaJIT
+each had to set \texttt{USE\_NOBTCFI} for themselves.
+
+The real fix is landing pads in LuaJIT, and they exist. Upstream added them in 2025 behind
+\texttt{LUAJIT\_ENABLE\_CET\_BR}: \texttt{src/lj\_arch.h} defines \texttt{LJ\_ABI\_BRANCH\_TRACK} when that macro
+is defined \emph{and} the compiler is already generating branch-protected code (\texttt{\_\_CET\_\_ \& 1}, or
+\texttt{\_\_ARM\_FEATURE\_BTI\_DEFAULT \& 1}), which puts \texttt{endbr} in \texttt{vm\_x64.dasc} and
+\texttt{bti} in \texttt{vm\_arm64.dasc} and makes the JIT's emitter write them too. It is off by default because
+it costs interpreter speed on every x64 CPU whether the feature is enforced or not. OpenBSD's port has built it
+that way since 2025-10 on amd64 and 2025-11 on arm64, and dropped \texttt{USE\_NOBTCFI} when it did.
+
+\noindent So, in order:
+
+\begin{enumerate}[nosep]
+  \item \textbf{Update LuaJIT.} \texttt{pkg\_add -u luajit} and rebuild the client. A package built since the port
+        change has the pads and there is nothing else to do. \texttt{tools/deps/fetch.sh}, for anyone building
+        LuaJIT through this tree instead, passes \texttt{-DLUAJIT\_ENABLE\_CET\_BR} by itself whenever the
+        compiler reports branch protection.
+  \item \textbf{Do nothing.} The client detects the fault rather than dying of it. \src{src/mod\_lua.c} makes
+        LuaJIT's first call with \texttt{SIGILL} caught --- it creates the state and then runs a hot loop, so the
+        interpreter's dispatch and one compiled trace are both exercised --- and if that faults it abandons the
+        state, turns the Lua layer off for the rest of the run and logs what happened and what to do. Mods are
+        optional, so the game starts and plays; it just has no mod loader, exactly as a build with no LuaJIT at
+        all has none.
+  \item \textbf{Last resort:} \texttt{make openbsd LDEXTRA=-Wl,-z,nobtcfi}. \texttt{LDEXTRA} is appended to the
+        link line and reaches every front end. This sets \texttt{PT\_OPENBSD\_NOBTCFI} and turns BTCFI off for
+        the whole process --- not just for LuaJIT, but for Mesa, the JVM, libc and everything else in the address
+        space. It gets the mods back and gives up a hardening feature to do it, which is why it is neither
+        automatic nor the default.
+\end{enumerate}
+
+\noindent \textbf{What else in this client generates code at run time.} LuaJIT is not the only one, and the
+\texttt{prot\_exec} promise in the next subsection is there for the others. The guard in \src{src/mod\_lua.c} is
+around LuaJIT's first call and nothing else, so for these a fault is still a bare \texttt{SIGILL}.
+
+\begin{itemize}[nosep]
+  \item \textbf{Mesa's llvmpipe} compiles shaders to machine code with LLVM. LLVM emits \texttt{endbr64} in what
+        it generates when it is built to, and OpenBSD's \texttt{graphics/mesa} port does \emph{not} set
+        \texttt{USE\_NOBTCFI} --- so the expectation is that the software rasteriser is fine, and nothing here
+        has seen otherwise.
+  \item \textbf{The Forge layer} (ch.~\ref{ch:forge}) is the one to watch, and this is not a guess.
+        \src{src/forge/forge\_jvm.c} \texttt{dlopen}s \texttt{libjvm.so} into \emph{this} process, and OpenBSD's
+        \texttt{devel/jdk/17} and \texttt{devel/jdk/21} ports both set \texttt{USE\_NOBTCFI=Yes} --- their
+        \texttt{java} binary is marked, HotSpot's JIT is not fixed. That marking is a property of an executable,
+        not of a library, so it does not travel into a client that loads \texttt{libjvm.so} itself, exactly as
+        \texttt{lang/luajit}'s old marking did not. A \texttt{make forge} build that actually starts a JVM on
+        OpenBSD amd64 or arm64 should therefore be expected to need
+        \texttt{LDEXTRA=-Wl,-z,nobtcfi}, and it has not been tried. A build without the layer, or one with it
+        that never finds a \texttt{.jar} to load, never creates a JVM and is not affected.
+\end{itemize}
+
+\noindent \textbf{What an OpenBSD user should check, in order.} (1) \texttt{sysctl kern.version} and
+\texttt{uname -m}: the release and the architecture decide everything above. (2) \texttt{pkg\_info luajit}: a
+build from before 2025-10 on amd64, or before 2025-11 on arm64, has no landing pads. (3) Run the client and read
+the log --- if the guard fired there is a \texttt{mods:} warning naming BTCFI, and if it did not, the Lua layer
+is fine. (4) If something still dies with \texttt{SIGILL}, name it:
+\texttt{ktrace -f k.out build/slopcraft} then \texttt{kdump -f k.out | grep -B5 ILL\_BTCFI}, which prints the
+faulting address; the library it lands in is the culprit and is a different bug from this one.
+
+\subsection{pledge and unveil}
+
+\src{src/sandbox.c} restricts the process once the window, the GL context and the audio device are open and every
+run-time path (\flag{--root}, \flag{--gamedir}, \flag{--screenshot}) has been resolved. \src{src/game.c} calls it
+from \texttt{drop\_privileges} at that one point, after \texttt{plat\_set\_fullscreen} and before the first world
+is loaded. Off OpenBSD every function in \src{src/sandbox.c} compiles to an empty body.
+
+\texttt{pledge(2)} is \textbf{mandatory}: if it fails the client exits. A sandbox that silently does not happen is
+worse than none, because the warning scrolls past in the log and everyone assumes it worked. The price of making
+it mandatory is that the promise list has to be generous, since a promise that is too narrow kills the process
+outright (\texttt{SIGABRT}) rather than failing a call, and the exact set depends on the GL driver in use:
 
 \begin{lstlisting}
-stdio rpath wpath cpath tmppath flock unix sendfd recvfd inet dns prot_exec drm audio
+stdio rpath wpath cpath flock unix sendfd recvfd inet dns mcast proc exec
+prot_exec drm audio tty
 \end{lstlisting}
 
 \begin{itemize}[nosep]
-  \item \texttt{prot\_exec} --- Mesa's llvmpipe JIT.
-  \item \texttt{drm} --- direct rendering through \texttt{/dev/dri}.
+  \item \texttt{stdio} --- everything.
+  \item \texttt{rpath} --- \texttt{resources/}, \texttt{assets/}, the saves, \texttt{/etc/resolv.conf},
+        \texttt{/dev/urandom}.
+  \item \texttt{wpath} --- \texttt{options.txt}, the region files, screenshots, \texttt{servers.dat}.
+  \item \texttt{cpath} --- \texttt{dir\_create\_all} for \texttt{saves/} and \texttt{screenshots/}, new region
+        files, and deleting a world from the menu.
+  \item \texttt{flock} --- Mesa's on-disk shader cache locks its index file.
+  \item \texttt{unix} --- the X11 socket and the \texttt{sndiod} socket.
   \item \texttt{sendfd}, \texttt{recvfd} --- GLX/DRI3 and Present pass buffer descriptors to the X server, and the
-        server passes descriptors back. Without these a DRI3 client is killed on its first buffer exchange.
-  \item \texttt{unix} --- the X11 and \texttt{sndiod} sockets; \texttt{audio} --- sndio's device path;
-        \texttt{inet}, \texttt{dns} --- multiplayer.
+        server passes descriptors back; libsndio passes one too. Without these a DRI3 client is killed on its
+        first buffer exchange.
+  \item \texttt{inet} --- multiplayer, and the DNS queries \src{src/net\_dns.c} sends itself;
+        \texttt{dns} --- \texttt{getaddrinfo(3)} for the server address.
+  \item \texttt{proc}, \texttt{exec} --- the link and folder opener double-forks and execs \texttt{xdg-open}
+        (\texttt{plat\_open\_url}).
+  \item \texttt{prot\_exec} --- Mesa's llvmpipe JIT maps executable pages, and so does the \texttt{dlopen} of a
+        DRI driver. Two more in this client want it: LuaJIT's JIT, and the JVM the Forge layer starts, which goes
+        on compiling for the whole run even though \texttt{forge\_boot} itself ran before this point.
+  \item \texttt{drm} --- the ioctls on \texttt{/dev/dri}.
+  \item \texttt{audio} --- sndio's raw device when \texttt{sndiod} is not running.
+  \item \texttt{tty} --- the terminal front end (\texttt{make tty}) puts stdin in raw mode and puts it back on the
+        way out; \texttt{tcsetattr} is \texttt{TIOCSETAF}, which \texttt{stdio} alone does not cover.
+        \texttt{plat\_is\_headless()} is the only thing the sandbox can ask, and the terminal front end answers 0
+        as the windowed ones do, so the promise lives in the list they share. The X11 build never uses it.
 \end{itemize}
 
-\texttt{unveil(2)} is deliberately not used: Mesa loads drivers, and writes its shader cache, from paths that vary
-between systems and drivers.
+\noindent Five of those --- \texttt{flock}, \texttt{sendfd}, \texttt{recvfd}, \texttt{prot\_exec}
+and \texttt{drm} --- are not needed by any line of this codebase. They are needed by
+whatever GL or audio stack the machine happens to have, and they stay in even where a particular driver would not
+use them. \texttt{ps} is deliberately absent: nothing looks at another process. Threads need no promise.
+
+\subsubsection*{\texttt{tmppath}, and what happens when a promise is deleted}
+
+\texttt{tmppath} was in the list above and in the DRM one below --- not in the headless one, which never had it
+--- until it was taken out for this release, and the way it had to come out is worth recording, because it will
+happen again. It was a promise for nine years and OpenBSD deleted it from
+the kernel on 2026-02-26 --- \emph{``pledge \texttt{tmppath} goes away because it sucks''} --- so from 7.9 onwards
+passing it is not a narrower sandbox but \texttt{EINVAL}, and \texttt{pledge} fails as a whole. Since the call is
+mandatory, every build of this client older than this one dies at start-up on 7.9 with
+\texttt{pledge(...) failed: Invalid argument} and never draws a frame. Nothing was lost by dropping it:
+\texttt{rpath wpath cpath} are already in every list, which is what \texttt{pledge(2)} now names as the
+replacement, and what actually bounds \texttt{/tmp} here is \texttt{unveil}, which only ever admitted
+\texttt{/tmp/.X11-unix} and the sndio sockets.
+
+The general problem is that the lists are compile-time constants written on a machine that is not OpenBSD, and
+\texttt{pledge} reports \texttt{EINVAL} without saying \emph{which} word it did not recognise. So
+\src{src/sandbox.c} now asks it: on \texttt{EINVAL} it retries the list with one word left out, working along it,
+and takes the first spelling the kernel accepts. That is safe to do in a loop because a \texttt{pledge} that
+fails applies nothing --- the kernel parses the whole string first --- and the call that succeeds is the full
+list minus exactly the one word that had to go. It says loudly which promise it dropped and asks for it to be
+reported, because a promise this build believes it needs and the kernel has never heard of is news. If every
+single-word removal still fails, meaning two unknown promises at once, it stops and exits as it always did:
+guessing further would mean narrowing the sandbox by trial and error, and a promise that is \emph{missing} rather
+than unknown does not fail this call --- it aborts the process later, at whatever syscall needed it.
+
+The headless build (\texttt{make headless}) opens no display, no GL driver and no audio device, and its
+\texttt{plat\_open\_url} only logs, so everything that exists for a driver, a socket or a subprocess goes. It is
+chosen at run time by \texttt{plat\_is\_headless()}:
+
+\begin{lstlisting}
+stdio rpath wpath cpath inet dns mcast
+\end{lstlisting}
+
+The DRM/KMS front end (\texttt{make drm}, \S\ref{sec:drmbuild}) gets a third list, chosen at compile time by
+\texttt{-DSC\_DRM} rather than at run time --- it is the windowed list with \texttt{proc} and \texttt{exec}
+removed:
+
+\begin{lstlisting}
+stdio rpath wpath cpath flock unix sendfd recvfd inet dns mcast prot_exec
+drm audio tty
+\end{lstlisting}
+
+\begin{itemize}[nosep]
+  \item \texttt{proc} and \texttt{exec} go. On a bare console there is no desktop to hand a URL to, so
+        \texttt{plat\_open\_url} only logs it, and nothing in that build forks or execs anything. A front end
+        that owns the whole screen is exactly where not being able to start a process is worth having.
+  \item \texttt{drm} does real work for the first time: every mode set, page flip, dumb buffer and DRM master
+        handover is an ioctl on \texttt{/dev/dri/card0} that this promise covers. In the X11 build it is there
+        for Mesa; here it is the client's own.
+  \item \texttt{tty} covers the wscons ioctls: \texttt{WSDISPLAYIO\_GMODE} and \texttt{WSDISPLAYIO\_SMODE} on the
+        screen, and the USL \texttt{VT\_*} ioctls beside them. This is the one promise in the list whose coverage
+        cannot be established from the manual page --- \texttt{pledge}'s ioctl allowlist is a kernel table that
+        differs between releases, and an ioctl a promise does not cover kills the process rather than failing a
+        call. It is not left to luck: everything the restore path does with an ioctl, both kernels also do by
+        themselves when the last descriptor is closed, and closing happens on \texttt{\_exit} however the process
+        dies. The worst case of a promise that turns out to be too narrow is therefore a \texttt{SIGABRT} on the
+        way out with the console already restored, not a machine that has to be power-cycled. If it does abort,
+        the fix is a wider promise, not a weaker sandbox.
+\end{itemize}
+
+\subsection{unveil}
+
+\texttt{unveil(2)} runs before \texttt{pledge}, and \texttt{unveil(NULL, NULL)} locks the view; that call is
+mandatory too. A path that is not there is skipped rather than being an error --- \texttt{unveil} fails with
+\texttt{ENOENT}, and the system list below is a superset of what any one machine has. Anything else is fatal. The
+game's own paths come from \texttt{main}, because only \texttt{main} knows them:
+
+\begin{itemize}[nosep]
+  \item \texttt{<root>} \texttt{r} --- \texttt{resources/} and \texttt{assets/}; nothing writes under the root.
+  \item \texttt{<gamedir>} \texttt{rwc} --- \texttt{saves/}, \texttt{resourcepacks/}, \texttt{options.txt},
+        \texttt{screenshots/}, \texttt{crash-reports/}, \texttt{debug/}, \texttt{servers.dat}. It is created
+        first: on a first run it does not exist yet.
+  \item the directory of \flag{--screenshot}'s file, \texttt{rwc}.
+\end{itemize}
+
+\noindent \flag{--script} is not unveiled: \texttt{script\_load} has read the whole file before this point.
+\flag{--import-jar} never reaches it, since it exits from \texttt{main} long before. The system paths are
+\texttt{/dev/dri} and \texttt{/dev/drm0}; \texttt{/tmp/.X11-unix} and \texttt{\$XAUTHORITY} (or
+\texttt{\$HOME/.Xauthority}); \texttt{/tmp/sndio}, \texttt{/tmp/sndio-<uid>}, \texttt{/tmp/aucat-<uid>},
+\texttt{/dev/audio0}, \texttt{/dev/audioctl0} and \texttt{\$HOME/.sndio}; \texttt{/usr/X11R6},
+\texttt{/usr/local}, \texttt{/usr/lib}, \texttt{/usr/libexec} and \texttt{/usr/bin} read-and-execute for the
+driver's \texttt{dlopen} and for \texttt{xdg-open}; Mesa's shader cache
+(\texttt{\$MESA\_SHADER\_CACHE\_DIR}, \texttt{\$XDG\_CACHE\_HOME}, else \texttt{\$HOME/.cache});
+\texttt{/etc/resolv.conf}, \texttt{/etc/hosts} and \texttt{/etc/services}; and \texttt{/dev/urandom} and
+\texttt{/dev/null}. The headless build unveils only the last five. A build with \texttt{-DSC\_DRM} adds the
+device nodes the DRM front end holds open for the whole run and gives the console back through:
+\texttt{/dev/wskbd} and \texttt{/dev/wskbd0}, \texttt{/dev/wsmouse} and \texttt{/dev/wsmouse0},
+\texttt{/dev/ttyC0} to \texttt{/dev/ttyC5} and \texttt{/dev/ttyCcfg}.
+
+\texttt{SC\_NO\_UNVEIL=1} turns off the filesystem half alone --- \texttt{pledge} still applies --- as a concession
+to a driver that reaches for a path this list does not know about. There is no switch that turns \texttt{pledge}
+off.
 
 \begin{deviation}{sandboxing}
-The Java client does no sandboxing. \texttt{pledge} is an addition here, not a parity feature, and is off unless
-asked for.
+The Java client does no sandboxing. \texttt{pledge} and \texttt{unveil} are an addition here, not a parity feature.
 \end{deviation}
 
 \section{Other Unix systems}
@@ -71,28 +641,121 @@ asked for.
 The same command builds:
 
 \begin{lstlisting}
-./build.sh            # gmake, GNU make, or a direct compile
-gmake AUDIO=alsa      # explicit backend choice
+make                  # ALSA outside OpenBSD and NetBSD
+AUDIO=alsa make       # explicit backend choice
+make linux            # skip the detection (make freebsd, make netbsd)
 \end{lstlisting}
+
+\noindent X11 and GL development packages must be installed. Any make will do, GNU or BSD; \texttt{gmake} is not
+needed and neither is anything GNU-specific.
 
 \section{Windows}
 
-From Git Bash, with the bundled llvm-mingw toolchain in \src{tools/}:
+Git Bash, plus a \texttt{make} and a C compiler. The compiler is the bundled llvm-mingw toolchain in \src{tools/}:
+the \texttt{windows} target prepends \src{tools/llvm-mingw-20260908-ucrt-x86\_64/bin} to \texttt{PATH} inside its
+own recipe, so nothing has to be set up in the shell, and falls back to a clang or gcc already on \texttt{PATH}
+when that directory is not there. (It resolves the directory with \texttt{cd} and \texttt{pwd}, not with
+\texttt{\$PWD}: make sets \texttt{PWD} to a Windows path, and a drive letter inside a colon-separated
+\texttt{PATH} is two broken entries.)
+
+Git Bash ships no make, so one has to be installed once --- GNU make 3.81 or newer, supporting \texttt{-j}:
 
 \begin{lstlisting}
-./build.sh            # produces build/slopcraft.exe
+winget install ezwinports.make   # or GnuWin32.Make, scoop install make,
+                                 # choco install make
 \end{lstlisting}
+
+\noindent The installer extends the Windows \texttt{PATH}, which an already-running shell does not see, so open a
+new Git Bash afterwards. Where there is no package manager, the ezwinports \texttt{make.exe} is a single static
+binary and dropping it into a directory already on the user \texttt{PATH} (\texttt{\%LOCALAPPDATA\%\textbackslash
+Programs\textbackslash bin}, say) does just as well. Then:
+
+\begin{lstlisting}
+make                  # produces build/slopcraft.exe
+\end{lstlisting}
+
+\subsection{The icon}
+
+The executable carries vanilla's icon. \java{Minecraft.setWindowIcon} loads \texttt{icons/icon\_16x16.png} and
+\texttt{icons/icon\_32x32.png} from the asset index, and \src{tools/gen/mkicon.sh} finds the same two objects through
+\src{assets/indexes/1.12.json} and packs them unchanged into \src{build/slopcraft.ico} (a two-image icon with
+PNG-compressed entries, written by a POSIX shell script). \src{src/slopcraft.rc} names that file as icon resource 1,
+and the toolchain's \texttt{windres} compiles it into \src{build/slopcraft\_res.o}. The PNGs are Mojang's and are
+never in the repository, so the icon cannot be either: the \texttt{windows} target generates it from the player's own
+assets and only then passes \texttt{RES\_OBJ=build/slopcraft\_res.o} to the second make. \texttt{RES\_OBJ} is empty by
+default, so on Unix, or without the assets, nothing of this is built and the executable simply has no icon.
+
+At run time \src{platform\_win32.c} does what LWJGL's \java{Display.setIcon} does with the two PNGs: it decodes them
+with the client's own PNG reader, turns them into 32-bit icons, and sets the 16$\times$16 one as the small (title
+bar) and the 32$\times$32 one as the big (taskbar, Alt+Tab) icon, both on the window class and with
+\texttt{WM\_SETICON}. When the asset index lacks them it uses the executable's icon resource instead, and failing
+that the stock application icon. The X11 front end sets no icon.
+
+\section{The manual}
+
+This manual is LaTeX (\src{docs/manual/manual.tex} and \src{docs/manual/ch/}) and is not part of the default
+target, because building the client needs no TeX installation:
+
+\begin{lstlisting}
+make docs             # make -C docs/manual does the same, without the TeX Live PATH fix-up
+\end{lstlisting}
+
+\noindent The manual has a Makefile of its own, \src{docs/manual/Makefile}, which the \texttt{docs} target calls
+and which is POSIX make like the one at the root. It writes \src{docs/manual/manual.pdf}, running latexmk when it
+is installed and pdflatex twice otherwise; LaTeX's auxiliary files go to \src{docs/manual/build/}. On Windows the \texttt{docs} recipe appends a
+per-user TeX Live (\src{AppData/Local/Programs/texlive/*/bin/windows}) to \texttt{PATH}. The \texttt{ch/gen-*.tex} tables are
+generated from the parity reports in \src{docs/parity} by \src{tools/gen/parity\_to\_tex.py} and are kept in the
+repository, so Python is only needed after a report changes.
+
+Typewriter text is set without the fonts' hyphen ligatures, so a command-line option written \verb|\flag{--gamedir}|
+(or inside \verb|\texttt|) prints as the two hyphens it is typed with, while \verb|--| in running text is still the
+en dash of a range such as 0--15. The generator writes a literal double hyphen from a report as \verb|-{}-|.
 
 \section{Checking the Unix front end from another OS}
 
-The Xlib and sndio code can be type-checked without X11 or sndio installed. \src{tools/unixcheck/stubs} contains minimal
-\texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h} and \texttt{alsa/asoundlib.h} headers, and
-\src{tools/unixcheck/*.c} are wrappers that include the real system headers first and then compile the guarded
-bodies against the stubs:
+The Unix-only code can be type-checked without X11, sndio, libdrm, Mesa, evdev or wscons installed.
+\src{tools/unixcheck/stubs} contains minimal \texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h},
+\texttt{alsa/asoundlib.h}, \texttt{xf86drm.h}, \texttt{xf86drmMode.h}, \texttt{gbm.h}, \texttt{EGL/egl.h},
+\texttt{linux/\{input,kd,vt\}.h}, \texttt{dev/wscons/\{wsconsio,wsdisplay\_usl\_io\}.h} and the few
+\texttt{sys/*} headers Windows lacks, and \src{tools/unixcheck/*.c} are wrappers that include the real system
+headers first and then compile the guarded bodies against the stubs:
 
 \begin{lstlisting}
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Itools/unixcheck/stubs tools/unixcheck/check_x11.c
-clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc -Itools/unixcheck/stubs tools/unixcheck/check_sndio.c
+F='-std=c99 -Wall -Wextra -Wno-unused-parameter -fsyntax-only -Isrc -Itools/unixcheck/stubs'
+clang $F tools/unixcheck/check_x11.c
+clang $F tools/unixcheck/check_sndio.c
+clang $F tools/unixcheck/check_drm.c        # DRM hardware path (GBM+EGL) + Linux evdev input
+clang $F tools/unixcheck/check_drm_soft.c   # DRM software path (dumb buffers) + OpenBSD wscons input
+clang $F tools/unixcheck/check_tty_egl.c    # the terminal front end's EGL path, src/gl_egl.c
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_openbsd.c
+clang -std=c99 -Wall -Wextra -fsyntax-only -Isrc tools/unixcheck/check_drm_sandbox.c
+clang $F -Itools/deps/include -DSC_HAVE_LUA tools/unixcheck/check_openbsd_lua.c
 \end{lstlisting}
 
-This is a compile check only. It catches signature and constant mistakes; it says nothing about runtime behaviour.
+\noindent \src{tools/unixcheck/check\_openbsd.c} is the OpenBSD-only one: it defines \texttt{\_\_OpenBSD\_\_},
+declares \texttt{pledge(2)}, \texttt{unveil(2)} and \texttt{getuid(2)} with that system's prototypes, and compiles
+\src{src/sandbox.c} --- which is otherwise dead code everywhere except OpenBSD, and so would never be compiled at
+all on this machine. It needs no stub headers. \src{tools/unixcheck/check\_drm\_sandbox.c} is the same file again
+with \texttt{SC\_DRM} defined, which is how \texttt{make drm} compiles it and which turns on a second block of
+\texttt{unveil} calls and a different promise list.
+
+\src{tools/unixcheck/check\_openbsd\_lua.c} does the same for the other piece of OpenBSD-only code, the
+\texttt{SIGILL} guard around LuaJIT's first call in \src{src/mod\_lua.c} (\S\ref{sec:btcfi}). It declares
+\texttt{sigaction(2)} with \texttt{SA\_SIGINFO}, \texttt{siginfo\_t}, \texttt{sigsetjmp}/\texttt{siglongjmp} and
+\texttt{ILL\_BTCFI} as OpenBSD has them --- mingw has none of them --- so the guard is compiled against the right
+prototypes rather than never compiled at all. It is the one wrapper that needs LuaJIT's headers
+(\texttt{-Itools/deps/include -DSC\_HAVE\_LUA}, from \texttt{make deps}); without them there is nothing to check.
+
+\src{tools/unixcheck/check\_tty\_egl.c} compiles \src{src/gl\_egl.c}, the terminal front end's EGL path, against
+the stub \texttt{<EGL/egl.h>}. It deliberately leaves \texttt{<GL/gl.h>} unstubbed: the toolchain's own is a plain
+OpenGL 1.1 header, which is the worst case that file has to cope with, since everything it uses beyond 1.1 ---
+framebuffer objects --- it declares itself and resolves through \texttt{eglGetProcAddress}. The other half of the
+choice, \src{src/gl\_soft.c}, needs no wrapper: \texttt{make tty} on Windows builds it.
+
+The two DRM wrappers cover the whole matrix between them: the rendering path is selected inside
+\src{src/platform\_drm.c}, which has no per-system code in it, and \src{src/drm\_input\_evdev.c} and
+\src{src/drm\_input\_wscons.c} have no per-path code in them, so Linux-with-hardware plus
+OpenBSD-with-software compiles every line that Linux-with-software and OpenBSD-with-hardware would.
+
+This is a compile check only. It catches signature and constant mistakes; it says nothing about runtime
+behaviour, and for the DRM front end nothing at all has been run --- see \S\ref{sec:drm}.

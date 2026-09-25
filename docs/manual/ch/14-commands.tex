@@ -45,7 +45,7 @@ builds a sender for the local player and runs the dispatcher. The public entry p
 \bottomrule
 \end{longtable}
 
-The developer options \texttt{--script} (a \texttt{cmd} line in a script) and \texttt{--exec} run their commands
+The developer options \flag{--script} (a \texttt{cmd} line in a script) and \flag{--exec} run their commands
 through the same path, but temporarily set the world's \texttt{allowCommands} flag, so they have operator permission
 even in a world created without cheats. This is a testing aid, not vanilla behaviour, and is not reachable from the
 game's interface.
@@ -607,9 +607,9 @@ hand and finally the stack held on the cursor, as \java{InventoryPlayer.clearMat
 counts without removing and answers \ckey{commands.clear.testing}. No matching items is
 \ckey{commands.clear.failure}.
 
-\paragraph{\texttt{/replaceitem}} (\java{CommandReplaceItem}) knows vanilla's slot names: \texttt{slot.container.0--53},
-\texttt{slot.hotbar.0--8}, \texttt{slot.inventory.0--26} (inventory slots 9--35), \texttt{slot.enderchest.0--26},
-\texttt{slot.villager.0--7}, \texttt{slot.horse.0--14}, \texttt{slot.weapon} (and \texttt{.mainhand},
+\paragraph{\texttt{/replaceitem}} (\java{CommandReplaceItem}) knows vanilla's slot names: \texttt{slot.container.0}--\texttt{53},
+\texttt{slot.hotbar.0}--\texttt{8}, \texttt{slot.inventory.0}--\texttt{26} (inventory slots 9--35), \texttt{slot.enderchest.0}--\texttt{26},
+\texttt{slot.villager.0}--\texttt{7}, \texttt{slot.horse.0}--\texttt{14}, \texttt{slot.weapon} (and \texttt{.mainhand},
 \texttt{.offhand}), \texttt{slot.armor.head|chest|legs|feet} and \texttt{slot.horse.saddle|armor|chest}; an unknown
 name is \ckey{commands.generic.parameter.invalid}. A number with a leading zero is not a slot. For players, armour
 slots accept only matching armour or elytra, and anything in the head slot. For mobs, a stack is accepted in its own

@@ -102,8 +102,8 @@ in-game shortcuts:
   \item Escape opens the pause menu; F1 toggles the HUD, F3 the debug screen; the perspective, screenshot and full
         screen bindings do what their names say;
   \item the hotbar keys select a slot, or, for a spectator, go to the spectator menu (\java{GuiSpectator.onHotbarSelected});
-  \item with F3 held, A reloads all chunks, H toggles advanced tooltips and N switches between creative and spectator
-        mode (see the deviation in Section~\ref{sec:gui-debug}).
+  \item with F3 held, eleven keys are the debug combinations rather than their own bindings
+        (Section~\ref{sec:gui-debug}).
 \end{itemize}
 
 Once per tick, \texttt{process\_key\_binds} (\java{Minecraft.processKeyBinds}) opens the inventory, the
@@ -555,23 +555,41 @@ messages are kept and all their lines can be scrolled to.
 \subsection{The debug screen}
 \label{sec:gui-debug}
 
-F3 shows \java{GuiOverlayDebug}. The left column is:
+F3 shows \java{GuiOverlayDebug}. It toggles on \emph{release}, as vanilla's \java{processKeyF3} does, and not at all
+when F3 was used as a modifier: the \java{actionKeyF3} latch is set by every combination below and cleared instead of
+toggling. Shift or Alt held at that release also turns on the profiler pie chart or the lagometer
+(Section~\ref{sec:gui-debug-profiler}); turning the overlay off turns both off with it, and neither flag is saved.
+
+The left column is:
 
 \begin{itemize}[nosep]
-  \item \texttt{Minecraft 1.12.2 (1.12.2/vanilla)};
+  \item \texttt{Minecraft 1.12.2 (1.12.2/slopcraft)};
   \item the frame rate line of \java{Minecraft.debug}: frames per second, chunk updates, and \texttt{T:} with the frame
-        limit (\texttt{inf} at 260), \texttt{vsync}, \texttt{fast} and the cloud mode;
+        limit (\texttt{inf} at 260), \texttt{vsync}, \texttt{fast}, the cloud mode and \texttt{vbo}. Both numbers are
+        counted over a second and refreshed once a second; the chunk updates are the sections the batcher rebuilt
+        in it (\java{RenderChunk.renderChunksUpdated});
   \item \texttt{C:} visible and total chunk sections with the render distance, \texttt{E:} entities,
-        \texttt{P:} particles, and the chunk cache size;
+        \texttt{P:} particles, and the chunk cache size. Both halves of \texttt{C:} are
+        \java{RenderGlobal.getDebugInfoRenders}'s, which is not the obvious reading of either. The numerator is
+        \java{getRenderedChunks}: the sections the visibility walk reached that have been built and have geometry
+        in \emph{at least one} of the four render layers --- a section holding nothing but water is empty in the
+        solid layer and still counts --- so it is the union over the layers and not the length of any one layer's
+        draw list. The denominator is \java{ViewFrustum.renderChunks.length}, every slot the view frustum's array
+        holds, which is $(2r+1)^2\cdot16$ and is fixed by the render distance alone: it does not move as terrain
+        loads, and vanilla's own line reads \texttt{C: 17/67600} at render distance~32. Both were wrong here until
+        the pass described in Section~\ref{sec:vs-vanilla}: the numerator was the largest single layer's draw list,
+        which undercounts, and the denominator was the number of sections meshed so far, which counts something
+        else entirely;
   \item after a blank line, either \texttt{Chunk-relative:} (reduced mode) or \texttt{XYZ}, \texttt{Block},
         \texttt{Chunk}, \texttt{Facing} with the direction name, yaw and pitch, and, inside a loaded chunk,
         \texttt{Biome}, \texttt{Light} (combined, sky, block) and \texttt{Local Difficulty}, computed as
         \java{DifficultyInstance} from the world time, the chunk's inhabited time and the moon phase; then
         \texttt{Looking at} for a targeted block; ``Outside of world...'' elsewhere;
-  \item the two help lines.
+  \item \texttt{Debug: Pie [shift]: visible/hidden FPS [alt]: visible/hidden} and \texttt{For help: press F3 + Q}.
 \end{itemize}
 
-The right column has the display size and the GL vendor, renderer and version, and --- unless reduced --- the
+The right column opens with \texttt{SlopCraft} and the build's git description, or its compilation date, and the
+pointer width; then the display size and the GL vendor, renderer and version, and --- unless reduced --- the
 targeted block's name and its actual state's properties, \texttt{true} in green and \texttt{false} in red. Each line
 has a \texttt{0x90505050} background and is drawn without shadow in \texttt{0xE0E0E0}.
 
@@ -579,17 +597,63 @@ Reduced mode (\java{Minecraft.isReducedDebug}) applies when the ``Reduced Debug 
 asks for it: in single player the \texttt{reducedDebugInfo} game rule is read directly; on a server the flag comes from
 the join packet and from entity status 22 and 23, which the server sends when the game rule changes.
 
+\subsubsection{The F3 combinations}
+
+\java{Minecraft.processKeyF3} is ported with all eleven of 1.12.2's combinations. A key it consumes does not reach
+its own key binding, so F3+A does not strafe and F3+T does not open chat. The feedback is vanilla's, a bold yellow
+\texttt{[Debug]:} prefix followed by the message from the language file.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.10\linewidth}>{\raggedright\arraybackslash}p{0.84\linewidth}@{}}
+\toprule
+\textbf{Keys} & \textbf{Effect} \\
+\midrule
+\endhead
+F3+A & Rebuild every chunk mesh \\
+F3+B & Toggle entity hitboxes \\
+F3+C & Held for six seconds: write a ``Manually triggered debug crash'' report to \texttt{crash-reports/} and exit \\
+F3+D & Clear the chat's lines, keeping the sent history (\java{GuiNewChat.clearChatMessages(false)}) \\
+F3+F & Render distance $+1$, or $-1$ with Shift, clamped to 2--32 and saved \\
+F3+G & Toggle chunk borders \\
+F3+H & Toggle advanced tooltips, saved \\
+F3+N & Swap creative and spectator, sent as \texttt{/gamemode} so the ordinary permission rules and feedback apply \\
+F3+P & Toggle pause on lost focus, saved \\
+F3+Q & Print the help: the heading and one line per combination \\
+F3+T & Reload the resource packs \\
+\bottomrule
+\end{longtable}
+
+\subsubsection{The lagometer and the profiler}
+\label{sec:gui-debug-profiler}
+
+Alt+F3 draws \java{Minecraft.renderLagometer} over the bottom left of the screen: one vertical line per frame from a
+240-entry ring of frame times fed once per game loop, 30 pixels to $1/60$\,s, green through yellow to red, with white
+grid lines and boxes labelled \texttt{30} and \texttt{60}, and a cyan line at the frame limit when it is 120 or less.
+
+Shift+F3 draws \java{Minecraft.displayDebugInfo}'s pie chart, in raw window pixels rather than at the GUI scale, as
+vanilla draws it: one flattened elliptical slice per section coloured from the section name's Java string hash, a
+10-pixel rim at half brightness, the section's own name and total share above it, and the children listed below with
+their share of the section and of the root. The number keys navigate it --- 1 to 9 descend into a child, 0 goes back
+up --- exactly as \java{updateDebugProfilerName} does.
+
+Behind it is \src{src/profiler.c}, a port of \java{net.minecraft.profiler.Profiler}: nested named sections, the
+999/1000 decay on every read, the \texttt{unspecified} remainder, the children sorted by share, and the
+``Something's taking too long!'' warning over 100\,ms. Section names and paths are vanilla's own, so
+\texttt{root.gameRenderer.level.center.sky} means here what it means in the Java client. It records only while the
+chart is on screen, and starts from a cleared map when it appears, so the cost when the chart is hidden is one
+predictable branch per section. The storage is fixed: 32 levels of nesting and 512 sections.
+
 \begin{deviation}{debug screen}
 \begin{itemize}[nosep,leftmargin=1.2em]
+  \item The first line reads \texttt{1.12.2/slopcraft} where vanilla reads \texttt{1.12.2/vanilla}, deliberately, so
+        that screenshots of the two clients can be told apart. Only the overlay says so; the \texttt{MC|Brand}
+        payload sent to a server still says \texttt{vanilla}.
   \item The entity line counts all entities as rendered, and the renderer statistics \texttt{L:}, \texttt{pC:},
-        \texttt{pU:}, \texttt{aB:} and \texttt{B:} are zero. The right column has no Java version, memory or CPU
-        lines. There is no lagometer or profiler chart.
-  \item F3 toggles the screen when pressed; vanilla toggles it on release, and not at all if F3 was used as a modifier,
-        so F3+H here also opens the debug screen.
-  \item Only F3+A, F3+H and F3+N exist (vanilla also has B, C, D, F, G, P, Q and T), and their feedback is a plain
-        \texttt{[Debug]:} chat line. F3+N switches any mode other than spectator to spectator and spectator to
-        creative, without the permission check; vanilla needs permission level 2 and only swaps creative and
-        spectator.
+        \texttt{pU:}, \texttt{aB:} and \texttt{B:} are zero. The right column's first line replaces vanilla's Java
+        version, memory, allocation and CPU lines, which have no counterpart in a C program.
+  \item F3's release toggles the screen with any screen open, where vanilla only sees it with no screen or with the
+        inventory or the creative inventory (\java{allowUserInput}).
+  \item Sections inside a world tick are not recorded by the profiler, so the pie chart's \texttt{tick} slice has no
+        children; \java{preRenderErrors} does not exist.
 \end{itemize}
 \end{deviation}
 

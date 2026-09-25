@@ -17,6 +17,7 @@ typedef enum { DF_LEVEL, DF_PLAYER, DF_CHUNK, DF_BLOCK_ENTITY, DF_ENTITY, DF_ITE
  * something other than JsonParseException, a shulker box item with a negative Color...): the loader then drops the
  * data as vanilla's catch does. tag stays the caller's node even where RidingToPassengers made a vehicle the root. */
 int datafix_process(DfType type, Nbt *tag);
+void datafix_prewarm(void);   /* build the fixer now, on this thread (see gen_prewarm) */
 
 /* DataFixer.process(type, tag, version): the result may be another compound than tag (RidingToPassengers returns the
  * outermost vehicle, which then holds tag in its Passengers); the caller owns the returned tree. *ok as above. */

@@ -1,38 +1,73 @@
-/* Reflect - field writes that ignore final (Forge's EnumHelper.setFailsafeFieldValue / ObjectHolderRef) through
- * sun.misc.Unsafe, which still works on JDK 9-17 where the Field.modifiers trick is gone. */
+/* Reflect - field writes that ignore final (Forge's EnumHelper.setFailsafeFieldValue / ObjectHolderRef).
+ *
+ * The Field.modifiers trick is gone on JDK 12 and newer and sun.misc.Unsafe is not in the Java 8 API this is
+ * compiled against, so Unsafe is reached reflectively: it still exists on every JDK 8-25 (jdk.unsupported), and
+ * when it does not, setField simply refuses to write final fields instead of failing to load. */
 package slopcraft.forge;
 
 import java.lang.reflect.*;
 
 public final class Reflect {
-    private static final sun.misc.Unsafe U;
-    static {
-        sun.misc.Unsafe u = null;
-        try {
-            Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
-            f.setAccessible(true);
-            u = (sun.misc.Unsafe) f.get(null);
-        } catch (Exception e) { Host.logThrowable(e); }
-        U = u;
+    private static final Object U;                 /* sun.misc.Unsafe, or null */
+    private static final Method STATIC_BASE, STATIC_OFF, OBJECT_OFF;
+    private static final Method PUT_OBJECT, PUT_INT, PUT_BOOLEAN, PUT_FLOAT, PUT_DOUBLE, PUT_LONG, PUT_SHORT, PUT_BYTE, PUT_CHAR;
+
+    private static Method m(Class<?> c, String name, Class<?>... p) {
+        try { return c.getMethod(name, p); } catch (Throwable t) { return null; }
     }
 
-    @SuppressWarnings("deprecation")
+    static {
+        Object u = null;
+        Class<?> c = null;
+        try {
+            c = Class.forName("sun.misc.Unsafe");
+            Field f = c.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            u = f.get(null);
+        } catch (Throwable t) {
+            Host.log(1, "forge: sun.misc.Unsafe is unavailable (" + t + "); final fields cannot be injected");
+            c = null;
+        }
+        U = u;
+        STATIC_BASE = c == null ? null : m(c, "staticFieldBase", Field.class);
+        STATIC_OFF  = c == null ? null : m(c, "staticFieldOffset", Field.class);
+        OBJECT_OFF  = c == null ? null : m(c, "objectFieldOffset", Field.class);
+        PUT_OBJECT  = c == null ? null : m(c, "putObjectVolatile", Object.class, long.class, Object.class);
+        PUT_INT     = c == null ? null : m(c, "putIntVolatile", Object.class, long.class, int.class);
+        PUT_BOOLEAN = c == null ? null : m(c, "putBooleanVolatile", Object.class, long.class, boolean.class);
+        PUT_FLOAT   = c == null ? null : m(c, "putFloatVolatile", Object.class, long.class, float.class);
+        PUT_DOUBLE  = c == null ? null : m(c, "putDoubleVolatile", Object.class, long.class, double.class);
+        PUT_LONG    = c == null ? null : m(c, "putLongVolatile", Object.class, long.class, long.class);
+        PUT_SHORT   = c == null ? null : m(c, "putShortVolatile", Object.class, long.class, short.class);
+        PUT_BYTE    = c == null ? null : m(c, "putByteVolatile", Object.class, long.class, byte.class);
+        PUT_CHAR    = c == null ? null : m(c, "putCharVolatile", Object.class, long.class, char.class);
+    }
+
+    private static Object call(Method m, Object... args) throws IllegalAccessException {
+        if (m == null) throw new IllegalAccessException("sun.misc.Unsafe is unavailable");
+        try {
+            return m.invoke(U, args);
+        } catch (InvocationTargetException e) {
+            throw new IllegalAccessException(String.valueOf(e.getCause()));
+        }
+    }
+
     public static void setField(Field f, Object target, Object value) throws IllegalAccessException {
         boolean isStatic = Modifier.isStatic(f.getModifiers());
         if (!Modifier.isFinal(f.getModifiers())) { f.setAccessible(true); f.set(target, value); return; }
         if (U == null) throw new IllegalAccessException("cannot write final field " + f);
-        Object base = isStatic ? U.staticFieldBase(f) : target;
-        long off = isStatic ? U.staticFieldOffset(f) : U.objectFieldOffset(f);
+        Object base = isStatic ? call(STATIC_BASE, f) : target;
+        long off = ((Number) call(isStatic ? STATIC_OFF : OBJECT_OFF, f)).longValue();
         Class<?> t = f.getType();
-        if (!t.isPrimitive()) U.putObjectVolatile(base, off, value);
-        else if (t == int.class) U.putIntVolatile(base, off, (Integer) value);
-        else if (t == boolean.class) U.putBooleanVolatile(base, off, (Boolean) value);
-        else if (t == float.class) U.putFloatVolatile(base, off, (Float) value);
-        else if (t == double.class) U.putDoubleVolatile(base, off, (Double) value);
-        else if (t == long.class) U.putLongVolatile(base, off, (Long) value);
-        else if (t == short.class) U.putShortVolatile(base, off, (Short) value);
-        else if (t == byte.class) U.putByteVolatile(base, off, (Byte) value);
-        else if (t == char.class) U.putCharVolatile(base, off, (Character) value);
+        if (!t.isPrimitive()) call(PUT_OBJECT, base, off, value);
+        else if (t == int.class) call(PUT_INT, base, off, value);
+        else if (t == boolean.class) call(PUT_BOOLEAN, base, off, value);
+        else if (t == float.class) call(PUT_FLOAT, base, off, value);
+        else if (t == double.class) call(PUT_DOUBLE, base, off, value);
+        else if (t == long.class) call(PUT_LONG, base, off, value);
+        else if (t == short.class) call(PUT_SHORT, base, off, value);
+        else if (t == byte.class) call(PUT_BYTE, base, off, value);
+        else if (t == char.class) call(PUT_CHAR, base, off, value);
     }
 
     /* the class a static initialiser must have run for before its static finals can be overwritten */

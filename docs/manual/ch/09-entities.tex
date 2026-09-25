@@ -1425,9 +1425,16 @@ one, rounded up to a multiple of 16. If that block is not a normal cube, three p
 \rceil$ steps of $\texttt{nextInt}(6) - \texttt{nextInt}(6)$ in $x$ and $z$. A position is skipped within 24 blocks of
 a player or the world spawn. The first valid position picks a weighted entry from the biome's list (or the structure's:
 witch huts spawn witches, ocean monuments guardians, nether fortresses blazes, pigmen, wither skeletons, skeletons and
-magma cubes); later positions must allow the same entry. The mob must pass the placement test (\java{IN\_WATER}:
+magma cubes); later positions must allow the same entry. Which structure a position is in is
+\java{MapGenStructure.isInsideStructure}: the stored starts are walked, and the position must lie inside a start's
+overall box \emph{and} inside one of that start's component boxes. The nether fortress list is
+\java{ChunkGeneratorHell.getPossibleCreatures}: inside a fortress component, or inside the fortress's overall box
+while standing on nether brick. The mob must pass the placement test (\java{IN\_WATER}:
 water here and below and no cube above; \java{ON\_GROUND}: a solid top below that is not bedrock or barrier, and no
-cube, power source, liquid or rail at the feet or head), its own \java{getCanSpawnHere} and \java{isNotColliding};
+cube, power source, liquid or rail at the feet or head), its own \java{getCanSpawnHere} --- a guardian, for instance,
+needs either a one-in-twenty roll or a position that cannot see the sky, where ``see the sky'' is
+\java{World.canBlockSeeSky}, which below sea level walks down from the surface through liquids only, so open water
+does not count as covered --- and \java{isNotColliding};
 then \java{onInitialSpawn} runs with one group-data object shared by the pack, and the mob is added. A chunk stops
 after \java{getMaxSpawnedInChunk} mobs (4; wolves 8, horses 6, ghasts 1).
 
@@ -1463,8 +1470,7 @@ group-data object.
 
 \begin{deviation}{spawning}
 Eligible chunks are the loaded chunks around players rather than those the server has sent to clients, and there is
-no world border test; within the server view distance the two are the same. The nether fortress list applies where
-the block below is nether brick and a fortress lies within 112 blocks, instead of inside a fortress piece. When a mob
+no world border test; within the server view distance the two are the same. When a mob
 fails the second collision test the chunk limit falls back to 4 instead of that mob's own limit. The biome lists
 differ in three places: jungle edges also spawn ocelots, the savanna plateau lacks llamas, and the ice plains list
 strays before skeletons (same odds, different pick for a given roll); and the squid, bat and ocelot height tests use
@@ -1588,6 +1594,14 @@ spawner & runs the spawner logic at its block (Section~\ref{sec:ent-mobs}, mob s
 command block & see below \\
 \bottomrule
 \end{longtable}
+
+The two container carts roll their loot table lazily, as \java{EntityMinecartContainer.addLoot} does: while
+\texttt{LootTable} is set the inventory is empty and the table and its \texttt{LootTableSeed} are what gets saved.
+The first thing that touches a slot --- opening the window, a hopper inserting, the cart breaking and dropping its
+contents --- clears the table, fills the slots from it with a \java{Random} seeded by \texttt{LootTableSeed} (or
+unseeded at 0) and the opening player's Luck, and from then on \texttt{Items} is what is saved. Movement never
+touches a slot: \java{applyDrag} on a container cart is $0.98 + 0.001\,(15 - \textit{level})$ from the free
+comparator level with no \texttt{super} call, and it leaves the inventory alone while the roll is pending.
 
 All carts save \texttt{CustomDisplayTile}, \texttt{DisplayTile}, \texttt{DisplayData} and \texttt{DisplayOffset}.
 The cart makes the vanilla rolling and riding sounds (\java{MovingSoundMinecart}: volume $0.7 \times$ the speed

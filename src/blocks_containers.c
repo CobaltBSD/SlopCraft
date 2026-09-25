@@ -284,6 +284,44 @@ static int chest_activated(const Block *b, World *w, int x, int y, int z, BState
     return 1;
 }
 
+/* PlayerInteractionManager.processRightClickBlock, GameType.SPECTATOR branch (integrated server). Only tile entities
+ * that are ILockableContainer (every TileEntityLockable: chest, trapped chest, furnace, brewing stand, beacon,
+ * dispenser, dropper, hopper, shulker box) open, through EntityPlayerMP.displayGUIChest: a chest resolves
+ * BlockChest.getLockableContainer (getContainer(.., false): null when blocked -> PASS); an ILootContainer whose loot
+ * table is still pending shows "container.spectatorCantOpen" in red on the action bar (an InventoryLargeChest is not
+ * an ILootContainer, so a double chest opens and rolls its loot); locks do not apply to spectators. No stat, no
+ * sound and no lid animation (TileEntityChest / TileEntityShulkerBox.openInventory skip spectators). Returns 1 for
+ * EnumActionResult.SUCCESS, 0 for PASS. */
+Nbt *tile_get(World *w, int x, int y, int z);
+const char *i18n(const char *key);
+int block_spectator_open_container(World *w, int x, int y, int z, Entity *player) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t) return 0;
+    const char *id = nbt_string(t, "id", "");
+    if (!strncmp(id, "minecraft:", 10)) id += 10;
+    static const struct { const char *id; int kind; int loot; } K[] = {
+        {"chest", GUI_CHEST, 1},         {"furnace", GUI_FURNACE, 0}, {"brewing_stand", GUI_BREWING_STAND, 0},
+        {"beacon", GUI_BEACON, 0},       {"hopper", GUI_HOPPER, 1},   {"dispenser", GUI_DISPENSER, 1},
+        {"dropper", GUI_DISPENSER, 1},   {"shulker_box", GUI_SHULKER_BOX, 1}};
+    int k = -1;
+    for (int i = 0; i < (int)(sizeof K / sizeof K[0]); i++) if (!strcmp(id, K[i].id)) { k = i; break; }
+    if (k < 0) return 0;
+    const Block *b = bs_block(world_get_state(w, x, y, z));
+    int large = 0;
+    if (K[k].kind == GUI_CHEST && (b->id == ID_CHEST || b->id == ID_TRAPPED_CHEST)) {
+        if (!chest_container_available(b, w, x, y, z)) return 0;
+        large = chest_is_double(b, w, x, y, z);
+    }
+    if (K[k].loot && !large && nbt_get(t, "LootTable")) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n("container.spectatorCantOpen"));
+        player_send_status_message(player, msg, 1);   /* sendStatusMessage(.., true): the action bar */
+        return 1;
+    }
+    if (tile_try_open(w, x, y, z, player)) player_open_container(player, w, x, y, z, K[k].kind);
+    return 1;
+}
+
 static int chest_provides_power(const Block *b, BState s) { UNUSED(s); return b->id == ID_TRAPPED_CHEST; }
 static int chest_weak_power(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
     UNUSED(side);

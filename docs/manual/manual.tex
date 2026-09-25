@@ -1,4 +1,4 @@
-% SlopCraft manual. Build with: ./build.sh  (latexmk -pdf manual.tex)
+% SlopCraft manual. Build with: make  (in this directory, or make docs from the project root)
 \documentclass[11pt,a4paper,openany]{book}
 
 \usepackage[T1]{fontenc}
@@ -39,6 +39,12 @@
 \newcommand{\src}[1]{\texttt{#1}}          % a file in this project
 \newcommand{\java}[1]{\texttt{#1}}         % a vanilla class
 \newcommand{\gl}[1]{\texttt{#1}}           % an OpenGL entry point
+\newcommand{\flag}[1]{\texttt{#1}}         % a command-line option: \flag{--gamedir DIR}
+
+% Typewriter text is literal. The T1 fonts join "--" into an en dash and "---" into an em dash, which would print
+% --gamedir with a dash; disabling the hyphen ligatures in every typewriter font keeps \texttt, \flag, \src and
+% the listings exactly as typed, while "--" in the text fonts stays the en dash of number ranges (0--15).
+\DisableLigatures[-]{encoding = T1, family = tt*}
 
 % A deviation from vanilla. Everything the manual claims is different from the Java client is marked with this so the
 % differences chapter can be read on its own.
@@ -46,6 +52,14 @@
   {\par\medskip\noindent\begingroup\color{rulegray}\rule{\linewidth}{0.4pt}\endgroup\par\nobreak
    \noindent\textbf{Deviation: #1}\par\nobreak\smallskip\noindent\ignorespaces}%
   {\par\nobreak\noindent\begingroup\color{rulegray}\rule{\linewidth}{0.4pt}\endgroup\par\medskip}
+
+% Something the reader has to know before running what the section describes: a front end that has never been run
+% on hardware, a command that can leave a machine needing a power cycle. Same rules as deviation - it is a claim
+% about this client, set apart so it cannot be skimmed past.
+\newenvironment{warning}%
+  {\par\medskip\noindent\begingroup\color{rulegray}\rule{\linewidth}{1.2pt}\endgroup\par\nobreak
+   \smallskip\noindent\ignorespaces}%
+  {\par\nobreak\smallskip\noindent\begingroup\color{rulegray}\rule{\linewidth}{1.2pt}\endgroup\par\medskip}
 
 \pagestyle{fancy}
 \fancyhf{}
@@ -68,7 +82,8 @@
 
 SlopCraft is a reimplementation of the Minecraft 1.12.2 client in C99. It reads the original game files --- the
 client jar, its asset index, and vanilla save directories --- and implements the game itself from scratch: no Java,
-no third-party C libraries, and no code taken from the original binary. Behaviour was ported by reading the
+and no code taken from the original binary. Four system libraries are linked for the formats where a from-scratch
+parser would be a liability or a guess --- zlib, OpenSSL, libpng, libvorbis. Behaviour was ported by reading the
 decompiled, MCP-named 1.12.2 sources under \src{tools/src-mcp}, which were produced statically from the client jar
 with \src{tools/remap.py} and CFR.
 
@@ -105,6 +120,8 @@ one place.
 \input{ch/16-performance}
 \input{ch/17-testing}
 \input{ch/18-differences}
+\input{ch/19-modding}
+\input{ch/19-forge}
 
 \appendix
 \input{ch/A1-files}

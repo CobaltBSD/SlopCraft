@@ -7,9 +7,13 @@
  *   render_map.c  128x128 map textures, first person / item frame drawing
  *   gui_book.c    book screen and book NBT helpers
  *
- * The map store is global and keyed by the world's save directory, so it survives the World swap on a dimension
- * change (all dimensions share <save>/data like vanilla's global MapStorage). A world with an empty dir or
- * read_only set never writes files (ids are still allocated in memory). */
+ * The map store hangs on the World (World.map_store), as vanilla's World.mapStorage does, and a WorldServerMulti
+ * shares the overworld's through World.derived_from - so all of a save's dimensions see one <save>/data, and the
+ * store survives the World swap on a dimension change. The two halves of a split single player each keep their
+ * own: the server's is the file on disk, the client's WorldClient holds whatever SPacketMaps has told it, and one
+ * global store would have had them evicting each other's maps every frame. maps_free releases a World's store
+ * (the callers that close a World call it). A world with an empty dir or read_only set never writes files (ids
+ * are still allocated in memory). */
 #ifndef SC_MAPS_H
 #define SC_MAPS_H
 
@@ -48,6 +52,8 @@ typedef struct MapData {
     int has_player_info;         /* local player is in playersArrayList */
     /* render_map.c texture cache */
     unsigned gl_texture, gl_version;
+    /* MapData.MapInfo per player the server serves (maps.c); NULL in single player */
+    void *infos;
 } MapData;
 
 /* ---- MapColor ---- */
@@ -89,6 +95,12 @@ void maps_on_crafted(World *w, ItemStack *st);
 /* SPacketMaps (ItemMap client data) for a future multiplayer handler: deco = count * 3 bytes (type<<4|rot, x, y) */
 void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t *deco, int deco_count,
                        int min_x, int min_z, int columns, int rows, const uint8_t *data);
+/* ---- the server side (MapData.MapInfo) ----
+ * One per player the server serves and per map it carries: the rectangle that player has not been sent yet.
+ * maps_next_packet is MapInfo.getPacket - 1 and a rectangle when an SPacketMaps is due (columns == 0 means
+ * "decorations only"), 0 when nothing is owed this tick. */
+int  maps_next_packet(Player *p, MapData *d, int *min_x, int *min_z, int *columns, int *rows);
+void maps_forget_player(Player *p);                        /* PlayerList.playerLoggedOut */
 
 /* ---- item hooks ---- */
 /* item.c ic_right_click default: empty map (ItemEmptyMap), writable/written book. 1 SUCCESS, 0 PASS */

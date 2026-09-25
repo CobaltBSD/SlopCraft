@@ -253,8 +253,8 @@ old version. SlopCraft does not try it; such a server shows ``Can't connect to s
 A world opened to LAN announces itself every 1.5 seconds with a UDP datagram
 \texttt{[MOTD]}\emph{motd}\texttt{[/MOTD][AD]}\emph{port}\texttt{[/AD]} sent to the multicast group
 \texttt{224.0.2.60}, port 4445. \src{net\_lan.c} is the listener side, vanilla's \java{ThreadLanServerFind} and
-\java{LanServerList}. SlopCraft can join LAN worlds but cannot yet open its own world to LAN; what exists of the
-server side is described in Section~\ref{sec:net-hosting}.
+\java{LanServerList}. SlopCraft joins LAN worlds and opens its own; the hosting side is described in
+Section~\ref{sec:net-hosting}.
 
 \texttt{lan\_detector\_start} opens a UDP socket with \texttt{SO\_REUSEADDR} (and \texttt{SO\_REUSEPORT} where it
 exists, so several clients on one machine can listen), binds it to port 4445 on every interface as
@@ -301,9 +301,14 @@ download fails, so nothing invalid reaches the server, but a server that require
 \section{Hosting}
 \label{sec:net-hosting}
 
-\src{server.h} describes the whole 1.12.2 server --- the integrated server a LAN world runs and the dedicated
-server --- and names the file each part belongs in. What is implemented today is \src{server\_net.c}: the listening
-socket, the connection list, and the two handlers a client meets before it logs in.
+\src{server.h} describes the whole 1.12.2 server --- the integrated server every single player session runs on and
+the dedicated server --- and names the file each part belongs in. There is one world model: the server owns the
+\java{WorldServer} and every player, the host included, joins it over a connection
+(Section~\ref{sec:no-server-thread}). Two front doors lead to the same code: single player itself, where the
+client comes in over a loopback pipe and \emph{Open to LAN} in the pause menu then only binds a socket
+(Section~\ref{sec:net-lan}), and \texttt{build/slopcraft-server}, a server of its own with no client behind it
+(Section~\ref{sec:net-dedicated}). Both run \src{server\_net.c}: the listening socket, the connection list, and
+the two handlers a client meets before it logs in.
 
 \texttt{server\_listen} binds a given address (empty for every interface, which is vanilla's blank
 \texttt{server-ip}) and a port, and puts the socket in non-blocking mode. \texttt{server\_network\_tick} is the
@@ -324,12 +329,272 @@ Offline UUIDs are \java{UUID.nameUUIDFromBytes}(\texttt{"OfflinePlayer:"} + name
 variant~2 bits forced, which \src{server\_net.c} implements directly. \src{tests/test\_server.c} drives all of
 this over a real socket and checks the MD5 against the RFC~1321 vectors.
 
-\begin{deviation}{joining a SlopCraft server}
-A client that reaches the login state is disconnected with a message saying joining is not available yet.
-Everything from \java{NetHandlerLoginServer.tryAcceptPlayer} onwards --- the player list, the play handler, the
-chunk map, the entity tracker, the server-side windows, \src{server.properties} and the operator and ban lists ---
-is not written.
+\subsection{Joining a SlopCraft server}
+\label{sec:net-server}
+
+A world can be opened to other players with \texttt{/publish} (optionally \texttt{/publish <port>}), which is
+\java{IntegratedServer.shareToLAN}. The integrated server is already running and already owns the world, so
+shareToLAN has nothing to start: it binds the listening socket, starts the multicast announcement and re-sends
+everybody's permission level. \java{NetHandlerLoginServer} then runs in offline mode ---
+the profile is the offline UUID above --- and accepts the connection on the next server tick, sending
+\java{SPacketEnableCompression} before \java{SPacketLoginSuccess} and turning compression on at that point, as the
+Netty completion listener does.
+
+\java{PlayerList.initializeConnectionToPlayer} sends, in this order: \java{SPacketJoinGame}, the \texttt{MC|Brand}
+payload, \java{SPacketServerDifficulty}, \java{SPacketPlayerAbilities}, \java{SPacketHeldItemChange}, the
+permission level as an \java{SPacketEntityStatus}, the yellow \texttt{multiplayer.player.joined} line, the player
+list entries both ways, \java{SPacketPlayerPosLook}, the world border, the time, the spawn position, the weather if
+it is raining, and the inventory as \java{SPacketWindowItems}. \src{server\_chunks.c} is
+\java{PlayerChunkMap}/\java{PlayerChunkMapEntry}: it keeps an entry per chunk of each player's view square, sends
+the nearest first, sends \java{SPacketUnloadChunk} for the chunks a moving player leaves behind, and turns block
+changes inside a watched chunk into one \java{SPacketBlockChange}, an \java{SPacketMultiBlockChange} or --- at 64
+changes --- a fresh \java{SPacketChunkData} of the affected sections, exactly as vanilla's counter does.
+\src{server\_play.c} handles the serverbound side: the teleport handshake, all four movement packets with vanilla's
+speed check, digging, using an item on a block, chat and commands, keep-alive, client settings, the held slot, arm
+swings and the sneak and sprint actions, the riding jumps and \texttt{OPEN\_INVENTORY}, attacking and interacting
+with an entity, the vehicle packets (\java{CPacketVehicleMove}, \java{CPacketSteerBoat}, \java{CPacketInput}),
+\java{CPacketSpectate}, and the recipe book and advancement-tab packets. \java{handleFalling} runs after every
+movement packet, so a player the server serves takes fall damage like a local one.
+
+\subsection{What the server keeps per player}
+\label{sec:net-progress}
+
+Four things that read like single-player globals are per player on the server, in \src{server\_progress.c}:
+
+\begin{itemize}[nosep]
+\item \java{StatisticsManagerServer}: a table per player in \texttt{stats/}\emph{uuid}\texttt{.json}, with
+      \java{SPacketStatistics} answering \java{CPacketClientStatus} \texttt{REQUEST\_STATS} with the entries that
+      changed since the last request (\java{getDirty});
+\item \java{PlayerAdvancements}: progress in \texttt{advancements/}\emph{uuid}\texttt{.json}. The join sequence
+      sends one \java{SPacketAdvancementInfo} with \texttt{firstSync} set, carrying every advancement's
+      definition (\java{Advancement.Builder.writeTo} and \java{DisplayInfo.writeTo}) and the progress of the ones
+      that have any; afterwards only the advancement whose progress moved is sent. The completion announcement
+      goes to the whole player list, and \java{CPacketSeenAdvancements} is remembered and echoed back with
+      \java{SPacketSelectAdvancementsTab};
+\item \java{RecipeBookServer}: the unlocked set, saved inside the player's own NBT as \texttt{recipeBook}.
+      \java{SPacketRecipeBook} \texttt{INIT} goes out on join and \texttt{ADD} when a recipe is unlocked;
+      \java{CPacketRecipeInfo} carries the two settings and \java{markSeen}, and \java{CPacketPlaceRecipe} fills
+      the open crafting grid or answers \java{SPacketPlaceGhostRecipe};
+\item \java{ServerScoreboard}: \src{scoreboard.c} already raises the four broadcast points, and they become
+      \java{SPacketScoreboardObjective}, \java{SPacketUpdateScore}, \java{SPacketDisplayObjective} and
+      \java{SPacketTeams}. A joining player is sent the whole board (\java{PlayerList.sendScoreboard}).
+\end{itemize}
+
+\noindent Filled maps are per player too: \java{MapData.MapInfo} (\src{maps.c}) keeps the rectangle each player
+has not been sent, and \java{EntityPlayerMP.onUpdate} sends one \java{SPacketMaps} per filled map the player
+carries --- the whole dirty rectangle the first time, decorations only every fifth tick after that.
+
+\begin{deviation}{the editors that are not containers}
+The command block, structure block and command minecart editors are not windows: vanilla answers a right click on
+one with the tile entity update the chunk map already sends and opens a screen from it. The server does the same,
+so those three screens are driven by the client's own copy of the tile entity rather than by a container.
 \end{deviation}
+
+\subsection{The entity tracker}
+\label{sec:net-tracker}
+
+\src{server\_track.c} is \java{EntityTracker} and \java{EntityTrackerEntry}, one tracker per served world. Every
+entity the world holds that \java{EntityTracker.track} knows about gets an entry carrying three numbers from that
+method's long \texttt{instanceof} chain: a tracking range in blocks (64 for projectiles and items, 80 for mobs,
+minecarts and boats, 160 for TNT, falling blocks, hanging entities, armour stands and XP orbs, 256 for an end
+crystal, 512 for a player), an update frequency in ticks, and whether velocity updates are sent. The range is
+capped by \java{PlayerList.getEntityViewDistance}, which is \texttt{(view - 1) * 16}.
+
+A player starts seeing an entity when \java{updatePlayerEntity} finds it inside that range on both horizontal axes
+--- a square, not a circle --- and the entity's chunk is one the player is watching. What goes out then is
+vanilla's sequence: the spawn packet, the entity's full metadata, \java{SPacketEntityProperties}, the velocity
+(unless the spawn packet was an \java{SPacketSpawnMob}, which already carries it), one
+\java{SPacketEntityEquipment} per non-empty slot, \java{SPacketUseBed} for a sleeping player, one
+\java{SPacketEntityEffect} per active potion effect, and the passenger packets. Which spawn packet it is depends on
+the entity: \java{SPacketSpawnPlayer} for a player, \java{SPacketSpawnMob} for anything with AI,
+\java{SPacketSpawnPainting}, \java{SPacketSpawnExperienceOrb}, and \java{SPacketSpawnObject} with the object type
+id for everything else. Lightning is not tracked at all: \java{WorldServer.addWeatherEffect} sends one
+\java{SPacketSpawnGlobalEntity} to every player within 512 blocks and the client animates and removes the bolt by
+itself.
+
+Movement is the part with the most arithmetic in it. Positions are compared in 4096ths of a block
+(Section~\ref{sec:net-tracking}), and each tick the entry decides between four packets: a teleport when a delta
+does not fit in a short, when 400 ticks have passed since the last forced teleport, when the entity stopped riding
+something, or when \texttt{onGround} changed; a look-and-move when the entity both moved far enough
+($\Delta^2 \ge 128$ in those units, or every sixtieth tick) and turned by at least one 256th of a turn; a relative
+move or a look packet when only one of those is true; and nothing at all otherwise. The head yaw is a packet of its
+own, \java{SPacketEntityHeadLook}, on any change of one 256th. Velocity goes out when the motion changed by more
+than $4\times10^{-4}$, and \java{velocityChanged} sends it to the entity itself as well. Leaving the range, dying or
+having its chunk unloaded puts the entity's id in \java{EntityPlayerMP.entityRemoveQueue}, which becomes one
+\java{SPacketDestroyEntities} per player at the end of the tick.
+
+\subsubsection{A data manager that is not there}
+
+Vanilla knows which of an entity's watched values changed because every one of them lives in an
+\java{EntityDataManager} that marks itself dirty on write. SlopCraft's entities keep their state in plain C fields
+--- that is what makes the entity code readable, and it is what the renderer and the AI want --- so there is
+nothing to ask.
+
+The server-side mirror turns the question around. \texttt{meta\_build} constructs the \emph{whole}
+\java{DataParameter} set of an entity from those fields: the flags byte, air, custom name, silent and no-gravity of
+\java{Entity}; the hand states, health, potion colour and arrow count of \java{EntityLivingBase}; the AI flags of
+\java{EntityLiving}; and then the per-class entries, index for index. It is the exact inverse of the decoder in
+\src{entity\_net.c} that this client's own multiplayer side already uses, which is a useful property: the two are
+written next to each other and a mistake in either shows up as an entity that looks wrong in a SlopCraft client
+joining a SlopCraft server.
+
+The tracker entry keeps the last set it sent and diffs the encoded bytes. An entry whose bytes changed is a dirty
+\java{DataParameter}, so \java{SPacketEntityMetadata} carries exactly what vanilla's would --- without one line of
+the entity code having to know that a server exists. The same trick covers the other two watched things:
+\java{AttributeMap.getDirtyInstances} is a diff of the watched attribute values, and the equipment packets are a
+diff of the six \java{EntityEquipmentSlot} stacks. The one visible difference is that a value written and written
+back inside a single tick is not seen as a change, where vanilla's watcher would have marked it dirty; nothing in
+1.12.2 depends on that.
+
+\subsection{Server-side containers}
+\label{sec:net-containers}
+
+\src{server\_window.c} is the server half of \java{Container}. Every player owns two of them. The inventory
+container is \java{ContainerPlayer} and exists from the join sequence to the disconnect: the 2$\times$2 crafting
+grid, the four armour slots, the 36 inventory slots and the off hand, window id~0. A second one exists while a
+block or an entity has a window open, with that kind's vanilla slot layout first and the 36 player slots after it,
+because the slot index \emph{is} the protocol --- a vanilla client draws slot 7 of a chest window where a chest's
+seventh slot goes.
+
+The slot arithmetic is not written twice. \java{Container.slotClick} is already ported, in
+\src{gui\_inventory.c}, because single player clicks through it: all seven \java{ClickType}s, the
+\java{QUICK\_CRAFT} drag state machine with its three events and three modes, the shift-click merge, the hotbar
+swap, the throw and the double-click pickup-all. The server builds \java{Container}s for that same function, with
+one field added --- the \java{EntityPlayer} whose cursor stack and hotbar the click uses, which stays null for
+every client container, so single player runs the code it always ran.
+
+What the server adds around it is the protocol. Window ids come from \java{getNextWindowId}, which counts 1 to 100
+and wraps. \java{SPacketOpenWindow} goes out with the window type string, the title and the slot count, and it is
+reached through the same \java{g\_client\_hooks.open\_container} path a block uses in single player: the server
+chains itself in front of that hook, takes the containers of players it owns, and passes everything else on.
+\java{detectAndSendChanges} compares each slot against the last stack sent for it and emits
+\java{SPacketSetSlot}, with \java{EntityPlayerMP.sendSlotContents}'s two exceptions: a \java{SlotCrafting} result
+is never sent, and nothing is sent while \texttt{isChangingQuantityOnly} says the client's own prediction is still
+authoritative. A furnace's four \java{IInventory} fields and a brewing stand's two become
+\java{SPacketWindowProperty}.
+
+\java{processClickWindow}'s transaction handshake is the interesting half:
+
+\begin{enumerate}[nosep]
+  \item The click is applied to the container.
+  \item If the stack it produced equals the one the client said it would produce, an accepted
+        \java{SPacketConfirmTransaction} goes back with the client's action number, and
+        \java{detectAndSendChanges} runs with \texttt{isChangingQuantityOnly} set.
+  \item If it does not, the transaction is refused, \java{setCanCraft(false)} makes the container ignore every
+        further click, and the whole window is re-sent. The container starts accepting clicks again only when
+        \java{CPacketConfirmTransaction} comes back with the same action number.
+\end{enumerate}
+
+\noindent A spectator's click changes nothing and is answered with the window contents, which is what keeps the
+view-only container access a spectator gets (Chapter~\ref{ch:blocks}) view-only.
+
+Block inventories live in the tile entity's \texttt{Items} NBT, and are read before every click and written back
+after it --- so a hopper or a furnace ticking between two clicks is never overwritten with a stale copy --- and
+reloaded before the per-tick \java{detectAndSendChanges}, so a hopper filling a chest somebody is looking at shows
+up in the open window. A chest minecart's slots point straight into the entity's own array. The one inventory that
+is per player rather than per block is the ender chest: single player keeps it in a global, so each remote player
+gets its own copy and the global is swapped in and out around \java{readEntityFromNBT} and
+\java{writeEntityToNBT}, which makes \texttt{EnderItems} round-trip per player instead of the last player to log
+in overwriting the host's.
+
+\subsection{Open to LAN}
+\label{sec:net-lan}
+
+The pause menu's \emph{Open to LAN} button opens \java{GuiShareToLan} (\src{server\_lan.c}): a game mode selector
+cycling survival, spectator, creative and adventure in vanilla's order, an \emph{Allow Cheats} toggle, and
+\emph{Start LAN World}. The button is enabled only in a single player world that is not already shared, which is
+\java{Minecraft.isSingleplayer() \&\& !getIntegratedServer().getPublic()}.
+
+Starting it is \java{IntegratedServer.shareToLAN}. Vanilla asks \java{HttpUtil.getSuitableLanPort} for a free
+port by opening a \java{ServerSocket} on port~0 and reading back what the kernel gave it; here the listening
+socket is simply bound to port~0, which is the same thing without the window in which another process could take
+the port back. The game mode becomes \java{PlayerList.setGameType} --- what everyone who joins starts in, not what
+the host switches to --- and the cheat toggle becomes \java{setCommandsAllowedForAll}, which gives every joining
+player permission level~4. The chat line is \java{TextComponentTranslation}(\texttt{commands.publish.started}) with
+the port, i.e. ``Local game hosted on port 54321''. \texttt{/publish} does the same from the chat line, keeping the
+host's current game mode and the world's cheat setting; \texttt{/publish <port>} takes a port instead of a free
+one, which is a SlopCraft extra.
+
+A shared world also announces itself, because a LAN world nobody can find is no use. \java{ThreadLanServerPing} is
+a daemon thread that builds one string, \java{getPingResponse}:
+
+\begin{verbatim}
+[MOTD]<motd>[/MOTD][AD]<port>[/AD]
+\end{verbatim}
+
+and sends its bytes as a UDP datagram to the multicast group \texttt{224.0.2.60} port~\texttt{4445} every
+1500\,ms until it is interrupted. The MOTD is \java{MinecraftServer.getMOTD}, which for an integrated server is
+\texttt{getServerOwner() + " - " + worldName}. The socket is an ordinary \java{DatagramSocket} on an ephemeral
+port; this implementation additionally sets \texttt{IP\_MULTICAST\_TTL} to~1, the JDK's default, so the
+announcement stays on the local segment, and \texttt{IP\_MULTICAST\_LOOP} so a second client on the same machine
+sees it. The listening half is \src{net\_lan.c}, described with the multiplayer screen in
+Chapter~\ref{ch:gui}: it joins the same group, and every datagram adds
+\texttt{<sender~ip>:<announced~port>} to the list once. Because the bytes are vanilla's exactly, a real 1.12.2
+client lists a SlopCraft LAN world and a SlopCraft client lists a real one.
+\src{tests/test\_server.c} checks the datagram byte for byte and round-trips it through the parser the multiplayer
+screen uses.
+
+The one behavioural change a shared world makes to single player is that the game no longer pauses when the host
+opens a screen: \java{IntegratedServer.getPublic} is consulted by \java{Minecraft.runTick}'s
+\texttt{isGamePaused}, because the other players are still playing.
+
+\subsection{The dedicated server}
+\label{sec:net-dedicated}
+
+\texttt{make server} builds \texttt{build/slopcraft-server}. It links the same world, block, item, entity,
+generator, command and protocol code the client links --- that code \emph{is} what a server does --- and nothing
+that draws or makes noise: \src{platform\_headless.c} stands in for the window system, \src{gl\_null.c} for the
+OpenGL~1.1 the client is written against, and \src{server\_headless.c} for \src{audio.h}. The result imports no
+window, GL or audio library at all, which \texttt{make server-check} verifies from the binary's import table
+rather than from the link line.
+
+\src{server\_main.c} is \java{DedicatedServer}. Startup reads the block and item registries and the resources,
+then \texttt{server\_start\_dedicated} reads \texttt{server.properties} (writing the vanilla defaults on the first
+run), checks \texttt{eula.txt}, loads the four user lists, opens or creates the world named by
+\texttt{level-name} in the server directory, generates the spawn area and binds the socket. The tick loop is
+\java{MinecraftServer.run}: elapsed milliseconds are accumulated, 50\,ms are taken off for each tick, a backlog
+over 2000\,ms is dropped with ``Can't keep up!'' (at most one warning every 15\,s), and the loop sleeps
+$\max(1, 50 - \text{carried})$ between passes. Each tick is \java{updateTimeLightAndEntities}: the network pump,
+the game-loop function, the world tick, the random ticks around each player, queued block events, the entities,
+the tile entities, the entity tracker and the chunk map, and an autosave sweep every 900 ticks.
+
+\texttt{stop}, \texttt{SIGINT} and \texttt{SIGTERM} all set one flag; the loop finishes the tick it is in, saves
+every world and every player, closes the socket and exits. The signal handler does nothing else --- writing a
+region file from a signal handler is not something to do.
+
+\paragraph{Configuration.} \src{server\_props.c} reads and writes \texttt{server.properties} as
+\java{java.util.Properties} does, in the \java{Hashtable} order \java{Properties.store} produces, under the same
+\texttt{\#Minecraft server properties} header. What is set is honoured, what is out of range is clamped with a
+line in the log, and a key this build does not know is kept and written back rather than dropped. The operator,
+whitelist and ban lists are \texttt{ops.json}, \texttt{whitelist.json}, \texttt{banned-players.json},
+\texttt{banned-ips.json} and \texttt{usercache.json} in vanilla's format: the same pretty-printed Gson with a
+two-space indent, the same fields, \java{SimpleDateFormat}(\texttt{"yyyy-MM-dd HH:mm:ss Z"}) timestamps and the
+literal \texttt{forever} for a ban that does not expire. \java{PlayerList.allowUserToConnect} consults them in
+vanilla's order --- banned profile, whitelist, banned address, player limit --- and an operator with
+\texttt{bypassesPlayerLimit} gets in over the limit.
+
+\begin{deviation}{online-mode must be false}
+Verifying a player with Mojang needs \texttt{sessionserver.mojang.com}, and there is no HTTP or TLS code in this
+project. \texttt{online-mode} is therefore written as \texttt{false}, and a server whose file says \texttt{true}
+refuses to start rather than accept anybody under any name while appearing to have checked. Players are
+identified by name only, with the offline UUID above. \texttt{eula.txt} is written and read in vanilla's format,
+but created already accepted with a comment saying why: SlopCraft is not Mojang's software, so Mojang's EULA does
+not cover it. Setting \texttt{eula=false} still stops the server.
+\end{deviation}
+
+\paragraph{The console.} Standard input is read by a thread, as vanilla's ``Server console handler'' is, into a
+queue the tick loop drains between ticks (\java{executePendingCommands}). Each line runs through the one
+dispatcher in \src{commands.c} with \java{MinecraftServer} itself as the \java{ICommandSender}: named
+\texttt{Server}, at \java{BlockPos.ORIGIN}, in world~0, with \java{canUseCommand} always true (permission~4), and
+with every message the command produces written to the log with the formatting codes stripped instead of into a
+chat window. The commands a dedicated server adds --- \texttt{stop}, \texttt{save-all}, \texttt{save-on},
+\texttt{save-off}, \texttt{list}, \texttt{op}, \texttt{deop}, \texttt{kick}, \texttt{ban}, \texttt{ban-ip},
+\texttt{pardon}, \texttt{pardon-ip}, \texttt{banlist}, \texttt{whitelist} and \texttt{setidletimeout} --- are in
+\src{server\_commands.c} and are registered into that same table at startup, so a client build has exactly the
+single player command set and the console, a remote operator's chat and a command block all take one path through
+\java{CommandHandler.executeCommand}. A remote operator's command runs as \emph{its own} \java{EntityPlayerMP} ---
+its position, its world, its permission level --- with the replies sent back over the connection and the gray
+italic \texttt{chat.type.admin} notification going to the other operators, as \java{notifyCommandListener} does.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The wire format}
@@ -629,15 +894,14 @@ part of the game sends each, since a packet that is never sent is as good as mis
 }
 
 \begin{deviation}{serverbound packets that are never sent}
-Several vanilla actions have no effect on a server because the code that should send their packet does not call
-the encoder. Taking an item from the creative inventory (\java{CPacketCreativeInventoryAction}) does nothing, so a
-creative player on a server cannot obtain items that way. Right-clicking an armour stand sends only the plain
-interact form of \java{CPacketUseEntity}, so its armour cannot be put on or taken off. Boat paddles
-(\java{CPacketSteerBoat}), clicking a recipe in the recipe book (\java{CPacketPlaceRecipe}), the recipe-book
-settings (\java{CPacketRecipeInfo}), advancement tabs (\java{CPacketSeenAdvancements}), the statistics request and
-pick-block in a container are silent. Of the \java{CPacketEntityAction} actions only sprint, sneak and leave-bed are
-sent: a horse jump, opening the ridden animal's inventory and starting an elytra glide are never reported, so the
-server does not act on them.
+Two vanilla actions still have no effect on a server because the code that should send their packet does not call
+the encoder. Right-clicking an armour stand sends only the plain interact form of \java{CPacketUseEntity}, so its
+armour cannot be put on or taken off, and pick-block inside a container (MC|PickItem) is silent. Everything else
+is wired: the creative inventory sends \java{CPacketCreativeInventoryAction}, boat paddles send
+\java{CPacketSteerBoat}, the recipe book sends \java{CPacketPlaceRecipe} and \java{CPacketRecipeInfo}, the
+advancement screen sends \java{CPacketSeenAdvancements}, \java{GuiStats} sends the statistics request, and of the
+\java{CPacketEntityAction} actions sprint, sneak, leave-bed, the two riding jumps and opening the ridden animal's
+inventory are all sent. Starting an elytra glide is not, because elytra flight is not simulated.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -794,6 +1058,7 @@ hand are not taken from metadata, because the client predicts them or receives t
 never from \java{SPacketEntityEquipment}.
 
 \subsection{Tracking and interpolation}
+\label{sec:net-tracking}
 
 The server tracks each entity's position in fixed point, $\lfloor v\cdot4096\rfloor$
 (\java{EntityTracker.getPositionLong}), and sends relative moves as shorts in the same units. The client keeps the
@@ -1348,9 +1613,11 @@ entities, windows, the scoreboard, the player list, payloads, potion effects, at
 titles and more. The fake server checks the client's replies: keep-alive, teleport confirmation, position, abilities,
 clicks, transactions and vehicle moves.
 
-\src{tests/test\_saves.c} runs every save in \texttt{build/testgame/saves}, a set of copies that is never the real
-\texttt{saves} folder (the test refuses to run on it), through the save code without writing into it. For every
-world and dimension it checks:
+\src{tests/test\_saves.c} runs every world in \texttt{build/testgame/saves} --- the test worlds
+\src{tools/testworlds.sh} builds (\S\ref{sec:testworlds}), never the real \texttt{saves} folder, which the test
+refuses to run on --- through the save code without writing into it. The NBT identity checks below need chunks a
+real client wrote, so in practice they run over the \src{halloween} copy. For every world and dimension it
+checks:
 
 \begin{enumerate}[nosep]
   \item \textbf{NBT identity.} Every chunk in every region file, and every \texttt{.dat} file, is decompressed,

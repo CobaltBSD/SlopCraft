@@ -29,6 +29,7 @@
 #include "maps.h"           /* book_open (MC|BOpen) */
 #include "stats.h"          /* GuiStats.onStatsUpdated */
 #include "scoreboard.h"     /* single player scoreboard mirror and player name (commands agent) */
+#include "gui_enchant.h"     /* ContainerRepair.updateRepairOutput, run on this side too (see the anvil below) */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -204,8 +205,65 @@ static void enchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
 }
 
 /* ---- anvil ------------------------------------------------------------------------------------------- */
+/* ContainerRepair lives on both sides in vanilla, and has to here as well: EntityPlayerMP.sendSlotContents drops
+ * the SPacketSetSlot for every slot while the server is answering a click (isChangingQuantityOnly), so the output
+ * stack never arrives over the wire.  A vanilla client computes it itself from the two inputs, and so does this
+ * one - the same updateRepairOutput the single-player screen and the server run (gui_enchant.c). */
 typedef struct { TextField name; } AnvilState;
 static AnvilState g_anvil;
+static AnvilLogic g_net_anvil;
+
+static void net_anvil_recompute(Container *c) {
+    Player *p = c->g ? c->g->player : NULL;
+    ItemStack out = anvil_update_output(&g_net_anvil, c->slots[0].st, c->slots[1].st, p && p->is_creative);
+    st_set(c->slots[2].st, out);
+}
+
+static void net_anvil_changed(Container *c, int i) {
+    if (i == 0 || i == 1) net_anvil_recompute(c);
+}
+
+static int net_anvil_can_take(Container *c, int i) {
+    if (i != 2) return 1;
+    Player *p = c->g ? c->g->player : NULL;
+    return p && (p->is_creative || p->xp_level >= g_net_anvil.maximum_cost) && g_net_anvil.maximum_cost > 0 &&
+           !stack_empty(c->slots[2].st);
+}
+
+/* ContainerRepair.transferStackInSlot (0 left, 1 right, 2 output, 3..38 player) */
+static ItemStack transfer_anvil_net(Container *c, int n) {
+    ItemStack none = stack_make(0, 0, 0);
+    ItemStack *s = c->slots[n].st;
+    if (stack_empty(s)) return none;
+    ItemStack ret = stack_copy(s);
+    int ok = 1;
+    if (n == 2) ok = container_merge(c, s, 3, 39, 1);
+    else if (n == 0 || n == 1) ok = container_merge(c, s, 3, 39, 0);
+    else if (n >= 3 && n < 39) ok = container_merge(c, s, 0, 2, 0);
+    if (!ok) { stack_free(&ret); return none; }
+    if (stack_empty(s)) slot_put(c, n, stack_make(0, 0, 0));
+    else { c->dirty = 1; if (c->changed) c->changed(c, n); }
+    if (!stack_empty(s) && s->count == ret.count) { stack_free(&ret); return none; }
+    if (c->on_take) c->on_take(c, n, s);
+    return ret;
+}
+
+/* the output slot's onTake, without the half of it World.isRemote guards (the anvil's own damage) */
+static void net_anvil_on_take(Container *c, int i, ItemStack *taken) {
+    (void)taken;
+    if (i != 2) return;
+    Player *p = c->g ? c->g->player : NULL;
+    if (p && !p->is_creative) player_remove_levels(p, g_net_anvil.maximum_cost);
+    slot_put(c, 0, stack_make(0, 0, 0));
+    if (g_net_anvil.material_cost > 0 && !stack_empty(c->slots[1].st) &&
+        c->slots[1].st->count > g_net_anvil.material_cost) {
+        c->slots[1].st->count -= g_net_anvil.material_cost;
+        c->dirty = 1;
+    } else {
+        slot_put(c, 1, stack_make(0, 0, 0));
+    }
+    g_net_anvil.maximum_cost = 0;
+}
 
 static void anvil_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)mx; (void)my; (void)partial;
@@ -242,10 +300,12 @@ static void anvil_key(Screen *s, Game *g, int key, uint32_t chr) {
     ContainerScreen *cs = s->data;
     if (key != KEY_ESCAPE && textfield_key(&g_anvil.name, key, chr)) {
         net_send_item_name(g_anvil.name.text);
+        /* ContainerRepair.updateItemName runs on this side too, so the preview follows the typing */
+        anvil_set_item_name(&g_net_anvil, cs->c.slots[2].st, g_anvil.name.text);
+        net_anvil_recompute(&cs->c);
         return;
     }
     cs_key(s, g, key, chr);
-    (void)cs;
 }
 
 static void anvil_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
@@ -749,6 +809,11 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
         cs->draw_bg = anvil_bg;
         cs->draw_fg = anvil_fg;
         cs->layout = anvil_layout;
+        memset(&g_net_anvil, 0, sizeof g_net_anvil);
+        c->changed = net_anvil_changed;
+        c->on_take = net_anvil_on_take;
+        c->custom_can_take = net_anvil_can_take;
+        c->transfer = transfer_anvil_net;
         cls = &ANVIL_CLASS;
         break;
     }
@@ -803,6 +868,7 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
 static Screen *factory(Game *g, int window_id, const char *type, const char *title, int slots) {
     Screen *s = build_window(g, window_id, type, title, slots);
     if (!s) log_warn("net: unsupported container type '%s'", type);
+    else log_info("net: opened container '%s' (%d slots, window %d)", type, slots, window_id);
     return s;
 }
 

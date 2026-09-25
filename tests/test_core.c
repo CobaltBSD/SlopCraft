@@ -1,9 +1,15 @@
 /* test_core.c - smoke tests for the dependency-free core against real game files.
  *
+ * Test world: build/testgame/saves/halloween, a copy of one of the user's own saves (see tests/testworlds.h,
+ * which declares it, and tools/testworlds.sh, which makes it). The NBT round trip below wants a level.dat that a
+ * real vanilla 1.12.2 client wrote, not one we wrote ourselves, which is the whole reason that world is a copy.
+ * This test links only the dependency-free core, so it does not include testworlds.h; the path is spelt out.
+ *
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_core.c src/util.c src/compress.c \
- *     src/json.c src/nbt.c src/png.c src/zip.c -o build/test_core.exe && ./build/test_core.exe
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include tests/test_core.c \
+ *     src/util.c src/compress.c src/json.c src/nbt.c src/png.c src/zip.c -o build/test_core.exe \
+ *     -Ltools/deps/lib -lpng -lz && ./build/test_core.exe
  */
 #include "../src/util.h"
 #include <stdlib.h>
@@ -95,6 +101,10 @@ int main(int argc, char **argv) {
     /* a copy under build/testgame: tests never read or write the real 1.12.2/saves */
     snprintf(path, sizeof path, "%s/build/testgame/saves/halloween/level.dat", root);
     Nbt *lvl = nbt_load_gzip(path);
+    if (!lvl)
+        fprintf(stderr, "\n*** missing test world: %s\n"
+                        "    It is a copy of a save a real vanilla 1.12.2 client wrote (tests/testworlds.h says why).\n"
+                        "    Nothing creates it automatically. Run:  sh tools/testworlds.sh\n\n", path);
     CHECK(lvl != NULL);
     if (lvl) {
         Nbt *data = nbt_get(lvl, "Data");

@@ -439,8 +439,9 @@ static XpSeedSlot *xp_seed_slot(Player *p) {
 int  player_xp_seed(Player *p) { return p ? xp_seed_slot(p)->seed : 0; }
 void player_set_xp_seed(Player *p, int seed) { if (p) xp_seed_slot(p)->seed = seed; }
 
-/* EntityPlayer.addExperienceLevel for negative amounts / onEnchant */
-static void player_remove_levels(Player *p, int n) {
+/* EntityPlayer.addExperienceLevel for negative amounts / onEnchant (gui_enchant.h: the anvil's output slot on the
+ * server side charges the levels through it too) */
+void player_remove_levels(Player *p, int n) {
     p->xp_level -= n;
     if (p->xp_level < 0) {
         p->xp_level = 0;
@@ -686,6 +687,17 @@ ItemStack anvil_update_output(AnvilLogic *a, const ItemStack *left, const ItemSt
     }
     stack_free(&out);
     return none;
+}
+
+/* ContainerRepair.updateItemName's first half (gui_enchant.h): the name is recorded and applied to the output
+ * stack the container is holding, and the caller runs anvil_update_output next. */
+void anvil_set_item_name(AnvilLogic *a, ItemStack *output, const char *name) {
+    a->has_name = 1;
+    snprintf(a->name, sizeof a->name, "%s", name ? name : "");
+    if (output && !stack_empty(output)) {
+        if (is_blank(a->name)) stack_clear_custom_name(output);
+        else stack_set_display_name(output, a->name);
+    }
 }
 
 /* ================================================================== shared screen helpers */
@@ -1139,12 +1151,7 @@ static void anvil_recompute(AnvilExt *a) {
 
 /* ContainerRepair.updateItemName */
 static void anvil_update_item_name(AnvilExt *a, const char *name) {
-    a->logic.has_name = 1;
-    snprintf(a->logic.name, sizeof a->logic.name, "%s", name);
-    if (!stack_empty(&a->slots[2])) {
-        if (is_blank(name)) stack_clear_custom_name(&a->slots[2]);
-        else stack_set_display_name(&a->slots[2], name);
-    }
+    anvil_set_item_name(&a->logic, &a->slots[2], name);
     anvil_recompute(a);
 }
 

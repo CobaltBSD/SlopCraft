@@ -1,14 +1,20 @@
-/* server_net.c - NetworkSystem / NetworkManager for the SlopCraft server (protocol 340).
- *
- * What is here: the listening socket, the connection list, NetHandlerHandshakeTCP, NetHandlerStatusServer (the
- * server list ping a vanilla client sends before it joins) and the small helpers every other server_*.c uses
+/* server_net.c - NetworkSystem / NetworkManager for the SlopCraft server (protocol 340), plus MinecraftServer's
+ * lifecycle: the listening socket, the connection list, NetHandlerHandshakeTCP, NetHandlerStatusServer (the server
+ * list ping a vanilla client sends before it joins), NetHandlerLoginServer in offline mode, the per-tick pump the
+ * host's client drives (server_tick_pre / server_tick_post) and the small helpers every other server_*.c uses
  * (framing through NetConn, disconnects, the "[HH:MM:SS] [Server thread/INFO]" log, the JSON text components,
  * offline UUIDs).  Connections are non-blocking and polled once per tick from server_network_tick.
  *
- * Not implemented yet: NetHandlerLoginServer beyond the handshake (a client that asks to log in is disconnected
- * with a message saying so), and everything downstream of it - the player list, the play handler, the chunk map
- * and the entity tracker.  server.h lists the files those belong in. */
-#include "server.h"
+ * Online mode is not supported, so NetHandlerLoginServer goes straight from CPacketLoginStart to READY_TO_ACCEPT
+ * with an offline profile; the connection is then accepted on the next server tick, exactly as vanilla's
+ * NetHandlerLoginServer.update does.  server.h lists which parts of the play stack exist. */
+#include "server_internal.h"
+#include "commands.h"
+#include "world.h"
+#include "maps.h"
+#include "dragon_fight.h"
+#include "mods.h"
+#include "options.h"
 #include "util.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,6 +29,9 @@ Server g_server;
 
 int server_is_running(void) { return g_server.running; }
 int server_lan_public(void) { return g_server.lan_public; }
+/* MinecraftServer.initiateShutdown: /stop and the SIGINT handler only set this; the tick loop in server_main.c
+ * (or, for a LAN world, game.c leaving the world) does the actual stopping between ticks. */
+void server_request_stop(void) { g_server.stopping = 1; }
 
 /* ------------------------------------------------------------------ logging
  * MinecraftServer's log line: "[HH:MM:SS] [Server thread/INFO]: ..." */
@@ -209,6 +218,12 @@ int sv_send(ServerConn *c, int id, const Buf *payload) {
 
 void sv_disconnect(ServerConn *c, const char *json_reason) {
     if (!c || c->conn.closed) return;
+    {   /* the plain text of the reason, for the log line onDisconnect writes */
+        char *text = net_text_format_json(json_reason ? json_reason : "{\"text\":\"Disconnected\"}");
+        net_strip_formatting(text);
+        snprintf(c->reason, sizeof c->reason, "%s", text);
+        free(text);
+    }
     Buf b = {0};
     pw_string(&b, json_reason ? json_reason : "{\"text\":\"Disconnected\"}");
     /* SPacketDisconnect is 0x00 during login and 0x1A in play */
@@ -225,6 +240,9 @@ void sv_disconnect_tr(ServerConn *c, const char *key) {
 }
 
 static void conn_free(ServerConn *c) {
+    /* NetworkManager.handleDisconnection -> INetHandler.onDisconnect */
+    if (c->player) sv_player_disconnected(c->player, c->reason[0] ? c->reason : "Disconnected");
+    free(c->delayed);   /* a DELAY_ACCEPT player that never made it into the list */
     net_conn_close(&c->conn);
     free(c);
 }
@@ -285,17 +303,23 @@ static void handle_status(ServerConn *c, int id, PRead *r) {
     }
 }
 
-/* ------------------------------------------------------------------ NetHandlerLoginServer (partial) */
+/* ------------------------------------------------------------------ NetHandlerLoginServer (offline mode) */
 static void handle_login(ServerConn *c, int id, PRead *r) {
     if (id != 0x00) { c->conn.closed = 1; return; }   /* 0x01 encryption response: online mode is unsupported */
+    if (c->login_state != SVL_HELLO) { c->conn.closed = 1; return; }   /* Validate "Unexpected hello packet" */
     pr_string(r, c->name, sizeof c->name, 16);
     if (r->err || !c->name[0]) { c->conn.closed = 1; return; }
     sv_offline_uuid(c->name, c->uuid);
-    sv_log("%s (%s) tried to join, but this build cannot accept players yet", c->name, c->ip);
-    char *json = sv_text_json("This SlopCraft server can answer the server list ping, "
-                              "but joining is not implemented yet.");
-    sv_disconnect(c, json);
-    free(json);
+    if (!g_server.g || !sv_world(0)) {
+        /* the listening socket is up but no world is hosted (the tests drive the server like this) */
+        sv_log("%s (%s) tried to join, but this server is not hosting a world", c->name, c->ip);
+        char *json = sv_text_json("This SlopCraft server is not hosting a world.");
+        sv_disconnect(c, json);
+        free(json);
+        return;
+    }
+    /* isServerInOnlineMode() is always false here, so processLoginStart takes the offline branch */
+    c->login_state = SVL_READY_TO_ACCEPT;
 }
 
 static void conn_poll(ServerConn *c) {
@@ -311,10 +335,32 @@ static void conn_poll(ServerConn *c) {
         case SVC_HANDSHAKE: handle_handshake(c, id, &body); break;
         case SVC_STATUS:    handle_status(c, id, &body); break;
         case SVC_LOGIN:     handle_login(c, id, &body); break;
+        case SVC_PLAY:      if (c->player) sv_handle_play(c->player, id, &body); break;
         default:            c->conn.closed = 1; break;
         }
         if (c->conn.closed) return;
     }
+}
+
+/* NetworkSystem.addLocalEndpoint: a connection that never touches a socket. The server end joins the connection
+ * list and is polled by server_network_tick like any other; the client end is handed back in *client, already
+ * attached to the other side of the pipe, and talks the same handshake -> login -> play sequence a remote client
+ * does (vanilla's single player does exactly that over its LocalChannel). Compression is left off: SPacketCompression
+ * is never sent over a local endpoint, because there is nothing to compress for. */
+int server_accept_local(NetConn *client, char *err, size_t errlen) {
+    if (!g_server.running) { snprintf(err, errlen, "no server running"); return -1; }
+    if (g_server.conn_count >= SERVER_MAX_CONNS) { snprintf(err, errlen, "too many connections"); return -1; }
+    NetPipe *p = net_pipe_new();
+    ServerConn *c = xcalloc(1, sizeof *c);
+    net_conn_init_pipe(&c->conn, p, 1);
+    net_conn_init_pipe(client, p, 0);
+    c->state = SVC_HANDSHAKE;
+    c->login_state = SVL_HELLO;
+    snprintf(c->ip, sizeof c->ip, "127.0.0.1");
+    snprintf(c->addr, sizeof c->addr, "local");
+    c->last_read = net_time();
+    g_server.conns[g_server.conn_count++] = c;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ lifecycle */
@@ -345,16 +391,136 @@ void server_close_listener(void) {
     g_server.running = 0;
 }
 
+/* GuiShareToLan on a split world: the server is already up, so only the listener is new (NetworkSystem.addEndpoint) */
+int server_publish_split(int port, char *err, size_t errlen) {
+    if (!server_is_split()) { snprintf(err, errlen, "no integrated server"); return -1; }
+    if (g_server.listener || g_server.publish_request) { snprintf(err, errlen, "already open to LAN"); return -1; }
+    if (g_server.thread && !net_thread_is_current(g_server.thread)) {
+        /* binding the socket and re-sending everybody's permission level is the server's work: ask, do not do.
+         * /publish typed by a player already runs on the server thread, so that path falls through and the
+         * command can report the port it got. */
+        g_server.publish_request = port > 0 ? port : 1;
+        return 0;
+    }
+    if (server_listen("", port, err, errlen) != 0) return -1;
+    g_server.lan_public = 1;
+    g_server.paused = 0;
+    return 0;
+}
+
 void server_flush_all(void) {
     for (int i = 0; i < g_server.conn_count; i++)
         if (!g_server.conns[i]->conn.closed && net_conn_flush(&g_server.conns[i]->conn) < 0)
             g_server.conns[i]->conn.closed = 1;
 }
 
+/* ------------------------------------------------------------------ worlds and block state ids */
+/* mods.h: the registration order of a mod dimension, or -1. NULL in a build with no mod loader, which is
+ * every test that runs a server - so the slots below 3 are reached exactly as they were before. */
+int (*g_mods_dim_slot_hook)(int dim);
+
+/* The slot a dimension's World lives in. 0, -1 and 1 are the three vanilla ones; a mod dimension (mods.h) gets
+ * a slot of its own from 3 upwards, in registration order. Anything unknown falls back to the overworld's
+ * slot, which is what every dimension but -1 and 1 used to do - and what made travelling to a mod dimension
+ * install it on top of the overworld. */
+int sv_dim_index(int dim) {
+    if (dim == -1) return 1;
+    if (dim == 1) return 2;
+    if (dim != 0 && g_mods_dim_slot_hook) {
+        int slot = g_mods_dim_slot_hook(dim);
+        if (slot >= 0 && 3 + slot < SV_MAX_WORLDS) return 3 + slot;
+    }
+    return 0;
+}
+
+World *sv_world(int dim) { return g_server.worlds[sv_dim_index(dim)]; }
+
+/* the overworld a running server owns; NULL when none does.  scoreboard.c asks, because the scoreboard belongs
+ * to whoever owns the save directory and that is the server as soon as one runs. */
+/* The World this server holds for dimension 0, whether or not the listener is still open: the shutdown saves the
+ * scoreboard and the maps through here, and by then server_close_listener has already cleared "running". */
+World *server_overworld(void) { return g_server.worlds[sv_dim_index(0)]; }
+
+/* forward: sv_install_world / sv_uninstall_world attach and detach the per-world listener, PlayerChunkMap and
+ * EntityTracker; defined with the rest of the integrated server's lifecycle below. */
+static void sv_install_world(int idx, World *w, int owned);
+static void sv_uninstall_world(int idx);
+static void sv_tick_network_and_players(Game *g);
+static void sv_tick_worlds_and_trackers(Game *g);
+static void sv_set_paused_now(int paused);
+static void sv_drop_closed_conns(void);
+
+/* MinecraftServer.getWorld: the world of a dimension, opening it the first time somebody travels there.
+ *
+ * Vanilla loads all three WorldServers at startup (MinecraftServer.loadAllWorlds) and keeps them for the life of
+ * the server. Here the overworld is the one the server opened when the world was loaded (or, in the dedicated
+ * server, the one its Game holds), and the Nether and the End are opened on demand as WorldServerMulti: they share
+ * the overworld's save directory, its session lock, its level.dat (which they never write - World.derived_from)
+ * and its game rules, time and weather. */
+World *sv_world_open(int dim) {
+    int idx = sv_dim_index(dim);
+    if (g_server.worlds[idx]) return g_server.worlds[idx];
+    Game *g = g_server.g;
+    /* the dedicated server's Game holds the world it opened at startup: that is this dimension's WorldServer, and
+     * server_dedicated_tick ticks it. An integrated server's client world is remote, so this never matches it. */
+    if (g && g->world && !g->world->is_remote && g->world->dimension == dim) {
+        sv_install_world(idx, g->world, 0);
+        return g->world;
+    }
+    if (!g_server.world_dir[0]) return NULL;        /* nothing is hosted at all (the tests drive the server like this) */
+    /* server.properties allow-nether=false: DimensionManager never registers -1, so travel simply does not happen */
+    if (dim == -1 && g_server.dedicated && !g_server.allow_nether) return NULL;
+    World *w = world_open(g_server.world_dir, dim);
+    if (!w) { sv_warn("could not open dimension %d of %s", dim, g_server.world_dir); return NULL; }
+    /* the overworld holds the real WorldInfo; every other dimension reads it through DerivedWorldInfo */
+    World *base = idx == 0 ? NULL : g_server.worlds[0];
+    if (base) {
+        w->derived_from = base;                     /* DerivedWorldInfo: time, weather and game rules come from [0] */
+        w->info.world_time = base->info.world_time;
+        w->info.total_time = base->info.total_time;
+        w->info.raining = base->info.raining;
+        w->info.thundering = base->info.thundering;
+        w->rain_strength = w->prev_rain_strength = base->rain_strength;
+        w->thunder_strength = w->prev_thunder_strength = base->thunder_strength;
+        w->info.difficulty = base->info.difficulty;
+        w->info.allow_commands = base->info.allow_commands;
+        w->session_lock_time = base->session_lock_time;   /* one SaveHandler, so one session.lock */
+        w->read_only = base->read_only;
+    } else {
+        world_session_lock(w);
+    }
+    w->game = g;
+    world_calculate_skylight_subtracted(w, 1.0f);
+    sv_install_world(idx, w, 1);
+    sv_log("Preparing dimension %d (%s)", dim, dim == -1 ? "Nether" : dim == 1 ? "The End" : "Overworld");
+    return w;
+}
+
+/* Block.BLOCK_STATE_IDS.get(state): the global palette id (id << 4 | meta) */
+int sv_state_id(BState s) {
+    int id = 0;
+    int meta = block_state_to_legacy(s, &id);
+    return (id << 4) | (meta & 15);
+}
+
+/* Block.getStateId(state): id | meta << 12, as SPacketEffect 2001 and the particle packets carry it */
+int sv_block_state_id(BState s) {
+    int id = 0;
+    int meta = block_state_to_legacy(s, &id);
+    return (id & 0xFFF) | (meta << 12);
+}
+
+/* NetworkSystem.networkTick's tail: drop the connections that closed during this pass */
+static void sv_drop_closed_conns(void) {
+    for (int i = g_server.conn_count - 1; i >= 0; i--)
+        if (g_server.conns[i]->conn.closed) { conn_free(g_server.conns[i]); g_server.conns[i] = g_server.conns[--g_server.conn_count]; }
+}
+
 void server_network_tick(void) {
     if (!g_server.running) return;
-    /* NetworkSystem.networkTick: accept everything waiting, then poll every connection */
-    for (;;) {
+    /* NetworkSystem.networkTick: accept everything waiting, then poll every connection. A split single player
+     * runs with no listening socket at all until the world is opened to LAN; only the pipe endpoints exist. */
+    while (g_server.listener) {
         NetSocket s = net_sock_accept(g_server.listener, 0);
         if (s == NET_INVALID_SOCKET) break;
         if (g_server.conn_count >= SERVER_MAX_CONNS) { net_sock_close(s); continue; }
@@ -372,4 +538,692 @@ void server_network_tick(void) {
     server_flush_all();
     for (int i = g_server.conn_count - 1; i >= 0; i--)
         if (g_server.conns[i]->conn.closed) conn_remove(i);
+}
+
+/* ================================================================== MinecraftServer lifecycle (integrated)
+ * The integrated server opens and owns the world; the client that shares the process joins it over the pipe like
+ * any other player (server.h).  What this half adds is the block-change listener the PlayerChunkMap needs and the
+ * per-tick pump below, which game.c calls around its own tick unless the server has a thread of its own. */
+/* One block-change listener per world slot. The listener signature carries no World (the context is the Game the
+ * client's own renderer listener wants), so the dimension is baked into three thin functions instead. Whatever was
+ * installed on the world before is chained in front, which for a world the server owns is nothing: no renderer is
+ * looking at it. */
+static BlockChangeListener sv_prev_block_change[3];
+
+static void sv_block_change_at(int idx, void *ctx, int x, int y, int z, BState o, BState n, int flags) {
+    if (sv_prev_block_change[idx]) sv_prev_block_change[idx](ctx, x, y, z, o, n, flags);
+    /* World.notifyBlockUpdate -> PlayerChunkMap.markBlockForUpdate, only for flags with SEND_TO_CLIENT */
+    if (g_server.running && (flags & SET_SEND_TO_CLIENT) && g_server.worlds[idx])
+        sv_chunkmap_block_changed(g_server.worlds[idx], x, y, z);
+}
+
+static void sv_bc0(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(0, c, x, y, z, o, n, f); }
+static void sv_bc1(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(1, c, x, y, z, o, n, f); }
+static void sv_bc2(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(2, c, x, y, z, o, n, f); }
+static const BlockChangeListener SV_BC[3] = {sv_bc0, sv_bc1, sv_bc2};
+
+/* the whole of what makes a World a WorldServer here: the block-change listener the PlayerChunkMap needs, the
+ * chunk map itself and the EntityTracker */
+static void sv_install_world(int idx, World *w, int owned) {
+    if (!w || g_server.worlds[idx] == w) return;
+    g_server.worlds[idx] = w;
+    g_server.world_owned[idx] = owned;
+    if (w->on_block_change != SV_BC[idx]) {
+        sv_prev_block_change[idx] = w->on_block_change;
+        w->on_block_change = SV_BC[idx];
+    }
+    sv_chunkmap_init(w, g_server.view_distance);
+    sv_track_init(w);
+}
+
+/* the inverse: the world is about to be freed (or handed back to the client), so the map and tracker go first. A
+ * world the server opened is saved and closed here too. */
+static void sv_uninstall_world(int idx) {
+    World *w = g_server.worlds[idx];
+    if (!w) return;
+    /* ScoreboardSaveData belongs to the overworld's MapStorage and scoreboard.c finds that world through
+     * server_overworld(), so it has to be written before this world stops being the server's overworld. */
+    if (idx == sv_dim_index(0)) sv_save_level_data();
+    sv_track_free(w);
+    sv_chunkmap_free(w);
+    if (w->on_block_change == SV_BC[idx]) w->on_block_change = sv_prev_block_change[idx];
+    sv_prev_block_change[idx] = NULL;
+    int owned = g_server.world_owned[idx];
+    g_server.worlds[idx] = NULL;
+    g_server.world_owned[idx] = 0;
+    if (owned) {
+        void world_free_entities(World *w);
+        /* the dedicated server's Game points at the world it owns; nothing may read it after this */
+        if (g_server.g && g_server.g->world == w) g_server.g->world = NULL;
+        world_save_all(w);
+        maps_free(w);           /* MapStorage.saveAllData, then the maps go with the world */
+        dragon_fight_free(w);
+        world_free_entities(w);
+        world_close(w);
+    }
+}
+
+/* the cached "players" sample of the status response (ServerStatusResponse.Players.setPlayers) */
+static void sv_refresh_status_players(void) {
+    free(g_server.status_players_json);
+    g_server.status_players_json = NULL;
+    if (g_server.player_count <= 0) return;
+    Buf b = {0};
+    pw_bytes(&b, (const uint8_t *)",\"sample\":[", 11);
+    int n = g_server.player_count > 12 ? 12 : g_server.player_count;
+    for (int i = 0; i < n; i++) {
+        if (i) pw_u8(&b, ',');
+        pw_bytes(&b, (const uint8_t *)"{\"id\":", 6);
+        char uuid[37];
+        net_uuid_to_string(g_server.players[i]->uuid, uuid);
+        sv_json_escape(&b, uuid);
+        pw_bytes(&b, (const uint8_t *)",\"name\":", 8);
+        sv_json_escape(&b, g_server.players[i]->name);
+        pw_u8(&b, '}');
+    }
+    pw_u8(&b, ']');
+    pw_u8(&b, 0);
+    g_server.status_players_json = (char *)b.data;
+}
+
+
+/* ================================================================== the split single player
+ * IntegratedServer as vanilla has it: a WorldServer of the server's own, a WorldClient in the client, and a
+ * LocalChannel between them. No host player is put in the player list - the host logs in over the pipe like
+ * anybody else - and no socket is bound until the world is opened to LAN, so server_listen is not called here and
+ * server_network_tick has to cope with g_server.listener == 0. */
+int server_start_split(Game *g, const char *world_dir, const char *level_name, const WorldSettings *ws,
+                       char *err, size_t errlen) {
+    if (g_server.running) { snprintf(err, errlen, "already running"); return -1; }
+    if (!g || !world_dir || !world_dir[0]) { snprintf(err, errlen, "no world directory"); return -1; }
+    World *w = world_open(world_dir, 0);
+    if (!w) {
+        if (!ws) { snprintf(err, errlen, "no readable level.dat in %s", world_dir); return -1; }
+        w = world_create_with(world_dir, level_name && level_name[0] ? level_name : "World", ws);
+        if (!w) { snprintf(err, errlen, "could not create the world in %s", world_dir); return -1; }
+    }
+    memset(&g_server, 0, sizeof g_server);
+    g_server.g = g;
+    g_server.dedicated = 0;
+    g_server.running = 1;                 /* running without a listener: server_accept_local is the only door */
+    g_server.max_players = 8;
+    /* IntegratedPlayerList's 10, immediately replaced by the client's render distance (sv_sync_view_distance) */
+    g_server.view_distance = g_options.render_distance < 3 ? 3 : g_options.render_distance > 32 ? 32 : g_options.render_distance;
+    g_server.compression_threshold = 256;
+    g_server.build_limit = 256;
+    g_server.op_level = 4;
+    g_server.game_type_override = -1;     /* the world's own game type (WorldInfo.getGameType) */
+    g_server.commands_allowed_for_all = 0;
+    g_server.allow_flight = 1;
+    g_server.pvp = 1;
+    g_server.allow_nether = 1;
+    g_server.lan_public = 0;              /* IntegratedServer.getPublic: not until shareToLAN */
+    g_server.player_idle_timeout = 0;
+    snprintf(g_server.owner, sizeof g_server.owner, "%s", g_net.username[0] ? g_net.username : "Player");
+    snprintf(g_server.data_dir, sizeof g_server.data_dir, "%s", g->game_dir);
+    snprintf(g_server.world_dir, sizeof g_server.world_dir, "%s", world_dir);
+    snprintf(g_server.motd, sizeof g_server.motd, "%s - %s", g_server.owner, w->info.level_name);
+    w->game = g;
+    world_session_lock(w);
+    if (!net_translate) net_translate = i18n;
+    sv_install_world(0, w, 1);
+    sv_window_hooks_install();
+    sv_event_hooks_install();
+    sv_scoreboard_hooks_install();
+    net_local_endpoint = server_accept_local;   /* the door the host's client comes in through */
+    /* MinecraftServer.prepareSpawnArea, shortened: the client's "Downloading terrain" screen covers the rest,
+     * and the PlayerChunkMap generates what it sends anyway. This only keeps the first join from arriving in a
+     * world with no ground under it. */
+    world_request_chunks(w, w->info.spawn_x >> 4, w->info.spawn_z >> 4, 2, 64);
+    sv_log("Started the integrated server for \"%s\"", w->info.level_name);
+    return 0;
+}
+
+/* every integrated server is the split one now: the dedicated server is the only other shape (server.h) */
+int server_is_split(void) { return g_server.running && !g_server.dedicated; }
+
+/* IntegratedServer.tick: while the game is paused only the network runs, so a player who opens the world to LAN
+ * later still gets in, and the world stands still exactly as single player expects. The transition into paused
+ * saves, as vanilla's "Saving and pausing game..." does. */
+static void sv_set_paused_now(int paused) {
+    if (g_server.paused == !!paused) return;
+    g_server.paused = !!paused;
+    if (!g_server.paused) return;
+    sv_log("Saving and pausing game...");
+    sv_save_all_players();
+    sv_save_level_data();
+    for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.world_owned[i] && g_server.worlds[i]) world_save_all(g_server.worlds[i]);
+}
+
+/* Called by the client every tick. With a thread this only records the wish; the thread does the saving, because
+ * the saving is the server's own work and must not run on the client's thread. */
+void server_set_paused(int paused) {
+    if (!server_is_split()) return;
+    g_server.pause_request = !!paused;
+    if (!g_server.thread) sv_set_paused_now(paused);
+}
+
+/* ================================================================== MinecraftServer lifecycle (dedicated)
+ * DedicatedServer.init: read server.properties (creating it on the first run), check eula.txt, load the operator,
+ * whitelist and ban lists, load or create the world named by level-name, then bind the listening socket.
+ * server_main.c owns main(), the console and the tick loop; everything that has to reach the statics above lives
+ * here, beside the integrated server's version of the same thing. */
+
+/* WorldInfo's seed from the level-seed property (DedicatedServer.init): empty is random, a number is used as is
+ * (except 0), anything else is its String.hashCode(). */
+static int64_t seed_from_property(const char *s) {
+    if (!s || !s[0]) {
+        JRandom r;
+        jr_seed(&r, (int64_t)util_wall_millis() * 1000003LL + 42LL);
+        return jr_next_long(&r);
+    }
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (end && !*end && v != 0) return (int64_t)v;
+    return (int64_t)java_string_hash(s);
+}
+
+/* WorldType.parseWorldType: the name as the generator registry spells it, else "default" */
+static const char *world_type_from_property(const char *s) {
+    static const char *const TYPES[] = {"default", "flat", "largeBiomes", "amplified", "customized",
+                                        "debug_all_block_states", "default_1_1"};
+    for (int i = 0; i < (int)(sizeof TYPES / sizeof TYPES[0]); i++) {
+        const char *t = TYPES[i];
+        size_t n = strlen(t);
+        if (strlen(s) == n) {
+            size_t k = 0;
+            while (k < n && (s[k] | 32) == (t[k] | 32)) k++;
+            if (k == n) return t;
+        }
+    }
+    return "default";
+}
+
+int server_start_dedicated(Game *g, const char *dir, const char *level, int port, char *err, size_t errlen) {
+    if (g_server.running) { snprintf(err, errlen, "already running"); return -1; }
+    dir_create_all(dir);
+    ServerProps props;
+    char path[1200];
+    snprintf(path, sizeof path, "%s/server.properties", dir);
+    memset(&g_server, 0, sizeof g_server);
+    snprintf(g_server.data_dir, sizeof g_server.data_dir, "%s", dir);
+    sv_props_load(&props, path);
+    if (level && level[0]) snprintf(props.level_name, sizeof props.level_name, "%s", level);
+    if (port >= 0) props.server_port = port;
+    if (!sv_eula_check(dir)) {
+        snprintf(err, errlen, "You need to agree to the EULA in order to run the server. Go to eula.txt for more info.");
+        return -1;
+    }
+    /* Mojang session authentication needs sessionserver.mojang.com and is not implemented (server.h), so an
+     * online-mode server would let anybody in under any name.  Refuse rather than pretend. */
+    if (props.online_mode) {
+        snprintf(err, errlen, "online-mode=true is not supported: SlopCraft has no Mojang authentication. "
+                              "Set online-mode=false in server.properties (players are then identified by name only).");
+        return -1;
+    }
+    g_server.props = props;
+    g_server.dedicated = 1;
+    g_server.g = g;
+    g_server.max_players = props.max_players > 0 ? props.max_players : 1;
+    g_server.view_distance = props.view_distance;
+    g_server.compression_threshold = props.network_compression_threshold;
+    g_server.online_mode = 0;
+    g_server.allow_flight = props.allow_flight;
+    g_server.pvp = props.pvp;
+    g_server.spawn_animals = props.spawn_animals;
+    g_server.spawn_npcs = props.spawn_npcs;
+    g_server.allow_nether = props.allow_nether;
+    g_server.command_blocks = props.enable_command_block;
+    g_server.hardcore = props.hardcore;
+    g_server.build_limit = props.max_build_height;
+    g_server.spawn_protection = props.spawn_protection;
+    g_server.player_idle_timeout = props.player_idle_timeout;
+    g_server.game_type_override = props.gamemode;
+    g_server.force_gamemode = props.force_gamemode;
+    g_server.op_level = props.op_permission_level;
+    g_server.whitelist_enforced = props.white_list;
+    g_server.commands_allowed_for_all = 0;         /* ops.json decides on a dedicated server */
+    g_server.lan_public = 1;
+    snprintf(g_server.motd, sizeof g_server.motd, "%s", props.motd);
+    snprintf(g_server.resource_pack_url, sizeof g_server.resource_pack_url, "%s", props.resource_pack);
+    snprintf(g_server.resource_pack_hash, sizeof g_server.resource_pack_hash, "%s", props.resource_pack_sha1);
+    sv_userlists_load();
+    if (!net_translate) net_translate = i18n;
+    /* The keys that are kept in server.properties so it round-trips but that nothing here acts on. Saying so
+     * once beats letting somebody set enable-rcon and wonder why no port ever opens. */
+    sv_log("server.properties: enable-query, enable-rcon, snooper-enabled, prevent-proxy-connections, "
+           "max-world-size and max-tick-time are kept in the file but not acted on by this build");
+    if (props.enable_query || props.enable_rcon)
+        sv_warn("enable-query / enable-rcon are set, but there is no query or RCON listener in this build");
+
+    /* the world lives in <dir>/<level-name>, as it does for a vanilla dedicated server (not under saves/) */
+    char wdir[1200];
+    snprintf(wdir, sizeof wdir, "%s/%s", dir, props.level_name);
+    snprintf(g_server.world_dir, sizeof g_server.world_dir, "%s", wdir);
+    World *w = world_open(wdir, 0);
+    if (!w) {
+        WorldSettings ws;
+        memset(&ws, 0, sizeof ws);
+        ws.seed = seed_from_property(props.level_seed);
+        ws.game_type = props.gamemode;
+        ws.hardcore = props.hardcore;
+        ws.allow_commands = 0;
+        ws.map_features = props.generate_structures;
+        ws.bonus_chest = 0;
+        ws.generator = world_type_from_property(props.level_type);
+        ws.generator_options = props.generator_settings;
+        sv_log("Preparing level \"%s\"", props.level_name);
+        w = world_create_with(wdir, props.level_name, &ws);
+        if (!w) { snprintf(err, errlen, "could not create the world in %s", wdir); return -1; }
+    } else {
+        sv_log("Preparing level \"%s\"", w->info.level_name);
+    }
+    w->info.difficulty = props.difficulty;
+    if (props.hardcore) w->info.hardcore = 1;
+    w->game = g;
+    w->listener_ctx = g;
+    world_session_lock(w);
+    g->world = w;
+    g->player = NULL;
+    sv_install_world(0, w, 1);
+    /* MinecraftServer.prepareSpawnArea: the spawn chunks are loaded before anybody may join */
+    int scx = w->info.spawn_x >> 4, scz = w->info.spawn_z >> 4;
+    world_request_chunks(w, scx, scz, 8, 1024);
+
+    /* MinecraftServer.applyServerIconToResponse: server-icon.png beside server.properties, 64x64 */
+    {
+        char icon[1200];
+        snprintf(icon, sizeof icon, "%s/server-icon.png", dir);
+        if (file_exists(icon) && !sv_load_favicon(icon)) sv_warn("Couldn't load server icon %s", icon);
+    }
+    if (server_listen(props.server_ip, props.server_port, err, errlen) != 0) {
+        g_server.g = NULL;
+        sv_uninstall_world(0);
+        return -1;
+    }
+    sv_window_hooks_install();
+    sv_event_hooks_install();
+    sv_scoreboard_hooks_install();
+    sv_log("Done! For help, type \"help\"");
+    return 0;
+}
+
+/* MinecraftServer.updateTimeLightAndEntities for one WorldServer: the same world work game.c does on the host's
+ * thread, minus everything that belongs to a client (rendering, particles, the local player). Used for the
+ * dedicated server's overworld and, on an integrated server, for the Nether and the End - the worlds the server
+ * opened for itself, which no client is ticking. */
+void sv_tick_world(Game *g, World *w) {
+    if (!w) return;
+    /* DerivedWorldInfo: the clock and the weather belong to the overworld, so take them before ticking */
+    if (w->derived_from) {
+        World *base = w->derived_from;
+        w->info.world_time = base->info.world_time;
+        w->info.total_time = base->info.total_time;
+        w->info.raining = base->info.raining;
+        w->info.thundering = base->info.thundering;
+        w->prev_rain_strength = w->rain_strength;
+        w->prev_thunder_strength = w->thunder_strength;
+        w->rain_strength = base->rain_strength;
+        w->thunder_strength = base->thunder_strength;
+    }
+    world_tick(w);
+    /* WorldServer.updateBlocks runs over PlayerChunkMap.getChunkIterator, which yields each chunk near any player
+     * once. world_random_ticks takes one centre, so it is run once per player, skipping a player whose area an
+     * earlier one already covered - overlapping players then share a pass rather than ticking twice. */
+    for (int i = 0; i < g_server.player_count; i++) {
+        Player *p = g_server.players[i]->p;
+        if (!p || p->e.world != w) continue;
+        int pcx = floor_i(p->e.posX) >> 4, pcz = floor_i(p->e.posZ) >> 4;
+        int covered = 0;
+        for (int j = 0; j < i && !covered; j++) {
+            Player *q = g_server.players[j]->p;
+            if (!q || q->e.world != w) continue;
+            int qcx = floor_i(q->e.posX) >> 4, qcz = floor_i(q->e.posZ) >> 4;
+            covered = abs(qcx - pcx) <= 8 && abs(qcz - pcz) <= 8;
+        }
+        if (covered) continue;
+        world_player_check_light(w, p->e.posX, p->e.posY, p->e.posZ);
+        world_random_ticks(w, pcx, pcz, 8);
+    }
+    world_send_queued_block_events(w);
+    world_tick_entities(w);
+    tile_furnaces_tick(w);
+    tile_entities_tick(w);
+}
+
+/* the chunks nobody watches any more (PlayerChunkMap already stopped sending them) */
+static void sv_unload_far_chunks(World *w) {
+    for (int i = 0; i < g_server.player_count; i++) {
+        Player *p = g_server.players[i]->p;
+        if (!p || p->e.world != w) continue;
+        world_unload_far_chunks(w, floor_i(p->e.posX) >> 4, floor_i(p->e.posZ) >> 4, g_server.view_distance + 2);
+        return;
+    }
+    /* nobody is left in the Nether or the End: every chunk of it may go, a budgeted handful at a time. The
+     * overworld keeps its spawn chunks, as MinecraftServer does. */
+    if (w->derived_from) world_unload_far_chunks(w, 0, 0, -1);
+}
+
+/* the Nether and the End of an integrated server: nobody else ticks them, so the host's tick does (as vanilla's
+ * server thread ticks every WorldServer in turn). A dimension nobody is in still ticks; it simply has no chunks. */
+static void sv_tick_extra_worlds(Game *g) {
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        World *w = g_server.worlds[i];
+        if (!w || !g_server.world_owned[i]) continue;
+        commands_tick_server(g, w);      /* gameLoopFunction, before the world ticks (MinecraftServer.tick) */
+        sv_tick_world(g, w);
+    }
+    /* MinecraftServer.tick: saveAllWorlds(true) every 900 ticks, a slice at a time over the ticks that follow.
+     * For a split world the server owns the autosave outright (the client's run_tick_body leaves it alone,
+     * because its own world is remote); for a shared world game.c is already doing it for worlds[0]. */
+    if (server_is_split() && !g_server.saving_disabled) {
+        if (g_server.saving) {
+            int busy = 0;
+            for (int i = 0; i < SV_MAX_WORLDS; i++) {
+                World *w = g_server.worlds[i];
+                if (!w || !g_server.world_owned[i]) continue;
+                world_save_incremental(w, i == 0 ? 0.004 : 0.002);
+                if (w->save_cursor != 0) busy = 1;
+            }
+            if (!busy) g_server.saving = 0;
+        } else if (++g_server.autosave_timer >= 900) {
+            g_server.autosave_timer = 0;
+            g_server.saving = 1;
+            sv_save_all_players();
+            sv_save_level_data();
+        }
+    } else if (g->saving) {
+        for (int i = 1; i < SV_MAX_WORLDS; i++)
+            if (g_server.worlds[i] && g_server.world_owned[i]) world_save_incremental(g_server.worlds[i], 0.002);
+    }
+    for (int i = 0; i < SV_MAX_WORLDS; i++)
+        if (g_server.worlds[i] && g_server.world_owned[i]) sv_unload_far_chunks(g_server.worlds[i]);
+}
+
+/* MinecraftServer.tick for the dedicated server. */
+void server_dedicated_tick(Game *g) {
+    World *w = g_server.worlds[0];
+    if (!w) return;
+    server_tick_pre(g);
+    commands_tick_server(g, w);             /* gameLoopFunction */
+    sv_tick_world(g, w);
+    for (int i = 1; i < SV_MAX_WORLDS; i++) if (g_server.world_owned[i]) sv_tick_world(g, g_server.worlds[i]);
+    server_tick_post(g);
+    /* MinecraftServer.tick: saveAllWorlds(true) every 900 ticks, spread over the ticks that follow */
+    if (g_server.saving_disabled) g->saving = 0;
+    else if (g->saving) {
+        for (int i = 1; i < SV_MAX_WORLDS; i++) if (g_server.world_owned[i]) world_save_incremental(g_server.worlds[i], 0.002);
+        world_save_incremental(w, 0.004);
+        if (w->save_cursor == 0) g->saving = 0;
+    } else if (++g->autosave_timer >= 900) {
+        g->autosave_timer = 0;
+        g->saving = 1;
+        sv_save_all_players();
+        sv_save_level_data();
+    }
+    for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i]) sv_unload_far_chunks(g_server.worlds[i]);
+    g->ticks++;
+}
+
+void server_stop(void) {
+    if (!g_server.running && !g_server.worlds[0]) return;
+    server_thread_stop();          /* nothing below may run while the server thread still owns the worlds */
+    g_server.stopping = 1;
+    sv_lan_stop();                     /* ThreadLanServerPing.interrupt, before g_server is cleared */
+    for (int i = g_server.conn_count - 1; i >= 0; i--)
+        if (g_server.conns[i]->state == SVC_PLAY) sv_disconnect_tr(g_server.conns[i], "multiplayer.disconnect.server_shutdown");
+    server_flush_all();
+    server_close_listener();           /* drops the connections, which logs the players out and saves them */
+    sv_window_hooks_remove();
+    sv_event_hooks_remove();
+    sv_scoreboard_hooks_remove();
+    /* the Nether and the End first: they are the server's own (saved and closed here), and they read the
+     * overworld's WorldInfo, which is still standing at this point */
+    for (int i = 2; i >= 0; i--) sv_uninstall_world(i);
+    free(g_server.status_players_json);
+    free(g_server.favicon);
+    memset(&g_server, 0, sizeof g_server);
+    net_local_endpoint = NULL;
+    sv_log("Stopped serving");
+}
+
+/* dimension.c / game.c: this World is about to be freed. Everybody in it has to leave first, because their
+ * EntityPlayerMP lives in its entity list. */
+void server_world_closing(World *w) {
+    if (!g_server.running || !w) return;
+    int idx = -1;
+    for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i] == w) idx = i;
+    if (idx < 0) return;
+    for (int i = g_server.conn_count - 1; i >= 0; i--)
+        if (g_server.conns[i]->state == SVC_PLAY) sv_disconnect_tr(g_server.conns[i], "multiplayer.disconnect.server_shutdown");
+    server_flush_all();
+    for (int i = g_server.conn_count - 1; i >= 0; i--)
+        if (g_server.conns[i]->conn.closed) { conn_free(g_server.conns[i]); g_server.conns[i] = g_server.conns[--g_server.conn_count]; }
+    /* Everybody has been kicked, so the dimensions the server opened for them can go too. They must: the host is
+     * about to load the world they are derived from (a client dimension change frees the overworld), and the one
+     * the host is moving into would then exist twice over the same region files. */
+    for (int i = 2; i >= 0; i--) if (g_server.world_owned[i]) sv_uninstall_world(i);
+    sv_uninstall_world(idx);
+}
+
+/* game.c, at the start of run_tick: accept and read everything waiting, then NetHandlerPlayServer.update */
+void server_tick_pre(Game *g) {
+    if (!g_server.running || g_server.g != g || g_server.thread) return;   /* threaded: the thread owns the tick */
+    sv_tick_network_and_players(g);
+}
+
+/* NetworkSystem.networkTick + NetHandlerLoginServer.update + NetHandlerPlayServer.update for everybody: the half
+ * of MinecraftServer.tick that runs before the worlds. */
+static void sv_tick_network_and_players(Game *g) {
+    (void)g;
+    if (!g_server.worlds[0]) return;
+    server_network_tick();
+    for (int i = g_server.conn_count - 1; i >= 0; i--) {
+        ServerConn *c = g_server.conns[i];
+        if (c->state == SVC_LOGIN && !c->conn.closed) sv_login_tick(c);
+    }
+    /* IntegratedServer.tick while paused: the network only, so the world stands still */
+    if (g_server.paused) {
+        server_flush_all();
+        sv_drop_closed_conns();
+        return;
+    }
+    sv_players_tick();
+    sv_drop_closed_conns();
+}
+
+/* game.c, at the end of run_tick: EntityTracker.tick and PlayerChunkMap.tick, then flush */
+void server_tick_post(Game *g) {
+    if (!g_server.running || g_server.g != g || g_server.thread) return;
+    sv_tick_worlds_and_trackers(g);
+}
+
+/* IntegratedServer.tick: "Changing view distance to N, from M" - the server sends what the client is drawing.
+ * g_options.render_distance is one int the client writes when the option changes and this reads once a tick;
+ * vanilla reads mc.gameSettings.renderDistanceChunks across the same two threads for the same reason. */
+static void sv_sync_view_distance(void) {
+    int want = g_options.render_distance;
+    if (want < 3) want = 3;
+    if (want > 32) want = 32;
+    if (want == g_server.view_distance) return;
+    sv_log("Changing view distance to %d, from %d", want, g_server.view_distance);
+    g_server.view_distance = want;
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        if (!g_server.worlds[i]) continue;
+        sv_chunkmap_set_view(g_server.worlds[i], want);
+        sv_track_set_view(g_server.worlds[i], want);
+    }
+}
+
+/* PlayerChunkMap.tick's chunk-loading budget, in seconds. Vanilla's is "System.nanoTime() + 50000000L" - a whole
+ * tick - alongside its count of 49; a chunk provider that is behind is what a vanilla server spends its tick on,
+ * and the tick it is spending is 50 ms long. That is what the server thread gets here, because the thread exists
+ * precisely so that a long tick is not a long frame (server.h). Without the thread the same tick runs between two
+ * swaps, where 50 ms of generation is half a second of frozen picture across the ten-tick backlog, so that shape
+ * keeps a fifth of it and falls behind the world instead of stopping it - the trade --no-server-thread is for. The
+ * dedicated server has no frame to protect and gets the whole tick like vanilla's does.
+ * The extra dimensions get a fifth either way: nobody is looking at them.
+ * SC_CHUNK_BUDGET_MS overrides the overworld's figure, which is how the two were measured against each other. */
+static double sv_chunk_budget(int world_index) {
+    static double override_s = -1.0;
+    if (override_s < 0.0) {
+        const char *e = getenv("SC_CHUNK_BUDGET_MS");
+        override_s = e ? atof(e) / 1000.0 : 0.0;
+    }
+    if (world_index != 0) return 0.004;
+    if (override_s > 0.0) return override_s;
+    /* The frame loop is the only shape that cannot afford a whole tick of it: the dedicated server has no frame at
+     * all, and the server thread's frame is on the other side of the pipe. */
+    int on_frame_loop = !g_server.thread && !g_server.dedicated;
+    return on_frame_loop ? 0.010 : 0.050;
+}
+
+static void sv_tick_worlds_and_trackers(Game *g) {
+    if (!g_server.worlds[0] || g_server.paused) return;
+    if (!g_server.dedicated) sv_sync_view_distance();
+    g_server.tick_counter++;
+    /* the dimensions the server opened for itself: nobody else ticks them (the dedicated server does it in
+     * server_dedicated_tick, before this, so that the tracker below sees the finished tick of every world) */
+    if (!g_server.dedicated) sv_tick_extra_worlds(g);
+    /* the portals that fired during those ticks, now that nothing is walking an entity list */
+    sv_apply_pending_dimension_changes();
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        if (!g_server.worlds[i]) continue;
+        sv_track_tick(g_server.worlds[i]);
+        sv_chunkmap_tick(g_server.worlds[i], sv_chunk_budget(i));
+    }
+    if (g_server.status_refresh_ns == 0) { sv_refresh_status_players(); g_server.status_refresh_ns = 1; }
+    server_flush_all();
+    sv_drop_closed_conns();
+}
+
+/* ================================================================== the server thread (server.h)
+ * MinecraftServer.run, on a thread of its own, for a split single player. Everything below this line runs on that
+ * thread and nothing else does: the worlds, their entities, the PlayerChunkMap, the EntityTracker, the commands
+ * remote players type and the saves. The only channel to the client is the NetPipe, whose two queues are taken
+ * under its own mutex, plus the three small hand-offs below (stop, pause and shareToLAN), which are single words
+ * the client writes and the thread reads at a tick boundary.
+ *
+ * The client keeps its Timer's ten-tick backlog cap; this loop keeps MinecraftServer.run's two-second one, which
+ * is what an overloaded vanilla server does and what the "Can't keep up!" line reports. */
+static void sv_one_tick(Game *g) {
+    sv_tick_network_and_players(g);
+    sv_tick_worlds_and_trackers(g);
+}
+
+static void sv_thread_main(void *arg) {
+    Game *g = arg;
+    int64_t last = util_wall_millis(), carried = 0, last_warning = 0;
+    sv_log("Server thread started");
+    while (!g_server.thread_stop) {
+        /* the two things only this thread may do, asked for by the client between ticks */
+        if (g_server.publish_request > 0) {
+            char err[256] = "";
+            int port = g_server.publish_request == 1 ? 0 : g_server.publish_request;
+            /* HttpUtil.getSuitableLanPort threw: vanilla falls back to 25564, but only when it picked the port */
+            if (server_listen("", port, err, sizeof err) != 0 && (port != 0 || server_listen("", 25564, err, sizeof err) != 0))
+                sv_warn("Open to LAN failed: %s", err);
+            else {
+                g_server.lan_public = 1;
+                if (g_server.commands_allowed_for_all && g_server.worlds[0]) g_server.worlds[0]->info.allow_commands = 1;
+                sv_lan_start(g_server.motd, g_server.port);
+                for (int i = 0; i < g_server.player_count; i++) sv_update_permission_level(g_server.players[i]);
+                sv_player_list_update_game_types();
+                sv_log("Local game hosted on port %d", g_server.port);
+            }
+            g_server.publish_request = 0;
+        }
+        if (g_server.pause_request != g_server.paused) sv_set_paused_now(g_server.pause_request);
+        if (g_server.perm_refresh) {
+            g_server.perm_refresh = 0;
+            for (int i = 0; i < g_server.player_count; i++) sv_update_permission_level(g_server.players[i]);
+        }
+
+        int64_t now = util_wall_millis();
+        int64_t elapsed = now - last;
+        if (elapsed > 2000 && last - last_warning >= 15000) {
+            sv_warn("Can't keep up! Did the system time change, or is the server overloaded? Running %lldms behind, skipping %lld tick(s)",
+                    (long long)elapsed, (long long)(elapsed / 50));
+            elapsed = 2000;
+            last_warning = last;
+        }
+        if (elapsed < 0) { sv_warn("Time ran backwards! Did the system time change?"); elapsed = 0; }
+        carried += elapsed;
+        last = now;
+        if (g_server.paused) {
+            carried = 0;
+            sv_tick_network_and_players(g);      /* the network keeps running so a LAN guest can still join */
+        } else if (g_server.worlds[0] && server_all_players_asleep(g_server.worlds[0])) {
+            sv_one_tick(g);
+            carried = 0;
+        } else {
+            while (carried > 50) { carried -= 50; sv_one_tick(g); }
+        }
+        int64_t sleep_ms = 50 - carried;
+        net_sleep_ms((int)(sleep_ms < 1 ? 1 : sleep_ms));
+    }
+    sv_log("Server thread stopped");
+}
+
+/* Starts the thread. Called once the host's own connection has been accepted (server_accept_local), so that the
+ * connection list is never touched by two threads: after this, only the server thread adds and removes
+ * connections, and the client's only remaining door is the pipe. */
+void server_thread_start(void) {
+    if (!server_is_split() || g_server.thread) return;
+    /* Lua runs on the game thread and on no other (mods.h, mods_fire's own check). The server's half of the mod
+     * events - the chat event, the player-join event, the block events a remote player's digging raises - would
+     * be fired from this thread and dropped, so a world with mods keeps the server on the client's thread and
+     * says so, rather than playing with half its listeners silently missing. */
+    if (mods_count() > 0) {
+        sv_warn("%d mod(s) are loaded and Lua runs on the game thread only (mods.h), so the integrated server "
+                "keeps ticking on it rather than taking a thread of its own", mods_count());
+        return;
+    }
+    g_server.thread_stop = 0;
+    g_server.pause_request = g_server.paused;
+    (void)plat_time();   /* its lazy QueryPerformanceFrequency, done here rather than from two threads at once */
+    g_server.thread = net_thread_start(sv_thread_main, g_server.g);
+    if (!g_server.thread) sv_warn("could not start the server thread; the server runs on the client's thread");
+}
+
+/* Joins it. Every teardown path goes through here before it touches anything the thread owns. */
+void server_thread_stop(void) {
+    if (!g_server.thread) return;
+    g_server.thread_stop = 1;
+    net_thread_join(g_server.thread);
+    g_server.thread = NULL;
+    g_server.thread_stop = 0;
+}
+
+int server_has_thread(void) { return g_server.thread != NULL; }
+
+/* EntityPlayerMP.canAttackPlayer: "return !this.server.isPVPEnabled() ? false : super.canAttackPlayer(other)".
+ * Only an EntityPlayerMP overrides it, so the host of a LAN world (which is an EntityPlayerMP too) is covered and
+ * a single-player world, where no server runs at all, is not. */
+int server_pvp_allowed(const Entity *victim) {
+    if (!g_server.running || !victim || victim->kind != ENT_PLAYER) return 1;
+    return sv_player_of(victim) ? g_server.pvp : 1;
+}
+
+int server_chunk_near_player(World *w, int cx, int cz, int radius) {
+    if (!g_server.running) return 0;
+    return sv_chunkmap_near_player(w, cx, cz, radius);
+}
+
+int server_all_players_asleep(World *w) {
+    int any = 0;
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp->p || sp->p->e.world != w || sp->p->game_type == 3) continue;
+        any = 1;
+        if (!sp->p->sleeping || sp->p->sleep_timer < 100) return 0;
+    }
+    return any;
+}
+
+void server_wake_all_players(World *w) {
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (sp->p && sp->p->e.world == w && sp->p->sleeping) player_wake_up(sp->p);
+    }
 }

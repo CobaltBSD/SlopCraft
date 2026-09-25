@@ -414,7 +414,9 @@ int feature_lake(W *w, JRandom *rand, int x, int y, int z, int block_id) {
                 if (ID(w, x + a, y + c - 1, z + b) != B_DIRT) continue;
                 if (gw_light_sky(w, x + a, y + c, z + b) <= 0) continue;
                 int bio = gw_biome(w, x + a, z + b);
-                int myc = biome_valid(bio) && LEG_ID(gen_biomes[bio].top_block) == B_MYCELIUM;
+                /* WorldGenLakes reads world.getBiome(pos).topBlock, i.e. the generator's current surface block */
+                ChunkGenerator *lg = (ChunkGenerator *)w->generator;
+                int myc = biome_valid(bio) && lg && LEG_ID(lg->surf[bio].top) == B_MYCELIUM;
                 SET(w, x + a, y + c - 1, z + b, myc ? LEG(B_MYCELIUM, 0) : LEG(B_GRASS, 0), 2);
             }
     if (gen_material(block_id) == M_LAVA) {

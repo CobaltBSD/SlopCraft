@@ -458,7 +458,142 @@ void net_conn_init(NetConn *c, NetSocket sock) {
     if (sock != NET_INVALID_SOCKET) net_sock_set_blocking(sock, 0);
 }
 
+/* ------------------------------------------------------------------ the loopback pipe (net.h: NetPipe)
+ * q[s] holds what side s has written and side !s has not taken yet: a ring of (id, payload) records. Everything
+ * below - both rings, both open flags and the reference count - is touched only with m held, so the two ends may
+ * run on different threads. */
+typedef struct PipeMsg { uint8_t *data; size_t len; int id; } PipeMsg;
+typedef struct PipeQ { PipeMsg *v; int head, count, cap; } PipeQ;
+struct NetPipe {
+    PipeQ q[2];
+    int open[2];          /* the side still has a NetConn attached */
+    int refs;
+    NetMutex *m;
+};
+
+static void pipeq_push(PipeQ *q, int id, const uint8_t *p, size_t n) {
+    if (q->count == q->cap) {
+        int cap = q->cap ? q->cap * 2 : 32;
+        PipeMsg *v = xcalloc((size_t)cap, sizeof *v);
+        for (int i = 0; i < q->count; i++) v[i] = q->v[(q->head + i) % q->cap];
+        free(q->v);
+        q->v = v; q->cap = cap; q->head = 0;
+    }
+    PipeMsg *m = &q->v[(q->head + q->count) % q->cap];
+    m->id = id;
+    m->len = n;
+    m->data = n ? xmalloc(n) : NULL;
+    if (n) memcpy(m->data, p, n);
+    q->count++;
+}
+
+static int pipeq_pop(PipeQ *q, PipeMsg *out) {
+    if (!q->count) return 0;
+    *out = q->v[q->head];
+    q->head = (q->head + 1) % q->cap;
+    q->count--;
+    return 1;
+}
+
+static void pipeq_clear(PipeQ *q) {
+    PipeMsg m;
+    while (pipeq_pop(q, &m)) free(m.data);
+    free(q->v);
+    q->v = NULL; q->cap = q->head = q->count = 0;
+}
+
+NetPipe *net_pipe_new(void) {
+    NetPipe *p = xcalloc(1, sizeof *p);
+    p->refs = 2;
+    p->open[0] = p->open[1] = 1;
+    p->m = net_mutex_new();
+    return p;
+}
+
+void net_conn_init_pipe(NetConn *c, NetPipe *p, int side) {
+    memset(c, 0, sizeof *c);
+    c->sock = NET_INVALID_SOCKET;
+    c->compression = -1;      /* a LocalChannel never compresses; SPacketCompression is not sent over one */
+    c->pipe = p;
+    c->pipe_side = side ? 1 : 0;
+}
+
+int net_conn_is_pipe(const NetConn *c) { return c && c->pipe != NULL; }
+
+int net_conn_pipe_pending(const NetConn *c) {
+    if (!c || !c->pipe) return 0;
+    net_mutex_lock(c->pipe->m);
+    int n = c->pipe->q[c->pipe_side].count;
+    net_mutex_unlock(c->pipe->m);
+    return n;
+}
+
+/* the last reference frees the rings and the mutex; called with p->m held, which it unlocks */
+static void pipe_unref_locked(NetPipe *p) {
+    if (--p->refs > 0) { net_mutex_unlock(p->m); return; }
+    pipeq_clear(&p->q[0]);
+    pipeq_clear(&p->q[1]);
+    net_mutex_unlock(p->m);
+    net_mutex_free(p->m);
+    free(p);
+}
+
+static int pipe_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
+    NetPipe *p = c->pipe;
+    net_mutex_lock(p->m);
+    if (!p->open[!c->pipe_side]) {
+        net_mutex_unlock(p->m);
+        c->closed = 1;
+        if (!c->error[0]) snprintf(c->error, sizeof c->error, "Connection reset (send failed)");
+        return -1;
+    }
+    pipeq_push(&p->q[c->pipe_side], id, payload, len);
+    net_mutex_unlock(p->m);
+    c->packets_out++;
+    c->bytes_out += (uint64_t)len;
+    return 0;
+}
+
+/* 1: a packet was taken, 0: none waiting, -1: the peer is gone and the queue is empty */
+static int pipe_recv(NetConn *c, int *id, PRead *body) {
+    NetPipe *p = c->pipe;
+    PipeMsg m;
+    net_mutex_lock(p->m);
+    int got = pipeq_pop(&p->q[!c->pipe_side], &m);
+    int peer_open = p->open[!c->pipe_side];
+    net_mutex_unlock(p->m);
+    if (got) {
+        /* into c->frame, so the PRead stays valid until the next call, exactly as the socket path promises */
+        c->frame.len = 0;
+        if (m.len) pw_bytes(&c->frame, m.data, m.len);
+        free(m.data);
+        *id = m.id;
+        pr_init(body, c->frame.data, c->frame.len);
+        c->packets_in++;
+        c->bytes_in += (uint64_t)m.len;
+        return 1;
+    }
+    if (c->closed || !peer_open) {
+        c->closed = 1;
+        if (!c->error[0]) snprintf(c->error, sizeof c->error, "End of stream");
+        return -1;
+    }
+    return 0;
+}
+
+static void pipe_close(NetConn *c) {
+    NetPipe *p = c->pipe;
+    c->pipe = NULL;
+    net_mutex_lock(p->m);
+    p->open[c->pipe_side] = 0;
+    /* what we wrote and the peer will now never read, and what it wrote and we will never read */
+    pipeq_clear(&p->q[c->pipe_side]);
+    pipeq_clear(&p->q[!c->pipe_side]);
+    pipe_unref_locked(p);
+}
+
 void net_conn_close(NetConn *c) {
+    if (c->pipe) pipe_close(c);
     if (c->sock != NET_INVALID_SOCKET) net_sock_close(c->sock);
     c->sock = NET_INVALID_SOCKET;
     buf_free(&c->in);
@@ -469,12 +604,14 @@ void net_conn_close(NetConn *c) {
 }
 
 void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]) {
+    if (c->pipe) return;      /* a LocalChannel has no cipher in its pipeline */
     cfb8_init(&c->enc, secret, secret);
     cfb8_init(&c->dec, secret, secret);
     c->encrypted = 1;
 }
 
 int net_conn_flush(NetConn *c) {
+    if (c->pipe) return c->closed ? -1 : 0;   /* the peer already has it; there is no buffer to drain */
     if (c->closed || c->sock == NET_INVALID_SOCKET) return -1;
     while (c->out_pos < c->out.len) {
         int r = net_sock_send(c->sock, c->out.data + c->out_pos, c->out.len - c->out_pos);
@@ -505,6 +642,7 @@ int net_conn_flush_blocking(NetConn *c, int timeout_ms) {
 
 int net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
     if (c->closed) return -1;
+    if (c->pipe) return pipe_send(c, id, payload, len);
     size_t start = c->out.len;
     net_frame_packet(&c->out, c->compression, id, payload, len);
     if (c->encrypted) cfb8_encrypt(&c->enc, c->out.data + start, c->out.len - start);
@@ -513,6 +651,7 @@ int net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
 }
 
 int net_conn_recv(NetConn *c, int *id, PRead *body) {
+    if (c->pipe) return pipe_recv(c, id, body);
     for (;;) {
         size_t avail = c->in.len - c->in_pos;
         if (avail > 0) {

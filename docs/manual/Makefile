@@ -1,0 +1,86 @@
+# The SlopCraft manual: docs/manual/manual.pdf.
+#
+# Strictly POSIX make, like the Makefile at the project root: no conditionals, no wildcards, no $(shell), no
+# GNU-only functions, no pattern rules and no $^, so OpenBSD's make builds it as happily as GNU make does. POSIX
+# make cannot pick the LaTeX driver itself - but a target's recipe is plain shell, so the recipe looks for latexmk
+# and falls back to running pdflatex twice. There is nothing to run before make.
+#
+#   make                 build manual.pdf; this is what the root Makefile's "docs" target runs
+#   make -C docs/manual  the same from the project root
+#   make clean           remove manual.pdf and LaTeX's auxiliary files
+#
+# LaTeX's auxiliary files and logs go to docs/manual/build/; only the finished PDF lands beside manual.tex. A TeX
+# installation is needed (TeX Live or MiKTeX); the root Makefile's "docs" target adds a per-user Windows TeX Live
+# to PATH before running this. Neither is needed to build the client, which is why the manual is not part of the
+# client's default target.
+#
+#   make PDFLATEX=lualatex    build with another engine (used for both passes of the fallback)
+#   make LATEXMK=             skip latexmk and always run PDFLATEX twice
+#
+# The ch/gen-*.tex tables are generated from the parity reports in docs/parity by tools/gen/parity_to_tex.py and
+# are kept in the repository, so Python is not needed here. They are listed as sources below like any other
+# chapter: add a new chapter to CHAPTERS when you add one, POSIX make has no wildcards to find it.
+
+BUILDDIR = build
+LATEXMK = latexmk
+PDFLATEX = pdflatex
+LATEXMKFLAGS = -pdf -interaction=nonstopmode -halt-on-error -emulate-aux-dir
+PDFLATEXFLAGS = -interaction=nonstopmode -halt-on-error
+
+CHAPTERS = \
+	ch/01-introduction.tex \
+	ch/02-building.tex \
+	ch/03-running.tex \
+	ch/04-architecture.tex \
+	ch/05-formats.tex \
+	ch/06-world.tex \
+	ch/07-blocks.tex \
+	ch/08-items.tex \
+	ch/09-entities.tex \
+	ch/10-worldgen.tex \
+	ch/11-rendering.tex \
+	ch/12-gui.tex \
+	ch/13-sound.tex \
+	ch/14-commands.tex \
+	ch/15-network.tex \
+	ch/16-performance.tex \
+	ch/17-testing.tex \
+	ch/18-differences.tex \
+	ch/19-modding.tex \
+	ch/19-forge.tex \
+	ch/A1-files.tex \
+	ch/gen-blocks.tex \
+	ch/gen-commands.tex \
+	ch/gen-entities.tex \
+	ch/gen-gui.tex \
+	ch/gen-items.tex \
+	ch/gen-network.tex \
+	ch/gen-rendering.tex \
+	ch/gen-sound.tex \
+	ch/gen-summary.tex \
+	ch/gen-worldgen.tex
+
+all: manual.pdf
+
+# latexmk runs the engine as often as the cross-references need and keeps its own files in BUILDDIR, leaving the
+# PDF beside manual.tex; the fallback runs the engine twice (once to write the .aux, once to resolve it) and
+# copies the PDF out of BUILDDIR itself.
+manual.pdf: manual.tex $(CHAPTERS)
+	@mkdir -p $(BUILDDIR)
+	@if [ -n '$(LATEXMK)' ] && command -v '$(LATEXMK)' >/dev/null 2>&1; then \
+	  '$(LATEXMK)' $(LATEXMKFLAGS) -auxdir=$(BUILDDIR) manual.tex; \
+	else \
+	  echo "make: no $(LATEXMK) on PATH, running $(PDFLATEX) twice" >&2; \
+	  '$(PDFLATEX)' $(PDFLATEXFLAGS) -output-directory=$(BUILDDIR) manual.tex && \
+	  '$(PDFLATEX)' $(PDFLATEXFLAGS) -output-directory=$(BUILDDIR) manual.tex && \
+	  cp $(BUILDDIR)/manual.pdf manual.pdf; \
+	fi
+
+clean:
+	rm -rf $(BUILDDIR)
+	rm -f manual.pdf
+
+# Nothing here is built by an inference rule, and some makes ship a built-in .tex one.
+.SUFFIXES:
+
+.PHONY: all clean

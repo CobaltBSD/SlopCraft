@@ -68,7 +68,9 @@ Chunk *end_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     Primer *p = xcalloc(1, sizeof *p);
     end_fill_primer(g, cx, cz, p);
     /* buildSurfaces only touches Blocks.STONE, which the End never contains: no-op */
-    if (g->map_features) structs_generate(g, w, cx, cz, p);
+    /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
+     * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
+     * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
     Chunk *c = gen_chunk_from_primer(p, cx, cz);
     memset(c->biomes, BIOME_SKY, sizeof c->biomes);
     free(p);

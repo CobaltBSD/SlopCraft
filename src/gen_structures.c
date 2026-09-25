@@ -1859,6 +1859,27 @@ int structs_position_in_structure(ChunkGenerator *g, W *w, const char *name, int
     return type >= 0 && start_at(g, w, type, x, y, z) != NULL;
 }
 
+/* MapGenStructure.isInsideStructure / getStructureAt: inside the start's box and inside one of its components */
+int structs_inside_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
+    int type = struct_type_by_name(name);
+    StructGen *sg = g ? g->structs : NULL;
+    if (type < 0 || !sg) return 0;
+    MapGenS *m = &sg->gens[type];
+    if (!m->enabled) return 0;
+    SCtx c = {g, w, m};
+    sd_init(&c);
+    LMapIter it = lmap_iter(&m->map);
+    for (Start *s; (s = lmap_next(&it));) {
+        if (!s->sizeable) continue;
+        if (x < s->bb.x0 || x > s->bb.x1 || y < s->bb.y0 || y > s->bb.y1 || z < s->bb.z0 || z > s->bb.z1) continue;
+        for (int i = 0; i < s->pieces.count; i++) {
+            const SBB *b = &s->pieces.items[i]->bb;
+            if (x >= b->x0 && x <= b->x1 && y >= b->y0 && y <= b->y1 && z >= b->z0 && z <= b->z1) return 1;
+        }
+    }
+    return 0;
+}
+
 
 int structs_find_nearest_ex(ChunkGenerator *g, W *w, const char *name, int x, int z, int unexplored,
                             int (*generated)(W *w, int cx, int cz), JRandom *world_rand, int *out_x, int *out_z) {

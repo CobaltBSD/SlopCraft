@@ -22,8 +22,8 @@ static void remove_named(SpawnList *l, const char *name) {
  * biome's monster list entirely. Vanilla asks each MapGenStructure whether the position is inside one of its
  * components; the generator exposes structs_find_nearest (gen.h), so the test here is "the nearest structure of that
  * kind is close enough to be the one covering this position", using vanilla's own component extents.
- * Approximation: the nether fortress test is the position's block being nether brick with a fortress start within
- * one structure spacing, rather than an exact component bounding box test. */
+ * The nether fortress test is vanilla's: inside a component (isInsideStructure), or inside the start's box
+ * (isPositionInStructure) while standing on nether brick. */
 static void structure_monsters(const char *const *names, const int *weights, const int *mins, const int *maxs, int n, SpawnList *out) {
     memset(out, 0, sizeof *out);
     for (int i = 0; i < n; i++) add(out, names[i], weights[i], mins[i], maxs[i]);
@@ -35,8 +35,10 @@ static int structure_spawn_list(World *w, int cat, int x, int y, int z, SpawnLis
     if (cat != CAT_MONSTER) return 0;
     if (w->dimension == -1) {
         /* ChunkGeneratorHell.getPossibleCreatures: MapGenNetherBridge.getSpawnList */
-        if (BS_ID(world_get_state(w, x, y - 1, z)) != 112) return 0;   /* nether_brick */
-        if (!structs_position_in_structure(w->generator, w, "Fortress", x, y, z)) return 0;
+        /* inside a fortress piece, or anywhere in the fortress's overall box when standing on nether brick */
+        if (!structs_inside_structure(w->generator, w, "Fortress", x, y, z)
+            && !(structs_position_in_structure(w->generator, w, "Fortress", x, y, z)
+                 && BS_ID(world_get_state(w, x, y - 1, z)) == 112)) return 0;   /* nether_brick */
         static const char *const names[] = {"blaze", "zombie_pigman", "wither_skeleton", "skeleton", "magma_cube"};
         static const int weights[] = {10, 5, 8, 2, 3}, mins[] = {2, 4, 5, 5, 4}, maxs[] = {3, 4, 5, 5, 4};
         structure_monsters(names, weights, mins, maxs, 5, out);

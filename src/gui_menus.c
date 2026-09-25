@@ -8,6 +8,9 @@
 #include "advancements.h"   /* Advancements / Statistics buttons */
 #include "gen.h"            /* WorldSettings.setGeneratorOptions fixup in create_world_go */
 #include "render.h"
+#include "server.h"         /* GuiIngameMenu's "Open to LAN" button */
+#include "mods.h"           /* the Lua half of the Mods screen */
+#include "forge.h"          /* the Forge half; empty inline stubs in a build without it */
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -531,7 +534,10 @@ static void main_menu_init(Screen *s, Game *g) {
     int y = s->height / 4 + 48;
     bl_add(&d->buttons, 1, s->width / 2 - 100, y, 200, 20, i18n("menu.singleplayer"));
     bl_add(&d->buttons, 2, s->width / 2 - 100, y + 24, 200, 20, i18n("menu.multiplayer"));
-    bl_add(&d->buttons, 14, s->width / 2 - 100, y + 48, 200, 20, i18n("menu.online"))->enabled = 0;
+    /* Forge's own main menu shrinks the Realms button to half width and puts "Mods" beside it; so does this one,
+     * for the same reason - it is the only place a player can see what loaded. */
+    bl_add(&d->buttons, 14, s->width / 2 - 100, y + 48, 98, 20, i18n("menu.online"))->enabled = 0;
+    bl_add(&d->buttons, 6, s->width / 2 + 2, y + 48, 98, 20, "Mods");
     bl_add(&d->buttons, 0, s->width / 2 - 100, y + 72 + 12, 98, 20, i18n("menu.options"));
     bl_add(&d->buttons, 4, s->width / 2 + 2, y + 72 + 12, 98, 20, i18n("menu.quit"));
     bl_add(&d->buttons, 5, s->width / 2 - 124, y + 72 + 12, 20, 20, "");   /* GuiButtonLanguage -> GuiLanguage */
@@ -628,6 +634,7 @@ static void main_menu_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     case 2: game_display_screen(g, screen_multiplayer(NULL)); return;
     case 4: g->running = 0; return;
     case 5: game_display_screen(g, screen_language(s)); return;
+    case 6: game_display_screen(g, screen_mod_list()); return;
     default: return;
     }
 }
@@ -660,6 +667,205 @@ Screen *screen_main_menu_resume(void) {
     d->roll = g_menu_roll;
     gui_menu_displayed(&g_game);
     return screen_new(&MAIN_MENU_CLASS, d);
+}
+
+/* ================================================================== GuiModList
+ * Forge puts a "Mods" button on the main menu and a list behind it, and it is right to: a mod that loads
+ * invisibly cannot be told apart from one that failed, which is the single most common "my mods are gone"
+ * report. This is that screen for both halves of SlopCraft's modding at once - the Lua mods of mods.c, loaded
+ * and failed, and the jars the optional Forge layer loaded (nothing at all in a build without it) - and when
+ * there is nothing to list it says where the directory is rather than showing an empty box. */
+#define MOD_LIST_MAX 128
+
+typedef struct {
+    char title[192];        /* "Example Mod 1.0.0" */
+    char source[192];       /* "Lua  -  examplemod" / "Forge  -  hellomod.jar" */
+    char detail[320];       /* the description, or why it did not load */
+    int ok;                 /* 0: it is in the list because it failed */
+} ModListEntry;
+
+typedef struct {
+    ButtonList buttons;
+    ScrollList list;
+    ModListEntry entries[MOD_LIST_MAX];
+    int count;
+    int loaded, failed;
+} ModListData;
+
+static ModListEntry *mod_list_add(ModListData *d) {
+    if (d->count >= MOD_LIST_MAX) return NULL;
+    ModListEntry *e = &d->entries[d->count++];
+    memset(e, 0, sizeof *e);
+    e->ok = 1;
+    return e;
+}
+
+/* Host.modList packs a mod into one line of tab separated fields; field n of it, or "" */
+static void forge_field(const char *line, int n, char *out, size_t len) {
+    out[0] = 0;
+    for (const char *p = line; p; ) {
+        const char *tab = strchr(p, '\t');
+        size_t l = tab ? (size_t)(tab - p) : strlen(p);
+        if (n-- == 0) {
+            if (l >= len) l = len - 1;
+            memcpy(out, p, l);
+            out[l] = 0;
+            return;
+        }
+        p = tab ? tab + 1 : NULL;
+    }
+}
+
+static void mod_list_fill(ModListData *d) {
+    d->count = d->loaded = d->failed = 0;
+
+    for (int i = 0; i < mods_count(); i++) {
+        ModListEntry *e = mod_list_add(d);
+        if (!e) break;
+        snprintf(e->title, sizeof e->title, "%s %s", mods_name_at(i), mods_version_at(i));
+        snprintf(e->source, sizeof e->source, "Lua  -  %s", mods_id_at(i));
+        snprintf(e->detail, sizeof e->detail, "%s", mods_desc_at(i));
+        d->loaded++;
+    }
+    for (int i = 0; i < mods_failed_count(); i++) {
+        const char *reason = NULL;
+        const char *id = mods_failed_at(i, &reason);
+        ModListEntry *e = mod_list_add(d);
+        if (!e) break;
+        e->ok = 0;
+        snprintf(e->title, sizeof e->title, "%s", id ? id : "?");
+        snprintf(e->source, sizeof e->source, "Lua  -  did not load");
+        snprintf(e->detail, sizeof e->detail, "%s", reason ? reason : "");
+        d->failed++;
+    }
+    /* the Forge layer: nothing in a build without it, since forge_mod_count() is then an inline 0 */
+    for (int i = 0; i < forge_mod_count(); i++) {
+        const char *line = forge_mod_line(i);
+        char id[96], name[128], version[64], desc[256], state[192], file[128];
+        if (!line) break;
+        ModListEntry *e = mod_list_add(d);
+        if (!e) break;
+        forge_field(line, 0, id, sizeof id);
+        forge_field(line, 1, name, sizeof name);
+        forge_field(line, 2, version, sizeof version);
+        forge_field(line, 4, desc, sizeof desc);
+        forge_field(line, 6, state, sizeof state);
+        forge_field(line, 7, file, sizeof file);
+        e->ok = !strcmp(state, "loaded");
+        snprintf(e->title, sizeof e->title, "%s %s", name[0] ? name : id, version);
+        snprintf(e->source, sizeof e->source, "Forge  -  %s", file[0] ? file : id);
+        if (e->ok) snprintf(e->detail, sizeof e->detail, "%s", desc);
+        else snprintf(e->detail, sizeof e->detail, "%s", state);
+        if (e->ok) d->loaded++; else d->failed++;
+    }
+    /* Every .jar the Forge layer did not claim. In a build with no layer that is all of them, and in a build
+     * with one it is the jars that were there when the JVM or the shim jar was not - either way the file is in
+     * the player's mods folder and has to be on this screen with the reason, not only in the log. */
+    for (int i = 0; i < mods_jar_count(); i++) {
+        const char *file = mods_jar_at(i);
+        const char *why = forge_status();
+        ModListEntry *e;
+        int claimed = 0;
+        if (!file || !why) continue;
+        for (int k = 0; k < forge_mod_count(); k++) {
+            char f[128];
+            forge_field(forge_mod_line(k), 7, f, sizeof f);
+            if (!strcmp(f, file)) { claimed = 1; break; }
+        }
+        if (claimed) continue;
+        e = mod_list_add(d);
+        if (!e) break;
+        e->ok = 0;
+        snprintf(e->title, sizeof e->title, "%s", file);
+        snprintf(e->source, sizeof e->source, "Forge  -  not loaded");
+        snprintf(e->detail, sizeof e->detail, "%s", why);
+        d->failed++;
+    }
+    d->list.size = d->count;
+}
+
+static void mod_list_draw_entry(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered) {
+    (void)w; (void)h; (void)mx; (void)my; (void)hovered;
+    ModListData *d = l->ctx;
+    ModListEntry *e = &d->entries[index];
+    /* a description is free text out of a manifest, so it is cut to the list rather than drawn over the scrollbar */
+    char title[192], source[192], detail[323];
+    int room = l->list_width - 8;
+    font_trim(e->title, room, title, (int)sizeof title);
+    font_trim(e->source, room, source, (int)sizeof source);
+    font_trim(e->detail, room - font_width("..."), detail, (int)sizeof detail - 3);
+    if (strcmp(detail, e->detail)) strcat(detail, "...");   /* GuiScreen.trimStringToWidth + "..." */
+    font_draw(title, (float)(x + 3), (float)(y + 1), e->ok ? 0xFFFFFF : 0xFF5555);
+    font_draw(source, (float)(x + 3), (float)(y + FONT_HEIGHT + 3), 0x808080);
+    font_draw(detail, (float)(x + 3), (float)(y + 2 * FONT_HEIGHT + 5), e->ok ? 0x808080 : 0xCC7777);
+}
+
+static void mod_list_init(Screen *s, Game *g) {
+    (void)g;
+    ModListData *d = s->data;
+    float amount = d->list.amount;
+    sl_init(&d->list, s->width, s->height, 32, s->height - 56, 40, 300, s->width / 2 + 160);
+    d->list.ctx = d;
+    d->list.draw_entry = mod_list_draw_entry;
+    d->list.selected = -1;
+    d->list.show_selection_box = 0;
+    d->list.amount = amount;
+    mod_list_fill(d);
+    bl_clear(&d->buttons);
+    bl_add(&d->buttons, 1, s->width / 2 - 154, s->height - 28, 150, 20, "Open mods folder");
+    bl_add(&d->buttons, 0, s->width / 2 + 4, s->height - 28, 150, 20, i18n("gui.done"));
+}
+
+static void mod_list_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    (void)partial;
+    ModListData *d = s->data;
+    char title[128];
+    sl_draw(&d->list, g, mx, my);
+    if (d->failed) snprintf(title, sizeof title, "Mods (%d loaded, %d failed)", d->loaded, d->failed);
+    else snprintf(title, sizeof title, "Mods (%d)", d->loaded);
+    font_draw_centered(title, s->width / 2, 16, 0xFFFFFF);
+    if (!d->count) {
+        char line[1200];
+        font_draw_centered("No mods are loaded.", s->width / 2, s->height / 2 - 20, 0xFFFFFF);
+        snprintf(line, sizeof line, "%s/mods", g->game_dir);
+        font_draw_centered(line, s->width / 2, s->height / 2 - 4, 0xA0A0A0);
+        font_draw_centered("Put a mod directory or .zip there for the Lua API, or a .jar for the Forge layer,",
+                           s->width / 2, s->height / 2 + 12, 0x808080);
+        font_draw_centered("then restart the game. Examples: docs/examples/mods in the source tree.",
+                           s->width / 2, s->height / 2 + 24, 0x808080);
+    }
+    bl_draw(&d->buttons, mx, my);
+}
+
+static void mod_list_mouse_down(Screen *s, Game *g, int x, int y, int button) {
+    ModListData *d = s->data;
+    Button *b = bl_press(&d->buttons, x, y, button);
+    if (!b) return;
+    if (b->id == 0) { game_display_screen(g, screen_main_menu_resume()); return; }
+    if (b->id == 1) {
+        char dir[1200];
+        snprintf(dir, sizeof dir, "%s/mods", g->game_dir);
+        dir_create_all(dir);          /* the point of the button is that it exists afterwards */
+        plat_open_url(dir);
+    }
+}
+
+static void mod_list_wheel(Screen *s, Game *g, int delta) {
+    (void)g;
+    ModListData *d = s->data;
+    sl_wheel(&d->list, delta);
+}
+
+static void mod_list_key(Screen *s, Game *g, int key, uint32_t chr) {
+    (void)s; (void)chr;
+    if (key == KEY_ESCAPE) game_display_screen(g, screen_main_menu_resume());
+}
+
+const ScreenClass MOD_LIST_CLASS = {"GuiModList", mod_list_init, mod_list_draw, NULL, mod_list_key,
+                                    mod_list_mouse_down, NULL, NULL, mod_list_wheel, generic_close, 0};
+
+Screen *screen_mod_list(void) {
+    return screen_new(&MOD_LIST_CLASS, xcalloc(1, sizeof(ModListData)));
 }
 
 /* ================================================================== GuiWorldSelection */
@@ -1474,13 +1680,18 @@ Screen *screen_create_world_copy(const char *folder) {
 typedef struct { ButtonList buttons; int visible_time; } PauseData;
 
 static void pause_init(Screen *s, Game *g) {
-    (void)g;
     PauseData *d = s->data;
     bl_clear(&d->buttons);
     bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 120 - 16, 200, 20, i18n("menu.returnToMenu"));
     bl_add(&d->buttons, 4, s->width / 2 - 100, s->height / 4 + 24 - 16, 200, 20, i18n("menu.returnToGame"));
     bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 96 - 16, 98, 20, i18n("menu.options"));
-    bl_add(&d->buttons, 7, s->width / 2 + 2, s->height / 4 + 96 - 16, 98, 20, i18n("menu.shareToLan"))->enabled = 0;
+    /* GuiIngameMenu: "Open to LAN" is enabled only in single player with the world not already shared
+     * (mc.isSingleplayer() && !mc.getIntegratedServer().getPublic()) */
+    /* "single player" is not "the world is local" once the split runs single player through the loopback: the
+     * world is a WorldClient then, and net_is_local() is what tells the two apart (net.h). */
+    int single_player = g->world && (net_is_local() || (!net_active() && !g->world->is_remote));
+    bl_add(&d->buttons, 7, s->width / 2 + 2, s->height / 4 + 96 - 16, 98, 20, i18n("menu.shareToLan"))->enabled =
+        single_player && !server_lan_public() && (net_is_local() || !server_is_running());
     bl_add(&d->buttons, 5, s->width / 2 - 100, s->height / 4 + 48 - 16, 98, 20, i18n("gui.advancements"));
     bl_add(&d->buttons, 6, s->width / 2 + 2, s->height / 4 + 48 - 16, 98, 20, i18n("gui.stats"));
 }
@@ -1503,13 +1714,15 @@ static void pause_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     case 0: game_display_screen(g, screen_options(s)); return;
     case 1:
         b->enabled = 0;
-        if (net_active()) { net_disconnect(g, NULL); game_display_screen(g, screen_multiplayer(NULL)); return; }
+        /* a loopback session is single player: "Save and Quit to Title", not "Disconnect" (net_is_local) */
+        if (net_active() && !net_is_local()) { net_disconnect(g, NULL); game_display_screen(g, screen_multiplayer(NULL)); return; }
         game_display_screen(g, screen_loading(i18n("menu.savingLevel")));
         game_leave_world(g);   /* saves and shows the main menu */
         return;
     case 4: game_display_screen(g, NULL); return;
     case 5: game_display_screen(g, screen_advancements()); return;
     case 6: game_display_screen(g, screen_statistics()); return;
+    case 7: game_display_screen(g, screen_share_to_lan()); return;   /* GuiShareToLan (server_lan.c) */
     default: return;
     }
 }
@@ -1699,6 +1912,7 @@ Screen *screen_recreate(const ScreenClass *cls, const ScreenClass *parent_cls) {
     if (cls == &WORLD_SELECT_CLASS) return screen_world_select();
     if (cls == &CREATE_WORLD_CLASS) return screen_create_world();
     if (cls == &GAME_OVER_CLASS) return screen_game_over();
+    if (cls == &MOD_LIST_CLASS) return screen_mod_list();
     if (cls == &OPTIONS_CLASS) return screen_options_for(parent_cls);
     return NULL;
 }

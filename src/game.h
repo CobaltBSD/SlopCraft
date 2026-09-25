@@ -55,6 +55,7 @@ struct Game {
     int death_announced;                  /* the death message for the current death is in chat */
     double fps_time;
     int debug_fps_quads;
+    int debug_chunk_updates;    /* RenderChunk.renderChunksUpdated over the last second (Minecraft.debug) */
     ChatLine chat[100];
     int chat_count;
     char status_message[256];
@@ -71,6 +72,15 @@ struct Game {
 
 extern Game g_game;
 
+/* The build identifier: the F3 overlay's first right-hand line and what --version prints, so the two agree.
+ * SLOPCRAFT_GIT may be passed in CFLAGS as a string literal (-DSLOPCRAFT_GIT='"g1a2b3c"'); without it the build
+ * date stands in, which is all a from-scratch tree with no version number has. */
+#ifdef SLOPCRAFT_GIT
+#define SLOPCRAFT_BUILD SLOPCRAFT_GIT
+#else
+#define SLOPCRAFT_BUILD __DATE__
+#endif
+
 /* screen management (Minecraft.displayGuiScreen) */
 void game_display_screen(Game *g, Screen *s);   /* NULL closes to game (or main menu when no world) */
 Screen *screen_new(const ScreenClass *cls, void *data);
@@ -81,6 +91,12 @@ int  game_create_world(Game *g, const char *folder_name, const char *display_nam
 /* Full GuiCreateWorld settings (hardcore, cheats, structures, bonus chest, generator options) */
 int  game_create_world_with(Game *g, const char *folder_name, const char *display_name, const WorldSettings *ws);
 void game_leave_world(Game *g);                           /* saves & returns to main menu */
+/* Does the integrated server tick on a thread of its own (server.h)? It does by default, as vanilla's does;
+ * --no-server-thread / SC_SERVER_THREAD=0 puts its tick back on the frame loop. Single player always runs through
+ * the server over a loopback connection either way; this only moves the server's clock. Set before a world is
+ * opened. */
+void game_set_server_thread(int on);
+int  game_server_thread_enabled(void);
 void game_chat(Game *g, const char *fmt, ...);
 /* WorldClient.updateBlocks: the cave mood sound walk (called by run_tick); world_client_ambience_ticks reads
  * ambienceTicks and sets it when set >= 0 (tests) */

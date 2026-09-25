@@ -67,5 +67,9 @@ int  sound_available(void);
  * by calling sound_mix_offline, which runs the same mixer the device thread would. Use sound_shutdown. */
 int  sound_init_offline(void);
 void sound_mix_offline(int16_t *out, int frames);
+/* How many playing channels are still waiting on the loader thread: a stream it has not opened yet, or a sound
+ * whose ogg is still queued for decoding. Those channels mix as silence until it is done, and it works on the real
+ * clock, so an offline capture that wants the same samples on every run pumps this to zero before it mixes. */
+int  sound_loader_pending(void);
 
 #endif

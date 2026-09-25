@@ -1,0 +1,7 @@
+{
+    "id": "coppercraft",
+    "name": "Coppercraft",
+    "version": "1.0.0",
+    "description": "The four registries in one mod: items and blocks, a mob, a dimension of its own, and a screen.",
+    "entry": "init.lua"
+}

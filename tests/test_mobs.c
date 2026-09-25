@@ -1,12 +1,17 @@
 /* test_mobs.c - headless checks for the entity system (mobs, AI, pathfinding, combat, persistence, spawning, XP).
- * Uses COPIES of saves under build/testgame/saves (never 1.12.2/saves) opened read-only.
+ * Test worlds: flat_test and default_test (both generated from a pinned seed) and halloween (a copy of one of the
+ * user's saves), all under build/testgame/saves and opened read-only; never 1.12.2/saves. They are declared in
+ * tests/testworlds.h and made by tools/testworlds.sh - run that if a world is reported missing.
  * Usage: test_mobs [root [group]]   (root = directory containing assets / build; default ".."; group = run only the
  *        test groups whose name contains this substring, e.g. "audit_projectiles")
- * Build (Git Bash, project root, after ./build.sh):
+ * Build (Git Bash, project root, after make):
+ *   mkdir -p build/tmp
  *   clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Isrc tests/test_mobs.c $(find build/obj -name '*.o' ! -name game.o) build/tmp/game_nomain.o \
- *     -o build/test_mobs.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && (cd build && ./test_mobs.exe ..) */
+ *   clang -std=c99 -O2 -Isrc tests/test_mobs.c $(find src -name '*.o' ! -name game.o) build/tmp/game_nomain.o \
+ *     -o build/test_mobs.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_mobs.exe ..) */
 #include "../src/entity_internal.h"
+#include "testworlds.h"
 #include "../src/assets.h"
 #include "../src/village.h"
 #include "../src/gen.h"
@@ -20,7 +25,9 @@
 #include <string.h>
 
 void ench_add_to_stack(ItemStack *st, int id, int level);
-ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */   /* gui_enchant.h (pulling in gui.h is not wanted here) */
+ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
+ItemStack *minecart_inventory(Entity *e, int *count);                        /* mobs_misc.c */
+int minecart_loot_pending(Entity *e);                                        /* mobs_misc.c */   /* gui_enchant.h (pulling in gui.h is not wanted here) */
 
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-58s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
@@ -129,10 +136,10 @@ static int nbt_diff(const Nbt *a, const Nbt *b, char *path, size_t cap) {
 /* ------------------------------------------------------------------ halloween: chunk entities + NBT round trip */
 static void test_halloween(const char *root) {
     char dir[1024], region[1100];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/halloween", root);
+    testworld_dir(root, "halloween", dir, sizeof dir);
     snprintf(region, sizeof region, "%s/region", dir);
-    World *w = world_open(dir, 0);
-    if (!w) { CHECK("open halloween copy", 0, "%s", dir); return; }
+    World *w = testworld_open(root, "halloween");
+    if (!w) { CHECK("open the halloween copy", 0, "%s (run tools/testworlds.sh)", dir); return; }
     w->read_only = 1;
 
     typedef struct { int cx, cz, n; } CE;
@@ -211,12 +218,84 @@ static void test_halloween(const char *root) {
     world_close(w);
 }
 
+/* ------------------------------------------------------------------ entity_persist: entities survive a save
+ * In vanilla the entities belong to the chunk, so Chunk.onUnload (Chunk.java:593) can hand them to
+ * World.unloadEntities and the save ChunkProviderServer.tick makes straight afterwards
+ * (ChunkProviderServer.java:180-182) still writes them out of Chunk.entityLists
+ * (AnvilChunkLoader.writeChunkToNBT, AnvilChunkLoader.java:252). Here the Entities list is rebuilt from the
+ * world's entity list at write time, so a save made after the live entities have gone used to replace a good
+ * list with an empty one - which is what every save did, by two routes:
+ *   world_unload_chunk: entities_unload_chunk snapshots the entities and removes them, then chunk_save runs;
+ *   world_close:        world_save_all, then world_free_entities, then world_close -> world_save_all again
+ *                       (sv_uninstall_world at shutdown, and dimension.c on a dimension change).
+ * The effect was that no entity anywhere survived a save. This walks both routes over a scratch world. */
+static void test_entity_persist(const char *root) {
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/build/tmp/entity_persist", root);
+    char rm[1200];
+    snprintf(rm, sizeof rm, "rm -rf \"%s\" 2>/dev/null", dir);   /* region.c may still hold the file open */
+    if (system(rm)) { /* a missing directory is not a failure */ }
+    char mk[1200];
+    snprintf(mk, sizeof mk, "%s/build/tmp", root);
+    dir_create_all(mk);
+
+    World *w = world_create(dir, "entity_persist", 4242, 1, "flat");
+    if (!w) { CHECK("entity_persist: scratch world created", 0, "%s", dir); return; }
+    set_rule(w, "doMobSpawning", "false");
+    for (int cx = -1; cx <= 1; cx++)
+        for (int cz = -1; cz <= 1; cz++) world_get_chunk(w, cx, cz);
+    kill_all_non_players(w);
+
+    const EntityType *ty = entity_type_by_name("minecraft:sheep");
+    Entity *e = ty ? entity_create(w, ty) : NULL;
+    if (!e) { CHECK("entity_persist: a sheep was created", 0, ""); world_close(w); return; }
+    entity_set_position(e, 8.5, 80.0, 8.5);
+    e->custom_name = xstrdup("PersistSheep");
+    world_add_entity(w, e);
+    CHECK("entity_persist: the sheep is in chunk 0,0", e->chunk_x == 0 && e->chunk_z == 0, "chunk %d,%d", e->chunk_x, e->chunk_z);
+
+    /* route 1: unload the chunk (entities_unload_chunk + chunk_save), then read the region file back */
+    world_unload_chunk(w, 0, 0);
+    char region[1100];
+    snprintf(region, sizeof region, "%s/region", dir);
+    Nbt *raw = region_read_chunk(region, 0, 0);
+    Nbt *lvl = raw ? nbt_get(raw, "Level") : NULL;
+    Nbt *ents = lvl ? nbt_get(lvl, "Entities") : NULL;
+    CHECK("entity_persist: an unloaded chunk is written with its entities", ents && ents->count == 1,
+          "%d entities in r.0.0.mca chunk 0,0", ents ? ents->count : -1);
+    nbt_free(raw);
+
+    /* it comes back when the chunk is loaded again */
+    Chunk *c = world_get_chunk(w, 0, 0);
+    entities_load_chunk(w, c);
+    int found = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *q = world_entity_at(w, i);
+        const char *n = q->custom_name;
+        if (n && !strcmp(n, "PersistSheep")) found++;
+    }
+    CHECK("entity_persist: the sheep comes back when the chunk reloads", found == 1, "%d found", found);
+
+    /* route 2: world_save_all, then the entity list goes, then world_close saves once more */
+    world_save_all(w);
+    world_free_entities(w);
+    world_close(w);                       /* world_close saves again with no entity list at all */
+    raw = region_read_chunk(region, 0, 0);
+    lvl = raw ? nbt_get(raw, "Level") : NULL;
+    ents = lvl ? nbt_get(lvl, "Entities") : NULL;
+    CHECK("entity_persist: a second save after world_free_entities keeps them", ents && ents->count == 1,
+          "%d entities in r.0.0.mca chunk 0,0", ents ? ents->count : -1);
+    if (ents && ents->count == 1)
+        CHECK("entity_persist: it is the same sheep", !strcmp(nbt_string(ents->children[0], "id", "?"), "minecraft:sheep"),
+              "id %s", nbt_string(ents->children[0], "id", "?"));
+    nbt_free(raw);
+    if (system(rm)) { /* best-effort: the region file may still be open */ }
+}
+
 /* ------------------------------------------------------------------ flat_test gameplay */
 static void test_flat(const char *root) {
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
-    World *w = world_open(dir, 0);
-    if (!w) { CHECK("open flat_test copy", 0, "%s", dir); return; }
+    World *w = testworld_open(root, "flat_test");
+    if (!w) { CHECK("open flat_test", 0, "see tests/testworlds.h"); return; }
     w->read_only = 1;
     w->info.difficulty = 2;
     w->info.raining = 0; w->info.thundering = 0; w->rain_strength = 0; w->thunder_strength = 0;
@@ -230,6 +309,10 @@ static void test_flat(const char *root) {
     kill_all_non_players(w);
     build_platform(w);
     w->info.world_time = 18000;
+    /* World.getTotalWorldTime: pinned, not inherited from level.dat. A freshly generated world starts at 0,
+     * and code that compares totalWorldTime against a timestamp initialised to 0 - EntityArmorStand's
+     * punchCooldown, for one (l - punchCooldown > 5) - then behaves as if the event had just happened. */
+    w->info.total_time = 6000;
     world_calculate_skylight_subtracted(w, 1.0f);
 
     Player *p = player_create(w);
@@ -421,6 +504,98 @@ static void test_minecart_tnt(World *w, Player *p) {
     build_platform(w);
 }
 
+/* EntityMinecartContainer loot tables: a mineshaft chest minecart carries LootTable / LootTableSeed until the first
+ * inventory access (addLoot), which rolls chests/abandoned_mineshaft into its 27 slots. */
+static Nbt *cart_loot_tag(const char *id, double x, double y, double z, const char *table, int64_t seed) {
+    Nbt *tag = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(tag, "id", id);
+    Nbt *pos = nbt_new(TAG_LIST, "Pos");
+    pos->list_type = TAG_DOUBLE;
+    nbt_set_double(pos, TAG_DOUBLE, NULL, x);
+    nbt_set_double(pos, TAG_DOUBLE, NULL, y);
+    nbt_set_double(pos, TAG_DOUBLE, NULL, z);
+    nbt_add(tag, pos);
+    if (table) nbt_set_string(tag, "LootTable", table);
+    if (seed) nbt_set_int(tag, TAG_LONG, "LootTableSeed", seed);
+    return tag;
+}
+
+static void test_minecart_loot(World *w, Player *p) {
+    (void)p;
+    kill_all_non_players(w);
+    const char *table = "minecraft:chests/abandoned_mineshaft";
+    Nbt *tag = cart_loot_tag("minecraft:chest_minecart", 36.5, 100.5, 24.5, table, 4242);
+    Entity *cart = entity_create_from_nbt(w, tag, 1);
+    nbt_free(tag);
+
+    /* writeEntityToNBT while the table is pending: LootTable / LootTableSeed round-trip and Items is not written.
+     * entity_to_nbt (not the raw write_nbt) so the merge that keeps unknown keys is covered too. */
+    Nbt *out = cart ? entity_to_nbt(cart, NULL) : nbt_new(TAG_COMPOUND, NULL);
+    int kept = cart && minecart_loot_pending(cart) && nbt_get(out, "Items") == NULL &&
+               nbt_string(out, "LootTable", "") && !strcmp(nbt_string(out, "LootTable", ""), table) &&
+               nbt_int(out, "LootTableSeed", 0) == 4242;
+    nbt_free(out);
+    CHECK("EntityMinecartContainer NBT keeps LootTable until addLoot", kept, "pending %d", cart ? minecart_loot_pending(cart) : -1);
+
+    /* the first inventory access rolls the table (getStackInSlot -> addLoot) */
+    int count = 0;
+    ItemStack *inv = cart ? minecart_inventory(cart, &count) : NULL;
+    static const char *const allowed[] = {"golden_apple", "name_tag", "book", "iron_pickaxe", "iron_ingot", "gold_ingot",
+                                          "redstone", "dye", "diamond", "coal", "bread", "melon_seeds", "pumpkin_seeds",
+                                          "beetroot_seeds", "rail", "golden_rail", "detector_rail", "activator_rail", "torch"};
+    int filled = 0, stray = 0;
+    char strayname[64] = "";
+    for (int i = 0; inv && i < count; i++) {
+        if (stack_empty(&inv[i])) continue;
+        filled++;
+        int known = 0;
+        for (int k = 0; k < (int)(sizeof allowed / sizeof allowed[0]); k++) {
+            const Item *it = item_by_name(allowed[k]);
+            if (it && it->id == inv[i].id) { known = 1; break; }
+        }
+        if (!known && !stray++) snprintf(strayname, sizeof strayname, "id %d", inv[i].id);
+    }
+    /* pool 1 rolls 1 (one entry is empty), pool 2 rolls 2-4, pool 3 rolls 3, then LootTable.fillInventory splits */
+    CHECK("chests/abandoned_mineshaft fills a chest minecart", count == 27 && filled >= 5 && !stray,
+          "%d stacks over %d slots%s%s", filled, count, stray ? ", stray " : "", strayname);
+    CHECK("addLoot clears the pending table", cart && !minecart_loot_pending(cart), "pending %d", cart ? minecart_loot_pending(cart) : -1);
+
+    /* and now the save writes the rolled Items instead: the stale LootTable must not survive the NBT merge */
+    out = cart ? entity_to_nbt(cart, NULL) : nbt_new(TAG_COMPOUND, NULL);
+    const Nbt *items = nbt_get(out, "Items");
+    int saved = items && items->count == filled && !nbt_get(out, "LootTable") && !nbt_get(out, "LootTableSeed");
+    nbt_free(out);
+    CHECK("a rolled minecart writes Items, not LootTable", saved, "%d entries", items ? items->count : -1);
+
+    /* LootTableSeed is deterministic: the same seed gives the same contents */
+    Nbt *tag2 = cart_loot_tag("minecraft:chest_minecart", 38.5, 100.5, 24.5, table, 4242);
+    Entity *cart2 = entity_create_from_nbt(w, tag2, 1);
+    nbt_free(tag2);
+    int c2 = 0;
+    ItemStack *inv2 = cart2 ? minecart_inventory(cart2, &c2) : NULL;
+    int same = inv && inv2 && c2 == count;
+    for (int i = 0; same && i < count; i++)
+        same = inv[i].id == inv2[i].id && inv[i].count == inv2[i].count && inv[i].damage == inv2[i].damage;
+    CHECK("LootTableSeed makes the roll reproducible", same, "%s", same ? "identical" : "differs");
+
+    /* a hopper minecart takes a loot table too (5 slots); a furnace cart has no inventory at all */
+    Nbt *tag3 = cart_loot_tag("minecraft:hopper_minecart", 40.5, 100.5, 24.5, table, 77);
+    Entity *hop = entity_create_from_nbt(w, tag3, 1);
+    nbt_free(tag3);
+    int hc = 0;
+    ItemStack *hinv = hop ? minecart_inventory(hop, &hc) : NULL;
+    int hfilled = 0;
+    for (int i = 0; hinv && i < hc; i++) if (!stack_empty(&hinv[i])) hfilled++;
+    Entity *furnace = entity_summon(w, "furnace_minecart", 42.5, 100.0, 24.5);
+    int fc = -1;
+    minecart_inventory(furnace, &fc);
+    CHECK("hopper minecart rolls loot, furnace minecart has no inventory", hc == 5 && hfilled > 0 && fc == 0,
+          "hopper %d/%d, furnace slots %d", hfilled, hc, fc);
+
+    kill_all_non_players(w);
+    build_platform(w);
+}
+
 static void test_village_roundtrip(World *w, Player *p) {
     /* Build one door with an asymmetric sky view on both axes so it is accepted whichever way it faces. */
     const Block *door = block_by_id(64);
@@ -458,10 +633,8 @@ static void test_village_roundtrip(World *w, Player *p) {
 }
 
 static void test_structure_spawn_lists(const char *root) {
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/halloween", root);
-    World *w = world_open(dir, 0);
-    if (!w) { CHECK("structure spawn list selection", 0, "cannot open %s", dir); return; }
+    World *w = testworld_open(root, "halloween");
+    if (!w) { CHECK("structure spawn list selection", 0, "cannot open the halloween copy (run tools/testworlds.sh)"); return; }
     w->read_only = 1;
     const char *names[12];
     int weights[12];
@@ -919,10 +1092,8 @@ static void test_parity_attributes(World *w) {
 }
 
 static void test_new_features(const char *root) {
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
-    World *w = world_open(dir, 0);
-    if (!w) { CHECK("open flat_test copy (new features)", 0, "%s", dir); return; }
+    World *w = testworld_open(root, "flat_test");
+    if (!w) { CHECK("open flat_test (new features)", 0, "see tests/testworlds.h"); return; }
     w->read_only = 1;
     w->info.difficulty = 2;
     w->info.raining = 0; w->info.thundering = 0; w->rain_strength = 0; w->thunder_strength = 0;
@@ -937,6 +1108,10 @@ static void test_new_features(const char *root) {
     kill_all_non_players(w);
     build_platform(w);
     w->info.world_time = 6000;
+    /* World.getTotalWorldTime: pinned, not inherited from level.dat. A freshly generated world starts at 0,
+     * and code that compares totalWorldTime against a timestamp initialised to 0 - EntityArmorStand's
+     * punchCooldown, for one (l - punchCooldown > 5) - then behaves as if the event had just happened. */
+    w->info.total_time = 6000;
     world_calculate_skylight_subtracted(w, 1.0f);
 
     Player *p = player_create(w);
@@ -946,6 +1121,7 @@ static void test_new_features(const char *root) {
     test_leash(w, p);
     test_elytra(w, p);
     test_minecart_tnt(w, p);
+    test_minecart_loot(w, p);
     test_village_roundtrip(w, p);
     test_fishing_wait(w, p);
     test_parity_potions(w, p);
@@ -963,13 +1139,12 @@ static void test_new_features(const char *root) {
 }
 
 /* ------------------------------------------------------------------ line-by-line audit groups
- * Each group opens its own read-only flat_test copy with a stone platform at y 99 (x -16..47, z -16..31, air above),
- * normal difficulty, day 6000, no mob spawning/daylight/griefing, and a survival player at 24.5,100,8.5. */
-static World *audit_open(const char *root, Player **pp) {
-    char dir[1024];
-    snprintf(dir, sizeof dir, "%s/build/testgame/saves/flat_test", root);
-    World *w = world_open(dir, 0);
-    if (!w) { CHECK("open flat_test copy (audit)", 0, "%s", dir); *pp = NULL; return NULL; }
+ * Each group opens its own read-only test world (flat_test unless it asks for another; tests/testworlds.h) with a
+ * stone platform at y 99 (x -16..47, z -16..31, air above), normal difficulty, day 6000, no mob spawning/daylight/
+ * griefing, and a survival player at 24.5,100,8.5. */
+static World *audit_open_named(const char *root, const char *world, Player **pp) {
+    World *w = testworld_open(root, world);
+    if (!w) { CHECK("open the test world (audit)", 0, "%s", world); *pp = NULL; return NULL; }
     w->read_only = 1;
     w->info.difficulty = 2;
     w->info.raining = 0; w->info.thundering = 0; w->rain_strength = 0; w->thunder_strength = 0;
@@ -984,6 +1159,10 @@ static World *audit_open(const char *root, Player **pp) {
     kill_all_non_players(w);
     build_platform(w);
     w->info.world_time = 6000;
+    /* World.getTotalWorldTime: pinned, not inherited from level.dat. A freshly generated world starts at 0,
+     * and code that compares totalWorldTime against a timestamp initialised to 0 - EntityArmorStand's
+     * punchCooldown, for one (l - punchCooldown > 5) - then behaves as if the event had just happened. */
+    w->info.total_time = 6000;
     world_calculate_skylight_subtracted(w, 1.0f);
     Player *p = player_create(w);
     player_set_game_type(p, 0);
@@ -991,6 +1170,8 @@ static World *audit_open(const char *root, Player **pp) {
     *pp = p;
     return w;
 }
+
+static World *audit_open(const char *root, Player **pp) { return audit_open_named(root, "flat_test", pp); }
 
 static void audit_close(World *w, Player *p) {
     if (!w) return;
@@ -2375,44 +2556,24 @@ static Entity *pC_newest(World *w, const char *type) {
     return NULL;
 }
 
-static void test_audit_passiveC(const char *root) {
+/* cartographer (Career 2) level 3 -> 4: two TreasureMapForEmeralds (monument 12..20, mansion 16..28 emeralds + a
+ * compass). Each rolls its price from the villager's Random, then World.findNearestStructure(dest, BlockPos(villager),
+ * findUnexplored) - which reseeds World.rand - makes a scale 2 unlimited tracking map centred on the target with the
+ * biome preview, a "+" decoration of the monument / mansion type, display.MapColor and LocName; no offer without a
+ * structure. The expected targets come from the same search run beforehand.
+ *
+ * This is the one audit group that does NOT run in flat_test. ChunkGeneratorFlat can only make five structures
+ * (Village, Temple, Mineshaft, Stronghold, Monument - see its constructor), so in a superflat world
+ * findNearestStructure("Mansion") returns null without ever reaching MapGenStructure.findNearestStructurePosBySpacing,
+ * and World.rand is left untouched: correct, but it makes the World.rand half of this check vacuous and its
+ * expected value depend on whatever the monument search happened to leave behind. default_test (tests/testworlds.h)
+ * is the normal overworld generator at a pinned seed with no region files at all, so both searches really run, the
+ * set of already-generated chunks findUnexplored skips is exactly the ones this test loads, and the check has
+ * something to say. */
+static void pC_cartographer(const char *root) {
     Player *p;
-    World *w = audit_open(root, &p);
+    World *w = audit_open_named(root, "default_test", &p);
     if (!w) return;
-    int item_pumpkin = item_by_name("pumpkin")->id, item_pie = item_by_name("pumpkin_pie")->id, item_emerald = item_by_name("emerald")->id;
-
-    /* populateBuyingList, farmer (Career 1) level 1 -> 2: EmeraldForItems(PUMPKIN, PriceInfo(8, 13)) = 8 + nextInt(6)
-     * pumpkins for 1 emerald, then ListItemForEmeralds(PUMPKIN_PIE, PriceInfo(-3, -2)) = -3 + nextInt(2) < 0 ->
-     * 1 emerald for -n pies; both rolls from the villager's rand in this order */
-    {
-        Entity *v = pC_villager(w, 4.5, 0, 1, 1, NULL);
-        jr_seed(&v->rand, 12345);
-        JRandom r; jr_seed(&r, 12345);
-        int a = 8 + jr_next_int_n(&r, 6), b = -3 + jr_next_int_n(&r, 2);
-        int n = 0;
-        MerchantRecipe *m = villager_get_recipes(v, &n);
-        int ok = v && m && n == 2 && m[0].buy1.id == item_pumpkin && m[0].buy1.count == a && m[0].sell.id == item_emerald && m[0].sell.count == 1
-                 && m[1].buy1.id == item_emerald && m[1].buy1.count == 1 && m[1].sell.id == item_pie && m[1].sell.count == -b
-                 && m[0].max_uses == 7 && m[0].reward_exp == 1 && entity_get_int(v, "villager.career", 0) == 1;
-        CHECK("EntityVillager farmer L2 trades (PriceInfo rolls, order)", ok, "n=%d pumpkin %d (want %d) pie %d (want %d)", n,
-              m && n > 0 ? m[0].buy1.count : -1, a, m && n > 1 ? m[1].sell.count : -1, -b);
-        /* useRecipe: getSoundPitch (2 nextFloat), n = 3 + nextInt(4); first use -> +5 (no nextInt(5) roll); one
-         * EntityXPOrb of value n at posY + 0.5 */
-        jr_seed(&v->rand, 777); jr_seed(&r, 777);
-        jr_next_float(&r); jr_next_float(&r);
-        int xp = 3 + jr_next_int_n(&r, 4) + 5;
-        villager_use_recipe(v, 0);
-        Entity *orb = pC_newest(w, "xp_orb");
-        m = villager_get_recipes(v, &n);
-        CHECK("EntityVillager.useRecipe XP orb 3+nextInt(4)+5, uses 1", orb && entity_get_int(orb, "xp_orb.value", -1) == xp && m[0].uses == 1,
-              "orb %d want %d uses %d", orb ? entity_get_int(orb, "xp_orb.value", -1) : -1, xp, m[0].uses);
-        kill_all_non_players(w);
-    }
-    /* cartographer (Career 2) level 3 -> 4: two TreasureMapForEmeralds (monument 12..20, mansion 16..28 emeralds + a
-     * compass). Each rolls its price from the villager's Random, then World.findNearestStructure(dest, BlockPos(villager),
-     * findUnexplored) - which reseeds World.rand - makes a scale 2 unlimited tracking map centred on the target with the
-     * biome preview, a "+" decoration of the monument / mansion type, display.MapColor and LocName; no offer without a
-     * structure. The expected targets come from the same search run beforehand. */
     {
         Entity *v = pC_villager(w, 4.5, 1, 2, 3, NULL);
         jr_seed(&v->rand, 4242);
@@ -2450,6 +2611,43 @@ static void test_audit_passiveC(const char *root) {
               got == want ? "in step" : "OFF", wr_ok ? "in step" : "OFF");
         kill_all_non_players(w);
     }
+    audit_close(w, p);
+}
+
+static void test_audit_passiveC(const char *root) {
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+    int item_pumpkin = item_by_name("pumpkin")->id, item_pie = item_by_name("pumpkin_pie")->id, item_emerald = item_by_name("emerald")->id;
+
+    /* populateBuyingList, farmer (Career 1) level 1 -> 2: EmeraldForItems(PUMPKIN, PriceInfo(8, 13)) = 8 + nextInt(6)
+     * pumpkins for 1 emerald, then ListItemForEmeralds(PUMPKIN_PIE, PriceInfo(-3, -2)) = -3 + nextInt(2) < 0 ->
+     * 1 emerald for -n pies; both rolls from the villager's rand in this order */
+    {
+        Entity *v = pC_villager(w, 4.5, 0, 1, 1, NULL);
+        jr_seed(&v->rand, 12345);
+        JRandom r; jr_seed(&r, 12345);
+        int a = 8 + jr_next_int_n(&r, 6), b = -3 + jr_next_int_n(&r, 2);
+        int n = 0;
+        MerchantRecipe *m = villager_get_recipes(v, &n);
+        int ok = v && m && n == 2 && m[0].buy1.id == item_pumpkin && m[0].buy1.count == a && m[0].sell.id == item_emerald && m[0].sell.count == 1
+                 && m[1].buy1.id == item_emerald && m[1].buy1.count == 1 && m[1].sell.id == item_pie && m[1].sell.count == -b
+                 && m[0].max_uses == 7 && m[0].reward_exp == 1 && entity_get_int(v, "villager.career", 0) == 1;
+        CHECK("EntityVillager farmer L2 trades (PriceInfo rolls, order)", ok, "n=%d pumpkin %d (want %d) pie %d (want %d)", n,
+              m && n > 0 ? m[0].buy1.count : -1, a, m && n > 1 ? m[1].sell.count : -1, -b);
+        /* useRecipe: getSoundPitch (2 nextFloat), n = 3 + nextInt(4); first use -> +5 (no nextInt(5) roll); one
+         * EntityXPOrb of value n at posY + 0.5 */
+        jr_seed(&v->rand, 777); jr_seed(&r, 777);
+        jr_next_float(&r); jr_next_float(&r);
+        int xp = 3 + jr_next_int_n(&r, 4) + 5;
+        villager_use_recipe(v, 0);
+        Entity *orb = pC_newest(w, "xp_orb");
+        m = villager_get_recipes(v, &n);
+        CHECK("EntityVillager.useRecipe XP orb 3+nextInt(4)+5, uses 1", orb && entity_get_int(orb, "xp_orb.value", -1) == xp && m[0].uses == 1,
+              "orb %d want %d uses %d", orb ? entity_get_int(orb, "xp_orb.value", -1) : -1, xp, m[0].uses);
+        kill_all_non_players(w);
+    }
+    pC_cartographer(root);
     /* getProfession = max(p % 6, 0): 7 -> 1 (NBT writes getProfession()); hasEnoughItems/wantsMoreFood use it:
      * Profession 6 -> farmer (wheat counts, 9 * 5 = 45 needed), 7 -> librarian (wheat ignored).
      * Inventory read through InventoryBasic.addItem: [wheat 60, carrot 5, wheat 10] -> slot0 merges 4 (64), the
@@ -4161,6 +4359,7 @@ int main(int argc, char **argv) {
     const char *only = argc > 2 ? argv[2] : NULL;
 #define RUN_GROUP(name, call) do { if (!only || strstr(name, only)) { call; } } while (0)
     RUN_GROUP("halloween", test_halloween(root));
+    RUN_GROUP("entity_persist", test_entity_persist(root));
     RUN_GROUP("flat", test_flat(root));
     RUN_GROUP("new_features", test_new_features(root));
     RUN_GROUP("structure_spawn_lists", test_structure_spawn_lists(root));

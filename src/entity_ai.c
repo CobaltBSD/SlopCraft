@@ -58,8 +58,8 @@ static Entity *closest_player(Entity *self, double dist, int not_riding) {
     World *w = self->world;
     Entity *best = NULL;
     double bd = -1.0;
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *p = world_entity_at(w, i);
+    for (int i = 0; i < world_player_count(w); i++) {
+        Entity *p = world_player_at(w, i);
         if (!is_player(p) || is_spectator(p) || p->isDead) continue;
         if (not_riding) {
             /* audit: EntitySelectors.notRiding(self) walks the player's own riding chain and rejects it when self is

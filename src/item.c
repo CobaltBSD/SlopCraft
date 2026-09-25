@@ -1,6 +1,7 @@
 /* item.c - item registry (Item.registerItems), item stacks, mining speeds and item-on-block use
  * (net.minecraft.item.*). Requires blocks_init() before item_init(). */
 #include "item.h"
+#include "mods.h"
 #include "stats.h"
 #include "world.h"
 #include "entity.h"
@@ -59,7 +60,8 @@ enum {
     T_FOOD, T_SEEDFOOD, T_SOUP, T_FISH, T_GOLDAPPLE, T_CHORUS,
     T_SEEDS, T_SPECIAL, T_DOOR, T_BED, T_SIGN, T_SKULL, T_REDSTONE, T_FLINT, T_FIREBALL, T_BUCKET, T_MILK, T_DYE,
     T_COAL, T_ENDEREYE, T_ARMOR, T_BOW, T_SHIELD, T_POTION, T_THROWN_POTION, T_BOTTLE, T_THROWABLE, T_ARROW, T_MAP,
-    T_RECORD, T_STUB
+    T_RECORD, T_STUB,
+    T_MOD          /* a Lua mod's own item: its behaviour is a callback, see mods.h */
 };
 #define IS_ITEMBLOCK(t) ((t) >= T_BLOCK && (t) <= T_BANNER)
 #define IS_FOOD(t) ((t) >= T_FOOD && (t) <= T_CHORUS)
@@ -77,11 +79,16 @@ typedef struct {
 enum { CAT_BLOCKS = 4, CAT_NEUTRAL = 6, CAT_PLAYERS = 7 };
 enum { PARTICLE_SMOKE_NORMAL = 11, PARTICLE_SMOKE_LARGE = 12 };
 
-#define MAX_ITEM_ID 2268
+/* Vanilla's last item id is 2267. The array runs to 4096 so that mod items, which start at MOD_ITEM_ID_FIRST
+ * (2268), have somewhere to live; with no mods loaded the tail is all NULL and nothing reads it. g_block_item is
+ * indexed by BLOCK id, which runs to 4096 for the same reason - vanilla stops at 255. */
+#define MAX_ITEM_ID 4096
 static ItemX *g_items[MAX_ITEM_ID];
-static int g_block_item[256];
+static int g_block_item[4096];
 static StrMap g_item_names;
 static int g_inited;
+
+void (*g_mods_items_hook)(void);    /* mods.h */
 
 /* ------------------------------------------------------------------ name tables */
 static const char *const N_STONE[] = {"stone", "granite", "graniteSmooth", "diorite", "dioriteSmooth", "andesite", "andesiteSmooth"};
@@ -632,7 +639,7 @@ void item_init(void) {
      * region.c without them (render and particle tests) still link: every program with items installs them here */
     g_tile_prepare_save_hook = tile_prepare_save;
     g_world_dir_hook = loot_set_world_dir;
-    for (int i = 0; i < 256; i++) g_block_item[i] = -1;
+    for (int i = 0; i < 4096; i++) g_block_item[i] = -1;
     for (int i = 0; i < COUNT(BLOCK_ITEMS); i++) {
         const BlockItemDef *d = &BLOCK_ITEMS[i];
         reg_block_item(d->id, d->name, d->key, d->type, d->arg);
@@ -687,7 +694,32 @@ void item_init(void) {
         }
         if (d->id == 340 || d->id == 346) x->enchantability = 1;   /* ItemBook / ItemFishingRod.getItemEnchantability */
     }
+    if (g_mods_items_hook) g_mods_items_hook();
     log_info("registered %d items", (int)g_item_names.count);
+}
+
+/* ---- mod items (mods.c) ----
+ * The item registry is two static tables and a private ItemX, so a mod cannot be given a pointer into it; this is
+ * the one door, and it is the narrowest door that does the job. block_id >= 0 makes an ItemBlock (T_BLOCK, which
+ * places its block exactly as a vanilla one does); otherwise the item is T_MOD, whose use behaviour is the Lua
+ * callback. Ids are taken from MOD_ITEM_ID_FIRST upwards, never from vanilla's range. Returns the id, or -1. */
+int item_register_mod(const char *full_name, const char *translation_key, int block_id, int max_stack, int has_use) {
+    static int next = MOD_ITEM_ID_FIRST;
+    ItemX *x;
+    char *key;
+    int id;
+    while (next < MAX_ITEM_ID && g_items[next]) next++;
+    if (next >= MAX_ITEM_ID) { log_warn("items: no free id left for %s", full_name); return -1; }
+    id = next++;
+    key = fmt_str(block_id >= 0 ? "tile." : "item.", translation_key);
+    x = reg(id, xstrdup(full_name), key, block_id >= 0 ? T_BLOCK : (has_use ? T_MOD : T_ITEM));
+    x->base.max_stack = max_stack;
+    if (block_id >= 0) {
+        x->base.block = BLOCKS[block_id];
+        BLOCKS[block_id]->item_id = id;
+        g_block_item[block_id] = id;
+    }
+    return id;
 }
 
 const Item *item_by_id(int id) {
@@ -708,7 +740,12 @@ const Item *item_by_name(const char *name) {
             if (l >= sizeof ns) return NULL;
             for (size_t i = 0; i < l; i++) ns[i] = (char)((name[i] >= 'A' && name[i] <= 'Z') ? name[i] + 32 : name[i]);
             ns[l] = 0;
-            if (strcmp(ns, "minecraft")) return NULL;
+            if (strcmp(ns, "minecraft")) {
+                /* a mod's namespace: mod items are registered under the whole "mod:name", so that is what is
+                 * looked up. With no mods loaded there is no such key and this is the NULL it was before. */
+                ItemX *mx = strmap_get(&g_item_names, name);
+                return mx ? &mx->base : NULL;
+            }
         }
         name = colon + 1;
     }
@@ -725,7 +762,7 @@ const Item *item_by_name(const char *name) {
 }
 
 const Item *item_from_block(const Block *b) {
-    if (!b || b->id < 0 || b->id >= 256 || g_block_item[b->id] < 0) return item_by_id(0);  /* Items.AIR */
+    if (!b || b->id < 0 || b->id >= 4096 || g_block_item[b->id] < 0) return item_by_id(0);  /* Items.AIR */
     return item_by_id(g_block_item[b->id]);
 }
 
@@ -912,7 +949,12 @@ Nbt *stack_to_nbt(const ItemStack *s, const char *name) {
     Nbt *c = nbt_new(TAG_COMPOUND, name);
     const Item *it = item_by_id(s->id);
     char buf[160];
-    snprintf(buf, sizeof buf, "minecraft:%s", it ? it->name : "air");
+    /* ItemStack.writeToNBT: Item.REGISTRY.getNameForObject(item).toString(), a ResourceLocation, so
+     * "<namespace>:<path>". Vanilla's registry names are kept here without their namespace and a mod item's
+     * carries its own, so only the bare ones get "minecraft:" - prefixing unconditionally wrote
+     * "minecraft:examplemod:copper_ingot", which no vanilla or Forge client can resolve. */
+    const char *reg = it ? it->name : "air";
+    snprintf(buf, sizeof buf, strchr(reg, ':') ? "%s" : "minecraft:%s", reg);
     nbt_set_string(c, "id", buf);
     nbt_set_int(c, TAG_BYTE, "Count", (int8_t)s->count);
     nbt_set_int(c, TAG_SHORT, "Damage", (int16_t)s->damage);
@@ -1929,6 +1971,7 @@ static int ic_on_item_use(const Item *it, Entity *p, World *w, int x, int y, int
     case T_DYE: return use_dye(p, w, x, y, z, face, hx, hy, hz);
     case T_ENDEREYE: return use_ender_eye(p, w, x, y, z, face);
     case T_RECORD: return use_record(p, w, x, y, z);
+    case T_MOD: return mods_item_use_on_block(it, p, w, x, y, z, hand, (int)face, hx, hy, hz);
     default: return 0;  /* PASS (minecart, painting, item frame, armor stand, end crystal, spawn egg, lead: stubbed) */
     }
 }
@@ -2156,6 +2199,7 @@ static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
         if (!w->is_remote && ender_eye_launch(w, p) && !entity_is_creative(p)) shrink(held(), 1);
         return 1;
     }
+    case T_MOD: return mods_item_right_click(it, w, p, hand);
     default: return item_extra_right_click(it, w, p, hand);
     }
 }

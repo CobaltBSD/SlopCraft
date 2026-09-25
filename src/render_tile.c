@@ -1357,12 +1357,18 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
             for (int i = 0; i < list->count; i++) {
                 const Nbt *t = list->children[i];
                 if (t->type != TAG_COMPOUND) continue;
-                TeKind k = te_kind(nbt_string(t, "id", ""));
-                if (k == TE_NONE) continue;
+                /* The distance test first, because it rejects most of them and costs three tag lookups, where
+                 * te_kind costs a tag lookup and then up to twenty-six string comparisons. 65536 is the loosest
+                 * of the two ranges below (the global renderers'), so nothing that would have been drawn is
+                 * rejected here; the exact per-kind range is still applied once the kind is known. */
                 int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", 0), z = (int)nbt_int(t, "z", 0);
                 double dx = (double)x + 0.5 - g_cam_x, dy = (double)y + 0.5 - g_cam_y, dz = (double)z + 0.5 - g_cam_z;
+                double d2sq = dx * dx + dy * dy + dz * dz;
+                if (d2sq >= 65536.0) continue;
+                TeKind k = te_kind(nbt_string(t, "id", ""));
+                if (k == TE_NONE) continue;
                 int global = k == TE_BEACON || k == TE_END_GATEWAY;
-                if (dx * dx + dy * dy + dz * dz >= (global ? 65536.0 : 4096.0)) continue;
+                if (d2sq >= (global ? 65536.0 : 4096.0)) continue;
                 if (k == TE_STRUCTURE) global = 1;   /* isGlobalRenderer: drawn whether or not its chunk is in view */
                 float d = (float)((double)x - g_cam_x), d2 = (float)((double)y - g_cam_y), d3 = (float)((double)z - g_cam_z);
                 if (!global && !frustum_box_visible(fr, d - 1.0f, d2 - 1.0f, d3 - 1.0f, d + 2.0f, d2 + 2.0f, d3 + 2.0f)) continue;

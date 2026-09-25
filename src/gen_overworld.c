@@ -284,10 +284,12 @@ Chunk *overworld_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     noise_perlin_region(&g->surface_noise, depth_buf, (double)(cx * 16), (double)(cz * 16), 16, 16, 0.0625, 0.0625, 1.0, 0.5);
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 16; j++)
-            biome_gen_terrain_blocks(biomes[j + i * 16], g->seed, g->sea_level, &g->rand, p, cx * 16 + i, cz * 16 + j, depth_buf[j + i * 16]);
+            biome_gen_terrain_blocks(g, biomes[j + i * 16], g->seed, g->sea_level, &g->rand, p, cx * 16 + i, cz * 16 + j, depth_buf[j + i * 16]);
     if (g->settings.useCaves) carve_caves(g, cx, cz, p);
     if (g->settings.useRavines) carve_ravines(g, cx, cz, p);
-    if (g->map_features) structs_generate(g, w, cx, cz, p);
+    /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
+     * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
+     * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
     Chunk *c = gen_chunk_from_primer(p, cx, cz);
     for (int i = 0; i < 256; i++) c->biomes[i] = (uint8_t)biomes[i];
     free(p);

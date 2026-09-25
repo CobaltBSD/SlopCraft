@@ -138,6 +138,10 @@ struct Entity {
     struct Living *lv;            /* EntityLivingBase state; players get one lazily (entity_living()) */
     void *data;                   /* per-type state, type->data_size bytes */
     int chunk_x, chunk_z;         /* chunk the entity was last saved into / tracked in */
+    /* the world entity list's spatial index (entity.c): the column cell holding the centre of bb, the slot in it, and
+     * the list position (a counter handed out on add; list order is add order) that query results are sorted by */
+    int grid_cell, grid_slot;
+    unsigned list_seq;
     int in_tick;
     /* EntityTrackerEntry for the local player (entity.c): 0 not sent, 1 sent to the client, 2 still tracked by the server
      * but removed on the client by an SPacketCollectItem (a partly picked-up item stays invisible until it is re-sent);
@@ -175,6 +179,11 @@ void entity_types_init(void);                             /* idempotent; called 
 const EntityType *entity_type_by_name(const char *name);  /* "minecraft:zombie", "zombie" or "Zombie" */
 const EntityType *entity_type_by_legacy_id(int id);
 int  entity_type_count(void);
+/* mods.h: append a mod type after the vanilla ones, starting from base's virtual methods (NULL = generic
+ * defaults). NULL when the table is full or the name is already taken. */
+const EntityType *entity_type_register_mod(const EntityType *def, const EntityType *base);
+/* mods.h: called at the end of entity_create so a mod type can apply its own attributes. NULL with no mods. */
+extern void (*g_mods_entity_created_hook)(Entity *e);
 const EntityType *entity_type_at(int i);
 const char *entity_type_name(const Entity *e);            /* "minecraft:player" for players, never NULL */
 int  entity_is_type(const Entity *e, const char *name);   /* name without namespace allowed */
@@ -327,6 +336,12 @@ int     world_entities_in_aabb(World *w, Entity *except, AABB box, EntityFilter 
 Entity *world_closest_player(World *w, double x, double y, double z, double max_dist, int exclude_spectators);
 int     world_is_any_player_within(World *w, double x, double y, double z, double range);
 int     world_count_entities_in_aabb(World *w, AABB box, int players_only);
+/* World.playerEntities: the ENT_PLAYER entries of the entity list, in list order */
+int     world_player_count(World *w);
+Entity *world_player_at(World *w, int i);
+/* Re-files e in its world's spatial index after its bb was rewritten directly (entity_set_position, entity_move and
+ * entity_set_size already do this). */
+void    entity_grid_update(Entity *e);
 
 /* EntityRenderer.getMouseOver entity part: the closest entity (canBeCollidedWith, not a passenger/vehicle of viewer)
  * whose bounding box grown by getCollisionBorderSize intersects from->to within reach. hit receives the point. */

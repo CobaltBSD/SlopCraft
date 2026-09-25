@@ -14,15 +14,11 @@ as ported exactly, simplified, or missing, and everything in the latter two cate
 
 These are properties of the port as a whole rather than of any one system.
 
-\begin{deviation}{no server/client split}
-Vanilla single-player runs an integrated server and talks to it over a loopback connection. Here the world is
-simulated in the same process that draws it. Behaviour that exists only to move state between the two halves --- and
-any timing that depends on that round trip --- has no counterpart.
-\end{deviation}
-
-\begin{deviation}{OpenGL 1.1 only}
-No shaders, framebuffer objects, multitexturing or vertex buffer objects are used. Effects vanilla implements with
-them are done on the CPU or omitted; the affected cases are listed in Chapter~\ref{ch:rendering}.
+\begin{deviation}{an OpenGL 1.1 baseline}
+The client runs on a plain 1.1 fixed-function driver. No shaders and no framebuffer objects are used anywhere, so
+the effects vanilla implements with them are done on the CPU or omitted. The chunk renderer alone resolves
+\texttt{ARB\_vertex\_buffer\_object}, multitexture and \texttt{glMultiDrawArrays} at run time and falls back to 1.1
+without them; the fallbacks and the remaining 1.1 limits are listed in Chapter~\ref{ch:rendering}.
 \end{deviation}
 
 \begin{deviation}{no online services}
@@ -34,21 +30,28 @@ the world's own save folder, are applied normally, and the per-server Enabled/Pr
 in vanilla (Chapter~\ref{ch:network}).
 \end{deviation}
 
-\begin{deviation}{server hosting is incomplete}
-Vanilla can host a world: single player opens it to LAN, and the dedicated server accepts players. Here the
-listening socket, the handshake and the server list ping are implemented, so the server answers a vanilla client's
-status request with its MOTD, version and player count --- but a client that asks to log in is disconnected with a
-message saying joining is not available. Everything past \java{NetHandlerLoginServer.tryAcceptPlayer} --- the
-player list, the play handler, the chunk map, the entity tracker, the server-side windows, \src{server.properties}
-and the operator and ban lists --- is not written yet. \src{src/server.h} lists the files each part belongs in.
+\begin{deviation}{a world with mods keeps the server on the frame loop}
+Vanilla runs the whole integrated server on a thread of its own, and so does this client: single player owns a
+\java{WorldServer} on the server's thread and a \java{WorldClient} on the frame loop, and the two speak over a
+loopback connection (Section~\ref{sec:no-server-thread}). The exception is a world with Lua mods loaded. Lua runs
+on the game thread and on no other (Chapter~\ref{ch:architecture}), so the server's half of the mod events would
+be fired from the server's thread and dropped; such a world therefore ticks the server from the frame loop
+instead, with a line in the log saying so, and \flag{--no-server-thread} asks for that shape deliberately. Two
+consequences of it: world generation is time-budgeted (at most one pass per rendered frame with a 10\,ms cap), so
+heavy terrain streaming shows up as terrain arriving later rather than as a stutter; and a frame does not run
+every tick it owes --- it runs the first and then more only while they fit in 25\,ms, spreading the rest over the
+following frames. \java{Timer}'s 20\,Hz rate and its cap of ten owed ticks are unchanged, and the client still
+logs vanilla's ``Can't keep up!'' past the cap. With the thread the server keeps its own clock and neither applies.
 \end{deviation}
 
-\begin{deviation}{no integrated server thread}
-Vanilla runs the whole integrated server on its own thread, so loading and generating chunks never costs the client
-a frame. Here only the work with a clean boundary has been moved off: section meshes go to the chunk batcher and
-serialised chunks to the writer, both as vanilla does. World generation stays on the simulation thread and is
-time-budgeted instead --- at most one pass per rendered frame with a 10\,ms cap --- so heavy terrain streaming shows
-up as terrain arriving later rather than as a stutter.
+\begin{deviation}{no online mode and no Realms}
+A dedicated server with \texttt{online-mode=true} refuses to start and a LAN world accepts offline profiles, because
+session authentication needs \texttt{sessionserver.mojang.com} and there is no HTTP or TLS code here. Realms does
+not exist. Everything else a 1.12.2 server does is implemented: the listening socket and the status ping, the
+login handshake with compression, the player list, chunk streaming, the entity tracker, every container window,
+per-player statistics, advancements and recipe books, the scoreboard, vehicles, spectating, filled maps,
+respawning and dimension changes, \src{server.properties} and the operator, whitelist and ban lists, and a
+dedicated-server build (\texttt{make server}).
 \end{deviation}
 
 \begin{deviation}{audio and mouse latency depend on the session}

@@ -6,34 +6,481 @@
 The client expects the vanilla layout. By default the game directory is \texttt{<root>/1.12.2}, where \texttt{root}
 is the directory containing \texttt{resources/} (the default resources) and \texttt{assets/} (the asset index),
 and the game directory holds \texttt{saves/}, \texttt{options.txt},
-\texttt{screenshots/} and the rest exactly as the Java client leaves them. \texttt{--root} and \texttt{--gamedir}
-override both halves, which is how the test worlds under \src{build/testgame} are kept separate from real saves.
+\texttt{screenshots/} and the rest exactly as the Java client leaves them. \flag{--root} and \flag{--gamedir}
+override both halves, which is how the test worlds under \src{build/testgame} (\S\ref{sec:testworlds}) are kept
+separate from real saves.
 
 \section{Command line}
 
-\begin{longtable}{@{}ll@{}}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.67\linewidth}@{}}
 \toprule
 \textbf{Flag} & \textbf{Effect} \\
 \midrule
 \endhead
-\texttt{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: found next to the executable) \\
-\texttt{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
-\texttt{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
-\texttt{--username NAME}       & the session name sent when joining a server (default \texttt{Player}), as \java{net.minecraft.client.main.Main} takes it from the launcher \\
-\texttt{--world NAME}          & open a save immediately instead of the main menu \\
-\texttt{--new-world NAME SEED} & create a world and open it \\
-\texttt{--exec "/command"}     & run a command after the world loads (repeatable) \\
-\texttt{--look YAW PITCH}      & set the initial view direction \\
-\texttt{--width N --height N}  & window size (default $854 \times 480$) \\
-\texttt{--frames N}            & quit after N frames, printing an fps line each second \\
-\texttt{--screenshot FILE}     & write a PNG before quitting \\
-\texttt{--script FILE}         & run a frame-timed input script (below) \\
+\flag{--root DIR}            & directory holding \texttt{resources/} and \texttt{assets/} (default: found next to the executable) \\
+\flag{--gamedir DIR}         & game directory (default: \texttt{<root>/1.12.2}) \\
+\flag{--import-jar JAR}      & one-time setup: copy the default resources out of the vanilla client jar into \texttt{<root>/resources}, then exit \\
+\flag{--username NAME}       & the session name sent when joining a server (default \texttt{Player}), as \java{net.minecraft.client.main.Main} takes it from the launcher \\
+\flag{--world NAME}          & open a save immediately instead of the main menu \\
+\flag{--connect ADDR}        & join a multiplayer server on start (\texttt{host} or \texttt{host:port}), as \java{GuiMultiplayer}'s direct connect does \\
+\flag{--new-world NAME SEED} & create a world and open it \\
+\flag{--exec "/command"}     & run a command after the world loads (repeatable) \\
+\flag{--no-server-thread}    & tick the integrated server from the frame loop instead of on a thread of its own, which is the default (\S\ref{sec:no-server-thread}). Single player always runs through the integrated server either way; this only moves its clock. Also \texttt{SC\_SERVER\_THREAD=0} \\
+\flag{--look YAW PITCH}      & set the initial view direction \\
+\flag{--width N --height N}  & window size (default $854 \times 480$) \\
+\flag{--tty-mode MODE}       & terminal build only: colour --- \texttt{auto}, \texttt{truecolor}, \texttt{256} or \texttt{ascii} \\
+\flag{--tty-size COLSxROWS}  & terminal build only: draw on that many cells instead of asking the terminal \\
+\flag{--tty-render WxH}      & terminal build only: render at that resolution and scale it down to the cells (\S\ref{sec:ttysize}) \\
+\flag{--frames N}            & quit after N frames, printing an fps line each second \\
+\flag{--screenshot FILE}     & write a PNG on the way out of a \flag{--frames} run \\
+\flag{--no-show}             & Windows only: draw into a window that is never shown (\S\ref{sec:noshow}) \\
+\flag{--script FILE}         & run a frame-timed input script (below) \\
+\flag{-h}, \flag{--help}     & print the option list to standard output and exit \\
+\flag{-V}, \flag{--version}  & print the build identifier --- the F3 overlay's first right-hand line --- and exit \\
 \bottomrule
 \end{longtable}
 
+\noindent This table, \flag{--help} and the manual page \src{docs/slopcraft.6} are the same list; an option added
+to \java{main} in \src{src/game.c} belongs in all three. Anything else on the command line --- an unknown option, a
+known one with its argument missing, a bare word --- is a usage error: a one-line hint goes to standard error and
+the client exits with status~2 without opening a window. \flag{--help} and \flag{--version} exit~0; a fatal error
+(no window, no default resources, models that will not load, a client jar that will not open) exits~1.
+
+\section{Headless runs}
+\label{sec:headless}
+
+Headless is a separate build, not a flag: \texttt{make headless} produces \src{build/slopcraft-headless}
+(\S\ref{sec:headlessbuild}), a binary that links no windowing and no GL library at all. It is the same client
+otherwise, and it is driven the same way --- \flag{--script}, \flag{--frames}, \flag{--gamedir},
+\flag{--new-world}, \flag{--world}, \flag{--exec}, \flag{--screenshot} all mean what they mean in the windowed
+build:
+
+\begin{lstlisting}
+make headless
+build/slopcraft-headless --gamedir build/testgame \
+    --new-world test 1234567890123 --script tests/scripts/hud1.txt
+\end{lstlisting}
+
+What it replaces is the bottom two layers. \src{src/platform\_headless.c} implements \src{platform.h} with an
+off-screen framebuffer, the real monotonic clock and a synthetic pointer and keyboard; \src{src/gl\_null.c}
+implements the OpenGL 1.1 the client calls, and the whole tree is compiled with \texttt{-Isrc/headless} so
+\texttt{<GL/gl.h>} is the generated no-op header \src{src/headless/GL/gl.h} rather than the system's. The result
+needs no display server, no \texttt{DISPLAY}, no session and no GPU: it runs on a bare build machine, in a
+container, over ssh, and while the user is using the desktop for something else.
+
+What it can do is everything that is not a pixel. Worlds are created, loaded, ticked and saved; the integrated
+server runs; entities move and path; chunk meshes are built by the real mesher on the real threads; the GUI lays
+itself out and handles clicks; commands run; sounds are resolved, scheduled and mixed (offline, with no output
+device opened, so a run is silent and needs no sound card). The state a GPU would hand back is real too: the
+matrix stack is genuine, so \texttt{frustum\_from\_gl} builds the true frustum and the chunk visibility pass runs
+for real, and the enable, fog and shade state the renderers save and restore round-trips.
+
+What it cannot do is draw. \src{gl\_null.c} rasterises nothing --- no vertex, texel or display list ever reaches a
+pixel --- so \flag{--screenshot}, the \texttt{shot} script operation and the automatic world icon write a flat
+rectangle of whatever colour the frame last cleared to (usually the sky and fog colour, which is real output, but
+it is not a picture of the world). A test that has to look at pixels wants the windowed build. Fullscreen and
+v-sync are recorded and ignored, the mouse is never grabbed or warped, \texttt{plat\_gl\_proc} resolves nothing so
+the renderers take their GL~1.1 fallback paths, \texttt{plat\_open\_url} refuses rather than raising a browser, and
+the clipboard is a buffer inside the process. When pixels are wanted without a display server, the terminal front
+end (\S\ref{sec:tty}) is the build that has them: it swaps exactly these two objects for
+\src{src/platform\_tty.o} and \src{src/gl\_soft.o} and nothing else in the tree knows the difference.
+
+Input is injected. In the game that is what \flag{--script} already does: its operations (\texttt{key},
+\texttt{keyup}, \texttt{down}, \texttt{up}, \texttt{char}, \texttt{mouse}, \texttt{look}, \texttt{wheel},
+\dots) are delivered straight to the event handler and work unchanged. Code that drives \texttt{plat\_poll\_event}
+itself instead calls \texttt{plat\_inject\_event} and \texttt{plat\_inject\_mouse} from \src{platform.h}, which
+queue events and move the synthetic pointer exactly as an OS backend would; the windowed backends ignore both,
+since they have a real keyboard to read. One event cannot be injected: the framebuffer is fixed at the size
+\flag{--width} and \flag{--height} gave \texttt{plat\_init}, so \texttt{EV\_RESIZE} is refused with a warning.
+
+To check that a headless binary really is free of the window system, look at what it imports. On Windows
+\texttt{llvm-readobj --coff-imports build/slopcraft-headless.exe} (or \texttt{objdump -p}) must not list
+\texttt{USER32.dll}, \texttt{GDI32.dll} or \texttt{OPENGL32.dll} --- only the C runtime, \texttt{KERNEL32},
+\texttt{ADVAPI32}, \texttt{WS2\_32} and the audio \texttt{WINMM}. On Unix \texttt{ldd build/slopcraft-headless}
+must not list \texttt{libX11}, \texttt{libGL} or \texttt{libGLX}.
+
+\section{Off-screen runs on the real driver}
+\label{sec:noshow}
+
+The headless build rasterises nothing and the terminal build goes through Mesa, so neither can answer what the
+machine's own GL driver does with a frame. Measuring that used to mean opening a window --- which takes the
+screen, the keyboard and the mouse away from whoever is using the machine, for as long as the run lasts.
+
+\flag{--no-show} is the way to do it without any of that. The window is created, because WGL has to make a
+context current against one, and then it is never shown: no \texttt{WS\_VISIBLE}, \texttt{WS\_EX\_TOOLWINDOW} and
+\texttt{WS\_EX\_NOACTIVATE} so it is in neither the task bar nor the Alt+Tab list, no \gl{ShowWindow}, no
+\texttt{SetForegroundWindow}, no \texttt{SetFocus}. The mouse is never grabbed and the cursor is never clipped,
+and raw mouse input is not registered at all. The client is told it has focus, so a scripted run behaves exactly
+as an on-screen one does; it is the window manager that is kept out of it, not the game.
+
+\begin{lstlisting}
+build/slopcraft.exe --gamedir build/bench --world bench --no-show \
+    --script bench.txt --frames 14000 --width 854 --height 480
+\end{lstlisting}
+
+Nothing can be typed at a window that is not on screen, so a \flag{--no-show} run wants \flag{--script} and
+\flag{--frames}; the \texttt{shot} operation and \flag{--screenshot} work as usual, because \gl{glReadPixels}
+reads the back buffer and not the screen. The option is off unless asked for, and it is for benchmarking and
+automation --- it is not a way to run the game.
+
+It is also, on this machine, the difference between measuring the client and measuring the remote desktop
+session: at render distance~8 on the benchmark scene of Chapter~\ref{ch:performance} the same build gives 223\,fps
+in a visible window and 366\,fps with \flag{--no-show}. The frame is the same frame; what is gone is the cost of
+handing it to the RDP compositor. Any figure compared against another must therefore have been taken the same
+way round, and every figure in Chapter~\ref{ch:performance} marked ``off-screen'' was taken with this flag.
+
+Only the Windows backend implements it. Under X11 an unmapped window is not a drawable a GLX context can render
+into --- the off-screen equivalent there is a pbuffer, which that backend does not create --- so \flag{--no-show}
+there logs a warning and does nothing; \texttt{make tty}, which renders through Mesa's EGL into a pbuffer, is the
+off-screen route on Unix. The DRM, terminal and headless backends ignore the flag: none of them has a window to
+hide.
+
+\section{Terminal runs}
+\label{sec:tty}
+
+\texttt{make tty} (\S\ref{sec:ttybuild}) produces \src{build/slopcraft-tty}, which imports no window system
+either --- and plays:
+
+\begin{lstlisting}
+make tty
+build/slopcraft-tty --gamedir build/ttygame --new-world test 1234567890123
+\end{lstlisting}
+
+\subsection{The pipeline}
+
+Two objects replace the bottom two layers, as they do headlessly. \src{src/platform\_tty.c} implements
+\src{platform.h} against a terminal, and beneath it sits an OpenGL that draws into a buffer rather than onto a
+surface --- chosen when the client is built (\S\ref{sec:ttygl}), and named in the start-up log:
+
+\begin{description}[nosep]
+  \item[\src{src/gl\_egl.c}] the one a build prefers: a \emph{real} OpenGL through EGL, with no window system
+        anywhere. Mesa's surfaceless platform, a desktop GL context
+        (\texttt{eglBindAPI(EGL\_OPENGL\_API)}), a pbuffer --- or a framebuffer object where the driver offers no
+        pbuffer config --- and \texttt{glReadPixels} once a frame. On a machine with no GPU, Mesa's llvmpipe
+        rasterises it in software; it is a conformant GL doing it, it is threaded and vectorised, and the client
+        gets the whole of GL, vertex buffer objects included.
+  \item[\src{src/gl\_soft.c}] the fallback, and what Windows gets unless Mesa has been fetched
+        (\S\ref{sec:ttygl}, \S\ref{sec:depsmesa}): a software
+        rasteriser implementing the fixed-function OpenGL~1.1 the client draws through, with no GL library
+        linked at all. The matrix stack, per-vertex lighting, immediate mode, client arrays
+        (\texttt{glDrawArrays}, \texttt{glDrawElements}, \texttt{glMultiDrawArrays},
+        \texttt{glInterleavedArrays}), display lists, near-plane clipping, edge-function triangles with the
+        top-left fill rule, perspective-correct colour and texture coordinates, a depth buffer, nearest and
+        bilinear sampling on two texture units, the alpha test, fog, blending, face culling, the scissor and
+        \texttt{glReadPixels}.
+\end{description}
+
+\begin{warning}
+\textbf{Where the EGL path has been run, and where it has not.} This tree is developed on Windows, which has no
+EGL of its own --- but \texttt{sh tools/deps/fetch.sh mesa} (\S\ref{sec:depsmesa}) installs a prebuilt Mesa that
+has one, and against it the EGL path builds and runs unchanged. The start-up log there reads \texttt{gl: EGL on
+the surfaceless, desktop GL context, Mesa Project, drawing into a pbuffer}, then \texttt{gl: Mesa | llvmpipe
+(LLVM 22.1.8, 256 bits) | 4.6 (Compatibility Profile) Mesa 26.2.1}. A frame drawn that way, compared against the
+same scene and seed on this machine's GPU at 854$\times$480, agreed to within 3.9/255 on every region's mean
+colour, 1.57/255 per pixel on average, with 0.956 edge-map agreement. What is still only compile-checked, by
+\src{tools/unixcheck/check\_tty\_egl.c} against a stub \texttt{<EGL/egl.h>}, is the same two files on a
+\emph{Unix} Mesa. Everything shown in this chapter was produced through \src{src/gl\_soft.c}, and
+\texttt{TTY\_GL=soft make tty} is there if EGL does not come up on a machine that has it.
+\end{warning}
+
+The picture is the framebuffer printed to stdout. A cell is about twice as tall as it is wide, so each one carries
+two stacked pixels as U+2580 \textsc{upper half block} with the upper pixel as the foreground colour and the lower
+as the background --- the best fidelity a text terminal offers, and it makes the pixel grid square. Three modes:
+24-bit SGR when \texttt{COLORTERM} says \texttt{truecolor} or \texttt{24bit} (and on Windows, where the console has
+understood them since 1703); the xterm 6$\times$6$\times$6 cube plus the grey ramp when \texttt{TERM} mentions
+\texttt{256color}; and \texttt{"~.:-=+*\#\%@"} luminance shading when there is no colour at all.
+\flag{--tty-mode}~\texttt{auto|truecolor|256|ascii} forces one. Only the cells that changed since the last frame
+are written, each run preceded by one cursor move.
+
+\subsection{Two sizes}
+\label{sec:ttysize}
+
+The frame is not rasterised at the terminal's size, and the difference between the two sizes is the whole of this
+front end's geometry. Minecraft's GUI is laid out in pixels and \texttt{ScaledResolution}'s factor cannot go below
+1, so a framebuffer smaller than 320$\times$240 does not shrink the interface, it crops it: at the 100$\times$58
+pixels a default terminal comes to, a main-menu button alone (200 wide) runs off the edge, and all that lands in
+the frame is the top-left corner of the menu. So the game renders into a \emph{logical} framebuffer of its own,
+and that framebuffer is box-filtered down onto the cell \emph{grid} when the frame is presented --- letterboxed to
+keep its aspect ratio rather than stretched. Averaging matters at these ratios: point-sampling 854 pixels down to
+137 cells throws away most of the font and all of the thin lines.
+
+\flag{--tty-render}~\texttt{WxH} sets the logical size. The default is 320$\times$240 --- the smallest screen the
+vanilla GUI is designed for --- widened to the shape of the terminal so that the picture fills the cells instead
+of sitting between two bars, and never below what the grid can show; a hundred-odd columns comes to about
+400$\times$240. \texttt{854x480}, the windowed client's own size, is the smoothest downscale there is, at about
+five times the pixels: measured on one world, 10 frames a second at 401$\times$240 against 2 at 854$\times$480,
+for a difference the box filter all but erases. \flag{--width} and \flag{--height} are ignored here.
+
+The logical size is fixed for the life of the process. A terminal resize rebuilds the scaler and delivers no
+\texttt{EV\_RESIZE}: a GUI screen re-laying itself out on every cell of a window drag would be far worse than a
+letterbox. Everything the game sees is the logical framebuffer --- \texttt{plat\_get\_size}, the screenshot key,
+the script's \texttt{shot} and \flag{--screenshot} all give the whole of what was rendered, not the terminal-sized
+reduction of it. A mouse report arrives in whole cells and is mapped back through the same scaling, to the logical
+pixel under the centre of the region that cell covers, so the widget that is clicked is the widget that is drawn
+there.
+
+How many cells there are is asked for in four ways, and the log line says which one answered: \texttt{TIOCGWINSZ}
+on Unix and \texttt{GetConsoleScreenBufferInfo} on a real Windows console; then, over a pseudo-terminal, where
+neither reaches the far end of a pipe --- Git Bash and MinTTY, and the terminal panes of editors --- the
+cursor-position report, which parks the cursor past the bottom right corner where the terminal clamps it to the
+last cell, asks for it back with \texttt{ESC[6n} and reads the row and column out of the reply; then
+\texttt{COLUMNS} and \texttt{LINES}. The grid follows \texttt{SIGWINCH}, \texttt{WINDOW\_BUFFER\_SIZE\_EVENT} and,
+on a pty, which has neither, a re-query once a second. \flag{--tty-size}~\texttt{COLSxROWS} pins it, which is what
+a reproducible capture wants:
+
+\begin{lstlisting}
+build/slopcraft-tty --gamedir build/ttygame --world test --tty-size 160x101 \
+    --frames 900 --screenshot shot.png > frames.ansi
+\end{lstlisting}
+
+\noindent Since the client logs to stderr and stderr is the same terminal, it is redirected to
+\src{slopcraft-tty.log} (or \texttt{\$SC\_TTY\_LOG}) when it is a terminal, and left alone when the caller has
+already redirected it.
+
+\subsection{Input}
+
+The terminal goes into raw mode and stdin is parsed as VT sequences: the printable characters, the control
+characters as \texttt{Ctrl}+letter, the arrow, navigation and function keys with their xterm modifier parameter,
+and SGR~1006 mouse reports under any-motion tracking, so looking around and clicking work. A terminal sends no
+key-up event, so a key is released after 220~ms without another report of it and auto-repeat keeps a held key
+down; while the pointer is grabbed the arrow keys also turn the view, by four cells' worth of logical pixels a
+press, because whole-cell mouse motion is coarse to aim with. On Windows the console input records are read
+instead, which carry key-up and the real modifier state, so the keyboard there behaves as it does in the windowed
+build --- except over a pseudo-terminal, where there is no console to hold a record and the same VT parser reads
+the bytes coming up the pipe. The terminal is restored --- alternate
+screen, cursor, auto-wrap, mouse reporting, \texttt{termios} or the console modes --- at exit, on
+\texttt{SIGINT}/\texttt{SIGTERM}/\texttt{SIGHUP} and on a crash.
+
+\subsection{What it draws, and what it does not}
+
+The world, the sky and clouds, the lightmap on texture unit~1, entity and block-entity models with their
+\texttt{RenderHelper} lighting, items, particles, the whole GUI and the font. Deliberately absent, each one an
+inline no-op in \src{src/soft/GL/gl.h} so it is visible at the call site: mipmaps (the base level is sampled, so
+distant terrain shimmers), the stencil buffer (\texttt{GL\_STENCIL\_BITS} answers 0, which is what
+\src{render\_mobs.c} already checks before using it), \texttt{glTexGen} (the enchantment glint draws with the
+texture coordinates its vertices carry), \texttt{glPolygonMode}, \texttt{glLogicOp}, specular lighting and
+\texttt{glLineWidth}. Vertex buffer objects are absent by choice rather than omission: \texttt{plat\_gl\_proc}
+resolves \texttt{glActiveTexture}, \texttt{glClientActiveTexture} and \texttt{glMultiDrawArrays} and nothing else,
+so the chunk renderer keeps its geometry in client memory and there is no buffer for this file to manage.
+
+Correctness came before speed, and where the cost lands depends on the logical resolution (\S\ref{sec:ttysize}),
+not on the number of cells. Driven at a couple of hundred pixels across it is the vertex stage that costs, and
+the software build keeps up with a real driver: 20--35 frames a second at 160$\times$202 and render distance~4
+against 30--35 for the same scene through WGL. The 320$\times$240-odd default is a few times that area and the
+pixels start to show --- around 10 frames a second on a survival world --- and \flag{--tty-render}~\texttt{854x480}
+is five times the area again, at~2.
+
+Against the real thing, the two pictures are close. The same world, the same camera and the same frame count,
+rendered at 160$\times$202 pixels by the WGL build and by \src{src/gl\_soft.c}, differ by 4.4/255 (1.7\%) in mean absolute
+per-channel difference, with a tile-luminance correlation of 0.9988 and all sixteen tiles of a 4$\times$4 grid
+matching in mean colour to within 16/255; the same measurement on a night scene gives 1.0/255 (0.4\%) and 0.9993.
+They are not pixel-identical and are not meant to be: no mipmaps, different filtering at tile edges and a frame or
+two of animation apart.
+
+\section{DRM/KMS console runs}
+\label{sec:drm}
+
+\begin{warning}
+\textbf{This front end has never been run.} It was written and compile-checked on a machine with no DRM device,
+no evdev and no wscons; \S\ref{sec:drmbuild} says what that check covers. It sets video modes and takes the
+keyboard away from the console, so the first person to run it should be able to reach the machine from another
+terminal --- over the network, or from a second virtual terminal --- before starting it.
+\end{warning}
+
+\texttt{make drm} (\S\ref{sec:drmbuild}) produces \src{build/slopcraft-drm}, which needs no X server, no
+compositor and no terminal: it drives the display itself.
+
+\begin{lstlisting}
+build/slopcraft-drm --drm-list                      # what is there; prints and exits
+build/slopcraft-drm --gamedir build/drmgame --new-world test 1234567890123
+build/slopcraft-drm --drm-connector HDMI-A-1 --drm-mode 1920x1080@60
+\end{lstlisting}
+
+\subsection{Which screen, and which mode}
+
+\texttt{/dev/dri/card0} to \texttt{card7} are tried in turn and the first with a connected connector that has at
+least one mode wins --- a machine with an integrated GPU and a discrete one has two cards and only one has the
+cable in it. \flag{--drm-device} names a card instead. Within a card, the first connected connector is taken, or
+the one \flag{--drm-connector} names (\texttt{HDMI-A-1}, \texttt{eDP-1}, \texttt{DP-2}: the same names
+\texttt{xrandr} and \texttt{drm\_info} print, matched case-insensitively). The mode is the one the display says
+it prefers --- for a flat panel, its native resolution --- unless \flag{--drm-mode} gives a
+\texttt{WIDTHxHEIGHT} or \texttt{WIDTHxHEIGHT@HZ}. \flag{--drm-list} prints every card, connector and mode and
+exits, and is the thing to run first on a machine that shows nothing.
+
+On the hardware path the game renders at the mode's own resolution and \flag{--width} and \flag{--height} are
+ignored, with a line in the log saying so. On the software path every pixel is rasterised on the CPU, so the game
+renders at 854$\times$480 by default and that is scaled up to the mode, letterboxed, with nearest-neighbour
+sampling; \flag{--drm-render} sets the rendered size, as \flag{--tty-render} does for the terminal.
+
+Two buffers are flipped with \texttt{drmModePageFlip}, so the frame rate is the monitor's and the picture does not
+tear. Turning vsync off (in \texttt{options.txt}) asks for \texttt{DRM\_MODE\_PAGE\_FLIP\_ASYNC} instead, which
+tears; a driver that rejects it says so once in the log and goes back to the paced flip.
+
+\subsection{Devices and permissions}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
+\toprule
+\textbf{Device} & \textbf{What for, and who may open it} \\
+\midrule
+\endhead
+\texttt{/dev/dri/card*} & mode setting and the framebuffers. Linux: group \texttt{video}, so
+                          \texttt{usermod -aG video \$USER} and log in again. OpenBSD: root. \\
+\texttt{/dev/input/event*} & Linux only: the keyboard and the mouse. Group \texttt{input}. The most common way
+                          this front end comes up with a picture and no keyboard is not being in it; the log
+                          says \texttt{permission denied} for each node it could not open. \\
+\texttt{/dev/wskbd}, \texttt{/dev/wsmouse} & OpenBSD only: the keyboard and mouse multiplexers. Mode 600,
+                          \texttt{root:wheel} --- so in practice the OpenBSD build is started as root. \\
+\texttt{/dev/tty}, \texttt{/dev/ttyC*} & the console itself: graphics mode and virtual terminal switching.
+                          Whatever owns the terminal it is started from. \\
+\bottomrule
+\end{longtable}
+
+\noindent Start it from a text console, not from a terminal emulator inside a desktop session: an X server or a
+compositor holds DRM master and will not give it up, so \texttt{drmModeSetCrtc} fails. Over \texttt{ssh} there is
+no virtual terminal, which is not fatal --- the game runs and draws on the machine's screen --- but the console
+is then left in text mode underneath and Ctrl+Alt+Fn does nothing.
+
+\subsection{Input}
+
+The input backends are the one part that is written twice, on purpose, because the two systems have nothing in
+common here. \src{src/drm\_input.h} is the seam.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.38\linewidth}>{\raggedright\arraybackslash}p{0.40\linewidth}@{}}
+\toprule
+ & \textbf{Linux: evdev} & \textbf{OpenBSD: wscons} \\
+\midrule
+\endhead
+Devices    & \texttt{/dev/input/event*}, enumerated and classified with \texttt{EVIOCGBIT}; every keyboard and
+             every mouse node is opened and read & \texttt{/dev/wskbd} and \texttt{/dev/wsmouse}, the
+             multiplexers; no enumeration and nothing to classify \\
+Events     & \texttt{struct input\_event \{type, code, value\}}, packets ended by \texttt{SYN\_REPORT} &
+             \texttt{struct wscons\_event \{type, value, time\}}: one value, and the type says what it means \\
+Exclusion  & \texttt{EVIOCGRAB} per device, plus \texttt{KDSKBMODE K\_OFF} on the terminal &
+             nothing to do: opening \texttt{/dev/wskbd} stops the kernel translating keystrokes for the console \\
+Key codes  & identity for 1--88 and a table for the rest & identity throughout \\
+Console    & \texttt{KDSETMODE KD\_GRAPHICS}, \texttt{KDSKBMODE}, \texttt{VT\_SETMODE VT\_PROCESS} &
+             \texttt{WSDISPLAYIO\_SMODE WSDISPLAYIO\_MODE\_MAPPED}, plus the same USL \texttt{VT\_*} ioctls \\
+Mouse      & relative Y grows downwards; buttons \texttt{BTN\_LEFT/RIGHT/MIDDLE} &
+             relative Y grows \emph{upwards} and is negated; buttons are 0 left, 1 \emph{middle}, 2 \emph{right};
+             \texttt{WSMOUSEIO\_SETVERSION} is mandatory before reading \\
+\bottomrule
+\end{longtable}
+
+\noindent The key codes need almost no work on either system and it is worth saying why. The client's key codes
+are LWJGL~2's, which are DirectInput's, which are IBM PC scan code set~1 with the E0-prefixed keys moved to
+\texttt{0x80 + code} --- and \texttt{options.txt} stores exactly those numbers. Linux input event codes are scan
+code set~1 up to \texttt{KEY\_KPDOT} (83), and \texttt{KEY\_102ND}, \texttt{KEY\_F11} and \texttt{KEY\_F12} kept
+their numbers too, so 1--88 is the identity map and only the keys Linux renumbered into 89--127 (the arrows, the
+navigation block, the right-hand modifiers, keypad enter and slash) need a thirty-line table. OpenBSD's
+\texttt{pckbd(4)} builds its keycodes as the scan code with \texttt{0x80} ORed in for the extended ones, and
+\texttt{ukbd(4)} translates USB HID usages into the same numbering so one keymap serves both --- which is the
+DirectInput numbering exactly, so there is nothing to translate at all. A console keyboard that is neither
+(\texttt{sun}, \texttt{hppa}) uses a different code space and would need its own table; there is none.
+
+\flag{--drm-keyboard} and \flag{--drm-mouse} name one device node each and skip the enumeration, for a machine
+where the guess is wrong. There is no hotplug on either system: a keyboard plugged in after start-up is not
+noticed.
+
+\subsection{libinput, and why not}
+
+libinput is the right answer for a desktop compositor --- pointer acceleration, tap-to-click, natural scrolling,
+palm rejection, a per-device quirks database, hotplug through libudev. This client wants none of it. It asks the
+platform layer for \texttt{plat\_mouse\_delta}: raw relative motion, which it scales by the player's own
+sensitivity setting and which acceleration would actively ruin. Against that, libinput costs a dependency on
+libinput and libudev, a seat name to pass, and a device it will not open without logind or root anyway --- in a
+project that vendors nothing and links four libraries in total. Reading evdev directly is two \texttt{read(2)}
+loops. What is given up is hotplug, the quirks database and touchpad gestures, none of which a Minecraft client
+uses.
+
+\subsection{Characters and key repeat}
+
+Neither evdev nor wscons in the mode used here hands out characters --- a key code is not a character, and there
+is no \texttt{XLookupString} on a raw device. So both go through one US QWERTY table in
+\src{src/platform\_drm.c}, with Shift and Caps Lock. A player on another layout gets the right letters and digits,
+because they are in the same places, and the wrong punctuation; the log says so at start-up. Doing better means
+reading the kernel keymap on Linux (\texttt{KDGKBENT}) and the wscons keymap on OpenBSD
+(\texttt{WSKBDIO\_GETMAP}, which gives keysyms that would then need their own table) --- two more per-system code
+paths, for chat text.
+
+Key repeat is timed in the same shared place, 500\,ms then 30 a second; evdev's own repeats (\texttt{EV\_KEY}
+value 2) are dropped so that the two systems behave identically.
+
+\subsection{Getting out, and not being left with a dead machine}
+
+\textbf{Ctrl+Alt+Backspace quits}, wherever the game is and whatever screen is open. On a bare console with the
+keyboard in the game's hands there is no terminal to press Ctrl+C in. \texttt{SIGTERM} from another terminal or
+over the network does the same thing and saves the world on the way out. \textbf{Ctrl+Alt+F1} to \textbf{F12}
+switch virtual terminal: taking the keyboard from the kernel takes its own handling of that combination away
+too, so the front end watches for it and asks for the switch itself. A switch drops DRM master, releases every
+held key and acknowledges; switching back retakes master and sets the mode again from scratch.
+
+A program that sets a video mode and exits without restoring it leaves a console that is on, blank and deaf, and
+the only way out is the power switch. Four things stand between the user and that:
+
+\begin{itemize}[nosep]
+  \item the console's CRTC configuration is read with \texttt{drmModeGetCrtc} before anything is changed, into
+        plain file-scope variables rather than an allocation, so a signal handler may read them;
+  \item every fatal signal --- \texttt{SIGSEGV}, \texttt{SIGBUS}, \texttt{SIGABRT}, \texttt{SIGFPE},
+        \texttt{SIGILL} as well as \texttt{SIGINT}, \texttt{SIGTERM}, \texttt{SIGHUP} and \texttt{SIGQUIT} ---
+        restores that CRTC, drops master, puts the console back in text mode and re-raises the signal, so the
+        shell still sees the real cause of death;
+  \item \texttt{atexit} does the same for an ordinary exit, which covers a \texttt{fatal()} from anywhere in the
+        client;
+  \item and underneath all of it, both kernels restore the console themselves when the last descriptor is closed
+        --- DRM drops master and the fbdev helper restores the console on last close, wscons returns to emulation
+        mode, Linux's VT driver undoes \texttt{KD\_GRAPHICS} --- and closing happens on \texttt{\_exit} however
+        the process dies. The explicit restores are belt and braces over a guarantee the kernel already makes,
+        which is why even \texttt{SIGKILL} leaves a usable machine.
+\end{itemize}
+
+\subsection{What a first run should check}
+
+On Linux: \flag{--drm-list} first, then a short \flag{--frames} run, watching that the console comes back
+afterwards; then Ctrl+Alt+F2 and back; then Ctrl+Alt+Backspace. On OpenBSD the same, as root, on
+\texttt{/dev/ttyC0}. On either, the things most likely to be wrong first are permissions on the device nodes, an
+X server still holding DRM master, and --- on the software path --- the frame rate, which is the terminal front
+end's fallback rasteriser doing a million pixels instead of ten thousand.
+
+\section{Running on Mesa instead of a GPU driver (Windows)}
+\label{sec:runmesa}
+
+A machine with no usable GPU driver --- a virtual machine, a remote session, a bare CI box --- can still run the
+windowed client, on Mesa's llvmpipe, once the prebuilt Mesa of \S\ref{sec:depsmesa} has been fetched:
+
+\begin{lstlisting}
+sh tools/deps/fetch.sh mesa
+make windows EXE=build/mesa/slopcraft.exe
+sh tools/deps/fetch.sh mesa-dlls build/mesa
+GALLIUM_DRIVER=llvmpipe build/mesa/slopcraft.exe --gamedir build/mesagame --new-world t 1
+\end{lstlisting}
+
+\noindent Nothing is recompiled for this: the same \texttt{make windows} binary loads whichever
+\texttt{opengl32.dll} it finds, and Windows finds the one sitting beside the executable before the one in
+\texttt{system32}. \texttt{PATH} is no use here --- it is searched \emph{after} \texttt{system32} --- which is
+why the DLLs have to be copied, and why the Mesa-flavoured executables are kept in \src{build/mesa} rather than
+letting \src{build/slopcraft.exe} pick them up by accident.
+
+Which renderer actually answered is in the start-up log, on the \texttt{gl:} line:
+
+\begin{lstlisting}
+gl: ATI Technologies Inc. | AMD Radeon RX590 GME | 4.6.13596 ...   # the vendor driver
+gl: Mesa | llvmpipe (LLVM 22.1.8, 256 bits) | 4.6 (Compatibility Profile) Mesa 26.2.1
+gl: Microsoft Corporation | D3D12 (AMD Radeon RX590 GME) | 4.2 (Compatibility Profile) Mesa 26.2.1
+\end{lstlisting}
+
+\noindent The third is what Mesa picks by itself on a machine that \emph{does} have a GPU: its \texttt{d3d12}
+driver, going through the Direct3D~12 driver rather than the vendor's OpenGL. It is a perfectly good answer, but
+it is not what ``testing without a GPU'' means, so force the software one with
+\texttt{GALLIUM\_DRIVER=llvmpipe} (or \texttt{LIBGL\_ALWAYS\_SOFTWARE=1}). Expect roughly 15 frames a second at
+854$\times$480 on eight cores against several hundred on the GPU; llvmpipe is a fast software rasteriser, not a
+GPU.
+
+The same Mesa is what \texttt{make tty} links when it takes the EGL path, and there the executable is put in
+\src{build/mesa} for you.
+
 \section{Environment variables}
 
-\begin{longtable}{@{}ll@{}}
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
 \toprule
 \textbf{Variable} & \textbf{Effect} \\
 \midrule
@@ -41,37 +488,117 @@ override both halves, which is how the test worlds under \src{build/testgame} ar
 \texttt{SC\_PROFILE=1}       & log a per-frame timing breakdown every 20 frames \\
 \texttt{SC\_PROFILE\_CPU=1}  & with \texttt{SC\_PROFILE}, leave out the \texttt{glFinish} calls, so the buckets measure
                                what the CPU spends submitting rather than what the GPU spends drawing \\
+\texttt{SC\_PROFILE\_SKY=1}  & with \texttt{SC\_PROFILE}, time the sky and the clouds separately \\
+\texttt{SC\_FRAMELOG=1}      & log the distribution of frame intervals once a second; at \texttt{2}, also each spike
+                               with the chunk renderer's phases \\
+\texttt{SC\_TICKLOG=1}       & log the tick's cost by phase once a second \\
+\texttt{SC\_PROFDUMP=N}      & keep the Shift+F3 profiler recording with no pie chart on screen and log the whole
+                               section tree every \texttt{N} seconds (default 5); the numbers are milliseconds
+                               per wall second \\
 \texttt{SC\_NO\_OCCLUSION=1} & disable VisGraph occlusion culling (\S\ref{sec:culling}) \\
-\texttt{SC\_NO\_FACEGROUPS=1}& disable back-facing quad group skipping (\S\ref{sec:culling}) \\
-\texttt{SLOPCRAFT\_USERNAME} & fallback for \texttt{--username} \\
-\texttt{SC\_PLEDGE=1}        & OpenBSD: restrict the process with \texttt{pledge(2)} \\
+\texttt{SC\_NO\_FACEGROUPS=1}& disable back-facing quad group skipping at mesh time (\S\ref{sec:culling}) \\
+\texttt{SC\_DRAWBATCH=0/1}   & force terrain draw batching off or on (\S\ref{sec:drawbatch}); unset, it follows
+                               whether the driver has vertex buffers and \gl{glMultiDrawArrays} \\
+\texttt{SC\_FONTBATCH=0}     & bind the font texture and open a primitive block per glyph, as before the string
+                               batching of Chapter~\ref{ch:performance} \\
+\texttt{SC\_NO\_LIGHTMAP\_TEX=1} & apply the lightmap on the CPU instead of on texture unit~1 \\
+\texttt{SC\_NO\_MULTIDRAW=1} & do not resolve \texttt{glMultiDrawArrays} \\
+\texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY=1} & Windows: leave the chunk batcher threads at normal thread priority (elsewhere the pool is already left at the default priority) \\
+\texttt{SC\_FAST\_CLOUDS=1}  & draw the flat fast clouds even with the clouds option on Fancy \\
+\texttt{SC\_PARTICLE\_DEMO=1}& spawn a row of particle types in front of the camera, for visual checks \\
+\texttt{SC\_EGRID\_CHECK=1}  & check every entity range query against the linear scan it replaced \\
+\texttt{SC\_SERVER\_THREAD=0} & \flag{--no-server-thread}; \texttt{=1} asks for the thread explicitly,
+                               which is what it does anyway \\
+\texttt{SC\_THREADGUARD=1}   & warn once per call site when the sound engine, the particle manager, the chat
+                               buffer, the renderer or the client's own statistics are reached from a thread that
+                               is not the one drawing (\S\ref{sec:no-server-thread}) \\
+\texttt{SC\_CONVERT\_SHOT}   & a PNG path: save the first frame of the world-conversion screen \\
+\texttt{SLOPCRAFT\_USERNAME} & fallback for \flag{--username} \\
+\texttt{SC\_NO\_UNVEIL=1}    & OpenBSD: skip \texttt{unveil(2)}; \texttt{pledge(2)} still applies and cannot be turned off \\
 \bottomrule
 \end{longtable}
 
+\noindent The four \texttt{SC\_NO\_} switches, \texttt{SC\_DRAWBATCH}, \texttt{SC\_FONTBATCH} and
+\texttt{SC\_BATCHER\_NORMAL\_PRIORITY} exist to compare a path against the one it replaced; none of them is meant
+for play. Most are tested only for being set, so any value --- \texttt{1}, \texttt{0} or the empty string ---
+turns them on; the exceptions are \texttt{SC\_FRAMELOG} and \texttt{SC\_PROFDUMP}, whose values are read as a
+level and an interval, \texttt{SC\_DRAWBATCH} and \texttt{SC\_FONTBATCH}, where \texttt{0} means off and anything
+else on, \texttt{SC\_CONVERT\_SHOT}, whose value is a path, and \texttt{SC\_NO\_UNVEIL}, where \texttt{0} and the
+empty string mean what they say and leave \texttt{unveil} on.
+\flag{--help} does not list them: it points at the manual page \src{docs/slopcraft.6}, which carries the same
+table.
+
 \section{The scripting harness}
 
-\texttt{--script} drives the client from a text file, one operation per line, prefixed by the frame number it runs
+\flag{--script} drives the client from a text file, one operation per line, prefixed by the frame number it runs
 on. Frame numbers must increase. It exists for automated visual testing: every screenshot in the development history
 was produced this way.
 
 \begin{lstlisting}
-2   cmd /gamemode creative     # run a command
-3   cmd /time set 1000
-5   look 45 20                 # yaw, pitch. POSITIVE PITCH LOOKS DOWN (vanilla convention)
-10  key 18                     # LWJGL key code, tapped
-11  keyup 18                   # release a held key
-12  char a                     # a typed character
-20  down 1                     # mouse button down: 0 left, 1 right
+2   cmd gamemode creative
+3   cmd time set 1000
+5   look 45 20
+10  key 18
+11  keyup 18
+12  char a
+20  down 1
 22  up 1
-30  mouse 427 240              # cursor position in window pixels
-60  shot frame.png             # screenshot
+30  mouse 427 240
+60  shot frame.png
 61  quit
 \end{lstlisting}
 
-Two practical notes. Under Git Bash, prefix the command with \texttt{MSYS\_NO\_PATHCONV=1} or arguments beginning
-with \texttt{/} are rewritten into Windows paths. And ticks advance in real time, so a screenshot taken at a fixed
-frame number lands at a different world state on a faster or slower machine; pin the camera with a \texttt{cmd /tp}
-immediately before the \texttt{shot} when comparing runs.
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.74\linewidth}@{}}
+\toprule
+\textbf{Operation} & \textbf{Argument} \\
+\midrule
+\endhead
+\texttt{key}, \texttt{keyup} & an LWJGL key code, pressed or released \\
+\texttt{f3}                  & an LWJGL key code, pressed with F3 held (F3+G, F3+B) \\
+\texttt{char}                & a character code, as typed \\
+\texttt{down}, \texttt{up}   & a mouse button: 0 left, 1 right \\
+\texttt{wheel}               & a wheel delta \\
+\texttt{mouse}               & a cursor position, \texttt{x y} in window pixels \\
+\texttt{look}                & yaw and pitch. POSITIVE PITCH LOOKS DOWN (vanilla convention) \\
+\texttt{cmd}                 & a command, run as operator; the leading \texttt{/} is optional \\
+\texttt{cheats}              & \texttt{0} or \texttt{1}: the world's \texttt{allowCommands} \\
+\texttt{pickup}              & an item id: gives three, as if picked up \\
+\texttt{sound}               & \texttt{<event> <dx> <dz>}: a sound beside the player \\
+\texttt{open}                & a screen with no key of its own (\texttt{credits}, \texttt{cmd}, \texttt{struct}, \texttt{cart}, \dots) \\
+\texttt{settle}              & \texttt{[sections] [timeout]}: wait until the world is on screen \\
+\texttt{wait}                & seconds of wall clock to hold the script for \\
+\texttt{shot}                & a PNG path \\
+\texttt{quit}                & --- \\
+\bottomrule
+\end{longtable}
+
+\noindent \texttt{settle} earns a paragraph of its own, because without it a scripted screenshot is a race.
+A script's frames advance with the frame counter and the world does not: on a loaded machine terrain can still be
+generating hundreds of frames in, and a \texttt{shot} taken then shows sky, the HUD and the held item over an
+empty world. That looks exactly like a rendering bug, and has been reported as one more than once. \texttt{settle}
+holds the script until the number of visible sections stops changing (\texttt{settle 20} waits for twenty), then
+shifts the rest of the script by however long it waited, so the spacing between the operations after it is the
+spacing that was written. It gives up after its timeout (3000 frames by default) with a warning rather than
+hanging. Put one after the world opens and before the first \texttt{shot}, and give \flag{--frames} headroom
+to cover the wait. The count it watches is the F3 overlay's \texttt{C:} numerator, and that quantity was corrected
+(Chapter~\ref{ch:gui}): it is now the union over the four render layers rather than the largest single layer's
+draw list, so it reads about a tenth higher than it used to for the same scene, and a target carried over from an
+older script is met a little sooner than it was written to be.
+
+\noindent \texttt{wait} is the same idea in the other unit, and it is what a measurement wants. A script's own
+unit is frames, which is exactly the wrong unit for timing anything: a faster build reaches frame 14000 sooner and
+so measures a shorter stretch of world. \texttt{wait 60} holds the script for sixty seconds of wall clock however
+many frames that takes, and shifts the rest of the script by the wait as \texttt{settle} does, so two arms of a
+comparison cover the same seconds of the same travel whatever their frame rates. Every timed run in
+Chapter~\ref{ch:performance} is bounded with it rather than with \flag{--frames}.
+
+\noindent Three practical notes. There is no comment syntax: a line that does not begin with a number is skipped,
+which is the only way to write one, and anything after an operation's argument is \emph{part of} that argument ---
+harmless after \texttt{key 18}, fatal after \texttt{cmd time set 1000}. Under Git Bash, an argument beginning with
+\texttt{/} is rewritten into a Windows path, so either prefix the command with \texttt{MSYS\_NO\_PATHCONV=1} or
+leave the slash off, as the listing above does. And ticks advance in real time, so a screenshot taken at a fixed
+frame number lands at a different world state on a faster or slower machine; pin the camera with a
+\texttt{cmd tp} immediately before the \texttt{shot} when comparing runs.
 
 \begin{deviation}{scripting}
 The scripting harness has no counterpart in the Java client.

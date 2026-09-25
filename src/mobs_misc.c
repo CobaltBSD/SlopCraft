@@ -7,6 +7,7 @@
 #include "particles.h"
 #include "audio.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
+#include "crafting.h"     /* loot_fill_slots: EntityMinecartContainer.addLoot */
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);   /* glue.c */
@@ -791,11 +792,23 @@ static void boat_tick(Entity *e) {
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     entity_base_update(e);
     if (e->isDead) return;
-    boat_update_motion(e);
-    boat_control(e);
+    /* Entity.canPassengerSteer: a boat with a player in it is driven by that player's own client, which sends
+     * CPacketVehicleMove and CPacketSteerBoat; the server only zeroes the motion and applies what arrives.  A
+     * boat with nobody (or a mob) in it is the server's to move.  entity_net.c calls this tick only for the boat
+     * the local player steers, so a remote world here always means "this client is the driver". */
+    Entity *driver = e->passenger_count ? e->passengers[0] : NULL;
+    int steer = (driver && driver->kind == ENT_PLAYER) ? w->is_remote : !w->is_remote;
     double motion_y_before = e->motionY;
     int was_on_ground = e->onGround;
-    entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
+    if (!steer) {
+        e->motionX = e->motionY = e->motionZ = 0.0;
+    } else {
+        if (!driver || driver->kind != ENT_PLAYER) d->paddle_state[0] = d->paddle_state[1] = 0;
+        boat_update_motion(e);
+        if (w->is_remote) boat_control(e);
+        motion_y_before = e->motionY;
+        entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
+    }
     d->last_yd = motion_y_before;
     /* updateFallState */
     if (!e->riding) {
@@ -961,7 +974,8 @@ enum { MC_RIDEABLE, MC_CHEST, MC_FURNACE, MC_TNT, MC_SPAWNER, MC_HOPPER, MC_COMM
 typedef struct {
     int mtype, rolling_amp, rolling_dir, in_reverse; float damage;
     int custom_display; BState display; int display_offset;
-    ItemStack items[27]; int has_loot_table;
+    ItemStack items[27];
+    char loot_table[128]; int64_t loot_seed;   /* EntityMinecartContainer.lootTable / lootTableSeed (pending loot) */
     int fuel; double push_x, push_z;           /* furnace */
     int tnt_fuse;                              /* tnt, -1 unlit */
     int transfer_cooldown, hopper_enabled;     /* hopper */
@@ -1015,8 +1029,11 @@ static void cart_free(Entity *e) {
     moving_sound_stop(&d->snd_inside);
 }
 
-void moving_sound_update(MovingSnd *s, const char *event, int category, double x, double y, double z, float volume,
-                         float pitch, int attenuate) {
+void moving_sound_update(World *w, MovingSnd *s, const char *event, int category, double x, double y, double z,
+                         float volume, float pitch, int attenuate) {
+    /* an ITickableSound is a client-side ISound: it belongs to the world the renderer is showing and to the
+     * thread that owns the sound engine. A World the integrated server ticks for itself (server.h) has neither. */
+    if (!w || !w->rendered) return;
     if (s->handle && sound_is_playing(s->handle)) {
         sound_update_handle(s->handle, (float)x, (float)y, (float)z, volume, pitch);
         return;
@@ -1031,10 +1048,36 @@ void moving_sound_stop(MovingSnd *s) {
     s->handle = 0;
 }
 
+/* EntityMinecartContainer.addLoot(player): the pending loot table is rolled the first time the inventory is touched,
+ * seeded with lootTableSeed (0 = new Random()), and cleared so it happens once. Every IInventory method calls
+ * addLoot(null); only EntityMinecartChest.createContainer passes the player, for LootContext.Builder.withLuck. */
+void minecart_add_loot(Entity *e, Entity *player) {
+    if (!e || !e->data || e->kind != ENT_VEHICLE || !strstr(entity_type_name(e), "minecart")) return;
+    CartData *d = CAD(e);
+    if (!d->loot_table[0] || (e->world && e->world->is_remote)) return;
+    int size = d->mtype == MC_CHEST ? 27 : d->mtype == MC_HOPPER ? 5 : 0;
+    char table[128];
+    snprintf(table, sizeof table, "%s", d->loot_table);
+    d->loot_table[0] = 0;                        /* this.lootTable = null, before fillInventory */
+    if (!size) { d->loot_seed = 0; return; }
+    JRandom r;
+    jr_seed(&r, d->loot_seed != 0 ? d->loot_seed : e->world ? jr_next_long(&e->world->rand) : (int64_t)rand() << 16 ^ rand());
+    d->loot_seed = 0;
+    float luck = player ? (float)entity_attribute(player, ATTR_LUCK) : 0.0f;
+    loot_fill_slots(table, &r, luck, d->items, size);
+}
+
+/* ILootContainer.getLootTable() != null: EntityPlayerMP.displayGUIChest refuses a spectator while loot is pending */
+int minecart_loot_pending(Entity *e) {
+    if (!e || !e->data || e->kind != ENT_VEHICLE || !strstr(entity_type_name(e), "minecart")) return 0;
+    return CAD(e)->loot_table[0] != 0;
+}
+
 ItemStack *minecart_inventory(Entity *e, int *count) {
     if (!e || !e->data || e->kind != ENT_VEHICLE || !strstr(entity_type_name(e), "minecart")) { *count = 0; return NULL; }
     CartData *d = CAD(e);
     *count = d->mtype == MC_CHEST ? 27 : d->mtype == MC_HOPPER ? 5 : 0;
+    if (*count) minecart_add_loot(e, NULL);   /* getStackInSlot / decrStackSize / ... all addLoot(null) first */
     return *count ? d->items : NULL;
 }
 
@@ -1063,6 +1106,28 @@ static int cart_get_pos(Entity *e, double x, double y, double z, Vec3d *out) {
 
 static void cart_apply_drag(Entity *e) {
     CartData *d = CAD(e);
+    if (d->mtype == MC_CHEST || d->mtype == MC_HOPPER) {
+        /* EntityMinecartContainer.applyDrag: 0.98 plus 0.001 per free comparator level, and it does NOT call
+         * super.applyDrag (so a container cart never gets the 0.96 / 0.997 factor). While the loot table is still
+         * pending the inventory is left alone - that is what keeps movement from rolling the loot. */
+        float f = 0.98f;
+        if (!d->loot_table[0]) {
+            int count = d->mtype == MC_CHEST ? 27 : 5, n = 0;
+            float fill = 0.0f;
+            for (int i = 0; i < count; i++) {
+                if (stack_empty(&d->items[i])) continue;
+                int lim = stack_max_size(&d->items[i]);
+                fill += (float)d->items[i].count / (float)(lim < 64 ? lim : 64);
+                n++;
+            }
+            int redstone = floor_i((double)(fill / (float)count * 14.0f)) + (n > 0 ? 1 : 0);
+            f += (float)(15 - redstone) * 0.001f;
+        }
+        e->motionX *= (double)f;
+        e->motionY *= 0.0;
+        e->motionZ *= (double)f;
+        return;
+    }
     if (d->mtype == MC_FURNACE) {
         double d0 = d->push_x * d->push_x + d->push_z * d->push_z;
         if (d0 > 1.0E-4) {
@@ -1263,8 +1328,11 @@ static void cart_activator(Entity *e, int x, int y, int z, int powered) {
 
 static int item_entity_filter(Entity *o, void *ctx) { (void)ctx; return o->kind == ENT_ITEM && !o->isDead; }
 
-/* TileEntityHopper.putStackInInventoryAllSlots into the cart's five slots; returns what is left of src. */
-static void cart_hopper_insert(CartData *d, ItemStack *src) {
+/* TileEntityHopper.putStackInInventoryAllSlots into the cart's five slots; returns what is left of src.
+ * getStackInSlot / setInventorySlotContents roll a pending loot table before anything is stored. */
+static void cart_hopper_insert(Entity *e, ItemStack *src) {
+    minecart_add_loot(e, NULL);
+    CartData *d = CAD(e);
     for (int k = 0; k < 5 && !stack_empty(src); k++) {
         ItemStack *dst = &d->items[k];
         if (stack_empty(dst)) { *dst = *src; memset(src, 0, sizeof *src); return; }
@@ -1346,7 +1414,6 @@ static void hopper_tile_items_save(Nbt *t, const ItemStack *in, int per) {
 /* TileEntityHopper.pullItems: moves ONE item from the first extractable non-empty slot above into the cart. */
 static int cart_hopper_pull(Entity *e) {
     World *w = e->world;
-    CartData *d = CAD(e);
     int x = floor_i(e->posX), y = floor_i(e->posY + 0.5) + 1, z = floor_i(e->posZ);
     if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
     int block_id = BS_ID(world_get_state(w, x, y, z));
@@ -1367,7 +1434,7 @@ static int cart_hopper_pull(Entity *e) {
             if (!hopper_can_extract(block_id, local, &slots[local])) continue;
             ItemStack one = stack_copy(&slots[local]);
             one.count = 1;
-            cart_hopper_insert(d, &one);
+            cart_hopper_insert(e, &one);
             if (!stack_empty(&one)) { stack_free(&one); continue; }   /* cart full: nothing moved */
             if (--slots[local].count <= 0) { stack_free(&slots[local]); memset(&slots[local], 0, sizeof slots[local]); }
             moved = 1;
@@ -1393,7 +1460,7 @@ static void cart_hopper_tick(Entity *e) {
     int n = world_entities_in_aabb(e->world, NULL, aabb_grow(e->bb, 0.25, 0.0, 0.25), item_entity_filter, NULL, list, 16);
     if (n > 0) {
         ItemStack *src = &list[0]->item;
-        cart_hopper_insert(d, src);
+        cart_hopper_insert(e, src);
         if (stack_empty(src)) { stack_free(src); entity_set_dead(list[0]); }
     }
 }
@@ -1423,13 +1490,13 @@ static void cart_sounds(Entity *e) {
     if (e->isDead) { moving_sound_stop(&d->snd_roll); moving_sound_stop(&d->snd_inside); return; }
     float f = mhf_sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
     float roll = (double)f >= 0.01 ? (f < 0.0f ? 0.0f : f > 0.5f ? 0.5f : f) * 0.7f : 0.0f;
-    moving_sound_update(&d->snd_roll, "entity.minecart.riding", SC_NEUTRAL, e->posX, e->posY, e->posZ, roll, 1.0f, 1);
+    moving_sound_update(e->world, &d->snd_roll, "entity.minecart.riding", SC_NEUTRAL, e->posX, e->posY, e->posZ, roll, 1.0f, 1);
     Entity *rider = NULL;
     for (int i = 0; i < e->passenger_count; i++)
         if (e->passengers[i]->kind == ENT_PLAYER && e->passengers[i]->player) rider = e->passengers[i];
     if (rider) {
         float in = (double)f >= 0.01 ? (f > 1.0f ? 1.0f : f) * 0.75f : 0.0f;
-        moving_sound_update(&d->snd_inside, "entity.minecart.inside", SC_NEUTRAL, rider->posX, rider->posY, rider->posZ, in, 1.0f, 0);
+        moving_sound_update(e->world, &d->snd_inside, "entity.minecart.inside", SC_NEUTRAL, rider->posX, rider->posY, rider->posZ, in, 1.0f, 0);
     } else {
         moving_sound_stop(&d->snd_inside);
     }
@@ -1611,7 +1678,9 @@ static void cart_kill(Entity *e, const DamageSource *s) {
     /* EntityMinecartFurnace / EntityMinecartTNT.killMinecart: the block is not dropped when killed by an explosion */
     if ((d->mtype == MC_FURNACE || d->mtype == MC_TNT) && (s->flags & DS_EXPLOSION)) extra = 0;
     /* EntityMinecartContainer.killMinecart: InventoryHelper.dropInventoryItems (audit: dropped like entityDropItem),
-     * then the subclass's own block (chest / hopper after the contents) */
+     * then the subclass's own block (chest / hopper after the contents). dropInventoryItems goes through
+     * removeStackFromSlot, so a cart that was never opened still rolls its pending loot table first. */
+    if (d->mtype == MC_CHEST || d->mtype == MC_HOPPER) minecart_add_loot(e, NULL);
     for (int i = 0; i < 27; i++) {
         if (stack_empty(&d->items[i])) continue;
         inventory_helper_spawn(w, e->posX, e->posY, e->posZ, d->items[i]);
@@ -1651,7 +1720,11 @@ static int cart_interact(Entity *e, Entity *player, int hand) {
         if (e->passenger_count) return 1;
         entity_start_riding(player, e, 0);
         return 1;
-    case MC_CHEST: player_open_container(player, e->world, e->id, 0, 0, GUI_ENTITY_MINECART_CHEST); return 1;
+    case MC_CHEST:
+        /* EntityMinecartChest.createContainer rolls the loot table with the opening player's luck (the hopper cart's
+         * ContainerHopper does not, so its loot comes out of getStackInSlot with luck 0) */
+        minecart_add_loot(e, player);
+        player_open_container(player, e->world, e->id, 0, 0, GUI_ENTITY_MINECART_CHEST); return 1;
     case MC_HOPPER: player_open_container(player, e->world, e->id, 0, 0, GUI_ENTITY_MINECART_HOPPER); return 1;
     case MC_COMMAND: {
         /* EntityMinecartCommandBlock.processInitialInteract: tryOpenEditCommandBlock (canUseCommandBlock), then false */
@@ -1672,6 +1745,32 @@ static int cart_interact(Entity *e, Entity *player, int hand) {
     }
     default: return 0;
     }
+}
+
+/* EntityPlayer.interactOn's spectator branch: "if (entity instanceof IInventory) this.displayGUIChest(entity)", then
+ * EnumActionResult.PASS. EntityMinecartContainer (the chest and hopper carts) is the only vanilla entity that is an
+ * IInventory, so nothing else opens - a furnace / TNT / spawner / command block cart does nothing for a spectator.
+ * EntityPlayerMP.displayGUIChest: an ILootContainer whose loot table is still pending answers
+ * "container.spectatorCantOpen" in red on the action bar instead of opening (a mineshaft cart nobody has opened yet),
+ * and the lock check is skipped for spectators. Once the loot has been rolled the window opens to view: clicks are
+ * dropped by processClickWindow's spectator branch, and openInventory/closeInventory are no-ops on a cart anyway.
+ * Returns 1 when the interaction was handled. */
+const char *i18n(const char *key);
+void player_send_status_message(Entity *e, const char *msg, int action_bar);
+int minecart_spectator_open(Entity *e, Entity *player) {
+    if (!e || !e->data || !e->type || e->isDead || e->kind != ENT_VEHICLE) return 0;
+    if (!strstr(entity_type_name(e), "minecart")) return 0;
+    CartData *d = CAD(e);
+    if (d->mtype != MC_CHEST && d->mtype != MC_HOPPER) return 0;
+    if (d->loot_table[0]) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n("container.spectatorCantOpen"));
+        player_send_status_message(player, msg, 1);   /* sendStatusMessage(.., true): the action bar */
+        return 1;
+    }
+    player_open_container(player, e->world, e->id, 0, 0,
+                          d->mtype == MC_CHEST ? GUI_ENTITY_MINECART_CHEST : GUI_ENTITY_MINECART_HOPPER);
+    return 1;
 }
 
 Nbt *minecart_command_nbt(Entity *e) {
@@ -1709,13 +1808,20 @@ static void cart_read(Entity *e, const Nbt *t) {
         d->custom_display = 1;
     }
     if (d->mtype == MC_CHEST || d->mtype == MC_HOPPER) {
-        d->has_loot_table = nbt_has(t, "LootTable");
-        const Nbt *items = nbt_get(t, "Items");
-        int max = d->mtype == MC_CHEST ? 27 : 5;
-        for (int i = 0; items && i < items->count; i++) {
-            Nbt *c = items->children[i];
-            int slot = (int)(nbt_int(c, "Slot", 0) & 0xFF);
-            if (slot < max) { stack_free(&d->items[slot]); d->items[slot] = stack_from_nbt(c); }
+        /* EntityMinecartContainer.readEntityFromNBT: a "LootTable" string keeps the loot pending and Items is not
+         * read at all; otherwise loadAllItems. */
+        const Nbt *lt = nbt_get(t, "LootTable");
+        if (lt && lt->type == TAG_STRING && lt->str) {
+            snprintf(d->loot_table, sizeof d->loot_table, "%s", lt->str);
+            d->loot_seed = nbt_int(t, "LootTableSeed", 0);
+        } else {
+            const Nbt *items = nbt_get(t, "Items");
+            int max = d->mtype == MC_CHEST ? 27 : 5;
+            for (int i = 0; items && i < items->count; i++) {
+                Nbt *c = items->children[i];
+                int slot = (int)(nbt_int(c, "Slot", 0) & 0xFF);
+                if (slot < max) { stack_free(&d->items[slot]); d->items[slot] = stack_from_nbt(c); }
+            }
         }
     }
     if (d->mtype == MC_FURNACE) {
@@ -1746,14 +1852,19 @@ static void cart_write(Entity *e, Nbt *t) {
         nbt_set_int(t, TAG_BYTE, "CustomDisplayTile", 1);
         const Block *b = bs_block(d->display);
         char buf[96];
-        snprintf(buf, sizeof buf, "minecraft:%s", b && b->name ? b->name : "air");
+        const char *reg = b && b->name ? b->name : "air";
+        snprintf(buf, sizeof buf, strchr(reg, ':') ? "%s" : "minecraft:%s", reg);   /* a mod block's own namespace */
         nbt_set_string(t, "DisplayTile", buf);
         int id;
         nbt_set_int(t, TAG_INT, "DisplayData", block_state_to_legacy(d->display, &id));
         nbt_set_int(t, TAG_INT, "DisplayOffset", d->display_offset);
     }
     if (d->mtype == MC_TNT) nbt_set_int(t, TAG_INT, "TNTFuse", d->tnt_fuse);
-    if ((d->mtype == MC_CHEST || d->mtype == MC_HOPPER) && !d->has_loot_table) {
+    if ((d->mtype == MC_CHEST || d->mtype == MC_HOPPER) && d->loot_table[0]) {
+        /* EntityMinecartContainer.writeEntityToNBT: a pending loot table round-trips instead of Items */
+        nbt_set_string(t, "LootTable", d->loot_table);
+        if (d->loot_seed != 0) nbt_set_int(t, TAG_LONG, "LootTableSeed", d->loot_seed);
+    } else if (d->mtype == MC_CHEST || d->mtype == MC_HOPPER) {
         Nbt *l = nbt_list("Items", TAG_COMPOUND);
         int max = d->mtype == MC_CHEST ? 27 : 5;
         for (int i = 0; i < max; i++) {
@@ -1877,6 +1988,7 @@ static void hang_update_bb(Entity *e) {
     if (is_knot(e)) {
         e->posX = d->tx + 0.5; e->posY = d->ty + 0.5; e->posZ = d->tz + 0.5;
         e->bb = aabb(e->posX - 0.1875, e->posY - 0.25 + 0.125, e->posZ - 0.1875, e->posX + 0.1875, e->posY + 0.25 + 0.125, e->posZ + 0.1875);
+        entity_grid_update(e);
         return;
     }
     Facing f = hindex_to_face(d->facing);
@@ -1894,6 +2006,7 @@ static void hang_update_bb(Entity *e) {
     if (f == FACE_NORTH || f == FACE_SOUTH) d8 = 1.0; else d6 = 1.0;
     d6 /= 32.0; d7 /= 32.0; d8 /= 32.0;
     e->bb = aabb(x - d6, y - d7, z - d8, x + d6, y + d7, z + d8);
+    entity_grid_update(e);
 }
 
 static void hang_set_facing(Entity *e, int hindex) {

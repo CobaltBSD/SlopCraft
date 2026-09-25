@@ -1,11 +1,13 @@
 /* player.c - EntityPlayerSP / EntityPlayer / FoodStats / InventoryPlayer / PlayerControllerMP for the local player. */
 #include "player.h"
+#include "mods.h"
 #include "world.h"
 #include "blocks_internal.h"
 #include "events.h"
 #include "net.h"
 #include "entity_internal.h"
 #include "advancements.h"   /* advancements + statistics hooks */
+#include "render.h"        /* chunks_note_edit: SC_EDITLAG times an edit to the frame that shows it */
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +21,7 @@ float sound_type_volume(SoundTypeId t);
 float sound_type_pitch(SoundTypeId t);
 float liquid_height_percent(int level);
 void player_update_active_hand(Player *p);
+int  item_is_block_item(const Item *it);              /* item.c */
 
 int player_xp_seed(Player *p);   /* gui_enchant.c */
 void horse_set_jump_power(Entity *e, int n);          /* mobs_passive2.c: IJumpingMount.setJumpPower */
@@ -30,9 +33,34 @@ Nbt *tile_get(World *w, int x, int y, int z);                   /* tileentity.c 
 
 /* EntityPlayerSP.getHorseJumpPower, for the HUD jump bar */
 float player_horse_jump_power(const Player *p) { return p->horse_jump_power; }
+
+static void add_exhaustion(Player *p, float f);
+
+/* EntityPlayer.jump: EntityLivingBase.jump (getJumpUpwardsMotion plus (amplifier + 1) * 0.1 with Jump Boost, and
+ * the sprint nudge), then the exhaustion and the statistic EntityPlayer adds on top.  The server calls it too,
+ * from NetHandlerPlayServer.processPlayer, where the client's packet is what says the player left the ground. */
+void player_jump(Player *p) {
+    Entity *e = &p->e;
+    e->motionY = (double)0.42f;
+    int jb = entity_potion_amplifier(e, EFF_JUMP_BOOST);
+    if (jb >= 0) e->motionY += (double)((float)(jb + 1) * 0.1f);
+    if (e->sprinting) {
+        float f = e->rotationYaw * ((float)M_PI / 180.0f);
+        e->motionX -= (double)(mh_sin(f) * 0.2f);
+        e->motionZ += (double)(mh_cos(f) * 0.2f);
+    }
+    e->isAirBorne = 1;
+    add_exhaustion(p, e->sprinting ? 0.2f : 0.05f);
+    e->jumpTicks = 10;
+    stats_on_jump(p);
+}
+
 void player_on_death(Player *p);
 static void drop_death_xp(Player *p);
 int  bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);   /* blocks_containers.c */
+int  block_spectator_open_container(World *w, int x, int y, int z, Entity *player);                  /* blocks_containers.c */
+void player_send_status_message(Entity *player, const char *translation_key, int action_bar);         /* glue.c */
+const char *i18n_fmt(const char *key, ...);                                                           /* gui.c */
 
 Player *player_create(World *w) {
     Player *p = xcalloc(1, sizeof *p);
@@ -65,6 +93,8 @@ void player_free(Player *p) {
     stack_free(&p->cursor);
     stack_free(&p->dig_item);
     nbt_free(p->e.raw_nbt);   /* Tags / CommandStats (commands agent) */
+    void entity_free_living(Entity *e);   /* entity.c: attributes, modifiers, combat tracker, shoulder parrots */
+    entity_free_living(&p->e);
     free(p);
 }
 
@@ -550,19 +580,7 @@ static void living_update(Player *p) {
         if (e->inWater) e->motionY += (double)0.04f;
         else if (entity_is_in_lava(e)) e->motionY += (double)0.04f;
         else if (e->onGround && e->jumpTicks == 0) {
-            /* EntityLivingBase.jump: getJumpUpwardsMotion, plus (amplifier + 1) * 0.1 with Jump Boost */
-            e->motionY = (double)0.42f;
-            int jb = entity_potion_amplifier(e, EFF_JUMP_BOOST);
-            if (jb >= 0) e->motionY += (double)((float)(jb + 1) * 0.1f);
-            if (e->sprinting) {
-                float f = e->rotationYaw * ((float)M_PI / 180.0f);
-                e->motionX -= (double)(mh_sin(f) * 0.2f);
-                e->motionZ += (double)(mh_cos(f) * 0.2f);
-            }
-            e->isAirBorne = 1;
-            add_exhaustion(p, e->sprinting ? 0.2f : 0.05f);
-            e->jumpTicks = 10;
-            stats_on_jump(p);   /* stats: EntityPlayer.jump */
+            player_jump(p);
         }
     } else {
         e->jumpTicks = 0;
@@ -703,20 +721,23 @@ void player_tick(Player *p) {
     /* EntityPlayerSP.onLivingUpdate */
     p->sprinting_ticks_left++;
     if (p->sprint_toggle_timer > 0) p->sprint_toggle_timer--;
-    p->prev_time_in_portal = p->time_in_portal;
-    if (p->time_in_portal > 0.0f) p->time_in_portal -= 0.05f;
-    if (p->time_in_portal < 0.0f) p->time_in_portal = 0.0f;
-    int prev_jump = p->input.jump, prev_sneak = p->input.sneak;
-    int was_forward = p->input.move_forward >= 0.8f;
-    /* input has already been refreshed by the caller: MovementInputFromOptions.updatePlayerMoveState */
-    (void)prev_sneak;
+    /* EntityPlayerSP.onLivingUpdate's portal timer is one if/else-if/else, and dimension_tick (called right after
+     * this from run_tick) owns all of it. Repeating the decay branch here subtracted 0.05 every tick before
+     * dimension_tick added its 0.0125, so time_in_portal never rose above 0.0125 and the view never warped. */
+    int prev_jump = p->input.jump;
+    /* The input has already been refreshed by the caller (MovementInputFromOptions.updatePlayerMoveState), so the
+     * edge these tests need is the value from the previous tick - EntityPlayerSP's bl4 and bl3, sampled before the
+     * refresh. Reading p->input here instead makes "!was_forward && move_forward >= 0.8" a contradiction and the
+     * double tap never arms the timer. */
+    int was_forward = p->prev_move_forward >= 0.8f;
+    int was_sneaking = p->prev_sneak_input;
     AABB bb = e->bb;
     push_out_of_blocks(p, e->posX - (double)e->width * 0.35, bb.minY + 0.5, e->posZ + (double)e->width * 0.35);
     push_out_of_blocks(p, e->posX - (double)e->width * 0.35, bb.minY + 0.5, e->posZ - (double)e->width * 0.35);
     push_out_of_blocks(p, e->posX + (double)e->width * 0.35, bb.minY + 0.5, e->posZ - (double)e->width * 0.35);
     push_out_of_blocks(p, e->posX + (double)e->width * 0.35, bb.minY + 0.5, e->posZ + (double)e->width * 0.35);
     int can_sprint = (float)p->food.food_level > 6.0f || p->allow_flying;
-    if (e->onGround && !p->input.sneak && !was_forward && p->input.move_forward >= 0.8f && !e->sprinting && can_sprint) {
+    if (e->onGround && !was_sneaking && !was_forward && p->input.move_forward >= 0.8f && !e->sprinting && can_sprint) {
         if (p->sprint_toggle_timer > 0 || p->sprint_key_down) set_sprinting(p, 1);
         else p->sprint_toggle_timer = 7;
     }
@@ -761,6 +782,10 @@ void player_tick(Player *p) {
     }
     p->prev_jump_input = p->input.jump;
     (void)prev_jump;
+    /* EntityPlayerSP's bl3 / bl4 for the next tick. Recorded here, before the flying branch below rescales
+     * move_forward, so what the double tap sees is the input as the player gave it. */
+    p->prev_move_forward = p->input.move_forward;
+    p->prev_sneak_input = p->input.sneak;
     if (p->is_flying) {
         if (p->input.sneak) {
             p->input.move_strafe = (float)((double)p->input.move_strafe / 0.3);
@@ -879,6 +904,13 @@ void player_drop_item(Player *p, int full_stack) {
     it->motionZ += sin((double)a) * (double)f;
 }
 
+/* The client's half of the actions below: EntityPlayerSP tells the server what it just did. With the world split
+ * (server.h) a client Player and the server's own Player for the same human exist in one process and net_active()
+ * is true for both, so the test has to be the Player's own world: a WorldClient is the client's, a WorldServer is
+ * not. Without it NetHandlerPlayServer's handler, which calls straight into these functions, would run the client's
+ * sender and hand itself back the packet it had just processed - an endless loop inside one conn_poll. */
+static int sends_to_server(const Player *p) { return net_active() && p->e.world && p->e.world->is_remote; }
+
 void player_swing_arm(Player *p) { player_swing_hand(p, 0); }
 
 /* EntityPlayerSP.swingArm(hand): EntityLivingBase.swingArm, then CPacketAnimation with that hand */
@@ -889,7 +921,7 @@ void player_swing_hand(Player *p, int hand) {
         e->isSwingInProgress = 1;
         e->swinging_hand = hand;
     }
-    if (net_active()) net_send_swing(hand);
+    if (sends_to_server(p)) net_send_swing(hand);
 }
 
 /* ------------------------------------------------------------------ digging (PlayerControllerMP) */
@@ -999,6 +1031,7 @@ static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int
 }
 
 int player_destroy_block(Player *p, int x, int y, int z) {
+    chunks_note_edit(x, y, z);      /* SC_EDITLAG: time this edit to the frame that shows it (render.h) */
     World *w = p->e.world;
     if (p->game_type == 3) return 0;
     /* PlayerControllerMP.onPlayerDestroyBlock / PlayerInteractionManager.tryHarvestBlock: hasLimitedInteractions
@@ -1011,6 +1044,10 @@ int player_destroy_block(Player *p, int x, int y, int z) {
     const Block *b = bs_block(s);
     if ((b->id == 137 || b->id == 210 || b->id == 211 || b->id == 255) && !p->is_creative) return 0;
     if (b->material == &MAT_AIR) return 0;
+    /* The mods' block-break event (Forge's BlockEvent.BreakEvent), after the checks vanilla makes and before
+     * anything is done: cancelling it leaves the sound, the particles, the drops and the block itself alone, so
+     * "cancelled" really means nothing happened. Returns 1 immediately when no mod is loaded. */
+    if (!mods_event_block_break(w, &p->e, x, y, z, s)) return 0;
     world_play_event(w, NULL, 2001, x, y, z, (int)((uint32_t)b->id | ((uint32_t)b->cls->meta_from_state(b, s) << 12)));
     b->cls->on_harvested(b, w, x, y, z, s, &p->e);
     /* PlayerInteractionManager.tryHarvestBlock: the tile entity is fetched before removeBlock */
@@ -1180,9 +1217,24 @@ void player_reset_digging(Player *p) {
 
 int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand) {
     World *w = p->e.world;
+    /* SC_EDITLAG: the block a place would go into is the one in front of the face clicked (render.h) */
+    chunks_note_edit(x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face]);
     ItemStack *st = hand ? &p->offhand : player_held(p);
     float hx = (float)(hit.x - x), hy = (float)(hit.y - y), hz = (float)(hit.z - z);
-    if (net_active()) net_send_use_item_on_block(x, y, z, face, hand, hx, hy, hz);
+    if (sends_to_server(p)) net_send_use_item_on_block(x, y, z, face, hand, hx, hy, hz);
+    /* NetHandlerPlayServer.processTryUseItemOnBlock (integrated server, buildLimit 256): at y >= 255 on the top face
+     * (or y >= 256) the server skips processRightClickBlock and answers "build.tooHigh" in red as ChatType.GAME_INFO
+     * (the action bar). Nothing is checked below y = 0. The client has already sent the packet, so a held
+     * ItemBlock still reports SUCCESS (its own onItemUse at y = 256 fails to set the block) and the arm swings;
+     * any other item passes on to processRightClick. Spectators always get SUCCESS from PlayerControllerMP. */
+    if (!w->is_remote && !(y < 256 - 1 || (face != FACE_UP && y < 256))) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n_fmt("build.tooHigh", "256"));
+        player_send_status_message(&p->e, msg, 1);
+        if (p->game_type == 3) return 1;
+        const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
+        return it && it->block;
+    }
     int done = 0;
     if (p->game_type != 3) {
         BState s = world_get_state(w, x, y, z);
@@ -1191,6 +1243,9 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
             b->cls->on_activated(b, w, x, y, z, s, &p->e, hand, face, hx, hy, hz))
             done = 1;
     }
+    /* PlayerControllerMP answers SUCCESS for a spectator whatever the server does; PlayerInteractionManager's
+     * spectator branch opens containers to view (blocks_containers.c) */
+    if (p->game_type == 3 && !w->is_remote) block_spectator_open_container(w, x, y, z, &p->e);
     if (done || p->game_type == 3) return 1;
     if (stack_empty(st)) return 0;
     if (st->id == 383 || st->id == 416 || st->id == 426) {
@@ -1204,6 +1259,15 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
         if (st->id == 426) py++;
         else if (st->id == 383 || !cb->cls->is_replaceable(cb, w, x, y, z)) { px += FACE_DX[face]; py += FACE_DY[face]; pz += FACE_DZ[face]; }
         if (!player_can_edit(&p->e, px, py, pz, face, st)) return 0;
+    }
+    /* The mods' block-place event (Forge's BlockEvent.EntityPlaceEvent), at the position a block item would
+     * land. Only a block item can place one, so nothing else raises it, and cancelling means the click did
+     * nothing at all. mods_active() is tested first, so with no mods this is one compare and a branch. */
+    if (mods_active() && item_is_block_item(item_by_id(st->id))) {
+        const Block *pb = bs_block(world_get_state(w, x, y, z));
+        int px = x, py = y, pz = z;
+        if (!pb->cls->is_replaceable(pb, w, x, y, z)) { px += FACE_DX[face]; py += FACE_DY[face]; pz += FACE_DZ[face]; }
+        if (!mods_event_block_place(w, &p->e, px, py, pz, st->id)) return 0;
     }
     AdvUseSnapshot adv_use; adv_use_begin(&adv_use, p, hand, x, y, z, face);   /* advancements: placed_block / useItem */
     if (p->is_creative) {
@@ -1241,7 +1305,7 @@ static void creative_restore_held(Player *p, ItemStack *st, const ItemStack *bef
 
 int player_use_item(Player *p, int hand) {
     if (p->game_type == 3) return 0;
-    if (net_active()) net_send_use_item(hand);
+    if (sends_to_server(p)) net_send_use_item(hand);
     ItemStack *st = hand ? &p->offhand : player_held(p);
     if (stack_empty(st)) return 0;
     if (player_cooldown_active(&p->e, st->id)) return 0;          /* CooldownTracker */

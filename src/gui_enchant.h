@@ -54,6 +54,9 @@ void ench_add_to_book(ItemStack *st, int id, int level);           /* ItemEnchan
 int  player_xp_seed(Player *p);
 void player_set_xp_seed(Player *p, int seed);
 
+/* EntityPlayer.addExperienceLevel with a negative amount (onEnchant / ContainerRepair's output slot) */
+void player_remove_levels(Player *p, int n);
+
 /* ---- ContainerEnchantment ---- */
 typedef struct EnchantTable {
     int xp_seed;
@@ -75,6 +78,10 @@ typedef struct AnvilLogic {
 } AnvilLogic;
 /* updateRepairOutput: returns the new output stack (caller owns) */
 ItemStack anvil_update_output(AnvilLogic *a, const ItemStack *left, const ItemStack *right, int creative);
+/* ContainerRepair.updateItemName's first half: record the name and apply it to the output stack the container is
+ * holding right now. Both callers (GuiRepair's text field and the server's MC|ItemName handler) run
+ * anvil_update_output straight afterwards, which is updateItemName's second half. */
+void anvil_set_item_name(AnvilLogic *a, ItemStack *output, const char *name);
 
 /* ---- screens (dispatched from gui_containers.c) ---- */
 Screen *screen_enchanting(Game *g, int x, int y, int z);

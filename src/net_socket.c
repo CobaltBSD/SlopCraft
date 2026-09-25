@@ -251,6 +251,7 @@ NetSocket net_sock_accept(NetSocket listener, int timeout_ms) {
 struct NetThread {
 #ifdef _WIN32
     HANDLE h;
+    DWORD id;
 #else
     pthread_t t;
 #endif
@@ -279,12 +280,27 @@ NetThread *net_thread_start(void (*fn)(void *), void *arg) {
     st->fn = fn;
     st->arg = arg;
 #ifdef _WIN32
-    t->h = (HANDLE)_beginthreadex(NULL, 0, thread_main, st, 0, NULL);
+    {
+        unsigned id = 0;
+        t->h = (HANDLE)_beginthreadex(NULL, 0, thread_main, st, 0, &id);
+        t->id = (DWORD)id;
+    }
     if (!t->h) { free(st); free(t); return NULL; }
 #else
     if (pthread_create(&t->t, NULL, thread_main, st) != 0) { free(st); free(t); return NULL; }
 #endif
     return t;
+}
+
+/* "am I that thread?" - so a caller can tell whether work handed to a thread has to be deferred or can just be
+ * done, when the caller may be either that thread or another one (server_net.c's shareToLAN) */
+int net_thread_is_current(NetThread *t) {
+    if (!t) return 0;
+#ifdef _WIN32
+    return GetCurrentThreadId() == t->id;
+#else
+    return pthread_equal(pthread_self(), t->t) != 0;
+#endif
 }
 
 void net_thread_join(NetThread *t) {

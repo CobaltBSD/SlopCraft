@@ -36,6 +36,19 @@ char *stats_to_json(void);
 void stats_load(Game *g);
 void stats_save(Game *g);
 void stats_tick(Game *g);            /* play time, sneak time, time since death, movement distances, falls */
+
+/* ---- the statistics of a player the integrated / dedicated server serves ----
+ * stats.c keeps one table for the local client, which every GuiStats screen reads, and one per served player hung
+ * off that player's ServerProgress (server.h).  Every entry point above picks its table from the Player it is
+ * given, so the two never meet and a served player's counters stay on the server's thread. */
+void stats_tick_player(Player *p);                  /* EntityPlayer.onUpdate's counters, for one served player */
+void stats_player_free(void *table);                /* ServerProgress teardown (server_players.c) */
+int  stats_player_load(Player *p, const char *path);   /* <world>/stats/<uuid>.json */
+int  stats_player_save(Player *p, const char *path);
+int  stats_player_dirty(Player *p);                 /* something changed since the last save */
+void stats_player_mark_all_dirty(Player *p);        /* StatisticsManagerServer: everything counts as unsent */
+/* StatisticsManagerServer.getDirty, for SPacketStatistics: the entries changed since the last call */
+void stats_each_dirty(Player *p, void (*cb)(void *ctx, const char *name, int value), void *ctx, int clear);
 void stats_on_jump(Player *p);       /* EntityPlayer.jump */
 
 void stats_screen_updated(void);     /* IProgressMeter.onStatsUpdated: SPacketStatistics with GuiStats open */

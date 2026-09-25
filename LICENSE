@@ -1,0 +1,27 @@
+Copyright (C) 2026 by the SlopCraft authors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+                          ----------------------------
+
+The grant above covers the source code in this repository (SPDX-License-Identifier: 0BSD).
+
+It does NOT cover, and this repository does not contain, any Minecraft code or
+assets. SlopCraft is an independent reimplementation of the Minecraft Java
+Edition 1.12.2 client; it reads the game files you already own, which remain
+subject to Mojang's own terms. The directories 1.12.2/, assets/, libraries/,
+resources/ and tools/ hold those files and third-party toolchains and are
+excluded from the repository (see .gitignore).
+
+One source file contains code ported from a third-party project, which carries
+the original authors' terms in addition to the grant above. The client also
+requires four system libraries, which it links but does not contain. See NOTICE.

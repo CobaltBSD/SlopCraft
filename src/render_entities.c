@@ -78,12 +78,26 @@ const BakedModel *item_model_for(const ItemStack *st, Entity *holder, World *wor
 int  item_has_effect(const ItemStack *st);          /* render_glint.c */
 void render_item_glint(const BakedModel *m);
 
+/* RenderItem.isThereOneNegativeScale */
+static int one_negative_scale(const float *d) { return (d[6] < 0.0f) ^ (d[7] < 0.0f) ^ (d[8] < 0.0f); }
+
 static void render_item_model_side(const ItemStack *st, Entity *holder, World *w, int slot, float bright, int left) {
     const BakedModel *m = item_model_for(st, holder, w);
     if (!m) return;
+    /* ItemCameraTransforms.getTransform: the left hand has entries of its own, parsed from the model with a fall
+     * back to the right-hand ones. applyTransformSide only negates translate X and rotate Y/Z on top of that; it
+     * never mirrors, so block/block.json's firstperson_lefthand [0,225,0] becomes +135 degrees rather than the -45
+     * that negating the right-hand entry would give. */
+    int xf = !left ? slot
+           : slot == XFS_THIRD_PERSON ? XFS_THIRD_PERSON_LEFT
+           : slot == XFS_FIRST_PERSON ? XFS_FIRST_PERSON_LEFT : slot;
     glPushMatrix();
-    apply_display(m, slot, left);
-    if (left) glFrontFace(GL_CW);
+    apply_display(m, xf, left);
+    /* RenderItem.renderItemModel flips the cull face for a transform with an odd number of negative scales - not
+     * for the left hand. Flipping the winding per hand drew the off-hand model back faces only, which reads as a
+     * mirrored texture. */
+    int flip = m->has_display[xf] && one_negative_scale(m->display[xf]);
+    if (flip) glCullFace(GL_FRONT);
     glTranslatef(-0.5f, -0.5f, -0.5f);
     if (m->builtin == 1) {
         render_item_stack_builtin(st, slot);
@@ -92,7 +106,7 @@ static void render_item_model_side(const ItemStack *st, Entity *holder, World *w
         blockrender_item_model(m, st->id, st->damage, bright);
         if (item_has_effect(st)) render_item_glint(m);
     }
-    if (left) glFrontFace(GL_CCW);
+    if (flip) glCullFace(GL_BACK);
     glPopMatrix();
 }
 

@@ -37,13 +37,12 @@ typedef struct AdvCriterion {
     char *name;
     AdvTrigger trigger;
     AdvConditions *cond;
-    int obtained;              /* progress of the local player */
-    int64_t obtained_time;     /* unix seconds */
 } AdvCriterion;
 
 typedef struct Advancement Advancement;
 struct Advancement {
     char id[112];              /* "minecraft:story/root" */
+    int crit_base;             /* index of criteria[0] in a PlayerAdvancements (advancements.c) */
     Advancement *parent;
     Advancement **children;
     int child_count;
@@ -116,6 +115,32 @@ void adv_recipe_book_clear(void);
 void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *ids, int n, const int *shown, int m);
 
 /* ---------------------------------------------------------------- session */
+/* ---- the progress and recipe book of a player the integrated / dedicated server serves ----
+ * advancements.c keeps one PlayerAdvancements and one RecipeBookServer for the local client (which the
+ * GuiScreenAdvancements and GuiRecipeBook read) and one of each per served player, hung off that player's
+ * ServerProgress (server.h).  Every trigger picks the set from the Player it is given, so the two never meet. */
+void advancements_tick_player(Player *p);             /* the per-tick triggers, for one served player */
+void adv_player_free(void *progress);                 /* ServerProgress teardown (server_players.c) */
+void adv_recipe_book_player_free(void *book);
+int  adv_player_load(Player *p, const char *path);    /* <world>/advancements/<uuid>.json */
+int  adv_player_save(Player *p, const char *path);
+int  adv_player_dirty(Player *p);
+/* the SPacketAdvancementInfo / SPacketRecipeBook views of a served player (server_send.c walks these) */
+int  adv_player_obtained(Player *p, const Advancement *a, int criterion, int64_t *when);
+int  adv_player_is_done(Player *p, const Advancement *a);
+int  adv_player_has_progress(Player *p, const Advancement *a);
+/* RecipeBookServer of a served player: the same four calls the local book answers, for one Player */
+int  adv_player_recipe_unlocked(Player *p, const char *recipe);
+int  adv_player_recipe_is_new(Player *p, const char *recipe);
+void adv_player_recipe_mark_seen(Player *p, const char *recipe);
+void adv_player_recipe_book_settings(Player *p, int gui_open, int filtering);
+int  adv_player_recipe_book_gui_open(Player *p);
+int  adv_player_recipe_book_filtering(Player *p);
+Nbt *adv_player_recipe_book_write(Player *p, const char *name);
+void adv_player_recipe_book_read(Player *p, const Nbt *tag);
+/* the recipes unlocked since the last call, for SPacketRecipeBook ADD (PlayerAdvancements / RecipeBookServer) */
+int  adv_player_take_new_recipes(Player *p, char ***names);
+
 void advancements_load(Game *g);       /* <world>/advancements/<uuid>.json; resets progress first */
 void advancements_save(Game *g);       /* no-op for read-only / remote worlds or without a world dir */
 void advancements_tick(Game *g);       /* tick, location (every 20 ticks), inventory hash, enter_block, effects,

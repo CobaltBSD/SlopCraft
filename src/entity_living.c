@@ -1554,7 +1554,7 @@ void living_elytra_sound_tick(Entity *e) {
     if (lv->elytra_sound_time < 20) vol = 0.0f;
     else if (lv->elytra_sound_time < 40) vol = (float)((double)vol * ((double)(lv->elytra_sound_time - 20) / 20.0));
     float pitch = vol > 0.8f ? 1.0f + (vol - 0.8f) : 1.0f;
-    moving_sound_update(&lv->elytra_sound, "item.elytra.flying", SC_PLAYERS, e->posX, e->posY, e->posZ, vol, pitch, 1);
+    moving_sound_update(e->world, &lv->elytra_sound, "item.elytra.flying", SC_PLAYERS, e->posX, e->posY, e->posZ, vol, pitch, 1);
 }
 
 void living_tick(Entity *e) {

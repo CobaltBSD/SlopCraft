@@ -6,7 +6,8 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_gen.exe tests/test_gen.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
  *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c && ./build/test_gen.exe
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c \
+ *     -Itools/deps/include -Ltools/deps/lib -lz && ./build/test_gen.exe
  *   (datafix.c: templates go through the STRUCTURE data fixer like TemplateManager.readTemplateFromStream)
  * The structure section reads templates from the imported default resources (resources/assets/...) when present. */
 #include "../src/gen.h"
@@ -118,6 +119,7 @@ static void fake_heightmap(Chunk *c) {
 Chunk *world_get_chunk(World *w, int cx, int cz) {
     Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
     if (c) return c;
+    gen_warm_structures(w->generator, w, cx, cz);   /* as world.c does: the structure half runs before generation */
     c = gen_generate_chunk(w->generator, w, cx, cz);
     chunks_generated++;
     c->loaded = 1;
@@ -148,6 +150,7 @@ int world_set_state(World *w, int x, int y, int z, BState s, int flags) {
 }
 
 void world_check_light(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; }
+void world_chunk_set_skylight_updated(World *w, Chunk *c) { (void)w; (void)c; }
 
 int world_get_height(World *w, int x, int z) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
@@ -274,6 +277,7 @@ static void sio_run(World *w, int dim, const char *name, int ccx, int ccz, int R
     w->generator = g;
     w->dimension = dim;
     nspawned = 0;
+    gen_warm_structures(g, w, ccx, ccz);   /* the structure half of generateChunk (world.c does this too) */
     Chunk *c = gen_generate_chunk(g, w, ccx, ccz);
     for (int s = 0; s < 16; s++) free(c->sections[s]);
     nbt_free(c->tile_entities_nbt);
@@ -295,6 +299,108 @@ static void sio_run(World *w, int dim, const char *name, int ccx, int ccz, int R
     world_reset();
     gen_destroy(g);
     w->dimension = 0;
+}
+
+/* ------------------------------------------------------------------ oracle taken from real vanilla 1.12.2 saves
+ * Every row below was read out of a region file the vanilla 1.12.2 client wrote (the worlds under 1.12.2/saves),
+ * with tools/genverify.c --emit-oracle. Only the two things a saved chunk records that nothing after generation
+ * can change are pinned:
+ *   biome_hash    Chunk.blockBiomeArray, written once by ChunkGenerator*.generateChunk and never again
+ *   bedrock_hash  which of the 256*5 cells at y 0..4 are bedrock. Biome.generateBiomeTerrain draws
+ *                 rand.nextInt(5) per column per y from the chunk-seeded Random, and nothing in populate
+ *                 replaces bedrock, so this pins the terrain Random's seeding and the bedrock pass.
+ * Both are reproducible from gen_provider_biomes / gen_generate_chunk, so no populate is needed and no
+ * world-simulation effect (fluid flow, falling blocks, leaf decay) can reach them.
+ * tools/genverify.c verified these over the whole of those worlds: 2.2 million biome cells and 6.1 million
+ * bedrock candidates matched vanilla exactly. A change to the biome layer stack, the noise field's chunk seeding
+ * or the surface builder moves one of these hashes. */
+typedef struct { int64_t seed; int dim, cx, cz; uint32_t biome_hash, bedrock_hash; } VanillaChunk;
+static const VanillaChunk VANILLA[] = {
+    {7490535728224015589LL, 0, 0, 0, 0x59e88dc5u, 0xe9889681u},
+    {7490535728224015589LL, 0, 19, 6, 0xf0a352c5u, 0x8f672dd8u},
+    {7490535728224015589LL, 0, 6, 13, 0xbda3695bu, 0x500fd4e8u},
+    {7490535728224015589LL, 0, 25, 19, 0x2f7815c5u, 0xfc80849du},
+    {7490535728224015589LL, 0, 12, 26, 0x37091ac5u, 0x2fd3f17bu},
+    {7490535728224015589LL, 0, 31, -16, 0x2f7815c5u, 0x40e3bf8bu},
+    {7490535728224015589LL, 0, 18, -9, 0x640c65b9u, 0xede7ce4au},
+    {7490535728224015589LL, 0, 5, -2, 0x1fffae25u, 0xe0dc2288u},
+    /* (seed 444526517861560597 chunk 8,10 is deliberately not here: a dungeon's WorldGenDungeons.setBlockToAir
+     * carved into its bedrock layer during populate, so its saved mask is not pure terrain any more. When adding
+     * rows from --emit-oracle, drop any that fail here for that reason rather than "fixing" the generator.) */
+    {444526517861560597LL, 0, 9, 12, 0x78d762c5u, 0xe451962eu},
+    {444526517861560597LL, 0, 13, 13, 0x37d9e539u, 0x4e48fcd6u},
+    {-629113658467158560LL, 0, 0, 0, 0x083236d3u, 0x745ba9cbu},
+    {-629113658467158560LL, 0, 6, 13, 0x7d419dc5u, 0x76682067u},
+    {-629113658467158560LL, 0, 13, 26, 0x7d419dc5u, 0xa834581cu},
+    {-629113658467158560LL, 0, 18, -10, 0xbdc4a4c7u, 0x685a2510u},
+    {7490535728224015589LL, -1, 0, 0, 0x614891c5u, 0x589b750du},
+    {7490535728224015589LL, -1, 5, 9, 0x614891c5u, 0x0252d425u},
+    {7490535728224015589LL, -1, 0, -4, 0x614891c5u, 0xad11775au},
+    {7490535728224015589LL, 1, 0, 0, 0x40ebc2c5u, 0x09d6a1c5u},
+    {7490535728224015589LL, 1, 0, -11, 0x40ebc2c5u, 0x09d6a1c5u},
+    {7490535728224015589LL, 1, -14, 11, 0x40ebc2c5u, 0x09d6a1c5u},
+};
+
+static uint32_t fnv1a(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    while (n--) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+
+static void test_vanilla_oracle(World *w) {
+    int n = (int)(sizeof VANILLA / sizeof VANILLA[0]);
+    int bad_biome = 0, bad_bedrock = 0;
+    uint32_t sweep = 0;
+    for (int i = 0; i < n; i++) {
+        const VanillaChunk *v = &VANILLA[i];
+        ChunkGenerator *g = gen_create("default", "", v->seed, v->dim, 1);
+        w->generator = g;
+        w->dimension = v->dim;
+        w->has_sky_light = v->dim == 0;
+        w->info.seed = v->seed;
+        /* BiomeProvider.getBiomes: the same call ChunkGenerator*.generateChunk makes for Chunk.setBiomeArray */
+        int mine[256];
+        uint8_t biomes[256];
+        gen_provider_biomes(g, v->cx * 16, v->cz * 16, 16, 16, mine);
+        for (int j = 0; j < 256; j++) biomes[j] = (uint8_t)mine[j];
+        uint32_t bh = fnv1a(biomes, 256);
+        /* as world.c does: the structure half of generateChunk runs first, and a structure piece can cut into the
+         * bedrock layer, so the bedrock mask only matches vanilla's with the structures in place */
+        gen_warm_structures(g, w, v->cx, v->cz);
+        Chunk *c = gen_generate_chunk(g, w, v->cx, v->cz);
+        uint8_t bed[256 * 5];
+        for (int y = 0; y < 5; y++)
+            for (int j = 0; j < 256; j++)
+                bed[y * 256 + j] = (chunk_block(c, j & 15, y, j >> 4) >> 4) == B_BEDROCK;
+        uint32_t rh = fnv1a(bed, sizeof bed);
+        if (bh != v->biome_hash) {
+            bad_biome++;
+            printf("  vanilla oracle: seed %lld dim %d chunk %d,%d biomes %08x, vanilla %08x\n",
+                   (long long)v->seed, v->dim, v->cx, v->cz, bh, v->biome_hash);
+        }
+        if (rh != v->bedrock_hash) {
+            bad_bedrock++;
+            printf("  vanilla oracle: seed %lld dim %d chunk %d,%d bedrock %08x, vanilla %08x\n",
+                   (long long)v->seed, v->dim, v->cx, v->cz, rh, v->bedrock_hash);
+        }
+        sweep = sweep * 31u + chunk_hash(c);
+        for (int s = 0; s < 16; s++) free(c->sections[s]);
+        nbt_free(c->tile_entities_nbt);
+        free(c);
+        world_reset();
+        gen_destroy(g);
+    }
+    w->dimension = 0;
+    w->has_sky_light = 1;
+    printf("vanilla oracle: %d saved chunks, biome arrays wrong %d, bedrock wrong %d, terrain sweep %08x\n", n,
+           bad_biome, bad_bedrock, sweep);
+    CHECK(bad_biome == 0);
+    CHECK(bad_bedrock == 0);
+    /* The whole unpopulated terrain of those 20 chunks, over three real seeds and all three dimensions. The
+     * hashes above only cover biomes and bedrock; this catches any other change to the noise field, the surface
+     * builder, the carvers or the structure pieces written into the primer. Re-pin it deliberately, and only
+     * after tools/genverify.c still reports the same numbers against 1.12.2/saves. */
+    CHECK(sweep == 0x3ab23d28u);
 }
 
 static void test_structure_io(World *w) {
@@ -888,6 +994,9 @@ int main(void) {
         gen_destroy(g);
         w->dimension = 0;
     }
+
+    /* ---- the same chunks vanilla 1.12.2 itself generated (tools/genverify.c) ---- */
+    test_vanilla_oracle(w);
 
     /* ---- structure starts saved to and read from <world>/data/<Name>.dat ---- */
     test_structure_io(w);

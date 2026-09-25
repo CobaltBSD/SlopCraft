@@ -24,9 +24,10 @@ typedef struct BakedModel {
     uint8_t ambient_occlusion;
     uint8_t gui_3d;
     uint16_t particle_sprite;
-    /* item display transforms (ItemCameraTransforms): gui, ground, fixed, thirdperson_right, firstperson_right, head */
-    float display[6][9];     /* rotation xyz, translation xyz, scale xyz */
-    uint8_t has_display[6];
+    /* item display transforms (ItemCameraTransforms), in render_mobs.h's XFS_ order: gui, ground, fixed,
+     * thirdperson_right, firstperson_right, head, thirdperson_left, firstperson_left */
+    float display[8][9];     /* rotation xyz, translation xyz, scale xyz */
+    uint8_t has_display[8];
     int builtin;             /* builtin/entity or builtin/generated */
 } BakedModel;
 
@@ -61,8 +62,12 @@ extern TextureAtlas g_block_atlas;
 
 /* Loads blockstates for all registered blocks, all referenced models, builds the atlas.
  * Call after blocks_init() and assets_init(). Does not require a GL context; upload separately. */
+/* TextureMap.setMipmapLevels: the level feeds the Stitcher's padding, so it must be set before models_init and a
+ * change to it needs a fresh stitch, not just another upload. */
+void models_set_mipmap_levels(int levels);
 int  models_init(void);
-void models_upload_atlas(int mipmap_levels);      /* requires GL context */
+/* Requires a GL context, and must follow models_init: the atlas bitmap is released once it has been uploaded. */
+void models_upload_atlas(int mipmap_levels);
 void models_atlas_no_mipmap(void);                /* setBlurMipmap(false, false) on the atlas (binds it) */
 void models_restore_atlas_filter(void);           /* restoreLastBlurMipmap (binds the atlas) */
 void models_tick_animations(void);
@@ -82,6 +87,8 @@ int  models_get_for_state(BState actual, int x, int y, int z, const BakedModel *
 const BakedModel *models_get_item(int item_id, int damage);
 /* item model name for (item id, damage): installed by item_models.c (RenderItem.registerItems table) */
 void models_set_item_name_resolver(const char *(*fn)(int item_id, int damage));
+/* the same for a mod item, asked only when the table above has no answer: installed by mods.c, NULL otherwise */
+void models_set_mod_item_name_resolver(const char *(*fn)(int item_id, int damage));
 const Sprite *models_sprite(int index);
 int  models_find_sprite(const char *name);        /* "blocks/water_still" -> index or -1 */
 const Sprite *models_missing_sprite(void);

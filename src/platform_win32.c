@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "platform.h"
+#include "assets.h"
 #include "util.h"
 
 #ifndef WM_MOUSEHWHEEL
@@ -70,10 +71,30 @@ static struct {
 
     char *clip_buf;
     size_t clip_cap;
+
+    HICON icon_big, icon_small;   /* owned: destroyed in plat_shutdown */
 } W;
 
 static const WCHAR CLASS_NAME[] = L"SlopCraftWindowClass";
 static LARGE_INTEGER qpc_freq, qpc_start;   /* outside W: survives plat_init reset */
+
+/* This backend is the windowed one; src/platform_headless.c is the build that answers 1 (see platform.h). */
+int plat_is_headless(void) { return 0; }
+
+/* --no-show: a real WGL window and a real hardware GL context, with nothing on the user's screen.
+ *
+ * The headless build (make headless) has no GL at all and the terminal build (make tty) goes through Mesa's EGL
+ * into a pbuffer, so neither can measure what the machine's own driver does with a frame - and on Windows a WGL
+ * context needs a window to be made current against. A window created without WS_VISIBLE, given WS_EX_TOOLWINDOW
+ * so it cannot appear in the task bar or the Alt+Tab list, never shown and never given the foreground, satisfies
+ * WGL without taking the screen or the keyboard from whoever is using the machine. The mouse is never grabbed and
+ * the cursor is never clipped, for the same reason.
+ *
+ * This is for benchmarking and for automated runs only, and is off unless --no-show is passed. A window that is
+ * not on screen cannot be interacted with, so a run that uses it wants --script and --frames. */
+static int W_no_show;
+void plat_set_no_show(int on) { W_no_show = on ? 1 : 0; }
+static int plat_no_show(void) { return W_no_show; }
 
 /* ------------------------------------------------------------------ events */
 
@@ -140,10 +161,12 @@ static void release_all_input(void) {
 
 /* ------------------------------------------------------------- mouse grab */
 
+static int plat_no_show(void);
+
 static void apply_clip(void) {
     RECT r;
     POINT tl, br;
-    if (!W.hwnd) return;
+    if (!W.hwnd || plat_no_show()) return;   /* --no-show never confines the cursor */
     if (W.grabbed && W.focused) {
         GetClientRect(W.hwnd, &r);
         tl.x = r.left; tl.y = r.top;
@@ -413,12 +436,105 @@ static void lookup_swap_interval(void) {
     if (!W.swap_interval) log_warn("platform: WGL_EXT_swap_control unavailable, vsync cannot be changed");
 }
 
+/* ---- window icon ---- */
+
+/* A 32-bit icon from straight RGBA8 rows, top row first. The AND mask is all zero: with an alpha channel Windows
+ * composites by alpha and ignores it, but it must exist. */
+static HICON icon_from_rgba(const uint8_t *px, int w, int h) {
+    BITMAPV5HEADER bi;
+    ICONINFO ii;
+    HBITMAP color, mask;
+    HICON icon;
+    void *bits = NULL;
+    uint8_t *dst, *zero;
+    HDC dc;
+    int i, mask_stride = ((w + 15) / 16) * 2;
+
+    memset(&bi, 0, sizeof bi);
+    bi.bV5Size = sizeof bi;
+    bi.bV5Width = w;
+    bi.bV5Height = -h;                      /* top-down, like the PNG */
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+    dc = GetDC(NULL);
+    color = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, dc);
+    if (!color || !bits) return NULL;
+    dst = (uint8_t *)bits;
+    for (i = 0; i < w * h; i++) {            /* RGBA -> BGRA */
+        dst[i * 4 + 0] = px[i * 4 + 2];
+        dst[i * 4 + 1] = px[i * 4 + 1];
+        dst[i * 4 + 2] = px[i * 4 + 0];
+        dst[i * 4 + 3] = px[i * 4 + 3];
+    }
+    zero = (uint8_t *)calloc((size_t)mask_stride * h, 1);
+    mask = zero ? CreateBitmap(w, h, 1, 1, zero) : NULL;
+    free(zero);
+    if (!mask) { DeleteObject(color); return NULL; }
+    memset(&ii, 0, sizeof ii);
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask;
+    ii.hbmColor = color;
+    icon = CreateIconIndirect(&ii);
+    DeleteObject(mask);
+    DeleteObject(color);
+    return icon;
+}
+
+/* One of vanilla's window icons, decoded from the asset index; NULL when it is missing or not size x size. */
+static HICON icon_from_asset(const char *key, int size) {
+    size_t len = 0;
+    int w = 0, h = 0;
+    HICON icon = NULL;
+    uint8_t *data = assets_load_index_object(key, &len);
+    uint8_t *px = data ? png_decode(data, len, &w, &h) : NULL;
+    if (px && w == size && h == size) icon = icon_from_rgba(px, w, h);
+    free(px);
+    free(data);
+    return icon;
+}
+
+/* Minecraft.setWindowIcon: Display.setIcon with icons/icon_16x16.png and icons/icon_32x32.png from the default
+ * resource pack's asset index, which LWJGL hands to Windows as the small (title bar) and big (taskbar, Alt+Tab)
+ * icons. Vanilla leaves the default icon when either file is missing; here the executable's own icon resource (id 1,
+ * src/slopcraft.rc, made from the same PNGs at build time) comes first, then the stock application icon. */
+static void load_window_icons(void) {
+    HICON big = icon_from_asset("icons/icon_32x32.png", 32);
+    HICON small = icon_from_asset("icons/icon_16x16.png", 16);
+    if (!big || !small) {
+        if (big) DestroyIcon(big);
+        if (small) DestroyIcon(small);
+        big = (HICON)LoadImageW(W.inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+        small = (HICON)LoadImageW(W.inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+        if (!big || !small) {
+            if (big) DestroyIcon(big);
+            if (small) DestroyIcon(small);
+            big = small = NULL;
+            log_info("platform: no window icon (icons/icon_16x16.png and icon_32x32.png are not in the asset index)");
+        }
+    }
+    W.icon_big = big;
+    W.icon_small = small;
+}
+
+static void free_window_icons(void) {
+    if (W.icon_big) { DestroyIcon(W.icon_big); W.icon_big = NULL; }
+    if (W.icon_small) { DestroyIcon(W.icon_small); W.icon_small = NULL; }
+}
+
 int plat_init(const char *title, int width, int height) {
     WNDCLASSEXW wc;
     PIXELFORMATDESCRIPTOR pfd;
     RECT r;
-    DWORD style = WS_OVERLAPPEDWINDOW;
-    DWORD exstyle = WS_EX_APPWINDOW;
+    DWORD style = W_no_show ? (WS_OVERLAPPEDWINDOW & ~WS_VISIBLE) : WS_OVERLAPPEDWINDOW;
+    DWORD exstyle = W_no_show ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : WS_EX_APPWINDOW;
     WCHAR *wtitle;
     int fmt, x, y, ww, wh;
     RAWINPUTDEVICE rid;
@@ -438,10 +554,13 @@ int plat_init(const char *title, int width, int height) {
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = W.inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    load_window_icons();
+    wc.hIcon = W.icon_big ? W.icon_big : LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wc.hIconSm = W.icon_small;
     wc.lpszClassName = CLASS_NAME;
     if (!RegisterClassExW(&wc)) {
         log_warn("platform: RegisterClassEx failed (%lu)", (unsigned long)GetLastError());
+        free_window_icons();
         return 0;
     }
 
@@ -460,9 +579,14 @@ int plat_init(const char *title, int width, int height) {
     if (!W.hwnd) {
         log_warn("platform: CreateWindowEx failed (%lu)", (unsigned long)GetLastError());
         UnregisterClassW(CLASS_NAME, W.inst);
+        free_window_icons();
         return 0;
     }
     W.hdc = GetDC(W.hwnd);
+    if (W.icon_big) {                       /* the class icons cover this too; WM_SETICON is what LWJGL sends */
+        SendMessageW(W.hwnd, WM_SETICON, ICON_BIG, (LPARAM)W.icon_big);
+        SendMessageW(W.hwnd, WM_SETICON, ICON_SMALL, (LPARAM)W.icon_small);
+    }
 
     memset(&pfd, 0, sizeof pfd);
     pfd.nSize = sizeof pfd;
@@ -494,18 +618,28 @@ int plat_init(const char *title, int width, int height) {
 
     lookup_swap_interval();
 
-    /* raw mouse input for grabbed mouse look */
-    rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
-    rid.usUsage = HID_USAGE_GENERIC_MOUSE;
-    rid.dwFlags = 0;
-    rid.hwndTarget = W.hwnd;
-    if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
-        log_warn("platform: RegisterRawInputDevices failed (%lu)", (unsigned long)GetLastError());
+    /* raw mouse input for grabbed mouse look; --no-show never grabs, so it never asks for it either */
+    if (!W_no_show) {
+        rid.usUsagePage = HID_USAGE_PAGE_GENERIC;
+        rid.usUsage = HID_USAGE_GENERIC_MOUSE;
+        rid.dwFlags = 0;
+        rid.hwndTarget = W.hwnd;
+        if (!RegisterRawInputDevices(&rid, 1, sizeof rid))
+            log_warn("platform: RegisterRawInputDevices failed (%lu)", (unsigned long)GetLastError());
+    }
 
     GetClientRect(W.hwnd, &r);
     W.width = r.right - r.left;
     W.height = r.bottom - r.top;
 
+    if (W_no_show) {
+        /* Never shown, never fronted, never focused. The client still believes it has focus so that a scripted
+         * run behaves exactly as an on-screen one does - it is the window manager that is being kept out of it,
+         * not the game. */
+        log_info("platform: --no-show: the window is created but never displayed or focused");
+        set_focus(1);
+        return 1;
+    }
     ShowWindow(W.hwnd, SW_SHOW);
     UpdateWindow(W.hwnd);
     SetForegroundWindow(W.hwnd);
@@ -532,6 +666,7 @@ void plat_shutdown(void) {
     if (W.hdc && W.hwnd) { ReleaseDC(W.hwnd, W.hdc); W.hdc = NULL; }
     if (W.hwnd) { DestroyWindow(W.hwnd); W.hwnd = NULL; }
     if (W.inst) { UnregisterClassW(CLASS_NAME, W.inst); W.inst = NULL; }
+    free_window_icons();
     if (W.timer_period_set) { timeEndPeriod(1); W.timer_period_set = 0; }
     free(W.clip_buf);
     W.clip_buf = NULL;
@@ -560,6 +695,11 @@ static void pump_messages(void) {
         recenter_cursor();
     }
 }
+
+/* Injected input belongs to the headless build (platform_headless.c). Here there is a real keyboard and a real
+ * pointer to read, and mixing synthetic events into their state would only make the two disagree. */
+void plat_inject_event(const Event *e) { (void)e; }
+void plat_inject_mouse(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; }
 
 int plat_poll_event(Event *ev) {
     if (W.q_count == 0 && !W.pumped) {
@@ -642,6 +782,7 @@ void plat_get_mouse(int *x, int *y) {
 
 void plat_grab_mouse(int grab) {
     grab = grab ? 1 : 0;
+    if (W_no_show) return;      /* an off-screen window must not take the cursor away from the desktop */
     if (!W.hwnd || grab == W.grabbed) return;
     W.grabbed = grab;
     W.raw_dx = W.raw_dy = 0;

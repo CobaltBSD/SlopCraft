@@ -1,0 +1,7 @@
+{
+    "id": "examplemod",
+    "name": "Example Mod",
+    "version": "1.0.0",
+    "description": "A block and an item, with their textures, models and names - the smallest complete mod.",
+    "entry": "init.lua"
+}

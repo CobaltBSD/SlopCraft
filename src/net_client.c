@@ -202,6 +202,7 @@ void net_set_username(const char *name) {
 }
 
 int net_active(void) { return g_net.state != NET_IDLE; }
+int net_is_local(void) { return g_net.state != NET_IDLE && g_net.local; }
 int net_in_play(void) { return g_net.state == NET_PLAY && g_net.game && g_net.game->world; }
 
 int net_player_ready(void) {
@@ -237,6 +238,7 @@ static void destroy_world(Game *g, World *w, int free_player) {
     if (g_net_hooks.world_destroying) g_net_hooks.world_destroying(g, w);
     Player *p = g->player;
     if (p && p->e.world == w) world_remove_entity_ptr(w, &p->e);
+    maps_free(w);               /* the WorldClient's own MapStorage: whatever SPacketMaps put there */
     world_free_entities(w);
     world_close(w);
     if (g->world == w) g->world = NULL;
@@ -262,6 +264,13 @@ static void clear_window(void) {
 }
 
 static void profile_names_clear(void);
+/* Everything a new SPacketJoinGame starts over. g_net.local is deliberately not in here: it says which transport
+ * this connection uses (Minecraft.isIntegratedServerRunning, not a per-session value), and a Join Game packet
+ * arrives on the loopback pipe too - once at login and again on every respawn and dimension change. Clearing it
+ * here made net_is_local() false for the whole of single player, and with it the pause menu's "Save and Quit to
+ * Title" became "Disconnect" (leaving the integrated server running with the world unsaved and showing the server
+ * list), "Open to LAN" greyed out, and Minecraft.isGamePaused false so the pause screen no longer paused the
+ * game. net_client_start / net_client_start_local set it and net_disconnect clears it. */
 static void reset_session_state(void) {
     clear_window();
     profile_names_clear();
@@ -301,6 +310,7 @@ int net_client_start(Game *g, const char *host, int port, const char *username) 
     if (g_net.state != NET_IDLE) net_disconnect(g, NULL);
     reset_session_state();
     g_net.game = g;
+    g_net.local = 0;                   /* a real server: not Minecraft.isIntegratedServerRunning */
     snprintf(g_net.host, sizeof g_net.host, "%s", host);
     g_net.port = port > 0 ? port : NET_DEFAULT_PORT;
     if (username) net_set_username(username);
@@ -313,6 +323,46 @@ int net_client_start(Game *g, const char *host, int port, const char *username) 
     g_net.state_time = net_time();
     log_info("net: connecting to %s, %d as %s", g_net.host, g_net.port, g_net.username);
     set_status(g, tr("connect.connecting", "Connecting to the server..."));
+    return 1;
+}
+
+/* NetworkManager.provideLocalClient / NetworkSystem.addLocalEndpoint: no connector, no socket, no compression and
+ * no encryption - the handshake and login are the ordinary ones, straight into the pipe the server accepted.
+ * server_accept_local arrives as a pointer the integrated server installs when it starts, the way net_translate
+ * and net_score_lookup are installed: the client half links and is tested without the server. */
+int (*net_local_endpoint)(NetConn *client, char *err, size_t errlen);
+
+int net_client_start_local(Game *g, const char *username) {
+    if (g_net.state != NET_IDLE) net_disconnect(g, NULL);
+    reset_session_state();
+    g_net.game = g;
+    g_net.local = 1;
+    snprintf(g_net.host, sizeof g_net.host, "local");
+    g_net.port = 0;
+    if (username && username[0]) net_set_username(username);
+    else if (!g_net.username[0]) net_set_username("Player");
+    memset(&g_net.conn, 0, sizeof g_net.conn);
+    g_net.conn.sock = NET_INVALID_SOCKET;
+    g_net.conn.compression = -1;
+    char err[256] = "no integrated server";
+    if (!net_local_endpoint || net_local_endpoint(&g_net.conn, err, sizeof err) != 0) {
+        log_warn("net: the integrated server refused the loopback connection: %s", err);
+        g_net.local = 0;
+        return 0;
+    }
+    net_score_lookup = score_lookup;
+    g_net.state = NET_LOGIN;
+    g_net.state_time = g_net.last_packet_time = net_time();
+    log_info("net: joining the integrated server as %s", g_net.username);
+    Buf b = {0};
+    pw_varint(&b, NET_PROTOCOL_VERSION);
+    pw_string(&b, g_net.host);
+    pw_i16(&b, g_net.port);
+    pw_varint(&b, 2);
+    send_packet(0x00, &b);
+    b = (Buf){0};
+    pw_string(&b, g_net.username);
+    send_packet(LOGIN_C_START, &b);
     return 1;
 }
 
@@ -329,6 +379,7 @@ void net_disconnect(Game *g, const char *reason) {
     else log_info("net: disconnected");
     if (g && g->world && g->world->is_remote) destroy_world(g, g->world, 1);
     reset_session_state();
+    g_net.local = 0;                   /* the session is over; the next one says what it is */
     if (reason && g && g_net_hooks.disconnected) g_net_hooks.disconnected(g, reason);
 }
 
@@ -537,6 +588,9 @@ static void handle_chunk_data(Game *g, PRead *r) {
     if (cr.err) log_warn("net: malformed chunk data for %d,%d", cx, cz);
     c->terrain_populated = 1;
     c->light_populated = 1;
+    /* handleChunkData: chunk.resetRelightChecks() for a partial chunk or outside WorldProviderSurface; the client's
+     * WorldClient.updateBlocks sweep (world_client_update_blocks) then relights it */
+    if (!full || w->dimension != 0) c->queued_light_checks = 0;
     c->is_modified = 0;
     c->loaded = 1;
     chunk_height_map(c);

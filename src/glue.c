@@ -55,7 +55,13 @@ void player_open_sign_editor(Entity *e, int x, int y, int z) {
     if (p && g_client_hooks.open_sign_editor) g_client_hooks.open_sign_editor(g_client_hooks.ctx, p, x, y, z);
 }
 
+/* Entity.changeDimension. A player served by the integrated or dedicated server is moved by the server itself
+ * (PlayerList.changePlayerDimension); the host of a LAN world and a pure single-player session fall through to
+ * the client hook, which is dimension.c's game_change_dimension. */
+int server_queue_dimension_change(Entity *e, int dim);   /* server_players.c: 1 when the server took it */
+
 void entity_change_dimension(Entity *e, int dim) {
+    if (server_queue_dimension_change(e, dim)) return;
     if (g_client_hooks.change_dimension) g_client_hooks.change_dimension(g_client_hooks.ctx, e, dim);
 }
 

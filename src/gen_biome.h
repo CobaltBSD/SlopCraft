@@ -139,7 +139,9 @@ static inline uint16_t primer_get(const Primer *p, int x, int y, int z) { return
 static inline void primer_set(Primer *p, int x, int y, int z, uint16_t v) { p->data[(x << 12) | (z << 8) | y] = v; }
 
 /* Biome.genTerrainBlocks (mutates the biome's top/filler like Java). */
-void biome_gen_terrain_blocks(int id, int64_t world_seed, int sea_level, JRandom *rand, Primer *p, int x, int z, double noise);
+void biome_gen_terrain_blocks(ChunkGenerator *g, int id, int64_t world_seed, int sea_level, JRandom *rand, Primer *p, int x, int z, double noise);
+void biome_surface_init(ChunkGenerator *g);   /* fill g->surf from the registry defaults (gen_create) */
+void biome_surface_free(ChunkGenerator *g);   /* release g->mesa (gen_destroy) */
 
 /* ---- GenLayer stack (gen_layer.c) ---- */
 typedef struct LayerStack LayerStack;
@@ -269,6 +271,15 @@ typedef struct HellGen HellGen;
 typedef struct EndGen EndGen;
 typedef struct StructGen StructGen;
 
+/* Biome.topBlock / Biome.fillerBlock are instance fields that genTerrainBlocks writes (BiomeHills, BiomeTaiga,
+ * BiomeSavanna) and that MapGenCaves.digBlock / the decorators read back afterwards - so the write has to stay
+ * visible, but it must not be shared between generators. Each ChunkGenerator carries its own copy of the two
+ * mutable fields, seeded from the registry defaults; the global gen_biomes table is now read-only at run time.
+ * BiomeMesa's lazily built bands and pillar noise (mesa[]) move here for the same reason: they are Java instance
+ * fields whose rebuild deliberately depends on the PREVIOUS worldSeed the instance saw. */
+typedef struct { uint16_t top, filler; } BiomeSurface;
+typedef struct MesaState MesaState;
+
 struct ChunkGenerator {
     int kind, world_type, dimension, map_features;
     int64_t seed;
@@ -287,6 +298,8 @@ struct ChunkGenerator {
     EndGen *end;
     StructGen *structs;
     int spawn_x, spawn_y, spawn_z;  /* World.getSpawnPoint (used by the void biome decorator) */
+    BiomeSurface surf[256];         /* per-instance Biome.topBlock / fillerBlock (see above) */
+    MesaState *mesa[256];           /* per-instance BiomeMesa state, allocated on first use of that biome */
 };
 
 

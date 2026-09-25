@@ -71,6 +71,8 @@ static void locks_init(void) {
     locks_ready = 1;
 }
 
+void region_prewarm(void) { locks_init(); }   /* force the mutex/cond init on the caller's thread */
+
 static void region_free(RegionFile *r) {
     if (!r) return;
     if (r->f) fclose(r->f);
@@ -296,13 +298,14 @@ Nbt *region_read_chunk(const char *region_dir, int cx, int cz) {
         free(q);
         return t;
     }
-    mutex_lock(&files_lock);
-    Nbt *t = region_read_from_file(region_dir, cx, cz);
-    mutex_unlock(&files_lock);
-    return t;
+    return region_read_from_file(region_dir, cx, cz);
 }
 
-static Nbt *region_read_from_file(const char *region_dir, int cx, int cz) {
+/* The compressed bytes of a chunk, with files_lock held: everything that needs the open region file and nothing
+ * else. Decompressing them and parsing the NBT is by far the larger half of a read and needs no open file at all,
+ * so it is left to the caller and done with the lock dropped: a read then blocks the writer thread (and anything
+ * else reading) for the fread rather than for its whole length. *fmt is 1 gzip, 2 zlib. */
+static uint8_t *region_read_compressed(const char *region_dir, int cx, int cz, size_t *len, int *fmt) {
     RegionFile *r = region_get(region_dir, region_dir_coord(cx), region_dir_coord(cz), 0);
     if (!r) return NULL;
     int idx = (cx & 31) + (cz & 31) * 32;
@@ -312,15 +315,28 @@ static Nbt *region_read_from_file(const char *region_dir, int cx, int cz) {
     if (start < 2 || start + count > r->sector_count) return NULL;
     uint8_t head[5];
     if (fseek(r->f, (long)start * SECTOR, SEEK_SET) || fread(head, 1, 5, r->f) != 5) return NULL;
-    int32_t len = be32(head);
-    if (len <= 0 || len > SECTOR * count) return NULL;
-    uint8_t *data = xmalloc((size_t)len);
-    if (fread(data, 1, (size_t)len - 1, r->f) != (size_t)len - 1) { free(data); return NULL; }
+    int32_t n = be32(head);
+    if (n <= 0 || n > SECTOR * count) return NULL;
+    uint8_t *data = xmalloc((size_t)n);
+    if (fread(data, 1, (size_t)n - 1, r->f) != (size_t)n - 1) { free(data); return NULL; }
+    *len = (size_t)n - 1;
+    *fmt = head[4];
+    return data;
+}
+
+/* Takes files_lock itself, for the file read only. */
+static Nbt *region_read_from_file(const char *region_dir, int cx, int cz) {
+    size_t clen;
+    int fmt = 0;
+    mutex_lock(&files_lock);
+    uint8_t *data = region_read_compressed(region_dir, cx, cz, &clen, &fmt);
+    mutex_unlock(&files_lock);
+    if (!data) return NULL;
     size_t ulen;
-    uint8_t *raw = head[4] == 1 ? gzip_decompress(data, (size_t)len - 1, &ulen)
-                 : head[4] == 2 ? zlib_decompress(data, (size_t)len - 1, &ulen) : NULL;
+    uint8_t *raw = fmt == 1 ? gzip_decompress(data, clen, &ulen)
+                 : fmt == 2 ? zlib_decompress(data, clen, &ulen) : NULL;
     free(data);
-    if (!raw) { log_warn("chunk %d,%d in %s is unreadable", cx, cz, r->path); return NULL; }
+    if (!raw) { log_warn("chunk %d,%d in %s is unreadable", cx, cz, region_dir); return NULL; }
     Nbt *t = nbt_parse(raw, ulen);
     free(raw);
     return t;

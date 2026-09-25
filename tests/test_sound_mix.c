@@ -9,7 +9,8 @@
  * Build (Git Bash, project root, Windows):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_sound_mix.exe tests/test_sound_mix.c \
  *     src/sound.c src/vorbis.c src/audio_win32.c src/options.c src/assets.c src/util.c src/zip.c src/compress.c \
- *     src/json.c src/png.c src/nbt.c -lwinmm
+ *     src/json.c src/png.c src/nbt.c -Itools/deps/include -lwinmm \
+ *     -Ltools/deps/lib -lvorbisfile -lvorbis -logg -lpng -lz
  * usage: test_sound_mix [root]   (root holds assets/ like the game) */
 #include "../src/sound.h"
 #include "../src/audio.h"

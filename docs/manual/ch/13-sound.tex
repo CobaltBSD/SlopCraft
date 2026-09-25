@@ -7,8 +7,8 @@
 
 The Java client plays sound through three layers: \java{SoundHandler} and \java{SoundManager} in
 \java{net.\allowbreak minecraft.\allowbreak client.\allowbreak audio}, the paulscode \java{SoundSystem} library with its JOrbis codec, and OpenAL through
-LWJGL. SlopCraft keeps the first layer as a port and replaces the other two with its own code: an Ogg Vorbis decoder
-written from the specification (\src{src/vorbis.c}), a software mixer (\src{src/sound.c}), and a thin output backend
+LWJGL. SlopCraft keeps the first layer as a port and replaces the other two: Xiph's own libvorbisfile behind a
+small memory-buffer API (\src{src/vorbis.c}), a software mixer (\src{src/sound.c}), and a thin output backend
 per operating system. Where OpenAL's behaviour is observable --- the linear distance model, pitch as a playback-rate
 change --- it is reproduced; where it is not reproduced, the difference is listed below.
 
@@ -27,15 +27,15 @@ change --- it is reproduced; where it is not reproduced, the difference is liste
 \src{audio\_win32.c} & Windows: \texttt{waveOut}. \\
 \src{audio\_sndio.c} & OpenBSD and NetBSD, and any system with \texttt{libsndio}: sndio. The primary Unix backend. \\
 \src{audio\_alsa.c} & Other Unix systems: ALSA. \\
-\src{vorbis.c}, \src{vorbis.h} & Ogg container parsing and a Vorbis~I decoder. \\
+\src{vorbis.c}, \src{vorbis.h} & Ogg Vorbis decoding: libvorbisfile over a memory buffer. \\
 \src{soundtype.c} & \java{SoundType}: the volume, pitch and five event names of each block sound type. \\
 \src{gui\_subtitle.c} & \java{GuiSubtitleOverlay}, a sound listener (Chapter~\ref{ch:gui}). \\
 \bottomrule
 \end{longtable}
 
-The backend is chosen at build time. \src{build.sh} and the \texttt{Makefile} build \src{audio\_win32.c} on Windows,
-\src{audio\_sndio.c} on OpenBSD and NetBSD, and \src{audio\_alsa.c} elsewhere; \texttt{make AUDIO=alsa} or
-\texttt{AUDIO=sndio ./build.sh} overrides the choice. The link flags are \texttt{-lwinmm}, \texttt{-lsndio} and
+The backend is chosen at build time. The \texttt{Makefile} builds \src{audio\_win32.c} on Windows,
+\src{audio\_sndio.c} on OpenBSD and NetBSD, and \src{audio\_alsa.c} elsewhere; \texttt{AUDIO=alsa make} or
+\texttt{AUDIO=sndio make} overrides the choice, as does \texttt{make AUDIO\_OBJ=src/audio\_alsa.o ...}. The link flags are \texttt{-lwinmm}, \texttt{-lsndio} and
 \texttt{-lasound} respectively, plus \texttt{-lpthread} on Unix.
 
 \subsection{Threads}
@@ -120,6 +120,17 @@ The world plays a sound through \texttt{world\_play\_sound}, which the game rout
 use their own category (players PLAYERS, living entities as their type says, everything else NEUTRAL). Interface
 sounds use \texttt{sound\_play\_ui}, which is \java{PositionedSoundRecord.getMasterRecord}: category MASTER, volume
 0.25, no attenuation. \texttt{sound\_play\_ex} is the general form, with the attenuation type as a parameter.
+
+\paragraph{The server's range filter.} A vanilla client only hears the world sounds the server bothered to send it.
+\java{World.playSound} goes through \java{ServerWorldEventHandler.\allowbreak{}playSoundToAllNearExcept} to
+\java{PlayerList.\allowbreak{}sendToAllNearExcept}, which sends \java{SPacketSoundEffect} only to players in the same
+dimension closer than $16 \cdot \max(1, \text{volume})$ blocks; \java{playEvent} does the same at a fixed 64 blocks
+with \java{SPacketEffect}, except for the three ids \java{World.playBroadcastSound} sends to everybody --- 1023 (a
+wither spawning), 1028 (the dragon dying) and 1038 (an end portal opening). The world here reports every sound and
+every event to the client half in the same process, so the same two tests are applied at that boundary. Without them
+the ambient and step sounds of far-off mobs took voices out of the 28 available, and the round-robin stealing then
+cut short sounds that mattered --- a totem of undying used after a fall, for one. Interface sounds (category MASTER)
+have no position and are not filtered.
 
 A request goes through the steps of \java{SoundManager.playSound}, in its order:
 
@@ -301,34 +312,34 @@ player. It is not implemented, so the cave sounds never play.
 \section{Subtitles}
 
 The subtitle overlay (\java{GuiSubtitleOverlay}, \src{src/gui\_subtitle.c}) registers as a listener while the ``Show
-Subtitles'' option is on and receives every sound that has a subtitle key. Because the single-player world reports
-every sound, not only the ones a server would send, the overlay applies the server's range itself: a positional sound
-further than $16\cdot\max(1, \text{volume})$ blocks from the player is ignored, as \java{PlayerList.sendToAllNearExcept}
-would never have sent it. The overlay's layout is described in Chapter~\ref{ch:gui}.
+Subtitles'' option is on and receives every sound that has a subtitle key. It applies the same range test as the
+world hook does --- a positional sound further than $16\cdot\max(1, \text{volume})$ blocks from the player is
+ignored, because \java{PlayerList.sendToAllNearExcept} would never have sent it --- so that a sound played directly
+through the sound engine rather than through the world cannot put a subtitle on screen either. The overlay's layout
+is described in Chapter~\ref{ch:gui}.
 
 \section{The Vorbis decoder}
 
-\src{src/vorbis.c} decodes Ogg Vorbis from memory. It was written from the Xiph.org Vorbis~I and Ogg specifications
-and replaces paulscode's JOrbis codec.
+\src{src/vorbis.c} decodes Ogg Vorbis from memory with Xiph's own libvorbisfile (\S\ref{sec:syslibs}), in place of
+paulscode's JOrbis codec. The file is the plumbing and nothing else: \texttt{ov\_open\_callbacks} over a memory
+buffer with \texttt{fread}/\texttt{fseek}/\texttt{ftell} semantics, \texttt{ov\_read\_float} and \texttt{ov\_read}
+interleaving into the caller's array, \texttt{ov\_pcm\_total} for the length and \texttt{ov\_pcm\_seek} for the
+rewind, all behind the API in \src{vorbis.h}. A decoder written here from the Xiph.org Vorbis~I and Ogg
+specifications used to sit under the same API; it is gone, and the library is required.
 
-\paragraph{Ogg.} Pages are found by their capture pattern \texttt{OggS}; a page with a stream structure version other
-than 0 is skipped, the first page fixes the logical stream's serial number, and pages of other streams are ignored.
-Packets are reassembled from the lacing values across page boundaries; a continued packet whose beginning was lost is
-dropped. Page checksums are not verified. The granule position of the last page gives the total length, and the
-final packet is trimmed to it, as the specification requires.
+\paragraph{Why the library.} Sound is the one subsystem with no byte-for-byte obligation anywhere --- vanilla
+decodes with JOrbis, which is not sample-exact with libvorbis either, and nothing in this tree compares samples
+with vanilla --- so a reference decoder satisfies exactly the same contract as a hand-written one. What it does
+not have in common is the attack surface: a resource pack is a zip a stranger wrote, its \texttt{.ogg} files reach
+this code, and the same argument that puts \src{png.c} on libpng puts this file on libvorbisfile. It was also the
+largest of the four modules by some way.
 
-\paragraph{Vorbis.} The three header packets are parsed: identification (channels, rate, the two block sizes),
-comments (skipped) and setup (codebooks, floors, residues, mappings, modes). Codebooks are decoded through a
-1024-entry table for codes of up to ten bits and a search for longer ones; vector-quantised codebooks of lookup type 1
-and 2 are expanded. An audio packet goes through the standard pipeline: mode and window selection, floor~1 decoding
-per channel, propagation of ``no residue'' flags through channel coupling, residue decoding (types 0, 1 and 2), inverse
-coupling, the floor curve multiplied into the residue, an inverse MDCT computed as a DCT-IV with a complex FFT of
-quarter size, windowing, and overlap-add with the previous block. Output is floating point, converted to 16 bits with
-rounding and clipping.
-
-\paragraph{Robustness.} The decoder never trusts the stream: every table index and length is checked, reading past
-the end of a packet yields zero bits and sets an end-of-packet flag, and a truncated file simply ends early. Floor
-type~0, which no Minecraft asset uses, is detected and rejected with \texttt{VORBIS\_ERR\_FLOOR0}.
+\paragraph{Errors and robustness.} The capture pattern is checked here rather than left to the library, so that
+``not an Ogg at all'' (\texttt{VORBIS\_ERR\_NOT\_OGG}) stays a different answer from ``an Ogg, but not Vorbis''
+(\texttt{VORBIS\_ERR\_NOT\_VORBIS}); everything past that is the library's. Truncated and corrupted files end the
+stream rather than failing loudly: \texttt{OV\_HOLE} is retried a bounded number of times and anything else stops
+the read, which is what the mixer expects. \src{tests/test\_vorbis.c} decodes the assets, then feeds 150 truncated
+prefixes and 300 bit-flipped variants of two of them through the same path and requires no crash.
 
 \section{Output backends}
 
@@ -363,7 +374,7 @@ levels, volume clamping, attenuation at 8 blocks and with volume 2, silence out 
 \src{tests/test\_sound\_play.c} runs the whole path --- registry, loader thread, panning direction, streamed menu music
 and the music ticker --- into a WAV file. \src{tests/test\_vorbis.c} decodes real assets and checks lengths against the
 granule positions, streaming against one-shot decoding, the inverse MDCT against a direct computation, and survival of
-truncated and bit-flipped files; with \texttt{--all} it decodes every sound in the asset index.
+truncated and bit-flipped files; with \flag{--all} it decodes every sound in the asset index.
 
 \section{Parity tables}
 

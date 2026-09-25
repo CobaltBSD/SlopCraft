@@ -7,16 +7,263 @@
 #include "options.h"   /* render distance = the integrated server's view distance (EntityTracker) */
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
+/* One 16x16 column of the spatial index: the entities whose bounding box centre lies in it, in no particular order. */
+typedef struct { int cx, cz; Entity **items; int count, cap; } EGridCell;
+
 typedef struct EntityList {
     Entity **items; int count, cap; int next_id;
     Entity **by_id; int id_cap;      /* open addressing on id */
+    /* Spatial index over items, the role of vanilla's per-chunk entity lists (Chunk.entityLists), which
+     * World.getEntitiesWithinAABBExcluding and getCollisionBoxes walk instead of the whole loadedEntityList. Without it
+     * every entity move and every AI search scanned every loaded entity: O(n^2) a tick, 20 ms at render distance 24.
+     * Queries return exactly what the linear scan did, in list order (sorted by list_seq): a cell is filed from the
+     * live bb and re-filed whenever bb is rewritten (entity_grid_update), and the query box is widened by the largest
+     * half-width any filed entity has had, so every box that can intersect is in a visited cell. */
+    EGridCell *cells; int ncells, cells_cap;
+    int *cell_hash; int cell_hash_cap;   /* open addressing on (cx, cz): cell index + 1, 0 empty */
+    double max_half;
+    Entity **players; int nplayers, players_cap, players_dirty;   /* the ENT_PLAYER entries, in list order */
 } EntityList;
+
+/* Entity list order (the tie-break the grid query sorts by). Bumped from both threads once the server has one,
+ * so the increment is atomic for the same reason the entity id counter's is. */
+#if defined(__GNUC__) || defined(__clang__)
+#define SC_NEXT_LIST_SEQ() ((unsigned)__sync_add_and_fetch(&g_list_seq, 1))
+#else
+#define SC_NEXT_LIST_SEQ() (++g_list_seq)
+#endif
+static volatile unsigned g_list_seq;
+
+static uint32_t eg_hash(int cx, int cz) {
+    uint32_t h = (uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u;
+    return h ^ (h >> 15);
+}
+
+static void eg_hash_rebuild(EntityList *l, int cap) {
+    free(l->cell_hash);
+    l->cell_hash = xcalloc((size_t)cap, sizeof(int));
+    l->cell_hash_cap = cap;
+    for (int i = 0; i < l->ncells; i++) {
+        uint32_t k = eg_hash(l->cells[i].cx, l->cells[i].cz) & (uint32_t)(cap - 1);
+        while (l->cell_hash[k]) k = (k + 1) & (uint32_t)(cap - 1);
+        l->cell_hash[k] = i + 1;
+    }
+}
+
+static int eg_find_cell(const EntityList *l, int cx, int cz) {
+    if (!l->cell_hash_cap) return -1;
+    uint32_t k = eg_hash(cx, cz) & (uint32_t)(l->cell_hash_cap - 1);
+    for (int idx; (idx = l->cell_hash[k]) != 0; k = (k + 1) & (uint32_t)(l->cell_hash_cap - 1))
+        if (l->cells[idx - 1].cx == cx && l->cells[idx - 1].cz == cz) return idx - 1;
+    return -1;
+}
+
+static int eg_is_filed(const EntityList *l, const Entity *e) {
+    int c = e->grid_cell - 1;
+    return c >= 0 && c < l->ncells && e->grid_slot >= 0 && e->grid_slot < l->cells[c].count && l->cells[c].items[e->grid_slot] == e;
+}
+
+static void eg_cell_of(const Entity *e, int *cx, int *cz, double *half) {
+    double x = (e->bb.minX + e->bb.maxX) * 0.5, z = (e->bb.minZ + e->bb.maxZ) * 0.5;
+    /* a non-finite box never intersects anything; park it in cell (0, 0) */
+    if (!(x > -3.0e7 && x < 3.0e7)) x = 0.0;
+    if (!(z > -3.0e7 && z < 3.0e7)) z = 0.0;
+    *cx = floor_i(x) >> 4;
+    *cz = floor_i(z) >> 4;
+    double hx = (e->bb.maxX - e->bb.minX) * 0.5, hz = (e->bb.maxZ - e->bb.minZ) * 0.5;
+    double h = hx > hz ? hx : hz;
+    *half = h >= 0.0 && h < 3.0e7 ? h : 0.0;
+}
+
+static void eg_unfile(EntityList *l, Entity *e) {
+    if (!eg_is_filed(l, e)) { e->grid_cell = 0; return; }
+    EGridCell *c = &l->cells[e->grid_cell - 1];
+    Entity *last = c->items[--c->count];
+    if (last != e) { c->items[e->grid_slot] = last; last->grid_slot = e->grid_slot; }
+    e->grid_cell = 0;
+}
+
+static void eg_file_all(EntityList *l);
+
+static void eg_grow(EntityList *l, int cap) {
+    l->cells_cap = cap;
+    l->cells = xrealloc(l->cells, sizeof(EGridCell) * (size_t)cap);
+    eg_hash_rebuild(l, cap * 2);
+}
+
+static void eg_file(EntityList *l, Entity *e) {
+    int cx, cz;
+    double half;
+    eg_cell_of(e, &cx, &cz, &half);
+    if (half > l->max_half) l->max_half = half;
+    int ci = eg_find_cell(l, cx, cz);
+    if (ci < 0) {
+        if (l->ncells == l->cells_cap) {
+            /* full: drop the empty cells first (entities that walked away leave them behind), grow if that is not enough */
+            int used = 0;
+            for (int i = 0; i < l->ncells; i++) used += l->cells[i].count > 0;
+            if (used * 2 > l->cells_cap || l->cells_cap == 0) {
+                eg_grow(l, l->cells_cap ? l->cells_cap * 2 : 256);
+            } else {
+                eg_file_all(l);   /* compacts, then files everything in the list, e included if it is listed */
+                if (eg_is_filed(l, e)) return;
+            }
+        }
+        ci = l->ncells++;
+        EGridCell *c = &l->cells[ci];
+        c->cx = cx; c->cz = cz; c->items = NULL; c->count = c->cap = 0;
+        uint32_t k = eg_hash(cx, cz) & (uint32_t)(l->cell_hash_cap - 1);
+        while (l->cell_hash[k]) k = (k + 1) & (uint32_t)(l->cell_hash_cap - 1);
+        l->cell_hash[k] = ci + 1;
+    }
+    EGridCell *c = &l->cells[ci];
+    if (c->count == c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 8;
+        c->items = xrealloc(c->items, sizeof(Entity *) * (size_t)c->cap);
+    }
+    e->grid_cell = ci + 1;
+    e->grid_slot = c->count;
+    c->items[c->count++] = e;
+}
+
+/* Rebuilds the index from the list: the empty cells go, every listed entity is filed from its current bb. */
+static void eg_file_all(EntityList *l) {
+    for (int i = 0; i < l->ncells; i++) free(l->cells[i].items);
+    l->ncells = 0;
+    /* room for one cell per entity and one more, so no eg_file below needs to compact again */
+    int cap = l->cells_cap ? l->cells_cap : 256;
+    while (cap < l->count + 1) cap *= 2;
+    if (cap != l->cells_cap) eg_grow(l, cap);
+    memset(l->cell_hash, 0, sizeof(int) * (size_t)l->cell_hash_cap);
+    for (int i = 0; i < l->count; i++) l->items[i]->grid_cell = 0;
+    for (int i = 0; i < l->count; i++) eg_file(l, l->items[i]);
+}
+
+/* Called wherever an entity's bb is rewritten (set position / size, move, the hanging and shulker boxes). */
+void entity_grid_update(Entity *e) {
+    World *w = e->world;
+    if (!w || !w->entities) return;
+    EntityList *l = w->entities;
+    if (!eg_is_filed(l, e)) return;   /* not in this world's list (being created, a detached copy, a display entity) */
+    int cx, cz;
+    double half;
+    eg_cell_of(e, &cx, &cz, &half);
+    if (half > l->max_half) l->max_half = half;
+    const EGridCell *c = &l->cells[e->grid_cell - 1];
+    if (c->cx == cx && c->cz == cz) return;
+    eg_unfile(l, e);
+    eg_file(l, e);
+}
+
+static int seq_cmp(const void *a, const void *b) {
+    unsigned x = (*(Entity *const *)a)->list_seq, y = (*(Entity *const *)b)->list_seq;
+    return x < y ? -1 : x > y;
+}
+
+/* The listed entities (dead ones included) whose bb intersects box, in list order, into a scratch array that stays
+ * valid until the next query. */
+/* The query scratch buffer. Thread-local: once the integrated server has a thread of its own (server.h), the
+ * client is querying its WorldClient's grid while the server queries its WorldServer's, and one shared buffer
+ * means each hands back the other's entities - which is a dangling pointer as soon as one of them is freed. */
+static __thread Entity **g_eg_buf;
+static __thread int g_eg_cap;
+static void eg_push(Entity *e, int *n) {
+    if (*n == g_eg_cap) {
+        g_eg_cap = g_eg_cap ? g_eg_cap * 2 : 256;
+        g_eg_buf = xrealloc(g_eg_buf, sizeof(Entity *) * (size_t)g_eg_cap);
+    }
+    g_eg_buf[(*n)++] = e;
+}
+static int eg_query(EntityList *l, AABB box, Entity ***out) {
+    int n = 0;
+    *out = NULL;
+    double r = l->max_half + 1e-7;
+    double x0 = box.minX - r, x1 = box.maxX + r, z0 = box.minZ - r, z1 = box.maxZ + r;
+    double span = (x1 - x0) * (1.0 / 16.0) + 2.0, spanz = (z1 - z0) * (1.0 / 16.0) + 2.0;
+    /* A box wider than the populated cells (a command selector's whole-world volume) is cheaper as the plain scan.
+     * So is one near the world's edge: eg_cell_of parks centres past 3e7 in cell (0, 0), and such an entity can only
+     * reach a box inside 2.9e7 with a half-width of 1e6, which makes every query take this branch. */
+    if (!(span * spanz <= (double)l->ncells + 16.0) || !(x0 > -2.9e7 && x1 < 2.9e7 && z0 > -2.9e7 && z1 < 2.9e7)) {
+        for (int i = 0; i < l->count; i++) if (aabb_intersects(l->items[i]->bb, box)) eg_push(l->items[i], &n);
+        *out = g_eg_buf;
+        return n;
+    }
+    int cx0 = floor_i(x0) >> 4, cx1 = floor_i(x1) >> 4, cz0 = floor_i(z0) >> 4, cz1 = floor_i(z1) >> 4;
+    for (int cx = cx0; cx <= cx1; cx++)
+        for (int cz = cz0; cz <= cz1; cz++) {
+            int ci = eg_find_cell(l, cx, cz);
+            if (ci < 0) continue;
+            const EGridCell *c = &l->cells[ci];
+            for (int i = 0; i < c->count; i++) if (aabb_intersects(c->items[i]->bb, box)) eg_push(c->items[i], &n);
+        }
+    if (n > 1) qsort(g_eg_buf, (size_t)n, sizeof(Entity *), seq_cmp);
+    *out = g_eg_buf;
+    return n;
+}
+
+/* SC_EGRID_CHECK=1: every query is compared with the linear scan it replaces (a debugging aid for the index). */
+static void eg_check(EntityList *l, AABB box, Entity **got, int n) {
+    static int on = -1;
+    if (on < 0) on = getenv("SC_EGRID_CHECK") != NULL;
+    if (!on) return;
+    int j = 0, bad = 0;
+    for (int i = 0; i < l->count; i++) {
+        if (!aabb_intersects(l->items[i]->bb, box)) continue;
+        if (j >= n || got[j] != l->items[i]) { bad = 1; break; }
+        j++;
+    }
+    if (bad || j != n) log_warn("entity grid: query mismatch (%d from the index)", n);
+}
+
+/* eg_query into the caller's array (or a malloc'd one when it does not fit; free it when it is not `local`), for
+ * callers that run code during the walk that may query again */
+static Entity **eg_query_copy(EntityList *l, AABB box, Entity **local, int local_cap, int *n) {
+    Entity **cand;
+    int nc = eg_query(l, box, &cand);
+    eg_check(l, box, cand, nc);
+    Entity **c = nc <= local_cap ? local : xmalloc(sizeof(Entity *) * (size_t)nc);
+    if (nc) memcpy(c, cand, sizeof(Entity *) * (size_t)nc);
+    *n = nc;
+    return c;
+}
+
+static void players_refresh(EntityList *l) {
+    if (!l->players_dirty) return;
+    l->players_dirty = 0;
+    l->nplayers = 0;
+    for (int i = 0; i < l->count; i++) {
+        if (l->items[i]->kind != ENT_PLAYER) continue;
+        if (l->nplayers == l->players_cap) {
+            l->players_cap = l->players_cap ? l->players_cap * 2 : 8;
+            l->players = xrealloc(l->players, sizeof(Entity *) * (size_t)l->players_cap);
+        }
+        l->players[l->nplayers++] = l->items[i];
+    }
+}
+
+/* World.playerEntities: the player entries of the entity list, in list order */
+int world_player_count(World *w) {
+    if (!w || !w->entities) return 0;
+    players_refresh(w->entities);
+    return w->entities->nplayers;
+}
+Entity *world_player_at(World *w, int i) { return w->entities->players[i]; }
 
 EventHooks g_event_hooks;
 ItemStack g_entity_empty_stack;
 /* Entity.nextEntityID: the Entity constructor (entity_init) hands out the id from one counter shared by every world
  * (ids start at 1 here because 0 means "none" in several accessors). EntitySquid seeds its Random with 1 + id. */
-static int g_next_entity_id;
+/* Entity.nextEntityID. Two threads hand out ids once single player runs split with a server thread (server.h):
+ * the server for its own entities, the client for the ones a spawn packet tells it about (which are then given
+ * the server's id by world_add_entity_id, but the counter has moved either way). One increment, atomic where the
+ * compiler has the builtin; the sequence is unchanged for a single-threaded run, so nothing in the parity hashes
+ * moves. */
+#if defined(__GNUC__) || defined(__clang__)
+#define SC_NEXT_ENTITY_ID() __sync_add_and_fetch(&g_next_entity_id, 1)
+#else
+#define SC_NEXT_ENTITY_ID() (++g_next_entity_id)
+#endif
+static volatile int g_next_entity_id;
 
 void dimension_entity_in_portal(Entity *e, int x, int y, int z);  /* dimension.c (lead) */
 void player_try_pickup(Player *p, Entity *item);                   /* player.c */
@@ -88,12 +335,16 @@ Entity *world_add_entity(World *w, Entity *e) {
         l->cap = l->cap ? l->cap * 2 : 64;
         l->items = xrealloc(l->items, sizeof(Entity *) * (size_t)l->cap);
     }
-    if (!e->id) e->id = ++g_next_entity_id;   /* normally already set by entity_init (Entity.nextEntityID) */
+    if (!e->id) e->id = SC_NEXT_ENTITY_ID();   /* normally already set by entity_init (Entity.nextEntityID) */
     e->world = w;
     e->chunk_x = floor_i(e->posX) >> 4;   /* Chunk.addEntity: chunkCoordX / chunkCoordZ */
     e->chunk_z = floor_i(e->posZ) >> 4;
     id_insert(l, e);
     l->items[l->count++] = e;
+    e->list_seq = SC_NEXT_LIST_SEQ();
+    eg_unfile(l, e);
+    eg_file(l, e);
+    l->players_dirty = 1;
     return e;
 }
 
@@ -110,6 +361,10 @@ Entity *world_add_entity_id(World *w, Entity *e, int id) {
     e->chunk_z = floor_i(e->posZ) >> 4;
     id_insert(l, e);
     l->items[l->count++] = e;
+    e->list_seq = SC_NEXT_LIST_SEQ();
+    eg_unfile(l, e);
+    eg_file(l, e);
+    l->players_dirty = 1;
     return e;
 }
 
@@ -119,6 +374,10 @@ Player *entity_player(Entity *e) { return e && e->kind == ENT_PLAYER ? e->player
 /* Clears every pointer other entities hold to `gone` (targets, riders, AI task state). */
 void entity_forget_references(World *w, Entity *gone) {
     if (!w || !w->entities) return;
+    /* World.onEntityRemoved: the EntityTracker keeps an Entity * per entry and this is the last moment it is
+     * valid - the caller frees it next (server.h) */
+    void sv_track_entity_removed(World *w, Entity *e);   /* server_track.c */
+    sv_track_entity_removed(w, gone);
     villages_forget_entity(w, gone);
     EntityList *l = w->entities;
     for (int i = 0; i < l->count; i++) {
@@ -167,11 +426,33 @@ void world_remove_entity_ptr(World *w, Entity *e) {
     for (int i = 0; i < l->count; i++) {
         if (l->items[i] != e) continue;
         id_remove(l, e);
+        eg_unfile(l, e);
+        l->players_dirty = 1;
         memmove(&l->items[i], &l->items[i + 1], sizeof(Entity *) * (size_t)(l->count - i - 1));
         l->count--;
         entity_forget_references(w, e);
         if (e->riding) entity_dismount(e);
         return;
+    }
+}
+
+/* The EntityLivingBase part of an entity (also used by player_free: the local Player owns one too) */
+void entity_free_living(Entity *e) {
+    Living *lv = e->lv;
+    if (lv) {
+        for (int i = 0; i < 2; i++) stack_free(&lv->hands[i]);
+        for (int i = 0; i < 4; i++) stack_free(&lv->armor[i]);
+        for (int i = 0; i < lv->task_count; i++) path_free(lv->tasks[i].path);
+        for (int i = 0; i < lv->ttask_count; i++) path_free(lv->ttasks[i].path);
+        free(lv->tasks); free(lv->ttasks);
+        path_free(lv->nav.path);
+        nbt_free(lv->leash_nbt);
+        nbt_free(lv->shoulder[0]);
+        nbt_free(lv->shoulder[1]);
+        free(lv->combat);
+        for (int i = 0; i < ATTR_COUNT; i++) free(lv->attr[i].mods);
+        free(lv);
+        e->lv = NULL;
     }
 }
 
@@ -188,21 +469,7 @@ void entity_free(Entity *e) {
         if (vt->free_data) vt->free_data(e);
     }
     stack_free(&e->item);
-    Living *lv = e->lv;
-    if (lv) {
-        for (int i = 0; i < 2; i++) stack_free(&lv->hands[i]);
-        for (int i = 0; i < 4; i++) stack_free(&lv->armor[i]);
-        for (int i = 0; i < lv->task_count; i++) path_free(lv->tasks[i].path);
-        for (int i = 0; i < lv->ttask_count; i++) path_free(lv->ttasks[i].path);
-        free(lv->tasks); free(lv->ttasks);
-        path_free(lv->nav.path);
-        nbt_free(lv->leash_nbt);
-        nbt_free(lv->shoulder[0]);
-        nbt_free(lv->shoulder[1]);
-        free(lv->combat);
-        for (int i = 0; i < ATTR_COUNT; i++) free(lv->attr[i].mods);
-        free(lv);
-    }
+    entity_free_living(e);
     nbt_free(e->raw_nbt);
     free(e->custom_name);
     free(e->item_owner);
@@ -229,6 +496,8 @@ void world_remove_dead_entities(World *w) {
         if (e->isDead && !e->player) {
             dead = xrealloc(dead, sizeof(Entity *) * (size_t)(nd + 1));
             dead[nd++] = e;
+            eg_unfile(l, e);
+            l->players_dirty = 1;
             continue;
         }
         l->items[j++] = e;
@@ -248,7 +517,12 @@ void world_free_entities(World *w) {
         if (!e->player) { entity_free(e); continue; }
         e->riding = NULL; e->passenger_count = 0;
         if (e->lv) { e->lv->attacking_player = e->lv->revenge_target = e->lv->last_attacked = e->lv->attack_target = NULL; }
+        e->grid_cell = 0;
     }
+    for (int i = 0; i < l->ncells; i++) free(l->cells[i].items);
+    free(l->cells);
+    free(l->cell_hash);
+    free(l->players);
     free(l->items);
     free(l->by_id);
     free(l);
@@ -259,32 +533,41 @@ void world_free_entities(World *w) {
 int world_count_entities_in_aabb(World *w, AABB box, int players_only) {
     if (!w->entities) return 0;
     int n = 0;
-    for (int i = 0; i < w->entities->count; i++) {
-        Entity *e = w->entities->items[i];
-        if (e->isDead || (players_only && e->kind != ENT_PLAYER)) continue;
-        if (aabb_intersects(e->bb, box)) n++;
+    if (players_only) {
+        for (int i = 0; i < world_player_count(w); i++) {
+            Entity *e = world_player_at(w, i);
+            if (!e->isDead && aabb_intersects(e->bb, box)) n++;
+        }
+        return n;
     }
+    Entity **cand;
+    int nc = eg_query(w->entities, box, &cand);
+    eg_check(w->entities, box, cand, nc);
+    for (int i = 0; i < nc; i++) n += !cand[i]->isDead;
     return n;
 }
 
 int world_entities_in_aabb(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **out, int max) {
     if (!w || !w->entities) return 0;
     int n = 0;
-    EntityList *l = w->entities;
-    for (int i = 0; i < l->count && n < max; i++) {
-        Entity *e = l->items[i];
-        if (e == except || e->isDead || !aabb_intersects(e->bb, box)) continue;
+    Entity *local[64];
+    int nc;
+    Entity **c = eg_query_copy(w->entities, box, local, 64, &nc);
+    for (int i = 0; i < nc && n < max; i++) {
+        Entity *e = c[i];
+        if (e == except || e->isDead) continue;
         if (filter && !filter(e, ctx)) continue;
         out[n++] = e;
     }
+    if (c != local) free(c);
     return n;
 }
 
 Entity *world_closest_player(World *w, double x, double y, double z, double max_dist, int exclude_spectators) {
     Entity *best = NULL;
     double bd = -1.0;
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
+    for (int i = 0; i < world_player_count(w); i++) {
+        Entity *e = world_player_at(w, i);
         if (e->kind != ENT_PLAYER || !e->player) continue;
         if (exclude_spectators && e->player->game_type == 3) continue;
         double d = entity_dist_sq_xyz(e, x, y, z);
@@ -294,8 +577,8 @@ Entity *world_closest_player(World *w, double x, double y, double z, double max_
 }
 
 int world_is_any_player_within(World *w, double x, double y, double z, double range) {
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
+    for (int i = 0; i < world_player_count(w); i++) {
+        Entity *e = world_player_at(w, i);
         if (e->kind != ENT_PLAYER || !e->player || e->player->game_type == 3) continue;
         double d = entity_dist_sq_xyz(e, x, y, z);
         if (range < 0.0 || d < range * range) return 1;
@@ -327,12 +610,13 @@ void entity_collect_collision_boxes(World *w, Entity *except, AABB area, BoxList
     /* World.getCollisionBoxes(entity, box) adds entity boxes only for a non-null entity (audit: particle moves and
      * the spawn egg's getYOffset, which pass null, hit boats and shulkers) */
     if (!w || !w->entities || !except) return;
-    EntityList *l = w->entities;
     AABB grown = aabb_grow(area, 0.25, 0.25, 0.25);
-    for (int i = 0; i < l->count; i++) {
-        Entity *o = l->items[i];
+    Entity *local[64];
+    int nc;
+    Entity **cand = eg_query_copy(w->entities, grown, local, 64, &nc);
+    for (int i = 0; i < nc; i++) {
+        Entity *o = cand[i];
         if (o == except || o->isDead || !o->type) continue;
-        if (!aabb_intersects(o->bb, grown)) continue;
         const EntityVT *vt = entity_vt(o);
         AABB b;
         if (except && entity_is_riding_same(except, o)) continue;
@@ -341,6 +625,7 @@ void entity_collect_collision_boxes(World *w, Entity *except, AABB area, BoxList
             aabb_intersects(b, area))
             boxlist_add(out, b);
     }
+    if (cand != local) free(cand);
 }
 
 /* ------------------------------------------------------------------ hooks for blocks */
@@ -393,7 +678,7 @@ void entity_play_sound(Entity *e, const char *sound, float volume, float pitch) 
 /* ------------------------------------------------------------------ base entity */
 void entity_init(Entity *e, World *w, EntityKind kind) {
     memset(e, 0, sizeof *e);
-    e->id = ++g_next_entity_id;
+    e->id = SC_NEXT_ENTITY_ID();
     e->kind = kind;
     e->world = w;
     e->width = 0.6f;
@@ -423,10 +708,12 @@ void entity_set_size(Entity *e, float w, float h) {
         if (e->width < old) {
             double d = (double)w / 2.0;
             e->bb = aabb(e->posX - d, e->posY, e->posZ - d, e->posX + d, e->posY + e->height, e->posZ + d);
+            entity_grid_update(e);
             return;
         }
         AABB b = e->bb;
         e->bb = aabb(b.minX, b.minY, b.minZ, b.minX + e->width, b.minY + e->height, b.minZ + e->width);
+        entity_grid_update(e);
         /* a grown entity is pushed back towards -X/-Z by the width it gained (skipped before its first update) */
         if (e->width > old && e->ticksExisted > 0 && e->world && !e->world->is_remote)
             entity_move(e, 0, (double)(old - e->width), 0.0, (double)(old - e->width));
@@ -437,6 +724,7 @@ void entity_set_position(Entity *e, double x, double y, double z) {
     e->posX = x; e->posY = y; e->posZ = z;
     float f = e->width / 2.0f;
     e->bb = aabb(x - f, y, z - f, x + f, y + e->height, z + f);
+    entity_grid_update(e);
 }
 
 void entity_set_rotation(Entity *e, float yaw, float pitch) {
@@ -465,6 +753,7 @@ static void reset_position_to_bb(Entity *e) {
     e->posX = (e->bb.minX + e->bb.maxX) / 2.0;
     e->posY = e->bb.minY;
     e->posZ = (e->bb.minZ + e->bb.maxZ) / 2.0;
+    entity_grid_update(e);
 }
 
 int entity_is_sneaking(const Entity *e) {
@@ -800,6 +1089,40 @@ const char *fall_sound(SoundTypeId t) {
         "block.wood.fall", "block.gravel.fall", "block.grass.fall", "block.stone.fall", "block.metal.fall", "block.glass.fall",
         "block.cloth.fall", "block.sand.fall", "block.snow.fall", "block.ladder.fall", "block.anvil.fall", "block.slime.fall"};
     return (int)t >= 0 && t < SOUND_COUNT ? names[t] : "block.stone.fall";
+}
+
+/* EntityPlayerMP.handleFalling plus the Entity.updateFallState it ends with.  Entity.move does this inline, on
+ * the block under the entity with the step down onto a fence, wall or fence gate below an air block; a player the
+ * server serves never goes through move(), because its movement arrives as packets, so the server runs this over
+ * the position the packet set.  dy is the change in posY the packet made. */
+void entity_handle_falling(Entity *e, double dy, int on_ground) {
+    World *w = e ? e->world : NULL;
+    if (!w) return;
+    int bx = floor_i(e->posX), by = floor_i(e->posY - (double)0.2f), bz = floor_i(e->posZ);
+    BState below = world_get_state(w, bx, by, bz);
+    if (blk_material(below) == &MAT_AIR) {
+        BState b2 = world_get_state(w, bx, by - 1, bz);
+        const char *jn = bs_block(b2)->cls->java_name;
+        if (jn && (!strcmp(jn, "BlockFence") || !strcmp(jn, "BlockWall") || !strcmp(jn, "BlockFenceGate"))) { below = b2; by--; }
+    }
+    const Block *b = bs_block(below);
+    /* EntityLivingBase.updateFallState: the landing dust puff over a solid block */
+    if (!w->is_remote && e->fallDistance > 3.0f && on_ground && b->material != &MAT_AIR) {
+        float f = (float)ceil(e->fallDistance - 3.0f);
+        double d0 = (double)(0.2f + f / 15.0f);
+        if (d0 > 2.5) d0 = 2.5;
+        int n = (int)(150.0 * d0), sid, meta = block_state_to_legacy(below, &sid);
+        for (int i = 0; i < n; i++)
+            world_spawn_particle(w, PT_BLOCK_DUST, e->posX, e->posY, e->posZ, jr_next_gaussian(&w->rand) * 0.15000000596046448,
+                                 jr_next_gaussian(&w->rand) * 0.15000000596046448, jr_next_gaussian(&w->rand) * 0.15000000596046448,
+                                 sid | (meta << 12));
+    }
+    if (on_ground) {
+        if (e->fallDistance > 0.0f) b->cls->on_fallen_upon(b, w, bx, by, bz, e, e->fallDistance);
+        e->fallDistance = 0.0f;
+    } else if (dy < 0.0) {
+        e->fallDistance = (float)((double)e->fallDistance - dy);
+    }
 }
 
 void entity_do_block_collisions(Entity *e) {
@@ -1580,7 +1903,11 @@ static const char *const REMOVABLE_KEYS[] = {
     "Item", "Potion", "CustomPotionEffects", "ConversionPlayerMost", "ConversionPlayerLeast", "HurtByMost", "HurtByLeast",
     "carried", "carriedData", "Owner", "Thrower", "Offers", "Modifiers", "BoundX", "BoundY", "BoundZ",
     "OwnerUUIDMost", "OwnerUUIDLeast", "Explosion", "FireworksItem", "BeamTarget", "Target", "Steer", "APX", "APY", "APZ",
-    "DisplayState", "DisplayOffset", "CustomDisplayTile", NULL};
+    "DisplayState", "DisplayOffset", "CustomDisplayTile",
+    /* EntityMinecartContainer.addLoot drops the pending table once it is rolled, and writeEntityToNBT then writes
+     * Items instead; without these the merge would keep the loaded LootTable and the cart would look unlooted again
+     * after every save. */
+    "LootTable", "LootTableSeed", NULL};
 
 static int is_removable(const char *name) {
     for (int i = 0; REMOVABLE_KEYS[i]; i++) if (!strcmp(REMOVABLE_KEYS[i], name)) return 1;
@@ -1688,6 +2015,8 @@ static void nbt_merge(Nbt *dst, const Nbt *src) {
 }
 
 /* ------------------------------------------------------------------ entity creation */
+void (*g_mods_entity_created_hook)(Entity *e);
+
 Entity *entity_create(World *w, const EntityType *t) {
     if (!t) return NULL;
     Entity *e = xmalloc(sizeof *e);
@@ -1702,6 +2031,9 @@ Entity *entity_create(World *w, const EntityType *t) {
     const EntityVT *vt = entity_vt(e);
     if (vt->construct) vt->construct(e);
     e->eyeHeight = entity_get_eye_height(e);
+    /* mods.h: a mod type's own attributes, after the base type's constructor has set the base's.
+     * NULL unless a mod is loaded, exactly like g_mods_blocks_hook and for the same linking reason. */
+    if (g_mods_entity_created_hook) g_mods_entity_created_hook(e);
     return e;
 }
 
@@ -1919,17 +2251,29 @@ void entities_load_chunk(World *w, Chunk *c) {
     nbt_free(list);
 }
 
+/* Rebuilds c->entities_nbt from the world's live entities, for AnvilChunkLoader.writeChunkToNBT (which walks
+ * Chunk.getEntityLists(), AnvilChunkLoader.java:252).
+ *
+ * In vanilla the entities belong to the chunk: Chunk.onUnload (Chunk.java:593) hands them to World.unloadEntities,
+ * which takes them out of the world but leaves Chunk.entityLists holding them, so the save that
+ * ChunkProviderServer.tick makes straight afterwards (ChunkProviderServer.java:180-182) still writes them out.
+ * Here the list is derived from the world's entity list instead, so once the live entities are gone there is
+ * nothing left to derive it from and a second save would replace a good snapshot with an empty list. Three paths
+ * save a chunk twice over exactly that boundary:
+ *   world_unload_chunk   entities_unload_chunk snapshots and removes them, then chunk_save runs again;
+ *   world_close          world_save_all, then world_free_entities, then world_close -> world_save_all again
+ *                        (server_net.c sv_uninstall_world, dimension.c on a dimension change);
+ * and without the guard below no entity survived any of them. */
 void entities_save_chunk(World *w, Chunk *c) {
     if (!c) return;
+    if (c->entities_detached || !w->entities) return;   /* keep the snapshot; there is nothing live to rebuild from */
     Nbt *list = nbt_list("Entities", TAG_COMPOUND);
-    if (w->entities) {
-        EntityList *l = w->entities;
-        for (int i = 0; i < l->count; i++) {
-            Entity *e = l->items[i];
-            if (!e->type || e->riding || e->isDead || !entity_in_chunk(e, c->cx, c->cz)) continue;
-            Nbt *n = entity_to_nbt(e, NULL);
-            if (n) nbt_add(list, n);
-        }
+    EntityList *l = w->entities;
+    for (int i = 0; i < l->count; i++) {
+        Entity *e = l->items[i];
+        if (!e->type || e->riding || e->isDead || !entity_in_chunk(e, c->cx, c->cz)) continue;
+        Nbt *n = entity_to_nbt(e, NULL);
+        if (n) nbt_add(list, n);
     }
     nbt_free(c->entities_nbt);
     c->entities_nbt = list;
@@ -1938,6 +2282,9 @@ void entities_save_chunk(World *w, Chunk *c) {
 void entities_unload_chunk(World *w, Chunk *c) {
     if (!c) return;
     entities_save_chunk(w, c);
+    /* Chunk.onUnload: from here on the chunk's own record is the only one there is, so a later save must not try to
+     * rebuild it from a world the entities have just left (see entities_save_chunk). */
+    c->entities_detached = 1;
     if (!w->entities) return;
     EntityList *l = w->entities;
     int any = 0;
@@ -2081,10 +2428,14 @@ int entity_client_tracked(const Entity *e) {
  * removes the entity from its world, so an item the server keeps (a villager's partial pickup) stays invisible until
  * the tracker sends it again. audit: the sound was played at the collector from World.rand, and mobs made none */
 void entity_on_item_pickup(Entity *collector, Entity *item, int amount) {
+    void sv_entity_collect(Entity *collector, Entity *item, int amount);   /* server_track.c */
     static JRandom av;
     static int init;
     if (!init) { jr_seed(&av, 0x5DEECE66DLL ^ 424242LL); init = 1; }
     if (!collector || !item || item->isDead || !item->world || item->world->is_remote) return;
+    /* the remote players tracking the item get SPacketCollectItem before the local client's own effects (which
+     * are gated on the integrated server's single-player tracker below) */
+    sv_entity_collect(collector, item, amount);
     if (!entity_client_tracked(item)) return;
     World *w = item->world;
     if (item->kind == ENT_XP_ORB)
@@ -2100,6 +2451,9 @@ void entity_on_item_pickup(Entity *collector, Entity *item, int amount) {
 
 void world_tick_entities(World *w) {
     if (w->is_remote) { entity_net_tick_remote(w); return; }   /* client world: server-driven entities (entity_net.c) */
+    /* the spatial index follows every bb write through entity_grid_update; this pass only guards against a write
+     * that bypassed it (it costs one cell compare per entity) */
+    for (int i = 0; i < world_entity_count(w); i++) entity_grid_update(world_entity_at(w, i));
     world_spawn_tick(w);
     village_tick(w);
     /* World.updateEntities: the weather effects (lightning bolts) tick before every other entity (audit: they ticked in
@@ -2491,7 +2845,8 @@ static void falling_write(Entity *e, Nbt *t) {
     FallingData *d = DATA(e, FallingData);
     const Block *b = bs_block(e->fallTile);
     char name[128];
-    snprintf(name, sizeof name, "minecraft:%s", b->name);
+    /* Block.REGISTRY.getNameForObject(block).toString(): a mod block carries its own namespace */
+    snprintf(name, sizeof name, strchr(b->name, ':') ? "%s" : "minecraft:%s", b->name);
     nbt_set_string(t, "Block", name);
     nbt_set_int(t, TAG_BYTE, "Data", (int8_t)b->cls->meta_from_state(b, e->fallTile));
     nbt_set_int(t, TAG_INT, "Time", e->fuse);

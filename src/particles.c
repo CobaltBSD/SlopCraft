@@ -201,6 +201,7 @@ static Particle *add_digging(World *w, double x, double y, double z, double vx, 
 }
 
 void particles_add_block_destroy(World *w, int x, int y, int z, BState s) {
+    thread_guard_client_only("particles_add_block_destroy");
     if (g_options.particles == 2) return;
     const Block *b = bs_block(s);
     BState actual = b->cls->actual_state(b, s, w, x, y, z);
@@ -242,8 +243,8 @@ void particles_add_block_hit(World *w, int x, int y, int z, Facing face) {
 static Entity *closest_player(World *w, double x, double y, double z, double dist) {
     Entity *best = NULL;
     double bd = -1.0;
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
+    for (int i = 0; i < world_player_count(w); i++) {
+        Entity *e = world_player_at(w, i);
         if (e->kind != ENT_PLAYER || e->isDead) continue;
         double dx = e->posX - x, dy = e->posY - y, dz = e->posZ - z, d = dx * dx + dy * dy + dz * dz;
         if ((dist < 0.0 || d < dist * dist) && (bd == -1.0 || d < bd)) { bd = d; best = e; }
@@ -486,6 +487,8 @@ void particles_firework(World *w, double x, double y, double z, double vx, doubl
 }
 
 void particles_spawn(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param) {
+    if (w && !w->rendered) return;          /* not the World the renderer is showing: see particles_emit_at_entity */
+    thread_guard_client_only("particles_spawn");
     /* RenderGlobal.spawnParticle0: cull beyond 32 blocks and honour the particles option, unless the type ignores the
      * range or the caller asked for it (ignoreRange: SPacketParticles' long distance flag); ParticleItemPickup is
      * added with addEffect directly, so neither applies to it */
@@ -1155,7 +1158,9 @@ static void tick_one(World *w, Particle *p) {
         }
         move(w, p);
         p->mx *= (double)0.98f; p->my *= (double)0.98f; p->mz *= (double)0.98f;
-        if (p->max_age-- <= 0) { p->expired = 1; return; }
+        /* ParticleDrip.onUpdate sets expired here and carries straight on, so a water drip that runs out of age on
+         * the tick it lands still leaves its splash */
+        if (p->max_age-- <= 0) p->expired = 1;
         if (p->on_ground) {
             if (!p->lava) {
                 particles_spawn(w, PT_WATER_SPLASH, p->x, p->y, p->z, 0, 0, 0, 0);
@@ -1326,7 +1331,11 @@ static void emitter_update(World *w, Emitter *em) {
 }
 
 void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime) {
-    if (!w || !e) return;
+    /* ParticleManager.emitParticleAtEntity is the client's answer to SPacketAnimation(4 / 5) and the totem's
+     * SPacketEntityStatus(35). A World the renderer is not showing - the integrated server's own, once single
+     * player runs split (server.h) - has no ParticleManager, and is not this thread's to write into. */
+    if (!w || !e || !w->rendered) return;
+    thread_guard_client_only("particles_emit_at_entity");
     if (emitter_count == emitter_cap) {
         emitter_cap = emitter_cap ? emitter_cap * 2 : 16;
         emitters = xrealloc(emitters, sizeof *emitters * (size_t)emitter_cap);
@@ -1341,6 +1350,7 @@ void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime) {
 }
 
 void particles_tick(World *w) {
+    thread_guard_client_only("particles_tick");
     if (getenv("SC_PARTICLE_DEMO")) demo_spawn(w);
     /* ParticleManager.updateEffects: tick the lists layer by layer (depth-mask-off list first) in insertion order;
      * particles spawned meanwhile (lava smoke, huge-explosion children, drip splashes, everything the world and entity
@@ -1401,6 +1411,14 @@ void particles_clear(void) {
 }
 /* ------------------------------------------------------------------ rendering */
 
+/* Particle.getBrightnessForRender (Particle.java:271-276): World.isBlockLoaded first, so a particle over an unloaded
+ * column - or outside the build height, which World.isValid rejects - renders black rather than at full sky light.
+ * Every override below that calls super goes through this. */
+static int particle_light(World *w, int x, int y, int z) {
+    if (y < 0 || y >= 256 || !world_is_chunk_loaded(w, x >> 4, z >> 4)) return 0;
+    return world_get_combined_light(w, x, y, z, 0);
+}
+
 /* Particle.getBrightnessForRender with the per-class overrides, resolved to an RGB multiplier. */
 static void brightness(World *w, const Particle *p, float partial, float *lr, float *lg, float *lb) {
     int packed;
@@ -1409,21 +1427,22 @@ static void brightness(World *w, const Particle *p, float partial, float *lr, fl
         packed = 0xF000F0;
         break;
     case PK_DIGGING: {
-        int here = world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
-        packed = here == 0 ? world_get_combined_light(w, p->bx, p->by, p->bz, 0) : here;
+        /* ParticleDigging.getBrightnessForRender: super, else the source block's light - each isBlockLoaded-guarded */
+        int here = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
+        packed = here == 0 ? particle_light(w, p->bx, p->by, p->bz) : here;
         break;
     }
     case PK_LAVA: {
-        int n = world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
+        int n = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         packed = 0xF0 | (n >> 16 & 0xFF) << 16;
         break;
     }
     case PK_DRIP:
-        packed = p->lava ? 257 : world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
+        packed = p->lava ? 257 : particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         break;
     case PK_FLAME: {
         float f2 = clampf(((float)p->age + partial) / (float)p->max_age, 0.0f, 1.0f);
-        int n = world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
+        int n = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         int blk = n & 0xFF, sky = n >> 16 & 0xFF;
         blk += (int)(f2 * 15.0f * 16.0f);
         if (blk > 240) blk = 240;
@@ -1433,7 +1452,7 @@ static void brightness(World *w, const Particle *p, float partial, float *lr, fl
     case PK_PORTAL: case PK_ENCHANT: {
         float f2 = (float)p->age / (float)p->max_age;
         f2 *= f2; f2 *= f2;
-        int n = world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
+        int n = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         int blk = n & 0xFF, sky = n >> 16 & 0xFF;
         sky += (int)(f2 * 15.0f * 16.0f);
         if (sky > 240) sky = 240;
@@ -1441,7 +1460,7 @@ static void brightness(World *w, const Particle *p, float partial, float *lr, fl
         break;
     }
     default:
-        packed = world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0);
+        packed = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         break;
     }
     uint32_t lm = rw_lightmap_argb(packed);
@@ -1578,8 +1597,7 @@ static void render_lit(World *w, const Particle *p, const Billboard *bb, double 
         double ty = p->lty + (p->ty - p->lty) * (double)partial + (double)p->y_off;
         double tz = p->ltz + (p->tz - p->ltz) * (double)partial;
         double x = ix + (tx - ix) * (double)f7, y = iy + (ty - iy) * (double)f7, z = iz + (tz - iz) * (double)f7;
-        int light = world_is_chunk_loaded(w, floor_i(p->x) >> 4, floor_i(p->z) >> 4)
-                  ? world_get_combined_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z), 0) : 0;
+        int light = particle_light(w, floor_i(p->x), floor_i(p->y), floor_i(p->z));
         glColor4f(1, 1, 1, 1);
         render_particle_entity(p->snap, x - cx, y - cy, z - cz, p->snap->rotationYaw, partial, light, 1);
         break;

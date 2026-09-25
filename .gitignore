@@ -10,13 +10,44 @@
 !/tools/gen/
 !/tools/unixcheck/
 !/tools/remap.py
+!/tools/genverify.c
+!/tools/testworlds.c
+!/tools/testworlds.sh
+
+# The Windows dependency build (zlib, libpng, libogg, libvorbis, LibreSSL). The recipe is kept - fetch.sh says how
+# to build them and manifest.txt pins the exact tarballs and their SHA-256s, and both have to be reviewable in the
+# diff for the download to be auditable at all. What comes out of it is not: tools/deps/{src,build,include,lib} is
+# ~120MB of upstream source and machine-specific static libraries, rebuildable at any time with "make deps".
+# (/tools/* above excludes the directory itself, and git will not look inside an excluded directory, so
+# tools/deps has to be re-included first and its contents excluded again.)
+!/tools/deps/
+/tools/deps/*
+!/tools/deps/fetch.sh
+!/tools/deps/manifest.txt
+!/tools/deps/un7z.py
+
+# tools/deps/mesa is prebuilt Mesa for Windows, fetched by "sh tools/deps/fetch.sh mesa" and excluded by the
+# line above like the rest of tools/deps. It is worth saying separately that this one is deliberate and not an
+# oversight: unlike everything else under tools/deps it is a third-party BINARY rather than something built here
+# from pinned source, so it is the last thing that should ever end up in the repository. The two files that are
+# kept - fetch.sh and manifest.txt - are enough to fetch exactly those bytes again and to see, in the diff, if
+# the pin ever changes. un7z.py is kept for the same reason: it is what unpacks the .7z those binaries come in,
+# and a download that cannot be unpacked without an unreviewable extra tool is not auditable either.
 
 # Build output, test worlds and screenshots
 /build/
 *.o
 *.exe
+
+# Where the terminal front end parks the log while it owns the terminal (SC_TTY_LOG overrides it)
+/slopcraft-tty.log
 __pycache__/
 
 # LaTeX build products (the generated ch/gen-*.tex tables are kept so the manual builds without Python)
 /docs/manual/build/
 /docs/manual/*.pdf
+
+# Runtime output when the client is run from the repository root (a game directory's own
+# logs/ and crash-reports/ live under that directory, not here).
+/logs/
+/crash-reports/

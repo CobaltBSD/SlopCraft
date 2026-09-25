@@ -3,7 +3,8 @@
  * texture size with the values counted from the Java constructors (ModelInfo table entries).
  * Build (project root, Git Bash):
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_models_entity.c src/model_entity*.c \
- *         src/util.c src/mathx.c src/json.c src/nbt.c src/compress.c src/png.c src/zip.c -o build/test_models_entity.exe -lopengl32
+ *         src/util.c src/mathx.c src/json.c src/nbt.c src/compress.c src/png.c src/zip.c \
+ *         -Itools/deps/include -o build/test_models_entity.exe -lopengl32 -Ltools/deps/lib -lpng -lz
  * (link line may need more util sources; see the command in the report). No GL context is needed: display lists are
  * only compiled on first render. */
 #include "model_entity.h"

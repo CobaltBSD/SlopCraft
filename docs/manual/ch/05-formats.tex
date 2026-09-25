@@ -6,32 +6,56 @@ implementation accepts, what it writes, and where its output differs byte-for-by
 write --- which matters, because the goal is that a world can move freely between the two.
 
 \section{Compression}
+\label{sec:compression}
 
-\src{compress.c} implements DEFLATE decoding (RFC~1951) with the zlib and gzip wrappers, and an encoder. The decoder
-handles stored, fixed-Huffman and dynamic-Huffman blocks and is exercised against every compressed entry in the
-client jar when the default resources are imported.
+\src{compress.c} is DEFLATE (RFC~1951) on the system zlib (\S\ref{sec:syslibs}), with the zlib and gzip wrappers
+around it. Four primitives come from the library --- CRC-32, Adler-32, raw inflate and raw deflate --- and the
+framing on top of them is this file's: the \texttt{78 9C} zlib header, the \java{GZIPOutputStream} gzip header
+with no mtime, and the checksum trailers. The decoder is exercised against every compressed entry in the client
+jar when the default resources are imported.
 
-The encoder emits fixed-Huffman blocks with LZ77 matching over a hash chain. Its output is valid DEFLATE that any
-reader, including Java's \java{Inflater}, accepts.
+The encoder writes what vanilla writes, byte for byte, and does so by construction rather than by transcription.
+Java's \java{java.util.zip.Deflater} \emph{is} zlib --- the JDK bundles it and calls \texttt{deflateInit2} --- so
+matching it is not a matter of writing \emph{a} DEFLATE stream but of writing \emph{that} one, with the same lazy
+match search, the same block boundaries and the same Huffman tables. This file calls the same library with the
+same parameters: \java{DEFAULT\_COMPRESSION} (level~6, raw deflate, windowBits~15, memLevel~8, default strategy).
+\src{tests/test\_deflate.c} recompresses every chunk of every region file and every gzip \texttt{.dat} in the test
+worlds and requires the result to be identical to what vanilla wrote; it also feeds the input in
+\java{DeflaterOutputStream}-sized pieces, because zlib's output must not depend on where those fall.
 
-\begin{deviation}{compressed bytes}
-Java uses zlib's default compression, which chooses dynamic Huffman tables and a different match search. The
-compressed bytes this client writes to region files and \texttt{level.dat} are therefore not identical to what the
-Java client would write for the same data, and are typically somewhat larger. The decompressed contents are what
-matter to either client, and those are unaffected.
+There is no second implementation in the file. The DEFLATE encoder that used to be a port of zlib~1.2.8's
+\texttt{deflate\_slow}, \texttt{longest\_match}, \texttt{fill\_window} and \texttt{trees.c}, and the from-scratch
+inflate beside it, are gone. What remains of the latter is a bit reader and a Huffman decoder behind
+\texttt{SC\_INHOUSE\_INFLATE}, compiled only by \src{test\_deflate.c}, which walks a stream symbol by symbol to
+count its length-3 matches --- that is how it tells a stream written by a 4-byte-hash zlib fork from one written
+by stock zlib.
+
+\begin{deviation}{compression level}
+Only the default level is reproduced. Vanilla never uses another one for saves, and neither does this client, so a
+world written by either is byte-identical to one written by the other; a stream compressed at some other level
+would still decompress correctly but would not match.
 \end{deviation}
 
 \section{Default resources}
 
 The Java client loads its default resources from its own jar. This client reads no jar at run time: the resources
-are imported once with \texttt{--import-jar <minecraft-1.12.2-client.jar>}, which uses \src{zip.c} (it reads the
+are imported once with \flag{--import-jar <minecraft-1.12.2-client.jar>}, which uses \src{zip.c} (it reads the
 central directory and inflates entries; the jar is never modified) to copy every entry under \texttt{assets/} ---
 no classes --- into \texttt{<root>/resources/}, and writes \texttt{resources/index.txt}, the list of copied files in
 the order the jar stores them. The jar's root \texttt{pack.png} is copied as well: it is not under
 \texttt{assets/}, but \texttt{DefaultResourcePack.getPackImage} reads it from the classpath root, and it is the
 icon the \emph{Default} entry shows in the resource pack screen. A \texttt{resources/} tree imported before that
 clause existed has no \texttt{pack.png}; \src{assets.c} warns about this at startup, and the fix is to run
-\texttt{--import-jar} again.
+\flag{--import-jar} again.
+
+\src{zip.c} is not among the modules of \S\ref{sec:syslibs}, although a zip read from a resource pack is
+attacker-chosen data and the argument would otherwise apply. It is eighty lines: it finds the end-of-central-directory
+record, walks the central directory, and for each entry either copies a stored one or hands the deflate stream to
+\texttt{inflate\_raw}. All of the decompression --- which is where the interesting bugs live --- is therefore
+already the system zlib's, leaving offsets and lengths that the file itself declares and that the code
+range-checks against the mapped size. libarchive would replace those eighty lines with a dependency an order of
+magnitude larger than the four above, pulling in codecs for formats no resource pack uses. The exchange is not
+worth making.
 
 \src{assets.c} layers the resource lookup on top: files listed in \texttt{resources/index.txt} first, then
 objects named in the asset index (sounds and language files) from the \texttt{assets/objects} store. Directory
@@ -41,14 +65,35 @@ same as in the Java client.
 
 \section{PNG}
 
-\src{png.c} decodes every colour type at bit depths 1--16, with and without Adam7 interlacing, to 8-bit RGBA. It
-writes RGBA8 images (screenshots) with the compressor above. It is tested against every PNG among the default resources.
+\src{png.c} is libpng (\S\ref{sec:syslibs}) behind two functions: decode any colour type at bit depths 1--16,
+with or without Adam7 interlacing, to 8-bit RGBA, and write an RGBA8 image (screenshots, maps, the window icon).
+It is tested against every PNG among the default resources. This is the module with the strongest case for a
+library after the crypto: a PNG reaching \src{png.c} may have come out of a resource pack, off a server, or from a
+server list icon, and the decoder sizes its allocations from numbers in that file. The transformations libpng is
+asked for --- palette to RGB, sub-8-bit grey scaled to 0--255, \texttt{tRNS} to alpha, 16-bit samples reduced to
+their high byte, grey to RGB, an opaque filler where there is no alpha, Adam7 --- are the conversions the decoder
+that used to live here spelled out by hand, and while both existed, decoding every PNG in \texttt{resources/},
+\texttt{assets/} and \texttt{1.12.2/} with each gave byte-identical RGBA for all 1545 of them. Chunk CRCs are
+deliberately not enforced, because that decoder never checked them and packs exist that would fail. Nothing
+compares written PNGs with vanilla's --- it writes screenshots and maps with \java{ImageIO} --- so the encoder is
+free to differ, and libpng's does, by choosing filters per row.
 
 \section{JSON}
 
 \src{json.c} is deliberately lenient: it accepts comments and trailing commas, both of which appear in the asset
 JSON Mojang ships. It does not preserve key order beyond the order of appearance, which is all the models,
 blockstates, advancements and loot tables require.
+
+There is no \texttt{SC\_USE\_*} for JSON, and that is a decision rather than an omission. Neither JSON parser here
+is trying to implement JSON. \src{json.c} is trying to implement \emph{Gson's} leniency, because that is what
+vanilla reads its assets with and a stricter parser would reject files the Java client loads. The second one, the
+\texttt{GJ} tree in \src{datafix.c}, goes further: it reproduces a subset of Gson 2.8.0 in UTF-16 and, more to the
+point, reproduces \emph{which Java exception each malformed document raises} --- \java{JsonParseException},
+\java{IllegalStateException}, \java{ClassCastException} --- because \java{SignStrictJSON} and
+\java{BookPagesStrictJSON} catch the first and let the others escape the data fixer, and the difference decides
+whether a sign keeps its text or a whole chunk is dropped. A conforming third-party parser answers ``valid'' or
+``invalid''. That is the wrong question, and swapping either of these for one would trade a hundred and
+seventy-eight lines of \src{json.c} for a parity regression.
 
 \section{NBT}
 

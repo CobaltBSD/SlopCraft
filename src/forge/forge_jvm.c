@@ -116,10 +116,14 @@ int fj_find_java(const char *setting, const char *root, char *home, size_t n, ch
 int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts, char *err, size_t errlen) {
     if (fj_vm) return 1;
 #ifdef _WIN32
-    char bin[1200];
+    /* LOAD_WITH_ALTERED_SEARCH_PATH is only honoured for a fully qualified path, and a Java home found through a
+     * relative JAVA_HOME or through <root>/tools is not one, so both paths are made absolute first. */
+    char bin[1200], abslib[1200], absbin[1200];
     snprintf(bin, sizeof bin, "%s/bin", home);
-    SetDllDirectoryA(bin);   /* jvm.dll's own dependencies (vcruntime, jimage) live in <home>/bin */
-    g_lib = (void *)LoadLibraryExA(libpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!GetFullPathNameA(libpath, sizeof abslib, abslib, NULL)) snprintf(abslib, sizeof abslib, "%s", libpath);
+    if (!GetFullPathNameA(bin, sizeof absbin, absbin, NULL)) snprintf(absbin, sizeof absbin, "%s", bin);
+    SetDllDirectoryA(absbin);   /* jvm.dll's own dependencies (vcruntime, jimage) live in <home>/bin */
+    g_lib = (void *)LoadLibraryExA(abslib, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     SetDllDirectoryA(NULL);
     if (!g_lib) { snprintf(err, errlen, "could not load %s (error %lu)", libpath, (unsigned long)GetLastError()); return 0; }
     CreateJavaVM_t create = (CreateJavaVM_t)(void (*)(void))GetProcAddress((HMODULE)g_lib, "JNI_CreateJavaVM");

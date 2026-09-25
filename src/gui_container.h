@@ -35,6 +35,9 @@ struct Container {
     int drag_mode, drag_event;
     int drag_slots[MAX_SLOTS], drag_count;
     Game *g;
+    /* Container.slotClick's EntityPlayer: whose cursor stack, hotbar and capabilities the click uses. NULL (every
+     * client container) means g->player, the local one; server_window.c sets it to a remote player instead. */
+    Player *player;
     ItemStack (*transfer)(Container *c, int index);            /* transferStackInSlot, returns a copy (caller frees) */
     void (*changed)(Container *c, int index);                   /* inventory markDirty / onCraftMatrixChanged */
     void (*on_take)(Container *c, int index, ItemStack *taken); /* Slot.onTake extra behaviour */
@@ -74,6 +77,14 @@ void slot_put(Container *c, int i, ItemStack st);
 ItemStack slot_decr(Container *c, int i, int n);
 /* generic transferStackInSlot for "tile slots [0,n) then player inventory" containers (chest/dispenser/hopper/shulker) */
 ItemStack transfer_tile_then_player(Container *c, int index, int tile_slots, int check_count);
+
+/* ---- InventoryMerchant / SlotMerchantResult (gui_entity.c), shared with server_window.c's merchant window ---- */
+/* MerchantRecipeList.areItemStacksExactlyEqual(input, recipe) */
+int merchant_stacks_exactly_equal(const ItemStack *in, const ItemStack *recipe);
+/* MerchantRecipeList.canRecipeBeUsed: the recipe at n only, or (n == 0 / out of range) the first that fits; -1 none */
+int merchant_can_recipe_be_used(MerchantRecipe *list, int count, const ItemStack *a, const ItemStack *b, int n);
+/* SlotMerchantResult.doTrade: pays the recipe out of the two payment slots; 0 when they do not cover it */
+int merchant_recipe_do_trade(const MerchantRecipe *r, ItemStack *a, ItemStack *b);
 
 /* ---- GuiContainer ---- */
 typedef struct ContainerScreen ContainerScreen;
@@ -151,6 +162,9 @@ int  recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx
 int  recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr);
 void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
 void recipe_book_slot_clicked(RecipeBook *rb, int slot);
+/* GuiRecipeBook.placeRecipe / ServerRecipePlacer: the grid goes back into the inventory and the recipe is laid
+ * out in it (repeated while the inventory allows when `all`).  Returns the ingredient slots filled. */
+int  recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all);
 void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
 /* the toggle button drawn by the container screen itself (GuiButtonImage 10) */
 void recipe_book_draw_button(RecipeBook *rb, int x, int y, const char *texture, int u, int v, int mx, int my);

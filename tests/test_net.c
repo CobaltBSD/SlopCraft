@@ -4,17 +4,20 @@
  *
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
- *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_net.c src/net_protocol.c src/net_crypto.c \
+ *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include tests/test_net.c \
+ *     src/net_protocol.c src/net_crypto.c \
  *     src/net_socket.c src/net_dns.c src/net_client.c src/net_play.c src/world.c src/region.c src/block.c src/tileentity.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c -o build/test_net.exe -lws2_32 \
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c -o build/test_net.exe \
+ *     -lws2_32 -Ltools/deps/lib -lcrypto -lbcrypt -lcrypt32 -lz \
  *     && ./build/test_net.exe
  *   (entity_net.c is the real multiplayer entity code; the rest of the entity system is stubbed below; stats.c /
  *    advancements.c / maps.c are stubbed too, and net_gui.c is not linked: it is pure OpenGL/screen code)
  *   (on Linux/BSD add -D_POSIX_C_SOURCE=200809L and use -lpthread -lm instead of -lws2_32)
  * Unit tests only:
- *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -DNET_TEST_UNIT_ONLY tests/test_net.c \
+ *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include -DNET_TEST_UNIT_ONLY \
+ *     tests/test_net.c \
  *     src/net_protocol.c src/net_crypto.c src/net_socket.c src/net_dns.c src/util.c src/json.c src/nbt.c src/compress.c \
- *     -o build/test_net_unit.exe -lws2_32 && ./build/test_net_unit.exe
+ *     -o build/test_net_unit.exe -lws2_32 -Ltools/deps/lib -lcrypto -lbcrypt -lcrypt32 -lz && ./build/test_net_unit.exe
  */
 #include "../src/net.h"
 #include <stdio.h>
@@ -306,7 +309,7 @@ typedef int TestSock;
 
 /* a fake name server on 127.0.0.x:port. mode 0 answers the SRV record, 1 answers with TC set and no records (the TCP
  * listener on the same port answers in full), 2 answers NXDOMAIN, 3 never answers. */
-typedef struct { TestSock udp; NetSocket tcp; int mode, stop, served_udp, served_tcp; } FakeDns;
+typedef struct { TestSock udp; NetSocket tcp; int mode, stop; volatile int served_udp, served_tcp; } FakeDns;
 
 static size_t dns_reply(const uint8_t *q, size_t qlen, int mode, int tcp, uint8_t *out) {
     memcpy(out, q, qlen);
@@ -361,6 +364,14 @@ static void fake_dns_main(void *arg) {
 }
 
 /* binds a fake server on ip:*port (port 0 picks one); returns 0 on failure */
+/* The fake server counts what it answered on its own thread, so the lookup returning is not proof that the count
+ * has landed here yet: wait for it rather than reading once, which is what made this test flaky on a loaded machine. */
+static int served(volatile int *counter, int want, double secs) {
+    double end = net_time() + secs;
+    while (*counter < want && net_time() < end) net_sleep_ms(5);
+    return *counter == want;
+}
+
 static int fake_dns_start(FakeDns *d, const char *ip, int *port, int mode, NetThread **t) {
     memset(d, 0, sizeof *d);
     d->mode = mode;
@@ -422,8 +433,10 @@ static void test_dns(void) {
     if (!fake_dns_start(&a, "127.0.0.1", &dns_port, 0, &ta)) { printf("dns: no UDP socket, lookup part skipped\n"); return; }
     const char one[1][64] = {"127.0.0.1"};
     port = 0;
-    CHECK(net_srv_lookup_with(one, 1, dns_port, "mc.example.org", target, sizeof target, &port, 1000) == 1);
-    CHECK_STR(target, "mc.example.org."); CHECK(port == 25570 && a.served_udp == 1);
+    /* generous timeouts: these talk to a fake DNS server over loopback, and a 1 s budget turns a loaded build
+     * machine into a test failure. What is under test is the answer, not how fast the machine is. */
+    CHECK(net_srv_lookup_with(one, 1, dns_port, "mc.example.org", target, sizeof target, &port, 5000) == 1);
+    CHECK_STR(target, "mc.example.org."); CHECK(port == 25570 && served(&a.served_udp, 1, 2.0));
     /* a silent first server: its timeout passes, the second one answers */
     int silent_ok = fake_dns_start(&b, "127.0.0.2", &dns_port, 3, &tb);
     if (silent_ok) {
@@ -432,7 +445,7 @@ static void test_dns(void) {
         port = 0;
         CHECK(net_srv_lookup_with(two, 2, dns_port, "mc.example.org", target, sizeof target, &port, 300) == 1);
         double dt = net_time() - t0;
-        CHECK(port == 25570 && b.served_udp == 1 && a.served_udp == 2 && dt >= 0.25 && dt < 2.0);
+        CHECK(port == 25570 && served(&b.served_udp, 1, 2.0) && served(&a.served_udp, 2, 2.0) && dt >= 0.25 && dt < 8.0);   /* the lower bound is the point: it waited out the silent server */
         fake_dns_stop(&b, tb);
     }
     /* NXDOMAIN from the first server ends the lookup: the second is not asked */
@@ -455,7 +468,7 @@ static void test_dns(void) {
         port = 0;
         CHECK(tcd.tcp != NET_INVALID_SOCKET);
         CHECK(net_srv_lookup_with(tcs, 1, tc_port, "mc.example.org", target, sizeof target, &port, 1000) == 1);
-        CHECK(port == 25570 && tcd.served_udp == 1 && tcd.served_tcp == 1);
+        CHECK(port == 25570 && served(&tcd.served_udp, 1, 2.0) && served(&tcd.served_tcp, 1, 2.0));
         fake_dns_stop(&tcd, tt);
     }
     /* ServerAddress: only port 25565 is looked up */
@@ -1082,6 +1095,8 @@ void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {}
 int gen_biome_at(ChunkGenerator *g, int x, int z) { return 1; }
 void gen_find_spawn(ChunkGenerator *g, struct World *w, int *x, int *y, int *z) {}
 void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_warm_structures(ChunkGenerator *g, struct World *w, int cx, int cz) {}
+void gen_prewarm(void) {}
 void structs_save_data(ChunkGenerator *g, struct World *w) {}
 void (*structs_file_writer)(const char *path, const struct Nbt *root, int via_tmp);
 void gen_create_bonus_chest(struct World *w) {}
@@ -1118,6 +1133,7 @@ void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *id
 Nbt *adv_recipe_book_write(const char *name) { stub_book_rw++; return nbt_new(TAG_COMPOUND, name); }
 void adv_recipe_book_read(const Nbt *tag) { (void)tag; stub_book_rw++; }
 static int stub_map_id = -1, stub_map_scale, stub_map_deco, stub_map_columns, stub_map_rows, stub_map_first;
+void maps_free(World *w) { (void)w; }
 void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t *deco, int deco_count,
                        int min_x, int min_z, int columns, int rows, const uint8_t *data) {
     (void)w; (void)tracking; (void)min_x; (void)min_z;
@@ -2180,6 +2196,16 @@ static const char *test_translate(const char *key) {
     return key;
 }
 
+/* NetworkSystem.addLocalEndpoint, for the local-client check at the end: hands the client the other end of a
+ * NetPipe whose server end the test already holds. */
+static NetPipe *g_local_pipe;
+static int local_endpoint_stub(NetConn *client, char *err, size_t errlen) {
+    if (!g_local_pipe) { snprintf(err, errlen, "no pipe"); return -1; }
+    net_conn_init_pipe(client, g_local_pipe, 1);
+    g_local_pipe = NULL;
+    return 0;
+}
+
 void test_net_loopback(int *fails_io, int *checks_io) {
     fails = *fails_io;
     checks = *checks_io;
@@ -2514,6 +2540,47 @@ void test_net_loopback(int *fails_io, int *checks_io) {
                               "Chunk Packet trying to allocate too much memory on read.");
         CHECK(!net_active() && g->world == NULL);
         net_sock_close(bs.listener);
+    }
+
+    /* 12. NetworkManager.isLocalChannel survives SPacketJoinGame.
+     * Single player joins the integrated server over a NetPipe, and net_is_local() is what tells that apart from a
+     * real server: the pause menu's "Save and Quit to Title" (which stops the server and saves the world, instead
+     * of disconnecting and showing the server list), whether "Open to LAN" is offered at all, and
+     * Minecraft.isGamePaused all hang off it. A Join Game packet arrives on that pipe at login and again on every
+     * respawn and dimension change, so resetting the flag with the rest of the session state made it false for the
+     * whole of single player. */
+    {
+        CHECK(!net_active() && !net_is_local());
+        NetPipe *pipe = net_pipe_new();
+        CHECK(pipe != NULL);
+        NetConn srv;
+        net_conn_init_pipe(&srv, pipe, 0);      /* the test holds the server end */
+        g_local_pipe = pipe;                    /* the client takes the other when it asks for an endpoint */
+        net_local_endpoint = local_endpoint_stub;
+        memset(g, 0, sizeof *g);
+        CHECK(net_client_start_local(g, "Tester"));
+        CHECK(net_is_local());              /* before anything has been received */
+        Buf b = (Buf){0};
+        pw_string(&b, "4566e69f-c907-48ee-8d71-d7ba5aa00d20");
+        pw_string(&b, "Tester");
+        srv_send(&srv, LOGIN_S_SUCCESS, &b);
+        b = (Buf){0};
+        pw_i32(&b, 7); pw_u8(&b, 1); pw_i32(&b, 0); pw_u8(&b, 2); pw_u8(&b, 20); pw_string(&b, "default"); pw_bool(&b, 0);
+        srv_send(&srv, SP_JOIN_GAME, &b);
+        double jend = net_time() + 3.0;
+        while (net_time() < jend && !g->world) { net_tick(g); net_sleep_ms(2); }
+        CHECK(g->world != NULL);
+        CHECK(net_is_local());              /* the Join Game packet must not have cleared it */
+        /* a second Join Game, as a dimension change sends */
+        b = (Buf){0};
+        pw_i32(&b, 7); pw_u8(&b, 1); pw_i32(&b, -1); pw_u8(&b, 2); pw_u8(&b, 20); pw_string(&b, "default"); pw_bool(&b, 0);
+        srv_send(&srv, SP_JOIN_GAME, &b);
+        for (int i = 0; i < 60; i++) { net_tick(g); net_sleep_ms(2); }
+        CHECK(net_is_local());
+        net_disconnect(g, NULL);
+        CHECK(!net_is_local());             /* and the session ending clears it */
+        net_conn_close(&srv);
+        net_local_endpoint = NULL;
     }
     *fails_io = fails;
     *checks_io = checks;

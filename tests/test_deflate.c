@@ -1,6 +1,8 @@
 /* test_deflate.c - compress.c's DEFLATE encoder against java.util.zip.Deflater (zlib 1.2.8 at level 6).
  *
- * Oracle: the test worlds in build/testgame/saves (NEVER 1.12.2/saves). Every chunk in every region file
+ * Oracle: the test worlds in build/testgame/saves (NEVER 1.12.2/saves), which tools/testworlds.sh makes and
+ * tests/testworlds.h declares. In practice the oracle is the halloween copy: it is the one test world whose
+ * region files a real vanilla client wrote, and that is exactly why it is a copy and not generated. Every chunk in every region file
  * (region/, DIM-1/region/, DIM1/region/: RegionFile, compression type 2 = DeflaterOutputStream, zlib wrapper) and
  * every gzip .dat / .nbt file (CompressedStreamTools.writeCompressed = GZIPOutputStream) is decompressed with
  * zlib_decompress / gzip_decompress and recompressed with zlib_compress / gzip_compress; the result must be
@@ -14,12 +16,19 @@
  * generated inputs: empty, 1 byte, repetitive, 64 KiB+ window crossing, random = stored blocks, Huffman bit length
  * overflow, far matches), chunked feeding, and round trips through zlib_decompress / gzip_decompress.
  *
+ * This is the check that compress.c's use of the system zlib reproduces vanilla's bytes, which is the whole reason
+ * the library is a hard requirement rather than a convenience.
+ *
  * Build + run from the project root (Git Bash); compress.c is included directly for its internal chunked entry:
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
- *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_deflate.c src/util.c \
+ *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include \
+ *     tests/test_deflate.c src/util.c -Ltools/deps/lib -lz \
  *     -o build/test_deflate.exe && ./build/test_deflate.exe [saves_dir [world]]
- *   (default build/testgame/saves, every world; on Linux/BSD add -D_POSIX_C_SOURCE=200809L)
+ *   (default build/testgame/saves, every world; on Linux/BSD add -D_POSIX_C_SOURCE=200809L, drop the deps paths)
  */
+/* count_len3 below reads a DEFLATE stream symbol by symbol with the bit reader and Huffman decoder that compress.c
+ * keeps behind this macro and compiles for nobody else; this asks for them (the client never does). */
+#define SC_INHOUSE_INFLATE 1
 #include "../src/compress.c"
 #include <dirent.h>
 #include <stdio.h>
@@ -404,7 +413,7 @@ int main(int argc, char **argv) {
     if (S.gz_chunk_total) pct("gzip (type 1) region chunks identical:", S.gz_chunk_match, S.gz_chunk_total);
     if (S.mcr_total) pct("legacy McRegion .mcr chunks identical (info):", S.mcr_match, S.mcr_total);
     pct("every 8th fed in 512 / 8192-byte pieces, same:", S.piece_same, S.piece_checked);
-    CHECK(world || S.zlib_total > 0, "no region chunks found under %s", saves);
+    CHECK(world || S.zlib_total > 0, "no region chunks found under %s - run  sh tools/testworlds.sh", saves);
     CHECK(S.zlib_mismatch == 0, "%d vanilla region chunks differ", S.zlib_mismatch);
     CHECK(S.dat_mismatch == 0, "%d vanilla .dat files differ", S.dat_mismatch);
     printf("%d checks, %d failures\n%s\n", checks, fails, fails ? "TEST_DEFLATE FAILED" : "TEST_DEFLATE PASSED");

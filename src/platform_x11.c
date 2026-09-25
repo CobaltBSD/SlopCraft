@@ -71,6 +71,9 @@ static struct {
     char *clip_buf;
 } X;
 
+/* This backend is the windowed one; src/platform_headless.c is the build that answers 1 (see platform.h). */
+int plat_is_headless(void) { return 0; }
+
 /* ------------------------------------------------------------------ events */
 
 static void push_event(const Event *e) {
@@ -483,6 +486,11 @@ static void handle_event(XEvent *ev) {
         if (ev->xconfigure.window == X.win &&
             (ev->xconfigure.width != X.width || ev->xconfigure.height != X.height)) {
             Event e;
+            /* Logged because a window manager that resizes the frame without resizing this window, or that sends
+             * the configure to the frame only, looks from inside the game exactly like a renderer that ignored
+             * the resize - and the two need different fixes. */
+            log_info("x11: window resized %dx%d -> %dx%d", X.width, X.height,
+                     ev->xconfigure.width, ev->xconfigure.height);
             X.width = ev->xconfigure.width;
             X.height = ev->xconfigure.height;
             memset(&e, 0, sizeof e);
@@ -838,6 +846,11 @@ void plat_set_fullscreen(int on) {
     X.fullscreen = on;
 }
 
+/* Injected input belongs to the headless build (platform_headless.c). Here there is a real keyboard and a real
+ * pointer to read, and mixing synthetic events into their state would only make the two disagree. */
+void plat_inject_event(const Event *e) { (void)e; }
+void plat_inject_mouse(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; }
+
 int plat_key_down(int key) {
     return (key > 0 && key < KEY_COUNT) ? X.keys[key] : 0;
 }
@@ -1002,4 +1015,11 @@ int plat_open_url(const char *target) {
     }
     do st = waitpid(pid, &status, 0); while (st < 0 && errno == EINTR);
     return st == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* --no-show (platform.h). Not implemented here: an unmapped X window is not a valid GLX drawable to render
+ * into, so the off-screen equivalent is a GLXPbuffer, which this backend does not create. Under X11 the same
+ * job is done by "make tty", which renders through Mesa EGL into a pbuffer and takes no screen at all. */
+void plat_set_no_show(int on) {
+    if (on) log_warn("platform: --no-show is not implemented on X11; use the tty build for an off-screen run");
 }

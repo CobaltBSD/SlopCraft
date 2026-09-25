@@ -1,0 +1,885 @@
+.\" slopcraft.6 - manual page for the SlopCraft client.
+.\" Section 6 (games), the section the Debian and BSD conventions give to a game's own binary; the player-facing
+.\" flags below are a game's, not a system utility's.
+.\" SPDX-License-Identifier: 0BSD
+.TH SLOPCRAFT 6 "September 2026" "SlopCraft" "Games Manual"
+.SH NAME
+slopcraft \- a Minecraft 1.12.2 client written in C99
+.SH SYNOPSIS
+.B slopcraft
+.RI [ option " ...]"
+.br
+.B slopcraft \-\-import-jar
+.I minecraft-1.12.2-client.jar
+.br
+.B slopcraft
+.BR \-h | \-\-help
+.br
+.B slopcraft
+.BR \-V | \-\-version
+.br
+.B slopcraft-server
+.RI [ option " ...]"
+.SH DESCRIPTION
+.B slopcraft
+is a from-scratch reimplementation of the Minecraft Java Edition 1.12.2 client in C99, with Xlib/GLX front ends on
+Unix and a Win32/WGL front end on Windows.
+It uses the original game data as plain files and never reads a jar at run time; it reads and writes vanilla
+1.12.2 saves (Anvil region files,
+.IR level.dat ,
+player data).
+No Java is involved: zip, JSON, NBT, AES/SHA\-1 and all game logic are implemented in the program itself, and
+DEFLATE, PNG, Ogg Vorbis and RSA come from zlib, libpng, libvorbis and OpenSSL, which the program requires.
+.PP
+Run with no options,
+.B slopcraft
+opens the main menu on the saves and settings in the game directory; see
+.B FILES
+for the layout it expects.
+Before the first run the default resources have to be imported once out of a vanilla client jar with
+.BR \-\-import-jar .
+.PP
+Some options exist only for automated testing
+.RB ( \-\-script ,
+.BR \-\-frames ,
+.BR \-\-screenshot ,
+.BR \-\-exec ,
+.BR \-\-look );
+they are described here because the project's own screenshots and visual tests are produced with them.
+.PP
+No option makes a run headless.
+A build that needs no window system, no
+.B DISPLAY
+and no GPU is a separate binary,
+.BR build/slopcraft-headless ,
+produced by
+.BR "make headless" :
+it links a platform layer with no window system under it and a GL that keeps real state but rasterises nothing.
+Every option below applies to it too, except that it opens no audio device, its framebuffer is fixed at the
+.B \-\-width
+and
+.B \-\-height
+given and cannot be resized, and its only input is
+.BR \-\-script .
+.PP
+Two further binaries draw without a window system.
+.BR build/slopcraft-tty ,
+from
+.BR "make tty" ,
+draws in a terminal, through EGL where the build found one \(em a real OpenGL with no window system at all, which
+on a machine with no GPU means Mesa's llvmpipe \(em and otherwise through the software rasteriser this tree
+carries itself, which is what a Windows build always gets.
+The start-up log names which.
+See the
+.B "Terminal front end"
+options below.
+.BR build/slopcraft-drm ,
+from
+.BR "make drm" ,
+drives the display itself through DRM/KMS on a bare Linux or OpenBSD console \(em no X server, no compositor and
+no terminal \(em and reads the keyboard and the mouse from the input devices; see the
+.B "DRM/KMS console front end"
+options below.
+That one has never been run on real hardware.
+.SH OPTIONS
+An option whose arguments are missing, an option that is not listed here, and a bare word that is not an option's
+argument are all usage errors: a short hint goes to standard error and the program exits with status 2 without
+opening a window.
+.SS Directories
+.TP
+.BI \-\-root " DIR"
+The directory holding
+.I resources/
+(the default resources imported from the client jar) and
+.I assets/
+(the asset index and objects).
+When it is not given, the program looks for
+.I resources/index.txt
+or
+.I assets/indexes/1.12.json
+in
+.BR . ,
+.B ..
+and
+.BR ../.. ,
+in that order, and otherwise falls back to the parent of the directory holding the executable.
+.TP
+.BI \-\-gamedir " DIR"
+The game directory:
+.IR saves/ ,
+.IR resourcepacks/ ,
+.I options.txt
+and the rest.
+Default:
+.IR <root>/1.12.2 .
+.TP
+.BI \-\-import-jar " JAR"
+One-time setup.
+Copy the default resources out of a vanilla
+.I minecraft-1.12.2-client.jar
+into
+.IR <root>/resources ,
+then exit without starting the game.
+Only the files under the jar's
+.I assets/
+and the root
+.I pack.png
+are copied; no classes are read.
+A file list is written to
+.I <root>/resources/index.txt
+in the jar's order, which fixes the order recipes and advancements load in, as in the Java client.
+Honours
+.BR \-\-root .
+.SS Startup
+.TP
+.BI \-\-world " NAME"
+Open the save in
+.I <gamedir>/saves/NAME
+immediately instead of showing the main menu.
+.I NAME
+is the save's folder name, not its display name.
+A world that cannot be loaded is reported in the log and the main menu is shown instead; this is not a usage
+error.
+.TP
+.BI \-\-new-world " NAME SEED"
+Create a world with that folder and display name and that numeric seed, and open it.
+The world is created with the default generator and the default (survival) game type.
+.TP
+.BI \-\-exec " COMMAND"
+Run a command as operator once the world named by
+.B \-\-world
+or
+.B \-\-new-world
+has loaded, as if it had been typed into the chat with cheats on; the leading slash is optional.
+Repeatable, up to 16 commands, which run in the order given; a seventeenth is logged and ignored.
+Without one of those two options nothing is run.
+.TP
+.BI \-\-look " YAW PITCH"
+Set the player's initial view direction, in degrees, after
+.B \-\-world
+has loaded.
+Positive pitch looks down, which is the vanilla convention.
+Ignored with
+.BR \-\-new-world .
+.TP
+.BI \-\-username " NAME"
+The session name sent when joining a server, as
+.B net.minecraft.client.main.Main
+receives it from the launcher.
+Default:
+.BR Player ,
+which a server that knows the account under another spelling will refuse.
+.B SLOPCRAFT_USERNAME
+is consulted when this option is absent.
+.TP
+.B \-\-no-server-thread
+Run the integrated server's tick loop on the frame loop instead of on a thread of its own, which is the default.
+Single player always goes through the integrated server \(em it opens and owns the world and the client joins it
+over a loopback connection, as vanilla does \(em so this only moves the server's clock.  A world with mods loaded
+takes this shape whatever the option says, and says so in the log, because the mod runtime runs on the game thread
+and nowhere else.
+.TP
+.BI \-\-connect " ADDR"
+Join a multiplayer server on start instead of showing the main menu, as direct connect in the multiplayer screen
+does.
+.I ADDR
+is
+.I host
+or
+.IR host:port ;
+the default port is 25565 and is then subject to the
+.B _minecraft._tcp
+SRV lookup. Takes precedence over
+.BR \-\-world .
+A world of your own is opened to other players from inside the game with
+.BR /publish ,
+optionally
+.IR "/publish <port>" .
+.SS Window
+.TP
+.BI \-\-width " N"
+Window width in pixels. Default: 854.
+.TP
+.BI \-\-height " N"
+Window height in pixels. Default: 480.
+.SS Terminal front end
+These exist only in a binary built with
+.BR "make tty" ,
+which draws the game in the terminal instead of a window;
+.B \-\-width
+and
+.B \-\-height
+do not apply to it.
+.TP
+.BI \-\-tty-mode " MODE"
+Colour:
+.BR auto ", " truecolor ", " 256 " or " ascii .
+The default,
+.BR auto ,
+takes 24\-bit colour when
+.B COLORTERM
+says
+.B truecolor
+or
+.BR 24bit
+(and always on Windows), the xterm 256\-colour cube when
+.B TERM
+mentions
+.BR 256color ,
+and luminance shading otherwise.
+.TP
+.BI \-\-tty-size " COLSxROWS"
+Draw on that many terminal cells instead of asking the terminal how big it is.
+The size is otherwise taken from
+.BR TIOCGWINSZ ,
+or from
+.B GetConsoleScreenBufferInfo
+on a Windows console, or \(em over a pseudo\-terminal, where neither answers \(em from the cursor\-position report,
+or from
+.B COLUMNS
+and
+.BR LINES ;
+the log line says which of them answered.
+.TP
+.BI \-\-tty-render " WxH"
+Render at that resolution and box\-filter it down onto the cells.
+This is the resolution the game lays its interface out for and the one every screenshot is taken at; it is not
+the terminal's size, which only decides how far the picture is scaled down.
+The default is 320x240 \(em the smallest screen the vanilla GUI is designed for \(em widened to the shape of the
+terminal so that the picture fills the cells, and never below what the cells can show.
+.B 854x480
+matches the windowed client and gives the smoothest downscale, at roughly five times the cost against this tree's
+own software rasteriser, and rather less than that against Mesa's llvmpipe.
+Nothing below 320x240 is accepted: the GUI scale factor cannot go below 1, so a smaller framebuffer would crop
+the interface rather than shrink it.
+.SS DRM/KMS console front end
+These exist only in a binary built with
+.BR "make drm" ,
+which drives the display directly through DRM/KMS on a bare console \(em no X server, no compositor and no
+terminal \(em and reads the keyboard and the mouse from the input devices: evdev
+.RI ( /dev/input/event* )
+on Linux, wscons
+.RI ( /dev/wskbd ", " /dev/wsmouse )
+on OpenBSD.
+It is built for those two systems only.
+.B Ctrl+Alt+Backspace
+quits from anywhere,
+.B Ctrl+Alt+F1
+to
+.B F12
+switch virtual terminal, and
+.B SIGTERM
+from another terminal quits and saves.
+.PP
+.B This front end has never been run on hardware.
+It was written and compile\-checked on a machine with no DRM device; start it only when you can reach the machine
+from another terminal.
+.TP
+.B \-\-drm-list
+List every
+.IR /dev/dri/card* ,
+its connectors and their modes on standard output, then exit.
+This is what to run first on a machine that shows nothing.
+.TP
+.BI \-\-drm-device " PATH"
+Use that card instead of trying
+.I /dev/dri/card0
+through
+.IR card7 .
+Without it, the first card with a connected connector that has at least one mode is taken \(em a machine with two
+GPUs has two cards and only one of them has the cable in it.
+.TP
+.BI \-\-drm-connector " NAME"
+Drive that connector:
+.BR HDMI-A-1 ", " eDP-1 ", " DP-2 ,
+the same names
+.BR xrandr (1)
+and
+.BR drm_info (1)
+print, matched without regard to case.
+Default: the first connected one.
+.TP
+.BI \-\-drm-mode " WxH" [ @HZ ]
+Use that video mode.
+Default: the mode the display says it prefers, which for a flat panel is its native resolution.
+.TP
+.BI \-\-drm-render " WxH"
+Software builds only: render at that resolution and scale it up to the video mode, letterboxed.
+A software build \(em one made where Mesa's GBM and EGL were not found, or with
+.B DRM_GL=soft
+\(em rasterises every pixel on the CPU, so it renders at 854x480 by default rather than at the mode's own
+resolution.
+A hardware build renders at the mode's resolution and ignores this, and
+.B \-\-width
+and
+.B \-\-height
+with it.
+.TP
+.BI \-\-drm-keyboard " PATH"
+Read the keyboard from that device node and do not look for one.
+See
+.B \-\-drm-mouse
+below.
+.TP
+.BI \-\-drm-mouse " PATH"
+Read the mouse from that device node and do not look for one.
+On Linux the enumeration opens every
+.I /dev/input/event*
+node that reports letter keys or relative motion with a left button, which is usually right; these are the escape
+hatch when it is not.
+There is no hotplug on either system: a device plugged in after start\-up is not noticed.
+.SS Automation
+.TP
+.BI \-\-script " FILE"
+Run a frame-timed input script.
+Each line is a frame number, white space, an operation and the rest of the line as its argument; operations run
+when the frame counter reaches or passes the number, so the numbers have to increase.
+A line that does not start with a number is skipped, which is the only kind of comment there is: there is no
+comment character, and anything after an operation's argument on the same line is part of that argument.
+The operations are
+.BR key ", " keyup " (an LWJGL key code), " char " (a character code), " f3 " (a key with F3 held),"
+.BR down ", " up " (a mouse button: 0 left, 1 right), " wheel ", " mouse " (a cursor position in window pixels),"
+.BR look " (yaw and pitch), " cmd " (a command run as operator), " pickup ", " sound ", " cheats ", " open ","
+.BR shot " (write a PNG to the given path) and " quit .
+.TP
+.BI \-\-frames " N"
+Quit after
+.I N
+frames, logging a line with the frame rate and the chunk renderer's counters once a second.
+.TP
+.BI \-\-screenshot " FILE"
+Write the final frame of a
+.B \-\-frames
+run to
+.I FILE
+as a PNG.
+Without
+.B \-\-frames
+nothing is written; unlike the screenshot key and the script's
+.B shot
+operation this is the run's last act.
+.TP
+.B \-\-no\-show
+Create the window but never show it, never bring it to the front, never give it the keyboard focus and never
+grab or confine the mouse.
+Windows needs a window for a WGL context, so this is how a benchmark gets the machine's real driver and real GPU
+timings without taking the screen from whoever is using the machine.
+Nothing can be typed at a window that is not on screen, so use it with
+.B \-\-script
+and
+.BR \-\-frames ;
+.B shot
+and
+.B \-\-screenshot
+still work, because they read the back buffer.
+Windows only: under X11 an unmapped window is not a GLX drawable, so the flag warns and does nothing there and
+the terminal build (Mesa EGL into a pbuffer) is the off\-screen route instead; the headless, terminal and DRM
+builds have no window to hide and ignore it.
+.SS Information
+.TP
+.BR \-h ", " \-\-help
+Print a list of the options to standard output and exit with status 0.
+.TP
+.BR \-V ", " \-\-version
+Print the build identifier \(em the same line the F3 debug overlay shows \(em to standard output and exit with
+status 0.
+This is a build date unless the tree was compiled with
+.B \-DSLOPCRAFT_GIT
+naming a revision: there is no release version number.
+.SH DEDICATED SERVER
+.B make server
+builds
+.BR build/slopcraft-server ,
+a standalone 1.12.2 server (protocol 340) that hosts a world with no client behind it.
+It links the same world, block, item, entity, generator, command and protocol code the client does and none of
+the three things a server has no business having: no window system, no OpenGL and no audio backend are in the
+binary at all.
+.B make server-check
+proves that from the binary's import table rather than from the link line.
+.PP
+.B slopcraft-server
+takes its own, much shorter option list:
+.TP
+.BR \-d ", " \-\-dir " " \fIdir\fR
+The server directory:
+.IR server.properties ,
+.IR eula.txt ,
+the operator and ban lists and the world itself all live here, as they do for a vanilla server.
+The default is the current directory.
+.B \-\-gamedir
+is accepted as a synonym, for symmetry with the client.
+.TP
+.BI \-\-root " dir"
+Where
+.I resources/
+is, if not beside the binary. The server needs the loot tables, the recipes and the language file.
+.TP
+.BR \-p ", " \-\-port " " \fIn\fR
+Listen on this port for this run instead of the
+.B server-port
+in
+.IR server.properties ,
+which is left as it is.
+.TP
+.BR \-w ", " \-\-world " " \fIname\fR
+Use this
+.B level-name
+for this run.
+.TP
+.B \-\-nogui
+Accepted and ignored; there is no server GUI.
+.TP
+.BR \-h ", " \-\-help ", " \-V ", " \-\-version
+As for the client.
+.PP
+The first run writes
+.I server.properties
+with the vanilla defaults, creates
+.I eula.txt
+and the four user lists, generates the world named by
+.B level-name
+and prints
+.B "Done! For help, type \(dqhelp\(dq"
+when it is ready.
+.PP
+Lines typed at standard input are commands, run as the server itself: vanilla's
+.B MinecraftServer
+as an
+.BR ICommandSender ,
+named
+.BR Server ,
+at the world origin, with permission level 4, and with the command's output written to the log instead of into a
+chat window. A leading
+.B /
+is optional. Besides the client's command set, a server has
+.BR stop ,
+.BR save-all ,
+.BR save-on ,
+.BR save-off ,
+.BR list ,
+.BR op ,
+.BR deop ,
+.BR kick ,
+.BR ban ,
+.BR ban-ip ,
+.BR pardon ,
+.BR pardon-ip ,
+.BR banlist ,
+.B whitelist
+and
+.BR setidletimeout .
+.PP
+.B stop
+at the console, or
+.B SIGINT
+or
+.BR SIGTERM ,
+shuts the server down: the signal handler only asks the tick loop to stop, which finishes its tick, saves every
+world and every player, closes the socket and exits 0.
+.PP
+.BR "Online mode is not supported" .
+Verifying a player with Mojang needs
+.IR sessionserver.mojang.com ,
+so
+.B online-mode
+is written as
+.B false
+and a server whose file says
+.B true
+refuses to start rather than let anybody in under any name while appearing to have checked. Players are
+identified by name only, with the offline UUID
+.BR "UUID.nameUUIDFromBytes(\(dqOfflinePlayer:\(dq + name)" .
+Do not put a server like this on the internet; use the whitelist.
+.PP
+.I eula.txt
+is written and read in vanilla's format, but created already accepted, with a comment saying why: SlopCraft is an
+independent reimplementation and not Mojang's software, so Mojang's EULA does not cover it. Setting
+.B eula=false
+still stops the server, because that is what the format means.
+.SH OPEN TO LAN
+The pause menu's
+.B Open to LAN
+button opens vanilla's
+.BR GuiShareToLan :
+a game mode for everyone who joins, an
+.B Allow Cheats
+toggle and
+.BR "Start LAN World" .
+Starting it binds a free port, prints
+.B "Local game hosted on port NNNNN"
+in chat and begins announcing the world: a UDP datagram
+.RB \(dq [MOTD] \fImotd\fB [/MOTD][AD] \fIport\fB [/AD] \(dq
+to the multicast group
+.B 224.0.2.60
+port
+.BR 4445 ,
+every 1.5 seconds, with the multicast TTL at 1 so it stays on the local segment. That is byte for byte what a
+real 1.12.2 client sends and listens for, so the world appears under
+.RB \(dq "Scanning for games on your local network" \(dq
+in anyone's multiplayer screen.
+.B /publish
+does the same from the chat line, keeping the host's game mode and the world's cheat setting;
+.B /publish
+.I port
+takes a port instead of a free one.
+While a world is shared the game no longer pauses when the host opens a screen, because the other players are
+still playing.
+.SH ENVIRONMENT
+.TP
+.B SLOPCRAFT_USERNAME
+The session name to send when joining a server, when
+.B \-\-username
+was not given.
+.PP
+The rest are development switches.
+Each is read once and tested only for being set, unless noted, so any value including the empty string turns it
+on; none of them is meant for play.
+.TP
+.B SC_PROFILE
+Log a per-frame timing breakdown every 20 frames.
+.TP
+.B SC_PROFILE_CPU
+With
+.BR SC_PROFILE ,
+leave out the
+.B glFinish
+calls, so the buckets measure what the CPU spends submitting rather than what the GPU spends drawing.
+.TP
+.B SC_PROFILE_SKY
+With
+.BR SC_PROFILE ,
+time the sky and the clouds as separate buckets.
+.TP
+.B SC_FRAMELOG
+Log the distribution of frame intervals once a second.
+Set to
+.B 2
+to also log each spike with the chunk renderer's phases.
+This one is read as a number: the value
+.B 0
+turns it on at level 1, as any other non-numeric value does.
+.TP
+.B SC_TICKLOG
+Log the tick's cost by phase once a second.
+.TP
+.BI SC_PROFDUMP= N
+Keep the Shift+F3 profiler recording without the pie chart on screen, and log the whole section tree every
+.I N
+seconds (default 5).
+The shares are milliseconds per wall second, so they add up to 1000 when the thread is never idle.
+This is how a scripted benchmark run gets the pie chart's numbers, which otherwise only exist while the chart is
+being drawn \(em and therefore only while it is costing the frame it is measuring.
+.TP
+.BI SC_DRAWBATCH= 0|1
+Force terrain draw batching off or on.
+Unset, it is on when the driver has both vertex buffers and
+.BR glMultiDrawArrays .
+On, a chunk section's whole layer goes to the driver as one range and the back\-facing quads in it are discarded
+by the GPU; off, only the quad groups facing the camera are submitted, one range each.
+.TP
+.BI SC_FONTBATCH= 0
+Bind the font texture and open a primitive block once per glyph, instead of once per run of glyphs on the same
+page.
+For comparing against the older submission; the glyphs drawn are the same either way.
+.TP
+.BI SC_COLMASK= 0
+Make the scan for sections that need a mesh read every section of every column in range, as it did before the
+per\-column summary masks.
+The candidate set is the same either way; the masks only let a column with nothing to offer be passed over without
+its sixteen sections being touched, which at render distance 32 is about a millisecond of every frame.
+.TP
+.B SC_NO_OCCLUSION
+Disable the VisGraph occlusion culling pass.
+.TP
+.B SC_NO_FACEGROUPS
+Disable the skipping of quad groups that face away from the camera.
+.TP
+.B SC_CULLCHECK
+Audit that skipping: re-classify every quad of every group it rejects from that quad's own vertices, test it
+against the eye, and log once a second how many were skipped, how many faced the eye and how many were filed
+under the wrong facing. Only zero is correct for the last two. Slow; for checking the pass, not for play.
+.TP
+.B SC_NO_LIGHTMAP_TEX
+Apply the lightmap on the CPU instead of on texture unit 1, as on a driver with no multitexturing.
+.TP
+.B SC_NO_MULTIDRAW
+Do not resolve
+.BR glMultiDrawArrays ,
+so each section's quad groups are submitted one draw call at a time instead of one call per section.
+.TP
+.B SC_BATCHER_NORMAL_PRIORITY
+Windows only: leave the chunk batcher threads at normal thread priority instead of below normal.
+.TP
+.B SC_FAST_CLOUDS
+Draw the flat fast clouds even with the clouds option set to Fancy.
+.TP
+.B SC_PARTICLE_DEMO
+Spawn a row of particle types in front of the camera, for visual checks.
+.TP
+.B SC_EGRID_CHECK
+Check every entity range query against the linear scan it replaced, and report a disagreement.
+.TP
+.B SC_SERVER_THREAD
+Set to 0, the same as
+.BR \-\-no-server-thread ;
+any other value asks for the server thread explicitly, which is what it does anyway.
+.TP
+.B SC_THREADGUARD
+Warn, once per call site, when the sound engine, the particle manager, the chat buffer, the renderer or the
+single-player statistics are reached from a thread that is not the one drawing.  A development aid for the
+integrated server's own thread.
+.TP
+.B SC_CONVERT_SHOT
+A PNG path: write the first frame of the old-save conversion screen there.
+.TP
+.B SC_NO_UNVEIL
+OpenBSD only: skip the
+.BR unveil (2)
+calls that restrict the process to the game root, the game directory and the paths X11, the GL driver, sndio and
+the resolver need.  For a driver that reaches for a path the list does not know about.
+.BR pledge (2)
+is applied either way and there is no switch that turns it off; if it fails, the client exits.
+.SH FILES
+Two directories matter, and
+.B \-\-root
+and
+.B \-\-gamedir
+move them independently.
+.PP
+The root holds the game data the client reads and never writes:
+.RS
+.TP
+.I <root>/resources/
+The default resources written by
+.BR \-\-import-jar :
+textures, models, blockstates, loot tables and recipes.
+.TP
+.I <root>/resources/index.txt
+The imported file list, in the jar's order.
+.TP
+.I <root>/resources/pack.png
+The Default entry's icon in the resource pack screen.
+.TP
+.I <root>/assets/indexes/1.12.json
+The asset index of a vanilla installation.
+.TP
+.I <root>/assets/objects/
+The hashed asset objects it names: sounds and language files.
+.RE
+.PP
+The game directory holds everything the player owns, in the vanilla layout:
+.RS
+.TP
+.I <gamedir>/saves/
+One directory per world, each with
+.IR level.dat ,
+.I icon.png
+and its region files.
+.TP
+.I <gamedir>/options.txt
+The settings, read at startup and written back on exit.
+.TP
+.I <gamedir>/resourcepacks/
+Zip files and folders holding a
+.IR pack.mcmeta ,
+listed by the resource pack screen.
+.TP
+.I <gamedir>/servers.dat
+The multiplayer server list.
+.TP
+.I <gamedir>/screenshots/
+Where the screenshot key (F2 by default) writes its timestamped PNGs.
+.TP
+.I <gamedir>/debug/
+Where
+.B /debug stop
+writes its profiling results.
+.TP
+.I <gamedir>/crash-reports/
+Where a crash report is written.
+.RE
+.PP
+A dedicated server's directory
+.RB ( \-\-dir )
+holds, in the vanilla server layout:
+.RS
+.TP
+.I <dir>/server.properties
+The settings, written with the defaults on the first run and re-written on every start.
+.TP
+.I <dir>/eula.txt
+Created already accepted; see
+.BR "DEDICATED SERVER" .
+.TP
+.I <dir>/<level-name>/
+The world: \fIlevel.dat\fR, \fIplayerdata/\fR and the region files. Note that this is directly in the server
+directory, not under \fIsaves/\fR as it is for the client.
+.TP
+.I <dir>/ops.json
+The operators, with their permission level and \fIbypassesPlayerLimit\fR.
+.TP
+.I <dir>/whitelist.json
+The whitelist, enforced when \fBwhite-list\fR is true.
+.TP
+.I <dir>/banned-players.json
+.TP
+.I <dir>/banned-ips.json
+The ban lists, with the ban's creation time, source, expiry and reason.
+.TP
+.I <dir>/usercache.json
+The name-to-UUID cache, so a name can be opped or banned before its owner has ever joined.
+.TP
+.I <dir>/server-icon.png
+The 64x64 icon in the server list, if present.
+.RE
+.SH EXIT STATUS
+.TP
+.B 0
+The game ran and exited normally, or
+.B \-\-help
+or
+.B \-\-version
+printed and exited, or
+.B \-\-import-jar
+imported the resources.
+.TP
+.B 1
+A fatal error: no window could be created, no default resources were found under
+.IR <root>/resources ,
+model loading failed, or
+.B \-\-import-jar
+could not read the jar.
+The reason is logged with a
+.B [FATAL]
+prefix.
+.TP
+.B 2
+A usage error on the command line.
+.PP
+A debug crash triggered with F3+C exits with \-1, which a POSIX shell reports as 255.
+.SH EXAMPLES
+Import the default resources, once, before the first run:
+.PP
+.RS
+.nf
+slopcraft \-\-import-jar ~/.minecraft/versions/1.12.2/1.12.2.jar
+.fi
+.RE
+.PP
+Open a save without going through the menu:
+.PP
+.RS
+.nf
+slopcraft \-\-world "My World"
+.fi
+.RE
+.PP
+Join a server under an account name the default would not match:
+.PP
+.RS
+.nf
+slopcraft \-\-username Notch
+.fi
+.RE
+.PP
+Create a throwaway world in a game directory of its own and run a scripted session in it, with the headless build
+so that nothing appears on screen:
+.PP
+.RS
+.nf
+build/slopcraft-headless \-\-gamedir build/testgame \\
+    \-\-new-world test 1234567890123 \\
+    \-\-script tests/scripts/hud1.txt
+.fi
+.RE
+.PP
+Take one picture of a fixed camera and quit:
+.PP
+.RS
+.nf
+slopcraft \-\-world "My World" \-\-look 45 20 \\
+    \-\-exec "time set 1000" \-\-exec "weather clear" \\
+    \-\-frames 120 \-\-screenshot shot.png
+.fi
+.RE
+.SH SEE ALSO
+.BR make (1),
+.BR pledge (2)
+.PP
+.IR README.md ,
+and
+.I docs/manual/manual.pdf
+(built with
+.BR "make docs" ),
+whose chapter on running the client covers the same ground at greater length.
+.SH BUGS
+.IP \(bu 2
+There is no launcher and no authentication.
+.B \-\-username
+sets a name, not a session: a server in online mode will refuse the join.
+.IP \(bu 2
+A resource pack a server offers over
+.B http://
+or
+.B https://
+is answered with
+.BR FAILED_DOWNLOAD ,
+because the client contains no HTTP or TLS code.
+.B level://
+packs, which a world sends from its own save folder, do work.
+.IP \(bu 2
+Options are parsed in order and the last of a repeated option wins, except
+.BR \-\-exec ,
+which accumulates.
+No option is a toggle and none can be switched off again, there is no
+.B \-\-
+end-of-options marker, and short options do not cluster \(em there are only two of them.
+.IP \(bu 2
+.B \-\-new-world
+always uses the default generator and the survival game type.
+The full world-creation settings (hardcore, cheats, structures, bonus chest, generator options) are reachable only
+from the create-world screen.
+.IP \(bu 2
+.B \-\-look
+is applied only to a world opened with
+.BR \-\-world .
+.IP \(bu 2
+The headless build draws through a GL that rasterises nothing: its
+.B \-\-screenshot
+and its script
+.B shot
+lines write a valid PNG filled with the colour of the last
+.BR glClear ,
+not a picture of the world.
+It exercises the client's logic, not its pixels.
+.IP \(bu 2
+The DRM/KMS front end
+.RB ( "make drm" )
+has never been run on hardware: it is written and compile\-checked only.
+It sets video modes and takes the keyboard away from the console, so run it the first time from a machine you can
+also reach another way.
+Its character translation is a US QWERTY table, so another keyboard layout types the right letters and digits and
+the wrong punctuation; there is no hotplug, so a device plugged in after start\-up is not seen; and a console
+keyboard that is neither
+.BR pckbd (4)
+nor
+.BR ukbd (4)
+on OpenBSD uses key codes it does not know.
+.IP \(bu 2
+Under Git Bash an argument beginning with
+.B /
+is rewritten into a Windows path, so a command passed to
+.B \-\-exec
+needs either
+.B MSYS_NO_PATHCONV=1
+on the command line or, more simply, no leading slash: both
+.B \-\-exec
+and a script's
+.B cmd
+accept a command without one.
+.IP \(bu 2
+Ticks advance in real time, so a screenshot taken at a fixed frame number lands at a different world state on a
+faster or slower machine.
+Pin the camera with a
+.B /tp
+immediately before the shot when runs are to be compared.

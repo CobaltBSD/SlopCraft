@@ -1911,6 +1911,8 @@ Nbt *datafix_process_version(DfType type, Nbt *tag, int version, int *ok) {
     return r;
 }
 
+void datafix_prewarm(void) { df_init(); }   /* force DataFixesManager.createFixer on the caller's thread */
+
 int datafix_process(DfType type, Nbt *tag) {
     if (!tag || tag->type != TAG_COMPOUND) return 1;
     int n = has_key(tag, "DataVersion", 99) ? get_int(tag, "DataVersion") : -1;

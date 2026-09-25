@@ -298,6 +298,15 @@ blocks, and set explicitly where vanilla sets it: 1 for leaves, 3 for water and 
 and grass paths. Changing a block to one of different opacity or light value relights the position
 (\texttt{world\_check\_light}, vanilla's flood fill; see Chapter~\ref{ch:architecture}).
 
+Sky light has a second mechanism behind the flood fill, and it is the one that lights ravines, overhangs and cave
+mouths. \java{Chunk.checkLight} walks each column down only to the first fully opaque block below sea level; light
+reaching sideways under a wall comes instead from \java{Chunk.recheckGaps}, which compares a column's height against
+the lowest horizon of the four columns around it and re-checks the difference. Changing a block's opacity flags its
+column for that pass (\java{Chunk.propagateSkylightOcclusion}) rather than doing the work at once, because the work
+needs the surrounding $3\times3$ chunks loaded and would otherwise be lost whenever they are not; a finished
+\java{checkLight} flags every column of its chunk (\java{setSkylightUpdated}). The flagged columns are worked through
+on the chunk's next tick (Section~\ref{sec:blk-lightpasses}).
+
 \subsection{Placement}
 
 Placing an \java{ItemBlock} (Chapter~\ref{ch:items}) asks the clicked block's \texttt{is\_replaceable}
@@ -326,8 +335,10 @@ clients, 4 do not re-render, 8 re-render on the main thread, 16 do not update ob
   \item sets the state in the chunk (\java{Chunk.setBlockState}, \texttt{chunk\_set\_state}): an unchanged state
     returns at once; a missing section is created unless the new block is air; the section's block and random-tick
     counters are updated; if the block (not only its state) changed, the old block's \texttt{break\_block} runs and
-    its tile entity is removed; height map and sky light are updated; and, again only for a new block,
-    \texttt{on\_block\_added} runs;
+    its tile entity is removed; the height map is updated, the sky light column relit
+    (\java{Chunk.relightBlock}, whose four horizontal neighbours are visited in \java{EnumFacing.Plane.HORIZONTAL}
+    order --- north, east, south, west) and the column flagged for the next gap recheck; and, again only for a new
+    block, \texttt{on\_block\_added} runs;
   \item creates the tile entity of a new \java{ITileEntityProvider} block right away, so a comparator can read a
     freshly placed chest and a \texttt{/setblock} spawner shows its mob;
   \item relights the position if the opacity or light value changed;
@@ -416,6 +427,7 @@ ignores the update, while here a second tick is scheduled, which can lengthen a 
 \end{deviation}
 
 \subsection{Random ticks}
+\label{sec:blk-randomtick}
 
 \texttt{world\_random\_ticks} is the random-tick part of \java{WorldServer.updateBlocks}. For every loaded chunk
 within 8 chunks of the player's chunk in both $x$ and $z$, and for every 16-block section of it that contains at
@@ -427,23 +439,67 @@ section. If the block there ticks randomly its \texttt{random\_tick} runs with t
 tick randomly is given with each family below; a section keeps a count of them, as
 \java{ExtendedBlockStorage.needsRandomTick} does, so sections without any cost nothing.
 
-Before its random ticks, each chunk gets the two light passes \java{updateBlocks} runs first.
+\subsection{The light passes of the tick}
+\label{sec:blk-lightpasses}
+
+Before any of that, \java{updateBlocks} runs \java{WorldServer.playerCheckLight}: one \java{World.checkLight} at the
+player's position offset by \texttt{nextInt(11)} $-\,5$ on each axis, drawn from the world's \java{Random} before
+anything else in the method, so that the sequence the rest of the tick sees is vanilla's.
+
+Then every chunk the chunk iterator hands out gets the two light passes.
 
 \texttt{checkNextLight} is \java{Chunk.enqueueRelightChecks}: eight of the chunk's $16\times16\times16$ positions per
 tick, 4096 in all, re-running \java{World.checkLight} on every air block and on any light-emitting neighbour of one.
-A chunk's queue starts full (nothing to do); only \java{ChunkGeneratorHell} empties it, with
-\java{Chunk.resetRelightChecks} at the end of \java{generateChunk}. That is the \emph{only} way the Nether's terrain
-lava, fire and glowstone are ever lit, because \java{Chunk.checkLight} returns at once in a dimension without sky
-light --- and terrain blocks come out of the chunk primer, never through \java{setBlockState}. Without this pass
+A chunk's queue starts full, meaning nothing to do, and is emptied by \java{Chunk.resetRelightChecks}. That is the
+\emph{only} way the Nether's terrain lava, fire and glowstone are ever lit, because \java{Chunk.checkLight} returns
+at once in a dimension without sky light --- and terrain blocks come out of the chunk primer, never through
+\java{setBlockState}. Vanilla empties the queue in two places: \java{ChunkGeneratorHell} at the end of
+\java{generateChunk}, and \java{NetHandlerPlayClient.handleChunkData} for every chunk the client receives outside
+\java{WorldProviderSurface}. Here one world stands in for both halves, so the queue is emptied on every load of a
+Nether or End chunk, not only on generation, and the client sweep of \java{WorldClient.updateBlocks} --- up to ten
+newly visible chunks a tick through \java{playMoodSoundAndCheckLight} --- runs as well. Without those, a Nether chunk
+saved before its 512-tick sweep finished came back with a full queue and its lava and glowstone never lit it again:
+70\,049 air cells darker than they should be after a save and reload, against 270 now. Without the pass at all,
 about a fifth of the Nether's exposed lava lights its surroundings; with it, essentially all of it does.
 
-\texttt{tickChunk} is \java{Chunk.onTick}: a chunk that is terrain-populated but whose \java{checkLight} never
-finished runs it again. \java{checkLight} gives up whenever the surrounding area is not loaded, which happens
-constantly while population cascades into neighbouring chunks, so without the retry a chunk generated at the edge of
-the loaded area keeps whatever partial light it got --- typically visible as a wrongly lit overhang over a water
-spring.
+\texttt{tickChunk} is \java{Chunk.onTick}. It does two things. A chunk that is terrain-populated but whose
+\java{checkLight} never finished runs it again; \java{checkLight} gives up whenever the surrounding 17-block area is
+not loaded, which happens constantly while population cascades into neighbouring chunks, so without the retry a
+chunk generated at the edge of the loaded area keeps whatever partial light it got --- typically visible as a wrongly
+lit overhang over a water spring. And \java{Chunk.recheckGaps} works through the columns that
+\java{propagateSkylightOcclusion} has flagged, comparing each against the lowest horizon of the four neighbouring
+columns and re-checking sky light across the height difference: all flagged columns on a server tick, one per tick on
+a client.
 
-Then comes the weather part of \java{updateBlocks}, in vanilla's order so that the
+Two things about that pass are easy to get wrong, and getting either wrong leaves ravines and overhangs dark.
+
+\begin{itemize}[nosep]
+  \item \java{Chunk.setBlockState} only \emph{flags} the column (\java{isGapLightingUpdated},
+        \java{updateSkylightColumns}); the work waits for \java{recheckGaps} on the next \java{onTick}. Doing it
+        inline instead loses the column for good whenever the surrounding $3\times3$ chunks are not all loaded,
+        which is routine during population. \java{Chunk.checkLight} likewise ends with \java{setSkylightUpdated},
+        which flags every column of the chunk.
+  \item The chunk iterator hands out a chunk whatever its distance from the player, so the light half of the tick
+        runs for chunks well outside the random-tick square (Section~\ref{sec:blk-randomtick}). Restricting it to
+        the square leaves everything beyond it with only the straight-down light \java{generateSkylightMap} gave it
+        until the player walks up to it.
+\end{itemize}
+
+\noindent Measured over a $7\times7$-chunk area around a ravine, seed 4242, 200 ticks, against a fixed-point
+reference: air cells lit darker than they should be fell from 1993 sky cells (1270 of them by three levels or more)
+to 135 (38), and chunks outside the tick square went from 5615 sky and 2926 block cells to the same 135 and 769 as
+the chunks inside it. What remains are the 17-block limits of \java{checkLightFor}, which vanilla shares.
+
+The retry is the expensive half. Near the $+x$ edge of the loaded square each retry sweeps some 240 columns before a
+check fails for want of a loaded chunk, which cost 12.7\,ms a tick at render distance~24 with 221 such chunks. Two
+changes make it cheap without changing a result: the 17-block loaded-area test does not depend on $y$ inside the
+world, so it is made once per column rather than once per block, with opacity and light read from tables; and a
+retry that fails without writing anything records the load identity and write counter of the $5\times5$ chunks
+around it, so that while none of them has changed the identical retry is skipped. It now costs 0.4\,ms a tick.
+
+\subsection{Weather in the tick}
+
+Last comes the weather part of \java{updateBlocks}, in vanilla's order so that the
 world's \java{Random} and the update LCG are drawn in the same sequence. First, during a thunderstorm, the lightning
 roll (\texttt{nextInt(100000)}, Chapter~\ref{ch:entities}). Then, with \texttt{nextInt(16)} $= 0$, one LCG step picks a
 column $(r \mathbin{\&} 15, r\gg8 \mathbin{\&} 15)$ and its precipitation height $h$ (one above the highest block that
@@ -467,7 +523,9 @@ $(4\,n + y - 64)\cdot0.05/30$ with the per-column temperature noise $n$ (Chapter
 Vanilla random-ticks the chunks that a non-spectator player is within 128 blocks of (measured to the chunk centre),
 plus chunks that have never been ticked. Here the area is the $17\times17$-chunk square around the player, so chunks
 near its corners (up to about 180 blocks away) receive random ticks, lightning, ice and snow that vanilla would not
-give them, and the order in which chunks are visited, and therefore how the update LCG is consumed, differs.
+give them, and the order in which chunks are visited, and therefore how the update LCG is consumed, differs. This
+applies to the random ticks and the weather only: the two light passes of Section~\ref{sec:blk-lightpasses} run for
+every loaded chunk, at any distance, as vanilla's chunk iterator gives them.
 \end{deviation}
 
 \subsection{Block events}
@@ -734,15 +792,9 @@ dirt for dead bushes; still water (level 0) or ice for lily pads. Crops addition
 least 8 or a view of the sky. Mushrooms stay on mycelium or podzol in any light, and elsewhere on a full block if
 the light is below 13.
 
-\begin{deviation}{crop and mushroom light checks use the darkened light level}
-\java{BlockCrops.canBlockStay} and \java{BlockMushroom.canBlockStay} call \java{World.getLight(pos)}, which ignores
-the night-time darkening of sky light (\java{skylightSubtracted}). The port calls the variant that subtracts it.
-At night, a crop that cannot see the sky and has no block light, but gets sky light from the side (under an overhang
-or in an open-sided barn), fails the ``at least 8'' test and pops off on its next random tick; vanilla keeps it. A
-mushroom, conversely, can be placed on an ordinary full block in the open at night, and spread there, because
-$15-11 < 13$; vanilla refuses. The growth checks, which use the neighbour-aware light with darkening in vanilla too,
-are exact.
-\end{deviation}
+Both of those stay checks read \java{World.getLight(pos)}, the brighter of the stored sky and block light
+\emph{without} the night-time darkening of sky light (\java{skylightSubtracted}), as vanilla does; the growth checks
+use the neighbour-aware light with the darkening, again as vanilla does.
 
 Flowers, tall grass and double plants are offset in $x$ and $z$ by the position hash described earlier (tall grass
 also in $y$); a flower's bounding box follows its offset, as \java{BlockFlower.getBoundingBox} adds it.

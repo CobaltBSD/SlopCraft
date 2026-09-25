@@ -1,4 +1,5 @@
-/* test_saves.c - save-format round trips over the test copies in build/testgame/saves (NEVER 1.12.2/saves).
+/* test_saves.c - save-format round trips over the test worlds in build/testgame/saves (NEVER 1.12.2/saves).
+ * The worlds are declared in tests/testworlds.h and made by tools/testworlds.sh; run that if there are none.
  *
  * For every world (and its DIM-1 / DIM1 folders) it checks, without writing into the save:
  *   1. NBT identity: every chunk payload in every region file, level.dat, level.dat_old, playerdata/<uuid>.dat and
@@ -13,9 +14,8 @@
  *   3. RegionFile sector allocation: all chunks of a region are written with region_write_chunk into a fresh file
  *      under build/tmp, next to a simulation of RegionFile.write fed with the same compressed lengths; the offset
  *      tables must match, as must the in-place rewrite and the grow-and-move cases. Every chunk read back must
- *      give the original NBT bytes. The compressed bytes themselves are not compared with vanilla's: Java's
- *      Deflater (zlib level 6, dynamic Huffman) is not reproduced by compress.c (fixed Huffman), so vanilla and
- *      SlopCraft write different but equally valid zlib streams; the ratio is printed.
+ *      give the original NBT bytes. The compressed bytes themselves are compared with vanilla's by
+ *      tests/test_deflate.c, not here; this test only prints the ratio.
  *   4. stats/<uuid>.json: StatisticsManagerServer round trip (stats_from_json -> stats_to_json), compared as JSON.
  *   5. AnvilSaveConverter (anvil_convert.c): a synthetic McRegion world written under build/tmp/anvil_conv is converted
  *      and checked section by section (ids, Data / light nibble re-ordering, skipped empty sections, HeightMap,
@@ -29,10 +29,11 @@
  * Usage: test_saves [saves_dir [world|- [max_regions]]]   (default build/testgame/saves, all worlds; run from the
  *        project root). Running every world takes over half an hour: pass one world (e.g. flat_test).
  *        test_saves --datafix runs only the data fixer unit checks.
- * Build (Git Bash, project root, after ./build.sh):
+ * Build (Git Bash, project root, after make):
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
- *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls build/obj/[a-z]*.o | grep -v game.o) \
- *     build/tmp/game_nomain.o -o build/test_saves.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 && ./build/test_saves.exe
+ *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
+ *     build/tmp/game_nomain.o -o build/test_saves.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
+ *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_saves.exe
  */
 #include "world.h"
 #include "block.h"

@@ -728,10 +728,12 @@ static ItemStack *find_in_inventory(Player *p, const ItemStack *want) {
     return NULL;
 }
 
-static void place_recipe(RecipeBook *rb, ContainerScreen *cs, Game *g, int recipe, int all) {
-    Player *p = g->player;
-    CraftState *cst = rb->craft;
-    if (!p || !cst) return;
+/* GuiRecipeBook.placeRecipe / ServerRecipePlacer: empties the grid back into the inventory and lays the recipe
+ * out in it, `all` repeating it as often as the inventory allows (capped at a stack).  Returns the number of
+ * ingredient slots it could fill, so the server can tell "nothing to place" from a real layout. */
+int recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all) {
+    if (!p || !cst) return 0;
+    int placed = 0;
     craft_return_grid(cst, p);        /* Container.clearContainer */
     int gw, gh;
     int shaped = crafting_recipe_shape(recipe, &gw, &gh);
@@ -779,9 +781,15 @@ static void place_recipe(RecipeBook *rb, ContainerScreen *cs, Game *g, int recip
             src->count--;
             st_normalize(src);
             stack_free(&want);
+            placed++;
         }
     }
     craft_recompute(cst);
+    return placed;
+}
+
+static void place_recipe(RecipeBook *rb, ContainerScreen *cs, Game *g, int recipe, int all) {
+    recipe_place_into_grid(g->player, rb->craft, recipe, all);
     cs->c.dirty = 1;
     rb->dirty = 1;
 }

@@ -24,6 +24,17 @@ void commands_init(void);
  * Returns 1 when the line was handled (always, while a world and player exist; 0 otherwise). The vanilla
  * success count (number of successful invocations after selector expansion) is commands_last_success(). */
 int  commands_execute(Game *g, const char *line);
+/* Runs one line as MinecraftServer itself: the dedicated server's console sender. getName() is "Server",
+ * getEntityWorld() is world 0, getPosition() is the origin and canUseCommand() is always true (op level 4);
+ * every message the command produces goes to the server log rather than to a chat window. Returns the success
+ * count. The console reads its lines in server_main.c and the extra commands live in server_commands.c. */
+int  commands_execute_console(Game *g, const char *line);
+/* the same, on a world the caller names (the server's own, rather than whatever the client is looking at) */
+int  commands_execute_console_in(Game *g, World *w, const char *line);
+/* Runs one line as a player connected over the network: its own position, world and permission level, with the
+ * replies sent back to it as SPacketChat. server_play.c calls it for a chat line starting with '/'. */
+struct ServerPlayer;
+int  commands_execute_remote(Game *g, struct ServerPlayer *sp, const char *line);
 int  commands_last_success(void);
 /* CommandResultStats.Type values set by the last top level command: 0 SuccessCount, 1 AffectedBlocks,
  * 2 AffectedEntities, 3 AffectedItems, 4 QueryResult. */
@@ -48,6 +59,34 @@ int  commands_tab_complete_at(Game *g, const char *line, int has_target_block, c
 
 /* FunctionManager.update: runs the function named by the gameLoopFunction gamerule once per integrated server tick. */
 void commands_tick(Game *g);
+/* the gameLoopFunction of a world the integrated or dedicated server owns (server_net.c) */
+void commands_tick_server(Game *g, World *w);
+
+/* ---- extra commands (ServerCommandManager on a dedicated server: /stop, /op, /ban, /whitelist, ...) ----
+ * They are implemented in server_commands.c, which cannot see commands.c's private CommandException machinery, so
+ * they go through this small ABI instead: `x` is the opaque invocation, errors are thrown with cmdx_fail /
+ * cmdx_usage (which unwind exactly as a CommandException does and never return), and output goes through
+ * cmdx_notify (notifyCommandListener) or cmdx_say. A client build registers none of them, so single player's
+ * command set is exactly the built-in table. */
+typedef struct CmdExt {
+    const char *name, *alias;
+    const char *usage;                                  /* the WrongUsageException key */
+    int level;                                          /* getRequiredPermissionLevel */
+    void (*exec)(void *x, int argc, char **argv);
+    void (*tab)(void *c, int argc, char **argv);        /* getTabCompletions; may be NULL */
+} CmdExt;
+void commands_register_ext(const CmdExt *list, int n);
+
+void cmdx_fail(void *x, const char *key, int n, ...);                  /* throw new CommandException(key, args) */
+void cmdx_usage(void *x, const char *key);                             /* throw new WrongUsageException(key) */
+void cmdx_notify(void *x, const char *key, int n, ...);                /* notifyCommandListener */
+void cmdx_say(void *x, const char *style, const char *key, int n, ...);/* sender.sendMessage(translation) */
+void cmdx_say_raw(void *x, const char *text);
+Game *cmdx_game(void *x);
+World *cmdx_world(void *x);
+int  cmdx_perm(void *x);
+const char *cmdx_sender_name(void *x);
+void cmdx_complete(void *c, const char *const *v, int n);              /* getListOfStringsMatchingLastWord */
 
 /* EntitySelector.matchEntities(sender = the local player, or `sender` when non-NULL) for class Entity.
  * Returns the number of matches written (<= max), 0 for a non-selector, -1 when the selector has an invalid

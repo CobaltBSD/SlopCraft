@@ -1,0 +1,246 @@
+/* server_main.c - DedicatedServer: main(), the console and the 20 Hz tick loop of build/slopcraft-server.
+ *
+ * Only compiled into the dedicated server build (-DSC_SERVER, which also takes main() out of game.c); in every
+ * other build this file is empty.  What the server does is the shape of net.minecraft.server.MinecraftServer.run:
+ *
+ *   startup     read the registries and the resources, then server_start_dedicated (server_net.c): eula.txt,
+ *               server.properties, ops.json / whitelist.json / banned-players.json / banned-ips.json, the world
+ *               named by level-name, the spawn chunks and the listening socket.
+ *   the loop    an elapsed-milliseconds accumulator with 50 ms per tick, at most 2000 ms of backlog (anything
+ *               past that is dropped with "Can't keep up!", at most one warning every 15 s), and a sleep of
+ *               max(1, 50 - carried) between passes, which is exactly what MinecraftServer.run does.
+ *   the console a thread reading stdin, as vanilla's "Server console handler" does, into a queue the tick loop
+ *               drains between ticks (DedicatedServer.executePendingCommands).  Each line runs through
+ *               commands.c as MinecraftServer itself: op level 4, output to the log.
+ *   shutdown    SIGINT / SIGTERM or /stop set the stop flag; the loop leaves the current tick, saves every world
+ *               and every player, closes the socket and exits 0.  The handler only sets a flag - saving a world
+ *               from a signal handler is not something to do.
+ *
+ * The audio, window and GL stand-ins this build links instead of a front end are in server_headless.c. */
+#ifdef SC_SERVER
+
+#include "server_internal.h"
+#include "commands.h"
+#include "game.h"
+#include "world.h"
+#include "assets.h"
+#include "gui.h"
+#include "util.h"
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void blocks_init(void);            /* block.c */
+void item_init(void);              /* item.c */
+void i18n_load(const char *lang);  /* gui.c */
+void game_find_root(char *out, size_t n, const char *argv0);   /* game.c */
+
+/* ------------------------------------------------------------------ the console thread
+ * One producer (the reader thread) and one consumer (the tick loop), so a ring with a volatile write index and a
+ * read index owned by the consumer is enough; no mutex is needed and none is available in this build. */
+#define CONSOLE_QUEUE 64
+#define CONSOLE_LINE 1024
+static char g_console[CONSOLE_QUEUE][CONSOLE_LINE];
+static volatile int g_console_head;       /* written by the reader */
+static int g_console_tail;                /* read by the tick loop */
+static volatile int g_console_eof;
+static volatile int g_stop_requested;
+
+static void console_thread(void *arg) {
+    (void)arg;
+    char line[CONSOLE_LINE];
+    while (!g_stop_requested && fgets(line, sizeof line, stdin)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (!n) continue;
+        int head = g_console_head;
+        int next = (head + 1) % CONSOLE_QUEUE;
+        if (next == g_console_tail) continue;          /* the loop is behind; drop rather than block */
+        snprintf(g_console[head], CONSOLE_LINE, "%s", line);
+        g_console_head = next;
+    }
+    g_console_eof = 1;
+}
+
+/* DedicatedServer.executePendingCommands */
+static void drain_console(void) {
+    while (g_console_tail != g_console_head) {
+        char line[CONSOLE_LINE];
+        snprintf(line, sizeof line, "%s", g_console[g_console_tail]);
+        g_console_tail = (g_console_tail + 1) % CONSOLE_QUEUE;
+        sv_console_command(line);
+    }
+}
+
+/* ------------------------------------------------------------------ signals
+ * Ctrl-C has to leave the world saved, so the handler does one thing: set the flag the tick loop reads. The loop
+ * then finishes its tick and shuts down properly. Writing a region file from a signal handler is not something
+ * to do, and vanilla's shutdown hook does not either.
+ *
+ * On Windows, signal(SIGINT) alone is not enough: the console sends CTRL_C_EVENT / CTRL_CLOSE_EVENT, the CRT
+ * turns only the first of those into SIGINT, and CTRL_CLOSE_EVENT gives the process a few seconds before it is
+ * killed. A console control handler catches all of them - Ctrl-C, Ctrl-Break, the window's close button, logoff
+ * and shutdown - and returning TRUE keeps the default "terminate now" handler from running, which is what gives
+ * the loop its chance to save. */
+static void on_signal(int sig) {
+    (void)sig;
+    g_stop_requested = 1;
+}
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+static BOOL WINAPI console_ctrl_handler(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT: case CTRL_BREAK_EVENT: case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT: case CTRL_SHUTDOWN_EVENT:
+        g_stop_requested = 1;
+        /* CTRL_CLOSE / LOGOFF / SHUTDOWN kill the process when the handler returns, so wait for the loop to
+         * finish saving rather than returning into the reaper. Windows allows a few seconds for this. */
+        if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT)
+            for (int i = 0; i < 100 && g_server.running; i++) Sleep(50);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+#endif
+
+static void install_signal_handlers(void) {
+    signal(SIGINT, on_signal);
+#ifdef SIGTERM
+    signal(SIGTERM, on_signal);
+#endif
+#ifdef _WIN32
+    /* A process started with CREATE_NEW_PROCESS_GROUP - which is how a shell backgrounds a job - has Ctrl-C
+     * disabled until it asks for it back. Ask for it back, then install the handler. */
+    SetConsoleCtrlHandler(NULL, FALSE);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#endif
+}
+
+/* ------------------------------------------------------------------ usage */
+static const char *prog_of(const char *argv0) {
+    const char *p = argv0, *s;
+    for (s = argv0; *s; s++) if (*s == '/' || *s == '\\') p = s + 1;
+    return p[0] ? p : "slopcraft-server";
+}
+
+static void print_usage(const char *prog) {
+    printf("SlopCraft dedicated server %s - Minecraft 1.12.2 (protocol 340), offline mode only.\n\n", SLOPCRAFT_BUILD);
+    printf("Usage: %s [options]\n\n", prog);
+    printf("  -d, --dir <dir>     the server directory: server.properties, eula.txt, ops.json, the world\n");
+    printf("                      and the rest live here (default: the current directory)\n");
+    printf("      --root <dir>    where resources/ and assets/ are (default: beside the executable)\n");
+    printf("  -p, --port <n>      listen on this port instead of the one in server.properties\n");
+    printf("  -w, --world <name>  use this level-name instead of the one in server.properties\n");
+    printf("      --nogui         accepted and ignored; there is no server GUI\n");
+    printf("  -h, --help          this text\n");
+    printf("  -V, --version\n\n");
+    printf("server.properties is written with the defaults on the first run.  online-mode must be false:\n");
+    printf("there is no Mojang authentication, so players are identified by name only.  Operators, the\n");
+    printf("whitelist and the ban lists are ops.json, whitelist.json, banned-players.json and\n");
+    printf("banned-ips.json, in vanilla's format.  Type \"help\" at the console for the command list,\n");
+    printf("\"stop\" to shut down; Ctrl-C does the same and saves the world.  See slopcraft(6).\n");
+}
+
+/* ------------------------------------------------------------------ main */
+int main(int argc, char **argv) {
+    Game *g = &g_game;
+    /* the dedicated server has one thread and this is it (util.h: SC_THREADGUARD) */
+    thread_guard_set_client();
+    memset(g, 0, sizeof *g);
+    const char *dir_arg = NULL, *root_arg = NULL, *world_arg = NULL;
+    int port_arg = -1;
+    const char *prog = prog_of(argv[0]);
+    for (int i = 1; i < argc; i++) {
+        if ((!strcmp(argv[i], "--dir") || !strcmp(argv[i], "-d")) && i + 1 < argc) dir_arg = argv[++i];
+        else if (!strcmp(argv[i], "--gamedir") && i + 1 < argc) dir_arg = argv[++i];   /* the client's spelling */
+        else if (!strcmp(argv[i], "--root") && i + 1 < argc) root_arg = argv[++i];
+        else if ((!strcmp(argv[i], "--port") || !strcmp(argv[i], "-p")) && i + 1 < argc) port_arg = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "--world") || !strcmp(argv[i], "-w")) && i + 1 < argc) world_arg = argv[++i];
+        else if (!strcmp(argv[i], "--nogui")) continue;
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { print_usage(prog); return 0; }
+        else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) {
+            printf("SlopCraft server %s %dbit\n", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
+            return 0;
+        } else {
+            fprintf(stderr, "%s: unknown option '%s'\n", prog, argv[i]);
+            fprintf(stderr, "Try '%s --help' for the list of options.\n", prog);
+            return 2;
+        }
+    }
+    if (root_arg) snprintf(g->root, sizeof g->root, "%s", root_arg);
+    else game_find_root(g->root, sizeof g->root, argv[0]);
+    snprintf(g->game_dir, sizeof g->game_dir, "%s", dir_arg ? dir_arg : ".");
+
+    sv_log("Starting minecraft server version 1.12.2");
+    sv_log("Loading properties from %s", g->game_dir);
+    blocks_init();
+    item_init();
+    /* the server needs the loot tables, the recipes and the language file, which all live in resources/ */
+    if (!assets_init(g->root)) {
+        fprintf(stderr, "%s: no default resources under %s/resources - import them once with\n", prog, g->root);
+        fprintf(stderr, "    slopcraft --import-jar <minecraft-1.12.2-client.jar>\n");
+        return 1;
+    }
+    i18n_load("en_us");
+    commands_init();
+    sv_commands_register();
+
+    char err[512] = "";
+    /* --world and --port override level-name and server-port for this run; the file keeps what it said */
+    if (server_start_dedicated(g, g->game_dir, world_arg, port_arg, err, sizeof err) != 0) {
+        sv_warn("Failed to start the server: %s", err);
+        return 1;
+    }
+    install_signal_handlers();
+    NetThread *console = net_thread_start(console_thread, NULL);
+
+    /* MinecraftServer.run's clock */
+    int64_t last = util_wall_millis(), carried = 0, last_warning = 0;
+    while (!g_stop_requested && !g_server.stopping) {
+        int64_t now = util_wall_millis();
+        int64_t elapsed = now - last;
+        if (elapsed > 2000 && last - last_warning >= 15000) {
+            sv_warn("Can't keep up! Did the system time change, or is the server overloaded? Running %lldms behind, skipping %lld tick(s)",
+                    (long long)elapsed, (long long)(elapsed / 50));
+            elapsed = 2000;
+            last_warning = last;
+        }
+        if (elapsed < 0) { sv_warn("Time ran backwards! Did the system time change?"); elapsed = 0; }
+        carried += elapsed;
+        last = now;
+        if (server_all_players_asleep(g->world)) {
+            server_dedicated_tick(g);
+            carried = 0;
+        } else {
+            while (carried > 50) { carried -= 50; server_dedicated_tick(g); }
+        }
+        drain_console();
+        int64_t sleep_ms = 50 - carried;
+        net_sleep_ms((int)(sleep_ms < 1 ? 1 : sleep_ms));
+    }
+
+    sv_log("Stopping the server");
+    sv_lan_stop();
+    /* MinecraftServer.stopServer: kicks everyone (saving their playerdata), closes the socket, and saves and
+     * closes every world the server owns - which for the dedicated server is all of them, so g->world is cleared
+     * by it and there is nothing left to do here. */
+    sv_log("Saving worlds");
+    server_stop();
+    g_stop_requested = 1;
+    /* the console thread is blocked in fgets; it is a daemon in vanilla too, so it is left to the exit rather
+     * than joined (a join would wait for a line that may never come) */
+    if (console) net_thread_detach(console);
+    sv_log("Saving is done");
+    return 0;
+}
+
+#else
+typedef int sc_server_main_not_in_this_build;   /* a translation unit needs at least one declaration */
+#endif

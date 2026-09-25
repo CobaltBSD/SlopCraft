@@ -4,6 +4,7 @@
 #include "render_tile.h"
 #include "render_mobs.h"    /* g_rm: the GUI item pass has to neutralise the folded-in lightmap */
 #include "gui.h"
+#include "mods.h"
 #include "textures.h"
 #include "assets.h"
 #include "model.h"
@@ -12,6 +13,7 @@
 #include "blocks_internal.h"
 #include "particles.h"
 #include "net.h"
+#include "profiler.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,18 +136,62 @@ int font_width(const char *s) {
 
 typedef struct { float x, y; float r, g, b, a; int bold, italic, random, strike, underline; } FontState;
 
+/* One bind and one glBegin per RUN of glyphs, not per glyph.
+ *
+ * Vanilla's FontRenderer also binds its font texture for every character, but the bind goes through
+ * GlStateManager.bindTexture, which drops the call when the name has not changed, and the lookup behind it is a
+ * HashMap on a cached ResourceLocation. Here the bind was a linear strcmp walk of the whole texture table
+ * followed by a real glBindTexture, and every character was its own glBegin/glEnd pair. On the F3 screen -
+ * around four thousand glyphs a frame, counting the shadow pass - that is four thousand binds, eight thousand
+ * primitive blocks and a few hundred thousand string comparisons per frame.
+ *
+ * The geometry submitted is unchanged: the same four vertices, the same texture coordinates, in the same order.
+ * The only differences are that the quads of one run share a primitive block (GL_QUADS in place of a four-vertex
+ * GL_TRIANGLE_STRIP - the same rectangle, and the GUI runs with GL_CULL_FACE off, so winding cannot matter) and
+ * that a redundant bind is skipped. A run ends when the page changes, when an underline or strikethrough rule
+ * has to be drawn untextured, or when the string does. */
+static const char *font_batch_tex;     /* the page currently bound inside a run, NULL when no run is open */
+
+/* SC_FONTBATCH=0 restores the old one-bind-one-primitive-block-per-glyph submission, for an A/B measurement. */
+static int font_batching(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SC_FONTBATCH"); on = e ? atoi(e) != 0 : 1; }
+    return on;
+}
+
+static void font_batch_end(void) {
+    if (!font_batch_tex) return;
+    glEnd();
+    font_batch_tex = NULL;
+}
+
+static void font_batch_use(const char *path) {
+    if (font_batch_tex == path && font_batching()) return;   /* page literals are unique pointers: font_page_path */
+    font_batch_end();
+    tex_bind(path);
+    font_batch_tex = path;
+    glBegin(GL_QUADS);
+}
+
+/* The unicode page paths, formatted once each instead of once per character drawn - vanilla holds the same 256
+ * in FontRenderer.UNICODE_PAGE_LOCATIONS. Returning a stable pointer is also what lets font_batch_use compare
+ * pages with == rather than strcmp. */
+static const char *font_page_path(unsigned page) {
+    static char paths[256][40];
+    if (!paths[page][0]) snprintf(paths[page], sizeof paths[page], "textures/font/unicode_page_%02x.png", page);
+    return paths[page];
+}
+
 static float render_default_char(FontState *st, int idx) {
     int u = idx % 16 * 8, v = idx / 16 * 8;
     int k = st->italic ? 1 : 0;
     int l = char_width[idx];
     float f = (float)l - 0.01f;
-    tex_bind("textures/font/ascii.png");
-    glBegin(GL_TRIANGLE_STRIP);
+    font_batch_use("textures/font/ascii.png");
     glTexCoord2f((float)u / 128.0f, (float)v / 128.0f); glVertex3f(st->x + k, st->y, 0);
     glTexCoord2f((float)u / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
-    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, (float)v / 128.0f); glVertex3f(st->x + f - 1.0f + k, st->y, 0);
     glTexCoord2f(((float)u + f - 1.0f) / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x + f - 1.0f - k, st->y + 7.99f, 0);
-    glEnd();
+    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, (float)v / 128.0f); glVertex3f(st->x + f - 1.0f + k, st->y, 0);
     return (float)l;
 }
 
@@ -153,19 +199,15 @@ static float render_unicode_char(FontState *st, uint32_t c) {
     if (c >= 65536) return 0.0f;
     int gw = glyph_width[c];
     if (!gw) return 0.0f;
-    char path[64];
-    snprintf(path, sizeof path, "textures/font/unicode_page_%02x.png", c / 256);
-    tex_bind(path);
+    font_batch_use(font_page_path(c / 256));
     float start = (float)(gw >> 4), end = (float)((gw & 15) + 1);
     float u = (float)(c % 16 * 16) + start, v = (float)((c & 255) / 16 * 16);
     float wd = end - start - 0.02f;
     float k = st->italic ? 1.0f : 0.0f;
-    glBegin(GL_TRIANGLE_STRIP);
     glTexCoord2f(u / 256.0f, v / 256.0f); glVertex3f(st->x + k, st->y, 0);
     glTexCoord2f(u / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
-    glTexCoord2f((u + wd) / 256.0f, v / 256.0f); glVertex3f(st->x + wd / 2.0f + k, st->y, 0);
     glTexCoord2f((u + wd) / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x + wd / 2.0f - k, st->y + 7.99f, 0);
-    glEnd();
+    glTexCoord2f((u + wd) / 256.0f, v / 256.0f); glVertex3f(st->x + wd / 2.0f + k, st->y, 0);
     return (end - start) / 2.0f + 1.0f;
 }
 
@@ -177,6 +219,7 @@ static float render_char(FontState *st, uint32_t c) {
 }
 
 static void draw_line_quad(float x0, float y0, float x1, float y1) {
+    font_batch_end();               /* the rule is drawn untextured, so the glyph run has to close first */
     glDisable(GL_TEXTURE_2D);
     glBegin(GL_QUADS);
     glVertex2f(x0, y1); glVertex2f(x1, y1); glVertex2f(x1, y0); glVertex2f(x0, y0);
@@ -247,6 +290,7 @@ static int render_string(const char *s, float x, float y, uint32_t color, int sh
         if (st.underline) draw_line_quad(st.x - 1.0f, st.y + (float)FONT_HEIGHT - 1.0f, st.x + adv, st.y + (float)FONT_HEIGHT);
         st.x += (float)(int)adv;
     }
+    font_batch_end();
     return (int)st.x;
 }
 
@@ -374,6 +418,8 @@ int font_wrap(const char *s, int width, char *out, int len) {
 
 /* ------------------------------------------------------------------ i18n (Locale / LanguageManager) */
 static StrMap lang_map;
+
+void (*g_mods_lang_hook)(void);     /* mods.h */
 static int g_locale_unicode;
 
 /* Locale.loadLocaleData: "key=value" lines (value up to the end, '=' allowed), '#' comments, and every %d / %.2f
@@ -465,8 +511,19 @@ void i18n_load(const char *lang) {
         }
         for (int d = 0; d < nd; d++) assets_load_all(domains[d], path, lang_parse_copy, NULL);
     }
+    /* the mods' display names, for anything they did not ship a .lang file for. Nothing happens with no mods. */
+    if (g_mods_lang_hook) g_mods_lang_hook();
     lang_check_unicode();
 }
+
+/* mods.c: one translation, straight into the table. A mod's own assets/lang/<code>.lang has already been merged
+ * above by the time this is called, so i18n_has lets the file win over the name given in Lua. */
+void i18n_put(const char *key, const char *value) {
+    char *old = strmap_get(&lang_map, key);
+    strmap_put(&lang_map, key, xstrdup(value));
+    free(old);
+}
+int i18n_has(const char *key) { return strmap_get(&lang_map, key) != NULL; }
 
 int i18n_is_unicode(void) { return g_locale_unicode; }
 
@@ -1510,6 +1567,175 @@ static int debug_info_reduced(Game *g) {
     return g->world && gamerule_int(g->world, "reducedDebugInfo", 0);
 }
 
+/* Minecraft.frameTimer (FrameTimer): the last 240 frame times in nanoseconds, measured from the end of one game
+ * loop iteration to the end of the next */
+static int64_t ft_frames[240];
+static int ft_last_index, ft_counter, ft_index;
+static double ft_start = -1.0;   /* Minecraft.startNanoTime */
+
+void gui_frame_timer_mark(void) {
+    double now = plat_time();
+    if (ft_start >= 0.0) {
+        ft_frames[ft_index] = (int64_t)((now - ft_start) * 1e9);   /* FrameTimer.addFrame */
+        if (++ft_index == 240) ft_index = 0;
+        if (ft_counter < 240) { ft_last_index = 0; ft_counter++; }
+        else ft_last_index = (ft_index + 1) % 240;
+    }
+    ft_start = now;
+}
+
+/* Gui.drawHorizontalLine / drawVerticalLine */
+static void hline(int x1, int x2, int y, uint32_t c) { if (x2 < x1) { int t = x1; x1 = x2; x2 = t; } gui_draw_rect(x1, y, x2 + 1, y + 1, c); }
+static void vline(int x, int y1, int y2, uint32_t c) { if (y2 < y1) { int t = y1; y1 = y2; y2 = t; } gui_draw_rect(x, y1 + 1, x + 1, y2, c); }
+
+/* GuiOverlayDebug.blendColors / getFrameColor */
+static uint32_t blend_colors(uint32_t a, uint32_t b, float f) {
+    uint32_t out = 0;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        int ca = (int)(a >> sh & 255), cb = (int)(b >> sh & 255);
+        int v = (int)((float)ca + (float)(cb - ca) * f);
+        out |= (uint32_t)(v < 0 ? 0 : v > 255 ? 255 : v) << sh;
+    }
+    return out;
+}
+static uint32_t frame_color(int n, int mid, int max) {
+    if (n < mid) return blend_colors(0xFF00FF00u, 0xFFFFFF00u, (float)n / (float)mid);
+    return blend_colors(0xFFFFFF00u, 0xFFFF0000u, (float)(n - mid) / (float)(max - mid));
+}
+
+/* GuiOverlayDebug.renderLagometer (Alt+F3): one column per frame, 30 px = 1/60 s */
+static void render_lagometer(Game *g) {
+    int h = g->scaled_height;
+    glDisable(GL_DEPTH_TEST);
+    gui_draw_rect(0, h - 60, 240, h, 0x90505050u);
+    for (int i = ft_last_index, x = 0; i != ft_index; i = (i + 1) % 240, x++) {
+        int v = (int)((double)ft_frames[i] / 1.6666666E7 * 30.0);   /* FrameTimer.getLagometerValue(l, 30) */
+        vline(x, h, h - v, frame_color(v < 0 ? 0 : v > 60 ? 60 : v, 30, 60));
+    }
+    gui_draw_rect(1, h - 30 + 1, 14, h - 30 + 10, 0x90505050u);
+    font_draw("60", 2, (float)(h - 30 + 2), 0xE0E0E0);
+    hline(0, 239, h - 30, 0xFFFFFFFFu);
+    gui_draw_rect(1, h - 60 + 1, 14, h - 60 + 10, 0x90505050u);
+    font_draw("30", 2, (float)(h - 60 + 2), 0xE0E0E0);
+    hline(0, 239, h - 60, 0xFFFFFFFFu);
+    hline(0, 239, h - 1, 0xFFFFFFFFu);
+    vline(0, h - 60, h, 0xFFFFFFFFu);
+    vline(239, h - 60, h, 0xFFFFFFFFu);
+    if (g_options.max_fps <= 120) hline(0, 239, h - 60 + g_options.max_fps / 2, 0xFF00FFFFu);
+    glEnable(GL_DEPTH_TEST);
+}
+
+/* Minecraft.debugProfilerName: the section the pie chart shows; keys 0-9 walk it (updateDebugProfilerName) */
+static char debug_profiler_name[160] = "root";
+#define PIE_MAX 64
+
+void gui_debug_profiler_select(int n) {
+    static ProfResult list[PIE_MAX];
+    int count = prof_get_data(debug_profiler_name, list, PIE_MAX);
+    if (count == 0) return;
+    ProfResult *head = &list[0], *rest = list + 1;
+    count--;
+    if (n == 0) {
+        char *dot = strrchr(debug_profiler_name, '.');
+        if (head->name[0] && dot) *dot = 0;
+    } else if (--n < count && strcmp(rest[n].name, "unspecified")) {
+        size_t len = strlen(debug_profiler_name);
+        snprintf(debug_profiler_name + len, sizeof debug_profiler_name - len, "%s%s", len ? "." : "", rest[n].name);
+    }
+}
+
+/* Minecraft.displayDebugInfo: the Shift+F3 profiler pie, drawn in window pixels (not GUI-scaled) */
+static void display_debug_info(Game *g) {
+    static ProfResult list[PIE_MAX];
+    if (!prof_enabled) return;
+    int count = prof_get_data(debug_profiler_name, list, PIE_MAX);
+    if (count == 0) return;
+    ProfResult *head = &list[0], *rest = list + 1;
+    count--;
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0.0, g->display_width, g->display_height, 0.0, 1000.0, 3000.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glTranslatef(0.0f, 0.0f, -2000.0f);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_FOG);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_ALPHA_TEST);
+    glLineWidth(1.0f);
+    glDisable(GL_TEXTURE_2D);
+    float n3 = (float)(g->display_width - 160 - 10), n4 = (float)(g->display_height - 320);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBegin(GL_QUADS);   /* color(200, 0, 0, 0): fully transparent, so the chart has no backdrop */
+    glColor4ub(200, 0, 0, 0);
+    glVertex2f(n3 - 176.0f, n4 - 96.0f - 16.0f);
+    glVertex2f(n3 - 176.0f, n4 + 320.0f);
+    glVertex2f(n3 + 176.0f, n4 + 320.0f);
+    glVertex2f(n3 + 176.0f, n4 - 96.0f - 16.0f);
+    glEnd();
+    glDisable(GL_BLEND);
+    double d = 0.0;
+    for (int i = 0; i < count; i++) {
+        ProfResult *r = &rest[i];
+        int segs = (int)floor(r->use_percentage / 4.0) + 1;
+        int c = prof_result_color(r);
+        int cr = c >> 16 & 255, cg = c >> 8 & 255, cb = c & 255;
+        glBegin(GL_TRIANGLE_FAN);
+        glColor4ub((uint8_t)cr, (uint8_t)cg, (uint8_t)cb, 255);
+        glVertex2f(n3, n4);
+        for (int k = segs; k >= 0; k--) {
+            float a = (float)((d + r->use_percentage * (double)k / (double)segs) * 6.2831854820251465 / 100.0);
+            glVertex2f(n3 + sinf(a) * 160.0f, n4 - cosf(a) * 160.0f * 0.5f);
+        }
+        glEnd();
+        glBegin(GL_TRIANGLE_STRIP);   /* the rim, half as bright */
+        glColor4ub((uint8_t)(cr >> 1), (uint8_t)(cg >> 1), (uint8_t)(cb >> 1), 255);
+        for (int k = segs; k >= 0; k--) {
+            float a = (float)((d + r->use_percentage * (double)k / (double)segs) * 6.2831854820251465 / 100.0);
+            float x = n3 + sinf(a) * 160.0f, y = n4 - cosf(a) * 160.0f * 0.5f;
+            glVertex2f(x, y);
+            glVertex2f(x, y + 10.0f);
+        }
+        glEnd();
+        d += r->use_percentage;
+    }
+    glColor4f(1, 1, 1, 1);
+    glEnable(GL_TEXTURE_2D);
+    char s[200];
+    int ix = (int)n3, iy = (int)n4;
+    snprintf(s, sizeof s, "%s%s ", strcmp(head->name, "unspecified") ? "[0] " : "", head->name[0] ? head->name : "ROOT");
+    font_draw_shadow(s, (float)(ix - 160), (float)(iy - 80 - 16), 0xFFFFFF);
+    snprintf(s, sizeof s, "%.2f%%", head->total_use_percentage);   /* DecimalFormat("##0.00") */
+    font_draw_shadow(s, (float)(ix + 160 - font_width(s)), (float)(iy - 80 - 16), 0xFFFFFF);
+    for (int i = 0; i < count; i++) {
+        ProfResult *r = &rest[i];
+        uint32_t c = (uint32_t)prof_result_color(r);
+        if (!strcmp(r->name, "unspecified")) snprintf(s, sizeof s, "[?] %s", r->name);
+        else snprintf(s, sizeof s, "[%d] %s", i + 1, r->name);
+        font_draw_shadow(s, (float)(ix - 160), (float)(iy + 80 + i * 8 + 20), c);
+        snprintf(s, sizeof s, "%.2f%%", r->use_percentage);
+        font_draw_shadow(s, (float)(ix + 160 - 50 - font_width(s)), (float)(iy + 80 + i * 8 + 20), c);
+        snprintf(s, sizeof s, "%.2f%%", r->total_use_percentage);
+        font_draw_shadow(s, (float)(ix + 160 - font_width(s)), (float)(iy + 80 + i * 8 + 20), c);
+    }
+}
+
+/* Minecraft.runGameLoop between the render section and updateDisplay: the profiler records only while the pie is
+ * on screen, and starts from a clean map each time it is turned on */
+void gui_profiler_frame(Game *g) {
+    if (g_options.show_debug_info && g_options.show_debug_profiler_chart && !g_options.hide_gui) {
+        if (!prof_enabled) prof_clear();
+        prof_enabled = 1;
+        display_debug_info(g);
+    } else if (!prof_forced()) {   /* SC_PROFDUMP keeps it recording with no pie on screen (profiler.h) */
+        prof_enabled = 0;
+    } else {
+        prof_enabled = 1;
+    }
+}
+
 static void draw_debug(Game *g) {
     Player *p = g->player;
     World *w = g->world;
@@ -1521,13 +1747,18 @@ static void draw_debug(Game *g) {
     int reduced = debug_info_reduced(g);
     int bx = floor_i(e->posX), by = floor_i(e->bb.minY), bz = floor_i(e->posZ);
     int ents = world_entity_count(w);
-    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/vanilla)");
-    /* Minecraft.debug */
+    /* getVersion() + " (" + getVersion() + "/" + ClientBrandRetriever.getClientModName() + ")". The mod name says
+     * "slopcraft" here only, so a screenshot tells the two clients apart; the MC|Brand sent to servers stays
+     * "vanilla". */
+    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/slopcraft)");
+    /* Minecraft.debug: the fps and RenderChunk.renderChunksUpdated, both counted over a second and refreshed once a
+     * second by the game loop */
     char tpart[32];
     if (g_options.max_fps >= 260) snprintf(tpart, sizeof tpart, "inf"); else snprintf(tpart, sizeof tpart, "%d", g_options.max_fps);
-    snprintf(lines[n++], 256, "%d fps (%d chunk update%s) T: %s%s%s%s", g->fps, cs.sections_built_last, cs.sections_built_last == 1 ? "" : "s",
+    snprintf(lines[n++], 256, "%d fps (%d chunk update%s) T: %s%s%s%s%s", g->fps, g->debug_chunk_updates, g->debug_chunk_updates == 1 ? "" : "s",
              tpart, g_options.vsync ? " vsync" : "", g_options.fancy_graphics ? "" : " fast",
-             g_options.render_clouds == 0 ? "" : g_options.render_clouds == 1 ? " fast-clouds" : " fancy-clouds");
+             g_options.render_clouds == 0 ? "" : g_options.render_clouds == 1 ? " fast-clouds" : " fancy-clouds",
+             g_options.use_vbo ? " vbo" : "");
     /* RenderGlobal.getDebugInfoRenders / getDebugInfoEntities */
     snprintf(lines[n++], 256, "C: %d/%d D: %d, L: 0, pC: 000, pU: 0, aB: 0", cs.sections_visible, cs.sections_total, g_options.render_distance);
     snprintf(lines[n++], 256, "E: %d/%d, B: 0", ents, ents);
@@ -1572,13 +1803,18 @@ static void draw_debug(Game *g) {
         if (g->hit.type == HIT_BLOCK) snprintf(lines[n++], 256, "Looking at: %d %d %d", g->hit.x, g->hit.y, g->hit.z);
     }
     lines[n++][0] = 0;
-    snprintf(lines[n++], 256, "Debug: Pie [shift]: hidden FPS [alt]: hidden");
+    snprintf(lines[n++], 256, "Debug: Pie [shift]: %s FPS [alt]: %s", g_options.show_debug_profiler_chart ? "visible" : "hidden",
+             g_options.show_lagometer ? "visible" : "hidden");
     snprintf(lines[n++], 256, "For help: press F3 + Q");
     debug_column(lines, n, 0, g->scaled_width);
 
     /* right column: system information, then the targeted block state */
     char right[40][256];
     int m = 0;
+    /* vanilla starts with the Java version and heap lines; a native client has neither, so this names the client
+     * and its build instead (SLOPCRAFT_GIT may be passed in CFLAGS as a string) */
+    snprintf(right[m++], 256, "SlopCraft %s %dbit", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
+    right[m++][0] = 0;
     snprintf(right[m++], 256, "Display: %dx%d (%s)", g->display_width, g->display_height, (const char *)glGetString(GL_VENDOR));
     snprintf(right[m++], 256, "%s", (const char *)glGetString(GL_RENDERER));
     snprintf(right[m++], 256, "%s", (const char *)glGetString(GL_VERSION));
@@ -1595,6 +1831,7 @@ static void draw_debug(Game *g) {
         }
     }
     debug_column(right, m, 1, g->scaled_width);
+    if (g_options.show_lagometer) render_lagometer(g);
 }
 
 int chat_scroll_offset(void);   /* gui_chat.c (GuiNewChat.scrollPos) */
@@ -1794,7 +2031,9 @@ void hud_draw(Game *g, float partial) {
             }
         }
     }
-    if (g_options.hide_gui) { glDisable(GL_BLEND); return; }
+    /* No hide_gui test here. GuiIngame.renderGameOverlay has none: its caller skips the whole method when the
+     * HUD is hidden (EntityRenderer.updateCameraAndRender, and game.c's render path does the same), and when a
+     * screen is open it runs in full even with F1 down - so the hotbar is still drawn behind the inventory. */
     int spectator = p->game_type == 3;
     int off_left = g_options.main_hand_right;    /* getPrimaryHand().opposite() == LEFT */
     if (!spectator) {

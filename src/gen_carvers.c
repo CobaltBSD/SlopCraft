@@ -120,7 +120,7 @@ static void cave_tunnel(ChunkGenerator *g, int64_t seed, int cx, int cz, Primer 
                     primer_set(p, i, j, k, 0);
                     if (!grass || LEG_ID(primer_get(p, i, j - 1, k)) != B_DIRT) continue;
                     int bid = gen_provider_biome(g, i + cx * 16, k + cz * 16);
-                    uint16_t top = biome_valid(bid) ? gen_biomes[bid].top_block : LEG(B_GRASS, 0);
+                    uint16_t top = biome_valid(bid) ? g->surf[bid].top : LEG(B_GRASS, 0);   /* MapGenCaves.digBlock reads the topBlock genTerrainBlocks just wrote */
                     primer_set(p, i, j - 1, k, LEG(LEG_ID(top), 0));
                 }
             }
@@ -261,7 +261,7 @@ static void ravine_tunnel(ChunkGenerator *g, int64_t seed, int cx, int cz, Prime
                     primer_set(p, i, j, k, 0);
                     if (!grass || LEG_ID(primer_get(p, i, j - 1, k)) != B_DIRT) continue;
                     int bid = gen_provider_biome(g, i + cx * 16, k + cz * 16);
-                    primer_set(p, i, j - 1, k, biome_valid(bid) ? gen_biomes[bid].top_block : LEG(B_GRASS, 0));
+                    primer_set(p, i, j - 1, k, biome_valid(bid) ? g->surf[bid].top : LEG(B_GRASS, 0));
                 }
             }
         }

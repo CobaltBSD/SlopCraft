@@ -35,6 +35,7 @@ typedef struct Chunk {
     int height_map_min;
     uint8_t terrain_populated, light_populated, is_modified, loaded;
     uint8_t has_live_entities;              /* set by the save pass: this chunk currently holds entities */
+    uint8_t entities_detached;              /* the live entities have left the world; entities_nbt is the record */
     int64_t inhabited_time;
     Nbt *entities_nbt;         /* raw entity/tile entity NBT kept for round-tripping until entities are live */
     Nbt *tile_entities_nbt;
@@ -43,8 +44,14 @@ typedef struct Chunk {
     int render_refs;                        /* chunk mesh builds in flight that read this chunk (game thread only) */
     uint8_t biomes_ready;                   /* every biomes[] entry resolved, so no reader needs the generator */
     int queued_light_checks;                /* Chunk.queuedLightChecks: 4096 = nothing queued */
-    uint8_t needs_sky_recheck;
+    uint8_t needs_sky_recheck;              /* Chunk.isGapLightingUpdated */
     uint8_t dirty_sections[CHUNK_SECTIONS]; /* render dirtiness */
+    uint8_t sky_gap_columns[256];           /* Chunk.updateSkylightColumns, index x + z * 16 */
+    /* The light retry memo (world.c chunk_on_tick): load_id names this load of the chunk, mod_count counts its block
+     * and light writes, and light_retry_key holds the 5x5 neighbourhood's (load_id, mod_count) as of a retry that
+     * failed without changing anything (NULL when there is none). */
+    uint32_t load_id, mod_count;
+    uint64_t *light_retry_key;
 } Chunk;
 
 typedef struct ScheduledTick {
@@ -72,6 +79,10 @@ typedef struct WorldInfo {
 
 typedef void (*BlockChangeListener)(void *ctx, int x, int y, int z, BState old_state, BState new_state, int flags);
 typedef void (*LightChangeListener)(void *ctx, int x, int y, int z);
+/* A chunk is being taken out of the world and freed. Anything holding the Chunk * has to drop it now: the
+ * PlayerChunkMap does (server_chunks.c), and before this existed it kept a pointer into freed memory that only
+ * the renderer's deferred free was hiding. */
+typedef void (*ChunkUnloadListener)(World *w, int cx, int cz);
 
 struct World {
     char dir[1024];          /* save directory ("" for none) */
@@ -82,19 +93,34 @@ struct World {
     int32_t update_lcg;      /* World.updateLCG */
     Chunk **chunk_hash;
     int chunk_hash_cap, chunk_count;
+    struct Chunk *chunk_last;               /* the last chunk world_get_chunk_if_loaded found (game thread only) */
     int save_cursor;                        /* hash bucket the incremental autosave stopped at */
     int unload_cursor;                      /* hash bucket world_unload_far_chunks looks at next */
+    uint32_t chunk_loads;                   /* chunks inserted so far */
+    int unload_clean, unload_pcx, unload_pcz, unload_radius;   /* the last sweep that found nothing, and its square */
+    uint32_t unload_loads;
     ScheduledTick *ticks; int tick_count, tick_cap; int64_t tick_order;
     int skylight_subtracted; /* World.skylightSubtracted */
     float rain_strength, prev_rain_strength, thunder_strength, prev_thunder_strength;
     BlockChangeListener on_block_change; void *listener_ctx;
     LightChangeListener on_light_change;
+    ChunkUnloadListener on_chunk_unload;
     struct ChunkGenerator *generator;
+    /* WorldServerMulti's DerivedWorldInfo: the Nether and the End do not own their time, weather or game rules -
+     * the overworld does, and its WorldInfo is read through here. Set only for the extra worlds the server opens
+     * (server.h); NULL in single player, where one dimension is loaded at a time. The scalars the rest of the code
+     * reads (world_time, total_time, raining, thundering, the strengths) are copied across by the server's tick,
+     * so only the game rules and the "do not advance time yourself" rule go through this pointer. */
+    struct World *derived_from;
+    /* the chunk batcher is meshing this World (chunks_init / chunks_shutdown). Only a rendered World defers the
+     * free of an unloaded chunk until the workers are idle; every other one frees straight away (world.c). */
+    int rendered;
     int is_remote;
     int read_only;          /* never write chunks or level.dat */
     int64_t session_lock_time;   /* SaveHandler.initializationTime written to session.lock (0: no lock taken) */
     int capture_block_snapshots;
     struct EntityList *entities;
+    void *map_store;        /* World.mapStorage: this save's filled maps (maps.c owns it, maps_free releases it) */
     void *game;             /* back pointer to Game */
     /* WorldServer.blockEventQueue[2] / blockEventCacheIndex (world_add_block_event, world_send_queued_block_events) */
     struct BlockEventData *block_events[2];
@@ -119,6 +145,9 @@ int    world_write_player_data(World *w, const Nbt *player, const char *uuid);
 void   world_write_nbt_file(const char *path, const Nbt *root, int via_tmp);
 /* SaveHandler.readPlayerData (without the DataFixer step): NULL when there is no such file */
 Nbt   *world_read_player_data(World *w, const char *uuid);
+/* IntegratedPlayerList.writePlayerData: level.dat's Data/Player, the integrated server host's own copy. Takes a
+ * copy of the compound; w->info.player points at it afterwards. */
+void   world_set_host_player(World *w, const Nbt *player);
 
 /* chunks */
 Chunk *world_get_chunk(World *w, int cx, int cz);         /* loads or generates */
@@ -174,6 +203,12 @@ int    world_get_combined_light(World *w, int x, int y, int z, int min_block_lig
 int    world_get_light(World *w, int x, int y, int z, int check_neighbors);         /* with skylight subtracted */
 int    world_can_see_sky(World *w, int x, int y, int z);
 void   world_check_light(World *w, int x, int y, int z);
+/* Chunk.setSkylightUpdated: flags every column for the gap recheck and runs it (Chunk.checkLight's last step) */
+void   world_chunk_set_skylight_updated(World *w, Chunk *c);
+/* Chunk.enqueueRelightChecks: one step (8 columns) of the relight sweep queued by queued_light_checks */
+void   world_chunk_enqueue_relight_checks(World *w, Chunk *c);
+/* WorldServer.playerCheckLight: World.checkLight at a random spot within 5 blocks of the player (uses w->rand) */
+void   world_player_check_light(World *w, double px, double py, double pz);
 /* Pins a chunk against unloading while an off-thread mesh build reads it (see chunk_release in world.c). Both calls
  * are made by the game thread: +1 when a build is queued, -1 when its result is collected. */
 void   world_chunk_render_ref(Chunk *c, int delta);
@@ -184,6 +219,15 @@ typedef struct WorldChunkView { int cx0, cz0; Chunk *c[9]; } WorldChunkView;
 void   world_chunk_view_begin(void *view);
 void   world_chunk_view_end(void);
 int    world_pending_free_count(void);           /* unloaded chunks still waiting for a quiet moment to be freed */
+/* SC_STREAMLOG: how many chunks world_get_chunk has generated and how many it has read off disk since the last
+ * call, and the wall seconds each cost. Reading them resets the counters. Purely an instrument; no caller in the
+ * game depends on it. */
+void   world_stream_counters(int *generated, int *from_disk, double *gen_seconds, double *disk_seconds);
+/* Chunks a world with no generator (the client's own) fabricated empty because nothing had sent them yet. */
+int    world_stream_stub_count(void);
+/* The same window's wall seconds inside gen_populate_around and inside world_get_chunk as a whole, counted only
+ * for the outermost call so a cascade's cost lands on the populate that caused it. Reading them resets. */
+void   world_stream_phases(double *populate_seconds, double *load_seconds);
 /* Resolves every biome of a chunk on the game thread, so a batcher thread never has to enter the GenLayer stack. */
 void   world_ensure_biomes(World *w, Chunk *c);
 /* Frees the chunks whose unload was held over. The caller must know that no mesh build is queued or running, since

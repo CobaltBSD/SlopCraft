@@ -1,0 +1,8 @@
+{
+    "id": "copper_tools",
+    "name": "Copper Tools",
+    "version": "0.2.0",
+    "description": "Depends on examplemod: proves load order and that one mod can drop another mod's item.",
+    "entry": "init.lua",
+    "dependencies": ["examplemod", "blockguard?"]
+}

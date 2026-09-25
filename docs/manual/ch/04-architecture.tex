@@ -6,17 +6,23 @@
 The client is a single process. One thread simulates and draws; the others do work that must not sit in a frame:
 one audio thread when a device is available (\src{audio\_win32.c} / \src{audio\_alsa.c}), one chunk writer
 (\src{region.c}), and a pool of chunk batcher threads that build section meshes (\src{render\_chunks.c},
-Chapter~\ref{ch:rendering}). Everything else --- world ticks, generation, entity updates, all of the GL calls ---
-belongs to the one simulation thread. There is no server/client split: the world is simulated in the same process
-that draws it, and the multiplayer path replaces the simulation with packets from a remote server rather than
-running alongside it.
+Chapter~\ref{ch:rendering}). By default everything else --- world ticks, generation, entity updates, all of the GL
+calls --- belongs to the one simulation thread. Single player is not a special case: the integrated server owns a
+\java{WorldServer} of its own and the client keeps a \java{WorldClient} fed by packets over a loopback connection
+(Section~\ref{sec:no-server-thread}), so single player runs down the same path multiplayer does. The server's tick
+has a thread of its own, as vanilla's does; \flag{--no-server-thread}, and a world with Lua mods loaded, put it
+back on this thread, between the client's own tick and the frame.
 
 \begin{longtable}{@{}p{0.26\linewidth}p{0.66\linewidth}@{}}
 \toprule
 \textbf{Thread} & \textbf{Owns} \\
 \midrule
 \endhead
-simulation & the world, every registry, the GL context, and the chunk hash \\
+simulation & the registries, the GL context, the \java{WorldClient} and its chunk hash. Without the server thread
+  it runs the server's tick as well, between its own tick and the frame \\
+integrated server & the \java{WorldServer}s, their entities, the \java{PlayerChunkMap}, the
+  \java{EntityTracker}, the containers, the commands players type and the saves; reaches the client only over the
+  loopback connection (Section~\ref{sec:no-server-thread}) \\
 chunk batcher ($\times n$) & section mesh building; reads the world only through a \texttt{WorldChunkView} \\
 chunk writer & serialised chunks and region file I/O \\
 audio & the waveOut / ALSA ring, pulling from the mixer \\
@@ -31,12 +37,22 @@ case --- this client has to make the lifetime explicit instead.
 \src{src/game.c} holds the main loop, a direct port of \java{Minecraft.runGameLoop}. Each iteration:
 
 \begin{enumerate}[nosep]
-  \item accumulates elapsed real time into a tick counter at 20\,Hz, capped at ten ticks so a slow frame cannot
-        spiral;
-  \item runs that many world ticks (\java{Minecraft.runTick});
-  \item renders one frame with the leftover fraction as the interpolation factor (\java{partialTicks});
+  \item accumulates elapsed real time into a tick counter at 20\,Hz, capped at ten owed ticks as \java{Timer} caps
+        it, logging vanilla's ``Can't keep up!'' at most every 15~seconds past the cap;
+  \item runs the first tick it owes (\java{Minecraft.runTick}), and further owed ticks only while a running estimate
+        of a tick's cost says they still fit in 25\,ms;
+  \item renders one frame with the leftover fraction as the interpolation factor (\java{partialTicks}), or with a
+        factor of 1 --- the newest tick's state --- when ticks are still owed;
   \item swaps buffers, then sleeps if a frame rate limit applies and vsync is off.
 \end{enumerate}
+
+\noindent Step 2 is the one place the loop departs from \java{Minecraft.runGameLoop}, and it only matters when the
+world tick shares this thread. Vanilla runs every elapsed tick before it renders, which is harmless when the ticks
+belong to another thread; with the server on the frame loop it would hold the picture still for up to ten slow
+ticks in a row. Owed ticks therefore spread over the following frames, with a frame drawn between them. The tick
+rate is unchanged at 20\,Hz whenever the ticks and the frames fit in the time. With the server thread, which is
+the default (Section~\ref{sec:no-server-thread}), the world tick is not on this thread at all and the departure
+stops mattering: what is left in the frame loop is the client's own tick, a fraction of a millisecond.
 
 \section{Module map}
 
@@ -46,12 +62,39 @@ case --- this client has to make the lifetime explicit instead.
 \midrule
 \endhead
 \src{util.c}, \src{compress.c}, \src{zip.c}, \src{png.c}, \src{json.c}, \src{nbt.c}, \src{vorbis.c} &
-  Formats: logging and allocation, inflate/deflate, jar reading, PNG, JSON, NBT, Ogg~Vorbis. No third-party code. \\
+  Formats: logging and allocation, inflate/deflate, jar reading, PNG, JSON, NBT, Ogg~Vorbis. \src{compress.c},
+  \src{png.c} and \src{vorbis.c} are thin layers over zlib, libpng and libvorbisfile (\S\ref{sec:syslibs}); the
+  rest is this repository's own code. \\
 \src{mathx.c} &
   Vectors, bounding boxes, facings, matrices, and a bit-exact \texttt{java.util.Random} plus vanilla's sine table. \\
 \src{platform\_x11.c}, \src{platform\_win32.c}, \src{audio\_*.c} &
   Window, input, GL context, clipboard, timing; audio device backends. The interface is \src{platform.h} and
   \src{audio.h}; key codes are LWJGL~2 codes, as in vanilla's options file. \\
+\src{platform\_headless.c}, \src{gl\_null.c} &
+  The third implementation of \src{platform.h}, and the OpenGL~1.1 behind it, for a machine with no display: an
+  off-screen framebuffer, a synthetic keyboard and pointer fed by \texttt{plat\_inject\_event}, and a GL that keeps
+  real state but rasterises nothing. Its build links no windowing or GL library at all
+  (\texttt{make headless}, \S\ref{sec:headless}). \\
+\src{platform\_tty.c}, \src{gl\_fb.h}, \src{gl\_egl.c}, \src{gl\_soft.c} &
+  The fourth implementation of \src{platform.h}, and an OpenGL that draws into a buffer rather than onto a
+  surface behind it, for the same machine with no display --- but with a picture. \src{gl\_fb.h} is the contract
+  between the two and \src{gl\_egl.c} is what a build prefers: EGL with no window system at all, a
+  \emph{desktop} GL context, and \texttt{glReadPixels} once a frame, so on a machine with no GPU it is Mesa's
+  llvmpipe and not this tree rasterising. \src{gl\_soft.c} is the fallback, and on Windows the only one there is
+  --- no Mesa here and no EGL in the bundled toolchain --- and draws the fixed-function OpenGL~1.1 the client
+  uses into an RGBA framebuffer itself, linking no GL library at all. \src{platform\_tty.c} prints that
+  framebuffer to a terminal as 24-bit ANSI colour, two pixels a cell (U+2580), and reads the keyboard and mouse
+  back from it. Links no windowing library either way (\texttt{make tty}, \S\ref{sec:tty}). \\
+\src{platform\_drm.c}, \src{drm\_input.h}, \src{drm\_input\_evdev.c}, \src{drm\_input\_wscons.c} &
+  The fifth implementation of \src{platform.h}: a bare console, with the display driven through DRM/KMS and no X
+  server, compositor or terminal anywhere. \src{platform\_drm.c} picks a card, a connector and a mode, saves and
+  restores the console's CRTC, double-buffers with \texttt{drmModePageFlip}, and hands DRM master back and forth
+  across virtual terminal switches. It renders either through GBM and EGL, asking for a \emph{desktop} GL context
+  so the fixed-function renderer runs unchanged on the GPU, or --- when Mesa is not there --- into DRM dumb
+  buffers with \src{gl\_soft.c}, the terminal front end's fallback rasteriser, reused unmodified. The two are a build-time
+  choice because \src{gl\_soft.c} and \texttt{libGL} define the same symbols. Input is the one part written
+  twice, behind \src{drm\_input.h}: evdev on Linux, wscons on OpenBSD, sharing only the character table and the
+  key repeat timing, which live in \src{platform\_drm.c} (\texttt{make drm}, \S\ref{sec:drm}). \\
 \src{assets.c}, \src{model.c}, \src{textures.c} &
   Reading the jar and asset index; blockstate and model loading and baking; the block atlas and its mip chain;
   animated sprites. \\
@@ -102,9 +145,17 @@ mesh build reads the world through a \texttt{WorldChunkView}: the $3\times3$ col
 by the simulation thread before the build is queued, with anything outside reading as unloaded. That is what
 vanilla's \java{ChunkCache} is, and \java{ChunkCache.getBlockState} likewise answers air outside its array. Two
 consequences follow, both handled in \src{world.c}: a chunk cannot be freed while a build that named it is in
-flight (\texttt{world\_chunk\_render\_ref} pins it, and an unload waits on a pending list until the batcher is
-idle), and a worker must never enter the \java{GenLayer} stack, which has one shared scratch arena --- so a chunk's
+flight, and a worker must never enter the \java{GenLayer} stack, which has one shared scratch arena --- so a chunk's
 biomes are all resolved up front by \texttt{world\_ensure\_biomes}.
+
+The first of those is worth spelling out, because it covers more than the nine columns a build names. A worker
+reaches neighbours through \texttt{world\_get\_chunk\_if\_loaded}, which walks the chunk hash's buckets, so unlinking
+a chunk is only safe while its memory stays valid. Every unload therefore puts the chunk on a pending-free list, and
+that list is swept only at a moment when the batcher is idle --- nothing queued and nothing running. ``Idle'' is not
+quite enough on its own: a build that has finished but is still waiting in the done list holds render references
+(\texttt{world\_chunk\_render\_ref}) that are dropped when the simulation thread collects it, and collection stops on
+its time budget. A chunk with a reference outstanding therefore stays on the pending list for another sweep rather
+than being freed, or the eventual decrement would write into memory that is gone.
 
 Chunk loading and saving are bounded in time rather than in count, which is a deliberate difference:
 
@@ -116,6 +167,177 @@ runs on the simulation thread, so it is capped instead. Chunk loading runs at mo
 than writing every loaded chunk at once; only the serialised bytes go to the writer thread. The visible effect is
 that terrain appears slightly later when flying fast, in exchange for a steady frame rate.
 \end{deviation}
+
+\subsection{The server thread, and the world split under it}
+\label{sec:no-server-thread}
+
+Vanilla's single player runs \java{MinecraftServer} on a thread of its own and gives the client a \java{WorldClient}
+fed by packets over a local channel, so the two halves share nothing by reference. SlopCraft does the same, and
+there is no other shape: opening or creating a world calls \texttt{server\_start\_split}, which opens the world
+for the server, and the client then logs in over a loopback connection like any other player. \texttt{g->world} is
+a \java{WorldClient} in single player exactly as it is in multiplayer, and the world tick, the random ticks, the
+entities, the autosave, the statistics, the advancements and the \texttt{gameLoopFunction} all run on the
+server's copy. ``Open to LAN'' no longer starts anything --- it binds a socket onto the server that is already
+running.
+
+\begin{longtable}{@{}lp{0.68\linewidth}@{}}
+\toprule
+\textbf{Flag} & \textbf{What runs} \\
+\midrule
+\endhead
+(default) & \java{MinecraftServer.run} on a thread of its own, so a slow server tick is never a slow frame. \\
+\flag{--no-server-thread} & The same world, with \java{MinecraftServer}'s tick run from the frame loop instead,
+  between \texttt{server\_tick\_pre} and \texttt{server\_tick\_post}. A world with Lua mods loaded does this
+  whatever the flag says. \\
+\bottomrule
+\end{longtable}
+
+\paragraph{The order the work went in.} Three steps, each useless without the one before it.
+
+\begin{enumerate}
+\item \textbf{Finish the play stack}, so that everything the host can see and do can also be expressed as packets.
+      Respawning, changing dimension, the Nether and the End as server worlds, remote combat,
+      \java{ServerWorldEventHandler} (sounds, world events and particles as packets), every container screen
+      including the enchanting table, the anvil, the beacon, villager trading and the horse inventory, the
+      per-player statistics, advancements and recipe book, the scoreboard, filled maps, vehicles, spectating,
+      fall damage and the command-block tick. Nothing in the list is missing now (\src{server.h}).
+\item \textbf{Split the world}: a \java{WorldServer} the server ticks and a \java{WorldClient} the renderer reads,
+      joined by a loopback connection --- which is to say, make single player go down the multiplayer path. Once
+      the list above was empty this became the only path, and the shared-world code was deleted rather than left
+      behind a flag.
+\item \textbf{Move the server tick to its own thread}, with that connection as the only channel between them.
+      That is now the default. It had to earn it twice over: the same scene has to stream identically in both
+      shapes, which was checked at render distances 8, 16, 24 and 32 three times each, and the soaks under
+      AddressSanitizer and the thread guard had to stay silent. The measurements are at the end of
+      Chapter~\ref{ch:performance}; \flag{--no-server-thread} keeps the older shape, and a world with Lua mods
+      loaded takes it whatever the flag says.
+\end{enumerate}
+
+\paragraph{What goes on which side.} The split needs no new world type. \texttt{World} already carries
+\texttt{is\_remote}, and \src{net\_client.c} already drives a world with it set against the whole clientbound play
+set; that is the \java{WorldClient}. Two instances of \texttt{World} then exist in one process:
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Subsystem} & \textbf{Server world} & \textbf{Client world} \\
+\midrule
+\endhead
+Chunk storage & authoritative, generated, saved & filled by \java{SPacketChunkData}, never saved \\
+Chunk meshing & --- & the batcher pool, unchanged \\
+Generator, region IO & yes & no \\
+Entities & authoritative & the \java{EntityTracker}'s view, by server id \\
+Tile entities & authoritative & the subset the protocol sends \\
+Lighting & computed & received in the chunk packet, recomputed on change \\
+Time, weather & authoritative & \java{SPacketTimeUpdate} / \java{SPacketChangeGameState} \\
+Scheduled and random ticks & yes & no (\texttt{is\_remote} already returns early) \\
+Particles, sounds & spawned as packets & played locally \\
+Local player prediction & --- & yes, as against a remote server \\
+\bottomrule
+\end{longtable}
+
+\noindent The duplication that costs is the chunk storage: at render distance~16 the 1089 chunks in view exist twice.
+A \texttt{ChunkSection} is 12\,KB and an overworld chunk carries five to eight of them, so that is on the order of
+60--110\,MB doubled. Vanilla pays exactly the same and for exactly the same reason. Everything else --- entities,
+tile entities, time, weather --- is small.
+
+\paragraph{The loopback connection.} Vanilla joins the two halves with a Netty \java{LocalChannel} whose pipeline
+holds nothing but the packet handler --- no length framing, no zlib, no AES, no kernel --- and hands \java{Packet}
+objects straight across. \texttt{NetPipe} (\src{net.h}, \src{net\_protocol.c}) is that in C: a pair of FIFO queues of
+already-serialised \texttt{(id, payload)} records under one mutex, attached to a \texttt{NetConn} by
+\texttt{net\_conn\_init\_pipe} instead of a socket. \texttt{net\_conn\_send} pushes to the peer's queue,
+\texttt{net\_conn\_recv} pops from its own, \texttt{net\_conn\_flush} has nothing to do. The server end is attached by
+\texttt{server\_accept\_local} (\java{NetworkSystem.addLocalEndpoint}) and joins the ordinary connection list, so it
+is polled, timed out and disconnected like any other; the client end (\texttt{net\_client\_start\_local}) speaks the
+same handshake, login and play sequence. As in vanilla, \java{SPacketEnableCompression} is not sent over it.
+Because both queues are taken under the pipe's own mutex, the two ends may sit on different threads.
+\src{tests/test\_server.c} runs the entire join-and-play sequence twice, once over a real socket and once over a
+pipe, against the same assertions.
+
+\paragraph{The thread.} \texttt{sv\_thread\_main} is \java{MinecraftServer.run}: elapsed milliseconds into an
+accumulator, 50\,ms a tick, at most 2000\,ms of backlog with the rest dropped and reported as ``Can't keep up!''
+(at most one warning every 15\,s), and a sleep of \texttt{max(1, 50 - carried)} between passes. The client keeps its
+own \java{Timer} and its cap of ten owed ticks. The two clocks are independent, which is the whole point: a slow
+server tick is no longer a slow frame.
+
+Everything the server does runs there --- the connection list, the worlds and their entities, the
+\java{PlayerChunkMap}, the \java{EntityTracker}, the containers, the statistics, advancements and recipe book of
+every player, the scoreboard, the commands players type, the saves. The client keeps the renderer, the sound
+engine, the particle manager, the chat buffer, its own \java{WorldClient} --- and its own copies of the
+statistics, advancement and recipe-book tables, which are what \java{GuiStats} and \java{GuiScreenAdvancements}
+read and which the server never touches. Each served player has its own set instead
+(\texttt{ServerProgress}, \src{server.h}), so neither side has to lock or swap. Besides the pipe there are three words of hand-off, each written
+by one side and read by the other at a tick boundary: a stop flag, a pause request
+(\java{IntegratedServer.tick} stops the world while a screen is open and the world is not shared to LAN) and a
+shareToLAN request (the socket is bound on the server's thread, not the client's). The host's own connection is
+accepted \emph{before} the thread starts, so only one thread ever touches the connection list.
+
+\paragraph{What had to be made safe, and how it was found.} Six things were wrong, four of them genuinely shared and now
+not:
+
+\begin{itemize}[nosep]
+\item the entity grid's query scratch buffer was one global array, so each thread was handed the other's entities
+      --- a dangling pointer as soon as one was freed. It is thread-local now. AddressSanitizer found this one;
+\item \java{Entity.nextEntityID} and the entity list's ordering sequence are incremented from both sides, so both
+      increments are atomic. The sequence a single-threaded run produces is unchanged, which is why none of the
+      parity hashes move;
+\item an unloaded chunk used to go on the renderer's deferred-free list whatever world it came from. A world the
+      renderer is not showing now frees it outright (\texttt{World.rendered}) --- and that exposed a second bug:
+      \java{PlayerChunkMapEntry} kept its \texttt{Chunk\,*} after the world let go of it, which the deferred free
+      had been hiding. The world now tells its listener (\texttt{World.on\_chunk\_unload}) and the entry drops the
+      pointer and re-queues itself;
+\item a \java{NetHandlerPlayServer} handler that called an \java{EntityPlayerSP}-flavoured function ran the
+      client's \emph{tell the server} line and handed itself back the packet it had just processed, looping
+      forever inside one \texttt{conn\_poll}: with the split, a client \texttt{Player} and the server's own
+      \texttt{Player} for the same human live in one process, and \texttt{net\_active()} is true for both. The
+      senders now test the acting player's own world (\src{player.c}), which is the thing that actually differs,
+      and the handlers call the level vanilla's server calls. A held mouse button found this one;
+\item the \java{EntityTracker} kept an \texttt{Entity\,*} per tracked entity and dropped the stale ones once a
+      tick. Vanilla can afford that, because a chunk unloading puts its entities on \java{unloadedEntityList}
+      and they outlive the tick; ours are freed there and then, so anything between the free and the next
+      sweep --- \java{sendLeashedEntitiesInChunk} for a chunk streamed to a player changing dimension, in the
+      case AddressSanitizer caught --- read freed memory. The tracker is now told at the moment of the free
+      (\java{World.onEntityRemoved}, \src{entity.c}), which is also where vanilla untracks;
+\item the world tick used to reach into client subsystems --- \java{World.playSound} into the sound engine,
+      \java{ParticleManager.emitParticleAtEntity}, \java{addStat}, the advancement triggers, the chat buffer, a
+      command teleporting the local player's \texttt{Player} directly. All of those are packets now, or are skipped
+      for a world nobody is rendering, or go to the served player's own \texttt{ServerProgress} rather than to the
+      client's tables.
+\end{itemize}
+
+\noindent There is no thread sanitiser on this toolchain, so the last item is checked by construction and by a
+runtime guard: \texttt{SC\_THREADGUARD=1} marks the thread that runs the frame loop and makes any call into
+\texttt{sound\_play\_at}, \texttt{particles\_spawn}, \texttt{game\_chat}, \texttt{chunks\_mark\_dirty},
+\texttt{stat\_add} and their neighbours from anywhere else log one warning naming the function. A 13\,000-frame
+soak --- fast travel, both portals, a death and respawn, six mobs, weather and time changes, shareToLAN, repeated
+six times --- produces none, and the same soak under AddressSanitizer is clean.
+
+\begin{deviation}{mods keep the server on the client's thread}
+Lua runs on the game thread and on no other (\src{mods.h}), and the server's half of the mod events --- the chat
+event, the player-join event, the block events a remote player's digging raises --- would be fired from the server
+thread and dropped. A world with mods loaded therefore keeps the server on the client's thread whatever the flags
+say, with a line in the log saying so. The world split is still in effect; only step~3 is skipped.
+\end{deviation}
+
+\paragraph{The shapes that were rejected.} A lock around the shared world would be held for the length of a tick,
+which is exactly the 6--20\,ms the frame is trying not to wait for, and would let the renderer see server state
+mid-tick. Double-buffering what the renderer reads is affordable for the small state but not for the chunks, which
+vanilla does not copy either --- it reads them live, exactly as the batcher already does here. The split is the
+third shape and the one vanilla uses.
+
+\paragraph{What it is worth.} Two things, and they are not the same size.
+
+The one that matters is \emph{structure}: one code path serves single player and multiplayer, so the serving half
+is exercised every time anybody plays, and the client half stops being a special case that quietly does the server's
+job. That is also why the split on its own is not an optimisation --- it is the same world work plus a serialise, a
+copy and a parse, and a second copy of every chunk in view, all still on the frame's thread. Measured, it costs a
+few per cent of frame rate (Section~\ref{sec:perf-tick}).
+
+The one that shows is the \emph{judder}. With the thread the frame loop stops waiting for the world: the client's
+own tick falls to well under a millisecond, and from render distance~16 up the gap between a typical frame and a
+bad one --- p99 minus p50, in the table in Section~\ref{sec:perf-tick} --- roughly halves, with the frame
+rate going up as a side effect. At render distance~8 it does not: the tick there is cheap enough that a fifth
+thread on a four-core machine already running three mesh workers costs more than it saves. What did not happen
+anywhere is the tick getting cheaper. The chunk provider still costs what it cost; it is running somewhere else.
 
 \section{Multiplayer}
 

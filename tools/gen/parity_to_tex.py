@@ -33,13 +33,22 @@ UNICODE = {
 
 
 def tex_escape(s):
-    s = s.replace('\\', r'\textbackslash{}')
-    for ch in '&%$#_{}':
-        s = s.replace(ch, '\\' + ch)
-    s = s.replace('~', r'\textasciitilde{}').replace('^', r'\textasciicircum{}')
+    # An ASCII "--" in a report is literal (Markdown has no dash ligatures; the reports write en dashes as U+2013,
+    # mapped below). TeX would join it into an en dash, so split every hyphen pair with an empty group: this holds in
+    # any font, whatever the manual's preamble does about typewriter ligatures.
     out = []
-    for ch in s:
-        if ord(ch) < 128:
+    for i, ch in enumerate(s):
+        if ch == '\\':
+            out.append(r'\textbackslash{}')
+        elif ch in '&%$#_{}':
+            out.append('\\' + ch)
+        elif ch == '~':
+            out.append(r'\textasciitilde{}')
+        elif ch == '^':
+            out.append(r'\textasciicircum{}')
+        elif ch == '-' and s[i + 1:i + 2] == '-':
+            out.append('-{}')
+        elif ord(ch) < 128:
             out.append(ch)
         else:
             out.append(UNICODE.get(ch, '?'))   # anything unmapped would stop pdflatex; flag it visibly instead
@@ -54,9 +63,22 @@ def breakable_tt(s):
         if ch.isupper() and i > 0 and s[i - 1].islower():
             out.append(r'\allowbreak{}')
         out.append(esc)
+        if ch == '-' and s[i + 1:i + 2] == '-':
+            out.append('{}')              # tex_escape sees one character at a time; keep "--" two hyphens here too
         if ch in './_:,':
             out.append(r'\allowbreak{}')
     return r'\texttt{\small %s}' % ''.join(out)
+
+
+# A command-line option written without backticks ("runs with --script"): set it as the manual's \flag.
+BARE_FLAG = re.compile(r'(?<![\w-])(--[a-z][a-z0-9-]*)')
+
+
+def text_tex(s):
+    out = []
+    for i, piece in enumerate(BARE_FLAG.split(s)):
+        out.append(r'\flag{%s}' % tex_escape(piece) if i % 2 else tex_escape(piece))
+    return ''.join(out)
 
 
 def prose_tex(s):
@@ -70,7 +92,7 @@ def prose_tex(s):
             if i % 2 == 1:
                 part = '`' + part          # unbalanced backtick: keep it literal
             part = re.sub(r'"([^"]*)"', '“\\1”', part)   # curly quotes, mapped to `` '' by tex_escape
-            out.append(tex_escape(part))
+            out.append(text_tex(part))
     return ''.join(out)
 
 

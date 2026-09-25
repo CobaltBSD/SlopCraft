@@ -11,34 +11,76 @@
 #include "crafting.h"
 #include "scoreboard.h"
 #include "net.h"            /* CPacketClientStatus REQUEST_STATS */
+#include "server.h"         /* ServerProgress: the per-player table of a player the server serves */
 #include <math.h>
 #include <limits.h>
 
-/* ================================================================== storage */
-typedef struct { char *name; int value; } StatEntry;
-static struct {
+/* ================================================================== storage
+ * One table belongs to the local client (the GuiStats screens read it) and one to each player the integrated or
+ * dedicated server serves, hung off that player's ServerProgress (server.h).  Every entry point picks its table
+ * from the Player it is given and nothing is ever swapped, so the server's tables stay on the server's thread and
+ * the client's on the client's. */
+typedef struct { char *name; int value; int dirty; } StatEntry;
+typedef struct StatTable {
     StatEntry *e;
     int count, cap;
     StrMap index;   /* name -> (intptr_t)(i + 1) */
-    int dirty;
-} ST;
+    int dirty;      /* something changed since the last save */
+    /* EntityPlayer.onUpdate's per-tick deltas (the movement statistics) */
+    Player *player;
+    World *world;
+    int have_pos;
+    double x, y, z;
+    float fall;
+    int sleeping;
+} StatTable;
 
-static StatEntry *stat_entry(const char *name, int create) {
-    intptr_t i = (intptr_t)strmap_get(&ST.index, name);
-    if (i) return &ST.e[i - 1];
+static StatTable ST_local;
+#define ST ST_local
+
+static StatEntry *table_entry(StatTable *t, const char *name, int create) {
+    intptr_t i = (intptr_t)strmap_get(&t->index, name);
+    if (i) return &t->e[i - 1];
     if (!create) return NULL;
-    if (ST.count == ST.cap) {
-        ST.cap = ST.cap ? ST.cap * 2 : 128;
-        ST.e = xrealloc(ST.e, sizeof(StatEntry) * (size_t)ST.cap);
+    if (t->count == t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 128;
+        t->e = xrealloc(t->e, sizeof(StatEntry) * (size_t)t->cap);
     }
-    StatEntry *e = &ST.e[ST.count++];
+    StatEntry *e = &t->e[t->count++];
     e->name = xstrdup(name);
     e->value = 0;
-    strmap_put(&ST.index, name, (void *)(intptr_t)ST.count);
+    e->dirty = 0;
+    strmap_put(&t->index, name, (void *)(intptr_t)t->count);
     return e;
 }
 
-static int local_ok(Player *p) { return !p || (p->e.world && !p->e.world->is_remote); }
+static StatEntry *stat_entry(const char *name, int create) { return table_entry(&ST_local, name, create); }
+
+/* the table of a player: its own when the server serves it, the local client's otherwise */
+static StatTable *table_for(Player *p) {
+    ServerProgress *pr = p ? server_player_progress(&p->e) : NULL;
+    if (!pr) return &ST_local;
+    if (!pr->stats) pr->stats = xcalloc(1, sizeof(StatTable));
+    return pr->stats;
+}
+
+static void table_free(StatTable *t) {
+    if (!t) return;
+    for (int i = 0; i < t->count; i++) free(t->e[i].name);
+    free(t->e);
+    strmap_free(&t->index);
+    memset(t, 0, sizeof *t);
+}
+
+/* EntityPlayerMP.addStat is per player, and only one player's statistics exist here: the local client's, in
+ * <world>/stats/<uuid>.json. A player the integrated server serves over a connection - a LAN guest, or the host
+ * itself once single player runs through the loopback (server.h) - has an EntityPlayerMP that is not the
+ * EntityPlayerSP these screens read, so its counters are dropped rather than added to the host's. It also keeps
+ * this table off the server's thread, which is the other half of the reason (see the manual, "The server thread").
+ * A statistics slice on the server side is what would fill it in. */
+static int local_ok(Player *p) {
+    return !p || (p->e.world && !p->e.world->is_remote);
+}
 
 void stat_set(const char *name, int value) {
     if (!name) return;
@@ -46,13 +88,81 @@ void stat_set(const char *name, int value) {
     ST.dirty = 1;
 }
 
-void stat_add(Player *p, const char *name, int amount) {
-    if (!name || !local_ok(p)) return;
-    StatEntry *e = stat_entry(name, 1);
+static void table_add(StatTable *t, const char *name, int amount) {
+    StatEntry *e = table_entry(t, name, 1);
     long long v = (long long)e->value + amount;
     e->value = v > INT_MAX ? INT_MAX : v < INT_MIN ? INT_MIN : (int)v;
-    ST.dirty = 1;
+    e->dirty = 1;
+    t->dirty = 1;
+}
+
+void stat_add(Player *p, const char *name, int amount) {
+    if (!name || !local_ok(p)) return;
+    StatTable *t = table_for(p);
+    if (t == &ST_local) thread_guard_client_only("stat_add");
+    table_add(t, name, amount);
     sb_on_stat(name, amount);   /* commands agent: EntityPlayerMP.addStat -> the stat criteria's scores (scoreboard.c) */
+}
+
+/* ---- the per-player tables the server hangs off ServerProgress (stats.h) ---- */
+void stats_player_free(void *table) {
+    table_free(table);
+    free(table);
+}
+
+void stats_player_mark_all_dirty(Player *p) {
+    StatTable *t = table_for(p);
+    for (int i = 0; i < t->count; i++) t->e[i].dirty = 1;
+}
+
+void stats_each_dirty(Player *p, void (*cb)(void *ctx, const char *name, int value), void *ctx, int clear) {
+    StatTable *t = table_for(p);
+    for (int i = 0; i < t->count; i++) {
+        if (!t->e[i].dirty) continue;
+        if (clear) t->e[i].dirty = 0;
+        cb(ctx, t->e[i].name, t->e[i].value);
+    }
+}
+
+int stats_player_dirty(Player *p) { return table_for(p)->dirty; }
+
+int stats_player_load(Player *p, const char *path) {
+    StatTable *t = table_for(p);
+    size_t len;
+    char *txt = (char *)file_read(path, &len);
+    if (!txt) return 0;
+    JVal *j = json_parse(txt);
+    int n = 0;
+    if (j && j->type == J_OBJ)
+        for (int i = 0; i < j->count; i++) {
+            const JVal *v = j->items[i];
+            const JVal *num = v->type == J_NUM ? v : json_get(v, "value");
+            if (num && num->type == J_NUM) { table_entry(t, j->keys[i], 1)->value = (int)num->num; n++; }
+        }
+    json_free(j);
+    free(txt);
+    /* StatisticsManagerServer.readStatFile: everything loaded counts as unsent */
+    for (int i = 0; i < t->count; i++) t->e[i].dirty = 1;
+    t->dirty = 0;
+    return n;
+}
+
+int stats_player_save(Player *p, const char *path) {
+    StatTable *t = table_for(p);
+    Buf b = {0};
+    buf_push(&b, "{", 1);
+    int first = 1;
+    for (int i = 0; i < t->count; i++) {
+        char tmp[256];
+        int l = snprintf(tmp, sizeof tmp, "%s\"%s\":%d", first ? "" : ",", t->e[i].name, t->e[i].value);
+        buf_push(&b, tmp, (size_t)l);
+        first = 0;
+    }
+    buf_push(&b, "}", 2);
+    int ok = file_write(path, b.data, strlen((const char *)b.data));
+    buf_free(&b);
+    t->dirty = 0;
+    return ok;
 }
 
 /* The tenths-of-a-heart counters, added as Math.round(amount * 10.0f):
@@ -285,15 +395,6 @@ char *stats_to_json(void) {
 }
 
 /* ================================================================== session */
-static struct {
-    Player *player;
-    World *world;
-    int have_pos;
-    double x, y, z;
-    float fall;
-    int sleeping;
-} MV;
-
 static void (*orig_open_container)(void *ctx, Player *p, int x, int y, int z, int kind);
 
 /* BlockChest / BlockFurnace / ... onBlockActivated stats */
@@ -302,7 +403,8 @@ static void open_container_hook(void *ctx, Player *p, int x, int y, int z, int k
                                         "stat.furnaceInteraction", NULL, "stat.brewingstandInteraction",
                                         "stat.beaconInteraction", "stat.hopperInspected", "stat.dispenserInspected",
                                         "stat.shulkerBoxOpened", NULL};
-    if (p && p->e.world && !p->e.world->is_remote) {
+    /* the stats are added by the Block*.onBlockActivated overrides; a spectator's displayGUIChest adds none */
+    if (p && p->e.world && !p->e.world->is_remote && p->game_type != 3) {
         const char *name = NULL;
         if (kind >= 0 && kind <= 10) name = NAMES[kind];
         if (kind == 0 && BS_ID(world_get_state(p->e.world, x, y, z)) == 146) name = "stat.trappedChestTriggered";
@@ -326,7 +428,6 @@ static int stats_path(Game *g, char *out, size_t n) {
 
 void stats_load(Game *g) {
     stats_reset();
-    memset(&MV, 0, sizeof MV);
     if (g_client_hooks.open_container != open_container_hook) {
         orig_open_container = g_client_hooks.open_container;
         g_client_hooks.open_container = open_container_hook;
@@ -360,17 +461,19 @@ static int is_horse_type(const Entity *v) {
     return 0;
 }
 
-void stats_tick(Game *g) {
-    Player *p = g ? g->player : NULL;
-    World *w = g ? g->world : NULL;
-    if (!p || !w || w->is_remote || p->e.world != w) return;
+/* EntityPlayer.onUpdate's statistics, for one player and its own table */
+static void tick_player(Player *p, StatTable *t) {
+    World *w = p ? p->e.world : NULL;
+    if (!p || !w || w->is_remote) return;
     Entity *e = &p->e;
-    if (MV.player != p || MV.world != w) {
-        memset(&MV, 0, sizeof MV);
-        MV.player = p;
-        MV.world = w;
-        MV.sleeping = p->sleeping;
+    if (t->player != p || t->world != w) {
+        t->have_pos = 0;
+        t->fall = 0.0f;
+        t->player = p;
+        t->world = w;
+        t->sleeping = p->sleeping;
     }
+#define MV (*t)
     /* EntityPlayer.onUpdate */
     stat_add(p, "stat.playOneMinute", 1);
     if (!p->dead && e->health > 0.0f) stat_add(p, "stat.timeSinceDeath", 1);
@@ -415,6 +518,20 @@ void stats_tick(Game *g) {
     MV.fall = e->fallDistance;
     MV.x = e->posX; MV.y = e->posY; MV.z = e->posZ;
     MV.have_pos = 1;
+#undef MV
+}
+
+void stats_tick(Game *g) {
+    Player *p = g ? g->player : NULL;
+    if (!p || !g->world || p->e.world != g->world) return;
+    tick_player(p, &ST_local);
+}
+
+/* the same counters for a player the server serves, run from sv_player_tick */
+void stats_tick_player(Player *p) {
+    if (!p) return;
+    StatTable *t = table_for(p);
+    if (t != &ST_local) tick_player(p, t);
 }
 
 /* ================================================================== GuiStats */

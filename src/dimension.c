@@ -1,9 +1,22 @@
-/* dimension.c - portal travel for the local player: Entity.setPortal / portal counters (Entity.onEntityUpdate,
- * EntityPlayerSP time-in-portal), PlayerList.transferEntityToWorld coordinate scaling, Teleporter
- * (placeInPortal / placeInExistingPortal / makePortal) and switching the loaded World between dimensions.
+/* dimension.c - portal travel: Entity.setPortal and the portal counters (Entity.onEntityUpdate, EntityPlayerSP's
+ * time-in-portal warp), PlayerList.transferEntityToWorld's coordinate scaling, Teleporter (placeInPortal /
+ * placeInExistingPortal / makePortal) and, for single player in its default shape, switching the loaded World
+ * between dimensions.
  *
- * Only the dimension the player is in is simulated, so Entity.changeDimension for mobs and items is not
- * implemented: a non-player entity that walks into a portal stays where it is (see the notes in dragon_fight.h). */
+ * Two callers now. The local player's travel is game_change_dimension below, which closes one World and opens
+ * another because single player keeps one dimension loaded at a time. The integrated server's is
+ * sv_change_dimension (server_players.c), which moves an EntityPlayerMP between two WorldServers that are both
+ * open; it shares the geometry here through dimension_place_in_portal. The per-player state the Teleporter reads
+ * back (lastPortalVec, teleportDirection) therefore lives on the Player (player.h) rather than in a static: a
+ * remote player standing in a portal must not write over the host's.
+ *
+ * A client connected to a server - including the loopback one every single player session runs over - keeps only
+ * the screen warp: the counter and the travel belong to Entity.onEntityUpdate, which vanilla guards with
+ * "!world.isRemote", and the client waits for SPacketRespawn instead.
+ *
+ * Only the dimensions a player is in are simulated, so Entity.changeDimension for mobs and
+ * items is not implemented: a non-player entity that walks into a portal stays where it is (see the notes in
+ * dragon_fight.h). */
 #include "game.h"
 #include "gui.h"
 #include "render.h"
@@ -19,15 +32,10 @@ Entity *world_entity_at(World *w, int i);
 Entity *world_add_entity(World *w, Entity *e);
 void sound_play_ui(const char *name, float pitch);
 
-typedef struct {
-    int in_portal, portal_counter, time_until_portal;
-    int last_x, last_y, last_z, have_last;
-    double vec_x, vec_y;          /* lastPortalVec */
-    Facing teleport_direction;    /* pattern forwards */
-    int pending_dim;              /* -2 = none */
-} PortalState;
-
-static PortalState ps = {0, 0, 0, 0, 0, 0, 0, 0, 0, FACE_NORTH, -2};
+/* PortalState (player.h) now lives on the Player, because the integrated server has one EntityPlayerMP per
+ * connected player and each needs its own lastPortalVec: a remote player walking into a portal must not write over
+ * the host's. ps_of returns the state of the player an Entity belongs to. */
+static PortalState *ps_of(Entity *e) { return e && e->kind == ENT_PLAYER && e->player ? &e->player->portal : NULL; }
 
 /* ------------------------------------------------------------------ portal geometry (BlockPortal.createPatternHelper) */
 typedef struct { Facing forwards; int top_left_x, top_left_y, top_left_z; int width, height; } PortalPattern;
@@ -57,25 +65,28 @@ static void portal_pattern(World *w, int x, int y, int z, PortalPattern *out) {
 static double pct(double v, double a, double b) { return (v - a) / (b - a); }
 
 void dimension_entity_in_portal(Entity *e, int x, int y, int z) {
-    if (e->kind != ENT_PLAYER) return;
+    PortalState *ps = ps_of(e);
+    if (!ps) return;
     World *w = e->world;
-    if (ps.time_until_portal > 0) { ps.time_until_portal = 10; return; }
-    if (!ps.have_last || ps.last_x != x || ps.last_y != y || ps.last_z != z) {
-        ps.last_x = x; ps.last_y = y; ps.last_z = z; ps.have_last = 1;
+    if (ps->time_until_portal > 0) { ps->time_until_portal = 10; return; }
+    if (!ps->have_last || ps->last_x != x || ps->last_y != y || ps->last_z != z) {
+        ps->last_x = x; ps->last_y = y; ps->last_z = z; ps->have_last = 1;
         PortalPattern pp;
         portal_pattern(w, x, y, z, &pp);
         int along_x = pp.forwards == FACE_NORTH;
         double corner = along_x ? pp.top_left_x : pp.top_left_z;
         double pos = along_x ? e->posX : e->posZ;
-        ps.vec_x = fabs(pct(pos, corner + 1.0, corner + 1.0 - pp.width));
-        ps.vec_y = pct(e->posY - 1.0, pp.top_left_y, pp.top_left_y - pp.height);
-        ps.teleport_direction = pp.forwards;
+        ps->vec_x = fabs(pct(pos, corner + 1.0, corner + 1.0 - pp.width));
+        ps->vec_y = pct(e->posY - 1.0, pp.top_left_y, pp.top_left_y - pp.height);
+        ps->teleport_direction = pp.forwards;
     }
-    ps.in_portal = 1;
+    ps->in_portal = 1;
 }
 
 /* ------------------------------------------------------------------ Teleporter */
 static int teleporter_find_existing(World *w, Entity *e, float yaw) {
+    const PortalState *ps = ps_of(e);
+    double vec_x = ps ? ps->vec_x : 0.0, vec_y = ps ? ps->vec_y : 0.0;
     int ex = floor_i(e->posX), ey = floor_i(e->posY), ez = floor_i(e->posZ);
     double best = -1.0;
     int bx = 0, by = 0, bz = 0;
@@ -97,9 +108,9 @@ static int teleporter_find_existing(World *w, Entity *e, float yaw) {
     int along_x = pp.forwards == FACE_NORTH;
     double px = bx + 0.5, pz = bz + 0.5;
     double corner = along_x ? pp.top_left_x : pp.top_left_z;
-    double py = (double)(pp.top_left_y + 1) - ps.vec_y * (double)pp.height;
-    if (along_x) px = corner + 1.0 - ps.vec_x * (double)pp.width;
-    else pz = corner + 1.0 - ps.vec_x * (double)pp.width;
+    double py = (double)(pp.top_left_y + 1) - vec_y * (double)pp.height;
+    if (along_x) px = corner + 1.0 - vec_x * (double)pp.width;
+    else pz = corner + 1.0 - vec_x * (double)pp.width;
     e->rotationYaw = yaw;
     entity_set_position(e, px, py, pz);
     e->motionX = e->motionY = e->motionZ = 0.0;
@@ -164,7 +175,9 @@ static void teleporter_make(World *w, Entity *e) {
     }
 }
 
-static void place_in_portal(World *w, Entity *e, float yaw) {
+/* Teleporter.placeInPortal: also the integrated server's route for an EntityPlayerMP changing dimension
+ * (server_players.c, PlayerList.transferEntityToWorld), which is why it is not static. */
+void dimension_place_in_portal(World *w, Entity *e, float yaw) {
     if (w->dimension == 1) {
         int x = floor_i(e->posX), y = floor_i(e->posY) - 1, z = floor_i(e->posZ);
         BState obsidian = block_by_id(ID_OBSIDIAN)->default_state;
@@ -244,6 +257,9 @@ void game_change_dimension(Game *g, int dim) {
     nw->on_light_change = ow->on_light_change;
     nw->listener_ctx = ow->listener_ctx;
     move_player_to_world(g, nw);
+    /* the integrated server's players live in ow's entity list, which is about to go (server.h) */
+    void server_world_closing(World *w);
+    server_world_closing(ow);
     chunks_shutdown();
     particles_clear();
     void world_free_entities(World *w);
@@ -263,14 +279,14 @@ void game_change_dimension(Game *g, int dim) {
     x = clampd(x, -29999872.0 + 16, 29999872.0 - 16);
     entity_set_position(&p->e, x, y, z);
     world_request_chunks(nw, floor_i(x) >> 4, floor_i(z) >> 4, 3, 1000);
-    if (!g_respawning && !(from == 1 && dim == 0)) place_in_portal(nw, &p->e, yaw);
+    if (!g_respawning && !(from == 1 && dim == 0)) dimension_place_in_portal(nw, &p->e, yaw);
     p->e.prevPosX = p->e.lastTickPosX = p->e.posX;
     p->e.prevPosY = p->e.lastTickPosY = p->e.posY;
     p->e.prevPosZ = p->e.lastTickPosZ = p->e.posZ;
     RenderSettings rs = {g_options.render_distance, g_options.ao, g_options.fancy_graphics, g_options.mipmap_levels, 1};
     chunks_init(nw, &rs);
     rw_set_nether_brightness(dim);
-    ps.have_last = 0;
+    p->portal.have_last = 0;
     log_info("changed dimension %d -> %d at %.1f %.1f %.1f", from, dim, p->e.posX, p->e.posY, p->e.posZ);
 }
 
@@ -292,27 +308,36 @@ void game_respawn_player(Game *g) {
 void dimension_tick(Game *g) {
     Player *p = g->player;
     if (!p) return;
+    PortalState *ps = &p->portal;
+    /* EntityPlayerSP.onLivingUpdate keeps only timeInPortal - the screen warp. portalCounter and the travel itself
+     * belong to Entity.onEntityUpdate, which is guarded by "!world.isRemote && world instanceof WorldServer": a
+     * client connected to a server (or to the integrated one, over the loopback) waits for SPacketRespawn. */
+    int remote = g->world && g->world->is_remote;
     p->prev_time_in_portal = p->time_in_portal;
-    if (ps.in_portal) {
+    if (ps->in_portal) {
         if (p->time_in_portal == 0.0f) sound_play_ui("block.portal.trigger", jr_next_float(&g->world->rand) * 0.4f + 0.8f);
         p->time_in_portal += 0.0125f;
         if (p->time_in_portal >= 1.0f) p->time_in_portal = 1.0f;
         int max_time = p->disable_damage ? 1 : 80;
-        if (ps.portal_counter++ >= max_time) {
-            ps.portal_counter = max_time;
-            ps.time_until_portal = 10;
-            ps.in_portal = 0;
+        if (!remote && ps->portal_counter++ >= max_time) {
+            ps->portal_counter = max_time;
+            ps->time_until_portal = 10;
+            ps->in_portal = 0;
             game_change_dimension(g, g->world->dimension == -1 ? 0 : -1);
             return;
         }
-        ps.in_portal = 0;
+        ps->in_portal = 0;
+    } else if (entity_potion_duration(&p->e, EFF_NAUSEA) > 60) {
+        /* EntityPlayerSP.onLivingUpdate: Nausea drives the same warp, more slowly, while over 3 seconds remain */
+        p->time_in_portal += 0.006666667f;
+        if (p->time_in_portal > 1.0f) p->time_in_portal = 1.0f;
     } else {
         if (p->time_in_portal > 0.0f) p->time_in_portal -= 0.05f;
         if (p->time_in_portal < 0.0f) p->time_in_portal = 0.0f;
-        if (ps.portal_counter > 0) ps.portal_counter -= 4;
-        if (ps.portal_counter < 0) ps.portal_counter = 0;
+        if (ps->portal_counter > 0) ps->portal_counter -= 4;
+        if (ps->portal_counter < 0) ps->portal_counter = 0;
     }
-    if (ps.time_until_portal > 0) ps.time_until_portal--;
+    if (ps->time_until_portal > 0) ps->time_until_portal--;
 }
 
 /* GuiIngame.renderPortal overlay */

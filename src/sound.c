@@ -662,6 +662,20 @@ void sound_mix_offline(int16_t *out, int frames) {
     else memset(out, 0, (size_t)frames * 4);
 }
 
+int sound_loader_pending(void) {
+    if (!S.inited || !S.lock) return 0;
+    int n = 0;
+    audio_mutex_lock(S.lock);
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        Channel *c = &S.ch[i];
+        if (!c->active) continue;
+        if (c->stream) n += c->stream_state == STREAM_NEED_OPEN || c->stream_state == STREAM_OPENING;
+        else if (c->pcm && (c->pcm->state == PCM_NEW || c->pcm->state == PCM_QUEUED)) n++;
+    }
+    audio_mutex_unlock(S.lock);
+    return n;
+}
+
 int sound_available(void) { return S.inited && S.device == 1; }
 
 static void free_registry(void) {
@@ -797,14 +811,17 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
 }
 
 uint32_t sound_play_ex(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate) {
+    thread_guard_client_only("sound_play_ex");
     return play_sound(event, category, x, y, z, volume, pitch, attenuate, 0);
 }
 
 uint32_t sound_play_loop(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate) {
+    thread_guard_client_only("sound_play_loop");
     return play_sound(event, category, x, y, z, volume, pitch, attenuate, 1);
 }
 
 void sound_play_at(const char *event, int category, float x, float y, float z, float volume, float pitch) {
+    thread_guard_client_only("sound_play_at");
     sound_play_ex(event, category, x, y, z, volume, pitch, category != SC_MASTER);
 }
 
@@ -941,6 +958,7 @@ void sound_update(struct Entity *listener, float partial) {
 
 /* Minecraft.runTick (skipped while the game is paused): MusicTicker.update, then SoundHandler.update */
 void sound_tick(struct Entity *listener) {
+    thread_guard_client_only("sound_tick");
     if (!S.inited || !S.device) return;
     music_tick(ambient_music_type(listener));
     S.play_ticks++;                              /* SoundManager.updateAllSounds */

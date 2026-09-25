@@ -1,10 +1,13 @@
 /* block.c - block registry, state index math, and the default Block behaviour. */
 #include "block.h"
+#include "mods.h"
 #include "world.h"
 #include "util.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+
+void (*g_mods_blocks_hook)(void);   /* mods.h: set by mods_init, NULL in a program with no mod loader */
 
 Block *BLOCKS[4096];
 Entity *g_block_collision_entity;
@@ -188,7 +191,7 @@ int block_property_string(BState s, const Property *const *ignore, char *out, in
 
 int bs_to_string(BState s, char *out, int len) {
     const Block *b = bs_block(s);
-    int n = snprintf(out, (size_t)len, "minecraft:%s", b->name);
+    int n = snprintf(out, (size_t)len, strchr(b->name, ':') ? "%s" : "minecraft:%s", b->name);  /* mod namespace */
     if (b->prop_count) {
         char props[512];
         block_property_string(s, NULL, props, sizeof props);
@@ -508,6 +511,9 @@ void block_set_light_level(Block *b, float f) { b->light_value = (int)(15.0f * f
 void blocks_init(void) {
     if (legacy_to_state) return;
     blocks_register_all();
+    /* the mods' blocks, before the post-pass below and before the legacy id table is built: a mod block is a
+     * Block like any other from here on. A no-op with no mods loaded. */
+    if (g_mods_blocks_hook) g_mods_blocks_hook();
     if (!BLOCKS[0]) fatal("air not registered");
     /* post-registration pass from Block.registerBlocks */
     for (int id = 0; id < BLOCK_COUNT_MAX; id++) {

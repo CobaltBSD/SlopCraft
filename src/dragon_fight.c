@@ -208,6 +208,9 @@ static DFight *g_fight;
 static void fight_write(DFight *f);
 
 static Nbt *level_dragon_fight(World *w, int create) {
+    /* DerivedWorldInfo.setDimensionData / getDimensionData go to the overworld's WorldInfo: only the overworld
+     * writes level.dat, so an End opened by the server as a WorldServerMulti has to put its state there. */
+    if (w->derived_from) w = w->derived_from;
     if (!w->info.raw) return NULL;
     Nbt *data = nbt_get(w->info.raw, "Data");
     if (!data) return NULL;

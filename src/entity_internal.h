@@ -720,8 +720,8 @@ Entity *leash_knot_at(World *w, int x, int y, int z);               /* getKnotFo
  * client tick while the sound is wanted (moves it, sets volume / pitch, restarts the sample when it ends), and
  * moving_sound_stop when it is done (donePlaying). mobs_misc.c. Used by the minecart rolling / riding sounds
  * (MovingSoundMinecart, MovingSoundMinecartRiding) and the guardian beam (GuardianSound). */
-void moving_sound_update(MovingSnd *s, const char *event, int category, double x, double y, double z, float volume,
-                         float pitch, int attenuate);
+void moving_sound_update(World *w, MovingSnd *s, const char *event, int category, double x, double y, double z,
+                         float volume, float pitch, int attenuate);
 void moving_sound_stop(MovingSnd *s);
 Entity *leash_knot_create(World *w, int x, int y, int z);           /* createKnot (spawned + place sound) */
 int   leash_knot_interact(Entity *knot, Entity *player);            /* EntityLeashKnot.processInitialInteract */

@@ -21,6 +21,17 @@ typedef struct {
     int prev_food_level;
 } FoodStats;
 
+/* Entity.inPortal / portalCounter / timeUntilPortal plus Entity.setPortal's record of where the player entered
+ * (lastPortalPos, lastPortalVec, teleportDirection), which Teleporter.placeInExistingPortal reads back to line the
+ * player up inside the portal on the far side. One per player: the host has one, and so does every EntityPlayerMP
+ * on the server, which is why this lives here rather than in dimension.c's statics. */
+typedef struct PortalState {
+    int in_portal, portal_counter, time_until_portal;
+    int last_x, last_y, last_z, have_last;
+    double vec_x, vec_y;          /* lastPortalVec */
+    int teleport_direction;       /* Facing: the pattern's "forwards" */
+} PortalState;
+
 typedef struct Player {
     Entity e;
     /* PlayerCapabilities */
@@ -42,9 +53,15 @@ typedef struct Player {
     float camera_yaw, prev_camera_yaw;
     float render_arm_yaw, render_arm_pitch, prev_render_arm_yaw, prev_render_arm_pitch;
     float time_in_portal, prev_time_in_portal;
+    PortalState portal;             /* dimension.c: the portal this player is standing in, and where it entered */
     int auto_jump_time, auto_jump_enabled;
     int sprint_key_down;
     int prev_jump_input;
+    /* EntityPlayerSP.onLivingUpdate reads movementInput's moveForward and sneak (bl4 / bl3) BEFORE calling
+     * updatePlayerMoveState, so the double-tap sprint sees the rising edge. Here the caller refreshes the input
+     * between ticks instead, so player_tick records the values at its own end - which is the same instant. */
+    float prev_move_forward;
+    int prev_sneak_input;
     /* sleeping */
     int sleeping, sleep_timer, bed_x, bed_y, bed_z;
     int spawn_x, spawn_y, spawn_z, spawn_forced, has_spawn;
@@ -105,6 +122,9 @@ int     player_add_item(Player *p, ItemStack *stack);   /* InventoryPlayer.addIt
 int     player_inv_add_stack(Player *p, ItemStack *stack);
 void    player_drop_item(Player *p, int full_stack);
 float   player_horse_jump_power(const Player *p);       /* 0..1 while charging a horse jump */
+/* EntityPlayer.jump: the upward motion, the sprint nudge, the exhaustion and the stat.jump counter. Single player
+ * calls it from the movement tick; the server calls it when a movement packet says the player left the ground. */
+void    player_jump(Player *p);
 void    player_swing_arm(Player *p);
 void    player_swing_hand(Player *p, int hand);               /* EntityPlayerSP.swingArm(EnumHand) */
 void    player_item_use_finished(Player *p);                  /* entity status 9: EntityLivingBase.onItemUseFinish */

@@ -1106,8 +1106,8 @@ static void hook_resource_pack_prompt(Game *g) {
 
 static void hook_status(Game *g, const char *msg) { (void)g; (void)msg; }
 
-int net_connect(Game *g, const char *host, int port) {
-    if (g->world && !g->world->is_remote) game_leave_world(g);
+/* the client-side reactions a play session needs, whether it is a real server or the integrated one */
+static void install_net_hooks(void) {
     net_translate = i18n;
     memset(&g_net_hooks, 0, sizeof g_net_hooks);
     g_net_hooks.world_created = hook_world_created;
@@ -1128,13 +1128,31 @@ int net_connect(Game *g, const char *host, int port) {
     }
     net_gui_init();   /* net_gui.c: container screen factory, chat components, keybind components */
     g_joined = 0;
-    /* The session name: --username (as net.minecraft.client.main.Main takes it from the launcher) has already been
-     * applied to g_net.username, and SLOPCRAFT_USERNAME still works as a fallback. Passing NULL keeps whichever
-     * of those was set, or "Player" when neither was. */
+}
+
+/* The session name: --username (as net.minecraft.client.main.Main takes it from the launcher) has already been
+ * applied to g_net.username, and SLOPCRAFT_USERNAME still works as a fallback. Passing NULL keeps whichever
+ * of those was set, or "Player" when neither was. */
+static const char *session_username(void) {
     const char *user = g_net.username[0] ? g_net.username : getenv("SLOPCRAFT_USERNAME");
-    log_info("net: connecting to %s:%d as %s", host, port, user && user[0] ? user : "Player");
+    return user && user[0] ? user : NULL;
+}
+
+/* the split single player: the integrated server is already running (server_start_split), so this is the whole of
+ * Minecraft.launchIntegratedServer's client half - the same hooks, the same login, over a pipe instead of a socket */
+int net_connect_local(Game *g) {
+    install_net_hooks();
+    game_display_screen(g, screen_loading(i18n("menu.loadingLevel")));
+    return net_client_start_local(g, session_username());
+}
+
+int net_connect(Game *g, const char *host, int port) {
+    if (g->world && !g->world->is_remote) game_leave_world(g);
+    install_net_hooks();
+    const char *user = session_username();
+    log_info("net: connecting to %s:%d as %s", host, port, user ? user : "Player");
     char addr[300];
     snprintf(addr, sizeof addr, "%s:%d", host, port);
     game_display_screen(g, screen_connecting(addr));
-    return net_client_start(g, host, port, user && user[0] ? user : NULL);
+    return net_client_start(g, host, port, user);
 }

@@ -95,4 +95,10 @@ public final class Host {
     }
 
     public static String ping(String s) { return "pong:" + s; }
+
+    /** A round trip through the C side, for the tests: the engine's version, or "" when the natives of Native are
+     *  not registered (which is the case in a plain JVM, and a bug in a running client). */
+    public static String nativeCheck() {
+        try { return Native.gameVersion(); } catch (Throwable t) { return ""; }
+    }
 }

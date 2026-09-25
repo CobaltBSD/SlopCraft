@@ -1,0 +1,75 @@
+# Example mods
+
+Six worked examples of SlopCraft's two modding interfaces. Four are Lua and live here; the other two are Forge
+mods and live under [`java/testmods`](../../../java/testmods), because they have to be compiled.
+
+| Mod | Kind | What it shows |
+|---|---|---|
+| [`examplemod`](examplemod) | Lua | the smallest complete mod: a block and an item, with their textures, generated models and translated names, on a creative tab of the mod's own |
+| [`blockguard`](blockguard) | Lua | nothing but the event bus: cancelling a block break, reacting to a place, greeting a player, rewriting chat, counting ticks |
+| [`copper_tools`](copper_tools) | Lua | dependencies: it declares `examplemod` as required and `blockguard` as optional, drops another mod's item, and puts its block on one of *vanilla's* creative tabs |
+| [`coppercraft`](coppercraft) | Lua | all four registries at once: items and a block, a mob, a dimension of its own and a screen, tied together by a wand |
+| `hellomod` | Forge | that a Forge `.jar` is discovered, constructed and driven through FML's whole lifecycle — and nothing more, because a Forge mod cannot yet change the game |
+| `coppercraft` | Forge | the same four things written as a real Forge 1.12.2 mod. It does not compile yet, deliberately: it is the acceptance test for the registry bridge, not a mod shaped around the layer's gaps |
+
+## Installing them
+
+From the project root:
+
+    make example-mods                          # into 1.12.2/mods, the game directory this repo ships with
+    make example-mods GAMEDIR=build/testgame   # into another game directory
+
+That copies each directory here into `<gamedir>/mods/`, and copies `build/testmods/hellomod.jar` too when a
+build has produced it — a plain `make` does, when it finds a JDK to build the Forge layer with. Nothing else in
+the game directory is touched.
+
+By hand it is exactly the same thing — a Lua mod is a plain directory, and the client also accepts it zipped:
+
+    cp -r docs/examples/mods/examplemod 1.12.2/mods/
+    cd docs/examples/mods/examplemod && zip -r ../../../../1.12.2/mods/examplemod.zip .
+
+Mods are read once at startup. Restart the client after adding one.
+
+## Checking that they loaded
+
+Open **Mods** on the main menu: every mod that loaded is listed with its version and description, and every mod
+that failed is listed in red with the reason. The startup log says the same thing in one line:
+
+    [INFO] mods: 1.12.2/mods: 3 Lua mod(s) loaded, 0 failed, 2 blocks, 1 items
+
+If the count is zero, the same log line names the directory that was searched, which is usually the answer. A
+`.jar` that nothing loaded is on that screen too, in red, by file name, with the reason — a client built
+without the Forge layer, or one that found no Java to run it, says so there rather than only in the log.
+
+## What they do when they are in
+
+* `examplemod` adds `examplemod:copper_block` and `examplemod:copper_ingot`, both on an **Example Mod** tab of
+  its own — page 2 of the creative menu, reached with the `>` button above the window. `/give @p
+  examplemod:copper_ingot` still works; mod ids start above vanilla's, so nothing is displaced.
+* `copper_tools` adds `copper_tools:copper_lamp`, which loads only because `examplemod` loaded first. It takes
+  the other creative option and puts the lamp at the **end of vanilla's Decoration Blocks tab** instead of on a
+  tab of its own.
+* Whatever tab a mod item is on, the **search** tab finds it: typing `copper` there brings up all three.
+* `blockguard` is deliberately intrusive, because that is how you can see an event bus working: it refuses to
+  break bedrock and obsidian, refuses to build against obsidian, greets you when you join, and shouts your chat
+  back in upper case. Delete its directory from `<gamedir>/mods` if you would rather it did not.
+* `coppercraft` (Lua) adds `coppercraft:copper_ore` and two items on a **Coppercraft** tab, a **Copper Golem**
+  (`/summon coppercraft:copper_golem`), a flat dimension of its own, and a 3x9 **Copper Forge** screen. The
+  copper wand ties them together: right-click a block to open the forge, sneak-right-click to travel to the
+  dimension and back. The startup line names what it registered:
+
+        [INFO] mods: 1 Lua mod(s) loaded, 0 failed, 1 blocks, 2 items, 1 mobs, 1 dimensions, 1 screens
+
+* `hellomod` does nothing you can see. It logs each FML callback as it arrives and writes the sequence to
+  `<gamedir>/config/hellomod-stages.txt`. That is the whole point of it: the Forge layer can load and run a mod,
+  but the `net.minecraft` API a real mod calls is not connected to the engine, so a Forge mod's registrations are
+  dropped. See `java/testmods/hellomod/README.md` and chapter 19 of the manual.
+
+## Writing your own
+
+Chapter 19 of the manual (`docs/manual/ch/19-modding.tex`) is the reference: the `mod.json` manifest, the
+lifecycle, the sandbox and threading rules, the registry calls and the full event list. The shortest possible
+mod is a directory holding
+
+    mod.json    {"id": "mymod", "name": "My Mod", "version": "1.0.0"}
+    init.lua    sc.on("ready", function() sc.log("hello") end)

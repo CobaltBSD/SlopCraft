@@ -26,7 +26,15 @@ int  sv_state_id(BState s);
 int  sv_block_state_id(BState s);
 int  sv_dim_index(int dim);
 World *sv_world(int dim);                                      /* the server's world of a dimension (NULL: not open) */
-World *sv_world_open(int dim);                                 /* opens it on demand */
+World *sv_world_open(int dim);                                 /* opens it on demand (MinecraftServer.getWorld) */
+void sv_tick_world(Game *g, World *w);                         /* MinecraftServer.updateTimeLightAndEntities, one world */
+/* Teleporter.placeInPortal (dimension.c): finds or builds a portal in w and lines e up inside it */
+void dimension_place_in_portal(World *w, Entity *e, float yaw);
+
+/* NetHandlerPlayServer.sendPacket: sends b to sp (nothing for the host, whose conn is NULL) and frees b. The one
+ * piece of logic vanilla puts here is applied too: an SPacketChat the client's EnumChatVisibility rejects is
+ * dropped rather than sent. */
+void sv_pkt(ServerPlayer *sp, int id, Buf *b);
 
 /* ------------------------------------------------------------------ server_chunks.c (PlayerChunkMap) */
 void sv_chunkmap_init(World *w, int view);
@@ -55,6 +63,7 @@ void sv_track_free(World *w);
 void sv_track_tick(World *w);                                  /* EntityTracker.tick (+ new / removed entities) */
 void sv_track_player_added(ServerPlayer *sp);                  /* track(player) */
 void sv_track_player_removed(ServerPlayer *sp, World *w);      /* untrack + removePlayerFromTrackers */
+void sv_track_entity_removed(World *w, Entity *e);             /* World.onEntityRemoved (entity.c, before the free) */
 void sv_track_chunk_sent(ServerPlayer *sp, World *w, int cx, int cz);   /* sendLeashedEntitiesInChunk */
 void sv_track_send_to_tracking(Entity *e, int id, const Buf *b, int and_self);
 int  sv_track_is_tracking(ServerPlayer *sp, Entity *e);
@@ -104,20 +113,35 @@ int  sv_sound_id(const char *name);                            /* SoundEvent.REG
 void sv_send_all(int id, const Buf *b);                        /* PlayerList.sendPacketToAllPlayers (remote only) */
 void sv_send_all_in_dim(int dim, int id, const Buf *b);
 void sv_send_near(ServerPlayer *except, double x, double y, double z, double range, int dim, int id, const Buf *b);
+/* ServerWorldEventHandler: chains in front of the client's event hooks (events.h) so that the sounds, world
+ * events and particles a world the server owns raises go out as packets to the players who should get them */
+void sv_event_hooks_install(void);
+void sv_event_hooks_remove(void);
 
 /* ------------------------------------------------------------------ server_players.c (PlayerList) */
-ServerPlayer *sv_host(void);                                   /* the host of a LAN world (NULL: dedicated) */
 void sv_player_tick(ServerPlayer *sp);                         /* NetHandlerPlayServer.update + EntityPlayerMP.onUpdate */
 void sv_player_sync(ServerPlayer *sp);                         /* onUpdateEntity's health / XP packets */
 void sv_player_set_game_type(ServerPlayer *sp, int gt);        /* EntityPlayerMP.setGameType */
 void sv_respawn(ServerPlayer *sp, int end_exit);               /* PlayerList.recreatePlayerEntity */
 void sv_change_dimension(ServerPlayer *sp, int dim);           /* EntityPlayerMP.changeDimension */
+void sv_apply_pending_dimension_changes(void);                 /* the portals that fired during the world tick */
 void sv_player_update_moving(ServerPlayer *sp);                /* serverUpdateMovingPlayer */
 void sv_mark_active(ServerPlayer *sp);
 void sv_save_player(ServerPlayer *sp);
 void sv_player_list_update_game_types(void);
 int  sv_player_perm(ServerPlayer *sp);                         /* the op level used by canUseCommand */
 void sv_broadcast_system_tr(const char *key, const char *color, int n, const char *const *args);
+
+/* ChatAllowedCharacters.filterAllowedCharacters + the 30 character limit of MC|ItemName (server_play.c).
+ * Returns 0 when the filtered name is longer than 30 characters, which vanilla answers by ignoring the payload. */
+int sv_filter_item_name(const char *in, char *out, size_t n);
+
+/* vehicles and spectating (server_play.c) */
+void sv_send_move_vehicle(ServerPlayer *sp, Entity *e);        /* SPacketMoveVehicle */
+void sv_capture_ridden(ServerPlayer *sp);                      /* NetHandlerPlayServer.update's lowestRiddenEnt */
+void sv_set_spectating(ServerPlayer *sp, Entity *target);      /* EntityPlayerMP.setSpectatingEntity (NULL = self) */
+void sv_spectate(ServerPlayer *sp, const uint8_t uuid[16]);    /* CPacketSpectate */
+void sv_spectator_tick(ServerPlayer *sp);
 
 /* ------------------------------------------------------------------ server_window.c (containers) */
 void sv_window_init(ServerPlayer *sp);
@@ -136,6 +160,36 @@ void sv_window_beacon(ServerPlayer *sp, int primary, int secondary);
 void sv_window_item_name(ServerPlayer *sp, const char *name);
 void sv_window_place_recipe(ServerPlayer *sp, int window, int recipe, int make_all);
 int  sv_window_id(ServerPlayer *sp);                           /* openContainer.windowId */
+/* chains the server in front of g_client_hooks.open_container (and takes itself back out again) */
+void sv_window_hooks_install(void);
+void sv_window_hooks_remove(void);
+/* brackets player_load / player_save of a remote player: its InventoryEnderChest is swapped into the single-player
+ * global gui_containers.c keeps, so "EnderItems" round-trips per player instead of clobbering the host's */
+ItemStack *sv_window_ender_items(ServerPlayer *sp);   /* this player's 27 InventoryEnderChest slots */
+void sv_window_ender_bind(ServerPlayer *sp);
+void sv_window_ender_unbind(ServerPlayer *sp);
+
+/* ------------------------------------------------------------------ server_progress.c
+ * statistics, advancements, the recipe book and the scoreboard of a player the server serves.  The four senders
+ * declared above (sv_send_statistics / sv_send_advancements / sv_send_recipe_book / sv_send_scoreboard) live
+ * there too. */
+void sv_progress_load(ServerPlayer *sp);                       /* stats/<uuid>.json + advancements/<uuid>.json */
+void sv_progress_save(ServerPlayer *sp);
+void sv_progress_write_nbt(ServerPlayer *sp, Nbt *tag);        /* the "recipeBook" compound of the player NBT */
+void sv_progress_read_nbt(ServerPlayer *sp, const Nbt *tag);
+void sv_progress_join(ServerPlayer *sp);                       /* the advancement / recipe book / scoreboard sync */
+void sv_progress_tick(ServerPlayer *sp);                       /* the per-tick statistics and advancement triggers */
+void sv_progress_flush_recipes(ServerPlayer *sp);
+void sv_send_maps(ServerPlayer *sp);                           /* SPacketMaps for the filled maps this player holds */              /* SPacketRecipeBook ADD for what was just unlocked */
+void sv_send_selected_tab(ServerPlayer *sp);                   /* SPacketSelectAdvancementsTab */
+void sv_recipe_info(ServerPlayer *sp, int shown, const char *recipe, int gui_open, int filtering);
+void sv_recipe_info_by_id(ServerPlayer *sp, int registry_id);  /* CPacketRecipeInfo SHOWN (markSeen) */
+void sv_send_place_ghost_recipe(ServerPlayer *sp, int window, int registry_id);
+int  sv_recipe_index_of_id(int registry_id);                   /* CraftingManager.REGISTRY id -> recipe index, -1 */
+int  sv_recipe_registry_id(int index);
+void sv_save_level_data(void);                                 /* WorldServer.saveLevel: maps and the scoreboard */
+void sv_scoreboard_hooks_install(void);                        /* ServerScoreboard's broadcast points */
+void sv_scoreboard_hooks_remove(void);
 
 /* ------------------------------------------------------------------ server_props.c */
 void sv_props_defaults(ServerProps *p);
@@ -154,9 +208,16 @@ int  sv_is_ip_banned(const char *ip, char *reason, size_t n);
 /* ------------------------------------------------------------------ server_lan.c */
 int  sv_lan_start(const char *motd, int port);
 void sv_lan_stop(void);
+/* ThreadLanServerPing.getPingResponse: "[MOTD]<motd>[/MOTD][AD]<port>[/AD]", the exact bytes sent to the group */
+int  sv_lan_ping_response(const char *motd, const char *ad, char *out, size_t n);
 
 /* ------------------------------------------------------------------ server_commands.c */
 void sv_commands_register(void);                               /* dedicated server commands */
 void sv_console_command(const char *line);
+/* PlayerList.allowUserToConnect: the ban lists, the whitelist and the player limit. Returns NULL when the player
+ * may join, or the disconnect reason as a JSON text component (the caller frees it). */
+char *sv_allow_user_to_connect(const char *name, const char *uuid, const char *ip);
+/* kicks a player by name; 0 when nobody is called that (the host of a LAN world cannot be kicked) */
+int  sv_kick_player(const char *name, const char *json_reason);
 
 #endif

@@ -1,4 +1,7 @@
-/* platform.h - thin OS abstraction. Implemented by platform_win32.c and platform_x11.c.
+/* platform.h - thin OS abstraction. Implemented five times: platform_win32.c (WGL), platform_x11.c (Xlib + GLX),
+ * platform_headless.c, which has no window system under it at all, platform_tty.c (a terminal, drawing through
+ * src/gl_egl.c or, where there is no EGL, src/gl_soft.c - see src/gl_fb.h) and platform_drm.c (DRM/KMS on a bare
+ * console, with either EGL on GBM or that same software rasteriser).
  * The rest of the client only talks to the OS through this interface. */
 #ifndef SC_PLATFORM_H
 #define SC_PLATFORM_H
@@ -42,6 +45,26 @@ typedef struct {
     int focused;
 } Event;
 
+/* 1 in the headless build (make headless: platform_headless.c + gl_null.c), 0 in the windowed ones. It is decided
+ * by which platform object was linked, not at run time - there is no flag that turns a windowed build headless.
+ * A headless build opens no window, reads nothing from the desktop and draws through a GL that rasterises nothing;
+ * input comes only from plat_inject_* and, in the game, from the --script ops. */
+int     plat_is_headless(void);
+/* Queue an event exactly as an OS backend would deliver it, updating the key / button state that plat_key_down and
+ * plat_mouse_down report. EV_RESIZE is refused - the headless framebuffer is fixed at the size plat_init was given
+ * and cannot follow. The windowed backends ignore the whole call: they have a real keyboard to read. */
+void    plat_inject_event(const Event *ev);
+/* Move the synthetic pointer to (x, y) and add (dx, dy) to what plat_mouse_delta will return. Pass x or y < 0 to
+ * leave the position alone. Ignored by the windowed backends. */
+void    plat_inject_mouse(int x, int y, int dx, int dy);
+
+/* --no-show (benchmarking): create the window but never show it, never front it, never focus it and never take
+ * the mouse. Windows needs a window for a WGL context, so this is how a run gets the machine's real driver and
+ * real GPU timings without putting anything on the user's screen; it has to be called before plat_init. The
+ * backends that have nothing to hide - headless, tty, DRM - ignore it. An off-screen window cannot be typed at,
+ * so a run that uses this wants --script and --frames. */
+void    plat_set_no_show(int on);
+
 int     plat_init(const char *title, int width, int height);
 void    plat_shutdown(void);
 int     plat_poll_event(Event *ev);          /* returns 0 when queue empty */
@@ -64,5 +87,27 @@ void    plat_clipboard_set(const char *utf8);
  * opener (Windows: ShellExecuteA "open"; Unix: xdg-open, falling back to firefox, in a detached child). Returns 1 when
  * the request was handed over. Never called unless the player asked for it. */
 int     plat_open_url(const char *url_or_path);
+
+/* The terminal front end only (make tty, which compiles with -DSC_TTY): --tty-mode, --tty-size and --tty-render,
+ * which have to be recorded before plat_init sets the terminal up. Implemented in platform_tty.c; no other
+ * backend has them, and the options do not exist in a build that is not linking it. */
+#ifdef SC_TTY
+void    tty_set_mode(const char *mode);    /* "auto", "truecolor", "256" or "ascii" */
+void    tty_set_size(const char *spec);    /* "COLSxROWS", overriding what the terminal reports */
+void    tty_set_render(const char *spec);  /* "WIDTHxHEIGHT", the framebuffer the game renders into */
+#endif
+
+/* The DRM/KMS front end only (make drm, which compiles with -DSC_DRM): which card, which connector, which mode
+ * and which input devices, all of which have to be recorded before plat_init opens anything. Implemented in
+ * platform_drm.c; no other backend has them, and the options do not exist in a build that is not linking it. */
+#ifdef SC_DRM
+void    drm_set_device(const char *path);      /* "/dev/dri/card1" instead of scanning card0..7 */
+void    drm_set_connector(const char *name);   /* "HDMI-A-1", "eDP-1", ... instead of the first connected one */
+void    drm_set_mode(const char *spec);        /* "1920x1080" or "1920x1080@60" instead of the preferred mode */
+void    drm_set_render(const char *spec);      /* "WIDTHxHEIGHT"; the software build only, as --tty-render is */
+void    drm_set_keyboard(const char *path);    /* one input node instead of enumerating them */
+void    drm_set_mouse(const char *path);
+void    drm_set_list(void);                    /* print the cards, connectors and modes, then exit */
+#endif
 
 #endif

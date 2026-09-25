@@ -7,6 +7,7 @@
 #include "net.h"    /* g_net.username: the local player's name */
 #include "stats.h"  /* stat.damageDealt */
 #include "scoreboard.h"   /* team-formatted display names (commands agent) */
+#include "server.h"       /* server_player_name: a served player is not the local one */
 #include <float.h>
 
 void player_wake_up(Player *p);
@@ -260,10 +261,13 @@ static const char *local_player_name(void) {
     return g_net.username[0] ? g_net.username : "Player";
 }
 
-/* EntityPlayer.getName (the profile name): the name a remote player entity carries, else the local player's */
+/* EntityPlayer.getName (the profile name). With a server running there is more than one player and
+ * local_player_name() is only ever the host's, so EntityPlayerMP's own GameProfile name comes first - without it
+ * every death message, /say and /me on a LAN world or a dedicated server named the host. */
 const char *entity_player_name(const Entity *e) {
     if (e && e->kind == ENT_PLAYER && e->custom_name && e->custom_name[0]) return e->custom_name;
-    return local_player_name();
+    const char *sv = server_player_name(e);
+    return sv ? sv : local_player_name();
 }
 
 static CombatTracker *tracker(Entity *e) {
@@ -277,7 +281,7 @@ static CombatTracker *tracker(Entity *e) {
 static void team_name(Entity *e, const char *name, char *out, size_t n) { sb_display_name(e, name, out, n); }
 void entity_display_name(Entity *e, char *out, size_t n) {
     if (!e) { snprintf(out, n, "%s", i18n("entity.generic.name")); return; }
-    if (e->kind == ENT_PLAYER) { team_name(e, e->custom_name && e->custom_name[0] ? e->custom_name : local_player_name(), out, n); return; }
+    if (e->kind == ENT_PLAYER) { team_name(e, entity_player_name(e), out, n); return; }
     if (e->custom_name && e->custom_name[0]) { team_name(e, e->custom_name, out, n); return; }
     if (entity_is_type(e, "villager")) {
         /* EntityVillager.getDisplayName: the career name */
@@ -517,7 +521,9 @@ void combat_on_death(Entity *e) {
     if (e->kind != ENT_PLAYER && e->lv->tamed && e->lv->has_owner && e->world && gamerule_bool(e->world, "showDeathMessages", 1)) {
         Entity *owner = tameable_owner(e);
         Game *g = (Game *)e->world->game;
-        if (owner && owner->kind == ENT_PLAYER && g) game_chat(g, "%s", t->death_msg);
+        int server_send_player_message(Entity *player, const char *text);   /* server_players.c */
+        if (owner && owner->kind == ENT_PLAYER && !server_send_player_message(owner, t->death_msg) && g)
+            game_chat(g, "%s", t->death_msg);
     }
     t->n = 0;
     t->taking_damage = 0;
@@ -897,7 +903,13 @@ static int item_interact_with_entity(Player *p, ItemStack *st, Entity *target, i
 int player_interact_entity(Player *p, Entity *target, int hand) {
     if (!p || !target || target->isDead) return 0;
     Entity *e = &p->e;
-    if (p->game_type == 3) return 0;
+    if (p->game_type == 3) {
+        /* EntityPlayer.interactOn: a spectator only gets displayGUIChest for an IInventory entity (the chest and
+         * hopper minecarts), then PASS. PlayerControllerMP already answered PASS on the client. */
+        int minecart_spectator_open(Entity *cart, Entity *player);   /* mobs_misc.c */
+        if (target->world && !target->world->is_remote) minecart_spectator_open(target, e);
+        return 0;
+    }
     ItemStack *st = hand ? &p->offhand : &p->main[p->current_item];
     int count_before = st->count;
     /* EntityLiving.processInitialInteract is final and runs the leash part before the type's processInteract */

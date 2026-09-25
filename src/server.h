@@ -1,6 +1,8 @@
 /* server.h - the Minecraft 1.12.2 server (protocol 340): vanilla clients and SlopCraft's own multiplayer client join
- * worlds hosted by SlopCraft, either opened to LAN from single player (IntegratedServer.shareToLAN) or run headless by
- * the dedicated server (build target slopcraft-server).
+ * worlds hosted by SlopCraft.  There is one world model and one code path: the server owns the WorldServer, every
+ * player - single player's own included - joins it over a connection, and "Open to LAN"
+ * (IntegratedServer.shareToLAN) only opens a socket onto the server that is already running.  The dedicated
+ * server (build target slopcraft-server) is the same code with its own main() and no client attached.
  *
  *   server_net.c       NetworkSystem / NetworkManager: listening socket (Winsock / BSD, non-blocking), connections,
  *                      NetHandlerHandshakeTCP, NetHandlerStatusServer (server list ping, favicon), LegacyPingHandler,
@@ -17,23 +19,155 @@
  *   server_lan.c       ThreadLanServerPing (the "[MOTD]..[/MOTD][AD]port[/AD]" multicast) and GuiShareToLan
  *   server_commands.c  the dedicated-server-only commands (op, deop, kick, ban, ban-ip, pardon, pardon-ip, banlist,
  *                      list, whitelist, stop, save-all, save-on, save-off, setidletimeout)
+ *   server_progress.c  the per-player statistics, advancements, recipe book and the scoreboard packets
  *   server_main.c      DedicatedServer: main(), the console, the tick loop (only in slopcraft-server)
- *   server_headless.c  the headless build's stand-ins for the client (window, GL 1.1, audio) (only in slopcraft-server)
+ *   server_headless.c  the server build's audio.h stand-in (the window and the GL 1.1 come from the headless
+ *                      front end's platform_headless.c and gl_null.c); only in slopcraft-server
  *
- * Implemented so far: server_net.c holds the listening socket, the connection list, NetHandlerHandshakeTCP and
- * NetHandlerStatusServer, so a vanilla client's server list shows the server with its MOTD, version and player
- * count, and the shared helpers (sv_send / sv_disconnect / sv_log / the JSON text components / offline UUIDs).
- * A client that asks for the login state is answered with SPacketDisconnect saying joining is not available yet:
- * everything from NetHandlerLoginServer.tryAcceptPlayer onwards - the player list, the play handler, the chunk map,
- * the entity tracker, the windows, server.properties and the user lists - is still to be written, in the files
- * listed above.  tests/test_server.c drives the parts that exist over a real socket.
+ * There are two front doors to the same code: single player itself (Minecraft.launchIntegratedServer, which opens
+ * the world and hands the client a loopback connection - the pause menu's "Open to LAN" then only binds a socket
+ * and starts the multicast announcement) and build/slopcraft-server, built by "make server". The server build
+ * links the same world, block, entity, generator and command code the client links and no window system, GL or
+ * audio backend at all; "make server-check" proves that from the binary's import table.
+ *
+ * Implemented, which is all of it - single player is this code:
+ *   server_net.c       the listening socket, the connection list, NetHandlerHandshakeTCP, NetHandlerStatusServer,
+ *                      NetHandlerLoginServer in offline mode, MinecraftServer's lifecycle (server_start_split when
+ *                      a world is opened, server_publish_split for shareToLAN, server_tick_pre / server_tick_post,
+ *                      server_stop) and the shared helpers
+ *   server_players.c   PlayerList: the join sequence packet for packet, the player list, chat, playerdata/<uuid>.dat,
+ *                      the per-tick health / experience / abilities sync, keep-alive and logging out; respawning
+ *                      (recreatePlayerEntity) and changing dimension (EntityPlayerMP.changeDimension /
+ *                      PlayerList.changePlayerDimension / transferEntityToWorld): the SPacketRespawn, the bed and
+ *                      world-spawn rules, the 8:1 coordinate scaling, the End's arrival platform and
+ *                      Teleporter.placeInPortal (dimension.c), and the portal counter of Entity.onEntityUpdate
+ *   server_send.c      the clientbound writers, the PlayerList broadcast helpers, and ServerWorldEventHandler:
+ *                      the sounds, world events and particles a world the server owns raises become
+ *                      SPacketSoundEffect / SPacketCustomSound / SPacketEffect / SPacketParticles for the
+ *                      players in range
+ *   server_chunks.c    PlayerChunkMap / PlayerChunkMapEntry: chunk streaming in vanilla's order and budgets, unload,
+ *                      block and multi-block changes, SPacketChunkData
+ *   server_play.c      NetHandlerPlayServer: the teleport handshake, movement (with handleFalling, so a remote
+ *                      player takes fall damage), digging, using an item on a block, chat and commands,
+ *                      keep-alive, client settings, the held slot, swings, sneak / sprint / the riding jumps and
+ *                      OPEN_INVENTORY, abilities, CPacketUseEntity's ATTACK and INTERACT, the vehicle packets
+ *                      (CPacketVehicleMove / SteerBoat / Input and SPacketMoveVehicle) and CPacketSpectate
+ *   server_window.c    the server-side containers: a Container per open window built on the same
+ *                      container_slot_click (gui_inventory.c) single player clicks through, window id allocation,
+ *                      detectAndSendChanges, SPacketWindowItems / SetSlot / WindowProperty, the transaction
+ *                      handshake of processClickWindow, and SPacketOpenWindow for every window kind vanilla has:
+ *                      chest, ender chest, dispenser, dropper, hopper, shulker box, furnace, brewing stand,
+ *                      crafting table, chest and hopper minecarts, the enchanting table, the anvil, the beacon,
+ *                      villager trading (MC|TrList / MC|TrSel) and the horse inventory
+ *   server_track.c     EntityTracker / EntityTrackerEntry: track's per-class range / frequency / velocity table,
+ *                      the spawn packets of every entity kind with the metadata, attributes, equipment, effects
+ *                      and passengers behind them, the fixed-point movement packets with the 400-tick forced
+ *                      teleport and the "moved too far" fallback, head rotation, and SPacketDestroyEntities
+ *                      batched per player.  It carries the server-side mirror of EntityDataManager: the whole
+ *                      DataParameter set of an entity is built from the entity's own fields (the exact inverse of
+ *                      entity_net.c's decoder) and diffed against the last set sent, so SPacketEntityMetadata,
+ *                      SPacketEntityProperties and SPacketEntityEquipment carry what vanilla's dirty flags would
+ *                      without any of the entity code knowing that a server exists
+ *   server_progress.c  the four subsystems that used to belong to the local client alone, now per player:
+ *                      StatisticsManagerServer (<world>/stats/<uuid>.json, SPacketStatistics on REQUEST_STATS),
+ *                      PlayerAdvancements (<world>/advancements/<uuid>.json, SPacketAdvancementInfo with the
+ *                      definitions on the first sync and CPacketSeenAdvancements / SPacketSelectAdvancementsTab),
+ *                      RecipeBookServer (SPacketRecipeBook INIT / ADD, CPacketRecipeInfo, CPacketPlaceRecipe with
+ *                      SPacketPlaceGhostRecipe) and ServerScoreboard (SPacketScoreboardObjective /
+ *                      SPacketUpdateScore / SPacketDisplayObjective / SPacketTeams, driven by scoreboard.c's
+ *                      SbListener).  It also sends SPacketMaps for the filled maps a player carries, off the
+ *                      MapData.MapInfo maps.c keeps per player.
+ *   server_props.c     server.properties (PropertyManager, with Properties.store's key order), eula.txt, and
+ *                      ops.json / whitelist.json / banned-players.json / banned-ips.json / usercache.json in
+ *                      Gson's pretty-printed format
+ *   server_lan.c       ThreadLanServerPing's announcement, IntegratedServer.shareToLAN and GuiShareToLan
+ *   server_commands.c  PlayerList.allowUserToConnect and the dedicated-server commands, registered into
+ *                      commands.c's one table (commands_register_ext) rather than duplicated there
+ *   server_main.c      DedicatedServer: main(), the console reader and MinecraftServer.run's tick loop
+ *   server_headless.c  the audio.h stand-in that keeps the server build free of a sound backend
+ * The one thing the server does not drive is the command block, structure block and command minecart editors,
+ * which are not containers: vanilla answers them with the tile entity update the chunk map already sends.
+ * tests/test_server.c drives all of it twice over, once over a real socket and once over the loopback below,
+ * including the whole join-and-play sequence, remote combat, a portal to the Nether and a respawn.
+ *
+ * ---- the loopback path: single player through the server ------------------------------------------------------
+ * Vanilla's single player does not share a World with its integrated server: the server owns a WorldServer, the
+ * client owns a WorldClient, and packets cross a Netty LocalChannel.  Neither does this one, and there is no
+ * other shape: game.c's game_load_world / game_create_world_with call server_start_split, which opens the world
+ * and installs the hooks on it, and then net_connect_local logs the client in over a NetPipe.  g->world is always
+ * a WorldClient, in single player exactly as in multiplayer, and the world tick, the random ticks, the entities,
+ * the autosave, the statistics, the advancements and the gameLoopFunction all run on the server's copy.
+ *
+ * On top of that, server_thread_start puts MinecraftServer.run's tick loop on a thread of its own, so a slow
+ * server tick is no longer a slow frame.  That is the default, as it is in vanilla; --no-server-thread /
+ * SC_SERVER_THREAD=0 ticks the server from game.c's run_tick instead, between server_tick_pre and
+ * server_tick_post, and a world with mods loaded does the same whatever the flag says (Lua runs on the game
+ * thread and on no other).
+ *
+ * The transport: net.h's NetPipe is NetworkManager.provideLocalClient in C - two FIFO queues of already-serialised
+ * (id, payload) records under one mutex, no length framing, no zlib, no AES and no socket. server_accept_local
+ * (NetworkSystem.addLocalEndpoint) attaches the server end, which then joins the ordinary connection list and is
+ * polled, disconnected and logged like any other; the client end (net_client_start_local, through the
+ * net_local_endpoint pointer this file installs) speaks the same handshake, login and play sequence.
+ * SPacketEnableCompression is not sent over it, exactly as NetHandlerLoginServer skips it for a local channel.
+ *
+ * One trap the split sets, worth knowing about before adding a handler: a client Player and the server's own
+ * Player for the same human now live in one process, so net_active() is true for both. A NetHandlerPlayServer
+ * handler that calls an EntityPlayerSP-flavoured function (player_swing_hand, player_use_item,
+ * player_use_item_on_block) would run the client's "tell the server" line and hand itself back the packet it had
+ * just processed, looping forever inside one conn_poll. player.c tests the acting Player's own world
+ * (sends_to_server) instead, and the handlers here call the EntityLivingBase / PlayerInteractionManager level
+ * that vanilla's server calls.
+ *
+ * ---- the server thread ----------------------------------------------------------------------------------------
+ * sv_thread_main is MinecraftServer.run: an elapsed-milliseconds accumulator at 50 ms a tick, at most 2000 ms of
+ * backlog (the rest dropped with "Can't keep up!", at most one warning every 15 s) and a sleep of max(1, 50 -
+ * carried). The client keeps its own Timer and its ten-tick cap; the two clocks are independent, which is the
+ * point - a slow server tick is no longer a slow frame.
+ *
+ * Everything the server does runs on that thread: the connection list, the worlds and their entities, the
+ * PlayerChunkMap, the EntityTracker, the containers, the statistics, advancements and recipe books of every
+ * player, the scoreboard, the commands players type and the saves. The client keeps the renderer, the sound
+ * engine, the particle manager, the chat buffer and its own WorldClient - and its own copies of the statistics,
+ * advancement and recipe book tables, which are what the GuiStats and GuiScreenAdvancements screens read and
+ * which the server never touches (server_progress.c). The channel between them is the pipe, plus three words the client writes
+ * and the thread reads at a tick boundary: thread_stop, pause_request (IntegratedServer.tick pauses the world
+ * while a screen is open and the world is not shared to LAN) and publish_request (shareToLAN binds the socket on
+ * the server's thread, not the client's).
+ *
+ * What the split needed before a thread could go under it, and where each piece is:
+ *   - the host's connection is accepted before the thread starts (game.c), so only one thread ever touches the
+ *     connection list;
+ *   - the entity id counter and the entity list sequence are atomic, and the entity grid's query scratch buffer is
+ *     thread-local (entity.c) - one shared buffer handed each thread the other's entities;
+ *   - a World the renderer is not showing frees an unloaded chunk outright instead of queueing it on the
+ *     renderer's deferred-free list (World.rendered, world.c), and the PlayerChunkMap drops its Chunk pointer when
+ *     that happens (World.on_chunk_unload, server_chunks.c) - it used to keep one into freed memory, which only
+ *     the deferred free was hiding;
+ *   - the EntityTracker holds an Entity * per tracked entity. Vanilla drops the stale ones on its next tick
+ *     because a chunk unloading only moves its entities to unloadedEntityList; ours are freed on the spot, so
+ *     the tracker is told at the free instead (sv_track_entity_removed, called from entity.c's
+ *     entity_forget_references - World.onEntityRemoved, which is where vanilla untracks too);
+ *   - nothing in the world tick reaches into a client subsystem any more: sounds, world events and particles go
+ *     out as packets (server_send.c), MovingSound and ParticleManager emitters are skipped for a world nobody is
+ *     rendering, the statistics, advancements and recipe book of a served player are its own (ServerProgress
+ *     below, never the client's tables), and a command that moves a player sends SPacketPlayerPosLook
+ *     (EntityPlayerMP.setPositionAndUpdate) instead of writing into the client's Player.
+ *     SC_THREADGUARD=1 (util.h) turns any remaining crossing into a warning naming the function.
+ *   - mods are the exception: Lua runs on the game thread and on no other (mods.h), so a world with mods loaded
+ *     keeps the server on the client's thread and says so in the log.
  *
  * Online mode (Mojang session authentication) needs sessionserver.mojang.com, so it is not supported: a dedicated server
  * with online-mode=true refuses to start, and a LAN world accepts players the way the integrated server does when the
  * session service cannot verify them (with offline profiles).
  *
- * Integration (small marked hooks elsewhere): game.c calls server_tick_pre / server_tick_post around the integrated
- * server's world tick and server_stop when the world is left; the pause menu opens screen_share_to_lan(). */
+ * Integration (small marked hooks elsewhere): game.c opens every world with server_start_split, calls
+ * server_tick_pre / server_tick_post around the integrated server's world tick (both no-ops while the server has
+ * a thread of its own), server_set_paused once a tick, and server_stop when the world is left, and its main() is
+ * compiled out of the server build
+ * (-DSC_SERVER) in favour of server_main.c's; gui_menus.c's pause menu opens screen_share_to_lan(); commands.c
+ * carries the console and remote-player senders and the commands_register_ext table the dedicated commands go
+ * into; server_players.c asks sv_allow_user_to_connect before accepting a login. */
 #ifndef SC_SERVER_H
 #define SC_SERVER_H
 
@@ -50,6 +184,38 @@ enum { SVC_HANDSHAKE, SVC_STATUS, SVC_LOGIN, SVC_PLAY };
 enum { SVL_HELLO, SVL_KEY, SVL_AUTHENTICATING, SVL_READY_TO_ACCEPT, SVL_DELAY_ACCEPT, SVL_ACCEPTED };
 
 typedef struct ServerPlayer ServerPlayer;
+
+/* The per-player state of the three subsystems that are single-player globals otherwise: the statistics table
+ * (stats.c), the advancement progress and the recipe book (advancements.c).  Each is created by its own module
+ * on first use and freed when the player logs out; nothing here knows what is behind the pointers.  A player the
+ * server serves has one of these, the local client has the module's own copy, and no entry point ever swaps
+ * between them - which is what keeps a served player's counters on the server's thread. */
+typedef struct ServerProgress {
+    void *stats;
+    void *adv;
+    void *book;
+} ServerProgress;
+/* The progress of a player the server serves, allocated on first use; NULL for every other Entity (a client-side
+ * player, or any non-player). */
+ServerProgress *server_player_progress(const Entity *e);
+/* the overworld a running server owns, NULL when none does (scoreboard.c: the scoreboard follows the save) */
+World *server_overworld(void);
+/* InventoryEnderChest of a player the server serves: its own 27 slots, which are the global in gui_containers.c
+ * only while server_window.c has that player bound. NULL for every other Entity, and then the global (the local
+ * client's own box, gui_ender_items()) is the right one. */
+ItemStack *server_player_ender_items(const Entity *e);
+/* EntityPlayerMP.getName, its GameProfile's: the name of a player the server serves. NULL for every other Entity,
+ * and then the local session's own name is the right one. With more than one player in the world the local name
+ * is only ever the host's, so anything that names a player - chat, death messages, scoreboard display - has to
+ * ask here first. */
+const char *server_player_name(const Entity *e);
+
+/* PlayerAdvancements.grantCriterion for a player the server serves: its client is told with an
+ * SPacketAdvancementInfo carrying just that advancement, and the completion announcement goes to the whole player
+ * list as a chat component instead of into the local client's chat buffer.  Both return 0 when the entity is not
+ * a player the server serves, which is when single player takes its own path. */
+int server_advancement_progress(Entity *player, const void *advancement);
+int server_advancement_announce(Entity *player, const char *key, const char *title);
 
 /* NetworkManager + the connection's current INetHandler */
 typedef struct ServerConn {
@@ -126,6 +292,8 @@ struct ServerPlayer {
     int changing_quantity_only;
     /* entity tracking of this player's own view (server_track.c) */
     int tracked_self;
+    int *entity_remove_queue;  /* EntityPlayerMP.entityRemoveQueue: one SPacketDestroyEntities per tick */
+    int remove_queue_count, remove_queue_cap;
     /* statistics requests / advancement tab */
     int adv_sent;              /* the first SPacketAdvancementInfo (reset = true) went out */
     char selected_tab[128];
@@ -205,9 +373,27 @@ typedef struct ServerUserList {
     char file[64];
 } ServerUserList;
 
+/* 3 vanilla dimensions plus MAX_MOD_DIMENSIONS (mods.h) mod ones */
+#define SV_MAX_WORLDS 19
+
 typedef struct Server {
     int running;
     int dedicated;             /* DedicatedServer (else IntegratedServer shared to LAN) */
+    /* the split single player (server_start_split): the server owns its worlds and the host plays through a
+     * NetPipe like any other client, so there is no host player and no socket until the world is opened to LAN.
+     * This is vanilla's ordinary IntegratedServer; the shared-world integrated server above is the deviation. */
+    int paused;                /* IntegratedServer.isGamePaused: a screen is open and the world is not public */
+    /* the server thread (server_thread_start). While it runs, everything below worlds[] belongs to it and the
+     * client touches none of it; these four words are the whole hand-off besides the pipe, each written by one
+     * side and read by the other at a tick boundary. */
+    struct NetThread *thread;
+    volatile int thread_stop;
+    volatile int pause_request;
+    volatile int publish_request;   /* 0 none, 1 "any free port", else the port shareToLAN asked for */
+    volatile int perm_refresh;      /* the world's allowCommands changed: re-send everybody's permission level */
+    /* MinecraftServer.tick's autosave, for a split world: the client's Game fields are the client's, and the
+     * server thread has no business writing them */
+    int saving, autosave_timer;
     int stopping;
     Game *g;                   /* the client (integrated) or the headless stand-in (dedicated) */
     char data_dir[1024];       /* MinecraftServer.getDataDirectory: where server.properties / ops.json live */
@@ -232,9 +418,12 @@ typedef struct Server {
     char resource_pack_url[512], resource_pack_hash[64];
     char owner[17];            /* integrated: the host's name (getServerOwner) */
     ServerProps props;
-    /* worlds by dimension index (0 overworld, 1 nether, 2 end); world_owned: opened (and freed) by the server */
-    World *worlds[3];
-    int world_owned[3];
+    /* Worlds by dimension index: 0 overworld, 1 nether, 2 end, and one slot per mod dimension above that
+     * (sv_dim_index). world_owned: opened (and freed) by the server. Before the mod slots existed,
+     * sv_dim_index sent every dimension that was not -1 or 1 to slot 0, so travelling to a mod dimension
+     * installed it over the overworld. */
+    World *worlds[SV_MAX_WORLDS];
+    int world_owned[SV_MAX_WORLDS];
     /* connections and players */
     ServerConn *conns[SERVER_MAX_CONNS];
     int conn_count;
@@ -261,11 +450,47 @@ int  server_is_running(void);
 /* opens the listening socket (ip "" = every interface; port 0 = any free port). 0 ok, -1 failed (message in err) */
 int  server_listen(const char *ip, int port, char *err, size_t errlen);
 void server_network_tick(void);                 /* accept, read, handle packets of every connection, flush */
+/* NetworkSystem.addLocalEndpoint: attach a connection that uses no socket (net.h: NetPipe). The server end joins
+ * the connection list; *client comes back as the other end, ready for the same handshake / login / play sequence
+ * a socket client performs. This is the transport single player is meant to run over once the world is split
+ * (see "the loopback path" below). 0 ok, -1 with the reason in err. */
+int  server_accept_local(NetConn *client, char *err, size_t errlen);
 void server_flush_all(void);
 void server_close_listener(void);
-/* the integrated server: installs the hooks on the host's world and starts listening (shareToLAN) */
-int  server_start_integrated(Game *g, int port, int game_type, int allow_cheats, char *err, size_t errlen);
+/* Single player: the integrated server opens and owns the world (level_name / ws are used only when it has to be
+ * created), nothing is shared with the client by reference, and no socket is bound - the host joins over a
+ * NetPipe (net_client_start_local) exactly as a remote player would. Opening the world to LAN afterwards only
+ * binds the listener. 0 ok, -1 with the reason in err. */
+int  server_start_split(Game *g, const char *world_dir, const char *level_name, const struct WorldSettings *ws,
+                        char *err, size_t errlen);
+int  server_is_split(void);                       /* an integrated server runs (i.e. not the dedicated one) */
+/* IntegratedServer.shareToLAN's first half: bind the listening socket of an already-running integrated server.
+ * port 0 picks a free ephemeral one (HttpUtil.getSuitableLanPort). */
+int  server_publish_split(int port, char *err, size_t errlen);
+void server_set_paused(int paused);               /* IntegratedServer.tick: only the network runs while paused */
+/* The server's own thread, which is the default (--no-server-thread / SC_SERVER_THREAD=0 turns it off). Started
+ * once the host's loopback connection has been accepted, stopped (and joined) before anything the thread owns is
+ * taken apart. Without it the tick runs from game.c's run_tick, between server_tick_pre and server_tick_post. */
+void server_thread_start(void);
+void server_thread_stop(void);
+int  server_has_thread(void);
+/* WorldInfo.setAllowCommands on the server's overworld (the --script "cheats" developer op) */
+void server_set_allow_commands(int on);
+/* IntegratedServer.shareToLAN (server_lan.c): server_publish_split plus the ThreadLanServerPing announcement, so
+ * the world shows up in other players' server lists. port 0 = a free ephemeral one (HttpUtil.getSuitableLanPort). */
+int  server_share_to_lan(Game *g, int port, int game_type, int allow_cheats, char *err, size_t errlen);
+/* DedicatedServer (server_main.c): reads server.properties in `dir` (writing the defaults on the first run),
+ * checks eula.txt, loads the operator / whitelist / ban lists, opens or creates the world named by level-name and
+ * starts listening. `level` and `port` are the command line's overrides of level-name and server-port: NULL and
+ * -1 mean "whatever the file says". 0 ok, -1 with the reason in err. */
+int  server_start_dedicated(Game *g, const char *dir, const char *level, int port, char *err, size_t errlen);
+void server_request_stop(void);                  /* /stop: the tick loop leaves after this tick */
+void server_dedicated_tick(Game *g);             /* one MinecraftServer.tick on the dedicated server */
 void server_stop(void);                          /* MinecraftServer.stopServer: kicks everybody, saves, closes */
+/* this World is about to be freed (a dimension change, leaving the world): everybody in it is kicked first,
+ * because their EntityPlayerMP lives in its entity list. The server keeps listening and re-binds to whatever the
+ * host plays in next, so a kicked player can rejoin. */
+void server_world_closing(World *w);
 /* called by game.c around the integrated server's part of run_tick (no-ops while no server runs) */
 void server_tick_pre(Game *g);
 void server_tick_post(Game *g);

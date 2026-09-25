@@ -14,6 +14,7 @@
 #include "gui_enchant.h"
 #include "crafting.h"
 #include "net.h"
+#include "server.h"     /* ServerProgress: the per-player progress of a player the server serves */
 #include <math.h>
 #include <time.h>
 
@@ -662,11 +663,68 @@ static struct {
     int listener_count[TRIG_COUNT];
     RecipeInfo *recipes;       /* recipes named by recipe_unlocked criteria / rewards */
     int recipe_count;
-    StrMap unlocked;           /* recipe book: RecipeBook.recipes */
-    StrMap new_recipes;        /* RecipeBook.newRecipes (value non-NULL = new) */
-    int book_gui_open, book_filtering;   /* RecipeBook.isGuiOpen / isFilteringCraftable */
-    int dirty;
+    int criterion_count;       /* criteria over the whole registry; every Advancement owns [crit_base, +count) */
 } R;
+
+/* ---- PlayerAdvancements and RecipeBookServer, per player -----------------------------------------------------
+ * The registry above is read-only once it is loaded and is shared; the progress is not.  One of each of these
+ * belongs to the local client (what GuiScreenAdvancements and the recipe book read) and one to every player the
+ * integrated or dedicated server serves, hung off that player's ServerProgress (server.h).  Everything that reads
+ * or writes progress takes the set it works on, so nothing is ever swapped and a served player's progress stays
+ * on the server's thread. */
+typedef struct { int x, y, z, levels; } BeaconSeen;
+
+typedef struct AdvProgress {
+    uint8_t *obtained;         /* AdvancementProgress: one byte per registry criterion index */
+    int64_t *time;             /* CriterionProgress.obtainingDate, unix seconds */
+    int n;
+    int dirty;
+    /* the per-player session tracker: what the last tick saw, so this one can tell what changed */
+    Player *player;
+    int dimension;
+    uint32_t inv_hash; int have_inv;
+    uint32_t eff_hash;
+    double last_x, last_y, last_z;
+    int have_nether; double nether_x, nether_y, nether_z;
+    int levitating; double lev_x, lev_y, lev_z; int lev_since;
+    int sleeping;
+    BeaconSeen beacons[64];
+    int beacon_count;
+} AdvProgress;
+
+typedef struct RecipeBookState {
+    StrMap unlocked;           /* RecipeBook.recipes */
+    StrMap new_recipes;        /* RecipeBook.newRecipes (value non-NULL = new) */
+    int gui_open, filtering;   /* RecipeBook.isGuiOpen / isFilteringCraftable */
+    char **pending;            /* unlocked since the last SPacketRecipeBook ADD (served players only) */
+    int pending_count;
+} RecipeBookState;
+
+static AdvProgress PR_local;
+static RecipeBookState BK_local;
+
+static void progress_size(AdvProgress *pr);
+static int  progress_from_json_of(AdvProgress *pr, const char *text);
+static char *adv_progress_to_json_of(AdvProgress *pr);
+
+/* the progress / recipe book of a player: its own when the server serves it, the local client's otherwise */
+static AdvProgress *progress_for(Player *p) {
+    ServerProgress *sp = p ? server_player_progress(&p->e) : NULL;
+    if (!sp) { progress_size(&PR_local); return &PR_local; }
+    if (!sp->adv) sp->adv = xcalloc(1, sizeof(AdvProgress));
+    progress_size(sp->adv);
+    return sp->adv;
+}
+
+static RecipeBookState *book_for(Player *p) {
+    ServerProgress *sp = p ? server_player_progress(&p->e) : NULL;
+    if (!sp) return &BK_local;
+    if (!sp->book) sp->book = xcalloc(1, sizeof(RecipeBookState));
+    return sp->book;
+}
+
+#define CRIT(pr, a, ci) ((pr)->obtained[(a)->crit_base + (ci)])
+#define CRIT_TIME(pr, a, ci) ((pr)->time[(a)->crit_base + (ci)])
 
 /* java.lang.String.hashCode (ASCII ids) */
 static int32_t java_hash(const char *s, size_t n) {
@@ -1067,6 +1125,11 @@ int advancements_init(void) {
     }
     free(pend);
     for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) layout_root(R.roots[i]);
+    /* every criterion of the registry gets one index, which is what a PlayerAdvancements is an array over */
+    for (int i = 0; i < R.count; i++) {
+        R.list[i]->crit_base = R.criterion_count;
+        R.criterion_count += R.list[i]->criteria_count;
+    }
     /* trigger listener index + recipes */
     for (int i = 0; i < R.count; i++) {
         Advancement *a = R.list[i];
@@ -1176,37 +1239,52 @@ void adv_description(const Advancement *a, char *out, int n) {
 }
 
 /* ================================================================== progress */
-static int group_done(const Advancement *a, int g) {
-    for (int k = 0; k < a->requirement_len[g]; k++) if (a->criteria[a->requirements[g][k]].obtained) return 1;
+/* the registry's criterion indices, assigned once (advancements_init) and never moved */
+static void progress_size(AdvProgress *pr) {
+    if (pr->n == R.criterion_count) return;
+    pr->obtained = xrealloc(pr->obtained, (size_t)R.criterion_count + 1);
+    pr->time = xrealloc(pr->time, sizeof(int64_t) * ((size_t)R.criterion_count + 1));
+    memset(pr->obtained + pr->n, 0, (size_t)(R.criterion_count - pr->n) + 1);
+    memset(pr->time + pr->n, 0, sizeof(int64_t) * ((size_t)(R.criterion_count - pr->n) + 1));
+    pr->n = R.criterion_count;
+}
+
+static int group_done(const AdvProgress *pr, const Advancement *a, int g) {
+    for (int k = 0; k < a->requirement_len[g]; k++) if (CRIT(pr, a, a->requirements[g][k])) return 1;
     return 0;
 }
 
-int adv_is_done(const Advancement *a) {
+static int is_done(const AdvProgress *pr, const Advancement *a) {
     if (!a || a->requirement_count == 0) return 0;
-    for (int g = 0; g < a->requirement_count; g++) if (!group_done(a, g)) return 0;
+    for (int g = 0; g < a->requirement_count; g++) if (!group_done(pr, a, g)) return 0;
     return 1;
 }
 
-int adv_has_progress(const Advancement *a) {
-    for (int i = 0; a && i < a->criteria_count; i++) if (a->criteria[i].obtained) return 1;
+static int has_progress(const AdvProgress *pr, const Advancement *a) {
+    for (int i = 0; a && i < a->criteria_count; i++) if (CRIT(pr, a, i)) return 1;
     return 0;
 }
 
-static int completed_groups(const Advancement *a) {
+int adv_is_done(const Advancement *a) { progress_size(&PR_local); return is_done(&PR_local, a); }
+int adv_has_progress(const Advancement *a) { progress_size(&PR_local); return has_progress(&PR_local, a); }
+
+static int completed_groups(const AdvProgress *pr, const Advancement *a) {
     int n = 0;
-    for (int g = 0; g < a->requirement_count; g++) n += group_done(a, g);
+    for (int g = 0; g < a->requirement_count; g++) n += group_done(pr, a, g);
     return n;
 }
 
 float adv_percent(const Advancement *a) {
     if (!a || a->criteria_count == 0 || a->requirement_count == 0) return 0.0f;
-    return (float)completed_groups(a) / (float)a->requirement_count;
+    progress_size(&PR_local);
+    return (float)completed_groups(&PR_local, a) / (float)a->requirement_count;
 }
 
 int adv_progress_text(const Advancement *a, char *out, int n) {
     if (n > 0) out[0] = 0;
     if (!a || a->criteria_count == 0 || a->requirement_count <= 1) return 0;
-    return snprintf(out, (size_t)n, "%d/%d", completed_groups(a), a->requirement_count);
+    progress_size(&PR_local);
+    return snprintf(out, (size_t)n, "%d/%d", completed_groups(&PR_local, a), a->requirement_count);
 }
 
 static int completed_children_or_self(const Advancement *a) {
@@ -1260,17 +1338,46 @@ int adv_visible_list(Advancement ***out) {
     return count;
 }
 
+static void book_clear(RecipeBookState *bk) {
+    for (uint32_t i = 0; i < bk->unlocked.cap; i++) if (bk->unlocked.keys && bk->unlocked.keys[i]) free(bk->unlocked.vals[i]);
+    strmap_free(&bk->unlocked);
+    memset(&bk->unlocked, 0, sizeof bk->unlocked);
+    strmap_free(&bk->new_recipes);
+    memset(&bk->new_recipes, 0, sizeof bk->new_recipes);
+    for (int i = 0; i < bk->pending_count; i++) free(bk->pending[i]);
+    free(bk->pending);
+    bk->pending = NULL;
+    bk->pending_count = 0;
+    bk->gui_open = bk->filtering = 0;
+}
+
+static void progress_clear(AdvProgress *pr) {
+    progress_size(pr);
+    memset(pr->obtained, 0, (size_t)pr->n + 1);
+    memset(pr->time, 0, sizeof(int64_t) * ((size_t)pr->n + 1));
+    pr->dirty = 0;
+}
+
 void adv_reset_progress(void) {
     advancements_init();
-    for (int i = 0; i < R.count; i++)
-        for (int k = 0; k < R.list[i]->criteria_count; k++) { R.list[i]->criteria[k].obtained = 0; R.list[i]->criteria[k].obtained_time = 0; }
-    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
-    strmap_free(&R.unlocked);
-    memset(&R.unlocked, 0, sizeof R.unlocked);
-    strmap_free(&R.new_recipes);
-    memset(&R.new_recipes, 0, sizeof R.new_recipes);
-    R.book_gui_open = R.book_filtering = 0;
-    R.dirty = 0;
+    progress_clear(&PR_local);
+    book_clear(&BK_local);
+}
+
+/* ServerProgress teardown (server_players.c) */
+void adv_player_free(void *progress) {
+    AdvProgress *pr = progress;
+    if (!pr) return;
+    free(pr->obtained);
+    free(pr->time);
+    free(pr);
+}
+
+void adv_recipe_book_player_free(void *book) {
+    RecipeBookState *bk = book;
+    if (!bk) return;
+    book_clear(bk);
+    free(bk);
 }
 
 /* ---- dates: "yyyy-MM-dd HH:mm:ss Z" ---- */
@@ -1323,8 +1430,11 @@ int adv_parse_date(const char *s, int64_t *t) {
     return 1;
 }
 
-int adv_progress_from_json(const char *text) {
+int adv_progress_from_json(const char *text) { return progress_from_json_of(&PR_local, text); }
+
+static int progress_from_json_of(AdvProgress *pr, const char *text) {
     advancements_init();
+    progress_size(pr);
     JVal *j = text ? json_parse(text) : NULL;
     if (!j || j->type != J_OBJ) { json_free(j); return 0; }
     int applied = 0;
@@ -1337,8 +1447,8 @@ int adv_progress_from_json(const char *text) {
             if (ci < 0 || crit->items[k]->type != J_STR) continue;
             int64_t t;
             if (!adv_parse_date(crit->items[k]->str, &t)) { log_warn("advancements: invalid datetime %s", crit->items[k]->str); continue; }
-            a->criteria[ci].obtained = 1;
-            a->criteria[ci].obtained_time = t;
+            CRIT(pr, a, ci) = 1;
+            CRIT_TIME(pr, a, ci) = t;
         }
         applied++;
     }
@@ -1346,23 +1456,26 @@ int adv_progress_from_json(const char *text) {
     return applied;
 }
 
-char *adv_progress_to_json(void) {
+char *adv_progress_to_json(void) { return adv_progress_to_json_of(&PR_local); }
+
+static char *adv_progress_to_json_of(AdvProgress *pr) {
     advancements_init();
+    progress_size(pr);
     SBuf b = {0};
     int first = 1;
     sb_str(&b, "{");
     for (int i = 0; i < R.count; i++) {
         Advancement *a = R.list[i];
-        if (!adv_has_progress(a)) continue;
+        if (!has_progress(pr, a)) continue;
         sb_str(&b, first ? "\n  " : ",\n  ");
         first = 0;
         sb_json_str(&b, a->id);
         sb_str(&b, ": {\n    \"criteria\": {");
         int cf = 1;
         for (int k = 0; k < a->criteria_count; k++) {
-            if (!a->criteria[k].obtained) continue;
+            if (!CRIT(pr, a, k)) continue;
             char date[64];
-            adv_format_date(a->criteria[k].obtained_time, date, sizeof date);
+            adv_format_date(CRIT_TIME(pr, a, k), date, sizeof date);
             sb_str(&b, cf ? "\n      " : ",\n      ");
             cf = 0;
             sb_json_str(&b, a->criteria[k].name);
@@ -1370,7 +1483,7 @@ char *adv_progress_to_json(void) {
             sb_json_str(&b, date);
         }
         sb_str(&b, "\n    },\n    \"done\": ");
-        sb_str(&b, adv_is_done(a) ? "true" : "false");
+        sb_str(&b, is_done(pr, a) ? "true" : "false");
         sb_str(&b, "\n  }");
     }
     sb_str(&b, first ? "}" : "\n}");
@@ -1378,7 +1491,11 @@ char *adv_progress_to_json(void) {
 }
 
 /* ================================================================== granting, rewards, announcements */
-static int world_ok(Player *p) { return p && p->e.world && !p->e.world->is_remote; }
+/* every trigger is a no-op on a WorldClient: the server owns advancements there.  A player the integrated or
+ * dedicated server serves runs all of them, against its own PlayerAdvancements (progress_for). */
+static int world_ok(Player *p) {
+    return p && p->e.world && !p->e.world->is_remote;
+}
 
 static const char *player_name(void) { return g_net.username[0] ? g_net.username : "Player"; }
 
@@ -1416,25 +1533,31 @@ static void on_completed(Player *p, Advancement *a) {
     if (!a->has_display) return;
     World *w = p ? p->e.world : NULL;
     Game *g = w ? (Game *)w->game : NULL;
-    if (a->announce_to_chat && g && gamerule_bool(w, "announceAdvancements", 1)) {
+    /* a player the server serves is told by packet: the announcement goes to the whole player list, and its own
+     * client raises the toast from the SPacketAdvancementInfo the grant already sent (server.h) */
+    int served = p && server_player_progress(&p->e) != NULL;
+    if (a->announce_to_chat && (served || g) && gamerule_bool(w, "announceAdvancements", 1)) {
         char title[256], disp[320], key[64];
         adv_title(a, title, sizeof title);
         const char *col = a->frame == FRAME_CHALLENGE ? "\xC2\xA7" "5" : "\xC2\xA7" "a";
         snprintf(disp, sizeof disp, "%s[%s]\xC2\xA7r", col, title);
         snprintf(key, sizeof key, "chat.type.advancement.%s", frame_names[a->frame]);
-        game_chat(g, "%s", i18n_fmt(key, player_name(), disp, NULL, NULL, NULL, NULL, NULL, NULL));
+        if (!served || !server_advancement_announce(&p->e, key, disp))
+            game_chat(g, "%s", i18n_fmt(key, player_name(), disp, NULL, NULL, NULL, NULL, NULL, NULL));
     }
+    if (served) return;
     if (a->show_toast && (!w || !w->is_remote)) toasts_add_advancement(a);
 }
 
 static int grant_index(Player *p, Advancement *a, int ci) {
-    AdvCriterion *c = &a->criteria[ci];
-    if (c->obtained) return 0;
-    int was_done = adv_is_done(a);
-    c->obtained = 1;
-    c->obtained_time = (int64_t)time(NULL);
-    R.dirty = 1;
-    if (!was_done && adv_is_done(a)) on_completed(p, a);
+    AdvProgress *pr = progress_for(p);
+    if (CRIT(pr, a, ci)) return 0;
+    int was_done = is_done(pr, a);
+    CRIT(pr, a, ci) = 1;
+    CRIT_TIME(pr, a, ci) = (int64_t)time(NULL);
+    pr->dirty = 1;
+    server_advancement_progress(&p->e, a);   /* SPacketAdvancementInfo for a served player, nothing otherwise */
+    if (!was_done && is_done(pr, a)) on_completed(p, a);
     return 1;
 }
 
@@ -1446,35 +1569,83 @@ int adv_grant(Player *p, Advancement *a, const char *criterion) {
 
 int adv_revoke(Advancement *a, const char *criterion) {
     int ci = a ? criterion_index(a, criterion) : -1;
-    if (ci < 0 || !a->criteria[ci].obtained) return 0;
-    a->criteria[ci].obtained = 0;
-    R.dirty = 1;
+    progress_size(&PR_local);
+    if (ci < 0 || !CRIT(&PR_local, a, ci)) return 0;
+    CRIT(&PR_local, a, ci) = 0;
+    PR_local.dirty = 1;
     return 1;
 }
 
-int adv_recipe_unlocked(const char *recipe) {
+static int book_unlocked(RecipeBookState *bk, const char *recipe) {
     char nm[112];
     norm_id(recipe, nm, sizeof nm);
-    return strmap_get(&R.unlocked, nm) != NULL;
+    return strmap_get(&bk->unlocked, nm) != NULL;
 }
 
-int adv_unlocked_recipe_count(void) { return (int)R.unlocked.count; }
+int adv_recipe_unlocked(const char *recipe) { return book_unlocked(&BK_local, recipe); }
+
+/* ---- the same four calls for a player the server serves (advancements.h) ---- */
+int adv_player_recipe_unlocked(Player *p, const char *recipe) { return book_unlocked(book_for(p), recipe); }
+
+int adv_player_recipe_is_new(Player *p, const char *recipe) {
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    return strmap_get(&book_for(p)->new_recipes, nm) != NULL;
+}
+
+void adv_player_recipe_mark_seen(Player *p, const char *recipe) {
+    char nm[112];
+    norm_id(recipe, nm, sizeof nm);
+    RecipeBookState *bk = book_for(p);
+    if (strmap_get(&bk->new_recipes, nm)) strmap_put(&bk->new_recipes, nm, NULL);
+}
+
+void adv_player_recipe_book_settings(Player *p, int gui_open, int filtering) {
+    RecipeBookState *bk = book_for(p);
+    bk->gui_open = gui_open != 0;
+    bk->filtering = filtering != 0;
+}
+
+int adv_player_recipe_book_gui_open(Player *p) { return book_for(p)->gui_open; }
+int adv_player_recipe_book_filtering(Player *p) { return book_for(p)->filtering; }
+
+/* RecipeBookServer's "unlocked since the last packet" list, handed over: the caller frees the names and the array */
+int adv_player_take_new_recipes(Player *p, char ***names) {
+    RecipeBookState *bk = book_for(p);
+    *names = bk->pending;
+    int n = bk->pending_count;
+    bk->pending = NULL;
+    bk->pending_count = 0;
+    return n;
+}
+
+int adv_player_obtained(Player *p, const Advancement *a, int criterion, int64_t *when) {
+    AdvProgress *pr = progress_for(p);
+    if (!a || criterion < 0 || criterion >= a->criteria_count) return 0;
+    if (when) *when = CRIT_TIME(pr, a, criterion);
+    return CRIT(pr, a, criterion);
+}
+
+int adv_player_is_done(Player *p, const Advancement *a) { return is_done(progress_for(p), a); }
+int adv_player_has_progress(Player *p, const Advancement *a) { return has_progress(progress_for(p), a); }
+
+int adv_unlocked_recipe_count(void) { return (int)BK_local.unlocked.count; }
 
 int adv_recipe_is_new(const char *recipe) {
     char nm[112];
     norm_id(recipe, nm, sizeof nm);
-    return strmap_get(&R.new_recipes, nm) != NULL;
+    return strmap_get(&BK_local.new_recipes, nm) != NULL;
 }
 
 void adv_recipe_mark_seen(const char *recipe) {
     char nm[112];
     norm_id(recipe, nm, sizeof nm);
-    if (strmap_get(&R.new_recipes, nm)) strmap_put(&R.new_recipes, nm, NULL);
+    if (strmap_get(&BK_local.new_recipes, nm)) strmap_put(&BK_local.new_recipes, nm, NULL);
 }
 
-int adv_recipe_book_gui_open(void) { return R.book_gui_open; }
-int adv_recipe_book_filtering(void) { return R.book_filtering; }
-void adv_recipe_book_set_settings(int gui_open, int filtering) { R.book_gui_open = gui_open != 0; R.book_filtering = filtering != 0; }
+int adv_recipe_book_gui_open(void) { return BK_local.gui_open; }
+int adv_recipe_book_filtering(void) { return BK_local.filtering; }
+void adv_recipe_book_set_settings(int gui_open, int filtering) { BK_local.gui_open = gui_open != 0; BK_local.filtering = filtering != 0; }
 
 /* CraftingManager.REGISTRY name of recipe index i ("recipes/stick.json" -> "minecraft:stick") */
 static void book_recipe_name(int i, char *out, size_t n) {
@@ -1486,22 +1657,15 @@ static void book_recipe_name(int i, char *out, size_t n) {
 }
 
 /* A new RecipeBookClient (NetHandlerPlayClient.handleJoinGame creates the player with an empty book). */
-void adv_recipe_book_clear(void) {
-    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
-    strmap_free(&R.unlocked);
-    memset(&R.unlocked, 0, sizeof R.unlocked);
-    strmap_free(&R.new_recipes);
-    memset(&R.new_recipes, 0, sizeof R.new_recipes);
-    R.book_gui_open = R.book_filtering = 0;
-}
+void adv_recipe_book_clear(void) { book_clear(&BK_local); }
 
 /* NetHandlerPlayClient.handleRecipeBook: the settings, then REMOVE (lock), INIT (unlock all, then markNew the
  * displayed ones) or ADD (unlock + markNew + RecipeToast.addOrUpdate per recipe). Ids are CraftingManager.REGISTRY ids;
  * the 11 special recipes (0..10) are dynamic, which RecipeBook.unlock skips; unknown ids are ignored (vanilla fails on
  * the null recipe). */
 void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *ids, int n, const int *shown, int m) {
-    R.book_gui_open = gui_open != 0;
-    R.book_filtering = filtering != 0;
+    BK_local.gui_open = gui_open != 0;
+    BK_local.filtering = filtering != 0;
     int total = crafting_recipe_count();
     char nm[160];
     for (int i = 0; i < n; i++) {
@@ -1509,13 +1673,13 @@ void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *id
         if (idx < 0 || idx >= total) continue;
         book_recipe_name(idx, nm, sizeof nm);
         if (state == 2) {                                                  /* REMOVE: lock */
-            if (strmap_get(&R.unlocked, nm)) { free(strmap_get(&R.unlocked, nm)); strmap_put(&R.unlocked, nm, NULL); }
-            if (strmap_get(&R.new_recipes, nm)) strmap_put(&R.new_recipes, nm, NULL);
+            if (strmap_get(&BK_local.unlocked, nm)) { free(strmap_get(&BK_local.unlocked, nm)); strmap_put(&BK_local.unlocked, nm, NULL); }
+            if (strmap_get(&BK_local.new_recipes, nm)) strmap_put(&BK_local.new_recipes, nm, NULL);
             continue;
         }
-        if (!strmap_get(&R.unlocked, nm)) strmap_put(&R.unlocked, nm, xstrdup(nm));
+        if (!strmap_get(&BK_local.unlocked, nm)) strmap_put(&BK_local.unlocked, nm, xstrdup(nm));
         if (state == 1) {                                                  /* ADD */
-            strmap_put(&R.new_recipes, nm, (void *)1);
+            strmap_put(&BK_local.new_recipes, nm, (void *)1);
             ItemStack out;
             if (crafting_recipe_result(idx, &out) && !stack_empty(&out)) toasts_add_recipe(out.id, out.damage);
             stack_free(&out);
@@ -1525,38 +1689,41 @@ void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *id
         int idx = shown[i] - 11;
         if (idx < 0 || idx >= total) continue;
         book_recipe_name(idx, nm, sizeof nm);
-        strmap_put(&R.new_recipes, nm, (void *)1);
+        strmap_put(&BK_local.new_recipes, nm, (void *)1);
     }
     if (state == 2) {   /* drop the locked names so the unlocked count stays right */
         StrMap keep;
         memset(&keep, 0, sizeof keep);
-        for (uint32_t i = 0; i < R.unlocked.cap; i++)
-            if (R.unlocked.keys && R.unlocked.keys[i] && R.unlocked.vals[i]) strmap_put(&keep, R.unlocked.keys[i], R.unlocked.vals[i]);
-        strmap_free(&R.unlocked);
-        R.unlocked = keep;
+        for (uint32_t i = 0; i < BK_local.unlocked.cap; i++)
+            if (BK_local.unlocked.keys && BK_local.unlocked.keys[i] && BK_local.unlocked.vals[i]) strmap_put(&keep, BK_local.unlocked.keys[i], BK_local.unlocked.vals[i]);
+        strmap_free(&BK_local.unlocked);
+        BK_local.unlocked = keep;
     }
 }
 
-Nbt *adv_recipe_book_write(const char *name) {
+static Nbt *book_write(RecipeBookState *bk, const char *name) {
     Nbt *t = nbt_new(TAG_COMPOUND, name);
-    nbt_set_int(t, TAG_BYTE, "isGuiOpen", R.book_gui_open);
-    nbt_set_int(t, TAG_BYTE, "isFilteringCraftable", R.book_filtering);
+    nbt_set_int(t, TAG_BYTE, "isGuiOpen", bk->gui_open);
+    nbt_set_int(t, TAG_BYTE, "isFilteringCraftable", bk->filtering);
     /* getRecipes / getDisplayedRecipes: the set bits in registry order */
     Nbt *rl = nbt_list("recipes", TAG_STRING), *dl = nbt_list("toBeDisplayed", TAG_STRING);
     int total = crafting_recipe_count();
     char nm[160];
     for (int i = 0; i < total; i++) {
         book_recipe_name(i, nm, sizeof nm);
-        if (strmap_get(&R.unlocked, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(rl, s); }
+        if (strmap_get(&bk->unlocked, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(rl, s); }
     }
     for (int i = 0; i < total; i++) {
         book_recipe_name(i, nm, sizeof nm);
-        if (strmap_get(&R.new_recipes, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(dl, s); }
+        if (strmap_get(&bk->new_recipes, nm)) { Nbt *s = nbt_new(TAG_STRING, NULL); s->str = xstrdup(nm); nbt_add(dl, s); }
     }
     nbt_add(t, rl);
     nbt_add(t, dl);
     return t;
 }
+
+Nbt *adv_recipe_book_write(const char *name) { return book_write(&BK_local, name); }
+Nbt *adv_player_recipe_book_write(Player *p, const char *name) { return book_write(book_for(p), name); }
 
 static int book_known_recipe(const char *nm) {
     int total = crafting_recipe_count();
@@ -1565,16 +1732,11 @@ static int book_known_recipe(const char *nm) {
     return 0;
 }
 
-void adv_recipe_book_read(const Nbt *t) {
-    for (uint32_t i = 0; i < R.unlocked.cap; i++) if (R.unlocked.keys && R.unlocked.keys[i]) free(R.unlocked.vals[i]);
-    strmap_free(&R.unlocked);
-    memset(&R.unlocked, 0, sizeof R.unlocked);
-    strmap_free(&R.new_recipes);
-    memset(&R.new_recipes, 0, sizeof R.new_recipes);
-    R.book_gui_open = R.book_filtering = 0;
+static void book_read(RecipeBookState *bk, const Nbt *t) {
+    book_clear(bk);
     if (!t || t->type != TAG_COMPOUND) return;
-    R.book_gui_open = nbt_int(t, "isGuiOpen", 0) != 0;
-    R.book_filtering = nbt_int(t, "isFilteringCraftable", 0) != 0;
+    bk->gui_open = nbt_int(t, "isGuiOpen", 0) != 0;
+    bk->filtering = nbt_int(t, "isFilteringCraftable", 0) != 0;
     char nm[112];
     const Nbt *rl = nbt_get(t, "recipes");
     for (int i = 0; rl && rl->type == TAG_LIST && i < rl->count; i++) {
@@ -1582,7 +1744,7 @@ void adv_recipe_book_read(const Nbt *t) {
         if (s->type != TAG_STRING || !s->str) continue;
         norm_id(s->str, nm, sizeof nm);
         if (!book_known_recipe(nm)) { log_info("Tried to load unrecognized recipe: %s removed now.", nm); continue; }
-        if (!strmap_get(&R.unlocked, nm)) strmap_put(&R.unlocked, nm, xstrdup(nm));   /* unlock */
+        if (!strmap_get(&bk->unlocked, nm)) strmap_put(&bk->unlocked, nm, xstrdup(nm));   /* unlock */
     }
     const Nbt *dl = nbt_get(t, "toBeDisplayed");
     for (int i = 0; dl && dl->type == TAG_LIST && i < dl->count; i++) {
@@ -1590,17 +1752,20 @@ void adv_recipe_book_read(const Nbt *t) {
         if (s->type != TAG_STRING || !s->str) continue;
         norm_id(s->str, nm, sizeof nm);
         if (!book_known_recipe(nm)) { log_info("Tried to load unrecognized recipe: %s removed now.", nm); continue; }
-        strmap_put(&R.new_recipes, nm, (void *)1);   /* markNew */
+        strmap_put(&bk->new_recipes, nm, (void *)1);   /* markNew */
     }
 }
+
+void adv_recipe_book_read(const Nbt *t) { book_read(&BK_local, t); }
+void adv_player_recipe_book_read(Player *p, const Nbt *t) { book_read(book_for(p), t); }
 
 /* ================================================================== trigger dispatch */
 typedef int (*CondTest)(const AdvConditions *c, Player *p, void *ctx);
 
-static int has_listeners(AdvTrigger t) {
+static int has_listeners(const AdvProgress *pr, AdvTrigger t) {
     for (int i = 0; i < R.listener_count[t]; i++) {
         const Listener *l = &R.listeners[t][i];
-        if (!l->a->criteria[l->ci].obtained && !adv_is_done(l->a)) return 1;
+        if (!CRIT(pr, l->a, l->ci) && !is_done(pr, l->a)) return 1;
     }
     return 0;
 }
@@ -1610,11 +1775,12 @@ static void fire(Player *p, AdvTrigger t, CondTest test, void *ctx) {
     advancements_init();
     int n = R.listener_count[t];
     if (n == 0) return;
+    const AdvProgress *pr = progress_for(p);
     Listener *hits = NULL;
     int hit_count = 0;
     for (int i = 0; i < n; i++) {
         const Listener *l = &R.listeners[t][i];
-        if (l->a->criteria[l->ci].obtained || adv_is_done(l->a)) continue;
+        if (CRIT(pr, l->a, l->ci) || is_done(pr, l->a)) continue;
         if (!test(l->a->criteria[l->ci].cond, p, ctx)) continue;
         hits = xrealloc(hits, sizeof(Listener) * (size_t)(hit_count + 1));
         hits[hit_count++] = *l;
@@ -1787,16 +1953,23 @@ void adv_trigger_recipe_unlocked(Player *p, const char *recipe) {
     if (!world_ok(p) || !recipe) return;
     char nm[112];
     norm_id(recipe, nm, sizeof nm);
-    if (!strmap_get(&R.unlocked, nm)) {
-        strmap_put(&R.unlocked, nm, xstrdup(nm));
-        strmap_put(&R.new_recipes, nm, (void *)1);   /* RecipeBookServer.add: markNew */
-        /* NetHandlerPlayClient.handleRecipeBook (ADD): RecipeToast.addOrUpdate with the recipe's output */
+    RecipeBookState *bk = book_for(p);
+    if (!strmap_get(&bk->unlocked, nm)) {
+        strmap_put(&bk->unlocked, nm, xstrdup(nm));
+        strmap_put(&bk->new_recipes, nm, (void *)1);   /* RecipeBookServer.add: markNew */
         register_recipe(nm);
-        for (int i = 0; i < R.recipe_count; i++) {
-            const RecipeInfo *ri = &R.recipes[i];
-            if (strcmp(ri->name, nm)) continue;
-            if (ri->result_id > 0) toasts_add_recipe(ri->result_id, ri->result_data < 0 ? 0 : ri->result_data);
-            break;
+        if (bk == &BK_local) {
+            /* NetHandlerPlayClient.handleRecipeBook (ADD): RecipeToast.addOrUpdate with the recipe's output.
+             * A served player is told with SPacketRecipeBook instead (server_send.c walks pending_new). */
+            for (int i = 0; i < R.recipe_count; i++) {
+                const RecipeInfo *ri = &R.recipes[i];
+                if (strcmp(ri->name, nm)) continue;
+                if (ri->result_id > 0) toasts_add_recipe(ri->result_id, ri->result_data < 0 ? 0 : ri->result_data);
+                break;
+            }
+        } else {
+            bk->pending = xrealloc(bk->pending, sizeof(char *) * (size_t)(bk->pending_count + 1));
+            bk->pending[bk->pending_count++] = xstrdup(nm);
         }
     }
     fire(p, TRIG_RECIPE_UNLOCKED, t_recipe, nm);
@@ -2039,21 +2212,6 @@ void adv_use_end(AdvUseSnapshot *s, int result) {
 }
 
 /* ================================================================== session tick / persistence */
-typedef struct { int x, y, z, levels; } BeaconSeen;
-
-static struct {
-    Player *player;
-    World *world;
-    int dimension;
-    uint32_t inv_hash; int have_inv;
-    uint32_t eff_hash;
-    double last_x, last_y, last_z;
-    int have_nether; double nether_x, nether_y, nether_z;
-    int levitating; double lev_x, lev_y, lev_z; int lev_since;
-    int sleeping;
-    BeaconSeen beacons[64];
-    int beacon_count;
-} S;
 
 static uint32_t mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 
@@ -2086,7 +2244,7 @@ static uint32_t effects_hash(Entity *e) {
     return h;
 }
 
-static void check_beacons(Player *p) {
+static void check_beacons(Player *p, AdvProgress *pr) {
     World *w = p->e.world;
     int pcx = floor_i(p->e.posX) >> 4, pcz = floor_i(p->e.posZ) >> 4;
     for (int cx = pcx - 1; cx <= pcx + 1; cx++)
@@ -2100,11 +2258,11 @@ static void check_beacons(Player *p) {
                 int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", 0), z = (int)nbt_int(t, "z", 0);
                 int levels = (int)nbt_int(t, "Levels", -1);
                 BeaconSeen *b = NULL;
-                for (int k = 0; k < S.beacon_count; k++)
-                    if (S.beacons[k].x == x && S.beacons[k].y == y && S.beacons[k].z == z) b = &S.beacons[k];
+                for (int k = 0; k < pr->beacon_count; k++)
+                    if (pr->beacons[k].x == x && pr->beacons[k].y == y && pr->beacons[k].z == z) b = &pr->beacons[k];
                 if (!b) {
-                    if (S.beacon_count == 64) S.beacon_count = 0;
-                    b = &S.beacons[S.beacon_count++];
+                    if (pr->beacon_count == 64) pr->beacon_count = 0;
+                    b = &pr->beacons[pr->beacon_count++];
                     b->x = x; b->y = y; b->z = z;
                     b->levels = nbt_get(t, "Levels") ? levels : -1;
                     continue;
@@ -2119,38 +2277,44 @@ static void check_beacons(Player *p) {
         }
 }
 
-/* the per-player tracker state (S) starts over for a new player object */
-static void tracker_init(Player *p) {
+/* the per-player tracker half of AdvProgress starts over for a new player object */
+static void tracker_init(AdvProgress *pr, Player *p) {
     Entity *e = &p->e;
-    memset(&S, 0, sizeof S);
-    S.player = p;
-    S.dimension = e->world ? e->world->dimension : 0;
-    S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
-    S.eff_hash = effects_hash(e);
-    S.sleeping = p->sleeping;
+    pr->player = p;
+    pr->dimension = e->world ? e->world->dimension : 0;
+    pr->inv_hash = 0; pr->have_inv = 0;
+    pr->have_nether = 0;
+    pr->levitating = 0;
+    pr->beacon_count = 0;
+    pr->last_x = e->posX; pr->last_y = e->posY; pr->last_z = e->posZ;
+    pr->eff_hash = effects_hash(e);
+    pr->sleeping = p->sleeping;
 }
 
 /* EntityPlayerMP.enteredNetherPosition (saved as "enteredNetherPosition" {x, y, z}) */
 int adv_entered_nether(Player *p, double out[3]) {
-    if (!p || S.player != p || !S.have_nether) return 0;
-    out[0] = S.nether_x; out[1] = S.nether_y; out[2] = S.nether_z;
+    AdvProgress *pr = progress_for(p);
+    if (!p || pr->player != p || !pr->have_nether) return 0;
+    out[0] = pr->nether_x; out[1] = pr->nether_y; out[2] = pr->nether_z;
     return 1;
 }
 
 void adv_set_entered_nether(Player *p, double x, double y, double z) {
     if (!p) return;
-    if (S.player != p) tracker_init(p);
-    S.have_nether = 1;
-    S.nether_x = x; S.nether_y = y; S.nether_z = z;
+    AdvProgress *pr = progress_for(p);
+    if (pr->player != p) tracker_init(pr, p);
+    pr->have_nether = 1;
+    pr->nether_x = x; pr->nether_y = y; pr->nether_z = z;
 }
 
-void advancements_tick(Game *g) {
-    Player *p = g ? g->player : NULL;
-    World *w = g ? g->world : NULL;
-    if (!p || !w || w->is_remote || p->e.world != w) return;
+/* PlayerAdvancements.flushDirty, for one player and its own progress */
+static void tick_player(Player *p, AdvProgress *pr) {
+    World *w = p ? p->e.world : NULL;
+    if (!p || !w || w->is_remote) return;
     advancements_init();
     Entity *e = &p->e;
-    if (S.player != p) tracker_init(p);
+    if (pr->player != p) tracker_init(pr, p);
+#define S (*pr)
     /* PlayerList.transferPlayerToDimension / EntityPlayerMP.changeDimension */
     if (w->dimension != S.dimension) {
         int from = S.dimension, to = w->dimension;
@@ -2175,7 +2339,7 @@ void advancements_tick(Game *g) {
     uint32_t ih = inventory_hash(p);
     if (!S.have_inv || ih != S.inv_hash) { S.have_inv = 1; S.inv_hash = ih; adv_trigger_inventory_changed(p); }
     /* Entity.doBlockCollisions -> onInsideBlock */
-    if (has_listeners(TRIG_ENTER_BLOCK)) {
+    if (has_listeners(pr, TRIG_ENTER_BLOCK)) {
         AABB bb = e->bb;
         int x0 = floor_i(bb.minX + 0.001), y0 = floor_i(bb.minY + 0.001), z0 = floor_i(bb.minZ + 0.001);
         int x1 = floor_i(bb.maxX - 0.001), y1 = floor_i(bb.maxY - 0.001), z1 = floor_i(bb.maxZ - 0.001);
@@ -2186,8 +2350,22 @@ void advancements_tick(Game *g) {
     }
     if (p->sleeping && !S.sleeping) adv_trigger_slept_in_bed(p);
     S.sleeping = p->sleeping;
-    if (e->ticksExisted % 20 == 0 && has_listeners(TRIG_CONSTRUCT_BEACON)) check_beacons(p);
+    if (e->ticksExisted % 20 == 0 && has_listeners(pr, TRIG_CONSTRUCT_BEACON)) check_beacons(p, pr);
     S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
+#undef S
+}
+
+void advancements_tick(Game *g) {
+    Player *p = g ? g->player : NULL;
+    if (!p || !g->world || p->e.world != g->world) return;
+    tick_player(p, &PR_local);
+}
+
+/* the same pass for a player the server serves, run from sv_player_tick */
+void advancements_tick_player(Player *p) {
+    if (!p) return;
+    AdvProgress *pr = progress_for(p);
+    if (pr != &PR_local) tick_player(p, pr);
 }
 
 static int progress_path(Game *g, const char *sub, char *out, size_t n) {
@@ -2204,7 +2382,7 @@ void advancements_load(Game *g) {
     advancements_init();
     adv_reset_progress();
     toasts_clear();
-    memset(&S, 0, sizeof S);
+    memset(&PR_local.player, 0, sizeof PR_local - offsetof(AdvProgress, player));
     char path[1300];
     if (!progress_path(g, "advancements", path, sizeof path)) return;
     size_t len;
@@ -2214,7 +2392,7 @@ void advancements_load(Game *g) {
         log_info("advancements: loaded progress of %d advancements from %s", n, path);
         free(txt);
     }
-    R.dirty = 0;
+    PR_local.dirty = 0;
 }
 
 void advancements_save(Game *g) {
@@ -2225,5 +2403,33 @@ void advancements_save(Game *g) {
     char *json = adv_progress_to_json();
     if (!file_write(path, (const uint8_t *)json, strlen(json))) log_warn("advancements: couldn't save %s", path);
     free(json);
-    R.dirty = 0;
+    PR_local.dirty = 0;
 }
+
+/* ---- PlayerAdvancements of a served player: <world>/advancements/<uuid>.json (advancements.h) ---- */
+int adv_player_load(Player *p, const char *path) {
+    AdvProgress *pr = progress_for(p);
+    if (pr == &PR_local) return 0;
+    advancements_init();
+    progress_clear(pr);
+    tracker_init(pr, p);
+    size_t len;
+    char *txt = (char *)file_read(path, &len);
+    if (!txt) return 0;
+    int n = progress_from_json_of(pr, txt);
+    free(txt);
+    pr->dirty = 0;
+    return n;
+}
+
+int adv_player_save(Player *p, const char *path) {
+    AdvProgress *pr = progress_for(p);
+    if (pr == &PR_local || !R.loaded) return 0;
+    char *json = adv_progress_to_json_of(pr);
+    int ok = file_write(path, (const uint8_t *)json, strlen(json));
+    free(json);
+    pr->dirty = 0;
+    return ok;
+}
+
+int adv_player_dirty(Player *p) { return progress_for(p)->dirty; }

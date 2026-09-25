@@ -11,6 +11,7 @@
  * behaves like vanilla with the unsupported-platform Narrator (NarratorDummy): never active, the option reads
  * "Not available", and toggling it only shows the "Narrator Disabled / Not available" toast. */
 #include "gui_screens.h"
+#include "mods.h"
 #include "net.h"
 #include "commands.h"
 #include "scoreboard.h"
@@ -248,7 +249,19 @@ static void chat_history(ChatData *d, int dir) {
 
 /* GuiScreen.sendChatMessage(msg, addToChat) */
 static void send_message_ex(Game *g, const char *msg, int add_to_history) {
+    char *replaced = NULL;
+    char buf[1100];
     if (add_to_history) add_sent(msg);
+    /* The mods' chat event, for the single-player path - the integrated server has its own call site in
+     * server_play.c for messages that arrive over a connection. A no-op with no mods loaded. */
+    if (msg[0] != '/' && !net_active()) {
+        if (!mods_event_chat(sb_player_name(), msg, &replaced)) return;
+        if (replaced) {
+            snprintf(buf, sizeof buf, "%s", replaced);
+            free(replaced);
+            msg = buf;
+        }
+    }
     if (msg[0] == '/') game_run_command(g, msg);
     else if (net_active()) net_send_chat(msg);
     else if (g->player) {

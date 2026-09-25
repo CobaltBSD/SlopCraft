@@ -18,8 +18,10 @@
 #include "player.h"
 #include "textures.h"
 
-/* model.h BakedModel.display slots (ItemCameraTransforms.TransformType) */
-enum { XFS_GUI = 0, XFS_GROUND = 1, XFS_FIXED = 2, XFS_THIRD_PERSON = 3, XFS_FIRST_PERSON = 4, XFS_HEAD = 5, XFS_NONE = -1 };
+/* model.h BakedModel.display slots (ItemCameraTransforms.TransformType). The two left-hand slots are separate
+ * entries in the model JSON, not the right-hand ones mirrored (ItemCameraTransforms.getTransform). */
+enum { XFS_GUI = 0, XFS_GROUND = 1, XFS_FIXED = 2, XFS_THIRD_PERSON = 3, XFS_FIRST_PERSON = 4, XFS_HEAD = 5,
+       XFS_THIRD_PERSON_LEFT = 6, XFS_FIRST_PERSON_LEFT = 7, XFS_COUNT = 8, XFS_NONE = -1 };
 
 typedef struct RenderMgr {
     World *world;

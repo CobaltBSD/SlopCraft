@@ -113,7 +113,9 @@ static void opt_set_float(Game *g, int opt, float f) {
     case OPT_MIPMAP_LEVELS: {
         int old = g_options.mipmap_levels;
         g_options.mipmap_levels = (int)f;
-        if (old != (int)f) { models_upload_atlas(g_options.mipmap_levels); apply_render_settings(g); }
+        /* GameSettings.setOptionFloatValue: setMipmapLevels then scheduleResourcesRefresh. The level feeds the
+         * Stitcher's padding, so the atlas has to be laid out again, not merely re-uploaded. */
+        if (old != (int)f) { game_refresh_resources(g); apply_render_settings(g); }
         break;
     }
     case OPT_RENDER_DISTANCE: {

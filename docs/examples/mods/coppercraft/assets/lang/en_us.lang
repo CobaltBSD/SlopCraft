@@ -1,0 +1,6 @@
+tile.coppercraft.copper_ore.name=Copper Ore
+item.coppercraft.copper_ingot.name=Copper Ingot
+item.coppercraft.copper_wand.name=Copper Wand
+entity.coppercraft.copper_golem.name=Copper Golem
+container.coppercraft.forge=Copper Forge
+itemGroup.coppercraft=Coppercraft
