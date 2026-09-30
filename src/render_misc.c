@@ -4,6 +4,7 @@
  * RenderMinecart/TntMinecart/MinecartMobSpawner, RenderArmorStand, RenderLightningBolt, RenderLeashKnot,
  * RenderEnderCrystal, RenderEvokerFangs, RenderFish, RenderAreaEffectCloud. GL 1.1 fixed function. */
 #include "render_mobs.h"
+#include "maps.h"
 #include "model_entity_misc.h"
 #include "render_tile.h"
 #include "options.h"
@@ -440,7 +441,7 @@ static void item_frame_render(Entity *e, double d, double d2, double d3, float y
     int hy = ent_int(e, "hanging.y", floor_i(e->posY));
     int hz = ent_int(e, "hanging.z", floor_i(e->posZ + FACE_ZOFF[facing] * 0.46875));
     const ItemStack *st = ent_display_item(e);
-    int is_map = !stack_empty(st) && st->id == 358;
+    int is_map = maps_stack_is_map(st);
     glPushMatrix();
     double d4 = (double)hx - e->posX + d, d5 = (double)hy - e->posY + d2, d6 = (double)hz - e->posZ + d3;
     glTranslated(d4 + 0.5, d5 + 0.5, d6 + 0.5);
@@ -621,7 +622,10 @@ static int minecart_get_pos_offset(World *w, double d, double d2, double d3, dou
 }
 
 /* BlockRendererDispatcher.renderBlockBrightness (MODEL: rotate 90 + baked quads; ENTITYBLOCK_ANIMATED: chest item) */
-static void render_block_brightness(BState st, int packed_light, float alpha) {
+void render_block_brightness_state(BState st, int packed_light, float alpha);
+static void render_block_brightness(BState st, int packed_light, float alpha) { render_block_brightness_state(st, packed_light, alpha); }
+
+void render_block_brightness_state(BState st, int packed_light, float alpha) {
     const Block *b = bs_block(st);
     int rt = b->cls->render_type(b, st);
     glPushMatrix();

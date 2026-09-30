@@ -163,6 +163,7 @@ OBJS = \
 	src/gen_layer.o \
 	src/gen_noise.o \
 	src/gen_overworld.o \
+	src/gen_pool.o \
 	src/gen_structures.o \
 	src/glue.o \
 	src/gui.o \
@@ -199,7 +200,12 @@ OBJS = \
 	src/mobs_passive.o \
 	src/mobs_passive2.o \
 	src/mod_lua.o \
+	src/mod_lua_ext.o \
 	src/mods.o \
+	src/mods_net.o \
+	src/mods_tiles.o \
+	src/mods_models.o \
+	src/mods_draw.o \
 	src/model.o \
 	src/model_entity.o \
 	src/model_entity_hostile.o \
@@ -289,6 +295,7 @@ HDRS = \
 	src/entity_internal.h \
 	src/events.h \
 	src/forge.h \
+	src/forge/forge_internal.h \
 	src/game.h \
 	src/gen.h \
 	src/gen_biome.h \
@@ -304,6 +311,7 @@ HDRS = \
 	src/item.h \
 	src/maps.h \
 	src/mathx.h \
+	src/mod_lua_internal.h \
 	src/mods.h \
 	src/model.h \
 	src/model_entity.h \
@@ -484,19 +492,22 @@ FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; \
 # "make" and "make headless" costs a full rebuild and nothing worse. Set "mode" before expanding this. The plain
 # "exe" target, where the caller passes every macro by hand, is not stamped: the objects are then the caller's.
 # FORGE_FLAGS is part of the stamp for the same reason: "make forge" compiles src/game.c with -DFORGE and a plain
-# build does not, and an object built one way must never survive into the other.
+# build does not, and an object built one way must never survive into the other. So is CFLAGS: an AddressSanitizer
+# build (make CFLAGS='... -fsanitize=address') leaves instrumented objects behind that a plain build would
+# otherwise link as they are, since nothing about them looks out of date.
 #
-# The front-end objects are cleared with shell globs rather than named one by one, and that is not just brevity.
-# A recipe is handed to the shell as one string, and the make bundled with the Windows toolchain truncates that
-# string at 8 kB - at which point the shell reports "unexpected EOF" on a recipe that is perfectly well formed.
-# This macro is expanded inside every front end's recipe, alongside $(OBJS) and $(REQUIRE), and naming twelve
-# object files here was enough on its own to push "make headless" and "make tty" over that limit. Unix make has
-# no such limit; keeping this line short is what keeps the Windows build working. Add a front end's objects to
-# an existing glob where one fits.
+# The objects are cleared with two shell globs rather than named one by one, and that is not just brevity. A
+# recipe is handed to the shell as one string, and the make bundled with the Windows toolchain truncates that
+# string at 8 kB - at which point the shell either reports "unexpected EOF" on a recipe that is perfectly well
+# formed or, worse, runs the part it was given. This macro is expanded inside every front end's recipe alongside
+# $(REQUIRE), and it used to name $(OBJS): once the tree had grown to 150 objects that alone put "make headless"
+# over the limit, cut off the OSFLAGS and EXE of its sub-make, and compiled the client without -Isrc/headless or
+# the library include path ("zlib.h: file not found"). Every object of the tree is src/*.o or src/forge/*.o, so
+# these two globs are all of them, whatever is added later. Unix make has no such limit; keeping this line short
+# is what keeps the Windows build working.
 MODE = mkdir -p build; \
-	mode="$$mode$(FORGE_FLAGS)"; \
-	[ "`cat build/.mode 2>/dev/null`" = "$$mode" ] || \
-	  rm -f $(OBJS) src/platform_*.o src/gl_*.o src/drm_input_*.o src/audio_*.o src/forge/*.o; \
+	mode="$$mode$(FORGE_FLAGS) $(CFLAGS)"; \
+	[ "`cat build/.mode 2>/dev/null`" = "$$mode" ] || rm -f src/*.o src/forge/*.o; \
 	echo "$$mode" > build/.mode
 
 # The tail of every Unix target. The target sets audio_obj, audio_lib, os_flags and os_libs before expanding it;
@@ -970,9 +981,11 @@ build/slopcraft_res.o: src/slopcraft.rc build/slopcraft.ico
 build/slopcraft.ico: tools/gen/mkicon.sh
 	sh tools/gen/mkicon.sh . build/slopcraft.ico
 
-# One line, not three: PLATFORM_OBJ and AUDIO_OBJ are empty until a platform target fills them in, and an empty
+# One line, not four: PLATFORM_OBJ, AUDIO_OBJ and FORGE_OBJ are empty until a target fills them in, and an empty
 # target list is a syntax error.
-$(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ): $(HDRS)
+$(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(FORGE_OBJ): $(HDRS)
+# forge_bridge.c includes the simulated entities' half of the bridge (slopcraft.forge.Sim)
+src/forge/forge_bridge.o: src/forge/forge_sim.inc
 
 .SUFFIXES:
 .SUFFIXES: .c .o
@@ -998,8 +1011,15 @@ forge:
 	[ -f "$$jh/include/jni.h" ] || { echo "make forge: no $$jh/include/jni.h" >&2; exit 1; }; \
 	inc="-I$$jh/include"; \
 	for d in "$$jh/include"/*/; do [ -d "$$d" ] && inc="$$inc -I$$d"; done; \
-	$(MAKE) FORGE_OBJ='src/forge/forge_main.o src/forge/forge_jvm.o' FORGE_FLAGS="-DFORGE $$inc"
-	@$(MAKE) -C java
+	$(MAKE) FORGE_OBJ='src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o' FORGE_FLAGS="-DFORGE $$inc"
+	@if [ -f libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar ] && [ -f tools/mcp/joined.srg ] && \
+	   [ -f tools/forge/forge-1.12.2-14.23.5.2860-universal.jar ] && [ -f tools/forge/forge-1.12.2-14.23.5.2860-sources.jar ]; then \
+	  echo "forge: the vanilla jar, the mappings and Forge's jars are here: building the full shim (java/Makefile, full)"; \
+	  $(MAKE) -C java full full-mods; \
+	else \
+	  echo "forge: building the loader-only shim (the full one needs libraries/, tools/mcp and tools/forge: see java/Makefile)"; \
+	  $(MAKE) -C java; \
+	fi
 
 # The test worlds the headless tests open, under build/testgame/saves. Not part of all, and not something the
 # tests do for themselves as a whole: three of the four are generated here from a pinned seed and generator (a
@@ -1080,6 +1100,10 @@ example-mods:
 	else \
 	  echo "mods: no build/testmods/hellomod.jar yet - run \"make forge\" for the Forge example"; \
 	fi; \
+	if [ -f build/testmods/coppercraft.jar ]; then \
+	  echo "mods: not installing build/testmods/coppercraft.jar: it is the Forge twin of the Lua coppercraft and"; \
+	  echo "mods:   has the same mod id - put it in a game directory of its own (docs/examples/mods/README.md)"; \
+	fi; \
 	echo "mods: start the game and open Mods on the main menu"
 
 # --- installing -----------------------------------------------------------------------------------------------
@@ -1115,7 +1139,7 @@ uninstall:
 
 clean:
 	rm -f $(OBJS)
-	rm -f src/forge/forge_main.o src/forge/forge_jvm.o
+	rm -f src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o
 	rm -f src/platform_x11.o src/platform_win32.o src/platform_headless.o src/gl_null.o
 	rm -f src/platform_tty.o src/gl_soft.o src/gl_egl.o
 	rm -f src/platform_drm.o src/drm_input_evdev.o src/drm_input_wscons.o

@@ -4297,7 +4297,7 @@ static void test_parity_entities(const char *root) {
             clear_inventory(p);
             p->main[0] = stack_make(306, 1, 0);   /* iron helmet */
             p->current_item = 0;
-            res[k] = entity_vt(st)->process_interact(st, pe, 0);
+            res[k] = entity_vt(st)->apply_player_interaction(st, pe, (Vec3d){0.0, 1.8, 0.0}, 0);
             placed[k] = entity_equipment(st, EQ_HEAD)->id == 306 && stack_empty(&p->main[0]);
         }
         CHECK("armor stand DisabledSlots: head bit 4 locks, bit 20 forbids putting in, bit 5 (off hand) does not matter",
@@ -4306,7 +4306,7 @@ static void test_parity_entities(const char *root) {
         Entity *st = entity_summon(w, "armor_stand", 20.5, 100.0, 4.5);
         clear_inventory(p);
         p->main[0] = stack_make(421, 1, 0);   /* name tag: PASS */
-        int nt = entity_vt(st)->process_interact(st, pe, 0);
+        int nt = entity_vt(st)->apply_player_interaction(st, pe, (Vec3d){0.0, 1.8, 0.0}, 0);
         DamageSource ds = ds_player(pe);
         st->invisible = 1;
         int hit_inv = entity_attack_from(st, &ds, 1.0f);

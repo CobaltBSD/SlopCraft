@@ -6,6 +6,7 @@
  * of columns resolved here before a build is queued - so a worker never walks the chunk hash, which chunk_insert
  * rehashes in place, and never enters the generator, whose GenLayer stack has one shared arena. The lifetime half
  * is world_chunk_render_ref and the pending-free list. */
+#include "mods.h"
 #include "world.h"
 #include "dragon_fight.h"
 #include "platform.h"   /* plat_time for the chunk loading budget */
@@ -14,6 +15,7 @@
 #include "blocks_internal.h"
 #include "datafix.h"
 #include <ctype.h>
+#include <limits.h>
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +28,12 @@ void world_update_comparator_output(World *w, int x, int y, int z, const Block *
 void block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
 
 #define SEA_LEVEL 63
-static int light_update_list[32768];
+/* World.lightUpdateBlockList. Vanilla's is a field of each World; here it is scratch, one per thread, because the
+ * client's thread relights its own world (block changes from the server, checkLight on its ticks) while the
+ * integrated server's thread relights the server's - one shared array had the two floods writing into each other's
+ * queue, which could leave wrong light in the world the server saves. Allocated on a thread's first light update. */
+#define LIGHT_UPDATE_CAP 32768
+static __thread int *light_update_list;
 
 /* ------------------------------------------------------------------ world info (level.dat) */
 static void copy_str(char *dst, size_t n, const char *src) { snprintf(dst, n, "%s", src ? src : ""); }
@@ -147,6 +154,239 @@ static Nbt *ensure_game_rules(Nbt *data) {
     return r;
 }
 
+/* ------------------------------------------------------------------ the world's block numbering (FML's id map)
+ * A mod block's id is handed out when the game starts (a Lua mod's from 256 up, a Forge block's by Forge's registry
+ * after those), so it depends on which mods are installed; the chunks store numbers. FML keeps the numbers a world was
+ * saved with in its level.dat - FML/Registries/minecraft:blocks/ids, {K: "mod:name", V: id} - and so does this, in
+ * the same layout (a world saved by Forge is read the same way, and Forge reads ours). The world keeps its own
+ * numbering for good: a chunk is translated to the engine's ids as it loads and back as it saves, so a chunk nobody
+ * visited this session is still right next time. A block the world knows that is not registered now loads as air
+ * and keeps its id reserved, so its blocks come back with the mod in the chunks that were not saved meanwhile; a
+ * block the world has never seen gets its engine id when that is free in the world, the next free one otherwise. A
+ * world with no map (a vanilla one, or one saved before this) is taken to use the engine's ids, as it always was. */
+struct BlockIdMap {
+    int identity;                 /* the world's numbers are the engine's: nothing to translate */
+    uint16_t to_engine[4096];     /* world id -> engine id; 0 (air) for a block not registered now */
+    uint16_t to_world[4096];      /* engine id -> world id */
+    char *name[4096];             /* world id -> "mod:name"; NULL for an id the world does not use */
+};
+
+#define MOD_LIST_HOOKS 4
+static void (*g_mod_list_hooks[MOD_LIST_HOOKS])(Nbt *list);
+void world_add_mod_list_hook(void (*fn)(Nbt *list)) {
+    for (int i = 0; i < MOD_LIST_HOOKS; i++) {
+        if (g_mod_list_hooks[i] == fn) return;
+        if (!g_mod_list_hooks[i]) { g_mod_list_hooks[i] = fn; return; }
+    }
+}
+
+static void block_full_name(const Block *b, char *out, size_t n) {
+    if (strchr(b->name, ':')) snprintf(out, n, "%s", b->name);
+    else snprintf(out, n, "minecraft:%s", b->name);
+}
+
+/* a compound's child, removed and freed (nothing when there is none) */
+static void nbt_drop(Nbt *c, const char *name) {
+    if (!c || c->type != TAG_COMPOUND) return;
+    for (int i = 0; i < c->count; i++) {
+        if (!c->children[i]->name || strcmp(c->children[i]->name, name)) continue;
+        nbt_free(c->children[i]);
+        memmove(&c->children[i], &c->children[i + 1], sizeof c->children[0] * (size_t)(c->count - i - 1));
+        c->count--;
+        return;
+    }
+}
+
+static const Nbt *saved_block_ids(const Nbt *root) {
+    const Nbt *fml = root ? nbt_get(root, "FML") : NULL;
+    const Nbt *regs = fml ? nbt_get(fml, "Registries") : NULL;
+    const Nbt *blocks = regs ? nbt_get(regs, "minecraft:blocks") : NULL;
+    const Nbt *ids = blocks ? nbt_get(blocks, "ids") : NULL;
+    return ids && ids->type == TAG_LIST ? ids : NULL;
+}
+
+void world_block_ids_free(World *w) {
+    if (!w || !w->block_ids) return;
+    for (int i = 0; i < 4096; i++) free(w->block_ids->name[i]);
+    free(w->block_ids);
+    w->block_ids = NULL;
+}
+
+/* the world's map against the blocks registered now: world_open / world_create_with, after level.dat is read */
+static void block_ids_build(World *w) {
+    BlockIdMap *m = xcalloc(1, sizeof *m);
+    const Nbt *ids = saved_block_ids(w->info.raw);
+    uint8_t mapped[4096];           /* engine ids the world already has a number for */
+    char full[256];
+    int moved = 0, missing = 0;
+    memset(mapped, 0, sizeof mapped);
+    for (int i = 0; i < 4096; i++) { m->to_engine[i] = ids ? (uint16_t)(i < 256 ? i : 0) : (uint16_t)i; m->to_world[i] = (uint16_t)i; }
+    /* vanilla's own blocks keep their ids whatever the map says, as FML never moves them */
+    for (int v = 0; ids && v < 256; v++) {
+        if (!BLOCKS[v] || strchr(BLOCKS[v]->name, ':')) continue;
+        block_full_name(BLOCKS[v], full, sizeof full);
+        m->name[v] = xstrdup(full);
+        mapped[v] = 1;
+    }
+    for (int i = 0; ids && i < ids->count; i++) {
+        const Nbt *e = ids->children[i];
+        const char *k = nbt_string(e, "K", NULL);
+        int v = (int)nbt_int(e, "V", -1);
+        if (!k || !k[0] || v < 0 || v >= 4096 || m->name[v]) continue;
+        if (strchr(k, ':')) snprintf(full, sizeof full, "%s", k); else snprintf(full, sizeof full, "minecraft:%s", k);
+        m->name[v] = xstrdup(full);
+        const Block *b = block_by_name(full);
+        if (b && b->id >= 0 && b->id < 4096 && BLOCKS[b->id] == b && !mapped[b->id]) {
+            m->to_engine[v] = (uint16_t)b->id;
+            m->to_world[b->id] = (uint16_t)v;
+            mapped[b->id] = 1;
+            if (b->id != v) moved++;
+        } else {
+            m->to_engine[v] = 0;
+            missing++;
+            log_warn("%s: the world has block %s (id %d), which is not registered now: it loads as air, and its id "
+                     "stays reserved for when the mod is back", w->dir, full, v);
+        }
+    }
+    /* the engine's blocks the world has no number for yet: a new world, or a mod added since it was saved */
+    int next = 256;
+    for (int e = 0; e < 4096; e++) {
+        if (!BLOCKS[e] || (ids && mapped[e])) continue;
+        int v = e;
+        if (m->name[v]) {
+            while (next < 4096 && m->name[next]) next++;
+            if (next >= 4096) { log_warn("%s: no free block id left for %s", w->dir, BLOCKS[e]->name); continue; }
+            v = next;
+            moved++;
+        }
+        block_full_name(BLOCKS[e], full, sizeof full);
+        m->name[v] = xstrdup(full);
+        m->to_engine[v] = (uint16_t)e;
+        m->to_world[e] = (uint16_t)v;
+    }
+    m->identity = !moved && !missing;
+    if (!m->identity)
+        log_info("%s: %d block id(s) of this world differ from the game's and are translated as chunks load and save"
+                 "%s", w->dir, moved + missing, missing ? " (some blocks are missing: see above)" : "");
+    world_block_ids_free(w);
+    w->block_ids = m;
+}
+
+/* the map into level.dat, as FMLContainer.getDataForWriting writes it: ModList, and Registries with this world's
+ * minecraft:blocks (any other registry a Forge save put there is kept as it was) */
+static int cmp_name_entry(const void *a, const void *b) {
+    return strcmp(nbt_string(*(Nbt *const *)a, "K", ""), nbt_string(*(Nbt *const *)b, "K", ""));
+}
+
+static void block_ids_write(World *w, Nbt *root) {
+    const BlockIdMap *m = w->block_ids;
+    if (!m || !root) return;
+    Nbt *fml = nbt_get(root, "FML");
+    if (!fml || fml->type != TAG_COMPOUND) { nbt_drop(root, "FML"); fml = nbt_add(root, nbt_new(TAG_COMPOUND, "FML")); }
+    nbt_drop(fml, "ModList");
+    Nbt *mods = nbt_add(fml, nbt_new(TAG_LIST, "ModList"));
+    mods->list_type = TAG_COMPOUND;
+    Nbt *mc = nbt_add(mods, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_string(mc, "ModId", "minecraft");
+    nbt_set_string(mc, "ModVersion", "1.12.2");
+    for (int i = 0; i < MOD_LIST_HOOKS; i++) if (g_mod_list_hooks[i]) g_mod_list_hooks[i](mods);
+    Nbt *regs = nbt_get(fml, "Registries");
+    if (!regs || regs->type != TAG_COMPOUND) { nbt_drop(fml, "Registries"); regs = nbt_add(fml, nbt_new(TAG_COMPOUND, "Registries")); }
+    nbt_drop(regs, "minecraft:blocks");
+    Nbt *blocks = nbt_add(regs, nbt_new(TAG_COMPOUND, "minecraft:blocks"));
+    Nbt *list = nbt_add(blocks, nbt_new(TAG_LIST, "ids"));
+    list->list_type = TAG_COMPOUND;
+    for (int v = 0; v < 4096; v++) {
+        if (!m->name[v]) continue;
+        Nbt *e = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_string(e, "K", m->name[v]);
+        nbt_set_int(e, TAG_INT, "V", v);
+    }
+    if (list->count > 1) qsort(list->children, (size_t)list->count, sizeof list->children[0], cmp_name_entry);
+    static const char *const LISTS[] = {"aliases", "overrides", "dummied"};
+    for (int i = 0; i < 3; i++) {
+        Nbt *l = nbt_add(blocks, nbt_new(TAG_LIST, LISTS[i]));
+        l->list_type = i == 2 ? TAG_STRING : TAG_COMPOUND;
+    }
+    Nbt *blocked = nbt_add(blocks, nbt_new(TAG_INT_ARRAY, "blocked"));
+    blocked->count = 0;
+    blocked->ints = NULL;
+}
+
+/* one chunk's numbers through a table: the sections (Blocks, Add, Data), a moving piston's block and an enderman's
+ * carried block - the only places a chunk stores a block by number rather than by name */
+static int nib(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
+static void set_nib(uint8_t *a, int i, int v) {
+    int sh = (i & 1) << 2;
+    a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
+}
+
+static void remap_entities(Nbt *list, const uint16_t *t) {
+    for (int i = 0; list && list->type == TAG_LIST && i < list->count; i++) {
+        Nbt *e = list->children[i];
+        const char *id = nbt_string(e, "id", "");
+        if (!strcmp(id, "minecraft:enderman") || !strcmp(id, "Enderman")) {
+            Nbt *c = nbt_get(e, "carried");
+            if (c && (c->type == TAG_SHORT || c->type == TAG_INT) && c->v.i > 0 && c->v.i < 4096) c->v.i = t[c->v.i];
+        }
+        remap_entities(nbt_get(e, "Passengers"), t);
+    }
+}
+
+static void remap_chunk(Nbt *root, const uint16_t *t) {
+    Nbt *lvl = nbt_get(root, "Level");
+    if (!lvl) return;
+    Nbt *secs = nbt_get(lvl, "Sections");
+    for (int i = 0; secs && secs->type == TAG_LIST && i < secs->count; i++) {
+        Nbt *s = secs->children[i];
+        Nbt *blocks = nbt_get(s, "Blocks"), *data = nbt_get(s, "Data"), *add = nbt_get(s, "Add");
+        if (!blocks || blocks->type != TAG_BYTE_ARRAY || blocks->count != 4096) continue;
+        int have_data = data && data->type == TAG_BYTE_ARRAY && data->count == 2048;
+        int have_add = add && add->type == TAG_BYTE_ARRAY && add->count == 2048;
+        uint8_t hi[2048];
+        int any_hi = 0, changed = 0;
+        memset(hi, 0, sizeof hi);
+        for (int k = 0; k < 4096; k++) {
+            int id = blocks->bytes[k] | (have_add ? nib(add->bytes, k) << 8 : 0);
+            int to = t[id];
+            if (to != id) {
+                changed = 1;
+                if (!to && have_data) set_nib(data->bytes, k, 0);   /* a block that is gone: plain air */
+            }
+            blocks->bytes[k] = (uint8_t)(to & 0xFF);
+            if (to >> 8) { set_nib(hi, k, to >> 8); any_hi = 1; }
+        }
+        if (!changed) continue;
+        if (any_hi) {
+            if (!have_add) { add = nbt_add(s, nbt_new(TAG_BYTE_ARRAY, "Add")); add->bytes = xmalloc(2048); add->count = 2048; }
+            memcpy(add->bytes, hi, 2048);
+        } else if (add) {
+            nbt_drop(s, "Add");
+        }
+    }
+    Nbt *tes = nbt_get(lvl, "TileEntities");
+    for (int i = 0; tes && tes->type == TAG_LIST && i < tes->count; i++) {
+        Nbt *te = tes->children[i];
+        const char *id = nbt_string(te, "id", "");
+        if (strcmp(id, "minecraft:piston") && strcmp(id, "Piston")) continue;
+        Nbt *b = nbt_get(te, "blockId");
+        if (b && b->v.i > 0 && b->v.i < 4096) b->v.i = t[b->v.i];
+    }
+    remap_entities(nbt_get(lvl, "Entities"), t);
+}
+
+void world_block_ids_to_engine(World *w, Nbt *chunk) {
+    if (w->block_ids && !w->block_ids->identity) remap_chunk(chunk, w->block_ids->to_engine);
+}
+
+void world_block_ids_to_world(World *w, Nbt *chunk) {
+    if (w->block_ids && !w->block_ids->identity) remap_chunk(chunk, w->block_ids->to_world);
+}
+
+int world_block_id_to_world(const World *w, int engine_id) {
+    return w->block_ids && engine_id >= 0 && engine_id < 4096 ? w->block_ids->to_world[engine_id] : engine_id;
+}
+
 static void info_to_nbt(World *w) {
     WorldInfo *in = &w->info;
     if (!in->raw) {
@@ -186,6 +426,7 @@ static void info_to_nbt(World *w) {
     nbt_add(d, ver);
     in->player = nbt_get(d, "Player");
     in->game_rules = ensure_game_rules(d);
+    block_ids_write(w, in->raw);
 }
 
 /* The file side of SaveHandler.saveWorldInfoWithPlayer, run on the chunk writer thread (vanilla writes level.dat
@@ -327,6 +568,35 @@ static void region_dir(World *w, char *out, size_t n) {
     else snprintf(out, n, "%s/DIM%d/region", w->dir, w->dimension);
 }
 
+/* a chunk world_get_chunk would read rather than generate */
+int world_chunk_on_disk(World *w, int cx, int cz) {
+    if (!w->dir[0]) return 0;
+    char rd[1100];
+    region_dir(w, rd, sizeof rd);
+    return region_chunk_exists(rd, cx, cz);
+}
+
+static void pool_sky_light_map(Chunk *c, int has_sky_light);
+
+/* The server's PlayerChunkMap is about to ask for this chunk (gen_pool.c): a worker generates it, or reads it when
+ * it is saved, in the meantime. */
+void world_prefetch_chunk(World *w, int cx, int cz) {
+    if (!w->generator || world_get_chunk_if_loaded(w, cx, cz)) return;
+    if (w->dir[0]) {
+        char rd[1100];
+        region_dir(w, rd, sizeof rd);
+        if (region_chunk_exists(rd, cx, cz)) {
+            gen_pool_read_fn = region_read_chunk;
+            gen_pool_light_fn = pool_sky_light_map;
+            gen_prefetch_read(w->generator, rd, cx, cz);
+            return;
+        }
+    }
+    gen_pool_light_fn = pool_sky_light_map;
+    gen_pool_set_sky(w->generator, w->has_sky_light);
+    gen_prefetch(w->generator, cx, cz);
+}
+
 static void chunk_free(Chunk *c) {
     for (int i = 0; i < CHUNK_SECTIONS; i++) free(c->sections[i]);
     free(c->light_retry_key);
@@ -335,6 +605,8 @@ static void chunk_free(Chunk *c) {
     nbt_free(c->tile_ticks_nbt);
     free(c);
 }
+
+void world_chunk_free(Chunk *c) { if (c) chunk_free(c); }
 
 /* The chunk mesher builds on worker threads and reads the live chunks through a ChunkCache-style view, exactly as
  * vanilla's RenderChunk does - vanilla's ChunkCache holds Chunk references and the garbage collector keeps them
@@ -401,6 +673,28 @@ void world_stream_counters(int *generated, int *from_disk, double *gen_seconds, 
     g_stream_gen_time = g_stream_disk_time = 0.0;
 }
 
+/* mods.h (mods_models.c): the dynamic mod models of the world being drawn follow its changes */
+void (*g_mods_models_touch_hook)(World *w, int x, int y, int z);
+void (*g_mods_models_chunk_hook)(World *w, struct Chunk *c);
+
+/* mods.h (mods_tiles.c): a chunk's mod tile entities come and go with it; the ticks of the mods' tiles */
+void (*g_mods_tile_chunk_hook)(World *w, struct Chunk *c, int loaded);
+void (*g_mods_tile_tick_hook)(World *w);
+/* mods.h (mods.c): a server chunk is loaded and its neighbourhood populated (the Lua mods' ores it may now get) */
+void (*g_mods_chunk_loaded_hook)(World *w, int cx, int cz);
+
+/* The chunks being generated on this thread (ChunkGenerator.generateChunk, before the chunk is in the world): a mod's
+ * generator that reads the world may ask for the very chunk it is making, which must not start generating it again */
+#define GENERATING_MAX 16
+static __thread struct { World *w; int cx, cz; } g_generating[GENERATING_MAX];
+static __thread int g_generating_depth;
+
+int world_chunk_generating(World *w, int cx, int cz) {
+    for (int i = 0; i < g_generating_depth; i++)
+        if (g_generating[i].w == w && g_generating[i].cx == cx && g_generating[i].cz == cz) return 1;
+    return 0;
+}
+
 Chunk *world_get_chunk(World *w, int cx, int cz) {
     Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
     if (c) return c;
@@ -413,11 +707,16 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
     if (w->dir[0]) {
         char rd[1100];
         region_dir(w, rd, sizeof rd);
-        Nbt *root = region_read_chunk(rd, cx, cz);
+        int read_ahead = 0;
+        Nbt *root = w->generator ? gen_pool_take_read(w->generator, cx, cz, &read_ahead) : NULL;
+        if (!read_ahead) root = region_read_chunk(rd, cx, cz);
         if (root) {
             /* AnvilChunkLoader.loadChunk: fixer.process(FixTypes.CHUNK, nbt); an exception out of the fixer reaches
              * ChunkProviderServer.loadChunkFromFile's catch ("Couldn't load chunk"), which lets the chunk generate */
-            if (datafix_process(DF_CHUNK, root)) c = chunk_from_nbt(w, root, cx, cz);
+            if (datafix_process(DF_CHUNK, root)) {
+                world_block_ids_to_engine(w, root);      /* the world's block numbers -> the engine's */
+                c = chunk_from_nbt(w, root, cx, cz);
+            }
             else log_warn("Couldn't load chunk %d,%d: data fixer exception", cx, cz);
             nbt_free(root);
         }
@@ -430,7 +729,16 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
     if (!c) {
         double t_gen = plat_time();
         if (w->generator) gen_warm_structures(w->generator, w, cx, cz);   /* ChunkGenerator.generateChunk's structure half */
-        c = w->generator ? gen_generate_chunk(w->generator, w, cx, cz) : NULL;
+        if (w->generator && g_generating_depth < GENERATING_MAX) {
+            g_generating[g_generating_depth].w = w;
+            g_generating[g_generating_depth].cx = cx;
+            g_generating[g_generating_depth].cz = cz;
+            g_generating_depth++;
+            c = gen_generate_chunk(w->generator, w, cx, cz);
+            g_generating_depth--;
+        } else {
+            c = w->generator ? gen_generate_chunk(w->generator, w, cx, cz) : NULL;
+        }
         if (c) { g_stream_generated++; g_stream_gen_time += plat_time() - t_gen; }
         if (!c) {
             c = xcalloc(1, sizeof *c);
@@ -449,12 +757,16 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
     for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
     chunk_insert(w, c);
     entities_load_chunk(w, c);
+    if (g_mods_tile_chunk_hook && !generated) g_mods_tile_chunk_hook(w, c, 1);   /* mods_tiles.c: the mods' tiles */
     if (generated) {
-        chunk_generate_height_map(w, c);
-        world_generate_sky_light_map(w, c);
+        /* a chunk from gen_pool.c has had both already, identically, unless this World listens for light changes */
+        if (c->sky_map_ready != 1 + (w->has_sky_light != 0) || w->on_light_change) {
+            chunk_generate_height_map(w, c);
+            world_generate_sky_light_map(w, c);
+        }
         c->is_modified = 1;
     } else {
-        int min = 1 << 30;
+        int min = INT_MAX;
         for (int i = 0; i < 256; i++) if (c->height_map[i] < min) min = c->height_map[i];
         c->height_map_min = min;
         for (int i = 0; i < 256; i++) c->precipitation_height[i] = -999;
@@ -464,6 +776,7 @@ Chunk *world_get_chunk(World *w, int cx, int cz) {
     if (!generated && w->generator) gen_recreate_structures(w->generator, w, cx, cz);
     double t_pop = plat_time();
     if (w->generator) gen_populate_around(w->generator, w, cx, cz);
+    if (w->generator && g_mods_chunk_loaded_hook) g_mods_chunk_loaded_hook(w, cx, cz);
     if (outer) g_stream_pop_time += plat_time() - t_pop;
     /* A chunk saved without biomes (an old save, or one written before its biomes were resolved) needs the GenLayer
      * stack for them. The mesher needs them all before its first build, so resolve them here, inside the budgeted
@@ -504,29 +817,43 @@ static void chunk_save(World *w, Chunk *c) {
     region_dir(w, rd, sizeof rd);
     entities_save_chunk(w, c);
     Nbt *n = chunk_to_nbt(w, c);
+    world_block_ids_to_world(w, n);                      /* back into the world's own numbers */
     if (!region_write_chunk(rd, c->cx, c->cz, n)) log_warn("failed to save chunk %d,%d", c->cx, c->cz);
     nbt_free(n);
     c->is_modified = 0;
 }
 
 void world_unload_chunk(World *w, int cx, int cz) {
-    if (!w->chunk_hash_cap) return;
+    Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
+    if (!c || c->unloading) return;
+    /* The chunk stays in the table while it is written out, as vanilla's stays in loadedChunks until it is saved: a
+     * mod's code run from here (a tile entity's record, an entity's NBT) that reads the world finds it loaded rather
+     * than loading a stale copy of it from disk. Such a read may load other chunks, which can rehash the table, so
+     * the chunk's link is looked up only once all of that is over. */
+    c->unloading = 1;
+    entities_unload_chunk(w, c);
+    if (g_mods_tile_chunk_hook) g_mods_tile_chunk_hook(w, c, 0);   /* the mods' tiles write their records */
+    /* Chunk.needsSaving: chunks holding entities are always rewritten */
+    if (c->is_modified || chunk_has_entities(c)) chunk_save(w, c);
     Chunk **pp = &w->chunk_hash[chunk_hash(cx, cz) & (uint32_t)(w->chunk_hash_cap - 1)];
-    while (*pp) {
-        Chunk *c = *pp;
-        if (c->cx == cx && c->cz == cz) {
-            entities_unload_chunk(w, c);
-            /* Chunk.needsSaving: chunks holding entities are always rewritten */
-            if (c->is_modified || chunk_has_entities(c)) chunk_save(w, c);
-            *pp = c->hash_next;
-            w->chunk_count--;
-            if (w->chunk_last == c) w->chunk_last = NULL;
-            if (w->on_chunk_unload) w->on_chunk_unload(w, cx, cz);
-            chunk_release(w, c);
-            return;
-        }
-        pp = &c->hash_next;
-    }
+    while (*pp && *pp != c) pp = &(*pp)->hash_next;
+    if (!*pp) return;
+    *pp = c->hash_next;
+    w->chunk_count--;
+    if (w->chunk_last == c) w->chunk_last = NULL;
+    if (w->on_chunk_unload) w->on_chunk_unload(w, cx, cz);
+    chunk_release(w, c);
+}
+
+/* Every loaded chunk, as a list taken now: a pass that runs code which may load chunks (saving runs a mod's tile
+ * entity and entity code, which may read the world) walks this rather than the table that load would rehash. */
+static Chunk **chunks_snapshot(World *w, int *count) {
+    Chunk **list = xmalloc(sizeof(Chunk *) * (size_t)(w->chunk_count > 0 ? w->chunk_count : 1));
+    int n = 0;
+    for (int i = 0; i < w->chunk_hash_cap; i++)
+        for (Chunk *c = w->chunk_hash[i]; c && n < w->chunk_count; c = c->hash_next) list[n++] = c;
+    *count = n;
+    return list;
 }
 
 /* ChunkProviderServer.tick: unloads chunks outside the view distance, a limited amount per tick (vanilla takes up
@@ -545,16 +872,18 @@ void world_unload_far_chunks(World *w, int pcx, int pcz, int radius) {
     if (w->unload_cursor >= w->chunk_hash_cap) w->unload_cursor = 0;
     for (int scanned = 0; scanned < w->chunk_hash_cap; scanned++) {
         int i = w->unload_cursor;
-        Chunk *c = w->chunk_hash[i];
-        while (c) {
-            Chunk *next = c->hash_next;
-            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) {
-                world_unload_chunk(w, c->cx, c->cz);
-                /* stop mid-bucket when the budget is spent; the rest of this bucket is next */
-                if (++unloaded >= 100 || plat_time() - t0 >= 0.002) return;
-            }
-            c = next;
+        /* the bucket's far chunks first, then their unloads: an unload runs mods' code, which may load a chunk and
+         * rehash the table under a walk of it */
+        int far[64], nfar = 0;
+        for (Chunk *c = w->chunk_hash[i]; c && nfar < 32; c = c->hash_next)
+            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) { far[nfar * 2] = c->cx; far[nfar * 2 + 1] = c->cz; nfar++; }
+        for (int k = 0; k < nfar; k++) {
+            world_unload_chunk(w, far[k * 2], far[k * 2 + 1]);
+            /* stop mid-bucket when the budget is spent; the rest of this bucket is next */
+            if (++unloaded >= 100 || plat_time() - t0 >= 0.002) return;
         }
+        if (nfar == 32) continue;   /* a bucket longer than the batch: the same bucket again */
+        if (w->unload_cursor >= w->chunk_hash_cap) w->unload_cursor = 0;
         w->unload_cursor = (w->unload_cursor + 1) % w->chunk_hash_cap;
     }
     if (!unloaded) {
@@ -622,11 +951,6 @@ static int chunk_top_filled_segment(const Chunk *c) {
     return 0;
 }
 
-static int nib(const uint8_t *a, int i) { return (a[i >> 1] >> ((i & 1) << 2)) & 15; }
-static void set_nib(uint8_t *a, int i, int v) {
-    int sh = (i & 1) << 2;
-    a[i >> 1] = (uint8_t)((a[i >> 1] & ~(15 << sh)) | ((v & 15) << sh));
-}
 #define SIDX(lx, y, lz) ((((y) & 15) << 8) | ((lz) << 4) | (lx))
 
 static ChunkSection *new_section(World *w, int sy) {
@@ -649,10 +973,12 @@ static void notify_light_set(World *w, int x, int y, int z) {
     if (w->on_light_change) w->on_light_change(w->listener_ctx, x, y, z);
 }
 
-void world_generate_sky_light_map(World *w, Chunk *c) {
+/* Chunk.generateSkylightMap, which ChunkGenerator*.generateChunk runs last. w may be NULL: then nothing is notified
+ * (gen_pool.c runs it on a worker, for a chunk no World holds yet). */
+static void sky_light_map(World *w, Chunk *c, int has_sky_light) {
     c->mod_count++;
     int top = chunk_top_filled_segment(c);
-    c->height_map_min = 1 << 30;
+    c->height_map_min = INT_MAX;   /* Integer.MAX_VALUE: no column has a block */
     for (int lx = 0; lx < 16; lx++) {
         for (int lz = 0; lz < 16; lz++) {
             c->precipitation_height[lx + (lz << 4)] = -999;
@@ -662,7 +988,7 @@ void world_generate_sky_light_map(World *w, Chunk *c) {
                 if (y < c->height_map_min) c->height_map_min = y;
                 break;
             }
-            if (!w->has_sky_light) continue;
+            if (!has_sky_light) continue;
             int light = 15, y = top + 16 - 1;
             do {
                 int op = chunk_light_opacity(c, lx, y, lz);
@@ -674,7 +1000,7 @@ void world_generate_sky_light_map(World *w, Chunk *c) {
                         set_nib(s->sky_light, SIDX(lx, y, lz), light);
                         /* Chunk.generateSkylightMap notifies for every nibble it writes; this runs on live chunks
                          * from chunk_set_state, and without it already-built meshes keep the old sky light */
-                        notify_light_set(w, (c->cx << 4) + lx, y, (c->cz << 4) + lz);
+                        if (w) notify_light_set(w, (c->cx << 4) + lx, y, (c->cz << 4) + lz);
                     }
                 }
             } while (--y > 0 && light > 0);
@@ -683,10 +1009,19 @@ void world_generate_sky_light_map(World *w, Chunk *c) {
     c->is_modified = 1;
 }
 
+void world_generate_sky_light_map(World *w, Chunk *c) { sky_light_map(w, c, w->has_sky_light); }
+
+/* gen_pool.c: a worker runs generateChunk's last step too, and world_get_chunk skips it for such a chunk when the
+ * World it lands in notifies nobody of light changes (the server's worlds) and has the sky light it assumed */
+static void pool_sky_light_map(Chunk *c, int has_sky_light) {
+    sky_light_map(NULL, c, has_sky_light);
+    c->sky_map_ready = (uint8_t)(1 + (has_sky_light != 0));
+}
+
 static void chunk_generate_height_map(World *w, Chunk *c) {
     (void)w;
     int top = chunk_top_filled_segment(c);
-    c->height_map_min = 1 << 30;
+    c->height_map_min = INT_MAX;   /* Integer.MAX_VALUE: no column has a block */
     for (int lx = 0; lx < 16; lx++)
         for (int lz = 0; lz < 16; lz++) {
             c->precipitation_height[lx + (lz << 4)] = -999;
@@ -713,11 +1048,12 @@ static void update_skylight_neighbor_height(World *w, Chunk *c, int x, int z, in
     }
 }
 
-/* Chunk.checkSkylightNeighborHeight */
+/* Chunk.checkSkylightNeighborHeight. ref + 1 wraps as Java's int does: next to a chunk with no blocks at all its
+ * lowest horizon is Integer.MAX_VALUE, and vanilla's MAX_VALUE + 1 goes negative, so nothing is relit there. */
 static void check_skylight_neighbor_height(World *w, Chunk *c, int x, int z, int ref) {
     int h = world_get_height(w, x, z);
     if (h > ref) update_skylight_neighbor_height(w, c, x, z, ref, h + 1);
-    else if (h < ref) update_skylight_neighbor_height(w, c, x, z, h, ref + 1);
+    else if (h < ref) update_skylight_neighbor_height(w, c, x, z, h, (int)((unsigned)ref + 1u));
 }
 
 /* World.getChunksLowestHorizon */
@@ -1069,7 +1405,8 @@ static int get_raw_light(World *w, int x, int y, int z, LightType t) {
 
 static int check_light_for(World *w, LightType t, int x0, int y0, int z0) {
     if (!world_is_area_loaded(w, x0 - 17, y0 - 17, z0 - 17, x0 + 17, y0 + 17, z0 + 17)) return 0;
-    const int cap = (int)(sizeof light_update_list / sizeof light_update_list[0]);
+    const int cap = LIGHT_UPDATE_CAP;
+    if (!light_update_list) light_update_list = xmalloc(sizeof(int) * LIGHT_UPDATE_CAP);
     int head = 0, tail = 0;
     int cur = world_get_light_for(w, t, x0, y0, z0);
     int raw = get_raw_light(w, x0, y0, z0, t);
@@ -1168,6 +1505,11 @@ int world_get_light(World *w, int x, int y, int z, int check_neighbors) {
 float world_get_celestial_angle(World *w, float partial) {
     if (w->dimension == 1) return 0.0f;      /* WorldProviderEnd */
     if (w->dimension == -1) return 0.5f;     /* WorldProviderHell */
+    if (w->dimension != 0 && g_world_mod_dimension_hook) {
+        /* a mod provider whose calculateCelestialAngle keeps the sun still (Twilight Forest's endless dusk) */
+        int fixed = g_world_mod_dimension_hook(w->dimension, WORLD_DIM_CELESTIAL);
+        if (fixed >= 0) return (float)fixed / 1000000.0f;
+    }
     int i = (int)(w->info.world_time % 24000LL);
     float f = ((float)i + partial) / 24000.0f - 0.25f;
     if (f < 0.0f) f += 1.0f;
@@ -1779,7 +2121,11 @@ void world_add_block_event(World *w, int x, int y, int z, const Block *b, int id
 }
 
 /* WorldServer.sendQueuedBlockEvents / fireBlockEvent: events added while a queue runs go to the other queue, which
- * runs next; an event whose block has changed since it was queued is skipped. */
+ * runs next; an event whose block has changed since it was queued is skipped. An event the block accepts goes to
+ * the players within 64 blocks as SPacketBlockAction (g_block_event_hook), which is what opens a chest's lid, plays
+ * a note block's note and moves a piston on their clients. */
+void (*g_block_event_hook)(World *w, int x, int y, int z, int block, int id, int param);
+
 void world_send_queued_block_events(World *w) {
     while (w->block_event_count[w->block_event_index] > 0) {
         int q = w->block_event_index;
@@ -1789,7 +2135,8 @@ void world_send_queued_block_events(World *w) {
             BState s = world_get_state(w, d.x, d.y, d.z);
             if (BS_ID(s) != d.block) continue;
             const Block *b = bs_block(s);
-            b->cls->event_received(b, s, w, d.x, d.y, d.z, d.id, d.param);
+            if (b->cls->event_received(b, s, w, d.x, d.y, d.z, d.id, d.param) && g_block_event_hook)
+                g_block_event_hook(w, d.x, d.y, d.z, d.block, d.id, d.param);
         }
         w->block_event_count[q] = 0;
     }
@@ -1923,12 +2270,31 @@ void world_set_host_player(World *w, const Nbt *player) {
 /* [blocks] loot.c loot_set_world_dir (WorldServer.init's LootTableManager(<dir>/data/loot_tables)), installed by
  * item_init; NULL in programs without the loot code */
 void (*g_world_dir_hook)(const char *save_dir);
+/* WorldProvider.hasSkyLight, isSurfaceWorld and getFogColor by dimension number. The vanilla three are fixed; a mod
+ * dimension's come from its definition (mods.h), which mods.c hands over through the hook - NULL in a build or a
+ * test without the mod layer, where every dimension is a vanilla one. */
+int (*g_world_mod_dimension_hook)(int dimension, int what);
+
+int world_dimension_has_sky(int dimension) {
+    if (dimension == 0) return 1;
+    return g_world_mod_dimension_hook && g_world_mod_dimension_hook(dimension, WORLD_DIM_HAS_SKY) > 0;
+}
+
+int world_dimension_is_surface(int dimension) {
+    if (dimension == 0) return 1;
+    return g_world_mod_dimension_hook && g_world_mod_dimension_hook(dimension, WORLD_DIM_SURFACE) > 0;
+}
+
+int world_dimension_fog_color(int dimension) {
+    return g_world_mod_dimension_hook ? g_world_mod_dimension_hook(dimension, WORLD_DIM_FOG) : -1;
+}
+
 static World *world_alloc(const char *dir, int dimension) {
     World *w = xcalloc(1, sizeof *w);
     snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
     if (w->dir[0] && g_world_dir_hook) g_world_dir_hook(w->dir);   /* [blocks] per-world loot tables */
     w->dimension = dimension;
-    w->has_sky_light = dimension == 0;
+    w->has_sky_light = world_dimension_has_sky(dimension);
     jr_seed(&w->rand, (int64_t)time(NULL));
     w->update_lcg = jr_next_int(&w->rand);
     return w;
@@ -1945,6 +2311,7 @@ World *world_open(const char *dir, int dimension) {
         free(w);
         return NULL;
     }
+    block_ids_build(w);
     /* AnvilSaveHandler.getChunkLoader: new File(worldDir, "DIM-1" / "DIM1").mkdirs() as the dimension is opened.
      * Without it the first chunk save finds no <world>/DIM-1/region to write into. */
     if (dimension != 0 && dir && dir[0]) {
@@ -1965,6 +2332,7 @@ World *world_open(const char *dir, int dimension) {
 World *world_create_with(const char *dir, const char *name, const WorldSettings *ws) {
     dir_create(dir);
     World *w = world_alloc(dir, 0);
+    block_ids_build(w);             /* a new world numbers its blocks as the engine does */
     copy_str(w->info.level_name, sizeof w->info.level_name, name);
     w->info.seed = ws->seed;
     w->info.game_type = ws->game_type;
@@ -1993,13 +2361,16 @@ void world_save_all(World *w) {
      * (MinecraftServer.saveAllWorlds only logs the MinecraftException) */
     if (!world_check_session_lock(w)) return;
     mark_entity_chunks(w);
-    for (int i = 0; i < w->chunk_hash_cap; i++)
-        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next)
-            if (chunk_needs_saving(c)) chunk_save(w, c);
+    int n;
+    Chunk **list = chunks_snapshot(w, &n);
+    for (int i = 0; i < n; i++)
+        if (chunk_needs_saving(list[i])) chunk_save(w, list[i]);
+    free(list);
     dragon_fight_save(w);           /* DragonFightManager state into level.dat */
     save_level_dat(w);
     structs_file_writer = world_write_nbt_file;
     structs_save_data(w->generator, w);     /* WorldServer.saveLevel: mapStorage.saveAllData() (structure starts) */
+    if (g_mods_world_hook) g_mods_world_hook(w, 1);   /* WorldEvent.Save: the mods' saved data */
 }
 
 /* Autosave without the frame hitch of writing every loaded chunk at once: continues where the last call stopped and
@@ -2015,8 +2386,12 @@ int world_save_incremental(World *w, double budget_seconds) {
     double t0 = plat_time();
     int saved = 0;
     while (w->save_cursor < w->chunk_hash_cap) {
-        for (Chunk *c = w->chunk_hash[w->save_cursor]; c; c = c->hash_next)
-            if (chunk_needs_saving(c)) { chunk_save(w, c); saved++; }
+        /* the bucket's chunks, then their saves (a save may run mods' code that loads a chunk: see chunks_snapshot) */
+        Chunk *bucket[64];
+        int n = 0;
+        for (Chunk *c = w->chunk_hash[w->save_cursor]; c && n < 64; c = c->hash_next)
+            if (chunk_needs_saving(c)) bucket[n++] = c;
+        for (int i = 0; i < n; i++) { chunk_save(w, bucket[i]); saved++; }
         w->save_cursor++;
         if (plat_time() - t0 >= budget_seconds) return saved;
     }
@@ -2028,9 +2403,16 @@ int world_save_incremental(World *w, double budget_seconds) {
     return saved;
 }
 
+/* mods.h: a world is going away (the mods' tile entities in it are forgotten); NULL without the mod layer */
+void (*g_mods_world_closed_hook)(World *w);
+/* mods.h: WorldEvent.Load / Save / Unload (0, 1, 2); NULL without the mod layer */
+void (*g_mods_world_hook)(World *w, int what);
+
 void world_close(World *w) {
     if (!w) return;
     world_save_all(w);
+    if (g_mods_world_hook) g_mods_world_hook(w, 2);
+    if (g_mods_world_closed_hook) g_mods_world_closed_hook(w);
     /* chunks_shutdown has stopped the batcher by now (and a program without a renderer never started one), so the
      * chunks whose unload was held over can go too - all of them, since chunks_shutdown dropped every render ref */
     for (int i = 0; i < g_pending_free_count; i++) chunk_free(g_pending_free[i]);
@@ -2045,6 +2427,7 @@ void world_close(World *w) {
     free(w->block_events[1]);
     gen_destroy(w->generator);
     nbt_free(w->info.raw);
+    world_block_ids_free(w);
     region_close_all();
     free(w);
 }

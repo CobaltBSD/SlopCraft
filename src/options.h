@@ -19,6 +19,10 @@ typedef struct KeyBinding {
     int press_time;         /* pending presses (KeyBinding.isPressed consumes one) */
 } KeyBinding;
 
+/* the vanilla bindings, then the ones mods register (options_key_add): Forge's ClientRegistry.registerKeyBinding
+ * and the Lua API's sc.keys.register */
+#define KB_MAX (KB_COUNT + 128)
+
 #define OPT_MAX_PACKS 64
 
 /* TutorialSteps, in enum order */
@@ -69,7 +73,8 @@ typedef struct Options {
     int third_person_view;  /* not saved */
     int show_debug_info, hide_gui, smooth_camera;
     int show_debug_profiler_chart, show_lagometer;   /* Shift+F3 / Alt+F3; not saved */
-    KeyBinding keys[KB_COUNT];
+    KeyBinding keys[KB_MAX];
+    int key_count;             /* KB_COUNT + the mods' bindings */
 } Options;
 
 extern Options g_options;
@@ -88,6 +93,15 @@ void keys_set_state(Options *o, int code, int down);
 int  key_is_pressed(Options *o, KeyBindId k);   /* consumes one press */
 int  key_is_down(const Options *o, KeyBindId k);
 void keys_unpress_all(Options *o);
+/* A mod's key binding: its translation key (the name options.txt saves it under, "key_<name>"), its category's
+ * translation key (a new category is listed after vanilla's, in the order they first appear), and its default
+ * LWJGL key code. owner says who registers it ("forge", "lua:<mod>"): the same owner registering a name again gets
+ * the same index; a binding of the same name from anyone else (vanilla's included) is a binding of its own, as two
+ * KeyBinding objects are, with a warning in the log - the two only share their line in options.txt. Returns its
+ * index into o->keys, or -1 when full. A binding saved in options.txt before the mod registered it is picked up. */
+int  options_key_add(Options *o, const char *name, const char *category, int default_code, const char *owner);
+/* the category's place in the Controls screen: vanilla's seven first, then the mods' (0 = unknown) */
+int  options_key_category_order(const char *category);
 const char *key_display_name(int code);                /* GameSettings.getKeyDisplayString */
 extern const char *(*options_translate)(const char *key);  /* I18n.format for the mouse button names (set by gui.c) */
 

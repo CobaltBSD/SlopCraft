@@ -173,6 +173,18 @@ Screen *screen_structure_block(int x, int y, int z);
  * the owner of structure templates (action 2 save, 3 load, 4 detect size). Returns 1 on success; for load, 0 means
  * "not found" and -1 "prepared" (load_prepare). NULL: every action reports failure. */
 extern int (*g_structure_block_action)(World *w, int x, int y, int z, int action);
+/* The vanilla server's handlers behind those screens, on world w for player p (gui_command.c): MC|AutoCmd,
+ * MC|AdvCmd and MC|Struct. perm_ok is the permission-level half of EntityPlayer.canUseCommandBlock (the creative
+ * half is checked here); reply(ctx, text) is the player's chat. Single player calls them from the screens and the
+ * server from its custom payload handler (server_play.c). */
+void command_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z, const char *command, int track_output,
+                         int mode, int conditional, int automatic, void (*reply)(void *ctx, const char *text), void *ctx);
+void command_minecart_apply(World *w, Player *p, int perm_ok, int entity_id, const char *command, int track_output,
+                            void (*reply)(void *ctx, const char *text), void *ctx);
+void structure_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z, int action, const char *mode,
+                           const char *name, const int pos[3], const int size[3], const char *mirror, const char *rotation,
+                           const char *metadata, int ignore_entities, int show_air, int show_bb, float integrity, int64_t seed,
+                           void (*reply)(void *ctx, const char *text), void *ctx);
 
 /* ---- GuiErrorScreen (gui_menus.c) ---- */
 Screen *screen_error(const char *title, const char *message);

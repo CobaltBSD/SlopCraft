@@ -32,13 +32,15 @@ sc.on("player_join", function(e)
     sc.chat("\194\167a[blockguard] welcome, " .. e.player)
 end)
 
--- Cancellable, and the text can be replaced.
+-- Cancellable, and the text can be replaced. Only on request: a message that starts with "!shout " goes out in
+-- capitals (rewriting every message would be a strange thing for a mod to do to someone's chat).
 sc.on("chat", function(e)
     if e.message == "quiet" then
         e.cancelled = true
         return
     end
-    e.message = e.message:upper()
+    local rest = e.message:match("^!shout (.+)$")
+    if rest then e.message = rest:upper() end
 end)
 
 sc.on("tick", function(e)

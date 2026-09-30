@@ -1,131 +1,474 @@
 \chapter{The Forge compatibility layer}
 \label{ch:forge}
 
-\section{What it is, and what it is not}
+\section{What it is}
 
-SlopCraft's modding interface is the LuaJIT API. Beside it there is an \emph{optional} second one: an embedded Java
-virtual machine that loads Minecraft Forge 1.12.2 mods --- ordinary \texttt{.jar} files out of
-\src{<gamedir>/mods} --- and runs Forge Mod Loader's lifecycle on them. It is compiled in only by
-\flag{make forge}, and by a plain \flag{make} when it finds a JDK to build it with; a build without it is
-byte-for-byte the game it was before. See \emph{Building it, or not} below for why that is a probe and not simply
-always on.
+SlopCraft's own modding interface is the LuaJIT API (chapter~\ref{ch:modding}). Beside it there is an
+\emph{optional} second one: an embedded Java virtual machine that loads Minecraft Forge 1.12.2 mods --- ordinary
+\texttt{.jar} files out of \src{<gamedir>/mods} --- runs Forge Mod Loader's lifecycle on them, and connects what they
+register and override to the engine. It is compiled in by \flag{make forge}, and by a plain \flag{make} when it finds
+a JDK; a build without it is the game it was before.
 
-What works today, and is covered by \src{tests/test\_forge.c}:
+There is one world and one simulation. The engine owns the world, its chunks, its entities, the players, the network
+and every screen; a Forge mod's Java adds behaviour on top. A mod's \java{World} or \java{Entity} object is a view onto
+the engine's, whose methods come back to C, and the mod's own classes --- its blocks, items, mobs, world providers,
+containers and screens --- run as the Java they are.
 
-\begin{itemize}[nosep]
-  \item a JVM started inside the client's own process, found at run time and never linked against, so a
-        \flag{make forge} binary still starts and plays on a machine with no Java at all;
-  \item mod discovery: every \texttt{.jar} and \texttt{.zip} in \src{<gamedir>/mods} is scanned for the
-        \java{@Mod} annotation without loading a class, and \texttt{mcmod.info} supplies the metadata;
-  \item dependency ordering (\texttt{required-after}, \texttt{after}, \texttt{before}, \texttt{*}), with a mod whose
-        required dependency is missing left unloaded;
-  \item construction, \java{@Mod.Instance} and \java{@Mod.Metadata} injection, \java{@SidedProxy} injection and
-        \java{@Mod.EventBusSubscriber} registration;
-  \item the event bus, with priorities, cancellation, generic listeners and per-mod unregistration;
-  \item the lifecycle: construction, pre-initialisation, the registry events, initialisation, inter-mod comms,
-        post-initialisation, load complete;
-  \item per-mod logging through a log4j-shaped \java{Logger} that comes back across JNI into the game's own log;
-  \item containment: a mod that throws is logged with its stack trace and disabled, and the game carries on.
-\end{itemize}
+\section{The two shims}
+\label{sec:forge-shims}
 
-What does \emph{not} work, and this is the larger half:
-
-\begin{quote}
-  \textbf{A mod cannot touch the game.} \java{net.minecraft.block.Block}, \java{Item}, \java{World}, \java{Entity},
-  \java{EntityPlayer}, \java{TileEntity} and the rest either do not exist in the shim or exist as unfinished
-  sketches, and none of them is connected to SlopCraft's C data structures. A mod that registers a block, adds a
-  recipe, spawns an entity, subscribes to a world event or draws anything finds its registrations dropped and its
-  callbacks never called. The layer will load such a mod and run it through its whole lifecycle without the mod
-  having any effect on the game.
-\end{quote}
-
-That is stated this plainly because the intermediate state is the confusing one: the log will say
-\texttt{1 of 1 mod(s) loaded} for a mod that does nothing.
-
-\section{Shim, or real Minecraft?}
-
-There are only two ways to satisfy a Forge mod, and they are not compatible with each other.
-
-\begin{description}[style=nextline,nosep]
-  \item[Run Minecraft's own Java] Start the real \texttt{minecraft-1.12.2-client.jar} under LaunchWrapper with
-        Forge's transformers, exactly as the vanilla launcher does. Every class a mod calls is then the real one and
-        every mod works --- but the thing running the game is Minecraft, not SlopCraft. Two independent worlds, two
-        renderers and two sets of registries would have to be kept in step every tick, which is a harder problem
-        than either engine, and it would need Mojang's jar and Forge's jar present to play at all. This project
-        exists to be a Minecraft client, so this is the one option that defeats the purpose.
-  \item[Impersonate Minecraft's classes] Ship a shim: classes with vanilla's names and signatures whose bodies call
-        into SlopCraft through JNI. The mod links against \java{net.minecraft.block.Block}, and that \java{Block} is
-        a handle on a C block. Nothing of Mojang's is needed, there is one world and one renderer, and the layer can
-        be honest about what it does not implement.
-\end{description}
-
-SlopCraft takes the second, and \src{java/src} is that shim. The cost is that compatibility is exactly as good as
-the shim is complete, and that it never reaches 100\%: a mod that reaches for a field vanilla happens to have, or
-that reflects, or that ships a coremod ASM transformer rewriting vanilla bytecode, is out of reach by construction.
-
-\section{What loading a real mod would take}
-
-In dependency order, with what blocks each step.
+A Forge mod is compiled against Minecraft's and Forge's classes, so whatever runs it has to supply classes with
+those names and signatures. The layer can be built two ways, and the build picks the better one it can.
 
 \begin{description}[style=nextline]
-  \item[1. A JVM in the process.] \emph{Done.} \src{src/forge/forge\_jvm.c} opens \texttt{jvm.dll} or
-        \texttt{libjvm.so} with \texttt{LoadLibrary}/\texttt{dlopen} from a Java home found at run time
-        (\texttt{slopcraft-forge.txt}, then \texttt{JAVA\_HOME}, then \src{tools/jdk-*}, then the system
-        locations) and calls \texttt{JNI\_CreateJavaVM} through a function pointer. Nothing links against
-        \texttt{jvm.lib}. The alternative --- a separate JVM process with an RPC bridge --- was not taken: every
-        block accessor a mod overrides is on the tick path, and a pipe round trip per block is not affordable.
-  \item[2. The classes the mod links against.] \emph{Partly done, and the bottleneck.} A released 1.12.2 mod is
-        compiled against SRG names (\texttt{func\_180495\_p}, \texttt{field\_70170\_p}), so the shim is written with
-        MCP names and reobfuscated by \src{java/tools/Reobf.java} using \src{tools/mcp}. That pipeline works. What
-        is missing is the classes: of the roughly 130 \java{net.minecraft} files in \src{java/src}, the hubs they
-        all need --- \java{Block}, \java{Item}, \java{World}, \java{IBlockAccess}, \java{Entity},
-        \java{EntityPlayer} --- were never written, and \flag{make -C java shim} still reports some 2100 errors.
-        Vanilla 1.12.2 has about 4000 classes; a useful subset is perhaps 300, each of which has to be both
-        signature-accurate and wired to the C side.
-  \item[3. Forge's own jar.] \emph{Not needed, and deliberately so.} The shim reimplements the Forge API rather
-        than loading \texttt{forge-1.12.2-14.23.5.2860-universal.jar}, so no Mojang or Forge file has to be
-        downloaded, and the layer has no licence question. The price is that every Forge class a mod touches has to
-        be written here.
-  \item[4. LaunchWrapper, coremods and transformers.] \emph{Not done, and mostly cannot be.} FML runs mods'
-        \java{IFMLLoadingPlugin} transformers over Minecraft's bytecode before the game starts. There is no
-        Minecraft bytecode here to transform. A transformer that patches a shim class would be patching a stub, and
-        one that patches vanilla is asking for code that does not exist. Mods that need a coremod are out of scope
-        permanently; the annotation is recognised so the layer can say so.
-  \item[5. The FML lifecycle.] \emph{Done} --- see the list at the top of this chapter.
-  \item[6. Registries and the event bus, bridged onto the C side.] \emph{The event bus is done; the registries are
-        not.} \src{slopcraft/forge/Registrar.java} is the seam and it is empty. Bridging it means SlopCraft's block,
-        item, entity, biome and recipe tables --- fixed-size C arrays indexed by numeric id --- growing at run time,
-        keeping a stable id mapping in the save and on the wire, and calling back into Java for every overridden
-        accessor of a modded block. That is an engine change, not a Java one, and it is the real work.
-  \item[7. Rendering.] \emph{Not done, and the hardest.} A mod that draws calls \java{Tessellator},
-        \java{BufferBuilder}, \java{RenderItem}, \java{ModelLoader}, \java{TileEntitySpecialRenderer} and the
-        \java{GlStateManager}, against a specific GL state machine and a specific vertex format, and expects to be
-        called from inside vanilla's render loop at a named point. SlopCraft's renderer has its own structure and
-        its own mesher, and none of those entry points exists. Even with registries bridged, a modded block would
-        be invisible until a model and mesh path exists for it.
+  \item[The loader-only shim (\flag{make -C java})] \src{java/src} alone: FML's discovery, ordering, construction,
+        injection, event bus and lifecycle, written from scratch. It needs nothing but a JDK. A mod loads, runs its
+        whole lifecycle and logs, but cannot touch the game --- \src{java/testmods/hellomod} is that kind of mod, and
+        \src{tests/test\_forge.c} runs it.
+  \item[The full shim (\flag{make -C java full})] Built by \src{java/tools/ShimGen.java} from the real thing: the
+        vanilla 1.12.2 client jar, Forge's binary patches applied to it, Forge's universal jar, all renamed to MCP and
+        SRG names with the mappings in \src{tools/mcp}. Every class is then one of two kinds.
+        \begin{itemize}[nosep]
+          \item \emph{Real.} A class that is pure logic --- blocks, items, materials, sounds, NBT, maths, recipes, loot,
+                models, every registry, every Forge API class, the attribute system, the containers and slots --- goes
+                into the jar as its own bytecode and runs for real. Vanilla's \java{Bootstrap.register} fills Forge's
+                registries exactly as Forge's client does, so \java{Blocks.STONE} is the real stone, and a mod's
+                \java{RegistryEvent.Register<Block>} is fired by Forge's own \java{GameData}.
+          \item \emph{The engine's.} A class whose state is the engine's --- the world and its chunks, entities, tile
+                entities, the server, the network handlers, screens and rendering, sound, FML's own loader --- is
+                generated as source instead, with every member it has in vanilla. The members that matter are written
+                by hand in \src{java/full} (overlaid on \src{java/src}) and reach the engine through
+                \src{src/forge/forge\_bridge.c}; the rest are stubs that link, return a neutral value and log once,
+                by name, the first time a mod reaches them
+                (\texttt{forge: unwired API reached (3): ...}).
+        \end{itemize}
+\end{description}
+
+\flag{make forge} builds the full shim when \src{libraries/} (the vanilla jar and its libraries, as the launcher lays
+them out), \src{tools/mcp} and Forge's two jars in \src{tools/forge} are all present, and the loader-only one
+otherwise, saying which. The full shim contains Mojang's and Forge's bytecode, read from the player's own copies at
+build time; like a Forge installation it is for the machine it was built on, and is not to be redistributed.
+
+\subsection{Coverage}
+
+\emph{Signature} coverage of the full shim is complete by construction: every public and protected class, method and
+field of Forge-patched vanilla and of Forge exists under its SRG name, because the shim is generated from them. A mod
+compiled against Forge links. \emph{Behavioural} coverage is what the numbers below measure; ShimGen writes them to
+\src{build/java/coverage.txt} on every build.
+
+\begin{center}
+\begin{tabular}{lrl}
+  \toprule
+  & count & \\
+  \midrule
+  classes, vanilla (Forge-patched) + Forge & 4752 & \\
+  \quad run as their real bytecode         & 3033 & behave exactly as in Forge \\
+  \quad the engine's, generated            & 1354 & 128 of them partly hand-written \\
+  members of the engine's classes          & 12455 & \\
+  \quad wired to the engine by hand        & 2788 & \\
+  \quad engine-owned enums, real bytecode  & 62 & (their constants, names and lookups) \\
+  \quad stubs, logged when reached         & 8226 & \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+Not every stub is a gap: many are the engine doing the work itself (a mob's \java{onUpdate} is the engine's tick of
+it, and a mod's \java{super.onLivingUpdate()} rightly does nothing). What reaching a stub means is that the call had
+no effect, and the log says which call it was.
+
+\section{What a Forge mod can do}
+
+\src{java/testmods/coppercraft} is an ordinary Forge 1.12.2 mod, written against the real API and not against the
+layer's, and it is the acceptance test for all of the following. Its Lua twin is \src{docs/examples/mods/coppercraft}.
+
+\begin{description}[style=nextline,nosep]
+  \item[Blocks] registered from \java{RegistryEvent.Register<Block>}, at the id Forge's registry gives them, so a
+        block state is the same number on both sides; the Lua mods' blocks are in that registry first, at the ids
+        they already hold (see \emph{Lua mods beside Forge mods} below), so a Forge block takes the next free one. A world keeps the numbers it was saved with, in
+        FML's own layout (see \emph{Block ids in a world} below). Hardness, resistance, light, material and sound come from the
+        block object; the blockstate, block model and textures from the mod's jar. \java{isOpaqueCube} and
+        \java{isFullCube} of the default state say whether the block hides its neighbours' faces and blocks the light
+        (a cable does neither). A block breaks in Forge's sequence, run as the mod's Java: a player's break is
+        \java{PlayerInteractionManager.tryHarvestBlock} after the \java{BreakEvent} --- the tile entity taken first,
+        \java{removedByPlayer} (\java{onBlockHarvested}, the block set to air and so \java{breakBlock}),
+        \java{onPlayerDestroy}, then \java{harvestBlock} with that tile entity and the tool --- and an explosion
+        or \java{World.destroyBlock} (\texttt{/setblock \ldots\ destroy}) calls \java{dropBlockAsItemWithChance}
+        before the block goes. Both drop through \java{getDrops} and the \java{HarvestDropsEvent}, so a machine's
+        inventory, which IndustrialCraft adds to its \java{getDrops}, comes out with it.
+  \item[Items] from \java{Register<Item>}, with their creative tab (a mod's own \java{CreativeTabs} subclass
+        included), stack size, models and textures. \java{onItemUse} and \java{onItemRightClick} run when a player
+        uses one, on the logical side vanilla calls them on, with \java{world.isRemote} to tell them apart. An
+        \java{ItemBlock} places its block.
+  \item[Mobs] from \java{EntityRegistry.registerModEntity}, with a spawn egg in the mod's colours. A mob of a mod's
+        class is \emph{simulated by its own Java object} (\src{java/full/slopcraft/forge/Sim.java},
+        \src{src/forge/forge\_sim.inc}): its \java{onUpdate} is the tick, so its \java{EntityAITasks}, navigator,
+        move / look / jump helpers, targeting, attack code, \java{onLivingUpdate} and \java{updateAITasks} are the
+        mod's and vanilla's own bytecode. \java{Entity}, \java{EntityLivingBase}, \java{EntityLiving} and the player
+        classes are the engine's, with vanilla's bodies copied into them at build time
+        (\src{java/tools/Transplant.java}, the classes in \src{java/tools/transplant-classes.txt}); the AI, monster,
+        boss, projectile and passive packages run for real. The engine entity stays the body and the authority for
+        the world: movement goes through its collision (\java{move}), health, damage, death and loot, fire, air,
+        potions, equipment, riding, tracking and saving are its own, and every virtual a mod overrides
+        (\java{attackEntityFrom}, \java{onDeath}, \java{onDeathUpdate}, \java{knockBack}, \java{fall}, the sounds,
+        \java{canDespawn}, \java{processInteract}, \java{addTrackingPlayer} for a boss bar\ldots) is called from the
+        engine's type through a trampoline. A multi-part mob (\java{IEntityMultiPart}, \java{MultiPartEntityPart}:
+        the hydra's heads and body) gets an engine entity per part, whose box follows the part and whose hits go to
+        \java{attackEntityFromPart}. \java{World.setEntityState}, custom names, silence, gravity, weather and the
+        packets a boss sends (\java{BossInfoServer}, \java{EntityTracker.sendToTracking}) are bridged.
+        \java{RenderingRegistry} is read for the skin: the mod's renderer names its texture through its own
+        \java{getEntityTexture}, and the engine draws the base type's model with it --- unless the renderer is the
+        mod's own \java{RenderLiving} / \java{RenderBiped} with a \java{ModelBase} of its own, which then draws the
+        mob itself (vanilla's \java{RenderLivingBase.doRender}, posed from the engine's body and head yaw, limb swing,
+        swing progress and death time), with its layers: the mod's own and vanilla's --- armour
+        (\java{LayerBipedArmor}, with an item's own \java{getArmorModel} and \java{getArmorTexture}), the held items,
+        the head (a skull or a block), arrows, elytra --- which run as their real bytecode. A mob whose class extends only vanilla's abstract classes runs as the vanilla
+        mob nearest to it: an \java{EntityMob} as a husk, an \java{EntityAnimal} or \java{EntityCreature} as a cow, an
+        \java{EntityFlying} as a vex, an ambient creature as a bat. The entity is named by its
+        \texttt{entity.<name>.name} key, as Forge names it, and its capabilities (\java{AttachCapabilitiesEvent}) are
+        kept on it and saved with it.
+  \item[Entities of their own kind] A class that extends \java{Entity} itself --- IndustrialCraft's dynamite,
+        industrial TNT, nuke, mining-laser beam and boats --- is a kind of its own in the engine: its
+        \java{onUpdate} runs on both sides, \java{World.spawnEntity} spawns it and the tracker sends it to the
+        clients (with \java{registerModEntity}'s tracking range and rate), its \java{Render} draws it
+        (recorded, as below), \java{writeEntityToNBT} saves it, its data manager is kept in step between the sides,
+        and a player hits it (\java{attackEntityFrom}), right-clicks it (\java{processInitialInteract}) and rides it
+        (\java{startRiding}, with the rider's steering in \java{moveForward} / \java{moveStrafing}).
+  \item[Block states and behaviour] A block whose \java{getStateFromMeta} gives more than one state keeps its
+        metadata in the world, as vanilla stores it, and the mod's \java{getStateFromMeta} / \java{getMetaFromState}
+        stay the mapping to its properties. The methods of \java{Block} a mod overrides --- \java{onBlockActivated},
+        \java{neighborChanged}, \java{updateTick}, \java{randomTick}, \java{randomDisplayTick},
+        \java{onEntityCollision}, \java{onEntityWalk}, \java{onBlockAdded}, \java{breakBlock},
+        \java{onBlockClicked}, \java{onBlockPlacedBy}, \java{getStateForPlacement}, \java{getWeakPower} and
+        \java{getStrongPower} --- are called by the engine's block class at the points vanilla calls them
+        (\src{java/full/slopcraft/forge/Blocks.java}); which ones a class overrides is worked out once, so a block
+        that overrides nothing is never called.
+  \item[Tile entities] from \java{GameRegistry.registerTileEntity} and \java{Block.createTileEntity}: the object is
+        the mod's, loaded from the chunk's NBT and saved into it, ticked when it is \java{ITickable} and still on the
+        world's \java{tickableTileEntities} (a tile entity that takes itself off on one side is not ticked there), sent to clients
+        with \java{getUpdateTag} / \java{getUpdatePacket}, and drawn by its \java{TileEntitySpecialRenderer}. A vanilla
+        tile entity a mod asks the server's \java{World} for (a structure's chest and its loot table, a mob spawner's
+        mob, the chest an IndustrialCraft machine exports into) is vanilla's class made from the engine's record.
+        A container's items are the record's, live: its item list is replaced by one over the engine's slots, so
+        what its \java{IInventory} or \java{IItemHandler} capability (a double chest's both halves, a furnace's
+        or a hopper's sides) moves is there at once for the engine's hoppers, comparators and windows. Anything
+        else the mod changes (a loot table, a spawner's mob, a cook time) is written back into the record at the
+        end of the tick --- only what the mod changed, so the engine's own ticking of it meanwhile is kept.
+        \java{ChunkWatchEvent} says when a player starts and stops watching a chunk, which is when IndustrialCraft
+        sends its machines' and cables' own fields; \texttt{/setblock}, \texttt{/fill} and \texttt{/clone} with a
+        tag and \texttt{/blockdata} read into the live object (\java{readFromNBT}), and \texttt{/blockdata} merges
+        into what \java{writeToNBT} says now.
+  \item[Dimensions] from \java{DimensionType.register} and \java{DimensionManager.registerDimension}. The mod's
+        \java{WorldProvider} answers at registration: \java{hasSkyLight}, \java{isSurfaceWorld} (the sky, sun and
+        clouds), \java{getFogColor}, \java{canRespawnHere} and its chunk generator --- vanilla's (the engine's own
+        port, with the mod's flat preset) or the mod's own \java{IChunkGenerator}, whose \java{generateChunk} fills a
+        \java{ChunkPrimer} (or a primer class of its own, or the \java{Chunk}'s sections it fills itself) the engine
+        turns into the chunk, and whose \java{populate} decorates through the \java{World}; a mod's structures
+        (\java{MapGenStructure}, its starts and components) run as their real code, and
+        \java{WorldServer.getChunkProvider().chunkGenerator} is that same generator. A mod's biomes are the engine's
+        too (name, climate, water colour and their own grass and foliage colours), so its snow, rain and tints follow
+        them. \java{Entity.changeDimension} travels, with the coordinates scaled by the providers' movement
+        factors and the player placed by vanilla's teleporter; \java{changeDimension(dim, teleporter)} lets a mod's
+        own \java{ITeleporter} (or \java{Teleporter} subclass) place the player instead. A mod that moves an entity
+        by hand, as vanilla's \java{PlayerList.transferPlayerToDimension} does it --- \java{removeEntity} from one
+        world, \java{spawnEntity} in the other, where it put the entity itself (IndustrialCraft's teleporter) ---
+        moves it the same way, and an entity that is not a player arrives as vanilla's copy of it, read from its saved
+        compound. \java{MinecraftServer.getWorld} and \java{DimensionManager.initDimension} open a dimension nobody
+        is in yet, as vanilla has the Nether and the End loaded from the start.
+  \item[Drawing] \java{RenderWorldLastEvent}, \java{RenderGameOverlayEvent} and a
+        \java{TileEntitySpecialRenderer} draw through \java{GlStateManager}, \java{Tessellator} and
+        \java{FontRenderer}, which record what they are asked to draw (\src{java/full/slopcraft/forge/client/Draw.java});
+        the engine replays the recording in the frame. \java{TextureStitchEvent} sprites go into the engine's atlas:
+        a png of the mod's, animated as its \texttt{.mcmeta} says, or a sprite with a loader of its own
+        (\java{hasCustomLoader} / \java{load}: one it cuts out of a sheet, or Twilight Forest's molten metals, made
+        from the frames of the sprites it names in \java{getDependencies}, which are loaded first), with all its
+        frames. The atlas is stitched and the models baked once, after the mods' post-initialisation. A mod's blockstate and model JSON is loaded by Forge's
+        own \java{ModelLoader} code (its blockstate format with \texttt{forge\_marker}: defaults, retextured and weighted
+        variants, submodels; an item's model through its custom locations, mesh definition or its blockstate's
+        \texttt{inventory} variant), and the models a mod bakes in \java{ModelBakeEvent}
+        --- static per state, or per position for a block whose model follows its actual or extended state --- are
+        the ones the engine draws. A model that places itself per perspective (\java{handlePerspective}) is held and
+        shown as it asks, and the colour handlers of \java{BlockColors} and \java{ItemColors} tint a mod's quads with
+        what they answer for each state and item subtype --- and for each position, when the handler reads the world
+        (a painted cable's tile entity). An item whose model is \texttt{builtin/entity} is drawn by its
+        \java{TileEntityItemStackRenderer} (IndustrialCraft's shields), or by the \java{TileEntitySpecialRenderer} of
+        the tile entity \java{ForgeHooksClient.registerTESRItemStack} names for it (Twilight Forest's firefly, cicada
+        and moonworm), in the hand, the inventory, on the ground, on an item frame and held by a mob; as in Forge, the
+        item's model is asked for its perspective first, so a renderer that draws from what its model remembered
+        (Twilight Forest's trophies) draws the right one. A tile entity's data from the server reaches the client's
+        object as vanilla's \java{NetHandlerPlayClient} passes it (a skull's with \java{readFromNBT}). A mod's own
+        \java{Particle}s added through \java{ParticleManager} tick and draw.
+  \item[Dimensions' skies] A mod provider's sky is asked every frame, as vanilla's \java{EntityRenderer} and
+        \java{RenderGlobal} ask it (\src{java/full/slopcraft/forge/client/Sky.java}, \src{src/mods\_draw.c}): its
+        \java{getSkyColor}, \java{getFogColor}, sunrise glow, stars, cloud height, horizon and void fog, a sun that
+        stands still (Twilight Forest's dusk), and its own \java{IRenderHandler}s for the sky, the weather and the
+        clouds, which draw instead of the engine's (vanilla's sky and star display lists are there for them to call).
+        Forge's fog events are posted in every dimension where Forge posts them: \java{FogColors},
+        \java{FogDensity} and \java{RenderFogEvent}, whose \java{GlStateManager.setFog} calls set the engine's fog.
+        \java{WorldProvider.getMusicType} is the dimension's music, and a mod's \texttt{sounds.json} is read with
+        vanilla's.
+  \item[Maps] A mod's \java{ItemMap} (Twilight Forest's magic and maze maps) sends its data from the player's
+        inventory as vanilla's \java{EntityPlayerMP} has it do (\java{createMapDataPacket}, in the mod's own packet),
+        and is drawn as a filled map is, in the hand and on an item frame, from the item's own client
+        \java{MapData}, its decorations that draw themselves (\java{MapDecoration.render}) included
+        (\src{java/full/slopcraft/forge/client/Maps.java}).
+  \item[Item behaviour] A mod's item answers for itself where vanilla asks it: its name and subtypes in the creative tabs
+        (\java{getItemStackDisplayName}, \java{getSubItems} with damage and NBT), its tooltip
+        (\java{addInformation}, then \java{ItemTooltipEvent} --- an electric tool's charge), its bar
+        (\java{showDurabilityBar}), how fast it mines and what it harvests (\java{getDestroySpeed}, the tool classes
+        and levels), \java{onItemUseFirst} before the block's activation, and its tick in the inventory
+        (\java{onUpdate}, \java{onArmorTick}); what the item's code changes in the stack is written back.
+  \item[Recipes and world generation] The engine's crafting grids ask Forge's recipe registry when none of their
+        own recipes matches (\java{CraftingManager.findMatchingRecipe}, then the recipe's \java{getCraftingResult}
+        and \java{getRemainingItems}); a furnace asks \java{FurnaceRecipes} and the fuel handlers; and every chunk's
+        populate ends with \java{GameRegistry.generateWorld}, so a mod's \java{IWorldGenerator} places its ores and
+        trees, seeded as Forge seeds them (\src{java/full/slopcraft/forge/Recipes.java}, \java{Worldgen}). As on
+        a \java{WorldServer}, reading a block of a chunk that is not loaded loads or generates it, so a tree at the
+        edge of the generated area grows over real terrain; IndustrialCraft's ores and rubber trees come out block for
+        block as its code places them under Forge. The engine's own generator, populating the chunks around them
+        later, reads a Forge block as vanilla's reads any block: by its exact \java{Material}, its light opacity and
+        Forge's \java{isWood}, so a neighbour's oak does not grow its leaves into a rubber tree's trunk, a lava lake's
+        rim turns an ore to stone, and snow settles on rubber leaves. \java{World.getSeaLevel}, from which
+        \java{WorldProvider.getAverageGroundLevel} and so IndustrialCraft's ore heights follow, is the generator's.
+        The generators run in \java{GameRegistry}'s own order (by weight), each with its mod as the active container,
+        in every dimension --- the Nether, the End and a mod's own, as under Forge --- and they are handed the
+        dimension's real \java{IChunkGenerator} and \java{IChunkProvider}: for a dimension the engine generates,
+        vanilla's generator class stands for the engine's (\java{EngineGenerator}: \java{generateChunk},
+        \java{populate}, the structure queries). \java{World.getBiome} answers a mod's biome (Twilight Forest's), and
+        for a column not loaded yet asks the mod's \java{BiomeProvider}, as \java{World.getBiomeForCoordsBody} does.
+        The Lua mods' ores (\texttt{sc.worldgen.ore}), which have no place in a Forge installation, come last: a
+        chunk's veins wait until it and its eight neighbours are populated, so they take only the stone every other
+        generator left, and a world with the Lua mods is the same block for block as one without them but for their
+        ore. Reading an unloaded chunk during a populate loads it, as on a \java{WorldServer}; a populate that
+        starts inside another is logged as Forge logs it (\texttt{<mod> loaded a new chunk [x, z] in dimension ...
+        causing cascading worldgen lag}, per \texttt{config/forge.cfg}'s \texttt{logCascadingWorldGeneration}), a
+        chunk being generated is never asked to generate again, a cascade deeper than 32 populates finishes after the
+        outermost one instead of exhausting the stack, and a chunk being unloaded or saved stays readable until it is
+        written out.
+  \item[Terrain events] The engine's overworld, Nether, End and flat generators post Forge's terrain events where
+        Forge's patches to vanilla's post them (\src{java/full/slopcraft/forge/TerrainEvents.java}):
+        \java{PopulateChunkEvent.Pre}, \java{Post} and \java{Populate}; \java{DecorateBiomeEvent.Pre}, \java{Post}
+        and \java{Decorate} (the decorator's and the biome classes' own); \java{OreGenEvent.Pre}, \java{Post} and
+        \java{GenerateMinable} (the Nether's quartz, the mountains' emeralds and silverfish stone included);
+        \java{ChunkGeneratorEvent.ReplaceBiomeBlocks} and \java{InitNoiseField}; \java{InitMapGenEvent};
+        \java{SaplingGrowTreeEvent}; and \java{BiomeEvent}'s grass, foliage and water colours. A \java{DENY} skips
+        the feature and its draws from the Random, a handler's draws from the event's Random are the generator's
+        own, a replaced primer, noise field or colour is used, and a map generator a handler puts in place of
+        vanilla's (\java{InitMapGenEvent.setNewGen}) carves or builds with the mod's object. \texttt{fixVanillaCascading}
+        moves the two features Forge moves. An event nobody listens to is not made at all.
+  \item[Fluids] A Forge fluid block (\java{BlockFluidBase}, \java{BlockFluidClassic}, \java{BlockFluidFinite}) and
+        a mod's \java{BlockLiquid} subclass carry their \java{Material}, so a fluid of water's material is water to
+        the engine; its \java{level} is vanilla's \java{BlockLiquid.LEVEL} wherever vanilla's code reads it
+        (\java{IProperty.equals}), it has no collision box and a ray stops only at a source when it looks for one.
+        A \java{BlockFluidBase} flows by its own code (its scheduled ticks), says how full it is
+        (\java{getFilledPercentage}, which \java{ForgeHooks.isInsideOfMaterial} asks) and pushes what swims in it
+        (\java{modifyAcceleration}); a \java{BlockLiquid} subclass is drawn and flows as vanilla's liquids. Buckets post
+        \java{FillBucketEvent}, and the universal bucket (\java{FluidRegistry.enableUniversalBucket}) is registered
+        and picks a Forge fluid up. Bone meal posts \java{BonemealEvent} and grows a mod's \java{IGrowable}
+        (IndustrialCraft's rubber sapling).
+  \item[Sound] \java{SoundHandler.playSound} plays a sound event through the engine's mixer, and a mod that drives
+        paulscode's \java{SoundSystem} itself --- IndustrialCraft's machine loops and its positional sources --- is
+        heard through the same mixer: its sources start, move, change volume and stop.
+  \item[Networking] \java{NetworkRegistry.newChannel}, \java{SimpleNetworkWrapper} and \java{FMLEventChannel} are
+        real plugin channels on the connection, with FML's targets (a player, all, a dimension, a point in range,
+        the players tracking a point or an entity), so a message crosses to another machine as it would between two
+        Forge instances.
+  \item[Key bindings] \java{ClientRegistry.registerKeyBinding} puts the binding in the controls screen, saved with the
+        options; \java{isPressed}, \java{isKeyDown} and \java{KeyInputEvent} work.
+  \item[Coremods] A jar whose manifest names an \java{FMLCorePlugin} is loaded first: its \java{IFMLLoadingPlugin}
+        is made and given FML's data, and its \java{IClassTransformer}s are registered with the game class loader
+        (\java{LaunchClassLoader}, the JVM's system loader here), so every class the game defines passes through
+        them --- Forge's, vanilla's, the layer's and every mod's. ASM's tree, commons and util packages, which
+        transformers are written against, are repackaged out of the JDK at build time
+        (\src{java/tools/AsmFromJdk.java}). What a transformer cannot reach is the engine's half of vanilla, which
+        is C. \src{java/testmods/coretest} is the smallest coremod that proves the path.
+  \item[Screens] from \java{IGuiHandler} and \java{EntityPlayer.openGui}, both halves, and from a mod that opens
+        its containers the way vanilla's own blocks do (\java{getNextWindowId}, its own packet, \java{addListener});
+        \java{GuiOpenEvent} for the game's own screens, and a mod's config screen from the Mods screen: see below.
+  \item[Resource packs and languages] A pack a mod adds to \java{Minecraft.defaultResourcePacks} (IndustrialCraft's
+        addon packs, a \java{FolderResourcePack} or \java{FileResourcePack}) is read before the mods' own jars, as
+        vanilla orders them: its textures, models, sounds and \texttt{.lang} lines replace the jar's.
+        \java{Minecraft.refreshResources} after start-up reloads everything at the next tick, as F3+T does.
+        \java{LanguageMap.inject} puts a mod's own lines into the engine's table, where they stay through a reload,
+        and Forge's own language file (its config screens' strings) is in the table from the start.
+  \item[Entity overrides] A mod entity of a kind of its own that overrides \java{attackEntityFrom} or
+        \java{updateFallState} is asked, as vanilla asks it, instead of the engine's own handling (IndustrialCraft's
+        carbon boat, which breaks into its own item); \java{RenderGlobal.loadRenderers}
+        rebuilds the chunk meshes, and \java{EntityPlayerSP.getStatFileWriter} reads the engine's statistics.
+  \item[Sides and players] \java{getEffectiveSide} is per thread, as Forge's is: the game's thread is the client and
+        the integrated server's thread the server, each call into a mod from the engine says which it is on, and one
+        side's calls cannot change the other's answer mid-call. A player's UUID is its profile's on both sides (a
+        single player world's saved one on the server, which the client's own player then reports too), so a mod
+        that compares the client's player with the server's --- IndustrialCraft's request for a tile entity's fields
+        --- finds them the same.
+  \item[Everything that is pure logic] --- the event bus, configuration (\java{@Config}), capabilities, NBT, the
+        registries of sounds, potions, enchantments, biomes and villager professions, the ore dictionary, loot
+        tables, recipes as objects --- is Forge's own code and behaves as it does in Forge. The views onto the
+        engine's world and entities (\java{World}, \java{WorldInfo}, \java{GameRules}, \java{Entity},
+        \java{EntityLivingBase}, \java{EntityPlayer}) answer what mods ask most --- light and heights, biomes,
+        entities in a box, sounds, particles, block events, items and experience orbs spawned, potions, food,
+        abilities, \java{canPlayerEdit} --- from the engine's state.
+\end{description}
+
+\subsection{Block ids in a world}
+\label{sec:forge-block-ids}
+
+A mod block's number is handed out as the game starts --- the Lua mods' from 256 up, then Forge's registry's, which
+also takes the ids vanilla leaves free (253 and 254) --- so it depends on which mods are installed, and a chunk stores
+its blocks by number. As FML does, a world keeps its own numbering: \src{level.dat} holds
+\texttt{FML/Registries/minecraft:blocks/ids}, a list of \texttt{\{K: "mod:name", V: id\}} for every block, beside
+FML's \texttt{ModList} (\src{src/world.c}). When the world opens, that map is matched by name against the blocks
+registered now, and each chunk is translated from the world's numbers into the game's as it loads and back as it
+saves --- its sections, a moving piston's block and an enderman's carried block, the only places a chunk stores a
+block by number. So a chunk nobody visits in a session is still right the next time, whatever was installed
+meanwhile.
+
+\begin{itemize}[nosep]
+  \item A block the world knows that is not registered now loads as air, with one warning in the log per block.
+        Its id stays reserved in the map, so if the mod comes back its blocks reappear in every chunk that was not
+        saved while it was gone (a chunk that was saved meanwhile holds air there).
+  \item A block the world has never seen (a new world, a mod added since) is numbered with its current id when
+        that is free in the world, and with the next free one above 255 otherwise.
+  \item Vanilla's blocks keep their ids, as FML never moves them.
+  \item A world with no map --- a vanilla one, or one saved before SlopCraft wrote maps --- is taken to use the
+        game's current ids, as it always was, and is given a map the first time it is saved.
+  \item A world saved by Forge itself is read the same way, and the map SlopCraft writes is in the layout Forge
+        reads; to Forge a Lua mod's blocks are blocks of a mod it does not have.
+\end{itemize}
+
+Nothing on the Java side has to follow the world's numbers: during a session a Forge block's engine id is its id in
+Forge's registry, and only the files on disk use the world's.
+
+\subsection{Lua mods beside Forge mods}
+\label{sec:forge-lua}
+
+The Lua mods load first (chapter~\ref{ch:modding}), and the layer shows the Forge mods what they registered
+(\src{java/full/slopcraft/forge/Registrar.java}, \texttt{engineThings}; \src{src/forge/forge\_ext.c},
+\texttt{n\_lua\_registry}):
+
+\begin{description}[style=nextline,nosep]
+  \item[Blocks and items] Each Lua block goes into Forge's block registry at the engine id it holds, and each Lua
+        item into the item registry, as stand-ins of the same names (\src{EngineThings.java}): a Forge mod's machine,
+        crafting grid or inventory can then hold a Lua mod's stack --- it crosses as NBT, by name, like every stack
+        --- and its code reads a Lua block in the world as that block rather than as air. The stand-ins carry the
+        material, hardness, light, drop and stack size the Lua mod gave; the engine still draws, ticks and names
+        them, and the layer never hands them back to the engine as a Forge mod's.
+  \item[The ore dictionary] is one: the Lua mods' names go into Forge's \java{OreDictionary} as the layer starts
+        (and each one added later, from a \texttt{ready} handler, as it is made), and Forge's --- vanilla's and every
+        Forge mod's --- into the engine's once the Forge mods have loaded. A recipe of either kind that names an ore
+        takes the other's items: IndustrialCraft's cable from a Lua mod's \texttt{ingotCopper}, a Lua recipe for
+        \texttt{ore:ingotCopper} from IndustrialCraft's ingot, a macerator fed a Lua mod's \texttt{oreCopper}.
+  \item[Smelting] The Lua mods' smelting recipes go into \java{FurnaceRecipes} after the Forge mods' own (a Forge
+        recipe for the same input stays), so a Forge mod's furnace --- IndustrialCraft's electric furnace --- smelts
+        a Lua mod's ore; the engine's furnace asks both.
+  \item[Crafting] Each Lua mod's crafting recipe stands in Forge's recipe registry as an \java{IRecipe} of its own
+        (an \java{IShapedRecipe} when shaped), named after its result, with its ingredients (an \texttt{ore:} one as
+        an \java{OreIngredient}) and output: \java{CraftingManager.findMatchingRecipe}, a Forge mod's crafting
+        machine and a recipe viewer find it. Matching and the result are the engine's, for that recipe.
+  \item[Hoppers] A hopper puts into and pulls from a Forge tile entity's \java{IItemHandler}, as Forge's
+        \java{VanillaInventoryCodeHooks} does (\src{src/tile\_tick.c}, \texttt{ModTileProvider.item\_*}): a machine
+        can be fed, and emptied, whatever front end's items the hopper holds. A dropper facing one offers it its
+        item (\java{dropperInsertHook}: taken or not, nothing is dropped), and a hopper minecart under one pulls
+        from it (\java{extractHook}).
+  \item[Key bindings] A binding is its front end's: a Lua and a Forge binding of the same name (or one named like
+        vanilla's) are two bindings with two handles, as two \java{KeyBinding} objects are, and the log says they
+        share their line in \texttt{options.txt}.
+  \item[Mobs] A Lua mod's mob has no class of its own; its view in Java is of the vanilla type it starts from, so a
+        Forge mod's \java{LivingHurtEvent} handler, or its search for the entities in a box, sees it.
+  \item[Ids] A Forge mod with a Lua mod's id is not loaded (FML refuses two mods of one id; every name each
+        registers would be the other's). The Lua mods' dimension ids are taken in \java{DimensionManager}: a Forge
+        mod registering one of them fails as it would against another Forge mod, and \java{getNextFreeDimId} skips
+        them. A block's tile entities belong to the front end that claimed them first.
+  \item[Commands] A Forge mod's command runs before the engine looks for its own, so one of the same name or
+        alias as a Lua mod's hides it: the log says so. \java{CommandEvent} is posted for every command, vanilla's
+        and the Lua mods' included, so a Forge handler may veto any of them.
+  \item[Events] Forge's handlers sit on the engine's bus at \texttt{"normal"} priority. An event a Lua handler
+        cancelled reaches only the Forge handlers that receive cancelled events, as cancelled, and one of them may
+        un-cancel it; a chat message comes to \java{ServerChatEvent} as the Lua handlers before it rewrote it, and
+        a line a handler replaces with \java{setComponent} is the one broadcast.
+        An event class is cancellable here as under FML: Forge's \java{EventSubscriptionTransformer} gives each
+        \java{@Cancelable} (and \java{@Event.HasResult}) class the override that says so as it loads, and the
+        layer's \java{EventTransformer} does the same, registered with the game class loader before any event
+        class is defined --- without it no handler could cancel anything.
+  \item[Threads] With a Lua mod loaded the integrated server stays on the game's thread (chapter~\ref{ch:modding},
+        \emph{The threading rule}), and the Forge mods' server side with it.
+\end{description}
+
+\subsection{Screens}
+\label{sec:forge-screens}
+
+A mod's GUI is a \java{Container} on the server and a \java{GuiContainer} on the client, and both run as the mod's
+own Java.
+
+On the server, \java{openGui} asks the mod's handler for its \java{Container}, and the engine opens a window for it
+(\src{src/server\_window.c}, \texttt{GUI\_FORGE}) with the container's slots in the container's order --- which is the
+protocol's. The mod's own slots are mirrored from the inventories they belong to; the player's slots are the engine
+player's inventory. Clicks run through the engine's port of \java{Container.slotClick}, which every vanilla window
+uses, asking the mod's \java{Slot.isItemValid} and \java{getSlotStackLimit}; after each click the mirror is written
+back into the mod's slots, and every tick the container's \java{detectAndSendChanges} runs --- where a machine does its
+work --- and is read back, so what the mod's code changes reaches the player. \java{canInteractWith} can close the
+window, and \java{onContainerClosed} runs when it closes. The client is told with FML's own \texttt{OpenGui} message
+(channel \texttt{FML}, discriminator 1), as Forge's server does. Stacks cross between C and Java as NBT, so an
+enchantment or a mod's own tag survives the trip.
+
+On the client, the message asks the mod's handler for its \java{GuiContainer}, whose container gives the slot
+positions. The engine draws and clicks the slots; the mod's screen draws its background and foreground layers and its
+buttons, and then whatever else its own \java{drawScreen} draws after \java{super.drawScreen} (a text field, its
+tooltips). It has the first refusal on input, as a subclass has in vanilla: a click goes to its \java{mouseClicked}
+(where a \java{GuiTextField} takes the focus) before the slots, and a key to its \java{keyTyped}; a key that reaches
+vanilla's \java{GuiContainer.keyTyped} is the engine's (Esc and the inventory key close, the number keys swap with the
+hotbar), so typing into a focused field never closes the screen. Its drawing calls --- \java{TextureManager.bindTexture}, \java{Gui.drawTexturedModalRect},
+\java{FontRenderer.drawString}, \java{RenderItem.renderItemAndEffectIntoGUI}, \java{GlStateManager.color} and the
+matrix stack --- are bridged to record rather than draw (\src{java/full/slopcraft/forge/GuiOps.java}), and the engine
+replays the recording with its own GUI drawing in the same frame. Text is measured with the engine's glyph widths, so a
+mod that centres a title centres it. A screen that is not a container (\java{Minecraft.displayGuiScreen}, or
+\java{openGui} on the client) is shown the same way, \java{drawScreen}, buttons, mouse and keys included.
+
+Such a screen gets its mouse as vanilla's does: through \java{GuiScreen.handleMouseInput}, which a screen overrides
+to scroll a list (Forge's \java{GuiConfig}, anything built on \java{GuiSlot}), with LWJGL's \java{Mouse} and
+\java{Keyboard} answering from the engine --- the layer's stand-ins for them (\src{java/full/org/lwjgl/input},
+\java{Keyboard} written by \src{java/tools/gen\_lwjgl\_input.py}) report the event being handed over, the pointer,
+the buttons and keys held and the window's size, since the real classes need a window of their own. A press, a move
+with a button held (a slider's drag, a scroll bar) and each notch of the wheel are each an event, and a screen whose
+\java{doesGuiPauseGame} is true pauses a single player game. Forge's config screens --- \java{GuiConfig}, its entry
+list, \java{GuiSlider}, \java{GuiButtonExt}, \java{GuiUtils} --- run as their real bytecode over the same bridged
+drawing (\java{GlStateManager.disableTexture2D} included, for the list's shading), so a mod's
+\java{IModGuiFactory} screen works: pick the mod on the Mods screen and press \emph{Config}. Its \emph{Done} posts
+\java{ConfigChangedEvent}, where the mod saves its file, and goes back to the Mods screen.
+
+The game's own screens are vanilla's classes to a mod. Before one opens --- the options, the sound options, the pause
+menu, the Mods screen --- \java{GuiOpenEvent} is posted with an instance of vanilla's class for it, so a handler
+that tests \java{instanceof GuiScreenOptionsSounds} can cancel it or put its own screen up instead (IndustrialCraft's
+choice between the game's sound options and its own). The other way round, \java{displayGuiScreen(new GuiOptions(...))}
+or a config screen's way back to its parent shows the engine's screen of that class.
+
+Many mods (IndustrialCraft's machines among them) open containers without FML: \java{EntityPlayerMP.getNextWindowId},
+a packet of their own to the client, then \java{openContainer} and \java{Container.addListener(player)}. The
+listener's \java{sendAllContents} is where the engine's window for that container is made, under the id the mod
+already has; on the client, the \java{GuiContainer} the mod's packet handler shows with
+\java{displayGuiScreen} takes over that window, slots and all. A texture bound by GL id
+(\java{AbstractTexture.getGlTextureId}, \java{GlStateManager.bindTexture}) is the resource it was loaded from.
+
+\section{What it cannot do}
+
+\begin{description}[style=nextline,nosep]
+  \item[Patch the engine] A coremod transforms Java classes; the engine's half of vanilla (the world, the
+        renderer, the network) is C and has no bytecode to rewrite. A transformer that targets a vanilla class the
+        engine runs natively changes nothing the player sees.
+  \item[Models for a re-skinned mob] A mob whose renderer extends one of vanilla's own mob renderers
+        (\java{RenderSpider}, \java{RenderWolf}) is drawn with its base type's model and the mod's skin.
+  \item[Everything a stub stands for] The log names each one, once, the first time it is reached; that list is
+        the to-do list, in the order mods actually need things.
 \end{description}
 
 \section{Building it, or not}
 \label{sec:forge-build}
 
-The layer costs a JDK at build time, twice over: \src{src/forge/*.c} include \texttt{jni.h}, and the Java half ---
-\src{build/slopcraft-forge.jar}, the shim mods are loaded against --- is compiled by \texttt{javac}, without which
-\java{forge\_boot} refuses to start. That is the whole of the cost, and everything else about the layer is free:
+The layer costs a JDK at build time: \src{src/forge/*.c} include \texttt{jni.h}, and the shim jar is compiled by
+\texttt{javac}. Everything else about it is free: the JVM is opened at run time and never linked against, so the
+binary starts and plays on a machine with no Java; \java{forge\_boot} returns at once when there is no \texttt{.jar}
+in \src{<gamedir>/mods}, so no JVM is started; and a game with no mods behaves identically.
 
-\begin{itemize}[nosep]
-  \item the JVM is opened at run time and never linked against, so the binary still starts, and plays, on a
-        machine with no Java at all;
-  \item \java{forge\_boot} returns on its first line when there is no \texttt{.jar} in \src{<gamedir>/mods}, so it
-        costs one branch per run and no JVM is started;
-  \item \texttt{-DFORGE} reaches three calls in \src{src/game.c} and one log line in \src{src/mods.c}, so a game
-        with no mods behaves identically;
-  \item the whole layer is about 2.5 kB of the executable.
-\end{itemize}
-
-So the build \emph{probes} for a JDK, the same way it probes for LuaJIT (chapter~\ref{ch:building}), rather than
-leaving the layer out by default: a build that quietly omits it is exactly how a \texttt{.jar} in the mods folder
-comes to do nothing with nobody able to say why. \src{tools/gen/forge.sh} looks for \texttt{JAVA\_HOME} and then the
-bundled \src{tools/jdk-*}, and the build says which way it went:
+The build \emph{probes} for a JDK, the same way it probes for LuaJIT (chapter~\ref{ch:building}):
 
 \begin{lstlisting}
   make: Forge layer: in, .jar mods load (tools/jdk-17.0.20.1+1)
@@ -133,109 +476,86 @@ bundled \src{tools/jdk-*}, and the build says which way it went:
   make:   on the main menu says so per file (docs/manual ch. 19)
 \end{lstlisting}
 
-\flag{make forge} stays the explicit form. It fails when there is no JDK rather than quietly building a client
-without the layer, and it rebuilds the Java half rather than reusing the jar that is already there, which is what
-to run after changing anything under \src{java/}:
-
 \begin{lstlisting}
   make                             the client, with the layer when a JDK is there
-  make forge                       the client with the layer, required, plus the Java side beside it
-  make -C java                     the Java side on its own
+  make forge                       the client with the layer, and the best shim the machine can build
+  make -C java                     the loader-only shim, and build/testmods
+  make -C java full full-mods      the full shim, and build/testmods compiled against it
 \end{lstlisting}
 
-\paragraph{OpenBSD and BTCFI.} One platform note, and it is untested --- nobody here has an OpenBSD machine.
-OpenBSD enforces hardware branch-target control-flow integrity for every process (\S\ref{sec:btcfi}), and a JIT
-that emits code without landing pads dies of it with \texttt{SIGILL}. \src{src/forge/forge\_jvm.c} does not run
-\texttt{java}: it \texttt{dlopen}s \texttt{libjvm.so} into the client's own process. OpenBSD's
-\texttt{devel/jdk/17} and \texttt{devel/jdk/21} ports both set \texttt{USE\_NOBTCFI=Yes}, which marks
-\emph{their} \texttt{java} executable and says plainly that HotSpot's generated code is not landing-pad clean ---
-and that marking is a property of an executable, so it does not reach a program that loads the library for
-itself. Expect a \texttt{make forge} build that actually starts a JVM on OpenBSD amd64 or arm64 to need
-\texttt{make forge LDEXTRA=-Wl,-z,nobtcfi}, which gives up BTCFI for the whole process. Nothing else here is
-affected: with no jars in \src{<gamedir>/mods} no JVM is created, and a build without the layer contains none of
-this.
+The full shim needs, besides the JDK: \src{libraries/} with the vanilla client jar and its libraries;
+\src{tools/mcp} (\texttt{joined.srg} and the three CSV files); Forge's \texttt{universal} and \texttt{sources} jars for
+1.12.2-14.23.5.2860 in \src{tools/forge}; Python~3 with its \texttt{lzma} module; and, once, the pack200 unpacker,
+because Forge ships its binary patches as a pack200 archive in an LZMA stream. JDKs up to 13 have
+\texttt{bin/unpack200} (14 removed it); the recipe looks in \texttt{JAVA\_HOME} and on the \texttt{PATH}, and
+\flag{make -C java full UNPACK200=/path/to/unpack200} names any other copy, the one inside another program's bundled
+Java runtime included. Only that step needs it: its output is kept in \src{build/forge/binpatches.jar}. Generating,
+compiling and packing take about four minutes.
+
+The result is \src{build/slopcraft-forge.jar} and, beside it, \src{build/slopcraft-forge.classpath}: the libraries the
+full shim runs against, which the client puts on the JVM's class path. A loader-only jar has no class path file.
+
+\paragraph{OpenBSD and BTCFI.} Untested --- nobody here has an OpenBSD machine. OpenBSD enforces hardware
+branch-target control-flow integrity for every process (\S\ref{sec:btcfi}), and a JIT that emits code without
+landing pads dies of it with \texttt{SIGILL}. \src{src/forge/forge\_jvm.c} \texttt{dlopen}s \texttt{libjvm.so} into
+the client's own process, so the \texttt{USE\_NOBTCFI} marking of the JDK port's \texttt{java} executable does not
+reach it. Expect a build that starts a JVM on OpenBSD to need \texttt{make forge LDEXTRA=-Wl,-z,nobtcfi}.
 
 \section{Using it}
 
-Running the result needs a JRE only if there are mods to load. Put mod jars in \src{<gamedir>/mods}. With no jars there, no
-JVM is started at all and nothing is said. Settings live in \src{<gamedir>/slopcraft-forge.txt}, one
-\texttt{key=value} per line:
+Running the result needs a JRE only if there are mods to load. Put mod jars in \src{<gamedir>/mods}. Settings live in
+\src{<gamedir>/slopcraft-forge.txt}, one \texttt{key=value} per line:
 
 \begin{lstlisting}
   enabled=0                        do not start Java at all
   javaHome=/usr/local/jdk-17       use this JDK rather than searching for one
-  jar=/path/slopcraft-forge.jar    the API shim, if it is not beside the executable
+  jar=/path/slopcraft-forge.jar    the shim, if it is not build/slopcraft-forge.jar
   jvmArgs=-Xmx1G -Dfoo=bar         extra JVM options
 \end{lstlisting}
 
-Nothing here is ever fatal: no Java, no shim jar, a mod that throws in its constructor, an exception crossing JNI
---- each is one line in the log and a game that runs unmodded.
+A \texttt{jar=} path is read with its class path file beside it (\texttt{<jar>.classpath}), so a full shim built
+somewhere else is used whole. Nothing here is ever fatal: no Java, no shim jar, a mod that throws --- in its
+constructor, in an event, in an item's use or a mob's tick --- is a line in the log with the mod's name and a stack
+trace, and the game carries on with that mod disabled or that call treated as not overridden.
 
-\subsection{The example mod}
-
-\src{java/testmods/hellomod} is a complete Forge 1.12.2 mod, written the way a real one is --- \java{@Mod},
-\java{@Mod.Instance}, \java{@SidedProxy}, \java{@Mod.EventHandler}, \java{@SubscribeEvent} and an
-\texttt{mcmod.info} --- and its entire purpose is to prove that loading works. It touches no
-\java{net.minecraft} class, because \emph{it could not usefully touch one}: as the box above says, a Forge mod
-cannot yet change the game. What it does instead is log every FML callback as it arrives and write the sequence
-to \src{<gamedir>/config/hellomod-stages.txt}, which is what \src{tests/test\_forge.c} reads back.
-
-Build it and install it into a game directory:
+\subsection{The example mods}
 
 \begin{lstlisting}
-  make forge                       builds the client, the shim jar and build/testmods/hellomod.jar
-  make example-mods                copies it, and the Lua examples, into 1.12.2/mods
+  make forge                       the client, the shim and build/testmods/*.jar
+  make example-mods                the Lua examples and hellomod.jar, into 1.12.2/mods
   make example-mods GAMEDIR=build/testgame     into some other game directory
 \end{lstlisting}
 
-Starting the client then prints, from the mod's own logger:
+The Forge Coppercraft is left out of \flag{make example-mods}: it is the Lua Coppercraft's twin, with the same mod
+id, and the two would register the same names. It goes in a game directory of its own:
 
 \begin{lstlisting}
-  [INFO] forge: Java ./tools/jdk-17.0.20.1+1
-  [INFO] forge: 1 mod(s): hellomod@1.0.0
-  [INFO] [hellomod/INFO] lifecycle: preInit
-  [INFO] [hellomod/INFO] Hello from Hello Mod v1.0.0, config would go in hellomod.cfg
-  [INFO] [hellomod/INFO] lifecycle: proxy=client
-  [INFO] [hellomod/INFO] lifecycle: newRegistry
-  [INFO] forge:   hellomod 1.0.0 (Hello Mod): loaded
-  [INFO] forge: 1 mod(s) from <gamedir>/mods (main menu -> Mods for the list)
-  [INFO] [hellomod/INFO] lifecycle: init
-  [INFO] [hellomod/INFO] lifecycle: postInit
-  [INFO] [hellomod/INFO] lifecycle: loadComplete
-  [INFO] [hellomod/INFO] every FML callback arrived, in order:
-           preInit,proxy=client,newRegistry,init,postInit,loadComplete
+  mkdir -p build/forgegame/mods && cp build/testmods/coppercraft.jar build/forgegame/mods/
+  ./build/slopcraft --gamedir build/forgegame
 \end{lstlisting}
 
-That log is the whole deliverable. Nothing appears in the world, and nothing is supposed to.
+\src{java/testmods/hellomod} proves the loader: it touches no \java{net.minecraft} class, logs every FML callback as it
+arrives and writes the sequence to \src{<gamedir>/config/hellomod-stages.txt}, which \src{tests/test\_forge.c} reads
+back.
+
+\src{java/testmods/coppercraft} proves the bridge. In the game: copper ore that drops two copper ingots, a
+\emph{Coppercraft} creative tab, a copper wand, and a copper golem with a copper skin, 60 health and an attack of its
+own that rusts in the rain. Right-click with the wand opens the \emph{Copper Forge}, a 27-slot store drawn by the
+mod's own \java{GuiCopperForge}; sneak-right-click travels to the Copper Flats, a flat dimension of stone and
+sandstone under a copper fog, and back.
 
 \subsection{Seeing what loaded}
 
-A jar that loads silently cannot be told apart from one that did not load at all, so the layer says so twice: the
-lines above in the log, and the \textbf{Mods} button on the main menu (chapter~\ref{ch:gui}), which lists the
-Forge mods beside the Lua ones with their state --- \texttt{loaded}, or the error that disabled them.
-
-A client built \emph{without} the layer --- or one that has it but found no Java, or no shim jar --- does not ignore
-a mod jar in silence either. Every \texttt{.jar} in \src{<gamedir>/mods} that nothing loaded is listed on that same
-Mods screen, in red, by file name, with the reason and what to do:
+The log says what loaded and what each mod registered:
 
 \begin{lstlisting}
-  hellomod.jar
-  Forge  -  not loaded
-  this build has no Forge layer, so .jar mods are ignored - rebuild with "make forge" (needs a JDK)
+  [INFO] forge: vanilla registries: 254 blocks, 411 items, 549 sounds, 62 biomes
+  [INFO] forge: 1 mod(s): coppercraft@1.0.0
+  [INFO] forge: gave the engine 1 block(s), 3 item(s), 1 entity type(s), 1 dimension(s)
+  [INFO] forge:   coppercraft 1.0.0 (Coppercraft): loaded
 \end{lstlisting}
 
-The other reasons it prints are \texttt{no slopcraft-forge.jar beside the client}, \texttt{no Java on this machine},
-a JVM that would not start, a shim jar that does not match the client, and the layer being turned off in
-\src{slopcraft-forge.txt}. It is \java{forge\_status} in \src{src/forge/forge\_main.c}, and \java{mods\_jar\_count} in
-\src{src/mods.c} is the list of files it applies to.
-
-\section{Is it worth finishing?}
-
-Steps 2, 6 and 7 above are each larger than everything done so far, and step 7 has no upper bound: matching
-vanilla's render loop closely enough for a drawing mod is matching vanilla's renderer. The LuaJIT API has none of
-these problems, because it is designed against SlopCraft's own structures rather than against the shape of somebody
-else's engine. The honest reading is that the Java layer is worth keeping as what it now is --- a working mod
-loader that can run a mod's lifecycle, useful for mods that are pure logic and configuration --- and that
-completing it to the point where an arbitrary CurseForge mod works is not a realistic goal beside the Lua API.
-Whatever effort the Forge layer does get is best spent on step 6, the registry bridge, because that is what turns
-``the mod loads'' into ``the mod adds something'', and because the Lua API needs the same dynamic registries.
+and the \textbf{Mods} button on the main menu (chapter~\ref{ch:gui}) lists the Forge mods beside the Lua ones with
+their state --- \texttt{loaded}, or the error that disabled them. A client built \emph{without} the layer, or one that
+found no Java or no shim jar, lists every \texttt{.jar} it did not load on that screen, in red, with the reason and
+what to do. It is \java{forge\_status} in \src{src/forge/forge\_main.c}.

@@ -17,10 +17,12 @@
 #include "../src/entity_internal.h"
 #include "../src/assets.h"
 #include "../src/tile_tick.h"
+#include "../src/mods.h"
 #include "testworlds.h"
 #include "../src/gui_enchant.h"
 #include "../src/gui_container.h"
 #include "../src/crafting.h"
+#include "../src/dispense.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -203,6 +205,118 @@ static void test_hoppers(World *w) {
     set_items(w, 38, 101, 8, h, 5);
     tick(w, 30);
     CHECK("hopper: powered (disabled) hopper does not transfer", count_items(w, 38, 100, 8, 27, 4) == 0, "chest %d", count_items(w, 38, 100, 8, 27, 4));
+}
+
+/* ------------------------------------------------------------------ hoppers and a mod's tile entity with items
+ * Forge's hopper asks VanillaInventoryCodeHooks first, which reaches a tile entity's IItemHandler: an IndustrialCraft
+ * machine fed from a hopper, whatever front end's item the hopper holds. mods.h ModTileProvider.item_* is that here;
+ * this provider is the test's own - a two-slot inventory that takes only cobblestone into slot 0 and gives from
+ * slot 1 - on a block of its own (sponge), and it is cleared again afterwards. */
+static ItemStack g_mod_inv[2];
+static int g_mod_insert_sides;
+static void mt_load(void *c, World *w, int x, int y, int z, const Nbt *t) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)t; }
+static void mt_unload(void *c, World *w, int x, int y, int z, int removed) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)removed; }
+static Nbt *mt_save(void *c, World *w, int x, int y, int z) { (void)c; (void)w; (void)x; (void)y; (void)z; return NULL; }
+static int mt_slots(void *c, World *w, int x, int y, int z, int side) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)side; return 2; }
+static void mt_insert(void *c, World *w, int x, int y, int z, int side, ItemStack *s, int simulate) {
+    (void)c; (void)w; (void)x; (void)y; (void)z;
+    ItemStack *d = &g_mod_inv[0];
+    if (s->id != 4 || (!stack_empty(d) && d->id != s->id)) return;
+    int room = 64 - (stack_empty(d) ? 0 : d->count), n = s->count < room ? s->count : room;
+    if (n <= 0) return;
+    if (!simulate) {
+        if (stack_empty(d)) *d = stack_make(s->id, n, s->damage); else d->count += n;
+        g_mod_insert_sides |= 1 << side;
+    }
+    if ((s->count -= n) <= 0) stack_free(s);
+}
+static void mt_extract(void *c, World *w, int x, int y, int z, int side, int slot, int amount, int simulate, ItemStack *out) {
+    (void)c; (void)w; (void)x; (void)y; (void)z; (void)side;
+    ItemStack *src = slot == 1 ? &g_mod_inv[1] : NULL;
+    if (!src || stack_empty(src)) return;
+    int n = amount < src->count ? amount : src->count;
+    stack_free(out);
+    *out = stack_make(src->id, n, src->damage);
+    if (!simulate && (src->count -= n) <= 0) stack_free(src);
+}
+
+static void test_hoppers_mod_tile(World *w) {
+    ModTileProvider p;
+    memset(&p, 0, sizeof p);
+    p.load = mt_load; p.unload = mt_unload; p.save = mt_save;
+    p.item_slots = mt_slots; p.item_insert = mt_insert; p.item_extract = mt_extract;
+    int prov = mods_tile_provider(&p);
+    mods_tile_block(19, 0xFFFF, prov);
+    CHECK("mod tile items: the provider's hooks are set", g_mods_tile_item_slots_hook && g_mods_tile_item_insert_hook, " ");
+    clear_area(w, 42, 99, 2, 48, 106, 14);
+    set_block(w, 44, 100, 8, 19, 0);        /* the "machine" */
+    set_block(w, 44, 101, 8, 154, 0);       /* a hopper above it, facing down into it */
+    ItemStack h[5] = {{0}};
+    h[0] = stack_make(3, 2, 0);             /* dirt: refused, and stays in the hopper */
+    h[1] = stack_make(4, 3, 0);             /* cobblestone: taken, one per transfer */
+    set_items(w, 44, 101, 8, h, 5);
+    tick(w, 1);
+    CHECK("mod tile items: a hopper puts one item into the inventory", g_mod_inv[0].id == 4 && g_mod_inv[0].count == 1,
+          "slot0 %d x%d", g_mod_inv[0].id, g_mod_inv[0].count);
+    CHECK("mod tile items: from its top", g_mod_insert_sides == 1 << FACE_UP, "sides %x", g_mod_insert_sides);
+    tick(w, 40);
+    CHECK("mod tile items: all it takes, and nothing it refuses", g_mod_inv[0].count == 3 && count_items(w, 44, 101, 8, 5, 3) == 2 &&
+          count_items(w, 44, 101, 8, 5, 4) == 0, "slot0 x%d hopper dirt %d cobble %d", g_mod_inv[0].count,
+          count_items(w, 44, 101, 8, 5, 3), count_items(w, 44, 101, 8, 5, 4));
+    /* a hopper below pulls what the inventory gives */
+    set_block(w, 46, 100, 8, 19, 0);
+    set_block(w, 46, 99, 8, 154, 0);
+    tile_get_or_create(w, 46, 99, 8);
+    g_mod_inv[1] = stack_make(264, 2, 0);
+    tick(w, 1);
+    CHECK("mod tile items: a hopper below pulls one item out", count_items(w, 46, 99, 8, 5, 264) == 1 && g_mod_inv[1].count == 1,
+          "hopper %d left %d", count_items(w, 46, 99, 8, 5, 264), g_mod_inv[1].count);
+    tick(w, 20);
+    CHECK("mod tile items: and the rest", count_items(w, 46, 99, 8, 5, 264) == 2 && stack_empty(&g_mod_inv[1]),
+          "hopper %d", count_items(w, 46, 99, 8, 5, 264));
+
+    /* a dropper facing the machine: VanillaInventoryCodeHooks.dropperInsertHook offers it the one item */
+    set_block(w, 45, 100, 8, 158, 4);       /* a dropper facing west, into the machine's east side */
+    ItemStack dr[9] = {{0}};
+    dr[0] = stack_make(4, 2, 0);
+    set_items(w, 45, 100, 8, dr, 9);
+    int before = g_mod_inv[0].count, ents = world_entity_count(w);
+    g_mod_insert_sides = 0;
+    block_dispense(w, 45, 100, 8, 1);
+    CHECK("mod tile items: a dropper puts one item into the inventory", g_mod_inv[0].count == before + 1 &&
+          count_items(w, 45, 100, 8, 9, 4) == 1 && world_entity_count(w) == ents, "slot0 x%d (was %d) dropper %d entities +%d",
+          g_mod_inv[0].count, before, count_items(w, 45, 100, 8, 9, 4), world_entity_count(w) - ents);
+    CHECK("mod tile items: from its east side", g_mod_insert_sides == 1 << FACE_EAST, "sides %x", g_mod_insert_sides);
+    dr[0] = stack_make(3, 1, 0);
+    set_items(w, 45, 100, 8, dr, 9);
+    block_dispense(w, 45, 100, 8, 1);
+    CHECK("mod tile items: an item it refuses stays in the dropper, and nothing is dropped",
+          count_items(w, 45, 100, 8, 9, 3) == 1 && world_entity_count(w) == ents, "dropper %d entities +%d",
+          count_items(w, 45, 100, 8, 9, 3), world_entity_count(w) - ents);
+
+    /* a hopper minecart under the machine: TileEntityHopper.pullItems -> VanillaInventoryCodeHooks.extractHook */
+    set_block(w, 47, 100, 8, 19, 0);
+    set_block(w, 47, 98, 8, 1, 0);
+    Entity *cart = entity_summon(w, "hopper_minecart", 47.5, 99.0, 8.5);
+    CHECK("mod tile items: a hopper minecart was summoned", cart != NULL, " ");
+    if (cart) {
+        extern ItemStack *minecart_inventory(Entity *e, int *count);
+        g_mod_inv[1] = stack_make(264, 2, 0);
+        entity_vt(cart)->tick(cart);
+        int n = 0;
+        ItemStack *ci = minecart_inventory(cart, &n);
+        CHECK("mod tile items: a hopper minecart below pulls one item out", ci && n == 5 && ci[0].id == 264 && ci[0].count == 1 &&
+              g_mod_inv[1].count == 1, "cart %d x%d left %d", ci ? ci[0].id : -1, ci ? ci[0].count : -1, g_mod_inv[1].count);
+        entity_vt(cart)->tick(cart);
+        CHECK("mod tile items: and the rest", ci && ci[0].count == 2 && stack_empty(&g_mod_inv[1]), "cart x%d", ci ? ci[0].count : -1);
+        cart->isDead = 1;
+        world_remove_dead_entities(w);
+    }
+    clear_area(w, 42, 97, 2, 48, 106, 14);
+    mods_tiles_clear();
+    stack_free(&g_mod_inv[0]);
+    stack_free(&g_mod_inv[1]);
+    CHECK("mod tile items: no hooks without a provider", !g_mods_tile_item_slots_hook, " ");
 }
 
 /* ------------------------------------------------------------------ beacon / spawner / daylight / gateway */
@@ -506,6 +620,7 @@ int main(int argc, char **argv) {
     entity_set_position(&p->e, 0.5, 120.0, 0.5);
     test_brewing(w);
     test_hoppers(w);
+    test_hoppers_mod_tile(w);
     test_beacon_etc(w, p);
     test_enchanting(w, p);
     test_anvil(w, p);

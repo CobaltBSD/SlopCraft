@@ -1,8 +1,10 @@
 /* Forge 1.12.2 API, written from scratch for SlopCraft. The events mods register their content from; posted by
  * slopcraft.forge.Registrar between pre-initialisation and initialisation. */
-package net.minecraftforge.registries;
+package net.minecraftforge.event;
 
 import net.minecraft.util.ResourceLocation;
+import net.minecraftforge.registries.IForgeRegistry;
+import net.minecraftforge.registries.IForgeRegistryEntry;
 import net.minecraftforge.fml.common.eventhandler.GenericEvent;
 
 public class RegistryEvent<T extends IForgeRegistryEntry<T>> extends GenericEvent<T> {

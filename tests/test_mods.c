@@ -1,6 +1,8 @@
-/* test_mods.c - headless checks for the Lua modding API (mods.c, mod_lua.c): the loader, the manifest, dependency
- * ordering and every way it can fail, the sandbox, the error boundary, the event bus (priorities, cancellation,
- * receive-cancelled, message replacement) and the block / item registries.
+/* test_mods.c - headless checks for the Lua modding API (mods.c, mod_lua.c, mod_lua_ext.c): the loader, the
+ * manifest, dependency ordering and every way it can fail, the sandbox, the error boundary, the event bus
+ * (priorities, cancellation, receive-cancelled, message replacement), the block / item registries, and what Forge
+ * has beyond them: block states, block behaviour, coremods, key bindings, named channels, chunk generators,
+ * capabilities and models.
  *
  * The mods it loads are written out into build/tmp/modtest/mods by the test itself, so nothing here depends on the
  * example mods in docs/examples/mods and a failure points at this file rather than at one of them. It reads no
@@ -29,6 +31,21 @@
 #include <sys/stat.h>
 
 int item_is_block_item(const Item *it);   /* item.c; not in a header */
+#include "../src/crafting.h"
+#include "../src/assets.h"
+#include "../src/options.h"
+/* commands.c: a mod's command, as the dispatcher calls it */
+extern int (*g_mods_command_hook)(const char *name, const char *sender, struct Entity *who, struct World *w, int perm,
+                                  int argc, char **argv, void (*reply)(void *ctx, const char *text), void *ctx);
+const char *i18n_fmt(const char *key, ...);   /* gui.c */
+static char g_reply[256];
+static void reply(void *ctx, const char *text) { (void)ctx; snprintf(g_reply, sizeof g_reply, "%s", text); }
+#include "../src/commands.h"
+static void tile_stub_load(void *c, struct World *w, int x, int y, int z, const struct Nbt *t) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)t; }
+static void tile_stub_unload(void *c, struct World *w, int x, int y, int z, int r) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)r; }
+static struct Nbt *tile_stub_save(void *c, struct World *w, int x, int y, int z) { (void)c; (void)w; (void)x; (void)y; (void)z; return NULL; }
+static char g_ore_seen[128];
+static void ore_seen(const char *ore, const char *item) { snprintf(g_ore_seen, sizeof g_ore_seen, "%s=%s", ore, item); }
 
 static int failures;
 #define CHECK(cond, ...) do { \
@@ -116,6 +133,45 @@ static const char *GAMMA_LUA =
     "  if ok then error('an entity was registered after loading') end\n"
     "end)\n";
 
+/* "delta" uses the rest of the API: recipes over the ore dictionary, smelting, configuration, commands, the
+ * scheduler, and two events whose listeners change what happens (the hurt amount, a vetoed command). */
+static const char *DELTA_LUA =
+    "sc.oredict.register('ingotTest', 'alpha:test_item')\n"
+    "sc.recipes.shaped { result = 'minecraft:diamond', count = 2, pattern = {'II', 'S '},\n"
+    "                    key = { I = 'ore:ingotTest', S = 'minecraft:stick' } }\n"
+    "sc.recipes.shapeless { result = 'minecraft:emerald',\n"
+    "                       ingredients = {'alpha:test_item', 'minecraft:stick', 'minecraft:stick'} }\n"
+    "sc.recipes.smelting { input = 'alpha:test_item', output = 'minecraft:nether_star', count = 3, xp = 0.5 }\n"
+    "if pcall(function() sc.recipes.shaped { result = 'minecraft:stone', pattern = {'AB'},\n"
+    "                                        key = { A = 'minecraft:stick' } } end) then\n"
+    "  error('a pattern letter without a key was accepted')\n"
+    "end\n"
+    "local ores = sc.oredict.get('ingotTest')\n"
+    "if #ores ~= 1 or ores[1] ~= 'alpha:test_item' then error('sc.oredict.get') end\n"
+    "if sc.oredict.names('alpha:test_item')[1] ~= 'ingotTest' then error('sc.oredict.names') end\n"
+    "if sc.config.get('answer', 42) ~= 42 then error('sc.config.get default') end\n"
+    "sc.config.set('greeting', 'hi')\n"
+    "sc.config.save()\n"
+    "FIRED = 0\n"
+    "sc.commands.register { name = 'delta', usage = '/delta', run = function(ctx)\n"
+    "  if ctx.args[1] == 'state' then return 'fired=' .. FIRED end\n"
+    "  if ctx.args[1] == 'fail' then return false end\n"
+    "  ctx.reply('hello ' .. ctx.sender)\n"
+    "end }\n"
+    "sc.commands.register { name = 'delta_op', permission = 3, run = function(ctx) return 'op' end }\n"
+    "sc.schedule(3, function() FIRED = FIRED + 1 end)\n"
+    "sc.on('entity_hurt', function(e) if e.damage_type == 'magic' then e.amount = e.amount * 2 end end)\n"
+    "sc.on('command', function(e) if e.command:find('^forbidden') then e.cancelled = true end end)\n"
+    /* Forge's bus both ways: a later listener that takes cancelled events may un-cancel one, and a chat message is
+       one object that each listener sees as the ones before it left it */
+    "sc.on('command', function(e) if e.command:find('^forbidden but') then e.cancelled = false end end,\n"
+    "      { priority = 'low', receive_cancelled = true })\n"
+    "sc.on('chat', function(e) e.message = e.message .. ' (delta)' end, { priority = 'low' })\n"
+    "if pcall(function() sc.worldgen.ore { block = 'alpha:test_block', min_y = 50, max_y = 10 } end) then\n"
+    "  error('an empty ore range was accepted')\n"
+    "end\n"
+    "sc.worldgen.ore { block = 'alpha:test_block', min_y = 5, max_y = 40, veins = 4, size = 6 }\n";
+
 /* "beta" depends on alpha and must load after it; it also proves one mod cannot see another's globals. */
 static const char *BETA_LUA =
     "if ALPHA_PRIVATE ~= nil then error(\"alpha's globals are visible\") end\n"
@@ -135,14 +191,73 @@ static const char *BROKEN_LUA = "local t = nil\nreturn t.field\n";
 static const char *THROWER_LUA =
     "sc.on('tick', function(e) error('boom') end, { priority = 'lowest' })\n";
 
+/* "epsilon" is the parity API: a block with properties and behaviour, a tile entity type, a key binding, a
+ * channel, a chunk generator, a capability and a model - and a coremod (core.lua) that rewrites its init.lua. */
+static const char *EPSILON_CORE =
+    "sc.core.transform(function(modid, file, src)\n"
+    "  if modid ~= 'epsilon' then return src end\n"
+    "  return (src:gsub('PATCHED = false', 'PATCHED = true'))\n"
+    "end)\n";
+
+static const char *EPSILON_LUA =
+    "PATCHED = false\n"
+    "if pcall(function() sc.core.transform(function(m, f, s) return s end) end) then\n"
+    "  error('sc.core was open to an ordinary entry point')\n"
+    "end\n"
+    "sc.blocks.register {\n"
+    "  name = 'lamp', texture = 'lamp', creative_tab = 'none',\n"
+    "  properties = { facing = 'horizontal', lit = 'bool' },\n"
+    "  default = { facing = 'east', lit = false },\n"
+    "  textures = { ['lit=true'] = 'lamp_on' },\n"
+    "  on_place = function(ctx) return { facing = 'west' } end,\n"
+    "  on_activate = function(ctx) return true end,\n"
+    "  power = 7,\n"
+    "}\n"
+    "if pcall(function() sc.blocks.register { name = 'toomany', properties = { a = 5, b = 4 } } end) then\n"
+    "  error('a block with 20 states was accepted')\n"
+    "end\n"
+    "if pcall(function() sc.blocks.register { name = 'baddefault', properties = { lit = 'bool' }, default = { lit = 'maybe' } } end) then\n"
+    "  error('a default naming a value the property lacks was accepted')\n"
+    "end\n"
+    "sc.tiles.register { id = 'box', blocks = { 'epsilon:lamp' }, tick = function(t) end }\n"
+    "KEY = sc.keys.register { name = 'key.epsilon.test', category = 'key.categories.epsilon', key = 'J' }\n"
+    "CH = sc.net.channel('eps_ch')\n"
+    "CH:on(function(msg) end)\n"
+    "sc.worldgen.generator('slab', { generate = function(chunk)\n"
+    "  chunk:fill(0, 0, 0, 15, 3, 15, 'minecraft:stone')\n"
+    "  chunk:set(1, 4, 2, 'epsilon:lamp', { lit = true, facing = 'north' })\n"
+    "  chunk:biome(0, 0, 2)\n"
+    "end })\n"
+    "sc.capabilities.register { name = 'mana', default = { points = 5, nested = { a = 1 } } }\n"
+    "local cube = sc.models.cube { from = {0, 0, 0}, to = {16, 8, 16}, texture = 'blocks/epsilon/lamp' }\n"
+    "CUBE_QUADS = #cube\n"
+    "CUBE_UP_Y = cube[2].vertices[2]\n"
+    "sc.commands.register { name = 'eps', run = function(ctx)\n"
+    "  local what = ctx.args[1]\n"
+    "  if what == 'core' then return tostring(PATCHED) end\n"
+    "  if what == 'key' then return tostring(KEY:code()) end\n"
+    "  if what == 'cube' then return CUBE_QUADS .. ' ' .. CUBE_UP_Y end\n"
+    "  if what == 'mana' then\n"
+    "    local a = sc.capabilities.get('epsilon:mana', 'world', 0)\n"
+    "    a.points = a.points + 1\n"
+    "    a.nested.a = a.nested.a + 10\n"
+    "    local b = sc.capabilities.get('epsilon:mana', 'world', 1)\n"
+    "    return a.points .. ' ' .. b.points .. ' ' .. b.nested.a .. ' ' .. tostring(sc.capabilities.has('epsilon:mana', 'world', 2))\n"
+    "  end\n"
+    "  return false\n"
+    "end }\n";
+
 static void build_tree(void) {
     dir_create_all(DIR_ROOT "/mods");
     write_mod("alpha", "{\"id\":\"alpha\",\"name\":\"Alpha\",\"version\":\"1.2.3\"}", ALPHA_LUA);
     write_mod("beta", "{\"id\":\"beta\",\"version\":\"0.1\",\"dependencies\":[\"alpha\",\"absent?\"]}", BETA_LUA);
     write_mod("gamma", "{\"id\":\"gamma\",\"version\":\"1\"}", GAMMA_LUA);
+    write_mod("delta", "{\"id\":\"delta\",\"version\":\"1\",\"dependencies\":[\"alpha\"]}", DELTA_LUA);
     write_mod("broken", "{\"id\":\"broken\",\"version\":\"1\"}", BROKEN_LUA);
     write_mod("badtab", "{\"id\":\"badtab\",\"version\":\"1\"}", BADTAB_LUA);
     write_mod("thrower", "{\"id\":\"thrower\",\"version\":\"1\"}", THROWER_LUA);
+    write_mod("epsilon", "{\"id\":\"epsilon\",\"version\":\"1\",\"coremod\":\"core.lua\"}", EPSILON_LUA);
+    write_file(DIR_ROOT "/mods/epsilon/core.lua", EPSILON_CORE);
     /* a required dependency that is not installed */
     write_mod("orphan", "{\"id\":\"orphan\",\"version\":\"1\",\"dependencies\":[\"nosuchmod\"]}", "\n");
     /* a two-mod cycle */
@@ -170,6 +285,13 @@ static void l_low(void *ctx, ModEvent *ev) { (void)ctx; (void)ev; note('L'); }
 static void l_cancel(void *ctx, ModEvent *ev) { (void)ctx; note('C'); ev->cancelled = 1; }
 static void l_after(void *ctx, ModEvent *ev) { (void)ctx; (void)ev; note('A'); }
 static void l_after_cancelled(void *ctx, ModEvent *ev) { (void)ctx; (void)ev; note('c'); }
+static void l_chat_line(void *ctx, ModEvent *ev) {
+    char buf[128];
+    (void)ctx;
+    snprintf(buf, sizeof buf, "{\"text\":\"[%s] %s\"}", ev->s0, ev->s1);
+    free(ev->component);
+    ev->component = xstrdup(buf);
+}
 
 static int loaded(const char *id) {
     for (int i = 0; i < mods_count(); i++) if (!strcmp(mods_id_at(i), id)) return 1;
@@ -225,7 +347,9 @@ int main(int argc, char **argv) {
     CHECK(!loaded("broken"), "a mod that raises while loading was treated as loaded");
     CHECK(!loaded("badtab"), "a mod naming a creative tab that does not exist was treated as loaded");
     CHECK(loaded("gamma"), "gamma did not load");
-    CHECK(mods_count() == 4, "expected 4 mods loaded, got %d", mods_count());
+    CHECK(loaded("delta"), "delta did not load: %s", failed_reason("delta") ? failed_reason("delta") : "no reason recorded");
+    CHECK(loaded("epsilon"), "epsilon did not load: %s", failed_reason("epsilon") ? failed_reason("epsilon") : "no reason recorded");
+    CHECK(mods_count() == 6, "expected 6 mods loaded, got %d", mods_count());
     CHECK(load_index("alpha") < load_index("beta"), "beta loaded before the alpha it depends on");
     {
         const char *v = mods_version_at(load_index("alpha"));
@@ -306,6 +430,65 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* 4a. block states and behaviour: epsilon:lamp's two properties are eight states, each a metadata value */
+    {
+        const Block *b = block_by_name("epsilon:lamp");
+        const ModBlockDef *d = b ? mods_block_def(b->id) : NULL;
+        CHECK(b != NULL, "the block with properties was not registered");
+        if (b) {
+            char s[256];
+            CHECK(b->state_count == 8, "the lamp has %d states, expected 8", b->state_count);
+            CHECK(b->prop_count == 2 && !strcmp(b->props[0]->name, "facing") && !strcmp(b->props[1]->name, "lit"),
+                  "the lamp's properties are not facing and lit, sorted");
+            bs_to_string(b->default_state, s, sizeof s);
+            CHECK(!strcmp(s, "epsilon:lamp[facing=east,lit=false]"), "the default state is %s", s);
+            for (int m = 0; m < 16; m++) {
+                BState st = block_state_from_legacy(b->id, m);
+                int id = 0, back = block_state_to_legacy(st, &id);
+                if (m < 8) CHECK(BS_INDEX(st) == m && back == m, "meta %d is state %d and back %d", m, BS_INDEX(st), back);
+            }
+            BState lit = bs_parse("epsilon:lamp[facing=west,lit=true]");
+            CHECK(BS_ID(lit) == b->id, "a state of the lamp does not parse");
+            CHECK(d && (d->callbacks & (MOD_BCB_PLACEMENT | MOD_BCB_ACTIVATED | MOD_BCB_POWER)) == (MOD_BCB_PLACEMENT | MOD_BCB_ACTIVATED | MOD_BCB_POWER),
+                  "the lamp's behaviour bits are %x", d ? d->callbacks : 0);
+            CHECK(d && !(d->callbacks & MOD_BCB_TICK), "the lamp claims an on_tick it does not have");
+            CHECK(b->cls->can_provide_power(b, b->default_state), "a block with power does not provide power");
+        }
+        CHECK(block_by_name("epsilon:toomany") == NULL, "the block with 20 states was registered");
+        /* the blockstate nobody wrote: every variant, turned for facing, the lit ones with their own model */
+        {
+            size_t len = 0;
+            char *j = (char *)assets_load("minecraft", "blockstates/epsilon/lamp.json", &len);
+            CHECK(j && strstr(j, "\"facing=east,lit=false\":{\"model\":\"epsilon/lamp\",\"y\":90}"),
+                  "the generated blockstate is %s", j ? j : "(missing)");
+            CHECK(j && strstr(j, "\"facing=north,lit=true\":{\"model\":\"epsilon/lamp__lamp_on\"}"),
+                  "the lit variant has no model of its own: %s", j ? j : "(missing)");
+            free(j);
+            j = (char *)assets_load("minecraft", "models/block/epsilon/lamp__lamp_on.json", &len);
+            CHECK(j && strstr(j, "blocks/epsilon/lamp_on"), "the per-variant model is %s", j ? j : "(missing)");
+            free(j);
+        }
+    }
+
+    /* 4a'. a block's tile entities belong to the front end that claimed them first: a second one naming the same
+     * block (a Lua tile entity listing a Forge mod's machine) is refused rather than taking the tiles over */
+    {
+        const Block *b = block_by_name("alpha:test_block");
+        ModTileProvider tp;
+        memset(&tp, 0, sizeof tp);
+        tp.load = tile_stub_load;
+        tp.unload = tile_stub_unload;
+        tp.save = tile_stub_save;
+        int first = mods_tile_provider(&tp), second = mods_tile_provider(&tp);
+        CHECK(b && first >= 0 && second >= 0, "no block or no room for two tile providers");
+        if (b && first >= 0 && second >= 0) {
+            mods_tile_block(b->id, 1, first);
+            mods_tile_block(b->id, 1, second);
+            CHECK(mods_tile_state_provider(b->default_state) == first, "a second front end took over the block's tiles (%d)",
+                  mods_tile_state_provider(b->default_state));
+        }
+    }
+
     /* 4b. the creative menu. This is what the registries are for as far as a player is concerned: an item that
      * is registered but on no tab cannot be found in creative and cannot be obtained at all in survival, which
      * is how "the mod loaded but its items are not in the game" happens. mods_creative() is what
@@ -350,6 +533,8 @@ int main(int argc, char **argv) {
     {
         char *out = NULL;
         CHECK(mods_event_chat("Steve", "hello", &out) == 1, "alpha cancelled a chat message it should not have");
+        CHECK(out && strstr(out, "hello (alpha) (delta)"), "the Lua chat handlers did not each rewrite the message the one "
+              "before left (got \"%s\")", out ? out : "(no replacement)");
         CHECK(out && strstr(out, "(alpha)"), "the Lua chat handler did not replace the message (got \"%s\")",
               out ? out : "(no replacement)");
         free(out);
@@ -373,6 +558,200 @@ int main(int argc, char **argv) {
         CHECK(mods_event_chat("Steve", "still here", &out) == 1, "the bus stopped after a handler raised");
         CHECK(out && strstr(out, "(alpha)"), "a raising handler in one mod silenced another mod's handler");
         free(out);
+    }
+
+    /* 6b. the rest of the API, through what delta registered while it loaded */
+    {
+        const Item *ti = item_by_name("alpha:test_item"), *stick = item_by_name("minecraft:stick");
+        ItemStack grid[9], out;
+        memset(grid, 0, sizeof grid);
+        CHECK(ti && stick, "the items the recipes use are missing");
+        if (ti && stick) {
+            /* shaped, 2x2 in the corner of a 3x3 grid, with the ore name standing for alpha:test_item */
+            grid[0] = stack_make(ti->id, 1, 0);
+            grid[1] = stack_make(ti->id, 1, 0);
+            grid[3] = stack_make(stick->id, 1, 0);
+            CHECK(crafting_find(grid, 3, 3, &out) >= 0, "the mod's shaped recipe does not match");
+            CHECK(out.id == item_by_name("minecraft:diamond")->id && out.count == 2,
+                  "the shaped recipe made item %d x%d, expected 2 diamonds", out.id, out.count);
+            stack_free(&out);
+            for (int i = 0; i < 9; i++) stack_free(&grid[i]);
+            memset(grid, 0, sizeof grid);
+            /* shapeless, anywhere in the grid */
+            grid[8] = stack_make(ti->id, 1, 0);
+            grid[2] = stack_make(stick->id, 1, 0);
+            grid[4] = stack_make(stick->id, 1, 0);
+            CHECK(crafting_find(grid, 3, 3, &out) >= 0 && out.id == item_by_name("minecraft:emerald")->id,
+                  "the mod's shapeless recipe does not make an emerald (got %d)", out.id);
+            stack_free(&out);
+            for (int i = 0; i < 9; i++) stack_free(&grid[i]);
+            /* smelting, with its own count and experience */
+            {
+                ItemStack in = stack_make(ti->id, 1, 0), r = furnace_smelting_result(&in);
+                CHECK(r.id == item_by_name("minecraft:nether_star")->id && r.count == 3,
+                      "smelting the mod item made %d x%d", r.id, r.count);
+                CHECK(furnace_smelting_xp(&r) > 0.49f && furnace_smelting_xp(&r) < 0.51f, "the smelting xp is %f",
+                      (double)furnace_smelting_xp(&r));
+                stack_free(&in);
+                stack_free(&r);
+            }
+        }
+    }
+    /* 6b''. each mod recipe on its own, as the Forge layer's IRecipe stand-in for it asks (forge_ext.c
+     * n_lua_recipe_craft): the definition as added, and that one recipe against a grid */
+    {
+        const Item *ti = item_by_name("alpha:test_item"), *stick = item_by_name("minecraft:stick");
+        int shaped_i = -1, shapeless_i = -1, shaped, w, h, n, count;
+        const char *res;
+        const char *const *cells;
+        for (int i = 0; crafting_mod_recipe_at(i, &shaped, &w, &h, &n, &res, &count, &cells); i++) {
+            if (shaped && !strcmp(res, "minecraft:diamond") && w == 2 && h == 2 && n == 4 && count == 2 &&
+                !strcmp(cells[0], "ore:ingotTest") && !strcmp(cells[2], "minecraft:stick") && !strcmp(cells[3], ""))
+                shaped_i = i;
+            if (!shaped && !strcmp(res, "minecraft:emerald") && n == 3) shapeless_i = i;
+        }
+        CHECK(shaped_i >= 0 && shapeless_i >= 0, "delta's recipes as added: shaped %d, shapeless %d", shaped_i, shapeless_i);
+        if (ti && stick && shaped_i >= 0 && shapeless_i >= 0) {
+            ItemStack grid[4], out;
+            memset(grid, 0, sizeof grid);
+            grid[0] = stack_make(ti->id, 1, 0);           /* a 2x2 grid: the shaped one, not the shapeless one */
+            grid[1] = stack_make(ti->id, 1, 0);
+            grid[2] = stack_make(stick->id, 1, 0);
+            CHECK(crafting_mod_recipe_match(shaped_i, grid, 2, 2, &out) && out.id == item_by_name("minecraft:diamond")->id &&
+                  out.count == 2, "the shaped recipe on its own made %d x%d", out.id, out.count);
+            stack_free(&out);
+            CHECK(!crafting_mod_recipe_match(shapeless_i, grid, 2, 2, &out) && stack_empty(&out),
+                  "the shapeless recipe matched the shaped one's grid");
+            for (int i = 0; i < 4; i++) stack_free(&grid[i]);
+        }
+    }
+    /* 6b'. the two front ends share the ore dictionary: an entry made after the recipes were built (the Forge layer
+     * hands over Forge's OreDictionary - IndustrialCraft's copper ingot - once its mods have loaded, after the Lua
+     * ones) is taken by a recipe that names the ore, as Forge's OreIngredient reads the live list; and the layer is
+     * told of every new entry, for the other direction */
+    {
+        const Item *gold = item_by_name("minecraft:gold_ingot"), *stick = item_by_name("minecraft:stick");
+        ItemStack grid[9], out;
+        memset(grid, 0, sizeof grid);
+        g_ore_seen[0] = 0;
+        g_oredict_added_hook = ore_seen;
+        oredict_register("ingotTest", "minecraft:gold_ingot");
+        g_oredict_added_hook = NULL;
+        CHECK(!strcmp(g_ore_seen, "ingotTest=minecraft:gold_ingot"), "the ore dictionary hook saw \"%s\"", g_ore_seen);
+        CHECK(oredict_count("ingotTest") == 2, "ingotTest has %d entries", oredict_count("ingotTest"));
+        if (gold && stick) {
+            grid[0] = stack_make(gold->id, 1, 0);
+            grid[1] = stack_make(gold->id, 1, 0);
+            grid[3] = stack_make(stick->id, 1, 0);
+            CHECK(crafting_find(grid, 3, 3, &out) >= 0 && out.id == item_by_name("minecraft:diamond")->id,
+                  "a recipe built before the ore entry does not take the item registered under it later (got %d)", out.id);
+            stack_free(&out);
+            for (int i = 0; i < 9; i++) stack_free(&grid[i]);
+        }
+    }
+    /* who has a command of a name: vanilla's (and the engine's own), a Lua mod's, nobody's - the Forge layer asks,
+     * and says so when a Forge mod's command of the same name would hide a Lua mod's */
+    {
+        const char *o = commands_owner("give");
+        CHECK(o && !strcmp(o, "minecraft"), "/give belongs to \"%s\"", o ? o : "(nobody)");
+        o = commands_owner("delta_op");
+        CHECK(o && !strcmp(o, "delta"), "/delta_op belongs to \"%s\"", o ? o : "(nobody)");
+        CHECK(commands_owner("nosuchcommand") == NULL, "an unknown command has an owner");
+    }
+    {
+        size_t len = 0;
+        char *cfg = (char *)file_read(DIR_ROOT "/config/delta.cfg", &len);
+        CHECK(cfg && strstr(cfg, "answer=42") && strstr(cfg, "greeting=hi"), "delta.cfg is \"%s\"", cfg ? cfg : "(missing)");
+        free(cfg);
+    }
+    {
+        char *state[1] = {"state"}, *fail[1] = {"fail"};
+        g_reply[0] = 0;
+        CHECK(g_mods_command_hook && g_mods_command_hook("delta", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL) == 1,
+              "the mod command did not run");
+        CHECK(!strcmp(g_reply, "hello Tester"), "the mod command replied \"%s\"", g_reply);
+        g_mods_command_hook("delta", "Tester", NULL, NULL, 0, 1, state, reply, NULL);
+        CHECK(!strcmp(g_reply, "fired=0"), "the scheduled task ran early (%s)", g_reply);
+        mods_event_tick(1);
+        mods_event_tick(1);
+        g_mods_command_hook("delta", "Tester", NULL, NULL, 0, 1, state, reply, NULL);
+        CHECK(!strcmp(g_reply, "fired=1"), "the task scheduled three ticks ahead did not run once (%s)", g_reply);
+        char want[600];
+        g_reply[0] = 0;
+        CHECK(g_mods_command_hook("delta", "Tester", NULL, NULL, 0, 1, fail, reply, NULL) == 0,
+              "a command that returned false succeeded");
+        /* WrongUsageException(getUsage()): "Usage: /delta" in red, not silence */
+        snprintf(want, sizeof want, "\xc2\xa7" "c%s", i18n_fmt("commands.generic.usage", "/delta"));
+        CHECK(!strcmp(g_reply, want), "a failed command said \"%s\", not its usage \"%s\"", g_reply, want);
+        g_reply[0] = 0;
+        CHECK(g_mods_command_hook("delta_op", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL) == 0,
+              "a command needing permission 3 ran at permission 0");
+        snprintf(want, sizeof want, "\xc2\xa7" "c%s", i18n_fmt("commands.generic.permission"));
+        CHECK(!strcmp(g_reply, want), "a refused command said \"%s\", not \"%s\"", g_reply, want);
+        CHECK(g_mods_command_hook("delta_op", "Tester", NULL, NULL, 4, 0, NULL, reply, NULL) == 1 && !strcmp(g_reply, "op"),
+              "a command needing permission 3 did not run at permission 4");
+        CHECK(g_mods_command_hook("nosuchcommand", "Tester", NULL, NULL, 4, 0, NULL, reply, NULL) == -1,
+              "an unknown command was claimed by a mod");
+    }
+    {
+        float a = 3.0f, b = 3.0f;
+        CHECK(mods_event_entity_hurt(NULL, "magic", NULL, &a) == 1 && a > 5.99f && a < 6.01f,
+              "the hurt listener did not double magic damage (%f)", (double)a);
+        CHECK(mods_event_entity_hurt(NULL, "generic", NULL, &b) == 1 && b > 2.99f && b < 3.01f,
+              "the hurt listener changed generic damage (%f)", (double)b);
+        CHECK(mods_event_command("Tester", "forbidden thing") == 0, "a vetoed command went ahead");
+        CHECK(mods_event_command("Tester", "say hi") == 1, "an ordinary command was vetoed");
+        CHECK(mods_event_command("Tester", "forbidden but allowed") == 1,
+              "a listener that receives cancelled events could not un-cancel one");
+    }
+
+    /* 6c. the parity API from outside Lua: the coremod, a key, a channel, a chunk generator, capabilities, models */
+    {
+        char *core[1] = {"core"}, *key[1] = {"key"}, *cube[1] = {"cube"}, *mana[1] = {"mana"};
+        g_mods_command_hook("eps", "Tester", NULL, NULL, 4, 1, core, reply, NULL);
+        CHECK(!strcmp(g_reply, "true"), "the coremod's transformer did not rewrite epsilon's source (%s)", g_reply);
+        g_mods_command_hook("eps", "Tester", NULL, NULL, 4, 1, key, reply, NULL);
+        CHECK(!strcmp(g_reply, "36"), "the key binding for J has code %s, expected 36", g_reply);
+        {
+            /* the same name from the other front end: a binding of its own (with a warning), not epsilon's handle;
+             * the same front end again: the same one */
+            int lua = -1;
+            for (int i = 0; i < g_options.key_count; i++) if (!strcmp(g_options.keys[i].name, "key.epsilon.test")) { lua = i; break; }
+            int forge = mods_key_register("key.epsilon.test", "key.categories.misc", 37, "forge");
+            int again = mods_key_register("key.epsilon.test", "key.categories.misc", 38, "forge");
+            int lua_again = mods_key_register("key.epsilon.test", "key.categories.epsilon", 36, "lua:epsilon");
+            CHECK(lua >= 0 && forge >= 0 && forge != lua, "a Forge binding named like a Lua one got handle %d (Lua's %d)", forge, lua);
+            CHECK(again == forge, "the same Forge binding registered again got handle %d, not %d", again, forge);
+            CHECK(lua_again == lua, "epsilon's binding registered again got handle %d, not %d", lua_again, lua);
+            CHECK(mods_key_code(forge) == 37 && mods_key_code(lua) == 36, "the two bindings share a key code (%d, %d)",
+                  mods_key_code(forge), mods_key_code(lua));
+            int jump = -1;
+            for (int i = 0; i < g_options.key_count; i++) if (!strcmp(g_options.keys[i].name, "key.jump")) { jump = i; break; }
+            int vanilla = mods_key_register("key.jump", "key.categories.movement", 57, "lua:epsilon");
+            CHECK(vanilla >= 0 && vanilla != jump, "a mod's binding named key.jump got vanilla's handle %d", vanilla);
+        }
+        g_mods_command_hook("eps", "Tester", NULL, NULL, 4, 1, cube, reply, NULL);
+        CHECK(!strcmp(g_reply, "6 0.5"), "sc.models.cube made \"%s\", expected six quads, the top at y 0.5", g_reply);
+        g_mods_command_hook("eps", "Tester", NULL, NULL, 4, 1, mana, reply, NULL);
+        CHECK(!strcmp(g_reply, "6 5 1 false"), "the capabilities answered \"%s\", expected \"6 5 1 false\" "
+              "(each owner its own copy of the default)", g_reply);
+        CHECK(mods_channel_is_open("eps_ch"), "sc.net.channel did not open its channel");
+        {
+            static uint16_t primer[65536];
+            uint8_t biomes[256];
+            const Block *lamp = block_by_name("epsilon:lamp");
+            memset(primer, 0, sizeof primer);
+            memset(biomes, 255, sizeof biomes);
+            CHECK(mods_chunk_generate("epsilon:slab", NULL, 0, 0, primer, biomes) == 1, "the Lua chunk generator did not run");
+            CHECK(primer[(5 << 12) | (5 << 8) | 3] == (1 << 4), "the generator's fill left %d at 5,3,5", primer[(5 << 12) | (5 << 8) | 3]);
+            CHECK(primer[(5 << 12) | (5 << 8) | 4] == 0, "the generator filled above y 3");
+            if (lamp) {
+                int id = 0, meta = block_state_to_legacy(bs_parse("epsilon:lamp[facing=north,lit=true]"), &id);
+                CHECK(primer[(1 << 12) | (2 << 8) | 4] == ((id << 4) | meta), "chunk:set with properties wrote %d, expected %d",
+                      primer[(1 << 12) | (2 << 8) | 4], (id << 4) | meta);
+            }
+            CHECK(biomes[0] == 2 && biomes[1] == 255, "the generator's biomes are %d, %d", biomes[0], biomes[1]);
+        }
     }
 
     /* 7. the bus from C: priority order, and a cancelled event stops at the first listener that did not ask for
@@ -402,6 +781,20 @@ int main(int argc, char **argv) {
         memset(&ev, 0, sizeof ev);
         ev.type = MOD_EV_TICK;
         CHECK(mods_fire(&ev) == 1, "a non-cancellable event was cancelled");
+    }
+
+    /* a chat listener that replaces the whole line (Forge's ServerChatEvent.setComponent, forge_ext.c) hands it
+     * back through mods_event_chat_ex; mods_event_chat drops it */
+    mods_listeners_clear();
+    mods_listen(MOD_EV_CHAT, MOD_PRIO_NORMAL, 0, l_chat_line, NULL);
+    {
+        char *text = NULL, *line = NULL;
+        CHECK(mods_event_chat_ex("Steve", "hello", &text, &line) == 1, "a chat event with a new line was cancelled");
+        CHECK(line && !strcmp(line, "{\"text\":\"[Steve] hello\"}"), "the replaced line came back as %s", line ? line : "(null)");
+        CHECK(text == NULL, "a replaced line also gave a replaced text");
+        free(line);
+        free(text);
+        CHECK(mods_event_chat("Steve", "hello", &text) == 1 && text == NULL, "mods_event_chat returned a text");
     }
 
     /* ---- the entity, dimension and screen registries ---- */

@@ -6,7 +6,7 @@ import net.minecraftforge.fml.relauncher.Side;
 
 public class FMLConstructionEvent extends FMLStateEvent {
     public FMLConstructionEvent(Object... data) {}
-    public ClassLoader getModClassLoader() { return slopcraft.forge.ModLoader.classLoader; }
+    public net.minecraftforge.fml.common.ModClassLoader getModClassLoader() { return net.minecraftforge.fml.common.Loader.instance().getModClassLoader(); }
     public Side getSide() { return Side.CLIENT; }
     public LoaderState.ModState getModState() { return LoaderState.ModState.CONSTRUCTED; }
 }

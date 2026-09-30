@@ -224,6 +224,11 @@ static int liquid_side(const Block *b, BState s, World *w, int x, int y, int z, 
     return block_default_should_side_render(b, s, w, x, y, z, side);
 }
 
+/* BlockLiquid.shouldSideBeRendered, for a mod's subclass of it (mods.c) */
+int liquid_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
+    return liquid_side(b, s, w, x, y, z, side);
+}
+
 static int liquid_tick_rate(const Block *b, World *w) {
     if (b->material == &MAT_WATER) return 5;
     if (b->material == &MAT_LAVA) return w->dimension == -1 ? 10 : 30;

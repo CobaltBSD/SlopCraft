@@ -14,23 +14,21 @@ things through SlopCraft's own modding API; this one does them the way a release
 The copper wand ties them together: right-click opens the screen, sneak-right-click travels to the dimension and
 back.
 
-## It does not compile yet, on purpose
+## Building and running it
 
-This mod is written against the real Forge API rather than against the subset SlopCraft's shim currently has, so
-that it is a fair acceptance test for the compatibility layer rather than a mod shaped around the layer's gaps.
+It builds against the full shim, the one made from the real Forge-patched vanilla and Forge classes (docs/manual
+ch. 19, "The two shims"):
 
-`make -C java shim` reports what is missing. At the time of writing that is 2115 errors, and the packages this
-mod needs are among them:
+    make forge                            the client and the full shim, when libraries/, tools/mcp and tools/forge are there
+    make -C java full full-mods           only the Java side: build/slopcraft-forge.jar and build/testmods/coppercraft.jar
+    mkdir -p build/forgegame/mods && cp build/testmods/coppercraft.jar build/forgegame/mods/
+                                          a game directory of its own: the Lua coppercraft has the same mod id
 
-    net.minecraft.entity        the mob
-    net.minecraft.world         the dimension
-    net.minecraft.inventory     the screen's container
-    net.minecraft.client.gui    the screen itself
+The loader-only shim (`make -C java`) has no vanilla classes to register anything with, so its `testmods` target
+skips this mod - the `needs-full-shim` file beside this README says so - and `full-mods` builds it.
 
-That is step 2 of the dependency list in `docs/manual/ch/19-forge.tex`, and step 6 - bridging the registries onto
-SlopCraft's C tables - cannot run ahead of it. Until both are done this mod is a specification with a compiler
-check attached, which is why it is not in the `testmods` target: `make -C java` still has to succeed.
-
-To try it once the shim is further along:
-
-    make -C java testmods MODS="hellomod coppercraft"
+What to look for in the game: the *Coppercraft* creative tab; copper ore dropping two ingots; the copper golem (spawn
+egg, or `/summon coppercraft:copper_golem`) in its copper skin with 60 health, taking a point of damage every ten
+seconds in the rain; the wand opening the *Copper Forge* on right-click and travelling to the Copper Flats and back
+on sneak-right-click. The screen's 27 slots are one shared store, kept in the mod's own `InventoryBasic` for as long
+as the game runs.

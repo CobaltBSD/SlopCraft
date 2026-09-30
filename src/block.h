@@ -163,6 +163,11 @@ enum {
     BF_HAS_TILE_ENTITY  = 1 << 4,
     BF_NO_STATS         = 1 << 5,
     BF_UNBREAKABLE      = 1 << 6,
+    BF_LEAVES           = 1 << 7,   /* a mod's BlockLeaves: see-through and cut out with fancy graphics, as vanilla's */
+    BF_WOOD             = 1 << 8,   /* a mod's block whose Forge isWood is true (vanilla's logs are known by id) */
+    BF_FOREIGN_PROPS    = 1 << 9,   /* a mod's block with properties of its own, which vanilla's may equal (hook below) */
+    BF_MOD_LIQUID       = 1 << 10,  /* a mod's BlockLiquid subclass: drawn and flowing as vanilla's water or lava */
+    BF_MOD_FLUID        = 1 << 11,  /* a Forge IFluidBlock: its own code flows it, and it answers for its fill level */
 };
 
 #define MAX_BLOCK_PROPS 10
@@ -197,12 +202,16 @@ extern Entity *g_block_collision_entity;
 extern int BLOCK_COUNT_MAX;   /* highest registered id + 1 */
 
 void blocks_init(void);                /* registers all vanilla 1.12.2 blocks */
+void block_post_register_late(int id); /* blocks_init's post-pass for a block registered after it (mods.c) */
 const Block *block_by_id(int id);      /* never NULL: falls back to air */
 const Block *block_by_name(const char *name); /* accepts "minecraft:stone" or "stone" */
 static inline const Block *bs_block(BState s) { return block_by_id(BS_ID(s)); }
 
 /* state helpers */
 int    bs_get(BState s, const Property *p);           /* value index, or -1 if block lacks property */
+/* a BF_FOREIGN_PROPS block's value of a property it has not got by pointer or table: Java's IProperty.equals (a mod
+ * fluid's "level" is BlockLiquid.LEVEL); -1 when it has none. Set by mods.c. */
+extern int (*g_block_foreign_prop_hook)(const struct Block *b, BState s, const Property *p);
 BState bs_with(BState s, const Property *p, int v);   /* no-op if block lacks property */
 int    bs_has(BState s, const Property *p);
 BState bs_cycle(BState s, const Property *p);
@@ -225,6 +234,9 @@ int    block_state_to_legacy(BState s, int *id);      /* state -> meta, id out *
 
 /* registration helpers used by blocks_*.c */
 Block *block_register(int id, const char *name, const BlockClass *cls, const Material *mat, int prop_count, ...);
+/* a registered block's properties replaced by these n (a mod block's, known only at run time): sorted, strides
+ * and state count recomputed, the default state reset to index 0 */
+void   block_set_properties(Block *b, int n, const Property *const *props);
 extern const BlockClass BLOCK_BASE;   /* vanilla Block defaults */
 /* default implementations, for class tables that override only part of the behaviour */
 BState block_default_actual_state(const Block *b, BState s, World *w, int x, int y, int z);

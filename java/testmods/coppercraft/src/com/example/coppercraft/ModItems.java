@@ -16,11 +16,11 @@ public final class ModItems {
 
     public static final CreativeTabs TAB = new CreativeTabs(Coppercraft.MODID) {
         @Override
-        public ItemStack getTabIconItem() { return new ItemStack(COPPER_INGOT); }
+        public ItemStack createIcon() { return new ItemStack(COPPER_INGOT); }
     };
 
     public static final Item COPPER_INGOT = new Item()
-            .setUnlocalizedName(Coppercraft.MODID + ".copper_ingot")
+            .setTranslationKey(Coppercraft.MODID + ".copper_ingot")
             .setCreativeTab(TAB)
             .setRegistryName(new ResourceLocation(Coppercraft.MODID, "copper_ingot"));
 
@@ -40,7 +40,7 @@ public final class ModItems {
         }
     }
             .setMaxStackSize(1)
-            .setUnlocalizedName(Coppercraft.MODID + ".copper_wand")
+            .setTranslationKey(Coppercraft.MODID + ".copper_wand")
             .setCreativeTab(TAB)
             .setRegistryName(new ResourceLocation(Coppercraft.MODID, "copper_wand"));
 }

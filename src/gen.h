@@ -14,8 +14,26 @@ typedef struct ChunkGenerator ChunkGenerator;
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features);
 void  gen_destroy(ChunkGenerator *g);
 /* Generates terrain for a chunk (ChunkGenerator.generateChunk), NOT populated. Returns malloc'd Chunk
- * with sections, biomes filled; heightmap/light computed by the caller. */
+ * with sections, biomes filled; heightmap/light computed by the caller. Takes the chunk a worker already generated
+ * when gen_prefetch asked for it (gen_pool.c), with the same result and the same generator state afterwards. */
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz);
+/* The chunk provider's owner names the chunks it is about to ask for, in the order it will ask (gen_pool.c): a
+ * worker thread generates them meanwhile. gen_prefetch_round starts a new round of names; what has not been named
+ * again for a while is dropped. A no-op for a generator the pool cannot run and with SC_GEN_WORKERS=0. */
+void  gen_prefetch_round(ChunkGenerator *g);
+void  gen_prefetch(ChunkGenerator *g, int cx, int cz);
+/* The same for a chunk that is saved: a worker reads, inflates and parses it, and world_get_chunk takes the tree
+ * (gen_pool_take_read; *found says whether there was a read ahead at all). */
+struct Nbt;
+void  gen_prefetch_read(ChunkGenerator *g, const char *region_dir, int cx, int cz);
+struct Nbt *gen_pool_take_read(ChunkGenerator *g, int cx, int cz, int *found);
+extern struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
+/* world.c's Chunk.generateSkylightMap for a chunk no World holds yet, which a worker then runs after generating
+ * it, with the sky light of the World the chunk is for (gen_pool_set_sky) */
+extern void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
+void  gen_pool_set_sky(ChunkGenerator *g, int has_sky_light);
+/* the pool's counters since the last call (SC_TICKLOG) */
+void  gen_pool_stats(ChunkGenerator *g, int *hits, int *stolen, int *waited, int *missed, int *dropped, double *wait_s);
 /* The structure-start warm-up that ChunkGenerator*.generateChunk does inline. Call it immediately before
  * gen_generate_chunk, on the thread that owns the world: it mutates the shared structure maps, reads live chunks
  * and touches the structure data files, none of which is safe on a worker. */
@@ -27,11 +45,27 @@ void  gen_prewarm(void);
 /* Chunk.populate(IChunkProvider, IChunkGenerator) logic: called after chunk (cx,cz) is loaded; populates
  * any chunk in the 2x2 neighbourhoods that now has all neighbours loaded and is not terrain_populated. */
 void  gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz);
+/* Forge's Chunk.populating: how many populates are in progress on this thread (a populate that reads an unloaded
+ * chunk loads it, and that load can populate another chunk: cascading worldgen), and whether chunk (cx, cz) of w is
+ * one of them - its population started, and so its terrain_populated is set, but has not finished. */
+int   gen_populate_depth(void);
+/* ChunkGenerator*.populate alone, as IChunkGenerator.populate(x, z) (a mod may call it): the decoration, without the
+ * populated flag, the light pass or the mods' generators Chunk.populate adds */
+void  gen_populate_raw(ChunkGenerator *g, struct World *w, int cx, int cz);
+/* IChunkGenerator.generateStructures (the overworld's ocean monument over a chunk populated before): 1 when one was */
+int   gen_generate_structures_at(ChunkGenerator *g, struct World *w, struct Chunk *c);
+/* Forge's TerrainGen.saplingGrowTree, which BlockSapling.generateTree begins with: 0 when a handler denied the tree */
+int   gen_sapling_grow_tree_event(struct World *w, JRandom *r, int x, int y, int z);
+int   gen_chunk_populating(struct World *w, int cx, int cz);
+/* a front end's logger for a cascade (Forge's Chunk.logCascadingWorldGeneration): chunk (cx, cz) of w is about to
+ * be populated while (populating_cx, populating_cz) is; NULL without one */
+extern void (*g_gen_cascade_hook)(struct World *w, int cx, int cz, int populating_cx, int populating_cz);
 /* IChunkGenerator.recreateStructures: ChunkProviderServer.loadChunk calls it for every chunk read from disk so the
  * structure starts around it exist again (needed before neighbouring chunks populate, and for /locate, witch-hut
  * and fortress spawn lists). Call it right after a saved chunk is loaded, before gen_populate_around. */
 void  gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz);
 int   gen_biome_at(ChunkGenerator *g, int x, int z);          /* BiomeProvider.getBiome */
+int   gen_sea_level(const ChunkGenerator *g);              /* World.getSeaLevel as the generator set it; 63 without */
 /* BiomeProvider.getBiomes at block resolution; a 16x16 request aligned to a chunk takes the batched path */
 void  gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out);
 /* World.findNearestStructure / IChunkGenerator.getNearestStructurePos (findUnexplored = false).

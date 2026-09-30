@@ -9,6 +9,8 @@
  *   void block_farmland_turn_to_dirt(World *w, int x, int y, int z);   (BlockFarmland.turnToDirt, used by BlockGrassPath)
  */
 #include "blocks_internal.h"
+#include "gen.h"
+#include "mods.h"
 #include "player.h"
 #include <math.h>
 #include <stdlib.h>
@@ -313,6 +315,7 @@ static int sapling_find_2x2(const Block *b, World *w, int x, int y, int z, int t
 }
 
 static void sapling_generate_tree(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) {
+    if (!gen_sapling_grow_tree_event(w, r, x, y, z)) return;   /* Forge's SaplingGrowTreeEvent, DENY */
     int kind = jr_next_int_n(r, 10) == 0 ? TREEGEN_BIG_OAK : TREEGEN_OAK;
     int variant = 0, notify = 1, p1 = 0, p2 = 0, ox = 0, oz = 0, big = 0;
     switch (bs_get(s, &P_SAPLING_TYPE)) {
@@ -1534,7 +1537,7 @@ int block_try_bonemeal(World *w, int x, int y, int z, JRandom *rand) {
         can = v != PLANT_GRASS && v != PLANT_FERN;
         break;
     }
-    default: return 0;
+    default: return mods_block_bonemeal(w, x, y, z);   /* a mod's IGrowable (IndustrialCraft's rubber sapling) */
     }
     if (!can) return 0;
     if (w->is_remote) return 1;

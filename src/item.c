@@ -703,6 +703,22 @@ void item_init(void) {
  * the one door, and it is the narrowest door that does the job. block_id >= 0 makes an ItemBlock (T_BLOCK, which
  * places its block exactly as a vanilla one does); otherwise the item is T_MOD, whose use behaviour is the Lua
  * callback. Ids are taken from MOD_ITEM_ID_FIRST upwards, never from vanilla's range. Returns the id, or -1. */
+const ItemModHooks *g_item_mod_hooks;
+
+void item_set_mod(int id, int handle, int max_damage, int has_subtypes) {
+    if (id < 0 || id >= MAX_ITEM_ID || !g_items[id]) return;
+    g_items[id]->base.mod_handle = handle;
+    if (max_damage > 0) g_items[id]->base.max_damage = max_damage;
+    if (has_subtypes) g_items[id]->base.has_subtypes = 1;
+}
+
+/* the hooks, when this stack's item is a front end's */
+static const ItemModHooks *mod_hooks(const ItemStack *s) {
+    const Item *it;
+    if (!g_item_mod_hooks || stack_empty(s) || !(it = item_by_id(s->id)) || it->mod_handle <= 0) return NULL;
+    return g_item_mod_hooks;
+}
+
 int item_register_mod(const char *full_name, const char *translation_key, int block_id, int max_stack, int has_use) {
     static int next = MOD_ITEM_ID_FIRST;
     ItemX *x;
@@ -917,6 +933,9 @@ void stack_free(ItemStack *s) {
 
 int stack_max_size(const ItemStack *s) {
     const Item *it = stack_item(s);
+    const ItemModHooks *h = mod_hooks(s);
+    int n;
+    if (h && h->stack_limit && h->stack_limit(s, &n)) return n;
     return it ? it->cls->item_stack_limit(it, s) : 64;
 }
 
@@ -1067,6 +1086,8 @@ char *item_display_name(const ItemStack *st, char *out, int len) {
     char key[192];
     const char *v = NULL;
     int id = stack_empty(st) ? 0 : st->id;
+    const ItemModHooks *h = mod_hooks(st);
+    if (h && h->name && h->name(st, out, len)) return out;
     switch (id) {
     case 373: case 438: case 441: case 440: {
         const char *pre = id == 373 ? "potion" : id == 438 ? "splash_potion" : id == 441 ? "lingering_potion" : "tipped_arrow";
@@ -1268,8 +1289,11 @@ static void potion_tooltip(InfoLines *t, const ItemStack *st, float factor) {
 int item_add_information(const ItemStack *st, int advanced, char lines[][128], int max) {
     InfoLines t = {lines, 0, max};
     char key[96];
+    const ItemModHooks *h = mod_hooks(st);
+    int n;
     (void)advanced;
     if (stack_empty(st)) return 0;
+    if (h && h->info && h->info(st, advanced, lines, max, &n)) return n;
     const Item *it = item_by_id(st->id);
     if (!it) return 0;
     if (XI(it)->type == T_RECORD) {
@@ -1353,6 +1377,9 @@ float stack_food_saturation(const ItemStack *s) {
 /* EnumAction: 0 none, 1 eat, 2 drink, 3 block, 4 bow */
 int item_use_action(const ItemStack *s) {
     const Item *it = stack_item(s);
+    const ItemModHooks *h = mod_hooks(s);
+    int action, duration;
+    if (h && h->use_info && h->use_info(s, &action, &duration)) return action;
     if (!it) return 0;
     int t = XI(it)->type;
     if (IS_FOOD(t)) return 1;
@@ -1363,6 +1390,9 @@ int item_use_action(const ItemStack *s) {
 }
 
 int item_use_duration(const ItemStack *s) {
+    const ItemModHooks *h = mod_hooks(s);
+    int action, duration;
+    if (h && h->use_info && h->use_info(s, &action, &duration)) return duration;
     switch (item_use_action(s)) {
     case 1: case 2: return 32;
     case 3: case 4: return 72000;
@@ -1423,11 +1453,17 @@ static int ic_can_harvest(const Item *it, BState s) {
 
 float stack_destroy_speed(const ItemStack *s, BState state) {
     const Item *it = stack_item(s);
+    const ItemModHooks *h = mod_hooks(s);
+    float f;
+    if (h && h->destroy_speed && h->destroy_speed(s, state, &f)) return f;
     return it ? it->cls->destroy_speed(it, s, state) : 1.0f;
 }
 
 int stack_can_harvest(const ItemStack *s, BState state) {
     const Item *it = stack_item(s);
+    const ItemModHooks *h = mod_hooks(s);
+    int r;
+    if (h && h->can_harvest && h->can_harvest(s, state, &r)) return r;
     return it ? it->cls->can_harvest(it, state) : 0;
 }
 
@@ -1491,6 +1527,7 @@ void stack_hit_entity(ItemStack *s, Entity *attacker) {
 
 /* ------------------------------------------------------------------ use helpers */
 static ItemStack *g_use;  /* EntityPlayer.getHeldItem(hand) for the active use call */
+static Entity *g_user;    /* the player of that call: the sounds below leave them out, as vanilla's do */
 static ItemStack g_empty_stack;
 
 static ItemStack *held(void) { return g_use ? g_use : &g_empty_stack; }
@@ -1503,9 +1540,11 @@ static const struct { const char *place; float volume, pitch; } SOUND_TYPES[SOUN
     {"block.ladder.place", 1.0f, 1.0f}, {"block.anvil.place", 0.3f, 1.0f}, {"block.slime.place", 1.0f, 1.0f},
 };
 
-/* The integrated client runs the logic locally, so sounds are not excluded for the acting player. */
+/* World.playSound(player, pos, ...): an item use runs twice, once as the client's prediction and once on the
+ * server, and the player hears the client's; the server's goes to everyone else. Excluding nobody here made every
+ * placed block (and tilled field, lit fire, emptied bucket...) sound twice for the player who did it. */
 static void sound_at(World *w, int x, int y, int z, const char *snd, int cat, float vol, float pitch) {
-    world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, snd, cat, vol, pitch);
+    world_play_sound(w, g_user, x + 0.5, y + 0.5, z + 0.5, snd, cat, vol, pitch);
 }
 static void play_place(World *w, const Block *b, int x, int y, int z) {
     int st = (unsigned)b->sound < (unsigned)SOUND_COUNT ? (int)b->sound : SOUND_STONE;
@@ -1882,6 +1921,16 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
     if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
     int dd = (st->damage >= 0 && st->damage < 16) ? st->damage : 0;  /* EnumDyeColor.byDyeDamage */
     if (dd == 15) {  /* white: bone meal */
+        /* Forge's ItemDye.applyBonemeal begins with BonemealEvent: cancelled, nothing; allowed, the meal is used */
+        int ev = g_forge_bonemeal_hook ? g_forge_bonemeal_hook(w, p, x, y, z, 0) : 0;
+        if (ev < 0) return 0;
+        if (ev > 0) {
+            if (!w->is_remote) {
+                shrink(st, 1);
+                world_play_event(w, NULL, 2005, x, y, z, 0);
+            }
+            return 1;
+        }
         if (block_try_bonemeal(w, x, y, z, &w->rand)) {
             if (!w->is_remote) {
                 shrink(st, 1);
@@ -1949,6 +1998,9 @@ static int use_record(Entity *p, World *w, int x, int y, int z) {
 
 /* ------------------------------------------------------------------ dispatch: onItemUse */
 static int ic_on_item_use(const Item *it, Entity *p, World *w, int x, int y, int z, int hand, Facing face, float hx, float hy, float hz) {
+    /* a Forge item, its ItemBlocks included, is used by its own Item.onItemUse (the block's subtype, its facing,
+     * its tile entity's data are the mod's to decide) */
+    if (it->mod_handle > 0) return mods_item_use_on_block(it, p, w, x, y, z, hand, (int)face, hx, hy, hz);
     switch (XI(it)->type) {
     case T_BLOCK: case T_MULTI: case T_CLOTH: case T_COLORED: case T_LEAVES: case T_PISTON: case T_ANVIL:
     case T_LILYPAD: case T_SHULKER:
@@ -1981,11 +2033,14 @@ int stack_use_on_block(ItemStack *s, Entity *player, World *w, int x, int y, int
     const Item *it = item_by_id(s->id);
     if (!it) return 0;
     ItemStack *prev = g_use;
+    Entity *prev_user = g_user;
     int creative = player && entity_is_creative(player);
     int count = s->count, damage = s->damage;
     g_use = s;
+    g_user = player;
     int r = it->cls->on_item_use(it, player, w, x, y, z, hand, face, hx, hy, hz);
     g_use = prev;
+    g_user = prev_user;
     if (creative) {  /* PlayerControllerMP.processRightClickBlock restores the stack in creative */
         s->count = count;
         s->damage = damage;
@@ -2040,21 +2095,37 @@ static int bucket_place(const Item *it, World *w, int x, int y, int z) {
     return 1;
 }
 
+/* Forge's ForgeEventFactory.onBucketUse, which its ItemBucket.onItemRightClick begins with (FillBucketEvent: what a
+ * mod - the universal bucket's own handler - does with a bucket); NULL without the Forge layer */
+int (*g_forge_bucket_hook)(World *w, Entity *player, int hand, const ItemStack *held, int hit_type, int x, int y, int z,
+                           int face, double hx, double hy, double hz, ItemStack *filled);
+
 static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
     ItemStack *st = held();
     int empty = XI(it)->arg == 0;
     RayHit h = player_ray_trace_liquid(p, empty);
+    if (g_forge_bucket_hook) {
+        ItemStack filled = stack_make(0, 0, 0);
+        switch (g_forge_bucket_hook(w, p, hand, st, h.type == HIT_BLOCK ? 1 : h.type == HIT_ENTITY ? 2 : 0, h.x, h.y, h.z,
+                                    (int)h.face, h.hit.x, h.hit.y, h.hit.z, &filled)) {
+        case 1: return -1;                                      /* cancelled: FAIL */
+        case 2:                                                 /* ALLOW: the handler's filled bucket */
+            convert_held(w, p, st, filled, 1);
+            return 1;
+        default: break;
+        }
+    }
     if (h.type != HIT_BLOCK) return 0;
     if (empty) {
         if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return -1;
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER)) {
             world_set_state(w, h.x, h.y, h.z, BS_AIR, 11);
-            world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "item.bucket.fill", CAT_PLAYERS, 1.0f, 1.0f);
+            world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bucket.fill", CAT_PLAYERS, 1.0f, 1.0f);
             convert_held(w, p, st, stack_make(326, 1, 0), 1);
             return 1;
         }
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_LAVA)) {
-            world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "item.bucket.fill_lava", CAT_PLAYERS, 1.0f, 1.0f);
+            world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bucket.fill_lava", CAT_PLAYERS, 1.0f, 1.0f);
             world_set_state(w, h.x, h.y, h.z, BS_AIR, 11);
             convert_held(w, p, st, stack_make(327, 1, 0), 1);
             return 1;
@@ -2091,7 +2162,7 @@ static int rc_bottle(World *w, Entity *p) {
     if (h.type != HIT_BLOCK) return 0;
     if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return 0;
     if (blk_material(world_get_state(w, h.x, h.y, h.z)) != &MAT_WATER) return 0;
-    world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "item.bottle.fill", CAT_NEUTRAL, 1.0f, 1.0f);
+    world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bottle.fill", CAT_NEUTRAL, 1.0f, 1.0f);
     ItemStack n = stack_make(373, 1, 0);
     n.tag = nbt_new(TAG_COMPOUND, "tag");
     nbt_set_string(n.tag, "Potion", "minecraft:water");
@@ -2117,7 +2188,7 @@ static int rc_equip(const Item *it, Entity *p) {
     static const char *const SOUNDS[5] = {"item.armor.equip_leather", "item.armor.equip_chain", "item.armor.equip_iron",
                                           "item.armor.equip_gold", "item.armor.equip_diamond"};
     const char *snd = it->kind == ITEM_ARMOR ? SOUNDS[XI(it)->arg] : "item.armor.equip_elytra";   /* playEquipSound */
-    world_play_sound(p->world, NULL, p->posX, p->posY, p->posZ, snd, CAT_PLAYERS, 1.0f, 1.0f);
+    world_play_sound(p->world, p, p->posX, p->posY, p->posZ, snd, CAT_PLAYERS, 1.0f, 1.0f);   /* playEquipSound: EntityPlayer.playSound(this) */
     pl->armor[slot] = stack_copy(st);
     st->count = 0;                                     /* itemStack.setCount(0), also in creative */
     return 1;
@@ -2172,6 +2243,7 @@ static int rc_knowledge_book(Entity *p) {
 }
 
 static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
+    if (it->mod_handle > 0) return mods_item_right_click(it, w, p, hand);
     int t = XI(it)->type;
     if (IS_FOOD(t)) {
         if (player_can_eat(p, XI(it)->always_edible)) { player_set_active_hand(p, hand); return 1; }
@@ -2208,9 +2280,12 @@ static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
 static int ic_right_click(const Item *it, World *w, Entity *p, int hand) {
     if (g_use || !p || !p->player) return ic_right_click_impl(it, w, p, hand);
     ItemStack *prev = g_use;
+    Entity *prev_user = g_user;
     g_use = hand ? &p->player->offhand : player_held(p->player);
+    g_user = p;
     int r = ic_right_click_impl(it, w, p, hand);
     g_use = prev;
+    g_user = prev_user;
     return r;
 }
 
@@ -2219,9 +2294,12 @@ int stack_use_right_click(ItemStack *s, World *w, Entity *player, int hand) {
     const Item *it = item_by_id(s->id);
     if (!it) return 0;
     ItemStack *prev = g_use;
+    Entity *prev_user = g_user;
     g_use = s;
+    g_user = player;
     int r = it->cls->on_item_right_click(it, w, player, hand);
     g_use = prev;
+    g_user = prev_user;
     if (s->count <= 0) stack_free(s);
     return r;
 }

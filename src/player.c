@@ -59,7 +59,6 @@ void player_on_death(Player *p);
 static void drop_death_xp(Player *p);
 int  bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);   /* blocks_containers.c */
 int  block_spectator_open_container(World *w, int x, int y, int z, Entity *player);                  /* blocks_containers.c */
-void player_send_status_message(Entity *player, const char *translation_key, int action_bar);         /* glue.c */
 const char *i18n_fmt(const char *key, ...);                                                           /* gui.c */
 
 Player *player_create(World *w) {
@@ -691,6 +690,7 @@ void player_try_pickup(Player *p, Entity *it) {
     if (it->pickupDelay != 0) return;
     if (it->item_owner && 6000 - it->age > 200 && strcmp(it->item_owner, entity_player_name(&p->e))) return;
     int n = it->item.count, id = it->item.id;
+    if (!p->e.world->is_remote && !mods_event_item_pickup(p->e.world, &p->e, it, id, n)) return;   /* EntityItemPickupEvent */
     if (!player_inv_add_stack(p, &it->item)) return;
     entity_on_item_pickup(&p->e, it, n);
     if (it->item.count <= 0) { entity_set_dead(it); it->item.count = n; }
@@ -708,8 +708,11 @@ void player_tick(Player *p) {
     for (int i = 0; i < INV_ARMOR; i++) stack_tick_animation(&p->armor[i]);
     stack_tick_animation(&p->offhand);
     if (p->dead) {
-        if (!p->death_handled) { p->death_handled = 1; player_on_death(p); }
-        if (++e->deathTime == 20) drop_death_xp(p);
+        /* EntityPlayer.onDeath (the spilled inventory) and the XP orbs are the server's: on a WorldClient they
+         * would be items and orbs nobody else has (player_server_tick drops the real ones) */
+        int remote = w && w->is_remote;
+        if (!p->death_handled) { p->death_handled = 1; if (!remote) player_on_death(p); }
+        if (++e->deathTime == 20 && !remote) drop_death_xp(p);
         return;
     }
     /* EntityPlayer.onUpdate */
@@ -717,6 +720,7 @@ void player_tick(Player *p) {
     if (p->game_type == 3) e->onGround = 0;
     if (p->sleeping) { if (++p->sleep_timer > 100) p->sleep_timer = 100; }
     else if (p->sleep_timer > 0 && ++p->sleep_timer >= 110) p->sleep_timer = 0;
+    if (e->world && e->world->is_remote) entity_player_tick_client(p);   /* cooldowns, effect timers */
     living_base_tick(p);
     /* EntityPlayerSP.onLivingUpdate */
     p->sprinting_ticks_left++;
@@ -841,6 +845,37 @@ void player_tick(Player *p) {
     p->prev_equipped_progress = p->equipped_progress;
     p->equipped_progress = clampf(p->equipped_progress + 0.4f, 0.0f, 1.0f);
     if (e->health <= 0.0f) p->dead = 1;
+}
+
+/* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate, the parts a server's player needs that nothing else on the
+ * server does for it (server_players.c's sv_player_tick calls this once a tick for every served player): its
+ * movement is the client's, and the potions, cooldowns, combat tracker and entity collisions are
+ * entity_player_tick_extras, but Entity.onEntityUpdate's fire, lava and void damage, EntityLivingBase's
+ * suffocation, drowning and hurtTime / hurtResistantTime countdown, EntityLivingBase.updateActiveHand (eating,
+ * drinking, the bow's draw), EntityPlayer.onUpdate's creative extinguish and FoodStats.onUpdate (hunger,
+ * regeneration, starvation) and onLivingUpdate's peaceful regeneration only ever ran in player_tick, which is the
+ * client's own player's. Without them a served player never stopped burning, never drowned, never got hungry or
+ * healed, and after the first hit was immune to anything no stronger than it (hurtResistantTime stuck at 20). */
+void player_server_tick(Player *p) {
+    Entity *e = &p->e;
+    World *w = e->world;
+    if (!w || w->is_remote) return;
+    e->ticksExisted++;                                   /* World.updateEntityWithOptionalForce */
+    if (p->dead) {
+        /* EntityPlayer.onDeath's inventory.dropAllItems, and onDeathUpdate's XP orbs twenty ticks later - which a
+         * served player never had either, so it respawned still carrying everything it died with */
+        if (!p->death_handled) { p->death_handled = 1; player_on_death(p); }
+        if (++e->deathTime == 20) drop_death_xp(p);
+        return;
+    }
+    living_base_tick(p);
+    player_update_active_hand(p);
+    if (e->fire > 0 && p->disable_damage) e->fire = 0;   /* EntityPlayer.onUpdate: isBurning() && disableDamage */
+    if (w->info.difficulty == 0 && strcmp(nbt_string(w->info.game_rules, "naturalRegeneration", "true"), "false")) {
+        if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
+        if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
+    }
+    food_tick(p);
 }
 
 /* ------------------------------------------------------------------ inventory */
@@ -1030,6 +1065,24 @@ static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int
     }
 }
 
+/* ItemStack.onBlockDestroyed for the held tool: a tool wears by one (a sword by two) unless the block broke instantly */
+static void wear_tool_on_break(Player *p, const Block *b, BState s, World *w, int x, int y, int z) {
+    ItemStack *held = player_held(p);
+    const Item *it = item_by_id(held->id);
+    if (!stack_empty(held) && it && it->max_damage > 0) {
+        float hardness = b->cls->block_hardness(b, s, w, x, y, z);
+        if (hardness != 0.0f || (it->kind == ITEM_TOOL && strstr(it->name, "_sword"))) {
+            held->damage += it->kind == ITEM_TOOL && strstr(it->name, "_sword") ? 2 : 1;
+            if (held->damage > it->max_damage) {
+                stat_add_item(p, "stat.breakItem.", held->id, 1);   /* stats */
+                world_play_sound(w, &p->e, p->e.posX, p->e.posY, p->e.posZ, "entity.item.break", SC_PLAYERS, 0.8f, 0.8f + jr_next_float(&w->rand) * 0.4f);
+                stack_free(held);
+                memset(held, 0, sizeof *held);
+            }
+        }
+    }
+}
+
 int player_destroy_block(Player *p, int x, int y, int z) {
     chunks_note_edit(x, y, z);      /* SC_EDITLAG: time this edit to the frame that shows it (render.h) */
     World *w = p->e.world;
@@ -1048,7 +1101,24 @@ int player_destroy_block(Player *p, int x, int y, int z) {
      * anything is done: cancelling it leaves the sound, the particles, the drops and the block itself alone, so
      * "cancelled" really means nothing happened. Returns 1 immediately when no mod is loaded. */
     if (!mods_event_block_break(w, &p->e, x, y, z, s)) return 0;
-    world_play_event(w, NULL, 2001, x, y, z, (int)((uint32_t)b->id | ((uint32_t)b->cls->meta_from_state(b, s) << 12)));
+    /* PlayerInteractionManager.tryHarvestBlock: world.playEvent(player, 2001, ...) - everyone but the breaker,
+     * whose own client already played it (PlayerControllerMP.onPlayerDestroyBlock). With NULL here the server
+     * sent the breaker an SPacketEffect as well, and every block broke with its sound twice. */
+    world_play_event(w, &p->e, 2001, x, y, z, (int)((uint32_t)b->id | ((uint32_t)b->cls->meta_from_state(b, s) << 12)));
+    {
+        /* a Forge block on the server: the rest of tryHarvestBlock is the mod's Java - removedByPlayer, onPlayerDestroy
+         * and harvestBlock with the tile entity taken before the removal (an IndustrialCraft machine's getDrops adds
+         * its inventory from it) - with the engine's tool wear after, as below */
+        const ModBlockDef *md = w->is_remote ? NULL : mods_block_def(b->id);
+        int can = !p->is_creative && player_can_harvest(p, s);
+        int r = md && md->java > 0 && g_forge_block_harvest_hook ? g_forge_block_harvest_hook(md->java, w, x, y, z, s, &p->e, can) : -1;
+        if (r >= 0) {
+            p->dig_y = -1;
+            if (r && can) stat_add_mined(p, s);   /* Block.harvestBlock's addStat, in the engine's statistics */
+            if (!p->is_creative) wear_tool_on_break(p, b, s, w, x, y, z);
+            return r;
+        }
+    }
     b->cls->on_harvested(b, w, x, y, z, s, &p->e);
     /* PlayerInteractionManager.tryHarvestBlock: the tile entity is fetched before removeBlock */
     ItemStack te_item = b->id == 176 || b->id == 177 ? tile_banner_item(w, x, y, z) : stack_make(0, 0, 0);
@@ -1086,18 +1156,7 @@ int player_destroy_block(Player *p, int x, int y, int z) {
             if (player_can_harvest(p, s)) harvest_block(p, b, w, x, y, z, s, held, &te_item, te_named);
         }
         stack_free(&te_item);   /* not harvested: the captured tile item is discarded */
-        if (!stack_empty(held) && it && it->max_damage > 0) {
-            float hardness = b->cls->block_hardness(b, s, w, x, y, z);
-            if (hardness != 0.0f || (it->kind == ITEM_TOOL && strstr(it->name, "_sword"))) {
-                held->damage += it->kind == ITEM_TOOL && strstr(it->name, "_sword") ? 2 : 1;
-                if (held->damage > it->max_damage) {
-                    stat_add_item(p, "stat.breakItem.", held->id, 1);   /* stats */
-                    world_play_sound(w, NULL, p->e.posX, p->e.posY, p->e.posZ, "entity.item.break", SC_PLAYERS, 0.8f, 0.8f + jr_next_float(&w->rand) * 0.4f);
-                    stack_free(held);
-                    memset(held, 0, sizeof *held);
-                }
-            }
-        }
+        wear_tool_on_break(p, b, s, w, x, y, z);
     }
     return ok;
 }
@@ -1109,7 +1168,7 @@ static void click_block_creative(Player *p, int x, int y, int z, Facing face) {
     /* extinguishFire */
     int fx = x + FACE_DX[face], fy = y + FACE_DY[face], fz = z + FACE_DZ[face];
     if (BS_ID(world_get_state(w, fx, fy, fz)) == ID_FIRE) {
-        world_play_event(w, NULL, 1009, fx, fy, fz, 0);
+        world_play_event(w, &p->e, 1009, fx, fy, fz, 0);   /* World.extinguishFire: playEvent(player, 1009) */
         world_set_air(w, fx, fy, fz);
         return;
     }
@@ -1152,7 +1211,7 @@ void player_click_block(Player *p, int x, int y, int z, Facing face) {
     /* extinguish fire in front of the face (the integrated server does this on START_DESTROY_BLOCK) */
     int fx = x + FACE_DX[face], fy = y + FACE_DY[face], fz = z + FACE_DZ[face];
     if (BS_ID(world_get_state(w, fx, fy, fz)) == ID_FIRE) {
-        world_play_event(w, NULL, 1009, fx, fy, fz, 0);
+        world_play_event(w, &p->e, 1009, fx, fy, fz, 0);   /* World.extinguishFire: playEvent(player, 1009) */
         world_set_air(w, fx, fy, fz);
     }
     if (solid && p->cur_block_damage == 0.0f) b->cls->on_clicked(b, w, x, y, z, &p->e);
@@ -1228,14 +1287,19 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
      * ItemBlock still reports SUCCESS (its own onItemUse at y = 256 fails to set the block) and the arm swings;
      * any other item passes on to processRightClick. Spectators always get SUCCESS from PlayerControllerMP. */
     if (!w->is_remote && !(y < 256 - 1 || (face != FACE_UP && y < 256))) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n_fmt("build.tooHigh", "256"));
-        player_send_status_message(&p->e, msg, 1);
+        StatusArg limit = {STATUS_ARG_STRING, "256"};
+        StatusMessage m = {"build.tooHigh", NULL, "red", 1, &limit};
+        player_send_status(&p->e, &m, 1);
         if (p->game_type == 3) return 1;
         const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
         return it && it->block;
     }
     int done = 0;
+    /* Forge's Item.onItemUseFirst, before the block is activated: a wrench turns a machine rather than opening it */
+    if (p->game_type != 3 && !stack_empty(st) && g_item_mod_hooks && g_item_mod_hooks->use_first) {
+        const Item *uf = item_by_id(st->id);
+        if (uf && uf->mod_handle > 0 && g_item_mod_hooks->use_first(uf, &p->e, w, x, y, z, hand, face, hx, hy, hz)) return 1;
+    }
     if (p->game_type != 3) {
         BState s = world_get_state(w, x, y, z);
         const Block *b = bs_block(s);
@@ -1367,6 +1431,11 @@ static void inv_pick_item(Player *p, int n) {
     ItemStack tmp = p->main[p->current_item];
     p->main[p->current_item] = p->main[n];
     p->main[n] = tmp;
+}
+
+/* NetHandlerPlayServer "MC|PickItem": InventoryPlayer.pickItem for a slot a client asked for */
+void player_inventory_pick_item(Player *p, int slot) {
+    if (p && slot >= 0 && slot < INV_MAIN) inv_pick_item(p, slot);
 }
 
 /* InventoryPlayer.setPickedItemStack; takes ownership of st */
@@ -1577,7 +1646,7 @@ void player_respawn(Player *p) {
         }
         if (!placed) {
             p->has_spawn = 0;
-            if (g_client_hooks.status_message) g_client_hooks.status_message(g_client_hooks.ctx, p, "tile.bed.notValid", 0);
+            player_send_status_key(&p->e, "tile.bed.notValid", NULL, 0);
         }
     }
     if (!placed) {

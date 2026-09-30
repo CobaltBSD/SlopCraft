@@ -18,7 +18,8 @@ thread that draws, where they are time-budgeted so they cannot stall it (Chapter
 with Lua mods loaded does the same whatever the flag says. What the two shapes cost is measured in
 Section~\ref{sec:perf-tick}. The other two jobs big enough to be worth a thread of their own already have one:
 section meshes are built by the chunk batcher (Chapter~\ref{ch:rendering}) and chunks are written by
-\src{region.c}'s writer.
+\src{region.c}'s writer. Terrain generation and chunk reads run a step ahead of the server's chunk provider on two
+workers of their own (\src{gen\_pool.c}, \S\ref{sec:responsiveness}).
 
 \section{The benchmark}
 \label{sec:benchmark}
@@ -311,7 +312,7 @@ executable with the previous chunk renderer against this one:
 \section{The tick in the frame}
 \label{sec:perf-tick}
 
-With \flag{--no-server-thread}, and in a world with Lua mods loaded, the integrated server's tick runs on the
+With \flag{--no-server-thread} the integrated server's tick runs on the
 thread that draws (Chapter~\ref{ch:architecture}), so a slow tick is a slow frame. Two things keep that from
 becoming a freeze, and the server thread --- which is the default (Section~\ref{sec:no-server-thread}) --- removes
 the premise; the measurements for both shapes are at the end of this section.
@@ -386,8 +387,8 @@ so it cannot be spread over workers either. The world tick proper --- scheduled 
 entities --- is half a millisecond when standing still, and was never the problem.
 
 \paragraph{What the thread is worth, measured.} The world is split whether or not the server has a thread, so
-the two shapes left to compare are the server's tick on the frame loop (\flag{--no-server-thread}, and what a
-world with Lua mods gets) and the server's tick on its own thread, which is the default. Both arms are the scene
+the two shapes left to compare are the server's tick on the frame loop (\flag{--no-server-thread}) and the
+server's tick on its own thread, which is the default. Both arms are the scene
 of Section~\ref{sec:benchmark} --- \src{build/perfbench/pristine} restored from the frozen copy for every run,
 spectator at $0,90,0$, standing still --- held for 9200 frames, off-screen (\flag{--no-show}), vsync off, with
 \texttt{SC\_FRAMELOG=1} and \texttt{SC\_TICKLOG=1}. Every figure is taken from the \emph{settled window}, the
@@ -1187,7 +1188,7 @@ with it. What was left was a chunk provider allowed to work 200\,ms of every wal
 through the other 800, on a scene whose disk reads alone can do eight hundred chunks a second.
 
 The budget is now vanilla's whenever the tick is not in the frame --- the server thread, and the dedicated server,
-which has no frame at all. \flag{--no-server-thread}, and any world with Lua mods, keeps the fifth for the reason
+which has no frame at all. \flag{--no-server-thread} keeps the fifth for the reason
 it was chosen: that shape falls behind the world rather than stopping it. What that costs is now a number rather
 than a judgement: the same scene at render distance~32 reaches a finished view in 8.0\,s with the server thread
 and 24.1\,s without it, the chunk provider working 729\,ms of each second in the first and 239 in the second.
@@ -1364,12 +1365,30 @@ second --- the server thread is very nearly a full core --- and splits it: \java
 entity loading. So the next thing worth a thread is the one the re-entrancy work in \src{gen.c} was done for:
 \texttt{gen\_generate\_chunk} is a pure function of the seed, the chunk coordinates and the \java{ChunkGenerator}
 instance (the structure-map half is hoisted out into \texttt{gen\_warm\_structures}, which stays on the game
-thread), so a worker with its own generator could take that 260--330\,ms/s off the critical path. Amdahl on the
-measured split puts the ceiling at about 1.6$\times$ the chunk rate --- some 135 chunks a second becoming 215 ---
-which would take the distance-32 teleport below twenty-five seconds. What argues against doing it without care is the same thing that
-sank the region reader (\S\ref{sec:perf-tick}): this machine has four cores, and the batcher pool, the game thread
-and the server thread already want all of them. It is a measurement, not a design question, and it has not been
-made.
+thread), so a worker with its own generator can take that 260--330\,ms/s off the critical path.
+
+That is now \src{gen\_pool.c}. The \java{PlayerChunkMap} tick names the chunks it is about to load, nearest first
+--- each entry's own and the three \texttt{ensure\_populated} asks for beside it, 24 entries ahead --- and two
+workers, each with a \java{ChunkGenerator} built from the same arguments, generate them (and run
+\java{Chunk.generateSkylightMap}, the last step of \java{generateChunk}) while the server thread populates the
+ones before; a saved chunk is read, inflated and parsed by the same workers instead. The server thread still loads
+every chunk in the order it always did, so every populate decision is the same; what it takes from the pool is the
+finished terrain, and with it the state generation leaves in the generator that population reads afterwards ---
+the generator's \java{Random} (the Nether's and the End's populate use it unseeded) and \java{Biome.topBlock} for
+the biomes whose \java{genTerrainBlocks} writes it (\java{WorldGenLakes} reads it) --- so the server's generator
+ends up exactly as if it had generated the chunk itself. \src{tests/test\_gen.c} checks both: the populated
+5$\times$5 hash with every chunk handed to the workers in a scrambled order, and the Nether and End chunk by chunk
+with the \java{Random} after each. A chunk the pool has not started is generated inline (waiting would be slower),
+one it is generating is waited for up to 20\,ms. \texttt{SC\_GEN\_WORKERS} sets the count (0 turns it off).
+
+Measured on the travelling script (\texttt{build/m\_travel.script}: ten 96-block teleports, render distance 16, no
+mods), interleaved with the build before it: the server thread's own cost of a generated chunk falls from 2.4 to
+0.25\,ms, \texttt{provider} from 613 to 450\,ms/s at the same 77 chunks a second, and the frame rate while
+travelling from 196 to 255 with the machine otherwise idle. On the same machine under load from other processes ---
+the case the server thread is short of a core in --- the chunk rate went from 47 to 97 a second (IC2, Twilight
+Forest and the Lua mods: 28 to 68). The batcher pool did not lose to it measurably; the region-reader lesson
+(\S\ref{sec:perf-tick}) was about a thread doing work the loop was not waiting for, and this one's work is on the
+critical path.
 
 \java{Chunk.populate} itself cannot move. It writes blocks and entities into live neighbouring chunks and its
 order is the byte-level parity contract; it is 55--60\,\% of the provider and it stays on the thread that owns the

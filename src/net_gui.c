@@ -934,7 +934,7 @@ static void hook_place_ghost_recipe(Game *g, int recipe) { (void)g; recipe_book_
 
 /* GameSettings.getKeyDisplayString for TextComponentKeybind */
 static const char *keybind_display(const char *id) {
-    for (int i = 0; i < KB_COUNT; i++)
+    for (int i = 0; i < g_options.key_count; i++)
         if (g_options.keys[i].name && !strcmp(g_options.keys[i].name, id)) return key_display_name(g_options.keys[i].code);
     return NULL;
 }
@@ -1333,3 +1333,196 @@ int net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n) {
     return 1;
 }
 
+/* ================================================================== a Forge mod's screens
+ * FML's OpenGui (net_client.c) reaches the Forge layer, which asks the mod's IGuiHandler for its client element and
+ * comes back here with it. A GuiContainer becomes a container screen over the window's slots, laid out where the
+ * mod's client Container puts them, with the mod's GuiContainer drawing its two layers and its buttons (its drawing
+ * calls are recorded and replayed by the Forge layer); any other GuiScreen becomes a screen of its own that the
+ * mod draws and handles entirely. */
+NetForgeGuiHooks g_net_forge_gui_hooks;
+
+typedef struct {
+    NetWinExt base;              /* first: net_handle_click and the rest read the window id through it */
+    int handle;
+} ForgeWinExt;
+
+static int forge_handle_of(ContainerScreen *cs) { return ((ForgeWinExt *)cs->ext)->handle; }
+
+static void forge_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    (void)g;
+    if (g_net_forge_gui_hooks.draw) g_net_forge_gui_hooks.draw(forge_handle_of(cs), 0, mx, my, partial);
+    glColor4f(1, 1, 1, 1);
+}
+
+static void forge_fg(ContainerScreen *cs, Game *g, int mx, int my) {
+    (void)g;
+    if (g_net_forge_gui_hooks.draw) g_net_forge_gui_hooks.draw(forge_handle_of(cs), 1, mx, my, 0.0f);
+    glColor4f(1, 1, 1, 1);
+}
+
+static void forge_post(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    (void)g;
+    if (g_net_forge_gui_hooks.draw) g_net_forge_gui_hooks.draw(forge_handle_of(cs), 2, mx, my, partial);
+    glColor4f(1, 1, 1, 1);
+}
+
+/* GuiContainer.keyTyped of the mod's subclass first (a text field it shows); a key that reaches vanilla's own
+ * keyTyped (Esc, the inventory key, the hotbar, pick and drop) is the engine container screen's */
+static int forge_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
+    (void)g;
+    return g_net_forge_gui_hooks.key && g_net_forge_gui_hooks.key(forge_handle_of(cs), chr, key);
+}
+
+static int forge_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int button) {
+    (void)g;
+    return g_net_forge_gui_hooks.mouse && g_net_forge_gui_hooks.mouse(forge_handle_of(cs), mx, my, button, 1);
+}
+
+static void forge_win_close(ContainerScreen *cs, Game *g) {
+    int h = forge_handle_of(cs);
+    net_win_close(cs, g);
+    if (g_net_forge_gui_hooks.closed) g_net_forge_gui_hooks.closed(h);
+}
+
+static int forge_win_tick(ContainerScreen *cs, Game *g) {
+    if (net_win_tick(cs, g)) return 1;
+    if (g_net_forge_gui_hooks.tick) g_net_forge_gui_hooks.tick(forge_handle_of(cs));
+    return 0;
+}
+
+static void forge_layout(ContainerScreen *cs, Game *g) {
+    if (g_net_forge_gui_hooks.resize) g_net_forge_gui_hooks.resize(forge_handle_of(cs), g->scaled_width, g->scaled_height);
+}
+
+/* shift-click prediction: the server's rule (server_window.c, transfer_forge), own slots first or not */
+static ItemStack forge_transfer(Container *c, int n) {
+    NetWinExt *x = c->owner;
+    int own_first = 1;
+    for (int i = 0; i < c->count; i++)
+        if ((c->slots[i].inv == INV_TILE) != (i < x->container_slots)) own_first = 0;
+    if (own_first) return transfer_tile_then_player(c, n, x->container_slots, 0);
+    return stack_make(0, 0, 0);          /* the server's answer (SPacketSetSlot) does the rest */
+}
+
+Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, int ysize, const int *slots, int n) {
+    Player *p = g->player;
+    if (!p || n < 0 || n > NET_MAX_WINDOW_SLOTS || window_id != g_net.window_id) return NULL;
+    ContainerScreen *cs = container_screen_alloc(NW_UNKNOWN);
+    ForgeWinExt *x = xcalloc(1, sizeof *x);
+    cs->ext = x;
+    x->base.window_id = window_id;
+    x->base.type = NW_UNKNOWN;
+    x->handle = handle;
+    cs->xsize = xsize;
+    cs->ysize = ysize;
+    cs->handle_click = net_handle_click;
+    cs->on_close = forge_win_close;
+    cs->on_tick = forge_win_tick;
+    cs->draw_bg = forge_bg;
+    cs->draw_fg = forge_fg;
+    cs->draw_post = forge_post;
+    cs->pre_click = forge_pre_click;
+    cs->pre_key = forge_pre_key;
+    cs->layout = forge_layout;
+    Container *c = &cs->c;
+    c->owner = x;
+    c->transfer = forge_transfer;
+    g_net.window_layout_count = n;
+    int own = 0;
+    for (int i = 0; i < n; i++) {
+        int code = slots[i * 3], sx = slots[i * 3 + 1], sy = slots[i * 3 + 2];
+        g_net.window_layout[i] = code;
+        if (code >= 0) {
+            if (code >= own) own = code + 1;
+            container_add(c, net_window_slot(window_id, i), INV_TILE, code, sx, sy, SK_NORMAL);
+        } else {
+            int j = -1 - code;
+            ItemStack *st = j < 36 ? &p->main[j] : j < 40 ? &p->armor[j - 36] : &p->offhand;
+            container_add(c, st, INV_PLAYER, j, sx, sy, SK_NORMAL);
+        }
+    }
+    x->base.container_slots = own;
+    g_net.window_slot_count = own;
+    return screen_new(&CONTAINER_SCREEN_CLASS, cs);
+}
+
+/* ---- any other GuiScreen: the mod's drawScreen, mouse and keys ---- */
+typedef struct { int handle, button, last_mx, last_my; } ForgeScreen;
+
+static void fs_init(Screen *s, Game *g) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (g_net_forge_gui_hooks.resize) g_net_forge_gui_hooks.resize(f->handle, s->width, s->height);
+}
+static void fs_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    /* vanilla hands a screen every move of the pointer while a button is held (GuiScreen.mouseClickMove, a list's
+     * scroll bar): the engine has no such event for a screen, so a move between frames is one */
+    if (f->button >= 0 && plat_mouse_down(f->button) && (mx != f->last_mx || my != f->last_my) && g_net_forge_gui_hooks.drag)
+        g_net_forge_gui_hooks.drag(f->handle, mx, my, f->button);
+    f->last_mx = mx;
+    f->last_my = my;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (g_net_forge_gui_hooks.draw) g_net_forge_gui_hooks.draw(f->handle, 0, mx, my, partial);
+    glColor4f(1, 1, 1, 1);
+}
+static void fs_tick(Screen *s, Game *g) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (g_net_forge_gui_hooks.tick) g_net_forge_gui_hooks.tick(f->handle);
+}
+static void fs_key(Screen *s, Game *g, int key, uint32_t chr) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (g_net_forge_gui_hooks.key) g_net_forge_gui_hooks.key(f->handle, chr, key);
+}
+static void fs_down(Screen *s, Game *g, int x, int y, int button) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    f->button = button;
+    f->last_mx = x;
+    f->last_my = y;
+    if (g_net_forge_gui_hooks.mouse) g_net_forge_gui_hooks.mouse(f->handle, x, y, button, 1);
+}
+static void fs_up(Screen *s, Game *g, int x, int y, int button) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (button == f->button) f->button = -1;
+    if (g_net_forge_gui_hooks.mouse) g_net_forge_gui_hooks.mouse(f->handle, x, y, button, 0);
+}
+static void fs_drag(Screen *s, Game *g, int x, int y, int button) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (g_net_forge_gui_hooks.drag) g_net_forge_gui_hooks.drag(f->handle, x, y, button);
+}
+static void fs_wheel(Screen *s, Game *g, int delta) {
+    ForgeScreen *f = s->data;
+    int mx = 0, my = 0;
+    plat_get_mouse(&mx, &my);
+    if (delta && g_net_forge_gui_hooks.wheel)
+        g_net_forge_gui_hooks.wheel(f->handle, mx / g->scale_factor, my / g->scale_factor, delta);
+}
+static void fs_close(Screen *s, Game *g) {
+    ForgeScreen *f = s->data;
+    (void)g;
+    if (g_net_forge_gui_hooks.closed) g_net_forge_gui_hooks.closed(f->handle);
+    free(f);
+}
+static const ScreenClass FORGE_SCREEN_CLASS = {
+    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 0
+};
+/* the same, for a screen whose doesGuiPauseGame is true (vanilla's default: a mod's options screen) */
+static const ScreenClass FORGE_PAUSE_SCREEN_CLASS = {
+    "GuiScreen (Forge)", fs_init, fs_draw, fs_tick, fs_key, fs_down, fs_up, fs_drag, fs_wheel, fs_close, 1
+};
+
+Screen *net_gui_forge_screen(Game *g, int handle) {
+    ForgeScreen *f = xcalloc(1, sizeof *f);
+    (void)g;
+    f->handle = handle;
+    f->button = -1;
+    int pauses = g_net_forge_gui_hooks.pauses && g_net_forge_gui_hooks.pauses(handle);
+    return screen_new(pauses ? &FORGE_PAUSE_SCREEN_CLASS : &FORGE_SCREEN_CLASS, f);
+}

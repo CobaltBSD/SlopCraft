@@ -1463,9 +1463,14 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
 }
 
 /* ------------------------------------------------------------------ TileEntityItemStackRenderer.renderByItem */
+/* a mod's item whose model is builtin/entity: its own TileEntityItemStackRenderer draws it (the Forge layer records
+ * it and replays it here); 0 when the item is no mod's */
+int (*g_mods_item_builtin_hook)(const ItemStack *st, int transform_slot);
+
 void render_item_stack_builtin(const ItemStack *st, int transform_slot) {
     (void)transform_slot;
     if (stack_empty(st)) return;
+    if (g_mods_item_builtin_hook && g_mods_item_builtin_hook(st, transform_slot)) return;
     glEnable(GL_NORMALIZE);
     const Nbt *bet = st->tag ? nbt_get(st->tag, "BlockEntityTag") : NULL;
     if (bet && bet->type != TAG_COMPOUND) bet = NULL;

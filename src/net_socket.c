@@ -8,6 +8,7 @@
 #  include <ws2tcpip.h>
 #  include <windows.h>
 #  include <process.h>
+#  include <intrin.h>
 #else
 #  include <sys/types.h>
 #  include <sys/socket.h>
@@ -274,6 +275,13 @@ static void *thread_main(void *p) {
 #endif
 }
 
+/* The stack every thread started here gets. The integrated server's thread runs the whole game on it, and with
+ * the Forge layer loaded it also runs Java: a mod's item use calls back into the engine (a dimension change that
+ * builds a portal, lighting included) with the JVM's frames and guard zones already on the same stack. The
+ * platform default (1 MiB on Windows, set by the linker) is not enough for that; this is reserved address space,
+ * committed only as it is used. */
+#define NET_THREAD_STACK (16u << 20)
+
 NetThread *net_thread_start(void (*fn)(void *), void *arg) {
     NetThread *t = xcalloc(1, sizeof *t);
     ThreadStart *st = xmalloc(sizeof *st);
@@ -282,12 +290,20 @@ NetThread *net_thread_start(void (*fn)(void *), void *arg) {
 #ifdef _WIN32
     {
         unsigned id = 0;
-        t->h = (HANDLE)_beginthreadex(NULL, 0, thread_main, st, 0, &id);
+        t->h = (HANDLE)_beginthreadex(NULL, NET_THREAD_STACK, thread_main, st, STACK_SIZE_PARAM_IS_A_RESERVATION, &id);
         t->id = (DWORD)id;
     }
     if (!t->h) { free(st); free(t); return NULL; }
 #else
-    if (pthread_create(&t->t, NULL, thread_main, st) != 0) { free(st); free(t); return NULL; }
+    {
+        pthread_attr_t at;
+        int rc;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, NET_THREAD_STACK);
+        rc = pthread_create(&t->t, &at, thread_main, st);
+        pthread_attr_destroy(&at);
+        if (rc != 0) { free(st); free(t); return NULL; }
+    }
 #endif
     return t;
 }
@@ -385,6 +401,37 @@ double net_time(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+/* The CPU time the calling thread has used, in seconds: what a measurement on a shared machine can rely on when the
+ * wall clock also counts the time the thread spent waiting for a core. On Windows the thread's cycle count (exact,
+ * where GetThreadTimes moves in 15.6 ms steps) over the TSC rate, which is measured against the performance counter
+ * from the first call on. */
+double net_thread_cpu_seconds(void) {
+#ifdef _WIN32
+    static double t0;
+    static unsigned long long c0;
+    static double rate;      /* TSC ticks per second */
+    ULONG64 cyc = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cyc);
+    unsigned long long tsc = __rdtsc();
+    double now = net_time();
+    if (t0 == 0.0) { t0 = now; c0 = tsc; }
+    if (now - t0 > 0.5) rate = (double)(tsc - c0) / (now - t0);
+    return rate > 0 ? (double)cyc / rate : (double)cyc / 3.0e9;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+int net_mutex_trylock(NetMutex *m) {
+#ifdef _WIN32
+    return TryEnterCriticalSection(&m->cs) != 0;
+#else
+    return pthread_mutex_trylock(&m->m) == 0;
 #endif
 }
 

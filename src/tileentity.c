@@ -1,5 +1,6 @@
 /* tileentity.c - tile entity data. Tile entities live as NBT compounds inside Chunk.tile_entities_nbt, so data that
  * is not interpreted yet (command blocks, spawners, structure blocks...) round-trips untouched. */
+#include "mods.h"
 #include "world.h"
 #include "entity.h"
 #include "player.h"
@@ -185,10 +186,22 @@ void tile_spawner_defaults(Nbt *t, const char *entity) {
 }
 
 /* called by world.c when a block changes: drop tile entities whose block no longer supports them */
+void (*g_mods_tile_changed_hook)(World *w, int x, int y, int z, uint32_t old_state, uint32_t new_state, int after);
+
 void tile_on_block_changed(World *w, int x, int y, int z, BState old_state, BState new_state) {
-    if (BS_ID(old_state) == BS_ID(new_state)) return;
+    if (g_mods_models_touch_hook && w->is_remote) g_mods_models_touch_hook(w, x, y, z);   /* a mod's dynamic models */
+    if (BS_ID(old_state) == BS_ID(new_state)) {
+        /* a mod's tile entity may be replaced by a change of state within its block (TileEntity.shouldRefresh) */
+        if (g_mods_tile_changed_hook && old_state != new_state) {
+            g_mods_tile_changed_hook(w, x, y, z, old_state, new_state, 0);
+            g_mods_tile_changed_hook(w, x, y, z, old_state, new_state, 1);
+        }
+        return;
+    }
+    if (g_mods_tile_changed_hook) g_mods_tile_changed_hook(w, x, y, z, old_state, new_state, 0);
     if (te_type_index(BS_ID(old_state)) != -1 || tile_get(w, x, y, z)) tile_remove(w, x, y, z);
     tile_rt_reset(w, x, y, z);
+    if (g_mods_tile_changed_hook) g_mods_tile_changed_hook(w, x, y, z, old_state, new_state, 1);
 }
 
 static void mark_dirty(World *w, int x, int z) {
@@ -240,7 +253,6 @@ void tile_fill_loot(World *w, int x, int y, int z, Entity *player) {
 }
 
 const char *i18n(const char *key);   /* gui.c: returns the key if missing */
-void player_send_status_message(Entity *player, const char *translation_key, int action_bar);   /* glue.c */
 
 /* TileEntityLockable.getName for the default (unnamed) containers */
 static const char *default_container_key(const char *id, int double_chest) {
@@ -298,17 +310,14 @@ int tile_try_open(World *w, int x, int y, int z, Entity *player) {
         const Nbt *disp = held && !stack_empty(held) && held->tag ? nbt_get(held->tag, "display") : NULL;
         const char *hname = disp ? nbt_string(disp, "Name", NULL) : NULL;
         if (!hname || strcmp(hname, code) != 0) {               /* EntityPlayer.canOpen */
+            /* new TextComponentTranslation("container.isLocked", getDisplayName()): the custom name as text, else
+             * the container's own translation */
             const char *name = nbt_string(t0, "CustomName", NULL);
             if ((!name || !name[0]) && t1) name = nbt_string(t1, "CustomName", NULL);
-            if (!name || !name[0]) name = i18n(default_container_key(id, n == 2));
-            const char *fmt = i18n("container.isLocked");
-            const char *p = strstr(fmt, "%s");
-            int skip = 2;
-            if (!p && (p = strstr(fmt, "%1$s"))) skip = 4;
-            char msg[256];
-            if (p) snprintf(msg, sizeof msg, "%.*s%s%s", (int)(p - fmt), fmt, name, p + skip);
-            else snprintf(msg, sizeof msg, "%s", fmt);
-            player_send_status_message(player, msg, 1);        /* ChatType.GAME_INFO */
+            StatusArg arg = {STATUS_ARG_TEXT, name};
+            if (!name || !name[0]) arg = (StatusArg){STATUS_ARG_KEY, default_container_key(id, n == 2)};
+            StatusMessage m = {"container.isLocked", NULL, NULL, 1, &arg};
+            player_send_status(player, &m, 1);                  /* ChatType.GAME_INFO */
             world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "block.chest.locked", SC_BLOCKS, 1.0f, 1.0f);
             return 0;
         }

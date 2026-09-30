@@ -561,8 +561,11 @@ float player_cooldown_fraction(Entity *player, int item_id, float partial) {
 
 int player_cooldown_active(Entity *player, int item_id) { return player_cooldown_fraction(player, item_id, 0.0f) > 0.0f; }
 
+void (*g_cooldown_hook)(Entity *player, int item, int ticks);
+
 void player_cooldown_set(Entity *player, int item_id, int ticks) {
     if (!player || item_id <= 0) return;
+    if (g_cooldown_hook && player->world && !player->world->is_remote) g_cooldown_hook(player, item_id, ticks);
     Living *lv = entity_living(player);
     int i = cooldown_find(lv, item_id);
     if (i < 0) {
@@ -580,6 +583,7 @@ void player_cooldown_remove(Entity *player, int item_id) {
     int i = cooldown_find(lv, item_id);
     if (i < 0) return;
     lv->cooldowns[i] = lv->cooldowns[--lv->cooldown_count];
+    if (g_cooldown_hook && player->world && !player->world->is_remote) g_cooldown_hook(player, item_id, 0);
 }
 
 /* CooldownTracker.tick (EntityPlayer.onUpdate) */
@@ -760,7 +764,8 @@ void player_attack_entity(Player *p, Entity *target) {
         int strong = f3 > 0.9f, sprint_kb = 0, kb = 0;
         kb += ench_level(held, 19);
         if (e->sprinting && strong) {
-            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.knockback", SC_PLAYERS, 1.0f, 1.0f);
+            /* attackTargetEntityWithCurrentItem: world.playSound((EntityPlayer)null, ...), silent on a client world */
+            if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.knockback", SC_PLAYERS, 1.0f, 1.0f);
             kb++;
             sprint_kb = 1;
         }
@@ -814,16 +819,16 @@ void player_attack_entity(Player *p, Entity *target) {
                     DamageSource s2 = ds_player(e);
                     entity_attack_from(o, &s2, f5);
                 }
-                world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.sweep", SC_PLAYERS, 1.0f, 1.0f);
+                if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.sweep", SC_PLAYERS, 1.0f, 1.0f);
                 double dx = -mh_sin(yaw), dz = mh_cos(yaw);
                 world_spawn_particle(w, PT_SWEEP_ATTACK, e->posX + dx, e->posY + (double)e->height * 0.5, e->posZ + dz, 0.0, 0.0, 0.0, 0);
             }
             if (crit) {
-                world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.crit", SC_PLAYERS, 1.0f, 1.0f);
+                if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.crit", SC_PLAYERS, 1.0f, 1.0f);
                 spawn_crit_particles(w, target, PT_CRIT);
             }
             if (!crit && !sweep)
-                world_play_sound(w, NULL, e->posX, e->posY, e->posZ, strong ? "entity.player.attack.strong" : "entity.player.attack.weak", SC_PLAYERS, 1.0f, 1.0f);
+                if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, strong ? "entity.player.attack.strong" : "entity.player.attack.weak", SC_PLAYERS, 1.0f, 1.0f);
             if (f2 > 0.0f) spawn_crit_particles(w, target, PT_CRIT_MAGIC);
             living_set_last_attacked(e, target);
             if (entity_is_living(target)) combat_apply_thorns(target, e);
@@ -853,7 +858,7 @@ void player_attack_entity(Player *p, Entity *target) {
             }
             player_add_exhaustion(p, 0.1f);
         } else {
-            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.nodamage", SC_PLAYERS, 1.0f, 1.0f);
+            if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.nodamage", SC_PLAYERS, 1.0f, 1.0f);
             if (lit) entity_extinguish(target);
         }
     }
@@ -931,10 +936,25 @@ int player_interact_entity(Player *p, Entity *target, int hand) {
     return 0;
 }
 
+int player_apply_entity_interaction(Player *p, Entity *target, Vec3d hit, int hand) {
+    if (!p || !target || target->isDead || !target->type) return 0;
+    const EntityVT *vt = entity_vt(target);
+    return vt->apply_player_interaction ? vt->apply_player_interaction(target, &p->e, hit, hand) : 0;
+}
+
 /* ------------------------------------------------------------------ per-tick player extras */
 static int collide_filter(Entity *o, void *ctx) { (void)ctx; return !o->isDead && o->kind != ENT_PLAYER; }
 /* getTeamCollisionPredicate(player) (commands agent: scoreboard team collisionRule) */
 static int push_filter(Entity *o, void *ctx) { return o->kind != ENT_PLAYER && entity_can_be_pushed(o) && sb_collision_ok((Entity *)ctx, o); }
+
+/* EntityPlayer.onUpdate for the client's own player (EntityPlayerSP, on a WorldClient): what it keeps a copy of and
+ * counts down by itself between the server's packets - the item cooldowns (SPacketCooldown) and the effects'
+ * durations (SPacketEntityEffect). The rest of onUpdate is the server's. */
+void entity_player_tick_client(Player *p) {
+    if (!p || p->dead) return;
+    cooldown_tick(&p->e);
+    potion_tick_effects(&p->e);
+}
 
 void entity_player_tick_extras(Player *p) {
     Entity *e = &p->e;

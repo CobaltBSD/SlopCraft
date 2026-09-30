@@ -44,6 +44,8 @@ void player_wake_up(Player *p);
 void render_entities(World *w, Player *p, float partial, const Frustum *f);
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f);
 void render_hand(Game *g, float partial);
+/* mods.h (mods_draw.c): the mods' drawing passes; NULL without the mod layer */
+void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
 int  rm_toggle_debug_bounding_box(void);   /* render_mobs.c: RenderManager.setDebugBoundingBox (F3+B) */
 void render_block_damage(Game *g, float partial);
 void render_weather(Game *g, float partial);
@@ -91,8 +93,21 @@ static void set_ingame_not_focus(Game *g) {
     plat_grab_mouse(0);
 }
 
+int (*g_forge_screen_open_hook)(Game *g, const char *vanilla_name);
+int g_forge_screen_event_posted;
+
 void game_display_screen(Game *g, Screen *s) {
     thread_guard_client_only("game_display_screen");
+    /* Minecraft.displayGuiScreen posts GuiOpenEvent first: a mod may put its own screen up in place of this one
+     * (IndustrialCraft's sound options), ask for none, or cancel the change */
+    if (g_forge_screen_open_hook && !g_forge_screen_event_posted && (s || g->screen)) {
+        int r = g_forge_screen_open_hook(g, s ? s->cls->name : NULL);
+        if (r) {
+            if (s) { free(s->data); free(s); }
+            if (r == 1) return;
+            s = NULL;
+        }
+    }
     if (g->screen) {
         if (g->screen->cls->close) g->screen->cls->close(g->screen, g);
         free(g->screen);
@@ -311,18 +326,24 @@ static void hook_open_sign(void *ctx, Player *p, int x, int y, int z) {
     game_display_screen(g, screen_sign_editor(x, y, z));
 }
 
-static void hook_status(void *ctx, Player *p, const char *key, int action_bar) {
+static void hook_status(void *ctx, Player *p, const StatusMessage *m, int action_bar) {
     Game *g = ctx;
     /* EntityPlayerMP.sendStatusMessage goes to that player's connection; only the local EntityPlayerSP's lands in
-     * this chat. A player the integrated server serves has its own route (server_players.c) - and once the server
-     * has a thread, this chat buffer is not the server's to write. */
+     * this chat. A player the integrated server serves has its own route (server_window.c's status hook, in
+     * front of this one) - and once the server has a thread, this chat buffer is not the server's to write. */
     if (p && g->player && p != g->player) return;
+    /* the same component the server would send, formatted as an SPacketChat's is (getFormattedText) */
+    char *json = status_message_json(m);
+    char *text = json ? net_text_format_json(json) : NULL;
+    free(json);
+    if (!text) return;
     if (action_bar) {
-        snprintf(g->title_overlay, sizeof g->title_overlay, "%s", i18n(key));
+        snprintf(g->title_overlay, sizeof g->title_overlay, "%s", text);
         g->title_overlay_time = 60;
     } else {
-        game_chat(g, "%s", i18n(key));
+        game_chat(g, "%s", text);
     }
+    free(text);
 }
 
 void dimension_tick(Game *g);
@@ -396,8 +417,8 @@ static int g_server_thread = -1;
 void game_set_server_thread(int on) { g_server_thread = on ? 1 : 0; }
 
 /* On by default, as vanilla's is: MinecraftServer.run has a thread of its own and the frame loop waits for no
- * world tick.  --no-server-thread (SC_SERVER_THREAD=0) puts it back on the frame loop, which is what a debugger,
- * a deterministic replay or a mod-loaded world wants (server_thread_start turns itself off for the last). */
+ * world tick.  --no-server-thread (SC_SERVER_THREAD=0) puts it back on the frame loop, which is what a debugger
+ * or a deterministic replay wants. A world with Lua mods keeps the thread too (mods.h, THREADING). */
 int game_server_thread_enabled(void) {
     if (g_server_thread < 0) {
         const char *e = getenv("SC_SERVER_THREAD");
@@ -577,16 +598,12 @@ static void right_click_mouse(Game *g) {
             Entity *t = g->hit.entity;
             /* PlayerControllerMP.interactWithEntity(player, entity, ray, hand): CPacketUseEntity INTERACT_AT with the
              * hit position relative to the entity, then Entity.applyPlayerInteraction; only EntityArmorStand
-             * overrides it, and on the client it answers SUCCESS unless it is a marker or a name tag is held. The
-             * integrated server's armour stand swap is part of the stand's own interaction here. */
-            if (net_active()) {
-                net_send_use_entity(t->id, 2, hand, (float)(g->hit.hit.x - t->posX), (float)(g->hit.hit.y - t->posY),
-                                    (float)(g->hit.hit.z - t->posZ));
-                if (p->game_type != 3 && entity_is_type(t, "armor_stand") && !entity_get_int(t, "armor_stand.marker", 0) &&
-                    !(!stack_empty(st) && st->id == 421))
-                    return;
-                net_send_use_entity(t->id, 0, hand, 0, 0, 0);   /* interactWithEntity(player, entity, hand) */
-            }
+             * overrides it, and on the client it answers SUCCESS unless it is a marker or a name tag is held (the
+             * swap itself is the server's, from the packet). A spectator gets PASS without asking the entity. */
+            Vec3d rel = {g->hit.hit.x - t->posX, g->hit.hit.y - t->posY, g->hit.hit.z - t->posZ};
+            if (net_active()) net_send_use_entity(t->id, 2, hand, (float)rel.x, (float)rel.y, (float)rel.z);
+            if (p->game_type != 3 && player_apply_entity_interaction(p, t, rel, hand)) return;
+            if (net_active()) net_send_use_entity(t->id, 0, hand, 0, 0, 0);   /* interactWithEntity(player, entity, hand) */
             if (player_interact_entity(p, t, hand)) return;   /* EntityPlayer.interactOn: no swing */
         }
         if (g->hit.type == HIT_BLOCK && blk_material(world_get_state(g->world, g->hit.x, g->hit.y, g->hit.z)) != &MAT_AIR) {
@@ -853,6 +870,7 @@ static void handle_event(Game *g, const Event *ev) {
                 } else {
                     keys_set_state(&g_options, ev->key, 1);
                     keys_on_press(&g_options, ev->key);
+                    if (!g->screen) mods_event_key_input(ev->key, 1);   /* FMLCommonHandler.fireKeyInput */
                 }
                 /* runTickKeyboard: with the pie chart up, 0 goes back to the parent section and 1-9 open a child */
                 if (g_options.show_debug_profiler_chart) {
@@ -865,6 +883,7 @@ static void handle_event(Game *g, const Event *ev) {
     case EV_KEY_UP:
         debug_crash_key_check(g);
         keys_set_state(&g_options, ev->key, 0);
+        if (!g->screen && g->world) mods_event_key_input(ev->key, 0);
         /* runTickKeyboard: the debug overlay toggles when F3 is RELEASED, and not at all if F3 was used as a
          * modifier meanwhile. Outside the screen/world guard, as vanilla's release branch is. Shift / Alt held at
          * that moment open the profiler pie / the lagometer with it. */
@@ -890,6 +909,7 @@ static void handle_event(Game *g, const Event *ev) {
             /* Minecraft.runTickMouse: the middle button opens the spectator menu while spectating */
             if (g->player && g->player->game_type == 3 && ev->key == MOUSE_MIDDLE) gui_spectator_middle_click();
             else keys_on_press(&g_options, ev->key - 100);
+            mods_event_key_input(ev->key - 100, 1);   /* FMLCommonHandler.fireMouseInput */
         }
         break;
     case EV_MOUSE_UP:
@@ -1163,8 +1183,10 @@ static void run_tick(Game *g) {
     /* the integrated server (server.h): incoming packets and NetHandlerPlayServer.update before the world tick,
      * PlayerChunkMap.tick and the flush after it. Both are no-ops while no world is shared to LAN. */
     server_tick_pre(g);
-    /* the mods' tick event brackets the whole tick, the integrated server included, and runs on this thread -
-     * the only thread Lua ever runs on (mods.h). Both calls return on their first line with no mods loaded. */
+    /* the mods' tick event brackets the client's tick (and the integrated server's too when it has no thread of its
+     * own), on this thread; with Lua mods a server thread holds the bus lock across each of its ticks, so a
+     * handler here never sees the server's worlds mid-tick (mods.h, THREADING). Both calls return on their first
+     * line with no mods loaded. */
     mods_event_tick(0);
     run_tick_body(g);
     tp_mark_server_start();
@@ -1233,6 +1255,7 @@ static void run_tick_body(Game *g) {
     tutorial_update(g);              /* [gui] Minecraft.runTick: after updateEntities, before world.tick */
     tp_mark(TP_PLAYER);
     world_client_update_blocks(g);   /* WorldClient.tick -> updateBlocks */
+    if (g_mods_tile_tick_hook) g_mods_tile_tick_hook(w);   /* World.updateEntities: the mods' client-side ITickable tiles */
     tp_mark(TP_CLIENTBLOCKS);
     /* WorldClient: the server drives blocks, weather and entities */
     w->info.total_time++;
@@ -1375,6 +1398,7 @@ static void render_world(Game *g, float partial) {
     prof_end_start("entities");
     render_world_entities(w, p, partial, &fr);
     render_tile_entities(w, p, partial, &fr);
+    if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_TILES, partial, 0, 0);   /* the mods' tile renderers */
     if (profiling) {
         if (prof_sync) glFinish();
         prof[4] += plat_time() - t4;
@@ -1418,6 +1442,8 @@ static void render_world(Game *g, float partial) {
     glDisable(GL_FOG);
     prof_end_start("clouds");
     rw_render_clouds_check(w, p, partial, g->display_width, g->display_height, 1);
+    /* ForgeHooksClient.dispatchRenderLast: RenderWorldLastEvent, sc.render.world */
+    if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_WORLD, partial, 0, 0);
     g->debug_fps_quads = quads;
     glClear(GL_DEPTH_BUFFER_BIT);
     prof_end_start("hand");
@@ -1473,6 +1499,8 @@ static void render_frame(Game *g, float partial) {
             hud_draw(g, partial);
             net_scoreboard_draw(g);
             if (key_is_down(&g_options, KB_PLAYERLIST)) net_tab_overlay_draw(g);
+            /* RenderGameOverlayEvent.Post(ALL), sc.render.hud */
+            if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_HUD, partial, g->scaled_width, g->scaled_height);
         }
         prof_end();
     } else {
@@ -1734,7 +1762,7 @@ static void script_run(Game *g, int frame) {
             ev.type = EV_KEY_UP; handle_event(g, &ev);
         }
         else if (!strcmp(l->op, "char")) { ev.type = EV_CHAR; ev.chr = (uint32_t)atoi(l->arg); handle_event(g, &ev); }
-        else if (!strcmp(l->op, "down")) { ev.type = EV_MOUSE_DOWN; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; g->in_game_has_focus = 1; handle_event(g, &ev); }
+        else if (!strcmp(l->op, "down")) { ev.type = EV_MOUSE_DOWN; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; if (!g->screen) g->in_game_has_focus = 1; handle_event(g, &ev); }   /* a screen's click is its own: forcing focus under one would let a click that closes it fall through to the world, which setIngameFocus's leftClickCounter prevents */
         else if (!strcmp(l->op, "up")) { ev.type = EV_MOUSE_UP; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; handle_event(g, &ev); }
         else if (!strcmp(l->op, "mouse")) { sscanf(l->arg, "%d %d", &script_mouse_x, &script_mouse_y); }
         else if (!strcmp(l->op, "look") && g->player) {
@@ -1806,10 +1834,12 @@ static void stream_log(Game *g) {
     static int enabled = -1;
     if (enabled < 0) enabled = getenv("SC_STREAMLOG") != NULL;
     if (!enabled || !g->world) return;
-    static double t0, window;
+    static double t0, window, cpu0;
     double now = plat_time();
-    if (t0 == 0.0) { t0 = now; window = now; return; }
+    if (t0 == 0.0) { t0 = now; window = now; cpu0 = net_thread_cpu_seconds(); return; }
     if (now - window < 1.0) return;
+    double cpu = net_thread_cpu_seconds(), client_cpu = (cpu - cpu0) / (now - window);
+    cpu0 = cpu;
     window = now;
     ChunkStats cs;
     chunks_stats(&cs);
@@ -1821,10 +1851,10 @@ static void stream_log(Game *g) {
     int nocol = 0, unbuilt = 0, inflight = 0, qdepth = 0;
     chunks_frontier(&nocol, &unbuilt, &inflight, &qdepth);
     log_info("stream: t %.2fs fps %d vis %d/%d built %d chunks %d gen %d (%.1fms) disk %d (%.1fms) recv %d "
-             "| provider %.0fms/s (populate %.0f) | nocol %d unbuilt %d inflight %d q %d",
+             "| provider %.0fms/s (populate %.0f) | nocol %d unbuilt %d inflight %d q %d | client cpu %.0f ms/s",
              now - t0, g->fps, cs.sections_visible, cs.sections_total, g->debug_chunk_updates,
              g->world->chunk_count, gen, gen_s * 1e3, disk, disk_s * 1e3, world_stream_stub_count(),
-             load_s * 1e3, pop_s * 1e3, nocol, unbuilt, inflight, qdepth);
+             load_s * 1e3, pop_s * 1e3, nocol, unbuilt, inflight, qdepth, client_cpu * 1e3);
 }
 
 /* SC_FRAMELOG: once a second, the distribution of frame-to-frame intervals (what the eye sees, which an averaged
@@ -2066,8 +2096,17 @@ static int game_mod_change_dimension(int dim) {
 #ifdef SC_SERVER
 #define main slopcraft_client_main
 #endif
+/* SC_TIMELOG=1: the wall-clock seconds since main() at each step of the start-up, and at the first frames */
+static double g_startup_t0;
+static void startup_mark(const char *what) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("SC_TIMELOG") != NULL;
+    if (enabled) log_info("startup: %s at %.2f s", what, plat_time() - g_startup_t0);
+}
+
 int main(int argc, char **argv) {
     Game *g = &g_game;
+    g_startup_t0 = plat_time();
     thread_guard_set_client();     /* util.h: everything client-side belongs to this thread (SC_THREADGUARD=1) */
     memset(g, 0, sizeof *g);
     const char *world_arg = NULL, *root_arg = NULL, *shot_arg = NULL;
@@ -2164,17 +2203,31 @@ int main(int argc, char **argv) {
     g_mods_open_gui_impl = game_open_mod_gui;
     g_mods_change_dimension_impl = game_mod_change_dimension;
     mods_init(g->game_dir);
+    startup_mark("lua mods loaded");
     blocks_init();
     item_init();
+    startup_mark("blocks and items");
     /* [forge] Loader.loadMods, between the registries existing and the resources being read: mod discovery,
      * construction, pre-initialisation and the registry events. Does nothing at all in a build without FORGE, and
      * nothing on a machine with no mods or no Java. */
+    forge_bridge_register();
     forge_boot(g->root, g->game_dir);
+    startup_mark("forge boot");
     if (!assets_init(g->root))
         fatal("no default resources under %s/resources: import them once with --import-jar <minecraft-1.12.2-client.jar>",
               g->root);
+    startup_mark("assets");
     resourcepacks_init(g);            /* [gui] ResourcePackRepository: the packs selected in options.txt stack on top */
     i18n_load(g_options.lang);        /* LanguageManager first: Minecraft.isUnicode decides the GUI scale */
+    startup_mark("resource packs and language");
+    /* The headless build takes over neither the screen nor the speakers: the sound engine runs exactly as usual
+     * (events are still resolved, scheduled and mixed, so the "sound" script op and the sound code paths are
+     * exercised), but no output device is opened, so a scripted run in the background stays silent - and a machine
+     * with no display very likely has no sound card either. Started this early because it needs only the resources,
+     * and opening the device (on a thread of its own, sound.c) then overlaps the window, the models and the mods. */
+    if (plat_is_headless()) sound_init_offline();
+    else sound_init(g->root);
+    startup_mark("sound");
     /* The window comes before the atlas, as in Minecraft.init (createDisplay, then the TextureMap): stitching asks
      * the driver for its largest usable texture, which needs a context to ask. */
     if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
@@ -2182,22 +2235,38 @@ int main(int argc, char **argv) {
     plat_get_size(&g->display_width, &g->display_height);
     update_scaled(g);
     g->focused = 1;
+    /* The stitch and the bake, once. Vanilla's Minecraft.init stitches and bakes as it registers the ModelManager,
+     * and Forge 1.12's finishMinecraftLoading no longer reloads the resources after the mods' init and post-init
+     * (fml.reloadResourcesOnStart). The engine pulls a Forge mod's quads out of its models at bake time rather than
+     * drawing them lazily as Forge does, so with Forge mods the one pass comes after their init and post-init: what
+     * a mod only has from a reload listener it registers there (IndustrialCraft's quads) is in it. */
+    int forge_late = forge_mod_count() > 0;
     models_set_mipmap_levels(g_options.mipmap_levels);   /* TextureMap.setMipmapLevels, before the stitch */
-    if (!models_init()) fatal("model loading failed");
-    item_models_init();
-    models_upload_atlas(g_options.mipmap_levels);
-    forge_finish_loading();           /* [forge] init, IMC, post-init, load complete: after the resources are up */
+    startup_mark("window");
+    if (!forge_late) {
+        if (!models_init()) fatal("model loading failed");
+        startup_mark("models");
+        item_models_init();
+        models_upload_atlas(g_options.mipmap_levels);
+        startup_mark("item models and atlas");
+    }
+    forge_finish_loading();           /* [forge] init, IMC, post-init, load complete */
+    startup_mark("forge finish loading");
+    if (forge_late) {
+        if (!models_init()) fatal("model loading failed");
+        item_models_init();
+        models_upload_atlas(g_options.mipmap_levels);
+        startup_mark("models, item models and atlas (after the Forge mods)");
+    }
     mods_start(g);                    /* the Lua mods' "ready" phase, for the same reason */
+    startup_mark("lua mods ready");
     rw_init();
+    startup_mark("world renderer");
     biome_colors_init();
     font_init(gui_is_unicode());      /* FontRenderer.setUnicodeFlag(Minecraft.isUnicode()) */
+    startup_mark("colours and font");
     commands_init();                  /* also registers the command block and sign click command hooks */
-    /* The headless build takes over neither the screen nor the speakers: the sound engine runs exactly as usual
-     * (events are still resolved, scheduled and mixed, so the "sound" script op and the sound code paths are
-     * exercised), but no output device is opened, so a scripted run in the background stays silent - and a machine
-     * with no display very likely has no sound card either. */
-    if (plat_is_headless()) sound_init_offline();
-    else sound_init(g->root);
+    startup_mark("commands");
     g_event_hooks.ctx = g;
     g_event_hooks.play_sound = hook_play_sound;
     g_event_hooks.play_event = hook_play_event;
@@ -2217,6 +2286,7 @@ int main(int argc, char **argv) {
     glCullFace(GL_BACK);
     if (g_options.fullscreen) plat_set_fullscreen(1);
     drop_privileges(g, shot_arg);
+    startup_mark("engine ready");
 
     if (new_world_arg) {
         if (!game_create_world(g, new_world_arg, new_world_arg, atoll(new_seed_arg), 0, "default")) log_warn("could not create world");
@@ -2239,6 +2309,7 @@ int main(int argc, char **argv) {
         net_parse_address(connect_arg, host, sizeof host, &port);
         net_connect(g, host, port);
     } else if (!g->world) game_display_screen(g, screen_main_menu());
+    startup_mark(g->world ? "world open" : "main menu");
 
     g->running = 1;
     double last = plat_time();
@@ -2250,6 +2321,7 @@ int main(int argc, char **argv) {
         while (plat_poll_event(&ev)) handle_event(g, &ev);
         prof_start("scheduledExecutables");
         net_poll(g);                /* Minecraft.runGameLoop: the queued packet tasks, every frame before the ticks */
+        mods_client_frame();        /* and what the mods' server-side handlers queued for this side (mods.h) */
         prof_end();
         double now = plat_time();
         g->tick_accum += (now - last) * 20.0;
@@ -2309,12 +2381,14 @@ int main(int argc, char **argv) {
         prof_start("display_update");
         double t_swap = plat_time();
         plat_swap_buffers();
+        mods_lock_turn_end();       /* mods.h: the frame is on screen, the server may have the bus lock back */
         prof_end();
         g_prof_frame += plat_time() - t_frame;
         frame_log(now, t_swap - t_frame, plat_time() - t_swap);
         stream_log(g);
         gui_frame_timer_mark();     /* Minecraft.frameTimer.addFrame, for the Alt+F3 lagometer */
         frame++;
+        if (frame == 1) startup_mark("first frame");
         g->frame_counter++;
         if (plat_time() - g->fps_time >= 1.0) {
             g->fps = g->frame_counter;

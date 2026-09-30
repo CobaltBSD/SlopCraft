@@ -2,6 +2,7 @@
  * play packet handlers (NetHandlerPlayClient), applied to the local World (is_remote = 1) / Player. Nothing in here
  * touches OpenGL or screens directly: renderer and GUI reactions go through g_net_hooks (installed by
  * gui_multiplayer.c), so the whole client can be driven headlessly. Also: the server list ping (ServerPinger). */
+#include "mods.h"
 #include "net.h"
 #include "world.h"
 #include "player.h"
@@ -12,7 +13,9 @@
 #include "advancements.h"   /* SPacketAdvancementInfo */
 #include "maps.h"           /* SPacketMaps */
 #include "assets.h"         /* SPacketResourcePackSend: the server pack stacks over the selected ones */
+#include "render_tile.h"    /* SPacketBlockAction: chest and shulker lids */
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -216,7 +219,7 @@ int net_player_ready(void) {
 static World *create_remote_world(Game *g, int dimension, int game_type, int difficulty, int hardcore, const char *level_type) {
     World *w = xcalloc(1, sizeof *w);
     w->dimension = dimension;
-    w->has_sky_light = dimension == 0;
+    w->has_sky_light = world_dimension_has_sky(dimension);
     w->is_remote = 1;
     w->read_only = 1;
     jr_seed(&w->rand, (int64_t)(net_time() * 1000003.0));
@@ -230,6 +233,7 @@ static World *create_remote_world(Game *g, int dimension, int game_type, int dif
     w->info.initialized = 1;
     w->game = g;
     world_calculate_skylight_subtracted(w, 1.0f);
+    if (g_mods_world_hook) g_mods_world_hook(w, 0);   /* WorldEvent.Load on the client */
     return w;
 }
 
@@ -260,7 +264,25 @@ static void clear_window(void) {
     g_net.window_type[0] = 0;
     g_net.window_title[0] = 0;
     g_net.window_slot_count = 0;
+    g_net.window_layout_count = 0;
     memset(g_net.window_props, 0, sizeof g_net.window_props);
+}
+
+/* a mod's message over "SC|net" (sc.net, mods.h): mod_lua.c sets it; NULL without the mod layer */
+void (*g_mods_net_client_hook)(const uint8_t *data, size_t len);
+/* a mod's named channel (mods.h, mods_net.c sets it); NULL without the mod layer */
+int (*g_mods_channel_client_hook)(const char *channel, const uint8_t *data, size_t len);
+
+/* FML's OpenGui: the Forge layer builds the mod's screen (src/forge/forge_bridge.c); NULL without one */
+void (*g_net_forge_open_gui)(Game *g, int window_id, const char *mod, int gui_id, int x, int y, int z);
+
+/* A mod opened a container window by its own packet (not SPacketOpenWindow or FML's OpenGui): from here on the
+ * window's packets are for it */
+void net_adopt_window(int window_id, const char *type) {
+    if (window_id == g_net.window_id) return;
+    clear_window();
+    g_net.window_id = window_id;
+    snprintf(g_net.window_type, sizeof g_net.window_type, "%s", type ? type : "forge:");
 }
 
 static void profile_names_clear(void);
@@ -443,6 +465,7 @@ static void handle_login(Game *g, int id, PRead *r) {
         pr_string(r, uuid, sizeof uuid, 36);
         pr_string(r, name, sizeof name, 16);
         log_info("net: logged in as %s (%s)", name, uuid);
+        g_net.have_uuid = net_uuid_parse(uuid, g_net.uuid);
         /* NetHandlerLoginClient.handleLoginSuccess adopts the profile the server assigns. A server (or a proxy in
          * front of one) may hand back a different spelling of the name than we sent; keeping our own would leave
          * the client's idea of itself out of step with the server's for chat, teams and the scoreboard. */
@@ -469,7 +492,7 @@ static void handle_login(Game *g, int id, PRead *r) {
 static void chunk_height_map(Chunk *c) {
     int top = 0;
     for (int i = CHUNK_SECTIONS - 1; i >= 0; i--) if (c->sections[i]) { top = c->sections[i]->y_base; break; }
-    c->height_map_min = 1 << 30;
+    c->height_map_min = INT_MAX;   /* Integer.MAX_VALUE: no column has a block */
     for (int lz = 0; lz < 16; lz++)
         for (int lx = 0; lx < 16; lx++) {
             int h = 0;
@@ -502,11 +525,17 @@ static void merge_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
  * 6 banner, 7 structure block, 8 end gateway, 9 sign, 10 shulker box, 11 bed) its readFromNBT runs. Tile entities are
  * kept as their NBT here, so readFromNBT is a replacement of the compound, except for the keys that class only reads
  * when present (kept when the update lacks them). */
+/* mods_tiles.c: SPacketUpdateTileEntity for a mod's tile entity; NULL without the mod layer */
+int (*g_mods_tile_client_hook)(World *w, int x, int y, int z, int action, const struct Nbt *tag);
+/* mods_tiles.c: a mod's tile entity tag in SPacketChunkData */
+int (*g_mods_tile_chunk_tag_hook)(World *w, const struct Nbt *tag);
+
 static void update_tile_entity(World *w, int action, const Nbt *tag, int x, int y, int z) {
     static const char *const IDS[12] = {NULL, "minecraft:mob_spawner", "minecraft:command_block", "minecraft:beacon",
                                         "minecraft:skull", "minecraft:flower_pot", "minecraft:banner",
                                         "minecraft:structure_block", "minecraft:end_gateway", "minecraft:sign",
                                         "minecraft:shulker_box", "minecraft:bed"};
+    if (g_mods_tile_client_hook && g_mods_tile_client_hook(w, x, y, z, action, tag)) return;   /* a mod's tile */
     if (!tag || tag->type != TAG_COMPOUND || action < 1 || action > 11) return;
     Nbt *t = tile_get_or_create(w, x, y, z);
     if (!t || strcmp(nbt_string(t, "id", ""), IDS[action])) return;
@@ -564,6 +593,7 @@ static void handle_chunk_data(Game *g, PRead *r) {
     if (!c) {
         c = world_get_chunk(w, cx, cz);   /* no save dir, no generator: an empty chunk */
     } else if (full) {
+        if (g_mods_tile_chunk_hook) g_mods_tile_chunk_hook(w, c, 0);   /* the mods' tiles of the old chunk go */
         nbt_free(c->tile_entities_nbt);
         c->tile_entities_nbt = NULL;
     }
@@ -595,12 +625,16 @@ static void handle_chunk_data(Game *g, PRead *r) {
     c->loaded = 1;
     chunk_height_map(c);
     for (int i = 0; i < CHUNK_SECTIONS; i++) c->dirty_sections[i] = 1;
+    if (!full && g_mods_tile_chunk_hook) g_mods_tile_chunk_hook(w, c, 2);   /* the mods' tiles whose blocks went */
     int32_t n = pr_varint(r);
     for (int i = 0; i < n && !r->err; i++) {
         Nbt *t = pr_nbt(r);
-        if (t) merge_tile_entity(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
+        /* a mod's tile is made (or updated) from the tag the server sent; the rest are the engine's records */
+        if (t && !(g_mods_tile_chunk_tag_hook && g_mods_tile_chunk_tag_hook(w, t)))
+            merge_tile_entity(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
         nbt_free(t);
     }
+    if (g_mods_models_chunk_hook) g_mods_models_chunk_hook(w, c);  /* and the models that follow them */
     world_mark_render_dirty(w, cx * 16, 0, cz * 16, cx * 16 + 15, 255, cz * 16 + 15);
     g_net.chunks_received++;
 }
@@ -645,6 +679,15 @@ ItemStack *net_window_slot(int window_id, int slot) {
 
 /* player inventory part of an open container mirrors InventoryPlayer (the slots share the same inventory) */
 static void window_mirror_player(Player *p, int slot, const ItemStack *st) {
+    if (g_net.window_layout_count > 0) {
+        /* a Forge window: the mod's Container says which of its slots are the player's */
+        int code = slot < g_net.window_layout_count ? g_net.window_layout[slot] : 0;
+        if (!p || code >= 0) return;
+        int j = -1 - code;
+        ItemStack *dst = j < 36 ? &p->main[j] : j < 40 ? &p->armor[j - 36] : &p->offhand;
+        set_stack(dst, stack_copy(st));
+        return;
+    }
     int base = window_container_size();
     if (!p || slot < base) return;
     int k = slot - base;
@@ -721,9 +764,10 @@ static void handle_explosion(Game *g, PRead *r) {
     const uint8_t *recs = pr_ptr(r, (size_t)n * 3);
     float mx = pr_f32(r), my = pr_f32(r), mz = pr_f32(r);
     if (r->err) return;
-    /* Explosion.doExplosionB(true) on the client */
-    world_play_sound(w, NULL, x, y, z, "entity.generic.explode", SC_BLOCKS, 4.0f,
-                     (1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f) * 0.7f);
+    /* Explosion.doExplosionB(true) on the client. Its World.playSound(null, ...) plays nothing on a WorldClient -
+     * the server's explosion sound arrives as SPacketSoundEffect - but the pitch is still drawn from World.rand */
+    jr_next_float(&w->rand);
+    jr_next_float(&w->rand);
     world_spawn_particle(w, strength >= 2.0f ? PT_EXPLOSION_HUGE : PT_EXPLOSION_LARGE, x, y, z, 1.0, 0.0, 0.0, 0);
     for (int32_t i = 0; i < n; i++) {
         int px = bx + (int8_t)recs[i * 3], py = by + (int8_t)recs[i * 3 + 1], pz = bz + (int8_t)recs[i * 3 + 2];
@@ -1255,7 +1299,9 @@ static void handle_custom_payload(Game *g, PRead *r) {
     char channel[32];
     pr_string(r, channel, sizeof channel, 20);
     if (r->err) return;
-    if (!strcmp(channel, "MC|Brand")) {
+    if (g_mods_channel_client_hook && g_mods_channel_client_hook(channel, r->data + r->pos, r->len - r->pos)) {
+        /* a mod's own channel (Forge's NetworkRegistry, sc.net.channel) */
+    } else if (!strcmp(channel, "MC|Brand")) {
         pr_string(r, g_net.server_brand, sizeof g_net.server_brand, 32767);
     } else if (!strcmp(channel, "MC|TrList")) {
         handle_trade_list(g, r);
@@ -1268,6 +1314,23 @@ static void handle_custom_payload(Game *g, PRead *r) {
         if (held->id != 387 || held->count <= 0) return;   /* Items.WRITTEN_BOOK */
         g_net.books_opened++;
         if (g_net_hooks.open_book) g_net_hooks.open_book(g, hand);
+    } else if (!strcmp(channel, "SC|net")) {
+        /* a mod's message (sc.net) */
+        if (g_mods_net_client_hook) g_mods_net_client_hook(r->data + r->pos, r->len - r->pos);
+    } else if (!strcmp(channel, "FML")) {
+        /* FMLMessage, discriminator first; 1 is OpenGui: window id, mod id, the mod's gui id, x, y, z. It stands
+         * in for SPacketOpenWindow, and the window's contents follow as SPacketWindowItems. */
+        int disc = pr_u8(r);
+        if (r->err || disc != 1) { g_net.payloads_ignored++; return; }
+        int window = pr_i32(r);
+        char mod[128];
+        pr_string(r, mod, sizeof mod, 32767);
+        int gui = pr_i32(r), x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+        if (r->err) return;
+        clear_window();
+        g_net.window_id = window;
+        snprintf(g_net.window_type, sizeof g_net.window_type, "forge:%s", mod);
+        if (g_net_forge_open_gui) g_net_forge_open_gui(g, window, mod, gui, x, y, z);
     } else if (!strcmp(channel, "MC|StopSound")) {
         char category[64] = "", sound[257] = "";
         pr_string(r, category, sizeof category, 32767);
@@ -1359,6 +1422,9 @@ static void remove_network_entity(Game *g, int id) {
     Entity *e = world_entity_by_id(g->world, id);
     if (!e || (g->player && e == &g->player->e)) return;
     if (e->kind == ENT_PLAYER) profile_name_drop(id);
+    /* EntityFishHook.setDead: angler.fishEntity = null */
+    Entity *angler = world_entity_by_id(g->world, entity_get_int(e, "fishing_hook.owner_id", 0));
+    if (angler && angler->kind == ENT_PLAYER && angler->player && angler->player->fishing_hook == e) angler->player->fishing_hook = NULL;
     world_remove_entity_ptr(g->world, e);
     entity_free(e);
 }
@@ -1445,9 +1511,17 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         int vx = pr_i16(r), vy = pr_i16(r), vz = pr_i16(r);
         if (r->err) return 1;
         remove_network_entity(g, eid);
+        /* handleSpawnObject(90): an EntityFishHook only for an angler this client knows, which it becomes the
+         * fishEntity of */
+        Entity *angler = type == 90 ? world_entity_by_id(w, data) : NULL;
+        if (type == 90 && (!angler || angler->kind != ENT_PLAYER || !angler->player)) return 1;
         const char *name = object_entity_name(type, data);
         Entity *e = name ? entity_create_by_name(w, name) : NULL;
         if (!e) return 1;
+        if (angler) {
+            entity_set_int(e, "fishing_hook.owner_id", angler->id);
+            angler->player->fishing_hook = e;
+        }
         if (type == 70) e->fallTile = block_state_from_legacy(data & 4095, (data >> 12) & 15);
         add_network_entity(g, e, eid, x, y, z, yaw, pitch);
         if (type == 71 || type == 77) {
@@ -1620,6 +1694,8 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         } else {
             world_set_entity_state(e, op);
         }
+        /* an entity a Forge mod's class simulates: its own handleStatusUpdate (a boss's client-side effects) */
+        if (g_mods_entity_status_hook) g_mods_entity_status_hook(e, op);
         return 1;
     }
     case SP_COLLECT_ITEM: {
@@ -1682,6 +1758,13 @@ static void handle_join_game(Game *g, PRead *r) {
     Player *p = player_create(w);
     world_remove_entity_ptr(w, &p->e);       /* re-register under the server's entity id */
     world_add_entity_id(w, &p->e, eid);
+    if (g_net.have_uuid) {                   /* EntityPlayer's constructor: its UUID is its profile's */
+        p->e.uuid_most = p->e.uuid_least = 0;
+        for (int i = 0; i < 8; i++) {
+            p->e.uuid_most = (int64_t)((uint64_t)p->e.uuid_most << 8 | g_net.uuid[i]);
+            p->e.uuid_least = (int64_t)((uint64_t)p->e.uuid_least << 8 | g_net.uuid[8 + i]);
+        }
+    }
     p->e.dimension = dim;
     player_set_game_type(p, gm > 3 ? 0 : gm);
     g_net.server_flying = p->is_flying;   /* the server derives the same capabilities from the game mode */
@@ -1717,8 +1800,11 @@ static void handle_respawn(Game *g, PRead *r) {
         clear_window();
         if (g_net_hooks.world_created) g_net_hooks.world_created(g, nw);
     }
-    /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP */
+    /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP, with no hook out and no hand in use */
     g_net.valid_health = 0;
+    p->fishing_hook = NULL;
+    p->using_hand = 0;
+    p->item_in_use_count = 0;
     g->world->info.difficulty = difficulty;
     p->dead = 0;
     p->e.isDead = 0;
@@ -2252,7 +2338,13 @@ static void handle_play(Game *g, int id, PRead *r) {
         pr_position(r, &x, &y, &z);
         int a = pr_u8(r), b = pr_u8(r);
         int block = pr_varint(r) & 0xFFF;
-        if (!r->err && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) world_add_block_event(w, x, y, z, block_by_id(block), a, b);
+        if (!r->err && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
+            world_add_block_event(w, x, y, z, block_by_id(block), a, b);
+            /* TileEntityChest / TileEntityEnderChest / TileEntityShulkerBox.receiveClientEvent(1, numPlayersUsing):
+             * the lid the renderer animates follows the server's count, whoever opened it */
+            int lidded = block == 54 || block == 146 || block == 130 || (block >= 219 && block <= 234);
+            if (a == 1 && lidded && BS_ID(world_get_state(w, x, y, z)) == block) render_tile_set_chest_open(x, y, z, b > 0);
+        }
         break;
     }
     case SP_BLOCK_BREAK_ANIM: {

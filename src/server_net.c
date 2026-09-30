@@ -14,6 +14,7 @@
 #include "maps.h"
 #include "dragon_fight.h"
 #include "mods.h"
+#include "gen.h"
 #include "options.h"
 #include "util.h"
 #include <stdarg.h>
@@ -114,6 +115,37 @@ char *sv_translate_json(const char *key, int n, const char *const *args) {
 char *sv_translate_json_color(const char *key, const char *color, int n, const char *const *args) {
     Buf b = {0};
     translate_body(&b, key, color, n, args);
+    return buf_to_string(&b);
+}
+
+/* EntityPlayer.sendStatusMessage's component, as ITextComponent.Serializer writes it: {"translate":key,"with":[..]}
+ * or {"text":..}, then its colour. Every part says what it is; nothing is inferred from the characters. */
+char *status_message_json(const StatusMessage *m) {
+    Buf b = {0};
+    if (m->key) {
+        pw_bytes(&b, (const uint8_t *)"{\"translate\":", 13);
+        sv_json_escape(&b, m->key);
+    } else {
+        pw_bytes(&b, (const uint8_t *)"{\"text\":", 8);
+        sv_json_escape(&b, m->text ? m->text : "");
+    }
+    if (m->color) {
+        pw_bytes(&b, (const uint8_t *)",\"color\":", 9);
+        sv_json_escape(&b, m->color);
+    }
+    if (m->key && m->nargs > 0) {
+        pw_bytes(&b, (const uint8_t *)",\"with\":[", 9);
+        for (int i = 0; i < m->nargs; i++) {
+            const StatusArg *a = &m->args[i];
+            if (i) pw_u8(&b, ',');
+            if (a->kind == STATUS_ARG_KEY) pw_bytes(&b, (const uint8_t *)"{\"translate\":", 13);
+            else if (a->kind == STATUS_ARG_TEXT) pw_bytes(&b, (const uint8_t *)"{\"text\":", 8);
+            sv_json_escape(&b, a->s ? a->s : "");
+            if (a->kind != STATUS_ARG_STRING) pw_u8(&b, '}');
+        }
+        pw_u8(&b, ']');
+    }
+    pw_u8(&b, '}');
     return buf_to_string(&b);
 }
 
@@ -545,10 +577,10 @@ void server_network_tick(void) {
  * any other player (server.h).  What this half adds is the block-change listener the PlayerChunkMap needs and the
  * per-tick pump below, which game.c calls around its own tick unless the server has a thread of its own. */
 /* One block-change listener per world slot. The listener signature carries no World (the context is the Game the
- * client's own renderer listener wants), so the dimension is baked into three thin functions instead. Whatever was
- * installed on the world before is chained in front, which for a world the server owns is nothing: no renderer is
- * looking at it. */
-static BlockChangeListener sv_prev_block_change[3];
+ * client's own renderer listener wants), so the slot is baked into one thin function per slot instead - the three
+ * vanilla dimensions and the mod dimensions after them (sv_dim_index). Whatever was installed on the world before
+ * is chained in front, which for a world the server owns is nothing: no renderer is looking at it. */
+static BlockChangeListener sv_prev_block_change[SV_MAX_WORLDS];
 
 static void sv_block_change_at(int idx, void *ctx, int x, int y, int z, BState o, BState n, int flags) {
     if (sv_prev_block_change[idx]) sv_prev_block_change[idx](ctx, x, y, z, o, n, flags);
@@ -557,10 +589,15 @@ static void sv_block_change_at(int idx, void *ctx, int x, int y, int z, BState o
         sv_chunkmap_block_changed(g_server.worlds[idx], x, y, z);
 }
 
-static void sv_bc0(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(0, c, x, y, z, o, n, f); }
-static void sv_bc1(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(1, c, x, y, z, o, n, f); }
-static void sv_bc2(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(2, c, x, y, z, o, n, f); }
-static const BlockChangeListener SV_BC[3] = {sv_bc0, sv_bc1, sv_bc2};
+#define SV_BC_FN(i)     static void sv_bc##i(void *c, int x, int y, int z, BState o, BState n, int f) { sv_block_change_at(i, c, x, y, z, o, n, f); }
+SV_BC_FN(0) SV_BC_FN(1) SV_BC_FN(2) SV_BC_FN(3) SV_BC_FN(4) SV_BC_FN(5) SV_BC_FN(6) SV_BC_FN(7) SV_BC_FN(8) SV_BC_FN(9)
+SV_BC_FN(10) SV_BC_FN(11) SV_BC_FN(12) SV_BC_FN(13) SV_BC_FN(14) SV_BC_FN(15) SV_BC_FN(16) SV_BC_FN(17) SV_BC_FN(18)
+static const BlockChangeListener SV_BC[] = {
+    sv_bc0, sv_bc1, sv_bc2, sv_bc3, sv_bc4, sv_bc5, sv_bc6, sv_bc7, sv_bc8, sv_bc9,
+    sv_bc10, sv_bc11, sv_bc12, sv_bc13, sv_bc14, sv_bc15, sv_bc16, sv_bc17, sv_bc18,
+};
+/* one listener per slot: a slot without one read past the table (SV_MAX_WORLDS grew and this did not) */
+typedef char sv_bc_covers_every_slot[sizeof SV_BC / sizeof SV_BC[0] == SV_MAX_WORLDS ? 1 : -1];
 
 /* the whole of what makes a World a WorldServer here: the block-change listener the PlayerChunkMap needs, the
  * chunk map itself and the EntityTracker */
@@ -574,6 +611,7 @@ static void sv_install_world(int idx, World *w, int owned) {
     }
     sv_chunkmap_init(w, g_server.view_distance);
     sv_track_init(w);
+    if (g_mods_world_hook) g_mods_world_hook(w, 0);   /* WorldEvent.Load */
 }
 
 /* the inverse: the world is about to be freed (or handed back to the client), so the map and tracker go first. A
@@ -581,6 +619,7 @@ static void sv_install_world(int idx, World *w, int owned) {
 static void sv_uninstall_world(int idx) {
     World *w = g_server.worlds[idx];
     if (!w) return;
+    if (g_mods_world_hook && !g_server.world_owned[idx]) g_mods_world_hook(w, 2);   /* an owned one unloads in world_close */
     /* ScoreboardSaveData belongs to the overworld's MapStorage and scoreboard.c finds that world through
      * server_overworld(), so it has to be written before this world stops being the server's overworld. */
     if (idx == sv_dim_index(0)) sv_save_level_data();
@@ -676,6 +715,7 @@ int server_start_split(Game *g, const char *world_dir, const char *level_name, c
      * world with no ground under it. */
     world_request_chunks(w, w->info.spawn_x >> 4, w->info.spawn_z >> 4, 2, 64);
     sv_log("Started the integrated server for \"%s\"", w->info.level_name);
+    mods_event_server(1, w->info.level_name);   /* FMLServerStartedEvent */
     return 0;
 }
 
@@ -852,8 +892,12 @@ int server_start_dedicated(Game *g, const char *dir, const char *level, int port
  * thread, minus everything that belongs to a client (rendering, particles, the local player). Used for the
  * dedicated server's overworld and, on an integrated server, for the Nether and the End - the worlds the server
  * opened for itself, which no client is ticking. */
+static void svt_mark(int phase);
+enum { SVT_NET, SVT_WORLDS, SVT_WTICK, SVT_RANDOM, SVT_ENTITIES, SVT_TILES, SVT_TRACK, SVT_CHUNKS, SVT_COUNT };
+
 void sv_tick_world(Game *g, World *w) {
     if (!w) return;
+    svt_mark(SVT_WORLDS);
     /* DerivedWorldInfo: the clock and the weather belong to the overworld, so take them before ticking */
     if (w->derived_from) {
         World *base = w->derived_from;
@@ -866,7 +910,18 @@ void sv_tick_world(Game *g, World *w) {
         w->rain_strength = base->rain_strength;
         w->thunder_strength = base->thunder_strength;
     }
+    /* WorldServer.tick: once every player in the world has slept its hundred ticks the night is over - morning
+     * (when the daylight cycle runs) and everyone wakes. The clients get the new clock straight away. */
+    if (!w->derived_from && server_all_players_asleep(w)) {
+        if (gamerule_int(w, "doDaylightCycle", 1)) {
+            int64_t t = w->info.world_time + 24000;
+            w->info.world_time = t - t % 24000;
+        }
+        server_wake_all_players(w);
+        sv_broadcast_time();
+    }
     world_tick(w);
+    svt_mark(SVT_WTICK);
     /* WorldServer.updateBlocks runs over PlayerChunkMap.getChunkIterator, which yields each chunk near any player
      * once. world_random_ticks takes one centre, so it is run once per player, skipping a player whose area an
      * earlier one already covered - overlapping players then share a pass rather than ticking twice. */
@@ -885,10 +940,14 @@ void sv_tick_world(Game *g, World *w) {
         world_player_check_light(w, p->e.posX, p->e.posY, p->e.posZ);
         world_random_ticks(w, pcx, pcz, 8);
     }
+    svt_mark(SVT_RANDOM);
     world_send_queued_block_events(w);
     world_tick_entities(w);
+    svt_mark(SVT_ENTITIES);
     tile_furnaces_tick(w);
     tile_entities_tick(w);
+    if (g_mods_tile_tick_hook) g_mods_tile_tick_hook(w);   /* mods.h: the mods' ITickable tiles */
+    svt_mark(SVT_TILES);
 }
 
 /* the chunks nobody watches any more (PlayerChunkMap already stopped sending them) */
@@ -967,6 +1026,7 @@ void server_dedicated_tick(Game *g) {
 
 void server_stop(void) {
     if (!g_server.running && !g_server.worlds[0]) return;
+    mods_event_server(0, NULL);    /* FMLServerStoppingEvent, while everything is still standing */
     server_thread_stop();          /* nothing below may run while the server thread still owns the worlds */
     g_server.stopping = 1;
     sv_lan_stop();                     /* ThreadLanServerPing.interrupt, before g_server is cleared */
@@ -979,7 +1039,7 @@ void server_stop(void) {
     sv_scoreboard_hooks_remove();
     /* the Nether and the End first: they are the server's own (saved and closed here), and they read the
      * overworld's WorldInfo, which is still standing at this point */
-    for (int i = 2; i >= 0; i--) sv_uninstall_world(i);
+    for (int i = SV_MAX_WORLDS - 1; i >= 0; i--) sv_uninstall_world(i);   /* the mod dimensions too (slots 3 up) */
     free(g_server.status_players_json);
     free(g_server.favicon);
     memset(&g_server, 0, sizeof g_server);
@@ -1063,19 +1123,77 @@ static void sv_sync_view_distance(void) {
  * keeps a fifth of it and falls behind the world instead of stopping it - the trade --no-server-thread is for. The
  * dedicated server has no frame to protect and gets the whole tick like vanilla's does.
  * The extra dimensions get a fifth either way: nobody is looking at them.
- * SC_CHUNK_BUDGET_MS overrides the overworld's figure, which is how the two were measured against each other. */
+ * SC_CHUNK_BUDGET_MS overrides the overworld's figure, which is how the two were measured against each other, and the
+ * other dimensions' too: a budget no chunk load exhausts makes the order chunks are generated in the same from one
+ * run to the next, which is what comparing two worlds generated by two builds needs. */
 static double sv_chunk_budget(int world_index) {
     static double override_s = -1.0;
     if (override_s < 0.0) {
         const char *e = getenv("SC_CHUNK_BUDGET_MS");
         override_s = e ? atof(e) / 1000.0 : 0.0;
     }
-    if (world_index != 0) return 0.004;
     if (override_s > 0.0) return override_s;
+    if (world_index != 0) return 0.004;
     /* The frame loop is the only shape that cannot afford a whole tick of it: the dedicated server has no frame at
      * all, and the server thread's frame is on the other side of the pipe. */
     int on_frame_loop = !g_server.thread && !g_server.dedicated;
     return on_frame_loop ? 0.010 : 0.050;
+}
+
+/* SC_TICKLOG=1 with the server on its own thread: once a second, that thread's tick split by phase (avg/max ms per
+ * tick) - the network and players, the worlds' own ticks, the entity tracker and the PlayerChunkMap - and, with
+ * mods, how long the client's thread spent waiting for the bus lock the server holds across its tick. */
+static int svt_enabled = -1;
+static double svt_cur[SVT_COUNT], svt_sum[SVT_COUNT], svt_max[SVT_COUNT], svt_tick_sum, svt_tick_max, svt_window, svt_last;
+static double svt_cpu0;
+static int svt_ticks;
+static void svt_mark(int phase) {
+    if (svt_enabled <= 0) return;
+    double now = net_time();
+    svt_cur[phase] += now - svt_last;
+    svt_last = now;
+}
+static void svt_begin(void) {
+    if (svt_enabled < 0) svt_enabled = getenv("SC_TICKLOG") != NULL;
+    if (svt_enabled <= 0) return;
+    memset(svt_cur, 0, sizeof svt_cur);
+    svt_last = net_time();
+}
+static void svt_finish(void) {
+    if (svt_enabled <= 0) return;
+    double total = 0;
+    for (int i = 0; i < SVT_COUNT; i++) {
+        total += svt_cur[i];
+        svt_sum[i] += svt_cur[i];
+        if (svt_cur[i] > svt_max[i]) svt_max[i] = svt_cur[i];
+    }
+    svt_tick_sum += total;
+    if (total > svt_tick_max) svt_tick_max = total;
+    svt_ticks++;
+    double now = net_time();
+    if (svt_window == 0) { svt_window = now; svt_cpu0 = net_thread_cpu_seconds(); }
+    if (now - svt_window < 1.0) return;
+    double cpu = net_thread_cpu_seconds();
+    double ws, wm, pw;
+    int wn, ph, ps, pwn, pm, pd;
+    mods_lock_client_waits(&ws, &wm, &wn);
+    gen_pool_stats(g_server.worlds[0] ? g_server.worlds[0]->generator : NULL, &ph, &ps, &pwn, &pm, &pd, &pw);
+    static const char *const names[SVT_COUNT] = { "net", "other", "worldTick", "randomTicks", "entities", "tiles",
+                                                  "track", "chunks" };
+    char buf[512];
+    int o = 0;
+    for (int i = 0; i < SVT_COUNT; i++)
+        o += snprintf(buf + o, sizeof buf - (size_t)o, " %s %.2f/%.2f", names[i], svt_sum[i] / svt_ticks * 1e3, svt_max[i] * 1e3);
+    log_info("svtick: %d ticks, avg %.2f max %.2f ms, cpu %.0f ms/s | avg/max ms:%s | client bus waits %d, %.2f ms/s, max %.2f ms"
+             " | gen pool hit %d stolen %d waited %d (%.1f ms) missed %d dropped %d",
+             svt_ticks, svt_tick_sum / svt_ticks * 1e3, svt_tick_max * 1e3, (cpu - svt_cpu0) / (now - svt_window) * 1e3, buf, wn,
+             ws / (now - svt_window) * 1e3, wm * 1e3, ph, ps, pwn, pw * 1e3, pm, pd);
+    svt_cpu0 = cpu;
+    memset(svt_sum, 0, sizeof svt_sum);
+    memset(svt_max, 0, sizeof svt_max);
+    svt_tick_sum = svt_tick_max = 0;
+    svt_ticks = 0;
+    svt_window = now;
 }
 
 static void sv_tick_worlds_and_trackers(Game *g) {
@@ -1087,11 +1205,15 @@ static void sv_tick_worlds_and_trackers(Game *g) {
     if (!g_server.dedicated) sv_tick_extra_worlds(g);
     /* the portals that fired during those ticks, now that nothing is walking an entity list */
     sv_apply_pending_dimension_changes();
+    svt_mark(SVT_WORLDS);
     for (int i = 0; i < SV_MAX_WORLDS; i++) {
         if (!g_server.worlds[i]) continue;
         sv_track_tick(g_server.worlds[i]);
+        svt_mark(SVT_TRACK);
         sv_chunkmap_tick(g_server.worlds[i], sv_chunk_budget(i));
+        svt_mark(SVT_CHUNKS);
     }
+    if (g_server.tick_counter % 20 == 0) sv_broadcast_time();
     if (g_server.status_refresh_ns == 0) { sv_refresh_status_players(); g_server.status_refresh_ns = 1; }
     server_flush_all();
     sv_drop_closed_conns();
@@ -1106,9 +1228,33 @@ static void sv_tick_worlds_and_trackers(Game *g) {
  *
  * The client keeps its Timer's ten-tick backlog cap; this loop keeps MinecraftServer.run's two-second one, which
  * is what an overloaded vanilla server does and what the "Can't keep up!" line reports. */
+/* the owner's permission level after the client turned cheats on or off (server_set_allow_commands) */
+static void sv_perm_refresh(void) {
+    if (!g_server.perm_refresh) return;
+    g_server.perm_refresh = 0;
+    for (int i = 0; i < g_server.player_count; i++) sv_update_permission_level(g_server.players[i]);
+}
+
 static void sv_one_tick(Game *g) {
+    /* before this tick's packets, not only once per pass of the loop: a pass catching up on a backlog (a world
+     * being generated) runs many ticks, and a command sent just after the change would be refused in them */
+    sv_perm_refresh();
+    svt_begin();
     sv_tick_network_and_players(g);
+    svt_mark(SVT_NET);
     sv_tick_worlds_and_trackers(g);
+    svt_mark(SVT_NET);      /* the flush at its end */
+    svt_finish();
+}
+
+/* Lua mods are loaded: the thread holds the mods' tick lock while it runs anything (server_thread_start) */
+static int g_sv_holds_bus;
+
+/* server_internal.h: a point inside a tick where the worlds are whole - between two chunks the PlayerChunkMap
+ * generated - at which a client thread waiting for the tick lock is let in. A tick spent generating terrain is as
+ * long as its budget (sv_chunk_budget), and the client's frame would otherwise wait out the whole of it. */
+void sv_bus_yield(void) {
+    if (g_sv_holds_bus && g_server.thread && net_thread_is_current(g_server.thread)) mods_lock_yield();
 }
 
 static void sv_thread_main(void *arg) {
@@ -1116,6 +1262,7 @@ static void sv_thread_main(void *arg) {
     int64_t last = util_wall_millis(), carried = 0, last_warning = 0;
     sv_log("Server thread started");
     while (!g_server.thread_stop) {
+        if (g_sv_holds_bus) mods_tick_hold();
         /* the two things only this thread may do, asked for by the client between ticks */
         if (g_server.publish_request > 0) {
             char err[256] = "";
@@ -1134,10 +1281,7 @@ static void sv_thread_main(void *arg) {
             g_server.publish_request = 0;
         }
         if (g_server.pause_request != g_server.paused) sv_set_paused_now(g_server.pause_request);
-        if (g_server.perm_refresh) {
-            g_server.perm_refresh = 0;
-            for (int i = 0; i < g_server.player_count; i++) sv_update_permission_level(g_server.players[i]);
-        }
+        sv_perm_refresh();
 
         int64_t now = util_wall_millis();
         int64_t elapsed = now - last;
@@ -1157,8 +1301,13 @@ static void sv_thread_main(void *arg) {
             sv_one_tick(g);
             carried = 0;
         } else {
-            while (carried > 50) { carried -= 50; sv_one_tick(g); }
+            while (carried > 50) {
+                carried -= 50;
+                sv_one_tick(g);
+                if (g_sv_holds_bus) mods_lock_yield();   /* a tick owed runs after the client's waiting mod call */
+            }
         }
+        if (g_sv_holds_bus) mods_tick_release();
         int64_t sleep_ms = 50 - carried;
         net_sleep_ms((int)(sleep_ms < 1 ? 1 : sleep_ms));
     }
@@ -1170,15 +1319,13 @@ static void sv_thread_main(void *arg) {
  * connections, and the client's only remaining door is the pipe. */
 void server_thread_start(void) {
     if (!server_is_split() || g_server.thread) return;
-    /* Lua runs on the game thread and on no other (mods.h, mods_fire's own check). The server's half of the mod
-     * events - the chat event, the player-join event, the block events a remote player's digging raises - would
-     * be fired from this thread and dropped, so a world with mods keeps the server on the client's thread and
-     * says so, rather than playing with half its listeners silently missing. */
-    if (mods_count() > 0) {
-        sv_warn("%d mod(s) are loaded and Lua runs on the game thread only (mods.h), so the integrated server "
-                "keeps ticking on it rather than taking a thread of its own", mods_count());
-        return;
-    }
+    /* With Lua mods loaded the thread holds the mods' bus lock (mods.h, THREADING) for as long as it runs anything,
+     * letting go only to sleep between ticks: then the Lua state - which the client's thread enters too (the tick
+     * event, sc.schedule, drawing), and whose handlers there reach the server's worlds as they did when the server
+     * ticked on the client's thread - never sees a server world in the middle of a tick. The Forge layer alone was
+     * written for the two threads (forge_bridge.c, THREADING) and keeps the finer locking it has. */
+    g_sv_holds_bus = mods_count() > 0;
+    if (mods_active()) mods_tick_set_in_use(g_sv_holds_bus);   /* the locks made here, not raced for by two threads */
     g_server.thread_stop = 0;
     g_server.pause_request = g_server.paused;
     (void)plat_time();   /* its lazy QueryPerformanceFrequency, done here rather than from two threads at once */
@@ -1190,7 +1337,11 @@ void server_thread_start(void) {
 void server_thread_stop(void) {
     if (!g_server.thread) return;
     g_server.thread_stop = 1;
+    /* a caller inside a mod's code holds the bus lock, which the thread may be waiting for */
+    int bus_depth = mods_lock_release_all();
     net_thread_join(g_server.thread);
+    mods_tick_set_in_use(0);
+    mods_lock_restore(bus_depth);
     g_server.thread = NULL;
     g_server.thread_stop = 0;
 }
@@ -1221,9 +1372,18 @@ int server_all_players_asleep(World *w) {
     return any;
 }
 
+/* WorldServer.wakeAllPlayers -> EntityPlayerMP.wakeUpPlayer: out of bed, animation 2 to the player and everyone
+ * tracking it (the client leaves its sleeping screen on it), and the player put where it got up */
+void sv_wake_player(ServerPlayer *sp) {
+    if (!sp || !sp->p || !sp->p->sleeping) return;
+    player_wake_up(sp->p);
+    sv_entity_animation(&sp->p->e, 2, 1);
+    sv_set_player_location(sp, sp->p->e.posX, sp->p->e.posY, sp->p->e.posZ, sp->p->e.rotationYaw, sp->p->e.rotationPitch, 0);
+}
+
 void server_wake_all_players(World *w) {
     for (int i = 0; i < g_server.player_count; i++) {
         ServerPlayer *sp = g_server.players[i];
-        if (sp->p && sp->p->e.world == w && sp->p->sleeping) player_wake_up(sp->p);
+        if (sp->p && sp->p->e.world == w && sp->p->sleeping) sv_wake_player(sp);
     }
 }

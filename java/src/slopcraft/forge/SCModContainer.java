@@ -85,7 +85,7 @@ public final class SCModContainer implements ModContainer {
     public String getVersion() { return metadata.version; }
     public File getSource() { return source; }
     public ModMetadata getMetadata() { return metadata; }
-    public void bindMetadata(Object mc) {}
+    public void bindMetadata(net.minecraftforge.fml.common.MetadataCollection mc) {}
     public void setEnabledState(boolean enabled) { disabled = !enabled; }
     public Set<ArtifactVersion> getRequirements() { Set<ArtifactVersion> s = new LinkedHashSet<>(); for (String r : required) s.add(new DefaultArtifactVersion(r, requiredVersions.get(r))); return s; }
     public List<ArtifactVersion> getDependencies() { List<ArtifactVersion> l = new ArrayList<>(); for (String r : requiredAfter) l.add(new DefaultArtifactVersion(r, true)); for (String r : after) l.add(new DefaultArtifactVersion(r, true)); return l; }

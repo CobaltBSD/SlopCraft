@@ -25,6 +25,9 @@
  *   5. The data fixer (datafix.c, DataFixesManager.createFixer): unit checks with hand-built pre-1.9 NBT for every fix
  *      and walker, the strict JSON text conversion of signs and books; chunks older than DataVersion 1343 go through
  *      the fixer before step 2, as in AnvilChunkLoader.loadChunk.
+ *   6. The world's block numbering (world.c, FML's id map in level.dat), in worlds written under build/tmp/block_ids:
+ *      a block the map names that is not registered loads as air and keeps its id in the map saved afterwards,
+ *      vanilla's ids never move, and a world with no map is given one.
  *
  * Usage: test_saves [saves_dir [world|- [max_regions]]]   (default build/testgame/saves, all worlds; run from the
  *        project root). Running every world takes over half an hour: pass one world (e.g. flat_test).
@@ -1271,6 +1274,108 @@ static void test_datafix(void) {
     printf("data fixer unit checks: %s\n", fails == f0 ? "all passed" : "FAILURES above");
 }
 
+/* The world's block numbering (world.c, FML's id map in level.dat): a world whose map names a block this game does
+ * not have loads it as air and keeps its id reserved in the map it saves; vanilla's ids never move; a world with no
+ * map is written one. Only vanilla blocks are registered here, so the moved-id case is covered by the end-to-end run
+ * described in docs/manual/ch/19-forge.tex (mods added and removed between sessions). */
+static Nbt *id_entry(const char *k, int v) {
+    Nbt *e = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(e, "K", k);
+    nbt_set_int(e, TAG_INT, "V", v);
+    return e;
+}
+
+static int saved_id_of(const char *level_dat, const char *name) {
+    Nbt *root = nbt_load_gzip(level_dat);
+    const Nbt *fml = root ? nbt_get(root, "FML") : NULL;
+    const Nbt *regs = fml ? nbt_get(fml, "Registries") : NULL;
+    const Nbt *b = regs ? nbt_get(regs, "minecraft:blocks") : NULL;
+    const Nbt *ids = b ? nbt_get(b, "ids") : NULL;
+    int v = -1;
+    for (int i = 0; ids && i < ids->count; i++)
+        if (!strcmp(nbt_string(ids->children[i], "K", ""), name)) v = (int)nbt_int(ids->children[i], "V", -1);
+    nbt_free(root);
+    return v;
+}
+
+static void test_block_ids(void) {
+    const char *D = "build/tmp/block_ids";
+    delete_tree_simple(D);
+    dir_create_all("build/tmp/block_ids/w");
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *data = nbt_add(root, nbt_new(TAG_COMPOUND, "Data"));
+    nbt_set_string(data, "LevelName", "ids");
+    nbt_set_string(data, "generatorName", "flat");
+    nbt_set_int(data, TAG_INT, "DataVersion", 1343);
+    Nbt *fml = nbt_add(root, nbt_new(TAG_COMPOUND, "FML"));
+    Nbt *regs = nbt_add(fml, nbt_new(TAG_COMPOUND, "Registries"));
+    Nbt *blocks = nbt_add(regs, nbt_new(TAG_COMPOUND, "minecraft:blocks"));
+    Nbt *ids = nbt_add(blocks, nbt_new(TAG_LIST, "ids"));
+    ids->list_type = TAG_COMPOUND;
+    nbt_add(ids, id_entry("minecraft:stone", 1));
+    nbt_add(ids, id_entry("minecraft:dirt", 7));            /* a map that moved a vanilla block: ignored */
+    nbt_add(ids, id_entry("nosuchmod:thing", 300));
+    CHECK(nbt_save_gzip("build/tmp/block_ids/w/level.dat", root), "writing level.dat");
+    nbt_free(root);
+
+    World *w = world_open("build/tmp/block_ids/w", 0);
+    CHECK(w != NULL, "world_open");
+    if (!w) return;
+    CHECK(world_block_id_to_world(w, 1) == 1 && world_block_id_to_world(w, 3) == 3 && world_block_id_to_world(w, 7) == 7,
+          "vanilla ids keep their numbers: %d %d %d", world_block_id_to_world(w, 1), world_block_id_to_world(w, 3),
+          world_block_id_to_world(w, 7));
+
+    /* a section with the missing block (300: Blocks 44, Add 1, Data 5), stone and dirt */
+    Nbt *chunk = nbt_new(TAG_COMPOUND, "");
+    Nbt *lvl = nbt_add(chunk, nbt_new(TAG_COMPOUND, "Level"));
+    Nbt *secs = nbt_add(lvl, nbt_new(TAG_LIST, "Sections"));
+    secs->list_type = TAG_COMPOUND;
+    Nbt *s = nbt_add(secs, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_int(s, TAG_BYTE, "Y", 0);
+    const char *names[3] = {"Blocks", "Add", "Data"};
+    int sizes[3] = {4096, 2048, 2048};
+    Nbt *arr[3];
+    for (int i = 0; i < 3; i++) {
+        arr[i] = nbt_add(s, nbt_new(TAG_BYTE_ARRAY, names[i]));
+        arr[i]->bytes = xcalloc((size_t)sizes[i], 1);
+        arr[i]->count = sizes[i];
+    }
+    arr[0]->bytes[0] = 300 & 0xFF; arr[1]->bytes[0] = 1; arr[2]->bytes[0] = 5;
+    arr[0]->bytes[1] = 1;
+    arr[0]->bytes[2] = 3;
+    world_block_ids_to_engine(w, chunk);
+    const Nbt *b = nbt_get(s, "Blocks"), *add = nbt_get(s, "Add"), *dat = nbt_get(s, "Data");
+    CHECK(b && b->bytes[0] == 0 && (!add || (add->bytes[0] & 15) == 0) && dat && (dat->bytes[0] & 15) == 0,
+          "the missing block loads as plain air");
+    CHECK(b && b->bytes[1] == 1 && b->bytes[2] == 3, "stone and dirt are untouched");
+    CHECK(!add, "an Add array left all zero is dropped");
+    nbt_free(chunk);
+
+    world_close(w);
+    region_flush();
+    CHECK(saved_id_of("build/tmp/block_ids/w/level.dat", "nosuchmod:thing") == 300, "the missing block's id stays reserved");
+    CHECK(saved_id_of("build/tmp/block_ids/w/level.dat", "minecraft:stone") == 1 &&
+          saved_id_of("build/tmp/block_ids/w/level.dat", "minecraft:dirt") == 3, "vanilla written at its own ids");
+
+    /* a world with no map (vanilla's, or one saved before the map) gets one, at the engine's ids */
+    dir_create_all("build/tmp/block_ids/v");
+    root = nbt_new(TAG_COMPOUND, "");
+    data = nbt_add(root, nbt_new(TAG_COMPOUND, "Data"));
+    nbt_set_string(data, "LevelName", "plain");
+    nbt_set_string(data, "generatorName", "flat");
+    nbt_set_int(data, TAG_INT, "DataVersion", 1343);
+    CHECK(nbt_save_gzip("build/tmp/block_ids/v/level.dat", root), "writing level.dat");
+    nbt_free(root);
+    w = world_open("build/tmp/block_ids/v", 0);
+    CHECK(w != NULL, "world_open (no map)");
+    if (w) {
+        world_close(w);
+        region_flush();
+        CHECK(saved_id_of("build/tmp/block_ids/v/level.dat", "minecraft:grass") == 2, "a world with no map is written one");
+    }
+    delete_tree_simple(D);
+}
+
 int main(int argc, char **argv) {
     const char *saves = argc > 1 ? argv[1] : "build/testgame/saves";
     if (strstr(saves, "1.12.2/saves")) { printf("refusing to run on the real saves folder\n"); return 2; }
@@ -1281,6 +1386,7 @@ int main(int argc, char **argv) {
         return fails ? 1 : 0;
     }
     test_converter();
+    test_block_ids();
     DIR *dd = opendir(saves);
     if (!dd) { printf("no saves folder %s\n", saves); return 1; }
     struct dirent *e;

@@ -92,12 +92,28 @@ void render_map_draw(MapData *d, int in_frame) {
         glPopMatrix();
         n++;
     }
+    if (d->mod_draw) d->mod_draw(d, in_frame);   /* MapDecoration.render: a mod's decorations that draw themselves */
+}
+
+int (*g_maps_mod_is_map_hook)(int item_id);
+MapData *(*g_maps_mod_data_hook)(World *w, const ItemStack *st);
+
+int maps_stack_is_map(const ItemStack *st) {
+    if (stack_empty(st)) return 0;
+    if (st->id == ITEM_FILLED_MAP) return 1;
+    return g_maps_mod_is_map_hook && g_maps_mod_is_map_hook(st->id);
+}
+
+MapData *maps_client_data(World *w, const ItemStack *st) {
+    if (!w || stack_empty(st)) return NULL;
+    if (st->id == ITEM_FILLED_MAP) return maps_get(w, st->damage);
+    return g_maps_mod_data_hook && maps_stack_is_map(st) ? g_maps_mod_data_hook(w, st) : NULL;
 }
 
 /* ================================================================== RenderItemFrame (map branch) */
 void render_map_in_frame(World *w, const ItemStack *map) {
     if (!w || stack_empty(map)) return;
-    MapData *d = maps_get(w, map->damage);
+    MapData *d = maps_client_data(w, map);
     if (!d) return;
     rm_color(1.0f, 1.0f, 1.0f, 1.0f);
     render_map_draw(d, 1);
@@ -211,7 +227,7 @@ static void render_map_stack(Player *p, const ItemStack *st) {
     glTexCoord2f(1.0f, 0.0f); glVertex3f(135.0f, -7.0f, 0.0f);
     glTexCoord2f(0.0f, 0.0f); glVertex3f(-7.0f, -7.0f, 0.0f);
     glEnd();
-    MapData *d = p->e.world && !stack_empty(st) ? maps_get(p->e.world, st->damage) : NULL;
+    MapData *d = p->e.world && !stack_empty(st) ? maps_client_data(p->e.world, st) : NULL;
     if (d) render_map_draw(d, 0);
     if (lighting) glEnable(GL_LIGHTING);
     glColor4f(1, 1, 1, 1);

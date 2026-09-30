@@ -4,3 +4,7 @@ item.coppercraft.copper_wand.name=Copper Wand
 entity.coppercraft.copper_golem.name=Copper Golem
 container.coppercraft.forge=Copper Forge
 itemGroup.coppercraft=Coppercraft
+tile.coppercraft.copper_lamp.name=Copper Lamp
+tile.coppercraft.copper_beacon.name=Copper Beacon
+key.coppercraft.lua_ping=Ping the server (Lua)
+key.categories.coppercraft=Coppercraft

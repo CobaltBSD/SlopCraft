@@ -21,6 +21,10 @@
  *   -2     Java ran and the layer failed anyway (no shim jar, a shim that does not match, a Java exception) */
 int forge_boot(const char *root, const char *gamedir);
 
+/* Makes forge_boot install the engine bridge (src/forge/forge_bridge.c) when the JVM is up: the client calls it
+ * first; a program that links only the loader does not, and gets the loader without the bridge. */
+void forge_bridge_register(void);
+
 /* The rest of the lifecycle - init, inter-mod comms, post-init, load complete - after the resources are up. */
 void forge_finish_loading(void);
 
@@ -36,13 +40,19 @@ const char *forge_mod_line(int i);
  * log warning, which is the other half of the report this answers. */
 const char *forge_status(void);
 
+/* A Forge mod's config screen (its @Mod guiFactory): whether it has one (open 0), or show it (open 1; 0 when it
+ * could not be). */
+int forge_mod_config(const char *modid, int open);
+
 #else
 
 static inline int forge_boot(const char *root, const char *gamedir) { (void)root; (void)gamedir; return 0; }
+static inline void forge_bridge_register(void) {}
 static inline void forge_finish_loading(void) {}
 static inline void forge_shutdown(void) {}
 static inline int forge_mod_count(void) { return 0; }
 static inline const char *forge_mod_line(int i) { (void)i; return 0; }
+static inline int forge_mod_config(const char *modid, int open) { (void)modid; (void)open; return 0; }
 static inline const char *forge_status(void) {
     return "this build has no Forge layer, so .jar mods are ignored - rebuild with \"make forge\" (needs a JDK)";
 }

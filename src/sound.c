@@ -286,14 +286,26 @@ static void load_sounds_copy(void *ctx, const uint8_t *data, size_t data_len) {
     ld->missing += missing;
 }
 
+int (*g_sound_mod_domains_hook)(const char **out, int max);
+int (*g_sound_mod_music_hook)(int dimension, char *event, int event_size, int *min_delay, int *max_delay);
+
 static int load_sounds_json(void) {
     SoundsJsonLoad ld = {"minecraft", 0, 0, 0};
+    const char *mod_domains[64];
+    int nmod = g_sound_mod_domains_hook ? g_sound_mod_domains_hook(mod_domains, 64) : 0;
     if (!assets_load_all("minecraft", "sounds.json", load_sounds_copy, &ld)) { log_warn("sound: sounds.json not found"); return 0; }
+    /* the mods' own domains (IResourceManager.getResourceDomains: FML's resource pack of each mod) */
+    for (int i = 0; i < nmod; i++) {
+        if (!strcmp(mod_domains[i], "minecraft")) continue;
+        ld.domain = mod_domains[i];
+        assets_load_all(mod_domains[i], "sounds.json", load_sounds_copy, &ld);
+    }
     /* the other domains of the selected resource packs */
     for (int i = 0; i < assets_active_pack_count(); i++) {
         const AssetPack *pk = assets_active_pack_at(i);
         for (int d = 0; d < pk->domain_count; d++) {
             int seen = !strcmp(pk->domains[d], "minecraft");
+            for (int j = 0; j < nmod && !seen; j++) seen = !strcmp(mod_domains[j], pk->domains[d]);
             for (int j = 0; j < i && !seen; j++)
                 for (int k = 0; k < assets_active_pack_at(j)->domain_count && !seen; k++)
                     seen = !strcmp(assets_active_pack_at(j)->domains[k], pk->domains[d]);
@@ -615,6 +627,29 @@ static void mix_callback(void *user, int16_t *out, int frames) {
 /* ------------------------------------------------------------------------------------------------ */
 /* public API                                                                                       */
 
+/* Opening the output device is a wait on the operating system, not work: tens of milliseconds on a desktop, and
+ * seconds - measured at 4 to 13 - through a remote desktop session's "Remote Audio". On Windows it is done on a
+ * thread of its own while the rest of the start-up goes on, which is also vanilla's shape: SoundManager starts its
+ * sound system on the "Sound Library Loader" thread and skips every sound asked for before it is up
+ * (SoundManager.loaded) - here the play functions skip them while S.device is 0. Elsewhere the device is opened in
+ * line, because the sandbox (sandbox.c) is locked down right after start-up and a late open could be refused. */
+#ifdef _WIN32
+#define SOUND_OPEN_ASYNC 1
+#else
+#define SOUND_OPEN_ASYNC 0
+#endif
+static AudioThread *g_opener;
+
+static void opener_main(void *arg) {
+    (void)arg;
+    if (!audio_device_open(AUDIO_RATE, mix_callback, NULL)) {
+        log_warn("sound: no audio output device available, sound disabled");
+        return;
+    }
+    __atomic_store_n(&S.device, 1, __ATOMIC_SEQ_CST);
+    log_info("sound: engine started (%d Hz stereo)", AUDIO_RATE);
+}
+
 static int sound_init_common(int offline) {
     if (S.inited) return S.device != 0;
     memset(&S, 0, sizeof S);
@@ -638,6 +673,7 @@ static int sound_init_common(int offline) {
         log_info("sound: engine started offline (mix pulled with sound_mix_offline)");
         return 1;
     }
+    if (SOUND_OPEN_ASYNC && (g_opener = audio_thread_start(opener_main, NULL)) != NULL) return 1;
     if (!audio_device_open(AUDIO_RATE, mix_callback, NULL)) {
         log_warn("sound: no audio output device available, sound disabled");
         S.quit = 1;
@@ -717,6 +753,7 @@ void sound_reload(void) {
 }
 
 void sound_shutdown(void) {
+    if (g_opener) { audio_thread_join(g_opener); g_opener = NULL; }
     if (!S.inited) return;
     if (S.device == 1) audio_device_close();
     S.device = 0;
@@ -748,6 +785,10 @@ void sound_remove_listener(SoundPlayListener fn, void *ctx) {
 
 static uint32_t play_sound(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate, int loop) {
     if (!S.inited || !event) return 0;
+    /* SC_SOUNDLOG=1: one log line per sound started, for finding a sound that plays twice or not at all */
+    static int trace = -1;
+    if (trace < 0) trace = getenv("SC_SOUNDLOG") != NULL;
+    if (trace) log_info("sound: %s at %.1f %.1f %.1f vol %.2f pitch %.2f", event, (double)x, (double)y, (double)z, (double)volume, (double)pitch);
     const char *name = strip_ns(event);
     SoundEvt *ev = strmap_get(&S.events, name);
     if (!ev) {
@@ -803,6 +844,66 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
     snprintf(c->path, sizeof c->path, "%s", path);
     c->stream_state = STREAM_NEED_OPEN;
     c->src_channels = pcm && pcm->state == PCM_READY ? pcm->channels : 1;
+    c->loop = loop;
+    compute_gains(c);
+    uint32_t id = c->id;
+    audio_mutex_unlock(S.lock);
+    return id;
+}
+
+/* SoundHandler.getAccessor(event).cloneEntry(): one of the event's sounds as sounds.json names it ("ic2:machines/x"),
+ * with its volume, pitch and whether it streams; 0 when the event is unknown or has none */
+int sound_pick_file(const char *event, char *out, size_t n, float *volume, float *pitch, int *stream) {
+    Picked pk;
+    if (!S.inited || !event) return 0;
+    SoundEvt *ev = strmap_get(&S.events, strip_ns(event));
+    if (!ev || !pick_sound(ev, 0, &pk) || !pk.leaf) return 0;
+    snprintf(out, n, "%s", pk.leaf->name);
+    *volume = pk.volume;
+    *pitch = pk.pitch;
+    *stream = pk.stream;
+    return 1;
+}
+
+/* a sound file itself, with no sounds.json event: what a mod that drives paulscode directly plays (IndustrialCraft's
+ * machine loops). path is the file under the namespace's assets ("sounds/machines/macerator.ogg"). The channel is
+ * made even at volume 0, so a source the mod fades in later is there to fade in. */
+uint32_t sound_play_file(const char *ns, const char *path, int category, float x, float y, float z, float volume,
+                         float pitch, int attenuate, int loop) {
+    thread_guard_client_only("sound_play_file");
+    static int trace = -1;
+    if (trace < 0) trace = getenv("SC_SOUNDLOG") != NULL;
+    if (trace) log_info("sound: file %s:%s at %.1f %.1f %.1f vol %.2f pitch %.2f%s", ns ? ns : "?", path ? path : "?", (double)x,
+                        (double)y, (double)z, (double)volume, (double)pitch, loop ? " looping" : "");
+    if (!S.inited || !S.device || !ns || !path || !*path) return 0;
+    if (category_level(SC_MASTER) <= 0.0f) return 0;
+    audio_mutex_lock(S.lock);
+    Pcm *pcm = pcm_get(ns, path);
+    if (pcm->state == PCM_NEW) {
+        int nt = (S.q_tail + 1) % LOAD_QUEUE;
+        if (nt != S.q_head) { S.queue[S.q_tail] = pcm; S.q_tail = nt; pcm->state = PCM_QUEUED; }
+    }
+    if (pcm->state == PCM_FAILED || pcm->state == PCM_NEW) { audio_mutex_unlock(S.lock); return 0; }
+    Channel *c = channel_alloc(0);
+    memset(c, 0, sizeof *c);
+    c->active = 1;
+    c->id = S.next_id++;
+    if (!S.next_id) S.next_id = 1;
+    c->seq = S.next_seq++;
+    snprintf(c->event, sizeof c->event, "%s", path);
+    c->category = category;
+    c->positional = attenuate ? 1 : 0;
+    c->x = x; c->y = y; c->z = z;
+    c->volume = volume;
+    c->pitch = snd_clampf(pitch, 0.5f, 2.0f);
+    c->vol_factor = 1.0f;
+    c->pitch_factor = 1.0f;
+    c->att_dist = volume > 1.0f ? 16.0f * volume : 16.0f;
+    c->pcm = pcm;
+    snprintf(c->ns, sizeof c->ns, "%s", ns);
+    snprintf(c->path, sizeof c->path, "%s", path);
+    c->stream_state = STREAM_NEED_OPEN;
+    c->src_channels = pcm->state == PCM_READY ? pcm->channels : 1;
     c->loop = loop;
     compute_gains(c);
     uint32_t id = c->id;
@@ -888,9 +989,9 @@ void sound_set_end_boss_music(int on) { S.end_boss = on != 0; }
 
 /* ---- MusicTicker ---- */
 
-enum { MUSIC_MENU, MUSIC_GAME, MUSIC_CREATIVE, MUSIC_CREDITS, MUSIC_NETHER, MUSIC_END_BOSS, MUSIC_END };
+enum { MUSIC_MENU, MUSIC_GAME, MUSIC_CREATIVE, MUSIC_CREDITS, MUSIC_NETHER, MUSIC_END_BOSS, MUSIC_END, MUSIC_MOD };
 
-static const struct { const char *event; int min_delay, max_delay; } MUSIC_TYPES[] = {
+static struct { const char *event; int min_delay, max_delay; } MUSIC_TYPES[] = {
     {"music.menu", 20, 600},
     {"music.game", 12000, 24000},
     {"music.creative", 1200, 3600},
@@ -898,13 +999,34 @@ static const struct { const char *event; int min_delay, max_delay; } MUSIC_TYPES
     {"music.nether", 1200, 3600},
     {"music.dragon", 0, 0},
     {"music.end", 6000, 24000},
+    {"", 0, 0},                     /* MUSIC_MOD: the mod dimension's own, filled in when it is entered */
 };
 
-/* Minecraft.getAmbientMusicType */
+/* WorldProvider.getMusicType of a mod dimension, asked once per dimension (EnumHelperClient.addMusicType) */
+static int mod_music(int dim) {
+    static int asked_dim = -100000, have;
+    static char event[128];
+    if (!g_sound_mod_music_hook || dim == 0 || dim == -1 || dim == 1) return 0;
+    if (dim != asked_dim) {
+        int mn = 0, mx = 0, r = g_sound_mod_music_hook(dim, event, (int)sizeof event, &mn, &mx);
+        if (r < 0) return 0;          /* the client's world of that dimension is not there yet: ask again */
+        asked_dim = dim;
+        have = r > 0 && event[0];
+        if (have) {
+            MUSIC_TYPES[MUSIC_MOD].event = strip_ns(event);
+            MUSIC_TYPES[MUSIC_MOD].min_delay = mn;
+            MUSIC_TYPES[MUSIC_MOD].max_delay = mx > mn ? mx : mn;
+        }
+    }
+    return have;
+}
+
+/* Minecraft.getAmbientMusicType, as Forge patched it: the provider's own music type first */
 static int ambient_music_type(struct Entity *l) {
     if (S.credits_screen) return MUSIC_CREDITS;
     if (!l) return MUSIC_MENU;
     int dim = l->world ? l->world->dimension : l->dimension;
+    if (mod_music(dim)) return MUSIC_MOD;
     if (dim == -1) return MUSIC_NETHER;
     if (dim == 1) return S.end_boss ? MUSIC_END_BOSS : MUSIC_END;
     if (l->player && l->player->is_creative && l->player->allow_flying) return MUSIC_CREATIVE;

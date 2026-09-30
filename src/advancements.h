@@ -37,6 +37,9 @@ typedef struct AdvCriterion {
     char *name;
     AdvTrigger trigger;
     AdvConditions *cond;
+    /* a trigger of a mod's own (a Forge mod's ICriterionTrigger, "twilightforest:has_advancement"): its name and its
+     * conditions as JSON text, for the mod's code to test (the Forge layer); NULL for the engine's own triggers */
+    char *mod_trigger, *mod_conditions;
 } AdvCriterion;
 
 typedef struct Advancement Advancement;
@@ -64,6 +67,7 @@ struct Advancement {
     int reward_experience;
     char **reward_loot; int reward_loot_count;
     char **reward_recipes; int reward_recipe_count;
+    char *reward_function;     /* AdvancementRewards.function (a mod's own, from its jar: assets/<ns>/functions) */
     void *json;                /* parsed file root (owns title / description) */
 };
 
@@ -86,6 +90,10 @@ int  adv_is_visible(Advancement *a);                  /* PlayerAdvancements.shou
 int  adv_visible_list(Advancement ***out);
 /* grants one criterion (rewards, chat announcement, toast when the advancement completes); returns 1 if changed */
 int  adv_grant(Player *p, Advancement *a, const char *criterion);
+/* an advancement a player the server serves has just completed (AdvancementEvent for the Forge layer); NULL = none */
+extern void (*g_adv_completed_hook)(Player *p, Advancement *a);
+/* the namespaces besides "minecraft" whose assets/<ns>/advancements are loaded too (a Forge mod's jar: mods.c) */
+extern int (*g_adv_namespaces_hook)(const char **out, int max);
 int  adv_revoke(Advancement *a, const char *criterion);
 /* vanilla progress JSON ({"minecraft:story/root": {"criteria": {"x": "2017-09-18 10:00:00 +0200"}, "done": true}}) */
 int  adv_progress_from_json(const char *text);        /* merges into the current progress; returns entries applied */

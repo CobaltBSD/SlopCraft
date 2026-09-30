@@ -43,6 +43,16 @@ public final class Reflect {
         PUT_CHAR    = c == null ? null : m(c, "putCharVolatile", Object.class, long.class, char.class);
     }
 
+    /** an instance made without running any constructor (Unsafe.allocateInstance), for the engine's view objects */
+    @SuppressWarnings("unchecked")
+    public static <T> T allocate(Class<T> cls) {
+        try {
+            return (T) U.getClass().getMethod("allocateInstance", Class.class).invoke(U, cls);
+        } catch (Throwable t) {
+            throw new IllegalStateException("cannot make a " + cls.getName(), t);
+        }
+    }
+
     private static Object call(Method m, Object... args) throws IllegalAccessException {
         if (m == null) throw new IllegalAccessException("sun.misc.Unsafe is unavailable");
         try {
@@ -71,6 +81,19 @@ public final class Reflect {
     }
 
     /* the class a static initialiser must have run for before its static finals can be overwritten */
+    /** The zero value of a type: what a reflective call passes for a parameter it has nothing better for. */
+    public static Object zero(Class<?> t) {
+        if (!t.isPrimitive()) return null;
+        if (t == boolean.class) return Boolean.FALSE;
+        if (t == char.class) return (char) 0;
+        if (t == byte.class) return (byte) 0;
+        if (t == short.class) return (short) 0;
+        if (t == int.class) return 0;
+        if (t == long.class) return 0L;
+        if (t == float.class) return 0.0F;
+        return 0.0D;
+    }
+
     public static void ensureInitialized(Class<?> c) {
         try { Class.forName(c.getName(), true, c.getClassLoader()); } catch (Throwable ignored) {}
     }

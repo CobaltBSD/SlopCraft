@@ -63,11 +63,11 @@ static BState vine_state(Facing f) {
     return bs_with(block_by_id(ID_VINE)->default_state, p, 1);
 }
 
-/* WorldGenAbstractTree.canGrowInto */
+/* WorldGenAbstractTree.isReplaceable: canGrowInto, and Forge's isAir / isLeaves (the material, here) / isWood */
 static int can_grow_into(const Block *b) {
     const Material *m = b->material;
     return m == &MAT_AIR || m == &MAT_LEAVES || b->id == ID_GRASS || b->id == ID_DIRT || b->id == ID_LOG ||
-           b->id == ID_LOG2 || b->id == ID_SAPLING || b->id == ID_VINE;
+           b->id == ID_LOG2 || b->id == ID_SAPLING || b->id == ID_VINE || (b->flags & BF_WOOD);
 }
 static int can_grow_into_at(Gen *g, int x, int y, int z) { return can_grow_into(bs_block(st_at(g, x, y, z))); }
 static void set_dirt_at(Gen *g, int x, int y, int z) {

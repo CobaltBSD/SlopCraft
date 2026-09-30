@@ -596,7 +596,7 @@ static void apply_settings(const RenderSettings *s) {
 
 /* BlockLeaves.getRenderLayer depends on the graphics setting */
 static RenderLayer block_layer(const Block *b) {
-    if (b->id == ID_LEAVES || b->id == ID_LEAVES2) return g_leaves_fancy ? LAYER_CUTOUT_MIPPED : LAYER_SOLID;
+    if (b->id == ID_LEAVES || b->id == ID_LEAVES2 || (b->flags & BF_LEAVES)) return g_leaves_fancy ? LAYER_CUTOUT_MIPPED : LAYER_SOLID;
     return b->layer;
 }
 

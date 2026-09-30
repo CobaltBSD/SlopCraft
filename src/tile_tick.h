@@ -11,6 +11,15 @@
 /* Call once per world tick (after tile_furnaces_tick). No-op for remote worlds. */
 void tile_entities_tick(World *w);
 
+/* A mod's tile entity with items (mods.h ModTileProvider.item_*), as a hopper reaches it: Forge's
+ * VanillaInventoryCodeHooks over the tile entity's IItemHandler. mods_tiles.c sets these while a provider exists
+ * (NULL otherwise). side is the Facing it is reached from; slots is -1 where there is no such inventory; insert
+ * leaves in *stack what it did not take; extract puts what it took (or would take) in *out. */
+extern int  (*g_mods_tile_item_slots_hook)(World *w, int x, int y, int z, int side);
+extern void (*g_mods_tile_item_insert_hook)(World *w, int x, int y, int z, int side, ItemStack *stack, int simulate);
+extern void (*g_mods_tile_item_extract_hook)(World *w, int x, int y, int z, int side, int slot, int amount, int simulate,
+                                             ItemStack *out);
+
 /* BlockBeacon.neighborChanged -> TileEntityBeacon.updateBeacon (levels + effects). Returns 0 without a beacon. */
 int  tile_beacon_update(World *w, int x, int y, int z);
 

@@ -49,6 +49,8 @@ static int read_value(MetaValue *v, int type, PRead *r) {
 }
 
 static const char *short_name(const Entity *e) {
+    const char *base = entity_type_base_name(e->type);
+    if (base) return base;   /* a mod type behaves as its base */
     const char *n = entity_type_name(e);
     return !strncmp(n, "minecraft:", 10) ? n + 10 : n;
 }
@@ -86,8 +88,10 @@ static void give_stack(Entity *e, const char *key, MetaValue *v) {
 Entity *entity_create_by_legacy_id(World *w, int type_id, int object_data) {
     (void)object_data;
     const EntityType *t = entity_type_by_legacy_id(type_id);
-    /* NetHandlerPlayClient.handleSpawnMob casts to EntityLivingBase: only living types */
-    if (!t || !(t->flags & ETF_LIVING) || (t->flags & ETF_UNKNOWN)) return NULL;
+    /* NetHandlerPlayClient.handleSpawnMob casts to EntityLivingBase: only living types - but a mod's other entities
+     * arrive the same way (Forge's EntitySpawnMessage carries the same fields for any mod entity) */
+    if (!t || (t->flags & ETF_UNKNOWN)) return NULL;
+    if (!(t->flags & ETF_LIVING) && t->legacy_id < 300) return NULL;
     Entity *e = entity_create(w, t);
     if (e && e->lv) living_enable_persistence(e);
     return e;
@@ -135,8 +139,19 @@ static void apply_living_base(Entity *e, int index, const MetaValue *v, int loca
     Living *lv = e->lv;
     switch (index) {
     case 6: {
-        if (v->type != SER_BYTE || local) return;
+        if (v->type != SER_BYTE) return;
         int active = (v->i & 1) != 0, hand = (v->i & 2) ? 1 : 0;
+        if (local) {
+            /* EntityPlayerSP.notifyDataManagerChange(HAND_STATES): the server started or stopped the hand - an axe
+             * disabling the shield, a use the server finished or refused - and the client follows the change
+             * (setActiveHand / resetActiveHand; no packet goes back, and a bow is not released) */
+            int player_is_hand_active(Player *p);
+            void player_set_active_hand(Entity *e, int hand);
+            Player *p = e->player;
+            if (active && !player_is_hand_active(p)) player_set_active_hand(e, hand);
+            else if (!active && player_is_hand_active(p)) { p->using_hand = 0; p->item_in_use_count = 0; }
+            return;
+        }
         if (!active) { lv->active_hand = -1; lv->item_in_use_count = 0; }
         else if (lv->active_hand != hand) {
             /* EntityLivingBase.notifyDataManagerChange(HAND_STATES) on the client */
@@ -699,6 +714,10 @@ void entity_net_tick_remote(World *w) {
         e->ticksExisted++;
         if (e->lv) tick_living(e);
         else if (e->type && !(e->type->flags & ETF_UNKNOWN)) tick_object(e);
+        /* a mod entity of its own kind runs its onUpdate on the client too, as vanilla's client does; so does the
+         * client half of an entity a Forge mod's class simulates, after the engine moved and animated it */
+        if (e->type && (e->type->flags & ETF_SIM) && g_mods_entity_client_tick_hook && !e->isDead) g_mods_entity_client_tick_hook(e);
+        else if (e->type && (e->type->flags & ETF_JAVA) && g_mods_entity_tick_hook && !e->isDead) g_mods_entity_tick_hook(e);
         if (e->posY < -64.0 && !e->lv) e->isDead = 1;
     }
     world_remove_dead_entities(w);

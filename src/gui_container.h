@@ -102,6 +102,9 @@ struct ContainerScreen {
     const char *texture;
     void (*draw_bg)(ContainerScreen *cs, Game *g, int mx, int my, float partial);
     void (*draw_fg)(ContainerScreen *cs, Game *g, int mx, int my);
+    /* after the slots, the foreground and the held item, in screen coordinates: what a GuiContainer subclass draws
+     * in its own drawScreen after super.drawScreen (a Forge mod's text field, its tooltips) */
+    void (*draw_post)(ContainerScreen *cs, Game *g, int mx, int my, float partial);
     void (*handle_click)(ContainerScreen *cs, Game *g, int slot, int button, int type);
     void (*on_close)(ContainerScreen *cs, Game *g);
     void (*after_click)(ContainerScreen *cs, Game *g);        /* persist tile inventories after a click */
@@ -115,6 +118,26 @@ struct ContainerScreen {
 };
 
 extern const ScreenClass CONTAINER_SCREEN_CLASS;
+
+/* ---- a Forge mod's screen (net_gui.c): the engine draws and clicks the slots, the mod's GuiScreen - reached
+ * through these, which the Forge layer installs (src/forge/forge_bridge.c, slopcraft.forge.Guis) - draws the rest
+ * and takes the clicks that are not on a slot. All NULL without the Forge layer. ---- */
+typedef struct NetForgeGuiHooks {
+    void (*draw)(int handle, int layer, int mx, int my, float partial);   /* 0 background + buttons, 1 foreground,
+                                                                           * 2 the rest of the mod's drawScreen */
+    int  (*mouse)(int handle, int x, int y, int button, int down);       /* 1: the mod's screen took the click */
+    int  (*key)(int handle, uint32_t chr, int key);   /* 1: the mod's screen took the key (a text field) */
+    void (*tick)(int handle);
+    void (*resize)(int handle, int width, int height);
+    void (*closed)(int handle);
+    void (*drag)(int handle, int x, int y, int button);   /* the pointer moved with a button held */
+    void (*wheel)(int handle, int x, int y, int notches);
+    int  (*pauses)(int handle);                            /* doesGuiPauseGame */
+} NetForgeGuiHooks;
+extern NetForgeGuiHooks g_net_forge_gui_hooks;
+/* slots: n triples (code, x, y), code as g_net.window_layout */
+Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, int ysize, const int *slots, int n);
+Screen *net_gui_forge_screen(Game *g, int handle);
 ContainerScreen *container_screen_alloc(int kind);
 Screen *container_screen_open(ContainerScreen *cs);
 void cs_init(Screen *s, Game *g);

@@ -807,6 +807,7 @@ void cs_draw(Screen *s, Game *g, int mx, int my, float partial) {
     ContainerScreen *cs = s->data;
     gui_draw_default_background(g);
     cs_draw_container(cs, g, mx, my, partial);
+    if (cs->draw_post) cs->draw_post(cs, g, mx, my, partial);
     cs_render_hovered_tooltip(cs, g, mx, my);
 }
 
@@ -1182,6 +1183,15 @@ static const ModCreative *mod_creative(void) {
 
 static int mod_tab_count(void) { return mod_creative()->tab_count; }
 
+Nbt *nbt_clone(const Nbt *t);   /* item.c */
+
+/* a mod's creative entry as a stack: its subtype and its tag */
+static ItemStack mod_entry_stack(const ModCreativeItem *e) {
+    ItemStack st = stack_make(e->item_id, 1, e->damage);
+    if (e->tag) st.tag = nbt_clone(e->tag);
+    return st;
+}
+
 static int creative_pages(void) {
     int n = mod_tab_count();
     return n ? 1 + (n + MOD_TABS_PER_PAGE - 1) / MOD_TABS_PER_PAGE : 1;
@@ -1373,7 +1383,7 @@ static void creative_update_search(CreativeExt *x) {
         for (int i = 0; i < mc->item_count; i++) {
             ItemStack st;
             if (!item_by_id(mc->items[i].item_id)) continue;
-            st = stack_make(mc->items[i].item_id, 1, 0);
+            st = mod_entry_stack(&mc->items[i]);
             if (query[0] && !creative_search_match(&st, query)) { stack_free(&st); continue; }
             creative_push(x, st);
         }
@@ -1464,7 +1474,7 @@ static void creative_set_tab(ContainerScreen *cs, Game *g, int tab) {
          * what was there - and are the whole of a tab the mod owns. */
         for (int i = 0; i < mc->item_count; i++)
             if (mc->items[i].tab == tab && item_by_id(mc->items[i].item_id))
-                creative_push(x, stack_make(mc->items[i].item_id, 1, 0));
+                creative_push(x, mod_entry_stack(&mc->items[i]));
     }
     /* rebuild the slot list */
     container_init(&cs->c, g);

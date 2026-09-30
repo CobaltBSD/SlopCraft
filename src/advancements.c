@@ -14,7 +14,9 @@
 #include "gui_enchant.h"
 #include "crafting.h"
 #include "net.h"
+#include "mods.h"     /* dim_by_name: the mods' dimensions */
 #include "server.h"     /* ServerProgress: the per-player progress of a player the server serves */
+#include "commands.h"   /* AdvancementRewards.function */
 #include <math.h>
 #include <time.h>
 
@@ -35,6 +37,11 @@ static int dim_by_name(const char *s) {
     if (!strcmp(s, "overworld")) return 0;
     if (!strcmp(s, "the_nether")) return -1;
     if (!strcmp(s, "the_end")) return 1;
+    /* a mod's dimension by its DimensionType name (Twilight Forest's "twilight_forest") */
+    for (int i = 0; i < mods_dimension_count(); i++) {
+        const ModDimensionDef *d = mods_dimension_at(i);
+        if (d && d->name[0] && !strcmp(d->name, s)) return d->id;
+    }
     return NO_DIM - 1;   /* unknown: never matches */
 }
 
@@ -814,7 +821,12 @@ static Advancement *parse_advancement(const char *id, JVal *root, char *parent_o
         c->name = xstrdup(crit->keys[i]);
         const char *trig = json_str(crit->items[i], "trigger", "");
         c->trigger = trigger_by_name(trig);
-        if (c->trigger == TRIG_UNKNOWN) log_warn("advancements: %s: unsupported trigger %s", id, trig);
+        if (c->trigger == TRIG_UNKNOWN && strchr(trig, ':') && strncmp(trig, "minecraft:", 10)) {
+            /* a mod's own trigger: its code tests the conditions and grants the criterion (the Forge layer) */
+            JVal *cj = json_get(crit->items[i], "conditions");
+            c->mod_trigger = xstrdup(trig);
+            c->mod_conditions = cj ? json_to_text(cj) : xstrdup("{}");
+        } else if (c->trigger == TRIG_UNKNOWN) log_warn("advancements: %s: unsupported trigger %s", id, trig);
         c->cond = cond_parse(c->trigger, json_get(crit->items[i], "conditions"));
     }
     JVal *req = json_get(root, "requirements");
@@ -845,6 +857,8 @@ static Advancement *parse_advancement(const char *id, JVal *root, char *parent_o
     JVal *rew = json_get(root, "rewards");
     if (rew && rew->type == J_OBJ) {
         a->reward_experience = (int)json_num(rew, "experience", 0);
+        const char *fn = json_str(rew, "function", NULL);
+        if (fn) a->reward_function = xstrdup(fn);
         JVal *loot = json_get(rew, "loot"), *rec = json_get(rew, "recipes");
         if (loot && loot->type == J_ARR && loot->count > 0) {
             a->reward_loot = xcalloc((size_t)loot->count, sizeof(char *));
@@ -1052,20 +1066,34 @@ static int root_order(const Advancement *a) {
     return 5;
 }
 
+void (*g_adv_completed_hook)(Player *p, Advancement *a);
+int (*g_adv_namespaces_hook)(const char **out, int max);
+
 int advancements_init(void) {
     if (R.loaded) return R.count;
     R.loaded = 1;
     PathList paths = {0};
-    assets_list("minecraft", "advancements/", collect_path, &paths);
+    /* vanilla's, then each mod's own (ForgeHooks.loadAdvancements: assets/<modid>/advancements in the mod's jar) */
+    const char *ns_list[33];
+    int ns_count = 1, first_of[33];
+    ns_list[0] = "minecraft";
+    if (g_adv_namespaces_hook) ns_count += g_adv_namespaces_hook(ns_list + 1, 32);
+    for (int n = 0; n < ns_count; n++) {
+        first_of[n] = paths.count;
+        assets_list(ns_list[n], "advancements/", collect_path, &paths);
+    }
     Pending *pend = xcalloc((size_t)(paths.count ? paths.count : 1), sizeof(Pending));
     int np = 0;
     for (int i = 0; i < paths.count; i++) {
         size_t len;
-        char *txt = (char *)assets_load("minecraft", paths.paths[i], &len);
+        int n = 0;
+        while (n + 1 < ns_count && i >= first_of[n + 1]) n++;
+        if (strlen(paths.paths[i]) < strlen("advancements/") + 5 || strcmp(paths.paths[i] + strlen(paths.paths[i]) - 5, ".json")) continue;
+        char *txt = (char *)assets_load(ns_list[n], paths.paths[i], &len);
         if (!txt) continue;
         char id[112];
         const char *rel = paths.paths[i] + strlen("advancements/");
-        snprintf(id, sizeof id, "minecraft:%.*s", (int)(strlen(rel) - 5), rel);
+        snprintf(id, sizeof id, "%s:%.*s", ns_list[n], (int)(strlen(rel) - 5), rel);
         JVal *root = json_parse(txt);
         free(txt);
         Pending *p = &pend[np];
@@ -1530,6 +1558,13 @@ static void apply_rewards(Player *p, Advancement *a) {
 
 static void on_completed(Player *p, Advancement *a) {
     apply_rewards(p, a);
+    /* AdvancementRewards.function, as the player with permission level 2 and no feedback */
+    if (a->reward_function && world_ok(p) && p->e.world->game) {
+        char line[200];
+        snprintf(line, sizeof line, "function %s", a->reward_function);
+        commands_execute_as((Game *)p->e.world->game, &p->e, p->e.posX, p->e.posY, p->e.posZ, line, 0);
+    }
+    if (g_adv_completed_hook && world_ok(p)) g_adv_completed_hook(p, a);
     if (!a->has_display) return;
     World *w = p ? p->e.world : NULL;
     Game *g = w ? (Game *)w->game : NULL;
@@ -1650,6 +1685,7 @@ void adv_recipe_book_set_settings(int gui_open, int filtering) { BK_local.gui_op
 /* CraftingManager.REGISTRY name of recipe index i ("recipes/stick.json" -> "minecraft:stick") */
 static void book_recipe_name(int i, char *out, size_t n) {
     const char *p = crafting_recipe_name(i);
+    if (strchr(p, ':')) { snprintf(out, n, "%s", p); return; }   /* a mod's recipe: already "<mod>:<name>" */
     if (!strncmp(p, "recipes/", 8)) p += 8;
     snprintf(out, n, "minecraft:%s", p);
     char *dot = strrchr(out, '.');
@@ -2084,10 +2120,14 @@ void adv_on_damage(Entity *victim, const DamageSource *src, float dealt, float t
     }
 }
 
+/* World.getPlayerEntityByUUID: any player of that world - with the client/server split every player is an
+ * EntityPlayerMP in the server's world, none of which is the client's own g->player */
 static Player *player_by_uuid(World *w, int64_t most, int64_t least) {
-    Game *g = w ? (Game *)w->game : NULL;
-    Player *p = g ? g->player : NULL;
-    if (p && p->e.world == w && p->e.uuid_most == most && p->e.uuid_least == least && world_ok(p)) return p;
+    for (int i = 0; w && i < world_player_count(w); i++) {
+        Entity *e = world_player_at(w, i);
+        Player *p = e ? e->player : NULL;
+        if (p && p->e.uuid_most == most && p->e.uuid_least == least && world_ok(p)) return p;
+    }
     return NULL;
 }
 
@@ -2107,13 +2147,15 @@ void adv_on_tamed(Entity *animal, Entity *player) {
     if (p) adv_trigger_tame_animal(p, animal);
 }
 
+/* BlockPumpkin.trySpawnGolem / BlockSkull.checkWitherSpawn: every EntityPlayerMP within the grown box */
 void adv_on_summoned(Entity *e, double range) {
     if (!e || !e->world) return;
-    Game *g = (Game *)e->world->game;
-    Player *p = g ? g->player : NULL;
-    if (!p || p->e.world != e->world || !world_ok(p)) return;
     AABB box = aabb_grow(e->bb, range, range, range);
-    if (aabb_intersects(box, p->e.bb)) adv_trigger_summoned_entity(p, e);
+    for (int i = 0; i < world_player_count(e->world); i++) {
+        Entity *pe = world_player_at(e->world, i);
+        Player *p = pe ? pe->player : NULL;
+        if (p && world_ok(p) && aabb_intersects(box, p->e.bb)) adv_trigger_summoned_entity(p, e);
+    }
 }
 
 void adv_on_cured(Entity *zombie, Entity *villager, int64_t most, int64_t least) {

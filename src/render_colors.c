@@ -92,6 +92,11 @@ static int redstone_color(int power) {
 }
 
 /* BlockColors.colorMultiplier; w may be NULL (the "null access / pos" branches). -1 (no handler) -> 0xFFFFFF. */
+/* mods_models.c: a mod block's or item's colour handler (Forge's IBlockColor / IItemColor), as its answers were
+ * resolved when the models were baked; -1 when it has none. NULL without the mod layer. */
+int (*g_mods_block_color_hook)(BState s, World *w, int x, int y, int z, int tint);
+int (*g_mods_item_color_hook)(int item_id, int damage, int tint);
+
 static int block_color_raw(BState s, World *w, int x, int y, int z, int tint, int depth) {
     switch (BS_ID(s)) {
     case ID_DOUBLE_PLANT: {
@@ -134,8 +139,20 @@ static int block_color_raw(BState s, World *w, int x, int y, int z, int tint, in
         return biome_avg(w, x, y, z, biome_grass_color);
     case ID_WATERLILY:
         return w ? 2129968 : 7455580;
-    default:
-        return -1;
+    default: {
+        int c = g_mods_block_color_hook ? g_mods_block_color_hook(s, w, x, y, z, tint) : -1;
+        /* a mod's handler that answers with the biome's own colour (BiomeColorHelper, Biome.getFoliageColorAtPos):
+         * 0x01000000 | 1 grass, 2 foliage, 3 water - the biome's colour here, as vanilla's grass and leaves get it */
+        if (c != -1 && (c & 0x7F000000) == 0x01000000) {
+            switch (c & 0xFF) {
+            case 1: return w ? biome_avg(w, x, y, z, biome_grass_color) : grass_color_default();
+            case 2: return w ? biome_avg(w, x, y, z, biome_foliage_color) : FOLIAGE_BASIC;
+            case 3: return w ? biome_avg(w, x, y, z, biome_water_color) : -1;
+            default: return -1;
+            }
+        }
+        return c;
+    }
     }
 }
 
@@ -174,6 +191,7 @@ int item_color_multiplier(int item_id, int damage, int tint_index) {
         c = tint_index == 0 ? -1 : -12173266;
         break;
     default:
+        if (g_mods_item_color_hook) c = g_mods_item_color_hook(item_id, damage, tint_index);
         break;
     }
     return c & 0xFFFFFF;

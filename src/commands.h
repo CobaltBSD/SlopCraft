@@ -35,6 +35,9 @@ int  commands_execute_console_in(Game *g, World *w, const char *line);
  * replies sent back to it as SPacketChat. server_play.c calls it for a chat line starting with '/'. */
 struct ServerPlayer;
 int  commands_execute_remote(Game *g, struct ServerPlayer *sp, const char *line);
+/* MinecraftServer.getTabCompletions for a player connected over the network (CPacketTabComplete) */
+int  commands_tab_complete_remote(Game *g, struct ServerPlayer *sp, const char *line, int has_target_block,
+                                  const int *target, char out[][64], int max);
 int  commands_last_success(void);
 /* CommandResultStats.Type values set by the last top level command: 0 SuccessCount, 1 AffectedBlocks,
  * 2 AffectedEntities, 3 AffectedItems, 4 QueryResult. */
@@ -76,6 +79,11 @@ typedef struct CmdExt {
     void (*tab)(void *c, int argc, char **argv);        /* getTabCompletions; may be NULL */
 } CmdExt;
 void commands_register_ext(const CmdExt *list, int n);
+/* who has a command of this name: "minecraft" for vanilla's (and the engine's own), a Lua mod's id for one of
+ * sc.commands, NULL for none. The dispatcher tries vanilla's before a Lua mod's, and a Forge mod's (run by the Forge
+ * layer from the command event) before both, so a name two of them share reaches only one: the mods are told. */
+const char *commands_owner(const char *name);
+extern const char *(*g_mods_command_owner_hook)(const char *name);
 
 void cmdx_fail(void *x, const char *key, int n, ...);                  /* throw new CommandException(key, args) */
 void cmdx_usage(void *x, const char *key);                             /* throw new WrongUsageException(key) */

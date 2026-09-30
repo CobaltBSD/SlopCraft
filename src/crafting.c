@@ -21,7 +21,10 @@ int  maps_crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *rem
 
 /* ------------------------------------------------------------------ recipe storage */
 typedef struct { short id, data; } IngOpt;
-typedef struct { int count; IngOpt *opts; } Ingredient;   /* count 0 = Ingredient.EMPTY */
+/* count 0 = Ingredient.EMPTY; ore: the ore dictionary name a mod's "ore:x" ingredient was made from, so an item
+ * registered under it later (another front end's, after the recipes were built) is accepted too, as Forge's
+ * OreIngredient reads the live list */
+typedef struct { int count; IngOpt *opts; char *ore; } Ingredient;
 
 typedef struct {
     int shaped;
@@ -34,6 +37,7 @@ typedef struct {
 
 static Recipe *g_recipes;
 static int g_recipe_count, g_recipe_cap, g_loaded;
+static void resolve_all_pending(void);   /* a mod's recipes, after vanilla's (below) */
 
 /* ShapedRecipes.deserializeItem; returns 0 on failure */
 static int parse_item(const JVal *o, int with_count, short *id, short *data, int *count) {
@@ -70,7 +74,7 @@ static int parse_ingredient(const JVal *v, Ingredient *out) {
 }
 
 static void free_recipe(Recipe *r) {
-    for (int i = 0; i < r->n; i++) free(r->ing[i].opts);
+    for (int i = 0; i < r->n; i++) { free(r->ing[i].opts); free(r->ing[i].ore); }
     free(r->ing);
     free(r->name);
     memset(r, 0, sizeof *r);
@@ -181,6 +185,7 @@ int crafting_init(void) {
         g_recipes[j] = t;
     }
     log_info("loaded %d crafting recipes", g_recipe_count);
+    resolve_all_pending();            /* a mod's, after vanilla's */
     return g_recipe_count;
 }
 
@@ -193,6 +198,283 @@ static int ing_apply(const Ingredient *in, const ItemStack *s) {
         if (in->opts[i].data == WILDCARD || in->opts[i].data == s->damage) return 1;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ what a mod adds
+ * Recipes, smelting and the ore dictionary a mod registers (crafting.h). Kept as names until crafting_init has
+ * run - a mod registers them while it loads, before the item registry is final - and resolved then, appended
+ * after vanilla's recipes. Vanilla's own lists are never touched, so with no mod loaded nothing here exists. */
+typedef struct { char *ore, *item; } OreEntry;
+static OreEntry *g_ores;
+static int g_ore_count, g_ore_cap;
+
+void (*g_oredict_added_hook)(const char *ore, const char *item);
+static int resolve_item(const char *spec, short *id, short *data);
+
+void oredict_register(const char *ore, const char *item) {
+    if (!ore || !item || !ore[0] || !item[0]) return;
+    for (int i = 0; i < g_ore_count; i++)
+        if (!strcmp(g_ores[i].ore, ore) && !strcmp(g_ores[i].item, item)) return;
+    if (g_ore_count == g_ore_cap) {
+        g_ore_cap = g_ore_cap ? g_ore_cap * 2 : 32;
+        g_ores = xrealloc(g_ores, sizeof *g_ores * (size_t)g_ore_cap);
+    }
+    g_ores[g_ore_count].ore = xstrdup(ore);
+    g_ores[g_ore_count].item = xstrdup(item);
+    g_ore_count++;
+    /* the recipes already built that take this name take the new item too */
+    for (int r = 0; g_loaded && r < g_recipe_count; r++)
+        for (int k = 0; k < g_recipes[r].n; k++) {
+            Ingredient *in = &g_recipes[r].ing[k];
+            short id, data;
+            if (!in->ore || strcmp(in->ore, ore) || !resolve_item(item, &id, &data)) continue;
+            in->opts = xrealloc(in->opts, sizeof *in->opts * (size_t)(in->count + 1));
+            in->opts[in->count].id = id;
+            in->opts[in->count].data = data;
+            in->count++;
+        }
+    if (g_oredict_added_hook) g_oredict_added_hook(ore, item);
+}
+
+int oredict_size(void) { return g_ore_count; }
+
+int oredict_at(int i, const char **ore, const char **item) {
+    if (i < 0 || i >= g_ore_count) return 0;
+    *ore = g_ores[i].ore;
+    *item = g_ores[i].item;
+    return 1;
+}
+
+int oredict_count(const char *ore) {
+    int n = 0;
+    for (int i = 0; i < g_ore_count; i++) if (!strcmp(g_ores[i].ore, ore)) n++;
+    return n;
+}
+
+const char *oredict_entry(const char *ore, int k) {
+    for (int i = 0; i < g_ore_count; i++)
+        if (!strcmp(g_ores[i].ore, ore) && k-- == 0) return g_ores[i].item;
+    return NULL;
+}
+
+int oredict_names_of(const char *item, const char **out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_ore_count && n < max; i++) {
+        int seen = 0;
+        if (strcmp(g_ores[i].item, item)) continue;
+        for (int j = 0; j < n; j++) if (!strcmp(out[j], g_ores[i].ore)) seen = 1;
+        if (!seen) out[n++] = g_ores[i].ore;
+    }
+    return n;
+}
+
+/* "name" / "name@meta" -> id and damage (WILDCARD when no meta is given); 0 when the item does not exist */
+static int resolve_item(const char *spec, short *id, short *data) {
+    char name[160];
+    const char *at = strchr(spec, '@');
+    size_t n = at ? (size_t)(at - spec) : strlen(spec);
+    const Item *it;
+    if (n >= sizeof name) return 0;
+    memcpy(name, spec, n);
+    name[n] = 0;
+    it = item_by_name(name);
+    if (!it || it->id == 0) return 0;
+    *id = (short)it->id;
+    *data = at ? (short)atoi(at + 1) : (short)WILDCARD;
+    return 1;
+}
+
+/* an ingredient: "" is the empty cell, "ore:x" every item under that name, anything else one item */
+static int resolve_ingredient(const char *spec, Ingredient *out) {
+    memset(out, 0, sizeof *out);
+    if (!spec || !spec[0]) return 1;
+    if (!strncmp(spec, "ore:", 4)) {
+        int n = oredict_count(spec + 4), k = 0;
+        if (n == 0) return 0;
+        out->opts = xcalloc((size_t)n, sizeof(IngOpt));
+        for (int i = 0; i < n; i++)
+            if (resolve_item(oredict_entry(spec + 4, i), &out->opts[k].id, &out->opts[k].data)) k++;
+        out->count = k;
+        if (!k) { free(out->opts); out->opts = NULL; return 0; }
+        out->ore = xstrdup(spec + 4);
+        return 1;
+    }
+    out->opts = xcalloc(1, sizeof(IngOpt));
+    if (!resolve_item(spec, &out->opts[0].id, &out->opts[0].data)) { free(out->opts); out->opts = NULL; return 0; }
+    out->count = 1;
+    return 1;
+}
+
+/* index: where it went in g_recipes once resolved, -1 before that or when it was dropped */
+typedef struct { int shaped, w, h, n, count; char *result; char **cells; int index; } PendingRecipe;
+static PendingRecipe *g_pending;
+static int g_pending_count, g_pending_cap;
+
+static void resolve_pending(PendingRecipe *p) {
+    Recipe r;
+    short id, data;
+    memset(&r, 0, sizeof r);
+    r.shaped = p->shaped;
+    r.w = p->w;
+    r.h = p->h;
+    r.n = p->n;
+    r.ing = xcalloc((size_t)p->n, sizeof(Ingredient));
+    for (int i = 0; i < p->n; i++)
+        if (!resolve_ingredient(p->cells[i], &r.ing[i])) {
+            log_warn("mods: a recipe for %s names \"%s\", which is no item: dropped", p->result, p->cells[i]);
+            free_recipe(&r);
+            return;
+        }
+    if (!resolve_item(p->result, &id, &data)) {
+        log_warn("mods: a recipe makes \"%s\", which is no item: dropped", p->result);
+        free_recipe(&r);
+        return;
+    }
+    p->index = g_recipe_count;
+    r.result = stack_make(id, p->count, data == WILDCARD ? 0 : data);
+    {
+        /* Forge names a recipe "<mod>:<name>"; the result's name is that, numbered when it has more than one */
+        char nm[200];
+        int dup = 0;
+        const char *at = strchr(p->result, '@');
+        snprintf(nm, sizeof nm, "%.*s", at ? (int)(at - p->result) : (int)strlen(p->result), p->result);
+        if (!strchr(nm, ':')) { char t[200]; snprintf(t, sizeof t, "minecraft:%s", nm); snprintf(nm, sizeof nm, "%s", t); }
+        for (int i = 0; i < g_recipe_count; i++)
+            if (g_recipes[i].name && !strncmp(g_recipes[i].name, nm, strlen(nm))) dup++;
+        if (dup) { char t[200]; snprintf(t, sizeof t, "%s_%d", nm, dup + 1); snprintf(nm, sizeof nm, "%s", t); }
+        r.name = xstrdup(nm);
+    }
+    if (g_recipe_count == g_recipe_cap) {
+        g_recipe_cap = g_recipe_cap ? g_recipe_cap * 2 : 256;
+        g_recipes = xrealloc(g_recipes, sizeof(Recipe) * (size_t)g_recipe_cap);
+    }
+    g_recipes[g_recipe_count++] = r;
+}
+
+static int add_pending(int shaped, int w, int h, int n, const char *result, int count, const char *const *cells,
+                       const char **err) {
+    PendingRecipe p;
+    if (!result || !result[0]) { *err = "a recipe needs a result"; return 0; }
+    if (count < 1 || count > 64) { *err = "a recipe's count must be 1..64"; return 0; }
+    if (n < 1 || n > 9) { *err = "a recipe takes 1 to 9 ingredients"; return 0; }
+    p.shaped = shaped;
+    p.w = w;
+    p.h = h;
+    p.n = n;
+    p.count = count;
+    p.index = -1;
+    p.result = xstrdup(result);
+    p.cells = xcalloc((size_t)n, sizeof(char *));
+    for (int i = 0; i < n; i++) p.cells[i] = xstrdup(cells[i] ? cells[i] : "");
+    if (g_pending_count == g_pending_cap) {
+        g_pending_cap = g_pending_cap ? g_pending_cap * 2 : 16;
+        g_pending = xrealloc(g_pending, sizeof *g_pending * (size_t)g_pending_cap);
+    }
+    g_pending[g_pending_count++] = p;
+    if (g_loaded) resolve_pending(&g_pending[g_pending_count - 1]);   /* the table is already built: now */
+    return 1;
+}
+
+int crafting_add_shaped(const char *result, int count, int w, int h, const char *const *cells, const char **err) {
+    if (w < 1 || w > 3 || h < 1 || h > 3) { *err = "a shaped recipe is 1..3 by 1..3"; return 0; }
+    return add_pending(1, w, h, w * h, result, count, cells, err);
+}
+
+int crafting_add_shapeless(const char *result, int count, const char *const *ingredients, int n, const char **err) {
+    for (int i = 0; i < n; i++) if (!ingredients[i] || !ingredients[i][0]) { *err = "a shapeless ingredient cannot be empty"; return 0; }
+    return add_pending(0, n, 1, n, result, count, ingredients, err);
+}
+
+int crafting_mod_recipe_at(int i, int *shaped, int *w, int *h, int *n, const char **result, int *count,
+                           const char *const **cells) {
+    if (i < 0 || i >= g_pending_count) return 0;
+    const PendingRecipe *p = &g_pending[i];
+    *shaped = p->shaped; *w = p->w; *h = p->h; *n = p->n;
+    *result = p->result; *count = p->count;
+    *cells = (const char *const *)p->cells;
+    return 1;
+}
+
+static int recipe_matches(const Recipe *r, const ItemStack *grid, int w, int h);
+
+int crafting_mod_recipe_match(int i, const ItemStack *grid, int w, int h, ItemStack *out) {
+    crafting_init();
+    if (out) *out = stack_make(0, 0, 0);
+    if (i < 0 || i >= g_pending_count || w < 1 || h < 1 || w > 3 || h > 3) return 0;
+    int k = g_pending[i].index;
+    if (k < 0 || k >= g_recipe_count || !recipe_matches(&g_recipes[k], grid, w, h)) return 0;
+    if (out) *out = stack_copy(&g_recipes[k].result);
+    return 1;
+}
+
+/* called at the end of crafting_init: every pending recipe, in the order it was added */
+static void resolve_all_pending(void) {
+    for (int i = 0; i < g_pending_count; i++) resolve_pending(&g_pending[i]);
+    if (g_pending_count) log_info("mods: %d crafting recipe(s) added by mods", g_pending_count);
+}
+
+typedef struct { char *input, *output; int count; float xp; } ModSmelt;
+static ModSmelt *g_msmelt;
+static int g_msmelt_count, g_msmelt_cap;
+
+int crafting_add_smelting(const char *input, const char *output, int count, float xp, const char **err) {
+    if (!input || !input[0] || !output || !output[0]) { *err = "smelting needs an input and an output"; return 0; }
+    if (count < 1 || count > 64) { *err = "a smelting count must be 1..64"; return 0; }
+    if (g_msmelt_count == g_msmelt_cap) {
+        g_msmelt_cap = g_msmelt_cap ? g_msmelt_cap * 2 : 16;
+        g_msmelt = xrealloc(g_msmelt, sizeof *g_msmelt * (size_t)g_msmelt_cap);
+    }
+    g_msmelt[g_msmelt_count].input = xstrdup(input);
+    g_msmelt[g_msmelt_count].output = xstrdup(output);
+    g_msmelt[g_msmelt_count].count = count;
+    g_msmelt[g_msmelt_count].xp = xp;
+    g_msmelt_count++;
+    return 1;
+}
+
+int crafting_smelting_at(int i, const char **input, const char **output, int *count, float *xp) {
+    if (i < 0 || i >= g_msmelt_count) return 0;
+    *input = g_msmelt[i].input;
+    *output = g_msmelt[i].output;
+    *count = g_msmelt[i].count;
+    *xp = g_msmelt[i].xp;
+    return 1;
+}
+
+/* FurnaceRecipes after vanilla's table: a mod's input, resolved on each look-up (a handful of entries) */
+static const ModSmelt *find_mod_smelt(const ItemStack *in, short *out_id, short *out_data) {
+    for (int i = 0; i < g_msmelt_count; i++) {
+        Ingredient ing;
+        int ok;
+        if (!resolve_ingredient(g_msmelt[i].input, &ing)) continue;
+        ok = ing_apply(&ing, in);
+        free(ing.opts);
+        free(ing.ore);
+        if (ok && resolve_item(g_msmelt[i].output, out_id, out_data)) {
+            if (*out_data == WILDCARD) *out_data = 0;
+            return &g_msmelt[i];
+        }
+    }
+    return NULL;
+}
+
+void crafting_mods_clear(void) {
+    for (int i = 0; i < g_ore_count; i++) { free(g_ores[i].ore); free(g_ores[i].item); }
+    free(g_ores);
+    g_ores = NULL;
+    g_ore_count = g_ore_cap = 0;
+    for (int i = 0; i < g_pending_count; i++) {
+        for (int k = 0; k < g_pending[i].n; k++) free(g_pending[i].cells[k]);
+        free(g_pending[i].cells);
+        free(g_pending[i].result);
+    }
+    free(g_pending);
+    g_pending = NULL;
+    g_pending_count = g_pending_cap = 0;
+    for (int i = 0; i < g_msmelt_count; i++) { free(g_msmelt[i].input); free(g_msmelt[i].output); }
+    free(g_msmelt);
+    g_msmelt = NULL;
+    g_msmelt_count = g_msmelt_cap = 0;
 }
 
 static const ItemStack *grid_at(const ItemStack *grid, int w, int h, int col, int row) {
@@ -632,6 +914,9 @@ static int sp_shulker_coloring(const ItemStack *grid, int n, ItemStack *out) {
 #define REPAIR_RECIPE_INDEX 1000000
 #define SPECIAL_RECIPE_INDEX 1000001
 #define BANNER_DUP_RECIPE_INDEX 1000002
+#define MOD_RECIPE_INDEX 1000003          /* a front end's recipe (CraftingModHooks.craft) */
+
+const CraftingModHooks *g_crafting_mod_hooks;
 
 /* CraftingManager.init registration order: armordye, bookcloning, mapcloning, mapextending, fireworks, repairitem,
  * tippedarrow, bannerduplicate, banneraddpattern, shielddecoration, shulkerboxcoloring, then the JSON recipes. */
@@ -662,6 +947,14 @@ int crafting_find(const ItemStack *grid, int w, int h, ItemStack *out) {
         if (out) *out = stack_copy(&g_recipes[i].result);
         return i;
     }
+    if (g_crafting_mod_hooks && g_crafting_mod_hooks->craft) {
+        ItemStack r = stack_make(0, 0, 0);
+        if (g_crafting_mod_hooks->craft(grid, w, h, &r, NULL)) {
+            if (out) *out = r;
+            else stack_free(&r);
+            return MOD_RECIPE_INDEX;
+        }
+    }
     if (out) *out = stack_make(0, 0, 0);
     return -1;
 }
@@ -678,6 +971,12 @@ void crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remainin
     int n = w * h;
     int found = crafting_find(grid, w, h, NULL);
     if (found == SPECIAL_RECIPE_INDEX && maps_crafting_remaining(grid, w, h, remaining)) return;   /* book cloning */
+    if (found == MOD_RECIPE_INDEX) {
+        ItemStack r = stack_make(0, 0, 0);
+        for (int i = 0; i < n; i++) remaining[i] = stack_make(0, 0, 0);
+        if (g_crafting_mod_hooks->craft(grid, w, h, &r, remaining)) { stack_free(&r); return; }
+        found = -1;
+    }
     if (found < 0) {
         for (int i = 0; i < n; i++) remaining[i] = stack_empty(&grid[i]) ? stack_make(0, 0, 0) : stack_copy(&grid[i]);
         return;
@@ -728,18 +1027,46 @@ static const Smelt *find_smelt(const ItemStack *in) {
 
 ItemStack furnace_smelting_result(const ItemStack *in) {
     const Smelt *s = find_smelt(in);
-    return s ? stack_make(s->out_id, 1, s->out_data) : stack_make(0, 0, 0);
+    short id, data;
+    const ModSmelt *m;
+    if (s) return stack_make(s->out_id, 1, s->out_data);
+    if (!stack_empty(in) && (m = find_mod_smelt(in, &id, &data)) != NULL) return stack_make(id, m->count, data);
+    if (!stack_empty(in) && g_crafting_mod_hooks && g_crafting_mod_hooks->smelt) return g_crafting_mod_hooks->smelt(in);
+    return stack_make(0, 0, 0);
 }
 
 float furnace_smelting_xp(const ItemStack *out) {
     if (stack_empty(out)) return 0.0f;
     for (int i = 0; i < NSMELT; i++)
         if (SMELTING[i].out_id == out->id && SMELTING[i].out_data == out->damage) return SMELTING[i].xp;
+    for (int i = 0; i < g_msmelt_count; i++) {
+        short id, data;
+        if (resolve_item(g_msmelt[i].output, &id, &data) && id == out->id && (data == WILDCARD || data == out->damage))
+            return g_msmelt[i].xp;
+    }
+    if (g_crafting_mod_hooks && g_crafting_mod_hooks->smelt_xp) {
+        float f = g_crafting_mod_hooks->smelt_xp(out);
+        if (f >= 0.0f) return f;
+    }
     return 0.0f;
 }
 
+static int vanilla_burn_time(const ItemStack *s);
+
+/* TileEntityFurnace.getItemBurnTime: a mod's item answers first (Item.getItemBurnTime, FurnaceFuelBurnTimeEvent),
+ * then vanilla's table, then the mods' fuel handlers */
 int furnace_burn_time(const ItemStack *s) {
     if (stack_empty(s)) return 0;
+    const Item *it = item_by_id(s->id);
+    int b;
+    if (g_crafting_mod_hooks && g_crafting_mod_hooks->burn && it && it->mod_handle > 0 && (b = g_crafting_mod_hooks->burn(s)) >= 0) return b;
+    b = vanilla_burn_time(s);
+    if (b > 0 || !g_crafting_mod_hooks || !g_crafting_mod_hooks->burn || (it && it->mod_handle > 0)) return b;
+    b = g_crafting_mod_hooks->burn(s);
+    return b > 0 ? b : 0;
+}
+
+static int vanilla_burn_time(const ItemStack *s) {
     int id = s->id;
     if (id == 126) return 150;           /* wooden slab */
     if (id == 35) return 100;            /* wool */

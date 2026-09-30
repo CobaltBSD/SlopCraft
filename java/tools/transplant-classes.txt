@@ -1,0 +1,9 @@
+# classes java/tools/Transplant.java gives vanilla's bodies for their stubs (see its header)
+net/minecraft/entity/Entity
+net/minecraft/entity/EntityLivingBase
+net/minecraft/entity/EntityLiving
+net/minecraft/entity/passive/EntitySheep
+net/minecraft/entity/player/EntityPlayer
+net/minecraft/entity/player/EntityPlayerMP
+net/minecraft/client/entity/EntityPlayerSP
+net/minecraft/client/entity/AbstractClientPlayer

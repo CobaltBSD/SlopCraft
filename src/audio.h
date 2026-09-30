@@ -47,6 +47,11 @@ uint32_t sound_play_ex(const char *event, int category, float x, float y, float 
  * seamlessly on its channel until the handle is stopped */
 uint32_t sound_play_loop(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate);
 void sound_stop_handle(uint32_t handle);
+/* SoundEventAccessor.cloneEntry: one of an event's sounds ("ic2:machines/x"), its volume, pitch, streaming */
+int sound_pick_file(const char *event, char *out, size_t n, float *volume, float *pitch, int *stream);
+/* a sound file with no sounds.json event (ns, "sounds/x.ogg"): a mod driving paulscode itself; 0 when not started */
+uint32_t sound_play_file(const char *ns, const char *path, int category, float x, float y, float z, float volume,
+                         float pitch, int attenuate, int loop);
 /* ITickableSound: move a playing sound and change its volume/pitch (the values a MovingSound would report this tick) */
 void sound_update_handle(uint32_t handle, float x, float y, float z, float volume, float pitch);
 /* SoundManager.pauseAllSounds / resumeAllSounds (singleplayer pause menu) */

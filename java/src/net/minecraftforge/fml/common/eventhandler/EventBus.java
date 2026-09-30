@@ -40,7 +40,7 @@ public class EventBus implements IEventExceptionHandler {
     public EventBus(String name) { this.name = name; }
     public EventBus(IEventExceptionHandler handler) { this(); exceptionHandler = handler; }
 
-    public void register(Object target) {
+    public synchronized void register(Object target) {
         if (target == null || !registered.add(target)) return;
         boolean isStatic = target instanceof Class;
         Class<?> cls = isStatic ? (Class<?>) target : target.getClass();
@@ -70,7 +70,19 @@ public class EventBus implements IEventExceptionHandler {
             listeners.add(new Listener(isStatic ? null : target, m, params[0], gen, sub.priority(), sub.receiveCanceled(), owner, order++, null));
             found++;
         }
-        if (found > 0) cache.clear();
+        if (found > 0) changed();
+    }
+
+    /** SlopCraft: whether posting an event of class c would reach a listener - how the engine knows it can skip
+     *  making an event nobody listens to (the terrain events it would otherwise post for every chunk) */
+    public boolean hasListeners(Class<?> c) { return listenersFor(c).length > 0; }
+
+    /** SlopCraft: bumped whenever any bus's listeners change, so a caller can cache what hasListeners said */
+    public static volatile int sc_generation;
+
+    private void changed() {
+        cache.clear();
+        sc_generation++;
     }
 
     /* @SubscribeEvent on the method or on the method it overrides */
@@ -88,22 +100,23 @@ public class EventBus implements IEventExceptionHandler {
     }
 
     /* SlopCraft addition for lambda-style listeners (Forge 1.13 API shape; used by the loader itself) */
-    public <T extends Event> void addListener(EventPriority p, boolean receiveCanceled, Class<T> type, java.util.function.Consumer<T> fn) {
+    public synchronized <T extends Event> void addListener(EventPriority p, boolean receiveCanceled, Class<T> type, java.util.function.Consumer<T> fn) {
         listeners.add(new Listener(null, null, type, null, p, receiveCanceled, Loader.instance().activeModContainer(), order++, e -> fn.accept(type.cast(e))));
-        cache.clear();
+        changed();
     }
 
-    public void unregister(Object target) {
+    public synchronized void unregister(Object target) {
         if (!registered.remove(target)) return;
         listeners.removeIf(l -> l.target == target || (target instanceof Class && l.target == null && l.method != null && l.method.getDeclaringClass() == target));
-        cache.clear();
+        changed();
     }
 
-    public void unregisterMod(ModContainer mod) {
-        if (listeners.removeIf(l -> l.owner == mod)) cache.clear();
+    public synchronized void unregisterMod(ModContainer mod) {
+        if (listeners.removeIf(l -> l.owner == mod)) changed();
     }
 
-    private Listener[] listenersFor(Class<?> c) {
+    /* synchronized: the chunk mesher's threads post BiomeEvent's colour events while the game's threads post theirs */
+    private synchronized Listener[] listenersFor(Class<?> c) {
         Listener[] a = cache.get(c);
         if (a != null) return a;
         List<Listener> l = new ArrayList<>();
@@ -151,7 +164,9 @@ public class EventBus implements IEventExceptionHandler {
         Type gen = event instanceof IGenericEvent ? ((IGenericEvent<?>) event).getGenericType() : null;
         for (Listener l : ls) {
             if (l == failed) { after = true; continue; }
-            if (!after || !listeners.contains(l)) continue;
+            boolean still;
+            synchronized (this) { still = listeners.contains(l); }
+            if (!after || !still) continue;
             if (l.genericType != null && gen != null && l.genericType != gen) continue;
             if (event.isCanceled() && !l.receiveCanceled) continue;
             try {

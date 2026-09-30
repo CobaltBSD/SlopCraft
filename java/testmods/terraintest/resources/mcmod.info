@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "terraintest",
+    "name": "TerrainTest",
+    "description": "Listens to Forge's terrain events (populate, decorate, ore, noise field, map generators, saplings, biome colours) and adds a water fluid: the acceptance test for the layer's world-generation events and Forge fluids.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

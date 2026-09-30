@@ -288,6 +288,12 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
      * and recipe book go into its own ServerProgress and not into the local client's tables */
     c->player = sp;
     c->state = SVC_PLAY;
+    /* EntityPlayer's constructor: the entity's UUID is its profile's, until readFromNBT gives it the saved one */
+    sp->p->e.uuid_most = sp->p->e.uuid_least = 0;
+    for (int i = 0; i < 8; i++) {
+        sp->p->e.uuid_most = (int64_t)((uint64_t)sp->p->e.uuid_most << 8 | sp->uuid[i]);
+        sp->p->e.uuid_least = (int64_t)((uint64_t)sp->p->e.uuid_least << 8 | sp->uuid[8 + i]);
+    }
     w = player_data_load(sp, w);     /* the player may have logged out in the Nether or the End */
     sv_progress_load(sp);            /* stats/<uuid>.json and advancements/<uuid>.json */
     if (g_server.force_gamemode && g_server.game_type_override >= 0)
@@ -425,6 +431,7 @@ void sv_player_disconnected(ServerPlayer *sp, const char *reason) {
     sv_log("%s lost connection: %s", sp->name, reason ? reason : "Disconnected");
     sv_refresh_status();
     const char *arg = sp->name;
+    mods_event_player_leave(sp->name, sp->p ? &sp->p->e : NULL);   /* PlayerLoggedOutEvent */
     sv_broadcast_system_tr("multiplayer.player.left", "yellow", 1, &arg);
     World *w = sp->p ? sp->p->e.world : NULL;
     sv_save_player(sp);
@@ -540,6 +547,51 @@ int server_send_player_message(Entity *player, const char *text) {
     return 1;
 }
 
+/* EntityPlayerMP.onDeath, the part that is packets: SPacketCombatEvent(ENTITY_DIED) gives the player's own death
+ * screen its message (an empty one when showDeathMessages is off), and the message goes to the player list the way
+ * the dying player's team says - everybody (no team, ALWAYS), the other members of its team (HIDE_FOR_OTHER_TEAMS),
+ * the players of every other team (HIDE_FOR_OWN_TEAM) or nobody (NEVER). Called by entity_living.c after the
+ * CombatTracker message has been taken. */
+void server_player_died(Entity *e) {
+    if (!g_server.running || !e) return;
+    ServerPlayer *sp = sv_player_of(e);
+    if (!sp || !sp->p) return;
+    int show = gamerule_bool(e->world, "showDeathMessages", 1);
+    char msg[512];
+    entity_death_message(e, msg, sizeof msg);
+    char *json = sv_text_json(show ? msg : "");
+    Entity *killer = combat_death_attacker(e);        /* CombatTracker.getBestAttacker */
+    Buf b = {0};
+    pw_varint(&b, 2);                                 /* SPacketCombatEvent.Event.ENTITY_DIED */
+    pw_varint(&b, e->id);
+    pw_i32(&b, killer ? killer->id : -1);
+    pw_string(&b, json);
+    sv_pkt(sp, SP_COMBAT_EVENT, &b);
+    if (show) {
+        SbTeam *team = sb_entity_team(e);
+        int vis = team ? team->death_messages : SB_ALWAYS;
+        if (vis == SB_ALWAYS) {
+            sv_broadcast_chat_json(json, CHAT_SYSTEM);
+        } else if (vis == SB_HIDE_OTHER || vis == SB_HIDE_OWN) {
+            for (int i = 0; i < g_server.player_count; i++) {
+                ServerPlayer *q = g_server.players[i];
+                if (q == sp || !q->p) continue;
+                int same = sb_entity_team(&q->p->e) == team;
+                if (vis == SB_HIDE_OTHER ? same : !same) sv_send_chat_json(q, json, CHAT_SYSTEM);
+            }
+        }
+    }
+    free(json);
+}
+
+/* EntityPlayerMP.onItemUseFinish: the food, the potion or the milk is used up on the server first, and the
+ * player's own client, which is holding the same item up, finishes when it hears SPacketEntityStatus(9) */
+void server_player_item_use_finished(Entity *e) {
+    if (!g_server.running || !e) return;
+    ServerPlayer *sp = sv_player_of(e);
+    if (sp && sp->c) sv_send_entity_status_self(sp, 9);
+}
+
 /* EntityPlayerMP.setPositionAndUpdate: something outside the network layer moved this player (a command, a
  * teleport), so its client has to be told, or the next CPacketPlayer puts it back where it thought it was. The
  * host of a LAN world and single player have no connection to tell, and return here. */
@@ -581,6 +633,22 @@ void sv_apply_pending_dimension_changes(void) {
     }
 }
 
+/* EntityPlayer.onUpdate's sleeping part for an EntityPlayerMP: the sleep timer the night skip waits for (a hundred
+ * ticks, WorldServer.areAllPlayersAsleep), and out of bed when the bed is gone or it is day. The client's own
+ * player counts its own timer (player.c) for the fade. */
+static void sv_player_sleep_tick(ServerPlayer *sp) {
+    Player *p = sp->p;
+    if (p->sleeping) {
+        if (++p->sleep_timer > 100) p->sleep_timer = 100;
+        World *w = p->e.world;
+        const Block *bed = block_by_name("bed");
+        int in_bed = w && bed && bs_block(world_get_state(w, p->bed_x, p->bed_y, p->bed_z)) == bed;
+        if (!in_bed || (w && w->skylight_subtracted < 4)) sv_wake_player(sp);
+    } else if (p->sleep_timer > 0 && ++p->sleep_timer >= 110) {
+        p->sleep_timer = 0;
+    }
+}
+
 /* NetHandlerPlayServer.update */
 void sv_player_tick(ServerPlayer *sp) {
     if (!sp->c || !sp->p) return;
@@ -614,6 +682,10 @@ void sv_player_tick(ServerPlayer *sp) {
         sv_disconnect_tr(sp->c, "multiplayer.disconnect.idling");
     sv_window_tick(sp);
     sv_progress_tick(sp);
+    player_server_tick(sp->p);   /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate (player.c) */
+    sv_sync_effects(sp);
+    sv_sync_boss_bars(sp);
+    sv_player_sleep_tick(sp);
 }
 
 void sv_players_tick(void) {
@@ -720,10 +792,16 @@ void sv_respawn(ServerPlayer *sp, int end_exit) {
     sp->last_caps = -1;
     sv_send_effects(sp);
     sv_log("%s respawned at (%.1f, %.1f, %.1f)", sp->name, p->e.posX, p->e.posY, p->e.posZ);
+    mods_event_player_respawn(sp->name, sp->p ? &sp->p->e : NULL, end_exit);   /* PlayerRespawnEvent */
 }
 
 /* EntityPlayerMP.changeDimension + PlayerList.changePlayerDimension + transferEntityToWorld. */
-void sv_change_dimension(ServerPlayer *sp, int dim) {
+void sv_change_dimension(ServerPlayer *sp, int dim) { sv_change_dimension_ex(sp, dim, 1); }
+
+/* place = 0 is Forge's changeDimension(dim, teleporter) with a mod's own ITeleporter: the player arrives at the
+ * scaled coordinates with no portal search, and the teleporter's placeEntity (run by the front end afterwards) puts
+ * it where it wants */
+void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     if (!sp || !sp->p || !sp->c) return;             /* the host travels through dimension.c */
     Player *p = sp->p;
     World *from = p->e.world;
@@ -767,8 +845,11 @@ void sv_change_dimension(ServerPlayer *sp, int dim) {
         z = clampd(z / 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     } else if (dim == 0) {                            /* out of it: 1:8 */
-        x = clampd(x * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0);
-        z = clampd(z * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0);
+        /* Forge scales by the two providers' movement factors instead, and a mod dimension's is 1 (only the
+         * Nether's is 8), so from a mod dimension the coordinates are kept; from a vanilla one this is vanilla */
+        double f = old_dim == -1 || old_dim == 0 || old_dim == 1 ? 8.0 : 1.0;
+        x = clampd(x * f, -29999872.0 + 16.0, 29999872.0 - 16.0);
+        z = clampd(z * f, -29999872.0 + 16.0, 29999872.0 - 16.0);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     } else if (dim == 1) {
         /* the End: getSpawnPoint when coming from the End, else WorldProviderEnd.getSpawnCoordinate (100, 50, 0) */
@@ -776,22 +857,26 @@ void sv_change_dimension(ServerPlayer *sp, int dim) {
         else { x = 100.0; y = 50.0; z = 0.0; }
         entity_set_location_and_angles(&p->e, x, y, z, 90.0f, 0.0f);
     } else {
-        /* A mod dimension (mods.h). Vanilla has no case for one, and Forge's default Teleporter keeps the
-         * coordinates: there is no 8:1 scaling to apply and no spawn platform to stand on. Before this
-         * branch existed a mod dimension fell into the End's and the player was put down at (100, 50, 0),
+        /* A mod dimension (mods.h). Vanilla has no case for one; Forge scales by the providers' movement
+         * factors (1 for a mod dimension from anywhere but the Nether) and then places the player with the
+         * destination's default Teleporter - vanilla's, which finds or builds a Nether portal, as below. Before
+         * this branch existed a mod dimension fell into the End's and the player was put down at (100, 50, 0),
          * in chunks nobody had asked for. */
+        if (old_dim == -1) { x = clampd(x * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0); z = clampd(z * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0); }
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     }
     /* "placing": skipped only when the player came from the End. Teleporter.placeInPortal builds the obsidian
      * platform when the destination is the End, and finds or makes a portal otherwise (dimension.c). */
-    if (old_dim != 1 && (dim == -1 || dim == 0 || dim == 1)) {
+    if (!place)
+        world_request_chunks(to, floor_i(p->e.posX) >> 4, floor_i(p->e.posZ) >> 4, 1, 64);
+    else if (old_dim != 1) {
         x = clampd((double)(int)x, -29999872.0, 29999872.0);
         z = clampd((double)(int)z, -29999872.0, 29999872.0);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
         world_request_chunks(to, floor_i(x) >> 4, floor_i(z) >> 4, 1, 64);
         dimension_place_in_portal(to, &p->e, yaw);
     }
-    if (dim != -1 && dim != 0 && dim != 1)
+    else if (dim != -1 && dim != 0 && dim != 1)
         world_request_chunks(to, floor_i(p->e.posX) >> 4, floor_i(p->e.posZ) >> 4, 1, 64);
     p->portal.have_last = 0;
     p->portal.time_until_portal = entity_portal_cooldown(&p->e);
@@ -811,4 +896,5 @@ void sv_change_dimension(ServerPlayer *sp, int dim) {
     sv_send_effect_packet(sp, 1032, 0, 0, 0, 0, 0);  /* SPacketEffect(1032): the portal travel sound */
     sv_log("%s moved from dimension %d to %d at (%.1f, %.1f, %.1f)", sp->name, old_dim, dim,
            p->e.posX, p->e.posY, p->e.posZ);
+    mods_event_dimension_change(sp->name, &p->e, old_dim, dim);   /* PlayerChangedDimensionEvent */
 }

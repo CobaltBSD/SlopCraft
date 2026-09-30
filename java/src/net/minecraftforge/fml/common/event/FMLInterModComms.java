@@ -15,7 +15,7 @@ public class FMLInterModComms {
 
     public static class IMCEvent extends FMLEvent {
         public IMCEvent() {}
-        public List<IMCMessage> getMessages() { List<IMCMessage> l = QUEUE.remove(sc_container().getModId()); return l == null ? Collections.emptyList() : l; }
+        public com.google.common.collect.ImmutableList<IMCMessage> getMessages() { List<IMCMessage> l = QUEUE.remove(sc_container().getModId()); return com.google.common.collect.ImmutableList.copyOf(l == null ? Collections.<IMCMessage>emptyList() : l); }
     }
 
     public static final class IMCMessage {
@@ -49,9 +49,9 @@ public class FMLInterModComms {
     public static boolean sendMessage(String modId, String key, String value) { return enqueue(modId, key, value); }
     public static void sendRuntimeMessage(Object sourceMod, String modId, String key, String value) { enqueue(modId, key, value); }
     public static <T, V> boolean sendFunctionMessage(String modId, String key, String functionClassName) { return enqueue(modId, key, functionClassName); }
-    public static List<IMCMessage> fetchRuntimeMessages(Object forMod) {
+    public static com.google.common.collect.ImmutableList<IMCMessage> fetchRuntimeMessages(Object forMod) {
         ModContainer mc = Loader.instance().activeModContainer();
         List<IMCMessage> l = mc == null ? null : QUEUE.remove(mc.getModId());
-        return l == null ? Collections.emptyList() : l;
+        return com.google.common.collect.ImmutableList.copyOf(l == null ? Collections.<IMCMessage>emptyList() : l);
     }
 }

@@ -27,12 +27,15 @@ import net.minecraftforge.fml.common.event.*;
 public final class ModLoader {
     private ModLoader() {}
     public static final List<SCModContainer> MODS = new ArrayList<>();
+    /** the loaded mods, for the parts of the layer that walk them (Registrar gives the engine their jars) */
+    public static List<SCModContainer> containers() { return MODS; }
     public static final SCModContainer MINECRAFT = new SCModContainer("minecraft", null, null, null);
     public static final SCModContainer FORGE = new SCModContainer("forge", null, null, null);
     public static ClassLoader classLoader = ModLoader.class.getClassLoader();
     public static final ASMDataTable asmData = new ASMDataTable();
     public static LoaderState state = LoaderState.NOINIT;
     static final List<File> jars = new ArrayList<>();
+    public static List<File> jarFiles() { return Collections.unmodifiableList(jars); }
     /* per jar: the scanned classes (for per-mod annotation processing) */
     static final Map<File, List<ClassScanner.Info>> jarClasses = new LinkedHashMap<>();
     static final Map<String, File> classSource = new HashMap<>();
@@ -67,9 +70,13 @@ public final class ModLoader {
         if (files == null) return 0;
         Arrays.sort(files, Comparator.comparing(File::getName));
         List<SCModContainer> found = new ArrayList<>();
+        List<File> candidates = new ArrayList<>();
         for (File f : files) {
             String n = f.getName().toLowerCase(Locale.ROOT);
-            if (!f.isFile() || !(n.endsWith(".jar") || n.endsWith(".zip"))) continue;
+            if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip"))) candidates.add(f);
+        }
+        // coremods first: their transformers have to be in place before any mod (or game) class is defined
+        for (File f : Coremods.load(candidates, modsDir.getAbsoluteFile().getParentFile())) {
             try {
                 found.addAll(scanJar(f));
             } catch (Exception e) {
@@ -82,7 +89,20 @@ public final class ModLoader {
         }
         URL[] urls = new URL[jars.size()];
         for (int i = 0; i < urls.length; i++) urls[i] = jars.get(i).toURI().toURL();
-        classLoader = new URLClassLoader(urls, ModLoader.class.getClassLoader());
+        ClassLoader own = ModLoader.class.getClassLoader();
+        if (own instanceof net.minecraft.launchwrapper.LaunchClassLoader) {
+            // the game class loader, as under FML: the mods go on it, so Forge's own code finds them by name
+            net.minecraft.launchwrapper.LaunchClassLoader lcl = (net.minecraft.launchwrapper.LaunchClassLoader) own;
+            for (URL u : urls) lcl.addURL(u);
+            classLoader = own;
+            // FML's ModAPITransformer (@Optional): the full shim has it, the loader-only one does not
+            try {
+                Class.forName("slopcraft.forge.OptionalStripper", false, lcl);
+                lcl.registerTransformer("slopcraft.forge.OptionalStripper");
+            } catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        } else {
+            classLoader = new URLClassLoader(urls, own);
+        }
         Thread.currentThread().setContextClassLoader(classLoader);
         sort(found);
         return MODS.size();
@@ -115,7 +135,7 @@ public final class ModLoader {
                 }
                 classes.add(ci);
                 classSource.put(ci.className(), f);
-                recordAnnotations(ci);
+                recordAnnotations(f, ci);
                 ClassScanner.Annotation mod = ci.annotation(MOD);
                 if (mod != null) {
                     String modid = mod.str("modid", null);
@@ -157,11 +177,15 @@ public final class ModLoader {
             for (JsonElement d : o.getAsJsonArray("requiredMods")) m.required.add(d.getAsString());
     }
 
-    private static void recordAnnotations(ClassScanner.Info ci) {
+    private static final Map<File, net.minecraftforge.fml.common.discovery.ModCandidate> CANDIDATES = new HashMap<>();
+
+    private static void recordAnnotations(File jar, ClassScanner.Info ci) {
         String cn = ci.className();
-        for (ClassScanner.Annotation a : ci.annotations) asmData.addASMData(descToName(a.desc), cn, cn, a.values);
-        for (ClassScanner.Member f : ci.fields) for (ClassScanner.Annotation a : f.annotations) asmData.addASMData(descToName(a.desc), cn, f.name, a.values);
-        for (ClassScanner.Member m : ci.methods) for (ClassScanner.Annotation a : m.annotations) asmData.addASMData(descToName(a.desc), cn, m.name + m.desc, a.values);
+        net.minecraftforge.fml.common.discovery.ModCandidate c = CANDIDATES.computeIfAbsent(jar,
+            j -> new net.minecraftforge.fml.common.discovery.ModCandidate(j, j, net.minecraftforge.fml.common.discovery.ContainerType.JAR));
+        for (ClassScanner.Annotation a : ci.annotations) asmData.addASMData(c, descToName(a.desc), cn, cn, a.values);
+        for (ClassScanner.Member f : ci.fields) for (ClassScanner.Annotation a : f.annotations) asmData.addASMData(c, descToName(a.desc), cn, f.name, a.values);
+        for (ClassScanner.Member m : ci.methods) for (ClassScanner.Annotation a : m.annotations) asmData.addASMData(c, descToName(a.desc), cn, m.name + m.desc, a.values);
     }
 
     static String descToName(String desc) { return desc.substring(1, desc.length() - 1).replace('/', '.'); }
@@ -179,6 +203,13 @@ public final class ModLoader {
         Map<String, SCModContainer> byId = new LinkedHashMap<>();
         for (SCModContainer m : found) {
             if (byId.containsKey(m.modid)) { Host.log(1, "forge: duplicate mod id " + m.modid + " in " + m.source.getName() + "; ignored"); continue; }
+            /* a Lua mod of the same id is loaded already, and it owns every "<id>:" name: the Forge mod's blocks,
+             * items, entities and dimensions would each be refused or be taken for the Lua mod's */
+            if (Registrar.engineModId(m.modid)) {
+                Host.log(1, "forge: mod id " + m.modid + " (" + m.source.getName() + ") is a Lua mod's too; the Forge mod is not loaded"
+                            + " (FML refuses two mods of one id)");
+                continue;
+            }
             byId.put(m.modid, m);
         }
         /* missing required dependencies: drop the mod (and whatever requires it) */
@@ -246,7 +277,7 @@ public final class ModLoader {
     /* ------------------------------------------------------------------ construction */
     static void construct() {
         state = LoaderState.CONSTRUCTING;
-        net.minecraftforge.common.capabilities.CapabilityManager.INSTANCE.sc_collect(asmData);
+        Compat.injectCapabilities(asmData);
         for (SCModContainer m : MODS) {
             Loader.instance().setActiveModContainer(m);
             try {
@@ -265,7 +296,7 @@ public final class ModLoader {
                 injectProxies(m);
                 injectInstances(m);
                 subscribeAutomatic(m);
-                ConfigManager.sc_load(m.modid, jarClasses.get(m.source));
+                Compat.loadConfig(asmData, m.modid, jarClasses.get(m.source));
             } catch (Throwable t) {
                 Throwable c = t instanceof InvocationTargetException ? t.getCause() : t;
                 Host.disableMod(m, "could not be constructed", c);

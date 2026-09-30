@@ -30,14 +30,13 @@ the world's own save folder, are applied normally, and the per-server Enabled/Pr
 in vanilla (Chapter~\ref{ch:network}).
 \end{deviation}
 
-\begin{deviation}{a world with mods keeps the server on the frame loop}
-Vanilla runs the whole integrated server on a thread of its own, and so does this client: single player owns a
-\java{WorldServer} on the server's thread and a \java{WorldClient} on the frame loop, and the two speak over a
-loopback connection (Section~\ref{sec:no-server-thread}). The exception is a world with Lua mods loaded. Lua runs
-on the game thread and on no other (Chapter~\ref{ch:architecture}), so the server's half of the mod events would
-be fired from the server's thread and dropped; such a world therefore ticks the server from the frame loop
-instead, with a line in the log saying so, and \flag{--no-server-thread} asks for that shape deliberately. Two
-consequences of it: world generation is time-budgeted (at most one pass per rendered frame with a 10\,ms cap), so
+\begin{deviation}{--no-server-thread keeps the server on the frame loop}
+Vanilla runs the whole integrated server on a thread of its own, and so does this client, a world with mods loaded
+included: single player owns a \java{WorldServer} on the server's thread and a \java{WorldClient} on the frame
+loop, and the two speak over a loopback connection (Section~\ref{sec:no-server-thread}). With Lua mods loaded the
+server's tick holds the mods' tick lock from start to end, so Lua code the client's thread runs waits for a point
+where the server's worlds are whole (Chapter~\ref{ch:architecture}). \flag{--no-server-thread} ticks the server from the frame loop instead. Two
+consequences of that: world generation is time-budgeted (at most one pass per rendered frame with a 10\,ms cap), so
 heavy terrain streaming shows up as terrain arriving later rather than as a stutter; and a frame does not run
 every tick it owes --- it runs the first and then more only while they fit in 25\,ms, spreading the rest over the
 following frames. \java{Timer}'s 20\,Hz rate and its cap of ten owed ticks are unchanged, and the client still

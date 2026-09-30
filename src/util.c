@@ -8,6 +8,10 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <sys/timeb.h>
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <unistd.h>
 #endif
 
 /* System.currentTimeMillis */
@@ -91,6 +95,44 @@ int dir_create_all(const char *path) {
     return file_exists(buf) || dir_create(buf);
 }
 
+/* SaveFormatOld.deleteWorldDirectory: recursive delete of a folder (a world's; the tests' scratch worlds) */
+int dir_delete_tree(const char *path) {
+#ifdef _WIN32
+    char pattern[1400];
+    snprintf(pattern, sizeof pattern, "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    int ok = 1;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            char full[1400];
+            snprintf(full, sizeof full, "%s\\%s", path, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ok &= dir_delete_tree(full);
+            else ok &= DeleteFileA(full) != 0;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    return ok & (RemoveDirectoryA(path) != 0);
+#else
+    DIR *d = opendir(path);
+    int ok = 1;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char full[1400];
+            struct stat st;
+            snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) ok &= dir_delete_tree(full);
+            else ok &= unlink(full) == 0;
+        }
+        closedir(d);
+    }
+    return ok & (rmdir(path) == 0);
+#endif
+}
+
 void buf_reserve(Buf *b, size_t extra) {
     if (b->len + extra <= b->cap) return;
     size_t nc = b->cap ? b->cap : 256;
@@ -159,6 +201,7 @@ static int g_tg_enabled = -1;
 static __thread int g_tg_is_client;
 
 void thread_guard_set_client(void) { g_tg_is_client = 1; }
+int thread_is_client(void) { return g_tg_is_client; }
 
 void thread_guard_client_only(const char *what) {
     if (g_tg_enabled < 0) g_tg_enabled = getenv("SC_THREADGUARD") != NULL;

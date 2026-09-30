@@ -49,6 +49,27 @@
 #include <string.h>
 
 ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
+void player_open_sign_editor(Entity *player, int x, int y, int z);            /* glue.c */
+int player_is_hand_active(Player *p);                                         /* item_use.c */
+void tile_container_use(World *w, int x, int y, int z, int delta, Entity *player);   /* tile_tick.c */
+
+/* commands.c: a mod's command, as the dispatcher calls it (mod_lua.c installs the Lua mods' one) */
+extern int (*g_mods_command_hook)(const char *name, const char *sender, Entity *who, World *w, int perm, int argc,
+                                  char **argv, void (*reply)(void *ctx, const char *text), void *ctx);
+static int g_fake_mod_calls, g_fake_mod_perm;
+static Entity *g_fake_mod_who;
+static int fake_mod_command(const char *name, const char *sender, Entity *who, World *w, int perm, int argc, char **argv,
+                            void (*reply)(void *ctx, const char *text), void *ctx) {
+    (void)w;
+    if (strcmp(name, "fakemod")) return -1;
+    g_fake_mod_calls++;
+    g_fake_mod_who = who;
+    g_fake_mod_perm = perm;
+    char line[128];
+    snprintf(line, sizeof line, "fakemod %s from %s", argc > 0 ? argv[0] : "-", sender ? sender : "?");
+    reply(ctx, line);
+    return 1;
+}
 
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s  %s\n", __FILE__, __LINE__, #c, what); fails++; } } while (0)
@@ -255,6 +276,8 @@ typedef struct FakeClient {
     NetConn conn;
     int ids[512];              /* the play packet ids seen, in order */
     int id_count;
+    int time_updates, effects_added, effects_removed, tab_completes;   /* counted whatever the ids log holds */
+    int last_effect_potion, last_effect_duration, tab_complete_count;
     int join_eid, join_gamemode, join_dim;
     int chunks[512][2];
     int chunk_count;
@@ -262,6 +285,7 @@ typedef struct FakeClient {
     float yaw, pitch;
     int teleport_id, have_pos;
     char last_chat[512];
+    int last_chat_type, chats;
     int block_changes;
     int last_block_x, last_block_y, last_block_z, last_block_state;
     /* When set, only SPacketBlockChange for this position is recorded. Same reason as watch_eid: the world is
@@ -288,6 +312,7 @@ typedef struct FakeClient {
     /* windows (server_window.c) */
     int window_open_id, window_slots, window_opens;
     char window_type[64];
+    char window_title[1024];      /* SPacketOpenWindow's title component, raw */
     int win_items_window, win_items_count, win_items_packets;
     ItemStack win_items[96];
     int tx_window, tx_action, tx_accepted, tx_count;
@@ -336,6 +361,16 @@ typedef struct FakeClient {
     int sounds, last_sound_id, last_sound_category;
     double last_sound_pos[3];
     int particles, last_particle_type;
+    /* block actions, the sign editor, explosions and the death screen (server_send.c / server_players.c) */
+    int block_actions, ba_x, ba_y, ba_z, ba_id, ba_param, ba_block;
+    int sign_opens, sign_x, sign_y, sign_z;
+    int explosions, expl_blocks;
+    float expl_pos[3], expl_motion[3];
+    int combat_events, combat_player, combat_killer;
+    char combat_msg[512];
+    int self_status_9;            /* SPacketEntityStatus(9) for the player itself: onItemUseFinish */
+    int boss_adds, boss_removes, boss_updates, boss_color, boss_flags;
+    int cooldowns, cooldown_item, cooldown_ticks;
 } FakeClient;
 
 static Game g_test_game;
@@ -355,6 +390,21 @@ static void fc_send(FakeClient *fc, int id, Buf *b) {
 
 static void fc_read_play(FakeClient *fc, int id, PRead *r) {
     if (fc->id_count < 512) fc->ids[fc->id_count++] = id;
+    if (id == SP_TIME_UPDATE) fc->time_updates++;
+    if (id == SP_REMOVE_ENTITY_EFFECT) fc->effects_removed++;
+    if (id == SP_ENTITY_EFFECT) {
+        PRead q = *r;
+        pr_varint(&q);
+        fc->last_effect_potion = pr_i8(&q);
+        pr_i8(&q);
+        fc->last_effect_duration = pr_varint(&q);
+        fc->effects_added++;
+    }
+    if (id == SP_TAB_COMPLETE) {
+        PRead q = *r;
+        fc->tab_complete_count = pr_varint(&q);
+        fc->tab_completes++;
+    }
     switch (id) {
     case SP_JOIN_GAME:
         fc->join_eid = pr_i32(r);
@@ -377,6 +427,8 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
     case SP_CHAT: {
         char *json = pr_string_alloc(r, 32767);
         snprintf(fc->last_chat, sizeof fc->last_chat, "%s", json);   /* the raw component, so the test needs no I18n */
+        fc->last_chat_type = pr_u8(r);
+        fc->chats++;
         if (strstr(json, "chat.type.advancement")) fc->adv_saw_chat = 1;
         free(json);
         break;
@@ -454,6 +506,7 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->window_open_id = pr_u8(r);
         pr_string(r, fc->window_type, sizeof fc->window_type, 32);
         char *json = pr_string_alloc(r, 32767);
+        snprintf(fc->window_title, sizeof fc->window_title, "%s", json ? json : "");
         free(json);
         fc->window_slots = pr_u8(r);
         fc->window_opens++;
@@ -547,6 +600,51 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         break;
     }
     case SP_PARTICLES: fc->last_particle_type = pr_i32(r); fc->particles++; break;
+    case SP_BLOCK_ACTION:
+        pr_position(r, &fc->ba_x, &fc->ba_y, &fc->ba_z);
+        fc->ba_id = pr_u8(r);
+        fc->ba_param = pr_u8(r);
+        fc->ba_block = pr_varint(r);
+        fc->block_actions++;
+        break;
+    case SP_SIGN_EDITOR_OPEN: pr_position(r, &fc->sign_x, &fc->sign_y, &fc->sign_z); fc->sign_opens++; break;
+    case SP_BOSS_BAR: {
+        uint8_t u[16];
+        pr_uuid(r, u);
+        int op = pr_varint(r);
+        if (op == 0) {
+            free(pr_string_alloc(r, 32767));
+            pr_f32(r);
+            fc->boss_color = pr_varint(r);
+            pr_varint(r);
+            fc->boss_flags = pr_u8(r);
+            fc->boss_adds++;
+        } else if (op == 1) fc->boss_removes++;
+        else fc->boss_updates++;
+        break;
+    }
+    case SP_COOLDOWN: fc->cooldown_item = pr_varint(r); fc->cooldown_ticks = pr_varint(r); fc->cooldowns++; break;
+    case SP_ENTITY_STATUS: {
+        int eid = pr_i32(r), st = pr_i8(r);
+        if (!r->err && eid == fc->join_eid && st == 9) fc->self_status_9++;
+        break;
+    }
+    case SP_EXPLOSION: {
+        for (int i = 0; i < 3; i++) fc->expl_pos[i] = pr_f32(r);
+        pr_f32(r);
+        fc->expl_blocks = pr_i32(r);
+        for (int i = 0; i < fc->expl_blocks && !r->err; i++) { pr_u8(r); pr_u8(r); pr_u8(r); }
+        for (int i = 0; i < 3; i++) fc->expl_motion[i] = pr_f32(r);
+        fc->explosions++;
+        break;
+    }
+    case SP_COMBAT_EVENT:
+        if (pr_varint(r) != 2) break;
+        fc->combat_player = pr_varint(r);
+        fc->combat_killer = pr_i32(r);
+        pr_string(r, fc->combat_msg, sizeof fc->combat_msg, 32767);
+        fc->combat_events++;
+        break;
     case SP_CAMERA: fc->camera_entity = pr_varint(r); fc->camera_packets++; break;
     case SP_MOVE_VEHICLE:
         fc->move_vehicle_pos[0] = pr_f64(r);
@@ -694,12 +792,25 @@ static NetConn *g_extra_conn;
 static char g_extra_chat[512];
 static int  g_extra_chats;
 
+/* NetHandlerPlayClient.handleKeepAlive: a client answers every SPacketKeepAlive with the same key. The fake clients
+ * have to as well, or a run slower than NetHandlerPlayServer's 15-second timeout (a loaded machine, a sanitiser
+ * build) loses them to "disconnect.timeout" part-way through - the host went first, and the checks after it failed. */
+static void answer_keepalive(NetConn *c, PRead body) {
+    int64_t key = pr_i64(&body);
+    if (body.err) return;
+    Buf b = {0};
+    pw_i64(&b, key);
+    net_conn_send(c, CP_KEEP_ALIVE, b.data, b.len);
+    buf_free(&b);
+}
+
 static void drain_extra(void) {
     if (!g_extra_conn) return;
     for (;;) {
         int id;
         PRead body;
         if (net_conn_recv(g_extra_conn, &id, &body) <= 0) break;
+        if (id == SP_KEEP_ALIVE) answer_keepalive(g_extra_conn, body);
         if (id == SP_CHAT) {
             char *json = pr_string_alloc(&body, 32767);
             if (json) { snprintf(g_extra_chat, sizeof g_extra_chat, "%s", json); g_extra_chats++; free(json); }
@@ -723,6 +834,7 @@ static void fc_pump(FakeClient *fc, int ticks) {
                 else if (id == LOGIN_S_SUCCESS) fc->in_play = 1;
                 else if (id == LOGIN_S_DISCONNECT) { char *j = pr_string_alloc(&body, 32767); fprintf(stderr, "login disconnect: %s\n", j); free(j); }
             } else {
+                if (id == SP_KEEP_ALIVE) answer_keepalive(&fc->conn, body);
                 fc_read_play(fc, id, &body);
             }
         }
@@ -861,20 +973,9 @@ static void test_play(int local) {
     ws.allow_commands = 1;
     ws.generator = "flat";
     ws.generator_options = "";
-    /* the two files this test writes are the players' own; a leftover from an earlier run would change what the
-     * first login sees */
-    for (int who = 0; who < 2; who++) {
-        uint8_t uu[16];
-        char us[37], path[1300];
-        sv_offline_uuid(who ? "Host" : "Tester", uu);
-        net_uuid_to_string(uu, us);
-        snprintf(path, sizeof path, "%s/playerdata/%s.dat", dir, us);
-        remove(path);
-        snprintf(path, sizeof path, "%s/stats/%s.json", dir, us);
-        remove(path);
-        snprintf(path, sizeof path, "%s/advancements/%s.json", dir, us);
-        remove(path);
-    }
+    /* a fresh world every run: a leftover would change what the first login sees, and the items an earlier run
+     * threw or dropped are saved with their chunks - the served player, which picks items up, would walk into them */
+    dir_delete_tree(dir);                     /* nothing to remove is fine */
     memset(&g_test_game, 0, sizeof g_test_game);
     snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
 
@@ -1062,10 +1163,10 @@ static void test_play(int local) {
     fc_wait(&fc, &fc.block_changes, 1, 5);
     CHECK(world_is_air(w, bx, by, bz), "the server broke the block");
     CHECK(fc.block_changes > 0, "SPacketBlockChange came back");
-    /* ServerWorldEventHandler: World.playEvent(2001) is the break sound and the block-crack particles, and it
-     * reaches every player within 64 blocks as SPacketEffect (server_send.c) */
-    CHECK(fc.effects > 0, "SPacketEffect for the broken block");
-    CHECK(fc.last_effect_type == 2001, "the effect is 2001 (block break)");
+    /* PlayerInteractionManager.tryHarvestBlock: world.playEvent(player, 2001, ...) - the break sound and particles
+     * reach every player within 64 blocks EXCEPT the one who broke it, whose client already played them itself
+     * (sending it back is how every block came to break with its sound twice) */
+    CHECK(fc.effects == 0 || fc.last_effect_type != 2001, "no SPacketEffect 2001 to the player who broke the block");
     CHECK(fc.last_block_x == bx && fc.last_block_y == by && fc.last_block_z == bz, "block change at the dug position");
     CHECK(fc.last_block_state == 0, "block change says air");
 
@@ -1635,6 +1736,246 @@ static void test_play(int local) {
             fc_pump(&fc, 3);
         }
     }
+    {
+        /* ---- a chest minecart: EntityPlayerMP.displayGUIChest. A spectator is refused while its loot table is
+         * pending ("container.spectatorCantOpen", red, on the action bar), and the window title is the cart's
+         * Entity.getDisplayName - "Minecart with Chest" or its custom name, with the UUID as the insertion and a
+         * show_entity hover - never a container.* key. ---- */
+        Nbt *lt = nbt_parse_snbt("{LootTable:\"minecraft:chests/simple_dungeon\"}");
+        Entity *cart = lt ? entity_summon_nbt(w, "chest_minecart", sp->p->e.posX + 1.0, sp->p->e.posY,
+                                              sp->p->e.posZ + 1.0, lt) : NULL;
+        if (lt) nbt_free(lt);
+        CHECK(cart != NULL, "a chest minecart with a loot table was summoned within reach");
+        if (cart) {
+            int was = sp->p->game_type;
+            char uuid[37], want[1024];
+            uuid_to_string(cart->uuid_most, cart->uuid_least, uuid);
+            for (int round = 0; round < 4; round++) {
+                /* 0: a spectator, loot pending; 1: creative, which rolls the loot; 2: a spectator again, now
+                 * allowed to look; 3: creative on the cart once it has a custom name */
+                if (round == 3) { free(cart->custom_name); cart->custom_name = xstrdup("Bob's \"Cart\""); }
+                sv_player_set_game_type(sp, round == 0 || round == 2 ? 3 : 1);
+                fc.window_opens = 0;
+                fc.last_chat[0] = 0;
+                fc.last_chat_type = -1;
+                fc.chats = 0;
+                /* what Minecraft.rightClickMouse sends: INTERACT_AT (applyPlayerInteraction, PASS for a cart), then
+                 * INTERACT (interactOn) */
+                Buf ua = {0};
+                pw_varint(&ua, cart->id);
+                pw_varint(&ua, 2);                          /* INTERACT_AT */
+                pw_f32(&ua, 0.0f); pw_f32(&ua, 0.5f); pw_f32(&ua, 0.0f);
+                pw_varint(&ua, 0);                          /* the main hand */
+                fc_send(&fc, CP_USE_ENTITY, &ua);
+                Buf ue = {0};
+                pw_varint(&ue, cart->id);
+                pw_varint(&ue, 0);                          /* INTERACT */
+                pw_varint(&ue, 0);                          /* the main hand */
+                fc_send(&fc, CP_USE_ENTITY, &ue);
+                if (round == 0) {
+                    fc_pump(&fc, 3);
+                    CHECK(fc.window_opens == 0, "a spectator did not open a cart whose loot is pending");
+                    if (strcmp(fc.last_chat, "{\"translate\":\"container.spectatorCantOpen\",\"color\":\"red\"}"))
+                        fprintf(stderr, "  the spectator was told: %s\n", fc.last_chat);
+                    CHECK(!strcmp(fc.last_chat, "{\"translate\":\"container.spectatorCantOpen\",\"color\":\"red\"}"),
+                          "it was told container.spectatorCantOpen in red");
+                    CHECK(fc.last_chat_type == 2, "on the action bar");
+                    if (fc.chats != 1) fprintf(stderr, "  the spectator was told %d times\n", fc.chats);
+                    CHECK(fc.chats == 1, "once: INTERACT_AT is not a second interaction");
+                    continue;
+                }
+                fc_wait(&fc, &fc.window_opens, 1, 4);
+                fc_pump(&fc, 2);
+                CHECK(fc.window_opens == 1 && !strcmp(fc.window_type, "minecraft:chest") && fc.window_slots == 27,
+                      "the cart opened its 27-slot chest window, once");
+                if (round == 3)
+                    snprintf(want, sizeof want, "{\"insertion\":\"%s\",\"hoverEvent\":{\"action\":\"show_entity\","
+                             "\"value\":{\"text\":\"{name:\\\"Bob's \\\\\\\"Cart\\\\\\\"\\\",id:\\\"%s\\\","
+                             "type:\\\"minecraft:chest_minecart\\\"}\"}},\"text\":\"Bob's \\\"Cart\\\"\"}", uuid, uuid);
+                else {
+                    const char *nm = i18n("entity.MinecartChest.name");
+                    snprintf(want, sizeof want, "{\"insertion\":\"%s\",\"hoverEvent\":{\"action\":\"show_entity\","
+                             "\"value\":{\"text\":\"{name:\\\"%s\\\",id:\\\"%s\\\",type:\\\"minecraft:chest_minecart\\\"}\"}},"
+                             "\"text\":\"%s\"}", uuid, nm, uuid, nm);
+                }
+                if (strcmp(fc.window_title, want))
+                    fprintf(stderr, "  round %d title\n  got  %s\n  want %s\n", round, fc.window_title, want);
+                CHECK(!strcmp(fc.window_title, want), "the title is the cart's display name");
+                CHECK(strstr(fc.window_title, "container.minecart") == NULL, "no container.minecart key in the title");
+                Buf cc = {0};
+                pw_u8(&cc, fc.window_open_id);
+                fc_send(&fc, CP_CLOSE_WINDOW, &cc);
+                fc_pump(&fc, 3);
+            }
+            sv_player_set_game_type(sp, was);
+            cart->isDead = 1;
+            fc_pump(&fc, 3);
+        }
+    }
+    {
+        /* ---- a lead on a cow, as the client sends it: INTERACT_AT then INTERACT. Only the second is interactOn;
+         * when both ran it, the first leashed the cow and the second took the lead straight off again. ---- */
+        Entity *cow = entity_summon(w, "cow", sp->p->e.posX + 1.5, sp->p->e.posY, sp->p->e.posZ);
+        CHECK(cow != NULL, "a cow was summoned within reach");
+        if (cow) {
+            if (cow->lv) cow->lv->no_ai = 1;
+            ItemStack *hand = &sp->p->main[sp->p->current_item];
+            ItemStack keep = *hand;
+            *hand = stack_make(420, 1, 0);                 /* Items.LEAD */
+            Buf ua = {0};
+            pw_varint(&ua, cow->id);
+            pw_varint(&ua, 2);                              /* INTERACT_AT */
+            pw_f32(&ua, 0.0f); pw_f32(&ua, 0.7f); pw_f32(&ua, 0.0f);
+            pw_varint(&ua, 0);
+            fc_send(&fc, CP_USE_ENTITY, &ua);
+            Buf ue = {0};
+            pw_varint(&ue, cow->id);
+            pw_varint(&ue, 0);                              /* INTERACT */
+            pw_varint(&ue, 0);
+            fc_send(&fc, CP_USE_ENTITY, &ue);
+            fc_pump(&fc, 3);
+            CHECK(leash_is_leashed(cow) && leash_get_holder(cow) == &sp->p->e, "the cow is on the player's lead");
+            stack_free(hand);
+            *hand = keep;
+            leash_clear(cow, 1, 0);
+            cow->isDead = 1;
+            fc_pump(&fc, 3);
+        }
+    }
+    {
+        /* ---- an armour stand, as the client sends it. INTERACT_AT is EntityArmorStand.applyPlayerInteraction with the
+         * packet's hit vector (a helmet goes on; an empty hand at head height takes it back); a held name tag makes it
+         * PASS, and the INTERACT that follows is the tag's interactWithEntity - once: two tags used to go for one
+         * stand, the name tag interaction running for both packets. ---- */
+        Entity *stand = entity_summon(w, "armor_stand", sp->p->e.posX + 1.5, sp->p->e.posY, sp->p->e.posZ);
+        CHECK(stand != NULL, "an armour stand was summoned within reach");
+        if (stand) {
+            int was = sp->p->game_type;
+            sv_player_set_game_type(sp, 0);
+            ItemStack *hand = &sp->p->main[sp->p->current_item];
+            ItemStack keep = *hand;
+            for (int round = 0; round < 3; round++) {
+                /* 0: a named tag (INTERACT_AT, INTERACT); 1: an iron helmet (INTERACT_AT only, as the client stops at
+                 * its SUCCESS); 2: an empty hand at head height (INTERACT_AT only) */
+                memset(hand, 0, sizeof *hand);
+                if (round == 0) {
+                    *hand = stack_make(421, 2, 0);
+                    hand->tag = nbt_parse_snbt("{display:{Name:\"Stan\"}}");
+                } else if (round == 1) {
+                    *hand = stack_make(306, 1, 0);
+                }
+                Buf ua = {0};
+                pw_varint(&ua, stand->id);
+                pw_varint(&ua, 2);                              /* INTERACT_AT */
+                pw_f32(&ua, 0.0f); pw_f32(&ua, 1.8f); pw_f32(&ua, 0.0f);
+                pw_varint(&ua, 0);
+                fc_send(&fc, CP_USE_ENTITY, &ua);
+                if (round == 0) {
+                    Buf ue = {0};
+                    pw_varint(&ue, stand->id);
+                    pw_varint(&ue, 0);                          /* INTERACT */
+                    pw_varint(&ue, 0);
+                    fc_send(&fc, CP_USE_ENTITY, &ue);
+                }
+                fc_pump(&fc, 3);
+                const ItemStack *head = entity_equipment(stand, EQ_HEAD);
+                if (round == 0) {
+                    if (hand->count != 1) fprintf(stderr, "  name tags left: %d\n", hand->count);
+                    CHECK(stand->custom_name && !strcmp(stand->custom_name, "Stan"), "the name tag named the stand");
+                    CHECK(hand->id == 421 && hand->count == 1, "one name tag was used, not one per packet");
+                    CHECK(stack_empty(head), "the name tag did not go on the stand's head");
+                } else if (round == 1) {
+                    CHECK(head && head->id == 306 && stack_empty(hand), "INTERACT_AT put the helmet on the stand");
+                } else {
+                    CHECK(stack_empty(head) && hand->id == 306, "an empty hand at head height took the helmet back");
+                }
+                stack_free(hand);
+            }
+            *hand = keep;
+            sv_player_set_game_type(sp, was);
+            stand->isDead = 1;
+            fc_pump(&fc, 3);
+        }
+    }
+    {
+        /* ---- a locked chest: EntityPlayerMP.displayGUIChest answers TextComponentTranslation("container.isLocked",
+         * getDisplayName()) on the action bar. The display name is a TextComponentString of the custom name - one
+         * with a dot and no spaces is still text, not a key to translate - or the chest's own translation. ---- */
+        int lx = (int)floor(sp->p->e.posX) - 2, lz = (int)floor(sp->p->e.posZ) + 1;
+        int ly = world_get_height(w, lx, lz);
+        world_set_state(w, lx, ly, lz, block_state_from_legacy(54, 2), 3);
+        world_set_state(w, lx, ly + 1, lz, BS_AIR, 3);
+        Nbt *lt = tile_get_or_create(w, lx, ly, lz);
+        CHECK(lt != NULL, "the locked chest has a tile entity");
+        int was = sp->p->game_type;
+        sv_player_set_game_type(sp, 0);
+        for (int round = 0; lt && round < 2; round++) {
+            nbt_set_string(lt, "Lock", "secret");
+            if (round == 0) nbt_set_string(lt, "CustomName", "tile.stone.name");
+            else nbt_remove(lt, "CustomName");
+            fc_pump(&fc, 2);
+            fc.window_opens = 0;
+            fc.last_chat[0] = 0;
+            fc.last_chat_type = -1;
+            Buf lu = {0};
+            pw_position(&lu, lx, ly, lz);
+            pw_varint(&lu, 1);
+            pw_varint(&lu, 0);
+            pw_f32(&lu, 0.5f); pw_f32(&lu, 1.0f); pw_f32(&lu, 0.5f);
+            fc_send(&fc, CP_TRY_USE_ITEM_ON_BLOCK, &lu);
+            fc_pump(&fc, 4);
+            const char *want = round == 0 ? "{\"translate\":\"container.isLocked\",\"with\":[{\"text\":\"tile.stone.name\"}]}"
+                                          : "{\"translate\":\"container.isLocked\",\"with\":[{\"translate\":\"container.chest\"}]}";
+            if (strcmp(fc.last_chat, want)) fprintf(stderr, "  locked chest round %d said: %s\n", round, fc.last_chat);
+            CHECK(fc.window_opens == 0, "the locked chest did not open");
+            CHECK(!strcmp(fc.last_chat, want), "container.isLocked names the chest as text or as its own translation");
+            CHECK(fc.last_chat_type == 2, "on the action bar");
+        }
+        if (lt) { nbt_remove(lt, "Lock"); nbt_remove(lt, "CustomName"); }
+        world_set_state(w, lx, ly, lz, BS_AIR, 3);
+        sv_player_set_game_type(sp, was);
+        fc_pump(&fc, 2);
+    }
+    {
+        /* ---- NetHandlerPlayServer.handleSlashCommand hands every command to the dispatcher whatever the
+         * player's level: at level 0 /help still answers, and /gamemode is refused by its own checkPermission ---- */
+        CHECK(sp->perm_level == 0, "the test player is not an operator here");
+        const char *refused = i18n("commands.generic.permission");
+        fc.last_chat[0] = 0;
+        Buf hc = {0};
+        pw_string(&hc, "/help 1");
+        fc_send(&fc, CP_CHAT, &hc);
+        fc_pump(&fc, 4);
+        int help_refused = !fc.last_chat[0] || strstr(fc.last_chat, refused) ||
+                           strstr(fc.last_chat, "commands.generic.permission");
+        if (help_refused) fprintf(stderr, "  /help at level 0 said: %s\n", fc.last_chat);
+        CHECK(!help_refused, "/help at level 0 answered rather than being refused");
+        fc.last_chat[0] = 0;
+        Buf gc = {0};
+        pw_string(&gc, "/gamemode 1");
+        fc_send(&fc, CP_CHAT, &gc);
+        fc_pump(&fc, 4);
+        if (!strstr(fc.last_chat, refused)) fprintf(stderr, "  /gamemode at level 0 said: %s\n", fc.last_chat);
+        CHECK(strstr(fc.last_chat, refused) != NULL, "/gamemode at level 0 was refused by its own permission check");
+
+        /* ---- a mod's command (the Lua mods' sc.commands, commands.c's g_mods_command_hook) typed by a served
+         * player: it runs on the server as that player, at that player's level, and its reply comes back as chat.
+         * The level-0 gate in front of the dispatcher used to answer "no permission" before any mod was asked. */
+        g_fake_mod_calls = 0;
+        g_fake_mod_who = NULL;
+        g_fake_mod_perm = -1;
+        g_mods_command_hook = fake_mod_command;
+        fc.last_chat[0] = 0;
+        Buf mc = {0};
+        pw_string(&mc, "/fakemod ping");
+        fc_send(&fc, CP_CHAT, &mc);
+        fc_pump(&fc, 4);
+        g_mods_command_hook = NULL;
+        CHECK(g_fake_mod_calls == 1, "the mod's command ran once");
+        CHECK(g_fake_mod_who == &sp->p->e && g_fake_mod_perm == 0, "as the served player, at its own level");
+        if (!strstr(fc.last_chat, "fakemod ping from ")) fprintf(stderr, "  /fakemod said: %s\n", fc.last_chat);
+        CHECK(strstr(fc.last_chat, "fakemod ping from ") != NULL, "its reply reached that player's chat");
+    }
 
     /* ============================================================ statistics, advancements, the recipe book and
      * the scoreboard (server_progress.c) */
@@ -2107,6 +2448,312 @@ static void test_play(int local) {
               "the player respawned near the world spawn");
     }
 
+    /* ============================================================ what a client keeps a copy of
+     * MinecraftServer.updateTimeLightAndEntities sends the clock every twentieth tick (how /time set and a night
+     * slept through reach a client); EntityPlayerMP.onNewPotionEffect / onFinishedPotionEffect tell the player's own
+     * client of an effect it gains and one it loses; processTabComplete answers CPacketTabComplete. */
+    {
+        int t0 = fc.time_updates;
+        fc_pump(&fc, 45);
+        CHECK(fc.time_updates - t0 >= 2, "SPacketTimeUpdate every twentieth tick");
+        int a0 = fc.effects_added, r0 = fc.effects_removed;
+        entity_add_potion(&sp->p->e, EFF_NIGHT_VISION, 400, 0, 0, 1);
+        fc_pump(&fc, 2);
+        CHECK(fc.effects_added == a0 + 1 && fc.last_effect_potion == EFF_NIGHT_VISION, "a new effect is sent to the player once");
+        fc_pump(&fc, 5);
+        CHECK(fc.effects_added == a0 + 1, "an effect counting down is not sent again");
+        entity_add_potion(&sp->p->e, EFF_NIGHT_VISION, 800, 0, 0, 1);
+        fc_pump(&fc, 2);
+        CHECK(fc.effects_added == a0 + 2 && fc.last_effect_duration > 700, "a longer duration (PotionEffect.combine) is sent");
+        entity_remove_potion(&sp->p->e, EFF_NIGHT_VISION);
+        fc_pump(&fc, 2);
+        CHECK(fc.effects_removed == r0 + 1, "a removed effect is sent as SPacketRemoveEntityEffect");
+        int c0 = fc.tab_completes;
+        Buf tc = {0};
+        pw_string(&tc, "/");
+        pw_bool(&tc, 0);
+        pw_bool(&tc, 0);
+        fc_send(&fc, CP_TAB_COMPLETE, &tc);
+        fc_pump(&fc, 2);
+        CHECK(fc.tab_completes == c0 + 1, "CPacketTabComplete is answered");
+        CHECK(fc.tab_complete_count > 0, "with the commands the player may use");
+    }
+
+    /* ============================================================ what a shared world used to do for the client
+     * WorldServer.sendQueuedBlockEvents -> SPacketBlockAction (a chest's lid, a note block's note, a piston), the
+     * sign editor (EntityPlayerMP.openEditSign / processUpdateSign), WorldServer.newExplosion's SPacketExplosion with
+     * the player's knockback, and EntityPlayerMP.onDeath's SPacketCombatEvent + the death message in chat. */
+    {
+        int bx = (int)floor(sp->p->e.posX) + 2, by = (int)floor(sp->p->e.posY), bz = (int)floor(sp->p->e.posZ);
+        world_set_state(w, bx, by, bz, block_state_from_legacy(54, 2), 3);   /* a chest */
+        fc_pump(&fc, 2);
+        fc.block_actions = 0;
+        tile_container_use(w, bx, by, bz, 1, &sp->p->e);          /* TileEntityChest.openInventory */
+        fc_pump(&fc, 3);
+        CHECK(fc.block_actions == 1 && fc.ba_id == 1 && fc.ba_param == 1 && fc.ba_block == 54 &&
+              fc.ba_x == bx && fc.ba_y == by && fc.ba_z == bz, "opening a chest is SPacketBlockAction(1, 1) for its lid");
+        tile_container_use(w, bx, by, bz, -1, &sp->p->e);
+        fc_pump(&fc, 3);
+        CHECK(fc.block_actions == 2 && fc.ba_param == 0, "closing it is SPacketBlockAction(1, 0)");
+        world_set_state(w, bx, by, bz, block_state_from_legacy(25, 0), 3);   /* a note block */
+        fc_pump(&fc, 2);
+        fc.block_actions = 0;
+        world_add_block_event(w, bx, by, bz, block_by_id(25), 4, 7);
+        fc_pump(&fc, 3);
+        CHECK(fc.block_actions == 1 && fc.ba_block == 25 && fc.ba_id == 4 && fc.ba_param == 7, "a note is SPacketBlockAction");
+
+        /* the sign editor: only for the sign the player placed, and formatting codes are stripped */
+        world_set_state(w, bx, by, bz, block_state_from_legacy(63, 0), 3);   /* a standing sign */
+        Nbt *te = tile_get_or_create(w, bx, by, bz);
+        fc.sign_opens = 0;
+        player_open_sign_editor(&sp->p->e, bx, by, bz);
+        fc_pump(&fc, 2);
+        CHECK(fc.sign_opens == 1 && fc.sign_x == bx && fc.sign_y == by && fc.sign_z == bz,
+              "ItemSign.onItemUse -> openEditSign sends SPacketSignEditorOpen");
+        {
+            Buf us = {0};
+            pw_position(&us, bx, by, bz);
+            pw_string(&us, "\xC2\xA7" "chello");
+            pw_string(&us, "two");
+            pw_string(&us, "");
+            pw_string(&us, "");
+            fc_send(&fc, CP_UPDATE_SIGN, &us);
+            fc_pump(&fc, 2);
+        }
+        te = tile_get(w, bx, by, bz);
+        CHECK(te && !strcmp(nbt_string(te, "Text1", ""), "{\"text\":\"hello\"}") && !strcmp(nbt_string(te, "Text2", ""), "{\"text\":\"two\"}"),
+              "CPacketUpdateSign wrote the lines, without formatting codes");
+        {
+            Buf us = {0};
+            pw_position(&us, bx, by, bz);
+            for (int i = 0; i < 4; i++) pw_string(&us, "griefed");
+            fc_send(&fc, CP_UPDATE_SIGN, &us);
+            fc_pump(&fc, 2);
+        }
+        te = tile_get(w, bx, by, bz);
+        CHECK(te && !strcmp(nbt_string(te, "Text1", ""), "{\"text\":\"hello\"}"), "a sign nobody opened the editor for cannot be changed");
+        world_set_state(w, bx, by, bz, 0, 3);
+
+        /* an explosion east of the player pushes it west, through the packet */
+        fc.explosions = 0;
+        sp->p->is_flying = 0;
+        double ex = sp->p->e.posX + 3.0, ey = sp->p->e.posY, ez = sp->p->e.posZ;
+        void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
+        world_new_explosion(w, NULL, ex, ey, ez, 2.0f, 0, 1);
+        fc_pump(&fc, 2);
+        CHECK(fc.explosions == 1, "WorldServer.newExplosion sent SPacketExplosion");
+        CHECK(fabs(fc.expl_pos[0] - (float)ex) < 1e-3 && fc.expl_blocks > 0, "at the explosion, with the blocks it affected");
+        CHECK(fc.expl_motion[0] < -0.01f, "carrying the player's knockback (playerKnockbackMap)");
+
+        /* dying: the death screen's message, and the same message in everybody's chat */
+        fc.combat_events = 0;
+        fc.chats = 0;
+        fc.last_chat[0] = 0;
+        entity_attack(&sp->p->e, DMG_OUT_OF_WORLD, 1000.0f);
+        fc_pump(&fc, 2);
+        CHECK(fc.combat_events == 1 && fc.combat_player == sp->p->e.id, "EntityPlayerMP.onDeath sent SPacketCombatEvent(ENTITY_DIED)");
+        CHECK(strstr(fc.combat_msg, "Tester") != NULL, "with the CombatTracker's death message");
+        CHECK(fc.chats >= 1 && strstr(fc.last_chat, "Tester") != NULL, "and the death message went to the chat (showDeathMessages)");
+        Buf st = {0};
+        pw_varint(&st, 0);           /* PERFORM_RESPAWN */
+        fc_send(&fc, CP_CLIENT_STATUS, &st);
+        fc_pump(&fc, 4);
+        CHECK(!sp->p->dead, "and the player respawned");
+
+        /* EntityAnimal's love cause is World.getPlayerEntityByUUID: the served player, not the local client's */
+        Entity *c1 = entity_summon(w, "cow", sp->p->e.posX + 1.5, sp->p->e.posY, sp->p->e.posZ);
+        Entity *c2 = entity_summon(w, "cow", sp->p->e.posX - 1.5, sp->p->e.posY, sp->p->e.posZ);
+        Entity *c3 = entity_summon(w, "cow", sp->p->e.posX, sp->p->e.posY, sp->p->e.posZ + 1.5);
+        CHECK(c1 && c2 && c3 && c1->lv, "three cows to breed");
+        if (c1 && c2 && c3 && c1->lv) {
+            c1->lv->has_love_cause = 1;
+            c1->lv->love_most = sp->p->e.uuid_most;
+            c1->lv->love_least = sp->p->e.uuid_least;
+            adv_on_bred(c1, c2, c3);
+            fc.stats_packets = 0;
+            fc.stats_entries = 0;
+            Buf rs = {0};
+            pw_varint(&rs, 1);                         /* CPacketClientStatus REQUEST_STATS */
+            fc_send(&fc, CP_CLIENT_STATUS, &rs);
+            fc_wait(&fc, &fc.stats_packets, 1, 6);
+            int bred = -1;
+            for (int i = 0; i < fc.stats_entries; i++) if (!strcmp(fc.stat_names[i], "stat.animalsBred")) bred = fc.stat_values[i];
+            CHECK(bred == 1, "breeding counted stat.animalsBred for the player who fed the animal");
+        }
+
+        /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate for a served player (player_server_tick) */
+        Player *sp_p = sp->p;
+        Entity *pe = &sp_p->e;
+        sv_player_set_game_type(sp, 0);
+        fc_pump(&fc, 2);
+        pe->health = 20.0f;
+        pe->hurtResistantTime = 0;
+        sp_p->food.food_level = 17;               /* below 18: no regeneration between the two hits */
+        sp_p->food.saturation = 0.0f;
+        sp_p->food.exhaustion = 0.0f;
+        entity_attack(pe, DMG_MAGIC, 4.0f);
+        float after_one = pe->health;
+        fc_pump(&fc, 15);                          /* hurtResistantTime 20 -> 5, below maxHurtResistantTime / 2 */
+        entity_attack(pe, DMG_MAGIC, 4.0f);
+        CHECK(after_one == 16.0f && pe->health == 12.0f, "hurtResistantTime counts down: a second hit 15 ticks later lands");
+        sp_p->food.exhaustion = 4.5f;
+        fc_pump(&fc, 2);
+        CHECK(sp_p->food.food_level == 16, "FoodStats.onUpdate runs for a served player (exhaustion took a food point)");
+        pe->fire = 40;
+        fc_pump(&fc, 25);
+        CHECK(pe->fire < 40 && pe->health < 12.0f, "a burning served player counts its fire down and takes fire damage");
+        pe->fire = 0;
+
+        /* eating: CPacketPlayerTryUseItem starts it on the server, the countdown finishes it there and
+         * SPacketEntityStatus(9) tells the client */
+        pe->health = 20.0f;
+        sp_p->food.food_level = 10;
+        stack_free(player_held(sp_p));
+        *player_held(sp_p) = stack_make(297, 3, 0);   /* bread */
+        fc.self_status_9 = 0;
+        {
+            Buf u = {0};
+            pw_varint(&u, 0);                      /* MAIN_HAND */
+            fc_send(&fc, CP_TRY_USE_ITEM, &u);
+        }
+        fc_pump(&fc, 40);
+        CHECK(sp_p->food.food_level == 15 && player_held(sp_p)->count == 2, "the served player ate the bread (32 ticks)");
+        CHECK(fc.self_status_9 == 1, "and its client was told to finish eating (status 9)");
+
+        /* a bow: drawn on CPacketPlayerTryUseItem, shot on CPacketPlayerDigging(RELEASE_USE_ITEM) - by the server */
+        stack_free(player_held(sp_p));
+        *player_held(sp_p) = stack_make(261, 1, 0);   /* bow */
+        stack_free(&sp_p->main[(sp_p->current_item + 1) % 9]);
+        sp_p->main[(sp_p->current_item + 1) % 9] = stack_make(262, 16, 0);   /* arrows */
+        int arrows_before = 0;
+        for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i)->kind == ENT_ARROW) arrows_before++;
+        {
+            Buf u = {0};
+            pw_varint(&u, 0);
+            fc_send(&fc, CP_TRY_USE_ITEM, &u);
+        }
+        fc_pump(&fc, 25);
+        pe->rotationPitch = -90.0f;               /* straight up: nothing in the test world to hit */
+        {
+            Buf d = {0};
+            pw_varint(&d, DIG_RELEASE_USE_ITEM);
+            pw_position(&d, 0, 0, 0);
+            pw_u8(&d, 0);
+            fc_send(&fc, CP_PLAYER_DIGGING, &d);
+        }
+        fc_pump(&fc, 2);
+        int arrows_after = 0;
+        for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i)->kind == ENT_ARROW) arrows_after++;
+        CHECK(arrows_after == arrows_before + 1, "releasing the bow shot an arrow on the server");
+        CHECK(sp_p->main[(sp_p->current_item + 1) % 9].count == 15, "and used one arrow");
+
+        /* dying spills the inventory (EntityPlayer.onDeath) - a served player used to keep it */
+        stack_free(player_held(sp_p));
+        *player_held(sp_p) = stack_make(3, 7, 0);   /* dirt */
+        entity_attack(pe, DMG_OUT_OF_WORLD, 1000.0f);
+        fc_pump(&fc, 3);
+        int dirt = 0;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *it = world_entity_at(w, i);
+            if (it->kind == ENT_ITEM && !it->isDead && it->item.id == 3 && it->item.count == 7) dirt++;
+        }
+        CHECK(dirt == 1, "the dead player's inventory was dropped");
+        CHECK(stack_empty(player_held(sp_p)), "and is gone from the player");
+        Buf st2 = {0};
+        pw_varint(&st2, 0);                        /* PERFORM_RESPAWN */
+        fc_send(&fc, CP_CLIENT_STATUS, &st2);
+        fc_pump(&fc, 4);
+        sv_player_set_game_type(sp, 1);
+        fc_pump(&fc, 2);
+
+        /* the MC|... payloads single player used to handle on its own world: now the server's */
+        {
+            Player *pp = sp->p;
+            /* MC|PickItem: a stack from the main inventory is swapped into the hotbar */
+            for (int i = 0; i < INV_MAIN; i++) { stack_free(&pp->main[i]); memset(&pp->main[i], 0, sizeof pp->main[i]); }
+            pp->current_item = 0;
+            pp->main[0] = stack_make(1, 1, 0);
+            pp->main[20] = stack_make(41, 5, 0);   /* gold blocks */
+            Buf pk = {0};
+            pw_varint(&pk, 20);
+            Buf pl = {0};
+            pw_string(&pl, "MC|PickItem");
+            pw_bytes(&pl, pk.data, pk.len);
+            buf_free(&pk);
+            fc_send(&fc, CP_CUSTOM_PAYLOAD, &pl);
+            fc_pump(&fc, 2);
+            CHECK(player_held(pp)->id == 41 && player_held(pp)->count == 5, "MC|PickItem swapped the picked stack into the hotbar");
+
+            /* MC|BSign: the held writable book becomes a written book by this player */
+            stack_free(&pp->main[pp->current_item]);
+            pp->main[pp->current_item] = stack_make(386, 1, 0);
+            ItemStack sent = stack_make(386, 1, 0);
+            sent.tag = nbt_new(TAG_COMPOUND, "tag");
+            Nbt *pages = nbt_add(sent.tag, nbt_new(TAG_LIST, "pages"));
+            Nbt *pg = nbt_new(TAG_STRING, NULL);
+            free(pg->str);
+            pg->str = xstrdup("hello book");
+            nbt_add(pages, pg);
+            nbt_set_string(sent.tag, "title", "My Book");
+            Buf bs = {0};
+            pw_string(&bs, "MC|BSign");
+            pw_slot(&bs, &sent);
+            stack_free(&sent);
+            fc_send(&fc, CP_CUSTOM_PAYLOAD, &bs);
+            fc_pump(&fc, 2);
+            ItemStack *hb = player_held(pp);
+            CHECK(hb->id == 387 && hb->tag && !strcmp(nbt_string(hb->tag, "title", ""), "My Book") &&
+                  !strcmp(nbt_string(hb->tag, "author", ""), "Tester"), "MC|BSign made a written book signed by the player");
+
+            /* MC|AutoCmd: a creative player with permission level 2 sets a command block's command */
+            int cbx = (int)floor(pp->e.posX) + 3, cby = (int)floor(pp->e.posY) + 2, cbz = (int)floor(pp->e.posZ);
+            world_set_state(w, cbx, cby, cbz, block_state_from_legacy(137, 0), 3);
+            tile_get_or_create(w, cbx, cby, cbz);
+            int perm_was = sp->perm_level;
+            sp->perm_level = 2;
+            Buf ac = {0};
+            pw_string(&ac, "MC|AutoCmd");
+            pw_i32(&ac, cbx); pw_i32(&ac, cby); pw_i32(&ac, cbz);
+            pw_string(&ac, "say hi");
+            pw_bool(&ac, 1);
+            pw_string(&ac, "AUTO");
+            pw_bool(&ac, 0);
+            pw_bool(&ac, 0);
+            fc_send(&fc, CP_CUSTOM_PAYLOAD, &ac);
+            fc_pump(&fc, 2);
+            Nbt *cbt = tile_get(w, cbx, cby, cbz);
+            int cbid = 0;
+            block_state_to_legacy(world_get_state(w, cbx, cby, cbz), &cbid);
+            CHECK(cbt && !strcmp(nbt_string(cbt, "Command", ""), "say hi") && cbid == 210,
+                  "MC|AutoCmd set the command and made it a repeating command block");
+            sp->perm_level = perm_was;
+            world_set_state(w, cbx, cby, cbz, 0, 3);
+        }
+
+        /* CooldownTrackerServer: SPacketCooldown (an axe disabling the shield) */
+        fc.cooldowns = 0;
+        player_cooldown_set(&sp->p->e, 442, 100);
+        fc_pump(&fc, 1);
+        CHECK(fc.cooldowns == 1 && fc.cooldown_item == 442 && fc.cooldown_ticks == 100, "a server-side cooldown is sent as SPacketCooldown");
+
+        /* BossInfoServer: a wither the player tracks shows its purple, sky-darkening bar; it goes when the wither does */
+        fc.boss_adds = fc.boss_removes = 0;
+        Entity *wither = entity_summon(w, "wither", sp->p->e.posX + 4.0, sp->p->e.posY + 3.0, sp->p->e.posZ);
+        CHECK(wither != NULL, "a wither was summoned");
+        if (wither) {
+            if (wither->lv) wither->lv->no_ai = 1;
+            fc_pump(&fc, 4);
+            CHECK(fc.boss_adds == 1 && fc.boss_color == 5 && fc.boss_flags == 1, "SPacketUpdateBossInfo ADD: purple, darkens the sky");
+            wither->health = entity_max_health(wither) / 2.0f;
+            fc.boss_updates = 0;
+            fc_pump(&fc, 2);
+            CHECK(fc.boss_updates >= 1, "a health change is UPDATE_PCT");
+            entity_set_dead(wither);
+            fc_pump(&fc, 3);
+            CHECK(fc.boss_removes == 1, "and the bar is removed with the wither");
+        }
+    }
+
     /* logging out. On the pipe this also proves the lifetime rule: the client end drops its reference, the server
      * end sees End of stream on its next poll and drops the other, and nothing is leaked or read after the free
      * (the soak under a sanitiser is what actually checks that; this checks the visible behaviour). */
@@ -2385,7 +3032,7 @@ static void test_lan_ping(void) {
  * without both halves opening one starts the player empty at the world spawn. */
 static void test_host_player(void) {
     const char *dir = "build/tmp/hostplayer";
-    if (system("rm -rf build/tmp/hostplayer 2>/dev/null")) { /* nothing to remove is fine */ }
+    dir_delete_tree(dir);                     /* nothing to remove is fine */
     dir_create_all("build/tmp");
     WorldSettings ws;
     memset(&ws, 0, sizeof ws);
@@ -2471,7 +3118,7 @@ static void test_host_player(void) {
     server_stop();
     net_conn_close(&hc.conn);
     snprintf(g_net.username, sizeof g_net.username, "%s", saved_user);
-    if (system("rm -rf build/tmp/hostplayer 2>/dev/null")) { /* best effort */ }
+    dir_delete_tree(dir);                     /* best effort */
 }
 
 /* ================================================================== the console command path */

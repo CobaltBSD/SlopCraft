@@ -1022,10 +1022,11 @@ enum {
 #define DARK_OAK_LOG LEG(B_LOG2, 1)
 #define DARK_OAK_LEAF LEG(B_LEAVES2, 1)
 
-/* WorldGenAbstractTree.canGrowInto */
+/* WorldGenAbstractTree.isReplaceable: canGrowInto, and Forge's isAir / isLeaves (the material, here) / isWood */
 static int can_grow_into(int id) {
     GenMaterial m = gen_material(id);
-    return m == M_AIR || m == M_LEAVES || id == B_GRASS || id == B_DIRT || id == B_LOG || id == B_LOG2 || id == B_SAPLING || id == B_VINE;
+    return m == M_AIR || m == M_LEAVES || id == B_GRASS || id == B_DIRT || id == B_LOG || id == B_LOG2 || id == B_SAPLING || id == B_VINE ||
+           gen_is_wood(id);
 }
 static void set_dirt_at(W *w, int x, int y, int z) {
     if (ID(w, x, y, z) != B_DIRT) SET(w, x, y, z, LEG(B_DIRT, 0), 2);
@@ -2052,21 +2053,40 @@ static void gen_ore2(W *w, JRandom *rand, int id, int count, uint16_t ore, int s
     }
 }
 
-/* BiomeDecorator.generateOres */
+/* BiomeDecorator.generateOres, with Forge's OreGenEvent.Pre, a GenerateMinable for each ore and Post around it (the
+ * events a handler of which may deny an ore: it is then skipped, and so are its draws from the Random) */
 static void generate_ores(ChunkGenerator *g, W *w, JRandom *rand, int id) {
     const GenSettings *s = &g->deco_settings;
-    gen_ore1(w, rand, id, s->dirtCount, LEG(B_DIRT, 0), s->dirtSize, s->dirtMinHeight, s->dirtMaxHeight);
-    gen_ore1(w, rand, id, s->gravelCount, LEG(B_GRAVEL, 0), s->gravelSize, s->gravelMinHeight, s->gravelMaxHeight);
-    gen_ore1(w, rand, id, s->dioriteCount, LEG(B_STONE, 3), s->dioriteSize, s->dioriteMinHeight, s->dioriteMaxHeight);
-    gen_ore1(w, rand, id, s->graniteCount, LEG(B_STONE, 1), s->graniteSize, s->graniteMinHeight, s->graniteMaxHeight);
-    gen_ore1(w, rand, id, s->andesiteCount, LEG(B_STONE, 5), s->andesiteSize, s->andesiteMinHeight, s->andesiteMaxHeight);
-    gen_ore1(w, rand, id, s->coalCount, LEG(B_COAL_ORE, 0), s->coalSize, s->coalMinHeight, s->coalMaxHeight);
-    gen_ore1(w, rand, id, s->ironCount, LEG(B_IRON_ORE, 0), s->ironSize, s->ironMinHeight, s->ironMaxHeight);
-    gen_ore1(w, rand, id, s->goldCount, LEG(B_GOLD_ORE, 0), s->goldSize, s->goldMinHeight, s->goldMaxHeight);
-    gen_ore1(w, rand, id, s->redstoneCount, LEG(B_REDSTONE_ORE, 0), s->redstoneSize, s->redstoneMinHeight, s->redstoneMaxHeight);
-    gen_ore1(w, rand, id, s->diamondCount, LEG(B_DIAMOND_ORE, 0), s->diamondSize, s->diamondMinHeight, s->diamondMaxHeight);
-    gen_ore2(w, rand, id, s->lapisCount, LEG(B_LAPIS_ORE, 0), s->lapisSize, s->lapisCenterHeight, s->lapisSpread);
-    if (gen_biomes[id].cls == BC_MESA) gen_ore1(w, rand, id, 20, LEG(B_GOLD_ORE, 0), s->goldSize, 32, 80);
+    int bx = deco[id].x, bz = deco[id].z;
+#define ORE_EV(type, ore, size) gen_ore_ev(type, w, rand, bx, bz, ore, size, MINABLE_STONE)
+    gen_ev(GEV_ORE_PRE, 0, w, rand, bx >> 4, bz >> 4, bx, 0, bz, 0);
+    if (ORE_EV(EVO_DIRT, LEG(B_DIRT, 0), s->dirtSize))
+        gen_ore1(w, rand, id, s->dirtCount, LEG(B_DIRT, 0), s->dirtSize, s->dirtMinHeight, s->dirtMaxHeight);
+    if (ORE_EV(EVO_GRAVEL, LEG(B_GRAVEL, 0), s->gravelSize))
+        gen_ore1(w, rand, id, s->gravelCount, LEG(B_GRAVEL, 0), s->gravelSize, s->gravelMinHeight, s->gravelMaxHeight);
+    if (ORE_EV(EVO_DIORITE, LEG(B_STONE, 3), s->dioriteSize))
+        gen_ore1(w, rand, id, s->dioriteCount, LEG(B_STONE, 3), s->dioriteSize, s->dioriteMinHeight, s->dioriteMaxHeight);
+    if (ORE_EV(EVO_GRANITE, LEG(B_STONE, 1), s->graniteSize))
+        gen_ore1(w, rand, id, s->graniteCount, LEG(B_STONE, 1), s->graniteSize, s->graniteMinHeight, s->graniteMaxHeight);
+    if (ORE_EV(EVO_ANDESITE, LEG(B_STONE, 5), s->andesiteSize))
+        gen_ore1(w, rand, id, s->andesiteCount, LEG(B_STONE, 5), s->andesiteSize, s->andesiteMinHeight, s->andesiteMaxHeight);
+    if (ORE_EV(EVO_COAL, LEG(B_COAL_ORE, 0), s->coalSize))
+        gen_ore1(w, rand, id, s->coalCount, LEG(B_COAL_ORE, 0), s->coalSize, s->coalMinHeight, s->coalMaxHeight);
+    if (ORE_EV(EVO_IRON, LEG(B_IRON_ORE, 0), s->ironSize))
+        gen_ore1(w, rand, id, s->ironCount, LEG(B_IRON_ORE, 0), s->ironSize, s->ironMinHeight, s->ironMaxHeight);
+    if (ORE_EV(EVO_GOLD, LEG(B_GOLD_ORE, 0), s->goldSize))
+        gen_ore1(w, rand, id, s->goldCount, LEG(B_GOLD_ORE, 0), s->goldSize, s->goldMinHeight, s->goldMaxHeight);
+    if (ORE_EV(EVO_REDSTONE, LEG(B_REDSTONE_ORE, 0), s->redstoneSize))
+        gen_ore1(w, rand, id, s->redstoneCount, LEG(B_REDSTONE_ORE, 0), s->redstoneSize, s->redstoneMinHeight, s->redstoneMaxHeight);
+    if (ORE_EV(EVO_DIAMOND, LEG(B_DIAMOND_ORE, 0), s->diamondSize))
+        gen_ore1(w, rand, id, s->diamondCount, LEG(B_DIAMOND_ORE, 0), s->diamondSize, s->diamondMinHeight, s->diamondMaxHeight);
+    if (ORE_EV(EVO_LAPIS, LEG(B_LAPIS_ORE, 0), s->lapisSize))
+        gen_ore2(w, rand, id, s->lapisCount, LEG(B_LAPIS_ORE, 0), s->lapisSize, s->lapisCenterHeight, s->lapisSpread);
+    gen_ev(GEV_ORE_POST, 0, w, rand, bx >> 4, bz >> 4, bx, 0, bz, 0);
+    /* BiomeMesa.Decorator.generateOres: its extra gold after the decorator's (and after its Post) */
+    if (gen_biomes[id].cls == BC_MESA && ORE_EV(EVO_GOLD, LEG(B_GOLD_ORE, 0), s->goldSize))
+        gen_ore1(w, rand, id, 20, LEG(B_GOLD_ORE, 0), s->goldSize, 32, 80);
+#undef ORE_EV
 }
 
 /* BiomeDecorator.decorate / genDecorations */
@@ -2074,18 +2094,25 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
     GenBiome *b = &gen_biomes[id];
     deco[id].x = bx;
     deco[id].z = bz;
+    /* Forge's DecorateBiomeEvent.Pre / Post around it, and a Decorate event before each kind of feature */
+    int cx = bx >> 4, cz = bz >> 4;
+#define DEC_EV(type) gen_ev(GEV_DECORATE, type, w, rand, cx, cz, 0, 0, 0, 0)
+    gen_ev(GEV_DEC_PRE, 0, w, rand, cx, cz, 0, 0, 0, 0);
     generate_ores(g, w, rand, id);
     int nether = w->dimension == -1;
+    if (DEC_EV(EVD_SAND))
     for (int i = 0; i < b->sand_patches; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int px = deco[id].x + x, pz = deco[id].z + z;
         feature_sand(w, rand, px, gw_top_solid_or_liquid(w, px, pz), pz, B_SAND, 7);
     }
+    if (DEC_EV(EVD_CLAY))
     for (int i = 0; i < b->clay; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int px = deco[id].x + x, pz = deco[id].z + z;
         feature_clay(w, rand, px, gw_top_solid_or_liquid(w, px, pz), pz, 4);
     }
+    if (DEC_EV(EVD_SAND_PASS2))
     for (int i = 0; i < b->gravel_patches; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int px = deco[id].x + x, pz = deco[id].z + z;
@@ -2093,17 +2120,20 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
     }
     int trees = b->trees;
     if (gr_float(rand) < b->extra_tree_chance) ++trees;
+    if (DEC_EV(EVD_TREE))
     for (int i = 0; i < trees; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         TreeSel t = random_tree(id, rand);
         int px = deco[id].x + x, pz = deco[id].z + z;
         generate_tree(w, rand, t, px, gw_height(w, px, pz), pz);
     }
+    if (DEC_EV(EVD_BIG_SHROOM))
     for (int i = 0; i < b->big_mushrooms; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int px = deco[id].x + x, pz = deco[id].z + z;
         feature_big_mushroom(w, rand, px, gw_height(w, px, pz), pz, -1, 2);
     }
+    if (DEC_EV(EVD_FLOWERS))
     for (int i = 0; i < b->flowers; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) + 32;
@@ -2114,6 +2144,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         deco[id].flower = flower_state(type);
         feature_flowers(w, rand, px, y, pz, deco[id].flower);
     }
+    if (DEC_EV(EVD_GRASS))
     for (int i = 0; i < b->grass; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
@@ -2122,6 +2153,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         int type = grass_type(id, rand);
         feature_tallgrass(w, rand, deco[id].x + x, y, deco[id].z + z, type);
     }
+    if (DEC_EV(EVD_DEAD_BUSH))
     for (int i = 0; i < b->dead_bush; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
@@ -2129,6 +2161,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         int y = gr_int(rand, h);
         feature_deadbush(w, rand, deco[id].x + x, y, deco[id].z + z);
     }
+    if (DEC_EV(EVD_LILYPAD))
     for (int i = 0; i < b->waterlily; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
@@ -2138,6 +2171,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         while (y > 0 && AIR(w, px, y - 1, pz)) y--;
         feature_waterlily(w, rand, px, y, pz);
     }
+    if (DEC_EV(EVD_SHROOM)) {
     for (int i = 0; i < b->mushrooms; i++) {
         if (gr_int(rand, 4) == 0) {
             int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
@@ -2168,6 +2202,8 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
             feature_bush(w, rand, deco[id].x + x, y, deco[id].z + z, B_RED_MUSHROOM, nether);
         }
     }
+    }
+    if (DEC_EV(EVD_REED)) {
     for (int i = 0; i < b->reeds; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
@@ -2182,7 +2218,8 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         int y = gr_int(rand, h);
         feature_reed(w, rand, deco[id].x + x, y, deco[id].z + z);
     }
-    if (gr_int(rand, 32) == 0) {
+    }
+    if (DEC_EV(EVD_PUMPKIN) && gr_int(rand, 32) == 0) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
         if (h > 0) {
@@ -2190,6 +2227,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
             feature_pumpkin(w, rand, deco[id].x + x, y, deco[id].z + z);
         }
     }
+    if (DEC_EV(EVD_CACTUS))
     for (int i = 0; i < b->cacti; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int h = gw_height(w, deco[id].x + x, deco[id].z + z) * 2;
@@ -2198,6 +2236,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         feature_cactus(w, rand, deco[id].x + x, y, deco[id].z + z);
     }
     /* generateFalls */
+    if (DEC_EV(EVD_LAKE_WATER))
     for (int i = 0; i < 50; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int yb = gr_int(rand, 248) + 8;
@@ -2205,6 +2244,7 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         int y = gr_int(rand, yb);
         feature_liquids(w, rand, deco[id].x + x, y, deco[id].z + z, B_FLOWING_WATER);
     }
+    if (DEC_EV(EVD_LAKE_LAVA))
     for (int i = 0; i < 20; i++) {
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
         int a = gr_int(rand, 240) + 8;
@@ -2212,6 +2252,8 @@ static void decorator_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, i
         int y = gr_int(rand, b2);
         feature_liquids(w, rand, deco[id].x + x, y, deco[id].z + z, B_FLOWING_LAVA);
     }
+    gen_ev(GEV_DEC_POST, 0, w, rand, cx, cz, 0, 0, 0, 0);
+#undef DEC_EV
 }
 
 static void double_plants(W *w, JRandom *rand, int bx, int bz, int type, int count) {
@@ -2223,10 +2265,13 @@ static void double_plants(W *w, JRandom *rand, int bx, int bz, int type, int cou
     }
 }
 
-/* Biome.decorate for every biome class */
+/* Biome.decorate for every biome class, with the Decorate and ore events Forge's patches to them post */
 void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int bz) {
     GenBiome *b = biome_get(id);
     if (!b) return;
+    int cx = bx >> 4, cz = bz >> 4;
+#define DEC_EV(type) gen_ev(GEV_DECORATE, type, w, rand, cx, cz, 0, 0, 0, 0)
+#define DEC_EV_AT(type, x, y, z) gen_ev(GEV_DECORATE, type, w, rand, cx, cz, x, y, z, 1)
     switch (b->cls) {
     case BC_HELL:
         return;
@@ -2255,31 +2300,40 @@ void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int 
         } else {
             b->flowers = 4;
             b->grass = 10;
-            double_plants(w, rand, bx, bz, 2, 7);
+            if (DEC_EV(EVD_GRASS)) double_plants(w, rand, bx, bz, 2, 7);
         }
-        if (b->subtype) double_plants(w, rand, bx, bz, 0, 10);
+        if (b->subtype && DEC_EV(EVD_FLOWERS)) double_plants(w, rand, bx, bz, 0, 10);
         decorator_decorate(g, w, rand, id, bx, bz);
         return;
     }
     case BC_DESERT:
         decorator_decorate(g, w, rand, id, bx, bz);
-        if (gr_int(rand, 1000) == 0) {
+        if (DEC_EV(EVD_DESERT_WELL) && gr_int(rand, 1000) == 0) {
             int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
             feature_desert_well(w, rand, bx + x, gw_height(w, bx + x, bz + z) + 1, bz + z);
         }
-        if (gr_int(rand, 64) == 0) feature_fossils(w, bx, bz);
+        if (DEC_EV(EVD_FOSSIL) && gr_int(rand, 64) == 0) feature_fossils(w, bx, bz);
         return;
     case BC_HILLS: {
         decorator_decorate(g, w, rand, id, bx, bz);
-        int n = 3 + gr_int(rand, 6);
-        for (int i = 0; i < n; i++) {
-            int x = gr_int(rand, 16), y = gr_int(rand, 28) + 4, z = gr_int(rand, 16);
-            if (ID(w, bx + x, y, bz + z) == B_STONE) SET(w, bx + x, y, bz + z, LEG(B_EMERALD_ORE, 0), 2);
+        /* Forge's BiomeHills.decorate: OreGenEvent.Pre, the emeralds (BiomeHills.EmeraldGenerator: its count is drawn
+         * inside it, and moved by 8 with forge.cfg's fixVanillaCascading), the silverfish stone one GenerateMinable at
+         * a time (at pos.add(j1, k1, l1), Forge's own arguments), OreGenEvent.Post */
+        gen_ev(GEV_ORE_PRE, 0, w, rand, cx, cz, bx, 0, bz, 0);
+        if (gen_ore_ev(EVO_EMERALD, w, rand, bx, bz, LEG(B_EMERALD_ORE, 0), 0, MINABLE_STONE)) {
+            int n = 3 + gr_int(rand, 6), off = g_gen_fix_vanilla_cascading ? 8 : 0;
+            for (int i = 0; i < n; i++) {
+                int x = gr_int(rand, 16) + off, y = gr_int(rand, 28) + 4, z = gr_int(rand, 16) + off;
+                if (ID(w, bx + x, y, bz + z) == B_STONE) SET(w, bx + x, y, bz + z, LEG(B_EMERALD_ORE, 0), 2);
+            }
         }
         for (int i = 0; i < 7; i++) {
             int x = gr_int(rand, 16), y = gr_int(rand, 64), z = gr_int(rand, 16);
-            feature_minable(w, rand, bx + x, y, bz + z, LEG(B_MONSTER_EGG, 0), 9, MINABLE_STONE);
+            if (!(g_gen_event_mask & (1u << GEV_ORE))
+                || gen_event_post(GEV_ORE, EVO_SILVERFISH, w, rand, cx, cz, bx + i, x, bz + y, 0, LEG(B_MONSTER_EGG, 0), 9))
+                feature_minable(w, rand, bx + x, y, bz + z, LEG(B_MONSTER_EGG, 0), 9, MINABLE_STONE);
         }
+        gen_ev(GEV_ORE_POST, 0, w, rand, cx, cz, bx, 0, bz, 0);
         return;
     }
     case BC_FOREST: {
@@ -2289,14 +2343,17 @@ void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int 
                     int x = i * 4 + 1 + 8 + gr_int(rand, 3);
                     int z = j * 4 + 1 + 8 + gr_int(rand, 3);
                     int py = gw_height(w, bx + x, bz + z);
-                    if (gr_int(rand, 20) == 0) {
+                    /* Forge: a big mushroom only when BIG_SHROOM is allowed, and otherwise a tree when TREE is */
+                    if (gr_int(rand, 20) == 0 && DEC_EV_AT(EVD_BIG_SHROOM, bx + x, py, bz + z)) {
                         feature_big_mushroom(w, rand, bx + x, py, bz + z, -1, 2);
                         continue;
                     }
+                    if (!DEC_EV_AT(EVD_TREE, bx + x, py, bz + z)) continue;
                     TreeSel t = random_tree(id, rand);
                     generate_tree(w, rand, t, bx + x, py, bz + z);
                 }
         }
+        if (DEC_EV(EVD_FLOWERS)) {
         int n = gr_int(rand, 5) - 3;
         if (b->subtype == FOREST_FLOWER) n += 2;
         for (int i = 0; i < n; i++) {
@@ -2308,26 +2365,27 @@ void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int 
                 if (feature_double_plant(w, rand, bx + x, y, bz + z)) break;
             }
         }
+        }
         decorator_decorate(g, w, rand, id, bx, bz);
         return;
     }
     case BC_TAIGA:
-        if (b->subtype == TAIGA_MEGA || b->subtype == TAIGA_MEGA_SPRUCE) {
+        if ((b->subtype == TAIGA_MEGA || b->subtype == TAIGA_MEGA_SPRUCE) && DEC_EV(EVD_ROCK)) {
             int n = gr_int(rand, 3);
             for (int i = 0; i < n; i++) {
                 int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
                 feature_block_blob(w, rand, bx + x, gw_height(w, bx + x, bz + z), bz + z, LEG(B_MOSSY_COBBLESTONE, 0), 0);
             }
         }
-        double_plants(w, rand, bx, bz, 3, 7);
+        if (DEC_EV(EVD_FLOWERS)) double_plants(w, rand, bx, bz, 3, 7);
         decorator_decorate(g, w, rand, id, bx, bz);
         return;
     case BC_SWAMP:
         decorator_decorate(g, w, rand, id, bx, bz);
-        if (gr_int(rand, 64) == 0) feature_fossils(w, bx, bz);
+        if (DEC_EV(EVD_FOSSIL) && gr_int(rand, 64) == 0) feature_fossils(w, bx, bz);
         return;
     case BC_SNOW:
-        if (b->subtype) {
+        if (b->subtype && DEC_EV(EVD_ICE)) {
             for (int i = 0; i < 3; i++) {
                 int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
                 feature_ice_spike(w, rand, bx + x, gw_height(w, bx + x, bz + z), bz + z);
@@ -2342,9 +2400,12 @@ void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int 
     case BC_JUNGLE: {
         decorator_decorate(g, w, rand, id, bx, bz);
         int x = gr_int(rand, 16) + 8, z = gr_int(rand, 16) + 8;
+        /* nextInt(height * 2), which Forge keeps from 0 (vanilla would throw there) */
         int h = gw_height(w, bx + x, bz + z) * 2;
-        int y = h > 0 ? gr_int(rand, h) : 0;
-        feature_melon(w, rand, bx + x, y, bz + z);
+        if (h < 1) h = 1;
+        int y = gr_int(rand, h);
+        if (DEC_EV_AT(EVD_PUMPKIN, bx + x, y, bz + z)) feature_melon(w, rand, bx + x, y, bz + z);
+        if (DEC_EV(EVD_GRASS))
         for (int i = 0; i < 50; i++) {
             int vx = gr_int(rand, 16) + 8, vz = gr_int(rand, 16) + 8;
             feature_vines(w, rand, bx + vx, 128, bz + vz);
@@ -2352,13 +2413,15 @@ void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int 
         return;
     }
     case BC_SAVANNA:
-        if (!b->subtype) double_plants(w, rand, bx, bz, 2, 7);
+        if (!b->subtype && DEC_EV(EVD_GRASS)) double_plants(w, rand, bx, bz, 2, 7);
         decorator_decorate(g, w, rand, id, bx, bz);
         return;
     default:
         decorator_decorate(g, w, rand, id, bx, bz);
         return;
     }
+#undef DEC_EV
+#undef DEC_EV_AT
 }
 
 /* WorldGenFossils: uses its own Random (Chunk.getRandomWithSeed(987234911)), templates from the game jar */

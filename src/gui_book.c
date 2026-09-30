@@ -358,12 +358,18 @@ static void send_book(BookData *d, Game *g, int sign) {
     char title[128];
     trimmed_title(d->title, title, sizeof title);
     if (net_active()) {
-        /* GuiScreenBook.sendBookToServer: the local stack is updated first (signing also turns it into a
-         * written_book), then the whole stack goes out as one MC|BEdit / MC|BSign custom payload. */
-        if (sign) book_apply_sign(st, (const char *const *)d->pages, d->page_count, title, g_net.username);
-        else book_apply_edit(st, (const char *const *)d->pages, d->page_count);
-        if (sign) net_send_book_sign(st);
-        else net_send_book_edit(st);
+        /* GuiScreenBook.sendBookToServer: the pages go into the held writable_book (and, to sign, the author and
+         * the title), which goes out as it is in one MC|BEdit / MC|BSign payload. The server makes the written
+         * book (pages as text components) and sends the slot back; a server is entitled to refuse a sign payload
+         * whose stack is anything but a writable_book. */
+        book_apply_edit(st, (const char *const *)d->pages, d->page_count);
+        if (sign) {
+            Nbt *t = st->tag;
+            if (t) { nbt_set_string(t, "author", g_net.username); nbt_set_string(t, "title", title); }
+            net_send_book_sign(st);
+        } else {
+            net_send_book_edit(st);
+        }
         return;
     }
     if (sign) book_apply_sign(st, (const char *const *)d->pages, d->page_count, title, BOOK_AUTHOR);

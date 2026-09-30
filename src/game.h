@@ -25,6 +25,13 @@ typedef struct ScreenClass {
     int  pauses_game;                                        /* doesGuiPauseGame */
 } ScreenClass;
 
+/* the Forge layer's GuiOpenEvent for one of the engine's own screens, by its vanilla class name (NULL: none, the
+ * game resumes): 0 opens it, 1 means a mod cancelled it or put a screen of its own up instead, 2 that it asked for
+ * none. g_forge_screen_event_posted is set while the Forge layer opens a screen it has posted the event for itself.
+ * NULL without the Forge layer. */
+extern int (*g_forge_screen_open_hook)(Game *g, const char *vanilla_name);
+extern int g_forge_screen_event_posted;
+
 struct Screen {
     const ScreenClass *cls;
     int width, height;          /* scaled size */
@@ -120,6 +127,7 @@ Screen *screen_inventory(void);            /* survival inventory or creative inv
 Screen *screen_container(int gui_kind, int x, int y, int z);
 Screen *screen_sign_editor(int x, int y, int z);
 Screen *screen_game_over(void);
+void screen_game_over_set_cause(const char *msg);   /* SPacketCombatEvent(ENTITY_DIED)'s message */
 Screen *screen_loading(const char *title);
 /* LoadingScreenRenderer.setLoadingProgress (gui_menus.c): draws one loading frame; progress < 0 draws no bar */
 void gui_draw_loading_screen(Game *g, const char *title, const char *message, int progress);

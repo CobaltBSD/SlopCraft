@@ -39,9 +39,14 @@ int player_can_eat(Entity *e, int ignore_hunger) {
     return p && (ignore_hunger || p->food.food_level < 20) && !p->disable_damage;
 }
 
-void player_send_status_message(Entity *e, const char *key, int action_bar) {
+void player_send_status(Entity *e, const StatusMessage *m, int action_bar) {
     Player *p = as_player(e);
-    if (p && g_client_hooks.status_message) g_client_hooks.status_message(g_client_hooks.ctx, p, key, action_bar);
+    if (p && m && g_client_hooks.status_message) g_client_hooks.status_message(g_client_hooks.ctx, p, m, action_bar);
+}
+
+void player_send_status_key(Entity *e, const char *key, const char *color, int action_bar) {
+    StatusMessage m = {key, NULL, color, 0, NULL};
+    player_send_status(e, &m, action_bar);
 }
 
 void player_open_container(Entity *e, World *w, int x, int y, int z, int kind) {

@@ -832,7 +832,18 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
         int ox, oy, oz;
         src_offset(&s, &ox, &oy, &oz);
         Inv dest;
-        if (!inv_open(w, ox, oy, oz, &dest)) {
+        int side = (int)FACE_OPPOSITE[s.facing];
+        if (g_mods_tile_item_slots_hook && g_mods_tile_item_insert_hook && g_mods_tile_item_slots_hook(w, ox, oy, oz, side) >= 0) {
+            /* VanillaInventoryCodeHooks.dropperInsertHook, before vanilla's own: a tile entity with an item handler on
+             * that side (a Forge machine's IItemHandler, a Lua mod's tile entity with items) is offered the one item,
+             * and that is all the dropper does - taken or not, no inventory of vanilla's is looked for, nothing is
+             * dropped and no sound is played */
+            ItemStack one = stack_copy(cur);
+            one.count = 1;
+            g_mods_tile_item_insert_hook(w, ox, oy, oz, side, &one, 0);
+            if (stack_empty(&one)) st_shrink(cur, 1);
+            stack_free(&one);
+        } else if (!inv_open(w, ox, oy, oz, &dest)) {
             default_dispense_stack(&s, cur);
             world_play_event(w, NULL, EV_DISPENSE, x, y, z, 0);
             world_play_event(w, NULL, EV_DISPENSE_SMOKE, x, y, z, particle_data);

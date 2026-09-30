@@ -1,8 +1,10 @@
 /* gen_biome.c - Biome.registerBiomes table, biome colours/temperature, Biome.genTerrainBlocks (generic, hills,
  * taiga, swamp, savanna M, mesa) and the legacy-id block/material property tables used by world generation. */
 #include "gen_biome.h"
+#include "block.h"
 #include "util.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -189,10 +191,37 @@ int biome_equal_or_mesa_plateau(int a, int b) {
     return gen_biomes[a].cls == gen_biomes[b].cls;
 }
 
+/* ------------------------------------------------------------------ the mods' biomes (gen_biome.h) */
+typedef struct { int set; char name[64]; float temperature, rainfall; int water, grass, foliage; uint8_t snow, rain; } ModBiome;
+static ModBiome g_mod_biomes[256];
+
+static const ModBiome *mod_biome(int id) {
+    return id >= 0 && id < 256 && !biome_valid(id) && g_mod_biomes[id].set ? &g_mod_biomes[id] : NULL;
+}
+
+int gen_biome_is_mod(int id) { return mod_biome(id) != NULL; }
+
+void gen_biome_register_mod(int id, const char *name, float temperature, float rainfall, int water_color,
+                            int grass, int foliage, int snow, int rain) {
+    gen_biomes_init();
+    if (id < 0 || id >= 256 || biome_valid(id)) return;
+    ModBiome *m = &g_mod_biomes[id];
+    m->set = 1;
+    snprintf(m->name, sizeof m->name, "%s", name ? name : "");
+    m->temperature = temperature;
+    m->rainfall = rainfall;
+    m->water = water_color & 0xFFFFFF;
+    m->grass = grass;
+    m->foliage = foliage;
+    m->snow = (uint8_t)(snow != 0);
+    m->rain = (uint8_t)(rain != 0);
+}
+
 float biome_temperature_pos(int id, int x, int y, int z) {
     gen_biomes_init();
     const GenBiome *b = biome_get(id);
-    float t = b ? b->temperature : 0.5f;
+    const ModBiome *mb = b ? NULL : mod_biome(id);
+    float t = b ? b->temperature : mb ? mb->temperature : 0.5f;
     if (y > 64) {
         float f = (float)(noise_perlin_value(&temperature_noise, (double)((float)x / 8.0f), (double)((float)z / 8.0f)) * 4.0);
         return t - (f + (float)y - 64.0f) * 0.05f / 30.0f;
@@ -206,13 +235,30 @@ double biome_grass_noise(double x, double z) {
 }
 
 /* ------------------------------------------------------------------ public renderer API */
-const char *gen_biome_name(int id) { gen_biomes_init(); const GenBiome *b = biome_get(id); return b ? b->name : ""; }
-float gen_biome_temperature(int id) { gen_biomes_init(); const GenBiome *b = biome_get(id); return b ? b->temperature : 0.5f; }
-float gen_biome_rainfall(int id) { gen_biomes_init(); const GenBiome *b = biome_get(id); return b ? b->rainfall : 0.5f; }
+const char *gen_biome_name(int id) {
+    gen_biomes_init();
+    const GenBiome *b = biome_get(id);
+    const ModBiome *m = b ? NULL : mod_biome(id);
+    return b ? b->name : m ? m->name : "";
+}
+float gen_biome_temperature(int id) {
+    gen_biomes_init();
+    const GenBiome *b = biome_get(id);
+    const ModBiome *m = b ? NULL : mod_biome(id);
+    return b ? b->temperature : m ? m->temperature : 0.5f;
+}
+float gen_biome_rainfall(int id) {
+    gen_biomes_init();
+    const GenBiome *b = biome_get(id);
+    const ModBiome *m = b ? NULL : mod_biome(id);
+    return b ? b->rainfall : m ? m->rainfall : 0.5f;
+}
 float gen_biome_temperature_at(int id, int x, int y, int z) { return biome_temperature_pos(id, x, y, z); }
 /* Biome.canRain: snowy biomes (enableSnow) never rain, the others unless rain is disabled; unknown ids read as plains */
 int gen_biome_can_rain(int id) {
     gen_biomes_init();
+    const ModBiome *m = mod_biome(id);
+    if (m) return m->snow ? 0 : m->rain;
     const GenBiome *b = biome_valid(id) ? &gen_biomes[id] : &gen_biomes[1];
     return b->snow ? 0 : b->rain;
 }
@@ -230,15 +276,34 @@ void gen_biome_set_colormaps(const uint8_t *grass, const uint8_t *foliage) {
 
 static double clamp01f(float v) { return (double)(v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v); }
 
+/* a mod biome's colour: its own constant, or the colour map's at its climate */
+static int mod_biome_color(const ModBiome *m, int id, int x, int y, int z, int fixed, const uint32_t *map, int fallback) {
+    if (fixed >= 0) return fixed & 0xFFFFFF;
+    double t = clamp01f(biome_temperature_pos(id, x, y, z));
+    double h = clamp01f(m->rainfall) * t;
+    int k = (jd2i((1.0 - h) * 255.0) << 8) | jd2i((1.0 - t) * 255.0);
+    return colormaps_set ? (int)(map[k & 0xFFFF] & 0xFFFFFF) : fallback;
+}
+
+/* Forge's Biome.getModdedBiomeGrassColor / getModdedBiomeFoliageColor / getWaterColorMultiplier: BiomeEvent's
+ * colour events, which vanilla's colours go through where Forge's patches put them */
+int (*g_biome_color_hook)(int ev, int biome, int original);
+static int modded_color(int ev, int biome, int original) {
+    return (g_gen_event_mask & (1u << ev)) && g_biome_color_hook ? g_biome_color_hook(ev, biome, original) : original;
+}
+
 int gen_biome_grass_color(int id, int x, int y, int z) {
     gen_biomes_init();
     const GenBiome *b = biome_get(id);
+    const ModBiome *mb = b ? NULL : mod_biome(id);
+    if (mb) return mod_biome_color(mb, id, x, y, z, mb->grass, grass_buf, 0x91BD59);
     if (!b) b = &gen_biomes[BIOME_PLAINS];
+    int bid = (int)(b - gen_biomes);
     if (b->cls == BC_SWAMP) {
         double d = noise_perlin_value(&grass_color_noise, (double)x * 0.0225, (double)z * 0.0225);
-        return d < -0.1 ? 5011004 : 6975545;
+        return modded_color(GEV_GRASS_COLOR, bid, d < -0.1 ? 5011004 : 6975545);
     }
-    if (b->cls == BC_MESA) return 9470285;
+    if (b->cls == BC_MESA) return modded_color(GEV_GRASS_COLOR, bid, 9470285);
     double t = clamp01f(biome_temperature_pos((int)(b - gen_biomes), x, y, z));
     double h = clamp01f(b->rainfall);
     h *= t;
@@ -246,6 +311,7 @@ int gen_biome_grass_color(int id, int x, int y, int z) {
     int j = jd2i((1.0 - t) * 255.0);
     int k = (i << 8) | j;
     int c = colormaps_set ? (int)(grass_buf[k & 0xFFFF] & 0xFFFFFF) : 0x91BD59;
+    c = modded_color(GEV_GRASS_COLOR, bid, c);
     if (b->cls == BC_FOREST && b->subtype == FOREST_ROOFED) c = ((c & 0xFEFEFE) + 2634762) >> 1;
     return c & 0xFFFFFF;
 }
@@ -253,21 +319,26 @@ int gen_biome_grass_color(int id, int x, int y, int z) {
 int gen_biome_foliage_color(int id, int x, int y, int z) {
     gen_biomes_init();
     const GenBiome *b = biome_get(id);
+    const ModBiome *mb = b ? NULL : mod_biome(id);
+    if (mb) return mod_biome_color(mb, id, x, y, z, mb->foliage, foliage_buf, 0x77AB2F);
     if (!b) b = &gen_biomes[BIOME_PLAINS];
-    if (b->cls == BC_SWAMP) return 6975545;
-    if (b->cls == BC_MESA) return 10387789;
+    int bid = (int)(b - gen_biomes);
+    if (b->cls == BC_SWAMP) return modded_color(GEV_FOLIAGE_COLOR, bid, 6975545);
+    if (b->cls == BC_MESA) return modded_color(GEV_FOLIAGE_COLOR, bid, 10387789);
     double t = clamp01f(biome_temperature_pos((int)(b - gen_biomes), x, y, z));
     double h = clamp01f(b->rainfall);
     int n = jd2i((1.0 - t) * 255.0);
     int n2 = jd2i((1.0 - h * t) * 255.0);
     int c = colormaps_set ? (int)(foliage_buf[((n2 << 8) | n) & 0xFFFF] & 0xFFFFFF) : 0x77AB2F;
-    return c;
+    return modded_color(GEV_FOLIAGE_COLOR, bid, c);
 }
 
 int gen_biome_water_color(int id) {
     gen_biomes_init();
+    const ModBiome *mb = mod_biome(id);
+    if (mb) return mb->water;
     const GenBiome *b = biome_get(id);
-    return b ? b->water_color & 0xFFFFFF : 0xFFFFFF;
+    return b ? modded_color(GEV_WATER_COLOR, id, b->water_color & 0xFFFFFF) : 0xFFFFFF;
 }
 
 /* ------------------------------------------------------------------ terrain blocks */
@@ -486,6 +557,7 @@ void biome_gen_terrain_blocks(ChunkGenerator *g, int id, int64_t world_seed, int
             g->surf[id].top = LEG(B_STONE, 0);
             g->surf[id].filler = LEG(B_STONE, 0);
         }
+        if (g->track_surf) g->surf_touched[id] = 1;     /* gen_pool.c carries the write over to the server's */
         break;
     case BC_TAIGA:
         if (b->subtype == TAIGA_MEGA || b->subtype == TAIGA_MEGA_SPRUCE) {
@@ -493,6 +565,7 @@ void biome_gen_terrain_blocks(ChunkGenerator *g, int id, int64_t world_seed, int
             g->surf[id].filler = LEG(B_DIRT, 0);
             if (noise > 1.75) g->surf[id].top = LEG(B_DIRT, 1);
             else if (noise > -0.95) g->surf[id].top = LEG(B_DIRT, 2);
+            if (g->track_surf) g->surf_touched[id] = 1;
         }
         break;
     case BC_SAVANNA:
@@ -505,6 +578,7 @@ void biome_gen_terrain_blocks(ChunkGenerator *g, int id, int64_t world_seed, int
             } else if (noise > -0.5) {
                 g->surf[id].top = LEG(B_DIRT, 1);
             }
+            if (g->track_surf) g->surf_touched[id] = 1;
         }
         break;
     case BC_SWAMP: {
@@ -586,7 +660,37 @@ static const uint8_t MATERIAL_BY_ID[256] = {
     [251] = M_ROCK, [252] = M_SAND, [253] = M_AIR, [254] = M_AIR, [255] = M_IRON,
 };
 
-GenMaterial gen_material(int id) { return (GenMaterial)(id >= 0 && id < 256 ? MATERIAL_BY_ID[id] : M_AIR); }
+/* A block these tables do not know - a mod's, at an id vanilla leaves free (253, 254, 256 up) - is read by what the
+ * engine registered for it, as vanilla's generator reads every block through its Material and Block fields: a Forge
+ * mod's rubber wood is wood and its leaves are leaves to a tree or a snow layer generated beside them, not air. An
+ * id with no block is air. */
+static int gen_vanilla_id(int id) { return (id >= 0 && id <= 252) || id == 255; }
+static const Block *gen_mod_block(int id) { return id > 0 && id < 4096 && !gen_vanilla_id(id) ? BLOCKS[id] : NULL; }
+
+/* the engine's materials (block.c MAT_*) by name, in GenMaterial's order: by name rather than by address, so that the
+ * generator still links without the block registry (tests/test_gen.c) */
+static const char *const GEN_MATERIAL_NAMES[] = {
+    "air", "grass", "ground", "wood", "rock", "iron", "anvil", "water", "lava", "leaves", "plants", "vine", "sponge",
+    "cloth", "fire", "sand", "circuits", "carpet", "glass", "redstone_light", "tnt", "coral", "ice", "packed_ice",
+    "snow", "crafted_snow", "cactus", "clay", "gourd", "dragon_egg", "portal", "cake", "web", "piston", "barrier",
+    "structure_void",
+};
+
+GenMaterial gen_material(int id) {
+    if (gen_vanilla_id(id)) return (GenMaterial)MATERIAL_BY_ID[id];
+    const Block *b = gen_mod_block(id);
+    if (b && b->material && b->material->name)
+        for (int i = 0; i < (int)(sizeof GEN_MATERIAL_NAMES / sizeof GEN_MATERIAL_NAMES[0]); i++)
+            if (!strcmp(GEN_MATERIAL_NAMES[i], b->material->name)) return (GenMaterial)i;
+    return M_AIR;
+}
+
+/* Forge's Block.isWood, which WorldGenAbstractTree.isReplaceable adds to canGrowInto: vanilla's logs are known to the
+ * generator by id; a mod's block says so itself (IndustrialCraft's rubber wood) */
+int gen_is_wood(int id) {
+    const Block *b = gen_mod_block(id);
+    return b && (b->flags & BF_WOOD);
+}
 
 int gen_mat_solid(GenMaterial m) {
     switch (m) {
@@ -609,6 +713,10 @@ int gen_mat_opaque(GenMaterial m) {
 
 /* Block.isFullCube / isNormalCube (legacy id + meta) */
 int gen_is_full_cube(int id, int meta) {
+    if (!gen_vanilla_id(id)) {
+        const Block *b = gen_mod_block(id);
+        return b ? b->cls->is_full_cube(b, block_state_from_legacy(id, meta & 15)) : 0;
+    }
     switch (id) {
     case B_AIR: case B_SAPLING: case B_FLOWING_WATER: case B_WATER: case B_FLOWING_LAVA: case B_LAVA: case B_BED:
     case B_GOLDEN_RAIL: case 28: case 29: case B_WEB: case B_TALLGRASS: case B_DEADBUSH: case 33: case 34: case 36:
@@ -656,6 +764,10 @@ int gen_face_up_solid(int id, int meta) {
 
 /* Block.fullBlock: the default state's isOpaqueCube() at construction (IBlockState.isFullBlock) */
 int gen_full_block(int id) {
+    if (!gen_vanilla_id(id)) {
+        const Block *b = gen_mod_block(id);
+        return b && (b->flags & BF_FULL_BLOCK);
+    }
     switch (id) {
     case 0: case 6: case 8: case 9: case 10: case 11: case 20: case 26: case 27: case 28: case 30: case 31: case 32:
     case 34: case 36: case 37: case 38: case 39: case 40: case 44: case 50: case 51: case 52: case 53: case 54: case 55:
@@ -677,6 +789,10 @@ int gen_full_block(int id) {
 
 /* Block.lightOpacity: fullBlock ? 255 : 0 unless set explicitly */
 int gen_light_opacity(int id) {
+    if (!gen_vanilla_id(id)) {
+        const Block *b = gen_mod_block(id);
+        return b ? b->light_opacity : 0;
+    }
     switch (id) {
     case B_FLOWING_WATER: case B_WATER: case B_ICE: case 212: return 3;
     case B_LEAVES: case B_LEAVES2: case B_WEB: return 1;
@@ -693,6 +809,10 @@ int gen_light_opacity(int id) {
 
 /* Block.lightValue */
 int gen_light_value(int id) {
+    if (!gen_vanilla_id(id)) {
+        const Block *b = gen_mod_block(id);
+        return b ? b->light_value : 0;
+    }
     switch (id) {
     case 10: case 11: case 51: case 89: case 91: case 119: case 124: case 138: case 169: case 209: return 15;
     case 50: case 198: return 14;

@@ -36,11 +36,6 @@ int (*g_structure_block_action)(World *w, int x, int y, int z, int action) = NUL
 enum { ID_COMMAND_BLOCK = 137, ID_REPEATING_COMMAND_BLOCK = 210, ID_CHAIN_COMMAND_BLOCK = 211, ID_STRUCTURE_BLOCK = 255 };
 enum { MODE_SEQUENCE, MODE_AUTO, MODE_REDSTONE };           /* TileEntityCommandBlock.Mode */
 
-/* EntityPlayer.canUseCommandBlock: permission level 2 (cheats on in single player) and creative mode */
-static int can_use_command_block(Game *g) {
-    return g->player && g->world && g->player->game_type == 1 && g->world->info.allow_commands;
-}
-
 static void mark_tile_dirty(World *w, int x, int z) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (c) c->is_modified = 1;
@@ -198,21 +193,29 @@ static void cmd_draw(Screen *s, Game *g, int mx, int my, float partial) {
     bl_draw(&d->buttons, mx, my);
 }
 
-/* the vanilla server's MC|AutoCmd handler for a command block tile */
-static void cmd_apply_block(CmdData *d, Game *g) {
-    World *w = g->world;
-    if (!can_use_command_block(g)) { game_chat(g, "%s", i18n("advMode.notAllowed")); return; }
-    Nbt *t = tile_get(w, d->x, d->y, d->z);
+/* the chat line of a handler, for the local player of a world nobody serves */
+static void game_reply(void *ctx, const char *text) { game_chat((Game *)ctx, "%s", text); }
+
+/* EntityPlayer.canUseCommandBlock for a player of a world the caller owns: creative and permission level 2, which
+ * the caller has already decided (a server's op level, single player's allowCommands) */
+static int player_can_edit_command_blocks(const Player *p, int perm_ok) { return p && p->game_type == 1 && perm_ok; }
+
+/* the vanilla server's MC|AutoCmd handler for a command block tile, on world w for player p */
+void command_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z, const char *command, int track_output,
+                         int mode, int conditional, int automatic, void (*reply)(void *ctx, const char *text), void *ctx) {
+    if (!w) return;
+    if (!player_can_edit_command_blocks(p, perm_ok)) { reply(ctx, i18n("advMode.notAllowed")); return; }
+    Nbt *t = tile_get(w, x, y, z);
     if (!t) return;
     int id;
-    int meta = block_state_to_legacy(world_get_state(w, d->x, d->y, d->z), &id);
+    int meta = block_state_to_legacy(world_get_state(w, x, y, z), &id);
     if (id != ID_COMMAND_BLOCK && id != ID_REPEATING_COMMAND_BLOCK && id != ID_CHAIN_COMMAND_BLOCK) return;
     /* the block follows the mode, keeping FACING and taking the new CONDITIONAL; the tile entity is kept */
-    int nid = d->mode == MODE_SEQUENCE ? ID_CHAIN_COMMAND_BLOCK : d->mode == MODE_AUTO ? ID_REPEATING_COMMAND_BLOCK : ID_COMMAND_BLOCK;
-    int nmeta = (meta & 7) | (d->conditional ? 8 : 0);
+    int nid = mode == MODE_SEQUENCE ? ID_CHAIN_COMMAND_BLOCK : mode == MODE_AUTO ? ID_REPEATING_COMMAND_BLOCK : ID_COMMAND_BLOCK;
+    int nmeta = (meta & 7) | (conditional ? 8 : 0);
     Nbt *keep = nbt_clone(t);
-    world_set_state(w, d->x, d->y, d->z, block_state_from_legacy(nid, nmeta), 2);
-    t = tile_get_or_create(w, d->x, d->y, d->z);
+    world_set_state(w, x, y, z, block_state_from_legacy(nid, nmeta), 2);
+    t = tile_get_or_create(w, x, y, z);
     if (!t) { nbt_free(keep); return; }
     for (int i = 0; i < keep->count; i++) {
         const Nbt *c = keep->children[i];
@@ -221,19 +224,19 @@ static void cmd_apply_block(CmdData *d, Game *g) {
         nbt_add(t, nbt_clone(c));
     }
     nbt_free(keep);
-    nbt_set_string(t, "Command", d->command.text);
-    nbt_set_int(t, TAG_BYTE, "TrackOutput", d->track_output);
-    if (!d->track_output) nbt_remove(t, "LastOutput");
+    nbt_set_string(t, "Command", command);
+    nbt_set_int(t, TAG_BYTE, "TrackOutput", track_output);
+    if (!track_output) nbt_remove(t, "LastOutput");
     /* TileEntityCommandBlock.setAuto: switching auto on starts a non-chain block that is not powered */
     int was_auto = nbt_int(t, "auto", 0) != 0;
-    nbt_set_int(t, TAG_BYTE, "auto", d->automatic);
-    if (!was_auto && d->automatic && !nbt_int(t, "powered", 0) && d->mode != MODE_SEQUENCE) {
+    nbt_set_int(t, TAG_BYTE, "auto", automatic);
+    if (!was_auto && automatic && !nbt_int(t, "powered", 0) && mode != MODE_SEQUENCE) {
         int met = 1;   /* setConditionMet */
-        if (d->conditional) {
+        if (conditional) {
             static const int DX[6] = {0, 0, 0, 0, -1, 1}, DY[6] = {-1, 1, 0, 0, 0, 0}, DZ[6] = {0, 0, -1, 1, 0, 0};
             int f = nmeta & 7;
             if (f > 5) f = 0;
-            int bx = d->x - DX[f], by = d->y - DY[f], bz = d->z - DZ[f];   /* the block behind (opposite FACING) */
+            int bx = x - DX[f], by = y - DY[f], bz = z - DZ[f];   /* the block behind (opposite FACING) */
             int bid;
             block_state_to_legacy(world_get_state(w, bx, by, bz), &bid);
             Nbt *bt = tile_get(w, bx, by, bz);
@@ -242,24 +245,35 @@ static void cmd_apply_block(CmdData *d, Game *g) {
         }
         nbt_set_int(t, TAG_BYTE, "conditionMet", met);
         const Block *b = block_by_id(nid);
-        if (b) world_schedule_update(w, d->x, d->y, d->z, b, 1, 0);   /* BlockCommandBlock.tickRate = 1 */
+        if (b) world_schedule_update(w, x, y, z, b, 1, 0);   /* BlockCommandBlock.tickRate = 1 */
     }
-    mark_tile_dirty(w, d->x, d->z);
-    if (d->command.text[0]) game_chat(g, "%s", i18n_fmt("advMode.setCommand.success", d->command.text));
+    mark_tile_dirty(w, x, z);
+    if (command[0]) reply(ctx, i18n_fmt("advMode.setCommand.success", command));
+}
+
+static void cmd_apply_block(CmdData *d, Game *g) {
+    command_block_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->x, d->y, d->z, d->command.text,
+                        d->track_output, d->mode, d->conditional, d->automatic, game_reply, g);
 }
 
 /* the vanilla server's MC|AdvCmd handler for a command block minecart: the cart's CommandBlockBaseLogic gets the new
  * command and trackOutput (and loses LastOutput when tracking is off), in place */
-static void cmd_apply_minecart(CmdData *d, Game *g) {
-    World *w = g->world;
-    if (!can_use_command_block(g)) { game_chat(g, "%s", i18n("advMode.notAllowed")); return; }
-    Entity *e = world_entity_by_id(w, d->entity_id);
+void command_minecart_apply(World *w, Player *p, int perm_ok, int entity_id, const char *command, int track_output,
+                            void (*reply)(void *ctx, const char *text), void *ctx) {
+    if (!w) return;
+    if (!player_can_edit_command_blocks(p, perm_ok)) { reply(ctx, i18n("advMode.notAllowed")); return; }
+    Entity *e = world_entity_by_id(w, entity_id);
     Nbt *t = e ? minecart_command_nbt(e) : NULL;
     if (!t) return;
-    nbt_set_string(t, "Command", d->command.text);
-    nbt_set_int(t, TAG_BYTE, "TrackOutput", d->track_output);
-    if (!d->track_output) nbt_remove(t, "LastOutput");
-    game_chat(g, "%s", i18n_fmt("advMode.setCommand.success", d->command.text));
+    nbt_set_string(t, "Command", command);
+    nbt_set_int(t, TAG_BYTE, "TrackOutput", track_output);
+    if (!track_output) nbt_remove(t, "LastOutput");
+    reply(ctx, i18n_fmt("advMode.setCommand.success", command));
+}
+
+static void cmd_apply_minecart(CmdData *d, Game *g) {
+    command_minecart_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->entity_id, d->command.text,
+                           d->track_output, game_reply, g);
 }
 
 static void cmd_send_block_payload(CmdData *d) {   /* CPacketCustomPayload "MC|AutoCmd" */
@@ -389,17 +403,17 @@ static int illegal_structure_char(uint32_t c) {
 }
 
 /* TileEntityStructure.readFromNBT, with the constructor defaults for a tile that was never written */
-static void struct_read(StructTile *st, Game *g, int x, int y, int z) {
+static void struct_read_w(StructTile *st, World *w, int x, int y, int z) {
     memset(st, 0, sizeof *st);
     st->pos[1] = 1;
     st->mode = SM_DATA;
     st->ignore_entities = 1;
     st->show_bb = 1;
     st->integrity = 1.0f;
-    Nbt *t = g->world ? tile_get(g->world, x, y, z) : NULL;
+    Nbt *t = w ? tile_get(w, x, y, z) : NULL;
     if (!t || !nbt_get(t, "mode")) {
         /* a fresh tile: the block state carries the mode it was placed with */
-        int id, meta = g->world ? block_state_to_legacy(world_get_state(g->world, x, y, z), &id) : 3;
+        int id, meta = w ? block_state_to_legacy(world_get_state(w, x, y, z), &id) : 3;
         st->mode = meta >= 0 && meta < 4 ? meta : SM_DATA;
         if (!t) return;
     }
@@ -447,17 +461,19 @@ static void struct_write(const StructTile *st, Nbt *t) {
     nbt_set_int(t, TAG_LONG, "seed", st->seed);
 }
 
+static void struct_read(StructTile *st, Game *g, int x, int y, int z) { struct_read_w(st, g->world, x, y, z); }
+
 /* TileEntityStructure.setMode: the block state follows the mode (flag 2) */
-static void struct_set_block_mode(Game *g, int x, int y, int z, int mode) {
-    if (!g->world || net_active()) return;   /* on a server this only changes the client copy of the block */
+static void struct_set_block_mode_w(World *w, int x, int y, int z, int mode) {
+    if (!w) return;
     int id;
-    block_state_to_legacy(world_get_state(g->world, x, y, z), &id);
+    block_state_to_legacy(world_get_state(w, x, y, z), &id);
     if (id != ID_STRUCTURE_BLOCK) return;
-    Nbt *keep = tile_get(g->world, x, y, z);
+    Nbt *keep = tile_get(w, x, y, z);
     keep = keep ? nbt_clone(keep) : NULL;
-    world_set_state(g->world, x, y, z, block_state_from_legacy(ID_STRUCTURE_BLOCK, mode), 2);
+    world_set_state(w, x, y, z, block_state_from_legacy(ID_STRUCTURE_BLOCK, mode), 2);
     if (keep) {   /* the same block id keeps its tile; restore it anyway in case the world dropped it */
-        Nbt *t = tile_get_or_create(g->world, x, y, z);
+        Nbt *t = tile_get_or_create(w, x, y, z);
         if (t && !nbt_get(t, "mode")) {
             for (int i = 0; i < keep->count; i++) {
                 const Nbt *c = keep->children[i];
@@ -468,6 +484,11 @@ static void struct_set_block_mode(Game *g, int x, int y, int z, int mode) {
         }
         nbt_free(keep);
     }
+}
+
+static void struct_set_block_mode(Game *g, int x, int y, int z, int mode) {
+    if (net_active()) return;   /* on a server this only changes the client copy of the block */
+    struct_set_block_mode_w(g->world, x, y, z, mode);
 }
 
 /* DecimalFormat("0.0###") */
@@ -651,40 +672,50 @@ static int struct_send(StructData *d, Game *g, int action) {
         buf_free(&b);
         return 1;
     }
-    /* NetHandlerPlayServer "MC|Struct" */
-    World *w = g->world;
-    if (!w || !can_use_command_block(g)) return 1;
+    structure_block_apply(g->world, g->player, g->world && g->world->info.allow_commands, d->x, d->y, d->z, action,
+                          MODE_NAMES[d->tile.mode], d->f[F_NAME].text, pos, size, MIRROR_NAMES[d->tile.mirror],
+                          ROT_NAMES[d->tile.rotation], d->f[F_DATA].text, d->tile.ignore_entities, d->tile.show_air,
+                          d->tile.show_bb, integrity, seed, game_reply, g);
+    return 1;
+}
+
+/* NetHandlerPlayServer "MC|Struct" on world w for player p: the tile takes the sent values (the names are the
+ * enum constants' names, as the payload carries them) and actions 2..4 save, load or detect the size */
+void structure_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z, int action, const char *mode,
+                           const char *name, const int pos[3], const int size[3], const char *mirror, const char *rotation,
+                           const char *metadata, int ignore_entities, int show_air, int show_bb, float integrity, int64_t seed,
+                           void (*reply)(void *ctx, const char *text), void *ctx) {
+    if (!w || !player_can_edit_command_blocks(p, perm_ok)) return;
     int id;
-    block_state_to_legacy(world_get_state(w, d->x, d->y, d->z), &id);
-    Nbt *t = id == ID_STRUCTURE_BLOCK ? tile_get_or_create(w, d->x, d->y, d->z) : NULL;
-    if (!t) return 1;
+    block_state_to_legacy(world_get_state(w, x, y, z), &id);
+    Nbt *t = id == ID_STRUCTURE_BLOCK ? tile_get_or_create(w, x, y, z) : NULL;
+    if (!t) return;
     StructTile st;
-    struct_read(&st, g, d->x, d->y, d->z);
-    st.mode = d->tile.mode;
-    snprintf(st.name, sizeof st.name, "%s", d->f[F_NAME].text);
-    for (char *p = st.name; *p; p++) if (illegal_structure_char((unsigned char)*p)) *p = '_';
+    struct_read_w(&st, w, x, y, z);
+    st.mode = find_name(MODE_NAMES, 4, mode, st.mode);
+    snprintf(st.name, sizeof st.name, "%s", name);
+    for (char *q = st.name; *q; q++) if (illegal_structure_char((unsigned char)*q)) *q = '_';
     for (int i = 0; i < 3; i++) { st.pos[i] = clampi_(pos[i], -32, 32); st.size[i] = clampi_(size[i], 0, 32); }
-    st.mirror = d->tile.mirror;
-    st.rotation = d->tile.rotation;
-    snprintf(st.metadata, sizeof st.metadata, "%s", d->f[F_DATA].text);
-    st.ignore_entities = d->tile.ignore_entities;
-    st.show_air = d->tile.show_air;
-    st.show_bb = d->tile.show_bb;
+    st.mirror = find_name(MIRROR_NAMES, 3, mirror, st.mirror);
+    st.rotation = find_name(ROT_NAMES, 4, rotation, st.rotation);
+    snprintf(st.metadata, sizeof st.metadata, "%s", metadata);
+    st.ignore_entities = ignore_entities;
+    st.show_air = show_air;
+    st.show_bb = show_bb;
     st.integrity = integrity < 0.0f ? 0.0f : integrity > 1.0f ? 1.0f : integrity;
     st.seed = seed;
     struct_write(&st, t);
-    struct_set_block_mode(g, d->x, d->y, d->z, st.mode);
+    struct_set_block_mode_w(w, x, y, z, st.mode);
     if (action >= 2 && action <= 4) {
-        int r = g_structure_block_action ? g_structure_block_action(w, d->x, d->y, d->z, action) : 0;
+        int r = g_structure_block_action ? g_structure_block_action(w, x, y, z, action) : 0;
         const char *key;
         if (action == 2) key = r > 0 ? "structure_block.save_success" : "structure_block.save_failure";
         else if (action == 3) key = r > 0 ? "structure_block.load_success" : r < 0 ? "structure_block.load_prepare" : "structure_block.load_not_found";
         else key = r > 0 ? "structure_block.size_success" : "structure_block.size_failure";
-        if (action == 4 && r <= 0) game_chat(g, "%s", i18n(key));
-        else game_chat(g, "%s", i18n_fmt(key, st.name));
+        if (action == 4 && r <= 0) reply(ctx, i18n(key));
+        else reply(ctx, i18n_fmt(key, st.name));
     }
-    mark_tile_dirty(w, d->x, d->z);
-    return 1;
+    mark_tile_dirty(w, x, z);
 }
 
 static void struct_restore(StructData *d, Game *g) {   /* Cancel: the tile gets its original live values back */

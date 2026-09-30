@@ -60,7 +60,7 @@ public final class ObjectHolders {
 
     public static void apply() {
         for (Ref r : REFS) {
-            IForgeRegistry<?> reg = RegistryManager.registryFor(r.field.getType());
+            IForgeRegistry<?> reg = Compat.registryFor(r.field.getType());
             if (reg == null) continue;
             Object v = reg.containsKey(r.name) ? reg.getValue(r.name) : null;
             if (v == null) continue;

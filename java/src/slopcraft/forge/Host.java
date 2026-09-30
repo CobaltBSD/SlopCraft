@@ -10,8 +10,16 @@ import net.minecraftforge.fml.common.ModContainer;
 public final class Host {
     private Host() {}
     static File gameDir, configDir, root;
-    /* FMLCommonHandler.getEffectiveSide: true while server-side logic runs */
-    public static boolean logicalServer;
+    /* FMLCommonHandler.getEffectiveSide, per thread as Forge's is (it asks which thread it is on): true while
+     * server-side logic runs. The engine's callbacks set it around the Java they call; a thread that has not is the
+     * client when it is the game's own thread (the one that booted the layer) and the server otherwise - the
+     * integrated server's thread. One flag for both would let the server thread's side leak into the client's in
+     * the middle of a call (IndustrialCraft's client tile entities then think they are the server's). */
+    private static volatile Thread clientThread;
+    private static final ThreadLocal<boolean[]> SIDE =
+        ThreadLocal.withInitial(() -> new boolean[] { clientThread != null && Thread.currentThread() != clientThread });
+    public static boolean logicalServer() { return SIDE.get()[0]; }
+    public static void setLogicalServer(boolean server) { SIDE.get()[0] = server; }
     private static final Set<String> reported = new HashSet<>();
 
     public static File gameDir() { return gameDir; }
@@ -61,10 +69,15 @@ public final class Host {
     /** Discovers and constructs the mods in <gameDir>/mods and runs pre-initialisation plus the registry events.
      *  Returns the number of mods loaded (0: nothing to do). */
     public static int boot(String gameDirPath, String rootPath) {
+        clientThread = Thread.currentThread();
         try {
             gameDir = new File(gameDirPath);
             root = new File(rootPath);
             configDir = new File(gameDir, "config");
+            // the mods' access transformers (FMLAT), before vanilla's classes are defined: the full shim has them
+            try { Class.forName("slopcraft.forge.ModAccessTransformer").getMethod("install", File.class).invoke(null, new File(gameDir, "mods")); }
+            catch (ClassNotFoundException e) { /* the loader-only shim */ }
+            catch (Throwable t) { log(1, "forge: mod access transformers: " + t); }
             Registrar.importVanilla();
             int n = ModLoader.discover(new File(gameDir, "mods"));
             if (n == 0) return 0;
@@ -81,6 +94,10 @@ public final class Host {
 
     /** After the resource reload (models, textures, sounds): init, IMC, postInit, load complete. */
     public static void finishLoading() {
+        // the full shim's resource reload listeners (IReloadableResourceManager), before init as in vanilla
+        try { Class.forName("slopcraft.forge.client.SCResourceManager").getMethod("reloadIfNeeded").invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim has none */ }
+        catch (Throwable t) { log(1, "forge: resource reload listeners: " + t); }
         try { ModLoader.finish(); } catch (Throwable t) { log(1, "forge: mod initialisation failed"); logThrowable(t); }
     }
 

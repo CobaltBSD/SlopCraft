@@ -174,6 +174,8 @@ NetMutex  *net_mutex_new(void);
 void       net_mutex_lock(NetMutex *m);
 void       net_mutex_unlock(NetMutex *m);
 void       net_mutex_free(NetMutex *m);
+int        net_mutex_trylock(NetMutex *m);                            /* 1 when it was taken */
+double     net_thread_cpu_seconds(void);                              /* CPU time of the calling thread */
 void       net_sleep_ms(int ms);
 double     net_time(void);                                            /* seconds, monotonic */
 
@@ -431,6 +433,8 @@ typedef struct NetClient {
      * tell the two apart - leaving the world goes to the main menu, not to the server list. */
     int local;
     char username[17];
+    uint8_t uuid[16];          /* LoginSuccess: the profile the server assigned, the local player entity's UUID */
+    int have_uuid;
     char status[256];          /* GuiConnecting message */
     double state_time, last_packet_time;
     char server_brand[64];
@@ -453,6 +457,10 @@ typedef struct NetClient {
     char window_title[256];
     int window_slot_count, window_entity_id;
     ItemStack window_items[NET_MAX_WINDOW_SLOTS];
+    /* a Forge window (FML's OpenGui): its slots' layout, as the mod's client Container gives it - >= 0 one of the
+     * window's own slots, < 0 the player's inventory slot -1 - layout[i]; 0 slots = a vanilla window's layout */
+    int window_layout[NET_MAX_WINDOW_SLOTS];
+    int window_layout_count;
     int window_item_count;
     int window_props[16];
     short action_number;
@@ -528,6 +536,8 @@ typedef struct NetHooks {
     void (*resources_reloaded)(Game *g);
 } NetHooks;
 extern NetHooks g_net_hooks;
+/* FML's OpenGui (a Forge mod's screen); the Forge layer sets it, NULL without one */
+extern void (*g_net_forge_open_gui)(Game *g, int window_id, const char *mod, int gui_id, int x, int y, int z);
 
 /* Starts connecting without any GUI (tests use this directly). */
 int  net_client_start(Game *g, const char *host, int port, const char *username);

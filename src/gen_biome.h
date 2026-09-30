@@ -19,6 +19,12 @@ void gen_biome_set_colormaps(const uint8_t *grass_rgba256, const uint8_t *foliag
 int gen_biome_grass_color(int id, int x, int y, int z);   /* Biome.getGrassColorAtPos -> 0xRRGGBB */
 int gen_biome_foliage_color(int id, int x, int y, int z); /* Biome.getFoliageColorAtPos -> 0xRRGGBB */
 int gen_biome_water_color(int id);                        /* Biome.getWaterColor -> 0xRRGGBB */
+/* A mod's biome (a Forge mod's, at the id Forge's registry gave it - never a vanilla one's): what the client and the
+ * weather read of it - its name, climate and colours. grass/foliage -1 for the colour maps' colour at its climate,
+ * else that colour everywhere (a biome that overrides getGrassColorAtPos with a constant). It is not a biome vanilla's
+ * generator can pick; only a mod's own generator writes its id into chunks. */
+void gen_biome_register_mod(int id, const char *name, float temperature, float rainfall, int water_color,
+                            int grass, int foliage, int snow, int rain);
 
 /* ================================================================== internal API */
 struct World;
@@ -127,6 +133,8 @@ extern GenBiome gen_biomes[256];
 void gen_biomes_init(void);        /* idempotent */
 static inline int biome_valid(int id) { return id >= 0 && id < 256 && gen_biomes[id].valid; }
 static inline GenBiome *biome_get(int id) { return biome_valid(id) ? &gen_biomes[id] : 0; }
+int gen_biome_is_mod(int id);                          /* a biome a mod registered (gen_biome_register_mod) */
+int gw_biome_any(struct World *w, int x, int z);       /* gw_biome, a mod's biome included (World.getBiome for a mod) */
 int biome_temp_category(int id);
 int biome_is_oceanic(int id);                         /* GenLayer.isBiomeOceanic */
 int biome_equal_or_mesa_plateau(int a, int b);        /* GenLayer.biomesEqualOrMesaPlateau */
@@ -206,6 +214,7 @@ int gen_light_value(int id);                 /* Block.getLightValue */
 int gen_full_block(int id);                  /* IBlockState.isFullBlock (Block.fullBlock) */
 int gen_is_full_cube(int id, int meta);      /* Block.isFullCube / isNormalCube approximation */
 int gen_face_up_solid(int id, int meta);     /* getBlockFaceShape(UP) == SOLID */
+int gen_is_wood(int id);                     /* Forge's Block.isWood of a mod's block (vanilla logs: by id) */
 
 /* ---- world access used during population (gen.c) ---- */
 uint16_t gw_get(struct World *w, int x, int y, int z);               /* loads/generates the chunk like World.getBlockState */
@@ -263,7 +272,7 @@ void gen_settings_defaults(GenSettings *s);
 /* ChunkGeneratorSettings.Factory.jsonToFactory (defaults on empty / invalid JSON). Returns 1 if a JSON object was parsed. */
 int gen_settings_parse(GenSettings *s, const char *json);
 
-enum { GEN_OVERWORLD, GEN_FLAT, GEN_HELL, GEN_END, GEN_DEBUG };
+enum { GEN_OVERWORLD, GEN_FLAT, GEN_HELL, GEN_END, GEN_DEBUG, GEN_MOD };
 enum { WT_DEFAULT = 0, WT_LARGE_BIOMES = 1, WT_AMPLIFIED = 2, WT_CUSTOMIZED = 3, WT_DEFAULT_1_1 = 4, WT_FLAT = 5, WT_DEBUG = 6 };
 
 typedef struct FlatGen FlatGen;
@@ -279,6 +288,7 @@ typedef struct StructGen StructGen;
  * fields whose rebuild deliberately depends on the PREVIOUS worldSeed the instance saw. */
 typedef struct { uint16_t top, filler; } BiomeSurface;
 typedef struct MesaState MesaState;
+typedef struct GenPool GenPool;
 
 struct ChunkGenerator {
     int kind, world_type, dimension, map_features;
@@ -300,11 +310,85 @@ struct ChunkGenerator {
     int spawn_x, spawn_y, spawn_z;  /* World.getSpawnPoint (used by the void biome decorator) */
     BiomeSurface surf[256];         /* per-instance Biome.topBlock / fillerBlock (see above) */
     MesaState *mesa[256];           /* per-instance BiomeMesa state, allocated on first use of that biome */
+    char *mod_generator;            /* GEN_MOD: the mod generator's name (mods.h, MOD_GEN_CUSTOM) */
+    /* gen_pool.c: terrain generated ahead on worker threads, each with an instance made from the same arguments */
+    char *create_name;              /* gen_create's generator_name and dimension, for those instances */
+    int create_dimension;
+    GenPool *pool;                  /* NULL until the first gen_prefetch */
+    int pool_failed;                /* no workers (SC_GEN_WORKERS=0, one core, a generator the pool cannot run) */
+    int track_surf;                 /* a worker's instance: record which surf[] entries generation writes */
+    int pool_has_sky;               /* the World's sky light, for gen_pool_light_fn */
+    uint8_t surf_touched[256];
+    struct World *world;            /* the server world it generates, once it has generated for one (Forge's events) */
+    /* InitMapGenEvent (gen.c gen_map_gens): the map generators a Forge handler replaced (1 << MT_*), asked once */
+    unsigned java_map_gens;
+    int map_gens_asked;
 };
+
+/* ---- Forge's terrain events (gen.c; the Forge layer, forge_ext.c, posts them) ----
+ * Forge 1.12.2 patches vanilla's generators to post these at fixed points, and a handler may deny a feature, draw
+ * from the generator's Random, change the primer or replace a map generator. The engine's generators post them at
+ * the same points. g_gen_event_mask says which have a handler at all (it is refreshed when a chunk is generated or
+ * populated); without the Forge layer, or with no handler, an event point costs one test and nothing else. */
+enum { GEV_POP_PRE, GEV_POP_POST, GEV_POPULATE, GEV_DEC_PRE, GEV_DEC_POST, GEV_DECORATE, GEV_ORE_PRE, GEV_ORE_POST,
+       GEV_ORE, GEV_REPLACE_BIOME_BLOCKS, GEV_INIT_NOISE_FIELD, GEV_SAPLING, GEV_INIT_MAPGEN, GEV_GRASS_COLOR,
+       GEV_FOLIAGE_COLOR, GEV_WATER_COLOR };
+/* PopulateChunkEvent.Populate.EventType, DecorateBiomeEvent.Decorate.EventType, OreGenEvent.GenerateMinable.EventType
+ * and InitMapGenEvent.EventType, by ordinal */
+enum { EVP_DUNGEON, EVP_FIRE, EVP_GLOWSTONE, EVP_ICE, EVP_LAKE, EVP_LAVA, EVP_NETHER_LAVA, EVP_NETHER_LAVA2, EVP_NETHER_MAGMA,
+       EVP_ANIMALS };
+enum { EVD_BIG_SHROOM, EVD_CACTUS, EVD_CLAY, EVD_DEAD_BUSH, EVD_DESERT_WELL, EVD_LILYPAD, EVD_FLOWERS, EVD_FOSSIL, EVD_GRASS,
+       EVD_ICE, EVD_LAKE_WATER, EVD_LAKE_LAVA, EVD_PUMPKIN, EVD_REED, EVD_ROCK, EVD_SAND, EVD_SAND_PASS2, EVD_SHROOM, EVD_TREE };
+enum { EVO_COAL, EVO_DIAMOND, EVO_DIRT, EVO_GOLD, EVO_GRAVEL, EVO_IRON, EVO_LAPIS, EVO_REDSTONE, EVO_QUARTZ, EVO_DIORITE,
+       EVO_GRANITE, EVO_ANDESITE, EVO_EMERALD, EVO_SILVERFISH };
+enum { EVM_CAVE, EVM_MINESHAFT, EVM_NETHER_BRIDGE, EVM_NETHER_CAVE, EVM_RAVINE, EVM_SCATTERED_FEATURE, EVM_STRONGHOLD,
+       EVM_VILLAGE, EVM_OCEAN_MONUMENT, EVM_WOODLAND_MANSION, EVM_END_CITY };
+
+extern volatile unsigned g_gen_event_mask;
+extern unsigned (*g_gen_event_mask_hook)(void);
+/* an event around a feature: 1 = go ahead, 0 = a handler denied it. flag: hasVillageGenerated (populate events) or
+ * "(x, y, z) is the placement position" (Decorate); a0, a1: an ore's legacy state and size | predicate << 16 */
+extern int (*g_gen_event_hook)(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z,
+                               int flag, int a0, int a1);
+/* ReplaceBiomeBlocks: the handlers see and may change the primer; 0 when they denied the surface pass */
+extern int (*g_gen_replace_biome_blocks_hook)(struct World *w, int cx, int cz, Primer *p);
+/* InitNoiseField: 1 when a handler denied the computation and field[] holds what it left */
+extern int (*g_gen_init_noise_field_hook)(struct World *w, double *field, int n, int x, int y, int z, int sx, int sy, int sz);
+/* InitMapGenEvent for a generator of the given kind (GEN_*): the MT_* a handler replaced, as bits */
+extern unsigned (*g_gen_map_gens_hook)(struct World *w, int kind);
+/* a replaced carver (EVM_CAVE, EVM_RAVINE, EVM_NETHER_CAVE) run on the primer */
+extern void (*g_gen_map_gen_carve_hook)(struct World *w, int type, int cx, int cz, Primer *p);
+/* a replaced structure: op 0 generate, 1 generateStructure, 2 nearest (flag findUnexplored; *ox, *oy, *oz),
+ * 3 isInsideStructure, 4 isPositionInStructure, 5 isSwampHut; the result */
+extern int (*g_gen_map_gen_structure_hook)(struct World *w, int type, int op, JRandom *r, int cx, int cz, int x, int y,
+                                           int z, int flag, int *ox, int *oy, int *oz);
+/* forge.cfg fixVanillaCascading (the Nether's second lava pass and the mountains' emeralds move by 8) */
+extern int g_gen_fix_vanilla_cascading;
+
+int gen_event_post(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z, int flag, int a0, int a1);
+static inline int gen_ev(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z, int flag) {
+    return !(g_gen_event_mask & (1u << ev)) ? 1 : gen_event_post(ev, type, w, r, cx, cz, x, y, z, flag, 0, 0);
+}
+/* OreGenEvent.GenerateMinable for one of the decorator's ores, at the chunk's corner */
+static inline int gen_ore_ev(int type, struct World *w, JRandom *r, int bx, int bz, uint16_t ore, int size, int predicate) {
+    return !(g_gen_event_mask & (1u << GEV_ORE)) ? 1
+         : gen_event_post(GEV_ORE, type, w, r, bx >> 4, bz >> 4, bx, 0, bz, 0, ore, size | predicate << 16);
+}
+void gen_events_refresh(void);                                  /* re-reads g_gen_event_mask */
+int  gen_events_need_inline(ChunkGenerator *g);                 /* no generation pool while this is 1 */
+/* BiomeEvent.GetGrassColor / GetFoliageColor / GetWaterColor (ev GEV_*_COLOR): the colour the handlers make of
+ * vanilla's; called from the chunk mesher's threads too. NULL without the Forge layer. */
+extern int (*g_biome_color_hook)(int ev, int biome, int original);
+unsigned gen_map_gens(ChunkGenerator *g, struct World *w);      /* the replaced MT_* of g (InitMapGenEvent, once) */
 
 
 /* gen.c */
 struct Chunk *gen_chunk_from_primer(const Primer *p, int cx, int cz);
+struct Chunk *gen_generate_chunk_direct(ChunkGenerator *g, struct World *w, int cx, int cz);   /* without the pool */
+
+/* gen_pool.c */
+struct Chunk *gen_pool_take(ChunkGenerator *g, int cx, int cz);
+void gen_pool_free(ChunkGenerator *g);
 int gen_provider_biome(ChunkGenerator *g, int x, int z);                        /* BiomeProvider.getBiome */
 void gen_provider_biomes_for_generation(ChunkGenerator *g, int x, int z, int w, int h, int *out); /* getBiomesForGeneration */
 void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out);              /* getBiomes (block res) */

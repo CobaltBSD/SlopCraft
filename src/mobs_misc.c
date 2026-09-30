@@ -8,6 +8,7 @@
 #include "audio.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
 #include "crafting.h"     /* loot_fill_slots: EntityMinecartContainer.addLoot */
+#include "tile_tick.h"    /* the mods' item handlers (a hopper minecart pulls from a Forge machine) */
 
 void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 void player_open_container(Entity *e, World *w, int x, int y, int z, int kind);   /* glue.c */
@@ -810,8 +811,12 @@ static void boat_tick(Entity *e) {
         entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
     }
     d->last_yd = motion_y_before;
-    /* updateFallState */
-    if (!e->riding) {
+    /* updateFallState: a mod's boat that has its own (IndustrialCraft's carbon boat never breaks on a fall) */
+    float mod_fall;
+    if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_fall_hook &&
+        g_mods_entity_fall_hook(e, motion_y_before, e->onGround, &mod_fall))
+        e->fallDistance = mod_fall;
+    else if (!e->riding) {
         if (e->onGround) {
             if (e->fallDistance > 3.0f && d->status == BS_ON_LAND && !was_on_ground && !w->is_remote) {
                 entity_set_dead(e);
@@ -933,6 +938,7 @@ static int boat_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "boat.paddle_right_moving")) { *o = d->paddle_state[1]; return 1; }
     if (!strcmp(k, "boat.time_since_hit")) { *o = d->time_since_hit; return 1; }
     if (!strcmp(k, "boat.forward_direction")) { *o = d->forward_dir; return 1; }
+    if (!strcmp(k, "boat.status")) { *o = d->status; return 1; }   /* EntityBoat.Status: 0 in water .. 3 on land, 4 in air */
     return 0;
 }
 static int boat_get_float(const Entity *e, const char *k, float *o) {
@@ -1411,11 +1417,41 @@ static void hopper_tile_items_save(Nbt *t, const ItemStack *in, int per) {
     nbt_add(t, l);
 }
 
+/* VanillaInventoryCodeHooks.extractHook(IHopper), which TileEntityHopper.pullItems asks first: a tile entity above
+ * with an item handler on its DOWN side (a Forge machine's IItemHandler, a Lua mod's tile entity with items) gives
+ * the first item one of the cart's five slots has room for. -1 when there is no such handler (vanilla's code runs). */
+static int cart_hopper_pull_mod(Entity *e, World *w, int x, int y, int z) {
+    int n = g_mods_tile_item_slots_hook && g_mods_tile_item_extract_hook ? g_mods_tile_item_slots_hook(w, x, y, z, FACE_DOWN) : -1;
+    if (n < 0) return -1;
+    minecart_add_loot(e, NULL);   /* getStackInSlot on the cart */
+    CartData *d = CAD(e);
+    for (int i = 0; i < n; i++) {
+        ItemStack got = stack_make(0, 0, 0);
+        g_mods_tile_item_extract_hook(w, x, y, z, FACE_DOWN, i, 1, 1, &got);
+        if (stack_empty(&got)) { stack_free(&got); continue; }
+        for (int j = 0; j < 5; j++) {
+            ItemStack *dst = &d->items[j];
+            /* isItemValidForSlot, then an empty slot or one the item stacks onto below both limits */
+            if (!stack_empty(dst) && !(dst->count < stack_max_size(dst) && dst->count < 64 && stack_can_merge(dst, &got))) continue;
+            stack_free(&got);
+            g_mods_tile_item_extract_hook(w, x, y, z, FACE_DOWN, i, 1, 0, &got);
+            if (stack_empty(&got)) { stack_free(&got); return 0; }
+            if (stack_empty(dst)) { stack_free(dst); *dst = got; }
+            else { dst->count++; stack_free(&got); }
+            return 1;
+        }
+        stack_free(&got);
+    }
+    return 0;
+}
+
 /* TileEntityHopper.pullItems: moves ONE item from the first extractable non-empty slot above into the cart. */
 static int cart_hopper_pull(Entity *e) {
     World *w = e->world;
     int x = floor_i(e->posX), y = floor_i(e->posY + 0.5) + 1, z = floor_i(e->posZ);
     if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
+    int modded = cart_hopper_pull_mod(e, w, x, y, z);
+    if (modded >= 0) return modded;
     int block_id = BS_ID(world_get_state(w, x, y, z));
     int pos[2][3] = {{0, 0, 0}, {0, 0, 0}}, ntile = 0, per = 0, allowed[54], nallowed = 0;
     if (!hopper_source_slots(w, x, y, z, pos, &ntile, &per, allowed, &nallowed)) return 0;
@@ -1756,16 +1792,16 @@ static int cart_interact(Entity *e, Entity *player, int hand) {
  * dropped by processClickWindow's spectator branch, and openInventory/closeInventory are no-ops on a cart anyway.
  * Returns 1 when the interaction was handled. */
 const char *i18n(const char *key);
-void player_send_status_message(Entity *e, const char *msg, int action_bar);
+void player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
 int minecart_spectator_open(Entity *e, Entity *player) {
     if (!e || !e->data || !e->type || e->isDead || e->kind != ENT_VEHICLE) return 0;
     if (!strstr(entity_type_name(e), "minecart")) return 0;
     CartData *d = CAD(e);
     if (d->mtype != MC_CHEST && d->mtype != MC_HOPPER) return 0;
     if (d->loot_table[0]) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n("container.spectatorCantOpen"));
-        player_send_status_message(player, msg, 1);   /* sendStatusMessage(.., true): the action bar */
+        /* sendStatusMessage(new TextComponentTranslation("container.spectatorCantOpen") in red, true): the action
+         * bar; a served player gets the translation component (server_window.c). */
+        player_send_status_key(player, "container.spectatorCantOpen", "red", 1);
         return 1;
     }
     player_open_container(player, e->world, e->id, 0, 0,
@@ -2372,22 +2408,19 @@ static void stand_swap(Entity *e, Entity *player, int slot, ItemStack *held) {
     living_set_slot(e, slot, *held);   /* setItemStackToSlot(slot, held) */
     *held = old;                       /* player.setHeldItem(hand, old) */
 }
-/* EntityArmorStand.applyPlayerInteraction (the hit point comes from the player's look ray). 1 SUCCESS, 0 PASS / FAIL.
+/* EntityArmorStand.applyPlayerInteraction, reached by CPacketUseEntity INTERACT_AT only (the stand has no
+ * processInitialInteract: the INTERACT that follows a PASS is the name tag's interactWithEntity). hit is the packet's
+ * hit vector, relative to the stand's position. 1 SUCCESS, 0 PASS / FAIL.
  * audit: DisabledSlots was tested against the EQ_* order and its +8 / +16 bits were ignored, a name tag was swallowed,
  * an empty hand picked the off hand when the main hand was empty, and the small stand used the large heights */
-static int stand_interact(Entity *e, Entity *player, int hand) {
+static int stand_interact(Entity *e, Entity *player, Vec3d hit, int hand) {
     StandData *d = STD(e);
     ItemStack *held = living_slot(player, hand ? EQ_OFFHAND : EQ_MAINHAND);
     if (d->marker || (!stack_empty(held) && held->id == 421)) return 0;             /* PASS: name tags name it */
     if (e->world->is_remote || (player->player && player->player->game_type == 3)) return 1;
     int item_slot = living_slot_for_item(held);
     if (stack_empty(held)) {
-        Vec3d from = entity_eye_pos(player, 1.0f), look = entity_look(player, 1.0f);
-        Vec3d to = v3d_add(from, v3d_scale(look, 5.0));
-        Vec3d hv; Facing f;
-        double hy = 0.0;
-        if (aabb_intercept(e->bb, from, to, &hv, &f)) hy = hv.y - e->posY;
-        int clicked = stand_clicked_slot(e, hy);
+        int clicked = stand_clicked_slot(e, hit.y);
         int slot = stand_disabled(d, clicked) ? item_slot : clicked;
         if (!stack_empty(living_slot(e, slot))) stand_swap(e, player, slot, held);
     } else {
@@ -2514,7 +2547,7 @@ static int stand_set_float(Entity *e, const char *k, float v) {
     return 0;
 }
 const EntityVT ARMOR_STAND_VT = {
-    .construct = stand_construct, .tick = stand_tick, .attack_from = stand_attack_from, .process_interact = stand_interact,
+    .construct = stand_construct, .tick = stand_tick, .attack_from = stand_attack_from, .apply_player_interaction = stand_interact,
     .read_nbt = stand_read, .write_nbt = stand_write, .get_int = stand_get_int, .get_float = stand_get_float, .set_int = stand_set_int, .set_float = stand_set_float,
     .can_be_pushed = stand_pushable, .can_be_collided_with = stand_collidable, .apply_collision = stand_no_collide,
     .hurt_sound = stand_hurt, .death_sound = stand_death, .fall = stand_fall, .is_potion_applicable = stand_potion_ok,
@@ -2814,6 +2847,10 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
     int id = stack->id;
     if (id == 383) {   /* spawn egg: ItemMonsterPlacer.onItemUse */
         if (BS_ID(world_get_state(w, x, y, z)) == 52) return 0;   /* spawner tile entities are owned by blocks_containers.c */
+        /* "if (worldIn.isRemote) return SUCCESS": the mob is the server's, and reaches a client as SPacketSpawnMob.
+         * The same holds for every entity item below - each spawns only when !worldIn.isRemote - so a client world
+         * gets the checks and the used-up item but never an entity of its own that the server does not have. */
+        if (w->is_remote) return 1;
         int px = x + FACE_OFF[face][0], py = y + FACE_OFF[face][1], pz = z + FACE_OFF[face][2];
         if (!player_can_edit(player, px, py, pz, face, stack)) return -1;
         const Nbt *et = stack->tag ? nbt_get(stack->tag, "EntityTag") : NULL;
@@ -2865,7 +2902,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
     if (id == 420) {   /* ItemLead.onItemUse: fences only */
         int bid = BS_ID(world_get_state(w, x, y, z));
         if (!(bid == ID_FENCE || bid == ID_NETHER_BRICK_FENCE || (bid >= 188 && bid <= 192))) return 0;
-        leash_attach_to_fence(player, w, x, y, z);
+        if (!w->is_remote) leash_attach_to_fence(player, w, x, y, z);
         return 1;
     }
     if (id == 328 || id == 342 || id == 343 || id == 407 || id == 408 || id == 422) {
@@ -2873,6 +2910,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         if (!is_rail(s)) return -1;
         int shape = rail_shape(s);
         double yo = shape >= 2 && shape <= 5 ? 0.5 : 0.0;
+        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
         Entity *c = minecart_create(w, id, x + 0.5, y + 0.0625 + yo, z + 0.5);
         if (!c) return -1;
         apply_custom_name_from_stack(c, stack);
@@ -2899,6 +2937,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         }
         hang_set_facing(e, face_to_hindex(face));
         if (!hang_valid_surface(e)) { entity_free(e); return -1; }
+        if (w->is_remote) { entity_free(e); shrink_unless_creative(player, stack); return 1; }
         entity_play_sound(e, id == 321 ? "entity.painting.place" : "entity.itemframe.place", 1.0f, 1.0f);
         world_add_entity(w, e);
         shrink_unless_creative(player, stack);
@@ -2911,6 +2950,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         if (!is_air_or_replaceable(w, px, py, pz) || !is_air_or_replaceable(w, px, py + 1, pz)) return -1;
         Entity *list[2];
         if (world_entities_in_aabb(w, NULL, aabb(px, py, pz, px + 1.0, py + 2.0, pz + 1.0), any_entity, NULL, list, 2) > 0) return -1;
+        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
         world_set_air(w, px, py, pz);
         world_set_air(w, px, py + 1, pz);
         Entity *e = entity_create_by_name(w, "armor_stand");
@@ -2931,6 +2971,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         if (!world_is_air(w, x, y + 1, z) || !world_is_air(w, x, y + 2, z)) return -1;
         Entity *list[2];
         if (world_entities_in_aabb(w, NULL, aabb(x, y + 1.0, z, x + 1.0, y + 3.0, z + 1.0), any_entity, NULL, list, 2) > 0) return -1;
+        if (w->is_remote) { shrink_unless_creative(player, stack); return 1; }
         Entity *c = entity_create_by_name(w, "ender_crystal");
         if (!c) return -1;
         entity_set_location_and_angles(c, x + 0.5, y + 1.0, z + 0.5, 0.0f, 0.0f);
@@ -2941,6 +2982,7 @@ int entity_item_use_on_block(World *w, Entity *player, ItemStack *stack, int han
         return 1;
     }
     if (id == 401) {
+        if (w->is_remote) return 1;
         Entity *f = firework_create(w, (double)((float)x + hx), (double)((float)y + hy), (double)((float)z + hz), stack);
         if (!f) return -1;
         world_add_entity(w, f);

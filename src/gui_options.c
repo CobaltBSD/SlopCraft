@@ -762,20 +762,15 @@ typedef struct { int is_category; const char *category; int key; } KeyRow;
 typedef struct {
     Widgets ws;
     ScrollList list;
-    KeyRow rows[KB_COUNT * 2];
+    KeyRow rows[KB_MAX * 2];
     int nrows;
     int max_label_width;
     int binding;            /* KeyBindId being changed or -1 */
-    Button change_btn[KB_COUNT], reset_btn[KB_COUNT];
+    Button change_btn[KB_MAX], reset_btn[KB_MAX];
     BackRef back;
 } ControlsData;
 
-static int category_order(const char *c) {
-    static const char *const ORDER[] = {"key.categories.movement", "key.categories.gameplay", "key.categories.inventory",
-                                        "key.categories.creative", "key.categories.multiplayer", "key.categories.ui", "key.categories.misc"};
-    for (int i = 0; i < 7; i++) if (!strcmp(c, ORDER[i])) return i + 1;
-    return 0;
-}
+static int category_order(const char *c) { return options_key_category_order(c); }
 
 static int keybind_cmp(const void *a, const void *b) {
     const KeyBinding *x = &g_options.keys[*(const int *)a], *y = &g_options.keys[*(const int *)b];
@@ -791,7 +786,7 @@ static int keybind_cmp(const void *a, const void *b) {
 static int key_conflicts(int k) {
     int code = g_options.keys[k].code;
     if (code == 0) return 0;
-    for (int i = 0; i < KB_COUNT; i++) if (i != k && g_options.keys[i].code == code) return 1;
+    for (int i = 0; i < g_options.key_count; i++) if (i != k && g_options.keys[i].code == code) return 1;
     return 0;
 }
 
@@ -829,13 +824,13 @@ static void controls_init(Screen *s, Game *g) {
     d->list.amount = amount;
     d->list.ctx = d;
     d->list.draw_entry = controls_draw_entry;
-    int order[KB_COUNT];
-    for (int i = 0; i < KB_COUNT; i++) order[i] = i;
-    qsort(order, KB_COUNT, sizeof(int), keybind_cmp);
+    int order[KB_MAX], nkeys = g_options.key_count;
+    for (int i = 0; i < nkeys; i++) order[i] = i;
+    qsort(order, (size_t)nkeys, sizeof(int), keybind_cmp);
     d->nrows = 0;
     d->max_label_width = 0;
     const char *cat = NULL;
-    for (int i = 0; i < KB_COUNT; i++) {
+    for (int i = 0; i < nkeys; i++) {
         KeyBinding *kb = &g_options.keys[order[i]];
         if (!cat || strcmp(cat, kb->category)) {
             cat = kb->category;
@@ -866,7 +861,7 @@ static void controls_draw(Screen *s, Game *g, int mx, int my, float partial) {
     sl_draw(&d->list, g, mx, my);
     font_draw_centered(i18n("controls.title"), s->width / 2, 8, 0xFFFFFF);
     int any = 0;
-    for (int i = 0; i < KB_COUNT; i++) if (g_options.keys[i].code != g_options.keys[i].default_code) any = 1;
+    for (int i = 0; i < g_options.key_count; i++) if (g_options.keys[i].code != g_options.keys[i].default_code) any = 1;
     Widget *reset = w_find(&d->ws, 201);
     if (reset) reset->s.b.enabled = any;
     ws_draw(g, &d->ws, mx, my);
@@ -903,7 +898,7 @@ static void controls_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         gui_save_options(g);
         game_display_screen(g, backref_screen(back));
     } else if (wd->s.b.id == 201) {
-        for (int i = 0; i < KB_COUNT; i++) g_options.keys[i].code = g_options.keys[i].default_code;
+        for (int i = 0; i < g_options.key_count; i++) g_options.keys[i].code = g_options.keys[i].default_code;
     } else if (wd->kind == W_OPTION) {
         opt_cycle(g, wd->opt);
         opt_label(wd->opt, wd->s.b.label, sizeof wd->s.b.label);

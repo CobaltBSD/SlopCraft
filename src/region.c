@@ -1,6 +1,7 @@
 /* region.c - Anvil region files (RegionFile / RegionFileCache), chunk <-> NBT (AnvilChunkLoader) and the chunk
  * writer thread (ThreadedFileIOBase). Unlike vanilla, files are only opened for writing when a chunk is actually
  * saved, so viewing a world never modifies it. */
+#include "mods.h"
 #include "world.h"
 #include "entity.h"
 #include <stdlib.h>
@@ -30,6 +31,11 @@ typedef struct RegionFile {
 
 static RegionFile *regions[MAX_OPEN_REGIONS];
 static int64_t use_clock;
+/* region files a region_chunk_exists found missing, so the next question about them costs no failed fopen; any
+ * region file created since clears it (files_lock) */
+#define MISSING_CACHE 16
+static char missing_paths[MISSING_CACHE][1100];
+static int missing_count, missing_next;
 
 static int32_t be32(const uint8_t *p) { return (int32_t)(((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]); }
 static void put_be32(uint8_t *p, int32_t v) {
@@ -85,6 +91,7 @@ void region_close_all(void) {
     region_flush();
     mutex_lock(&files_lock);
     for (int i = 0; i < MAX_OPEN_REGIONS; i++) { region_free(regions[i]); regions[i] = NULL; }
+    missing_count = 0;
     mutex_unlock(&files_lock);
 }
 
@@ -143,6 +150,7 @@ static RegionFile *region_get(const char *dir, int rx, int rz, int for_write) {
          * <world>/DIM-1/region is two levels deep and its parent does not exist either. */
         dir_create_all(dir);
         f = fopen(path, "w+b");
+        missing_count = 0;
     }
     if (!f) return NULL;
     if (free_slot < 0) { region_free(regions[lru]); regions[lru] = NULL; free_slot = lru; }
@@ -288,6 +296,32 @@ static uint8_t *queued_copy(const char *region_dir, int cx, int cz, size_t *len)
 }
 
 static Nbt *region_read_from_file(const char *region_dir, int cx, int cz);
+
+/* Whether a read of the chunk would find it - queued for saving, or in its region file's header - without reading
+ * it. The terrain generation pool (gen_pool.c) only works ahead on chunks that are not saved. */
+int region_chunk_exists(const char *region_dir, int cx, int cz) {
+    locks_init();
+    int found = 0;
+    mutex_lock(&queue_lock);
+    for (PendingSave *e = queue_head; e && !found; e = e->next)
+        found = !e->job && e->cx == cx && e->cz == cz && !strcmp(e->dir, region_dir);
+    mutex_unlock(&queue_lock);
+    if (found) return 1;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/r.%d.%d.mca", region_dir, region_dir_coord(cx), region_dir_coord(cz));
+    mutex_lock(&files_lock);
+    for (int i = 0; i < missing_count; i++)
+        if (!strcmp(missing_paths[i], path)) { mutex_unlock(&files_lock); return 0; }
+    RegionFile *r = region_get(region_dir, region_dir_coord(cx), region_dir_coord(cz), 0);
+    if (r) found = r->offsets[(cx & 31) + (cz & 31) * 32] != 0;
+    else {
+        snprintf(missing_paths[missing_next], sizeof missing_paths[0], "%s", path);
+        missing_next = (missing_next + 1) % MISSING_CACHE;
+        if (missing_count < MISSING_CACHE) missing_count++;
+    }
+    mutex_unlock(&files_lock);
+    return found;
+}
 
 Nbt *region_read_chunk(const char *region_dir, int cx, int cz) {
     locks_init();
@@ -461,6 +495,7 @@ Chunk *chunk_from_nbt(World *w, const Nbt *root, int cx, int cz) {
     if (hm && hm->type == TAG_INT_ARRAY && hm->count == 256) memcpy(c->height_map, hm->ints, sizeof c->height_map);
     c->terrain_populated = nbt_int(lvl, "TerrainPopulated", 0) != 0;
     c->light_populated = nbt_int(lvl, "LightPopulated", 0) != 0;
+    c->mod_ores_pending = nbt_int(lvl, "SlopCraftModOresPending", 0) != 0;   /* mods.c; absent: nothing owed */
     c->inhabited_time = nbt_int(lvl, "InhabitedTime", 0);
     Nbt *secs = nbt_get(lvl, "Sections");
     for (int i = 0; secs && secs->type == TAG_LIST && i < secs->count; i++) {
@@ -523,6 +558,8 @@ static Nbt *byte_array(const char *name, const uint8_t *d, int n) {
 /* [blocks] tileentity.c tile_prepare_save (TileEntity.writeToNBT differences: beacon name, skull Owner), installed by
  * item_init; NULL in programs without the tile entity code */
 void (*g_tile_prepare_save_hook)(Nbt *list);
+/* mods_tiles.c: a mod tile entity's record is its provider's current writeToNBT; NULL without the mod layer */
+void (*g_mods_tile_save_hook)(World *w, struct Nbt *list);
 
 static Nbt *clone_nbt(const Nbt *src, const char *name) {
     size_t n;
@@ -550,6 +587,7 @@ Nbt *chunk_to_nbt(World *w, const Chunk *c) {
     nbt_add(lvl, hm);
     nbt_set_int(lvl, TAG_BYTE, "TerrainPopulated", c->terrain_populated);
     nbt_set_int(lvl, TAG_BYTE, "LightPopulated", c->light_populated);
+    if (c->mod_ores_pending) nbt_set_int(lvl, TAG_BYTE, "SlopCraftModOresPending", 1);
     nbt_set_int(lvl, TAG_LONG, "InhabitedTime", c->inhabited_time);
     Nbt *secs = nbt_add(lvl, nbt_new(TAG_LIST, "Sections"));
     secs->list_type = TAG_COMPOUND;
@@ -580,6 +618,7 @@ Nbt *chunk_to_nbt(World *w, const Chunk *c) {
     if (c->tile_entities_nbt) {
         Nbt *tes = nbt_add(lvl, clone_nbt(c->tile_entities_nbt, "TileEntities"));
         if (g_tile_prepare_save_hook) g_tile_prepare_save_hook(tes);   /* [blocks] */
+        if (g_mods_tile_save_hook) g_mods_tile_save_hook(w, tes);      /* mods.h: the mods' tiles, as they are now */
     }
     else { Nbt *l = nbt_new(TAG_LIST, "TileEntities"); l->list_type = TAG_COMPOUND; nbt_add(lvl, l); }
     Nbt *ticks = nbt_new(TAG_LIST, "TileTicks");

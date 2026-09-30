@@ -23,6 +23,7 @@ public class ClientProxy extends CommonProxy {
 
     @Override
     public void preInit() {
+        CopperClient.clientInit();
         RenderingRegistry.registerEntityRenderingHandler(EntityCopperGolem.class, new IRenderFactory<EntityCopperGolem>() {
             @Override
             public Render<EntityCopperGolem> createRenderFor(RenderManager manager) {

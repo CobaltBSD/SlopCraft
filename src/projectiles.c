@@ -42,6 +42,12 @@ typedef struct {
 #define PD(e) DATA(e, ProjData)
 
 static int is_arrow_type(const Entity *e) { return e->kind == ENT_ARROW; }
+
+/* the Forge layer: a projectile of vanilla's a mod's code made and shot (a tower ghast's fireball) is its shooter's */
+void projectile_set_shooter(Entity *e, Entity *shooter) {
+    if (!e || !e->data || !e->type || !(e->type->flags & ETF_PROJECTILE) || e->type->data_size != sizeof(ProjData)) return;
+    PD(e)->shooter_id = shooter ? shooter->id : 0;
+}
 static JRandom *R(Entity *e) { return &e->rand; }
 
 /* audit: MathHelper constant (float)(180/PI) used by the vanilla projectile rotation code */
@@ -1582,8 +1588,13 @@ static int hook_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "fishing_hook.state")) { *o = d->hook_state; return 1; }
     return 0;
 }
-const EntityVT HOOK_VT = { .tick = hook_tick, .get_int = hook_get_int, .attack_from = proj_attack_from_arrow, .can_be_collided_with = no_collide,
-                           .eye_height = zero_eye };
+/* the client's copy of a server's hook learns its angler from SPacketSpawnObject's data */
+static int hook_set_int(Entity *e, const char *k, int v) {
+    if (!strcmp(k, "fishing_hook.owner_id")) { PD(e)->shooter_id = v; return 1; }
+    return 0;
+}
+const EntityVT HOOK_VT = { .tick = hook_tick, .get_int = hook_get_int, .set_int = hook_set_int, .attack_from = proj_attack_from_arrow,
+                           .can_be_collided_with = no_collide, .eye_height = zero_eye };
 
 /* ================================================================== items */
 static ItemStack *find_ammo(Player *p) {
@@ -1612,21 +1623,26 @@ void entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks)
     if (f > 1.0f) f = 1.0f;
     if ((double)f < 0.1) return;
     int flag1 = flag && st->id == I_ARROW;
-    Entity *a = arrow_create(w, player, st->id == I_SPECTRAL_ARROW ? 2 : 0);
-    if (!a) return;
-    arrow_set_from_item(a, st);
-    projectile_shoot_from(a, player, player->rotationPitch, player->rotationYaw, 0.0f, f * 3.0f, 1.0f);
-    ProjData *d = PD(a);
-    if (f == 1.0f) d->crit = 1;
-    int power = ench_level(bow, EN_POWER);
-    if (power > 0) d->damage += (double)power * 0.5 + 0.5;
-    int punch = ench_level(bow, EN_PUNCH);
-    if (punch > 0) d->knockback = punch;
-    if (ench_level(bow, EN_FLAME) > 0) entity_set_fire(a, 100);
-    stack_damage_item(bow, 1, player);
-    if (flag1 || (creative && (st->id == I_SPECTRAL_ARROW || st->id == I_TIPPED_ARROW))) d->pickup = PK_CREATIVE_ONLY;
-    world_add_entity(w, a);
-    world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.arrow.shoot", SC_PLAYERS, 1.0f,
+    /* ItemBow.onPlayerStoppedUsing: the arrow and the bow's wear are the server's (!worldIn.isRemote); the client
+     * only uses up its copy of the ammunition */
+    Entity *a = w->is_remote ? NULL : arrow_create(w, player, st->id == I_SPECTRAL_ARROW ? 2 : 0);
+    if (a) {
+        arrow_set_from_item(a, st);
+        projectile_shoot_from(a, player, player->rotationPitch, player->rotationYaw, 0.0f, f * 3.0f, 1.0f);
+        ProjData *d = PD(a);
+        if (f == 1.0f) d->crit = 1;
+        int power = ench_level(bow, EN_POWER);
+        if (power > 0) d->damage += (double)power * 0.5 + 0.5;
+        int punch = ench_level(bow, EN_PUNCH);
+        if (punch > 0) d->knockback = punch;
+        if (ench_level(bow, EN_FLAME) > 0) entity_set_fire(a, 100);
+        stack_damage_item(bow, 1, player);
+        if (flag1 || (creative && (st->id == I_SPECTRAL_ARROW || st->id == I_TIPPED_ARROW))) d->pickup = PK_CREATIVE_ONLY;
+        world_add_entity(w, a);
+    }
+    /* ItemBow, ItemSnowball, ItemEgg, ItemEnderPearl, ItemFishingRod, ItemEnderEye: world.playSound((EntityPlayer)null, ...)
+     * on both sides, which plays nothing on a client world; the server's copy is the one everybody hears */
+    if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.arrow.shoot", SC_PLAYERS, 1.0f,
                      1.0f / (jr_next_float(&w->rand) * 0.4f + 1.2f) + f * 0.5f);
     if (!flag1 && !creative && ammo) {
         ammo->count--;
@@ -1647,9 +1663,11 @@ static int throw_item(World *w, Entity *player, ItemStack *st, const char *name,
     ItemStack copy = stack_copy(st);
     copy.count = 1;
     shrink_unless_creative(player, st);
-    world_play_sound(w, NULL, player->posX, player->posY, player->posZ, sound, SC_NEUTRAL, vol,
+    if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, sound, SC_NEUTRAL, vol,
                      0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
-    Entity *p = throwable_create(w, name, player);
+    /* ItemSnowball / ItemEgg / ItemEnderPearl / ItemExpBottle / ItemSplashPotion / ItemLingeringPotion: the thrown
+     * entity is spawned only when !worldIn.isRemote; a client sees the server's through SPacketSpawnObject */
+    Entity *p = w->is_remote ? NULL : throwable_create(w, name, player);
     if (!p) { stack_free(&copy); return 1; }
     if (entity_is_type(p, "potion")) thrown_set_item(p, copy);
     else stack_free(&copy);
@@ -1688,17 +1706,20 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
     case I_FISHING_ROD: {
         if (!p) return 0;
         if (p->fishing_hook) {
-            int dmg = fishing_hook_retract(p->fishing_hook);
+            /* EntityFishHook.handleHookRetraction does nothing and returns 0 on a client; the server removes the hook */
+            int dmg = w->is_remote ? 0 : fishing_hook_retract(p->fishing_hook);
             p->fishing_hook = NULL;
             stack_damage_item(stack, dmg, player);
             if (stack->count <= 0) { stack_free(stack); memset(stack, 0, sizeof *stack); }
             living_swing_arm(player, hand);
-            world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.retrieve", SC_NEUTRAL, 1.0f,
+            if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.retrieve", SC_NEUTRAL, 1.0f,
                              0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
         } else {
-            world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.throw", SC_NEUTRAL, 0.5f,
+            if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.bobber.throw", SC_NEUTRAL, 0.5f,
                              0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
-            Entity *h = entity_create_by_name(w, "fishing_bobber");
+            /* the hook is spawned only when !worldIn.isRemote; a client links the server's to its angler when
+             * SPacketSpawnObject(90) arrives (EntityFishHook's client constructor sets angler.fishEntity) */
+            Entity *h = w->is_remote ? NULL : entity_create_by_name(w, "fishing_bobber");
             if (h) {
                 ProjData *d = PD(h);
                 d->shooter_id = player->id;
@@ -1770,7 +1791,9 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
         int blocked = l.count > 0;
         free(l.boxes);
         if (blocked) { entity_free(b); return -1; }
-        world_add_entity(w, b);
+        /* ItemBoat: the boat is spawned only when !worldIn.isRemote (the client gets the server's) */
+        if (w->is_remote) entity_free(b);
+        else world_add_entity(w, b);
         shrink_unless_creative(player, stack);
         return 1;
     }
@@ -1796,7 +1819,7 @@ int ender_eye_launch(World *w, Entity *player) {
         double dx = player->posX - (double)sx, dz = player->posZ - (double)sz;
         adv_trigger_used_ender_eye(player->player, dx * dx + dz * dz);
     }
-    world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.endereye.launch", SC_NEUTRAL, 0.5f,
+    if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, "entity.endereye.launch", SC_NEUTRAL, 0.5f,
                      0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
     world_play_event(w, NULL, 1003, floor_i(player->posX), floor_i(player->posY), floor_i(player->posZ), 0);
     return 1;

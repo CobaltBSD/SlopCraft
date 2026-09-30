@@ -14,6 +14,7 @@
  * chunk for unloading (the integrated server shares its world with the host's client, which owns chunk unloading),
  * providePlayerChunk(false) is "already loaded" rather than "read from disk without generating", and the tile entity
  * update tag is the tile's full NBT rather than TileEntity.getUpdateTag's per-class subset. */
+#include "mods.h"
 #include "server_internal.h"
 #include "world.h"
 #include "gen.h"
@@ -126,6 +127,9 @@ static void entry_unhash(SvChunkMap *m, SvChunkEntry *e) {
 
 /* ------------------------------------------------------------------ chunk packets */
 /* SPacketChunkData: the network form of a chunk, mask 65535 for a full chunk (biomes included). */
+/* mods_tiles.c: a mod tile entity's getUpdateTag for the chunk packet; NULL without the mod layer */
+struct Nbt *(*g_mods_tile_update_tag_hook)(World *w, const struct Nbt *record);
+
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask) {
     int full = mask == 65535;
     Buf data = {0};
@@ -158,7 +162,10 @@ void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask) {
     if (list) for (int i = 0; i < list->count; i++) {
         int y = (int)nbt_int(list->children[i], "y", -1);
         if (y < 0 || (!full && !(mask & (1 << (y >> 4))))) continue;
-        pw_nbt(b, list->children[i]);
+        /* a mod's tile entity sends its getUpdateTag, from its provider (mods_tiles.c) */
+        Nbt *mod = g_mods_tile_update_tag_hook ? g_mods_tile_update_tag_hook(w, list->children[i]) : NULL;
+        pw_nbt(b, mod ? mod : list->children[i]);
+        nbt_free(mod);
     }
 }
 
@@ -200,12 +207,21 @@ void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z) {
 }
 
 /* ------------------------------------------------------------------ PlayerChunkMapEntry */
+/* mods.c: ChunkWatchEvent.Watch after a chunk went out to a player, UnWatch after it was unloaded there (a mod sends
+ * its tile entities' own data then - IndustrialCraft's cables, their connections and colours); NULL without it */
+void (*g_mods_chunk_watch_hook)(World *w, struct Entity *player, int cx, int cz, int watch);
+
+static void chunk_watch(World *w, ServerPlayer *sp, int cx, int cz, int watch) {
+    if (g_mods_chunk_watch_hook && sp->p) g_mods_chunk_watch_hook(w, &sp->p->e, cx, cz, watch);
+}
+
 static void entry_send_to_player(SvChunkMap *m, SvChunkEntry *e, ServerPlayer *sp) {
     if (!e->sent || !e->chunk) return;
     Buf b = {0};
     sv_write_chunk_packet(&b, m->w, e->chunk, 65535);
     sv_pkt(sp, SP_CHUNK_DATA, &b);
     sv_track_chunk_sent(sp, m->w, e->cx, e->cz);   /* EntityTracker.sendLeashedEntitiesInChunk */
+    chunk_watch(m->w, sp, e->cx, e->cz, 1);
 }
 
 static void entry_send_packet(SvChunkEntry *e, int id, const Buf *b) {
@@ -237,6 +253,7 @@ static int entry_send_to_players(SvChunkMap *m, SvChunkEntry *e) {
         pw_bytes(&c, b.data, b.len);
         sv_pkt(e->players[i], SP_CHUNK_DATA, &c);
         sv_track_chunk_sent(e->players[i], m->w, e->cx, e->cz);
+        chunk_watch(m->w, e->players[i], e->cx, e->cz, 1);
     }
     buf_free(&b);
     return 1;
@@ -267,6 +284,7 @@ static void entry_remove_player(SvChunkMap *m, SvChunkEntry *e, ServerPlayer *sp
         pw_i32(&b, e->cx);
         pw_i32(&b, e->cz);
         sv_pkt(sp, SP_UNLOAD_CHUNK, &b);
+        chunk_watch(m->w, sp, e->cx, e->cz, 0);
     }
     pvec_remove(e->players, &e->player_count, sp);
     if (e->player_count == 0) entry_remove(m, e);
@@ -540,6 +558,24 @@ static int cmp_closest(const void *a, const void *b) {
     return da < db ? -1 : da > db ? 1 : 0;
 }
 
+/* gen_pool.c: the chunks the loop below is about to load, named to the terrain workers in the order it will get to
+ * them - each entry's own chunk and the three ensure_populated asks for beside it - so that their terrain is being
+ * generated (or, saved, read) while the chunks before them are populated. The order the loop loads them in does not
+ * change. */
+#define SV_PREFETCH_ENTRIES 24
+static void prefetch_ahead(SvChunkMap *m) {
+    World *w = m->w;
+    if (!w->generator || !m->without_count) return;
+    gen_prefetch_round(w->generator);
+    int named = 0;
+    for (int i = 0; i < m->without_count && named < SV_PREFETCH_ENTRIES; i++) {
+        SvChunkEntry *e = m->without[i];
+        if (e->chunk) continue;
+        named++;
+        for (int k = 0; k < 4; k++) world_prefetch_chunk(w, e->cx + (k & 1), e->cz + (k >> 1));
+    }
+}
+
 void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
     SvChunkMap *m = map_of(w);
     if (!m) return;
@@ -562,6 +598,7 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
         qsort(m->pending, (size_t)m->pending_count, sizeof *m->pending, cmp_closest);
     }
     if (m->without_count) {
+        prefetch_ahead(m);
         double deadline = net_time() + (gen_budget_seconds > 0 ? gen_budget_seconds : 0.05);
         int budget = 49;
         for (int i = 0; i < m->without_count; ) {
@@ -578,7 +615,7 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
             memmove(m->without + i, m->without + i + 1, sizeof *m->without * (size_t)(m->without_count - i - 1));
             m->without_count--;
             if (entry_send_to_players(m, e)) vec_remove(m->pending, &m->pending_count, e);
-            if (--budget >= 0 && net_time() <= deadline) continue;
+            if (--budget >= 0 && net_time() <= deadline) { sv_bus_yield(); continue; }
             break;
         }
     }
@@ -587,10 +624,10 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
         for (int i = 0; i < m->pending_count; ) {
             SvChunkEntry *e = m->pending[i];
             ensure_populated(w, e);
-            if (!entry_send_to_players(m, e)) { i++; continue; }
+            if (!entry_send_to_players(m, e)) { i++; sv_bus_yield(); continue; }
             memmove(m->pending + i, m->pending + i + 1, sizeof *m->pending * (size_t)(m->pending_count - i - 1));
             m->pending_count--;
-            if (--budget >= 0) continue;
+            if (--budget >= 0) { sv_bus_yield(); continue; }
             break;
         }
     }

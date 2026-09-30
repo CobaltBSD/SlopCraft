@@ -24,6 +24,8 @@
 #include "commands.h"
 #include "world.h"
 #include "util.h"
+#include "gui.h"        /* the command block / structure block handlers (gui_command.c) */
+#include "maps.h"       /* book_writable_valid / book_apply_sign */
 #include <math.h>
 
 void living_swing_arm(Entity *e, int hand);   /* entity_living.c: EntityLivingBase.swingArm */
@@ -36,6 +38,9 @@ void player_jump(Player *p);                  /* player.c: EntityLivingBase.jump
 
 void game_run_command(Game *g, const char *line);      /* commands.c, through game.c */
 
+void (*g_mods_net_server_hook)(const char *player, const uint8_t *data, size_t len);   /* mods.h: sc.net */
+/* mods.h: a mod's named channel (mods_net.c sets it) */
+int (*g_mods_channel_server_hook)(struct ServerPlayer *sp, const char *channel, const uint8_t *data, size_t len);
 /* ChatAllowedCharacters.filterAllowedCharacters followed by NetHandlerPlayServer's 30 character limit.  Vanilla
  * works on Java chars; the wire is UTF-8, so this walks code points: anything below U+0020, U+007F and the section
  * sign U+00A7 is dropped, and what is left has to be at most 30 code points.  Returns 0 when it is longer, which
@@ -65,6 +70,104 @@ int sv_filter_item_name(const char *in, char *out, size_t n) {
     }
     out[w] = 0;
     return chars <= 30;
+}
+
+/* ------------------------------------------------------------------ the MC|... payloads single player used to run locally
+ * Single player reaches the integrated server over the pipe like any client, so the handlers that used to run on
+ * the client's own world (the command block, command block minecart and structure block editors, books, and
+ * picking a block from the main inventory) have to run here, or they do nothing at all. */
+static void sv_reply(void *ctx, const char *text) { sv_send_chat_text((ServerPlayer *)ctx, text, CHAT_SYSTEM); }
+
+/* MinecraftServer.isCommandBlockEnabled (an integrated server always is) and EntityPlayer.canUseCommandBlock's
+ * canUseCommand(2, "") */
+static int sv_command_blocks_ok(ServerPlayer *sp) {
+    if (g_server.dedicated && !g_server.command_blocks) { sv_send_chat_json(sp, "{\"translate\":\"advMode.notEnabled\"}", CHAT_SYSTEM); return 0; }
+    return 1;
+}
+
+static void sv_payload_auto_cmd(ServerPlayer *sp, PRead *r) {
+    int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+    char *cmd = pr_string_alloc(r, 32767);
+    int track = pr_bool(r);
+    char mode[16];
+    pr_string(r, mode, sizeof mode, 16);
+    int conditional = pr_bool(r), automatic = pr_bool(r);
+    if (!r->err && sv_command_blocks_ok(sp)) {
+        int m = !strcmp(mode, "SEQUENCE") ? 0 : !strcmp(mode, "AUTO") ? 1 : 2;
+        World *w = sp->p->e.world;
+        command_block_apply(w, sp->p, sp->perm_level >= 2, x, y, z, cmd ? cmd : "", track, m, conditional, automatic, sv_reply, sp);
+        sv_chunkmap_block_changed(w, x, y, z);          /* the block and its tile go back to the watchers */
+    }
+    free(cmd);
+}
+
+static void sv_payload_adv_cmd(ServerPlayer *sp, PRead *r) {
+    int type = pr_u8(r);
+    if (type != 1) return;                             /* 0, the old block form, is gone in 1.12 */
+    int eid = pr_i32(r);
+    char *cmd = pr_string_alloc(r, 32767);
+    int track = pr_bool(r);
+    if (!r->err && sv_command_blocks_ok(sp))
+        command_minecart_apply(sp->p->e.world, sp->p, sp->perm_level >= 2, eid, cmd ? cmd : "", track, sv_reply, sp);
+    free(cmd);
+}
+
+static void sv_payload_struct(ServerPlayer *sp, PRead *r) {
+    int x = pr_i32(r), y = pr_i32(r), z = pr_i32(r);
+    int action = pr_u8(r);
+    char mode[16], name[128], mirror[16], rotation[24], metadata[256];
+    pr_string(r, mode, sizeof mode, 16);
+    pr_string(r, name, sizeof name, 64);
+    int pos[3], size[3];
+    for (int i = 0; i < 3; i++) pos[i] = pr_i32(r);
+    for (int i = 0; i < 3; i++) size[i] = pr_i32(r);
+    pr_string(r, mirror, sizeof mirror, 16);
+    pr_string(r, rotation, sizeof rotation, 24);
+    pr_string(r, metadata, sizeof metadata, 128);
+    int ignore = pr_bool(r), air = pr_bool(r), bb = pr_bool(r);
+    float integrity = pr_f32(r);
+    int64_t seed = pr_varlong(r);
+    if (r->err) return;
+    World *w = sp->p->e.world;
+    structure_block_apply(w, sp->p, sp->perm_level >= 2, x, y, z, action, mode, name, pos, size, mirror, rotation, metadata,
+                          ignore, air, bb, integrity, seed, sv_reply, sp);
+    sv_chunkmap_block_changed(w, x, y, z);
+}
+
+/* MC|BEdit / MC|BSign: the sent stack must be a valid writable book, and so must the one in the main hand */
+static void sv_payload_book(ServerPlayer *sp, PRead *r, int sign) {
+    ItemStack st = pr_slot(r);
+    Player *p = sp->p;
+    ItemStack *held = player_held(p);
+    enum { WRITABLE_BOOK = 386 };
+    if (r->err || stack_empty(&st) || !book_writable_valid(st.tag)) { stack_free(&st); return; }
+    if (st.id == WRITABLE_BOOK && !stack_empty(held) && held->id == WRITABLE_BOOK) {
+        const Nbt *pages = st.tag ? nbt_get(st.tag, "pages") : NULL;
+        int n = pages && pages->type == TAG_LIST ? pages->count : 0;
+        const char **text = xcalloc((size_t)(n > 0 ? n : 1), sizeof *text);
+        for (int i = 0; i < n; i++) text[i] = pages->children[i]->str ? pages->children[i]->str : "";
+        if (sign) book_apply_sign(held, text, n, nbt_string(st.tag, "title", ""), sp->name);
+        else book_apply_edit(held, text, n);
+        free(text);
+    }
+    stack_free(&st);
+}
+
+/* MC|PickItem: InventoryPlayer.pickItem, then the two slots and the held slot straight back (window -2) */
+static void sv_payload_pick_item(ServerPlayer *sp, PRead *r) {
+    int slot = pr_varint(r);
+    Player *p = sp->p;
+    if (r->err || slot < 0 || slot >= INV_MAIN) return;
+    player_inventory_pick_item(p, slot);
+    int slots[2] = {p->current_item, slot};
+    for (int i = 0; i < 2; i++) {
+        Buf b = {0};
+        pw_u8(&b, 0xFE);                               /* -2: the player's inventory, by inventory index */
+        pw_i16(&b, slots[i]);
+        pw_slot(&b, &p->main[slots[i]]);
+        sv_pkt(sp, SP_SET_SLOT, &b);
+    }
+    sv_send_held_item(sp);
 }
 
 /* ------------------------------------------------------------------ setPlayerLocation */
@@ -288,9 +391,13 @@ static void process_digging(ServerPlayer *sp, PRead *r) {
     case DIG_DROP_ALL:
         if (p->game_type != 3) player_drop_item(p, 1);
         return;
-    case DIG_RELEASE_USE_ITEM:
-        p->item_in_use_count = 0;          /* EntityLivingBase.stopActiveHand; item use is not in this slice */
+    case DIG_RELEASE_USE_ITEM: {
+        void player_stop_active_hand(Player *p);   /* item_use.c */
+        player_stop_active_hand(p);        /* EntityLivingBase.stopActiveHand: a bow shoots here */
+        /* a Forge item's use its Java keeps on the server's player (onPlayerStoppedUsing: Sim.release) */
+        if (g_mods_player_release_hook) g_mods_player_release_hook(&p->e);
         return;
+    }
     case DIG_START: case DIG_ABORT: case DIG_STOP: {
         double ddx = p->e.posX - (x + 0.5), ddy = p->e.posY - (y + 0.5) + 1.5, ddz = p->e.posZ - (z + 0.5);
         if (ddx * ddx + ddy * ddy + ddz * ddz > 36.0) return;
@@ -337,7 +444,9 @@ static void process_use_on_block(ServerPlayer *sp, PRead *r) {
         double dx = p->e.posX - (x + 0.5), dy = p->e.posY - (y + 0.5), dz = p->e.posZ - (z + 0.5);
         if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0) {
             Vec3d hit = {x + (double)hx, y + (double)hy, z + (double)hz};
-            player_use_item_on_block(p, x, y, z, (Facing)face, hit, hand);
+            /* PlayerInteractEvent.RightClickBlock */
+            if (mods_event_block_interact(w, &p->e, x, y, z, world_get_state(w, x, y, z), face))
+                player_use_item_on_block(p, x, y, z, (Facing)face, hit, hand);
         }
     } else {
         char lim[16];
@@ -363,7 +472,6 @@ static void process_use_entity(ServerPlayer *sp, PRead *r) {
     if (action == 2) { hx = pr_f32(r); hy = pr_f32(r); hz = pr_f32(r); }
     int hand = (action == 0 || action == 2) ? pr_varint(r) : 0;
     if (r->err || hand < 0 || hand > 1) return;
-    (void)hx; (void)hy; (void)hz;
     Player *p = sp->p;
     World *w = p->e.world;
     sv_mark_active(sp);
@@ -382,12 +490,30 @@ static void process_use_entity(ServerPlayer *sp, PRead *r) {
     }
     double dx = p->e.posX - e->posX, dy = p->e.posY - e->posY, dz = p->e.posZ - e->posZ;
     if (dx * dx + dy * dy + dz * dz >= 36.0) return;
+    if (action == 1 && e->type && (e->type->flags & ETF_JAVA) && g_mods_entity_attack_hook) {
+        /* an entity of a mod's own kind: its attackEntityFrom decides (a boat breaks and drops itself) */
+        if (mods_event_attack_entity(p->e.world, &p->e, e)) g_mods_entity_attack_hook(e, &p->e, 1.0f);
+        return;
+    }
     if (action == 1) {
         /* pvp=false is not refused here: EntityPlayerMP.canAttackPlayer refuses it inside attackEntityFrom, so
          * the swing, the cooldown reset and the weak-attack sound all still happen (scoreboard.c) */
-        player_attack_entity(p, e);                           /* attackTargetEntityWithCurrentItem */
+        if (mods_event_attack_entity(p->e.world, &p->e, e))   /* AttackEntityEvent */
+            player_attack_entity(p, e);                       /* attackTargetEntityWithCurrentItem */
         return;
     }
+    /* INTERACT_AT is Entity.applyPlayerInteraction with the packet's hit vector and nothing else: only
+     * EntityArmorStand overrides it (its equipment swap); everything else answers PASS and the client follows a PASS
+     * with INTERACT. INTERACT is EntityPlayer.interactOn: processInitialInteract, then the held item's
+     * interactWithEntity - which is how a name tag names a stand, the stand's applyPlayerInteraction having passed
+     * on it. Running interactOn for both made a spectator hear "container.spectatorCantOpen" twice, opened a cart's
+     * window twice, took a lead straight off again and spent two name tags on one stand. */
+    if (action == 2) {
+        player_apply_entity_interaction(p, e, (Vec3d){hx, hy, hz}, hand);
+        return;
+    }
+    /* a Forge entity's processInitialInteract first (riding a mod's boat, its GUI) */
+    if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_interact_hook && g_mods_entity_interact_hook(e, &p->e, hand)) return;
     player_interact_entity(p, e, hand);
 }
 
@@ -410,21 +536,21 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
         }
     if (msg[0] == '/') {
         /* CommandHandler.executeCommand with this EntityPlayerMP as the ICommandSender: its own position, world
-         * and permission level, and every reply goes back to it as an SPacketChat (commands_execute_remote). */
-        if (sp->perm_level > 0 && g_server.g) {
+         * and permission level, and every reply goes back to it as an SPacketChat (commands_execute_remote).
+         * Every command goes to the dispatcher, whatever the level: it is each command's checkPermission that
+         * refuses (commands.generic.permission), so a player at level 0 still has /tell, /me, /help, /trigger
+         * and the mods' commands that ask for no permission. */
+        if (g_server.g) {
             sv_log("%s issued server command: %s", sp->name, msg);
             commands_execute_remote(g_server.g, sp, msg);
-        } else {
-            char *json = sv_translate_json_color("commands.generic.permission", "red", 0, NULL);
-            sv_send_chat_json(sp, json, CHAT_SYSTEM);
-            free(json);
         }
     } else {
-        /* the mods' chat event (Forge's ServerChatEvent): a listener may cancel the message or replace its text.
-         * Both are no-ops with no mods loaded, and the replacement is re-checked for the characters vanilla
-         * refuses above rather than trusted. */
-        char *replaced = NULL;
-        if (!mods_event_chat(sp->name, msg, &replaced)) return;
+        /* the mods' chat event (Forge's ServerChatEvent): a listener may cancel the message, replace its text, or
+         * replace the whole line (ServerChatEvent.setComponent, which ForgeHooks.onServerChatEvent hands back to
+         * NetHandlerPlayServer to broadcast). All are no-ops with no mods loaded, and a replaced text is re-checked
+         * for the characters vanilla refuses above rather than trusted. */
+        char *replaced = NULL, *line = NULL;
+        if (!mods_event_chat_ex(sp->name, msg, &replaced, &line)) return;
         if (replaced) {
             int bad = 0;
             for (unsigned char *q = (unsigned char *)replaced; *q; q++)
@@ -432,12 +558,18 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
             if (!bad) snprintf(msg, sizeof msg, "%s", replaced);
             free(replaced);
         }
-        {
-        const char *args[2] = {sp->name, msg};
-        char *json = sv_translate_json("chat.type.text", 2, args);
-        sv_log("<%s> %s", sp->name, msg);
-        for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], json, CHAT_CHAT);
-        free(json);
+        if (line) {
+            /* PlayerList.sendMessage(component, false): the log gets its getUnformattedText */
+            char *text = net_text_format_json(line);
+            if (text) { net_strip_formatting(text); sv_log("%s", text); free(text); }
+            for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], line, CHAT_CHAT);
+            free(line);
+        } else {
+            const char *args[2] = {sp->name, msg};
+            char *json = sv_translate_json("chat.type.text", 2, args);
+            sv_log("<%s> %s", sp->name, msg);
+            for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], json, CHAT_CHAT);
+            free(json);
         }
     }
     sp->chat_spam += 20;
@@ -495,7 +627,8 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         if (r->err || hand < 0 || hand > 1) break;
         sv_mark_active(sp);
         ItemStack *st = hand ? &p->offhand : player_held(p);
-        if (!stack_empty(st)) player_use_item(p, hand);
+        /* PlayerInteractEvent.RightClickItem */
+        if (!stack_empty(st) && mods_event_item_use(p->e.world, &p->e, st->id, hand)) player_use_item(p, hand);
         break;
     }
     case CP_CHAT: process_chat(sp, r); break;
@@ -596,9 +729,15 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         if (r->err) break;
         Nbt *te = tile_get(p->e.world, x, y, z);
         if (te && !strcmp(nbt_string(te, "id", ""), "minecraft:sign")) {
+            /* TileEntitySign.getIsEditable / getPlayer: only the sign this player was given the editor for */
+            if (!sp->sign_editing || sp->sign_x != x || sp->sign_y != y || sp->sign_z != z) {
+                sv_log("Player %s just tried to change non-editable sign", sp->name);
+                break;
+            }
             static const char *const KEYS[4] = {"Text1", "Text2", "Text3", "Text4"};
             for (int i = 0; i < 4; i++) {
                 Buf b = {0};
+                net_strip_formatting(lines[i]);   /* TextFormatting.getTextWithoutFormattingCodes */
                 pw_bytes(&b, (const uint8_t *)"{\"text\":", 8);
                 sv_json_escape(&b, lines[i]);
                 pw_u8(&b, '}');
@@ -628,7 +767,12 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         char channel[64];
         pr_string(r, channel, sizeof channel, 20);
         if (r->err) break;
-        if (!strcmp(channel, "MC|Brand")) {
+        if (!strcmp(channel, "SC|net")) {
+            /* a mod's message (sc.net): the mod layer reads the rest of the payload */
+            if (g_mods_net_server_hook) g_mods_net_server_hook(sp->name, r->data + r->pos, r->len - r->pos);
+        } else if (g_mods_channel_server_hook && g_mods_channel_server_hook(sp, channel, r->data + r->pos, r->len - r->pos)) {
+            /* a mod's own channel (Forge's NetworkRegistry, sc.net.channel) */
+        } else if (!strcmp(channel, "MC|Brand")) {
             char brand[64];
             pr_string(r, brand, sizeof brand, 32);
             if (!r->err) sv_log("%s is using client brand %s", sp->name, brand);
@@ -638,6 +782,16 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         } else if (!strcmp(channel, "MC|Beacon")) {
             int primary = pr_i32(r), secondary = pr_i32(r);
             if (!r->err) sv_window_beacon(sp, primary, secondary);
+        } else if (!strcmp(channel, "MC|AutoCmd")) {
+            sv_payload_auto_cmd(sp, r);
+        } else if (!strcmp(channel, "MC|AdvCmd")) {
+            sv_payload_adv_cmd(sp, r);
+        } else if (!strcmp(channel, "MC|Struct")) {
+            sv_payload_struct(sp, r);
+        } else if (!strcmp(channel, "MC|BEdit") || !strcmp(channel, "MC|BSign")) {
+            sv_payload_book(sp, r, channel[4] == 'S');
+        } else if (!strcmp(channel, "MC|PickItem")) {
+            sv_payload_pick_item(sp, r);
         } else if (!strcmp(channel, "MC|ItemName")) {
             /* the payload may be empty, which updateItemName reads as "" */
             char name[160] = "";
@@ -662,6 +816,13 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
                 sv_respawn(sp, 1);
             } else if (sp->p && (sp->p->dead || sp->p->e.health <= 0.0f)) {
                 sv_respawn(sp, 0);
+                /* MinecraftServer.isHardcore: the recreated player is a spectator, and spectators stop generating */
+                World *ow = sv_world(0);
+                if (sp->p && ow && ow->info.hardcore) {
+                    sv_player_set_game_type(sp, 3);
+                    if (sp->p->e.world && sp->p->e.world->info.game_rules)
+                        nbt_set_string(sp->p->e.world->info.game_rules, "spectatorsGenerateChunks", "false");
+                }
             }
         } else if (action == 1) {
             sv_send_statistics(sp);
@@ -733,8 +894,24 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         if (!r->err) sv_spectate(sp, uuid);
         break;
     }
-    /* accepted and dropped: the resource pack answer and chat tab completion */
-    case CP_RESOURCE_PACK_STATUS: case CP_TAB_COMPLETE:
+    case CP_TAB_COMPLETE: {
+        /* NetHandlerPlayServer.processTabComplete: the completions go back as one SPacketTabComplete */
+        char text[32768];
+        pr_string(r, text, sizeof text, 32767);
+        int assume_command = pr_bool(r), has_pos = pr_bool(r);
+        int pos[3] = {0, 0, 0};
+        if (has_pos) pr_position(r, &pos[0], &pos[1], &pos[2]);
+        if (r->err) break;
+        static char words[64][64];
+        int n = commands_tab_complete_remote(g_server.g, sp, text, assume_command, has_pos ? pos : NULL, words, 64);
+        Buf b = {0};
+        pw_varint(&b, n);
+        for (int i = 0; i < n; i++) pw_string(&b, words[i]);
+        sv_pkt(sp, SP_TAB_COMPLETE, &b);
+        break;
+    }
+    /* accepted and dropped: the resource pack answer */
+    case CP_RESOURCE_PACK_STATUS:
         break;
     default:
         sv_warn("%s sent an unknown play packet 0x%02X", sp->name, id);

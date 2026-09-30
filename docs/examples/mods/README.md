@@ -1,6 +1,6 @@
 # Example mods
 
-Six worked examples of SlopCraft's two modding interfaces. Four are Lua and live here; the other two are Forge
+Seven worked examples of SlopCraft's two modding interfaces. Four are Lua and live here; the other three are Forge
 mods and live under [`java/testmods`](../../../java/testmods), because they have to be compiled.
 
 | Mod | Kind | What it shows |
@@ -8,9 +8,10 @@ mods and live under [`java/testmods`](../../../java/testmods), because they have
 | [`examplemod`](examplemod) | Lua | the smallest complete mod: a block and an item, with their textures, generated models and translated names, on a creative tab of the mod's own |
 | [`blockguard`](blockguard) | Lua | nothing but the event bus: cancelling a block break, reacting to a place, greeting a player, rewriting chat, counting ticks |
 | [`copper_tools`](copper_tools) | Lua | dependencies: it declares `examplemod` as required and `blockguard` as optional, drops another mod's item, and puts its block on one of *vanilla's* creative tabs |
-| [`coppercraft`](coppercraft) | Lua | all four registries at once: items and a block, a mob, a dimension of its own and a screen, tied together by a wand |
-| `hellomod` | Forge | that a Forge `.jar` is discovered, constructed and driven through FML's whole lifecycle — and nothing more, because a Forge mod cannot yet change the game |
-| `coppercraft` | Forge | the same four things written as a real Forge 1.12.2 mod. It does not compile yet, deliberately: it is the acceptance test for the registry bridge, not a mod shaped around the layer's gaps |
+| [`coppercraft`](coppercraft) | Lua | all four registries at once: items and a block, a mob, a dimension of its own and a screen, tied together by a wand; the rest of the API - recipes over the ore dictionary, smelting, ore in the world, a config file, a `/copper` command, events, the scheduler and a network round trip; and what Forge has beyond its registries - a lamp with block states and behaviour, a beacon tile entity that ticks, saves, syncs and draws, a capability, a key binding (K) over a channel of its own, drawing in the world and on the HUD, the Copper Islands with a chunk generator of their own (`/coppercore islands`), and a coremod (`core.lua`) |
+| `hellomod` | Forge | that a Forge `.jar` is discovered, constructed and driven through FML's whole lifecycle; it touches no game class, so it runs on either shim |
+| `coppercraft` | Forge | the same things written as a real Forge 1.12.2 mod, working in the game on the full shim (docs/manual ch. 19): its blocks, items, golem, dimension and its own `GuiContainer`, a ticking tile entity with a `TileEntitySpecialRenderer`, a key binding over a `SimpleNetworkWrapper`, `RenderWorldLastEvent` and HUD drawing, and the Copper Islands with its own `IChunkGenerator` and `ITeleporter` (`/copperdim`) |
+| `coretest` | Forge | a coremod: an `IFMLLoadingPlugin` whose `IClassTransformer` rewrites a method with ASM's tree API before its own `@Mod` class loads |
 
 ## Installing them
 
@@ -22,6 +23,13 @@ From the project root:
 That copies each directory here into `<gamedir>/mods/`, and copies `build/testmods/hellomod.jar` too when a
 build has produced it — a plain `make` does, when it finds a JDK to build the Forge layer with. Nothing else in
 the game directory is touched.
+
+The Forge Coppercraft is not installed with them: it is the Lua one's twin, with the same mod id, and the two
+would register the same names. Give it a game directory of its own, after a `make forge` that built the full
+shim:
+
+    mkdir -p build/forgegame/mods && cp build/testmods/coppercraft.jar build/forgegame/mods/
+    ./build/slopcraft --gamedir build/forgegame
 
 By hand it is exactly the same thing — a Lua mod is a plain directory, and the client also accepts it zipped:
 
@@ -51,8 +59,9 @@ without the Forge layer, or one that found no Java to run it, says so there rath
   tab of its own.
 * Whatever tab a mod item is on, the **search** tab finds it: typing `copper` there brings up all three.
 * `blockguard` is deliberately intrusive, because that is how you can see an event bus working: it refuses to
-  break bedrock and obsidian, refuses to build against obsidian, greets you when you join, and shouts your chat
-  back in upper case. Delete its directory from `<gamedir>/mods` if you would rather it did not.
+  break bedrock and obsidian, refuses to build against obsidian and greets you when you join. It rewrites chat
+  only when asked: a message starting with `!shout ` goes out in capitals. Delete its directory from
+  `<gamedir>/mods` if you would rather it did not.
 * `coppercraft` (Lua) adds `coppercraft:copper_ore` and two items on a **Coppercraft** tab, a **Copper Golem**
   (`/summon coppercraft:copper_golem`), a flat dimension of its own, and a 3x9 **Copper Forge** screen. The
   copper wand ties them together: right-click a block to open the forge, sneak-right-click to travel to the

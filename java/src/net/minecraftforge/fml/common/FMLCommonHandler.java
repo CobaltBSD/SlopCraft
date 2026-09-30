@@ -12,7 +12,7 @@ public class FMLCommonHandler {
     private static final FMLCommonHandler INSTANCE = new FMLCommonHandler();
     public static FMLCommonHandler instance() { return INSTANCE; }
     public Side getSide() { return Side.CLIENT; }
-    public Side getEffectiveSide() { return slopcraft.forge.Host.logicalServer ? Side.SERVER : Side.CLIENT; }
+    public Side getEffectiveSide() { return slopcraft.forge.Host.logicalServer() ? Side.SERVER : Side.CLIENT; }
     public EventBus bus() { return MinecraftForge.EVENT_BUS; }
     public MinecraftServer getMinecraftServerInstance() { return MinecraftServer.sc_instance(); }
     public boolean shouldServerBeKilledQuietly() { return false; }

@@ -546,9 +546,62 @@ static int hopper_is_full(const Inv *inv) {
     return 1;
 }
 
+/* ---- a mod's tile entity with items (a Forge machine's IItemHandler): Forge's VanillaInventoryCodeHooks, which
+ * TileEntityHopper asks before its own IInventory code. Each returns -1 when there is no such tile entity there. */
+int  (*g_mods_tile_item_slots_hook)(World *w, int x, int y, int z, int side);
+void (*g_mods_tile_item_insert_hook)(World *w, int x, int y, int z, int side, ItemStack *stack, int simulate);
+void (*g_mods_tile_item_extract_hook)(World *w, int x, int y, int z, int side, int slot, int amount, int simulate,
+                                      ItemStack *out);
+
+/* VanillaInventoryCodeHooks.insertHook: one item of the first of the hopper's stacks the inventory takes whole */
+static int hopper_insert_mod(World *w, Inv *self, int x, int y, int z, int side) {
+    if (!g_mods_tile_item_slots_hook || !g_mods_tile_item_insert_hook || g_mods_tile_item_slots_hook(w, x, y, z, side) < 0)
+        return -1;
+    for (int i = 0; i < self->size; i++) {
+        ItemStack *s = &self->slots[i];
+        if (stack_empty(s)) continue;
+        ItemStack one = stack_copy(s);
+        one.count = 1;
+        g_mods_tile_item_insert_hook(w, x, y, z, side, &one, 0);
+        int taken = stack_empty(&one);
+        stack_free(&one);
+        if (taken) {
+            if (--s->count <= 0) stack_free(s);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* VanillaInventoryCodeHooks.extractHook: the first item a slot gives (from below) that one of the hopper's slots has
+ * room for */
+static int hopper_extract_mod(World *w, Inv *self, int x, int y, int z) {
+    int n = g_mods_tile_item_slots_hook && g_mods_tile_item_extract_hook ? g_mods_tile_item_slots_hook(w, x, y, z, FACE_DOWN) : -1;
+    if (n < 0) return -1;
+    for (int i = 0; i < n; i++) {
+        ItemStack got = stack_make(0, 0, 0);
+        g_mods_tile_item_extract_hook(w, x, y, z, FACE_DOWN, i, 1, 1, &got);
+        if (stack_empty(&got)) { stack_free(&got); continue; }
+        for (int j = 0; j < self->size; j++) {
+            ItemStack *d = &self->slots[j];
+            if (!stack_empty(d) && !(d->count < stack_max_size(d) && d->count < 64 && stack_can_combine(d, &got))) continue;
+            stack_free(&got);
+            g_mods_tile_item_extract_hook(w, x, y, z, FACE_DOWN, i, 1, 0, &got);
+            if (stack_empty(&got)) { stack_free(&got); return 0; }
+            if (stack_empty(d)) { stack_free(d); *d = got; }
+            else { d->count++; stack_free(&got); }
+            return 1;
+        }
+        stack_free(&got);
+    }
+    return 0;
+}
+
 /* TileEntityHopper.transferItemsOut */
 static int hopper_transfer_out(World *w, Inv *self, int x, int y, int z, int facing) {
     Inv dest;
+    int modded = hopper_insert_mod(w, self, x + FACE_DX[facing], y + FACE_DY[facing], z + FACE_DZ[facing], FACE_OPPOSITE[facing]);
+    if (modded >= 0) return modded;
     if (!inv_open(w, x + FACE_DX[facing], y + FACE_DY[facing], z + FACE_DZ[facing], &dest)) return 0;
     Facing side = FACE_OPPOSITE[facing];
     int ok = 0;
@@ -579,6 +632,8 @@ static int hopper_transfer_out(World *w, Inv *self, int x, int y, int z, int fac
 /* TileEntityHopper.pullItems */
 static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
     Inv src;
+    int modded = hopper_extract_mod(w, self, x, y + 1, z);
+    if (modded >= 0) return modded;
     if (inv_open(w, x, y + 1, z, &src)) {
         int ok = 0;
         if (!inv_empty_for(&src, FACE_DOWN)) {

@@ -146,6 +146,9 @@ static uint32_t chunk_hash(int cx, int cz) { return (uint32_t)cx * 0x9E3779B1u ^
 static World *make_world(void) {
     World *w = xcalloc(1, sizeof *w);
     w->has_sky_light = 1;
+    /* the World the renderer shows: particles_spawn ignores any other (the integrated server's own World spawns
+     * none, as vanilla's WorldServer adds nothing to the client's ParticleManager) */
+    w->rendered = 1;
     w->chunk_hash_cap = 64;
     w->chunk_hash = xcalloc(64, sizeof(Chunk *));
     for (int cx = -2; cx <= 2; cx++)
@@ -176,6 +179,11 @@ static void put(World *w, int x, int y, int z, int id, int meta) {
 }
 
 static void get(int i, int *type, double *x, double *y, double *z, float *r, float *g, float *b, int *tex) {
+    /* no such particle (an earlier check failed): zeros, so the checks that follow fail instead of crashing */
+    if (i < 0 || i >= particles_count()) {
+        *type = *tex = -1; *x = *y = *z = 0.0; *r = *g = *b = 0.0f;
+        return;
+    }
     particles_debug_get(i, type, x, y, z, r, g, b, tex);
 }
 

@@ -232,9 +232,13 @@ static void floor_at(World *w, int x0, int z0, int x1, int z1, int y) {
  *   BlockNetherWart: age 3 -> 2 + nextInt(3) warts (mean 3), younger -> 1
  *   BlockCocoa: age 2 -> 3 brown dye, else 1
  *   BlockCrops (wheat, age 7): 1 wheat + 3 draws of nextInt(14) <= 7 seeds (mean 3 * 8/14 = 1.714)
- *   BlockStem (age 7): 3 draws of nextInt(15) <= 7 seeds (mean 3 * 8/15 = 1.6) */
+ *   BlockStem (age 7): 3 draws of nextInt(15) <= 7 seeds (mean 3 * 8/15 = 1.6)
+ * The means are of unseeded draws, so the tolerance has to be statistically safe, not just usually met: with 400
+ * trials 0.15 was 3.5 standard deviations (the stem's per-trial sd is sqrt(3 * 8/15 * 7/15) = 0.86), and one run
+ * in a few hundred failed. 2000 trials make it 7.8 sd for the widest case (odds below 1e-14); the exact cases
+ * (tolerance 0) need only a few. */
 static void test_plant_drops(World *w) {
-    enum { X = 60, Y = 5, Z = 40, TRIALS = 400 };
+    enum { X = 60, Y = 5, Z = 40, TRIALS = 2000, EXACT_TRIALS = 50 };
     clear_area(w, X - 1, Y - 1, Z - 1, X + 1, Y + 1, Z + 1);
     struct { const char *what; int soil, id, meta, item, dmg; double mean, tol; int lo, hi; } cases[] = {
         {"nether wart age 3 -> 2..4 warts, mean 3", 88, 115, 3, 372, -1, 3.0, 0.15, 2, 4},
@@ -253,7 +257,8 @@ static void test_plant_drops(World *w) {
         BState s = world_get_state(w, X, Y, Z);
         const Block *b = bs_block(s);
         int total = 0, lo = 1 << 30, hi = -1;
-        for (int t = 0; t < TRIALS; t++) {
+        int trials = cases[c].tol > 0.0 ? TRIALS : EXACT_TRIALS;
+        for (int t = 0; t < trials; t++) {
             kill_items(w);
             block_drop_as_item(b, w, X, Y, Z, s, 0);
             int n = count_items(w, cases[c].item, cases[c].dmg);
@@ -261,7 +266,7 @@ static void test_plant_drops(World *w) {
             if (n < lo) lo = n;
             if (n > hi) hi = n;
         }
-        double mean = (double)total / TRIALS;
+        double mean = (double)total / trials;
         CHECK(cases[c].what, fabs(mean - cases[c].mean) <= cases[c].tol + 1e-9 && lo >= cases[c].lo && hi <= cases[c].hi,
               "mean %.3f range %d..%d", mean, lo, hi);
     }

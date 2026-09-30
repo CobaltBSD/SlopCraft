@@ -645,6 +645,8 @@ static void register_mod_renderers(void) {
         EntityRenderDef def;
         char full[160];
         if (!d || d->legacy_id < 0) continue;
+        if (!d->base[0] && !d->model[0]) continue;   /* an entity of the mod's own kind: its Java draws it */
+        if (d->java_render) continue;                 /* a Forge mob its own Render draws (Draw's entity pass) */
         snprintf(full, sizeof full, "minecraft:%s", d->model[0] ? d->model : d->base);
         base = render_lookup(full);
         if (!base) base = render_lookup(d->model[0] ? d->model : d->base);
@@ -657,7 +659,14 @@ static void register_mod_renderers(void) {
             LivingRenderer *r = xmalloc(sizeof *r);
             char *tex = xmalloc(160);
             *r = *base->living;
-            snprintf(tex, 160, "textures/entity/%s.png", d->texture);
+            const char *colon = strchr(d->texture, ':');
+            if (colon) {
+                /* a ResourceLocation (a Forge renderer's getEntityTexture): the mod layer's path form puts the
+                 * namespace after the first segment, "textures/<mod>/entity/x.png" (mods.c, split_mod_path) */
+                const char *path = colon + 1, *slash = strchr(path, '/');
+                if (slash) snprintf(tex, 160, "%.*s/%.*s/%s", (int)(slash - path), path, (int)(colon - d->texture), d->texture, slash + 1);
+                else snprintf(tex, 160, "%s", path);
+            } else snprintf(tex, 160, "textures/entity/%s.png", d->texture);
             r->texture = tex;
             r->get_texture = NULL;          /* the borrowed one would answer with the borrowed mob's skin */
             def.living = r;

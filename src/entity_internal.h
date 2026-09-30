@@ -273,6 +273,8 @@ struct EntityVT {
     void  (*write_nbt)(Entity *e, Nbt *t);                           /* type-specific part of writeEntityToNBT */
     int   (*attack_from)(Entity *e, const DamageSource *s, float amount);
     int   (*process_interact)(Entity *e, Entity *player, int hand);
+    /* applyPlayerInteraction (CPacketUseEntity INTERACT_AT; hit relative to the entity's position): 1 SUCCESS, 0 PASS */
+    int   (*apply_player_interaction)(Entity *e, Entity *player, Vec3d hit, int hand);
     void  (*collide_with_player)(Entity *e, Entity *player);
     int   (*can_be_collided_with)(const Entity *e);
     int   (*can_be_pushed)(const Entity *e);

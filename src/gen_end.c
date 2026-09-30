@@ -67,7 +67,10 @@ Chunk *end_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     jr_seed(&g->rand, jl_add(jl_mul((int64_t)cx, 341873128712LL), jl_mul((int64_t)cz, 132897987541LL)));
     Primer *p = xcalloc(1, sizeof *p);
     end_fill_primer(g, cx, cz, p);
-    /* buildSurfaces only touches Blocks.STONE, which the End never contains: no-op */
+    /* buildSurfaces only touches Blocks.STONE, which the End never contains: no-op - but Forge begins it with
+     * ChunkGeneratorEvent.ReplaceBiomeBlocks, whose handlers may change the primer */
+    if ((g_gen_event_mask & (1u << GEV_REPLACE_BIOME_BLOCKS)) && g_gen_replace_biome_blocks_hook)
+        g_gen_replace_biome_blocks_hook(w, cx, cz, p);
     /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
      * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
      * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
@@ -84,6 +87,11 @@ void end_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p) {
     double pnr[297], ar[297], br[297], buf[297];
     double d = 684.412 * 2.0;
     int x = cx * 2, z = cz * 2;
+    /* Forge's ChunkGeneratorEvent.InitNoiseField first: a handler that denies the computation hands back the field */
+    memset(buf, 0, sizeof buf);
+    if (g->world && (g_gen_event_mask & (1u << GEV_INIT_NOISE_FIELD)) && g_gen_init_noise_field_hook
+        && g_gen_init_noise_field_hook(g->world, buf, 297, x, 0, z, 3, 33, 3))
+        goto set_blocks;
     noise_octaves_gen3(&e->perlin1, pnr, x, 0, z, 3, 33, 3, d / 80.0, 4.277575000000001, d / 80.0);
     noise_octaves_gen3(&e->lperlin1, ar, x, 0, z, 3, 33, 3, d, 684.412, d);
     noise_octaves_gen3(&e->lperlin2, br, x, 0, z, 3, 33, 3, d, 684.412, d);
@@ -110,6 +118,7 @@ void end_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p) {
                 buf[idx++] = d7;
             }
         }
+set_blocks:
     /* setBlocksInChunk */
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++)
@@ -220,6 +229,7 @@ void end_populate(ChunkGenerator *g, World *w, int cx, int cz) {
     EndGen *e = g->end;
     JRandom *r = &g->rand; /* not reseeded: continues from the last generateChunk */
     int bx = cx * 16, bz = cz * 16;
+    gen_ev(GEV_POP_PRE, 0, w, r, cx, cz, 0, 0, 0, 0);     /* Forge's PopulateChunkEvent.Pre / Post around it */
     if (g->map_features) structs_generate_structure(g, w, r, cx, cz);
     /* biome.decorate(world, world.rand, pos): the End decorator runs on World.rand, not the generator Random (its
      * ores never match without stone; the spikes use it for the crystal's yaw) */
@@ -268,6 +278,7 @@ void end_populate(ChunkGenerator *g, World *w, int cx, int cz) {
             }
         }
     }
+    gen_ev(GEV_POP_POST, 0, w, r, cx, cz, 0, 0, 0, 0);
 }
 
 /* BiomeEndDecorator.getSpikesForWorld + WorldGenSpikes */

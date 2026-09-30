@@ -2,6 +2,7 @@
     "id": "coppercraft",
     "name": "Coppercraft",
     "version": "1.0.0",
-    "description": "The four registries in one mod: items and blocks, a mob, a dimension of its own, and a screen.",
-    "entry": "init.lua"
+    "description": "Items and blocks, a mob, dimensions, a screen - and what Forge has beyond its registries: block states, a tile entity, a capability, a key binding and a channel, drawing, a chunk generator and a coremod.",
+    "entry": "init.lua",
+    "coremod": "core.lua"
 }

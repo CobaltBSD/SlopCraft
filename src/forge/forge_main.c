@@ -72,6 +72,27 @@ static void settings_load(struct settings *s, const char *gamedir) {
 
 /* True when <gamedir>/mods holds at least one .jar or .zip. Starting a JVM takes a good fraction of a second and
  * 30-odd megabytes, so a FORGE=1 build that finds no mods never pays for one. */
+/* Whether a jar names an entry: its central directory holds every entry's name, uncompressed, at the end of the
+ * file, so a byte search over the tail finds it without inflating anything. */
+static int jar_has_entry(const char *jar, const char *entry) {
+    FILE *f = fopen(jar, "rb");
+    long size, from;
+    size_t n, el = strlen(entry);
+    char *buf;
+    int found = 0;
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    from = size > (8L << 20) ? size - (8L << 20) : 0;
+    fseek(f, from, SEEK_SET);
+    buf = xmalloc((size_t)(size - from) + 1);
+    n = fread(buf, 1, (size_t)(size - from), f);
+    fclose(f);
+    for (size_t i = 0; !found && i + el <= n; i++) found = buf[i] == entry[0] && !memcmp(buf + i, entry, el);
+    free(buf);
+    return found;
+}
+
 static int mods_present(const char *gamedir) {
     char dir[1200];
     snprintf(dir, sizeof dir, "%s/mods", gamedir);
@@ -137,6 +158,26 @@ static const JNINativeMethod g_natives[] = {
     {(char *)"gameVersion", (char *)"()Ljava/lang/String;", (void *)(void (*)(void))n_game_version},
 };
 
+/* A transformer of the game class loader's (LaunchClassLoader.registerTransformer), put in before the layer loads a
+ * class of its own: Forge's EventSubscriptionTransformer, the part the layer needs (slopcraft.forge.EventTransformer),
+ * has to see every event class as it is defined, and the layer's classes load event classes as they are linked. */
+static void early_transformer(JNIEnv *env, const char *name) {
+    jclass cl = (*env)->FindClass(env, "java/lang/ClassLoader");
+    jmethodID sys = cl ? (*env)->GetStaticMethodID(env, cl, "getSystemClassLoader", "()Ljava/lang/ClassLoader;") : NULL;
+    jobject loader = sys ? (*env)->CallStaticObjectMethod(env, cl, sys) : NULL;
+    jclass lc = loader ? (*env)->GetObjectClass(env, loader) : NULL;
+    jmethodID reg = lc ? (*env)->GetMethodID(env, lc, "registerTransformer", "(Ljava/lang/String;)V") : NULL;
+    if (reg) {
+        jstring s = fj_str(env, name);
+        (*env)->CallVoidMethod(env, loader, reg, s);
+        if (s) (*env)->DeleteLocalRef(env, s);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);   /* not the game class loader: nothing to do */
+    if (lc) (*env)->DeleteLocalRef(env, lc);
+    if (loader) (*env)->DeleteLocalRef(env, loader);
+    if (cl) (*env)->DeleteLocalRef(env, cl);
+}
+
 static int register_natives(JNIEnv *env) {
     jclass c = (*env)->FindClass(env, "slopcraft/forge/Native");
     if (!c) { fj_check(env, "finding slopcraft.forge.Native"); return 0; }
@@ -184,6 +225,8 @@ static void read_mod_list(JNIEnv *env) {
 
 /* ------------------------------------------------------------------ src/forge.h */
 
+int (*g_forge_bridge_install)(JNIEnv *env);
+
 int forge_boot(const char *root, const char *gamedir) {
     struct settings s;
     settings_load(&s, gamedir);
@@ -206,8 +249,50 @@ int forge_boot(const char *root, const char *gamedir) {
         log_warn("forge: there are mods in %s/mods but no Java; set javaHome in slopcraft-forge.txt or JAVA_HOME", gamedir);
         return -1;
     }
+    /* The shim built against the real libraries has a class path file beside it: the vanilla resources jar and
+     * the library jars, one per line, relative to the project root. The shim built without them has none. */
+    static char classpath[32000];
+    snprintf(classpath, sizeof classpath, "%s", jar);
+    {
+        char cpf[1300];
+        size_t len = 0;
+        char *text;
+        snprintf(cpf, sizeof cpf, "%.*s.classpath", (int)(strlen(jar) > 4 ? strlen(jar) - 4 : strlen(jar)), jar);
+        text = (char *)file_read(cpf, &len);
+        if (text) {
+#ifdef _WIN32
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            int entries = 0;
+            for (char *line = text, *next; line && line < text + len; line = next) {
+                next = strchr(line, '\n');
+                if (next) *next++ = 0;
+                size_t l = strlen(line);
+                while (l && (line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
+                if (!l) continue;
+                size_t at = strlen(classpath);
+                if (line[0] == '/' || (l > 1 && line[1] == ':'))
+                    snprintf(classpath + at, sizeof classpath - at, "%c%s", sep, line);
+                else
+                    snprintf(classpath + at, sizeof classpath - at, "%c%s/%s", sep, root, line);
+                entries++;
+            }
+            free(text);
+            log_info("forge: %d library jar(s) on the class path (%s)", entries, cpf);
+        }
+    }
+    /* The game class loader (net.minecraft.launchwrapper.LaunchClassLoader, the one FML runs under) becomes the
+     * JVM's system class loader when the shim has it: then Forge's own code sees the mods' classes by name, and a
+     * coremod's transformers see every class the game defines. An older shim without it runs as before. */
+    static char jvm_args[1400];
+    snprintf(jvm_args, sizeof jvm_args, "%s%s",
+             jar_has_entry(jar, "net/minecraft/launchwrapper/LaunchClassLoader.class")
+                 ? "-Djava.system.class.loader=net.minecraft.launchwrapper.LaunchClassLoader -Xshare:off " : "",
+             s.jvm_args);
     char err[512] = "";
-    if (!fj_start(lib, home, jar, s.jvm_args, err, sizeof err)) {
+    if (!fj_start(lib, home, classpath, jvm_args, gamedir, err, sizeof err)) {
         snprintf(g_status, sizeof g_status, "the JVM in %s would not start: %s", home, err);
         log_warn("forge: could not start the JVM in %s: %s; the game runs unmodded", home, err);
         return -1;
@@ -215,11 +300,30 @@ int forge_boot(const char *root, const char *gamedir) {
     log_info("forge: Java %s", home);
 
     JNIEnv *env = fj_env;
+    if (jar_has_entry(jar, "slopcraft/forge/EventTransformer.class")) early_transformer(env, "slopcraft.forge.EventTransformer");
     if (!register_natives(env)) {
         snprintf(g_status, sizeof g_status, "the shim jar does not match this client; rebuild it with \"make -C java\"");
         log_warn("forge: the shim jar does not match this client");
         return -2;
     }
+    {
+        /* the mods' access transformers, before the bridge's classes are loaded: verifying those defines some of
+         * vanilla's classes, which a mod's rules must reach first (the full shim only) */
+        jclass at = (*env)->FindClass(env, "slopcraft/forge/ModAccessTransformer");
+        if (at) {
+            jmethodID m = (*env)->GetStaticMethodID(env, at, "installFor", "(Ljava/lang/String;)V");
+            if (m) {
+                jstring jg = fj_str(env, gamedir);
+                (*env)->CallStaticVoidMethod(env, at, m, jg);
+                (*env)->DeleteLocalRef(env, jg);
+            }
+            fj_check(env, "ModAccessTransformer.installFor");
+            (*env)->DeleteLocalRef(env, at);
+        } else {
+            (*env)->ExceptionClear(env);
+        }
+    }
+    if (g_forge_bridge_install) g_forge_bridge_install(env);
     snprintf(g_status, sizeof g_status, "the Forge layer failed to start; see the log");
     jclass host = (*env)->FindClass(env, "slopcraft/forge/Host");
     if (!host) { fj_check(env, "finding slopcraft.forge.Host"); return -2; }

@@ -1,0 +1,2 @@
+This coremod transforms a class with ASM's tree API (org.objectweb.asm), which only the full shim's class path
+carries (make -C java full full-mods). The loader-only testmods target skips it.

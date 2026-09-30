@@ -114,6 +114,22 @@ public final class ClassScanner {
         return a;
     }
 
+    /* A class-valued element (@CapabilityInject(IEnergyStorage.class)): FML's ASMDataTable holds these as ASM's Type,
+     * and Forge's own code casts to it (CapabilityManager.injectCapabilities). When ASM is on the class path - the
+     * full shim puts it there - it is a real Type; without it, the descriptor string the loader-only shim uses. */
+    private static java.lang.reflect.Method asmGetType;
+    private static boolean asmLooked;
+
+    static Object classValue(String desc) {
+        if (!asmLooked) {
+            asmLooked = true;
+            try { asmGetType = Class.forName("org.objectweb.asm.Type").getMethod("getType", String.class); }
+            catch (ReflectiveOperationException | LinkageError e) { asmGetType = null; }
+        }
+        if (asmGetType == null) return desc;
+        try { return asmGetType.invoke(null, desc); } catch (ReflectiveOperationException e) { return desc; }
+    }
+
     private Object elementValue() throws IOException {
         int tag = in.readUnsignedByte();
         switch (tag) {
@@ -124,7 +140,7 @@ public final class ClassScanner {
             case 'I': case 'J': case 'F': case 'D': return cp[in.readUnsignedShort()];
             case 's': return utf(in.readUnsignedShort());
             case 'e': { String d = utf(in.readUnsignedShort()); return new EnumValue(d, utf(in.readUnsignedShort())); }
-            case 'c': return utf(in.readUnsignedShort());
+            case 'c': return classValue(utf(in.readUnsignedShort()));
             case '@': {
                 Annotation a = annotation();
                 Map<String, Object> m = new LinkedHashMap<>(a.values);

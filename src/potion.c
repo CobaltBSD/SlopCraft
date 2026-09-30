@@ -218,6 +218,13 @@ int potion_color_of(const Effect *list, int n) {
 /* EntityLivingBase.updatePotionEffects */
 void potion_tick_effects(Entity *e) {
     Living *lv = entity_living(e);
+    if (e->world && e->world->is_remote) {
+        /* a client's copy (EntityLivingBase.updatePotionEffects on a WorldClient): the durations count down, which
+         * the inventory's timers and night vision's fading read, but only the server applies an effect or ends one
+         * (SPacketRemoveEntityEffect) */
+        for (int i = 0; i < lv->effect_count; i++) if (lv->effects[i].duration > 0) lv->effects[i].duration--;
+        return;
+    }
     for (int i = 0; i < lv->effect_count; i++) {
         Effect *ef = &lv->effects[i];
         int alive = 0;

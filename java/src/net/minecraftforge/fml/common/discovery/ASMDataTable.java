@@ -7,9 +7,17 @@ public class ASMDataTable {
     public static final class ASMData {
         private final String annotationName, className, objectName;
         private final Map<String, Object> annotationInfo;
+        private ModCandidate candidate;
         public ASMData(String annotationName, String className, String objectName, Map<String, Object> info) {
             this.annotationName = annotationName; this.className = className; this.objectName = objectName; annotationInfo = info;
         }
+        public ASMData(ModCandidate candidate, String annotationName, String className, String objectName, Map<String, Object> info) {
+            this(annotationName, className, objectName, info);
+            this.candidate = candidate;
+        }
+        /** the jar the annotated class came from */
+        public ModCandidate getCandidate() { return candidate; }
+        public ASMData copy(Map<String, Object> newAnnotationInfo) { return new ASMData(candidate, annotationName, className, objectName, newAnnotationInfo); }
         public String getAnnotationName() { return annotationName; }
         public String getClassName() { return className; }
         public String getObjectName() { return objectName; }
@@ -18,6 +26,9 @@ public class ASMDataTable {
     private final Map<String, Set<ASMData>> byAnnotation = new HashMap<>();
     public void addASMData(String annotation, String className, String objectName, Map<String, Object> info) {
         byAnnotation.computeIfAbsent(annotation, k -> new LinkedHashSet<>()).add(new ASMData(annotation, className, objectName, info));
+    }
+    public void addASMData(ModCandidate candidate, String annotation, String className, String objectName, Map<String, Object> info) {
+        byAnnotation.computeIfAbsent(annotation, k -> new LinkedHashSet<>()).add(new ASMData(candidate, annotation, className, objectName, info));
     }
     public Set<ASMData> getAll(String annotation) { Set<ASMData> s = byAnnotation.get(annotation); return s == null ? Collections.emptySet() : s; }
 }

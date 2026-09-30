@@ -21,6 +21,7 @@ int file_write(const char *path, const uint8_t *data, size_t len);
 int file_exists(const char *path);
 int dir_create(const char *path);
 int dir_create_all(const char *path);               /* File.mkdirs: every missing component, ok if it exists */
+int dir_delete_tree(const char *path);              /* the folder and everything in it; 1 when all went */
 int64_t util_wall_millis(void);                     /* System.currentTimeMillis (wall clock, ms) */
 
 typedef struct { uint8_t *data; size_t len, cap; } Buf;
@@ -128,5 +129,6 @@ Nbt *nbt_set_string(Nbt *c, const char *name, const char *s);
  *   thread_guard_client_only  at the top of a function that must only run there */
 void thread_guard_set_client(void);
 void thread_guard_client_only(const char *what);
+int  thread_is_client(void);   /* 1 on the thread thread_guard_set_client was called on */
 
 #endif

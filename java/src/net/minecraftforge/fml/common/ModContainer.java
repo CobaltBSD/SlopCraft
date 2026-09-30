@@ -12,7 +12,7 @@ public interface ModContainer {
     String getVersion();
     File getSource();
     ModMetadata getMetadata();
-    void bindMetadata(Object mc);
+    void bindMetadata(MetadataCollection mc);
     void setEnabledState(boolean enabled);
     Set<ArtifactVersion> getRequirements();
     List<ArtifactVersion> getDependencies();

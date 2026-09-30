@@ -1,0 +1,534 @@
+/* Guis - a mod's screens, as FML runs them, on the engine's windows.
+ *
+ * SERVER. EntityPlayer.openGui on the logical server asks the mod's IGuiHandler for its Container
+ * (getServerGuiElement) and the engine opens a window for it (src/server_window.c, GUI_FORGE): the Container's own
+ * slots become the window's, in the Container's order (which is the protocol's), the mod's slots mirroring the
+ * inventories they are slots of and the player's slots being the engine player's inventory itself. The client is
+ * told with FML's own OpenGui message (channel "FML", discriminator 1: window id, mod id, gui id, x, y, z), as
+ * Forge's server does. Clicks are the engine's container logic (the port of Container.slotClick that every vanilla
+ * window uses) over the mirror, asking the mod's Slot.isItemValid and getItemStackLimit; after each click the
+ * mirror is written into the mod's slots (Slot.putStack), and every tick the Container's detectAndSendChanges runs
+ * - where a machine does its work - and the mirror is read back, so what the mod's code changes reaches the
+ * player too. canInteractWith is asked every tick and closes the window, onContainerClosed runs when it closes.
+ *
+ * CLIENT. The OpenGui message asks the mod's handler for its client element (getClientGuiElement), a GuiContainer
+ * whose Container gives the slot positions, and the engine shows a container screen with those slots: the engine
+ * draws and clicks the slots, the mod's GuiContainer draws its background and foreground layers and its buttons
+ * through the recorded drawing calls (GuiOps), and gets the clicks that miss the slots. Minecraft.displayGuiScreen
+ * of any other GuiScreen (a client-only screen, openGui on the client) shows it the same way, drawScreen and all.
+ *
+ * Everything a mod's code throws here is caught, logged with the mod, and ends in the screen being closed. */
+package slopcraft.forge;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.inventory.GuiContainer;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.InventoryPlayer;
+import net.minecraft.inventory.Container;
+import net.minecraft.inventory.Slot;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraft.world.World;
+import net.minecraftforge.fml.common.ModContainer;
+import net.minecraftforge.fml.common.network.NetworkRegistry;
+
+public final class Guis {
+    private Guis() {}
+
+    /* ================================================================== server */
+
+    private static final class Window {
+        Container container;
+        EntityPlayer player;
+        String mod;
+        Slot[] own;                     // the mod's own slots, by the ordinal the engine's mirror uses
+    }
+
+    private static final Map<Integer, Window> WINDOWS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger HANDLES = new java.util.concurrent.atomic.AtomicInteger(1);
+
+    public static void open(EntityPlayer player, Object mod, int id, World world, int x, int y, int z) {
+        ModContainer mc = ModLoader.containerFor(mod);
+        if (mc == null) { Host.log(1, "forge: openGui for an unknown mod " + mod); return; }
+        if (world == null) world = player.world;
+        if (world.isRemote) {
+            // FMLNetworkHandler.openGui on the client: a screen with no server half
+            Object gui;
+            try { gui = NetworkRegistry.INSTANCE.getLocalGuiContainer(mc, player, id, world, x, y, z); }
+            catch (Throwable t) { Host.fail(mc.getModId(), "opening screen " + id, t); return; }
+            if (gui instanceof GuiScreen) display((GuiScreen) gui);
+            return;
+        }
+        Object server;
+        try { server = NetworkRegistry.INSTANCE.getRemoteGuiContainer(mc, player, id, world, x, y, z); }
+        catch (Throwable t) { Host.fail(mc.getModId(), "opening container " + id, t); return; }
+        if (!(server instanceof Container)) return;       // FML: no container, no window
+        Container c = (Container) server;
+        int[] layout = new int[c.inventorySlots.size()];
+        int handle = register(player, c, mc.getModId(), layout);
+        int wid = NativeBridge.openWindow(world.sc_dim, player.sc_id, handle, mc.getModId(), id, x, y, z, layout);
+        if (wid < 0) { WINDOWS.remove(handle); return; }
+        c.windowId = wid;
+        player.openContainer = c;
+    }
+
+    /** a Container as a window the engine runs: its handle; layout gets the slots' codes */
+    private static int register(EntityPlayer player, Container c, String mod, int[] layout) {
+        List<Slot> slots = c.inventorySlots;
+        Slot[] own = new Slot[slots.size()];
+        int n = 0;
+        for (int i = 0; i < slots.size(); i++) {
+            Slot s = slots.get(i);
+            if (s.inventory instanceof InventoryPlayer && s.getSlotIndex() >= 0 && s.getSlotIndex() < 41) layout[i] = -1 - s.getSlotIndex();
+            else { layout[i] = n; own[n++] = s; }
+        }
+        Window w = new Window();
+        w.container = c;
+        w.player = player;
+        w.mod = mod;
+        w.own = java.util.Arrays.copyOf(own, n);
+        int handle = HANDLES.getAndIncrement();
+        WINDOWS.put(handle, w);
+        return handle;
+    }
+
+    /* ---- vanilla's own way, which many mods use instead of openGui: EntityPlayerMP.getNextWindowId, the mod's
+     * packet to its client, player.openContainer = container, container.addListener(player) - which calls
+     * sendAllContents, where the engine's window for the container is made (EntityPlayerMP) */
+
+    public static int nextWindowId(EntityPlayer p) {
+        return p.world == null || p.world.isRemote ? 1 : NativeBridge.nextWindowId(p.world.sc_dim, p.sc_id);
+    }
+
+    public static void attach(EntityPlayer player, Container c) {
+        if (player.world == null || player.world.isRemote || c == null || c.inventorySlots.isEmpty()) return;
+        for (Window w : WINDOWS.values()) if (w.container == c) return;
+        int[] layout = new int[c.inventorySlots.size()];
+        String mod = modOf(c);
+        int handle = register(player, c, mod, layout);
+        int wid = NativeBridge.attachWindow(player.world.sc_dim, player.sc_id, handle, c.windowId, layout);
+        if (wid < 0) { WINDOWS.remove(handle); return; }
+        c.windowId = wid;
+    }
+
+    /** closeScreen (send = the close packet too) / closeContainer: the engine's window for c, if it has one */
+    public static boolean close(EntityPlayer player, Container c, boolean send) {
+        if (player.world == null || player.world.isRemote) return false;
+        for (Window w : WINDOWS.values())
+            if (w.container == c && w.player == player) { NativeBridge.closeWindow(player.world.sc_dim, player.sc_id, send); return true; }
+        return false;
+    }
+
+    public static void property(EntityPlayer player, Container c, int prop, int value) {
+        if (player.world != null && !player.world.isRemote && c != null)
+            NativeBridge.windowProperty(player.world.sc_dim, player.sc_id, c.windowId, prop, value);
+    }
+
+    private static String modOf(Object o) {
+        String n = o.getClass().getName();
+        for (ModContainer mc : ModLoader.containers())
+            if (mc.getSource() != null && o.getClass().getProtectionDomain() != null
+                && o.getClass().getProtectionDomain().getCodeSource() != null
+                && o.getClass().getProtectionDomain().getCodeSource().getLocation() != null
+                && o.getClass().getProtectionDomain().getCodeSource().getLocation().toString().contains(mc.getSource().getName()))
+                return mc.getModId();
+        return n;
+    }
+
+    /** the engine's mirror of the mod's slots, as {Items: [{Slot: ordinal, id, Count, Damage, tag}]}; tick = 1 runs
+     *  the Container's detectAndSendChanges first, as vanilla does every tick */
+    public static byte[] windowRead(int handle, boolean tick) {
+        Window w = WINDOWS.get(handle);
+        if (w == null) return new byte[0];
+        try {
+            if (tick) w.container.detectAndSendChanges();
+            NBTTagList items = new NBTTagList();
+            for (int k = 0; k < w.own.length; k++) {
+                ItemStack s = w.own[k].getStack();
+                if (s == null || s.isEmpty()) continue;
+                NBTTagCompound c = s.writeToNBT(new NBTTagCompound());
+                c.setInteger("Slot", k);
+                items.appendTag(c);
+            }
+            NBTTagCompound root = new NBTTagCompound();
+            root.setTag("Items", items);
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            net.minecraft.nbt.CompressedStreamTools.write(root, new java.io.DataOutputStream(bo));
+            return bo.toByteArray();
+        } catch (Throwable t) {
+            Host.fail(w.mod, "reading its container", t);
+            return new byte[0];
+        }
+    }
+
+    /** the mirror after a click, written into the mod's slots where it differs */
+    public static void windowWrite(int handle, byte[] nbt) {
+        Window w = WINDOWS.get(handle);
+        if (w == null || nbt == null || nbt.length == 0) return;
+        try {
+            NBTTagCompound root = net.minecraft.nbt.CompressedStreamTools.read(new java.io.DataInputStream(new java.io.ByteArrayInputStream(nbt)));
+            ItemStack[] now = new ItemStack[w.own.length];
+            java.util.Arrays.fill(now, ItemStack.EMPTY);
+            NBTTagList items = root.getTagList("Items", 10);
+            for (int i = 0; i < items.tagCount(); i++) {
+                NBTTagCompound c = items.getCompoundTagAt(i);
+                int k = c.getInteger("Slot");
+                if (k >= 0 && k < now.length) now[k] = new ItemStack(c);
+            }
+            for (int k = 0; k < w.own.length; k++)
+                if (!ItemStack.areItemStacksEqual(w.own[k].getStack(), now[k])) w.own[k].putStack(now[k]);
+        } catch (Throwable t) {
+            Host.fail(w.mod, "writing its container", t);
+        }
+    }
+
+    public static boolean windowValid(int handle, int ordinal, byte[] stack) {
+        Window w = WINDOWS.get(handle);
+        if (w == null || ordinal < 0 || ordinal >= w.own.length) return true;
+        try {
+            ItemStack s = Bridge.stackFromNbt(stack);
+            // a stack Java has no item for would be written into the mod's slot as nothing, and so be lost
+            if (s.isEmpty() && stack != null && stack.length > 0) return false;
+            return w.own[ordinal].isItemValid(s);
+        }
+        catch (Throwable t) { Host.fail(w.mod, "Slot.isItemValid", t); return false; }
+    }
+
+    public static int windowLimit(int handle, int ordinal, byte[] stack) {
+        Window w = WINDOWS.get(handle);
+        if (w == null || ordinal < 0 || ordinal >= w.own.length) return 64;
+        try {
+            ItemStack s = Bridge.stackFromNbt(stack);
+            return s.isEmpty() ? w.own[ordinal].getSlotStackLimit() : w.own[ordinal].getItemStackLimit(s);
+        } catch (Throwable t) { Host.fail(w.mod, "Slot.getItemStackLimit", t); return 64; }
+    }
+
+    public static boolean windowCanInteract(int handle) {
+        Window w = WINDOWS.get(handle);
+        if (w == null) return false;
+        try { return w.container.canInteractWith(w.player); }
+        catch (Throwable t) { Host.fail(w.mod, "Container.canInteractWith", t); return false; }
+    }
+
+    public static void windowClosed(int handle) {
+        Window w = WINDOWS.remove(handle);
+        if (w == null) return;
+        try { w.container.onContainerClosed(w.player); }
+        catch (Throwable t) { Host.fail(w.mod, "Container.onContainerClosed", t); }
+        if (w.player.openContainer == w.container) w.player.openContainer = w.player.inventoryContainer;
+    }
+
+    /* ================================================================== client */
+
+    private static final Map<Integer, GuiScreen> SCREENS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static int shown;                          // the handle the engine is showing, 0 none
+    private static int screenW = 320, screenH = 240;
+
+    private static Minecraft mc(int dim, int playerId) {
+        Minecraft mc = Minecraft.getMinecraft();
+        World w = Peers.world(dim, true);
+        EntityPlayer p = Peers.player(w, playerId);
+        if (w instanceof net.minecraft.client.multiplayer.WorldClient) mc.world = (net.minecraft.client.multiplayer.WorldClient) w;
+        if (p instanceof net.minecraft.client.entity.EntityPlayerSP) mc.player = (net.minecraft.client.entity.EntityPlayerSP) p;
+        return mc;
+    }
+
+    /** FML's OpenGui arrived: the mod's client element. {handle, isContainer, xSize, ySize, n, (code, x, y) * n},
+     *  code as openWindow's layout; null when the mod has none. */
+    public static int[] clientOpen(int windowId, String modId, int guiId, int x, int y, int z, int dim, int playerId,
+                                   int width, int height) {
+        ModContainer mc = ModLoader.byId(modId);
+        if (mc == null) { Host.log(1, "forge: the server opened a screen of " + modId + ", which is not loaded here"); return null; }
+        screenW = width;
+        screenH = height;
+        Minecraft m = mc(dim, playerId);
+        Object gui;
+        try { gui = NetworkRegistry.INSTANCE.getLocalGuiContainer(mc, m.player, guiId, m.world, x, y, z); }
+        catch (Throwable t) { Host.fail(modId, "opening screen " + guiId, t); return null; }
+        if (!(gui instanceof GuiScreen)) return null;
+        GuiScreen s = (GuiScreen) gui;
+        int handle = HANDLES.getAndIncrement();
+        SCREENS.put(handle, s);
+        try { s.setWorldAndResolution(m, width, height); }
+        catch (Throwable t) { Host.fail(modId, "initGui", t); SCREENS.remove(handle); return null; }
+        if (s instanceof GuiContainer) {
+            GuiContainer g = (GuiContainer) s;
+            if (g.inventorySlots != null) g.inventorySlots.windowId = windowId;
+            m.currentScreen = s;
+            shown = handle;
+            return describe(handle, g);
+        }
+        m.currentScreen = s;
+        shown = handle;
+        return new int[] {handle, 0, width, height, 0};
+    }
+
+    private static int[] describe(int handle, GuiContainer g) {
+        List<Slot> slots = g.inventorySlots == null ? java.util.Collections.emptyList() : g.inventorySlots.inventorySlots;
+        int[] out = new int[5 + slots.size() * 3];
+        out[0] = handle; out[1] = 1; out[2] = g.getXSize(); out[3] = g.getYSize(); out[4] = slots.size();
+        int n = 0;
+        for (int i = 0; i < slots.size(); i++) {
+            Slot s = slots.get(i);
+            boolean player = s.inventory instanceof InventoryPlayer && s.getSlotIndex() >= 0 && s.getSlotIndex() < 41;
+            out[5 + i * 3] = player ? -1 - s.getSlotIndex() : n++;
+            out[6 + i * 3] = s.xPos;
+            out[7 + i * 3] = s.yPos;
+        }
+        return out;
+    }
+
+    /* ---- the engine's own screens, which are vanilla's classes to a mod */
+    private static final String[] VANILLA_PACKAGES = {"net.minecraft.client.gui.", "net.minecraft.client.gui.inventory.",
+        "net.minecraft.client.gui.advancements.", "net.minecraft.client.gui.achievement.", "net.minecraftforge.fml.client."};
+
+    /** vanilla's class for an engine screen's name (GuiOptions, GuiModList ...), made without its constructor: what a
+     *  GuiOpenEvent handler looks at with instanceof; null when vanilla has no such class */
+    private static GuiScreen token(String simpleName) {
+        for (String p : VANILLA_PACKAGES) {
+            try {
+                Class<?> c = Class.forName(p + simpleName, false, Guis.class.getClassLoader());
+                if (GuiScreen.class.isAssignableFrom(c)) return (GuiScreen) Reflect.allocate(c);
+            } catch (ClassNotFoundException ignored) { /* the next package */ }
+            catch (Throwable t) { return null; }
+        }
+        return null;
+    }
+
+    /** the engine is about to show one of its screens (game.h g_forge_screen_open_hook), or none: GuiOpenEvent for
+     *  it. 0 shows it, 1 means a handler cancelled it or showed a screen of its own, 2 that it asked for none. */
+    static int engineScreenOpening(String name) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try {
+            GuiScreen token = name == null ? null : token(name);
+            if (name != null && token == null) return 0;
+            net.minecraftforge.client.event.GuiOpenEvent ev = new net.minecraftforge.client.event.GuiOpenEvent(token);
+            if (net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev)) return name == null ? 0 : 1;
+            GuiScreen g = ev.getGui();
+            if (g == token) return 0;
+            if (g == null) return name == null ? 0 : 2;
+            if (!openEngineScreen(g)) display(g);
+            return 1;
+        } catch (Throwable t) {
+            Host.log(1, "forge: GuiOpenEvent for " + name + " failed: " + t);
+            return 0;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    /* ---- a mod's config screen, from the Mods screen (FMLClientHandler.getGuiFactoryFor, GuiModList's Config) */
+    private static final Map<String, net.minecraftforge.fml.client.IModGuiFactory> FACTORIES = new HashMap<>();
+
+    /** the mod's @Mod(guiFactory), made and initialised once; null when it names none or it failed */
+    private static net.minecraftforge.fml.client.IModGuiFactory factory(String modId) {
+        if (FACTORIES.containsKey(modId)) return FACTORIES.get(modId);
+        net.minecraftforge.fml.client.IModGuiFactory f = null;
+        ModContainer mc = ModLoader.byId(modId);
+        String cls = mc == null ? null : mc.getGuiClassName();
+        if (cls != null && !cls.isEmpty()) {
+            try {
+                Object mod = mc.getMod();
+                ClassLoader cl = mod != null ? mod.getClass().getClassLoader() : Guis.class.getClassLoader();
+                f = (net.minecraftforge.fml.client.IModGuiFactory) Class.forName(cls, true, cl).getDeclaredConstructor().newInstance();
+                f.initialize(Minecraft.getMinecraft());
+            } catch (Throwable t) {
+                Host.log(1, "forge: " + modId + "'s gui factory " + cls + " failed: " + t);
+                f = null;
+            }
+        }
+        FACTORIES.put(modId, f);
+        return f;
+    }
+
+    /** whether the mod has a config screen (open false), or open it over the Mods screen (open true); the screen's
+     *  way back is vanilla's GuiModList, which is the engine's (openEngineScreen) */
+    static boolean modConfig(String modId, boolean open) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try {
+            net.minecraftforge.fml.client.IModGuiFactory f = factory(modId);
+            if (f == null || !f.hasConfigGui()) return false;
+            if (!open) return true;
+            GuiScreen s = f.createConfigGui(token("GuiModList"));
+            if (s == null) return false;
+            Minecraft.getMinecraft().displayGuiScreen(s);
+            return true;
+        } catch (Throwable t) {
+            Host.log(1, "forge: " + modId + "'s config screen failed: " + t);
+            Host.logThrowable(t);
+            return false;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    /** a mod asked for one of vanilla's own screens by class (new GuiOptions(...)): the engine's, when it has it */
+    public static boolean openEngineScreen(GuiScreen s) {
+        Class<?> c = s.getClass();
+        String n = c.getName();
+        for (String p : VANILLA_PACKAGES)
+            if (n.startsWith(p) && n.indexOf('.', p.length()) < 0 && n.indexOf('$') < 0)
+                return Engine.openEngineScreen(c.getSimpleName());
+        return false;
+    }
+
+    /** Minecraft.displayGuiScreen: a mod's own screen, or null to close whatever of the mod's is showing. A
+     *  GuiContainer is shown with its Container's slots once its window id is known: a mod sets it right after
+     *  displayGuiScreen returns (the packet handler of a mod that opens containers itself), so that one waits for
+     *  flushPending - the end of the packet, or the next client tick. */
+    public static void display(GuiScreen s) {
+        Minecraft m = Minecraft.getMinecraft();
+        if (s == null) {
+            if (shown != 0) { NativeBridge.closeScreen(); }
+            return;
+        }
+        int handle = HANDLES.getAndIncrement();
+        SCREENS.put(handle, s);
+        try { s.setWorldAndResolution(m, screenW, screenH); }
+        catch (Throwable t) { Host.log(1, "forge: a screen's initGui failed: " + t); Host.logThrowable(t); SCREENS.remove(handle); return; }
+        m.currentScreen = s;
+        shown = handle;
+        if (s instanceof GuiContainer && ((GuiContainer) s).inventorySlots != null) { pending = handle; return; }
+        NativeBridge.showScreen(handle, false, 0, screenW, screenH, new int[0]);
+    }
+
+    private static volatile int pending;
+
+    /** a GuiContainer that displayGuiScreen showed is put up now, with its window id */
+    public static void flushPending() {
+        int handle = pending;
+        if (handle == 0) return;
+        pending = 0;
+        GuiScreen s = SCREENS.get(handle);
+        if (!(s instanceof GuiContainer) || shown != handle) return;
+        GuiContainer g = (GuiContainer) s;
+        int[] d = describe(handle, g);
+        int[] slots = java.util.Arrays.copyOfRange(d, 5, d.length);
+        NativeBridge.showScreen(handle, true, g.inventorySlots.windowId, g.getXSize(), g.getYSize(), slots);
+    }
+
+    /** one layer of a frame: 0 the background (and a GuiContainer's buttons, as drawScreen draws them before the
+     *  slots), 1 the foreground, drawn translated to the container's corner. {int[] ops, String[] strings} */
+    public static Object[] clientDraw(int handle, int layer, int mx, int my, float partial) {
+        GuiScreen s = SCREENS.get(handle);
+        GuiOps.begin();
+        try {
+            if (s instanceof GuiContainer) {
+                GuiContainer g = (GuiContainer) s;
+                if (layer == 0) { g.sc_background(partial, mx, my); g.sc_buttons(mx, my, partial); }
+                else if (layer == 1) g.sc_foreground(mx, my);
+                else g.sc_post(mx, my, partial);
+            } else if (s != null && layer == 0) {
+                s.drawScreen(mx, my, partial);
+            }
+        } catch (Throwable t) {
+            Host.log(1, "forge: " + s.getClass().getName() + " failed to draw: " + t);
+        }
+        return GuiOps.end();
+    }
+
+    /** LWJGL's Mouse event for a point of the scaled screen: in window pixels from the bottom, rounded so that
+     *  vanilla's GuiScreen.handleMouseInput scales it back to the same point. Minecraft.displayWidth/Height are the
+     *  window's as the event is handed over. */
+    private static void mouseEvent(GuiScreen s, int button, boolean down, int x, int y, int wheel) {
+        Minecraft m = Minecraft.getMinecraft();
+        int[] st = Engine.mouse();
+        int dw = st != null && st.length >= 5 && st[3] > 0 ? st[3] : Math.max(1, s.width * 2);
+        int dh = st != null && st.length >= 5 && st[4] > 0 ? st[4] : Math.max(1, s.height * 2);
+        m.displayWidth = dw;
+        m.displayHeight = dh;
+        int w = Math.max(1, s.width), h = Math.max(1, s.height);
+        int ex = (int) (((long) x * dw + w - 1) / w);
+        int ey = (int) (((long) (h - 1 - y) * dh + h - 1) / h);
+        org.lwjgl.input.Mouse.sc_event(button, down, ex, ey, wheel);
+    }
+
+    /** vanilla's input for a screen of the mod's own: GuiScreen.handleMouseInput with LWJGL's event, which a screen
+     *  overrides to scroll its list (Forge's GuiConfig, GuiSlot) */
+    private static void mouseInput(GuiScreen s, int button, boolean down, int x, int y, int wheel) throws java.io.IOException {
+        mouseEvent(s, button, down, x, y, wheel);
+        if (net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Pre(s))) return;
+        s.handleMouseInput();
+        if (Minecraft.getMinecraft().currentScreen == s)
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Post(s));
+    }
+
+    /** true when the mod's screen took the click (a GuiContainer's button: the engine's slots do not get it) */
+    public static boolean clientMouse(int handle, int x, int y, int button, boolean down) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null) return false;
+        try {
+            if (s instanceof GuiContainer) return down && ((GuiContainer) s).sc_buttonClick(x, y, button);
+            mouseInput(s, button, down, x, y, 0);
+            return true;
+        } catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed a click: " + t); Host.logThrowable(t); return false; }
+    }
+
+    /** the pointer moved with a button held: mouseClickMove, a slider's drag, a list's scroll bar */
+    public static void clientDrag(int handle, int x, int y, int button) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null || s instanceof GuiContainer) return;
+        try { mouseInput(s, -1, false, x, y, 0); }
+        catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed a drag: " + t); }
+    }
+
+    /** the wheel, an event a notch in LWJGL's units (120; up is positive), as Windows delivers it: a list scrolls */
+    public static void clientWheel(int handle, int x, int y, int notches) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null || s instanceof GuiContainer) return;
+        try { for (int i = 0; i < Math.abs(notches) && SCREENS.get(handle) == s; i++) mouseInput(s, -1, false, x, y, Integer.signum(notches) * 120); }
+        catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed a scroll: " + t); }
+    }
+
+    /** doesGuiPauseGame, as the screen is put up */
+    public static boolean clientPauses(int handle) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null || s instanceof GuiContainer) return false;
+        try { return s.doesGuiPauseGame(); } catch (Throwable t) { return false; }
+    }
+
+    /** true when the mod's screen took the key: always for a screen of its own; for a GuiContainer, when the key
+     *  did not reach vanilla's GuiContainer.keyTyped (Esc, E, the hotbar - the engine's container screen does those) */
+    public static boolean clientKey(int handle, char c, int key) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null) return false;
+        try {
+            org.lwjgl.input.Keyboard.sc_event(c, key, true);
+            if (s instanceof GuiContainer) return ((GuiContainer) s).sc_containerKey(c, key);
+            s.sc_keyTyped(c, key);
+            return true;
+        } catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed a key: " + t); return false; }
+    }
+
+    public static void clientTick(int handle) {
+        GuiScreen s = SCREENS.get(handle);
+        if (s == null) return;
+        try { s.updateScreen(); } catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed to tick: " + t); }
+    }
+
+    public static void clientResize(int handle, int width, int height) {
+        GuiScreen s = SCREENS.get(handle);
+        screenW = width;
+        screenH = height;
+        if (s == null) return;
+        try { s.setWorldAndResolution(Minecraft.getMinecraft(), width, height); }
+        catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed to lay out: " + t); }
+    }
+
+    public static void clientClosed(int handle) {
+        GuiScreen s = SCREENS.remove(handle);
+        if (shown == handle) shown = 0;
+        Minecraft m = Minecraft.getMinecraft();
+        if (m.currentScreen == s) m.currentScreen = null;
+        if (s == null) return;
+        try { s.onGuiClosed(); } catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed to close: " + t); }
+    }
+}

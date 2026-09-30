@@ -145,6 +145,8 @@ static void mb_opt_uuid(MetaSet *m, int i, int present, int64_t most, int64_t le
 static int state_id_from_key(int key) { return key ? ((key >> 4) & 4095) | ((key & 15) << 12) : 0; }
 
 static const char *short_name(const Entity *e) {
+    const char *base = entity_type_base_name(e->type);
+    if (base) return base;   /* a mod type is tracked as its base */
     const char *n = entity_type_name(e);
     return !strncmp(n, "minecraft:", 10) ? n + 10 : n;
 }
@@ -171,7 +173,10 @@ static void meta_entity(MetaSet *m, const Entity *e) {
 static void meta_living_base(MetaSet *m, const Entity *e) {
     const Living *lv = e->lv;
     int hs = 0;
-    if (lv->active_hand >= 0 && lv->item_in_use_count > 0) { hs |= 1; if (lv->active_hand == 1) hs |= 2; }
+    int hand = lv->active_hand, in_use = lv->item_in_use_count;
+    /* a player's activeHand is the Player's own (item_use.c), not the Living fields the mobs use */
+    if (e->kind == ENT_PLAYER && e->player) { hand = e->player->using_hand - 1; in_use = e->player->item_in_use_count; }
+    if (hand >= 0 && in_use > 0) { hs |= 1; if (hand == 1) hs |= 2; }
     mb_byte(m, 6, hs);
     mb_float(m, 7, e->health);
     mb_varint(m, 8, lv->potion_color);
@@ -417,6 +422,12 @@ static int track_params(const Entity *e, int *range, int *freq, int *velocity) {
     *velocity = 0;
     if (e->kind == ENT_PLAYER) { *range = 512; *freq = 2; return 1; }
     if (!e->type || (e->type->flags & ETF_UNKNOWN)) return 0;
+    if (e->type->flags & ETF_JAVA) {
+        /* EntityRegistry.registerModEntity's numbers (EntityTracker.track's Forge branch) */
+        if (g_mods_entity_tracking_hook && g_mods_entity_tracking_hook(e->type, range, freq, velocity)) return 1;
+        *range = 64; *freq = 10; *velocity = 1;
+        return 1;
+    }
     const char *n = short_name(e);
     static const struct { const char *n; int r, f, v; } T[] = {
         {"fishing_bobber", 64, 5, 1},   {"spectral_arrow", 64, 20, 0}, {"arrow", 64, 20, 0},
@@ -490,12 +501,17 @@ static int tracking_has(const SvTrackEntry *en, const ServerPlayer *sp) {
     return 0;
 }
 
+/* Entity.addTrackingPlayer / removeTrackingPlayer, which EntityTrackerEntry calls as a player starts and stops
+ * seeing an entity (a mod boss adds the player to its boss bar there); NULL without the mods' layer */
+void (*g_sv_track_changed_hook)(Entity *e, Entity *player, int added);
+
 static void tracking_add(SvTrackEntry *en, ServerPlayer *sp) {
     if (en->tracking_count == en->tracking_cap) {
         en->tracking_cap = en->tracking_cap ? en->tracking_cap * 2 : 8;
         en->tracking = xrealloc(en->tracking, (size_t)en->tracking_cap * sizeof *en->tracking);
     }
     en->tracking[en->tracking_count++] = sp;
+    if (g_sv_track_changed_hook && sp->p) g_sv_track_changed_hook(en->e, &sp->p->e, 1);
 }
 
 static int tracking_remove(SvTrackEntry *en, ServerPlayer *sp) {
@@ -503,6 +519,7 @@ static int tracking_remove(SvTrackEntry *en, ServerPlayer *sp) {
         if (en->tracking[i] == sp) {
             memmove(en->tracking + i, en->tracking + i + 1, sizeof *en->tracking * (size_t)(en->tracking_count - i - 1));
             en->tracking_count--;
+            if (g_sv_track_changed_hook && sp->p) g_sv_track_changed_hook(en->e, &sp->p->e, 0);
             return 1;
         }
     return 0;
@@ -636,7 +653,9 @@ static int write_spawn_packet(Buf *b, SvTrackEntry *en) {
         sv_write_metadata(b, e, 1);
         return SP_SPAWN_PLAYER;
     }
-    if (e->lv && e->lv->is_mob) {
+    /* a mod's entity that is not a mob goes the way a mob does, which carries its type id (Forge sends its own
+     * EntitySpawnMessage with the same fields) */
+    if ((e->lv && e->lv->is_mob) || (!e->lv && e->type && e->type->legacy_id >= 300)) {
         en->last_head = pack_angle(e->rotationYawHead);
         pw_varint(b, e->id);
         write_uuid_of(b, e);
@@ -833,6 +852,8 @@ static void send_spawn_to(SvTrackEntry *en, ServerPlayer *sp) {
         sv_write_passengers(&q, e->riding);
         sv_pkt(sp, SP_SET_PASSENGERS, &q);
     }
+    /* Entity.addTrackingPlayer (a boss shows its bar to the player) */
+    if (g_mods_entity_track_hook) g_mods_entity_track_hook(e, &sp->p->e, 1);
 }
 
 static int is_visible_to(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
@@ -850,6 +871,7 @@ static void update_player_entity(SvTracker *t, SvTrackEntry *en, ServerPlayer *s
             send_spawn_to(en, sp);
     } else if (tracking_remove(en, sp)) {
         queue_removal(sp, en->id);
+        if (g_mods_entity_track_hook) g_mods_entity_track_hook(en->e, &sp->p->e, 0);   /* removeTrackingPlayer */
     }
 }
 
@@ -1095,7 +1117,11 @@ static void entry_free(SvTrackEntry *en) {
 
 static void untrack_at(SvTracker *t, int index) {
     SvTrackEntry *en = t->entries[index];
-    for (int i = 0; i < en->tracking_count; i++) queue_removal(en->tracking[i], en->id);
+    for (int i = 0; i < en->tracking_count; i++) {
+        queue_removal(en->tracking[i], en->id);
+        /* sendDestroyEntityPacketToTrackedPlayers: removeTrackingPlayer for each */
+        if (g_mods_entity_track_hook && en->tracking[i]->p) g_mods_entity_track_hook(en->e, &en->tracking[i]->p->e, 0);
+    }
     entry_hash_remove(t, en);
     memmove(t->entries + index, t->entries + index + 1, sizeof *t->entries * (size_t)(t->entry_count - index - 1));
     t->entry_count--;
@@ -1186,7 +1212,8 @@ void sv_track_player_removed(ServerPlayer *sp, World *w) {
         for (int i = t->entry_count - 1; i >= 0; i--) {
             SvTrackEntry *en = t->entries[i];
             if (en->e == &sp->p->e) { untrack_at(t, i); continue; }
-            tracking_remove(en, sp);                       /* removeTrackedPlayerSymmetric */
+            if (tracking_remove(en, sp) && g_mods_entity_track_hook && sp->p)   /* removeTrackedPlayerSymmetric */
+                g_mods_entity_track_hook(en->e, &sp->p->e, 0);
         }
     }
     free(sp->entity_remove_queue);

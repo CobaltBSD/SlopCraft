@@ -39,7 +39,7 @@ void hell_free(ChunkGenerator *g) {
 /* ChunkGeneratorHell.getHeights (5x17x5) */
 static void hell_heights(HellGen *h, double *out, int x, int y, int z) {
     const int xs = 5, ys = 17, zs = 5;
-    static double pnr[425], ar[425], br[425];
+    double pnr[425], ar[425], br[425];   /* not static: generation pool workers run this at the same time */
     noise_octaves_gen3(&h->perlin1, pnr, x, y, z, xs, ys, zs, 8.555150000000001, 34.2206, 8.555150000000001);
     noise_octaves_gen3(&h->lperlin1, ar, x, y, z, xs, ys, zs, 684.412, 2053.236, 684.412);
     noise_octaves_gen3(&h->lperlin2, br, x, y, z, xs, ys, zs, 684.412, 2053.236, 684.412);
@@ -75,9 +75,13 @@ Chunk *hell_generate(ChunkGenerator *g, World *w, int cx, int cz) {
     HellGen *h = g->hell;
     jr_seed(&g->rand, jl_add(jl_mul((int64_t)cx, 341873128712LL), jl_mul((int64_t)cz, 132897987541LL)));
     Primer *p = xcalloc(1, sizeof *p);
-    /* prepareHeights */
+    /* prepareHeights: getHeights, which Forge begins with ChunkGeneratorEvent.InitNoiseField - a handler that denies
+     * it hands back the field to use */
     double buf[425];
-    hell_heights(h, buf, cx * 4, 0, cz * 4);
+    memset(buf, 0, sizeof buf);
+    if (!(g_gen_event_mask & (1u << GEV_INIT_NOISE_FIELD)) || !g_gen_init_noise_field_hook
+        || !g_gen_init_noise_field_hook(w, buf, 425, cx * 4, 0, cz * 4, 5, 17, 5))
+        hell_heights(h, buf, cx * 4, 0, cz * 4);
     int lava_level = g->sea_level / 2 + 1;
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
@@ -112,8 +116,9 @@ Chunk *hell_generate(ChunkGenerator *g, World *w, int cx, int cz) {
                     d5 += d9;
                 }
             }
-    /* buildSurfaces */
-    {
+    /* buildSurfaces, which Forge begins with ChunkGeneratorEvent.ReplaceBiomeBlocks */
+    if (!(g_gen_event_mask & (1u << GEV_REPLACE_BIOME_BLOCKS)) || !g_gen_replace_biome_blocks_hook
+        || g_gen_replace_biome_blocks_hook(w, cx, cz, p)) {
         int sea = g->sea_level + 1;
         double slowsand[256], gravel[256], depth[256];
         noise_octaves_gen3(&h->slowsand_gravel, slowsand, cx * 16, cz * 16, 0, 16, 16, 1, 0.03125, 0.03125, 1.0);
@@ -168,7 +173,8 @@ Chunk *hell_generate(ChunkGenerator *g, World *w, int cx, int cz) {
                 }
             }
     }
-    carve_hell_caves(g, cx, cz, p);
+    if (gen_map_gens(g, w) & (1u << EVM_NETHER_CAVE)) g_gen_map_gen_carve_hook(w, EVM_NETHER_CAVE, cx, cz, p);
+    else carve_hell_caves(g, cx, cz, p);
     /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
      * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
      * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
@@ -237,12 +243,16 @@ static void hell_glowstone(World *w, JRandom *rand, int x, int y, int z) {
 void hell_populate(ChunkGenerator *g, World *w, int cx, int cz) {
     JRandom *r = &g->rand; /* not reseeded in 1.12.2: continues from the last generateChunk */
     int bx = cx * 16, bz = cz * 16;
+    /* Forge's events (gen_biome.h), where its patch to ChunkGeneratorHell.populate posts them */
+    gen_ev(GEV_POP_PRE, 0, w, r, cx, cz, 0, 0, 0, 0);
     int biome = gw_biome(w, bx + 16, bz + 16);
     structs_generate_structure(g, w, r, cx, cz); /* ungated: only starts already in the map (see generateChunk) */
+    if (gen_ev(GEV_POPULATE, EVP_NETHER_LAVA, w, r, cx, cz, 0, 0, 0, 0))
     for (int i = 0; i < 8; i++) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 120) + 4, z = gr_int(r, 16) + 8;
         hell_lava(w, r, bx + x, y, bz + z, 0);
     }
+    if (gen_ev(GEV_POPULATE, EVP_FIRE, w, r, cx, cz, 0, 0, 0, 0))
     for (int i = 0;;) {
         int a = gr_int(r, 10) + 1;
         int lim = gr_int(r, a) + 1;
@@ -251,6 +261,7 @@ void hell_populate(ChunkGenerator *g, World *w, int cx, int cz) {
         hell_fire(w, r, bx + x, y, bz + z);
         ++i;
     }
+    if (gen_ev(GEV_POPULATE, EVP_GLOWSTONE, w, r, cx, cz, 0, 0, 0, 0)) {
     for (int i = 0;;) {
         int a = gr_int(r, 10) + 1;
         int lim = gr_int(r, a);
@@ -263,6 +274,10 @@ void hell_populate(ChunkGenerator *g, World *w, int cx, int cz) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 128), z = gr_int(r, 16) + 8;
         hell_glowstone(w, r, bx + x, y, bz + z);
     }
+    }
+    gen_ev(GEV_POP_POST, 0, w, r, cx, cz, 0, 0, 0, 0);
+    gen_ev(GEV_DEC_PRE, 0, w, r, cx, cz, 0, 0, 0, 0);
+    if (gen_ev(GEV_DECORATE, EVD_SHROOM, w, r, cx, cz, 0, 0, 0, 0)) {
     if (gr_bool(r)) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 128), z = gr_int(r, 16) + 8;
         feature_bush(w, r, bx + x, y, bz + z, B_BROWN_MUSHROOM, 1);
@@ -271,18 +286,25 @@ void hell_populate(ChunkGenerator *g, World *w, int cx, int cz) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 128), z = gr_int(r, 16) + 8;
         feature_bush(w, r, bx + x, y, bz + z, B_RED_MUSHROOM, 1);
     }
+    }
+    if (gen_ore_ev(EVO_QUARTZ, w, r, bx, bz, LEG(B_QUARTZ_ORE, 0), 14, MINABLE_NETHERRACK))
     for (int i = 0; i < 16; i++) {
         int x = gr_int(r, 16), y = gr_int(r, 108) + 10, z = gr_int(r, 16);
         feature_minable(w, r, bx + x, y, bz + z, LEG(B_QUARTZ_ORE, 0), 14, MINABLE_NETHERRACK);
     }
     int level = g->sea_level / 2 + 1;
+    if (gen_ev(GEV_POPULATE, EVP_NETHER_MAGMA, w, r, cx, cz, 0, 0, 0, 0))
     for (int i = 0; i < 4; i++) {
         int x = gr_int(r, 16), y = level - 5 + gr_int(r, 10), z = gr_int(r, 16);
         feature_minable(w, r, bx + x, y, bz + z, LEG(B_MAGMA, 0), 33, MINABLE_NETHERRACK);
     }
+    /* the second lava pass, moved by 8 with forge.cfg's fixVanillaCascading (MC-117810) */
+    int off = g_gen_fix_vanilla_cascading ? 8 : 0;
+    if (gen_ev(GEV_POPULATE, EVP_NETHER_LAVA2, w, r, cx, cz, 0, 0, 0, 0))
     for (int i = 0; i < 16; i++) {
-        int x = gr_int(r, 16), y = gr_int(r, 108) + 10, z = gr_int(r, 16);
+        int x = gr_int(r, 16) + off, y = gr_int(r, 108) + 10, z = gr_int(r, 16) + off;
         hell_lava(w, r, bx + x, y, bz + z, 1);
     }
     biome_decorate(g, w, r, biome, bx, bz);
+    gen_ev(GEV_DEC_POST, 0, w, r, cx, cz, 0, 0, 0, 0);
 }

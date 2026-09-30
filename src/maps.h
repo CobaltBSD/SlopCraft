@@ -54,6 +54,9 @@ typedef struct MapData {
     unsigned gl_texture, gl_version;
     /* MapData.MapInfo per player the server serves (maps.c); NULL in single player */
     void *infos;
+    /* a mod's map (g_maps_mod_data_hook): the drawing of the decorations that draw themselves, after the rest */
+    void (*mod_draw)(const struct MapData *d, int in_frame);
+    int mod_index;
 } MapData;
 
 /* ---- MapColor ---- */
@@ -132,5 +135,12 @@ void render_map_first_person(Player *p, float partial, float pitch, float equip,
 void render_map_first_person_side(Player *p, float equip, int right_side, float swing, const ItemStack *map);
 void render_map_in_frame(World *w, const ItemStack *map);
 void render_map_draw(MapData *d, int in_frame);            /* MapItemRenderer.renderMap */
+/* A mod's map item (an ItemMap of a Forge mod - Twilight Forest's magic and maze maps): whether an item id is one,
+ * and its data on the client for a stack, which the mod's own packets filled (NULL: none yet, or not a mod's map).
+ * NULL without the Forge layer. The first-person and item-frame map branches take such a stack as a filled map. */
+extern int (*g_maps_mod_is_map_hook)(int item_id);
+extern MapData *(*g_maps_mod_data_hook)(World *w, const ItemStack *st);
+int maps_stack_is_map(const ItemStack *st);                 /* filled_map, or a mod's map item */
+MapData *maps_client_data(World *w, const ItemStack *st);   /* the data a map stack shows (maps_get for filled_map) */
 
 #endif

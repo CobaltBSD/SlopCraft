@@ -154,8 +154,8 @@
  *     below, never the client's tables), and a command that moves a player sends SPacketPlayerPosLook
  *     (EntityPlayerMP.setPositionAndUpdate) instead of writing into the client's Player.
  *     SC_THREADGUARD=1 (util.h) turns any remaining crossing into a warning naming the function.
- *   - mods are the exception: Lua runs on the game thread and on no other (mods.h), so a world with mods loaded
- *     keeps the server on the client's thread and says so in the log.
+ *   - mod code runs on both threads, one at a time, behind the mods' bus lock (mods.h, THREADING); with Lua mods
+ *     loaded the server's thread holds it across each whole tick, so Lua never sees a server world mid-tick.
  *
  * Online mode (Mojang session authentication) needs sessionserver.mojang.com, so it is not supported: a dedicated server
  * with online-mode=true refuses to start, and a LAN world accepts players the way the integrated server does when the
@@ -307,6 +307,14 @@ struct ServerPlayer {
     int has_pending_dimension, pending_dimension;
     /* capability / game mode / held slot changes made by the game logic (sent from sv_player_sync) */
     int last_caps, last_game_type, last_game_type_known, held_known;
+    /* the player's own effects as its client last heard of them (sv_sync_effects): potion, amplifier, duration,
+     * ambient, particles */
+    struct { int potion, amplifier, duration, ambient, particles; } sent_effects[32];
+    int sent_effect_count;
+    /* the BossInfoServer bars this player's client has (sv_sync_boss_bars): the boss's entity id, and the name and
+     * percent last sent */
+    struct { int eid; uint8_t uuid[16]; char name[128]; float percent; } sent_bosses[8];
+    int sent_boss_count;
     /* digging (PlayerInteractionManager) */
     int digging, dig_x, dig_y, dig_z, dig_start_tick, dig_last_progress;
     int dig_delayed, dig_delayed_x, dig_delayed_y, dig_delayed_z, dig_delayed_start;
@@ -526,6 +534,26 @@ char *sv_translate_json_color(const char *key, const char *color, int n, const c
 ServerPlayer *sv_player_by_name(const char *name);           /* case insensitive */
 ServerPlayer *sv_player_by_uuid(const uint8_t uuid[16]);
 ServerPlayer *sv_player_of(const Entity *e);                  /* NULL when e is not a player in the list */
+
+/* A Forge mod's Container as a server window (server_window.c, GUI_FORGE; the Java half is slopcraft.forge.Guis).
+ * The Forge layer installs the hooks; stacks cross as NBT (an "Items" list with "Slot" ordinals). */
+typedef struct SvForgeWindowHooks {
+    uint8_t *(*read)(int handle, int tick, size_t *len);        /* malloc'd; tick runs detectAndSendChanges first */
+    void (*write)(int handle, const uint8_t *nbt, size_t len);
+    int  (*valid)(int handle, int ordinal, const ItemStack *st); /* Slot.isItemValid */
+    int  (*limit)(int handle, int ordinal);                      /* Slot.getSlotStackLimit */
+    int  (*can_interact)(int handle);                            /* Container.canInteractWith */
+    void (*closed)(int handle);                                  /* Container.onContainerClosed */
+} SvForgeWindowHooks;
+extern SvForgeWindowHooks g_sv_forge_window_hooks;
+/* layout[i] >= 0: the mod's own slot of that ordinal; < 0: the player's inventory slot -1 - layout[i]. The window
+ * id, or -1. */
+int sv_window_attach_forge(ServerPlayer *sp, int handle, int window_id, const int *layout, int n);
+int sv_window_next_id(ServerPlayer *sp);
+void sv_window_property(ServerPlayer *sp, int window_id, int prop, int value);
+int sv_window_open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id, int x, int y, int z,
+                         const int *layout, int n);
+void sv_send_payload(ServerPlayer *sp, const char *channel, const uint8_t *data, size_t len);   /* server_send.c */
 void sv_accept_player(ServerConn *c);                          /* NetHandlerLoginServer.tryAcceptPlayer */
 void sv_login_tick(ServerConn *c);                             /* NetHandlerLoginServer.update */
 void sv_player_disconnected(ServerPlayer *sp, const char *reason);   /* NetHandlerPlayServer.onDisconnect */

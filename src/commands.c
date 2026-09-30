@@ -11,12 +11,14 @@
  *   6. commands (alphabetical by vanilla class)
  *   7. CommandHandler dispatch, tab completion, public API
  * The vanilla class each part ports is named in the comment above it. */
+#include "mods.h"          /* CommandEvent, and a mod's own commands */
 #include "commands.h"
 #include "gui.h"
 #include "entity.h"
 #include "player.h"
 #include "item.h"
 #include "advancements.h"
+#include "assets.h"         /* a mod's functions, from its jar */
 #include "stats.h"
 #include "sound.h"
 #include "audio.h"
@@ -795,6 +797,22 @@ static void sender_message(Sender *s, const char *style, const char *text) {
     snprintf(s->capture, (size_t)s->capture_len, "%s%s", style, text);
 }
 static void say_raw(Sender *s, const char *text) { sender_message(s, "", text); }
+
+/* A mod's command (sc.commands.register, mods.c), tried when no vanilla command has the name: -1 when no mod has
+ * one either, else 1 for success and 0 for failure. reply sends a line to the sender. NULL without the mod layer. */
+int (*g_mods_command_hook)(const char *name, const char *sender, Entity *who, World *w, int perm, int argc, char **argv,
+                           void (*reply)(void *ctx, const char *text), void *ctx);
+static void mod_command_reply(void *ctx, const char *text) { say_raw((Sender *)ctx, text); }
+/* the Lua mod that registered a command of this name, or NULL (mod_lua.c) */
+const char *(*g_mods_command_owner_hook)(const char *name);
+/* nonzero when a Forge mod registered a command (or alias) of this name (the Forge layer) */
+int (*g_mods_command_known_hook)(const char *name);
+static const Cmd *cmd_find(const char *name);
+const char *commands_owner(const char *name) {
+    if (!name || !name[0]) return NULL;
+    if (cmd_find(name)) return "minecraft";
+    return g_mods_command_owner_hook ? g_mods_command_owner_hook(name) : NULL;
+}
 static void say_tr(Sender *s, const char *style, const char *key, int n, ...) {
     va_list ap;
     va_start(ap, n);
@@ -1519,7 +1537,8 @@ static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {
     if (type_arg) {
         type_neg = type_arg[0] == '!';
         resloc(type_neg ? type_arg + 1 : type_arg, type_rl, sizeof type_rl);
-        const EntityType *t = !strncmp(type_rl, "minecraft:", 10) ? entity_type_by_name(type_rl) : NULL;
+        /* EntityList.isRegistered: any registered type, a mod's too; the exact-name test below keeps "foo:pig" out */
+        const EntityType *t = entity_type_by_name(type_rl);
         int ok = !strcmp(type_rl, "minecraft:player") || !strcmp(type_rl, "minecraft:lightning_bolt") ||
                  (t && !(t->flags & ETF_UNKNOWN) && !strcmp(t->name, type_rl));
         if (!ok) { say_tr(s, SECT "c", "commands.generic.entity.invalidType", 1, type_rl); return 0; }
@@ -1751,6 +1770,15 @@ static char *chat_from_args(X *x, int argc, char **argv, int i, int expand) {
 static int run_line(Sender *s, const char *line);
 static const Cmd *cmd_find(const char *name);
 
+/* a mod's tile entity lives in its front end: its record is brought up to date before a command reads it (phase 0)
+ * and handed back after the command rewrote it (phase 1). NULL without the mod layer. */
+int (*g_mods_tile_command_hook)(World *w, int x, int y, int z, int phase);
+/* tile_get_or_create for a command: a mod's tile entity's record too, made or brought up to date */
+static Nbt *cmd_tile(World *w, int x, int y, int z) {
+    if (g_mods_tile_command_hook && g_mods_tile_command_hook(w, x, y, z, 0)) return tile_get(w, x, y, z);
+    return tile_get_or_create(w, x, y, z);
+}
+
 /* shared block helpers */
 static void clear_inventory(World *w, int x, int y, int z) {           /* IInventory.clear */
     Nbt *t = tile_get(w, x, y, z);
@@ -1779,8 +1807,12 @@ static void tile_read_nbt(World *w, Nbt *te, const Nbt *src, int x, int y, int z
     nbt_set_int(te, TAG_INT, "y", y);
     nbt_set_int(te, TAG_INT, "z", z);
     mark_tile_dirty(w, x, z);
+    if (g_mods_tile_command_hook) g_mods_tile_command_hook(w, x, y, z, 1);
 }
-static int block_has_te(const Block *b) { return (b->flags & BF_HAS_TILE_ENTITY) != 0; }
+int (*g_mods_block_has_tile_hook)(int block_id);   /* mods_tiles.c; NULL without the mod layer */
+static int block_has_te(const Block *b) {
+    return (b->flags & BF_HAS_TILE_ENTITY) != 0 || (g_mods_block_has_tile_hook && g_mods_block_has_tile_hook(b->id));
+}
 static void redraw(World *w, int x, int y, int z) {
     BState s = world_get_state(w, x, y, z);
     if (w->on_block_change) w->on_block_change(w->listener_ctx, x, y, z, s, s, 3);
@@ -1897,7 +1929,7 @@ static void c_blockdata(X *x, int argc, char **argv) {
     int p[3];
     p_blockpos(x, argv, 0, 0, p);
     if (!block_loaded(s->w, p[0], p[1], p[2])) xfail(x, "commands.blockdata.outOfWorld", 0);
-    Nbt *te = tile_get_or_create(s->w, p[0], p[1], p[2]);
+    Nbt *te = cmd_tile(s->w, p[0], p[1], p[2]);
     if (!te) xfail(x, "commands.blockdata.notValid", 0);
     char *text = build_string(argc, argv, 3);
     char err[256];
@@ -2040,7 +2072,7 @@ static void c_clone(X *x, int argc, char **argv) {
                 if (masked && bl->id == 0) continue;
                 if (filter && (bl != filter || (has_pred && !state_pred_ok(&pred, st)))) continue;
                 CloneData cd = {xx + off[0], y + off[1], z + off[2], st, NULL};
-                Nbt *te = block_has_te(bl) ? tile_get_or_create(w, xx, y, z) : tile_get(w, xx, y, z);
+                Nbt *te = cmd_tile(w, xx, y, z);
                 if (te) {
                     cd.nbt = nbt_clone(te);
                     tes[nt++] = cd;
@@ -2079,7 +2111,7 @@ static void c_clone(X *x, int argc, char **argv) {
     int n = 0;
     for (int i = 0; i < total; i++) if (world_set_state(w, all[i].x, all[i].y, all[i].z, all[i].s, 2)) n++;
     for (int i = 0; i < nt; i++) {
-        Nbt *te = tile_get_or_create(w, tes[i].x, tes[i].y, tes[i].z);
+        Nbt *te = cmd_tile(w, tes[i].x, tes[i].y, tes[i].z);
         if (tes[i].nbt && te) tile_read_nbt(w, te, tes[i].nbt, tes[i].x, tes[i].y, tes[i].z);
         world_set_state(w, tes[i].x, tes[i].y, tes[i].z, tes[i].s, 2);
     }
@@ -2497,7 +2529,7 @@ static void c_fill(X *x, int argc, char **argv) {
                 if (!world_set_state(w, xx, y, z, st, 2)) continue;
                 changed[nc][0] = xx; changed[nc][1] = y; changed[nc][2] = z; nc++;
                 n++;
-                Nbt *te = tag ? tile_get_or_create(w, xx, y, z) : NULL;
+                Nbt *te = tag ? cmd_tile(w, xx, y, z) : NULL;
                 if (te) tile_read_nbt(w, te, tag, xx, y, z);
             }
     for (int i = 0; i < nc; i++)
@@ -2545,7 +2577,10 @@ static Func *func_parse(const char *rl, char *text) {
             size_t k = 0;
             while (t[k] && t[k] != ' ' && k + 1 < sizeof first) { first[k] = t[k]; k++; }
             first[k] = 0;
-            if (!cmd_find(first)) {
+            /* a mod's command is a command too: FunctionObject.create asks the server's command manager, which has
+             * them (Twilight Forest's give_3_shields reward runs its own /twilightforest) */
+            if (!cmd_find(first) && !(g_mods_command_known_hook && g_mods_command_known_hook(first)) &&
+                !(g_mods_command_owner_hook && g_mods_command_owner_hook(first))) {
                 if (!strncmp(first, "//", 2))
                     log_warn("Couldn't read custom function %s: Unknown or invalid command '%s' (if you intended to make a comment, use '#' not '//')", rl, first);
                 else if (first[0] == '/' && first[1])
@@ -2620,11 +2655,26 @@ static void funcs_load(World *w) {
     funcs_walk(root, "");
     if (g_funcs_count) log_info("Loaded %d custom command functions", g_funcs_count);
 }
-/* FunctionManager.getFunction */
+/* FunctionManager.getFunction; a function a mod ships in its jar (assets/<modid>/functions/<path>.mcfunction, as
+ * Forge loads them: Twilight Forest's advancement rewards) when the world has none of that name */
 static Func *func_get(World *w, const char *rl) {
     funcs_load(w);
     for (Func *f = g_funcs; f; f = f->next) if (!strcmp(f->id, rl)) return f;
-    return NULL;
+    const char *colon = strchr(rl, ':');
+    if (!colon || !strncmp(rl, "minecraft:", 10)) return NULL;
+    char ns[64], path[200];
+    snprintf(ns, sizeof ns, "%.*s", (int)(colon - rl) < 63 ? (int)(colon - rl) : 63, rl);
+    snprintf(path, sizeof path, "functions/%s.mcfunction", colon + 1);
+    size_t len;
+    char *text = (char *)assets_load(ns, path, &len);
+    if (!text) return NULL;
+    Func *f = func_parse(rl, text);
+    free(text);
+    if (!f) return NULL;
+    f->next = g_funcs;
+    g_funcs = f;
+    g_funcs_count++;
+    return f;
 }
 
 typedef struct { Sender s; Func *f; const char *cmd; } QEntry;   /* f: FunctionEntry, else CommandEntry */
@@ -3210,6 +3260,7 @@ static void c_stopsound(X *x, int argc, char **argv) {
 /* ---- RecipeCommand ---- */
 static void recipe_rl(int i, char *out, size_t n) {
     const char *p = crafting_recipe_name(i);          /* "recipes/stick.json" */
+    if (strchr(p, ':')) { snprintf(out, n, "%s", p); return; }   /* a mod's recipe: already "<mod>:<name>" */
     if (!strncmp(p, "recipes/", 8)) p += 8;
     snprintf(out, n, "minecraft:%s", p);
     char *dot = strrchr(out, '.');
@@ -4010,7 +4061,7 @@ static void c_setblock(X *x, int argc, char **argv) {
     clear_inventory(w, p[0], p[1], p[2]);
     if (!world_set_state(w, p[0], p[1], p[2], st, 2)) { nbt_free(tag); xfail(x, "commands.setblock.noChange", 0); }
     if (tag) {
-        Nbt *te = tile_get_or_create(w, p[0], p[1], p[2]);
+        Nbt *te = cmd_tile(w, p[0], p[1], p[2]);
         if (te) tile_read_nbt(w, te, tag, p[0], p[1], p[2]);
         nbt_free(tag);
     }
@@ -4422,7 +4473,7 @@ static void c_testforblock(X *x, int argc, char **argv) {
         }
     }
     if (tpl) {
-        Nbt *te = tile_get_or_create(w, p[0], p[1], p[2]);
+        Nbt *te = cmd_tile(w, p[0], p[1], p[2]);   /* a mod's tile entity: its live state (a machine's items) */
         if (!te) { nbt_free(tpl); xfail(x, "commands.testforblock.failed.tileEntity", 3, S_int(p[0]), S_int(p[1]), S_int(p[2])); }
         int ok = nbt_template_match(tpl, te);
         nbt_free(tpl);
@@ -5355,6 +5406,9 @@ static int run_line(Sender *s, const char *line) {
     memcpy(buf, line, len);
     buf[len] = 0;
     char *text = buf[0] == '/' ? buf + 1 : buf;
+    /* the whole line, for CommandEvent: the split below cuts text at its first space, and a Forge mod's command
+     * (run by the Forge layer's handler of the event) or a Lua listener would otherwise get no arguments */
+    char *whole = xstrdup(text);
     char **argv = xmalloc(sizeof(char *) * MAX_ARGS);
     int argc = java_split(text, argv, MAX_ARGS);
     const Cmd *c = cmd_find(argv[0]);
@@ -5368,6 +5422,12 @@ static int run_line(Sender *s, const char *line) {
     x.usage = 0;
     Entity **volatile list = NULL;
     if (setjmp(x.jb)) { print_error(s, &x); goto done; }
+    /* CommandEvent: every command a mod may veto, its own and vanilla's */
+    if (!mods_event_command(sender_name(s), whole)) goto done;
+    if (!c && g_mods_command_hook) {
+        int r = g_mods_command_hook(argv[0], sender_name(s), s->entity, s->w, s->perm, nargs, args, mod_command_reply, s);
+        if (r >= 0) { n = r > 0; goto done; }
+    }
     int uidx = -1;
     if (c) for (int i = 0; i < nargs; i++) if (is_username_index(c, nargs, args, i) && sel_multiple(&x, args[i])) { uidx = i; break; }
     if (!c) say_tr(s, SECT "c", "commands.generic.notFound", 0);
@@ -5400,6 +5460,7 @@ static int run_line(Sender *s, const char *line) {
 done:
     free(list);
     free(argv);
+    free(whole);
     free(buf);
     set_stat(s, ST_SUCCESS, n);
     return n;
@@ -5661,10 +5722,40 @@ int commands_tab_complete(Game *g, const char *line, char out[][64], int max) {
     return commands_tab_complete_at(g, line, 0, g->hit.type == HIT_BLOCK ? pos : NULL, out, max);
 }
 
+static int tab_complete_as(Sender *sp, const char *line, int has_target_block, const int *target, char out[][64], int max);
+
 int commands_tab_complete_at(Game *g, const char *line, int has_target_block, const int *target, char out[][64], int max) {
     if (!g || !g->world || !g->player || !line || max <= 0) return 0;
     Sender s;
     sender_for_player(&s, g);
+    return tab_complete_as(&s, line, has_target_block, target, out, max);
+}
+
+/* NetHandlerPlayServer.processTabComplete -> MinecraftServer.getTabCompletions for a connected player: its own
+ * world, position and permission level, as commands_execute_remote runs its commands */
+int commands_tab_complete_remote(Game *g, ServerPlayer *sp, const char *line, int has_target_block, const int *target,
+                                 char out[][64], int max) {
+    if (!g || !sp || !sp->p || !line || max <= 0) return 0;
+    commands_init();
+    Sender s;
+    memset(&s, 0, sizeof s);
+    Entity *e = &sp->p->e;
+    s.g = g;
+    s.w = e->world ? e->world : g->world;
+    if (!s.w) return 0;
+    s.entity = e;
+    s.is_player = 1;
+    s.remote = sp;
+    s.pos.x = e->posX; s.pos.y = e->posY; s.pos.z = e->posZ;
+    int bp[3];
+    entity_blockpos(e, bp);
+    s.bx = bp[0]; s.by = bp[1]; s.bz = bp[2];
+    s.perm = sp->perm_level;
+    return tab_complete_as(&s, line, has_target_block, target, out, max);
+}
+
+static int tab_complete_as(Sender *sp, const char *line, int has_target_block, const int *target, char out[][64], int max) {
+    Sender s = *sp;
     Comp c;
     memset(&c, 0, sizeof c);
     c.out = out;

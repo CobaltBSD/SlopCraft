@@ -15,6 +15,9 @@ public class EntityCopperGolem extends EntityIronGolem {
     @Override
     protected void applyEntityAttributes() {
         super.applyEntityAttributes();
+        // an iron golem has no attack damage attribute of its own in 1.12.2 (it hits for a fixed amount), so a
+        // golem that is to have one registers it first - reading it unregistered would be null in Forge too
+        this.getAttributeMap().registerAttribute(SharedMonsterAttributes.ATTACK_DAMAGE);
         this.getEntityAttribute(SharedMonsterAttributes.MAX_HEALTH).setBaseValue(60.0D);
         this.getEntityAttribute(SharedMonsterAttributes.MOVEMENT_SPEED).setBaseValue(0.28D);
         this.getEntityAttribute(SharedMonsterAttributes.ATTACK_DAMAGE).setBaseValue(9.0D);

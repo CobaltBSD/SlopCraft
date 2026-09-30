@@ -104,7 +104,7 @@ static void c_save_all(void *x, int argc, char **argv) {
     cmdx_notify(x, "commands.save.start", 0);
     int saving_was_off = g_server.saving_disabled;
     g_server.saving_disabled = 0;
-    for (int i = 0; i < 3; i++) if (g_server.worlds[i]) world_save_all(g_server.worlds[i]);
+    for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i]) world_save_all(g_server.worlds[i]);
     sv_save_all_players();
     g_server.saving_disabled = saving_was_off;
     (void)argc; (void)argv;

@@ -10,6 +10,11 @@ public class Loader {
     private ModContainer active;
 
     public static Loader instance() { return INSTANCE; }
+    private ModClassLoader modClassLoader;
+    public ModClassLoader getModClassLoader() {
+        if (modClassLoader == null) modClassLoader = new ModClassLoader(slopcraft.forge.ModLoader.classLoader);
+        return modClassLoader;
+    }
     public static boolean isModLoaded(String modid) { return slopcraft.forge.ModLoader.byId(modid) != null; }
     public List<ModContainer> getModList() { return new ArrayList<>(slopcraft.forge.ModLoader.MODS); }
     public List<ModContainer> getActiveModList() {
@@ -29,7 +34,12 @@ public class Loader {
     public LoaderState getLoaderState() { return slopcraft.forge.ModLoader.state; }
     public String getMCVersionString() { return "Minecraft " + MC_VERSION; }
     public String getMCPVersionString() { return "MCP 9.42"; }
-    public ModContainer getMinecraftModContainer() { return slopcraft.forge.ModLoader.MINECRAFT; }
+    private MinecraftDummyContainer minecraft;
+    /** Forge's container for Minecraft itself (its id, name and version) */
+    public MinecraftDummyContainer getMinecraftModContainer() {
+        if (minecraft == null) minecraft = new MinecraftDummyContainer("1.12.2");
+        return minecraft;
+    }
     public boolean isInState(LoaderState state) { return slopcraft.forge.ModLoader.state == state; }
     public static File getModsDir() { return new File(slopcraft.forge.Host.gameDir(), "mods"); }
 }

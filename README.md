@@ -754,7 +754,8 @@ The modding interface is a **LuaJIT API**. A mod is a directory or a `.zip` unde
 `mod.json` manifest and a Lua entry point; the client finds them at startup, sorts them by their declared
 dependencies, and runs each one in a shared LuaJIT state, sandboxed (no `io`, no `os.execute`, no FFI, no
 `require`) and behind an error boundary, so a bad mod is disabled and named rather than taking the game with it.
-Lua runs on the game thread and only on the game thread; that rule is enforced, not just documented.
+Mod code runs on the client's thread and the integrated server's, one at a time, behind one lock; with Lua mods
+loaded the server holds it across each whole tick, so a handler never sees a server world half-ticked.
 
 What a mod can do today: register blocks (texture, model, hardness, resistance, light, sound, material, drops)
 and items (texture, stack size, use behaviour), put them in the **creative menu**, ship its own textures, models

@@ -273,20 +273,31 @@ static void set_blocks_in_chunk(ChunkGenerator *g, int cx, int cz, Primer *p) {
 void overworld_fill_primer(ChunkGenerator *g, int cx, int cz, Primer *p) { set_blocks_in_chunk(g, cx, cz, p); }
 
 Chunk *overworld_generate(ChunkGenerator *g, World *w, int cx, int cz) {
-    (void)w;
     jr_seed(&g->rand, jl_add(jl_mul((int64_t)cx, 341873128712LL), jl_mul((int64_t)cz, 132897987541LL)));
     Primer *p = xcalloc(1, sizeof *p);
     set_blocks_in_chunk(g, cx, cz, p);
     int biomes[256];
     gen_provider_biomes(g, cx * 16, cz * 16, 16, 16, biomes);
-    /* replaceBiomeBlocks */
+    /* replaceBiomeBlocks, which Forge begins with ChunkGeneratorEvent.ReplaceBiomeBlocks: a handler that denies it
+     * has the primer as it left it, with no surface */
+    if (!(g_gen_event_mask & (1u << GEV_REPLACE_BIOME_BLOCKS)) || !g_gen_replace_biome_blocks_hook
+        || g_gen_replace_biome_blocks_hook(w, cx, cz, p)) {
     double depth_buf[256];
     noise_perlin_region(&g->surface_noise, depth_buf, (double)(cx * 16), (double)(cz * 16), 16, 16, 0.0625, 0.0625, 1.0, 0.5);
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 16; j++)
             biome_gen_terrain_blocks(g, biomes[j + i * 16], g->seed, g->sea_level, &g->rand, p, cx * 16 + i, cz * 16 + j, depth_buf[j + i * 16]);
-    if (g->settings.useCaves) carve_caves(g, cx, cz, p);
-    if (g->settings.useRavines) carve_ravines(g, cx, cz, p);
+    }
+    /* the map generators an InitMapGenEvent handler replaced are the mod's own objects (gen.c gen_map_gens) */
+    unsigned mods_gens = gen_map_gens(g, w);
+    if (g->settings.useCaves) {
+        if (mods_gens & (1u << EVM_CAVE)) g_gen_map_gen_carve_hook(w, EVM_CAVE, cx, cz, p);
+        else carve_caves(g, cx, cz, p);
+    }
+    if (g->settings.useRavines) {
+        if (mods_gens & (1u << EVM_RAVINE)) g_gen_map_gen_carve_hook(w, EVM_RAVINE, cx, cz, p);
+        else carve_ravines(g, cx, cz, p);
+    }
     /* structs_generate is NOT called here: it only warms the structure start maps (it ignores the primer),
      * but it mutates them, does disk IO and reads live chunks, so it runs on the game thread in
      * world_get_chunk via gen_warm_structures, leaving this function a pure function of (seed, cx, cz). */
@@ -305,35 +316,41 @@ void overworld_populate(ChunkGenerator *g, World *w, int cx, int cz) {
     int64_t l2 = jl_add(jr_next_long(&g->rand) / 2 * 2, 1);
     jr_seed(&g->rand, jl_add(jl_mul((int64_t)cx, l1), jl_mul((int64_t)cz, l2)) ^ g->seed);
     int village = 0;
-    if (g->map_features) village = structs_generate_structure(g, w, &g->rand, cx, cz);
     JRandom *r = &g->rand;
+    /* Forge's events (gen_biome.h), where its patch to ChunkGeneratorOverworld.populate posts them */
+    gen_ev(GEV_POP_PRE, 0, w, r, cx, cz, 0, 0, 0, 0);
+    if (g->map_features) village = structs_generate_structure(g, w, &g->rand, cx, cz);
     if (biome != BIOME_DESERT && biome != BIOME_DESERT_HILLS && st->useWaterLakes && !village && st->waterLakeChance > 0 &&
-        gr_int(r, st->waterLakeChance) == 0) {
+        gr_int(r, st->waterLakeChance) == 0 && gen_ev(GEV_POPULATE, EVP_LAKE, w, r, cx, cz, 0, 0, 0, village)) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 256), z = gr_int(r, 16) + 8;
         feature_lake(w, r, bx + x, y, bz + z, B_WATER);
     }
-    if (!village && st->lavaLakeChance / 10 > 0 && gr_int(r, st->lavaLakeChance / 10) == 0 && st->useLavaLakes) {
+    if (!village && st->lavaLakeChance / 10 > 0 && gr_int(r, st->lavaLakeChance / 10) == 0 && st->useLavaLakes
+        && gen_ev(GEV_POPULATE, EVP_LAVA, w, r, cx, cz, 0, 0, 0, village)) {
         int x = gr_int(r, 16) + 8;
         int y = gr_int(r, gr_int(r, 248) + 8);
         int z = gr_int(r, 16) + 8;
         if (y < g->sea_level || (st->lavaLakeChance / 8 > 0 && gr_int(r, st->lavaLakeChance / 8) == 0))
             feature_lake(w, r, bx + x, y, bz + z, B_LAVA);
     }
-    if (st->useDungeons) {
+    if (st->useDungeons && gen_ev(GEV_POPULATE, EVP_DUNGEON, w, r, cx, cz, 0, 0, 0, village)) {
         for (int i = 0; i < st->dungeonChance; i++) {
             int x = gr_int(r, 16) + 8, y = gr_int(r, 256), z = gr_int(r, 16) + 8;
             feature_dungeon(w, r, bx + x, y, bz + z);
         }
     }
     biome_decorate(g, w, r, biome, bx, bz);
-    entity_world_gen_spawning(w, biome, cx, cz, r);    /* WorldEntitySpawner.performWorldGenSpawning */
-    for (int i = 0; i < 16; i++)
-        for (int j = 0; j < 16; j++) {
-            int x = bx + 8 + i, z = bz + 8 + j;
-            int py = gw_precipitation_height(w, x, z);
-            if (gw_can_block_freeze(w, x, py - 1, z, 0)) gw_set(w, x, py - 1, z, LEG(B_ICE, 0), 2);
-            if (gw_can_snow_at(w, x, py, z, 1)) gw_set(w, x, py, z, LEG(B_SNOW_LAYER, 0), 2);
-        }
+    if (gen_ev(GEV_POPULATE, EVP_ANIMALS, w, r, cx, cz, 0, 0, 0, village))
+        entity_world_gen_spawning(w, biome, cx, cz, r);    /* WorldEntitySpawner.performWorldGenSpawning */
+    if (gen_ev(GEV_POPULATE, EVP_ICE, w, r, cx, cz, 0, 0, 0, village))
+        for (int i = 0; i < 16; i++)
+            for (int j = 0; j < 16; j++) {
+                int x = bx + 8 + i, z = bz + 8 + j;
+                int py = gw_precipitation_height(w, x, z);
+                if (gw_can_block_freeze(w, x, py - 1, z, 0)) gw_set(w, x, py - 1, z, LEG(B_ICE, 0), 2);
+                if (gw_can_snow_at(w, x, py, z, 1)) gw_set(w, x, py, z, LEG(B_SNOW_LAYER, 0), 2);
+            }
+    gen_ev(GEV_POP_POST, 0, w, r, cx, cz, 0, 0, 0, village);
 }
 
 int overworld_generate_structures(ChunkGenerator *g, World *w, Chunk *c, int cx, int cz) {

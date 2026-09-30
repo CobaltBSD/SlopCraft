@@ -19,9 +19,11 @@ extern JNIEnv *fj_env;
  * <root>/tools/jdk-*, then the usual system locations. Fills home and lib; returns 0 when there is no Java. */
 int fj_find_java(const char *setting, const char *root, char *home, size_t n, char *lib, size_t ln);
 
-/* dlopen/LoadLibrary the JVM library and JNI_CreateJavaVM. Returns 0 with a message in err on failure. */
+/* dlopen/LoadLibrary the JVM library and JNI_CreateJavaVM. Returns 0 with a message in err on failure. game_dir
+ * (may be NULL) is the game directory: log4j's files go under <game_dir>/logs, as the launcher's working directory
+ * puts vanilla's and Forge's (slopcraft.forge.LogConfig), not into whatever directory the game was started from. */
 int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts,
-             char *err, size_t errlen);
+             const char *game_dir, char *err, size_t errlen);
 
 JNIEnv *fj_get_env(void);
 void fj_detach_thread(void);
@@ -30,6 +32,22 @@ void fj_shutdown(void);
 /* Logs and clears a pending Java exception with its stack trace. Returns 1 if there was one, so a caller can say
  * "the Java side failed" without ever propagating a Java failure into the game. */
 int fj_check(JNIEnv *env, const char *what);
+
+/* --- forge_bridge.c: the engine bridge (NativeBridge's natives, Bridge's callbacks); 0 when the shim has none */
+int forge_bridge_install(JNIEnv *env);
+/* forge_main.c installs the engine bridge through this, which forge_bridge_register sets: a program that links the
+ * loader without the engine (tests/test_forge.c) has no bridge, and the loader runs without one */
+extern int (*g_forge_bridge_install)(JNIEnv *env);
+/* --- forge_ext.c: the features shared with the Lua API (channels, the session, ...); called by the bridge install */
+void forge_ext_install(JNIEnv *env);
+/* --- forge_sim.c: the entities a Forge mod's classes simulate (slopcraft.forge.Sim); called by the bridge install */
+void forge_sim_install(JNIEnv *env);
+/* and the state it keeps names by: forge_ext.c's Engine.entityInt / entityFloat ask it first (1 when it knew key) */
+struct Entity;
+int forge_sim_prop(struct Entity *e, const char *key, int set, double value, double *out);
+/* forge_bridge.c: a slopcraft.forge.GuiOps recording replayed with the engine's GUI drawing (res[0] the ops,
+ * res[strings_at] the strings) */
+void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at);
 
 /* --- strings and NBT across the boundary ---------------------------------------------------------------------- */
 jstring fj_str(JNIEnv *env, const char *s);

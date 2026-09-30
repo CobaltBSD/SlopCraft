@@ -775,7 +775,17 @@ void gui_draw_item_overlay(const ItemStack *st, int x, int y) {
     }
     /* ItemStack.isItemDamaged: damageable (max damage, not Unbreakable) and damaged */
     const Item *it = item_by_id(st->id);
-    if (it && it->max_damage > 0 && st->damage > 0 && !(st->tag && nbt_int(st->tag, "Unbreakable", 0))) {
+    int show;
+    float health;
+    uint32_t mod_rgb;
+    /* a mod's item draws its own bar (Item.showDurabilityBar: an electric tool's charge) */
+    if (it && it->mod_handle > 0 && g_item_mod_hooks && g_item_mod_hooks->bar && g_item_mod_hooks->bar(st, &show, &health, &mod_rgb)) {
+        if (show) {
+            int bar = (int)lroundf(health * 13.0f);
+            gui_draw_rect(x + 2, y + 13, x + 15, y + 15, 0xFF000000u);
+            gui_draw_rect(x + 2, y + 13, x + 2 + bar, y + 14, 0xFF000000u | mod_rgb);
+        }
+    } else if (it && it->max_damage > 0 && st->damage > 0 && !(st->tag && nbt_int(st->tag, "Unbreakable", 0))) {
         float dmg = (float)st->damage, max = (float)it->max_damage;
         float health = fmaxf(0.0f, (max - dmg) / max);
         int bar = (int)lroundf(13.0f - dmg * 13.0f / max);
@@ -2090,8 +2100,8 @@ void hud_draw(Game *g, float partial) {
         }
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
-    /* GuiBossOverlay */
-    {
+    /* GuiBossOverlay: a client of a server (single player included) draws the server's bars (net_gui.c) */
+    if (!net_in_play()) {
         BossBarInfo bar = entity_boss_bar(g->world, &p->e);
         if (bar.visible) {
             int x = sw / 2 - 91, y = 12;

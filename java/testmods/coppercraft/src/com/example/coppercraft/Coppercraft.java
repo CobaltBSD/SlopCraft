@@ -3,18 +3,15 @@
  * Unlike hellomod, which deliberately touches no net.minecraft class, this one is an ordinary Forge 1.12.2 mod:
  * it registers items, a block, an entity, a dimension and a GUI handler, through the same RegistryEvent.Register
  * and DimensionManager calls a released mod uses. It is written against the real Forge API, not against what the
- * shim currently has, so that it is a fair test of the layer rather than a mod shaped around the layer's gaps.
+ * layer happens to have, so that it is a fair test of the layer rather than a mod shaped around the layer's gaps.
  *
- * It therefore does NOT compile yet: java/src is missing net.minecraft.entity, net.minecraft.world,
- * net.minecraft.inventory and net.minecraft.client.gui, which is step 2 of the dependency list in
- * docs/manual/ch/19-forge.tex ("make -C java shim" reports the count). That is on purpose - this mod is the
- * acceptance test for the registry bridge, and it is meant to fail until the bridge is real.
+ * It builds against the full shim (make -C java full full-mods, docs/manual ch. 19) and is the acceptance test for
+ * the bridge: every one of its features works in the game - the ore and its drop, the wand, the golem with its
+ * attributes, skin and rain damage, the Copper Flats and travel there and back, and the Copper Forge screen.
  */
 package com.example.coppercraft;
 
 import net.minecraft.block.Block;
-import net.minecraft.block.material.Material;
-import net.minecraft.entity.EntityList;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemBlock;
 import net.minecraft.util.ResourceLocation;
@@ -26,7 +23,8 @@ import net.minecraftforge.fml.common.event.FMLInitializationEvent;
 import net.minecraftforge.fml.common.event.FMLPreInitializationEvent;
 import net.minecraftforge.fml.common.network.NetworkRegistry;
 import net.minecraftforge.fml.common.registry.EntityRegistry;
-import net.minecraftforge.common.DimensionType;
+import net.minecraftforge.fml.common.registry.GameRegistry;
+import net.minecraft.world.DimensionType;
 import net.minecraftforge.event.RegistryEvent;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod.EventBusSubscriber;
@@ -61,9 +59,22 @@ public class Coppercraft {
         copperFlats = DimensionType.register("copper_flats", "_copper", DIM_ID,
                                              WorldProviderCopperFlats.class, false);
         DimensionManager.registerDimension(DIM_ID, copperFlats);
+        /* the Copper Islands: a dimension with a chunk generator of the mod's own (CopperIslands) */
+        CopperIslands.type = DimensionType.register("copper_islands", "_copper_islands", CopperIslands.DIM_ID,
+                                                    CopperIslands.Provider.class, false);
+        DimensionManager.registerDimension(CopperIslands.DIM_ID, CopperIslands.type);
         NetworkRegistry.INSTANCE.registerGuiHandler(this, new GuiHandler());
+        /* the copper beacon's tile entity, and the channel its ping travels on (CopperBeacon, CopperClient) */
+        GameRegistry.registerTileEntity(CopperBeacon.Tile.class, new ResourceLocation(MODID, "copper_beacon"));
+        CopperClient.registerMessages();
         proxy.preInit();
         log.info("coppercraft: entity, dimension {} and GUI handler registered", DIM_ID);
+    }
+
+    /* FMLServerStartingEvent: where a mod gives the server its commands */
+    @Mod.EventHandler
+    public void serverStarting(net.minecraftforge.fml.common.event.FMLServerStartingEvent e) {
+        e.registerServerCommand(new CopperIslands.Command());
     }
 
     @Mod.EventHandler
@@ -79,6 +90,7 @@ public class Coppercraft {
         @SubscribeEvent
         public static void blocks(RegistryEvent.Register<Block> e) {
             e.getRegistry().register(ModBlocks.COPPER_ORE);
+            e.getRegistry().register(CopperBeacon.BLOCK);
         }
 
         @SubscribeEvent
@@ -87,6 +99,8 @@ public class Coppercraft {
             e.getRegistry().register(ModItems.COPPER_WAND);
             e.getRegistry().register(new ItemBlock(ModBlocks.COPPER_ORE)
                     .setRegistryName(ModBlocks.COPPER_ORE.getRegistryName()));
+            e.getRegistry().register(new ItemBlock(CopperBeacon.BLOCK)
+                    .setRegistryName(CopperBeacon.BLOCK.getRegistryName()));
         }
     }
 }

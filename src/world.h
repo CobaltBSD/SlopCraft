@@ -36,6 +36,8 @@ typedef struct Chunk {
     uint8_t terrain_populated, light_populated, is_modified, loaded;
     uint8_t has_live_entities;              /* set by the save pass: this chunk currently holds entities */
     uint8_t entities_detached;              /* the live entities have left the world; entities_nbt is the record */
+    uint8_t mod_ores_pending;               /* populated, but the Lua mods' ores are still to come (mods.c) */
+    uint8_t unloading;                      /* world_unload_chunk is writing it out: still loaded, going */
     int64_t inhabited_time;
     Nbt *entities_nbt;         /* raw entity/tile entity NBT kept for round-tripping until entities are live */
     Nbt *tile_entities_nbt;
@@ -43,6 +45,7 @@ typedef struct Chunk {
     struct Chunk *hash_next;
     int render_refs;                        /* chunk mesh builds in flight that read this chunk (game thread only) */
     uint8_t biomes_ready;                   /* every biomes[] entry resolved, so no reader needs the generator */
+    uint8_t sky_map_ready;                  /* gen_pool.c: generateSkylightMap already run, 1 + has-sky it assumed */
     int queued_light_checks;                /* Chunk.queuedLightChecks: 4096 = nothing queued */
     uint8_t needs_sky_recheck;              /* Chunk.isGapLightingUpdated */
     uint8_t dirty_sections[CHUNK_SECTIONS]; /* render dirtiness */
@@ -84,6 +87,7 @@ typedef void (*LightChangeListener)(void *ctx, int x, int y, int z);
  * the renderer's deferred free was hiding. */
 typedef void (*ChunkUnloadListener)(World *w, int cx, int cz);
 
+typedef struct BlockIdMap BlockIdMap;   /* world.c: a world's block numbering (FML's id map) */
 struct World {
     char dir[1024];          /* save directory ("" for none) */
     int dimension;           /* 0 overworld, -1 nether, 1 end */
@@ -112,6 +116,9 @@ struct World {
      * reads (world_time, total_time, raining, thundering, the strengths) are copied across by the server's tick,
      * so only the game rules and the "do not advance time yourself" rule go through this pointer. */
     struct World *derived_from;
+    /* the numbers this world's chunks store blocks by, against the engine's (world.c, FML's id map in level.dat);
+     * NULL for a world with no directory */
+    struct BlockIdMap *block_ids;
     /* the chunk batcher is meshing this World (chunks_init / chunks_shutdown). Only a rendered World defers the
      * free of an unloaded chunk until the workers are idle; every other one frees straight away (world.c). */
     int rendered;
@@ -128,7 +135,22 @@ struct World {
 };
 
 /* lifecycle */
-World *world_open(const char *save_dir, int dimension);   /* loads level.dat (falls back to level.dat_old) */
+World *world_open(const char *save_dir, int dimension);
+/* A world's block numbering (FML's id map in level.dat, see world.c): a chunk's NBT from the world's numbers into the
+ * engine's as it loads, and back as it saves; one engine id as the world numbers it. world_add_mod_list_hook adds a
+ * source of FML's ModList entries ({ModId, ModVersion} compounds appended to the list), at most four. */
+void world_block_ids_to_engine(World *w, struct Nbt *chunk);
+void world_block_ids_to_world(World *w, struct Nbt *chunk);
+int  world_block_id_to_world(const World *w, int engine_id);
+void world_block_ids_free(World *w);
+void world_add_mod_list_hook(void (*fn)(struct Nbt *list));   /* loads level.dat (falls back to level.dat_old) */
+/* WorldProvider.hasSkyLight / isSurfaceWorld / getFogColor (0xRRGGBB, -1 = the renderer's own) by dimension number;
+ * a mod dimension answers through the hook, which mods.c installs (world.c) */
+enum { WORLD_DIM_HAS_SKY, WORLD_DIM_SURFACE, WORLD_DIM_FOG, WORLD_DIM_CELESTIAL /* angle * 1e6, -1 = vanilla's day */ };
+extern int (*g_world_mod_dimension_hook)(int dimension, int what);   /* -1 = not a mod dimension */
+int world_dimension_has_sky(int dimension);
+int world_dimension_is_surface(int dimension);
+int world_dimension_fog_color(int dimension);
 World *world_create(const char *save_dir, const char *name, int64_t seed, int game_type, const char *generator);
 void   world_save_all(World *w);
 void   world_close(World *w);                              /* saves and frees */
@@ -174,6 +196,13 @@ void   world_request_chunks_budget(World *w, int cx, int cz, int radius, int max
 
 /* region IO (region.c) */
 Nbt   *region_read_chunk(const char *region_dir, int cx, int cz);
+int    region_chunk_exists(const char *region_dir, int cx, int cz);   /* saved or queued, without reading it */
+int    world_chunk_on_disk(World *w, int cx, int cz);                 /* the same for a World's own region files */
+void   world_prefetch_chunk(World *w, int cx, int cz);                /* gen_prefetch or gen_prefetch_read, as fits */
+/* whether chunk (cx, cz) of w is being generated on this thread right now (it is not in the world yet) */
+int    world_chunk_generating(World *w, int cx, int cz);
+/* frees a chunk that was never put into a world (one gen_generate_chunk made for a mod to look at) */
+void   world_chunk_free(Chunk *c);
 int    region_write_chunk(const char *region_dir, int cx, int cz, const Nbt *chunk);
 void   region_close_all(void);
 void   region_flush(void);            /* waits until every queued chunk save is on disk */
@@ -250,6 +279,9 @@ void   world_tick(World *w);        /* scheduled ticks, random ticks, time, weat
 void   world_mark_render_dirty(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_add_block_event(World *w, int x, int y, int z, const Block *b, int id, int param);
 void   world_send_queued_block_events(World *w);   /* WorldServer.sendQueuedBlockEvents, end of the world tick */
+/* WorldServer.fireBlockEvent's SPacketBlockAction: called for every queued event the block accepted (the server
+ * installs it; NULL otherwise) */
+extern void (*g_block_event_hook)(World *w, int x, int y, int z, int block, int id, int param);
 
 /* redstone helpers (World.isBlockPowered etc.) */
 int    world_get_strong_power(World *w, int x, int y, int z, Facing f);

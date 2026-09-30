@@ -37,7 +37,6 @@ import net.minecraft.util.text.translation.I18n;
 import net.minecraft.world.*;
 import net.minecraftforge.common.EnumPlantType;
 import net.minecraftforge.common.IPlantable;
-import net.minecraftforge.common.util.ForgeDirection;
 import slopcraft.forge.Native;
 
 public class Block extends net.minecraftforge.registries.IForgeRegistryEntry.Impl<Block> {

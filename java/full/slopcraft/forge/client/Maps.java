@@ -1,0 +1,100 @@
+/* Maps - a Forge mod's map items on the client, for the engine's map renderer (src/render_map.c, forge_ext.c).
+ *
+ * An item whose isMap() is true and which is an ItemMap (Twilight Forest's magic, maze and ore maps) is drawn as a
+ * filled map is: held (ItemRenderer.renderMapFirstPerson) and in an item frame. What is drawn is the item's own
+ * getMapData on the client's world - which the mod's packet handler filled - read here: the 128x128 colour bytes,
+ * the decorations vanilla draws from map_icons.png, and the drawing of those that draw themselves
+ * (MapDecoration.render, Forge's hook - Twilight Forest's feature icons), recorded for each of the two ways a map is
+ * shown (in the hand, and on a frame, where only the decorations that renderOnFrame are). */
+package slopcraft.forge.client;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemMap;
+import net.minecraft.item.ItemStack;
+import net.minecraft.world.storage.MapData;
+import net.minecraft.world.storage.MapDecoration;
+import slopcraft.forge.Host;
+
+public final class Maps {
+    private Maps() {}
+
+    private static final java.util.Map<Item, Boolean> IS_MAP = new java.util.HashMap<>();
+    private static final java.util.Set<Class<?>> FAILED = new java.util.HashSet<>();
+
+    /** the engine asks once per item: is it a map the engine should draw as one */
+    static boolean isMap(int engineItemId) {
+        Item it = slopcraft.forge.Registrar.javaItem(engineItemId);
+        if (it == null) return false;
+        return IS_MAP.computeIfAbsent(it, k -> {
+            try { return k instanceof ItemMap && k.isMap(); } catch (Throwable t) { return false; }
+        });
+    }
+
+    private static boolean drawsItself(MapDecoration d) {
+        Class<?> c = d.getClass();
+        if (c == MapDecoration.class) return false;
+        try {
+            // render(int), by its name (Forge's own method, not renamed)
+            return c.getMethod("render", int.class).getDeclaringClass() != MapDecoration.class;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    /** the map a stack shows on the client: {byte[] colours (null when their hash is still lastHash), Integer hash,
+     *  int[] vanilla decorations (image, x, y, rotation, on-frame each), the recording of the decorations that draw
+     *  themselves in the hand (ops, f, strings) and on a frame (ops, f, strings)}; null when it has no data */
+    static Object[] data(byte[] stackNbt, int lastHash) {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc.world == null) return null;
+        ItemStack s;
+        MapData d;
+        try {
+            s = slopcraft.forge.Bridge.stackFromNbt(stackNbt);
+            if (s.isEmpty() || !(s.getItem() instanceof ItemMap)) return null;
+            d = ((ItemMap) s.getItem()).getMapData(s, mc.world);
+        } catch (Throwable t) {
+            if (FAILED.add(t.getClass())) Host.log(1, "forge: a map's data: " + t);
+            return null;
+        }
+        if (d == null || d.colors == null) return null;
+        int hash = java.util.Arrays.hashCode(d.colors);
+        List<MapDecoration> decos = new ArrayList<>(d.mapDecorations.values());
+        int[] vanilla = new int[decos.size() * 5];
+        int nv = 0;
+        List<MapDecoration> own = new ArrayList<>();
+        for (MapDecoration m : decos) {
+            if (drawsItself(m)) { own.add(m); continue; }
+            vanilla[nv++] = m.getImage();
+            vanilla[nv++] = m.getX();
+            vanilla[nv++] = m.getY();
+            vanilla[nv++] = m.getRotation();
+            vanilla[nv++] = m.renderOnFrame() ? 1 : 0;
+        }
+        Object[] hand = own.isEmpty() ? null : record(own, false, decos.size() - own.size());
+        Object[] frame = own.isEmpty() ? null : record(own, true, 0);
+        return new Object[] {hash == lastHash ? null : d.colors.clone(), hash, java.util.Arrays.copyOf(vanilla, nv),
+            hand == null ? null : hand[0], hand == null ? null : hand[1], hand == null ? null : hand[2],
+            frame == null ? null : frame[0], frame == null ? null : frame[1], frame == null ? null : frame[2]};
+    }
+
+    /** MapItemRenderer.Instance.render's loop for the decorations that draw themselves: render(k), at the map's own
+     *  coordinates (0..128), k counting what was drawn before */
+    private static Object[] record(List<MapDecoration> own, boolean frame, int first) {
+        return Draw.record(() -> {
+            int k = first;
+            for (MapDecoration m : own) {
+                try {
+                    if (frame && !m.renderOnFrame()) continue;
+                    if (m.render(k)) k++;
+                } catch (Throwable t) {
+                    if (FAILED.add(m.getClass())) Host.log(1, "forge: the map decoration " + m.getClass().getName() + " failed: " + t);
+                }
+            }
+        });
+    }
+}

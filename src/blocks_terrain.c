@@ -1,6 +1,7 @@
 /* blocks_terrain.c - natural terrain and simple building blocks (stone, dirt, ores, logs, leaves, falling
  * blocks, ...) ported from net.minecraft.block, plus shared drop/attach helpers. */
 #include "blocks_internal.h"
+#include "mods.h"   /* a Forge block's own dropBlockAsItemWithChance */
 
 void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
 
@@ -135,6 +136,15 @@ void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s,
  * (Explosion.doExplosionB), everything else goes through block_drop_as_item with chance 1. */
 void block_drop_as_item_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune) {
     if (w->is_remote) return;
+    {
+        /* a Forge block's: Block.dropBlockAsItemWithChance as the mod's class has it - getDrops (where a machine's
+         * tile entity adds its inventory), the HarvestDropsEvent, spawnAsEntity - rather than its getItemDropped
+         * alone */
+        const ModBlockDef *d = mods_block_def(b->id);
+        if (d && d->java > 0 && g_forge_block_drop_chance_hook &&
+            g_forge_block_drop_chance_hook(d->java, w, x, y, z, s, chance, fortune))
+            return;
+    }
     if (java_name_is(b, "BlockAir") || java_name_is(b, "BlockBarrier") || java_name_is(b, "BlockStructureVoid")) return;
     if (java_name_is(b, "BlockSilverfish")) {
         /* BlockSilverfish.dropBlockAsItemWithChance: an infested block releases a silverfish instead of drops */

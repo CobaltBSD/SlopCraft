@@ -1,0 +1,2 @@
+This mod registers blocks, items, a mob, a dimension and a screen, so it needs the full shim, which has the
+vanilla classes to register them with (make -C java full full-mods). The loader-only testmods target skips it.

@@ -27,4 +27,11 @@ typedef void (*SoundPlayListener)(void *ctx, const char *event, const char *subt
 void sound_add_listener(SoundPlayListener fn, void *ctx);
 void sound_remove_listener(SoundPlayListener fn, void *ctx);
 
+/* The mods' side (NULL without them). SoundHandler reads the sounds.json of every resource domain: the domains the
+ * mods' assets add (a Forge mod's jar, a Lua mod's folder) are listed by this hook. And Minecraft.getAmbientMusicType
+ * asks the client world's WorldProvider.getMusicType first: a mod dimension's own music (Twilight Forest's), its
+ * sound event and delays (1), 0 for none, -1 while the client has no world of that dimension. */
+extern int (*g_sound_mod_domains_hook)(const char **out, int max);
+extern int (*g_sound_mod_music_hook)(int dimension, char *event, int event_size, int *min_delay, int *max_delay);
+
 #endif

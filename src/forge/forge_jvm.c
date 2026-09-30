@@ -113,7 +113,8 @@ int fj_find_java(const char *setting, const char *root, char *home, size_t n, ch
     return 0;
 }
 
-int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts, char *err, size_t errlen) {
+int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts, const char *game_dir,
+             char *err, size_t errlen) {
     if (fj_vm) return 1;
 #ifdef _WIN32
     /* LOAD_WITH_ALTERED_SEARCH_PATH is only honoured for a fully qualified path, and a Java home found through a
@@ -134,19 +135,39 @@ int fj_start(const char *libpath, const char *home, const char *classpath, const
     *(void **)&create = dlsym(g_lib, "JNI_CreateJavaVM");
 #endif
     if (!create) { snprintf(err, errlen, "%s has no JNI_CreateJavaVM", libpath); return 0; }
-    JavaVMOption opts[16];
+    JavaVMOption opts[20];
     int no = 0;
-    char cp[4200];
+    /* the shim built against the real libraries names two dozen jars after it (forge_main.c), so this is big */
+    static char cp[32768];
     snprintf(cp, sizeof cp, "-Djava.class.path=%s", classpath);
     opts[no++].optionString = cp;
+    /* DimensionType.register makes an enum constant at run time and names it, which needs java.lang's Enum open */
+    opts[no++].optionString = "--add-opens=java.base/java.lang=ALL-UNNAMED";
     opts[no++].optionString = "-Xrs";                 /* leave SIGINT / SIGTERM / console events to the game */
     opts[no++].optionString = "-Dfile.encoding=UTF-8";
     opts[no++].optionString = "-Djava.awt.headless=true";
+    /* log4j's configuration: vanilla's log4j2.xml (on the class path in vanilla-resources.jar) writes logs/latest.log
+     * relative to the working directory, which the launcher makes the game directory; here the game directory is an
+     * argument, so the layer's own configuration factory writes <game_dir>/logs instead. A separate option each, as
+     * the directory may hold spaces. */
+    static char gd[1200];
+    if (game_dir && *game_dir) {
+        char abs[1024];
+#ifdef _WIN32
+        if (!GetFullPathNameA(game_dir, sizeof abs, abs, NULL)) snprintf(abs, sizeof abs, "%s", game_dir);
+        for (char *q = abs; *q; q++) if (*q == '\\') *q = '/';
+#else
+        if (!realpath(game_dir, abs)) snprintf(abs, sizeof abs, "%s", game_dir);
+#endif
+        snprintf(gd, sizeof gd, "-Dslopcraft.gameDir=%s", abs);
+        opts[no++].optionString = gd;
+        opts[no++].optionString = "-Dlog4j.configurationFactory=slopcraft.forge.LogConfig";
+    }
     /* user options from slopcraft-forge.txt (jvmArgs=-Xmx1G -Dfoo=bar), space separated */
     static char extra[1024];
     if (extra_opts && *extra_opts) {
         snprintf(extra, sizeof extra, "%s", extra_opts);
-        for (char *t = strtok(extra, " "); t && no < 16; t = strtok(NULL, " ")) opts[no++].optionString = t;
+        for (char *t = strtok(extra, " "); t && no < 20; t = strtok(NULL, " ")) opts[no++].optionString = t;
     }
     for (int i = 0; i < no; i++) opts[i].extraInfo = NULL;
     JavaVMInitArgs args;

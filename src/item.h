@@ -49,7 +49,37 @@ struct Item {
     float attack_damage;
     int food_amount; float saturation;
     int armor_slot, armor_amount;
+    int mod_handle;               /* > 0: a mod front end's item (a Forge Item), which answers g_item_mod_hooks */
 };
+
+/* A mod front end's items - a Forge mod's Java Item - answer for themselves what vanilla asks the Item object: the
+ * name and tooltip of a stack, its durability bar, how fast it mines a block and whether it harvests it, its stack
+ * limit, its use before the block's (Forge's onItemUseFirst). Each returns 0 when it has no answer, and the
+ * engine's own is used. Asked only for an item with mod_handle > 0; NULL when no front end is installed. */
+typedef struct ItemModHooks {
+    int (*name)(const ItemStack *s, char *out, int len);
+    int (*info)(const ItemStack *s, int advanced, char lines[][128], int max, int *count);
+    int (*bar)(const ItemStack *s, int *show, float *health, uint32_t *rgb);
+    int (*destroy_speed)(const ItemStack *s, BState state, float *out);
+    int (*can_harvest)(const ItemStack *s, BState state, int *out);
+    int (*stack_limit)(const ItemStack *s, int *out);
+    /* 1: the use happened (EnumActionResult.SUCCESS), the block is not activated; 0: go on as vanilla does */
+    int (*use_first)(const Item *it, Entity *player, World *w, int x, int y, int z, int hand, int face, float hx, float hy, float hz);
+    /* the item's use while the use key is held (Item.getItemUseAction: 0 none 1 eat 2 drink 3 block 4 bow, and
+     * getMaxItemUseDuration): 1 when it answered */
+    int (*use_info)(const ItemStack *s, int *action, int *duration);
+    /* the local player's use of it: op 1 a tick of it (onUsingTick), 2 let go (onPlayerStoppedUsing), 3 done
+     * (onItemUseFinish); count the use ticks left */
+    void (*use_event)(Entity *player, int hand, int op, int count);
+} ItemModHooks;
+extern const ItemModHooks *g_item_mod_hooks;
+/* Forge's FillBucketEvent, from a bucket's use (ItemBucket.onItemRightClick): 0 no answer (vanilla's bucket goes on),
+ * 1 cancelled (the use fails), 2 allowed with *filled the bucket to hold (the handler emptied the block). NULL
+ * without the Forge layer. */
+extern int (*g_forge_bucket_hook)(struct World *w, struct Entity *player, int hand, const ItemStack *held, int hit_type,
+                                  int x, int y, int z, int face, double hx, double hy, double hz, ItemStack *filled);
+/* mods.c: a Forge item's handle and the numbers Java gave it */
+void item_set_mod(int id, int handle, int max_damage, int has_subtypes);
 
 void item_init(void);
 /* mods.c: registers one mod item or one mod ItemBlock, from MOD_ITEM_ID_FIRST upwards. Returns the id or -1. */

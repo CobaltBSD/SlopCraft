@@ -354,6 +354,7 @@ void flat_populate(ChunkGenerator *g, World *w, int cx, int cz) {
     int64_t l2 = jl_add(jr_next_long(r) / 2 * 2, 1);
     jr_seed(r, jl_add(jl_mul((int64_t)cx, l1), jl_mul((int64_t)cz, l2)) ^ g->seed);
     int village = 0;
+    gen_ev(GEV_POP_PRE, 0, w, r, cx, cz, 0, 0, 0, 0);     /* Forge's PopulateChunkEvent.Pre / Post around it */
     if (g->map_features) village = structs_generate_structure(g, w, r, cx, cz);
     if (f->lake && !village && gr_int(r, 4) == 0) {
         int x = gr_int(r, 16) + 8, y = gr_int(r, 256), z = gr_int(r, 16) + 8;
@@ -373,4 +374,5 @@ void flat_populate(ChunkGenerator *g, World *w, int cx, int cz) {
         }
     }
     if (f->has_decoration) biome_decorate(g, w, r, biome, bx, bz);
+    gen_ev(GEV_POP_POST, 0, w, r, cx, cz, 0, 0, 0, village);
 }

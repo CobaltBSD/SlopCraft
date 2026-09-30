@@ -13,6 +13,7 @@
 #include <GL/gl.h>
 
 #include "model.h"
+#include "mods.h"
 #include "assets.h"
 #include "util.h"
 #include <math.h>
@@ -33,9 +34,19 @@ TextureAtlas g_block_atlas;
 
 /* ======================================================================== small helpers */
 
-/* ResourceLocation normalisation: strip "minecraft:" and lowercase. */
+/* ResourceLocation normalisation: strip "minecraft:" and lowercase. Another namespace becomes the path form the
+ * mod layer resolves (mods.c, split_mod_path): "coppercraft:items/ingot" is "items/coppercraft/ingot", which it
+ * reads as the mod's assets/coppercraft/textures/items/ingot.png, and "coppercraft:ore" is "coppercraft/ore". */
 static void norm_loc(const char *in, char *out, size_t n) {
+    char tmp[512];
+    const char *colon;
     if (!strncmp(in, "minecraft:", 10)) in += 10;
+    else if ((colon = strchr(in, ':')) != NULL && colon > in) {
+        const char *path = colon + 1, *slash = strchr(path, '/');
+        if (slash) snprintf(tmp, sizeof tmp, "%.*s/%.*s/%s", (int)(slash - path), path, (int)(colon - in), in, slash + 1);
+        else snprintf(tmp, sizeof tmp, "%.*s/%s", (int)(colon - in), in, path);
+        in = tmp;
+    }
     size_t i = 0;
     for (; in[i] && i + 1 < n; i++) out[i] = (char)tolower((unsigned char)in[i]);
     out[i] = 0;
@@ -556,6 +567,18 @@ static int sprite_register(const char *name_in) {
     return idx;
 }
 
+/* mods.h (mods_models.c): a mod's own sprites and models; NULL without the mod layer */
+void (*g_models_mod_before_atlas)(void);
+void (*g_models_mod_after_atlas)(void);
+void (*g_models_mod_bake)(void);
+const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);
+const struct BakedModel *(*g_models_mod_item)(int item_id, int damage);
+int (*g_models_mod_sprite_pixels)(const char *name, int *w, int *h, int *frames, int *frametime, const uint8_t **rgba);
+/* mods_models.c: 1 for a block whose models a front end gives itself (a Forge block's ModelBakeEvent models), so a
+ * blockstate file it does not ship is expected rather than warned about */
+int (*g_models_mod_owns_block)(int block_id);
+static int g_def_quiet;
+
 int models_find_sprite(const char *name_in) {
     char name[128];
     norm_loc(name_in, name, sizeof name);
@@ -587,6 +610,28 @@ static int sprite_load(int idx) {
     Sprite *s = &g_block_atlas.sprites[idx];
     SpriteX *x = &g_spx[idx];
     char path[256];
+    {
+        /* a mod's own pixels for this sprite (mods_models.c): frames stacked vertically, an animation when more
+         * than one, as a sheet with an .mcmeta frametime would be */
+        int mw, mh, mf, mt;
+        const uint8_t *px;
+        if (g_models_mod_sprite_pixels && g_models_mod_sprite_pixels(s->name, &mw, &mh, &mf, &mt, &px)) {
+            size_t n = (size_t)mw * (size_t)mh * 4 * (size_t)mf;
+            x->img = xmalloc(n);
+            memcpy(x->img, px, n);
+            x->png_w = mw;
+            x->png_h = mh * mf;
+            s->w = mw;
+            s->h = mh;
+            x->animated = mf > 1;
+            if (x->animated) {
+                char js[96];
+                snprintf(js, sizeof js, "{\"animation\":{\"frametime\":%d}}", mt);
+                x->anim = json_parse(js);
+            }
+            return 1;
+        }
+    }
     snprintf(path, sizeof path, "textures/%s.png", s->name);
     size_t len;
     uint8_t *png = assets_load("minecraft", path, &len);
@@ -829,6 +874,17 @@ static void collect_slots(int si, int **list, int *n, int *cap) {
 static int lowest_one_bit(int v) { return v & -v; }
 static int log2i(int v) { int r = 0; while ((1 << (r + 1)) <= v) r++; return r; }
 
+/* SC_TIMELOG=1: how long each step of models_init took */
+static void models_time(const char *step) {
+    static int enabled = -1;
+    static double last;
+    if (enabled < 0) enabled = getenv("SC_TIMELOG") != NULL;
+    if (!enabled) return;
+    double now = (double)util_wall_millis() / 1000.0;
+    if (step) log_info("models: %s %.0f ms", step, (now - last) * 1e3);
+    last = now;
+}
+
 /* TextureMap.loadTextureAtlas (CPU part) */
 static int build_atlas(void) {
     TextureAtlas *A = &g_block_atlas;
@@ -871,6 +927,7 @@ static int build_atlas(void) {
         h->sprite = i;
         g_spx[i].stitched = 1;
     }
+    models_time("atlas: sprites read and decoded");
     int n5 = n2 < n3 ? n2 : n3;
     int n6 = log2i(n5);
     if (n6 < levels) {
@@ -1314,7 +1371,7 @@ static BDef *def_get(const char *file_in) {
     }
     json_free(j);
     if (!ok) {
-        log_warn("models: unable to load definition blockstates/%s.json", file);
+        if (!g_def_quiet) log_warn("models: unable to load definition blockstates/%s.json", file);
         def_free(d);
         strmap_put(&g_defs, file, &g_def_failed);
         return NULL;
@@ -1537,6 +1594,7 @@ static void item_collect_textures(const MBlock *m) {
 static int g_models_ready;
 
 int models_init(void) {
+    models_time(NULL);
     if (g_models_ready) models_shutdown();
     rot_init();
     uvrot_init();
@@ -1559,19 +1617,29 @@ int models_init(void) {
                 pl->kind = 0;
                 continue;
             }
+            g_def_quiet = g_models_mod_owns_block && g_models_mod_owns_block(id);
             BDef *d = def_get(file);
+            g_def_quiet = 0;
             if (!d) { pl->kind = 3; continue; }
             pl->def = d;
             int li = def_find_variant(d, variant);
             if (li >= 0) { pl->kind = 1; pl->list = li; }
             else if (d->multipart) pl->kind = 2;
             else {
-                log_warn("models: unable to load variant %s from %s", variant, file);
+                /* once per file and variant: a mod block's sixteen metadata states all ask for the same one */
+                static char last[700];
+                char key[700];
+                snprintf(key, sizeof key, "%s#%s", file, variant);
+                /* a Forge block's models are its Java side's (mods_models.c), which reports its own */
+                if (strcmp(key, last) && !(g_models_mod_owns_block && g_models_mod_owns_block(id)))
+                    log_warn("models: unable to load variant %s from %s", variant, file);
+                snprintf(last, sizeof last, "%s", key);
                 pl->kind = 3;
             }
         }
     }
 
+    models_time("blockstates");
     /* 2. texture collection (ModelBakery.getVariantsTextureLocations + getItemsTextureLocations) */
     g_missing_vlist.v = xcalloc(1, sizeof(Variant));
     g_missing_vlist.v[0].model = xstrdup("builtin/missing");
@@ -1604,9 +1672,19 @@ int models_init(void) {
     }
     free(items.names);
     for (size_t i = 0; i < sizeof BUILTIN_TEXTURES / sizeof BUILTIN_TEXTURES[0]; i++) sprite_register(BUILTIN_TEXTURES[i]);
+    models_time("texture collection");
+    /* the mods' own sprites (TextureStitchEvent.Pre, sc.models.sprite) */
+    if (g_models_mod_before_atlas) {
+        g_models_mod_before_atlas();
+        for (int i = 0; i < mods_models_sprite_count(); i++) sprite_register(mods_models_sprite_name(i));
+    }
 
+    models_time("mods' sprites");
     /* 3. atlas */
     if (!build_atlas()) return 0;
+    models_time("atlas");
+    if (g_models_mod_after_atlas) g_models_mod_after_atlas();   /* TextureStitchEvent.Post: the sprites' places */
+    models_time("mods' atlas event");
 
     /* 4. bake */
     for (int id = 0; id < BLOCK_COUNT_MAX && id < 4096; id++)
@@ -1665,6 +1743,9 @@ int models_init(void) {
     log_info("models: %d block states, %d variant sets, %d baked models, %d quads, %d sprites",
              total_states, g_variant_sets, g_baked_models, g_baked_quads, g_block_atlas.sprite_count);
     g_models_ready = 1;
+    models_time("bake");
+    if (g_models_mod_bake) g_models_mod_bake();   /* ModelBakeEvent: the mods' own models */
+    models_time("mods' bake");
     return 1;
 }
 
@@ -1698,6 +1779,15 @@ static StateEntry *state_entry(BState s) {
 }
 
 int models_get_for_state(BState actual, int x, int y, int z, const BakedModel **out, int max) {
+    if (g_models_mod_state && max > 0) {
+        int handled;
+        const BakedModel *m = g_models_mod_state(actual, x, y, z, &handled);
+        if (handled) {
+            if (!m) return 0;
+            out[0] = m;
+            return 1;
+        }
+    }
     StateEntry *se = state_entry(actual);
     if (!se || !se->has_model) return 0;
     int64_t rand = position_random(x, y, z);
@@ -1716,6 +1806,11 @@ int models_get_state_sets(BState s, const ModelVariantSet **out, int max) {
 }
 
 const Sprite *models_particle_sprite(BState actual) {
+    if (g_models_mod_state) {
+        int handled;
+        const BakedModel *m = g_models_mod_state(actual, 0, -1, 0, &handled);
+        if (handled && m) return models_sprite(m->particle_sprite);
+    }
     StateEntry *se = state_entry(actual);
     if (!se) return models_missing_sprite();
     return models_sprite(se->particle);
@@ -1949,6 +2044,10 @@ const BakedModel *models_get_item_overridden(int item_id, int damage, ItemProper
 
 const BakedModel *models_get_item(int item_id, int damage) {
     if (!g_models_ready) return NULL;
+    if (g_models_mod_item) {
+        const BakedModel *m = g_models_mod_item(item_id, damage);   /* a mod's own (ModelBakeEvent, sc.models) */
+        if (m) return m;
+    }
     char key[32];
     snprintf(key, sizeof key, "%d:%d", item_id, damage);
     BakedModel *bm = strmap_get(&g_item_cache, key);

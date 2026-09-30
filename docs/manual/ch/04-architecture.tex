@@ -10,8 +10,8 @@ Chapter~\ref{ch:rendering}). By default everything else --- world ticks, generat
 calls --- belongs to the one simulation thread. Single player is not a special case: the integrated server owns a
 \java{WorldServer} of its own and the client keeps a \java{WorldClient} fed by packets over a loopback connection
 (Section~\ref{sec:no-server-thread}), so single player runs down the same path multiplayer does. The server's tick
-has a thread of its own, as vanilla's does; \flag{--no-server-thread}, and a world with Lua mods loaded, put it
-back on this thread, between the client's own tick and the frame.
+has a thread of its own, as vanilla's does; \flag{--no-server-thread} puts it back on this thread, between the
+client's own tick and the frame.
 
 \begin{longtable}{@{}p{0.26\linewidth}p{0.66\linewidth}@{}}
 \toprule
@@ -209,8 +209,7 @@ running.
       That is now the default. It had to earn it twice over: the same scene has to stream identically in both
       shapes, which was checked at render distances 8, 16, 24 and 32 three times each, and the soaks under
       AddressSanitizer and the thread guard had to stay silent. The measurements are at the end of
-      Chapter~\ref{ch:performance}; \flag{--no-server-thread} keeps the older shape, and a world with Lua mods
-      loaded takes it whatever the flag says.
+      Chapter~\ref{ch:performance}; \flag{--no-server-thread} keeps the older shape.
 \end{enumerate}
 
 \paragraph{What goes on which side.} The split needs no new world type. \texttt{World} already carries
@@ -311,11 +310,16 @@ runtime guard: \texttt{SC\_THREADGUARD=1} marks the thread that runs the frame l
 soak --- fast travel, both portals, a death and respawn, six mobs, weather and time changes, shareToLAN, repeated
 six times --- produces none, and the same soak under AddressSanitizer is clean.
 
-\begin{deviation}{mods keep the server on the client's thread}
-Lua runs on the game thread and on no other (\src{mods.h}), and the server's half of the mod events --- the chat
-event, the player-join event, the block events a remote player's digging raises --- would be fired from the server
-thread and dropped. A world with mods loaded therefore keeps the server on the client's thread whatever the flags
-say, with a line in the log saying so. The world split is still in effect; only step~3 is skipped.
+\begin{deviation}{with Lua mods, the server's tick is one critical section}
+Mod code runs on both threads, one at a time, behind the mods' bus lock (\src{mods.h}, THREADING). With Lua mods
+loaded the server's thread also holds a tick lock across each whole tick, which every client-side call that may
+run Lua takes first, so a Lua handler on the client's thread --- the tick event, \texttt{sc.schedule}, drawing ---
+only ever sees the server's worlds between two ticks, as it did when the server ticked on this thread; what such a
+handler asks of the client (\texttt{sc.chat}, \texttt{sc.gui.open}) from the server's thread is run on the client's
+at its next frame. A client Lua call that arrives mid-tick waits for the tick's end, or for the next chunk boundary
+of a tick spent generating terrain, where the server steps aside until the client's frame is on screen
+(\src{server\_chunks.c}, \texttt{mods\_lock\_yield}). Vanilla's client thread waits for no server tick. The Forge
+layer's calls take the bus lock alone and never wait for the tick, Lua mods or not.
 \end{deviation}
 
 \paragraph{The shapes that were rejected.} A lock around the shared world would be held for the length of a tick,

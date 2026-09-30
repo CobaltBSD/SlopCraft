@@ -18,11 +18,13 @@ public class ContainerCopperForge extends Container {
         for (int r = 0; r < ROWS; r++)
             for (int i = 0; i < 9; i++)
                 this.addSlotToContainer(new Slot(STORAGE, i + r * 9, 8 + i * 18, 18 + r * 18));
+        /* the player's inventory sits under the mod's rows exactly as ContainerChest puts it for this many rows */
+        int off = (ROWS - 4) * 18;
         for (int r = 0; r < 3; r++)
             for (int i = 0; i < 9; i++)
-                this.addSlotToContainer(new Slot(player, i + (r + 1) * 9, 8 + i * 18, 103 + r * 18));
+                this.addSlotToContainer(new Slot(player, i + (r + 1) * 9, 8 + i * 18, 103 + r * 18 + off));
         for (int i = 0; i < 9; i++)
-            this.addSlotToContainer(new Slot(player, i, 8 + i * 18, 161));
+            this.addSlotToContainer(new Slot(player, i, 8 + i * 18, 161 + off));
     }
 
     @Override

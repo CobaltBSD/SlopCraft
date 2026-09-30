@@ -140,17 +140,33 @@ static int prop_slot(const Block *b, const Property *p) {
     /* allow structurally equal properties (same name and value table) */
     for (int i = 0; i < b->prop_count; i++)
         if (!strcmp(b->props[i]->name, p->name) && b->props[i]->values == p->values && b->props[i]->count == p->count) return i;
+    /* and equal ones, as Java's IProperty.equals has them (PropertyHelper: the name and the value class; PropertyInteger,
+     * PropertyEnum: and the allowed values): a mod's block, whose properties are made at run time, has vanilla's
+     * BlockLiquid.LEVEL when its own is "level" 0..15, as BlockFluidBase's LEVEL is under Forge */
+    for (int i = 0; i < b->prop_count; i++) {
+        const Property *q = b->props[i];
+        if (q->count != p->count || strcmp(q->name, p->name)) continue;
+        int j = 0;
+        while (j < q->count && !strcmp(q->values[j], p->values[j])) j++;
+        if (j == q->count) return i;
+    }
     return -1;
 }
+
+int (*g_block_foreign_prop_hook)(const struct Block *b, BState s, const Property *p);
 
 int bs_get(BState s, const Property *p) {
     const Block *b = bs_block(s);
     int k = prop_slot(b, p);
-    if (k < 0) return -1;
+    if (k < 0) return (b->flags & BF_FOREIGN_PROPS) && g_block_foreign_prop_hook ? g_block_foreign_prop_hook(b, s, p) : -1;
     return (BS_INDEX(s) / b->prop_stride[k]) % b->props[k]->count;
 }
 
-int bs_has(BState s, const Property *p) { return prop_slot(bs_block(s), p) >= 0; }
+int bs_has(BState s, const Property *p) {
+    const Block *b = bs_block(s);
+    if (prop_slot(b, p) >= 0) return 1;
+    return (b->flags & BF_FOREIGN_PROPS) && g_block_foreign_prop_hook && g_block_foreign_prop_hook(b, s, p) >= 0;
+}
 
 BState bs_with(BState s, const Property *p, int v) {
     const Block *b = bs_block(s);
@@ -501,6 +517,18 @@ Block *block_register(int id, const char *name, const BlockClass *cls, const Mat
  * the same way vanilla chains setHardness()/setLightLevel()/... */
 void blocks_register_all(void);
 
+void block_set_properties(Block *b, int n, const Property *const *props) {
+    if (n > MAX_BLOCK_PROPS) fatal("too many props on %s", b->name);
+    for (int i = 0; i < n; i++) b->props[i] = props[i];
+    b->prop_count = n;
+    qsort(b->props, (size_t)n, sizeof b->props[0], prop_cmp);
+    int stride = 1;
+    for (int i = n - 1; i >= 0; i--) { b->prop_stride[i] = stride; stride *= b->props[i]->count; }
+    if (stride > 0xFFFF) fatal("too many states on %s", b->name);
+    b->state_count = stride;
+    b->default_state = BS_MAKE(b->id, 0);
+}
+
 void block_set_hardness(Block *b, float h) {
     b->hardness = h;
     if (b->resistance < h * 5.0f) b->resistance = h * 5.0f;
@@ -554,4 +582,26 @@ void blocks_init(void) {
     int n = 0;
     for (int id = 0; id < BLOCK_COUNT_MAX; id++) if (BLOCKS[id]) n++;
     log_info("registered %d blocks", n);
+}
+
+/* blocks_init's post-pass for one block registered after it ran - a Forge mod's, which arrive with the Forge
+ * layer after the engine's registries exist (mods.c mods_flush_late). The same two things: the neighbour
+ * brightness flag, and the block's rows of the legacy id table. */
+void block_post_register_late(int id) {
+    Block *b = id >= 0 && id < BLOCK_COUNT_MAX ? BLOCKS[id] : NULL;
+    if (!b || !legacy_to_state) return;
+    if (b->material == &MAT_AIR) b->flags &= ~(uint32_t)BF_USE_NEIGHBOR_BRIGHTNESS;
+    else if ((b->flags & BF_TRANSLUCENT) || b->light_opacity == 0) b->flags |= BF_USE_NEIGHBOR_BRIGHTNESS;
+    for (int j = 0; j < b->state_count; j++) {
+        int idx = 0;
+        for (int k = 0; k < b->prop_count; k++) {
+            const Property *p = b->props[k];
+            int v = (j / b->prop_stride[k]) % p->count;
+            if (p->count == 2 && !strcmp(p->values[0], "false") && !strcmp(p->values[1], "true")) v = 1 - v;
+            idx += v * b->prop_stride[k];
+        }
+        BState s = BS_MAKE(id, idx);
+        int meta = b->cls->meta_from_state(b, s) & 15;
+        legacy_to_state[(id << 4) | meta] = s;
+    }
 }

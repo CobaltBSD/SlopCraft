@@ -16,40 +16,48 @@ void  entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks
 void  entity_food_effects(Entity *player, const ItemStack *food);                  /* golden apples, pufferfish... */
 void  entity_potion_drink(Entity *player, const ItemStack *potion);                /* potion / milk effects */
 
-static int active_hand = -1;
-static ItemStack active_snapshot;
+/* EntityLivingBase.activeHand / activeItemStack live in the Player (using_hand, using_id, using_damage): with the
+ * client/server split the client's player and the server's EntityPlayerMP are two players on two threads, and a
+ * served player's shield or bow must not be the local player's */
+#define active_hand (p->using_hand - 1)
 
 enum { ITEM_BUCKET = 325, ITEM_MILK_BUCKET = 335, ITEM_GLASS_BOTTLE = 374, ITEM_POTION = 373, ITEM_BOWL = 281,
        ITEM_MUSHROOM_STEW = 282, ITEM_RABBIT_STEW = 413, ITEM_BEETROOT_SOUP = 436 };
 
 static ItemStack *hand_stack(Player *p, int hand) { return hand ? &p->offhand : &p->main[p->current_item]; }
 
-int player_is_hand_active(Player *p) { return active_hand >= 0; }
-int player_active_hand(Player *p) { return active_hand; }
+int player_is_hand_active(Player *p) { return p && p->using_hand > 0; }
+int player_active_hand(Player *p) { return p ? p->using_hand - 1 : -1; }
 
 void player_set_active_hand(Entity *e, int hand) {
     if (e->kind != ENT_PLAYER || !e->player) return;
     Player *p = e->player;
     ItemStack *st = hand_stack(p, hand);
     if (stack_empty(st) || active_hand >= 0) return;
-    active_hand = hand;
-    active_snapshot = *st;
-    active_snapshot.tag = NULL;
+    p->using_hand = hand + 1;
+    p->using_id = st->id;
+    p->using_damage = st->damage;
     p->item_in_use_count = item_use_duration(st);
 }
 
 static void reset_active_hand(Player *p) {
-    active_hand = -1;
+    p->using_hand = 0;
     p->item_in_use_count = 0;
 }
 
 double java_math_random(void);   /* entity.c: the one shared Random behind java.lang.Math.random() */
+void server_player_item_use_finished(Entity *e);   /* server_players.c: EntityPlayerMP.onItemUseFinish's status 9 */
 
 static void update_item_use(Player *p, ItemStack *st, int particles) {
     World *w = p->e.world;
     Entity *e = &p->e;
     int action = item_use_action(st);
-    if (action == 2) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.drink", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
+    /* EntityPlayer.playSound: world.playSound(this, ...) - the player hears its own client's copy and the server's
+     * goes to everyone else (NULL here sent it back to the player as well: every sip and bite twice) */
+    if (action == 2) world_play_sound(w, e, e->posX, e->posY, e->posZ, "entity.generic.drink", SC_PLAYERS, 0.5f, jr_next_float(&w->rand) * 0.1f + 0.9f);
+    /* the crumbs are World.spawnParticle, which a server's world sends nobody (ServerWorldEventHandler.spawnParticle
+     * is empty): each client draws its own */
+    if (action == 1 && w && !w->is_remote) particles = 0;
     if (action == 1) {
         for (int i = 0; i < particles; i++) {
             float yaw = -e->rotationYaw * ((float)M_PI / 180.0f), pitch = -e->rotationPitch * ((float)M_PI / 180.0f);
@@ -75,14 +83,32 @@ static void update_item_use(Player *p, ItemStack *st, int particles) {
             world_spawn_particle(w, PT_ITEM_CRACK, px + e->posX, py + e->posY + e->eyeHeight, pz + e->posZ, vx, vy + 0.05, vz,
                                  st->id | (st->damage << 16));
         }
-        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.generic.eat", SC_PLAYERS,
+        world_play_sound(w, e, e->posX, e->posY, e->posZ, "entity.generic.eat", SC_PLAYERS,
                          0.5f + 0.5f * (float)jr_next_int_n(&e->rand, 2), (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
     }
+}
+
+/* whether the engine calls a Forge item's use code for this player: always on the client; on the server only without
+ * the Forge layer's entity simulation, which keeps the server player's use in its Java (Sim.tickUse, Sim.release) */
+static int mod_use_here(Player *p) {
+    return (p->e.world && p->e.world->is_remote) || !g_mods_player_release_hook;
+}
+
+/* a front end's item (a Forge item): its own onUsingTick / onPlayerStoppedUsing / onItemUseFinish. 1 for a mod's
+ * item, whether or not it was called here (mod_use_here) */
+static int mod_use(Player *p, ItemStack *st, int op) {
+    const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
+    if (!it || it->mod_handle <= 0 || !g_item_mod_hooks || !g_item_mod_hooks->use_event) return 0;
+    if (mod_use_here(p)) g_item_mod_hooks->use_event(&p->e, active_hand, op, p->item_in_use_count);
+    return 1;
 }
 
 static void finish_item_use(Player *p) {
     ItemStack *st = hand_stack(p, active_hand);
     if (stack_empty(st)) { reset_active_hand(p); return; }
+    /* EntityPlayerMP.onItemUseFinish: SPacketEntityStatus(9) tells the player's own client to finish too */
+    if (p->e.world && !p->e.world->is_remote) server_player_item_use_finished(&p->e);
+    if (mod_use(p, st, 3)) { reset_active_hand(p); return; }
     adv_trigger_consume_item(p, st); stat_add_item(p, "stat.useItem.", st->id, 1);   /* advancements + stats: onItemUseFinish */
     update_item_use(p, st, 16);
     World *w = p->e.world;
@@ -128,11 +154,20 @@ static void finish_item_use(Player *p) {
 void player_update_active_hand(Player *p) {
     if (active_hand < 0) return;
     ItemStack *st = hand_stack(p, active_hand);
-    if (stack_empty(st) || st->id != active_snapshot.id || (st->damage != active_snapshot.damage && item_use_action(st) != 4)) {
+    const Item *used = item_by_id(p->using_id);
+    int modded = used && used->mod_handle > 0;
+    /* ForgeHooks.canContinueUsing -> Item.canContinueUsing: a mod's damageable item goes on being used through a
+     * change of durability (areItemsEqualIgnoreDurability) - the peacock fan wears itself as it is used */
+    int worn = st->damage != p->using_damage && item_use_action(st) != 4 && !(modded && used->max_damage > 0);
+    if (stack_empty(st) || st->id != p->using_id || worn) {
+        /* the mod's own side of the player (EntityPlayerSP.handActive) lets go as well, or it never starts another */
+        if (modded && mod_use_here(p) && g_item_mod_hooks && g_item_mod_hooks->use_event)
+            g_item_mod_hooks->use_event(&p->e, active_hand, 4, 0);
         reset_active_hand(p);
         return;
     }
     if (p->item_in_use_count <= 25 && p->item_in_use_count % 4 == 0) update_item_use(p, st, 5);
+    if (p->item_in_use_count > 0) mod_use(p, st, 1);
     /* the countdown finishes the use only on the integrated server's side; a server's client waits for entity
      * status 9 (player_item_use_finished) */
     if (--p->item_in_use_count <= 0 && !(p->e.world && p->e.world->is_remote)) finish_item_use(p);
@@ -147,6 +182,7 @@ void player_item_use_finished(Player *p) {
 void player_stop_active_hand(Player *p) {
     if (active_hand < 0) return;
     ItemStack *st = hand_stack(p, active_hand);
+    if (mod_use(p, st, 2)) { reset_active_hand(p); return; }
     if (!stack_empty(st) && item_use_action(st) == 4) {
         int max = item_use_duration(st);
         entity_player_release_bow(&p->e, st, max - p->item_in_use_count);

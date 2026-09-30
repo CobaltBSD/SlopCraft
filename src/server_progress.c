@@ -230,6 +230,7 @@ static int recipe_registry_id(const char *name) {
     int total = crafting_recipe_count();
     for (int i = 0; i < total; i++) {
         const char *p = crafting_recipe_name(i);
+        if (strchr(p, ':')) { if (!strcmp(p, name)) return 11 + i; continue; }   /* a mod's: "<mod>:<name>" */
         if (!strncmp(p, "recipes/", 8)) p += 8;
         char nm[160];
         snprintf(nm, sizeof nm, "minecraft:%s", p);
@@ -242,6 +243,7 @@ static int recipe_registry_id(const char *name) {
 
 static void recipe_name_of(int index, char *out, size_t n) {
     const char *p = crafting_recipe_name(index);
+    if (strchr(p, ':')) { snprintf(out, n, "%s", p); return; }   /* a mod's recipe: already "<mod>:<name>" */
     if (!strncmp(p, "recipes/", 8)) p += 8;
     snprintf(out, n, "minecraft:%s", p);
     char *dot = strrchr(out, '.');

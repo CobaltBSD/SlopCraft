@@ -12,6 +12,8 @@ void rw_update_fov(Player *p);                    /* per client tick */
 const uint8_t *rw_update_lightmap(World *w, Player *p, float partial);   /* 256*3 RGB, index sky*16+block */
 uint32_t rw_lightmap_argb(int packed_light);
 Vec3d rw_sky_color(World *w, Entity *e, float partial);
+Vec3d rw_sky_color_body(World *w, Entity *e, float partial);   /* World.getSkyColorBody: vanilla's, whatever the provider */
+Vec3d rw_cloud_color_body(World *w, float partial);           /* World.getCloudColorBody */
 void rw_update_fog_color(World *w, Player *p, float partial);
 void rw_setup_fog(World *w, Player *p, int mode, float partial);
 float rw_fov(World *w, Player *p, float partial, int use_setting);

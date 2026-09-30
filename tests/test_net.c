@@ -941,6 +941,8 @@ void entity_dismount(Entity *e) {
 const EntityType *entity_type_by_legacy_id(int id) { return id == 54 ? &STUB_ZOMBIE : id == 90 ? &STUB_PIG : NULL; }
 const EntityVT *entity_vt(const Entity *e) { return &STUB_VT; }
 const char *entity_type_name(const Entity *e) { return e->type ? e->type->name : e->kind == ENT_PLAYER ? "minecraft:player" : ""; }
+const char *entity_type_base_name(const EntityType *t) { (void)t; return NULL; }   /* no mod entity types here */
+void (*g_mods_entity_tick_hook)(Entity *e);
 int entity_is_type(const Entity *e, const char *name) {
     const char *n = entity_type_name(e);
     if (!strncmp(n, "minecraft:", 10)) n += 10;
@@ -1028,7 +1030,15 @@ int  loot_fill_tile(World *w, Nbt *tile, int slot_count, float luck) { return 0;
 double entity_attribute(const Entity *e, int attr) { return attr == ATTR_MAX_HEALTH ? 20.0 : 0.0; }
 ItemStack *player_held(Player *p) { return &p->main[p->current_item]; }
 const char *i18n(const char *key) { return key; }
-void player_send_status_message(Entity *player, const char *translation_key, int action_bar) {}
+void player_send_status_key(Entity *player, const char *key, const char *color, int action_bar) {}
+void player_send_status(Entity *player, const StatusMessage *m, int action_bar) {}
+/* render_tile.c / entity.c / player.c stand-ins for the block-action lids, the fishing hook's angler and hand state */
+void render_tile_set_chest_open(int x, int y, int z, int open) {}
+int entity_get_int(const Entity *e, const char *key, int def) { return def; }
+int player_is_hand_active(Player *p) { return p->using_hand != 0; }
+void player_set_active_hand(Entity *e, int hand) {}
+void (*g_mods_entity_client_tick_hook)(Entity *e);        /* entity.c: the Forge layer's simulated entities */
+void (*g_mods_entity_status_hook)(Entity *e, int status);
 /* potion.c / entity_living.c stand-ins for SPacketEntityEffect / SPacketRemoveEntityEffect / SPacketEntityProperties */
 static int stub_potion_entity, stub_potion_id, stub_potion_amp, stub_potion_duration, stub_potion_ambient, stub_potion_particles;
 static int stub_potion_removed_entity, stub_potion_removed_id, stub_potion_adds;
@@ -1088,6 +1098,13 @@ void entity_change_dimension(Entity *e, int dimension) {}
 int block_is_exception_for_attaching(const Block *b) { return 0; }
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) { return NULL; }
 void gen_destroy(ChunkGenerator *g) {}
+/* gen_pool.c: no worker threads here (gen_create returns NULL, so world.c never asks) */
+struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
+void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
+void gen_prefetch(ChunkGenerator *g, int cx, int cz) {}
+void gen_prefetch_read(ChunkGenerator *g, const char *region_dir, int cx, int cz) {}
+struct Nbt *gen_pool_take_read(ChunkGenerator *g, int cx, int cz, int *found) { if (found) *found = 0; return NULL; }
+void gen_pool_set_sky(ChunkGenerator *g, int has_sky_light) {}
 int gen_chunk_check_light(ChunkGenerator *g, struct World *w, struct Chunk *c) { return 1; }
 void gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *out) { for (int i = 0; i < w * h; i++) out[i] = 1; }
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz) { return NULL; }
@@ -1237,8 +1254,9 @@ static void serve_status(FakeServer *fs, NetConn *c) {
     int64_t t = pr_i64(&body);
     b = (Buf){0};
     pw_i64(&b, t);
-    srv_send(c, STATUS_S_PONG, &b);
+    /* set before the pong goes out: the client returns as soon as it has the pong, and the test reads this then */
     fs->status_served = 1;
+    srv_send(c, STATUS_S_PONG, &b);
 }
 
 static void build_chunk(Buf *pkt, int cx, int cz, int with_chest) {

@@ -607,7 +607,11 @@ uint8_t *assets_load_mcmeta(const char *ns, const char *path, size_t *len) {
         uint8_t *d = pack_read_name(q, name, len);
         if (d) return d;
     }
-    return src < 0 ? default_load(ns, meta, len) : NULL;
+    if (src >= 0) return NULL;
+    uint8_t *d = default_load(ns, meta, len);
+    /* a mod's texture (the bottom of the stack, as in assets_load) has its .mcmeta beside it in the same jar */
+    if (!d && g_fallback && !default_exists(ns, path)) d = g_fallback(g_fallback_ctx, ns, meta, len);
+    return d;
 }
 
 uint8_t *assets_load_loc(const char *location, size_t *len) {

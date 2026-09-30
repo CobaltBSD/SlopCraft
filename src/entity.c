@@ -2,6 +2,7 @@
  * queries, entity NBT (Entity.writeToNBT / readFromNBT with lossless merging into the loaded compound), chunk
  * entity load/save, World.updateEntities, EntityRenderer.getMouseOver entity ray tracing, the simple world entities
  * (items, falling blocks, primed TNT) and the renderer accessor dispatch. */
+#include "mods.h"          /* the mod event bus: inert with no mod loaded */
 #include "entity_internal.h"
 #include "village.h"
 #include "options.h"   /* render distance = the integrated server's view distance (EntityTracker) */
@@ -265,6 +266,9 @@ ItemStack g_entity_empty_stack;
 #endif
 static volatile int g_next_entity_id;
 
+/* vanilla's parts of a multi-part entity take the ids after their parent's, as their constructors run in its */
+void entity_reserve_ids(int n) { while (n-- > 0) (void)SC_NEXT_ENTITY_ID(); }
+
 void dimension_entity_in_portal(Entity *e, int x, int y, int z);  /* dimension.c (lead) */
 void player_try_pickup(Player *p, Entity *item);                   /* player.c */
 void world_explode(World *w, Entity *source, double x, double y, double z, float strength, int fire, int smoke);
@@ -345,6 +349,8 @@ Entity *world_add_entity(World *w, Entity *e) {
     eg_unfile(l, e);
     eg_file(l, e);
     l->players_dirty = 1;
+    /* EntityJoinWorldEvent, on the logical server: a cancelled entity is removed before it ever ticks */
+    if (!w->is_remote && !mods_event_entity_spawn(w, e)) entity_set_dead(e);
     return e;
 }
 
@@ -475,6 +481,7 @@ void entity_free(Entity *e) {
     free(e->item_owner);
     free(e->item_thrower);
     free(e->data);
+    free(e->forge);
     free(e);
 }
 
@@ -667,11 +674,30 @@ void world_server_particles(World *w, int type, double x, double y, double z, in
     }
 }
 
+/* WorldServer.setEntityState: SPacketEntityStatus to everyone tracking the entity, and to the entity itself when it
+ * is a player. The server installs the hook (server_send.c); on a client world, or with no server, it does nothing -
+ * the client acts on the packet (entity_net.c, entity_net_living_status). */
+void (*g_entity_status_hook)(Entity *e, int status);
+void entity_status_broadcast(Entity *e, int status) {
+    if (g_entity_status_hook && e && e->world && !e->world->is_remote) g_entity_status_hook(e, status);
+}
+
+/* Entity.playSound, and EntityPlayer's override of it. Entity.playSound is world.playSound(null, ...): on the
+ * server everyone near hears it, and on a client world it plays nothing at all (WorldClient.playSound ignores a
+ * null player) - the server's copy is the one heard. EntityPlayer.playSound is world.playSound(this, ...): the local
+ * player's own client plays it, and the server sends it to everyone else. Playing the client's copy of an ordinary
+ * entity's sound as well made a mob hit by the player squeal twice. */
 void entity_play_sound(Entity *e, const char *sound, float volume, float pitch) {
-    if (!sound || e->silent) return;
+    if (!sound || e->silent || !e->world) return;
     int cat = SC_NEUTRAL;
     if (e->kind == ENT_PLAYER) cat = SC_PLAYERS;
     else if (e->lv) cat = living_sound_category(e);
+    if (e->kind == ENT_PLAYER) {
+        if (e->world->is_remote && !e->player) return;        /* another player's copy on this client */
+        world_play_sound(e->world, e, e->posX, e->posY, e->posZ, sound, cat, volume, pitch);
+        return;
+    }
+    if (e->world->is_remote) return;
     world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, sound, cat, volume, pitch);
 }
 
@@ -902,7 +928,14 @@ static int handle_material_acceleration(World *w, AABB bb, const Material *m, En
                 double h = (double)((float)(y + 1) - liquid_height_percent(level));
                 if ((double)y1 < h) continue;
                 found = 1;
-                flow = liquid_modify_acceleration(w, x, y, z, e, flow);
+                /* Block.modifyAcceleration: BlockLiquid's flow (vanilla's liquids and a mod's subclass of it), a Forge
+                 * fluid's own (BlockFluidBase: getFlowVector), nothing for any other block of the material */
+                if (b->flags & BF_MOD_FLUID) {
+                    double v[3];
+                    if (g_forge_fluid_hook && g_forge_fluid_hook(1, b, w, x, y, z, v)) flow = v3d_add(flow, v3d(v[0], v[1], v[2]));
+                } else if (b->cls->render_type(b, s) == RENDER_LIQUID) {
+                    flow = liquid_modify_acceleration(w, x, y, z, e, flow);
+                }
             }
     if (v3d_len(flow) > 0.0 && is_pushed_by_water(e)) {
         double len = v3d_len(flow);
@@ -1068,13 +1101,13 @@ void entity_fall(Entity *e, float dist, float mult) {
         float f3 = jb < 0 ? 0.0f : (float)(jb + 1);
         int dmg = (int)ceil((dist - 3.0f - f3) * mult);
         if (dmg > 0) {
-            world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, dmg > 4 ? "entity.player.big_fall" : "entity.player.small_fall", SC_PLAYERS, 1.0f, 1.0f);
+            entity_play_sound(e, dmg > 4 ? "entity.player.big_fall" : "entity.player.small_fall", 1.0f, 1.0f);   /* EntityPlayer.playSound: the player hears its own client's */
             entity_attack(e, DMG_FALL, (float)dmg);
             BState s = world_get_state(e->world, floor_i(e->posX), floor_i(e->posY - 0.2f), floor_i(e->posZ));
             if (blk_material(s) != &MAT_AIR) {
                 SoundTypeId t = bs_block(s)->sound;
                 const char *fall_sound(SoundTypeId t);
-                world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, fall_sound(t), SC_PLAYERS, sound_type_volume(t) * 0.5f, sound_type_pitch(t) * 0.75f);
+                entity_play_sound(e, fall_sound(t), sound_type_volume(t) * 0.5f, sound_type_pitch(t) * 0.75f);
             }
         }
         return;
@@ -1507,6 +1540,14 @@ int entity_is_inside_of_material(Entity *e, const Material *m) {
     BState s = world_get_state(e->world, x, y, z);
     if (blk_material(s) != m) return 0;
     const Block *b = bs_block(s);
+    /* Forge's ForgeHooks.isInsideOfMaterial: a Forge fluid is as full as its getFilledPercentage says (negative: it
+     * hangs from the top of its block), any other block of the material that is no BlockLiquid is full */
+    if (b->flags & BF_MOD_FLUID) {
+        double filled = 1.0;
+        if (g_forge_fluid_hook) g_forge_fluid_hook(0, b, e->world, x, y, z, &filled);
+        return filled < 0 ? eye > (double)y + (filled + 1.0) : eye < (double)y + filled;
+    }
+    if (b->cls->render_type(b, s) != RENDER_LIQUID) return eye < (double)(y + 1);
     float f = liquid_height_percent(b->cls->meta_from_state(b, s)) - 0.11111111f;
     return eye < (double)((float)(y + 1) - f);
 }
@@ -2016,6 +2057,22 @@ static void nbt_merge(Nbt *dst, const Nbt *src) {
 
 /* ------------------------------------------------------------------ entity creation */
 void (*g_mods_entity_created_hook)(Entity *e);
+void (*g_mods_entity_tick_hook)(Entity *e);
+void (*g_mods_entity_client_tick_hook)(Entity *e);
+void (*g_mods_entity_status_hook)(Entity *e, int status);
+void (*g_mods_entity_track_hook)(Entity *e, Entity *player, int add);
+void (*g_mods_player_release_hook)(Entity *player);
+void (*g_mods_entity_save_hook)(Entity *e, struct Nbt *out);
+int (*g_mods_entity_interact_hook)(Entity *e, Entity *player, int hand);
+int (*g_mods_entity_attack_hook)(Entity *e, Entity *attacker, float amount);
+int (*g_mods_entity_attack_from_hook)(Entity *e, const DamageSource *s, float amount, int *result);
+int (*g_mods_entity_fall_hook)(Entity *e, double dy, int on_ground, float *fall);
+int (*g_mods_entity_tracking_hook)(const EntityType *t, int *range, int *freq, int *velocity);
+const char *(*g_mods_entity_base_hook)(const EntityType *t);
+
+const char *entity_type_base_name(const EntityType *t) {
+    return t && t->legacy_id >= 300 && g_mods_entity_base_hook ? g_mods_entity_base_hook(t) : NULL;
+}
 
 Entity *entity_create(World *w, const EntityType *t) {
     if (!t) return NULL;
@@ -2148,6 +2205,8 @@ Nbt *entity_to_nbt(Entity *e, const char *name) {
         free(fresh->children); fresh->children = NULL; fresh->count = 0;
         nbt_free(fresh);
     }
+    /* a Forge entity's own fields (writeEntityToNBT) */
+    if ((e->type->flags & (ETF_SCRIPTED | ETF_SIM)) && g_mods_entity_save_hook) g_mods_entity_save_hook(e, out);
     free(out->name); out->name = name ? xstrdup(name) : NULL;
     return out;
 }
@@ -2323,6 +2382,7 @@ static void tick_one(World *w, Entity *e) {
     } else {
         entity_vt(e)->tick(e);
     }
+    if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_tick_hook && !e->isDead) g_mods_entity_tick_hook(e);
     e->in_tick = 0;
     for (int i = 0; i < e->passenger_count; i++) {
         Entity *p = e->passengers[i];
@@ -2368,7 +2428,12 @@ static int tracking_range(const Entity *e) {
         {"painting", 160}, {"item_frame", 160}, {"leash_knot", 160}, {"armor_stand", 160}, {"xp_orb", 160},
         {"area_effect_cloud", 160}, {"ender_crystal", 256}, {"evocation_fangs", 160},
     };
-    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (entity_is_type(e, T[i].n)) return T[i].r;
+    if (e->type->flags & ETF_JAVA) {
+        int r = 0, f = 0, v = 0;
+        return g_mods_entity_tracking_hook && g_mods_entity_tracking_hook(e->type, &r, &f, &v) ? r : 64;
+    }
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+        if (entity_is_type(e, T[i].n) || (entity_type_base_name(e->type) && !strcmp(entity_type_base_name(e->type), T[i].n))) return T[i].r;
     return (e->type->flags & ETF_LIVING) ? 80 : 0;   /* IAnimals: every other mob */
 }
 

@@ -67,44 +67,6 @@ static int dir_list_subdirs(const char *path, DirName **out) {
     return n;
 }
 
-/* SaveFormatOld.deleteWorldDirectory: recursive delete of a world folder */
-static int delete_tree(const char *path) {
-#ifdef _WIN32
-    char pattern[1400];
-    snprintf(pattern, sizeof pattern, "%s\\*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    int ok = 1;
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
-            char full[1400];
-            snprintf(full, sizeof full, "%s\\%s", path, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ok &= delete_tree(full);
-            else ok &= DeleteFileA(full) != 0;
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    return ok & (RemoveDirectoryA(path) != 0);
-#else
-    DIR *d = opendir(path);
-    int ok = 1;
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            char full[1400];
-            struct stat st;
-            snprintf(full, sizeof full, "%s/%s", path, e->d_name);
-            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) ok &= delete_tree(full);
-            else ok &= unlink(full) == 0;
-        }
-        closedir(d);
-    }
-    return ok & (rmdir(path) == 0);
-#endif
-}
-
 /* ================================================================== shared helpers */
 void gui_save_options(Game *g) {
     char path[1300];
@@ -682,6 +644,8 @@ typedef struct {
     char source[192];       /* "Lua  -  examplemod" / "Forge  -  hellomod.jar" */
     char detail[320];       /* the description, or why it did not load */
     int ok;                 /* 0: it is in the list because it failed */
+    char forge_id[96];      /* a loaded Forge mod's id, "" otherwise */
+    int config;             /* it has a config screen (FML's IModGuiFactory.hasConfigGui) */
 } ModListEntry;
 
 typedef struct {
@@ -690,6 +654,7 @@ typedef struct {
     ModListEntry entries[MOD_LIST_MAX];
     int count;
     int loaded, failed;
+    int filled;             /* laid out once: a resize keeps the pick */
 } ModListData;
 
 static ModListEntry *mod_list_add(ModListData *d) {
@@ -756,6 +721,10 @@ static void mod_list_fill(ModListData *d) {
         snprintf(e->source, sizeof e->source, "Forge  -  %s", file[0] ? file : id);
         if (e->ok) snprintf(e->detail, sizeof e->detail, "%s", desc);
         else snprintf(e->detail, sizeof e->detail, "%s", state);
+        if (e->ok) {
+            snprintf(e->forge_id, sizeof e->forge_id, "%s", id);
+            e->config = forge_mod_config(id, 0);
+        }
         if (e->ok) d->loaded++; else d->failed++;
     }
     /* Every .jar the Forge layer did not claim. In a build with no layer that is all of them, and in a build
@@ -800,20 +769,32 @@ static void mod_list_draw_entry(ScrollList *l, int index, int x, int y, int w, i
     font_draw(detail, (float)(x + 3), (float)(y + 2 * FONT_HEIGHT + 5), e->ok ? 0x808080 : 0xCC7777);
 }
 
+/* Config is there for a picked Forge mod that has a config screen */
+static void mod_list_update_buttons(ModListData *d) {
+    Button *b = bl_find(&d->buttons, 2);
+    int i = d->list.selected;
+    if (b) b->enabled = i >= 0 && i < d->count && d->entries[i].config;
+}
+
 static void mod_list_init(Screen *s, Game *g) {
     (void)g;
     ModListData *d = s->data;
     float amount = d->list.amount;
+    int selected = d->filled ? d->list.selected : -1;
     sl_init(&d->list, s->width, s->height, 32, s->height - 56, 40, 300, s->width / 2 + 160);
     d->list.ctx = d;
     d->list.draw_entry = mod_list_draw_entry;
-    d->list.selected = -1;
-    d->list.show_selection_box = 0;
     d->list.amount = amount;
     mod_list_fill(d);
+    d->filled = 1;
+    /* a mod is picked to open its config screen, as on FML's list */
+    d->list.selected = selected < d->count ? selected : -1;
+    d->list.show_selection_box = 1;
     bl_clear(&d->buttons);
-    bl_add(&d->buttons, 1, s->width / 2 - 154, s->height - 28, 150, 20, "Open mods folder");
-    bl_add(&d->buttons, 0, s->width / 2 + 4, s->height - 28, 150, 20, i18n("gui.done"));
+    bl_add(&d->buttons, 1, s->width / 2 - 154, s->height - 28, 100, 20, "Open mods folder");
+    bl_add(&d->buttons, 2, s->width / 2 - 50, s->height - 28, 100, 20, "Config");
+    bl_add(&d->buttons, 0, s->width / 2 + 54, s->height - 28, 100, 20, i18n("gui.done"));
+    mod_list_update_buttons(d);
 }
 
 static void mod_list_draw(Screen *s, Game *g, int mx, int my, float partial) {
@@ -840,8 +821,20 @@ static void mod_list_draw(Screen *s, Game *g, int mx, int my, float partial) {
 static void mod_list_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     ModListData *d = s->data;
     Button *b = bl_press(&d->buttons, x, y, button);
-    if (!b) return;
+    if (!b) {
+        int i = button == 0 && sl_mouse_in_bounds(&d->list, y) ? sl_index_at(&d->list, x, y) : -1;
+        if (i >= 0 && i < d->count) {
+            d->list.selected = i;
+            mod_list_update_buttons(d);
+        }
+        return;
+    }
     if (b->id == 0) { game_display_screen(g, screen_main_menu_resume()); return; }
+    if (b->id == 2) {
+        int i = d->list.selected;
+        if (i >= 0 && i < d->count && d->entries[i].config) forge_mod_config(d->entries[i].forge_id, 1);
+        return;
+    }
     if (b->id == 1) {
         char dir[1200];
         snprintf(dir, sizeof dir, "%s/mods", g->game_dir);
@@ -1096,7 +1089,7 @@ static void world_delete_confirm(Game *g, int yes, int id, const char *folder) {
     if (yes && folder[0]) {
         char dir[1400];
         snprintf(dir, sizeof dir, "%s/saves/%s", g->game_dir, folder);
-        if (!delete_tree(dir)) log_warn("could not fully delete world folder %s", dir);
+        if (!dir_delete_tree(dir)) log_warn("could not fully delete world folder %s", dir);
     }
     game_display_screen(g, screen_world_select());
 }
@@ -1777,7 +1770,14 @@ static void game_over_tick(Screen *s, Game *g) {
         for (int i = 0; i < d->buttons.n; i++) d->buttons.b[i].enabled = 1;
 }
 
+/* GuiGameOver.causeOfDeath as SPacketCombatEvent(ENTITY_DIED) delivered it; empty until it arrives (Minecraft.
+ * displayGuiScreen opens GuiGameOver(null) for a client whose health reached 0 first) */
+static char g_net_death_cause[512];
+
+void screen_game_over_set_cause(const char *msg) { snprintf(g_net_death_cause, sizeof g_net_death_cause, "%s", msg ? msg : ""); }
+
 static void respawn(Game *g) {
+    g_net_death_cause[0] = 0;
     if (net_active()) { net_send_respawn(); game_display_screen(g, NULL); return; }
     game_respawn_player(g);   /* recreatePlayerEntity(player, 0, ...): always back to the overworld */
     game_display_screen(g, NULL);
@@ -1795,9 +1795,9 @@ static void game_over_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     if (!b) return;
     int hardcore = g->world && g->world->info.hardcore;
     if (b->id == 0) {
-        if (hardcore && g->player) {
+        if (hardcore && g->player && !net_active()) {
             /* NetHandlerPlayServer.processClientStatus(PERFORM_RESPAWN) on a hardcore server: spectator mode and
-             * spectatorsGenerateChunks false, then the normal respawn */
+             * spectatorsGenerateChunks false, then the normal respawn (a served client just asks, respawn below) */
             game_respawn_player(g);
             player_set_game_type(g->player, 3);
             if (g->world->info.game_rules) nbt_set_string(g->world->info.game_rules, "spectatorsGenerateChunks", "false");
@@ -1822,8 +1822,10 @@ const ScreenClass GAME_OVER_CLASS = {"GuiGameOver", game_over_init, game_over_dr
 
 Screen *screen_game_over(void) {
     GameOverData *d = xcalloc(1, sizeof *d);
-    /* the death message is captured when the screen opens (CombatTracker.getDeathMessage) */
-    if (g_game.player) entity_death_message(&g_game.player->e, d->cause, sizeof d->cause);
+    /* the death message is captured when the screen opens (CombatTracker.getDeathMessage); a client of a server
+     * (single player included) has only what SPacketCombatEvent said - its own copy of the player has no tracker */
+    if (net_active()) snprintf(d->cause, sizeof d->cause, "%s", g_net_death_cause);
+    else if (g_game.player) entity_death_message(&g_game.player->e, d->cause, sizeof d->cause);
     return screen_new(&GAME_OVER_CLASS, d);
 }
 

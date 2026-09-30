@@ -5,7 +5,7 @@
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_gen.exe tests/test_gen.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
- *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c \
+ *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c src/gen_pool.c \
  *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c \
  *     -Itools/deps/include -Ltools/deps/lib -lz && ./build/test_gen.exe
  *   (datafix.c: templates go through the STRUCTURE data fixer like TemplateManager.readTemplateFromStream)
@@ -775,6 +775,61 @@ int main(void) {
     for (int cx = -2; cx <= 2; cx++)
         for (int cz = -2; cz <= 2; cz++) pop_hash2 = pop_hash2 * 31u + chunk_hash(world_get_chunk_if_loaded(w, cx, cz));
     CHECK(pop_hash == pop_hash2);
+    /* The same with the terrain generation pool (gen_pool.c): every chunk handed to the worker threads ahead of time,
+     * in a scrambled order, before the area is loaded in the usual order. The populated bytes must not change, and
+     * neither may the state generation leaves in the generator - its Random, which the Nether's and the End's
+     * populate read unseeded, and Biome.topBlock, which the lakes read. */
+    {
+        JRandom rand_inline = g->rand;
+        BiomeSurface surf_inline[256];
+        memcpy(surf_inline, g->surf, sizeof surf_inline);
+#ifdef _WIN32
+        _putenv("SC_GEN_WORKERS=2");
+#else
+        setenv("SC_GEN_WORKERS", "2", 1);
+#endif
+        world_reset();
+        gen_destroy(g);
+        g = gen_create("default", "", SEED, 0, 1);
+        w->generator = g;
+        gen_prefetch_round(g);
+        for (int i = 0; i < 81; i++) { int k = (i * 23) % 81; gen_prefetch(g, k % 9 - 4, k / 9 - 4); }
+        for (int cx = -3; cx <= 3; cx++)
+            for (int cz = -3; cz <= 3; cz++) world_get_chunk(w, cx, cz);
+        uint32_t pop_hash3 = 0;
+        for (int cx = -2; cx <= 2; cx++)
+            for (int cz = -2; cz <= 2; cz++) pop_hash3 = pop_hash3 * 31u + chunk_hash(world_get_chunk_if_loaded(w, cx, cz));
+        int hits, stolen, waited, missed, dropped;
+        double wait_s;
+        gen_pool_stats(g, &hits, &stolen, &waited, &missed, &dropped, &wait_s);
+        printf("with the generation pool: hash %08x, %d chunks from the workers, %d taken back, %d waited for, %d not asked for\n",
+               pop_hash3, hits, stolen, waited, missed);
+        CHECK(pop_hash3 == pop_hash);
+        CHECK(hits > 0);
+        CHECK(g->rand.seed == rand_inline.seed);
+        CHECK(!memcmp(g->surf, surf_inline, sizeof surf_inline));
+        /* the Nether and the End: every chunk and the Random after it, one by one, inline against the pool */
+        for (int dim = -1; dim <= 1; dim += 2) {
+            ChunkGenerator *a = gen_create("default", "", SEED, dim, 1), *b = gen_create("default", "", SEED, dim, 1);
+            gen_prefetch_round(b);
+            for (int i = 0; i < 16; i++) gen_prefetch(b, i % 4, i / 4); /* and give the workers time to finish most of them */
+            for (clock_t t = clock(); clock() - t < CLOCKS_PER_SEC / 2;) {}
+            int same = 1, from_pool = 0;
+            for (int i = 0; i < 16; i++) {
+                Chunk *ca = gen_generate_chunk(a, w, i % 4, i / 4), *cb = gen_generate_chunk(b, w, i % 4, i / 4);
+                same &= chunk_hash(ca) == chunk_hash(cb) && a->rand.seed == b->rand.seed;
+                for (int s = 0; s < 16; s++) { free(ca->sections[s]); free(cb->sections[s]); }
+                free(ca);
+                free(cb);
+            }
+            gen_pool_stats(b, &hits, &stolen, &waited, &missed, &dropped, &wait_s);
+            from_pool = hits;
+            printf("dimension %d with the generation pool: %s, %d chunks from the workers\n", dim, same ? "identical" : "DIFFERENT", from_pool);
+            CHECK(same);
+            gen_destroy(a);
+            gen_destroy(b);
+        }
+    }
 
     /* ---- spawn ---- */
     int sx, sy, sz;

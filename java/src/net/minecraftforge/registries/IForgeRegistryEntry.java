@@ -6,28 +6,26 @@ import net.minecraft.util.ResourceLocation;
 
 public interface IForgeRegistryEntry<V> {
     V setRegistryName(ResourceLocation name);
-    V setRegistryName(String name);
-    V setRegistryName(String modid, String name);
     ResourceLocation getRegistryName();
     Class<V> getRegistryType();
 
-    abstract class Impl<V extends IForgeRegistryEntry<V>> implements IForgeRegistryEntry<V> {
+    abstract class Impl<T extends IForgeRegistryEntry<T>> implements IForgeRegistryEntry<T> {
         private ResourceLocation registryName;
 
         @SuppressWarnings("unchecked")
-        public final V setRegistryName(ResourceLocation name) {
+        public final T setRegistryName(ResourceLocation name) {
             if (registryName != null)
                 throw new IllegalStateException("attempted to set registry name of " + this + " to " + name
                         + " when it already is " + registryName);
             registryName = name;
-            return (V) this;
+            return (T) this;
         }
 
-        public final V setRegistryName(String name) { return setRegistryName(new ResourceLocation(name)); }
-        public final V setRegistryName(String modid, String name) { return setRegistryName(new ResourceLocation(modid, name)); }
+        public final T setRegistryName(String name) { return setRegistryName(new ResourceLocation(name)); }
+        public final T setRegistryName(String modid, String name) { return setRegistryName(new ResourceLocation(modid, name)); }
         public final ResourceLocation getRegistryName() { return registryName; }
 
         @SuppressWarnings("unchecked")
-        public Class<V> getRegistryType() { return (Class<V>) getClass(); }
+        public Class<T> getRegistryType() { return (Class<T>) getClass(); }
     }
 }

@@ -1678,6 +1678,21 @@ void structs_free(ChunkGenerator *g) {
     g->structs = NULL;
 }
 
+/* InitMapGenEvent (gen.c gen_map_gens): a structure a Forge handler replaced is the mod's MapGenStructure's to
+ * generate and to answer for (g_gen_map_gen_structure_hook); the engine's own of that type is left alone */
+static const int ST_MAP_GEN[ST_COUNT] = {EVM_MINESHAFT, EVM_VILLAGE, EVM_STRONGHOLD, EVM_SCATTERED_FEATURE,
+                                         EVM_OCEAN_MONUMENT, EVM_WOODLAND_MANSION, EVM_NETHER_BRIDGE, EVM_END_CITY};
+static int st_modded(ChunkGenerator *g, W *w, int type) {
+    return w && g_gen_map_gen_structure_hook && (gen_map_gens(g, w) & (1u << ST_MAP_GEN[type]));
+}
+static int st_modded_op(W *w, int type, int op, JRandom *rand, int cx, int cz, int x, int y, int z, int flag, int *ox, int *oz) {
+    int dx = 0, dy = 0, dz = 0;
+    int r = g_gen_map_gen_structure_hook(w, ST_MAP_GEN[type], op, rand, cx, cz, x, y, z, flag, &dx, &dy, &dz);
+    if (ox) *ox = dx;
+    if (oz) *oz = dz;
+    return r;
+}
+
 void structs_generate(ChunkGenerator *g, W *w, int cx, int cz, Primer *p) {
     (void)p;
     StructGen *sg = g->structs;
@@ -1685,6 +1700,7 @@ void structs_generate(ChunkGenerator *g, W *w, int cx, int cz, Primer *p) {
     for (int k = 0; k < sg->norder; k++) {
         MapGenS *m = &sg->gens[sg->order[k]];
         if (!m->enabled) continue;
+        if (st_modded(g, w, m->type)) { st_modded_op(w, m->type, 0, NULL, cx, cz, 0, 0, 0, 0, NULL, NULL); continue; }
         SCtx c = {g, w, m};
         mapgen_structure_generate(&c, cx, cz);
     }
@@ -1698,7 +1714,8 @@ int structs_generate_structure(ChunkGenerator *g, W *w, JRandom *rand, int cx, i
         MapGenS *m = &sg->gens[sg->order[k]];
         if (!m->enabled) continue;
         SCtx c = {g, w, m};
-        int r = mapgen_structure_populate(&c, rand, cx, cz);
+        int r = st_modded(g, w, m->type) ? st_modded_op(w, m->type, 1, rand, cx, cz, 0, 0, 0, 0, NULL, NULL)
+                                          : mapgen_structure_populate(&c, rand, cx, cz);
         if (m->type == ST_VILLAGE) village |= r;
     }
     return village;
@@ -1707,6 +1724,7 @@ int structs_generate_structure(ChunkGenerator *g, W *w, JRandom *rand, int cx, i
 int structs_generate_monument(ChunkGenerator *g, W *w, JRandom *rand, int cx, int cz) {
     StructGen *sg = g->structs;
     if (!sg || !sg->gens[ST_MONUMENT].enabled) return 0;
+    if (st_modded(g, w, ST_MONUMENT)) return st_modded_op(w, ST_MONUMENT, 1, rand, cx, cz, 0, 0, 0, 0, NULL, NULL);
     SCtx c = {g, w, &sg->gens[ST_MONUMENT]};
     return mapgen_structure_populate(&c, rand, cx, cz);
 }
@@ -1801,6 +1819,8 @@ static int find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z,
     if (type < 0) return 0;
     MapGenS *m = &sg->gens[type];
     if (!m->enabled) return 0;
+    if (st_modded(g, w, type))
+        return st_modded_op(w, type, 2, NULL, 0, 0, x, 64, z, o && o->unexplored, out_x, out_z);
     SCtx c = {g, w, m};
     switch (type) {
     case ST_STRONGHOLD: {
@@ -1856,6 +1876,8 @@ static Start *start_at(ChunkGenerator *g, W *w, int type, int x, int y, int z) {
 
 int structs_position_in_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
     int type = struct_type_by_name(name);
+    if (type >= 0 && g && g->structs && g->structs->gens[type].enabled && st_modded(g, w, type))
+        return st_modded_op(w, type, 4, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
     return type >= 0 && start_at(g, w, type, x, y, z) != NULL;
 }
 
@@ -1866,6 +1888,7 @@ int structs_inside_structure(ChunkGenerator *g, W *w, const char *name, int x, i
     if (type < 0 || !sg) return 0;
     MapGenS *m = &sg->gens[type];
     if (!m->enabled) return 0;
+    if (st_modded(g, w, type)) return st_modded_op(w, type, 3, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
     SCtx c = {g, w, m};
     sd_init(&c);
     LMapIter it = lmap_iter(&m->map);
@@ -4826,6 +4849,8 @@ enum { PK_TP_DESERT = 200, PK_TP_JUNGLE = 201, PK_TP_SWAMP = 202, PK_TP_IGLOO = 
 
 /* MapGenScatteredFeature.isSwampHut: the scattered feature at this position whose first component is a SwampHut */
 int structs_is_swamp_hut(ChunkGenerator *g, W *w, int x, int y, int z) {
+    if (g && g->structs && g->structs->gens[ST_TEMPLE].enabled && st_modded(g, w, ST_TEMPLE))
+        return st_modded_op(w, ST_TEMPLE, 5, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
     Start *s = start_at(g, w, ST_TEMPLE, x, y, z);
     return s && s->pieces.count > 0 && s->pieces.items[0]->kind == PK_TP_SWAMP;
 }

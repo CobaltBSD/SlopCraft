@@ -1,11 +1,14 @@
 /* entity_living.c - EntityLivingBase / EntityLiving / EntityCreature / EntityAgeable / EntityAnimal / EntityTameable /
  * EntityMob / EntityFlying core: attributes (ModifiableAttributeInstance), update chain, damage and death, loot and
  * XP, despawning, equipment, the EntityAITasks runner and the move / look / jump / body helpers, living NBT. */
+#include "mods.h"          /* the mod event bus: inert with no mod loaded */
 #include "entity_internal.h"
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "stats.h"          /* stat.damageTaken */
 #include "scoreboard.h"     /* scoreboard teams and criteria (commands agent) */
 #include <time.h>
+
+void server_player_died(Entity *e);   /* server_players.c: SPacketCombatEvent + the death message in chat */
 
 void player_wake_up(Player *p);   /* glue.c */
 
@@ -1651,6 +1654,8 @@ static float apply_potion_calcs(Entity *e, const DamageSource *s, float f) {
 static void damage_entity(Entity *e, const DamageSource *s, float f) {
     Living *lv = entity_living(e);
     if (entity_invulnerable_to(e, s)) return;
+    /* ForgeHooks.onLivingHurt: a mod may change the amount or cancel it; nothing else happens without one */
+    if (mods_active() && (!mods_event_entity_hurt_by(e, s->name ? s->name : "generic", s->source, s->immediate, &f) || f <= 0.0f)) return;
     f = apply_armor(e, s, f);
     f = apply_potion_calcs(e, s, f);
     /* audit: EntityWitch.applyPotionDamageCalculations override (own potions 0, magic x0.15) - after armor/resistance,
@@ -1771,7 +1776,17 @@ void living_spawn_explosion_particles(Entity *e) {
 }
 
 int entity_attack_from(Entity *e, const DamageSource *s, float amount) {
+    /* the entity whose mod's attackEntityFrom is running: its super.attackEntityFrom comes back here, to vanilla's */
+    static Entity *in_mod;
     if (!e) return 0;
+    if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_attack_from_hook && e != in_mod) {
+        Entity *outer = in_mod;
+        int r = 0, handled;
+        in_mod = e;
+        handled = g_mods_entity_attack_from_hook(e, s, amount, &r);
+        in_mod = outer;
+        if (handled) return r;
+    }
     if (e->kind == ENT_PLAYER) return living_attack_from(e, s, amount);
     if (!e->type) return 0;
     return entity_vt(e)->attack_from(e, s, amount);
@@ -1782,12 +1797,20 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
     const EntityVT *vt = entity_vt(e);
     Player *p = entity_player(e);
     float adv_amount = f;   /* advancements: DamagePredicate dealt */
+    /* ForgeHooks.onLivingAttack / onPlayerAttack, the first thing attackEntityFrom does on the server: a mod may
+     * refuse the hit outright (Twilight Forest's fortification shields each take one) */
+    if (e->world && !e->world->is_remote && mods_active() &&
+        !mods_event_entity_attacked_by(e, s->name ? s->name : "generic", s->source, s->immediate, f)) return 0;
     if (entity_invulnerable_to(e, s)) return 0;
     if (vt->is_invulnerable_to && vt->is_invulnerable_to(e, s)) return 0;
     if (e->type && (e->type->flags & ETF_ANIMAL)) lv->in_love = 0;   /* EntityAnimal.attackEntityFrom */
     /* EntityPlayerMP.attackEntityFrom: a player source that may not attack this player (team friendlyFire off) does
      * nothing (commands agent: scoreboard teams) */
     if (p && s->source && s->source->kind == ENT_PLAYER && !sb_can_attack_player(s->source, e)) return 0;
+    /* EntityLivingBase.attackEntityFrom: "else if (this.world.isRemote) return false" - a client's copy of an entity
+     * is never damaged; what the client shows of a hit (the flash, the local player's hurt sound) comes from the
+     * server's SPacketEntityStatus below, and the health from SPacketUpdateHealth / the metadata */
+    if (e->world && e->world->is_remote) return 0;
     if (p) {
         if (p->disable_damage && !(s->flags & DS_CREATIVE)) return 0;
         if (p->dead) return 0;
@@ -1876,6 +1899,8 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
         }
     }
     if (full) {
+        /* world.setEntityState: 29 a shield took it, 33 thorns, 36 drowning, 37 fire, 2 anything else */
+        entity_status_broadcast(e, blocked ? 29 : (s->flags & DS_THORNS) ? 33 : s->type == DMG_DROWN ? 36 : ds_is_fire(s) ? 37 : 2);
         if (s->type != DMG_DROWN && (!blocked || f > 0.0f)) {
             e->velocity_changed = jr_next_double(&e->rand) >= entity_attribute(e, ATTR_KNOCKBACK_RESISTANCE);
         }
@@ -1896,17 +1921,26 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
     }
     if (e->health <= 0.0f) {
         if (!totem_protection(e, s)) {
+            /* EntityPlayerMP.onDeath: ForgeHooks.onLivingDeath first - a mod's handler may refuse the death (Twilight
+             * Forest's charm of life, which heals the player first) */
+            if (p && !e->world->is_remote && !mods_event_entity_death_by(e, s->name ? s->name : "generic", s->source, s->immediate)) {
+                adv_on_damage(e, s, adv_amount, f, blocked);
+                return !blocked || f > 0.0f;
+            }
             if (p) {
                 if (full) entity_play_sound(e, "entity.player.death", 1.0f, (jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f + 1.0f);
                 p->dead = 1;
                 e->health = 0.0f;
+                entity_status_broadcast(e, 3);   /* EntityLivingBase.onDeath: world.setEntityState(this, 3) */
                 combat_on_death(e);   /* EntityPlayerMP.onDeath: the death message is taken before the tracker resets */
+                server_player_died(e);   /* ... and goes to the death screen and the chat (server_players.c) */
                 adv_on_death(e, s);   /* advancements + stats: entity_killed_player, deaths */
                 sb_on_death(e, combat_death_attacker(e));   /* scoreboard deathCount (commands agent) */
                 if (s->source && s->source->type && entity_vt(s->source)->on_kill_entity) entity_vt(s->source)->on_kill_entity(s->source, e);
             } else {
                 const char *ds = vt->death_sound ? vt->death_sound(e) : NULL;
                 if (full && ds) entity_play_sound(e, ds, vt->sound_volume(e), living_sound_pitch(e));
+                entity_status_broadcast(e, 3);
                 combat_on_death(e);
                 vt->on_death(e, s);
             }
@@ -1993,6 +2027,8 @@ int living_attack_entity_as_mob(Entity *e, Entity *target) {
 void living_on_death(Entity *e, const DamageSource *s) {
     Living *lv = entity_living(e);
     if (lv->dead) return;
+    /* ForgeHooks.onLivingDeath: a mod may refuse the death (a totem of its own, say) */
+    if (e->world && !e->world->is_remote && !mods_event_entity_death_by(e, s->name ? s->name : "generic", s->source, s->immediate)) return;
     Entity *src = s->source;
     if (src && src->type) {
         const EntityVT *svt = entity_vt(src);

@@ -33,11 +33,14 @@ void gen_prewarm(void) {
 /* mods.h: NULL in a program with no mod loader, which is every test that generates terrain - so a build with no
  * mods goes down exactly the branches it went down before any of this existed. */
 const ModDimensionDef *(*g_mods_dimension_by_id_hook)(int id);
+void (*g_mods_populate_hook)(struct World *w, int cx, int cz);
 
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) {
     gen_prewarm();
     ChunkGenerator *g = xcalloc(1, sizeof *g);
     const char *name = generator_name ? generator_name : "default";
+    g->create_name = xstrdup(name);
+    g->create_dimension = dimension;
     g->seed = seed;
     g->dimension = dimension;
     g->map_features = map_features != 0;
@@ -69,6 +72,12 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
                 g->world_type = WT_FLAT;
                 if (md->flat_preset[0]) { free((void *)g->options); g->options = xstrdup(md->flat_preset); }
                 break;
+            case MOD_GEN_CUSTOM:
+                /* a mod's own generator: the chunks are the mod's, the biome is the dimension's single one */
+                g->kind = GEN_MOD;
+                g->mod_generator = xstrdup(md->generator_id);
+                g->single_biome = md->biome > 0 ? md->biome : BIOME_PLAINS;
+                return g;
             default:             g->world_type = WT_DEFAULT; break;
             }
         }
@@ -106,6 +115,9 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
 
 void gen_destroy(ChunkGenerator *g) {
     if (!g) return;
+    gen_pool_free(g);           /* its workers read nothing of this instance, but they are its to stop */
+    free(g->create_name);
+    free(g->mod_generator);
     biome_surface_free(g);
     if (g->kind == GEN_OVERWORLD) structs_free(g);
     if (g->kind == GEN_FLAT) flat_free(g);
@@ -242,8 +254,83 @@ static Chunk *debug_generate(ChunkGenerator *g, int cx, int cz) {
     return c;
 }
 
+/* mods.h: a mod's chunk generator (MOD_GEN_CUSTOM); NULL without the mod layer */
+int  (*g_mods_chunk_generate_hook)(const char *name, struct World *w, int cx, int cz, uint16_t *primer, uint8_t *biomes);
+void (*g_mods_chunk_populate_hook)(const char *name, struct World *w, int cx, int cz);
+
+/* IChunkGenerator.generateChunk for a mod's generator: its primer, turned into a chunk as any generator's is */
+static Chunk *mod_generate(ChunkGenerator *g, World *w, int cx, int cz) {
+    Primer *p = xcalloc(1, sizeof *p);
+    uint8_t biomes[256];
+    memset(biomes, 255, sizeof biomes);
+    if (g_mods_chunk_generate_hook) g_mods_chunk_generate_hook(g->mod_generator, w, cx, cz, p->data, biomes);
+    Chunk *c = gen_chunk_from_primer(p, cx, cz);
+    free(p);
+    for (int i = 0; i < 256; i++) c->biomes[i] = biomes[i] != 255 ? biomes[i] : (uint8_t)g->single_biome;
+    c->biomes_ready = 1;
+    return c;
+}
+
+/* ------------------------------------------------------------------ Forge's terrain events (gen_biome.h) */
+volatile unsigned g_gen_event_mask;
+unsigned (*g_gen_event_mask_hook)(void);
+int (*g_gen_event_hook)(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z, int flag,
+                        int a0, int a1);
+int (*g_gen_replace_biome_blocks_hook)(struct World *w, int cx, int cz, Primer *p);
+int (*g_gen_init_noise_field_hook)(struct World *w, double *field, int n, int x, int y, int z, int sx, int sy, int sz);
+unsigned (*g_gen_map_gens_hook)(struct World *w, int kind);
+void (*g_gen_map_gen_carve_hook)(struct World *w, int type, int cx, int cz, Primer *p);
+int (*g_gen_map_gen_structure_hook)(struct World *w, int type, int op, JRandom *r, int cx, int cz, int x, int y, int z,
+                                    int flag, int *ox, int *oy, int *oz);
+int g_gen_fix_vanilla_cascading;
+
+void gen_events_refresh(void) { if (g_gen_event_mask_hook) g_gen_event_mask = g_gen_event_mask_hook(); }
+
+/* whether g's terrain must be generated on the thread that asks, with its World: a Forge handler for an event posted
+ * from generateChunk itself, or a map generator a handler replaced (gen_pool.c's workers generate with no World) */
+int gen_events_need_inline(ChunkGenerator *g) {
+    return (g_gen_event_mask & (1u << GEV_REPLACE_BIOME_BLOCKS | 1u << GEV_INIT_NOISE_FIELD)) || (g && g->java_map_gens);
+}
+
+int gen_generate_structures_at(ChunkGenerator *g, struct World *w, struct Chunk *c) {
+    return g && c && g->kind == GEN_OVERWORLD && overworld_generate_structures(g, w, c, c->cx, c->cz);
+}
+
+int gen_sapling_grow_tree_event(struct World *w, JRandom *r, int x, int y, int z) {
+    if (!g_gen_event_hook || !w || w->is_remote) return 1;
+    gen_events_refresh();
+    return gen_ev(GEV_SAPLING, 0, w, r, x >> 4, z >> 4, x, y, z, 0);
+}
+
+int gen_event_post(int ev, int type, struct World *w, JRandom *r, int cx, int cz, int x, int y, int z, int flag, int a0, int a1) {
+    if (!g_gen_event_hook || !w || w->is_remote) return 1;
+    return g_gen_event_hook(ev, type, w, r, cx, cz, x, y, z, flag, a0, a1);
+}
+
+/* InitMapGenEvent, which Forge posts from the constructor of the overworld's, the Nether's and the End's generators:
+ * asked the first time the generator is used with its world, which is after every mod has registered its handlers */
+unsigned gen_map_gens(ChunkGenerator *g, struct World *w) {
+    if (!g || g->map_gens_asked || !w || w->is_remote) return g ? g->java_map_gens : 0;
+    g->map_gens_asked = 1;
+    if (!g_gen_map_gens_hook || (g->kind != GEN_OVERWORLD && g->kind != GEN_HELL && g->kind != GEN_END)) return 0;
+    gen_events_refresh();
+    if (g_gen_event_mask & (1u << GEV_INIT_MAPGEN)) g->java_map_gens = g_gen_map_gens_hook(w, g->kind);
+    return g->java_map_gens;
+}
+
 struct Chunk *gen_generate_chunk(ChunkGenerator *g, struct World *w, int cx, int cz) {
+    if (w && !w->is_remote) g->world = w;
+    gen_events_refresh();
+    gen_map_gens(g, w);
+    /* a worker generates with no World, so Forge's generation-time events (InitNoiseField, ReplaceBiomeBlocks, a
+     * replaced carver) would not be posted for its chunk: while a handler wants any of them, generate here */
+    Chunk *c = g->pool && !gen_events_need_inline(g) ? gen_pool_take(g, cx, cz) : NULL;
+    return c ? c : gen_generate_chunk_direct(g, w, cx, cz);
+}
+
+struct Chunk *gen_generate_chunk_direct(ChunkGenerator *g, struct World *w, int cx, int cz) {
     switch (g->kind) {
+    case GEN_MOD: return mod_generate(g, w, cx, cz);
     case GEN_OVERWORLD: return overworld_generate(g, w, cx, cz);
     case GEN_FLAT: return flat_generate(g, w, cx, cz);
     case GEN_HELL: return hell_generate(g, w, cx, cz);
@@ -263,9 +350,11 @@ static int check_light_ret(World *w, int x, int y, int z) {
 /* gen_light_opacity / gen_light_value by legacy id, so the column sweep below reads a table instead of two switches
  * per block */
 static uint8_t g_opacity_lut[4096], g_light_lut[4096];
-static int g_light_luts_ready;
+static int g_light_luts_ready, g_light_luts_blocks;
 static void light_luts_init(void) {
-    if (g_light_luts_ready) return;
+    /* built again when blocks were registered since (a mod's, which the tables answer for as well) */
+    if (g_light_luts_ready && g_light_luts_blocks == BLOCK_COUNT_MAX) return;
+    g_light_luts_blocks = BLOCK_COUNT_MAX;
     for (int id = 0; id < 4096; id++) {
         g_opacity_lut[id] = (uint8_t)gen_light_opacity(id);
         g_light_lut[id] = (uint8_t)gen_light_value(id);
@@ -349,8 +438,80 @@ int gen_chunk_check_light(ChunkGenerator *g, World *w, Chunk *c) {
     return c->light_populated;
 }
 
-/* Chunk.populate(IChunkGenerator) */
+/* ChunkGenerator*.populate itself (IChunkGenerator.populate, which a mod may also call): the generator's decoration of
+ * the chunk, without Chunk.populate's bookkeeping - the populated flag, the light pass, GameRegistry.generateWorld */
+void gen_populate_raw(ChunkGenerator *g, World *w, int cx, int cz) {
+    gen_events_refresh();
+    switch (g->kind) {
+    case GEN_OVERWORLD: overworld_populate(g, w, cx, cz); break;
+    case GEN_FLAT: flat_populate(g, w, cx, cz); break;
+    case GEN_HELL: hell_populate(g, w, cx, cz); break;
+    case GEN_END: end_populate(g, w, cx, cz); break;
+    case GEN_MOD: if (g_mods_chunk_populate_hook) g_mods_chunk_populate_hook(g->mod_generator, w, cx, cz); break;
+    default: break;
+    }
+}
+
+/* The populates in progress on this thread, outermost first: Forge's Chunk.populating (which it keeps to log
+ * cascading worldgen) as a stack, so that a front end can also ask whether a chunk's population has finished. A
+ * populate reads the chunks around it, and reading a chunk that is not loaded loads or generates it, whose load can
+ * populate another chunk in turn: vanilla does exactly that, recursively, and so does this. Only a cascade deeper
+ * than any a feature confined to its 2x2 chunks can cause is cut short: its populate is queued and run once the
+ * outermost populate has returned, instead of recursing until the stack gives out. */
+#define POPULATE_DEPTH_MAX 32
+typedef struct { World *w; int cx, cz; } PopulateEntry;
+static PopulateEntry g_populating[POPULATE_DEPTH_MAX];
+static int g_populating_depth;
+static PopulateEntry *g_populate_deferred;
+static int g_populate_deferred_count, g_populate_deferred_cap;
+void (*g_gen_cascade_hook)(struct World *w, int cx, int cz, int populating_cx, int populating_cz);
+
+int gen_populate_depth(void) { return g_populating_depth; }
+
+int gen_chunk_populating(struct World *w, int cx, int cz) {
+    for (int i = 0; i < g_populating_depth; i++)
+        if (g_populating[i].w == w && g_populating[i].cx == cx && g_populating[i].cz == cz) return 1;
+    return 0;
+}
+
+static void populate_chunk_now(ChunkGenerator *g, World *w, Chunk *c);
+
+/* Chunk.populate(IChunkGenerator), with Forge's cascade bookkeeping around it */
 static void populate_chunk(ChunkGenerator *g, World *w, Chunk *c) {
+    /* Forge: "<mod> loaded a new chunk <pos> in dimension <dim> while populating chunk <pos>, causing cascading
+     * worldgen lag" - on entry, before the populated test, as Forge's Chunk.populate(IChunkGenerator) logs it; at
+     * warn when a mod's code asked for the chunk and at debug for vanilla's own (MC-114332). The front end knows
+     * which mod is on the stack. */
+    if (g_populating_depth > 0 && g_gen_cascade_hook) {
+        const PopulateEntry *p = &g_populating[g_populating_depth - 1];
+        g_gen_cascade_hook(w, c->cx, c->cz, p->cx, p->cz);
+    }
+    if (g_populating_depth >= POPULATE_DEPTH_MAX) {
+        if (c->terrain_populated) return;
+        for (int i = 0; i < g_populate_deferred_count; i++)
+            if (g_populate_deferred[i].w == w && g_populate_deferred[i].cx == c->cx && g_populate_deferred[i].cz == c->cz) return;
+        if (g_populate_deferred_count == g_populate_deferred_cap) {
+            g_populate_deferred_cap = g_populate_deferred_cap ? g_populate_deferred_cap * 2 : 16;
+            g_populate_deferred = xrealloc(g_populate_deferred, sizeof *g_populate_deferred * (size_t)g_populate_deferred_cap);
+        }
+        g_populate_deferred[g_populate_deferred_count++] = (PopulateEntry){w, c->cx, c->cz};
+        log_warn("world generation cascaded %d populates deep at chunk %d,%d of dimension %d: that chunk is populated "
+                 "once the outermost populate is done", POPULATE_DEPTH_MAX, c->cx, c->cz, w->dimension);
+        return;
+    }
+    g_populating[g_populating_depth++] = (PopulateEntry){w, c->cx, c->cz};
+    populate_chunk_now(g, w, c);
+    g_populating_depth--;
+    /* the outermost populate is over: the ones a runaway cascade put off, in the order they were asked for */
+    while (g_populating_depth == 0 && g_populate_deferred_count > 0) {
+        PopulateEntry d = g_populate_deferred[0];
+        memmove(g_populate_deferred, g_populate_deferred + 1, sizeof *g_populate_deferred * (size_t)--g_populate_deferred_count);
+        Chunk *dc = world_get_chunk_if_loaded(d.w, d.cx, d.cz);
+        if (dc && !dc->terrain_populated && d.w->generator) populate_chunk(d.w->generator, d.w, dc);
+    }
+}
+
+static void populate_chunk_now(ChunkGenerator *g, World *w, Chunk *c) {
     if (c->terrain_populated) {
         if (g->kind == GEN_OVERWORLD && overworld_generate_structures(g, w, c, c->cx, c->cz)) c->is_modified = 1;
         return;
@@ -359,13 +520,10 @@ static void populate_chunk(ChunkGenerator *g, World *w, Chunk *c) {
      * it leaves light_populated clear and WorldServer.updateBlocks -> Chunk.onTick retries it every tick. */
     gen_chunk_check_light(g, w, c);
     int cx = c->cx, cz = c->cz;
-    switch (g->kind) {
-    case GEN_OVERWORLD: overworld_populate(g, w, cx, cz); break;
-    case GEN_FLAT: flat_populate(g, w, cx, cz); break;
-    case GEN_HELL: hell_populate(g, w, cx, cz); break;
-    case GEN_END: end_populate(g, w, cx, cz); break;
-    default: break;
-    }
+    gen_populate_raw(g, w, cx, cz);
+    /* GameRegistry.generateWorld: a mod's world generators, after vanilla's (a Forge mod's IWorldGenerator runs
+     * at the end of populate in the same way); NULL, and nothing, without mods */
+    if (g_mods_populate_hook) g_mods_populate_hook(w, cx, cz);
     Chunk *again = world_get_chunk_if_loaded(w, cx, cz);
     if (again) again->is_modified = 1;
 }
@@ -420,6 +578,13 @@ void gen_find_spawn(ChunkGenerator *g, struct World *w, int *ox, int *oy, int *o
     }
     if (g->kind == GEN_DEBUG) {
         *ox = 0; *oy = 1; *oz = 0;
+        return;
+    }
+    if (g->kind == GEN_MOD) {
+        /* a mod's generator: WorldServer.createSpawnPosition's biome and grass search is the overworld's, and a
+         * generator of any other shape (islands, caves) would search a thousand columns for grass at sea level */
+        *ox = 0; *oy = g->sea_level + 1; *oz = 0;
+        g->spawn_x = 0; g->spawn_y = g->sea_level + 1; g->spawn_z = 0;
         return;
     }
     static const int allowed[] = {BIOME_FOREST, BIOME_PLAINS, BIOME_TAIGA, BIOME_TAIGA_HILLS, BIOME_FOREST_HILLS, BIOME_JUNGLE, BIOME_JUNGLE_HILLS};
@@ -652,6 +817,17 @@ int gw_precipitation_height(World *w, int x, int z) {
 int gw_light_block(World *w, int x, int y, int z) { return world_get_light_for(w, LIGHT_BLOCK, x, y, z); }
 int gw_light_sky(World *w, int x, int y, int z) { return world_get_light_for(w, LIGHT_SKY, x, y, z); }
 
+/* World.getBiome as a mod asks it: the chunk's biome whatever registered it - a mod dimension's chunks hold the mod's
+ * biomes (Twilight Forest's), which gw_biome, answering for the engine's own generators, reads as plains */
+int gw_biome_any(World *w, int x, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (c) {
+        int b = c->biomes[((z & 15) << 4) | (x & 15)];
+        if (b != 255 && gen_biome_is_mod(b)) return b;
+    }
+    return gw_biome(w, x, z);
+}
+
 int gw_biome(World *w, int x, int z) {
     ChunkGenerator *g = w->generator;
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
@@ -666,6 +842,10 @@ int gw_biome(World *w, int x, int z) {
     }
     return g ? gen_provider_biome(g, x, z) : BIOME_PLAINS;
 }
+
+/* World.getSeaLevel: 63 unless the generator set it (ChunkGeneratorOverworld's customized seaLevel, the flat
+ * generator's layer height) */
+int gen_sea_level(const ChunkGenerator *g) { return g ? g->sea_level : 63; }
 
 int gw_is_chunk_loaded(World *w, int cx, int cz) { return world_get_chunk_if_loaded(w, cx, cz) != NULL; }
 

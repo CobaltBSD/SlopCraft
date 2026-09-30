@@ -1,6 +1,7 @@
 /* render_world.c - EntityRenderer / RenderGlobal environment rendering: lightmap, fog colour and fog, sky dome,
  * sunrise glow, sun, moon, stars, clouds, block selection box and camera transforms. GL 1.1 only. */
 #include "render_world.h"
+#include "mods.h"
 #include "render.h"
 #include "textures.h"
 #include "player.h"
@@ -381,7 +382,16 @@ static int hsv_to_rgb(float hue, float sat, float val) {
 static float rain(World *w, float p) { return w->prev_rain_strength + (w->rain_strength - w->prev_rain_strength) * p; }
 static float thunder(World *w, float p) { return (w->prev_thunder_strength + (w->thunder_strength - w->prev_thunder_strength) * p) * rain(w, p); }
 
+/* World.getSkyColor: a mod provider's own answer (WorldProvider.getSkyColor - Twilight Forest's fixed dusk blue),
+ * which by default is the world's vanilla body below */
 Vec3d rw_sky_color(World *w, Entity *e, float partial) {
+    const ModSkyFrame *mf = mods_sky_frame(w->dimension, partial);
+    if (mf) return v3d(mf->sky[0], mf->sky[1], mf->sky[2]);
+    return rw_sky_color_body(w, e, partial);
+}
+
+/* World.getSkyColorBody */
+Vec3d rw_sky_color_body(World *w, Entity *e, float partial) {
     float angle = world_get_celestial_angle(w, partial);
     float f = clampf(mh_cos(angle * ((float)M_PI * 2.0f)) * 2.0f + 0.5f, 0.0f, 1.0f);
     int x = floor_i(e->posX), y = floor_i(e->posY), z = floor_i(e->posZ);
@@ -442,6 +452,8 @@ static Vec3d cloud_colour(World *w, float partial) {
     return v3d(r, g, b);
 }
 
+Vec3d rw_cloud_color_body(World *w, float partial) { return cloud_colour(w, partial); }
+
 /* EntityRenderer.updateFogColor; sets glClearColor */
 void rw_update_fog_color(World *w, Player *p, float partial) {
     Entity *e = rw_view_entity(p);
@@ -449,7 +461,15 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
     dist = 1.0f - (float)pow(dist, 0.25);
     Vec3d sky = rw_sky_color(w, e, partial);
     float angle = world_get_celestial_angle(w, partial);
-    if (w->dimension == -1) {
+    int mod_fog = world_dimension_fog_color(w->dimension);
+    const ModSkyFrame *mf = mods_sky_frame(w->dimension, partial);
+    if (mf) {
+        /* a mod provider's getFogColor(celestial angle, partial), asked this frame */
+        fog_r = mf->fog[0]; fog_g = mf->fog[1]; fog_b = mf->fog[2];
+    } else if (mod_fog >= 0) {
+        /* a mod's WorldProvider.getFogColor override, read once when the dimension was registered */
+        fog_r = (float)(mod_fog >> 16 & 255) / 255.0f; fog_g = (float)(mod_fog >> 8 & 255) / 255.0f; fog_b = (float)(mod_fog & 255) / 255.0f;
+    } else if (w->dimension == -1) {
         fog_r = 0.2f; fog_g = 0.03f; fog_b = 0.03f;
     } else if (w->dimension == 1) {
         float f = clampf(mh_cos(angle * ((float)M_PI * 2.0f)) * 2.0f + 0.5f, 0.0f, 1.0f);
@@ -460,13 +480,15 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
         fog_g = 0.84705883f * (f * 0.94f + 0.06f);
         fog_b = 1.0f * (f * 0.91f + 0.09f);
     }
-    if (g_options.render_distance >= 4 && w->dimension == 0) {
+    if (g_options.render_distance >= 4 && (w->dimension == 0 || (mf && (mf->flags & MOD_SKY_SUNRISE)))) {
         double sx = mh_sin(angle * ((float)M_PI * 2.0f)) > 0.0f ? -1.0 : 1.0;
         Vec3d look = entity_look(e, partial);
         float dot = (float)(look.x * sx);
         if (dot < 0.0f) dot = 0.0f;
         float sr[4];
-        if (dot > 0.0f && sunrise_colors(angle, sr)) {
+        int glow = mf ? 1 : sunrise_colors(angle, sr);
+        if (mf) memcpy(sr, mf->sunrise, sizeof sr);   /* the provider's calcSunriseSunsetColors */
+        if (dot > 0.0f && glow) {
             dot *= sr[3];
             fog_r = fog_r * (1.0f - dot) + sr[0] * dot;
             fog_g = fog_g * (1.0f - dot) + sr[1] * dot;
@@ -499,7 +521,7 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
     float bright = fog_color2 + (fog_color1 - fog_color2) * partial;
     fog_r *= bright; fog_g *= bright; fog_b *= bright;
     /* WorldProvider.getVoidFogYFactor: 1.0 for superflat, 1/32 otherwise, in every dimension */
-    double factor = !strcmp(w->info.generator_name, "flat") ? 1.0 : 0.03125;
+    double factor = mf ? (double)mf->void_fog_factor : !strcmp(w->info.generator_name, "flat") ? 1.0 : 0.03125;
     double void_fog = (e->lastTickPosY + (e->posY - e->lastTickPosY) * partial) * factor;
     if (entity_potion_amplifier(e, EFF_BLINDNESS) >= 0) {
         int blind = entity_potion_duration(e, EFF_BLINDNESS);
@@ -518,6 +540,7 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
     }
     if (entity_potion_amplifier(e, EFF_NIGHT_VISION) >= 0)
         apply_night_vision(&fog_r, &fog_g, &fog_b, night_vision_brightness(e, partial));
+    mods_sky_fog_colors(partial, &fog_r, &fog_g, &fog_b);   /* Forge's EntityViewRenderEvent.FogColors */
     glClearColor(fog_r, fog_g, fog_b, 0.0f);
 }
 
@@ -530,7 +553,11 @@ void rw_setup_fog(World *w, Player *p, int mode, float partial) {
     Entity *v = rw_view_entity(p);
     const Material *m = material_at_eyes(w, v, partial);
     float far_dist = (float)(g_options.render_distance * 16);
-    if (entity_potion_amplifier(v, EFF_BLINDNESS) >= 0) {
+    float mod_density = mods_sky_fog_density(partial);   /* ForgeHooksClient.getFogDensity */
+    if (mod_density >= 0.0f) {
+        glFogi(GL_FOG_MODE, GL_EXP);
+        glFogf(GL_FOG_DENSITY, mod_density);
+    } else if (entity_potion_amplifier(v, EFF_BLINDNESS) >= 0) {
         /* blindness pulls a linear fog in to 5 blocks, fading out over the last second */
         float f2 = 5.0f;
         int n2 = entity_potion_duration(v, EFF_BLINDNESS);
@@ -560,6 +587,7 @@ void rw_setup_fog(World *w, Player *p, int mode, float partial) {
             glFogf(GL_FOG_START, far_dist * 0.05f);
             glFogf(GL_FOG_END, (far_dist < 192.0f ? far_dist : 192.0f) * 0.5f);
         }
+        mods_sky_fog_render(mode, far_dist, partial);   /* ForgeHooksClient.onFogRender */
     }
     glEnable(GL_FOG);
 }
@@ -888,7 +916,9 @@ void rw_render_debug(World *w, Player *p, float partial) {
 
 /* ------------------------------------------------------------------ sky */
 void rw_render_sky(World *w, Player *p, float partial) {
-    if (w->dimension != 0) {
+    /* RenderGlobal.renderSky: WorldProvider.getSkyRenderer, when there is one, draws the sky instead */
+    if (mods_sky_render(w->dimension, MOD_SKY_RENDERER, partial)) return;
+    if (!world_dimension_is_surface(w->dimension)) {      /* RenderGlobal.renderSky: provider.isSurfaceWorld() */
         if (w->dimension == 1) {
             /* RenderGlobal.renderSkyEnd */
             glDisable(GL_FOG);
@@ -1142,7 +1172,10 @@ void rw_render_clouds_check(World *w, Player *p, float partial, int width, int h
     Entity *e = rw_view_entity(p);
     int is_above = e->posY + (double)entity_get_eye_height(e) >= 128.0;
     if (is_above != above) return;
-    if (w->dimension != 0 || g_options.render_clouds == 0 || g_options.render_distance < 4) return;
+    if (g_options.render_clouds == 0 || g_options.render_distance < 4) return;
+    /* RenderGlobal.renderClouds: WorldProvider.getCloudRenderer, when there is one, draws them instead */
+    if (mods_sky_render(w->dimension, MOD_SKY_CLOUDS, partial)) return;
+    if (!world_dimension_is_surface(w->dimension)) return;
     float far_dist = (float)(g_options.render_distance * 16);
     float fov = rw_fov(w, p, partial, 1);
     double aspect = (double)width / (double)(height > 0 ? height : 1), zn = 0.05;
@@ -1163,7 +1196,7 @@ void rw_render_clouds_check(World *w, Player *p, float partial, int width, int h
 }
 
 void rw_render_clouds(World *w, Player *p, float partial) {
-    if (w->dimension != 0 || g_options.render_clouds == 0 || g_options.render_distance < 4) return;
+    if (!world_dimension_is_surface(w->dimension) || g_options.render_clouds == 0 || g_options.render_distance < 4) return;
     double cx, cy, cz;
     rw_view_pos(p, partial, &cx, &cy, &cz);
     render_clouds_geometry(w, cx, cy, cz, partial);

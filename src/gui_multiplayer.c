@@ -1068,7 +1068,7 @@ static void hook_close_window(Game *g) {
 static void hook_open_sign(Game *g, int x, int y, int z) { game_display_screen(g, screen_sign_editor(x, y, z)); }
 
 static void hook_game_over(Game *g, const char *msg) {
-    (void)msg;
+    screen_game_over_set_cause(msg);
     if (g->player) g->player->dead = 1;
     game_display_screen(g, screen_game_over());
 }

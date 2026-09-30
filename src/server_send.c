@@ -76,6 +76,14 @@ void sv_send_join_game(ServerPlayer *sp) {
     sv_pkt(sp, SP_JOIN_GAME, &b);
 }
 
+/* SPacketCustomPayload on a channel of our own (sc.net's "SC|net") */
+void sv_send_payload(ServerPlayer *sp, const char *channel, const uint8_t *data, size_t len) {
+    Buf b = {0};
+    pw_string(&b, channel);
+    pw_bytes(&b, data, len);
+    sv_pkt(sp, SP_CUSTOM_PAYLOAD, &b);
+}
+
 /* SPacketCustomPayload("MC|Brand", buffer.writeString(getServerModName())) */
 void sv_send_brand(ServerPlayer *sp) {
     Buf payload = {0};
@@ -392,8 +400,103 @@ static void sv_event_particle(void *ctx, World *w, int type, double x, double y,
         sv_prev_events.spawn_particle(ctx, w, type, x, y, z, vx, vy, vz, param);
 }
 
+/* WorldServer.setEntityState for the statuses the damage code raises (entity.c, entity_status_broadcast) */
+static void sv_status_hook(Entity *e, int status) {
+    if (sv_owns_world(e->world)) sv_entity_status(e, status);
+}
+
+/* WorldServer.sendQueuedBlockEvents -> fireBlockEvent: an event the block accepted goes out as SPacketBlockAction
+ * through PlayerList.sendToAllNearExcept(null, x, y, z, 64, dimension) - the chest lid, the note, the piston */
+static void sv_block_event_hook(World *w, int x, int y, int z, int block, int id, int param) {
+    if (!sv_owns_world(w)) return;
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp->c || !sp->p || sp->p->e.world != w) continue;
+        double dx = (double)x - sp->p->e.posX, dy = (double)y - sp->p->e.posY, dz = (double)z - sp->p->e.posZ;
+        if (dx * dx + dy * dy + dz * dz >= 64.0 * 64.0) continue;
+        Buf b = {0};
+        pw_position(&b, x, y, z);
+        pw_u8(&b, id);
+        pw_u8(&b, param);
+        pw_varint(&b, block);
+        sv_pkt(sp, SP_BLOCK_ACTION, &b);
+    }
+}
+
+/* WorldServer.newExplosion: every player of the world closer than 64 blocks gets SPacketExplosion, carrying the
+ * knockback Explosion.doExplosionA put in playerKnockbackMap for that player (zero for the others) - the client
+ * applies it, since the player's motion is the client's - and the blocks the client draws the smoke of and clears */
+static int sv_explosion_hook(World *w, int send, double x, double y, double z, float size, const int *blocks, int nblocks,
+                             Entity *const *players, const double *knockback, int nplayers) {
+    if (!sv_owns_world(w)) return 0;
+    if (!send) return 1;
+    int cx = (int)x, cy = (int)y, cz = (int)z;       /* SPacketExplosion.writePacketData: (int)posX */
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp->c || !sp->p || sp->p->e.world != w) continue;
+        Entity *pe = &sp->p->e;
+        double dx = pe->posX - x, dy = pe->posY - y, dz = pe->posZ - z;
+        if (dx * dx + dy * dy + dz * dz >= 4096.0) continue;
+        float mx = 0.0f, my = 0.0f, mz = 0.0f;
+        for (int k = 0; k < nplayers; k++)
+            if (players[k] == pe) { mx = (float)knockback[k * 3]; my = (float)knockback[k * 3 + 1]; mz = (float)knockback[k * 3 + 2]; }
+        Buf b = {0};
+        pw_f32(&b, (float)x);
+        pw_f32(&b, (float)y);
+        pw_f32(&b, (float)z);
+        pw_f32(&b, size);
+        pw_i32(&b, nblocks);
+        for (int k = 0; k < nblocks; k++) {
+            pw_u8(&b, (uint8_t)(blocks[k * 3] - cx));
+            pw_u8(&b, (uint8_t)(blocks[k * 3 + 1] - cy));
+            pw_u8(&b, (uint8_t)(blocks[k * 3 + 2] - cz));
+        }
+        pw_f32(&b, mx);
+        pw_f32(&b, my);
+        pw_f32(&b, mz);
+        sv_pkt(sp, SP_EXPLOSION, &b);
+    }
+    return 1;
+}
+
+/* CooldownTrackerServer: every cooldown the server starts or ends for a player goes to that player's client as
+ * SPacketCooldown - the one thing that tells it an axe has disabled its shield for 100 ticks */
+static void sv_cooldown_hook(Entity *player, int item, int ticks) {
+    ServerPlayer *sp = sv_owns_world(player->world) ? sv_player_of(player) : NULL;
+    if (!sp || !sp->c) return;
+    Buf b = {0};
+    pw_varint(&b, item);
+    pw_varint(&b, ticks);
+    sv_pkt(sp, SP_COOLDOWN, &b);
+}
+
+/* EntityPlayerMP.openEditSign, which ItemSign.onItemUse reaches through player_open_sign_editor: the sign remembers
+ * who may edit it (TileEntitySign.setPlayer) and that player's client opens GuiEditSign (SPacketSignEditorOpen).
+ * Anybody else - the local player of a world nobody serves - goes on to the client's own hook. */
+static void (*sv_prev_open_sign)(void *ctx, Player *p, int x, int y, int z);
+static void sv_open_sign_hook(void *ctx, Player *p, int x, int y, int z) {
+    ServerPlayer *sp = p && g_server.running ? sv_player_of(&p->e) : NULL;
+    if (sp && sp->c) {
+        sp->sign_editing = 1;
+        sp->sign_x = x; sp->sign_y = y; sp->sign_z = z;
+        Buf b = {0};
+        pw_position(&b, x, y, z);
+        sv_pkt(sp, SP_SIGN_EDITOR_OPEN, &b);
+        return;
+    }
+    if (sv_prev_open_sign) sv_prev_open_sign(ctx, p, x, y, z);
+}
+
 void sv_event_hooks_install(void) {
+    if (g_client_hooks.open_sign_editor != sv_open_sign_hook) {
+        sv_prev_open_sign = g_client_hooks.open_sign_editor;
+        g_client_hooks.open_sign_editor = sv_open_sign_hook;
+    }
     if (g_event_hooks.play_sound == sv_event_sound) return;
+    g_entity_status_hook = sv_status_hook;
+    g_block_event_hook = sv_block_event_hook;
+    g_explosion_hook = sv_explosion_hook;
+    g_cooldown_hook = sv_cooldown_hook;
     sv_prev_events = g_event_hooks;
     g_event_hooks.play_sound = sv_event_sound;
     g_event_hooks.play_event = sv_event_event;
@@ -401,7 +504,12 @@ void sv_event_hooks_install(void) {
 }
 
 void sv_event_hooks_remove(void) {
+    if (g_client_hooks.open_sign_editor == sv_open_sign_hook) g_client_hooks.open_sign_editor = sv_prev_open_sign;
     if (g_event_hooks.play_sound != sv_event_sound) return;
+    g_entity_status_hook = NULL;
+    g_block_event_hook = NULL;
+    g_explosion_hook = NULL;
+    g_cooldown_hook = NULL;
     g_event_hooks = sv_prev_events;
     memset(&sv_prev_events, 0, sizeof sv_prev_events);
 }
@@ -433,16 +541,160 @@ int sv_sound_id(const char *name) {
 }
 
 /* PlayerList.initializeConnectionToPlayer's last step: one SPacketEntityEffect per active effect of the joining
- * player itself (every other entity's effects go out with its spawn, server_track.c). */
+ * player itself (every other entity's effects go out with its spawn, server_track.c). The client starts with none
+ * (a new WorldClient, or a respawned player), so every effect is new to it. */
 void sv_send_effects(ServerPlayer *sp) {
     if (!sp || !sp->p) return;
-    int n = entity_effect_count(&sp->p->e);
-    for (int i = 0; i < n; i++) {
-        PotionSpec ps;
-        if (!entity_effect_at(&sp->p->e, i, &ps)) continue;
+    sp->sent_effect_count = 0;
+    sv_sync_effects(sp);
+}
+
+/* EntityPlayerMP.onNewPotionEffect / onChangedPotionEffect / onFinishedPotionEffect: the player's own client hears
+ * of every effect it gains (SPacketEntityEffect), every one that changes - a stronger amplifier, a longer duration
+ * than the countdown left (PotionEffect.combine), other flags - and every one it loses however it goes (expiry,
+ * milk, /effect clear: SPacketRemoveEntityEffect). The engine changes effects in many places, so this compares the
+ * effects with what was last sent, once a tick. */
+void sv_sync_effects(ServerPlayer *sp) {
+    if (!sp || !sp->p) return;
+    Entity *e = &sp->p->e;
+    int n = entity_effect_count(e), k = 0;
+    PotionSpec now[32];
+    for (int i = 0; i < n && k < 32; i++) if (entity_effect_at(e, i, &now[k])) k++;
+    for (int i = 0; i < k; i++) {
+        int j = 0;
+        while (j < sp->sent_effect_count && sp->sent_effects[j].potion != now[i].potion) j++;
+        int changed = j == sp->sent_effect_count || sp->sent_effects[j].amplifier != now[i].amplifier ||
+                      sp->sent_effects[j].ambient != now[i].ambient || sp->sent_effects[j].particles != now[i].particles ||
+                      now[i].duration > sp->sent_effects[j].duration;
+        if (!changed) continue;
         Buf b = {0};
-        sv_write_effect(&b, sp->p->e.id, ps.potion, ps.amplifier, ps.duration, ps.ambient, ps.particles);
+        sv_write_effect(&b, e->id, now[i].potion, now[i].amplifier, now[i].duration, now[i].ambient, now[i].particles);
         sv_pkt(sp, SP_ENTITY_EFFECT, &b);
+    }
+    for (int j = 0; j < sp->sent_effect_count; j++) {
+        int i = 0;
+        while (i < k && now[i].potion != sp->sent_effects[j].potion) i++;
+        if (i < k) continue;
+        Buf b = {0};
+        pw_varint(&b, e->id);
+        pw_u8(&b, sp->sent_effects[j].potion);
+        sv_pkt(sp, SP_REMOVE_ENTITY_EFFECT, &b);
+    }
+    for (int i = 0; i < k; i++) {
+        sp->sent_effects[i].potion = now[i].potion;
+        sp->sent_effects[i].amplifier = now[i].amplifier;
+        sp->sent_effects[i].duration = now[i].duration;
+        sp->sent_effects[i].ambient = now[i].ambient;
+        sp->sent_effects[i].particles = now[i].particles;
+    }
+    sp->sent_effect_count = k;
+}
+
+/* BossInfoServer, for the two vanilla bosses: EntityWither's bar is shown to the players tracking the wither
+ * (addTrackingPlayer / removeTrackingPlayer: purple, darkens the sky), the ender dragon's belongs to the End's
+ * DragonFightManager and is shown to every living player within 192 blocks of (0, 128, 0) (pink, the boss music and
+ * the fog). Each tick the bars a player should see are compared with what its client was sent, and the difference
+ * goes out as SPacketUpdateBossInfo ADD / REMOVE / UPDATE_PCT / UPDATE_NAME, as BossInfoServer's setters send it.
+ * The bar's UUID is the boss entity's own. */
+static int boss_bar_of(ServerPlayer *sp, Entity *e, char *name, size_t n, float *percent, int *color, int *flags) {
+    if (!e->type || e->isDead) return 0;
+    int wither = entity_is_type(e, "wither");
+    if (!wither && !entity_is_type(e, "ender_dragon")) return 0;
+    Entity *pe = &sp->p->e;
+    if (wither) {
+        if (!sv_track_is_tracking(sp, e)) return 0;
+    } else {
+        double dy = pe->posY - 128.0;
+        if (e->world->dimension != 1 || sp->p->dead || pe->health <= 0.0f ||
+            pe->posX * pe->posX + dy * dy + pe->posZ * pe->posZ > 192.0 * 192.0) return 0;
+    }
+    /* the wither's bar is its display name; DragonFightManager names its bar after the dragon's custom name */
+    char *json = e->custom_name && e->custom_name[0] ? sv_text_json(e->custom_name)
+                                                    : sv_translate_json(wither ? "entity.WitherBoss.name" : "entity.EnderDragon.name", 0, NULL);
+    snprintf(name, n, "%s", json);
+    free(json);
+    float max = entity_max_health(e);
+    *percent = max > 0.0f ? e->health / max : 0.0f;
+    if (*percent < 0.0f) *percent = 0.0f;
+    *color = wither ? 5 : 0;                          /* BossInfo.Color.PURPLE / PINK */
+    *flags = wither ? 1 : 2 | 4;                      /* darkenSky / playEndBossMusic | createFog */
+    return 1;
+}
+
+static void boss_uuid(const Entity *e, uint8_t out[16]) {
+    for (int i = 0; i < 8; i++) {
+        out[i] = (uint8_t)((uint64_t)e->uuid_most >> (56 - 8 * i));
+        out[8 + i] = (uint8_t)((uint64_t)e->uuid_least >> (56 - 8 * i));
+    }
+}
+
+void sv_sync_boss_bars(ServerPlayer *sp) {
+    if (!sp || !sp->c || !sp->p || !sp->p->e.world) return;
+    World *w = sp->p->e.world;
+    int seen[8] = {0};
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        char name[128];
+        float pct;
+        int color, flags;
+        if (!boss_bar_of(sp, e, name, sizeof name, &pct, &color, &flags)) continue;
+        int k = 0;
+        while (k < sp->sent_boss_count && sp->sent_bosses[k].eid != e->id) k++;
+        if (k == sp->sent_boss_count) {
+            if (k == 8) continue;
+            sp->sent_bosses[k].eid = e->id;
+            boss_uuid(e, sp->sent_bosses[k].uuid);
+            snprintf(sp->sent_bosses[k].name, sizeof sp->sent_bosses[k].name, "%s", name);
+            sp->sent_bosses[k].percent = pct;
+            sp->sent_boss_count++;
+            Buf b = {0};
+            pw_uuid(&b, sp->sent_bosses[k].uuid);
+            pw_varint(&b, 0);                         /* ADD */
+            pw_string(&b, name);
+            pw_f32(&b, pct);
+            pw_varint(&b, color);
+            pw_varint(&b, 0);                         /* BossInfo.Overlay.PROGRESS */
+            pw_u8(&b, flags);
+            sv_pkt(sp, SP_BOSS_BAR, &b);
+        } else {
+            if (sp->sent_bosses[k].percent != pct) {
+                sp->sent_bosses[k].percent = pct;
+                Buf b = {0};
+                pw_uuid(&b, sp->sent_bosses[k].uuid);
+                pw_varint(&b, 2);                     /* UPDATE_PCT */
+                pw_f32(&b, pct);
+                sv_pkt(sp, SP_BOSS_BAR, &b);
+            }
+            if (strcmp(sp->sent_bosses[k].name, name)) {
+                snprintf(sp->sent_bosses[k].name, sizeof sp->sent_bosses[k].name, "%s", name);
+                Buf b = {0};
+                pw_uuid(&b, sp->sent_bosses[k].uuid);
+                pw_varint(&b, 3);                     /* UPDATE_NAME */
+                pw_string(&b, name);
+                sv_pkt(sp, SP_BOSS_BAR, &b);
+            }
+        }
+        seen[k] = 1;
+    }
+    for (int k = sp->sent_boss_count - 1; k >= 0; k--) {
+        if (seen[k]) continue;
+        Buf b = {0};
+        pw_uuid(&b, sp->sent_bosses[k].uuid);
+        pw_varint(&b, 1);                             /* REMOVE */
+        sv_pkt(sp, SP_BOSS_BAR, &b);
+        sp->sent_bosses[k] = sp->sent_bosses[--sp->sent_boss_count];
+        seen[k] = seen[sp->sent_boss_count];
+    }
+}
+
+/* MinecraftServer.updateTimeLightAndEntities: every twentieth tick each player gets its own world's clock
+ * (PlayerList.sendPacketToAllPlayersInDimension), which is how /time set and a night slept through reach the
+ * clients - between two of these a client runs its clock on by itself */
+void sv_broadcast_time(void) {
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp || !sp->p || !sp->p->e.world) continue;
+        sv_send_time(sp, sp->p->e.world);
     }
 }
 

@@ -16,7 +16,7 @@
 package slopcraft.forge;
 
 import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.registries.RegistryEvent;
+import net.minecraftforge.event.RegistryEvent;
 
 public final class Registrar {
     private Registrar() {}
@@ -38,4 +38,7 @@ public final class Registrar {
 
     /** Called after loadComplete: freeze the registries, resolve ids, hand the result to the engine. */
     public static void afterInit() {}
+
+    /** whether a Lua mod has this id (the full shim asks the engine; ModLoader leaves such a Forge mod out) */
+    public static boolean engineModId(String id) { return false; }
 }

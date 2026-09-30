@@ -1,0 +1,54 @@
+# methods Transplant.java leaves as stubs: "owner name+desc" or "owner name"
+net/minecraft/entity/player/EntityPlayer$EnumChatVisibility getEnumChatVisibility
+# "inherit owner name": the generated override only calls its superclass's hand-written member, which works over
+# the engine (a player is the engine's; vanilla's player bodies reach for its connection, server and GUI)
+inherit net/minecraft/entity/player/EntityPlayer attackEntityFrom
+inherit net/minecraft/entity/player/EntityPlayer getAbsorptionAmount
+inherit net/minecraft/entity/player/EntityPlayer setAbsorptionAmount
+inherit net/minecraft/entity/player/EntityPlayer setDead
+inherit net/minecraft/entity/player/EntityPlayer onDeath
+inherit net/minecraft/entity/player/EntityPlayer onUpdate
+inherit net/minecraft/entity/player/EntityPlayer readEntityFromNBT
+inherit net/minecraft/entity/player/EntityPlayer writeEntityToNBT
+inherit net/minecraft/entity/player/EntityPlayerMP addExperienceLevel
+inherit net/minecraft/entity/player/EntityPlayerMP addStat
+inherit net/minecraft/entity/player/EntityPlayerMP attackEntityFrom
+inherit net/minecraft/entity/player/EntityPlayerMP canAttackPlayer
+inherit net/minecraft/entity/player/EntityPlayerMP canUseCommand
+inherit net/minecraft/entity/player/EntityPlayerMP changeDimension
+inherit net/minecraft/entity/player/EntityPlayerMP dismountRidingEntity
+inherit net/minecraft/entity/player/EntityPlayerMP getPosition
+inherit net/minecraft/entity/player/EntityPlayerMP isCreative
+inherit net/minecraft/entity/player/EntityPlayerMP isSpectator
+inherit net/minecraft/entity/player/EntityPlayerMP onDeath
+inherit net/minecraft/entity/player/EntityPlayerMP onEnchant
+inherit net/minecraft/entity/player/EntityPlayerMP onUpdate
+inherit net/minecraft/entity/player/EntityPlayerMP readEntityFromNBT
+inherit net/minecraft/entity/player/EntityPlayerMP sendMessage
+inherit net/minecraft/entity/player/EntityPlayerMP sendPlayerAbilities
+inherit net/minecraft/entity/player/EntityPlayerMP sendStatusMessage
+inherit net/minecraft/entity/player/EntityPlayerMP setPositionAndUpdate
+inherit net/minecraft/entity/player/EntityPlayerMP startRiding
+inherit net/minecraft/entity/player/EntityPlayerMP swingArm
+inherit net/minecraft/entity/player/EntityPlayerMP takeStat
+inherit net/minecraft/entity/player/EntityPlayerMP unlockRecipes
+inherit net/minecraft/entity/player/EntityPlayerMP updateFallState
+inherit net/minecraft/entity/player/EntityPlayerMP writeEntityToNBT
+inherit net/minecraft/client/entity/EntityPlayerSP addStat
+inherit net/minecraft/client/entity/EntityPlayerSP attackEntityFrom
+inherit net/minecraft/client/entity/EntityPlayerSP canUseCommand
+inherit net/minecraft/client/entity/EntityPlayerSP closeScreen
+inherit net/minecraft/client/entity/EntityPlayerSP dismountRidingEntity
+inherit net/minecraft/client/entity/EntityPlayerSP dropItem
+inherit net/minecraft/client/entity/EntityPlayerSP getPosition
+inherit net/minecraft/client/entity/EntityPlayerSP isSneaking
+inherit net/minecraft/client/entity/EntityPlayerSP notifyDataManagerChange
+inherit net/minecraft/client/entity/EntityPlayerSP onUpdate
+inherit net/minecraft/client/entity/EntityPlayerSP playSound
+inherit net/minecraft/client/entity/EntityPlayerSP sendMessage
+inherit net/minecraft/client/entity/EntityPlayerSP sendPlayerAbilities
+inherit net/minecraft/client/entity/EntityPlayerSP sendStatusMessage
+inherit net/minecraft/client/entity/EntityPlayerSP startRiding
+inherit net/minecraft/client/entity/EntityPlayerSP swingArm
+inherit net/minecraft/client/entity/AbstractClientPlayer isSpectator
+inherit net/minecraft/client/entity/AbstractClientPlayer isCreative

@@ -5,6 +5,7 @@
 #include "game.h"
 #include "gui.h"
 #include "render.h"
+#include "mods.h"
 #include "render_world.h"
 #include "textures.h"
 #include "model.h"
@@ -558,14 +559,14 @@ void render_hand(Game *g, float partial) {
         float s = swing_hand == 0 ? swing : 0.0f;
         glPushMatrix();
         if (stack_empty(held)) render_arm(g, p, equip, s);
-        else if (held->id == ITEM_FILLED_MAP && stack_empty(&p->offhand)) render_map_first_person(p, partial, pitch, equip, s);
-        else if (held->id == ITEM_FILLED_MAP) render_map_first_person_side(p, equip, g_options.main_hand_right, s, held);
+        else if (maps_stack_is_map(held) && stack_empty(&p->offhand)) render_map_first_person(p, partial, pitch, equip, s);
+        else if (maps_stack_is_map(held)) render_map_first_person_side(p, equip, g_options.main_hand_right, s, held);
         else render_held_item_first_person(g, p, partial, 0, s, held, equip);
         glPopMatrix();
     }
     if (draw_off && !stack_empty(&p->offhand)) {
         float s = swing_hand == 1 ? swing : 0.0f;
-        if (p->offhand.id == ITEM_FILLED_MAP) {
+        if (maps_stack_is_map(&p->offhand)) {
             glPushMatrix();
             render_map_first_person_side(p, 0.0f, !g_options.main_hand_right, s, &p->offhand);
             glPopMatrix();
@@ -827,6 +828,8 @@ static void add_rain_particles(Game *g) {
 
 void render_weather(Game *g, float partial) {
     World *w = g->world;
+    /* EntityRenderer.renderRainSnow: WorldProvider.getWeatherRenderer, when there is one, draws instead */
+    if (mods_sky_render(w->dimension, MOD_SKY_WEATHER, partial)) return;
     if (w->dimension != 0) return;   /* only the overworld updates rain strength (provider.hasSkyLight) */
     static int64_t last_tick = -1;
     if (g->player && g->ticks != last_tick) { last_tick = g->ticks; add_rain_particles(g); }

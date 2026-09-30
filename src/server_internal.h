@@ -35,6 +35,7 @@ void dimension_place_in_portal(World *w, Entity *e, float yaw);
  * piece of logic vanilla puts here is applied too: an SPacketChat the client's EnumChatVisibility rejects is
  * dropped rather than sent. */
 void sv_pkt(ServerPlayer *sp, int id, Buf *b);
+extern void (*g_sv_track_changed_hook)(Entity *e, Entity *player, int added);   /* server_track.c */
 
 /* ------------------------------------------------------------------ server_chunks.c (PlayerChunkMap) */
 void sv_chunkmap_init(World *w, int view);
@@ -49,6 +50,7 @@ void sv_chunkmap_set_view(World *w, int n);
 void sv_chunkmap_block_changed(World *w, int x, int y, int z);
 void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b);
 void sv_chunkmap_tick(World *w, double gen_budget_seconds);
+void sv_bus_yield(void);                                       /* server_net.c: between two chunks, see there */
 int  sv_chunkmap_near_player(World *w, int cx, int cz, int radius);
 int  sv_chunkmap_player_count(World *w);
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
@@ -98,6 +100,10 @@ void sv_send_player_list_remove(ServerPlayer *to, ServerPlayer *who);
 void sv_send_player_list_gamemode(ServerPlayer *to, ServerPlayer *who);
 void sv_broadcast_player_list_latency(void);
 void sv_send_effects(ServerPlayer *sp);
+void sv_sync_boss_bars(ServerPlayer *sp);                        /* BossInfoServer: wither, ender dragon */
+void sv_sync_effects(ServerPlayer *sp);
+void sv_wake_player(ServerPlayer *sp);           /* EntityPlayerMP.wakeUpPlayer: out of bed, and the clients told */          /* the player's own effects that changed since the last call */
+void sv_broadcast_time(void);                    /* SPacketTimeUpdate to every player, for its own world */
 void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out);
 void sv_send_sound(ServerPlayer *sp, int sound_id, int category, double x, double y, double z, float vol, float pitch);
 void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z, float vol, float pitch);
@@ -124,6 +130,7 @@ void sv_player_sync(ServerPlayer *sp);                         /* onUpdateEntity
 void sv_player_set_game_type(ServerPlayer *sp, int gt);        /* EntityPlayerMP.setGameType */
 void sv_respawn(ServerPlayer *sp, int end_exit);               /* PlayerList.recreatePlayerEntity */
 void sv_change_dimension(ServerPlayer *sp, int dim);           /* EntityPlayerMP.changeDimension */
+void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place);   /* place 0: no portal (a mod's ITeleporter) */
 void sv_apply_pending_dimension_changes(void);                 /* the portals that fired during the world tick */
 void sv_player_update_moving(ServerPlayer *sp);                /* serverUpdateMovingPlayer */
 void sv_mark_active(ServerPlayer *sp);

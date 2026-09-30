@@ -5,7 +5,7 @@
 /* Vanilla 1.12.2 has 81 EntityList entries. The headroom above that is for mod types, which
  * entity_type_register_mod appends after entity_types_init has filled the vanilla ones - so a mod can never
  * displace a vanilla type, change its index, or take its legacy id. */
-#define MAX_TYPES 256
+#define MAX_TYPES 512
 
 static EntityType g_types[MAX_TYPES];
 static EntityVT g_vts[MAX_TYPES];

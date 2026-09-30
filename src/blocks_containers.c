@@ -25,7 +25,7 @@ ItemStack *player_held_item(Entity *player, int hand);                    /* nev
 void    player_set_held_item(Entity *player, int hand, ItemStack st);     /* takes ownership of st */
 int     player_add_item_to_inventory(Entity *player, ItemStack *st);      /* 1 if fully added (takes ownership) */
 void    player_drop_item(Entity *player, ItemStack st);                   /* EntityPlayer.dropItem(st, false) */
-void    player_send_status_message(Entity *player, const char *translation_key, int action_bar);
+void    player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
 Entity *world_player_in_bed(World *w, int x, int y, int z);               /* sleeping player whose bedLocation == pos */
 void    world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float strength, int flaming, int smoking);
 void    world_update_comparator_output(World *w, int x, int y, int z, const Block *b);
@@ -313,9 +313,8 @@ int block_spectator_open_container(World *w, int x, int y, int z, Entity *player
         large = chest_is_double(b, w, x, y, z);
     }
     if (K[k].loot && !large && nbt_get(t, "LootTable")) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "\xc2\xa7" "c%s" "\xc2\xa7" "r", i18n("container.spectatorCantOpen"));
-        player_send_status_message(player, msg, 1);   /* sendStatusMessage(.., true): the action bar */
+        /* sendStatusMessage(.., true): the action bar, "container.spectatorCantOpen" in red (see mobs_misc.c) */
+        player_send_status_key(player, "container.spectatorCantOpen", "red", 1);
         return 1;
     }
     if (tile_try_open(w, x, y, z, player)) player_open_container(player, w, x, y, z, K[k].kind);
@@ -976,7 +975,7 @@ static int bed_activated(const Block *b, World *w, int x, int y, int z, BState s
             s = bs_with(s, &PROP_OCCUPIED, 0);
             world_set_state(w, x, y, z, s, SET_NO_RERENDER);
         } else {
-            player_send_status_message(p, "tile.bed.occupied", 1);
+            player_send_status_key(p, "tile.bed.occupied", NULL, 1);
             return 1;
         }
     }
@@ -985,9 +984,9 @@ static int bed_activated(const Block *b, World *w, int x, int y, int z, BState s
         world_set_state(w, x, y, z, bs_with(s, &PROP_OCCUPIED, 1), SET_NO_RERENDER);
         return 1;
     }
-    if (r == SLEEP_NOT_POSSIBLE_NOW) player_send_status_message(p, "tile.bed.noSleep", 1);
-    else if (r == SLEEP_NOT_SAFE) player_send_status_message(p, "tile.bed.notSafe", 1);
-    else if (r == SLEEP_TOO_FAR_AWAY) player_send_status_message(p, "tile.bed.tooFarAway", 1);
+    if (r == SLEEP_NOT_POSSIBLE_NOW) player_send_status_key(p, "tile.bed.noSleep", NULL, 1);
+    else if (r == SLEEP_NOT_SAFE) player_send_status_key(p, "tile.bed.notSafe", NULL, 1);
+    else if (r == SLEEP_TOO_FAR_AWAY) player_send_status_key(p, "tile.bed.tooFarAway", NULL, 1);
     return 1;
 }
 

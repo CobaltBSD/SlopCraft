@@ -149,6 +149,7 @@ struct Entity {
     int tracked, track_init;
     double track_x, track_y, track_z;
     int first_update_done;        /* !Entity.firstUpdate: set at the end of the first entity_base_update */
+    void *forge;                  /* src/forge/forge_sim.c: a Forge mod's simulated entity's own state (freed with it) */
 
     /* ---- multiplayer client state (entity_net.c) ---- */
     int64_t server_pos_x, server_pos_y, server_pos_z;   /* Entity.serverPosX.. (EntityTracker fixed point, x * 4096) */
@@ -173,7 +174,12 @@ struct EntityType {
 };
 enum { ETF_LIVING = 1, ETF_AI = 2, ETF_MONSTER = 4, ETF_ANIMAL = 8, ETF_AGEABLE = 16, ETF_TAMEABLE = 32,
        ETF_FLYING = 64, ETF_WATER = 128, ETF_IMMUNE_FIRE = 256, ETF_BOSS = 512, ETF_NO_SAVE = 1024,
-       ETF_UNKNOWN = 2048, ETF_GOLEM = 4096, ETF_PROJECTILE = 8192 };
+       ETF_UNKNOWN = 2048, ETF_GOLEM = 4096, ETF_PROJECTILE = 8192,
+       ETF_SCRIPTED = 16384 /* a mod type with behaviour of its own on top of its base: g_mods_entity_tick_hook */,
+       ETF_JAVA = 32768,    /* a mod type with no vanilla base (a Forge Entity subclass of its own): its front end
+                             * ticks it on both sides (g_mods_entity_tick_hook), saves it and draws it */
+       ETF_SIM = 65536      /* a Forge mod's class simulates it (src/forge/forge_sim.c): its type's virtual methods
+                             * are the Java object's, its tick included; the engine keeps its world state */ };
 
 void entity_types_init(void);                             /* idempotent; called lazily by every lookup */
 const EntityType *entity_type_by_name(const char *name);  /* "minecraft:zombie", "zombie" or "Zombie" */
@@ -184,6 +190,36 @@ int  entity_type_count(void);
 const EntityType *entity_type_register_mod(const EntityType *def, const EntityType *base);
 /* mods.h: called at the end of entity_create so a mod type can apply its own attributes. NULL with no mods. */
 extern void (*g_mods_entity_created_hook)(Entity *e);
+/* mods.h: after an ETF_SCRIPTED entity's own tick - a Forge entity's onUpdate / onLivingUpdate override runs here,
+ * on top of the base type's behaviour. NULL with no mods. */
+extern void (*g_mods_entity_tick_hook)(Entity *e);
+/* a scripted type's own saved data, merged into the compound entity_to_nbt writes (Entity.writeEntityToNBT) */
+extern void (*g_mods_entity_save_hook)(Entity *e, struct Nbt *out);
+/* a client's copy of an ETF_SIM entity, after the engine's own client tick of it (its Java's client half), and a
+ * status the server sent for any entity (SPacketEntityStatus: a sim's handleStatusUpdate). NULL with no mods. */
+extern void (*g_mods_entity_client_tick_hook)(Entity *e);
+extern void (*g_mods_entity_status_hook)(Entity *e, int status);
+/* the server's player let go of the use key (CPacketPlayerDigging RELEASE_USE_ITEM): EntityLivingBase.stopActiveHand
+ * of a front end that keeps the use of its own items (a Forge bow). NULL with no mods. */
+extern void (*g_mods_player_release_hook)(Entity *player);
+/* the server's tracker starts (add 1) or stops sending e to a player: Entity.addTrackingPlayer / removeTrackingPlayer */
+extern void (*g_mods_entity_track_hook)(Entity *e, Entity *player, int add);
+/* a player's right click on a scripted entity (processInitialInteract) and its hit on an ETF_JAVA one
+ * (attackEntityFrom): 1 when the front end handled it */
+extern int (*g_mods_entity_interact_hook)(Entity *e, Entity *player, int hand);
+extern int (*g_mods_entity_attack_hook)(Entity *e, Entity *attacker, float amount);
+/* Entity.attackEntityFrom of a mod's entity that has its own (every ETF_JAVA one, a scripted one whose class
+ * overrides it): 1 when the front end ran it, with its result in *result */
+extern int (*g_mods_entity_attack_from_hook)(Entity *e, const DamageSource *s, float amount, int *result);
+/* Entity.updateFallState of a scripted entity whose class overrides it: 1 when the front end ran it, the fall
+ * distance it left in *fall */
+extern int (*g_mods_entity_fall_hook)(Entity *e, double dy, int on_ground, float *fall);
+/* EntityTracker range / update frequency / velocity updates of an ETF_JAVA type (its Forge registration); 0 = none */
+extern int (*g_mods_entity_tracking_hook)(const EntityType *t, int *range, int *freq, int *velocity);
+/* a mod type: the vanilla type it behaves as ("boat", "zombie"), without namespace; NULL for vanilla's own types and
+ * for ETF_JAVA ones */
+const char *entity_type_base_name(const EntityType *t);
+extern const char *(*g_mods_entity_base_hook)(const EntityType *t);
 const EntityType *entity_type_at(int i);
 const char *entity_type_name(const Entity *e);            /* "minecraft:player" for players, never NULL */
 int  entity_is_type(const Entity *e, const char *name);   /* name without namespace allowed */
@@ -192,6 +228,7 @@ int  entity_is_type(const Entity *e, const char *name);   /* name without namesp
 Entity *entity_create(World *w, const EntityType *t);     /* constructed (attributes, AI), not in the world */
 Entity *world_add_entity(World *w, Entity *e);            /* World.spawnEntity (assigns id) */
 Entity *world_add_entity_id(World *w, Entity *e, int id); /* WorldClient.addEntityToWorld (server-assigned id) */
+void    entity_reserve_ids(int n);                        /* Entity.nextEntityID += n (a multi-part entity's parts) */
 void    world_remove_entity_ptr(World *w, Entity *e);     /* detach without freeing (dimension change) */
 void    entity_set_dead(Entity *e);                       /* Entity.setDead */
 void    entity_free(Entity *e);                           /* frees a non-player entity not in any list */
@@ -201,6 +238,8 @@ Entity *world_entity_at(World *w, int i);
  * players); renderers skip entities that are not tracked (range by class, capped by the view distance) */
 int     entity_client_tracked(const Entity *e);
 Entity *world_entity_by_id(World *w, int id);
+void entity_status_broadcast(Entity *e, int status);          /* WorldServer.setEntityState (entity.c) */
+extern void (*g_entity_status_hook)(Entity *e, int status);
 void    world_remove_dead_entities(World *w);
 void    world_free_entities(World *w);                    /* frees all non-player entities */
 /* /summon: creates, positions, runs onInitialSpawn (mob equipment etc.) and adds. NULL for unknown names. */
@@ -369,6 +408,10 @@ void  living_render_broken_item(Entity *e, const ItemStack *st);
 /* EntityPlayer.interactOn (+ ItemStack.interactWithEntity for name tags / saddles / shears / dyes / leads).
  * hand 0 main, 1 off. Returns 1 SUCCESS, 0 PASS. */
 int   player_interact_entity(struct Player *p, Entity *target, int hand);
+/* Entity.applyPlayerInteraction (CPacketUseEntity INTERACT_AT; hit relative to the target's position): PASS (0) for
+ * everything but the armour stand, whose equipment swap it is (SUCCESS 1, without the swap on the client or for a
+ * spectator). */
+int   player_apply_entity_interaction(struct Player *p, Entity *target, Vec3d hit, int hand);
 float player_attack_strength(struct Player *p, float partial);        /* getCooledAttackStrength (crosshair meter) */
 void  player_reset_attack_cooldown(struct Player *p);                 /* call on a missed left click */
 void  player_add_experience(struct Player *p, int amount);            /* EntityPlayer.addExperience */
@@ -377,6 +420,7 @@ void  player_add_exhaustion(struct Player *p, float f);
 /* Called once per tick for each player by world_tick_entities: potion effects, attack cooldown counter, item / XP /
  * arrow pickup, mob collisions (onCollideWithPlayer). Exposed for callers that tick players elsewhere. */
 void  entity_player_tick_extras(struct Player *p);
+void  entity_player_tick_client(struct Player *p);   /* the client's own player: cooldowns and effect timers count down */
 
 /* GUI kinds opened through g_client_hooks.open_container by entities; x = entity id, y = z = 0 */
 enum { GUI_ENTITY_MERCHANT = 100, GUI_ENTITY_HORSE = 101, GUI_ENTITY_MINECART_CHEST = 102,

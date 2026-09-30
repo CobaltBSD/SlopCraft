@@ -224,6 +224,7 @@ static int recipe_has_ingredients(int recipe, Player *p, CraftState *craft) {
 /* "recipes/stick.json" -> "minecraft:stick" (the name advancements.c records) */
 static void recipe_registry_name(int recipe, char *out, size_t n) {
     const char *p = crafting_recipe_name(recipe);
+    if (strchr(p, ':')) { snprintf(out, n, "%s", p); return; }   /* a mod's recipe: already "<mod>:<name>" */
     if (!strncmp(p, "recipes/", 8)) p += 8;
     char buf[160];
     snprintf(buf, sizeof buf, "%s", p);

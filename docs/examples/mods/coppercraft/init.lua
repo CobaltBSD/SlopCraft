@@ -108,3 +108,307 @@ sc.items.register {
 sc.on("ready", function()
     sc.log(("%s ready: dimension %d, a golem, a forge and a wand"):format(MODID, COPPER_DIM))
 end)
+
+-- ---------------------------------------------------------------- beyond the registries
+--
+-- The rest of what a Forge mod of this size does, in the same order a Forge mod does it: ore dictionary names
+-- and recipes that use them (OreDictionary, GameRegistry.addShapedRecipe, addSmelting), ore in the world
+-- (an IWorldGenerator), a setting in config/coppercraft.cfg (Configuration), a command (CommandBase), and a few
+-- listeners on the event bus.
+
+sc.oredict.register("ingotCopper", "coppercraft:copper_ingot")
+sc.oredict.register("oreCopper", "coppercraft:copper_ore")
+
+sc.recipes.shaped {
+    result  = "coppercraft:copper_wand",
+    pattern = { "  I", " S ", "S  " },
+    key     = { I = "ore:ingotCopper", S = "minecraft:stick" },
+}
+sc.recipes.smelting { input = "ore:oreCopper", output = "coppercraft:copper_ingot", xp = 0.7 }
+
+-- ore veins in the overworld, as many per chunk as the config file says (10 until someone edits it)
+sc.worldgen.ore {
+    block = "coppercraft:copper_ore",
+    min_y = 0, max_y = 64,
+    veins = sc.config.get("ore_veins_per_chunk", 10),
+    size  = 8,
+}
+
+-- /copper: a few things a mod's command does with the world
+sc.commands.register {
+    name = "copper",
+    usage = "/copper <golem|count|ore|give|ping>",
+    permission = 2,
+    run = function(ctx)
+        local what = ctx.args[1]
+        if what == "golem" then
+            local g = sc.entities.spawn("coppercraft:copper_golem", ctx.x + 2, ctx.y, ctx.z)
+            return ("a copper golem (%d) with %d health"):format(g.id, g.health)
+        elseif what == "count" then
+            return ("%d copper golem(s) within 64 blocks"):format(#sc.entities.near(ctx.x, ctx.y, ctx.z, 64, "coppercraft:copper_golem"))
+        elseif what == "ore" then
+            -- the copper ore in the chunk the sender stands in
+            local n, cx, cz = 0, math.floor(ctx.x / 16) * 16, math.floor(ctx.z / 16) * 16
+            for x = cx, cx + 15 do for z = cz, cz + 15 do for y = 1, 70 do
+                if sc.world.get_block(x, y, z) == "coppercraft:copper_ore" then n = n + 1 end
+            end end end
+            local biome = sc.world.biome(ctx.x, ctx.z)
+            return ("%d copper ore in this chunk (%s)"):format(n, biome)
+        elseif what == "give" and ctx.player then
+            sc.players.give(ctx.player, "coppercraft:copper_ingot", 16)
+            return "16 copper ingots"
+        elseif what == "ping" and ctx.player then
+            sc.net.send_to_player(ctx.player, "hello", "ping")
+            return "sent"
+        end
+        return false
+    end,
+}
+
+-- a round trip over the mod's own channel: the server's ping reaches the client, whose pong comes back
+sc.net.register("hello", function(msg)
+    if msg.remote then
+        sc.log("the client got " .. msg.data)
+        sc.net.send_to_server("hello", "pong")
+    else
+        sc.log(("the server got %s from %s"):format(msg.data, msg.player))
+    end
+end)
+
+-- a copper golem takes no fall damage; a crafted wand says so; a new player is welcomed after two seconds
+sc.on("entity_hurt", function(e)
+    if e.entity.type == "coppercraft:copper_golem" and e.damage_type == "fall" then e.cancelled = true end
+end)
+sc.on("item_crafted", function(e)
+    if e.item == "coppercraft:copper_wand" then sc.players.message(e.player, "The wand hums in your hand.") end
+end)
+sc.on("player_join", function(e)
+    local name = e.player
+    sc.schedule(40, function() sc.players.message(name, "Coppercraft is loaded: try /copper") end)
+end)
+
+-- ================================================================ what Forge has beyond its registries
+--
+-- The same features the Forge sample (java/testmods/coppercraft) has, through the Lua API: a block with states, a
+-- tile entity that ticks, saves, syncs and draws, a key binding and a channel of the mod's own, drawing in the
+-- world and on the HUD, a chunk generator of the mod's own for a dimension, a capability, and a coremod
+-- (core.lua, named in mod.json) whose transformer rewrites the line below as this file loads.
+
+local CORE_PATCHED = false  -- @coremod: core.lua turns this into true
+
+-- ---------------------------------------------------------------- a block with states
+--
+-- A copper lamp that faces the player who placed it and turns on and off when used. Its two properties make
+-- eight states, each a metadata value; no blockstate file is needed: the generated one turns "facing" as
+-- vanilla's furnace does, and "textures" gives the lit variants their own texture.
+
+sc.blocks.register {
+    name       = "copper_lamp",
+    texture    = "copper_lamp",
+    hardness   = 1.5,
+    sound      = "metal",
+    material   = "iron",
+    properties = { facing = "horizontal", lit = "bool" },
+    default    = { facing = "north", lit = false },
+    textures   = { ["lit=true"] = "copper_lamp_on" },
+    on_place = function(ctx)
+        -- BlockFurnace.getStateForPlacement: facing the player
+        return { facing = ctx.facing_opposite, lit = false }
+    end,
+    on_activate = function(ctx)
+        if not ctx.remote then
+            local lit = ctx.state.lit == "true"
+            sc.world.set_property(ctx.x, ctx.y, ctx.z, "lit", not lit)
+        end
+        return true
+    end,
+    -- a lit lamp powers the redstone next to it
+    power = function(ctx) return ctx.state.lit == "true" and 15 or 0 end,
+}
+
+-- ---------------------------------------------------------------- a tile entity
+--
+-- The copper beacon counts the ticks it has been in the world (saved with the chunk), tells its clients every
+-- second (tile:sync), and draws a spinning frame above itself on the client - Forge's ITickable TileEntity with
+-- getUpdatePacket and a TileEntitySpecialRenderer.
+
+sc.blocks.register {
+    name     = "copper_beacon",
+    texture  = "copper_beacon",
+    hardness = 2.0,
+    sound    = "metal",
+    material = "iron",
+    light    = 10,
+}
+
+sc.tiles.register {
+    id     = "copper_beacon",
+    blocks = { "coppercraft:copper_beacon" },
+    on_load = function(tile)
+        tile.data.ticks = tile.data.ticks or 0
+    end,
+    tick = function(tile)
+        tile.data.ticks = tile.data.ticks + 1
+        if tile.data.ticks % 20 == 0 then tile:sync() end
+    end,
+    on_sync = function(tile)
+        tile.data.seen = (tile.data.seen or 0) + 1
+    end,
+    render = function(tile, draw)
+        local t = (tile.data.ticks or 0) + draw.partial
+        draw:push()
+        draw:translate(0.5, 1.6 + math.sin(t / 10) * 0.1, 0.5)
+        draw:rotate(t * 4 % 360, 0, 1, 0)
+        draw:disable("texture")
+        draw:disable("lighting")
+        draw:line_width(2)
+        draw:box(-0.25, -0.25, -0.25, 0.25, 0.25, 0.25, 0.3, 0.9, 0.75, 1)
+        draw:enable("texture")
+        draw:pop()
+    end,
+}
+
+-- ---------------------------------------------------------------- a capability
+--
+-- Per player, kept with the world: how many pings each player has sent (Forge's @CapabilityInject and an
+-- ICapabilitySerializable attached in AttachCapabilitiesEvent).
+
+sc.capabilities.register {
+    name    = "stats",
+    default = { pings = 0 },
+}
+
+-- ---------------------------------------------------------------- a key binding and a channel
+--
+-- K pings the server over the mod's own plugin channel; the server counts it in the player's capability and
+-- answers. Forge: ClientRegistry.registerKeyBinding and a SimpleNetworkWrapper.
+
+local PING = sc.keys.register { name = "key.coppercraft.lua_ping", category = "key.categories.coppercraft", key = "K" }
+local CHANNEL = sc.net.channel("cc_lua")
+local last_pong = "none yet"
+
+CHANNEL:on(function(msg)
+    if msg.remote then
+        last_pong = msg.data
+        sc.log("the client got " .. msg.data)
+    else
+        local stats = sc.capabilities.get("coppercraft:stats", "player", msg.player)
+        stats.pings = stats.pings + 1
+        CHANNEL:send_to(msg.player, ("pong %d"):format(stats.pings))
+    end
+end)
+
+sc.on("key_input", function(e)
+    if PING:pressed() then CHANNEL:send_to_server("ping") end
+end)
+
+-- ---------------------------------------------------------------- drawing in the world and on the HUD
+--
+-- RenderWorldLastEvent: an outline round every copper beacon within 16 blocks. RenderGameOverlayEvent: two lines
+-- of text in the corner.
+
+sc.render.on("world", function(draw)
+    local c = draw.camera
+    local bx, by, bz = math.floor(c.x), math.floor(c.y), math.floor(c.z)
+    draw:disable("texture")
+    draw:line_width(3)
+    for dx = -16, 16 do for dz = -16, 16 do for dy = -6, 6 do
+        local x, y, z = bx + dx, by + dy, bz + dz
+        if sc.world.get_block(x, y, z) == "coppercraft:copper_beacon" then
+            draw:box(x - c.x - 0.02, y - c.y - 0.02, z - c.z - 0.02, x - c.x + 1.02, y - c.y + 1.02, z - c.z + 1.02, 1, 0.55, 0.2, 1)
+        end
+    end end end
+    draw:enable("texture")
+end)
+
+sc.render.on("hud", function(draw)
+    draw:rect(2, 2, 150, 20, 0x80000000)
+    draw:text("Coppercraft (Lua): press K", 4, 3, 0xFFB87333)
+    draw:text("last pong: " .. last_pong, 4, 12, 0xFFFFFFFF)
+end)
+
+-- ---------------------------------------------------------------- a chunk generator of the mod's own
+--
+-- The copper islands: stone capped with grass, floating over nothing, with copper ore through them and a copper
+-- beacon on the highest point of every eighth chunk - the Forge sample's IChunkGenerator, in Lua.
+
+local function island_height(x, z)
+    return math.sin(x * 0.07) * math.cos(z * 0.06) * 9 + math.sin((x + z) * 0.031) * 6 - 3
+end
+
+sc.worldgen.generator("islands", {
+    generate = function(chunk)
+        for x = 0, 15 do for z = 0, 15 do
+            local h = island_height(chunk.x * 16 + x, chunk.z * 16 + z)
+            if h > 0 then
+                local top, bottom = 80 + math.floor(h * 0.5), 80 - math.floor(h)
+                chunk:fill(x, bottom, z, x, top - 3, z, "minecraft:stone")
+                chunk:fill(x, top - 2, z, x, top - 1, z, "minecraft:dirt")
+                chunk:set(x, top, z, "minecraft:grass")
+                if top - 3 > bottom + 1 and (x * 31 + z * 13 + chunk.x) % 29 == 0 then
+                    chunk:set(x, bottom + 1, z, "coppercraft:copper_ore")
+                end
+            end
+            chunk:biome(x, z, 1)
+        end end
+    end,
+    populate = function(ctx)
+        if ctx.x % 8 ~= 0 or ctx.z % 8 ~= 0 then return end
+        local x, z = ctx.x * 16 + 8, ctx.z * 16 + 8
+        for y = 110, 60, -1 do
+            if sc.world.get_block(x, y, z) == "minecraft:grass" then
+                sc.world.set_block(x, y + 1, z, "coppercraft:copper_beacon")
+                return
+            end
+        end
+    end,
+})
+
+local ISLANDS = sc.dimensions.register {
+    name            = "copper_islands",
+    display_name    = "The Copper Islands",
+    generator       = "custom",
+    chunk_generator = "islands",
+    sky_color       = 0x9AC8FF,
+    respawn_here    = false,
+}
+
+-- /coppercore: what the parity features are doing; /coppercore islands travels to the islands
+sc.commands.register {
+    name = "coppercore",
+    usage = "/coppercore [islands]",
+    permission = 2,
+    run = function(ctx)
+        if ctx.args[1] == "islands" and ctx.player then
+            -- land on the nearest island's grass (the generator's own height function says where), as the Forge
+            -- sample's ITeleporter does, rather than over the void between them
+            local px, pz = math.floor(ctx.x), math.floor(ctx.z)
+            for r = 0, 96, 2 do for dx = -r, r, 2 do for dz = -r, r, 2 do
+                if math.abs(dx) == r or math.abs(dz) == r then
+                    local h = island_height(px + dx, pz + dz)
+                    if h >= 2 then
+                        sc.players.teleport(ctx.player, px + dx + 0.5, 80 + math.floor(h * 0.5) + 1, pz + dz + 0.5, ISLANDS)
+                        return "to the copper islands"
+                    end
+                end
+            end end end
+            return "no island near here"
+        end
+        if ctx.args[1] == "beacon" then
+            -- the tile entities within 4 blocks, and what they have saved
+            local found = {}
+            for dx = -4, 4 do for dy = -2, 2 do for dz = -4, 4 do
+                local t = sc.tiles.get(math.floor(ctx.x) + dx, math.floor(ctx.y) + dy, math.floor(ctx.z) + dz)
+                if t then found[#found + 1] = ("%s at %d,%d,%d: %d ticks"):format(t.id, t.x, t.y, t.z, t.data.ticks or 0) end
+            end end end
+            return #found > 0 and table.concat(found, "; ") or "no tile entity within 4 blocks"
+        end
+        local stats = ctx.player and sc.capabilities.get("coppercraft:stats", "player", ctx.player)
+        return ("coremod patched: %s, islands dimension %d, pings sent: %d"):format(tostring(CORE_PATCHED), ISLANDS,
+                                                                                   stats and stats.pings or 0)
+    end,
+}
+
+sc.on("ready", function()
+    sc.log(("parity features ready: coremod patched = %s, islands = dimension %d"):format(tostring(CORE_PATCHED), ISLANDS))
+end)

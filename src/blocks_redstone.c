@@ -1602,8 +1602,10 @@ static int note_event(const Block *b, BState s, World *w, int x, int y, int z, i
     float pitch = (float)pow(2.0, (double)(param - 12) / 12.0);
     char sound[64];
     snprintf(sound, sizeof sound, "block.note.%s", NOTE_INSTRUMENTS[id < 0 || id >= 10 ? 0 : id]);
-    world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, sound, SC_RECORDS, 3.0f, pitch);
-    world_spawn_particle(w, PT_NOTE, x + 0.5, y + 1.2, z + 0.5, (double)param / 24.0, 0.0, 0.0, 0);
+    /* BlockNote.eventReceived runs on both sides: World.playSound(null, ...) is heard from the server's (a WorldClient
+     * plays nothing), World.spawnParticle only from the client's (ServerWorldEventHandler.spawnParticle is empty) */
+    if (!w->is_remote) world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, sound, SC_RECORDS, 3.0f, pitch);
+    else world_spawn_particle(w, PT_NOTE, x + 0.5, y + 1.2, z + 0.5, (double)param / 24.0, 0.0, 0.0, 0);
     return 1;
 }
 static void note_break(const Block *b, World *w, int x, int y, int z, BState s) { UNUSED(b, w, x, y, z, s); /* world.c drops the tile */ }
@@ -2527,7 +2529,9 @@ static int piston_event(const Block *b, BState s, World *w, int x, int y, int z,
     if (id == 0) {
         if (!piston_do_move(b, w, x, y, z, f, 1)) return 0;
         world_set_state(w, x, y, z, bs_with(s, &PROP_EXTENDED, 1), SET_DEFAULT);
-        play_at(w, NULL, x, y, z, "block.piston.extend", 0.5f, jr_next_float(&w->rand) * 0.25f + 0.6f);
+        /* World.playSound(null, ...): the server's reaches every client; on a WorldClient it plays nothing */
+        float pitch = jr_next_float(&w->rand) * 0.25f + 0.6f;
+        if (!w->is_remote) play_at(w, NULL, x, y, z, "block.piston.extend", 0.5f, pitch);
         return 1;
     }
     if (id != 1) return 1;
@@ -2551,7 +2555,8 @@ static int piston_event(const Block *b, BState s, World *w, int x, int y, int z,
     } else {
         set_air(w, x + FACE_DX[f], y + FACE_DY[f], z + FACE_DZ[f]);
     }
-    play_at(w, NULL, x, y, z, "block.piston.contract", 0.5f, jr_next_float(&w->rand) * 0.15f + 0.6f);
+    float pitch = jr_next_float(&w->rand) * 0.15f + 0.6f;
+    if (!w->is_remote) play_at(w, NULL, x, y, z, "block.piston.contract", 0.5f, pitch);
     return 1;
 }
 static AABB piston_bb(const Block *b, BState s, World *w, int x, int y, int z) {

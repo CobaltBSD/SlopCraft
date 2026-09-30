@@ -75,6 +75,9 @@ typedef struct Player {
     int right_click_delay;
     float equipped_progress, prev_equipped_progress;
     int item_in_use_count;
+    /* EntityLivingBase.activeHand + 1 (0: no hand active) and the id / damage of activeItemStack (item_use.c). Per
+     * player: the client's own player and every EntityPlayerMP of the server each have their own. */
+    int using_hand, using_id, using_damage;
     int dead, respawn_ticks;
     int death_handled;          /* EntityPlayer.onDeath has run for the current death */
     int seen_credits;           /* EntityPlayerMP.seenCredits ("seenCredits"): the end poem was shown once */
@@ -91,6 +94,8 @@ typedef struct Player {
 } Player;
 
 Player *player_create(World *w);
+void    player_server_tick(Player *p);            /* EntityPlayerMP.onUpdateEntity's EntityPlayer.onUpdate parts */
+void    player_inventory_pick_item(Player *p, int slot);   /* InventoryPlayer.pickItem (MC|PickItem) */
 void    player_free(Player *p);
 void    player_load(Player *p, const Nbt *tag);     /* EntityPlayer.readEntityFromNBT */
 Nbt    *player_save(const Player *p, const char *name);
@@ -135,12 +140,30 @@ struct Game;
 void    game_respawn_player(struct Game *g);
 float   player_get_eye_height(const Player *p);
 
+/* EntityPlayer.sendStatusMessage(ITextComponent, actionBar): the component is spelled out, never guessed from a
+ * string. A translation's arguments are each a plain value (a number or a name: a string in "with"), a
+ * TextComponentString or a TextComponentTranslation. */
+enum { STATUS_ARG_STRING, STATUS_ARG_TEXT, STATUS_ARG_KEY };
+typedef struct StatusArg { int kind; const char *s; } StatusArg;
+typedef struct StatusMessage {
+    const char *key;            /* TextComponentTranslation(key, args...), or with key NULL ... */
+    const char *text;           /* ... TextComponentString(text) */
+    const char *color;          /* the component's TextFormatting colour ("red"), or NULL */
+    int nargs;
+    const StatusArg *args;
+} StatusMessage;
+void    player_send_status(Entity *player, const StatusMessage *m, int action_bar);                      /* glue.c */
+/* the common case: a translation key without arguments, optionally coloured */
+void    player_send_status_key(Entity *player, const char *key, const char *color, int action_bar);   /* glue.c */
+/* the component as chat JSON (malloc'd; server_net.c) */
+char   *status_message_json(const StatusMessage *m);
+
 /* Client-side reactions to game logic (GUIs, chat); set by the game. */
 typedef struct ClientHooks {
     void *ctx;
     void (*open_container)(void *ctx, Player *p, int x, int y, int z, int gui_kind);
     void (*open_sign_editor)(void *ctx, Player *p, int x, int y, int z);
-    void (*status_message)(void *ctx, Player *p, const char *translation_key, int action_bar);
+    void (*status_message)(void *ctx, Player *p, const StatusMessage *m, int action_bar);
     void (*change_dimension)(void *ctx, Entity *e, int dimension);
 } ClientHooks;
 extern ClientHooks g_client_hooks;

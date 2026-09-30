@@ -9,6 +9,16 @@
 
 Options g_options;
 
+/* the mods' key bindings (options_key_add): their strings live here, so options_defaults can put them back */
+#define MOD_KEYS_MAX (KB_MAX - KB_COUNT)
+typedef struct { char name[96], category[96], owner[64]; int code; } ModKey;
+static ModKey g_mod_keys[MOD_KEYS_MAX];
+static int g_mod_key_count;
+static struct { char name[96]; int code; } g_saved_keys[MOD_KEYS_MAX];
+static int g_saved_key_count;
+static const char *g_mod_categories[MOD_KEYS_MAX];
+static int g_mod_category_count;
+
 static const struct { const char *name, *category; int code; } KEY_DEFAULTS[KB_COUNT] = {
     [KB_ATTACK] = {"key.attack", "key.categories.gameplay", -100},
     [KB_USE] = {"key.use", "key.categories.gameplay", -99},
@@ -81,6 +91,14 @@ void options_defaults(Options *o) {
         o->keys[i].name = KEY_DEFAULTS[i].name;
         o->keys[i].category = KEY_DEFAULTS[i].category;
         o->keys[i].default_code = o->keys[i].code = KEY_DEFAULTS[i].code;
+    }
+    o->key_count = KB_COUNT;
+    for (int i = 0; i < g_mod_key_count; i++) {
+        KeyBinding *k = &o->keys[o->key_count++];
+        memset(k, 0, sizeof *k);
+        k->name = g_mod_keys[i].name;
+        k->category = g_mod_keys[i].category;
+        k->default_code = k->code = g_mod_keys[i].code;
     }
 }
 
@@ -182,8 +200,14 @@ void options_load(Options *o, const char *path) {
             else if (!strcmp(k, "autoJump")) o->auto_jump = parse_bool(v);
             else if (!strcmp(k, "narrator")) o->narrator = atoi(v);
             else if (!strncmp(k, "key_", 4)) {
-                for (int i = 0; i < KB_COUNT; i++)
-                    if (!strcmp(k + 4, o->keys[i].name)) o->keys[i].code = atoi(v);
+                int found = 0;
+                for (int i = 0; i < o->key_count; i++)
+                    if (!strcmp(k + 4, o->keys[i].name)) { o->keys[i].code = atoi(v); found = 1; }
+                /* a mod's binding, before the mod has registered it: kept for options_key_add */
+                if (!found && g_saved_key_count < MOD_KEYS_MAX) {
+                    snprintf(g_saved_keys[g_saved_key_count].name, sizeof g_saved_keys[0].name, "%s", k + 4);
+                    g_saved_keys[g_saved_key_count++].code = atoi(v);
+                }
             } else if (!strncmp(k, "soundCategory_", 14)) {
                 for (int i = 0; i < 10; i++)
                     if (!strcmp(k + 14, SOUND_CATEGORY_NAMES[i])) o->sound_volume[i] = parse_float(v);
@@ -333,7 +357,7 @@ void options_save(const Options *o, const char *path) {
             o->attack_indicator, B(o->show_subtitles), B(o->realms_notifications), B(o->enable_weak_attacks), B(o->auto_jump));
     fprintf(f, "narrator:%d\ntutorialStep:%s\n", o->narrator,
             TUTORIAL_STEP_NAMES[o->tutorial_step >= 0 && o->tutorial_step < 6 ? o->tutorial_step : TUTORIAL_NONE]);
-    for (int i = 0; i < KB_COUNT; i++) fprintf(f, "key_%s:%d\n", o->keys[i].name, o->keys[i].code);
+    for (int i = 0; i < o->key_count; i++) fprintf(f, "key_%s:%d\n", o->keys[i].name, o->keys[i].code);
     for (int i = 0; i < 10; i++) {
         options_java_float(o->sound_volume[i], f1, sizeof f1);
         fprintf(f, "soundCategory_%s:%s\n", SOUND_CATEGORY_NAMES[i], f1);
@@ -347,12 +371,12 @@ float options_fov_degrees(const Options *o) { return 70.0f + o->fov * 40.0f; }
 
 void keys_on_press(Options *o, int code) {
     if (code == 0) return;
-    for (int i = 0; i < KB_COUNT; i++) if (o->keys[i].code == code) o->keys[i].press_time++;
+    for (int i = 0; i < o->key_count; i++) if (o->keys[i].code == code) o->keys[i].press_time++;
 }
 
 void keys_set_state(Options *o, int code, int down) {
     if (code == 0) return;
-    for (int i = 0; i < KB_COUNT; i++) if (o->keys[i].code == code) o->keys[i].pressed = down;
+    for (int i = 0; i < o->key_count; i++) if (o->keys[i].code == code) o->keys[i].pressed = down;
 }
 
 int key_is_pressed(Options *o, KeyBindId k) {
@@ -364,7 +388,51 @@ int key_is_pressed(Options *o, KeyBindId k) {
 int key_is_down(const Options *o, KeyBindId k) { return o->keys[k].pressed; }
 
 void keys_unpress_all(Options *o) {
-    for (int i = 0; i < KB_COUNT; i++) { o->keys[i].pressed = 0; o->keys[i].press_time = 0; }
+    for (int i = 0; i < o->key_count; i++) { o->keys[i].pressed = 0; o->keys[i].press_time = 0; }
+}
+
+int options_key_add(Options *o, const char *name, const char *category, int default_code, const char *owner) {
+    ModKey *m;
+    KeyBinding *k;
+    const char *clash = NULL;
+    int clash_index = -1;
+    if (!name || !*name) return -1;
+    if (!owner || !*owner) owner = "a mod";
+    for (int i = 0; i < o->key_count; i++) {
+        if (strcmp(o->keys[i].name, name)) continue;
+        /* a mod's binding is named with its ModKey's own string; any other is vanilla's */
+        const char *had = "minecraft";
+        for (int j = 0; j < g_mod_key_count; j++) if (o->keys[i].name == g_mod_keys[j].name) { had = g_mod_keys[j].owner; break; }
+        if (!strcmp(had, owner)) return i;
+        if (!clash) { clash = had; clash_index = i; }
+    }
+    if (g_mod_key_count == MOD_KEYS_MAX || o->key_count == KB_MAX) return -1;
+    if (clash)
+        log_warn("key binding \"%s\" of %s: %s has one of that name already (handle %d); this one is a binding of its own "
+                 "(handle %d), and the two share their line in options.txt", name, owner, clash, clash_index, o->key_count);
+    m = &g_mod_keys[g_mod_key_count++];
+    snprintf(m->name, sizeof m->name, "%s", name);
+    snprintf(m->owner, sizeof m->owner, "%s", owner);
+    snprintf(m->category, sizeof m->category, "%s", category && *category ? category : "key.categories.misc");
+    m->code = default_code;
+    k = &o->keys[o->key_count];
+    memset(k, 0, sizeof *k);
+    k->name = m->name;
+    k->category = m->category;
+    k->default_code = k->code = default_code;
+    for (int i = 0; i < g_saved_key_count; i++) if (!strcmp(g_saved_keys[i].name, name)) k->code = g_saved_keys[i].code;
+    if (options_key_category_order(m->category) == 0 && g_mod_category_count < MOD_KEYS_MAX)
+        g_mod_categories[g_mod_category_count++] = m->category;
+    return o->key_count++;
+}
+
+int options_key_category_order(const char *c) {
+    static const char *const ORDER[] = {"key.categories.movement", "key.categories.gameplay", "key.categories.inventory",
+                                        "key.categories.creative", "key.categories.multiplayer", "key.categories.ui", "key.categories.misc"};
+    if (!c) return 0;
+    for (int i = 0; i < 7; i++) if (!strcmp(c, ORDER[i])) return i + 1;
+    for (int i = 0; i < g_mod_category_count; i++) if (!strcmp(c, g_mod_categories[i])) return 8 + i;
+    return 0;
 }
 
 /* I18n for the mouse button names; set by the GUI (gui.c), NULL shows the keys */

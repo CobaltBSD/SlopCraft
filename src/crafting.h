@@ -45,6 +45,48 @@ int  crafting_recipe_ingredient_count(int index);
 /* one accepted stack of ingredient slot `slot` (Ingredient.getMatchingStacks); returns the number of options */
 int  crafting_recipe_ingredient(int index, int slot, int option, ItemStack *out);
 
+/* ---- what a mod adds (sc.recipes and sc.oredict, mod_lua.c; Forge's GameRegistry.addShapedRecipe,
+ * FurnaceRecipes.addSmelting and OreDictionary) ----
+ * Items are named - "minecraft:stick", "coppercraft:copper_ingot", "minecraft:wool@14" for one damage value (none
+ * means any), "ore:ingotCopper" for every item registered under that ore name - and resolved when the recipe
+ * table is first used, by which time every item, a mod's included, exists. Mod recipes go after vanilla's, so no
+ * vanilla recipe's position, and so no vanilla match or recipe id, moves. Each returns 0 for an unusable
+ * definition (the reason is in *err); a name that does not resolve later is logged and its recipe dropped. */
+int  crafting_add_shaped(const char *result, int count, int w, int h, const char *const *cells, const char **err);
+int  crafting_add_shapeless(const char *result, int count, const char *const *ingredients, int n, const char **err);
+int  crafting_add_smelting(const char *input, const char *output, int count, float xp, const char **err);
+/* the i-th of them as it was added (the Forge layer puts them in FurnaceRecipes); 0 past the end */
+int  crafting_smelting_at(int i, const char **input, const char **output, int *count, float *xp);
+/* the i-th crafting recipe a mod added, as it was added (the Forge layer stands an IRecipe for each in Forge's recipe
+ * registry, slopcraft.forge.Recipes.Lua*): shaped w x h (n = w * h cells, "" for an empty one) or shapeless (n
+ * ingredients); 0 past the end */
+int  crafting_mod_recipe_at(int i, int *shaped, int *w, int *h, int *n, const char **result, int *count,
+                            const char *const **cells);
+/* that recipe alone against a w x h grid (at most 3 x 3): 1 and a fresh result when it matches; 0 when it does
+ * not, or its names did not resolve */
+int  crafting_mod_recipe_match(int i, const ItemStack *grid, int w, int h, ItemStack *out);
+void oredict_register(const char *ore, const char *item);
+int  oredict_count(const char *ore);                          /* how many items are registered under the name */
+const char *oredict_entry(const char *ore, int i);            /* the i-th, as it was registered */
+int  oredict_names_of(const char *item, const char **out, int max);   /* the ore names an item is under */
+int  oredict_size(void);                                      /* every entry, in registration order: */
+int  oredict_at(int i, const char **ore, const char **item);  /* 0 past the end */
+/* called for every new entry (the Forge layer hands it to Forge's OreDictionary); NULL without one */
+extern void (*g_oredict_added_hook)(const char *ore, const char *item);
+void crafting_mods_clear(void);                               /* mods_shutdown: forget every mod addition */
+
+/* A front end's own recipe book (Forge's recipe registry and FurnaceRecipes: slopcraft.forge.Recipes), asked after
+ * the engine's. craft: 1 and a fresh *out when a recipe matches the grid, and - when remaining is given - the w*h
+ * stacks it leaves (IRecipe.getRemainingItems); smelt: a fresh result (empty: none); smelt_xp: the experience of a
+ * smelted stack (< 0: not one of its recipes); burn: a burn time, -1 for no answer. NULL without the mod layer. */
+typedef struct CraftingModHooks {
+    int (*craft)(const ItemStack *grid, int w, int h, ItemStack *out, ItemStack *remaining);
+    ItemStack (*smelt)(const ItemStack *in);
+    float (*smelt_xp)(const ItemStack *out);
+    int (*burn)(const ItemStack *s);
+} CraftingModHooks;
+extern const CraftingModHooks *g_crafting_mod_hooks;
+
 /* Tile entity "Items" list helpers (ItemStackHelper.loadAllItems / saveAllItems) */
 void tile_items_load(const Nbt *tile, ItemStack *slots, int count);
 void tile_items_save(World *w, Nbt *tile, const ItemStack *slots, int count);

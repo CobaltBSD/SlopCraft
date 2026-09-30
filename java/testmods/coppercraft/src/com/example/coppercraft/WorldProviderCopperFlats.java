@@ -5,7 +5,7 @@ package com.example.coppercraft;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.DimensionType;
 import net.minecraft.world.WorldProvider;
-import net.minecraft.world.chunk.IChunkGenerator;
+import net.minecraft.world.gen.IChunkGenerator;
 import net.minecraft.world.gen.ChunkGeneratorFlat;
 import net.minecraft.world.biome.BiomeProviderSingle;
 import net.minecraft.init.Biomes;

@@ -38,4 +38,13 @@ typedef struct EventHooks {
 
 extern EventHooks g_event_hooks;
 
+/* WorldServer.newExplosion's SPacketExplosion to every player within 64 blocks, with the knockback that player got
+ * (explosion.c; the server installs it). Returns 1 when w is a server's world, whose clients draw the explosion from
+ * that packet; with send = 0 it only answers. blocks is x, y, z triples; knockback is x, y, z per player. */
+/* CooldownTrackerServer.notifyOnSet / notifyOnRemove: SPacketCooldown to the player's own client (combat.c calls it
+ * for a player of a non-remote world; the server installs it) */
+extern void (*g_cooldown_hook)(struct Entity *player, int item, int ticks);
+extern int (*g_explosion_hook)(struct World *w, int send, double x, double y, double z, float size, const int *blocks,
+                               int nblocks, struct Entity *const *players, const double *knockback, int nplayers);
+
 #endif

@@ -4,7 +4,7 @@
 # Run from the project root with the make command as the only argument. It prints two shell assignments on
 # stdout for the Makefile to read back -
 #
-#	forge_obj='src/forge/forge_main.o src/forge/forge_jvm.o'
+#	forge_obj='src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o'
 #	forge_flags='-DFORGE -I<jdk>/include -I<jdk>/include/win32'
 #
 # - both empty when the layer cannot be built, and says which it was on stderr. Nothing else is printed on
@@ -61,4 +61,4 @@ if [ ! -f build/slopcraft-forge.jar ]; then
 fi
 
 say "Forge layer: in, .jar mods load ($jh)"
-echo "forge_obj='src/forge/forge_main.o src/forge/forge_jvm.o'; forge_flags='-DFORGE $inc'"
+echo "forge_obj='src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o'; forge_flags='-DFORGE $inc'"
