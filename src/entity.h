@@ -250,6 +250,8 @@ void    world_free_entities(World *w);                    /* frees all non-playe
 Entity *entity_summon(World *w, const char *name, double x, double y, double z);
 /* Same, with optional NBT data tag merged before spawning (like /summon <id> x y z {..}). */
 Entity *entity_summon_nbt(World *w, const char *name, double x, double y, double z, const Nbt *tag);
+/* CommandSummon: {id} plus the tag through readFromNBT; onInitialSpawn only without a tag */
+Entity *entity_summon_command(World *w, const char *name, double x, double y, double z, const Nbt *tag);
 
 /* ------------------------------------------------------------------ chunk integration (entity.c)
  * entities_load_chunk: creates live entities from c->entities_nbt (then frees it and sets it NULL).

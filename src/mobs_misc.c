@@ -170,7 +170,7 @@ static void xp_collide(Entity *e, Entity *player) { xp_orb_tick_pickup(e, player
 
 static void xp_read(Entity *e, const Nbt *t) {
     XpData *d = XD(e);
-    d->health = (int)(int16_t)nbt_int(t, "Health", 5);
+    d->health = (int)(int16_t)nbt_int(t, "Health", 0);     /* EntityXPOrb.readEntityFromNBT: getShort, 0 when absent */
     e->age = (int)(int16_t)nbt_int(t, "Age", 0);
     d->value = (int)(int16_t)nbt_int(t, "Value", 0);
 }
@@ -550,13 +550,15 @@ static const char *PARTICLE_NAMES[49] = {
 static void cloud_read(Entity *e, const Nbt *t) {
     CloudData *d = CD(e);
     e->ticksExisted = (int)nbt_int(t, "Age", 0);
-    d->duration = (int)nbt_int(t, "Duration", 600);
-    d->wait_time = (int)nbt_int(t, "WaitTime", 20);
-    d->reapplication_delay = (int)nbt_int(t, "ReapplicationDelay", 20);
+    /* EntityAreaEffectCloud.readEntityFromNBT: getInteger / getFloat, 0 when absent (a summoned cloud with no
+     * Duration and no Radius is gone at once, as in vanilla) */
+    d->duration = (int)nbt_int(t, "Duration", 0);
+    d->wait_time = (int)nbt_int(t, "WaitTime", 0);
+    d->reapplication_delay = (int)nbt_int(t, "ReapplicationDelay", 0);
     d->duration_on_use = (int)nbt_int(t, "DurationOnUse", 0);
     d->radius_on_use = nbt_float(t, "RadiusOnUse", 0.0f);
     d->radius_per_tick = nbt_float(t, "RadiusPerTick", 0.0f);
-    cloud_set_radius(e, nbt_float(t, "Radius", 3.0f));
+    cloud_set_radius(e, nbt_float(t, "Radius", 0.0f));
     d->has_owner = nbt_get_uuid(t, "OwnerUUID", &d->owner_most, &d->owner_least);
     const char *pn = nbt_string(t, "Particle", NULL);
     if (pn) for (int i = 0; i < 49; i++) if (!strcmp(PARTICLE_NAMES[i], pn)) { d->particle = i; break; }

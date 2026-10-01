@@ -136,6 +136,9 @@ typedef struct NetForgeGuiHooks {
     /* the client Container's slot now holds st (NetHandlerPlayClient.handleSetSlot / handleWindowItems:
      * Container.putStackInSlot), so the mod's screen draws from it what the window shows */
     void (*slot)(int handle, int index, const ItemStack *st);
+    /* the client Container's own rules for its slot (vanilla's client predicts a click with them): op 0
+     * Slot.isItemValid(st), 1 getSlotStackLimit, 2 canTakeStack(player) */
+    int  (*slot_rule)(int handle, int index, int op, const ItemStack *st);
 } NetForgeGuiHooks;
 extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */

@@ -667,6 +667,11 @@ static int action_key_f3;    /* Minecraft.actionKeyF3: F3 was used as a modifier
 static unsigned char script_keys_held[256];   /* the script ops key / keyup, so modifier checks see them held */
 static double debug_crash_key_press_time = -1.0;   /* Minecraft.debugCrashKeyPressTime (seconds, -1 = none) */
 
+/* game.h: a key a --script "key" op holds (the container screens' shift-click reads it with the real keyboard) */
+int game_script_key_held(int key) { return key > 0 && key < 256 && script_keys_held[key]; }
+static unsigned char script_buttons_held[8];   /* the script ops down / up, so a drag across slots sees the button held */
+int game_script_button_held(int button) { return button >= 0 && button < 8 && script_buttons_held[button]; }
+
 static int key_held(int key) {
     return plat_key_down(key) || (key > 0 && key < 256 && script_keys_held[key]) || (key == KEY_F3 && script_f3_held);
 }
@@ -1764,8 +1769,8 @@ static void script_run(Game *g, int frame) {
             ev.type = EV_KEY_UP; handle_event(g, &ev);
         }
         else if (!strcmp(l->op, "char")) { ev.type = EV_CHAR; ev.chr = (uint32_t)atoi(l->arg); handle_event(g, &ev); }
-        else if (!strcmp(l->op, "down")) { ev.type = EV_MOUSE_DOWN; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; if (!g->screen) g->in_game_has_focus = 1; handle_event(g, &ev); }   /* a screen's click is its own: forcing focus under one would let a click that closes it fall through to the world, which setIngameFocus's leftClickCounter prevents */
-        else if (!strcmp(l->op, "up")) { ev.type = EV_MOUSE_UP; ev.key = atoi(l->arg); ev.x = mx; ev.y = my; handle_event(g, &ev); }
+        else if (!strcmp(l->op, "down")) { ev.type = EV_MOUSE_DOWN; ev.key = atoi(l->arg); if (ev.key >= 0 && ev.key < 8) script_buttons_held[ev.key] = 1; ev.x = mx; ev.y = my; if (!g->screen) g->in_game_has_focus = 1; handle_event(g, &ev); }   /* a screen's click is its own: forcing focus under one would let a click that closes it fall through to the world, which setIngameFocus's leftClickCounter prevents */
+        else if (!strcmp(l->op, "up")) { ev.type = EV_MOUSE_UP; ev.key = atoi(l->arg); if (ev.key >= 0 && ev.key < 8) script_buttons_held[ev.key] = 0; ev.x = mx; ev.y = my; handle_event(g, &ev); }
         else if (!strcmp(l->op, "mouse")) { sscanf(l->arg, "%d %d", &script_mouse_x, &script_mouse_y); }
         else if (!strcmp(l->op, "look") && g->player) {
             float yaw, pitch;

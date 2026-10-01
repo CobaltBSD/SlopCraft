@@ -4355,7 +4355,7 @@ static void c_summon(X *x, int argc, char **argv) {
         tag = commands_parse_snbt(t, err, sizeof err);
         free(t);
         if (!tag) xfail(x, "commands.summon.tagError", 1, err);
-        nbt_set_string(tag, "id", name);                 /* also makes the tag non-empty: no onInitialSpawn */
+        nbt_set_string(tag, "id", name);                 /* a tag given (even {}): no onInitialSpawn */
     }
     /* CommandSummon: EntityList.isRegistered(new ResourceLocation(name)), which is namespace-agnostic - a mod
      * entity is in the same registry and summons the same way. Requiring "minecraft:" here meant a mod mob
@@ -4363,7 +4363,7 @@ static void c_summon(X *x, int argc, char **argv) {
      * what keeps "zombie" from reaching a type registered under some other namespace. */
     const EntityType *t = entity_type_by_name(rl);
     Entity *e = NULL;
-    if (t && strcmp(t->name, "minecraft:player") && !strcmp(t->name, rl)) e = entity_summon_nbt(w, rl, px, py, pz, tag);
+    if (t && strcmp(t->name, "minecraft:player") && !strcmp(t->name, rl)) e = entity_summon_command(w, rl, px, py, pz, tag);
     nbt_free(tag);
     if (!e) xfail(x, "commands.summon.failed", 0);
     notify(x, 0, "commands.summon.success", 0);

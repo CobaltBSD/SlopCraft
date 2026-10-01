@@ -44,7 +44,9 @@ void st_set(ItemStack *dst, ItemStack src) {
     st_normalize(dst);
 }
 
-static int shift_down(void) { return plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT); }
+static int shift_down(void) {
+    return plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT) || game_script_key_held(KEY_LSHIFT) || game_script_key_held(KEY_RSHIFT);
+}
 static int ctrl_down(void) { return plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL); }
 
 /* ================================================================== player helpers */
@@ -737,7 +739,8 @@ static void draw_slot(ContainerScreen *cs, Game *g, int i) {
 }
 
 void cs_track_mouse_motion(ContainerScreen *cs, Game *g, int mx, int my) {
-    if (cs->event_button >= 0 && plat_mouse_down(cs->event_button) && (mx != cs->last_mx || my != cs->last_my)) {
+    if (cs->event_button >= 0 && (plat_mouse_down(cs->event_button) || game_script_button_held(cs->event_button)) &&
+        (mx != cs->last_mx || my != cs->last_my)) {
         cs->last_mx = mx;
         cs->last_my = my;
         Screen tmp;

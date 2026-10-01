@@ -2684,8 +2684,9 @@ static void test_play(int local) {
         *player_held(sp_p) = stack_make(261, 1, 0);   /* bow */
         stack_free(&sp_p->main[(sp_p->current_item + 1) % 9]);
         sp_p->main[(sp_p->current_item + 1) % 9] = stack_make(262, 16, 0);   /* arrows */
-        int arrows_before = 0;
-        for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i)->kind == ENT_ARROW) arrows_before++;
+        /* new arrows only (entity ids only grow): an older arrow that despawns in the same ticks must not hide it */
+        int last_id_before = 0;
+        for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i)->id > last_id_before) last_id_before = world_entity_at(w, i)->id;
         {
             Buf u = {0};
             pw_varint(&u, 0);
@@ -2701,9 +2702,10 @@ static void test_play(int local) {
             fc_send(&fc, CP_PLAYER_DIGGING, &d);
         }
         fc_pump(&fc, 2);
-        int arrows_after = 0;
-        for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i)->kind == ENT_ARROW) arrows_after++;
-        CHECK(arrows_after == arrows_before + 1, "releasing the bow shot an arrow on the server");
+        int arrows_new = 0;
+        for (int i = 0; i < world_entity_count(w); i++)
+            if (world_entity_at(w, i)->kind == ENT_ARROW && world_entity_at(w, i)->id > last_id_before) arrows_new++;
+        CHECK(arrows_new == 1, "releasing the bow shot an arrow on the server");
         CHECK(sp_p->main[(sp_p->current_item + 1) % 9].count == 15, "and used one arrow");
 
         /* dying spills the inventory (EntityPlayer.onDeath) - a served player used to keep it */

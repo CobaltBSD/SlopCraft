@@ -1372,6 +1372,24 @@ static void forge_sync_slots(ContainerScreen *cs) {
 
 static int forge_handle_of(ContainerScreen *cs) { return ((ForgeWinExt *)cs->ext)->handle; }
 
+/* the mod's slots answer for themselves in the client's prediction of a click, as its client Container's Slot
+ * objects do in vanilla (an output slot takes nothing, a slot that holds one item holds one) */
+static int forge_client_valid(Container *c, int i, const ItemStack *st) {
+    ForgeWinExt *x = c->owner;
+    if (!g_net_forge_gui_hooks.slot_rule || c->slots[i].inv != INV_TILE) return 1;
+    return g_net_forge_gui_hooks.slot_rule(x->handle, i, 0, st);
+}
+static int forge_client_limit(Container *c, int i) {
+    ForgeWinExt *x = c->owner;
+    if (!g_net_forge_gui_hooks.slot_rule || c->slots[i].inv != INV_TILE) return 64;
+    return g_net_forge_gui_hooks.slot_rule(x->handle, i, 1, NULL);
+}
+static int forge_client_can_take(Container *c, int i) {
+    ForgeWinExt *x = c->owner;
+    if (!g_net_forge_gui_hooks.slot_rule || c->slots[i].inv != INV_TILE) return 1;
+    return g_net_forge_gui_hooks.slot_rule(x->handle, i, 2, NULL);
+}
+
 static void forge_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)g;
     forge_sync_slots(cs);
@@ -1454,6 +1472,9 @@ Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, i
     Container *c = &cs->c;
     c->owner = x;
     c->transfer = forge_transfer;
+    c->custom_valid = forge_client_valid;
+    c->custom_limit = forge_client_limit;
+    c->custom_can_take = forge_client_can_take;
     g_net.window_layout_count = n;
     int own = 0;
     for (int i = 0; i < n; i++) {
@@ -1461,7 +1482,7 @@ Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, i
         g_net.window_layout[i] = code;
         if (code >= 0) {
             if (code >= own) own = code + 1;
-            container_add(c, net_window_slot(window_id, i), INV_TILE, code, sx, sy, SK_NORMAL);
+            container_add(c, net_window_slot(window_id, i), INV_TILE, code, sx, sy, SK_CUSTOM);
         } else {
             int j = -1 - code;
             ItemStack *st = j < 36 ? &p->main[j] : j < 40 ? &p->armor[j - 36] : &p->offhand;

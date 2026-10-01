@@ -555,6 +555,7 @@ typedef struct SvForgeWindowHooks {
     /* the click (CPacketClickWindow), when the mod's Container overrides slotClick: its own slotClick runs it, with
      * the player's cursor stack (*cursor, updated); 1 and *got set when it did, 0 to use the engine's port */
     int  (*click)(int handle, int slot, int button, int mode, ItemStack *cursor, ItemStack *got);
+    int  (*can_take)(int handle, int ordinal);                   /* Slot.canTakeStack(player) */
 } SvForgeWindowHooks;
 extern SvForgeWindowHooks g_sv_forge_window_hooks;
 /* layout[i] >= 0: the mod's own slot of that ordinal; < 0: the player's inventory slot -1 - layout[i]. The window

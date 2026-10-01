@@ -94,6 +94,8 @@ Screen *screen_new(const ScreenClass *cls, void *data);
 
 /* worlds */
 int  game_load_world(Game *g, const char *folder_name);   /* folder under saves/ */
+int  game_script_key_held(int key);   /* a key the --script ops hold down (key / keyup), besides the keyboard's */
+int  game_script_button_held(int button);   /* a mouse button the --script ops hold down (down / up) */
 int  game_create_world(Game *g, const char *folder_name, const char *display_name, int64_t seed, int game_type, const char *generator);
 /* Full GuiCreateWorld settings (hardcore, cheats, structures, bonus chest, generator options) */
 int  game_create_world_with(Game *g, const char *folder_name, const char *display_name, const WorldSettings *ws);

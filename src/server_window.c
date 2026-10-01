@@ -309,6 +309,12 @@ static int forge_valid(Container *c, int i, const ItemStack *st) {
     return g_sv_forge_window_hooks.valid(w->forge_handle, c->slots[i].index, st);
 }
 
+static int forge_can_take(Container *c, int i) {
+    SvWindow *w = c->owner;
+    if (!g_sv_forge_window_hooks.can_take || c->slots[i].inv != INV_TILE) return 1;
+    return g_sv_forge_window_hooks.can_take(w->forge_handle, c->slots[i].index);
+}
+
 static int forge_limit(Container *c, int i) {
     SvWindow *w = c->owner;
     if (!g_sv_forge_window_hooks.limit || c->slots[i].inv != INV_TILE) return 64;
@@ -788,6 +794,7 @@ static void build_container(SvWindow *w, Player *p) {
         w->container_slots = w->forge_own;
         c->custom_valid = forge_valid;
         c->custom_limit = forge_limit;
+        c->custom_can_take = forge_can_take;
         c->transfer = transfer_forge;
         return;
     case GUI_INVENTORY:
@@ -1545,10 +1552,12 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
     tile_reload(w, world);
     forge_reload(w, 0);
     ItemStack got;
+    int own_click = 0;
     if (w->kind == GUI_FORGE && g_sv_forge_window_hooks.click &&
         g_sv_forge_window_hooks.click(w->forge_handle, slot, button, mode, &sp->p->cursor, &got)) {
         /* NetHandlerPlayServer.processClickWindow: openContainer.slotClick - the mod's own, which overrides it */
         forge_reload(w, 0);
+        own_click = 1;
     } else {
         got = container_slot_click(&w->c, slot, button, mode);
         if (w->c.dirty) {
@@ -1557,7 +1566,13 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
             w->c.dirty = 0;
         }
     }
-    if (stacks_equal(&claimed, &got)) {
+    if (stacks_equal(&claimed, &got) && own_click) {
+        /* vanilla's client predicts with the mod's own slotClick too; the engine's client predicts with the port, so
+         * after the mod's click the window and the cursor go to the client whole, whatever it predicted (a ghost
+         * slot, a recipe slot) */
+        send_confirm(sp, window, action, 1);
+        send_all_contents(sp, w);
+    } else if (stacks_equal(&claimed, &got)) {
         send_confirm(sp, window, action, 1);
         sp->changing_quantity_only = 1;
         detect_and_send_changes(sp, w, 1);

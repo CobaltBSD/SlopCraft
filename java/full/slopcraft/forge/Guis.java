@@ -259,6 +259,14 @@ public final class Guis {
         } catch (Throwable t) { Host.fail(w.mod, "Slot.getItemStackLimit", t); return 64; }
     }
 
+    /** Slot.canTakeStack(player) of the mod's own slot (vanilla's slotClick asks it before a stack leaves) */
+    public static boolean windowCanTake(int handle, int ordinal) {
+        Window w = WINDOWS.get(handle);
+        if (w == null || ordinal < 0 || ordinal >= w.own.length) return true;
+        try { return w.own[ordinal].canTakeStack(w.player); }
+        catch (Throwable t) { Host.fail(w.mod, "Slot.canTakeStack", t); return false; }
+    }
+
     public static boolean windowCanInteract(int handle) {
         Window w = WINDOWS.get(handle);
         if (w == null) return false;
@@ -585,6 +593,34 @@ public final class Guis {
         try { c.putStackInSlot(index, Bridge.stackFromNbt(nbt)); }
         catch (Throwable t) { Host.log(1, "forge: " + c.getClass().getName() + ".putStackInSlot failed: " + t); }
         finally { Host.setLogicalServer(saved); }
+    }
+
+    /** the client Container's slot rules, which vanilla's client predicts a click with: op 0 isItemValid(stack),
+     *  1 getSlotStackLimit (getItemStackLimit for a stack), 2 canTakeStack(the client's player); -1: no answer */
+    public static int clientSlotRule(int handle, int index, int op, byte[] nbt) {
+        GuiScreen s = SCREENS.get(handle);
+        if (!(s instanceof GuiContainer)) return -1;
+        Container c = ((GuiContainer) s).inventorySlots;
+        if (c == null || index < 0 || index >= c.inventorySlots.size()) return -1;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try {
+            Slot slot = c.getSlot(index);
+            switch (op) {
+            case 0: return slot.isItemValid(Bridge.stackFromNbt(nbt)) ? 1 : 0;
+            case 1: {
+                ItemStack st = Bridge.stackFromNbt(nbt);
+                return st.isEmpty() ? slot.getSlotStackLimit() : slot.getItemStackLimit(st);
+            }
+            case 2: return slot.canTakeStack(Minecraft.getMinecraft().player) ? 1 : 0;
+            default: return -1;
+            }
+        } catch (Throwable t) {
+            Host.log(1, "forge: " + c.getClass().getName() + "'s slot rule failed: " + t);
+            return -1;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
     }
 
     public static void clientClosed(int handle) {

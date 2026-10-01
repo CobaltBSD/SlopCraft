@@ -2140,6 +2140,39 @@ Entity *entity_summon_nbt(World *w, const char *name, double x, double y, double
     return e;
 }
 
+/* AnvilChunkLoader.readWorldEntityPos(compound, world, x, y, z, true): readFromNBT, placed with the compound's
+ * rotation, into the world, then its passengers the same way, each riding it */
+static Entity *read_world_entity_pos(World *w, const Nbt *c, double x, double y, double z) {
+    Entity *e = entity_create_from_nbt(w, c, 0);
+    if (!e) return NULL;
+    entity_set_location_and_angles(e, x, y, z, e->rotationYaw, e->rotationPitch);
+    world_add_entity(w, e);
+    Nbt *pl = nbt_get(c, "Passengers");
+    for (int i = 0; pl && pl->type == TAG_LIST && i < pl->count; i++) {
+        Entity *p = read_world_entity_pos(w, pl->children[i], x, y, z);
+        if (p) entity_start_riding(p, e, 1);
+    }
+    return e;
+}
+
+/* CommandSummon.execute: the entity is always made from a compound - {id} plus the command's tag - by
+ * readWorldEntityPos, placed again, and only when no tag was given does an EntityLiving get onInitialSpawn, after it
+ * is in the world. So a summoned entity's readEntityFromNBT always runs (a Forge mod's included: Twilight Forest's
+ * lich reads ShieldStrength 0 from a compound that has none) and nothing draws a random yaw. */
+Entity *entity_summon_command(World *w, const char *name, double x, double y, double z, const Nbt *tag) {
+    const EntityType *t = entity_type_by_name(name);
+    if (!t || (t->flags & ETF_UNKNOWN)) return NULL;
+    Nbt *c = tag ? nbt_clone(tag) : nbt_new(TAG_COMPOUND, NULL);
+    free(c->name); c->name = NULL;
+    nbt_set_string(c, "id", t->name);
+    Entity *e = read_world_entity_pos(w, c, x, y, z);
+    nbt_free(c);
+    if (!e) return NULL;
+    entity_set_location_and_angles(e, x, y, z, e->rotationYaw, e->rotationPitch);
+    if (!tag) entity_after_spawn_init(e);
+    return e;
+}
+
 Entity *entity_summon(World *w, const char *name, double x, double y, double z) {
     return entity_summon_nbt(w, name, x, y, z, NULL);
 }
@@ -2212,24 +2245,26 @@ Nbt *entity_to_nbt(Entity *e, const char *name) {
     return out;
 }
 
+/* NBTTagList.getDoubleAt / getFloatAt of compound.getTagList(key, type): an element of that type, or 0 */
+static double nbt_list_at(const Nbt *l, int i, TagType type) {
+    if (!l || l->type != TAG_LIST || i < 0 || i >= l->count || l->children[i]->type != type) return 0.0;
+    return l->children[i]->v.d;
+}
+
 static void entity_read_base(Entity *e, const Nbt *t) {
     Nbt *pos = nbt_get(t, "Pos"), *mot = nbt_get(t, "Motion"), *rot = nbt_get(t, "Rotation");
-    if (mot && mot->type == TAG_LIST && mot->count == 3) {
-        e->motionX = mot->children[0]->v.d; e->motionY = mot->children[1]->v.d; e->motionZ = mot->children[2]->v.d;
-        if (fabs(e->motionX) > 10.0) e->motionX = 0.0;
-        if (fabs(e->motionY) > 10.0) e->motionY = 0.0;
-        if (fabs(e->motionZ) > 10.0) e->motionZ = 0.0;
-    }
-    if (pos && pos->type == TAG_LIST && pos->count == 3) {
-        e->posX = pos->children[0]->v.d; e->posY = pos->children[1]->v.d; e->posZ = pos->children[2]->v.d;
-    }
+    /* Entity.readFromNBT reads all three lists unconditionally: what a compound leaves out (a summoned entity's
+     * {id} alone) is 0, whatever the constructor set (EntityLivingBase's random yaw) */
+    e->motionX = nbt_list_at(mot, 0, TAG_DOUBLE); e->motionY = nbt_list_at(mot, 1, TAG_DOUBLE); e->motionZ = nbt_list_at(mot, 2, TAG_DOUBLE);
+    if (fabs(e->motionX) > 10.0) e->motionX = 0.0;
+    if (fabs(e->motionY) > 10.0) e->motionY = 0.0;
+    if (fabs(e->motionZ) > 10.0) e->motionZ = 0.0;
+    e->posX = nbt_list_at(pos, 0, TAG_DOUBLE); e->posY = nbt_list_at(pos, 1, TAG_DOUBLE); e->posZ = nbt_list_at(pos, 2, TAG_DOUBLE);
     e->lastTickPosX = e->prevPosX = e->posX;
     e->lastTickPosY = e->prevPosY = e->posY;
     e->lastTickPosZ = e->prevPosZ = e->posZ;
-    if (rot && rot->type == TAG_LIST && rot->count == 2) {
-        e->rotationYaw = (float)rot->children[0]->v.d;
-        e->rotationPitch = (float)rot->children[1]->v.d;
-    }
+    e->rotationYaw = (float)nbt_list_at(rot, 0, TAG_FLOAT);
+    e->rotationPitch = (float)nbt_list_at(rot, 1, TAG_FLOAT);
     e->prevRotationYaw = e->rotationYaw;
     e->prevRotationPitch = e->rotationPitch;
     e->rotationYawHead = e->prevRotationYawHead = e->rotationYaw;

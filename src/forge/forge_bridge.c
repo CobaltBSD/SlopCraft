@@ -1305,6 +1305,16 @@ static int w_limit(int handle, int ordinal) {
     return r > 0 ? r : 64;
 }
 
+static jmethodID m_w_can_take;
+static int w_can_take(int handle, int ordinal) {
+    JNIEnv *env = fj_get_env();
+    jboolean r;
+    if (!env || !g_guis || !m_w_can_take) return 1;
+    r = (*env)->CallStaticBooleanMethod(env, g_guis, m_w_can_take, handle, ordinal);
+    if (fj_check(env, "Guis.windowCanTake")) return 1;
+    return r ? 1 : 0;
+}
+
 static int w_interact(int handle) {
     JNIEnv *env = fj_get_env();
     jboolean r;
@@ -1564,6 +1574,22 @@ static void c_slot(int handle, int index, const ItemStack *st) {
     if (b) (*env)->DeleteLocalRef(env, b);
 }
 
+static jmethodID m_c_slot_rule;
+static int c_slot_rule(int handle, int index, int op, const ItemStack *st) {
+    JNIEnv *env = fj_get_env();
+    jbyteArray a;
+    jint r;
+    int fallback = op == 1 ? 64 : 1;
+    if (!env || !g_guis || !m_c_slot_rule) return fallback;
+    a = st ? stack_bytes(env, st) : (*env)->NewByteArray(env, 0);
+    mods_lock_forge();
+    r = (*env)->CallStaticIntMethod(env, g_guis, m_c_slot_rule, handle, index, op, a);
+    mods_unlock();
+    if (a) (*env)->DeleteLocalRef(env, a);
+    if (fj_check(env, "Guis.clientSlotRule") || r < 0) return fallback;
+    return (int)r;
+}
+
 static void c_closed(int handle) {
     JNIEnv *env = fj_get_env();
     if (!env || !g_guis) return;
@@ -1594,6 +1620,12 @@ static int install_guis(JNIEnv *env) {
     SM(m_c_wheel, "clientWheel", "(IIII)V");
     SM(m_c_pauses, "clientPauses", "(I)Z");
 #undef SM
+    m_c_slot_rule = (*env)->GetStaticMethodID(env, g_guis, "clientSlotRule", "(III[B)I");
+    if (m_c_slot_rule) g_net_forge_gui_hooks.slot_rule = c_slot_rule;
+    else fj_check(env, "Guis.clientSlotRule");
+    m_w_can_take = (*env)->GetStaticMethodID(env, g_guis, "windowCanTake", "(II)Z");
+    if (m_w_can_take) g_sv_forge_window_hooks.can_take = w_can_take;
+    else fj_check(env, "Guis.windowCanTake");
     m_c_slot = (*env)->GetStaticMethodID(env, g_guis, "clientSlot", "(II[B)V");
     if (m_c_slot) g_net_forge_gui_hooks.slot = c_slot;
     else fj_check(env, "Guis.clientSlot");

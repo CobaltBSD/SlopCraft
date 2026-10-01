@@ -145,7 +145,11 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         mob nearest to it: an \java{EntityMob} as a husk, an \java{EntityAnimal} or \java{EntityCreature} as a cow, an
         \java{EntityFlying} as a vex, an ambient creature as a bat. The entity is named by its
         \texttt{entity.<name>.name} key, as Forge names it, and its capabilities (\java{AttachCapabilitiesEvent}) are
-        kept on it and saved with it.
+        kept on it and saved with it. \texttt{/summon} makes it as vanilla's \java{CommandSummon} makes every entity:
+        from the compound of its id and the command's tag, through \java{readFromNBT} (so its
+        \java{readEntityFromNBT} runs even with no tag --- a summoned Twilight Forest lich has no shields, as
+        under Forge), and \java{onInitialSpawn} only when no tag was given; a compound's missing \texttt{Pos},
+        \texttt{Motion} and \texttt{Rotation} are 0, as \java{Entity.readFromNBT} reads them.
   \item[Entities of their own kind] A class that extends \java{Entity} itself --- IndustrialCraft's dynamite,
         industrial TNT, nuke, mining-laser beam and boats --- is a kind of its own in the engine: its
         \java{onUpdate} runs on both sides, \java{World.spawnEntity} spawns it and the tracker sends it to the
@@ -482,19 +486,23 @@ On the server, \java{openGui} asks the mod's handler for its \java{Container}, a
 (\src{src/server\_window.c}, \texttt{GUI\_FORGE}) with the container's slots in the container's order --- which is the
 protocol's. The mod's own slots are mirrored from the inventories they belong to; the player's slots are the engine
 player's inventory. Clicks run through the engine's port of \java{Container.slotClick}, which every vanilla window
-uses, asking the mod's \java{Slot.isItemValid} and \java{getSlotStackLimit}; after each click the slots the click
+uses, asking the mod's \java{Slot.isItemValid}, \java{getSlotStackLimit} and \java{canTakeStack}; after each click the slots the click
 changed are written back into the mod's slots (a slot the mod's code filled meanwhile, an uncrafting table's grid from
 its input, is left as the mod made it), and every tick the container's \java{detectAndSendChanges} runs --- where a
 machine does its work --- and is read back, so what the mod's code changes reaches the player. A container that
 overrides \java{slotClick} (Twilight Forest's uncrafting table: its grids and its prices) has the click run by its own
-\java{slotClick}, with the engine's cursor stack as the player's. \java{canInteractWith} can close the
+\java{slotClick}, with the engine's cursor stack as the player's, and the window and the cursor are then sent to the
+client whole, since the client predicted the click without it (IndustrialCraft's tool box and other item containers,
+its Trade-O-Mat's ghost slots, its worktable). \java{canInteractWith} can close the
 window, and \java{onContainerClosed} runs when it closes. The client is told with FML's own \texttt{OpenGui} message
 (channel \texttt{FML}, discriminator 1), as Forge's server does. Stacks cross between C and Java as NBT, so an
 enchantment or a mod's own tag survives the trip.
 
 On the client, the message asks the mod's handler for its \java{GuiContainer}, whose container gives the slot
 positions and holds, as vanilla's client container does, what the window's slots hold (\java{putStackInSlot}), so a
-screen that draws from its container's slots draws what is there. The engine draws and clicks the slots; the mod's screen draws its background and foreground layers and its
+screen that draws from its container's slots draws what is there, and whose \java{Slot}s decide the client's
+prediction of a click as vanilla's client container's do (\java{isItemValid}, \java{getSlotStackLimit},
+\java{canTakeStack}: nothing is shown going into an output slot the server will refuse). The engine draws and clicks the slots; the mod's screen draws its background and foreground layers and its
 buttons, and then whatever else its own \java{drawScreen} draws after \java{super.drawScreen} (a text field, its
 tooltips). It has the first refusal on input, as a subclass has in vanilla: a click goes to its \java{mouseClicked}
 (where a \java{GuiTextField} takes the focus) before the slots, and a key to its \java{keyTyped}; a key that reaches
