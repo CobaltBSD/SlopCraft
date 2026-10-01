@@ -91,6 +91,7 @@ void sv_send_entity_status_self(ServerPlayer *sp, int status);
 void sv_send_time(ServerPlayer *sp, World *w);
 void sv_send_spawn_position(ServerPlayer *sp, World *w);
 void sv_send_game_state(ServerPlayer *sp, int reason, float value);
+uint32_t sv_identity_hash(void);   /* server_net.c: a System.identityHashCode-shaped value for a log line */
 void sv_send_world_border_init(ServerPlayer *sp);
 void sv_write_world_border(Buf *b, WorldBorder *wb, int action);   /* SPacketWorldBorder.writePacketData */
 void sv_world_border_changed(World *w, int what, double a, double v, int64_t l);   /* the overworld border's listeners */

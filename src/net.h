@@ -161,6 +161,7 @@ void      net_sock_set_blocking(NetSocket s, int blocking);
 NetSocket net_sock_listen(int *port);                                 /* 127.0.0.1, port 0 = pick a free one */
 NetSocket net_sock_listen_on(const char *ip, int *port);              /* NULL / "" = every interface (server-ip=) */
 int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* the peer's dotted-quad address */
+int       net_sock_peer_port(NetSocket s);                            /* the peer's port, 0 when unknown */
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
 int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
 
@@ -301,7 +302,10 @@ int  net_conn_flush(NetConn *c);                               /* 0 ok (maybe pa
 int  net_conn_flush_blocking(NetConn *c, int timeout_ms);
 /* 1: packet in *id / *body (valid until the next call), 0: need more data, -1: error or closed (c->error) */
 int  net_conn_recv(NetConn *c, int *id, PRead *body);
-void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]);
+void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]);   /* not once a reader runs (below) */
+/* NetworkManager.setCompressionThreshold: the threshold for what is sent from now on and what is decoded from now on
+ * (-1 off); safe while a reader thread decodes (net_conn_start_reader). Nothing for a pipe. */
+void net_conn_set_compression(NetConn *c, int threshold);
 
 /* ---- the loopback connection (NetworkManager.provideLocalClient / NetworkSystem.addLocalEndpoint) ----
  * Vanilla's single player does not use a socket. The client and the integrated server are joined by a Netty
@@ -339,8 +343,10 @@ void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
  * for the client's main thread. net_conn_start_reader gives a socket NetConn the same: a thread that reads, decrypts
  * and unframes everything that arrives, answers what io consumes (the keep-alive) straight back through the send
  * path, and queues every other packet, in order, for net_conn_recv on the main thread. read_timeout > 0 ends the
- * connection after that many seconds without a byte read (net_conn_recv then fails with timed_out set). Start it
- * only once the compression threshold and the cipher are settled - in PLAY - since the thread decodes with them.
+ * connection after that many seconds without a byte read (net_conn_recv then fails with timed_out set). The cipher
+ * must be settled before it starts (the thread owns the decrypting half); the compression threshold may change later
+ * only through net_conn_set_compression, and only where the peer cannot have compressed anything yet - the server
+ * switching it on before SPacketLoginSuccess, which is vanilla's order. io may be NULL.
  * Sends and flushes from either thread are serialised by the reader's send lock; the thread also drains what is
  * waiting to be written, so a send left half-written by a busy main thread still goes out. net_conn_close stops
  * and joins it. 0 ok, -1 when it could not start (the connection then stays as it was). */

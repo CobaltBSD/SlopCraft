@@ -346,6 +346,24 @@ next state; state 1 moves to status, state 2 to login, and anything else closes 
 \java{SPacketPong} with the client's own timestamp and closes. A second status request on one connection closes it,
 as vanilla's \texttt{handled} flag does. This is enough for the server to appear in a real client's server list.
 
+Every socket connection the server accepts gets vanilla's three time-outs. \java{ReadTimeoutHandler(30)}, first in
+\java{NetworkSystem}'s pipeline, applies in every state: the connection is read on a network thread of its own
+(\texttt{net\_conn\_start\_reader}, the same one the client uses), which measures the silence however long the server's
+ticks take, and closes the connection with \texttt{disconnect.timeout} after 30 seconds without a byte; a player is then
+logged as ``\textit{name} lost connection: Timed out'', a client still logging in as ``/127.0.0.1:54321 lost
+connection: Timed out'' --- \java{NetHandlerLoginServer.getConnectionInfo}: the remote address
+(\java{InetSocketAddress.toString}), and once \java{CPacketLoginStart} has named a profile, \java{GameProfile.toString}
+before it, \texttt{com.mojang.authlib.GameProfile@65b3120a[id=<null>,name=Steve,properties=\{\},legacy=false]
+(/127.0.0.1:54321)}, with the offline UUID as the id after \java{tryAcceptPlayer}. The hash after the \texttt{@} is
+the object's identity hash, different on every run of vanilla as well; it is drawn from HotSpot's own kind of
+generator. The integrated server's own connection prints as Netty's ephemeral local address,
+\texttt{local:E:4d86c726}, in these lines and in \java{PlayerList}'s ``\textit{name}[\textit{address}] logged in''. \java{NetHandlerLoginServer} drops a login that is not done after 600 ticks with
+\texttt{multiplayer.disconnect.slow\_login} (``Took too long to log in''), logging ``Disconnecting \dots'' and the
+handler's own ``lost connection'' line; and \java{NetHandlerPlayServer} drops a player whose keep-alive is still
+unanswered when the next one is due, 15 seconds on. The keep-alive answer is taken at the start of the next tick,
+before that test, so a long tick cannot make an answered keep-alive look missing. The integrated server's own pipe
+has no read time-out, as a LocalChannel has no handler for it.
+
 Offline UUIDs are \java{UUID.nameUUIDFromBytes}(\texttt{"OfflinePlayer:"} + name): MD5 with the version~3 and
 variant~2 bits forced, which \src{server\_net.c} implements directly. \src{tests/test\_server.c} drives all of
 this over a real socket and checks the MD5 against the RFC~1321 vectors.

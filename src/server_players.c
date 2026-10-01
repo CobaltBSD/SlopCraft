@@ -353,16 +353,15 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
 
 /* NetHandlerLoginServer.tryAcceptPlayer */
 void sv_accept_player(ServerConn *c) {
+    /* tryAcceptPlayer: getOfflineProfile makes a new GameProfile, with the id (the log lines print that one) */
+    if (!c->profile_complete) { c->profile_complete = 1; c->profile_hash = sv_identity_hash(); }
     char uuid_check[37];
     net_uuid_to_string(c->uuid, uuid_check);
     /* PlayerList.allowUserToConnect: banned-players.json, the whitelist, banned-ips.json and max-players
      * (server_commands.c, next to the lists it reads) */
     char *refusal = sv_allow_user_to_connect(c->name, uuid_check, c->ip);
     if (refusal) {
-        char *plain = net_text_format_json(refusal);
-        sv_log("Disconnecting %s (%s): %s", c->name, c->ip, plain ? plain : "");
-        free(plain);
-        sv_disconnect(c, refusal);
+        sv_disconnect(c, refusal);   /* NetHandlerLoginServer.disconnect logs "Disconnecting ..." */
         free(refusal);
         return;
     }
@@ -375,7 +374,7 @@ void sv_accept_player(ServerConn *c) {
         pw_varint(&b, g_server.compression_threshold);
         sv_send(c, LOGIN_S_COMPRESSION, &b);
         buf_free(&b);
-        c->conn.compression = g_server.compression_threshold;
+        net_conn_set_compression(&c->conn, g_server.compression_threshold);   /* before LoginSuccess goes out */
     }
     char uuid_str[37];
     net_uuid_to_string(c->uuid, uuid_str);

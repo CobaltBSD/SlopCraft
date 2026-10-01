@@ -44,7 +44,9 @@ static void sv_vlog(const char *level, const char *fmt, va_list ap) {
     char msg[1024];
     vsnprintf(msg, sizeof msg, fmt, ap);
     fprintf(stderr, "[%s] [Server thread/%s]: %s\n", stamp, level, msg);
+    if (g_sv_log_hook) g_sv_log_hook(msg);
 }
+void (*g_sv_log_hook)(const char *line);
 
 void sv_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); sv_vlog("INFO", fmt, ap); va_end(ap); }
 void sv_warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); sv_vlog("WARN", fmt, ap); va_end(ap); }
@@ -248,6 +250,35 @@ int sv_send(ServerConn *c, int id, const Buf *payload) {
     return net_conn_send(&c->conn, id, payload ? payload->data : NULL, payload ? payload->len : 0);
 }
 
+/* A Java object's System.identityHashCode, or a Netty channel's hashCode: per object and different on every run of
+ * vanilla too, so there is no value to match - only the shape. HotSpot's default generator is Marsaglia's
+ * xor-shift, masked to the 31 bits the object header keeps and never 0; the same here, seeded from the clock. Read
+ * on the server's thread, and by server_accept_local before that thread starts. */
+uint32_t sv_identity_hash(void) {
+    static uint32_t x, y = 842502087u, z = 0x8767u, w = 273326509u;
+    if (!x) x = (uint32_t)util_wall_millis() ^ (uint32_t)(net_time() * 1.0e6) ^ 0x2545F491u;
+    uint32_t h;
+    do {
+        uint32_t t = x ^ (x << 11);
+        x = y; y = z; z = w;
+        w = (w ^ (w >> 19)) ^ (t ^ (t >> 8));
+        h = w & 0x7FFFFFFFu;
+    } while (!h);
+    return h;
+}
+
+/* NetHandlerLoginServer.getConnectionInfo: String.valueOf(loginGameProfile) + " (" + getRemoteAddress() + ")" once
+ * LoginStart named a profile, else the address. GameProfile.toString is authlib 1.5.25's ToStringBuilder over id,
+ * name, properties and legacy in commons-lang3's DEFAULT_STYLE (checked against the real jars): id is <null> until
+ * tryAcceptPlayer swaps in the offline profile - a new object, so a new identity hash. */
+static void login_connection_info(const ServerConn *c, char *out, size_t n) {
+    if (!c->name[0]) { snprintf(out, n, "%s", c->addr); return; }
+    char id[40] = "<null>";
+    if (c->profile_complete) net_uuid_to_string(c->uuid, id);
+    snprintf(out, n, "com.mojang.authlib.GameProfile@%x[id=%s,name=%s,properties={},legacy=false] (%s)",
+             (unsigned)c->profile_hash, id, c->name, c->addr);
+}
+
 void sv_disconnect(ServerConn *c, const char *json_reason) {
     if (!c || c->conn.closed) return;
     {   /* the plain text of the reason, for the log line onDisconnect writes */
@@ -255,6 +286,11 @@ void sv_disconnect(ServerConn *c, const char *json_reason) {
         net_strip_formatting(text);
         snprintf(c->reason, sizeof c->reason, "%s", text);
         free(text);
+    }
+    if (c->state == SVC_LOGIN) {   /* NetHandlerLoginServer.disconnect */
+        char info[160];
+        login_connection_info(c, info, sizeof info);
+        sv_log("Disconnecting %s: %s", info, c->reason);
     }
     Buf b = {0};
     pw_string(&b, json_reason ? json_reason : "{\"text\":\"Disconnected\"}");
@@ -272,8 +308,14 @@ void sv_disconnect_tr(ServerConn *c, const char *key) {
 }
 
 static void conn_free(ServerConn *c) {
-    /* NetworkManager.handleDisconnection -> INetHandler.onDisconnect */
+    /* NetworkManager.handleDisconnection -> INetHandler.onDisconnect (the status and handshake handlers' say
+     * nothing) */
     if (c->player) sv_player_disconnected(c->player, c->reason[0] ? c->reason : "Disconnected");
+    else if (c->state == SVC_LOGIN) {
+        char info[160];
+        login_connection_info(c, info, sizeof info);
+        sv_log("%s lost connection: %s", info, c->reason[0] ? c->reason : "Disconnected");
+    }
     free(c->delayed);   /* a DELAY_ACCEPT player that never made it into the list */
     net_conn_close(&c->conn);
     free(c);
@@ -302,7 +344,15 @@ static void handle_handshake(ServerConn *c, int id, PRead *r) {
             const char *arg = VERSION_NAME;
             char *json = sv_translate_json(protocol < PROTOCOL_340 ? "multiplayer.disconnect.outdated_client"
                                                                   : "multiplayer.disconnect.outdated_server", 1, &arg);
-            sv_disconnect(c, json);
+            /* sent by the handshake handler itself (NetHandlerHandshakeTCP): no login handler was ever made, so
+             * neither its "Disconnecting" line nor its onDisconnect's */
+            c->state = SVC_HANDSHAKE;
+            Buf b = {0};
+            pw_string(&b, json);
+            sv_send(c, 0x00, &b);
+            buf_free(&b);
+            net_conn_flush_blocking(&c->conn, 200);
+            c->conn.closed = 1;
             free(json);
         }
     } else {
@@ -342,6 +392,7 @@ static void handle_login(ServerConn *c, int id, PRead *r) {
     pr_string(r, c->name, sizeof c->name, 16);
     if (r->err || !c->name[0]) { c->conn.closed = 1; return; }
     sv_offline_uuid(c->name, c->uuid);
+    c->profile_hash = sv_identity_hash();          /* packet.getProfile(): a GameProfile with no id yet */
     if (!g_server.g || !sv_world(0)) {
         /* the listening socket is up but no world is hosted (the tests drive the server like this) */
         sv_log("%s (%s) tried to join, but this server is not hosting a world", c->name, c->ip);
@@ -360,7 +411,18 @@ static void conn_poll(ServerConn *c) {
     for (;;) {
         int rc = net_conn_recv(&c->conn, &id, &body);
         if (rc <= 0) {
-            if (rc < 0) c->conn.closed = 1;
+            if (rc < 0) {
+                /* NetworkManager.exceptionCaught: a ReadTimeoutException closes the channel with disconnect.timeout */
+                if (c->conn.timed_out && !c->reason[0]) {
+                    char *json = sv_translate_json("disconnect.timeout", 0, NULL);
+                    char *text = net_text_format_json(json);
+                    net_strip_formatting(text);
+                    snprintf(c->reason, sizeof c->reason, "%s", text);
+                    free(text);
+                    free(json);
+                }
+                c->conn.closed = 1;
+            }
             return;
         }
         switch (c->state) {
@@ -389,7 +451,9 @@ int server_accept_local(NetConn *client, char *err, size_t errlen) {
     c->state = SVC_HANDSHAKE;
     c->login_state = SVL_HELLO;
     snprintf(c->ip, sizeof c->ip, "127.0.0.1");
-    snprintf(c->addr, sizeof c->addr, "local");
+    /* the server end's remote address is the client end's: Netty's ephemeral LocalAddress, "local:E" and the
+     * channel's hashCode as eight hex digits */
+    snprintf(c->addr, sizeof c->addr, "local:E:%08x", (unsigned)sv_identity_hash());
     c->last_read = net_time();
     g_server.conns[g_server.conn_count++] = c;
     return 0;
@@ -568,7 +632,13 @@ void server_network_tick(void) {
         c->login_state = SVL_HELLO;
         c->conn.compression = -1;
         net_sock_peer_ip(s, c->ip, sizeof c->ip);
-        snprintf(c->addr, sizeof c->addr, "/%s", c->ip);
+        snprintf(c->addr, sizeof c->addr, "/%s:%d", c->ip, net_sock_peer_port(s));   /* InetSocketAddress.toString */
+        /* NetworkSystem's child pipeline starts with ReadTimeoutHandler(30), in every state: the connection is read
+         * on a network thread of its own (net.h, net_conn_start_reader), which measures the silence however long a
+         * server tick takes and queues what arrives for conn_poll, in order. The integrated server's own pipe has
+         * no such handler, as a LocalChannel has none. */
+        if (net_conn_start_reader(&c->conn, NULL, 30.0) != 0)
+            sv_warn("no network thread for %s; it is read from the server thread", c->addr);
         g_server.conns[g_server.conn_count++] = c;
     }
     for (int i = 0; i < g_server.conn_count; i++) conn_poll(g_server.conns[i]);

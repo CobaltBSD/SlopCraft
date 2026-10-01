@@ -235,6 +235,13 @@ int net_sock_peer_ip(NetSocket s, char *out, size_t n) {
     return out[0] != 0;
 }
 
+int net_sock_peer_port(NetSocket s) {
+    struct sockaddr_in a;
+    socklen_t al = sizeof a;
+    if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
+    return ntohs(a.sin_port);
+}
+
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms) {
     if (wait_fd(RAW(listener), 0, timeout_ms) <= 0) return NET_INVALID_SOCKET;
     RawSock s = accept(RAW(listener), NULL, NULL);

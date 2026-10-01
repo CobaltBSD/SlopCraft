@@ -629,7 +629,7 @@ struct NetReader {
 
 static int sock_flush(NetConn *c);
 static int sock_send(NetConn *c, int id, const uint8_t *payload, size_t len);
-static int sock_decode(NetConn *c, Buf *frame, int *id, PRead *body);
+static int sock_decode(NetConn *c, Buf *frame, int compression, int *id, PRead *body);
 
 static void reader_fail(NetReader *r, const char *why, int timed_out) {
     net_mutex_lock(r->m);
@@ -664,12 +664,17 @@ static void reader_main(void *arg) {
             r->last_read = net_time();
         }
         /* every complete frame: answered here when io takes it, queued for the main thread otherwise. After an
-         * orderly close, what was read before it is still delivered. */
+         * orderly close, what was read before it is still delivered. The threshold is read after the bytes were:
+         * a server switches it on before it sends SPacketLoginSuccess, and the client compresses nothing before
+         * that arrives, so whatever was read now decodes with the threshold as it is now. */
+        net_mutex_lock(r->send_m);
+        int compression = c->compression;
+        net_mutex_unlock(r->send_m);
         int bad = 0;
         for (;;) {
             int id;
             PRead body;
-            int d = sock_decode(c, &r->frame, &id, &body);
+            int d = sock_decode(c, &r->frame, compression, &id, &body);
             if (d < 0) { char why[256]; snprintf(why, sizeof why, "%s", c->error); reader_fail(r, why, 0); bad = 1; break; }
             if (d == 0) break;
             Buf reply = {0};
@@ -767,6 +772,13 @@ void net_conn_close(NetConn *c) {
     c->closed = 1;
 }
 
+void net_conn_set_compression(NetConn *c, int threshold) {
+    if (c->pipe) return;      /* a LocalChannel never compresses */
+    if (c->reader) net_mutex_lock(c->reader->send_m);
+    c->compression = threshold < 0 ? -1 : threshold;
+    if (c->reader) net_mutex_unlock(c->reader->send_m);
+}
+
 void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]) {
     if (c->pipe) return;      /* a LocalChannel has no cipher in its pipeline */
     cfb8_init(&c->enc, secret, secret);
@@ -838,11 +850,11 @@ static int sock_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
 
 /* one packet out of the bytes already read into c->in, decoded into frame: 1 a packet, 0 an incomplete frame,
  * -1 a bad one (c->error) */
-static int sock_decode(NetConn *c, Buf *frame, int *id, PRead *body) {
+static int sock_decode(NetConn *c, Buf *frame, int compression, int *id, PRead *body) {
     size_t avail = c->in.len - c->in_pos;
     if (avail == 0) return 0;
     char err[200];
-    int r = net_unframe_packet(c->in.data + c->in_pos, avail, c->compression, frame, err, sizeof err);
+    int r = net_unframe_packet(c->in.data + c->in_pos, avail, compression, frame, err, sizeof err);
     if (r < 0) { snprintf(c->error, sizeof c->error, "%s", err); return -1; }
     if (r == 0) return 0;
     c->in_pos += (size_t)r;

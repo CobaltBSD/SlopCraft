@@ -221,7 +221,11 @@ int server_advancement_announce(Entity *player, const char *key, const char *tit
 typedef struct ServerConn {
     NetConn conn;
     int state;                 /* SVC_* */
-    char addr[80];             /* SocketAddress.toString(): "/127.0.0.1:54321" */
+    char addr[80];             /* NetworkManager.getRemoteAddress().toString(): "/127.0.0.1:54321" for a socket
+                                * (InetSocketAddress), "local:E:1a2b3c4d" for the pipe (Netty's ephemeral
+                                * LocalAddress of the client's end) */
+    uint32_t profile_hash;     /* the login GameProfile's System.identityHashCode (sv_identity_hash) */
+    int profile_complete;      /* tryAcceptPlayer replaced it with the offline profile, which has the UUID */
     char ip[64];               /* EntityPlayerMP.getPlayerIP */
     int first_read_done;       /* LegacyPingHandler only looks at the first read */
     int status_handled;        /* NetHandlerStatusServer.handled */
@@ -231,7 +235,7 @@ typedef struct ServerConn {
     uint8_t uuid[16];
     ServerPlayer *delayed;     /* DELAY_ACCEPT: the new player waiting for the old one to leave */
     ServerPlayer *player;      /* SVC_PLAY */
-    double last_read;          /* ReadTimeoutHandler(30) */
+    double last_read;          /* unused: ReadTimeoutHandler(30) is measured by the connection's reader thread */
     int closing;               /* a disconnect packet was queued: flush, then close */
     double close_deadline;
     int dead;                  /* closed; removed by the network tick */
@@ -517,6 +521,7 @@ void sv_disconnect(ServerConn *c, const char *json_reason);   /* SPacketDisconne
 void sv_disconnect_tr(ServerConn *c, const char *key);        /* TextComponentTranslation(key) */
 int  sv_send(ServerConn *c, int id, const Buf *payload);       /* 0 ok */
 void sv_log(const char *fmt, ...);                             /* "[HH:MM:SS] [Server thread/INFO]: ..." */
+extern void (*g_sv_log_hook)(const char *line);                /* every log line's message as well (tests) */
 void sv_warn(const char *fmt, ...);
 /* UUID.nameUUIDFromBytes("OfflinePlayer:" + name) */
 void sv_offline_uuid(const char *name, uint8_t out[16]);

@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
 void player_open_sign_editor(Entity *player, int x, int y, int z);            /* glue.c */
@@ -74,9 +75,22 @@ static int fake_mod_command(const char *name, const char *sender, Entity *who, W
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s  %s\n", __FILE__, __LINE__, #c, what); fails++; } } while (0)
 
-/* the server is polled by hand here; a real run does it once per tick from server_tick_pre */
+/* the server is polled by hand here; a real run does it once per tick from server_tick_pre. A remote connection is
+ * read on a network thread of its own (ReadTimeoutHandler's, server_net.c), so a poll only sees what that thread has
+ * decoded: each one is given a few milliseconds of wall time. */
 static void pump(int times) {
-    for (int i = 0; i < times; i++) server_network_tick();
+    for (int i = 0; i < times; i++) { server_network_tick(); net_sleep_ms(5); }
+}
+
+/* polls until the first connection is in state, or two seconds have gone */
+static int pump_for_state(int state) {
+    double end = net_time() + 2.0;
+    for (;;) {
+        server_network_tick();
+        if (g_server.conn_count == 1 && g_server.conns[0]->state == state) return 1;
+        if (net_time() >= end) return 0;
+        net_sleep_ms(5);
+    }
 }
 
 /* accept(2) happens in the OS, not in our tick, so a fixed number of ticks is a race: on a loaded machine the
@@ -189,8 +203,7 @@ static void test_status_ping(void) {
     pw_varint(&hs, 1);
     client_send(s, 0x00, &hs);
     buf_free(&hs);
-    pump(4);
-    CHECK(g_server.conn_count == 1 && g_server.conns[0]->state == SVC_STATUS, "handshake moved to STATUS");
+    CHECK(pump_for_state(SVC_STATUS), "handshake moved to STATUS");
 
     /* C->S request -> S->C response JSON */
     client_send(s, 0x00, NULL);
@@ -251,8 +264,7 @@ static void test_login_refused(void) {
     pw_varint(&hs, 2);
     client_send(s, 0x00, &hs);
     buf_free(&hs);
-    pump(4);
-    CHECK(g_server.conn_count == 1 && g_server.conns[0]->state == SVC_LOGIN, "handshake moved to LOGIN");
+    CHECK(pump_for_state(SVC_LOGIN), "handshake moved to LOGIN");
     Buf start = {0};
     pw_string(&start, "Steve");
     client_send(s, 0x00, &start);
@@ -999,7 +1011,9 @@ static int fc_reconnect(FakeClient *fc, int local, const char *name) {
     Buf st = {0};
     pw_string(&st, name);
     fc_send(fc, 0x00, &st);
-    fc_pump(fc, 60);
+    /* a socket is read on the server's network thread: wait for the login in wall time as well as in ticks */
+    for (int i = 0; i < 400 && !fc->in_play; i++) { fc_pump(fc, 1); if (!local) net_sleep_ms(5); }
+    fc_pump(fc, local ? 60 : 20);
     if (!fc->in_play) return 0;
     Buf cb = {0};
     pw_varint(&cb, fc->teleport_id);
@@ -3099,6 +3113,241 @@ static void test_world_border(void) {
     g_test_game.world = NULL;
 }
 
+/* ================================================================== the time-outs of a remote connection
+ * NetworkSystem puts ReadTimeoutHandler(30) on every socket connection, in every state, and it runs on the network
+ * thread: a client that sends nothing for 30 s is closed with disconnect.timeout however the server's ticks are
+ * going, and one that keeps talking is not, even across a 30-second gap in the ticks. NetHandlerPlayServer drops a
+ * player whose keep-alive is still unanswered when the next is due (15 s), and NetHandlerLoginServer one still logging
+ * in after 600 ticks. The integrated server's own pipe has no read time-out at all (test_play's host idles on it). */
+static char g_to_log[16][320];
+static int g_to_logs;
+static void timeouts_log_hook(const char *line) {
+    if (strstr(line, "lost connection") || strstr(line, "Disconnecting") || strstr(line, "logged in with"))
+        snprintf(g_to_log[g_to_logs++ % 16], sizeof g_to_log[0], "%s", line);
+}
+static int timeouts_logged(const char *what) {
+    for (int i = 0; i < 16 && i < g_to_logs; i++) if (strstr(g_to_log[i], what)) return 1;
+    return 0;
+}
+
+/* the shape of a log line with Java's variable parts in it: in pat, '#' matches one or more hex digits (an
+ * identity hash), '%' one or more decimal digits (a port); everything else literally, and the line must end there */
+static int shape_match(const char *line, const char *pat) {
+    while (*pat) {
+        if (*pat == '#' || *pat == '%') {
+            int n = 0;
+            while (*pat == '#' ? isxdigit((unsigned char)*line) : isdigit((unsigned char)*line)) { line++; n++; }
+            if (!n) return 0;
+            pat++;
+        } else if (*pat++ != *line++) return 0;
+    }
+    return *line == 0;
+}
+static int timeouts_logged_shape(const char *pat) {
+    for (int i = 0; i < 16 && i < g_to_logs; i++) if (shape_match(g_to_log[i], pat)) return 1;
+    return 0;
+}
+
+static int fc_join_socket(FakeClient *fc, const char *name) {
+    char err[256];
+    memset(fc, 0, sizeof *fc);
+    NetSocket s = net_sock_connect("127.0.0.1", g_server.port, 2000, err, sizeof err);
+    if (s == NET_INVALID_SOCKET) return 0;
+    net_sock_set_blocking(s, 0);
+    net_conn_init(&fc->conn, s);
+    fc->conn.compression = -1;
+    Buf hs = {0};
+    pw_varint(&hs, 340);
+    pw_string(&hs, "127.0.0.1");
+    pw_i16(&hs, g_server.port);
+    pw_varint(&hs, 2);
+    fc_send(fc, 0x00, &hs);
+    Buf st = {0};
+    pw_string(&st, name);
+    fc_send(fc, 0x00, &st);
+    /* the server reads a socket on a network thread now, so give it wall time as well as ticks */
+    for (int i = 0; i < 400 && !fc->in_play; i++) { fc_pump(fc, 1); net_sleep_ms(5); }
+    if (!fc->in_play) return 0;
+    Buf cb = {0};
+    pw_varint(&cb, fc->teleport_id);
+    fc_send(fc, CP_CONFIRM_TELEPORT, &cb);
+    for (int i = 0; i < 6; i++) { fc_pump(fc, 1); net_sleep_ms(5); }
+    return 1;
+}
+
+/* reads (and answers the keep-alives of, when answer is set) without ticking the server */
+static void fc_drain(FakeClient *fc, int answer) {
+    int id;
+    PRead body;
+    while (net_conn_recv(&fc->conn, &id, &body) > 0) {
+        if (id == SP_KEEP_ALIVE && answer) answer_keepalive(&fc->conn, body);
+        fc_read_play(fc, id, &body);
+    }
+    net_conn_flush(&fc->conn);
+}
+
+static void fc_on_ground(FakeClient *fc) {   /* CPacketPlayer: the least a client says */
+    Buf b = {0};
+    pw_bool(&b, 1);
+    fc_send(fc, CP_PLAYER, &b);
+}
+
+static NetSocket raw_login_handshake(void) {
+    char err[256];
+    NetSocket s = net_sock_connect("127.0.0.1", g_server.port, 2000, err, sizeof err);
+    if (s == NET_INVALID_SOCKET) return s;
+    Buf frame = {0}, hs = {0};
+    pw_varint(&hs, 340);
+    pw_string(&hs, "127.0.0.1");
+    pw_i16(&hs, g_server.port);
+    pw_varint(&hs, 2);
+    net_frame_packet(&frame, -1, 0x00, hs.data, hs.len);
+    net_sock_send(s, frame.data, frame.len);
+    buf_free(&frame);
+    buf_free(&hs);
+    return s;
+}
+
+static void test_timeouts(void) {
+    const char *dir = "build/tmp/timeouttest";
+    WorldSettings ws = {0};
+    ws.seed = 99;
+    ws.game_type = 1;
+    ws.generator = "flat";
+    ws.generator_options = "";
+    dir_delete_tree(dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    char err[256];
+    CHECK(server_start_split(&g_test_game, dir, "timeouttest", &ws, err, sizeof err) == 0, "timeouts: server");
+    if (!server_is_running()) return;
+    World *w = sv_world(0);
+    w->read_only = 1;
+    sv_chunkmap_set_view(w, 3);
+    CHECK(server_publish_split(0, err, sizeof err) == 0, "timeouts: listening");
+    g_to_logs = 0;
+    g_sv_log_hook = timeouts_log_hook;
+
+    /* NetHandlerLoginServer: still logging in after 600 ticks (the ticks come fast here, so this is the login timer
+     * and not the read time-out) */
+    {
+        NetSocket s = raw_login_handshake();
+        CHECK(s != NET_INVALID_SOCKET, "timeouts: a client that only says hello");
+        int conns = g_server.conn_count;
+        ServerConn *hello = NULL;
+        for (int i = 0; i < 400 && !hello; i++) {
+            tick_server(1);
+            for (int k = 0; k < g_server.conn_count; k++)
+                if (g_server.conns[k]->state == SVC_LOGIN) hello = g_server.conns[k];
+            if (!hello) net_sleep_ms(5);
+        }
+        CHECK(hello && g_server.conn_count == conns + 1, "timeouts: it is in the connection list, logging in");
+        tick_server(598);
+        CHECK(g_server.conn_count == conns + 1, "timeouts: still there after 599 ticks");
+        tick_server(2);
+        CHECK(g_server.conn_count == conns, "timeouts: dropped after 600 ticks");
+        /* getConnectionInfo with no profile yet: the remote address, InetSocketAddress.toString */
+        CHECK(timeouts_logged_shape("Disconnecting /127.0.0.1:%: Took too long to log in"), "timeouts: NetHandlerLoginServer.disconnect's line");
+        CHECK(timeouts_logged_shape("/127.0.0.1:% lost connection: Took too long to log in"), "timeouts: and onDisconnect's");
+        net_sock_close(s);
+    }
+
+    /* ReadTimeoutHandler, measured off the server thread: no tick at all for 31 s. The silent client is gone at
+     * the first tick after; the one that kept sending stays, and its keep-alives go on. */
+    /* a refused login: tryAcceptPlayer has made the offline profile (with its id) before allowUserToConnect, and
+     * getConnectionInfo prints it with GameProfile.toString and the address with its port */
+    {
+        g_to_logs = 0;
+        g_server.whitelist_enforced = 1;
+        NetSocket s = raw_login_handshake();
+        Buf frame = {0}, st = {0};
+        pw_string(&st, "Stranger");
+        net_frame_packet(&frame, -1, 0x00, st.data, st.len);
+        net_sock_send(s, frame.data, frame.len);
+        buf_free(&frame);
+        buf_free(&st);
+        for (int i = 0; i < 400 && g_to_logs < 2; i++) { tick_server(1); net_sleep_ms(5); }
+        uint8_t u[16];
+        char uuid[37], want[320];
+        sv_offline_uuid("Stranger", u);
+        net_uuid_to_string(u, uuid);
+        /* the reason as the server words it (the test has no language file: the key, a real run the English) */
+        char *rj = sv_translate_json("multiplayer.disconnect.not_whitelisted", 0, NULL);
+        char *why = net_text_format_json(rj);
+        net_strip_formatting(why);
+        snprintf(want, sizeof want, "Disconnecting com.mojang.authlib.GameProfile@#[id=%s,name=Stranger,properties={},legacy=false] "
+                 "(/127.0.0.1:%%): %s", uuid, why);
+        CHECK(timeouts_logged_shape(want), "timeouts: Disconnecting <GameProfile> (<address>): <reason>");
+        snprintf(want, sizeof want, "com.mojang.authlib.GameProfile@#[id=%s,name=Stranger,properties={},legacy=false] "
+                 "(/127.0.0.1:%%) lost connection: %s", uuid, why);
+        free(rj);
+        free(why);
+        CHECK(timeouts_logged_shape(want), "timeouts: <GameProfile> (<address>) lost connection: <reason>");
+        if (g_to_logs < 2) for (int i = 0; i < g_to_logs; i++) fprintf(stderr, "logged: %s\n", g_to_log[i]);
+        g_server.whitelist_enforced = 0;
+        net_sock_close(s);
+    }
+
+    static FakeClient talker;
+    g_to_logs = 0;
+    CHECK(fc_join_socket(&talker, "Talker"), "timeouts: Talker joined over a socket");
+    {   /* PlayerList.initializeConnectionToPlayer: name[remote address] */
+        int found = 0;
+        for (int i = 0; i < 16 && i < g_to_logs; i++) {
+            const char *l = g_to_log[i];
+            if (strncmp(l, "Talker[/127.0.0.1:", 18)) continue;
+            l += 18;
+            while (isdigit((unsigned char)*l)) l++;
+            found |= !strncmp(l, "] logged in with entity id ", 27);
+        }
+        CHECK(found, "timeouts: PlayerList's logged-in line names the address with its port");
+    }
+    NetSocket silent = raw_login_handshake();
+    CHECK(silent != NET_INVALID_SOCKET, "timeouts: a silent client");
+    tick_server(2);
+    int conns = g_server.conn_count;
+    g_to_logs = 0;
+    double t0 = net_time();
+    while (net_time() - t0 < 31.0) {
+        fc_on_ground(&talker);
+        for (int i = 0; i < 10; i++) { fc_drain(&talker, 1); net_sleep_ms(100); }
+    }
+    CHECK(g_server.conn_count == conns, "timeouts: nothing is dropped while the server is not ticking");
+    tick_server(1);
+    CHECK(g_server.conn_count == conns - 1, "timeouts: the silent connection went at the next tick");
+    CHECK(timeouts_logged_shape("/127.0.0.1:% lost connection: Timed out"), "timeouts: lost connection: Timed out");
+    CHECK(sv_player_by_name("Talker") != NULL, "timeouts: the talking player is still there");
+    net_sock_close(silent);
+
+    /* NetHandlerPlayServer's keep-alive: Quiet sends a position every second (so the read time-out never fires)
+     * but answers no keep-alive: the second one, 15 s after the first, finds it pending and drops it with
+     * disconnect.timeout. Talker answers and stays. */
+    static FakeClient quiet;
+    CHECK(fc_join_socket(&quiet, "Quiet"), "timeouts: Quiet joined");
+    g_to_logs = 0;
+    t0 = net_time();
+    double kicked_at = 0, said = 0;
+    while (net_time() - t0 < 40.0 && !kicked_at) {
+        tick_server(1);
+        fc_drain(&talker, 1);
+        fc_drain(&quiet, 0);
+        if (net_time() - said >= 1.0) { said = net_time(); fc_on_ground(&talker); fc_on_ground(&quiet); }
+        if (!sv_player_by_name("Quiet")) kicked_at = net_time() - t0;
+        net_sleep_ms(50);
+    }
+    CHECK(kicked_at > 0, "timeouts: Quiet was dropped");
+    CHECK(kicked_at >= 15.0 && kicked_at <= 31.0, "timeouts: when its keep-alive was due again");
+    CHECK(timeouts_logged("Quiet lost connection: Timed out"), "timeouts: Quiet lost connection: Timed out");
+    CHECK(sv_player_by_name("Talker") != NULL, "timeouts: Talker, who answered, is still there");
+
+    g_sv_log_hook = NULL;
+    net_conn_close(&talker.conn);
+    net_conn_close(&quiet.conn);
+    tick_server(4);
+    server_stop();
+    g_test_game.world = NULL;
+}
+
 /* ================================================================== server.properties (server_props.c) */
 #define PROPS_DIR "build/tmp/srvcfg"
 
@@ -3560,6 +3809,7 @@ int main(void) {
     test_host_player();
     test_console();
     test_world_border();
+    test_timeouts();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");
     return fails ? 1 : 0;
 }
