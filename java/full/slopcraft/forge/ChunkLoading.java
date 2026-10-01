@@ -30,13 +30,23 @@ public final class ChunkLoading {
     public static synchronized void start() {
         if (started) return;
         started = true;
+        config();
+        MinecraftForge.EVENT_BUS.register(new ChunkLoading.Listener());
+    }
+
+    private static boolean configured;
+
+    /** ForgeModContainer.preInit's part: the configuration, before the mods' own preInit (a mod adds its category to
+     *  forgeChunkLoading.cfg there: SecurityCraft) */
+    public static synchronized void config() {
+        if (configured) return;
+        configured = true;
         try {
             call("captureConfig", new Class<?>[] {java.io.File.class}, Host.configDir());
             call("loadConfiguration", new Class<?>[0]);
         } catch (Throwable t) {
             Host.log(1, "forge: ForgeChunkManager's configuration: " + t);
         }
-        MinecraftForge.EVENT_BUS.register(new ChunkLoading.Listener());
     }
 
     private static Object call(String name, Class<?>[] types, Object... args) throws ReflectiveOperationException {

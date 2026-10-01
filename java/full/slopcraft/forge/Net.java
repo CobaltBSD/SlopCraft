@@ -95,6 +95,7 @@ public final class Net {
         } else {
             pkt.setDispatcher(NetworkDispatcher.sc_client());
             handler = clientHandler();
+            Events.syncClient();
         }
         // the side the packet is handled on is the logical side too (getEffectiveSide), which is what a mod's
         // handler asks to know which player to use

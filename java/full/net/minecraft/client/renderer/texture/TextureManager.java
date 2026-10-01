@@ -11,6 +11,8 @@ public class TextureManager implements ITickable, net.minecraft.client.resources
 
     public void bindTexture(ResourceLocation resource) {
         if (resource == null) return;
+        // as vanilla's: a resource bound for the first time is a SimpleTexture of it from then on (getTexture)
+        if (!textures.containsKey(resource) && !resource.equals(TextureMap.LOCATION_BLOCKS_TEXTURE)) textures.put(resource, new SimpleTexture(resource));
         if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.bind(resource.toString());
         else slopcraft.forge.client.Draw.bind(resource.toString());
     }
@@ -19,16 +21,43 @@ public class TextureManager implements ITickable, net.minecraft.client.resources
 
     private final java.util.Map<ResourceLocation, ITextureObject> textures = new java.util.concurrent.ConcurrentHashMap<>();
 
-    public ITextureObject getTexture(ResourceLocation textureLocation) { return textureLocation == null ? null : textures.get(textureLocation); }
+    /** the texture object of a resource: the block atlas is the game's TextureMap (JEI sets its blur on it) */
+    public ITextureObject getTexture(ResourceLocation textureLocation) {
+        if (textureLocation == null) return null;
+        ITextureObject t = textures.get(textureLocation);
+        if (t == null && textureLocation.equals(TextureMap.LOCATION_BLOCKS_TEXTURE)) return slopcraft.forge.client.Models.textureMap();
+        return t;
+    }
 
-    /** the engine loads the pixels; this remembers the object and names it, for its GL id */
+    /** the engine loads a file's pixels itself; this remembers the object and names it, for its GL id. A texture
+     *  the mod makes is the mod's to fill: a DynamicTexture's pixels go up under this name, and a TextureMap of the
+     *  mod's own (not the block atlas) is stitched from the sprites it registers (slopcraft.forge.client.Textures) */
     public boolean loadTexture(ResourceLocation textureLocation, ITextureObject textureObj) {
         if (textureLocation == null || textureObj == null) return false;
+        textures.put(textureLocation, textureObj);
+        if (textureObj instanceof DynamicTexture) {
+            DynamicTexture d = (DynamicTexture) textureObj;
+            if (!textureLocation.toString().equals(d.sc_name)) d.sc_rename(textureLocation.toString());   // its id binds this name now
+            return true;
+        }
+        if (textureObj instanceof TextureMap && !textureLocation.equals(TextureMap.LOCATION_BLOCKS_TEXTURE)) {
+            TextureMap map = (TextureMap) textureObj;
+            map.sc_name = textureLocation.toString();
+            map.getGlTextureId();
+            slopcraft.forge.client.Textures.stitch(map, textureLocation.toString(), slopcraft.forge.client.SCResourceManager.INSTANCE);
+            return true;
+        }
         if (textureObj instanceof AbstractTexture && ((AbstractTexture) textureObj).sc_name == null)
             ((AbstractTexture) textureObj).sc_name = textureLocation.toString();
-        textures.put(textureLocation, textureObj);
         return true;
     }
+
+    /** a texture that ticks (an animated map of the mod's own): loaded as any other */
+    public boolean loadTickableTexture(ResourceLocation textureLocation, ITickableTextureObject textureObj) {
+        return loadTexture(textureLocation, textureObj);
+    }
+
+    public void onResourceManagerReload(IResourceManager resourceManager) {}
 
     public void deleteTexture(ResourceLocation textureLocation) { if (textureLocation != null) textures.remove(textureLocation); }
 
@@ -40,12 +69,7 @@ public class TextureManager implements ITickable, net.minecraft.client.resources
         n = n == null ? 1 : n + 1;
         sc_dynamicCounters.put(name, n);
         ResourceLocation rl = new ResourceLocation(String.format("dynamic/%s_%d", name, n));
-        if (texture != null) texture.sc_rename(rl.toString());
         loadTexture(rl, texture);
         return rl;
-    }
-
-    public boolean loadTickableTexture(ResourceLocation textureLocation, ITickableTextureObject textureObj) {
-        return loadTexture(textureLocation, textureObj);
     }
 }

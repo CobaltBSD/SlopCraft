@@ -40,6 +40,27 @@ public class TextureUtil {
         net.minecraft.client.renderer.GlStateManager.bindTexture(textureId);
     }
 
+    /** GlStateManager.bindTexture: the texture GL's own calls on "the bound texture" mean (slopcraft.forge.client.GLTextures) */
+    public static void sc_bound(int textureId) { bound = textureId; }
+
+    /** GL11.glTexImage2D: the bound texture made w x h, with the pixels (ARGB) when there are any */
+    public static void sc_image(int w, int h, int[] argb) {
+        int id = bound;
+        if (id < 0) return;
+        SIZE.put(id, new int[] {w, h});
+        PIXELS.put(id, argb != null && argb.length == w * h ? argb : new int[w * h]);
+        push(id);
+    }
+
+    /** GL11.glTexSubImage2D: a rectangle of the bound texture */
+    public static void sc_subImage(int x, int y, int w, int h, int[] argb) { if (bound >= 0) put(bound, argb, w, h, x, y); }
+
+    /** the bound texture's width (0) or height (1), 0 for none */
+    public static int sc_size(int which) {
+        int[] s = bound < 0 ? null : SIZE.get(bound);
+        return s == null ? 0 : s[which];
+    }
+
     public static void allocateTexture(int textureId, int width, int height) { allocateTextureImpl(textureId, 0, width, height); }
 
     public static void allocateTextureImpl(int glTextureId, int mipmapLevels, int width, int height) {

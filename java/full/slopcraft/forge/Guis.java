@@ -477,21 +477,149 @@ public final class Guis {
     /** one layer of a frame: 0 the background (and a GuiContainer's buttons, as drawScreen draws them before the
      *  slots), 1 the foreground, drawn translated to the container's corner. {int[] ops, String[] strings} */
     public static Object[] clientDraw(int handle, int layer, int mx, int my, float partial) {
+        slopcraft.forge.client.Textures.flush();   // the mod's own textures, on the thread that draws
+        Minecraft.getMinecraft().sc_display();
         GuiScreen s = SCREENS.get(handle);
         GuiOps.begin();
         try {
+            // ForgeHooksClient.drawScreen's DrawScreenEvent.Pre and Post around the whole of drawScreen (an overlay
+            // like JEI's item list draws in Post), and a container's BackgroundDrawnEvent after the engine's shade
             if (s instanceof GuiContainer) {
                 GuiContainer g = (GuiContainer) s;
-                if (layer == 0) { g.sc_background(partial, mx, my); g.sc_buttons(mx, my, partial); }
+                if (layer == 0) {
+                    post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Pre(s, mx, my, partial));
+                    post(new net.minecraftforge.client.event.GuiScreenEvent.BackgroundDrawnEvent(s));
+                    g.sc_background(partial, mx, my);
+                    g.sc_buttons(mx, my, partial);
+                }
                 else if (layer == 1) g.sc_foreground(mx, my);
-                else g.sc_post(mx, my, partial);
+                else {
+                    g.sc_post(mx, my, partial);
+                    post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Post(s, mx, my, partial));
+                }
             } else if (s != null && layer == 0) {
-                s.drawScreen(mx, my, partial);
+                if (!post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Pre(s, mx, my, partial)))
+                    s.drawScreen(mx, my, partial);
+                post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Post(s, mx, my, partial));
             }
         } catch (Throwable t) {
             Host.log(1, "forge: " + s.getClass().getName() + " failed to draw: " + t);
         }
         return GuiOps.end();
+    }
+
+    private static boolean post(net.minecraftforge.fml.common.eventhandler.Event e) {
+        try { return net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(e); }
+        catch (Throwable t) { Host.log(1, "forge: " + e.getClass().getName() + ": " + t); return false; }
+    }
+
+    /* ================================================================== the engine's own screens' GuiScreenEvents
+     *
+     * The inventory, a chest, the pause menu are the engine's, drawn and clicked in C; to a mod they are vanilla's
+     * screens, and Forge posts its GuiScreenEvents for them as for any: InitGuiEvent when one opens or is resized
+     * (where a mod adds a button of its own to it), DrawScreenEvent and BackgroundDrawnEvent each frame (where an
+     * overlay like JEI's item list draws, beside a container), MouseInputEvent and KeyboardInputEvent before the
+     * screen gets its input (an overlay takes a click or a key that is its own), ActionPerformedEvent for a button.
+     * The screen a mod sees is an object of vanilla's class for it (GuiInventory, GuiChest, GuiIngameMenu, made
+     * without its constructor) standing where the engine's stands - its size, and a container's guiLeft, guiTop,
+     * xSize and ySize - with the buttons mods added; what mods draw is recorded and drawn over the engine's screen,
+     * and a button of theirs is clicked before the engine sees the click (src/game.c g_forge_screen_event_hook). */
+    private static GuiScreen engineView;
+    private static String engineName;
+
+    private static GuiScreen engineView(String name, int[] geom, int width, int height, boolean open) {
+        if (name == null) return null;
+        if (open || engineView == null || !name.equals(engineName)) {
+            GuiScreen t = token(name);
+            if (t == null) { engineView = null; engineName = null; return null; }
+            engineView = t;
+            engineName = name;
+            open = true;
+        }
+        Minecraft m = Minecraft.getMinecraft();
+        engineView.sc_engineView(m, width, height);
+        if (engineView instanceof GuiContainer && geom != null && geom.length >= 4)
+            ((GuiContainer) engineView).sc_engineGeometry(geom[0], geom[1], geom[2], geom[3]);
+        if (open) {
+            List<net.minecraft.client.gui.GuiButton> buttons = engineView.sc_buttonList();
+            buttons.clear();
+            post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Pre(engineView, buttons));
+            post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Post(engineView, buttons));
+        }
+        return engineView;
+    }
+
+    /** an engine screen was drawn: what the mods draw over it, as GuiOps recorded it ({ops, strings}), or null */
+    public static Object[] engineScreenDraw(String name, int[] geom, int width, int height, int mx, int my, float partial) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        slopcraft.forge.client.Textures.flush();
+        Minecraft.getMinecraft().sc_display();
+        GuiOps.begin();
+        try {
+            GuiScreen s = engineView(name, geom, width, height, false);
+            if (s == null) return GuiOps.end();
+            post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Pre(s, mx, my, partial));
+            post(new net.minecraftforge.client.event.GuiScreenEvent.BackgroundDrawnEvent(s));
+            for (net.minecraft.client.gui.GuiButton b : new java.util.ArrayList<>(s.sc_buttonList())) b.drawButton(s.mc, mx, my, partial);
+            for (net.minecraft.client.gui.GuiLabel l : new java.util.ArrayList<>(s.sc_labelList())) l.drawLabel(s.mc, mx, my);
+            post(new net.minecraftforge.client.event.GuiScreenEvent.DrawScreenEvent.Post(s, mx, my, partial));
+        } catch (Throwable t) {
+            Host.log(1, "forge: drawing over " + name + ": " + t);
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+        return GuiOps.end();
+    }
+
+    /** what happened to an engine screen (game.h GSE_*): 0 opened or resized, 2 a press (a, b the point, c the
+     *  button), 3 a release, 4 a key (a the key, b the char), 5 the wheel (a notches), 6 closed. True when a mod
+     *  took the input, which the engine's screen then does not get. */
+    public static boolean engineScreenInput(String name, int what, int a, int b, int c, int[] geom, int width, int height) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try {
+            if (what == 6) { engineView = null; engineName = null; return false; }
+            GuiScreen s = engineView(name, geom, width, height, what == 0);
+            if (s == null || what == 0) return false;
+            if (what == 4) {
+                org.lwjgl.input.Keyboard.sc_event((char) b, a, true);
+                if (post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Pre(s))) return true;
+                post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Post(s));
+                return false;
+            }
+            int x = what == 5 ? -1 : a, y = what == 5 ? -1 : b;
+            if (what == 5) { int[] st = Engine.mouse(); x = 0; y = 0; if (st != null && st.length >= 5) { mouseAt(s, st); x = sx; y = sy; } }
+            mouseEvent(s, what == 5 ? -1 : c, what == 2, x, y, what == 5 ? Integer.signum(a) * 120 : 0);
+            if (post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Pre(s))) return true;
+            if (what == 2 && c == 0) {
+                for (net.minecraft.client.gui.GuiButton bt : new java.util.ArrayList<>(s.sc_buttonList())) {
+                    if (!bt.mousePressed(s.mc, x, y)) continue;
+                    net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
+                        new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(s, bt, s.sc_buttonList());
+                    if (!post(pre)) {
+                        pre.getButton().playPressSound(s.mc.getSoundHandler());
+                        post(new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Post(s, pre.getButton(), s.sc_buttonList()));
+                    }
+                    return true;
+                }
+            }
+            post(new net.minecraftforge.client.event.GuiScreenEvent.MouseInputEvent.Post(s));
+            return false;
+        } catch (Throwable t) {
+            Host.log(1, "forge: input on " + name + ": " + t);
+            return false;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    private static int sx, sy;
+    /** the pointer in a screen's scaled coordinates, from the engine's {x, y from the bottom, buttons, width, height} */
+    private static void mouseAt(GuiScreen s, int[] st) {
+        int dw = Math.max(1, st[3]), dh = Math.max(1, st[4]);
+        sx = st[0] * s.width / dw;
+        sy = s.height - st[1] * s.height / dh - 1;
     }
 
     /** LWJGL's Mouse event for a point of the scaled screen: in window pixels from the bottom, rounded so that

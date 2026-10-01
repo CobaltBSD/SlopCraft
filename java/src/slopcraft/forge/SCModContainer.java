@@ -9,7 +9,22 @@ import net.minecraftforge.fml.common.event.FMLEvent;
 import net.minecraftforge.fml.common.versioning.ArtifactVersion;
 import net.minecraftforge.fml.common.versioning.DefaultArtifactVersion;
 
-public final class SCModContainer implements ModContainer {
+public final class SCModContainer extends FMLModContainer {
+    /** FML's own per-mod Guava bus, under the name FML gives it: a mod may register lifecycle listeners of its own on
+     *  it by reflection (Mantle's Pulsar: getClass().getDeclaredField("eventBus")), and every FML event the mod's
+     *  handlers get is posted on it after them, as FMLModContainer's handleModStateEvent is its first subscriber.
+     *  Made by reflection: the loader-only shim has no Guava to compile against. */
+    private final Object eventBus = guavaBus(this);
+    private static java.lang.reflect.Method busPost;
+
+    private static Object guavaBus(SCModContainer self) {
+        try {
+            Class<?> c = Class.forName("com.google.common.eventbus.EventBus");
+            if (busPost == null) busPost = c.getMethod("post", Object.class);
+            return c.getConstructor(String.class).newInstance("mod");
+        } catch (Throwable t) { return null; }
+    }
+
     final String modid;
     final String className;
     final File source;
@@ -22,6 +37,9 @@ public final class SCModContainer implements ModContainer {
     final List<Method> handlers = new ArrayList<>();
     public boolean disabled;
     public String error;
+    /** failures of the mod's code that did not disable it (Host.modError): how many, and the first */
+    public int errors;
+    public String firstError;
     int order;
 
     SCModContainer(String modid, String className, File source, ClassScanner.Annotation a) {
@@ -70,9 +88,17 @@ public final class SCModContainer implements ModContainer {
                 try {
                     m.invoke(instance, event);
                 } catch (Throwable t) {
+                    // the rest of this stage still runs, and so do the later ones: under Forge a failure here is a
+                    // crash, and what the mod did set up before it (its blocks, its items, its handlers) still works
                     Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
-                    Host.disableMod(this, "failed in " + event.getEventType(), c);
-                    return;
+                    Host.modError(this, "failed in " + event.getEventType() + " (" + m.getName() + ")", c);
+                }
+            }
+            if (eventBus != null && busPost != null) {
+                try { busPost.invoke(eventBus, event); }
+                catch (Throwable t) {
+                    Throwable c = t instanceof java.lang.reflect.InvocationTargetException ? t.getCause() : t;
+                    Host.modError(this, "a listener on its FML event bus failed in " + event.getEventType(), c);
                 }
             }
         } finally {

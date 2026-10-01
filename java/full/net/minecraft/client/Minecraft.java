@@ -58,24 +58,110 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
                 tf.setAccessible(true);
                 Object unsafe = tf.get(null);
                 Minecraft mc = (Minecraft) uc.getMethod("allocateInstance", Class.class).invoke(unsafe, Minecraft.class);
+                // each part on its own: one that cannot be made (a class a coremod's transformer broke) leaves its
+                // field null rather than the whole game object unavailable to every mod
+                instance = mc;
                 mc.renderEngine = new TextureManager(null);
                 mc.fontRenderer = new FontRenderer(null, null, mc.renderEngine, false);
                 mc.renderItem = new RenderItem(mc.renderEngine, null, null);
                 mc.defaultResourcePacks = new SCPackList();
-                mc.gameSettings = new net.minecraft.client.settings.GameSettings();
-                mc.effectRenderer = new net.minecraft.client.particle.ParticleManager(null, mc.renderEngine);
-                mc.renderGlobal = new net.minecraft.client.renderer.RenderGlobal(mc);
-                mc.entityRenderer = new net.minecraft.client.renderer.EntityRenderer(mc, null);
-                mc.itemRenderer = new net.minecraft.client.renderer.ItemRenderer(mc);
-                mc.ingameGUI = (net.minecraft.client.gui.GuiIngame) uc.getMethod("allocateInstance", Class.class).invoke(unsafe, net.minecraft.client.gui.GuiIngame.class);
-                mc.playerController = new net.minecraft.client.multiplayer.PlayerControllerMP(mc, null);
-                instance = mc;
+                try { mc.gameSettings = new net.minecraft.client.settings.GameSettings(); } catch (Throwable t) { part("gameSettings", t); }
+                try { mc.effectRenderer = new net.minecraft.client.particle.ParticleManager(null, mc.renderEngine); } catch (Throwable t) { part("effectRenderer", t); }
+                try { mc.renderGlobal = new net.minecraft.client.renderer.RenderGlobal(mc); } catch (Throwable t) { part("renderGlobal", t); }
+                try { mc.entityRenderer = new net.minecraft.client.renderer.EntityRenderer(mc, null); } catch (Throwable t) { part("entityRenderer", t); }
+                try { mc.itemRenderer = new net.minecraft.client.renderer.ItemRenderer(mc); } catch (Throwable t) { part("itemRenderer", t); }
+                try { mc.ingameGUI = slopcraft.forge.Reflect.allocate(net.minecraft.client.gui.GuiIngame.class); } catch (Throwable t) { part("ingameGUI", t); }
+                // vanilla's other public parts, which mods read as fields: a profiler that records nothing (vanilla's
+                // own, with profiling off), the game directory, the frame timer, the tick timer (whose partial tick
+                // the engine's frame sets), the controller and the mouse helper
+                mc.gameDir = slopcraft.forge.Host.gameDir();
+                try { mc.profiler = new net.minecraft.profiler.Profiler(); } catch (Throwable t) { part("profiler", t); }
+                try { mc.frameTimer = new net.minecraft.util.FrameTimer(); } catch (Throwable t) { part("frameTimer", t); }
+                try { mc.timer = new net.minecraft.util.Timer(20.0F); } catch (Throwable t) { part("timer", t); }
+                try { mc.playerController = new net.minecraft.client.multiplayer.PlayerControllerMP(mc, null); } catch (Throwable t) { part("playerController", t); }
+                try { mc.mouseHelper = new net.minecraft.util.MouseHelper(); } catch (Throwable t) { part("mouseHelper", t); }
+                mc.inGameHasFocus = true;
+                mc.renderChunksMany = true;
             } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException("cannot make the client's Minecraft", e);
             }
         }
         return instance;
     }
+
+    private static void part(String what, Throwable t) { slopcraft.forge.Host.log(1, "forge: Minecraft." + what + " could not be made: " + t); }
+
+    public java.io.File gameDir;
+    public net.minecraft.profiler.Profiler profiler;
+    public net.minecraft.util.FrameTimer frameTimer;
+    /** private in vanilla; mods read it by reflection (field_71428_T) for the frame's partial tick */
+    private net.minecraft.util.Timer timer;
+    public net.minecraft.client.multiplayer.PlayerControllerMP playerController;
+    public net.minecraft.util.MouseHelper mouseHelper;
+    public boolean inGameHasFocus;
+    public boolean renderChunksMany;
+    /** what the crosshair is on, refreshed every client tick (sc_tick) as vanilla's EntityRenderer.getMouseOver does */
+    public net.minecraft.util.math.RayTraceResult objectMouseOver;
+    public net.minecraft.entity.Entity pointedEntity;
+
+    /** the engine's frame: the partial tick into the timer mods read */
+    public void sc_frame(float partial) { if (timer != null) timer.renderPartialTicks = partial; sc_display(); }
+
+    /** displayWidth / displayHeight, the window's size in pixels, as the engine has it now: a mod divides by them
+     *  (Forge's own BackgroundDrawnEvent does, for the pointer), so they are never 0 */
+    public void sc_display() {
+        int[] s = slopcraft.forge.Engine.mouse();
+        if (s != null && s.length >= 5 && s[3] > 0 && s[4] > 0) { displayWidth = s[3]; displayHeight = s[4]; }
+        if (displayWidth <= 0) displayWidth = 854;
+        if (displayHeight <= 0) displayHeight = 480;
+    }
+
+    /** the client's tick (slopcraft.forge.Events): what the crosshair is on, by vanilla's rule - the nearest block
+     *  within the controller's reach, or a collidable entity in front of it */
+    public void sc_tick() {
+        net.minecraft.entity.Entity view = player;
+        if (view == null || world == null) { objectMouseOver = null; pointedEntity = null; return; }
+        try {
+            double reach = playerController != null ? playerController.getBlockReachDistance() : 4.5D;
+            net.minecraft.util.math.RayTraceResult hit = view.rayTrace(reach, 1.0F);
+            net.minecraft.util.math.Vec3d eye = view.getPositionEyes(1.0F), look = view.getLook(1.0F);
+            double best = hit != null ? hit.hitVec.distanceTo(eye) : reach;
+            net.minecraft.util.math.Vec3d end = eye.add(look.x * reach, look.y * reach, look.z * reach);
+            net.minecraft.entity.Entity pointed = null;
+            net.minecraft.util.math.Vec3d at = null;
+            for (net.minecraft.entity.Entity e : world.getEntitiesInAABBexcluding(view,
+                     view.getEntityBoundingBox().expand(look.x * reach, look.y * reach, look.z * reach).grow(1.0D),
+                     x -> x != null && x.canBeCollidedWith())) {
+                net.minecraft.util.math.AxisAlignedBB box = e.getEntityBoundingBox().grow(e.getCollisionBorderSize());
+                net.minecraft.util.math.RayTraceResult r = box.calculateIntercept(eye, end);
+                double d = box.contains(eye) ? 0.0D : r == null ? Double.MAX_VALUE : eye.distanceTo(r.hitVec);
+                if (d < best || (d == 0.0D && best == 0.0D)) { best = d; pointed = e; at = r == null ? eye : r.hitVec; }
+            }
+            if (pointed != null && (best < 3.0D || reach <= 3.0D || (playerController != null && playerController.extendedReach()))) {
+                objectMouseOver = new net.minecraft.util.math.RayTraceResult(pointed, at);
+                pointedEntity = pointed;
+            } else {
+                objectMouseOver = hit;
+                pointedEntity = null;
+            }
+        } catch (Throwable t) {
+            objectMouseOver = null;
+            pointedEntity = null;
+        }
+    }
+
+    public net.minecraft.util.FrameTimer getFrameTimer() { return frameTimer; }
+    public net.minecraft.profiler.Profiler sc_profiler() { return profiler; }
+    public static boolean isFancyGraphicsEnabled() { return true; }
+    public net.minecraft.entity.Entity sc_pointed() { return pointedEntity; }
+
+    /** the resource pack list: the folder is the game's own resourcepacks; the packs are the engine's choice */
+    private net.minecraft.client.resources.ResourcePackRepository sc_packs;
+    public net.minecraft.client.resources.ResourcePackRepository getResourcePackRepository() {
+        if (sc_packs == null) sc_packs = slopcraft.forge.Reflect.allocate(net.minecraft.client.resources.ResourcePackRepository.class);
+        return sc_packs;
+    }
+
 
     public TextureManager getTextureManager() { return renderEngine; }
     /** the camera is the player's own (the engine has no spectating camera a mod could set) */
@@ -96,6 +182,39 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
         return sc_itemColors;
     }
     public net.minecraft.client.resources.IResourceManager getResourceManager() { return slopcraft.forge.client.SCResourceManager.INSTANCE; }
+
+    /** vanilla's search trees (the creative search, the recipe book's), which a mod refills after changing items or
+     *  recipes (CraftTweaker): the items as vanilla lists them for the search tab; the engine's own screens search
+     *  their own way, and its recipe book has no RecipeList objects, so that tree is empty */
+    private net.minecraft.client.util.SearchTreeManager sc_searchTrees;
+    public synchronized net.minecraft.client.util.SearchTreeManager getSearchTreeManager() {
+        if (sc_searchTrees == null) populateSearchTreeManager();
+        return sc_searchTrees;
+    }
+    public synchronized void populateSearchTreeManager() {
+        net.minecraft.client.util.SearchTreeManager m = new net.minecraft.client.util.SearchTreeManager();
+        net.minecraft.client.util.SearchTree<net.minecraft.item.ItemStack> items = new net.minecraft.client.util.SearchTree<>(
+            stack -> {
+                java.util.List<String> out = new java.util.ArrayList<>();
+                try {
+                    for (String l : stack.getTooltip(null, net.minecraft.client.util.ITooltipFlag.TooltipFlags.NORMAL))
+                        out.add(net.minecraft.util.text.TextFormatting.getTextWithoutFormattingCodes(l).trim());
+                } catch (Throwable t) { out.add(stack.getDisplayName()); }
+                return out;
+            },
+            stack -> java.util.Collections.singleton(net.minecraft.item.Item.REGISTRY.getNameForObject(stack.getItem())));
+        net.minecraft.util.NonNullList<net.minecraft.item.ItemStack> list = net.minecraft.util.NonNullList.create();
+        for (net.minecraft.item.Item item : net.minecraft.item.Item.REGISTRY) {
+            try { item.getSubItems(net.minecraft.creativetab.CreativeTabs.SEARCH, list); } catch (Throwable t) { /* an item that cannot list itself */ }
+        }
+        for (net.minecraft.item.ItemStack s : list) items.add(s);
+        items.recalculate();
+        net.minecraft.client.util.SearchTree<net.minecraft.client.gui.recipebook.RecipeList> recipes = new net.minecraft.client.util.SearchTree<>(
+            r -> java.util.Collections.<String>emptyList(), r -> java.util.Collections.<net.minecraft.util.ResourceLocation>emptyList());
+        m.register(net.minecraft.client.util.SearchTreeManager.ITEMS, items);
+        m.register(net.minecraft.client.util.SearchTreeManager.RECIPES, recipes);
+        sc_searchTrees = m;
+    }
     /** Minecraft.refreshResources: while the mods load, the engine's own reload is still to come and only the mods'
      *  listeners run; afterwards the whole of it (languages, textures, sounds, the models), at the next tick, on the
      *  game thread, as F3+T does it - a mod adding a resource pack at run time (IndustrialCraft's addons) */

@@ -8,6 +8,8 @@ package net.minecraft.entity.passive;
 
 public class EntityVillager extends net.minecraft.entity.EntityAgeable
         implements net.minecraft.entity.INpc, net.minecraft.entity.IMerchant {
+    /* vanilla's logger, which its trade lists log through (access$000: a mod's career with a bad trade, Ice and Fire's) */
+    private static final org.apache.logging.log4j.Logger LOGGER = org.apache.logging.log4j.LogManager.getLogger();
     /* vanilla's data parameter and inventory, which vanilla's bodies of the rest of this class read */
     private static final net.minecraft.network.datasync.DataParameter<Integer> PROFESSION =
         net.minecraft.network.datasync.EntityDataManager.createKey(EntityVillager.class, net.minecraft.network.datasync.DataSerializers.VARINT);

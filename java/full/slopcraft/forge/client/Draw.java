@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import net.minecraft.client.Minecraft;
+import net.minecraftforge.client.event.RenderGameOverlayEvent.ElementType;
 import net.minecraft.entity.Entity;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.client.renderer.tileentity.TileEntitySpecialRenderer;
@@ -40,6 +41,7 @@ public final class Draw {
     static native double[] nViewPos(float partial);
     /** glGetFloatv(pname) of the engine's GL as it stands (the client thread, a context current): 16 values */
     static native float[] nGetFloat(int pname);
+    /** a mod's own texture's pixels into the engine (Textures) */
 
     private static boolean on;
     private static int[] ops = new int[1024];
@@ -49,6 +51,19 @@ public final class Draw {
     private static final List<String> strings = new ArrayList<>();
 
     public static boolean recording() { return on; }
+
+    /** a recording the engine replays where it is made (a world pass, an item's renderer), which a mod's own GL call
+     *  may split (GLBridge.flush); not one kept for later (a display list, a sky) */
+    private static boolean flushable;
+
+    /** what is recorded so far, taken out to be drawn now ({ops, f, strings}, or null for nothing) */
+    public static Object[] sc_takeChunk() {
+        if (!on || !flushable || compiling >= 0 || nops == 0) return null;
+        Object[] r = {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0])};
+        nops = nf = 0;
+        strings.clear();
+        return r;
+    }
 
     private static void op(int... v) {
         if (nops + v.length > ops.length) ops = java.util.Arrays.copyOf(ops, Math.max(ops.length * 2, nops + v.length));
@@ -74,9 +89,11 @@ public final class Draw {
     public static void rotate(float a, float x, float y, float z) { if (on) { op(ROTATE); fl(a, x, y, z); track(ROTATE, new float[] {a, x, y, z}); } }
     public static void scale(float x, float y, float z) { if (on) { op(SCALE); fl(x, y, z); track(SCALE, new float[] {x, y, z}); } }
     /** glOrtho / glFrustum: the current matrix times the projection they make (as GL multiplies it) */
-    public static void ortho(double l, double r, double b, double t, double n, double f) {
-        multMatrix(new float[] {(float) (2 / (r - l)), 0, 0, 0, 0, (float) (2 / (t - b)), 0, 0, 0, 0, (float) (-2 / (f - n)), 0,
-                                (float) (-(r + l) / (r - l)), (float) (-(t + b) / (t - b)), (float) (-(f + n) / (f - n)), 1});
+    public static void ortho(double l, double r, double b, double t, double n, double f) { multMatrix(orthoMatrix(l, r, b, t, n, f)); }
+    /** glOrtho's matrix, column-major */
+    public static float[] orthoMatrix(double l, double r, double b, double t, double n, double f) {
+        return new float[] {(float) (2 / (r - l)), 0, 0, 0, 0, (float) (2 / (t - b)), 0, 0, 0, 0, (float) (-2 / (f - n)), 0,
+                            (float) (-(r + l) / (r - l)), (float) (-(t + b) / (t - b)), (float) (-(f + n) / (f - n)), 1};
     }
     public static void frustum(double l, double r, double b, double t, double n, double f) {
         multMatrix(new float[] {(float) (2 * n / (r - l)), 0, 0, 0, 0, (float) (2 * n / (t - b)), 0, 0,
@@ -320,12 +337,15 @@ public final class Draw {
     /** a recording of its own (a mod's sky or weather renderer, slopcraft.forge.client.Sky): {ops, f, strings, FALSE} */
     static Object[] record(Runnable r) {
         int[] savedOps = ops; float[] savedF = f; int sn = nops, sf = nf; List<String> ss = new ArrayList<>(strings); boolean son = on;
+        boolean sfl = flushable;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
         on = true;
         resetTracking();
+        flushable = false;
         try { r.run(); }
         finally {
             on = son;
+            flushable = sfl;
         }
         Object[] out = {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0]), Boolean.FALSE};
         ops = savedOps; f = savedF; nops = sn; nf = sf; strings.clear(); strings.addAll(ss);
@@ -351,9 +371,11 @@ public final class Draw {
      *  on its own - the engine replays it at the matrix it set up for the item */
     static Object[] itemStack(byte[] stack, int slot) {
         int[] savedOps = ops; float[] savedF = f; int sn = nops, sf = nf; List<String> ss = new ArrayList<>(strings); boolean son = on;
+        boolean sfl = flushable;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
         on = true;
         resetTracking();
+        flushable = true;
         net.minecraft.item.ItemStack s = null;
         try {
             s = slopcraft.forge.Bridge.stackFromNbt(stack);
@@ -380,7 +402,7 @@ public final class Draw {
             }
         }
         Object[] out = {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0]), Boolean.FALSE};
-        ops = savedOps; f = savedF; nops = sn; nf = sf; strings.clear(); strings.addAll(ss); on = son;
+        ops = savedOps; f = savedF; nops = sn; nf = sf; strings.clear(); strings.addAll(ss); on = son; flushable = sfl;
         return out;
     }
 
@@ -393,6 +415,8 @@ public final class Draw {
 
     static Object[] pass(int pass, float partial, int width, int height) {
         lastPartial = partial;
+        Textures.flush();                           // what the mods' own textures changed since the last pass
+        try { Minecraft.getMinecraft().sc_frame(partial); } catch (Throwable t) { /* no game object yet */ }
         if (pass == PASS_HUD) {
             GuiOps.sc_begin();
             try { hud(partial, width, height); }
@@ -401,17 +425,25 @@ public final class Draw {
             return new Object[] {g[0], new float[0], g[1], Boolean.TRUE};
         }
         on = true;
+        flushable = true;
         nops = nf = 0;
         strings.clear();
         resetTracking();
         try {
-            if (pass == PASS_TILES) tiles(partial);
+            if (pass == PASS_TILES) {
+                // the frame starts with the world's tile entities: FML's RenderTickEvent.START, as runGameLoop posts it
+                // before the frame (a mod times its animations by it)
+                post(new net.minecraftforge.fml.common.gameevent.TickEvent.RenderTickEvent(
+                    net.minecraftforge.fml.common.gameevent.TickEvent.Phase.START, partial));
+                tiles(partial);
+            }
             else world(partial);
         } catch (Throwable t) {
             Host.log(1, "forge: drawing in the world failed: " + t);
             Host.logThrowable(t);
         } finally {
             on = false;
+            flushable = false;
         }
         if (DUMP && pass == PASS_TILES && nops > 0 && ++dumped % 50 == 0) dump();
         return new Object[] {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0]), Boolean.FALSE};
@@ -451,22 +483,74 @@ public final class Draw {
     }
 
     private static void world(float partial) {
+        slopcraft.forge.Events.refreshClient();     // Minecraft.player before the client's first tick in a world
         post(new net.minecraftforge.client.event.RenderWorldLastEvent(null, partial));
     }
 
+    /** RenderGameOverlayEvent.Pre and Post for one element of the HUD, as GuiIngameForge posts them around drawing it
+     *  (the engine draws the element itself: a cancelled Pre does not hide it) */
+    private static void element(net.minecraftforge.client.event.RenderGameOverlayEvent parent,
+                                net.minecraftforge.client.event.RenderGameOverlayEvent.ElementType type) {
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, type));
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, type));
+    }
+
+    /* GuiIngameForge.renderGameOverlay's order: everything inside ALL, each element between its own Pre and Post,
+     * and the heights of the bars stacked left and right of the hotbar (GuiIngameForge.left_height / right_height)
+     * kept as it keeps them, which is where a mod draws over a bar (AppleSkin's saturation over the food bar) */
     private static void hud(float partial, int width, int height) {
-        net.minecraft.client.gui.ScaledResolution res = new net.minecraft.client.gui.ScaledResolution(Minecraft.getMinecraft());
+        slopcraft.forge.Events.refreshClient();
+        Minecraft mc = Minecraft.getMinecraft();
+        net.minecraft.client.gui.ScaledResolution res = new net.minecraft.client.gui.ScaledResolution(mc);
         net.minecraftforge.client.event.RenderGameOverlayEvent parent = new net.minecraftforge.client.event.RenderGameOverlayEvent(partial, res);
-        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, net.minecraftforge.client.event.RenderGameOverlayEvent.ElementType.ALL));
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.ALL));
+        net.minecraftforge.client.GuiIngameForge.left_height = 39;
+        net.minecraftforge.client.GuiIngameForge.right_height = 39;
+        element(parent, ElementType.HELMET);
+        element(parent, ElementType.PORTAL);
+        element(parent, ElementType.HOTBAR);
+        element(parent, ElementType.CROSSHAIRS);
+        element(parent, ElementType.BOSSHEALTH);
+        net.minecraft.entity.player.EntityPlayer player = mc.player;
+        boolean bars = player != null && mc.playerController != null && mc.playerController.gameIsSurvivalOrAdventure();
+        if (bars) {
+            try {
+                float max = player.getMaxHealth(), absorb = player.getAbsorptionAmount();
+                int rows = net.minecraft.util.math.MathHelper.ceil((max + absorb) / 2.0F / 10.0F);
+                int rowHeight = Math.max(10 - (rows - 2), 3);
+                element(parent, ElementType.HEALTH);
+                net.minecraftforge.client.GuiIngameForge.left_height += rows * rowHeight;
+                if (rowHeight != 10) net.minecraftforge.client.GuiIngameForge.left_height += 10 - rowHeight;
+                element(parent, ElementType.ARMOR);
+                if (player.getTotalArmorValue() > 0) net.minecraftforge.client.GuiIngameForge.left_height += 10;
+                if (!(player.getRidingEntity() instanceof net.minecraft.entity.EntityLivingBase)) {
+                    element(parent, ElementType.FOOD);
+                    net.minecraftforge.client.GuiIngameForge.right_height += 10;
+                }
+                element(parent, ElementType.HEALTHMOUNT);
+                element(parent, ElementType.AIR);
+                if (player.getAir() < 300) net.minecraftforge.client.GuiIngameForge.right_height += 10;
+                element(parent, ElementType.EXPERIENCE);
+            } catch (Throwable t) { Host.log(1, "forge: the HUD's bars: " + t); }
+        }
+        element(parent, ElementType.POTION_ICONS);
+        element(parent, ElementType.SUBTITLES);
         java.util.ArrayList<String> left = new java.util.ArrayList<>(), right = new java.util.ArrayList<>();
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Pre(parent, ElementType.TEXT));
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Text(parent, left, right));
         // GuiIngameForge.renderHUDText: the lists down the left and right edges
-        net.minecraft.client.gui.FontRenderer fr = Minecraft.getMinecraft().fontRenderer;
+        net.minecraft.client.gui.FontRenderer fr = mc.fontRenderer;
         for (int i = 0; i < left.size(); i++) if (left.get(i) != null) fr.drawStringWithShadow(left.get(i), 2, 2 + i * 10, 0xE0E0E0);
         for (int i = 0; i < right.size(); i++) {
             String s = right.get(i);
             if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
         }
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
+        element(parent, ElementType.CHAT);
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.ALL));
+        // RenderTickEvent.END, after the frame's HUD: what a mod draws in it is drawn over the HUD, as in vanilla
+        post(new net.minecraftforge.fml.common.gameevent.TickEvent.RenderTickEvent(
+            net.minecraftforge.fml.common.gameevent.TickEvent.Phase.END, partial));
         // the toasts a mod added (GuiToast.drawToast, as vanilla's frame draws them last)
         net.minecraft.client.gui.toasts.GuiToast toasts = Minecraft.getMinecraft().sc_toasts();
         if (toasts != null) {

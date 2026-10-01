@@ -377,6 +377,44 @@ public final class Registrar {
         tileIds();
         creativeSubtypes();
         forgeOres();
+        if (Boolean.getBoolean("slopcraft.forge.dumpRegistries")) dumpRegistries();
+    }
+
+    /** -Dslopcraft.forge.dumpRegistries=true: every mod's registry entries into <gamedir>/forge-registries.txt, one
+     *  "kind name [extra]" per line (block, item, entity, biome, dimension), so a test can place, give, summon and
+     *  visit everything the mods registered without knowing them */
+    private static void dumpRegistries() {
+        StringBuilder b = new StringBuilder();
+        for (Block bl : ForgeRegistries.BLOCKS.getValuesCollection()) {
+            ResourceLocation rl = bl.getRegistryName();
+            if (rl == null || rl.getNamespace().equals("minecraft") || EngineThings.isProxy(bl)) continue;
+            boolean te = false;
+            try { te = bl.hasTileEntity(bl.getDefaultState()); } catch (Throwable t) { }
+            String mat = "?";
+            try { mat = materialName(bl); } catch (Throwable t) { }
+            b.append("block ").append(rl).append(' ').append(te ? "tile" : "-").append(' ').append(mat).append('\n');
+        }
+        for (Item it : ForgeRegistries.ITEMS.getValuesCollection()) {
+            ResourceLocation rl = it.getRegistryName();
+            if (rl == null || rl.getNamespace().equals("minecraft") || EngineThings.isProxy(it)) continue;
+            b.append("item ").append(rl).append(' ').append(it instanceof ItemBlock ? "block" : it.getClass().getName()).append('\n');
+        }
+        for (EntityEntry e : ForgeRegistries.ENTITIES.getValuesCollection()) {
+            ResourceLocation rl = e.getRegistryName();
+            if (rl == null || rl.getNamespace().equals("minecraft")) continue;
+            b.append("entity ").append(rl).append(' ').append(e.getEntityClass().getName()).append(' ')
+             .append(net.minecraft.entity.EntityLivingBase.class.isAssignableFrom(e.getEntityClass()) ? "living" : "other").append('\n');
+        }
+        for (net.minecraft.world.biome.Biome bi : ForgeRegistries.BIOMES.getValuesCollection()) {
+            ResourceLocation rl = bi.getRegistryName();
+            if (rl != null && !rl.getNamespace().equals("minecraft")) b.append("biome ").append(rl).append('\n');
+        }
+        for (Map.Entry<Integer, DimensionType> d : DIMENSIONS.entrySet())
+            b.append("dimension ").append(d.getKey()).append(' ').append(d.getValue().getName()).append('\n');
+        try {
+            java.nio.file.Files.write(new java.io.File(Host.gameDir(), "forge-registries.txt").toPath(),
+                                      b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Throwable t) { Host.log(1, "forge: could not write forge-registries.txt: " + t); }
     }
 
     /** Every mod item's creative entries as its getSubItems lists them - metadata variants, charged tools - asked
@@ -644,8 +682,16 @@ public final class Registrar {
             int gen = 0;                                          // MOD_GEN_OVERWORLD
             String preset = "";
             Object g = null;
-            try { g = p.createChunkGenerator(); } catch (Throwable t) { Host.log(1, "forge: dimension " + id + " generator: " + t); }
-            if (g instanceof net.minecraft.world.gen.ChunkGeneratorFlat) { gen = 1; preset = ((net.minecraft.world.gen.ChunkGeneratorFlat) g).sc_options; }
+            boolean later = false;
+            try { g = p.createChunkGenerator(); }
+            catch (Throwable t) {
+                // a generator that cannot be made yet - it reads what its mod loads later, when a server starts (the
+                // Lost Cities' world styles) - is the mod's own: Worldgen makes it when the first chunk is asked for
+                Host.log(0, "forge: dimension " + id + "'s generator cannot be made yet (" + t + "); it is made when the dimension generates");
+                later = true;
+            }
+            if (later) { gen = 4; preset = Worldgen.register(id); }
+            else if (g instanceof net.minecraft.world.gen.ChunkGeneratorFlat) { gen = 1; preset = ((net.minecraft.world.gen.ChunkGeneratorFlat) g).sc_options; }
             else if (g instanceof net.minecraft.world.gen.ChunkGeneratorHell) gen = 2;
             else if (g instanceof net.minecraft.world.gen.ChunkGeneratorEnd) gen = 3;
             else if (g != null && !(g instanceof net.minecraft.world.gen.ChunkGeneratorOverworld)

@@ -135,6 +135,10 @@ enum {
                                * i0 = 1 when its data has just gone out to the player, 0 when it was unloaded there. */
     MOD_EV_ENTITY_ATTACKED,   /* LivingAttackEvent, server only, before anything of the hit is worked out: entity,
                                * s0 = damage type, other = the source, f0 = the amount. Cancellable (no hit at all). */
+    /* the logical server's own tick, on the server's thread (the integrated server's, or the client's when it has
+     * none), as FML's ServerTickEvent and WorldTickEvent bracket MinecraftServer.tick and each WorldServer's tick */
+    MOD_EV_SERVER_TICK,       /* i0: 0 = start, 1 = end. Not posted while the integrated server is paused. */
+    MOD_EV_WORLD_TICK,        /* w (a server world), i0: 0 = start, 1 = end. */
     MOD_EV_COUNT
 };
 
@@ -189,6 +193,8 @@ void mods_lock_client_waits(double *total_s, double *max_s, int *count);
 
 /* the engine's call sites, each a no-op returning "go ahead" when no mod is loaded */
 void mods_event_tick(int phase);
+void mods_event_server_tick(int phase);                     /* server_net.c, on the server's thread */
+void mods_event_world_tick(struct World *w, int phase);     /* server_net.c sv_tick_world */
 int  mods_event_block_break(struct World *w, struct Entity *breaker, int x, int y, int z, uint32_t state);
 int  mods_event_block_place(struct World *w, struct Entity *placer, int x, int y, int z, int item_id);
 void mods_event_player_join(const char *name);
@@ -479,6 +485,13 @@ void mods_draw_float(ModDrawList *l, float v);
 int  mods_draw_string(ModDrawList *l, const char *s);
 int  mods_draw_vertex_floats(int fmt);
 void mods_draw_replay(const ModDrawList *l);
+/* A recording replayed in pieces (the Forge layer: a mod's own GL calls between its recorded drawing, which goes to
+ * GL first - forge_ext.c, slopcraft.forge.client.GLBridge). A session is opened before the mod's code runs; each
+ * piece is replayed as it comes, the pieces sharing the matrix stack, the bound texture and the saved state of one
+ * replay; closing replays what is left and ends it. Sessions nest (an item's renderer inside a world pass). */
+void mods_draw_session_open(void);
+void mods_draw_session_chunk(const ModDrawList *l);
+void mods_draw_session_close(const ModDrawList *rest);
 typedef struct ModDrawHooks {
     /* record the pass into out; width and height are the scaled GUI size for the HUD pass */
     void (*pass)(void *ctx, int pass, float partial, int width, int height, ModDrawList *out);

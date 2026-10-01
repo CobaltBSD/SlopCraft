@@ -342,6 +342,21 @@ int forge_boot(const char *root, const char *gamedir) {
             (*env)->ExceptionClear(env);
         }
     }
+    {
+        /* the coremods and tweakers (FML's CoreModManager, LaunchWrapper's tweak loop), as early as FML loads them:
+         * their transformers must see vanilla's classes defined, which the bridge's classes start doing */
+        jclass cm = (*env)->FindClass(env, "slopcraft/forge/Coremods");
+        jmethodID m = cm ? (*env)->GetStaticMethodID(env, cm, "installFor", "(Ljava/lang/String;)V") : NULL;
+        if (m) {
+            jstring jg = fj_str(env, gamedir);
+            (*env)->CallStaticVoidMethod(env, cm, m, jg);
+            (*env)->DeleteLocalRef(env, jg);
+            fj_check(env, "Coremods.installFor");
+        } else {
+            (*env)->ExceptionClear(env);         /* an older shim loads them with the mods */
+        }
+        if (cm) (*env)->DeleteLocalRef(env, cm);
+    }
     if (g_forge_bridge_install) g_forge_bridge_install(env);
     snprintf(g_status, sizeof g_status, "the Forge layer failed to start; see the log");
     jclass host = (*env)->FindClass(env, "slopcraft/forge/Host");

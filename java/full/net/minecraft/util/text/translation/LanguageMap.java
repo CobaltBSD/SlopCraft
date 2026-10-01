@@ -11,9 +11,24 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
 public class LanguageMap {
-    private static final LanguageMap INSTANCE = new LanguageMap();
+    /** vanilla's fields, which mods read directly (CraftTweaker's localisation, through its access transformer) */
+    private static final LanguageMap instance = new LanguageMap();
+    /** the engine's table as a map: a key's translation, and a key put is the engine's from then on (as inject) */
+    private final java.util.Map<String, String> languageList = new java.util.AbstractMap<String, String>() {
+        @Override public String get(Object key) {
+            return key instanceof String && slopcraft.forge.Bridge.hasTranslation((String) key) ? slopcraft.forge.Bridge.translate((String) key) : null;
+        }
+        @Override public boolean containsKey(Object key) { return key instanceof String && slopcraft.forge.Bridge.hasTranslation((String) key); }
+        @Override public String put(String key, String value) {
+            String was = get(key);
+            if (key != null && value != null) slopcraft.forge.Engine.langInject(key, value);
+            return was;
+        }
+        /* the engine's table is not walked from here: what was put is found by get */
+        @Override public java.util.Set<java.util.Map.Entry<String, String>> entrySet() { return java.util.Collections.emptySet(); }
+    };
 
-    static LanguageMap getInstance() { return INSTANCE; }
+    static LanguageMap getInstance() { return instance; }
 
     /** LanguageMap.inject: "key=value" lines ("#" comments), as parseLangFile reads them; %n$s stays as it is */
     public static void inject(InputStream inputstream) {

@@ -111,6 +111,8 @@ void tex_update(Texture *t, const uint8_t *rgba) {
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 }
 
+static TexEntry *tex_add(const char *path, Texture t);
+
 const Texture *tex_get(const char *path) {
     TexEntry *hit = tex_lookup(path);
     if (hit) return &hit->tex;
@@ -121,17 +123,23 @@ const Texture *tex_get(const char *path) {
     tex_meta(path, &blur, &clamp);
     Texture t = tex_create(px, w, h, blur, clamp);
     free(px);
+    return &tex_add(path, t)->tex;
+}
+
+/* a new entry for path, holding t */
+static TexEntry *tex_add(const char *path, Texture t) {
     if (entry_count == entry_cap) {
         entry_cap = entry_cap ? entry_cap * 2 : 32;
         entries = xrealloc(entries, sizeof(TexEntry) * (size_t)entry_cap);
     }
     snprintf(entries[entry_count].path, sizeof entries[entry_count].path, "%s", path);
     entries[entry_count].tex = t;
+    entries[entry_count].dynamic = 0;
     entry_count++;
     int was = tex_index_cap;
     tex_index_grow();                            /* rehashes every entry, but only when the table has to double */
     if (tex_index_cap == was) tex_index_put(entry_count - 1);
-    return &entries[entry_count - 1].tex;
+    return &entries[entry_count - 1];
 }
 
 void tex_bind(const char *path) { glBindTexture(GL_TEXTURE_2D, tex_get(path)->id); }
@@ -165,10 +173,12 @@ void tex_reload_all(void) {
 
 uint8_t *tex_pixels(const char *path, int *w, int *h) { return assets_load_png("minecraft", path, w, h); }
 
-/* DynamicTexture.updateDynamicTexture / TextureUtil.uploadTexture: a texture of a mod's own pixels under a name
- * (TextureManager.getDynamicTextureLocation's "dynamic/<name>_<n>"), made or replaced in place; tex_bind finds it */
+/* DynamicTexture.updateDynamicTexture / TextureUtil.uploadTexture / a mod's own TextureMap (JEI's GUI sprites): a
+ * texture of a mod's own pixels under a name (TextureManager.getDynamicTextureLocation's "dynamic/<name>_<n>"), made
+ * or replaced in place, and left as it is when the resources reload; tex_bind finds it. rgba is w*h*4 bytes. */
 void tex_set_pixels(const char *path, const uint8_t *rgba, int w, int h) {
     TexEntry *e = tex_lookup(path);
+    if (w <= 0 || h <= 0 || !rgba) return;
     if (e && e->tex.w == w && e->tex.h == h) { tex_update(&e->tex, rgba); e->dynamic = 1; return; }
     if (e) {
         glBindTexture(GL_TEXTURE_2D, e->tex.id);
@@ -176,16 +186,5 @@ void tex_set_pixels(const char *path, const uint8_t *rgba, int w, int h) {
         e->tex.w = w; e->tex.h = h; e->dynamic = 1;
         return;
     }
-    Texture t = tex_create(rgba, w, h, 0, 0);
-    if (entry_count == entry_cap) {
-        entry_cap = entry_cap ? entry_cap * 2 : 32;
-        entries = xrealloc(entries, sizeof(TexEntry) * (size_t)entry_cap);
-    }
-    snprintf(entries[entry_count].path, sizeof entries[entry_count].path, "%s", path);
-    entries[entry_count].tex = t;
-    entries[entry_count].dynamic = 1;
-    entry_count++;
-    int was = tex_index_cap;
-    tex_index_grow();
-    if (tex_index_cap == was) tex_index_put(entry_count - 1);
+    tex_add(path, tex_create(rgba, w, h, 0, 0))->dynamic = 1;
 }

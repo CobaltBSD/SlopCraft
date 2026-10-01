@@ -30,4 +30,11 @@ public class LanguageManager implements IResourceManagerReloadListener {
     public boolean isCurrentLocaleUnicode() { return slopcraft.forge.Engine.clientFlags()[0] != 0; }
 
     public boolean isCurrentLanguageBidirectional() { return getCurrentLanguage().isBidirectional(); }
+    public Language getLanguage(String code) {
+        if (code == null) return null;
+        for (Language l : getLanguages()) if (l.getLanguageCode().equalsIgnoreCase(code)) return l;
+        return null;
+    }
+    /** the engine's options choose the language; a mod's choice is not applied */
+    public void setCurrentLanguage(Language currentLanguageIn) {}
 }

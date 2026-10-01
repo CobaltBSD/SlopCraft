@@ -3,6 +3,7 @@
 package net.minecraft.world;
 
 public class WorldServer extends World implements net.minecraft.util.IThreadListener {
+    protected boolean isChunkLoaded(int x, int z, boolean allowEmpty) { return super.isChunkLoaded(x, z, allowEmpty); }
     /** slopcraft.forge.Peers: the server's copy of dimension dim. */
     public WorldServer(int dim, WorldProvider providerIn) { super(dim, false, providerIn); }
 
@@ -54,8 +55,7 @@ public class WorldServer extends World implements net.minecraft.util.IThreadList
     }
 
     public net.minecraft.entity.Entity getEntityFromUuid(java.util.UUID uuid) {
-        for (net.minecraft.entity.Entity e : getEntitiesWithinAABB(net.minecraft.entity.Entity.class,
-                 new net.minecraft.util.math.AxisAlignedBB(-3.0E7D, -64.0D, -3.0E7D, 3.0E7D, 512.0D, 3.0E7D)))
+        for (net.minecraft.entity.Entity e : sc_allEntities(net.minecraft.entity.Entity.class, null))
             if (uuid.equals(e.getUniqueID())) return e;
         return null;
     }
@@ -84,6 +84,20 @@ public class WorldServer extends World implements net.minecraft.util.IThreadList
     }
 
     public boolean isCallingFromMinecraftThread() { return slopcraft.forge.NativeBridge.onServerThread(); }
+
+    /** vanilla's: the structure templates of the save (its structures/) and the game's and the mods' own (a
+     *  dungeon of Quark's), read as vanilla's TemplateManager reads them */
+    private net.minecraft.world.gen.structure.template.TemplateManager sc_templates;
+    public synchronized net.minecraft.world.gen.structure.template.TemplateManager getStructureTemplateManager() {
+        if (sc_templates == null) {
+            java.io.File base = slopcraft.forge.Engine.worldDir(0);
+            java.io.File dir = new java.io.File(base != null ? base : new java.io.File("."), "structures");
+            net.minecraft.server.MinecraftServer s = getMinecraftServer();
+            sc_templates = new net.minecraft.world.gen.structure.template.TemplateManager(dir.toString(),
+                s != null ? s.getDataFixer() : net.minecraft.util.datafix.DataFixesManager.createFixer());
+        }
+        return sc_templates;
+    }
 
     /** Forge's: the directory this dimension saves in (the save itself for the overworld, its DIM<n> for another);
      *  kept, so that it is still known while the world is saved and unloaded as the server stops */

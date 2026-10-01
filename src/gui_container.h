@@ -144,6 +144,9 @@ extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */
 Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, int ysize, const int *slots, int n);
 Screen *net_gui_forge_screen(Game *g, int handle);
+/* vanilla's GuiContainer class for a container screen the engine shows (GuiInventory, GuiChest, GuiFurnace ...),
+ * with geom = {guiLeft, guiTop, xSize, ySize}; NULL for any other screen, a Forge mod's own included */
+const char *net_gui_vanilla_container(const Screen *s, int geom[4]);
 ContainerScreen *container_screen_alloc(int kind);
 Screen *container_screen_open(ContainerScreen *cs);
 void cs_init(Screen *s, Game *g);

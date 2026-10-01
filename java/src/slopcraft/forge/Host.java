@@ -1,6 +1,7 @@
 /* Host - the Java entry points the C side calls (src/forge/forge_main.c), plus logging and mod error handling.
  * Every entry point catches Throwable: a Java failure is logged and reported as a neutral result, never an exception
- * in the C caller. Failures inside a mod's code disable that mod (Host.disableMod). */
+ * in the C caller. A failure inside a mod's code is that one call's (Host.modError); only a mod that cannot be
+ * constructed is disabled (Host.disableMod). */
 package slopcraft.forge;
 
 import java.io.*;
@@ -56,13 +57,35 @@ public final class Host {
         }
     }
 
-    /* failure in a callback of an object owned by a mod (block, item, tile entity, entity, gui...): attributes by the
-     * registry namespace, or disables nothing when the owner is unknown (logged once per call site). */
+    /* failure in a callback of an object owned by a mod (block, item, tile entity, entity, gui...): attributed by the
+     * registry namespace. The call is treated as not overridden (the caller's neutral result) and the mod stays
+     * loaded: logged once per call site and kind of failure, counted against the mod (modError). */
     public static void fail(String ownerModId, String what, Throwable t) {
-        SCModContainer m = ownerModId == null ? null : ModLoader.byId(ownerModId);
-        if (m != null) { disableMod(m, what, t); return; }
-        String key = what + ":" + (t == null ? "" : t.getClass().getName());
-        if (reported.add(key)) { log(1, "forge: " + what); logThrowable(t); }
+        modError(ownerModId == null ? null : ModLoader.byId(ownerModId), what, t);
+    }
+
+    /* A mod's code threw (an event handler, a lifecycle handler after construction, a block's or item's callback).
+     * Real Forge would crash; here the failure is that one call's. The first failure of each kind (what + exception
+     * class + where it was thrown) is logged with its stack trace; every failure counts against the mod, whose state on
+     * the Mods screen then says how many there were and what the first one was. Disabling the whole mod is kept for
+     * what leaves nothing to run: a mod that could not be constructed, or whose dependencies are missing. */
+    public static void modError(ModContainer mc, String what, Throwable t) {
+        SCModContainer m = mc instanceof SCModContainer ? (SCModContainer) mc : null;
+        StackTraceElement[] st = t == null ? null : t.getStackTrace();
+        String key = (m == null ? "?" : m.modid) + ":" + what + ":" + (t == null ? "" : t.getClass().getName())
+                     + (st != null && st.length > 0 ? "@" + st[0] : "");
+        boolean first;
+        synchronized (reported) { first = reported.add(key); }
+        if (m != null) {
+            synchronized (m) {
+                m.errors++;
+                if (m.firstError == null) m.firstError = what + (t == null ? "" : ": " + t);
+            }
+        }
+        if (first) {
+            log(1, "forge: " + (m != null ? "mod " + m.modid + ": " : "") + what + (m != null ? " (the mod stays loaded)" : ""));
+            logThrowable(t);
+        }
     }
 
     /* ------------------------------------------------------------------ lifecycle (called from C) */
@@ -81,6 +104,9 @@ public final class Host {
             Registrar.importVanilla();
             int n = ModLoader.discover(new File(gameDir, "mods"));
             if (n == 0) return 0;
+            // the engine's GL context, the mods' too from here on (the full shim: slopcraft.forge.client.GLBridge),
+            // as Forge's mods find the display made before they are constructed
+            glBridge("init");
             ModLoader.construct();
             ModLoader.preInit();
             ModLoader.registries();
@@ -89,7 +115,16 @@ public final class Host {
             log(1, "forge: mod loading failed");
             logThrowable(t);
             return -1;
+        } finally {
+            glBridge("settle");
         }
+    }
+
+    /** a static method of the full shim's GLBridge, which the loader-only shim does not have */
+    private static void glBridge(String method) {
+        try { Class.forName("slopcraft.forge.client.GLBridge").getMethod(method).invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        catch (Throwable t) { log(1, "forge: GLBridge." + method + ": " + t); }
     }
 
     /** After the resource reload (models, textures, sounds): init, IMC, postInit, load complete. */
@@ -99,14 +134,25 @@ public final class Host {
         catch (ClassNotFoundException e) { /* the loader-only shim has none */ }
         catch (Throwable t) { log(1, "forge: resource reload listeners: " + t); }
         try { ModLoader.finish(); } catch (Throwable t) { log(1, "forge: mod initialisation failed"); logThrowable(t); }
+        glBridge("settle");
     }
 
     /** One line per mod for the Mods screen: modid \t name \t version \t authors \t description \t url \t state */
     public static String[] modList() {
         List<String> out = new ArrayList<>();
+        // a coremod's own container (MixinBooter's) is in FML's mod list too
+        for (ModContainer c : ModLoader.foreignContainers()) {
+            try {
+                File src = c.getSource();
+                out.add(c.getModId() + "\t" + c.getName() + "\t" + c.getVersion() + "\t\t" + String.valueOf(c.getMetadata() == null ? "" : c.getMetadata().description).replace('\t', ' ').replace('\n', ' ')
+                        + "\t\tloaded\t" + (src == null ? "" : src.getName()));
+            } catch (Throwable t) { /* a container that cannot describe itself is left off the list */ }
+        }
         for (SCModContainer m : ModLoader.MODS) {
             String state = m.disabled ? "errored: " + m.error : "loaded";
-            out.add(m.modid + "\t" + m.getName() + "\t" + m.getVersion() + "\t" + m.metadata.getAuthorList() + "\t" + m.metadata.description.replace('\t', ' ') + "\t" + m.metadata.url + "\t" + state + "\t" + (m.source == null ? "" : m.source.getName()));
+            String desc = m.metadata.description;
+            if (!m.disabled && m.errors > 0) desc = m.errors + " error(s) in its code (see the log), the first: " + m.firstError + ". " + desc;
+            out.add(m.modid + "\t" + m.getName() + "\t" + m.getVersion() + "\t" + m.metadata.getAuthorList() + "\t" + desc.replace('\t', ' ').replace('\n', ' ') + "\t" + m.metadata.url + "\t" + state + "\t" + (m.source == null ? "" : m.source.getName()));
         }
         return out.toArray(new String[0]);
     }

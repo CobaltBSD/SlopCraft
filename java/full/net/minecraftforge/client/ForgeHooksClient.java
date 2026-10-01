@@ -35,8 +35,22 @@ public class ForgeHooksClient {
     private static final Map<Pair<Item, Integer>, Class<? extends TileEntity>> tileItemMap = new HashMap<>();
     private static int slotMainHand = 0;
 
-    /** the block layer a mod draws into: the engine sorts its own layers */
-    public static void setRenderLayer(net.minecraft.util.BlockRenderLayer layer) {}
+    /** the block layer being built, which a mod's model reads (MinecraftForgeClient.getRenderLayer) to give the quads
+     *  of that layer only: slopcraft.forge.client.Models sets it for each layer a block is drawn in as it takes the
+     *  model's quads for the engine; null otherwise (an item, as in Forge) */
+    static final ThreadLocal<net.minecraft.util.BlockRenderLayer> renderLayer = new ThreadLocal<>();
+    static int renderPass = -1;
+    public static void setRenderLayer(net.minecraft.util.BlockRenderLayer layer) { renderLayer.set(layer); }
+    public static void setRenderPass(int pass) { renderPass = pass; }
+
+    /** a model's transform onto the current matrix (a TESR's OBJ or B3D part): GlStateManager records it */
+    public static void multiplyCurrentGlMatrix(Matrix4f matrix) {
+        java.nio.FloatBuffer buf = java.nio.FloatBuffer.allocate(16);
+        float[] t = new float[4];
+        for (int i = 0; i < 4; i++) { matrix.getColumn(i, t); buf.put(t); }
+        buf.flip();
+        net.minecraft.client.renderer.GlStateManager.multMatrix(buf);
+    }
 
     public static void onTextureStitchedPre(TextureMap map) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.TextureStitchEvent.Pre(map)); }
     public static void onTextureStitchedPost(TextureMap map) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.TextureStitchEvent.Post(map)); }

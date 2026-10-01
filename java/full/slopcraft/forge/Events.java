@@ -38,7 +38,7 @@ public final class Events {
         PLAYER_RESPAWN = 6, DIMENSION_CHANGE = 7, ENTITY_DEATH = 8, ENTITY_HURT = 9, ENTITY_SPAWN = 10, ITEM_USE = 11,
         BLOCK_INTERACT = 12, ATTACK_ENTITY = 13, ITEM_PICKUP = 14, ITEM_CRAFTED = 15, ITEM_SMELTED = 16,
         EXPLOSION = 17, COMMAND = 18, SERVER_START = 19, SERVER_STOP = 20, KEY_INPUT = 21, WORLD_LOAD = 22,
-        WORLD_SAVE = 23, WORLD_UNLOAD = 24, CHUNK_WATCH = 25, ENTITY_ATTACKED = 26;
+        WORLD_SAVE = 23, WORLD_UNLOAD = 24, CHUNK_WATCH = 25, ENTITY_ATTACKED = 26, SERVER_TICK = 27, WORLD_TICK = 28;
 
     /** the hurt event's amount, after the handlers (read back by forge_ext.c) */
     static float amount;
@@ -103,6 +103,12 @@ public final class Events {
         switch (type) {
         case TICK:
             tick(i0 == 0 ? TickEvent.Phase.START : TickEvent.Phase.END);
+            return false;
+        case SERVER_TICK:
+            serverTick(i0 == 0 ? TickEvent.Phase.START : TickEvent.Phase.END);
+            return false;
+        case WORLD_TICK:
+            if (w != null && !remote) worldTick(i0 == 0 ? TickEvent.Phase.START : TickEvent.Phase.END, w);
             return false;
         case BLOCK_BREAK: {
             Entity e = entity >= 0 ? Peers.view(w, entity) : null;
@@ -240,6 +246,7 @@ public final class Events {
             return false;
         case WORLD_LOAD:
             ChunkLoading.worldLoad(w);
+            w.sc_initCapabilities();
             post(new net.minecraftforge.event.world.WorldEvent.Load(w));
             return false;
         case WORLD_SAVE:
@@ -283,7 +290,7 @@ public final class Events {
 
     /** Minecraft.world and Minecraft.player as the client has them now, for code that runs before the client's
      *  first tick in a world (a tile entity the first chunk brings, whose onLoad asks for the player) */
-    static void refreshClient() {
+    public static void refreshClient() {
         net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
         if (mc.player != null) return;
         int[] cp = Engine.clientPlayer();
@@ -292,6 +299,41 @@ public final class Events {
         EntityPlayer p = Peers.player(cw, cp[0]);
         if (cw instanceof net.minecraft.client.multiplayer.WorldClient) mc.world = (net.minecraft.client.multiplayer.WorldClient) cw;
         if (p instanceof net.minecraft.client.entity.EntityPlayerSP) mc.player = (net.minecraft.client.entity.EntityPlayerSP) p;
+    }
+
+    /** Minecraft.world and Minecraft.player as the client has them now, before a packet of a mod's is handled: the
+     *  engine's client may have changed dimension since the last tick (as vanilla's handleRespawn switches the world
+     *  before the next packet is read), and a handler looks its world up by dimension (IndustrialCraft's block
+     *  updates after a portal) */
+    public static void syncClient() {
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        int[] cp = Engine.clientPlayer();
+        if (cp == null) return;
+        World cw = Peers.world(cp[1], true);
+        if (!(cw instanceof net.minecraft.client.multiplayer.WorldClient) || mc.world == cw) return;
+        mc.world = (net.minecraft.client.multiplayer.WorldClient) cw;
+        EntityPlayer p = Peers.player(cw, cp[0]);
+        if (p instanceof net.minecraft.client.entity.EntityPlayerSP) mc.player = (net.minecraft.client.entity.EntityPlayerSP) p;
+    }
+
+    /** the client is in a world: NetHandlerPlayClient.handleJoinGame has been "handled" for it (a coremod's hook) */
+    private static boolean joined;
+
+    /** the client's connection as vanilla's sees the world joined and left: handleJoinGame once the client's world
+     *  and player are there, cleanup when it has none again - for the coremod hooks on them (Xaero's minimap) */
+    private static void connection(net.minecraft.client.Minecraft mc, boolean inWorld) {
+        if (inWorld == joined) return;
+        joined = inWorld;
+        net.minecraft.client.network.NetHandlerPlayClient h = mc.getConnection();
+        if (h == null) return;
+        try {
+            if (!inWorld) { h.cleanup(); return; }
+            net.minecraft.world.storage.WorldInfo wi = mc.world.getWorldInfo();
+            h.handleJoinGame(new net.minecraft.network.play.server.SPacketJoinGame(mc.player.getEntityId(), wi.getGameType(),
+                wi.isHardcoreModeEnabled(), mc.world.provider.getDimension(), mc.world.getDifficulty(), 8, wi.getTerrainType(), false));
+        } catch (Throwable t) {
+            Host.log(1, "forge: the client's connection " + (inWorld ? "joining" : "leaving") + " its world: " + t);
+        }
     }
 
     private static void tick(TickEvent.Phase phase) {
@@ -305,6 +347,7 @@ public final class Events {
             net.minecraft.client.particle.ParticleManager pm = mc.effectRenderer;
             if (pm != null && !Engine.gamePaused()) pm.updateEffects();
         }
+        if (phase == TickEvent.Phase.START) mc.sc_tick();       // Minecraft.objectMouseOver, as the frame before left it
         post(new TickEvent.ClientTickEvent(phase));
         int[] cp = Engine.clientPlayer();
         if (cp != null) {
@@ -313,48 +356,62 @@ public final class Events {
             // Minecraft.world / Minecraft.player: what the client is in, as mods read them every frame
             if (cw instanceof net.minecraft.client.multiplayer.WorldClient) mc.world = (net.minecraft.client.multiplayer.WorldClient) cw;
             if (p instanceof net.minecraft.client.entity.EntityPlayerSP) mc.player = (net.minecraft.client.entity.EntityPlayerSP) p;
+            if (phase == TickEvent.Phase.START) connection(mc, mc.world != null && mc.player != null);
             if (phase == TickEvent.Phase.START) cw.sc_refreshPlayers();
-            post(new TickEvent.WorldTickEvent(Side.CLIENT, phase, cw));
+            // no WorldTickEvent for the client's world: FML posts it for the server's worlds only (Side.SERVER),
+            // and mods count on that (Valkyrien Skies throws on a client one)
             if (phase == TickEvent.Phase.START) cw.sc_tickWeatherEffects();
             if (p != null) {
                 if (phase == TickEvent.Phase.START) Items.tickInventory(p);
                 post(new TickEvent.PlayerTickEvent(phase, p));
             }
         } else {
+            connection(mc, false);
             mc.world = null;
             mc.player = null;
         }
-        // the server: its tick, each of its worlds, each of its players
-        int[] dims = Engine.serverDims();
-        if (dims == null) return;
+    }
+
+    /* The logical server's tick, on the server's own thread (the integrated server's; the client's only when the
+     * server has none) as FML posts it: ServerTickEvent around MinecraftServer.tick (server_net.c sv_one_tick), and
+     * WorldTickEvent around each WorldServer's tick (sv_tick_world), inside which the world's players tick
+     * (EntityPlayerMP.onUpdate's PlayerTickEvent and LivingUpdateEvent). A mod that checks it is on the server's
+     * thread (MinecraftServer.isCallingFromMinecraftThread: Valkyrien Skies' ship manager) finds it is. */
+    private static void serverTick(TickEvent.Phase phase) {
         Host.setLogicalServer(true);
         if (phase == TickEvent.Phase.START) {
             net.minecraft.server.MinecraftServer s = Peers.server();
             if (s != null) s.sc_refresh();
         }
         post(new TickEvent.ServerTickEvent(phase));
-        for (int d : dims) {
-            World sw = Peers.world(d, false);
-            if (phase == TickEvent.Phase.START) sw.sc_refreshPlayers();
+        if (phase == TickEvent.Phase.END) Tiles.flushVanilla();
+    }
+
+    private static void worldTick(TickEvent.Phase phase, World sw) {
+        Host.setLogicalServer(true);
+        if (phase == TickEvent.Phase.START) {
+            sw.sc_refreshPlayers();
             post(new TickEvent.WorldTickEvent(Side.SERVER, phase, sw));
+            return;
         }
+        int dim = sw.provider == null ? 0 : sw.provider.getDimension();
         int[] players = Engine.serverPlayers();
         if (players != null) for (int i = 0; i + 1 < players.length; i += 2) {
-            EntityPlayer p = Peers.player(Peers.world(players[i + 1], false), players[i]);
+            if (players[i + 1] != dim) continue;
+            EntityPlayer p = Peers.player(sw, players[i]);
             if (p == null) continue;
-            if (phase == TickEvent.Phase.START) {
-                Items.tickInventory(p);
-                Sim.tickUse(p);
-                // LivingUpdateEvent: what vanilla's EntityLivingBase.onUpdate posts for every living thing, a player
-                // included (Twilight Forest's shields tick in it)
-                try { net.minecraftforge.common.ForgeHooks.onLivingUpdate(p); }
-                catch (Throwable t) { Host.log(1, "forge: LivingUpdateEvent of a player: " + t); }
-                p.inventory.sc_flush();
-                p.sc_push();
-            }
-            post(new TickEvent.PlayerTickEvent(phase, p));
+            Items.tickInventory(p);
+            Sim.tickUse(p);
+            post(new TickEvent.PlayerTickEvent(TickEvent.Phase.START, p));
+            // LivingUpdateEvent: what vanilla's EntityLivingBase.onUpdate posts for every living thing, a player
+            // included (Twilight Forest's shields tick in it)
+            try { net.minecraftforge.common.ForgeHooks.onLivingUpdate(p); }
+            catch (Throwable t) { Host.log(1, "forge: LivingUpdateEvent of a player: " + t); }
+            post(new TickEvent.PlayerTickEvent(TickEvent.Phase.END, p));
+            p.inventory.sc_flush();
+            p.sc_push();
         }
-        if (phase == TickEvent.Phase.END) Tiles.flushVanilla();
+        post(new TickEvent.WorldTickEvent(Side.SERVER, phase, sw));
     }
 
 

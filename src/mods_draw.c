@@ -171,15 +171,77 @@ static BlendEquationFn blend_equation_fn(void) {
     return fn;
 }
 
-void mods_draw_replay(const ModDrawList *l) {
-    int fi = 0;
-    int depth = 0, tdepth = 0, texture_mode = 0, adepth = 0;
-    const char *bound = NULL;
-    if (!l || !l->nops) return;
+/* one replay's state, which carries over from one piece of a recording to the next */
+typedef struct DrawReplay {
+    int begun, depth, tdepth, texture_mode, adepth;
+    char bound_buf[320];
+} DrawReplay;
+
+static void replay_begin(DrawReplay *st) {
+    st->begun = 1;
+    st->depth = st->tdepth = st->texture_mode = st->adepth = 0;
+    st->bound_buf[0] = 0;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+static void replay_end(DrawReplay *st) {
+    if (!st->begun) return;
+    while (st->adepth-- > 0) glPopAttrib();
+    if (st->tdepth > 0) {
+        glMatrixMode(GL_TEXTURE);
+        while (st->tdepth-- > 0) glPopMatrix();
+    }
+    glMatrixMode(GL_MODELVIEW);
+    while (st->depth-- > 0) glPopMatrix();
+    glPopMatrix();
+    glPopAttrib();
+    st->begun = 0;
+}
+
+static void replay_ops(DrawReplay *st, const ModDrawList *l);
+
+void mods_draw_replay(const ModDrawList *l) {
+    DrawReplay st;
+    if (!l || !l->nops) return;
+    replay_begin(&st);
+    replay_ops(&st, l);
+    replay_end(&st);
+}
+
+static DrawReplay g_sessions[8];
+static int g_session_top = -1;
+
+void mods_draw_session_open(void) {
+    if (g_session_top + 1 < (int)(sizeof g_sessions / sizeof g_sessions[0])) g_sessions[++g_session_top].begun = 0;
+    else g_session_top++;                /* too deep: pieces at this level are replayed on their own */
+}
+
+void mods_draw_session_chunk(const ModDrawList *l) {
+    if (!l || !l->nops) return;
+    if (g_session_top < 0 || g_session_top >= (int)(sizeof g_sessions / sizeof g_sessions[0])) { mods_draw_replay(l); return; }
+    DrawReplay *st = &g_sessions[g_session_top];
+    if (!st->begun) replay_begin(st);
+    replay_ops(st, l);
+}
+
+void mods_draw_session_close(const ModDrawList *rest) {
+    if (g_session_top < 0) { mods_draw_replay(rest); return; }
+    if (g_session_top >= (int)(sizeof g_sessions / sizeof g_sessions[0])) { g_session_top--; mods_draw_replay(rest); return; }
+    DrawReplay *st = &g_sessions[g_session_top];
+    if (st->begun) {
+        if (rest && rest->nops) replay_ops(st, rest);
+        replay_end(st);
+    } else mods_draw_replay(rest);
+    g_session_top--;
+}
+
+static void replay_ops(DrawReplay *st, const ModDrawList *l) {
+    int fi = 0;
+    int depth = st->depth, tdepth = st->tdepth, texture_mode = st->texture_mode, adepth = st->adepth;
+    const char *bound = st->bound_buf[0] ? st->bound_buf : NULL;
     for (int i = 0; i < l->nops; i++) {
         switch (l->ops[i]) {
         case MOD_OP_PUSH:
@@ -229,7 +291,11 @@ void mods_draw_replay(const ModDrawList *l) {
         case MOD_OP_COLOR: glColor4f(l->f[fi], l->f[fi + 1], l->f[fi + 2], l->f[fi + 3]); fi += 4; break;
         case MOD_OP_BIND: {
             int s = l->ops[++i];
-            if (s >= 0 && s < l->nstr) { bind_named(l->strs[s]); bound = l->strs[s]; }
+            if (s >= 0 && s < l->nstr) {
+                bind_named(l->strs[s]);
+                snprintf(st->bound_buf, sizeof st->bound_buf, "%s", l->strs[s]);
+                bound = st->bound_buf;
+            }
             break;
         }
         case MOD_OP_ENABLE: { GLenum c = cap_of(l->ops[++i]); if (c) glEnable(c); break; }
@@ -309,15 +375,10 @@ void mods_draw_replay(const ModDrawList *l) {
             break;
         }
     }
-    while (adepth-- > 0) glPopAttrib();
-    if (tdepth > 0) {
-        glMatrixMode(GL_TEXTURE);
-        while (tdepth-- > 0) glPopMatrix();
-    }
-    glMatrixMode(GL_MODELVIEW);
-    while (depth-- > 0) glPopMatrix();
-    glPopMatrix();
-    glPopAttrib();
+    st->depth = depth;
+    st->tdepth = tdepth;
+    st->texture_mode = texture_mode;
+    st->adepth = adepth;
 }
 
 /* ---- the front ends' passes --------------------------------------------------------------------------------- */

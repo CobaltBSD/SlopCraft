@@ -23,7 +23,14 @@ public class NetHandlerPlayClient implements net.minecraft.network.play.INetHand
     public NetworkManager getNetworkManager() { return netManager; }
     public com.mojang.authlib.GameProfile getGameProfile() { return profile; }
     public void sendPacket(Packet<?> packetIn) { netManager.sendPacket(packetIn); }
+    /** the connection is closed (the client leaves its world: slopcraft.forge.Events): nothing of the engine's to
+     *  release here, but a coremod's hook at its start runs (Xaero's minimap ends its session) */
     public void cleanup() {}
+
+    /** the client has joined its world: the engine did the work (src/net_client.c); slopcraft.forge.Events calls
+     *  this once the client's world and player are there, for a coremod's hook at its end (Xaero's minimap starts its
+     *  session with this connection - EngineTransforms carries the hook into this body) */
+    public void handleJoinGame(net.minecraft.network.play.server.SPacketJoinGame packetIn) {}
     /** the client's advancements: the engine's (slopcraft.forge.Advancements.client) */
     public net.minecraft.client.multiplayer.ClientAdvancementManager getAdvancementManager() { return slopcraft.forge.Advancements.client(); }
     public void onDisconnect(net.minecraft.util.text.ITextComponent reason) {}

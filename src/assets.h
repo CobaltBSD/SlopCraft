@@ -93,4 +93,12 @@ typedef uint8_t *(*AssetFallback)(void *ctx, const char *ns, const char *path, s
 typedef void (*AssetFallbackList)(void *ctx, const char *ns, const char *dir_prefix, AssetVisitor fn, void *fn_ctx);
 void assets_set_fallback(AssetFallback fn, AssetFallbackList list, void *ctx);
 
+/* ---- the Forge mods' jars as resource packs (mods.c) ----
+ * Under Forge every mod jar is a resource pack between the selected packs and the default resources, so what a jar
+ * ships under assets/minecraft/ replaces vanilla's file or adds one vanilla lacks (a painting mod's paintings, a
+ * mod's own copy of a vanilla model template). The Lua mods' layer above never does that; this one is the Forge
+ * jars' only, asked after the selected packs and before the default resources (lang files excepted: those are
+ * merged by the fallback). NULL with no Forge mod loaded. */
+void assets_set_override(AssetFallback fn, void *ctx);
+
 #endif

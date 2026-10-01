@@ -156,6 +156,47 @@ public class BufferBuilder {
     /** a renderer that threw between begin and draw: the batch is dropped, so the next renderer's begin works */
     public void sc_abandon() { isDrawing = false; reset(); }
 
+    /** the vertices in their VertexFormat's own layout, as vanilla's buffer holds them: what a mod hands a
+     *  VertexBuffer (a sky's stars in a VBO: Ice and Fire's) or reads back */
+    public java.nio.ByteBuffer getByteBuffer() {
+        VertexFormat f = vertexFormat != null ? vertexFormat : net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION;
+        int size = Math.max(1, f.getSize()), per = perVertex();
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocateDirect(Math.max(1, vertexCount) * size).order(java.nio.ByteOrder.nativeOrder());
+        int texAt = 3, colAt = colorAt(), lightAt = colAt + ((fmt & 2) != 0 ? 4 : 0), normAt = lightAt + ((fmt & 4) != 0 ? 2 : 0);
+        java.util.List<VertexFormatElement> els = f.getElements();
+        for (int v = 0; v < vertexCount; v++) {
+            int base = v * per;
+            for (int k = 0; k < els.size(); k++) {
+                VertexFormatElement e = els.get(k);
+                int at = v * size + f.getOffset(k);
+                float[] src;
+                switch (e.getUsage()) {
+                case POSITION: src = new float[] {data[base], data[base + 1], data[base + 2]}; break;
+                case UV:
+                    if (e.getIndex() == 0) src = (fmt & 1) != 0 ? new float[] {data[base + texAt], data[base + texAt + 1]} : new float[2];
+                    else src = (fmt & 4) != 0 ? new float[] {data[base + lightAt], data[base + lightAt + 1]} : new float[2];
+                    break;
+                case COLOR: src = (fmt & 2) != 0 ? new float[] {data[base + colAt] * 255, data[base + colAt + 1] * 255, data[base + colAt + 2] * 255, data[base + colAt + 3] * 255}
+                                                 : new float[] {255, 255, 255, 255}; break;
+                case NORMAL: src = (fmt & 8) != 0 ? new float[] {data[base + normAt] * 127, data[base + normAt + 1] * 127, data[base + normAt + 2] * 127} : new float[3]; break;
+                default: src = new float[0]; break;
+                }
+                for (int c = 0; c < e.getElementCount(); c++) {
+                    float x = c < src.length ? src[c] : 0;
+                    switch (e.getType()) {
+                    case FLOAT: bb.putFloat(at + c * 4, x); break;
+                    case UBYTE: case BYTE: bb.put(at + c, (byte) Math.round(x)); break;
+                    case USHORT: case SHORT: bb.putShort(at + c * 2, (short) Math.round(x)); break;
+                    case UINT: case INT: bb.putInt(at + c * 4, Math.round(x)); break;
+                    default: break;
+                    }
+                }
+            }
+        }
+        bb.limit(vertexCount * size);
+        return bb;
+    }
+
     public VertexFormat getVertexFormat() { return vertexFormat; }
     public int getVertexCount() { return vertexCount; }
     public int getDrawMode() { return drawMode; }

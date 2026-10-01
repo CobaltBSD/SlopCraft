@@ -49,6 +49,65 @@ public class LaunchClassLoader extends URLClassLoader {
     private final Set<String> invalidClasses = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Set<String> classLoaderExceptions = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private final Set<String> transformerExceptions = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    /* What really comes from the loader that defined this one: the launcher's own package. Under LaunchWrapper an
+     * exclusion means "the parent loads it", and the parent (the JVM's application loader) has the whole class path;
+     * here this loader IS the application's, and the jars a coremod or tweaker brings are only on it - so an
+     * exclusion a tweaker adds (Mixin excludes its own packages and ASM's) means what it is for: the class is not
+     * transformed, and is defined once, here. Delegating it would find nothing, or a second copy of a package half
+     * of which is already defined here (ASM's ClassReader beside another loader's Label). */
+    private final Set<String> parentFirst = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    /* SlopCraft: transformers that also see the classes excluded from transformation - the layer's adaptations of a
+     * library to this loader (slopcraft.forge.LoaderCompat), never a mod's */
+    private final List<IClassTransformer> alwaysTransformers = new CopyOnWriteArrayList<>();
+
+    public void sc_registerAlwaysTransformer(IClassTransformer t) { if (t != null) alwaysTransformers.add(t); }
+
+    /* SlopCraft: the engine's classes (the full shim's slopcraft.forge.EngineTransforms). A transformer is written
+     * against vanilla's bytecode, which an engine class is not: the transformers get vanilla's own bytes of such a
+     * class, and what they changed is merged into the shim's. */
+    public interface SCEngineClasses {
+        byte[] vanilla(String className);
+        byte[] merge(String className, byte[] shim, byte[] vanilla, byte[] transformed);
+        /** a vanilla class under the client jar's obfuscated names, and back (slopcraft.forge.NotchNames) */
+        byte[] toNotch(byte[] deobf);
+        byte[] fromNotch(byte[] notch);
+    }
+    private volatile SCEngineClasses engineClasses;
+    public void sc_setEngineClasses(SCEngineClasses e) { engineClasses = e; }
+
+    /* SlopCraft: the transformers that run before FML's DeobfuscationTransformer (a coremod's whose plugin sorts up to
+     * 1000, as FMLDeobfTweaker sorts; slopcraft.forge.Coremods marks them): they see a vanilla class under its
+     * obfuscated names, as the client jar has it, and every other transformer sees it under the deobfuscated ones.
+     * The layer's classes are deobfuscated already, so a vanilla class is renamed back for the first group and
+     * forward again after it (NotchNames) - only when one of them changed it. */
+    private final Set<IClassTransformer> preDeobf = Collections.synchronizedSet(Collections.newSetFromMap(new java.util.IdentityHashMap<IClassTransformer, Boolean>()));
+    public int sc_transformerCount() { return transformers.size(); }
+    public void sc_preDeobfFrom(int index) { for (int i = index; i < transformers.size(); i++) preDeobf.add(transformers.get(i)); }
+
+    /* SlopCraft: the name a transformer gets for a vanilla class, as under FML - its obfuscated (Notch) name, the
+     * transformed name being the deobfuscated one. Coremods take that difference to mean they run in an obfuscated
+     * game, and look members up by their SRG names, which is what this game's classes have; with the two names
+     * equal they would take it for a development workspace and look for MCP names. The class files are found by
+     * their deobfuscated names, which is how the shim's jar holds them. */
+    private volatile Map<String, String> notchNames;
+    private String notchName(String transformedName) {
+        Map<String, String> m = notchNames;
+        if (m == null) {
+            m = new java.util.HashMap<>();
+            try (InputStream in = getResourceAsStream("slopcraft/forge/notch-classes.txt")) {
+                if (in != null) {
+                    java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8));
+                    for (String l; (l = r.readLine()) != null; ) {
+                        int sp = l.indexOf(' ');
+                        if (sp > 0) m.put(l.substring(sp + 1).trim().replace('/', '.'), l.substring(0, sp).replace('/', '.'));
+                    }
+                }
+            } catch (IOException e) { /* no map: the names stay equal */ }
+            notchNames = m;
+        }
+        String n = m.get(transformedName);
+        return n != null ? n : transformedName;
+    }
     private IClassNameTransformer renameTransformer;
 
     /** the JVM's system class loader: the class path, with the JVM's own application loader as the parent that
@@ -67,6 +126,7 @@ public class LaunchClassLoader extends URLClassLoader {
         this.parent = appLoader != null ? appLoader : LaunchClassLoader.class.getClassLoader();
         // the JDK's packages come from the platform loader (Java 8: the extension loader), through super's parent-first delegation
         addClassLoaderExclusion("net.minecraft.launchwrapper.");
+        parentFirst.add("net.minecraft.launchwrapper.");
         addTransformerExclusion("javax.");
         addTransformerExclusion("argo.");
         addTransformerExclusion("org.objectweb.asm.");
@@ -100,26 +160,27 @@ public class LaunchClassLoader extends URLClassLoader {
 
     @Override
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-        // the launcher's own package (and whatever a tweaker excludes) is the loader's that defined this class
-        for (String ex : classLoaderExceptions) if (name.startsWith(ex)) return parent.loadClass(name);
+        // the launcher's own package is the loader's that defined this class
+        for (String ex : parentFirst) if (name.startsWith(ex)) return parent.loadClass(name);
         return super.loadClass(name, resolve);
     }
 
     @Override
     public Class<?> findClass(final String name) throws ClassNotFoundException {
         if (invalidClasses.contains(name)) throw new ClassNotFoundException(name);
-        for (String ex : classLoaderExceptions) if (name.startsWith(ex)) return parent.loadClass(name);
+        for (String ex : parentFirst) if (name.startsWith(ex)) return parent.loadClass(name);
         Class<?> cached = cachedClasses.get(name);
         if (cached != null) return cached;
         synchronized (getClassLoadingLock(name)) {
             cached = cachedClasses.get(name);
             if (cached != null) return cached;
-            for (String ex : transformerExceptions) {
-                if (name.startsWith(ex)) {
-                    Class<?> c = defineFromSources(name, name, false);
-                    cachedClasses.put(name, c);
-                    return c;
-                }
+            boolean excluded = false;
+            for (String ex : transformerExceptions) if (name.startsWith(ex)) { excluded = true; break; }
+            if (!excluded) for (String ex : classLoaderExceptions) if (name.startsWith(ex)) { excluded = true; break; }
+            if (excluded) {
+                Class<?> c = defineFromSources(name, name, false);
+                cachedClasses.put(name, c);
+                return c;
             }
             String transformedName = transformName(name);
             Class<?> c = cachedClasses.get(transformedName);
@@ -135,7 +196,18 @@ public class LaunchClassLoader extends URLClassLoader {
             String path = untransformedName.replace('.', '/') + ".class";
             URL url = findResource(path);
             byte[] basic = url == null ? null : readFully(url);
-            byte[] bytes = transform ? runTransformers(untransformedName, transformedName, basic) : basic;
+            byte[] bytes = basic;
+            if (transform) {
+                String name = untransformedName.equals(transformedName) ? notchName(transformedName) : untransformedName;
+                SCEngineClasses ec = engineClasses;
+                byte[] vanilla = ec != null && !transformers.isEmpty() && basic != null ? ec.vanilla(transformedName) : null;
+                if (vanilla != null) bytes = ec.merge(transformedName, basic, vanilla, runTransformers(name, transformedName, vanilla, ec));
+                else bytes = runTransformers(name, transformedName, basic, ec);
+            }
+            for (IClassTransformer t : alwaysTransformers) {
+                try { bytes = t.transform(untransformedName, transformedName, bytes); }
+                catch (Throwable e) { System.err.println("LaunchClassLoader: " + t.getClass().getName() + " failed on " + transformedName + ": " + e); }
+            }
             if (bytes == null) {
                 invalidClasses.add(transformedName);
                 throw new ClassNotFoundException(transformedName);
@@ -154,7 +226,9 @@ public class LaunchClassLoader extends URLClassLoader {
         } catch (ClassNotFoundException e) {
             throw e;
         } catch (Throwable t) {
-            invalidClasses.add(transformedName);
+            // a class that cannot be defined is not looked for again - unless what failed was the JVM itself (a
+            // stack overflow from a deep chain of class loads), which says nothing about the class
+            if (!(t instanceof VirtualMachineError)) invalidClasses.add(transformedName);
             throw new ClassNotFoundException(transformedName, t);
         }
     }
@@ -179,13 +253,49 @@ public class LaunchClassLoader extends URLClassLoader {
     private String untransformName(String name) { return renameTransformer != null ? renameTransformer.unmapClassName(name) : name; }
     private String transformName(String name) { return renameTransformer != null ? renameTransformer.remapClassName(name) : name; }
 
-    private byte[] runTransformers(String name, String transformedName, byte[] basicClass) {
-        for (IClassTransformer t : transformers) {
+    /* A transformer that throws leaves the class as it was before it: under FML that is a crash, here the class is
+     * defined without that one transformer's change. A coremod's patch is written against vanilla's bytecode, and
+     * the class it looks for its hook in may be one of the engine's (generated) classes, where the code it wants to
+     * patch is not there: failing the definition would take the class away from everyone, the game included. */
+    private final Set<String> transformerFailures = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    private byte[] runTransformers(String name, String transformedName, byte[] basicClass, SCEngineClasses ec) {
+        List<IClassTransformer> all = transformers;
+        if (preDeobf.isEmpty() || ec == null || basicClass == null || name.equals(transformedName)) return runTransformers(name, transformedName, basicClass, all);
+        List<IClassTransformer> before = new ArrayList<>(), after = new ArrayList<>();
+        for (IClassTransformer t : all) (preDeobf.contains(t) ? before : after).add(t);
+        // a vanilla class (it has an obfuscated name), with transformers that sort before FML's deobfuscation
+        byte[] notch;
+        try { notch = ec.toNotch(basicClass); }
+        catch (Throwable e) {
+            System.err.println("LaunchClassLoader: " + transformedName + " could not be given its obfuscated names (" + e + ")");
+            return runTransformers(name, transformedName, basicClass, all);
+        }
+        byte[] changed = runTransformers(name, transformedName, notch, before);
+        byte[] bytes = basicClass;
+        if (changed != notch && changed != null) {
+            try { bytes = ec.fromNotch(changed); }
+            catch (Throwable e) {
+                System.err.println("LaunchClassLoader: " + transformedName + " as the coremods changed it could not be deobfuscated again (" + e
+                                   + "); the class is defined without their change");
+            }
+        } else if (changed == null) bytes = null;
+        return runTransformers(name, transformedName, bytes, after);
+    }
+
+    private byte[] runTransformers(String name, String transformedName, byte[] basicClass, List<IClassTransformer> list) {
+        for (IClassTransformer t : list) {
+            byte[] before = basicClass;
             try {
                 basicClass = t.transform(name, transformedName, basicClass);
             } catch (Throwable e) {
-                System.err.println("LaunchClassLoader: transformer " + t.getClass().getName() + " failed on " + transformedName + ": " + e);
-                throw e;
+                basicClass = before;
+                if (transformerFailures.add(t.getClass().getName() + " " + transformedName)) {
+                    System.err.println("LaunchClassLoader: transformer " + t.getClass().getName() + " failed on " + transformedName
+                                       + " (" + e + "); the class is defined without its change");
+                    StackTraceElement[] st = e.getStackTrace();
+                    for (int i = 0; i < st.length && i < 4; i++) System.err.println("LaunchClassLoader:   at " + st[i]);
+                }
             }
         }
         return basicClass;

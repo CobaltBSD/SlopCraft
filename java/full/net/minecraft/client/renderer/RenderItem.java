@@ -46,7 +46,10 @@ public class RenderItem implements net.minecraft.client.resources.IResourceManag
     }
 
     public void renderItem(ItemStack stack, net.minecraft.client.renderer.block.model.IBakedModel model) {
-        if (stack != null && !stack.isEmpty()) slopcraft.forge.client.Draw.item(sc_engineId(stack), stack.getMetadata(), -1);
+        if (stack == null || stack.isEmpty()) return;
+        // on a screen: the item's icon where the matrix the mod set up puts the model (JEI draws its list so)
+        if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.itemModel(sc_engineId(stack), stack.getCount(), stack.getMetadata());
+        else slopcraft.forge.client.Draw.item(sc_engineId(stack), stack.getMetadata(), -1);
     }
 
     public void renderItem(ItemStack stack, EntityLivingBase entitylivingbaseIn,

@@ -1,5 +1,6 @@
 /* ClassScanner - reads the annotations of a class file without loading it (Forge's ASM-based ModDiscoverer, written
- * from scratch without ASM). Only RuntimeVisibleAnnotations on the class, its fields and its methods are decoded;
+ * from scratch without ASM). The annotations on the class, its fields and its methods are decoded - the runtime
+ * invisible ones too, as FML's ASM scan records them (JEI finds its plugins by a CLASS-retention @JEIPlugin);
  * element values become String / Integer / Long / Float / Double / Boolean / Character / String (class descriptor) /
  * EnumValue / List / Map (nested annotation). */
 package slopcraft.forge;
@@ -95,7 +96,7 @@ public final class ClassScanner {
         for (int i = 0; i < n; i++) {
             String name = utf(in.readUnsignedShort());
             int len = in.readInt();
-            if (name.equals("RuntimeVisibleAnnotations")) {
+            if (name.equals("RuntimeVisibleAnnotations") || name.equals("RuntimeInvisibleAnnotations")) {
                 int count = in.readUnsignedShort();
                 for (int k = 0; k < count; k++) out.add(annotation());
             } else {

@@ -50,6 +50,7 @@ public final class ModLoader {
     public static SCModContainer byId(String id) {
         if (id == null) return null;
         for (SCModContainer m : MODS) if (m.modid.equals(id)) return m;
+        if (id.equals("mcp") || id.equals("FML")) return FORGE;
         if (id.equals("minecraft")) return MINECRAFT;
         if (id.equals("forge")) return FORGE;
         return null;
@@ -75,15 +76,16 @@ public final class ModLoader {
             String n = f.getName().toLowerCase(Locale.ROOT);
             if (f.isFile() && (n.endsWith(".jar") || n.endsWith(".zip"))) candidates.add(f);
         }
-        // coremods first: their transformers have to be in place before any mod (or game) class is defined
-        for (File f : Coremods.load(candidates, modsDir.getAbsoluteFile().getParentFile())) {
+        // coremods first: their transformers have to be in place before any mod (or game) class is defined - the C
+        // side had Coremods load them as the JVM came up, and this is the list of jars that hold mods
+        for (File f : Coremods.modJars(candidates, modsDir)) {
             try {
                 found.addAll(scanJar(f));
             } catch (Exception e) {
                 Host.log(1, "forge: could not read " + f.getName() + ": " + e);
             }
         }
-        if (found.isEmpty()) {
+        if (found.isEmpty() && Coremods.MOD_CONTAINERS.isEmpty()) {
             if (!jars.isEmpty()) Host.log(0, "forge: no @Mod classes in " + jars.size() + " jar(s) in " + modsDir);
             return 0;
         }
@@ -104,8 +106,9 @@ public final class ModLoader {
             classLoader = new URLClassLoader(urls, own);
         }
         Thread.currentThread().setContextClassLoader(classLoader);
+        Coremods.makeContainers();          // before the sort: a mod may require a coremod's container (MixinBooter)
         sort(found);
-        return MODS.size();
+        return MODS.size() + Coremods.FOREIGN.size();
     }
 
     private static List<SCModContainer> scanJar(File f) throws IOException {
@@ -171,10 +174,17 @@ public final class ModLoader {
         if (o.has("logoFile")) md.logoFile = o.get("logoFile").getAsString();
         JsonElement authors = o.has("authorList") ? o.get("authorList") : o.get("authors");
         if (authors != null && authors.isJsonArray()) for (JsonElement a : authors.getAsJsonArray()) md.authorList.add(a.getAsString());
+        // "modid" or "modid@versionRange" (Mekanism's "forge@[14.23.5.2768,)"), as FML's MetadataCollection reads them
         if (useMeta && o.has("dependencies") && o.get("dependencies").isJsonArray())
-            for (JsonElement d : o.getAsJsonArray("dependencies")) m.after.add(d.getAsString());
+            for (JsonElement d : o.getAsJsonArray("dependencies")) m.after.add(idOf(d.getAsString()));
         if (useMeta && o.has("requiredMods") && o.get("requiredMods").isJsonArray())
-            for (JsonElement d : o.getAsJsonArray("requiredMods")) m.required.add(d.getAsString());
+            for (JsonElement d : o.getAsJsonArray("requiredMods")) m.required.add(idOf(d.getAsString()));
+    }
+
+    /** the mod id of a dependency entry, without its "@versionRange" */
+    static String idOf(String dep) {
+        int at = dep.indexOf('@');
+        return (at >= 0 ? dep.substring(0, at) : dep).trim();
     }
 
     private static final Map<File, net.minecraftforge.fml.common.discovery.ModCandidate> CANDIDATES = new HashMap<>();
@@ -213,6 +223,7 @@ public final class ModLoader {
             byId.put(m.modid, m);
         }
         /* missing required dependencies: drop the mod (and whatever requires it) */
+        Set<File> dropped = new HashSet<>();
         boolean changed = true;
         while (changed) {
             changed = false;
@@ -220,8 +231,11 @@ public final class ModLoader {
                 SCModContainer m = it.next();
                 for (String r : m.required) {
                     if (r.equals("forge") || r.equals("minecraft") || r.equals("FML") || r.equals("Forge") || r.equals("mcp")) continue;
-                    if (!byId.containsKey(r)) {
+                    boolean foreign = false;
+                    for (ModContainer c : foreignContainers()) if (r.equals(c.getModId())) foreign = true;
+                    if (!byId.containsKey(r) && !foreign) {
                         Host.log(1, "forge: mod " + m.modid + " requires " + r + ", which is not installed; " + m.modid + " is not loaded");
+                        if (m.source != null) dropped.add(m.source);
                         it.remove();
                         changed = true;
                         break;
@@ -229,6 +243,9 @@ public final class ModLoader {
                 }
             }
         }
+        // the annotations of a jar left with no loaded mod are not the game's to find
+        for (SCModContainer m : byId.values()) dropped.remove(m.source);
+        for (File j : dropped) asmData.sc_removeCandidate(j);
         List<SCModContainer> list = new ArrayList<>(byId.values());
         Map<SCModContainer, Set<SCModContainer>> preds = new HashMap<>();
         for (SCModContainer m : list) preds.put(m, new LinkedHashSet<>());
@@ -278,6 +295,9 @@ public final class ModLoader {
     static void construct() {
         state = LoaderState.CONSTRUCTING;
         Compat.injectCapabilities(asmData);
+        // the coremods' own containers first, as FML lists them before the mods: MixinBooter queues its late mixins
+        // (the ones aimed at mods' classes) here, before any mod class is loaded
+        Coremods.postForeign(new FMLConstructionEvent(classLoader, asmData, null));
         for (SCModContainer m : MODS) {
             Loader.instance().setActiveModContainer(m);
             try {
@@ -390,6 +410,11 @@ public final class ModLoader {
     /* ------------------------------------------------------------------ stages */
     static void preInit() {
         state = LoaderState.PREINITIALIZATION;
+        // ForgeModContainer's preInit comes first: ForgeChunkManager's configuration (the full shim has it)
+        try { Class.forName("slopcraft.forge.ChunkLoading").getMethod("config").invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        catch (Throwable t) { Host.log(1, "forge: ForgeChunkManager's configuration: " + t); }
+        Coremods.postForeign(new FMLPreInitializationEvent());
         for (SCModContainer m : MODS) m.dispatch(new FMLPreInitializationEvent());
         ObjectHolders.apply();
     }
@@ -405,17 +430,29 @@ public final class ModLoader {
         Registrar.fireRegistryEvents(true);
         ObjectHolders.apply();
         state = LoaderState.INITIALIZATION;
+        Coremods.postForeign(new FMLInitializationEvent());
         for (SCModContainer m : MODS) m.dispatch(new FMLInitializationEvent());
         for (SCModContainer m : MODS) m.dispatch(new FMLInterModComms.IMCEvent());
         state = LoaderState.POSTINITIALIZATION;
+        Coremods.postForeign(new FMLPostInitializationEvent());
         for (SCModContainer m : MODS) m.dispatch(new FMLPostInitializationEvent());
         state = LoaderState.AVAILABLE;
+        Coremods.postForeign(new FMLLoadCompleteEvent());
         for (SCModContainer m : MODS) m.dispatch(new FMLLoadCompleteEvent());
         Registrar.afterInit();
         int ok = 0;
         for (SCModContainer m : MODS) if (!m.disabled) ok++;
         Host.log(0, "forge: " + ok + " of " + MODS.size() + " mod(s) loaded");
+        for (SCModContainer m : MODS)
+            if (!m.disabled && m.errors > 0) Host.log(1, "forge:   " + m.modid + ": " + m.errors + " error(s) while loading, the first: " + m.firstError);
     }
 
-    public static void dispatchAll(FMLEvent e) { for (SCModContainer m : MODS) m.dispatch(e); }
+    public static void dispatchAll(FMLEvent e) { Coremods.postForeign(e); for (SCModContainer m : MODS) m.dispatch(e); }
+
+    /** the coremods' own containers (IFMLLoadingPlugin.getModContainerClass), which are in FML's mod list too */
+    public static List<ModContainer> foreignContainers() {
+        List<ModContainer> l = new ArrayList<>();
+        for (Object o : Coremods.FOREIGN) if (o instanceof ModContainer) l.add((ModContainer) o);
+        return l;
+    }
 }

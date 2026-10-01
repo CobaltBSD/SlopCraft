@@ -217,6 +217,16 @@ LIBS = com/google/guava/guava/21.0/guava-21.0.jar com/google/code/gson/gson/2.8.
 	com/mojang/text2speech/1.10.3/text2speech-1.10.3.jar oshi-project/oshi-core/1.1/oshi-core-1.1.jar \
 	net/java/dev/jna/jna/4.4.0/jna-4.4.0.jar org/ow2/asm/asm/9.6/asm-9.6.jar java3d/vecmath/1.5.2/vecmath-1.5.2.jar
 
+# The libraries Forge's installer adds to the game's class path, which mods use as Forge's own (CraftTweaker and Quark
+# Trove's collections, a Scala mod Scala's library): put on the game's class path when they are in libraries/, as
+# the launcher lays them out. Nothing in the shim needs them, so a missing one is not an error.
+FORGE_LIBS = net/sf/trove4j/trove4j/3.0.3/trove4j-3.0.3.jar org/apache/maven/maven-artifact/3.5.3/maven-artifact-3.5.3.jar \
+	lzma/lzma/0.0.1/lzma-0.0.1.jar com/typesafe/config/1.2.1/config-1.2.1.jar org/jline/jline/3.5.1/jline-3.5.1.jar \
+	com/typesafe/akka/akka-actor_2.11/2.3.3/akka-actor_2.11-2.3.3.jar org/scala-lang/scala-library/2.11.1/scala-library-2.11.1.jar \
+	org/scala-lang/scala-reflect/2.11.1/scala-reflect-2.11.1.jar org/scala-lang/scala-compiler/2.11.1/scala-compiler-2.11.1.jar \
+	org/scala-lang/modules/scala-xml_2.11/1.0.2/scala-xml_2.11-1.0.2.jar \
+	org/scala-lang/modules/scala-parser-combinators_2.11/1.0.1/scala-parser-combinators_2.11-1.0.1.jar
+
 # ShimGen reaches into the JDK's own copy of ASM (jdk.internal.org.objectweb.asm), so on Java 9 and newer the tool
 # is compiled and run with the packages it needs exported to it (the JDK fragment's ax; Java 8 has no modules).
 ASM_EXPORTS = --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
@@ -246,8 +256,8 @@ full: binpatches asm-extras
 	echo "java: building the generator"; \
 	"$$JAVAC" $$axc -nowarn -cp "$$w/gentool$$tj" -d "$$w/gentool" java/tools/ShimGen.java $$t8; \
 	"$$JAVAC" -nowarn -d "$$w/tools" java/tools/Reobf.java; \
-	"$$JAVAC" $$axc -nowarn -d "$$w/gentool" java/tools/Transplant.java; \
-	rm -rf "$$w/gen" "$$w/real-mcp" "$$w/real-srg" "$$w/engine-real-mcp" "$$w/genout" "$$w/genout-srg" "$$w/jar"; \
+	"$$JAVAC" $$axc -nowarn -cp "$$w/gentool" -d "$$w/gentool" java/tools/Transplant.java; \
+	rm -rf "$$w/gen" "$$w/real-mcp" "$$w/real-srg" "$$w/engine-real-mcp" "$$w/genout" "$$w/genout-srg" "$$w/vanilla-srg" "$$w/jar"; \
 	echo "java: generating the shim (vanilla patched by Forge, split into real classes and the engine's)"; \
 	"$$JAVA" $$ax -Xmx3g -cp "$$w/gentool$$tj" ShimGen --client '$(CLIENT_JAR)' --binpatches "$$b/forge/binpatches.jar" \
 	  --mcp tools/mcp --forge '$(FORGE_UNIVERSAL)' --forge-src '$(FORGE_SOURCES)' --hand java/src --overlay java/full \
@@ -263,14 +273,19 @@ full: binpatches asm-extras
 	  --report "$$w/transplant.txt"; \
 	"$$JAVA" -cp "$$w/tools" Reobf --mcp tools/mcp --lib "$$w/real-mcp" --in "$$w/genout" --out "$$w/genout-srg" > "$$w/reobf-full.log"; \
 	tail -n 1 "$$w/reobf-full.log"; \
+	"$$JAVA" -cp "$$w/tools" Reobf --mcp tools/mcp --lib "$$w/real-mcp" --in "$$w/engine-real-mcp" --out "$$w/vanilla-srg" > "$$w/reobf-vanilla.log"; \
 	mkdir -p "$$w/jar/slopcraft/forge"; \
 	cp -r "$$w/real-srg/." "$$w/jar/"; \
 	cp -r "$$w/genout-srg/." "$$w/jar/"; \
 	cp -r "$$w/override-srg/." "$$w/jar/"; \
 	cp "$$w/gen/slopcraft/forge/stubs.txt" "$$w/jar/slopcraft/forge/stubs.txt"; \
+	mkdir -p "$$w/jar/sc_vanilla"; cp -r "$$w/vanilla-srg/." "$$w/jar/sc_vanilla/"; \
+	sed -n 's/^CL: //p' tools/mcp/joined.srg > "$$w/jar/slopcraft/forge/notch-classes.txt"; \
+	grep -E '^(CL|FD|MD): ' tools/mcp/joined.srg > "$$w/jar/slopcraft/forge/notch.srg"; \
 	rm -f "$$b/slopcraft-forge.jar"; \
 	"$$JAR" cf "$$b/slopcraft-forge.jar" -C "$$w/jar" .; \
-	{ echo "$$w/vanilla-resources.jar"; echo "$$w/asm-extras.jar"; for j in $(LIBS); do echo "libraries/$$j"; done; } > "$$b/slopcraft-forge.classpath"; \
+	{ echo "$$w/vanilla-resources.jar"; echo "$$w/asm-extras.jar"; for j in $(LIBS); do echo "libraries/$$j"; done; \
+	  for j in $(FORGE_LIBS); do [ ! -f "libraries/$$j" ] || echo "libraries/$$j"; done; } > "$$b/slopcraft-forge.classpath"; \
 	head -n 4 "$$w/coverage.txt"; \
 	echo "java: built $$b/slopcraft-forge.jar and its class path, $$b/slopcraft-forge.classpath"
 

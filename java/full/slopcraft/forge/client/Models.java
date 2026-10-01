@@ -832,8 +832,27 @@ public final class Models {
     /** every quad of a model for a state (every side, then the general ones) in the engine's layout */
     private static Quads quads(IBakedModel m, IBlockState state, long rand) {
         List<float[]> out = new ArrayList<>();
-        for (EnumFacing side : EnumFacing.values()) for (BakedQuad q : m.getQuads(state, side, rand)) out.add(quad(q, side.getIndex()));
-        for (BakedQuad q : m.getQuads(state, null, rand)) out.add(quad(q, -1));
+        // a block's model is asked once for each layer the block is drawn in, as Forge's chunk builder does (a model
+        // may give a layer's quads only); a quad two layers both give is taken once
+        List<net.minecraft.util.BlockRenderLayer> layers = new ArrayList<>();
+        if (state != null) {
+            try {
+                for (net.minecraft.util.BlockRenderLayer l : net.minecraft.util.BlockRenderLayer.values())
+                    if (state.getBlock().canRenderInLayer(state, l)) layers.add(l);
+            } catch (Throwable t) { layers.clear(); }
+        }
+        if (layers.isEmpty()) layers.add(null);
+        java.util.Set<BakedQuad> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        try {
+            for (net.minecraft.util.BlockRenderLayer l : layers) {
+                net.minecraftforge.client.ForgeHooksClient.setRenderLayer(l);
+                for (EnumFacing side : EnumFacing.values())
+                    for (BakedQuad q : m.getQuads(state, side, rand)) if (seen.add(q)) out.add(quad(q, side.getIndex()));
+                for (BakedQuad q : m.getQuads(state, null, rand)) if (seen.add(q)) out.add(quad(q, -1));
+            }
+        } finally {
+            net.minecraftforge.client.ForgeHooksClient.setRenderLayer(null);
+        }
         Quads r = new Quads();
         r.count = out.size();
         r.data = new float[r.count * 25];

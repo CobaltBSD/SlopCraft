@@ -1,0 +1,13 @@
+# The engine's members that do nothing by design (java/tools/ShimGen.java, SILENT): "owner name" or "owner *" for
+# every member of the class not written by hand. A generated member listed here is not reported as unwired when a
+# mod reaches it - it is not a gap. GL state: the engine draws, and what a mod draws through GlStateManager is
+# recorded with the state the layer does carry (slopcraft.forge.client.Draw, GuiOps) and replayed with the engine's
+# own state; the frame's viewport, clears, texture units, outline mode, tex-gen and the like are the engine's. (A
+# mod's own GL11 call of the same kind reaches the context: slopcraft.forge.client.GLBridge.)
+net/minecraft/client/renderer/GlStateManager *
+net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
+# vanilla's data fixers, which a mod's MinecraftServer.getDataFixer builds (a structure template's): the engine
+# upgrades its own saves, so what the engine's classes would add to a fixer is nothing
+net/minecraft/world/storage/WorldInfo registerFixes
+net/minecraft/world/chunk/storage/AnvilChunkLoader registerFixes
+net/minecraft/entity/item/EntityItem registerFixesItem

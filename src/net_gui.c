@@ -61,6 +61,32 @@ typedef struct {
 
 static NetWinExt *ext(ContainerScreen *cs) { return cs->ext; }
 
+static void net_win_close(ContainerScreen *cs, Game *g);
+
+const char *net_gui_vanilla_container(const Screen *s, int geom[4]) {
+    static const char *const BY_TYPE[] = {
+        [NW_CHEST] = "GuiChest", [NW_CRAFTING] = "GuiCrafting", [NW_FURNACE] = "GuiFurnace", [NW_DISPENSER] = "GuiDispenser",
+        [NW_ENCHANT] = "GuiEnchantment", [NW_BREWING] = "GuiBrewingStand", [NW_VILLAGER] = "GuiMerchant",
+        [NW_BEACON] = "GuiBeacon", [NW_ANVIL] = "GuiRepair", [NW_HOPPER] = "GuiHopper", [NW_SHULKER] = "GuiShulkerBox",
+        [NW_HORSE] = "GuiScreenHorseInventory",
+    };
+    const char *n = s && s->cls ? s->cls->name : NULL;
+    const char *vanilla = NULL;
+    ContainerScreen *cs;
+    if (!n || !s->data || (strcmp(n, "GuiContainer") && strcmp(n, "GuiContainerCreative") && strcmp(n, "GuiMerchant")
+                           && strcmp(n, "GuiEnchantment") && strcmp(n, "GuiRepair") && strcmp(n, "GuiBeacon"))) return NULL;
+    cs = s->data;
+    if (cs->kind == -1) vanilla = "GuiInventory";
+    else if (cs->kind == -2) vanilla = "GuiContainerCreative";
+    else if (cs->on_close == net_win_close && cs->ext) {
+        int t = ext(cs)->type;
+        if (t >= 0 && t < NW_UNKNOWN) vanilla = BY_TYPE[t];
+    }
+    if (!vanilla) return NULL;
+    geom[0] = cs->left; geom[1] = cs->top; geom[2] = cs->xsize; geom[3] = cs->ysize;
+    return vanilla;
+}
+
 static int window_type_of(const char *type) {
     struct { const char *id; int t; } static const MAP[] = {
         {"minecraft:chest", NW_CHEST}, {"minecraft:container", NW_CHEST}, {"minecraft:crafting_table", NW_CRAFTING},

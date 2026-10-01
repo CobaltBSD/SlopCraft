@@ -25,3 +25,8 @@ stubs net/minecraft/world/World getCurrentMoonPhaseFactorBody getSunBrightnessFa
 stubs net/minecraft/client/gui/FontRenderer wrapFormattedStringToWidth getFormatFromString setColor enableAlpha getResource sizeStringToWidth
 stubs net/minecraft/client/renderer/entity/RenderPlayer
 stubs net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
+# the screen classes mods subclass: what the hand-written classes leave unwired (GuiScreen.addButton, the hover
+# text, Gui's sprite drawing, a container screen's slot lookups) is vanilla's code over the wired drawing calls
+net/minecraft/client/gui/GuiButton
+net/minecraft/client/gui/GuiTextField
+net/minecraft/client/gui/inventory/GuiContainer

@@ -169,6 +169,10 @@ public abstract class World implements IBlockAccess {
         if (!isRemote) slopcraft.forge.Tiles.sendUpdate(this, pos);
     }
 
+    /** the engine has the chunk loaded (vanilla's is abstract, over each side's chunk provider) */
+    protected boolean isChunkLoaded(int x, int z, boolean allowEmpty) {
+        return slopcraft.forge.Bridge.isLoaded(sc_dim, isRemote, (x << 4) + 8, (z << 4) + 8);
+    }
     public boolean isBlockLoaded(BlockPos pos) { return isBlockLoaded(pos, true); }
     public boolean isBlockLoaded(BlockPos pos, boolean allowEmpty) {
         return pos != null && pos.getY() >= 0 && pos.getY() < 256 && slopcraft.forge.Bridge.isLoaded(sc_dim, isRemote, pos.getX(), pos.getZ());
@@ -216,6 +220,43 @@ public abstract class World implements IBlockAccess {
     public WorldInfo getWorldInfo() {
         if (worldInfo == null) worldInfo = new WorldInfo(sc_dim, isRemote);
         return worldInfo;
+    }
+
+    /* ---- Forge's capabilities of the world (AttachCapabilitiesEvent<World>, over its provider's own), as Forge's
+     * initCapabilities makes them: gathered when the world loads (sc_initCapabilities, before WorldEvent.Load) or the
+     * first time a mod asks, and on the server kept in the dimension's data (WorldCapabilityData, "capabilities") */
+    private boolean sc_capsGathered;
+    private net.minecraftforge.common.capabilities.CapabilityDispatcher sc_caps;
+
+    public net.minecraftforge.common.capabilities.CapabilityDispatcher sc_initCapabilities() {
+        if (sc_capsGathered) return sc_caps;
+        sc_capsGathered = true;
+        try {
+            net.minecraftforge.common.capabilities.ICapabilityProvider parent = provider == null ? null : provider.initCapabilities();
+            sc_caps = net.minecraftforge.event.ForgeEventFactory.gatherCapabilities(this, parent);
+            if (sc_caps != null && !isRemote) {
+                net.minecraft.world.storage.MapStorage st = getPerWorldStorage();
+                net.minecraftforge.common.util.WorldCapabilityData data = (net.minecraftforge.common.util.WorldCapabilityData)
+                    st.getOrLoadData(net.minecraftforge.common.util.WorldCapabilityData.class, net.minecraftforge.common.util.WorldCapabilityData.ID);
+                if (data == null) {
+                    data = new net.minecraftforge.common.util.WorldCapabilityData(sc_caps);
+                    st.setData(net.minecraftforge.common.util.WorldCapabilityData.ID, data);
+                } else {
+                    data.setCapabilities(provider, sc_caps);
+                }
+            }
+        } catch (Throwable t) {
+            slopcraft.forge.Host.log(1, "forge: the capabilities of world " + sc_dim + ": " + t);
+        }
+        return sc_caps;
+    }
+    public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) {
+        net.minecraftforge.common.capabilities.CapabilityDispatcher d = sc_initCapabilities();
+        return d != null && d.hasCapability(capability, facing);
+    }
+    public <T> T getCapability(net.minecraftforge.common.capabilities.Capability<T> capability, net.minecraft.util.EnumFacing facing) {
+        net.minecraftforge.common.capabilities.CapabilityDispatcher d = sc_initCapabilities();
+        return d == null ? null : d.getCapability(capability, facing);
     }
 
     /* ---- WorldSavedData: vanilla's MapStorage (real code) over the engine's save directory. mapStorage is the
@@ -303,6 +344,11 @@ public abstract class World implements IBlockAccess {
         if (uuid == null) return null;
         for (net.minecraft.entity.player.EntityPlayer p : sc_players()) if (uuid.equals(p.getUniqueID())) return p;
         return null;
+    }
+
+    /** the chunks to tick with the ones mods keep loaded: ForgeChunkManager gives out no tickets here, so none more */
+    public java.util.Iterator<net.minecraft.world.chunk.Chunk> getPersistentChunkIterable(java.util.Iterator<net.minecraft.world.chunk.Chunk> chunkIterator) {
+        return chunkIterator;
     }
 
     /** playerEntities made what the engine has now */
@@ -636,21 +682,15 @@ public abstract class World implements IBlockAccess {
     private int sc_seaLevel = Integer.MIN_VALUE;
     public void setSeaLevel(int seaLevelIn) { this.sc_seaLevel = seaLevelIn; }
 
-    /** every entity the world has loaded: the engine's, as views */
+    /** every entity the world has loaded: the engine's, as views (not through getEntitiesWithinAABB, which a mod's
+     *  mixin may wrap with a walk of its own over the box: Valkyrien Skies') */
     public java.util.List<net.minecraft.entity.Entity> getLoadedEntityList() {
-        java.util.List<net.minecraft.entity.Entity> now = getEntitiesWithinAABB(net.minecraft.entity.Entity.class,
-            new net.minecraft.util.math.AxisAlignedBB(-3.0E7, -4096, -3.0E7, 3.0E7, 4096, 3.0E7), null);
+        java.util.List<net.minecraft.entity.Entity> now = sc_allEntities(net.minecraft.entity.Entity.class, null);
         loadedEntityList.clear();
         loadedEntityList.addAll(now);
         return loadedEntityList;
     }
 
-    public <T extends net.minecraft.entity.Entity> java.util.List<T> getEntities(Class<? extends T> entityType, com.google.common.base.Predicate<? super T> filter) {
-        java.util.List<T> out = new java.util.ArrayList<>();
-        for (net.minecraft.entity.Entity e : getLoadedEntityList())
-            if (entityType.isAssignableFrom(e.getClass()) && (filter == null || filter.apply(entityType.cast(e)))) out.add(entityType.cast(e));
-        return out;
-    }
 
     /** the engine works out who is asleep every tick itself (WorldServer's flag): nothing to recount on request */
     public void updateAllPlayersSleepingFlag() {}
@@ -1075,4 +1115,47 @@ public abstract class World implements IBlockAccess {
         }
         return out;
     }
+
+    /* ---- what mods ask most that is vanilla's logic over the parts above */
+
+    /** every entity of a class in the world (vanilla walks loadedEntityList): the engine's, in the whole world */
+    public <T extends net.minecraft.entity.Entity> java.util.List<T> getEntities(Class<? extends T> entityType,
+                                                                                 com.google.common.base.Predicate<? super T> filter) {
+        return sc_allEntities(entityType, filter);
+    }
+
+    /** the engine's entities in a box, for the layer's own callers (Chunk's lists): not through the public queries
+     *  a mod's mixin may wrap, which may call back into the chunk */
+    @SuppressWarnings("unchecked")
+    public final <T extends net.minecraft.entity.Entity> java.util.List<T> sc_entitiesIn(net.minecraft.entity.Entity except,
+            net.minecraft.util.math.AxisAlignedBB box, Class<? extends T> clazz, com.google.common.base.Predicate<? super T> filter) {
+        java.util.List<T> out = new java.util.ArrayList<>();
+        for (int id : slopcraft.forge.Engine.entitiesIn(this, except, box)) {
+            net.minecraft.entity.Entity e = slopcraft.forge.Peers.view(this, id);
+            if (e != null && clazz.isInstance(e) && (filter == null || filter.apply((T) e))) out.add((T) e);
+        }
+        return out;
+    }
+
+    private static final net.minecraft.util.math.AxisAlignedBB SC_WHOLE_WORLD =
+        new net.minecraft.util.math.AxisAlignedBB(-3.0E7D, -64.0D, -3.0E7D, 3.0E7D, 512.0D, 3.0E7D);
+
+    /** the whole world's entities straight from the engine, not through getEntitiesWithinAABB: a mod's mixin into
+     *  that (Valkyrien Skies' ships) walks the blocks of the box it is given, which for the whole world is forever */
+    @SuppressWarnings("unchecked")
+    public final <T extends net.minecraft.entity.Entity> java.util.List<T> sc_allEntities(Class<? extends T> clazz,
+                                                                                        com.google.common.base.Predicate<? super T> filter) {
+        java.util.List<T> out = new java.util.ArrayList<>();
+        for (int id : slopcraft.forge.Engine.entitiesIn(this, null, SC_WHOLE_WORLD)) {
+            net.minecraft.entity.Entity e = slopcraft.forge.Peers.view(this, id);
+            if (e != null && clazz.isInstance(e) && (filter == null || filter.apply((T) e))) out.add((T) e);
+        }
+        return out;
+    }
+
+    /** a mod's IWorldEventListener: kept as vanilla keeps it (the engine's own renderer and tracker are not
+     *  listeners, and the engine does not call a mod's back) */
+    protected java.util.List<IWorldEventListener> eventListeners = new java.util.ArrayList<>();
+    public void addEventListener(IWorldEventListener listener) { if (eventListeners == null) eventListeners = new java.util.ArrayList<>(); eventListeners.add(listener); }
+    public void removeEventListener(IWorldEventListener listener) { if (eventListeners != null) eventListeners.remove(listener); }
 }

@@ -148,4 +148,8 @@ public abstract class WorldProvider {
     }
 
     public abstract DimensionType getDimensionType();
+
+    /** Forge's: the capabilities a provider gives its world, under those mods attach (none, unless a mod's own
+     *  provider overrides it) */
+    public net.minecraftforge.common.capabilities.ICapabilityProvider initCapabilities() { return null; }
 }

@@ -36,13 +36,22 @@ public abstract class GuiScreen extends Gui implements GuiYesNoCallback {
         }
     }
 
+    /* Forge's patched mouseClicked: ActionPerformedEvent.Pre and Post around the button's action, so a mod acts on
+     * a button of another screen (one it added in InitGuiEvent) or takes one over */
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
         if (mouseButton != 0) return;
         for (GuiButton b : new ArrayList<>(this.buttonList)) {
             if (!b.mousePressed(this.mc, mouseX, mouseY)) continue;
+            net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
+                new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(this, b, this.buttonList);
+            if (net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(pre)) break;
+            b = pre.getButton();
             this.selectedButton = b;
             b.playPressSound(this.mc.getSoundHandler());
             this.actionPerformed(b);
+            if (this.equals(this.mc.currentScreen))
+                net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(
+                    new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Post(this, pre.getButton(), this.buttonList));
         }
     }
 
@@ -86,9 +95,30 @@ public abstract class GuiScreen extends Gui implements GuiYesNoCallback {
         this.fontRenderer = mc.fontRenderer;
         this.width = width;
         this.height = height;
-        this.buttonList.clear();
-        this.initGui();
+        // Forge's patched setWorldAndResolution: InitGuiEvent.Pre (a mod may cancel initGui) and Post around it,
+        // with the button list a mod adds its own buttons to
+        if (this.buttonList == null) this.buttonList = new ArrayList<>();
+        if (this.labelList == null) this.labelList = new ArrayList<>();
+        if (!net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Pre(this, this.buttonList))) {
+            this.buttonList.clear();
+            this.initGui();
+        }
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Post(this, this.buttonList));
     }
+
+    /** slopcraft.forge.Guis: this object as a view of one of the engine's own screens (made without its
+     *  constructor), for the GuiScreenEvents posted for that screen */
+    public final void sc_engineView(Minecraft mc, int width, int height) {
+        this.mc = mc;
+        this.itemRender = mc.getRenderItem();
+        this.fontRenderer = mc.fontRenderer;
+        this.width = width;
+        this.height = height;
+        if (this.buttonList == null) this.buttonList = new ArrayList<>();
+        if (this.labelList == null) this.labelList = new ArrayList<>();
+    }
+    public final List<GuiButton> sc_buttonList() { return buttonList; }
+    public final List<GuiLabel> sc_labelList() { return labelList; }
 
     public void setGuiSize(int w, int h) { this.width = w; this.height = h; }
 
@@ -100,7 +130,11 @@ public abstract class GuiScreen extends Gui implements GuiYesNoCallback {
 
     public void drawDefaultBackground() { this.drawWorldBackground(0); }
 
-    public void drawWorldBackground(int tint) { this.drawGradientRect(0, 0, this.width, this.height, 0xC0101010, 0xD0101010); }
+    /** Forge's patched drawWorldBackground: BackgroundDrawnEvent after the shade (JEI draws its item list on it) */
+    public void drawWorldBackground(int tint) {
+        this.drawGradientRect(0, 0, this.width, this.height, 0xC0101010, 0xD0101010);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.GuiScreenEvent.BackgroundDrawnEvent(this));
+    }
 
     public boolean doesGuiPauseGame() { return true; }
 
@@ -114,35 +148,24 @@ public abstract class GuiScreen extends Gui implements GuiYesNoCallback {
         java.util.List<String> lines;
         try { lines = stack.getTooltip(this.mc.player, net.minecraft.client.util.ITooltipFlag.TooltipFlags.NORMAL); }
         catch (Throwable t) { lines = java.util.Collections.singletonList(stack.getDisplayName()); }
-        this.drawHoveringText(lines, x, y);
+        // Forge's: the item's own font, and the stack for the RenderTooltipEvents
+        FontRenderer font = stack.getItem().getFontRenderer(stack);
+        net.minecraftforge.fml.client.config.GuiUtils.preItemToolTip(stack);
+        try { this.drawHoveringText(lines, x, y, font == null ? this.fontRenderer : font); }
+        finally { net.minecraftforge.fml.client.config.GuiUtils.postItemToolTip(); }
     }
 
     public void drawHoveringText(String text, int x, int y) { this.drawHoveringText(java.util.Arrays.asList(text), x, y); }
 
-    /** GuiUtils.drawHoveringText: the dark box with the violet border, the lines inside it */
-    public void drawHoveringText(java.util.List<String> textLines, int x, int y) {
+    public void drawHoveringText(java.util.List<String> textLines, int x, int y) { drawHoveringText(textLines, x, y, this.fontRenderer); }
+
+    /** Forge's: GuiUtils.drawHoveringText - RenderTooltipEvent.Pre (a mod moves or cancels it), the dark box with the
+     *  violet border (RenderTooltipEvent.Color), the lines in the font (PostBackground, PostText: AppleSkin's food
+     *  values) */
+    protected void drawHoveringText(java.util.List<String> textLines, int x, int y, FontRenderer font) {
         if (textLines == null || textLines.isEmpty()) return;
-        FontRenderer font = this.fontRenderer != null ? this.fontRenderer : this.mc.fontRenderer;
-        int w = 0;
-        for (String s : textLines) w = Math.max(w, font.getStringWidth(s));
-        int tx = x + 12, ty = y - 12;
-        int h = 8 + (textLines.size() > 1 ? 2 + (textLines.size() - 1) * 10 : 0);
-        if (tx + w > this.width) tx -= 28 + w;
-        if (ty + h + 6 > this.height) ty = this.height - h - 6;
-        int bg = 0xF0100010, b0 = 0x505000FF, b1 = (b0 & 0xFEFEFE) >> 1 | b0 & 0xFF000000;
-        this.drawGradientRect(tx - 3, ty - 4, tx + w + 3, ty - 3, bg, bg);
-        this.drawGradientRect(tx - 3, ty + h + 3, tx + w + 3, ty + h + 4, bg, bg);
-        this.drawGradientRect(tx - 3, ty - 3, tx + w + 3, ty + h + 3, bg, bg);
-        this.drawGradientRect(tx - 4, ty - 3, tx - 3, ty + h + 3, bg, bg);
-        this.drawGradientRect(tx + w + 3, ty - 3, tx + w + 4, ty + h + 3, bg, bg);
-        this.drawGradientRect(tx - 3, ty - 3 + 1, tx - 3 + 1, ty + h + 3 - 1, b0, b1);
-        this.drawGradientRect(tx + w + 2, ty - 3 + 1, tx + w + 3, ty + h + 3 - 1, b0, b1);
-        this.drawGradientRect(tx - 3, ty - 3, tx + w + 3, ty - 3 + 1, b0, b0);
-        this.drawGradientRect(tx - 3, ty + h + 2, tx + w + 3, ty + h + 3, b1, b1);
-        for (int i = 0; i < textLines.size(); i++) {
-            font.drawStringWithShadow(textLines.get(i), (float) tx, (float) ty, -1);
-            ty += i == 0 ? 12 : 10;
-        }
+        if (font == null) font = this.fontRenderer != null ? this.fontRenderer : this.mc.fontRenderer;
+        net.minecraftforge.fml.client.config.GuiUtils.drawHoveringText(textLines, x, y, this.width, this.height, -1, font);
     }
 
     public static boolean isKeyComboCtrlX(int keyID) { return keyID == 45 && isCtrlKeyDown() && !isShiftKeyDown() && !isAltKeyDown(); }

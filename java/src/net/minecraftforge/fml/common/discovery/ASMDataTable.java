@@ -30,5 +30,12 @@ public class ASMDataTable {
     public void addASMData(ModCandidate candidate, String annotation, String className, String objectName, Map<String, Object> info) {
         byAnnotation.computeIfAbsent(annotation, k -> new LinkedHashSet<>()).add(new ASMData(candidate, annotation, className, objectName, info));
     }
+    /** SlopCraft: a jar none of whose mods is loaded (a required mod is missing) leaves the table, so another mod
+     *  that looks its plugins up by annotation (Hwyla's @WailaPlugin, JEI's @JEIPlugin) does not find classes of a mod
+     *  that is not there */
+    public void sc_removeCandidate(java.io.File jar) {
+        for (Set<ASMData> s : byAnnotation.values())
+            s.removeIf(d -> d.getCandidate() != null && jar.equals(d.getCandidate().getModContainer()));
+    }
     public Set<ASMData> getAll(String annotation) { Set<ASMData> s = byAnnotation.get(annotation); return s == null ? Collections.emptySet() : s; }
 }

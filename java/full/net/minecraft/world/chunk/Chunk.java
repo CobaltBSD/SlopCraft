@@ -146,19 +146,6 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
         return net.minecraft.util.math.MathHelper.floor(e.posX) >> 4 == this.x && net.minecraft.util.math.MathHelper.floor(e.posZ) >> 4 == this.z;
     }
     public long getInhabitedTime() { return world == null ? 0L : slopcraft.forge.Engine.chunkInhabited(world, this.x, this.z); }
-    /** the engine's entities in the box, as World.getEntitiesWithinAABBExcludingEntity collects them chunk by chunk */
-    public void getEntitiesWithinAABBForEntity(net.minecraft.entity.Entity entityIn, net.minecraft.util.math.AxisAlignedBB aabb,
-                                               java.util.List<net.minecraft.entity.Entity> listToFill, com.google.common.base.Predicate<? super net.minecraft.entity.Entity> filter) {
-        if (world == null) return;
-        for (net.minecraft.entity.Entity e : world.getEntitiesWithinAABBExcludingEntity(entityIn, aabb))
-            if (sc_in(e) && (filter == null || filter.apply(e)) && !listToFill.contains(e)) listToFill.add(e);
-    }
-    public <T extends net.minecraft.entity.Entity> void getEntitiesOfTypeWithinAABB(Class<? extends T> entityClass, net.minecraft.util.math.AxisAlignedBB aabb,
-                                                                                java.util.List<T> listToFill, com.google.common.base.Predicate<? super T> filter) {
-        if (world == null) return;
-        for (T e : world.getEntitiesWithinAABB(entityClass, aabb, filter))
-            if (sc_in(e) && !listToFill.contains(e)) listToFill.add(e);
-    }
 
     /** vanilla's: whether every section from startY to endY is empty (a path finder's ChunkCache skips such a box) -
      *  the generator's sections or primer, or the engine's chunk's (one that is not loaded is empty, as vanilla's
@@ -183,6 +170,23 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
         }
         for (int i = startY; i <= endY; i += 16) if ((mask & (1 << (i >> 4))) != 0) return false;
         return true;
+    }
+
+
+    /** the entities of this chunk in a box (vanilla keeps them in the chunk's entity lists): the engine's entities
+     *  in the box whose position is in this chunk, so a mod that walks the chunks of an area gets each once */
+    public void getEntitiesWithinAABBForEntity(net.minecraft.entity.Entity entityIn, net.minecraft.util.math.AxisAlignedBB aabb,
+                                               java.util.List<net.minecraft.entity.Entity> listToFill,
+                                               com.google.common.base.Predicate<? super net.minecraft.entity.Entity> filter) {
+        if (world == null || aabb == null || listToFill == null) return;
+        for (net.minecraft.entity.Entity e : world.sc_entitiesIn(entityIn, aabb, net.minecraft.entity.Entity.class, filter))
+            if (sc_in(e) && !listToFill.contains(e)) listToFill.add(e);
+    }
+    public <T extends net.minecraft.entity.Entity> void getEntitiesOfTypeWithinAABB(Class<? extends T> entityClass, net.minecraft.util.math.AxisAlignedBB aabb,
+                                                                                   java.util.List<T> listToFill, com.google.common.base.Predicate<? super T> filter) {
+        if (world == null || aabb == null || listToFill == null) return;
+        for (T e : world.<T>sc_entitiesIn(null, aabb, entityClass, filter))
+            if (sc_in(e) && !listToFill.contains(e)) listToFill.add(e);
     }
 
     public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) { return false; }

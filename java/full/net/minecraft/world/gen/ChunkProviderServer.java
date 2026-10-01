@@ -30,6 +30,22 @@ public class ChunkProviderServer implements net.minecraft.world.chunk.IChunkProv
     public boolean isChunkGeneratedAt(int x, int z) { return loaded(x, z); }
 
     /** the engine unloads chunks by itself */
+    /** the loaded chunks: the engine keeps them around its players, so those within the server's view of each */
+    public java.util.Collection<Chunk> getLoadedChunks() {
+        java.util.Map<Long, Chunk> out = new java.util.LinkedHashMap<>();
+        if (world == null) return out.values();
+        int r = 10;
+        for (net.minecraft.entity.player.EntityPlayer p : world.playerEntities) {
+            int cx = net.minecraft.util.math.MathHelper.floor(p.posX) >> 4, cz = net.minecraft.util.math.MathHelper.floor(p.posZ) >> 4;
+            for (int x = cx - r; x <= cx + r; x++)
+                for (int z = cz - r; z <= cz + r; z++) {
+                    long k = net.minecraft.util.math.ChunkPos.asLong(x, z);
+                    if (!out.containsKey(k) && loaded(x, z)) out.put(k, world.getChunk(x, z));
+                }
+        }
+        return out.values();
+    }
+
     public void queueUnload(Chunk chunkIn) {}
     public void queueUnloadAll() {}
     public boolean tick() { return false; }

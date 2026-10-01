@@ -30,7 +30,7 @@ public class FMLInterModComms {
         public NBTTagCompound getNBTValue() { return (NBTTagCompound) value; }
         public ItemStack getItemStackValue() { return (ItemStack) value; }
         public ResourceLocation getResourceLocationValue() { return (ResourceLocation) value; }
-        public Class<?> getMessageType() { return value.getClass(); }
+        public Class<?> getMessageType() { return function ? java.util.function.Function.class : value.getClass(); }
         public boolean isStringMessage() { return value instanceof String; }
         public boolean isItemStackMessage() { return value instanceof ItemStack; }
         public boolean isNBTMessage() { return value instanceof NBTTagCompound; }
@@ -75,6 +75,7 @@ public class FMLInterModComms {
     public static void sendRuntimeMessage(Object sourceMod, String modId, String key, ItemStack value) { enqueue(modId, key, value, false, containerOf(sourceMod)); }
     public static void sendRuntimeMessage(Object sourceMod, String modId, String key, ResourceLocation value) { enqueue(modId, key, value, false, containerOf(sourceMod)); }
     public static <T, V> boolean sendFunctionMessage(String modId, String key, String functionClassName) { return enqueue(modId, key, functionClassName, true, null); }
+    public static void sendRuntimeFunctionMessage(Object sourceMod, String modId, String key, String functionClassName) { enqueue(modId, key, functionClassName, true, containerOf(sourceMod)); }
     public static com.google.common.collect.ImmutableList<IMCMessage> fetchRuntimeMessages(Object forMod) {
         ModContainer mc = containerOf(forMod);
         if (mc == null) mc = Loader.instance().activeModContainer();

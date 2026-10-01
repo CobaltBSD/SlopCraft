@@ -95,8 +95,85 @@ public class Transplant {
             if (!Files.isRegularFile(rp)) continue;
             process(name, p, rp);
         }
-        String summary = String.format("Transplant: %d method bodies, %d private methods and %d fields added, %d classes copied",
-                                       transplanted, addedMethods, addedFields, copiedClasses);
+        // every engine class: vanilla's private fields it does not have (ShimGen generates what a mod can link
+        // against, and a private field is not that) - a mod reaches them by name through reflection
+        // (ObfuscationReflectionHelper, ReflectionHelper.findField), often from a static initializer, where a
+        // NoSuchFieldException breaks the whole class. The field is there, holding its default.
+        int privateFields = 0, privateMethods = 0;
+        for (Path p : files) {
+            String name = genDir.relativize(p).toString().replace('\\', '/');
+            name = name.substring(0, name.length() - ".class".length());
+            Path rp = realDir.resolve(name + ".class");
+            if (!Files.isRegularFile(rp)) continue;
+            ClassNode comp = read(p), real = read(rp);
+            Set<String> have = new HashSet<>();
+            for (FieldNode f : comp.fields) have.add(f.name);
+            int added = 0;
+            for (FieldNode rf : real.fields) {
+                if ((rf.access & Opcodes.ACC_PRIVATE) == 0 || (rf.access & Opcodes.ACC_SYNTHETIC) != 0 || have.contains(rf.name)) continue;
+                FieldNode nf = new FieldNode(rf.access, rf.name, rf.desc, rf.signature, rf.value);
+                // nothing of ours assigns it: a final would stay its default only by accident of the verifier -
+                // except vanilla's LOGGER, which is always LogManager.getLogger() and is given that
+                if ((rf.access & Opcodes.ACC_STATIC) != 0 && rf.value == null && rf.desc.equals(LOGGER)) initLogger(comp, rf.name);
+                else if (rf.value == null) nf.access &= ~Opcodes.ACC_FINAL;
+                comp.fields.add(nf);
+                added++;
+            }
+            // and vanilla's private methods, as neutral bodies: what a mod's Mixin @Shadows or @Injects into in one of
+            // these classes is there (the engine never calls it, so the mixin applies and changes nothing), where a
+            // missing target fails the whole mixin and, with it, every other change it makes to the class
+            Set<String> haveM = new HashSet<>();
+            for (MethodNode m : comp.methods) haveM.add(m.name + m.desc);
+            for (MethodNode rm : real.methods) {
+                if ((rm.access & Opcodes.ACC_PRIVATE) == 0 || (rm.access & (Opcodes.ACC_SYNTHETIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0
+                    || rm.name.startsWith("<") || haveM.contains(rm.name + rm.desc)) continue;
+                MethodNode nm = new MethodNode(rm.access, rm.name, rm.desc, rm.signature, rm.exceptions.toArray(new String[0]));
+                Type rt = Type.getReturnType(rm.desc);
+                InsnList l = new InsnList();
+                switch (rt.getSort()) {
+                    case Type.VOID: break;
+                    case Type.LONG: l.add(new InsnNode(Opcodes.LCONST_0)); break;
+                    case Type.FLOAT: l.add(new InsnNode(Opcodes.FCONST_0)); break;
+                    case Type.DOUBLE: l.add(new InsnNode(Opcodes.DCONST_0)); break;
+                    case Type.OBJECT: case Type.ARRAY: l.add(new InsnNode(Opcodes.ACONST_NULL)); break;
+                    default: l.add(new InsnNode(Opcodes.ICONST_0)); break;
+                }
+                l.add(new InsnNode(rt.getOpcode(Opcodes.IRETURN)));
+                nm.instructions = l;
+                int locals = (rm.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+                for (Type t : Type.getArgumentTypes(rm.desc)) locals += t.getSize();
+                nm.maxLocals = locals;
+                nm.maxStack = 2;
+                comp.methods.add(nm);
+                added++;
+                privateMethods++;
+            }
+            // and the compiler's accessors of them (access$000), with vanilla's bodies: a nested class that runs as
+            // vanilla's bytecode inside an engine class (EntityVillager$PriceInfo) reaches its outer class's private
+            // members through them
+            for (MethodNode rm : real.methods) {
+                if ((rm.access & Opcodes.ACC_SYNTHETIC) == 0 || (rm.access & Opcodes.ACC_STATIC) == 0 || !rm.name.startsWith("access$")
+                    || haveM.contains(rm.name + rm.desc)) continue;
+                comp.methods.add(rm);
+                haveM.add(rm.name + rm.desc);
+                added++;
+                privateMethods++;
+            }
+            // vanilla's fields in vanilla's order, the layer's own after them: a mod reaches a private field by its
+            // index too (ReflectionHelper.getPrivateValue(GuiScreen.class, gui, 7), the Aether's buttonList)
+            Map<String, Integer> order = new HashMap<>();
+            for (int k = 0; k < real.fields.size(); k++) order.put(real.fields.get(k).name, k);
+            List<FieldNode> sorted = new ArrayList<>(comp.fields);
+            sorted.sort(Comparator.comparingInt(fn -> order.getOrDefault(fn.name, Integer.MAX_VALUE)));
+            boolean moved = !sorted.equals(comp.fields);
+            if (moved) { comp.fields.clear(); comp.fields.addAll(sorted); }
+            if (added == 0 && !moved) continue;
+            write(comp, p);
+            privateFields += added;
+        }
+        String summary = String.format("Transplant: %d method bodies, %d private methods and %d fields added, %d classes copied; "
+                                       + "%d private members added for reflection and mixins (%d of them methods)",
+                                       transplanted, addedMethods, addedFields, copiedClasses, privateFields, privateMethods);
         System.out.println(summary);
         if (reportFile != null) Files.write(Paths.get(reportFile), (summary + "\n" + report).getBytes(StandardCharsets.UTF_8));
     }
@@ -136,6 +213,11 @@ public class Transplant {
         /* the transplanted methods whose bodies name a field the compiled class has with another type: they keep
          * their stub (and are reported), since their vanilla body could not link */
         final Set<MethodNode> broken = new HashSet<>();
+        /* vanilla's anonymous classes a body names whose names the compiled class's own anonymous classes have
+         * (EntityPlayer$1 is a data walker in vanilla, something else in the hand-written class): copied under
+         * names of their own (EntityPlayer$sc_1), and the vanilla bodies that name them renamed to match */
+        final Map<String, String> renamed = new HashMap<>();
+        final List<MethodNode> bodies = new ArrayList<>();
         MethodNode current;
 
         Job(ClassNode comp, ClassNode real) {
@@ -218,6 +300,7 @@ public class Transplant {
         }
         if (done.isEmpty() && inherited == 0) return;
         drain(j, name);
+        if (!j.renamed.isEmpty()) for (MethodNode m : j.bodies) rename(m, j.renamed);
         // a body that could not link goes back to its stub
         for (MethodNode cm : j.broken) {
             Object[] o = stubs.get(cm);
@@ -247,6 +330,7 @@ public class Transplant {
         while (!j.work.isEmpty()) {
             MethodNode m = j.work.poll();
             j.current = m;
+            j.bodies.add(m);
             for (AbstractInsnNode in = m.instructions.getFirst(); in != null; in = in.getNext()) {
                 if (in instanceof FieldInsnNode) {
                     FieldInsnNode f = (FieldInsnNode) in;
@@ -291,7 +375,10 @@ public class Transplant {
         j.compFields.put(name, nf);
         addedFields++;
         boolean st = (rf.access & Opcodes.ACC_STATIC) != 0;
-        if (st && rf.value == null) {
+        if (st && rf.value == null && desc.equals(LOGGER)) {
+            initLogger(j.comp, name);
+            j.log.append("  field static ").append(name).append(' ').append(desc).append(" (LogManager.getLogger())\n");
+        } else if (st && rf.value == null) {
             // a final static with no initialiser would be null for ever: take the final off, and say so
             nf.access &= ~Opcodes.ACC_FINAL;
             j.log.append("  UNINIT-STATIC ").append(name).append(' ').append(desc).append('\n');
@@ -299,6 +386,26 @@ public class Transplant {
             if (!st) nf.access &= ~Opcodes.ACC_FINAL;   // no constructor of ours assigns it
             j.log.append("  field ").append(st ? "static " : "").append(name).append(' ').append(desc).append('\n');
         }
+    }
+
+    static final String LOGGER = "Lorg/apache/logging/log4j/Logger;";
+
+    /** vanilla's LOGGER = LogManager.getLogger(): the one static whose initialiser is always that, so a copied one is
+     *  given it (in the compiled class's static initializer, made if it has none) */
+    static void initLogger(ClassNode comp, String name) {
+        MethodNode ci = null;
+        for (MethodNode m : comp.methods) if (m.name.equals("<clinit>")) ci = m;
+        if (ci == null) {
+            ci = new MethodNode(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+            ci.instructions.add(new InsnNode(Opcodes.RETURN));
+            ci.maxStack = 1;
+            comp.methods.add(ci);
+        }
+        InsnList init = new InsnList();
+        init.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "org/apache/logging/log4j/LogManager", "getLogger", "()Lorg/apache/logging/log4j/Logger;", false));
+        init.add(new FieldInsnNode(Opcodes.PUTSTATIC, comp.name, name, LOGGER));
+        ci.instructions.insert(init);
+        ci.maxStack = Math.max(ci.maxStack, 1);
     }
 
     static void needMethod(Job j, String name, String desc) {
@@ -320,6 +427,48 @@ public class Transplant {
         j.log.append("  method ").append(key).append('\n');
     }
 
+    /** the same class: its super class, interfaces and members' names and types */
+    static boolean sameShape(ClassNode a, ClassNode b) {
+        if (!Objects.equals(a.superName, b.superName) || !a.interfaces.equals(b.interfaces)) return false;
+        Set<String> ma = new HashSet<>(), mb = new HashSet<>();
+        for (MethodNode m : a.methods) ma.add(m.name + m.desc);
+        for (MethodNode m : b.methods) mb.add(m.name + m.desc);
+        for (FieldNode f : a.fields) ma.add(f.name + ":" + f.desc);
+        for (FieldNode f : b.fields) mb.add(f.name + ":" + f.desc);
+        return ma.equals(mb);
+    }
+
+    /** a body's references to classes copied under other names (Job.renamed), renamed */
+    static void rename(MethodNode m, Map<String, String> names) {
+        jdk.internal.org.objectweb.asm.commons.SimpleRemapper r = new jdk.internal.org.objectweb.asm.commons.SimpleRemapper(names);
+        for (AbstractInsnNode in = m.instructions.getFirst(); in != null; in = in.getNext()) {
+            if (in instanceof TypeInsnNode) ((TypeInsnNode) in).desc = r.mapType(((TypeInsnNode) in).desc);
+            else if (in instanceof MethodInsnNode) {
+                MethodInsnNode x = (MethodInsnNode) in;
+                x.owner = r.mapType(x.owner);
+                x.desc = r.mapMethodDesc(x.desc);
+            } else if (in instanceof FieldInsnNode) {
+                FieldInsnNode x = (FieldInsnNode) in;
+                x.owner = r.mapType(x.owner);
+                x.desc = r.mapDesc(x.desc);
+            } else if (in instanceof LdcInsnNode && ((LdcInsnNode) in).cst instanceof Type) {
+                ((LdcInsnNode) in).cst = r.mapValue(((LdcInsnNode) in).cst);
+            } else if (in instanceof MultiANewArrayInsnNode) {
+                ((MultiANewArrayInsnNode) in).desc = r.mapDesc(((MultiANewArrayInsnNode) in).desc);
+            } else if (in instanceof InvokeDynamicInsnNode) {
+                InvokeDynamicInsnNode x = (InvokeDynamicInsnNode) in;
+                x.desc = r.mapMethodDesc(x.desc);
+                for (int i = 0; i < x.bsmArgs.length; i++) x.bsmArgs[i] = r.mapValue(x.bsmArgs[i]);
+            } else if (in instanceof FrameNode) {
+                FrameNode f = (FrameNode) in;
+                if (f.local != null) for (int i = 0; i < f.local.size(); i++) if (f.local.get(i) instanceof String) f.local.set(i, r.mapType((String) f.local.get(i)));
+                if (f.stack != null) for (int i = 0; i < f.stack.size(); i++) if (f.stack.get(i) instanceof String) f.stack.set(i, r.mapType((String) f.stack.get(i)));
+            }
+        }
+        if (m.localVariables != null) for (LocalVariableNode lv : m.localVariables) { lv.desc = r.mapDesc(lv.desc); lv.signature = null; }
+        if (m.tryCatchBlocks != null) for (TryCatchBlockNode tc : m.tryCatchBlocks) if (tc.type != null) tc.type = r.mapType(tc.type);
+    }
+
     /* an anonymous or synthetic nested class of the owner (Entity$1, EntityLiving$2) that the compiled output does
      * not have: copied from vanilla, and what it names of its outer class is added like the bodies' own needs */
     static final Set<String> copied = new HashSet<>();
@@ -331,17 +480,31 @@ public class Transplant {
             if (t.getSort() != Type.OBJECT) return;
             cls = t.getInternalName();
         }
-        if (!cls.startsWith(owner + "$") || copied.contains(cls)) return;
+        if (!cls.startsWith(owner + "$") || copied.contains(cls) || j.renamed.containsKey(cls)) return;
         Path dst = genDir.resolve(cls + ".class");
-        if (Files.isRegularFile(dst)) return;
         Path src = realDir.resolve(cls + ".class");
+        String as = cls;
+        if (Files.isRegularFile(dst)) {
+            // the compiled class's own nested class of this name: vanilla's, if it is the same class (one ShimGen
+            // took as it is); an anonymous class of the hand-written source otherwise, and vanilla's comes beside it
+            if (!cls.substring(owner.length() + 1).matches("\\d+") || !Files.isRegularFile(src) || sameShape(read(dst), read(src))) return;
+            as = owner + "$sc_" + cls.substring(owner.length() + 1);
+            j.renamed.put(cls, as);
+            dst = genDir.resolve(as + ".class");
+        }
         if (!Files.isRegularFile(src)) { j.log.append("  MISSING nested ").append(cls).append('\n'); return; }
         copied.add(cls);
         ClassNode nc = read(src);
+        if (!as.equals(cls)) {
+            ClassNode rn = new ClassNode();
+            nc.accept(new jdk.internal.org.objectweb.asm.commons.ClassRemapper(rn,
+                new jdk.internal.org.objectweb.asm.commons.SimpleRemapper(cls, as)));
+            nc = rn;
+        }
         Files.createDirectories(dst.getParent());
         write(nc, dst);
         copiedClasses++;
-        j.log.append("  class ").append(cls).append('\n');
+        j.log.append("  class ").append(cls).append(as.equals(cls) ? "" : " as " + as).append('\n');
         // what it reaches in the outer class (the access$ methods, the outer's privates)
         for (MethodNode m : nc.methods) {
             for (AbstractInsnNode in = m.instructions.getFirst(); in != null; in = in.getNext()) {

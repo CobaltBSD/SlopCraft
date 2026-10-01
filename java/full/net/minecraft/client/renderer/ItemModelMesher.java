@@ -33,7 +33,33 @@ public class ItemModelMesher {
         ModelResourceLocation mrl = mesh != null ? mesh.getModelLocation(stack) : null;
         if (mrl == null && ModelLoader.sc_itemModels(it) != null) mrl = ModelLoader.sc_itemModels(it).get(stack.getMetadata());
         IBakedModel m = mrl == null ? null : modelManager.getModel(mrl);
-        return m != null ? m : modelManager.getMissingModel();
+        return m != null && m != modelManager.getMissingModel() ? m : engineDrawn();
+    }
+
+    /** the model of an item the layer has no model of in Java - vanilla's items, and any the engine draws from its
+     *  own models: no quads, and a built-in renderer, which is what it is. A mod that draws an item's quads itself
+     *  where it can (JEI's item list) then draws it through RenderItem instead, which the engine does; the quads of
+     *  the missing model would have drawn nothing, or the purple and black checks. */
+    private IBakedModel sc_engineDrawn;
+    private IBakedModel engineDrawn() {
+        if (sc_engineDrawn == null) {
+            final IBakedModel missing = modelManager.getMissingModel();
+            sc_engineDrawn = new IBakedModel() {
+                @Override public java.util.List<net.minecraft.client.renderer.block.model.BakedQuad> getQuads(net.minecraft.block.state.IBlockState state,
+                        net.minecraft.util.EnumFacing side, long rand) { return java.util.Collections.emptyList(); }
+                @Override public boolean isAmbientOcclusion() { return false; }
+                @Override public boolean isGui3d() { return false; }
+                @Override public boolean isBuiltInRenderer() { return true; }
+                @Override public TextureAtlasSprite getParticleTexture() { return missing == null ? null : missing.getParticleTexture(); }
+                @Override public net.minecraft.client.renderer.block.model.ItemCameraTransforms getItemCameraTransforms() {
+                    return net.minecraft.client.renderer.block.model.ItemCameraTransforms.DEFAULT;
+                }
+                @Override public net.minecraft.client.renderer.block.model.ItemOverrideList getOverrides() {
+                    return net.minecraft.client.renderer.block.model.ItemOverrideList.NONE;
+                }
+            };
+        }
+        return sc_engineDrawn;
     }
 
     public TextureAtlasSprite getParticleIcon(Item item) { return getParticleIcon(item, 0); }

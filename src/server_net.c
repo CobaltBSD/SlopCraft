@@ -1012,6 +1012,7 @@ enum { SVT_NET, SVT_WORLDS, SVT_WTICK, SVT_RANDOM, SVT_ENTITIES, SVT_TILES, SVT_
 
 void sv_tick_world(Game *g, World *w) {
     if (!w) return;
+    mods_event_world_tick(w, 0);        /* FMLCommonHandler.onPreWorldTick */
     svt_mark(SVT_WORLDS);
     /* DerivedWorldInfo: the clock and the weather belong to the overworld, so take them before ticking */
     if (w->derived_from) {
@@ -1081,6 +1082,21 @@ void sv_tick_world(Game *g, World *w) {
         if (g_mods_tile_tick_hook) g_mods_tile_tick_hook(w);   /* mods.h: the mods' ITickable tiles */
     }
     svt_mark(SVT_TILES);
+    mods_event_world_tick(w, 1);        /* FMLCommonHandler.onPostWorldTick */
+}
+
+/* FML's ServerTickEvent around MinecraftServer.tick, on whichever thread runs the server's tick: START before the
+ * network and the worlds, END after the trackers. Paired: an END is only posted for a tick whose START was. */
+static int g_sv_tick_event_open;
+static void sv_tick_event(int phase) {
+    if (phase == 0) {
+        if (g_sv_tick_event_open || !g_server.worlds[0] || g_server.paused) return;
+        g_sv_tick_event_open = 1;
+    } else {
+        if (!g_sv_tick_event_open) return;
+        g_sv_tick_event_open = 0;
+    }
+    mods_event_server_tick(phase);
 }
 
 /* the chunks nobody watches any more (PlayerChunkMap already stopped sending them) */
@@ -1202,6 +1218,7 @@ void server_world_closing(World *w) {
 /* game.c, at the start of run_tick: accept and read everything waiting, then NetHandlerPlayServer.update */
 void server_tick_pre(Game *g) {
     if (!g_server.running || g_server.g != g || g_server.thread) return;   /* threaded: the thread owns the tick */
+    sv_tick_event(0);
     sv_tick_network_and_players(g);
 }
 
@@ -1229,6 +1246,7 @@ static void sv_tick_network_and_players(Game *g) {
 void server_tick_post(Game *g) {
     if (!g_server.running || g_server.g != g || g_server.thread) return;
     sv_tick_worlds_and_trackers(g);
+    sv_tick_event(1);
 }
 
 /* IntegratedServer.tick: "Changing view distance to N, from M" - the server sends what the client is drawing.
@@ -1411,10 +1429,12 @@ static void sv_one_tick(Game *g) {
      * being generated) runs many ticks, and a command sent just after the change would be refused in them */
     sv_perm_refresh();
     svt_begin();
+    sv_tick_event(0);
     sv_tick_network_and_players(g);
     svt_mark(SVT_NET);
     sv_tick_worlds_and_trackers(g);
     svt_mark(SVT_NET);      /* the flush at its end */
+    sv_tick_event(1);
     svt_finish();
 }
 

@@ -177,15 +177,28 @@ int fj_start(const char *libpath, const char *home, const char *classpath, const
         probe.version = 0x00090000;
         fj_java9 = defaults(&probe) == JNI_OK;
     }
-    JavaVMOption opts[20];
+    JavaVMOption opts[48];
     int no = 0;
     /* the shim built against the real libraries names two dozen jars after it (forge_main.c), so this is big */
     static char cp[32768];
     snprintf(cp, sizeof cp, "-Djava.class.path=%s", classpath);
     opts[no++].optionString = cp;
-    /* DimensionType.register makes an enum constant at run time and names it, which needs java.lang's Enum open.
+    /* DimensionType.register makes an enum constant at run time and names it, which needs java.lang's Enum open; and
+     * Forge 1.12's mods were written for Java 8, where nothing of the JDK is closed: they reflect into a class loader
+     * to add a jar to it (MixinBooter, FML's own CoreModManager), into fields and methods of the JDK's collections,
+     * and Mixin into the class loaders' internals. The packages they reach are opened to them as Java 8 had them.
      * Java 8 has no modules - everything is open already - and does not know the option. */
-    if (fj_java9) opts[no++].optionString = "--add-opens=java.base/java.lang=ALL-UNNAMED";
+    if (fj_java9) {
+        static const char *const opens[] = {
+            "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+            "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED", "--add-opens=java.base/java.net=ALL-UNNAMED",
+            "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/java.util.jar=ALL-UNNAMED",
+            "--add-opens=java.base/java.io=ALL-UNNAMED", "--add-opens=java.base/java.nio=ALL-UNNAMED",
+            "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED", "--add-opens=java.base/java.security=ALL-UNNAMED",
+            "--add-opens=java.base/jdk.internal.loader=ALL-UNNAMED", "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
+        };
+        for (size_t i = 0; i < sizeof opens / sizeof opens[0]; i++) opts[no++].optionString = (char *)opens[i];
+    }
     opts[no++].optionString = "-Xrs";                 /* leave SIGINT / SIGTERM / console events to the game */
     opts[no++].optionString = "-Dfile.encoding=UTF-8";
     opts[no++].optionString = "-Djava.awt.headless=true";
@@ -210,7 +223,7 @@ int fj_start(const char *libpath, const char *home, const char *classpath, const
     static char extra[1024];
     if (extra_opts && *extra_opts) {
         snprintf(extra, sizeof extra, "%s", extra_opts);
-        for (char *t = strtok(extra, " "); t && no < 20; t = strtok(NULL, " ")) opts[no++].optionString = t;
+        for (char *t = strtok(extra, " "); t && no < (int)(sizeof opts / sizeof opts[0]); t = strtok(NULL, " ")) opts[no++].optionString = t;
     }
     for (int i = 0; i < no; i++) opts[i].extraInfo = NULL;
     JavaVMInitArgs args;

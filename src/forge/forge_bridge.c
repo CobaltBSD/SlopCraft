@@ -1391,12 +1391,55 @@ static void c_draw(int handle, int layer, int mx, int my, float partial) {
 
 /* A GuiOps recording ({int[] ops, String[] strings} at res[0] and res[strings_at]), replayed with the engine's GUI
  * drawing: a screen's layers, and what mods draw over the HUD (forge_ext.c). */
-void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at) {
+/* A GUI recording is replayed in one piece when the mod's drawing is over, or in pieces when the mod's own GL calls
+ * come between (slopcraft.forge.client.GLBridge.flush: what was recorded before such a call is drawn first). The
+ * pieces of one drawing share its matrix stack and texture switch, and the matrix the drawing started at, which an
+ * item drawn under a mod's own model matrix is placed against (ITEM_MODEL). */
+/* A GUI drawing's replay, which may come in chunks (a mod's own GL call between them draws what came before):
+ * the engine's matrices as it began, the matrix mode the drawing is in (a minimap sets a projection of its own in
+ * the window's pixels) and how deep it has pushed each stack */
+static struct {
+    int active, depth, tex, mode, pdepth, tdepth, moved, blendset;
+    GLfloat base[16], proj[16], texm[16];
+} g_gr;
+
+static void gui_replay_begin(void) {
+    g_gr.active = 1;
+    g_gr.depth = g_gr.pdepth = g_gr.tdepth = g_gr.moved = g_gr.blendset = 0;
+    g_gr.tex = 1;
+    g_gr.mode = GL_MODELVIEW;
+    /* the state a drawing may change (depth, alpha, blend, colour mask, the capabilities), back at its end */
+    glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT);
+    glGetFloatv(GL_MODELVIEW_MATRIX, g_gr.base);
+    glGetFloatv(GL_PROJECTION_MATRIX, g_gr.proj);
+    glGetFloatv(GL_TEXTURE_MATRIX, g_gr.texm);
+}
+
+/* the inverse of an affine column-major 4x4 (a GUI's base matrix): its 3x3 part inverted, then the translation */
+static int mat_affine_inverse(const GLfloat *m, GLfloat *out) {
+    float a = m[0], b = m[4], c = m[8], d = m[1], e = m[5], f = m[9], g = m[2], h = m[6], i = m[10];
+    float det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (det > -1e-12f && det < 1e-12f) return 0;
+    float r = 1.0f / det;
+    float inv[9] = {(e * i - f * h) * r, (c * h - b * i) * r, (b * f - c * e) * r,
+                    (f * g - d * i) * r, (a * i - c * g) * r, (c * d - a * f) * r,
+                    (d * h - e * g) * r, (b * g - a * h) * r, (a * e - b * d) * r};
+    memset(out, 0, 16 * sizeof *out);
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 3; col++) out[col * 4 + row] = inv[row * 3 + col];
+    for (int row = 0; row < 3; row++)
+        out[12 + row] = -(inv[row * 3] * m[12] + inv[row * 3 + 1] * m[13] + inv[row * 3 + 2] * m[14]);
+    out[15] = 1.0f;
+    return 1;
+}
+
+void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
     jintArray ja;
     jobjectArray js;
     jint *op;
     jsize n, ns;
-    int depth = 0, tex = 1;   /* tex: the mod's GlStateManager texture switch, which a Tessellator batch follows */
+    if (!g_gr.active) gui_replay_begin();
+    int depth = g_gr.depth, tex = g_gr.tex;   /* tex: the mod's GlStateManager texture switch, which a Tessellator batch follows */
     ja = (jintArray)(*env)->GetObjectArrayElement(env, res, 0);
     js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, strings_at);
     n = ja ? (*env)->GetArrayLength(env, ja) : 0;
@@ -1454,15 +1497,60 @@ void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at) {
             i += 8;
             break;
         }
-        case 8: glPushMatrix(); depth++; i += 1; break;
-        case 9: if (depth > 0) { glPopMatrix(); depth--; } i += 1; break;
+        case 8:                                                     /* PUSH, on the stack of the current mode */
+            if (g_gr.mode == GL_PROJECTION) { if (g_gr.pdepth < 1) { glPushMatrix(); g_gr.pdepth++; } }
+            else if (g_gr.mode == GL_TEXTURE) { if (g_gr.tdepth < 1) { glPushMatrix(); g_gr.tdepth++; } }
+            else { glPushMatrix(); depth++; }
+            i += 1;
+            break;
+        case 9:                                                     /* POP */
+            if (g_gr.mode == GL_PROJECTION) { if (g_gr.pdepth > 0) { glPopMatrix(); g_gr.pdepth--; } }
+            else if (g_gr.mode == GL_TEXTURE) { if (g_gr.tdepth > 0) { glPopMatrix(); g_gr.tdepth--; } }
+            else if (depth > 0) { glPopMatrix(); depth--; }
+            i += 1;
+            break;
+        case 18: {                                                  /* MATRIX_MODE m */
+            GLenum m = (GLenum)op[i + 1];
+            if (m == GL_MODELVIEW || m == GL_PROJECTION || m == GL_TEXTURE) { glMatrixMode(m); g_gr.mode = (int)m; g_gr.moved = 1; }
+            i += 2;
+            break;
+        }
+        case 19: glLoadIdentity(); g_gr.moved = 1; i += 1; break;  /* LOAD_IDENTITY */
+        case 20:                                                    /* RESET_VIEW: the engine's HUD projection and matrix */
+            glMatrixMode(GL_PROJECTION);
+            glLoadMatrixf(g_gr.proj);
+            glMatrixMode(GL_MODELVIEW);
+            glLoadMatrixf(g_gr.base);
+            g_gr.mode = GL_MODELVIEW;
+            i += 1;
+            break;
         case 10: glTranslatef(fbits(op[i + 1]), fbits(op[i + 2]), fbits(op[i + 3])); i += 4; break;
         case 11: glScalef(fbits(op[i + 1]), fbits(op[i + 2]), fbits(op[i + 3])); i += 4; break;
         case 12:
-            if (op[i + 1]) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+            if (op[i + 1]) { glEnable(GL_BLEND); if (!g_gr.blendset) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
             else glDisable(GL_BLEND);
             i += 2;
             break;
+        case 21: {                                                  /* CAPABILITY cap on: depth test, alpha test, culling */
+            GLenum cap = (GLenum)op[i + 1];
+            if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_CULL_FACE) {
+                if (op[i + 2]) glEnable(cap);
+                else glDisable(cap);
+            }
+            i += 3;
+            break;
+        }
+        case 22: glDepthFunc((GLenum)op[i + 1]); i += 2; break;   /* DEPTH_FUNC */
+        case 23: glDepthMask(op[i + 1] ? GL_TRUE : GL_FALSE); i += 2; break;
+        case 24: glColorMask((op[i + 1] & 1) != 0, (op[i + 1] & 2) != 0, (op[i + 1] & 4) != 0, (op[i + 1] & 8) != 0); i += 2; break;
+        case 25: {                                                  /* CLEAR: the depth and stencil buffers, never the frame */
+            GLbitfield mask = (GLbitfield)op[i + 1] & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            if (mask) glClear(mask);
+            i += 2;
+            break;
+        }
+        case 26: glAlphaFunc((GLenum)op[i + 1], fbits(op[i + 2])); i += 3; break;
+        case 27: glBlendFunc((GLenum)op[i + 1], (GLenum)op[i + 2]); g_gr.blendset = 1; i += 3; break;
         case 13: {                                                  /* VERTICES mode fmt count floats... (Tessellator) */
             static const GLenum MODES[8] = {GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP,
                                             GL_TRIANGLE_FAN, GL_QUADS};
@@ -1485,17 +1573,76 @@ void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at) {
             break;
         }
         case 14: glRotatef(fbits(op[i + 1]), fbits(op[i + 2]), fbits(op[i + 3]), fbits(op[i + 4])); i += 5; break;
+        case 16: {                                                  /* ITEM_MODEL id count damage */
+            /* RenderItem.renderItem(stack, model) under the matrix a mod set up for the model's unit cube (JEI's
+             * item list): the engine's 16x16 icon where that cube's centre lands, in the drawing's own coordinates */
+            GLfloat m[16], inv[16];
+            glGetFloatv(GL_MODELVIEW_MATRIX, m);
+            float ex = m[0] * 0.5f + m[4] * 0.5f + m[8] * 0.5f + m[12];
+            float ey = m[1] * 0.5f + m[5] * 0.5f + m[9] * 0.5f + m[13];
+            float ez = m[2] * 0.5f + m[6] * 0.5f + m[10] * 0.5f + m[14];
+            if (mat_affine_inverse(g_gr.base, inv)) {
+                float gx = inv[0] * ex + inv[4] * ey + inv[8] * ez + inv[12];
+                float gy = inv[1] * ex + inv[5] * ey + inv[9] * ez + inv[13];
+                ItemStack st = stack_make(op[i + 1], op[i + 2], op[i + 3]);
+                glPushMatrix();
+                glLoadMatrixf(g_gr.base);
+                gui_draw_item(&st, (int)floorf(gx - 8.0f + 0.5f), (int)floorf(gy - 8.0f + 0.5f));
+                glPopMatrix();
+                stack_free(&st);
+                glColor4f(1, 1, 1, 1);
+            }
+            i += 4;
+            break;
+        }
+        case 17: {                                                  /* MULT 16 floats */
+            GLfloat m[16];
+            for (int k = 0; k < 16; k++) m[k] = fbits(op[i + 1 + k]);
+            glMultMatrixf(m);
+            i += 17;
+            break;
+        }
         default: i = n; break;                                     /* an op this build does not know: stop */
         }
     }
 #undef STR
-    while (depth-- > 0) glPopMatrix();
-    glColor4f(1, 1, 1, 1);
+    g_gr.depth = depth;
+    g_gr.tex = tex;
     if (op) (*env)->ReleaseIntArrayElements(env, ja, op, JNI_ABORT);
     for (jsize i = 0; i < ns; i++) free(strs[i]);
     free(strs);
     if (ja) (*env)->DeleteLocalRef(env, ja);
     if (js) (*env)->DeleteLocalRef(env, js);
+}
+
+/* the drawing is over: the matrices it pushed and left are popped, its colour reset, and what a mod's own GL
+ * changed on the way is put back (forge_gl_settle) */
+void forge_gui_replay_end(void) {
+    if (g_gr.active) {
+        /* a mod's own GL first (its saved state is newer than the drawing's), then the drawing's */
+        forge_gl_settle();
+        if (g_gr.pdepth > 0) { glMatrixMode(GL_PROJECTION); while (g_gr.pdepth-- > 0) glPopMatrix(); }
+        if (g_gr.tdepth > 0) { glMatrixMode(GL_TEXTURE); while (g_gr.tdepth-- > 0) glPopMatrix(); }
+        glMatrixMode(GL_MODELVIEW);
+        while (g_gr.depth-- > 0) glPopMatrix();
+        /* the engine's matrices as the drawing found them (a projection of the drawing's own, a mod's GL) */
+        glMatrixMode(GL_PROJECTION);
+        glLoadMatrixf(g_gr.proj);
+        glMatrixMode(GL_TEXTURE);
+        glLoadMatrixf(g_gr.texm);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadMatrixf(g_gr.base);
+        glPopAttrib();
+        glColor4f(1, 1, 1, 1);
+        g_gr.active = 0;
+        g_gr.depth = g_gr.pdepth = g_gr.tdepth = g_gr.moved = 0;
+    }
+    forge_gl_settle();
+}
+
+void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at) {
+    forge_gui_replay_chunk(env, res, strings_at);
+    forge_gui_replay_end();
 }
 
 static int c_mouse(int handle, int x, int y, int button, int down) {

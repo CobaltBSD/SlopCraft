@@ -32,4 +32,6 @@ public class PlayerControllerMP {
         net.minecraft.client.entity.EntityPlayerSP p = mc == null ? null : mc.player;
         return p != null && p.isRiding() && p.getRidingEntity() instanceof net.minecraft.entity.passive.AbstractHorse;
     }
+    public boolean getIsHittingBlock() { return false; }
+    public void updateController() {}
 }

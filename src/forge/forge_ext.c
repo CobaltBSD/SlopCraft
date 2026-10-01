@@ -22,6 +22,9 @@
 #include "../stats.h"
 #include "../gui.h"
 #include "../gui_screens.h"
+#include "../textures.h"
+#include "../gui_container.h"
+#include "../advancements.h"
 #include "../item.h"
 #include "../crafting.h"
 #include "../commands.h"
@@ -1517,7 +1520,11 @@ static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name
         : !strcmp(n, "GuiControls") ? screen_controls : !strcmp(n, "GuiLanguage") ? screen_language
         : !strcmp(n, "ScreenChatOptions") ? screen_chat_options : !strcmp(n, "GuiScreenResourcePacks") ? screen_resource_packs
         : !strcmp(n, "GuiCustomizeSkin") ? screen_skin_customisation : !strcmp(n, "GuiSnooper") ? screen_snooper : NULL;
-    if (sub) {
+    if (g_game.world && g_game.player && (!strcmp(n, "GuiInventory") || !strcmp(n, "GuiContainerCreative")))
+        s = screen_inventory();                  /* a mod's displayGuiScreen(new GuiInventory(player)) */
+    else if (g_game.world && g_game.player && !strcmp(n, "GuiScreenAdvancements"))
+        s = screen_advancements();
+    else if (sub) {
         /* a sub screen of the options keeps only its parents' classes (the way back) */
         Screen *opt = screen_options_for(top);
         s = sub(opt);
@@ -1542,6 +1549,42 @@ static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name
     game_display_screen(&g_game, s);
     g_forge_screen_event_posted = 0;
     return JNI_TRUE;
+}
+
+/* game.h g_forge_screen_event_hook: the GuiScreenEvents of the engine's own screens (slopcraft.forge.Guis,
+ * engineScreenDraw / engineScreenInput), the screen named as vanilla's class for it and, for a container, placed */
+static jmethodID m_screen_draw, m_screen_input;
+
+static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
+    JNIEnv *env = fj_get_env();
+    int geom[4] = {0, 0, 0, 0};
+    const char *name;
+    jint r = 0;
+    if (!env || !g_guis_ext || !m_screen_draw || !m_screen_input || !g->screen) return 0;
+    name = net_gui_vanilla_container(g->screen, geom);
+    if (!name) name = g->screen->cls->name;
+    if (!name || strncmp(name, "Gui", 3) || strchr(name, ' ')) return 0;          /* a Forge mod's own screen */
+    jstring n = fj_str(env, name);
+    jintArray jg = (*env)->NewIntArray(env, 4);
+    if (jg) (*env)->SetIntArrayRegion(env, jg, 0, 4, geom);
+    mods_lock_forge();
+    if (what == GSE_DRAW) {
+        jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_guis_ext, m_screen_draw, n, jg,
+                                                                      g->screen->width, g->screen->height, a, b, partial);
+        mods_unlock();
+        if (!fj_check(env, "Guis.engineScreenDraw") && res) {
+            forge_gui_replay(env, res, 1);
+            (*env)->DeleteLocalRef(env, res);
+        }
+    } else {
+        r = (*env)->CallStaticBooleanMethod(env, g_guis_ext, m_screen_input, n, what, a, b, c, jg,
+                                            g->screen->width, g->screen->height);
+        mods_unlock();
+        if (fj_check(env, "Guis.engineScreenInput")) r = 0;
+    }
+    if (jg) (*env)->DeleteLocalRef(env, jg);
+    if (n) (*env)->DeleteLocalRef(env, n);
+    return r ? 1 : 0;
 }
 
 static jmethodID m_mod_config;
@@ -1590,6 +1633,10 @@ static void install_screens(JNIEnv *env) {
     m_screen_opening = (*env)->GetStaticMethodID(env, g_guis_ext, "engineScreenOpening", "(Ljava/lang/String;)I");
     if (m_screen_opening) g_forge_screen_open_hook = screen_opening;
     else fj_check(env, "Guis.engineScreenOpening");
+    m_screen_draw = (*env)->GetStaticMethodID(env, g_guis_ext, "engineScreenDraw", "(Ljava/lang/String;[IIIIIF)[Ljava/lang/Object;");
+    m_screen_input = (*env)->GetStaticMethodID(env, g_guis_ext, "engineScreenInput", "(Ljava/lang/String;IIII[III)Z");
+    if (m_screen_draw && m_screen_input) g_forge_screen_event_hook = screen_event;
+    else (*env)->ExceptionClear(env);                   /* an older shim posts no events for the engine's screens */
     m_mod_config = (*env)->GetStaticMethodID(env, g_guis_ext, "modConfig", "(Ljava/lang/String;Z)Z");
     if (!m_mod_config) fj_check(env, "Guis.modConfig");
     /* Forge's own language file, which its screens use (slopcraft.forge.Engine.forgeLang) */
@@ -2479,6 +2526,7 @@ static void forge_event(void *ctx, ModEvent *ev) {
     }
     if (s0) (*env)->DeleteLocalRef(env, s0);
     if (s1) (*env)->DeleteLocalRef(env, s1);
+    forge_gl_settle();
 }
 
 static void install_events(JNIEnv *env) {
@@ -2666,6 +2714,35 @@ static jmethodID m_draw_pass;
  * matrix the engine set up for the item */
 static jmethodID m_draw_item;
 
+/* a Java recording {int[] ops, float[] f, String[] strings, ...} as an engine draw list */
+static void list_from_java(JNIEnv *env, jobjectArray res, ModDrawList *l) {
+    jintArray ja = (jintArray)(*env)->GetObjectArrayElement(env, res, 0);
+    jfloatArray jf = (jfloatArray)(*env)->GetObjectArrayElement(env, res, 1);
+    jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 2);
+    jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
+    jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
+    if (n) {
+        jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
+        for (jsize i = 0; i < n; i++) mods_draw_op(l, o[i]);
+        (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
+    }
+    if (nf) {
+        jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
+        for (jsize i = 0; i < nf; i++) mods_draw_float(l, fl[i]);
+        (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
+    }
+    for (jsize i = 0; i < ns; i++) {
+        char buf[512];
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, js, i);
+        fj_cstr(env, s, buf, sizeof buf);
+        mods_draw_string(l, buf);
+        if (s) (*env)->DeleteLocalRef(env, s);
+    }
+    if (ja) (*env)->DeleteLocalRef(env, ja);
+    if (jf) (*env)->DeleteLocalRef(env, jf);
+    if (js) (*env)->DeleteLocalRef(env, js);
+}
+
 static int item_builtin(const ItemStack *st, int slot) {
     JNIEnv *env = fj_get_env();
     const Item *it = item_by_id(st->id);
@@ -2678,53 +2755,40 @@ static int item_builtin(const ItemStack *st, int slot) {
     jbyteArray b = (*env)->NewByteArray(env, (jsize)len);
     if (b && data) (*env)->SetByteArrayRegion(env, b, 0, (jsize)len, (const jbyte *)data);
     free(data);
+    /* RenderItem.renderItem: the item is drawn textured, whatever the pass before it left switched off */
+    glEnable(GL_TEXTURE_2D);
+    mods_draw_session_open();
     mods_lock_forge();
     jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_draw_cls, m_draw_item, b, slot);
     mods_unlock();
     if (b) (*env)->DeleteLocalRef(env, b);
-    if (fj_check(env, "Draw.itemStack") || !res) return 1;
     mods_draw_init(&l);
-    jintArray ja = (jintArray)(*env)->GetObjectArrayElement(env, res, 0);
-    jfloatArray jf = (jfloatArray)(*env)->GetObjectArrayElement(env, res, 1);
-    jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 2);
-    jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
-    jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
-    if (n) {
-        jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
-        for (jsize i = 0; i < n; i++) mods_draw_op(&l, o[i]);
-        (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
+    if (!fj_check(env, "Draw.itemStack") && res) {
+        list_from_java(env, res, &l);
+        (*env)->DeleteLocalRef(env, res);
     }
-    if (nf) {
-        jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
-        for (jsize i = 0; i < nf; i++) mods_draw_float(&l, fl[i]);
-        (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
-    }
-    for (jsize i = 0; i < ns; i++) {
-        char buf[512];
-        jstring s = (jstring)(*env)->GetObjectArrayElement(env, js, i);
-        fj_cstr(env, s, buf, sizeof buf);
-        mods_draw_string(&l, buf);
-        if (s) (*env)->DeleteLocalRef(env, s);
-    }
-    if (ja) (*env)->DeleteLocalRef(env, ja);
-    if (jf) (*env)->DeleteLocalRef(env, jf);
-    if (js) (*env)->DeleteLocalRef(env, js);
-    (*env)->DeleteLocalRef(env, res);
-    /* RenderItem.renderItem: the item is drawn textured, whatever the pass before it left switched off */
-    glEnable(GL_TEXTURE_2D);
-    mods_draw_replay(&l);
+    mods_draw_session_close(&l);
     mods_draw_free(&l);
+    forge_gl_settle();
     return 1;
 }
 
 static void draw_pass(void *ctx, int pass, float partial, int width, int height, ModDrawList *out) {
     JNIEnv *env = fj_get_env();
     (void)ctx;
+    (void)out;
     if (!env || !g_draw_cls) return;
+    /* a world pass is replayed here, in a session the mod's own GL calls may split (GLBridge.flush); the HUD pass
+     * records GUI drawing, replayed by forge_gui_replay the same way */
+    mods_draw_session_open();
     mods_lock_forge();
     jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_draw_cls, m_draw_pass, pass, partial, width, height);
     mods_unlock();
-    if (fj_check(env, "Draw.pass") || !res) return;
+    if (fj_check(env, "Draw.pass") || !res) {
+        mods_draw_session_close(NULL);
+        forge_gui_replay_end();
+        return;
+    }
     jobject gui = (*env)->GetObjectArrayElement(env, res, 3);
     jboolean is_gui = JNI_FALSE;
     if (gui) {
@@ -2735,33 +2799,15 @@ static void draw_pass(void *ctx, int pass, float partial, int width, int height,
         (*env)->DeleteLocalRef(env, gui);
     }
     if (is_gui) {
+        mods_draw_session_close(NULL);
         forge_gui_replay(env, res, 2);
     } else {
-        jintArray ja = (jintArray)(*env)->GetObjectArrayElement(env, res, 0);
-        jfloatArray jf = (jfloatArray)(*env)->GetObjectArrayElement(env, res, 1);
-        jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 2);
-        jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
-        jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
-        if (n) {
-            jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
-            for (jsize i = 0; i < n; i++) mods_draw_op(out, o[i]);
-            (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
-        }
-        if (nf) {
-            jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
-            for (jsize i = 0; i < nf; i++) mods_draw_float(out, fl[i]);
-            (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
-        }
-        for (jsize i = 0; i < ns; i++) {
-            char buf[512];
-            jstring s = (jstring)(*env)->GetObjectArrayElement(env, js, i);
-            fj_cstr(env, s, buf, sizeof buf);
-            mods_draw_string(out, buf);
-            if (s) (*env)->DeleteLocalRef(env, s);
-        }
-        if (ja) (*env)->DeleteLocalRef(env, ja);
-        if (jf) (*env)->DeleteLocalRef(env, jf);
-        if (js) (*env)->DeleteLocalRef(env, js);
+        ModDrawList l;
+        mods_draw_init(&l);
+        list_from_java(env, res, &l);
+        mods_draw_session_close(&l);
+        mods_draw_free(&l);
+        forge_gl_settle();
     }
     (*env)->DeleteLocalRef(env, res);
 }
@@ -2781,6 +2827,179 @@ static jdoubleArray JNICALL n_view_pos(JNIEnv *env, jclass c, jfloat partial) {
 static const JNINativeMethod g_draw_natives[] = {
     NM("nViewPos", "(F)[D", n_view_pos),
     NM("nGetFloat", "(I)[F", n_get_float),
+};
+
+/* ------------------------------------------------------------------ slopcraft.forge.client.GLBridge: a mod's own GL
+ * LWJGL 2's core GL classes - GL11 to GL14, the versions the layer reports (slopcraft.forge.client.GLInfo) - are
+ * LWJGL's own Java in the shim, over natives this file implements (forge_gl_natives.inc, generated by
+ * java/tools/GenGlNatives.java): each casts the function pointer in ContextCapabilities (GLBridge.addresses, which
+ * asks n_glb_address: plat_gl_proc) and calls the driver on the engine's context. What those classes do that the
+ * engine's replay must see in order - the matrix stack, the state GlStateManager has calls for, immediate mode,
+ * texture objects - is recorded instead (java/tools/gen_gl11.py); the rest (the scissor and stencil tests, client
+ * arrays drawn with glDrawArrays, glReadPixels, glPixelStore ...) is the real call. They are registered the first
+ * time a mod's GL is used, on the game's thread (GLBridge.init). A 64-bit build only: LWJGL's long arguments are both
+ * pointers and 64-bit integers, which only a 64-bit ABI passes alike.
+ *
+ * The first GL call a mod makes in a pass or an event saves the engine's state (n_glb_raw_begin), and the engine
+ * puts it back when that pass or event is over (forge_gl_settle): the attributes, the client arrays, the projection
+ * and texture matrices, and the bindings the attribute stack does not keep - the framebuffer, the program, the
+ * vertex array and the buffers. */
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+typedef struct { const char *cls, *name, *sig; void *fn; } ForgeGlNative;
+#include "forge_gl_natives.inc"
+
+#define SC_GL_FRAMEBUFFER 0x8D40
+#define SC_GL_FRAMEBUFFER_BINDING 0x8CA6
+#define SC_GL_CURRENT_PROGRAM 0x8B8D
+#define SC_GL_ARRAY_BUFFER 0x8892
+#define SC_GL_ELEMENT_ARRAY_BUFFER 0x8893
+#define SC_GL_ARRAY_BUFFER_BINDING 0x8894
+#define SC_GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
+#define SC_GL_PIXEL_PACK_BUFFER 0x88EB
+#define SC_GL_PIXEL_UNPACK_BUFFER 0x88EC
+#define SC_GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
+#define SC_GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
+#define SC_GL_VERTEX_ARRAY_BINDING 0x85B5
+
+typedef void (APIENTRY *ScGlBind)(GLenum target, GLuint name);
+typedef void (APIENTRY *ScGlUse)(GLuint name);
+static ScGlBind p_bind_fb, p_bind_buf;
+static ScGlUse p_use_prog, p_bind_vao;
+static int g_gl_procs_done, g_gl_raw;
+static GLint g_raw_mode, g_raw_fbo, g_raw_prog, g_raw_vao, g_raw_abuf, g_raw_ebuf, g_raw_pack, g_raw_unpack;
+static GLfloat g_raw_proj[16], g_raw_tex[16];
+
+static void gl_procs(void) {
+    if (g_gl_procs_done) return;
+    g_gl_procs_done = 1;
+    p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebuffer");
+    if (!p_bind_fb) p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebufferEXT");
+    p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBuffer");
+    if (!p_bind_buf) p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBufferARB");
+    p_use_prog = (ScGlUse)(uintptr_t)plat_gl_proc("glUseProgram");
+    p_bind_vao = (ScGlUse)(uintptr_t)plat_gl_proc("glBindVertexArray");
+}
+
+static int gl_client_thread(void) { return !g_server.thread || !net_thread_is_current(g_server.thread); }
+
+static void JNICALL n_glb_raw_begin(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    if (g_gl_raw || !gl_client_thread()) return;
+    g_gl_raw = 1;
+    gl_procs();
+    glGetIntegerv(GL_MATRIX_MODE, &g_raw_mode);
+    if (p_bind_fb) glGetIntegerv(SC_GL_FRAMEBUFFER_BINDING, &g_raw_fbo);
+    if (p_use_prog) glGetIntegerv(SC_GL_CURRENT_PROGRAM, &g_raw_prog);
+    if (p_bind_vao) glGetIntegerv(SC_GL_VERTEX_ARRAY_BINDING, &g_raw_vao);
+    if (p_bind_buf) {
+        glGetIntegerv(SC_GL_ARRAY_BUFFER_BINDING, &g_raw_abuf);
+        glGetIntegerv(SC_GL_ELEMENT_ARRAY_BUFFER_BINDING, &g_raw_ebuf);
+        glGetIntegerv(SC_GL_PIXEL_PACK_BUFFER_BINDING, &g_raw_pack);
+        glGetIntegerv(SC_GL_PIXEL_UNPACK_BUFFER_BINDING, &g_raw_unpack);
+    }
+    glGetFloatv(GL_PROJECTION_MATRIX, g_raw_proj);
+    glGetFloatv(GL_TEXTURE_MATRIX, g_raw_tex);
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glPushClientAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glMatrixMode((GLenum)g_raw_mode);
+    while (glGetError() != GL_NO_ERROR) {}
+}
+
+void forge_gl_settle(void) {
+    if (!g_gl_raw || !gl_client_thread()) return;
+    g_gl_raw = 0;
+    if (p_bind_fb) p_bind_fb(SC_GL_FRAMEBUFFER, (GLuint)g_raw_fbo);
+    if (p_use_prog) p_use_prog((GLuint)g_raw_prog);
+    if (p_bind_vao) p_bind_vao((GLuint)g_raw_vao);
+    if (p_bind_buf) {
+        p_bind_buf(SC_GL_ARRAY_BUFFER, (GLuint)g_raw_abuf);
+        p_bind_buf(SC_GL_ELEMENT_ARRAY_BUFFER, (GLuint)g_raw_ebuf);
+        p_bind_buf(SC_GL_PIXEL_PACK_BUFFER, (GLuint)g_raw_pack);
+        p_bind_buf(SC_GL_PIXEL_UNPACK_BUFFER, (GLuint)g_raw_unpack);
+    }
+    glPopClientAttrib();
+    glPopAttrib();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glLoadMatrixf(g_raw_proj);
+    glMatrixMode(GL_TEXTURE);
+    glLoadMatrixf(g_raw_tex);
+    glMatrixMode((GLenum)g_raw_mode);
+    while (glGetError() != GL_NO_ERROR) {}
+}
+
+static jboolean JNICALL n_glb_available(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    return gl_client_thread() && !plat_is_headless() && sizeof(void *) == 8 ? JNI_TRUE : JNI_FALSE;
+}
+
+/* GLBridge.nAddress: a GL function's entry point on the engine's context, 0 for none */
+static jlong JNICALL n_glb_address(JNIEnv *env, jclass c, jstring name) {
+    char n[128];
+    (void)c;
+    if (!name || !gl_client_thread()) return 0;
+    fj_cstr(env, name, n, sizeof n);
+    return (jlong)(intptr_t)plat_gl_proc(n);
+}
+
+static jboolean JNICALL n_glb_register(JNIEnv *env, jclass cls) {
+    int bound = 0, total = (int)(sizeof FORGE_GL_NATIVES / sizeof FORGE_GL_NATIVES[0]);
+    (void)cls;
+    if (sizeof(void *) != 8) return JNI_FALSE;
+    for (int i = 0; i < total; ) {
+        const char *name = FORGE_GL_NATIVES[i].cls;
+        int j = i;
+        while (j < total && !strcmp(FORGE_GL_NATIVES[j].cls, name)) j++;
+        jclass k = (*env)->FindClass(env, name);
+        if (!k) { (*env)->ExceptionClear(env); i = j; continue; }
+        for (; i < j; i++) {
+            JNINativeMethod m = {(char *)FORGE_GL_NATIVES[i].name, (char *)FORGE_GL_NATIVES[i].sig, FORGE_GL_NATIVES[i].fn};
+            if ((*env)->RegisterNatives(env, k, &m, 1) == JNI_OK) bound++;
+            else (*env)->ExceptionClear(env);
+        }
+        (*env)->DeleteLocalRef(env, k);
+    }
+    log_info("forge: %d of %d LWJGL GL functions bound to the engine's context", bound, total);
+    return bound > 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+static void JNICALL n_glb_gui_chunk(JNIEnv *env, jclass c, jobjectArray res) {
+    (void)c;
+    if (res) forge_gui_replay_chunk(env, res, 1);
+}
+
+static void JNICALL n_glb_world_chunk(JNIEnv *env, jclass c, jobjectArray res) {
+    ModDrawList l;
+    (void)c;
+    if (!res) return;
+    mods_draw_init(&l);
+    list_from_java(env, res, &l);
+    mods_draw_session_chunk(&l);
+    mods_draw_free(&l);
+}
+
+static void JNICALL n_glb_capability(JNIEnv *env, jclass c, jint cap, jboolean on) {
+    (void)env; (void)c;
+    if (on) glEnable((GLenum)cap);
+    else glDisable((GLenum)cap);
+}
+
+static void JNICALL n_glb_settle(JNIEnv *env, jclass c) { (void)env; (void)c; forge_gl_settle(); }
+
+static const JNINativeMethod g_glb_natives[] = {
+    NM("nSettle", "()V", n_glb_settle),
+    NM("nAvailable", "()Z", n_glb_available),
+    NM("nRegister", "()Z", n_glb_register),
+    NM("nRawBegin", "()V", n_glb_raw_begin),
+    NM("nGuiChunk", "([Ljava/lang/Object;)V", n_glb_gui_chunk),
+    NM("nWorldChunk", "([Ljava/lang/Object;)V", n_glb_world_chunk),
+    NM("nCapability", "(IZ)V", n_glb_capability),
+    NM("nAddress", "(Ljava/lang/String;)J", n_glb_address),
 };
 
 static void install_draw(JNIEnv *env) {
@@ -3701,6 +3920,7 @@ void forge_ext_install(JNIEnv *env) {
     world_add_mod_list_hook(forge_mod_list_nbt);
     install_models(env);
     install_draw(env);
+    register_on(env, "slopcraft/forge/client/GLBridge", g_glb_natives, (int)(sizeof g_glb_natives / sizeof g_glb_natives[0]), NULL);
     install_sky(env);
     install_maps(env);
     install_worldgen(env);

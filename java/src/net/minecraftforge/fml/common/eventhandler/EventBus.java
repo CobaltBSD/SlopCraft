@@ -2,7 +2,7 @@
  * @SubscribeEvent methods (public, one Event parameter) of an object - or the static ones of a Class - receive every
  * posted event assignable to their parameter type, HIGHEST priority first, registration order within a priority.
  * A generic listener (RegistryEvent.Register<Block>) only gets events whose getGenericType() matches. A listener that
- * throws is logged with its mod and the mod's listeners are removed, instead of propagating to the game. */
+ * throws is logged with its mod (EventBus.failed) instead of propagating to the game. */
 package net.minecraftforge.fml.common.eventhandler;
 
 import java.lang.reflect.*;
@@ -25,6 +25,7 @@ public class EventBus implements IEventExceptionHandler {
         final ModContainer owner;
         final long order;
         final IEventListener direct;
+        int failures;
         Listener(Object target, Method m, Class<?> type, Type gen, EventPriority p, boolean rc, ModContainer owner, long order, IEventListener direct) {
             this.target = target; method = m; eventType = type; genericType = gen; priority = p; receiveCanceled = rc; this.owner = owner; this.order = order; this.direct = direct;
         }
@@ -49,6 +50,10 @@ public class EventBus implements IEventExceptionHandler {
         int found = 0;
         for (Method m : cls.getMethods()) {
             if (Modifier.isStatic(m.getModifiers()) != isStatic) continue;
+            // a class registers its own static handlers only, as Forge's bus looks them up on that class alone: a
+            // subscriber class that extends another one (Ice and Fire's ClientProxy, a CommonProxy) does not register
+            // the superclass's a second time
+            if (isStatic && m.getDeclaringClass() != cls) continue;
             SubscribeEvent sub = findSubscribe(cls, m);
             if (sub == null) continue;
             Class<?>[] params = m.getParameterTypes();
@@ -145,12 +150,8 @@ public class EventBus implements IEventExceptionHandler {
                 else l.method.invoke(l.target, event);
             } catch (Throwable t) {
                 Throwable cause = t instanceof InvocationTargetException ? t.getCause() : t;
-                exceptionHandler.handleException(this, event, new IEventListener[0], 0, cause);
-                if (l.owner != null) {
-                    slopcraft.forge.Host.disableMod(l.owner, "event handler " + (l.method != null ? l.method.getDeclaringClass().getName() + "." + l.method.getName() : "?") + " threw on " + event.getClass().getName(), cause);
-                    unregisterMod(l.owner);
-                    return post2(event, ls, l);
-                }
+                if (exceptionHandler != this) exceptionHandler.handleException(this, event, new IEventListener[0], 0, cause);
+                failed(l, event, cause);
             } finally {
                 Loader.instance().setActiveModContainer(prev);
             }
@@ -158,25 +159,21 @@ public class EventBus implements IEventExceptionHandler {
         return event.isCancelable() && event.isCanceled();
     }
 
-    /* the listener list changed while posting: carry on with the listeners after the failed one */
-    private boolean post2(Event event, Listener[] ls, Listener failed) {
-        boolean after = false;
-        Type gen = event instanceof IGenericEvent ? ((IGenericEvent<?>) event).getGenericType() : null;
-        for (Listener l : ls) {
-            if (l == failed) { after = true; continue; }
-            boolean still;
-            synchronized (this) { still = listeners.contains(l); }
-            if (!after || !still) continue;
-            if (l.genericType != null && gen != null && l.genericType != gen) continue;
-            if (event.isCanceled() && !l.receiveCanceled) continue;
-            try {
-                if (l.direct != null) l.direct.invoke(event);
-                else l.method.invoke(l.target, event);
-            } catch (Throwable t) {
-                slopcraft.forge.Host.logThrowable(t instanceof InvocationTargetException ? t.getCause() : t);
-            }
+    /* A listener threw. Under Forge that is a crash; here it is that one call's failure: the first failure of each
+     * kind is logged with its stack trace and counted against the mod (the Mods screen says so), the rest of the
+     * event's listeners - the mod's own included - still get the event, and a listener that keeps failing (every
+     * tick, say) is taken off the bus by itself after FAILURE_LIMIT failures. The mod stays loaded: one broken
+     * handler, often a call into something the engine does not do, is no reason to lose everything else it does. */
+    static final int FAILURE_LIMIT = 200;
+
+    private void failed(Listener l, Event event, Throwable cause) {
+        String who = l.method != null ? l.method.getDeclaringClass().getName() + "." + l.method.getName() : "a listener";
+        String what = "event handler " + who + " threw on " + event.getClass().getName();
+        slopcraft.forge.Host.modError(l.owner, what, cause);
+        if (++l.failures == FAILURE_LIMIT) {
+            synchronized (this) { if (listeners.remove(l)) changed(); }
+            slopcraft.forge.Host.log(1, "forge: " + who + " failed " + FAILURE_LIMIT + " times; it no longer receives events");
         }
-        return event.isCancelable() && event.isCanceled();
     }
 
     public void handleException(EventBus bus, Event event, IEventListener[] listeners, int index, Throwable throwable) {

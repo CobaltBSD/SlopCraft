@@ -26,10 +26,16 @@
 #include "profiler.h"   /* Minecraft.profiler: the Shift+F3 pie chart sections */
 #include "sandbox.h"    /* OpenBSD unveil + pledge; a no-op everywhere else */
 #include "forge.h"      /* the optional Forge compatibility layer; empty inline functions unless FORGE is defined */
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <direct.h>     /* _chdir */
+#else
+#include <unistd.h>     /* chdir */
+#endif
 
 Game g_game;
 
@@ -96,6 +102,11 @@ static void set_ingame_not_focus(Game *g) {
 
 int (*g_forge_screen_open_hook)(Game *g, const char *vanilla_name);
 int g_forge_screen_event_posted;
+int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float partial);
+
+static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
+    return g_forge_screen_event_hook && g->screen ? g_forge_screen_event_hook(g, what, a, b, c, partial) : 0;
+}
 
 void game_display_screen(Game *g, Screen *s) {
     thread_guard_client_only("game_display_screen");
@@ -110,6 +121,7 @@ void game_display_screen(Game *g, Screen *s) {
         }
     }
     if (g->screen) {
+        screen_event(g, GSE_CLOSE, 0, 0, 0, 0.0f);
         if (g->screen->cls->close) g->screen->cls->close(g->screen, g);
         free(g->screen);
         g->screen = NULL;
@@ -123,6 +135,7 @@ void game_display_screen(Game *g, Screen *s) {
         s->width = g->scaled_width;
         s->height = g->scaled_height;
         if (s->cls->init) s->cls->init(s, g);
+        if (g->screen == s) screen_event(g, GSE_OPEN, 0, 0, 0, 0.0f);
     } else {
         sound_resume_all();     /* Minecraft.displayGuiScreen(null): SoundHandler.resumeSounds */
         set_ingame_focus(g);
@@ -853,6 +866,7 @@ static void handle_event(Game *g, const Event *ev) {
             g->screen->width = g->scaled_width;
             g->screen->height = g->scaled_height;
             if (g->screen->cls->init) g->screen->cls->init(g->screen, g);
+            screen_event(g, GSE_OPEN, 0, 0, 0, 0.0f);
         }
         break;
     case EV_FOCUS:
@@ -863,6 +877,7 @@ static void handle_event(Game *g, const Event *ev) {
     case EV_KEY_DOWN:
         if (!ev->repeat) debug_crash_key_check(g);   /* runTickKeyboard: first thing for every keyboard event */
         if (g->screen) {
+            if (screen_event(g, GSE_KEY, ev->key, 0, 0, 0.0f)) break;
             if (g->screen->cls->key) g->screen->cls->key(g->screen, g, ev->key, 0);
             if (!ev->repeat) dispatch_keypresses(g, ev->key);   /* [gui] after GuiScreen.keyTyped */
             if (ev->key == KEY_F4 && !ev->repeat) post_switch_use_shader();   /* rendering (rnd): runTickKeyboard F4 */
@@ -903,11 +918,13 @@ static void handle_event(Game *g, const Event *ev) {
         }
         break;
     case EV_CHAR:
-        if (g->screen && g->screen->cls->key) g->screen->cls->key(g->screen, g, 0, ev->chr);
+        if (g->screen && !screen_event(g, GSE_KEY, 0, (int)ev->chr, 0, 0.0f) && g->screen && g->screen->cls->key)
+            g->screen->cls->key(g->screen, g, 0, ev->chr);
         break;
     case EV_MOUSE_DOWN:
         if (g->screen) {
             int mx = ev->x / g->scale_factor, my = ev->y / g->scale_factor;
+            if (screen_event(g, GSE_MOUSE, mx, my, ev->key, 0.0f)) break;
             if (g->screen->cls->mouse_down) g->screen->cls->mouse_down(g->screen, g, mx, my, ev->key);
         } else if (g->world) {
             if (!g->in_game_has_focus) { set_ingame_focus(g); break; }
@@ -920,10 +937,12 @@ static void handle_event(Game *g, const Event *ev) {
         break;
     case EV_MOUSE_UP:
         keys_set_state(&g_options, ev->key - 100, 0);
+        screen_event(g, GSE_RELEASE, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key, 0.0f);
         if (g->screen && g->screen->cls->mouse_up) g->screen->cls->mouse_up(g->screen, g, ev->x / g->scale_factor, ev->y / g->scale_factor, ev->key);
         break;
     case EV_MOUSE_WHEEL:
         if (g->screen) {
+            if (screen_event(g, GSE_WHEEL, ev->wheel, 0, 0, 0.0f)) break;
             if (g->screen->cls->wheel) g->screen->cls->wheel(g->screen, g, ev->wheel);
         } else if (g->player && g->player->game_type == 3 && ev->wheel) {
             /* spectators scroll the menu, or change their flying speed (PlayerCapabilities.setFlySpeed) */
@@ -1521,6 +1540,7 @@ static void render_frame(Game *g, float partial) {
         if (!game_script_mouse(&mx, &my)) plat_get_mouse(&mx, &my);
         glClear(GL_DEPTH_BUFFER_BIT);
         g->screen->cls->draw(g->screen, g, mx / g->scale_factor, my / g->scale_factor, partial);
+        screen_event(g, GSE_DRAW, mx / g->scale_factor, my / g->scale_factor, 0, partial);
     }
     prof_end_start("toasts");   /* root.toasts, after root.gameRenderer (the game loop ends it) */
     if (g->world && g->player) {
@@ -1598,7 +1618,39 @@ static void script_load(const char *path) {
     free(text);
 }
 
+/* The directory the game was started from. The game runs in its game directory (main, as the vanilla launcher
+ * starts it there), and a path given on the command line or in a --script is the user's, relative to where they
+ * were: it is resolved against this. */
+static char g_launch_dir[1200];
+
+/* path, made absolute in place against the current directory (it is left as it is when that cannot be done) */
+static void path_make_absolute(char *path, size_t n) {
+#ifdef _WIN32
+    char buf[1200];
+    if (!_fullpath(buf, path, sizeof buf)) return;
+    for (char *q = buf; *q; q++) if (*q == '\\') *q = '/';
+    snprintf(path, n, "%s", buf);
+#else
+    char buf[PATH_MAX];
+    if (!realpath(path, buf)) return;
+    snprintf(path, n, "%s", buf);
+#endif
+}
+
+static int path_is_absolute(const char *p) {
+    return p[0] == '/' || p[0] == '\\' || (p[0] && p[1] == ':');
+}
+
+/* a user's path (a script's "shot", --screenshot), relative to where the game was started */
+static const char *launch_path(const char *path, char *buf, size_t n) {
+    if (!path || !path[0] || path_is_absolute(path) || !g_launch_dir[0]) return path;
+    snprintf(buf, n, "%s/%s", g_launch_dir, path);
+    return buf;
+}
+
 static void take_screenshot_to(Game *g, const char *path) {
+    char at[1500];
+    path = launch_path(path, at, sizeof at);
     int w = g->display_width, h = g->display_height;
     uint8_t *px = xmalloc((size_t)w * h * 4), *flip = xmalloc((size_t)w * h * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -2203,6 +2255,24 @@ int main(int argc, char **argv) {
     if (import_arg) return assets_import_jar(import_arg, g->root) ? 0 : 1;
     if (gamedir_arg) snprintf(g->game_dir, sizeof g->game_dir, "%s", gamedir_arg);
     else snprintf(g->game_dir, sizeof g->game_dir, "%s/1.12.2", g->root);
+    /* The game runs in its game directory, as the vanilla launcher starts it there: a Forge mod that writes to a
+     * relative path (JourneyMap's journeymap/, Mixin's .mixin.out/, a mod's config/) writes into the game
+     * directory, not wherever the game was started from. The engine's own paths are all under the root or the
+     * game directory, which are made absolute first; a user's path from the command line or a script is resolved
+     * against the directory the game was started in (launch_path). */
+    path_make_absolute(g->root, sizeof g->root);
+    dir_create_all(g->game_dir);
+    path_make_absolute(g->game_dir, sizeof g->game_dir);
+    snprintf(g_launch_dir, sizeof g_launch_dir, ".");
+    path_make_absolute(g_launch_dir, sizeof g_launch_dir);
+    static char shot_abs[1500];
+    if (shot_arg) shot_arg = launch_path(shot_arg, shot_abs, sizeof shot_abs);
+#ifdef _WIN32
+    if (_chdir(g->game_dir) != 0)
+#else
+    if (chdir(g->game_dir) != 0)
+#endif
+        log_warn("could not change to the game directory %s", g->game_dir);
     char opt_path[1300];
     snprintf(opt_path, sizeof opt_path, "%s/options.txt", g->game_dir);
     options_load(&g_options, opt_path);
@@ -2223,14 +2293,23 @@ int main(int argc, char **argv) {
     /* [forge] Loader.loadMods, between the registries existing and the resources being read: mod discovery,
      * construction, pre-initialisation and the registry events. Does nothing at all in a build without FORGE, and
      * nothing on a machine with no mods or no Java. */
-    forge_bridge_register();
-    forge_boot(g->root, g->game_dir);
-    startup_mark("forge boot");
     if (!assets_init(g->root))
         fatal("no default resources under %s/resources: import them once with --import-jar <minecraft-1.12.2-client.jar>",
               g->root);
     assets_set_game_dir(g->game_dir);   /* --gamedir: level:// and server-resource-packs/ live under it */
     startup_mark("assets");
+    /* The window and its GL context before the Forge mods load, as Minecraft.init creates the display before FML's
+     * beginMinecraftLoading: a mod's constructor or pre-initialisation may make GL objects (a sky's vertex buffer,
+     * a texture) and expects the context to be there. */
+    if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
+    plat_set_vsync(g_options.vsync);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    plat_swap_buffers();
+    startup_mark("window");
+    forge_bridge_register();
+    forge_boot(g->root, g->game_dir);
+    startup_mark("forge boot");
     resourcepacks_init(g);            /* [gui] ResourcePackRepository: the packs selected in options.txt stack on top */
     i18n_load(g_options.lang);        /* LanguageManager first: Minecraft.isUnicode decides the GUI scale */
     startup_mark("resource packs and language");
@@ -2242,10 +2321,8 @@ int main(int argc, char **argv) {
     if (plat_is_headless()) sound_init_offline();
     else sound_init(g->root);
     startup_mark("sound");
-    /* The window comes before the atlas, as in Minecraft.init (createDisplay, then the TextureMap): stitching asks
-     * the driver for its largest usable texture, which needs a context to ask. */
-    if (!plat_init("Minecraft 1.12.2", width, height)) fatal("could not create a window");
-    plat_set_vsync(g_options.vsync);
+    /* (the window came before the mods: the atlas's stitch asks the driver for its largest usable texture, which
+     * needs a context to ask, as in Minecraft.init) */
     plat_get_size(&g->display_width, &g->display_height);
     update_scaled(g);
     g->focused = 1;
@@ -2256,7 +2333,6 @@ int main(int argc, char **argv) {
      * a mod only has from a reload listener it registers there (IndustrialCraft's quads) is in it. */
     int forge_late = forge_mod_count() > 0;
     models_set_mipmap_levels(g_options.mipmap_levels);   /* TextureMap.setMipmapLevels, before the stitch */
-    startup_mark("window");
     if (!forge_late) {
         if (!models_init()) fatal("model loading failed");
         startup_mark("models");

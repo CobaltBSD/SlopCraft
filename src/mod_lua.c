@@ -97,7 +97,7 @@ static const char *const EVENT_NAMES[MOD_EV_COUNT] = {
     "player_leave", "player_respawn", "dimension_change", "entity_death", "entity_hurt", "entity_spawn",
     "item_use", "block_interact", "attack_entity", "item_pickup", "item_crafted", "item_smelted", "explosion",
     "command", "server_start", "server_stop", "key_input", "world_load", "world_save", "world_unload", "chunk_watch",
-    "entity_attacked"
+    "entity_attacked", "server_tick", "world_tick"
 };
 static const char *const PRIORITY_NAMES[MOD_PRIO_COUNT] = {
     "highest", "high", "normal", "low", "lowest"
@@ -1929,8 +1929,14 @@ static void push_event(ModEvent *ev) {
     lua_setfield(L, -2, "cancelled");
     switch (ev->type) {
     case MOD_EV_TICK:
+    case MOD_EV_SERVER_TICK:
         lua_pushstring(L, ev->i0 ? "end" : "start");
         lua_setfield(L, -2, "phase");
+        break;
+    case MOD_EV_WORLD_TICK:
+        lua_pushstring(L, ev->i0 ? "end" : "start");
+        lua_setfield(L, -2, "phase");
+        if (ev->w) { lua_pushinteger(L, ev->w->dimension); lua_setfield(L, -2, "dimension"); }
         break;
     case MOD_EV_WORLD_LOAD:
     case MOD_EV_WORLD_SAVE:

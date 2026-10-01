@@ -1,8 +1,9 @@
 /* org.lwjgl.opengl.GLContext, the Forge layer's stand-in: there is no GL context in the JVM (the engine draws, a mod's GL
  * is recorded - slopcraft.forge.client.Draw), so the real class throws "No OpenGL context found in the current thread".
  * Here the capabilities are the engine's context's, as far as the recording carries them
- * (slopcraft.forge.client.GLInfo, ContextCapabilities), the same on every thread; making a context current, loading
- * the GL library and looking up functions do nothing (every address is 0). */
+ * (slopcraft.forge.client.GLInfo, ContextCapabilities), the same on every thread; making a context current and
+ * loading the GL library do nothing. The function addresses are those of GL11 to GL14 on the engine's context, once
+ * the game's thread has made its first GL call (slopcraft.forge.client.GLBridge); every other one is 0. */
 package org.lwjgl.opengl;
 
 public final class GLContext {
@@ -13,6 +14,7 @@ public final class GLContext {
     public static synchronized ContextCapabilities getCapabilities() {
         if (caps != null) return caps;
         ContextCapabilities c = new ContextCapabilities();
+        slopcraft.forge.client.GLBridge.addresses(c);
         if (slopcraft.forge.client.GLInfo.ready()) caps = c;     // kept once the engine's context has answered
         return c;
     }

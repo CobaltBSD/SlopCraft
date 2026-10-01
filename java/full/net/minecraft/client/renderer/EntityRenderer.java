@@ -39,6 +39,8 @@ public class EntityRenderer {
 
     /** vanilla's: the HUD's projection (the scaled screen, depth 1000 to 3000) and its modelview */
     public void setupOverlayRendering() {
+        // on a screen or over the HUD the engine's own projection is the scaled screen's
+        if (slopcraft.forge.GuiOps.recording()) { slopcraft.forge.GuiOps.resetView(); return; }
         net.minecraft.client.gui.ScaledResolution sr = new net.minecraft.client.gui.ScaledResolution(mc);
         GlStateManager.clear(256);
         GlStateManager.matrixMode(5889);

@@ -15,18 +15,34 @@ public class Loader {
         if (modClassLoader == null) modClassLoader = new ModClassLoader(slopcraft.forge.ModLoader.classLoader);
         return modClassLoader;
     }
-    public static boolean isModLoaded(String modid) { return slopcraft.forge.ModLoader.byId(modid) != null; }
-    public List<ModContainer> getModList() { return new ArrayList<>(slopcraft.forge.ModLoader.MODS); }
+    public static boolean isModLoaded(String modid) {
+        if (slopcraft.forge.ModLoader.byId(modid) != null) return true;
+        for (ModContainer c : slopcraft.forge.ModLoader.foreignContainers()) if (modid != null && modid.equals(c.getModId())) return true;
+        return false;
+    }
+    /** the coremods' own containers first, then the mods, as in FML's list */
+    public List<ModContainer> getModList() {
+        List<ModContainer> l = new ArrayList<>(slopcraft.forge.ModLoader.foreignContainers());
+        l.addAll(slopcraft.forge.ModLoader.MODS);
+        return l;
+    }
     public List<ModContainer> getActiveModList() {
-        List<ModContainer> l = new ArrayList<>();
+        List<ModContainer> l = new ArrayList<>(slopcraft.forge.ModLoader.foreignContainers());
         for (ModContainer m : slopcraft.forge.ModLoader.MODS) if (!((slopcraft.forge.SCModContainer) m).disabled) l.add(m);
         return l;
     }
     public Map<String, ModContainer> getIndexedModList() {
         Map<String, ModContainer> m = new LinkedHashMap<>();
-        for (ModContainer c : slopcraft.forge.ModLoader.MODS) m.put(c.getModId(), c);
+        for (ModContainer c : getModList()) m.put(c.getModId(), c);
         return m;
     }
+    /** each mod's container and its @Mod object, as FML's BiMap has them */
+    public com.google.common.collect.BiMap<ModContainer, Object> getModObjectList() {
+        com.google.common.collect.BiMap<ModContainer, Object> m = com.google.common.collect.HashBiMap.create();
+        for (ModContainer c : slopcraft.forge.ModLoader.MODS) if (c.getMod() != null) m.put(c, c.getMod());
+        return m;
+    }
+    public com.google.common.collect.BiMap<Object, ModContainer> getReversedModObjectList() { return getModObjectList().inverse(); }
     public ModContainer activeModContainer() { return active; }
     public void setActiveModContainer(ModContainer c) { active = c; }
     public File getConfigDir() { return slopcraft.forge.Host.configDir(); }

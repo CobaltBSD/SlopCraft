@@ -33,6 +33,26 @@ public class PlayerChunkMap {
         return false;
     }
 
+    /** the chunks vanilla ticks at random (WorldServer.updateBlocks, and a mod that walks them as it does: Serene
+     *  Seasons' snow and ice): the loaded ones within 128 blocks of a player who is not a spectator */
+    public java.util.Iterator<net.minecraft.world.chunk.Chunk> getChunkIterator() {
+        java.util.List<net.minecraft.world.chunk.Chunk> out = new java.util.ArrayList<>();
+        if (world == null) return out.iterator();
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        world.sc_refreshPlayers();
+        for (net.minecraft.entity.player.EntityPlayer p : new java.util.ArrayList<>(world.playerEntities)) {
+            if (p.isSpectator()) continue;
+            int pcx = net.minecraft.util.math.MathHelper.floor(p.posX) >> 4, pcz = net.minecraft.util.math.MathHelper.floor(p.posZ) >> 4;
+            for (int dx = -8; dx <= 8; dx++) for (int dz = -8; dz <= 8; dz++) {
+                if (dx * dx + dz * dz > 64) continue;
+                int cx = pcx + dx, cz = pcz + dz;
+                if (!seen.add(((long) cx << 32) ^ (cz & 0xffffffffL)) || !contains(cx, cz)) continue;
+                out.add(world.getChunk(cx, cz));
+            }
+        }
+        return out.iterator();
+    }
+
     /** the engine sends changed blocks itself */
     public void markBlockForUpdate(BlockPos pos) {}
     public void tick() {}

@@ -43,6 +43,9 @@
 #endif
 
 #define MAX_MODS 64
+/* Forge mods are loaded by the layer; here they are only resources and names, and a modpack has hundreds */
+#define MAX_FORGE_SOURCES 512
+#define MAX_MOD_FILES 512
 #define MAX_DEPS 16
 #define MAX_MOD_BLOCKS 1024
 #define MAX_MOD_ITEMS 2048
@@ -69,7 +72,7 @@ typedef struct Mod {
 static Mod g_mods[MAX_MODS];
 /* Forge mods' jars, as asset sources only: the Forge layer loads the mods themselves (src/forge), and they are
  * listed on the Mods screen through it, so they are kept apart from the Lua mods and counted separately. */
-static Mod g_forge_sources[MAX_MODS];
+static Mod g_forge_sources[MAX_FORGE_SOURCES];
 static int g_forge_source_count;
 static int g_mod_count;
 
@@ -81,7 +84,7 @@ static int g_active;              /* 1 once at least one mod has loaded */
 static void world_event(struct World *w, int what);   /* g_mods_world_hook: WorldEvent.Load / Save / Unload */
 static void chunk_watch_event(struct World *w, Entity *player, int cx, int cz, int watch);   /* g_mods_chunk_watch_hook */
 static int g_disabled;            /* --no-mods */
-static char g_jars[MAX_MODS][128]; /* Forge .jar files seen in the directory, for the summary and the mods screen */
+static char g_jars[MAX_MOD_FILES][128]; /* Forge .jar files seen in the directory, for the summary and the mods screen */
 static int g_jar_count;
 static char g_mods_dir[1100];
 
@@ -189,7 +192,7 @@ static int forge_jar_mod(const char *id) {
     char path[512];
     for (int i = 0; i < cached; i++) if (!strcmp(cache[i].id, id)) return cache[i].found;
     int found = 0;
-    for (int i = 0; i < g_jar_count && i < MAX_MODS && !found; i++) {
+    for (int i = 0; i < g_jar_count && i < MAX_MOD_FILES && !found; i++) {
         snprintf(path, sizeof path, "%s/%s", g_mods_dir, g_jars[i]);
         found = jar_declares(path, id);
     }
@@ -2078,9 +2081,29 @@ static int forge_namespaces(const char **out, int max) {
     return n;
 }
 
+/* The Forge jars as the resource packs FML makes of them (assets.h, assets_set_override): a jar's own
+ * assets/minecraft/<path> stands above vanilla's file, the jar added last first, as the last pack added wins. A jar
+ * that holds several mods is one pack, asked once. */
+static uint8_t *forge_jar_asset(void *ctx, const char *ns, const char *path, size_t *len) {
+    char p[1400];
+    (void)ctx;
+    if (!ns || strcmp(ns, "minecraft") || strstr(path, "..")) return NULL;
+    snprintf(p, sizeof p, "assets/minecraft/%s", path);
+    for (int i = g_forge_source_count - 1; i >= 0; i--) {
+        const Mod *m = &g_forge_sources[i];
+        int again = 0;
+        uint8_t *d;
+        if (!m->zip) continue;
+        for (int k = i + 1; k < g_forge_source_count && !again; k++) again = !strcmp(g_forge_sources[k].path, m->path);
+        if (again) continue;
+        if ((d = zip_read(m->zip, p, len)) != NULL) return d;
+    }
+    return NULL;
+}
+
 void mods_add_forge_source(const char *modid, const char *name, const char *jar_path) {
     Mod *m;
-    if (g_forge_source_count >= MAX_MODS || !modid || !jar_path) return;
+    if (g_forge_source_count >= MAX_FORGE_SOURCES || !modid || !jar_path) return;
     for (int i = 0; i < g_forge_source_count; i++) if (!strcmp(g_forge_sources[i].id, modid)) return;
     m = &g_forge_sources[g_forge_source_count];
     memset(m, 0, sizeof *m);
@@ -2094,7 +2117,27 @@ void mods_add_forge_source(const char *modid, const char *name, const char *jar_
     g_forge_source_count++;
     /* installed by mods_load when there are Lua mods; a game with only Forge mods needs it here */
     assets_set_fallback(mod_asset_load, mod_asset_list, NULL);
+    assets_set_override(forge_jar_asset, NULL);
     g_adv_namespaces_hook = forge_namespaces;
+    /* the jar is a resource pack to FML: every namespace under its assets/ is found in it, not only the mod id's
+     * (Xaero's minimap draws its frame from "xaerobetterpvp:gui/...") */
+    {
+        const Zip *z = m->zip;
+        char ns[64];
+        for (int k = 0; z && k < z->count; k++) {
+            const char *e = z->entries[k].name, *slash;
+            size_t nl;
+            if (!e || strncmp(e, "assets/", 7)) continue;
+            slash = strchr(e + 7, '/');
+            if (!slash) continue;
+            nl = (size_t)(slash - (e + 7));
+            if (!nl || nl >= sizeof ns) continue;
+            memcpy(ns, e + 7, nl);
+            ns[nl] = 0;
+            if (!strcmp(ns, "minecraft") || mod_by_id(ns)) continue;
+            mods_add_forge_source(ns, name, jar_path);
+        }
+    }
 }
 
 /* The Forge layer's registrations arrive after blocks_init and item_init have run (forge_boot comes after them,
@@ -2451,6 +2494,25 @@ void mods_event_tick(int phase) {
     mods_fire(&ev);
 }
 
+void mods_event_server_tick(int phase) {
+    ModEvent ev;
+    if (!g_active) return;
+    memset(&ev, 0, sizeof ev);
+    ev.type = MOD_EV_SERVER_TICK;
+    ev.i0 = phase;
+    mods_fire(&ev);
+}
+
+void mods_event_world_tick(struct World *w, int phase) {
+    ModEvent ev;
+    if (!g_active) return;
+    memset(&ev, 0, sizeof ev);
+    ev.type = MOD_EV_WORLD_TICK;
+    ev.w = w;
+    ev.i0 = phase;
+    mods_fire(&ev);
+}
+
 int mods_event_block_break(struct World *w, struct Entity *breaker, int x, int y, int z, uint32_t state) {
     ModEvent ev;
     if (!g_active) return 1;
@@ -2709,14 +2771,14 @@ void mods_disable(void) { g_disabled = 1; }
  * one summary line below is printed whatever happened: a mod that loads invisibly is indistinguishable from one
  * that failed, which is exactly the complaint this answers. */
 static void mods_load(const char *game_dir) {
-    ModFile files[MAX_MODS];
+    static ModFile files[MAX_MOD_FILES];
     int n;
     int loaded = 0;
 
     snprintf(g_mods_dir, sizeof g_mods_dir, "%s/mods", game_dir);
     if (!file_exists(g_mods_dir)) return;                 /* the normal case: no mods directory, nothing to do */
 
-    n = list_mod_files(g_mods_dir, files, MAX_MODS);
+    n = list_mod_files(g_mods_dir, files, MAX_MOD_FILES);
     if (n <= 0) return;
 
     for (int i = 0; i < n && g_mod_count < MAX_MODS; i++) {
@@ -2724,7 +2786,7 @@ static void mods_load(const char *game_dir) {
         /* A .jar is a Forge mod, not a Lua one. A build with the Forge layer picks it up straight after this; a
          * build without one would otherwise ignore it in complete silence, which is the worst of both. */
         if (files[i].jar) {
-            if (g_jar_count < MAX_MODS) snprintf(g_jars[g_jar_count], sizeof g_jars[0], "%s", files[i].name);
+            if (g_jar_count < MAX_MOD_FILES) snprintf(g_jars[g_jar_count], sizeof g_jars[0], "%s", files[i].name);
             g_jar_count++;
 #ifdef FORGE
             log_info("mods: %s is a Forge mod, left to the Forge layer", files[i].name);
@@ -2829,7 +2891,7 @@ static void mods_load(const char *game_dir) {
     }
     if (!loaded) {
         g_active = 0;
-        assets_set_fallback(NULL, NULL, NULL);
+        assets_set_fallback(NULL, NULL, NULL); assets_set_override(NULL, NULL);
         modlua_close();
         return;
     }
@@ -3015,6 +3077,6 @@ void mods_shutdown(void) {
     for (int i = 0; i < g_mod_count; i++) if (g_mods[i].zip) zip_close(g_mods[i].zip);
     g_mod_count = 0;
     g_active = 0;
-    assets_set_fallback(NULL, NULL, NULL);
+    assets_set_fallback(NULL, NULL, NULL); assets_set_override(NULL, NULL);
     mods_listeners_clear();
 }

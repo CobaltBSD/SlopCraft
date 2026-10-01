@@ -52,3 +52,10 @@ inherit net/minecraft/client/entity/EntityPlayerSP startRiding
 inherit net/minecraft/client/entity/EntityPlayerSP swingArm
 inherit net/minecraft/client/entity/AbstractClientPlayer isSpectator
 inherit net/minecraft/client/entity/AbstractClientPlayer isCreative
+# a container screen's clicks, drags and hotbar keys are the engine's window's (slopcraft.forge.Guis), and whether the
+# screen closes is the engine's to say: these keep doing nothing when a mod's screen calls up to them
+net/minecraft/client/gui/inventory/GuiContainer mouseReleased
+net/minecraft/client/gui/inventory/GuiContainer mouseClickMove
+net/minecraft/client/gui/inventory/GuiContainer handleMouseClick
+net/minecraft/client/gui/inventory/GuiContainer checkHotbarKeys
+net/minecraft/client/gui/inventory/GuiContainer updateScreen

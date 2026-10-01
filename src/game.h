@@ -31,6 +31,13 @@ typedef struct ScreenClass {
  * NULL without the Forge layer. */
 extern int (*g_forge_screen_open_hook)(Game *g, const char *vanilla_name);
 extern int g_forge_screen_event_posted;
+/* the Forge layer's GuiScreenEvents for the engine's own screen in g->screen, by what happens to it: GSE_OPEN (it
+ * opened or was resized: InitGuiEvent), GSE_DRAW (it drew itself, a and b the mouse: DrawScreenEvent, and what the
+ * mods draw over it), GSE_MOUSE (a press at a, b of button c), GSE_RELEASE, GSE_KEY (key a, char b), GSE_WHEEL (a
+ * notches) - each of those 1 when a mod took the input, which the screen then does not get - and GSE_CLOSE. NULL
+ * without the layer. */
+enum { GSE_OPEN, GSE_DRAW, GSE_MOUSE, GSE_RELEASE, GSE_KEY, GSE_WHEEL, GSE_CLOSE };
+extern int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float partial);
 
 struct Screen {
     const ScreenClass *cls;

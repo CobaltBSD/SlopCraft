@@ -93,11 +93,36 @@ public abstract class GuiContainer extends GuiScreen {
         if (mouseButton != 0) return;
         for (net.minecraft.client.gui.GuiButton b : new java.util.ArrayList<>(this.buttonList)) {
             if (!b.mousePressed(this.mc, mouseX, mouseY)) continue;
+            sc_took = true;
+            net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre pre =
+                new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Pre(this, b, this.buttonList);
+            if (net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(pre)) break;
+            b = pre.getButton();
             this.selectedButton = b;
             b.playPressSound(this.mc.getSoundHandler());
             this.actionPerformed(b);
-            sc_took = true;
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(
+                new net.minecraftforge.client.event.GuiScreenEvent.ActionPerformedEvent.Post(this, b, this.buttonList));
         }
+    }
+
+    /* the engine's container screen does the slots' half of these (its clicks, drags and hotbar keys) and decides
+     * when the screen closes; a mod's screen calling up to vanilla's gets the GuiScreen half, as vanilla's does */
+    @Override protected void mouseReleased(int mouseX, int mouseY, int state) { super.mouseReleased(mouseX, mouseY, state); }
+    @Override protected void mouseClickMove(int mouseX, int mouseY, int clickedMouseButton, long timeSinceLastClick) {}
+    protected void handleMouseClick(net.minecraft.inventory.Slot slotIn, int slotId, int mouseButton, net.minecraft.inventory.ClickType type) {}
+    protected boolean checkHotbarKeys(int keyCode) { return false; }
+    @Override public void updateScreen() {}
+
+    /** slopcraft.forge.Guis: where the engine's own container screen this object is a view of stands */
+    public final void sc_engineGeometry(int left, int top, int xs, int ys) {
+        this.guiLeft = left;
+        this.guiTop = top;
+        this.xSize = xs;
+        this.ySize = ys;
+        if (this.inventorySlots == null) this.inventorySlots = new net.minecraft.inventory.Container() {
+            @Override public boolean canInteractWith(net.minecraft.entity.player.EntityPlayer playerIn) { return true; }
+        };
     }
 
     /** vanilla's keyTyped closes on Esc and the inventory key, swaps with the hotbar keys, picks and drops: the

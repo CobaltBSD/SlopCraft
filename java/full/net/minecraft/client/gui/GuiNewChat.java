@@ -7,6 +7,11 @@ package net.minecraft.client.gui;
 import net.minecraft.util.text.ITextComponent;
 
 public class GuiNewChat extends Gui {
+    /** vanilla's line lists, which mods read by reflection to draw over the chat (Quark's item symbols): the engine
+     *  draws the chat and keeps its lines, so these are empty */
+    private final java.util.List<ChatLine> chatLines = new java.util.ArrayList<>();
+    private final java.util.List<ChatLine> drawnChatLines = new java.util.ArrayList<>();
+
     public GuiNewChat(net.minecraft.client.Minecraft mcIn) {}
 
     public void printChatMessage(ITextComponent chatComponent) { printChatMessageWithOptionalDeletion(chatComponent, 0); }
@@ -37,4 +42,13 @@ public class GuiNewChat extends Gui {
     }
     public boolean getChatOpen() { return sc_state()[0] != 0; }
     public int getLineCount() { return Math.min(sc_state()[1], 100); }
+    /** the engine draws, scrolls and lays out its chat itself */
+    public void drawChat(int updateCounter) {}
+    public void refreshChat() {}
+    public void scroll(int amount) {}
+    public float getChatScale() { return 1.0F; }
+    public int getChatWidth() { return calculateChatboxWidth(1.0F); }
+    public int getChatHeight() { return calculateChatboxHeight(getChatOpen() ? 1.0F : 0.44366196F); }
+    public static int calculateChatboxWidth(float scale) { return net.minecraft.util.math.MathHelper.floor(scale * 280.0F + 40.0F); }
+    public static int calculateChatboxHeight(float scale) { return net.minecraft.util.math.MathHelper.floor(scale * 160.0F + 20.0F); }
 }

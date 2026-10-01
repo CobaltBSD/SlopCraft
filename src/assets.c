@@ -559,6 +559,20 @@ void assets_set_fallback(AssetFallback fn, AssetFallbackList list, void *ctx) {
     g_fallback_ctx = ctx;
 }
 
+/* the Forge jars' layer (assets.h): above the default resources, below the selected packs */
+static AssetFallback g_override;
+static void *g_override_ctx;
+
+void assets_set_override(AssetFallback fn, void *ctx) {
+    g_override = fn;
+    g_override_ctx = ctx;
+}
+
+static uint8_t *override_load(const char *ns, const char *path, size_t *len) {
+    if (!g_override || !strncmp(path, "lang/", 5)) return NULL;
+    return g_override(g_override_ctx, ns, path, len);
+}
+
 uint8_t *assets_load(const char *ns, const char *path, size_t *len) {
     if (!ns || !*ns) ns = "minecraft";
     AssetPack *pk = pack_for(ns, path, -1);
@@ -566,7 +580,9 @@ uint8_t *assets_load(const char *ns, const char *path, size_t *len) {
         uint8_t *d = pack_load(pk, ns, path, len);
         if (d) return d;
     }
-    uint8_t *d = default_load(ns, path, len);
+    uint8_t *d = override_load(ns, path, len);
+    if (d) return d;
+    d = default_load(ns, path, len);
     if (!d && g_fallback) d = g_fallback(g_fallback_ctx, ns, path, len);
     return d;
 }
@@ -577,6 +593,8 @@ int assets_load_all(const char *ns, const char *path, AssetDataVisitor fn, void 
     size_t len;
     uint8_t *d = default_load(ns, path, &len);
     if (d) { fn(ctx, d, len); free(d); n++; }
+    /* a Forge jar's own copy (its sounds.json in vanilla's domain) comes after vanilla's, as its pack does */
+    if ((d = override_load(ns, path, &len)) != NULL) { fn(ctx, d, len); free(d); n++; }
     /* the mod layer is the bottom of the stack, so its copy is visited first: a resource pack's lang file still
      * overwrites a mod's, which is the order i18n_load relies on */
     if (g_fallback && (d = g_fallback(g_fallback_ctx, ns, path, &len)) != NULL) { fn(ctx, d, len); free(d); n++; }
@@ -609,6 +627,12 @@ uint8_t *assets_load_mcmeta(const char *ns, const char *path, size_t *len) {
         if (d) return d;
     }
     if (src >= 0) return NULL;
+    /* a texture a Forge jar replaces has its .mcmeta (or none) in that jar */
+    if (g_override) {
+        size_t n;
+        uint8_t *t = override_load(ns, path, &n);
+        if (t) { free(t); return override_load(ns, meta, len); }
+    }
     uint8_t *d = default_load(ns, meta, len);
     /* a mod's texture (the bottom of the stack, as in assets_load) has its .mcmeta beside it in the same jar */
     if (!d && g_fallback && !default_exists(ns, path)) d = g_fallback(g_fallback_ctx, ns, meta, len);
@@ -629,9 +653,11 @@ uint8_t *assets_load_loc(const char *location, size_t *len) {
 int assets_exists(const char *ns, const char *path) {
     if (!ns || !*ns) ns = "minecraft";
     if (pack_for(ns, path, -1) != NULL || default_exists(ns, path)) return 1;
-    if (!g_fallback) return 0;
     size_t len;
-    uint8_t *d = g_fallback(g_fallback_ctx, ns, path, &len);
+    uint8_t *d = override_load(ns, path, &len);
+    if (d) { free(d); return 1; }
+    if (!g_fallback) return 0;
+    d = g_fallback(g_fallback_ctx, ns, path, &len);
     free(d);
     return d != NULL;
 }

@@ -48,6 +48,11 @@ int forge_sim_prop(struct Entity *e, const char *key, int set, double value, dou
 /* forge_bridge.c: a slopcraft.forge.GuiOps recording replayed with the engine's GUI drawing (res[0] the ops,
  * res[strings_at] the strings) */
 void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at);
+/* the same in pieces: a piece now (GLBridge.flush), and the end of the drawing */
+void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at);
+void forge_gui_replay_end(void);
+/* forge_ext.c: what a mod's own GL calls changed of the engine's state, put back (a no-op when it made none) */
+void forge_gl_settle(void);
 /* forge_main.c: called once the mods have finished loading (post-initialisation), with the JVM's env */
 extern void (*g_forge_loaded_hook)(JNIEnv *env);
 

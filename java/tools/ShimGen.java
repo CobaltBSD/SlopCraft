@@ -176,11 +176,13 @@ public class ShimGen {
         m.normalize();
         HandWritten hw = handDir != null ? HandWritten.scan(Paths.get(handDir), m) : new HandWritten();
         Emitter em = new Emitter(m, hw);
+        fullShim = realMcpDir != null && realSrgDir != null;
         hybrid = realMcpDir != null && realSrgDir != null;
         em.emitAll(Paths.get(outDir));
         if (hybrid) {
             emitReal(m, Paths.get(realMcpDir), Paths.get(realSrgDir));
             emitEnumOverrides(m, hw, Paths.get(realSrgDir).getParent().resolve("override-srg"));
+            emitLwjglStandIns(Paths.get(realSrgDir).getParent().resolve("override-srg"), hw);
             sanitizeLibraries(Paths.get(realMcpDir).getParent().resolve("libs-compile"));
             vanillaResources(Paths.get(realSrgDir).getParent().resolve("vanilla-resources.jar"));
         }
@@ -191,6 +193,8 @@ public class ShimGen {
     // ------------------------------------------------------------------ the hybrid: real bytecode vs the bridge
 
     static boolean hybrid;
+    /** building the full shim (real classes beside the generated ones): known before emitting, unlike hybrid */
+    static boolean fullShim;
     static final Set<String> HYBRID_DROP = new HashSet<>(Arrays.asList(
         "slopcraft/forge/VanillaTypes", "slopcraft/forge/SCBlockState"));
 
@@ -253,7 +257,7 @@ public class ShimGen {
         "net/minecraftforge/fml/common/Loader", "net/minecraftforge/fml/common/LoaderState",
         "net/minecraftforge/fml/common/FMLCommonHandler", "net/minecraftforge/fml/common/ModContainer",
         "net/minecraftforge/fml/common/FMLModContainer", "net/minecraftforge/fml/common/DummyModContainer",
-        "net/minecraftforge/fml/common/InjectedModContainer", "net/minecraftforge/fml/common/MinecraftDummyContainer",
+        "net/minecraftforge/fml/common/MinecraftDummyContainer",
         "net/minecraftforge/fml/common/discovery/", "net/minecraftforge/fml/common/asm/",
         "net/minecraftforge/fml/common/eventhandler/EventBus", "net/minecraftforge/fml/common/eventhandler/ASMEventHandler",
         "net/minecraftforge/fml/common/event/",
@@ -327,6 +331,22 @@ public class ShimGen {
         "net/minecraft/client/resources/data/",
         // the default skins by UUID are two resource names (Twilight Forest's giants wear the player's)
         "net/minecraft/client/resources/DefaultPlayerSkin",
+        // a language is a value (code, region, name, bidi) the engine's LanguageManager hands out
+        "net/minecraft/client/resources/Language",
+        // FML's name remapper with no mapping loaded is the identity, which is exactly right here: the game runs under
+        // MCP class names and SRG member names, so a coremod's transformer asking it to map (Mekanism's, Mixin's) gets
+        // the name it gave. And a coremod's own access transformer is a subclass of Forge's real AccessTransformer
+        // (IFMLLoadingPlugin.getAccessTransformerClass), which reads its rules file and widens as FML's does.
+        "net/minecraftforge/fml/common/asm/transformers/deobf/", "net/minecraftforge/fml/common/asm/transformers/AccessTransformer",
+        // Forge's white sprite, which an OBJ or a B3D model bakes its untextured faces with (Mekanism's)
+        "net/minecraftforge/client/model/ModelLoader$White",
+        // a villager's trades are values a mod builds its own professions' lists of (VillagerRegistry): the price
+        // range and vanilla's trade kinds, real inside the villager the engine keeps
+        "net/minecraft/entity/passive/EntityVillager$PriceInfo", "net/minecraft/entity/passive/EntityVillager$ITradeList",
+        "net/minecraft/entity/passive/EntityVillager$EmeraldForItems", "net/minecraft/entity/passive/EntityVillager$ItemAndEmeraldToItem",
+        "net/minecraft/entity/passive/EntityVillager$ListEnchantedBookForEmeralds",
+        "net/minecraft/entity/passive/EntityVillager$ListEnchantedItemForEmeralds",
+        "net/minecraft/entity/passive/EntityVillager$ListItemForEmeralds", "net/minecraft/entity/passive/EntityVillager$TreasureMapForEmeralds",
         // a map's data is a WorldSavedData of colours and decorations: vanilla's maps are the engine's own (maps.c),
         // so these only ever hold a mod's map (Twilight Forest's magic and maze maps, subclasses of it), which its
         // item fills on the server and sends in its own packet (slopcraft.forge.client.Maps draws it)
@@ -337,11 +357,49 @@ public class ShimGen {
         "net/minecraft/client/renderer/entity/layers/", "net/minecraft/client/renderer/entity/RenderSnowball",
         "net/minecraft/client/renderer/entity/RenderArrow", "net/minecraft/client/renderer/entity/RenderTippedArrow",
         "net/minecraft/client/renderer/entity/RenderSpectralArrow",
+        // and vanilla's mob renderers, which a mod hands its own variant of a vanilla mob (Mekanism's baby skeleton
+        // is drawn by RenderSkeleton): a constructor that builds the model and its layers, the skin, the scale
+        "net/minecraft/client/renderer/entity/RenderSkeleton", "net/minecraft/client/renderer/entity/RenderStray",
+        "net/minecraft/client/renderer/entity/RenderWitherSkeleton",
+        "net/minecraft/client/renderer/entity/RenderZombie", "net/minecraft/client/renderer/entity/RenderHusk",
+        "net/minecraft/client/renderer/entity/RenderZombieVillager",
+        "net/minecraft/client/renderer/entity/RenderPigZombie",
+        "net/minecraft/client/renderer/entity/RenderGiantZombie", "net/minecraft/client/renderer/entity/RenderSpider",
+        "net/minecraft/client/renderer/entity/RenderCaveSpider", "net/minecraft/client/renderer/entity/RenderCreeper",
+        "net/minecraft/client/renderer/entity/RenderEnderman", "net/minecraft/client/renderer/entity/RenderEndermite",
+        "net/minecraft/client/renderer/entity/RenderSilverfish", "net/minecraft/client/renderer/entity/RenderBlaze",
+        "net/minecraft/client/renderer/entity/RenderSlime", "net/minecraft/client/renderer/entity/RenderMagmaCube",
+        "net/minecraft/client/renderer/entity/RenderGhast", "net/minecraft/client/renderer/entity/RenderWitch",
+        "net/minecraft/client/renderer/entity/RenderCow", "net/minecraft/client/renderer/entity/RenderPig",
+        "net/minecraft/client/renderer/entity/RenderChicken", "net/minecraft/client/renderer/entity/RenderSheep",
+        "net/minecraft/client/renderer/entity/RenderOcelot",
+        "net/minecraft/client/renderer/entity/RenderRabbit", "net/minecraft/client/renderer/entity/RenderSquid",
+        "net/minecraft/client/renderer/entity/RenderBat", "net/minecraft/client/renderer/entity/RenderPolarBear",
+        "net/minecraft/client/renderer/entity/RenderIronGolem", "net/minecraft/client/renderer/entity/RenderSnowMan",
+        "net/minecraft/client/renderer/entity/RenderMooshroom", "net/minecraft/client/renderer/entity/RenderVex",
+        "net/minecraft/client/renderer/entity/RenderEvoker", "net/minecraft/client/renderer/entity/RenderVindicator",
+        "net/minecraft/client/renderer/entity/RenderIllusionIllager",
+        "net/minecraft/client/renderer/entity/RenderParrot", "net/minecraft/client/renderer/entity/RenderVillager",
+        // and vanilla's tile entity renderers a mod hands its own chest, sign or bed (the Aether's chests are
+        // TileEntityChestRenderer's; Prefab's item chests go through ChestRenderer): models drawn with the recorded
+        // GlStateManager and texture calls, like a mod's own renderer
+        "net/minecraft/client/renderer/tileentity/TileEntityChestRenderer",
+        "net/minecraft/client/renderer/tileentity/TileEntityEnderChestRenderer",
+        "net/minecraft/client/renderer/tileentity/TileEntitySignRenderer",
+        "net/minecraft/client/renderer/tileentity/TileEntityBedRenderer",
+        "net/minecraft/client/renderer/tileentity/TileEntityShulkerBoxRenderer",
+        "net/minecraft/client/renderer/ChestRenderer",
         // the vanilla container screens over an IInventory that a mod's IGuiHandler hands back for its own tile
         // entity (Twilight Forest's cinder furnace is a GuiFurnace): screens drawn with the bridged GUI calls
         "net/minecraft/client/gui/inventory/GuiFurnace", "net/minecraft/client/gui/inventory/GuiChest",
         "net/minecraft/client/gui/inventory/GuiDispenser", "net/minecraft/client/gui/GuiHopper",
         "net/minecraft/client/gui/inventory/GuiBrewingStand",
+        // vanilla's small screens and widgets a mod makes for itself (a confirmation, a link, a label, an image or a
+        // toggle button, a slider): plain subclasses of the engine's GuiScreen and GuiButton, drawn through them
+        "net/minecraft/client/gui/GuiYesNo", "net/minecraft/client/gui/GuiConfirmOpenLink", "net/minecraft/client/gui/GuiLabel",
+        "net/minecraft/client/gui/GuiButtonImage", "net/minecraft/client/gui/GuiButtonToggle", "net/minecraft/client/gui/GuiSlider",
+        "net/minecraft/client/gui/GuiListButton", "net/minecraft/client/gui/GuiLockIconButton", "net/minecraft/client/gui/GuiOptionButton",
+        "net/minecraft/client/gui/GuiPageButtonList", "net/minecraft/client/gui/GuiErrorScreen", "net/minecraft/client/gui/GuiYesNoCallback",
         // Entities a mod's own code simulates (slopcraft.forge.Sim): a Forge mod's entity class runs as the Java it
         // is, and so do the vanilla classes it extends - its AI tasks and their move, look and jump helpers, the path
         // finder, EntityMob's attack, EntitySpider's climbing, EntityThrowable's flight, MultiPartEntityPart. Only
@@ -387,29 +445,47 @@ public class ShimGen {
     };
 
     /* Classes under a REAL_EXCEPTIONS prefix that stay the engine's all the same: they have hand-written views the
-     * engine's state is read through (an item on the ground, the sheep's fleece, a villager's trades). */
+     * engine's state is read through (an item on the ground, the sheep's fleece, a villager's trades), or stand for
+     * GL objects the layer does not report (a VertexBuffer, kept as vertices the recording draws). */
     static final Set<String> ENGINE_FORCED = new HashSet<>(Arrays.asList(
         "net/minecraft/entity/item/EntityItem", "net/minecraft/entity/item/EntityXPOrb", "net/minecraft/entity/item/EntityBoat",
         "net/minecraft/entity/effect/EntityLightningBolt", "net/minecraft/entity/passive/EntitySheep",
-        "net/minecraft/entity/passive/EntityVillager"));
+        "net/minecraft/entity/passive/EntityVillager", "net/minecraft/client/renderer/vertex/VertexBuffer"));
 
     /* The engine's classes java/tools/Transplant.java gives vanilla's own bodies (java/tools/transplant-classes.txt):
      * their vanilla overrides of a hand-written superclass's methods are generated too, so they get theirs
      * (EntityLiving.applyEntityAttributes over EntityLivingBase's). */
     static final Set<String> TRANSPLANTED = new HashSet<>();
-    /* and every class Transplant gives bodies to, "stubs <class>" ones included: emitReal keeps their bytecode */
-    static final Set<String> TRANSPLANT_ANY = new HashSet<>();
     static {
         try {
             for (String l : Files.readAllLines(Paths.get("java/tools/transplant-classes.txt"), StandardCharsets.UTF_8)) {
                 l = l.trim();
                 if (l.isEmpty() || l.startsWith("#")) continue;
                 // ("stubs <class>": its stubs get vanilla's bodies, but it is not given vanilla's overrides)
-                if (l.startsWith("stubs ")) { TRANSPLANT_ANY.add(l.substring(6).trim().split("\\s+")[0]); continue; }
-                TRANSPLANT_ANY.add(l);
+                if (l.startsWith("stubs ")) continue;
                 if (!l.endsWith("/")) TRANSPLANTED.add(l);
             }
         } catch (IOException e) { /* none */ }
+    }
+
+    /* The engine's members that do nothing BY DESIGN (java/tools/engine-noops.txt, "owner name" or "owner *"): GL
+     * state a mod sets around its drawing, which has no GL context in the JVM to set (the engine replays what a mod
+     * draws with its own state). Generated as every stub is, but not reported as unwired when reached. */
+    static final List<String[]> SILENT = new ArrayList<>();
+    static {
+        try {
+            for (String l : Files.readAllLines(Paths.get("java/tools/engine-noops.txt"), StandardCharsets.UTF_8)) {
+                l = l.trim();
+                if (l.isEmpty() || l.startsWith("#")) continue;
+                String[] p = l.split("\\s+");
+                if (p.length == 2) SILENT.add(p);
+            }
+        } catch (IOException e) { /* none */ }
+    }
+
+    static boolean silent(String owner, String member) {
+        for (String[] p : SILENT) if (p[0].equals(owner) && (p[1].equals("*") || p[1].equals(member))) return true;
+        return false;
     }
 
     /* An entry ending in / is a package and everything under it; any other entry is exactly one class. */
@@ -445,9 +521,8 @@ public class ShimGen {
             String name = e.getKey();
             if (name.endsWith("/package-info")) continue;
             boolean engine = engineOwned(name);
-            // the engine's classes' own bytecode too, under MCP names, for java/tools/Transplant.java
-            if (engine && !name.startsWith("net/minecraft/entity/") && !name.startsWith("net/minecraft/world/World")
-                && !name.startsWith("net/minecraft/client/entity/") && !transplantSource(name)) continue;
+            // the engine's classes' own bytecode too, under MCP names, for java/tools/Transplant.java (the bodies of
+            // the classes it transplants into, and every engine class's private fields, which it adds for reflection)
             byte[] src = sourceBytes.get(name);
             if (src == null) continue;
             ClassNode norm = e.getValue();
@@ -474,12 +549,6 @@ public class ShimGen {
             n++;
         }
         log("real bytecode: %d classes (MCP and SRG)", n);
-    }
-
-    static boolean transplantSource(String internal) {
-        String top = internal.indexOf('$') > 0 ? internal.substring(0, internal.indexOf('$')) : internal;
-        for (String p : TRANSPLANT_ANY) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p) || p.startsWith(top + "$")) return true;
-        return false;
     }
 
     /* An engine-owned enum is a value all the same, and real code needs it to be the real one: BlockStructure's
@@ -560,6 +629,328 @@ public class ShimGen {
             nested++;
         }
         log("real nested classes of engine-owned classes: %d", nested);
+    }
+
+    /* LWJGL's native half. There is no OpenAL device or window in the JVM - the engine has them - and LWJGL's own
+     * classes load their native library as soon as one is touched (Sys's initializer), so a mod that reads
+     * Display.getWidth() would get UnsatisfiedLinkError out of its handler. So every class of org.lwjgl.input,
+     * org.lwjgl.openal and the window side of org.lwjgl.opengl that is not hand-written (Keyboard and Mouse are:
+     * java/full/org/lwjgl) and is not a plain value (DisplayMode, PixelFormat, the exceptions), and org.lwjgl.Sys,
+     * is written here as bytecode with the real class's every member: the constants with their values, every method
+     * doing nothing and returning zero - or answering from the engine where LWJGL_BRIDGE says so (the window size,
+     * the clock). The jar takes them last, so they come before LWJGL's own jar on the class path.
+     *
+     * OpenGL: the layer reports GL 1.4 and no extension with entry points (java/full/org/lwjgl/opengl: GLContext,
+     * ContextCapabilities, from slopcraft.forge.client.GLInfo), so GL11 to GL14 are real: LWJGL's own bytecode over
+     * natives the engine implements on its context (slopcraft.forge.client.GLBridge, src/forge/forge_gl_natives.inc),
+     * each public method beginning with GLBridge.sync() - false off the game's thread or with no context, when it
+     * returns zero as a stand-in would - except the ones of the same name and signature as a method of the class's
+     * recorder (slopcraft.forge.client.GL11Recorder ... GL14Recorder, java/tools/gen_gl11.py), which call it instead:
+     * the matrix stack, the state GlStateManager has calls for, immediate mode and texture objects, recorded with the
+     * drawing vanilla's calls record. Every other GL class (GL15 and later, the extensions) is LWJGL's own from its
+     * jar, whose functions have no address here: a call throws IllegalStateException ("Function is not supported"),
+     * as LWJGL does on a card without them - which is what the capabilities say. The classes GL11 to GL14 need and
+     * nothing else does (GLChecks, the state tracker) come from LWJGL's jar as they are too. */
+    static final Map<String, String> LWJGL_BRIDGE = new HashMap<>();
+    static {
+        String b = "slopcraft/forge/LwjglBridge.";
+        LWJGL_BRIDGE.put("org/lwjgl/Sys.getTime()J", b + "time()J");
+        LWJGL_BRIDGE.put("org/lwjgl/Sys.getTimerResolution()J", b + "timerResolution()J");
+        LWJGL_BRIDGE.put("org/lwjgl/Sys.getVersion()Ljava/lang/String;", b + "version()Ljava/lang/String;");
+        LWJGL_BRIDGE.put("org/lwjgl/Sys.is64Bit()Z", b + "is64Bit()Z");
+        LWJGL_BRIDGE.put("org/lwjgl/Sys.getClipboard()Ljava/lang/String;", b + "clipboard()Ljava/lang/String;");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getWidth()I", b + "displayWidth()I");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getHeight()I", b + "displayHeight()I");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.isActive()Z", b + "yes()Z");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.isCreated()Z", b + "yes()Z");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.isVisible()Z", b + "yes()Z");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.isCurrent()Z", b + "yes()Z");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getTitle()Ljava/lang/String;", b + "title()Ljava/lang/String;");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getDisplayMode()Lorg/lwjgl/opengl/DisplayMode;", b + "displayMode()Lorg/lwjgl/opengl/DisplayMode;");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getDesktopDisplayMode()Lorg/lwjgl/opengl/DisplayMode;", b + "displayMode()Lorg/lwjgl/opengl/DisplayMode;");
+        LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getPixelScaleFactor()F", b + "one()F");
+    }
+    /* org.lwjgl.opengl classes taken from LWJGL's jar as they are: what its GL classes need around them */
+    static final Set<String> LWJGL_GL_SUPPORT = new HashSet<>(Arrays.asList(
+        "org/lwjgl/opengl/APIUtil", "org/lwjgl/opengl/BaseReferences", "org/lwjgl/opengl/CallbackUtil",
+        "org/lwjgl/opengl/FastIntMap", "org/lwjgl/opengl/GLChecks",
+        "org/lwjgl/opengl/GLSync", "org/lwjgl/opengl/References", "org/lwjgl/opengl/ReferencesStack",
+        "org/lwjgl/opengl/StateStack", "org/lwjgl/opengl/StateTracker"));
+
+    static boolean glFunctionClass(ClassNode cn) {
+        for (MethodNode m : cn.methods) if ((m.access & Opcodes.ACC_NATIVE) != 0 && m.name.startsWith("ngl")) return true;
+        return false;
+    }
+
+    /* the GL classes that are real: the core versions the layer reports */
+    static final Set<String> LWJGL_GL_REAL = new HashSet<>(Arrays.asList(
+        "org/lwjgl/opengl/GL11", "org/lwjgl/opengl/GL12", "org/lwjgl/opengl/GL13", "org/lwjgl/opengl/GL14"));
+
+    /* the methods a GL class's recorder (slopcraft.forge.client.GL11Recorder ...) stands in for, as name + descriptor
+     * (gen_gl11.py writes it from javap's types) */
+    static Set<String> glRecorded(String glClass) throws IOException {
+        Set<String> out = new HashSet<>();
+        String simple = glClass.substring(glClass.lastIndexOf('/') + 1);
+        Path p = overlayDir == null ? null : Paths.get(overlayDir, "slopcraft/forge/client/" + simple + "Recorder.java");
+        if (p == null || !Files.isRegularFile(p)) return out;
+        Pattern m = Pattern.compile("public static ([\\w.\\[\\]]+) (gl\\w+)\\(([^)]*)\\)");
+        for (String line : Files.readAllLines(p, StandardCharsets.UTF_8)) {
+            Matcher x = m.matcher(line);
+            if (!x.find()) continue;
+            StringBuilder d = new StringBuilder("(");
+            for (String a : x.group(3).split(",")) {
+                a = a.trim();
+                if (a.isEmpty()) continue;
+                d.append(javaTypeDesc(a.substring(0, a.lastIndexOf(' ')).trim()));
+            }
+            d.append(')').append(javaTypeDesc(x.group(1)));
+            out.add(x.group(2) + d);
+        }
+        return out;
+    }
+
+    static String javaTypeDesc(String t) {
+        if (t.endsWith("[]")) return "[" + javaTypeDesc(t.substring(0, t.length() - 2));
+        switch (t) {
+            case "void": return "V"; case "int": return "I"; case "float": return "F"; case "double": return "D";
+            case "boolean": return "Z"; case "byte": return "B"; case "short": return "S"; case "long": return "J"; case "char": return "C";
+            default: return "L" + t.replace('.', '/') + ";";
+        }
+    }
+
+    /* a GL class of LWJGL's, real: its public methods guarded by GLBridge.sync(), its recorded ones forwarding to its
+     * recorder */
+    static void emitRealGl(ClassNode cn, Path out) throws IOException {
+        Set<String> recorded = glRecorded(cn.name);
+        String recorder = "slopcraft/forge/client/" + cn.name.substring(cn.name.lastIndexOf('/') + 1) + "Recorder";
+        for (MethodNode mn : cn.methods) {
+            if ((mn.access & Opcodes.ACC_NATIVE) != 0 || (mn.access & Opcodes.ACC_ABSTRACT) != 0) continue;
+            if (recorded.contains(mn.name + mn.desc) && (mn.access & Opcodes.ACC_STATIC) != 0) {
+                jdk.internal.org.objectweb.asm.tree.InsnList l = new jdk.internal.org.objectweb.asm.tree.InsnList();
+                int slot = 0;
+                for (Type a : Type.getArgumentTypes(mn.desc)) { l.add(new VarInsnNode(a.getOpcode(Opcodes.ILOAD), slot)); slot += a.getSize(); }
+                l.add(new MethodInsnNode(Opcodes.INVOKESTATIC, recorder, mn.name, mn.desc, false));
+                l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Type.getReturnType(mn.desc).getOpcode(Opcodes.IRETURN)));
+                mn.instructions = l;
+                mn.tryCatchBlocks = new ArrayList<>();
+                mn.localVariables = null;
+                continue;
+            }
+            if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0) continue;
+            // if (!GLBridge.sync()) return 0;  - the frame at the jump's target is the method's entry frame
+            jdk.internal.org.objectweb.asm.tree.InsnList g = new jdk.internal.org.objectweb.asm.tree.InsnList();
+            jdk.internal.org.objectweb.asm.tree.LabelNode go = new jdk.internal.org.objectweb.asm.tree.LabelNode();
+            g.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "slopcraft/forge/client/GLBridge", "sync", "()Z", false));
+            g.add(new jdk.internal.org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFNE, go));
+            Type rt = Type.getReturnType(mn.desc);
+            switch (rt.getSort()) {
+                case Type.VOID: break;
+                case Type.LONG: g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.LCONST_0)); break;
+                case Type.FLOAT: g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.FCONST_0)); break;
+                case Type.DOUBLE: g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.DCONST_0)); break;
+                case Type.OBJECT:
+                    if (rt.getDescriptor().equals("Ljava/lang/String;")) g.add(new LdcInsnNode(""));
+                    else g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+                    break;
+                case Type.ARRAY: g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL)); break;
+                default: g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0)); break;
+            }
+            g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(rt.getOpcode(Opcodes.IRETURN)));
+            g.add(go);
+            boolean frameAtStart = false;
+            for (AbstractInsnNode in = mn.instructions.getFirst(); in != null; in = in.getNext()) {
+                if (in instanceof jdk.internal.org.objectweb.asm.tree.FrameNode) { frameAtStart = true; break; }
+                if (in.getOpcode() >= 0) break;
+            }
+            if (!frameAtStart) {
+                List<Object> locals = new ArrayList<>();
+                for (Type a : Type.getArgumentTypes(mn.desc)) {
+                    switch (a.getSort()) {
+                        case Type.BOOLEAN: case Type.BYTE: case Type.CHAR: case Type.SHORT: case Type.INT: locals.add(Opcodes.INTEGER); break;
+                        case Type.FLOAT: locals.add(Opcodes.FLOAT); break;
+                        case Type.LONG: locals.add(Opcodes.LONG); break;
+                        case Type.DOUBLE: locals.add(Opcodes.DOUBLE); break;
+                        default: locals.add(a.getInternalName()); break;
+                    }
+                }
+                g.add(new jdk.internal.org.objectweb.asm.tree.FrameNode(Opcodes.F_NEW, locals.size(), locals.toArray(), 0, new Object[0]));
+            }
+            mn.instructions.insert(g);
+            mn.maxStack = Math.max(mn.maxStack, 2);
+        }
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cn.accept(cw);
+        Path dst = out.resolve(cn.name + ".class");
+        Files.createDirectories(dst.getParent());
+        Files.write(dst, cw.toByteArray());
+    }
+    /* the calls of an unsupported GL class that bind or delete nothing - glUseProgram(0), glBindBuffer(target, 0),
+     * glBindFramebuffer(target, 0), glDeleteObjectARB(0)...: with no program, buffer or framebuffer of a mod's own
+     * there can be, binding "none" is the state the context is already in and deleting object 0 is nothing, so such
+     * a call does nothing rather than throw (JourneyMap unbinds its map filter's program after every tile, whether
+     * it made one or not; Prefab cleans up the shader it could not make). Any other call of the class is LWJGL's: it
+     * throws, the function having no address. */
+    static final java.util.regex.Pattern GL_UNBIND = java.util.regex.Pattern.compile(
+        "glUseProgram(ObjectARB)?|glBind(Buffer|Framebuffer|Renderbuffer|VertexArray|Program|ProgramPipeline|Sampler|TransformFeedback)(ARB|EXT|NV|APPLE)?"
+        + "|glDelete(ObjectARB|Shader|Program|Buffers|Framebuffers|Renderbuffers|VertexArrays|Queries|ProgramsARB|Samplers|ProgramPipelines)(ARB|EXT|NV|APPLE)?");
+
+    static boolean emitNeutralGl(ClassNode cn, Path out) throws IOException {
+        boolean changed = false;
+        for (MethodNode mn : cn.methods) {
+            if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0 || (mn.access & Opcodes.ACC_NATIVE) != 0) continue;
+            if (!GL_UNBIND.matcher(mn.name).matches()) continue;
+            Type[] at = Type.getArgumentTypes(mn.desc);
+            if (at.length == 0 || at[at.length - 1].getSort() != Type.INT || Type.getReturnType(mn.desc).getSort() != Type.VOID) continue;
+            if (mn.name.startsWith("glDelete") && at.length != 1) continue;     // the one-object form: glDeleteBuffers(int)
+            int slot = 0;
+            for (int i = 0; i < at.length - 1; i++) slot += at[i].getSize();
+            // if (name == 0) return;
+            jdk.internal.org.objectweb.asm.tree.InsnList g = new jdk.internal.org.objectweb.asm.tree.InsnList();
+            jdk.internal.org.objectweb.asm.tree.LabelNode go = new jdk.internal.org.objectweb.asm.tree.LabelNode();
+            g.add(new VarInsnNode(Opcodes.ILOAD, slot));
+            g.add(new jdk.internal.org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFNE, go));
+            g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+            g.add(go);
+            boolean frameAtStart = false;
+            for (AbstractInsnNode in = mn.instructions.getFirst(); in != null; in = in.getNext()) {
+                if (in instanceof jdk.internal.org.objectweb.asm.tree.FrameNode) { frameAtStart = true; break; }
+                if (in.getOpcode() >= 0) break;
+            }
+            if (!frameAtStart) {
+                List<Object> locals = new ArrayList<>();
+                for (Type a : at) {
+                    switch (a.getSort()) {
+                        case Type.BOOLEAN: case Type.BYTE: case Type.CHAR: case Type.SHORT: case Type.INT: locals.add(Opcodes.INTEGER); break;
+                        case Type.FLOAT: locals.add(Opcodes.FLOAT); break;
+                        case Type.LONG: locals.add(Opcodes.LONG); break;
+                        case Type.DOUBLE: locals.add(Opcodes.DOUBLE); break;
+                        default: locals.add(a.getInternalName()); break;
+                    }
+                }
+                g.add(new jdk.internal.org.objectweb.asm.tree.FrameNode(Opcodes.F_NEW, locals.size(), locals.toArray(), 0, new Object[0]));
+            }
+            mn.instructions.insert(g);
+            mn.maxStack = Math.max(mn.maxStack, 1);
+            changed = true;
+        }
+        if (!changed) return false;
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cn.accept(cw);
+        Path dst = out.resolve(cn.name + ".class");
+        Files.createDirectories(dst.getParent());
+        Files.write(dst, cw.toByteArray());
+        return true;
+    }
+
+    static final Set<String> LWJGL_REAL = new HashSet<>(Arrays.asList(
+        "org/lwjgl/opengl/DisplayMode", "org/lwjgl/opengl/PixelFormat", "org/lwjgl/opengl/OpenGLException",
+        "org/lwjgl/opengl/Util", "org/lwjgl/opengl/ContextAttribs", "org/lwjgl/opengl/PixelFormatLWJGL"));
+
+    static void emitLwjglStandIns(Path out, HandWritten hw) throws IOException {
+        String jar = null;
+        for (String j : libJars) if (j.replace('\\', '/').matches(".*/lwjgl-[^/]*\\.jar")) jar = j;
+        if (jar == null) { log("lwjgl: no LWJGL jar among the libraries, no stand-ins"); return; }
+        int n = 0, real = 0, neutral = 0;
+        try (ZipFile z = new ZipFile(jar)) {
+            for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
+                String e = en.nextElement().getName();
+                if (!e.endsWith(".class") || e.indexOf('$') >= 0) continue;
+                String name = e.substring(0, e.length() - 6);
+                boolean pkg = name.equals("org/lwjgl/Sys") || name.matches("org/lwjgl/(opengl|input|openal)/[^/]+");
+                if (!pkg || LWJGL_REAL.contains(name) || LWJGL_GL_SUPPORT.contains(name)) continue;
+                if (overlayDir != null && Files.isRegularFile(Paths.get(overlayDir, name + ".java"))) continue;
+                if (handDir != null && Files.isRegularFile(Paths.get(handDir, name + ".java"))) continue;
+                if (name.startsWith("org/lwjgl/opengl/")) {
+                    ClassNode full = new ClassNode();
+                    try (InputStream in = z.getInputStream(z.getEntry(e))) { new ClassReader(in).accept(full, ClassReader.EXPAND_FRAMES); }
+                    if (LWJGL_GL_REAL.contains(name)) {
+                        emitRealGl(full, out);
+                        real++;
+                        continue;
+                    }
+                    if (glFunctionClass(full)) {                // GL 1.5 and later, the extensions: LWJGL's, unsupported
+                        if (emitNeutralGl(full, out)) neutral++;
+                        continue;
+                    }
+                }
+                ClassNode cn = new ClassNode();
+                try (InputStream in = z.getInputStream(z.getEntry(e))) { new ClassReader(in).accept(cn, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES); }
+                if ((cn.access & (Opcodes.ACC_INTERFACE | Opcodes.ACC_ANNOTATION)) != 0) continue;
+                if (cn.superName != null && (cn.superName.endsWith("Exception") || cn.superName.equals("java/lang/Enum"))) continue;
+                ClassNode sc = new ClassNode();
+                sc.visit(Opcodes.V1_8, cn.access & ~Opcodes.ACC_ABSTRACT | (cn.access & Opcodes.ACC_ABSTRACT), cn.name, cn.signature, cn.superName,
+                         cn.interfaces.toArray(new String[0]));
+                for (FieldNode f : cn.fields) {
+                    if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+                    int acc = f.access;
+                    if (f.value == null && (acc & Opcodes.ACC_STATIC) != 0) acc &= ~Opcodes.ACC_FINAL;
+                    sc.fields.add(new FieldNode(acc, f.name, f.desc, f.signature, f.value));
+                }
+                boolean noArg = false;
+                for (MethodNode mn : cn.methods) {
+                    if (mn.name.equals("<clinit>") || (mn.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+                    int acc = mn.access & ~(Opcodes.ACC_NATIVE | Opcodes.ACC_SYNCHRONIZED);
+                    MethodNode m2 = new MethodNode(acc, mn.name, mn.desc, mn.signature, mn.exceptions.toArray(new String[0]));
+                    if ((acc & Opcodes.ACC_ABSTRACT) == 0) {
+                        m2.instructions = standInBody(cn, mn);
+                        Type[] args = Type.getArgumentTypes(mn.desc);
+                        int locals = (mn.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+                        for (Type t : args) locals += t.getSize();
+                        m2.maxLocals = locals;
+                        m2.maxStack = 4;
+                    }
+                    if (mn.name.equals("<init>") && mn.desc.equals("()V")) noArg = true;
+                    sc.methods.add(m2);
+                }
+                if (!noArg && (cn.access & Opcodes.ACC_INTERFACE) == 0) {
+                    MethodNode c = new MethodNode(Opcodes.ACC_PROTECTED, "<init>", "()V", null, null);
+                    c.instructions = standInCtor(cn);
+                    c.maxLocals = 1;
+                    c.maxStack = 4;
+                    sc.methods.add(c);
+                }
+                ClassWriter cw = new ClassWriter(0);
+                sc.accept(cw);
+                Path dst = out.resolve(name + ".class");
+                Files.createDirectories(dst.getParent());
+                Files.write(dst, cw.toByteArray());
+                n++;
+            }
+        }
+        log("lwjgl: %d stand-in classes for LWJGL's native half (the window, .input, .openal, Sys); %d GL classes real (GL11 - GL14); "
+            + "%d with their unbinding calls neutral", n, real, neutral);
+    }
+
+    static jdk.internal.org.objectweb.asm.tree.InsnList standInCtor(ClassNode cn) {
+        jdk.internal.org.objectweb.asm.tree.InsnList l = new jdk.internal.org.objectweb.asm.tree.InsnList();
+        l.add(new VarInsnNode(Opcodes.ALOAD, 0));
+        // a stand-in's super class is Object or another stand-in, which has a no-argument constructor
+        l.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, cn.superName, "<init>", "()V", false));
+        l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
+        return l;
+    }
+
+    static jdk.internal.org.objectweb.asm.tree.InsnList standInBody(ClassNode cn, MethodNode mn) {
+        if (mn.name.equals("<init>")) return standInCtor(cn);
+        jdk.internal.org.objectweb.asm.tree.InsnList l = new jdk.internal.org.objectweb.asm.tree.InsnList();
+        String bridge = LWJGL_BRIDGE.get(cn.name + "." + mn.name + mn.desc);
+        Type rt = Type.getReturnType(mn.desc);
+        if (bridge != null) {
+            int dot = bridge.indexOf('.'), par = bridge.indexOf('(');
+            l.add(new MethodInsnNode(Opcodes.INVOKESTATIC, bridge.substring(0, dot), bridge.substring(dot + 1, par), bridge.substring(par), false));
+            l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(rt.getOpcode(Opcodes.IRETURN)));
+            return l;
+        }
+        switch (rt.getSort()) {
+            case Type.VOID: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.RETURN)); break;
+            case Type.LONG: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.LCONST_0)); l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.LRETURN)); break;
+            case Type.FLOAT: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.FCONST_0)); l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.FRETURN)); break;
+            case Type.DOUBLE: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.DCONST_0)); l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.DRETURN)); break;
+            case Type.OBJECT: case Type.ARRAY:
+                l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL)); l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ARETURN)); break;
+            default: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0)); l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.IRETURN)); break;
+        }
+        return l;
     }
 
     static void stripParameterAnnotations(ClassNode cn) {
@@ -1265,6 +1656,7 @@ public class ShimGen {
         final Set<String> blankFinals = new HashSet<>();                  // ... and have blank final fields
         final Map<String, String> superOf = new HashMap<>();              // the superclass the source names
         final Map<String, String> returnTypes = new HashMap<>();          // "internal#name(params)" -> return type
+        final Set<String> staticMethods = new HashSet<>();                // "internal#name(params)" declared static
         final Set<String> abstractMethods = new HashSet<>();              // "internal#name(params)" with no body
 
         /* The hand-written constructors of a class, as lists of parameter types (dotted, erased). */
@@ -1375,6 +1767,7 @@ public class ShimGen {
                     if (mt.getBody() == null) abstractMethods.add(internal + "#" + sig);
                     if (mt.getReturnType() != null)
                         returnTypes.put(internal + "#" + sig, erase(mt.getReturnType().toString(), pkg, imports, wild, mvars, m, internal));
+                    if (mt.getModifiers().getFlags().contains(javax.lang.model.element.Modifier.STATIC)) staticMethods.add(internal + "#" + sig);
                 } else if (mem instanceof VariableTree) {
                     VariableTree vt = (VariableTree) mem;
                     String fname = vt.getName().toString();
@@ -1482,6 +1875,7 @@ public class ShimGen {
         final HandWritten hw;
         int stubId;
         final List<String> stubNames = new ArrayList<>();
+        final List<String> silentNames = new ArrayList<>();
         final List<String> generatedMembers = new ArrayList<>();
         // coverage counters
         int classesTotal, classesHand, classesGen;
@@ -1563,6 +1957,8 @@ public class ShimGen {
             Files.write(table, t.toString().getBytes(StandardCharsets.UTF_8));
             Path names = out.resolve("slopcraft/forge/stubs.txt");
             Files.write(names, String.join("\n", stubNames).getBytes(StandardCharsets.UTF_8));
+            // the generated members that are no-ops by design (java/tools/engine-noops.txt), for java/tools/ModScan.java
+            Files.write(out.getParent().resolve("silent-members.txt"), String.join("\n", silentNames).getBytes(StandardCharsets.UTF_8));
             // every generated (not hand-written) method, "owner name+desc" under MCP names: java/tools/Transplant.java
             // gives the ones it may the real bodies of vanilla's
             Files.write(out.getParent().resolve("gen-members.txt"), String.join("\n", generatedMembers).getBytes(StandardCharsets.UTF_8));
@@ -1772,6 +2168,11 @@ public class ShimGen {
                         String vr = Type.getReturnType(mn.desc).getClassName();
                         if (!hr.equals(vr.replace('$', '.'))) log("WARNING: %s.%s returns %s by hand, %s in vanilla (a mod calling it will not link)",
                                                 cn.name.replace('/', '.'), mn.name, hr, vr);
+                        // static by hand and not in vanilla, or the other way round: a mod's call is an
+                        // IncompatibleClassChangeError (Neat's Minecraft.isGuiEnabled())
+                        boolean hs = hw.staticMethods.contains(handOwner + "#" + key), vs = (mn.access & Opcodes.ACC_STATIC) != 0;
+                        if (hs != vs) log("WARNING: %s.%s is %s by hand, %s in vanilla (a mod calling it will not link)",
+                                          cn.name.replace('/', '.'), mn.name, hs ? "static" : "an instance method", vs ? "static" : "an instance method");
                     }
                     continue;
                 }
@@ -2007,6 +2408,45 @@ public class ShimGen {
             return null;
         }
 
+        /* The values vanilla's (or Forge's) static initializer gives the class's non-final static fields, where each is
+         * one literal (ICONST/BIPUSH/SIPUSH/LDC, then PUTSTATIC to it, once): a generated field starts with it rather
+         * than with Java's zero (GuiIngameForge's left_height of 39, a flag that is on by default). Anything computed,
+         * or another class's value, stays the engine's to set. */
+        final Map<String, Map<String, String>> staticInits = new HashMap<>();
+
+        Map<String, String> staticInits(ClassNode shape) {
+            Map<String, String> got = staticInits.get(shape.name);
+            if (got != null) return got;
+            got = new HashMap<>();
+            staticInits.put(shape.name, got);
+            byte[] src = sourceBytes.get(shape.name);
+            if (src == null) return got;
+            try {
+                ClassNode cn = new ClassNode();
+                new ClassReader(src).accept(new ClassRemapper(cn, NOTCH), 0);
+                MethodNode clinit = null;
+                for (MethodNode mn : cn.methods) if (mn.name.equals("<clinit>")) clinit = mn;
+                if (clinit == null) return got;
+                Map<String, Integer> puts = new HashMap<>();
+                AbstractInsnNode prev = null;
+                for (AbstractInsnNode in : clinit.instructions.toArray()) {
+                    if (in.getOpcode() < 0) continue;
+                    if (in.getOpcode() == Opcodes.PUTSTATIC && ((FieldInsnNode) in).owner.equals(cn.name)) {
+                        FieldInsnNode fi = (FieldInsnNode) in;
+                        puts.merge(fi.name, 1, Integer::sum);
+                        String v = null;
+                        if (prev != null && prev.getOpcode() != Opcodes.GETSTATIC && prev.getOpcode() != Opcodes.ACONST_NULL
+                            && !(prev instanceof LdcInsnNode && ((LdcInsnNode) prev).cst instanceof Type))
+                            v = constant(prev, Type.getType(fi.desc), cn.name);
+                        if (v != null) got.put(fi.name, v);
+                    }
+                    prev = in;
+                }
+                for (Map.Entry<String, Integer> e : puts.entrySet()) if (e.getValue() > 1) got.remove(e.getKey());
+            } catch (RuntimeException e) { got.clear(); }
+            return got;
+        }
+
         // ---- a field
 
         void field(StringBuilder b, ClassNode cn, FieldNode f, String ind, boolean itf) {
@@ -2022,7 +2462,9 @@ public class ShimGen {
             String type = f.signature != null ? typeFromSignature(f.signature, true) : typeName(Type.getType(f.desc));
             b.append(type).append(' ').append(f.name);
             boolean fin = (f.access & Opcodes.ACC_FINAL) != 0 || itf;
+            String init = f.value == null && !fin && (f.access & Opcodes.ACC_STATIC) != 0 ? staticInits(cn).get(f.name) : null;
             if (f.value != null) b.append(" = ").append(literal(f.value, Type.getType(f.desc)));
+            else if (init != null) b.append(" = ").append(init);
             else if (fin) {
                 // Not a constant: "final boolean isRemote = false" would be a compile-time constant, and javac
                 // would inline false into anything compiled against it instead of reading the field. Only a
@@ -2118,12 +2560,44 @@ public class ShimGen {
             // vanilla's AI tasks: the engine runs a mob's AI, so the task objects a mod's initEntityAI makes (and a
             // task of its own calling up into EntityAIBase) are only ever there to exist - not a gap to report
             if (cn.name.startsWith("net/minecraft/entity/ai/EntityAI")) engineRuns = true;
-            if (!(ctor && isEntityView(cn)) && !engineRuns) b.append(" slopcraft.forge.Stub.hit(").append(id).append(");");
+            // a constructor too, when the whole class is a no-op by design (a Framebuffer, a GuiToast)
+            boolean silent = silent(cn.name, ctor ? "<init>" : mn.name);
+            if (silent) silentNames.add(cn.name.replace('/', '.') + "." + mn.name + mn.desc);
+            if (!(ctor && isEntityView(cn)) && !engineRuns && !silent) b.append(" slopcraft.forge.Stub.hit(").append(id).append(");");
             if (!ctor) {
                 Type rt = Type.getReturnType(mn.desc);
-                if (rt.getSort() != Type.VOID) b.append(" return ").append(zero(rt, ms.ret)).append(';');
+                if (rt.getSort() != Type.VOID) b.append(" return ").append(stubReturn(rt, ms.ret)).append(';');
             }
             b.append(" }\n");
+        }
+
+        /* What a stub returns. A primitive's zero; for a reference, the neutral value of its type where there is one
+         * (slopcraft.forge.Neutral: an empty list or map, ItemStack.EMPTY, air, the origin, "", an empty array), so
+         * a mod that iterates or dereferences what an unwired getter gave it carries on as it would with nothing
+         * there, instead of failing with a NullPointerException; null for everything else. */
+        String stubReturn(Type rt, String javaType) {
+            if (rt.getSort() != Type.OBJECT && rt.getSort() != Type.ARRAY) return zero(rt, javaType);
+            if (!fullShim) return "null";       // the loader-only shim has no slopcraft.forge.Neutral
+            if (rt.getSort() == Type.OBJECT && !Neutral.HAS.contains(rt.getInternalName())) return "null";
+            String cls = typeName(rt);
+            // a type variable (<T extends List> T) erases to its bound, which is not what the caller's T is
+            String declared = javaType.replaceAll("<.*>", "").trim();
+            String simple = cls.substring(cls.lastIndexOf('.') + 1);
+            if (!declared.equals(cls) && !declared.endsWith("." + simple) && !declared.equals(simple)) return "null";
+            return "(" + javaType + ") slopcraft.forge.Neutral.of(" + cls + ".class)";
+        }
+
+        /** the types slopcraft.forge.Neutral has a neutral value for (keep the two in step) */
+        static final class Neutral {
+            static final Set<String> HAS = new HashSet<>(Arrays.asList(
+                "java/util/List", "java/util/ArrayList", "java/util/Collection", "java/lang/Iterable", "java/util/Set",
+                "java/util/HashSet", "java/util/Map", "java/util/HashMap", "java/util/Iterator", "java/util/Optional",
+                "java/lang/String", "java/util/stream/Stream", "java/lang/Integer", "java/lang/Boolean", "java/lang/Float",
+                "java/lang/Double", "java/lang/Long", "com/google/common/base/Optional", "com/google/common/collect/ImmutableList",
+                "com/google/common/collect/ImmutableSet", "com/google/common/collect/ImmutableMap",
+                "net/minecraft/item/ItemStack", "net/minecraft/util/NonNullList", "net/minecraft/block/state/IBlockState",
+                "net/minecraft/util/math/BlockPos", "net/minecraft/util/math/Vec3d", "net/minecraft/nbt/NBTTagCompound",
+                "net/minecraft/nbt/NBTTagList", "net/minecraft/util/text/ITextComponent", "net/minecraft/util/EnumActionResult"));
         }
 
         static final Set<String> ENGINE_RUN_HOOKS = new HashSet<>(Arrays.asList(
