@@ -365,30 +365,67 @@ uint8_t *net_base64_decode(const char *s, size_t *out_len) {
     return out;
 }
 
+/* Integer.parseInt(s.trim()) or def (ServerAddress.getInt): an optional sign, decimal digits, the int range */
+static int java_parse_int(const char *s, size_t len, int def) {
+    while (len && (unsigned char)*s <= ' ') { s++; len--; }                 /* String.trim: everything <= U+0020 */
+    while (len && (unsigned char)s[len - 1] <= ' ') len--;
+    if (!len) return def;
+    int neg = 0;
+    size_t i = 0;
+    if (s[0] == '-' || s[0] == '+') { neg = s[0] == '-'; i = 1; if (len == 1) return def; }
+    long long v = 0;
+    for (; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return def;
+        v = v * 10 + (s[i] - '0');
+        if (v > 2147483648LL) return def;
+    }
+    if (neg) v = -v;
+    if (v > 2147483647LL || v < -2147483648LL) return def;
+    return (int)v;
+}
+
+/* ServerAddress.fromString without the SRV step (net_dns.c does that for port 25565). String.split(":") drops the
+ * trailing empty parts; a "[...]" prefix is an IPv6 literal, with ":port" after the "]" (after trim()); more than two
+ * parts otherwise means the whole string is the host (a bare IPv6 literal); the port is getInt's, 25565 when it does
+ * not parse. Nothing is trimmed but what vanilla trims. */
 void net_parse_address(const char *s, char *host, size_t host_len, int *port) {
     *port = NET_DEFAULT_PORT;
-    while (*s == ' ') s++;
-    char tmp[512];
-    snprintf(tmp, sizeof tmp, "%s", s);
-    size_t tl = strlen(tmp);
-    while (tl > 0 && tmp[tl - 1] == ' ') tmp[--tl] = 0;
-    if (tmp[0] == '[') {
-        char *e = strchr(tmp, ']');
-        if (e) {
-            *e = 0;
-            snprintf(host, host_len, "%s", tmp + 1);
-            if (e[1] == ':' && e[2]) { int p = atoi(e + 2); if (p > 0 && p <= 65535) *port = p; }
+    size_t len = strlen(s);
+    if (s[0] == '[') {
+        const char *close = strchr(s, ']');
+        if (close && close > s) {
+            snprintf(host, host_len, "%.*s", (int)(close - s - 1), s + 1);
+            const char *rest = close + 1;
+            size_t rl = strlen(rest);
+            while (rl && (unsigned char)*rest <= ' ') { rest++; rl--; }   /* trim() */
+            while (rl && (unsigned char)rest[rl - 1] <= ' ') rl--;
+            if (rl && rest[0] == ':') *port = java_parse_int(rest + 1, rl - 1, NET_DEFAULT_PORT);
             return;
         }
     }
-    char *c1 = strchr(tmp, ':');
-    if (c1 && !strchr(c1 + 1, ':')) {
-        *c1 = 0;
-        char *end;
-        long p = strtol(c1 + 1, &end, 10);
-        if (end != c1 + 1 && *end == 0 && p > 0 && p <= 65535) *port = (int)p;
+    /* split(":"): the parts, trailing empty ones dropped */
+    size_t parts = 0, last_nonempty = 0;
+    const char *first_colon = strchr(s, ':');
+    {
+        const char *p = s;
+        for (;;) {
+            const char *c = strchr(p, ':');
+            size_t pl = c ? (size_t)(c - p) : strlen(p);
+            parts++;
+            if (pl) last_nonempty = parts;
+            if (!c) break;
+            p = c + 1;
+        }
+        if (len == 0) last_nonempty = 1;            /* "".split(":") is [""] */
+        parts = last_nonempty;
     }
-    snprintf(host, host_len, "%s", tmp);
+    if (parts > 2 || !first_colon) { snprintf(host, host_len, "%s", s); return; }
+    snprintf(host, host_len, "%.*s", (int)(first_colon - s), s);
+    if (parts == 2) {
+        const char *ps = first_colon + 1;
+        const char *pe = strchr(ps, ':');
+        *port = java_parse_int(ps, pe ? (size_t)(pe - ps) : strlen(ps), NET_DEFAULT_PORT);
+    }
 }
 
 /* ================================================================== framing / compression / connection */

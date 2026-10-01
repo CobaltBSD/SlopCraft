@@ -2532,10 +2532,54 @@ static void gen_immediate_tick(World *w, int x, int y, int z, int block_id, JRan
     world_immediate_block_tick(w, x, y, z, block_state_from_legacy(block_id, 0), rand);
 }
 
+/* ------------------------------------------------------------------ the open worlds
+ * Every World that world_close may free is in this list from its making (world_alloc, or world_adopt for one built by
+ * hand - the client's WorldClient) until world_close takes it out, so a second close of the same World - a caller
+ * that freed a World someone else owned, which is how the server's test once crashed after server_stop had already
+ * closed the server's own world - is caught by its pointer alone, before anything in the freed memory is read. A
+ * few worlds are open at a time; the list is guarded by a spin lock because the server's thread opens the Nether
+ * while the client's thread may be closing its WorldClient. */
+static World **g_open_worlds;
+static int g_open_world_count, g_open_world_cap;
+static volatile int g_open_worlds_lock;
+
+static void open_worlds_lock(void) { while (__atomic_exchange_n(&g_open_worlds_lock, 1, __ATOMIC_ACQUIRE)) {} }
+static void open_worlds_unlock(void) { __atomic_store_n(&g_open_worlds_lock, 0, __ATOMIC_RELEASE); }
+
+void world_adopt(World *w) {
+    if (!w) return;
+    open_worlds_lock();
+    if (g_open_world_count == g_open_world_cap) {
+        g_open_world_cap = g_open_world_cap ? g_open_world_cap * 2 : 8;
+        g_open_worlds = xrealloc(g_open_worlds, sizeof *g_open_worlds * (size_t)g_open_world_cap);
+    }
+    g_open_worlds[g_open_world_count++] = w;
+    open_worlds_unlock();
+}
+
+int world_is_open(const World *w) {
+    int found = 0;
+    open_worlds_lock();
+    for (int i = 0; i < g_open_world_count && !found; i++) found = g_open_worlds[i] == w;
+    open_worlds_unlock();
+    return found;
+}
+
+/* takes w out of the list; 0 when it was not in it */
+static int world_disown(const World *w) {
+    int found = 0;
+    open_worlds_lock();
+    for (int i = 0; i < g_open_world_count; i++)
+        if (g_open_worlds[i] == w) { g_open_worlds[i] = g_open_worlds[--g_open_world_count]; found = 1; break; }
+    open_worlds_unlock();
+    return found;
+}
+
 static World *world_alloc(const char *dir, int dimension) {
     gw_notify_neighbors_fn = gen_notify_neighbors;
     gw_immediate_tick_fn = gen_immediate_tick;
     World *w = xcalloc(1, sizeof *w);
+    world_adopt(w);
     snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
     if (w->dir[0] && g_world_dir_hook) g_world_dir_hook(w->dir);   /* [blocks] per-world loot tables */
     w->dimension = dimension;
@@ -2553,6 +2597,7 @@ World *world_open(const char *dir, int dimension) {
     World *w = world_alloc(dir, dimension);
     if (!world_load_info(dir, &w->info)) {
         log_warn("no readable level.dat in %s", dir);
+        world_disown(w);
         free(w);
         return NULL;
     }
@@ -2661,6 +2706,8 @@ void (*g_mods_world_hook)(World *w, int what);
 
 void world_close(World *w) {
     if (!w) return;
+    /* closed already (or never one of ours): touching it would read freed memory */
+    if (!world_disown(w)) { log_warn("world_close: %p is not an open world - closed twice?", (void *)w); return; }
     world_save_all(w);
     if (g_mods_world_hook) g_mods_world_hook(w, 2);
     if (g_mods_world_closed_hook) g_mods_world_closed_hook(w);

@@ -105,10 +105,12 @@ for its fields sets an error flag in the reader, and the handler then drops the 
 
 \subsection{Addresses}
 
-\texttt{net\_parse\_address} ports \java{ServerAddress.fromString}. It trims spaces and accepts \texttt{host},
-\texttt{host:port} and \texttt{[ipv6]:port}. A string with more than one colon and no brackets is taken whole as the
-host (an unbracketed IPv6 address). A missing or invalid port becomes 25565. The server list, the direct-connect
-screen and the status ping all use it.
+\texttt{net\_parse\_address} ports \java{ServerAddress.fromString}: \texttt{host}, \texttt{host:port} and
+\texttt{[ipv6]} or \texttt{[ipv6]:port} (\texttt{[::1]:25565}). The string is split at the colons as Java's
+\texttt{split(":")} does, dropping the empty parts at the end; more than two parts and no brackets means the whole
+string is the host (a bare IPv6 address such as \texttt{::1}). The port goes through \java{Integer.parseInt} of the
+trimmed text, and anything that does not parse becomes 25565. The server list, the direct-connect screen and the
+status ping all use it.
 
 \begin{deviation}{no SRV lookup}
 When the port is 25565, typed or defaulted, vanilla asks DNS for the SRV record
@@ -122,7 +124,8 @@ names the host as typed, where vanilla names the SRV target.
 
 \texttt{net\_connect} (in \src{gui\_multiplayer.c}) leaves any single-player world, installs the hooks, shows
 the connecting screen and calls \texttt{net\_client\_start}. That starts the connector thread with a 10-second
-timeout. The thread tries each address \texttt{getaddrinfo} returns, IPv4 and IPv6, with a non-blocking
+timeout. The thread tries each address \texttt{getaddrinfo} returns --- the IPv4 ones first, the order Java's
+\java{InetAddress.getByName} prefers, then IPv6 --- with a non-blocking
 \texttt{connect} and a \texttt{select} on writability. The first socket that connects gets \texttt{TCP\_NODELAY}, as
 Netty's channel option in \java{NetworkManager.createNetworkManagerAndConnect} sets it. The errors ``Unknown host'',
 ``Connection refused'' and ``Connection timed out'' appear on the disconnected screen after the translated ``Failed
@@ -331,8 +334,13 @@ client comes in over a loopback pipe and \emph{Open to LAN} in the pause menu th
 (Section~\ref{sec:net-dedicated}). Both run \src{server\_net.c}: the listening socket, the connection list, and
 the two handlers a client meets before it logs in.
 
-\texttt{server\_listen} binds a given address (empty for every interface, which is vanilla's blank
-\texttt{server-ip}) and a port, and puts the socket in non-blocking mode. \texttt{server\_network\_tick} is the
+\texttt{server\_listen} binds a given address and a port, and puts the socket in non-blocking mode. A blank
+\texttt{server-ip} is Java's wildcard address, which is IPv6's \texttt{::} with the socket dual-stack: IPv6 clients
+and IPv4 ones (as IPv4-mapped addresses) arrive on the one socket; where the system has no IPv6 it falls back to
+IPv4's \texttt{0.0.0.0}. A client's address prints as Java's \java{InetSocketAddress.toString}:
+\texttt{/127.0.0.1:54321}, also for an IPv4 client on the dual-stack socket, and \texttt{/0:0:0:0:0:0:0:1:54321}
+for IPv6, every group written out. The IP bans go by \java{EntityPlayerMP.getPlayerIP}, the text between the
+\texttt{/} and the first colon of that --- which for every IPv6 player is \texttt{0}, as in vanilla. \texttt{server\_network\_tick} is the
 whole network loop: it accepts everything waiting, polls each connection through the same \java{NetworkManager}
 framing the client uses, and drops the closed ones. Connections start in the handshake state.
 

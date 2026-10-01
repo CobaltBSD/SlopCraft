@@ -267,6 +267,17 @@ uint32_t sv_identity_hash(void) {
     return h;
 }
 
+/* EntityPlayerMP.getPlayerIP and UserListIPBans.addressToString, which the bans and ban-ip go by: the remote
+ * address's toString from after the "/" to the first ":". For "/127.0.0.1:54321" that is the IPv4 address; for an
+ * IPv6 peer, "/0:0:0:0:0:0:0:1:54321", it is "0", and for the integrated server's "local:E:1a2b3c4d" it is "local" -
+ * vanilla's own results, kept. */
+static void java_player_ip(const char *addr, char *out, size_t n) {
+    const char *p = strchr(addr, '/');
+    p = p ? p + 1 : addr;
+    const char *c = strchr(p, ':');
+    snprintf(out, n, "%.*s", (int)(c ? (size_t)(c - p) : strlen(p)), p);
+}
+
 /* NetHandlerLoginServer.getConnectionInfo: String.valueOf(loginGameProfile) + " (" + getRemoteAddress() + ")" once
  * LoginStart named a profile, else the address. GameProfile.toString is authlib 1.5.25's ToStringBuilder over id,
  * name, properties and legacy in commons-lang3's DEFAULT_STYLE (checked against the real jars): id is <null> until
@@ -450,10 +461,10 @@ int server_accept_local(NetConn *client, char *err, size_t errlen) {
     net_conn_init_pipe(client, p, 0);
     c->state = SVC_HANDSHAKE;
     c->login_state = SVL_HELLO;
-    snprintf(c->ip, sizeof c->ip, "127.0.0.1");
     /* the server end's remote address is the client end's: Netty's ephemeral LocalAddress, "local:E" and the
      * channel's hashCode as eight hex digits */
     snprintf(c->addr, sizeof c->addr, "local:E:%08x", (unsigned)sv_identity_hash());
+    java_player_ip(c->addr, c->ip, sizeof c->ip);
     c->last_read = net_time();
     g_server.conns[g_server.conn_count++] = c;
     return 0;
@@ -631,8 +642,9 @@ void server_network_tick(void) {
         c->state = SVC_HANDSHAKE;
         c->login_state = SVL_HELLO;
         c->conn.compression = -1;
-        net_sock_peer_ip(s, c->ip, sizeof c->ip);
-        snprintf(c->addr, sizeof c->addr, "/%s:%d", c->ip, net_sock_peer_port(s));   /* InetSocketAddress.toString */
+        if (!net_sock_peer_string(s, c->addr, sizeof c->addr))   /* InetSocketAddress.toString */
+            snprintf(c->addr, sizeof c->addr, "/0.0.0.0:0");
+        java_player_ip(c->addr, c->ip, sizeof c->ip);
         /* NetworkSystem's child pipeline starts with ReadTimeoutHandler(30), in every state: the connection is read
          * on a network thread of its own (net.h, net_conn_start_reader), which measures the silence however long a
          * server tick takes and queues what arrives for conn_poll, in order. The integrated server's own pipe has

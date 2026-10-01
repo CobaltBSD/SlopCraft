@@ -218,6 +218,7 @@ int net_player_ready(void) {
 /* ================================================================== world lifecycle */
 static World *create_remote_world(Game *g, int dimension, int game_type, int difficulty, int hardcore, const char *level_type) {
     World *w = xcalloc(1, sizeof *w);
+    world_adopt(w);                 /* destroy_world closes it with world_close */
     w->dimension = dimension;
     w->has_sky_light = world_dimension_has_sky(dimension);
     w->is_remote = 1;

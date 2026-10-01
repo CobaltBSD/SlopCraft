@@ -159,9 +159,13 @@ int       net_sock_recv(NetSocket s, uint8_t *p, size_t n);         /* bytes rea
 void      net_sock_close(NetSocket s);
 void      net_sock_set_blocking(NetSocket s, int blocking);
 NetSocket net_sock_listen(int *port);                                 /* 127.0.0.1, port 0 = pick a free one */
-NetSocket net_sock_listen_on(const char *ip, int *port);              /* NULL / "" = every interface (server-ip=) */
-int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* the peer's dotted-quad address */
+/* NULL / "" = every interface, dual-stack where the system allows (server-ip=), else an address or a name */
+NetSocket net_sock_listen_on(const char *ip, int *port);
+int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* InetAddress.getHostAddress of the peer */
 int       net_sock_peer_port(NetSocket s);                            /* the peer's port, 0 when unknown */
+/* InetSocketAddress.toString of the peer: "/127.0.0.1:54321", "/0:0:0:0:0:0:0:1:54321" (an IPv4-mapped peer prints as
+ * its IPv4 address, as Java makes it an Inet4Address) */
+int       net_sock_peer_string(NetSocket s, char *out, size_t n);
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms);
 int       net_sock_wait_readable(NetSocket s, int timeout_ms);        /* 1 readable, 0 timeout, -1 error */
 

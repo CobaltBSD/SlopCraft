@@ -286,6 +286,28 @@ static void test_codecs(void) {
     CHECK_STR(host, "fe80::1"); CHECK(port == 25565);
     net_parse_address("host:notaport", host, sizeof host, &port);
     CHECK_STR(host, "host"); CHECK(port == 25565);
+    /* the rest of ServerAddress.fromString: brackets with nothing, junk or a spaced ":port" after them, a bare IPv6
+     * literal, trailing colons dropped by split, getInt's trim and its int range */
+    net_parse_address("[::1]", host, sizeof host, &port);
+    CHECK_STR(host, "::1"); CHECK(port == 25565);
+    net_parse_address("[::1]x", host, sizeof host, &port);
+    CHECK_STR(host, "::1"); CHECK(port == 25565);
+    net_parse_address("[0:0:0:0:0:0:0:1] :25570", host, sizeof host, &port);
+    CHECK_STR(host, "0:0:0:0:0:0:0:1"); CHECK(port == 25570);
+    net_parse_address("[::1]: 25571 ", host, sizeof host, &port);
+    CHECK_STR(host, "::1"); CHECK(port == 25571);
+    net_parse_address("::1", host, sizeof host, &port);
+    CHECK_STR(host, "::1"); CHECK(port == 25565);
+    net_parse_address("host:25570:", host, sizeof host, &port);
+    CHECK_STR(host, "host"); CHECK(port == 25570);
+    net_parse_address("host:", host, sizeof host, &port);
+    CHECK_STR(host, "host"); CHECK(port == 25565);
+    net_parse_address("host:12abc", host, sizeof host, &port);
+    CHECK(port == 25565);
+    net_parse_address("host:+7", host, sizeof host, &port);
+    CHECK(port == 7);
+    net_parse_address("host:99999999999", host, sizeof host, &port);
+    CHECK(port == 25565);
 }
 
 

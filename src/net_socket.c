@@ -100,6 +100,12 @@ static int wait_fd(RawSock s, int write, int timeout_ms) {
 
 NetSocket net_sock_connect(const char *host, int port, int timeout_ms, char *err, size_t errlen) {
     if (!net_sock_init()) { set_err(err, errlen, "Winsock initialisation failed"); return NET_INVALID_SOCKET; }
+    if (port < 0 || port > 65535) {   /* new InetSocketAddress(host, port) */
+        char msg[64];
+        snprintf(msg, sizeof msg, "port out of range:%d", port);
+        set_err(err, errlen, msg);
+        return NET_INVALID_SOCKET;
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
@@ -124,7 +130,15 @@ NetSocket net_sock_connect(const char *host, int port, int timeout_ms, char *err
     NetSocket result = NET_INVALID_SOCKET;
     set_err(err, errlen, "Connection refused");
     double deadline = net_time() + timeout_ms / 1000.0;
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    /* InetAddress.getByName answers IPv4 before IPv6 (java.net.preferIPv6Addresses is false), and that is the
+     * address vanilla connects to; the others are tried after it rather than not at all */
+    struct addrinfo *order[64];
+    int norder = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (struct addrinfo *ai = res; ai && norder < 64; ai = ai->ai_next)
+            if ((ai->ai_family == AF_INET) == (pass == 0)) order[norder++] = ai;
+    for (int oi = 0; oi < norder; oi++) {
+        struct addrinfo *ai = order[oi];
         RawSock s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 #ifdef _WIN32
         if (s == INVALID_SOCKET) continue;
@@ -191,55 +205,178 @@ int net_sock_recv(NetSocket s, uint8_t *p, size_t n) {
 
 int net_sock_wait_readable(NetSocket s, int timeout_ms) { return wait_fd(RAW(s), 0, timeout_ms); }
 
-/* ip NULL or "" binds every interface (the server's default server-ip=), otherwise a dotted-quad address;
- * *port 0 picks a free one and is filled in with what was bound. */
-NetSocket net_sock_listen_on(const char *ip, int *port) {
-    if (!net_sock_init()) return NET_INVALID_SOCKET;
-    RawSock s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+/* InetAddress.getHostAddress of an address as Java holds it: an IPv4-mapped IPv6 address (what a dual-stack socket
+ * reports for an IPv4 peer) is an Inet4Address, dotted quad; any other IPv6 address is Inet6Address's
+ * numericToTextFormat - eight groups of lower-case hex without leading zeros and without "::" compression - with
+ * "%" and the numeric scope id when the address has one (Java sets scope_id from the socket address and prints it
+ * that way when no interface name is attached, which is the case for an accepted socket's peer). */
+static int java_host_address(const struct sockaddr *sa, char *out, size_t n, int *port) {
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
+        const unsigned char *b = (const unsigned char *)&a->sin_addr;
+        snprintf(out, n, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+        if (port) *port = ntohs(a->sin_port);
+        return 1;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
+        const unsigned char *b = (const unsigned char *)&a->sin6_addr;
+        if (port) *port = ntohs(a->sin6_port);
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (!memcmp(b, mapped, 12)) { snprintf(out, n, "%u.%u.%u.%u", b[12], b[13], b[14], b[15]); return 1; }
+        size_t k = 0;
+        for (int g = 0; g < 8 && k < n; g++) {
+            int r = snprintf(out + k, n - k, g ? ":%x" : "%x", (unsigned)(b[g * 2] << 8 | b[g * 2 + 1]));
+            if (r < 0) break;
+            k += (size_t)r;
+        }
+        if (a->sin6_scope_id && k < n) snprintf(out + k, n - k, "%%%lu", (unsigned long)a->sin6_scope_id);
+        return 1;
+    }
+    if (n) out[0] = 0;
+    return 0;
+}
+
+/* ip NULL or "" binds every interface (the server's default server-ip=), otherwise that address or name;
+ * *port 0 picks a free one and is filled in with what was bound.
+ *
+ * Every interface is Java's wildcard: new InetSocketAddress(port) is the IPv6 "::" wherever the system has IPv6, and
+ * Java's sockets are dual-stack, so IPv4 clients arrive as IPv4-mapped peers on the same socket. Here: an AF_INET6
+ * socket with IPV6_V6ONLY off bound to in6addr_any, falling back to IPv4's INADDR_ANY where the system cannot (no
+ * IPv6, or no dual-stack). A named address resolves as InetAddress.getByName does, IPv4 answers before IPv6 (Java's
+ * default preference), and "localhost" is 127.0.0.1. */
+static RawSock bind_listen(const struct sockaddr *sa, int salen, int dual) {
+    RawSock s = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
 #ifdef _WIN32
-    if (s == INVALID_SOCKET) return NET_INVALID_SOCKET;
+    if (s == INVALID_SOCKET) return s;
 #else
-    if (s < 0) return NET_INVALID_SOCKET;
+    if (s < 0) return s;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #endif
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    if (!ip || !*ip) a.sin_addr.s_addr = htonl(INADDR_ANY);
-    else if (!strcmp(ip, "localhost")) a.sin_addr.s_addr = htonl(0x7F000001);
-    else a.sin_addr.s_addr = inet_addr(ip);
-    a.sin_port = htons((unsigned short)(port ? *port : 0));
-    /* SOMAXCONN: the server accepts the whole backlog each tick, unlike the 4 the test listener needs */
-    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, SOMAXCONN) != 0) {
-        net_sock_close((NetSocket)s);
-        return NET_INVALID_SOCKET;
+    if (sa->sa_family == AF_INET6) {
+        int v6only = dual ? 0 : 1;
+        if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof v6only) != 0 && dual) {
+            net_sock_close((NetSocket)s);
+#ifdef _WIN32
+            return INVALID_SOCKET;
+#else
+            return -1;
+#endif
+        }
     }
-    socklen_t al = sizeof a;
-    getsockname(s, (struct sockaddr *)&a, &al);
-    if (port) *port = ntohs(a.sin_port);
+    /* SOMAXCONN: the server accepts the whole backlog each tick, unlike the 4 the test listener needs */
+    if (bind(s, sa, salen) != 0 || listen(s, SOMAXCONN) != 0) {
+        net_sock_close((NetSocket)s);
+#ifdef _WIN32
+        return INVALID_SOCKET;
+#else
+        return -1;
+#endif
+    }
+    return s;
+}
+
+NetSocket net_sock_listen_on(const char *ip, int *port) {
+    if (!net_sock_init()) return NET_INVALID_SOCKET;
+    unsigned short want = (unsigned short)(port ? *port : 0);
+    RawSock s;
+#ifdef _WIN32
+    s = INVALID_SOCKET;
+#else
+    s = -1;
+#endif
+    if (!ip || !*ip) {
+        struct sockaddr_in6 a6;
+        memset(&a6, 0, sizeof a6);
+        a6.sin6_family = AF_INET6;
+        a6.sin6_addr = in6addr_any;
+        a6.sin6_port = htons(want);
+        s = bind_listen((struct sockaddr *)&a6, sizeof a6, 1);
+        if (s == (RawSock)NET_INVALID_SOCKET) {
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof a);
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_ANY);
+            a.sin_port = htons(want);
+            s = bind_listen((struct sockaddr *)&a, sizeof a, 0);
+        }
+    } else if (!strcmp(ip, "localhost")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(0x7F000001);
+        a.sin_port = htons(want);
+        s = bind_listen((struct sockaddr *)&a, sizeof a, 0);
+    } else {
+        const char *h = ip;
+        char stripped[256];
+        if (ip[0] == '[') {   /* a bracketed IPv6 literal */
+            snprintf(stripped, sizeof stripped, "%s", ip + 1);
+            char *e = strchr(stripped, ']');
+            if (e) *e = 0;
+            h = stripped;
+        }
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        char ports[16];
+        snprintf(ports, sizeof ports, "%u", (unsigned)want);
+        if (getaddrinfo(h, ports, &hints, &res) == 0 && res) {
+            const struct addrinfo *pick = NULL;
+            for (const struct addrinfo *ai = res; ai && !pick; ai = ai->ai_next) if (ai->ai_family == AF_INET) pick = ai;
+            for (const struct addrinfo *ai = res; ai && !pick; ai = ai->ai_next) if (ai->ai_family == AF_INET6) pick = ai;
+            if (pick) s = bind_listen(pick->ai_addr, (int)pick->ai_addrlen, 0);
+            freeaddrinfo(res);
+        }
+    }
+    if (s == (RawSock)NET_INVALID_SOCKET) return NET_INVALID_SOCKET;
+    struct sockaddr_storage got;
+    socklen_t al = sizeof got;
+    if (port && getsockname(s, (struct sockaddr *)&got, &al) == 0) {
+        int p = 0;
+        char tmp[80];
+        java_host_address((struct sockaddr *)&got, tmp, sizeof tmp, &p);
+        *port = p;
+    }
     return (NetSocket)s;
 }
 
 NetSocket net_sock_listen(int *port) { return net_sock_listen_on("localhost", port); }
 
-/* EntityPlayerMP.getPlayerIP / the "/1.2.3.4:5678" of SocketAddress.toString */
-int net_sock_peer_ip(NetSocket s, char *out, size_t n) {
-    struct sockaddr_in a;
+int net_sock_peer_string(NetSocket s, char *out, size_t n) {
+    struct sockaddr_storage a;
     socklen_t al = sizeof a;
     if (!n) return 0;
     out[0] = 0;
     if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
-    const char *p = inet_ntoa(a.sin_addr);
-    snprintf(out, n, "%s", p ? p : "");
-    return out[0] != 0;
+    char host[80];
+    int port = 0;
+    if (!java_host_address((struct sockaddr *)&a, host, sizeof host, &port)) return 0;
+    snprintf(out, n, "/%s:%d", host, port);   /* InetSocketAddress.toString (Java 8): InetAddress.toString + ":" + port */
+    return 1;
+}
+
+/* the peer's address as InetAddress.getHostAddress gives it (dotted quad, Java's IPv6 form) */
+int net_sock_peer_ip(NetSocket s, char *out, size_t n) {
+    struct sockaddr_storage a;
+    socklen_t al = sizeof a;
+    if (!n) return 0;
+    out[0] = 0;
+    if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
+    return java_host_address((struct sockaddr *)&a, out, n, NULL) && out[0];
 }
 
 int net_sock_peer_port(NetSocket s) {
-    struct sockaddr_in a;
+    struct sockaddr_storage a;
     socklen_t al = sizeof a;
+    char tmp[80];
+    int port = 0;
     if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
-    return ntohs(a.sin_port);
+    java_host_address((struct sockaddr *)&a, tmp, sizeof tmp, &port);
+    return port;
 }
 
 NetSocket net_sock_accept(NetSocket listener, int timeout_ms) {

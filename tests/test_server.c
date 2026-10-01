@@ -2396,7 +2396,7 @@ static void test_play(int local) {
     CHECK(fc_reconnect(&fc, local, "Tester"), "the player rejoined");
     sp = sv_player_by_name("Tester");
     CHECK(sp != NULL, "the rejoined player is in the player list");
-    if (!sp || !fc.in_play) { server_stop(); world_free_entities(w); world_close(w); g_test_game.world = NULL; return; }
+    if (!sp || !fc.in_play) { server_stop(); g_test_game.world = NULL; return; }   /* the server owns w and closes it */
 
     /* ============================================================ the Nether (PlayerList.changePlayerDimension)
      * A real portal under the player's feet, a movement packet so that the server runs doBlockCollisions where
@@ -2468,7 +2468,7 @@ static void test_play(int local) {
         CHECK(rejoined, "the player rejoined after logging out in the Nether");
         sp = sv_player_by_name("Tester");
         CHECK(sp != NULL, "and is in the player list");
-        if (!sp) { server_stop(); world_free_entities(w); world_close(w); g_test_game.world = NULL; return; }
+        if (!sp) { server_stop(); g_test_game.world = NULL; return; }   /* the server owns w and closes it */
         CHECK(fc.join_dim == -1, "SPacketJoinGame says dimension -1");
         CHECK(sp->p->e.dimension == -1, "the EntityPlayerMP is in dimension -1");
         CHECK(sv_world(-1) != NULL && sp->p->e.world == sv_world(-1), "and its entity is in the Nether's list");
@@ -2829,6 +2829,12 @@ static void test_play(int local) {
 
     server_stop();                /* MinecraftServer.stopServer: the server owns the world and closes it */
     CHECK(!server_is_running(), "server_stop");
+    /* who closes the World: the server that opened it, in server_stop - nobody after it. A second close used to
+     * read the freed World (the test's own early-return paths did exactly that once a check failed in the Nether,
+     * and crashed); now it is refused by pointer. */
+    CHECK(!world_is_open(w), "server_stop closed the world the server owned");
+    world_close(w);               /* refused with a warning, not a use after free */
+    CHECK(!world_is_open(w), "and a second close changed nothing");
     g_test_game.world = NULL;
 }
 
@@ -3227,6 +3233,34 @@ static void test_timeouts(void) {
     CHECK(server_publish_split(0, err, sizeof err) == 0, "timeouts: listening");
     g_to_logs = 0;
     g_sv_log_hook = timeouts_log_hook;
+
+    /* server-ip empty is Java's wildcard, "::", dual-stack: an IPv4 client arrives as an IPv4-mapped peer and prints
+     * as Java's Inet4Address, an IPv6 one as Inet6Address with all eight groups; EntityPlayerMP.getPlayerIP (what
+     * the IP bans go by) is the text between "/" and the first ":", so "0" for IPv6, as in vanilla */
+    {
+        int base = g_server.conn_count;
+        char cerr[256];
+        NetSocket v4 = net_sock_connect("127.0.0.1", g_server.port, 2000, cerr, sizeof cerr);
+        NetSocket v6 = net_sock_connect("::1", g_server.port, 2000, cerr, sizeof cerr);
+        CHECK(v4 != NET_INVALID_SOCKET, "dual stack: an IPv4 client connects");
+        if (v6 == NET_INVALID_SOCKET) printf("dual stack: no IPv6 loopback here (%s), the IPv6 checks are skipped\n", cerr);
+        int want = base + (v4 != NET_INVALID_SOCKET) + (v6 != NET_INVALID_SOCKET);
+        for (int i = 0; i < 400 && g_server.conn_count < want; i++) { tick_server(1); net_sleep_ms(5); }
+        CHECK(g_server.conn_count == want, "dual stack: the server accepted them");
+        int seen4 = 0, seen6 = 0;
+        for (int i = base; i < g_server.conn_count; i++) {
+            ServerConn *c = g_server.conns[i];
+            if (shape_match(c->addr, "/127.0.0.1:%") && !strcmp(c->ip, "127.0.0.1")) seen4 = 1;
+            if (shape_match(c->addr, "/0:0:0:0:0:0:0:1:%") && !strcmp(c->ip, "0")) seen6 = 1;
+            printf("dual stack: accepted %s (ip %s)\n", c->addr, c->ip);
+        }
+        CHECK(seen4, "dual stack: /127.0.0.1:<port>, ip 127.0.0.1");
+        if (v6 != NET_INVALID_SOCKET) CHECK(seen6, "dual stack: /0:0:0:0:0:0:0:1:<port>, ip 0");
+        net_sock_close(v4);
+        net_sock_close(v6);
+        for (int i = 0; i < 400 && g_server.conn_count > base; i++) { tick_server(1); net_sleep_ms(5); }
+        g_to_logs = 0;
+    }
 
     /* NetHandlerLoginServer: still logging in after 600 ticks (the ticks come fast here, so this is the login timer
      * and not the read time-out) */

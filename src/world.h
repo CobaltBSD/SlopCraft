@@ -211,7 +211,12 @@ int world_dimension_is_surface(int dimension);
 int world_dimension_fog_color(int dimension);
 World *world_create(const char *save_dir, const char *name, int64_t seed, int game_type, const char *generator);
 void   world_save_all(World *w);
-void   world_close(World *w);                              /* saves and frees */
+/* saves and frees. Whoever opened a World closes it, once: a World the server opened (server.h, world_owned) is the
+ * server's to close in server_stop, and nobody else may close it afterwards. A second close is refused with a warning
+ * rather than reading freed memory (the open worlds are tracked by pointer). */
+void   world_close(World *w);
+void   world_adopt(World *w);          /* a World built by hand (not world_open / world_create) that world_close frees */
+int    world_is_open(const World *w);  /* made and not closed yet */
 int    world_load_info(const char *save_dir, WorldInfo *info);
 int    world_save_info(const char *save_dir, WorldInfo *info);   /* SaveHandler.saveWorldInfo without an open World */
 /* SaveHandler.setSessionLock: write the session start time (ms) to <dir>/session.lock; the game calls it once per play
