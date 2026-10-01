@@ -50,6 +50,6 @@ final class SimNative {
     static native String[] advancements();
     /** grant (or revoke) a criterion of a server player's; true when it changed */
     static native boolean advGrant(int player, String id, String criterion, boolean grant);
-    /** the criteria of an advancement a server player has */
+    /** the criteria of an advancement a server player has (player -1: the client's own progress) */
     static native String[] advDone(int player, String id);
 }

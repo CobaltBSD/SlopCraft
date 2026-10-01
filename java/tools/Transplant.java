@@ -13,6 +13,8 @@
  *   java Transplant --gen DIR --real DIR --members FILE --classes FILE [--deny FILE] [--report FILE]
  *
  * --classes: one entry per line, a class (net/minecraft/entity/Entity) or a package prefix ending in '/'.
+ *         "stubs <class>" is the same here; to ShimGen it says the class is not given vanilla's overrides of its
+ *         hand-written superclasses' members (a view the engine runs, such as a boat: only its stubs change).
  * --deny: "owner name+desc" or "owner name" per line: methods that keep their stub (or their hand-written body).
  *         "inherit owner name" instead: the generated method only calls its superclass's - where vanilla's override
  *         is about the vanilla object's own machinery (EntityPlayerMP.sendMessage and its connection) and the
@@ -65,6 +67,7 @@ public class Transplant {
         }
         for (String l : Files.readAllLines(Paths.get(classes), StandardCharsets.UTF_8)) {
             l = l.trim();
+            if (l.startsWith("stubs ")) l = l.substring(6).trim();
             if (!l.isEmpty() && !l.startsWith("#")) classPatterns.add(l);
         }
         if (denyFile != null)

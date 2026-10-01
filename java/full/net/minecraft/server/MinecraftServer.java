@@ -41,6 +41,17 @@ public abstract class MinecraftServer implements net.minecraft.command.ICommandS
     }
 
     public net.minecraft.world.World getEntityWorld() { return getWorld(0); }
+
+    /** vanilla's: the entity of that UUID in any of the server's worlds (CommandBase.getEntity's UUID argument) */
+    public net.minecraft.entity.Entity getEntityFromUuid(java.util.UUID uuid) {
+        int[] dims = Engine.serverDims();
+        for (int i = 0; dims != null && i < dims.length; i++) {
+            WorldServer w = getWorld(dims[i]);
+            net.minecraft.entity.Entity e = w == null ? null : w.getEntityFromUuid(uuid);
+            if (e != null) return e;
+        }
+        return null;
+    }
     public MinecraftServer getServer() { return this; }
     public boolean isServerRunning() { return Engine.serverDims() != null; }
     public boolean isSinglePlayer() { return true; }

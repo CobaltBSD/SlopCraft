@@ -103,6 +103,40 @@ public final class Advancements {
         @Override public Iterable<Advancement> getAdvancements() { return all().values(); }
     }
 
+    /* ---- NetHandlerPlayClient.getAdvancementManager: the client's side, which the server's packets keep (the engine's
+     * client progress, src/net_client.c handle_advancement_info) */
+    private static net.minecraft.advancements.AdvancementList clientList;
+
+    /** ClientAdvancementManager.getAdvancementList: the advancements (the client loads the same files) */
+    public static synchronized net.minecraft.advancements.AdvancementList clientList() {
+        if (clientList == null) clientList = new ClientList();
+        return clientList;
+    }
+
+    static final class ClientList extends net.minecraft.advancements.AdvancementList {
+        @Override public Advancement getAdvancement(ResourceLocation id) { return id == null ? null : all().get(id); }
+        @Override public Iterable<Advancement> getAdvancements() { return all().values(); }
+        @Override public Iterable<Advancement> getRoots() {
+            List<Advancement> roots = new ArrayList<>();
+            for (Advancement a : all().values()) if (a.getParent() == null) roots.add(a);
+            return roots;
+        }
+    }
+
+    /** ClientAdvancementManager.advancementToProgress, as the client's progress stands now: every advancement the
+     *  client has made progress on, with the criteria it has */
+    public static void clientProgress(Map<Advancement, AdvancementProgress> out) {
+        out.clear();
+        for (Advancement a : all().values()) {
+            String[] done = SimNative.advDone(-1, a.getId().toString());
+            if (done == null || done.length == 0) continue;
+            AdvancementProgress pr = new AdvancementProgress();
+            pr.update(a.getCriteria(), a.getRequirements());
+            for (String c : done) pr.grantCriterion(c);
+            out.put(a, pr);
+        }
+    }
+
     /* ---- EntityPlayerMP.getAdvancements */
     private static final Map<Integer, Progress> PLAYERS = new HashMap<>();
 

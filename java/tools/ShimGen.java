@@ -232,14 +232,14 @@ public class ShimGen {
         "net/minecraft/world/gen/ChunkGeneratorHell", "net/minecraft/world/gen/ChunkGeneratorEnd",
         "net/minecraft/world/gen/ChunkGeneratorFlat", "net/minecraft/world/gen/ChunkGeneratorDebug",
         "net/minecraft/world/gen/ChunkProviderServer", "net/minecraft/world/gen/IChunkGenerator",
-        // the server: its loop, its player list, its connection handling, its command manager
+        // the server: its loop, its player list, its connection handling, its command manager (CommandHandler, which
+        // it and Forge's ClientCommandHandler extend, is a map of commands and the code that runs one: real)
         "net/minecraft/server/MinecraftServer", "net/minecraft/server/management/PlayerList",
         "net/minecraft/server/management/PlayerInteractionManager", "net/minecraft/server/management/PlayerChunkMap",
         "net/minecraft/server/management/PlayerChunkMapEntry", "net/minecraft/server/integrated/",
         "net/minecraft/server/dedicated/", "net/minecraft/server/network/",
         "net/minecraft/network/NetHandlerPlayServer", "net/minecraft/network/NetworkManager",
         "net/minecraft/network/NetworkSystem", "net/minecraft/command/ServerCommandManager",
-        "net/minecraft/command/CommandHandler",
         // world-wide state the engine keeps
         "net/minecraft/scoreboard/Scoreboard", "net/minecraft/scoreboard/ServerScoreboard", "net/minecraft/village/VillageCollection", "net/minecraft/village/Village",
         // translation: the engine's language table, not the jar's lang files (which are not on the class path)
@@ -365,11 +365,17 @@ public class ShimGen {
      * their vanilla overrides of a hand-written superclass's methods are generated too, so they get theirs
      * (EntityLiving.applyEntityAttributes over EntityLivingBase's). */
     static final Set<String> TRANSPLANTED = new HashSet<>();
+    /* and every class Transplant gives bodies to, "stubs <class>" ones included: emitReal keeps their bytecode */
+    static final Set<String> TRANSPLANT_ANY = new HashSet<>();
     static {
         try {
             for (String l : Files.readAllLines(Paths.get("java/tools/transplant-classes.txt"), StandardCharsets.UTF_8)) {
                 l = l.trim();
-                if (!l.isEmpty() && !l.startsWith("#") && !l.endsWith("/")) TRANSPLANTED.add(l);
+                if (l.isEmpty() || l.startsWith("#")) continue;
+                // ("stubs <class>": its stubs get vanilla's bodies, but it is not given vanilla's overrides)
+                if (l.startsWith("stubs ")) { TRANSPLANT_ANY.add(l.substring(6).trim()); continue; }
+                TRANSPLANT_ANY.add(l);
+                if (!l.endsWith("/")) TRANSPLANTED.add(l);
             }
         } catch (IOException e) { /* none */ }
     }
@@ -408,7 +414,7 @@ public class ShimGen {
             boolean engine = engineOwned(name);
             // the engine's classes' own bytecode too, under MCP names, for java/tools/Transplant.java
             if (engine && !name.startsWith("net/minecraft/entity/") && !name.startsWith("net/minecraft/world/World")
-                && !name.startsWith("net/minecraft/client/entity/")) continue;
+                && !name.startsWith("net/minecraft/client/entity/") && !transplantSource(name)) continue;
             byte[] src = sourceBytes.get(name);
             if (src == null) continue;
             ClassNode norm = e.getValue();
@@ -435,6 +441,12 @@ public class ShimGen {
             n++;
         }
         log("real bytecode: %d classes (MCP and SRG)", n);
+    }
+
+    static boolean transplantSource(String internal) {
+        String top = internal.indexOf('$') > 0 ? internal.substring(0, internal.indexOf('$')) : internal;
+        for (String p : TRANSPLANT_ANY) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p)) return true;
+        return false;
     }
 
     /* An engine-owned enum is a value all the same, and real code needs it to be the real one: BlockStructure's

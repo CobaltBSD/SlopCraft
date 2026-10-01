@@ -100,6 +100,31 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
     /** whether the chunk is an empty one (vanilla's EmptyChunk): a loaded chunk of the engine never is */
     public boolean isEmpty() { return world != null && sc_primer == null && !sc_hasStorage() && !world.isBlockLoaded(new net.minecraft.util.math.BlockPos((this.x << 4) + 8, 64, (this.z << 4) + 8)); }
 
+    /** vanilla's: whether every section from startY to endY is empty (a path finder's ChunkCache skips such a box) -
+     *  the generator's sections or primer, or the engine's chunk's (one that is not loaded is empty, as vanilla's
+     *  EmptyChunk is) */
+    public boolean isEmptyBetween(int startY, int endY) {
+        if (startY < 0) startY = 0;
+        if (endY >= 256) endY = 255;
+        int mask = 0;
+        if (sc_primer == null && !sc_hasStorage()) {
+            if (world != null) mask = slopcraft.forge.Engine.chunkSections(world, this.x, this.z);
+        } else {
+            for (int i = 0; i < 16; i++) {
+                if (sc_primer == null) {
+                    if (storageArrays[i] != null && !storageArrays[i].isEmpty()) mask |= 1 << i;
+                    continue;
+                }
+                search:
+                for (int y = i << 4; y < (i << 4) + 16; y++)
+                    for (int c = 0; c < 256; c++)
+                        if (sc_primer.getBlockState(c >> 4, y, c & 15).getMaterial() != net.minecraft.block.material.Material.AIR) { mask |= 1 << i; break search; }
+            }
+        }
+        for (int i = startY; i <= endY; i += 16) if ((mask & (1 << (i >> 4))) != 0) return false;
+        return true;
+    }
+
     public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) { return false; }
     public <T> T getCapability(net.minecraftforge.common.capabilities.Capability<T> capability, net.minecraft.util.EnumFacing facing) { return null; }
 }

@@ -222,6 +222,7 @@ void mods_draw_replay(const ModDrawList *l) {
         case MOD_OP_ALPHA_FUNC: { int fn = l->ops[++i]; glAlphaFunc((GLenum)fn, l->f[fi++]); break; }
         case MOD_OP_SHADE: glShadeModel(l->ops[++i] ? GL_SMOOTH : GL_FLAT); break;
         case MOD_OP_DEPTH_FUNC: glDepthFunc((GLenum)l->ops[++i]); break;
+        case MOD_OP_CULL_FACE: glCullFace((GLenum)l->ops[++i]); break;
         case MOD_OP_POLYGON_OFFSET: glPolygonOffset(l->f[fi], l->f[fi + 1]); fi += 2; break;
         case MOD_OP_DRAW: {
             int mode = l->ops[++i], fmt = l->ops[++i], n = l->ops[++i];

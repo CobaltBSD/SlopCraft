@@ -48,6 +48,14 @@ public class FMLCommonHandler {
     public void firePlayerChangedDimensionEvent(net.minecraft.entity.player.EntityPlayer player, int fromDim, int toDim) {
         MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerChangedDimensionEvent(player, fromDim, toDim));
     }
+    /* Forge's crash report details: what a mod registers is added to every CrashReport made (its constructor asks) */
+    private final java.util.List<ICrashCallable> sc_crashCallables = new java.util.concurrent.CopyOnWriteArrayList<>();
+    public void registerCrashCallable(ICrashCallable callable) { sc_crashCallables.add(callable); }
+    public void enhanceCrashReport(net.minecraft.crash.CrashReport crashReport, net.minecraft.crash.CrashReportCategory category) {
+        for (ICrashCallable call : sc_crashCallables) category.addDetail(call.getLabel(), call);
+    }
+    public org.apache.logging.log4j.Logger getFMLLogger() { return FMLLog.log; }
+
     public void firePlayerLoggedIn(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedInEvent(player)); }
     public void firePlayerLoggedOut(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedOutEvent(player)); }
 }

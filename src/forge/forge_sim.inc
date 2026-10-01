@@ -877,14 +877,15 @@ static jboolean JNICALL n_adv_grant(JNIEnv *env, jclass c, jint player, jstring 
     return a && adv_grant(p, a, fj_cstr(env, crit, k, sizeof k)) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* player -1: the client's own progress (ClientAdvancementManager: what the server's SPacketAdvancementInfo said) */
 static jobjectArray JNICALL n_adv_done(JNIEnv *env, jclass c, jint player, jstring id) {
     char i[128];
-    Player *p = served_player(player);
+    Player *p = player < 0 ? NULL : served_player(player);
     Advancement *a = adv_get(fj_cstr(env, id, i, sizeof i));
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     int n = 0;
     (void)c;
-    if (!p || !a) return (*env)->NewObjectArray(env, 0, sc, NULL);
+    if ((!p && player >= 0) || !a) return (*env)->NewObjectArray(env, 0, sc, NULL);
     for (int k = 0; k < a->criteria_count; k++) if (adv_player_obtained(p, a, k, NULL)) n++;
     jobjectArray out = (*env)->NewObjectArray(env, n, sc, NULL);
     n = 0;

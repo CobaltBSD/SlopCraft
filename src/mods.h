@@ -447,7 +447,8 @@ enum {
     MOD_OP_BLOCK /* i2: block id, metadata; f: brightness - BlockRendererDispatcher.renderBlockBrightness */,
     MOD_OP_MATRIX_MODE /* i: GL_MODELVIEW or GL_TEXTURE (an enchantment glint's scrolling) */, MOD_OP_LOAD_IDENTITY,
     MOD_OP_SKULL /* i2: skull type, EnumFacing index; f5: x, y, z, rotation, animation - TileEntitySkullRenderer.renderSkull */,
-    MOD_OP_FOG /* i: GL fog mode (0 = leave it); f3: start, end, density (negative = leave it) - GlStateManager.setFog* */
+    MOD_OP_FOG /* i: GL fog mode (0 = leave it); f3: start, end, density (negative = leave it) - GlStateManager.setFog* */,
+    MOD_OP_CULL_FACE /* i: GL_FRONT, GL_BACK or GL_FRONT_AND_BACK - GlStateManager.cullFace */
 };
 enum { MOD_CAP_BLEND = 1, MOD_CAP_TEXTURE, MOD_CAP_DEPTH, MOD_CAP_CULL, MOD_CAP_LIGHTING, MOD_CAP_ALPHA, MOD_CAP_FOG,
        MOD_CAP_RESCALE_NORMAL, MOD_CAP_POLYGON_OFFSET, MOD_CAP_COLOR_MATERIAL };

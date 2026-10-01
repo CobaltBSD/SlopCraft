@@ -160,4 +160,11 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     }
 
     public boolean isCallingFromMinecraftThread() { return slopcraft.forge.NativeBridge.onClientThread(); }
+
+    /** the integrated server a single player game runs on (null on a multiplayer server, as in vanilla) */
+    public net.minecraft.server.integrated.IntegratedServer getIntegratedServer() {
+        return (net.minecraft.server.integrated.IntegratedServer) slopcraft.forge.Peers.server();
+    }
+    public boolean isIntegratedServerRunning() { return slopcraft.forge.Peers.server() != null; }
+    public boolean isSingleplayer() { return slopcraft.forge.Peers.server() != null; }
 }

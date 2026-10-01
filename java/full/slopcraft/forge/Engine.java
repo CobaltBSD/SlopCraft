@@ -103,6 +103,11 @@ public final class Engine {
     static native String nGameRule(int dim, boolean remote, String name);
     static native int nBiome(int dim, boolean remote, int x, int z);
     static native String nClipboard(String set);
+    static native void nOverlayMessage(String text, boolean animate);
+    static native int[] nVillage(int dim, int x, int y, int z, int radius, int id);
+    static native int[] nVillageIds(int dim);
+    static native String[] nPlayerList();
+    static native int nVillageOp(int dim, int id, int op, int entity, long most, long least, int delta);
     static native int[] nJavaEntities();
     static native byte[] nVanillaTile(int dim, int x, int y, int z);
     static native void nVanillaTileSet(int dim, int x, int y, int z, byte[] nbt);
@@ -213,9 +218,16 @@ public final class Engine {
         return nPotion(e.world.sc_dim, e.world.isRemote, e.sc_id, op, potion, duration, amplifier, ambient, particles);
     }
 
-    /** 0 light, 1 sky, 2 block, 3 canSeeSky, 4 height, 5 precipitation height, 6 light from neighbours, 7 sea level */
+    /** 0 light, 1 sky, 2 block, 3 canSeeSky, 4 height, 5 precipitation height, 6 light from neighbours, 7 sea level,
+     *  8 the chunk's non-empty sections (chunkSections) */
     public static int light(net.minecraft.world.World w, int x, int y, int z, int what) {
         return on(w) ? nLight(w.sc_dim, w.isRemote, x, y, z, what) : (what == 4 || what == 5 ? 64 : what == 7 ? 63 : 15);
+    }
+
+    /** the sections of the engine's chunk (cx, cz) that hold a block, a bit each (Chunk.isEmptyBetween); 0 for a
+     *  chunk that is not loaded (on the server it is loaded or generated, as WorldServer.getChunk does) */
+    public static int chunkSections(net.minecraft.world.World w, int cx, int cz) {
+        return on(w) ? nLight(w.sc_dim, w.isRemote, cx << 4, 0, cz << 4, 8) : 0;
     }
 
     public static void setAbilities(net.minecraft.entity.Entity e, int flags) { if (on(e)) nSetAbilities(e.world.sc_dim, e.world.isRemote, e.sc_id, flags); }
@@ -275,6 +287,22 @@ public final class Engine {
 
     public static String clipboard() { String s = wired ? nClipboard(null) : null; return s == null ? "" : s; }
     public static void setClipboard(String s) { if (wired && s != null) nClipboard(s); }
+    /** the server world's village of that id, or (id 0) the nearest one around (x, y, z) within radius - the layout
+     *  of src/forge/forge_ext.c village_array - or null */
+    public static int[] village(net.minecraft.world.World w, int x, int y, int z, int radius, int id) {
+        return on(w) && !w.isRemote ? nVillage(w.sc_dim, x, y, z, radius, id) : null;
+    }
+    public static int[] villageIds(net.minecraft.world.World w) { return on(w) && !w.isRemote ? nVillageIds(w.sc_dim) : new int[0]; }
+    /** a change to (or question about) the engine's village: forge_ext.c n_village_op */
+    public static int villageOp(net.minecraft.world.World w, int id, int op, net.minecraft.entity.Entity e, long most, long least, int delta) {
+        return on(w) && !w.isRemote ? nVillageOp(w.sc_dim, id, op, idOf(e), most, least, delta) : (op == 4 || op == 5 ? -1 : 0);
+    }
+
+    /** the client's tab list: "uuid hex\tname\tgame mode\tping\tdisplay name" each */
+    public static String[] playerList() { String[] l = wired ? nPlayerList() : null; return l == null ? new String[0] : l; }
+
+    /** GuiIngame.setOverlayMessage: the line over the hotbar (the action bar), for 60 ticks */
+    public static void overlayMessage(String s, boolean animate) { if (wired) nOverlayMessage(s == null ? "" : s, animate); }
 
     public static int difficulty(net.minecraft.world.World w) { return on(w) ? nDifficulty(w.sc_dim, w.isRemote) : 2; }
 

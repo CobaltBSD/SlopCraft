@@ -7,3 +7,11 @@ net/minecraft/entity/player/EntityPlayer
 net/minecraft/entity/player/EntityPlayerMP
 net/minecraft/client/entity/EntityPlayerSP
 net/minecraft/client/entity/AbstractClientPlayer
+# "stubs <class>": a view the engine runs - only its stubs get vanilla's bodies, and ShimGen gives it none of
+# vanilla's overrides of its hand-written superclasses' members
+stubs net/minecraft/entity/item/EntityBoat
+stubs net/minecraft/entity/passive/EntityVillager
+stubs net/minecraft/client/gui/Gui
+stubs net/minecraft/client/gui/GuiScreen
+stubs net/minecraft/world/WorldProvider
+stubs net/minecraft/village/Village

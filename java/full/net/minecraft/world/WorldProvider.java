@@ -12,9 +12,11 @@ public abstract class WorldProvider {
     protected final float[] lightBrightnessTable = new float[16];
     protected net.minecraft.world.biome.BiomeProvider biomeProvider;
     private int dimensionId;
+    private WorldType terrainType;      // vanilla's, which vanilla's bodies of the members not written here read
 
     public final void setWorld(World worldIn) {
         this.world = worldIn;
+        this.terrainType = worldIn.getWorldInfo().getTerrainType();
         this.init();
     }
 

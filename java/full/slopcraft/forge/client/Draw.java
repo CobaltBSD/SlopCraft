@@ -28,7 +28,7 @@ public final class Draw {
     public static final int PUSH = 1, POP = 2, TRANSLATE = 3, ROTATE = 4, SCALE = 5, MULT_MATRIX = 6, COLOR = 7, BIND = 8,
         ENABLE = 9, DISABLE = 10, DEPTH_MASK = 11, BLEND_FUNC = 12, LINE_WIDTH = 13, ALPHA_FUNC = 14, SHADE = 15,
         DEPTH_FUNC = 16, POLYGON_OFFSET = 17, DRAW = 18, TEXT = 19, ITEM = 20, BLOCK = 21, MATRIX_MODE = 22,
-        LOAD_IDENTITY = 23, SKULL = 24, FOG = 25;
+        LOAD_IDENTITY = 23, SKULL = 24, FOG = 25, CULL_FACE = 26;
     public static final int CAP_BLEND = 1, CAP_TEXTURE = 2, CAP_DEPTH = 3, CAP_CULL = 4, CAP_LIGHTING = 5, CAP_ALPHA = 6,
         CAP_FOG = 7, CAP_RESCALE_NORMAL = 8, CAP_POLYGON_OFFSET = 9, CAP_COLOR_MATERIAL = 10;
     public static final int VF_TEX = 1, VF_COLOR = 2, VF_LIGHT = 4, VF_NORMAL = 8;
@@ -80,6 +80,8 @@ public final class Draw {
     public static void alphaFunc(int func, float ref) { if (on) { op(ALPHA_FUNC, func); fl(ref); } }
     public static void shade(boolean smooth) { if (on) op(SHADE, smooth ? 1 : 0); }
     public static void depthFunc(int func) { if (on) op(DEPTH_FUNC, func); }
+    /** GlStateManager.cullFace: which faces GL_CULL_FACE culls (the replay's attributes put it back afterwards) */
+    public static void cullFace(int mode) { if (on) op(CULL_FACE, mode); }
     public static void polygonOffset(float factor, float units) { if (on) { op(POLYGON_OFFSET); fl(factor, units); } }
     public static void text(String s, float x, float y, int color, boolean shadow) {
         if (on) { op(TEXT, str(s), shadow ? 1 : 0, color); fl(x, y); }
@@ -118,7 +120,7 @@ public final class Draw {
      * vanilla ModelBase - a chest's lid, a boat - draws through here. */
 
     /** the int arguments each op carries (the floats follow in f in the same order) */
-    private static final int[] ARGS = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 1, 1, 0, 3, 3, 3, 2, 1, 0, 2, 1};
+    private static final int[] ARGS = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 1, 1, 0, 3, 3, 3, 2, 1, 0, 2, 1, 1};
 
     private static final class DisplayList { int[] ops; float[] f; String[] strings; }
     private static final java.util.Map<Integer, DisplayList> LISTS = new java.util.HashMap<>();
@@ -275,8 +277,8 @@ public final class Draw {
     private static int dumped;
     private static final String[] NAMES = {"?", "PUSH", "POP", "TRANSLATE", "ROTATE", "SCALE", "MULT_MATRIX", "COLOR", "BIND", "ENABLE",
         "DISABLE", "DEPTH_MASK", "BLEND_FUNC", "LINE_WIDTH", "ALPHA_FUNC", "SHADE", "DEPTH_FUNC", "POLYGON_OFFSET", "DRAW", "TEXT", "ITEM",
-        "BLOCK", "MATRIX_MODE", "LOAD_IDENTITY", "SKULL", "FOG"};
-    private static final int[] FLOATS = {0, 0, 0, 3, 4, 3, 16, 4, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, -1, 2, 0, 1, 0, 0, 5, 3};
+        "BLOCK", "MATRIX_MODE", "LOAD_IDENTITY", "SKULL", "FOG", "CULL_FACE"};
+    private static final int[] FLOATS = {0, 0, 0, 3, 4, 3, 16, 4, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, -1, 2, 0, 1, 0, 0, 5, 3, 0};
 
     private static void dump() {
         StringBuilder sb = new StringBuilder("draw dump:");

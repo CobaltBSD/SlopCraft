@@ -12,6 +12,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderItem;
 
 public abstract class GuiScreen extends Gui implements GuiYesNoCallback {
+    /* vanilla's statics, which vanilla's bodies of the members not written here read (a chat link's schemes) */
+    private static final org.apache.logging.log4j.Logger LOGGER = org.apache.logging.log4j.LogManager.getLogger();
+    private static final java.util.Set<String> PROTOCOLS = com.google.common.collect.Sets.newHashSet("http", "https");
     public Minecraft mc;   // Forge's access transformer makes it public (forge_at.cfg): mods read it from outside
     protected RenderItem itemRender;
     public int width;

@@ -76,6 +76,26 @@ Not every stub is a gap: many are the engine doing the work itself (a mob's \jav
 it, and a mod's \java{super.onLivingUpdate()} rightly does nothing). What reaching a stub means is that the call had
 no effect, and the log says which call it was.
 
+The stubs are filled in three ways. A class that turns out to be pure logic leaves the engine's list and runs as its
+real bytecode (\java{CommandHandler}: a map of commands and the code that runs one, which
+\java{ClientCommandHandler} and \java{ServerCommandManager} extend). A view of something the engine runs --- a boat,
+a villager, a village, a dimension's \java{WorldProvider}, a screen's \java{Gui} and \java{GuiScreen} --- keeps its
+hand-written members, which reach the engine, and gets vanilla's own bodies for the rest
+(\src{java/tools/Transplant.java}; a \texttt{stubs <class>} line in \src{java/tools/transplant-classes.txt} gives the
+class's stubs vanilla's bodies without also giving it vanilla's overrides of its hand-written superclasses' members,
+so the engine stays the one that ticks, moves and saves it); the hand-written class declares the fields and data
+parameters those bodies read, and a field it fills from the engine (a village's doors) is what they compute over.
+The rest is written by hand against the engine.
+
+What to fill in first is found two ways: by playing (every \texttt{unwired API reached} line of a run) and by
+\src{java/tools/ModScan.java}, which reads a mod jar's bytecode, resolves each call it makes up the class hierarchy
+to the member that answers it, and lists the stubs among them --- those the mod calls itself, and those it reaches
+through the shim's own code, with the chain that leads there (a path finder's \java{ChunkCache} asking
+\java{Chunk.isEmptyBetween}). Some of what it lists is unreachable here and stays a stub on purpose: a mod's
+shaders, vertex buffers and outline rendering, which vanilla only uses when \java{OpenGlHelper} reports the support
+(the layer reports none), and the resource reload listeners of a \java{SimpleReloadableResourceManager}, which the
+engine's resource manager is not.
+
 \section{What a Forge mod can do}
 
 \src{java/testmods/coppercraft} is an ordinary Forge 1.12.2 mod, written against the real API and not against the
@@ -176,7 +196,8 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         is in yet, as vanilla has the Nether and the End loaded from the start.
   \item[Drawing] \java{RenderWorldLastEvent}, \java{RenderGameOverlayEvent} and a
         \java{TileEntitySpecialRenderer} draw through \java{GlStateManager}, \java{Tessellator} and
-        \java{FontRenderer}, which record what they are asked to draw (\src{java/full/slopcraft/forge/client/Draw.java});
+        \java{FontRenderer}, which record what they are asked to draw (\src{java/full/slopcraft/forge/client/Draw.java}) --- which
+        faces are culled (\java{cullFace}) and vanilla's blend profiles (a wraith's see-through layer) included;
         the engine replays the recording in the frame. \java{TextureStitchEvent} sprites go into the engine's atlas:
         a png of the mod's, animated as its \texttt{.mcmeta} says, or a sprite with a loader of its own
         (\java{hasCustomLoader} / \java{load}: one it cuts out of a sheet, or Twilight Forest's molten metals, made
@@ -294,6 +315,22 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         \java{updateFallState} is asked, as vanilla asks it, instead of the engine's own handling (IndustrialCraft's
         carbon boat, which breaks into its own item); \java{RenderGlobal.loadRenderers}
         rebuilds the chunk meshes, and \java{EntityPlayerSP.getStatFileWriter} reads the engine's statistics.
+  \item[Villages] \java{World.getVillageCollection} is a view of the engine's villages (\src{src/village.c}):
+        \java{getNearestVillage} and \java{getVillageList} hand out one \java{Village} object per village, read from
+        the engine's each time it is looked up --- its centre, radius, villagers, golems, tick and its doors, as
+        \java{VillageDoorInfo} objects that stay the same objects from one read to the next, as an AI task that
+        remembers a door needs. Vanilla's own methods run over that state (a zombie's
+        \java{EntityAIMoveThroughVillage} finds its door with \java{getDoorInfo}); reputations, aggressors, the
+        mating season and \java{addToVillagerPositionList} change the engine's village.
+  \item[Client state] \java{Minecraft.getIntegratedServer} is the integrated server's view;
+        \java{NetHandlerPlayClient.getPlayerInfoMap} and \java{getPlayerInfo} are the client's tab list, as the
+        engine's client keeps it from the server's packets (an offline profile has no skin textures, so a player's
+        skin is vanilla's default for the UUID); \java{getAdvancementManager} is the client's advancements with the
+        progress the server sent, which mods read straight from \java{advancementToProgress} (Twilight Forest's
+        progression checks); \java{GuiIngame.setOverlayMessage} is the HUD's action bar line; and
+        \java{FMLLaunchHandler.side} is the client, in an obfuscated (SRG) runtime. A command a mod registers on
+        \java{ClientCommandHandler} is in that handler's own map, as in Forge, so Forge's \java{executeCommand} and
+        \java{autoComplete} find it; typed into the chat, it runs like a server command of the mod's.
   \item[Sides and players] \java{getEffectiveSide} is per thread, as Forge's is: the game's thread is the client and
         the integrated server's thread the server, each call into a mod from the engine says which it is on, and one
         side's calls cannot change the other's answer mid-call. A player's UUID is its profile's on both sides (a

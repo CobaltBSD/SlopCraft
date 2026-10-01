@@ -572,10 +572,14 @@ public abstract class World implements IBlockAccess {
     /** vanilla's: the day it is now (a mod's seasonal hat, as vanilla's own Halloween pumpkins) */
     public java.util.Calendar getCurrentDate() { return java.util.Calendar.getInstance(); }
 
-    /** the villages are the engine's (src/village.c); what a mod's code asks of them here finds none */
+    /** the villages are the engine's (src/village.c): a view of them (a client's world has none to show) */
     private net.minecraft.village.VillageCollection sc_villages;
     public net.minecraft.village.VillageCollection getVillageCollection() {
-        if (sc_villages == null) sc_villages = slopcraft.forge.Reflect.allocate(net.minecraft.village.VillageCollection.class);
+        if (sc_villages == null) {
+            net.minecraft.village.VillageCollection c = slopcraft.forge.Reflect.allocate(net.minecraft.village.VillageCollection.class);
+            c.setWorldsForAll(this);
+            sc_villages = c;
+        }
         return sc_villages;
     }
 

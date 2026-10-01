@@ -25,4 +25,43 @@ public class NetHandlerPlayClient implements net.minecraft.network.play.INetHand
     public void sendPacket(Packet<?> packetIn) { netManager.sendPacket(packetIn); }
     public void cleanup() {}
     public void onDisconnect(net.minecraft.util.text.ITextComponent reason) {}
+
+    /* ---- the tab list: the engine's (src/net_client.c), one NetworkPlayerInfo per player, kept from one read to the next */
+    private java.util.Map<java.util.UUID, NetworkPlayerInfo> sc_players;
+
+    public synchronized java.util.Collection<NetworkPlayerInfo> getPlayerInfoMap() {
+        java.util.Map<java.util.UUID, NetworkPlayerInfo> old = sc_players == null ? new java.util.HashMap<>() : sc_players;
+        java.util.Map<java.util.UUID, NetworkPlayerInfo> now = new java.util.LinkedHashMap<>();
+        for (String line : slopcraft.forge.Engine.playerList()) {
+            String[] f = line.split("\t", 5);
+            if (f.length < 5 || f[0].length() != 32) continue;
+            java.util.UUID id = new java.util.UUID(Long.parseUnsignedLong(f[0].substring(0, 16), 16), Long.parseUnsignedLong(f[0].substring(16), 16));
+            NetworkPlayerInfo info = old.get(id);
+            if (info == null || !info.getGameProfile().getName().equals(f[1])) info = new NetworkPlayerInfo(new com.mojang.authlib.GameProfile(id, f[1]));
+            try { info.setGameType(net.minecraft.world.GameType.getByID(Integer.parseInt(f[2]))); } catch (NumberFormatException e) { /* as it was */ }
+            try { info.setResponseTime(Integer.parseInt(f[3])); } catch (NumberFormatException e) { /* as it was */ }
+            info.setDisplayName(f[4].isEmpty() ? null : new net.minecraft.util.text.TextComponentString(f[4]));
+            now.put(id, info);
+        }
+        sc_players = now;
+        return now.values();
+    }
+
+    public NetworkPlayerInfo getPlayerInfo(java.util.UUID uniqueId) {
+        if (uniqueId == null) return null;
+        getPlayerInfoMap();
+        return sc_players.get(uniqueId);
+    }
+
+    public NetworkPlayerInfo getPlayerInfo(String name) {
+        for (NetworkPlayerInfo info : getPlayerInfoMap()) if (info.getGameProfile().getName().equals(name)) return info;
+        return null;
+    }
+
+    /** the client's advancements and its progress in them, as the server's packets left them */
+    private net.minecraft.client.multiplayer.ClientAdvancementManager sc_advancements;
+    public net.minecraft.client.multiplayer.ClientAdvancementManager getAdvancementManager() {
+        if (sc_advancements == null) sc_advancements = new net.minecraft.client.multiplayer.ClientAdvancementManager(client);
+        return sc_advancements;
+    }
 }

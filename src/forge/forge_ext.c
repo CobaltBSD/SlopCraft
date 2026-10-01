@@ -29,6 +29,7 @@
 
 #include "../sound.h"
 #include "../maps.h"
+#include "../village.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -352,7 +353,8 @@ static jintArray JNICALL n_potion(JNIEnv *env, jclass c, jint dim, jboolean remo
 }
 
 /* light and heights: what 0 World.getLight(pos) (skylight subtracted), 1 the sky's stored light, 2 the blocks',
- * 3 canSeeSky, 4 getHeight(x, z), 5 getPrecipitationHeight, 6 World.getLightFromNeighbors, 7 World.getSeaLevel */
+ * 3 canSeeSky, 4 getHeight(x, z), 5 getPrecipitationHeight, 6 World.getLightFromNeighbors, 7 World.getSeaLevel,
+ * 8 the non-empty sections of the chunk at (x, z) */
 static jint JNICALL n_light(JNIEnv *env, jclass c, jint dim, jboolean remote, jint x, jint y, jint z, jint what) {
     World *w = ext_world_of(dim, remote);
     (void)env; (void)c;
@@ -369,6 +371,16 @@ static jint JNICALL n_light(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
         return world_get_precipitation_height(w, x, z);
     /* the server's world has the generator's (a client's World keeps vanilla's default) */
     case 7: return remote ? 63 : gen_sea_level(w->generator);
+    case 8: {
+        /* Chunk.isEmptyBetween: a bit per section that holds a block; WorldServer.getChunk loads or generates the
+         * chunk, a client's World answers its EmptyChunk (no sections) for one it does not have */
+        Chunk *ch = !remote && ext_server_thread() && !world_chunk_generating(w, x >> 4, z >> 4)
+                    ? world_get_chunk(w, x >> 4, z >> 4) : world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+        int mask = 0;
+        for (int i = 0; ch && i < CHUNK_SECTIONS; i++)
+            if (ch->sections[i] && ch->sections[i]->block_ref_count > 0) mask |= 1 << i;
+        return mask;
+    }
     default: return world_get_light(w, x, y, z, 1);
     }
 }
@@ -742,6 +754,115 @@ static jstring JNICALL n_clipboard(JNIEnv *env, jclass c, jstring set) {
     }
     const char *t = plat_clipboard_get();
     return (*env)->NewStringUTF(env, t ? t : "");
+}
+
+/* ---- the server's villages (src/village.c), as a mod's VillageCollection and Village views read them ---------- */
+
+/* a village's state: {id, center x y z, radius, villagers, golems, tick, last door added, no-breed tick, door count}, then
+ * per door {x, y, z, inside facing, last activity, opening restriction, detached} (Village's and VillageDoorInfo's) */
+static jintArray village_array(JNIEnv *env, const Village *v) {
+    int n = 11 + 7 * v->door_count;
+    jint *a = malloc(sizeof(jint) * (size_t)n);
+    jintArray out;
+    if (!a) return NULL;
+    a[0] = v->id; a[1] = v->cx; a[2] = v->cy; a[3] = v->cz; a[4] = v->radius; a[5] = v->num_villagers;
+    a[6] = v->num_golems; a[7] = v->tick; a[8] = v->last_add; a[9] = v->no_breed_ticks; a[10] = v->door_count;
+    for (int i = 0; i < v->door_count; i++) {
+        const VillageDoor *d = v->doors[i];
+        jint *o = a + 11 + 7 * i;
+        o[0] = d->x; o[1] = d->y; o[2] = d->z; o[3] = (jint)d->inside; o[4] = d->last_activity; o[5] = d->restriction;
+        o[6] = d->detached;
+    }
+    out = (*env)->NewIntArray(env, n);
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, n, a);
+    free(a);
+    return out;
+}
+
+/* VillageCollection.getNearestVillage (id 0) or the village of that id; null: none */
+static jintArray JNICALL n_village(JNIEnv *env, jclass c, jint dim, jint x, jint y, jint z, jint radius, jint id) {
+    World *w = ext_world_of(dim, 0);
+    Village *v;
+    (void)c;
+    if (!w) return NULL;
+    v = id ? village_by_id(w, id) : village_nearest(w, x, y, z, radius);
+    return v ? village_array(env, v) : NULL;
+}
+
+/* VillageCollection.getVillageList: the ids of the world's villages */
+static jintArray JNICALL n_village_ids(JNIEnv *env, jclass c, jint dim) {
+    World *w = ext_world_of(dim, 0);
+    jint ids[512];
+    int n = 0;
+    Village *v;
+    jintArray a;
+    (void)c;
+    while (w && n < 512 && (v = village_at(w, n)) != NULL) { ids[n] = v->id; n++; }
+    a = (*env)->NewIntArray(env, n);
+    if (a && n) (*env)->SetIntArrayRegion(env, a, 0, n, ids);
+    return a;
+}
+
+/* Village's members that change the engine's village: op 0 a player's reputation (by UUID; an online player of that
+ * UUID is matched as the engine matches one, by name for an old entry), 1 modifyPlayerReputation(delta), 2
+ * setDefaultPlayerReputation(delta), 3 addOrRenewAgressor(entity), 4 findNearestVillageAggressor(entity) -> id or -1,
+ * 5 getNearestTargetPlayer(entity) -> id or -1, 6 endMatingSeason, 7 VillageCollection.addToVillagerPositionList
+ * at (most, least, delta) as x y z */
+static jint JNICALL n_village_op(JNIEnv *env, jclass c, jint dim, jint id, jint op, jint entity, jlong most, jlong least, jint delta) {
+    World *w = ext_world_of(dim, 0);
+    Village *v = w && op != 7 ? village_by_id(w, id) : NULL;
+    Entity *e = ext_entity(w, entity), *r;
+    (void)env; (void)c;
+    if (op == 7) { if (w) village_add_villager_position(w, (int)most, (int)least, delta); return 0; }
+    if (!v) return op == 4 || op == 5 ? -1 : 0;
+    switch (op) {
+    case 0:
+        for (int i = 0; w && i < world_entity_count(w); i++) {
+            Entity *p = world_entity_at(w, i);
+            if (p->kind == ENT_PLAYER && p->uuid_most == most && p->uuid_least == least) return village_reputation(v, p);
+        }
+        for (int i = 0; i < v->rep_count; i++)
+            if (v->reps[i].has_uuid && v->reps[i].most == most && v->reps[i].least == least) return v->reps[i].s;
+        return 0;
+    case 1:
+        for (int i = 0; w && i < world_entity_count(w); i++) {
+            Entity *p = world_entity_at(w, i);
+            if (p->kind == ENT_PLAYER && p->uuid_most == most && p->uuid_least == least) return village_modify_reputation(v, p, delta);
+        }
+        return village_modify_reputation_uuid(v, most, least, delta);
+    case 2: village_set_default_reputation(v, delta); return 0;
+    case 3: if (e) village_add_aggressor(v, e); return 0;
+    case 4: r = e ? village_nearest_aggressor(v, e) : NULL; return r ? r->id : -1;
+    case 5: r = e ? village_nearest_target_player(v, e) : NULL; return r ? r->id : -1;
+    case 6: village_end_mating_season(v); return 0;
+    default: return 0;
+    }
+}
+
+/* NetHandlerPlayClient.getPlayerInfoMap: the client's tab list (SPacketPlayerListItem), "uuid hex\tname\tgame mode\t
+ * ping\tdisplay name" each */
+static jobjectArray JNICALL n_player_list(JNIEnv *env, jclass c) {
+    jclass sc = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray out = (*env)->NewObjectArray(env, g_net.player_count, sc, NULL);
+    (void)c;
+    for (int i = 0; out && i < g_net.player_count; i++) {
+        const NetPlayerInfo *pi = &g_net.players[i];
+        char line[400], hex[33];
+        for (int k = 0; k < 16; k++) snprintf(hex + 2 * k, 3, "%02x", pi->uuid[k]);
+        snprintf(line, sizeof line, "%s\t%s\t%d\t%d\t%s", hex, pi->name, pi->game_mode, pi->ping, pi->display);
+        jstring s = fj_str(env, line);
+        (*env)->SetObjectArrayElement(env, out, i, s);
+        if (s) (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+
+/* GuiIngame.setOverlayMessage: the action bar line of the client's HUD (animate: vanilla's cycling colour) */
+static void JNICALL n_overlay_message(JNIEnv *env, jclass c, jstring text, jboolean animate) {
+    char *t = fj_cstr_dup(env, text);
+    (void)c;
+    hud_set_overlay_message(&g_game, t ? t : "", animate != 0);
+    free(t);
 }
 
 /* World.getBiome: the biome id at a column. On the server it is World.getBiomeForCoordsBody: the chunk's own array
@@ -1409,6 +1530,11 @@ static const JNINativeMethod g_engine_natives[] = {
     NM("nXp", "(IZII)V", n_xp),
     NM("nBiome", "(IZII)I", n_biome),
     NM("nClipboard", "(Ljava/lang/String;)Ljava/lang/String;", n_clipboard),
+    NM("nOverlayMessage", "(Ljava/lang/String;Z)V", n_overlay_message),
+    NM("nVillage", "(IIIIII)[I", n_village),
+    NM("nPlayerList", "()[Ljava/lang/String;", n_player_list),
+    NM("nVillageIds", "(I)[I", n_village_ids),
+    NM("nVillageOp", "(IIIIJJI)I", n_village_op),
     NM("nJavaEntities", "()[I", n_java_entities),
     NM("nVanillaTile", "(IIII)[B", n_vanilla_tile),
     NM("nVanillaTileSet", "(IIII[B)V", n_vanilla_tile_set),

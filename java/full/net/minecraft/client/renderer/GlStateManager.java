@@ -54,6 +54,10 @@ public class GlStateManager {
     public static void depthFunc(int depthFunc) { Draw.depthFunc(depthFunc); }
     public static void enableCull() { Draw.enable(Draw.CAP_CULL); }
     public static void disableCull() { Draw.disable(Draw.CAP_CULL); }
+    public static void cullFace(CullFace cullFace) { Draw.cullFace(cullFace.mode); }
+    /** a Profile's own state changes (vanilla's enum, real bytecode: TRANSPARENT_MODEL's see-through blend, ...) */
+    public static void enableBlendProfile(Profile profile) { profile.apply(); }
+    public static void disableBlendProfile(Profile profile) { profile.clean(); }
     public static void enableTexture2D() { if (GuiOps.recording()) GuiOps.texture(true); else Draw.enable(Draw.CAP_TEXTURE); }
     public static void disableTexture2D() { if (GuiOps.recording()) GuiOps.texture(false); else Draw.disable(Draw.CAP_TEXTURE); }
     public static void enableRescaleNormal() { Draw.enable(Draw.CAP_RESCALE_NORMAL); }
