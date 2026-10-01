@@ -28,6 +28,10 @@
  * Built and run by java/Makefile's "gen" step with the JDK's own ASM and javac tree API, which need
  *   --add-exports java.base/jdk.internal.org.objectweb.asm{,.tree,.commons,.signature}=ALL-UNNAMED
  *   --add-exports jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED (not needed: the public com.sun.source API is)
+ * on Java 9 and newer. On Java 8 there are no modules to export from: javac needs -XDignore.symbol.file to see the
+ * JDK's ASM in rt.jar (its ct.sym hides jdk.internal) and lib/tools.jar on the class path for com.sun.source, and
+ * the ASM there is 5.0, whose commons lack ClassRemapper - java/tools/jdk8 has it. So this file uses no API newer
+ * than Java 8's and no ASM newer than 5.0's: ASM_API below, readAll, jdkLoader.
  */
 
 import jdk.internal.org.objectweb.asm.ClassReader;
@@ -76,6 +80,33 @@ import java.util.regex.*;
 import java.util.zip.*;
 
 public class ShimGen {
+
+    /* The ASM API level of the visitors here. Only signature visitors use it, which behave the same at every level;
+     * 5 is the newest the ASM inside Java 8 (5.0) knows, and every later one accepts it. */
+    static final int ASM_API = Opcodes.ASM5;
+
+    /* InputStream.readAllBytes is Java 9 */
+    static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        return out.toByteArray();
+    }
+
+    /* The JDK's own classes and nothing else: the platform class loader on Java 9 and newer, which is the system
+     * loader's parent there, and the extension loader, its parent on Java 8 (ClassLoader.getPlatformClassLoader is 9) */
+    static ClassLoader jdkLoader() { return ClassLoader.getSystemClassLoader().getParent(); }
+
+    /* MethodNode's (in)visibleAnnotableParameterCount are ASM 6: on Java 8's ASM 5 there is nothing to reset */
+    static final java.lang.reflect.Field[] ANNOTABLE_COUNTS = annotableCounts();
+    static java.lang.reflect.Field[] annotableCounts() {
+        try {
+            return new java.lang.reflect.Field[] {MethodNode.class.getField("invisibleAnnotableParameterCount"),
+                                                  MethodNode.class.getField("visibleAnnotableParameterCount")};
+        } catch (NoSuchFieldException asm5) {
+            return new java.lang.reflect.Field[0];
+        }
+    }
 
     // ------------------------------------------------------------------ options
 
@@ -490,8 +521,9 @@ public class ShimGen {
         for (MethodNode mn : cn.methods) {
             mn.invisibleParameterAnnotations = null;
             mn.visibleParameterAnnotations = null;
-            mn.invisibleAnnotableParameterCount = 0;
-            mn.visibleAnnotableParameterCount = 0;
+            for (java.lang.reflect.Field f : ANNOTABLE_COUNTS) {
+                try { f.setInt(mn, 0); } catch (IllegalAccessException e) { throw new IllegalStateException(e); }
+            }
         }
     }
 
@@ -507,7 +539,7 @@ public class ShimGen {
                 Set<String> seen = new HashSet<>();
                 while ((e = in.getNextEntry()) != null) {
                     if (e.isDirectory() || !seen.add(e.getName())) continue;
-                    byte[] b = in.readAllBytes();
+                    byte[] b = readAll(in);
                     if (e.getName().endsWith(".class")) {
                         try {
                             ClassNode cn = new ClassNode();
@@ -545,7 +577,7 @@ public class ShimGen {
                         if (src == forgeJar && !name.startsWith("assets/")) continue;
                         if (!seen.add(name)) continue;
                         zo.putNextEntry(new ZipEntry(name));
-                        zo.write(zi.readAllBytes());
+                        zo.write(readAll(zi));
                         zo.closeEntry();
                         n++;
                     }
@@ -565,7 +597,7 @@ public class ShimGen {
             while ((e = z.getNextEntry()) != null) {
                 if (e.isDirectory() || !keep.test(e.getName())) continue;
                 String n = e.getName();
-                out.put(n.substring(0, n.length() - (n.endsWith(".class") ? 6 : 0)), z.readAllBytes());
+                out.put(n.substring(0, n.length() - (n.endsWith(".class") ? 6 : 0)), readAll(z));
             }
         }
         return out;
@@ -927,7 +959,7 @@ public class ShimGen {
         class ArityCounter extends SignatureVisitor {
             final Deque<String> names = new ArrayDeque<>();
             final Deque<int[]> counts = new ArrayDeque<>();
-            ArityCounter() { super(Opcodes.ASM8); }
+            ArityCounter() { super(ASM_API); }
             @Override public void visitClassType(String name) { names.push(name); counts.push(new int[1]); }
             @Override public void visitInnerClassType(String name) {
                 String outer = names.isEmpty() ? "" : names.pop();
@@ -980,7 +1012,7 @@ public class ShimGen {
                 ClassNode cn = classes.get(c);
                 if (cn != null) { c = cn.superName; continue; }
                 try {
-                    Class<?> k = Class.forName(c.replace('/', '.'), false, ClassLoader.getPlatformClassLoader());
+                    Class<?> k = Class.forName(c.replace('/', '.'), false, jdkLoader());
                     return RuntimeException.class.isAssignableFrom(k) || Error.class.isAssignableFrom(k);
                 } catch (Throwable t) { return false; }
             }
@@ -1103,7 +1135,7 @@ public class ShimGen {
             if (cn != null) {
                 if (cn.signature != null) {
                     int[] n = new int[1];
-                    new SignatureReader(cn.signature).accept(new SignatureVisitor(Opcodes.ASM8) {
+                    new SignatureReader(cn.signature).accept(new SignatureVisitor(ASM_API) {
                         @Override public void visitFormalTypeParameter(String name) { n[0]++; }
                     });
                     return n[0];
@@ -1139,7 +1171,7 @@ public class ShimGen {
         static final Map<String, Boolean> JDK = new HashMap<>();
         static boolean jdkHas(String internal) {
             return JDK.computeIfAbsent(internal, n -> {
-                try { Class.forName(n.replace('/', '.'), false, ClassLoader.getPlatformClassLoader()); return true; }
+                try { Class.forName(n.replace('/', '.'), false, jdkLoader()); return true; }
                 catch (Throwable t) { return false; }
             });
         }
@@ -1192,8 +1224,10 @@ public class ShimGen {
             List<Path> srcs = new ArrayList<>(byRel.values());
             JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
             StandardJavaFileManager fm = jc.getStandardFileManager(null, null, StandardCharsets.UTF_8);
+            List<File> srcFiles = new ArrayList<>();       /* getJavaFileObjectsFromPaths is Java 9 */
+            for (Path p : srcs) srcFiles.add(p.toFile());
             JavacTask task = (JavacTask) jc.getTask(null, fm, d -> {}, Arrays.asList("-proc:none"), null,
-                                                    fm.getJavaFileObjectsFromPaths(srcs));
+                                                    fm.getJavaFileObjectsFromFiles(srcFiles));
             Iterable<? extends CompilationUnitTree> units = task.parse();
             SourcePositions pos = Trees.instance(task).getSourcePositions();
             for (CompilationUnitTree cu : units) {
@@ -1555,7 +1589,7 @@ public class ShimGen {
                 ClassNode sup = m.classes.get(names.get(i));
                 if (sup == null || sup.signature == null) continue;
                 List<String> formals = new ArrayList<>();
-                new SignatureReader(sup.signature).accept(new SignatureVisitor(Opcodes.ASM8) {
+                new SignatureReader(sup.signature).accept(new SignatureVisitor(ASM_API) {
                     @Override public void visitFormalTypeParameter(String n) { formals.add(n); }
                 });
                 for (int k = 0; k < formals.size() && k < args.size(); k++) out.putIfAbsent(formals.get(k), args.get(k).trim());
@@ -2249,7 +2283,7 @@ public class ShimGen {
             if (LIB == null) {
                 List<java.net.URL> urls = new ArrayList<>();
                 for (String j : libJars) urls.add(Paths.get(j).toUri().toURL());
-                LIB = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), ClassLoader.getPlatformClassLoader());
+                LIB = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), jdkLoader());
             }
             return LIB;
         }
@@ -2554,7 +2588,7 @@ public class ShimGen {
         final Deque<Integer> argCount = new ArrayDeque<>();
         String pendingSimpleInner;
         TypePrinter(Emitter em) { this(em.m); }
-        TypePrinter(Model m) { super(Opcodes.ASM8); this.m = m; }
+        TypePrinter(Model m) { super(ASM_API); this.m = m; }
 
         @Override public void visitBaseType(char d) {
             b.append(Type.getType(String.valueOf(d)).getClassName());
@@ -2618,7 +2652,7 @@ public class ShimGen {
         List<String> interfaces = new ArrayList<>();
         TypePrinter superP;
         final List<TypePrinter> itfP = new ArrayList<>();
-        ClassSigVisitor(Model m) { super(Opcodes.ASM8); this.m = m; }
+        ClassSigVisitor(Model m) { super(ASM_API); this.m = m; }
         @Override public void visitFormalTypeParameter(String name) { tparams.add(name); bounds.add(new ArrayList<>()); }
         @Override public SignatureVisitor visitClassBound() { TypePrinter p = new TypePrinter(m); bounds.get(bounds.size() - 1).add(p); return p; }
         @Override public SignatureVisitor visitInterfaceBound() { return visitClassBound(); }
@@ -2640,7 +2674,7 @@ public class ShimGen {
         final List<List<TypePrinter>> bounds = new ArrayList<>();
         final List<TypePrinter> params = new ArrayList<>();
         TypePrinter ret;
-        MethodSigVisitor(Model m) { super(Opcodes.ASM8); this.m = m; }
+        MethodSigVisitor(Model m) { super(ASM_API); this.m = m; }
         @Override public void visitFormalTypeParameter(String name) { tparams.add(name); bounds.add(new ArrayList<>()); }
         @Override public SignatureVisitor visitClassBound() { TypePrinter p = new TypePrinter(m); bounds.get(bounds.size() - 1).add(p); return p; }
         @Override public SignatureVisitor visitInterfaceBound() { return visitClassBound(); }

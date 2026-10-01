@@ -4,7 +4,8 @@
  * Needs the Java side built first (it is not part of the client's build):
  *   make -C java
  *
- * Build + run from the project root (Git Bash). JH is any JDK 9 or newer - the bundled one by default - and JINC
+ * Build + run from the project root (Git Bash). JH is any JDK 8 or newer - the bundled one by default; the JVM the
+ * test starts is found the way the client finds one, so JAVA_HOME=<a Java 8 home> runs it on Java 8 - and JINC
  * picks up both its include/ and the one per-system subdirectory under it that holds jni_md.h (include/win32,
  * include/linux, include/openbsd), so the same two lines work everywhere:
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"

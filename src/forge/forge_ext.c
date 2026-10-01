@@ -1119,7 +1119,7 @@ static jstring JNICALL n_world_dir(JNIEnv *env, jclass c, jint dim) {
     if (!w) w = sv_world(0);
     if (!w || !w->dir[0]) return NULL;
     if (dim == 0) snprintf(p, sizeof p, "%s", w->dir);
-    else snprintf(p, sizeof p, "%s/DIM%d", w->dir, dim);
+    else snprintf(p, sizeof p, "%s/DIM%d", w->dir, (int)dim);   /* jint is long in Java 8's win32 jni_md.h */
     return fj_str(env, p);
 }
 

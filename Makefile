@@ -997,14 +997,15 @@ src/forge/forge_bridge.o: src/forge/forge_sim.inc
 # Builds the client with the embedded JVM in it and then the Java side beside it. Everything else about the build
 # is unchanged, and the result still runs on a machine with no Java: the JVM library is looked for and opened at
 # run time, nothing links against it, and the layer says one line and stands aside when there is none. The JDK is
-# needed here only for jni.h - JAVA_HOME when it is set, the bundled tools/jdk-* otherwise - and every directory
-# under its include/ goes on the include path, which is how the per-system jni_md.h (include/win32, include/linux,
+# needed here only for jni.h - JAVA_HOME when it is set, a bundled tools/jdk* otherwise (one of Java 9 or newer
+# before a Java 8 one, as java/Makefile chooses; any Java from 8 up will do) - and every directory under its
+# include/ goes on the include path, which is how the per-system jni_md.h (include/win32, include/linux,
 # include/openbsd) is found without naming the system. See docs/manual/ch/19-forge.tex.
 forge:
 	@set -e; jh='$(JAVA_HOME)'; \
 	if [ -z "$$jh" ]; then \
-	  for d in tools/jdk-*; do \
-	    [ -f "$$d/include/jni.h" ] && jh=$$d; \
+	  for d in tools/jdk*; do \
+	    [ -f "$$d/include/jni.h" ] && { [ -z "$$jh" ] || [ -f "$$d/lib/modules" ]; } && jh=$$d; \
 	  done; \
 	fi; \
 	[ -n "$$jh" ] || { echo "make forge: no JDK for jni.h (set JAVA_HOME)" >&2; exit 1; }; \

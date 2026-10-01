@@ -842,6 +842,18 @@ and no JVM is started; and a game with no mods behaves identically to one built 
 When there is no JDK the build says so and the client says so too, per file, on the Mods screen. Settings, if
 any are wanted, go in `<gamedir>/slopcraft-forge.txt`.
 
+**Java 8 or newer**, for building and for running, in any combination — Forge 1.12.2 is a Java 8 platform and
+many players have nothing newer. Everything the build compiles is Java 8 class files against Java 8's API
+(`javac --release 8` on JDK 9+, `-source 8 -target 8` on JDK 8), so a shim built with JDK 17 runs on a Java 8
+JRE and one built with JDK 8 runs on Java 17. The build uses `JAVA_HOME` when it is set, otherwise a bundled
+`tools/jdk*` (a Java 9+ one before a Java 8 one): `JAVA_HOME=/path/to/jdk8 make forge` builds with Java 8, whose
+own `unpack200` also covers the one-time binpatches step. At run time the client takes `javaHome=` from
+`slopcraft-forge.txt`, then `JAVA_HOME`, then `tools/jdk*` / `tools/jre*` (9+ first), then the usual system
+places, finds the JVM library in either layout (`bin/server/jvm.dll`, or a Java 8 JDK's `jre/bin/server/jvm.dll`),
+asks it which version it is before starting it and leaves out options Java 8 does not have (`--add-opens`). The
+log names it: `forge: Java 1.8.0_504 (OpenJDK 64-Bit Server VM 25.504-b01, Temurin) from ...`. Manual ch. 19,
+"Java 8, and every Java after it", has the details.
+
 Be clear about how far it goes. Mod **discovery, ordering, construction, annotation injection, the event bus and
 the whole lifecycle** work and are tested. The **`net.minecraft` API a mod actually calls does not**: `Block`,
 `Item`, `World`, `Entity` and the rest are unfinished and are not connected to the engine, so a mod that

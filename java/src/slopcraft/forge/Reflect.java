@@ -94,6 +94,26 @@ public final class Reflect {
         return 0.0D;
     }
 
+    /** A Lookup with private access to cls: MethodHandles.privateLookupIn on Java 9 and newer (reached reflectively,
+     *  as the Java 8 API this is compiled against has no such method), Lookup's own (Class, int) constructor with
+     *  every access mode on Java 8, where nothing is encapsulated and that constructor is what privateLookupIn's
+     *  result amounts to. */
+    public static java.lang.invoke.MethodHandles.Lookup privateLookup(Class<?> cls) throws Exception {
+        java.lang.invoke.MethodHandles.Lookup own = java.lang.invoke.MethodHandles.lookup();
+        Method in;
+        try {
+            in = java.lang.invoke.MethodHandles.class.getMethod("privateLookupIn", Class.class, java.lang.invoke.MethodHandles.Lookup.class);
+        } catch (NoSuchMethodException java8) {
+            Constructor<java.lang.invoke.MethodHandles.Lookup> c =
+                java.lang.invoke.MethodHandles.Lookup.class.getDeclaredConstructor(Class.class, int.class);
+            c.setAccessible(true);
+            int all = java.lang.invoke.MethodHandles.Lookup.PUBLIC | java.lang.invoke.MethodHandles.Lookup.PRIVATE
+                    | java.lang.invoke.MethodHandles.Lookup.PROTECTED | java.lang.invoke.MethodHandles.Lookup.PACKAGE;
+            return c.newInstance(cls, all);
+        }
+        return (java.lang.invoke.MethodHandles.Lookup) in.invoke(null, cls, own);
+    }
+
     public static void ensureInitialized(Class<?> c) {
         try { Class.forName(c.getName(), true, c.getClassLoader()); } catch (Throwable ignored) {}
     }

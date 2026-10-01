@@ -2,7 +2,9 @@
  *
  * The JVM is loaded at run time: jvm.dll (Windows) or libjvm.so (Unix) is opened with LoadLibrary / dlopen from a
  * Java home found in this order: the javaHome line of <gamedir>/slopcraft-forge.txt, $JAVA_HOME, the JDK bundled
- * under <root>/tools/jdk-*, then the usual system locations (OpenBSD ports install /usr/local/jdk-17 and jdk-11).
+ * under <root>/tools/jdk* (a Java 9+ one before a Java 8 one), then the usual system locations (OpenBSD ports
+ * install /usr/local/jdk-17 and jdk-11). Java 8 and every later version run the layer: a Java 8 home keeps its
+ * JVM in jre/bin/server (JDK) or bin/server (JRE), and fj_start leaves out the options Java 8 does not know.
  * Nothing links against jvm.lib / libjvm, so a FORGE=1 binary still starts on a machine without Java; forge_boot
  * then prints one line and the game runs unmodded.
  *
@@ -28,6 +30,9 @@ static void *g_lib;
 
 typedef jint (JNICALL *CreateJavaVM_t)(JavaVM **, void **, void *);
 typedef jint (JNICALL *GetCreatedJavaVMs_t)(JavaVM **, jsize, jsize *);
+typedef jint (JNICALL *GetDefaultJavaVMInitArgs_t)(void *);
+
+static int fj_java9;     /* the JVM fj_start loaded is Java 9 or newer (has modules); 0 for Java 8 */
 
 static int path_exists(const char *p) { return file_exists(p); }
 
@@ -47,36 +52,51 @@ static int find_libjvm(const char *home, char *out, size_t n) {
     return 0;
 }
 
-/* first directory matching <dir>/<prefix>* that holds a JVM */
+/* One candidate of a directory scan: a Java 9+ home (it has the lib/modules image, JDK and JRE alike) ends the scan;
+ * the first Java 8 one is kept in case no newer one follows. Returns 1 when the scan can stop. */
+static int consider_home(const char *cand, char *home, size_t n, char *lib, size_t ln, int *have8) {
+    char l[1200], modules[1200];
+    if (!find_libjvm(cand, l, sizeof l)) return 0;
+    snprintf(modules, sizeof modules, "%s/lib/modules", cand);
+    int newer = path_exists(modules);
+    if (newer || !*have8) {
+        snprintf(home, n, "%s", cand);
+        snprintf(lib, ln, "%s", l);
+        if (!newer) *have8 = 1;
+    }
+    return newer;
+}
+
+/* A directory matching <dir>/<prefix>* that holds a JVM: the first of Java 9 or newer, else the first Java 8 one, so
+ * which one a directory with both picks does not depend on the order the system lists them in. */
 static int scan_dir_for_home(const char *dir, const char *prefix, char *home, size_t n, char *lib, size_t ln) {
+    char cand[1200];
+    int have8 = 0, done = 0;
 #ifdef _WIN32
     char pat[1200];
     snprintf(pat, sizeof pat, "%s/%s*", dir, prefix);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    int ok = 0;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        snprintf(home, n, "%s/%s", dir, fd.cFileName);
-        if (find_libjvm(home, lib, ln)) { ok = 1; break; }
-    } while (FindNextFileA(h, &fd));
+        snprintf(cand, sizeof cand, "%s/%s", dir, fd.cFileName);
+        done = consider_home(cand, home, n, lib, ln, &have8);
+    } while (!done && FindNextFileA(h, &fd));
     FindClose(h);
-    return ok;
 #else
     DIR *d = opendir(dir);
     if (!d) return 0;
     struct dirent *e;
-    int ok = 0;
     size_t pl = strlen(prefix);
-    while (!ok && (e = readdir(d))) {
+    while (!done && (e = readdir(d))) {
         if (strncmp(e->d_name, prefix, pl) || e->d_name[0] == '.') continue;
-        snprintf(home, n, "%s/%s", dir, e->d_name);
-        if (find_libjvm(home, lib, ln)) ok = 1;
+        snprintf(cand, sizeof cand, "%s/%s", dir, e->d_name);
+        done = consider_home(cand, home, n, lib, ln, &have8);
     }
     closedir(d);
-    return ok;
 #endif
+    return done || have8;
 }
 
 int fj_find_java(const char *setting, const char *root, char *home, size_t n, char *lib, size_t ln) {
@@ -116,33 +136,56 @@ int fj_find_java(const char *setting, const char *root, char *home, size_t n, ch
 int fj_start(const char *libpath, const char *home, const char *classpath, const char *extra_opts, const char *game_dir,
              char *err, size_t errlen) {
     if (fj_vm) return 1;
+    (void)home;
 #ifdef _WIN32
     /* LOAD_WITH_ALTERED_SEARCH_PATH is only honoured for a fully qualified path, and a Java home found through a
-     * relative JAVA_HOME or through <root>/tools is not one, so both paths are made absolute first. */
+     * relative JAVA_HOME or through <root>/tools is not one, so both paths are made absolute first. jvm.dll's own
+     * dependencies (vcruntime, jimage) live in the bin directory above its server/ or client/ one: <home>/bin on
+     * Java 9 and newer, <home>/jre/bin in a Java 8 JDK. */
     char bin[1200], abslib[1200], absbin[1200];
-    snprintf(bin, sizeof bin, "%s/bin", home);
+    snprintf(bin, sizeof bin, "%s", libpath);
+    for (int up = 0; up < 2; up++) {
+        char *s = strrchr(bin, '/'), *b = strrchr(bin, '\\');
+        if (b > s) s = b;
+        if (s) *s = 0;
+    }
     if (!GetFullPathNameA(libpath, sizeof abslib, abslib, NULL)) snprintf(abslib, sizeof abslib, "%s", libpath);
     if (!GetFullPathNameA(bin, sizeof absbin, absbin, NULL)) snprintf(absbin, sizeof absbin, "%s", bin);
-    SetDllDirectoryA(absbin);   /* jvm.dll's own dependencies (vcruntime, jimage) live in <home>/bin */
+    SetDllDirectoryA(absbin);
     g_lib = (void *)LoadLibraryExA(abslib, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     SetDllDirectoryA(NULL);
     if (!g_lib) { snprintf(err, errlen, "could not load %s (error %lu)", libpath, (unsigned long)GetLastError()); return 0; }
     CreateJavaVM_t create = (CreateJavaVM_t)(void (*)(void))GetProcAddress((HMODULE)g_lib, "JNI_CreateJavaVM");
+    GetDefaultJavaVMInitArgs_t defaults =
+        (GetDefaultJavaVMInitArgs_t)(void (*)(void))GetProcAddress((HMODULE)g_lib, "JNI_GetDefaultJavaVMInitArgs");
 #else
     g_lib = dlopen(libpath, RTLD_NOW | RTLD_GLOBAL);
     if (!g_lib) { snprintf(err, errlen, "could not load %s (%s)", libpath, dlerror()); return 0; }
     CreateJavaVM_t create;
     *(void **)&create = dlsym(g_lib, "JNI_CreateJavaVM");
+    GetDefaultJavaVMInitArgs_t defaults;
+    *(void **)&defaults = dlsym(g_lib, "JNI_GetDefaultJavaVMInitArgs");
 #endif
     if (!create) { snprintf(err, errlen, "%s has no JNI_CreateJavaVM", libpath); return 0; }
+    /* Java 8 or 9+? Some options differ (Java 8 has no modules, so no --add-opens), and the JVM says which it is
+     * before it is created: JNI_GetDefaultJavaVMInitArgs accepts JNI_VERSION_9 (0x00090000) only on a JVM of 9 or
+     * newer. Written as a number because jni.h may be Java 8's, which does not name the constant. */
+    fj_java9 = 0;
+    if (defaults) {
+        JavaVMInitArgs probe;
+        memset(&probe, 0, sizeof probe);
+        probe.version = 0x00090000;
+        fj_java9 = defaults(&probe) == JNI_OK;
+    }
     JavaVMOption opts[20];
     int no = 0;
     /* the shim built against the real libraries names two dozen jars after it (forge_main.c), so this is big */
     static char cp[32768];
     snprintf(cp, sizeof cp, "-Djava.class.path=%s", classpath);
     opts[no++].optionString = cp;
-    /* DimensionType.register makes an enum constant at run time and names it, which needs java.lang's Enum open */
-    opts[no++].optionString = "--add-opens=java.base/java.lang=ALL-UNNAMED";
+    /* DimensionType.register makes an enum constant at run time and names it, which needs java.lang's Enum open.
+     * Java 8 has no modules - everything is open already - and does not know the option. */
+    if (fj_java9) opts[no++].optionString = "--add-opens=java.base/java.lang=ALL-UNNAMED";
     opts[no++].optionString = "-Xrs";                 /* leave SIGINT / SIGTERM / console events to the game */
     opts[no++].optionString = "-Dfile.encoding=UTF-8";
     opts[no++].optionString = "-Djava.awt.headless=true";

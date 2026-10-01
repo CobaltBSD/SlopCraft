@@ -297,9 +297,28 @@ int forge_boot(const char *root, const char *gamedir) {
         log_warn("forge: could not start the JVM in %s: %s; the game runs unmodded", home, err);
         return -1;
     }
-    log_info("forge: Java %s", home);
-
     JNIEnv *env = fj_env;
+    {
+        /* which Java this is: Java 8 and every later one run the layer, and a log that does not say which is no use.
+         * Only JDK classes are touched, so nothing of the layer's is loaded before early_transformer below. */
+        static const char *const keys[] = {"java.version", "java.vm.name", "java.vm.version", "java.vendor"};
+        char val[4][128];
+        jclass sys = (*env)->FindClass(env, "java/lang/System");
+        jmethodID gp = sys ? (*env)->GetStaticMethodID(env, sys, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;") : NULL;
+        for (int i = 0; i < 4; i++) {
+            val[i][0] = 0;
+            if (!gp) continue;
+            jstring k = fj_str(env, keys[i]);
+            jstring v = (jstring)(*env)->CallStaticObjectMethod(env, sys, gp, k);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            fj_cstr(env, v, val[i], sizeof val[i]);
+            if (v) (*env)->DeleteLocalRef(env, v);
+            if (k) (*env)->DeleteLocalRef(env, k);
+        }
+        if (sys) (*env)->DeleteLocalRef(env, sys);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        log_info("forge: Java %s (%s %s, %s) from %s", val[0][0] ? val[0] : "?", val[1], val[2], val[3], home);
+    }
     if (jar_has_entry(jar, "slopcraft/forge/EventTransformer.class")) early_transformer(env, "slopcraft.forge.EventTransformer");
     if (!register_natives(env)) {
         snprintf(g_status, sizeof g_status, "the shim jar does not match this client; rebuild it with \"make -C java\"");

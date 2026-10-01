@@ -19,9 +19,12 @@
 #   make -C java B=/tmp/out              build somewhere other than build/
 #   make -C java JAVA_HOME=/usr/local/jdk-17    use that JDK
 #
-# Needs a JDK (javac, jar, java) >= 9 for --release 8; JDK 11 and 17 from OpenBSD ports work. JAVA_HOME is used
-# when it is set - in the environment or on the command line - and the bundled tools/jdk-* otherwise, which is
-# what an unpacked tree on Windows has. This is not part of the client's build: the C client needs no JDK.
+# Needs a JDK (javac, jar, java) of Java 8 or newer: JDK 8, 11 and 17 from OpenBSD ports work, as do Temurin's.
+# JAVA_HOME is used when it is set - in the environment or on the command line - and otherwise a bundled tools/jdk*,
+# the last one of Java 9 or newer if there is one and a Java 8 one if not, which is what an unpacked tree on
+# Windows has. Whichever it is, what it compiles is Java 8 class files against Java 8's API (javac --release 8 on
+# 9+, -source/-target 8 on 8), so the jars run on any Java from 8 up whatever built them. This is not part of the
+# client's build: the C client needs no JDK.
 #
 # ---- What is actually built -------------------------------------------------------------------------------------
 #
@@ -71,18 +74,31 @@ ROOTS = java/src/slopcraft/forge/Host.java \
 # POSIX make has no conditionals and no functions, but a macro is plain text and a recipe is plain shell, so what
 # the targets have in common is written once, here, and expanded into each of them.
 
-# The JDK, and the two paths every recipe needs afterwards: b, the product directory, and w, the working tree
-# under it. JAVA_HOME is deliberately not given a default above: an undefined macro still expands to the
-# environment variable of that name, so this honours a JAVA_HOME from the environment as the build script did,
-# while make JAVA_HOME=... on the command line still wins.
+# The JDK, and the paths every recipe needs afterwards: b, the product directory, and w, the working tree under it.
+# JAVA_HOME is deliberately not given a default above: an undefined macro still expands to the environment variable
+# of that name, so this honours a JAVA_HOME from the environment as the build script did, while make JAVA_HOME=...
+# on the command line still wins. Then what differs between Java 8 and 9+ (a 9+ JDK has the lib/modules image):
+#   rel   how javac makes Java 8 class files against Java 8's API: --release 8 on javac 9+; javac 8's class library
+#         is Java 8's already, so -source/-target 8 there
+#   ax    java's and javac's options for the build tools that use the JDK's own ASM (ShimGen, Transplant): on 9+ the
+#         --add-exports of its packages; on 8, where nothing is encapsulated, none
+#   axc   javac's options for them: the same on 9+; on 8 -XDignore.symbol.file, as javac 8 otherwise compiles against
+#         ct.sym, which leaves jdk.internal out
+#   tj    what ShimGen adds to its class path for javac's tree API (com.sun.source): lib/tools.jar on 8 only
+#   t8    sources compiled with the tools on 8 only: java/tools/jdk8, the ClassRemapper Java 8's ASM 5.0 lacks
+#   sep   the class path separator of the JDK that runs the recipes: ';' on Windows, ':' elsewhere
 JDK = jh='$(JAVA_HOME)'; \
 	if [ -z "$$jh" ]; then \
-	  for d in tools/jdk-*; do \
-	    { [ -x "$$d/bin/javac" ] || [ -x "$$d/bin/javac.exe" ]; } && jh=$$d; \
+	  for d in tools/jdk*; do \
+	    { [ -x "$$d/bin/javac" ] || [ -x "$$d/bin/javac.exe" ]; } || continue; \
+	    if [ -z "$$jh" ] || [ -f "$$d/lib/modules" ]; then jh=$$d; fi; \
 	  done; \
 	fi; \
 	[ -n "$$jh" ] || { echo "java: no JDK (set JAVA_HOME)" >&2; exit 1; }; \
 	JAVAC="$$jh/bin/javac"; JAR="$$jh/bin/jar"; JAVA="$$jh/bin/java"; \
+	case "`uname -s 2>/dev/null`" in MINGW*|MSYS*|CYGWIN*|Windows*) sep=';';; *) sep=':';; esac; \
+	if [ -f "$$jh/lib/modules" ]; then rel='--release 8'; ax='$(ASM_EXPORTS)'; axc="$$ax"; tj=''; t8=''; \
+	else rel='-source 8 -target 8'; ax=''; axc='-XDignore.symbol.file'; tj="$$sep$$jh/lib/tools.jar"; t8='java/tools/jdk8/*.java'; fi; \
 	b='$(B)'; w="$$b/java"
 
 # The mappings Reobf is given. A full MCP checkout in tools/mcp is authoritative and the shim's own subset is
@@ -104,7 +120,7 @@ forge:
 	echo "java: building the reobfuscator"; \
 	"$$JAVAC" -nowarn -d "$$w/tools" java/tools/Reobf.java; \
 	echo "java: compiling the Forge API shim"; \
-	"$$JAVAC" --release 8 -nowarn -encoding UTF-8 -sourcepath java/src -d "$$w/mcp" $(ROOTS); \
+	"$$JAVAC" $$rel -nowarn -encoding UTF-8 -sourcepath java/src -d "$$w/mcp" $(ROOTS); \
 	if [ -d java/resources ]; then cp -r java/resources/. "$$w/mcp/"; fi; \
 	"$$JAVA" -cp "$$w/tools" Reobf $$map $$emit --check --in "$$w/mcp" --out "$$w/srg" > "$$w/reobf.log"; \
 	tail -n 1 "$$w/reobf.log"; \
@@ -126,7 +142,7 @@ testmods: forge
 	  if [ -f "$$m/needs-full-shim" ]; then echo "java: $$name needs the full shim (make -C java full full-mods): skipped"; continue; fi; \
 	  mkdir -p "$$w/tm/$$name/mcp" "$$w/tm/$$name/srg"; \
 	  find "$$m/src" -name '*.java' > "$$w/tm/$$name/sources.txt"; \
-	  "$$JAVAC" --release 8 -nowarn -encoding UTF-8 -cp "$$w/mcp" -d "$$w/tm/$$name/mcp" @"$$w/tm/$$name/sources.txt"; \
+	  "$$JAVAC" $$rel -nowarn -encoding UTF-8 -cp "$$w/mcp" -d "$$w/tm/$$name/mcp" @"$$w/tm/$$name/sources.txt"; \
 	  if [ -d "$$m/resources" ]; then cp -r "$$m/resources/." "$$w/tm/$$name/mcp/"; fi; \
 	  "$$JAVA" -cp "$$w/tools" Reobf $$map --lib "$$w/mcp" --in "$$w/tm/$$name/mcp" --out "$$w/tm/$$name/srg" \
 	    > "$$w/tm/$$name/reobf.log"; \
@@ -143,7 +159,7 @@ shim:
 	@cd '$(ROOT)'; $(JDK); \
 	mkdir -p "$$w/all"; \
 	find java/src -name '*.java' > "$$w/all-sources.txt"; \
-	"$$JAVAC" --release 8 -nowarn -encoding UTF-8 -Xmaxerrs 100000 -d "$$w/all" @"$$w/all-sources.txt" \
+	"$$JAVAC" $$rel -nowarn -encoding UTF-8 -Xmaxerrs 100000 -d "$$w/all" @"$$w/all-sources.txt" \
 	  > "$$w/shim.log" 2>&1; \
 	echo "java: full shim compile: `grep -c ' error:' \"$$w/shim.log\"` error(s), log in $$w/shim.log"; \
 	grep -o 'package [a-zA-Z.]* does not exist' "$$w/shim.log" | sort -u
@@ -171,9 +187,9 @@ clean:
 #   tools/forge       Forge's universal and sources jars for 1.12.2 (FORGE_UNIVERSAL, FORGE_SOURCES)
 #   PYTHON            a Python 3 with its lzma module, to unwrap Forge's binpatches.pack.lzma
 #   UNPACK200         the pack200 unpacker, which JDKs up to 13 ship as bin/unpack200 (JDK 14 removed it). The
-#                     recipe tries $(JAVA_HOME)/bin, then the PATH; any JDK 8-13's copy will do, the one inside
-#                     another program's bundled Java runtime included. Only the binpatches step needs it, and
-#                     only once: its output is kept in $(B)/forge/binpatches.jar.
+#                     recipe tries the build JDK's bin (a Java 8 JDK has one), then the PATH; any JDK 8-13's
+#                     copy will do, the one inside another program's bundled Java runtime included. Only the
+#                     binpatches step needs it, and only once: its output is kept in $(B)/forge/binpatches.jar.
 #
 # None of these are part of the project: the recipe checks for each and says which is missing.
 
@@ -198,26 +214,24 @@ LIBS = com/google/guava/guava/21.0/guava-21.0.jar com/google/code/gson/gson/2.8.
 	com/mojang/text2speech/1.10.3/text2speech-1.10.3.jar oshi-project/oshi-core/1.1/oshi-core-1.1.jar \
 	net/java/dev/jna/jna/4.4.0/jna-4.4.0.jar org/ow2/asm/asm/9.6/asm-9.6.jar java3d/vecmath/1.5.2/vecmath-1.5.2.jar
 
-# ShimGen reaches into the JDK's own copy of ASM (jdk.internal.org.objectweb.asm), so the tool is compiled and run
-# with the packages it needs exported to it.
+# ShimGen reaches into the JDK's own copy of ASM (jdk.internal.org.objectweb.asm), so on Java 9 and newer the tool
+# is compiled and run with the packages it needs exported to it (the JDK fragment's ax; Java 8 has no modules).
 ASM_EXPORTS = --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
 	--add-exports java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED \
 	--add-exports java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED \
 	--add-exports java.base/jdk.internal.org.objectweb.asm.signature=ALL-UNNAMED
 
-# The class path separator of the JDK that runs the recipes: ';' on Windows, ':' elsewhere.
-CPSEP = case "`uname -s 2>/dev/null`" in MINGW*|MSYS*|CYGWIN*|Windows*) sep=';';; *) sep=':';; esac
-
 # ASM's tree, commons, util and signature packages for coremods (java/tools/AsmFromJdk.java): the class path has
-# ASM's core only, and the JDK carries the rest inside java.base.
+# ASM's core only, and the JDK carries the rest - in java.base from Java 9 on, in rt.jar on Java 8, whose ASM lacks
+# ClassRemapper (java/tools/jdk8 is compiled and added). Java 8 class files whichever JDK runs it.
 asm-extras:
 	@set -e; cd '$(ROOT)'; $(JDK); \
-	mkdir -p "$$w/asmtool"; \
-	"$$JAVAC" $(ASM_EXPORTS) -nowarn -d "$$w/asmtool" java/tools/AsmFromJdk.java; \
-	"$$JAVA" $(ASM_EXPORTS) -cp "$$w/asmtool" AsmFromJdk "$$w/asm-extras.jar"
+	rm -rf "$$w/asmtool"; mkdir -p "$$w/asmtool"; \
+	"$$JAVAC" $$axc -nowarn -d "$$w/asmtool" java/tools/AsmFromJdk.java $$t8; \
+	"$$JAVA" -cp "$$w/asmtool" AsmFromJdk "$$w/asm-extras.jar" --also "$$w/asmtool"
 
 full: binpatches asm-extras
-	@set -e; cd '$(ROOT)'; $(JDK); $(CPSEP); \
+	@set -e; cd '$(ROOT)'; $(JDK); \
 	for f in '$(CLIENT_JAR)' '$(FORGE_UNIVERSAL)' '$(FORGE_SOURCES)' tools/mcp/joined.srg; do \
 	  [ -f "$$f" ] || { echo "java: $$f is missing (see the notes above the full target)" >&2; exit 1; }; \
 	done; \
@@ -225,23 +239,23 @@ full: binpatches asm-extras
 	  [ -f "libraries/$$j" ] || { echo "java: libraries/$$j is missing" >&2; exit 1; }; \
 	  libs="$$libs --lib libraries/$$j"; \
 	done; \
-	mkdir -p "$$w/gentool" "$$w/tools"; \
+	rm -rf "$$w/gentool"; mkdir -p "$$w/gentool" "$$w/tools"; \
 	echo "java: building the generator"; \
-	"$$JAVAC" $(ASM_EXPORTS) -nowarn -d "$$w/gentool" java/tools/ShimGen.java; \
+	"$$JAVAC" $$axc -nowarn -cp "$$w/gentool$$tj" -d "$$w/gentool" java/tools/ShimGen.java $$t8; \
 	"$$JAVAC" -nowarn -d "$$w/tools" java/tools/Reobf.java; \
-	"$$JAVAC" $(ASM_EXPORTS) -nowarn -d "$$w/gentool" java/tools/Transplant.java; \
+	"$$JAVAC" $$axc -nowarn -d "$$w/gentool" java/tools/Transplant.java; \
 	rm -rf "$$w/gen" "$$w/real-mcp" "$$w/real-srg" "$$w/engine-real-mcp" "$$w/genout" "$$w/genout-srg" "$$w/jar"; \
 	echo "java: generating the shim (vanilla patched by Forge, split into real classes and the engine's)"; \
-	"$$JAVA" $(ASM_EXPORTS) -Xmx3g -cp "$$w/gentool" ShimGen --client '$(CLIENT_JAR)' --binpatches "$$b/forge/binpatches.jar" \
+	"$$JAVA" $$ax -Xmx3g -cp "$$w/gentool$$tj" ShimGen --client '$(CLIENT_JAR)' --binpatches "$$b/forge/binpatches.jar" \
 	  --mcp tools/mcp --forge '$(FORGE_UNIVERSAL)' --forge-src '$(FORGE_SOURCES)' --hand java/src --overlay java/full \
 	  --out "$$w/gen" --real-mcp "$$w/real-mcp" --real-srg "$$w/real-srg" --report "$$w/coverage.txt" $$libs --lib "$$w/asm-extras.jar"; \
 	echo "java: compiling the engine's classes against the real ones"; \
 	cp="$$w/real-mcp"; for j in "$$w"/libs-compile/*.jar; do cp="$$cp$$sep$$j"; done; \
 	find "$$w/gen" -name '*.java' > "$$w/gen-sources.txt"; \
 	mkdir -p "$$w/genout"; \
-	"$$JAVAC" --release 8 -nowarn -encoding UTF-8 -proc:none -Xmaxerrs 100000 -cp "$$cp" -d "$$w/genout" @"$$w/gen-sources.txt" \
+	"$$JAVAC" $$rel -nowarn -encoding UTF-8 -proc:none -Xmaxerrs 100000 -cp "$$cp" -d "$$w/genout" @"$$w/gen-sources.txt" \
 	  > "$$w/gen-compile.log" 2>&1 || { grep -A3 ' error:' "$$w/gen-compile.log" | head -n 60; exit 1; }; \
-	"$$JAVA" $(ASM_EXPORTS) -cp "$$w/gentool" Transplant --gen "$$w/genout" --real "$$w/engine-real-mcp" \
+	"$$JAVA" $$ax -cp "$$w/gentool" Transplant --gen "$$w/genout" --real "$$w/engine-real-mcp" \
 	  --members "$$w/gen-members.txt" --classes java/tools/transplant-classes.txt --deny java/tools/transplant-deny.txt \
 	  --report "$$w/transplant.txt"; \
 	"$$JAVA" -cp "$$w/tools" Reobf --mcp tools/mcp --lib "$$w/real-mcp" --in "$$w/genout" --out "$$w/genout-srg" > "$$w/reobf-full.log"; \
@@ -276,7 +290,7 @@ binpatches:
 
 # The test mods against the full shim: the MCP-named copy of the real classes and the compiled engine classes.
 full-mods:
-	@set -e; cd '$(ROOT)'; $(JDK); $(CPSEP); \
+	@set -e; cd '$(ROOT)'; $(JDK); \
 	[ -d "$$w/genout" ] || { echo "java: build the full shim first (make -C java full)" >&2; exit 1; }; \
 	cp="$$w/real-mcp$$sep$$w/genout"; for j in "$$w"/libs-compile/*.jar; do cp="$$cp$$sep$$j"; done; \
 	rm -rf "$$w/tmf"; mkdir -p "$$w/tmf" "$$b/testmods"; \
@@ -285,7 +299,7 @@ full-mods:
 	  name=`basename "$$m"`; \
 	  mkdir -p "$$w/tmf/$$name/mcp"; \
 	  find "$$m/src" -name '*.java' > "$$w/tmf/$$name/sources.txt"; \
-	  "$$JAVAC" --release 8 -nowarn -encoding UTF-8 -proc:none -cp "$$cp" -d "$$w/tmf/$$name/mcp" @"$$w/tmf/$$name/sources.txt"; \
+	  "$$JAVAC" $$rel -nowarn -encoding UTF-8 -proc:none -cp "$$cp" -d "$$w/tmf/$$name/mcp" @"$$w/tmf/$$name/sources.txt"; \
 	  if [ -d "$$m/resources" ]; then cp -r "$$m/resources/." "$$w/tmf/$$name/mcp/"; fi; \
 	  "$$JAVA" -cp "$$w/tools" Reobf --mcp tools/mcp --lib "$$w/real-mcp" --lib "$$w/genout" \
 	    --in "$$w/tmf/$$name/mcp" --out "$$w/tmf/$$name/srg" > "$$w/tmf/$$name/reobf.log"; \

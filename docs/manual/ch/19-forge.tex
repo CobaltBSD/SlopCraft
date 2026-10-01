@@ -487,7 +487,8 @@ The full shim needs, besides the JDK: \src{libraries/} with the vanilla client j
 \src{tools/mcp} (\texttt{joined.srg} and the three CSV files); Forge's \texttt{universal} and \texttt{sources} jars for
 1.12.2-14.23.5.2860 in \src{tools/forge}; Python~3 with its \texttt{lzma} module; and, once, the pack200 unpacker,
 because Forge ships its binary patches as a pack200 archive in an LZMA stream. JDKs up to 13 have
-\texttt{bin/unpack200} (14 removed it); the recipe looks in \texttt{JAVA\_HOME} and on the \texttt{PATH}, and
+\texttt{bin/unpack200} (14 removed it; a JDK~8 build needs nothing more); the recipe looks in the build JDK and on
+the \texttt{PATH}, and
 \flag{make -C java full UNPACK200=/path/to/unpack200} names any other copy, the one inside another program's bundled
 Java runtime included. Only that step needs it: its output is kept in \src{build/forge/binpatches.jar}. Generating,
 compiling and packing take about four minutes.
@@ -501,6 +502,51 @@ landing pads dies of it with \texttt{SIGILL}. \src{src/forge/forge\_jvm.c} \text
 the client's own process, so the \texttt{USE\_NOBTCFI} marking of the JDK port's \texttt{java} executable does not
 reach it. Expect a build that starts a JVM on OpenBSD to need \texttt{make forge LDEXTRA=-Wl,-z,nobtcfi}.
 
+\subsection{Java 8, and every Java after it}
+\label{sec:forge-java}
+
+Forge 1.12.2 is a Java~8 platform and plenty of players have nothing newer, so the layer builds and runs on Java~8
+as well as on 9 and later (17 is what is bundled and tested most), in any combination: a shim built with JDK~17 runs
+on a Java~8 JRE and one built with JDK~8 runs on Java~17. Everything the build compiles is Java~8 class files
+(version 52) against Java~8's class library --- \flag{javac --release 8} on a JDK~9 or newer, \texttt{-source 8
+-target 8} on JDK~8, whose library is Java~8's anyway --- and the Java code avoids what that check cannot see: it
+reaches nothing newer by reflection (\java{MethodHandles.privateLookupIn} is Java~9, so \java{EnumHelper} makes its
+private lookup through \java{Lookup}'s own constructor there, \java{slopcraft.forge.Reflect.privateLookup}), and
+\java{sun.misc.Unsafe}, which both have, is found by name.
+
+\paragraph{Which JDK builds.} \texttt{JAVA\_HOME} when it is set; otherwise a bundled \src{tools/jdk*}, one of
+Java~9 or newer before a Java~8 one (a 9+ JDK has the \src{lib/modules} image), so a tree with both builds with
+the newer as it always did, and \flag{JAVA\_HOME=tools/jdk8u504-b01 make forge} builds with Java~8. The C side only
+needs \texttt{jni.h}, which both have. What differs is the build tools, which use the JDK's own copy of ASM
+(\java{jdk.internal.org.objectweb.asm}) and \texttt{javac}'s tree API, and \src{java/Makefile} works it out per JDK:
+
+\begin{lstlisting}
+                         Java 9 and newer                       Java 8
+  javac for the shim     --release 8                            -source 8 -target 8
+  ShimGen, Transplant    --add-exports of java.base's ASM       javac -XDignore.symbol.file (ct.sym hides
+                                                                jdk.internal); nothing for java
+  javac's tree API       in the JDK                             lib/tools.jar on the class path
+  the JDK's ASM          8 or later, in the module image        5.0, in jre/lib/rt.jar: no ClassRemapper,
+                                                                so java/tools/jdk8 adds one (built on 8 only)
+  unpack200              not since JDK 14                       bin/unpack200
+\end{lstlisting}
+
+The tools keep to what both ASMs have (API level 5, Java~8's \java{InputStream} and \java{ClassLoader}), and the
+shim they make is the same either way: \src{build/java/coverage.txt} and \src{transplant.txt} are identical, and of
+the 3612 classes that are vanilla's and Forge's own bytecode 3597 disassemble identically, the rest differing only
+in \texttt{ldc} against \texttt{ldc\_w} where the two ASMs number the constant pool differently.
+
+\paragraph{The coremods' ASM.} \src{java/tools/AsmFromJdk.java} takes ASM's tree, commons, util and signature
+packages out of whichever JDK runs the build --- ASM~8 from JDK~17, ASM~5.0 (with \src{java/tools/jdk8}'s
+\java{ClassRemapper}) from JDK~8 --- by rewriting the class files' constant pools, which needs no ASM itself. So that
+a JDK~17 build's copy loads on Java~8, a class file newer than version 52 is lowered to it: the only thing
+\texttt{javac}~11+ put there that Java~8 cannot run is nest-based access, so the \texttt{NestHost} and
+\texttt{NestMembers} attributes go and a private member another class of the nest uses would be made
+package-private (none is, in ASM). Its util package also names an API level, \texttt{ASM9\_EXPERIMENTAL}, that
+asm-9.6's core refuses; it is written as the \texttt{ASM9} it became, so \java{TraceClassVisitor} and
+\java{CheckClassAdapter} work for a coremod on either build. Both versions read and write every class file a 1.12.2
+mod has; ASM~5.0 cannot read a Java~11+ class file, which no 1.12.2 mod or library is.
+
 \section{Using it}
 
 Running the result needs a JRE only if there are mods to load. Put mod jars in \src{<gamedir>/mods}. Settings live in
@@ -512,6 +558,25 @@ Running the result needs a JRE only if there are mods to load. Put mod jars in \
   jar=/path/slopcraft-forge.jar    the shim, if it is not build/slopcraft-forge.jar
   jvmArgs=-Xmx1G -Dfoo=bar         extra JVM options
 \end{lstlisting}
+
+\paragraph{Which Java runs it.} Any from Java~8 up (\S\ref{sec:forge-java}). \src{src/forge/forge\_jvm.c} takes
+the first of: \texttt{javaHome=}; \texttt{JAVA\_HOME}; a bundled \src{tools/jdk*}, then \src{tools/jre*}, a Java~9+
+one before a Java~8 one; and the usual system places (on Windows \src{C:/Program Files/Java/j*} and
+\src{Eclipse Adoptium/j*}, newest kind first again; on Unix \src{/usr/local/jdk-17} and its kin, then
+\src{/usr/lib/jvm}). In a Java home the JVM library is \src{bin/server/jvm.dll} (Java~9+, and a Java~8 JRE) or
+\src{jre/bin/server/jvm.dll} (a Java~8 JDK); on Unix \src{lib/server/libjvm.so} or Java~8's
+\src{jre/lib/amd64/server/libjvm.so}. Before creating the JVM the client asks it which it is
+(\texttt{JNI\_GetDefaultJavaVMInitArgs} accepts \texttt{JNI\_VERSION\_9} only from Java~9 on) and leaves out what
+Java~8 does not know --- \flag{--add-opens java.base/java.lang}, which only a module system needs. The log says
+which Java it got:
+
+\begin{lstlisting}
+  forge: Java 1.8.0_504 (OpenJDK 64-Bit Server VM 25.504-b01, Temurin) from tools/jdk8u504-b01
+  forge: Java 17.0.20.1 (OpenJDK 64-Bit Server VM 17.0.20.1+1, Eclipse Adoptium) from tools/jdk-17.0.20.1+1
+\end{lstlisting}
+
+\texttt{jvmArgs=} is passed as it is written; the JVM is started with \texttt{ignoreUnrecognized}, so an option a
+Java~8 does not have (an \flag{--add-opens} written for a newer one, say) is skipped rather than stopping it.
 
 A \texttt{jar=} path is read with its class path file beside it (\texttt{<jar>.classpath}), so a full shim built
 somewhere else is used whole. Nothing here is ever fatal: no Java, no shim jar, a mod that throws --- in its

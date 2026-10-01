@@ -10,7 +10,8 @@
  *  - it is where coremods act. Every class it defines passes through the registered IClassTransformers first
  *    (registerTransformer, which the coremod loader calls for each IFMLLoadingPlugin's getASMTransformerClass).
  *
- * The JDK's own classes come from the platform class loader; this package (the launcher's API, which this class
+ * The JDK's own classes come from the platform class loader (the extension loader on Java 8, the application
+ * loader's parent either way); this package (the launcher's API, which this class
  * belongs to) comes from the loader the JVM defined this class with, so there is one copy of it. Anything else is
  * defined here, from the class path, after the transformers. */
 package net.minecraft.launchwrapper;
@@ -64,7 +65,7 @@ public class LaunchClassLoader extends URLClassLoader {
         super(sources, appLoader != null && appLoader.getParent() != null ? appLoader.getParent() : null);
         this.sources = new CopyOnWriteArrayList<>(java.util.Arrays.asList(sources));
         this.parent = appLoader != null ? appLoader : LaunchClassLoader.class.getClassLoader();
-        // the JDK's packages come from the platform loader, through super's parent-first delegation
+        // the JDK's packages come from the platform loader (Java 8: the extension loader), through super's parent-first delegation
         addClassLoaderExclusion("net.minecraft.launchwrapper.");
         addTransformerExclusion("javax.");
         addTransformerExclusion("argo.");
