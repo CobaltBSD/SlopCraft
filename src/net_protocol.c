@@ -119,11 +119,64 @@ void pw_slot(Buf *b, const ItemStack *s) {
 }
 
 /* ================================================================== readers */
-void pr_init(PRead *r, const uint8_t *data, size_t len) { r->data = data; r->len = len; r->pos = 0; r->err = 0; }
+void pr_init(PRead *r, const uint8_t *data, size_t len) {
+    r->data = data; r->len = len; r->pos = 0; r->err = 0;
+    r->fail = PR_FAIL_NONE; r->fail_pos = 0; r->fail_a = r->fail_b = 0;
+}
+
+/* the first failure only: what vanilla's ByteBuf threw is the first thing that went wrong */
+static void pr_fail(PRead *r, int kind, size_t pos, long long a, long long b) {
+    if (r->err) return;
+    r->err = 1;
+    r->fail = kind;
+    r->fail_pos = pos;
+    r->fail_a = a;
+    r->fail_b = b;
+    r->pos = r->len;
+}
+
+int pr_exception_text(const PRead *r, size_t id_len, int heap, char *out, size_t n) {
+    long long ridx = (long long)(id_len + r->fail_pos), widx = (long long)(id_len + r->len);
+    const char *buf = heap ? "UnpooledHeapByteBuf" : "PooledUnsafeDirectByteBuf";
+    switch (r->fail) {
+    case PR_FAIL_BOUNDS:
+        /* AbstractByteBuf.checkReadableBytes0 */
+        snprintf(out, n, "java.lang.IndexOutOfBoundsException: readerIndex(%lld) + length(%lld) exceeds writerIndex(%lld): "
+                 "%s(ridx: %lld, widx: %lld, cap: %lld)", ridx, r->fail_a, widx, buf, ridx, widx, widx);
+        return 1;
+    case PR_FAIL_VARINT: snprintf(out, n, "java.lang.RuntimeException: VarInt too big"); return 1;
+    case PR_FAIL_VARLONG: snprintf(out, n, "java.lang.RuntimeException: VarLong too big"); return 1;
+    /* PacketBuffer.readString's own DecoderExceptions are rethrown as they are, so no class name in front */
+    case PR_FAIL_STRING_LONG:
+        snprintf(out, n, "The received encoded string buffer length is longer than maximum allowed (%lld > %lld)", r->fail_a, r->fail_b);
+        return 2;
+    case PR_FAIL_STRING_NEGATIVE:
+        snprintf(out, n, "The received encoded string buffer length is less than zero! Weird string!");
+        return 2;
+    case PR_FAIL_STRING_CHARS:
+        snprintf(out, n, "The received string length is longer than maximum allowed (%lld > %lld)", r->fail_a, r->fail_b);
+        return 2;
+    case PR_FAIL_STRING_INDEX:
+        /* toString(readerIndex, length, UTF_8) past the end: AbstractByteBuf.checkIndex0 */
+        snprintf(out, n, "java.lang.IndexOutOfBoundsException: index: %lld, length: %lld (expected: range(0, %lld))", ridx, r->fail_a, widx);
+        return 1;
+    case PR_FAIL_ARRAY_LONG:
+        snprintf(out, n, "ByteArray with size %lld is bigger than allowed %lld", r->fail_a, r->fail_b);
+        return 2;
+    case PR_FAIL_ARRAY_NEGATIVE: snprintf(out, n, "java.lang.NegativeArraySizeException"); return 1;
+    /* readCompoundTag wraps the IOException of CompressedStreamTools.read in an EncoderException */
+    case PR_FAIL_NBT_EOF: snprintf(out, n, "io.netty.handler.codec.EncoderException: java.io.EOFException"); return 1;
+    case PR_FAIL_NBT_BIG:
+        snprintf(out, n, "java.lang.RuntimeException: Tried to read NBT tag that was too big; tried to allocate: %lldbytes where max allowed: 2097152", r->fail_a);
+        return 1;
+    default: return 0;
+    }
+}
 size_t pr_remaining(const PRead *r) { return r->pos < r->len ? r->len - r->pos : 0; }
 
 const uint8_t *pr_ptr(PRead *r, size_t n) {
-    if (r->err || n > pr_remaining(r)) { r->err = 1; r->pos = r->len; return NULL; }
+    if (r->err) return NULL;
+    if (n > pr_remaining(r)) { pr_fail(r, PR_FAIL_BOUNDS, r->pos, (long long)n, 0); return NULL; }
     const uint8_t *p = r->data + r->pos;
     r->pos += n;
     return p;
@@ -159,7 +212,9 @@ int32_t pr_varint(PRead *r) {
     if (r->err) return 0;
     int32_t v;
     int n = net_varint_decode(r->data + r->pos, pr_remaining(r), &v);
-    if (n <= 0) { r->err = 1; r->pos = r->len; return 0; }
+    /* PacketBuffer.readVarInt reads a byte at a time: out of bytes is readByte's bounds check, a sixth byte "too big" */
+    if (n == 0) { pr_fail(r, PR_FAIL_BOUNDS, r->len, 1, 0); return 0; }
+    if (n < 0) { pr_fail(r, PR_FAIL_VARINT, r->pos, 0, 0); return 0; }
     r->pos += (size_t)n;
     return v;
 }
@@ -168,14 +223,18 @@ int64_t pr_varlong(PRead *r) {
     if (r->err) return 0;
     int64_t v;
     int n = net_varlong_decode(r->data + r->pos, pr_remaining(r), &v);
-    if (n <= 0) { r->err = 1; r->pos = r->len; return 0; }
+    if (n == 0) { pr_fail(r, PR_FAIL_BOUNDS, r->len, 1, 0); return 0; }
+    if (n < 0) { pr_fail(r, PR_FAIL_VARLONG, r->pos, 0, 0); return 0; }
     r->pos += (size_t)n;
     return v;
 }
 
 uint8_t *pr_bytearray(PRead *r, size_t *len, size_t max) {
     int32_t n = pr_varint(r);
-    if (n < 0 || (size_t)n > max) { r->err = 1; *len = 0; return NULL; }
+    if (r->err) { *len = 0; return NULL; }
+    /* readByteArray(max): "bigger than allowed", and new byte[negative] */
+    if (n >= 0 && (size_t)n > max) { pr_fail(r, PR_FAIL_ARRAY_LONG, r->pos, n, (long long)max); *len = 0; return NULL; }
+    if (n < 0) { pr_fail(r, PR_FAIL_ARRAY_NEGATIVE, r->pos, n, 0); *len = 0; return NULL; }
     const uint8_t *p = pr_ptr(r, (size_t)n);
     if (!p) { *len = 0; return NULL; }
     uint8_t *out = xmalloc((size_t)n + 1);
@@ -185,11 +244,25 @@ uint8_t *pr_bytearray(PRead *r, size_t *len, size_t max) {
     return out;
 }
 
+/* PacketBuffer.readString(max): the byte length against max * 4, the bytes as UTF-8, then the length in chars (UTF-16
+ * units) against max */
 static const uint8_t *pr_string_raw(PRead *r, int max_chars, size_t *len) {
+    *len = 0;
     int32_t n = pr_varint(r);
-    if (n < 0 || (int64_t)n > (int64_t)max_chars * 4) { r->err = 1; *len = 0; return NULL; }
-    const uint8_t *p = pr_ptr(r, (size_t)n);
-    *len = p ? (size_t)n : 0;
+    if (r->err) return NULL;
+    if ((int64_t)n > (int64_t)max_chars * 4) { pr_fail(r, PR_FAIL_STRING_LONG, r->pos, n, (long long)max_chars * 4); return NULL; }
+    if (n < 0) { pr_fail(r, PR_FAIL_STRING_NEGATIVE, r->pos, n, 0); return NULL; }
+    if ((size_t)n > pr_remaining(r)) { pr_fail(r, PR_FAIL_STRING_INDEX, r->pos, n, 0); return NULL; }
+    const uint8_t *p = r->data + r->pos;
+    long long units = 0;
+    for (int32_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if ((c & 0xC0) == 0x80) continue;           /* a continuation byte */
+        units += (c & 0xF8) == 0xF0 ? 2 : 1;          /* a 4-byte sequence is a surrogate pair */
+    }
+    if (units > max_chars) { pr_fail(r, PR_FAIL_STRING_CHARS, r->pos, units, max_chars); return NULL; }
+    r->pos += (size_t)n;
+    *len = (size_t)n;
     return p;
 }
 
@@ -288,13 +361,14 @@ size_t net_nbt_size(const uint8_t *p, size_t len) {
 Nbt *pr_nbt(PRead *r) {
     if (r->err) return NULL;
     size_t avail = pr_remaining(r);
-    if (avail < 1) { r->err = 1; return NULL; }
+    if (avail < 1) { pr_fail(r, PR_FAIL_BOUNDS, r->pos, 1, 0); return NULL; }
     if (r->data[r->pos] == TAG_END) { r->pos++; return NULL; }
     size_t n = net_nbt_size(r->data + r->pos, avail);
-    if (n == 0 || n > 2097152) { r->err = 1; r->pos = r->len; return NULL; }
+    if (n == 0) { pr_fail(r, PR_FAIL_NBT_EOF, r->pos, 0, 0); return NULL; }
+    if (n > 2097152) { pr_fail(r, PR_FAIL_NBT_BIG, r->pos, (long long)n, 0); return NULL; }
     Nbt *t = nbt_parse(r->data + r->pos, n);
+    if (!t) { pr_fail(r, PR_FAIL_NBT_EOF, r->pos, 0, 0); return NULL; }
     r->pos += n;
-    if (!t) r->err = 1;
     return t;
 }
 
@@ -714,6 +788,13 @@ static void reader_main(void *arg) {
             int d = sock_decode(c, &r->frame, compression, &id, &body);
             if (d < 0) { char why[256]; snprintf(why, sizeof why, "%s", c->error); reader_fail(r, why, 0); bad = 1; break; }
             if (d == 0) break;
+            if (c->id_limit > 0 && (id < 0 || id >= c->id_limit)) {
+                char why[256];
+                net_bad_packet_id_text(id, why, sizeof why);
+                reader_fail(r, why, 0);
+                bad = 1;
+                break;
+            }
             Buf reply = {0};
             int reply_id = -1;
             if (r->io && r->io(id, body.data + body.pos, pr_remaining(&body), &reply_id, &reply)) {
@@ -737,6 +818,12 @@ static void reader_main(void *arg) {
         /* ReadTimeoutHandler: the silence is measured here, after the read, not by whoever reads the queue */
         if (r->timeout > 0.0 && net_time() - r->last_read > r->timeout) { reader_fail(r, "Timed out", 1); break; }
     }
+}
+
+void net_conn_set_id_limit(NetConn *c, int count) { if (c) c->id_limit = count > 0 ? count : 0; }
+
+void net_bad_packet_id_text(int id, char *out, size_t n) {
+    snprintf(out, n, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Bad packet id %d", id);
 }
 
 int net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout) {

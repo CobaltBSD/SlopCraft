@@ -52,6 +52,7 @@ void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b
 void sv_chunkmap_tick(World *w, double gen_budget_seconds);
 void sv_bus_yield(void);                                       /* server_net.c: between two chunks, see there */
 int  sv_chunkmap_near_player(World *w, int cx, int cz, int radius);
+int  sv_chunkmap_tick_chunks(World *w, Chunk ***out);        /* PlayerChunkMap.getChunkIterator (malloc'd list) */
 int  sv_chunkmap_player_count(World *w);
 int  sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, ServerPlayer **out, int max);
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
@@ -59,6 +60,7 @@ Nbt *sv_tile_update_tag(const Nbt *te);
 int  sv_tile_update_packet(Buf *b, World *w, int x, int y, int z);
 void sv_send_block_change(ServerPlayer *sp, World *w, int x, int y, int z);
 void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z);
+void sv_send_command_block_update(ServerPlayer *sp, World *w, int x, int y, int z);   /* displayGuiCommandBlock */
 
 /* ------------------------------------------------------------------ server_track.c (EntityTracker) */
 void sv_track_init(World *w);
@@ -67,6 +69,7 @@ void sv_track_tick(World *w);                                  /* EntityTracker.
 void sv_track_player_added(ServerPlayer *sp);                  /* track(player) */
 void sv_track_player_removed(ServerPlayer *sp, World *w);      /* untrack + removePlayerFromTrackers */
 void sv_track_entity_removed(World *w, Entity *e);             /* World.onEntityRemoved (entity.c, before the free) */
+void sv_track_entity_added(World *w, Entity *e);               /* World.onEntityAdded (entity.c, as it joins) */
 void sv_track_chunk_sent(ServerPlayer *sp, World *w, int cx, int cz);   /* sendLeashedEntitiesInChunk */
 void sv_track_send_to_tracking(Entity *e, int id, const Buf *b, int and_self);
 int  sv_track_is_tracking(ServerPlayer *sp, Entity *e);
@@ -152,7 +155,14 @@ void sv_send_move_vehicle(ServerPlayer *sp, Entity *e);        /* SPacketMoveVeh
 void sv_capture_ridden(ServerPlayer *sp);                      /* NetHandlerPlayServer.update's lowestRiddenEnt */
 void sv_set_spectating(ServerPlayer *sp, Entity *target);      /* EntityPlayerMP.setSpectatingEntity (NULL = self) */
 void sv_spectate(ServerPlayer *sp, const uint8_t uuid[16]);    /* CPacketSpectate */
+void sv_spectate_teleport(ServerPlayer *sp, Entity *target);   /* handleSpectate's move to the entity (server_players.c) */
 void sv_spectator_tick(ServerPlayer *sp);
+
+/* digging (server_play.c / server_send.c): PlayerInteractionManager.updateBlockRemoving, MinecraftServer.
+ * isBlockProtected, and WorldServer.sendBlockBreakProgress's SPacketBlockBreakAnim to the other players */
+void sv_dig_tick(ServerPlayer *sp);
+int  sv_is_block_protected(ServerPlayer *sp, World *w, int x, int z);
+void sv_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress);
 
 /* ------------------------------------------------------------------ server_window.c (containers) */
 void sv_window_init(ServerPlayer *sp);

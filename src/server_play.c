@@ -7,18 +7,14 @@
  * keep-alive, client settings, the held slot, arm swings, entity actions (sneak / sprint), the ability flags, and
  * the sign editor.
  *
- * Everything else a 1.12.2 client can send is accepted and dropped with a debug line rather than treated as a
- * protocol error, which is what a vanilla server does for packets whose feature is switched off.  The packets that
- * belong to later slices (vehicles, the recipe book, advancements, spectating) are listed at the bottom of the
- * dispatch so it is obvious what is missing.  CPacketUseEntity's ATTACK is implemented: the reach check, the four
- * entity kinds vanilla refuses with a disconnect, and attackTargetEntityWithCurrentItem, which is the same call
- * single player makes from Minecraft.clickMouse.
+ * Every play packet a 1.12.2 client sends has its handler here.  CPacketUseEntity's
+ * ATTACK is implemented: the reach check, the four entity kinds vanilla refuses with a disconnect, a spectator's
+ * setSpectatingEntity, and attackTargetEntityWithCurrentItem, which is the same call single player makes from
+ * Minecraft.clickMouse.
  *
- * Two deliberate simplifications of NetHandlerPlayServer.processPlayer, both marked at the point they happen:
- * the "moved wrongly" check that re-runs the collision test after the move is not performed (the client's position
- * is trusted once it passes the speed check), and handleFalling is not called, so a remote player takes no fall
- * damage - the packet's position is applied and Entity.doBlockCollisions is run over it, but Entity.move, which is
- * what would accumulate fallDistance, is not. */
+ * NetHandlerPlayServer.processPlayer is vanilla's: the speed check, player.move(MoverType.PLAYER) from the last
+ * good position (block collisions, stepping, footsteps for everybody else), the "moved wrongly" and "into a block"
+ * tests that put the player back, the floating counter update() kicks on, and handleFalling. */
 #include "server_internal.h"
 #include "mods.h"
 #include "commands.h"
@@ -245,27 +241,57 @@ static void process_player(ServerPlayer *sp, int has_pos, int has_rot, double x,
     sp->move_packets++;
     int n = sp->move_packets - sp->last_move_packets;
     if (n > 5) n = 1;
-    if (!sp->invulnerable_dimension_change) {
-        float limit = 100.0f;                    /* 300 while elytra flying; elytra is not in this slice */
+    int elytra = entity_is_elytra_flying(&p->e);
+    if (!(sp->invulnerable_dimension_change || (gamerule_int(p->e.world, "disableElytraMovementCheck", 0) && elytra))) {
+        float limit = elytra ? 300.0f : 100.0f;
         int owner = !g_server.dedicated && g_server.owner[0] && !strcmp(g_server.owner, sp->name);
         if (moved - motion > (double)(limit * (float)n) && !owner) {
-            sv_log("%s moved too quickly! %.3f,%.3f,%.3f", sp->name, dx, dy, dz);
+            sv_warn("%s moved too quickly! %f,%f,%f", sp->name, dx, dy, dz);
             sv_set_player_location(sp, p->e.posX, p->e.posY, p->e.posZ, p->e.rotationYaw, p->e.rotationPitch, 0);
             return;
         }
     }
-    /* vanilla: player.move(MoverType.PLAYER, ...) followed by setPositionAndRotation and the "moved wrongly"
-     * collision re-test. This slice trusts the position the speed check let through and only sets it - but the
-     * block-collision pass that move() ends with is run, because that is the only thing on the server that
-     * notices a player standing in a portal, a cobweb, fire or a cactus (Entity.doBlockCollisions). */
-    /* Entity.move's fall accounting, which this path would otherwise skip: the jump when the player leaves the
-     * ground going up (EntityLivingBase.jump, for the exhaustion and the statistic), and handleFalling after the
-     * position is set, which is what accumulates fallDistance and deals the landing damage */
-    double y_before = p->e.posY;
-    if (p->e.onGround && !on_ground && y - sp->last_good[1] > 0.0) player_jump(p);
-    entity_net_set_position_and_rotation(&p->e, x, y, z, yaw, pitch);
+    /* player.move(MoverType.PLAYER, ...) from the last good position towards the packet's, then the position is
+     * set to the packet's and checked: a client that went further than the collision allows by more than a
+     * quarter block ("moved wrongly!") or that ended inside a block it was not inside before is put back. The
+     * move is what runs the block collisions (a portal, a cobweb, fire, a cactus), what steps on blocks, and what
+     * plays this player's footsteps to everybody else (EntityPlayer.playSound leaves the player out). */
+    World *w = p->e.world;
+    double old_x = p->e.posX, old_y = p->e.posY, old_z = p->e.posZ, y_before = p->e.posY;
+    int was_clear = !world_collides_with_any(w, &p->e, aabb_grow(p->e.bb, -0.0625, -0.0625, -0.0625));
+    dx = x - sp->last_good[0];
+    dy = y - sp->last_good[1];
+    dz = z - sp->last_good[2];
+    if (p->e.onGround && !on_ground && dy > 0.0) player_jump(p);
+    entity_move(&p->e, 1, dx, dy, dz);
     p->e.onGround = on_ground;
-    entity_do_block_collisions(&p->e);
+    double moved_y = dy;
+    dx = x - p->e.posX;
+    dy = y - p->e.posY;
+    dy = 0.0;               /* vanilla's "if (d9 > -0.5 || d9 < 0.5) d9 = 0" is always true: no vertical error */
+    dz = z - p->e.posZ;
+    moved = dx * dx + dy * dy + dz * dz;
+    int wrongly = 0;
+    if (!sp->invulnerable_dimension_change && moved > 0.0625 && !p->sleeping && !p->is_creative && p->game_type != 3) {
+        wrongly = 1;
+        sv_warn("%s moved wrongly!", sp->name);
+    }
+    entity_net_set_position_and_rotation(&p->e, x, y, z, yaw, pitch);
+    player_add_movement_exhaustion(p, p->e.posX - old_x, p->e.posY - old_y, p->e.posZ - old_z);   /* addMovementStat */
+    if (!p->e.noClip && !p->sleeping) {
+        int now_clear = !world_collides_with_any(w, &p->e, aabb_grow(p->e.bb, -0.0625, -0.0625, -0.0625));
+        if (was_clear && (wrongly || !now_clear)) {
+            sv_set_player_location(sp, old_x, old_y, old_z, yaw, pitch, 0);
+            return;
+        }
+    }
+    /* the floating check update() counts: not going down, no flight allowed, no levitation or elytra, and nothing
+     * to stand on within the box grown by 1/16 and reaching 0.55 below the feet */
+    AABB fb = aabb_grow(p->e.bb, 0.0625, 0.0625, 0.0625);
+    fb.minY -= 0.55;
+    sp->floating = moved_y >= -0.03125 && !g_server.allow_flight && !p->allow_flying &&
+                   entity_potion_amplifier(&p->e, EFF_LEVITATION) < 0 && !elytra && !world_check_block_collision(w, fb);
+    p->e.onGround = on_ground;
     sv_player_update_moving(sp);
     entity_handle_falling(&p->e, p->e.posY - y_before, on_ground);
     sp->last_good[0] = p->e.posX;
@@ -274,9 +300,11 @@ static void process_player(ServerPlayer *sp, int has_pos, int has_rot, double x,
 }
 
 /* ------------------------------------------------------------------ spectating
- * EntityPlayerMP.setSpectatingEntity / NetHandlerPlayServer.handleSpectate: a spectator picks an entity by UUID
- * out of any of the server's worlds; the camera follows it (SPacketCamera) until it dies or the player sneaks.
- * A spectator that changes world with its target is out of this slice: the target has to be in the same one. */
+ * EntityPlayerMP.setSpectatingEntity: a spectator's attack on an entity (processUseEntity ATTACK ->
+ * attackTargetEntityWithCurrentItem) makes it the camera (SPacketCamera), and the player follows it until it dies
+ * or the player sneaks. NetHandlerPlayServer.handleSpectate (CPacketSpectate, the spectator menu's "Teleport to
+ * Player") is something else: it drops any camera and teleports the spectator to the entity, into another of the
+ * server's worlds when that is where the entity is. */
 void sv_set_spectating(ServerPlayer *sp, Entity *target) {
     Entity *self = &sp->p->e;
     Entity *was = sp->spectating ? sp->spectating : self;
@@ -294,10 +322,15 @@ void sv_spectate(ServerPlayer *sp, const uint8_t uuid[16]) {
     int64_t most = 0, least = 0;
     for (int i = 0; i < 8; i++) most = (int64_t)((uint64_t)most << 8 | uuid[i]);
     for (int i = 8; i < 16; i++) least = (int64_t)((uint64_t)least << 8 | uuid[i]);
-    Entity *target = world_entity_by_uuid(sp->p->e.world, most, least);
-    if (!target || target == &sp->p->e) return;
-    sv_set_spectating(sp, target);
+    /* packetIn.getEntity(world) over MinecraftServer.worlds, in order: the overworld, the Nether, the End (and the
+     * mods' dimensions after them) */
+    Entity *target = NULL;
+    for (int i = 0; i < SV_MAX_WORLDS && !target; i++)
+        if (g_server.worlds[i]) target = world_entity_by_uuid(g_server.worlds[i], most, least);
+    if (!target) return;
+    sv_set_spectating(sp, NULL);
     entity_dismount(&sp->p->e);
+    sv_spectate_teleport(sp, target);
 }
 
 /* EntityPlayerMP.onUpdateEntity's tail: the camera follows the target, and lets go when it dies or on sneak */
@@ -350,24 +383,191 @@ static void process_vehicle_move(ServerPlayer *sp, PRead *r) {
     Player *p = sp->p;
     Entity *e = entity_lowest_riding(&p->e);
     if (!e || e == &p->e || entity_controlling_passenger(e) != &p->e || e != sp->lowest_ridden) return;
+    World *w = p->e.world;
+    double old_x = e->posX, old_y = e->posY, old_z = e->posZ;
     double dx = x - sp->lowest_ridden_pos[0], dy = y - sp->lowest_ridden_pos[1], dz = z - sp->lowest_ridden_pos[2];
     double moved = dx * dx + dy * dy + dz * dz;
     double motion = e->motionX * e->motionX + e->motionY * e->motionY + e->motionZ * e->motionZ;
-    int owner = !g_server.dedicated && g_server.owner[0] && !strcmp(g_server.owner, sp->name);
+    /* vanilla compares the server owner's name with the VEHICLE's getName, so in practice nobody is exempt */
+    int owner = !g_server.dedicated && g_server.owner[0] && e->custom_name && !strcmp(g_server.owner, e->custom_name);
     if (moved - motion > 100.0 && !owner) {
-        sv_log("%s (vehicle of %s) moved too quickly! %.3f,%.3f,%.3f", entity_type_name(e), sp->name, dx, dy, dz);
+        sv_warn("%s (vehicle of %s) moved too quickly! %f,%f,%f", entity_type_name(e), sp->name, dx, dy, dz);
         sv_send_move_vehicle(sp, e);
         return;
     }
+    /* entity.move(MoverType.PLAYER, ...) from where the vehicle was last put, then the same "moved wrongly" and
+     * "into a block" tests as a player's move, which are answered with SPacketMoveVehicle putting it back */
+    int was_clear = !world_collides_with_any(w, e, aabb_grow(e->bb, -0.0625, -0.0625, -0.0625));
+    dx = x - sp->lowest_ridden_pos1[0];
+    dy = y - sp->lowest_ridden_pos1[1] - 1.0e-6;
+    dz = z - sp->lowest_ridden_pos1[2];
+    entity_move(e, 1, dx, dy, dz);
+    double moved_y = dy;
+    dx = x - e->posX;
+    dy = y - e->posY;
+    dy = 0.0;               /* the same always-true test as processPlayer's */
+    dz = z - e->posZ;
+    int wrongly = 0;
+    if (dx * dx + dy * dy + dz * dz > 0.0625) {
+        wrongly = 1;
+        sv_warn("%s moved wrongly!", entity_type_name(e));
+    }
     entity_net_set_position_and_rotation(e, x, y, z, yaw, pitch);
-    entity_do_block_collisions(e);
+    int now_clear = !world_collides_with_any(w, e, aabb_grow(e->bb, -0.0625, -0.0625, -0.0625));
+    if (was_clear && (wrongly || !now_clear)) {
+        entity_net_set_position_and_rotation(e, old_x, old_y, old_z, yaw, pitch);
+        sv_send_move_vehicle(sp, e);
+        return;
+    }
     sv_player_update_moving(sp);
+    AABB fb = aabb_grow(e->bb, 0.0625, 0.0625, 0.0625);
+    fb.minY -= 0.55;
+    sp->vehicle_floating = moved_y >= -0.03125 && !g_server.allow_flight && !world_check_block_collision(w, fb);
     sp->lowest_ridden_pos1[0] = e->posX;
     sp->lowest_ridden_pos1[1] = e->posY;
     sp->lowest_ridden_pos1[2] = e->posZ;
 }
 
-/* ------------------------------------------------------------------ digging (PlayerInteractionManager) */
+/* ------------------------------------------------------------------ digging (PlayerInteractionManager)
+ * The whole of PlayerInteractionManager's block breaking: onBlockClicked starts it (or harvests at once when the
+ * block breaks in one hit or the player is creative), updateBlockRemoving counts curblockDamage every tick and
+ * tells everybody else how far it has got (WorldServer.sendBlockBreakProgress -> SPacketBlockBreakAnim, which is
+ * what draws the cracks on another player's screen), blockRemoving finishes it when the client says it is done -
+ * at 70 % of the work at the least, otherwise the server keeps counting and breaks the block itself once the
+ * remaining time has passed (receivedFinishDiggingPacket) - and cancelDestroyingBlock takes the cracks away again.
+ * The fields are ServerPlayer's dig_*: digging = isDestroyingBlock, dig_x/y/z = destroyPos, dig_ticks =
+ * curblockDamage, dig_start_tick = initialDamage, dig_delayed = receivedFinishDiggingPacket, dig_delayed_x/y/z =
+ * delayedDestroyPos, dig_delayed_start = initialBlockDamage, dig_last_progress = durabilityRemainingOnBlock. */
+
+/* MinecraftServer.isBlockProtected: only a dedicated server protects anything (DedicatedServer's override), and
+ * only the overworld's spawn square, only when somebody is an op, and never from a player who may send commands */
+int sv_is_block_protected(ServerPlayer *sp, World *w, int x, int z) {
+    if (!g_server.dedicated || !w || w->dimension != 0) return 0;
+    if (g_server.ops.n == 0) return 0;
+    if (sv_player_perm(sp) > 0 || g_server.commands_allowed_for_all) return 0;   /* PlayerList.canSendCommands */
+    if (g_server.spawn_protection <= 0) return 0;
+    int dx = abs(x - w->info.spawn_x), dz = abs(z - w->info.spawn_z);
+    return (dx > dz ? dx : dz) <= g_server.spawn_protection;
+}
+
+/* World.extinguishFire(player, pos, side): the fire in front of the clicked face goes out */
+static int sv_extinguish_fire(World *w, Entity *player, int x, int y, int z, int face) {
+    if (face < 0 || face > 5) return 0;
+    x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face];
+    if (BS_ID(world_get_state(w, x, y, z)) != ID_FIRE) return 0;
+    world_play_event(w, player, 1009, x, y, z, 0);
+    world_set_air(w, x, y, z);
+    return 1;
+}
+
+/* PlayerInteractionManager.tryHarvestBlock; in creative the player's own client is sent the block's state too */
+static int sv_try_harvest(ServerPlayer *sp, int x, int y, int z) {
+    Player *p = sp->p;
+    const ItemStack *held = player_held(p);
+    const Item *it = stack_empty(held) ? NULL : item_by_id(held->id);
+    if (p->is_creative && it && it->name && strstr(it->name, "_sword")) return 0;
+    int ok = player_destroy_block(p, x, y, z);
+    if (p->is_creative) sv_send_block_change(sp, p->e.world, x, y, z);
+    return ok;
+}
+
+static void sv_on_block_clicked(ServerPlayer *sp, int x, int y, int z, int face) {
+    Player *p = sp->p;
+    World *w = p->e.world;
+    if (p->is_creative) {
+        if (!sv_extinguish_fire(w, NULL, x, y, z, face)) sv_try_harvest(sp, x, y, z);
+        return;
+    }
+    /* hasLimitedInteractions: a spectator does nothing, adventure needs a held item whose CanDestroy names it */
+    if (!player_can_destroy_block(&p->e, x, y, z)) return;
+    sv_extinguish_fire(w, NULL, x, y, z, face);
+    sp->dig_start_tick = sp->dig_ticks;
+    BState s = world_get_state(w, x, y, z);
+    const Block *b = bs_block(s);
+    float f = 1.0f;
+    if (b->material != &MAT_AIR) {
+        b->cls->on_clicked(b, w, x, y, z, &p->e);      /* the note block's note, the dragon egg's jump */
+        f = player_relative_hardness(p, s, x, y, z);
+    }
+    if (b->material != &MAT_AIR && f >= 1.0f) {
+        sv_try_harvest(sp, x, y, z);
+    } else {
+        sp->digging = 1;
+        sp->dig_x = x; sp->dig_y = y; sp->dig_z = z;
+        int n = (int)(f * 10.0f);
+        sv_send_block_break_progress(w, p->e.id, x, y, z, n);
+        sp->dig_last_progress = n;
+    }
+}
+
+static void sv_block_removing(ServerPlayer *sp, int x, int y, int z) {
+    if (x != sp->dig_x || y != sp->dig_y || z != sp->dig_z) return;
+    Player *p = sp->p;
+    World *w = p->e.world;
+    int n = sp->dig_ticks - sp->dig_start_tick;
+    BState s = world_get_state(w, x, y, z);
+    if (bs_block(s)->material == &MAT_AIR) return;
+    float f = player_relative_hardness(p, s, x, y, z) * (float)(n + 1);
+    if (f >= 0.7f) {
+        sp->digging = 0;
+        sv_send_block_break_progress(w, p->e.id, x, y, z, -1);
+        sv_try_harvest(sp, x, y, z);
+    } else if (!sp->dig_delayed) {
+        sp->digging = 0;
+        sp->dig_delayed = 1;
+        sp->dig_delayed_x = x; sp->dig_delayed_y = y; sp->dig_delayed_z = z;
+        sp->dig_delayed_start = sp->dig_start_tick;
+    }
+}
+
+static void sv_cancel_destroying(ServerPlayer *sp) {
+    sp->digging = 0;
+    sv_send_block_break_progress(sp->p->e.world, sp->p->e.id, sp->dig_x, sp->dig_y, sp->dig_z, -1);
+}
+
+/* PlayerInteractionManager.updateBlockRemoving, the first thing EntityPlayerMP.onUpdate does every tick. The
+ * hardness of the block being dug is asked at delayedDestroyPos, as vanilla asks it - only its state is the one at
+ * destroyPos. */
+void sv_dig_tick(ServerPlayer *sp) {
+    Player *p = sp->p;
+    if (!p || !p->e.world) return;
+    World *w = p->e.world;
+    ++sp->dig_ticks;
+    if (sp->dig_delayed) {
+        int n = sp->dig_ticks - sp->dig_delayed_start;
+        BState s = world_get_state(w, sp->dig_delayed_x, sp->dig_delayed_y, sp->dig_delayed_z);
+        if (bs_block(s)->material == &MAT_AIR) {
+            sp->dig_delayed = 0;
+        } else {
+            float f = player_relative_hardness(p, s, sp->dig_delayed_x, sp->dig_delayed_y, sp->dig_delayed_z) * (float)(n + 1);
+            int k = (int)(f * 10.0f);
+            if (k != sp->dig_last_progress) {
+                sv_send_block_break_progress(w, p->e.id, sp->dig_delayed_x, sp->dig_delayed_y, sp->dig_delayed_z, k);
+                sp->dig_last_progress = k;
+            }
+            if (f >= 1.0f) {
+                sp->dig_delayed = 0;
+                sv_try_harvest(sp, sp->dig_delayed_x, sp->dig_delayed_y, sp->dig_delayed_z);
+            }
+        }
+    } else if (sp->digging) {
+        BState s = world_get_state(w, sp->dig_x, sp->dig_y, sp->dig_z);
+        if (bs_block(s)->material == &MAT_AIR) {
+            sv_send_block_break_progress(w, p->e.id, sp->dig_x, sp->dig_y, sp->dig_z, -1);
+            sp->dig_last_progress = -1;
+            sp->digging = 0;
+        } else {
+            int n = sp->dig_ticks - sp->dig_start_tick;
+            float f = player_relative_hardness(p, s, sp->dig_delayed_x, sp->dig_delayed_y, sp->dig_delayed_z) * (float)(n + 1);
+            int k = (int)(f * 10.0f);
+            if (k != sp->dig_last_progress) {
+                sv_send_block_break_progress(w, p->e.id, sp->dig_x, sp->dig_y, sp->dig_z, k);
+                sp->dig_last_progress = k;
+            }
+        }
+    }
+}
+
 static void process_digging(ServerPlayer *sp, PRead *r) {
     int action = pr_varint(r);
     int x, y, z;
@@ -407,28 +607,16 @@ static void process_digging(ServerPlayer *sp, PRead *r) {
     default:
         return;
     }
-    if (action == DIG_START && !wb_contains_block(world_border(w), x, z)) {
-        /* outside the world border nothing is clicked; the client is told the block is still there */
-        sv_send_block_change(sp, w, x, y, z);
-    } else if (action == DIG_START) {
-        /* PlayerInteractionManager.onBlockClicked: creative breaks immediately, survival starts the timer and
-         * lets the client decide when it is done (the STOP packet below). */
-        if (p->is_creative) {
-            player_destroy_block(p, x, y, z);
-        } else {
-            sp->digging = 1;
-            sp->dig_x = x; sp->dig_y = y; sp->dig_z = z;
-            sp->dig_start_tick = (int)g_server.tick_counter;
-        }
-    } else if (action == DIG_STOP) {
-        if (sp->digging && sp->dig_x == x && sp->dig_y == y && sp->dig_z == z) sp->digging = 0;
-        player_destroy_block(p, x, y, z);
-    } else if (action == DIG_ABORT) {
-        sp->digging = 0;
+    if (action == DIG_START) {
+        /* a protected spawn or a block outside the world border is refused with the block's real state */
+        if (!sv_is_block_protected(sp, w, x, z) && wb_contains_block(world_border(w), x, z)) sv_on_block_clicked(sp, x, y, z, face);
+        else sv_send_block_change(sp, w, x, y, z);
+        return;
     }
-    /* vanilla answers with the authoritative state whenever the block did not turn to air */
+    if (action == DIG_STOP) sv_block_removing(sp, x, y, z);
+    else sv_cancel_destroying(sp);
+    /* vanilla answers STOP and ABORT with the authoritative state whenever the block did not turn to air */
     if (bs_block(world_get_state(w, x, y, z))->material != &MAT_AIR) sv_send_block_change(sp, w, x, y, z);
-    (void)face;
 }
 
 /* ------------------------------------------------------------------ using items */
@@ -445,7 +633,8 @@ static void process_use_on_block(ServerPlayer *sp, PRead *r) {
     int limit = g_server.build_limit;
     if (y < limit - 1 || (face != 1 && y < limit)) {
         double dx = p->e.posX - (x + 0.5), dy = p->e.posY - (y + 0.5), dz = p->e.posZ - (z + 0.5);
-        if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0 && wb_contains_block(world_border(w), x, z)) {
+        if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0 && !sv_is_block_protected(sp, w, x, z) &&
+            wb_contains_block(world_border(w), x, z)) {
             Vec3d hit = {x + (double)hx, y + (double)hy, z + (double)hz};
             /* PlayerInteractEvent.RightClickBlock: cancelled, nothing happens; its useBlock / useItem DENY skip
              * the block's activation / the item's use (PlayerInteractionManager.processRightClickBlock) */
@@ -493,8 +682,15 @@ static void process_use_entity(ServerPlayer *sp, PRead *r) {
     } else if (e == &p->e) {
         return;
     }
+    /* the reach: 6 blocks, or 3 when the player's eyes cannot see the entity's (canEntityBeSeen) */
     double dx = p->e.posX - e->posX, dy = p->e.posY - e->posY, dz = p->e.posZ - e->posZ;
-    if (dx * dx + dy * dy + dz * dz >= 36.0) return;
+    double reach = entity_can_see(&p->e, e) ? 36.0 : 9.0;
+    if (dx * dx + dy * dy + dz * dz >= reach) return;
+    if (action == 1 && p->game_type == 3) {
+        /* EntityPlayerMP.attackTargetEntityWithCurrentItem: a spectator's attack is setSpectatingEntity */
+        sv_set_spectating(sp, e);
+        return;
+    }
     if (action == 1 && e->type && (e->type->flags & ETF_JAVA) && g_mods_entity_attack_hook) {
         /* an entity of a mod's own kind: its attackEntityFrom decides (a boat breaks and drops itself) */
         if (mods_event_attack_entity(p->e.world, &p->e, e)) g_mods_entity_attack_hook(e, &p->e, 1.0f);
@@ -710,7 +906,16 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
             /* AbstractHorse.openGUI: the saddle / armour / chest window of the mount being ridden */
             if (p->e.riding) horse_open_inventory(p->e.riding, &p->e);
             break;
-        default: break;                      /* elytra: a later slice */
+        case EA_START_FALL_FLYING:
+            /* setElytraFlying when falling through the air (not in water, not already gliding) with a usable
+             * elytra on; clearElytraFlying otherwise */
+            if (!p->e.onGround && p->e.motionY < 0.0 && !entity_is_elytra_flying(&p->e) && !p->e.inWater) {
+                if (elytra_is_usable(&p->armor[2]) && entity_living(&p->e)) entity_living(&p->e)->fall_flying = 1;
+            } else if (entity_living(&p->e)) {
+                entity_living(&p->e)->fall_flying = 0;
+            }
+            break;
+        default: break;
         }
         break;
     }
@@ -916,7 +1121,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         sv_pkt(sp, SP_TAB_COMPLETE, &b);
         break;
     }
-    /* accepted and dropped: the resource pack answer */
+    /* NetHandlerPlayServer.handleResourcePackStatus does nothing with the answer either */
     case CP_RESOURCE_PACK_STATUS:
         break;
     default:

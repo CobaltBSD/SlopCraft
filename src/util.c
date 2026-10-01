@@ -96,6 +96,41 @@ int dir_create_all(const char *path) {
 }
 
 /* SaveFormatOld.deleteWorldDirectory: recursive delete of a folder (a world's; the tests' scratch worlds) */
+int dir_list(const char *path, void (*cb)(void *ctx, const char *name, int is_dir), void *ctx) {
+#ifdef _WIN32
+    char pattern[1400];
+    snprintf(pattern, sizeof pattern, "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        cb(ctx, fd.cFileName, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 1;
+#else
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char full[1400];
+        struct stat st;
+        snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+        cb(ctx, e->d_name, stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+    }
+    closedir(d);
+    return 1;
+#endif
+}
+
+double file_mtime(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0.0;
+    return (double)st.st_mtime;
+}
+
 int dir_delete_tree(const char *path) {
 #ifdef _WIN32
     char pattern[1400];

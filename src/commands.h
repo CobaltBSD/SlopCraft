@@ -31,6 +31,7 @@ int  commands_execute(Game *g, const char *line);
 int  commands_execute_console(Game *g, const char *line);
 /* the same, on a world the caller names (the server's own, rather than whatever the client is looking at) */
 int  commands_execute_console_in(Game *g, World *w, const char *line);
+int  commands_execute_rcon(Game *g, World *w, const char *line, char **out);   /* RConConsoleSource; *out malloc'd */
 /* Runs one line as a player connected over the network: its own position, world and permission level, with the
  * replies sent back to it as SPacketChat. server_play.c calls it for a chat line starting with '/'. */
 struct ServerPlayer;

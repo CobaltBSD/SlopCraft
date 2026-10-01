@@ -719,7 +719,10 @@ void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);   /*
 
 /* EntityPlayer.onCriticalHit / onEnchantmentCritical -> SPacketAnimation(4 / 5) -> ParticleManager.emitParticleAtEntity:
  * a 3-tick ParticleEmitter on the client (its own random, not the world's) (rendering) */
-static void spawn_crit_particles(World *w, Entity *target, int type) {
+/* EntityPlayer.onCriticalHit / onEnchantmentCritical: EntityPlayerSP emits the particles itself, EntityPlayerMP
+ * sends SPacketAnimation(target, 4 or 5) to its trackers and its own client */
+static void spawn_crit_particles(World *w, Entity *attacker, Entity *target, int type) {
+    if (!w->is_remote && g_critical_hit_hook) { g_critical_hit_hook(attacker, target, type == PT_CRIT_MAGIC); return; }
     particles_emit_at_entity(w, target, type, 3);
 }
 
@@ -818,11 +821,11 @@ void player_attack_entity(Player *p, Entity *target) {
             }
             if (crit) {
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.crit", SC_PLAYERS, 1.0f, 1.0f);
-                spawn_crit_particles(w, target, PT_CRIT);
+                spawn_crit_particles(w, e, target, PT_CRIT);
             }
             if (!crit && !sweep)
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, strong ? "entity.player.attack.strong" : "entity.player.attack.weak", SC_PLAYERS, 1.0f, 1.0f);
-            if (f2 > 0.0f) spawn_crit_particles(w, target, PT_CRIT_MAGIC);
+            if (f2 > 0.0f) spawn_crit_particles(w, e, target, PT_CRIT_MAGIC);
             living_set_last_attacked(e, target);
             if (entity_is_living(target)) combat_apply_thorns(target, e);
             /* EnchantmentHelper.applyArthropodEnchantments: bane of arthropods slowness */

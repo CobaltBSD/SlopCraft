@@ -107,6 +107,11 @@ EXE = build/slopcraft
 LIBFLAGS =
 LIBLIBS =
 
+# The TLS client behind https:// resource pack downloads (src/tls/net_tls.c, on libssl). It is linked into every
+# program this Makefile builds, but kept out of OBJS - and out of src/*.o - so the unit tests, which link those,
+# need no libssl and simply have no https.
+TLS_OBJ = src/tls/net_tls.o
+
 # Extra flags for the link line, appended after everything else. Empty, and a command-line macro reaches the second
 # make through MAKEFLAGS like any other, so "make openbsd LDEXTRA=..." works on every front end without each target
 # having to pass it on. It exists for one thing:
@@ -230,6 +235,7 @@ OBJS = \
 	src/net_crypto.o \
 	src/net_dns.o \
 	src/net_gui.o \
+	src/net_http.o \
 	src/net_lan.o \
 	src/net_play.o \
 	src/net_protocol.o \
@@ -270,6 +276,7 @@ OBJS = \
 	src/server_players.o \
 	src/server_progress.o \
 	src/server_props.o \
+	src/server_rcon.o \
 	src/server_send.o \
 	src/server_track.o \
 	src/server_window.o \
@@ -394,7 +401,7 @@ JOBS = jobs=`(nproc || getconf _NPROCESSORS_ONLN || sysctl -n hw.ncpuonline || s
 #
 #   make                                      find them, or fail saying what is missing
 #   make deps                                 Windows: fetch and build them into tools/deps/ first
-#   make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lcrypto -lpng -lvorbisfile -lvorbis -logg'
+#   make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lssl -lcrypto -lpng -lvorbisfile -lvorbis -logg'
 #                                             no probing at all; these are used verbatim
 #
 # What was linked is printed once per build, and goes into the build/.mode stamp below, so changing the answer
@@ -420,8 +427,8 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	      zlib)    mod=zlib;       hdr=zlib.h;              body='return zlibVersion()[0];'; \
 	               cands='-lz'; \
 	               pkg='zlib1g-dev (apt) / zlib (pkg_add, pkg install); in base on OpenBSD' ;; \
-	      openssl) mod=libcrypto;  hdr=openssl/rand.h;      body='unsigned char b[4]; return RAND_bytes(b, 4) == 1 ? 0 : 1;'; \
-	               cands='-lcrypto;-lcrypto -lbcrypt -lcrypt32 -lws2_32 -ladvapi32 -luser32'; \
+	      openssl) mod=openssl;    hdr=openssl/ssl.h;       body='return SSL_CTX_new(TLS_client_method()) ? 0 : 1;'; \
+	               cands='-lssl -lcrypto;-lssl -lcrypto -lbcrypt -lcrypt32 -lws2_32 -ladvapi32 -luser32'; \
 	               pkg='libssl-dev (apt) / openssl (pkg install); LibreSSL is in base on OpenBSD' ;; \
 	      png)     mod=libpng;     hdr=png.h;               body='return (int)png_access_version_number();'; \
 	               cands='-lpng -lz;-lpng16 -lz'; \
@@ -471,7 +478,7 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	  echo "    OpenBSD            pkg_add png libvorbis        (zlib and LibreSSL are in base)" >&2; \
 	  echo "    FreeBSD / NetBSD   pkg install png libvorbis openssl" >&2; \
 	  echo "  Or say where they are yourself, e.g." >&2; \
-	  echo "    make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lcrypto -lpng -lvorbisfile -lvorbis -logg'" >&2; \
+	  echo "    make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lssl -lcrypto -lpng -lvorbisfile -lvorbis -logg'" >&2; \
 	  echo "" >&2; \
 	  exit 1; \
 	fi; \
@@ -988,9 +995,9 @@ drm:
 
 exe: $(EXE)
 
-$(EXE): $(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ)
+$(EXE): $(OBJS) $(TLS_OBJ) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ)
 	mkdir -p build
-	$(CC) $(CFLAGS) $(OSFLAGS) $(FORGE_FLAGS) -o $(EXE) $(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ) $(PLATFORM_LIBS) $(LDEXTRA)
+	$(CC) $(CFLAGS) $(OSFLAGS) $(FORGE_FLAGS) -o $(EXE) $(OBJS) $(TLS_OBJ) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(RES_OBJ) $(FORGE_OBJ) $(PLATFORM_LIBS) $(LDEXTRA)
 
 build/slopcraft_res.o: src/slopcraft.rc build/slopcraft.ico
 	$(WINDRES) -I build -O coff -o build/slopcraft_res.o src/slopcraft.rc
@@ -1163,6 +1170,7 @@ uninstall:
 clean:
 	rm -f $(OBJS)
 	rm -f src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o
+	rm -f $(TLS_OBJ)
 	rm -f src/platform_x11.o src/platform_win32.o src/platform_headless.o src/gl_null.o
 	rm -f src/platform_tty.o src/gl_soft.o src/gl_egl.o
 	rm -f src/platform_drm.o src/drm_input_evdev.o src/drm_input_wscons.o

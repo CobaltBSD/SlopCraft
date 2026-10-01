@@ -138,7 +138,8 @@ Texture environment combiners for the red hurt tint (\java{RenderLivingBase.\all
   pass over the model (Section~\ref{sec:rend-living}). \\
 A framebuffer and the \texttt{entity\_outline} shader for glowing entities & The stencil buffer
   (Section~\ref{sec:rend-outline}). \\
-\java{ShaderGroup} post-processing & Not available (Section~\ref{sec:rend-missing}). \\
+\java{ShaderGroup} post-processing & The spectator's creeper, spider and enderman views, evaluated pass by
+  pass on the CPU (\src{render\_post.c}); the ``Super Secret Settings'' list has no caller in 1.12.2. \\
 \gl{GL\_TEXTURE\_MAX\_LEVEL} to cap the mip chain & A complete chain down to $1\times1$
   (Section~\ref{sec:rend-mips}). \\
 \texttt{GL\_NV\_fog\_distance} radial fog & Eye-plane depth fog (Section~\ref{sec:rend-fog}). \\
@@ -1059,11 +1060,9 @@ breaking: the stage $\lfloor10\,\textit{damage}\rfloor-1$ (0 to 9) selects the s
 (\java{BakedQuadRetextured}: the same relative position in the new sprite), culled faces left out, with blending
 \texttt{(GL\_DST\_COLOR, GL\_SRC\_COLOR)}, a polygon offset of $-3$ and depth writes off.
 
-\begin{deviation}{other players' breaking progress}
-Vanilla keeps a map of blocks being broken by any player and draws the overlay on each. In multiplayer the
-\java{SPacketBlockBreakAnim} packets are decoded but nothing consumes them, so only the local player's own progress is
-shown.
-\end{deviation}
+\noindent Every breaker's progress is drawn, not only the local player's: \java{SPacketBlockBreakAnim} feeds the
+same map \java{RenderGlobal.sendBlockBreakProgress} keeps, one entry per breaker's entity id, removed by a progress
+outside 0--9, moved by a new position and expired after 400 ticks without an update.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The enchantment glint}
@@ -1295,9 +1294,6 @@ prismarine, magma and the command blocks.
 \label{sec:rend-missing}
 
 \begin{itemize}[nosep]
-  \item \textbf{Post-processing shaders} (\java{ShaderGroup}): the spectator views through a creeper's, spider's or
-        enderman's eyes and the ``Super Secret Settings'' need GLSL and framebuffers, which OpenGL~1.1 does not have.
-        Spectating such a mob shows the ordinary view.
   \item \textbf{First-person overlays} (\java{ItemRenderer.\allowbreak{}renderOverlays}): the texture of a block the camera is inside,
         the underwater overlay and the fire in front of a burning player are not drawn. The portal swirl is drawn, by the
         GUI (Chapter~\ref{ch:gui}).

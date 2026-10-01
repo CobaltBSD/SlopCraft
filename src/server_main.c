@@ -205,6 +205,7 @@ int main(int argc, char **argv) {
     int64_t last = util_wall_millis(), carried = 0, last_warning = 0;
     while (!g_stop_requested && !g_server.stopping) {
         int64_t now = util_wall_millis();
+        sv_watchdog_mark(now);
         int64_t elapsed = now - last;
         if (elapsed > 2000 && last - last_warning >= 15000) {
             sv_warn("Can't keep up! Did the system time change, or is the server overloaded? Running %lldms behind, skipping %lld tick(s)",
@@ -222,10 +223,13 @@ int main(int argc, char **argv) {
             while (carried > 50) { carried -= 50; server_dedicated_tick(g); }
         }
         drain_console();
+        sv_remote_poll();                 /* RCON commands and query requests, between ticks like the console */
         int64_t sleep_ms = 50 - carried;
         net_sleep_ms((int)(sleep_ms < 1 ? 1 : sleep_ms));
     }
 
+    int exit_code = sv_watchdog_tripped() ? 1 : 0;   /* ServerHangWatchdog's System.exit(1) */
+    sv_remote_stop();
     sv_log("Stopping the server");
     sv_lan_stop();
     /* MinecraftServer.stopServer: kicks everyone (saving their playerdata), closes the socket, and saves and
@@ -238,7 +242,7 @@ int main(int argc, char **argv) {
      * than joined (a join would wait for a line that may never come) */
     if (console) net_thread_detach(console);
     sv_log("Saving is done");
-    return 0;
+    return exit_code;
 }
 
 #else

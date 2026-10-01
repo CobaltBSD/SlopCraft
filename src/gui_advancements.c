@@ -551,6 +551,9 @@ static int toast_used[5];
 static ToastInstance toast_queue[64];
 static int toast_head, toast_count;
 
+/* NetHooks.advancement_toast: the toast ClientAdvancementManager.read raises for a completed advancement */
+void gui_advancement_toast_hook(Game *g, struct Advancement *a) { (void)g; toasts_add_advancement(a); }
+
 void toasts_add_advancement(const Advancement *a) {
     if (!a || toast_count == 64) return;
     ToastInstance *t = &toast_queue[(toast_head + toast_count++) % 64];

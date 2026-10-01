@@ -100,6 +100,7 @@ void assets_shutdown(void) {
 
 const char *assets_root(void) { return A.root; }
 const char *assets_game_dir(void) { return A.game_dir; }
+void assets_set_game_dir(const char *dir) { if (dir && *dir) snprintf(A.game_dir, sizeof A.game_dir, "%s", dir); }
 
 
 /* ================================================================== resource packs

@@ -401,6 +401,7 @@ typedef struct Server {
     struct NetThread *thread;
     volatile int thread_stop;
     volatile int pause_request;
+    int client_difficulty, client_difficulty_locked, client_difficulty_known;   /* server_set_client_difficulty */
     volatile int publish_request;   /* 0 none, 1 "any free port", else the port shareToLAN asked for */
     volatile int perm_refresh;      /* the world's allowCommands changed: re-send everybody's permission level */
     /* MinecraftServer.tick's autosave, for a split world: the client's Game fields are the client's, and the
@@ -409,6 +410,7 @@ typedef struct Server {
     int stopping;
     Game *g;                   /* the client (integrated) or the headless stand-in (dedicated) */
     char data_dir[1024];       /* MinecraftServer.getDataDirectory: where server.properties / ops.json live */
+    char props_path[1200];     /* PropertyManager.getPropertiesFile */
     char world_dir[1100];      /* the save directory of the overworld */
     NetSocket listener;
     int port;
@@ -483,6 +485,11 @@ int  server_is_split(void);                       /* an integrated server runs (
  * port 0 picks a free ephemeral one (HttpUtil.getSuitableLanPort). */
 int  server_publish_split(int port, char *err, size_t errlen);
 void server_set_paused(int paused);               /* IntegratedServer.tick: only the network runs while paused */
+/* IntegratedServer.tick's difficulty sync: the client's WorldClient difficulty and lock, recorded every client tick
+ * and applied by the server's tick (setDifficultyForAllWorlds / the lock) */
+void server_set_client_difficulty(int difficulty, int locked);
+/* MinecraftServer.setDifficultyForAllWorlds: every world, hardcore ones held at hard, and SPacketServerDifficulty to all */
+void server_set_difficulty_for_all_worlds(int difficulty);
 /* The server's own thread, which is the default (--no-server-thread / SC_SERVER_THREAD=0 turns it off). Started
  * once the host's loopback connection has been accepted, stopped (and joined) before anything the thread owns is
  * taken apart. Without it the tick runs from game.c's run_tick, between server_tick_pre and server_tick_post. */
@@ -522,6 +529,19 @@ void sv_disconnect_tr(ServerConn *c, const char *key);        /* TextComponentTr
 int  sv_send(ServerConn *c, int id, const Buf *payload);       /* 0 ok */
 void sv_log(const char *fmt, ...);                             /* "[HH:MM:SS] [Server thread/INFO]: ..." */
 extern void (*g_sv_log_hook)(const char *line);                /* every log line's message as well (tests) */
+void sv_log_thread(const char *thread, const char *level, const char *fmt, ...);   /* "[HH:MM:SS] [<thread>/<level>]: ..." */
+/* server_rcon.c: DedicatedServer's RCON (enable-rcon) and GS4 query (enable-query) listeners, polled from the
+ * dedicated server's loop, and the ServerHangWatchdog thread (max-tick-time) */
+void sv_remote_start(const char *props_path);
+void sv_remote_poll(void);
+void sv_remote_stop(void);
+void sv_watchdog_mark(int64_t now_ms);                         /* MinecraftServer.currentTime, once per loop */
+int  sv_watchdog_tripped(void);                                /* the watchdog called the server crashed: exit 1 */
+/* server.properties keys outside the fixed table (rcon.port, rcon.password, query.port, ...) */
+const char *sv_props_extra_get(const char *key);
+void sv_props_extra_set(const char *key, const char *value);
+void sv_props_save(const ServerProps *p, const char *path);
+int  sv_props_flag(const char *key, int def);                  /* getBooleanProperty for such a key */
 void sv_warn(const char *fmt, ...);
 /* UUID.nameUUIDFromBytes("OfflinePlayer:" + name) */
 void sv_offline_uuid(const char *name, uint8_t out[16]);

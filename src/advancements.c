@@ -718,6 +718,10 @@ typedef struct RecipeBookState {
 
 static AdvProgress PR_local;
 static RecipeBookState BK_local;
+/* the ClientAdvancementManager's list (see adv_client_begin) */
+static uint8_t *CL_known;
+static int CL_known_n, CL_active;
+static void cl_size(void);
 
 static void progress_size(AdvProgress *pr);
 static int  progress_from_json_of(AdvProgress *pr, const char *text);
@@ -1371,8 +1375,10 @@ int adv_visible_list(Advancement ***out) {
     advancements_init();
     Pending *pend = xcalloc((size_t)(R.count + 1), sizeof(Pending));
     int n = 0;
+    cl_size();
     for (int i = 0; i < R.count; i++) {
-        if (!adv_is_visible(R.list[i])) continue;
+        /* a connected client shows what the server sent it; otherwise what PlayerAdvancements would send */
+        if (CL_active ? !CL_known[i] : !adv_is_visible(R.list[i])) continue;
         pend[n].a = R.list[i];
         pend[n].order = i;
         n++;
@@ -1424,6 +1430,128 @@ void adv_reset_progress(void) {
     advancements_init();
     progress_clear(&PR_local);
     book_clear(&BK_local);
+}
+
+/* ================================================================== ClientAdvancementManager
+ * What a client connected to a server has: the AdvancementList the server's SPacketAdvancementInfo built (the
+ * advancements that player may see, plus any the server has that the jar does not - a world's data/advancements),
+ * and the progress of each as last sent, which replaces rather than merges. CL_known flags registry entries that
+ * are in the list; an advancement only the server has is added to the registry (this process runs no server of
+ * its own while connected to another), with its DisplayInfo from the packet. */
+static void cl_size(void) {
+    if (CL_known_n >= R.count) return;
+    CL_known = xrealloc(CL_known, (size_t)R.count + 1);
+    memset(CL_known + CL_known_n, 0, (size_t)(R.count - CL_known_n) + 1);
+    CL_known_n = R.count;
+}
+
+static int registry_index(const Advancement *a) {
+    for (int i = 0; i < R.count; i++) if (R.list[i] == a) return i;
+    return -1;
+}
+
+void adv_client_begin(int first_sync) {
+    advancements_init();
+    cl_size();
+    if (first_sync || !CL_active) memset(CL_known, 0, (size_t)CL_known_n);
+    CL_active = 1;
+}
+
+void adv_client_end(void) { CL_active = 0; }
+
+int adv_client_known(const char *id) {
+    Advancement *a = adv_get(id);
+    int i = a ? registry_index(a) : -1;
+    cl_size();
+    return i >= 0 && CL_active && CL_known[i];
+}
+
+Advancement *adv_client_define(const AdvClientDef *d) {
+    advancements_init();
+    Advancement *parent = d->parent ? adv_get(d->parent) : NULL;
+    if (d->parent && (!parent || !adv_client_known(d->parent))) return NULL;   /* resolveParent: not yet */
+    Advancement *a = adv_get(d->id);
+    if (!a) {
+        /* one the jar does not have: built from the packet (Advancement.Builder.readFrom) */
+        a = xcalloc(1, sizeof *a);
+        snprintf(a->id, sizeof a->id, "%s%s", strchr(d->id, ':') ? "" : "minecraft:", d->id);
+        a->parent = parent;
+        a->has_display = d->has_display;
+        if (d->has_display) {
+            a->icon = d->icon;
+            a->title = json_parse(d->title_json ? d->title_json : "\"\"");
+            a->description = json_parse(d->description_json ? d->description_json : "\"\"");
+            a->frame = d->frame >= 0 && d->frame <= 2 ? (AdvFrame)d->frame : FRAME_TASK;
+            a->show_toast = (d->flags & 2) != 0;
+            a->announce_to_chat = 0;           /* DisplayInfo.read: announceToChat is not on the wire */
+            a->hidden = (d->flags & 4) != 0;
+            if ((d->flags & 1) && d->background) {
+                const char *bg = strchr(d->background, ':') ? strchr(d->background, ':') + 1 : d->background;
+                snprintf(a->background, sizeof a->background, "%s", bg);
+            }
+            a->x = d->x;
+            a->y = d->y;
+        }
+        a->criteria_count = d->criteria_count;
+        a->criteria = xcalloc((size_t)(d->criteria_count + 1), sizeof(AdvCriterion));
+        for (int k = 0; k < d->criteria_count; k++) {
+            a->criteria[k].name = xstrdup(d->criteria[k]);
+            a->criteria[k].trigger = TRIG_IMPOSSIBLE;
+        }
+        a->requirement_count = d->requirement_count;
+        a->requirements = xcalloc((size_t)(d->requirement_count + 1), sizeof(int *));
+        a->requirement_len = xcalloc((size_t)(d->requirement_count + 1), sizeof(int));
+        for (int g = 0; g < d->requirement_count; g++) {
+            a->requirements[g] = xcalloc((size_t)(d->requirement_len[g] + 1), sizeof(int));
+            for (int k = 0; k < d->requirement_len[g]; k++) {
+                int ci = criterion_index(a, d->requirements[g][k]);
+                if (ci >= 0) a->requirements[g][a->requirement_len[g]++] = ci;
+            }
+        }
+        if (parent) add_child(parent, a);
+        else {
+            R.roots = xrealloc(R.roots, sizeof(Advancement *) * (size_t)(R.root_count + 1));
+            R.roots[R.root_count++] = a;
+        }
+        strmap_put(&R.by_id, a->id, a);
+        R.list = xrealloc(R.list, sizeof(Advancement *) * (size_t)(R.count + 1));
+        R.list[R.count++] = a;
+        a->crit_base = R.criterion_count;
+        R.criterion_count += a->criteria_count;
+    } else {
+        stack_free((ItemStack *)&d->icon);
+    }
+    cl_size();
+    int i = registry_index(a);
+    if (i >= 0) CL_known[i] = 1;
+    return a;
+}
+
+static void cl_forget(Advancement *a) {
+    for (int k = 0; k < a->child_count; k++) cl_forget(a->children[k]);
+    int i = registry_index(a);
+    if (i >= 0 && i < CL_known_n && CL_known[i]) {
+        CL_known[i] = 0;
+        log_info("Forgot about advancement %s", a->id);
+    }
+}
+
+void adv_client_remove(const char *id) {
+    Advancement *a = adv_get(id);
+    if (!a || !adv_client_known(id)) { log_warn("Told to remove advancement %s but I don't know what that is", id); return; }
+    cl_forget(a);
+}
+
+void adv_client_set_progress(Advancement *a, const char *const *names, const int64_t *times, int n) {
+    if (!a) return;
+    progress_size(&PR_local);
+    for (int ci = 0; ci < a->criteria_count; ci++) { CRIT(&PR_local, a, ci) = 0; CRIT_TIME(&PR_local, a, ci) = 0; }
+    for (int k = 0; k < n; k++) {
+        int ci = criterion_index(a, names[k]);
+        if (ci < 0) continue;
+        CRIT(&PR_local, a, ci) = 1;
+        CRIT_TIME(&PR_local, a, ci) = times[k];
+    }
 }
 
 /* ServerProgress teardown (server_players.c) */
@@ -1526,15 +1654,36 @@ static char *adv_progress_to_json_of(AdvProgress *pr) {
     SBuf b = {0};
     int first = 1;
     sb_str(&b, "{");
+    /* PlayerAdvancements.save: a HashMap<ResourceLocation, AdvancementProgress> of the advancements with progress,
+     * written by Gson in that map's order (ResourceLocation.hashCode = 31 * namespace + path); the entries go in
+     * in the order of the progress LinkedHashMap, taken here as registry order (it only decides ties in a bucket) */
+    Advancement **with = xcalloc((size_t)R.count + 1, sizeof(Advancement *));
+    int32_t *hash = xcalloc((size_t)R.count + 1, sizeof(int32_t));
+    int *perm = xcalloc((size_t)R.count + 1, sizeof(int));
+    int nw = 0;
     for (int i = 0; i < R.count; i++) {
         Advancement *a = R.list[i];
         if (!has_progress(pr, a)) continue;
+        const char *colon = strchr(a->id, ':');
+        hash[nw] = colon ? (int32_t)(31u * (uint32_t)java_hash(a->id, (size_t)(colon - a->id)) + (uint32_t)java_hash(colon + 1, strlen(colon + 1)))
+                         : (int32_t)(31u * (uint32_t)java_hash("minecraft", 9) + (uint32_t)java_hash(a->id, strlen(a->id)));
+        with[nw++] = a;
+    }
+    java_hashmap_order(hash, nw, perm);
+    for (int wi = 0; wi < nw; wi++) {
+        Advancement *a = with[perm[wi]];
         sb_str(&b, first ? "\n  " : ",\n  ");
         first = 0;
         sb_json_str(&b, a->id);
         sb_str(&b, ": {\n    \"criteria\": {");
         int cf = 1;
-        for (int k = 0; k < a->criteria_count; k++) {
+        /* AdvancementProgress.criteria: a HashMap<String, CriterionProgress> holding every criterion */
+        int32_t *ch = xcalloc((size_t)a->criteria_count + 1, sizeof(int32_t));
+        int *cp = xcalloc((size_t)a->criteria_count + 1, sizeof(int));
+        for (int k = 0; k < a->criteria_count; k++) ch[k] = java_string_hash(a->criteria[k].name);
+        java_hashmap_order(ch, a->criteria_count, cp);
+        for (int kk = 0; kk < a->criteria_count; kk++) {
+            int k = cp[kk];
             if (!CRIT(pr, a, k)) continue;
             char date[64];
             adv_format_date(CRIT_TIME(pr, a, k), date, sizeof date);
@@ -1544,11 +1693,13 @@ static char *adv_progress_to_json_of(AdvProgress *pr) {
             sb_str(&b, ": ");
             sb_json_str(&b, date);
         }
+        free(ch); free(cp);
         sb_str(&b, "\n    },\n    \"done\": ");
         sb_str(&b, is_done(pr, a) ? "true" : "false");
         sb_str(&b, "\n  }");
     }
     sb_str(&b, first ? "}" : "\n}");
+    free(with); free(hash); free(perm);
     return b.data;
 }
 

@@ -12,6 +12,7 @@ int  assets_init(const char *root);
 void assets_shutdown(void);
 const char *assets_root(void);
 const char *assets_game_dir(void);     /* <root>/1.12.2 : saves, options.txt, screenshots */
+void assets_set_game_dir(const char *dir);   /* --gamedir (Minecraft.gameDir) */
 
 /* Loads a resource by ResourceLocation-style path relative to "assets/<namespace>/":
  *   assets_load("minecraft", "textures/blocks/stone.png", &len)

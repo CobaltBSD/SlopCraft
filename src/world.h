@@ -34,6 +34,7 @@ typedef struct Chunk {
     int32_t precipitation_height[256];
     int height_map_min;
     uint8_t terrain_populated, light_populated, is_modified, loaded;
+    uint8_t ticked;                         /* Chunk.ticked: onTick has run once (PlayerChunkMap.getChunkIterator) */
     uint8_t has_live_entities;              /* set by the save pass: this chunk currently holds entities */
     uint8_t entities_detached;              /* the live entities have left the world; entities_nbt is the record */
     uint8_t mod_ores_pending;               /* populated, but the Lua mods' ores are still to come (mods.c) */
@@ -156,6 +157,7 @@ struct World {
     struct BlockEventData *block_events[2];
     int block_event_count[2], block_event_cap[2], block_event_index;
     WorldBorder border;     /* World.worldBorder: read it through world_border() */
+    int update_entity_tick; /* WorldServer.updateEntityTick: ticks since the last player left (server_net.c) */
 };
 
 /* ------------------------------------------------------------------ the world border (WorldBorder, world.c) */
@@ -195,6 +197,8 @@ int    world_border_allows(World *w, int x, int z);
 
 /* lifecycle */
 World *world_open(const char *save_dir, int dimension);
+/* WorldServerMulti: dimension `dimension` of base's save, with a copy of base's WorldInfo instead of level.dat */
+World *world_open_from(const char *save_dir, int dimension, const World *base);
 /* A world's block numbering (FML's id map in level.dat, see world.c): a chunk's NBT from the world's numbers into the
  * engine's as it loads, and back as it saves; one engine id as the world numbers it. world_add_mod_list_hook adds a
  * source of FML's ModList entries ({ModId, ModVersion} compounds appended to the list), at most four. */
@@ -311,6 +315,11 @@ void   world_chunk_set_skylight_updated(World *w, Chunk *c);
 void   world_chunk_enqueue_relight_checks(World *w, Chunk *c);
 /* WorldServer.playerCheckLight: World.checkLight at a random spot within 5 blocks of the player (uses w->rand) */
 void   world_player_check_light(World *w, double px, double py, double pz);
+/* the same at a given player's position without the player draw (the server makes it over its own list) */
+void   world_check_light_near(World *w, double px, double py, double pz);
+/* WorldServer.updateBlocks over a chunk list (PlayerChunkMap.getChunkIterator's order): per chunk the relight
+ * step, Chunk.onTick, the thunder roll, the ice and snow column and the random ticks; a debug world only ticks */
+void   world_update_blocks_chunks(World *w, Chunk **chunks, int n);
 /* Pins a chunk against unloading while an off-thread mesh build reads it (see chunk_release in world.c). Both calls
  * are made by the game thread: +1 when a build is queued, -1 when its result is collected. */
 void   world_chunk_render_ref(Chunk *c, int delta);
@@ -357,6 +366,9 @@ void   world_send_queued_block_events(World *w);   /* WorldServer.sendQueuedBloc
 /* WorldServer.fireBlockEvent's SPacketBlockAction: called for every queued event the block accepted (the server
  * installs it; NULL otherwise) */
 extern void (*g_block_event_hook)(World *w, int x, int y, int z, int block, int id, int param);
+/* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler: SPacketBlockBreakAnim to the other players within
+ * 32 blocks. Returns 1 when w is a world the server owns (the server installs it; NULL otherwise). */
+extern int (*g_block_break_progress_hook)(World *w, int breaker, int x, int y, int z, int progress);
 
 /* redstone helpers (World.isBlockPowered etc.) */
 int    world_get_strong_power(World *w, int x, int y, int z, Facing f);
@@ -369,6 +381,7 @@ int    world_get_indirect_power(World *w, int x, int y, int z);
 /* collision / ray tracing */
 void   world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out);
 int    world_collides_with_any(World *w, Entity *e, AABB area);
+int    world_check_block_collision(World *w, AABB bb);   /* World.checkBlockCollision: anything not air */
 int    world_contains_material(World *w, AABB area, const Material *m);
 int    world_is_material_in_bb(World *w, AABB area, const Material *m);
 int    world_is_flammable_within(World *w, AABB area);

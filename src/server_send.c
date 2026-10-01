@@ -443,6 +443,30 @@ static void sv_event_particle(void *ctx, World *w, int type, double x, double y,
         sv_prev_events.spawn_particle(ctx, w, type, x, y, z, vx, vy, vz, param);
 }
 
+/* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler.sendBlockBreakProgress: every player of the world
+ * but the breaker itself, closer than 32 blocks (from its feet), gets SPacketBlockBreakAnim. progress goes out
+ * as one byte, so -1 (and anything past 9) reaches the client as a value that removes the cracks. */
+void sv_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress) {
+    if (!sv_owns_world(w)) return;
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp->c || !sp->p || sp->p->e.world != w || sp->p->e.id == breaker) continue;
+        double dx = (double)x - sp->p->e.posX, dy = (double)y - sp->p->e.posY, dz = (double)z - sp->p->e.posZ;
+        if (!(dx * dx + dy * dy + dz * dz < 1024.0)) continue;
+        Buf b = {0};
+        pw_varint(&b, breaker);
+        pw_position(&b, x, y, z);
+        pw_u8(&b, progress & 0xFF);
+        sv_pkt(sp, SP_BLOCK_BREAK_ANIM, &b);
+    }
+}
+
+static int sv_block_break_hook(World *w, int breaker, int x, int y, int z, int progress) {
+    if (!sv_owns_world(w)) return 0;
+    sv_send_block_break_progress(w, breaker, x, y, z, progress);
+    return 1;
+}
+
 /* WorldServer.setEntityState for the statuses the damage code raises (entity.c, entity_status_broadcast) */
 static void sv_status_hook(Entity *e, int status) {
     if (sv_owns_world(e->world)) sv_entity_status(e, status);
@@ -530,6 +554,16 @@ static void sv_open_sign_hook(void *ctx, Player *p, int x, int y, int z) {
     if (sv_prev_open_sign) sv_prev_open_sign(ctx, p, x, y, z);
 }
 
+/* EntityPlayerMP.onCriticalHit / onEnchantmentCritical */
+static void sv_critical_hook(Entity *attacker, Entity *target, int magic) {
+    if (!attacker || !target || !sv_owns_world(attacker->world)) return;
+    Buf b = {0};
+    pw_varint(&b, target->id);
+    pw_u8(&b, magic ? 5 : 4);
+    sv_track_send_to_tracking(attacker, SP_ANIMATION, &b, 1);
+    buf_free(&b);
+}
+
 void sv_event_hooks_install(void) {
     if (g_client_hooks.open_sign_editor != sv_open_sign_hook) {
         sv_prev_open_sign = g_client_hooks.open_sign_editor;
@@ -537,7 +571,9 @@ void sv_event_hooks_install(void) {
     }
     if (g_event_hooks.play_sound == sv_event_sound) return;
     g_entity_status_hook = sv_status_hook;
+    g_critical_hit_hook = sv_critical_hook;
     g_block_event_hook = sv_block_event_hook;
+    g_block_break_progress_hook = sv_block_break_hook;
     g_explosion_hook = sv_explosion_hook;
     g_cooldown_hook = sv_cooldown_hook;
     sv_prev_events = g_event_hooks;
@@ -550,7 +586,9 @@ void sv_event_hooks_remove(void) {
     if (g_client_hooks.open_sign_editor == sv_open_sign_hook) g_client_hooks.open_sign_editor = sv_prev_open_sign;
     if (g_event_hooks.play_sound != sv_event_sound) return;
     g_entity_status_hook = NULL;
+    g_critical_hit_hook = NULL;
     g_block_event_hook = NULL;
+    g_block_break_progress_hook = NULL;
     g_explosion_hook = NULL;
     g_cooldown_hook = NULL;
     g_event_hooks = sv_prev_events;

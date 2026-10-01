@@ -670,6 +670,7 @@ typedef struct Sender {
     Nbt *stats_holder;     /* CommandResultStats owner when it is not the sender entity (command block, sign) */
     int no_stats;          /* setCommandStat does nothing (FunctionManager's game loop sender) */
     int is_console;        /* MinecraftServer itself: sendMessage goes to the server log, not to a chat window */
+    Buf *rcon;             /* RConConsoleSource: sendMessage appends getUnformattedText to its buffer */
     ServerPlayer *remote;  /* an EntityPlayerMP on the other end of a connection: sendMessage is an SPacketChat */
 } Sender;
 
@@ -781,6 +782,7 @@ static const char *strip_codes(const char *text, char *out, size_t n) {
  * dedicated server's console sender writes it to the server log. */
 static void sender_message(Sender *s, const char *style, const char *text) {
     if (!s->feedback) return;
+    if (s->rcon) { buf_push(s->rcon, text, strlen(text)); return; }
     if (s->is_console) {
         char plain[1024];
         char joined[1024];
@@ -824,7 +826,7 @@ static void say_tr(Sender *s, const char *style, const char *key, int n, ...) {
 /* the local player's sendMessage (reaches the chat even from a muted wrapper, like EntityPlayerMP.sendMessage) */
 static void player_say(Sender *s, const char *style, const char *text) {
     if (s->remote) { char j[1024]; snprintf(j, sizeof j, "%s%s", style, text); sv_send_chat_text(s->remote, j, 1); return; }
-    if (s->is_console) { sender_message(s, style, text); return; }
+    if (s->is_console || s->rcon) { sender_message(s, style, text); return; }
     game_chat(s->g, "%s%s", style, text);
 }
 
@@ -837,7 +839,7 @@ static void send_to_player(Sender *s, Player *p, const char *style, const char *
     snprintf(line, sizeof line, "%s%s", style, text);
     ServerPlayer *sp = g_server.running && p ? sv_player_of(&p->e) : NULL;
     if (sp) { sv_send_chat_text(sp, line, 1); return; }
-    if (s->is_console) { sender_message(s, style, text); return; }
+    if (s->is_console || s->rcon) { sender_message(s, style, text); return; }
     game_chat(s->g, "%s", line);
 }
 
@@ -995,19 +997,29 @@ static void notify(X *x, int flags, const char *key, int n, ...) {
     /* ServerCommandManager.notifyListener: every *other* operator connected to the server sees the same gray
      * italic chat.type.admin line. Nothing runs here in single player - g_server.running is only set once a world
      * is shared to LAN or the dedicated server is up. */
-    if (g_server.running && rule_bool(s->w, "sendCommandFeedback")) {
+    /* the sender's sendCommandFeedback(): MinecraftServer's is the rule, RConConsoleSource's is always true */
+    int op_feedback = s->rcon ? 1 : rule_bool(s->w, "sendCommandFeedback");
+    if (g_server.running && op_feedback) {
         ServerPlayer *from = s->entity ? sv_player_of(s->entity) : NULL;
         char line[1200];
         snprintf(line, sizeof line, SECT "7" SECT "o%s", i18n_fmt("chat.type.admin", sender_name(s), msg));
         for (int i = 0; i < g_server.player_count; i++) {
             ServerPlayer *sp = g_server.players[i];
             if (sp == from || !sp->c || sp->perm_level < 1) continue;
+            /* the console and RCON only while broadcast-console-to-ops / broadcast-rcon-to-ops say so (asked per
+             * operator, as vanilla asks - which is when a missing key gets written into server.properties) */
+            if (s->rcon && !sv_props_flag("broadcast-rcon-to-ops", 1)) continue;
+            if (s->is_console && !sv_props_flag("broadcast-console-to-ops", 1)) continue;
             sv_send_chat_text(sp, line, 1);   /* ChatType.SYSTEM */
         }
     }
-    if (rule_bool(s->w, "logAdminCommands")) log_info("[%s: %s]", sender_name(s), msg);
+    /* "sender != server": the console's own commands are not logged a second time as "[Server: ...]" */
+    if (!s->is_console && rule_bool(s->w, "logAdminCommands")) {
+        if (g_server.dedicated) sv_log("[%s: %s]", sender_name(s), msg);
+        else log_info("[%s: %s]", sender_name(s), msg);
+    }
     int feedback = s->is_logic ? s->track_output : rule_bool(s->w, "sendCommandFeedback");
-    if (!(flags & 1) && feedback) say_raw(s, msg);
+    if ((!(flags & 1) && feedback) || s->is_console) say_raw(s, msg);
 }
 
 static const char *get_entity_name(X *x, const char *s);
@@ -2290,8 +2302,12 @@ static void c_difficulty(X *x, int argc, char **argv) {
     else if (str_ieq(a, "normal") || str_ieq(a, "n")) d = 2;
     else if (str_ieq(a, "hard") || str_ieq(a, "h")) d = 3;
     else d = p_int_b(x, a, 0, 3);
-    World *w = x->s->w;
-    w->info.difficulty = w->info.hardcore ? 3 : d;
+    /* MinecraftServer.setDifficultyForAllWorlds: every world the server has, and SPacketServerDifficulty to all */
+    if (server_overworld()) server_set_difficulty_for_all_worlds(d);
+    else {
+        World *w = x->s->w;
+        w->info.difficulty = w->info.hardcore ? 3 : d;
+    }
     notify(x, 0, "commands.difficulty.success", 1, i18n(KEYS[d]));
 }
 
@@ -5595,6 +5611,30 @@ int commands_execute_console_in(Game *g, World *w, const char *line) {
     memcpy(g_last_stats, s.stats, sizeof g_last_stats);
     sb_sync_client();
     return g_last_success;
+}
+
+/* DedicatedServer.handleRConCommand: RConConsoleSource ("Rcon", every permission, sendCommandFeedback true) runs
+ * the line; what it was sent comes back in *out (malloc'd, the unformatted texts run together) */
+int commands_execute_rcon(Game *g, World *w, const char *line, char **out) {
+    *out = NULL;
+    if (!g || !w || !line) return 0;
+    commands_init();
+    Buf b = {0};
+    Sender s;
+    memset(&s, 0, sizeof s);
+    s.g = g;
+    s.w = w;
+    s.name = "Rcon";
+    s.perm = 4;
+    s.feedback = 1;
+    s.broadcast = 0;
+    s.rcon = &b;
+    int n = run_line(&s, line[0] == '/' ? line + 1 : line);
+    sb_sync_client();
+    uint8_t z = 0;
+    buf_push(&b, &z, 1);
+    *out = (char *)b.data;
+    return n;
 }
 
 /* NetHandlerPlayServer.processChatMessage's command branch: the sender is that EntityPlayerMP, at its own

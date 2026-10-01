@@ -1274,7 +1274,7 @@ void rw_draw_selection(World *w, Player *p, const RayHit *hit, float partial) {
     if (!draw_block_outline(w, p, hit)) return;
     BState s = world_get_state(w, hit->x, hit->y, hit->z);
     const Block *b = bs_block(s);
-    if (b->material == &MAT_AIR) return;
+    if (b->material == &MAT_AIR || !wb_contains_block(world_border(w), hit->x, hit->z)) return;   /* and inside the border */
     BState actual = b->cls->actual_state(b, s, w, hit->x, hit->y, hit->z);
     const Block *ab = bs_block(actual);
     /* Block.getSelectedBoundingBox ([blocks] selected_box: bounding_box except BlockCactus) */

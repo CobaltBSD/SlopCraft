@@ -519,14 +519,11 @@ blocks movement or is a liquid, cached per column like \java{Chunk.getPrecipitat
 \noindent Temperatures are \java{Biome.getTemperature(pos)}, which above $y = 64$ subtracts
 $(4\,n + y - 64)\cdot0.05/30$ with the per-column temperature noise $n$ (Chapter~\ref{ch:worldgen}).
 
-\begin{deviation}{random tick area}
-Vanilla random-ticks the chunks that a non-spectator player is within 128 blocks of (measured to the chunk centre),
-plus chunks that have never been ticked. Here the area is the $17\times17$-chunk square around the player, so chunks
-near its corners (up to about 180 blocks away) receive random ticks, lightning, ice and snow that vanilla would not
-give them, and the order in which chunks are visited, and therefore how the update LCG is consumed, differs. This
-applies to the random ticks and the weather only: the two light passes of Section~\ref{sec:blk-lightpasses} run for
-every loaded chunk, at any distance, as vanilla's chunk iterator gives them.
-\end{deviation}
+The chunks that get random ticks, lightning, ice and snow are the server's: \java{PlayerChunkMap.getChunkIterator}
+yields every chunk of the chunk map once, those a non-spectator player is within 128 blocks of (measured to the
+chunk centre) plus chunks that have never been ticked, skipping a chunk whose light is not yet populated, in the
+map's order, which is the order the update LCG is consumed in. The light check at a random player comes first, as
+\java{WorldServer.updateBlocks} has it.
 
 \subsection{Block events}
 
@@ -1377,7 +1374,8 @@ collision is the union of the carried shape at the current and previous progress
 extended shape is added. Breaking a moving block drops what it carries.
 
 \begin{deviation}{piston edge cases}
-Spectators and marker armour stands are pushed and launched by slime (vanilla excludes both), and a moving block pushes at most
+A piston checks the world border as vanilla does and pushes nothing out of it. Spectators
+and marker armour stands are pushed and launched by slime (vanilla excludes both), and a moving block pushes at most
 128 entities.
 \end{deviation}
 

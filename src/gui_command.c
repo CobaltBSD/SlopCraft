@@ -160,9 +160,9 @@ static void cmd_init(Screen *s, Game *g) {
     d->output.enabled = 0;
     textfield_set(&d->output, "-");
     for (int i = 0; i < d->buttons.n; i++) if (d->buttons.b[i].id != 1) d->buttons.b[i].enabled = 0;
-    /* the tile data answers the open right away in single player (SPacketUpdateTileEntity type 2 -> updateGui); a
-     * re-init after a resize starts empty again, like vanilla */
-    if (d->first_init) { d->first_init = 0; cmd_update_gui(d, g); }
+    /* updateGui runs when the server's SPacketUpdateTileEntity 2 arrives (gui_command_block_updated); a world
+     * nobody serves (a test's own) has its data already. A re-init after a resize starts empty again, like vanilla */
+    if (d->first_init) { d->first_init = 0; if (!net_active()) cmd_update_gui(d, g); }
 }
 
 static void cmd_tick(Screen *s, Game *g) {
@@ -344,6 +344,14 @@ static const ScreenClass COMMAND_BLOCK_CLASS = {"GuiCommandBlock", cmd_init, cmd
                                                 NULL, NULL, NULL, generic_free, 1};
 static const ScreenClass COMMAND_MINECART_CLASS = {"GuiEditCommandBlockMinecart", cmd_init, cmd_draw, cmd_tick, cmd_key,
                                                    cmd_mouse_down, NULL, NULL, NULL, generic_free, 1};
+
+/* NetHandlerPlayClient.handleUpdateTileEntity: a command block's packet with GuiCommandBlock open runs updateGui */
+void gui_command_block_updated(Game *g, int x, int y, int z) {
+    Screen *s = g ? g->screen : NULL;
+    if (!s || s->cls != &COMMAND_BLOCK_CLASS) return;
+    CmdData *d = s->data;
+    if (d->x == x && d->y == y && d->z == z) cmd_update_gui(d, g);
+}
 
 Screen *screen_command_block(int x, int y, int z) {
     CmdData *d = xcalloc(1, sizeof *d);

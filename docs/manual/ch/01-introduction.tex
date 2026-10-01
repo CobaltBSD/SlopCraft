@@ -53,7 +53,8 @@ Three kinds of departure recur, and it is worth naming them once:
   \item \textbf{Client-only scope.} Vanilla's single-player runs a full integrated server. Here the same logic runs
         in-process without the server/client split, so anything that exists only to serialise state between the two
         halves has no counterpart.
-  \item \textbf{Online services.} Skins, Realms, authentication and resource-pack downloads are not implemented.
+  \item \textbf{Online services.} Skins, Realms and authentication are not implemented. (A server's resource
+        pack is downloaded, over http or https, from wherever the server says.)
 \end{enumerate}
 
 \section{Licence}

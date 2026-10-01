@@ -853,9 +853,14 @@ static int portal_side(const Block *b, BState s, World *w, int x, int y, int z, 
     return zs && (side == FACE_NORTH || side == FACE_SOUTH);
 }
 
+/* BlockPortal / BlockEndPortal.onEntityCollidedWithBlock: !isRiding() && !isBeingRidden() && isNonBoss() */
+static int portal_takes(const Entity *e) {
+    return !e->riding && e->passenger_count == 0 && !(e->type && (e->type->flags & ETF_BOSS));
+}
+
 static void portal_collision(const Block *b, World *w, int x, int y, int z, BState s, Entity *e) {
     UNUSED(b, w, s);
-    entity_set_portal(e, x, y, z);   /* riding / boss checks are left to entity_set_portal */
+    if (portal_takes(e)) entity_set_portal(e, x, y, z);
 }
 
 static void portal_display_tick(const Block *b, BState s, World *w, int x, int y, int z, JRandom *r) {
@@ -914,7 +919,8 @@ static int end_portal_side(const Block *b, BState s, World *w, int x, int y, int
 }
 static void end_portal_collision(const Block *b, World *w, int x, int y, int z, BState s, Entity *e) {
     if (w->is_remote) return;
-    if (aabb_intersects(e->bb, aabb_offset(b->cls->bounding_box(b, s, w, x, y, z), x, y, z))) entity_change_dimension(e, 1);
+    if (portal_takes(e) && aabb_intersects(e->bb, aabb_offset(b->cls->bounding_box(b, s, w, x, y, z), x, y, z)))
+        entity_change_dimension(e, 1);
 }
 static void end_portal_display_tick(const Block *b, BState s, World *w, int x, int y, int z, JRandom *r) {
     UNUSED(b, s);

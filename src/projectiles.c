@@ -43,6 +43,23 @@ typedef struct {
 
 static int is_arrow_type(const Entity *e) { return e->kind == ENT_ARROW; }
 
+void server_player_game_state(Entity *e, int reason, float value);   /* server_players.c (SPacketChangeGameState) */
+
+/* EnchantmentHelper.applyArthropodEnchantments(shooter, target): every Bane of Arthropods on the shooter's
+ * equipment (main hand, off hand, then the armour, getEquipmentAndArmor's order) slows an arthropod it hit for
+ * 20 + rand(10 * level) ticks at level IV, the duration drawn from the shooter's Random */
+static void arrow_apply_arthropod(Entity *shooter, Entity *t) {
+    if (!t->type || !entity_is_living(t)) return;
+    const EntityVT *tvt = entity_vt(t);
+    if (!tvt->creature_attribute || tvt->creature_attribute(t) != CREATURE_ARTHROPOD) return;
+    static const int SLOTS[6] = {EQ_MAINHAND, EQ_OFFHAND, EQ_FEET, EQ_LEGS, EQ_CHEST, EQ_HEAD};
+    for (int i = 0; i < 6; i++) {
+        const ItemStack *st = living_slot(shooter, SLOTS[i]);
+        int bane = st ? ench_level(st, 18) : 0;
+        if (bane > 0) entity_add_potion(t, EFF_SLOWNESS, 20 + jr_next_int_n(&shooter->rand, 10 * bane), 3, 0, 1);
+    }
+}
+
 /* the Forge layer: a projectile of vanilla's a mod's code made and shot (a tower ghast's fireball) is its shooter's */
 void projectile_set_shooter(Entity *e, Entity *shooter) {
     if (!e || !e->data || !e->type || !(e->type->flags & ETF_PROJECTILE) || e->type->data_size != sizeof(ProjData)) return;
@@ -381,8 +398,14 @@ static void arrow_on_hit(Entity *e, RayHit *h) {
                         entity_add_velocity(t, e->motionX * (double)d->knockback * (double)0.6f / (double)f1, 0.1,
                                             e->motionZ * (double)d->knockback * (double)0.6f / (double)f1);
                 }
-                if (shooter && entity_is_living(shooter)) combat_apply_thorns(t, shooter);
+                if (shooter && entity_is_living(shooter)) {
+                    combat_apply_thorns(t, shooter);
+                    arrow_apply_arthropod(shooter, t);
+                }
                 arrow_hit_living(e, t);
+                /* EntityArrow.onHit: the shooter, when it is an EntityPlayerMP, hears "your arrow hit a player" */
+                if (shooter && t != shooter && t->kind == ENT_PLAYER && shooter->kind == ENT_PLAYER)
+                    server_player_game_state(shooter, 6, 0.0f);
             }
             entity_play_sound(e, "entity.arrow.hit", 1.0f, 1.2f / (jr_next_float(R(e)) * 0.2f + 0.9f));
             if (!entity_is_type(t, "enderman")) entity_set_dead(e);
@@ -1106,6 +1129,49 @@ static void fireball_tick(Entity *e) {
     e->motionX += d->ax; e->motionY += d->ay; e->motionZ += d->az;
     e->motionX *= (double)f; e->motionY *= (double)f; e->motionZ *= (double)f;
     /* getParticleType: DRAGON_BREATH for the dragon fireball, SMOKE_NORMAL otherwise (audit: wither skulls too) */
+    world_spawn_particle(w, entity_is_type(e, "dragon_fireball") ? PT_DRAGON_BREATH : PT_SMOKE_NORMAL, e->posX, e->posY + 0.5, e->posZ, 0, 0, 0, 0);
+    entity_set_position(e, e->posX, e->posY, e->posZ);
+}
+
+/* EntityFireball.accelerationX/Y/Z (EntityTrackerEntry sends them * 8000); 1 when e is a fireball */
+int projectile_fireball_acceleration(Entity *e, double out[3]) {
+    if (!e || !e->data || !e->type || !(e->type->flags & ETF_PROJECTILE) || e->type->data_size != sizeof(ProjData)) return 0;
+    if (!entity_is_type(e, "fireball") && !entity_is_type(e, "small_fireball") && !entity_is_type(e, "dragon_fireball") &&
+        !entity_is_type(e, "wither_skull")) return 0;
+    out[0] = PD(e)->ax; out[1] = PD(e)->ay; out[2] = PD(e)->az;
+    return 1;
+}
+
+/* NetHandlerPlayClient.handleSpawnObject's new EntityFireball(world, x, y, z, speedX / 8000, ...): the constructor
+ * makes the acceleration a tenth of a block per tick along the direction it was handed */
+void projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az) {
+    double a[3];
+    if (!projectile_fireball_acceleration(e, a)) return;
+    double d0 = (double)(float)sqrt(ax * ax + ay * ay + az * az);   /* MathHelper.sqrt */
+    if (d0 == 0.0) return;
+    ProjData *d = PD(e);
+    d->ax = ax / d0 * 0.1; d->ay = ay / d0 * 0.1; d->az = az / d0 * 0.1;
+}
+
+/* EntityFireball.onUpdate on a WorldClient (world.isRemote lets every fireball through): the flight between two
+ * tracker updates - motion, the acceleration, the drag (0.8 in water, with bubbles), the smoke or dragon's breath
+ * trail - with no impact, which only the server acts on */
+void projectile_fireball_client_tick(Entity *e) {
+    if (!e || !e->data) return;
+    ProjData *d = PD(e);
+    World *w = e->world;
+    d->ticks_in_air++;
+    e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
+    rotate_towards_movement(e, 0.2f);
+    float f = entity_is_type(e, "wither_skull") && entity_get_int(e, "wither_skull.invulnerable", 0) ? 0.73f : 0.95f;
+    if (entity_is_in_water(e)) {
+        for (int i = 0; i < 4; i++)
+            world_spawn_particle(w, PT_WATER_BUBBLE, e->posX - e->motionX * 0.25, e->posY - e->motionY * 0.25, e->posZ - e->motionZ * 0.25,
+                                 e->motionX, e->motionY, e->motionZ, 0);
+        f = 0.8f;
+    }
+    e->motionX += d->ax; e->motionY += d->ay; e->motionZ += d->az;
+    e->motionX *= (double)f; e->motionY *= (double)f; e->motionZ *= (double)f;
     world_spawn_particle(w, entity_is_type(e, "dragon_fireball") ? PT_DRAGON_BREATH : PT_SMOKE_NORMAL, e->posX, e->posY + 0.5, e->posZ, 0, 0, 0, 0);
     entity_set_position(e, e->posX, e->posY, e->posZ);
 }

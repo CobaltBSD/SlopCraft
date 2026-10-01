@@ -4,6 +4,7 @@
 #include "options.h"
 #include "item.h"
 #include "model_entity_passive.h"
+#include "net.h"               /* another player's bed (SPacketUseBed) */
 #include <string.h>
 #include <math.h>
 
@@ -49,9 +50,35 @@ static void set_model_visibilities(LivingRenderer *r, Entity *e) {
     }
 }
 
+/* EntityPlayer.isPlayerSleeping for any player: the local / server player's own state, or another player's from
+ * SPacketUseBed (net_client.c); *bx..*bz get the bed (EntityPlayer.bedLocation) */
+static int player_sleeping_in(Entity *e, int *bx, int *by, int *bz) {
+    Player *p = e->player;
+    if (p) {
+        if (!p->sleeping || p->dead) return 0;
+        *bx = p->bed_x; *by = p->bed_y; *bz = p->bed_z;
+        return 1;
+    }
+    return e->health > 0.0f && net_player_entity_bed(e, bx, by, bz);
+}
+
+/* the bed's facing (Facing), -1 when the block is not a bed */
+static int bed_facing(Entity *e, int bx, int by, int bz) {
+    World *w = e->world ? e->world : g_rm.world;
+    BState bs = w ? world_get_state(w, bx, by, bz) : 0;
+    return w && BS_ID(bs) == 26 ? bs_get(bs, &PROP_HFACING) + 2 : -1;
+}
+
 static void player_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
     double d4 = y;
     if (entity_is_sneaking(e)) d4 -= 0.125;
+    /* RenderPlayer.renderLivingAt: a sleeping player is drawn at its renderOffset (EntityPlayer.setRenderOffsetFor-
+     * Sleep: 1.8 blocks back from the head end of the bed) */
+    int bx, by, bz;
+    if (player_sleeping_in(e, &bx, &by, &bz)) {
+        int f = bed_facing(e, bx, by, bz);
+        if (f >= 0) { x += -1.8 * (double)FACE_DX[f]; z += -1.8 * (double)FACE_DZ[f]; }
+    }
     set_model_visibilities(r, e);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);   /* GlStateManager.Profile.PLAYER_SKIN */
@@ -65,13 +92,11 @@ static void player_pre_render(LivingRenderer *r, Entity *e, float partial) {
 }
 
 static void player_apply_rotations(LivingRenderer *r, Entity *e, float age, float yaw, float partial) {
-    Player *p = e->player;
-    if (p && p->sleeping && !p->dead) {
+    int bx, by, bz;
+    if (player_sleeping_in(e, &bx, &by, &bz)) {
         /* EntityPlayer.getBedOrientationInDegrees */
         float bed = 0.0f;
-        World *w = e->world ? e->world : g_rm.world;
-        int hf = w ? bs_get(world_get_state(w, p->bed_x, p->bed_y, p->bed_z), &PROP_HFACING) : -1;
-        switch (hf < 0 ? -1 : hf + 2) {
+        switch (bed_facing(e, bx, by, bz)) {
         case FACE_SOUTH: bed = 90.0f; break;
         case FACE_WEST: bed = 0.0f; break;
         case FACE_NORTH: bed = 270.0f; break;

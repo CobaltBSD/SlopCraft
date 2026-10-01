@@ -1186,6 +1186,8 @@ static int game_pauses(Game *g) {
 static void run_tick(Game *g) {
     tp_begin();
     server_set_paused(game_pauses(g));
+    /* IntegratedServer.tick reads mc.world.getWorldInfo()'s difficulty and lock every tick */
+    if (net_is_local() && g->world) server_set_client_difficulty(g->world->info.difficulty, g->world->info.difficulty_locked);
     /* the integrated server (server.h): incoming packets and NetHandlerPlayServer.update before the world tick,
      * PlayerChunkMap.tick and the flush after it. Both are no-ops while no world is shared to LAN. */
     server_tick_pre(g);
@@ -1503,8 +1505,7 @@ static void render_frame(Game *g, float partial) {
         if (!g_options.hide_gui || g->screen) {
             rw_render_item_activation(g->scaled_width, g->scaled_height, partial);
             dimension_render_overlay(g, partial);
-            hud_draw(g, partial);
-            net_scoreboard_draw(g);
+            hud_draw(g, partial);   /* GuiIngame.renderGameOverlay, the boss bars and the sidebar included */
             if (key_is_down(&g_options, KB_PLAYERLIST)) net_tab_overlay_draw(g);
             /* RenderGameOverlayEvent.Post(ALL), sc.render.hud */
             if (g_mods_draw_pass_hook) g_mods_draw_pass_hook(MOD_PASS_HUD, partial, g->scaled_width, g->scaled_height);
@@ -2197,6 +2198,7 @@ int main(int argc, char **argv) {
     }
     if (root_arg) snprintf(g->root, sizeof g->root, "%s", root_arg);
     else game_find_root(g->root, sizeof g->root, argv[0]);
+    snprintf(g_http_java_root, sizeof g_http_java_root, "%s", g->root);   /* https: the JRE's cacerts (net_http.c) */
     /* one-time setup: copy the default resources out of the vanilla client jar, then exit */
     if (import_arg) return assets_import_jar(import_arg, g->root) ? 0 : 1;
     if (gamedir_arg) snprintf(g->game_dir, sizeof g->game_dir, "%s", gamedir_arg);
@@ -2227,6 +2229,7 @@ int main(int argc, char **argv) {
     if (!assets_init(g->root))
         fatal("no default resources under %s/resources: import them once with --import-jar <minecraft-1.12.2-client.jar>",
               g->root);
+    assets_set_game_dir(g->game_dir);   /* --gamedir: level:// and server-resource-packs/ live under it */
     startup_mark("assets");
     resourcepacks_init(g);            /* [gui] ResourcePackRepository: the packs selected in options.txt stack on top */
     i18n_load(g_options.lang);        /* LanguageManager first: Minecraft.isUnicode decides the GUI scale */

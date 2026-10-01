@@ -438,6 +438,10 @@ static void info_to_nbt(World *w) {
     nbt_add(d, ver);
     in->player = nbt_get(d, "Player");
     in->game_rules = ensure_game_rules(d);
+    /* every level.dat vanilla writes has SizeOnDisk (WorldInfo.sizeOnDisk, which nothing in 1.12.2 updates) and
+     * DimensionData */
+    if (!nbt_get(d, "SizeOnDisk")) nbt_set_int(d, TAG_LONG, "SizeOnDisk", 0);
+    if (!nbt_get(d, "DimensionData")) nbt_add(d, nbt_new(TAG_COMPOUND, "DimensionData"));
     block_ids_write(w, in->raw);
 }
 
@@ -1858,6 +1862,7 @@ static void chunk_light_retry(World *w, Chunk *c) {
 }
 
 static void chunk_on_tick(World *w, Chunk *c) {
+    c->ticked = 1;
     if (c->needs_sky_recheck && w->has_sky_light) chunk_recheck_gaps(w, c, w->is_remote);
     if (!c->light_populated && c->terrain_populated && w->generator) chunk_light_retry(w, c);
 }
@@ -1865,14 +1870,51 @@ static void chunk_on_tick(World *w, Chunk *c) {
 void world_player_check_light(World *w, double px, double py, double pz) {
     /* playerEntities.get(rand.nextInt(size)): one player, but the draw still happens */
     (void)jr_next_int_n(&w->rand, 1);
+    world_check_light_near(w, px, py, pz);
+}
+
+void world_check_light_near(World *w, double px, double py, double pz) {
     int x = floor_i(px) + jr_next_int_n(&w->rand, 11) - 5;
     int y = floor_i(py) + jr_next_int_n(&w->rand, 11) - 5;
     int z = floor_i(pz) + jr_next_int_n(&w->rand, 11) - 5;
     world_check_light(w, x, y, z);
 }
 
-/* WorldServer.updateBlocks for the chunks around the player: per chunk the thunder roll, then with chance 1/16 the
+/* one chunk of WorldServer.updateBlocks: the relight step, Chunk.onTick, the thunder roll, then with chance 1/16 the
  * ice / snow / fillWithRain column (one update-LCG step), then randomTickSpeed LCG positions per ticking section */
+static void random_tick_chunk(World *w, Chunk *c, int speed, int raining, int thundering) {
+    chunk_enqueue_relight_checks(w, c);     /* "checkNextLight" */
+    chunk_on_tick(w, c);                    /* "tickChunk" */
+    lightning_weather_tick_chunk(w, c, raining, thundering);
+    if (jr_next_int_n(&w->rand, 16) == 0) {   /* "iceandsnow" */
+        w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
+        int r = w->update_lcg >> 2;
+        int x = c->cx * 16 + (r & 15), z = c->cz * 16 + (r >> 8 & 15);
+        int y = world_get_precipitation_height(w, x, z);
+        if (can_block_freeze_no_water(w, x, y - 1, z)) world_set_state(w, x, y - 1, z, block_by_id(ID_ICE)->default_state, SET_DEFAULT);
+        if (raining && can_snow_at(w, x, y, z)) world_set_state(w, x, y, z, block_by_id(ID_SNOW_LAYER)->default_state, SET_DEFAULT);
+        if (raining && gen_biome_can_rain(world_get_biome(w, x, z)) && BS_ID(world_get_state(w, x, y - 1, z)) == ID_CAULDRON)
+            cauldron_fill_with_rain(w, x, y - 1, z);   /* Block.fillWithRain: only BlockCauldron overrides it */
+    }
+    if (speed <= 0) return;
+    for (int si = 0; si < CHUNK_SECTIONS; si++) {
+        ChunkSection *s = c->sections[si];
+        if (!s || !s->tick_ref_count) continue;
+        for (int k = 0; k < speed; k++) {
+            w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
+            int r = w->update_lcg >> 2;
+            int lx = r & 15, lz = r >> 8 & 15, ly = r >> 16 & 15;
+            uint16_t v = s->blocks[(ly << 8) | (lz << 4) | lx];
+            if (!v) continue;
+            BState st = block_state_from_legacy(v >> 4, v & 15);
+            const Block *b = bs_block(st);
+            if (b->flags & BF_TICKS_RANDOMLY)
+                b->cls->random_tick(b, w, c->cx * 16 + lx, s->y_base + ly, c->cz * 16 + lz, st, &w->rand);
+        }
+    }
+}
+
+/* WorldServer.updateBlocks for the chunks around one point (a world nobody serves: the chunks within radius of it) */
 void world_random_ticks(World *w, int pcx, int pcz, int radius) {
     int speed = gamerule_int(w, "randomTickSpeed", 3);
     int raining = (double)w->rain_strength > 0.2;                                  /* World.isRaining */
@@ -1891,37 +1933,20 @@ void world_random_ticks(World *w, int pcx, int pcz, int radius) {
                 }
                 continue;
             }
-            chunk_enqueue_relight_checks(w, c);     /* "checkNextLight" */
-            chunk_on_tick(w, c);                    /* "tickChunk" */
-            lightning_weather_tick_chunk(w, c, raining, thundering);
-            if (jr_next_int_n(&w->rand, 16) == 0) {   /* "iceandsnow" */
-                w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
-                int r = w->update_lcg >> 2;
-                int x = c->cx * 16 + (r & 15), z = c->cz * 16 + (r >> 8 & 15);
-                int y = world_get_precipitation_height(w, x, z);
-                if (can_block_freeze_no_water(w, x, y - 1, z)) world_set_state(w, x, y - 1, z, block_by_id(ID_ICE)->default_state, SET_DEFAULT);
-                if (raining && can_snow_at(w, x, y, z)) world_set_state(w, x, y, z, block_by_id(ID_SNOW_LAYER)->default_state, SET_DEFAULT);
-                if (raining && gen_biome_can_rain(world_get_biome(w, x, z)) && BS_ID(world_get_state(w, x, y - 1, z)) == ID_CAULDRON)
-                    cauldron_fill_with_rain(w, x, y - 1, z);   /* Block.fillWithRain: only BlockCauldron overrides it */
-            }
-            if (speed <= 0) continue;
-            for (int si = 0; si < CHUNK_SECTIONS; si++) {
-                ChunkSection *s = c->sections[si];
-                if (!s || !s->tick_ref_count) continue;
-                for (int k = 0; k < speed; k++) {
-                    w->update_lcg = (int32_t)((uint32_t)w->update_lcg * 3u + 1013904223u);
-                    int r = w->update_lcg >> 2;
-                    int lx = r & 15, lz = r >> 8 & 15, ly = r >> 16 & 15;
-                    uint16_t v = s->blocks[(ly << 8) | (lz << 4) | lx];
-                    if (!v) continue;
-                    BState st = block_state_from_legacy(v >> 4, v & 15);
-                    const Block *b = bs_block(st);
-                    if (b->flags & BF_TICKS_RANDOMLY)
-                        b->cls->random_tick(b, w, c->cx * 16 + lx, s->y_base + ly, c->cz * 16 + lz, st, &w->rand);
-                }
-            }
+            random_tick_chunk(w, c, speed, raining, thundering);
         }
     }
+}
+
+void world_update_blocks_chunks(World *w, Chunk **chunks, int n) {
+    if (!strcmp(w->info.generator_name, "debug_all_block_states")) {
+        for (int i = 0; i < n; i++) chunk_on_tick(w, chunks[i]);
+        return;
+    }
+    int speed = gamerule_int(w, "randomTickSpeed", 3);
+    int raining = (double)w->rain_strength > 0.2;
+    int thundering = (double)(w->thunder_strength * w->rain_strength) > 0.9;
+    for (int i = 0; i < n; i++) random_tick_chunk(w, chunks[i], speed, raining, thundering);
 }
 
 void world_tick(World *w) {
@@ -2239,6 +2264,17 @@ int world_collides_with_any(World *w, Entity *e, AABB area) {
     return hit;
 }
 
+/* World.checkBlockCollision: any block that is not air in the box */
+int world_check_block_collision(World *w, AABB bb) {
+    int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
+    int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
+    for (int x = x0; x < x1; x++)
+        for (int y = y0; y < y1; y++)
+            for (int z = z0; z < z1; z++)
+                if (blk_material(world_get_state(w, x, y, z)) != &MAT_AIR) return 1;
+    return 0;
+}
+
 int world_is_material_in_bb(World *w, AABB bb, const Material *m) {
     int x0 = floor_i(bb.minX), x1 = (int)ceil(bb.maxX), y0 = floor_i(bb.minY), y1 = (int)ceil(bb.maxY);
     int z0 = floor_i(bb.minZ), z1 = (int)ceil(bb.maxZ);
@@ -2386,6 +2422,7 @@ void world_add_block_event(World *w, int x, int y, int z, const Block *b, int id
  * the players within 64 blocks as SPacketBlockAction (g_block_event_hook), which is what opens a chest's lid, plays
  * a note block's note and moves a piston on their clients. */
 void (*g_block_event_hook)(World *w, int x, int y, int z, int block, int id, int param);
+int (*g_block_break_progress_hook)(World *w, int breaker, int x, int y, int z, int progress);
 
 void world_send_queued_block_events(World *w) {
     while (w->block_event_count[w->block_event_index] > 0) {
@@ -2648,6 +2685,33 @@ World *world_open(const char *dir, int dimension) {
 }
 
 World *g_world_creating;   /* world.h */
+/* WorldServerMulti: a dimension that reads the overworld's WorldInfo (DerivedWorldInfo) is opened from that
+ * WorldInfo rather than from level.dat - which a world created a moment ago may not have on disk yet. The copy
+ * of the level.dat root it keeps is its own; it never writes it (World.derived_from). */
+World *world_open_from(const char *dir, int dimension, const World *base) {
+    if (!base || !base->info.raw) return world_open(dir, dimension);
+    size_t n;
+    uint8_t *raw = nbt_serialize(base->info.raw, &n);
+    Nbt *root = raw ? nbt_parse(raw, n) : NULL;
+    free(raw);
+    if (!root) return world_open(dir, dimension);
+    region_prewarm();
+    gen_prewarm();
+    World *w = world_alloc(dir, dimension);
+    if (!info_from_nbt(&w->info, root)) { nbt_free(root); world_disown(w); free(w); return NULL; }
+    block_ids_build(w);
+    if (dimension != 0 && dir && dir[0]) {
+        char dd[1200];
+        snprintf(dd, sizeof dd, "%s/DIM%d", dir, dimension);
+        dir_create_all(dd);
+    }
+    w->rain_strength = w->prev_rain_strength = w->info.raining ? 1.0f : 0.0f;
+    w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
+    w->generator = gen_create(w->info.generator_name, w->info.generator_options, w->info.seed, dimension, w->info.map_features);
+    world_calculate_skylight_subtracted(w, 1.0f);
+    log_info("opened dimension %d of '%s' (seed %lld, generator %s)", dimension, w->info.level_name, (long long)w->info.seed, w->info.generator_name);
+    return w;
+}
 
 /* WorldInfo(WorldSettings) + WorldServer.initialize: spawn search, then the bonus chest when asked for.
  * Hardcore locks the difficulty at hard, as vanilla does. */

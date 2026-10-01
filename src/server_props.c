@@ -1,13 +1,16 @@
 /* server_props.c - the dedicated server's configuration files, in vanilla's formats:
  *
  *   server.properties   PropertyManager / ServerProperties: a java.util.Properties file. Vanilla writes it with
- *                       Properties.store, whose order is the Hashtable's, not the file's or the code's; that order
- *                       is fixed for this fixed set of keys and is the order of the fields of ServerProps in
- *                       server.h, which is the order written here. The two leading comment lines are
- *                       Properties.store's: "#Minecraft server properties" and "#" + new Date().  Unknown keys in
- *                       an existing file are kept and written back untouched (vanilla keeps them too, since it
- *                       only ever reads the keys it knows); keys that are known but out of range are clamped and
- *                       logged, so a player who sets view-distance=200 is told what actually happened.
+ *                       Properties.store, whose order is the iteration order of a java.util.Hashtable - which
+ *                       depends on which keys went in and in what order: the file's keys as Properties.load put
+ *                       them, then each key DedicatedServer asks for and the file lacks, in the order it asks
+ *                       (getIntProperty and friends add it). That history is kept (props_note) and the Hashtable
+ *                       replayed over it (hashtable_order), so a key this build does not know lands where vanilla
+ *                       would put it, and a file vanilla wrote comes back in vanilla's order. The lines end in the
+ *                       platform's line.separator (BufferedWriter.newLine), and the two leading comment lines are
+ *                       Properties.store's: "#Minecraft server properties" and "#" + new Date(). Keys that are
+ *                       known but out of range are clamped and logged, so a player who sets view-distance=200 is
+ *                       told what actually happened.
  *   eula.txt            ServerEula. Vanilla writes it with eula=false and refuses to start until it is true.
  *                       SlopCraft is an independent reimplementation and is not Mojang's software, so the file is
  *                       written with eula=true and a comment saying so - but a file that says eula=false is still
@@ -132,21 +135,206 @@ void sv_props_defaults(ServerProps *p) {
     p->spawn_protection = 16;    /* DedicatedServer.getSpawnProtectionSize's default; only written when present */
 }
 
-/* Properties.load: "key=value", '#' and '!' comments, leading whitespace skipped. No escapes: vanilla's own writer
- * only ever produces plain values for these keys, and a hand-written file with a backslash in a MOTD would be a
- * surprise either way. */
-static void props_parse_line(char *line, char **key, char **value) {
-    *key = *value = NULL;
-    while (*line == ' ' || *line == '\t') line++;
-    if (!*line || *line == '#' || *line == '!') return;
-    char *eq = strchr(line, '=');
-    if (!eq) return;
-    *eq = 0;
-    char *k = line, *v = eq + 1;
-    size_t n = strlen(k);
-    while (n && (k[n - 1] == ' ' || k[n - 1] == '\t')) k[--n] = 0;
-    *key = k;
-    *value = v;
+/* ---- java.util.Properties ----
+ * The file is ISO-8859-1 (Properties.load(InputStream)), so every byte is one char; strings are UTF-8 in here. */
+static void utf8_put(Buf *b, uint32_t cp) {
+    uint8_t u[4];
+    size_t n;
+    if (cp < 0x80) { u[0] = (uint8_t)cp; n = 1; }
+    else if (cp < 0x800) { u[0] = (uint8_t)(0xC0 | cp >> 6); u[1] = (uint8_t)(0x80 | (cp & 0x3F)); n = 2; }
+    else if (cp < 0x10000) { u[0] = (uint8_t)(0xE0 | cp >> 12); u[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); u[2] = (uint8_t)(0x80 | (cp & 0x3F)); n = 3; }
+    else { u[0] = (uint8_t)(0xF0 | cp >> 18); u[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); u[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); u[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }
+    buf_push(b, u, n);
+}
+
+/* Properties.loadConvert: \uXXXX (UTF-16 units, a surrogate pair becoming one code point), \t \r \n \f, and
+ * a backslash before anything else is just that character */
+static char *props_load_convert(const uint8_t *s, size_t n) {
+    Buf b = {0};
+    uint32_t high = 0;
+    for (size_t i = 0; i < n; ) {
+        uint32_t c = s[i++];
+        if (c == '\\' && i < n) {
+            c = s[i++];
+            if (c == 'u') {
+                uint32_t v = 0;
+                for (int k = 0; k < 4; k++) {
+                    int h = i < n ? s[i++] : 0;
+                    if (h >= '0' && h <= '9') v = v * 16 + (uint32_t)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v = v * 16 + (uint32_t)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v = v * 16 + (uint32_t)(h - 'A' + 10);
+                    else { log_warn("server.properties: Malformed \\uxxxx encoding."); break; }
+                }
+                c = v;
+            } else if (c == 't') c = '\t';
+            else if (c == 'r') c = '\r';
+            else if (c == 'n') c = '\n';
+            else if (c == 'f') c = '\f';
+        }
+        if (c >= 0xD800 && c < 0xDC00) { if (high) utf8_put(&b, 0xFFFD); high = c; continue; }
+        if (c >= 0xDC00 && c < 0xE000 && high) { utf8_put(&b, 0x10000 + ((high - 0xD800) << 10) + (c - 0xDC00)); high = 0; continue; }
+        if (high) { utf8_put(&b, 0xFFFD); high = 0; }
+        utf8_put(&b, c);
+    }
+    if (high) utf8_put(&b, 0xFFFD);
+    uint8_t z = 0;
+    buf_push(&b, &z, 1);
+    return (char *)b.data;
+}
+
+/* Properties.load0 / LineReader: logical lines (a natural line ending in an odd number of backslashes goes on in
+ * the next, minus that one's leading whitespace), blank lines and '#' / '!' comments skipped, the key running to the
+ * first unescaped '=', ':' or whitespace, then whitespace with at most one '=' or ':' in it before the value */
+static void props_load_text(const uint8_t *s, size_t n, void (*cb)(void *ctx, const char *key, const char *value), void *ctx) {
+    Buf line = {0};
+    size_t i = 0;
+    while (i < n) {
+        line.len = 0;
+        int skip_ws = 1, comment = 0, continuing = 0, have = 0;
+        for (;;) {
+            if (i >= n) break;
+            uint8_t c = s[i++];
+            if (skip_ws) {
+                if (c == ' ' || c == '\t' || c == '\f') continue;
+                if (!continuing && (c == '\r' || c == '\n')) continue;
+                skip_ws = 0;
+                continuing = 0;
+                if (!have && (c == '#' || c == '!')) comment = 1;
+            }
+            if (c == '\n' || c == '\r') {
+                if (c == '\r' && i < n && s[i] == '\n') i++;
+                if (comment) { comment = 0; skip_ws = 1; line.len = 0; have = 0; continue; }
+                size_t bs = 0;
+                while (bs < line.len && line.data[line.len - 1 - bs] == '\\') bs++;
+                if (bs % 2 == 1) { line.len--; skip_ws = 1; continuing = 1; continue; }
+                break;
+            }
+            buf_push(&line, &c, 1);
+            have = 1;
+        }
+        if (comment || !line.len) continue;
+        const uint8_t *l = line.data;
+        size_t limit = line.len, key_len = 0, value_start = limit;
+        int has_sep = 0, preceding_bs = 0;
+        while (key_len < limit) {
+            uint8_t c = l[key_len];
+            if ((c == '=' || c == ':') && !preceding_bs) { value_start = key_len + 1; has_sep = 1; break; }
+            if ((c == ' ' || c == '\t' || c == '\f') && !preceding_bs) { value_start = key_len + 1; break; }
+            preceding_bs = c == '\\' ? !preceding_bs : 0;
+            key_len++;
+        }
+        while (value_start < limit) {
+            uint8_t c = l[value_start];
+            if (c != ' ' && c != '\t' && c != '\f') {
+                if (!has_sep && (c == '=' || c == ':')) has_sep = 1;
+                else break;
+            }
+            value_start++;
+        }
+        char *key = props_load_convert(l, key_len);
+        char *value = props_load_convert(l + value_start, limit - value_start);
+        cb(ctx, key, value);
+        free(key);
+        free(value);
+    }
+    buf_free(&line);
+}
+
+/* Properties.saveConvert with escapeUnicode: '\\', the separators and comment characters escaped, a space
+ * escaped in a key or at the start of a value, control characters as \t \n \r \f, and every char outside
+ * 0x20..0x7E as \uXXXX (UTF-16 units, upper-case hex) */
+static void props_save_convert(Buf *b, const char *str, int escape_space) {
+    const unsigned char *p = (const unsigned char *)str;
+    int first = 1;
+    while (*p) {
+        uint32_t cp;
+        int len = 1;
+        if (*p < 0x80) cp = *p;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = (uint32_t)(p[0] & 0x1F) << 6 | (p[1] & 0x3F); len = 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = (uint32_t)(p[0] & 0x0F) << 12 | (uint32_t)(p[1] & 0x3F) << 6 | (p[2] & 0x3F); len = 3; }
+        else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { cp = (uint32_t)(p[0] & 0x07) << 18 | (uint32_t)(p[1] & 0x3F) << 12 | (uint32_t)(p[2] & 0x3F) << 6 | (p[3] & 0x3F); len = 4; }
+        else cp = *p;
+        p += len;
+        char tmp[16];
+        uint32_t units[2];
+        int nu = 1;
+        if (cp >= 0x10000) { units[0] = 0xD800 + ((cp - 0x10000) >> 10); units[1] = 0xDC00 + ((cp - 0x10000) & 0x3FF); nu = 2; }
+        else units[0] = cp;
+        for (int u = 0; u < nu; u++) {
+            uint32_t c = units[u];
+            if (c > 61 && c < 127) {
+                if (c == '\\') buf_push(b, "\\\\", 2);
+                else { char ch = (char)c; buf_push(b, &ch, 1); }
+            } else if (c == ' ') {
+                if (first || escape_space) buf_push(b, "\\ ", 2);
+                else buf_push(b, " ", 1);
+            } else if (c == '\t') buf_push(b, "\\t", 2);
+            else if (c == '\n') buf_push(b, "\\n", 2);
+            else if (c == '\r') buf_push(b, "\\r", 2);
+            else if (c == '\f') buf_push(b, "\\f", 2);
+            else if (c == '=' || c == ':' || c == '#' || c == '!') { tmp[0] = '\\'; tmp[1] = (char)c; buf_push(b, tmp, 2); }
+            else if (c < 0x20 || c > 0x7E) { snprintf(tmp, sizeof tmp, "\\u%04X", (unsigned)c); buf_push(b, tmp, 6); }
+            else { char ch = (char)c; buf_push(b, &ch, 1); }
+            first = 0;
+        }
+    }
+}
+
+/* System.getProperty("line.separator"), which BufferedWriter.newLine writes */
+#ifdef _WIN32
+#define PROPS_NL "\r\n"
+#else
+#define PROPS_NL "\n"
+#endif
+
+static void props_write_pair(Buf *b, const char *key, const char *value) {
+    props_save_convert(b, key, 1);
+    buf_push(b, "=", 1);
+    props_save_convert(b, value, 0);
+    buf_push(b, PROPS_NL, strlen(PROPS_NL));
+}
+
+/* Date.toString: "EEE MMM dd HH:mm:ss zzz yyyy", zzz being the zone's short name as the JRE knows it. A POSIX C
+ * library's %Z is that abbreviation already; Windows' is the zone's long Windows name, which is mapped to the
+ * abbreviation the JRE shows for the zone it maps that Windows zone to (and to Java's "GMT+hh:mm" when it is not
+ * one of these). */
+static void java_date_string(char *out, size_t n) {
+    time_t now = time(NULL);
+    struct tm *tm = localtime(&now);
+    if (!tm) { snprintf(out, n, "Thu Jan 01 00:00:00 GMT 1970"); return; }
+    char head[64], zone[96] = "", year[16];
+    strftime(head, sizeof head, "%a %b %d %H:%M:%S", tm);
+    strftime(year, sizeof year, "%Y", tm);
+    strftime(zone, sizeof zone, "%Z", tm);
+#ifdef _WIN32
+    static const struct { const char *win, *std, *dst; } Z[] = {
+        {"Pacific", "PST", "PDT"}, {"Mountain", "MST", "MDT"}, {"US Mountain", "MST", "MST"}, {"Central", "CST", "CDT"},
+        {"Eastern", "EST", "EDT"}, {"US Eastern", "EST", "EDT"}, {"Alaskan", "AKST", "AKDT"}, {"Hawaiian", "HST", "HDT"},
+        {"Atlantic", "AST", "ADT"}, {"Newfoundland", "NST", "NDT"}, {"GMT", "GMT", "BST"}, {"Greenwich", "GMT", "GMT"},
+        {"UTC", "UTC", "UTC"}, {"W. Europe", "CET", "CEST"}, {"Romance", "CET", "CEST"}, {"Central Europe", "CET", "CEST"},
+        {"Central European", "CET", "CEST"}, {"E. Europe", "EET", "EEST"}, {"FLE", "EET", "EEST"}, {"GTB", "EET", "EEST"},
+        {"Russian", "MSK", "MSK"}, {"Tokyo", "JST", "JDT"}, {"China", "CST", "CDT"}, {"India", "IST", "IST"},
+        {"Korea", "KST", "KDT"}, {"Singapore", "SGT", "SGT"}, {"AUS Eastern", "AEST", "AEDT"},
+        {"E. Australia", "AEST", "AEST"}, {"Cen. Australia", "ACST", "ACDT"}, {"W. Australia", "AWST", "AWST"},
+        {"New Zealand", "NZST", "NZDT"}, {"E. South America", "BRT", "BRST"}, {"Israel", "IST", "IDT"},
+    };
+    const char *abbr = NULL;
+    for (size_t i = 0; i < sizeof Z / sizeof Z[0] && !abbr; i++) {
+        size_t l = strlen(Z[i].win);
+        if (!strncmp(zone, Z[i].win, l) && (!strcmp(zone + l, " Standard Time") || !strcmp(zone + l, " Daylight Time") ||
+                                            !strcmp(zone + l, " Summer Time")))
+            abbr = tm->tm_isdst > 0 ? Z[i].dst : Z[i].std;
+    }
+    if (abbr) snprintf(zone, sizeof zone, "%s", abbr);
+    else {
+        /* TimeZone.getDisplayName of a custom zone: "GMT+hh:mm" */
+        struct tm g = *gmtime(&now);
+        g.tm_isdst = tm->tm_isdst;
+        long off = (long)difftime(mktime(tm), mktime(&g)) / 60;
+        snprintf(zone, sizeof zone, "GMT%c%02ld:%02ld", off < 0 ? '-' : '+', labs(off) / 60, labs(off) % 60);
+    }
+#endif
+    snprintf(out, n, "%s %s %s", head, zone, year);
 }
 
 /* the keys of an existing file this build does not know: kept and written back after the known ones */
@@ -155,39 +343,175 @@ static ExtraProp g_extra[64];
 static int g_extra_count;
 static int g_spawn_protection_present;
 
+/* the Hashtable's insertion history: every key in the order it was first put */
+static char g_order[128][128];
+static int g_order_count;
+
+static void props_note(const char *key) {
+    for (int i = 0; i < g_order_count; i++) if (!strcmp(g_order[i], key)) return;
+    if (g_order_count < (int)(sizeof g_order / sizeof g_order[0])) snprintf(g_order[g_order_count++], sizeof g_order[0], "%s", key);
+}
+
+/* the order DedicatedServer.init (and DedicatedPlayerList, and what they call) first asks for each key: a missing
+ * key is put by its getter in this order. Replayed through the Hashtable it gives the order of a freshly generated
+ * vanilla server.properties, key for key. */
+static const char *const READ_ORDER[] = {
+    "online-mode", "prevent-proxy-connections", "server-ip", "spawn-animals", "spawn-npcs", "pvp", "allow-flight",
+    "resource-pack", "resource-pack-sha1", "motd", "force-gamemode", "player-idle-timeout", "difficulty",
+    "generate-structures", "gamemode", "server-port", "view-distance", "max-players", "white-list", "level-name",
+    "level-seed", "level-type", "generator-settings", "max-build-height", "allow-nether", "spawn-monsters",
+    "op-permission-level", "enable-query", "enable-rcon", "max-tick-time", "snooper-enabled", "hardcore",
+    "enable-command-block", "network-compression-threshold", "max-world-size",
+};
+
+/* java.util.Hashtable(11, 0.75) keys() order after putting keys[0..n) in order: put links at the bucket's head,
+ * rehash (count >= threshold before a put) grows to 2n+1 walking the old buckets from the top, each chain from its
+ * head, linking each at its new head; keys() walks the buckets from the top, each chain from its head */
+static void hashtable_order(char (*keys)[128], int n, int *out) {
+    int cap = 11, thr = 8, count = 0;
+    int *head = xmalloc(sizeof(int) * (size_t)cap), *next = xmalloc(sizeof(int) * (size_t)(n + 1));
+    for (int i = 0; i < cap; i++) head[i] = -1;
+    for (int k = 0; k < n; k++) {
+        if (count >= thr) {
+            int ncap = cap * 2 + 1;
+            int *nh = xmalloc(sizeof(int) * (size_t)ncap);
+            for (int i = 0; i < ncap; i++) nh[i] = -1;
+            for (int i = cap - 1; i >= 0; i--)
+                for (int e = head[i]; e >= 0; ) {
+                    int nx = next[e];
+                    int b = (int)(((uint32_t)java_string_hash(keys[e]) & 0x7FFFFFFFu) % (uint32_t)ncap);
+                    next[e] = nh[b];
+                    nh[b] = e;
+                    e = nx;
+                }
+            free(head);
+            head = nh;
+            cap = ncap;
+            thr = (int)((double)cap * 0.75);
+        }
+        int b = (int)(((uint32_t)java_string_hash(keys[k]) & 0x7FFFFFFFu) % (uint32_t)cap);
+        next[k] = head[b];
+        head[b] = k;
+        count++;
+    }
+    int m = 0;
+    for (int i = cap - 1; i >= 0; i--) for (int e = head[i]; e >= 0; e = next[e]) out[m++] = e;
+    free(head);
+    free(next);
+}
+
 static void write_props(const ServerProps *p, const char *path) {
     Buf b = {0};
     char line[5200];
-    time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    char date[64] = "";
-    if (tm) strftime(date, sizeof date, "%a %b %d %H:%M:%S %Z %Y", tm);
-    int n = snprintf(line, sizeof line, "#Minecraft server properties\n#%s\n", date);
+    char date[96];
+    java_date_string(date, sizeof date);
+    int n = snprintf(line, sizeof line, "#Minecraft server properties" PROPS_NL "#%s" PROPS_NL, date);
     buf_push(&b, line, (size_t)n);
     ServerProps tmp = *p;
-    for (int i = 0; i < PROP_COUNT; i++) {
-        const PropDef *d = &PROPS[i];
-        if (d->type == P_STR) n = snprintf(line, sizeof line, "%s=%s\n", d->key, prop_str(&tmp, d));
-        else if (d->type == P_BOOL) n = snprintf(line, sizeof line, "%s=%s\n", d->key, *prop_int(&tmp, d) ? "true" : "false");
-        else n = snprintf(line, sizeof line, "%s=%d\n", d->key, *prop_int(&tmp, d));
-        buf_push(&b, line, (size_t)n);
-    }
-    if (g_spawn_protection_present) {
-        n = snprintf(line, sizeof line, "spawn-protection=%d\n", p->spawn_protection);
-        buf_push(&b, line, (size_t)n);
-    }
-    for (int i = 0; i < g_extra_count; i++) {
-        n = snprintf(line, sizeof line, "%s=%s\n", g_extra[i].key, g_extra[i].value);
-        buf_push(&b, line, (size_t)n);
+    /* every known key is in the table (its getter has run by the time anything is saved) */
+    for (int i = 0; i < (int)(sizeof READ_ORDER / sizeof READ_ORDER[0]); i++) props_note(READ_ORDER[i]);
+    for (int i = 0; i < PROP_COUNT; i++) props_note(PROPS[i].key);
+    int order[128];
+    hashtable_order(g_order, g_order_count, order);
+    for (int k = 0; k < g_order_count; k++) {
+        const char *key = g_order[order[k]];
+        char num[32];
+        const PropDef *d = NULL;
+        for (int i = 0; i < PROP_COUNT; i++) if (!strcmp(PROPS[i].key, key)) { d = &PROPS[i]; break; }
+        if (d) {
+            if (d->type == P_STR) props_write_pair(&b, d->key, prop_str(&tmp, d));
+            else if (d->type == P_BOOL) props_write_pair(&b, d->key, *prop_int(&tmp, d) ? "true" : "false");
+            else { snprintf(num, sizeof num, "%d", *prop_int(&tmp, d)); props_write_pair(&b, d->key, num); }
+        } else if (!strcmp(key, "spawn-protection")) {
+            if (!g_spawn_protection_present) continue;
+            snprintf(num, sizeof num, "%d", p->spawn_protection);
+            props_write_pair(&b, key, num);
+        } else {
+            const char *v = sv_props_extra_get(key);
+            if (v) props_write_pair(&b, key, v);
+        }
     }
     if (!file_write(path, b.data, b.len)) log_warn("Failed to save %s", path);
     buf_free(&b);
+}
+
+/* PropertyManager.getStringProperty / setProperty for the keys outside PROPS */
+const char *sv_props_extra_get(const char *key) {
+    for (int i = 0; i < g_extra_count; i++) if (!strcmp(g_extra[i].key, key)) return g_extra[i].value;
+    return NULL;
+}
+
+void sv_props_extra_set(const char *key, const char *value) {
+    int i = 0;
+    while (i < g_extra_count && strcmp(g_extra[i].key, key)) i++;
+    if (i == g_extra_count) {
+        if (g_extra_count >= (int)(sizeof g_extra / sizeof g_extra[0])) return;
+        g_extra_count++;
+        snprintf(g_extra[i].key, sizeof g_extra[i].key, "%s", key);
+        props_note(key);
+    }
+    snprintf(g_extra[i].value, sizeof g_extra[i].value, "%s", value ? value : "");
+}
+
+/* PropertyManager.getBooleanProperty for a key outside PROPS: a missing key is added with the default (and the file
+ * saved); the value is Boolean.parseBoolean's (case-insensitive "true"). Only a dedicated server has the file. */
+int sv_props_flag(const char *key, int def) {
+    if (!g_server.dedicated) return def;
+    const char *v = sv_props_extra_get(key);
+    if (!v) {
+        sv_props_extra_set(key, def ? "true" : "false");
+        write_props(&g_server.props, g_server.props_path);
+        return def;
+    }
+    const char *t = "true";
+    int i = 0;
+    while (v[i] && t[i] && (v[i] | 0x20) == t[i]) i++;
+    return !v[i] && !t[i];
+}
+
+/* PropertyManager.saveProperties */
+void sv_props_save(const ServerProps *p, const char *path) { write_props(p, path); }
+
+/* keys DedicatedServer and its listeners read on demand: present in a vanilla file, so not "unknown" */
+static int known_optional_key(const char *key) {
+    static const char *const K[] = {"rcon.port", "rcon.password", "query.port", "debug", "broadcast-rcon-to-ops",
+                                    "broadcast-console-to-ops", "use-native-transport", "resource-pack-hash",
+                                    "announce-player-achievements", NULL};
+    for (int i = 0; K[i]; i++) if (!strcmp(K[i], key)) return 1;
+    return 0;
+}
+
+typedef struct { ServerProps *p; const char *path; } PropsLoad;
+
+static void props_load_cb(void *vctx, const char *key, const char *value) {
+    PropsLoad *ctx = vctx;
+    props_note(key);                 /* Properties.load: put in the file's order */
+    ServerProps *p = ctx->p;
+    if (!strcmp(key, "spawn-protection")) {
+        g_spawn_protection_present = 1;
+        p->spawn_protection = parse_int_def(value, 16);
+        if (p->spawn_protection < 0) p->spawn_protection = 0;
+        return;
+    }
+    const PropDef *d = NULL;
+    for (int i = 0; i < PROP_COUNT; i++) if (!strcmp(PROPS[i].key, key)) { d = &PROPS[i]; break; }
+    if (d) { prop_set(p, d, value, ctx->path, NULL); return; }
+    /* Properties is a Hashtable: a key given twice keeps its last value */
+    for (int i = 0; i < g_extra_count; i++)
+        if (!strcmp(g_extra[i].key, key)) { snprintf(g_extra[i].value, sizeof g_extra[0].value, "%s", value); return; }
+    if (g_extra_count < (int)(sizeof g_extra / sizeof g_extra[0])) {
+        snprintf(g_extra[g_extra_count].key, sizeof g_extra[0].key, "%s", key);
+        snprintf(g_extra[g_extra_count].value, sizeof g_extra[0].value, "%s", value);
+        g_extra_count++;
+    }
+    if (!known_optional_key(key)) sv_log("Ignoring unknown property %s in %s", key, ctx->path);
 }
 
 int sv_props_load(ServerProps *p, const char *path) {
     sv_props_defaults(p);
     g_extra_count = 0;
     g_spawn_protection_present = 0;
+    g_order_count = 0;
     size_t len = 0;
     uint8_t *raw = file_read(path, &len);
     if (!raw) {
@@ -197,36 +521,23 @@ int sv_props_load(ServerProps *p, const char *path) {
         write_props(p, path);
         return 0;
     }
-    char *text = (char *)raw;
-    for (char *line = text; line && *line; ) {
-        char *nl = strpbrk(line, "\r\n");
-        if (nl) { *nl = 0; nl++; while (*nl == '\r' || *nl == '\n') nl++; }
-        char *key, *value;
-        props_parse_line(line, &key, &value);
-        line = nl;
-        if (!key) continue;
-        if (!strcmp(key, "spawn-protection")) {
-            g_spawn_protection_present = 1;
-            p->spawn_protection = parse_int_def(value, 16);
-            if (p->spawn_protection < 0) p->spawn_protection = 0;
-            continue;
-        }
-        const PropDef *d = NULL;
-        for (int i = 0; i < PROP_COUNT; i++) if (!strcmp(PROPS[i].key, key)) { d = &PROPS[i]; break; }
-        if (d) { prop_set(p, d, value, path, NULL); continue; }
-        if (g_extra_count < (int)(sizeof g_extra / sizeof g_extra[0])) {
-            snprintf(g_extra[g_extra_count].key, sizeof g_extra[0].key, "%s", key);
-            snprintf(g_extra[g_extra_count].value, sizeof g_extra[0].value, "%s", value);
-            g_extra_count++;
-        }
-        sv_log("Ignoring unknown property %s in %s", key, path);
-    }
+    PropsLoad ctx = {p, path};
+    props_load_text(raw, len, props_load_cb, &ctx);
     free(raw);
     write_props(p, path);      /* PropertyManager.saveProperties at the end of DedicatedServer.init */
     return 1;
 }
 
 /* ================================================================== eula.txt (ServerEula) */
+/* Boolean.parseBoolean(properties.getProperty("eula", "false")): "true" in any case */
+static void eula_cb(void *ctx, const char *key, const char *value) {
+    if (strcmp(key, "eula")) return;
+    const char *t = "true";
+    int i = 0;
+    while (value[i] && t[i] && (value[i] | 0x20) == t[i]) i++;
+    *(int *)ctx = !value[i] && !t[i];
+}
+
 int sv_eula_check(const char *dir) {
     char path[1200];
     snprintf(path, sizeof path, "%s/eula.txt", dir);
@@ -234,29 +545,20 @@ int sv_eula_check(const char *dir) {
     uint8_t *raw = file_read(path, &len);
     if (raw) {
         int accepted = 0;
-        for (char *line = (char *)raw; line && *line; ) {
-            char *nl = strpbrk(line, "\r\n");
-            if (nl) { *nl = 0; nl++; while (*nl == '\r' || *nl == '\n') nl++; }
-            char *key, *value;
-            props_parse_line(line, &key, &value);
-            line = nl;
-            if (key && !strcmp(key, "eula") && value && !strcmp(value, "true")) accepted = 1;
-        }
+        props_load_text(raw, len, eula_cb, &accepted);
         free(raw);
         return accepted;
     }
     /* SlopCraft is not Mojang's software, so there is nothing here to agree to: the file is created already
      * accepted, and says why.  Setting it back to false still stops the server, as the format means. */
     static const char text[] =
-        "#SlopCraft is an independent reimplementation of Minecraft 1.12.2 and is not Mojang's software,\n"
-        "#so Mojang's EULA (https://account.mojang.com/documents/minecraft_eula) does not cover it and this\n"
-        "#file is created already accepted.  Set eula=false to stop the server from starting.\n";
-    char buf[sizeof text + 64];
-    time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
-    char date[64] = "";
-    if (tm) strftime(date, sizeof date, "%a %b %d %H:%M:%S %Z %Y", tm);
-    int n = snprintf(buf, sizeof buf, "%s#%s\neula=true\n", text, date);
+        "#SlopCraft is an independent reimplementation of Minecraft 1.12.2 and is not Mojang's software," PROPS_NL
+        "#so Mojang's EULA (https://account.mojang.com/documents/minecraft_eula) does not cover it and this" PROPS_NL
+        "#file is created already accepted.  Set eula=false to stop the server from starting." PROPS_NL;
+    char buf[sizeof text + 128];
+    char date[96];
+    java_date_string(date, sizeof date);
+    int n = snprintf(buf, sizeof buf, "%s#%s" PROPS_NL "eula=true" PROPS_NL, text, date);
     file_write(path, (const uint8_t *)buf, (size_t)n);
     return 1;
 }

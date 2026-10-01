@@ -35,6 +35,8 @@ Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 #ifdef NET_ENTITIES
 /* entity system (entity*.c); the multiplayer entry points are declared in entity.h (entity_net.c) */
 Entity *entity_create_by_name(World *w, const char *name);   /* entity_internal.h */
+void    projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az);   /* projectiles.c */
+void    player_wake_up(Player *p);                                   /* glue.c: EntityPlayer.wakeUpPlayer */
 void    world_set_entity_state(Entity *e, int state);         /* entity_internal.h */
 #endif
 
@@ -254,6 +256,9 @@ static void destroy_world(Game *g, World *w, int free_player) {
 }
 
 static void clear_trades(void);          /* custom payload section */
+static void decoder_bad_id(Game *g, int id);   /* the decoder's checks, before net_poll */
+/* set by handle_play when it drops a packet unread on purpose (a world-bound packet before SPacketJoinGame) */
+static int g_packet_unread;
 static void scoreboard_clear(void);
 static const char *score_lookup(const char *entry, const char *objective);
 
@@ -341,7 +346,7 @@ int net_client_start(Game *g, const char *host, int port, const char *username) 
     g_net.conn.sock = NET_INVALID_SOCKET;
     g_net.conn.closed = 1;
     net_score_lookup = score_lookup;   /* TextComponentScore resolution for chat components */
-    g_net.connector = net_connector_start(g_net.host, g_net.port, 10000);
+    g_net.connector = net_connector_start(g_net.host, g_net.port, 30000);   /* Netty's CONNECT_TIMEOUT_MILLIS default */
     g_net.state = NET_CONNECTING;
     g_net.state_time = net_time();
     log_info("net: connecting to %s, %d as %s", g_net.host, g_net.port, g_net.username);
@@ -404,6 +409,8 @@ int net_client_start_local(Game *g, const char *username) {
     return 1;
 }
 
+static void rp_clear(Game *g, int answer);   /* ResourcePackRepository.clearResourcePack (below) */
+
 void net_disconnect(Game *g, const char *reason) {
     if (!g) g = g_net.game;
     if (g_net.state == NET_IDLE && !(g && g->world && g->world->is_remote)) return;
@@ -413,9 +420,11 @@ void net_disconnect(Game *g, const char *reason) {
         net_conn_close(&g_net.conn);
     }
     g_net.state = NET_IDLE;
+    adv_client_end();                  /* the ClientAdvancementManager goes with the connection */
     if (reason) log_info("net: disconnected: %s", reason);
     else log_info("net: disconnected");
     if (g && g->world && g->world->is_remote) destroy_world(g, g->world, 1);
+    rp_clear(g, 0);                    /* Minecraft.loadWorld(null): ResourcePackRepository.clearResourcePack */
     reset_session_state();
     g_net.local = 0;                   /* the session is over; the next one says what it is */
     if (reason && g && g_net_hooks.disconnected) g_net_hooks.disconnected(g, reason);
@@ -494,6 +503,7 @@ static void handle_login(Game *g, int id, PRead *r) {
         /* from here a remote connection is read on a network thread of its own, as Netty's I/O thread reads it:
          * the keep-alive is answered there and ReadTimeoutHandler(30) measured there, whatever this thread is
          * doing. The compression threshold and the cipher are settled by now (both are login-only). */
+        if (!g_net.conn.pipe) net_conn_set_id_limit(&g_net.conn, SP_COUNT);   /* the play state's decoder */
         if (!g_net.conn.pipe && net_conn_start_reader(&g_net.conn, keepalive_io_handler, READ_TIMEOUT) != 0)
             log_warn("net: no network thread for the connection; it is read from the main thread");
         set_status(g, tr("connect.joining", "Joining world..."));
@@ -504,7 +514,7 @@ static void handle_login(Game *g, int id, PRead *r) {
         if (g_net.conn.compression < 0) g_net.conn.compression = -1;
         return;
     default:
-        net_disconnect(g, "Bad packet id during login");
+        decoder_bad_id(g, id);
         return;
     }
 }
@@ -530,17 +540,6 @@ static void chunk_height_map(Chunk *c) {
         }
 }
 
-static void merge_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
-    if (!tag || tag->type != TAG_COMPOUND) return;
-    Nbt *t = tile_get_or_create(w, x, y, z);
-    if (!t) return;
-    for (int i = 0; i < tag->count; i++) {
-        const Nbt *c = tag->children[i];
-        if (!c->name) continue;
-        nbt_add(t, nbt_clone(c));
-    }
-}
-
 /* NetHandlerPlayClient.handleUpdateTileEntity: world.getTileEntity(pos) (created for a tile entity block), and only
  * when the action names that tile entity's class (1 spawner, 2 command block, 3 beacon, 4 skull, 5 flower pot,
  * 6 banner, 7 structure block, 8 end gateway, 9 sign, 10 shulker box, 11 bed) its readFromNBT runs. Tile entities are
@@ -551,11 +550,12 @@ int (*g_mods_tile_client_hook)(World *w, int x, int y, int z, int action, const 
 /* mods_tiles.c: a mod's tile entity tag in SPacketChunkData */
 int (*g_mods_tile_chunk_tag_hook)(World *w, const struct Nbt *tag);
 
+static const char *const TILE_UPDATE_IDS[12] = {NULL, "minecraft:mob_spawner", "minecraft:command_block",
+    "minecraft:beacon", "minecraft:skull", "minecraft:flower_pot", "minecraft:banner", "minecraft:structure_block",
+    "minecraft:end_gateway", "minecraft:sign", "minecraft:shulker_box", "minecraft:bed"};
+
 static void update_tile_entity(World *w, int action, const Nbt *tag, int x, int y, int z) {
-    static const char *const IDS[12] = {NULL, "minecraft:mob_spawner", "minecraft:command_block", "minecraft:beacon",
-                                        "minecraft:skull", "minecraft:flower_pot", "minecraft:banner",
-                                        "minecraft:structure_block", "minecraft:end_gateway", "minecraft:sign",
-                                        "minecraft:shulker_box", "minecraft:bed"};
+    const char *const *IDS = TILE_UPDATE_IDS;
     if (g_mods_tile_client_hook && g_mods_tile_client_hook(w, x, y, z, action, tag)) return;   /* a mod's tile */
     if (!tag || tag->type != TAG_COMPOUND || action < 1 || action > 11) return;
     Nbt *t = tile_get_or_create(w, x, y, z);
@@ -593,6 +593,31 @@ static void update_tile_entity(World *w, int action, const Nbt *tag, int x, int 
     if (c) c->is_modified = 1;
 }
 
+/* NetHandlerPlayClient.handleChunkData's tile entity tags: world.getTileEntity(pos) (made for a tile entity block)
+ * and handleUpdateTag, which is readFromNBT - the class's own rules for the eleven classes above, and for the rest
+ * the compound replaced (the update tag of a chest or a furnace is only its id and position, so the client's copy is
+ * reset as vanilla's readFromNBT resets it) */
+static void chunk_tile_entity(World *w, const Nbt *tag, int x, int y, int z) {
+    if (!tag || tag->type != TAG_COMPOUND) return;
+    const char *id = nbt_string(tag, "id", "");
+    for (int a = 1; a <= 11; a++)
+        if (!strcmp(id, TILE_UPDATE_IDS[a])) { update_tile_entity(w, a, tag, x, y, z); return; }
+    Nbt *t = tile_get_or_create(w, x, y, z);
+    if (!t) return;
+    for (int i = t->count - 1; i >= 0; i--) {
+        const char *n = t->children[i]->name;
+        if (n && (!strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z"))) continue;
+        nbt_free(t->children[i]);
+        memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1));
+        t->count--;
+    }
+    for (int i = 0; i < tag->count; i++) {
+        const char *n = tag->children[i]->name;
+        if (!n || !strcmp(n, "id") || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z")) continue;
+        nbt_add(t, nbt_clone(tag->children[i]));
+    }
+}
+
 static void handle_chunk_data(Game *g, PRead *r) {
     World *w = g->world;
     int cx = pr_i32(r), cz = pr_i32(r);
@@ -610,7 +635,12 @@ static void handle_chunk_data(Game *g, PRead *r) {
     const uint8_t *data = pr_ptr(r, (size_t)size);
     if (!data) return;
     Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
-    if (!c && !full) return;   /* vanilla writes into the empty chunk and loses the data */
+    if (!c && !full) {
+        /* vanilla writes into the empty chunk and loses the data; the block entity list is still read */
+        int32_t skip = pr_varint(r);
+        for (int i = 0; i < skip && !r->err; i++) nbt_free(pr_nbt(r));
+        return;
+    }
     if (!c) {
         c = world_get_chunk(w, cx, cz);   /* no save dir, no generator: an empty chunk */
     } else if (full) {
@@ -652,7 +682,7 @@ static void handle_chunk_data(Game *g, PRead *r) {
         Nbt *t = pr_nbt(r);
         /* a mod's tile is made (or updated) from the tag the server sent; the rest are the engine's records */
         if (t && !(g_mods_tile_chunk_tag_hook && g_mods_tile_chunk_tag_hook(w, t)))
-            merge_tile_entity(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
+            chunk_tile_entity(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
         nbt_free(t);
     }
     if (g_mods_models_chunk_hook) g_mods_models_chunk_hook(w, c);  /* and the models that follow them */
@@ -1233,10 +1263,15 @@ static void handle_trade_list(Game *g, PRead *r) {
 
 /* ------------------------------------------------------------------ SPacketResourcePackSend
  * NetHandlerPlayClient.handleResourcePack / validateResourcePackUrl / createDownloadCallback.  The pack a server
- * sends stacks above the selected ones (assets_set_server_pack); level:// packs come out of the save folder, which
- * is the only source this client can read: http(s) downloads need a TLS stack SlopCraft does not have, so those
- * answer FAILED_DOWNLOAD, exactly as vanilla does when a download fails. */
+ * sends stacks above the selected ones (assets_set_server_pack); level:// packs come out of the save folder, and
+ * http(s) packs are downloaded as ResourcePackRepository.downloadResourcePack does it: into
+ * <gamedir>/server-resource-packs/<sha1 of the URL>, kept and reused when its SHA-1 matches the hash the server
+ * sent, with the ten newest files kept, through HttpUtil.downloadResourcePack (net_http.c) on a thread of its own
+ * behind a GuiScreenWorking. */
 static char g_rp_url[1024], g_rp_hash[64];
+/* Minecraft.scheduleResourcesRefresh: the refresh runs from the game loop's scheduled tasks (net_poll), so one
+ * asked for while the game is shutting down (leaving the world on the way out) never runs */
+static int g_rp_refresh_pending;
 static int g_resource_mode = NET_RESOURCE_PROMPT;
 
 void net_set_server_resource_mode(int mode) { g_resource_mode = mode; }
@@ -1279,7 +1314,7 @@ static void rp_apply(Game *g, const char *path) {
     rp_status(3);
     if (assets_set_server_pack(path)) {
         log_info("resource pack: applied %s", path);
-        if (g_net_hooks.resources_reloaded) g_net_hooks.resources_reloaded(g);
+        g_rp_refresh_pending = 1;
         rp_status(0);
     } else {
         log_warn("resource pack: %s could not be read", path);
@@ -1287,10 +1322,257 @@ static void rp_apply(Game *g, const char *path) {
     }
 }
 
+/* ---- ResourcePackRepository.downloadResourcePack ---- */
+typedef struct {
+    NetMutex *lock;
+    char url[1024], path[1400], hash[64];
+    char username[17];
+    /* the I18n.format texts, looked up on the game thread before the download starts */
+    char tr_title[160], tr_requesting[160], tr_progress[160];
+    /* GuiScreenWorking's IProgressUpdate state, written by the download thread */
+    char title[160], stage[200];
+    int progress, done_working;
+    int64_t length;            /* HttpUtil's f1: the Content-Length as a float, -1 without one */
+    volatile int cancel;       /* Future.cancel(true): the thread is interrupted */
+    volatile int finished;     /* the Runnable returned; the callbacks run on the next tick */
+    int ok;
+    char err[600];
+} RpDownload;
+
+static RpDownload *g_rp_dl;
+static NetThread *g_rp_thread;
+
+static void rp_progress_set(RpDownload *d, const char *title, const char *stage, int progress) {
+    net_mutex_lock(d->lock);
+    if (title) snprintf(d->title, sizeof d->title, "%s", title);
+    if (stage) snprintf(d->stage, sizeof d->stage, "%s", stage);
+    d->progress = progress;
+    net_mutex_unlock(d->lock);
+}
+
+/* I18n.format("resourcepack.progress", mb): the translation's one %s (or %1$s) filled in */
+static const char *rp_format_progress(const RpDownload *d, const char *mb) {
+    static char out[200];
+    const char *t = d->tr_progress;
+    const char *p = strstr(t, "%1$s");
+    size_t skip = 4;
+    if (!p) { p = strstr(t, "%s"); skip = 2; }
+    if (!p) { snprintf(out, sizeof out, "%s", t); return out; }
+    snprintf(out, sizeof out, "%.*s%s%s", (int)(p - t), t, mb, p + skip);
+    return out;
+}
+
+static void rp_http_progress(void *ctx, int what, int64_t value) {
+    RpDownload *d = ctx;
+    if (what == NET_HTTP_LENGTH) {
+        /* displayLoadingString(I18n.format("resourcepack.progress", String.format("%.2f", f1 / 1000 / 1000))) */
+        d->length = value;
+        char mb[32], stage[200];
+        snprintf(mb, sizeof mb, "%.2f", (double)((float)value / 1000.0f / 1000.0f));
+        snprintf(stage, sizeof stage, "%s", rp_format_progress(d, mb));
+        rp_progress_set(d, NULL, stage, 0);
+    } else {
+        /* setLoadingProgress((int)(f / f1 * 100.0F)) */
+        float f = (float)value, f1 = (float)d->length;
+        net_mutex_lock(d->lock);
+        d->progress = (int)(f / f1 * 100.0f);
+        net_mutex_unlock(d->lock);
+    }
+}
+
+/* HttpUtil.downloadResourcePack's Runnable */
+static void rp_download_main(void *arg) {
+    RpDownload *d = arg;
+    rp_progress_set(d, d->tr_title, "Working...", 0);
+    rp_progress_set(d, NULL, d->tr_requesting, 0);
+    /* getDownloadHeaders: a HashMap, set on the connection in its iteration order, one progress step each */
+    const char *keys[3] = {"X-Minecraft-Username", "X-Minecraft-UUID", "X-Minecraft-Version"};
+    const char *vals[3] = {d->username, d->username, "1.12.2"};   /* Session.getPlayerID: --uuid, else the name */
+    int32_t h[3];
+    int perm[3];
+    for (int i = 0; i < 3; i++) h[i] = java_string_hash(keys[i]);
+    java_hashmap_order(h, 3, perm);
+    const char *hdr[6];
+    for (int i = 0; i < 3; i++) {
+        hdr[2 * i] = keys[perm[i]];
+        hdr[2 * i + 1] = vals[perm[i]];
+        net_mutex_lock(d->lock);
+        d->progress = (int)((float)(i + 1) / 3.0f * 100.0f);
+        net_mutex_unlock(d->lock);
+    }
+    char err[600] = "";
+    int ok = net_http_download(d->url, hdr, 3, d->path, 0x3200000, rp_http_progress, d, &d->cancel, err, sizeof err);
+    if (!ok) {
+        /* the catch (Throwable): printStackTrace, the error stream's text, setDoneWorking - and the future still
+         * completes normally */
+        if (!strcmp(err, "INTERRUPTED")) log_warn("INTERRUPTED");
+        else log_warn("%s", err);
+    }
+    net_mutex_lock(d->lock);
+    d->ok = ok;
+    snprintf(d->err, sizeof d->err, "%s", err);
+    d->done_working = 1;
+    net_mutex_unlock(d->lock);
+    d->finished = 1;
+}
+
+static void sha1_hex(const uint8_t *p, size_t n, char out[41]) {
+    uint8_t dg[20];
+    sha1(p, n, dg);
+    for (int i = 0; i < 20; i++) snprintf(out + i * 2, 3, "%02x", dg[i]);
+}
+
+/* ResourcePackRepository.checkHash */
+static int rp_check_hash(const char *want, const char *path) {
+    size_t len = 0;
+    uint8_t *data = file_read(path, &len);
+    if (!data) { log_warn("File %s couldn't be hashed.", path); return 0; }
+    char got[41];
+    sha1_hex(data, len, got);
+    free(data);
+    if (!want[0]) { log_info("Found file %s without verification hash", path); return 1; }
+    char lw[64];
+    size_t k = 0;
+    for (; want[k] && k + 1 < sizeof lw; k++) lw[k] = (char)tolower((unsigned char)want[k]);
+    lw[k] = 0;
+    if (!strcmp(got, lw)) { log_info("Found file %s matching requested hash %s", path, want); return 1; }
+    log_warn("File %s had wrong hash (expected %s, found %s).", path, want, got);
+    return 0;
+}
+
+/* ResourcePackRepository.setServerResourcePack: validatePack, then scheduleResourcesRefresh */
+static int rp_set_server_pack(Game *g, const char *path) {
+    if (!assets_set_server_pack(path)) {
+        log_warn("Server resourcepack is invalid, ignoring it");
+        return 0;
+    }
+    log_info("resource pack: applied %s", path);
+    g_rp_refresh_pending = 1;
+    return 1;
+}
+
+/* deleteOldServerResourcesPacks: everything but the ten most recently modified files */
+typedef struct { char name[300]; double mtime; } RpOld;
+static RpOld *g_rp_old;
+static int g_rp_old_n, g_rp_old_cap;
+static void rp_old_visit(void *ctx, const char *name, int is_dir) {
+    (void)ctx;
+    if (is_dir) return;
+    if (g_rp_old_n == g_rp_old_cap) {
+        g_rp_old_cap = g_rp_old_cap ? g_rp_old_cap * 2 : 32;
+        g_rp_old = xrealloc(g_rp_old, sizeof(RpOld) * (size_t)g_rp_old_cap);
+    }
+    snprintf(g_rp_old[g_rp_old_n].name, sizeof g_rp_old[0].name, "%s", name);
+    g_rp_old_n++;
+}
+static int rp_old_cmp(const void *a, const void *b) {
+    double x = ((const RpOld *)a)->mtime, y = ((const RpOld *)b)->mtime;
+    return x < y ? 1 : x > y ? -1 : 0;     /* LASTMODIFIED_REVERSE: newest first */
+}
+static void rp_delete_old(const char *dir) {
+    g_rp_old_n = 0;
+    dir_list(dir, rp_old_visit, NULL);
+    for (int i = 0; i < g_rp_old_n; i++) {
+        char p[1400];
+        snprintf(p, sizeof p, "%s/%s", dir, g_rp_old[i].name);
+        g_rp_old[i].mtime = file_mtime(p);
+    }
+    if (g_rp_old_n > 1) qsort(g_rp_old, (size_t)g_rp_old_n, sizeof(RpOld), rp_old_cmp);
+    for (int i = 10; i < g_rp_old_n; i++) {
+        char p[1400];
+        snprintf(p, sizeof p, "%s/%s", dir, g_rp_old[i].name);
+        log_info("Deleting old server resource pack %s", g_rp_old[i].name);
+        remove(p);
+    }
+}
+
+/* ResourcePackRepository.clearResourcePack: the download in progress is cancelled (its future fails: the file goes
+ * and FAILED_DOWNLOAD is answered, if anybody is still listening), and the server pack, if any, is dropped */
+static void rp_cancel_download(int answer) {
+    if (!g_rp_dl) return;
+    g_rp_dl->cancel = 1;
+    if (g_rp_thread) { net_thread_join(g_rp_thread); g_rp_thread = NULL; }
+    remove(g_rp_dl->path);
+    if (answer) rp_status(2);
+    net_mutex_free(g_rp_dl->lock);
+    free(g_rp_dl);
+    g_rp_dl = NULL;
+}
+
+static void rp_clear(Game *g, int answer) {
+    (void)g;
+    rp_cancel_download(answer);
+    if (assets_server_pack()) {
+        assets_clear_server_pack();
+        g_rp_refresh_pending = 1;
+    }
+}
+
 static void rp_download(Game *g, const char *url, const char *hash) {
-    (void)hash;
-    log_warn("resource pack: cannot download %s (no HTTPS support); answering FAILED_DOWNLOAD", url);
-    rp_status(2);
+    if (!g) g = g_net.game;
+    rp_status(3);                                  /* ACCEPTED, before downloadResourcePack is called */
+    char dir[1300], name[41];
+    snprintf(dir, sizeof dir, "%s/server-resource-packs", assets_game_dir());
+    dir_create_all(dir);
+    sha1_hex((const uint8_t *)url, strlen(url), name);
+    /* the hash only counts when it is 40 hex digits (SHA1.matcher(hash).matches()) */
+    int hash_ok = strlen(hash) == 40;
+    for (int i = 0; hash_ok && hash[i]; i++) if (!isxdigit((unsigned char)hash[i])) hash_ok = 0;
+    const char *want = hash_ok ? hash : "";
+    char path[1400];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    rp_clear(g, 1);
+    if (file_exists(path)) {
+        if (rp_check_hash(want, path)) {
+            /* the existing file: setServerResourcePack's future decides the answer */
+            rp_status(rp_set_server_pack(g, path) ? 0 : 2);
+            return;
+        }
+        log_warn("Deleting file %s", path);
+        remove(path);
+    }
+    rp_delete_old(dir);
+    RpDownload *d = xcalloc(1, sizeof *d);
+    d->lock = net_mutex_new();
+    snprintf(d->url, sizeof d->url, "%s", url);
+    snprintf(d->path, sizeof d->path, "%s", path);
+    snprintf(d->hash, sizeof d->hash, "%s", want);
+    snprintf(d->username, sizeof d->username, "%s", g_net.username[0] ? g_net.username : "Player");
+    snprintf(d->title, sizeof d->title, "%s", "");
+    snprintf(d->tr_title, sizeof d->tr_title, "%s", tr("resourcepack.downloading", "Downloading Resource Pack"));
+    snprintf(d->tr_requesting, sizeof d->tr_requesting, "%s", tr("resourcepack.requesting", "Making Request..."));
+    snprintf(d->tr_progress, sizeof d->tr_progress, "%s", tr("resourcepack.progress", "Downloading file (%s MB)..."));
+    g_rp_dl = d;
+    if (g && g_net_hooks.resource_pack_working) g_net_hooks.resource_pack_working(g);   /* GuiScreenWorking */
+    g_rp_thread = net_thread_start(rp_download_main, d);
+}
+
+/* the download's callbacks, on the game thread once the Runnable has returned: ResourcePackRepository's own
+ * (checkHash, then setServerResourcePack or delete the file) and createDownloadCallback's - which answers
+ * SUCCESSFULLY_LOADED whenever the Runnable returned, because HttpUtil catches its own exceptions */
+static void rp_download_poll(Game *g) {
+    if (!g_rp_dl || !g_rp_dl->finished) return;
+    RpDownload *d = g_rp_dl;
+    if (g_rp_thread) { net_thread_join(g_rp_thread); g_rp_thread = NULL; }
+    g_rp_dl = NULL;
+    if (rp_check_hash(d->hash, d->path)) rp_set_server_pack(g, d->path);
+    else { log_warn("Deleting file %s", d->path); remove(d->path); }
+    rp_status(0);
+    net_mutex_free(d->lock);
+    free(d);
+}
+
+/* GuiScreenWorking.drawScreen's state: 0 when no download is running (the screen closes) */
+int net_resource_pack_working(char *title, size_t tn, char *stage, size_t sn, int *progress) {
+    RpDownload *d = g_rp_dl;
+    if (!d) return 0;
+    net_mutex_lock(d->lock);
+    int done = d->done_working;
+    snprintf(title, tn, "%s", d->title);
+    snprintf(stage, sn, "%s", d->stage);
+    *progress = d->progress;
+    net_mutex_unlock(d->lock);
+    return !done;
 }
 
 static void handle_resource_pack(Game *g, const char *url, const char *hash) {
@@ -1408,7 +1690,7 @@ static void add_network_entity(Game *g, Entity *e, int id, double x, double y, d
 
 /* EntityOtherPlayerMP's GameProfile: handleSpawnPlayer takes it from the player list entry of the UUID at spawn time
  * and keeps it for the entity's life (EntityPlayer.getName) */
-typedef struct { int entity_id; char name[17]; } ProfileName;
+typedef struct { int entity_id; char name[17]; int sleeping, bed_x, bed_y, bed_z; } ProfileName;
 static ProfileName *g_profile_names;
 static int g_profile_name_count, g_profile_name_cap;
 
@@ -1419,6 +1701,7 @@ static void profile_name_set(int entity_id, const char *name) {
         g_profile_name_cap = g_profile_name_cap ? g_profile_name_cap * 2 : 16;
         g_profile_names = xrealloc(g_profile_names, sizeof(ProfileName) * (size_t)g_profile_name_cap);
     }
+    memset(&g_profile_names[g_profile_name_count], 0, sizeof g_profile_names[0]);
     g_profile_names[g_profile_name_count].entity_id = entity_id;
     snprintf(g_profile_names[g_profile_name_count].name, 17, "%s", name);
     g_profile_name_count++;
@@ -1429,6 +1712,23 @@ static void profile_names_clear(void) { g_profile_name_count = 0; }
 static void profile_name_drop(int entity_id) {
     for (int i = 0; i < g_profile_name_count; i++)
         if (g_profile_names[i].entity_id == entity_id) { g_profile_names[i] = g_profile_names[--g_profile_name_count]; return; }
+}
+
+static ProfileName *profile_of(int entity_id) {
+    for (int i = 0; i < g_profile_name_count; i++) if (g_profile_names[i].entity_id == entity_id) return &g_profile_names[i];
+    return NULL;
+}
+
+/* EntityPlayer.isPlayerSleeping / bedLocation of another player (EntityOtherPlayerMP), from SPacketUseBed until the
+ * wake-up animation: 1 when it is lying in the bed at *x, *y, *z */
+int net_player_entity_bed(const Entity *e, int *x, int *y, int *z) {
+    if (!e || e->kind != ENT_PLAYER || e->player) return 0;
+    ProfileName *pn = profile_of(e->id);
+    if (!pn || !pn->sleeping) return 0;
+    if (x) *x = pn->bed_x;
+    if (y) *y = pn->bed_y;
+    if (z) *z = pn->bed_z;
+    return 1;
 }
 
 const char *net_player_entity_name(const Entity *e) {
@@ -1545,6 +1845,9 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         }
         if (type == 70) e->fallTile = block_state_from_legacy(data & 4095, (data >> 12) & 15);
         add_network_entity(g, e, eid, x, y, z, yaw, pitch);
+        /* new EntityLargeFireball / EntitySmallFireball / EntityWitherSkull / EntityDragonFireball(world, x, y, z,
+         * speedX / 8000, ...): the speed fields carry the fireball's acceleration */
+        if (type == 63 || type == 64 || type == 66 || type == 93) projectile_fireball_set_acceleration(e, vx / 8000.0, vy / 8000.0, vz / 8000.0);
         if (type == 71 || type == 77) {
             /* EntityItemFrame (data = horizontal facing) / EntityLeashKnot: placed on their block */
             entity_net_init_hanging(e, (int)floor(x), (int)floor(y), (int)floor(z), type == 71 ? data : 0, NULL);
@@ -1648,10 +1951,23 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         if (!e || r->err) return 1;
         if (anim == 0 || anim == 3) { e->swingProgressInt = -1; e->isSwingInProgress = 1; e->swinging_hand = anim == 3; }
         else if (anim == 1) { e->hurtTime = e->maxHurtTime = 10; }
+        else if (anim == 2 && e->kind == ENT_PLAYER) {
+            /* EntityPlayer.wakeUpPlayer(false, false, false) on the other player: up out of the bed, full size */
+            ProfileName *pn = profile_of(eid);
+            if (pn) pn->sleeping = 0;
+            entity_set_size(e, 0.6f, 1.8f);
+        }
         else if (anim == 4 || anim == 5) add_emitter(g, eid, anim == 4 ? PT_CRIT : PT_CRIT_MAGIC);   /* critical / sharpness hit */
         return 1;
     }
-    case SP_ENTITY: pr_varint(r); return 1;
+    case SP_ENTITY: {
+        /* handleEntityMovement with SPacketEntity's zero move and no look: the interpolation is aimed at the server
+         * position again and onGround is cleared (the packet carries no flag) */
+        Entity *e = net_entity(g, pr_varint(r));
+        if (!e || r->err || (g->player && e == &g->player->e)) return 1;
+        entity_net_move_relative(e, 0, 0, 0, 0, 0.0f, 0.0f, 0);
+        return 1;
+    }
     case SP_ENTITY_REL_MOVE: case SP_ENTITY_LOOK_MOVE: case SP_ENTITY_LOOK: {
         Entity *e = net_entity(g, pr_varint(r));
         int dx = 0, dy = 0, dz = 0;
@@ -1821,8 +2137,10 @@ static void handle_respawn(Game *g, PRead *r) {
         clear_window();
         if (g_net_hooks.world_created) g_net_hooks.world_created(g, nw);
     }
-    /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP, with no hook out and no hand in use */
+    /* Minecraft.setDimensionAndSpawnPlayer: a fresh EntityPlayerSP, with no hook out and no hand in use, and it is
+     * the render view entity again */
     g_net.valid_health = 0;
+    g_net.camera_entity_id = 0;
     p->fishing_hook = NULL;
     p->using_hand = 0;
     p->item_in_use_count = 0;
@@ -2017,94 +2335,147 @@ static void handle_map(Game *g, PRead *r) {
     free(data);
 }
 
-static void json_quoted(Buf *b, const char *s) {
-    buf_push(b, "\"", 1);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') { buf_push(b, "\\", 1); buf_push(b, (const char *)p, 1); }
-        else if (*p < 0x20) { char e[8]; snprintf(e, sizeof e, "\\u%04x", *p); buf_push(b, e, 6); }
-        else buf_push(b, (const char *)p, 1);
+/* SPacketAdvancementInfo -> ClientAdvancementManager.read: on firstSync the list and the progress start over; the
+ * removed advancements go (with their children), the new ones are loaded (AdvancementList.loadAdvancements: passes
+ * until every parent resolves), and each progress update replaces that advancement's progress - with a toast when
+ * it leaves the advancement done and its display asks for one (not on the first sync). */
+typedef struct {
+    char *id, *parent, *title, *description, *background;
+    int has_display, frame, flags;
+    ItemStack icon;
+    float x, y;
+    char **criteria; int criteria_count;
+    char ***reqs; int *req_len; int req_count;
+} NetAdvDef;
+
+static void adv_def_free(NetAdvDef *d) {
+    free(d->id); free(d->parent); free(d->title); free(d->description); free(d->background);
+    stack_free(&d->icon);
+    for (int k = 0; k < d->criteria_count; k++) free(d->criteria[k]);
+    free(d->criteria);
+    for (int g = 0; g < d->req_count; g++) {
+        for (int k = 0; k < d->req_len[g]; k++) free(d->reqs[g][k]);
+        free(d->reqs[g]);
     }
-    buf_push(b, "\"", 1);
+    free(d->reqs);
+    free(d->req_len);
 }
 
-/* SPacketAdvancementInfo. The advancement definitions are not used (the client loads the same files from the jar):
- * only the progress is applied, through the vanilla progress JSON that advancements.c already parses. */
-static void handle_advancement_info(PRead *r) {
+static void handle_advancement_info(Game *g, PRead *r) {
     int first_sync = pr_bool(r);
     int n = pr_varint(r);
+    if (r->err || n < 0 || n > 65536) return;
+    NetAdvDef *defs = xcalloc((size_t)n + 1, sizeof *defs);
+    int nd = 0;
     for (int i = 0; i < n && !r->err; i++) {
-        free(pr_string_alloc(r, 32767));                       /* id */
-        if (pr_bool(r)) free(pr_string_alloc(r, 32767));        /* parent id */
-        if (pr_bool(r)) {                                       /* DisplayInfo */
-            free(pr_string_alloc(r, 32767));                    /* title component */
-            free(pr_string_alloc(r, 32767));                    /* description component */
-            ItemStack icon = pr_slot(r);
-            stack_free(&icon);
-            pr_varint(r);                                       /* FrameType */
-            int flags = pr_i32(r);
-            if (flags & 1) free(pr_string_alloc(r, 32767));      /* background texture */
-            pr_f32(r); pr_f32(r);                                /* tree x / y */
+        NetAdvDef *d = &defs[nd++];
+        d->id = pr_string_alloc(r, 32767);
+        if (pr_bool(r)) d->parent = pr_string_alloc(r, 32767);
+        if ((d->has_display = pr_bool(r)) != 0) {                /* DisplayInfo.read */
+            d->title = pr_string_alloc(r, 32767);
+            d->description = pr_string_alloc(r, 32767);
+            d->icon = pr_slot(r);
+            d->frame = pr_varint(r);
+            d->flags = pr_i32(r);
+            if (d->flags & 1) d->background = pr_string_alloc(r, 32767);
+            d->x = pr_f32(r);
+            d->y = pr_f32(r);
         }
-        int criteria = pr_varint(r);
-        for (int k = 0; k < criteria && !r->err; k++) free(pr_string_alloc(r, 32767));
+        int criteria = pr_varint(r);                             /* Criterion.criteriaFromNetwork */
+        if (criteria < 0 || criteria > 65536) { r->err = 1; break; }
+        d->criteria = xcalloc((size_t)criteria + 1, sizeof(char *));
+        for (int k = 0; k < criteria && !r->err; k++) d->criteria[d->criteria_count++] = pr_string_alloc(r, 32767);
         int reqs = pr_varint(r);
+        if (reqs < 0 || reqs > 65536) { r->err = 1; break; }
+        d->reqs = xcalloc((size_t)reqs + 1, sizeof(char **));
+        d->req_len = xcalloc((size_t)reqs + 1, sizeof(int));
         for (int k = 0; k < reqs && !r->err; k++) {
             int m = pr_varint(r);
-            for (int j = 0; j < m && !r->err; j++) free(pr_string_alloc(r, 32767));
+            if (m < 0 || m > 65536) { r->err = 1; break; }
+            d->reqs[k] = xcalloc((size_t)m + 1, sizeof(char *));
+            d->req_count++;
+            for (int jx = 0; jx < m && !r->err; jx++) d->reqs[k][d->req_len[k]++] = pr_string_alloc(r, 32767);
         }
     }
-    int removed = pr_varint(r);
-    for (int i = 0; i < removed && !r->err; i++) free(pr_string_alloc(r, 32767));
-    int progress = pr_varint(r);
-    if (r->err || progress < 0) return;
-    if (first_sync) {
-        /* ClientAdvancementManager.read with firstSync: the advancement progress starts over; the recipe book is a
-         * separate object (RecipeBookClient) that SPacketRecipeBook INIT already filled, so it is kept */
-        Nbt *book = adv_recipe_book_write("recipeBook");
-        adv_reset_progress();
-        adv_recipe_book_read(book);
-        nbt_free(book);
-    }
-    Buf json = {0};
-    buf_push(&json, "{", 1);
-    int written = 0;
-    for (int i = 0; i < progress && !r->err; i++) {
-        char *id = pr_string_alloc(r, 32767);
+    int removed = r->err ? 0 : pr_varint(r);
+    char **gone = xcalloc((size_t)(removed > 0 && removed <= 65536 ? removed : 0) + 1, sizeof(char *));
+    int ngone = 0;
+    for (int i = 0; i < removed && removed <= 65536 && !r->err; i++) gone[ngone++] = pr_string_alloc(r, 32767);
+    int progress = r->err ? 0 : pr_varint(r);
+    /* the progress map: id, then criterion -> (obtained, date) */
+    typedef struct { char *id; char **names; int64_t *times; int count; } NetAdvProgress;
+    NetAdvProgress *prog = xcalloc((size_t)(progress > 0 && progress <= 65536 ? progress : 0) + 1, sizeof *prog);
+    int nprog = 0;
+    for (int i = 0; i < progress && progress <= 65536 && !r->err; i++) {
+        NetAdvProgress *q = &prog[nprog++];
+        q->id = pr_string_alloc(r, 32767);
         int criteria = pr_varint(r);
-        Buf entry = {0};
-        int obtained = 0, total = 0;
+        if (criteria < 0 || criteria > 65536) { r->err = 1; break; }
+        q->names = xcalloc((size_t)criteria + 1, sizeof(char *));
+        q->times = xcalloc((size_t)criteria + 1, sizeof(int64_t));
         for (int k = 0; k < criteria && !r->err; k++) {
             char *name = pr_string_alloc(r, 32767);
-            total++;
-            if (pr_bool(r)) {
-                int64_t millis = pr_i64(r);
-                char stamp[64];
-                if (!adv_format_date(millis / 1000, stamp, sizeof stamp)) snprintf(stamp, sizeof stamp, "1970-01-01 00:00:00 +0000");
-                if (obtained) buf_push(&entry, ",", 1);
-                json_quoted(&entry, name);
-                buf_push(&entry, ":", 1);
-                json_quoted(&entry, stamp);
-                obtained++;
-            }
-            free(name);
+            if (pr_bool(r)) { q->names[q->count] = name; q->times[q->count++] = pr_i64(r) / 1000; }
+            else free(name);
         }
-        if (!r->err && obtained > 0) {
-            if (written) buf_push(&json, ",", 1);
-            json_quoted(&json, id);
-            buf_push(&json, ":{\"criteria\":{", 13);
-            buf_push(&json, entry.data, entry.len);
-            buf_push(&json, "},\"done\":", 9);
-            buf_push(&json, obtained >= total ? "true}" : "false}", obtained >= total ? 5 : 6);
-            written++;
-            g_net.advancements_received++;
-        }
-        buf_free(&entry);
-        free(id);
     }
-    buf_push(&json, "}", 1);
-    buf_push(&json, "", 1);
-    if (written) adv_progress_from_json((const char *)json.data);
-    buf_free(&json);
+    if (!r->err) {
+        if (first_sync) {
+            /* ClientAdvancementManager.read with firstSync: the advancement progress starts over; the recipe book
+             * is a separate object (RecipeBookClient) that SPacketRecipeBook INIT already filled, so it is kept */
+            Nbt *book = adv_recipe_book_write("recipeBook");
+            adv_reset_progress();
+            adv_recipe_book_read(book);
+            nbt_free(book);
+        }
+        adv_client_begin(first_sync);
+        for (int i = 0; i < ngone; i++) adv_client_remove(gone[i]);
+        /* AdvancementList.loadAdvancements: as many passes as it takes for the parents to resolve */
+        int left = nd, pass = 1;
+        uint8_t *done = xcalloc((size_t)nd + 1, 1);
+        while (left > 0 && pass) {
+            pass = 0;
+            for (int i = 0; i < nd; i++) {
+                if (done[i]) continue;
+                NetAdvDef *d = &defs[i];
+                AdvClientDef cd;
+                memset(&cd, 0, sizeof cd);
+                cd.id = d->id; cd.parent = d->parent; cd.has_display = d->has_display;
+                cd.title_json = d->title; cd.description_json = d->description;
+                cd.icon = stack_copy(&d->icon);
+                cd.frame = d->frame; cd.flags = d->flags; cd.background = d->background;
+                cd.x = d->x; cd.y = d->y;
+                cd.criteria = (const char *const *)d->criteria; cd.criteria_count = d->criteria_count;
+                cd.requirements = (const char *const *const *)d->reqs; cd.requirement_len = d->req_len;
+                cd.requirement_count = d->req_count;
+                if (!adv_client_define(&cd)) { stack_free(&cd.icon); continue; }
+                done[i] = 1;
+                left--;
+                pass = 1;
+            }
+        }
+        if (left > 0) log_warn("net: couldn't load %d advancements (their parents are unknown)", left);
+        free(done);
+        for (int i = 0; i < nprog; i++) {
+            Advancement *a = adv_client_known(prog[i].id) ? adv_get(prog[i].id) : NULL;
+            if (!a) { log_warn("Server informed client about progress for unknown advancement %s", prog[i].id); continue; }
+            adv_client_set_progress(a, (const char *const *)prog[i].names, prog[i].times, prog[i].count);
+            g_net.advancements_received++;
+            if (!first_sync && adv_is_done(a) && a->has_display && a->show_toast && g_net_hooks.advancement_toast)
+                g_net_hooks.advancement_toast(g, a);
+        }
+    }
+    for (int i = 0; i < nd; i++) adv_def_free(&defs[i]);
+    free(defs);
+    for (int i = 0; i < ngone; i++) free(gone[i]);
+    free(gone);
+    for (int i = 0; i < nprog; i++) {
+        free(prog[i].id);
+        for (int k = 0; k < prog[i].count; k++) free(prog[i].names[k]);
+        free(prog[i].names);
+        free(prog[i].times);
+    }
+    free(prog);
 }
 
 static void handle_play(Game *g, int id, PRead *r) {
@@ -2114,8 +2485,10 @@ static void handle_play(Game *g, int id, PRead *r) {
         id != SP_PLAYER_LIST_ITEM && id != SP_SERVER_DIFFICULTY && id != SP_PLAYER_LIST_HEADER_FOOTER && id != SP_BOSS_BAR &&
         id != SP_CHAT && id != SP_SCOREBOARD_OBJECTIVE && id != SP_UPDATE_SCORE && id != SP_DISPLAY_OBJECTIVE &&
         id != SP_TEAMS && id != SP_TAB_COMPLETE && id != SP_STATISTICS && id != SP_ADVANCEMENT_INFO &&
-        id != SP_SELECT_ADVANCEMENT_TAB)
+        id != SP_SELECT_ADVANCEMENT_TAB) {
+        g_packet_unread = 1;
         return;   /* world-bound packet before Join Game */
+    }
 #ifdef NET_ENTITIES
     if (w && handle_entity_packet(g, id, r)) return;
 #endif
@@ -2372,7 +2745,7 @@ static void handle_play(Game *g, int id, PRead *r) {
         int breaker = pr_varint(r);
         int x, y, z;
         pr_position(r, &x, &y, &z);
-        int progress = pr_i8(r);
+        int progress = pr_u8(r);          /* readUnsignedByte: -1 arrives as 255, which removes the entry */
         if (!r->err && g_net_hooks.block_break_progress) g_net_hooks.block_break_progress(g, breaker, x, y, z, progress);
         break;
     }
@@ -2384,6 +2757,8 @@ static void handle_play(Game *g, int id, PRead *r) {
         if (!r->err && t && world_get_chunk_if_loaded(w, x >> 4, z >> 4)) {
             update_tile_entity(w, action, t, x, y, z);
             world_mark_render_dirty(w, x, y, z, x, y, z);
+            /* handleUpdateTileEntity: a command block's data arriving refreshes the GuiCommandBlock open on it */
+            if (action == 2 && g_net_hooks.command_block_updated) g_net_hooks.command_block_updated(g, x, y, z);
         }
         nbt_free(t);
         break;
@@ -2396,7 +2771,10 @@ static void handle_play(Game *g, int id, PRead *r) {
     }
     case SP_COMBAT_EVENT: {
         int ev = pr_varint(r);
-        if (ev == 2) {
+        if (ev == 1) {                     /* END_COMBAT: the duration and the attacker's id (Twitch metadata) */
+            pr_varint(r);
+            pr_i32(r);
+        } else if (ev == 2) {
             int player_id = pr_varint(r);
             pr_i32(r);
             char *json = pr_string_alloc(r, 32767);
@@ -2410,9 +2788,12 @@ static void handle_play(Game *g, int id, PRead *r) {
         break;
     }
     case SP_SERVER_DIFFICULTY: {
+        /* handleServerDifficulty: the difficulty and its lock into the WorldClient's WorldInfo */
         int d = pr_u8(r);
+        int locked = pr_bool(r);
+        if (r->err) break;
         g_net.difficulty = d;
-        if (w) w->info.difficulty = d;
+        if (w) { w->info.difficulty = d; w->info.difficulty_locked = locked; }
         break;
     }
     case SP_TITLE: handle_title(g, r); break;
@@ -2499,7 +2880,7 @@ static void handle_play(Game *g, int id, PRead *r) {
         if (g_net_hooks.stats_updated) g_net_hooks.stats_updated(g);   /* IProgressMeter.onStatsUpdated */
         break;
     }
-    case SP_ADVANCEMENT_INFO: handle_advancement_info(r); break;
+    case SP_ADVANCEMENT_INFO: handle_advancement_info(g, r); break;
     case SP_SELECT_ADVANCEMENT_TAB: {
         g_net.selected_advancement_tab[0] = 0;
         if (pr_bool(r)) pr_string(r, g_net.selected_advancement_tab, sizeof g_net.selected_advancement_tab, 32767);
@@ -2507,8 +2888,10 @@ static void handle_play(Game *g, int id, PRead *r) {
     }
     case SP_MAP: handle_map(g, r); break;
     case SP_CAMERA: {
+        /* handleCamera: setRenderViewEntity(packet.getEntity(world)) - an id this client has no entity for is
+         * ignored, and the camera stays where it was */
         int eid = pr_varint(r);
-        if (!r->err) g_net.camera_entity_id = eid;
+        if (!r->err && net_entity(g, eid)) g_net.camera_entity_id = eid;
         break;
     }
     case SP_COOLDOWN: {
@@ -2645,13 +3028,55 @@ static void handle_play(Game *g, int id, PRead *r) {
         int eid = pr_varint(r);
         int x, y, z;
         pr_position(r, &x, &y, &z);
-        if (!r->err && p && eid == p->e.id) { p->sleeping = 1; p->bed_x = x; p->bed_y = y; p->bed_z = z; p->sleep_timer = 0; }
+        if (!r->err && p && eid == p->e.id) {
+            /* EntityPlayer.trySleep on the client's own player: out of any vehicle, shrunk, into the bed */
+            if (p->e.riding) entity_dismount(&p->e);
+            entity_set_size(&p->e, 0.2f, 0.2f);
+            BState bs = world_get_state(w, x, y, z);
+            double fx = 0.5, fz = 0.5;
+            if (world_get_chunk_if_loaded(w, x >> 4, z >> 4) && BS_ID(bs) == 26) {
+                Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
+                fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
+                fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
+            }
+            entity_set_position(&p->e, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
+            p->e.motionX = p->e.motionY = p->e.motionZ = 0.0;
+            p->sleeping = 1; p->bed_x = x; p->bed_y = y; p->bed_z = z; p->sleep_timer = 0;
+        }
+        else if (!r->err) {
+            /* handleUseBed -> EntityPlayer.trySleep on another player's client copy: shrunk to 0.2, put in the bed
+             * (0.4 towards the head end when the bed is loaded), lying until SPacketAnimation 2 wakes it */
+            Entity *o = world_entity_by_id(w, eid);
+            ProfileName *pn = o && o->kind == ENT_PLAYER ? profile_of(eid) : NULL;
+            if (pn) {
+                if (o->riding) entity_dismount(o);
+                entity_set_size(o, 0.2f, 0.2f);
+                BState bs = world_get_state(w, x, y, z);
+                int loaded = world_get_chunk_if_loaded(w, x >> 4, z >> 4) != NULL;
+                double fx = 0.5, fz = 0.5;
+                if (loaded && BS_ID(bs) == 26) {
+                    Facing f = (Facing)(bs_get(bs, &PROP_HFACING) + 2);
+                    fx = (double)(0.5f + (float)FACE_DX[f] * 0.4f);
+                    fz = (double)(0.5f + (float)FACE_DZ[f] * 0.4f);
+                }
+                entity_set_position(o, (double)((float)x + (float)fx), (double)((float)y + 0.6875f), (double)((float)z + (float)fz));
+                o->motionX = o->motionY = o->motionZ = 0.0;
+                pn->sleeping = 1;
+                pn->bed_x = x; pn->bed_y = y; pn->bed_z = z;
+            }
+        }
         break;
     }
     case SP_ANIMATION: {
         int eid = pr_varint(r);
         int anim = pr_u8(r);
-        if (!r->err && p && eid == p->e.id && anim == 2) p->sleeping = 0;   /* wake up */
+        if (!r->err && p && eid == p->e.id && anim == 2 && p->sleeping) {
+            /* EntityPlayer.wakeUpPlayer(false, false, false): full size, out at the bed's safe exit, and the
+             * sleep timer at 100 so the dark overlay fades out over the next ten ticks */
+            entity_set_size(&p->e, 0.6f, 1.8f);
+            player_wake_up(p);
+            p->sleep_timer = 100;
+        }
         break;
     }
     case SP_ENTITY_STATUS: {
@@ -2721,10 +3146,54 @@ static void update_walking_player(Game *g) {
     g_net.prev_on_ground = e->onGround;
 }
 
+/* ================================================================== the decoder's checks (NettyPacketDecoder)
+ * EnumConnectionState.getPacket answers null for an id the state does not have ("Bad packet id N"), and a packet
+ * whose readPacketData left bytes behind is refused ("... was larger than I expected, found N bytes extra whilst
+ * reading packet N"). Both are IOExceptions thrown inside the decoder, so ByteToMessageDecoder wraps them in a
+ * DecoderException and NetworkManager.exceptionCaught closes the channel with disconnect.genericReason
+ * "Internal Exception: " + that exception. The class names are the MCP ones (getSimpleName). */
+static const char *const PLAY_PACKET_NAMES[] = {
+    "SPacketSpawnObject", "SPacketSpawnExperienceOrb", "SPacketSpawnGlobalEntity", "SPacketSpawnMob", "SPacketSpawnPainting", "SPacketSpawnPlayer", "SPacketAnimation", "SPacketStatistics", "SPacketBlockBreakAnim", "SPacketUpdateTileEntity", "SPacketBlockAction", "SPacketBlockChange", "SPacketUpdateBossInfo", "SPacketServerDifficulty", "SPacketTabComplete", "SPacketChat", "SPacketMultiBlockChange", "SPacketConfirmTransaction", "SPacketCloseWindow", "SPacketOpenWindow", "SPacketWindowItems", "SPacketWindowProperty", "SPacketSetSlot", "SPacketCooldown", "SPacketCustomPayload", "SPacketCustomSound", "SPacketDisconnect", "SPacketEntityStatus", "SPacketExplosion", "SPacketUnloadChunk", "SPacketChangeGameState", "SPacketKeepAlive", "SPacketChunkData", "SPacketEffect", "SPacketParticles", "SPacketJoinGame", "SPacketMaps", "SPacketEntity", "S15PacketEntityRelMove", "S17PacketEntityLookMove", "S16PacketEntityLook", "SPacketMoveVehicle", "SPacketSignEditorOpen", "SPacketPlaceGhostRecipe", "SPacketPlayerAbilities", "SPacketCombatEvent", "SPacketPlayerListItem", "SPacketPlayerPosLook", "SPacketUseBed", "SPacketRecipeBook", "SPacketDestroyEntities", "SPacketRemoveEntityEffect", "SPacketResourcePackSend", "SPacketRespawn", "SPacketEntityHeadLook", "SPacketSelectAdvancementsTab", "SPacketWorldBorder", "SPacketCamera", "SPacketHeldItemChange", "SPacketDisplayObjective", "SPacketEntityMetadata", "SPacketEntityAttach", "SPacketEntityVelocity", "SPacketEntityEquipment", "SPacketSetExperience", "SPacketUpdateHealth", "SPacketScoreboardObjective", "SPacketSetPassengers", "SPacketTeams", "SPacketUpdateScore", "SPacketSpawnPosition", "SPacketTimeUpdate", "SPacketTitle", "SPacketSoundEffect", "SPacketPlayerListHeaderFooter", "SPacketCollectItem", "SPacketEntityTeleport", "SPacketAdvancementInfo", "SPacketEntityProperties", "SPacketEntityEffect"
+};
+#define PLAY_PACKET_COUNT ((int)(sizeof PLAY_PACKET_NAMES / sizeof PLAY_PACKET_NAMES[0]))
+typedef char sc_play_packet_names_cover_every_id[PLAY_PACKET_COUNT == SP_COUNT ? 1 : -1];
+static const char *const LOGIN_PACKET_NAMES[] = {"SPacketDisconnect", "SPacketEncryptionRequest", "SPacketLoginSuccess", "SPacketEnableCompression"};
+
+
+static void decoder_bad_id(Game *g, int id) {
+    char msg[160];
+    net_bad_packet_id_text(id, msg, sizeof msg);
+    net_disconnect(g, msg);
+}
+
+/* a packet too short for what readPacketData reads: the decoder's DecoderException around what PacketBuffer threw */
+static int decoder_short(Game *g, int id, const PRead *body) {
+    char ex[320], msg[400];
+    size_t id_len = (size_t)net_varint_size(id);
+    /* NettyCompressionEncoder compresses a packet of threshold bytes or more; the inflated one is a heap buffer */
+    int heap = g_net.conn.compression >= 0 && id_len + body->len >= (size_t)g_net.conn.compression;
+    int kind = pr_exception_text(body, id_len, heap, ex, sizeof ex);
+    if (!kind) return 0;
+    snprintf(msg, sizeof msg, "Internal Exception: io.netty.handler.codec.DecoderException: %s", ex);
+    net_disconnect(g, msg);
+    return 1;
+}
+
+static void decoder_extra_bytes(Game *g, int state, int id, const char *name, size_t extra) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet %d/%d (%s) "
+             "was larger than I expected, found %d bytes extra whilst reading packet %d", state, id, name, (int)extra, id);
+    net_disconnect(g, msg);
+}
+
 /* ================================================================== tick */
 /* The connector, then every packet that has arrived (Minecraft.runGameLoop runs all the tasks the Netty thread queued,
  * once per frame before the ticks). Called by the frame loop and at the start of net_tick. */
 void net_poll(Game *g) {
+    if (g_rp_refresh_pending) {
+        g_rp_refresh_pending = 0;
+        if (g_net_hooks.resources_reloaded) g_net_hooks.resources_reloaded(g);
+    }
     if (g_net.state == NET_IDLE) return;
     g_net.game = g;
     if (g_net.state == NET_CONNECTING) {
@@ -2769,15 +3238,29 @@ void net_poll(Game *g) {
         }
         g_net.last_packet_time = net_time();
         NetState st = g_net.state;
+        int count = st == NET_LOGIN ? 4 : PLAY_PACKET_COUNT;
+        /* NettyPacketDecoder runs only in a socket's pipeline: provideLocalClient's LocalChannel hands Packet
+         * objects across, so nothing on the pipe is ever decoded, too short or too long */
+        int decoded = !g_net.conn.pipe;
+        if (decoded && (id < 0 || id >= count)) { decoder_bad_id(g, id); return; }
+        g_packet_unread = 0;
         if (st == NET_LOGIN) handle_login(g, id, &body);
         else handle_play(g, id, &body);
         if (g_net.state == NET_IDLE) return;
+        if (decoded && body.err && !g_packet_unread && decoder_short(g, id, &body)) return;
+        /* SPacketCustomPayload keeps whatever follows the channel as its data, so nothing is ever left over */
+        if (decoded && !body.err && body.pos < body.len && !g_packet_unread && !(st == NET_PLAY && id == SP_CUSTOM_PAYLOAD)) {
+            decoder_extra_bytes(g, st == NET_LOGIN ? 2 : 0, id, st == NET_LOGIN ? LOGIN_PACKET_NAMES[id] : PLAY_PACKET_NAMES[id],
+                                body.len - body.pos);
+            return;
+        }
     }
 }
 
 void net_tick(Game *g) {
     if (g_net.state == NET_IDLE) return;
     net_poll(g);
+    rp_download_poll(g);
     if (g_net.state == NET_IDLE || g_net.state == NET_CONNECTING) return;
 #ifdef NET_ENTITIES
     /* WorldClient.updateEntities: interpolation / client animation of the server's entities (entity_net.c).

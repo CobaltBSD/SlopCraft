@@ -2106,7 +2106,9 @@ enum { GUI_COMMAND_BLOCK_ = 30 };
 static int command_activated(const Block *b, World *w, int x, int y, int z, BState s, Entity *player, int hand, Facing face, float hx, float hy, float hz) {
     UNUSED(b, s, hand, face, hx, hy, hz);
     if (!player || !player_can_use_command_block(player) || !tile_get_or_create(w, x, y, z)) return 0;
-    if (!w->is_remote) player_open_container(player, w, x, y, z, GUI_COMMAND_BLOCK_);
+    /* displayGuiCommandBlock: the client's EntityPlayerSP opens GuiCommandBlock, the server's EntityPlayerMP sends the
+     * tile entity (server_window.c) */
+    player_open_container(player, w, x, y, z, GUI_COMMAND_BLOCK_);
     return 1;
 }
 static int quantity_zero(const Block *b, BState s, int fortune, JRandom *r) { UNUSED(b, s, fortune, r); return 0; }

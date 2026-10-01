@@ -104,6 +104,31 @@ char *adv_progress_to_json(void);                     /* malloc'd, Gson pretty p
 int  adv_format_date(int64_t t, char *out, int n);    /* "yyyy-MM-dd HH:mm:ss Z" in local time */
 int  adv_parse_date(const char *s, int64_t *t);
 
+/* ---------------------------------------------------------------- ClientAdvancementManager (SPacketAdvancementInfo)
+ * A client connected to a server knows the advancements that server sent it - the jar's are only where the ones
+ * with the same id get their criteria and layout from - and their progress as the server last sent it. */
+typedef struct AdvClientDef {
+    const char *id, *parent;               /* parent NULL for a root */
+    int has_display;
+    const char *title_json, *description_json;
+    ItemStack icon;                        /* taken over */
+    int frame, flags;                      /* DisplayInfo flags: 1 background, 2 showToast, 4 hidden */
+    const char *background;                /* the texture ResourceLocation, NULL for none */
+    float x, y;
+    const char *const *criteria;           /* criterion names */
+    int criteria_count;
+    const char *const *const *requirements;   /* groups of criterion names */
+    const int *requirement_len;
+    int requirement_count;
+} AdvClientDef;
+void adv_client_begin(int first_sync);     /* firstSync: the list and the progress start over */
+void adv_client_end(void);                 /* the connection is over: the jar's view again */
+int  adv_client_known(const char *id);     /* in the client's AdvancementList */
+Advancement *adv_client_define(const AdvClientDef *d);   /* NULL while the parent is not known yet */
+void adv_client_remove(const char *id);    /* AdvancementList.removeAll: it and its children */
+/* the progress of one advancement replaced by the server's: names[i] obtained at times[i] (unix seconds) */
+void adv_client_set_progress(Advancement *a, const char *const *names, const int64_t *times, int n);
+
 /* text of a display component (title / description) with formatting codes, translated through i18n */
 void adv_title(const Advancement *a, char *out, int n);
 void adv_description(const Advancement *a, char *out, int n);

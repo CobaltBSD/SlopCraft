@@ -91,10 +91,13 @@ typedef struct Player {
     int last_xp_sound;
     int xp_orb_cooldown;
     struct Entity *fishing_hook;
+    int is_mp;                  /* an EntityPlayerMP the server serves (server_players.c): its updateFallState is a no-op */
 } Player;
 
 Player *player_create(World *w);
 void    player_server_tick(Player *p);            /* EntityPlayerMP.onUpdateEntity's EntityPlayer.onUpdate parts */
+void    player_add_movement_exhaustion(Player *p, double dx, double dy, double dz);   /* addMovementStat */
+void    player_server_travel(Player *p);          /* an EntityPlayerMP's onLivingUpdate movement (no input) */
 void    player_inventory_pick_item(Player *p, int slot);   /* InventoryPlayer.pickItem (MC|PickItem) */
 void    player_free(Player *p);
 void    player_load(Player *p, const Nbt *tag);     /* EntityPlayer.readEntityFromNBT */

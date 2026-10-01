@@ -1420,9 +1420,11 @@ static int sv_hooks_installed;
 static void sv_open_container_hook(void *ctx, Player *p, int x, int y, int z, int kind) {
     ServerPlayer *sp = p ? sv_player_of(&p->e) : NULL;
     if (sp && sp->c) {
-        /* the command block / structure block / command minecart editors are not containers at all: vanilla's
-         * displayGuiCommandBlock just sends the tile entity update, which the chunk map already does */
-        if (kind == 30 || kind == 31 || kind == 104) return;
+        /* the command block / structure block / command minecart editors are not containers at all: the client
+         * opens them itself, and for the command block displayGuiCommandBlock sends its tile entity (the structure
+         * block's is in every chunk packet, the cart's command is entity metadata) */
+        if (kind == 30) { sv_send_command_block_update(sp, p->e.world, x, y, z); return; }
+        if (kind == 31 || kind == 104) return;
         if (kind >= 100) {
             Entity *e = world_entity_by_id(p->e.world, x);     /* entity kinds carry the entity id in x */
             if (e) sv_window_open_entity(sp, e, kind);

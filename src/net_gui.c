@@ -1079,6 +1079,7 @@ void net_tab_overlay_draw(Game *g) {
     int n = 0, integrated = 0;
     const NetObjective *list_obj = net_display_objective(0);
     if (net_in_play()) {
+        integrated = net_is_local();        /* Minecraft.isIntegratedServerRunning: single player, or its LAN host */
         n = g_net.player_count > 128 ? 128 : g_net.player_count;
         memcpy(list, g_net.players, sizeof list[0] * (size_t)n);
     } else if (g->world && g->player && !g->world->is_remote) {
@@ -1258,10 +1259,10 @@ void net_boss_overlay_draw(Game *g) {
 
 /* GuiIngame.renderScoreboard (commands agent: exact layout; also drawn for the single player scoreboard mirror).
  * Both overlays belong to renderGameOverlay, so F1 hides them. */
-void net_scoreboard_draw(Game *g) {
-    if (g_options.hide_gui) return;
-    if (net_in_play()) net_boss_overlay_draw(g);
-    else if (!g->world || g->world->is_remote) return;
+/* GuiIngame.renderScoreboard, called by hud_draw (gui.c) where renderGameOverlay draws it: after the titles,
+ * before the chat (the boss bars come earlier, after the attack indicator) */
+void net_sidebar_draw(Game *g) {
+    if (!net_in_play() && (!g->world || g->world->is_remote)) return;
     const NetObjective *o = net_sidebar_objective();
     if (!o) return;
     const NetScore *rows[15];

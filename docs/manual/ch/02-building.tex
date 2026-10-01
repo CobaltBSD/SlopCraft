@@ -167,7 +167,7 @@ answers for itself. What it linked is printed once:
 
 \begin{lstlisting}
 $ make
-make: system libraries: -lz -lcrypto -lpng -lz -lvorbisfile -lvorbis -logg -lm
+make: system libraries: -lz -lssl -lcrypto -lpng -lz -lvorbisfile -lvorbis -logg -lm
 \end{lstlisting}
 
 \noindent and it becomes part of the \src{build/.mode} stamp (\S\ref{sec:headlessbuild}), so changing the answer
@@ -179,8 +179,13 @@ on OpenBSD, where zlib and LibreSSL are in base). Setting the macros by hand ski
 
 \begin{lstlisting}
 make LIBFLAGS=-I/opt/include \
-     LIBLIBS='-L/opt/lib -lz -lcrypto -lpng -lvorbisfile -lvorbis -logg'
+     LIBLIBS='-L/opt/lib -lz -lssl -lcrypto -lpng -lvorbisfile -lvorbis -logg'
 \end{lstlisting}
+
+\noindent OpenSSL or LibreSSL is probed through \texttt{<openssl/ssl.h>}: besides the cryptography of the
+protocol (\src{net\_crypto.c}, libcrypto), \src{tls/net\_tls.c} uses libssl for the \texttt{https://} download of a
+server's resource pack. That one object is linked into the programs but kept out of \texttt{src/*.o}, so the unit
+tests, which link those objects, still need only libcrypto.
 
 \noindent The tests link the same libraries; each one's header comment carries its own build command, and on
 Windows those name \texttt{-Itools/deps/include} and \texttt{-Ltools/deps/lib}. No library's code is copied into

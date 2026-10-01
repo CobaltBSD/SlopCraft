@@ -4,7 +4,7 @@ Every class in \texttt{net.\allowbreak{}minecraft.\allowbreak{}item} (87 files: 
 
 \section*{Exact}
 \addcontentsline{toc}{section}{Exact}
-Ported behaviour that matches the java client: 127 entries.
+Ported behaviour that matches the java client: 128 entries.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.23\linewidth}>{\raggedright\arraybackslash}p{0.44\linewidth}@{}}
 \toprule
@@ -138,12 +138,13 @@ Ported behaviour that matches the java client: 127 entries.
 \texttt{\small world.\allowbreak{}storage.\allowbreak{}loot.\allowbreak{}properties.\allowbreak{}Entity\allowbreak{}On\allowbreak{}Fire} & \texttt{\small src/\allowbreak{}loot.\allowbreak{}c:\allowbreak{}59} & burning test. \\
 \texttt{\small world.\allowbreak{}storage.\allowbreak{}loot.\allowbreak{}properties.\allowbreak{}Entity\allowbreak{}Property} & \texttt{\small src/\allowbreak{}loot.\allowbreak{}c:\allowbreak{}69} & property objects keyed by name. \\
 \texttt{\small world.\allowbreak{}storage.\allowbreak{}loot.\allowbreak{}properties.\allowbreak{}Entity\allowbreak{}Property\allowbreak{}Manager} & \texttt{\small src/\allowbreak{}loot.\allowbreak{}c:\allowbreak{}69} & on\_fire is the only property in 1.12.2. \\
+\texttt{\small item.\allowbreak{}Item\allowbreak{}Writable\allowbreak{}Book} & \texttt{\small src/\allowbreak{}maps.\allowbreak{}c:\allowbreak{}687} & opens the book editor; the edit is sent as the MC|BEdit / MC|BSign payload, which the server validates and applies (\texttt{process\allowbreak{}Custom\allowbreak{}Payload}, src/server\_play.c), single player included. \\
 \bottomrule
 \end{longtable}
 
 \section*{Simplified}
 \addcontentsline{toc}{section}{Simplified}
-Implemented, but a player, a save file or a server could tell the difference: 10 entries.
+Implemented, but a player, a save file or a server could tell the difference: 9 entries.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.23\linewidth}>{\raggedright\arraybackslash}p{0.44\linewidth}@{}}
 \toprule
@@ -154,7 +155,6 @@ Implemented, but a player, a save file or a server could tell the difference: 10
 \texttt{\small item.\allowbreak{}Item\allowbreak{}Compass} & \texttt{\small src/\allowbreak{}item\_\allowbreak{}props.\allowbreak{}c:\allowbreak{}102} & held compasses are exact; compasses in item frames always point at angle 0 because frames are drawn without a holder. \\
 \texttt{\small item.\allowbreak{}Item\allowbreak{}Shears} & \texttt{\small src/\allowbreak{}item.\allowbreak{}c:\allowbreak{}1269} & speeds, harvesting and 1 damage per block exact; shears are registered as a tool, so the tooltip shows ``1 Attack Damage'' / ``4 Attack Speed'' lines (src/gui.c:816) that vanilla's ItemShears does not have. \\
 \texttt{\small item.\allowbreak{}Item\allowbreak{}Stack} & \texttt{\small src/\allowbreak{}item.\allowbreak{}c:\allowbreak{}815} & NBT load/save, damage with Unbreaking (armour skips 60\%), Unbreakable, merging and the break sound / particles are exact; \texttt{get\allowbreak{}Attribute\allowbreak{}Modifiers} (src/item.c:763: the AttributeModifiers list filtered by Slot, else the item's weapon / armour modifiers with their fixed UUIDs) feeds the entity's attributes (src/entity\_living.c:93) with all three operations; CanDestroy and CanPlaceOn are honoured in adventure mode at the positions each item passes to \texttt{can\allowbreak{}Player\allowbreak{}Edit} (src/item.c:1484, src/player.c, src/mobs\_misc.c); test (test\_items, test\_blocks). Unbreaking rolls use the world Random instead of the entity's; numeric ids are accepted on load; the tooltip's attribute lines still come from the item table (gui.c). \\
-\texttt{\small item.\allowbreak{}Item\allowbreak{}Writable\allowbreak{}Book} & \texttt{\small src/\allowbreak{}maps.\allowbreak{}c:\allowbreak{}687} & opens the book editor; the MC|BEdit payload is applied locally (no packet in single player). \\
 \texttt{\small item.\allowbreak{}Item\allowbreak{}Written\allowbreak{}Book} & \texttt{\small src/\allowbreak{}maps.\allowbreak{}c:\allowbreak{}846} & title as display name, generation tooltip, copy tiers; resolveContents does not evaluate selectors or scores. \\
 \texttt{\small item.\allowbreak{}crafting.\allowbreak{}Crafting\allowbreak{}Manager.\allowbreak{}parse\allowbreak{}Json\allowbreak{}Recipes} & \texttt{\small src/\allowbreak{}crafting.\allowbreak{}c:\allowbreak{}169} & recipes load in the jar's listing order instead of Files.walk order; only recipes with overlapping inputs could resolve differently; the doLimitedCrafting game rule is not applied. \\
 \texttt{\small item.\allowbreak{}crafting.\allowbreak{}Recipe\allowbreak{}Tipped\allowbreak{}Arrow} & \texttt{\small src/\allowbreak{}crafting.\allowbreak{}c:\allowbreak{}438} & 8 arrows around a lingering potion in a 3x3 grid give 8 tipped arrows with its Potion (was missing); the Potion string and CustomPotionEffects are copied as stored instead of being normalised and re-serialized, which a save file could show. \\

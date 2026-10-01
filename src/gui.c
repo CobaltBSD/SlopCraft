@@ -2114,8 +2114,11 @@ void hud_draw(Game *g, float partial) {
         }
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
-    /* GuiBossOverlay: a client of a server (single player included) draws the server's bars (net_gui.c) */
-    if (!net_in_play()) {
+    /* GuiBossOverlay.renderBossHealth, between the attack indicator and the player's stats: a client of a server
+     * (single player included) draws the server's bars (net_gui.c) */
+    if (net_in_play()) {
+        if (!g_options.hide_gui) net_boss_overlay_draw(g);
+    } else {
         BossBarInfo bar = entity_boss_bar(g->world, &p->e);
         if (bar.visible) {
             int x = sw / 2 - 91, y = 12;
@@ -2379,6 +2382,8 @@ void hud_draw(Game *g, float partial) {
             glPopMatrix();
         }
     }
+    /* GuiIngame.renderScoreboard: the sidebar objective after the titles and before the chat */
+    net_sidebar_draw(g);
     glDisable(GL_ALPHA_TEST);
     glEnable(GL_BLEND);
     draw_chat(g);

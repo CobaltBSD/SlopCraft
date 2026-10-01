@@ -140,6 +140,7 @@ void player_load(Player *p, const Nbt *t) {
     gui_ender_items_load(t);                 /* EnderItems (InventoryEnderChest) */
     p->seen_credits = nbt_int(t, "seenCredits", 0) != 0;
     e->portal_cooldown = (int)nbt_int(t, "PortalCooldown", 0);   /* Entity.readFromNBT: timeUntilPortal */
+    p->portal.time_until_portal = e->portal_cooldown;           /* which for a player is PortalState's */
     const Nbt *np = nbt_get(t, "enteredNetherPosition");
     if (np && np->type == TAG_COMPOUND)
         adv_set_entered_nether(p, nbt_double(np, "x", 0.0), nbt_double(np, "y", 0.0), nbt_double(np, "z", 0.0));
@@ -293,7 +294,7 @@ Nbt *player_save(const Player *p, const char *name) {
     nbt_set_int(t, TAG_LONG, "UUIDMost", e->uuid_most);
     nbt_set_int(t, TAG_LONG, "UUIDLeast", e->uuid_least);
     nbt_set_int(t, TAG_BYTE, "Invulnerable", e->invulnerable ? 1 : 0);
-    nbt_set_int(t, TAG_INT, "PortalCooldown", e->portal_cooldown);
+    nbt_set_int(t, TAG_INT, "PortalCooldown", p->portal.time_until_portal);   /* a player's timeUntilPortal */
     /* Entity.writeToNBT: Tags when there are any, CommandStats when a stat is set (commands agent) */
     for (int k = 0; e->raw_nbt && k < 2; k++) {
         const Nbt *v = nbt_get(e->raw_nbt, k ? "CommandStats" : "Tags");
@@ -375,17 +376,17 @@ Nbt *player_save(const Player *p, const char *name) {
 void player_spawn_at_world_spawn(Player *p) {
     World *w = p->e.world;
     int sx, sy, sz;
-    world_spawn_point(w, &sx, &sy, &sz);   /* WorldServer.getSpawnPoint: the border's centre when it excludes the spawn */
+    world_spawn_point(w, &sx, &sy, &sz);           /* World.getSpawnPoint: inside the world border */
     int x = sx, z = sz;
-    /* EntityPlayerMP(...): outside adventure mode, a random spot within the spawnRadius gamerule (default 10) of the
-     * world spawn - but no further than the world border is from it, and never less than 1 - drawn from the new
+    /* EntityPlayerMP(...): outside an adventure-mode world, a random spot within the spawnRadius gamerule (default
+     * 10) of the world spawn - no further than the world border allows, and at least 1 - drawn from the new
      * player's own Random */
-    if (w->has_sky_light && p->game_type != 2) {
+    if (w->has_sky_light && w->info.game_type != 2) {
         int n = gamerule_int(w, "spawnRadius", 10);
         if (n < 0) n = 0;
-        int edge = floor_i(wb_closest_distance(world_border(w), (double)sx, (double)sz));
-        if (edge < n) n = edge;
-        if (edge <= 1) n = 1;
+        int j = floor_i(wb_closest_distance(world_border(w), (double)sx, (double)sz));
+        if (j < n) n = j;
+        if (j <= 1) n = 1;
         x += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
         z += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
     }
@@ -629,6 +630,26 @@ static void living_update(Player *p) {
         if (cm > 0 && e->sprinting) add_exhaustion(p, 0.1f * (float)cm * 0.01f);
     }
     (void)w;
+}
+
+/* EntityPlayer.addMovementStat's exhaustion for a move of (dx, dy, dz), not riding: diving and swimming 0.01 per
+ * metre, sprinting on the ground 0.1 per metre (walking and crouching add 0.0). The statistics themselves are
+ * stats.c's. NetHandlerPlayServer.processPlayer calls it with the change each movement packet made. */
+void player_add_movement_exhaustion(Player *p, double dx, double dy, double dz) {
+    Entity *e = &p->e;
+    if (e->riding) return;
+    if (is_inside_of_material(e, &MAT_WATER)) {
+        int i = (int)lroundf(sqrtf((float)(dx * dx + dy * dy + dz * dz)) * 100.0f);
+        if (i > 0) add_exhaustion(p, 0.01f * (float)i * 0.01f);
+    } else if (e->inWater) {
+        int j = (int)lroundf(sqrtf((float)(dx * dx + dz * dz)) * 100.0f);
+        if (j > 0) add_exhaustion(p, 0.01f * (float)j * 0.01f);
+    } else if (entity_is_on_ladder(e)) {
+        /* climbing: a statistic only */
+    } else if (e->onGround) {
+        int k = (int)lroundf(sqrtf((float)(dx * dx + dz * dz)) * 100.0f);
+        if (k > 0 && e->sprinting) add_exhaustion(p, 0.1f * (float)k * 0.01f);
+    }
 }
 
 /* [entities] InventoryPlayer.storeItemStack: the selected slot, the off hand (40), then the main inventory, for a
@@ -883,6 +904,9 @@ void player_server_tick(Player *p) {
         if (++e->deathTime == 20) drop_death_xp(p);
         return;
     }
+    /* EntityPlayer.onUpdate's first lines: a spectator passes through blocks and is never on the ground */
+    e->noClip = p->game_type == 3;
+    if (p->game_type == 3) e->onGround = 0;
     living_base_tick(p);
     player_update_active_hand(p);
     if (e->fire > 0 && p->disable_damage) e->fire = 0;   /* EntityPlayer.onUpdate: isBurning() && disableDamage */
@@ -891,17 +915,60 @@ void player_server_tick(Player *p) {
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
     /* EntityLivingBase.onLivingUpdate -> travel -> Entity.move(SELF, motion): the server moves its EntityPlayerMP
-     * every tick (NetHandlerPlayServer.update puts it back at firstGood afterwards), and what outlasts that move is
-     * its doBlockCollisions. That is what keeps a player who stands still in a portal "in" it every tick: the client
-     * sends a position only when it moves or every 20 ticks, so with the movement packets alone the portal counter
-     * went up once and down by 4 nineteen times and never reached 80, and a creative player's 1 was reached only
-     * when two packets happened to land in consecutive server ticks (the teleport's confirmation and the next
-     * position), which a slower or less regular server tick - the Forge layer's - made a coin toss. A still player's
-     * move ends where it began, so the collisions are run there. A spectator's move is noClip and collides with
-     * nothing. */
-    if (!e->noClip) entity_do_block_collisions(e);
+     * every tick (player_server_travel; NetHandlerPlayServer.update puts it back at firstGood afterwards), and what
+     * outlasts that move is its doBlockCollisions - which is what keeps a player who stands still in a portal "in"
+     * it every tick, since the client sends a position only when it moves or every 20 ticks. A player that is not
+     * an EntityPlayerMP still gets the collisions where it stands. A spectator's move is noClip. */
+    if (p->is_mp) player_server_travel(p);
+    else if (!e->noClip) entity_do_block_collisions(e);
     if (p->dead) return;
     food_tick(p);
+}
+
+/* EntityLivingBase.onLivingUpdate's movement for an EntityPlayerMP, which runs it like any living entity on the
+ * server (isServerWorld) with no input of its own - moveStrafing / moveForward / isJumping are only what
+ * CPacketInput leaves while riding - so what it does is let gravity, friction, a knockback and the elytra act on
+ * the server's motion. NetHandlerPlayServer.update puts the player back at the start position straight afterwards
+ * (server_players.c), so the motion is what survives: it is what the "moved too quickly" test subtracts and what
+ * START_FALL_FLYING checks (motionY < 0). EntityPlayer.travel's flight branch and addMovementStat's exhaustion
+ * come with it; a rider is moved by its vehicle instead. */
+void player_server_travel(Player *p) {
+    Entity *e = &p->e;
+    if (e->jumpTicks > 0) e->jumpTicks--;
+    if (fabs(e->motionX) < 0.003) e->motionX = 0.0;
+    if (fabs(e->motionY) < 0.003) e->motionY = 0.0;
+    if (fabs(e->motionZ) < 0.003) e->motionZ = 0.0;
+    if (e->health <= 0.0f || p->sleeping) {               /* isMovementBlocked */
+        e->isJumping = 0;
+        e->moveStrafing = e->moveForward = e->randomYawVelocity = 0.0f;
+    }
+    if (e->isJumping) {
+        if (e->inWater || entity_is_in_lava(e)) e->motionY += (double)0.04f;
+        else if (e->onGround && e->jumpTicks == 0) { player_jump(p); e->jumpTicks = 10; }
+    } else {
+        e->jumpTicks = 0;
+    }
+    e->moveStrafing *= 0.98f;
+    e->moveForward *= 0.98f;
+    e->randomYawVelocity *= 0.9f;
+    living_update_elytra(e);
+    if (e->riding) return;
+    double ox = e->posX, oy = e->posY, oz = e->posZ;
+    e->jumpMovementFactor = 0.02f;                        /* EntityPlayer.onLivingUpdate: speedInAir */
+    if (e->sprinting) e->jumpMovementFactor = (float)((double)e->jumpMovementFactor + (double)0.02f * 0.3);
+    if (p->is_flying) {
+        double my = e->motionY;
+        float jmf = e->jumpMovementFactor;
+        e->jumpMovementFactor = p->fly_speed * (float)(e->sprinting ? 2 : 1);
+        entity_travel(e, e->moveStrafing, e->moveVertical, e->moveForward);
+        e->motionY = my * 0.6;
+        e->jumpMovementFactor = jmf;
+        e->fallDistance = 0.0f;
+        living_stop_elytra(e);
+    } else {
+        entity_travel(e, e->moveStrafing, e->moveVertical, e->moveForward);
+    }
+    player_add_movement_exhaustion(p, e->posX - ox, e->posY - oy, e->posZ - oz);
 }
 
 /* ------------------------------------------------------------------ inventory */
@@ -1235,9 +1302,11 @@ void player_click_block(Player *p, int x, int y, int z, Facing face) {
     tutorial_on_hit_block(w, x, y, z, s, 0.0f);   /* [gui] Tutorial.onHitBlock */
     const Block *b = bs_block(s);
     int solid = b->material != &MAT_AIR;
-    /* extinguish fire in front of the face (the integrated server does this on START_DESTROY_BLOCK) */
+    /* extinguish fire in front of the face: PlayerInteractionManager.onBlockClicked does it on START_DESTROY_BLOCK
+     * (server_play.c). PlayerControllerMP.clickBlock does not touch it in survival, so a client world only hears of
+     * it from the server; a world nobody serves (a test's own) does it here. */
     int fx = x + FACE_DX[face], fy = y + FACE_DY[face], fz = z + FACE_DZ[face];
-    if (BS_ID(world_get_state(w, fx, fy, fz)) == ID_FIRE) {
+    if (!w->is_remote && BS_ID(world_get_state(w, fx, fy, fz)) == ID_FIRE) {
         world_play_event(w, &p->e, 1009, fx, fy, fz, 0);   /* World.extinguishFire: playEvent(player, 1009) */
         world_set_air(w, fx, fy, fz);
     }

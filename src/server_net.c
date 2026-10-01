@@ -13,6 +13,7 @@
 #include "world.h"
 #include "maps.h"
 #include "dragon_fight.h"
+#include "village.h"         /* VillageCollection.tick while a world's entities are idle */
 #include "mods.h"
 #include "gen.h"
 #include "options.h"
@@ -36,17 +37,21 @@ void server_request_stop(void) { g_server.stopping = 1; }
 
 /* ------------------------------------------------------------------ logging
  * MinecraftServer's log line: "[HH:MM:SS] [Server thread/INFO]: ..." */
-static void sv_vlog(const char *level, const char *fmt, va_list ap) {
+void (*g_sv_log_hook)(const char *line);
+static void sv_vlog_thread(const char *thread, const char *level, const char *fmt, va_list ap) {
     time_t t = time(NULL);
     struct tm *lt = localtime(&t);
     char stamp[16] = "00:00:00";
     if (lt) strftime(stamp, sizeof stamp, "%H:%M:%S", lt);
     char msg[1024];
     vsnprintf(msg, sizeof msg, fmt, ap);
-    fprintf(stderr, "[%s] [Server thread/%s]: %s\n", stamp, level, msg);
+    fprintf(stderr, "[%s] [%s/%s]: %s\n", stamp, thread, level, msg);
     if (g_sv_log_hook) g_sv_log_hook(msg);
 }
-void (*g_sv_log_hook)(const char *line);
+static void sv_vlog(const char *level, const char *fmt, va_list ap) { sv_vlog_thread("Server thread", level, fmt, ap); }
+void sv_log_thread(const char *thread, const char *level, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); sv_vlog_thread(thread, level, fmt, ap); va_end(ap);
+}
 
 void sv_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); sv_vlog("INFO", fmt, ap); va_end(ap); }
 void sv_warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); sv_vlog("WARN", fmt, ap); va_end(ap); }
@@ -562,13 +567,15 @@ static void sv_tick_worlds_and_trackers(Game *g);
 static void sv_set_paused_now(int paused);
 static void sv_drop_closed_conns(void);
 
-/* MinecraftServer.getWorld: the world of a dimension, opening it the first time somebody travels there.
+/* MinecraftServer.getWorld: the world of a dimension.
  *
- * Vanilla loads all three WorldServers at startup (MinecraftServer.loadAllWorlds) and keeps them for the life of
- * the server. Here the overworld is the one the server opened when the world was loaded (or, in the dedicated
- * server, the one its Game holds), and the Nether and the End are opened on demand as WorldServerMulti: they share
- * the overworld's save directory, its session lock, its level.dat (which they never write - World.derived_from)
- * and its game rules, time and weather. */
+ * As MinecraftServer.loadAllWorlds does, both start paths open all three WorldServers up front and keep them for
+ * the life of the server: the overworld is the one the server opened when the world was loaded (or, in the
+ * dedicated server, the one its Game holds), and the Nether and the End are WorldServerMulti: they share the
+ * overworld's save directory, its session lock, its level.dat (which they never write - World.derived_from) and
+ * its game rules, time and weather. A mod's dimension is opened here the first time somebody travels there, as
+ * Forge's DimensionManager.initDimension does. allow-nether=false keeps the Nether open but unreachable: the portal
+ * code refuses the travel (getAllowNether). */
 World *sv_world_open(int dim) {
     int idx = sv_dim_index(dim);
     if (g_server.worlds[idx]) return g_server.worlds[idx];
@@ -580,12 +587,10 @@ World *sv_world_open(int dim) {
         return g->world;
     }
     if (!g_server.world_dir[0]) return NULL;        /* nothing is hosted at all (the tests drive the server like this) */
-    /* server.properties allow-nether=false: DimensionManager never registers -1, so travel simply does not happen */
-    if (dim == -1 && g_server.dedicated && !g_server.allow_nether) return NULL;
-    World *w = world_open(g_server.world_dir, dim);
-    if (!w) { sv_warn("could not open dimension %d of %s", dim, g_server.world_dir); return NULL; }
     /* the overworld holds the real WorldInfo; every other dimension reads it through DerivedWorldInfo */
     World *base = idx == 0 ? NULL : g_server.worlds[0];
+    World *w = base ? world_open_from(g_server.world_dir, dim, base) : world_open(g_server.world_dir, dim);
+    if (!w) { sv_warn("could not open dimension %d of %s", dim, g_server.world_dir); return NULL; }
     if (base) {
         w->derived_from = base;                     /* DerivedWorldInfo: time, weather and game rules come from [0] */
         w->info.world_time = base->info.world_time;
@@ -712,6 +717,9 @@ static void sv_install_world(int idx, World *w, int owned) {
         b->world = w;
         b->listener = NULL;
     }
+    /* WorldServer's constructor: getWorldBorder().setSize(MinecraftServer.getMaxWorldSize()) - max-world-size on a
+     * dedicated server (setSize tells no listener) */
+    world_border(w)->world_size = g_server.dedicated && g_server.props.max_world_size > 0 ? g_server.props.max_world_size : 29999984;
     if (g_mods_world_hook) g_mods_world_hook(w, 0);   /* WorldEvent.Load */
 }
 
@@ -811,6 +819,9 @@ int server_start_split(Game *g, const char *world_dir, const char *level_name, c
     sv_window_hooks_install();
     sv_event_hooks_install();
     sv_scoreboard_hooks_install();
+    /* MinecraftServer.loadAllWorlds: the Nether and the End are WorldServerMulti from the start */
+    sv_world_open(-1);
+    sv_world_open(1);
     net_local_endpoint = server_accept_local;   /* the door the host's client comes in through */
     /* MinecraftServer.prepareSpawnArea, shortened: the client's "Downloading terrain" screen covers the rest,
      * and the PlayerChunkMap generates what it sends anyway. This only keeps the first join from arriving in a
@@ -933,12 +944,7 @@ int server_start_dedicated(Game *g, const char *dir, const char *level, int port
     snprintf(g_server.resource_pack_hash, sizeof g_server.resource_pack_hash, "%s", props.resource_pack_sha1);
     sv_userlists_load();
     if (!net_translate) net_translate = i18n;
-    /* The keys that are kept in server.properties so it round-trips but that nothing here acts on. Saying so
-     * once beats letting somebody set enable-rcon and wonder why no port ever opens. */
-    sv_log("server.properties: enable-query, enable-rcon, snooper-enabled, prevent-proxy-connections, "
-           "max-world-size and max-tick-time are kept in the file but not acted on by this build");
-    if (props.enable_query || props.enable_rcon)
-        sv_warn("enable-query / enable-rcon are set, but there is no query or RCON listener in this build");
+    snprintf(g_server.props_path, sizeof g_server.props_path, "%s", path);
 
     /* the world lives in <dir>/<level-name>, as it does for a vanilla dedicated server (not under saves/) */
     char wdir[1200];
@@ -990,7 +996,10 @@ int server_start_dedicated(Game *g, const char *dir, const char *level, int port
     sv_window_hooks_install();
     sv_event_hooks_install();
     sv_scoreboard_hooks_install();
+    sv_world_open(-1);                    /* MinecraftServer.loadAllWorlds: all three, from the start */
+    sv_world_open(1);
     sv_log("Done! For help, type \"help\"");
+    sv_remote_start(path);                /* the query and RCON listeners and the hang watchdog (server_rcon.c) */
     return 0;
 }
 
@@ -1028,31 +1037,49 @@ void sv_tick_world(Game *g, World *w) {
     }
     world_tick(w);
     svt_mark(SVT_WTICK);
-    /* WorldServer.updateBlocks runs over PlayerChunkMap.getChunkIterator, which yields each chunk near any player
-     * once. world_random_ticks takes one centre, so it is run once per player, skipping a player whose area an
-     * earlier one already covered - overlapping players then share a pass rather than ticking twice. */
-    for (int i = 0; i < g_server.player_count; i++) {
-        Player *p = g_server.players[i]->p;
-        if (!p || p->e.world != w) continue;
-        int pcx = floor_i(p->e.posX) >> 4, pcz = floor_i(p->e.posZ) >> 4;
-        int covered = 0;
-        for (int j = 0; j < i && !covered; j++) {
-            Player *q = g_server.players[j]->p;
-            if (!q || q->e.world != w) continue;
-            int qcx = floor_i(q->e.posX) >> 4, qcz = floor_i(q->e.posZ) >> 4;
-            covered = abs(qcx - pcx) <= 8 && abs(qcz - pcz) <= 8;
+    /* WorldServer.updateBlocks: playerCheckLight at one of the world's players picked at random (World.
+     * playerEntities, in the order they came into the world), then PlayerChunkMap.getChunkIterator's chunks */
+    {
+        Entity *pl[SERVER_MAX_PLAYERS];
+        int np = 0;
+        for (int i = 0; i < world_entity_count(w) && np < SERVER_MAX_PLAYERS; i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_PLAYER && !e->isDead) pl[np++] = e;
         }
-        if (covered) continue;
-        world_player_check_light(w, p->e.posX, p->e.posY, p->e.posZ);
-        world_random_ticks(w, pcx, pcz, 8);
+        if (np > 0) {
+            Entity *pick = pl[jr_next_int_n(&w->rand, np)];
+            world_check_light_near(w, pick->posX, pick->posY, pick->posZ);
+        }
+        Chunk **chunks;
+        int nc = sv_chunkmap_tick_chunks(w, &chunks);
+        world_update_blocks_chunks(w, chunks, nc);
+        free(chunks);
     }
     svt_mark(SVT_RANDOM);
     world_send_queued_block_events(w);
-    world_tick_entities(w);
+    /* WorldServer.updateEntities: a world nobody is in stops updating its entities and tile entities 300 ticks
+     * after the last player left, until one comes back or something arrives through a portal
+     * (resetUpdateEntityTick). Mob spawning and the villages belong to WorldServer.tick and go on. */
+    int has_player = 0;
+    for (int i = 0; i < world_entity_count(w) && !has_player; i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_PLAYER && !e->isDead) has_player = 1;
+    }
+    int entities_idle = 0;
+    if (has_player) w->update_entity_tick = 0;
+    else if (w->update_entity_tick++ >= 300) entities_idle = 1;
+    if (entities_idle) {
+        world_spawn_tick(w);
+        village_tick(w);
+    } else {
+        world_tick_entities(w);
+    }
     svt_mark(SVT_ENTITIES);
-    tile_furnaces_tick(w);
-    tile_entities_tick(w);
-    if (g_mods_tile_tick_hook) g_mods_tile_tick_hook(w);   /* mods.h: the mods' ITickable tiles */
+    if (!entities_idle) {
+        tile_furnaces_tick(w);
+        tile_entities_tick(w);
+        if (g_mods_tile_tick_hook) g_mods_tile_tick_hook(w);   /* mods.h: the mods' ITickable tiles */
+    }
     svt_mark(SVT_TILES);
 }
 
@@ -1302,9 +1329,47 @@ static void svt_finish(void) {
     svt_window = now;
 }
 
+static const char *const DIFFICULTY_NAMES[4] = {"PEACEFUL", "EASY", "NORMAL", "HARD"};   /* EnumDifficulty.toString */
+
+void server_set_difficulty_for_all_worlds(int difficulty) {
+    if (!g_server.running) return;
+    for (int i = 0; i < SV_MAX_WORLDS; i++) {
+        World *w = g_server.worlds[i];
+        if (!w) continue;
+        w->info.difficulty = w->info.hardcore ? 3 : difficulty & 3;
+    }
+    World *ow = g_server.worlds[0];
+    if (!ow) return;
+    Buf b = {0};
+    pw_u8(&b, ow->info.difficulty);
+    pw_bool(&b, ow->info.difficulty_locked);
+    sv_send_all(SP_SERVER_DIFFICULTY, &b);
+    buf_free(&b);
+}
+
+void server_set_client_difficulty(int difficulty, int locked) {
+    g_server.client_difficulty = difficulty & 3;
+    g_server.client_difficulty_locked = locked != 0;
+    g_server.client_difficulty_known = 1;
+}
+
+/* IntegratedServer.tick: the options screen changes the client's own WorldInfo, and the server follows it */
+static void sv_sync_difficulty(void) {
+    World *ow = g_server.worlds[0];
+    if (!g_server.client_difficulty_known || !ow) return;
+    int want = g_server.client_difficulty, locked = g_server.client_difficulty_locked;
+    if (!ow->info.difficulty_locked && want != ow->info.difficulty) {
+        sv_log("Changing difficulty to %s, from %s", DIFFICULTY_NAMES[want], DIFFICULTY_NAMES[ow->info.difficulty & 3]);
+        server_set_difficulty_for_all_worlds(want);
+    } else if (locked && !ow->info.difficulty_locked) {
+        sv_log("Locking difficulty to %s", DIFFICULTY_NAMES[want]);
+        for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i]) g_server.worlds[i]->info.difficulty_locked = 1;
+    }
+}
+
 static void sv_tick_worlds_and_trackers(Game *g) {
     if (!g_server.worlds[0] || g_server.paused) return;
-    if (!g_server.dedicated) sv_sync_view_distance();
+    if (!g_server.dedicated) { sv_sync_view_distance(); sv_sync_difficulty(); }
     g_server.tick_counter++;
     /* the dimensions the server opened for itself: nobody else ticks them (the dedicated server does it in
      * server_dedicated_tick, before this, so that the tracker below sees the finished tick of every world) */

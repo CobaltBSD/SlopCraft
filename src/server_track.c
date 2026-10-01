@@ -17,10 +17,10 @@
  * things: AttributeMap.getDirtyInstances is a diff of the watched attribute values, and the equipment packets are
  * a diff of the six EntityEquipmentSlot stacks.
  *
- * Entities appear and disappear through World.onEntityAdded / onEntityRemoved in vanilla; here the tick sweeps the
- * world entity list (mark and sweep against the entry table), which is the same thing one tick later at worst and
- * needs no hook in entity.c.  Chunk unloading and a player leaving both come out of that sweep: an entity whose
- * chunk is gone is gone from the world list.
+ * Entities appear and disappear through World.onEntityAdded / onEntityRemoved, as in vanilla: entity.c calls
+ * sv_track_entity_added the moment an entity joins a server's world (EntityTracker.track, which tests it against
+ * every player at once) and sv_track_entity_removed the moment it is let go - dead and collected at the end of
+ * World.updateEntities, or unloaded with its chunk.
  *
  * Per player: the tracking set of each entry (which players see it) and EntityPlayerMP.entityRemoveQueue, the
  * batch of ids that becomes one SPacketDestroyEntities at the end of the tick.  Everything else is per entity. */
@@ -69,11 +69,10 @@ typedef struct SvTrackEntry {
     /* the watcher mirror */
     MetaSet meta;
     int meta_known;
-    double attr_last[ATTR_COUNT];
+    uint64_t attr_sig[ATTR_COUNT];   /* a hash of the base and modifiers last sent for each watched attribute */
     int attr_known;
     ItemStack equip_last[6];
     int equip_known;
-    int seen;                     /* mark-and-sweep generation */
     struct SvTrackEntry *hash_next;
 } SvTrackEntry;
 
@@ -84,13 +83,12 @@ typedef struct SvTracker {
     int entry_count, entry_cap;
     SvTrackEntry **hash;
     int hash_cap;
-    int generation;
     int announced[32];            /* lightning bolts already sent as SPacketSpawnGlobalEntity */
     int announced_count;
 } SvTracker;
 #define SV_MAX_ANNOUNCED 32
 
-#define SV_MAX_TRACKERS 3
+#define SV_MAX_TRACKERS SV_MAX_WORLDS
 static SvTracker *g_trackers[SV_MAX_TRACKERS];
 
 static SvTracker *tracker_of(World *w) {
@@ -606,9 +604,22 @@ static int object_spawn(const Entity *e, int *type, int *data, int *hanging) {
     if (e->kind == ENT_TNT) { *type = 50; return 1; }
     if (e->kind == ENT_FALLING_BLOCK) { *type = 70; *data = sv_block_state_id(e->fallTile); return 1; }
     if (e->kind == ENT_ARROW) {
+        /* 1 + the shootingEntity's id, or the arrow's own when it has none */
+        Entity *shooter = projectile_thrower((Entity *)e);
         *type = IS(n, "spectral_arrow") ? 91 : 60;
-        *data = 1 + e->id;                       /* shootingEntity is not exposed; vanilla falls back to this id */
+        *data = 1 + (shooter ? shooter->id : e->id);
         return 1;
+    }
+    {
+        /* EntityFireball: the shootingEntity's id (0 without one); the speed fields are replaced with the
+         * acceleration * 8000 by write_spawn_packet */
+        double a[3];
+        if (projectile_fireball_acceleration((Entity *)e, a)) {
+            Entity *shooter = projectile_thrower((Entity *)e);
+            *type = IS(n, "small_fireball") ? 64 : IS(n, "dragon_fireball") ? 93 : IS(n, "wither_skull") ? 66 : 63;
+            *data = shooter ? shooter->id : 0;
+            return 1;
+        }
     }
     static const struct { const char *n; int t; } T[] = {
         {"area_effect_cloud", 3}, {"ender_crystal", 51}, {"snowball", 61}, {"egg", 62}, {"fireball", 63},
@@ -707,6 +718,15 @@ static int write_spawn_packet(Buf *b, SvTrackEntry *en) {
     pw_u8(b, pack_angle(e->rotationPitch));
     pw_u8(b, pack_angle(e->rotationYaw));
     pw_i32(b, data);
+    double accel[3];
+    if (projectile_fireball_acceleration(e, accel)) {
+        /* setSpeedX((int)(accelerationX * 8000.0)): unclamped, cast as Java casts */
+        for (int k = 0; k < 3; k++) {
+            double v = accel[k] * 8000.0;
+            pw_i16(b, (int16_t)(v != v ? 0 : v >= 2147483647.0 ? INT32_MAX : v <= -2147483648.0 ? INT32_MIN : (int32_t)v));
+        }
+        return SP_SPAWN_OBJECT;
+    }
     pw_i16(b, clamp_velocity(e->motionX));
     pw_i16(b, clamp_velocity(e->motionY));
     pw_i16(b, clamp_velocity(e->motionZ));
@@ -719,18 +739,55 @@ static const int WATCHED_ATTRS[] = {ATTR_MAX_HEALTH, ATTR_MOVEMENT_SPEED, ATTR_F
                                     ATTR_ARMOR, ATTR_ARMOR_TOUGHNESS, ATTR_LUCK};
 #define WATCHED_ATTR_COUNT ((int)(sizeof WATCHED_ATTRS / sizeof WATCHED_ATTRS[0]))
 
-/* SPacketEntityProperties carries the base value and the modifiers; the modifiers are folded into the base here,
- * which is what the client computes from them anyway (every SlopCraft modifier is saved and permanent). */
+/* ModifiableAttributeInstance.getModifiers: a HashSet of the modifiers of the three operations, so they come out
+ * in the order of their UUID hashCode's bucket (table of 16, doubled past 3/4 full) and, within a bucket, in the
+ * order the three addAll calls (operation 0, 1, 2) put them in */
+static int prop_mod_cap;
+static int prop_mod_bucket(const AttrMod *m) {
+    int64_t hilo = m->uuid_most ^ m->uuid_least;
+    uint32_t h = (uint32_t)((int32_t)(hilo >> 32) ^ (int32_t)hilo);
+    h ^= h >> 16;
+    return (int)(h & (uint32_t)(prop_mod_cap - 1));
+}
+static int prop_mod_cmp(const void *pa, const void *pb) {
+    const AttrMod *a = *(const AttrMod *const *)pa, *b = *(const AttrMod *const *)pb;
+    int ba = prop_mod_bucket(a), bb = prop_mod_bucket(b);
+    if (ba != bb) return ba < bb ? -1 : 1;
+    if (a->op != b->op) return a->op < b->op ? -1 : 1;
+    return a < b ? -1 : a > b;
+}
+
+/* one IAttributeInstance as SPacketEntityProperties writes it: the name, the base value, and every modifier with
+ * its UUID, amount and operation - the client computes the value from them as the server does */
+static void write_property(Buf *body, const Attr *at, const char *name) {
+    pw_string(body, name);
+    pw_f64(body, at->base);
+    const AttrMod *local[32];
+    const AttrMod **mods = at->mod_count <= 32 ? local : xmalloc(sizeof(AttrMod *) * (size_t)at->mod_count);
+    for (int k = 0; k < at->mod_count; k++) mods[k] = &at->mods[k];
+    prop_mod_cap = 16;
+    while (at->mod_count > prop_mod_cap * 3 / 4) prop_mod_cap *= 2;
+    qsort(mods, (size_t)at->mod_count, sizeof mods[0], prop_mod_cmp);
+    pw_varint(body, at->mod_count);
+    for (int k = 0; k < at->mod_count; k++) {
+        pw_i64(body, mods[k]->uuid_most);
+        pw_i64(body, mods[k]->uuid_least);
+        pw_f64(body, mods[k]->amount);
+        pw_u8(body, mods[k]->op);
+    }
+    if (mods != local) free((void *)mods);
+}
+
+/* AttributeMap.getWatchedAttributes / getDirtyInstances: only the attributes this entity has (a parrot's flying
+ * speed, a player's luck), with what the instance holds */
 static int write_properties_list(Buf *b, Entity *e, const int *attrs, int n) {
     if (!e->lv) return 0;
     int written = 0;
     Buf body = {0};
     for (int i = 0; i < n; i++) {
         const char *name = attribute_name(attrs[i]);
-        if (!name) continue;
-        pw_string(&body, name);
-        pw_f64(&body, entity_attribute(e, attrs[i]));
-        pw_varint(&body, 0);
+        if (!name || !e->lv->attr[attrs[i]].registered) continue;
+        write_property(&body, &e->lv->attr[attrs[i]], name);
         written++;
     }
     if (written) {
@@ -910,13 +967,21 @@ static void send_metadata(SvTrackEntry *en) {
         meta_clear(&cur);
     }
     buf_free(&b);
-    /* AttributeMap.getDirtyInstances: the watched attributes whose value changed */
+    /* AttributeMap.getDirtyInstances: the watched attributes whose base value or modifiers changed since the last
+     * look (the instance's flagForUpdate), compared by what would be written for them */
     if (e->lv) {
         int dirty_attrs[WATCHED_ATTR_COUNT], nd = 0;
         for (int i = 0; i < WATCHED_ATTR_COUNT; i++) {
-            double v = entity_attribute(e, WATCHED_ATTRS[i]);
-            if (!en->attr_known || v != en->attr_last[WATCHED_ATTRS[i]]) dirty_attrs[nd++] = WATCHED_ATTRS[i];
-            en->attr_last[WATCHED_ATTRS[i]] = v;
+            int a = WATCHED_ATTRS[i];
+            uint64_t sig = 1469598103934665603ULL;
+            if (e->lv->attr[a].registered) {
+                Buf one = {0};
+                write_property(&one, &e->lv->attr[a], "");
+                for (size_t k = 0; k < one.len; k++) sig = (sig ^ one.data[k]) * 1099511628211ULL;
+                buf_free(&one);
+            }
+            if (!en->attr_known || sig != en->attr_sig[a]) dirty_attrs[nd++] = a;
+            en->attr_sig[a] = sig;
         }
         if (en->attr_known && nd) {
             Buf p = {0};
@@ -1151,6 +1216,15 @@ static void announce_global(SvTracker *t, Entity *e) {
 }
 
 /* ================================================================== the module entry points */
+/* World.onEntityAdded -> ServerWorldEventHandler.onEntityAdded -> EntityTracker.track: an entry, tested against every
+ * player there and then (updatePlayerEntities); a lightning bolt is announced instead (addWeatherEffect) */
+void sv_track_entity_added(World *w, Entity *e) {
+    if (!w || w->is_remote || !e || e->isDead) return;
+    SvTracker *t = tracker_of(w);
+    if (!t || entry_by_id(t, e->id)) return;
+    if (!track_entity(t, e)) announce_global(t, e);
+}
+
 void sv_track_init(World *w) {
     if (!w || tracker_of(w)) return;
     for (int i = 0; i < SV_MAX_TRACKERS; i++)
@@ -1159,6 +1233,13 @@ void sv_track_init(World *w) {
             t->w = w;
             t->max_range = (g_server.view_distance > 0 ? g_server.view_distance : 10) * 16 - 16;
             g_trackers[i] = t;
+            /* a world the server takes over already has its loaded entities: they were added before there was a
+             * tracker to tell, so they are tracked now, in the order they came into the world */
+            int n = world_entity_count(w);
+            for (int k = 0; k < n; k++) {
+                Entity *e = world_entity_at(w, k);
+                if (e && !e->isDead && !entry_by_id(t, e->id) && !track_entity(t, e)) announce_global(t, e);
+            }
             return;
         }
 }
@@ -1192,14 +1273,17 @@ void sv_track_player_added(ServerPlayer *sp) {
         if (t->entries[i]->e != &sp->p->e) update_player_entity(t, t->entries[i], sp);
 }
 
-/* World.onEntityRemoved, called the moment an entity is actually let go (entity.c: a chunk unloaded under it,
- * or it died and the sweep collected it) rather than at the next EntityTracker.tick. Vanilla has the whole tick
- * to notice because its entity objects stay alive in unloadedEntityList; ours are freed there and then, and
- * anything between the free and the next sweep - sendLeashedEntitiesInChunk for a chunk sent to a player
- * changing dimension, for one - would read the entry's dangling Entity *. */
+/* World.onEntityRemoved, called the moment an entity is actually let go (entity.c: a chunk unloaded under it, or it
+ * died and world_remove_dead_entities collected it), just before it is freed: the entry goes with it, so nothing
+ * afterwards - sendLeashedEntitiesInChunk for a chunk sent to a player changing dimension, for one - can read a
+ * dangling Entity *. */
 void sv_track_entity_removed(World *w, Entity *e) {
     SvTracker *t = tracker_of(w);
     if (!t || !e) return;
+    /* a spectator's camera on it: vanilla's onUpdate would find it dead next tick and let go; the entity is about
+     * to be freed here, so the camera comes back now */
+    for (int i = 0; i < g_server.player_count; i++)
+        if (g_server.players[i]->spectating == e) sv_set_spectating(g_server.players[i], NULL);
     SvTrackEntry *en = entry_by_id(t, e->id);   /* the id hash first: most removals are of something untracked */
     if (!en || en->e != e) return;
     for (int i = t->entry_count - 1; i >= 0; i--)
@@ -1262,26 +1346,6 @@ void sv_track_chunk_sent(ServerPlayer *sp, World *w, int cx, int cz) {
 void sv_track_tick(World *w) {
     SvTracker *t = tracker_of(w);
     if (!t) return;
-    t->generation++;
-    /* World.onEntityAdded / onEntityRemoved, as one sweep of the entity list: mark what is still there, untrack
-     * what is not (a dead entity, an unloaded chunk, a player who left), then track what is new. */
-    int n = world_entity_count(w);
-    for (int i = 0; i < n; i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!e || e->isDead) continue;
-        SvTrackEntry *en = entry_by_id(t, e->id);
-        if (en && en->e == e) en->seen = t->generation;
-    }
-    for (int i = t->entry_count - 1; i >= 0; i--)
-        if (t->entries[i]->seen != t->generation) untrack_at(t, i);
-    n = world_entity_count(w);
-    for (int i = 0; i < n; i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!e || e->isDead || entry_by_id(t, e->id)) continue;
-        SvTrackEntry *en = track_entity(t, e);
-        if (en) en->seen = t->generation;
-        else announce_global(t, e);
-    }
 
     /* EntityTracker.tick: updatePlayerList for every entry, then the players who moved re-test everything else */
     ServerPlayer *moved[SERVER_MAX_PLAYERS];

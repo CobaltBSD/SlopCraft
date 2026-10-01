@@ -645,6 +645,9 @@ void  projectile_shoot(Entity *p, double x, double y, double z, float velocity, 
 void  projectile_shoot_from(Entity *p, Entity *shooter, float pitch, float yaw, float pitch_offset, float velocity, float inaccuracy);
 Entity *throwable_create(World *w, const char *name, Entity *thrower);
 Entity *projectile_thrower(Entity *p);                                    /* shooter / thrower / owner, NULL if gone */
+int   projectile_fireball_acceleration(Entity *e, double out[3]);        /* EntityFireball.accelerationX/Y/Z; 0: not one */
+void  projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az);   /* the client's constructor */
+void  projectile_fireball_client_tick(Entity *e);                        /* EntityFireball.onUpdate on a WorldClient */
 int   spawner_can_creature_type_spawn_at(int placement, World *w, int x, int y, int z);  /* 0 ground 1 water 2 air */
 /* IChunkGenerator.getPossibleCreatures: the spawn list at a position, structures (swamp hut / ocean monument /
  * nether fortress) overriding the biome's. Returns the number of entries written. */

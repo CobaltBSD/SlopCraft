@@ -423,7 +423,8 @@ static void options_init(Screen *s, Game *g) {
         char label[128];
         difficulty_text(g, label, sizeof label);
         Widget *diff = w_add(ws, W_BUTTON, 108, x, y, 150, 20, label);
-        if (!g->world->info.hardcore) {
+        /* the lock and the button work only for the player who runs the integrated server (isSingleplayer) */
+        if ((!net_active() || net_is_local()) && !g->world->info.hardcore) {
             diff->s.b.w -= 20;
             Widget *lock = w_add(ws, W_LOCK, 109, x + diff->s.b.w, y, 20, 20, "");
             lock->locked = g->world->info.difficulty_locked;

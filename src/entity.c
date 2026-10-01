@@ -351,6 +351,9 @@ Entity *world_add_entity(World *w, Entity *e) {
     l->players_dirty = 1;
     /* EntityJoinWorldEvent, on the logical server: a cancelled entity is removed before it ever ticks */
     if (!w->is_remote && !mods_event_entity_spawn(w, e)) entity_set_dead(e);
+    /* World.onEntityAdded -> ServerWorldEventHandler.onEntityAdded -> EntityTracker.track, for a server's world */
+    void sv_track_entity_added(World *w, Entity *e);   /* server_track.c */
+    if (!w->is_remote && !e->isDead) sv_track_entity_added(w, e);
     return e;
 }
 
@@ -371,6 +374,9 @@ Entity *world_add_entity_id(World *w, Entity *e, int id) {
     eg_unfile(l, e);
     eg_file(l, e);
     l->players_dirty = 1;
+    /* a server moving a player between its worlds keeps the id; the new world's tracker takes it on (onEntityAdded) */
+    void sv_track_entity_added(World *w, Entity *e);   /* server_track.c */
+    if (!w->is_remote && !e->isDead) sv_track_entity_added(w, e);
     return e;
 }
 
@@ -678,6 +684,7 @@ void world_server_particles(World *w, int type, double x, double y, double z, in
  * is a player. The server installs the hook (server_send.c); on a client world, or with no server, it does nothing -
  * the client acts on the packet (entity_net.c, entity_net_living_status). */
 void (*g_entity_status_hook)(Entity *e, int status);
+void (*g_critical_hit_hook)(Entity *attacker, Entity *target, int magic);
 void entity_status_broadcast(Entity *e, int status) {
     if (g_entity_status_hook && e && e->world && !e->world->is_remote) g_entity_status_hook(e, status);
 }
@@ -783,7 +790,9 @@ static void reset_position_to_bb(Entity *e) {
 }
 
 int entity_is_sneaking(const Entity *e) {
-    if (e->kind == ENT_PLAYER && e->player) return e->player->input.sneak && !e->player->sleeping;
+    /* EntityPlayerSP.isSneaking: its own movement input. Everybody else - an EntityPlayerMP, whose flag 1 is set by
+     * CPacketEntityAction / CPacketInput, and another player on a client, from its metadata - is Entity.isSneaking */
+    if (e->kind == ENT_PLAYER && e->player && !e->player->is_mp) return e->player->input.sneak && !e->player->sleeping;
     return e->sneaking;
 }
 
@@ -1298,9 +1307,11 @@ void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {
         if (jn && (!strcmp(jn, "BlockFence") || !strcmp(jn, "BlockWall") || !strcmp(jn, "BlockFenceGate"))) { below = b2; by--; }
     }
     const Block *bb_block = bs_block(below);
-    /* updateFallState (EntityLivingBase first refreshes water state; EntityFlying ignores falls) */
-    int flying = e->type && (e->type->flags & ETF_FLYING);
-    if ((e->kind == ENT_PLAYER || e->lv) && !e->inWater) entity_handle_water_movement(e);
+    /* updateFallState (EntityLivingBase first refreshes water state; EntityFlying ignores falls). EntityPlayerMP
+     * overrides it with nothing: its falls are handleFalling's, from the movement packets (entity_handle_falling) */
+    int flying = (e->type && (e->type->flags & ETF_FLYING)) || (e->kind == ENT_PLAYER && e->player && e->player->is_mp);
+    if ((e->kind == ENT_PLAYER || e->lv) && !e->inWater && !(e->kind == ENT_PLAYER && e->player && e->player->is_mp))
+        entity_handle_water_movement(e);
     /* EntityLivingBase.updateFallState: landing dust puff, 150 * min(0.2 + ceil(fall - 3) / 15, 2.5) particles */
     if (!flying && (e->kind == ENT_PLAYER || e->lv) && !w->is_remote && e->fallDistance > 3.0f && e->onGround && bb_block->material != &MAT_AIR) {
         float f = (float)ceil(e->fallDistance - 3.0f);

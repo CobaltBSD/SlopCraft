@@ -266,6 +266,125 @@ int32_t java_string_hash(const char *s) {
     return (int32_t)h;
 }
 
+/* ConcurrentHashMap (Java 8) iteration order: the table is replayed node for node, because unlike HashMap's resize,
+ * ConcurrentHashMap.transfer does not keep a bin's order - everything before the bin's "lastRun" (the tail whose
+ * nodes all go to one half) is pushed onto the front of its new bin, reversed. Table creation and growth follow
+ * initTable (16, or what tryPresize asked for), tryPresize (tableSizeFor(1.5 * size + 1), and Java 8's loop that
+ * doubles once more after creating the table), addCount (grow when the count reaches sizeCtl = 0.75 * n) and
+ * treeifyBin (a bin that already held 8 nodes doubles a table smaller than 64, or becomes a TreeBin, into which
+ * putTreeVal links new nodes at the front; transfer splits a TreeBin in order and keeps a half over 6 a tree). */
+typedef struct { int *next; int *head; char *tree; int n; int sc; } Chm;
+
+static int chm_size_for(int c) {
+    unsigned n = (unsigned)c - 1u;
+    n |= n >> 1; n |= n >> 2; n |= n >> 4; n |= n >> 8; n |= n >> 16;
+    return (int)n + 1 > (1 << 30) ? (1 << 30) : (int)n + 1;
+}
+
+static void chm_alloc(Chm *m, int n) {
+    free(m->head); free(m->tree);
+    m->head = xmalloc(sizeof(int) * (size_t)n);
+    m->tree = xcalloc((size_t)n, 1);
+    for (int i = 0; i < n; i++) m->head[i] = -1;
+    m->n = n;
+}
+
+static void chm_transfer(Chm *m, const uint32_t *h) {
+    int n = m->n;
+    int *oh = m->head;
+    char *ot = m->tree;
+    m->head = NULL; m->tree = NULL;
+    chm_alloc(m, n << 1);
+    for (int i = 0; i < n; i++) {
+        int f = oh[i];
+        if (f < 0) continue;
+        if (ot[i]) {
+            /* TreeBin: lo and hi lists built in order */
+            int lo = -1, lt = -1, hi = -1, ht = -1, lc = 0, hc = 0;
+            for (int p = f; p >= 0;) {
+                int nx = m->next[p];
+                m->next[p] = -1;
+                if ((h[p] & (uint32_t)n) == 0) { if (lt < 0) lo = p; else m->next[lt] = p; lt = p; lc++; }
+                else { if (ht < 0) hi = p; else m->next[ht] = p; ht = p; hc++; }
+                p = nx;
+            }
+            m->head[i] = lo; m->tree[i] = lc > 6;
+            m->head[i + n] = hi; m->tree[i + n] = hc > 6;
+            continue;
+        }
+        int run_bit = (int)(h[f] & (uint32_t)n), last_run = f;
+        for (int p = m->next[f]; p >= 0; p = m->next[p]) {
+            int b = (int)(h[p] & (uint32_t)n);
+            if (b != run_bit) { run_bit = b; last_run = p; }
+        }
+        int ln = -1, hn = -1;
+        if (run_bit == 0) ln = last_run; else hn = last_run;
+        for (int p = f; p != last_run;) {
+            int nx = m->next[p];
+            if ((h[p] & (uint32_t)n) == 0) { m->next[p] = ln; ln = p; }
+            else { m->next[p] = hn; hn = p; }
+            p = nx;
+        }
+        m->head[i] = ln;
+        m->head[i + n] = hn;
+    }
+    free(oh); free(ot);
+    m->sc = (n << 1) - (n >> 1);
+}
+
+static void chm_presize(Chm *m, const uint32_t *h, int size) {
+    int c = size >= (1 << 29) ? (1 << 30) : chm_size_for(size + (size >> 1) + 1);
+    for (;;) {
+        if (!m->n) {
+            int n = m->sc > c ? m->sc : c;
+            chm_alloc(m, n);
+            m->sc = n - (n >> 2);
+        } else if (c <= m->sc || m->n >= (1 << 30)) {
+            break;
+        } else {
+            chm_transfer(m, h);
+        }
+    }
+}
+
+void java_chm_order(const int32_t *hash, int n, int put_all, int *perm) {
+    if (n <= 0) return;
+    uint32_t *h = xmalloc(sizeof(uint32_t) * (size_t)n);
+    for (int i = 0; i < n; i++) h[i] = ((uint32_t)hash[i] ^ ((uint32_t)hash[i] >> 16)) & 0x7fffffffu;
+    Chm m = {0};
+    m.next = xmalloc(sizeof(int) * (size_t)n);
+    if (put_all >= 0) chm_presize(&m, h, put_all);
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        if (!m.n) { int t = m.sc > 0 ? m.sc : 16; chm_alloc(&m, t); m.sc = t - (t >> 2); }
+        int b = (int)(h[i] & (uint32_t)(m.n - 1));
+        m.next[i] = -1;
+        int bin_count = 0;
+        if (m.head[b] < 0) {
+            m.head[b] = i;
+        } else if (m.tree[b]) {
+            m.next[i] = m.head[b];          /* putTreeVal: first = new TreeNode(..., first, ...) */
+            m.head[b] = i;
+            bin_count = 2;
+        } else {
+            int p = m.head[b];
+            bin_count = 1;
+            while (m.next[p] >= 0) { p = m.next[p]; bin_count++; }
+            m.next[p] = i;
+        }
+        if (bin_count >= 8) {
+            if (m.n < 64) chm_presize(&m, h, m.n << 1);
+            else m.tree[b] = 1;
+        }
+        count++;
+        while (count >= m.sc && m.n < (1 << 30)) chm_transfer(&m, h);
+    }
+    int k = 0;
+    for (int b = 0; b < m.n; b++)
+        for (int p = m.head[b]; p >= 0; p = m.next[p]) perm[k++] = p;
+    free(m.head); free(m.tree); free(m.next); free(h);
+}
+
 /* Iteration order of a HashMap (default capacity 16, load factor 0.75) after inserting n distinct keys with the given
  * hashCode()s in index order: writes the indices in iteration order to perm. The table size is replayed from the
  * insertion history (putVal resizes when size exceeds the threshold, and treeifyBin resizes instead of treeifying

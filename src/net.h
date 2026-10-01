@@ -42,6 +42,8 @@ int  net_server_resource_mode(void);
 /* the answer to the ->resource_pack_prompt GuiYesNo: accepts (and applies) or declines the pack the server sent,
  * and moves the server out of PROMPT the way GuiYesNoCallback.confirmClicked does. */
 void net_resource_pack_confirm(int accept);
+/* GuiScreenWorking's title, stage and percentage for the pack being downloaded; 0 once it is done (or none is) */
+int  net_resource_pack_working(char *title, size_t tn, char *stage, size_t sn, int *progress);
 void net_tick(Game *g);                                      /* start of run_tick: incoming packets + movement */
 void net_poll(Game *g);      /* every frame (Minecraft.runGameLoop's scheduled tasks): connector + all arrived packets */
 void net_disconnect(Game *g, const char *reason);            /* reason NULL: user quit (no GuiDisconnected) */
@@ -192,6 +194,24 @@ NetConnector *net_connector_start(const char *host, int port, int timeout_ms);
 int  net_connector_poll(NetConnector *c, NetSocket *out, char *err, size_t errlen, char *host, size_t host_len, int *port);
 void net_connector_cancel(NetConnector *c);                                          /* frees (socket closed if it connects) */
 
+/* ================================================================== HTTP (net_http.c) - HttpUtil.downloadResourcePack's GET */
+/* the TLS client src/tls/net_tls.c registers for https:// (NULL in a build without it) */
+typedef struct NetTlsOps {
+    void *(*open)(NetSocket s, const char *host, char *err, size_t errlen);   /* handshake + certificate check */
+    int (*read)(void *t, uint8_t *p, size_t n);                              /* >0 bytes, 0 end, -1 error */
+    int (*write)(void *t, const uint8_t *p, size_t n);                       /* >0 bytes, -1 error */
+    void (*close)(void *t);                                                  /* also frees */
+} NetTlsOps;
+extern const NetTlsOps *g_http_tls;
+/* the game's root: the TLS client looks for the JRE's cacerts under <root>/tools when $JAVA_HOME has none */
+extern char g_http_java_root[1024];
+enum { NET_HTTP_LENGTH, NET_HTTP_BYTES };   /* progress: the Content-Length (-1: none), then the bytes so far */
+typedef void (*NetHttpProgress)(void *ctx, int what, int64_t value);
+/* GET url into path. headers: nheaders key/value pairs. Returns 1 on success (including "the file already there has
+ * the advertised length"), 0 with the Java exception text in err. Blocking: run it on a thread of its own. */
+int net_http_download(const char *url, const char *const *headers, int nheaders, const char *path, int64_t max_size,
+                      NetHttpProgress progress, void *ctx, volatile int *cancel, char *err, size_t errlen);
+
 /* ================================================================== crypto (net_crypto.c) */
 typedef struct { uint32_t h[5]; uint64_t total; uint8_t buf[64]; size_t n; } Sha1;
 void sha1_init(Sha1 *s);
@@ -247,7 +267,18 @@ void pw_uuid(Buf *b, const uint8_t uuid[16]);
 void pw_nbt(Buf *b, const Nbt *compound);                  /* NULL writes TAG_End */
 void pw_slot(Buf *b, const ItemStack *s);                  /* short id (-1 empty), byte count, short damage, nbt */
 
-typedef struct { const uint8_t *data; size_t len, pos; int err; } PRead;
+/* fail says why a read failed the way vanilla's PacketBuffer would have thrown (NetHandler decoders turn it into
+ * the DecoderException text, pr_exception_text): PR_FAIL_* with the reader index of the failing read and its
+ * numbers. err alone (fail 0) is a handler's own refusal, which vanilla has no exception for. */
+enum { PR_FAIL_NONE, PR_FAIL_BOUNDS, PR_FAIL_VARINT, PR_FAIL_VARLONG, PR_FAIL_STRING_LONG, PR_FAIL_STRING_NEGATIVE,
+       PR_FAIL_STRING_INDEX, PR_FAIL_STRING_CHARS, PR_FAIL_ARRAY_LONG, PR_FAIL_ARRAY_NEGATIVE, PR_FAIL_NBT_EOF,
+       PR_FAIL_NBT_BIG };
+typedef struct { const uint8_t *data; size_t len, pos; int err; int fail; size_t fail_pos; long long fail_a, fail_b; } PRead;
+/* the Java exception a failed read stands for, as Throwable.toString prints it ("java.lang.IndexOutOfBoundsException:
+ * readerIndex(...) + length(...) exceeds writerIndex(...): <ByteBuf>"), for a packet whose id took id_len bytes and
+ * whose decoded buffer was a pooled direct one (heap: the Unpooled.wrappedBuffer of an inflated frame); 0 when the
+ * failure has no exception behind it */
+int pr_exception_text(const PRead *r, size_t id_len, int heap, char *out, size_t n);
 void     pr_init(PRead *r, const uint8_t *data, size_t len);
 size_t   pr_remaining(const PRead *r);
 int      pr_u8(PRead *r);
@@ -298,6 +329,7 @@ typedef struct NetConn {
      * dec and the socket's read side; out, out_pos, enc and the write side are taken under its send lock */
     struct NetReader *reader;
     int timed_out;           /* the reader's ReadTimeoutHandler fired (error says "Timed out") */
+    int id_limit;            /* NettyPacketDecoder: ids from here on are a "Bad packet id" (0: not checked) */
 } NetConn;
 void net_conn_init(NetConn *c, NetSocket sock);
 void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
@@ -355,6 +387,13 @@ void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
  * waiting to be written, so a send left half-written by a busy main thread still goes out. net_conn_close stops
  * and joins it. 0 ok, -1 when it could not start (the connection then stays as it was). */
 int  net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout);
+/* NettyPacketDecoder's getPacket(direction, id) == null check, made where the frame is decoded - on the reader
+ * thread when there is one: an id at or past count ends the connection with the decoder's IOException ("Bad packet
+ * id N", wrapped as NetworkManager.exceptionCaught words it), after the packets before it were delivered. 0 turns
+ * it off. Set it before net_conn_start_reader. */
+void net_conn_set_id_limit(NetConn *c, int count);
+/* "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Bad packet id N" */
+void net_bad_packet_id_text(int id, char *out, size_t n);
 
 /* Frame helpers usable without a socket (tests, fake servers). */
 void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len);
@@ -537,6 +576,7 @@ extern NetClient g_net;
 
 /* Hooks into the game / renderer / screens. gui_multiplayer.c installs the real ones in net_connect;
  * headless drivers (tests) may leave any of them NULL. */
+struct Advancement;   /* advancements.h */
 typedef struct NetHooks {
     void (*world_created)(Game *g, World *w);          /* after g->world / g->player are set (renderer init) */
     void (*world_destroying)(Game *g, World *w);       /* before a world is freed (renderer shutdown) */
@@ -551,6 +591,10 @@ typedef struct NetHooks {
     void (*game_over)(Game *g, const char *death_message);
     void (*show_credits)(Game *g);
     void (*block_break_progress)(Game *g, int breaker_id, int x, int y, int z, int progress);
+    /* ClientAdvancementManager.read: an AdvancementToast for an advancement the update left done (gui_advancements.c) */
+    void (*advancement_toast)(Game *g, struct Advancement *a);
+    /* SPacketUpdateTileEntity 2 for a command block: GuiCommandBlock.updateGui (gui_command.c) */
+    void (*command_block_updated)(Game *g, int x, int y, int z);
     void (*chat)(Game *g, int type, const char *formatted);  /* default (NULL): game_chat / action bar */
     /* called before ->chat / the default output: records the click / hover spans of the line (net_gui.c) */
     void (*chat_events)(Game *g, int type, const char *formatted, const NetTextEvent *events, int count);
@@ -567,6 +611,8 @@ typedef struct NetHooks {
     /* SPacketResourcePackSend with the server in PROMPT mode: show the GuiYesNo of
      * multiplayer.texturePrompt.line1 / line2 and answer with net_resource_pack_confirm. */
     void (*resource_pack_prompt)(Game *g);
+    /* an http(s) pack started downloading: show GuiScreenWorking, which reads net_resource_pack_working */
+    void (*resource_pack_working)(Game *g);
     /* a server pack was applied or dropped: Minecraft.refreshResources (gui_resourcepacks.c) */
     void (*resources_reloaded)(Game *g);
 } NetHooks;
@@ -598,7 +644,7 @@ const NetObjective *net_sidebar_objective(void);                /* team-colour s
 /* ---- net_gui.c: server driven screens and overlays ---- */
 void net_gui_init(void);                                         /* installs net_container_screen_factory */
 void net_tab_overlay_draw(Game *g);                              /* GuiPlayerTabOverlay (player-list key held) */
-void net_scoreboard_draw(Game *g);                               /* GuiIngame.renderScoreboard sidebar (+ boss bars) */
+void net_sidebar_draw(Game *g);                                  /* GuiIngame.renderScoreboard sidebar (hud_draw calls it) */
 void net_boss_overlay_draw(Game *g);                             /* GuiBossOverlay for SPacketUpdateBossInfo */
 int  net_boss_overlay_flags(void);                                /* OR of the flags of the server's boss bars */
 /* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels), in single player too. */
@@ -650,6 +696,8 @@ int     entity_net_can_passenger_steer(const Entity *e);   /* Entity.canPassenge
 /* EntityPlayer.getName for a player entity: the GameProfile name (other players: from the player list entry at spawn;
  * the local player: the session name); NULL for non-players */
 const char *net_player_entity_name(const Entity *e);
+/* another player lying in a bed (SPacketUseBed until SPacketAnimation 2): 1 and the bed position */
+int net_player_entity_bed(const Entity *e, int *x, int *y, int *z);
 void    entity_net_set_last_damage(Entity *e, float f);   /* EntityLivingBase.lastDamage */
 /* EntityLivingBase.handleStatusUpdate hurt (2/33/36/37), death (3), shield (29/30), teleport (46); 1 if handled */
 int     entity_net_living_status(Entity *e, int op);

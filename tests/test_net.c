@@ -928,6 +928,7 @@ static void test_chat_components(void) {
 #include "../src/player.h"
 #include "../src/blocks_internal.h"
 #include "../src/entity_internal.h"
+#include "../src/advancements.h"   /* AdvClientDef / Advancement for the ClientAdvancementManager stand-ins */
 #include "../src/gen.h"
 #include "../src/options.h"
 #include <math.h>
@@ -943,6 +944,15 @@ void tutorial_handle_set_slot(const ItemStack *st) { (void)st; }   /* tutorial.c
  * the zip and PNG readers and the whole resource stack); the test never exercises a server resource pack. */
 const char *assets_game_dir(void) { return "1.12.2"; }
 int assets_set_server_pack(const char *path) { (void)path; return 0; }
+void *assets_server_pack(void) { return NULL; }
+void assets_clear_server_pack(void) {}
+/* net_http.c is not linked: no pack is ever downloaded here */
+int net_http_download(const char *url, const char *const *headers, int nheaders, const char *path, int64_t max_size,
+                      NetHttpProgress progress, void *ctx, volatile int *cancel, char *err, size_t errlen) {
+    (void)url; (void)headers; (void)nheaders; (void)path; (void)max_size; (void)progress; (void)ctx; (void)cancel;
+    snprintf(err, errlen, "not linked");
+    return 0;
+}
 Game g_game;
 Options g_options;
 static const BlockClass AIR_CLASS = {.java_name = "BlockAir"};
@@ -1075,6 +1085,9 @@ Entity *entity_create(World *w, const EntityType *t) {
     return e;
 }
 Entity *entity_create_by_name(World *w, const char *name) { return NULL; }
+/* projectiles.c: the client's fireball acceleration and flight (no fireball entities in this test) */
+void projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az) { (void)e; (void)ax; (void)ay; (void)az; }
+void projectile_fireball_client_tick(Entity *e) { (void)e; }
 void entity_set_location_and_angles(Entity *e, double x, double y, double z, float yaw, float pitch) {
     e->prevPosX = e->lastTickPosX = x; e->prevPosY = e->lastTickPosY = y; e->prevPosZ = e->lastTickPosZ = z;
     e->rotationYaw = e->prevRotationYaw = yaw;
@@ -1082,6 +1095,8 @@ void entity_set_location_and_angles(Entity *e, double x, double y, double z, flo
     entity_set_position(e, x, y, z);
 }
 void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {}
+void entity_set_size(Entity *e, float w, float h) { e->width = w; e->height = h; }
+void player_wake_up(Player *p) { p->sleeping = 0; p->sleep_timer = 0; }
 static const ItemStack STUB_EMPTY;
 const ItemStack *entity_equipment(const Entity *e, int slot) { return &STUB_EMPTY; }
 int item_use_duration(const ItemStack *s) { return 0; }
@@ -1243,15 +1258,36 @@ void stat_set(const char *name, int value) {
     snprintf(stub_last_stat, sizeof stub_last_stat, "%s", name);
     stub_last_stat_value = value;
 }
-static int stub_adv_resets, stub_adv_json_calls;
-static char stub_adv_json[1024];
+/* the ClientAdvancementManager calls (advancements.c): what the client's list and progress were told */
+static int stub_adv_resets, stub_adv_begins, stub_adv_defined, stub_adv_progress_calls, stub_adv_toasts;
+static char stub_adv_defined_id[112], stub_adv_defined_bg[160], stub_adv_progress_name[64];
+static int stub_adv_defined_flags;
+static int64_t stub_adv_progress_time;
+static Advancement stub_adv;
 void adv_reset_progress(void) { stub_adv_resets++; }
-int adv_progress_from_json(const char *text) {
-    stub_adv_json_calls++;
-    snprintf(stub_adv_json, sizeof stub_adv_json, "%s", text);
-    return 1;
+void adv_client_begin(int first_sync) { (void)first_sync; stub_adv_begins++; }
+void adv_client_end(void) {}
+static void stub_adv_toast_hook(Game *g, struct Advancement *a) { (void)g; (void)a; stub_adv_toasts++; }
+int adv_client_known(const char *id) { return stub_adv_defined && !strcmp(id, stub_adv_defined_id); }
+Advancement *adv_client_define(const AdvClientDef *d) {
+    stub_adv_defined++;
+    snprintf(stub_adv_defined_id, sizeof stub_adv_defined_id, "%s", d->id);
+    snprintf(stub_adv_defined_bg, sizeof stub_adv_defined_bg, "%s", d->background ? d->background : "");
+    stub_adv_defined_flags = d->flags;
+    stack_free((ItemStack *)&d->icon);
+    snprintf(stub_adv.id, sizeof stub_adv.id, "%s", d->id);
+    stub_adv.has_display = d->has_display;
+    stub_adv.show_toast = (d->flags & 2) != 0;
+    return &stub_adv;
 }
-int adv_format_date(int64_t t, char *out, int n) { snprintf(out, (size_t)n, "date:%lld", (long long)t); return 1; }
+void adv_client_remove(const char *id) { (void)id; }
+Advancement *adv_get(const char *id) { return !strcmp(id, stub_adv.id) ? &stub_adv : NULL; }
+void adv_client_set_progress(Advancement *a, const char *const *names, const int64_t *times, int n) {
+    (void)a;
+    stub_adv_progress_calls++;
+    if (n > 0) { snprintf(stub_adv_progress_name, sizeof stub_adv_progress_name, "%s", names[0]); stub_adv_progress_time = times[0]; }
+}
+int adv_is_done(const Advancement *a) { (void)a; return stub_adv_progress_calls > 0; }
 /* the client's RecipeBook (advancements.c): what SPacketRecipeBook asked for */
 static int stub_book_clears, stub_book_state = -1, stub_book_gui, stub_book_filter, stub_book_ids[8], stub_book_n,
            stub_book_shown[8], stub_book_m, stub_book_rw;
@@ -2100,7 +2136,9 @@ static void legacy_server_main(void *arg) {
 }
 
 /* a second server that logs the client in and sends a chunk packet announcing more than 2 MiB of data */
-typedef struct { NetSocket listener; int port; int sent; } BadChunkServer;
+/* mode 0: an oversized SPacketChunkData; 1: an id past the play state's; 2: an SPacketTimeUpdate four bytes short;
+ * 3: one with a byte left over; 4: an SPacketChat whose string claims more than readString(32767) allows */
+typedef struct { NetSocket listener; int port; int sent; int mode; } BadChunkServer;
 static void bad_chunk_server_main(void *arg) {
     BadChunkServer *bs = arg;
     NetSocket s = net_sock_accept(bs->listener, 10000);
@@ -2118,9 +2156,24 @@ static void bad_chunk_server_main(void *arg) {
         pw_i32(&b, 43); pw_u8(&b, 1); pw_i32(&b, 0); pw_u8(&b, 2); pw_u8(&b, 20); pw_string(&b, "default"); pw_bool(&b, 0);
         srv_send(&c, SP_JOIN_GAME, &b);
         b = (Buf){0};
-        pw_i32(&b, 0); pw_i32(&b, 0); pw_bool(&b, 1); pw_varint(&b, 1); pw_varint(&b, 0x200001);
-        for (int i = 0; i < 16; i++) pw_u8(&b, 0);
-        srv_send(&c, SP_CHUNK_DATA, &b);
+        if (bs->mode == 0) {
+            pw_i32(&b, 0); pw_i32(&b, 0); pw_bool(&b, 1); pw_varint(&b, 1); pw_varint(&b, 0x200001);
+            for (int i = 0; i < 16; i++) pw_u8(&b, 0);
+            srv_send(&c, SP_CHUNK_DATA, &b);
+        } else if (bs->mode == 1) {
+            pw_u8(&b, 0);
+            srv_send(&c, 0x50, &b);
+        } else if (bs->mode == 2) {
+            pw_i32(&b, 7);                                       /* half of the world age, no day time */
+            srv_send(&c, SP_TIME_UPDATE, &b);
+        } else if (bs->mode == 3) {
+            pw_i64(&b, 100); pw_i64(&b, 200); pw_u8(&b, 9);
+            srv_send(&c, SP_TIME_UPDATE, &b);
+        } else {
+            pw_varint(&b, 140000);
+            pw_u8(&b, 'x');
+            srv_send(&c, SP_CHAT, &b);
+        }
         b = (Buf){0};
         pw_string(&b, "{\"text\":\"not reached\"}");
         srv_send(&c, SP_DISCONNECT, &b);
@@ -2389,6 +2442,7 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     snprintf(g_options.lang, sizeof g_options.lang, "en_us");
     memset(&g_net_hooks, 0, sizeof g_net_hooks);
     g_net_hooks.world_created = hook_world_created;
+    g_net_hooks.advancement_toast = stub_adv_toast_hook;
     g_net_hooks.world_destroying = hook_world_destroying;
     g_net_hooks.terrain_loaded = hook_terrain_loaded;
     g_net_hooks.display_title = hook_display_title;
@@ -2560,9 +2614,16 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(obs.statistics == 2 && stub_stat_count == 2);
     CHECK_STR(stub_last_stat, "stat.mineBlock.minecraft.stone");
     CHECK(stub_last_stat_value == 7);
-    CHECK(stub_adv_resets == 1 && stub_adv_json_calls == 1);
-    CHECK(strstr(stub_adv_json, "\"minecraft:story/root\"") && strstr(stub_adv_json, "\"crafting_table\""));
-    CHECK(strstr(stub_adv_json, "\"done\":true") != NULL);
+    /* ClientAdvancementManager.read: the first sync starts over, the definition is loaded with its DisplayInfo, and
+     * the progress replaces the advancement's (the date as unix seconds); no toast on a first sync */
+    CHECK(stub_adv_resets == 1 && stub_adv_begins == 1);
+    CHECK(stub_adv_defined == 1);
+    CHECK_STR(stub_adv_defined_id, "minecraft:story/root");
+    CHECK_STR(stub_adv_defined_bg, "minecraft:textures/gui/advancements/backgrounds/stone.png");
+    CHECK(stub_adv_defined_flags == 3);
+    CHECK(stub_adv_progress_calls == 1 && stub_adv_progress_time == 1505000000LL);
+    CHECK(stub_adv_toasts == 0);                         /* the first sync never shows a toast */
+    CHECK_STR(stub_adv_progress_name, "crafting_table");
     CHECK_STR(obs.adv_tab, "minecraft:story/root");
     CHECK(stub_map_id == 7 && stub_map_scale == 2 && stub_map_deco == 1);
     CHECK(stub_map_columns == 2 && stub_map_rows == 2 && stub_map_first == 8);
@@ -2654,10 +2715,23 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(!net_active() && g->world == NULL && g->player == NULL);
     printf("loopback: %d ready ticks, %d sounds, %d events, %d particles, kick reason \"%s\"\n", ready_ticks, sounds_played, events_played, particles_spawned, obs.reason);
 
-    /* 3. an oversized SPacketChunkData disconnects like vanilla's decoder exception, before the next packet */
-    {
+    /* 3. an oversized SPacketChunkData disconnects like vanilla's decoder exception, before the next packet; and so
+     * do the decoder's own checks - an unknown id (on the network thread), a packet too short for its fields, one
+     * with bytes left over, a string longer than readString allows - each with the text vanilla's shows */
+    static const char *const DECODER_REASONS[5] = {
+        "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.RuntimeException: "
+        "Chunk Packet trying to allocate too much memory on read.",
+        "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Bad packet id 80",
+        "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.IndexOutOfBoundsException: readerIndex(1) "
+        "+ length(8) exceeds writerIndex(5): PooledUnsafeDirectByteBuf(ridx: 1, widx: 5, cap: 5)",
+        "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet 0/71 (SPacketTimeUpdate) "
+        "was larger than I expected, found 1 bytes extra whilst reading packet 71",
+        "Internal Exception: io.netty.handler.codec.DecoderException: The received encoded string buffer length is longer "
+        "than maximum allowed (140000 > 131068)"};
+    for (int mode = 0; mode < 5; mode++) {
         BadChunkServer bs;
         memset(&bs, 0, sizeof bs);
+        bs.mode = mode;
         bs.listener = net_sock_listen(&bs.port);
         NetThread *bt = bs.listener != NET_INVALID_SOCKET ? net_thread_start(bad_chunk_server_main, &bs) : NULL;
         CHECK(bt != NULL);
@@ -2669,8 +2743,7 @@ void test_net_loopback(int *fails_io, int *checks_io) {
         while (net_time() < bend && !obs.disconnected) { net_tick(g); net_sleep_ms(5); }
         if (bt) net_thread_join(bt);
         CHECK(bs.sent && obs.disconnected == 1);
-        CHECK_STR(obs.reason, "Internal Exception: io.netty.handler.codec.DecoderException: java.lang.RuntimeException: "
-                              "Chunk Packet trying to allocate too much memory on read.");
+        CHECK_STR(obs.reason, DECODER_REASONS[mode]);
         CHECK(!net_active() && g->world == NULL);
         net_sock_close(bs.listener);
     }

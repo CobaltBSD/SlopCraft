@@ -26,6 +26,7 @@ typedef struct StatTable {
     int count, cap;
     StrMap index;   /* name -> (intptr_t)(i + 1) */
     int dirty;      /* something changed since the last save */
+    int put_all;    /* readStatFile's putAll size (-1: no file was read): the ConcurrentHashMap's history */
     /* EntityPlayer.onUpdate's per-tick deltas (the movement statistics) */
     Player *player;
     World *world;
@@ -35,7 +36,7 @@ typedef struct StatTable {
     int sleeping;
 } StatTable;
 
-static StatTable ST_local;
+static StatTable ST_local = {.put_all = -1};
 #define ST ST_local
 
 static StatEntry *table_entry(StatTable *t, const char *name, int create) {
@@ -60,7 +61,7 @@ static StatEntry *stat_entry(const char *name, int create) { return table_entry(
 static StatTable *table_for(Player *p) {
     ServerProgress *pr = p ? server_player_progress(&p->e) : NULL;
     if (!pr) return &ST_local;
-    if (!pr->stats) pr->stats = xcalloc(1, sizeof(StatTable));
+    if (!pr->stats) { pr->stats = xcalloc(1, sizeof(StatTable)); ((StatTable *)pr->stats)->put_all = -1; }
     return pr->stats;
 }
 
@@ -70,6 +71,7 @@ static void table_free(StatTable *t) {
     free(t->e);
     strmap_free(&t->index);
     memset(t, 0, sizeof *t);
+    t->put_all = -1;
 }
 
 /* EntityPlayerMP.addStat is per player, and only one player's statistics exist here: the local client's, in
@@ -90,8 +92,8 @@ void stat_set(const char *name, int value) {
 
 static void table_add(StatTable *t, const char *name, int amount) {
     StatEntry *e = table_entry(t, name, 1);
-    long long v = (long long)e->value + amount;
-    e->value = v > INT_MAX ? INT_MAX : v < INT_MIN ? INT_MIN : (int)v;
+    /* StatisticsManager.increaseStat: readStat + amount in int arithmetic, which wraps */
+    e->value = (int)(int32_t)((uint32_t)e->value + (uint32_t)amount);
     e->dirty = 1;
     t->dirty = 1;
 }
@@ -126,6 +128,26 @@ void stats_each_dirty(Player *p, void (*cb)(void *ctx, const char *name, int val
 
 int stats_player_dirty(Player *p) { return table_for(p)->dirty; }
 
+/* JsonPrimitive.getAsInt on a number: Integer.parseInt, else Long.parseLong(...).intValue(), else
+ * BigDecimal.intValue - the low 32 bits of the integer part */
+static int json_int_value(double d) {
+    if (d != d) return 0;
+    if (d >= 9.2233720368547758e18 || d <= -9.2233720368547758e18) return 0;
+    return (int)(int32_t)(uint32_t)(uint64_t)(int64_t)d;
+}
+
+/* StatList.getOneShotStat: every StatBase name (built once from stats_each_criteria) */
+static StrMap g_stat_names;
+static int g_stat_names_built;
+static void stat_name_cb(void *ctx, const char *name) { (void)ctx; strmap_put(&g_stat_names, name, (void *)1); }
+static int stat_name_known(const char *name) {
+    if (!g_stat_names_built) { stats_each_criteria(stat_name_cb, NULL); g_stat_names_built = 1; }
+    return strmap_get(&g_stat_names, name) != NULL;
+}
+
+/* StatisticsManagerServer.readStatFile: statsData.clear(), then putAll(parseJson(file)) - parseJson keeps the names
+ * StatList knows (warning about the rest), reads a number or {"value": n} (anything else is 0) and returns a
+ * HashMap, so the entries reach the ConcurrentHashMap in that HashMap's order (stats_player_save replays it) */
 int stats_player_load(Player *p, const char *path) {
     StatTable *t = table_for(p);
     size_t len;
@@ -133,12 +155,40 @@ int stats_player_load(Player *p, const char *path) {
     if (!txt) return 0;
     JVal *j = json_parse(txt);
     int n = 0;
-    if (j && j->type == J_OBJ)
-        for (int i = 0; i < j->count; i++) {
+    if (!j) {
+        log_warn("Couldn't parse statistics file %s", path);
+    } else {
+        table_free(t);
+        int cnt = j->type == J_OBJ ? j->count : 0;
+        const char **keys = xcalloc((size_t)cnt + 1, sizeof(char *));
+        int *vals = xcalloc((size_t)cnt + 1, sizeof(int));
+        int32_t *hash = xcalloc((size_t)cnt + 1, sizeof(int32_t));
+        int *perm = xcalloc((size_t)cnt + 1, sizeof(int));
+        StrMap seen = {0};
+        for (int i = 0; i < cnt; i++) {
+            /* Gson's JsonObject keeps a repeated name at its first position with its last value */
             const JVal *v = j->items[i];
-            const JVal *num = v->type == J_NUM ? v : json_get(v, "value");
-            if (num && num->type == J_NUM) { table_entry(t, j->keys[i], 1)->value = (int)num->num; n++; }
+            const JVal *num = v->type == J_NUM ? v : v->type == J_OBJ ? json_get(v, "value") : NULL;
+            int value = num && num->type == J_NUM ? json_int_value(num->num) : 0;
+            intptr_t at = (intptr_t)strmap_get(&seen, j->keys[i]);
+            if (at) { if (at > 0) vals[at - 1] = value; continue; }
+            if (!stat_name_known(j->keys[i])) {
+                log_warn("Invalid statistic in %s: Don't know what %s is", path, j->keys[i]);
+                strmap_put(&seen, j->keys[i], (void *)(intptr_t)-1);
+                continue;
+            }
+            keys[n] = j->keys[i];
+            vals[n] = value;
+            hash[n] = java_string_hash(j->keys[i]);
+            n++;
+            strmap_put(&seen, j->keys[i], (void *)(intptr_t)n);
         }
+        java_hashmap_order(hash, n, perm);
+        for (int i = 0; i < n; i++) table_entry(t, keys[perm[i]], 1)->value = vals[perm[i]];
+        t->put_all = n;
+        strmap_free(&seen);
+        free(keys); free(vals); free(hash); free(perm);
+    }
     json_free(j);
     free(txt);
     /* StatisticsManagerServer.readStatFile: everything loaded counts as unsent */
@@ -147,18 +197,26 @@ int stats_player_load(Player *p, const char *path) {
     return n;
 }
 
+/* StatisticsManagerServer.dumpJson: a JsonObject filled in the iteration order of statsData, a ConcurrentHashMap
+ * keyed by StatBase (hashCode = statId.hashCode()) that saw readStatFile's putAll and then a put per new statistic */
 int stats_player_save(Player *p, const char *path) {
     StatTable *t = table_for(p);
     Buf b = {0};
     buf_push(&b, "{", 1);
     int first = 1;
-    for (int i = 0; i < t->count; i++) {
+    int32_t *hash = xcalloc((size_t)t->count + 1, sizeof(int32_t));
+    int *perm = xcalloc((size_t)t->count + 1, sizeof(int));
+    for (int i = 0; i < t->count; i++) hash[i] = java_string_hash(t->e[i].name);
+    java_chm_order(hash, t->count, t->put_all, perm);
+    for (int k = 0; k < t->count; k++) {
+        int i = perm[k];
         char tmp[256];
         int l = snprintf(tmp, sizeof tmp, "%s\"%s\":%d", first ? "" : ",", t->e[i].name, t->e[i].value);
         buf_push(&b, tmp, (size_t)l);
         first = 0;
     }
     buf_push(&b, "}", 2);
+    free(hash); free(perm);
     int ok = file_write(path, b.data, strlen((const char *)b.data));
     buf_free(&b);
     t->dirty = 0;

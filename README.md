@@ -106,13 +106,13 @@ there is one, and either way compiles and links a two-line probe with the same c
 client is about to be built with. It prints what it linked:
 
     $ make
-    make: system libraries: -lz -lcrypto -lpng -lz -lvorbisfile -lvorbis -logg -lm
+    make: system libraries: -lz -lssl -lcrypto -lpng -lz -lvorbisfile -lvorbis -logg -lm
 
 A library it cannot find stops the build with a message naming it and saying where to get it. The answer is part
 of the `build/.mode` stamp, so changing it rebuilds the tree rather than linking objects compiled against two
 different sets of headers. To say where they are yourself:
 
-    make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lcrypto -lpng -lvorbisfile -lvorbis -logg'
+    make LIBFLAGS=-I/opt/include LIBLIBS='-L/opt/lib -lz -lssl -lcrypto -lpng -lvorbisfile -lvorbis -logg'
 
 Packages, where they are not already in base:
 
@@ -179,9 +179,9 @@ toolchain that will link it.
 To point the build at `tools/deps` by hand — which is what `make deps` arranges — the flags are:
 
     make LIBFLAGS=-Itools/deps/include \
-         LIBLIBS='-Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt'
+         LIBLIBS='-Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lssl -lcrypto -lbcrypt -lcrypt32'
 
-`-lbcrypt` is there because LibreSSL's `getentropy` on Windows calls `BCryptGenRandom`; `-lws2_32`, which
+`-lbcrypt` is there because LibreSSL's `getentropy` on Windows calls `BCryptGenRandom`, and `-lcrypt32` because the https client reads the Windows certificate store; `-lws2_32`, which
 `libcrypto` also needs, is already in the Windows `PLATFORM_LIBS`.
 
 Licensing: none of these libraries' code is copied into this repository, so their terms attach to a binary that

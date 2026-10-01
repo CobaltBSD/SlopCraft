@@ -369,6 +369,9 @@ typedef struct FakeClient {
     int effects;
     int last_effect_type;
     int animations;
+    int crit_anims, crit_anim_eid, crit_anim_id;   /* SPacketAnimation 4 / 5 */
+    int use_beds, use_bed_eid, use_bed_pos[3];     /* SPacketUseBed */
+    int difficulties, difficulty, difficulty_locked;   /* SPacketServerDifficulty */
     /* ServerWorldEventHandler (server_send.c) */
     int sounds, last_sound_id, last_sound_category;
     double last_sound_pos[3];
@@ -388,6 +391,7 @@ typedef struct FakeClient {
     double wb_d[4];
     int64_t wb_l;
     int wb_i[3];
+    int break_anims, break_anim_eid, break_anim_progress;   /* SPacketBlockBreakAnim */
 } FakeClient;
 
 static Game g_test_game;
@@ -408,6 +412,14 @@ static void fc_send(FakeClient *fc, int id, Buf *b) {
 static void fc_read_play(FakeClient *fc, int id, PRead *r) {
     if (fc->id_count < 512) fc->ids[fc->id_count++] = id;
     if (id == SP_TIME_UPDATE) fc->time_updates++;
+    if (id == SP_BLOCK_BREAK_ANIM) {
+        PRead q = *r;
+        fc->break_anim_eid = pr_varint(&q);
+        int x, y, z;
+        pr_position(&q, &x, &y, &z);
+        fc->break_anim_progress = pr_u8(&q);
+        fc->break_anims++;
+    }
     if (id == SP_REMOVE_ENTITY_EFFECT) fc->effects_removed++;
     if (id == SP_ENTITY_EFFECT) {
         PRead q = *r;
@@ -611,6 +623,16 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->last_health = pr_f32(r);
         fc->health_updates++;
         break;
+    case SP_USE_BED:
+        fc->use_bed_eid = pr_varint(r);
+        pr_position(r, &fc->use_bed_pos[0], &fc->use_bed_pos[1], &fc->use_bed_pos[2]);
+        fc->use_beds++;
+        break;
+    case SP_SERVER_DIFFICULTY:
+        fc->difficulty = pr_u8(r);
+        fc->difficulty_locked = pr_bool(r);
+        fc->difficulties++;
+        break;
     case SP_CHANGE_GAME_STATE:
         fc->last_game_state_reason = pr_u8(r);
         fc->last_game_state_value = pr_f32(r);
@@ -620,7 +642,12 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->last_effect_type = pr_i32(r);
         fc->effects++;
         break;
-    case SP_ANIMATION: fc->animations++; break;
+    case SP_ANIMATION: {
+        fc->animations++;
+        int eid = pr_varint(r), anim = pr_u8(r);
+        if (anim == 4 || anim == 5) { fc->crit_anims++; fc->crit_anim_eid = eid; fc->crit_anim_id = anim; }
+        break;
+    }
     case SP_SOUND_EFFECT: {
         int id = pr_varint(r), cat = pr_varint(r);
         double sx = pr_i32(r) / 8.0, sy = pr_i32(r) / 8.0, sz = pr_i32(r) / 8.0;
@@ -824,6 +851,11 @@ static NetConn *g_extra_conn;
 /* the second player's chat, so a broadcast can be told from a message sent to one player */
 static char g_extra_chat[512];
 static int  g_extra_chats;
+/* the SPacketBlockBreakAnim the second player was sent: how many, and the last one's breaker, position and the
+ * unsigned byte it carried */
+static int  g_extra_breaks, g_extra_break_eid, g_extra_break_x, g_extra_break_y, g_extra_break_z, g_extra_break_progress;
+/* how many SPacketCameras the second player was sent (none: the camera is the spectator's own business) */
+static int  g_extra_cameras;
 
 /* NetHandlerPlayClient.handleKeepAlive: a client answers every SPacketKeepAlive with the same key. The fake clients
  * have to as well, or a run slower than NetHandlerPlayServer's 15-second timeout (a loaded machine, a sanitiser
@@ -848,6 +880,13 @@ static void drain_extra(void) {
             char *json = pr_string_alloc(&body, 32767);
             if (json) { snprintf(g_extra_chat, sizeof g_extra_chat, "%s", json); g_extra_chats++; free(json); }
         }
+        if (id == SP_BLOCK_BREAK_ANIM) {
+            g_extra_break_eid = pr_varint(&body);
+            pr_position(&body, &g_extra_break_x, &g_extra_break_y, &g_extra_break_z);
+            g_extra_break_progress = pr_u8(&body);
+            if (!body.err) g_extra_breaks++;
+        }
+        if (id == SP_CAMERA) g_extra_cameras++;
     }
     net_conn_flush(g_extra_conn);
 }
@@ -1196,6 +1235,7 @@ static void test_play(int local) {
     /* CommandMessageRaw: Entity.sendMessage on the player the command names, and on nobody else */
     fc.last_chat[0] = 0;
     g_extra_chat[0] = 0;
+    int chats_before_raw = g_extra_chats;
     {
         Buf tr = {0};
         pw_string(&tr, "/tellraw Host {\"text\":\"RAW-FOR-HOST\"}");
@@ -1203,6 +1243,7 @@ static void test_play(int local) {
     }
     fc_pump(&fc, 5);
     CHECK(strstr(g_extra_chat, "RAW-FOR-HOST") != NULL, "/tellraw reached the player it names");
+    CHECK(g_extra_chats == chats_before_raw + 1, "as exactly one SPacketChat");
     CHECK(strstr(fc.last_chat, "RAW-FOR-HOST") == NULL, "and not the sender");
     g_server.commands_allowed_for_all = 0;
     sv_update_permission_level(sp);
@@ -1236,6 +1277,86 @@ static void test_play(int local) {
     CHECK(fc.block_changes > 0, "a world edit reaches the watcher");
     CHECK(fc.last_block_state == (1 << 4), "the state id is id << 4 | meta");
     fc.watch_block = 0;
+
+    /* ============================================================ survival digging (PlayerInteractionManager)
+     * The stone under the player's feet, dug by hand: 1 / 1.5 / 100 of the block per tick, 150 ticks in all. The
+     * host is the other player: it is told how far the digging has got with SPacketBlockBreakAnim (breaker = the
+     * digging player's entity id), the cracks go away on ABORT, a STOP that comes before 70 % of the work leaves
+     * the block standing until the server has counted the rest itself, and a STOP for another block does nothing. */
+    {
+        sv_player_set_game_type(sp, 0);
+        /* the host watches from two blocks away (ServerWorldEventHandler sends to players closer than 32) */
+        entity_net_set_position_and_rotation(&host->p->e, sp->p->e.posX + 2.0, sp->p->e.posY, sp->p->e.posZ, 0.0f, 0.0f);
+        fc_pump(&fc, 2);
+        g_extra_breaks = 0;
+        int own_before = fc.break_anims;
+        Buf d1 = {0};
+        pw_varint(&d1, DIG_START);
+        pw_position(&d1, bx, by, bz);
+        pw_u8(&d1, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &d1);
+        fc_pump(&fc, 2);
+        CHECK(g_extra_breaks >= 1, "START_DESTROY_BLOCK in survival: the other player gets SPacketBlockBreakAnim");
+        CHECK(g_extra_break_eid == sp->p->e.id, "naming the digging player as the breaker");
+        CHECK(g_extra_break_x == bx && g_extra_break_y == by && g_extra_break_z == bz, "at the block being dug");
+        CHECK(g_extra_break_progress == 0, "starting at stage 0");
+        CHECK(!world_is_air(w, bx, by, bz), "and the block is still there");
+        fc_pump(&fc, 40);
+        /* (int)(f * 10) with f = 1/150 * (n + 1): stage 2 after 30 ticks, 2 still at 44 */
+        CHECK(g_extra_break_progress >= 2 && g_extra_break_progress <= 3, "updateBlockRemoving moved the stage on");
+        int sends = g_extra_breaks;
+        fc_pump(&fc, 3);
+        CHECK(g_extra_breaks - sends <= 1, "only a changed stage is sent");
+        Buf d2 = {0};
+        pw_varint(&d2, DIG_ABORT);
+        pw_position(&d2, bx, by, bz);
+        pw_u8(&d2, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &d2);
+        fc_pump(&fc, 2);
+        CHECK(g_extra_break_progress == 255, "ABORT_DESTROY_BLOCK sends -1 (255 on the wire): the cracks go");
+        CHECK(!world_is_air(w, bx, by, bz), "an aborted dig leaves the block");
+        int after_abort = g_extra_breaks;
+        fc_pump(&fc, 5);
+        CHECK(g_extra_breaks == after_abort, "nothing more is sent after an abort");
+        CHECK(fc.break_anims == own_before, "the digging player is never sent its own progress");
+
+        /* STOP straight after START: far from 70 %, so the server keeps counting (receivedFinishDiggingPacket) */
+        Buf d3 = {0};
+        pw_varint(&d3, DIG_START);
+        pw_position(&d3, bx, by, bz);
+        pw_u8(&d3, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &d3);
+        Buf d4 = {0};
+        pw_varint(&d4, DIG_STOP);
+        pw_position(&d4, bx + 1, by, bz);       /* the wrong block: blockRemoving ignores it */
+        pw_u8(&d4, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &d4);
+        Buf d5 = {0};
+        pw_varint(&d5, DIG_STOP);
+        pw_position(&d5, bx, by, bz);
+        pw_u8(&d5, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &d5);
+        fc_pump(&fc, 3);
+        CHECK(!world_is_air(w, bx + 1, by, bz), "STOP_DESTROY_BLOCK for a block nobody was digging breaks nothing");
+        CHECK(!world_is_air(w, bx, by, bz), "a STOP before 70 % of the digging time does not break the block yet");
+        fc_pump(&fc, 160);
+        CHECK(world_is_air(w, bx, by, bz), "the server broke it itself once the full time had passed");
+        CHECK(g_extra_break_progress >= 9 && g_extra_break_progress < 255, "the stages kept coming up to the last one");
+        world_set_state(w, bx, by, bz, block_state_from_legacy(1, 0), 3);
+        sv_player_set_game_type(sp, 1);
+        fc_pump(&fc, 2);
+    }
+    /* a zombie's door breaking (EntityAIBreakDoor -> World.sendBlockBreakProgress) on a server world goes out the
+     * same way, to everybody within 32 blocks */
+    {
+        g_extra_breaks = 0;
+        void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress);
+        world_send_block_break_progress(w, 4242, bx, by + 1, bz, 7);
+        fc_pump(&fc, 1);
+        CHECK(g_extra_breaks == 1 && g_extra_break_eid == 4242 && g_extra_break_progress == 7,
+              "a mob's block break progress reaches the other players");
+        CHECK(fc.break_anims >= 1 && fc.break_anim_eid == 4242, "and the player beside it");
+    }
 
     /* ============================================================ entity tracking (server_track.c)
      * The host's own EntityPlayerMP is in the world, so the joining player is told about it, and a mob spawned in
@@ -2287,7 +2408,8 @@ static void test_play(int local) {
                 pw_u8(&in, 1);
                 fc_send(&fc, CP_INPUT, &in);
                 fc_pump(&fc, 2);
-                CHECK(sp->p->e.moveForward == 1.0f, "CPacketInput set moveForward on the server");
+                /* onLivingUpdate takes 2 % off every tick until the next CPacketInput, as vanilla's does */
+                CHECK(sp->p->e.moveForward > 0.9f && sp->p->e.moveForward <= 1.0f, "CPacketInput set moveForward on the server");
                 CHECK(sp->p->e.isJumping, "and isJumping");
                 /* CPacketSteerBoat sets the paddles */
                 Buf sb = {0};
@@ -2304,7 +2426,9 @@ static void test_play(int local) {
         }
     }
     {
-        /* ---- spectating: CPacketSpectate moves the camera onto another entity ---- */
+        /* ---- spectating: a spectator's attack (CPacketUseEntity ATTACK -> EntityPlayerMP.attackTargetEntity-
+         * WithCurrentItem -> setSpectatingEntity) puts the camera on an entity; sneaking or the entity's death
+         * gives it back. CPacketSpectate (the spectator menu) is a teleport, into another world if need be. ---- */
         Entity *target = world_spawn_mob_at(w, "cow", sp->p->e.posX + 3.0, sp->p->e.posY, sp->p->e.posZ);
         CHECK(target != NULL, "a cow to spectate");
         /* with its AI on, the cow wanders during the very tick the camera syncs the player to it, and
@@ -2313,26 +2437,108 @@ static void test_play(int local) {
         if (target && entity_living(target)) entity_living(target)->no_ai = 1;
         if (target) {
             sv_player_set_game_type(sp, 3);              /* spectator */
+            fc_pump(&fc, 2);
             fc.camera_packets = 0;
-            uint8_t uu[16];
-            for (int i = 0; i < 8; i++) uu[i] = (uint8_t)(target->uuid_most >> (56 - i * 8));
-            for (int i = 0; i < 8; i++) uu[8 + i] = (uint8_t)(target->uuid_least >> (56 - i * 8));
-            Buf spc = {0};
-            pw_uuid(&spc, uu);
-            fc_send(&fc, CP_SPECTATE, &spc);
+            int extra_cameras = g_extra_cameras;
+            Buf atk = {0};
+            pw_varint(&atk, target->id);
+            pw_varint(&atk, 1);                          /* ATTACK */
+            fc_send(&fc, CP_USE_ENTITY, &atk);
             fc_wait(&fc, &fc.camera_packets, 1, 4);
-            CHECK(fc.camera_packets == 1, "SPacketCamera went out");
-            CHECK(fc.camera_entity == target->id, "pointing at the entity that was asked for");
+            CHECK(fc.camera_packets == 1, "a spectator's attack sent SPacketCamera");
+            CHECK(g_extra_cameras == extra_cameras, "to the spectator only, not to the other player");
+            CHECK(fc.camera_entity == target->id, "pointing at the entity it hit");
             CHECK(sp->spectating == target, "the server remembers what the camera is on");
-            /* the camera follows the target, and lets go when it dies */
+            CHECK(entity_living(target) && target->health == entity_max_health(target), "and the cow took no damage");
+            /* the camera follows the target */
             target->posX += 4.0;
             fc_pump(&fc, 3);
             CHECK(fabs(sp->p->e.posX - target->posX) < 1.0e-6, "the player follows the entity it spectates");
+            /* sneaking lets go */
+            fc.camera_packets = 0;
+            Buf sn = {0};
+            pw_varint(&sn, sp->p->e.id);
+            pw_varint(&sn, EA_START_SNEAKING);
+            pw_varint(&sn, 0);
+            fc_send(&fc, CP_ENTITY_ACTION, &sn);
+            fc_pump(&fc, 3);
+            CHECK(sp->spectating == NULL, "sneaking hands the camera back");
+            CHECK(fc.camera_packets == 1 && fc.camera_entity == sp->p->e.id, "with an SPacketCamera for the player itself");
+            Buf us = {0};
+            pw_varint(&us, sp->p->e.id);
+            pw_varint(&us, EA_STOP_SNEAKING);
+            pw_varint(&us, 0);
+            fc_send(&fc, CP_ENTITY_ACTION, &us);
+            fc_pump(&fc, 2);
+            /* and the target's death lets go */
+            Buf atk2 = {0};
+            pw_varint(&atk2, target->id);
+            pw_varint(&atk2, 1);
+            fc_send(&fc, CP_USE_ENTITY, &atk2);
+            fc_pump(&fc, 3);
+            CHECK(sp->spectating == target, "spectating the cow again");
             fc.camera_packets = 0;
             target->isDead = 1;
             fc_pump(&fc, 3);
             CHECK(sp->spectating == NULL, "a dead target hands the camera back");
-            CHECK(fc.camera_packets == 1, "with an SPacketCamera for the player itself");
+            CHECK(fc.camera_packets == 1, "again with an SPacketCamera for the player itself");
+
+            /* CPacketSpectate: no camera, a teleport onto the entity - here the host player */
+            Entity *he = &host->p->e;
+            uint8_t uu[16];
+            for (int i = 0; i < 8; i++) uu[i] = (uint8_t)(he->uuid_most >> (56 - i * 8));
+            for (int i = 0; i < 8; i++) uu[8 + i] = (uint8_t)(he->uuid_least >> (56 - i * 8));
+            fc.camera_packets = 0;
+            int tp_before = fc.teleport_id;
+            Buf spc = {0};
+            pw_uuid(&spc, uu);
+            fc_send(&fc, CP_SPECTATE, &spc);
+            fc_pump(&fc, 3);
+            CHECK(fc.camera_packets == 0, "CPacketSpectate sends no SPacketCamera");
+            CHECK(sp->spectating == NULL, "and leaves no camera behind");
+            CHECK(fc.teleport_id != tp_before, "it teleports the spectator (SPacketPlayerPosLook)");
+            CHECK(fabs(fc.pos[0] - he->posX) < 1.0e-6 && fabs(fc.pos[2] - he->posZ) < 1.0e-6, "to the entity's position");
+            {
+                Buf ct = {0};
+                pw_varint(&ct, fc.teleport_id);
+                fc_send(&fc, CP_CONFIRM_TELEPORT, &ct);
+                fc_pump(&fc, 2);
+            }
+            /* an entity in another world: handleSpectate moves the spectator there itself */
+            World *nether = sv_world_open(-1);
+            CHECK(nether != NULL, "the Nether opened");
+            Entity *pig_n = nether ? world_spawn_mob_at(nether, "pig", 8.5, 70.0, 8.5) : NULL;
+            if (pig_n && entity_living(pig_n)) entity_living(pig_n)->no_ai = 1;
+            CHECK(pig_n != NULL, "a pig in the Nether");
+            if (pig_n) {
+                int respawns_before = fc.respawns;
+                uint8_t pu[16];
+                for (int i = 0; i < 8; i++) pu[i] = (uint8_t)(pig_n->uuid_most >> (56 - i * 8));
+                for (int i = 0; i < 8; i++) pu[8 + i] = (uint8_t)(pig_n->uuid_least >> (56 - i * 8));
+                Buf spn = {0};
+                pw_uuid(&spn, pu);
+                fc_send(&fc, CP_SPECTATE, &spn);
+                fc_pump(&fc, 4);
+                CHECK(fc.respawns == respawns_before + 1 && fc.respawn_dim == -1, "spectating into the Nether sent SPacketRespawn(-1)");
+                CHECK(sp->p->e.world == nether, "and the spectator is in the Nether's entity list");
+                CHECK(fabs(fc.pos[0] - pig_n->posX) < 1.0e-6 && fabs(fc.pos[2] - pig_n->posZ) < 1.0e-6, "at the pig");
+                Buf ct = {0};
+                pw_varint(&ct, fc.teleport_id);
+                fc_send(&fc, CP_CONFIRM_TELEPORT, &ct);
+                fc_pump(&fc, 2);
+                /* and back to the host in the overworld */
+                Buf spb = {0};
+                pw_uuid(&spb, uu);
+                fc_send(&fc, CP_SPECTATE, &spb);
+                fc_pump(&fc, 4);
+                CHECK(fc.respawns == respawns_before + 2 && fc.respawn_dim == 0, "and back to the overworld with SPacketRespawn(0)");
+                CHECK(sp->p->e.world == w, "into the overworld's entity list");
+                Buf ct2 = {0};
+                pw_varint(&ct2, fc.teleport_id);
+                fc_send(&fc, CP_CONFIRM_TELEPORT, &ct2);
+                fc_pump(&fc, 2);
+                pig_n->isDead = 1;
+            }
             sv_player_set_game_type(sp, 1);
         }
     }
@@ -2358,6 +2564,43 @@ static void test_play(int local) {
     }
     stack_free(&empty);
 
+    /* ============================================================ SPacketServerDifficulty for every world */
+    {
+        int was = w->info.difficulty;
+        fc.difficulties = 0;
+        server_set_difficulty_for_all_worlds(was == 3 ? 2 : 3);
+        fc_wait(&fc, &fc.difficulties, 1, 1);
+        CHECK(fc.difficulties >= 1 && fc.difficulty == (was == 3 ? 2 : 3), "a difficulty change reached the client");
+        CHECK(sv_world(-1) && sv_world(-1)->info.difficulty == (was == 3 ? 2 : 3), "and every world has it");
+        server_set_difficulty_for_all_worlds(was);
+        fc_pump(&fc, 1);
+    }
+
+    /* ============================================================ EntityPlayerMP.trySleep (SPacketUseBed) */
+    {
+        int bx = (int)floor(sp->p->e.posX) + 1, by = (int)floor(sp->p->e.posY), bz = (int)floor(sp->p->e.posZ);
+        int64_t time0 = w->info.world_time;
+        int skylight0 = w->skylight_subtracted;
+        w->info.world_time = 18000;
+        w->skylight_subtracted = 11;                      /* night: World.isDaytime() is false */
+        world_set_state(w, bx, by, bz, block_state_from_legacy(26, 3), 3);       /* the foot, facing east */
+        world_set_state(w, bx + 1, by, bz, block_state_from_legacy(26, 11), 3);  /* the head */
+        int player_try_sleep(Entity *e, int x, int y, int z);
+        fc.use_beds = 0;
+        int r = player_try_sleep(&sp->p->e, bx + 1, by, bz);
+        fc_wait(&fc, &fc.use_beds, 1, 1);
+        CHECK(r == 0, "the player went to bed");
+        CHECK(fc.use_beds >= 1 && fc.use_bed_eid == sp->p->e.id && fc.use_bed_pos[0] == bx + 1 && fc.use_bed_pos[2] == bz,
+              "its own client was sent SPacketUseBed with its entity id and the bed");
+        void player_wake_up(Player *p);
+        player_wake_up(sp->p);
+        w->info.world_time = time0;
+        w->skylight_subtracted = skylight0;
+        world_set_state(w, bx, by, bz, 0, 3);
+        world_set_state(w, bx + 1, by, bz, 0, 3);
+        fc_pump(&fc, 2);
+    }
+
     /* ============================================================ remote combat (CPacketUseEntity ATTACK) */
     double kx = sp->p->e.posX + 1.0, ky = sp->p->e.posY, kz = sp->p->e.posZ;
     Entity *cow = world_spawn_mob_at(w, "cow", kx, ky, kz);
@@ -2375,6 +2618,23 @@ static void test_play(int local) {
         CHECK(cow->hurtTime > 0, "the cow was hurt (EntityLivingBase.attackEntityFrom)");
         /* the hurt sound the world raised became SPacketSoundEffect for the watching player */
         CHECK(fc.sounds > 0, "World.playSound reached the client as SPacketSoundEffect");
+        CHECK(fc.crit_anims == 0, "a hit standing on the ground is no critical hit");
+        /* a falling, fully cooled hit is critical: EntityPlayerMP.onCriticalHit sends SPacketAnimation(target, 4)
+         * to the attacker's trackers and to the attacker itself */
+        fc_pump(&fc, 25);
+        if (cow->health > 0.0f) {
+            /* attackTargetEntityWithCurrentItem straight on the server's EntityPlayerMP, in the air: through a
+             * CPacketUseEntity the player's own server-side tick could land it on the ground first */
+            void player_attack_entity(Player *p, Entity *target);
+            sp->p->e.onGround = 0;
+            sp->p->e.fallDistance = 1.0f;
+            sp->p->e.sprinting = 0;
+            sp->p->ticks_since_last_swing = 100;
+            player_attack_entity(sp->p, cow);
+            fc_pump(&fc, 4);
+            CHECK(fc.crit_anims >= 1 && fc.crit_anim_eid == cow->id && fc.crit_anim_id == 4,
+                  "a critical hit sent SPacketAnimation 4 for the target to the attacker");
+        }
         CHECK(fc.last_sound_id >= 0, "the sound went out by SoundEvent registry id");
         CHECK(fabs(fc.last_sound_pos[0] - kx) < 4.0 && fabs(fc.last_sound_pos[2] - kz) < 4.0,
               "the sound carries its position (1/8 block fixed point)");
@@ -2402,10 +2662,13 @@ static void test_play(int local) {
      * A real portal under the player's feet, a movement packet so that the server runs doBlockCollisions where
      * player.move(MoverType.PLAYER, ...) does, and then the portal counter of a creative player (getMaxInPortalTime
      * is 1 when damage is disabled) fires on the next tick. */
-    CHECK(sv_world(-1) == NULL, "the Nether is not open until somebody travels");
+    /* MinecraftServer.loadAllWorlds: the Nether and the End were opened with the server, not by the first visit */
+    CHECK(sv_world(-1) != NULL && sv_world(1) != NULL, "the Nether and the End are open from the start");
+    int portal_px, portal_py, portal_pz;
     {
         int px = (int)floor(sp->p->e.posX), pz = (int)floor(sp->p->e.posZ);
         int py = (int)floor(sp->p->e.posY);
+        portal_px = px; portal_py = py; portal_pz = pz;
         /* a real 4x5 frame: BlockPortal.neighborChanged tears a portal block out of an incomplete one */
         BState portal = block_state_from_legacy(90, 1);        /* minecraft:portal, axis X */
         BState obsidian = block_state_from_legacy(49, 0);
@@ -2454,6 +2717,36 @@ static void test_play(int local) {
     }
     CHECK(fc.have_pos, "SPacketPlayerPosLook followed the respawn");
     CHECK(fc.effects > 0 && fc.last_effect_type == 1032, "SPacketEffect(1032) - the portal travel sound");
+    /* Entity.changeDimension for anything else: an item lying in the overworld's portal comes out in the Nether,
+     * as a new entity with the same stack, and the overworld's copy is gone */
+    if (nether) {
+        ItemStack st = stack_make(264, 3, 0);
+        Entity *it = entity_spawn_item(w, portal_px + 0.5, portal_py + 0.05, portal_pz + 0.5, st);
+        CHECK(it != NULL, "an item dropped into the portal");
+        int item_id = it ? it->id : -1;
+        if (it) { it->motionX = it->motionY = it->motionZ = 0.0; it->pickupDelay = 40; }
+        Entity *arrived = NULL;
+        for (int t = 0; t < 12 && !arrived; t++) {
+            fc_pump(&fc, 1);
+            for (int i = 0; i < world_entity_count(nether); i++) {
+                Entity *e = world_entity_at(nether, i);
+                if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 264 && e->item.count == 3) arrived = e;
+            }
+        }
+        CHECK(arrived != NULL, "the item travelled to the Nether (Entity.changeDimension)");
+        CHECK(world_entity_by_id(w, item_id) == NULL, "and the overworld's entity was removed");
+        if (arrived) {
+            CHECK(arrived->dimension == -1 && arrived->id != item_id, "a new entity in dimension -1");
+            CHECK(arrived->portal_cooldown > 0, "carrying its portal cooldown (timeUntilPortal)");
+            /* the 8:1 scaled position, then Teleporter.placeInExistingPortal: the player's arrival portal is there */
+            int ax = (int)floor(arrived->posX), ay = (int)floor(arrived->posY), az = (int)floor(arrived->posZ), near = 0;
+            for (int dy = -2; dy <= 2 && !near; dy++)
+                for (int dx = -2; dx <= 2 && !near; dx++)
+                    for (int dz = -2; dz <= 2 && !near; dz++)
+                        if (BS_ID(world_get_state(nether, ax + dx, ay + dy, az + dz)) == 90) near = 1;
+            CHECK(near, "put into the portal that is already there (placeInExistingPortal)");
+        }
+    }
     /* PlayerList.readPlayerDataFromFile: the "Dimension" tag decides which world a returning player joins, so a
      * player who logged out in the Nether comes back to the Nether and not to the overworld */
     {
@@ -3398,6 +3691,39 @@ static char *slurp(const char *path) {
     return (char *)file_read(path, &n);
 }
 
+/* server.properties as Properties.store wrote it: every line ends in line.separator (CRLF on Windows, LF
+ * elsewhere), checked here and then turned into LF so the checks below read the same everywhere */
+static int g_props_bad_newlines;
+static char *slurp_props(const char *path) {
+    char *t = slurp(path);
+    if (!t) return NULL;
+    size_t k = 0;
+    for (size_t i = 0; t[i]; i++) {
+#ifdef _WIN32
+        if (t[i] == '\n' && (i == 0 || t[i - 1] != '\r')) g_props_bad_newlines++;
+        if (t[i] == '\r') { if (t[i + 1] != '\n') g_props_bad_newlines++; continue; }
+#else
+        if (t[i] == '\r') g_props_bad_newlines++;
+#endif
+        t[k++] = t[i];
+    }
+    t[k] = 0;
+    return t;
+}
+
+/* the keys of a properties text, in the order they are written */
+static int props_keys_in_order(const char *text, const char *const *want, int n) {
+    const char *at = text;
+    for (int i = 0; i < n; i++) {
+        char needle[160];
+        snprintf(needle, sizeof needle, "\n%s=", want[i]);
+        const char *f = strstr(at, needle);
+        if (!f) return 0;
+        at = f + 1;
+    }
+    return 1;
+}
+
 static void test_props(void) {
     dir_create_all(PROPS_DIR);
     rmfile(PROPS_DIR, "server.properties");
@@ -3417,7 +3743,7 @@ static void test_props(void) {
     char path[512];
     snprintf(path, sizeof path, "%s/server.properties", PROPS_DIR);
     CHECK(sv_props_load(&p, path) == 0, "the first load reports 'no file yet'");
-    char *text = slurp(path);
+    char *text = slurp_props(path);
     CHECK(text != NULL, "server.properties was written");
     if (text) {
         CHECK(!strncmp(text, "#Minecraft server properties\n", 29), "the Properties.store header comment");
@@ -3430,21 +3756,33 @@ static void test_props(void) {
         const char *port = strstr(text, "server-port=");
         const char *motd = strstr(text, "motd=");
         CHECK(gen && lvl && port && motd && gen < lvl && lvl < port && port < motd, "the Hashtable key order");
+        /* the whole order: java.util.Hashtable's after DedicatedServer's getters put the keys in (checked against
+         * Java 8's Properties.store) */
+        static const char *const FRESH[] = {"generator-settings", "op-permission-level", "allow-nether", "level-name",
+            "enable-query", "allow-flight", "prevent-proxy-connections", "server-port", "max-world-size", "level-type",
+            "enable-rcon", "level-seed", "force-gamemode", "server-ip", "network-compression-threshold",
+            "max-build-height", "spawn-npcs", "white-list", "spawn-animals", "hardcore", "snooper-enabled",
+            "resource-pack-sha1", "online-mode", "resource-pack", "pvp", "difficulty", "enable-command-block",
+            "gamemode", "player-idle-timeout", "max-players", "max-tick-time", "spawn-monsters", "generate-structures",
+            "view-distance", "motd"};
+        CHECK(props_keys_in_order(text, FRESH, 35), "a new file has vanilla's key order, key for key");
         free(text);
     }
 
     /* what is set is honoured; what is out of range is clamped; an unknown key is kept and reported */
     static const char custom[] =
         "#Minecraft server properties\n"
-        "level-name=myworld\n"
-        "motd=Hello \xC2\xA7" "6there\n"
+        "level-name=my\xE9world\n"                     /* ISO-8859-1, as Properties.load(InputStream) reads it */
+        "motd=Hello \\u00A76there\n"                    /* Properties.store's \uXXXX */
         "max-players=3\n"
         "view-distance=99\n"
         "difficulty=2\n"
         "gamemode=1\n"
         "online-mode=false\n"
-        "pvp=false\n"
-        "allow-flight=true\n"
+        "pvp:false\n"                                   /* ':' separates as well as '=' */
+        "  allow-flight = \\\n"                         /* a continued line */
+        "     true\n"
+        "resource-pack=http\\://example.invalid/p.zip\n"
         "level-seed=12345\n"
         "level-type=FLAT\n"
         "generator-settings=3;minecraft:bedrock,2*minecraft:dirt;1\n"
@@ -3454,8 +3792,9 @@ static void test_props(void) {
         "some-future-key=keepme\n";
     CHECK(file_write(path, (const uint8_t *)custom, sizeof custom - 1), "wrote a hand-made server.properties");
     CHECK(sv_props_load(&p, path) == 1, "the second load found the file");
-    CHECK(!strcmp(p.level_name, "myworld"), "level-name honoured");
-    CHECK(!strcmp(p.motd, "Hello \xC2\xA7" "6there"), "motd honoured, colour codes and all");
+    CHECK(!strcmp(p.level_name, "my\xC3\xA9world"), "level-name honoured, read as ISO-8859-1");
+    CHECK(!strcmp(p.motd, "Hello \xC2\xA7" "6there"), "motd honoured, colour codes and all (\\u00A7)");
+    CHECK(!strcmp(p.resource_pack, "http://example.invalid/p.zip"), "the escaped ':' of a URL is unescaped");
     CHECK(p.max_players == 3, "max-players honoured");
     CHECK(p.view_distance == 32, "view-distance=99 clamped to 32");
     CHECK(p.difficulty == 2 && p.gamemode == 1, "difficulty and gamemode honoured");
@@ -3464,10 +3803,26 @@ static void test_props(void) {
     CHECK(strstr(p.generator_settings, "minecraft:bedrock") != NULL, "generator-settings honoured");
     CHECK(p.spawn_protection == 0, "spawn-protection honoured when present");
     CHECK(p.white_list == 1 && p.server_port == 25599, "white-list and server-port honoured");
-    text = slurp(path);
+    text = slurp_props(path);
     CHECK(text && strstr(text, "some-future-key=keepme") != NULL, "an unknown key survives the rewrite");
+    /* the file's keys went in first, in its order, then the missing ones as the getters ask: 37 keys, so the table
+     * grew to 95 buckets and the order is a different one (Java 8's, for this history) */
+    static const char *const CUSTOM[] = {"spawn-protection", "max-tick-time", "generator-settings", "force-gamemode",
+        "allow-nether", "gamemode", "enable-query", "player-idle-timeout", "difficulty", "some-future-key",
+        "spawn-monsters", "op-permission-level", "pvp", "snooper-enabled", "level-type", "hardcore",
+        "enable-command-block", "network-compression-threshold", "max-players", "max-world-size", "resource-pack-sha1",
+        "server-port", "server-ip", "spawn-npcs", "allow-flight", "level-name", "view-distance", "resource-pack",
+        "spawn-animals", "white-list", "generate-structures", "online-mode", "max-build-height", "level-seed",
+        "prevent-proxy-connections", "motd", "enable-rcon"};
+    CHECK(text && props_keys_in_order(text, CUSTOM, 37), "an unknown key goes where Properties.store puts it");
+    CHECK(g_props_bad_newlines == 0, "every line ends in the platform's line.separator");
     CHECK(text && strstr(text, "spawn-protection=0") != NULL, "spawn-protection is written back once it is present");
     CHECK(text && strstr(text, "view-distance=32") != NULL, "the clamped value is written back");
+    CHECK(text && strstr(text, "\nmotd=Hello \\u00A76there\n") != NULL, "Properties.store writes non-ASCII as \\uXXXX");
+    CHECK(text && strstr(text, "\nlevel-name=my\\u00E9world\n") != NULL, "including what was read as ISO-8859-1");
+    CHECK(text && strstr(text, "\nresource-pack=http\\://example.invalid/p.zip\n") != NULL, "and escapes ':'");
+    CHECK(text && strstr(text, "\ngenerator-settings=3;minecraft\\:bedrock,2*minecraft\\:dirt;1\n") != NULL,
+          "in every value");
     free(text);
 
     /* eula.txt: created already accepted, and a false one still stops the server */
@@ -3732,6 +4087,7 @@ static void test_host_player(void) {
 }
 
 /* ================================================================== the console command path */
+static void test_rcon(World *w);
 static void test_console(void) {
     dir_create_all(PROPS_DIR);
     dir_create_all("build/tmp/srvconsole");
@@ -3816,12 +4172,164 @@ static void test_console(void) {
     sv_console_command("   ");
     CHECK(w->info.world_time == 99, "a blank console line does nothing");
 
+    test_rcon(w);
+
     g_test_game.world = NULL;
     g_server.g = NULL;
     g_server.worlds[0] = NULL;
     world_free_entities(w);
     world_close(w);
     memset(&g_server, 0, sizeof g_server);
+}
+
+/* ---- RCON (server_rcon.c) against the dedicated server's console world ---- */
+static int rcon_write(NetSocket s, int32_t id, int32_t type, const char *body) {
+    uint8_t b[600];
+    size_t n = strlen(body);
+    int32_t len = (int32_t)n + 10;
+    int32_t v[3] = {len, id, type};
+    for (int k = 0; k < 3; k++) for (int i = 0; i < 4; i++) b[k * 4 + i] = (uint8_t)(v[k] >> (8 * i));
+    memcpy(b + 12, body, n);
+    b[12 + n] = b[13 + n] = 0;
+    return net_sock_send(s, b, n + 14) == (int)(n + 14);
+}
+
+/* polls the server side (sv_remote_poll, as server_main.c's loop does) until a whole response has arrived */
+static int rcon_read(NetSocket s, int32_t *id, int32_t *type, char *body, size_t cap) {
+    uint8_t b[5000];
+    size_t have = 0;
+    for (int t = 0; t < 400; t++) {
+        sv_remote_poll();
+        if (net_sock_wait_readable(s, 5) > 0) {
+            int r = net_sock_recv(s, b + have, sizeof b - have);
+            if (r < 0) return 0;
+            have += (size_t)r;
+        }
+        if (have >= 4) {
+            int32_t len = (int32_t)((uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24);
+            if (have >= (size_t)len + 4) {
+                *id = (int32_t)((uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24);
+                *type = (int32_t)((uint32_t)b[8] | (uint32_t)b[9] << 8 | (uint32_t)b[10] << 16 | (uint32_t)b[11] << 24);
+                size_t bl = (size_t)len - 10;
+                if (bl >= cap) bl = cap - 1;
+                memcpy(body, b + 12, bl);
+                body[bl] = 0;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* a UDP client for the query test (the test's own; the server's is in server_rcon.c) */
+#ifdef _WIN32
+#  include <winsock2.h>
+#else
+#  include <sys/socket.h>
+#  include <netinet/in.h>
+#  include <arpa/inet.h>
+#  include <unistd.h>
+#endif
+static int query_socket_open(void) { return (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
+static void query_socket_close(int q) {
+#ifdef _WIN32
+    closesocket((SOCKET)q);
+#else
+    close(q);
+#endif
+}
+static int query_exchange(int q, int port, const uint8_t *msg, size_t n, uint8_t *ans, size_t cap) {
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7F000001);
+    a.sin_port = htons((unsigned short)port);
+    if (sendto(q, (const char *)msg, (int)n, 0, (struct sockaddr *)&a, sizeof a) < 0) return -1;
+    if (net_sock_wait_readable((NetSocket)q, 3000) <= 0) return -1;
+    return (int)recvfrom(q, (char *)ans, (int)cap - 1, 0, NULL, NULL);
+}
+
+static void test_rcon(World *w) {
+    char path[600];
+    snprintf(path, sizeof path, "%s/server.properties", PROPS_DIR);
+    static const char props[] = "enable-rcon=true\nrcon.port=45173\nrcon.password=hunter2\n"
+                                "enable-query=true\nquery.port=45174\n";
+    file_write(path, (const uint8_t *)props, sizeof props - 1);
+    sv_props_load(&g_server.props, path);
+    CHECK(g_server.props.enable_rcon == 1, "enable-rcon read");
+    g_server.port = 45163;
+    sv_remote_start(path);
+    char err[200] = "";
+    NetSocket s = net_sock_connect("127.0.0.1", 45173, 3000, err, sizeof err);
+    CHECK(s != NET_INVALID_SOCKET, "RConThreadMain accepts a connection on rcon.port");
+    if (s == NET_INVALID_SOCKET) { sv_remote_stop(); return; }
+    int32_t id = 0, type = 0;
+    char body[4200];
+    rcon_write(s, 5, 2, "list");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == -1 && type == 2 && !body[0],
+          "a command before SERVERDATA_AUTH gets the login-failed answer (id -1, type 2)");
+    rcon_write(s, 6, 3, "wrong");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == -1 && type == 2, "a wrong password is refused");
+    rcon_write(s, 7, 3, "hunter2");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == 7 && type == 2 && !body[0],
+          "the right password is answered with the request id and type 2");
+    rcon_write(s, 8, 2, "time set 4321");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == 8 && type == 0, "a command gets a type 0 response");
+    CHECK(!strcmp(body, "Set the time to 4321"), "carrying what the command sent to RConConsoleSource");
+    CHECK(w->info.world_time == 4321, "and the command ran on the world");
+    rcon_write(s, 9, 2, "/nosuchcommand");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == 9 && strstr(body, "Unknown command") != NULL,
+          "an unknown command answers with the CommandNotFoundException text");
+    rcon_write(s, 10, 7, "");
+    CHECK(rcon_read(s, &id, &type, body, sizeof body) && id == 10 && type == 0 && !strcmp(body, "Unknown request 7"),
+          "an unknown packet type answers \"Unknown request <hex>\"");
+    net_sock_close(s);
+
+    /* the GS4 query, answered by its own thread: the handshake's challenge, then the basic status */
+    {
+        int q = query_socket_open();
+        CHECK(q >= 0, "a UDP socket for the query");
+        uint8_t hs[7] = {0xFE, 0xFD, 9, 1, 2, 3, 4}, ans[1460];
+        int n = q >= 0 ? query_exchange(q, 45174, hs, sizeof hs, ans, sizeof ans) : -1;
+        CHECK(n > 6 && ans[0] == 9 && !memcmp(ans + 1, hs + 3, 4), "the handshake was answered with the request id");
+        if (n > 6) {
+            ans[n] = 0;
+            long ch = strtol((const char *)ans + 5, NULL, 10);
+            uint8_t st[11] = {0xFE, 0xFD, 0, 1, 2, 3, 4, (uint8_t)(ch >> 24), (uint8_t)(ch >> 16), (uint8_t)(ch >> 8), (uint8_t)ch};
+            sv_remote_poll();                     /* the server thread's copy of what the query reports */
+            int m = query_exchange(q, 45174, st, sizeof st, ans, sizeof ans);
+            CHECK(m > 5 && ans[0] == 0 && !memcmp(ans + 1, hs + 3, 4), "the basic status came back for that challenge");
+            if (m > 5) {
+                ans[m] = 0;
+                CHECK(!strcmp((const char *)ans + 5 + strlen((const char *)ans + 5) + 1, "SMP"), "with the game type SMP after the MOTD");
+            }
+        }
+        if (q >= 0) query_socket_close(q);
+    }
+    sv_remote_stop();
+    s = net_sock_connect("127.0.0.1", 45173, 500, err, sizeof err);
+    CHECK(s == NET_INVALID_SOCKET, "the RCON port is closed once the listener stops");
+    if (s != NET_INVALID_SOCKET) net_sock_close(s);
+}
+
+/* java_chm_order against Java 8: the iteration order of a ConcurrentHashMap after 24 put()s (it has grown to 64
+ * buckets where a HashMap would still have 32) - StatisticsManager.statsData's order, which stats files follow */
+static void test_chm_order(void) {
+    static const char *const K[24] = {"stat.k31190", "stat.k77678", "stat.k71333", "stat.k17094", "stat.k48490",
+        "stat.k79157", "stat.k62135", "stat.k82014", "stat.k76133", "stat.k8588", "stat.k79377", "stat.k1725",
+        "stat.k61503", "stat.k33994", "stat.k72192", "stat.k30714", "stat.k25132", "stat.k93998", "stat.k61638",
+        "stat.k70906", "stat.k72041", "stat.k62436", "stat.k52053", "stat.k83763"};
+    static const char *const JAVA[24] = {"stat.k71333", "stat.k72041", "stat.k17094", "stat.k79377", "stat.k79157",
+        "stat.k52053", "stat.k61503", "stat.k72192", "stat.k62436", "stat.k77678", "stat.k33994", "stat.k62135",
+        "stat.k70906", "stat.k1725", "stat.k93998", "stat.k31190", "stat.k76133", "stat.k8588", "stat.k48490",
+        "stat.k61638", "stat.k82014", "stat.k25132", "stat.k83763", "stat.k30714"};
+    int32_t h[24];
+    int perm[24];
+    for (int i = 0; i < 24; i++) h[i] = java_string_hash(K[i]);
+    java_chm_order(h, 24, -1, perm);
+    int same = 1;
+    for (int i = 0; i < 24; i++) if (strcmp(K[perm[i]], JAVA[i])) same = 0;
+    CHECK(same, "ConcurrentHashMap iteration order matches Java 8's for 24 statistics");
 }
 
 int main(void) {
@@ -3846,6 +4354,7 @@ int main(void) {
     test_console();
     test_world_border();
     test_timeouts();
+    test_chm_order();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");
     return fails ? 1 : 0;
 }

@@ -48,7 +48,7 @@ typedef struct SvChunkMap {
     int64_t prev_total_time;
 } SvChunkMap;
 
-#define SV_MAX_MAPS 3
+#define SV_MAX_MAPS SV_MAX_WORLDS     /* one per world the server can hold, the mods' dimensions included */
 static SvChunkMap *g_maps[SV_MAX_MAPS];
 
 static SvChunkMap *map_of(World *w) {
@@ -162,18 +162,57 @@ void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask) {
     if (list) for (int i = 0; i < list->count; i++) {
         int y = (int)nbt_int(list->children[i], "y", -1);
         if (y < 0 || (!full && !(mask & (1 << (y >> 4))))) continue;
-        /* a mod's tile entity sends its getUpdateTag, from its provider (mods_tiles.c) */
+        /* a mod's tile entity sends its getUpdateTag, from its provider (mods_tiles.c); a vanilla one its class's */
         Nbt *mod = g_mods_tile_update_tag_hook ? g_mods_tile_update_tag_hook(w, list->children[i]) : NULL;
+        if (!mod) mod = sv_tile_update_tag(list->children[i]);
         pw_nbt(b, mod ? mod : list->children[i]);
         nbt_free(mod);
     }
 }
 
-/* TileEntity.getUpdateTag. Vanilla sends a per-class subset; the whole tag is a superset of every one of them and
- * the client's update_tile_entity only reads the fields it knows, so the observable result is the same. */
-Nbt *sv_tile_update_tag(const Nbt *te) { return te ? nbt_clone(te) : NULL; }
+/* TileEntity.getUpdateTag, class by class. The ones that override it send writeToNBT - the banner, the beacon, the
+ * bed, the end gateway, the flower pot, the piston, the sign, the skull and the structure block - and the mob
+ * spawner the same less SpawnPotentials; every other vanilla tile entity sends TileEntity.writeInternal alone (id,
+ * x, y, z), so a client is never told what is in a chest, a furnace or a shulker box, or what a command block runs.
+ * A tile entity of an id vanilla does not have goes out whole. */
+Nbt *sv_tile_update_tag(const Nbt *te) {
+    if (!te) return NULL;
+    static const char *const FULL[] = {"minecraft:banner", "minecraft:beacon", "minecraft:bed", "minecraft:end_gateway",
+                                       "minecraft:flower_pot", "minecraft:piston", "minecraft:sign", "minecraft:skull",
+                                       "minecraft:structure_block"};
+    static const char *const BARE[] = {"minecraft:furnace", "minecraft:chest", "minecraft:ender_chest", "minecraft:jukebox",
+                                       "minecraft:dispenser", "minecraft:dropper", "minecraft:noteblock",
+                                       "minecraft:brewing_stand", "minecraft:enchanting_table", "minecraft:end_portal",
+                                       "minecraft:daylight_detector", "minecraft:hopper", "minecraft:comparator",
+                                       "minecraft:command_block", "minecraft:shulker_box"};
+    const char *id = nbt_string(te, "id", "");
+    if (!strcmp(id, "minecraft:mob_spawner")) {
+        Nbt *t = nbt_clone(te);
+        for (int i = 0; i < t->count; i++)
+            if (t->children[i]->name && !strcmp(t->children[i]->name, "SpawnPotentials")) {
+                nbt_free(t->children[i]);
+                memmove(t->children + i, t->children + i + 1, sizeof(Nbt *) * (size_t)(t->count - i - 1));
+                t->count--;
+                break;
+            }
+        return t;
+    }
+    for (size_t i = 0; i < sizeof FULL / sizeof FULL[0]; i++) if (!strcmp(id, FULL[i])) return nbt_clone(te);
+    for (size_t i = 0; i < sizeof BARE / sizeof BARE[0]; i++)
+        if (!strcmp(id, BARE[i])) {
+            Nbt *t = nbt_new(TAG_COMPOUND, NULL);
+            nbt_set_string(t, "id", id);
+            nbt_set_int(t, TAG_INT, "x", nbt_int(te, "x", 0));
+            nbt_set_int(t, TAG_INT, "y", nbt_int(te, "y", 0));
+            nbt_set_int(t, TAG_INT, "z", nbt_int(te, "z", 0));
+            return t;
+        }
+    return nbt_clone(te);
+}
 
-/* TileEntity.getUpdatePacket: only the eleven tile types that have one. Returns 0 when there is nothing to send. */
+/* TileEntity.getUpdatePacket: only the eleven tile types that have one, each with its getUpdateTag - except the
+ * command block, whose packet carries its whole writeToNBT and exists only right after somebody opened it
+ * (setSendToClient, sv_send_command_block_update). Returns 0 when there is nothing to send. */
 int sv_tile_update_packet(Buf *b, World *w, int x, int y, int z) {
     static const char *const IDS[12] = {NULL, "minecraft:mob_spawner", "minecraft:command_block", "minecraft:beacon",
                                         "minecraft:skull", "minecraft:flower_pot", "minecraft:banner",
@@ -184,7 +223,7 @@ int sv_tile_update_packet(Buf *b, World *w, int x, int y, int z) {
     const char *id = nbt_string(te, "id", "");
     int action = 0;
     for (int i = 1; i < 12; i++) if (!strcmp(id, IDS[i])) { action = i; break; }
-    if (!action) return 0;
+    if (!action || action == 2) return 0;
     Nbt *tag = sv_tile_update_tag(te);
     pw_position(b, x, y, z);
     pw_u8(b, action);
@@ -198,6 +237,18 @@ void sv_send_block_change(ServerPlayer *sp, World *w, int x, int y, int z) {
     pw_position(&b, x, y, z);
     pw_varint(&b, sv_state_id(world_get_state(w, x, y, z)));
     sv_pkt(sp, SP_BLOCK_CHANGE, &b);
+}
+
+/* EntityPlayerMP.displayGuiCommandBlock: setSendToClient(true) and the command block's update packet, its whole
+ * writeToNBT (Command, LastOutput, TrackOutput, auto...), which the open GuiCommandBlock fills itself from */
+void sv_send_command_block_update(ServerPlayer *sp, World *w, int x, int y, int z) {
+    Nbt *te = tile_get(w, x, y, z);
+    if (!te || strcmp(nbt_string(te, "id", ""), "minecraft:command_block")) return;
+    Buf b = {0};
+    pw_position(&b, x, y, z);
+    pw_u8(&b, 2);
+    pw_nbt(&b, te);
+    sv_pkt(sp, SP_UPDATE_TILE_ENTITY, &b);
 }
 
 void sv_send_tile_entity(ServerPlayer *sp, World *w, int x, int y, int z) {
@@ -646,6 +697,45 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
 }
 
 /* world.c: is this chunk within radius chunks of a player watching this world (random ticks, unloading)? */
+/* PlayerChunkMap.getChunkIterator, the chunks WorldServer.updateBlocks ticks: the entries in list order, and of those
+ * with a chunk, every one whose terrain is populated but whose light is not, every one that has never been ticked,
+ * and every one with a watching player who is not a spectator closer than 128 blocks to its centre
+ * (PlayerChunkMapEntry.hasPlayerMatchingInRange). *out is malloc'd; returns the count. */
+int sv_chunkmap_tick_chunks(World *w, Chunk ***out) {
+    SvChunkMap *m = map_of(w);
+    *out = NULL;
+    int entries = m ? m->entry_count : 0;
+    if (!entries && !w->forced_count) return 0;
+    Chunk **list = xmalloc(sizeof(Chunk *) * (size_t)(entries + w->forced_count + 1));
+    int n = 0;
+    /* ForgeChunkManager.getPersistentChunksIterableFor: the forced chunks first, then the map's, each chunk once */
+    for (int i = 0; i < w->forced_count; i++) {
+        Chunk *c = world_get_chunk_if_loaded(w, w->forced[i * 2], w->forced[i * 2 + 1]);
+        int dup = 0;
+        for (int k = 0; c && k < n && !dup; k++) dup = list[k] == c;
+        if (c && !dup) list[n++] = c;
+    }
+    int forced_n = n;
+    for (int i = 0; i < entries; i++) {
+        SvChunkEntry *en = m->entries[i];
+        Chunk *c = en->chunk;
+        if (!c) continue;
+        int dup = 0;
+        for (int k = 0; k < forced_n && !dup; k++) dup = list[k] == c;
+        if (dup) continue;
+        int take = (!c->light_populated && c->terrain_populated) || !c->ticked;
+        for (int k = 0; !take && k < en->player_count; k++) {
+            Player *p = en->players[k]->p;
+            if (!p || p->game_type == 3) continue;
+            double dx = (double)(en->cx * 16 + 8) - p->e.posX, dz = (double)(en->cz * 16 + 8) - p->e.posZ;
+            take = dx * dx + dz * dz < 128.0 * 128.0;
+        }
+        if (take) list[n++] = c;
+    }
+    *out = list;
+    return n;
+}
+
 int sv_chunkmap_near_player(World *w, int cx, int cz, int radius) {
     SvChunkMap *m = map_of(w);
     if (!m) return 0;

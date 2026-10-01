@@ -95,7 +95,7 @@ struct Entity {
     int air;
     int dimension;
     int removed;
-    double piston_deltas[3];      /* Entity.pistonDeltas (x, y, z) for MoverType.PISTON moves (entity_move type 2) */
+    double piston_deltas[3];     /* Entity.pistonDeltas (x, y, z) for MoverType.PISTON moves (entity_move type 2) */
     int64_t piston_deltas_time;   /* Entity.pistonDeltasGameTime */
     /* living */
     float health, prevHealth;
@@ -244,6 +244,9 @@ int     entity_client_tracked(const Entity *e);
 Entity *world_entity_by_id(World *w, int id);
 void entity_status_broadcast(Entity *e, int status);          /* WorldServer.setEntityState (entity.c) */
 extern void (*g_entity_status_hook)(Entity *e, int status);
+/* EntityPlayerMP.onCriticalHit / onEnchantmentCritical: SPacketAnimation(target, 4 or 5) to everyone tracking
+ * the attacker and the attacker itself (installed by the integrated/dedicated server) */
+extern void (*g_critical_hit_hook)(Entity *attacker, Entity *target, int magic);
 void    world_remove_dead_entities(World *w);
 void    world_free_entities(World *w);                    /* frees all non-player entities */
 /* /summon: creates, positions, runs onInitialSpawn (mob equipment etc.) and adds. NULL for unknown names. */

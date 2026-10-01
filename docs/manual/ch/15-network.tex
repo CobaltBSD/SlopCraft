@@ -90,14 +90,14 @@ open window, trades, titles, tab-list header and footer, tab completions and ite
 8 boss bars, 16 objectives, 256 scores, 24 teams of up to 32 members, 128 window slots, 16 trades and 64
 completions. A vanilla server rarely comes near these limits. Entries beyond a limit are dropped.
 
-\begin{deviation}{packet handling is tied to the tick}
-Packets are handled at the start of a game tick, not every frame, so a packet waits on average 25\,ms longer
-before it takes effect. When more than 40\,ms of handling has built up (a burst of chunks on joining), the rest waits
-for the next tick, where vanilla drains its whole queue. The order of packets is never changed. A packet id with no
-handler in the play state is ignored, and so are bytes left over after a handler has read its fields; vanilla
-disconnects with ``Bad packet id'' or ``Packet \ldots{} was larger than I expected''. A packet that is too short
-for its fields sets an error flag in the reader, and the handler then drops the packet instead of disconnecting.
-\end{deviation}
+Packets are handled every frame, before the ticks, as \java{Minecraft.runGameLoop} runs its scheduled tasks, and
+the whole queue is drained. What vanilla's decoder throws ends a socket connection with its \texttt{Internal
+Exception} text: an unknown packet id (``Bad packet id'', found on the network thread as the frame is decoded),
+bytes left over (``Packet \ldots{} was larger than I expected, found \ldots{} bytes extra''), and a packet too short
+for its fields, whose reader remembers the first read that failed and words it as \java{PacketBuffer} would have
+thrown it --- \java{IndexOutOfBoundsException: readerIndex(\ldots) + length(\ldots) exceeds writerIndex(\ldots)} with
+Netty's buffer description, \texttt{VarInt too big}, or \texttt{readString}'s own messages. The integrated server's
+pipe is a \java{LocalChannel} in vanilla: nothing on it is decoded, so none of this applies there.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Connecting}
@@ -112,14 +112,6 @@ string is the host (a bare IPv6 address such as \texttt{::1}). The port goes thr
 trimmed text, and anything that does not parse becomes 25565. The server list, the direct-connect screen and the
 status ping all use it.
 
-\begin{deviation}{no SRV lookup}
-When the port is 25565, typed or defaulted, vanilla asks DNS for the SRV record
-\texttt{\_minecraft.\_tcp.}\emph{host} and, if there is one, connects to the target and port it names. SlopCraft
-never makes this lookup. It resolves the host as typed with \texttt{getaddrinfo}, so a server that is published only
-through an SRV record cannot be reached by its name; its real address still works. For the same reason the handshake
-names the host as typed, where vanilla names the SRV target.
-\end{deviation}
-
 \subsection{The connection}
 
 \texttt{net\_connect} (in \src{gui\_multiplayer.c}) leaves any single-player world, installs the hooks, shows
@@ -131,11 +123,6 @@ Netty's channel option in \java{NetworkManager.createNetworkManagerAndConnect} s
 ``Connection refused'' and ``Connection timed out'' appear on the disconnected screen after the translated ``Failed
 to connect to the server''. Cancelling from the connecting screen detaches the thread, which closes the socket
 itself if it connects later.
-
-\begin{deviation}{connect timeout}
-The connector gives up after 10 seconds. Vanilla sets no timeout of its own, so Netty's default of 30 seconds
-applies. Only a server that takes more than 10 seconds to accept a connection is affected.
-\end{deviation}
 
 \subsection{Handshake}
 
@@ -266,12 +253,6 @@ The favicon must start with \texttt{data:image/png;base64,}. It is decoded and, 
 compares the protocol with 340 and, like vanilla, marks a higher one as a newer server and a lower one as an
 older server.
 
-\begin{deviation}{no legacy ping}
-When the modern ping fails, vanilla's \java{ServerPinger.tryCompatibilityPing} sends the pre-1.7 \texttt{0xFE 0x01}
-ping and parses its \S{}1-separated reply, so a server older than 1.7 still shows its MOTD and player count as an
-old version. SlopCraft does not try it; such a server shows ``Can't connect to server''.
-\end{deviation}
-
 \subsection{LAN worlds}
 
 A world opened to LAN announces itself every 1.5 seconds with a UDP datagram
@@ -314,11 +295,29 @@ taken, then \texttt{SUCCESSFULLY\_LOADED} or \texttt{FAILED\_DOWNLOAD} once it h
 applied pack is stacked above every pack the player selected and is deliberately not a repository entry, so it
 never appears in the resource pack screen; that mirrors \java{ResourcePackRepository.serverPackInstance}.
 
-\begin{deviation}{no pack downloads over HTTP}
-There is no HTTP client and no TLS in this project, so \texttt{http://} and \texttt{https://} packs are answered
-\texttt{FAILED\_DOWNLOAD} instead of being fetched and hash-checked. That is a reply vanilla also sends when a
-download fails, so nothing invalid reaches the server, but a server that requires its pack will kick the player.
-\texttt{level://} packs work.
+An \texttt{http://} or \texttt{https://} pack the player accepts is downloaded as
+\java{ResourcePackRepository.downloadResourcePack} downloads it. The file is
+\texttt{<gamedir>/server-resource-packs/}\emph{sha1 of the URL}. If it is already there and its SHA-1 matches the
+hash the server sent --- or the server sent no valid 40-digit hash --- it is used as it is; a file with the wrong hash
+is deleted. Otherwise everything but the ten newest files in the folder is deleted, \java{GuiScreenWorking} opens
+(``Downloading Resource Pack'', ``Making Request\ldots'', then the size in MB and the percentage) and the request runs
+on a thread of its own in \src{net\_http.c}, which is \java{HttpUtil.downloadResourcePack} over
+\java{HttpURLConnection}: the headers \texttt{X-Minecraft-Username}, \texttt{X-Minecraft-UUID} and
+\texttt{X-Minecraft-Version} with the connection's own defaults, redirects followed within the same protocol (at most
+20), a status of 400 or more logged with the error body, and a 50\,MiB limit. \texttt{https://} goes through
+\src{tls/net\_tls.c}, a TLS client on the required libssl that verifies the certificate chain and the host name, as
+the JRE does. The download catches its own errors, so --- as in vanilla --- the server hears
+\texttt{SUCCESSFULLY\_LOADED} as soon as it ends, whether or not the file was usable; the hash is then checked and the
+pack applied, or the file deleted. Leaving the world cancels a download and drops the server's pack.
+
+The trust anchors are a JRE's own when there is one on the machine: the trusted entries of its
+\texttt{lib/security/cacerts} keystore, from \texttt{\$JAVA\_HOME} or the JDK the Forge layer uses under
+\texttt{tools/}, read as the JRE's default trust manager reads them; TLS goes up to 1.2, as Java~8's client.
+
+\begin{deviation}{trusted certificates and proxies}
+Vanilla trusts the \texttt{cacerts} of the JRE the launcher bundles (1.8.0\_51), an older list than any JRE found
+here, and without a JRE (or with a Java~18+ PKCS12 \texttt{cacerts}) the operating system's roots stand in. A proxy
+is never used; vanilla uses one only when the client was started with \texttt{--proxyHost}.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -403,6 +402,39 @@ swings and the sneak and sprint actions, the riding jumps and \texttt{OPEN\_INVE
 with an entity, the vehicle packets (\java{CPacketVehicleMove}, \java{CPacketSteerBoat}, \java{CPacketInput}),
 \java{CPacketSpectate}, and the recipe book and advancement-tab packets. \java{handleFalling} runs after every
 movement packet, so a player the server serves takes fall damage like a local one.
+
+\paragraph{Movement.} A movement packet that passes the speed check is not taken as given: the server moves the
+\java{EntityPlayerMP} with \java{move(MoverType.PLAYER, \ldots)} from where it was, logs ``moved wrongly!'' and sends
+the player back when the result is more than $\sqrt{0.0625}$ off the packet, and re-tests the shrunk bounding box
+so that a player who was clear of the blocks is never let into one. Hanging in the air without being allowed to
+fly arms the floating counter; 80 ticks of it is the kick for flying. A vehicle the player steers gets the same
+treatment through \java{CPacketVehicleMove}.
+
+\paragraph{Digging.} \src{server\_play.c} is \java{PlayerInteractionManager}. Starting to dig checks spawn
+protection and the world border, puts out fire on the clicked face, and either breaks the block at once (creative,
+or a block the player breaks in one hit) or starts the destroy progress. Every tick the progress advances, and each
+time its tenth changes \java{SPacketBlockBreakAnim} goes to every other player within 32 blocks with the breaker's
+entity id, so everybody sees everybody's cracks. Stopping early keeps the block until the progress would have
+finished it, as vanilla's delayed break does; aborting clears the cracks. The client keeps one crack per breaker,
+as \java{RenderGlobal.sendBlockBreakProgress} does, and expires one that is not updated for 400 ticks.
+
+\paragraph{Spectators.} A spectator who attacks an entity looks through its eyes: \java{setSpectatingEntity} sends
+\java{SPacketCamera}, the server keeps the player on the entity every tick, and the client renders from it --- through
+the creeper, spider or enderman post shader where the entity has one. Sneaking, the entity's death or leaving
+spectator mode hand the camera back. The spectator hotbar's teleport menu sends \java{CPacketSpectate}, which looks
+the entity up in every world and teleports the spectator to it, across dimensions if need be.
+
+\paragraph{The world border.} Each world has vanilla's \java{WorldBorder}, loaded from and saved to level.dat, with
+the Nether's centre at an eighth of the overworld's. Every change goes to every client as \java{SPacketWorldBorder},
+and the client draws the animated wall, tints the screen red inside the warning distance, and collides with the
+border as the server does; blocks outside it cannot be broken, placed or clicked, and a player outside it takes
+damage.
+
+\paragraph{Beds, portals and idle worlds.} A sleeping player is shown lying in its bed to the others
+(\java{SPacketUseBed}) and stands up with the wake-up animation. Mobs and items go through portals as players do:
+\java{Entity.changeDimension} copies them into the other world, into a portal that is already there. A world with
+nobody in it stops updating its entities and tile entities 300 ticks after the last player left, as
+\java{WorldServer.updateEntities} does.
 
 \subsection{What the server keeps per player}
 \label{sec:net-progress}
@@ -611,8 +643,13 @@ every world and every player, closes the socket and exits. The signal handler do
 region file from a signal handler is not something to do.
 
 \paragraph{Configuration.} \src{server\_props.c} reads and writes \texttt{server.properties} as
-\java{java.util.Properties} does, in the \java{Hashtable} order \java{Properties.store} produces, under the same
-\texttt{\#Minecraft server properties} header. What is set is honoured, what is out of range is clamped with a
+\java{java.util.Properties} does, under the same \texttt{\#Minecraft server properties} header: the file is
+ISO-8859-1, a line ending in a backslash continues, the key ends at \texttt{=}, \texttt{:} or a space, and the
+escapes are vanilla's both ways --- a URL is written \verb|http\://|, a section sign \verb|\u00A7|. The key order is
+\java{Properties.store}'s, the iteration order of a \java{Hashtable}, which depends on the order the keys went in:
+the file's own, then each key \java{DedicatedServer} asks for and does not find, in the order it asks. That history
+is kept and the table replayed over it, so a new file comes out in vanilla's order and a key this build does not know
+lands where vanilla would put it; the lines end in the platform's \texttt{line.separator}. What is set is honoured, what is out of range is clamped with a
 line in the log, and a key this build does not know is kept and written back rather than dropped. The operator,
 whitelist and ban lists are \texttt{ops.json}, \texttt{whitelist.json}, \texttt{banned-players.json},
 \texttt{banned-ips.json} and \texttt{usercache.json} in vanilla's format: the same pretty-printed Gson with a
@@ -622,8 +659,8 @@ vanilla's order --- banned profile, whitelist, banned address, player limit --- 
 \texttt{bypassesPlayerLimit} gets in over the limit.
 
 \begin{deviation}{online-mode must be false}
-Verifying a player with Mojang needs \texttt{sessionserver.mojang.com}, and there is no HTTP or TLS code in this
-project. \texttt{online-mode} is therefore written as \texttt{false}, and a server whose file says \texttt{true}
+Verifying a player with Mojang needs a session with \texttt{sessionserver.mojang.com}, an online service this project
+does not talk to. \texttt{online-mode} is therefore written as \texttt{false}, and a server whose file says \texttt{true}
 refuses to start rather than accept anybody under any name while appearing to have checked. Players are
 identified by name only, with the offline UUID above. \texttt{eula.txt} is written and read in vanilla's format,
 but created already accepted with a comment saying why: SlopCraft is not Mojang's software, so Mojang's EULA does
@@ -643,6 +680,18 @@ single player command set and the console, a remote operator's chat and a comman
 \java{CommandHandler.executeCommand}. A remote operator's command runs as \emph{its own} \java{EntityPlayerMP} ---
 its position, its world, its permission level --- with the replies sent back over the connection and the gray
 italic \texttt{chat.type.admin} notification going to the other operators, as \java{notifyCommandListener} does.
+
+\paragraph{Remote console, query and watchdog.} \src{server\_rcon.c} adds what \java{DedicatedServer.init} starts
+after ``Done''. With \texttt{enable-rcon} the server listens on \texttt{rcon.port} (the game port plus 10 unless set)
+for the Source RCON protocol, as \java{RConThreadMain} and \java{RConThreadClient} speak it: log in with
+\texttt{rcon.password} (an empty password disables RCON), send a command, and get back what the command said, in
+4096-character pieces; the commands run as ``Rcon'' with every permission. With \texttt{enable-query} it answers the
+GameSpy~4 query on UDP \texttt{query.port} (the game port unless set): the challenge handshake, and the basic and the
+full status with the MOTD, the map, the player counts and names, rebuilt at most every five seconds. Both run on
+threads of their own, named and numbered as vanilla's are; an RCON command, though, is handed to the server thread
+and run between two ticks, where vanilla's RCON thread runs it in the middle of whatever the server is doing. With \texttt{max-tick-time}
+above 0, a watchdog thread notices a tick that has run longer than that, logs ``A single server tick took \ldots'',
+writes a crash report and exits with status 1, as \java{ServerHangWatchdog} does.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The wire format}
@@ -801,20 +850,19 @@ important ones in detail.
 \texttt{0x02} & \java{SPacketSpawnGlobalEntity} & Type 1: a lightning bolt that only flashes and thunders. \\
 \texttt{0x03} & \java{SPacketSpawnMob} & Creates a living entity by legacy id, with head yaw, velocity and metadata. \\
 \texttt{0x04} & \java{SPacketSpawnPainting} & Creates the painting on its block with its motive and facing. \\
-\texttt{0x05} & \java{SPacketSpawnPlayer} & Creates another player with UUID and metadata; see the deviation in
-  Section~\ref{sec:net-entities}. \\
-\texttt{0x06} & \java{SPacketAnimation} & Arm swing (either hand), hurt tilt, critical and magic-critical particle
-  bursts; wake-up for the local player only. \\
+\texttt{0x05} & \java{SPacketSpawnPlayer} & Creates another player with its UUID, the name of its player-list
+  profile, and metadata. \\
+\texttt{0x06} & \java{SPacketAnimation} & Arm swing (either hand), hurt tilt, wake-up out of a bed, critical and
+  magic-critical particle emitters. \\
 \texttt{0x07} & \java{SPacketStatistics} & Values stored in the statistics table. \\
-\texttt{0x08} & \java{SPacketBlockBreakAnim} & Decoded; the renderer hook is not installed, so other players'
-  cracks are not drawn. \\
-\texttt{0x09} & \java{SPacketUpdateTileEntity} & Tag merged into the tile entity (see
-  Section~\ref{sec:net-world}). \\
+\texttt{0x08} & \java{SPacketBlockBreakAnim} & Another breaker's crack, kept per breaker and drawn. \\
+\texttt{0x09} & \java{SPacketUpdateTileEntity} & The tile entity's \java{readFromNBT}, for the matching type (see
+  Section~\ref{sec:net-world}); a command block's opens its screen. \\
 \texttt{0x0A} & \java{SPacketBlockAction} & Block event queued with its two parameters. \\
 \texttt{0x0B} & \java{SPacketBlockChange} & Sets one block state in a loaded chunk. \\
-\texttt{0x0C} & \java{SPacketUpdateBossInfo} & All six operations; bars drawn as \java{GuiBossOverlay}. The
-  darken-sky, boss-music and fog flags are stored and unused. \\
-\texttt{0x0D} & \java{SPacketServerDifficulty} & Stored. \\
+\texttt{0x0C} & \java{SPacketUpdateBossInfo} & All six operations; bars drawn as \java{GuiBossOverlay}, and the
+  darken-sky, boss-music and fog flags applied. \\
+\texttt{0x0D} & \java{SPacketServerDifficulty} & Difficulty and its lock. \\
 \texttt{0x0E} & \java{SPacketTabComplete} & Completions for the chat line. \\
 \texttt{0x0F} & \java{SPacketChat} & Types 0 and 1 to the chat, 2 to the action bar. \\
 \texttt{0x10} & \java{SPacketMultiBlockChange} & Several blocks of one chunk. \\
@@ -826,11 +874,11 @@ important ones in detail.
 \texttt{0x16} & \java{SPacketSetSlot} & One slot; window $-1$ is the cursor, $-2$ the raw inventory. \\
 \texttt{0x17} & \java{SPacketCooldown} & Item cooldown applied to the player. \\
 \texttt{0x18} & \java{SPacketCustomPayload} & \texttt{MC|Brand}, \texttt{MC|TrList}, \texttt{MC|BOpen},
-  \texttt{MC|StopSound}; other channels ignored. \\
+  \texttt{MC|StopSound}; a mod's channel goes to the mod; the two debug channels feed views 1.12.2 never shows. \\
 \texttt{0x19} & \java{SPacketCustomSound} & Sound by name at a position. \\
 \texttt{0x1A} & \java{SPacketDisconnect} & Kick. \\
-\texttt{0x1B} & \java{SPacketEntityStatus} & Hurt, death and per-type states; for the local player the totem and
-  the reduced-debug toggles only. \\
+\texttt{0x1B} & \java{SPacketEntityStatus} & Hurt, death and per-type states with their sounds; for the local
+  player also item-use finish, the permission level, reduced debug, shield sounds and the totem. \\
 \texttt{0x1C} & \java{SPacketExplosion} & Sound, particles, removed blocks and knockback. \\
 \texttt{0x1D} & \java{SPacketUnloadChunk} & Chunk removed. \\
 \texttt{0x1E} & \java{SPacketChangeGameState} & Bed message, rain, game mode, credits or respawn, arrow ding,
@@ -838,33 +886,32 @@ important ones in detail.
 \texttt{0x1F} & \java{SPacketKeepAlive} & Echoed. \\
 \texttt{0x20} & \java{SPacketChunkData} & Full or partial chunk (Section~\ref{sec:net-world}). \\
 \texttt{0x21} & \java{SPacketEffect} & World event, or a server-wide sound from 2 blocks away. \\
-\texttt{0x22} & \java{SPacketParticles} & Particles; the long-distance flag is ignored and at most 2000 are
-  spawned. \\
+\texttt{0x22} & \java{SPacketParticles} & Particles, the full count, with the long-distance flag. \\
 \texttt{0x23} & \java{SPacketJoinGame} & New remote world and player. \\
 \texttt{0x24} & \java{SPacketMaps} & Map colours and decorations (Section~\ref{sec:items-maps}). \\
-\texttt{0x25} & \java{SPacketEntity} & Ignored (it has no movement; vanilla retargets the interpolation to
-  the current server position and clears \texttt{onGround}). \\
+\texttt{0x25} & \java{SPacketEntity} & Retargets the interpolation to the current server position and clears
+  \texttt{onGround}, as vanilla does. \\
 \texttt{0x26} & \java{SPacketEntity.\allowbreak S15PacketEntityRelMove} & Relative move. \\
 \texttt{0x27} & \java{SPacketEntity.\allowbreak S17PacketEntityLookMove} & Relative move and look. \\
 \texttt{0x28} & \java{SPacketEntity.\allowbreak S16PacketEntityLook} & Look. \\
 \texttt{0x29} & \java{SPacketMoveVehicle} & Server position for the vehicle the player steers, echoed back. \\
 \texttt{0x2A} & \java{SPacketSignEditorOpen} & Opens the sign editor. \\
-\texttt{0x2B} & \java{SPacketPlaceGhostRecipe} & Ignored. \\
+\texttt{0x2B} & \java{SPacketPlaceGhostRecipe} & Ghost recipe in the open crafting grid. \\
 \texttt{0x2C} & \java{SPacketPlayerAbilities} & Flags, fly and walk speed. \\
 \texttt{0x2D} & \java{SPacketCombatEvent} & \texttt{ENTITY\_DIED} of the local player opens the death screen;
   the other events are ignored, as in vanilla. \\
 \texttt{0x2E} & \java{SPacketPlayerListItem} & Tab list: add, game mode, latency, display name, remove. \\
 \texttt{0x2F} & \java{SPacketPlayerPosLook} & Teleport of the local player, confirmed and echoed. \\
-\texttt{0x30} & \java{SPacketUseBed} & The local player goes to bed; other players are not posed. \\
-\texttt{0x31} & \java{SPacketRecipeBook} & Ignored. \\
+\texttt{0x30} & \java{SPacketUseBed} & The local player goes to bed; another player is shown lying in its bed. \\
+\texttt{0x31} & \java{SPacketRecipeBook} & Recipe book state and the recipes it knows. \\
 \texttt{0x32} & \java{SPacketDestroyEntities} & Entities removed. \\
 \texttt{0x33} & \java{SPacketRemoveEntityEffect} & Potion effect removed. \\
-\texttt{0x34} & \java{SPacketResourcePackSend} & Answered ``declined''. \\
+\texttt{0x34} & \java{SPacketResourcePackSend} & Section~\ref{sec:net-resourcepacks}. \\
 \texttt{0x35} & \java{SPacketRespawn} & Respawn, or change of dimension with a fresh world. \\
 \texttt{0x36} & \java{SPacketEntityHeadLook} & Head yaw. \\
-\texttt{0x37} & \java{SPacketSelectAdvancementsTab} & Stored. \\
-\texttt{0x38} & \java{SPacketWorldBorder} & All six actions applied to the client world's border. \\
-\texttt{0x39} & \java{SPacketCamera} & Entity id stored; the camera does not follow it. \\
+\texttt{0x37} & \java{SPacketSelectAdvancementsTab} & Selects the tab of the advancements screen. \\
+\texttt{0x38} & \java{SPacketWorldBorder} & All six actions; the border is drawn, collides and warns. \\
+\texttt{0x39} & \java{SPacketCamera} & The camera moves to the entity, with its post shader. \\
 \texttt{0x3A} & \java{SPacketHeldItemChange} & Hotbar slot. \\
 \texttt{0x3B} & \java{SPacketDisplayObjective} & Scoreboard display slot. \\
 \texttt{0x3C} & \java{SPacketEntityMetadata} & Data-manager entries. \\
@@ -882,9 +929,9 @@ important ones in detail.
 \texttt{0x48} & \java{SPacketTitle} & Title, subtitle, action bar, times, clear, reset. \\
 \texttt{0x49} & \java{SPacketSoundEffect} & Sound by registry id at a position. \\
 \texttt{0x4A} & \java{SPacketPlayerList\allowbreak HeaderFooter} & Tab-list header and footer. \\
-\texttt{0x4B} & \java{SPacketCollectItem} & Pickup sound, entity removed. \\
+\texttt{0x4B} & \java{SPacketCollectItem} & Pickup sound, the item flying into the collector, entity removed. \\
 \texttt{0x4C} & \java{SPacketEntityTeleport} & Absolute position. \\
-\texttt{0x4D} & \java{SPacketAdvancementInfo} & Progress applied; definitions skipped. \\
+\texttt{0x4D} & \java{SPacketAdvancementInfo} & Definitions, removals and progress; toasts after the first sync. \\
 \texttt{0x4E} & \java{SPacketEntityProperties} & Attribute base values and modifiers. \\
 \texttt{0x4F} & \java{SPacketEntityEffect} & Potion effect added. \\
 \bottomrule
@@ -905,7 +952,7 @@ part of the game sends each, since a packet that is never sent is as good as mis
 \texttt{0x00} & \java{CPacketConfirmTeleport} & For every \java{SPacketPlayerPosLook}. \\
 \texttt{0x01} & \java{CPacketTabComplete} & Tab in the chat line and in the command block screens. \\
 \texttt{0x02} & \java{CPacketChatMessage} & Chat and commands, cut to 256 characters. \\
-\texttt{0x03} & \java{CPacketClientStatus} & Respawn (death screen, credits). Request-stats is never sent. \\
+\texttt{0x03} & \java{CPacketClientStatus} & Respawn (death screen, credits) and the statistics request. \\
 \texttt{0x04} & \java{CPacketClientSettings} & On joining. \\
 \texttt{0x05} & \java{CPacketConfirmTransaction} & Accepting answer to a rejected click. \\
 \texttt{0x06} & \java{CPacketEnchantItem} & Enchanting-table buttons. \\
@@ -913,25 +960,26 @@ part of the game sends each, since a packet that is never sent is as good as mis
 \texttt{0x08} & \java{CPacketCloseWindow} & Closing a container. \\
 \texttt{0x09} & \java{CPacketCustomPayload} & \texttt{MC|Brand}, \texttt{MC|BEdit}, \texttt{MC|BSign},
   \texttt{MC|TrSel}, \texttt{MC|Beacon}, \texttt{MC|ItemName}, \texttt{MC|AutoCmd}, \texttt{MC|AdvCmd},
-  \texttt{MC|Struct}. \texttt{MC|PickItem} has an encoder but is never sent. \\
-\texttt{0x0A} & \java{CPacketUseEntity} & Attack and interact. Interact-at is never sent. \\
+  \texttt{MC|Struct}, \texttt{MC|PickItem}. \\
+\texttt{0x0A} & \java{CPacketUseEntity} & Attack, interact, and interact-at with the hit position. \\
 \texttt{0x0B} & \java{CPacketKeepAlive} & Echo. \\
 \texttt{0x0C} & \java{CPacketPlayer} & On-ground change only. \\
 \texttt{0x0D} & \java{CPacketPlayer.\allowbreak Position} & Movement. \\
 \texttt{0x0E} & \java{CPacketPlayer.\allowbreak PositionRotation} & Movement and look; also the teleport echo. \\
 \texttt{0x0F} & \java{CPacketPlayer.\allowbreak Rotation} & Look; every tick while riding. \\
 \texttt{0x10} & \java{CPacketVehicleMove} & Riding a vehicle the player controls. \\
-\texttt{0x11} & \java{CPacketSteerBoat} & Never sent. \\
-\texttt{0x12} & \java{CPacketPlaceRecipe} & Never sent. \\
+\texttt{0x11} & \java{CPacketSteerBoat} & Paddles of a boat the player steers. \\
+\texttt{0x12} & \java{CPacketPlaceRecipe} & A recipe clicked in the recipe book. \\
 \texttt{0x13} & \java{CPacketPlayerAbilities} & Flying started or stopped. \\
 \texttt{0x14} & \java{CPacketPlayerDigging} & Digging, dropping, releasing the use item, swapping hands. \\
-\texttt{0x15} & \java{CPacketEntityAction} & Sprinting, sneaking, leaving a bed. \\
+\texttt{0x15} & \java{CPacketEntityAction} & Sprinting, sneaking, leaving a bed, the riding jumps, the ridden
+  animal's inventory, an elytra glide. \\
 \texttt{0x16} & \java{CPacketInput} & Every tick while riding. \\
-\texttt{0x17} & \java{CPacketRecipeInfo} & Never sent. \\
-\texttt{0x18} & \java{CPacketResourcePackStatus} & ``Declined''. \\
-\texttt{0x19} & \java{CPacketSeenAdvancements} & Never sent. \\
+\texttt{0x17} & \java{CPacketRecipeInfo} & Recipe book settings and a recipe shown. \\
+\texttt{0x18} & \java{CPacketResourcePackStatus} & Accepted, declined, failed or loaded. \\
+\texttt{0x19} & \java{CPacketSeenAdvancements} & An advancements tab opened, the screen closed. \\
 \texttt{0x1A} & \java{CPacketHeldItemChange} & Hotbar slot changes. \\
-\texttt{0x1B} & \java{CPacketCreative\allowbreak InventoryAction} & Never sent. \\
+\texttt{0x1B} & \java{CPacketCreative\allowbreak InventoryAction} & The creative inventory. \\
 \texttt{0x1C} & \java{CPacketUpdateSign} & Sign editor ``Done''. \\
 \texttt{0x1D} & \java{CPacketAnimation} & Arm swing. \\
 \texttt{0x1E} & \java{CPacketSpectate} & Spectator menu teleport. \\
@@ -940,17 +988,6 @@ part of the game sends each, since a packet that is never sent is as good as mis
 \bottomrule
 \end{longtable}
 }
-
-\begin{deviation}{serverbound packets that are never sent}
-Two vanilla actions still have no effect on a server because the code that should send their packet does not call
-the encoder. Right-clicking an armour stand sends only the plain interact form of \java{CPacketUseEntity}, so its
-armour cannot be put on or taken off, and pick-block inside a container (MC|PickItem) is silent. Everything else
-is wired: the creative inventory sends \java{CPacketCreativeInventoryAction}, boat paddles send
-\java{CPacketSteerBoat}, the recipe book sends \java{CPacketPlaceRecipe} and \java{CPacketRecipeInfo}, the
-advancement screen sends \java{CPacketSeenAdvancements}, \java{GuiStats} sends the statistics request, and of the
-\java{CPacketEntityAction} actions sprint, sneak, leave-bed, the two riding jumps and opening the ridden animal's
-inventory are all sent. Starting an elytra glide is not, because elytra flight is not simulated.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Terrain and blocks}
@@ -975,8 +1012,9 @@ data, and then a VarInt count of tile entity compounds. \texttt{handle\_chunk\_d
   \item The chunk is marked populated, light-populated and unmodified. The height map is recomputed as, for each
         column, the height just above the highest block with non-zero light opacity. The precipitation heights are
         reset, and every section and the chunk's area are marked for re-rendering.
-  \item Each tile entity compound is merged into the tile entity at its \texttt{x}, \texttt{y}, \texttt{z},
-        which is created if it does not exist.
+  \item Each tile entity compound is read into the tile entity at its \texttt{x}, \texttt{y}, \texttt{z} (created
+        for a tile entity block), as \java{handleUpdateTag} calls \java{readFromNBT}: the class's own rules for the
+        eleven classes \java{SPacketUpdateTileEntity} names, and the compound replaced for the rest.
 \end{enumerate}
 
 \noindent Lighting is taken from the server as it is. The client does not relight a received chunk, and neither
@@ -1021,13 +1059,6 @@ it adds the packet's knockback to the local player's motion.
 \java{SPacketBlockAction} queues a block event (note block, piston, chest lid, end gateway beam) with the block id
 masked to 12 bits, as vanilla does. \java{SPacketUpdateTileEntity} merges its compound into the tile entity data
 and marks the block for re-rendering.
-
-\begin{deviation}{tile entity updates merge}
-Vanilla's \java{handleUpdateTileEntity} and \java{handleChunkData} call \java{readFromNBT} on an existing tile
-entity of the matching type, which replaces its state. Here the received tag is merged key by key into the stored
-compound, and a missing tile entity is created. A field the server leaves out, a spawner's \texttt{SpawnData}
-for example, therefore keeps its old value until the chunk is reloaded.
-\end{deviation}
 
 \subsection{Time, weather and the border}
 
@@ -1173,22 +1204,6 @@ ordinary block (0.6), and projectiles fly straight until they meet a solid block
 drag. The server's regular position packets correct the difference, so it shows only as small jumps.
 \end{deviation}
 
-\begin{deviation}{the vehicle the player steers}
-Vanilla ignores relative moves and teleports for an entity whose \java{canPassengerSteer()} is true on the
-client, which is the boat or animal the local player controls. The client moves that vehicle itself, and the server
-accepts its \java{CPacketVehicleMove}. SlopCraft skips these packets only for the local player, and a remote world
-runs no vehicle physics, so the steered vehicle is interpolated towards the server's position like any other
-entity. \java{CPacketVehicleMove} then reports that same position back. \java{SPacketMoveVehicle}, the server's
-correction, is applied as vanilla applies it (\java{setPositionAndRotation}, pitch clamped to $\pm90^\circ$) and
-echoed.
-\end{deviation}
-
-\begin{deviation}{other players' names}
-Vanilla creates another player with the \java{GameProfile} of its entry in the player list, which gives it its name
-and skin. SlopCraft stores only the UUID. The name tag renderer knows only custom names, so every other player's name
-tag reads ``Player'', and the team prefix and suffix are looked up for that name rather than the real one.
-\end{deviation}
-
 \subsection{Other entity packets}
 
 \java{SPacketEntityStatus} plays the hurt animation for statuses 2, 33, 36 and 37 (without the hurt sound), starts
@@ -1203,14 +1218,6 @@ sets, for each attribute the client knows, the base value, removes all modifiers
 attribute names are read and skipped. \java{SPacketSetPassengers} dismounts the passengers no longer listed and
 mounts the listed ones, and \java{SPacketEntityAttach} (used only for leads in 1.12) sets or clears the leash
 holder.
-
-\begin{deviation}{item pickup}
-\java{SPacketCollectItem} plays vanilla's pickup sound: \texttt{entity.item.pickup} at volume 0.2, pitch
-$(r_1-r_2)\cdot1.4+2$, or \texttt{entity.experience\_orb.pickup} at volume 0.1, pitch $(r_1-r_2)\cdot0.35+0.9$.
-The entity then disappears at once. Vanilla also spawns a \java{ParticleItemPickup} that flies the item into the
-collector's hand, and sets the stack count from the packet first. Neither is done, so pickups, by anyone, show no
-animation.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The local player}
@@ -1254,12 +1261,6 @@ landing), as \java{EntityPlayerSP.sendPlayerAbilities} does, and does not echo c
 marks the player dead. \java{SPacketSetExperience} sets the bar, level and total, and
 \java{SPacketSpawnPosition} sets the spawn point, which the compass uses, marked as forced, as vanilla does.
 \java{SPacketHeldItemChange} selects a hotbar slot.
-
-\begin{deviation}{health updates}
-Vanilla's \java{EntityPlayerSP.setPlayerSPHealth} also keeps the damage bookkeeping (\texttt{lastDamage}, and
-\texttt{hurtResistantTime} halved on healing) that decides how long the red flash lasts. Here only the tilt is
-started, so the flash timing can differ slightly.
-\end{deviation}
 
 \subsection{Death, respawn and dimensions}
 
@@ -1344,32 +1345,17 @@ reverse, holders starting with \texttt{\#} hidden, and, when more than 15 remain
 \emph{(all scores)}${}-15$ skipped. That count includes the hidden holders, a vanilla quirk that is kept. Team
 prefixes and suffixes are applied in the tab list, the sidebar and name tags.
 
-\begin{deviation}{scoreboard display}
-The sidebar and the boss bars are drawn after the rest of the HUD, so they can cover the title text where vanilla
-draws the title on top. A team's name-tag visibility is never consulted, so tags are never hidden, and the
-below-name line is not drawn. The collision rule is stored but does not affect entity pushing.
-\end{deviation}
-
 \subsection{Tab completion}
 
 Pressing Tab in the chat line on a server sends \java{CPacketTabComplete} with the text up to the cursor, and the
 answer, up to 64 completions, fills a list that later presses cycle through, replacing the last word.
 
-\begin{deviation}{chat tab completion}
-The request is sent with \texttt{assumeCommand} set when the line starts with a slash, where vanilla's chat
-completer always sends false, and it never includes the block the player is looking at. With
-\texttt{assumeCommand} set, the server returns command names without their slash, and the completion replaces the
-whole first word, so completing \texttt{/gi} gives \texttt{give}, which is then sent as a chat message. Arguments
-after the first word complete correctly. The first Tab only sends the request; its answer is applied on the next
-Tab, where vanilla applies it as soon as it arrives.
-\end{deviation}
-
 \subsection{Custom payloads, sounds and particles}
 
 Of the server's plugin channels, \texttt{MC|Brand} is stored, \texttt{MC|TrList} and
 \texttt{MC|BOpen} are described above, and \texttt{MC|StopSound} (category name and sound name, either may be empty)
-stops sounds through the sound system. \texttt{MC|DebugPath} and \texttt{MC|DebugNeighborsUpdate}, which feed
-vanilla's debug renderers, and every modded channel are ignored.
+stops sounds through the sound system. \texttt{MC|DebugPath} and \texttt{MC|DebugNeighborsUpdate} feed
+debug renderers that 1.12.2 never switches on, so they are released unread; a mod's channel goes to the mod.
 
 \java{SPacketSoundEffect} names the sound by its index in \java{SoundEvent.REGISTRY}. \src{net\_client.c} has the
 table of all 1.12.2 sound event names in registration order. Positions are in eighths of a block; category, volume
@@ -1385,11 +1371,6 @@ velocity. Otherwise each particle is displaced by Gaussian offsets and given a G
 speed, as in \java{handleParticles}. Item-crack arguments are packed as \texttt{id | damage${}\ll16$}, the
 particle system's encoding, so potion and dye crumbs use the right texture.
 
-\begin{deviation}{particle packets}
-The long-distance flag is read and discarded, where vanilla passes it on as \texttt{ignoreRange}. At most 2000
-particles are spawned per packet, where vanilla spawns the full count.
-\end{deviation}
-
 \subsection{Statistics, advancements, maps and resource packs}
 
 \java{SPacketStatistics} writes each named value into the statistics table the statistics screen shows.
@@ -1399,15 +1380,6 @@ skipped, because the client loads the same advancements from the jar. The progre
 code that reads that file. On the first sync all progress is reset first. \java{SPacketMaps} updates a map's scale,
 decorations (type${}\ll4\,|\,$rotation, then two position bytes) and a rectangle of colours, skipping the
 rectangle when its column count is 0, as vanilla does; the map renderer picks the change up on the next frame.
-
-\begin{deviation}{advancements, recipes and resource packs}
-Advancements that exist only on the server (from a data pack or a plugin) are not shown, and removals are ignored.
-\java{SPacketRecipeBook} and \java{SPacketPlaceGhostRecipe} are ignored, so the recipe book stays client-local: on a
-server it shows the recipes known in single player. \java{SPacketResourcePackSend} is always answered ``declined''.
-Vanilla does that only when the server's ``Server Resource Packs'' setting is Disabled; the default, Prompt, asks the
-player. SlopCraft reads and writes that setting in \texttt{servers.dat} and lets the player change it, but ignores
-it here. A server that requires its pack will kick the player.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Save formats}
@@ -1436,13 +1408,6 @@ cut at a character boundary. Vanilla throws there instead, and the save fails.
 An empty list is written with element type 0 (\texttt{TAG\_End}), whatever type it was read with, exactly as
 \java{NBTTagList.write} does. A few old files and third-party tools keep a type byte on an empty list; both games
 normalise it on the next save.
-
-\begin{deviation}{compound key order}
-Vanilla's \java{NBTTagCompound} is a \java{HashMap}, so it writes keys in hash order. SlopCraft keeps them in the
-order they were read and appends new keys at the end. A compound SlopCraft creates therefore serialises in a
-different key order than vanilla would. Both games read either order, and a compound read from a vanilla file keeps
-vanilla's order and writes back byte for byte.
-\end{deviation}
 
 \texttt{.dat} files are gzip-compressed NBT (\java{CompressedStreamTools.writeCompressed}), with the ten-byte
 header Java's \java{GZIPOutputStream} writes: \texttt{1F 8B 08 00}, a zero time stamp, zero extra flags and
@@ -1477,13 +1442,11 @@ compression types are read. \texttt{region\_write\_chunk} ports \java{RegionFile
 \java{RegionFile.write}: for a fresh file, a rewrite of every chunk in place, and a pass that grows every third
 chunk by about 6\,KiB so it has to move, the location tables must be identical.
 
-\begin{deviation}{region file writes}
-Three details differ, none of which changes what either game reads. The unused tail of a chunk's last sector is
-written as zeros, where vanilla leaves whatever bytes were there. Up to 64 region files are kept open, the least
-recently used being closed first, where vanilla's \java{RegionFileCache} keeps up to 256 and closes all of them
-when it fills up. And, as Chapter~\ref{ch:formats} explains, a region file is opened for writing only when a chunk
-in it is saved, and the compressed bytes are not the ones Java's \java{Deflater} would produce: they are about 20\%
-larger.
+\begin{deviation}{the region file cache}
+Up to 64 region files are kept open, the least recently used being closed first, where vanilla's
+\java{RegionFileCache} keeps up to 256 and closes all of them when it fills up; and a region file is opened for
+writing only when a chunk in it is saved, where vanilla's \java{createOrLoadRegionFile} creates an empty one as soon
+as a chunk in it is read. Neither changes what either game reads.
 \end{deviation}
 
 \subsection{Chunk NBT}
@@ -1526,27 +1489,11 @@ priority 0. When a chunk schedules the same tick twice for one block and positio
 \java{writeChunkToNBT}, \texttt{chunk\_to\_nbt} builds a new \texttt{Level} compound from the chunk, so a
 \texttt{Level} key that neither game uses is not written back.
 
-\begin{deviation}{tile ticks at chunk borders}
-Vanilla's \java{WorldServer.getPendingBlockUpdates(chunk)} selects ticks with a bounding box two blocks too wide
-on the west and north sides, so a chunk's \texttt{TileTicks} also contain the ticks of the two block columns
-beyond those edges, which are also saved in the neighbouring chunk. SlopCraft saves only a chunk's own ticks. Every
-tick is still saved once and loads the same, but the lists are not identical to vanilla's.
-\end{deviation}
-
-\begin{deviation}{no data fixing}
-Vanilla upgrades chunks, entities and items saved by older versions through its \java{DataFixer} (for example the
-1.10 and 1.11 renames of entity and tile entity ids). SlopCraft does not, so content saved before DataVersion 1343
-under old names, such as an entity id of \texttt{Zombie} rather than \texttt{minecraft:zombie}, is not recognised.
-McRegion worlds (\texttt{.mcr}, before 1.2), which vanilla converts with \java{AnvilSaveConverter}, are not
-converted at all, and their chunks are generated anew.
-\end{deviation}
-
 \subsection{level.dat}
 
 \texttt{level.dat} is a gzip-compressed compound with one child, \texttt{Data}. \texttt{info\_from\_nbt} reads the
 keys the game needs into \texttt{WorldInfo} and keeps the whole tree. \texttt{info\_to\_nbt} writes the modelled keys
-back into that same tree before saving, so keys SlopCraft does not model (\texttt{SizeOnDisk}, anything a mod added)
-survive a save. The keys written are:
+back into that same tree before saving, so keys SlopCraft does not model (anything a mod added) survive a save. The keys written are:
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.32\linewidth}>{\raggedright\arraybackslash}p{0.62\linewidth}@{}}
 \toprule
@@ -1577,14 +1524,6 @@ survive a save. The keys written are:
 and \texttt{DimensionData} (the End's
 dragon fight). When reading, a missing \texttt{DayTime} defaults to \texttt{Time}, and a missing
 \texttt{allowCommands} is true only in creative mode.
-
-\begin{deviation}{keys of a new world}
-Vanilla writes every key of \java{WorldInfo.updateTagCompound} from the start. A world SlopCraft creates has no
-\texttt{SizeOnDisk}, \texttt{DimensionData} or \texttt{GameRules} until something sets them; the Java
-game supplies its defaults when they are missing, so it plays the same. \texttt{generatorVersion} is written as 1
-for every world type, where vanilla writes 0 for all types but \texttt{default}. Only \texttt{default} is versioned
-(0 would select \texttt{default\_1\_1}), so both games read the world the same way.
-\end{deviation}
 
 \subsubsection{How level.dat is saved}
 
@@ -1633,19 +1572,6 @@ hand 150), \texttt{EnderItems}, \texttt{SelectedItemSlot}, \texttt{Sleeping}, \t
 fields and \texttt{XpSeed}, \texttt{Score}, the spawn point, the four food fields, \texttt{abilities},
 \texttt{playerGameType}, the shoulder parrots, \texttt{seenCredits} and \texttt{DataVersion}. It is written when the
 world is left, before each autosave, and on a change of dimension.
-
-\begin{deviation}{player data}
-The \texttt{Player} compound is rebuilt from the fields SlopCraft models and replaces the one that was loaded.
-\texttt{ActiveEffects}, \texttt{Attributes}, \texttt{FallFlying}, \texttt{recipeBook}, \texttt{RootVehicle},
-\texttt{enteredNetherPosition} and \texttt{Tags} are not written. \texttt{AbsorptionAmount},
-\texttt{HurtByTimestamp}, \texttt{Invulnerable} and \texttt{PortalCooldown} are always 0. Potion effects and
-absorption hearts are therefore lost when the world is reloaded, a player riding something is not riding after a
-reload, and a world taken back to the Java game loses its recipe book state.
-
-Vanilla's integrated server also writes the host to \texttt{playerdata/}\emph{uuid}\texttt{.dat}, and holds
-\texttt{session.lock} to detect a second program using the world. SlopCraft writes neither and does not check the
-lock, so opening one world in both games at once is not detected. Keep a world open in only one of them at a time.
-\end{deviation}
 
 The remaining files, the map data, \texttt{idcounts.dat}, statistics and advancements, are described in
 Chapter~\ref{ch:formats} and Section~\ref{sec:items-maps}. Two points about their exact form are recorded in the

@@ -282,6 +282,7 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
     World *w = sv_world_open(0);
     if (!w) { sv_disconnect_tr(c, "multiplayer.disconnect.generic"); return; }
     sp->p = player_create(w);
+    sp->p->is_mp = 1;
     sp->p->e.dimension = w->dimension;
     player_set_game_type(sp->p, g_server.game_type_override >= 0 ? g_server.game_type_override : w->info.game_type);
     /* before anything reads the save: sv_player_of has to find this player, so that its statistics, advancements
@@ -390,6 +391,7 @@ void sv_accept_player(ServerConn *c) {
     memcpy(sp->uuid, c->uuid, 16);
     snprintf(sp->uuid_str, sizeof sp->uuid_str, "%s", uuid_str);
     sp->c = c;
+    sp->dig_last_progress = -1;          /* PlayerInteractionManager.durabilityRemainingOnBlock */
     sp->settings.view_distance = 10;
     snprintf(sp->settings.language, sizeof sp->settings.language, "en_us");
     sp->settings.skin_parts = 0x7F;
@@ -488,6 +490,8 @@ void sv_player_sync(ServerPlayer *sp) {
     if (!sp->last_game_type_known || p->game_type != sp->last_game_type) {
         sp->last_game_type_known = 1;
         sp->last_game_type = p->game_type;
+        /* EntityPlayerMP.setGameType: any mode but spectator lets go of the camera */
+        if (p->game_type != 3 && sp->spectating) sv_set_spectating(sp, NULL);
     }
 }
 
@@ -591,6 +595,29 @@ void server_player_item_use_finished(Entity *e) {
     if (sp && sp->c) sv_send_entity_status_self(sp, 9);
 }
 
+/* EntityPlayerMP.trySleep after EntityPlayer.trySleep said OK: SPacketUseBed to every player tracking the sleeper,
+ * its own position sent back to it (setPlayerLocation), then the same SPacketUseBed to its own client, which
+ * puts its EntityPlayerSP in the bed (and GuiSleepMP up) */
+void server_player_slept(Entity *e, int x, int y, int z) {
+    if (!g_server.running || !e) return;
+    ServerPlayer *sp = sv_player_of(e);
+    if (!sp || !sp->c) return;
+    Buf b = {0};
+    pw_varint(&b, e->id);
+    pw_position(&b, x, y, z);
+    sv_track_send_to_tracking(e, SP_USE_BED, &b, 0);
+    sv_set_player_location(sp, e->posX, e->posY, e->posZ, e->rotationYaw, e->rotationPitch, 0);
+    sv_pkt(sp, SP_USE_BED, &b);
+}
+
+/* EntityPlayerMP.connection.sendPacket(new SPacketChangeGameState(reason, value)) for a player the server serves
+ * (EntityArrow.onHit's "your arrow hit a player" ping, 6) */
+void server_player_game_state(Entity *e, int reason, float value) {
+    if (!g_server.running || !e) return;
+    ServerPlayer *sp = sv_player_of(e);
+    if (sp && sp->c) sv_send_game_state(sp, reason, value);
+}
+
 /* EntityPlayerMP.setPositionAndUpdate: something outside the network layer moved this player (a command, a
  * teleport), so its client has to be told, or the next CPacketPlayer puts it back where it thought it was. The
  * host of a LAN world and single player have no connection to tell, and return here. */
@@ -609,6 +636,82 @@ int server_queue_dimension_change(Entity *e, int dim) {
     if (!sp || !sp->c) return 0;                 /* not ours: the host travels through dimension.c */
     sp->has_pending_dimension = 1;
     sp->pending_dimension = dim;
+    return 1;
+}
+
+/* Entity.changeDimension for an entity that is not a player (Entity.onEntityUpdate's portal travel, BlockEndPortal):
+ * the entity leaves its WorldServer and a copy of it (EntityList.newEntity + copyDataFromOld: its NBT, without
+ * "Dimension") is spawned in the other one with forceSpawn, at the scaled coordinates moved into an existing portal
+ * when one is found (Teleporter.placeInExistingPortal; nothing is built), at WorldProviderEnd.getSpawnCoordinate in
+ * the End, and on top of the overworld spawn when it leaves the End. The old entity is set dead; passengers and the
+ * vehicle stay behind (World.removeEntity). 1 when the server took it. */
+/* PlayerList.transferEntityToWorld: the scaled position kept 16 blocks inside the destination's border */
+static double border_clamp_x(World *to, double v) {
+    WorldBorder *b = world_border(to);
+    return clampd(v, wb_min_x(b) + 16.0, wb_max_x(b) - 16.0);
+}
+static double border_clamp_z(World *to, double v) {
+    WorldBorder *b = world_border(to);
+    return clampd(v, wb_min_z(b) + 16.0, wb_max_z(b) - 16.0);
+}
+
+int dimension_place_in_existing_portal(World *w, Entity *e, float yaw);   /* dimension.c */
+int sv_entity_change_dimension(Entity *e, int dim) {
+    if (!g_server.running || !e || e->kind == ENT_PLAYER || e->isDead) return 0;
+    World *from = e->world;
+    if (!from || from->is_remote || sv_world(from->dimension) != from) return 0;
+    int i = from->dimension;
+    int to_dim = (i == 1 && dim == 1) ? 0 : dim;
+    World *to = sv_world_open(to_dim);
+    if (!to) return 1;
+    if (e->riding) entity_dismount(e);
+    entity_remove_passengers(e);
+    int bx, by, bz;
+    if (dim == 1) {
+        bx = 100; by = 50; bz = 0;                    /* WorldProviderEnd.getSpawnCoordinate */
+    } else {
+        double x = e->posX, z = e->posZ;
+        if (dim == -1) {
+            x = border_clamp_x(to, x / 8.0);
+            z = border_clamp_z(to, z / 8.0);
+        } else if (dim == 0) {
+            x = border_clamp_x(to, x * 8.0);
+            z = border_clamp_z(to, z * 8.0);
+        }
+        int ix = (int)x, iz = (int)z;
+        ix = ix < -29999872 ? -29999872 : ix > 29999872 ? 29999872 : ix;
+        iz = iz < -29999872 ? -29999872 : iz > 29999872 ? 29999872 : iz;
+        float yaw = e->rotationYaw;
+        entity_set_location_and_angles(e, (double)ix, e->posY, (double)iz, 90.0f, 0.0f);
+        world_request_chunks(to, ix >> 4, iz >> 4, 1, 64);
+        dimension_place_in_existing_portal(to, e, yaw);
+        bx = floor_i(e->posX); by = floor_i(e->posY); bz = floor_i(e->posZ);
+    }
+    /* EntityList.newEntity + copyDataFromOld */
+    Nbt *tag = entity_to_nbt(e, NULL);
+    Entity *ne = NULL;
+    if (tag) {
+        nbt_remove(tag, "Dimension");
+        nbt_remove(tag, "Passengers");
+        ne = entity_create_from_nbt(to, tag, 0);
+        nbt_free(tag);
+    }
+    if (ne) {
+        ne->dimension = to->dimension;
+        ne->portal_cooldown = e->portal_cooldown;
+        if (i == 1 && dim == 1) {
+            bx = to->info.spawn_x; bz = to->info.spawn_z;
+            world_request_chunks(to, bx >> 4, bz >> 4, 0, 16);
+            by = world_get_top_solid_or_liquid(to, bx, bz);
+        }
+        /* moveToBlockPosAndAngles: the middle of the block, its own rotation */
+        entity_set_location_and_angles(ne, bx + 0.5, (double)by, bz + 0.5, ne->rotationYaw, ne->rotationPitch);
+        world_add_entity(to, ne);                     /* forceSpawn: whether or not the chunk is loaded */
+    }
+    e->isDead = 1;
+    /* resetUpdateEntityTick on both worlds */
+    from->update_entity_tick = 0;
+    to->update_entity_tick = 0;
     return 1;
 }
 
@@ -656,11 +759,32 @@ void sv_player_tick(ServerPlayer *sp) {
     sp->first_good[1] = sp->last_good[1] = sp->p->e.posY;
     sp->first_good[2] = sp->last_good[2] = sp->p->e.posZ;
     sv_capture_ridden(sp);
+    sv_dig_tick(sp);             /* EntityPlayerMP.onUpdate: interactionManager.updateBlockRemoving() first */
     sv_player_portal_tick(sp);
     sv_spectator_tick(sp);
     sv_player_sync(sp);
     sp->network_tick_count++;
     sp->last_move_packets = sp->move_packets;
+    /* NetHandlerPlayServer.update: hanging in the air without flight allowed for more than 80 ticks */
+    if (sp->floating) {
+        if (++sp->floating_ticks > 80) {
+            sv_warn("%s was kicked for floating too long!", sp->name);
+            sv_disconnect_tr(sp->c, "multiplayer.disconnect.flying");
+            return;
+        }
+    } else {
+        sp->floating_ticks = 0;
+    }
+    if (sp->lowest_ridden && sp->vehicle_floating) {
+        if (++sp->vehicle_floating_ticks > 80) {
+            sv_warn("%s was kicked for floating a vehicle too long!", sp->name);
+            sv_disconnect_tr(sp->c, "multiplayer.disconnect.flying");
+            return;
+        }
+    } else {
+        sp->vehicle_floating = 0;
+        sp->vehicle_floating_ticks = 0;
+    }
     int64_t now = (int64_t)(net_time() * 1000.0);
     if (now - sp->keepalive_time >= 15000) {
         if (sp->keepalive_pending) {
@@ -681,7 +805,15 @@ void sv_player_tick(ServerPlayer *sp) {
         sv_disconnect_tr(sp->c, "multiplayer.disconnect.idling");
     sv_window_tick(sp);
     sv_progress_tick(sp);
-    player_server_tick(sp->p);   /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate (player.c) */
+    {
+        /* captureCurrentPosition / onUpdateEntity / setPositionAndRotation(firstGood): whatever the server-side
+         * travel moved, the player is put back; only its motion is kept */
+        Entity *pe = &sp->p->e;
+        double gx = pe->posX, gy = pe->posY, gz = pe->posZ;
+        player_server_tick(sp->p);   /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate (player.c) */
+        if (sp->p && (pe->posX != gx || pe->posY != gy || pe->posZ != gz))
+            entity_net_set_position_and_rotation(pe, gx, gy, gz, pe->rotationYaw, pe->rotationPitch);
+    }
     sv_sync_effects(sp);
     sv_sync_boss_bars(sp);
     sv_player_sleep_tick(sp);
@@ -801,15 +933,6 @@ void sv_change_dimension(ServerPlayer *sp, int dim) { sv_change_dimension_ex(sp,
  * scaled coordinates with no portal search, and the teleporter's placeEntity (run by the front end afterwards) puts
  * it where it wants */
 /* transferEntityToWorld's clamp: 16 blocks inside the destination world's border */
-static double border_clamp_x(World *to, double v) {
-    WorldBorder *b = world_border(to);
-    return clampd(v, wb_min_x(b) + 16.0, wb_max_x(b) - 16.0);
-}
-static double border_clamp_z(World *to, double v) {
-    WorldBorder *b = world_border(to);
-    return clampd(v, wb_min_z(b) + 16.0, wb_max_z(b) - 16.0);
-}
-
 void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     if (!sp || !sp->p || !sp->c) return;             /* the host travels through dimension.c */
     Player *p = sp->p;
@@ -906,4 +1029,33 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     sv_log("%s moved from dimension %d to %d at (%.1f, %.1f, %.1f)", sp->name, old_dim, dim,
            p->e.posX, p->e.posY, p->e.posZ);
     mods_event_dimension_change(sp->name, &p->e, old_dim, dim);   /* PlayerChangedDimensionEvent */
+}
+
+/* NetHandlerPlayServer.handleSpectate after the target is found: the spectator is put where the entity is - by a
+ * teleport in the same world, and in another one by the hand-made world change handleSpectate does itself
+ * (SPacketRespawn with the old world's difficulty and terrain type, the player taken out of one entity list and
+ * into the other, preparePlayer, setPositionAndUpdate, updateTimeAndWeatherForPlayer and syncPlayerInventory -
+ * no portal, no abilities packet, no effects and no travel sound, unlike a portal's changeDimension). */
+void sv_spectate_teleport(ServerPlayer *sp, Entity *target) {
+    Player *p = sp->p;
+    World *from = p->e.world;
+    World *to = target->world;
+    if (!from || !to) return;
+    if (from == to) {
+        sv_set_player_location(sp, target->posX, target->posY, target->posZ, target->rotationYaw, target->rotationPitch, 0);
+        return;
+    }
+    sv_window_close(sp, 0);
+    p->e.dimension = to->dimension;
+    sv_send_respawn(sp, to->dimension, from);
+    sv_update_permission_level(sp);
+    move_player_between_worlds(sp, from, to);
+    entity_set_location_and_angles(&p->e, target->posX, target->posY, target->posZ, target->rotationYaw, target->rotationPitch);
+    prepare_player(sp, to);
+    sv_set_player_location(sp, target->posX, target->posY, target->posZ, p->e.rotationYaw, p->e.rotationPitch, 0);
+    update_time_and_weather(sp, to);
+    sv_window_init(sp);                              /* syncPlayerInventory: sendContainerToPlayer */
+    sv_window_send_all(sp);
+    sp->last_health = -1.0e8f;                       /* setPlayerHealthUpdated */
+    sv_send_held_item(sp);
 }

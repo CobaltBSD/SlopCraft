@@ -1675,7 +1675,9 @@ typedef struct { ButtonList buttons; int visible_time; } PauseData;
 static void pause_init(Screen *s, Game *g) {
     PauseData *d = s->data;
     bl_clear(&d->buttons);
-    bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 120 - 16, 200, 20, i18n("menu.returnToMenu"));
+    /* the first button reads "Disconnect" unless this client runs the integrated server (isIntegratedServerRunning) */
+    bl_add(&d->buttons, 1, s->width / 2 - 100, s->height / 4 + 120 - 16, 200, 20,
+           i18n(net_active() && !net_is_local() ? "menu.disconnect" : "menu.returnToMenu"));
     bl_add(&d->buttons, 4, s->width / 2 - 100, s->height / 4 + 24 - 16, 200, 20, i18n("menu.returnToGame"));
     bl_add(&d->buttons, 0, s->width / 2 - 100, s->height / 4 + 96 - 16, 98, 20, i18n("menu.options"));
     /* GuiIngameMenu: "Open to LAN" is enabled only in single player with the world not already shared

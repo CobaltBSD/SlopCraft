@@ -22,6 +22,9 @@ int file_exists(const char *path);
 int dir_create(const char *path);
 int dir_create_all(const char *path);               /* File.mkdirs: every missing component, ok if it exists */
 int dir_delete_tree(const char *path);              /* the folder and everything in it; 1 when all went */
+/* File.listFiles: cb(ctx, name, is_dir) for every entry but . and ..; 0 when the folder cannot be read */
+int dir_list(const char *path, void (*cb)(void *ctx, const char *name, int is_dir), void *ctx);
+double file_mtime(const char *path);                 /* File.lastModified in seconds (0 when missing) */
 int64_t util_wall_millis(void);                     /* System.currentTimeMillis (wall clock, ms) */
 
 typedef struct { uint8_t *data; size_t len, cap; } Buf;
@@ -102,6 +105,9 @@ Nbt *nbt_parse(const uint8_t *data, size_t len);     /* raw (uncompressed) */
 /* java.util.HashMap (capacity 16, load factor 0.75) iteration order of n keys inserted in index order with the given
  * hashCode()s; the writer puts every compound's children in this order (NBTTagCompound is a HashMap) */
 void java_hashmap_order(const int32_t *hash, int n, int *perm);
+/* java.util.concurrent.ConcurrentHashMap (Java 8, default constructor) iteration order of n keys: when put_all >= 0
+ * the first put_all keys arrive through putAll (tryPresize(put_all) first), the rest through put, all in index order */
+void java_chm_order(const int32_t *hash, int n, int put_all, int *perm);
 int32_t java_string_hash(const char *utf8);            /* String.hashCode over UTF-16 code units */
 Nbt *nbt_load_gzip(const char *path);
 int  nbt_save_gzip(const char *path, const Nbt *root);

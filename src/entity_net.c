@@ -692,8 +692,9 @@ static void tick_object(Entity *e) {
     case ENT_TNT: tick_physics(e, 0.04, 0.7); if (e->fuse > 0) e->fuse--; break;
     case ENT_ARROW: tick_projectile(e, 0.05, 0.99, 1); break;
     case ENT_PROJECTILE:
-        if (IS(n, "fireball") || IS(n, "small_fireball") || IS(n, "dragon_fireball") || IS(n, "wither_skull") ||
-            IS(n, "shulker_bullet") || IS(n, "fireworks_rocket"))
+        if (IS(n, "fireball") || IS(n, "small_fireball") || IS(n, "dragon_fireball") || IS(n, "wither_skull"))
+            projectile_fireball_client_tick(e);   /* EntityFireball.onUpdate: acceleration, drag, trail */
+        else if (IS(n, "shulker_bullet") || IS(n, "fireworks_rocket"))
             tick_projectile(e, 0.0, 1.0, 0);
         else if (!IS(n, "fishing_bobber"))
             tick_projectile(e, IS(n, "potion") ? 0.05 : IS(n, "xp_bottle") ? 0.07 : IS(n, "llama_spit") ? 0.06 : 0.03, 0.99, 1);

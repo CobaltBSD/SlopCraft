@@ -415,6 +415,7 @@ static int region_write_compressed(const char *region_dir, int cx, int cz, const
     int idx = (cx & 31) + (cz & 31) * 32;
     int32_t o = r->offsets[idx];
     int start = (int)((uint32_t)o >> 8), count = o & 0xFF;
+    int appended = 0;                   /* the sectors are new: RegionFile.write appended EMPTY_SECTORs for them */
     if (start < 2 || start + count > r->sector_count) { start = 0; count = 0; }
     if (!(start != 0 && count == needed)) {
         for (int i = 0; i < count; i++) r->sector_used[start + i] = 0;
@@ -429,16 +430,12 @@ static int region_write_compressed(const char *region_dir, int cx, int cz, const
             start = r->sector_count;
             r->sector_count += needed;
             r->sector_used = xrealloc(r->sector_used, (size_t)r->sector_count);
+            appended = 1;
         }
         for (int i = 0; i < needed; i++) r->sector_used[start + i] = 1;
         r->offsets[idx] = (start << 8) | needed;
     }
-    /* make sure the file is at least 2 header sectors long and padded to sector boundaries */
-    size_t total = (size_t)needed * SECTOR;
-    uint8_t *sec = xcalloc(total, 1);
-    put_be32(sec, (int32_t)zlen + 1);
-    sec[4] = 2;
-    memcpy(sec + 5, z, zlen);
+    /* make sure the file is at least 2 header sectors long */
     int ok = 1;
     fseek(r->f, 0, SEEK_END);
     long flen = ftell(r->f);
@@ -446,9 +443,18 @@ static int region_write_compressed(const char *region_dir, int cx, int cz, const
         uint8_t zero[SECTOR] = {0};
         while (flen < 2L * SECTOR) { fwrite(zero, 1, SECTOR, r->f); flen += SECTOR; }
     }
-    if (fseek(r->f, (long)start * SECTOR, SEEK_SET) || fwrite(sec, 1, total, r->f) != total) ok = 0;
-    free(sec);
-    r->timestamps[idx] = (int32_t)time(NULL);
+    /* RegionFile.write: new sectors are appended as EMPTY_SECTORs first; then only the length, the compression
+     * byte and the data are written, so the tail of a reused last sector keeps whatever bytes it had */
+    if (appended) {
+        uint8_t zero[SECTOR] = {0};
+        if (fseek(r->f, (long)start * SECTOR, SEEK_SET)) ok = 0;
+        for (int i = 0; ok && i < needed; i++) if (fwrite(zero, 1, SECTOR, r->f) != SECTOR) ok = 0;
+    }
+    uint8_t head[5];
+    put_be32(head, (int32_t)zlen + 1);
+    head[4] = 2;
+    if (!ok || fseek(r->f, (long)start * SECTOR, SEEK_SET) || fwrite(head, 1, 5, r->f) != 5 || fwrite(z, 1, zlen, r->f) != zlen) ok = 0;
+    r->timestamps[idx] = (int32_t)(util_wall_millis() / 1000);   /* MinecraftServer.getCurrentTimeMillis() / 1000 */
     uint8_t hdr[8];
     put_be32(hdr, r->offsets[idx]);
     put_be32(hdr + 4, r->timestamps[idx]);

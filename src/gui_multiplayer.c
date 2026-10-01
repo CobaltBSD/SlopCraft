@@ -1104,6 +1104,32 @@ static void hook_resource_pack_prompt(Game *g) {
                                          i18n("multiplayer.texturePrompt.line2"), NULL, NULL, 0, NULL, 0));
 }
 
+/* GuiScreenWorking, as ResourcePackRepository.downloadResourcePack shows it: the title at y 70, the stage and the
+ * percentage at y 90; once setDoneWorking has been called the next frame closes it */
+static void working_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    (void)mx; (void)my; (void)partial;
+    char title[160], stage[200];
+    int progress = 0;
+    if (!net_resource_pack_working(title, sizeof title, stage, sizeof stage, &progress)) {
+        if (g->screen == s) game_display_screen(g, NULL);
+        return;
+    }
+    gui_draw_default_background(g);
+    char line[260];
+    snprintf(line, sizeof line, "%s %d%%", stage, progress);
+    font_draw_centered(title, s->width / 2, 70, 0xFFFFFF);
+    font_draw_centered(line, s->width / 2, 90, 0xFFFFFF);
+}
+
+static void working_key(Screen *s, Game *g, int key, uint32_t chr) {
+    (void)s; (void)chr;
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);     /* GuiScreen.keyTyped */
+}
+
+static const ScreenClass WORKING_CLASS = {"GuiScreenWorking", NULL, working_draw, NULL, working_key, NULL, NULL, NULL, NULL, NULL, 1};
+
+static void hook_resource_pack_working(Game *g) { game_display_screen(g, screen_new(&WORKING_CLASS, NULL)); }
+
 static void hook_status(Game *g, const char *msg) { (void)g; (void)msg; }
 
 /* the client-side reactions a play session needs, whether it is a real server or the integrated one */
@@ -1121,10 +1147,19 @@ static void install_net_hooks(void) {
     g_net_hooks.game_over = hook_game_over;
     g_net_hooks.show_credits = hook_credits;
     g_net_hooks.resource_pack_prompt = hook_resource_pack_prompt;
+    g_net_hooks.resource_pack_working = hook_resource_pack_working;
     g_net_hooks.resources_reloaded = game_refresh_resources;
     {   /* rendering (rnd): handleBlockBreakAnim -> RenderGlobal.sendBlockBreakProgress (render_entities.c) */
         void render_block_break_hook(Game *g, int breaker, int x, int y, int z, int progress);
         g_net_hooks.block_break_progress = render_block_break_hook;
+    }
+    {   /* ClientAdvancementManager.read -> GuiToast.add(new AdvancementToast) (gui_advancements.c) */
+        void gui_advancement_toast_hook(Game *g, struct Advancement *a);
+        g_net_hooks.advancement_toast = gui_advancement_toast_hook;
+    }
+    {   /* handleUpdateTileEntity 2 -> GuiCommandBlock.updateGui (gui_command.c) */
+        void gui_command_block_updated(Game *g, int x, int y, int z);
+        g_net_hooks.command_block_updated = gui_command_block_updated;
     }
     net_gui_init();   /* net_gui.c: container screen factory, chat components, keybind components */
     g_joined = 0;

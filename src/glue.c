@@ -64,9 +64,11 @@ void player_open_sign_editor(Entity *e, int x, int y, int z) {
  * (PlayerList.changePlayerDimension); the host of a LAN world and a pure single-player session fall through to
  * the client hook, which is dimension.c's game_change_dimension. */
 int server_queue_dimension_change(Entity *e, int dim);   /* server_players.c: 1 when the server took it */
+int sv_entity_change_dimension(Entity *e, int dim);      /* server_players.c: any other entity of a server world */
 
 void entity_change_dimension(Entity *e, int dim) {
     if (server_queue_dimension_change(e, dim)) return;
+    if (sv_entity_change_dimension(e, dim)) return;
     if (g_client_hooks.change_dimension) g_client_hooks.change_dimension(g_client_hooks.ctx, e, dim);
 }
 
@@ -112,6 +114,8 @@ static int sleep_enemy(Entity *o, void *player) {
     return 1;
 }
 
+void server_player_slept(Entity *e, int x, int y, int z);   /* server_players.c */
+
 /* EntityPlayer.trySleep (single player) */
 int player_try_sleep(Entity *e, int x, int y, int z) {
     Player *p = as_player(e);
@@ -137,6 +141,7 @@ int player_try_sleep(Entity *e, int x, int y, int z) {
     p->has_spawn = 1;
     p->spawn_x = x; p->spawn_y = y; p->spawn_z = z;
     p->spawn_forced = 0;
+    server_player_slept(e, x, y, z);   /* EntityPlayerMP.trySleep's SPacketUseBed and the teleport (server_players.c) */
     return 0;
 }
 

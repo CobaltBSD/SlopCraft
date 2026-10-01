@@ -14,9 +14,10 @@
  * the screen warp: the counter and the travel belong to Entity.onEntityUpdate, which vanilla guards with
  * "!world.isRemote", and the client waits for SPacketRespawn instead.
  *
- * Only the dimensions a player is in are simulated, so Entity.changeDimension for mobs and
- * items is not implemented: a non-player entity that walks into a portal stays where it is (see the notes in
- * dragon_fight.h). */
+ * Entity.changeDimension for mobs and items is the server's (server_players.c, sv_entity_change_dimension): the
+ * Nether and the End are open on the server from the start, and an entity that walks into a portal is copied into
+ * the other WorldServer, with dimension_place_in_existing_portal below putting it into a portal that is already
+ * there. */
 #include "game.h"
 #include "gui.h"
 #include "render.h"
@@ -174,6 +175,10 @@ static void teleporter_make(World *w, Entity *e) {
             }
     }
 }
+
+/* Teleporter.placeInExistingPortal alone: Entity.changeDimension for everything but a player only looks for a
+ * portal (in the chunks that are loaded) and never builds one; 0 when there is none */
+int dimension_place_in_existing_portal(World *w, Entity *e, float yaw) { return teleporter_find_existing(w, e, yaw); }
 
 /* Teleporter.placeInPortal: also the integrated server's route for an EntityPlayerMP changing dimension
  * (server_players.c, PlayerList.transferEntityToWorld), which is why it is not static. */

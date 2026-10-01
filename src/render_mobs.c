@@ -1006,7 +1006,8 @@ static void render_glowing_outlines(World *w, Entity *v, float partial, const Fr
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f) {
     render_mobs_init();
     Entity *v = rw_view_entity(viewer);   /* RenderManager.renderViewEntity */
-    int view_sleeping = v == &viewer->e ? viewer->sleeping : (v->kind == ENT_PLAYER && v->player && v->player->sleeping);
+    int view_sleeping = v == &viewer->e ? viewer->sleeping : (v->kind == ENT_PLAYER && v->player ? v->player->sleeping :
+                        v->kind == ENT_PLAYER && net_player_entity_bed(v, NULL, NULL, NULL));
     memset(&g_rm, 0, sizeof g_rm);
     g_rm.world = w;
     g_rm.viewer = viewer;

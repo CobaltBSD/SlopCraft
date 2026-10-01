@@ -1699,7 +1699,20 @@ static int totem_protection(Entity *e, const DamageSource *s) {
 
 void world_set_entity_state(Entity *e, int state) {
     World *w = e->world;
+    /* WorldServer.setEntityState: a world the server owns only sends SPacketEntityStatus to the players tracking the
+     * entity (and the entity itself); handleStatusUpdate, below, is what each client then runs. A world nobody serves
+     * (a test's own) runs the handler in place. */
+    if (w && !w->is_remote && g_entity_status_hook) { g_entity_status_hook(e, state); return; }
     switch (state) {
+    case 16:   /* EntityZombieVillager.handleStatusUpdate: the cure sound at pos + 0.5, from the entity's own Random */
+        if (e->type && entity_is_type(e, "zombie_villager")) {
+            float vol = 1.0f + jr_next_float(&e->rand);
+            float pitch = jr_next_float(&e->rand) * 0.7f + 0.3f;
+            if (!e->silent)
+                world_play_sound(w, NULL, e->posX + 0.5, e->posY + 0.5, e->posZ + 0.5, "entity.zombie_villager.cure",
+                                 living_sound_category(e), vol, pitch);
+        }
+        break;
     case 21:   /* audit: NetHandlerPlayClient.handleEntityStatus(21) -> GuardianSound (mobs_hostile2.c) */
         if (entity_is_type(e, "guardian") || entity_is_type(e, "elder_guardian")) {
             void guardian_start_beam_sound(Entity *e);

@@ -633,9 +633,11 @@ void render_block_break_hook(Game *g, int breaker, int x, int y, int z, int prog
     render_block_break_progress(breaker, x, y, z, progress);
 }
 
-/* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler: in single player the local player sees another
- * breaker's progress when the block is within 32 blocks of it */
+/* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler: a world the server owns tells its players with
+ * SPacketBlockBreakAnim (server_send.c); a world of nobody's (a test's own) shows it to the local player when the
+ * block is within 32 blocks of it */
 void world_send_block_break_progress(World *w, int breaker, int x, int y, int z, int progress) {
+    if (g_block_break_progress_hook && g_block_break_progress_hook(w, breaker, x, y, z, progress)) return;
     Player *p = g_game.player;
     if (!p || p->e.world != w || p->e.id == breaker) return;
     double dx = (double)x - p->e.posX, dy = (double)y - p->e.posY, dz = (double)z - p->e.posZ;
@@ -928,7 +930,7 @@ void render_weather(Game *g, float partial) {
  * (SRC_ALPHA, ONE) with the fog the world pass left on. */
 void render_world_border(Game *g, float partial) {
     World *w = g->world;
-    Entity *e = &g->player->e;
+    Entity *e = rw_view_entity(g->player);   /* renderWorldBorder(renderViewEntity, ...): the spectated entity's */
     WorldBorder *b = world_border(w);
     double range = (double)(g_options.render_distance * 16);
     if (e->posX < wb_max_x(b) - range && e->posX > wb_min_x(b) + range && e->posZ < wb_max_z(b) - range &&

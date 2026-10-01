@@ -121,7 +121,9 @@ back, and the block collisions of that move run every tick (\src{player.c}, \tex
 sends a position only when it moves or every 20 ticks, so with the movement packets alone the counter would go up once
 and down by 4 the other nineteen ticks; a player who teleported into a portal and stood still never left.
 
-\begin{deviation}{only the player changes dimension}
-Mobs and items that enter a portal stay where they are. Vanilla moves them into the other dimension. The entity side
-tracks portal time as vanilla does, but only one world is open at a time here, so there is nowhere to put them.
-\end{deviation}
+Mobs and items go through portals as well. The server keeps all three worlds open, and
+\java{Entity.changeDimension} copies an entity that has spent two ticks in a Nether portal (or touched an End
+portal) into the other world: at the scaled coordinates, into a portal that is already there if one is found
+(nothing is built for them), at the End's spawn platform position, and on top of the overworld spawn when it leaves
+the End. A ridden or riding entity and the two bosses do not travel, as \java{BlockPortal} and \java{BlockEndPortal}
+decide.

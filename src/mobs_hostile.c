@@ -536,12 +536,8 @@ static void zv_start_converting(Entity *e, int has_player, int64_t most, int64_t
     if (amp > 0) amp = 0;
     entity_add_potion(e, EFF_STRENGTH, ticks, amp, 0, 1);
     if (from_nbt) return;   /* setEntityState(16) from readEntityFromNBT reaches no client (entity not tracked yet) */
-    /* setEntityState(16) -> handleStatusUpdate: cure sound at pos + 0.5 unless silent */
-    float vol = 1.0f + jr_next_float(R(e));
-    float pitch = jr_next_float(R(e)) * 0.7f + 0.3f;
-    if (!e->silent)
-        world_play_sound(e->world, NULL, e->posX + 0.5, e->posY + 0.5, e->posZ + 0.5, "entity.zombie_villager.cure",
-                         living_sound_category(e), vol, pitch);
+    /* setEntityState(16): each client's handleStatusUpdate plays the cure sound (entity_living.c) */
+    world_set_entity_state(e, 16);
 }
 
 static int zombie_experience(Entity *e, Entity *player) {
@@ -1237,13 +1233,9 @@ static void enderman_set_target(Entity *e, Entity *t) {
         d->screaming = 0;
     } else {
         d->target_change_time = e->ticksExisted;
-        /* audit: notifyDataManagerChange(SCREAMING) -> playEndermanSound on the false->true edge (client side) */
-        if (!d->screaming && e->ticksExisted >= d->last_creepy_sound + 400) {
-            d->last_creepy_sound = e->ticksExisted;
-            if (!e->silent)
-                world_play_sound(e->world, NULL, e->posX, e->posY + (double)entity_get_eye_height(e), e->posZ, "entity.endermen.stare",
-                                 SC_HOSTILE, 2.5f, 1.0f);
-        }
+        /* the stare sound is not the server's: notifyDataManagerChange(SCREAMING) plays it on each client that sees
+         * the flag go up (World.playSound(x, y, z, ...) is client-only), which is the enderman.screaming set_int
+         * below, run by entity_net.c for the metadata entry */
         d->screaming = 1;
         living_add_modifier(e, ATTR_MOVEMENT_SPEED, m, l, "Attacking speed boost", (double)0.15f, 0, 0);
     }
@@ -2340,7 +2332,13 @@ static float slime_path_weight(Entity *e, int x, int y, int z) { (void)e; (void)
 
 /* SLIME_SIZE: EntitySlime.notifyDataManagerChange resizes the bounding box (health is server-side) */
 static int slime_set_int(Entity *e, const char *k, int v) {
-    if (!strcmp(k, "slime.size")) { slime_set_size(e, v < 1 ? 1 : v, 0); return 1; }
+    if (!strcmp(k, "slime.size")) {
+        /* EntityDataManager.setEntryValues on a client notifies whatever the value: the yaw snap and the splash roll
+         * come with every SLIME_SIZE entry received, the spawn packet's included */
+        if (e->world && e->world->is_remote) SLD(e)->size = 0;
+        slime_set_size(e, v < 1 ? 1 : v, 0);
+        return 1;
+    }
     return 0;
 }
 const EntityVT SLIME_VT = {
