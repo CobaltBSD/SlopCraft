@@ -26,6 +26,7 @@ There is no build script and no configure step: \texttt{make} alone builds the c
 \begin{lstlisting}
 make                  # build/slopcraft, or build/slopcraft.exe on Windows
 make -j8              # eight jobs; plain make already runs one job per CPU
+                      #   when the make has -j (see "Which makes" below)
 make headless         # build/slopcraft-headless: no window system, no GL
 make tty              # build/slopcraft-tty: no window system either, but a picture
 make forge            # the same client plus the optional Forge layer (Chapter 19); needs a JDK
@@ -35,7 +36,8 @@ make docs             # the manual; not part of the default target
 
 The \src{Makefile} is strictly POSIX --- no conditionals, no wildcards, no \texttt{\$(shell)}, none of GNU make's
 functions, no pattern rules and no \texttt{\$\textasciicircum} --- so OpenBSD's own \texttt{make} builds it, and so
-does GNU make or the mingw32-make that comes with the bundled Windows toolchain. What POSIX make cannot do is work
+does GNU make or the mingw32-make that comes with the bundled Windows toolchain, and so does a make that knows
+nothing but POSIX.1-2017 (\S\ref{sec:whichmake}). What POSIX make cannot do is work
 out which front end to build. What it can do is run shell: a recipe is shell, so the default target looks at
 \texttt{uname}, picks the front end, and re-runs make on the plain \texttt{exe} target with the macros set. Naming
 a front end skips the detection:
@@ -73,6 +75,58 @@ recursion at all.
 Objects are built beside their sources rather than under \src{build/obj}, because a POSIX inference rule cannot put
 them anywhere else; the headless tests link \texttt{\$(find src -name '*.o')} for the same reason. Every object
 depends on every header, so touching a header rebuilds the tree and touching one source rebuilds one object.
+
+\subsection{Which makes}
+\label{sec:whichmake}
+
+GNU make (3.81 or newer), the BSD makes, and any make that implements POSIX.1-2017. The three Makefiles ---
+\src{Makefile}, \src{java/Makefile} and \src{docs/manual/Makefile} --- use nothing else: besides what is listed
+above, no \texttt{:=}, \texttt{?=} or \texttt{+=} (POSIX.1-2024 has them, 2017 does not), no \texttt{-C} (the root
+Makefile runs the Java half as \texttt{\$(MAKE) -f java/Makefile ROOT=.} and the manual as
+\texttt{cd docs/manual \&\& \$(MAKE)}), and \texttt{\$<} only in the one inference rule.
+
+That is tested, not assumed. On Windows, every target that builds there --- \texttt{make}, \texttt{windows},
+\texttt{forge} (with the full Java shim and the test mods), \texttt{headless}, \texttt{server},
+\texttt{server-check}, \texttt{tty}, \texttt{testworlds} and \texttt{clean}, with the recursion into \src{java/} and
+\src{docs/manual} --- was built with pdpmake, Ron Yorston's public-domain make, which implements the standard and,
+in its strict mode, nothing more. The mode was the strictest it has: \texttt{PDPMAKE\_POSIXLY\_CORRECT} set, which
+turns its extensions off, and \texttt{PDPMAKE\_PRAGMAS="posix\_2017 target\_name"}, which enforces POSIX.1-2017
+rather than 2024. Both are environment variables, so every make in the recursion inherits them. The pdpmake used
+was built from source with a small compatibility layer for MinGW, the one essential piece being that each recipe
+line is handed to the \texttt{sh} of Git Bash rather than to \texttt{cmd.exe}.
+
+\texttt{target\_name} is the one liberty: POSIX.1-2017 only promises target names made of letters, digits,
+\texttt{.} and \texttt{\_}, so \texttt{src/world.o}, \texttt{build/slopcraft.exe} and \texttt{server-check} are
+outside it. POSIX.1-2024 allows \texttt{/} and \texttt{-}, and no make has ever refused them. What else a strict make
+means, for anyone changing the Makefiles:
+
+\begin{itemize}
+  \item Every recipe line runs under \texttt{sh -e}. A command that may fail in the middle of a recipe needs
+        \verb!|| :!, and \verb!x=`cmd`! fails the recipe when \texttt{cmd} does. GNU make does not use
+        \texttt{-e} by default, so a recipe that only works without it works there and nowhere strict.
+  \item On a make command line the macros come first and the targets last: \texttt{\$(MAKE) CC=cc exe}, not
+        \texttt{\$(MAKE) exe CC=cc}. A strict make reads the first target as the end of the macros.
+  \item A \texttt{\#} in a command line starts a comment, as everywhere else in a Makefile. The library probes
+        write it as \texttt{\textbackslash 043} for \texttt{printf}.
+  \item \texttt{.PHONY} is POSIX.1-2024. To a 2017 make it is an ordinary target, and a target with no
+        prerequisites whose name is an existing file or directory is up to date and never runs. \texttt{docs} is
+        one (there is a \src{docs/} directory), so it depends on \texttt{FORCE}, a target whose only command is
+        \texttt{:}. The command matters: GNU make counts a missing target with no commands as updated, but POSIX
+        does not say so and pdpmake does not do it.
+  \item \texttt{\$(MAKE)} may be the plain word \texttt{make} (it is in pdpmake's 2017 mode), so the make found
+        first on \texttt{PATH} is the one the recursion runs.
+\end{itemize}
+
+There is no \texttt{.POSIX} line. It would change GNU make's own behaviour as well (its built-in defaults, and in
+newer versions \texttt{sh -e}); nothing here depends on them either way, and GNU make builds the tree exactly as it
+always has.
+
+\paragraph{Parallel builds.} \texttt{-j} is POSIX.1-2024, not 2017. Each platform target asks the make that runs it
+whether it takes \texttt{-j}, with a one-line makefile on standard input, and runs the second make with one job per
+CPU when it does. A make that does not --- pdpmake in 2017 mode rejects \texttt{-j} outright --- gets no
+\texttt{-j} and builds one job at a time, rather than failing on an option it does not have. With GNU make or a BSD
+make the build therefore runs one job per CPU with no option at all; \texttt{make -j8} names the count instead, and
+\texttt{make -j1} asks for one job at a time.
 
 \section{Required system libraries}
 \label{sec:syslibs}
@@ -646,8 +700,8 @@ AUDIO=alsa make       # explicit backend choice
 make linux            # skip the detection (make freebsd, make netbsd)
 \end{lstlisting}
 
-\noindent X11 and GL development packages must be installed. Any make will do, GNU or BSD; \texttt{gmake} is not
-needed and neither is anything GNU-specific.
+\noindent X11 and GL development packages must be installed. Any make will do, GNU, BSD or any other POSIX.1-2017
+make (\S\ref{sec:whichmake}); \texttt{gmake} is not needed and neither is anything GNU-specific.
 
 \section{Windows}
 
@@ -658,7 +712,8 @@ when that directory is not there. (It resolves the directory with \texttt{cd} an
 \texttt{\$PWD}: make sets \texttt{PWD} to a Windows path, and a drive letter inside a colon-separated
 \texttt{PATH} is two broken entries.)
 
-Git Bash ships no make, so one has to be installed once --- GNU make 3.81 or newer, supporting \texttt{-j}:
+Git Bash ships no make, so one has to be installed once --- GNU make 3.81 or newer (a make without \texttt{-j} builds
+one job at a time):
 
 \begin{lstlisting}
 winget install ezwinports.make   # or GnuWin32.Make, scoop install make,
@@ -697,7 +752,7 @@ This manual is LaTeX (\src{docs/manual/manual.tex} and \src{docs/manual/ch/}) an
 target, because building the client needs no TeX installation:
 
 \begin{lstlisting}
-make docs             # make -C docs/manual does the same, without the TeX Live PATH fix-up
+make docs             # cd docs/manual && make does the same, without the TeX Live PATH fix-up
 \end{lstlisting}
 
 \noindent The manual has a Makefile of its own, \src{docs/manual/Makefile}, which the \texttt{docs} target calls

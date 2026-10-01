@@ -5,19 +5,22 @@
 # make cannot find a JDK or choose the mappings itself - but a target's recipe is plain shell, so the recipes do
 # both, the way the root Makefile's default target works out the front end. There is no configure step.
 #
-#   make -C java            build both products into build/ at the project root
-#   make -C java forge      only the API shim
-#   make -C java testmods   only the test mods (the shim is built first: they compile against its MCP-named classes)
-#   make -C java shim       try to compile all of java/src - see "What is actually built" below
-#   make -C java clean      remove the products and the working tree
+#   cd java && make            build both products into build/ at the project root
+#   cd java && make forge      only the API shim
+#   cd java && make testmods   only the test mods (the shim is built first: they compile against its MCP-named classes)
+#   cd java && make shim       try to compile all of java/src - see "What is actually built" below
+#   cd java && make clean      remove the products and the working tree
+#
+# or, from the project root, make -f java/Makefile ROOT=. <target>, which is how the root Makefile and
+# tools/gen/forge.sh run it. Not "make -C java": -C is not in POSIX.1-2017, and a strict make rejects it.
 #
 # What it produces, under $(B) - a path relative to the project root, or an absolute one:
 #
 #   $(B)/slopcraft-forge.jar   the Forge 1.12.2 API shim (net.minecraft.* members under their SRG names)
 #   $(B)/testmods/*.jar        the test mods in java/testmods, reobfuscated like release mods
 #
-#   make -C java B=/tmp/out              build somewhere other than build/
-#   make -C java JAVA_HOME=/usr/local/jdk-17    use that JDK
+#   cd java && make B=/tmp/out                 build somewhere other than build/
+#   cd java && make JAVA_HOME=/usr/local/jdk-17    use that JDK
 #
 # Needs a JDK (javac, jar, java) of Java 8 or newer: JDK 8, 11 and 17 from OpenBSD ports work, as do Temurin's.
 # JAVA_HOME is used when it is set - in the environment or on the command line - and otherwise a bundled tools/jdk*,
@@ -139,7 +142,7 @@ testmods: forge
 	for m in java/testmods/*/; do \
 	  [ -d "$$m/src" ] || continue; \
 	  name=`basename "$$m"`; \
-	  if [ -f "$$m/needs-full-shim" ]; then echo "java: $$name needs the full shim (make -C java full full-mods): skipped"; continue; fi; \
+	  if [ -f "$$m/needs-full-shim" ]; then echo "java: $$name needs the full shim (make -f java/Makefile ROOT=. full full-mods): skipped"; continue; fi; \
 	  mkdir -p "$$w/tm/$$name/mcp" "$$w/tm/$$name/srg"; \
 	  find "$$m/src" -name '*.java' > "$$w/tm/$$name/sources.txt"; \
 	  "$$JAVAC" $$rel -nowarn -encoding UTF-8 -cp "$$w/mcp" -d "$$w/tm/$$name/mcp" @"$$w/tm/$$name/sources.txt"; \
@@ -160,7 +163,7 @@ shim:
 	mkdir -p "$$w/all"; \
 	find java/src -name '*.java' > "$$w/all-sources.txt"; \
 	"$$JAVAC" $$rel -nowarn -encoding UTF-8 -Xmaxerrs 100000 -d "$$w/all" @"$$w/all-sources.txt" \
-	  > "$$w/shim.log" 2>&1; \
+	  > "$$w/shim.log" 2>&1 || :; \
 	echo "java: full shim compile: `grep -c ' error:' \"$$w/shim.log\"` error(s), log in $$w/shim.log"; \
 	grep -o 'package [a-zA-Z.]* does not exist' "$$w/shim.log" | sort -u
 
@@ -171,8 +174,8 @@ clean:
 
 # --- the full shim: the real classes, and the engine's --------------------------------------------------------
 #
-#   make -C java full        build $(B)/slopcraft-forge.jar from the real Forge-patched vanilla and Forge classes
-#   make -C java full-mods   the test mods, compiled against it (the one to install is $(B)/testmods/coppercraft.jar)
+#   cd java && make full        build $(B)/slopcraft-forge.jar from the real Forge-patched vanilla and Forge classes
+#   cd java && make full-mods   the test mods, compiled against it (the one to install is $(B)/testmods/coppercraft.jar)
 #
 # What "full" builds is the shim a real Forge mod runs on: java/tools/ShimGen.java reads the vanilla 1.12.2 client
 # jar, applies Forge's binary patches, renames it to MCP and SRG names with the mappings in tools/mcp, and splits
@@ -291,7 +294,7 @@ binpatches:
 # The test mods against the full shim: the MCP-named copy of the real classes and the compiled engine classes.
 full-mods:
 	@set -e; cd '$(ROOT)'; $(JDK); \
-	[ -d "$$w/genout" ] || { echo "java: build the full shim first (make -C java full)" >&2; exit 1; }; \
+	[ -d "$$w/genout" ] || { echo "java: build the full shim first (make -f java/Makefile ROOT=. full)" >&2; exit 1; }; \
 	cp="$$w/real-mcp$$sep$$w/genout"; for j in "$$w"/libs-compile/*.jar; do cp="$$cp$$sep$$j"; done; \
 	rm -rf "$$w/tmf"; mkdir -p "$$w/tmf" "$$b/testmods"; \
 	for m in java/testmods/*/; do \

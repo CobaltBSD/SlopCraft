@@ -6,7 +6,7 @@
 # and falls back to running pdflatex twice. There is nothing to run before make.
 #
 #   make                 build manual.pdf; this is what the root Makefile's "docs" target runs
-#   make -C docs/manual  the same from the project root
+#   make docs            the same from the project root (not make -C docs/manual: -C is not POSIX.1-2017)
 #   make clean           remove manual.pdf and LaTeX's auxiliary files
 #
 # LaTeX's auxiliary files and logs go to docs/manual/build/; only the finished PDF lands beside manual.tex. A TeX

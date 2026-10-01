@@ -1,12 +1,25 @@
 # SlopCraft - Minecraft 1.12.2 client in C99.
 #
-# Strictly POSIX make: no conditionals, no wildcards, no $(shell), no GNU-only functions, no pattern rules and no
-# $^, so OpenBSD's make builds it as happily as GNU make does. POSIX make cannot pick the front end itself - but a
-# target's recipe is plain shell, so the default target looks at uname, works out the front end, and re-runs make
-# on the plain "exe" target with the macros set. There is nothing to run before make and no configure step.
+# Strictly POSIX make (POSIX.1-2017): no conditionals, no wildcards, no $(shell), no GNU-only functions, no pattern
+# rules, no $^, no :=, ?= or += and no make -C, so OpenBSD's make builds it as happily as GNU make does. POSIX make
+# cannot pick the front end itself - but a target's recipe is plain shell, so the default target looks at uname,
+# works out the front end, and re-runs make on the plain "exe" target with the macros set. There is nothing to run
+# before make and no configure step.
+#
+# Which makes: GNU make 3.81 or newer, the BSD makes, and any make that follows the standard. That last one is
+# tested, not assumed: the whole build (every target below that this system can build, java/Makefile and
+# docs/manual/Makefile included) runs under pdpmake, a make that implements POSIX and nothing else, in its
+# strictest mode - PDPMAKE_POSIXLY_CORRECT set and PDPMAKE_PRAGMAS="posix_2017 target_name". target_name is the
+# one thing used here beyond POSIX.1-2017, and no make has ever refused it: 2017 only promises target names made
+# of letters, digits, "." and "_", so src/world.o and server-check need it, and POSIX.1-2024 allows "/" and "-".
+# What a strict make means for the recipes: each line runs under sh -e, macros come before the target on a make
+# command line, and a "#" in a command line starts a comment. There is no .POSIX line, because it would also
+# change GNU make's own defaults; nothing here depends on them either way.
 #
 #   make                 build for this system: Windows, Linux, FreeBSD, OpenBSD or NetBSD
-#   make -j8             the same with eight jobs; plain make already runs one job per CPU
+#   make -j8             the same with eight jobs; plain make already runs one job per CPU when the make has -j.
+#                        -j is POSIX.1-2024, not 2017: a make without it (pdpmake in 2017 mode) builds one job at
+#                        a time, and "make -j1" asks any make for that
 #   make windows         build one front end and skip the detection: WGL + waveOut
 #   make linux           Xlib + GLX + ALSA                         (make freebsd is the same)
 #   make openbsd         Xlib + GLX + sndio                        (make netbsd is the same)
@@ -347,11 +360,14 @@ HDRS = \
 # the platform targets have in common is written once, here, and expanded into each of them.
 
 # One job per CPU, unless the caller already asked for -j: that arrives in MAKEFLAGS, ahead of the " -- " which
-# separates make's own flags from command line macros, and the sub-makes inherit it on their own.
-JOBS = jobs=`(nproc || getconf _NPROCESSORS_ONLN || sysctl -n hw.ncpuonline || sysctl -n hw.ncpu) 2>/dev/null`; \
+# separates make's own flags from command line macros, and the sub-makes inherit it on their own. -j is not in
+# POSIX.1-2017 (2024 added it), so it is only passed on when this make accepts it, which a one-line makefile on
+# stdin answers; a make without it builds one job at a time rather than failing.
+JOBS = jobs=`(nproc || getconf _NPROCESSORS_ONLN || sysctl -n hw.ncpuonline || sysctl -n hw.ncpu) 2>/dev/null || :`; \
 	[ -n "$$jobs" ] || jobs=$${NUMBER_OF_PROCESSORS:-4}; \
 	jobs="-j$$jobs"; \
-	case " $${MAKEFLAGS%% -- *} " in *j*) jobs= ;; esac
+	case " $${MAKEFLAGS%% -- *} " in *j*) jobs= ;; esac; \
+	[ -z "$$jobs" ] || printf 'j:\n\t@:\n' | $(MAKE) $$jobs -f - j >/dev/null 2>&1 || jobs=
 
 # The required system libraries. Four modules are built on one each, and there is no second implementation of any
 # of them in this tree any more:
@@ -491,7 +507,8 @@ FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; \
 # with the way it compiles, and clears the objects when the stamp it finds is not its own; switching between
 # "make" and "make headless" costs a full rebuild and nothing worse. Set "mode" before expanding this. The plain
 # "exe" target, where the caller passes every macro by hand, is not stamped: the objects are then the caller's.
-# FORGE_FLAGS is part of the stamp for the same reason: "make forge" compiles src/game.c with -DFORGE and a plain
+# The Forge flags are part of the stamp (once: those FORGE_PROBE settled on where a front end ran it, the
+# FORGE_FLAGS macro elsewhere) for the same reason: "make forge" compiles src/game.c with -DFORGE and a plain
 # build does not, and an object built one way must never survive into the other. So is CFLAGS: an AddressSanitizer
 # build (make CFLAGS='... -fsanitize=address') leaves instrumented objects behind that a plain build would
 # otherwise link as they are, since nothing about them looks out of date.
@@ -506,7 +523,7 @@ FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; \
 # these two globs are all of them, whatever is added later. Unix make has no such limit; keeping this line short
 # is what keeps the Windows build working.
 MODE = mkdir -p build; \
-	mode="$$mode$(FORGE_FLAGS) $(CFLAGS)"; \
+	mode="$$mode$${forge_flags-$(FORGE_FLAGS)} $(CFLAGS)"; \
 	[ "`cat build/.mode 2>/dev/null`" = "$$mode" ] || rm -f src/*.o src/forge/*.o; \
 	echo "$$mode" > build/.mode
 
@@ -514,7 +531,7 @@ MODE = mkdir -p build; \
 # AUDIO=alsa or AUDIO=sndio in the environment overrides the audio backend without naming the object file.
 UNIX_BUILD = probe_cc='$(CC)'; probe_flags="$$os_flags $$os_libs"; dep_cflags=''; dep_ldflags=''; $(REQUIRE); \
 	$(FORGE_PROBE); \
-	mode="windowed$$libflags$$forge_flags"; $(MODE); \
+	mode="windowed$$libflags"; $(MODE); \
 	case "$$AUDIO" in \
 	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib=-lasound ;; \
 	  sndio) audio_obj=src/audio_sndio.o; audio_lib=-lsndio ;; \
@@ -523,9 +540,9 @@ UNIX_BUILD = probe_cc='$(CC)'; probe_flags="$$os_flags $$os_libs"; dep_cflags=''
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj="$$audio_obj"; \
 	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="-lX11 -lGL -lm -lpthread $$audio_lib $$os_libs"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
-	$(MAKE) $$jobs exe CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
+	$(MAKE) $$jobs CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
 	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$libflags" EXE='$(EXE)' \
-	  FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags"
+	  FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags" exe
 
 # --- the default target: detect, then re-run make on one of the platform targets ------------------------------
 
@@ -549,7 +566,7 @@ all:
 # in a colon-separated PATH is two broken entries.
 windows:
 	@$(JOBS); \
-	toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P`; \
+	toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P || :`; \
 	[ -z "$$toolchain" ] || { PATH="$$toolchain:$$PATH"; export PATH; }; \
 	compiler='$(CC)'; \
 	command -v "$$compiler" >/dev/null 2>&1 || compiler=clang; \
@@ -557,7 +574,7 @@ windows:
 	probe_cc="$$compiler"; probe_flags=''; \
 	dep_cflags='-Itools/deps/include'; dep_ldflags='-Ltools/deps/lib'; $(REQUIRE); \
 	$(FORGE_PROBE); \
-	mode="windowed$$libflags$$forge_flags"; $(MODE); \
+	mode="windowed$$libflags"; $(MODE); \
 	out='$(EXE)'; case "$$out" in *.exe) ;; *) out="$$out.exe" ;; esac; \
 	pobj='$(PLATFORM_OBJ)'; [ -n "$$pobj" ] || pobj=src/platform_win32.o; \
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj=src/audio_win32.o; \
@@ -572,9 +589,9 @@ windows:
 	    echo "make: building without an icon (vanilla's icons are not in assets/)" >&2; \
 	  fi; \
 	fi; \
-	$(MAKE) $$jobs exe CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
+	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
 	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS='$(OSFLAGS)'" $$libflags" EXE="$$out" RES_OBJ="$$res" \
-	  WINDRES='$(WINDRES)' FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags"
+	  WINDRES='$(WINDRES)' FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags" exe
 
 # Linux and FreeBSD: ALSA, and _POSIX_C_SOURCE because glibc hides parts of what the client uses without it.
 linux:
@@ -620,7 +637,7 @@ headless:
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-headless; \
 	case `uname -s` in \
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) \
-	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P`; \
+	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P || :`; \
 	    [ -z "$$toolchain" ] || { PATH="$$toolchain:$$PATH"; export PATH; }; \
 	    compiler='$(CC)'; \
 	    command -v "$$compiler" >/dev/null 2>&1 || compiler=clang; \
@@ -649,8 +666,8 @@ headless:
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj="$$audio_obj"; \
 	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$audio_lib"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
-	$(MAKE) $$jobs exe CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
-	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out"
+	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
+	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out" exe
 
 # --- the dedicated server -------------------------------------------------------------------------------------
 
@@ -675,7 +692,7 @@ server:
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-server; \
 	case `uname -s` in \
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) \
-	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P`; \
+	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P || :`; \
 	    [ -z "$$toolchain" ] || { PATH="$$toolchain:$$PATH"; export PATH; }; \
 	    compiler='$(CC)'; \
 	    command -v "$$compiler" >/dev/null 2>&1 || compiler=clang; \
@@ -699,8 +716,8 @@ server:
 	pobj='$(PLATFORM_OBJ)'; [ -n "$$pobj" ] || pobj='src/platform_headless.o src/gl_null.o'; \
 	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$sys_libs"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
-	$(MAKE) $$jobs exe CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ= \
-	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out"
+	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ= \
+	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out" exe
 
 # The honesty check: whatever the linker actually recorded, not what the recipe above intended. llvm-readobj on
 # Windows, ldd (or objdump -p) on Unix; if neither is there the check says so and does not pretend to pass.
@@ -778,7 +795,7 @@ tty:
 	out='$(EXE)'; [ "$$out" != build/slopcraft ] || out=build/slopcraft-tty; \
 	case `uname -s` in \
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) \
-	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P`; \
+	    toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P || :`; \
 	    [ -z "$$toolchain" ] || { PATH="$$toolchain:$$PATH"; export PATH; }; \
 	    compiler='$(CC)'; \
 	    command -v "$$compiler" >/dev/null 2>&1 || compiler=clang; \
@@ -832,8 +849,8 @@ tty:
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj="$$audio_obj"; \
 	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$gl_libs $$audio_lib"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
-	$(MAKE) $$jobs tty-link CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
-	  PLATFORM_LIBS="$$libs" OSFLAGS="$$osf" EXE="$$out" TTY_MODE="$$mode" TTY_HFLAGS="$$hflags"
+	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
+	  PLATFORM_LIBS="$$libs" OSFLAGS="$$osf" EXE="$$out" TTY_MODE="$$mode" TTY_HFLAGS="$$hflags" tty-link
 
 # The second half of "make tty", and not something to run by hand: the first half worked out the front end and
 # passed it here in macros, exactly as every front end passes its answer to "exe". It is split in two for one
@@ -850,8 +867,8 @@ tty-link:
 	esac; \
 	$(REQUIRE); \
 	mode='$(TTY_MODE)'"$$libflags"; $(MODE); \
-	$(MAKE) $$jobs exe CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ='$(PLATFORM_OBJ)' AUDIO_OBJ='$(AUDIO_OBJ)' \
-	  PLATFORM_LIBS='$(PLATFORM_LIBS) '"$$liblibs" OSFLAGS='$(OSFLAGS) $(TTY_HFLAGS) '"$$libflags" EXE='$(EXE)'
+	$(MAKE) $$jobs CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ='$(PLATFORM_OBJ)' AUDIO_OBJ='$(AUDIO_OBJ)' \
+	  PLATFORM_LIBS='$(PLATFORM_LIBS) '"$$liblibs" OSFLAGS='$(OSFLAGS) $(TTY_HFLAGS) '"$$libflags" EXE='$(EXE)' exe
 
 # --- the DRM/KMS front end ------------------------------------------------------------------------------------
 
@@ -964,8 +981,8 @@ drm:
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj="$$audio_obj"; \
 	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$gl_libs $$audio_lib $$os_libs"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
-	$(MAKE) $$jobs exe CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
-	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out"
+	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
+	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$hflags $$libflags" EXE="$$out" exe
 
 # --- the plain target, and the rules --------------------------------------------------------------------------
 
@@ -1016,10 +1033,10 @@ forge:
 	@if [ -f libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar ] && [ -f tools/mcp/joined.srg ] && \
 	   [ -f tools/forge/forge-1.12.2-14.23.5.2860-universal.jar ] && [ -f tools/forge/forge-1.12.2-14.23.5.2860-sources.jar ]; then \
 	  echo "forge: the vanilla jar, the mappings and Forge's jars are here: building the full shim (java/Makefile, full)"; \
-	  $(MAKE) -C java full full-mods; \
+	  $(MAKE) -f java/Makefile ROOT=. full full-mods; \
 	else \
 	  echo "forge: building the loader-only shim (the full one needs libraries/, tools/mcp and tools/forge: see java/Makefile)"; \
-	  $(MAKE) -C java; \
+	  $(MAKE) -f java/Makefile ROOT=.; \
 	fi
 
 # The test worlds the headless tests open, under build/testgame/saves. Not part of all, and not something the
@@ -1035,7 +1052,9 @@ testworlds:
 # The manual. Not part of all: it needs a TeX installation, which building the client does not. The rules are the
 # manual's own, in docs/manual/Makefile: it prefers latexmk and falls back to running pdflatex twice, and LaTeX's
 # files go to docs/manual/build/. A per-user TeX Live on Windows is often not on PATH, so add it when it is there.
-docs:
+# FORCE because there is a directory called docs: POSIX.1-2017 has no .PHONY, and to a make that follows it, a
+# target that exists and has no prerequisites is up to date, so "make docs" would do nothing at all.
+docs: FORCE
 	@for tex in "$$HOME"/AppData/Local/Programs/texlive/*/bin/windows; do \
 	  [ -d "$$tex" ] && PATH="$$PATH:$$tex"; \
 	done; \
@@ -1076,7 +1095,7 @@ deps-clean:
 # --- the example mods -----------------------------------------------------------------------------------------
 # A mod only exists as far as the player is concerned when it is in their game directory, so this puts the
 # examples there. The Lua ones are copied as directories, exactly as a player would; the Forge one is the jar
-# built by "make forge" (or "make -C java"), and this target says so rather than failing when it is absent,
+# built by "make forge" (or "cd java && make"), and this target says so rather than failing when it is absent,
 # because building it needs a JDK and the Lua half does not.
 #
 #   make example-mods                       into 1.12.2/mods, the default game directory
@@ -1138,6 +1157,9 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/slopcraft
 	rm -f $(DESTDIR)$(MANDIR)/slopcraft.6
 
+# build/testgame is deliberately NOT removed: it holds the worlds the tests open, one of which is a copy out of the
+# user's own saves that only "make testworlds" can put back (tests/testworlds.h). (This used to be two "@#" lines
+# in the recipe, but a strict POSIX make takes a # in a command line as the start of a comment.)
 clean:
 	rm -f $(OBJS)
 	rm -f src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o
@@ -1155,7 +1177,11 @@ clean:
 	rm -f build/.probe.c build/.probe build/.probe.exe
 	rm -f build/.imports
 	rm -f build/testworlds build/testworlds.exe
-	@# build/testgame is deliberately NOT removed: it holds the worlds the tests open, one of which is a copy
-	@# out of the user's own saves that only "make testworlds" can put back (tests/testworlds.h).
 
+# Always out of date, and so is whatever names it as a prerequisite (see docs). The empty command is needed: GNU
+# make counts a target with no rule at all as updated, but POSIX does not say so and pdpmake does not do it.
+FORCE:
+	@:
+
+# .PHONY is POSIX.1-2024; to a POSIX.1-2017 make it is an ordinary target that nothing asks for, so it costs nothing.
 .PHONY: all exe windows linux freebsd openbsd netbsd headless tty tty-link drm server server-check forge example-mods install uninstall clean docs testworlds deps deps-clean

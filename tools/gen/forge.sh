@@ -52,7 +52,8 @@ done
 
 if [ ! -f build/slopcraft-forge.jar ]; then
 	say "JDK $jh - building the Java half of the Forge layer"
-	"$MAKE" -C java >&2 || rm -f build/slopcraft-forge.jar
+	# -f and ROOT=., not -C java: -C is not in POSIX.1-2017 and a strict make rejects it (java/Makefile).
+	"$MAKE" -f java/Makefile ROOT=. >&2 || rm -f build/slopcraft-forge.jar
 fi
 
 if [ ! -f build/slopcraft-forge.jar ]; then

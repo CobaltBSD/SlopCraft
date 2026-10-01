@@ -18,12 +18,32 @@ Behaviour is ported from the decompiled, MCP-named 1.12.2 source (`tools/src-mcp
 Windows, Linux, FreeBSD, OpenBSD and NetBSD:
 
     make                  # produces build/slopcraft (build/slopcraft.exe on Windows)
-    make -j8              # eight jobs; plain make already runs one job per CPU
+    make -j8              # eight jobs; plain make already runs one job per CPU when the make has -j
 
-The `Makefile` is strictly POSIX — no conditionals, no wildcards, no `$(shell)`, none of GNU make's functions — so
-OpenBSD's own `make` builds it, as do GNU make and the mingw32-make bundled with the Windows toolchain. What POSIX
-make cannot do is detect the front end. What it can do is run shell: the default target's recipe looks at `uname`,
-works out the front end and re-runs make on the plain `exe` target with the macros set. Naming a front end
+The `Makefile` is strictly POSIX — no conditionals, no wildcards, no `$(shell)`, none of GNU make's functions, no
+`:=`/`?=`/`+=` and no `make -C` — so OpenBSD's own `make` builds it, as do GNU make and the mingw32-make bundled
+with the Windows toolchain. So do `java/Makefile` and `docs/manual/Makefile`, which the root one runs with
+`make -f java/Makefile ROOT=.` and `cd docs/manual && make`.
+
+Supported makes are GNU make (3.81 or newer), the BSD makes, and any make that follows POSIX.1-2017. The last is
+tested rather than assumed: every target that builds on Windows (`make`, `windows`, `forge` with the full Java shim
+and the test mods, `headless`, `server`, `server-check`, `tty`, `testworlds`, `clean`, and the recursion into
+`java/` and `docs/manual`) has been built with [pdpmake](https://frippery.org/make/), a public-domain make that
+implements the standard and nothing more, in its strictest mode: `PDPMAKE_POSIXLY_CORRECT` set (no extensions)
+and `PDPMAKE_PRAGMAS="posix_2017 target_name"` (the 2017 standard rather than 2024). `target_name` is the one
+liberty taken: POSIX.1-2017 only promises target names made of letters, digits, `.` and `_`, so `src/world.o` and
+`server-check` need it; POSIX.1-2024 allows `/` and `-`, and no make has ever refused them. What strictness means
+for anyone editing the Makefiles: every recipe line runs under `sh -e`, macros go before the target on a `make`
+command line, `#` in a recipe starts a comment, `.PHONY` does not exist in 2017 (a target named like an existing
+file needs a `FORCE` prerequisite — see `docs`), and `$(MAKE)` may be the plain word `make`.
+
+Parallel builds: `-j` is POSIX.1-2024, not 2017. The platform targets ask the make that runs them whether it takes
+`-j` and use one job per CPU when it does; a make that does not (pdpmake in 2017 mode, say) builds one job at a
+time instead of failing. With GNU make or a BSD make the build is therefore parallel with no option at all;
+`make -j8` names the job count instead, and `make -j1` asks for one job at a time.
+
+What POSIX make cannot do is detect the front end. What it can do is run shell: the default target's recipe looks
+at `uname`, works out the front end and re-runs make on the plain `exe` target with the macros set. Naming a front end
 yourself skips the detection:
 
     make windows          # WGL + waveOut
@@ -219,7 +239,7 @@ against the CRC32 the archive carries for it.
 
 OpenBSD is the primary Unix target: X11 and sndio are in base, so no packages are needed. Linux, FreeBSD and
 NetBSD build the same way — ALSA is the default backend outside OpenBSD and NetBSD, and the X11 and GL development
-packages must be installed. Any make will do, GNU or BSD.
+packages must be installed. Any make will do: GNU, BSD, or any other POSIX.1-2017 make.
 
 ### Windows
 
@@ -227,7 +247,8 @@ Git Bash, plus a `make` and a C compiler. The compiler is the bundled llvm-mingw
 Makefile's `windows` target prepends `tools/llvm-mingw-20260908-ucrt-x86_64/bin` to `PATH` itself, so nothing has
 to be set up in the shell, and falls back to a clang or gcc already on `PATH` when that directory is missing.
 
-Git Bash ships no make, so install one once — GNU make 3.81 or newer, and it must support `-j`:
+Git Bash ships no make, so install one once — GNU make 3.81 or newer (a make without `-j` works too, one job at a
+time):
 
     winget install ezwinports.make      # or GnuWin32.Make; scoop install make; choco install make
 
