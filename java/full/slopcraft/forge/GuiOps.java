@@ -24,7 +24,7 @@ public final class GuiOps {
     private static int n;
     private static final List<String> strings = new ArrayList<>();
 
-    static void begin() { on = true; n = 0; strings.clear(); }
+    static void begin() { on = true; n = 0; strings.clear(); slopcraft.forge.client.Draw.activeTexture(33984); }
 
     /** the HUD pass (slopcraft.forge.client.Draw) records GUI drawing too */
     public static void sc_begin() { begin(); }
@@ -56,7 +56,7 @@ public final class GuiOps {
 
     public static boolean recording() { return on; }
 
-    public static void bind(String location) { if (on) put(BIND, str(location)); }
+    public static void bind(String location) { if (on && slopcraft.forge.client.Draw.unit0()) put(BIND, str(location)); }
     public static void color(float r, float g, float b, float a) {
         if (on) put(COLOR, Float.floatToIntBits(r), Float.floatToIntBits(g), Float.floatToIntBits(b), Float.floatToIntBits(a));
     }
@@ -84,7 +84,7 @@ public final class GuiOps {
     }
     public static void blend(boolean enable) { if (on) put(BLEND, enable ? 1 : 0); }
     /** GlStateManager.enable/disableTexture2D: whether a Tessellator batch samples the bound texture */
-    public static void texture(boolean enable) { if (on) put(TEXTURE, enable ? 1 : 0); }
+    public static void texture(boolean enable) { if (on && slopcraft.forge.client.Draw.unit0()) put(TEXTURE, enable ? 1 : 0); }
     public static void rotate(float angle, float x, float y, float z) {
         if (on) put(ROTATE, Float.floatToIntBits(angle), Float.floatToIntBits(x), Float.floatToIntBits(y), Float.floatToIntBits(z));
     }

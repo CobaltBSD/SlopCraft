@@ -9,6 +9,29 @@ import slopcraft.forge.GuiOps;
 import slopcraft.forge.client.Draw;
 
 public class GlStateManager {
+    /* vanilla's caches of GL state that its bodies of the members not written here keep (java/tools/Transplant.java):
+     * its own nested classes, real (their constructors are vanilla's private ones) */
+    private static final java.nio.FloatBuffer BUF_FLOAT_4 = org.lwjgl.BufferUtils.createFloatBuffer(4);
+    private static final BooleanState[] lightState = new BooleanState[8];
+    private static final ColorMaterialState colorMaterialState = sc_new(ColorMaterialState.class);
+    private static final ColorLogicState colorLogicState = sc_new(ColorLogicState.class);
+    private static final TexGenState texGenState = sc_new(TexGenState.class);
+    private static final ClearState clearState = sc_new(ClearState.class);
+    private static final TextureState[] textureState = new TextureState[8];
+    private static int activeTextureUnit;
+    static {
+        for (int i = 0; i < 8; i++) lightState[i] = new BooleanState(16384 + i);
+        for (int i = 0; i < 8; i++) textureState[i] = sc_new(TextureState.class);
+    }
+    private static <T> T sc_new(Class<T> c) {
+        try {
+            java.lang.reflect.Constructor<T> k = c.getDeclaredConstructor();
+            k.setAccessible(true);
+            return k.newInstance();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("GlStateManager: " + c.getName(), e);
+        }
+    }
     public static void color(float colorRed, float colorGreen, float colorBlue, float colorAlpha) {
         if (GuiOps.recording()) GuiOps.color(colorRed, colorGreen, colorBlue, colorAlpha);
         else Draw.color(colorRed, colorGreen, colorBlue, colorAlpha);

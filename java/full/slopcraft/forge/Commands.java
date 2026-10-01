@@ -42,6 +42,15 @@ public final class Commands {
     }
     private static final Map<String, ICommand> ENGINE = new java.util.HashMap<>();
 
+    /** the ICommand standing for a command the engine runs (vanilla's, a Lua mod's), one per name */
+    public static synchronized ICommand engineCommand(String name) {
+        return ENGINE.computeIfAbsent(name.toLowerCase(java.util.Locale.ROOT), EngineCommand::new);
+    }
+    /** a Forge mod's command of that name (or alias), or null */
+    public static ICommand forgeCommand(String name) { return name == null ? null : BY_NAME.get(name); }
+    /** the Forge mods' commands, by name and alias */
+    public static Map<String, ICommand> forgeCommands() { return java.util.Collections.unmodifiableMap(BY_NAME); }
+
     /** The engine is about to run a command line (MOD_EV_COMMAND): Forge's CommandEvent for it, and - for a Forge
      *  mod's command - the command itself, run here (ICommand.execute) instead of by the engine, which does not know
      *  it. True when the engine is not to run it: a handler cancelled it, or it was a Forge command. */

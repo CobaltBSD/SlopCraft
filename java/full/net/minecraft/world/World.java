@@ -72,9 +72,11 @@ public abstract class World implements IBlockAccess {
     }
 
     /** Forge's block snapshots: while captureBlockSnapshots is on, a server World's setBlockState records what each
-     *  block was (capturedBlockSnapshots) and leaves the neighbours unnotified; whoever turned it on (Twilight
-     *  Forest's structures placing a tripwire) runs onBlockAdded and markAndNotifyBlock for each afterwards */
-    public boolean captureBlockSnapshots;
+     *  block was (capturedBlockSnapshots) and leaves the neighbours unnotified, as Forge's World does; whoever turned
+     *  it on runs onBlockAdded / markAndNotifyBlock for each afterwards (ForgeHooks.onPlaceItemIntoWorld once its
+     *  PlaceEvent is decided; Twilight Forest's structures placing a tripwire) */
+    public boolean restoringBlockSnapshots = false;
+    public boolean captureBlockSnapshots = false;
     public java.util.ArrayList<net.minecraftforge.common.util.BlockSnapshot> capturedBlockSnapshots = new java.util.ArrayList<>();
 
     public boolean setBlockState(BlockPos pos, IBlockState newState, int flags) {
@@ -128,6 +130,10 @@ public abstract class World implements IBlockAccess {
     /** the engine runs the entities; a mod iterating this sees none, rather than failing on null */
     public final java.util.List<net.minecraft.entity.Entity> loadedEntityList = new java.util.ArrayList<>();
     public final java.util.List<TileEntity> tickableTileEntities = new java.util.ArrayList<>();
+    /** the engine runs the entities being unloaded too: a mod iterating this sees none (weatherEffects: below) */
+    protected final java.util.List<net.minecraft.entity.Entity> unloadedEntityList = new java.util.ArrayList<>();
+    /** Forge's: the largest entity half-width a mod has (the getEntitiesWithinAABB search margin); a mod raises it */
+    public static double MAX_ENTITY_RADIUS = 2.0D;
 
     public TileEntity getTileEntity(BlockPos pos) {
         if (pos == null || pos.getY() < 0 || pos.getY() > 255) return null;
@@ -566,7 +572,7 @@ public abstract class World implements IBlockAccess {
     public int getHeight(int x, int z) { return slopcraft.forge.Engine.light(this, x, 0, z, 4); }
     public int getHeight() { return 256; }
     public int getActualHeight() { return provider != null && provider.isNether() ? 128 : 256; }
-    public int getSeaLevel() { return slopcraft.forge.Engine.light(this, 0, 0, 0, 7); }
+    public int getSeaLevel() { return sc_seaLevel != Integer.MIN_VALUE ? sc_seaLevel : slopcraft.forge.Engine.light(this, 0, 0, 0, 7); }
     public BlockPos getPrecipitationHeight(BlockPos pos) {
         return new BlockPos(pos.getX(), slopcraft.forge.Engine.light(this, pos.getX(), 0, pos.getZ(), 5), pos.getZ());
     }
@@ -609,6 +615,65 @@ public abstract class World implements IBlockAccess {
 
     /** vanilla's: the day it is now (a mod's seasonal hat, as vanilla's own Halloween pumpkins) */
     public java.util.Calendar getCurrentDate() { return java.util.Calendar.getInstance(); }
+
+    /* ---- vanilla's small questions, over the engine's world */
+    public boolean isOutsideBuildHeight(BlockPos pos) { return pos.getY() < 0 || pos.getY() >= 256; }
+    public boolean isValid(BlockPos pos) {
+        return !isOutsideBuildHeight(pos) && pos.getX() >= -30000000 && pos.getZ() >= -30000000 && pos.getX() < 30000000 && pos.getZ() < 30000000;
+    }
+
+    /** the world's spawn (WorldInfo's: the engine's), and setting it */
+    public BlockPos getSpawnPoint() {
+        net.minecraft.world.storage.WorldInfo i = getWorldInfo();
+        BlockPos p = new BlockPos(i.getSpawnX(), i.getSpawnY(), i.getSpawnZ());
+        if (!getWorldBorder().contains(p)) p = getHeight(new BlockPos(getWorldBorder().getCenterX(), 0.0D, getWorldBorder().getCenterZ()));
+        return p;
+    }
+    public void setSpawnPoint(BlockPos pos) { getWorldInfo().setSpawn(pos); }
+    public void setWorldTime(long time) { getWorldInfo().setWorldTime(time); }
+
+    /** World.seaLevel: the generator's (getSeaLevel) until a mod sets it, as vanilla keeps the field */
+    private int sc_seaLevel = Integer.MIN_VALUE;
+    public void setSeaLevel(int seaLevelIn) { this.sc_seaLevel = seaLevelIn; }
+
+    /** every entity the world has loaded: the engine's, as views */
+    public java.util.List<net.minecraft.entity.Entity> getLoadedEntityList() {
+        java.util.List<net.minecraft.entity.Entity> now = getEntitiesWithinAABB(net.minecraft.entity.Entity.class,
+            new net.minecraft.util.math.AxisAlignedBB(-3.0E7, -4096, -3.0E7, 3.0E7, 4096, 3.0E7), null);
+        loadedEntityList.clear();
+        loadedEntityList.addAll(now);
+        return loadedEntityList;
+    }
+
+    public <T extends net.minecraft.entity.Entity> java.util.List<T> getEntities(Class<? extends T> entityType, com.google.common.base.Predicate<? super T> filter) {
+        java.util.List<T> out = new java.util.ArrayList<>();
+        for (net.minecraft.entity.Entity e : getLoadedEntityList())
+            if (entityType.isAssignableFrom(e.getClass()) && (filter == null || filter.apply(entityType.cast(e)))) out.add(entityType.cast(e));
+        return out;
+    }
+
+    /** the engine works out who is asleep every tick itself (WorldServer's flag): nothing to recount on request */
+    public void updateAllPlayersSleepingFlag() {}
+
+    /** a client world's chunks: the engine's client copies (a server world's provider is WorldServer's) */
+    private net.minecraft.world.chunk.IChunkProvider sc_clientChunks;
+    public net.minecraft.world.chunk.IChunkProvider getChunkProvider() {
+        if (sc_clientChunks == null) {
+            final World w = this;
+            sc_clientChunks = new net.minecraft.world.chunk.IChunkProvider() {
+                private boolean loaded(int x, int z) { return w.isBlockLoaded(new BlockPos((x << 4) + 8, 64, (z << 4) + 8)); }
+                public net.minecraft.world.chunk.Chunk getLoadedChunk(int x, int z) { return loaded(x, z) ? w.getChunk(x, z) : null; }
+                public net.minecraft.world.chunk.Chunk provideChunk(int x, int z) { return w.getChunk(x, z); }
+                public boolean tick() { return false; }
+                public String makeString() { return "MultiplayerChunkCache: the engine's"; }
+                public boolean isChunkGeneratedAt(int x, int z) { return loaded(x, z); }
+            };
+        }
+        return sc_clientChunks;
+    }
+
+    /** the scoreboard: a view of the engine's - the server's on a server world, the client's copy on the client's */
+    public net.minecraft.scoreboard.Scoreboard getScoreboard() { return net.minecraft.scoreboard.Scoreboard.sc_view(isRemote); }
 
     /** the villages are the engine's (src/village.c): a view of them (a client's world has none to show) */
     private net.minecraft.village.VillageCollection sc_villages;

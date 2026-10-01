@@ -15,6 +15,7 @@
  * --classes: one entry per line, a class (net/minecraft/entity/Entity) or a package prefix ending in '/'.
  *         "stubs <class>" is the same here; to ShimGen it says the class is not given vanilla's overrides of its
  *         hand-written superclasses' members (a view the engine runs, such as a boat: only its stubs change).
+ *         "stubs <class> name name ..." transplants only the methods of those names.
  * --deny: "owner name+desc" or "owner name" per line: methods that keep their stub (or their hand-written body).
  *         "inherit owner name" instead: the generated method only calls its superclass's - where vanilla's override
  *         is about the vanilla object's own machinery (EntityPlayerMP.sendMessage and its connection) and the
@@ -40,6 +41,8 @@ public class Transplant {
     static final Map<String, Set<String>> generated = new HashMap<>();   // owner -> name+desc
     static final List<String> classPatterns = new ArrayList<>();
     static final Set<String> deny = new HashSet<>();
+    /* "stubs <class> name ...": the methods of that class that are transplanted (any other keeps its stub) */
+    static final Map<String, Set<String>> ONLY = new HashMap<>();
     static final Set<String> inherit = new HashSet<>();
     static final StringBuilder report = new StringBuilder();
     static int transplanted, addedMethods, addedFields, copiedClasses;
@@ -67,7 +70,12 @@ public class Transplant {
         }
         for (String l : Files.readAllLines(Paths.get(classes), StandardCharsets.UTF_8)) {
             l = l.trim();
-            if (l.startsWith("stubs ")) l = l.substring(6).trim();
+            if (l.startsWith("stubs ")) {
+                String[] w = l.substring(6).trim().split("\\s+");
+                l = w[0];
+                // "stubs <class> name name ...": only those methods of it
+                if (w.length > 1) ONLY.computeIfAbsent(l, k -> new HashSet<>()).addAll(Arrays.asList(w).subList(1, w.length));
+            }
             if (!l.isEmpty() && !l.startsWith("#")) classPatterns.add(l);
         }
         if (denyFile != null)
@@ -95,7 +103,7 @@ public class Transplant {
 
     static boolean matches(String name) {
         String top = name.indexOf('$') > 0 ? name.substring(0, name.indexOf('$')) : name;
-        for (String p : classPatterns) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p)) return true;
+        for (String p : classPatterns) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p) || name.equals(p)) return true;
         return false;
     }
 
@@ -189,6 +197,7 @@ public class Transplant {
                 continue;
             }
             if (!renamed && (deny.contains(name + " " + key) || deny.contains(name + " " + cm.name))) continue;
+            if (!renamed && ONLY.containsKey(name) && !ONLY.get(name).contains(cm.name)) continue;
             MethodNode rm = j.realMethods.get(realKey);
             if (renamed && rm == null) { j.log.append("  NO-VANILLA ").append(key).append('\n'); continue; }
             if (rm == null || (rm.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) continue;

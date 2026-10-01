@@ -17,6 +17,8 @@ const Texture *tex_get(const char *path);
 void    tex_bind(const char *path);
 uint8_t *tex_pixels(const char *path, int *w, int *h);
 void    tex_reload_all(void);   /* resource packs changed: reload every cached texture in place */
+/* a texture of given RGBA pixels under path (a mod's DynamicTexture): made, or replaced in place */
+void    tex_set_pixels(const char *path, const uint8_t *rgba, int w, int h);
 int     assets_generation(void);   /* assets.c: changes with the resource pack stack (private caches rebuild) */
 
 #endif

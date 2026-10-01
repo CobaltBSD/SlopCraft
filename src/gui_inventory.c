@@ -1163,6 +1163,9 @@ static const char *const TAB_LABELS[12] = {"buildingBlocks", "decorations", "red
                                            "misc", "food", "tools", "combat", "brewing", "inventory"};
 
 static int g_selected_tab = TAB_BUILDING;
+
+/* GuiContainerCreative.getSelectedTabIndex: the tab the creative screen shows (it is remembered while it is shut) */
+int gui_creative_selected_tab(void) { return g_selected_tab; }
 static ItemStack g_basic_inv[45];
 
 /* ---- mods in the creative menu ------------------------------------------------------------------------------

@@ -21,6 +21,15 @@ public abstract class AbstractTexture implements ITextureObject {
     /** GlStateManager.bindTexture(id): the resource of a texture's made-up GL id, or null */
     public static String sc_nameOf(int id) { return NAMES.get(id); }
 
+    /** a new made-up GL id (TextureUtil.glGenTextures), named name or "minecraft:dynamic/gl_<id>": an engine texture
+     *  of the mod's own pixels */
+    public static int sc_newId(String name) {
+        int id = NEXT.getAndIncrement();
+        NAMES.put(id, name != null ? name : "minecraft:dynamic/gl_" + Integer.toHexString(id));
+        return id;
+    }
+    public static void sc_forget(int id) { NAMES.remove(id); }
+
     public AbstractTexture() {}
 
     public void setBlurMipmapDirect(boolean blurIn, boolean mipmapIn) { blur = blurIn; mipmap = mipmapIn; }

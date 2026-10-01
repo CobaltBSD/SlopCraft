@@ -52,4 +52,39 @@ public class DimensionManager {
     public static net.minecraft.world.WorldServer getWorld(int id) {
         return DIMENSIONS.containsKey(id) ? (net.minecraft.world.WorldServer) slopcraft.forge.Peers.world(id, false) : null;
     }
+
+    /** the server's loaded worlds (the engine's open dimensions) */
+    public static net.minecraft.world.WorldServer[] getWorlds() {
+        int[] dims = slopcraft.forge.Engine.serverDims();
+        java.util.List<net.minecraft.world.WorldServer> l = new java.util.ArrayList<>();
+        for (int i = 0; dims != null && i < dims.length; i++) {
+            net.minecraft.world.WorldServer w = getWorld(dims[i]);
+            if (w != null) l.add(w);
+        }
+        return l.toArray(new net.minecraft.world.WorldServer[0]);
+    }
+
+    /** a loaded dimension's WorldProvider (vanilla's: null for one not loaded) */
+    public static net.minecraft.world.WorldProvider getProvider(int dim) {
+        int[] dims = slopcraft.forge.Engine.serverDims();
+        for (int i = 0; dims != null && i < dims.length; i++) if (dims[i] == dim) { net.minecraft.world.WorldServer w = getWorld(dim); return w == null ? null : w.provider; }
+        return null;
+    }
+
+    /** a new WorldProvider of the dimension's type, set to that dimension */
+    public static net.minecraft.world.WorldProvider createProviderFor(int dim) {
+        try {
+            DimensionType type = getProviderType(dim);
+            net.minecraft.world.WorldProvider p = type.createDimension();
+            p.setDimension(dim);
+            return p;
+        } catch (Exception e) {
+            throw new RuntimeException(String.format("An error occurred trying to create an instance of WorldProvider %d (%s)", dim, e.getMessage()), e);
+        }
+    }
+
+    /** every registered dimension of that type */
+    public static int[] getDimensions(DimensionType type) {
+        return DIMENSIONS.entrySet().stream().filter(e -> e.getValue() == type).mapToInt(Map.Entry::getKey).sorted().toArray();
+    }
 }

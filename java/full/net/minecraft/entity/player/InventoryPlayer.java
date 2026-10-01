@@ -185,4 +185,24 @@ public class InventoryPlayer implements net.minecraft.inventory.IInventory {
     public String getName() { return "container.inventory"; }
     public boolean hasCustomName() { return false; }
     public net.minecraft.util.text.ITextComponent getDisplayName() { return new net.minecraft.util.text.TextComponentTranslation(this.getName()); }
+
+    /** vanilla's (/clear's): the matching stacks counted, and up to removeCount of them taken (every one when it is
+     *  negative, none when 0); each changed slot written back to the engine's */
+    public int clearMatchingItems(net.minecraft.item.Item itemIn, int metadataIn, int removeCount, net.minecraft.nbt.NBTTagCompound itemNBT) {
+        int i = 0;
+        for (int j = 0; j < this.getSizeInventory(); ++j) {
+            ItemStack s = this.getStackInSlot(j);
+            if (s.isEmpty() || (itemIn != null && s.getItem() != itemIn) || (metadataIn > -1 && s.getMetadata() != metadataIn)
+                || (itemNBT != null && !net.minecraft.nbt.NBTUtil.areNBTEquals(itemNBT, s.getTagCompound(), true))) continue;
+            int k = removeCount <= 0 ? s.getCount() : Math.min(removeCount - i, s.getCount());
+            i += k;
+            if (removeCount != 0) {
+                s = s.copy();
+                s.shrink(k);
+                this.setInventorySlotContents(j, s.isEmpty() ? ItemStack.EMPTY : s);
+                if (removeCount > 0 && i >= removeCount) return i;
+            }
+        }
+        return i;
+    }
 }

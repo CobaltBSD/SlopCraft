@@ -5216,6 +5216,18 @@ static Cmd g_ext[MAX_EXT_COMMANDS];
 static int g_ext_count;
 #define ALL_COMMAND_MAX (COMMAND_COUNT + MAX_EXT_COMMANDS)
 
+/* ServerCommandManager.getCommands' keys: every command's name and aliases, registration order */
+int commands_names(const char **names, const char **alias1, const char **alias2, int max) {
+    int n = 0;
+    for (int i = 0; i < COMMAND_COUNT && n < max; i++, n++) {
+        names[n] = COMMANDS[i].name; alias1[n] = COMMANDS[i].alias1; alias2[n] = COMMANDS[i].alias2;
+    }
+    for (int i = 0; i < g_ext_count && n < max; i++, n++) {
+        names[n] = g_ext[i].name; alias1[n] = g_ext[i].alias1; alias2[n] = g_ext[i].alias2;
+    }
+    return n;
+}
+
 void commands_register_ext(const CmdExt *list, int n) {
     for (int i = 0; i < n; i++) {
         if (g_ext_count >= MAX_EXT_COMMANDS) { log_warn("commands: no room for /%s", list[i].name); return; }
@@ -5625,6 +5637,27 @@ int commands_execute_as(Game *g, Entity *sender, double x, double y, double z, c
     s.bx = floor_i(x); s.by = floor_i(y); s.bz = floor_i(z);
     s.feedback = feedback;
     s.perm = 2;
+    int n = run_line(&s, line);
+    g_last_success = n;
+    memcpy(g_last_stats, s.stats, sizeof g_last_stats);
+    sb_sync_client();
+    return n;
+}
+
+/* the same in a world the caller names (a Forge mod's ICommandManager.executeCommand on the server's world), with
+ * the sender's own permission level when it is a player (perm < 0) */
+int commands_execute_in(Game *g, World *w, Entity *sender, double x, double y, double z, const char *line, int perm, int feedback) {
+    if (!g || !w || !line) return 0;
+    commands_init();
+    Sender s;
+    memset(&s, 0, sizeof s);
+    s.g = g;
+    s.w = w;
+    s.entity = sender;
+    s.pos.x = x; s.pos.y = y; s.pos.z = z;
+    s.bx = floor_i(x); s.by = floor_i(y); s.bz = floor_i(z);
+    s.feedback = feedback;
+    s.perm = perm >= 0 ? perm : 4;
     int n = run_line(&s, line);
     g_last_success = n;
     memcpy(g_last_stats, s.stats, sizeof g_last_stats);

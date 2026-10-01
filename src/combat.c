@@ -285,15 +285,8 @@ void entity_display_name(Entity *e, char *out, size_t n) {
     if (e->custom_name && e->custom_name[0]) { team_name(e, e->custom_name, out, n); return; }
     if (entity_is_type(e, "villager")) {
         /* EntityVillager.getDisplayName: the career name */
-        static const char *const CAREERS[6][4] = {
-            {"farmer", "fisherman", "shepherd", "fletcher"}, {"librarian", "cartographer", NULL, NULL}, {"cleric", NULL, NULL, NULL},
-            {"armor", "weapon", "tool", NULL}, {"butcher", "leather", NULL, NULL}, {"nitwit", NULL, NULL, NULL}};
         int prof = entity_get_int(e, "villager.profession", 0), career = entity_get_int(e, "villager.career", 0);
-        const char *c = NULL;
-        if (prof >= 0 && prof < 6) {
-            if (prof == 2 || prof == 5) c = CAREERS[prof][0];
-            else if (career >= 1 && career <= 4) c = CAREERS[prof][career - 1];
-        }
+        const char *c = villager_career_name(prof, career);   /* vanilla's careers, or a Forge mod profession's */
         char key[64];
         if (c) {
             /* the career component takes the team colour as its style (commands agent) */

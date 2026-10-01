@@ -42,6 +42,53 @@ public abstract class MinecraftServer implements net.minecraft.command.ICommandS
 
     public net.minecraft.world.World getEntityWorld() { return getWorld(0); }
 
+    /** the server's commands: a view of the engine's dispatcher (ServerCommandManager) */
+    private net.minecraft.command.ServerCommandManager sc_commands;
+    public synchronized net.minecraft.command.ICommandManager getCommandManager() {
+        if (sc_commands == null) sc_commands = new net.minecraft.command.ServerCommandManager(this);
+        return sc_commands;
+    }
+
+    /** vanilla's FunctionManager over the world's data/functions (an advancement reward's function, a mod's own):
+     *  its lines run through getCommandManager, so by the engine. The engine runs the gameLoopFunction itself. */
+    private net.minecraft.advancements.FunctionManager sc_functions;
+    public synchronized net.minecraft.advancements.FunctionManager getFunctionManager() {
+        if (sc_functions == null) {
+            java.io.File dir = Engine.worldDir(0);
+            sc_functions = new net.minecraft.advancements.FunctionManager(dir == null ? null : new java.io.File(new java.io.File(dir, "data"), "functions"), this);
+        }
+        return sc_functions;
+    }
+
+    /* ---- the single player server: offline (the engine's players have their offline UUIDs), the owner's, local */
+    public boolean isServerInOnlineMode() { return false; }
+    public boolean getAllowNether() { return true; }
+    public boolean isServerStopped() { return !isServerRunning(); }
+    public boolean isAnvilFileSet() { return false; }
+    public java.io.File getDataDirectory() { return new java.io.File(System.getProperty("slopcraft.gameDir", ".")); }
+    /** single player protects no spawn area (vanilla's IntegratedServer: spawn protection is a dedicated server's) */
+    public boolean isBlockProtected(net.minecraft.world.World worldIn, net.minecraft.util.math.BlockPos pos, net.minecraft.entity.player.EntityPlayer playerIn) { return false; }
+    public int getSpawnRadius(WorldServer worldIn) { return worldIn != null ? worldIn.getGameRules().getInt("spawnRadius") : 10; }
+    public String[] getOnlinePlayerNames() { return getPlayerList().getOnlinePlayerNames(); }
+    public net.minecraft.advancements.AdvancementManager getAdvancementManager() { return slopcraft.forge.Advancements.manager(); }
+
+    /** vanilla's PlayerProfileCache over usercache.json, offline: a name it has not seen is its offline profile, as
+     *  PlayerProfileCache.lookupProfile answers when the server is not in online mode (no Mojang lookups) */
+    private net.minecraft.server.management.PlayerProfileCache sc_profiles;
+    public synchronized net.minecraft.server.management.PlayerProfileCache getPlayerProfileCache() {
+        if (sc_profiles == null) {
+            net.minecraft.server.management.PlayerProfileCache.setOnlineMode(false);
+            sc_profiles = new net.minecraft.server.management.PlayerProfileCache(getGameProfileRepository(), new java.io.File(getDataDirectory(), "usercache.json"));
+        }
+        return sc_profiles;
+    }
+    /** offline: every name is answered with its offline profile, nothing is asked of Mojang */
+    public com.mojang.authlib.GameProfileRepository getGameProfileRepository() {
+        return (names, agent, callback) -> {
+            for (String n : names) callback.onProfileLookupSucceeded(new com.mojang.authlib.GameProfile(net.minecraft.entity.player.EntityPlayer.getOfflineUUID(n), n));
+        };
+    }
+
     /** vanilla's: the entity of that UUID in any of the server's worlds (CommandBase.getEntity's UUID argument) */
     public net.minecraft.entity.Entity getEntityFromUuid(java.util.UUID uuid) {
         int[] dims = Engine.serverDims();

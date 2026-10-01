@@ -115,7 +115,12 @@ static const char *zombie_villager_texture(LivingRenderer *r, Entity *e) {
     case 2: return "textures/entity/zombie_villager/zombie_priest.png";
     case 3: return "textures/entity/zombie_villager/zombie_smith.png";
     case 4: return "textures/entity/zombie_villager/zombie_butcher.png";
-    default: return "textures/entity/zombie_villager/zombie_villager.png";
+    default: {
+        /* a Forge mod's profession: the zombie skin its VillagerProfession names */
+        int p = ent_int(e, "zombie.villager_profession", -1);
+        const char *s = p >= 6 && g_villager_mod_hooks && g_villager_mod_hooks->zombie_skin ? g_villager_mod_hooks->zombie_skin(p) : NULL;
+        return s ? s : "textures/entity/zombie_villager/zombie_villager.png";
+    }
     }
 }
 

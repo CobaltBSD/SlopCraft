@@ -60,8 +60,28 @@ public class RenderManager {
         return (Render<T>) r;
     }
 
+    @SuppressWarnings("unchecked")
     public <T extends Entity> Render<T> getEntityRenderObject(Entity entityIn) {
+        if (entityIn instanceof net.minecraft.client.entity.AbstractClientPlayer) {
+            String type = ((net.minecraft.client.entity.AbstractClientPlayer) entityIn).getSkinType();
+            RenderPlayer r = this.getSkinMap().get(type);
+            return (Render<T>) (r != null ? r : this.getSkinMap().get("default"));
+        }
         return entityIn == null ? null : this.getEntityClassRenderObject(entityIn.getClass());
+    }
+
+    /* vanilla's player renderers by skin type, made when first asked for (a mod adds its layers to them) */
+    private Map<String, RenderPlayer> skinMap;
+
+    public Map<String, RenderPlayer> getSkinMap() {
+        if (this.skinMap == null) {
+            Map<String, RenderPlayer> m = com.google.common.collect.Maps.newHashMap();
+            RenderPlayer steve = new RenderPlayer(this);
+            m.put("default", steve);
+            m.put("slim", new RenderPlayer(this, true));
+            this.skinMap = m;
+        }
+        return this.skinMap;
     }
 
     public void cacheActiveRenderInfo(World worldIn, FontRenderer textRendererIn, Entity livingPlayerIn, Entity pointedEntityIn,

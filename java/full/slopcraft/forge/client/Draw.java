@@ -28,7 +28,9 @@ public final class Draw {
     public static final int PUSH = 1, POP = 2, TRANSLATE = 3, ROTATE = 4, SCALE = 5, MULT_MATRIX = 6, COLOR = 7, BIND = 8,
         ENABLE = 9, DISABLE = 10, DEPTH_MASK = 11, BLEND_FUNC = 12, LINE_WIDTH = 13, ALPHA_FUNC = 14, SHADE = 15,
         DEPTH_FUNC = 16, POLYGON_OFFSET = 17, DRAW = 18, TEXT = 19, ITEM = 20, BLOCK = 21, MATRIX_MODE = 22,
-        LOAD_IDENTITY = 23, SKULL = 24, FOG = 25, CULL_FACE = 26;
+        LOAD_IDENTITY = 23, SKULL = 24, FOG = 25, CULL_FACE = 26, TEX_ENV = 27, TEX_ENV_COLOR = 28, FOGI = 29,
+        PUSH_ATTRIB = 30, POP_ATTRIB = 31, LOAD_MATRIX = 32, CLEAR = 33, BLEND_COLOR = 34, BLEND_EQUATION = 35, FOGF = 36,
+        FOGV = 37;
     public static final int CAP_BLEND = 1, CAP_TEXTURE = 2, CAP_DEPTH = 3, CAP_CULL = 4, CAP_LIGHTING = 5, CAP_ALPHA = 6,
         CAP_FOG = 7, CAP_RESCALE_NORMAL = 8, CAP_POLYGON_OFFSET = 9, CAP_COLOR_MATERIAL = 10;
     public static final int VF_TEX = 1, VF_COLOR = 2, VF_LIGHT = 4, VF_NORMAL = 8;
@@ -36,6 +38,8 @@ public final class Draw {
 
     static volatile boolean wired;
     static native double[] nViewPos(float partial);
+    /** glGetFloatv(pname) of the engine's GL as it stands (the client thread, a context current): 16 values */
+    static native float[] nGetFloat(int pname);
 
     private static boolean on;
     private static int[] ops = new int[1024];
@@ -64,16 +68,137 @@ public final class Draw {
     }
 
     /* ---- the recording calls (GlStateManager, BufferBuilder, TextureManager, FontRenderer route here) */
-    public static void push() { if (on) op(PUSH); }
-    public static void pop() { if (on) op(POP); }
-    public static void translate(float x, float y, float z) { if (on) { op(TRANSLATE); fl(x, y, z); } }
-    public static void rotate(float a, float x, float y, float z) { if (on) { op(ROTATE); fl(a, x, y, z); } }
-    public static void scale(float x, float y, float z) { if (on) { op(SCALE); fl(x, y, z); } }
-    public static void multMatrix(float[] m16) { if (on && m16 != null && m16.length >= 16) { op(MULT_MATRIX); fl(java.util.Arrays.copyOf(m16, 16)); } }
+    public static void push() { if (on) { op(PUSH); track(PUSH, null); } }
+    public static void pop() { if (on) { op(POP); track(POP, null); } }
+    public static void translate(float x, float y, float z) { if (on) { op(TRANSLATE); fl(x, y, z); track(TRANSLATE, new float[] {x, y, z}); } }
+    public static void rotate(float a, float x, float y, float z) { if (on) { op(ROTATE); fl(a, x, y, z); track(ROTATE, new float[] {a, x, y, z}); } }
+    public static void scale(float x, float y, float z) { if (on) { op(SCALE); fl(x, y, z); track(SCALE, new float[] {x, y, z}); } }
+    /** glOrtho / glFrustum: the current matrix times the projection they make (as GL multiplies it) */
+    public static void ortho(double l, double r, double b, double t, double n, double f) {
+        multMatrix(new float[] {(float) (2 / (r - l)), 0, 0, 0, 0, (float) (2 / (t - b)), 0, 0, 0, 0, (float) (-2 / (f - n)), 0,
+                                (float) (-(r + l) / (r - l)), (float) (-(t + b) / (t - b)), (float) (-(f + n) / (f - n)), 1});
+    }
+    public static void frustum(double l, double r, double b, double t, double n, double f) {
+        multMatrix(new float[] {(float) (2 * n / (r - l)), 0, 0, 0, 0, (float) (2 * n / (t - b)), 0, 0,
+                                (float) ((r + l) / (r - l)), (float) ((t + b) / (t - b)), (float) (-(f + n) / (f - n)), -1,
+                                0, 0, (float) (-2 * f * n / (f - n)), 0});
+    }
+    public static void multMatrix(float[] m16) {
+        if (on && m16 != null && m16.length >= 16) { float[] m = java.util.Arrays.copyOf(m16, 16); op(MULT_MATRIX); fl(m); track(MULT_MATRIX, m); }
+    }
     public static void color(float r, float g, float b, float a) { if (on) { op(COLOR); fl(r, g, b, a); } }
-    public static void bind(String location) { if (on) op(BIND, str(location)); }
-    public static void enable(int cap) { if (on) op(ENABLE, cap); }
-    public static void disable(int cap) { if (on) op(DISABLE, cap); }
+    public static void bind(String location) { if (on && unit0()) op(BIND, str(location)); }
+    public static void enable(int cap) { if (on && (cap != CAP_TEXTURE || unit0())) op(ENABLE, cap); }
+    public static void disable(int cap) { if (on && (cap != CAP_TEXTURE || unit0())) op(DISABLE, cap); }
+
+    /* ---- the texture unit (GL13.glActiveTexture, OpenGlHelper.setActiveTexture): the replay draws with unit 0; the
+     * second unit is the engine's light map, which it sets itself, so what a mod does there (vanilla's
+     * disableLightmap / enableLightmap: the unit's texturing and binding) is the engine's light, not drawing */
+    private static int activeUnit = 33984;                 // GL_TEXTURE0
+    public static void activeTexture(int unit) { activeUnit = unit; }
+    public static boolean unit0() { return activeUnit == 33984; }
+
+    /* ---- state the replay sets (mods_draw.c): the texture environment, fog parameters, the attribute stack, cull
+     * face, a loaded matrix, clears, the blend colour and equation */
+    public static void texEnv(int target, int pname, int param) { if (on && unit0()) op(TEX_ENV, target, pname, param); }
+    public static void texEnvColor(int target, int pname, java.nio.FloatBuffer b) {
+        if (!on || !unit0() || b == null || b.remaining() < 4) return;
+        int at = b.position();
+        op(TEX_ENV_COLOR, target, pname);
+        fl(b.get(at), b.get(at + 1), b.get(at + 2), b.get(at + 3));
+    }
+    public static void fogi(int pname, int param) { if (on) op(FOGI, pname, param); else Sky.fogi(pname, param); }
+    public static void fogf(int pname, float param) { if (on) { op(FOGF, pname); fl(param); } }
+    public static void fogv(int pname, java.nio.FloatBuffer b) {
+        if (!on || b == null || b.remaining() < 1) return;
+        int at = b.position(), n = Math.min(4, b.remaining());
+        op(FOGV, pname);
+        fl(b.get(at), n > 1 ? b.get(at + 1) : 0.0F, n > 2 ? b.get(at + 2) : 0.0F, n > 3 ? b.get(at + 3) : 0.0F);
+    }
+    public static void pushAttrib(int mask) { if (on) op(PUSH_ATTRIB, mask); }
+    public static void popAttrib() { if (on) op(POP_ATTRIB); }
+    public static void clear(int mask) { if (on) op(CLEAR, mask); }
+    public static void blendColor(float r, float g, float b, float a) { if (on) { op(BLEND_COLOR); fl(r, g, b, a); } }
+    public static void blendEquation(int mode) { if (on) op(BLEND_EQUATION, mode); }
+    public static void loadMatrix(java.nio.FloatBuffer b) {
+        if (!on || b == null || b.remaining() < 16) return;
+        float[] m = new float[16];
+        for (int i = 0; i < 16; i++) m[i] = b.get(b.position() + i);
+        op(LOAD_MATRIX);
+        fl(m);
+        track(LOAD_MATRIX, m);
+    }
+
+    /* ---- glGetFloat: the modelview a recording has made so far - the engine's at the start of the replay (the
+     * camera, or the tile entity's or item's place) times what the recording did since - and anything else as the
+     * engine's GL has it */
+    private static float[] mv = identity();
+    private static boolean mvAbsolute;                     // after a loaded matrix: mv is the whole modelview
+    private static final java.util.ArrayDeque<Object[]> MV_STACK = new java.util.ArrayDeque<>();
+    private static int matrixMode = 5888;                  // GL_MODELVIEW
+
+    static float[] identity() { float[] m = new float[16]; m[0] = m[5] = m[10] = m[15] = 1.0F; return m; }
+
+    /** a * b, column-major (GL's) */
+    static float[] mul(float[] a, float[] b) {
+        float[] r = new float[16];
+        for (int c = 0; c < 4; c++)
+            for (int row = 0; row < 4; row++) {
+                float v = 0.0F;
+                for (int k = 0; k < 4; k++) v += a[k * 4 + row] * b[c * 4 + k];
+                r[c * 4 + row] = v;
+            }
+        return r;
+    }
+
+    private static void resetTracking() { mv = identity(); mvAbsolute = false; MV_STACK.clear(); matrixMode = 5888; activeUnit = 33984; }
+
+    /** the modelview tracking of one recorded matrix op (texture-matrix ops leave it alone) */
+    private static void track(int code, float[] a) {
+        if (code == MATRIX_MODE) { matrixMode = (int) a[0]; return; }
+        if (matrixMode != 5888) return;
+        switch (code) {
+            case PUSH: if (MV_STACK.size() < 64) MV_STACK.push(new Object[] {mv.clone(), mvAbsolute}); break;
+            case POP: if (!MV_STACK.isEmpty()) { Object[] t = MV_STACK.pop(); mv = (float[]) t[0]; mvAbsolute = (Boolean) t[1]; } break;
+            case TRANSLATE: { float[] t = identity(); t[12] = a[0]; t[13] = a[1]; t[14] = a[2]; mv = mul(mv, t); break; }
+            case SCALE: { float[] t = identity(); t[0] = a[0]; t[5] = a[1]; t[10] = a[2]; mv = mul(mv, t); break; }
+            case ROTATE: {
+                double len = Math.sqrt(a[1] * a[1] + a[2] * a[2] + a[3] * a[3]);
+                if (len == 0.0) break;
+                float x = (float) (a[1] / len), y = (float) (a[2] / len), z = (float) (a[3] / len);
+                float c = (float) Math.cos(Math.toRadians(a[0])), s = (float) Math.sin(Math.toRadians(a[0])), ic = 1.0F - c;
+                float[] t = {x * x * ic + c, y * x * ic + z * s, x * z * ic - y * s, 0,
+                             x * y * ic - z * s, y * y * ic + c, y * z * ic + x * s, 0,
+                             x * z * ic + y * s, y * z * ic - x * s, z * z * ic + c, 0,
+                             0, 0, 0, 1};
+                mv = mul(mv, t);
+                break;
+            }
+            case MULT_MATRIX: mv = mul(mv, a); break;
+            case LOAD_MATRIX: mv = a.clone(); mvAbsolute = true; break;
+            default: break;
+        }
+    }
+
+    /** glGetFloatv into the buffer at its position (LWJGL's way: the position stays) */
+    public static void getFloat(int pname, java.nio.FloatBuffer b) {
+        float[] v;
+        if (pname == 2982 && on) v = mvAbsolute ? mv : mul(engineFloat(2982), mv);   // GL_MODELVIEW_MATRIX
+        else v = engineFloat(pname);
+        if (b == null) return;
+        for (int i = 0; i < v.length && b.position() + i < b.limit(); i++) b.put(b.position() + i, v[i]);
+    }
+    public static float getFloat1(int pname) { float[] v = new float[16]; getFloat(pname, java.nio.FloatBuffer.wrap(v)); return v[0]; }
+
+    private static float[] engineFloat(int pname) {
+        float[] v = null;
+        try { if (wired) v = nGetFloat(pname); } catch (Throwable t) { v = null; }
+        if (v == null) v = pname == 2982 || pname == 2983 || pname == 2984 ? identity() : new float[16];
+        return v;
+    }
+
+    /** glGetString: what the layer's GL is (GLInfo: the engine's context, as far as the recording carries it) */
+    public static String glString(int name) { return GLInfo.string(name); }
     public static void depthMask(boolean b) { if (on) op(DEPTH_MASK, b ? 1 : 0); }
     public static void blendFunc(int src, int dst) { if (on) op(BLEND_FUNC, src, dst); }
     public static void lineWidth(float w) { if (on) { op(LINE_WIDTH); fl(w); } }
@@ -92,7 +217,7 @@ public final class Draw {
     public static void item(int engineId, int damage, int xf) { if (on && engineId > 0) op(ITEM, engineId, damage, xf); }
 
     /** GlStateManager.matrixMode: GL_MODELVIEW (5888) or GL_TEXTURE (5890) - an enchantment glint scrolls the latter */
-    public static void matrixMode(int mode) { if (on) op(MATRIX_MODE, mode); }
+    public static void matrixMode(int mode) { if (on) { op(MATRIX_MODE, mode); track(MATRIX_MODE, new float[] {mode}); } }
     public static void loadIdentity() { if (on) op(LOAD_IDENTITY); }
 
     /** TileEntitySkullRenderer.renderSkull: the engine's skull model (a head a mob wears, LayerCustomHead) */
@@ -104,7 +229,7 @@ public final class Draw {
     public static void fog(int mode, float start, float end, float density) { if (on) { op(FOG, mode); fl(start, end, density); } }
 
     /** BlockRendererDispatcher.renderBlockBrightness: the engine draws its model of the state at the current matrix */
-    public static void block(int id, int meta, float brightness) { if (on && id > 0) { op(BLOCK, id, meta); fl(brightness); } }
+    public static void block(int id, int meta, float brightness) { if (on && id > 0) { op(BLOCK, id, meta); fl(brightness); track(ROTATE, new float[] {90.0F, 0.0F, 1.0F, 0.0F}); } }
 
     /** a batch of vertices: mode is GL's (0 points .. 7 quads), fmt the VF_* layout, data n vertices of it */
     public static void vertices(int mode, int fmt, int n, float[] data, int count) {
@@ -120,7 +245,8 @@ public final class Draw {
      * vanilla ModelBase - a chest's lid, a boat - draws through here. */
 
     /** the int arguments each op carries (the floats follow in f in the same order) */
-    private static final int[] ARGS = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 1, 1, 0, 3, 3, 3, 2, 1, 0, 2, 1, 1};
+    private static final int[] ARGS = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 1, 1, 0, 3, 3, 3, 2, 1, 0, 2, 1, 1, 3, 2, 2, 1, 0, 0,
+                                       1, 0, 1, 1, 1};
 
     private static final class DisplayList { int[] ops; float[] f; String[] strings; }
     private static final java.util.Map<Integer, DisplayList> LISTS = new java.util.HashMap<>();
@@ -135,8 +261,15 @@ public final class Draw {
 
     public static void deleteLists(int list, int range) { for (int i = 0; i < range; i++) LISTS.remove(list + i); }
 
+    private static int vertexFloats(int fmt) {
+        return 3 + ((fmt & VF_TEX) != 0 ? 2 : 0) + ((fmt & VF_COLOR) != 0 ? 4 : 0) + ((fmt & VF_LIGHT) != 0 ? 2 : 0) + ((fmt & VF_NORMAL) != 0 ? 3 : 0);
+    }
+
+    private static float[] savedMv; private static boolean savedMvAbs; private static java.util.ArrayDeque<Object[]> savedMvStack;
+
     public static void newList(int list, int mode) {
         if (compiling >= 0) endList();
+        savedMv = mv; savedMvAbs = mvAbsolute; savedMvStack = new java.util.ArrayDeque<>(MV_STACK);
         savedOps = ops; savedF = f; savedNops = nops; savedNf = nf; savedStrings = new ArrayList<>(strings); savedOn = on;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
         on = true;
@@ -157,6 +290,8 @@ public final class Draw {
         strings.clear(); strings.addAll(savedStrings);
         on = savedOn;
         savedOps = null; savedF = null; savedStrings = null;
+        mv = savedMv == null ? mv : savedMv; mvAbsolute = savedMvAbs;
+        if (savedMvStack != null) { MV_STACK.clear(); MV_STACK.addAll(savedMvStack); }
         if (compileMode == 4865) callList(list);   // GL_COMPILE_AND_EXECUTE
     }
 
@@ -167,9 +302,16 @@ public final class Draw {
         for (String s : d.strings) strings.add(s);
         int start = nops;
         op(d.ops);
+        int fi = 0;
         for (int i = start; i < nops; ) {
             int code = ops[i];
             if (code == BIND || code == TEXT) ops[i + 1] += base;
+            int nfl = code == DRAW ? ops[i + 3] * vertexFloats(ops[i + 2]) : code >= 0 && code < FLOATS.length ? Math.max(0, FLOATS[code]) : 0;
+            if (code == PUSH || code == POP) track(code, null);
+            else if (code == MATRIX_MODE) track(code, new float[] {ops[i + 1]});
+            else if ((code == TRANSLATE || code == ROTATE || code == SCALE || code == MULT_MATRIX || code == LOAD_MATRIX) && fi + nfl <= d.f.length)
+                track(code, java.util.Arrays.copyOfRange(d.f, fi, fi + nfl));
+            fi += nfl;
             i += 1 + (code >= 0 && code < ARGS.length ? ARGS[code] : 0);
         }
         fl(d.f);
@@ -180,6 +322,7 @@ public final class Draw {
         int[] savedOps = ops; float[] savedF = f; int sn = nops, sf = nf; List<String> ss = new ArrayList<>(strings); boolean son = on;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
         on = true;
+        resetTracking();
         try { r.run(); }
         finally {
             on = son;
@@ -210,6 +353,7 @@ public final class Draw {
         int[] savedOps = ops; float[] savedF = f; int sn = nops, sf = nf; List<String> ss = new ArrayList<>(strings); boolean son = on;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
         on = true;
+        resetTracking();
         net.minecraft.item.ItemStack s = null;
         try {
             s = slopcraft.forge.Bridge.stackFromNbt(stack);
@@ -259,6 +403,7 @@ public final class Draw {
         on = true;
         nops = nf = 0;
         strings.clear();
+        resetTracking();
         try {
             if (pass == PASS_TILES) tiles(partial);
             else world(partial);
@@ -277,8 +422,10 @@ public final class Draw {
     private static int dumped;
     private static final String[] NAMES = {"?", "PUSH", "POP", "TRANSLATE", "ROTATE", "SCALE", "MULT_MATRIX", "COLOR", "BIND", "ENABLE",
         "DISABLE", "DEPTH_MASK", "BLEND_FUNC", "LINE_WIDTH", "ALPHA_FUNC", "SHADE", "DEPTH_FUNC", "POLYGON_OFFSET", "DRAW", "TEXT", "ITEM",
-        "BLOCK", "MATRIX_MODE", "LOAD_IDENTITY", "SKULL", "FOG", "CULL_FACE"};
-    private static final int[] FLOATS = {0, 0, 0, 3, 4, 3, 16, 4, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, -1, 2, 0, 1, 0, 0, 5, 3, 0};
+        "BLOCK", "MATRIX_MODE", "LOAD_IDENTITY", "SKULL", "FOG", "CULL_FACE", "TEX_ENV", "TEX_ENV_COLOR", "FOGI", "PUSH_ATTRIB",
+        "POP_ATTRIB", "LOAD_MATRIX", "CLEAR", "BLEND_COLOR", "BLEND_EQUATION", "FOGF", "FOGV"};
+    private static final int[] FLOATS = {0, 0, 0, 3, 4, 3, 16, 4, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, -1, 2, 0, 1, 0, 0, 5, 3, 0, 0, 4, 0, 0,
+                                         0, 16, 0, 4, 0, 1, 4};
 
     private static void dump() {
         StringBuilder sb = new StringBuilder("draw dump:");
@@ -319,6 +466,12 @@ public final class Draw {
         for (int i = 0; i < right.size(); i++) {
             String s = right.get(i);
             if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
+        }
+        // the toasts a mod added (GuiToast.drawToast, as vanilla's frame draws them last)
+        net.minecraft.client.gui.toasts.GuiToast toasts = Minecraft.getMinecraft().sc_toasts();
+        if (toasts != null) {
+            try { toasts.drawToast(res); }
+            catch (Throwable t) { Host.log(1, "forge: a mod's toast failed: " + t); toasts.clear(); }
         }
     }
 

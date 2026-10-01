@@ -11,9 +11,12 @@
  *
  *   java --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED \
  *        --add-exports java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED -cp build/java/tools ModScan \
- *        --mcp tools/mcp --shim build/java/genout --shim build/java/real-mcp [--depth 3] [--engine build/java/gen] mod.jar...
+ *        --mcp tools/mcp --shim build/java/genout --shim build/java/real-mcp --real build/java/override-srg
+ *        [--depth 3] [--engine build/java/gen] mod.jar...
  *
  * --shim names the MCP-named class trees of the built shim (the engine's classes after Transplant, the real ones).
+ * --real names the tree of real classes the jar takes in place of generated ones (an engine class's real nested
+ * classes and enums, ShimGen's override-srg): such a class is read from the last --shim tree, the real one.
  * --engine names the generated source tree: the engine-owned classes the mod extends are listed as well. */
 
 import jdk.internal.org.objectweb.asm.ClassReader;
@@ -31,6 +34,7 @@ import java.util.zip.*;
 public class ModScan {
     static final Map<String, String> srg = new HashMap<>();
     static final List<Path> shimDirs = new ArrayList<>();
+    static Path realDir;
     static final Map<String, ClassNode> modClasses = new HashMap<>();
     static final Map<String, ClassNode> shimCache = new HashMap<>();
 
@@ -42,6 +46,7 @@ public class ModScan {
             switch (args[i]) {
                 case "--mcp": mcp = args[++i]; break;
                 case "--shim": shimDirs.add(Paths.get(args[++i])); break;
+                case "--real": realDir = Paths.get(args[++i]); break;
                 case "--engine": engine = args[++i]; break;
                 case "--depth": depth = Integer.parseInt(args[++i]); break;
                 default: jars.add(args[i]);
@@ -148,7 +153,8 @@ public class ModScan {
     static ClassNode shim(String name) {
         if (shimCache.containsKey(name)) return shimCache.get(name);
         ClassNode cn = null;
-        for (Path d : shimDirs) {
+        boolean real = realDir != null && !shimDirs.isEmpty() && Files.isRegularFile(realDir.resolve(name + ".class"));
+        for (Path d : real ? shimDirs.subList(shimDirs.size() - 1, shimDirs.size()) : shimDirs) {
             Path p = d.resolve(name + ".class");
             if (!Files.isRegularFile(p)) continue;
             cn = new ClassNode();

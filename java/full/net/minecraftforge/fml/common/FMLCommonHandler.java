@@ -55,6 +55,10 @@ public class FMLCommonHandler {
         for (ICrashCallable call : sc_crashCallables) category.addDetail(call.getLabel(), call);
     }
     public org.apache.logging.log4j.Logger getFMLLogger() { return FMLLog.log; }
+    /** FMLClientHandler.showGuiScreen: the screen (a GuiScreen, or null to close) */
+    public void showGuiScreen(Object clientGuiElement) {
+        net.minecraft.client.Minecraft.getMinecraft().displayGuiScreen((net.minecraft.client.gui.GuiScreen) clientGuiElement);
+    }
 
     public void firePlayerLoggedIn(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedInEvent(player)); }
     public void firePlayerLoggedOut(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedOutEvent(player)); }

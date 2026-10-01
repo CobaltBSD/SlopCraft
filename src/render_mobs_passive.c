@@ -394,7 +394,11 @@ static const char *villager_texture(LivingRenderer *r, Entity *e) {
     case 2: return "textures/entity/villager/priest.png";
     case 3: return "textures/entity/villager/smith.png";
     case 4: return "textures/entity/villager/butcher.png";
-    default: return "textures/entity/villager/villager.png";
+    default: {
+        /* a Forge mod's profession: the skin its VillagerProfession names */
+        const char *s = g_villager_mod_hooks && g_villager_mod_hooks->skin ? g_villager_mod_hooks->skin(ent_int(e, "villager.profession", 0)) : NULL;
+        return s ? s : "textures/entity/villager/villager.png";
+    }
     }
 }
 

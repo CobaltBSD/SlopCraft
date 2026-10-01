@@ -31,4 +31,21 @@ public class TextureManager implements ITickable, net.minecraft.client.resources
     }
 
     public void deleteTexture(ResourceLocation textureLocation) { if (textureLocation != null) textures.remove(textureLocation); }
+
+    /** vanilla's: "dynamic/<name>_<n>", the texture registered under it - and the engine's texture of that name gets
+     *  its pixels */
+    private final java.util.Map<String, Integer> sc_dynamicCounters = new java.util.HashMap<>();
+    public synchronized ResourceLocation getDynamicTextureLocation(String name, DynamicTexture texture) {
+        Integer n = sc_dynamicCounters.get(name);
+        n = n == null ? 1 : n + 1;
+        sc_dynamicCounters.put(name, n);
+        ResourceLocation rl = new ResourceLocation(String.format("dynamic/%s_%d", name, n));
+        if (texture != null) texture.sc_rename(rl.toString());
+        loadTexture(rl, texture);
+        return rl;
+    }
+
+    public boolean loadTickableTexture(ResourceLocation textureLocation, ITickableTextureObject textureObj) {
+        return loadTexture(textureLocation, textureObj);
+    }
 }

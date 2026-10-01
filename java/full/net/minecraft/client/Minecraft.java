@@ -68,6 +68,7 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
                 mc.entityRenderer = new net.minecraft.client.renderer.EntityRenderer(mc, null);
                 mc.itemRenderer = new net.minecraft.client.renderer.ItemRenderer(mc);
                 mc.ingameGUI = (net.minecraft.client.gui.GuiIngame) uc.getMethod("allocateInstance", Class.class).invoke(unsafe, net.minecraft.client.gui.GuiIngame.class);
+                mc.playerController = new net.minecraft.client.multiplayer.PlayerControllerMP(mc, null);
                 instance = mc;
             } catch (ReflectiveOperationException e) {
                 throw new IllegalStateException("cannot make the client's Minecraft", e);
@@ -118,6 +119,15 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
         if (sc_renderManager == null) sc_renderManager = new net.minecraft.client.renderer.entity.RenderManager(renderEngine, renderItem);
         return sc_renderManager;
     }
+    /** vanilla's toast queue, for the toasts a mod adds (slopcraft.forge.client.Draw draws it over the HUD) */
+    private net.minecraft.client.gui.toasts.GuiToast sc_toastGui;
+    public synchronized net.minecraft.client.gui.toasts.GuiToast getToastGui() {
+        if (sc_toastGui == null) sc_toastGui = new net.minecraft.client.gui.toasts.GuiToast(this);
+        return sc_toastGui;
+    }
+    /** the toast queue if a mod ever asked for it */
+    public net.minecraft.client.gui.toasts.GuiToast sc_toasts() { return sc_toastGui; }
+
     public net.minecraft.client.audio.SoundHandler getSoundHandler() { return net.minecraft.client.audio.SoundHandler.sc_instance(); }
 
     /** a mod's screen replaces the current one; null closes it (slopcraft.forge.Guis shows it in the engine) */
@@ -160,6 +170,37 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     }
 
     public boolean isCallingFromMinecraftThread() { return slopcraft.forge.NativeBridge.onClientThread(); }
+
+    /* ---- the client's settings and state, the engine's */
+    private net.minecraft.client.resources.LanguageManager sc_languages;
+    public synchronized net.minecraft.client.resources.LanguageManager getLanguageManager() {
+        if (sc_languages == null) sc_languages = new net.minecraft.client.resources.LanguageManager(null, null);
+        return sc_languages;
+    }
+    public boolean isUnicode() { return slopcraft.forge.Engine.clientFlags()[1] != 0; }
+    public static int getDebugFPS() { return slopcraft.forge.Engine.clientFlags()[2]; }
+    public static boolean isAmbientOcclusionEnabled() { return slopcraft.forge.Engine.clientFlags()[3] != 0; }
+    public static boolean isGuiEnabled() {
+        Minecraft mc = getMinecraft();
+        if (mc != null && mc.gameSettings != null) mc.gameSettings.sc_refresh();
+        return mc == null || mc.gameSettings == null || !mc.gameSettings.hideGUI;
+    }
+    /** a single player game is connected to no server (Minecraft.currentServerData stays null) */
+    public net.minecraft.client.multiplayer.ServerData getCurrentServerData() { return null; }
+    /** the engine has no Realms: never connected to one */
+    public boolean isConnectedToRealms() { return false; }
+    public void setConnectedToRealms(boolean isConnected) {}
+    public final boolean isDemo() { return false; }
+    public String getVersion() { return "1.12.2"; }
+    public String getVersionType() { return "release"; }
+
+    /** the main framebuffer: vanilla's object of the display's size, which with framebuffers unsupported
+     *  (OpenGlHelper) binds the screen - what a mod's bindFramebuffer after drawing elsewhere wants */
+    private net.minecraft.client.shader.Framebuffer sc_framebuffer;
+    public synchronized net.minecraft.client.shader.Framebuffer getFramebuffer() {
+        if (sc_framebuffer == null) sc_framebuffer = new net.minecraft.client.shader.Framebuffer(Math.max(1, displayWidth), Math.max(1, displayHeight), true);
+        return sc_framebuffer;
+    }
 
     /** the integrated server a single player game runs on (null on a multiplayer server, as in vanilla) */
     public net.minecraft.server.integrated.IntegratedServer getIntegratedServer() {

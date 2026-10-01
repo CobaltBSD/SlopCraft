@@ -100,6 +100,66 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
     /** whether the chunk is an empty one (vanilla's EmptyChunk): a loaded chunk of the engine never is */
     public boolean isEmpty() { return world != null && sc_primer == null && !sc_hasStorage() && !world.isBlockLoaded(new net.minecraft.util.math.BlockPos((this.x << 4) + 8, 64, (this.z << 4) + 8)); }
 
+    /* ---- vanilla's questions of a chunk, answered by its world (the engine's chunk at this place) */
+    public net.minecraft.util.math.ChunkPos getPos() { return new net.minecraft.util.math.ChunkPos(this.x, this.z); }
+    public boolean isAtLocation(int x, int z) { return x == this.x && z == this.z; }
+    private net.minecraft.util.math.BlockPos sc_world(net.minecraft.util.math.BlockPos pos) {
+        return new net.minecraft.util.math.BlockPos((this.x << 4) + (pos.getX() & 15), pos.getY(), (this.z << 4) + (pos.getZ() & 15));
+    }
+    /** the height map's value of a column (x, z in the chunk): the first block above the highest light-blocking one */
+    public int getHeightValue(int x, int z) { return world == null ? 0 : world.getHeight((this.x << 4) + (x & 15), (this.z << 4) + (z & 15)); }
+    public int getHeight(net.minecraft.util.math.BlockPos pos) { return getHeightValue(pos.getX() & 15, pos.getZ() & 15); }
+    public int[] getHeightMap() {
+        int[] m = new int[256];
+        for (int i = 0; i < 256; i++) m[i] = getHeightValue(i & 15, i >> 4);
+        return m;
+    }
+    public int getLightFor(net.minecraft.world.EnumSkyBlock type, net.minecraft.util.math.BlockPos pos) {
+        return world == null ? type.defaultLightValue : world.getLightFor(type, sc_world(pos));
+    }
+    /** vanilla's: the sky light less the darkening, or the block light if brighter */
+    public int getLightSubtracted(net.minecraft.util.math.BlockPos pos, int amount) {
+        if (world == null) return 0;
+        boolean sky = world.provider.hasSkyLight();
+        int i = sky ? getLightFor(net.minecraft.world.EnumSkyBlock.SKY, pos) - amount : 0;
+        int j = getLightFor(net.minecraft.world.EnumSkyBlock.BLOCK, pos);
+        return Math.max(i, j);
+    }
+    public boolean canSeeSky(net.minecraft.util.math.BlockPos pos) { return world != null && world.canSeeSky(sc_world(pos)); }
+    public net.minecraft.util.math.BlockPos getPrecipitationHeight(net.minecraft.util.math.BlockPos pos) {
+        return world == null ? pos : world.getPrecipitationHeight(sc_world(pos));
+    }
+    public net.minecraft.tileentity.TileEntity getTileEntity(net.minecraft.util.math.BlockPos pos, EnumCreateEntityType creationMode) {
+        return world == null ? null : world.getTileEntity(pos);
+    }
+    public void addTileEntity(net.minecraft.tileentity.TileEntity tileEntityIn) { if (world != null && tileEntityIn != null) world.setTileEntity(tileEntityIn.getPos(), tileEntityIn); }
+    public void addTileEntity(net.minecraft.util.math.BlockPos pos, net.minecraft.tileentity.TileEntity tileEntityIn) { if (world != null) world.setTileEntity(pos, tileEntityIn); }
+    public void removeTileEntity(net.minecraft.util.math.BlockPos pos) { if (world != null) world.removeTileEntity(pos); }
+    /** the biome of a column: the chunk's own array a generator set, else its world's (the engine's) */
+    public net.minecraft.world.biome.Biome getBiome(net.minecraft.util.math.BlockPos pos, net.minecraft.world.biome.BiomeProvider provider) {
+        int b = blockBiomeArray[(pos.getZ() & 15) << 4 | (pos.getX() & 15)] & 255;
+        net.minecraft.world.biome.Biome biome = b != 255 ? net.minecraft.world.biome.Biome.getBiome(b) : null;
+        if (biome != null) return biome;
+        return world != null ? world.getBiome(sc_world(pos)) : provider.getBiome(pos, net.minecraft.init.Biomes.PLAINS);
+    }
+    private boolean sc_in(net.minecraft.entity.Entity e) {
+        return net.minecraft.util.math.MathHelper.floor(e.posX) >> 4 == this.x && net.minecraft.util.math.MathHelper.floor(e.posZ) >> 4 == this.z;
+    }
+    public long getInhabitedTime() { return world == null ? 0L : slopcraft.forge.Engine.chunkInhabited(world, this.x, this.z); }
+    /** the engine's entities in the box, as World.getEntitiesWithinAABBExcludingEntity collects them chunk by chunk */
+    public void getEntitiesWithinAABBForEntity(net.minecraft.entity.Entity entityIn, net.minecraft.util.math.AxisAlignedBB aabb,
+                                               java.util.List<net.minecraft.entity.Entity> listToFill, com.google.common.base.Predicate<? super net.minecraft.entity.Entity> filter) {
+        if (world == null) return;
+        for (net.minecraft.entity.Entity e : world.getEntitiesWithinAABBExcludingEntity(entityIn, aabb))
+            if (sc_in(e) && (filter == null || filter.apply(e)) && !listToFill.contains(e)) listToFill.add(e);
+    }
+    public <T extends net.minecraft.entity.Entity> void getEntitiesOfTypeWithinAABB(Class<? extends T> entityClass, net.minecraft.util.math.AxisAlignedBB aabb,
+                                                                                java.util.List<T> listToFill, com.google.common.base.Predicate<? super T> filter) {
+        if (world == null) return;
+        for (T e : world.getEntitiesWithinAABB(entityClass, aabb, filter))
+            if (sc_in(e) && !listToFill.contains(e)) listToFill.add(e);
+    }
+
     /** vanilla's: whether every section from startY to endY is empty (a path finder's ChunkCache skips such a box) -
      *  the generator's sections or primer, or the engine's chunk's (one that is not loaded is empty, as vanilla's
      *  EmptyChunk is) */

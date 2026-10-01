@@ -154,6 +154,7 @@ public final class Sky {
             net.minecraftforge.client.event.EntityViewRenderEvent.FogColors ev = new net.minecraftforge.client.event.EntityViewRenderEvent.FogColors(
                 mc.entityRenderer, e, viewState(w, e, partial), partial, r, g, b);
             net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(ev);
+            if (mc.entityRenderer != null) mc.entityRenderer.sc_fogColor(ev.getRed(), ev.getGreen(), ev.getBlue());
             if (ev.getRed() == r && ev.getGreen() == g && ev.getBlue() == b) return null;
             return new float[] {ev.getRed(), ev.getGreen(), ev.getBlue()};
         } catch (Throwable t) {
@@ -176,11 +177,54 @@ public final class Sky {
         }
     }
 
+    /* -Dslopcraft.forge.traceBiome=true: the client player's biome in the log whenever it changes (a debugging aid) */
+    private static final boolean TRACE_BIOME = Boolean.getBoolean("slopcraft.forge.traceBiome");
+    private static net.minecraft.world.biome.Biome lastBiome;
+    /* -Dslopcraft.forge.findBiome=<registry name>: once per world, the nearest place of that biome to the player (its
+     * world's own BiomeProvider, in 32-block steps out to 8192 blocks) in the log (a debugging aid: where to test) */
+    private static final String FIND_BIOME = System.getProperty("slopcraft.forge.findBiome");
+    private static World findIn;
+
+    private static void findBiome(World client, Entity e) {
+        try {
+            World s = slopcraft.forge.Peers.world(client.provider.getDimension(), false);
+            net.minecraft.world.biome.BiomeProvider bp = (s != null ? s : client).getBiomeProvider();
+            int cx = (int) e.posX, cz = (int) e.posZ;
+            for (int r = 0; r <= 256; r++) {
+                for (int i = -r; i <= r; i++) {
+                    for (int k = 0; k < 4; k++) {
+                        int dx = k == 0 ? i : k == 1 ? i : k == 2 ? -r : r, dz = k == 0 ? -r : k == 1 ? r : i;
+                        if (k >= 2 && (i == -r || i == r)) continue;
+                        int x = cx + dx * 32, z = cz + dz * 32;
+                        net.minecraft.world.biome.Biome b = bp.getBiomes(null, x, z, 1, 1, false)[0];
+                        if (b != null && FIND_BIOME.equals(String.valueOf(b.getRegistryName()))) {
+                            Host.log(0, "forge: nearest " + FIND_BIOME + " at " + x + " " + z);
+                            return;
+                        }
+                    }
+                }
+            }
+            Host.log(0, "forge: no " + FIND_BIOME + " within 8192 blocks");
+        } catch (Throwable t) {
+            Host.log(1, "forge: finding biome " + FIND_BIOME + ": " + t);
+        }
+    }
+
     /* the fog a RenderFogEvent handler sets (GlStateManager.setFog*) */
     private static boolean capturing;
     private static int fogMode;
     private static float fogStart, fogEnd, fogDensity;
+    private static int fogDistanceMode;
+    private static int lastDistanceMode = -2;   // (the trace: logged when it changes; -1 no handler set the fog)
     private static boolean fogSet;
+
+    /** GlStateManager.glFogi / GL11.glFogi outside a recording: during a RenderFogEvent a handler's fog mode or
+     *  NV_fog_distance's mode (GL_FOG_DISTANCE_MODE_NV), which the engine sets with the rest */
+    public static void fogi(int pname, int param) {
+        if (!capturing) return;
+        if (pname == 2917) { fogSet = true; fogMode = param; }                  // GL_FOG_MODE
+        else if (pname == 34138) { fogSet = true; fogDistanceMode = param; }   // GL_FOG_DISTANCE_MODE_NV
+    }
 
     /** GlStateManager.setFog / setFogStart / setFogEnd / setFogDensity (0 or negative: that one unchanged) */
     public static void fog(int mode, float start, float end, float density) {
@@ -200,9 +244,14 @@ public final class Sky {
         World w = mc.world;
         Entity e = mc.getRenderViewEntity();
         if (w == null || e == null) return null;
+        if (FIND_BIOME != null && w != findIn) { findIn = w; findBiome(w, e); }
+        if (TRACE_BIOME) {
+            net.minecraft.world.biome.Biome b = w.getBiome(new net.minecraft.util.math.BlockPos(e));
+            if (b != lastBiome) { lastBiome = b; Host.log(0, "forge: biome at " + (int) e.posX + " " + (int) e.posZ + ": " + b.getRegistryName()); }
+        }
         capturing = true;
         fogSet = false;
-        fogMode = 0; fogStart = fogEnd = fogDensity = -1.0F;
+        fogMode = 0; fogStart = fogEnd = fogDensity = -1.0F; fogDistanceMode = 0;
         try {
             net.minecraftforge.client.ForgeHooksClient.onFogRender(mc.entityRenderer, e, viewState(w, e, partial), partial, mode, far);
         } catch (Throwable t) {
@@ -210,6 +259,12 @@ public final class Sky {
         } finally {
             capturing = false;
         }
-        return fogSet ? new float[] {fogMode, fogStart, fogEnd, fogDensity} : null;
+        if (TRACE_BIOME && (fogSet ? fogDistanceMode : -1) != lastDistanceMode) {
+            lastDistanceMode = fogSet ? fogDistanceMode : -1;
+            Host.log(0, fogSet ? "forge: a fog handler set mode " + fogMode + ", start " + fogStart + ", end " + fogEnd + ", distance mode "
+                                 + fogDistanceMode + " (the context " + (GLInfo.has("GL_NV_fog_distance") ? "has" : "has no") + " NV_fog_distance)"
+                               : "forge: no fog handler sets the fog");
+        }
+        return fogSet ? new float[] {fogMode, fogStart, fogEnd, fogDensity, fogDistanceMode} : null;
     }
 }

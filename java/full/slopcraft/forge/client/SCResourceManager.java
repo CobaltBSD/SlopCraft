@@ -23,12 +23,25 @@ import net.minecraft.util.ResourceLocation;
 import slopcraft.forge.Host;
 import slopcraft.forge.NativeBridge;
 
-public final class SCResourceManager implements IReloadableResourceManager {
+public final class SCResourceManager extends net.minecraft.client.resources.SimpleReloadableResourceManager {
     public static final SCResourceManager INSTANCE = new SCResourceManager();
 
     private final List<IResourceManagerReloadListener> listeners = new ArrayList<>();
 
-    private SCResourceManager() {}
+    private SCResourceManager() { super(null); }
+
+    /** packs a mod gave SimpleReloadableResourceManager.reloadResourcePack (and not Minecraft's defaults): read the same
+     *  way, above those */
+    private static final List<IResourcePack> EXTRA = new ArrayList<>();
+    public static void addPack(IResourcePack pack) {
+        if (pack == null) return;
+        synchronized (EXTRA) { if (EXTRA.contains(pack)) return; EXTRA.add(pack); }
+        net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
+        java.util.List<IResourcePack> d = mc == null ? null : mc.sc_defaultPacks();
+        int n = d == null ? 0 : d.size();
+        synchronized (EXTRA) { n += EXTRA.size(); }
+        slopcraft.forge.Engine.packsChanged(n);
+    }
 
     public Set<String> getResourceDomains() {
         Set<String> d = new LinkedHashSet<>();
@@ -44,8 +57,10 @@ public final class SCResourceManager implements IReloadableResourceManager {
     private static List<IResourcePack> packs() {
         net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
         List<IResourcePack> l = mc == null ? null : mc.sc_defaultPacks();
-        if (l == null) return Collections.emptyList();
-        synchronized (l) { return new ArrayList<>(l); }
+        List<IResourcePack> out = new ArrayList<>();
+        if (l != null) synchronized (l) { out.addAll(l); }
+        synchronized (EXTRA) { for (IResourcePack p : EXTRA) if (!out.contains(p)) out.add(p); }
+        return out;
     }
 
     /** the engine's asset lookup before a mod's own jar (mods.h g_mods_pack_read_hook): the newest pack that has it, as

@@ -36,6 +36,16 @@ public class ClientAdvancementManager {
         this.listener = listenerIn;
         if (listenerIn == null) return;
         slopcraft.forge.Advancements.fillClientList(advancementList);
+        // AdvancementList.setListener, then ClientAdvancementManager.setListener: every advancement, the progress in
+        // each (looked up for the list's own objects, which the listener keys its widgets by), the selected tab
+        for (Advancement a : advancementList.getAdvancements()) {
+            if (a.getParent() == null) listenerIn.rootAdvancementAdded(a);
+            else listenerIn.nonRootAdvancementAdded(a);
+        }
+        for (Advancement a : advancementList.getAdvancements()) {
+            AdvancementProgress pr = advancementToProgress.get(a);
+            if (pr != null) listenerIn.onUpdateAdvancementProgress(a, pr);
+        }
         listenerIn.setSelectedTab(this.selectedTab);
     }
 

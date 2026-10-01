@@ -365,7 +365,8 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
         return e;
     }
 
-    public net.minecraft.scoreboard.Team getTeam() { return null; }
+    /** vanilla's: the team of the entity's UUID on its world's scoreboard (the engine's) */
+    public net.minecraft.scoreboard.Team getTeam() { return world == null ? null : world.getScoreboard().getPlayersTeam(getCachedUniqueIdString()); }
     public boolean isOnSameTeam(Entity entityIn) { return false; }
 
     /* ---- riding: the engine's (entity_start_riding) */

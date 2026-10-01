@@ -30,6 +30,10 @@
 #include "../sound.h"
 #include "../maps.h"
 #include "../village.h"
+#include "../scoreboard.h"
+#include "../advancements.h"
+#include "../assets.h"
+#include "../textures.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +67,7 @@ int gw_biome(World *w, int x, int z);                     /* gen_biome.h: World.
 
 /* the integrated server's thread (or the only one): where a server world may load and generate chunks */
 static int ext_server_thread(void) { return !g_server.thread || net_thread_is_current(g_server.thread); }
+static int ext_client_thread(void) { return !g_server.thread || !net_thread_is_current(g_server.thread); }
 
 /* a World as Java names it: its dimension, and whether it is the client's copy (forge_bridge.c's world_of) */
 static World *ext_world_of(int dim, int remote) {
@@ -371,6 +376,7 @@ static jint JNICALL n_light(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
         return world_get_precipitation_height(w, x, z);
     /* the server's world has the generator's (a client's World keeps vanilla's default) */
     case 7: return remote ? 63 : gen_sea_level(w->generator);
+    case 9: return !remote && server_all_players_asleep(w);   /* WorldServer.areAllPlayersAsleep */
     case 8: {
         /* Chunk.isEmptyBetween: a bit per section that holds a block; WorldServer.getChunk loads or generates the
          * chunk, a client's World answers its EmptyChunk (no sections) for one it does not have */
@@ -857,6 +863,503 @@ static jobjectArray JNICALL n_player_list(JNIEnv *env, jclass c) {
     return out;
 }
 
+/* ---- Forge's villager professions (slopcraft.forge.Villagers; src/mobs_passive2.c VillagerModHooks) ----------- */
+
+typedef struct { char name[96], skin[160], zombie[160]; char careers[16][48]; int career_count, used; } ModProfession;
+static ModProfession *g_profs;
+static int g_prof_count;
+static jclass g_villagers_cls;
+static jmethodID m_villager_trades;
+
+/* a ResourceLocation "mod:textures/x.png" in the mod layer's path form ("textures/mod/x.png", render_mobs.c) */
+static void skin_path(const char *rl, char *out, size_t n) {
+    const char *colon = strchr(rl, ':'), *path = colon ? colon + 1 : rl, *slash = strchr(path, '/');
+    if (colon && slash && strncmp(rl, "minecraft:", 10) != 0)
+        snprintf(out, n, "%.*s/%.*s/%s", (int)(slash - path), path, (int)(colon - rl), rl, slash + 1);
+    else snprintf(out, n, "%s", path);
+}
+
+static int vh_profession_count(void) { return g_prof_count > 6 ? g_prof_count : 6; }
+static int vh_career_count(int prof) { return prof >= 0 && prof < g_prof_count && g_profs[prof].used ? g_profs[prof].career_count : 0; }
+static const char *vh_career_name(int prof, int career) {
+    if (prof < 0 || prof >= g_prof_count || !g_profs[prof].used || g_profs[prof].career_count <= 0) return NULL;
+    /* VillagerProfession.getCareer: an id past the last is the first */
+    if (career < 1 || career > g_profs[prof].career_count) career = 1;
+    return g_profs[prof].careers[career - 1];
+}
+static const char *vh_skin(int prof) { return prof >= 6 && prof < g_prof_count && g_profs[prof].used ? g_profs[prof].skin : NULL; }
+static const char *vh_zombie_skin(int prof) { return prof >= 6 && prof < g_prof_count && g_profs[prof].used ? g_profs[prof].zombie : NULL; }
+static const char *vh_profession_name(int prof) { return prof >= 0 && prof < g_prof_count && g_profs[prof].used ? g_profs[prof].name : NULL; }
+static int vh_profession_id(const char *name) {
+    for (int i = 0; name && i < g_prof_count; i++) if (g_profs[i].used && !strcmp(g_profs[i].name, name)) return i;
+    return -1;
+}
+
+static void vh_trades(Entity *e, int prof, int career, int level) {
+    JNIEnv *env = fj_get_env();
+    jlong seed;
+    if (!env || !g_villagers_cls || !m_villager_trades || !e || !e->world) return;
+    mods_lock();
+    seed = (*env)->CallStaticLongMethod(env, g_villagers_cls, m_villager_trades, (jint)e->world->dimension, (jint)e->id,
+                                        (jint)prof, (jint)career, (jint)level, (jlong)e->rand.seed);
+    if (!fj_check(env, "Villagers.trades")) e->rand.seed = seed;
+    mods_unlock();
+}
+
+static const VillagerModHooks VILLAGER_HOOKS = {
+    .profession_count = vh_profession_count, .career_count = vh_career_count, .trades = vh_trades,
+    .career_name = vh_career_name, .skin = vh_skin, .zombie_skin = vh_zombie_skin,
+    .profession_name = vh_profession_name, .profession_id = vh_profession_id,
+};
+
+/* Villagers.push: "id\tregistry name\tskin\tzombie skin\tcareer,career,..." per profession */
+static void JNICALL n_villager_professions(JNIEnv *env, jclass c, jobjectArray rows) {
+    jsize n = rows ? (*env)->GetArrayLength(env, rows) : 0;
+    (void)c;
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, rows, i);
+        char *row = js ? fj_cstr_dup(env, js) : NULL;
+        if (js) (*env)->DeleteLocalRef(env, js);
+        if (!row) continue;
+        char *f[5] = {0};
+        int k = 0;
+        for (char *p = row; k < 5; k++) { f[k] = p; p = strchr(p, '\t'); if (!p) { k++; break; } *p++ = 0; }
+        int id = atoi(f[0]);
+        if (k == 5 && id >= 0 && id < 4096) {
+            if (id >= g_prof_count) {
+                g_profs = xrealloc(g_profs, sizeof(ModProfession) * (size_t)(id + 1));
+                memset(g_profs + g_prof_count, 0, sizeof(ModProfession) * (size_t)(id + 1 - g_prof_count));
+                g_prof_count = id + 1;
+            }
+            ModProfession *mp = &g_profs[id];
+            memset(mp, 0, sizeof *mp);
+            mp->used = 1;
+            snprintf(mp->name, sizeof mp->name, "%s", f[1]);
+            skin_path(f[2], mp->skin, sizeof mp->skin);
+            skin_path(f[3], mp->zombie, sizeof mp->zombie);
+            for (char *p = f[4]; p && *p && mp->career_count < 16;) {
+                char *comma = strchr(p, ',');
+                snprintf(mp->careers[mp->career_count++], sizeof mp->careers[0], "%.*s", comma ? (int)(comma - p) : (int)strlen(p), p);
+                p = comma ? comma + 1 : NULL;
+            }
+        }
+        free(row);
+    }
+    g_villager_mod_hooks = g_prof_count > 0 ? &VILLAGER_HOOKS : NULL;
+}
+
+/* a trade Villagers.trades made: onto the server's villager */
+static ItemStack stack_of_bytes(JNIEnv *env, jbyteArray a) {
+    ItemStack st = {0};
+    Nbt *t = a && (*env)->GetArrayLength(env, a) > 0 ? fj_nbt_from_java(env, a) : NULL;
+    if (t) { st = stack_from_nbt(t); nbt_free(t); }
+    return st;
+}
+static void JNICALL n_villager_trade(JNIEnv *env, jclass c, jint dim, jint id, jbyteArray b1, jbyteArray b2, jbyteArray sell,
+                                     jint uses, jint max_uses, jboolean reward) {
+    World *w = ext_world_of(dim, 0);
+    Entity *e = ext_entity(w, id);
+    (void)c;
+    if (!e) return;
+    villager_add_trade(e, stack_of_bytes(env, b1), stack_of_bytes(env, b2), stack_of_bytes(env, sell), uses, max_uses, reward);
+}
+
+/* ---- the engine's GL, as LWJGL's GLContext reports it to a mod (slopcraft.forge.client.GLInfo) ------------------ */
+
+/* GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS of the engine's context: asked of the driver on the game's thread
+ * (the context is current there) the first time, kept for every thread after */
+static char *g_gl_strings[4];
+static void gl_strings_load(void) {
+    static const GLenum names[4] = {GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS};
+    if (g_gl_strings[2] || !ext_client_thread()) return;
+    for (int i = 0; i < 4; i++) {
+        const char *s = (const char *)glGetString(names[i]);
+        if (i == 2 && !s) return;                          /* no context yet */
+        g_gl_strings[i] = xstrdup(s ? s : "");
+    }
+}
+
+static jobjectArray JNICALL n_gl_strings(JNIEnv *env, jclass c) {
+    jclass sc = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray out;
+    (void)c;
+    gl_strings_load();
+    if (!g_gl_strings[2] || !sc) return NULL;
+    out = (*env)->NewObjectArray(env, 4, sc, NULL);
+    for (int i = 0; out && i < 4; i++) {
+        jstring s = fj_str(env, g_gl_strings[i]);
+        (*env)->SetObjectArrayElement(env, out, i, s);
+        if (s) (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+
+/* Draw.nGetFloat: glGetFloatv of the engine's GL state as it stands, on the game's thread (16 values; null elsewhere) */
+static jfloatArray JNICALL n_get_float(JNIEnv *env, jclass c, jint pname) {
+    GLfloat v[16] = {0};
+    jfloatArray a;
+    (void)c;
+    if (!ext_client_thread() || !g_gl_strings[2]) return NULL;
+    glGetFloatv((GLenum)pname, v);
+    a = (*env)->NewFloatArray(env, 16);
+    if (a) (*env)->SetFloatArrayRegion(env, a, 0, 16, v);
+    return a;
+}
+
+/* ---- the scoreboard, as a mod's Scoreboard sees it (net.minecraft.scoreboard.Scoreboard, java/full) ---------------
+ * remote 0: the integrated server's (scoreboard.c), which a mod reads and changes; remote 1: the client's copy, which
+ * the server's packets keep (g_net), read only. Rows are tab separated:
+ *   op 0 objectives    name, criteria, display name, render type (0 integer, 1 hearts)
+ *   op 1 scores        entry, objective, value, locked (of entry a, or of every entry when a is NULL)
+ *   op 2 teams         name, display name, prefix, suffix, colour ordinal, flags (1 friendly fire, 2 see friendly
+ *                      invisibles), name tag visibility, death message visibility, collision rule, then the members
+ *   op 3 display slots slot, objective
+ * and the changes (the server's only; the answer is {"1"} or {"0"}):
+ *   10 add objective a with criteria b   11 remove objective a          12 objective a's display name b
+ *   13 objective a's render type v       14 display slot v shows a (NULL: nothing)
+ *   20 score of entry a in objective b = v                             22 reset entry a's score in b (NULL: every)
+ *   23 lock (v 1) or unlock entry a's score in b
+ *   30 create team a   31 remove team a   32 entry a joins team b   33 entry a leaves its team   34 a leaves team b
+ *   35 team a's info b: display, prefix, suffix, colour, flags, name tag visibility, death messages, collision */
+static jobjectArray sb_rows(JNIEnv *env, char **rows, int n) {
+    jclass sc = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray out = sc ? (*env)->NewObjectArray(env, n, sc, NULL) : NULL;
+    for (int i = 0; out && i < n; i++) {
+        jstring js = fj_str(env, rows[i]);
+        (*env)->SetObjectArrayElement(env, out, i, js);
+        if (js) (*env)->DeleteLocalRef(env, js);
+    }
+    for (int i = 0; i < n; i++) free(rows[i]);
+    free(rows);
+    return out;
+}
+
+static void sb_row_add(char ***rows, int *n, int *cap, const char *text) {
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 16; *rows = xrealloc(*rows, sizeof(char *) * (size_t)*cap); }
+    (*rows)[(*n)++] = xstrdup(text);
+}
+
+static jobjectArray sb_answer(JNIEnv *env, int ok) {
+    char **rows = NULL;
+    int n = 0, cap = 0;
+    sb_row_add(&rows, &n, &cap, ok ? "1" : "0");
+    return sb_rows(env, rows, n);
+}
+
+static jobjectArray JNICALL n_sb(JNIEnv *env, jclass c, jint op, jboolean remote, jstring ja, jstring jb, jint v) {
+    char a[512], b[1024], line[4096];
+    const char *pa = ja ? fj_cstr(env, ja, a, sizeof a) : NULL, *pb = jb ? fj_cstr(env, jb, b, sizeof b) : NULL;
+    char **rows = NULL;
+    int n = 0, cap = 0;
+    (void)c;
+    if (remote) {
+        /* the client's copy (net.h) */
+        if (op == 0) {
+            for (int i = 0; i < NET_MAX_OBJECTIVES; i++) {
+                const NetObjective *o = &g_net.objectives[i];
+                if (!o->used) continue;
+                snprintf(line, sizeof line, "%s\tdummy\t%s\t%d", o->name, o->display, o->render_type);
+                sb_row_add(&rows, &n, &cap, line);
+            }
+        } else if (op == 1) {
+            for (int i = 0; i < NET_MAX_SCORES; i++) {
+                const NetScore *sc = &g_net.scores[i];
+                if (!sc->used || (pa && strcmp(sc->entry, pa))) continue;
+                snprintf(line, sizeof line, "%s\t%s\t%d\t0", sc->entry, sc->objective, sc->value);
+                sb_row_add(&rows, &n, &cap, line);
+            }
+        } else if (op == 2) {
+            for (int i = 0; i < NET_MAX_TEAMS; i++) {
+                const NetTeam *t = &g_net.teams[i];
+                if (!t->used) continue;
+                int k = snprintf(line, sizeof line, "%s\t%s\t%s\t%s\t%d\t%d\t%s\talways\t%s", t->name, t->display, t->prefix,
+                                 t->suffix, t->color, t->friendly_flags, t->visibility, t->collision);
+                for (int m = 0; m < t->member_count && k > 0 && k < (int)sizeof line - 2; m++)
+                    k += snprintf(line + k, sizeof line - (size_t)k, "\t%s", t->members[m]);
+                sb_row_add(&rows, &n, &cap, line);
+            }
+        } else if (op == 3) {
+            for (int i = 0; i < NET_DISPLAY_SLOTS; i++) {
+                if (!g_net.display_slot[i][0]) continue;
+                snprintf(line, sizeof line, "%d\t%s", i, g_net.display_slot[i]);
+                sb_row_add(&rows, &n, &cap, line);
+            }
+        } else return NULL;
+        return sb_rows(env, rows, n);
+    }
+    if (!sb_active()) return op < 10 ? sb_rows(env, rows, 0) : sb_answer(env, 0);
+    switch (op) {
+    case 0: {
+        SbObjective *os[512];
+        int k = sb_objectives(os, 512);
+        for (int i = 0; i < k; i++) {
+            snprintf(line, sizeof line, "%s\t%s\t%s\t%d", os[i]->name, sb_criteria_name(os[i]->criteria),
+                     os[i]->display ? os[i]->display : os[i]->name, os[i]->render);
+            sb_row_add(&rows, &n, &cap, line);
+        }
+        return sb_rows(env, rows, n);
+    }
+    case 1: {
+        const char *entries[4096];
+        int ne = pa ? 1 : sb_entries(entries, 4096);
+        if (pa) entries[0] = pa;
+        for (int i = 0; i < ne; i++) {
+            SbScore *sc[512];
+            int k = sb_entry_scores(entries[i], sc, 512);
+            for (int j = 0; j < k; j++) {
+                snprintf(line, sizeof line, "%s\t%s\t%d\t%d", entries[i], sc[j]->obj->name, sc[j]->value, sc[j]->locked);
+                sb_row_add(&rows, &n, &cap, line);
+            }
+        }
+        return sb_rows(env, rows, n);
+    }
+    case 2: {
+        SbTeam *ts[512];
+        int k = sb_teams(ts, 512);
+        for (int i = 0; i < k; i++) {
+            SbTeam *t = ts[i];
+            int len = snprintf(line, sizeof line, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s", t->name, t->display ? t->display : t->name,
+                               t->prefix ? t->prefix : "", t->suffix ? t->suffix : "", t->color,
+                               (t->friendly_fire ? 1 : 0) | (t->see_invisibles ? 2 : 0), sb_visibility_name(t->nametag),
+                               sb_visibility_name(t->death_messages), sb_collision_name(t->collision));
+            const char *members[1024];
+            int m = sb_team_members(t, members, 1024);
+            for (int j = 0; j < m && len > 0 && len < (int)sizeof line - 2; j++)
+                len += snprintf(line + len, sizeof line - (size_t)len, "\t%s", members[j]);
+            sb_row_add(&rows, &n, &cap, line);
+        }
+        return sb_rows(env, rows, n);
+    }
+    case 3:
+        for (int i = 0; i < SB_SLOTS; i++) {
+            SbObjective *o = sb_display_slot(i);
+            if (!o) continue;
+            snprintf(line, sizeof line, "%d\t%s", i, o->name);
+            sb_row_add(&rows, &n, &cap, line);
+        }
+        return sb_rows(env, rows, n);
+    case 10: {
+        int crit = pb ? sb_criteria_find(pb) : -1;
+        return sb_answer(env, pa && crit >= 0 && sb_add_objective(pa, crit) != NULL);
+    }
+    case 11: { SbObjective *o = pa ? sb_objective(pa) : NULL; if (o) sb_remove_objective(o); return sb_answer(env, o != NULL); }
+    case 12: { SbObjective *o = pa ? sb_objective(pa) : NULL; if (o && pb) sb_objective_set_display(o, pb); return sb_answer(env, o != NULL); }
+    case 13: { SbObjective *o = pa ? sb_objective(pa) : NULL; if (o) sb_objective_set_render(o, v); return sb_answer(env, o != NULL); }
+    case 14: { SbObjective *o = pa ? sb_objective(pa) : NULL; if (v >= 0 && v < SB_SLOTS) sb_set_display_slot(v, o); return sb_answer(env, 1); }
+    case 20: case 23: {
+        SbObjective *o = pb ? sb_objective(pb) : NULL;
+        SbScore *sc = o && pa ? sb_score(pa, o) : NULL;
+        if (sc && op == 20) sb_score_set(sc, v);
+        if (sc && op == 23) sc->locked = v != 0;
+        return sb_answer(env, sc != NULL);
+    }
+    case 22: { SbObjective *o = pb ? sb_objective(pb) : NULL; if (pa) sb_reset_scores(pa, o); return sb_answer(env, pa != NULL); }
+    case 30: return sb_answer(env, pa && sb_create_team(pa) != NULL);
+    case 31: { SbTeam *t = pa ? sb_team(pa) : NULL; if (t) sb_remove_team(t); return sb_answer(env, t != NULL); }
+    case 32: return sb_answer(env, pa && pb && sb_join_team(pa, pb));
+    case 33: return sb_answer(env, pa && sb_leave_teams(pa));
+    case 34: { SbTeam *t = pb ? sb_team(pb) : NULL; if (t && pa) sb_leave_team(pa, t); return sb_answer(env, t != NULL); }
+    case 35: {
+        SbTeam *t = pa ? sb_team(pa) : NULL;
+        char *f[8] = {0};
+        int k = 0;
+        if (!t || !pb) return sb_answer(env, 0);
+        snprintf(line, sizeof line, "%s", pb);
+        for (char *p = line; p && k < 8; k++) { f[k] = p; p = strchr(p, '\t'); if (p) *p++ = 0; }
+        if (k < 8) return sb_answer(env, 0);
+        free(t->display); t->display = xstrdup(f[0]);
+        free(t->prefix); t->prefix = xstrdup(f[1]);
+        free(t->suffix); t->suffix = xstrdup(f[2]);
+        t->color = atoi(f[3]);
+        t->friendly_fire = (atoi(f[4]) & 1) != 0;
+        t->see_invisibles = (atoi(f[4]) & 2) != 0;
+        if (sb_visibility_by_name(f[5]) >= 0) t->nametag = sb_visibility_by_name(f[5]);
+        if (sb_visibility_by_name(f[6]) >= 0) t->death_messages = sb_visibility_by_name(f[6]);
+        if (sb_collision_by_name(f[7]) >= 0) t->collision = sb_collision_by_name(f[7]);
+        sb_team_changed(t);
+        return sb_answer(env, 1);
+    }
+    default: return NULL;
+    }
+}
+
+/* EntityItem.onCollideWithPlayer: the engine's pickup (player.c), on the server's item and player */
+void player_try_pickup(Player *p, Entity *item);                   /* player.c */
+static void JNICALL n_item_pickup(JNIEnv *env, jclass c, jint dim, jint item, jint player) {
+    World *w = ext_world_of(dim, 0);
+    Entity *it = ext_entity(w, item), *p = ext_entity(w, player);
+    (void)env; (void)c;
+    if (it && p && p->kind == ENT_PLAYER && p->player && it->kind == ENT_ITEM) player_try_pickup(p->player, it);
+}
+
+/* ---- the server's command manager, as a mod's ServerCommandManager sees it ------------------------------------- */
+
+/* ICommandManager.executeCommand of a mod: the line run by the engine's dispatcher in that server world as the sender -
+ * a player (with its permission), another entity or a position (id -1: a block, the server, a function's
+ * CommandSenderWrapper: level 2); the number of successful runs */
+static jint JNICALL n_run_command(JNIEnv *env, jclass c, jint dim, jint id, jdouble x, jdouble y, jdouble z, jstring line, jboolean feedback) {
+    World *w = ext_world_of(dim, 0);
+    char *l = fj_cstr_dup(env, line);
+    int r = 0;
+    (void)c;
+    if (w && l) {
+        Entity *e = ext_entity(w, id);
+        /* a player runs it as the player (single player's owner: op level 4), anything else as a wrapper (level 2) */
+        r = commands_execute_in(&g_game, w, e, e ? e->posX : x, e ? e->posY : y, e ? e->posZ : z, l[0] == '/' ? l + 1 : l,
+                                e && e->kind == ENT_PLAYER ? -1 : 2, feedback);
+    }
+    free(l);
+    return r;
+}
+
+/* ServerCommandManager.getCommands: "name\talias\talias" per command */
+static jobjectArray JNICALL n_command_names(JNIEnv *env, jclass c) {
+    const char *names[256], *a1[256], *a2[256];
+    int n = commands_names(names, a1, a2, 256);
+    char **rows = NULL, line[256];
+    int k = 0, cap = 0;
+    (void)c;
+    for (int i = 0; i < n; i++) {
+        snprintf(line, sizeof line, "%s\t%s\t%s", names[i], a1[i] ? a1[i] : "", a2[i] ? a2[i] : "");
+        sb_row_add(&rows, &k, &cap, line);
+    }
+    return sb_rows(env, rows, k);
+}
+
+/* LanguageManager.getLanguages: the game's languages - vanilla's (the asset index's pack.mcmeta) and the active
+ * resource packs' (LanguageMetadataSection) - "code\tname\tregion\tbidirectional" each */
+static jobjectArray JNICALL n_languages(JNIEnv *env, jclass c) {
+    char **rows = NULL, line[256];
+    int n = 0, cap = 0;
+    size_t len;
+    uint8_t *txt = assets_load_index_object("pack.mcmeta", &len);
+    JVal *j = txt ? json_parse((const char *)txt) : NULL;
+    JVal *l = j ? json_get(j, "language") : NULL;
+    (void)c;
+    free(txt);
+    for (int i = 0; l && l->type == J_OBJ && i < l->count; i++) {
+        if (!l->items[i] || l->items[i]->type != J_OBJ) continue;
+        snprintf(line, sizeof line, "%s\t%s\t%s\t%d", l->keys[i], json_str(l->items[i], "name", ""),
+                 json_str(l->items[i], "region", ""), json_bool(l->items[i], "bidirectional", 0));
+        sb_row_add(&rows, &n, &cap, line);
+    }
+    json_free(j);
+    for (int p = 0; p < assets_active_pack_count(); p++) {
+        const AssetPack *pk = assets_active_pack_at(p);
+        for (int i = 0; i < pk->language_count; i++) {
+            snprintf(line, sizeof line, "%s\t%s\t%s\t%d", pk->languages[i].code, pk->languages[i].name, pk->languages[i].region,
+                     pk->languages[i].bidirectional);
+            sb_row_add(&rows, &n, &cap, line);
+        }
+    }
+    return sb_rows(env, rows, n);
+}
+
+/* the client's state a mod reads of Minecraft: {Locale.isUnicode, Minecraft.isUnicode, Minecraft.getDebugFPS,
+ * ambient occlusion level, the client's tick count (GuiIngame.getUpdateCounter), the open-to-LAN flag} */
+static jintArray JNICALL n_client_flags(JNIEnv *env, jclass c) {
+    jint v[6];
+    jintArray a;
+    (void)c;
+    v[0] = i18n_is_unicode();
+    v[1] = gui_is_unicode();
+    v[2] = g_game.fps;
+    v[3] = g_options.ao;
+    v[4] = (jint)g_game.ticks;
+    v[5] = g_server.running && g_server.port > 0;   /* shared to LAN: the server listens */
+    a = (*env)->NewIntArray(env, 6);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 6, v);
+    return a;
+}
+
+/* Chunk.getInhabitedTime: the engine's chunk's (0 for one not loaded) */
+static jlong JNICALL n_chunk_inhabited(JNIEnv *env, jclass c, jint dim, jboolean remote, jint cx, jint cz) {
+    World *w = ext_world_of(dim, remote);
+    Chunk *ch = w ? world_get_chunk_if_loaded(w, cx, cz) : NULL;
+    (void)env; (void)c;
+    return ch ? (jlong)ch->inhabited_time : 0;
+}
+
+/* GuiNewChat (Minecraft.ingameGUI.getChatGUI()): op 0 print json (id: printChatMessageWithOptionalDeletion's line id,
+ * 0 none), 1 addToSentMessages(text), 2 clearChatMessages(sent = id), 3 resetScroll, 4 deleteChatLine(id); the
+ * answer of 5 getSentMessages and 6 {getChatOpen, getLineCount} */
+static jobjectArray JNICALL n_chat_gui(JNIEnv *env, jclass c, jint op, jstring text, jint id) {
+    char *t = text ? fj_cstr_dup(env, text) : NULL;
+    char **rows = NULL, line[64];
+    int n = 0, cap = 0;
+    (void)c;
+    switch (op) {
+    case 0: {
+        NetTextEvent ev[16];
+        int ne = 0;
+        char *f = t ? net_text_format_events(t, ev, 16, &ne) : NULL;
+        if (f) { if (id) game_chat_id(&g_game, id, f); else game_chat(&g_game, "%s", f); free(f); }
+        break;
+    }
+    case 1: gui_chat_add_sent(t); break;
+    case 2: gui_chat_clear(&g_game, id != 0); break;
+    case 3: chat_reset_scroll(); break;
+    case 4: {
+        int k = 0;
+        for (int i = 0; i < g_game.chat_count; i++) if (g_game.chat[i].id != id) g_game.chat[k++] = g_game.chat[i];
+        g_game.chat_count = k;
+        break;
+    }
+    case 5: {
+        const char **sent;
+        int m = gui_chat_sent(&sent);
+        for (int i = 0; i < m; i++) sb_row_add(&rows, &n, &cap, sent[i]);
+        free(t);
+        return sb_rows(env, rows, n);
+    }
+    case 6:
+        snprintf(line, sizeof line, "%d\t%d", g_game.screen && gui_screen_is_chat(g_game.screen), g_game.chat_count);
+        sb_row_add(&rows, &n, &cap, line);
+        free(t);
+        return sb_rows(env, rows, n);
+    default: break;
+    }
+    free(t);
+    return NULL;
+}
+
+/* ForgeChunkManager's forced chunk (slopcraft.forge.ChunkLoading): the server world keeps it, and loads it now when
+ * forced on the server's thread (elsewhere its next tick's random-tick pass meets it loaded or the player brings it) */
+static void JNICALL n_force_chunk(JNIEnv *env, jclass c, jint dim, jint cx, jint cz, jboolean on) {
+    World *w = ext_world_of(dim, 0);
+    (void)env; (void)c;
+    if (!w) return;
+    world_force_chunk(w, cx, cz, on);
+    if (on && ext_server_thread() && !world_chunk_generating(w, cx, cz)) world_get_chunk(w, cx, cz);
+}
+
+/* DynamicTexture / TextureUtil.uploadTexture: a mod's pixels (ARGB ints, as BufferedImage gives them) as the texture of
+ * that name ("minecraft:dynamic/x_1" or a mod's "ns:path"), on the game's thread (where the GL context is) */
+static void JNICALL n_dynamic_texture(JNIEnv *env, jclass c, jstring name, jint w, jint h, jintArray argb) {
+    char n[256], path[320];
+    jsize len = argb ? (*env)->GetArrayLength(env, argb) : 0;
+    (void)c;
+    if (!ext_client_thread() || w <= 0 || h <= 0 || len < (jsize)w * h || (size_t)w * (size_t)h > 16u * 1024 * 1024) return;
+    fj_cstr(env, name, n, sizeof n);
+    const char *colon = strchr(n, ':');
+    if (!colon || !strncmp(n, "minecraft:", 10)) snprintf(path, sizeof path, "%s", colon ? colon + 1 : n);
+    else {
+        const char *p = colon + 1, *slash = strchr(p, '/');
+        if (slash) snprintf(path, sizeof path, "%.*s/%.*s/%s", (int)(slash - p), p, (int)(colon - n), n, slash + 1);
+        else snprintf(path, sizeof path, "%s", p);
+    }
+    jint *px = (*env)->GetIntArrayElements(env, argb, NULL);
+    if (!px) return;
+    uint8_t *rgba = xmalloc((size_t)w * (size_t)h * 4);
+    for (int i = 0; i < w * h; i++) {
+        uint32_t v = (uint32_t)px[i];
+        rgba[i * 4] = (uint8_t)(v >> 16); rgba[i * 4 + 1] = (uint8_t)(v >> 8); rgba[i * 4 + 2] = (uint8_t)v; rgba[i * 4 + 3] = (uint8_t)(v >> 24);
+    }
+    (*env)->ReleaseIntArrayElements(env, argb, px, JNI_ABORT);
+    tex_set_pixels(path, rgba, w, h);
+    free(rgba);
+}
+
 /* GuiIngame.setOverlayMessage: the action bar line of the client's HUD (animate: vanilla's cycling colour) */
 static void JNICALL n_overlay_message(JNIEnv *env, jclass c, jstring text, jboolean animate) {
     char *t = fj_cstr_dup(env, text);
@@ -979,14 +1482,36 @@ static int screen_opening(Game *g, const char *name) {
     return r;
 }
 
+static jint JNICALL n_creative_tab(JNIEnv *env, jclass c) { (void)env; (void)c; return gui_creative_selected_tab(); }
+
+/* PlayerChunkMap.getEntry / PlayerChunkMapEntry: {sent, the entity ids of the entry's players...}, or null when the
+ * server has no entry for the chunk (no player near it) */
+static jintArray JNICALL n_chunk_entry(JNIEnv *env, jclass c, jint dim, jint cx, jint cz) {
+    ServerPlayer *ps[64];
+    jint v[65];
+    int sent = 0;
+    (void)c;
+    World *w = ext_world_of(dim, 0);
+    int n = w ? sv_chunkmap_entry_players(w, cx, cz, &sent, ps, 64) : -1;
+    if (n < 0) return NULL;
+    v[0] = sent;
+    for (int i = 0; i < n; i++) v[i + 1] = ps[i]->p->e.id;
+    jintArray a = (*env)->NewIntArray(env, n + 1);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, n + 1, v);
+    return a;
+}
+
 /* Minecraft.displayGuiScreen of one of vanilla's own screens (new GuiOptions(...), new GuiScreenOptionsSounds(...)):
- * the engine's screen of that class, after GuiOpenEvent was posted for it; 0 when the engine has no such screen */
-static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name) {
-    char n[64];
+ * the engine's screen of that class, after GuiOpenEvent was posted for it; 0 when the engine has no such screen.
+ * arg: GuiChat's text to open with */
+static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name, jstring arg) {
+    char n[64], a[256] = "";
     Screen *s = NULL;
     (void)c;
     if (g_server.thread && net_thread_is_current(g_server.thread)) return JNI_FALSE;
     fj_cstr(env, name, n, sizeof n);
+    if (arg) fj_cstr(env, arg, a, sizeof a);
+    int in_world = g_game.world && g_game.player;
     const ScreenClass *top = g_game.world ? &PAUSE_CLASS : &MAIN_MENU_CLASS;
     Screen *(*sub)(Screen *) = !strcmp(n, "GuiScreenOptionsSounds") ? screen_sounds : !strcmp(n, "GuiVideoSettings") ? screen_video_settings
         : !strcmp(n, "GuiControls") ? screen_controls : !strcmp(n, "GuiLanguage") ? screen_language
@@ -998,6 +1523,14 @@ static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name
         s = sub(opt);
         free(opt->data);
         free(opt);
+    } else if (!strcmp(n, "GuiChat")) {
+        if (in_world) s = screen_chat(a);
+    } else if (!strcmp(n, "GuiInventory") || !strcmp(n, "GuiContainerCreative")) {
+        if (in_world) s = screen_inventory();      /* the creative one in creative mode, as the inventory key opens */
+    } else if (!strcmp(n, "GuiScreenAdvancements")) {
+        if (in_world) s = screen_advancements();
+    } else if (!strcmp(n, "GuiMultiplayer")) {
+        s = screen_multiplayer(NULL);
     } else {
         static const ScreenClass *const TOP[] = {&MAIN_MENU_CLASS, &PAUSE_CLASS, &WORLD_SELECT_CLASS, &CREATE_WORLD_CLASS,
                                                  &GAME_OVER_CLASS, &MOD_LIST_CLASS, &OPTIONS_CLASS};
@@ -1509,7 +2042,9 @@ static const JNINativeMethod g_engine_natives[] = {
     NM("nLangInject", "(Ljava/lang/String;Ljava/lang/String;)V", n_lang_inject),
     NM("nPacksChanged", "(I)V", n_packs_changed),
     NM("nReloadResources", "()V", n_reload_resources),
-    NM("nOpenEngineScreen", "(Ljava/lang/String;)Z", n_open_engine_screen),
+    NM("nOpenEngineScreen", "(Ljava/lang/String;Ljava/lang/String;)Z", n_open_engine_screen),
+    NM("nChunkEntry", "(III)[I", n_chunk_entry),
+    NM("nCreativeTab", "()I", n_creative_tab),
     NM("nEntitiesIn", "(IZIDDDDDD)[I", n_entities_in),
     NM("nSound", "(IZIDDDLjava/lang/String;IFF)V", n_sound),
     NM("nEvent", "(IZIIIIII)V", n_event),
@@ -1533,6 +2068,19 @@ static const JNINativeMethod g_engine_natives[] = {
     NM("nOverlayMessage", "(Ljava/lang/String;Z)V", n_overlay_message),
     NM("nVillage", "(IIIIII)[I", n_village),
     NM("nPlayerList", "()[Ljava/lang/String;", n_player_list),
+    NM("nDynamicTexture", "(Ljava/lang/String;II[I)V", n_dynamic_texture),
+    NM("nForceChunk", "(IIIZ)V", n_force_chunk),
+    NM("nChatGui", "(ILjava/lang/String;I)[Ljava/lang/String;", n_chat_gui),
+    NM("nChunkInhabited", "(IZII)J", n_chunk_inhabited),
+    NM("nClientFlags", "()[I", n_client_flags),
+    NM("nLanguages", "()[Ljava/lang/String;", n_languages),
+    NM("nRunCommand", "(IIDDDLjava/lang/String;Z)I", n_run_command),
+    NM("nCommandNames", "()[Ljava/lang/String;", n_command_names),
+    NM("nItemPickup", "(III)V", n_item_pickup),
+    NM("nSb", "(IZLjava/lang/String;Ljava/lang/String;I)[Ljava/lang/String;", n_sb),
+    NM("nGlStrings", "()[Ljava/lang/String;", n_gl_strings),
+    NM("nVillagerProfessions", "([Ljava/lang/String;)V", n_villager_professions),
+    NM("nVillagerTrade", "(II[B[B[BIIZ)V", n_villager_trade),
     NM("nVillageIds", "(I)[I", n_village_ids),
     NM("nVillageOp", "(IIIIJJI)I", n_village_op),
     NM("nJavaEntities", "()[I", n_java_entities),
@@ -2232,6 +2780,7 @@ static jdoubleArray JNICALL n_view_pos(JNIEnv *env, jclass c, jfloat partial) {
 
 static const JNINativeMethod g_draw_natives[] = {
     NM("nViewPos", "(F)[D", n_view_pos),
+    NM("nGetFloat", "(I)[F", n_get_float),
 };
 
 static void install_draw(JNIEnv *env) {
@@ -2348,18 +2897,19 @@ static float sky_fog_density(void *ctx, float partial) {
     return fj_check(env, "Sky.fogDensity") ? -1.0f : d;
 }
 
-static int sky_fog_render(void *ctx, int mode, float far_dist, float partial, float out[4]) {
+static int sky_fog_render(void *ctx, int mode, float far_dist, float partial, float out[5]) {
     JNIEnv *env = fj_get_env();
-    jfloat v[4];
+    jfloat v[5] = {0, -1, -1, -1, 0};
     (void)ctx;
     if (!env || !g_sky_cls) return 0;
     mods_lock_forge();
     jfloatArray a = (jfloatArray)(*env)->CallStaticObjectMethod(env, g_sky_cls, m_sky_fog_render, mode, far_dist, partial);
     mods_unlock();
     if (fj_check(env, "Sky.fogRender") || !a) return 0;
-    (*env)->GetFloatArrayRegion(env, a, 0, 4, v);
+    jsize len = (*env)->GetArrayLength(env, a);
+    (*env)->GetFloatArrayRegion(env, a, 0, len < 5 ? len : 5, v);
     (*env)->DeleteLocalRef(env, a);
-    for (int i = 0; i < 4; i++) out[i] = v[i];
+    for (int i = 0; i < 5; i++) out[i] = v[i];
     return 1;
 }
 
@@ -3138,6 +3688,7 @@ static void install_blocks(JNIEnv *env) {
 /* ------------------------------------------------------------------ install */
 
 void forge_ext_install(JNIEnv *env) {
+    gl_strings_load();          /* the engine's context is current on this (the game's) thread now */
     register_on(env, "slopcraft/forge/Engine", g_engine_natives, (int)(sizeof g_engine_natives / sizeof g_engine_natives[0]), NULL);
     if (register_on(env, "slopcraft/forge/Net", g_net_natives, (int)(sizeof g_net_natives / sizeof g_net_natives[0]), &g_net_cls)) {
         m_net_receive = (*env)->GetStaticMethodID(env, g_net_cls, "receive", "(Ljava/lang/String;ZII[B)V");
@@ -3155,4 +3706,13 @@ void forge_ext_install(JNIEnv *env) {
     install_worldgen(env);
     install_blocks(env);
     install_ores(env);
+    {
+        jclass v = (*env)->FindClass(env, "slopcraft/forge/Villagers");
+        if (v) {
+            g_villagers_cls = (jclass)(*env)->NewGlobalRef(env, v);
+            (*env)->DeleteLocalRef(env, v);
+            m_villager_trades = (*env)->GetStaticMethodID(env, g_villagers_cls, "trades", "(IIIIIJ)J");
+        }
+        fj_check(env, "Villagers.trades");
+    }
 }

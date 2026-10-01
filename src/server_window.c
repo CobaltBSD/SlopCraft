@@ -1241,16 +1241,8 @@ int minecart_loot_pending(Entity *e);
 /* EntityVillager.getDisplayName: the career name, or the custom name when it has one */
 static void merchant_title(Entity *v, SvWindow *w) {
     if (v->custom_name && v->custom_name[0]) { snprintf(w->name, sizeof w->name, "%s", v->custom_name); return; }
-    static const char *const CAREERS[6][4] = {
-        {"farmer", "fisherman", "shepherd", "fletcher"}, {"librarian", "cartographer", NULL, NULL},
-        {"cleric", NULL, NULL, NULL}, {"armor", "weapon", "tool", NULL}, {"butcher", "leather", NULL, NULL},
-        {"nitwit", NULL, NULL, NULL}};
     int prof = entity_get_int(v, "villager.profession", 0), career = entity_get_int(v, "villager.career", 0);
-    const char *c = NULL;
-    if (prof >= 0 && prof < 6) {
-        if (prof == 2 || prof == 5) c = CAREERS[prof][0];
-        else if (career >= 1 && career <= 4) c = CAREERS[prof][career - 1];
-    }
+    const char *c = villager_career_name(prof, career);   /* vanilla's careers, or a Forge mod profession's */
     if (c) snprintf(w->title_key, sizeof w->title_key, "entity.Villager.%s", c);
     else snprintf(w->title_key, sizeof w->title_key, "entity.Villager.name");
 }

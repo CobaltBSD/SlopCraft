@@ -68,4 +68,31 @@ public class EntityItem extends Entity {
         ItemStack s = getItem();
         return s.isEmpty() ? "item" : s.getDisplayName();
     }
+
+    /* ---- the engine item's owner (only it picks the item up until 200 ticks before it despawns) and thrower */
+    private String sc_owner, sc_thrower;
+    public String getOwner() { return sc_bound ? slopcraft.forge.Engine.entityString(this, "item.owner") : sc_owner; }
+    public void setOwner(String owner) {
+        this.sc_owner = owner;
+        if (sc_bound) slopcraft.forge.Engine.setEntityString(this, "item.owner", owner);
+    }
+    public String getThrower() { return sc_bound ? slopcraft.forge.Engine.entityString(this, "item.thrower") : sc_thrower; }
+    public void setThrower(String thrower) {
+        this.sc_thrower = thrower;
+        if (sc_bound) slopcraft.forge.Engine.setEntityString(this, "item.thrower", thrower);
+    }
+    public int getAge() { return sc_bound ? slopcraft.forge.Engine.entityInt(this, "item.age", false, 0) : 0; }
+
+    /** vanilla's: an item is not walked on, and a player's swing does not hit it */
+    protected boolean canTriggerWalking() { return false; }
+    public boolean canBeAttackedWithItem() { return false; }
+
+    /** vanilla's: fire burns it (DamageSource.IN_FIRE) */
+    protected void dealFireDamage(int amount) { this.attackEntityFrom(net.minecraft.util.DamageSource.IN_FIRE, (float) amount); }
+
+    /** EntityItem.onCollideWithPlayer: the player picks it up, as the engine's own collision does (the pickup delay,
+     *  the owner, EntityItemPickupEvent, the inventory, the stat) */
+    public void onCollideWithPlayer(net.minecraft.entity.player.EntityPlayer entityIn) {
+        if (sc_bound && entityIn != null && entityIn.sc_bound && !world.isRemote) slopcraft.forge.Engine.itemPickup(this, entityIn);
+    }
 }

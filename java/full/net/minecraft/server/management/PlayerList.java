@@ -108,6 +108,33 @@ public class PlayerList {
         }
     }
 
-    public void sendMessageToAllTeamMembers(EntityPlayer player, ITextComponent message) {}
-    public void sendMessageToTeamOrAllPlayers(EntityPlayer player, ITextComponent message) { sendMessage(message); }
+    /** vanilla's: the message to every other online player of the player's team (the engine's scoreboard) */
+    public void sendMessageToAllTeamMembers(EntityPlayer player, ITextComponent message) {
+        net.minecraft.scoreboard.Team team = player == null ? null : player.getTeam();
+        if (team == null) return;
+        for (String s : team.getMembershipCollection()) {
+            EntityPlayerMP p = getPlayerByUsername(s);
+            if (p != null && p != player) p.sendMessage(message);
+        }
+    }
+
+    /** vanilla's: to everyone outside the player's team, or to everyone when it has none */
+    public void sendMessageToTeamOrAllPlayers(EntityPlayer player, ITextComponent message) {
+        net.minecraft.scoreboard.Team team = player == null ? null : player.getTeam();
+        if (team == null) { sendMessage(message); return; }
+        for (EntityPlayerMP p : getPlayers()) if (p.getTeam() != team) p.sendMessage(message);
+    }
+
+    /** vanilla's overload with a Teleporter (Forge's ITeleporter): the engine's travel, the teleporter placing */
+    public void transferPlayerToDimension(EntityPlayerMP player, int dimensionIn, net.minecraft.world.Teleporter teleporter) {
+        player.changeDimension(dimensionIn, teleporter);
+    }
+
+    public net.minecraft.advancements.PlayerAdvancements getPlayerAdvancements(EntityPlayerMP p) { return slopcraft.forge.Advancements.of(p); }
+
+    /** single player: the world's owner (cheats on) is its operator */
+    public String[] getOppedPlayerNames() {
+        String owner = mcServer == null ? null : mcServer.getServerOwner();
+        return owner == null ? new String[0] : new String[] {owner};
+    }
 }

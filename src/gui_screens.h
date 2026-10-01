@@ -130,6 +130,8 @@ extern const ScreenClass MOD_LIST_CLASS;
 void gui_menu_displayed(Game *g);          /* displayGuiScreen(GuiMainMenu / GuiMultiplayer) side effects */
 /* ---- gui_chat.c: GuiNewChat.clearChatMessages and NarratorChatListener ---- */
 void gui_chat_clear(Game *g, int sent);
+void gui_chat_add_sent(const char *msg);                   /* GuiNewChat.addToSentMessages */
+int  gui_chat_sent(const char ***out);                     /* GuiNewChat.getSentMessages */
 int  narrator_active(void);                /* Narrator.active(): 0, no text-to-speech engine */
 void narrator_announce_mode(int mode);     /* NarratorChatListener.announceMode (the SystemToast) */
 /* ---- gui_options.c ---- */
@@ -138,5 +140,8 @@ Screen *screen_snooper(Screen *parent);    /* GuiSnooper */
 void gui_save_options(Game *g);
 void gui_draw_string(const char *s, int x, int y, uint32_t color);    /* Gui.drawString (with shadow) */
 void gui_panorama_draw(Game *g, float timer);                           /* GuiMainMenu.renderSkybox, simplified */
+
+/* gui_inventory.c: the creative screen's selected tab (vanilla's CreativeTabs index; a mod's tabs from 12) */
+int gui_creative_selected_tab(void);
 
 #endif

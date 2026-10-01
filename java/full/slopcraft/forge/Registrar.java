@@ -327,6 +327,9 @@ public final class Registrar {
                 push();
             } else {
                 Recipes.loadJson();
+                // Minecraft.init's OpenGlHelper.initializeTextures: the engine's window - its GL context - exists now
+                try { net.minecraft.client.renderer.OpenGlHelper.initializeTextures(); }
+                catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
                 fireGameDataEvents(rl -> rl.equals(GameData.RECIPES));
                 Recipes.registerLua(LUA_RECIPES);
                 Recipes.report();
@@ -369,6 +372,8 @@ public final class Registrar {
         // an entity added in init - is given to the engine now (push skips what it gave already)
         try { push(); } catch (Throwable t) { Host.log(1, "forge: registering what the mods added in init: " + t); Host.logThrowable(t); }
         Entities.open();
+        ChunkLoading.start();
+        try { if (Engine.wired) Villagers.push(); } catch (Throwable t) { Host.log(1, "forge: villager professions: " + t); Host.logThrowable(t); }
         tileIds();
         creativeSubtypes();
         forgeOres();

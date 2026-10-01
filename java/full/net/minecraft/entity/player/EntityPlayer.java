@@ -49,7 +49,8 @@ public abstract class EntityPlayer extends net.minecraft.entity.EntityLivingBase
 
     public String getName() { return getGameProfile() != null ? getGameProfile().getName() : "Player"; }
 
-    public net.minecraft.scoreboard.Team getTeam() { return null; }
+    /** vanilla's: a player's team is by its name */
+    public net.minecraft.scoreboard.Team getTeam() { return world == null ? null : world.getScoreboard().getPlayersTeam(getName()); }
 
     /** ICommandSender: the engine's permission level for this player (its op level, the host's cheats) */
     public boolean canUseCommand(int permLevel, String commandName) {

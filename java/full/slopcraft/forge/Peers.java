@@ -219,10 +219,15 @@ public final class Peers {
     }
 
     private static MinecraftServer server;
+    /** the server's worlds are being saved and unloaded as it stops (vanilla's stopServer): its object is still there
+     *  for the events of that (isServerRunning already false), as a mod's WorldEvent.Unload handler expects */
+    private static int stopping;
+
+    static synchronized void stopping(boolean on) { stopping += on ? 1 : -1; }
 
     /** The integrated server's view while one runs (FMLCommonHandler.getMinecraftServerInstance), else null. */
     public static synchronized MinecraftServer server() {
-        if (Engine.serverDims() == null) return null;
+        if (Engine.serverDims() == null) return stopping > 0 ? server : null;
         if (server == null) {
             server = Reflect.allocate(net.minecraft.server.integrated.IntegratedServer.class);
             server.sc_refresh();

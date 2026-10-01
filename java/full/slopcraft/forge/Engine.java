@@ -45,9 +45,11 @@ public final class Engine {
     static native void nLangInject(String key, String value);
     static native void nPacksChanged(int count);
     static native void nReloadResources();
-    static native boolean nOpenEngineScreen(String simpleName);
+    static native boolean nOpenEngineScreen(String simpleName, String arg);
     /** the engine's own screen for one of vanilla's classes (GuiOptions, GuiScreenOptionsSounds ...) */
-    public static boolean openEngineScreen(String simpleName) { return wired && nOpenEngineScreen(simpleName); }
+    public static boolean openEngineScreen(String simpleName) { return openEngineScreen(simpleName, null); }
+    /** the engine's screen of vanilla's class simpleName (arg: a chat screen's text) */
+    public static boolean openEngineScreen(String simpleName, String arg) { return wired && nOpenEngineScreen(simpleName, arg); }
     private static volatile boolean resourceReload;
     /** Minecraft.refreshResources after start-up: the engine's whole reload, run at the next client tick */
     public static void requestResourceReload() { resourceReload = true; }
@@ -107,6 +109,60 @@ public final class Engine {
     static native int[] nVillage(int dim, int x, int y, int z, int radius, int id);
     static native int[] nVillageIds(int dim);
     static native String[] nPlayerList();
+    static native void nDynamicTexture(String name, int w, int h, int[] argb);
+    /** a mod's pixels (ARGB) as the engine's texture of that name (DynamicTexture, TextureUtil.uploadTexture) */
+    public static void dynamicTexture(String name, int w, int h, int[] argb) { if (wired && name != null && argb != null) nDynamicTexture(name, w, h, argb); }
+    static native void nForceChunk(int dim, int cx, int cz, boolean on);
+    /** ForgeChunkManager's forced chunks: kept loaded and ticking by the engine (slopcraft.forge.ChunkLoading) */
+    public static void forceChunk(net.minecraft.world.World w, int cx, int cz, boolean on) { if (on(w) && !w.isRemote) nForceChunk(w.sc_dim, cx, cz, on); }
+    static native String[] nChatGui(int op, String text, int id);
+    /** the client's chat (GuiNewChat): forge_ext.c n_chat_gui */
+    public static String[] chatGui(int op, String text, int id) { return wired ? nChatGui(op, text, id) : null; }
+    static native long nChunkInhabited(int dim, boolean remote, int cx, int cz);
+    static native int[] nChunkEntry(int dim, int cx, int cz);
+    static native int nCreativeTab();
+    /** the creative screen's selected tab (CreativeTabs index) */
+    public static int creativeTab() { return wired ? nCreativeTab() : 0; }
+    /** the server's PlayerChunkMap entry of a chunk: {sent to its players (0/1), their entity ids...}; null: none */
+    public static int[] chunkEntry(net.minecraft.world.World w, int cx, int cz) { return on(w) && !w.isRemote ? nChunkEntry(w.sc_dim, cx, cz) : null; }
+    public static long chunkInhabited(net.minecraft.world.World w, int cx, int cz) { return on(w) ? nChunkInhabited(w.sc_dim, w.isRemote, cx, cz) : 0L; }
+    static native int[] nClientFlags();
+    /** {Locale.isUnicode, Minecraft.isUnicode, debug FPS, ambient occlusion, GUI update counter, LAN open} */
+    public static int[] clientFlags() { int[] r = wired ? nClientFlags() : null; return r == null ? new int[6] : r; }
+    static native String[] nLanguages();
+    /** the game's languages: "code\tname\tregion\tbidirectional" each */
+    public static String[] languages() { String[] r = wired ? nLanguages() : null; return r == null ? new String[0] : r; }
+    static native int nRunCommand(int dim, int id, double x, double y, double z, String line, boolean feedback);
+    static native String[] nCommandNames();
+    /** a command line run by the engine's dispatcher as an entity of a server world, or at a position in it */
+    public static int runCommand(net.minecraft.world.World w, net.minecraft.entity.Entity sender, double x, double y, double z, String line, boolean feedback) {
+        return on(w) && !w.isRemote && line != null ? nRunCommand(w.sc_dim, idOf(sender), x, y, z, line, feedback) : 0;
+    }
+    /** the engine's commands: "name\talias\talias" each */
+    public static String[] commandNames() { String[] r = wired ? nCommandNames() : null; return r == null ? new String[0] : r; }
+    static native void nItemPickup(int dim, int item, int player);
+    /** EntityItem.onCollideWithPlayer: the engine's pickup of the item by the player */
+    public static void itemPickup(net.minecraft.entity.Entity item, net.minecraft.entity.Entity player) {
+        if (on(item) && on(player)) nItemPickup(item.world.sc_dim, item.sc_id, player.sc_id);
+    }
+    /** an entity's keyed string ("item.owner", "custom_name"), and setting one (null clears it) */
+    public static String entityString(net.minecraft.entity.Entity e, String key) {
+        if (!on(e)) return null;
+        String s = SimNative.string(e.world.sc_dim, e.world.isRemote, e.sc_id, key);
+        return s == null || s.isEmpty() ? null : s;
+    }
+    public static void setEntityString(net.minecraft.entity.Entity e, String key, String value) {
+        if (on(e) && !e.world.isRemote) SimNative.setString(e.world.sc_dim, e.sc_id, key, value == null ? "" : value);
+    }
+    static native String[] nSb(int op, boolean remote, String a, String b, int v);
+    /** the engine's scoreboard (src/forge/forge_ext.c n_sb): the server's, or the client's copy when remote */
+    public static String[] scoreboard(int op, boolean remote, String a, String b, int v) { return wired ? nSb(op, remote, a, b, v) : null; }
+    static native String[] nGlStrings();
+    /** GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS of the engine's GL context (slopcraft.forge.client.GLInfo) */
+    public static String[] glStrings() { return wired ? nGlStrings() : null; }
+    /** Villagers: Forge's villager professions for the engine, and one trade a mod gave a villager */
+    static native void nVillagerProfessions(String[] rows);
+    static native void nVillagerTrade(int dim, int id, byte[] buy1, byte[] buy2, byte[] sell, int uses, int maxUses, boolean rewardExp);
     static native int nVillageOp(int dim, int id, int op, int entity, long most, long least, int delta);
     static native int[] nJavaEntities();
     static native byte[] nVanillaTile(int dim, int x, int y, int z);

@@ -21,7 +21,9 @@
 #include "render_mobs.h"
 #include "render_tile.h"
 #include "game.h"
+#include "platform.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -153,9 +155,25 @@ static void draw_vertices(GLenum mode, int fmt, const float *p, int n, int per) 
     if (fmt & MOD_VF_NORMAL) { glDisableClientState(GL_NORMAL_ARRAY); glNormal3f(last[k], last[k + 1], last[k + 2]); }
 }
 
+/* GL 1.4's (or ARB_imaging's) entry points a recording may use: the context's own, looked up once */
+typedef void (APIENTRY *BlendColorFn)(GLclampf, GLclampf, GLclampf, GLclampf);
+typedef void (APIENTRY *BlendEquationFn)(GLenum);
+static BlendColorFn blend_color_fn(void) {
+    static int looked;
+    static BlendColorFn fn;
+    if (!looked) { looked = 1; fn = (BlendColorFn)(uintptr_t)plat_gl_proc("glBlendColor"); }
+    return fn;
+}
+static BlendEquationFn blend_equation_fn(void) {
+    static int looked;
+    static BlendEquationFn fn;
+    if (!looked) { looked = 1; fn = (BlendEquationFn)(uintptr_t)plat_gl_proc("glBlendEquation"); }
+    return fn;
+}
+
 void mods_draw_replay(const ModDrawList *l) {
     int fi = 0;
-    int depth = 0, tdepth = 0, texture_mode = 0;
+    int depth = 0, tdepth = 0, texture_mode = 0, adepth = 0;
     const char *bound = NULL;
     if (!l || !l->nops) return;
     glPushAttrib(GL_ALL_ATTRIB_BITS);
@@ -223,6 +241,17 @@ void mods_draw_replay(const ModDrawList *l) {
         case MOD_OP_SHADE: glShadeModel(l->ops[++i] ? GL_SMOOTH : GL_FLAT); break;
         case MOD_OP_DEPTH_FUNC: glDepthFunc((GLenum)l->ops[++i]); break;
         case MOD_OP_CULL_FACE: glCullFace((GLenum)l->ops[++i]); break;
+        case MOD_OP_TEX_ENV: { int t = l->ops[++i], pn = l->ops[++i], v = l->ops[++i]; glTexEnvi((GLenum)t, (GLenum)pn, v); break; }
+        case MOD_OP_TEX_ENV_COLOR: { int t = l->ops[++i], pn = l->ops[++i]; glTexEnvfv((GLenum)t, (GLenum)pn, l->f + fi); fi += 4; break; }
+        case MOD_OP_FOGI: { int pn = l->ops[++i], v = l->ops[++i]; glFogi((GLenum)pn, v); break; }
+        case MOD_OP_FOGF: glFogf((GLenum)l->ops[++i], l->f[fi++]); break;
+        case MOD_OP_FOGV: glFogfv((GLenum)l->ops[++i], l->f + fi); fi += 4; break;
+        case MOD_OP_PUSH_ATTRIB: { int m = l->ops[++i]; if (adepth < 12) { glPushAttrib((GLbitfield)m); adepth++; } break; }
+        case MOD_OP_POP_ATTRIB: if (adepth > 0) { glPopAttrib(); adepth--; } break;
+        case MOD_OP_LOAD_MATRIX: if (!texture_mode) glLoadMatrixf(l->f + fi); fi += 16; break;
+        case MOD_OP_CLEAR: glClear((GLbitfield)l->ops[++i] & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)); break;
+        case MOD_OP_BLEND_COLOR: { BlendColorFn f = blend_color_fn(); if (f) f(l->f[fi], l->f[fi + 1], l->f[fi + 2], l->f[fi + 3]); fi += 4; break; }
+        case MOD_OP_BLEND_EQUATION: { BlendEquationFn f = blend_equation_fn(); int m = l->ops[++i]; if (f) f((GLenum)m); break; }
         case MOD_OP_POLYGON_OFFSET: glPolygonOffset(l->f[fi], l->f[fi + 1]); fi += 2; break;
         case MOD_OP_DRAW: {
             int mode = l->ops[++i], fmt = l->ops[++i], n = l->ops[++i];
@@ -280,6 +309,7 @@ void mods_draw_replay(const ModDrawList *l) {
             break;
         }
     }
+    while (adepth-- > 0) glPopAttrib();
     if (tdepth > 0) {
         glMatrixMode(GL_TEXTURE);
         while (tdepth-- > 0) glPopMatrix();
@@ -363,10 +393,12 @@ float mods_sky_fog_density(float partial) {
 /* ForgeHooksClient.onFogRender, after setupFog set its linear fog: what a handler set with GlStateManager.setFog*
  * replaces it */
 void mods_sky_fog_render(int mode, float far_dist, float partial) {
-    float o[4];
+    float o[5];
     if (!g_sky_set || !g_sky.fog_render || !g_sky.fog_render(g_sky.ctx, mode, far_dist, partial, o)) return;
     if (o[0] > 0.0f) glFogi(GL_FOG_MODE, (GLint)o[0]);
     if (o[1] >= 0.0f) glFogf(GL_FOG_START, o[1]);
     if (o[2] >= 0.0f) glFogf(GL_FOG_END, o[2]);
     if (o[3] >= 0.0f) glFogf(GL_FOG_DENSITY, o[3]);
+    /* GL_FOG_DISTANCE_MODE_NV (a handler that asked GLContext for NV_fog_distance: only offered when the context has it) */
+    if (o[4] > 0.0f) glFogi(0x855A, (GLint)o[4]);
 }

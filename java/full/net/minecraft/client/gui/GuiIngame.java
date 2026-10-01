@@ -13,6 +13,16 @@ public class GuiIngame extends Gui {
         this.setOverlayMessage(component == null ? "" : component.getUnformattedText(), animateColor);
     }
 
+    /** the chat: the engine's (GuiNewChat) */
+    private GuiNewChat sc_chat;
+    public GuiNewChat getChatGUI() {
+        if (sc_chat == null) sc_chat = new GuiNewChat(null);
+        return sc_chat;
+    }
+
+    /** the HUD's tick counter: the client's ticks (an animation's clock) */
+    public int getUpdateCounter() { return slopcraft.forge.Engine.clientFlags()[4]; }
+
     public void setRecordPlayingMessage(String recordName) {
         this.setOverlayMessage(net.minecraft.client.resources.I18n.format("record.nowPlaying", recordName), true);
     }

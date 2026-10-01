@@ -375,6 +375,18 @@ int sv_chunkmap_watching(ServerPlayer *sp, World *w, int cx, int cz) {
     return e && e->sent && pvec_has(e->players, e->player_count, sp);
 }
 
+/* PlayerChunkMap.getEntry as a mod sees it: the players of the chunk's entry (at most max) and whether the chunk
+ * went out to them (sentToPlayers); -1 when the chunk has no entry */
+int sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, ServerPlayer **out, int max) {
+    SvChunkMap *m = map_of(w);
+    SvChunkEntry *e = m ? entry_get(m, cx, cz) : NULL;
+    if (!e) return -1;
+    if (sent) *sent = e->sent;
+    int n = e->player_count < max ? e->player_count : max;
+    for (int i = 0; i < n; i++) out[i] = e->players[i];
+    return n;
+}
+
 int sv_chunkmap_player_count(World *w) {
     SvChunkMap *m = map_of(w);
     return m ? m->player_count : 0;

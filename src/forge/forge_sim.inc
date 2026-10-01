@@ -614,6 +614,8 @@ static jstring JNICALL n_string(JNIEnv *env, jclass c, jint dim, jboolean remote
     if (!e) return NULL;
     fj_cstr(env, key, k, sizeof k);
     if (!strcmp(k, "custom_name")) return fj_str(env, e->custom_name ? e->custom_name : "");
+    if (!strcmp(k, "item.owner")) return fj_str(env, e->item_owner ? e->item_owner : "");
+    if (!strcmp(k, "item.thrower")) return fj_str(env, e->item_thrower ? e->item_thrower : "");
     const char *s = entity_get_string(e, k, NULL);
     return s ? fj_str(env, s) : NULL;
 }
@@ -629,6 +631,9 @@ static void JNICALL n_set_string(JNIEnv *env, jclass c, jint dim, jint id, jstri
         free(e->custom_name);
         e->custom_name = v[0] ? xstrdup(v) : NULL;
     }
+    /* EntityItem.setOwner / setThrower */
+    if (!strcmp(k, "item.owner")) entity_item_set_owner(e, v[0] ? v : NULL);
+    if (!strcmp(k, "item.thrower")) entity_item_set_thrower(e, v[0] ? v : NULL);
 }
 
 static void JNICALL n_set_uuid(JNIEnv *env, jclass c, jint dim, jint id, jlong most, jlong least) {
@@ -820,6 +825,12 @@ static jlong JNICALL n_world_info_field(JNIEnv *env, jclass c, jint dim, jboolea
     (void)c;
     if (!w) return 0;
     fj_cstr(env, key, k, sizeof k);
+    {   /* the 64-bit ones: the times, and the spawn (WorldInfo.setWorldTime / setSpawn) */
+        int64_t *f64 = !strcmp(k, "world_time") ? &w->info.world_time : !strcmp(k, "total_time") ? &w->info.total_time : NULL;
+        if (f64) { if (set && !remote) *f64 = value; return *f64; }
+        int *fs = !strcmp(k, "spawn_x") ? &w->info.spawn_x : !strcmp(k, "spawn_y") ? &w->info.spawn_y : !strcmp(k, "spawn_z") ? &w->info.spawn_z : NULL;
+        if (fs) { if (set && !remote) *fs = (int)value; return *fs; }
+    }
     if (!strcmp(k, "raining")) f = &w->info.raining;
     else if (!strcmp(k, "thundering")) f = &w->info.thundering;
     else if (!strcmp(k, "rain_time")) f = &w->info.rain_time;

@@ -239,11 +239,18 @@ public final class Events {
             ModLoader.dispatchAll(new net.minecraftforge.fml.common.event.FMLServerStoppedEvent());
             return false;
         case WORLD_LOAD:
+            ChunkLoading.worldLoad(w);
             post(new net.minecraftforge.event.world.WorldEvent.Load(w));
             return false;
         case WORLD_SAVE:
-            w.sc_saveData();
-            post(new net.minecraftforge.event.world.WorldEvent.Save(w));
+            Peers.stopping(true);
+            try {
+                w.sc_saveData();
+                ChunkLoading.worldSave(w);
+                post(new net.minecraftforge.event.world.WorldEvent.Save(w));
+            } finally {
+                Peers.stopping(false);
+            }
             return false;
         case CHUNK_WATCH: {
             // PlayerChunkMapEntry: the chunk's data went out to the player (IndustrialCraft sends its tiles' fields)
@@ -256,7 +263,13 @@ public final class Events {
             return false;
         }
         case WORLD_UNLOAD:
-            post(new net.minecraftforge.event.world.WorldEvent.Unload(w));
+            Peers.stopping(true);
+            try {
+                ChunkLoading.worldUnload(w);
+                post(new net.minecraftforge.event.world.WorldEvent.Unload(w));
+            } finally {
+                Peers.stopping(false);
+            }
             return false;
         case KEY_INPUT:
             if (i0 < 0) post(new InputEvent.MouseInputEvent());

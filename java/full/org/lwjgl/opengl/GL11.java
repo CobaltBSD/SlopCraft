@@ -570,7 +570,7 @@ public final class GL11 {
     public static void glAlphaFunc(int p0, float p1) { net.minecraft.client.renderer.GlStateManager.alphaFunc(p0, p1); }
     public static void glClearColor(float p0, float p1, float p2, float p3) {  }
     public static void glClearAccum(float p0, float p1, float p2, float p3) {  }
-    public static void glClear(int p0) {  }
+    public static void glClear(int p0) { slopcraft.forge.client.Draw.clear(p0); }
     public static void glCallLists(java.nio.ByteBuffer p0) {  }
     public static void glCallLists(java.nio.IntBuffer p0) {  }
     public static void glCallLists(java.nio.ShortBuffer p0) {  }
@@ -588,7 +588,7 @@ public final class GL11 {
     public static void glDeleteLists(int p0, int p1) { slopcraft.forge.client.Draw.deleteLists(p0, p1); }
     public static void glDeleteTextures(java.nio.IntBuffer p0) {  }
     public static void glDeleteTextures(int p0) {  }
-    public static void glCullFace(int p0) {  }
+    public static void glCullFace(int p0) { slopcraft.forge.client.Draw.cullFace(p0); }
     public static void glCopyTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7) {  }
     public static void glCopyTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5) {  }
     public static void glCopyTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7) {  }
@@ -660,18 +660,18 @@ public final class GL11 {
     public static boolean glGetBoolean(int p0) { return false; }
     public static void glGetDouble(int p0, java.nio.DoubleBuffer p1) {  }
     public static double glGetDouble(int p0) { return 0; }
-    public static void glGetFloat(int p0, java.nio.FloatBuffer p1) {  }
-    public static float glGetFloat(int p0) { return 0; }
+    public static void glGetFloat(int p0, java.nio.FloatBuffer p1) { slopcraft.forge.client.Draw.getFloat(p0, p1); }
+    public static float glGetFloat(int p0) { return slopcraft.forge.client.Draw.getFloat1(p0); }
     public static void glGetInteger(int p0, java.nio.IntBuffer p1) {  }
     public static int glGetInteger(int p0) { return 0; }
     public static void glGenTextures(java.nio.IntBuffer p0) {  }
     public static int glGenTextures() { return ++textures; }
     public static int glGenLists(int p0) { return slopcraft.forge.client.Draw.genLists(p0); }
-    public static void glFrustum(double p0, double p1, double p2, double p3, double p4, double p5) {  }
+    public static void glFrustum(double p0, double p1, double p2, double p3, double p4, double p5) { slopcraft.forge.client.Draw.frustum(p0, p1, p2, p3, p4, p5); }
     public static void glFrontFace(int p0) {  }
-    public static void glFogf(int p0, float p1) {  }
-    public static void glFogi(int p0, int p1) {  }
-    public static void glFog(int p0, java.nio.FloatBuffer p1) {  }
+    public static void glFogf(int p0, float p1) { slopcraft.forge.client.Draw.fogf(p0, p1); }
+    public static void glFogi(int p0, int p1) { slopcraft.forge.client.Draw.fogi(p0, p1); }
+    public static void glFog(int p0, java.nio.FloatBuffer p1) { slopcraft.forge.client.Draw.fogv(p0, p1); }
     public static void glFog(int p0, java.nio.IntBuffer p1) {  }
     public static void glFlush() {  }
     public static void glFinish() {  }
@@ -709,7 +709,7 @@ public final class GL11 {
     public static int glGetTexEnvi(int p0, int p1) { return 0; }
     public static void glGetTexEnv(int p0, int p1, java.nio.FloatBuffer p2) {  }
     public static float glGetTexEnvf(int p0, int p1) { return 0; }
-    public static java.lang.String glGetString(int p0) { return ""; }
+    public static java.lang.String glGetString(int p0) { return slopcraft.forge.client.Draw.glString(p0); }
     public static void glGetPolygonStipple(java.nio.ByteBuffer p0) {  }
     public static void glGetPolygonStipple(long p0) {  }
     public static boolean glIsList(int p0) { return false; }
@@ -727,9 +727,9 @@ public final class GL11 {
     public static void glMap1d(int p0, double p1, double p2, int p3, int p4, java.nio.DoubleBuffer p5) {  }
     public static void glLogicOp(int p0) {  }
     public static void glLoadName(int p0) {  }
-    public static void glLoadMatrix(java.nio.FloatBuffer p0) {  }
+    public static void glLoadMatrix(java.nio.FloatBuffer p0) { slopcraft.forge.client.Draw.loadMatrix(p0); }
     public static void glLoadMatrix(java.nio.DoubleBuffer p0) {  }
-    public static void glLoadIdentity() {  }
+    public static void glLoadIdentity() { net.minecraft.client.renderer.GlStateManager.loadIdentity(); }
     public static void glListBase(int p0) {  }
     public static void glLineWidth(float p0) { net.minecraft.client.renderer.GlStateManager.glLineWidth(p0); }
     public static void glLineStipple(int p0, short p1) {  }
@@ -742,7 +742,7 @@ public final class GL11 {
     public static void glLight(int p0, int p1, java.nio.FloatBuffer p2) {  }
     public static void glLight(int p0, int p1, java.nio.IntBuffer p2) {  }
     public static boolean glIsTexture(int p0) { return false; }
-    public static void glMatrixMode(int p0) {  }
+    public static void glMatrixMode(int p0) { net.minecraft.client.renderer.GlStateManager.matrixMode(p0); }
     public static void glPolygonStipple(java.nio.ByteBuffer p0) {  }
     public static void glPolygonStipple(long p0) {  }
     public static void glPolygonOffset(float p0, float p1) { net.minecraft.client.renderer.GlStateManager.doPolygonOffset(p0, p1); }
@@ -760,7 +760,7 @@ public final class GL11 {
     public static void glPixelMapu(int p0, java.nio.ShortBuffer p1) {  }
     public static void glPixelMapusv(int p0, int p1, long p2) {  }
     public static void glPassThrough(float p0) {  }
-    public static void glOrtho(double p0, double p1, double p2, double p3, double p4, double p5) {  }
+    public static void glOrtho(double p0, double p1, double p2, double p3, double p4, double p5) { slopcraft.forge.client.Draw.ortho(p0, p1, p2, p3, p4, p5); }
     public static void glNormalPointer(int p0, java.nio.ByteBuffer p1) {  }
     public static void glNormalPointer(int p0, java.nio.DoubleBuffer p1) {  }
     public static void glNormalPointer(int p0, java.nio.FloatBuffer p1) {  }
@@ -808,8 +808,8 @@ public final class GL11 {
     public static void glPopMatrix() { net.minecraft.client.renderer.GlStateManager.popMatrix(); }
     public static void glPushClientAttrib(int p0) {  }
     public static void glPopClientAttrib() {  }
-    public static void glPushAttrib(int p0) {  }
-    public static void glPopAttrib() {  }
+    public static void glPushAttrib(int p0) { slopcraft.forge.client.Draw.pushAttrib(p0); }
+    public static void glPopAttrib() { slopcraft.forge.client.Draw.popAttrib(); }
     public static void glStencilFunc(int p0, int p1, int p2) {  }
     public static void glVertexPointer(int p0, int p1, java.nio.DoubleBuffer p2) {  }
     public static void glVertexPointer(int p0, int p1, java.nio.FloatBuffer p2) {  }
@@ -862,9 +862,9 @@ public final class GL11 {
     public static void glTexGen(int p0, int p1, java.nio.DoubleBuffer p2) {  }
     public static void glTexGeni(int p0, int p1, int p2) {  }
     public static void glTexGen(int p0, int p1, java.nio.IntBuffer p2) {  }
-    public static void glTexEnvf(int p0, int p1, float p2) {  }
-    public static void glTexEnvi(int p0, int p1, int p2) {  }
-    public static void glTexEnv(int p0, int p1, java.nio.FloatBuffer p2) {  }
+    public static void glTexEnvf(int p0, int p1, float p2) { slopcraft.forge.client.Draw.texEnv(p0, p1, (int) p2); }
+    public static void glTexEnvi(int p0, int p1, int p2) { slopcraft.forge.client.Draw.texEnv(p0, p1, p2); }
+    public static void glTexEnv(int p0, int p1, java.nio.FloatBuffer p2) { slopcraft.forge.client.Draw.texEnvColor(p0, p1, p2); }
     public static void glTexEnv(int p0, int p1, java.nio.IntBuffer p2) {  }
     public static void glTexCoordPointer(int p0, int p1, java.nio.DoubleBuffer p2) {  }
     public static void glTexCoordPointer(int p0, int p1, java.nio.FloatBuffer p2) {  }

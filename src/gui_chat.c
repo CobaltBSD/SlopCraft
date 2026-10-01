@@ -35,6 +35,10 @@ static void add_sent(const char *msg) {
     g_sent[g_sent_count++] = xstrdup(msg);
 }
 
+/* GuiNewChat.addToSentMessages / getSentMessages for the mod layers: add one (NULL: none), and the list */
+void gui_chat_add_sent(const char *msg) { if (msg && *msg) add_sent(msg); }
+int gui_chat_sent(const char ***out) { *out = (const char **)g_sent; return g_sent_count; }
+
 /* GuiNewChat.clearChatMessages: the lines, and with sent the input history too (GuiMainMenu / GuiMultiplayer) */
 void gui_chat_clear(Game *g, int sent) {
     g->chat_count = 0;

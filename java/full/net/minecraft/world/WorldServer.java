@@ -21,6 +21,9 @@ public class WorldServer extends World implements net.minecraft.util.IThreadList
         return sc_chunkProvider;
     }
 
+    /** every player of the world sleeps long enough (the engine's count, which skips the night) */
+    public boolean areAllPlayersAsleep() { return slopcraft.forge.Engine.light(this, 0, 0, 0, 9) != 0; }
+
     /** vanilla's: the dimension's generator knows its structures (Twilight Forest's /tffeature, a mod's map) */
     @Override
     public net.minecraft.util.math.BlockPos findNearestStructure(String name, net.minecraft.util.math.BlockPos pos, boolean findUnexplored) {
@@ -81,4 +84,13 @@ public class WorldServer extends World implements net.minecraft.util.IThreadList
     }
 
     public boolean isCallingFromMinecraftThread() { return slopcraft.forge.NativeBridge.onServerThread(); }
+
+    /** Forge's: the directory this dimension saves in (the save itself for the overworld, its DIM<n> for another);
+     *  kept, so that it is still known while the world is saved and unloaded as the server stops */
+    private java.io.File sc_saveDir;
+    public java.io.File getChunkSaveLocation() {
+        java.io.File d = slopcraft.forge.Engine.worldDir(sc_dim);
+        if (d != null) sc_saveDir = d;
+        return sc_saveDir;
+    }
 }

@@ -452,7 +452,13 @@ enum {
     MOD_OP_MATRIX_MODE /* i: GL_MODELVIEW or GL_TEXTURE (an enchantment glint's scrolling) */, MOD_OP_LOAD_IDENTITY,
     MOD_OP_SKULL /* i2: skull type, EnumFacing index; f5: x, y, z, rotation, animation - TileEntitySkullRenderer.renderSkull */,
     MOD_OP_FOG /* i: GL fog mode (0 = leave it); f3: start, end, density (negative = leave it) - GlStateManager.setFog* */,
-    MOD_OP_CULL_FACE /* i: GL_FRONT, GL_BACK or GL_FRONT_AND_BACK - GlStateManager.cullFace */
+    MOD_OP_CULL_FACE /* i: GL_FRONT, GL_BACK or GL_FRONT_AND_BACK - GlStateManager.cullFace */,
+    MOD_OP_TEX_ENV /* i3: target, pname, param - glTexEnvi (an outline's GL_COMBINE / GL_CONSTANT) */,
+    MOD_OP_TEX_ENV_COLOR /* i2: target, pname; f4 - glTexEnvfv (GL_TEXTURE_ENV_COLOR) */,
+    MOD_OP_FOGI /* i2: pname, param - glFogi */, MOD_OP_PUSH_ATTRIB /* i: mask */, MOD_OP_POP_ATTRIB,
+    MOD_OP_LOAD_MATRIX /* f16: column-major, the whole modelview (a billboard from glGetFloat's matrix) */,
+    MOD_OP_CLEAR /* i: glClear's mask */, MOD_OP_BLEND_COLOR /* f4 - glBlendColor */, MOD_OP_BLEND_EQUATION /* i */,
+    MOD_OP_FOGF /* i: pname; f */, MOD_OP_FOGV /* i: pname; f4 - glFogfv (GL_FOG_COLOR) */
 };
 enum { MOD_CAP_BLEND = 1, MOD_CAP_TEXTURE, MOD_CAP_DEPTH, MOD_CAP_CULL, MOD_CAP_LIGHTING, MOD_CAP_ALPHA, MOD_CAP_FOG,
        MOD_CAP_RESCALE_NORMAL, MOD_CAP_POLYGON_OFFSET, MOD_CAP_COLOR_MATERIAL };
@@ -502,7 +508,8 @@ typedef struct ModSkyHooks {
     int   (*render)(void *ctx, int what, float partial, ModDrawList *out);         /* MOD_SKY_RENDERER..CLOUDS; 1 = drawn */
     int   (*fog_colors)(void *ctx, float partial, float rgb[3]);                   /* 1: a handler changed them */
     float (*fog_density)(void *ctx, float partial);                                /* EXP density, < 0 none */
-    int   (*fog_render)(void *ctx, int mode, float far_dist, float partial, float out[4]);   /* 1: {mode, start, end, density} */
+    int   (*fog_render)(void *ctx, int mode, float far_dist, float partial, float out[5]);   /* 1: {mode, start, end, density,
+                                                                                    * NV_fog_distance's mode} */
     void *ctx;
 } ModSkyHooks;
 void  mods_sky_hooks(const ModSkyHooks *h);

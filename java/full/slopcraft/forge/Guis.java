@@ -434,7 +434,8 @@ public final class Guis {
         String n = c.getName();
         for (String p : VANILLA_PACKAGES)
             if (n.startsWith(p) && n.indexOf('.', p.length()) < 0 && n.indexOf('$') < 0)
-                return Engine.openEngineScreen(c.getSimpleName());
+                return Engine.openEngineScreen(c.getSimpleName(),
+                                               s instanceof net.minecraft.client.gui.GuiChat ? ((net.minecraft.client.gui.GuiChat) s).sc_defaultText() : null);
         return false;
     }
 

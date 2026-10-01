@@ -447,6 +447,25 @@ MerchantRecipe *villager_get_recipes(Entity *villager, int *count);
 /* MerchantRecipe use (EntityVillager.useRecipe): increments uses, may unlock the next career level. */
 void  villager_use_recipe(Entity *villager, int index);
 void  villager_set_customer(Entity *villager, Entity *player);        /* NULL when the GUI closes */
+/* Villager professions past vanilla's six - a Forge mod's (VillagerRegistry) - and the trades mods add to any career,
+ * as Forge's EntityVillager has them (src/forge/forge_ext.c). NULL: vanilla's six professions only. */
+typedef struct VillagerModHooks {
+    int  (*profession_count)(void);                    /* every registered profession, vanilla's six first */
+    int  (*career_count)(int profession);              /* careers of a profession past vanilla's */
+    /* the trades the mods give a villager at (profession, career 1.., level 1..), appended to its list after vanilla's
+     * own (all of them for a mod's profession), drawing from the villager's Random as Forge's list does */
+    void (*trades)(Entity *villager, int profession, int career, int level);
+    const char *(*career_name)(int profession, int career);   /* "electricengineer": entity.Villager.<name> */
+    const char *(*skin)(int profession);                      /* a mod profession's skin (the mod layer's path) */
+    const char *(*zombie_skin)(int profession);               /* and its zombie villager's */
+    const char *(*profession_name)(int profession);           /* Forge's "ProfessionName" ("minecraft:farmer") */
+    int  (*profession_id)(const char *name);                  /* -1 when no profession has that name */
+} VillagerModHooks;
+extern const VillagerModHooks *g_villager_mod_hooks;
+/* a trade the hooks add: MerchantRecipe's buy, second buy (may be empty), sell, uses, max uses, reward exp */
+void  villager_add_trade(Entity *villager, ItemStack buy1, ItemStack buy2, ItemStack sell, int uses, int max_uses, int reward_exp);
+/* EntityVillager's career name of a profession and career (1..), vanilla's or a mod's; NULL for none */
+const char *villager_career_name(int profession, int career);
 
 /* ------------------------------------------------------------------ items (projectiles.c / mobs_misc.c) */
 /* ItemBow.onPlayerStoppedUsing */

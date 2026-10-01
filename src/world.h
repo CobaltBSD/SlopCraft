@@ -123,6 +123,7 @@ struct World {
     int unload_cursor;                      /* hash bucket world_unload_far_chunks looks at next */
     uint32_t chunk_loads;                   /* chunks inserted so far */
     int unload_clean, unload_pcx, unload_pcz, unload_radius;   /* the last sweep that found nothing, and its square */
+    int *forced, forced_count, forced_cap;  /* ForgeChunkManager's forced chunks (cx, cz pairs): kept loaded, ticking */
     uint32_t unload_loads;
     ScheduledTick *ticks; int tick_count, tick_cap; int64_t tick_order;
     int skylight_subtracted; /* World.skylightSubtracted */
@@ -237,6 +238,10 @@ void   world_set_host_player(World *w, const Nbt *player);
 /* chunks */
 Chunk *world_get_chunk(World *w, int cx, int cz);         /* loads or generates */
 Chunk *world_get_chunk_if_loaded(World *w, int cx, int cz);
+/* a chunk forced (on) or released (off) - Forge's ForgeChunkManager: not unloaded, random-ticked as near a player,
+ * and loaded now when forced on the world's own thread; and whether it is */
+void   world_force_chunk(World *w, int cx, int cz, int on);
+int    world_chunk_forced(const World *w, int cx, int cz);
 int    world_is_chunk_loaded(World *w, int cx, int cz);
 int    world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_unload_chunk(World *w, int cx, int cz);

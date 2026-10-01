@@ -2,10 +2,11 @@
 #include "textures.h"
 #include "assets.h"
 #include "util.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { char path[128]; Texture tex; } TexEntry;
+typedef struct { char path[128]; Texture tex; int dynamic; } TexEntry;   /* dynamic: pixels a mod gave, not a resource */
 static TexEntry *entries;
 static int entry_count, entry_cap;
 
@@ -140,6 +141,7 @@ void tex_bind(const char *path) { glBindTexture(GL_TEXTURE_2D, tex_get(path)->id
 void tex_reload_all(void) {
     for (int i = 0; i < entry_count; i++) {
         Texture *t = &entries[i].tex;
+        if (entries[i].dynamic) continue;             /* a DynamicTexture is no resource: it stays as its owner set it */
         int w, h;
         uint8_t *px = assets_load_png("minecraft", entries[i].path, &w, &h);
         uint8_t checker[16 * 16 * 4];
@@ -162,3 +164,28 @@ void tex_reload_all(void) {
 }
 
 uint8_t *tex_pixels(const char *path, int *w, int *h) { return assets_load_png("minecraft", path, w, h); }
+
+/* DynamicTexture.updateDynamicTexture / TextureUtil.uploadTexture: a texture of a mod's own pixels under a name
+ * (TextureManager.getDynamicTextureLocation's "dynamic/<name>_<n>"), made or replaced in place; tex_bind finds it */
+void tex_set_pixels(const char *path, const uint8_t *rgba, int w, int h) {
+    TexEntry *e = tex_lookup(path);
+    if (e && e->tex.w == w && e->tex.h == h) { tex_update(&e->tex, rgba); e->dynamic = 1; return; }
+    if (e) {
+        glBindTexture(GL_TEXTURE_2D, e->tex.id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        e->tex.w = w; e->tex.h = h; e->dynamic = 1;
+        return;
+    }
+    Texture t = tex_create(rgba, w, h, 0, 0);
+    if (entry_count == entry_cap) {
+        entry_cap = entry_cap ? entry_cap * 2 : 32;
+        entries = xrealloc(entries, sizeof(TexEntry) * (size_t)entry_cap);
+    }
+    snprintf(entries[entry_count].path, sizeof entries[entry_count].path, "%s", path);
+    entries[entry_count].tex = t;
+    entries[entry_count].dynamic = 1;
+    entry_count++;
+    int was = tex_index_cap;
+    tex_index_grow();
+    if (tex_index_cap == was) tex_index_put(entry_count - 1);
+}

@@ -46,6 +46,8 @@ int  commands_last_stat(int type);
 /* Runs a line as another sender (CommandSenderWrapper: entity may be NULL, position x/y/z, permission level 2,
  * feedback 0 = no chat output at all). For command blocks, sign click events and tests. Returns the success count. */
 int  commands_execute_as(Game *g, Entity *sender, double x, double y, double z, const char *line, int feedback);
+/* the same in world w, with permission perm (< 0: op level 4, the single player's owner) */
+int  commands_execute_in(Game *g, World *w, Entity *sender, double x, double y, double z, const char *line, int perm, int feedback);
 
 /* CommandBlockBaseLogic's command run for command blocks and command block minecarts: sender "@" at x/y/z with
  * `entity` as its entity (NULL for a block), permission 2; output captured into `out` as LastOutput JSON and echoed
@@ -89,6 +91,8 @@ void commands_register_ext(const CmdExt *list, int n);
  * sc.commands, NULL for none. The dispatcher tries vanilla's before a Lua mod's, and a Forge mod's (run by the Forge
  * layer from the command event) before both, so a name two of them share reaches only one: the mods are told. */
 const char *commands_owner(const char *name);
+/* every command's name and its aliases (NULL when none), in ServerCommandManager's registration order */
+int commands_names(const char **names, const char **alias1, const char **alias2, int max);
 extern const char *(*g_mods_command_owner_hook)(const char *name);
 
 void cmdx_fail(void *x, const char *key, int n, ...);                  /* throw new CommandException(key, args) */

@@ -868,6 +868,32 @@ static Chunk **chunks_snapshot(World *w, int *count) {
     return list;
 }
 
+void world_force_chunk(World *w, int cx, int cz, int on) {
+    if (!w) return;
+    for (int i = 0; i < w->forced_count; i++) {
+        if (w->forced[i * 2] != cx || w->forced[i * 2 + 1] != cz) continue;
+        if (on) return;
+        w->forced[i * 2] = w->forced[(w->forced_count - 1) * 2];
+        w->forced[i * 2 + 1] = w->forced[(w->forced_count - 1) * 2 + 1];
+        w->forced_count--;
+        w->unload_clean = 0;                       /* it may go now */
+        return;
+    }
+    if (!on) return;
+    if (w->forced_count == w->forced_cap) {
+        w->forced_cap = w->forced_cap ? w->forced_cap * 2 : 16;
+        w->forced = xrealloc(w->forced, sizeof(int) * 2 * (size_t)w->forced_cap);
+    }
+    w->forced[w->forced_count * 2] = cx;
+    w->forced[w->forced_count * 2 + 1] = cz;
+    w->forced_count++;
+}
+
+int world_chunk_forced(const World *w, int cx, int cz) {
+    for (int i = 0; w && i < w->forced_count; i++) if (w->forced[i * 2] == cx && w->forced[i * 2 + 1] == cz) return 1;
+    return 0;
+}
+
 /* ChunkProviderServer.tick: unloads chunks outside the view distance, a limited amount per tick (vanilla takes up
  * to 100 from its drop queue). Saving only serialises the chunk here (region.c writes it on the writer thread), and
  * the sweep also stops after 2 ms and resumes on the next call, so walking into new land never stalls a frame. */
@@ -888,7 +914,9 @@ void world_unload_far_chunks(World *w, int pcx, int pcz, int radius) {
          * rehash the table under a walk of it */
         int far[64], nfar = 0;
         for (Chunk *c = w->chunk_hash[i]; c && nfar < 32; c = c->hash_next)
-            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) { far[nfar * 2] = c->cx; far[nfar * 2 + 1] = c->cz; nfar++; }
+            if ((abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) && !(w->forced_count && world_chunk_forced(w, c->cx, c->cz))) {
+                far[nfar * 2] = c->cx; far[nfar * 2 + 1] = c->cz; nfar++;
+            }
         for (int k = 0; k < nfar; k++) {
             world_unload_chunk(w, far[k * 2], far[k * 2 + 1]);
             /* stop mid-bucket when the budget is spent; the rest of this bucket is next */
@@ -1851,7 +1879,8 @@ void world_random_ticks(World *w, int pcx, int pcz, int radius) {
     int thundering = (double)(w->thunder_strength * w->rain_strength) > 0.9;       /* World.isThundering */
     for (int i = 0; i < w->chunk_hash_cap; i++) {
         for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
-            if (abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) {
+            /* (Forge's getPersistentChunksIterableFor: a forced chunk ticks as one near a player does) */
+            if ((abs(c->cx - pcx) > radius || abs(c->cz - pcz) > radius) && !(w->forced_count && world_chunk_forced(w, c->cx, c->cz))) {
                 /* PlayerChunkMap.getChunkIterator hands out a chunk whose terrain is populated but whose light is
                  * not whatever its distance from the player, so its Chunk.onTick keeps retrying checkLight. Without
                  * this, chunks past the random-tick range kept their straight-down generateSkylightMap light (dark
@@ -2720,6 +2749,7 @@ void world_close(World *w) {
         while (c) { Chunk *n = c->hash_next; chunk_free(c); c = n; }
     }
     free(w->chunk_hash);
+    free(w->forced);
     free(w->ticks);
     free(w->block_events[0]);
     free(w->block_events[1]);

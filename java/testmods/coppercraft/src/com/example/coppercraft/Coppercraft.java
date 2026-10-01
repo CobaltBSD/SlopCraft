@@ -7,7 +7,8 @@
  *
  * It builds against the full shim (make -C java full full-mods, docs/manual ch. 19) and is the acceptance test for
  * the bridge: every one of its features works in the game - the ore and its drop, the wand, the golem with its
- * attributes, skin and rain damage, the Copper Flats and travel there and back, and the Copper Forge screen.
+ * attributes, skin and rain damage, the Copper Flats and travel there and back, the Copper Forge screen, and the
+ * farmer villager's copper trade.
  */
 package com.example.coppercraft;
 
@@ -80,6 +81,13 @@ public class Coppercraft {
     @Mod.EventHandler
     public void init(FMLInitializationEvent e) {
         MinecraftForge.EVENT_BUS.register(this);
+        /* VillagerRegistry: a trade added to one of vanilla's careers - a farmer's first level also buys copper
+         * ingots, after vanilla's own offers */
+        net.minecraftforge.fml.common.registry.VillagerRegistry.VillagerProfession farmer =
+            net.minecraftforge.fml.common.registry.ForgeRegistries.VILLAGER_PROFESSIONS.getValue(new ResourceLocation("minecraft:farmer"));
+        if (farmer != null)
+            farmer.getCareer(0).addTrade(2, new net.minecraft.entity.passive.EntityVillager.EmeraldForItems(
+                ModItems.COPPER_INGOT, new net.minecraft.entity.passive.EntityVillager.PriceInfo(6, 8)));
         proxy.init();
     }
 

@@ -1621,8 +1621,22 @@ typedef struct {
 } VillagerData;
 
 static VillagerData *VD(const Entity *e) { return (VillagerData *)e->data; }
-/* audit: EntityVillager.getProfession = Math.max(PROFESSION % 6, 0) (the raw value is what setProfession stored) */
-static int villager_prof(const Entity *e) { int p = VD(e)->profession % 6; return p > 0 ? p : 0; }
+const VillagerModHooks *g_villager_mod_hooks;
+/* audit: EntityVillager.getProfession = Math.max(PROFESSION % 6, 0) (the raw value is what setProfession stored).
+ * With Forge's professions registered it is Forge's Math.max(PROFESSION, 0): any registered profession. */
+static int villager_prof(const Entity *e) {
+    if (g_villager_mod_hooks) {
+        int p = VD(e)->profession;
+        return p > 0 && p < g_villager_mod_hooks->profession_count() ? p : 0;
+    }
+    int p = VD(e)->profession % 6;
+    return p > 0 ? p : 0;
+}
+/* VillagerRegistry.setRandomProfession: one of every registered profession (vanilla's rand.nextInt(6) without mods) */
+static int random_profession(JRandom *r) {
+    int n = g_villager_mod_hooks ? g_villager_mod_hooks->profession_count() : 6;
+    return jr_next_int_n(r, n > 0 ? n : 6);
+}
 
 /* The Village a villager / golem remembers may have been removed by VillageCollection.tick since the last home check.
  * Vanilla keeps the dead object (changes to it are invisible); here the entity keeps the village id, which resolves to
@@ -1712,6 +1726,24 @@ static void add_recipe(VillagerData *d, ItemStack buy1, ItemStack buy2, ItemStac
     m->uses = 0; m->max_uses = 7; m->reward_exp = 1;
 }
 
+void villager_add_trade(Entity *e, ItemStack buy1, ItemStack buy2, ItemStack sell, int uses, int max_uses, int reward_exp) {
+    if (!entity_is_type(e, "villager")) { stack_free(&buy1); stack_free(&buy2); stack_free(&sell); return; }
+    VillagerData *d = VD(e);
+    add_recipe(d, buy1, buy2, sell);
+    MerchantRecipe *m = &d->recipes[d->recipe_count - 1];
+    m->uses = uses; m->max_uses = max_uses; m->reward_exp = reward_exp != 0;
+}
+
+const char *villager_career_name(int prof, int career) {
+    static const char *const CAREERS[6][4] = {
+        {"farmer", "fisherman", "shepherd", "fletcher"}, {"librarian", "cartographer", NULL, NULL}, {"cleric", NULL, NULL, NULL},
+        {"armor", "weapon", "tool", NULL}, {"butcher", "leather", NULL, NULL}, {"nitwit", NULL, NULL, NULL}};
+    if (prof >= 6) return g_villager_mod_hooks && g_villager_mod_hooks->career_name ? g_villager_mod_hooks->career_name(prof, career) : NULL;
+    if (prof < 0) return NULL;
+    if (prof == 2 || prof == 5) return CAREERS[prof][0];
+    return career >= 1 && career <= 4 ? CAREERS[prof][career - 1] : NULL;
+}
+
 /* EnchantmentHelper / the Enchantment registry (gui_enchant.c) */
 ItemStack ench_add_random(JRandom *r, ItemStack st, int level, int allow_treasure);
 int  ench_count(void);
@@ -1737,7 +1769,9 @@ static void populate_buying_list(Entity *e) {
     VillagerData *d = VD(e);
     JRandom *r = R(e);
     int prof = villager_prof(e);
-    int careers = CAREER_COUNT[prof] > 0 ? CAREER_COUNT[prof] : 1;
+    int mod = prof >= 6;
+    int careers = mod ? g_villager_mod_hooks->career_count(prof) : CAREER_COUNT[prof] > 0 ? CAREER_COUNT[prof] : 1;
+    if (careers < 1) careers = 1;
     if (d->career == 0 || d->career_level == 0) {
         d->career = jr_next_int_n(r, careers) + 1;
         d->career_level = 1;
@@ -1745,7 +1779,9 @@ static void populate_buying_list(Entity *e) {
         d->career_level++;
     }
     d->has_recipes = 1;
-    if (CAREER_COUNT[prof] == 0) return;
+    /* Forge's career lists: vanilla's trades, then those mods added (all of a mod profession's are the mod's) */
+    if (mod) { g_villager_mod_hooks->trades(e, prof, d->career, d->career_level); return; }
+    if (CAREER_COUNT[prof] == 0) { if (g_villager_mod_hooks) g_villager_mod_hooks->trades(e, prof, d->career, d->career_level); return; }
     int emerald = item_id("emerald");
     for (size_t i = 0; i < sizeof TRADES / sizeof TRADES[0]; i++) {
         const TradeDef *t = &TRADES[i];
@@ -1820,6 +1856,8 @@ static void populate_buying_list(Entity *e) {
         }
         }
     }
+    /* what mods added to this vanilla career's level (VillagerCareer.addTrade), after vanilla's, as Forge orders them */
+    if (g_villager_mod_hooks) g_villager_mod_hooks->trades(e, prof, d->career, d->career_level);
 }
 
 MerchantRecipe *villager_get_recipes(Entity *e, int *count) {
@@ -2035,7 +2073,7 @@ static void villager_on_death(Entity *e, const DamageSource *s) {
 
 static void villager_initial(Entity *e, float c) {
     living_on_initial_spawn(e, c);
-    VD(e)->profession = jr_next_int_n(&e->world->rand, 6);
+    VD(e)->profession = random_profession(&e->world->rand);
     villager_set_additional_tasks(e);
     populate_buying_list(e);
 }
@@ -2051,7 +2089,7 @@ void villager_set_profession(Entity *e, int profession) {
 
 void villager_set_looking_for_home(Entity *e) { if (entity_is_type(e, "villager")) VD(e)->looking_for_home = 1; }
 
-void villager_random_profession(Entity *e) { if (entity_is_type(e, "villager")) VD(e)->profession = jr_next_int_n(&e->world->rand, 6); }
+void villager_random_profession(Entity *e) { if (entity_is_type(e, "villager")) VD(e)->profession = random_profession(&e->world->rand); }
 
 Entity *villager_create_child(Entity *e, Entity *mate) {
     (void)mate;
@@ -2109,6 +2147,11 @@ static void villager_pickup(Entity *e, Entity *item) {
 static void villager_read(Entity *e, const Nbt *t) {
     VillagerData *d = VD(e);
     d->profession = (int)nbt_int(t, "Profession", 0);
+    if (g_villager_mod_hooks && nbt_has(t, "ProfessionName")) {
+        /* Forge: the profession by its registry name (its number follows the installed mods), else a farmer */
+        int id = g_villager_mod_hooks->profession_id(nbt_string(t, "ProfessionName", ""));
+        d->profession = id >= 0 ? id : 0;
+    }
     d->riches = (int)nbt_int(t, "Riches", 0);
     d->career = (int)nbt_int(t, "Career", 0);
     d->career_level = (int)nbt_int(t, "CareerLevel", 0);
@@ -2146,6 +2189,10 @@ static void villager_read(Entity *e, const Nbt *t) {
 static void villager_write(Entity *e, Nbt *t) {
     VillagerData *d = VD(e);
     nbt_set_int(t, TAG_INT, "Profession", villager_prof(e));   /* getProfession() */
+    if (g_villager_mod_hooks) {
+        const char *pn = g_villager_mod_hooks->profession_name(villager_prof(e));
+        if (pn) nbt_set_string(t, "ProfessionName", pn);
+    }
     nbt_set_int(t, TAG_INT, "Riches", d->riches);
     nbt_set_int(t, TAG_INT, "Career", d->career);
     nbt_set_int(t, TAG_INT, "CareerLevel", d->career_level);
@@ -2181,7 +2228,7 @@ static float villager_eye(const Entity *e) { return e->lv && e->lv->growing_age 
 static int villager_can_leash(Entity *e, Entity *p) { (void)e; (void)p; return 0; }
 static int villager_get_int(const Entity *e, const char *k, int *o) {
     VillagerData *d = VD(e);
-    if (!strcmp(k, "villager.profession")) { *o = d->profession % 6 < 0 ? 0 : d->profession % 6; return 1; }
+    if (!strcmp(k, "villager.profession")) { *o = g_villager_mod_hooks ? villager_prof(e) : d->profession % 6 < 0 ? 0 : d->profession % 6; return 1; }
     if (!strcmp(k, "villager.career")) { *o = d->career; return 1; }
     if (!strcmp(k, "villager.head_shake")) { *o = 0; return 1; }
     return 0;

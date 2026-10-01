@@ -227,11 +227,13 @@ public class ShimGen {
         "net/minecraft/world/storage/WorldInfo", "net/minecraft/world/storage/DerivedWorldInfo",
         "net/minecraft/world/storage/MapStorage", "net/minecraft/world/storage/ISaveHandler",
         "net/minecraft/world/storage/SaveFormatOld", "net/minecraft/world/storage/ISaveFormat",
-        "net/minecraft/world/storage/ThreadedFileIOBase", "net/minecraft/world/storage/MapData",
+        "net/minecraft/world/storage/MapData",
         "net/minecraft/world/chunk/storage/", "net/minecraft/world/gen/ChunkGeneratorOverworld",
         "net/minecraft/world/gen/ChunkGeneratorHell", "net/minecraft/world/gen/ChunkGeneratorEnd",
         "net/minecraft/world/gen/ChunkGeneratorFlat", "net/minecraft/world/gen/ChunkGeneratorDebug",
         "net/minecraft/world/gen/ChunkProviderServer", "net/minecraft/world/gen/IChunkGenerator",
+        // (ThreadedFileIOBase, vanilla's background file writer, is real: the engine saves its chunks itself, and
+        // what a mod queues on it - ForgeChunkManager's forcedchunks.dat - is written by vanilla's own thread)
         // the server: its loop, its player list, its connection handling, its command manager (CommandHandler, which
         // it and Forge's ClientCommandHandler extend, is a map of commands and the code that runs one: real)
         "net/minecraft/server/MinecraftServer", "net/minecraft/server/management/PlayerList",
@@ -246,7 +248,8 @@ public class ShimGen {
         "net/minecraft/util/text/translation/I18n", "net/minecraft/util/text/translation/LanguageMap",
         // Forge: the mod loader and lifecycle (the layer's own, written for SlopCraft), the event bus (Forge's
         // generates handler classes with ASM, which is not a library here), networking, dimensions, models,
-        // renderers, chunk loading, and the client/server handlers that reach into the game object
+        // renderers, and the client/server handlers that reach into the game object (ForgeChunkManager is Forge's
+        // own code: slopcraft.forge.ChunkLoading gives its forced chunks to the engine)
         "net/minecraftforge/fml/common/Loader", "net/minecraftforge/fml/common/LoaderState",
         "net/minecraftforge/fml/common/FMLCommonHandler", "net/minecraftforge/fml/common/ModContainer",
         "net/minecraftforge/fml/common/FMLModContainer", "net/minecraftforge/fml/common/DummyModContainer",
@@ -266,7 +269,7 @@ public class ShimGen {
         "net/minecraftforge/fml/common/ObfuscationReflectionHelper", "net/minecraftforge/fml/relauncher/FMLLaunchHandler",
         "net/minecraftforge/fml/relauncher/CoreModManager", "net/minecraftforge/fml/relauncher/FMLInjectionData",
         "net/minecraftforge/fml/client/", "net/minecraftforge/fml/server/",
-        "net/minecraftforge/common/DimensionManager", "net/minecraftforge/common/ForgeChunkManager",
+        "net/minecraftforge/common/DimensionManager",
         "net/minecraftforge/common/ForgeModContainer", "net/minecraftforge/client/model/ModelLoader",
         "net/minecraftforge/client/ForgeHooksClient", "net/minecraftforge/client/ClientCommandHandler",
         "net/minecraftforge/client/GuiIngameForge", "net/minecraftforge/server/command/ForgeCommand",
@@ -352,6 +355,35 @@ public class ShimGen {
         "net/minecraft/entity/EntityBodyHelper", "net/minecraft/entity/EntityCreature", "net/minecraft/entity/EntityFlying",
         "net/minecraft/entity/EntityHanging", "net/minecraft/entity/EntityLeashKnot", "net/minecraft/entity/MultiPartEntityPart",
         "net/minecraft/entity/EntitySpawnPlacementRegistry", "net/minecraft/entity/NpcMerchant",
+        // a villager's trades (ITradeList and vanilla's kinds of it, PriceInfo) are values a mod's career builds its
+        // own from (IndustrialCraft's, Quark's): real, inside the engine's villager
+        "net/minecraft/entity/passive/EntityVillager$ITradeList", "net/minecraft/entity/passive/EntityVillager$PriceInfo",
+        "net/minecraft/entity/passive/EntityVillager$EmeraldForItems", "net/minecraft/entity/passive/EntityVillager$ListItemForEmeralds",
+        "net/minecraft/entity/passive/EntityVillager$ItemAndEmeraldToItem", "net/minecraft/entity/passive/EntityVillager$ListEnchantedItemForEmeralds",
+        "net/minecraft/entity/passive/EntityVillager$ListEnchantedBookForEmeralds", "net/minecraft/entity/passive/EntityVillager$TreasureMapForEmeralds",
+        // GlStateManager's caches of GL state (vanilla's bodies of what the layer does not write by hand keep them, over
+        // the GL11 stand-in that records), and the options a GameSettings lists
+        "net/minecraft/client/renderer/GlStateManager$AlphaState", "net/minecraft/client/renderer/GlStateManager$BlendState",
+        "net/minecraft/client/renderer/GlStateManager$BooleanState", "net/minecraft/client/renderer/GlStateManager$ClearState",
+        "net/minecraft/client/renderer/GlStateManager$Color", "net/minecraft/client/renderer/GlStateManager$ColorLogicState",
+        "net/minecraft/client/renderer/GlStateManager$ColorMask", "net/minecraft/client/renderer/GlStateManager$ColorMaterialState",
+        "net/minecraft/client/renderer/GlStateManager$CullState", "net/minecraft/client/renderer/GlStateManager$DepthState",
+        "net/minecraft/client/renderer/GlStateManager$FogState", "net/minecraft/client/renderer/GlStateManager$PolygonOffsetState",
+        "net/minecraft/client/renderer/GlStateManager$StencilFunc", "net/minecraft/client/renderer/GlStateManager$StencilState",
+        "net/minecraft/client/renderer/GlStateManager$TexGenCoord", "net/minecraft/client/renderer/GlStateManager$TexGenState",
+        "net/minecraft/client/renderer/GlStateManager$TextureState", "net/minecraft/client/settings/GameSettings$Options",
+        "net/minecraft/client/renderer/GlStateManager$Profile",
+        // the view frustum a mod culls against: it reads the projection and modelview with GlStateManager.getFloat
+        // (slopcraft.forge.client.Draw: the engine's matrices)
+        "net/minecraft/client/renderer/culling/",
+        // screens and widgets a mod builds its own from, drawn with the bridged drawing calls like its own screens
+        "net/minecraft/client/gui/GuiLabel", "net/minecraft/client/gui/GuiYesNo", "net/minecraft/client/gui/GuiConfirmOpenLink",
+        "net/minecraftforge/fml/client/GuiScrollingList", "net/minecraftforge/fml/client/DefaultGuiFactory",
+        // a language's code, name and region (LanguageManager is the engine's list of them)
+        "net/minecraft/client/resources/Language",
+        // the toasts a mod shows (Minecraft.getToastGui: vanilla's queue of them, drawn over the HUD by
+        // slopcraft.forge.client.Draw through the recorded calls); the engine shows its own advancement toasts itself
+        "net/minecraft/client/gui/toasts/",
     };
 
     /* Classes under a REAL_EXCEPTIONS prefix that stay the engine's all the same: they have hand-written views the
@@ -373,7 +405,7 @@ public class ShimGen {
                 l = l.trim();
                 if (l.isEmpty() || l.startsWith("#")) continue;
                 // ("stubs <class>": its stubs get vanilla's bodies, but it is not given vanilla's overrides)
-                if (l.startsWith("stubs ")) { TRANSPLANT_ANY.add(l.substring(6).trim()); continue; }
+                if (l.startsWith("stubs ")) { TRANSPLANT_ANY.add(l.substring(6).trim().split("\\s+")[0]); continue; }
                 TRANSPLANT_ANY.add(l);
                 if (!l.endsWith("/")) TRANSPLANTED.add(l);
             }
@@ -383,9 +415,10 @@ public class ShimGen {
     /* An entry ending in / is a package and everything under it; any other entry is exactly one class. */
     static boolean engineOwned(String internal) {
         String top = internal.indexOf('$') > 0 ? internal.substring(0, internal.indexOf('$')) : internal;
-        if (ENGINE_FORCED.contains(top)) return true;
+        // (a nested class named exactly in REAL_EXCEPTIONS is real even inside a forced one: a villager's trades)
+        if (ENGINE_FORCED.contains(top) && !(internal != top && java.util.Arrays.asList(REAL_EXCEPTIONS).contains(internal))) return true;
         for (String p : REAL_EXCEPTIONS) {
-            if (p.endsWith("/") ? top.startsWith(p) : (internal.equals(p) || top.equals(p))) return false;
+            if (p.endsWith("/") ? top.startsWith(p) : (internal.equals(p) || internal.startsWith(p + "$") || top.equals(p))) return false;
         }
         for (String p : ENGINE_PREFIXES) {
             if (p.endsWith("/") ? top.startsWith(p) : top.equals(p)) return true;
@@ -445,7 +478,7 @@ public class ShimGen {
 
     static boolean transplantSource(String internal) {
         String top = internal.indexOf('$') > 0 ? internal.substring(0, internal.indexOf('$')) : internal;
-        for (String p : TRANSPLANT_ANY) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p)) return true;
+        for (String p : TRANSPLANT_ANY) if (p.endsWith("/") ? top.startsWith(p) : top.equals(p) || p.startsWith(top + "$")) return true;
         return false;
     }
 
@@ -801,6 +834,33 @@ public class ShimGen {
             }
             return name;
         }
+        /* A lambda's call site names the method of its functional interface. Forge's own jar left a vanilla
+         * interface's notch name there (ForgeChunkManager's IThreadedFileIO.writeNextIO is "a"), which FML's
+         * deobfuscation at run time maps; here it is mapped as the interface's method is. */
+        @Override public String mapInvokeDynamicMethodName(String name, String desc) {
+            Type ret = Type.getReturnType(desc);
+            if (ret.getSort() != Type.OBJECT) return name;
+            String itf = ret.getInternalName();
+            String notch = notchNodes.containsKey(itf) ? itf : notchOf(itf);
+            ClassNode cn = notch == null ? null : notchNodes.get(notch);
+            if (cn == null) return name;
+            for (MethodNode mn : cn.methods) {
+                if (!mn.name.equals(name) || (mn.access & Opcodes.ACC_ABSTRACT) == 0) continue;
+                String srg = findInInterfaces(notch, name, mn.desc);
+                if (srg != null) return last(srg);
+            }
+            return name;
+        }
+    }
+
+    /** the notch name of a deobfuscated class name, or null */
+    static Map<String, String> notchOfClass;
+    static synchronized String notchOf(String deobf) {
+        if (notchOfClass == null) {
+            notchOfClass = new HashMap<>();
+            for (Map.Entry<String, String> e : notchClass.entrySet()) notchOfClass.putIfAbsent(e.getValue(), e.getKey());
+        }
+        return notchOfClass.get(deobf);
     }
 
     static String superOf(String notchName) {

@@ -15,3 +15,13 @@ stubs net/minecraft/client/gui/Gui
 stubs net/minecraft/client/gui/GuiScreen
 stubs net/minecraft/world/WorldProvider
 stubs net/minecraft/village/Village
+stubs net/minecraft/client/renderer/OpenGlHelper
+stubs net/minecraft/client/renderer/GlStateManager
+stubs net/minecraft/client/renderer/entity/RenderWolf
+stubs net/minecraft/client/shader/Framebuffer
+stubs net/minecraft/client/renderer/RenderGlobal drawSelectionBoundingBox drawBoundingBox renderFilledBox addChainedFilledBoxVertices
+stubs net/minecraft/world/chunk/storage/AnvilChunkLoader readWorldEntity readWorldEntityPos spawnEntity readChunkEntity createEntityFromNBT
+stubs net/minecraft/world/World getCurrentMoonPhaseFactorBody getSunBrightnessFactor getSunBrightnessBody checkBlockCollision isFlammableWithin extinguishFire isMaterialInBB isAnyPlayerWithinRangeAt
+stubs net/minecraft/client/gui/FontRenderer wrapFormattedStringToWidth getFormatFromString setColor enableAlpha getResource sizeStringToWidth
+stubs net/minecraft/client/renderer/entity/RenderPlayer
+stubs net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen

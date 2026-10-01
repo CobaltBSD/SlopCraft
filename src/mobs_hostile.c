@@ -411,7 +411,8 @@ static int standalone_chicken(Entity *o, void *ctx) {
  * fails the instanceof and skips the child block), else the isChild of a GroupData made by the caller. */
 static void zombie_initial_group(Entity *e, float f, int group_child) {
     World *w = e->world;
-    if (is_zvillager(e)) ZD(e)->profession = jr_next_int_n(&w->rand, 6);   /* before super.onInitialSpawn */
+    /* before super.onInitialSpawn; Forge's VillagerRegistry.setRandomProfession: any registered profession */
+    if (is_zvillager(e)) ZD(e)->profession = jr_next_int_n(&w->rand, g_villager_mod_hooks ? g_villager_mod_hooks->profession_count() : 6);
     living_on_initial_spawn(e, f);
     Living *lv = e->lv;
     lv->can_pick_up_loot = jr_next_float(R(e)) < 0.55f * f;
@@ -516,7 +517,12 @@ static void zombie_on_death(Entity *e, const DamageSource *s) {
 }
 
 /* EntityZombieVillager.getProfession: Math.max(PROFESSION % 6, 0) */
-static int zv_profession(const Entity *e) { int p = ZD(e)->profession % 6; return p < 0 ? 0 : p; }
+static int zv_profession(const Entity *e) {
+    /* Forge's getProfession: any registered profession (a mod's past vanilla's six), vanilla's % 6 without them */
+    if (g_villager_mod_hooks) { int p = ZD(e)->profession; return p > 0 && p < g_villager_mod_hooks->profession_count() ? p : 0; }
+    int p = ZD(e)->profession % 6;
+    return p < 0 ? 0 : p;
+}
 
 /* EntityZombieVillager.startConverting */
 static void zv_start_converting(Entity *e, int has_player, int64_t most, int64_t least, int ticks, int from_nbt) {
@@ -619,6 +625,10 @@ static void zombie_read(Entity *e, const Nbt *t) {
     zombie_set_break_doors(e, nbt_int(t, "CanBreakDoors", 0) != 0);
     if (is_zvillager(e)) {
         d->profession = (int)nbt_int(t, "Profession", 0);
+        if (g_villager_mod_hooks && nbt_has(t, "ProfessionName")) {
+            int id = g_villager_mod_hooks->profession_id(nbt_string(t, "ProfessionName", ""));
+            d->profession = id >= 0 ? id : 0;
+        }
         const Nbt *ct = nbt_get(t, "ConversionTime");
         if (ct && ct->type >= TAG_BYTE && ct->type <= TAG_DOUBLE && nbt_int(t, "ConversionTime", -1) > -1) {
             int64_t m = 0, l = 0;
@@ -647,6 +657,10 @@ static void zombie_write(Entity *e, Nbt *t) {
     nbt_set_int(t, TAG_BYTE, "CanBreakDoors", d->can_break_doors);
     if (is_zvillager(e)) {
         nbt_set_int(t, TAG_INT, "Profession", zv_profession(e));
+        if (g_villager_mod_hooks) {
+            const char *pn = g_villager_mod_hooks->profession_name(zv_profession(e));
+            if (pn) nbt_set_string(t, "ProfessionName", pn);
+        }
         nbt_set_int(t, TAG_INT, "ConversionTime", d->converting ? d->conversion_time : -1);
         if (d->has_conv_player) nbt_set_uuid(t, "ConversionPlayer", d->conv_most, d->conv_least);
     }

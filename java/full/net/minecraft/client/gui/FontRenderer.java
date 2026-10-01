@@ -67,4 +67,28 @@ public class FontRenderer implements net.minecraft.client.resources.IResourceMan
     }
 
     public int getWordWrappedHeight(String str, int maxLength) { return FONT_HEIGHT * listFormattedStringToWidth(str, maxLength).size(); }
+
+    /* the font's flags: the engine's font follows the language and the forceUnicodeFont option; a mod that sets one
+     * for its own drawing (a book) has it for itself, as vanilla's FontRenderer object keeps it */
+    private Boolean sc_unicode;
+    private boolean bidiFlag;
+    public boolean getUnicodeFlag() { return sc_unicode != null ? sc_unicode : slopcraft.forge.Engine.clientFlags()[1] != 0; }
+    public void setUnicodeFlag(boolean unicodeFlagIn) { this.sc_unicode = unicodeFlagIn; }
+    public boolean getBidiFlag() { return bidiFlag; }
+    public void setBidiFlag(boolean bidiFlagIn) { this.bidiFlag = bidiFlagIn; }
+
+    /** the engine's font reloads with the resources itself */
+    public void onResourceManagerReload(net.minecraft.client.resources.IResourceManager resourceManager) {}
+
+    /** vanilla's colour table: the sixteen formatting colours and their shadows (TextFormatting's codes 0-9, a-f) */
+    public int getColorCode(char character) {
+        int i = "0123456789abcdef".indexOf(character);
+        if (i < 0) return -1;
+        int j = (i >> 3 & 1) * 85;
+        int r = (i >> 2 & 1) * 170 + j, g = (i >> 1 & 1) * 170 + j, b = (i & 1) * 170 + j;
+        if (i == 6) r += 85;
+        return (r & 255) << 16 | (g & 255) << 8 | b & 255;
+    }
+
+    protected void bindTexture(ResourceLocation location) { net.minecraft.client.Minecraft.getMinecraft().getTextureManager().bindTexture(location); }
 }

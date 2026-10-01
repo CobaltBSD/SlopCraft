@@ -85,6 +85,36 @@ public class WorldInfo {
     public void setDimensionData(int dim, net.minecraft.nbt.NBTTagCompound data) { if (data != null) SC_DIMENSION_DATA.put(dim, data); }
 
     /** the world's rain and thunder strength (World.getRainStrength), in thousandths */
+    /** WorldInfo.setWorldTime / setSpawn: onto the engine's world */
+    public void setWorldTime(long time) { set64("world_time", time); }
+    public void setWorldTotalTime(long time) { set64("total_time", time); }
+    public void setSpawn(net.minecraft.util.math.BlockPos spawnPoint) {
+        set64("spawn_x", spawnPoint.getX()); set64("spawn_y", spawnPoint.getY()); set64("spawn_z", spawnPoint.getZ());
+    }
+    public void setSpawnX(int x) { set64("spawn_x", x); }
+    public void setSpawnY(int y) { set64("spawn_y", y); }
+    public void setSpawnZ(int z) { set64("spawn_z", z); }
+    private void set64(String key, long value) { if (sc_bound && !sc_remote) slopcraft.forge.Sim.worldInfo(sc_dim, false, key, true, value); }
+
+    /* the world border: the engine has none of its own, so it is vanilla's default border */
+    public double getBorderCenterX() { return 0.0D; }
+    public double getBorderCenterZ() { return 0.0D; }
+    public double getBorderSize() { return 6.0E7D; }
+    public long getBorderLerpTime() { return 0L; }
+    public double getBorderLerpTarget() { return 6.0E7D; }
+    public double getBorderSafeZone() { return 5.0D; }
+    public double getBorderDamagePerBlock() { return 0.2D; }
+    public int getBorderWarningDistance() { return 5; }
+    public int getBorderWarningTime() { return 15; }
+
+    /* the version the world is saved as: 1.12.2's */
+    public int getSaveVersion() { return 19133; }
+    public int getVersionId() { return 1343; }
+    public String getVersionName() { return "1.12.2"; }
+    public boolean isVersionSnapshot() { return false; }
+    /** a world being played: now */
+    public long getLastTimePlayed() { return System.currentTimeMillis(); }
+
     public float sc_rainStrength() { return at(13) / 1000.0F; }
     public float sc_thunderStrength() { return at(14) / 1000.0F; }
 }

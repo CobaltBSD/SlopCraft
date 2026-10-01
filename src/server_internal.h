@@ -53,6 +53,7 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds);
 void sv_bus_yield(void);                                       /* server_net.c: between two chunks, see there */
 int  sv_chunkmap_near_player(World *w, int cx, int cz, int radius);
 int  sv_chunkmap_player_count(World *w);
+int  sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, ServerPlayer **out, int max);
 void sv_write_chunk_packet(Buf *b, World *w, Chunk *c, int mask);
 Nbt *sv_tile_update_tag(const Nbt *te);
 int  sv_tile_update_packet(Buf *b, World *w, int x, int y, int z);
