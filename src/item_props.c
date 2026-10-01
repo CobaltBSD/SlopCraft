@@ -107,7 +107,9 @@ static float prop_get(const char *name, void *vctx) {
             double d;
             if (w->dimension == 0) {
                 double yaw = pos_mod((double)e->rotationYaw / 360.0, 1.0);
-                double spawn = atan2((double)w->info.spawn_z - e->posZ, (double)w->info.spawn_x - e->posX) / 6.2831854820251465;
+                int spx, spy, spz;
+                world_spawn_point(w, &spx, &spy, &spz);   /* ItemCompass: World.getSpawnPoint */
+                double spawn = atan2((double)spz - e->posZ, (double)spx - e->posX) / 6.2831854820251465;
                 d = 0.5 - (yaw - 0.25 - spawn);
             } else {
                 d = (double)rand() / ((double)RAND_MAX + 1.0);

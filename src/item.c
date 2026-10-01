@@ -2116,6 +2116,7 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
         }
     }
     if (h.type != HIT_BLOCK) return 0;
+    if (!world_border_allows(w, h.x, h.z)) return -1;          /* World.isBlockModifiable: FAIL */
     if (empty) {
         if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return -1;
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER)) {
@@ -2147,7 +2148,8 @@ static int rc_lilypad(const Item *it, World *w, Entity *p, int hand) {
     const Block *lily = block_or_null(111);
     RayHit h = player_ray_trace_liquid(p, 1);
     if (h.type != HIT_BLOCK) return 0;
-    if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face) || !lily) return -1;
+    if (!world_border_allows(w, h.x, h.z) ||                    /* World.isBlockModifiable */
+        !can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face) || !lily) return -1;
     if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER) && world_is_air(w, h.x, h.y + 1, h.z)) {
         world_set_state(w, h.x, h.y + 1, h.z, lily->default_state, 11);
         if (!entity_is_creative(p)) shrink(st, 1);
@@ -2160,7 +2162,8 @@ static int rc_lilypad(const Item *it, World *w, Entity *p, int hand) {
 static int rc_bottle(World *w, Entity *p) {
     RayHit h = player_ray_trace_liquid(p, 1);
     if (h.type != HIT_BLOCK) return 0;
-    if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return 0;
+    if (!world_border_allows(w, h.x, h.z) ||                    /* World.isBlockModifiable: PASS */
+        !can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return 0;
     if (blk_material(world_get_state(w, h.x, h.y, h.z)) != &MAT_WATER) return 0;
     world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bottle.fill", CAT_NEUTRAL, 1.0f, 1.0f);
     ItemStack n = stack_make(373, 1, 0);

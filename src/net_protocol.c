@@ -467,6 +467,7 @@ typedef struct PipeQ { PipeMsg *v; int head, count, cap; } PipeQ;
 struct NetPipe {
     PipeQ q[2];
     int open[2];          /* the side still has a NetConn attached */
+    NetPipeIoHandler io[2];   /* side s's I/O-thread handler for what the other side writes to it (net.h) */
     int refs;
     NetMutex *m;
 };
@@ -520,6 +521,13 @@ void net_conn_init_pipe(NetConn *c, NetPipe *p, int side) {
 
 int net_conn_is_pipe(const NetConn *c) { return c && c->pipe != NULL; }
 
+void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn) {
+    if (!c || !c->pipe) return;
+    net_mutex_lock(c->pipe->m);
+    c->pipe->io[c->pipe_side] = fn;
+    net_mutex_unlock(c->pipe->m);
+}
+
 int net_conn_pipe_pending(const NetConn *c) {
     if (!c || !c->pipe) return 0;
     net_mutex_lock(c->pipe->m);
@@ -547,8 +555,17 @@ static int pipe_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
         if (!c->error[0]) snprintf(c->error, sizeof c->error, "Connection reset (send failed)");
         return -1;
     }
-    pipeq_push(&p->q[c->pipe_side], id, payload, len);
+    NetPipeIoHandler io = p->io[!c->pipe_side];
+    Buf reply = {0};
+    int reply_id = -1;
+    if (io && io(id, payload, len, &reply_id, &reply)) {
+        /* handled on the receiving end's "event loop": it answers straight back into what it writes to us */
+        if (reply_id >= 0) pipeq_push(&p->q[!c->pipe_side], reply_id, reply.data, reply.len);
+    } else {
+        pipeq_push(&p->q[c->pipe_side], id, payload, len);
+    }
     net_mutex_unlock(p->m);
+    buf_free(&reply);
     c->packets_out++;
     c->bytes_out += (uint64_t)len;
     return 0;

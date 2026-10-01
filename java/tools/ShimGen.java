@@ -276,8 +276,8 @@ public class ShimGen {
         // its generator's own objects, which build through the World view; vanilla's structures stay the engine's
         // (its ChunkGeneratorOverworld is), so these classes only ever run a mod's structures
         "net/minecraft/world/gen/structure/",
-        // a world border is a value (centre, size, listeners): World.getWorldBorder hands a mod one of the default
-        // size to test positions against (Twilight Forest's teleporter)
+        // a world border is a value (centre, size, listeners): World.getWorldBorder hands a mod one holding the
+        // engine's border of that world to test positions against (Twilight Forest's teleporter)
         "net/minecraft/world/border/",
         // a resource pack is a jar or a folder read as files: a mod makes its own (IndustrialCraft's addon packs),
         // and the engine reads its assets through it (slopcraft.forge.client.SCResourceManager.packRead)

@@ -611,6 +611,20 @@ static void sv_install_world(int idx, World *w, int owned) {
     }
     sv_chunkmap_init(w, g_server.view_distance);
     sv_track_init(w);
+    /* the world border: PlayerList.setPlayerManager's and WorldServerMulti's listeners go on the overworld's; the
+     * Nether and the End, which vanilla makes at startup, start from what the overworld's has sent their way since
+     * (their own WorldServerMulti.init reads nothing from level.dat); a mod dimension, made when first needed, from
+     * the constructor's values */
+    if (idx == sv_dim_index(0)) {
+        world_border(w)->listener = sv_world_border_changed;
+    } else if (w->dimension == -1 || w->dimension == 1) {
+        WorldBorder *b = &w->border;
+        if (g_server.border_derived.inited) *b = g_server.border_derived;
+        else wb_init_default(b, 0);
+        b->scale8 = w->dimension == -1;
+        b->world = w;
+        b->listener = NULL;
+    }
     if (g_mods_world_hook) g_mods_world_hook(w, 0);   /* WorldEvent.Load */
 }
 
@@ -625,6 +639,7 @@ static void sv_uninstall_world(int idx) {
     if (idx == sv_dim_index(0)) sv_save_level_data();
     sv_track_free(w);
     sv_chunkmap_free(w);
+    if (w->border.listener == sv_world_border_changed) w->border.listener = NULL;
     if (w->on_block_change == SV_BC[idx]) w->on_block_change = sv_prev_block_change[idx];
     sv_prev_block_change[idx] = NULL;
     int owned = g_server.world_owned[idx];
@@ -713,7 +728,9 @@ int server_start_split(Game *g, const char *world_dir, const char *level_name, c
     /* MinecraftServer.prepareSpawnArea, shortened: the client's "Downloading terrain" screen covers the rest,
      * and the PlayerChunkMap generates what it sends anyway. This only keeps the first join from arriving in a
      * world with no ground under it. */
-    world_request_chunks(w, w->info.spawn_x >> 4, w->info.spawn_z >> 4, 2, 64);
+    int spx, spy, spz;
+    world_spawn_point(w, &spx, &spy, &spz);   /* initialWorldChunkLoad: around getSpawnPoint */
+    world_request_chunks(w, spx >> 4, spz >> 4, 2, 64);
     sv_log("Started the integrated server for \"%s\"", w->info.level_name);
     mods_event_server(1, w->info.level_name);   /* FMLServerStartedEvent */
     return 0;
@@ -867,7 +884,9 @@ int server_start_dedicated(Game *g, const char *dir, const char *level, int port
     g->player = NULL;
     sv_install_world(0, w, 1);
     /* MinecraftServer.prepareSpawnArea: the spawn chunks are loaded before anybody may join */
-    int scx = w->info.spawn_x >> 4, scz = w->info.spawn_z >> 4;
+    int spx, spy, spz;
+    world_spawn_point(w, &spx, &spy, &spz);   /* around getSpawnPoint */
+    int scx = spx >> 4, scz = spz >> 4;
     world_request_chunks(w, scx, scz, 8, 1024);
 
     /* MinecraftServer.applyServerIconToResponse: server-icon.png beside server.properties, 64x64 */

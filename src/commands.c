@@ -4600,112 +4600,66 @@ static void c_trigger(X *x, int argc, char **argv) {
     if (pe->player->game_type == 1) notify(x, 0, "commands.trigger.success", 3, argv[0], argv[1], argv[2]);
 }
 
-/* ---- CommandWorldBorder (WorldBorder state kept in level.dat's Border* keys) ---- */
-typedef struct { int loaded; char dir[1024]; double cx, cz, from, to, buffer, damage; int64_t lerp_ms; double start; int warn_time, warn_dist; } Border;
-static Border g_border;
-static Border *border_of(World *w) {
-    Border *b = &g_border;
-    if (b->loaded && !strcmp(b->dir, w->dir)) return b;
-    Nbt *d = level_data(w);
-    memset(b, 0, sizeof *b);
-    b->loaded = 1;
-    snprintf(b->dir, sizeof b->dir, "%s", w->dir);
-    b->cx = nbt_double(d, "BorderCenterX", 0.0);
-    b->cz = nbt_double(d, "BorderCenterZ", 0.0);
-    b->from = nbt_double(d, "BorderSize", 6.0E7);
-    b->lerp_ms = nbt_int(d, "BorderSizeLerpTime", 0);
-    b->to = nbt_double(d, "BorderSizeLerpTarget", b->from);
-    b->buffer = nbt_double(d, "BorderSafeZone", 5.0);
-    b->damage = nbt_double(d, "BorderDamagePerBlock", 0.2);
-    b->warn_dist = (int)nbt_int(d, "BorderWarningBlocks", 5);
-    b->warn_time = (int)nbt_int(d, "BorderWarningTime", 15);
-    b->start = plat_time();
-    if (b->lerp_ms <= 0) b->to = b->from;
-    return b;
-}
-static int64_t border_remaining(Border *b) {
-    int64_t left = b->lerp_ms - (int64_t)((plat_time() - b->start) * 1000.0);
-    return left > 0 ? left : 0;
-}
-static double border_diameter(Border *b) {
-    if (b->lerp_ms <= 0) return b->to;
-    double f = (plat_time() - b->start) * 1000.0 / (double)b->lerp_ms;
-    return f >= 1.0 ? b->to : b->from + (b->to - b->from) * f;
-}
-static void border_set(World *w, Border *b, double from, double to, int64_t ms) {
-    b->from = from; b->to = to; b->lerp_ms = ms; b->start = plat_time();
-    Nbt *d = level_data(w);
-    nbt_set_double(d, TAG_DOUBLE, "BorderSize", ms > 0 ? from : to);
-    nbt_set_int(d, TAG_LONG, "BorderSizeLerpTime", ms);
-    nbt_set_double(d, TAG_DOUBLE, "BorderSizeLerpTarget", to);
-}
-static void border_save(World *w, Border *b) {
-    Nbt *d = level_data(w);
-    nbt_set_double(d, TAG_DOUBLE, "BorderCenterX", b->cx);
-    nbt_set_double(d, TAG_DOUBLE, "BorderCenterZ", b->cz);
-    nbt_set_double(d, TAG_DOUBLE, "BorderSafeZone", b->buffer);
-    nbt_set_double(d, TAG_DOUBLE, "BorderDamagePerBlock", b->damage);
-    nbt_set_int(d, TAG_INT, "BorderWarningBlocks", b->warn_dist);
-    nbt_set_int(d, TAG_INT, "BorderWarningTime", b->warn_time);
+/* ---- CommandWorldBorder: the overworld's WorldBorder (world.h), getWorldBorder(server) = worlds[0]'s. Every change
+ * goes through the border's setters, so the server's listener tells the clients and the other dimensions, and
+ * the next level.dat save writes it (WorldServer.saveLevel). ---- */
+static WorldBorder *command_border(X *x) {
+    World *ow = server_overworld();
+    return world_border(ow ? ow : x->s->w);
 }
 static void c_worldborder(X *x, int argc, char **argv) {
     if (argc < 1) xusage(x, "commands.worldborder.usage");
-    World *w = x->s->w;
-    Border *b = border_of(w);
+    WorldBorder *b = command_border(x);
     const char *c = argv[0];
     if (!strcmp(c, "set") || !strcmp(c, "add")) {
         int add = c[0] == 'a';
         if (argc != 2 && argc != 3) xusage(x, add ? "commands.worldborder.add.usage" : "commands.worldborder.set.usage");
         /* set: from getTargetSize(); add: from getDiameter() plus getTimeUntilTarget() */
-        double cur = add ? border_diameter(b) : b->to;
+        double cur = add ? wb_diameter(b) : wb_target_size(b);
         double to = add ? cur + p_dbl_b(x, argv[1], -cur, 6.0E7 - cur) : p_dbl_b(x, argv[1], 1.0, 6.0E7);
-        int64_t ms = (add ? border_remaining(b) : 0) + (argc > 2 ? p_long_b(x, argv[2], 0, 9223372036854775LL) * 1000 : 0);
+        int64_t ms = (add ? wb_time_until_target(b) : 0) + (argc > 2 ? p_long_b(x, argv[2], 0, 9223372036854775LL) * 1000 : 0);
         if (ms > 0) {
-            border_set(w, b, cur, to, ms);
+            wb_set_transition_lerp(b, cur, to, ms);
             notify(x, 0, cur > to ? "commands.worldborder.setSlowly.shrink.success" : "commands.worldborder.setSlowly.grow.success", 3,
                    S_fmt("%.1f", to), S_fmt("%.1f", cur), S_int(ms / 1000));
         } else {
-            border_set(w, b, to, to, 0);
+            wb_set_transition(b, to);
             notify(x, 0, "commands.worldborder.set.success", 2, S_fmt("%.1f", to), S_fmt("%.1f", cur));
         }
     } else if (!strcmp(c, "center")) {
         if (argc != 3) xusage(x, "commands.worldborder.center.usage");
-        b->cx = p_rel(x, x->s->bx + 0.5, argv[1], 1);
-        b->cz = p_rel(x, x->s->bz + 0.5, argv[2], 1);
-        border_save(w, b);
-        notify(x, 0, "commands.worldborder.center.success", 2, S_dbl(b->cx), S_dbl(b->cz));
+        double cx = p_rel(x, x->s->bx + 0.5, argv[1], 1);
+        double cz = p_rel(x, x->s->bz + 0.5, argv[2], 1);
+        wb_set_center(b, cx, cz);
+        notify(x, 0, "commands.worldborder.center.success", 2, S_dbl(cx), S_dbl(cz));
     } else if (!strcmp(c, "damage")) {
         if (argc < 2) xusage(x, "commands.worldborder.damage.usage");
         if (!strcmp(argv[1], "buffer")) {
             if (argc != 3) xusage(x, "commands.worldborder.damage.buffer.usage");
-            double v = p_dbl_b(x, argv[2], 0.0, DBL_MAX), old = b->buffer;
-            b->buffer = v;
-            border_save(w, b);
+            double v = p_dbl_b(x, argv[2], 0.0, DBL_MAX), old = b->damage_buffer;
+            wb_set_damage_buffer(b, v);
             notify(x, 0, "commands.worldborder.damage.buffer.success", 2, S_fmt("%.1f", v), S_fmt("%.1f", old));
         } else if (!strcmp(argv[1], "amount")) {
             if (argc != 3) xusage(x, "commands.worldborder.damage.amount.usage");
-            double v = p_dbl_b(x, argv[2], 0.0, DBL_MAX), old = b->damage;
-            b->damage = v;
-            border_save(w, b);
+            double v = p_dbl_b(x, argv[2], 0.0, DBL_MAX), old = b->damage_amount;
+            wb_set_damage_amount(b, v);
             notify(x, 0, "commands.worldborder.damage.amount.success", 2, S_fmt("%.2f", v), S_fmt("%.2f", old));
         }
     } else if (!strcmp(c, "warning")) {
         if (argc < 2) xusage(x, "commands.worldborder.warning.usage");
         if (!strcmp(argv[1], "time")) {
             if (argc != 3) xusage(x, "commands.worldborder.warning.time.usage");
-            int v = p_int_b(x, argv[2], 0, INT_MAX), old = b->warn_time;
-            b->warn_time = v;
-            border_save(w, b);
+            int v = p_int_b(x, argv[2], 0, INT_MAX), old = b->warning_time;
+            wb_set_warning_time(b, v);
             notify(x, 0, "commands.worldborder.warning.time.success", 2, S_int(v), S_int(old));
         } else if (!strcmp(argv[1], "distance")) {
             if (argc != 3) xusage(x, "commands.worldborder.warning.distance.usage");
-            int v = p_int_b(x, argv[2], 0, INT_MAX), old = b->warn_dist;
-            b->warn_dist = v;
-            border_save(w, b);
+            int v = p_int_b(x, argv[2], 0, INT_MAX), old = b->warning_distance;
+            wb_set_warning_distance(b, v);
             notify(x, 0, "commands.worldborder.warning.distance.success", 2, S_int(v), S_int(old));
         }
     } else if (!strcmp(c, "get")) {
-        double d = border_diameter(b);
+        double d = wb_diameter(b);
         set_stat(x->s, ST_QUERY, floor_i(d + 0.5));
         say_tr(x->s, "", "commands.worldborder.get.success", 1, S_fmt("%.0f", d));
     } else xusage(x, "commands.worldborder.usage");

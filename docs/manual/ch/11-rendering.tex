@@ -186,7 +186,12 @@ in order:
         (\rid{render_entities}), tile entities (\rid{render_tile_entities}), then every other entity and the glowing
         outlines (\rid{render_world_entities});
   \item draw the block selection box and the block-breaking overlay;
-  \item draw particles, then rain and snow;
+  \item draw particles, then rain and snow, then the world border (\rid{render_world_border},
+        \java{RenderGlobal.\allowbreak{}renderWorldBorder}): within the render distance of the border,
+        \texttt{forcefield.png} on each wall in reach, from $y=0$ to 256 in one-block columns, scrolling diagonally once
+        every three seconds, added on (\texttt{SRC\_ALPHA, ONE}) with alpha $(1 - d/r)^4$ for a distance $d$ and a
+        render distance $r$ in blocks, polygon offset $-3$, and the colour of its state --- blue standing, green
+        growing, red shrinking;
   \item draw the \texttt{TRANSLUCENT} layer with blending on, depth writes off and smooth shading;
   \item disable fog and, when the eyes are at or above $y=128$, draw the clouds;
   \item clear the depth buffer and draw the first-person hand (\java{EntityRenderer.\allowbreak{}renderHand}).

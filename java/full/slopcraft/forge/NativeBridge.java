@@ -51,6 +51,9 @@ public final class NativeBridge {
     static native boolean rainingAt(int dim, boolean remote, int x, int y, int z);
     /** [seed, world time, total time, raining, thundering, loaded] */
     static native long[] worldInfo(int dim, boolean remote);
+    /** {centre x, centre z, diameter, target, time left, world size, damage amount, damage buffer, warning time,
+     *  warning distance, valid} - the engine's world border of that world */
+    static native double[] worldBorder(int dim, boolean remote);
 
     // ---- entities
     /** see ENTITY_FIELDS in forge_bridge.c for the layout */

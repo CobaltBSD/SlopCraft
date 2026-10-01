@@ -73,8 +73,8 @@ non-blocking, and all reading, decoding and handling happen on the main thread i
   \item once the player's chunk has arrived: sends a held-item change if the hotbar slot changed
         (\java{PlayerControllerMP.syncCurrentPlayItem}), sends abilities if the flying state changed, and sends the
         position packets (Section~\ref{sec:net-movement});
-  \item counts down the title timer, flushes the send buffer, and disconnects with ``Timed out'' when nothing has
-        arrived for 30 seconds.
+  \item counts down the title timer, flushes the send buffer, and, on a socket connection, disconnects with ``Timed
+        out'' when nothing has arrived for 30 seconds.
 \end{enumerate}
 
 Everything in \src{net\_client.c} is independent of OpenGL and of the screen system. Reactions that need the
@@ -209,9 +209,20 @@ completion and difficulty) are handled whenever they arrive.
 \subsection{Keep-alive, time-out and disconnecting}
 
 \java{SPacketKeepAlive} carries a long (1.12.2 changed it from an int), and the handler echoes it at once in
-\java{CPacketKeepAlive}. The server sends one every 15 seconds and drops a client that does not answer. The client
-disconnects with ``Timed out'' when nothing at all has arrived for 30 seconds, the \java{ReadTimeoutHandler(30)} of
-vanilla's pipeline.
+\java{CPacketKeepAlive}. The server sends one every 15 seconds and drops a client that has not answered the last one
+by then (\texttt{disconnect.timeout}); an answer with the wrong key drops anybody but the integrated server's owner.
+The client disconnects with ``Timed out'' when nothing at all has arrived for 30 seconds, the
+\java{ReadTimeoutHandler(30)} of vanilla's pipeline --- on a socket connection only.
+
+Single player's loopback has neither problem, as vanilla's has neither. \java{provideLocalClient}'s LocalChannel carries
+the packet handler and no \java{ReadTimeoutHandler}, so the client never times out on silence over the pipe: and
+silence is exactly what a paused integrated server sends, since \java{IntegratedServer.tick} runs nothing but its task
+queue while the game is paused, keep-alives included (applying the socket's rule to the pipe ended every visit to the
+pause menu longer than 30 seconds with ``Timed out''). And \java{NetHandlerPlayClient.handleKeepAlive} is one of the
+handlers that do not go through \java{checkThreadAndEnqueue}: Netty answers it on the channel's event loop, however
+long the client's main thread is busy. A pipe has no event loop, so it calls the client's answer itself, on the
+server's thread, as the keep-alive is written (\texttt{NetPipeIoHandler} in \src{net.h}); a client stuck for longer
+than the server's 15 seconds --- a long frame, a window being dragged --- is no longer dropped either.
 
 \texttt{net\_disconnect} flushes what is still queued, waiting up to 200\,ms, closes the socket, frees the remote
 world and the player, resets the session state and, when there is a reason, shows it on the disconnected screen.
@@ -343,7 +354,8 @@ Netty completion listener does.
 \java{PlayerList.initializeConnectionToPlayer} sends, in this order: \java{SPacketJoinGame}, the \texttt{MC|Brand}
 payload, \java{SPacketServerDifficulty}, \java{SPacketPlayerAbilities}, \java{SPacketHeldItemChange}, the
 permission level as an \java{SPacketEntityStatus}, the yellow \texttt{multiplayer.player.joined} line, the player
-list entries both ways, \java{SPacketPlayerPosLook}, the world border, the time, the spawn position, the weather if
+list entries both ways, \java{SPacketPlayerPosLook}, the world border (INITIALIZE of the overworld's), the time, the
+spawn position (\java{getSpawnPoint}), the weather if
 it is raining, and the inventory as \java{SPacketWindowItems}. \src{server\_chunks.c} is
 \java{PlayerChunkMap}/\java{PlayerChunkMapEntry}: it keeps an entry per chunk of each player's view square, sends
 the nearest first, sends \java{SPacketUnloadChunk} for the chunks a moving player leaves behind, and turns block
@@ -815,7 +827,7 @@ important ones in detail.
 \texttt{0x35} & \java{SPacketRespawn} & Respawn, or change of dimension with a fresh world. \\
 \texttt{0x36} & \java{SPacketEntityHeadLook} & Head yaw. \\
 \texttt{0x37} & \java{SPacketSelectAdvancementsTab} & Stored. \\
-\texttt{0x38} & \java{SPacketWorldBorder} & Centre and size stored; nothing draws or collides with the border. \\
+\texttt{0x38} & \java{SPacketWorldBorder} & All six actions applied to the client world's border. \\
 \texttt{0x39} & \java{SPacketCamera} & Entity id stored; the camera does not follow it. \\
 \texttt{0x3A} & \java{SPacketHeldItemChange} & Hotbar slot. \\
 \texttt{0x3B} & \java{SPacketDisplayObjective} & Scoreboard display slot. \\
@@ -987,8 +999,10 @@ for example, therefore keeps its old value until the chunk is reloaded.
 \texttt{doDaylightCycle} rule is off: the absolute value is used and the clock stops, as in
 \java{WorldClient.setWorldTime}. \java{SPacketChangeGameState} 1 and 2 start and stop rain with vanilla's inverted
 reset of the rain strength (0 when rain starts, 1 when it stops, so that it fades), and 7 and 8 set the rain and
-thunder strength directly. \java{SPacketWorldBorder} stores the centre and the size, or the target size of a
-lerp; the warning fields are skipped.
+thunder strength directly. \java{SPacketWorldBorder} is applied to the client world's own border as
+\java{SPacketWorldBorder.apply} does: SET\_SIZE, LERP\_SIZE (from, to and the time left), SET\_CENTER, the two warning
+settings, and INITIALIZE with all of them and the world size. The Nether's border divides the centre by 8
+(\S\ref{sec:world-border}).
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Entities}
@@ -1495,8 +1509,8 @@ converted at all, and their chunks are generated anew.
 
 \texttt{level.dat} is a gzip-compressed compound with one child, \texttt{Data}. \texttt{info\_from\_nbt} reads the
 keys the game needs into \texttt{WorldInfo} and keeps the whole tree. \texttt{info\_to\_nbt} writes the modelled keys
-back into that same tree before saving, so keys SlopCraft does not model (\texttt{SizeOnDisk}, the \texttt{Border*}
-keys when \texttt{/worldborder} was never used, anything a mod added) survive a save. The keys written are:
+back into that same tree before saving, so keys SlopCraft does not model (\texttt{SizeOnDisk}, anything a mod added)
+survive a save. The keys written are:
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.32\linewidth}>{\raggedright\arraybackslash}p{0.62\linewidth}@{}}
 \toprule
@@ -1516,17 +1530,21 @@ keys when \texttt{/worldborder} was never used, anything a mod added) survive a 
 \texttt{version}, \texttt{DataVersion}, \texttt{Version} & 19133 (Anvil), 1343, and
   \texttt{\{Id:1343, Name:"1.12.2", Snapshot:0b\}}. \\
 \texttt{Player} & The local player (below). \\
+\texttt{BorderCenterX}, \texttt{BorderCenterZ}, \texttt{BorderSize}, \texttt{BorderSizeLerpTime},
+  \texttt{BorderSizeLerpTarget}, \texttt{BorderSafeZone}, \texttt{BorderDamagePerBlock}, \texttt{BorderWarningBlocks},
+  \texttt{BorderWarningTime} & The overworld's world border as \java{WorldServer.saveLevel} copies it: the diameter at
+  the save, the time a resize has left, and the two warnings as doubles. \\
 \bottomrule
 \end{longtable}
 
 \noindent Other modules write their own keys into the same tree: \texttt{GameRules} (\texttt{/gamerule}),
-\texttt{BorderCenterX} and the other border keys (\texttt{/worldborder}), and \texttt{DimensionData} (the End's
+and \texttt{DimensionData} (the End's
 dragon fight). When reading, a missing \texttt{DayTime} defaults to \texttt{Time}, and a missing
 \texttt{allowCommands} is true only in creative mode.
 
 \begin{deviation}{keys of a new world}
 Vanilla writes every key of \java{WorldInfo.updateTagCompound} from the start. A world SlopCraft creates has no
-\texttt{SizeOnDisk}, border keys, \texttt{DimensionData} or \texttt{GameRules} until something sets them; the Java
+\texttt{SizeOnDisk}, \texttt{DimensionData} or \texttt{GameRules} until something sets them; the Java
 game supplies its defaults when they are missing, so it plays the same. \texttt{generatorVersion} is written as 1
 for every world type, where vanilla writes 0 for all types but \texttt{default}. Only \texttt{default} is versioned
 (0 would select \texttt{default\_1\_1}), so both games read the world the same way.

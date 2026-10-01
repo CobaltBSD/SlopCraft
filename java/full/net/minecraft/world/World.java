@@ -917,10 +917,27 @@ public abstract class World implements IBlockAccess {
         return rand;
     }
 
-    /** a world border of the default size (the engine keeps the real one) */
+    /** vanilla's WorldBorder holding the engine's border of this world (the engine keeps the real one: its
+     *  commands, packets, collision and damage), copied in when asked for, at most every 50 ms */
     private net.minecraft.world.border.WorldBorder sc_border;
+    private long sc_border_read;
     public net.minecraft.world.border.WorldBorder getWorldBorder() {
         if (sc_border == null) sc_border = new net.minecraft.world.border.WorldBorder();
+        long now = System.currentTimeMillis();
+        if (now - sc_border_read >= 50L) {
+            sc_border_read = now;
+            double[] v = slopcraft.forge.Bridge.worldBorder(sc_dim, isRemote);
+            if (v != null) {
+                sc_border.setCenter(v[0], v[1]);
+                if (v[4] > 0) sc_border.setTransition(v[2], v[3], (long) v[4]);
+                else sc_border.setTransition(v[3]);
+                sc_border.setSize((int) v[5]);
+                sc_border.setDamageAmount(v[6]);
+                sc_border.setDamageBuffer(v[7]);
+                sc_border.setWarningTime((int) v[8]);
+                sc_border.setWarningDistance((int) v[9]);
+            }
+        }
         return sc_border;
     }
 

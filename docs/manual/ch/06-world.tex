@@ -72,7 +72,40 @@ $\min(7 \times \text{level}, 100)$ drop, split into vanilla's orb sizes.
 On respawn, a bed spawn point is used only if the bed is still there and has a safe exit; a forced spawn point only if
 the two blocks there are passable. Otherwise the chat shows ``Your home bed was missing or obstructed'', the spawn point
 is forgotten, and the player appears at the world spawn --- offset at random by up to \texttt{spawnRadius} blocks
-outside adventure mode, as vanilla's \java{EntityPlayerMP} constructor does.
+outside adventure mode, but never further than the world border is from the spawn, as vanilla's \java{EntityPlayerMP}
+constructor does.
+
+\section{The world border}
+\label{sec:world-border}
+
+Every \texttt{World} has a \java{WorldBorder} (\src{world.c}, \texttt{world\_border}): a square of a given diameter
+around a centre, clamped to $\pm29\,999\,984$. It is made with the constructor's values (diameter $6\cdot10^7$, damage
+0.2 per block beyond a 5-block safe zone, warnings at 5 blocks and 15 seconds); the server's overworld then reads
+\texttt{level.dat}'s \texttt{Border*} keys, as \java{WorldServer.init} does, and \java{WorldServer.saveLevel} writes them
+back. A resize interpolates the diameter on the wall clock with vanilla's float division, and the first
+\java{getDiameter} after it ends turns it into a plain size, which tells the listeners. \texttt{/worldborder} changes the
+overworld's (chapter~\ref{ch:commands}).
+
+\paragraph{Listeners.} The server puts vanilla's listeners on its overworld's border: \java{PlayerList}'s sends every
+change except the damage settings as \java{SPacketWorldBorder} to every player wherever they are, and
+\java{WorldServerMulti}'s copies it into the Nether's and the End's borders. The Nether's border
+(\java{WorldProviderHell.createWorldBorder}) divides its centre by 8 on the way out. Those two worlds are opened here
+only when somebody goes there, so what the listener would have copied into them since the server started is kept and
+they start from it --- including vanilla's quirk that, after a restart, they start from the constructor's values again
+until the overworld's border next changes. A player joining, respawning or changing dimension gets INITIALIZE of the
+overworld's border, which a client in the Nether divides by 8 once more.
+
+\paragraph{What it does.} \java{World.getCollisionBoxes} meets every block position outside the border as stone for an
+entity that is inside it (with a block of slack either way, kept in \java{isOutsideBorder}), so nothing that moves can
+leave: a player walking into it stops at the edge of the last block the border contains. A player outside it by more
+than the safe zone takes $\max(1, \lfloor d \cdot \text{damage}\rfloor)$ \texttt{IN\_WALL} damage a tick on the server
+(\java{EntityLivingBase.onEntityUpdate}). Outside it, the client neither digs nor places (\java{PlayerControllerMP}), the
+server refuses \texttt{START\_DESTROY\_BLOCK} (answering with the block) and \java{processTryUseItemOnBlock}, buckets,
+bottles and lily pads do nothing (\java{WorldServer.isBlockModifiable}), pistons push nothing (\java{canPush}), no mob
+spawns and no chunk is eligible for spawning, and a shulker outside it does not teleport. \java{getSpawnPoint} falls
+back to the top of the border's centre column when the spawn is outside it, and a portal's arrival point is clamped 16
+blocks inside the destination's border. The client draws the border as \java{RenderGlobal.renderWorldBorder} does
+(chapter~\ref{ch:rendering}) and turns the vignette red near it (chapter~\ref{ch:gui}).
 
 \section{Dimensions}
 
@@ -80,6 +113,13 @@ The Nether and the End are separate \texttt{World} objects with their own region
 \texttt{DIM1}), as in vanilla. Nether portals are lit, validated and linked by a port of \java{Teleporter}: an
 existing portal within 128 blocks is reused, otherwise one is built, with the Nether's 1:8 coordinate scale. Entering
 the End places the obsidian platform; leaving it through the exit portal returns the player to their spawn point.
+
+A player standing in a Nether portal travels after \java{getMaxInPortalTime} ticks in it (80, or 1 with damage
+disabled) whether or not it moves. What keeps it ``in'' the portal every tick is the server's own move of its
+\java{EntityPlayerMP}: \java{onLivingUpdate}'s \texttt{travel} moves it and \java{NetHandlerPlayServer.update} puts it
+back, and the block collisions of that move run every tick (\src{player.c}, \texttt{player\_server\_tick}). The client
+sends a position only when it moves or every 20 ticks, so with the movement packets alone the counter would go up once
+and down by 4 the other nineteen ticks; a player who teleported into a portal and stood still never left.
 
 \begin{deviation}{only the player changes dimension}
 Mobs and items that enter a portal stay where they are. Vanilla moves them into the other dimension. The entity side

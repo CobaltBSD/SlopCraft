@@ -427,15 +427,15 @@ static void shulker_update_bb(Entity *e) {
 }
 
 /* EntityShulker.tryTeleportToNewPosition. audit: no entity-collision test (getCollisionBoxes already lists entity
- * boxes), the new block and PEEK_TICK 0 are only written to the data (the position follows in onUpdate), and the
- * world border test is dropped (no world border in this client). */
+ * boxes), and the new block and PEEK_TICK 0 are only written to the data (the position follows in onUpdate). The
+ * world border test is vanilla's: the shulker's own position (isInsideWorldBorder), not the target's. */
 int shulker_try_teleport(Entity *e) {
     World *w = e->world;
     if (e->lv->no_ai || !entity_is_alive(e)) return 1;
     int bx = floor_i(e->posX), by = floor_i(e->posY), bz = floor_i(e->posZ);
     for (int i = 0; i < 5; i++) {
         int x = bx + 8 - jr_next_int_n(R(e), 17), y = by + 8 - jr_next_int_n(R(e), 17), z = bz + 8 - jr_next_int_n(R(e), 17);
-        if (y <= 0 || !world_is_air(w, x, y, z)) continue;
+        if (y <= 0 || !world_is_air(w, x, y, z) || !world_inside_border(w, e)) continue;
         AABB box = aabb(x, y, z, x + 1.0, y + 1.0, z + 1.0);
         BoxList l = {0};
         world_get_collision_boxes(w, e, box, &l);

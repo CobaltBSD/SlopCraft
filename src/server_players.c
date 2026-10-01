@@ -801,6 +801,16 @@ void sv_change_dimension(ServerPlayer *sp, int dim) { sv_change_dimension_ex(sp,
 /* place = 0 is Forge's changeDimension(dim, teleporter) with a mod's own ITeleporter: the player arrives at the
  * scaled coordinates with no portal search, and the teleporter's placeEntity (run by the front end afterwards) puts
  * it where it wants */
+/* transferEntityToWorld's clamp: 16 blocks inside the destination world's border */
+static double border_clamp_x(World *to, double v) {
+    WorldBorder *b = world_border(to);
+    return clampd(v, wb_min_x(b) + 16.0, wb_max_x(b) - 16.0);
+}
+static double border_clamp_z(World *to, double v) {
+    WorldBorder *b = world_border(to);
+    return clampd(v, wb_min_z(b) + 16.0, wb_max_z(b) - 16.0);
+}
+
 void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     if (!sp || !sp->p || !sp->c) return;             /* the host travels through dimension.c */
     Player *p = sp->p;
@@ -840,20 +850,20 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
 
     /* PlayerList.transferEntityToWorld, which branches on the dimension the entity is going to (it has already
      * been set above) and uses the one it came from only for the two tests vanilla uses it for */
-    if (dim == -1) {                                  /* into the Nether: 8:1 */
-        x = clampd(x / 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0);
-        z = clampd(z / 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0);
+    if (dim == -1) {                                  /* into the Nether: 8:1, kept inside its world border */
+        x = border_clamp_x(to, x / 8.0);
+        z = border_clamp_z(to, z / 8.0);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     } else if (dim == 0) {                            /* out of it: 1:8 */
         /* Forge scales by the two providers' movement factors instead, and a mod dimension's is 1 (only the
          * Nether's is 8), so from a mod dimension the coordinates are kept; from a vanilla one this is vanilla */
         double f = old_dim == -1 || old_dim == 0 || old_dim == 1 ? 8.0 : 1.0;
-        x = clampd(x * f, -29999872.0 + 16.0, 29999872.0 - 16.0);
-        z = clampd(z * f, -29999872.0 + 16.0, 29999872.0 - 16.0);
+        x = border_clamp_x(to, x * f);
+        z = border_clamp_z(to, z * f);
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     } else if (dim == 1) {
         /* the End: getSpawnPoint when coming from the End, else WorldProviderEnd.getSpawnCoordinate (100, 50, 0) */
-        if (old_dim == 1) { x = to->info.spawn_x; y = to->info.spawn_y; z = to->info.spawn_z; }
+        if (old_dim == 1) { int sx, sy, sz; world_spawn_point(to, &sx, &sy, &sz); x = sx; y = sy; z = sz; }
         else { x = 100.0; y = 50.0; z = 0.0; }
         entity_set_location_and_angles(&p->e, x, y, z, 90.0f, 0.0f);
     } else {
@@ -862,7 +872,7 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
          * destination's default Teleporter - vanilla's, which finds or builds a Nether portal, as below. Before
          * this branch existed a mod dimension fell into the End's and the player was put down at (100, 50, 0),
          * in chunks nobody had asked for. */
-        if (old_dim == -1) { x = clampd(x * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0); z = clampd(z * 8.0, -29999872.0 + 16.0, 29999872.0 - 16.0); }
+        if (old_dim == -1) { x = border_clamp_x(to, x * 8.0); z = border_clamp_z(to, z * 8.0); }
         entity_set_location_and_angles(&p->e, x, p->e.posY, z, p->e.rotationYaw, p->e.rotationPitch);
     }
     /* "placing": skipped only when the player came from the End. Teleporter.placeInPortal builds the obsidian

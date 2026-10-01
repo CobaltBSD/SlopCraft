@@ -1986,11 +1986,19 @@ void hud_draw(Game *g, float partial) {
     /* vignette (fancy graphics) - GuiIngame.renderVignette(player.getBrightness()) */
     if (g_options.fancy_graphics) {
         float bright = clampf(1.0f - entity_brightness(&p->e), 0.0f, 1.0f);
+        /* the world border warning: within warningDistance blocks of the border - or of where a shrinking border
+         * will be warningTime seconds from now - the vignette turns red, deeper the closer the border is */
+        WorldBorder *wb = world_border(g->world);
+        float warn = (float)wb_closest_distance(wb, p->e.posX, p->e.posZ);
+        double ahead = fmin(wb_resize_speed(wb) * (double)wb->warning_time * 1000.0, fabs(wb_target_size(wb) - wb_diameter(wb)));
+        double reach = fmax((double)wb->warning_distance, ahead);
+        warn = (double)warn < reach ? 1.0f - (float)((double)warn / reach) : 0.0f;
         static float vignette = 1.0f;
         vignette = (float)((double)vignette + (double)(bright - vignette) * 0.01);
         glDepthMask(GL_FALSE);
         glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
-        glColor4f(vignette, vignette, vignette, 1.0f);
+        if (warn > 0.0f) glColor4f(0.0f, warn, warn, 1.0f);
+        else glColor4f(vignette, vignette, vignette, 1.0f);
         tex_bind("textures/misc/vignette.png");
         glBegin(GL_QUADS);
         glTexCoord2f(0, 1); glVertex2f(0, (float)sh);

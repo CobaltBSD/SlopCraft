@@ -1469,8 +1469,9 @@ World generation spawns animals once per chunk (\java{performWorldGenSpawning}):
 group-data object.
 
 \begin{deviation}{spawning}
-Eligible chunks are the loaded chunks around players rather than those the server has sent to clients, and there is
-no world border test; within the server view distance the two are the same. When a mob
+Eligible chunks are the loaded chunks around players rather than those the server has sent to clients; within the
+server view distance the two are the same. (A chunk outside the world border is not eligible, and nothing spawns at a
+block outside it, as in vanilla.) When a mob
 fails the second collision test the chunk limit falls back to 4 instead of that mob's own limit. The biome lists
 differ in three places: jungle edges also spawn ocelots, the savanna plateau lacks llamas, and the ice plains list
 strays before skeletons (same odds, different pick for a given roll); and the squid, bat and ocelot height tests use

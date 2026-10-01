@@ -49,6 +49,7 @@ void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
 int  rm_toggle_debug_bounding_box(void);   /* render_mobs.c: RenderManager.setDebugBoundingBox (F3+B) */
 void render_block_damage(Game *g, float partial);
 void render_weather(Game *g, float partial);
+void render_world_border(Game *g, float partial);   /* render_entities.c: RenderGlobal.renderWorldBorder */
 void biome_colors_init(void);
 void item_models_init(void);
 void tile_furnaces_tick(World *w);
@@ -1428,6 +1429,7 @@ static void render_world(Game *g, float partial) {
     particles_render(w, p, partial);
     prof_end_start("weather");
     render_weather(g, partial);
+    render_world_border(g, partial);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glAlphaFunc(GL_GREATER, 0.1f);
@@ -1775,6 +1777,10 @@ static void script_run(Game *g, int frame) {
         else if (!strcmp(l->op, "cmd")) run_command_as_operator(g, l->arg);
         else if (!strcmp(l->op, "shot")) take_screenshot_to(g, l->arg);
         else if (!strcmp(l->op, "quit")) g->running = 0;
+        else if (!strcmp(l->op, "stall")) {   /* stall <seconds>: block the client's thread, as a long frame would */
+            double until = plat_time() + atof(l->arg);
+            while (plat_time() < until) plat_sleep_ms(50);
+        }
         else if (!strcmp(l->op, "wheel")) { ev.type = EV_MOUSE_WHEEL; ev.wheel = atoi(l->arg); handle_event(g, &ev); }
         else if (!strcmp(l->op, "cheats") && g->world) {
             g->world->info.allow_commands = atoi(l->arg) != 0;

@@ -443,8 +443,8 @@ Every command sets the success count; the notes mention the other result statist
 \texttt{testforblock} & \texttt{/testforblock <x> <y> <z> <block> [dataValue|-1|state|*] [dataTag]} & 2 &
   \texttt{AffectedBlocks}. \\
 \texttt{tellraw} & \texttt{/tellraw <player> <raw json message>} & 2 & Selector and score components resolved. \\
-\texttt{worldborder} & \texttt{/worldborder <set|center|\allowbreak damage|warning|\allowbreak get|add> \ldots} & 2 & Stored only; there is
-  no border. \\
+\texttt{worldborder} & \texttt{/worldborder <set|center|\allowbreak damage|warning|\allowbreak get|add> \ldots} & 2 & The overworld's
+  border, sent to every player. \\
 \texttt{title} & \texttt{/title <player> title|subtitle|\allowbreak actionbar|clear|\allowbreak reset|times \ldots} & 2 & \\
 \texttt{entitydata} & \texttt{/entitydata <entity> <dataTag>} & 2 & Not on players. \\
 \texttt{stopsound} & \texttt{/stopsound <player> [source] [sound]} & 2 & \\
@@ -702,20 +702,23 @@ player when it changes; the integrated client reads the rule directly, and a mul
 flag and those statuses. Either the rule or the client option of the same name hides the coordinates, the block
 position and the debug crosshair axes.
 
-\paragraph{\texttt{/worldborder}} (\java{CommandWorldBorder}) implements every subcommand. \texttt{set} starts from
+\paragraph{\texttt{/worldborder}} (\java{CommandWorldBorder}) implements every subcommand on the server overworld's
+\java{WorldBorder} (\src{world.c}; \java{getWorldBorder(server)} is \java{worlds[0]}'s). \texttt{set} starts from
 the target size, \texttt{add} from the current diameter plus the time still remaining in a running transition; a
-duration makes the change gradual (``shrinking'' or ``growing'' message), linearly interpolated in real time as
-\java{WorldBorder} does. \texttt{center} takes a centred $x$ and $z$, \texttt{damage buffer|amount} and
-\texttt{warning time|distance} set the four parameters, and \texttt{get} reports the rounded diameter and sets
-\texttt{QueryResult}. The values live in \texttt{level.dat}'s \texttt{BorderCenterX}, \texttt{BorderCenterZ},
-\texttt{BorderSize}, \texttt{BorderSizeLerpTime}, \texttt{BorderSizeLerpTarget}, \texttt{BorderSafeZone},
-\texttt{BorderDamagePerBlock}, \texttt{BorderWarningBlocks} and \texttt{BorderWarningTime}, with vanilla's defaults (size
-$6\cdot10^7$, safe zone 5, damage 0.2 per block, warnings at 5 blocks and 15 seconds).
+duration makes the change gradual (``shrinking'' or ``growing'' message), interpolated on the wall clock as
+\java{WorldBorder} does, so a resize goes on while the game is paused. \texttt{center} takes a centred $x$ and $z$,
+\texttt{damage buffer|amount} and \texttt{warning time|distance} set the four parameters, and \texttt{get} reports the
+rounded diameter and sets \texttt{QueryResult}. Every change goes through the border's setters, whose listeners send
+\java{SPacketWorldBorder} to every player (the damage settings excepted) and copy the change into the Nether's and the
+End's borders. The values are saved in \texttt{level.dat}'s \texttt{BorderCenterX}, \texttt{BorderCenterZ},
+\texttt{BorderSize}, \texttt{BorderSizeLerpTime} (the time a resize has left), \texttt{BorderSizeLerpTarget},
+\texttt{BorderSafeZone}, \texttt{BorderDamagePerBlock}, \texttt{BorderWarningBlocks} and \texttt{BorderWarningTime} by
+\java{WorldServer.saveLevel} and read back by \java{WorldServer.init}, with vanilla's defaults (size $6\cdot10^7$, safe
+zone 5, damage 0.2 per block, warnings at 5 blocks and 15 seconds).
 
-\begin{deviation}{the world border exists only as data}
-The client has no world border: nothing is drawn, movement is not blocked, and no damage is dealt, whatever
-\texttt{/worldborder} sets.
-\end{deviation}
+The border itself is the world chapter's (\S\ref{sec:world-border}): drawn as the animated force field, blocking
+anything inside it from leaving, hurting a player outside it beyond the safe zone, and refusing digging and placing
+beyond it.
 
 \paragraph{\texttt{/seed}} (\java{CommandShowSeed}) prints the seed. \texttt{/locate} (\java{CommandLocate}) asks the
 chunk generator for the nearest \texttt{Stronghold}, \texttt{Monument}, \texttt{Village}, \texttt{Mansion},

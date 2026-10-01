@@ -87,6 +87,27 @@ typedef void (*LightChangeListener)(void *ctx, int x, int y, int z);
  * the renderer's deferred free was hiding. */
 typedef void (*ChunkUnloadListener)(World *w, int cx, int cz);
 
+/* net.minecraft.world.border.WorldBorder (world.c, "the world border"). Every World has one (World.getWorldBorder),
+ * made by WorldProvider.createWorldBorder: the Nether's divides its centre by 8 on the way out (scale8), the
+ * others are plain. A zeroed one is set to the constructor's values the first time world_border() sees it, which
+ * for the server's overworld means WorldServer.init's - level.dat's Border* keys. Times are
+ * System.currentTimeMillis, so a resize runs on the wall clock and goes on while the game is paused, as vanilla's
+ * does. The listener is IBorderListener: the server puts one on its overworld's (PlayerList.setPlayerManager's
+ * packets and WorldServerMulti's copies into the other dimensions); what is one of WB_*, a/b/l the values. */
+enum { WB_SIZE, WB_LERP, WB_CENTER, WB_WARNING_TIME, WB_WARNING_DISTANCE, WB_DAMAGE_AMOUNT, WB_DAMAGE_BUFFER };
+enum { WB_GROWING, WB_SHRINKING, WB_STATIONARY };   /* EnumBorderStatus */
+typedef struct WorldBorder {
+    int inited, scale8;
+    double center_x, center_z;                 /* as setCenter got them (the Nether's getters divide by 8) */
+    double start_diameter, end_diameter;
+    int64_t start_time, end_time;
+    int world_size;                            /* setSize: 29999984, MinecraftServer.getMaxWorldSize */
+    double damage_amount, damage_buffer;
+    int warning_time, warning_distance;
+    struct World *world;                       /* whose border this is (handed to the listener) */
+    void (*listener)(struct World *w, int what, double a, double b, int64_t l);
+} WorldBorder;
+
 typedef struct BlockIdMap BlockIdMap;   /* world.c: a world's block numbering (FML's id map) */
 struct World {
     char dir[1024];          /* save directory ("" for none) */
@@ -132,7 +153,43 @@ struct World {
     /* WorldServer.blockEventQueue[2] / blockEventCacheIndex (world_add_block_event, world_send_queued_block_events) */
     struct BlockEventData *block_events[2];
     int block_event_count[2], block_event_cap[2], block_event_index;
+    WorldBorder border;     /* World.worldBorder: read it through world_border() */
 };
+
+/* ------------------------------------------------------------------ the world border (WorldBorder, world.c) */
+WorldBorder *world_border(World *w);       /* World.getWorldBorder, set up on first use */
+void   wb_init_default(WorldBorder *b, int nether);   /* new WorldBorder() (the Nether's when nether), no world */
+double wb_center_x(const WorldBorder *b);
+double wb_center_z(const WorldBorder *b);
+double wb_diameter(WorldBorder *b);        /* getDiameter: a finished resize becomes setTransition(target) here */
+double wb_target_size(const WorldBorder *b);
+int64_t wb_time_until_target(WorldBorder *b);
+int    wb_status(const WorldBorder *b);    /* WB_GROWING / WB_SHRINKING / WB_STATIONARY */
+int    wb_status_color(int status);        /* EnumBorderStatus.getColor */
+double wb_resize_speed(const WorldBorder *b);
+double wb_min_x(WorldBorder *b);
+double wb_min_z(WorldBorder *b);
+double wb_max_x(WorldBorder *b);
+double wb_max_z(WorldBorder *b);
+int    wb_contains_block(WorldBorder *b, int x, int z);
+int    wb_contains_chunk(WorldBorder *b, int cx, int cz);
+int    wb_contains_bb(WorldBorder *b, AABB bb);
+double wb_closest_distance(WorldBorder *b, double x, double z);
+void   wb_set_center(WorldBorder *b, double x, double z);
+void   wb_set_transition(WorldBorder *b, double size);                       /* setTransition(d) */
+void   wb_set_transition_lerp(WorldBorder *b, double from, double to, int64_t ms);
+void   wb_set_damage_amount(WorldBorder *b, double v);
+void   wb_set_damage_buffer(WorldBorder *b, double v);
+void   wb_set_warning_time(WorldBorder *b, int v);
+void   wb_set_warning_distance(WorldBorder *b, int v);
+/* the same change made through the listener's (what, a, b, l), as WorldServerMulti's listener copies it */
+void   wb_apply(WorldBorder *b, int what, double a, double bv, int64_t l);
+/* World.isInsideWorldBorder: the entity's position against the border, 1 block of slack each way by isOutsideBorder */
+int    world_inside_border(World *w, Entity *e);
+/* World.getSpawnPoint: the WorldInfo spawn, or the top of the border's centre column when the border excludes it */
+void   world_spawn_point(World *w, int *x, int *y, int *z);
+/* World.isBlockModifiable on a WorldServer: inside the border (spawn protection is the server's business) */
+int    world_border_allows(World *w, int x, int z);
 
 /* lifecycle */
 World *world_open(const char *save_dir, int dimension);

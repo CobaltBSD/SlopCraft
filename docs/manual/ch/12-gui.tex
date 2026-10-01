@@ -381,14 +381,15 @@ bar and title timers, and the selected item's display time.
 With fancy graphics the vignette (\texttt{textures/misc/vignette.png}) is multiplied over the screen with
 \texttt{(ZERO, ONE\_MINUS\_SRC\_COLOR)} in a grey that follows $1 - $ the brightness at the player: each frame the grey
 moves 1\,\% of the way towards the target (\java{prevVignetteBrightness}, starting at 1), so dark places darken the
-edges slowly. A pumpkin worn on the head in first person covers the screen with \texttt{pumpkinblur.png}. While the
+edges slowly. Near the world border the vignette turns red instead: within $d = \max(\text{warning distance},
+\min(\text{resize speed} \cdot \text{warning time} \cdot 1000, |\text{target} - \text{diameter}|))$ blocks of it, the
+colour is $(0, f, f)$ with $f = 1 - \text{distance} / d$, so a border that will reach the player within the warning
+time warns as early as one that is already close. A pumpkin worn on the head in first person covers the screen with \texttt{pumpkinblur.png}. While the
 player stands in a nether portal and has no nausea, the portal texture is drawn over the screen with alpha
 $t = \text{timeInPortal}$ interpolated by the partial tick, remapped as $t^4 \cdot 0.8 + 0.2$ below 1.
 
 \begin{deviation}{overlays}
 \begin{itemize}[nosep,leftmargin=1.2em]
-  \item The vignette has no world border warning: vanilla tints it cyan-red ($0, f, f$) as the player approaches the
-        border within the warning distance or time.
   \item F1 hides the HUD but not these three overlays. Vanilla does not run \java{renderGameOverlay} at all while the
         HUD is hidden and no screen is open.
   \item The dimension code draws a second portal swirl before the HUD, without the nausea check. The swirl is

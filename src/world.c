@@ -416,6 +416,18 @@ static void info_to_nbt(World *w) {
     nbt_set_int(d, TAG_BYTE, "thundering", in->thundering);
     nbt_set_int(d, TAG_INT, "thunderTime", in->thunder_time);
     nbt_set_int(d, TAG_INT, "clearWeatherTime", in->clear_weather_time);
+    /* WorldServer.saveLevel copies the border into WorldInfo (the size as getDiameter() has it now, the time left
+     * of a resize as BorderSizeLerpTime) and WorldInfo writes the two warning ints as doubles */
+    WorldBorder *wb = world_border(w);
+    nbt_set_double(d, TAG_DOUBLE, "BorderCenterX", wb_center_x(wb));
+    nbt_set_double(d, TAG_DOUBLE, "BorderCenterZ", wb_center_z(wb));
+    nbt_set_double(d, TAG_DOUBLE, "BorderSize", wb_diameter(wb));
+    nbt_set_int(d, TAG_LONG, "BorderSizeLerpTime", wb_time_until_target(wb));
+    nbt_set_double(d, TAG_DOUBLE, "BorderSafeZone", wb->damage_buffer);
+    nbt_set_double(d, TAG_DOUBLE, "BorderDamagePerBlock", wb->damage_amount);
+    nbt_set_double(d, TAG_DOUBLE, "BorderSizeLerpTarget", wb_target_size(wb));
+    nbt_set_double(d, TAG_DOUBLE, "BorderWarningBlocks", (double)wb->warning_distance);
+    nbt_set_double(d, TAG_DOUBLE, "BorderWarningTime", (double)wb->warning_time);
     nbt_set_int(d, TAG_INT, "version", 19133);
     nbt_set_int(d, TAG_INT, "DataVersion", 1343);
     nbt_set_int(d, TAG_LONG, "LastPlayed", (int64_t)time(NULL) * 1000);
@@ -1947,6 +1959,192 @@ int world_get_indirect_power(World *w, int x, int y, int z) {
 
 int world_is_block_indirectly_powered(World *w, int x, int y, int z) { return world_get_indirect_power(w, x, y, z) > 0; }
 
+/* ------------------------------------------------------------------ the world border
+ * net.minecraft.world.border.WorldBorder, one per World (world.h). The arithmetic is vanilla's to the cast: the
+ * lerp fraction is a float division, the extents clamp to +-worldSize, and getDiameter turns a finished resize into
+ * setTransition(endDiameter) - which tells the listener, so the server's SET_SIZE goes out the first time anybody
+ * asks after the resize ended, exactly when vanilla's does. */
+static void wb_defaults(WorldBorder *b, World *w) {
+    memset(b, 0, sizeof *b);
+    b->inited = 1;
+    b->start_diameter = b->end_diameter = 6.0E7;
+    b->world_size = 29999984;
+    b->damage_amount = 0.2;
+    b->damage_buffer = 5.0;
+    b->warning_time = 15;
+    b->warning_distance = 5;
+    b->world = w;
+    b->scale8 = w && w->dimension == -1;   /* WorldProviderHell.createWorldBorder */
+}
+
+/* WorldServer.init: the overworld's border from WorldInfo (level.dat's Border* keys, each one only when present).
+ * WorldServerMulti.init does none of this - the other dimensions start from the constructor's values. */
+static void wb_from_level(WorldBorder *b, World *w) {
+    Nbt *d = w->info.raw ? nbt_get(w->info.raw, "Data") : NULL;
+    if (!d) return;
+    double size = nbt_double(d, "BorderSize", 6.0E7);
+    int64_t lerp_time = nbt_int(d, "BorderSizeLerpTime", 0);
+    double lerp_target = nbt_double(d, "BorderSizeLerpTarget", 6.0E7);
+    b->center_x = nbt_double(d, "BorderCenterX", 0.0);
+    b->center_z = nbt_double(d, "BorderCenterZ", 0.0);
+    b->damage_amount = nbt_double(d, "BorderDamagePerBlock", 0.2);
+    b->damage_buffer = nbt_double(d, "BorderSafeZone", 5.0);
+    /* getInteger of the TAG_DOUBLE WorldInfo writes: NBTTagDouble.getInt is MathHelper.floor */
+    b->warning_distance = (int)floor(nbt_double(d, "BorderWarningBlocks", 5.0));
+    b->warning_time = (int)floor(nbt_double(d, "BorderWarningTime", 15.0));
+    if (lerp_time > 0) wb_set_transition_lerp(b, size, lerp_target, lerp_time);
+    else wb_set_transition(b, size);
+}
+
+void wb_init_default(WorldBorder *b, int nether) {
+    wb_defaults(b, NULL);
+    b->scale8 = nether;
+}
+
+WorldBorder *world_border(World *w) {
+    WorldBorder *b = &w->border;
+    if (!b->inited) {
+        wb_defaults(b, w);
+        if (!w->is_remote && w->dimension == 0 && !w->derived_from) wb_from_level(b, w);
+    }
+    return b;
+}
+
+static void wb_tell(WorldBorder *b, int what, double a, double v, int64_t l) {
+    if (b->listener) b->listener(b->world, what, a, v, l);
+}
+
+double wb_center_x(const WorldBorder *b) { return b->scale8 ? b->center_x / 8.0 : b->center_x; }
+double wb_center_z(const WorldBorder *b) { return b->scale8 ? b->center_z / 8.0 : b->center_z; }
+double wb_target_size(const WorldBorder *b) { return b->end_diameter; }
+
+int wb_status(const WorldBorder *b) {
+    if (b->end_diameter < b->start_diameter) return WB_SHRINKING;
+    if (b->end_diameter > b->start_diameter) return WB_GROWING;
+    return WB_STATIONARY;
+}
+
+int wb_status_color(int status) {
+    return status == WB_GROWING ? 4259712 : status == WB_SHRINKING ? 0xFF3030 : 2138367;
+}
+
+double wb_diameter(WorldBorder *b) {
+    if (wb_status(b) != WB_STATIONARY) {
+        double f = (double)((float)(util_wall_millis() - b->start_time) / (float)(b->end_time - b->start_time));
+        if (f < 1.0) return b->start_diameter + (b->end_diameter - b->start_diameter) * f;
+        wb_set_transition(b, b->end_diameter);
+    }
+    return b->start_diameter;
+}
+
+int64_t wb_time_until_target(WorldBorder *b) {
+    return wb_status(b) == WB_STATIONARY ? 0 : b->end_time - util_wall_millis();
+}
+
+double wb_resize_speed(const WorldBorder *b) {
+    if (b->end_time == b->start_time) return 0.0;
+    return fabs(b->start_diameter - b->end_diameter) / (double)(b->end_time - b->start_time);
+}
+
+double wb_min_x(WorldBorder *b) {
+    double d = wb_center_x(b) - wb_diameter(b) / 2.0;
+    return d < (double)-b->world_size ? (double)-b->world_size : d;
+}
+double wb_min_z(WorldBorder *b) {
+    double d = wb_center_z(b) - wb_diameter(b) / 2.0;
+    return d < (double)-b->world_size ? (double)-b->world_size : d;
+}
+double wb_max_x(WorldBorder *b) {
+    double d = wb_center_x(b) + wb_diameter(b) / 2.0;
+    return d > (double)b->world_size ? (double)b->world_size : d;
+}
+double wb_max_z(WorldBorder *b) {
+    double d = wb_center_z(b) + wb_diameter(b) / 2.0;
+    return d > (double)b->world_size ? (double)b->world_size : d;
+}
+
+int wb_contains_block(WorldBorder *b, int x, int z) {
+    return (double)(x + 1) > wb_min_x(b) && (double)x < wb_max_x(b) && (double)(z + 1) > wb_min_z(b) && (double)z < wb_max_z(b);
+}
+
+int wb_contains_chunk(WorldBorder *b, int cx, int cz) {
+    /* ChunkPos.getXEnd is (x << 4) + 15 */
+    return (double)((cx << 4) + 15) > wb_min_x(b) && (double)(cx << 4) < wb_max_x(b) &&
+           (double)((cz << 4) + 15) > wb_min_z(b) && (double)(cz << 4) < wb_max_z(b);
+}
+
+int wb_contains_bb(WorldBorder *b, AABB bb) {
+    return bb.maxX > wb_min_x(b) && bb.minX < wb_max_x(b) && bb.maxZ > wb_min_z(b) && bb.minZ < wb_max_z(b);
+}
+
+double wb_closest_distance(WorldBorder *b, double x, double z) {
+    double d3 = z - wb_min_z(b), d4 = wb_max_z(b) - z, d5 = x - wb_min_x(b), d6 = wb_max_x(b) - x;
+    double d = d5 < d6 ? d5 : d6;
+    d = d < d3 ? d : d3;
+    return d < d4 ? d : d4;
+}
+
+void wb_set_center(WorldBorder *b, double x, double z) {
+    b->center_x = x;
+    b->center_z = z;
+    wb_tell(b, WB_CENTER, x, z, 0);
+}
+
+void wb_set_transition(WorldBorder *b, double size) {
+    b->start_diameter = b->end_diameter = size;
+    b->start_time = b->end_time = util_wall_millis();
+    wb_tell(b, WB_SIZE, size, 0, 0);
+}
+
+void wb_set_transition_lerp(WorldBorder *b, double from, double to, int64_t ms) {
+    b->start_diameter = from;
+    b->end_diameter = to;
+    b->start_time = util_wall_millis();
+    b->end_time = b->start_time + ms;
+    wb_tell(b, WB_LERP, from, to, ms);
+}
+
+void wb_set_damage_amount(WorldBorder *b, double v) { b->damage_amount = v; wb_tell(b, WB_DAMAGE_AMOUNT, v, 0, 0); }
+void wb_set_damage_buffer(WorldBorder *b, double v) { b->damage_buffer = v; wb_tell(b, WB_DAMAGE_BUFFER, v, 0, 0); }
+void wb_set_warning_time(WorldBorder *b, int v) { b->warning_time = v; wb_tell(b, WB_WARNING_TIME, v, 0, 0); }
+void wb_set_warning_distance(WorldBorder *b, int v) { b->warning_distance = v; wb_tell(b, WB_WARNING_DISTANCE, v, 0, 0); }
+
+void wb_apply(WorldBorder *b, int what, double a, double v, int64_t l) {
+    switch (what) {
+    case WB_SIZE: wb_set_transition(b, a); break;
+    case WB_LERP: wb_set_transition_lerp(b, a, v, l); break;
+    case WB_CENTER: wb_set_center(b, a, v); break;
+    case WB_WARNING_TIME: wb_set_warning_time(b, (int)a); break;
+    case WB_WARNING_DISTANCE: wb_set_warning_distance(b, (int)a); break;
+    case WB_DAMAGE_AMOUNT: wb_set_damage_amount(b, a); break;
+    case WB_DAMAGE_BUFFER: wb_set_damage_buffer(b, a); break;
+    }
+}
+
+int world_inside_border(World *w, Entity *e) {
+    WorldBorder *b = world_border(w);
+    double x0 = wb_min_x(b), z0 = wb_min_z(b), x1 = wb_max_x(b), z1 = wb_max_z(b);
+    if (e->outside_border) { x0 += 1.0; z0 += 1.0; x1 -= 1.0; z1 -= 1.0; }
+    else { x0 -= 1.0; z0 -= 1.0; x1 += 1.0; z1 += 1.0; }
+    return e->posX > x0 && e->posX < x1 && e->posZ > z0 && e->posZ < z1;
+}
+
+void world_spawn_point(World *w, int *x, int *y, int *z) {
+    WorldInfo *in = w->derived_from ? &w->derived_from->info : &w->info;   /* DerivedWorldInfo.getSpawnX.. */
+    *x = in->spawn_x; *y = in->spawn_y; *z = in->spawn_z;
+    WorldBorder *b = world_border(w);
+    if (!wb_contains_block(b, *x, *z)) {
+        /* getHeight(new BlockPos(getCenterX(), 0.0, getCenterZ())): BlockPos floors the doubles */
+        *x = floor_i(wb_center_x(b));
+        *z = floor_i(wb_center_z(b));
+        *y = world_get_height(w, *x, *z);
+    }
+}
+
+int world_border_allows(World *w, int x, int z) {
+    return w->is_remote || wb_contains_block(world_border(w), x, z);
+}
+
 /* ------------------------------------------------------------------ collision / ray tracing */
 void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
     int x0 = floor_i(area.minX) - 1, x1 = (int)ceil(area.maxX) + 1;
@@ -1954,12 +2152,25 @@ void world_get_collision_boxes(World *w, Entity *e, AABB area, BoxList *out) {
     int z0 = floor_i(area.minZ) - 1, z1 = (int)ceil(area.maxZ) + 1;
     Entity *saved_entity = g_block_collision_entity;   /* Block.addCollisionBoxToList receives the entity */
     g_block_collision_entity = e;
+    /* the world border: an entity inside it (isInsideWorldBorder, with a block of slack by isOutsideBorder) meets
+     * every block position the border excludes as stone, which is the whole of how the border stops anything.
+     * isOutsideBorder is brought up to date on the way, for every block visited (as vanilla does it). */
+    WorldBorder *wb = world_border(w);
+    int was_outside = e && e->outside_border;
+    int inside = e && world_inside_border(w, e);
+    const Block *stone = block_by_id(1);
+    /* WorldBorder.contains(BlockPos) per block, with the extents read once for the call */
+    double bx0 = inside ? wb_min_x(wb) : 0, bx1 = inside ? wb_max_x(wb) : 0;
+    double bz0 = inside ? wb_min_z(wb) : 0, bz1 = inside ? wb_max_z(wb) : 0;
     for (int x = x0; x < x1; x++) {
         for (int z = z0; z < z1; z++) {
             int edge_x = x == x0 || x == x1 - 1, edge_z = z == z0 || z == z1 - 1;
             if ((edge_x && edge_z) || !is_block_loaded(w, x, z)) continue;
+            int walled = inside && !((double)(x + 1) > bx0 && (double)x < bx1 && (double)(z + 1) > bz0 && (double)z < bz1);
             for (int y = y0; y < y1; y++) {
                 if ((edge_x || edge_z) && y == y1 - 1) continue;
+                if (e && was_outside == inside) e->outside_border = !inside;
+                if (walled) { stone->cls->add_collision_boxes(stone, stone->default_state, w, x, y, z, area, out); continue; }
                 BState s = world_get_state(w, x, y, z);
                 const Block *b = bs_block(s);
                 b->cls->add_collision_boxes(b, s, w, x, y, z, area, out);
@@ -2323,6 +2534,7 @@ World *world_open(const char *dir, int dimension) {
     w->thunder_strength = w->prev_thunder_strength = w->info.thundering ? 1.0f : 0.0f;
     w->generator = gen_create(w->info.generator_name, w->info.generator_options, w->info.seed, dimension, w->info.map_features);
     world_calculate_skylight_subtracted(w, 1.0f);
+    world_border(w);   /* WorldServer.init: the overworld's border from level.dat, its resize timed from now */
     log_info("opened world '%s' (seed %lld, generator %s)", w->info.level_name, (long long)w->info.seed, w->info.generator_name);
     return w;
 }

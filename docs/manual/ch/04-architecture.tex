@@ -247,7 +247,10 @@ already-serialised \texttt{(id, payload)} records under one mutex, attached to a
 \texttt{net\_conn\_recv} pops from its own, \texttt{net\_conn\_flush} has nothing to do. The server end is attached by
 \texttt{server\_accept\_local} (\java{NetworkSystem.addLocalEndpoint}) and joins the ordinary connection list, so it
 is polled, timed out and disconnected like any other; the client end (\texttt{net\_client\_start\_local}) speaks the
-same handshake, login and play sequence. As in vanilla, \java{SPacketEnableCompression} is not sent over it.
+same handshake, login and play sequence. As in vanilla, \java{SPacketEnableCompression} is not sent over it, the
+client end has no 30-second read time-out (a LocalChannel has no \java{ReadTimeoutHandler}), and the client's
+keep-alive answer is written by the pipe itself as the server's keep-alive goes in, the way Netty's event loop answers
+it in vanilla (\texttt{NetPipeIoHandler}, chapter~\ref{ch:network}).
 Because both queues are taken under the pipe's own mutex, the two ends may sit on different threads.
 \src{tests/test\_server.c} runs the entire join-and-play sequence twice, once over a real socket and once over a
 pipe, against the same assertions.

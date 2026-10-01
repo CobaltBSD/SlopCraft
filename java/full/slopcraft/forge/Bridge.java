@@ -44,6 +44,11 @@ public final class Bridge {
         long[] v = NativeBridge.worldInfo(dim, remote);
         return v != null ? v : new long[6];
     }
+    /** the engine's world border of that world (NativeBridge.worldBorder), null when the world is not there */
+    public static double[] worldBorder(int dim, boolean remote) {
+        double[] v = NativeBridge.worldBorder(dim, remote);
+        return v != null && v.length >= 11 && v[10] != 0 ? v : null;
+    }
 
     public static double[] entityState(Entity e) { return NativeBridge.entity(e.world.sc_dim, e.world.isRemote, e.sc_id); }
     public static void entityMove(Entity e) {

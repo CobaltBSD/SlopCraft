@@ -374,20 +374,24 @@ Nbt *player_save(const Player *p, const char *name) {
 
 void player_spawn_at_world_spawn(Player *p) {
     World *w = p->e.world;
-    int x = w->info.spawn_x, z = w->info.spawn_z;
+    int sx, sy, sz;
+    world_spawn_point(w, &sx, &sy, &sz);   /* WorldServer.getSpawnPoint: the border's centre when it excludes the spawn */
+    int x = sx, z = sz;
     /* EntityPlayerMP(...): outside adventure mode, a random spot within the spawnRadius gamerule (default 10) of the
-     * world spawn, drawn from the new player's own Random. The world border is vanilla's default, far away. */
+     * world spawn - but no further than the world border is from it, and never less than 1 - drawn from the new
+     * player's own Random */
     if (w->has_sky_light && p->game_type != 2) {
         int n = gamerule_int(w, "spawnRadius", 10);
         if (n < 0) n = 0;
-        if (n > 0) {
-            x += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
-            z += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
-        }
+        int edge = floor_i(wb_closest_distance(world_border(w), (double)sx, (double)sz));
+        if (edge < n) n = edge;
+        if (edge <= 1) n = 1;
+        x += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
+        z += jr_next_int_n(&p->e.rand, n * 2 + 1) - n;
     }
     world_get_chunk(w, x >> 4, z >> 4);
     int y = world_get_top_solid_or_liquid(w, x, z);
-    if (y < w->info.spawn_y && x == w->info.spawn_x && z == w->info.spawn_z) y = w->info.spawn_y;
+    if (y < sy && x == sx && z == sz) y = sy;
     entity_set_position(&p->e, x + 0.5, y, z + 0.5);
     /* EntityPlayerSP.preparePlayerToSpawn: move up until not colliding */
     while (p->e.posY > 0.0 && p->e.posY < 256.0) {
@@ -514,14 +518,25 @@ static void living_base_tick(Player *p) {
     e->prevSwingProgress = e->swingProgress;
     if (e->health > 0.0f) {
         /* isEntityInsideOpaqueBlock: 8 corner samples around the eye */
+        int in_wall = 0;
         for (int i = 0; i < 8; i++) {
             int bx = floor_i(e->posX + (double)(((float)((i >> 0) % 2) - 0.5f) * e->width * 0.8f));
             int by = floor_i(e->posY + (double)e->eyeHeight + (double)(((float)((i >> 1) % 2) - 0.5f) * 0.1f));
             int bz = floor_i(e->posZ + (double)(((float)((i >> 2) % 2) - 0.5f) * e->width * 0.8f));
             if (!e->noClip && blk_causes_suffocation(world_get_state(w, bx, by, bz)) && !p->sleeping) {
                 entity_attack(e, DMG_IN_WALL, 1.0f);
+                in_wall = 1;
                 break;
             }
+        }
+        /* else, for a player outside the world border by more than its damage buffer: damageAmount per block beyond
+         * the buffer, at least 1, as IN_WALL (the client's attackEntityFrom does nothing, so only the server's) */
+        WorldBorder *wb = world_border(w);
+        double beyond, amount;
+        if (!in_wall && !w->is_remote && !wb_contains_bb(wb, e->bb) &&
+            (beyond = wb_closest_distance(wb, e->posX, e->posZ) + wb->damage_buffer) < 0.0 && (amount = wb->damage_amount) > 0.0) {
+            int dmg = floor_i(-beyond * amount);
+            entity_attack(e, DMG_IN_WALL, (float)(dmg > 1 ? dmg : 1));
         }
         if (is_inside_of_material(e, &MAT_WATER) && !p->disable_damage) {
             if (entity_potion_amplifier(e, EFF_WATER_BREATHING) < 0) {
@@ -875,6 +890,17 @@ void player_server_tick(Player *p) {
         if (e->health < entity_max_health(e) && e->ticksExisted % 20 == 0) entity_heal(e, 1.0f);
         if (p->food.food_level < 20 && e->ticksExisted % 10 == 0) p->food.food_level++;
     }
+    /* EntityLivingBase.onLivingUpdate -> travel -> Entity.move(SELF, motion): the server moves its EntityPlayerMP
+     * every tick (NetHandlerPlayServer.update puts it back at firstGood afterwards), and what outlasts that move is
+     * its doBlockCollisions. That is what keeps a player who stands still in a portal "in" it every tick: the client
+     * sends a position only when it moves or every 20 ticks, so with the movement packets alone the portal counter
+     * went up once and down by 4 nineteen times and never reached 80, and a creative player's 1 was reached only
+     * when two packets happened to land in consecutive server ticks (the teleport's confirmation and the next
+     * position), which a slower or less regular server tick - the Forge layer's - made a coin toss. A still player's
+     * move ends where it began, so the collisions are run there. A spectator's move is noClip and collides with
+     * nothing. */
+    if (!e->noClip) entity_do_block_collisions(e);
+    if (p->dead) return;
     food_tick(p);
 }
 
@@ -1192,6 +1218,7 @@ void player_click_block(Player *p, int x, int y, int z, Facing face) {
     World *w = p->e.world;
     if (p->game_type == 3) return;
     if (!player_can_destroy_block(&p->e, x, y, z)) return;      /* adventure mode: CanDestroy */
+    if (!wb_contains_block(world_border(w), x, z)) return;      /* nothing outside the world border is hit */
     if (p->is_creative) {
         tutorial_on_hit_block(w, x, y, z, world_get_state(w, x, y, z), 1.0f);   /* [gui] Tutorial.onHitBlock */
         if (net_active()) net_send_dig(DIG_START, x, y, z, face);
@@ -1233,7 +1260,7 @@ int player_damage_block(Player *p, int x, int y, int z, Facing face) {
     if (net_active()) net_sync_held_item();                     /* onPlayerDamageBlock: syncCurrentPlayItem */
     if (!player_can_destroy_block(&p->e, x, y, z)) return 0;    /* adventure mode: CanDestroy */
     if (p->block_hit_delay > 0) { p->block_hit_delay--; return 1; }
-    if (p->is_creative) {
+    if (p->is_creative && wb_contains_block(world_border(w), x, z)) {
         p->block_hit_delay = 5;
         tutorial_on_hit_block(w, x, y, z, world_get_state(w, x, y, z), 1.0f);   /* [gui] Tutorial.onHitBlock */
         if (net_active()) net_send_dig(DIG_START, x, y, z, face);
@@ -1260,6 +1287,7 @@ int player_damage_block(Player *p, int x, int y, int z, Facing face) {
         }
         return 1;
     }
+    if (!wb_contains_block(world_border(w), x, z)) return 0;   /* clickBlock's false: no hit particles, no swing */
     player_click_block(p, x, y, z, face);
     return 1;
 }
@@ -1276,6 +1304,9 @@ void player_reset_digging(Player *p) {
 
 int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand) {
     World *w = p->e.world;
+    /* PlayerControllerMP.processRightClickBlock: FAIL for a block outside the world border, before any packet
+     * (the server's processTryUseItemOnBlock refuses it again) */
+    if (!wb_contains_block(world_border(w), x, z)) return 0;
     /* SC_EDITLAG: the block a place would go into is the one in front of the face clicked (render.h) */
     chunks_note_edit(x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face]);
     ItemStack *st = hand ? &p->offhand : player_held(p);

@@ -2154,10 +2154,11 @@ static int push_reaction(BState s) {
     return blk_material(s)->push_reaction;
 }
 static int is_piston_base_id(int id) { return id == ID_PISTON || id == ID_STICKY_PISTON; }
-/* BlockPistonBase.canPush (the world border check is omitted: the border is not modelled) */
+/* BlockPistonBase.canPush */
 static int piston_can_push(BState s, World *w, int x, int y, int z, Facing dir, int destroy_ok, Facing dir2) {
     const Block *b = bs_block(s);
     if (b->id == ID_OBSIDIAN) return 0;
+    if (!wb_contains_block(world_border(w), x, z)) return 0;   /* nothing outside the world border moves */
     if (y < 0 || (dir == FACE_DOWN && y == 0)) return 0;
     if (y > WORLD_HEIGHT - 1 || (dir == FACE_UP && y == WORLD_HEIGHT - 1)) return 0;
     if (is_piston_base_id(b->id)) {

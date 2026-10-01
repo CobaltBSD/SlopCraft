@@ -348,6 +348,34 @@ static jlongArray JNICALL n_world_info(JNIEnv *env, jclass c, jint dim, jboolean
     return a;
 }
 
+/* World.getWorldBorder: that world's border as the engine has it, {centre x, centre z (as getCenterX/Z answer them,
+ * the Nether's divided by 8), diameter now, target, time left (ms), world size, damage amount, damage buffer,
+ * warning time, warning distance, valid}. Read without wb_diameter, whose finishing a resize tells the server's
+ * listener: this may be asked from any thread the mod runs on. */
+static jdoubleArray JNICALL n_world_border(JNIEnv *env, jclass c, jint dim, jboolean remote) {
+    World *w = world_of(dim, remote);
+    jdouble v[11] = {0};
+    jdoubleArray a;
+    (void)c;
+    if (w) {
+        WorldBorder *b = world_border(w);
+        int64_t now = util_wall_millis(), left = 0;
+        double d = b->start_diameter;
+        if (b->end_diameter != b->start_diameter) {
+            double f = (double)((float)(now - b->start_time) / (float)(b->end_time - b->start_time));
+            if (f < 1.0) { d = b->start_diameter + (b->end_diameter - b->start_diameter) * f; left = b->end_time - now; }
+            else d = b->end_diameter;
+        }
+        v[0] = wb_center_x(b); v[1] = wb_center_z(b);
+        v[2] = d; v[3] = b->end_diameter; v[4] = (jdouble)left; v[5] = b->world_size;
+        v[6] = b->damage_amount; v[7] = b->damage_buffer; v[8] = b->warning_time; v[9] = b->warning_distance;
+        v[10] = 1;
+    }
+    a = (*env)->NewDoubleArray(env, 11);
+    if (a) (*env)->SetDoubleArrayRegion(env, a, 0, 11, v);
+    return a;
+}
+
 /* ------------------------------------------------------------------ natives: entities */
 
 /* An entity's state as the Java view needs it, in one call rather than twenty:
@@ -916,6 +944,7 @@ static const JNINativeMethod g_bridge_natives[] = {
     NM("setState", "(IZIIIII)Z", n_set_state),
     NM("rainingAt", "(IZIII)Z", n_raining_at),
     NM("worldInfo", "(IZ)[J", n_world_info),
+    NM("worldBorder", "(IZ)[D", n_world_border),
     NM("entity", "(IZI)[D", n_entity),
     NM("entityMove", "(IZIDDDDDD)V", n_entity_move),
     NM("spawnMod", "(IILjava/lang/String;DDDFFDDD)I", n_spawn_mod),

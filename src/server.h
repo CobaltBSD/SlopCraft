@@ -449,6 +449,9 @@ typedef struct Server {
     int lan_public;
     struct NetThread *lan_thread;
     volatile int lan_stop;
+    /* what WorldServerMulti's border listener would have copied into the Nether's and the End's borders since the
+     * server started (server_send.c sv_world_border_changed); those worlds start from it when they are opened */
+    WorldBorder border_derived;
 } Server;
 
 extern Server g_server;

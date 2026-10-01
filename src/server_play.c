@@ -407,7 +407,10 @@ static void process_digging(ServerPlayer *sp, PRead *r) {
     default:
         return;
     }
-    if (action == DIG_START) {
+    if (action == DIG_START && !wb_contains_block(world_border(w), x, z)) {
+        /* outside the world border nothing is clicked; the client is told the block is still there */
+        sv_send_block_change(sp, w, x, y, z);
+    } else if (action == DIG_START) {
         /* PlayerInteractionManager.onBlockClicked: creative breaks immediately, survival starts the timer and
          * lets the client decide when it is done (the STOP packet below). */
         if (p->is_creative) {
@@ -442,7 +445,7 @@ static void process_use_on_block(ServerPlayer *sp, PRead *r) {
     int limit = g_server.build_limit;
     if (y < limit - 1 || (face != 1 && y < limit)) {
         double dx = p->e.posX - (x + 0.5), dy = p->e.posY - (y + 0.5), dz = p->e.posZ - (z + 0.5);
-        if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0) {
+        if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0 && wb_contains_block(world_border(w), x, z)) {
             Vec3d hit = {x + (double)hx, y + (double)hy, z + (double)hz};
             /* PlayerInteractEvent.RightClickBlock */
             if (mods_event_block_interact(w, &p->e, x, y, z, world_get_state(w, x, y, z), face))
@@ -639,7 +642,8 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
             int ms = (int)((int64_t)(net_time() * 1000.0) - sp->keepalive_time);
             sp->ping = (sp->ping * 3 + ms) / 4;
             sp->keepalive_pending = 0;
-        } else {
+        } else if (g_server.dedicated || !g_server.owner[0] || strcmp(g_server.owner, sp->name)) {
+            /* processKeepAlive: an unexpected key drops anybody but the integrated server's owner */
             sv_disconnect_tr(sp->c, "disconnect.timeout");
         }
         break;

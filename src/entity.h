@@ -149,6 +149,7 @@ struct Entity {
     int tracked, track_init;
     double track_x, track_y, track_z;
     int first_update_done;        /* !Entity.firstUpdate: set at the end of the first entity_base_update */
+    int outside_border;           /* Entity.isOutsideBorder (World.getCollisionBoxes keeps it; not saved) */
     void *forge;                  /* src/forge/forge_sim.c: a Forge mod's simulated entity's own state (freed with it) */
 
     /* ---- multiplayer client state (entity_net.c) ---- */

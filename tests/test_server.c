@@ -371,6 +371,11 @@ typedef struct FakeClient {
     int self_status_9;            /* SPacketEntityStatus(9) for the player itself: onItemUseFinish */
     int boss_adds, boss_removes, boss_updates, boss_color, boss_flags;
     int cooldowns, cooldown_item, cooldown_ticks;
+    /* SPacketWorldBorder: the last one, by action (doubles in the order the action writes them) */
+    int wb_packets, wb_action;
+    double wb_d[4];
+    int64_t wb_l;
+    int wb_i[3];
 } FakeClient;
 
 static Game g_test_game;
@@ -567,6 +572,22 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->tx_accepted = pr_bool(r);
         fc->tx_count++;
         break;
+    case SP_WORLD_BORDER: {
+        fc->wb_action = pr_varint(r);
+        memset(fc->wb_d, 0, sizeof fc->wb_d);
+        memset(fc->wb_i, 0, sizeof fc->wb_i);
+        fc->wb_l = 0;
+        if (fc->wb_action == 0) fc->wb_d[0] = pr_f64(r);
+        else if (fc->wb_action == 1) { fc->wb_d[0] = pr_f64(r); fc->wb_d[1] = pr_f64(r); fc->wb_l = pr_varlong(r); }
+        else if (fc->wb_action == 2) { fc->wb_d[0] = pr_f64(r); fc->wb_d[1] = pr_f64(r); }
+        else if (fc->wb_action == 3) {
+            for (int i = 0; i < 4; i++) fc->wb_d[i] = pr_f64(r);
+            fc->wb_l = pr_varlong(r);
+            for (int i = 0; i < 3; i++) fc->wb_i[i] = pr_varint(r);
+        } else if (fc->wb_action == 4 || fc->wb_action == 5) fc->wb_i[0] = pr_varint(r);
+        fc->wb_packets++;
+        break;
+    }
     case SP_RESPAWN:
         fc->respawn_dim = pr_i32(r);
         fc->respawn_difficulty = pr_u8(r);
@@ -870,6 +891,13 @@ static int fc_has_chunk(const FakeClient *fc, int cx, int cz) {
  * byte for byte whatever their size, no framing on the wire (nothing is buffered in NetConn.out), and the close
  * rules - a send to a closed peer fails like a reset socket, a read drains what is already queued and only then
  * reports End of stream, and either end may close first. */
+static int test_io_handler(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply) {
+    if (id != SP_KEEP_ALIVE) return 0;
+    pw_bytes(reply, payload, len);
+    *reply_id = CP_KEEP_ALIVE;
+    return 1;
+}
+
 static void test_pipe_transport(void) {
     NetPipe *p = net_pipe_new();
     NetConn a, b;
@@ -921,6 +949,23 @@ static void test_pipe_transport(void) {
     CHECK(net_conn_send(&c, 78, big, 100) == -1, "the peer is gone");
     net_conn_close(&c);
     CHECK(c.closed && d.closed, "both ends closed");
+
+    /* an end's I/O-thread handler (NetHandlerPlayClient.handleKeepAlive on Netty's event loop): the reply is in
+     * the writer's queue the moment its packet is written, and the packet never reaches the reader's main thread */
+    NetPipe *p3 = net_pipe_new();
+    NetConn e, f;
+    net_conn_init_pipe(&e, p3, 0);
+    net_conn_init_pipe(&f, p3, 1);
+    net_conn_set_pipe_io_handler(&e, test_io_handler);
+    uint8_t key[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(net_conn_send(&f, SP_KEEP_ALIVE, key, 8) == 0, "keep-alive written");
+    CHECK(net_conn_pipe_pending(&f) == 0, "the handler consumed it");
+    CHECK(net_conn_recv(&f, &id, &r) == 1 && id == CP_KEEP_ALIVE && pr_remaining(&r) == 8 && !memcmp(r.data, key, 8),
+          "and its answer is already waiting for the writer");
+    CHECK(net_conn_send(&f, SP_CHAT, key, 3) == 0 && net_conn_recv(&e, &id, &r) == 1 && id == SP_CHAT,
+          "anything else is delivered as before");
+    net_conn_close(&e);
+    net_conn_close(&f);
 }
 
 /* The whole join-and-play sequence, run twice: once over a real loopback socket, the way a second instance or a
@@ -2774,6 +2819,286 @@ static void test_play(int local) {
 }
 
 
+/* ================================================================== the world border (world.h: WorldBorder)
+ * CommandWorldBorder on the server's overworld border, the SPacketWorldBorder each change sends to every player
+ * (PlayerList's listener) and the copy WorldServerMulti's listener makes into the Nether's border (centre / 8),
+ * collision (World.getCollisionBoxes meets a position outside as stone), damage beyond the buffer
+ * (EntityLivingBase.onEntityUpdate), the refused dig and use outside it (NetHandlerPlayServer), and level.dat's
+ * Border* keys across a restart (WorldServer.saveLevel / init). On the way, the portal timer of a survival player
+ * who stands still in a portal without sending a single movement packet. */
+static int fc_join_local(FakeClient *fc, const char *name) {
+    char err[256] = "";
+    memset(fc, 0, sizeof *fc);
+    if (server_accept_local(&fc->conn, err, sizeof err) != 0) return 0;
+    Buf hs = {0};
+    pw_varint(&hs, 340);
+    pw_string(&hs, "127.0.0.1");
+    pw_i16(&hs, 0);
+    pw_varint(&hs, 2);
+    fc_send(fc, 0x00, &hs);
+    Buf st = {0};
+    pw_string(&st, name);
+    fc_send(fc, 0x00, &st);
+    fc_wait(fc, &fc->in_play, 1, 20);
+    if (!fc->in_play) return 0;
+    Buf cb = {0};
+    pw_varint(&cb, fc->teleport_id);
+    fc_send(fc, CP_CONFIRM_TELEPORT, &cb);
+    fc_pump(fc, 6);
+    return 1;
+}
+
+static void fc_command(FakeClient *fc, const char *cmd) {
+    Buf b = {0};
+    pw_string(&b, cmd);
+    fc_send(fc, CP_CHAT, &b);
+    fc_pump(fc, 3);
+}
+
+static void test_world_border(void) {
+    const char *dir = "build/tmp/bordertest";
+    WorldSettings ws = {0};
+    ws.seed = 4321;
+    ws.game_type = 0;             /* survival: border damage, the dig timer, the 80-tick portal */
+    ws.allow_commands = 1;
+    ws.generator = "flat";
+    ws.generator_options = "";
+    dir_delete_tree(dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    char err[256];
+    CHECK(server_start_split(&g_test_game, dir, "bordertest", &ws, err, sizeof err) == 0, "border: server_start_split");
+    if (!server_is_running()) return;
+    World *w = sv_world(0);
+    sv_chunkmap_set_view(w, 3);
+    g_server.commands_allowed_for_all = 1;
+    static FakeClient fc;
+    CHECK(fc_join_local(&fc, "Walker"), "border: the player joined");
+    ServerPlayer *sp = sv_player_by_name("Walker");
+    if (!sp || !fc.in_play) { server_stop(); return; }
+    sv_update_permission_level(sp);
+    Player *p = sp->p;
+    WorldBorder *b = world_border(w);
+    /* PlayerList.updateTimeAndWeatherForPlayer: INITIALIZE with the constructor's values */
+    CHECK(fc.wb_packets >= 1 && fc.wb_action == 3, "border: INITIALIZE on joining");
+    CHECK(fc.wb_d[2] == 6.0E7 && fc.wb_d[3] == 6.0E7 && fc.wb_l == 0, "border: the default diameter, not resizing");
+    CHECK(fc.wb_i[0] == 29999984 && fc.wb_i[1] == 5 && fc.wb_i[2] == 15, "border: world size, warning blocks, warning time");
+
+    int bx = floor_i(p->e.posX), bz = floor_i(p->e.posZ);
+    int gy = world_get_height(w, bx, bz) - 1;           /* the grass under the player */
+    double cx = bx + 0.5, cz = bz + 0.5;
+
+    /* /worldborder center ~ ~ and set 10: SET_CENTER and SET_SIZE to everybody */
+    fc_command(&fc, "/worldborder center ~ ~");
+    CHECK(strstr(fc.last_chat, "Set world border center to ") != NULL, "border: center success message");
+    CHECK(fc.wb_action == 2 && fc.wb_d[0] == cx && fc.wb_d[1] == cz, "border: SET_CENTER with the block centre");
+    CHECK(wb_center_x(b) == cx && wb_center_z(b) == cz, "border: the server's border moved");
+    fc_command(&fc, "/worldborder set 10");
+    CHECK(strstr(fc.last_chat, "Set world border to 10.0 blocks wide (from 60000000.0 blocks)") != NULL,
+          "border: set success, 10.0 from 60000000.0");
+    CHECK(fc.wb_action == 0 && fc.wb_d[0] == 10.0, "border: SET_SIZE 10");
+    CHECK(wb_diameter(b) == 10.0 && wb_status(b) == WB_STATIONARY, "border: 10 wide, standing");
+    CHECK(wb_min_x(b) == cx - 5.0 && wb_max_z(b) == cz + 5.0, "border: the extents are the centre +- half");
+    CHECK(wb_contains_block(b, bx + 5, bz) && !wb_contains_block(b, bx + 6, bz), "border: block +5 inside, +6 outside");
+    CHECK(wb_contains_block(b, bx - 5, bz) && !wb_contains_block(b, bx - 6, bz), "border: block -5 inside, -6 outside");
+
+    /* a resize: LERP_SIZE carries from, to and the time left */
+    fc_command(&fc, "/worldborder set 20 30");
+    CHECK(strstr(fc.last_chat, "Growing world border to 20.0 blocks wide (up from 10.0 blocks) over 30 seconds") != NULL,
+          "border: grow message");
+    CHECK(fc.wb_action == 1 && fc.wb_d[0] == 10.0 && fc.wb_d[1] == 20.0 && fc.wb_l > 29000 && fc.wb_l <= 30000,
+          "border: LERP_SIZE 10 -> 20 over 30 s");
+    CHECK(wb_status(b) == WB_GROWING && wb_target_size(b) == 20.0, "border: growing towards 20");
+    CHECK(wb_diameter(b) >= 10.0 && wb_diameter(b) < 11.0, "border: and barely started");
+    fc_command(&fc, "/worldborder add -6");
+    CHECK(fc.wb_action == 1, "border: add during a resize keeps resizing (getTimeUntilTarget is added)");
+    fc_command(&fc, "/worldborder set 10");
+    CHECK(fc.wb_action == 0 && wb_status(b) == WB_STATIONARY && wb_diameter(b) == 10.0, "border: set ends the resize");
+
+    /* the warnings go to the clients, the damage settings do not */
+    fc_command(&fc, "/worldborder warning time 30");
+    CHECK(fc.wb_action == 4 && fc.wb_i[0] == 30 && b->warning_time == 30, "border: SET_WARNING_TIME 30");
+    fc_command(&fc, "/worldborder warning distance 9");
+    CHECK(fc.wb_action == 5 && fc.wb_i[0] == 9 && b->warning_distance == 9, "border: SET_WARNING_BLOCKS 9");
+    int before = fc.wb_packets;
+    fc_command(&fc, "/worldborder damage buffer 0");
+    fc_command(&fc, "/worldborder damage amount 1");
+    CHECK(strstr(fc.last_chat, "Set world border damage amount to 1.00 per block (from 0.20 per block)") != NULL,
+          "border: damage amount message");
+    CHECK(fc.wb_packets == before, "border: no packet for the damage settings");
+    CHECK(b->damage_buffer == 0.0 && b->damage_amount == 1.0, "border: damage buffer 0, amount 1");
+    fc_command(&fc, "/worldborder get");
+    CHECK(strstr(fc.last_chat, "World border is currently 10 blocks wide") != NULL, "border: get says 10");
+
+    /* World.getCollisionBoxes: for an entity inside, a block position outside is stone */
+    {
+        AABB at_edge = {bx + 5.9, gy + 1.0, bz + 0.2, bx + 6.4, gy + 2.0, bz + 0.8};
+        AABB inside = {bx + 3.9, gy + 1.0, bz + 0.2, bx + 4.4, gy + 2.0, bz + 0.8};
+        BoxList l = {0};
+        world_get_collision_boxes(w, &p->e, at_edge, &l);
+        int edge_boxes = l.count;
+        free(l.boxes);
+        BoxList l2 = {0};
+        world_get_collision_boxes(w, &p->e, inside, &l2);
+        int inside_boxes = l2.count;
+        free(l2.boxes);
+        CHECK(world_is_air(w, bx + 6, gy + 1, bz), "border: the air beyond the edge");
+        CHECK(edge_boxes > 0, "border: the air beyond the edge collides for an entity inside");
+        CHECK(inside_boxes == 0, "border: the air inside does not");
+        BoxList l3 = {0};
+        world_get_collision_boxes(w, NULL, at_edge, &l3);
+        CHECK(l3.count == 0, "border: and nothing collides for no entity at all");
+        free(l3.boxes);
+        CHECK(!p->e.outside_border, "border: the player is not outside the border");
+        /* moving into the wall: entity_move stops at the block edge */
+        Entity *z = entity_summon(w, "zombie", bx + 4.5, gy + 1.0, bz + 0.5);
+        CHECK(z != NULL, "border: a zombie to push");
+        if (z) {
+            if (z->lv) z->lv->no_ai = 1;
+            entity_move(z, 0, 4.0, 0.0, 0.0);
+            CHECK(z->posX <= bx + 6.0 - 0.3 + 1.0e-6 && z->posX > bx + 5.0, "border: the zombie stops at the border's block");
+            entity_set_dead(z);
+        }
+    }
+
+    /* the dig and the use outside the border are refused, inside they are not (the dig from 3 blocks away: the
+     * reach test, 6 blocks from the eyes, comes first) */
+    {
+        entity_set_position(&p->e, cx + 3.0, p->e.posY, cz);
+        fc_pump(&fc, 1);
+        sp->digging = 0;
+        fc.watch_block = 1; fc.watch_bx = bx + 6; fc.watch_by = gy; fc.watch_bz = bz;
+        fc.block_changes = 0;
+        Buf dig = {0};
+        pw_varint(&dig, DIG_START);
+        pw_position(&dig, bx + 6, gy, bz);
+        pw_u8(&dig, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &dig);
+        fc_wait(&fc, &fc.block_changes, 1, 2);
+        CHECK(!sp->digging, "border: no digging started outside the border");
+        CHECK(fc.block_changes > 0, "border: the client is told the block is still there");
+        Buf dig2 = {0};
+        pw_varint(&dig2, DIG_START);
+        pw_position(&dig2, bx + 4, gy, bz);
+        pw_u8(&dig2, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &dig2);
+        fc_pump(&fc, 2);
+        CHECK(sp->digging && sp->dig_x == bx + 4, "border: inside, the survival dig timer starts");
+        Buf ab = {0};
+        pw_varint(&ab, DIG_ABORT);
+        pw_position(&ab, bx + 4, gy, bz);
+        pw_u8(&ab, 1);
+        fc_send(&fc, CP_PLAYER_DIGGING, &ab);
+        fc_pump(&fc, 1);
+
+        stack_free(&p->main[p->current_item]);
+        p->main[p->current_item] = stack_make(1, 10, 0);   /* ten stone */
+        for (int k = 0; k < 2; k++) {
+            int ux = k ? bx - 4 : bx - 6;
+            Buf use = {0};
+            pw_position(&use, ux, gy, bz);
+            pw_varint(&use, 1);
+            pw_varint(&use, 0);
+            pw_f32(&use, 0.5f); pw_f32(&use, 1.0f); pw_f32(&use, 0.5f);
+            fc_send(&fc, CP_TRY_USE_ITEM_ON_BLOCK, &use);
+            fc_pump(&fc, 2);
+        }
+        CHECK(world_is_air(w, bx - 6, gy + 1, bz), "border: nothing placed outside the border");
+        CHECK(BS_ID(world_get_state(w, bx - 4, gy + 1, bz)) == 1, "border: the stone placed inside it");
+        CHECK(p->main[p->current_item].count == 9, "border: one stone used");
+        entity_set_position(&p->e, cx, p->e.posY, cz);
+    }
+
+    /* damage: 3 blocks outside with no buffer at 1 per block is 3 a hit, IN_WALL */
+    {
+        float h0 = p->e.health;
+        entity_set_position(&p->e, cx + 5.0 + 3.0, p->e.posY, cz);
+        fc_pump(&fc, 1);
+        CHECK(p->e.health <= h0 - 3.0f + 1.0e-4f && p->e.health > h0 - 3.5f, "border: 3 damage outside the border");
+        entity_set_position(&p->e, cx, p->e.posY, cz);
+        p->e.health = h0;
+        fc_pump(&fc, 2);
+    }
+
+    /* standing still in a portal, survival, not one movement packet: 80 ticks in it and off to the Nether. The
+     * collisions the server runs for its own player every tick are what keep it "in" the portal. Meanwhile the
+     * border's centre goes far off, so the Nether's border has a centre to divide. */
+    fc_command(&fc, "/worldborder set 4000");
+    fc_command(&fc, "/worldborder center 800 -1600");
+    CHECK(fc.wb_action == 2 && fc.wb_d[0] == 800.5 && fc.wb_d[1] == -1599.5, "border: SET_CENTER 800.5 -1599.5");
+    CHECK(!p->dead && wb_contains_bb(b, p->e.bb), "border: the player is still inside it");
+    {
+        int px = floor_i(p->e.posX), py = floor_i(p->e.posY), pz = floor_i(p->e.posZ);
+        BState portal = block_state_from_legacy(90, 1), obsidian = block_state_from_legacy(49, 0);
+        for (int dy = -1; dy <= 3; dy++)
+            for (int dx = -1; dx <= 2; dx++) {
+                int frame = dx == -1 || dx == 2 || dy == -1 || dy == 3;
+                world_set_state(w, px + dx, py + dy, pz, frame ? obsidian : portal, 2);
+            }
+        entity_set_position(&p->e, px + 0.5, py, pz + 0.5);
+        p->portal.time_until_portal = 0;
+        p->portal.portal_counter = 0;
+        fc.respawns = 0;
+        int ticks = 0;
+        while (!fc.respawns && ticks < 120) { fc_pump(&fc, 1); ticks++; }
+        CHECK(fc.respawns == 1 && fc.respawn_dim == -1, "border: standing still in the portal took the player to the Nether");
+        CHECK(ticks >= 78 && ticks <= 84, "border: after getMaxInPortalTime (80) ticks");
+    }
+    World *nether = sv_world(-1);
+    CHECK(nether != NULL, "border: the Nether is open");
+    if (nether) {
+        WorldBorder *nb = world_border(nether);
+        /* opened only now, it starts from what the overworld's listener has sent since the server started */
+        CHECK(nb->scale8 && wb_center_x(nb) == 800.5 / 8.0 && wb_center_z(nb) == -1599.5 / 8.0, "border: the Nether's centre is / 8");
+        CHECK(wb_diameter(nb) == 4000.0 && nb->warning_time == 30 && nb->damage_amount == 1.0, "border: and the rest copied as is");
+        /* the arrival point is clamped 16 blocks inside the Nether's border */
+        CHECK(p->e.posX >= wb_min_x(nb) + 16.0 - 1.0 && p->e.posX <= wb_max_x(nb) - 16.0 + 1.0, "border: arrived inside the Nether's border");
+        /* INITIALIZE after the respawn is the overworld's border (raw centre); the client's Nether border divides it */
+        CHECK(fc.wb_action == 3 && fc.wb_d[0] == 800.5 && fc.wb_d[2] == 4000.0, "border: INITIALIZE of the overworld's border in the Nether");
+        fc_command(&fc, "/worldborder center 80 160");
+        CHECK(fc.wb_action == 2 && fc.wb_d[0] == 80.5, "border: SET_CENTER reaches a player in the Nether, undivided");
+        CHECK(wb_center_x(nb) == 80.5 / 8.0 && wb_center_z(nb) == 160.5 / 8.0, "border: the Nether's border followed");
+    }
+
+    /* level.dat: WorldServer.saveLevel writes the border, WorldServer.init reads it back */
+    fc_command(&fc, "/worldborder set 300 1000");
+    net_conn_close(&fc.conn);
+    tick_server(4);
+    server_stop();
+    {
+        char path[1100];
+        snprintf(path, sizeof path, "%s/level.dat", dir);
+        region_flush();
+        Nbt *root = nbt_load_gzip(path);
+        Nbt *d = root ? nbt_get(root, "Data") : NULL;
+        CHECK(d != NULL, "border: level.dat was written");
+        CHECK(nbt_double(d, "BorderCenterX", 0) == 80.5 && nbt_double(d, "BorderCenterZ", 0) == 160.5, "border: BorderCenterX/Z");
+        CHECK(nbt_double(d, "BorderSizeLerpTarget", 0) == 300.0, "border: BorderSizeLerpTarget");
+        double sz = nbt_double(d, "BorderSize", 0);
+        CHECK(sz <= 4000.0 && sz > 3900.0, "border: BorderSize is the diameter at the save");
+        int64_t lt = nbt_int(d, "BorderSizeLerpTime", 0);
+        CHECK(lt > 990000 && lt <= 1000000, "border: BorderSizeLerpTime is the time left");
+        CHECK(nbt_double(d, "BorderSafeZone", -1) == 0.0 && nbt_double(d, "BorderDamagePerBlock", 0) == 1.0, "border: damage keys");
+        Nbt *wt = nbt_get(d, "BorderWarningTime"), *wd = nbt_get(d, "BorderWarningBlocks");
+        CHECK(wt && wt->type == TAG_DOUBLE && wt->v.d == 30.0 && wd && wd->type == TAG_DOUBLE && wd->v.d == 9.0,
+              "border: the warning keys, as doubles");
+        nbt_free(root);
+    }
+    CHECK(server_start_split(&g_test_game, dir, "bordertest", &ws, err, sizeof err) == 0, "border: the server again");
+    if (!server_is_running()) return;
+    w = sv_world(0);
+    b = world_border(w);
+    CHECK(wb_center_x(b) == 80.5 && wb_target_size(b) == 300.0 && wb_status(b) == WB_SHRINKING, "border: loaded, still shrinking");
+    CHECK(b->warning_time == 30 && b->warning_distance == 9 && b->damage_buffer == 0.0, "border: and the settings");
+    CHECK(fc_join_local(&fc, "Walker"), "border: rejoined");
+    CHECK(fc.wb_action == 3 && fc.wb_d[0] == 80.5 && fc.wb_d[3] == 300.0 && fc.wb_l > 900000 && fc.wb_i[2] == 30,
+          "border: INITIALIZE carries the loaded border");
+    net_conn_close(&fc.conn);
+    tick_server(4);
+    server_stop();
+    g_test_game.world = NULL;
+}
+
 /* ================================================================== server.properties (server_props.c) */
 #define PROPS_DIR "build/tmp/srvcfg"
 
@@ -3234,6 +3559,7 @@ int main(void) {
     test_pipe_transport();
     test_host_player();
     test_console();
+    test_world_border();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");
     return fails ? 1 : 0;
 }

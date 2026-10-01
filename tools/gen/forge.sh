@@ -18,8 +18,8 @@
 #
 # WHAT IT LOOKS FOR. A JDK, because the layer costs a JDK twice: src/forge/*.c include <jni.h>, and the Java
 # half (build/slopcraft-forge.jar, the shim mods are loaded against) is compiled by javac - forge_boot will not
-# start without it. JAVA_HOME first, then the bundled tools/jdk-*, the same order as "make forge" and
-# java/Makefile. Every directory under include/ goes on the include path, which is how the per-system jni_md.h
+# start without it. JAVA_HOME first, then a bundled tools/jdk* (Java 9 or newer before Java 8; any Java from 8 up
+# will do), the same choice as "make forge" and java/Makefile. Every directory under include/ goes on the include path, which is how the per-system jni_md.h
 # (include/win32, include/linux, include/openbsd) is found without naming the system.
 #
 # The Java half is built only when build/slopcraft-forge.jar is not there yet: it takes about ten seconds and
@@ -32,8 +32,8 @@ say() { echo "make: $*" >&2; }
 
 jh=$JAVA_HOME
 if [ -z "$jh" ]; then
-	for d in tools/jdk-*; do
-		if [ -f "$d/include/jni.h" ]; then jh=$d; fi
+	for d in tools/jdk*; do
+		if [ -f "$d/include/jni.h" ] && { [ -z "$jh" ] || [ -f "$d/lib/modules" ]; }; then jh=$d; fi
 	done
 fi
 

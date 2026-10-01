@@ -198,6 +198,7 @@ static int valid_empty_spawn_block(BState s) {
 
 /* WorldEntitySpawner.canCreatureTypeSpawnAtLocation */
 int spawner_can_creature_type_spawn_at(int placement, World *w, int x, int y, int z) {
+    if (!wb_contains_block(world_border(w), x, z)) return 0;   /* nothing spawns outside the world border */
     if (y < 0 || y >= 256) return 0;
     BState s = world_get_state(w, x, y, z);
     if (placement == 1) {
@@ -253,13 +254,14 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                 for (int q = 0; q < count; q++) if (chunks[q].cx == cx && chunks[q].cz == cz) { dup = 1; break; }
                 if (dup) continue;
                 eligible_total++;
-                if (edge || !world_get_chunk_if_loaded(w, cx, cz)) continue;
+                if (edge || !wb_contains_chunk(world_border(w), cx, cz) || !world_get_chunk_if_loaded(w, cx, cz)) continue;
                 if (count == cap) { cap = cap ? cap * 2 : 512; chunks = xrealloc(chunks, sizeof(CPos) * (size_t)cap); }
                 chunks[count].cx = cx; chunks[count].cz = cz; count++;
             }
     }
     int spawned_total = 0;
-    int sx = w->info.spawn_x, sy = w->info.spawn_y, sz = w->info.spawn_z;
+    int sx, sy, sz;
+    world_spawn_point(w, &sx, &sy, &sz);   /* WorldServer.getSpawnPoint */
     static const int cats[4] = {CAT_MONSTER, CAT_CREATURE, CAT_AMBIENT, CAT_WATER_CREATURE};
     static const int caps[4] = {70, 10, 15, 5};
     for (int ci = 0; ci < 4; ci++) {

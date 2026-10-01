@@ -92,6 +92,8 @@ void sv_send_time(ServerPlayer *sp, World *w);
 void sv_send_spawn_position(ServerPlayer *sp, World *w);
 void sv_send_game_state(ServerPlayer *sp, int reason, float value);
 void sv_send_world_border_init(ServerPlayer *sp);
+void sv_write_world_border(Buf *b, WorldBorder *wb, int action);   /* SPacketWorldBorder.writePacketData */
+void sv_world_border_changed(World *w, int what, double a, double v, int64_t l);   /* the overworld border's listeners */
 void sv_send_health(ServerPlayer *sp);
 void sv_send_experience(ServerPlayer *sp);
 void sv_send_respawn(ServerPlayer *sp, int dim, World *w);

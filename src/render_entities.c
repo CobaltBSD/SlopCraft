@@ -920,3 +920,65 @@ void render_weather(Game *g, float partial) {
     glEnable(GL_CULL_FACE);
     glColor4f(1, 1, 1, 1);
 }
+
+/* RenderGlobal.renderWorldBorder: the forcefield on each side of the border closer than the render distance, from
+ * y 0 to 256, in the colour of its state (EnumBorderStatus: blue standing, green growing, red shrinking), fading in
+ * as (1 - distance / renderDistance)^4, its texture scrolling diagonally once every three seconds. Drawn after the
+ * weather and before the translucent blocks, as EntityRenderer.renderWorldPass does, additively
+ * (SRC_ALPHA, ONE) with the fog the world pass left on. */
+void render_world_border(Game *g, float partial) {
+    World *w = g->world;
+    Entity *e = &g->player->e;
+    WorldBorder *b = world_border(w);
+    double range = (double)(g_options.render_distance * 16);
+    if (e->posX < wb_max_x(b) - range && e->posX > wb_min_x(b) + range && e->posZ < wb_max_z(b) - range &&
+        e->posZ > wb_min_z(b) + range)
+        return;
+    double alpha = pow(1.0 - wb_closest_distance(b, e->posX, e->posZ) / range, 4.0);
+    double cx = e->lastTickPosX + (e->posX - e->lastTickPosX) * partial;
+    double cy = e->lastTickPosY + (e->posY - e->lastTickPosY) * partial;
+    double cz = e->lastTickPosZ + (e->posZ - e->lastTickPosZ) * partial;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    tex_bind("textures/misc/forcefield.png");
+    glDepthMask(GL_FALSE);
+    int color = wb_status_color(wb_status(b));
+    glColor4f((float)(color >> 16 & 255) / 255.0f, (float)(color >> 8 & 255) / 255.0f, (float)(color & 255) / 255.0f, (float)alpha);
+    glPolygonOffset(-3.0f, -3.0f);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glAlphaFunc(GL_GREATER, 0.1f);
+    glEnable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    float t = (float)((int64_t)(plat_time() * 1000.0) % 3000) / 3000.0f;   /* Minecraft.getSystemTime() % 3000 */
+    float top = (float)(256.0 - cy), bottom = (float)(0.0 - cy);
+    double min_x = wb_min_x(b), max_x = wb_max_x(b), min_z = wb_min_z(b), max_z = wb_max_z(b);
+    glBegin(GL_QUADS);
+    for (int side = 0; side < 4; side++) {
+        int along_z = side < 2;                      /* the east and west walls run along z */
+        double edge = side == 0 ? max_x : side == 1 ? min_x : side == 2 ? max_z : min_z;
+        double eye = along_z ? cx : cz;
+        if (side == 0 || side == 2 ? !(eye > edge - range) : !(eye < edge + range)) continue;
+        double from = along_z ? fmax((double)floor_i(cz - range), min_z) : fmax((double)floor_i(cx - range), min_x);
+        double to = along_z ? fmin(ceil(cz + range), max_z) : fmin(ceil(cx + range), max_x);
+        float u = 0.0f;
+        for (double p = from; p < to; p += 1.0, u += 0.5f) {
+            double len = fmin(1.0, to - p);
+            float du = (float)len * 0.5f;
+            double p0 = p, p1 = p + len;
+            float a0 = along_z ? (float)(edge - cx) : (float)(p0 - cx), b0 = along_z ? (float)(p0 - cz) : (float)(edge - cz);
+            float a1 = along_z ? (float)(edge - cx) : (float)(p1 - cx), b1 = along_z ? (float)(p1 - cz) : (float)(edge - cz);
+            glTexCoord2f(t + u, t + 0.0f);       glVertex3f(a0, top, b0);
+            glTexCoord2f(t + du + u, t + 0.0f);  glVertex3f(a1, top, b1);
+            glTexCoord2f(t + du + u, t + 128.0f); glVertex3f(a1, bottom, b1);
+            glTexCoord2f(t + u, t + 128.0f);     glVertex3f(a0, bottom, b0);
+        }
+    }
+    glEnd();
+    glEnable(GL_CULL_FACE);
+    glPolygonOffset(0.0f, 0.0f);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(1, 1, 1, 1);
+    glDepthMask(GL_TRUE);
+}

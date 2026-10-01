@@ -145,7 +145,9 @@ void sv_send_time(ServerPlayer *sp, World *w) {
 
 void sv_send_spawn_position(ServerPlayer *sp, World *w) {
     Buf b = {0};
-    pw_position(&b, w->info.spawn_x, w->info.spawn_y, w->info.spawn_z);
+    int x, y, z;
+    world_spawn_point(w, &x, &y, &z);   /* WorldServer.getSpawnPoint */
+    pw_position(&b, x, y, z);
     sv_pkt(sp, SP_SPAWN_POSITION, &b);
 }
 
@@ -156,19 +158,60 @@ void sv_send_game_state(ServerPlayer *sp, int reason, float value) {
     sv_pkt(sp, SP_CHANGE_GAME_STATE, &b);
 }
 
-/* SPacketWorldBorder(INITIALIZE) for the default border: WorldBorder's constructor values */
+/* SPacketWorldBorder(border, action).writePacketData. The constructor reads every getter whatever the action
+ * (getDiameter among them, which may end a finished resize and so tell the listener first), then the action picks
+ * what is written: 0 SET_SIZE, 1 LERP_SIZE, 2 SET_CENTER, 3 INITIALIZE, 4 SET_WARNING_TIME, 5 SET_WARNING_BLOCKS. */
+void sv_write_world_border(Buf *b, WorldBorder *wb, int action) {
+    double cx = wb_center_x(wb), cz = wb_center_z(wb), diameter = wb_diameter(wb), target = wb_target_size(wb);
+    int64_t left = wb_time_until_target(wb);
+    pw_varint(b, action);
+    switch (action) {
+    case 0: pw_f64(b, target); break;
+    case 1: pw_f64(b, diameter); pw_f64(b, target); pw_varlong(b, left); break;
+    case 2: pw_f64(b, cx); pw_f64(b, cz); break;
+    case 3:
+        pw_f64(b, cx); pw_f64(b, cz); pw_f64(b, diameter); pw_f64(b, target); pw_varlong(b, left);
+        pw_varint(b, wb->world_size); pw_varint(b, wb->warning_distance); pw_varint(b, wb->warning_time);
+        break;
+    case 4: pw_varint(b, wb->warning_time); break;
+    case 5: pw_varint(b, wb->warning_distance); break;
+    }
+}
+
+/* PlayerList.updateTimeAndWeatherForPlayer: SPacketWorldBorder(INITIALIZE) of server.worlds[0]'s border - the
+ * overworld's whatever world the player is in, so a player in the Nether gets the overworld's centre, which its
+ * client's WorldProviderHell border then divides by 8 (and the Nether's own border, which the server collides and
+ * damages with, already holds it divided once: vanilla's two do not agree, and neither do these). */
 void sv_send_world_border_init(ServerPlayer *sp) {
+    World *ow = server_overworld();
+    WorldBorder def;
+    WorldBorder *wb = ow ? world_border(ow) : NULL;
+    if (!wb) { wb_init_default(&def, 0); wb = &def; }
     Buf b = {0};
-    pw_varint(&b, 3);            /* Action.INITIALIZE */
-    pw_f64(&b, 0.0);             /* centerX */
-    pw_f64(&b, 0.0);             /* centerZ */
-    pw_f64(&b, 6.0e7);           /* diameter */
-    pw_f64(&b, 6.0e7);           /* targetSize */
-    pw_varlong(&b, 0);           /* timeUntilTarget */
-    pw_varint(&b, 29999984);     /* WorldBorder.getSize */
-    pw_varint(&b, 5);            /* warningDistance */
-    pw_varint(&b, 15);           /* warningTime */
+    sv_write_world_border(&b, wb, 3);
     sv_pkt(sp, SP_WORLD_BORDER, &b);
+}
+
+/* The listeners on the overworld's border. PlayerList.setPlayerManager's sends every change but the damage ones to
+ * all players, wherever they are, as an SPacketWorldBorder of the overworld's border; WorldServerMulti's copies the
+ * change into the Nether's and the End's own borders (and a mod dimension's, from when it was made). Those worlds
+ * are opened here only when somebody goes there, so what they would have received meanwhile is kept in
+ * g_server.border_derived, which they start from (server_net.c). */
+void sv_world_border_changed(World *w, int what, double a, double v, int64_t l) {
+    (void)w;
+    for (int i = 1; i < SV_MAX_WORLDS; i++)
+        if (g_server.worlds[i]) wb_apply(world_border(g_server.worlds[i]), what, a, v, l);
+    if (!g_server.border_derived.inited) wb_init_default(&g_server.border_derived, 0);
+    wb_apply(&g_server.border_derived, what, a, v, l);
+    int action = what == WB_SIZE ? 0 : what == WB_LERP ? 1 : what == WB_CENTER ? 2 : what == WB_WARNING_TIME ? 4 :
+                 what == WB_WARNING_DISTANCE ? 5 : -1;
+    if (action < 0) return;
+    World *ow = server_overworld();
+    if (!ow) return;
+    Buf b = {0};
+    sv_write_world_border(&b, world_border(ow), action);
+    sv_send_all(SP_WORLD_BORDER, &b);
+    buf_free(&b);
 }
 
 void sv_send_health(ServerPlayer *sp) {

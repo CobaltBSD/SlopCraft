@@ -319,6 +319,15 @@ NetPipe *net_pipe_new(void);
 void net_conn_init_pipe(NetConn *c, NetPipe *p, int side);
 int  net_conn_is_pipe(const NetConn *c);
 int  net_conn_pipe_pending(const NetConn *c);   /* packets this end has written that the peer has not taken */
+/* The handlers an end runs on its I/O thread rather than its main thread. A Netty handler that does not go through
+ * PacketThreadUtil.checkThreadAndEnqueue runs on the channel's event loop the moment the packet arrives, whatever the
+ * receiving side's main thread is doing - NetHandlerPlayClient.handleKeepAlive is one, which is why a vanilla client
+ * whose main thread is stuck for a while still answers its integrated server's keep-alives. A pipe has no event
+ * loop, so the handler is called by the writer instead: on the writer's thread, with the pipe's lock held, as the
+ * packet is written to this end. Returning 1 consumes the packet (this end's main thread never sees it); *reply_id
+ * set to a packet id (>= 0) then sends *reply back to the writer. NULL removes the handler. */
+typedef int (*NetPipeIoHandler)(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply);
+void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
 
 /* Frame helpers usable without a socket (tests, fake servers). */
 void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len);
@@ -475,7 +484,6 @@ typedef struct NetClient {
     NetBossBar boss_bars[NET_MAX_BOSS_BARS];
     NetPlayerInfo *players;
     int player_count, player_cap;
-    double border_center_x, border_center_z, border_size;
     /* scoreboard */
     NetObjective objectives[NET_MAX_OBJECTIVES];
     NetScore scores[NET_MAX_SCORES];

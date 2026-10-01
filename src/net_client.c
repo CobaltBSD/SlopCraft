@@ -354,6 +354,19 @@ int net_client_start(Game *g, const char *host, int port, const char *username) 
  * and net_score_lookup are installed: the client half links and is tested without the server. */
 int (*net_local_endpoint)(NetConn *client, char *err, size_t errlen);
 
+/* NetHandlerPlayClient.handleKeepAlive has no checkThreadAndEnqueue: Netty runs it on the channel's event loop, so
+ * the answer goes out the moment the keep-alive arrives, however long the client's main thread is busy - a slow
+ * resource reload, a long frame, a window being dragged. Answered from net_poll instead, a main thread stuck for
+ * 15 s let the server's next keep-alive find the last one still pending and drop the host with "Timed out".
+ * The pipe calls this on the server's thread as the packet is written (net.h: NetPipeIoHandler). */
+static int local_io_handler(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply) {
+    if (id != SP_KEEP_ALIVE || len != 8) return 0;   /* 0x1F clientbound is SPacketKeepAlive only in PLAY */
+    pw_bytes(reply, payload, len);                    /* CPacketKeepAlive(packet.getId()) */
+    *reply_id = CP_KEEP_ALIVE;
+    __atomic_fetch_add(&g_net.keep_alives_answered, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
 int net_client_start_local(Game *g, const char *username) {
     if (g_net.state != NET_IDLE) net_disconnect(g, NULL);
     reset_session_state();
@@ -372,6 +385,7 @@ int net_client_start_local(Game *g, const char *username) {
         g_net.local = 0;
         return 0;
     }
+    net_conn_set_pipe_io_handler(&g_net.conn, local_io_handler);
     net_score_lookup = score_lookup;
     g_net.state = NET_LOGIN;
     g_net.state_time = g_net.last_packet_time = net_time();
@@ -2406,11 +2420,38 @@ static void handle_play(Game *g, int id, PRead *r) {
     case SP_PLAYER_LIST_ITEM: handle_player_list(r); break;
     case SP_BOSS_BAR: handle_boss_bar(r); break;
     case SP_WORLD_BORDER: {
+        /* NetHandlerPlayClient.handleWorldBorder: SPacketWorldBorder.apply to this WorldClient's own border (the
+         * Nether's divides the centre it is given by 8, whichever border it came from) */
+        WorldBorder *wb = world_border(w);
         int action = pr_varint(r);
-        if (action == 0) g_net.border_size = pr_f64(r);
-        else if (action == 1) { pr_f64(r); g_net.border_size = pr_f64(r); pr_varlong(r); }
-        else if (action == 2) { g_net.border_center_x = pr_f64(r); g_net.border_center_z = pr_f64(r); }
-        else if (action == 3) { g_net.border_center_x = pr_f64(r); g_net.border_center_z = pr_f64(r); pr_f64(r); g_net.border_size = pr_f64(r); }
+        if (action == 0) {                                   /* SET_SIZE */
+            double size = pr_f64(r);
+            if (!r->err) wb_set_transition(wb, size);
+        } else if (action == 1) {                            /* LERP_SIZE */
+            double from = pr_f64(r), to = pr_f64(r);
+            int64_t ms = pr_varlong(r);
+            if (!r->err) wb_set_transition_lerp(wb, from, to, ms);
+        } else if (action == 2) {                            /* SET_CENTER */
+            double cx = pr_f64(r), cz = pr_f64(r);
+            if (!r->err) wb_set_center(wb, cx, cz);
+        } else if (action == 3) {                            /* INITIALIZE */
+            double cx = pr_f64(r), cz = pr_f64(r), diameter = pr_f64(r), target = pr_f64(r);
+            int64_t ms = pr_varlong(r);
+            int size = pr_varint(r), warn_distance = pr_varint(r), warn_time = pr_varint(r);
+            if (r->err) break;
+            wb_set_center(wb, cx, cz);
+            if (ms > 0) wb_set_transition_lerp(wb, diameter, target, ms);
+            else wb_set_transition(wb, target);
+            wb->world_size = size;
+            wb_set_warning_distance(wb, warn_distance);
+            wb_set_warning_time(wb, warn_time);
+        } else if (action == 4) {                            /* SET_WARNING_TIME */
+            int v = pr_varint(r);
+            if (!r->err) wb_set_warning_time(wb, v);
+        } else if (action == 5) {                            /* SET_WARNING_BLOCKS */
+            int v = pr_varint(r);
+            if (!r->err) wb_set_warning_distance(wb, v);
+        }
         break;
     }
     case SP_CUSTOM_PAYLOAD: handle_custom_payload(g, r); break;
@@ -2769,7 +2810,13 @@ void net_tick(Game *g) {
         net_disconnect(g, g_net.conn.error[0] ? g_net.conn.error : "Connection lost");
         return;
     }
-    if (net_time() - g_net.last_packet_time > READ_TIMEOUT) net_disconnect(g, tr("disconnect.timeout", "Timed out"));
+    /* ReadTimeoutHandler(30) is in the pipeline of a socket connection only (NetworkManager.createNetworkManagerAndConnect):
+     * provideLocalClient's LocalChannel carries the packet handler and nothing else, so single player never times
+     * out on silence. And silence is what a paused integrated server sends - IntegratedServer.tick does nothing but
+     * its task queue while the game is paused, no keep-alive included - so with the socket's rule applied to the
+     * pipe, thirty seconds on the pause menu (or a server tick stuck that long) ended the game with "Timed out". */
+    if (!g_net.conn.pipe && net_time() - g_net.last_packet_time > READ_TIMEOUT)
+        net_disconnect(g, tr("disconnect.timeout", "Timed out"));
 }
 
 /* ================================================================== server list ping */
