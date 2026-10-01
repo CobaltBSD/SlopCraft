@@ -356,7 +356,14 @@ static void liquid_tick(W *w, int x, int y, int z, uint16_t state, JRandom *rand
     }
 }
 
-void gw_immediate_liquid_tick(W *w, int x, int y, int z, JRandom *rand) {
+/* World.immediateBlockTick(pos, block_id's default state, rand) right after a spring was set: the World's own when it
+ * has one (gw_immediate_tick_fn: its liquids, mixing, neighbours and scheduled ticks are vanilla's, run at once),
+ * else the emulation above */
+void gw_immediate_liquid_tick(W *w, int x, int y, int z, int block_id, JRandom *rand) {
+    if (gw_immediate_tick_fn) {
+        gw_immediate_tick_fn(w, x, y, z, block_id, rand);
+        return;
+    }
     uint16_t s = G(w, x, y, z);
     int id = LEG_ID(s);
     if (id == B_FLOWING_WATER || id == B_FLOWING_LAVA) liquid_tick(w, x, y, z, s, rand);
@@ -680,12 +687,7 @@ static int mushroom_can_stay(W *w, int x, int y, int z) {
     uint16_t below = G(w, x, y - 1, z);
     if (LEG_ID(below) == B_MYCELIUM) return 1;
     if (LEG_ID(below) == B_DIRT && LEG_META(below) == 2) return 1;
-    int light = 0;
-    if (y >= 0) {
-        int sky = gw_light_sky(w, x, y, z), blk = gw_light_block(w, x, y, z);
-        light = sky > blk ? sky : blk;
-    }
-    return light < 13 && full_block(LEG_ID(below));
+    return gw_light(w, x, y, z) < 13 && full_block(LEG_ID(below));
 }
 
 /* WorldGenBush (mushrooms) */
@@ -794,7 +796,7 @@ int feature_liquids(W *w, JRandom *rand, int x, int y, int z, int block_id) {
     if (AIR(w, x, y, z + 1)) air++;
     if (stone == 3 && air == 1) {
         SET(w, x, y, z, LEG(block_id, 0), 2);
-        gw_immediate_liquid_tick(w, x, y, z, rand);
+        gw_immediate_liquid_tick(w, x, y, z, block_id, rand);
     }
     return 1;
 }
@@ -1446,7 +1448,9 @@ static int tree_big(W *w, JRandom *rand, int x, int y, int z) {
         if (per < 1) per = 1;
         int top = BT.by + BT.height;
         BT.foliage_count = 0;
-        bt_add_foliage(BT.bx, BT.by + BT.height, BT.bz, top);
+        /* the first node is basePos.up(heightLimit - leafDistanceLimit), the loop's starting layer (the bytecode
+         * stores that before the add), with the trunk top as its branch base */
+        bt_add_foliage(BT.bx, BT.by + BT.height_limit - BT.leaf_distance_limit, BT.bz, top);
         for (int n = BT.height_limit - BT.leaf_distance_limit; n >= 0; --n) {
             float f = bt_layer_size(n);
             if (f < 0.0f) continue;

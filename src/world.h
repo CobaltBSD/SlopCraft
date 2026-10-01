@@ -147,6 +147,7 @@ struct World {
     int read_only;          /* never write chunks or level.dat */
     int64_t session_lock_time;   /* SaveHandler.initializationTime written to session.lock (0: no lock taken) */
     int capture_block_snapshots;
+    int scheduled_updates_immediate;   /* World.scheduledUpdatesAreImmediate: inside world_immediate_block_tick */
     struct EntityList *entities;
     void *map_store;        /* World.mapStorage: this save's filled maps (maps.c owns it, maps_free releases it) */
     void *game;             /* back pointer to Game */
@@ -244,6 +245,11 @@ typedef struct WorldSettings {
     const char *generator_options;
 } WorldSettings;
 World *world_create_with(const char *dir, const char *name, const WorldSettings *ws);
+/* The World world_create_with is making, while its spawn search (WorldServer.initialize) loads and generates chunks
+ * before any server holds it; NULL otherwise. sv_world answers it for its dimension meanwhile, so what the mod layers
+ * ask about the world then (its seed, biomes, blocks: a Forge carver's World.getSeed) is this world's, as it is
+ * under vanilla, where the WorldServer exists before initialize runs. */
+extern World *g_world_creating;
 void   world_request_chunks(World *w, int cx, int cz, int radius, int max_per_call);
 int    gamerule_int(World *w, const char *name, int def);   /* "true"/"false" -> 1/0, numbers as is */
 /* Autosave a few chunks at a time (see world.c); call once per frame while playing. */
@@ -329,6 +335,8 @@ int    world_get_moon_phase(World *w);
 void   world_notify_neighbors(World *w, int x, int y, int z, const Block *changed, int update_observers);
 void   world_neighbor_changed(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz);
 void   world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority);
+/* World.immediateBlockTick: s's updateTick now, with rand, and every tick scheduled meanwhile run at once too */
+void   world_immediate_block_tick(World *w, int x, int y, int z, BState s, JRandom *rand);
 int    world_is_update_scheduled(World *w, int x, int y, int z, const Block *b);   /* WorldServer.isUpdateScheduled */
 int    world_is_block_tick_pending(World *w, int x, int y, int z, const Block *b); /* WorldServer.isBlockTickPending */
 void   world_schedule_block_update(World *w, int x, int y, int z, const Block *b, int delay, int priority); /* chunk load */

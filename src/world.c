@@ -1621,8 +1621,29 @@ static void tick_add(World *w, int x, int y, int z, const Block *b, int delay, i
  * to one already pending (same position, Block.isEqualTo) is not added. Air (never scheduled here) is skipped. */
 void world_schedule_update(World *w, int x, int y, int z, const Block *b, int delay, int priority) {
     if (b->material == &MAT_AIR) return;
+    /* WorldServer.updateBlockTick under scheduledUpdatesAreImmediate (a population spring's immediateBlockTick): the
+     * tick runs now, with the World's Random, when the 8-block area is loaded, and is dropped when it is not; fire
+     * (requiresUpdates false) is scheduled a tick ahead instead */
+    if (w->scheduled_updates_immediate) {
+        if (b->id != ID_FIRE) {
+            if (world_is_area_loaded(w, x - 8, y - 8, z - 8, x + 8, y + 8, z + 8)) {
+                BState s = world_get_state(w, x, y, z);
+                const Block *sb = bs_block(s);
+                if (sb->material != &MAT_AIR && sb == b) sb->cls->update_tick(sb, w, x, y, z, s, &w->rand);
+            }
+            return;
+        }
+        delay = 1;
+    }
     if (y < 0 || y >= 256 || !world_is_chunk_loaded(w, x >> 4, z >> 4)) return;
     tick_add(w, x, y, z, b, delay, priority);
+}
+
+void world_immediate_block_tick(World *w, int x, int y, int z, BState s, JRandom *rand) {
+    const Block *b = bs_block(s);
+    w->scheduled_updates_immediate = 1;
+    b->cls->update_tick(b, w, x, y, z, s, rand);
+    w->scheduled_updates_immediate = 0;
 }
 
 /* WorldServer.scheduleBlockUpdate: the chunk loader's TileTicks entries, added without the loaded check (the chunk
@@ -2500,7 +2521,20 @@ int world_dimension_fog_color(int dimension) {
     return g_world_mod_dimension_hook ? g_world_mod_dimension_hook(dimension, WORLD_DIM_FOG) : -1;
 }
 
+/* gen.h gw_notify_neighbors_fn: World.notifyNeighborsRespectDebug(pos, block, false) for the generator's templates */
+static void gen_notify_neighbors(World *w, int x, int y, int z, int block_id) {
+    if (!strncmp(w->info.generator_name, "debug", 5)) return;   /* WorldType.DEBUG_ALL_BLOCK_STATES */
+    if (block_id >= 0 && block_id < 4096 && BLOCKS[block_id]) world_notify_neighbors(w, x, y, z, BLOCKS[block_id], 0);
+}
+
+/* gen.h gw_immediate_tick_fn: World.immediateBlockTick of a liquid's default state, for the generator's springs */
+static void gen_immediate_tick(World *w, int x, int y, int z, int block_id, JRandom *rand) {
+    world_immediate_block_tick(w, x, y, z, block_state_from_legacy(block_id, 0), rand);
+}
+
 static World *world_alloc(const char *dir, int dimension) {
+    gw_notify_neighbors_fn = gen_notify_neighbors;
+    gw_immediate_tick_fn = gen_immediate_tick;
     World *w = xcalloc(1, sizeof *w);
     snprintf(w->dir, sizeof w->dir, "%s", dir ? dir : "");
     if (w->dir[0] && g_world_dir_hook) g_world_dir_hook(w->dir);   /* [blocks] per-world loot tables */
@@ -2539,6 +2573,8 @@ World *world_open(const char *dir, int dimension) {
     return w;
 }
 
+World *g_world_creating;   /* world.h */
+
 /* WorldInfo(WorldSettings) + WorldServer.initialize: spawn search, then the bonus chest when asked for.
  * Hardcore locks the difficulty at hard, as vanilla does. */
 World *world_create_with(const char *dir, const char *name, const WorldSettings *ws) {
@@ -2557,8 +2593,11 @@ World *world_create_with(const char *dir, const char *name, const WorldSettings 
     copy_str(w->info.generator_options, sizeof w->info.generator_options, ws->generator_options ? ws->generator_options : "");
     w->info.spawn_y = 64;
     w->generator = gen_create(w->info.generator_name, w->info.generator_options, ws->seed, 0, w->info.map_features);
+    World *outer = g_world_creating;
+    g_world_creating = w;
     gen_find_spawn(w->generator, w, &w->info.spawn_x, &w->info.spawn_y, &w->info.spawn_z);
     if (ws->bonus_chest) gen_create_bonus_chest(w);
+    g_world_creating = outer;
     save_level_dat(w);
     return w;
 }

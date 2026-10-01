@@ -609,7 +609,154 @@ static void pipe_close(NetConn *c) {
     pipe_unref_locked(p);
 }
 
+/* ------------------------------------------------------------------ the socket reader thread (net.h)
+ * m guards q, failed / timed_out / error and stop; send_m guards c->out, c->out_pos, c->enc and the socket's write
+ * side. The thread owns c->in, c->in_pos, c->dec and the read side outright, and decodes into its own frame buffer,
+ * so the main thread's c->frame (what the last PRead points into) is never written behind its back. */
+typedef struct NetReader NetReader;
+struct NetReader {
+    NetConn *c;
+    NetThread *thread;
+    NetMutex *m, *send_m;
+    PipeQ q;
+    Buf frame;
+    volatile int stop;
+    int failed, timed_out;
+    char error[256];
+    NetPipeIoHandler io;
+    double timeout, last_read;
+};
+
+static int sock_flush(NetConn *c);
+static int sock_send(NetConn *c, int id, const uint8_t *payload, size_t len);
+static int sock_decode(NetConn *c, Buf *frame, int *id, PRead *body);
+
+static void reader_fail(NetReader *r, const char *why, int timed_out) {
+    net_mutex_lock(r->m);
+    if (!r->failed) {
+        r->failed = 1;
+        r->timed_out = timed_out;
+        snprintf(r->error, sizeof r->error, "%s", why);
+    }
+    net_mutex_unlock(r->m);
+}
+
+static void reader_main(void *arg) {
+    NetReader *r = arg;
+    NetConn *c = r->c;
+    while (!r->stop) {
+        /* the write side: whatever a send left in c->out goes out from here too */
+        net_mutex_lock(r->send_m);
+        int wr = c->out_pos < c->out.len ? sock_flush(c) : 0;
+        net_mutex_unlock(r->send_m);
+        if (wr < 0) { reader_fail(r, c->error[0] ? c->error : "Connection reset (send failed)", 0); break; }
+        /* read everything the socket has */
+        int eof = 0;
+        if (net_sock_wait_readable(c->sock, 50) < 0) eof = 1;
+        while (!eof) {
+            buf_reserve(&c->in, 65536);
+            int n = net_sock_recv(c->sock, c->in.data + c->in.len, 65536);
+            if (n == 0) break;
+            if (n < 0) { eof = 1; break; }
+            if (c->encrypted) cfb8_decrypt(&c->dec, c->in.data + c->in.len, (size_t)n);
+            c->in.len += (size_t)n;
+            c->bytes_in += (uint64_t)n;
+            r->last_read = net_time();
+        }
+        /* every complete frame: answered here when io takes it, queued for the main thread otherwise. After an
+         * orderly close, what was read before it is still delivered. */
+        int bad = 0;
+        for (;;) {
+            int id;
+            PRead body;
+            int d = sock_decode(c, &r->frame, &id, &body);
+            if (d < 0) { char why[256]; snprintf(why, sizeof why, "%s", c->error); reader_fail(r, why, 0); bad = 1; break; }
+            if (d == 0) break;
+            Buf reply = {0};
+            int reply_id = -1;
+            if (r->io && r->io(id, body.data + body.pos, pr_remaining(&body), &reply_id, &reply)) {
+                int sr = 0;
+                if (reply_id >= 0) {
+                    net_mutex_lock(r->send_m);
+                    sr = sock_send(c, reply_id, reply.data, reply.len);
+                    net_mutex_unlock(r->send_m);
+                }
+                buf_free(&reply);
+                if (sr < 0) { reader_fail(r, "Connection reset (send failed)", 0); bad = 1; break; }
+                continue;
+            }
+            buf_free(&reply);
+            net_mutex_lock(r->m);
+            pipeq_push(&r->q, id, body.data + body.pos, pr_remaining(&body));
+            net_mutex_unlock(r->m);
+        }
+        if (bad) break;
+        if (eof) { reader_fail(r, "End of stream", 0); break; }
+        /* ReadTimeoutHandler: the silence is measured here, after the read, not by whoever reads the queue */
+        if (r->timeout > 0.0 && net_time() - r->last_read > r->timeout) { reader_fail(r, "Timed out", 1); break; }
+    }
+}
+
+int net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout) {
+    if (!c || c->pipe || c->reader || c->closed || c->sock == NET_INVALID_SOCKET) return -1;
+    NetReader *r = xcalloc(1, sizeof *r);
+    r->c = c;
+    r->io = io;
+    r->timeout = read_timeout;
+    r->last_read = net_time();
+    r->m = net_mutex_new();
+    r->send_m = net_mutex_new();
+    c->reader = r;
+    r->thread = net_thread_start(reader_main, r);
+    if (!r->thread) {
+        c->reader = NULL;
+        net_mutex_free(r->m);
+        net_mutex_free(r->send_m);
+        free(r);
+        return -1;
+    }
+    return 0;
+}
+
+static void reader_stop(NetConn *c) {
+    NetReader *r = c->reader;
+    r->stop = 1;
+    net_thread_join(r->thread);
+    c->reader = NULL;
+    pipeq_clear(&r->q);
+    buf_free(&r->frame);
+    net_mutex_free(r->m);
+    net_mutex_free(r->send_m);
+    free(r);
+}
+
+/* net_conn_recv with a reader: the next queued packet, then the reason the thread stopped */
+static int reader_recv(NetConn *c, int *id, PRead *body) {
+    NetReader *r = c->reader;
+    PipeMsg m;
+    net_mutex_lock(r->m);
+    int got = pipeq_pop(&r->q, &m);
+    int failed = r->failed;
+    if (!got && failed) {
+        snprintf(c->error, sizeof c->error, "%s", r->error);
+        c->timed_out = r->timed_out;
+    }
+    net_mutex_unlock(r->m);
+    if (got) {
+        c->frame.len = 0;
+        if (m.len) pw_bytes(&c->frame, m.data, m.len);
+        free(m.data);
+        *id = m.id;
+        pr_init(body, c->frame.data, c->frame.len);
+        c->packets_in++;
+        return 1;
+    }
+    if (failed) { c->closed = 1; return -1; }
+    return 0;
+}
+
 void net_conn_close(NetConn *c) {
+    if (c->reader) reader_stop(c);
     if (c->pipe) pipe_close(c);
     if (c->sock != NET_INVALID_SOCKET) net_sock_close(c->sock);
     c->sock = NET_INVALID_SOCKET;
@@ -629,6 +776,16 @@ void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]) {
 
 int net_conn_flush(NetConn *c) {
     if (c->pipe) return c->closed ? -1 : 0;   /* the peer already has it; there is no buffer to drain */
+    if (c->reader) {
+        net_mutex_lock(c->reader->send_m);
+        int r = sock_flush(c);
+        net_mutex_unlock(c->reader->send_m);
+        return r;
+    }
+    return sock_flush(c);
+}
+
+static int sock_flush(NetConn *c) {
     if (c->closed || c->sock == NET_INVALID_SOCKET) return -1;
     while (c->out_pos < c->out.len) {
         int r = net_sock_send(c->sock, c->out.data + c->out_pos, c->out.len - c->out_pos);
@@ -660,15 +817,52 @@ int net_conn_flush_blocking(NetConn *c, int timeout_ms) {
 int net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
     if (c->closed) return -1;
     if (c->pipe) return pipe_send(c, id, payload, len);
+    if (c->reader) {
+        net_mutex_lock(c->reader->send_m);
+        int r = sock_send(c, id, payload, len);
+        net_mutex_unlock(c->reader->send_m);
+        return r;
+    }
+    return sock_send(c, id, payload, len);
+}
+
+/* frame, compress, encrypt and try to write one packet (with the reader's send lock held, when there is one) */
+static int sock_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
+    if (c->closed) return -1;
     size_t start = c->out.len;
     net_frame_packet(&c->out, c->compression, id, payload, len);
     if (c->encrypted) cfb8_encrypt(&c->enc, c->out.data + start, c->out.len - start);
     c->packets_out++;
-    return net_conn_flush(c);
+    return sock_flush(c);
+}
+
+/* one packet out of the bytes already read into c->in, decoded into frame: 1 a packet, 0 an incomplete frame,
+ * -1 a bad one (c->error) */
+static int sock_decode(NetConn *c, Buf *frame, int *id, PRead *body) {
+    size_t avail = c->in.len - c->in_pos;
+    if (avail == 0) return 0;
+    char err[200];
+    int r = net_unframe_packet(c->in.data + c->in_pos, avail, c->compression, frame, err, sizeof err);
+    if (r < 0) { snprintf(c->error, sizeof c->error, "%s", err); return -1; }
+    if (r == 0) return 0;
+    c->in_pos += (size_t)r;
+    if (c->in_pos == c->in.len) { c->in.len = 0; c->in_pos = 0; }
+    else if (c->in_pos > 1 << 20) {
+        memmove(c->in.data, c->in.data + c->in_pos, c->in.len - c->in_pos);
+        c->in.len -= c->in_pos;
+        c->in_pos = 0;
+    }
+    int32_t pid;
+    int m = net_varint_decode(frame->data, frame->len, &pid);
+    if (m <= 0) { snprintf(c->error, sizeof c->error, "Bad packet id"); return -1; }
+    *id = pid;
+    pr_init(body, frame->data + m, frame->len - (size_t)m);
+    return 1;
 }
 
 int net_conn_recv(NetConn *c, int *id, PRead *body) {
     if (c->pipe) return pipe_recv(c, id, body);
+    if (c->reader) return reader_recv(c, id, body);
     for (;;) {
         size_t avail = c->in.len - c->in_pos;
         if (avail > 0) {

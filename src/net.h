@@ -289,6 +289,10 @@ typedef struct NetConn {
     uint64_t bytes_in, bytes_out, packets_in, packets_out;
     NetPipe *pipe;           /* loopback (net_conn_init_pipe): sock is invalid and none of the fields above apply */
     int pipe_side;           /* 0 or 1 */
+    /* a socket connection's reader thread (net_conn_start_reader): while there is one, it alone touches in, in_pos,
+     * dec and the socket's read side; out, out_pos, enc and the write side are taken under its send lock */
+    struct NetReader *reader;
+    int timed_out;           /* the reader's ReadTimeoutHandler fired (error says "Timed out") */
 } NetConn;
 void net_conn_init(NetConn *c, NetSocket sock);
 void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
@@ -328,6 +332,19 @@ int  net_conn_pipe_pending(const NetConn *c);   /* packets this end has written 
  * set to a packet id (>= 0) then sends *reply back to the writer. NULL removes the handler. */
 typedef int (*NetPipeIoHandler)(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply);
 void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
+
+/* ---- a socket connection's network thread (Netty's event loop for a remote connection) ----
+ * Vanilla reads a socket on Netty's I/O thread: the frames are decoded there, ReadTimeoutHandler(30) measures the
+ * silence there, and the handlers that skip checkThreadAndEnqueue (handleKeepAlive) run there, so none of it waits
+ * for the client's main thread. net_conn_start_reader gives a socket NetConn the same: a thread that reads, decrypts
+ * and unframes everything that arrives, answers what io consumes (the keep-alive) straight back through the send
+ * path, and queues every other packet, in order, for net_conn_recv on the main thread. read_timeout > 0 ends the
+ * connection after that many seconds without a byte read (net_conn_recv then fails with timed_out set). Start it
+ * only once the compression threshold and the cipher are settled - in PLAY - since the thread decodes with them.
+ * Sends and flushes from either thread are serialised by the reader's send lock; the thread also drains what is
+ * waiting to be written, so a send left half-written by a busy main thread still goes out. net_conn_close stops
+ * and joins it. 0 ok, -1 when it could not start (the connection then stays as it was). */
+int  net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout);
 
 /* Frame helpers usable without a socket (tests, fake servers). */
 void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload, size_t len);

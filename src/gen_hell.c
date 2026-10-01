@@ -206,7 +206,7 @@ static void hell_lava(World *w, JRandom *rand, int x, int y, int z, int inside_r
     if (gw_is_air(w, x, y - 1, z)) air++;
     if ((!inside_rock && rock == 4 && air == 1) || rock == 5) {
         gw_set(w, x, y, z, LEG(B_FLOWING_LAVA, 0), 2);
-        gw_immediate_liquid_tick(w, x, y, z, rand);
+        gw_immediate_liquid_tick(w, x, y, z, B_FLOWING_LAVA, rand);
     }
 }
 

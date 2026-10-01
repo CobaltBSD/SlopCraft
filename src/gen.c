@@ -817,6 +817,24 @@ int gw_precipitation_height(World *w, int x, int z) {
 int gw_light_block(World *w, int x, int y, int z) { return world_get_light_for(w, LIGHT_BLOCK, x, y, z); }
 int gw_light_sky(World *w, int x, int y, int z) { return world_get_light_for(w, LIGHT_SKY, x, y, z); }
 
+void (*gw_notify_neighbors_fn)(World *w, int x, int y, int z, int block_id);
+void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRandom *rand);
+
+/* World.getLight(pos), which BlockMushroom.canBlockStay asks: Chunk.getLightSubtracted(pos, 0) of the chunk, loaded
+ * (or generated) first. Not the larger of the two getLightFor: an empty section reads 15 under a sky and 0 without
+ * one whatever is above it (getLightFor answers it from canSeeSky, which the Nether's roof top passes), and below it
+ * the sky light only counts in a dimension that has one. */
+int gw_light(World *w, int x, int y, int z) {
+    if (y < 0) return 0;
+    if (y >= 256) y = 255;
+    Chunk *c = world_get_chunk(w, x >> 4, z >> 4);
+    if (!c) return 0;
+    if (!c->sections[y >> 4]) return w->has_sky_light ? 15 : 0;
+    int sky = w->has_sky_light ? world_get_light_for(w, LIGHT_SKY, x, y, z) : 0;
+    int blk = world_get_light_for(w, LIGHT_BLOCK, x, y, z);
+    return blk > sky ? blk : sky;
+}
+
 /* World.getBiome as a mod asks it: the chunk's biome whatever registered it - a mod dimension's chunks hold the mod's
  * biomes (Twilight Forest's), which gw_biome, answering for the engine's own generators, reads as plains */
 int gw_biome_any(World *w, int x, int z) {

@@ -189,8 +189,10 @@ static uint16_t leg_mirror(uint16_t v, int mirror) {
         return v;
     case 23: case 158: case B_HOPPER: case 29: case 33: case 34: case B_END_ROD: case 218:
         return LEG(id, (m & 8) | mirror_facing(m & 7, mirror));
+    /* not the anvil (145): BlockAnvil overrides withRotation but not withMirror, so a mirrored template keeps its
+     * anvils' facing (the mansion's 1x2_a3) */
     case B_PUMPKIN: case B_LIT_PUMPKIN: case B_END_PORTAL_FRAME: case B_TRIPWIRE_HOOK: case 93: case 94: case 149: case 150:
-    case 145: case B_COCOA: case B_BED: case B_FENCE_GATE: case 183: case 184: case 185: case 186: case 187:
+    case B_COCOA: case B_BED: case B_FENCE_GATE: case 183: case 184: case 185: case 186: case 187:
         return LEG(id, (m & ~3) | fac_hindex(mirror_facing(fac_from_hindex(m & 3), mirror)));
     case B_WOODEN_DOOR: case B_IRON_DOOR: case 193: case 194: case 195: case 196: case 197:
         if (m & 8) return LEG(id, m ^ 1); /* upper half: HINGE cycles */
@@ -786,10 +788,14 @@ static int64_t java_round(double a) {
     return jd2l(a);
 }
 
-/* ChunkPrimer.findGroundBlockIdx */
+/* ChunkPrimer.findGroundBlockIdx, with vanilla's indexing: it starts from (x << 12 | z << 8) + 256 - 1 and adds y,
+ * so it scans the next column along z (z + 1; past z 15 that is x + 1, z 0) one block lower and answers that
+ * column's top block + 1. MapGenEndCity.getYPosForStructure and WoodlandMansion.Start place their starts with it
+ * (and drop the start below 60), so the bug is part of where vanilla's End cities and mansions stand. */
 static int primer_ground(const Primer *p, int x, int z) {
+    int base = ((x << 12) | (z << 8)) + 256 - 1;
     for (int y = 255; y >= 0; y--)
-        if (primer_get(p, x, y, z) != 0) return y;
+        if (base + y < 65536 && p->data[base + y] != 0) return y;
     return 0;
 }
 
@@ -860,11 +866,13 @@ static void tpl_transform(int x, int y, int z, int mirror, int rotation, int *ox
     }
 }
 
-/* Template.getZeroPositionWithTransform */
+/* Template.getZeroPositionWithTransform. The bytecode decrements both sizes first, whatever the mirror (iinc 3, -1;
+ * iinc 4, -1); a decompiler shows the decrement inside the mirror tests, which put a rotated fossil or mansion room
+ * one block off. */
 static void tpl_zero_pos(int x, int y, int z, int mirror, int rotation, int sx, int sz, int *ox, int *oy, int *oz) {
-    int n = sx, n2 = sz;
-    int n3 = mirror == MIRROR_FRONT_BACK ? --n : 0;
-    int n4 = mirror == MIRROR_LEFT_RIGHT ? --n2 : 0;
+    int n = sx - 1, n2 = sz - 1;
+    int n3 = mirror == MIRROR_FRONT_BACK ? n : 0;
+    int n4 = mirror == MIRROR_LEFT_RIGHT ? n2 : 0;
     *oy = y;
     switch (rotation) {
     case ROT_CW90: *ox = x + n2 - n4; *oz = z + n3; return;
@@ -1003,6 +1011,20 @@ static void template_place(W *w, const Template *t, int x, int y, int z, const P
             gw_set(w, tx, ty, tz, v, flags);
         }
     }
+    /* the second pass: notifyNeighborsRespectDebug(pos, block, false) at every template block in the box but the
+     * replaced block's - with no integrity draw and structure blocks included - once all are placed. A mansion
+     * room's mushrooms come off here when the room is too bright for them (BlockBush.checkAndDropBlock). */
+    if (gw_notify_neighbors_fn)
+        for (int i = 0; i < t->count; i++) {
+            const TplBlock *b = &t->blocks[i];
+            int id = LEG_ID(b->state);
+            if (ps->replaced_block >= 0 && ps->replaced_block == id) continue;
+            int tx, ty, tz;
+            tpl_transform(b->x, b->y, b->z, ps->mirror, ps->rotation, &tx, &ty, &tz);
+            tx += x; ty += y; tz += z;
+            if (ps->has_bb && !sbb_inside(&ps->bb, tx, ty, tz)) continue;
+            gw_notify_neighbors_fn(w, tx, ty, tz, id);
+        }
     if (!ps->ignore_entities) template_add_entities(w, t, x, y, z, ps);
 }
 
@@ -2772,7 +2794,7 @@ static int fortress_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB 
         uint16_t lava = LEG(B_FLOWING_LAVA, 0);
         NB_S(lava, 6, 5, 6);
         int wx = px(p, 6, 6), wy = py(p, 5), wz = pz(p, 6, 6);
-        if (sbb_inside(clip, wx, wy, wz)) gw_immediate_liquid_tick(w, wx, wy, wz, rand);
+        if (sbb_inside(clip, wx, wy, wz)) gw_immediate_liquid_tick(w, wx, wy, wz, B_FLOWING_LAVA, rand);
         return 1;
     }
     case PK_NB_THRONE: {

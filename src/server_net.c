@@ -465,7 +465,12 @@ int sv_dim_index(int dim) {
     return 0;
 }
 
-World *sv_world(int dim) { return g_server.worlds[sv_dim_index(dim)]; }
+World *sv_world(int dim) {
+    World *w = g_server.worlds[sv_dim_index(dim)];
+    /* a world still being created (world.h g_world_creating) is the dimension's world for its spawn search */
+    if (!w && g_world_creating && g_world_creating->dimension == dim) w = g_world_creating;
+    return w;
+}
 
 /* the overworld a running server owns; NULL when none does.  scoreboard.c asks, because the scoreboard belongs
  * to whoever owns the save directory and that is the server as soon as one runs. */

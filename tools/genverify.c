@@ -31,7 +31,7 @@
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/genverify.exe tools/genverify.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
- *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c \
+ *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c src/gen_pool.c \
  *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c \
  *     -Itools/deps/include -Ltools/deps/lib -lz
  *   ./build/genverify.exe "1.12.2/saves/New Worldtesta"

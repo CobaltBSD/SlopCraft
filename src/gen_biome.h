@@ -239,13 +239,14 @@ int gw_top_solid_or_liquid(struct World *w, int x, int z);            /* World.g
 int gw_precipitation_height(struct World *w, int x, int z);           /* World.getPrecipitationHeight */
 int gw_light_block(struct World *w, int x, int y, int z);
 int gw_light_sky(struct World *w, int x, int y, int z);
+int gw_light(struct World *w, int x, int y, int z);                   /* World.getLight(pos) */
 int gw_biome(struct World *w, int x, int z);                          /* World.getBiome */
 int gw_can_block_freeze(struct World *w, int x, int y, int z, int no_water_adj);
 int gw_can_snow_at(struct World *w, int x, int y, int z, int check_light);
 int gw_is_chunk_loaded(struct World *w, int cx, int cz);
 int gw_is_area_loaded(struct World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 /* World.immediateBlockTick for liquids placed by WorldGenLiquids / hell springs (scheduledUpdatesAreImmediate) */
-void gw_immediate_liquid_tick(struct World *w, int x, int y, int z, JRandom *rand);
+void gw_immediate_liquid_tick(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
 
 /* ---- generator ---- */
 typedef struct GenSettings {

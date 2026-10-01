@@ -1,0 +1,73 @@
+#!/bin/sh
+# tests/oracle/run.sh - the engine's world generation against Mojang's own 1.12.2 code, run headless (Oracle.java).
+#
+#   sh tests/oracle/run.sh build                           remap the client jar, compile the oracle and the engine side
+#   sh tests/oracle/run.sh gen SEED DIM TYPE [OPTIONS]     generateChunk over 289 chunks: the 15x15 around the origin
+#                                                          and 4x4 far out (600,-800), (-30000,20000), (1874990,-1874990),
+#                                                          (-100000,-3)
+#   sh tests/oracle/run.sh starts SEED DIM TYPE CX CZ R    the structure data files: generateChunk on every 16th chunk of
+#                                                          the (32R+1)^2 around (CX, CZ), which reaches every start there
+#   sh tests/oracle/run.sh pop SEED DIM TYPE CX CZ R       generation, population and cascades of the (2R+1)^2 chunks
+#                                                          around (CX, CZ), asked for in the same order on both sides
+#   sh tests/oracle/run.sh fixtures                        the values tests/test_gen.c's test_vanilla_fixtures pins
+#
+# Run from the project root after `make` (the engine side links every engine object, like build/runtests.sh). Needs
+# the JDK under tools/, the client jar and its libraries under libraries/, and tools/mcp. Writes only to build/oracle.
+# Each comparison prints what differs and exits 1 when anything does.
+cd "$(dirname "$0")/../.." || exit 1
+O=build/oracle
+mkdir -p $O
+JDK=$(echo tools/jdk-*)
+export PATH="$PWD/$JDK/bin:$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) SEP=';'; P() { cygpath -m "$1"; } ;; *) SEP=':'; P() { echo "$1"; } ;; esac
+CP="$(P $O/vanilla-mcp.jar)"
+for j in $(sed -n '/^LIBS = /,/^$/p' java/Makefile | tr ' \t' '\n\n' | grep '\.jar$'); do CP="$CP$SEP$(P libraries/$j)"; done
+CP="$CP$SEP$(P $O/cls)"
+ASM="--add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED --add-exports java.base/jdk.internal.org.objectweb.asm.commons=ALL-UNNAMED --add-exports java.base/jdk.internal.org.objectweb.asm.tree=ALL-UNNAMED"
+oracle() { java -Xmx3g -cp "$CP" Oracle "$@"; }
+engine() { ./$O/oracle_engine.exe "$@"; }
+grid() {   # CX CZ R STEP: the (2R+1)^2 chunks STEP apart around (CX, CZ), x-major
+  awk -v cx=$1 -v cz=$2 -v r=$3 -v s=$4 'BEGIN { for (x = cx - r * s; x <= cx + r * s; x += s) for (z = cz - r * s; z <= cz + r * s; z += s) print x, z }'
+}
+
+case "$1" in
+build)
+  mkdir -p $O/cls
+  javac $ASM -nowarn -d $O/cls tests/oracle/Remap.java || exit 1
+  [ -f $O/vanilla-mcp.jar ] || java $ASM -cp $O/cls Remap libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar tools/mcp $O/vanilla-mcp.jar || exit 1
+  javac -nowarn -cp "$CP" -d $O/cls tests/oracle/Oracle.java > $O/javac.log 2>&1 || { cat $O/javac.log; exit 1; }
+  clang -std=c99 -O2 -Isrc -Itools/deps/include -Dmain=slopcraft_game_main -c src/game.c -o $O/game_nomain.o || exit 1
+  OBJS=$(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v '^src/game.o$')
+  clang -std=c99 -O2 -Wall -Isrc -Itools/deps/include tests/oracle/oracle_engine.c $OBJS $O/game_nomain.o -o $O/oracle_engine.exe \
+    -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt \
+    -lcrypt32 -lluajit-5.1 -lm || exit 1
+  echo "oracle: built" ;;
+gen)
+  t=$O/gen_$2_$3_$4
+  { grid 0 0 7 1; for c in "600 -800" "-30000 20000" "1874990 -1874990" "-100000 -3"; do
+      awk -v bx=${c% *} -v bz=${c#* } 'BEGIN { for (x = bx; x < bx + 4; x++) for (z = bz; z < bz + 4; z++) print x, z }'
+    done; } > $t.txt
+  oracle gen $2 $3 $4 $t.txt $t.v.bin 1 "$5" > $t.log 2>&1 || { tail $t.log; exit 1; }
+  engine final $2 $3 $4 $t.txt $t.e.bin 1 "$5" || exit 1
+  echo "== generateChunk, seed $2 dim $3 $4 $5"
+  python tests/oracle/oracle.py records $t.v.bin $t.e.bin ;;
+starts)
+  t=$O/starts_$2_$3_$4_$5_$6; rm -rf $t.v $t.e
+  grid $5 $6 $7 16 > $t.txt
+  oracle starts $2 $3 $4 $t.txt $t.v > $t.log 2>&1 || { tail $t.log; exit 1; }
+  engine starts $2 $3 $4 $t.txt $t.e > /dev/null || exit 1
+  echo "== structure starts, seed $2 dim $3 $4 around $5,$6"
+  python tests/oracle/oracle.py data $t.v $t.e ;;
+pop)
+  t=$O/pop_$2_$3_$4_$5_$6; rm -rf $t.v $t.e
+  grid $5 $6 $7 1 > $t.txt
+  oracle pop $2 $3 $4 $t.txt $t.v > $t.log 2>&1 || { tail $t.log; exit 1; }
+  engine pop $2 $3 $4 $t.txt $t.e > /dev/null || exit 1
+  python tests/oracle/oracle.py region $t.v $3 $t.v.bin > /dev/null && python tests/oracle/oracle.py region $t.e $3 $t.e.bin > /dev/null
+  echo "== population, seed $2 dim $3 $4 around $5,$6 R $7"
+  python tests/oracle/oracle.py pop $t.v.bin $t.e.bin ;;
+fixtures)
+  oracle fixtures 12345 2>&1 | grep -o 'fixture .*' ;;
+*)
+  sed -n '2,17p' "$0"; exit 2 ;;
+esac

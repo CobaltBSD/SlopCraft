@@ -32,6 +32,12 @@ extern struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
  * it, with the sky light of the World the chunk is for (gen_pool_set_sky) */
 extern void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
 void  gen_pool_set_sky(ChunkGenerator *g, int has_sky_light);
+/* world.c's World.notifyNeighborsRespectDebug(pos, block, false) - the six neighbours' neighborChanged - which
+ * Template.addBlocksToWorld runs over a placed template; NULL (nothing notified) where no World runs block logic */
+extern void (*gw_notify_neighbors_fn)(struct World *w, int x, int y, int z, int block_id);
+/* world.c's World.immediateBlockTick(pos, block.getDefaultState(), rand) for the population's springs, with the real
+ * block logic; NULL where no World runs it, and gen_features.c emulates the liquids' part of it instead */
+extern void (*gw_immediate_tick_fn)(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
 /* the pool's counters since the last call (SC_TICKLOG) */
 void  gen_pool_stats(ChunkGenerator *g, int *hits, int *stolen, int *waited, int *missed, int *dropped, double *wait_s);
 /* The structure-start warm-up that ChunkGenerator*.generateChunk does inline. Call it immediately before

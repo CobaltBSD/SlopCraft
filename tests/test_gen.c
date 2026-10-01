@@ -347,6 +347,123 @@ static uint32_t fnv1a(const uint8_t *p, size_t n) {
     return h;
 }
 
+/* ------------------------------------------------------------------ vanilla fixtures
+ * Expected values computed by Mojang's own 1.12.2 code: the unpatched client jar, remapped and run headless with a
+ * WorldServer of its own (no Forge patch, no engine code involved), on the same seeds and inputs - tests/oracle
+ * (run.sh gen for the chunks, run.sh fixtures for the trees and fossils, run.sh starts for the starts' data files).
+ * Each pins a place where the engine was found to differ from it, and now does not. FNV-1a, y outermost, then z,
+ * then x, over legacy values (low byte, high byte) for whole chunks and over block ids alone for the boxes below:
+ * this test's world has
+ * no block registry, so template states carry no properties here, and no block logic (BlockLeaves.breakBlock marks
+ * the leaves a trunk replaces for a decay check). */
+static uint32_t box_hash(World *w, int x0, int y0, int z0, int x1, int y1, int z1) {
+    uint32_t h = 2166136261u;
+    for (int y = y0; y <= y1; y++)
+        for (int z = z0; z <= z1; z++)
+            for (int x = x0; x <= x1; x++) {
+                uint16_t v = gw_get(w, x, y, z) >> 4;
+                h = (h ^ (v & 0xFF)) * 16777619u;
+                h = (h ^ (v >> 8)) * 16777619u;
+            }
+    return h;
+}
+
+static void test_vanilla_fixtures(void) {
+    /* 1. The terrain of the chunk the Forge route left uncarved (seed 12345, chunk -13,10: vanilla's MapGenCaves carves
+     *    1958 blocks of it between y 11 and 50) and its neighbours, as ChunkGeneratorOverworld.generateChunk leaves it.
+     *    The engine's carvers matched vanilla's here all along; the Forge route's peer World answered seed 0 while the
+     *    world was still being created (world.h g_world_creating). */
+    static const struct { int cx, cz; uint32_t hash; } CAVES[] = {
+        {-13, 10, 0x36a58cb5u}, {-13, 9, 0x86b6abd5u}, {-12, 10, 0xa2a26eb5u}, {-14, 10, 0x1b785b45u},
+    };
+    World *w = xcalloc(1, sizeof *w);
+    w->dimension = 0;
+    w->has_sky_light = 1;
+    w->info.seed = 12345;
+    ChunkGenerator *g = gen_create("default", "", 12345, 0, 1);
+    w->generator = g;
+    for (int i = 0; i < (int)(sizeof CAVES / sizeof CAVES[0]); i++) {
+        Chunk *c = gen_generate_chunk(g, w, CAVES[i].cx, CAVES[i].cz);
+        uint32_t h = 2166136261u;
+        for (int y = 0; y < 256; y++)
+            for (int z = 0; z < 16; z++)
+                for (int x = 0; x < 16; x++) {
+                    uint16_t v = chunk_block(c, x, y, z);
+                    h = (h ^ (v & 0xFF)) * 16777619u;
+                    h = (h ^ (v >> 8)) * 16777619u;
+                }
+        if (h != CAVES[i].hash) printf("  vanilla fixture: caves of chunk %d,%d hash %08x, vanilla %08x\n", CAVES[i].cx, CAVES[i].cz, h, CAVES[i].hash);
+        CHECK(h == CAVES[i].hash);
+        for (int s = 0; s < 16; s++) free(c->sections[s]);
+        free(c);
+    }
+    gen_destroy(g);
+
+    /* 2. On a bare superflat world (bedrock, two dirt, grass): three big trees from the one shared WorldGenBigTree
+     *    (Biome.BIG_TREE_FEATURE, so this must run before anything else grows one: its heightLimit carries over, as in
+     *    vanilla), whose first foliage node is basePos.up(heightLimit - leafDistanceLimit), not the trunk top; four
+     *    and four fossils, one per rotation (Template.getZeroPositionWithTransform takes 1 off both sizes whatever the
+     *    mirror). */
+    w->info.seed = 12345;
+    g = gen_create("flat", "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;", 12345, 0, 0);
+    w->generator = g;
+    for (int x = -2; x <= 40; x++)
+        for (int z = -2; z <= 12; z++) world_get_chunk(w, x, z);
+    static const uint32_t TREES[3] = {0x80d01108u, 0x705d192bu, 0xccff01f2u};
+    for (int k = 0; k < 3; k++) {
+        JRandom r;
+        jr_seed(&r, k + 1);
+        int ok = feature_tree(w, &r, 8, 4, 8 + 48 * k, 1 /* TREE_BIG */, 0, 0, 0);
+        uint32_t h = box_hash(w, -8, 0, -8 + 48 * k, 24, 40, 24 + 48 * k);
+        if (h != TREES[k]) printf("  vanilla fixture: big tree %d (%d) hash %08x, vanilla %08x\n", k, ok, h, TREES[k]);
+        CHECK(ok && h == TREES[k]);
+    }
+    if (have_resources) {
+        static const struct { int cx; uint32_t hash; } FOSSILS[] = {
+            {20, 0x1ad8ce9du}, {21, 0x45703285u}, {22, 0x73559eb5u}, {28, 0x0cf29d45u},   /* rotations 1, 2, 0, 3 */
+        };
+        for (int i = 0; i < 4; i++) {
+            gen_fossil(w, 12345, FOSSILS[i].cx * 16, 0);
+            uint32_t h = box_hash(w, FOSSILS[i].cx * 16, 0, 0, FOSSILS[i].cx * 16 + 15, 40, 15);
+            if (h != FOSSILS[i].hash) printf("  vanilla fixture: fossil in chunk %d,0 hash %08x, vanilla %08x\n", FOSSILS[i].cx, h, FOSSILS[i].hash);
+            CHECK(h == FOSSILS[i].hash);
+        }
+    }
+    world_reset();
+    gen_destroy(g);
+
+    /* 3. Structure starts as MapGenStructureData stores them (the raw NBT of Features/[x,z]): End cities and mansions
+     *    stand on ChunkPrimer.findGroundBlockIdx, which vanilla reads one column along z and one block off. */
+    static const struct { int64_t seed; int dim; const char *name; int cx, cz; uint32_t hash; size_t len; } STARTS[] = {
+        {99, 1, "EndCity", 63, 23, 0xbb39cfdfu, 9908},
+        {99, 1, "EndCity", -33, 62, 0x97ad6174u, 1439},
+        {12345, 0, "Mansion", -699, 530, 0x76fe7cbbu, 83645},
+        {-4172144997902289642LL, 0, "Mansion", -304, 1154, 0x6d2b4fdau, 87606},
+    };
+    for (int i = 0; have_resources && i < (int)(sizeof STARTS / sizeof STARTS[0]); i++) {
+        g = gen_create("default", "", STARTS[i].seed, STARTS[i].dim, 1);
+        w->generator = g;
+        w->dimension = STARTS[i].dim;
+        w->has_sky_light = STARTS[i].dim == 0;
+        w->info.seed = STARTS[i].seed;
+        gen_warm_structures(g, w, STARTS[i].cx, STARTS[i].cz);
+        Nbt *t = structs_start_nbt(g, STARTS[i].name, STARTS[i].cx, STARTS[i].cz);
+        size_t len = 0;
+        uint8_t *bytes = t ? nbt_serialize(t, &len) : NULL;
+        uint32_t h = bytes ? fnv1a(bytes, len) : 0;
+        if (h != STARTS[i].hash || len != STARTS[i].len)
+            printf("  vanilla fixture: %s start [%d,%d] seed %lld: %zu bytes hash %08x, vanilla %zu bytes %08x\n", STARTS[i].name,
+                   STARTS[i].cx, STARTS[i].cz, (long long)STARTS[i].seed, len, h, STARTS[i].len, STARTS[i].hash);
+        CHECK(h == STARTS[i].hash && len == STARTS[i].len);
+        free(bytes);
+        nbt_free(t);
+        world_reset();
+        gen_destroy(g);
+    }
+    free(w);
+    printf("vanilla fixtures: caves, big trees, fossils, structure starts checked\n");
+}
+
 static void test_vanilla_oracle(World *w) {
     int n = (int)(sizeof VANILLA / sizeof VANILLA[0]);
     int bad_biome = 0, bad_bedrock = 0;
@@ -638,6 +755,7 @@ static void test_structure_io(World *w) {
 int main(void) {
     have_resources = file_exists("resources/index.txt");
     if (!have_resources) printf("default resources not imported: template structures (igloos, end cities, mansions, fossils) are skipped\n");
+    test_vanilla_fixtures();   /* first: it grows the session's first big tree */
     /* ---- java.util.Random known values ---- */
     JRandom r;
     jr_seed(&r, 0);

@@ -214,6 +214,16 @@ by then (\texttt{disconnect.timeout}); an answer with the wrong key drops anybod
 The client disconnects with ``Timed out'' when nothing at all has arrived for 30 seconds, the
 \java{ReadTimeoutHandler(30)} of vanilla's pipeline --- on a socket connection only.
 
+A socket connection in PLAY is read the way Netty's I/O thread reads it: by a network thread of its own
+(\texttt{net\_conn\_start\_reader}, \src{net\_protocol.c}), started on \java{SPacketLoginSuccess}, once the compression
+threshold and the cipher can no longer change. The thread reads, decrypts and unframes everything that arrives,
+answers the keep-alive straight back, measures the 30 seconds of silence itself, and queues every other packet in the
+order it came for the main thread, which takes them in \texttt{net\_poll} as before. The thread owns the read side
+of the connection (the receive buffer and the decrypting cipher); both threads send through one lock that covers the
+send buffer, the encrypting cipher and the socket's write side, and the thread also drains what a send left
+half-written. So a client stuck for longer than a server's 15 seconds --- a world loading, a garbage collection in the
+Forge layer's JVM, a long frame --- answers its keep-alives on time against a LAN host or a dedicated server too.
+
 Single player's loopback has neither problem, as vanilla's has neither. \java{provideLocalClient}'s LocalChannel carries
 the packet handler and no \java{ReadTimeoutHandler}, so the client never times out on silence over the pipe: and
 silence is exactly what a paused integrated server sends, since \java{IntegratedServer.tick} runs nothing but its task
@@ -221,8 +231,8 @@ queue while the game is paused, keep-alives included (applying the socket's rule
 pause menu longer than 30 seconds with ``Timed out''). And \java{NetHandlerPlayClient.handleKeepAlive} is one of the
 handlers that do not go through \java{checkThreadAndEnqueue}: Netty answers it on the channel's event loop, however
 long the client's main thread is busy. A pipe has no event loop, so it calls the client's answer itself, on the
-server's thread, as the keep-alive is written (\texttt{NetPipeIoHandler} in \src{net.h}); a client stuck for longer
-than the server's 15 seconds --- a long frame, a window being dragged --- is no longer dropped either.
+server's thread, as the keep-alive is written (\texttt{NetPipeIoHandler} in \src{net.h}), so the host is not dropped
+during a long stall either.
 
 \texttt{net\_disconnect} flushes what is still queued, waiting up to 200\,ms, closes the socket, frees the remote
 world and the player, resets the session state and, when there is a reason, shows it on the disconnected screen.

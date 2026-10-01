@@ -249,7 +249,8 @@ Solid-versus-air disagreement anywhere in the terrain — the number no fluid ti
 explain — is 0.0023% in New Worldtetett's overworld and 0.0094% in its nether.
 
 ### What the residual difference is
-No generator bug was found. Each class of remaining difference was traced:
+No generator bug was found this way (the headless comparison in the next section found some). Each class of
+remaining difference was traced:
 - **World simulation, not generation.** Water and lava springs spread over hundreds of blocks after the chunk is
   generated (`WorldGenLiquids` places one source block), lava meeting water becomes obsidian or cobblestone, sand
   and gravel fall, grass spreads onto dirt and dies under trees, farmland takes on moisture, nether fire burns out
@@ -270,6 +271,40 @@ No generator bug was found. Each class of remaining difference was traced:
 - **Cross-chunk populate order.** A blob or tree from chunk A's populate and one from chunk B's can overlap; which
   wins depends on which chunk was populated first, which is the player's walking order in vanilla. Running
   genverify with `--tile 4` / `--tile 16` / `--tile 32` moves the whole-chunk-identical count by about 4%.
+
+## Checked against vanilla's own code, run headless
+`tests/oracle` (usage in `tests/oracle/run.sh`) runs Mojang's unpatched 1.12.2 client jar, remapped to MCP names,
+with a real `WorldServer`, `ChunkProviderServer` and `MapStorage` and no window, and compares what it generates with
+what the engine generates from the same seed, settings and chunk order: `generateChunk` stage by stage (noise field,
+surface, caves, ravines, the Nether's caves), the structure data files (`MapGenStructureData`, every start of every
+structure type), and whole populated areas loaded through `provideChunk` in the same order as the engine's
+`world_get_chunk`, with the spawn search first on both sides. Unlike the saves above, nothing but the generator has
+touched either side, so every difference is a bug. Results after the fixes below:
+- `generateChunk`: 289 chunks each (the 15x15 around the origin and four 4x4 patches out to x = 1874990) for seeds
+  12345, 0, -1, 1234567890123 and -4172144997902289642 (default), 42 (amplified), 777 (largeBiomes), three customized
+  presets, 12345, -4172144997902289642 and 5 in the Nether and 12345 and 99 in the End: identical. Ravines carve 49
+  of seed 12345's chunks.
+- Structure starts: every start within about 10 000 blocks of the origin for two seeds (6682 mineshafts, 323
+  villages, 233 temples, 111 monuments and 27 strongholds for seed 12345), amplified, 215 Nether fortresses, 611 End
+  cities, and the woodland mansions of three seeds: data files identical byte for byte.
+- Population: 1844 interior chunks over six seeds, all three dimensions and three world types, including a village,
+  desert temple and ocean monument cluster, a woodland mansion, a stronghold, a witch hut, Nether fortresses and End
+  cities: identical block for block, leaf `CHECK_DECAY` and fluid flow state included.
+- `SC_GEN_WORKERS` 0 and 3, with the PlayerChunkMap's prefetch, give identical worlds.
+
+Bugs it found, all fixed and pinned by `test_vanilla_fixtures` in tests/test_gen.c with values taken from the oracle:
+`ChunkPrimer.findGroundBlockIdx` reads the column one z along and one block down in vanilla (End cities and mansions
+stood a block low, and some End cities were dropped below y 60); `Template.getZeroPositionWithTransform` takes 1 off
+both sizes whatever the mirror (rotated fossils and mansion rooms were a block off); `WorldGenBigTree`'s first
+foliage node is `basePos.up(heightLimit - leafDistanceLimit)`, not the trunk top; `BlockAnvil` turns but does not
+mirror; `BlockMushroom.canBlockStay` asks `World.getLight(pos)`, under which the Nether's roof is dark; a placed
+template's second pass notifies the neighbours of every block (a mansion room's mushrooms come off there); and the
+population's springs (`World.immediateBlockTick`) now run on the World's own block logic under
+`scheduledUpdatesAreImmediate`, as vanilla's do, instead of an emulation beside it. The Forge layer's carvers were
+run the same way (`InitMapGenEvent` through the terraintest mod): they carve what the engine's do, apart from
+Forge's own patch to `MapGenCaves`/`MapGenRavine`, now that the chunks of a world's spawn search see the world being
+created (world.h `g_world_creating`; before, the mods' `World` answered seed 0 there and such a chunk was left
+uncarved).
 
 ## Not covered by the user's saves
 - **Superflat with a non-default preset**, `largeBiomes`, `amplified`, `customized`, `default_1_1` and the debug

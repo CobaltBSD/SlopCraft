@@ -402,6 +402,97 @@ static void fake_dns_stop(FakeDns *d, NetThread *t) {
     if (d->tcp != NET_INVALID_SOCKET) net_sock_close(d->tcp);
 }
 
+/* ================================================================== a socket connection's reader thread
+ * net_conn_start_reader: what Netty's I/O thread does for a remote connection. Over a real loopback socket with
+ * compression and AES on: a keep-alive is answered while the "main thread" reads nothing, the other packets come out
+ * of net_conn_recv in order with the keep-alive gone from between them, a send from the main thread interleaves with
+ * the thread's answer without corrupting the cipher stream, ReadTimeoutHandler fires on silence, and an orderly
+ * close still delivers what was already read. */
+static int reader_test_io(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply) {
+    if (id != 0x1F || len != 8) return 0;
+    pw_bytes(reply, payload, len);
+    *reply_id = 0x0B;
+    return 1;
+}
+
+static int reader_test_pair(NetConn *srv, NetConn *cli) {
+    int port = 0;
+    char err[256];
+    NetSocket l = net_sock_listen(&port);
+    if (l == NET_INVALID_SOCKET) return 0;
+    NetSocket c = net_sock_connect("127.0.0.1", port, 3000, err, sizeof err);
+    NetSocket s = c == NET_INVALID_SOCKET ? NET_INVALID_SOCKET : net_sock_accept(l, 3000);
+    net_sock_close(l);
+    if (s == NET_INVALID_SOCKET) { if (c != NET_INVALID_SOCKET) net_sock_close(c); return 0; }
+    net_conn_init(srv, s);
+    net_conn_init(cli, c);
+    static const uint8_t secret[16] = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14, 15, 16};
+    net_conn_enable_encryption(srv, secret);
+    net_conn_enable_encryption(cli, secret);
+    srv->compression = cli->compression = 64;
+    return 1;
+}
+
+static void test_socket_reader(void) {
+    NetConn srv, cli;
+    CHECK(reader_test_pair(&srv, &cli));
+    if (srv.sock == NET_INVALID_SOCKET) return;
+    CHECK(net_conn_start_reader(&cli, reader_test_io, 0.75) == 0);
+    CHECK(cli.reader != NULL);
+    uint8_t big[300];
+    for (int i = 0; i < 300; i++) big[i] = (uint8_t)(i * 7);
+    uint8_t key[8] = {0, 0, 0, 0, 0, 0, 0, 42};
+    net_conn_send(&srv, 0x0F, (const uint8_t *)"A", 1);
+    net_conn_send(&srv, 0x1F, key, 8);
+    net_conn_send(&srv, 0x0F, big, sizeof big);          /* over the threshold: compressed */
+    net_conn_flush_blocking(&srv, 2000);
+    /* the main thread sends meanwhile, through the same lock as the thread's answer */
+    for (int i = 0; i < 20; i++) net_conn_send(&cli, 0x02, (const uint8_t *)"hello", 5);
+    int answered = 0, chats = 0, bad = 0;
+    double end = net_time() + 3.0;
+    while (net_time() < end && (!answered || chats < 20)) {
+        int id;
+        PRead body;
+        int r = net_conn_recv(&srv, &id, &body);
+        if (r < 0) { bad = 1; break; }
+        if (r == 0) { net_sleep_ms(2); continue; }
+        if (id == 0x0B && pr_remaining(&body) == 8 && body.data[7] == 42) answered++;
+        else if (id == 0x02 && pr_remaining(&body) == 5 && !memcmp(body.data, "hello", 5)) chats++;
+        else bad = 1;
+    }
+    CHECK(answered == 1);       /* the keep-alive was answered with nobody reading the client end */
+    CHECK(chats == 20 && !bad); /* and the main thread's sends interleaved with it intact */
+    int id;
+    PRead body;
+    int r = 0;
+    end = net_time() + 2.0;
+    while ((r = net_conn_recv(&cli, &id, &body)) == 0 && net_time() < end) net_sleep_ms(2);
+    CHECK(r == 1 && id == 0x0F && pr_remaining(&body) == 1 && body.data[0] == 'A');
+    while ((r = net_conn_recv(&cli, &id, &body)) == 0 && net_time() < end) net_sleep_ms(2);
+    CHECK(r == 1 && id == 0x0F && pr_remaining(&body) == sizeof big && !memcmp(body.data, big, sizeof big));
+    /* silence: ReadTimeoutHandler, measured by the thread */
+    end = net_time() + 3.0;
+    while ((r = net_conn_recv(&cli, &id, &body)) == 0 && net_time() < end) net_sleep_ms(5);
+    CHECK(r == -1 && cli.timed_out);
+    CHECK_STR(cli.error, "Timed out");
+    net_conn_close(&cli);
+    net_conn_close(&srv);
+
+    /* an orderly close: what was read before it is still delivered, then End of stream (not a time-out) */
+    CHECK(reader_test_pair(&srv, &cli));
+    if (srv.sock == NET_INVALID_SOCKET) return;
+    CHECK(net_conn_start_reader(&cli, reader_test_io, 30.0) == 0);
+    net_conn_send(&srv, 0x0F, (const uint8_t *)"C", 1);
+    net_conn_flush_blocking(&srv, 2000);
+    net_conn_close(&srv);
+    end = net_time() + 3.0;
+    while ((r = net_conn_recv(&cli, &id, &body)) == 0 && net_time() < end) net_sleep_ms(2);
+    CHECK(r == 1 && id == 0x0F && pr_remaining(&body) == 1 && body.data[0] == 'C');
+    while ((r = net_conn_recv(&cli, &id, &body)) == 0 && net_time() < end) net_sleep_ms(2);
+    CHECK(r == -1 && !cli.timed_out);
+    net_conn_close(&cli);
+}
+
 static void test_dns(void) {
     net_sock_init();
     /* the query: id, RD, one question "_minecraft._tcp.mc.example.org" SRV IN */
@@ -1101,6 +1192,8 @@ void gen_destroy(ChunkGenerator *g) {}
 /* gen_pool.c: no worker threads here (gen_create returns NULL, so world.c never asks) */
 struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
 void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
+void (*gw_notify_neighbors_fn)(struct World *w, int x, int y, int z, int block_id);   /* gen.c: world.c sets it */
+void (*gw_immediate_tick_fn)(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
 void gen_prefetch(ChunkGenerator *g, int cx, int cz) {}
 void gen_prefetch_read(ChunkGenerator *g, const char *region_dir, int cx, int cz) {}
 struct Nbt *gen_pool_take_read(ChunkGenerator *g, int cx, int cz, int *found) { if (found) *found = 0; return NULL; }
@@ -2616,6 +2709,7 @@ int main(void) {
     test_text();
     test_chat_components();
     test_dns();
+    test_socket_reader();
     printf("unit tests: %d checks, %d failures\n", checks, fails);
 #ifndef NET_TEST_UNIT_ONLY
     test_net_loopback(&fails, &checks);

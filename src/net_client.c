@@ -355,11 +355,12 @@ int net_client_start(Game *g, const char *host, int port, const char *username) 
 int (*net_local_endpoint)(NetConn *client, char *err, size_t errlen);
 
 /* NetHandlerPlayClient.handleKeepAlive has no checkThreadAndEnqueue: Netty runs it on the channel's event loop, so
- * the answer goes out the moment the keep-alive arrives, however long the client's main thread is busy - a slow
- * resource reload, a long frame, a window being dragged. Answered from net_poll instead, a main thread stuck for
- * 15 s let the server's next keep-alive find the last one still pending and drop the host with "Timed out".
- * The pipe calls this on the server's thread as the packet is written (net.h: NetPipeIoHandler). */
-static int local_io_handler(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply) {
+ * the answer goes out the moment the keep-alive arrives, however long the client's main thread is busy - a world
+ * loading, a long frame, a garbage collection in the Forge layer's JVM, a window being dragged. Answered from
+ * net_poll instead, a main thread stuck for 15 s let the server's next keep-alive find the last one still pending
+ * and drop the player with "Timed out". The pipe calls this on the server's thread as the packet is written, and a
+ * socket connection's reader thread as the packet is decoded (net.h: NetPipeIoHandler, net_conn_start_reader). */
+static int keepalive_io_handler(int id, const uint8_t *payload, size_t len, int *reply_id, Buf *reply) {
     if (id != SP_KEEP_ALIVE || len != 8) return 0;   /* 0x1F clientbound is SPacketKeepAlive only in PLAY */
     pw_bytes(reply, payload, len);                    /* CPacketKeepAlive(packet.getId()) */
     *reply_id = CP_KEEP_ALIVE;
@@ -385,7 +386,7 @@ int net_client_start_local(Game *g, const char *username) {
         g_net.local = 0;
         return 0;
     }
-    net_conn_set_pipe_io_handler(&g_net.conn, local_io_handler);
+    net_conn_set_pipe_io_handler(&g_net.conn, keepalive_io_handler);
     net_score_lookup = score_lookup;
     g_net.state = NET_LOGIN;
     g_net.state_time = g_net.last_packet_time = net_time();
@@ -489,6 +490,11 @@ static void handle_login(Game *g, int id, PRead *r) {
         }
         g_net.state = NET_PLAY;
         g_net.state_time = net_time();
+        /* from here a remote connection is read on a network thread of its own, as Netty's I/O thread reads it:
+         * the keep-alive is answered there and ReadTimeoutHandler(30) measured there, whatever this thread is
+         * doing. The compression threshold and the cipher are settled by now (both are login-only). */
+        if (!g_net.conn.pipe && net_conn_start_reader(&g_net.conn, keepalive_io_handler, READ_TIMEOUT) != 0)
+            log_warn("net: no network thread for the connection; it is read from the main thread");
         set_status(g, tr("connect.joining", "Joining world..."));
         return;
     }
@@ -2754,7 +2760,9 @@ void net_poll(Game *g) {
         if (r == 0) break;
         if (r < 0) {
             char msg[512];
-            snprintf(msg, sizeof msg, "%s", g_net.conn.error[0] ? g_net.conn.error : "Connection lost");
+            /* NetworkManager.exceptionCaught: a ReadTimeoutException is "disconnect.timeout" */
+            if (g_net.conn.timed_out) snprintf(msg, sizeof msg, "%s", tr("disconnect.timeout", "Timed out"));
+            else snprintf(msg, sizeof msg, "%s", g_net.conn.error[0] ? g_net.conn.error : "Connection lost");
             net_disconnect(g, msg);
             return;
         }
@@ -2815,7 +2823,8 @@ void net_tick(Game *g) {
      * out on silence. And silence is what a paused integrated server sends - IntegratedServer.tick does nothing but
      * its task queue while the game is paused, no keep-alive included - so with the socket's rule applied to the
      * pipe, thirty seconds on the pause menu (or a server tick stuck that long) ended the game with "Timed out". */
-    if (!g_net.conn.pipe && net_time() - g_net.last_packet_time > READ_TIMEOUT)
+    /* With a network thread the silence is measured there (net_conn_start_reader); this is the login's. */
+    if (!g_net.conn.pipe && !g_net.conn.reader && net_time() - g_net.last_packet_time > READ_TIMEOUT)
         net_disconnect(g, tr("disconnect.timeout", "Timed out"));
 }
 
