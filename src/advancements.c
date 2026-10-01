@@ -166,6 +166,9 @@ static int ench_by_name(const char *name) {
     return -2;
 }
 
+/* the first thing parse_advancement could not read (ItemPredicate.deserialize's JsonSyntaxException) */
+static char g_parse_error[160];
+
 static void item_pred_parse(ItemPred *ip, const JVal *v) {
     memset(ip, 0, sizeof *ip);
     ip->item = -1;
@@ -178,7 +181,7 @@ static void item_pred_parse(ItemPred *ip, const JVal *v) {
     const char *item = json_str(v, "item", NULL);
     if (item) {
         const Item *it = item_by_name(item);
-        if (!it) log_warn("advancements: unknown item '%s'", item);
+        if (!it && !g_parse_error[0]) snprintf(g_parse_error, sizeof g_parse_error, "Unknown item id '%s'", item);
         ip->item = it ? it->id : -2;
     }
     JVal *en = json_get(v, "enchantments");
@@ -261,6 +264,11 @@ typedef struct { int present; EffPred *e; int count; } EffectsPred;
 
 static int biome_by_name(const char *name) {
     gen_biomes_init();
+    /* Biome.REGISTRY: a mod's biome by its registry name */
+    if (strchr(name, ':') && strncmp(name, "minecraft:", 10)) {
+        int m = gen_biome_mod_by_registry_name(name);
+        return m >= 0 ? m : -2;
+    }
     name = strip_ns(name);
     for (int i = 0; i < 256; i++)
         if (gen_biomes[i].valid && gen_biomes[i].reg_name && !strcmp(gen_biomes[i].reg_name, name)) return i;
@@ -285,7 +293,8 @@ static void loc_pred_parse(LocPred *lp, const JVal *v) {
     const char *b = json_str(v, "biome", NULL);
     if (b) {
         lp->biome = biome_by_name(b);
-        if (lp->biome == -2) log_warn("advancements: unknown biome '%s'", b);
+        /* LocationPredicate.deserialize: JsonSyntaxException, so the advancement is not loaded */
+        if (lp->biome == -2 && !g_parse_error[0]) snprintf(g_parse_error, sizeof g_parse_error, "Unknown biome '%s'", b);
     }
 }
 
@@ -1059,6 +1068,16 @@ static void register_recipe(const char *name) {
     R.recipes[R.recipe_count++] = ri;
 }
 
+static void adv_free_one(Advancement *a) {
+    for (int k = 0; k < a->criteria_count; k++) { free(a->criteria[k].name); cond_free(a->criteria[k].cond); }
+    for (int k = 0; k < a->requirement_count; k++) free(a->requirements[k]);
+    for (int k = 0; k < a->reward_loot_count; k++) free(a->reward_loot[k]);
+    for (int k = 0; k < a->reward_recipe_count; k++) free(a->reward_recipes[k]);
+    free(a->criteria); free(a->requirements); free(a->requirement_len); free(a->reward_loot); free(a->reward_recipes);
+    json_free(a->json);
+    free(a);
+}
+
 static int root_order(const Advancement *a) {
     static const char *const PREF[] = {"minecraft:story/root", "minecraft:nether/root", "minecraft:end/root",
                                        "minecraft:adventure/root", "minecraft:husbandry/root"};
@@ -1068,6 +1087,7 @@ static int root_order(const Advancement *a) {
 
 void (*g_adv_completed_hook)(Player *p, Advancement *a);
 int (*g_adv_namespaces_hook)(const char **out, int max);
+int (*g_adv_conditions_hook)(const char *ns, const char *conditions_json);
 
 int advancements_init(void) {
     if (R.loaded) return R.count;
@@ -1093,11 +1113,32 @@ int advancements_init(void) {
         if (!txt) continue;
         char id[112];
         const char *rel = paths.paths[i] + strlen("advancements/");
+        /* ForgeHooks.loadAdvancements: a mod's file whose path starts with "_" (_factories.json) is not one */
+        if (n > 0 && rel[0] == '_') { free(txt); continue; }
         snprintf(id, sizeof id, "%s:%.*s", ns_list[n], (int)(strlen(rel) - 5), rel);
         JVal *root = json_parse(txt);
         free(txt);
+        /* ... and one whose "conditions" are not met (a mod it names is not loaded) is left out without a word */
+        JVal *cj = n > 0 && root ? json_get(root, "conditions") : NULL;
+        if (cj && g_adv_conditions_hook) {
+            char *ct = json_to_text(cj);
+            int ok = g_adv_conditions_hook(ns_list[n], ct);
+            free(ct);
+            if (ok <= 0) {
+                if (ok < 0) log_warn("Parsing error loading built-in advancement %s", id);
+                json_free(root);
+                continue;
+            }
+        }
         Pending *p = &pend[np];
+        g_parse_error[0] = 0;
         p->a = parse_advancement(id, root, p->parent, sizeof p->parent);
+        if (p->a && g_parse_error[0]) {
+            /* AdvancementManager / ForgeHooks: a JsonParseException drops the advancement, with an error */
+            log_warn("Parsing error loading built-in advancement %s: %s", id, g_parse_error);
+            adv_free_one(p->a);
+            p->a = NULL;
+        }
         if (!p->a) { json_free(root); continue; }
         if (p->a->has_display) p->a->json = root;
         else json_free(root);
@@ -1142,14 +1183,7 @@ int advancements_init(void) {
     }
     for (int i = 0; i < np; i++) {
         Advancement *a = pend[i].a;   /* unresolved parent: dropped like vanilla */
-        if (!a) continue;
-        for (int k = 0; k < a->criteria_count; k++) { free(a->criteria[k].name); cond_free(a->criteria[k].cond); }
-        for (int k = 0; k < a->requirement_count; k++) free(a->requirements[k]);
-        for (int k = 0; k < a->reward_loot_count; k++) free(a->reward_loot[k]);
-        for (int k = 0; k < a->reward_recipe_count; k++) free(a->reward_recipes[k]);
-        free(a->criteria); free(a->requirements); free(a->requirement_len); free(a->reward_loot); free(a->reward_recipes);
-        json_free(a->json);
-        free(a);
+        if (a) adv_free_one(a);
     }
     free(pend);
     for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) layout_root(R.roots[i]);

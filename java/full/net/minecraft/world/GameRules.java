@@ -52,12 +52,19 @@ public class GameRules {
         this.sc_remote = remote;
     }
 
-    public void addGameRule(String key, String value, ValueType type) { rules.put(key, new Value(value, type)); }
+    /** on a server World's rules, the rule goes into the engine's (the overworld's level.dat), as it would into
+     *  vanilla's WorldInfo: /gamerule sees it, the world saves it, every dimension reads it (Twilight Forest's
+     *  tfEnforcedProgression, which its WorldEvent.Load handler adds) */
+    public void addGameRule(String key, String value, ValueType type) {
+        rules.put(key, new Value(value, type));
+        if (sc_bound && !sc_remote) slopcraft.forge.Engine.gameRuleSet(sc_dim, key, value, type.ordinal());
+    }
 
     public void setOrCreateGameRule(String key, String ruleValue) {
         Value v = rules.get(key);
         if (v != null) v.setValue(ruleValue);
-        else addGameRule(key, ruleValue, ValueType.ANY_VALUE);
+        else rules.put(key, new Value(ruleValue, ValueType.ANY_VALUE));
+        if (sc_bound && !sc_remote) slopcraft.forge.Engine.gameRuleSet(sc_dim, key, ruleValue, v != null ? v.getType().ordinal() : 0);
     }
 
     public String getString(String name) {

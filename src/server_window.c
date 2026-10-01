@@ -1544,11 +1544,18 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
     if (!entity_window_alive(w, world)) { stack_free(&claimed); sv_window_close(sp, 1); return; }
     tile_reload(w, world);
     forge_reload(w, 0);
-    ItemStack got = container_slot_click(&w->c, slot, button, mode);
-    if (w->c.dirty) {
-        tile_store(w, world);
-        forge_store(w);
-        w->c.dirty = 0;
+    ItemStack got;
+    if (w->kind == GUI_FORGE && g_sv_forge_window_hooks.click &&
+        g_sv_forge_window_hooks.click(w->forge_handle, slot, button, mode, &sp->p->cursor, &got)) {
+        /* NetHandlerPlayServer.processClickWindow: openContainer.slotClick - the mod's own, which overrides it */
+        forge_reload(w, 0);
+    } else {
+        got = container_slot_click(&w->c, slot, button, mode);
+        if (w->c.dirty) {
+            tile_store(w, world);
+            forge_store(w);
+            w->c.dirty = 0;
+        }
     }
     if (stacks_equal(&claimed, &got)) {
         send_confirm(sp, window, action, 1);

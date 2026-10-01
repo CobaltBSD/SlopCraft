@@ -48,6 +48,7 @@ public final class Guis {
         EntityPlayer player;
         String mod;
         Slot[] own;                     // the mod's own slots, by the ordinal the engine's mirror uses
+        ItemStack[] mirror;             // what the engine's mirror held when it last read or wrote the slots
     }
 
     private static final Map<Integer, Window> WINDOWS = new java.util.concurrent.ConcurrentHashMap<>();
@@ -149,8 +150,10 @@ public final class Guis {
         try {
             if (tick) w.container.detectAndSendChanges();
             NBTTagList items = new NBTTagList();
+            if (w.mirror == null) w.mirror = new ItemStack[w.own.length];
             for (int k = 0; k < w.own.length; k++) {
                 ItemStack s = w.own[k].getStack();
+                w.mirror[k] = s == null ? ItemStack.EMPTY : s.copy();
                 if (s == null || s.isEmpty()) continue;
                 NBTTagCompound c = s.writeToNBT(new NBTTagCompound());
                 c.setInteger("Slot", k);
@@ -181,11 +184,58 @@ public final class Guis {
                 int k = c.getInteger("Slot");
                 if (k >= 0 && k < now.length) now[k] = new ItemStack(c);
             }
-            for (int k = 0; k < w.own.length; k++)
-                if (!ItemStack.areItemStacksEqual(w.own[k].getStack(), now[k])) w.own[k].putStack(now[k]);
+            // only the slots the click changed: putting a stack in one slot may make the mod's code fill others
+            // (an uncrafting table's grid from its input), which the engine's mirror cannot know of yet and must not
+            // undo; the next read brings them to it
+            for (int k = 0; k < w.own.length; k++) {
+                ItemStack was = w.mirror != null && w.mirror[k] != null ? w.mirror[k] : w.own[k].getStack();
+                if (!ItemStack.areItemStacksEqual(was, now[k]) && !ItemStack.areItemStacksEqual(w.own[k].getStack(), now[k]))
+                    w.own[k].putStack(now[k]);
+            }
+            if (w.mirror == null) w.mirror = new ItemStack[w.own.length];
+            for (int k = 0; k < w.own.length; k++) w.mirror[k] = now[k].copy();
         } catch (Throwable t) {
             Host.fail(w.mod, "writing its container", t);
         }
+    }
+
+    private static final Map<Class<?>, Boolean> OWN_CLICK = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** whether a Container class overrides slotClick (Twilight Forest's uncrafting table: its grids, its costs) */
+    private static boolean ownClick(Class<?> c) {
+        return OWN_CLICK.computeIfAbsent(c, k -> {
+            for (Class<?> x = k; x != null && x != Container.class; x = x.getSuperclass())
+                for (java.lang.reflect.Method m : x.getDeclaredMethods())
+                    if ((m.getName().equals("func_184996_a") || m.getName().equals("slotClick")) && m.getParameterCount() == 4) return true;
+            return false;
+        });
+    }
+
+    /** NetHandlerPlayServer.processClickWindow's openContainer.slotClick, for a Container that overrides it: run as
+     *  the mod's code, with the engine's cursor stack as the player's; {result, cursor after} as NBT, or null when
+     *  the engine's own port of slotClick is the Container's (it does not override it) */
+    public static byte[][] windowClick(int handle, int slot, int button, int mode, byte[] cursor) {
+        Window w = WINDOWS.get(handle);
+        if (w == null || !ownClick(w.container.getClass())) return null;
+        net.minecraft.inventory.ClickType[] types = net.minecraft.inventory.ClickType.values();
+        if (mode < 0 || mode >= types.length) return null;
+        InventoryPlayer inv = w.player.inventory;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        ItemStack got = ItemStack.EMPTY;
+        try {
+            inv.setItemStack(Bridge.stackFromNbt(cursor));
+            got = w.container.slotClick(slot, button, types[mode], w.player);
+            if (got == null) got = ItemStack.EMPTY;
+        } catch (Throwable t) {
+            Host.fail(w.mod, "Container.slotClick", t);
+        }
+        ItemStack after = inv.getItemStack();
+        inv.setItemStack(ItemStack.EMPTY);
+        try { inv.sc_flush(); w.player.sc_push(); }
+        catch (Throwable t) { Host.fail(w.mod, "writing back a click", t); }
+        finally { Host.setLogicalServer(saved); }
+        return new byte[][] {Bridge.stackToNbt(got.copy()), Bridge.stackToNbt(after)};
     }
 
     public static boolean windowValid(int handle, int ordinal, byte[] stack) {
@@ -521,6 +571,20 @@ public final class Guis {
         if (s == null) return;
         try { s.setWorldAndResolution(Minecraft.getMinecraft(), width, height); }
         catch (Throwable t) { Host.log(1, "forge: " + s.getClass().getName() + " failed to lay out: " + t); }
+    }
+
+    /** the window's slot index holds this stack now: into the screen's client Container, as vanilla's
+     *  NetHandlerPlayClient.handleSetSlot puts it (Container.putStackInSlot) */
+    public static void clientSlot(int handle, int index, byte[] nbt) {
+        GuiScreen s = SCREENS.get(handle);
+        if (!(s instanceof GuiContainer)) return;
+        Container c = ((GuiContainer) s).inventorySlots;
+        if (c == null || index < 0 || index >= c.inventorySlots.size()) return;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(false);
+        try { c.putStackInSlot(index, Bridge.stackFromNbt(nbt)); }
+        catch (Throwable t) { Host.log(1, "forge: " + c.getClass().getName() + ".putStackInSlot failed: " + t); }
+        finally { Host.setLogicalServer(saved); }
     }
 
     public static void clientClosed(int handle) {

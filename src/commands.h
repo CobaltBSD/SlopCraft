@@ -60,6 +60,12 @@ int  commands_tab_complete(Game *g, const char *line, char out[][64], int max);
  * editor passes has_target_block = 1, so the text is a command even without '/' and names come back without one. */
 int  commands_tab_complete_at(Game *g, const char *line, int has_target_block, const int *target, char out[][64], int max);
 
+/* GameRules.addGameRule / setOrCreateGameRule of a mod (the Forge layer): the rule in the overworld's level.dat,
+ * where /gamerule reads and sets it; type is GameRules.ValueType's ordinal (0 any, 1 boolean, 2 numerical,
+ * 3 function). The hook is CommandGameRule.notifyGameRuleChange, which Forge makes a GameRuleChangeEvent. */
+void commands_gamerule_define(World *w, const char *name, const char *value, int type);
+extern void (*g_gamerule_changed_hook)(World *w, const char *name);
+
 /* FunctionManager.update: runs the function named by the gameLoopFunction gamerule once per integrated server tick. */
 void commands_tick(Game *g);
 /* the gameLoopFunction of a world the integrated or dedicated server owns (server_net.c) */

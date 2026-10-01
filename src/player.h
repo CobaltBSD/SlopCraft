@@ -118,6 +118,8 @@ int     player_damage_block(Player *p, int x, int y, int z, Facing face);   /* c
 void    player_reset_digging(Player *p);
 int     player_destroy_block(Player *p, int x, int y, int z);
 int     player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand);
+/* deny: bit 0 the block is not activated, bit 1 the item is not used (Forge's RightClickBlock useBlock / useItem) */
+int     player_use_item_on_block_ex(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand, int deny);
 int     player_use_item(Player *p, int hand);
 void    player_pick_block(Player *p, int x, int y, int z);    /* Minecraft.middleClickMouse on a block */
 void    player_pick_entity(Player *p, Entity *e);             /* Minecraft.middleClickMouse on an entity (creative) */

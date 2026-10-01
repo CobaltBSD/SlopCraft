@@ -71,8 +71,20 @@ public abstract class World implements IBlockAccess {
         return s != null ? s : Blocks.AIR.getDefaultState();
     }
 
+    /** Forge's block snapshots: while captureBlockSnapshots is on, a server World's setBlockState records what each
+     *  block was (capturedBlockSnapshots) and leaves the neighbours unnotified; whoever turned it on (Twilight
+     *  Forest's structures placing a tripwire) runs onBlockAdded and markAndNotifyBlock for each afterwards */
+    public boolean captureBlockSnapshots;
+    public java.util.ArrayList<net.minecraftforge.common.util.BlockSnapshot> capturedBlockSnapshots = new java.util.ArrayList<>();
+
     public boolean setBlockState(BlockPos pos, IBlockState newState, int flags) {
         if (pos == null || newState == null || pos.getY() < 0 || pos.getY() > 255) return false;
+        net.minecraftforge.common.util.BlockSnapshot snap = null;
+        if (captureBlockSnapshots && !isRemote) {
+            snap = net.minecraftforge.common.util.BlockSnapshot.getBlockSnapshot(this, pos, flags);
+            capturedBlockSnapshots.add(snap);
+            flags &= ~1;
+        }
         if (!isRemote) slopcraft.forge.Tiles.forgetVanilla(this, pos);
         int id = Block.getStateId(newState);
         boolean ok = slopcraft.forge.Bridge.setState(sc_dim, isRemote, pos.getX(), pos.getY(), pos.getZ(), toLegacy(id), flags);
@@ -80,6 +92,7 @@ public abstract class World implements IBlockAccess {
             if (Block.getStateById(id) != newState) sc_exact.put(pos.toLong(), newState);
             else sc_exact.remove(pos.toLong());
         }
+        if (!ok && snap != null) capturedBlockSnapshots.remove(snap);
         return ok;
     }
 
@@ -441,9 +454,34 @@ public abstract class World implements IBlockAccess {
         return false;
     }
 
-    /** a lightning bolt a mod makes (Twilight Forest's portal) is the engine's own bolt; other weather effects are
-     *  not the engine's */
+    /** World.weatherEffects. A client World keeps the effect entities a mod's client code adds (Twilight Forest's
+     *  protection box, which its PacketAreaProtection puts round a protected structure): they tick with the client's
+     *  world (sc_tickWeatherEffects) and are drawn with their Render (slopcraft.forge.client.Draw), as WorldClient
+     *  ticks and RenderGlobal draws them. A server World's are the engine's (its lightning). */
+    public final java.util.List<net.minecraft.entity.Entity> weatherEffects = new java.util.ArrayList<>();
+
+    /** World.updateEntities' loop over the weather effects, on a client World */
+    public final void sc_tickWeatherEffects() {
+        if (!isRemote || weatherEffects.isEmpty()) return;
+        for (net.minecraft.entity.Entity e : new java.util.ArrayList<>(weatherEffects)) {
+            try {
+                ++e.ticksExisted;
+                e.onUpdate();
+            } catch (Throwable t) {
+                slopcraft.forge.Host.log(1, "forge: ticking " + e.getClass().getName() + " failed: " + t);
+                e.isDead = true;
+            }
+            if (e.isDead) weatherEffects.remove(e);
+        }
+    }
+
+    /** a lightning bolt a mod makes (Twilight Forest's portal) is the engine's own bolt; another weather effect on a
+     *  client World is kept there (weatherEffects) */
     public boolean addWeatherEffect(net.minecraft.entity.Entity entityIn) {
+        if (isRemote && entityIn != null && !(entityIn instanceof net.minecraft.entity.effect.EntityLightningBolt) && !entityIn.sc_bound) {
+            weatherEffects.add(entityIn);
+            return true;
+        }
         if (isRemote || !(entityIn instanceof net.minecraft.entity.effect.EntityLightningBolt)) return false;
         return slopcraft.forge.Engine.lightning(this, entityIn.posX, entityIn.posY, entityIn.posZ,
                                                ((net.minecraft.entity.effect.EntityLightningBolt) entityIn).sc_effectOnly) >= 0;

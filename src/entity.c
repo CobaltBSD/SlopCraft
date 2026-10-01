@@ -803,7 +803,8 @@ int  entity_is_burning(const Entity *e) {
     /* audit: EntityBlaze.isBurning -> isCharged (ON_FIRE bit, set while the fireball volley charges) */
     if (e->type && entity_is_type(e, "blaze")) return entity_get_int(e, "blaze.on_fire", 0) != 0;
     if (e->isImmuneToFire) return 0;
-    return e->fire > 0;
+    /* Entity.isBurning: fire > 0 || world.isRemote && getFlag(0) - the local player's flag is the server's */
+    return e->fire > 0 || (e->fire_flag && e->world && e->world->is_remote);
 }
 void entity_set_in_web(Entity *e) {
     /* audit: EntitySpider.setInWeb is empty (spiders and cave spiders ignore cobwebs) */

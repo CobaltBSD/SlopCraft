@@ -22,6 +22,7 @@ int   item_use_action(const ItemStack *s);
 int   living_attempt_teleport(Entity *e, double x, double y, double z);
 int   potion_is_instant(int p);
 int   potion_id_by_name(const char *n);
+int   potion_lookup(const char *n, int *id);   /* 1 and *id: a vanilla or a mod's potion of that name */
 double follow_range(Entity *e);
 void  villages_free(World *w);
 

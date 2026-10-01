@@ -2629,7 +2629,14 @@ int mods_event_item_use(struct World *w, struct Entity *player, int item_id, int
 }
 
 int mods_event_block_interact(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face) {
+    int deny;
+    return mods_event_block_interact_ex(w, player, x, y, z, state, face, &deny);
+}
+
+int mods_event_block_interact_ex(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face, int *deny) {
     ModEvent ev;
+    int r;
+    *deny = 0;
     if (!g_active) return 1;
     memset(&ev, 0, sizeof ev);
     ev.type = MOD_EV_BLOCK_INTERACT;
@@ -2639,7 +2646,9 @@ int mods_event_block_interact(struct World *w, struct Entity *player, int x, int
     ev.x = x; ev.y = y; ev.z = z;
     ev.i0 = (int)state;
     ev.i1 = face;
-    return mods_fire(&ev);
+    r = mods_fire(&ev);
+    *deny = ev.result;
+    return r;
 }
 
 int mods_event_attack_entity(struct World *w, struct Entity *player, struct Entity *target) {

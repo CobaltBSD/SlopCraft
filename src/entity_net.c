@@ -116,6 +116,8 @@ static void apply_entity(Entity *e, int index, const MetaValue *v, int local) {
             /* Entity.isBurning on a remote world: fire > 0 || getFlag(0) */
             e->fire = (f & 0x01) ? (e->fire > 0 ? e->fire : 1) : 0;
             if (e->lv) e->lv->fall_flying = (f & 0x80) != 0;
+        } else {
+            e->fire_flag = (f & 0x01) != 0;     /* the local player burns as the server says (a mod's setFire) */
         }
         e->invisible = (f & 0x20) != 0;
         e->glowing = (f & 0x40) != 0;
@@ -726,7 +728,7 @@ void entity_net_tick_remote(World *w) {
 /* ------------------------------------------------------------------ potion effects / attributes / vehicles */
 /* NetHandlerPlayClient.handleEntityEffect: only living entities; Potion.getPotionById(signed byte) */
 int entity_net_add_effect(Entity *e, int potion, int amplifier, int duration, int flags) {
-    if (!e || (!e->lv && e->kind != ENT_PLAYER) || potion <= 0) return 0;
+    if (!e || (!e->lv && e->kind != ENT_PLAYER) || potion < 0) return 0;   /* 0 may be a mod's (Forge's registry) */
     entity_add_potion(e, potion, duration, amplifier, (flags & 1) != 0, (flags & 2) != 0);
     return 1;
 }

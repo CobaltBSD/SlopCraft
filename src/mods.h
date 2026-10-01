@@ -155,6 +155,8 @@ typedef struct ModEvent {
                            * malloc'd, owned by the caller of mods_fire */
     struct Entity *other; /* the second entity an event names: a target, a killer, an item */
     float f0;             /* an amount: damage, explosion strength */
+    int result;           /* what a listener decided besides cancelling: a block interaction's
+                           * PlayerInteractEvent.RightClickBlock useBlock (bit 0) / useItem (bit 1) DENY */
 } ModEvent;
 
 int  mods_fire(ModEvent *ev);       /* returns !ev->cancelled; 1 when no mod is loaded */
@@ -212,6 +214,8 @@ int  mods_event_entity_hurt(struct Entity *e, const char *damage_type, struct En
 int  mods_event_entity_spawn(struct World *w, struct Entity *e);
 int  mods_event_item_use(struct World *w, struct Entity *player, int item_id, int hand);
 int  mods_event_block_interact(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face);
+/* the same, with what the listeners denied (ModEvent.result) in *deny */
+int  mods_event_block_interact_ex(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state, int face, int *deny);
 int  mods_event_attack_entity(struct World *w, struct Entity *player, struct Entity *target);
 int  mods_event_item_pickup(struct World *w, struct Entity *player, struct Entity *item, int item_id, int count);
 void mods_event_item_crafted(struct Entity *player, int item_id, int count);

@@ -339,7 +339,7 @@ static jintArray JNICALL n_potion(JNIEnv *env, jclass c, jint dim, jboolean remo
     Entity *e = ext_entity(ext_world_of(dim, remote), id);
     jint v[3] = {0, 0, 0};
     (void)c;
-    if (e && potion > 0) {
+    if (e && potion >= 0) {
         if (op == 0) entity_add_potion(e, potion, duration, amplifier, ambient ? 1 : 0, particles ? 1 : 0);
         else if (op == 1) entity_remove_potion(e, potion);
         else {
@@ -1917,8 +1917,9 @@ static void forge_event(void *ctx, ModEvent *ev) {
                                          ev->other ? ev->other->id : -1, ev->x, ev->y, ev->z, i0, ev->i1, s0, s1, ev->f0,
                                          ev->cancellable && ev->cancelled ? JNI_TRUE : JNI_FALSE);
     if (!fj_check(env, "Events.fire")) {
-        if (r == 1 && ev->cancellable) ev->cancelled = 1;
-        else if (r == 2 && ev->cancellable) ev->cancelled = 0;      /* a Forge handler's setCanceled(false) */
+        if ((r & 3) == 1 && ev->cancellable) ev->cancelled = 1;
+        else if ((r & 3) == 2 && ev->cancellable) ev->cancelled = 0;      /* a Forge handler's setCanceled(false) */
+        if (ev->type == MOD_EV_BLOCK_INTERACT) ev->result |= (r >> 2) & 3;   /* RightClickBlock's useBlock / useItem DENY */
         if (ev->type == MOD_EV_ENTITY_HURT) ev->f0 = (*env)->GetStaticFloatField(env, g_events_cls, f_ev_amount);
         if (ev->type == MOD_EV_CHAT && f_ev_component) {
             /* ServerChatEvent.setComponent: the line NetHandlerPlayServer broadcasts instead of chat.type.text */

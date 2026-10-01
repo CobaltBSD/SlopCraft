@@ -2357,7 +2357,8 @@ void living_read_nbt(Entity *e, const Nbt *t) {
         for (int i = 0; i < el->count && lv->effect_count < MAX_EFFECTS; i++) {
             Nbt *c = el->children[i];
             int id = (int)(int8_t)nbt_int(c, "Id", 0);
-            if (id < 1 || id >= EFF_COUNT) continue;
+            if (id < 0) id &= 0xFF;                       /* Potion.getPotionById(Id & 0xFF): a mod's past 127 */
+            if (!potion_is_valid(id)) continue;
             Effect *ef = &lv->effects[lv->effect_count++];
             int amp = (int)(int8_t)nbt_int(c, "Amplifier", 0);
             ef->potion = id;

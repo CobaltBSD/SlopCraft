@@ -219,11 +219,12 @@ static jboolean JNICALL n_add_entity(JNIEnv *env, jclass c, jstring mod, jstring
 }
 
 /* A Forge biome (Biome registry, a mod's): its name, climate and colours for the engine (gen_biome_register_mod) */
-static void JNICALL n_add_biome(JNIEnv *env, jclass c, jint id, jstring name, jfloat temperature, jfloat rainfall,
-                                jint water, jint grass, jint foliage, jboolean snow, jboolean rain) {
-    char n[64];
+static void JNICALL n_add_biome(JNIEnv *env, jclass c, jint id, jstring name, jstring registry_name, jfloat temperature,
+                                jfloat rainfall, jint water, jint grass, jint foliage, jboolean snow, jboolean rain) {
+    char n[64], r[96];
     (void)c;
     gen_biome_register_mod(id, jcopy(env, name, n, sizeof n), temperature, rainfall, water, grass, foliage, snow, rain);
+    gen_biome_set_mod_registry_name(id, jcopy(env, registry_name, r, sizeof r));
 }
 
 static jint JNICALL n_add_dimension(JNIEnv *env, jclass c, jint id, jstring mod, jstring name, jint generator,
@@ -932,7 +933,7 @@ static const JNINativeMethod g_bridge_natives[] = {
     NM("blockExtra", "(ILjava/lang/String;Ljava/lang/String;[II)V", n_block_extra),
     NM("addItem", "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;ILjava/lang/String;IZ)Z", n_add_item),
     NM("addEntity", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;FFLjava/lang/String;III)Z", n_add_entity),
-    NM("addBiome", "(ILjava/lang/String;FFIIIZZ)V", n_add_biome),
+    NM("addBiome", "(ILjava/lang/String;Ljava/lang/String;FFIIIZZ)V", n_add_biome),
     NM("addDimension", "(ILjava/lang/String;Ljava/lang/String;ILjava/lang/String;ZZIIFZI)I", n_add_dimension),
     NM("addCreativeTab", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", n_add_tab),
     NM("creativeSubtypes", "(I[I[[B)V", n_creative_subtypes),
@@ -1246,6 +1247,40 @@ static void w_write(int handle, const uint8_t *nbt, size_t len) {
     (*env)->DeleteLocalRef(env, a);
 }
 
+/* a click a mod's Container takes itself (it overrides slotClick): {result, cursor} as NBT, or null for the engine's */
+static jmethodID m_w_click;
+static int w_click(int handle, int slot, int button, int mode, ItemStack *cursor, ItemStack *got) {
+    JNIEnv *env = fj_get_env();
+    jbyteArray a;
+    jobjectArray r;
+    if (!env || !g_guis || !m_w_click) return 0;
+    a = stack_bytes(env, cursor);
+    mods_lock_forge();
+    r = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_guis, m_w_click, handle, slot, button, mode, a);
+    mods_unlock();
+    if (a) (*env)->DeleteLocalRef(env, a);
+    if (fj_check(env, "Guis.windowClick") || !r) return 0;
+    for (int i = 0; i < 2; i++) {
+        jbyteArray b = (jbyteArray)(*env)->GetObjectArrayElement(env, r, i);
+        jsize n = b ? (*env)->GetArrayLength(env, b) : 0;
+        ItemStack st;
+        memset(&st, 0, sizeof st);
+        if (n > 0) {
+            uint8_t *buf = xmalloc((size_t)n);
+            Nbt *c;
+            (*env)->GetByteArrayRegion(env, b, 0, n, (jbyte *)buf);
+            c = nbt_parse(buf, (size_t)n);
+            if (c) { st = stack_from_nbt(c); nbt_free(c); }
+            free(buf);
+        }
+        if (b) (*env)->DeleteLocalRef(env, b);
+        if (i == 0) *got = st;
+        else { stack_free(cursor); *cursor = st; }
+    }
+    (*env)->DeleteLocalRef(env, r);
+    return 1;
+}
+
 static int w_valid(int handle, int ordinal, const ItemStack *st) {
     JNIEnv *env = fj_get_env();
     jbyteArray a;
@@ -1508,6 +1543,27 @@ static int c_pauses(int handle) {
     return r ? 1 : 0;
 }
 
+static jmethodID m_c_slot;
+static void c_slot(int handle, int index, const ItemStack *st) {
+    JNIEnv *env = fj_get_env();
+    jbyteArray b;
+    Nbt *c;
+    uint8_t *data;
+    size_t len = 0;
+    if (!env || !g_guis || !m_c_slot) return;
+    c = stack_to_nbt(st, "");
+    data = nbt_serialize(c, &len);
+    nbt_free(c);
+    b = (*env)->NewByteArray(env, (jsize)len);
+    if (b && data) (*env)->SetByteArrayRegion(env, b, 0, (jsize)len, (const jbyte *)data);
+    free(data);
+    mods_lock_forge();
+    (*env)->CallStaticVoidMethod(env, g_guis, m_c_slot, handle, index, b);
+    fj_check(env, "Guis.clientSlot");
+    mods_unlock();
+    if (b) (*env)->DeleteLocalRef(env, b);
+}
+
 static void c_closed(int handle) {
     JNIEnv *env = fj_get_env();
     if (!env || !g_guis) return;
@@ -1538,12 +1594,18 @@ static int install_guis(JNIEnv *env) {
     SM(m_c_wheel, "clientWheel", "(IIII)V");
     SM(m_c_pauses, "clientPauses", "(I)Z");
 #undef SM
+    m_c_slot = (*env)->GetStaticMethodID(env, g_guis, "clientSlot", "(II[B)V");
+    if (m_c_slot) g_net_forge_gui_hooks.slot = c_slot;
+    else fj_check(env, "Guis.clientSlot");
     g_sv_forge_window_hooks.read = w_read;
     g_sv_forge_window_hooks.write = w_write;
     g_sv_forge_window_hooks.valid = w_valid;
     g_sv_forge_window_hooks.limit = w_limit;
     g_sv_forge_window_hooks.can_interact = w_interact;
     g_sv_forge_window_hooks.closed = w_closed;
+    m_w_click = (*env)->GetStaticMethodID(env, g_guis, "windowClick", "(IIII[B)[[B");
+    if (m_w_click) g_sv_forge_window_hooks.click = w_click;
+    else fj_check(env, "Guis.windowClick");
     g_net_forge_gui_hooks.draw = c_draw;
     g_net_forge_gui_hooks.mouse = c_mouse;
     g_net_forge_gui_hooks.key = c_key;

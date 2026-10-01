@@ -40,7 +40,8 @@ public final class Entities {
         if (handle <= 0) {
             net.minecraft.util.ResourceLocation rl = net.minecraft.entity.EntityList.getKey(e);
             // a mod's unregistered subclass of one of vanilla's (Twilight Forest's ur-ghast fireball, a large
-            // fireball): Forge's tracker sends it to the clients as that vanilla kind, and the engine runs it as one
+            // fireball): Forge's tracker sends it to the clients as that vanilla kind, so the engine entity is one,
+            // and on the server the mod's object is its simulation (its onUpdate and onImpact), as under Forge
             for (Class<?> k = e.getClass(); rl == null && k != null && k != Entity.class; k = k.getSuperclass()) {
                 @SuppressWarnings("unchecked") Class<? extends Entity> ek = (Class<? extends Entity>) k;
                 net.minecraft.util.ResourceLocation r = net.minecraft.entity.EntityList.getKey(ek);
@@ -64,7 +65,12 @@ public final class Entities {
                                  : e instanceof net.minecraft.entity.projectile.EntityArrow ? ((net.minecraft.entity.projectile.EntityArrow) e).shootingEntity
                                  : e instanceof net.minecraft.entity.projectile.EntityThrowable ? ((net.minecraft.entity.projectile.EntityThrowable) e).getThrower() : null;
                     int id = SimNative.spawnNbt(w.sc_dim, Tiles.bytes(c), owner != null && owner.sc_bound ? owner.sc_id : -1);
-                    if (id >= 0) { Peers.adopt(w, id, e, true); return true; }
+                    if (id >= 0) {
+                        boolean own = !e.getClass().getName().startsWith("net.minecraft.") && Sim.isSimClass(e.getClass());
+                        Peers.adopt(w, id, e, !own);
+                        if (own) SimNative.ownSim(w.sc_dim, id, ownHandle(e.getClass()));
+                        return true;
+                    }
                 }
             } catch (Throwable t) {
                 Host.log(1, "forge: spawning " + e.getClass().getName() + " from its compound: " + t);
@@ -78,6 +84,13 @@ public final class Entities {
         }
         Peers.adopt(w, id, e, vanilla != null);
         return true;
+    }
+
+    /** the handle the engine calls an unregistered subclass's entities by (Sim.tick, Sim.virt find the object by
+     *  its id; the handle is not the class's, so the class still reads as unregistered to spawn) */
+    private static final java.util.Map<Class<?>, Integer> OWN = new java.util.concurrent.ConcurrentHashMap<>();
+    private static int ownHandle(Class<?> c) {
+        return OWN.computeIfAbsent(c, k -> Registrar.handle("unregistered:" + k.getName(), k.getName().split("[.]")[0]));
     }
 
     /* ---- saving */

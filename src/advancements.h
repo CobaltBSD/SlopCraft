@@ -94,6 +94,9 @@ int  adv_grant(Player *p, Advancement *a, const char *criterion);
 extern void (*g_adv_completed_hook)(Player *p, Advancement *a);
 /* the namespaces besides "minecraft" whose assets/<ns>/advancements are loaded too (a Forge mod's jar: mods.c) */
 extern int (*g_adv_namespaces_hook)(const char **out, int max);
+/* a mod's advancement with Forge's "conditions" (ForgeHooks.loadAdvancements -> CraftingHelper.processConditions):
+ * 1 load it, 0 its conditions are not met (skipped quietly), -1 the conditions are malformed (skipped, logged) */
+extern int (*g_adv_conditions_hook)(const char *ns, const char *conditions_json);
 int  adv_revoke(Advancement *a, const char *criterion);
 /* vanilla progress JSON ({"minecraft:story/root": {"criteria": {"x": "2017-09-18 10:00:00 +0200"}, "done": true}}) */
 int  adv_progress_from_json(const char *text);        /* merges into the current progress; returns entries applied */

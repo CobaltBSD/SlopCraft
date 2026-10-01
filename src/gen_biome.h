@@ -25,6 +25,9 @@ int gen_biome_water_color(int id);                        /* Biome.getWaterColor
  * generator can pick; only a mod's own generator writes its id into chunks. */
 void gen_biome_register_mod(int id, const char *name, float temperature, float rainfall, int water_color,
                             int grass, int foliage, int snow, int rain);
+/* a mod biome's registry name ("twilightforest:fire_swamp"), and the id of the one with that name (-1 none) */
+void gen_biome_set_mod_registry_name(int id, const char *registry_name);
+int  gen_biome_mod_by_registry_name(const char *registry_name);
 
 /* ================================================================== internal API */
 struct World;

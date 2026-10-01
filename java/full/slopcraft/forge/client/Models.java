@@ -709,6 +709,9 @@ public final class Models {
         if (sub.isEmpty()) sub.add(new ItemStack(it));
         stacks.addAll(sub);
         Map<Integer, ModelResourceLocation> custom = ModelLoader.sc_itemModels(it);
+        // ModelLoader.onRegisterItems: every metadata a custom location was set for has its model, a subtype or not
+        // (Twilight Forest's experiment_115 at 3 is the lich's shield, which its LayerShields draws)
+        if (custom != null) for (Integer meta : custom.keySet()) if (meta != null && meta >= 0) stacks.add(new ItemStack(it, 1, meta));
         ItemMeshDefinition mesh = ModelLoader.sc_meshDefinition(it);
         Map<Integer, Boolean> done = new HashMap<>();
         for (ItemStack st : stacks) {

@@ -285,12 +285,16 @@ public abstract class EntityLivingBase extends Entity {
 
     public java.util.Random getRNG() { return rand; }
 
-    /* ---- potions: vanilla's are the engine's; a mod's own potion (IC2's radiation) is kept on the Java object and
+    /* ---- potions: an engine entity's are the engine's, a mod's own potion (IC2's radiation, Twilight Forest's
+     * frost) included: the engine counts it down, sends it to the client and saves it under its registry id, and asks
+     * slopcraft.forge.Potions what it does. An entity the engine does not have keeps its effects on the Java object,
      * ticked with it (sc_tickModPotions), as EntityLivingBase.updatePotionEffects would */
     private final java.util.Map<net.minecraft.potion.Potion, net.minecraft.potion.PotionEffect> sc_modPotions = new java.util.LinkedHashMap<>();
 
-    private static boolean sc_vanilla(net.minecraft.potion.Potion p) {
-        return p != null && p.getRegistryName() != null && "minecraft".equals(p.getRegistryName().getNamespace());
+    private boolean sc_vanilla(net.minecraft.potion.Potion p) {
+        if (p == null) return false;
+        if (sc_bound) { int id = net.minecraft.potion.Potion.getIdFromPotion(p); return id >= 0 && id < 256; }
+        return p.getRegistryName() != null && "minecraft".equals(p.getRegistryName().getNamespace());
     }
 
     public void addPotionEffect(net.minecraft.potion.PotionEffect effect) {

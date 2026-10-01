@@ -1040,6 +1040,9 @@ static void draw_effect_panels(Game *g, int gui_left, int gui_top) {
         gui_draw_tex(x, y, 0, 166, 140, 32);
         int icon = gui_potion_icon_index(eff[i].potion);
         if (icon >= 0) gui_draw_tex(x + 6, y + 7, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+        /* Forge: Potion.renderInventoryEffect, a mod's potion drawing its own icon */
+        if (potion_is_mod(eff[i].potion))
+            g_mod_potion_hooks->draw(eff[i].potion, eff[i].duration, eff[i].amplifier, eff[i].ambient, x, y, 1.0f, 1);
         char name[160], dur[16];
         snprintf(name, sizeof name, "%s", i18n(potion_name(eff[i].potion)));
         if (eff[i].amplifier >= 1 && eff[i].amplifier <= 3) {

@@ -160,6 +160,41 @@ public final class Recipes {
         return net.minecraft.item.crafting.Ingredient.fromStacks(s);
     }
 
+    /** Loader.initializeMods' CraftingHelper.loadRecipes, before the Register<IRecipe> event: Forge's condition,
+     *  ingredient and recipe factories, then every mod's _factories.json and its JSON recipes
+     *  (assets/<modid>/recipes, with their conditions and _constants.json), registered as the IRecipe objects Forge
+     *  makes of them. Vanilla's own are in the registry already: Bootstrap.register's CraftingManager.init read
+     *  assets/minecraft/recipes off the class path (the client jar's resources), as it does under Forge. */
+    static void loadJson() {
+        net.minecraftforge.fml.common.Loader loader = net.minecraftforge.fml.common.Loader.instance();
+        try {
+            net.minecraftforge.common.crafting.CraftingHelper.init();
+            java.lang.reflect.Method factories = net.minecraftforge.common.crafting.CraftingHelper.class.getDeclaredMethod("loadFactories", net.minecraftforge.fml.common.ModContainer.class);
+            java.lang.reflect.Method recipes = net.minecraftforge.common.crafting.CraftingHelper.class.getDeclaredMethod("loadRecipes", net.minecraftforge.fml.common.ModContainer.class);
+            factories.setAccessible(true);
+            recipes.setAccessible(true);
+            loader.setActiveModContainer(null);
+            for (net.minecraftforge.fml.common.ModContainer m : loader.getActiveModList()) {
+                try { factories.invoke(null, m); } catch (Throwable t) { failed("loading " + m.getModId() + "'s recipe factories", t); }
+            }
+            for (net.minecraftforge.fml.common.ModContainer m : loader.getActiveModList()) {
+                try { recipes.invoke(null, m); } catch (Throwable t) { failed("loading " + m.getModId() + "'s recipes", t); }
+            }
+        } catch (Throwable t) {
+            failed("CraftingHelper.loadRecipes", t);
+        } finally {
+            loader.setActiveModContainer(null);
+        }
+    }
+
+    /** how many recipes Forge's registry holds, by namespace */
+    static void report() {
+        java.util.Map<String, Integer> by = new java.util.TreeMap<>();
+        for (net.minecraft.util.ResourceLocation rl : net.minecraftforge.fml.common.registry.ForgeRegistries.RECIPES.getKeys())
+            by.merge(rl.getNamespace(), 1, Integer::sum);
+        Host.log(0, "forge: recipe registry: " + by);
+    }
+
     /** R  index shaped w h result count cell... (forge_ext.c n_lua_registry), into Forge's recipe registry */
     static void registerLua(java.util.List<String[]> lines) {
         int n = 0;

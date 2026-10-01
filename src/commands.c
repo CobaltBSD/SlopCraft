@@ -51,6 +51,7 @@ Nbt *nbt_clone(const Nbt *t);                             /* item.c */
 void nbt_remove(Nbt *c, const char *name);                /* entity.c */
 int  potion_is_instant(int p);                            /* potion.c */
 int  potion_id_by_name(const char *n);                    /* potion.c */
+int  potion_lookup(const char *n, int *id);               /* potion.c */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out); /* gui.c */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);                          /* gui.c */
 void loot_set_world_dir(const char *save_dir);                                                     /* loot.c */
@@ -878,6 +879,7 @@ static Nbt *level_data(World *w) {
     return d;
 }
 static Nbt *rules_nbt(World *w, int create) {
+    while (w->derived_from) w = w->derived_from;    /* DerivedWorldInfo: a dimension's rules are the overworld's */
     if (w->info.game_rules || !create) return w->info.game_rules;
     Nbt *d = level_data(w);
     Nbt *r = nbt_get(d, "GameRules");
@@ -904,13 +906,35 @@ static int rule_int(World *w, const char *name) {
     if (!strcmp(v, "true")) return 1;
     return mh_get_int(v, 0);
 }
+/* the rules a mod added (GameRules.addGameRule from the Forge layer), with the type it gave them */
+static struct { char name[64]; int type; } g_mod_rules[64];
+static int g_mod_rule_count;
 static int rule_type(World *w, const char *name) {
     int i = rule_index(name);
     if (i >= 0) return RULES[i].type;
     Nbt *r = rules_nbt(w, 0);
-    return r && nbt_get(r, name) ? RULE_ANY : -1;
+    if (!r || !nbt_get(r, name)) return -1;
+    for (i = 0; i < g_mod_rule_count; i++) if (!strcmp(g_mod_rules[i].name, name)) return g_mod_rules[i].type;
+    return RULE_ANY;
 }
 static void rule_set(World *w, const char *name, const char *value) { nbt_set_string(rules_nbt(w, 1), name, value); }
+
+void (*g_gamerule_changed_hook)(World *w, const char *name);
+
+void commands_gamerule_define(World *w, const char *name, const char *value, int type) {
+    static const int TYPES[] = {RULE_ANY, RULE_BOOL, RULE_NUM, RULE_FUNC};
+    int i;
+    if (!w || !name || !value) return;
+    rule_set(w, name, value);
+    if (rule_index(name) >= 0) return;
+    for (i = 0; i < g_mod_rule_count && strcmp(g_mod_rules[i].name, name); i++) {}
+    if (i == g_mod_rule_count) {
+        if (i == (int)(sizeof g_mod_rules / sizeof g_mod_rules[0])) return;
+        snprintf(g_mod_rules[i].name, sizeof g_mod_rules[i].name, "%s", name);
+        g_mod_rule_count++;
+    }
+    g_mod_rules[i].type = type >= 0 && type < 4 ? TYPES[type] : RULE_ANY;
+}
 
 /* ---- names ---- */
 static const char *player_name(void) { return g_net.username[0] ? g_net.username : "Player"; }
@@ -2277,20 +2301,20 @@ static void c_effect(X *x, int argc, char **argv) {
     Entity *e = get_entity(x, argv[0], CLS_LIVING);
     if (!strcmp(argv[1], "clear")) {
         int any = 0;
-        for (int i = 1; i < EFF_COUNT; i++) if (entity_potion_amplifier(e, i) >= 0) any = 1;
+        for (int i = 0; i < 256; i++) if (entity_potion_amplifier(e, i) >= 0) any = 1;
         if (!any) xfail(x, "commands.effect.failure.notActive.all", 1, ent_name(e));
         entity_clear_potions(e);
         notify(x, 0, "commands.effect.success.removed.all", 1, ent_name(e));
         return;
     }
-    int pot, v;
-    if (java_parse_int(argv[1], &v) && v >= 1) pot = v >= 1 && v < EFF_COUNT ? v : 0;
+    int pot = -1, v;
+    if (java_parse_int(argv[1], &v)) pot = potion_is_valid(v) ? v : -1;
     else {
         char rl[160];
         resloc(argv[1], rl, sizeof rl);
-        pot = !strncmp(rl, "minecraft:", 10) ? potion_id_by_name(rl) : 0;
+        if (!potion_lookup(rl, &pot)) pot = -1;   /* Potion.getPotionFromResourceLocation: a mod's too */
     }
-    if (pot <= 0) xfail(x, "commands.effect.notFound", 1, argv[1]);
+    if (pot < 0) xfail(x, "commands.effect.notFound", 1, argv[1]);
     int instant = potion_is_instant(pot);
     int dur = 600, secs = 30, amp = 0;
     if (argc >= 3) {
@@ -2788,6 +2812,8 @@ static void c_gamerule(X *x, int argc, char **argv) {
         xfail(x, "commands.generic.boolean.invalid", 1, v);
     }
     rule_set(w, argv[0], value);
+    /* CommandGameRule.notifyGameRuleChange: Forge's GameRuleChangeEvent */
+    if (g_gamerule_changed_hook) g_gamerule_changed_hook(w, argv[0]);
     notify(x, 0, "commands.gamerule.success", 2, argv[0], value);
     free(value);
 }

@@ -374,6 +374,8 @@ int forge_boot(const char *root, const char *gamedir) {
     return (int)n;
 }
 
+void (*g_forge_loaded_hook)(JNIEnv *env);
+
 void forge_finish_loading(void) {
     if (!g_booted || !g_host) return;
     JNIEnv *env = fj_get_env();
@@ -382,6 +384,7 @@ void forge_finish_loading(void) {
     if (!m) { fj_check(env, "Host.finishLoading"); return; }
     (*env)->CallStaticVoidMethod(env, g_host, m);
     fj_check(env, "Host.finishLoading");
+    if (g_forge_loaded_hook) g_forge_loaded_hook(env);   /* what the bridge reads once the mods have loaded */
     /* the states a mod may have reached only now (errored during init) belong on the mods screen */
     for (int i = 0; i < g_mod_count; i++) free(g_mod_lines[i]);
     free(g_mod_lines);

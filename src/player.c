@@ -1303,6 +1303,10 @@ void player_reset_digging(Player *p) {
 }
 
 int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand) {
+    return player_use_item_on_block_ex(p, x, y, z, face, hit, hand, 0);
+}
+
+int player_use_item_on_block_ex(Player *p, int x, int y, int z, Facing face, Vec3d hit, int hand, int deny) {
     World *w = p->e.world;
     /* PlayerControllerMP.processRightClickBlock: FAIL for a block outside the world border, before any packet
      * (the server's processTryUseItemOnBlock refuses it again) */
@@ -1327,11 +1331,11 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
     }
     int done = 0;
     /* Forge's Item.onItemUseFirst, before the block is activated: a wrench turns a machine rather than opening it */
-    if (p->game_type != 3 && !stack_empty(st) && g_item_mod_hooks && g_item_mod_hooks->use_first) {
+    if (p->game_type != 3 && !(deny & 2) && !stack_empty(st) && g_item_mod_hooks && g_item_mod_hooks->use_first) {
         const Item *uf = item_by_id(st->id);
         if (uf && uf->mod_handle > 0 && g_item_mod_hooks->use_first(uf, &p->e, w, x, y, z, hand, face, hx, hy, hz)) return 1;
     }
-    if (p->game_type != 3) {
+    if (p->game_type != 3 && !(deny & 1)) {
         BState s = world_get_state(w, x, y, z);
         const Block *b = bs_block(s);
         if ((!entity_is_sneaking(&p->e) || (stack_empty(player_held(p)) && stack_empty(&p->offhand))) &&
@@ -1342,7 +1346,7 @@ int player_use_item_on_block(Player *p, int x, int y, int z, Facing face, Vec3d 
      * spectator branch opens containers to view (blocks_containers.c) */
     if (p->game_type == 3 && !w->is_remote) block_spectator_open_container(w, x, y, z, &p->e);
     if (done || p->game_type == 3) return 1;
-    if (stack_empty(st)) return 0;
+    if (stack_empty(st) || (deny & 2)) return 0;
     if (st->id == 383 || st->id == 416 || st->id == 426) {
         /* [blocks] EntityPlayer.canPlayerEdit (without allowEdit the stack's CanPlaceOn must name the block at
          * pos.offset(facing.getOpposite())) for the entity items entity_item_use_on_block places, at the pos each

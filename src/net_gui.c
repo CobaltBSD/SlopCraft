@@ -1344,12 +1344,37 @@ NetForgeGuiHooks g_net_forge_gui_hooks;
 typedef struct {
     NetWinExt base;              /* first: net_handle_click and the rest read the window id through it */
     int handle;
+    ItemStack synced[NET_MAX_WINDOW_SLOTS];   /* what the mod's client Container was last given of its own slots */
 } ForgeWinExt;
+
+int stack_tags_equal(const ItemStack *a, const ItemStack *b);       /* item.c */
+static int same_stack(const ItemStack *a, const ItemStack *b) {   /* ItemStack.areItemStacksEqual */
+    if (stack_empty(a) && stack_empty(b)) return 1;
+    if (stack_empty(a) || stack_empty(b)) return 0;
+    return a->count == b->count && a->id == b->id && a->damage == b->damage && stack_tags_equal(a, b);
+}
+
+/* the window's own slots as the server (and this client's prediction of a click) left them, into the mod's client
+ * Container, as vanilla's client puts every SPacketSetSlot into the open Container: a mod's screen that draws from
+ * its Container's slots (Twilight Forest's uncrafting table, which shows the uncrafted items in the grid it draws)
+ * draws what the window holds */
+static void forge_sync_slots(ContainerScreen *cs) {
+    ForgeWinExt *x = (ForgeWinExt *)cs->ext;
+    if (!g_net_forge_gui_hooks.slot) return;
+    for (int i = 0; i < cs->c.count && i < NET_MAX_WINDOW_SLOTS; i++) {
+        const ItemStack *st = cs->c.slots[i].st;
+        if (cs->c.slots[i].inv != INV_TILE || !st || same_stack(st, &x->synced[i])) continue;
+        stack_free(&x->synced[i]);
+        x->synced[i] = stack_copy(st);
+        g_net_forge_gui_hooks.slot(x->handle, i, st);
+    }
+}
 
 static int forge_handle_of(ContainerScreen *cs) { return ((ForgeWinExt *)cs->ext)->handle; }
 
 static void forge_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
     (void)g;
+    forge_sync_slots(cs);
     if (g_net_forge_gui_hooks.draw) g_net_forge_gui_hooks.draw(forge_handle_of(cs), 0, mx, my, partial);
     glColor4f(1, 1, 1, 1);
 }
@@ -1380,6 +1405,8 @@ static int forge_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int but
 
 static void forge_win_close(ContainerScreen *cs, Game *g) {
     int h = forge_handle_of(cs);
+    ForgeWinExt *x = (ForgeWinExt *)cs->ext;
+    for (int i = 0; i < NET_MAX_WINDOW_SLOTS; i++) stack_free(&x->synced[i]);
     net_win_close(cs, g);
     if (g_net_forge_gui_hooks.closed) g_net_forge_gui_hooks.closed(h);
 }

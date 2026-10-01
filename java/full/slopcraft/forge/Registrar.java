@@ -326,8 +326,10 @@ public final class Registrar {
                 fireGameDataEvents(rl -> !rl.equals(GameData.RECIPES));
                 push();
             } else {
+                Recipes.loadJson();
                 fireGameDataEvents(rl -> rl.equals(GameData.RECIPES));
                 Recipes.registerLua(LUA_RECIPES);
+                Recipes.report();
             }
         } catch (Throwable t) {
             Host.log(2, "forge: registry events failed");
@@ -620,7 +622,7 @@ public final class Registrar {
                 try { int a = b.getGrassColorAtPos(p1), c = b.getGrassColorAtPos(p2); if (a == c) grass = a & 0xFFFFFF; } catch (Throwable t) { /* the map's */ }
             if (overrides(b, "func_180625_c", "getFoliageColorAtPos"))
                 try { int a = b.getFoliageColorAtPos(p1), c = b.getFoliageColorAtPos(p2); if (a == c) foliage = a & 0xFFFFFF; } catch (Throwable t) { /* the map's */ }
-            NativeBridge.addBiome(id, b.getBiomeName(), b.getDefaultTemperature(), b.getRainfall(), b.getWaterColor(), grass, foliage,
+            NativeBridge.addBiome(id, b.getBiomeName(), String.valueOf(b.getRegistryName()), b.getDefaultTemperature(), b.getRainfall(), b.getWaterColor(), grass, foliage,
                                   b.getEnableSnow(), b.canRain());
         } catch (Throwable t) {
             Host.log(1, "forge: biome " + b.getRegistryName() + ": " + t);

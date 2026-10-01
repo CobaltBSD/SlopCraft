@@ -309,6 +309,10 @@ public final class Engine {
     public static void xp(net.minecraft.entity.Entity e, int amount) { if (on(e)) nXp(e.world.sc_dim, e.world.isRemote, e.sc_id, amount); }
 
     public static String gameRule(int dim, boolean remote, String name) { return wired && name != null ? nGameRule(dim, remote, name) : null; }
+    /** a rule a mod adds to (or sets in) a server World's rules: the overworld's level.dat's (type: ValueType's ordinal) */
+    public static void gameRuleSet(int dim, String name, String value, int type) {
+        if (wired && name != null && value != null) SimNative.gameRuleSet(dim, name, value, type);
+    }
 
     public static net.minecraft.item.ItemStack itemEntity(net.minecraft.entity.Entity e) {
         return on(e) ? Bridge.stackFromNbt(nItemEntity(e.world.sc_dim, e.world.isRemote, e.sc_id)) : net.minecraft.item.ItemStack.EMPTY;

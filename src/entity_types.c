@@ -233,6 +233,7 @@ int entity_is_type(const Entity *e, const char *name) {
 }
 
 const EntityVT *entity_vt(const Entity *e) {
+    if (e->own_vt) return (const EntityVT *)e->own_vt;
     if (e->kind == ENT_PLAYER || !e->type) { entity_types_init(); return &g_player_vt; }
     return e->type->vt;
 }

@@ -48,6 +48,8 @@ int forge_sim_prop(struct Entity *e, const char *key, int set, double value, dou
 /* forge_bridge.c: a slopcraft.forge.GuiOps recording replayed with the engine's GUI drawing (res[0] the ops,
  * res[strings_at] the strings) */
 void forge_gui_replay(JNIEnv *env, jobjectArray res, int strings_at);
+/* forge_main.c: called once the mods have finished loading (post-initialisation), with the JVM's env */
+extern void (*g_forge_loaded_hook)(JNIEnv *env);
 
 /* --- strings and NBT across the boundary ---------------------------------------------------------------------- */
 jstring fj_str(JNIEnv *env, const char *s);

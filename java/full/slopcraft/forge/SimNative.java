@@ -39,6 +39,8 @@ final class SimNative {
     static native boolean harvest(int dim, int id, int x, int y, int z);
     /** the players' respawn point (EntityPlayer.setSpawnPoint / setSpawnChunk) */
     static native void spawnPoint(int dim, int id, int x, int y, int z, boolean forced, boolean clear, int spawnDim);
+    /** the engine entity of a vanilla kind that a mod's unregistered subclass of it simulates (its handle) */
+    static native void ownSim(int dim, int id, int handle);
     /** an engine entity made from a vanilla entity's compound (World.spawnEntity of vanilla's class a mod made) */
     static native int spawnNbt(int dim, byte[] nbt, int owner);
     /** a field of the engine world's info (raining, thundering, rain_time, thunder_time, clear_weather_time) */
@@ -50,6 +52,12 @@ final class SimNative {
     static native String[] advancements();
     /** grant (or revoke) a criterion of a server player's; true when it changed */
     static native boolean advGrant(int player, String id, String criterion, boolean grant);
+    /** GameRules.addGameRule / setOrCreateGameRule of a server World: the rule in the overworld's level.dat (type:
+     *  GameRules.ValueType's ordinal) */
+    static native void gameRuleSet(int dim, String name, String value, int type);
+    /** a potion's attribute modifier on the engine's attribute of that name (slopcraft.forge.Potions) */
+    static native void attrModifier(int dim, boolean remote, int id, String attribute, long most, long least, String name,
+                                    double amount, int operation, boolean apply);
     /** the criteria of an advancement a server player has (player -1: the client's own progress) */
     static native String[] advDone(int player, String id);
 }

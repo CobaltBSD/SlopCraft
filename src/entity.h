@@ -89,6 +89,7 @@ struct Entity {
     int nextStepDistance;
     float nextFlap;
     int ticksExisted, fire, hurtResistantTime;
+    unsigned char fire_flag;    /* the local player on a remote world: the server's ON_FIRE flag (Entity.getFlag(0)) */
     int sneaking, sprinting, invisible;
     double entityCollisionReduction;
     int air;
@@ -151,6 +152,8 @@ struct Entity {
     int first_update_done;        /* !Entity.firstUpdate: set at the end of the first entity_base_update */
     int outside_border;           /* Entity.isOutsideBorder (World.getCollisionBoxes keeps it; not saved) */
     void *forge;                  /* src/forge/forge_sim.c: a Forge mod's simulated entity's own state (freed with it) */
+    const void *own_vt;           /* an EntityVT of this entity's own, over its type's: a vanilla kind a Forge mod's
+                                   * unregistered subclass simulates (forge_sim.inc); NULL for every other entity */
 
     /* ---- multiplayer client state (entity_net.c) ---- */
     int64_t server_pos_x, server_pos_y, server_pos_z;   /* Entity.serverPosX.. (EntityTracker fixed point, x * 4096) */
@@ -488,6 +491,27 @@ int   entity_effect_at(const Entity *e, int i, PotionSpec *out);
 int   entity_potion_ambient(const Entity *e, int potion);      /* PotionEffect.getIsAmbient (beacon); -1 when not active */
 float entity_absorption(const Entity *e);                      /* getAbsorptionAmount; 0 for non-living entities */
 int   potion_color_from_stack(const ItemStack *s);
+/* A mod's own potion: an id past vanilla's (EFF_COUNT) and below 256, its number in Forge's potion registry. The
+ * engine keeps it on an entity as it keeps vanilla's - the countdown, the packets to the client, saving - and asks
+ * the mod layer what it is and what it does (potion.c; the Forge layer sets the hooks). */
+typedef struct ModPotionHooks {
+    int  (*known)(int potion);
+    int  (*by_name)(const char *name);                      /* "twilightforest:frosted" -> its id; -1: none */
+    const char *(*key)(int potion);                         /* Potion.getName: the translation key */
+    int  (*color)(int potion);                              /* getLiquidColor */
+    int  (*bad)(int potion);                                /* isBadEffect */
+    int  (*beneficial)(int potion);                         /* isBeneficial */
+    int  (*instant)(int potion);                            /* isInstant */
+    int  (*icon)(int potion);                               /* getStatusIconIndex, -1 when !hasStatusIcon */
+    int  (*ready)(int potion, int duration, int amplifier); /* isReady */
+    void (*perform)(Entity *e, int potion, int amplifier);  /* performEffect */
+    void (*attributes)(Entity *e, int potion, int amplifier, int apply);   /* apply / removeAttributesModifiers */
+    /* renderHUDEffect (inventory 0) / renderInventoryEffect (1) at x, y */
+    void (*draw)(int potion, int duration, int amplifier, int ambient, int x, int y, float alpha, int inventory);
+} ModPotionHooks;
+extern const ModPotionHooks *g_mod_potion_hooks;
+int   potion_is_mod(int potion);                                /* a mod potion's id the hooks know */
+int   potion_is_valid(int potion);                              /* vanilla's or a mod's */
 
 /* ------------------------------------------------------------------ attributes */
 enum { ATTR_MAX_HEALTH, ATTR_FOLLOW_RANGE, ATTR_KNOCKBACK_RESISTANCE, ATTR_MOVEMENT_SPEED, ATTR_FLYING_SPEED,

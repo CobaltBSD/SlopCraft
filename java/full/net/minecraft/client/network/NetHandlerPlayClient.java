@@ -24,6 +24,8 @@ public class NetHandlerPlayClient implements net.minecraft.network.play.INetHand
     public com.mojang.authlib.GameProfile getGameProfile() { return profile; }
     public void sendPacket(Packet<?> packetIn) { netManager.sendPacket(packetIn); }
     public void cleanup() {}
+    /** the client's advancements: the engine's (slopcraft.forge.Advancements.client) */
+    public net.minecraft.client.multiplayer.ClientAdvancementManager getAdvancementManager() { return slopcraft.forge.Advancements.client(); }
     public void onDisconnect(net.minecraft.util.text.ITextComponent reason) {}
 
     /* ---- the tab list: the engine's (src/net_client.c), one NetworkPlayerInfo per player, kept from one read to the next */
@@ -58,10 +60,4 @@ public class NetHandlerPlayClient implements net.minecraft.network.play.INetHand
         return null;
     }
 
-    /** the client's advancements and its progress in them, as the server's packets left them */
-    private net.minecraft.client.multiplayer.ClientAdvancementManager sc_advancements;
-    public net.minecraft.client.multiplayer.ClientAdvancementManager getAdvancementManager() {
-        if (sc_advancements == null) sc_advancements = new net.minecraft.client.multiplayer.ClientAdvancementManager(client);
-        return sc_advancements;
-    }
 }

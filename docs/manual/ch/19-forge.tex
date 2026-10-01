@@ -153,6 +153,12 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         (recorded, as below), \java{writeEntityToNBT} saves it, its data manager is kept in step between the sides,
         and a player hits it (\java{attackEntityFrom}), right-clicks it (\java{processInitialInteract}) and rides it
         (\java{startRiding}, with the rider's steering in \java{moveForward} / \java{moveStrafing}).
+  \item[Unregistered subclasses] A mod's subclass of one of vanilla's kinds that it never registers (Twilight
+        Forest's ur-ghast fireball, an \java{EntityLargeFireball}) goes to the clients as that vanilla kind, as Forge's
+        tracker sends it, so a client draws a vanilla fireball; on the server the engine entity gets an \java{EntityVT}
+        of its own --- the kind's, with the simulation's trampolines in (\src{src/forge/forge\_sim.inc},
+        \texttt{n\_own\_sim}) --- so the mod's object is its simulation, its \java{onUpdate} and \java{onImpact}
+        included.
   \item[Block states and behaviour] A block whose \java{getStateFromMeta} gives more than one state keeps its
         metadata in the world, as vanilla stores it, and the mod's \java{getStateFromMeta} / \java{getMetaFromState}
         stay the mapping to its properties. The methods of \java{Block} a mod overrides --- \java{onBlockActivated},
@@ -204,7 +210,8 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         from the frames of the sprites it names in \java{getDependencies}, which are loaded first), with all its
         frames. The atlas is stitched and the models baked once, after the mods' post-initialisation. A mod's blockstate and model JSON is loaded by Forge's
         own \java{ModelLoader} code (its blockstate format with \texttt{forge\_marker}: defaults, retextured and weighted
-        variants, submodels; an item's model through its custom locations, mesh definition or its blockstate's
+        variants, submodels; an item's model through its custom locations --- every metadata one was set for, a subtype
+        or not, as \java{ModelLoader.onRegisterItems} registers them --- mesh definition or its blockstate's
         \texttt{inventory} variant), and the models a mod bakes in \java{ModelBakeEvent}
         --- static per state, or per position for a block whose model follows its actual or extended state --- are
         the ones the engine draws. A model that places itself per perspective (\java{handlePerspective}) is held and
@@ -232,14 +239,37 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         and is drawn as a filled map is, in the hand and on an item frame, from the item's own client
         \java{MapData}, its decorations that draw themselves (\java{MapDecoration.render}) included
         (\src{java/full/slopcraft/forge/client/Maps.java}).
+  \item[Advancements] A mod's advancement file is loaded as \java{ForgeHooks.loadAdvancements} loads it: a file
+        whose name starts with \texttt{\_} is not one, and one whose Forge \texttt{conditions} are not met (a mod it
+        names is not installed: Twilight Forest's Tinkers' Construct, Thaumcraft and Immersive Engineering pages) is
+        left out without a word; an advancement that names an item or a biome nobody registered fails to parse and
+        is left out with Forge's error line. A mod's biome is found by its registry name. On the client,
+        \java{NetHandlerPlayClient.getAdvancementManager} is a \java{ClientAdvancementManager} over the engine's
+        client progress: its list is the engine's advancements and \java{advancementToProgress} answers each one's
+        progress as it is asked, which Twilight Forest's client reads to know which biomes are still locked.
   \item[Item behaviour] A mod's item answers for itself where vanilla asks it: its name and subtypes in the creative tabs
         (\java{getItemStackDisplayName}, \java{getSubItems} with damage and NBT), its tooltip
         (\java{addInformation}, then \java{ItemTooltipEvent} --- an electric tool's charge), its bar
         (\java{showDurabilityBar}), how fast it mines and what it harvests (\java{getDestroySpeed}, the tool classes
         and levels), \java{onItemUseFirst} before the block's activation, and its tick in the inventory
         (\java{onUpdate}, \java{onArmorTick}); what the item's code changes in the stack is written back.
-  \item[Recipes and world generation] The engine's crafting grids ask Forge's recipe registry when none of their
-        own recipes matches (\java{CraftingManager.findMatchingRecipe}, then the recipe's \java{getCraftingResult}
+  \item[Potions] A mod's \java{Potion} is an effect of the engine's, under its number in Forge's registry
+        (\src{java/full/slopcraft/forge/Potions.java}, \java{ModPotionHooks} in \src{src/entity.h}): it counts down
+        on the entity, goes to the client in \java{SPacketEntityEffect}, is saved, and \texttt{/effect} knows its
+        name; each tick its \java{isReady} and \java{performEffect} run, its attribute modifiers are put on the
+        engine's attributes (Twilight Forest's frost slows the player), and the HUD and the inventory draw the frame
+        and then let it draw itself (\java{renderHUDEffect}, \java{renderInventoryEffect}).
+  \item[Game rules] \java{GameRules.addGameRule} on a server \java{World} puts the rule in the overworld's
+        \src{level.dat}, where \texttt{/gamerule} lists, reads and sets it with its type (Twilight Forest's
+        \texttt{tfEnforcedProgression}); every dimension reads the overworld's rules, as \java{DerivedWorldInfo}
+        makes them, and \texttt{/gamerule} posts Forge's \java{GameRuleChangeEvent}.
+  \item[Recipes and world generation] Forge's recipe registry holds what it holds under Forge: vanilla's recipes,
+        read from the client jar's \texttt{assets/minecraft/recipes} by \java{Bootstrap.register}, and each mod's
+        JSON recipes, which \java{CraftingHelper.loadRecipes} reads as \java{Loader.initializeMods} does --- the
+        mod's \texttt{\_factories.json}, \texttt{\_constants.json} and conditions --- before the
+        \java{Register<IRecipe>} event, as the \java{IRecipe} objects Forge makes of them; so code that walks the
+        registry (Twilight Forest's uncrafting table) finds them all. The engine's crafting grids ask Forge's recipe
+        registry when none of their own recipes matches (\java{CraftingManager.findMatchingRecipe}, then the recipe's \java{getCraftingResult}
         and \java{getRemainingItems}); a furnace asks \java{FurnaceRecipes} and the fuel handlers; and every chunk's
         populate ends with \java{GameRegistry.generateWorld}, so a mod's \java{IWorldGenerator} places its ores and
         trees, seeded as Forge seeds them (\src{java/full/slopcraft/forge/Recipes.java}, \java{Worldgen}). As on
@@ -311,6 +341,18 @@ layer's, and it is the acceptance test for all of the following. Its Lua twin is
         \java{Minecraft.refreshResources} after start-up reloads everything at the next tick, as F3+T does.
         \java{LanguageMap.inject} puts a mod's own lines into the engine's table, where they stay through a reload,
         and Forge's own language file (its config screens' strings) is in the table from the start.
+  \item[Progression and protection] What Twilight Forest checks every second for a player --- its biomes'
+        \java{enforceProgression} (the fire swamp's burning, the dark forest's blindness, the swamp's hunger, the
+        snowy forest's and the glacier's frost, the highlands' and the plateau's harm) and its locked structures ---
+        works from the game rule above, the player's advancements and the TF chunk generator's structure data. A
+        \java{BreakEvent} a handler cancels leaves the block (the server sends it back to the client), a
+        \java{RightClickBlock} handler's \java{setUseBlock(DENY)} / \java{setUseItem(DENY)} skip the block's
+        activation / the item's use as \java{PlayerInteractionManager.processRightClickBlock} skips them, and
+        a client \java{World}'s weather effects (\java{addWeatherEffect}: the protection box Twilight Forest puts
+        round a structure it protects) tick with the client's world and are drawn with their \java{Render}. A
+        server \java{World} records \java{BlockSnapshot}s while \java{captureBlockSnapshots} is set, as Forge's
+        does. The local player burns (and sees the fire) when the server says so, as \java{Entity.isBurning} reads
+        the \texttt{ON\_FIRE} flag on a client.
   \item[Entity overrides] A mod entity of a kind of its own that overrides \java{attackEntityFrom} or
         \java{updateFallState} is asked, as vanilla asks it, instead of the engine's own handling (IndustrialCraft's
         carbon boat, which breaks into its own item); \java{RenderGlobal.loadRenderers}
@@ -440,15 +482,19 @@ On the server, \java{openGui} asks the mod's handler for its \java{Container}, a
 (\src{src/server\_window.c}, \texttt{GUI\_FORGE}) with the container's slots in the container's order --- which is the
 protocol's. The mod's own slots are mirrored from the inventories they belong to; the player's slots are the engine
 player's inventory. Clicks run through the engine's port of \java{Container.slotClick}, which every vanilla window
-uses, asking the mod's \java{Slot.isItemValid} and \java{getSlotStackLimit}; after each click the mirror is written
-back into the mod's slots, and every tick the container's \java{detectAndSendChanges} runs --- where a machine does its
-work --- and is read back, so what the mod's code changes reaches the player. \java{canInteractWith} can close the
+uses, asking the mod's \java{Slot.isItemValid} and \java{getSlotStackLimit}; after each click the slots the click
+changed are written back into the mod's slots (a slot the mod's code filled meanwhile, an uncrafting table's grid from
+its input, is left as the mod made it), and every tick the container's \java{detectAndSendChanges} runs --- where a
+machine does its work --- and is read back, so what the mod's code changes reaches the player. A container that
+overrides \java{slotClick} (Twilight Forest's uncrafting table: its grids and its prices) has the click run by its own
+\java{slotClick}, with the engine's cursor stack as the player's. \java{canInteractWith} can close the
 window, and \java{onContainerClosed} runs when it closes. The client is told with FML's own \texttt{OpenGui} message
 (channel \texttt{FML}, discriminator 1), as Forge's server does. Stacks cross between C and Java as NBT, so an
 enchantment or a mod's own tag survives the trip.
 
 On the client, the message asks the mod's handler for its \java{GuiContainer}, whose container gives the slot
-positions. The engine draws and clicks the slots; the mod's screen draws its background and foreground layers and its
+positions and holds, as vanilla's client container does, what the window's slots hold (\java{putStackInSlot}), so a
+screen that draws from its container's slots draws what is there. The engine draws and clicks the slots; the mod's screen draws its background and foreground layers and its
 buttons, and then whatever else its own \java{drawScreen} draws after \java{super.drawScreen} (a text field, its
 tooltips). It has the first refusal on input, as a subclass has in vanilla: a click goes to its \java{mouseClicked}
 (where a \java{GuiTextField} takes the focus) before the slots, and a key to its \java{keyTyped}; a key that reaches

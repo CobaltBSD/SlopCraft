@@ -164,6 +164,18 @@ public final class Sim {
             SimNative.setUuid(e.world.sc_dim, e.sc_id, u.getMostSignificantBits(), u.getLeastSignificantBits());
     }
 
+    /** /gamerule changed a rule: CommandGameRule.notifyGameRuleChange, where Forge posts GameRuleChangeEvent with the
+     *  overworld's rules (Twilight Forest tells its clients whether progression is enforced) */
+    static void gameRuleChanged(int dim, String name) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        try {
+            World w = Peers.world(0, false);
+            if (w != null) net.minecraftforge.event.ForgeEventFactory.onGameRuleChange(w.getGameRules(), name, Peers.server());
+        } catch (Throwable t) { fail("GameRuleChangeEvent of " + name, t); }
+        finally { Host.setLogicalServer(saved); }
+    }
+
     /** the server's player let go of the use key: the item it was using stops (a bow looses its arrow) */
     static void release(int playerId, int dim) {
         World w = Peers.world(dim, false);

@@ -1410,8 +1410,14 @@ static const unsigned char POTION_GOOD[EFF_COUNT] = {
     [EFF_ABSORPTION] = 1, [EFF_SATURATION] = 1, [EFF_LUCK] = 1,
 };
 
-int gui_potion_icon_index(int potion) { return potion > 0 && potion < EFF_COUNT ? POTION_ICON[potion] : -1; }
-int gui_potion_beneficial(int potion) { return potion > 0 && potion < EFF_COUNT ? POTION_GOOD[potion] : 0; }
+int gui_potion_icon_index(int potion) {
+    if (potion_is_mod(potion)) return g_mod_potion_hooks->icon(potion);
+    return potion > 0 && potion < EFF_COUNT ? POTION_ICON[potion] : -1;
+}
+int gui_potion_beneficial(int potion) {
+    if (potion_is_mod(potion)) return g_mod_potion_hooks->beneficial(potion);
+    return potion > 0 && potion < EFF_COUNT ? POTION_GOOD[potion] : 0;
+}
 
 /* PotionEffect.compareTo (ascending) */
 static int effect_cmp(const void *pa, const void *pb) {
@@ -2302,7 +2308,8 @@ void hud_draw(Game *g, float partial) {
         for (int k = n - 1; k >= 0; k--) {          /* Ordering.natural().reverse() */
             const GuiEffect *ef = &eff[k];
             int icon = gui_potion_icon_index(ef->potion);
-            if (icon < 0 || !ef->particles) continue;
+            int mod = potion_is_mod(ef->potion);     /* Forge: a potion with no icon of vanilla's draws its own */
+            if ((icon < 0 && !mod) || !ef->particles) continue;
             int x = sw, y = 1;
             if (gui_potion_beneficial(ef->potion)) x -= 25 * ++good;
             else { x -= 25 * ++bad; y += 26; }
@@ -2319,7 +2326,14 @@ void hud_draw(Game *g, float partial) {
                 }
             }
             glColor4f(1, 1, 1, a);
-            gui_draw_tex(x + 3, y + 3, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+            if (icon >= 0) gui_draw_tex(x + 3, y + 3, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+            if (mod) {
+                /* Potion.renderHUDEffect, then the effects' texture again (GuiIngameForge rebinds it) */
+                g_mod_potion_hooks->draw(ef->potion, ef->duration, ef->amplifier, ef->ambient, x, y, a, 0);
+                tex_bind("textures/gui/container/inventory.png");
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
         }
         glColor4f(1, 1, 1, 1);
     }

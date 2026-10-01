@@ -44,6 +44,26 @@ public final class Advancements {
     }
 
     private static Map<ResourceLocation, Advancement> byId;
+
+    /* ---- loading: a mod advancement's Forge "conditions" (ForgeHooks.loadAdvancements) */
+    private static final java.util.Set<String> FACTORIES_LOADED = new java.util.HashSet<>();
+
+    /** 1 when the conditions are met, 0 when not (the advancement is left out), -1 when they cannot be read (left
+     *  out, with Forge's error); the mod's advancements/_factories.json is read first, as ForgeHooks does */
+    static int conditions(String modid, String json) {
+        try {
+            if (FACTORIES_LOADED.add(modid)) {
+                net.minecraftforge.fml.common.ModContainer mc = net.minecraftforge.fml.common.Loader.instance().getIndexedModList().get(modid);
+                if (mc != null) net.minecraftforge.common.crafting.CraftingHelper.loadFactories(mc, "assets/" + modid + "/advancements",
+                                                                                               net.minecraftforge.common.crafting.CraftingHelper.CONDITIONS);
+            }
+            com.google.gson.JsonArray a = new com.google.gson.JsonParser().parse(json).getAsJsonArray();
+            return net.minecraftforge.common.crafting.CraftingHelper.processConditions(a, new net.minecraftforge.common.crafting.JsonContext(modid)) ? 1 : 0;
+        } catch (Throwable t) {
+            Host.log(1, "forge: an advancement's conditions of " + modid + ": " + t);
+            return -1;
+        }
+    }
     private static final List<ModCriterion> MOD_CRITERIA = new ArrayList<>();
 
     /** the engine's advancements as vanilla's objects, made once (parents first) */
@@ -87,6 +107,47 @@ public final class Advancements {
         return byId;
     }
 
+    /* ---- the client's: ClientAdvancementManager (NetHandlerPlayClient.getAdvancementManager) */
+    private static net.minecraft.client.multiplayer.ClientAdvancementManager client;
+
+    public static synchronized net.minecraft.client.multiplayer.ClientAdvancementManager client() {
+        if (client == null) client = new net.minecraft.client.multiplayer.ClientAdvancementManager(net.minecraft.client.Minecraft.getMinecraft());
+        return client;
+    }
+
+    /** ClientAdvancementManager's list: the engine's advancements, loaded into it once (AdvancementList.loadAdvancements) */
+    public static void fillClientList(net.minecraft.advancements.AdvancementList list) {
+        if (list.getAdvancements().iterator().hasNext()) return;
+        Map<ResourceLocation, Advancement.Builder> builders = new LinkedHashMap<>();
+        for (Advancement a : all().values()) builders.put(a.getId(), a.copy());
+        list.loadAdvancements(builders);
+    }
+
+    /** ClientAdvancementManager.advancementToProgress: each advancement's progress as the engine's client has it */
+    public static Map<Advancement, AdvancementProgress> clientProgress() {
+        return new java.util.AbstractMap<Advancement, AdvancementProgress>() {
+            @Override public AdvancementProgress get(Object key) {
+                if (!(key instanceof Advancement)) return null;
+                Advancement a = (Advancement) key;
+                String[] done = SimNative.advDone(-1, a.getId().toString());
+                if (done == null || done.length == 0) return null;
+                AdvancementProgress pr = new AdvancementProgress();
+                pr.update(a.getCriteria(), a.getRequirements());
+                for (String c : done) pr.grantCriterion(c);
+                return pr;
+            }
+            @Override public boolean containsKey(Object key) { return get(key) != null; }
+            @Override public java.util.Set<Map.Entry<Advancement, AdvancementProgress>> entrySet() {
+                java.util.Set<Map.Entry<Advancement, AdvancementProgress>> s = new java.util.LinkedHashSet<>();
+                for (Advancement a : all().values()) {
+                    AdvancementProgress p = get(a);
+                    if (p != null) s.add(new java.util.AbstractMap.SimpleImmutableEntry<>(a, p));
+                }
+                return s;
+            }
+        };
+    }
+
     /* ---- WorldServer.getAdvancementManager */
     private static AdvancementManager manager;
 
@@ -101,40 +162,6 @@ public final class Advancements {
         @Override public boolean hasErrored() { return false; }
         @Override public Advancement getAdvancement(ResourceLocation id) { return id == null ? null : all().get(id); }
         @Override public Iterable<Advancement> getAdvancements() { return all().values(); }
-    }
-
-    /* ---- NetHandlerPlayClient.getAdvancementManager: the client's side, which the server's packets keep (the engine's
-     * client progress, src/net_client.c handle_advancement_info) */
-    private static net.minecraft.advancements.AdvancementList clientList;
-
-    /** ClientAdvancementManager.getAdvancementList: the advancements (the client loads the same files) */
-    public static synchronized net.minecraft.advancements.AdvancementList clientList() {
-        if (clientList == null) clientList = new ClientList();
-        return clientList;
-    }
-
-    static final class ClientList extends net.minecraft.advancements.AdvancementList {
-        @Override public Advancement getAdvancement(ResourceLocation id) { return id == null ? null : all().get(id); }
-        @Override public Iterable<Advancement> getAdvancements() { return all().values(); }
-        @Override public Iterable<Advancement> getRoots() {
-            List<Advancement> roots = new ArrayList<>();
-            for (Advancement a : all().values()) if (a.getParent() == null) roots.add(a);
-            return roots;
-        }
-    }
-
-    /** ClientAdvancementManager.advancementToProgress, as the client's progress stands now: every advancement the
-     *  client has made progress on, with the criteria it has */
-    public static void clientProgress(Map<Advancement, AdvancementProgress> out) {
-        out.clear();
-        for (Advancement a : all().values()) {
-            String[] done = SimNative.advDone(-1, a.getId().toString());
-            if (done == null || done.length == 0) continue;
-            AdvancementProgress pr = new AdvancementProgress();
-            pr.update(a.getCriteria(), a.getRequirements());
-            for (String c : done) pr.grantCriterion(c);
-            out.put(a, pr);
-        }
     }
 
     /* ---- EntityPlayerMP.getAdvancements */

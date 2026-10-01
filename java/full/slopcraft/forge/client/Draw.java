@@ -329,7 +329,8 @@ public final class Draw {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void entities(World w, double[] cam, float partial) {
         int[] ids = slopcraft.forge.Engine.javaEntities();
-        if (ids == null || ids.length == 0) return;
+        if (ids == null) ids = new int[0];
+        if (ids.length == 0 && w.weatherEffects.isEmpty()) return;
         Minecraft mc = Minecraft.getMinecraft();
         net.minecraft.client.renderer.entity.RenderManager rm = mc.getRenderManager();
         rm.viewerPosX = cam[0]; rm.viewerPosY = cam[1]; rm.viewerPosZ = cam[2];
@@ -342,9 +343,14 @@ public final class Draw {
             rm.playerViewX = mc.player.rotationPitch;
             rm.renderViewEntity = mc.player;
         }
+        java.util.List<Entity> all = new java.util.ArrayList<>();
         for (int i = 0; i + 1 < ids.length; i += 2) {
             Entity e = slopcraft.forge.Peers.entity(w, ids[i], ids[i + 1]);
-            if (e == null) continue;
+            if (e != null) all.add(e);
+        }
+        // RenderGlobal.renderEntities: the client world's weather effects (a mod's own: Twilight Forest's protection box)
+        all.addAll(w.weatherEffects);
+        for (Entity e : all) {
             net.minecraft.client.renderer.entity.Render r = rm.getEntityRenderObject(e);
             if (r == null) continue;
             double x = e.lastTickPosX + (e.posX - e.lastTickPosX) * partial - cam[0];

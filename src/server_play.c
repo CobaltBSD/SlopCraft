@@ -447,9 +447,11 @@ static void process_use_on_block(ServerPlayer *sp, PRead *r) {
         double dx = p->e.posX - (x + 0.5), dy = p->e.posY - (y + 0.5), dz = p->e.posZ - (z + 0.5);
         if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0 && wb_contains_block(world_border(w), x, z)) {
             Vec3d hit = {x + (double)hx, y + (double)hy, z + (double)hz};
-            /* PlayerInteractEvent.RightClickBlock */
-            if (mods_event_block_interact(w, &p->e, x, y, z, world_get_state(w, x, y, z), face))
-                player_use_item_on_block(p, x, y, z, (Facing)face, hit, hand);
+            /* PlayerInteractEvent.RightClickBlock: cancelled, nothing happens; its useBlock / useItem DENY skip
+             * the block's activation / the item's use (PlayerInteractionManager.processRightClickBlock) */
+            int deny = 0;
+            if (mods_event_block_interact_ex(w, &p->e, x, y, z, world_get_state(w, x, y, z), face, &deny))
+                player_use_item_on_block_ex(p, x, y, z, (Facing)face, hit, hand, deny);
         }
     } else {
         char lim[16];

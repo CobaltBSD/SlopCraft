@@ -65,7 +65,11 @@ public final class Events {
         }
     }
 
-    /** 1 when the event is cancelled after the handlers, 2 when it came cancelled and a handler un-cancelled it */
+    /** a RightClickBlock's useBlock (1) / useItem (2) DENY, shifted into fire's answer */
+    private static int denied;
+
+    /** 1 when the event is cancelled after the handlers, 2 when it came cancelled and a handler un-cancelled it;
+     *  above that (shifted by 2) what a RightClickBlock handler denied: 1 the block's activation, 2 the item's use */
     static int fire(int type, int dim, boolean remote, int entity, int other, int x, int y, int z, int i0, int i1,
                     String s0, String s1, float f0, boolean cancelled) {
         amount = f0;
@@ -76,9 +80,11 @@ public final class Events {
         uncancelled = false;
         boolean saved = Host.logicalServer();
         Host.setLogicalServer(!remote);
+        int outerDenied = denied;
+        denied = 0;
         try {
             boolean c = dispatch(type, dim, remote, entity, other, x, y, z, i0, i1, s0, s1, f0);
-            return c ? 1 : uncancelled ? 2 : 0;
+            return (c ? 1 : uncancelled ? 2 : 0) | (denied << 2);
         } catch (Throwable t) {
             Host.log(1, "forge: posting event " + type + " failed: " + t);
             Host.logThrowable(t);
@@ -86,6 +92,7 @@ public final class Events {
         } finally {
             arrivedCancelled = outerIn;
             uncancelled = outerUn;
+            denied = outerDenied;
             Host.setLogicalServer(saved);
         }
     }
@@ -185,7 +192,12 @@ public final class Events {
             if (!(e instanceof EntityPlayer)) return false;
             BlockPos pos = new BlockPos(x, y, z);
             EnumFacing face = i1 >= 0 && i1 < 6 ? EnumFacing.byIndex(i1) : null;
-            return post(new net.minecraftforge.event.entity.player.PlayerInteractEvent.RightClickBlock((EntityPlayer) e, EnumHand.MAIN_HAND, pos, face, new Vec3d(x + 0.5, y + 0.5, z + 0.5)));
+            net.minecraftforge.event.entity.player.PlayerInteractEvent.RightClickBlock ev =
+                new net.minecraftforge.event.entity.player.PlayerInteractEvent.RightClickBlock((EntityPlayer) e, EnumHand.MAIN_HAND, pos, face, new Vec3d(x + 0.5, y + 0.5, z + 0.5));
+            boolean c = post(ev);
+            if (ev.getUseBlock() == Event.Result.DENY) denied |= 1;
+            if (ev.getUseItem() == Event.Result.DENY) denied |= 2;
+            return c;
         }
         case ATTACK_ENTITY: {
             Entity e = Peers.view(w, entity), t = Peers.view(w, other);
@@ -290,6 +302,7 @@ public final class Events {
             if (p instanceof net.minecraft.client.entity.EntityPlayerSP) mc.player = (net.minecraft.client.entity.EntityPlayerSP) p;
             if (phase == TickEvent.Phase.START) cw.sc_refreshPlayers();
             post(new TickEvent.WorldTickEvent(Side.CLIENT, phase, cw));
+            if (phase == TickEvent.Phase.START) cw.sc_tickWeatherEffects();
             if (p != null) {
                 if (phase == TickEvent.Phase.START) Items.tickInventory(p);
                 post(new TickEvent.PlayerTickEvent(phase, p));

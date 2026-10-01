@@ -22,6 +22,7 @@
 #include "../advancements.h"
 #include "../scoreboard.h"
 #include "../server_internal.h"
+#include "../commands.h"
 
 static jclass g_sim;                                        /* slopcraft.forge.Sim, a global ref */
 static jmethodID m_tick, m_virt, m_virt_s;
@@ -47,7 +48,7 @@ static SimState *sim_state(Entity *e) {
     return s;
 }
 
-static int is_sim(const Entity *e) { return e && e->type && (e->type->flags & ETF_SIM); }
+static int is_sim(const Entity *e) { return e && e->type && ((e->type->flags & ETF_SIM) || e->own_vt); }
 
 /* the vt each sim type had before its trampolines went in: the engine's own behaviour of its base, which is what an
  * unanswered call (a Java exception, a class that does not know the op) falls back to */
@@ -55,6 +56,7 @@ static int is_sim(const Entity *e) { return e && e->type && (e->type->flags & ET
 static EntityVT g_orig[SIM_TYPES];
 static const EntityVT *orig(const Entity *e) {
     int i = e->type ? e->type->legacy_id - MOD_ENTITY_ID_FIRST : -1;
+    if (e->own_vt && e->type && e->type->vt) return e->type->vt;     /* a vanilla kind's own behaviour */
     return i >= 0 && i < SIM_TYPES ? &g_orig[i] : entity_vt(e);
 }
 
@@ -329,15 +331,43 @@ static int t_solid_box(Entity *e, AABB *out) {
     return 1;
 }
 
+static void sim_trampolines(EntityVT *vt, int living);
+
 /* mods.h g_forge_sim_type_hook: a type whose class a Forge mod simulates gets its trampolines (mods.c calls it as
  * the type is registered) */
 static void sim_type(const EntityType *ct, const ModEntityDef *d) {
     EntityVT *vt = (EntityVT *)ct->vt;
     int i = ct->legacy_id - MOD_ENTITY_ID_FIRST;
-    int living = (ct->flags & ETF_LIVING) != 0;
     (void)d;
     if (!vt || i < 0 || i >= SIM_TYPES) return;
     g_orig[i] = *vt;
+    sim_trampolines(vt, (ct->flags & ETF_LIVING) != 0);
+}
+
+/* A mod's subclass of one of vanilla's kinds that it never registered (Twilight Forest's ur-ghast fireball): Forge's
+ * tracker sends it to the clients as that vanilla kind, so the engine entity is one, but on the server the mod's
+ * object is its simulation, as Forge's World.updateEntity runs the object's onUpdate. The entity gets a vt of its
+ * own: the kind's, with the trampolines in (one per vanilla kind, made when first needed). */
+static EntityVT g_own_vts[MOD_ENTITY_ID_FIRST];
+static unsigned char g_own_vt_made[MOD_ENTITY_ID_FIRST];
+
+static void JNICALL n_own_sim(JNIEnv *env, jclass c, jint dim, jint id, jint handle) {
+    Entity *e = entity_of(dim, 0, id);
+    int k;
+    (void)env; (void)c;
+    if (!e || !e->type || !e->type->vt || handle <= 0) return;
+    k = e->type->legacy_id;
+    if (k < 0 || k >= MOD_ENTITY_ID_FIRST) return;
+    if (!g_own_vt_made[k]) {
+        g_own_vts[k] = *e->type->vt;
+        sim_trampolines(&g_own_vts[k], (e->type->flags & ETF_LIVING) != 0);
+        g_own_vt_made[k] = 1;
+    }
+    sim_state(e)->handle = handle;
+    e->own_vt = &g_own_vts[k];
+}
+
+static void sim_trampolines(EntityVT *vt, int living) {
     vt->tick = t_tick;
     vt->attack_from = t_attack_from;
     vt->is_invulnerable_to = t_invulnerable;
@@ -880,7 +910,7 @@ static jboolean JNICALL n_adv_grant(JNIEnv *env, jclass c, jint player, jstring 
 /* player -1: the client's own progress (ClientAdvancementManager: what the server's SPacketAdvancementInfo said) */
 static jobjectArray JNICALL n_adv_done(JNIEnv *env, jclass c, jint player, jstring id) {
     char i[128];
-    Player *p = player < 0 ? NULL : served_player(player);
+    Player *p = player < 0 ? NULL : served_player(player);     /* -1: the client's own (local) progress */
     Advancement *a = adv_get(fj_cstr(env, id, i, sizeof i));
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     int n = 0;
@@ -914,7 +944,174 @@ static void adv_completed(Player *p, Advancement *a) {
     if (adv) (*env)->DeleteLocalRef(env, adv);
 }
 
+/* ------------------------------------------------------------------ the mods' potions (slopcraft.forge.Potions)
+ * A Forge mod's Potion is an effect of the engine's like vanilla's (entity.h ModPotionHooks): it counts down on the
+ * entity, goes to the client in SPacketEntityEffect, is saved and shown, and what it is and does is the mod's
+ * object: isReady and performEffect each tick, its attribute modifiers on the engine's attributes, its own HUD and
+ * inventory drawing. The table is read once the mods have registered theirs. */
+
+typedef struct { int known, color, bad, good, instant, icon; char key[96], name[96]; } ModPot;
+static ModPot g_pots[256];
+static jclass g_potions;
+static jmethodID m_pot_table, m_pot_ready, m_pot_perform, m_pot_attrs, m_pot_draw;
+
+static void pots_load(JNIEnv *env) {
+    jobjectArray t;
+    jsize n;
+    if (!g_potions || !m_pot_table) return;
+    t = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_potions, m_pot_table);
+    if (fj_check(env, "Potions.table") || !t) return;
+    memset(g_pots, 0, sizeof g_pots);
+    n = (*env)->GetArrayLength(env, t);
+    for (jsize i = 0; i < n; i++) {
+        char line[320];
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, t, i);
+        int id = 0, color = 0, bad = 0, good = 0, instant = 0, icon = -1;
+        char key[96] = "", name[96] = "";
+        fj_cstr(env, s, line, sizeof line);
+        if (s) (*env)->DeleteLocalRef(env, s);
+        /* id name key color bad good instant icon, tab-separated */
+        if (sscanf(line, "%d\t%95[^\t]\t%95[^\t]\t%d\t%d\t%d\t%d\t%d", &id, name, key, &color, &bad, &good, &instant, &icon) != 8) continue;
+        if ((id > 0 && id < EFF_COUNT) || id < 0 || id > 255) continue;     /* 0: Forge gives it to the first */
+        g_pots[id].known = 1;
+        g_pots[id].color = color; g_pots[id].bad = bad; g_pots[id].good = good; g_pots[id].instant = instant; g_pots[id].icon = icon;
+        snprintf(g_pots[id].key, sizeof g_pots[id].key, "%s", key);
+        snprintf(g_pots[id].name, sizeof g_pots[id].name, "%s", name);
+    }
+    (*env)->DeleteLocalRef(env, t);
+}
+
+static int pot_known(int p) { return p >= 0 && p < 256 && g_pots[p].known; }
+static int pot_by_name(const char *n) {
+    for (int i = 0; i < 256; i++) if (g_pots[i].known && !strcmp(g_pots[i].name, n)) return i;
+    return -1;
+}
+static const char *pot_key(int p) { return g_pots[p].key; }
+static int pot_color(int p) { return g_pots[p].color; }
+static int pot_bad(int p) { return g_pots[p].bad; }
+static int pot_good(int p) { return g_pots[p].good; }
+static int pot_instant(int p) { return g_pots[p].instant; }
+static int pot_icon(int p) { return g_pots[p].icon; }
+
+static int pot_ready(int p, int duration, int amp) {
+    JNIEnv *env = fj_get_env();
+    jboolean r;
+    if (!env || !m_pot_ready) return 0;
+    mods_lock_forge();
+    r = (*env)->CallStaticBooleanMethod(env, g_potions, m_pot_ready, (jint)p, (jint)duration, (jint)amp);
+    if (fj_check(env, "Potions.ready")) r = JNI_FALSE;
+    mods_unlock();
+    return r == JNI_TRUE;
+}
+
+static void pot_perform(Entity *e, int p, int amp) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_pot_perform || !e->world) return;
+    mods_lock();
+    (*env)->CallStaticVoidMethod(env, g_potions, m_pot_perform, (jint)p, (jint)e->world->dimension,
+                                 e->world->is_remote ? JNI_TRUE : JNI_FALSE, (jint)e->id, (jint)amp);
+    fj_check(env, "Potions.perform");
+    mods_unlock();
+}
+
+static void pot_attrs(Entity *e, int p, int amp, int apply) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_pot_attrs || !e->world) return;
+    mods_lock_forge();
+    (*env)->CallStaticVoidMethod(env, g_potions, m_pot_attrs, (jint)p, (jint)e->world->dimension, (jint)e->id, (jint)amp,
+                                 apply ? JNI_TRUE : JNI_FALSE);
+    fj_check(env, "Potions.attributes");
+    mods_unlock();
+}
+
+static void pot_draw(int p, int duration, int amp, int ambient, int x, int y, float alpha, int inventory) {
+    JNIEnv *env = fj_get_env();
+    jobjectArray res;
+    if (!env || !m_pot_draw) return;
+    mods_lock_forge();
+    res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_potions, m_pot_draw, (jint)p, (jint)duration, (jint)amp,
+                                                       ambient ? JNI_TRUE : JNI_FALSE, (jint)x, (jint)y, (jfloat)alpha,
+                                                       inventory ? JNI_TRUE : JNI_FALSE);
+    mods_unlock();
+    if (fj_check(env, "Potions.draw") || !res) return;
+    forge_gui_replay(env, res, 1);
+    (*env)->DeleteLocalRef(env, res);
+}
+
+static const ModPotionHooks POT_HOOKS = {
+    pot_known, pot_by_name, pot_key, pot_color, pot_bad, pot_good, pot_instant, pot_icon, pot_ready, pot_perform, pot_attrs,
+    pot_draw,
+};
+
+/* EntityLivingBase: one of a potion's attribute modifiers on the engine's attribute (IAttribute's name) */
+static void JNICALL n_attr_modifier(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jstring attr, jlong most,
+                                    jlong least, jstring name, jdouble amount, jint op, jboolean apply) {
+    Entity *e = entity_of(dim, remote, id);
+    char a[96], nm[128];
+    int ai;
+    (void)c;
+    if (!e || !e->lv) return;
+    ai = attribute_by_name(fj_cstr(env, attr, a, sizeof a));
+    if (ai < 0) return;
+    living_remove_modifier(e, ai, (int64_t)most, (int64_t)least);
+    if (apply) living_add_modifier(e, ai, (int64_t)most, (int64_t)least, fj_cstr(env, name, nm, sizeof nm), amount, op, 1);
+}
+
+/* advancements.c: a mod advancement's Forge "conditions" (slopcraft.forge.Advancements.conditions) */
+static jmethodID m_adv_conditions;
+static int adv_conditions(const char *ns, const char *json) {
+    JNIEnv *env = fj_get_env();
+    jclass adv;
+    jstring a, b;
+    jint r = 1;
+    if (!env || !m_adv_conditions) return 1;
+    adv = (*env)->FindClass(env, "slopcraft/forge/Advancements");
+    a = fj_str(env, ns);
+    b = fj_str(env, json);
+    if (adv && a && b) {
+        mods_lock_forge();
+        r = (*env)->CallStaticIntMethod(env, adv, m_adv_conditions, a, b);
+        if (fj_check(env, "Advancements.conditions")) r = -1;
+        mods_unlock();
+    } else fj_check(env, "Advancements");
+    if (a) (*env)->DeleteLocalRef(env, a);
+    if (b) (*env)->DeleteLocalRef(env, b);
+    if (adv) (*env)->DeleteLocalRef(env, adv);
+    return (int)r;
+}
+
+/* forge_main.c: the mods have loaded (their potions are registered) */
+static void forge_loaded(JNIEnv *env) { pots_load(env); }
+
+/* GameRules.addGameRule / setOrCreateGameRule on the server's World: the rule goes into the overworld's level.dat
+ * (DerivedWorldInfo), where /gamerule finds it and the world saves it, as vanilla's WorldInfo keeps a mod's rule */
+static void JNICALL n_game_rule_set(JNIEnv *env, jclass c, jint dim, jstring name, jstring value, jint type) {
+    World *w = world_of(dim, 0);
+    char k[96], v[256];
+    (void)c;
+    if (!w || !name || !value) return;
+    commands_gamerule_define(w, fj_cstr(env, name, k, sizeof k), fj_cstr(env, value, v, sizeof v), type);
+}
+
+/* commands.c: /gamerule changed a rule (CommandGameRule.notifyGameRuleChange -> Forge's GameRuleChangeEvent) */
+static jmethodID m_rule_changed;
+static void rule_changed(World *w, const char *name) {
+    JNIEnv *env = fj_get_env();
+    jstring s;
+    if (!env || !g_sim || !m_rule_changed || !w || w->is_remote) return;
+    s = fj_str(env, name);
+    if (!s) return;
+    mods_lock();
+    (*env)->CallStaticVoidMethod(env, g_sim, m_rule_changed, (jint)w->dimension, s);
+    fj_check(env, "Sim.gameRuleChanged");
+    mods_unlock();
+    (*env)->DeleteLocalRef(env, s);
+}
+
 static const JNINativeMethod g_sim_natives[] = {
+    NM("ownSim", "(III)V", n_own_sim),
+    NM("attrModifier", "(IZILjava/lang/String;JJLjava/lang/String;DIZ)V", n_attr_modifier),
+    NM("gameRuleSet", "(ILjava/lang/String;Ljava/lang/String;I)V", n_game_rule_set),
     NM("entitySim", "(Ljava/lang/String;Ljava/lang/String;I)V", n_entity_sim),
     NM("push", "(IZI[DLjava/lang/String;)V", n_push),
     NM("baseUpdate", "(IIZ)V", n_base_update),
@@ -1036,8 +1233,35 @@ void forge_sim_install(JNIEnv *env) {
         m_adv_completed = adv ? (*env)->GetStaticMethodID(env, adv, "completed", "(IILjava/lang/String;)V") : NULL;
         if (m_adv_completed) g_adv_completed_hook = adv_completed;
         else fj_check(env, "Advancements.completed");
+        m_adv_conditions = adv ? (*env)->GetStaticMethodID(env, adv, "conditions", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
+        if (m_adv_conditions) g_adv_conditions_hook = adv_conditions;
+        else fj_check(env, "Advancements.conditions");
         if (adv) (*env)->DeleteLocalRef(env, adv);
     }
+    {
+        jclass pc = (*env)->FindClass(env, "slopcraft/forge/Potions");
+        if (pc) {
+            g_potions = (jclass)(*env)->NewGlobalRef(env, pc);
+            (*env)->DeleteLocalRef(env, pc);
+            m_pot_table = (*env)->GetStaticMethodID(env, g_potions, "table", "()[Ljava/lang/String;");
+            m_pot_ready = (*env)->GetStaticMethodID(env, g_potions, "ready", "(III)Z");
+            m_pot_perform = (*env)->GetStaticMethodID(env, g_potions, "perform", "(IIZII)V");
+            m_pot_attrs = (*env)->GetStaticMethodID(env, g_potions, "attributes", "(IIIIZ)V");
+            m_pot_draw = (*env)->GetStaticMethodID(env, g_potions, "draw", "(IIIZIIFZ)[Ljava/lang/Object;");
+            if (m_pot_table && m_pot_ready && m_pot_perform && m_pot_attrs && m_pot_draw) {
+                g_mod_potion_hooks = &POT_HOOKS;
+                g_forge_loaded_hook = forge_loaded;
+            } else {
+                fj_check(env, "Potions");
+                g_potions = NULL;
+            }
+        } else {
+            fj_check(env, "slopcraft.forge.Potions");
+        }
+    }
+    m_rule_changed = (*env)->GetStaticMethodID(env, g_sim, "gameRuleChanged", "(ILjava/lang/String;)V");
+    if (m_rule_changed) g_gamerule_changed_hook = rule_changed;
+    else fj_check(env, "Sim.gameRuleChanged");
     m_release = (*env)->GetStaticMethodID(env, g_sim, "release", "(II)V");
     if (m_release) g_mods_player_release_hook = player_release;
     else fj_check(env, "Sim.release");

@@ -36,7 +36,7 @@ public final class NativeBridge {
     static native boolean addEntity(String mod, String name, String baseVanilla, String texture, String translationName, float width, float height,
                                     String category, int eggPrimary, int eggSecondary, int handle);
     /** a mod's biome: name, climate, water colour, and its grass / foliage colour when it is a constant (else -1) */
-    static native void addBiome(int id, String name, float temperature, float rainfall, int water, int grass, int foliage, boolean snow, boolean rain);
+    static native void addBiome(int id, String name, String registryName, float temperature, float rainfall, int water, int grass, int foliage, boolean snow, boolean rain);
     static native int addDimension(int id, String mod, String name, int generator, String flatPreset, boolean hasSky, boolean surface,
                                    int skyColor, int fogColor, float lightBrightness, boolean respawnHere, int handle);
     static native void addCreativeTab(String mod, String id, String label, String iconItem);

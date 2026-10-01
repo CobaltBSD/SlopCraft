@@ -133,6 +133,9 @@ typedef struct NetForgeGuiHooks {
     void (*drag)(int handle, int x, int y, int button);   /* the pointer moved with a button held */
     void (*wheel)(int handle, int x, int y, int notches);
     int  (*pauses)(int handle);                            /* doesGuiPauseGame */
+    /* the client Container's slot now holds st (NetHandlerPlayClient.handleSetSlot / handleWindowItems:
+     * Container.putStackInSlot), so the mod's screen draws from it what the window shows */
+    void (*slot)(int handle, int index, const ItemStack *st);
 } NetForgeGuiHooks;
 extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */

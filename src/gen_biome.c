@@ -192,7 +192,7 @@ int biome_equal_or_mesa_plateau(int a, int b) {
 }
 
 /* ------------------------------------------------------------------ the mods' biomes (gen_biome.h) */
-typedef struct { int set; char name[64]; float temperature, rainfall; int water, grass, foliage; uint8_t snow, rain; } ModBiome;
+typedef struct { int set; char name[64], reg[96]; float temperature, rainfall; int water, grass, foliage; uint8_t snow, rain; } ModBiome;
 static ModBiome g_mod_biomes[256];
 
 static const ModBiome *mod_biome(int id) {
@@ -215,6 +215,17 @@ void gen_biome_register_mod(int id, const char *name, float temperature, float r
     m->foliage = foliage;
     m->snow = (uint8_t)(snow != 0);
     m->rain = (uint8_t)(rain != 0);
+}
+
+void gen_biome_set_mod_registry_name(int id, const char *registry_name) {
+    if (id < 0 || id >= 256 || !g_mod_biomes[id].set || !registry_name) return;
+    snprintf(g_mod_biomes[id].reg, sizeof g_mod_biomes[id].reg, "%s", registry_name);
+}
+
+int gen_biome_mod_by_registry_name(const char *registry_name) {
+    if (!registry_name) return -1;
+    for (int i = 0; i < 256; i++) if (g_mod_biomes[i].set && !strcmp(g_mod_biomes[i].reg, registry_name)) return i;
+    return -1;
 }
 
 float biome_temperature_pos(int id, int x, int y, int z) {
