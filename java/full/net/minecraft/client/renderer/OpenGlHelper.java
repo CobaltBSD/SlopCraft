@@ -14,6 +14,13 @@ public class OpenGlHelper {
     public static boolean shadersSupported;
     public static boolean vboSupported;
     public static boolean framebufferSupported;
+    /* the shader constants initializeTextures sets only when shaders are there: a mod that makes a shader through
+     * OpenGlHelper without asking (Twilight Forest) asks glGetShaderi for them, and gets the shader objects that do
+     * nothing (slopcraft.forge.client.GLShaders) - which have to be asked for COMPILE_STATUS, not for 0 */
+    public static int GL_LINK_STATUS = 35714;
+    public static int GL_COMPILE_STATUS = 35713;
+    public static int GL_VERTEX_SHADER = 35633;
+    public static int GL_FRAGMENT_SHADER = 35632;
 
     public static int lightmapTexUnit = 33985;   // GL_TEXTURE1, as initializeTextures sets it
     public static int defaultTexUnit = 33984;    // GL_TEXTURE0

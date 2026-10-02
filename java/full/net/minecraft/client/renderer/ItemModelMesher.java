@@ -31,7 +31,7 @@ public class ItemModelMesher {
         Item it = stack.getItem();
         ItemMeshDefinition mesh = ModelLoader.sc_meshDefinition(it);
         ModelResourceLocation mrl = mesh != null ? mesh.getModelLocation(stack) : null;
-        if (mrl == null && ModelLoader.sc_itemModels(it) != null) mrl = ModelLoader.sc_itemModels(it).get(stack.getMetadata());
+        if (mrl == null) mrl = ModelLoader.sc_itemModel(it, stack.getMetadata());
         IBakedModel m = mrl == null ? null : modelManager.getModel(mrl);
         return m != null && m != modelManager.getMissingModel() ? m : engineDrawn();
     }

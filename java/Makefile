@@ -236,12 +236,13 @@ ASM_EXPORTS = --add-exports java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED
 
 # ASM's tree, commons, util and signature packages for coremods (java/tools/AsmFromJdk.java): the class path has
 # ASM's core only, and the JDK carries the rest - in java.base from Java 9 on, in rt.jar on Java 8, whose ASM lacks
-# ClassRemapper (java/tools/jdk8 is compiled and added). Java 8 class files whichever JDK runs it.
+# ClassRemapper (java/tools/jdk8 is compiled and added), and older than Mixin needs, so a JDK 9+ under tools/ is read
+# instead when there is one. Java 8 class files whichever JDK runs it.
 asm-extras:
 	@set -e; cd '$(ROOT)'; $(JDK); \
 	rm -rf "$$w/asmtool"; mkdir -p "$$w/asmtool"; \
 	"$$JAVAC" $$axc -nowarn -d "$$w/asmtool" java/tools/AsmFromJdk.java $$t8; \
-	"$$JAVA" -cp "$$w/asmtool" AsmFromJdk "$$w/asm-extras.jar" --also "$$w/asmtool"
+	"$$JAVA" -cp "$$w/asmtool" AsmFromJdk "$$w/asm-extras.jar" --also "$$w/asmtool" --search tools
 
 full: binpatches asm-extras
 	@set -e; cd '$(ROOT)'; $(JDK); \

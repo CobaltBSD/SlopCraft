@@ -474,12 +474,19 @@ public final class Models {
         long t2 = System.nanoTime();
         for (Item it : ForgeRegistries.ITEMS.getValuesCollection()) {
             if (it.getRegistryName() == null || it.getRegistryName().getNamespace().equals("minecraft") || Registrar.isEngineThing(it)) continue;
-            for (ModelResourceLocation mrl : itemLocations(it).values()) {
+            java.util.Set<ModelResourceLocation> locs = new java.util.LinkedHashSet<>(itemLocations(it).values());
+            // and every name the mod registered for it (ModelBakery.registerItemVariants: a mesh definition's choices)
+            for (String v : ModelLoader.sc_variantNames(it)) {
+                try { locs.add(ModelLoader.getInventoryVariant(v)); } catch (RuntimeException e) { /* not a name */ }
+            }
+            for (ModelResourceLocation mrl : locs) {
                 if (mrl == null) continue;
                 // an item whose model is models/item/<its name>.json is the engine's own (it extrudes a flat item's
                 // edges, as vanilla does); the rest - a blockstate's inventory variant, another name, a model per
-                // metadata - are loaded here
-                if (engineCovers(it, mrl)) { ENGINE_ITEMS.add(mrl); continue; }
+                // metadata - are the mods'. Both are loaded and baked into the registry, where a ModelBakeEvent
+                // handler looks for them to wrap (Botania's mana blaster); the engine's stays what the engine draws
+                // unless a handler put a model of its own in its place
+                if (engineCovers(it, mrl)) ENGINE_ITEMS.add(mrl);
                 try { loader.sc_loadItem(mrl); items++; }
                 catch (Throwable t) { Host.log(1, "forge: the item model " + mrl + ": " + t); }
             }

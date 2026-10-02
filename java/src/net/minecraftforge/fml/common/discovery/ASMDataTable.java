@@ -37,5 +37,16 @@ public class ASMDataTable {
         for (Set<ASMData> s : byAnnotation.values())
             s.removeIf(d -> d.getCandidate() != null && jar.equals(d.getCandidate().getModContainer()));
     }
+    /** Forge's: every annotation found in the jar a mod came from, by annotation name (LLibrary finds its
+     *  @NetworkWrapper fields this way) */
+    public com.google.common.collect.SetMultimap<String, ASMData> getAnnotationsFor(net.minecraftforge.fml.common.ModContainer container) {
+        com.google.common.collect.SetMultimap<String, ASMData> out = com.google.common.collect.HashMultimap.create();
+        java.io.File source = container == null ? null : container.getSource();
+        if (source == null) return out;
+        for (Map.Entry<String, Set<ASMData>> e : byAnnotation.entrySet())
+            for (ASMData d : e.getValue())
+                if (d.getCandidate() != null && source.equals(d.getCandidate().getModContainer())) out.put(e.getKey(), d);
+        return out;
+    }
     public Set<ASMData> getAll(String annotation) { Set<ASMData> s = byAnnotation.get(annotation); return s == null ? Collections.emptySet() : s; }
 }

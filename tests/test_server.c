@@ -1757,6 +1757,9 @@ static void test_play(int local) {
         Nbt *bt = tile_get_or_create(w, bx2, by2, bz2);
         CHECK(bt != NULL, "the beacon has a tile entity");
         if (bt) nbt_set_int(bt, TAG_INT, "Levels", 4);
+        /* TileEntityBeacon recounts its pyramid (there is none here) when the total time is a multiple of 80: start
+         * just past one, so the window opens and reports long before the next recount */
+        w->info.total_time = (w->info.total_time / 80 + 1) * 80 + 1;
         for (int i = 0; i < 36; i++) { stack_free(&sp->p->main[i]); memset(&sp->p->main[i], 0, sizeof sp->p->main[i]); }
         stack_free(&sp->p->cursor);
         memset(&sp->p->cursor, 0, sizeof sp->p->cursor);

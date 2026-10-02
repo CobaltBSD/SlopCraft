@@ -75,9 +75,11 @@ import net.minecraftforge.common.property.Properties;
 public final class ModelLoader extends net.minecraft.client.renderer.block.model.ModelBakery {
     public static final ModelResourceLocation MODEL_MISSING = new ModelResourceLocation("builtin/missing", "missing");
 
-    private static final Map<Item, Map<Integer, ModelResourceLocation>> customModels = new HashMap<>();
-    private static final Map<Block, IStateMapper> customStateMappers = new HashMap<>();
-    private static final Map<Item, ItemMeshDefinition> customMeshDefinitions = new HashMap<>();
+    /* Forge's maps, keyed as Forge keys them - by registry delegate - since mods read them by reflection (Botania's
+     * ModelHandler maps its block states through customStateMappers) */
+    private static final Map<net.minecraftforge.registries.IRegistryDelegate<Block>, IStateMapper> customStateMappers = Maps.newHashMap();
+    private static final Map<net.minecraftforge.registries.IRegistryDelegate<Item>, ItemMeshDefinition> customMeshDefinitions = Maps.newHashMap();
+    private static final Map<Pair<net.minecraftforge.registries.IRegistryDelegate<Item>, Integer>, ModelResourceLocation> customModels = Maps.newHashMap();
 
     private final Map<ModelResourceLocation, IModel> stateModels = new LinkedHashMap<>();
     private final Map<ModelResourceLocation, ModelBlockDefinition> multipartDefinitions = new HashMap<>();
@@ -96,14 +98,28 @@ public final class ModelLoader extends net.minecraft.client.renderer.block.model
     public boolean isLoading() { return isLoading; }
 
     public static void setCustomModelResourceLocation(Item item, int metadata, ModelResourceLocation model) {
-        customModels.computeIfAbsent(item, k -> new HashMap<>()).put(metadata, model);
+        customModels.put(Pair.of(item.delegate, metadata), model);
     }
 
-    public static void setCustomStateMapper(Block block, IStateMapper mapper) { customStateMappers.put(block, mapper); }
+    public static void setCustomStateMapper(Block block, IStateMapper mapper) { customStateMappers.put(block.delegate, mapper); }
 
-    public static void setCustomMeshDefinition(Item item, ItemMeshDefinition meshDefinition) { customMeshDefinitions.put(item, meshDefinition); }
+    public static void setCustomMeshDefinition(Item item, ItemMeshDefinition meshDefinition) { customMeshDefinitions.put(item.delegate, meshDefinition); }
 
-    public static void registerItemVariants(Item item, ResourceLocation... names) {}
+    /** the model names a mod gave an item with ModelBakery.registerItemVariants (vanilla's real ModelBakery keeps
+     *  them, in Forge's customVariantNames): every one of them is loaded and baked, as ModelLoader.loadItemModels
+     *  does, so a mod finds them in the registry at ModelBakeEvent (Botania's mana blaster) */
+    @SuppressWarnings("unchecked")
+    public static Set<String> sc_variantNames(Item item) {
+        try {
+            java.lang.reflect.Field f = net.minecraft.client.renderer.block.model.ModelBakery.class.getDeclaredField("customVariantNames");
+            f.setAccessible(true);
+            Map<Object, Set<String>> m = (Map<Object, Set<String>>) f.get(null);
+            Set<String> s = m == null ? null : m.get(item.delegate);
+            return s == null ? java.util.Collections.<String>emptySet() : s;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return java.util.Collections.emptySet();
+        }
+    }
 
     public static ModelResourceLocation getInventoryVariant(String s) {
         return s.contains("#") ? new ModelResourceLocation(s) : new ModelResourceLocation(s, "inventory");
@@ -256,9 +272,18 @@ public final class ModelLoader extends net.minecraft.client.renderer.block.model
     }
 
     /* ---- slopcraft.forge.client.Models reads these */
-    public static Map<Integer, ModelResourceLocation> sc_itemModels(Item item) { return customModels.get(item); }
-    public static IStateMapper sc_stateMapper(Block block) { return customStateMappers.get(block); }
-    public static ItemMeshDefinition sc_meshDefinition(Item item) { return customMeshDefinitions.get(item); }
+    public static Map<Integer, ModelResourceLocation> sc_itemModels(Item item) {
+        Map<Integer, ModelResourceLocation> out = null;
+        for (Map.Entry<Pair<net.minecraftforge.registries.IRegistryDelegate<Item>, Integer>, ModelResourceLocation> e : customModels.entrySet()) {
+            if (e.getKey().getLeft() != item.delegate) continue;
+            if (out == null) out = new HashMap<>();
+            out.put(e.getKey().getRight(), e.getValue());
+        }
+        return out;
+    }
+    public static ModelResourceLocation sc_itemModel(Item item, int meta) { return customModels.get(Pair.of(item.delegate, meta)); }
+    public static IStateMapper sc_stateMapper(Block block) { return customStateMappers.get(block.delegate); }
+    public static ItemMeshDefinition sc_meshDefinition(Item item) { return customMeshDefinitions.get(item.delegate); }
 
     /* ---- Forge's model classes ---- */
 

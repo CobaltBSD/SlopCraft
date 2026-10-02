@@ -842,6 +842,89 @@ public class ShimGen {
         return true;
     }
 
+    /* The shader-object calls of GL 2.0 and its ARB extensions: the layer reports neither, but a mod that makes a
+     * shader without asking (Prefab, Twilight Forest) gets one that does nothing rather than an exception
+     * (slopcraft.forge.client.GLShaders). Their other calls (draw buffers, separate stencil) stay LWJGL's. */
+    static final Set<String> SHADER_CLASSES = new HashSet<>(Arrays.asList(
+        "org/lwjgl/opengl/GL20", "org/lwjgl/opengl/GL21", "org/lwjgl/opengl/ARBShaderObjects", "org/lwjgl/opengl/ARBVertexShader"));
+    static final java.util.regex.Pattern SHADER_CALL = java.util.regex.Pattern.compile(
+        "gl(ShaderSource|CreateShader|IsShader|CompileShader|DeleteShader|CreateProgram|IsProgram|AttachShader|AttachObject|DetachShader"
+        + "|DetachObject|LinkProgram|UseProgram|ValidateProgram|DeleteProgram|DeleteObject|GetHandle|GetShader|GetProgram|GetObjectParameter"
+        + "|GetInfoLog|GetAttached|GetUniform|GetActiveUniform|GetActiveAttrib|GetAttribLocation|BindAttribLocation|Uniform|VertexAttrib"
+        + "|EnableVertexAttribArray|DisableVertexAttribArray|GetVertexAttrib).*");
+
+    static void emitShaderObjects(ClassNode cn, Path out) throws IOException {
+        final String gs = "slopcraft/forge/client/GLShaders";
+        for (MethodNode mn : cn.methods) {
+            if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0 || (mn.access & Opcodes.ACC_NATIVE) != 0) continue;
+            String nm = mn.name;
+            if (!SHADER_CALL.matcher(nm).matches()) continue;
+            Type[] at = Type.getArgumentTypes(mn.desc);
+            Type rt = Type.getReturnType(mn.desc);
+            String d = mn.desc;
+            jdk.internal.org.objectweb.asm.tree.InsnList l = new jdk.internal.org.objectweb.asm.tree.InsnList();
+            String call = null, callDesc = null;
+            int[] args = new int[0];
+            if (nm.startsWith("glCreate") && rt.getSort() == Type.INT) { call = "create"; callDesc = "()I"; }
+            else if ((nm.startsWith("glDelete")) && d.equals("(I)V")) { call = "delete"; callDesc = "(I)V"; args = new int[] {0}; }
+            else if (nm.startsWith("glIs") && d.equals("(I)Z")) { call = "known"; callDesc = "(I)Z"; args = new int[] {0}; }
+            else if (nm.startsWith("glUseProgram") && d.equals("(I)V")) { call = "use"; callDesc = "(I)V"; args = new int[] {0}; }
+            else if (nm.equals("glGetHandleARB")) { call = "current"; callDesc = "()I"; }
+            else if (nm.matches("glGet(Shader|Program|ObjectParameter)(i|f)?(ARB)?") && at.length == 2 && rt.getSort() == Type.INT) {
+                call = "param"; callDesc = "(I)I"; args = new int[] {1};
+            } else if (nm.matches("glGetObjectParameterfARB") && at.length == 2) { call = "paramf"; callDesc = "(I)F"; args = new int[] {1}; }
+            else if (nm.matches("glGet(Shader|Program|ObjectParameter)(ARB)?") && at.length == 3 && d.endsWith("Ljava/nio/IntBuffer;)V")) {
+                call = "param"; callDesc = "(ILjava/nio/IntBuffer;)V"; args = new int[] {1, 2};
+            } else if (nm.matches("glGet(Shader|Program|ObjectParameter)(ARB)?") && at.length == 3 && d.endsWith("Ljava/nio/FloatBuffer;)V")) {
+                call = "param"; callDesc = "(ILjava/nio/FloatBuffer;)V"; args = new int[] {1, 2};
+            } else if (rt.getSort() == Type.VOID && at.length == 3 && d.endsWith("Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)V")
+                       && nm.matches("glGet(ShaderInfoLog|ProgramInfoLog|InfoLogARB|ShaderSource|ShaderSourceARB)")) {
+                call = "empty"; callDesc = "(Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)V"; args = new int[] {1, 2};
+            } else if (nm.startsWith("glGetAttached") && at.length == 3) { call = "none"; callDesc = "(Ljava/nio/IntBuffer;)V"; args = new int[] {1}; }
+            else if (nm.matches("glGet(Uniform|Attrib)Location(ARB)?") && at.length == 2) {
+                call = "location"; callDesc = "(ILjava/lang/Object;)I"; args = new int[] {0, 1};
+            }
+            if (call != null) {
+                for (int a : args) {
+                    int slot = 0;
+                    for (int i = 0; i < a; i++) slot += at[i].getSize();
+                    l.add(new VarInsnNode(at[a].getOpcode(Opcodes.ILOAD), slot));
+                }
+                l.add(new MethodInsnNode(Opcodes.INVOKESTATIC, gs, call, callDesc, false));
+                Type cr = Type.getReturnType(callDesc);
+                if (rt.getSort() == Type.VOID && cr.getSort() != Type.VOID) l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(cr.getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
+                if (rt.getSort() != Type.VOID && cr.getSort() == Type.VOID) call = null;
+            }
+            if (call == null || rt.getSort() != Type.getReturnType(callDesc).getSort()) {
+                // nothing to answer with: the neutral value (a String is empty: a log, a name, a source)
+                if (call != null) l = new jdk.internal.org.objectweb.asm.tree.InsnList();
+                switch (rt.getSort()) {
+                    case Type.VOID: break;
+                    case Type.LONG: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.LCONST_0)); break;
+                    case Type.FLOAT: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.FCONST_0)); break;
+                    case Type.DOUBLE: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.DCONST_0)); break;
+                    case Type.OBJECT:
+                        if (rt.getDescriptor().equals("Ljava/lang/String;")) l.add(new LdcInsnNode(""));
+                        else l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
+                        break;
+                    case Type.ARRAY: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL)); break;
+                    default: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0)); break;
+                }
+            }
+            l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(rt.getOpcode(Opcodes.IRETURN)));
+            mn.instructions = l;
+            mn.tryCatchBlocks = new ArrayList<>();
+            mn.localVariables = null;
+            mn.visibleLocalVariableAnnotations = null;
+            mn.invisibleLocalVariableAnnotations = null;
+        }
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cn.accept(cw);
+        Path dst = out.resolve(cn.name + ".class");
+        Files.createDirectories(dst.getParent());
+        Files.write(dst, cw.toByteArray());
+    }
+
     static final Set<String> LWJGL_REAL = new HashSet<>(Arrays.asList(
         "org/lwjgl/opengl/DisplayMode", "org/lwjgl/opengl/PixelFormat", "org/lwjgl/opengl/OpenGLException",
         "org/lwjgl/opengl/Util", "org/lwjgl/opengl/ContextAttribs", "org/lwjgl/opengl/PixelFormatLWJGL"));
@@ -850,7 +933,7 @@ public class ShimGen {
         String jar = null;
         for (String j : libJars) if (j.replace('\\', '/').matches(".*/lwjgl-[^/]*\\.jar")) jar = j;
         if (jar == null) { log("lwjgl: no LWJGL jar among the libraries, no stand-ins"); return; }
-        int n = 0, real = 0, neutral = 0;
+        int n = 0, real = 0, neutral = 0, shaders = 0;
         try (ZipFile z = new ZipFile(jar)) {
             for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
                 String e = en.nextElement().getName();
@@ -866,6 +949,11 @@ public class ShimGen {
                     if (LWJGL_GL_REAL.contains(name)) {
                         emitRealGl(full, out);
                         real++;
+                        continue;
+                    }
+                    if (SHADER_CLASSES.contains(name)) {        // shader objects: made, but with no effect
+                        emitShaderObjects(full, out);
+                        shaders++;
                         continue;
                     }
                     if (glFunctionClass(full)) {                // GL 1.5 and later, the extensions: LWJGL's, unsupported
@@ -918,7 +1006,7 @@ public class ShimGen {
             }
         }
         log("lwjgl: %d stand-in classes for LWJGL's native half (the window, .input, .openal, Sys); %d GL classes real (GL11 - GL14); "
-            + "%d with their unbinding calls neutral", n, real, neutral);
+            + "%d with their unbinding calls neutral; %d with shader objects that do nothing", n, real, neutral, shaders);
     }
 
     static jdk.internal.org.objectweb.asm.tree.InsnList standInCtor(ClassNode cn) {

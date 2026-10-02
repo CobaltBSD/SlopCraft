@@ -8,11 +8,16 @@
  * running JDK and renames them to org.objectweb.asm.* - no download, and no ASM needed to do it: the rename is a
  * rewrite of the class files' constant pools, the same renaming ASM's ClassRemapper would do.
  *
- *   java AsmFromJdk out.jar [--also DIR]
+ *   java AsmFromJdk out.jar [--also DIR] [--search DIR]...
  *
- * --also DIR adds the jdk/internal/org/objectweb/asm classes under DIR, renamed the same way: on Java 8 that is
- * java/tools/jdk8's ClassRemapper and its companions, which ASM 5.0 lacks, so a coremod finds them whichever JDK
- * built the jar.
+ * Java 8's own copy is ASM 5.0, older than what Mixin needs (ASM 7's nest members: ClassNode.nestHostClass). So on
+ * Java 8 the newest JDK 9+ found under a --search directory (tools/ in this tree: its jdk-* and jre-* homes) is read
+ * instead, through that JDK's own lib/jrt-fs.jar, which is built to run on Java 8 - the same ASM a build on that JDK
+ * would take. With none there, Java 8's ASM 5.0 is used, and the build says what that costs.
+ *
+ * --also DIR adds the jdk/internal/org/objectweb/asm classes under DIR, renamed the same way, where the ASM read
+ * lacks them: on Java 8 with ASM 5.0 that is java/tools/jdk8's ClassRemapper and its companions, so a coremod finds
+ * them whichever JDK built the jar.
  *
  * The classes must load on Java 8 whichever JDK built the jar: a shim built on JDK 17 runs on Java 8 as well. So a
  * class file newer than Java 8's (version 52) is lowered to 52, which for the JDK's ASM - Java 5 source, compiled by
@@ -61,10 +66,13 @@ public final class AsmFromJdk {
     private static final int ACC_PRIVATE = 0x0002, ACC_INTERFACE = 0x0200;
     private static final int ASM9_EXPERIMENTAL = 0x01090000, ASM9 = 0x00090000;
 
+    private static final List<String> SEARCH = new ArrayList<>();
+
     public static void main(String[] args) throws IOException {
         String out = null, also = null;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--also") && i + 1 < args.length) also = args[++i];
+            else if (args[i].equals("--search") && i + 1 < args.length) SEARCH.add(args[++i]);
             else if (out == null) out = args[i];
             else usage();
         }
@@ -73,7 +81,9 @@ public final class AsmFromJdk {
         String from = readJdk(classes);
         if (also != null && Files.isDirectory(Paths.get(also).resolve(FROM))) {
             Path base = Paths.get(also).resolve(FROM);
-            readDir(base, base, classes);
+            Map<String, byte[]> extra = new TreeMap<>();
+            readDir(base, base, extra);
+            for (Map.Entry<String, byte[]> e : extra.entrySet()) classes.putIfAbsent(e.getKey(), e.getValue());
         }
         List<ClassFile> parsed = new ArrayList<>();
         for (Map.Entry<String, byte[]> e : classes.entrySet()) parsed.add(new ClassFile(e.getKey(), e.getValue()));
@@ -108,13 +118,24 @@ public final class AsmFromJdk {
         } catch (RuntimeException java8) { /* no jrt: provider */ }
         String version = "Java " + System.getProperty("java.version");
         if (jrt != null) {
-            Path base = jrt.getPath("/modules/java.base/" + FROM);
-            for (String p : PACKAGES) {
-                if (!Files.isDirectory(base.resolve(p))) { System.err.println("asm: this JDK has no " + FROM + p); continue; }
-                readDir(base, base.resolve(p), classes);
-            }
+            readImage(jrt, classes);
             return version + ", java.base";
         }
+        // Java 8: a newer JDK's image, read through its own jrt-fs.jar
+        File image = newestImage();
+        if (image != null) {
+            try {
+                java.net.URLClassLoader l = new java.net.URLClassLoader(new java.net.URL[] {new File(image, "lib/jrt-fs.jar").toURI().toURL()});
+                FileSystem fs = FileSystems.newFileSystem(URI.create("jrt:/"), java.util.Collections.singletonMap("java.home", image.getPath()), l);
+                readImage(fs, classes);
+                return version + "; ASM of " + image.getPath() + ", java.base";
+            } catch (Exception | LinkageError e) {
+                System.err.println("asm: could not read " + image + " (" + e + "); using Java 8's own ASM");
+                classes.clear();
+            }
+        }
+        System.err.println("asm: no JDK 9 or newer under " + SEARCH + ": Java 8's own ASM is 5.0, and mods that bring Mixin 0.8"
+                           + " (it needs ASM 7) will not apply their mixins; put a JDK 9+ there, or build with one");
         File rt = new File(System.getProperty("java.home"), "lib/rt.jar");
         if (!rt.isFile()) throw new IOException("no jrt: file system and no " + rt + ": where is this JDK's ASM?");
         Set<String> found = new HashSet<>();
@@ -133,6 +154,40 @@ public final class AsmFromJdk {
         }
         for (String p : PACKAGES) if (!found.contains(p)) System.err.println("asm: this JDK has no " + FROM + p);
         return version + ", rt.jar";
+    }
+
+    private static void readImage(FileSystem jrt, Map<String, byte[]> classes) throws IOException {
+        Path base = jrt.getPath("/modules/java.base/" + FROM);
+        for (String p : PACKAGES) {
+            if (!Files.isDirectory(base.resolve(p))) { System.err.println("asm: this JDK has no " + FROM + p); continue; }
+            readDir(base, base.resolve(p), classes);
+        }
+    }
+
+    /** the JDK 9+ home under a --search directory with the highest feature version (its release file's
+     *  JAVA_VERSION), one with lib/jrt-fs.jar and lib/modules; null for none */
+    private static File newestImage() {
+        File best = null;
+        int bestV = 8;
+        for (String s : SEARCH) {
+            File[] homes = new File(s).listFiles();
+            if (homes == null) continue;
+            Arrays.sort(homes);
+            for (File h : homes) {
+                if (!new File(h, "lib/jrt-fs.jar").isFile() || !new File(h, "lib/modules").isFile()) continue;
+                int v = 9;
+                try {
+                    for (String line : Files.readAllLines(new File(h, "release").toPath())) {
+                        if (!line.startsWith("JAVA_VERSION=")) continue;
+                        String num = line.substring(13).replace("\"", "");
+                        int dot = num.indexOf('.');
+                        v = Integer.parseInt(dot > 0 ? num.substring(0, dot) : num);
+                    }
+                } catch (IOException | RuntimeException e) { /* a JDK 9+ all the same */ }
+                if (v > bestV) { bestV = v; best = h; }
+            }
+        }
+        return best;
     }
 
     private static void readDir(Path base, Path dir, Map<String, byte[]> classes) throws IOException {
