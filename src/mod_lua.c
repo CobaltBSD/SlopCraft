@@ -51,6 +51,20 @@ int  modlua_item_use(const char *mod_id, const char *item_name, const char *whic
     (void)mod_id; (void)item_name; (void)which; (void)player; (void)w; (void)x; (void)y; (void)z;
     return 0;
 }
+int  modlua_item_lifespan(const char *mod_id, const char *item_name, const struct ItemStack *s, struct World *w, int *out) {
+    (void)mod_id; (void)item_name; (void)s; (void)w; (void)out;
+    return 0;
+}
+void modlua_entity_tick(const char *mod_id, const char *name, struct Entity *e) { (void)mod_id; (void)name; (void)e; }
+int  modlua_entity_interact(const char *mod_id, const char *name, struct Entity *e, struct Entity *player, int hand) {
+    (void)mod_id; (void)name; (void)e; (void)player; (void)hand;
+    return 0;
+}
+int  modlua_entity_hurt(const char *mod_id, const char *name, struct Entity *e, const struct DamageSource *s,
+                        float amount, int *result) {
+    (void)mod_id; (void)name; (void)e; (void)s; (void)amount; (void)result;
+    return 0;
+}
 
 #else
 
@@ -67,6 +81,7 @@ int  modlua_item_use(const char *mod_id, const char *item_name, const char *whic
 #include "item.h"
 #include "player.h"
 #include "world.h"
+#include "mods_reg.h"     /* luareg: sc.potions ... sc.config.open (mod_lua_reg.c) */
 #include <lauxlib.h>
 #include <lua.h>
 #include <lualib.h>
@@ -87,6 +102,7 @@ static const char K_HANDLERS = 0;   /* array of {fn = function, mod = "id"} */
 static const char K_BROKEN = 0;     /* set of mod ids whose handlers raised and are no longer called */
 static const char K_LIFECYCLE = 0;  /* phase -> array of {fn, mod} */
 static const char K_ITEMS = 0;      /* "mod:name" -> {on_use = fn, on_use_block = fn} */
+static const char K_ENTITIES = 0;   /* "mod:name" -> {on_tick = fn, on_interact = fn, on_hurt = fn} */
 static const char K_GUIS = 0;       /* "mod:name" -> {on_click = fn} */
 
 void reg_get(const char *key) { lua_pushlightuserdata(L, (void *)key); lua_rawget(L, LUA_REGISTRYINDEX); }
@@ -97,8 +113,24 @@ static const char *const EVENT_NAMES[MOD_EV_COUNT] = {
     "player_leave", "player_respawn", "dimension_change", "entity_death", "entity_hurt", "entity_spawn",
     "item_use", "block_interact", "attack_entity", "item_pickup", "item_crafted", "item_smelted", "explosion",
     "command", "server_start", "server_stop", "key_input", "world_load", "world_save", "world_unload", "chunk_watch",
-    "entity_attacked", "server_tick", "world_tick"
+    "entity_attacked", "server_tick", "world_tick",
+    "living_update", "living_jump", "living_fall", "living_drops", "living_xp_drop", "living_set_target", "living_heal",
+    "living_damage", "living_knockback", "struck_by_lightning", "entity_mount", "travel_dimension", "item_toss",
+    "item_expire", "entity_interact", "block_click", "player_clone", "start_tracking", "stop_tracking", "player_sleep",
+    "player_wake", "pickup_xp", "harvest_drops", "chunk_load", "chunk_unload", "crop_grow_pre", "crop_grow_post",
+    "check_spawn", "allow_despawn", "ender_teleport", "equipment_change", "note_play", "farmland_trample",
+    "client_connect", "client_disconnect", "fov_update", "entity_interact_at", "player_set_spawn", "explosion_detonate",
+    "neighbor_notify", "container_open", "container_close", "click_empty", "use_hoe", "arrow_nock", "arrow_loose",
+    "use_item_start", "use_item_tick", "use_item_stop", "use_item_finish", "critical_hit", "sleep_time_check",
+    "sleep_location_check", "looting_level", "anvil_update", "anvil_repair", "projectile_impact", "animal_tame",
+    "baby_spawn", "item_fished", "living_destroy_block", "mouse", "play_sound", "loot_table_load", "gui_open",
+    "item_tooltip", "break_speed", "harvest_check", "bonemeal", "fill_bucket", "potion_applicable", "potion_added",
+    "potion_remove", "potion_expiry", "flyable_fall", "special_spawn",
+    "advancement", "potion_brew_pre", "potion_brew_post",   /* luareg */
+    "chunk_data_load", "chunk_data_save", "missing_mappings"   /* r4 */
 };
+/* every event has a name: a new MOD_EV_* without one fails to compile here rather than crash sc.on */
+typedef char event_names_complete[sizeof EVENT_NAMES / sizeof EVENT_NAMES[0] == MOD_EV_COUNT ? 1 : -1];
 static const char *const PRIORITY_NAMES[MOD_PRIO_COUNT] = {
     "highest", "high", "normal", "low", "lowest"
 };
@@ -107,12 +139,18 @@ static const char *const PRIORITY_NAMES[MOD_PRIO_COUNT] = {
 
 /* One call, one boundary. Returns 1 on success; on failure the message (already "file:line: text") is in g_err
  * and the mod is marked broken so its handlers stop being called instead of erroring once a tick forever. */
+/* [luaent] mod_lua_ent.c: the item stacks' capabilities a call read, written back to their stacks when the outermost
+ * call into Lua returns */
+static int g_call_depth;
+
 int protected_call(int nargs, int nres, const char *mod) {
     int base = lua_gettop(L) - nargs;      /* the function's own slot */
     int rc;
     reg_get(&K_TRACEBACK);
     lua_insert(L, base);
+    g_call_depth++;
     rc = lua_pcall(L, nargs, nres, base);
+    if (--g_call_depth == 0) modlua_ent_flush();
     lua_remove(L, base);
     if (rc == 0) return 1;
     snprintf(g_err, sizeof g_err, "%s", lua_tostring(L, -1) ? lua_tostring(L, -1) : "unknown error");
@@ -131,6 +169,24 @@ int protected_call(int nargs, int nres, const char *mod) {
         lua_pop(L, 1);
     }
     return 0;
+}
+
+/* The running mod is a stack, not a slot: a mod's callback can make the engine call another mod's (a command that
+ * damages an entity runs the entity's on_hurt and every entity_hurt handler) and, when that returns, the first one
+ * is running again - its errors must still be its own. Each mod_enter has its mod_leave on every path. */
+static char g_mod_stack[32][64];
+static int g_mod_depth;
+
+static void mod_enter(const char *mod) {
+    if (g_mod_depth < 32) memcpy(g_mod_stack[g_mod_depth], g_cur_mod, sizeof g_cur_mod);
+    g_mod_depth++;
+    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod ? mod : "");
+}
+
+static void mod_leave(void) {
+    if (g_mod_depth > 0) g_mod_depth--;
+    if (g_mod_depth < 32) memcpy(g_cur_mod, g_mod_stack[g_mod_depth], sizeof g_cur_mod);
+    else g_cur_mod[0] = 0;
 }
 
 int mod_is_broken(const char *mod) {
@@ -325,6 +381,94 @@ static int l_block_register(lua_State *ls) {
     return 1;
 }
 
+/* The kinds Forge's Item subclasses give an item, as fields of sc.items.register's table (Forge's constructors' numbers
+ * are the defaults, an iron ToolMaterial's / ArmorMaterial's where one is needed):
+ *   durability = n                       Item.setMaxDamage
+ *   enchantability = n, repair = "item"  getItemEnchantability, getIsRepairable's material
+ *   tool = { type = "pickaxe" | "axe" | "shovel" | "hoe" | "sword" | "shears", level, efficiency, damage,
+ *            attack_damage, attack_speed }      ItemPickaxe / ItemAxe / ItemSpade / ItemHoe / ItemSword / ItemShears
+ *   armor = { slot = "head" | "chest" | "legs" | "feet", points, toughness, texture, sound }        ItemArmor
+ *   food = { hunger, saturation, always_edible, ticks }                                         ItemFood
+ * Returns an error message or NULL. */
+static const char *item_kind_def(lua_State *ls, ModItemDef *d) {
+    static const char *const TOOLS[] = {"pickaxe", "axe", "shovel", "sword", "hoe", "shears", NULL};
+    static const int TOOL_KIND[] = {ITEMK_PICKAXE, ITEMK_AXE, ITEMK_SHOVEL, ITEMK_SWORD, ITEMK_HOE, ITEMK_SHEARS};
+    static const char *const SLOTS[] = {"feet", "legs", "chest", "head", NULL};
+    static const char *const SOUNDS[] = {"leather", "chain", "iron", "gold", "diamond", NULL};
+    static const int IRON_ARMOR[4] = {2, 5, 6, 2}, ARMOR_MAX_DAMAGE[4] = {13, 15, 16, 11};
+    int top = lua_gettop(ls);
+    d->uses = (int)tnum(ls, 1, "durability", 0);
+    d->enchantability = (int)tnum(ls, 1, "enchantability", 0);
+    snprintf(d->repair, sizeof d->repair, "%s", tstr(ls, 1, "repair", ""));
+    if (d->uses < 0) return "durability must be 0 or more";
+    if (d->uses > 0 || d->enchantability > 0 || d->repair[0]) { d->has_kind = 1; d->kind = ITEMK_PLAIN; }
+    lua_getfield(ls, 1, "tool");
+    if (lua_istable(ls, -1)) {
+        int t = lua_gettop(ls), k = -1;
+        const char *type = tstr(ls, t, "type", "pickaxe");
+        for (int i = 0; TOOLS[i]; i++) if (!strcmp(TOOLS[i], type)) k = i;
+        if (k < 0) { lua_settop(ls, top); return "tool.type must be pickaxe, axe, shovel, sword, hoe or shears"; }
+        d->has_kind = 1;
+        d->kind = TOOL_KIND[k];
+        d->harvest_level = (int)tnum(ls, t, "level", 2);
+        d->efficiency = (float)tnum(ls, t, "efficiency", 6.0);
+        double dmg = tnum(ls, t, "damage", 2.0);             /* ToolMaterial.getAttackDamage */
+        /* each class's constructor: ItemPickaxe 1 + damage at -2.8, ItemSpade 1.5 + damage at -3.0, ItemAxe 8 at -3.1
+         * (an iron axe's), ItemSword 3 + damage at -2.4, ItemHoe none at damage - 3 */
+        double ad = 0.0, as = 0.0;
+        switch (d->kind) {
+        case ITEMK_PICKAXE: ad = 1.0 + dmg; as = -2.8; break;
+        case ITEMK_SHOVEL: ad = 1.5 + dmg; as = -3.0; break;
+        case ITEMK_AXE: ad = 8.0; as = -3.1; break;
+        case ITEMK_SWORD: ad = 3.0 + dmg; as = -2.4; break;
+        case ITEMK_HOE: ad = 0.0; as = dmg + 1.0 - 4.0; break;
+        default: break;
+        }
+        d->attack_damage = (float)tnum(ls, t, "attack_damage", ad);
+        d->attack_speed = (float)tnum(ls, t, "attack_speed", as);
+        if (!d->uses) d->uses = d->kind == ITEMK_SHEARS ? 238 : 250;
+        if (!d->enchantability && d->kind != ITEMK_SHEARS && d->kind != ITEMK_HOE) d->enchantability = 14;
+    }
+    lua_settop(ls, top);
+    lua_getfield(ls, 1, "armor");
+    if (lua_istable(ls, -1)) {
+        int t = lua_gettop(ls), slot = -1, snd = -1;
+        if (d->has_kind && d->kind != ITEMK_PLAIN) { lua_settop(ls, top); return "an item is one kind: a tool, armor or food"; }
+        const char *s = tstr(ls, t, "slot", "");
+        for (int i = 0; SLOTS[i]; i++) if (!strcmp(SLOTS[i], s)) slot = i;
+        if (slot < 0) { lua_settop(ls, top); return "armor.slot must be head, chest, legs or feet"; }
+        s = tstr(ls, t, "sound", "iron");
+        for (int i = 0; SOUNDS[i]; i++) if (!strcmp(SOUNDS[i], s)) snd = i;
+        if (snd < 0) { lua_settop(ls, top); return "armor.sound must be leather, chain, iron, gold or diamond"; }
+        d->has_kind = 1;
+        d->kind = ITEMK_ARMOR;
+        d->armor_slot = slot;
+        d->equip_sound = snd;                                /* item.c's order: leather chain iron gold diamond */
+        d->armor_points = (int)tnum(ls, t, "points", IRON_ARMOR[slot]);
+        d->toughness = (float)tnum(ls, t, "toughness", 0.0);
+        const char *tex = tstr(ls, t, "texture", d->name);
+        if (strchr(tex, ':')) snprintf(d->armor_texture, sizeof d->armor_texture, "%s", tex);
+        else snprintf(d->armor_texture, sizeof d->armor_texture, "%s:%s", d->mod, tex);
+        if (!d->uses) d->uses = ARMOR_MAX_DAMAGE[slot] * 15;
+        if (!d->enchantability) d->enchantability = 9;
+    }
+    lua_settop(ls, top);
+    lua_getfield(ls, 1, "food");
+    if (lua_istable(ls, -1)) {
+        int t = lua_gettop(ls);
+        if (d->has_kind && d->kind != ITEMK_PLAIN) { lua_settop(ls, top); return "an item is one kind: a tool, armor or food"; }
+        d->has_kind = 1;
+        d->kind = ITEMK_FOOD;
+        d->hunger = (int)tnum(ls, t, "hunger", 4);
+        d->saturation = (float)tnum(ls, t, "saturation", 0.3);
+        d->always_edible = tbool(ls, t, "always_edible", 0);
+        d->eat_ticks = (int)tnum(ls, t, "ticks", 32);
+        if (d->eat_ticks < 1) { lua_settop(ls, top); return "food.ticks must be 1 or more"; }
+    }
+    lua_settop(ls, top);
+    return NULL;
+}
+
 static int l_item_register(lua_State *ls) {
     ModItemDef d;
     const char *err = NULL;
@@ -347,16 +491,26 @@ static int l_item_register(lua_State *ls) {
     has_use_block = lua_isfunction(ls, -1);
     lua_pop(ls, 1);
     d.has_use = has_use || has_use_block;
+    /* r4: Item.getEntityLifespan - entity_lifespan = ticks, or function(e) returning them (e.stack, e.dimension) */
+    lua_getfield(ls, 1, "entity_lifespan");
+    if (lua_isfunction(ls, -1)) d.lifespan_fn = 1;
+    else if (lua_isnumber(ls, -1)) d.lifespan = (int)lua_tonumber(ls, -1);
+    else if (!lua_isnil(ls, -1)) { lua_pop(ls, 1); return luaL_error(ls, "entity_lifespan must be a number of ticks or a function"); }
+    lua_pop(ls, 1);
+    if (d.lifespan < 0) return luaL_error(ls, "entity_lifespan must be 1 or more ticks");
+    if ((err = item_kind_def(ls, &d)) != NULL) return luaL_error(ls, "%s", err);
     if (!mods_queue_item(&d, &err)) return luaL_error(ls, "%s", err);
-    if (d.has_use) {
+    if (d.has_use || d.lifespan_fn) {
         char key[160];
         snprintf(key, sizeof key, "%s:%s", d.mod, d.name);
         reg_get(&K_ITEMS);
-        lua_createtable(ls, 0, 2);
+        lua_createtable(ls, 0, 3);
         lua_getfield(ls, 1, "on_use");
         lua_setfield(ls, -2, "on_use");
         lua_getfield(ls, 1, "on_use_block");
         lua_setfield(ls, -2, "on_use_block");
+        lua_getfield(ls, 1, "entity_lifespan");
+        if (lua_isfunction(ls, -1)) lua_setfield(ls, -2, "entity_lifespan"); else lua_pop(ls, 1);
         lua_pushstring(ls, cur_mod(ls));
         lua_setfield(ls, -2, "mod");
         lua_setfield(ls, -2, key);
@@ -391,7 +545,34 @@ static int l_entity_register(lua_State *ls) {
     d.category = mods_category_index(s);
     if (d.category < 0) return luaL_error(ls, "unknown spawn category \"%s\"", s);
     if (d.health < 0.0f || d.health > 1024.0f) return luaL_error(ls, "health must be 0..1024");
+    /* EntityLiving.getLootTable: a table the mod ships (assets/<mod>/loot_tables/...) or a vanilla one */
+    s = tstr(ls, 1, "loot_table", "");
+    if (s[0]) {
+        if (strchr(s, ':')) snprintf(d.loot_table, sizeof d.loot_table, "%s", s);
+        else snprintf(d.loot_table, sizeof d.loot_table, "%s:%s", d.mod, s);
+    }
+    /* the subclass's own onLivingUpdate, processInteract and attackEntityFrom */
+    {
+        static const char *const CBS[] = { "on_tick", "on_interact", "on_hurt" };
+        for (int i = 0; i < 3; i++) {
+            lua_getfield(ls, 1, CBS[i]);
+            if (!lua_isnil(ls, -1) && !lua_isfunction(ls, -1)) return luaL_error(ls, "%s must be a function", CBS[i]);
+            if (lua_isfunction(ls, -1)) d.lua_behaviour = 1;
+            lua_pop(ls, 1);
+        }
+    }
     if (!mods_queue_entity(&d, &err)) return luaL_error(ls, "%s", err);
+    if (d.lua_behaviour) {
+        char key[160];
+        snprintf(key, sizeof key, "%s:%s", d.mod, d.name);
+        reg_get(&K_ENTITIES);
+        lua_createtable(ls, 0, 3);
+        lua_getfield(ls, 1, "on_tick"); lua_setfield(ls, -2, "on_tick");
+        lua_getfield(ls, 1, "on_interact"); lua_setfield(ls, -2, "on_interact");
+        lua_getfield(ls, 1, "on_hurt"); lua_setfield(ls, -2, "on_hurt");
+        lua_setfield(ls, -2, key);
+        lua_pop(ls, 1);
+    }
     lua_pushfstring(ls, "%s:%s", d.mod, d.name);
     return 1;
 }
@@ -419,8 +600,15 @@ static int l_dimension_register(lua_State *ls) {
         if (!cg[0]) return luaL_error(ls, "a custom generator names its chunk generator (chunk_generator = \"...\")");
         if (strchr(cg, ':')) snprintf(d.generator_id, sizeof d.generator_id, "%s", cg);
         else snprintf(d.generator_id, sizeof d.generator_id, "%s:%s", d.mod, cg);
-        d.biome = (int)tnum(ls, 1, "biome", 1);
     }
+    /* luareg: the dimension's one biome (BiomeProviderSingle) - a number, or a biome's name, a Lua mod's included;
+     * an overworld generator without one has the overworld's layers */
+    lua_getfield(ls, 1, "biome");
+    if (lua_type(ls, -1) == LUA_TSTRING) {
+        d.biome = mods_reg_biome_id(lua_tostring(ls, -1));
+        if (d.biome < 0) return luaL_error(ls, "no biome \"%s\" (register it first)", lua_tostring(ls, -1));
+    } else d.biome = lua_isnumber(ls, -1) ? (int)lua_tonumber(ls, -1) : gen == MOD_GEN_CUSTOM ? 1 : 0;
+    lua_pop(ls, 1);
     d.has_sky = tbool(ls, 1, "has_sky", gen != MOD_GEN_NETHER);
     d.surface = tbool(ls, 1, "surface", gen == MOD_GEN_OVERWORLD || gen == MOD_GEN_FLAT || gen == MOD_GEN_CUSTOM);
     d.sky_color = (int)tnum(ls, 1, "sky_color", -1);
@@ -566,6 +754,7 @@ static int l_creative_tab(lua_State *ls) {
 World *sv_world(int dim);                                    /* server_net.c */
 int server_is_running(void);
 int potion_id_by_name(const char *n);                        /* potion.c */
+int potion_lookup(const char *n, int *id);                   /* potion.c: a mod's potion (id 0 too) */
 void entity_add_potion(Entity *e, int potion, int duration, int amplifier, int ambient, int particles);
 int player_inv_add_stack(Player *p, ItemStack *st);          /* player.c */
 void world_spawn_item(World *w, double x, double y, double z, ItemStack stack);
@@ -637,6 +826,13 @@ void push_entity(lua_State *ls, Entity *e) {
     lua_pushnumber(ls, e->health); lua_setfield(ls, -2, "health");
     lua_pushboolean(ls, e->isDead); lua_setfield(ls, -2, "dead");
     if (e->kind == ENT_PLAYER) { lua_pushstring(ls, entity_player_name(e)); lua_setfield(ls, -2, "player"); }
+    /* getHeldItemMainhand / getHeldItemOffhand: what an interaction is made with */
+    for (int h = 0; h < 2 && (e->lv || e->player); h++) {
+        const ItemStack *s = entity_equipment(e, h ? EQ_OFFHAND : EQ_MAINHAND);
+        if (stack_empty(s) || !item_by_id(s->id)) continue;
+        push_item_name(ls, item_by_id(s->id));
+        lua_setfield(ls, -2, h ? "off_hand" : "main_hand");
+    }
     if (e->kind == ENT_ITEM || !stack_empty(&e->item)) {
         const Item *it = item_by_id(e->item.id);
         if (it) { push_item_name(ls, it); lua_setfield(ls, -2, "item"); lua_pushinteger(ls, e->item.count); lua_setfield(ls, -2, "count"); }
@@ -735,7 +931,7 @@ static void sched_tick(void *ctx, ModEvent *ev) {
         lua_rawseti(L, -3, ids[i]);                 /* once: gone before it runs, so it may schedule itself again */
         lua_getfield(L, -1, "mod");
         mod = lua_tostring(L, -1);
-        snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod ? mod : "");
+        mod_enter(mod ? mod : "");
         lua_pop(L, 1);
         lua_getfield(L, -1, "dim");
         g_cur_world = world_for((int)lua_tonumber(L, -1));
@@ -746,7 +942,7 @@ static void sched_tick(void *ctx, ModEvent *ev) {
         }
         lua_pop(L, 1);
         g_cur_world = saved;
-        g_cur_mod[0] = 0;
+        mod_leave();
     }
     lua_pop(L, 1);
 }
@@ -844,9 +1040,9 @@ static int modlua_command_locked(const char *name, const char *sender, Entity *w
     }
     lua_getfield(L, -1, "mod");
     mod = lua_tostring(L, -1);
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod ? mod : "");
+    mod_enter(mod ? mod : "");
     lua_pop(L, 1);
-    if (mod_is_broken(g_cur_mod)) { lua_pop(L, 2); g_cur_mod[0] = 0; return 0; }
+    if (mod_is_broken(g_cur_mod)) { lua_pop(L, 2); mod_leave(); return 0; }
     g_cur_world = w;
     lua_getfield(L, -1, "fn");
     lua_createtable(L, 0, 8);
@@ -893,7 +1089,7 @@ static int modlua_command_locked(const char *name, const char *sender, Entity *w
     }
     lua_pop(L, 2);
     g_cur_world = saved;
-    g_cur_mod[0] = 0;
+    mod_leave();
     return ok;
 }
 
@@ -1179,9 +1375,31 @@ static int l_ent_near(lua_State *ls) {
     return 1;
 }
 
+/* sc.entities.damage(id, amount [, dim [, type [, attacker id]]]) -> whether it took the hit: attackEntityFrom
+ * with DamageSource.GENERIC, one of vanilla's named sources ("inFire", "lava", "fall", "magic", ...) or, given an
+ * attacker, causeMobDamage / causePlayerDamage */
+DamageSource ds_generic(int type);
+DamageSource ds_mob(Entity *mob);
+DamageSource ds_player(Entity *player);
+
 static int l_ent_damage(lua_State *ls) {
     Entity *e = arg_entity(ls, 1, 3);
-    lua_pushboolean(ls, entity_attack(e, DMG_GENERIC, (float)luaL_checknumber(ls, 2)));
+    float amount = (float)luaL_checknumber(ls, 2);
+    const char *type = luaL_optstring(ls, 4, NULL);
+    DamageSource s = ds_generic(DMG_GENERIC);
+    if (!lua_isnoneornil(ls, 5)) {
+        Entity *by = world_entity_by_id(e->world, (int)luaL_checknumber(ls, 5));
+        if (!by) return luaL_error(ls, "no entity %d", (int)lua_tonumber(ls, 5));
+        s = by->kind == ENT_PLAYER ? ds_player(by) : ds_mob(by);
+    } else if (type && strcmp(type, "generic")) {
+        int found = 0;
+        for (int t = 1; t < 64 && !found; t++) {
+            DamageSource c = ds_generic(t);
+            if (c.name && !strcmp(c.name, type)) { s = c; found = 1; }
+        }
+        if (!found) return luaL_error(ls, "unknown damage type \"%s\"", type);
+    }
+    lua_pushboolean(ls, entity_attack_from(e, &s, amount));
     return 1;
 }
 
@@ -1220,11 +1438,43 @@ static int l_ent_motion(lua_State *ls) {
 static int l_ent_effect(lua_State *ls) {
     Entity *e = arg_entity(ls, 1, 5);
     const char *name = luaL_checkstring(ls, 2);
-    int potion = potion_id_by_name(strchr(name, ':') ? name : lua_pushfstring(ls, "minecraft:%s", name));
-    if (potion <= 0) return luaL_error(ls, "no such effect \"%s\"", name);
+    int potion;
+    /* luareg: Potion.getPotionFromResourceLocation, a mod's potion (whose id may be 0) included */
+    if (!potion_lookup(strchr(name, ':') ? name : lua_pushfstring(ls, "minecraft:%s", name), &potion))
+        return luaL_error(ls, "no such effect \"%s\"", name);
     if (!e->lv) return luaL_error(ls, "entity %d cannot take effects", e->id);
     entity_add_potion(e, potion, (int)(luaL_checknumber(ls, 3) * 20.0), (int)luaL_optnumber(ls, 4, 0), 0, 1);
     return 0;
+}
+
+/* sc.entities.remove_effect(id, effect [, dim]) - removePotionEffect, which a potion_remove handler may refuse */
+static int l_ent_remove_effect(lua_State *ls) {
+    Entity *e = arg_entity(ls, 1, 3);
+    const char *name = luaL_checkstring(ls, 2);
+    int potion;
+    if (!potion_lookup(strchr(name, ':') ? name : lua_pushfstring(ls, "minecraft:%s", name), &potion))   /* luareg */
+        return luaL_error(ls, "no such effect \"%s\"", name);
+    entity_remove_potion(e, potion);
+    return 0;
+}
+
+/* sc.entities.effects(id [, dim]) -> {{effect, effect_id, amplifier, seconds}, ...} - getActivePotionEffects */
+static int l_ent_effects(lua_State *ls) {
+    Entity *e = arg_entity(ls, 1, 2);
+    int n = entity_effect_count(e);
+    lua_createtable(ls, n, 0);
+    for (int i = 0; i < n; i++) {
+        PotionSpec ps;
+        if (!entity_effect_at(e, i, &ps)) continue;
+        lua_createtable(ls, 0, 4);
+        if (potion_short_name(ps.potion)) { lua_pushfstring(ls, "minecraft:%s", potion_short_name(ps.potion)); lua_setfield(ls, -2, "effect"); }
+        else if (mods_reg_potion_by_id(ps.potion)) { lua_pushstring(ls, mods_reg_potion_by_id(ps.potion)->full); lua_setfield(ls, -2, "effect"); }
+        lua_pushinteger(ls, ps.potion); lua_setfield(ls, -2, "effect_id");
+        lua_pushinteger(ls, ps.amplifier); lua_setfield(ls, -2, "amplifier");
+        lua_pushnumber(ls, ps.duration / 20.0); lua_setfield(ls, -2, "seconds");
+        lua_rawseti(ls, -2, i + 1);
+    }
+    return 1;
 }
 
 /* ---------------------------------------------------------------- sc.players */
@@ -1517,7 +1767,7 @@ static void net_deliver_locked(const char *player, int remote, const uint8_t *da
     reg_get(&K_NET);
     lua_getfield(L, -1, key);
     if (!lua_istable(L, -1) || mod_is_broken(mod)) { lua_pop(L, 2); return; }
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod);
+    mod_enter(mod);
     if (remote) g_cur_world = g_game.world;
     else {
         ServerPlayer *sp = player ? sv_player_by_name(player) : NULL;
@@ -1531,7 +1781,7 @@ static void net_deliver_locked(const char *player, int remote, const uint8_t *da
     protected_call(1, 0, g_cur_mod);
     lua_pop(L, 2);
     g_cur_world = saved;
-    g_cur_mod[0] = 0;
+    mod_leave();
 }
 
 static void net_from_client(const char *player, const uint8_t *data, size_t len) { net_deliver(player, 0, data, len); }
@@ -1541,7 +1791,7 @@ static void register_more_api(void) {
     static const luaL_Reg ENTITIES[] = {
         {"spawn", l_ent_spawn}, {"get", l_ent_get}, {"near", l_ent_near}, {"damage", l_ent_damage},
         {"heal", l_ent_heal}, {"kill", l_ent_kill}, {"teleport", l_ent_teleport}, {"set_motion", l_ent_motion},
-        {"effect", l_ent_effect}, {NULL, NULL}
+        {"effect", l_ent_effect}, {"remove_effect", l_ent_remove_effect}, {"effects", l_ent_effects}, {NULL, NULL}
     };
     static const luaL_Reg PLAYERS[] = {
         {"list", l_players_list}, {"get", l_player_get}, {"give", l_player_give}, {"message", l_player_message},
@@ -1669,6 +1919,13 @@ static int on_panic(lua_State *ls) {
     return 0;
 }
 
+/* luaL_newstate() returns NULL only when LuaJIT cannot set itself up: no memory it can map where it needs it (a
+ * LuaJIT built without GC64 on x64 wants its heap in the low 2 GB), or no secure random seed for its allocator. */
+static void log_lua_null(void) {
+    log_warn("mods: luaL_newstate() returned NULL: LuaJIT could not map memory it can use or seed its "
+             "allocator - mods are disabled, the rest of the game is unaffected");
+}
+
 /* ------------------------------------------------------------------ OpenBSD: BTCFI
  *
  * OpenBSD 7.4 turned on hardware branch-target control-flow integrity in userland - IBT on amd64, BTI on arm64,
@@ -1737,6 +1994,7 @@ static lua_State *lua_state_new_guarded(void) {
     sigaction(SIGILL, &old, NULL);
     if (!faulted) {
         if (s) lua_settop(s, 0);
+        else log_lua_null();
         return s;
     }
 
@@ -1755,12 +2013,17 @@ static lua_State *lua_state_new_guarded(void) {
     log_warn("mods: to fix it, best first - (1) update LuaJIT: OpenBSD's lang/luajit has been built with "
              "-DLUAJIT_ENABLE_CET_BR since 2025-10, so \"pkg_add -u luajit\" and rebuild; (2) build SlopCraft "
              "with LDEXTRA=-Wl,-z,nobtcfi, which turns BTCFI off for the whole process - it gets the mods back "
-             "and gives up the hardening for every other library in the client, so it is the last resort.");
+             "and gives up the hardening for every other library in the client, so it is the last resort. "
+             "The Makefile does (2) by itself when the LuaJIT it finds dies like this (tools/gen/luacheck.sh).");
     return NULL;
 }
 
 #else
-#define lua_state_new_guarded() luaL_newstate()
+static lua_State *lua_state_new_guarded(void) {
+    lua_State *s = luaL_newstate();
+    if (!s) log_lua_null();
+    return s;
+}
 #endif /* __OpenBSD__ */
 
 int modlua_open(void) {
@@ -1833,6 +2096,7 @@ int modlua_open(void) {
     lua_newtable(L); reg_set(&K_HANDLERS);
     lua_newtable(L); reg_set(&K_BROKEN);
     lua_newtable(L); reg_set(&K_ITEMS);
+    lua_newtable(L); reg_set(&K_ENTITIES);
     lua_newtable(L); reg_set(&K_GUIS);
     lua_createtable(L, 0, 3);
     for (int i = 0; i < 3; i++) {
@@ -1843,12 +2107,14 @@ int modlua_open(void) {
     reg_set(&K_LIFECYCLE);
     register_more_api();
     modlua_ext_open();
+    modlua_reg_open();     /* luareg: mod_lua_reg.c */
     return 1;
 }
 
 void modlua_close(void) {
     if (!L) return;
     modlua_ext_close();
+    modlua_reg_close();    /* luareg */
     g_mods_command_hook = NULL;
     g_mods_command_owner_hook = NULL;
     g_mods_net_server_hook = NULL;
@@ -1884,11 +2150,11 @@ int modlua_run(const char *mod_id, const char *chunkname, const char *src, size_
     lua_setfield(L, -2, "MODID");
     lua_setfenv(L, -2);
 
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod_id);
+    mod_enter(mod_id);
     g_loading = 1;
     rc = protected_call(0, 0, NULL);
     g_loading = 0;
-    g_cur_mod[0] = 0;
+    mod_leave();
     if (!rc) { if (err) *err = g_err; return 0; }
     return 1;
 }
@@ -1906,18 +2172,670 @@ void modlua_lifecycle(const char *phase) {
         lua_rawgeti(L, -1, i);
         lua_getfield(L, -1, "mod");
         mod = lua_tostring(L, -1);
-        snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod ? mod : "");
+        mod_enter(mod ? mod : "");
         lua_pop(L, 1);
-        if (mod_is_broken(g_cur_mod)) { lua_pop(L, 1); continue; }
+        if (mod_is_broken(g_cur_mod)) { lua_pop(L, 1); mod_leave(); continue; }
         lua_getfield(L, -1, "fn");
         protected_call(0, 0, g_cur_mod);
         lua_pop(L, 1);
-        g_cur_mod[0] = 0;
+        mod_leave();
     }
     lua_pop(L, 2);
 }
 
 /* ---------------------------------------------------------------- dispatch */
+
+Nbt *nbt_clone(const Nbt *t);   /* item.c */
+
+/* A stack crosses as {item = "mod:name", count, damage}, with the index it had in the event's list (_i) so that a
+ * stack a listener leaves alone keeps its tag */
+static void push_stack(const ItemStack *s, int index) {
+    lua_createtable(L, 0, 4);
+    push_item_name(L, stack_empty(s) ? NULL : item_by_id(s->id));
+    lua_setfield(L, -2, "item");
+    lua_pushinteger(L, stack_empty(s) ? 0 : s->count);
+    lua_setfield(L, -2, "count");
+    lua_pushinteger(L, stack_empty(s) ? 0 : s->damage);
+    lua_setfield(L, -2, "damage");
+    if (index >= 0) { lua_pushinteger(L, index); lua_setfield(L, -2, "_i"); }
+    /* [luaent] its capabilities as the stack has them on this side (a tooltip's: the synced ones), {name = data} */
+    if (!stack_empty(s) && s->tag && nbt_get(s->tag, "ForgeCaps")) {
+        modlua_push_nbt(L, nbt_get(s->tag, "ForgeCaps"));
+        lua_setfield(L, -2, "caps");
+    }
+}
+
+static void push_stacks(const ModEvent *ev) {
+    lua_createtable(L, ev->nstacks, 0);
+    for (int i = 0; i < ev->nstacks; i++) {
+        push_stack(&ev->stacks[i], i);
+        lua_rawseti(L, -2, i + 1);
+    }
+}
+
+/* the list a listener left in e.drops, made into the event's stacks again */
+static void read_stacks(ModEvent *ev, int t, const char *field) {
+    lua_getfield(L, t, field);
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); return; }
+    int n = (int)lua_objlen(L, -1), k = 0;
+    ItemStack *out = n > 0 ? xcalloc((size_t)n, sizeof *out) : NULL;
+    for (int i = 1; i <= n; i++) {
+        lua_rawgeti(L, -1, i);
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "item");
+            const Item *it = lua_isstring(L, -1) ? item_by_name(lua_tostring(L, -1)) : NULL;
+            lua_pop(L, 1);
+            int count = (int)tnum(L, lua_gettop(L), "count", 1), damage = (int)tnum(L, lua_gettop(L), "damage", 0);
+            lua_getfield(L, -1, "_i");
+            int was = lua_isnumber(L, -1) ? (int)lua_tointeger(L, -1) : -1;
+            lua_pop(L, 1);
+            if (it && it->id > 0 && count > 0) {
+                out[k] = stack_make(it->id, count, damage);
+                if (was >= 0 && was < ev->nstacks && ev->stacks[was].id == it->id && ev->stacks[was].tag)
+                    out[k].tag = nbt_clone(ev->stacks[was].tag);
+                k++;
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    mods_event_stacks_set(ev, out, k);
+}
+
+static const char *const RESULT_NAMES[3] = {"deny", "default", "allow"};
+
+static void push_result(int r, const char *field) {
+    lua_pushstring(L, RESULT_NAMES[r < 0 ? 0 : r > 0 ? 2 : 1]);
+    lua_setfield(L, -2, field);
+}
+
+static int read_result(int t, const char *field, int def) {
+    int r = def;
+    lua_getfield(L, t, field);
+    if (lua_isstring(L, -1)) {
+        const char *s = lua_tostring(L, -1);
+        r = !strcmp(s, "allow") ? 1 : !strcmp(s, "deny") ? -1 : 0;
+    }
+    lua_pop(L, 1);
+    return r;
+}
+
+static void push_xyz(const ModEvent *ev) {
+    lua_pushinteger(L, ev->x); lua_setfield(L, -2, "x");
+    lua_pushinteger(L, ev->y); lua_setfield(L, -2, "y");
+    lua_pushinteger(L, ev->z); lua_setfield(L, -2, "z");
+}
+
+static void push_other(const ModEvent *ev, const char *field) {
+    if (!ev->other) return;
+    push_entity(L, ev->other);
+    lua_setfield(L, -2, field);
+}
+
+static void set_num(const char *k, double v) { lua_pushnumber(L, v); lua_setfield(L, -2, k); }
+static void set_int(const char *k, int v) { lua_pushinteger(L, v); lua_setfield(L, -2, k); }
+static void set_bool(const char *k, int v) { lua_pushboolean(L, v); lua_setfield(L, -2, k); }
+
+static const char *const SLEEP_RESULTS[] = {"ok", "not_possible_here", "not_possible_now", "too_far_away",
+                                            "other_problem", "not_safe", NULL};
+static const char *const EQUIPMENT_SLOTS[6] = {"mainhand", "offhand", "feet", "legs", "chest", "head"};
+
+/* the fields of the events from MOD_EV_LIVING_UPDATE on (mods.h names what each carries) */
+/* r4 ---- ChunkDataEvent's compound: e.data is a window onto the chunk's root compound (the one with Level and
+ * DataVersion) for the length of the handler - e.data.key reads a copy of that child as a Lua value, e.data.key = v
+ * writes v there (nil removes it) - and e.keys lists the names it has. The compound is tens of kilobytes, so it is
+ * never copied whole: a mod reads the part it wants. A window kept past its event reads nothing. */
+static Nbt *g_cd_root;
+static unsigned g_cd_gen;
+
+static Nbt *cd_check(lua_State *ls) {
+    unsigned *gen = luaL_checkudata(ls, 1, "sc.chunkdata");
+    if (*gen != g_cd_gen || !g_cd_root) luaL_error(ls, "a chunk's data is there only while its event is handled");
+    return g_cd_root;
+}
+
+static int l_cd_index(lua_State *ls) {
+    Nbt *root = cd_check(ls);
+    modlua_push_nbt(ls, nbt_get(root, luaL_checkstring(ls, 2)));
+    return 1;
+}
+
+static int l_cd_newindex(lua_State *ls) {
+    Nbt *root = cd_check(ls);
+    const char *k = luaL_checkstring(ls, 2);
+    for (int i = 0; i < root->count; i++) {
+        if (!root->children[i]->name || strcmp(root->children[i]->name, k)) continue;
+        nbt_free(root->children[i]);
+        memmove(&root->children[i], &root->children[i + 1], sizeof root->children[0] * (size_t)(root->count - i - 1));
+        root->count--;
+        break;
+    }
+    if (!lua_isnil(ls, 3)) {
+        Nbt *c = modlua_to_nbt(ls, 3, k);
+        if (c) nbt_add(root, c);
+    }
+    return 0;
+}
+
+static void push_chunk_data(ModEvent *ev) {
+    set_int("chunk_x", ev->x);
+    set_int("chunk_z", ev->z);
+    g_cd_root = ev->data;
+    unsigned *gen = lua_newuserdata(L, sizeof *gen);
+    *gen = ++g_cd_gen;
+    if (luaL_newmetatable(L, "sc.chunkdata")) {
+        lua_pushcfunction(L, l_cd_index); lua_setfield(L, -2, "__index");
+        lua_pushcfunction(L, l_cd_newindex); lua_setfield(L, -2, "__newindex");
+    }
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "data");
+    const Nbt *root = ev->data;
+    lua_createtable(L, root ? root->count : 0, 0);
+    for (int i = 0, n = 0; root && i < root->count; i++)
+        if (root->children[i]->name) { lua_pushstring(L, root->children[i]->name); lua_rawseti(L, -2, ++n); }
+    lua_setfield(L, -2, "keys");
+}
+
+/* r4 ---- RegistryEvent.MissingMappings: e.registry, e.all_mappings (every entry of that registry the world has and
+ * the game does not) and e.mappings (those of the handler's own mod, getMappings), each {name, id, action, target};
+ * a handler sets action to "ignore", "warn", "fail" or "remap" (with target, the entry's name now) */
+static const char *const MISSING_ACTIONS[] = {"default", "ignore", "warn", "fail", "remap", NULL};
+
+static void push_missing(ModEvent *ev) {
+    WorldMissing *m = ev->data;
+    const char *reg = ev->s0 ? ev->s0 : "";
+    size_t own = strlen(g_cur_mod);
+    lua_pushstring(L, reg);
+    lua_setfield(L, -2, "registry");
+    lua_newtable(L);                    /* all_mappings */
+    lua_newtable(L);                    /* mappings */
+    for (int i = 0, na = 0, no = 0; m && i < m->count; i++) {
+        const WorldMissingEntry *e = &m->e[i];
+        if (strcmp(e->registry, reg)) continue;
+        lua_createtable(L, 0, 4);
+        lua_pushstring(L, e->name); lua_setfield(L, -2, "name");
+        lua_pushinteger(L, e->id); lua_setfield(L, -2, "id");
+        lua_pushstring(L, MISSING_ACTIONS[e->action >= 0 && e->action <= MISSING_REMAP ? e->action : 0]);
+        lua_setfield(L, -2, "action");
+        if (e->action == MISSING_REMAP && e->target[0]) { lua_pushstring(L, e->target); lua_setfield(L, -2, "target"); }
+        if (own && !strncmp(e->name, g_cur_mod, own) && e->name[own] == ':') {
+            lua_pushvalue(L, -1);
+            lua_rawseti(L, -3, ++no);
+        }
+        lua_rawseti(L, -3, ++na);
+    }
+    lua_setfield(L, -3, "mappings");
+    lua_setfield(L, -2, "all_mappings");
+}
+
+static void read_missing(ModEvent *ev, int t) {
+    WorldMissing *m = ev->data;
+    const char *reg = ev->s0 ? ev->s0 : "";
+    lua_getfield(L, t, "all_mappings");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); return; }
+    for (int i = 0, k = 0; m && i < m->count; i++) {
+        WorldMissingEntry *e = &m->e[i];
+        if (strcmp(e->registry, reg)) continue;
+        lua_rawgeti(L, -1, ++k);
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "action");
+            const char *a = lua_isstring(L, -1) ? lua_tostring(L, -1) : NULL;
+            for (int j = 0; a && MISSING_ACTIONS[j]; j++) if (!strcmp(a, MISSING_ACTIONS[j])) e->action = j;
+            lua_pop(L, 1);
+            lua_getfield(L, -1, "target");
+            if (lua_isstring(L, -1)) {
+                const char *s = lua_tostring(L, -1);
+                if (strchr(s, ':')) snprintf(e->target, sizeof e->target, "%s", s);
+                else snprintf(e->target, sizeof e->target, "minecraft:%s", s);
+            }
+            lua_pop(L, 1);
+            if (e->action == MISSING_REMAP && !e->target[0]) e->action = MISSING_DEFAULT;   /* remap(null) is refused */
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
+static void push_event_more(ModEvent *ev) {
+    switch (ev->type) {
+    case MOD_EV_LIVING_FALL: set_num("distance", ev->f0); set_num("multiplier", ev->f1); break;
+    case MOD_EV_LIVING_DROPS:
+        lua_pushstring(L, ev->s0 ? ev->s0 : "generic"); lua_setfield(L, -2, "damage_type");
+        push_other(ev, "source");
+        set_int("looting", ev->i0);
+        set_bool("recently_hit", ev->i1);
+        push_stacks(ev); lua_setfield(L, -2, "drops");
+        break;
+    case MOD_EV_LIVING_XP_DROP: push_other(ev, "attacker"); set_int("xp", ev->i0); set_int("original_xp", ev->i1); break;
+    case MOD_EV_LIVING_SET_TARGET: push_other(ev, "target"); break;
+    case MOD_EV_LIVING_HEAL: set_num("amount", ev->f0); break;
+    case MOD_EV_LIVING_DAMAGE:
+        lua_pushstring(L, ev->s0 ? ev->s0 : "generic"); lua_setfield(L, -2, "damage_type");
+        push_other(ev, "source");
+        set_num("amount", ev->f0);
+        break;
+    case MOD_EV_LIVING_KNOCKBACK:
+        push_other(ev, "attacker"); set_num("strength", ev->f0); set_num("ratio_x", ev->d0); set_num("ratio_z", ev->d1);
+        break;
+    case MOD_EV_STRUCK_BY_LIGHTNING: push_other(ev, "bolt"); break;
+    case MOD_EV_ENTITY_MOUNT: push_other(ev, "mount"); set_bool("mounting", ev->i0); break;
+    case MOD_EV_TRAVEL_DIMENSION: set_int("to", ev->i0); break;
+    case MOD_EV_ITEM_TOSS:
+        if (ev->other && ev->other->kind == ENT_PLAYER) { lua_pushstring(L, entity_player_name(ev->other)); lua_setfield(L, -2, "player"); }
+        push_stack(&ev->entity->item, -1); lua_setfield(L, -2, "stack");
+        break;
+    case MOD_EV_ITEM_EXPIRE: set_int("extra_life", ev->i0); push_stack(&ev->entity->item, -1); lua_setfield(L, -2, "stack"); break;
+    case MOD_EV_ENTITY_INTERACT:
+        push_other(ev, "target");
+        lua_pushstring(L, ev->i0 ? "off_hand" : "main_hand"); lua_setfield(L, -2, "hand");
+        break;
+    case MOD_EV_BLOCK_CLICK:
+        push_xyz(ev);
+        if (ev->w) { push_block_name(L, bs_block(world_get_state(ev->w, ev->x, ev->y, ev->z))); lua_setfield(L, -2, "block"); }
+        set_int("face", ev->i0);
+        set_bool("deny_block", ev->result & 1);
+        set_bool("deny_item", (ev->result >> 1) & 1);
+        break;
+    case MOD_EV_PLAYER_CLONE: push_other(ev, "original"); set_bool("was_death", ev->i0); break;
+    case MOD_EV_START_TRACKING: case MOD_EV_STOP_TRACKING: push_other(ev, "target"); break;
+    case MOD_EV_PLAYER_SLEEP: push_xyz(ev); break;
+    case MOD_EV_PLAYER_WAKE:
+        set_bool("immediately", ev->i0); set_bool("update_world", ev->i1); set_bool("set_spawn", ev->i2);
+        break;
+    case MOD_EV_PICKUP_XP: push_other(ev, "orb"); break;
+    case MOD_EV_HARVEST_DROPS:
+        push_xyz(ev);
+        push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block");
+        set_int("fortune", ev->i1);
+        set_bool("silk_touch", ev->i2);
+        set_num("chance", ev->f0);
+        push_stacks(ev); lua_setfield(L, -2, "drops");
+        if (ev->entity && ev->entity->kind == ENT_PLAYER) { lua_pushstring(L, entity_player_name(ev->entity)); lua_setfield(L, -2, "harvester"); }
+        break;
+    case MOD_EV_CHUNK_LOAD: case MOD_EV_CHUNK_UNLOAD: set_int("chunk_x", ev->x); set_int("chunk_z", ev->z); break;
+    case MOD_EV_CROP_GROW_PRE:
+        push_xyz(ev); push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block");
+        push_result(ev->i1, "result");
+        break;
+    case MOD_EV_CROP_GROW_POST:
+        push_xyz(ev);
+        push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block");
+        push_block_name(L, bs_block((BState)ev->i1)); lua_setfield(L, -2, "new_block");
+        break;
+    case MOD_EV_CHECK_SPAWN:
+        set_num("x", ev->d0); set_num("y", ev->d1); set_num("z", ev->d2);
+        set_bool("spawner", ev->i0);
+        if (ev->s0) { lua_pushstring(L, ev->s0); lua_setfield(L, -2, "entity_type"); }
+        push_result(ev->i1, "result");
+        break;
+    case MOD_EV_ALLOW_DESPAWN: push_result(ev->i1, "result"); break;
+    case MOD_EV_ENDER_TELEPORT:
+        set_num("target_x", ev->d0); set_num("target_y", ev->d1); set_num("target_z", ev->d2); set_num("damage", ev->f0);
+        break;
+    case MOD_EV_EQUIPMENT_CHANGE:
+        lua_pushstring(L, EQUIPMENT_SLOTS[ev->i0 < 0 || ev->i0 > 5 ? 0 : ev->i0]); lua_setfield(L, -2, "slot");
+        if (ev->nstacks > 0) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "from"); }
+        if (ev->nstacks > 1) { push_stack(&ev->stacks[1], -1); lua_setfield(L, -2, "to"); }
+        break;
+    case MOD_EV_NOTE_PLAY: push_xyz(ev); set_int("instrument", ev->i0); set_int("note", ev->i1); break;
+    case MOD_EV_FARMLAND_TRAMPLE: push_xyz(ev); set_num("distance", ev->f0); break;
+    case MOD_EV_CLIENT_CONNECT: case MOD_EV_CLIENT_DISCONNECT: set_bool("local", ev->i0); break;
+    case MOD_EV_FOV_UPDATE: set_num("fov", ev->f0); set_num("new_fov", ev->f1); break;
+    case MOD_EV_ENTITY_INTERACT_AT:
+        push_other(ev, "target");
+        set_num("hit_x", ev->d0); set_num("hit_y", ev->d1); set_num("hit_z", ev->d2);
+        lua_pushstring(L, ev->i0 ? "off_hand" : "main_hand"); lua_setfield(L, -2, "hand");
+        break;
+    case MOD_EV_PLAYER_SET_SPAWN: push_xyz(ev); set_bool("forced", ev->i0); set_bool("cleared", !ev->i2); break;
+    case MOD_EV_EXPLOSION_DETONATE: {
+        set_num("x", ev->d0); set_num("y", ev->d1); set_num("z", ev->d2); set_num("size", ev->f0);
+        lua_createtable(L, ev->nlist / 3, 0);
+        for (int i = 0; i + 2 < ev->nlist; i += 3) {
+            lua_createtable(L, 3, 0);
+            for (int k = 0; k < 3; k++) { lua_pushinteger(L, ev->list[i + k]); lua_rawseti(L, -2, k + 1); }
+            lua_rawseti(L, -2, i / 3 + 1);
+        }
+        lua_setfield(L, -2, "blocks");
+        lua_createtable(L, ev->nents, 0);
+        for (int i = 0; i < ev->nents; i++) { push_entity(L, ev->ents[i]); lua_rawseti(L, -2, i + 1); }
+        lua_setfield(L, -2, "entities");
+        break;
+    }
+    case MOD_EV_NEIGHBOR_NOTIFY:
+        push_xyz(ev); push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block");
+        set_int("sides", ev->i1); set_bool("force_redstone", ev->i2);
+        break;
+    case MOD_EV_CONTAINER_OPEN: case MOD_EV_CONTAINER_CLOSE: set_int("window", ev->i0); break;
+    case MOD_EV_CLICK_EMPTY:
+        lua_pushstring(L, ev->i0 ? "right" : "left"); lua_setfield(L, -2, "button");
+        lua_pushstring(L, ev->i1 ? "off_hand" : "main_hand"); lua_setfield(L, -2, "hand");
+        break;
+    case MOD_EV_USE_HOE:
+        push_xyz(ev);
+        if (ev->nstacks) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "stack"); }
+        push_result(0, "result");
+        break;
+    case MOD_EV_ARROW_NOCK: case MOD_EV_ARROW_LOOSE:
+        if (ev->nstacks) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "bow"); }
+        set_bool("has_ammo", ev->i1);
+        if (ev->type == MOD_EV_ARROW_LOOSE) set_int("charge", ev->i0);
+        else { lua_pushstring(L, ev->i0 ? "off_hand" : "main_hand"); lua_setfield(L, -2, "hand"); push_result(ev->i2, "result"); }
+        break;
+    case MOD_EV_USE_ITEM_START: case MOD_EV_USE_ITEM_TICK: case MOD_EV_USE_ITEM_STOP: case MOD_EV_USE_ITEM_FINISH:
+        if (ev->nstacks > 0) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "stack"); }
+        if (ev->type == MOD_EV_USE_ITEM_FINISH) { if (ev->nstacks > 1) { push_stack(&ev->stacks[1], -1); lua_setfield(L, -2, "result"); } }
+        else set_int("duration", ev->i0);
+        break;
+    case MOD_EV_CRITICAL_HIT:
+        push_other(ev, "target"); set_bool("vanilla", ev->i0); set_num("modifier", ev->f0); push_result(ev->i1, "result");
+        break;
+    case MOD_EV_SLEEP_TIME_CHECK: case MOD_EV_SLEEP_LOCATION_CHECK: push_xyz(ev); push_result(ev->i1, "result"); break;
+    case MOD_EV_LOOTING_LEVEL:
+        push_other(ev, "killer");
+        lua_pushstring(L, ev->s0 ? ev->s0 : "generic"); lua_setfield(L, -2, "damage_type");
+        set_int("level", ev->i0);
+        break;
+    case MOD_EV_ANVIL_UPDATE: case MOD_EV_ANVIL_REPAIR:
+        if (ev->nstacks > 0) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "left"); }
+        if (ev->nstacks > 1) { push_stack(&ev->stacks[1], -1); lua_setfield(L, -2, "right"); }
+        if (ev->type == MOD_EV_ANVIL_REPAIR) {
+            if (ev->nstacks > 2) { push_stack(&ev->stacks[2], -1); lua_setfield(L, -2, "output"); }
+            set_num("break_chance", ev->f0);
+        } else {
+            if (ev->s0) { lua_pushstring(L, ev->s0); lua_setfield(L, -2, "name"); }
+            set_int("cost", ev->i0);
+            set_int("material_cost", ev->i1);
+        }
+        break;
+    case MOD_EV_PROJECTILE_IMPACT:
+        lua_pushstring(L, ev->i0 == 2 ? "entity" : "block"); lua_setfield(L, -2, "hit");
+        if (ev->i0 == 2) push_other(ev, "target"); else push_xyz(ev);
+        break;
+    case MOD_EV_ANIMAL_TAME: push_other(ev, "tamer"); break;
+    case MOD_EV_BABY_SPAWN:
+        push_other(ev, "mate");
+        /* r4: BabyEntitySpawnEvent.getChild - the one the parents made, not in the world yet (the pending entity) */
+        if (ev->i0 >= 0) { push_entity(L, world_entity_by_id(ev->w, ev->i0)); lua_setfield(L, -2, "child"); }
+        break;
+    case MOD_EV_CHUNK_DATA_LOAD: case MOD_EV_CHUNK_DATA_SAVE: push_chunk_data(ev); break;
+    case MOD_EV_MISSING_MAPPINGS: push_missing(ev); break;
+    case MOD_EV_ITEM_FISHED: push_other(ev, "angler"); push_stacks(ev); lua_setfield(L, -2, "drops"); set_int("rod_damage", ev->i0); break;
+    case MOD_EV_LIVING_DESTROY_BLOCK: push_xyz(ev); push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block"); break;
+    case MOD_EV_MOUSE: set_int("button", ev->i0); set_bool("pressed", ev->i1); set_int("wheel", ev->i2); break;
+    case MOD_EV_PLAY_SOUND:
+        lua_pushstring(L, ev->replacement ? ev->replacement : ev->s0 ? ev->s0 : ""); lua_setfield(L, -2, "sound");
+        lua_pushstring(L, ev->s0 ? ev->s0 : ""); lua_setfield(L, -2, "original");
+        set_int("category", ev->i0); set_num("volume", ev->f0); set_num("pitch", ev->f1);
+        set_num("x", ev->d0); set_num("y", ev->d1); set_num("z", ev->d2);
+        break;
+    case MOD_EV_LOOT_TABLE_LOAD:
+        lua_pushstring(L, ev->s0 ? ev->s0 : ""); lua_setfield(L, -2, "name");
+        lua_pushstring(L, ev->replacement ? ev->replacement : ev->s1 ? ev->s1 : ""); lua_setfield(L, -2, "json");
+        break;
+    case MOD_EV_GUI_OPEN: if (ev->s0) { lua_pushstring(L, ev->s0); lua_setfield(L, -2, "screen"); } break;
+    case MOD_EV_BREAK_SPEED:
+        push_xyz(ev); push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block");
+        set_num("speed", ev->f0); set_num("new_speed", ev->f1);
+        break;
+    case MOD_EV_HARVEST_CHECK: push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block"); set_bool("can_harvest", ev->i1); break;
+    case MOD_EV_BONEMEAL:
+        push_xyz(ev); push_block_name(L, bs_block((BState)ev->i0)); lua_setfield(L, -2, "block"); push_result(ev->i1, "result");
+        break;
+    case MOD_EV_FILL_BUCKET:
+        if (ev->nstacks) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "bucket"); }
+        lua_pushstring(L, ev->i0 == 1 ? "block" : ev->i0 == 2 ? "entity" : "miss"); lua_setfield(L, -2, "hit");
+        push_xyz(ev);
+        push_result(0, "result");
+        break;
+    case MOD_EV_POTION_APPLICABLE: case MOD_EV_POTION_ADDED: case MOD_EV_POTION_REMOVE: case MOD_EV_POTION_EXPIRY: {
+        const char *n = potion_short_name(ev->i0);
+        const ModPotionDef *mp = n ? NULL : mods_reg_potion_by_id(ev->i0);   /* luareg: a Lua mod's potion */
+        if (n) { lua_pushfstring(L, "minecraft:%s", n); lua_setfield(L, -2, "effect"); }
+        else if (mp) { lua_pushstring(L, mp->full); lua_setfield(L, -2, "effect"); }
+        set_int("effect_id", ev->i0);
+        set_int("amplifier", ev->i2);
+        set_num("seconds", (ev->type == MOD_EV_POTION_APPLICABLE ? ev->x : ev->i1) / 20.0);
+        if (ev->type == MOD_EV_POTION_APPLICABLE) push_result(ev->i1, "result");
+        if (ev->type == MOD_EV_POTION_ADDED && ev->x) {
+            lua_createtable(L, 0, 2);
+            lua_pushinteger(L, ev->y); lua_setfield(L, -2, "amplifier");
+            lua_pushnumber(L, ev->z / 20.0); lua_setfield(L, -2, "seconds");
+            lua_setfield(L, -2, "old");
+        }
+        break;
+    }
+    case MOD_EV_FLYABLE_FALL: set_num("distance", ev->f0); set_num("multiplier", ev->f1); break;
+    case MOD_EV_ADVANCEMENT: if (ev->s0) { lua_pushstring(L, ev->s0); lua_setfield(L, -2, "advancement"); } break;   /* luareg */
+    case MOD_EV_POTION_BREW_PRE: case MOD_EV_POTION_BREW_POST:   /* luareg: the stand's five slots, by place */
+        push_xyz(ev);
+        push_stacks(ev); lua_setfield(L, -2, "stacks");
+        break;
+    case MOD_EV_SPECIAL_SPAWN:
+        set_num("x", ev->d0); set_num("y", ev->d1); set_num("z", ev->d2);
+        set_bool("spawner", ev->i0);
+        if (ev->s0) { lua_pushstring(L, ev->s0); lua_setfield(L, -2, "entity_type"); }
+        break;
+    case MOD_EV_ITEM_TOOLTIP:
+        if (ev->nstacks) { push_stack(&ev->stacks[0], -1); lua_setfield(L, -2, "stack"); }
+        set_bool("advanced", ev->i0);
+        lua_createtable(L, ev->nlines, 0);
+        for (int i = 0; i < ev->nlines; i++) { lua_pushstring(L, ev->lines[i] ? ev->lines[i] : ""); lua_rawseti(L, -2, i + 1); }
+        lua_setfield(L, -2, "lines");
+        break;
+    default: break;
+    }
+}
+
+static double get_num(int t, const char *k, double def) {
+    double v = def;
+    lua_getfield(L, t, k);
+    if (lua_isnumber(L, -1)) v = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return v;
+}
+
+static int get_bool(int t, const char *k, int def) {
+    int v = def;
+    lua_getfield(L, t, k);
+    if (!lua_isnil(L, -1)) v = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+    return v;
+}
+
+/* what a listener may change of those events ("rw" in mods.h) */
+static void read_back_more(ModEvent *ev, int t) {
+    switch (ev->type) {
+    case MOD_EV_LIVING_FALL: ev->f0 = (float)get_num(t, "distance", ev->f0); ev->f1 = (float)get_num(t, "multiplier", ev->f1); break;
+    case MOD_EV_POTION_BREW_PRE: case MOD_EV_POTION_BREW_POST:   /* luareg: setItem(i, stack), slot by slot */
+        lua_getfield(L, t, "stacks");
+        for (int i = 0; lua_istable(L, -1) && i < ev->nstacks; i++) {
+            lua_rawgeti(L, -1, i + 1);
+            const Item *it = NULL;
+            int count = 0, damage = 0;
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "item");
+                it = lua_isstring(L, -1) ? item_by_name(lua_tostring(L, -1)) : NULL;
+                lua_pop(L, 1);
+                count = (int)tnum(L, lua_gettop(L), "count", 1);
+                damage = (int)tnum(L, lua_gettop(L), "damage", 0);
+            }
+            lua_pop(L, 1);
+            ItemStack *s = &ev->stacks[i];
+            if (!it || it->id <= 0 || count <= 0) { stack_free(s); *s = stack_make(0, 0, 0); continue; }
+            if (s->id == it->id) { s->count = count; s->damage = damage; continue; }   /* its tag kept */
+            stack_free(s);
+            *s = stack_make(it->id, count, damage);
+        }
+        lua_pop(L, 1);
+        break;
+    case MOD_EV_LIVING_DROPS: case MOD_EV_HARVEST_DROPS:
+        read_stacks(ev, t, "drops");
+        if (ev->type == MOD_EV_HARVEST_DROPS) ev->f0 = (float)get_num(t, "chance", ev->f0);
+        break;
+    case MOD_EV_LIVING_XP_DROP: ev->i0 = (int)get_num(t, "xp", ev->i0); break;
+    case MOD_EV_LIVING_HEAL: case MOD_EV_LIVING_DAMAGE: ev->f0 = (float)get_num(t, "amount", ev->f0); break;
+    case MOD_EV_LIVING_KNOCKBACK:
+        ev->f0 = (float)get_num(t, "strength", ev->f0);
+        ev->d0 = get_num(t, "ratio_x", ev->d0);
+        ev->d1 = get_num(t, "ratio_z", ev->d1);
+        break;
+    case MOD_EV_ITEM_EXPIRE: ev->i0 = (int)get_num(t, "extra_life", ev->i0); break;
+    case MOD_EV_BABY_SPAWN: {
+        /* r4: BabyEntitySpawnEvent.setChild - another entity (one the handler spawned: its table or its id), or nil
+         * for none */
+        lua_getfield(L, t, "child");
+        if (lua_isnil(L, -1)) ev->i0 = -1;
+        else if (lua_isnumber(L, -1)) ev->i0 = (int)lua_tonumber(L, -1);
+        else if (lua_istable(L, -1)) ev->i0 = (int)get_num(lua_gettop(L), "id", ev->i0);
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_CHUNK_DATA_LOAD: case MOD_EV_CHUNK_DATA_SAVE: g_cd_root = NULL; break;   /* its proxy is spent */
+    case MOD_EV_MISSING_MAPPINGS: read_missing(ev, t); break;
+    case MOD_EV_BLOCK_CLICK:
+        ev->result = (get_bool(t, "deny_block", ev->result & 1) ? 1 : 0) | (get_bool(t, "deny_item", (ev->result >> 1) & 1) ? 2 : 0);
+        break;
+    case MOD_EV_PLAYER_SLEEP: {
+        lua_getfield(L, t, "result");
+        if (lua_isstring(L, -1)) {
+            const char *s = lua_tostring(L, -1);
+            for (int i = 0; SLEEP_RESULTS[i]; i++) if (!strcmp(SLEEP_RESULTS[i], s)) ev->i0 = i + 1;
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_CROP_GROW_PRE: case MOD_EV_CHECK_SPAWN: case MOD_EV_ALLOW_DESPAWN:
+        ev->i1 = read_result(t, "result", ev->i1);
+        break;
+    case MOD_EV_ENDER_TELEPORT:
+        ev->d0 = get_num(t, "target_x", ev->d0);
+        ev->d1 = get_num(t, "target_y", ev->d1);
+        ev->d2 = get_num(t, "target_z", ev->d2);
+        ev->f0 = (float)get_num(t, "damage", ev->f0);
+        break;
+    case MOD_EV_NOTE_PLAY: ev->i0 = (int)get_num(t, "instrument", ev->i0); ev->i1 = (int)get_num(t, "note", ev->i1); break;
+    case MOD_EV_FOV_UPDATE: ev->f1 = (float)get_num(t, "new_fov", ev->f1); break;
+    case MOD_EV_EXPLOSION_DETONATE: {
+        /* the blocks: a new list as the listener left it; the entities: those still in its list, in their order */
+        lua_getfield(L, t, "blocks");
+        if (lua_istable(L, -1)) {
+            int n = (int)lua_objlen(L, -1), k = 0;
+            int *out = n > 0 ? xmalloc(sizeof(int) * 3 * (size_t)n) : NULL;
+            for (int i = 1; i <= n; i++) {
+                lua_rawgeti(L, -1, i);
+                if (lua_istable(L, -1)) {
+                    for (int c = 0; c < 3; c++) { lua_rawgeti(L, -1, c + 1); out[k * 3 + c] = (int)lua_tonumber(L, -1); lua_pop(L, 1); }
+                    k++;
+                }
+                lua_pop(L, 1);
+            }
+            free(ev->list);
+            ev->list = out;
+            ev->nlist = k * 3;
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, t, "entities");
+        if (lua_istable(L, -1)) {
+            int n = (int)lua_objlen(L, -1), k = 0;
+            for (int j = 0; j < ev->nents; j++) {
+                int keep = 0;
+                for (int i = 1; i <= n && !keep; i++) {
+                    lua_rawgeti(L, -1, i);
+                    if (lua_istable(L, -1)) { lua_getfield(L, -1, "id"); keep = lua_tonumber(L, -1) == ev->ents[j]->id; lua_pop(L, 1); }
+                    lua_pop(L, 1);
+                }
+                if (keep) ev->ents[k++] = ev->ents[j];
+            }
+            ev->nents = k;
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_USE_HOE: { int r = read_result(t, "result", 0); ev->i0 = r; break; }
+    case MOD_EV_ARROW_NOCK: ev->i2 = read_result(t, "result", ev->i2); break;
+    case MOD_EV_ARROW_LOOSE: ev->i0 = (int)get_num(t, "charge", ev->i0); break;
+    case MOD_EV_USE_ITEM_START: case MOD_EV_USE_ITEM_TICK: case MOD_EV_USE_ITEM_STOP:
+        ev->i0 = (int)get_num(t, "duration", ev->i0);
+        break;
+    case MOD_EV_USE_ITEM_FINISH: {
+        lua_getfield(L, t, "result");
+        if (lua_istable(L, -1) && ev->nstacks > 1) {
+            lua_getfield(L, -1, "item");
+            const Item *it = lua_isstring(L, -1) ? item_by_name(lua_tostring(L, -1)) : NULL;
+            lua_pop(L, 1);
+            int top = lua_gettop(L);
+            int count = (int)tnum(L, top, "count", 1), damage = (int)tnum(L, top, "damage", 0);
+            if (!it || it->id != ev->stacks[1].id || count != ev->stacks[1].count || damage != ev->stacks[1].damage) {
+                stack_free(&ev->stacks[1]);
+                ev->stacks[1] = it && count > 0 ? stack_make(it->id, count, damage) : stack_make(0, 0, 0);
+            }
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_CRITICAL_HIT: ev->i1 = read_result(t, "result", ev->i1); ev->f0 = (float)get_num(t, "modifier", ev->f0); break;
+    case MOD_EV_SLEEP_TIME_CHECK: case MOD_EV_SLEEP_LOCATION_CHECK: ev->i1 = read_result(t, "result", ev->i1); break;
+    case MOD_EV_LOOTING_LEVEL: ev->i0 = (int)get_num(t, "level", ev->i0); break;
+    case MOD_EV_ANVIL_UPDATE: {
+        ev->i0 = (int)get_num(t, "cost", ev->i0);
+        ev->i1 = (int)get_num(t, "material_cost", ev->i1);
+        lua_getfield(L, t, "output");
+        if (lua_istable(L, -1) && ev->nstacks > 2) {
+            lua_getfield(L, -1, "item");
+            const Item *it = lua_isstring(L, -1) ? item_by_name(lua_tostring(L, -1)) : NULL;
+            lua_pop(L, 1);
+            int top = lua_gettop(L);
+            int count = (int)tnum(L, top, "count", 1), damage = (int)tnum(L, top, "damage", 0);
+            stack_free(&ev->stacks[2]);
+            ev->stacks[2] = it && count > 0 ? stack_make(it->id, count, damage) : stack_make(0, 0, 0);
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_ANVIL_REPAIR: ev->f0 = (float)get_num(t, "break_chance", ev->f0); break;
+    case MOD_EV_BREAK_SPEED: ev->f1 = (float)get_num(t, "new_speed", ev->f1); break;
+    case MOD_EV_HARVEST_CHECK: ev->i1 = get_bool(t, "can_harvest", ev->i1); break;
+    case MOD_EV_POTION_APPLICABLE: ev->i1 = read_result(t, "result", ev->i1); break;
+    case MOD_EV_BONEMEAL: ev->i1 = read_result(t, "result", ev->i1); break;
+    case MOD_EV_FILL_BUCKET: {
+        ev->i1 = read_result(t, "result", 0);
+        lua_getfield(L, t, "filled");
+        if (lua_isstring(L, -1) && ev->nstacks > 1) {
+            const Item *it = item_by_name(lua_tostring(L, -1));
+            stack_free(&ev->stacks[1]);
+            ev->stacks[1] = it ? stack_make(it->id, 1, 0) : stack_make(0, 0, 0);
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_ITEM_FISHED: ev->i0 = (int)get_num(t, "rod_damage", ev->i0); break;
+    case MOD_EV_PLAY_SOUND: case MOD_EV_LOOT_TABLE_LOAD: {
+        lua_getfield(L, t, ev->type == MOD_EV_PLAY_SOUND ? "sound" : "json");
+        if (lua_isstring(L, -1)) {
+            const char *s = lua_tostring(L, -1), *was = ev->replacement ? ev->replacement : ev->s1;
+            if (!was || strcmp(s, was)) { free(ev->replacement); ev->replacement = xstrdup(s); }
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    case MOD_EV_ITEM_TOOLTIP: {
+        lua_getfield(L, t, "lines");
+        if (lua_istable(L, -1)) {
+            int n = (int)lua_objlen(L, -1), k = 0;
+            char **out = n > 0 ? xmalloc(sizeof(char *) * (size_t)n) : NULL;
+            for (int i = 1; i <= n; i++) {
+                lua_rawgeti(L, -1, i);
+                if (lua_isstring(L, -1)) out[k++] = xstrdup(lua_tostring(L, -1));
+                lua_pop(L, 1);
+            }
+            mods_event_lines_set(ev, out, k);
+        }
+        lua_pop(L, 1);
+        break;
+    }
+    default: break;
+    }
+}
 
 static void push_event(ModEvent *ev) {
     lua_createtable(L, 0, 10);
@@ -2039,7 +2957,9 @@ static void push_event(ModEvent *ev) {
         lua_pushstring(L, ev->s0 ? ev->s0 : "");
         lua_setfield(L, -2, "world");
         break;
-    default: break;
+    default:
+        if (ev->type >= MOD_EV_FIRST_GATED) push_event_more(ev);
+        break;
     }
     /* the entity an event is about, and where: every event that has them */
     if (ev->entity) {
@@ -2061,6 +2981,7 @@ static void read_back(ModEvent *ev, int t) {
     lua_getfield(L, t, "cancelled");
     if (ev->cancellable) ev->cancelled = lua_toboolean(L, -1) ? 1 : 0;
     lua_pop(L, 1);
+    if (ev->type >= MOD_EV_FIRST_GATED) read_back_more(ev, t);
     if (ev->type == MOD_EV_ENTITY_HURT) {
         /* LivingHurtEvent.setAmount */
         lua_getfield(L, t, "amount");
@@ -2090,9 +3011,9 @@ void modlua_dispatch(void *ctx, ModEvent *ev) {
     if (!lua_istable(L, -1)) { lua_pop(L, 2); return; }
     lua_getfield(L, -1, "mod");
     mod = lua_tostring(L, -1);
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod ? mod : "");
+    mod_enter(mod ? mod : "");
     lua_pop(L, 1);
-    if (mod_is_broken(g_cur_mod)) { lua_pop(L, 2); g_cur_mod[0] = 0; return; }
+    if (mod_is_broken(g_cur_mod)) { lua_pop(L, 2); mod_leave(); return; }
 
     g_cur_world = ev->w ? ev->w : ev->entity ? ev->entity->world : NULL;
     lua_getfield(L, -1, "fn");
@@ -2102,7 +3023,7 @@ void modlua_dispatch(void *ctx, ModEvent *ev) {
     if (protected_call(1, 0, g_cur_mod)) read_back(ev, -1);
     lua_pop(L, 3);                  /* evcopy, handler entry, handlers */
     g_cur_world = saved;
-    g_cur_mod[0] = 0;
+    mod_leave();
 }
 
 /* A mod screen's on_click, after a slot changed (gui_containers.c: Container.detectAndSendChanges is the same
@@ -2124,9 +3045,10 @@ static void modlua_gui_click_locked(const char *mod_id, const char *gui_name) {
     if (!lua_istable(L, -1)) { lua_pop(L, 2); return; }
     lua_getfield(L, -1, "on_click");
     if (!lua_isfunction(L, -1)) { lua_pop(L, 3); return; }
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod_id);
+    mod_enter(mod_id);
     if (protected_call(0, 0, g_cur_mod)) { /* nothing to read back */ }
     lua_pop(L, 2);
+    mod_leave();
 }
 
 static int modlua_item_use_locked(const char *mod_id, const char *item_name, const char *which,
@@ -2152,7 +3074,7 @@ static int modlua_item_use_locked(const char *mod_id, const char *item_name, con
     if (!lua_istable(L, -1)) { lua_pop(L, 2); return 0; }
     lua_getfield(L, -1, which);
     if (!lua_isfunction(L, -1)) { lua_pop(L, 3); return 0; }
-    snprintf(g_cur_mod, sizeof g_cur_mod, "%s", mod_id);
+    mod_enter(mod_id);
     g_cur_world = w;
     lua_createtable(L, 0, 4);
     lua_pushinteger(L, x); lua_setfield(L, -2, "x");
@@ -2174,14 +3096,131 @@ static int modlua_item_use_locked(const char *mod_id, const char *item_name, con
      * does with a side effect happens twice. */
     lua_pushboolean(L, w ? w->is_remote : 0);
     lua_setfield(L, -2, "remote");
+    /* [luaent] the hand and the stack in it (a reference sc.capabilities and sc.items take: the stack's capabilities) */
+    lua_pushstring(L, g_mods_use_hand ? "off_hand" : "main_hand");
+    lua_setfield(L, -2, "hand");
+    if (player && player->player) { modlua_ent_push_held(player, w, g_mods_use_hand); lua_setfield(L, -2, "stack"); }
     if (protected_call(1, 1, g_cur_mod)) {
         handled = lua_toboolean(L, -1);
         lua_pop(L, 1);
     }
     lua_pop(L, 2);
     g_cur_world = saved;
-    g_cur_mod[0] = 0;
+    mod_leave();
     return handled;
+}
+
+/* r4: Item.getEntityLifespan(stack, world) for a Lua item whose entity_lifespan is a function: called with {stack,
+ * dimension, remote} as EntityItem's constructor asks (an item dropped, thrown or spilled), its number of ticks back */
+int modlua_item_lifespan(const char *mod_id, const char *item_name, const struct ItemStack *s, struct World *w, int *out) {
+    char key[160];
+    int answered = 0;
+    mods_lock();
+    if (!L || mod_is_broken(mod_id)) { mods_unlock(); return 0; }
+    World *saved = g_cur_world;
+    snprintf(key, sizeof key, "%s:%s", mod_id, item_name);
+    reg_get(&K_ITEMS);
+    lua_getfield(L, -1, key);
+    if (!lua_istable(L, -1)) { lua_pop(L, 2); mods_unlock(); return 0; }
+    lua_getfield(L, -1, "entity_lifespan");
+    if (!lua_isfunction(L, -1)) { lua_pop(L, 3); mods_unlock(); return 0; }
+    mod_enter(mod_id);
+    g_cur_world = w;
+    lua_createtable(L, 0, 3);
+    push_stack(s, -1);
+    lua_setfield(L, -2, "stack");
+    lua_pushinteger(L, w ? w->dimension : 0);
+    lua_setfield(L, -2, "dimension");
+    lua_pushboolean(L, w ? w->is_remote : 0);
+    lua_setfield(L, -2, "remote");
+    if (protected_call(1, 1, g_cur_mod)) {
+        if (lua_isnumber(L, -1)) { *out = (int)lua_tonumber(L, -1); answered = 1; }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 2);
+    g_cur_world = saved;
+    mod_leave();
+    mods_unlock();
+    return answered;
+}
+
+/* ---- a Lua mob type's own behaviour ----
+ * Pushes the type's callback `which` and the entity, under the bus lock; 0 (nothing pushed, lock released) when
+ * the type has no such callback or its mod is broken. The caller unlocks after its protected_call. */
+static int entity_cb_begin(const char *mod_id, const char *name, const char *which, Entity *e) {
+    char key[160];
+    mods_lock();
+    if (!L || mod_is_broken(mod_id)) { mods_unlock(); return 0; }
+    snprintf(key, sizeof key, "%s:%s", mod_id, name);
+    reg_get(&K_ENTITIES);
+    lua_getfield(L, -1, key);
+    lua_remove(L, -2);
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); mods_unlock(); return 0; }
+    lua_getfield(L, -1, which);
+    lua_remove(L, -2);
+    if (!lua_isfunction(L, -1)) { lua_pop(L, 1); mods_unlock(); return 0; }
+    mod_enter(mod_id);
+    push_entity(L, e);
+    return 1;
+}
+
+/* EntityLiving.onLivingUpdate's subclass half: after the base type's own tick, every server tick */
+void modlua_entity_tick(const char *mod_id, const char *name, struct Entity *e) {
+    World *saved = g_cur_world;
+    if (!entity_cb_begin(mod_id, name, "on_tick", e)) return;
+    g_cur_world = e->world;
+    protected_call(1, 0, g_cur_mod);
+    g_cur_world = saved;
+    mod_leave();
+    mods_unlock();
+}
+
+/* processInteract: on_interact(entity, player, hand) returning true takes the click (the base's own interaction -
+ * a cow's milking, a saddle - does not happen) */
+int modlua_entity_interact(const char *mod_id, const char *name, struct Entity *e, struct Entity *player, int hand) {
+    World *saved = g_cur_world;
+    int handled = 0;
+    if (!entity_cb_begin(mod_id, name, "on_interact", e)) return 0;
+    g_cur_world = e->world;
+    push_entity(L, player);
+    lua_pushstring(L, hand ? "off_hand" : "main_hand");
+    if (protected_call(3, 1, g_cur_mod)) {
+        handled = lua_toboolean(L, -1);
+        lua_pop(L, 1);
+    }
+    g_cur_world = saved;
+    mod_leave();
+    mods_unlock();
+    return handled;
+}
+
+/* attackEntityFrom: on_hurt(entity, {damage_type, source, immediate}, amount) returns false (no damage, the hit
+ * is refused), a number (super.attackEntityFrom with that amount) or nothing (super's, unchanged) */
+int modlua_entity_hurt(const char *mod_id, const char *name, struct Entity *e, const struct DamageSource *s,
+                       float amount, int *result) {
+    World *saved = g_cur_world;
+    int decided = 0, refused = 0;
+    double n = amount;
+    if (!entity_cb_begin(mod_id, name, "on_hurt", e)) return 0;
+    g_cur_world = e->world;
+    lua_createtable(L, 0, 3);
+    lua_pushstring(L, s && s->name ? s->name : "generic"); lua_setfield(L, -2, "damage_type");
+    if (s && s->source) { push_entity(L, s->source); lua_setfield(L, -2, "source"); }
+    if (s && s->immediate) { push_entity(L, s->immediate); lua_setfield(L, -2, "immediate"); }
+    lua_pushnumber(L, amount);
+    if (protected_call(3, 1, g_cur_mod)) {
+        if (lua_isboolean(L, -1) && !lua_toboolean(L, -1)) refused = 1;
+        else if (lua_isnumber(L, -1)) { n = lua_tonumber(L, -1); decided = 1; }
+        lua_pop(L, 1);
+    }
+    g_cur_world = saved;
+    mod_leave();
+    mods_unlock();
+    if (refused) { *result = 0; return 1; }
+    if (!decided) return 0;
+    /* super.attackEntityFrom: entity_attack_from knows this entity's override is running and goes to vanilla's */
+    *result = entity_attack_from(e, s, (float)n);
+    return 1;
 }
 
 #endif /* SC_HAVE_LUA */

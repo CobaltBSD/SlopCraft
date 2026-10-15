@@ -71,6 +71,7 @@ void models_upload_atlas(int mipmap_levels);
 void models_atlas_no_mipmap(void);                /* setBlurMipmap(false, false) on the atlas (binds it) */
 void models_restore_atlas_filter(void);           /* restoreLastBlurMipmap (binds the atlas) */
 void models_tick_animations(void);
+void models_tick_animations_n(int n);             /* n ticks of it, each sprite uploaded once */
 /* Item model with its "overrides" applied (ItemOverrideList); prop returns the named item property (IItemPropertyGetter)
  * for the stack being drawn, e.g. "pull", "angle", "time". item_props.c provides the getters. */
 typedef float (*ItemPropertyFn)(const char *name, void *ctx);

@@ -28,8 +28,229 @@ void loot_set_world_dir(const char *save_dir) {
     memset(&g_tables, 0, sizeof g_tables);
 }
 
+/* ---- LootTableManager's Gson deserialization: a table that would throw loads as the empty table ----
+ * Every class's deserializer is followed for what it requires (JsonUtils.getString / getFloat / getInt / getBoolean /
+ * getJsonObject / getJsonArray and deserializeClass without a default throw when the member is missing or has the
+ * wrong shape) and for the names it resolves (unknown entry types, functions, conditions, entity properties, items,
+ * enchantments, attribute operations, equipment slots, entity targets, UUIDs and SNBT tags). */
+static int jv_prim(const JVal *v) { return v && (v->type == J_STR || v->type == J_NUM || v->type == J_BOOL); }
+static int jv_number(const JVal *v) { return v && v->type == J_NUM; }
+
+/* new ResourceLocation(s) in the minecraft namespace: the lower-cased path, or NULL for another namespace */
+static const char *rl_minecraft_path(const char *s, char *out, size_t n) {
+    const char *c = strchr(s, ':');
+    if (c) {
+        if (c - s != 9 && c != s) return NULL;
+        for (int i = 0; i < 9 && c - s == 9; i++) if ((s[i] | 32) != "minecraft"[i]) return NULL;
+        s = c + 1;
+    }
+    size_t k = 0;
+    for (; s[k] && k + 1 < n; k++) out[k] = (char)(s[k] >= 'A' && s[k] <= 'Z' ? s[k] + 32 : s[k]);
+    out[k] = 0;
+    return out;
+}
+
+/* JsonPrimitive.getAsString of a number keeps its text; of a boolean, "true" / "false" */
+static const char *jv_string(const JVal *v, char *buf, size_t n) {
+    if (!jv_prim(v)) return NULL;
+    if (v->type == J_STR) return v->str;
+    if (v->type == J_BOOL) return v->boolean ? "true" : "false";
+    if (v->str) return v->str;
+    snprintf(buf, n, "%.17g", v->num);
+    return buf;
+}
+
+/* JsonPrimitive.getAsBoolean: a boolean, else Boolean.parseBoolean(getAsString()) */
+static int jv_boolean(const JVal *v) {
+    if (!v) return 0;
+    if (v->type == J_BOOL) return v->boolean;
+    if (v->type == J_STR && v->str) {
+        const char *t = "true";
+        int i = 0;
+        for (; v->str[i] && t[i] && (v->str[i] | 32) == t[i]; i++) {}
+        return i == 4 && !v->str[4];
+    }
+    return 0;
+}
+
+static int lv_range(const JVal *v) {   /* RandomValueRange.Serializer */
+    if (jv_number(v)) return 1;
+    return v && v->type == J_OBJ && jv_number(json_get(v, "min")) && jv_number(json_get(v, "max"));
+}
+
+static int lv_optional_int(const JVal *o, const char *k) { const JVal *v = json_get(o, k); return !v || jv_number(v); }
+static int lv_optional_bool(const JVal *o, const char *k) { const JVal *v = json_get(o, k); return !v || jv_prim(v); }
+
+static int lv_target(const JVal *v) {   /* LootContext.EntityTarget: nextString, then fromString */
+    if (!v || !(v->type == J_STR || v->type == J_NUM)) return 0;
+    char b[40];
+    const char *s = jv_string(v, b, sizeof b);
+    return !strcmp(s, "this") || !strcmp(s, "killer") || !strcmp(s, "killer_player");
+}
+
+static int lv_conditions(const JVal *list);
+
+static int lv_condition(const JVal *c) {
+    char b[64], nb[128];
+    if (!c || c->type != J_OBJ) return 0;
+    const char *name = jv_string(json_get(c, "condition"), b, sizeof b);
+    if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
+    if (!strcmp(name, "random_chance")) return jv_number(json_get(c, "chance"));
+    if (!strcmp(name, "random_chance_with_looting"))
+        return jv_number(json_get(c, "chance")) && jv_number(json_get(c, "looting_multiplier"));
+    if (!strcmp(name, "killed_by_player")) return lv_optional_bool(c, "inverse");
+    if (!strcmp(name, "entity_properties")) {
+        const JVal *p = json_get(c, "properties");
+        if (!p || p->type != J_OBJ) return 0;
+        for (int i = 0; i < p->count; i++) {
+            char pn[64];
+            const char *k = rl_minecraft_path(p->keys[i], pn, sizeof pn);
+            if (!k || strcmp(k, "on_fire") || !jv_prim(p->items[i])) return 0;
+        }
+        return lv_target(json_get(c, "entity"));
+    }
+    if (!strcmp(name, "entity_scores")) {
+        const JVal *s = json_get(c, "scores");
+        if (!s || s->type != J_OBJ) return 0;
+        for (int i = 0; i < s->count; i++) if (!lv_range(s->items[i])) return 0;
+        return lv_target(json_get(c, "entity"));
+    }
+    return 0;   /* "Unknown condition" */
+}
+
+static int lv_conditions(const JVal *list) {
+    if (!list) return 1;
+    if (list->type != J_ARR) return 0;
+    for (int i = 0; i < list->count; i++) if (!lv_condition(list->items[i])) return 0;
+    return 1;
+}
+
+static int attr_operation(const char *s);
+static int equipment_slot_from_string(const char *s);
+static int ench_id_by_name(const char *name);
+Nbt *commands_parse_snbt(const char *text, char *err, int errlen);   /* commands.c: JsonToNBT.getTagFromJson */
+
+static int lv_function(const JVal *f) {
+    char b[64], nb[128];
+    if (!f || f->type != J_OBJ) return 0;
+    const char *name = jv_string(json_get(f, "function"), b, sizeof b);
+    if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return 0;
+    if (!lv_conditions(json_get(f, "conditions"))) return 0;
+    if (!strcmp(name, "set_count") || !strcmp(name, "looting_enchant"))
+        return lv_range(json_get(f, "count")) && lv_optional_int(f, "limit");
+    if (!strcmp(name, "set_data")) return lv_range(json_get(f, "data"));
+    if (!strcmp(name, "set_damage")) return lv_range(json_get(f, "damage"));
+    if (!strcmp(name, "enchant_with_levels")) return lv_range(json_get(f, "levels")) && lv_optional_bool(f, "treasure");
+    if (!strcmp(name, "furnace_smelt")) return 1;
+    if (!strcmp(name, "enchant_randomly")) {
+        const JVal *l = json_get(f, "enchantments");
+        if (!l) return 1;
+        if (l->type != J_ARR) return 0;
+        for (int i = 0; i < l->count; i++) {
+            char eb[40];
+            const char *e = jv_string(l->items[i], eb, sizeof eb);
+            if (!e || ench_id_by_name(e) < 0) return 0;   /* "Unknown enchantment" */
+        }
+        return 1;
+    }
+    if (!strcmp(name, "set_nbt")) {
+        char tb[40];
+        const char *t = jv_string(json_get(f, "tag"), tb, sizeof tb);
+        Nbt *n = t ? commands_parse_snbt(t, NULL, 0) : NULL;
+        if (!n) return 0;
+        nbt_free(n);
+        return 1;
+    }
+    if (!strcmp(name, "set_attributes")) {
+        const JVal *mods = json_get(f, "modifiers");
+        if (!mods || mods->type != J_ARR || mods->count == 0) return 0;
+        for (int i = 0; i < mods->count; i++) {
+            const JVal *m = mods->items[i];
+            char x1[40], x2[40], x3[40], x4[40];
+            if (!m || m->type != J_OBJ || !jv_string(json_get(m, "name"), x1, sizeof x1) ||
+                !jv_string(json_get(m, "attribute"), x2, sizeof x2)) return 0;
+            const char *op = jv_string(json_get(m, "operation"), x3, sizeof x3);
+            if (!op || attr_operation(op) < 0 || !lv_range(json_get(m, "amount"))) return 0;
+            const JVal *slot = json_get(m, "slot");
+            if (slot && slot->type == J_STR) {
+                if (equipment_slot_from_string(slot->str) < 0) return 0;
+            } else if (slot && slot->type == J_ARR && slot->count > 0) {
+                for (int k = 0; k < slot->count; k++) {
+                    const char *s = jv_string(slot->items[k], x4, sizeof x4);
+                    if (!s || equipment_slot_from_string(s) < 0) return 0;
+                }
+            } else {
+                return 0;
+            }
+            const JVal *id = json_get(m, "id");
+            int64_t most, least;
+            if (id && (!jv_string(id, x4, sizeof x4) || !uuid_from_string(jv_string(id, x4, sizeof x4), &most, &least))) return 0;
+        }
+        return 1;
+    }
+    return 0;   /* "Unknown function" */
+}
+
+static int lv_entry(const JVal *e) {
+    char b[64];
+    if (!e || e->type != J_OBJ) return 0;
+    const char *type = jv_string(json_get(e, "type"), b, sizeof b);
+    if (!type || !lv_optional_int(e, "weight") || !lv_optional_int(e, "quality")) return 0;
+    const JVal *conds = json_get(e, "conditions");
+    if (conds && !lv_conditions(conds)) return 0;
+    if (!strcmp(type, "item")) {
+        char nb[160];
+        const char *n = jv_string(json_get(e, "name"), nb, sizeof nb);
+        if (!n || !item_by_name(n)) return 0;   /* JsonUtils.getItem */
+        const JVal *fns = json_get(e, "functions");
+        if (!fns) return 1;
+        if (fns->type != J_ARR) return 0;
+        for (int i = 0; i < fns->count; i++) if (!lv_function(fns->items[i])) return 0;
+        return 1;
+    }
+    if (!strcmp(type, "loot_table")) return jv_string(json_get(e, "name"), b, sizeof b) != NULL;
+    return !strcmp(type, "empty");   /* "Unknown loot entry type" */
+}
+
+static int loot_table_valid(const JVal *t) {
+    if (!t || t->type != J_OBJ) return 0;
+    const JVal *pools = json_get(t, "pools");
+    if (!pools) return 1;
+    if (pools->type != J_ARR) return 0;
+    for (int p = 0; p < pools->count; p++) {
+        const JVal *pool = pools->items[p];
+        if (!pool || pool->type != J_OBJ || !lv_conditions(json_get(pool, "conditions"))) return 0;
+        const JVal *entries = json_get(pool, "entries");
+        if (!entries || entries->type != J_ARR || !lv_range(json_get(pool, "rolls"))) return 0;
+        const JVal *bonus = json_get(pool, "bonus_rolls");
+        if (bonus && !lv_range(bonus)) return 0;
+        for (int i = 0; i < entries->count; i++) if (!lv_entry(entries->items[i])) return 0;
+    }
+    return 1;
+}
+
+/* JsonUtils.gsonDeserialize(GSON_INSTANCE, text, LootTable.class): a strict Gson read, then the deserializers.
+ * *none is set for a document with no value (deserialized as null: the next source is asked); NULL otherwise means
+ * a table that failed to load. */
+static JVal *loot_table_parse(const char *text, const char *name, const char *from, int *none) {
+    char err[256];
+    JVal *j = json_parse_gson(text, 0, err, sizeof err);
+    *none = j && j->type == J_NULL;
+    if (*none) { json_free(j); return NULL; }
+    if (!j || !loot_table_valid(j)) {
+        log_warn("Couldn't load loot table %s from %s%s%s", name, from, j ? "" : ": ", j ? "" : err);
+        json_free(j);
+        return NULL;
+    }
+    return j;
+}
+/* Forge's LootTableLoadEvent for a built-in table (mods.c sets it; NULL without mods): 0 cancelled, *replacement the
+ * table's JSON as the listeners left it (malloc'd) */
+int (*g_loot_table_hook)(const char *name, const char *json, char **replacement);
+
 /* LootTableManager.Loader.load: a name with a period is the empty table; <world>/data/loot_tables/<namespace>/<path>.json
- * first (an unreadable file is the empty table), then the built-in /assets/<namespace>/loot_tables/<path>.json. */
+ * first (one that does not deserialize is the empty table; one with no value at all falls through), then the
+ * built-in /assets/<namespace>/loot_tables/<path>.json, else the empty table. */
 static JVal *load_table(const char *name) {
     if (!name) return NULL;
     JVal *j = strmap_get(&g_tables, name);
@@ -48,19 +269,45 @@ static JVal *load_table(const char *name) {
         snprintf(file, sizeof file, "%s/%s/%s.json", g_world_tables, ns, path);
         data = file_read(file, &len);
         if (data) {
-            j = json_parse((const char *)data);
+            int none;
+            j = loot_table_parse((const char *)data, name, file, &none);
             free(data);
-            if (!j) log_warn("Couldn't load loot table %s from %s", name, file);
-            strmap_put(&g_tables, name, j ? j : &g_empty_table);
-            return j;
+            if (!none) {
+                strmap_put(&g_tables, name, j ? j : &g_empty_table);
+                return j;
+            }
         }
     }
     char file[256];
     snprintf(file, sizeof file, "loot_tables/%s.json", path);
     data = assets_load(ns, file, &len);
-    if (!data) { log_warn("Couldn't find resource table %s", name); strmap_put(&g_tables, name, &g_empty_table); return NULL; }
-    j = json_parse((const char *)data);
-    free(data);
+    int none = 1;
+    if (data) {
+        char from[400];
+        snprintf(from, sizeof from, "/assets/%s/%s", ns, file);
+        j = loot_table_parse((const char *)data, name, from, &none);
+        if (j && g_loot_table_hook) {
+            /* ForgeHooks.loadLootTable: a built-in table (not a world's own) that loaded goes through
+             * LootTableLoadEvent, whose listeners may add pools, take some away or replace it; cancelled, it is the
+             * empty table */
+            char full[160], *other = NULL;
+            snprintf(full, sizeof full, "%s:%s", ns, path);
+            uint8_t *text = xmalloc(len + 1);
+            memcpy(text, data, len);
+            text[len] = 0;
+            int ok = g_loot_table_hook(full, (const char *)text, &other);
+            free(text);
+            if (!ok) { json_free(j); j = NULL; }
+            else if (other) {
+                int none2;
+                json_free(j);
+                j = loot_table_parse(other, name, from, &none2);
+            }
+            free(other);
+        }
+        free(data);
+    }
+    if (none) { log_warn("Couldn't find resource table %s", name); j = NULL; }
     strmap_put(&g_tables, name, j ? j : &g_empty_table);
     return j;
 }
@@ -95,10 +342,11 @@ static int killer_looting(const LootCtx *ctx) {
 }
 
 static int test_condition(const JVal *c, JRandom *rand, const LootCtx *ctx) {
-    const char *cond = json_str(c, "condition", "");
-    if (!strncmp(cond, "minecraft:", 10)) cond += 10;
+    char cb[64], cn[128];
+    const char *cond = rl_minecraft_path(jv_string(json_get(c, "condition"), cb, sizeof cb), cn, sizeof cn);
+    if (!cond) return 0;
     if (!strcmp(cond, "killed_by_player")) {
-        int inverse = json_bool(c, "inverse", 0);
+        int inverse = jv_boolean(json_get(c, "inverse"));
         return (ctx->killer_player != NULL) != inverse;
     }
     if (!strcmp(cond, "random_chance")) return jr_next_float(rand) < (float)json_num(c, "chance", 0.0);
@@ -110,8 +358,10 @@ static int test_condition(const JVal *c, JRandom *rand, const LootCtx *ctx) {
         JVal *props = json_get(c, "properties");
         if (props && props->type == J_OBJ) {
             for (int i = 0; i < props->count; i++) {
-                if (!strcmp(props->keys[i], "on_fire")) {
-                    int want = props->items[i]->boolean;
+                char pn[64];
+                const char *k = rl_minecraft_path(props->keys[i], pn, sizeof pn);
+                if (k && !strcmp(k, "on_fire")) {
+                    int want = jv_boolean(props->items[i]);
                     if (entity_is_burning(e) != want) return 0;
                 }
             }
@@ -145,94 +395,8 @@ static int test_all(const JVal *list, JRandom *rand, const LootCtx *ctx) {
     return 1;
 }
 
-/* ---- minimal SNBT (set_nbt tags like {Potion:"minecraft:water"} or {BlockEntityTag:{...}}) ---- */
-static const char *snbt_ws(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++; return p; }
-
-static Nbt *snbt_value(const char **pp, const char *name);
-
-static Nbt *snbt_compound(const char **pp, const char *name) {
-    const char *p = snbt_ws(*pp);
-    if (*p != '{') return NULL;
-    p++;
-    Nbt *c = nbt_new(TAG_COMPOUND, name);
-    for (;;) {
-        p = snbt_ws(p);
-        if (*p == '}') { p++; break; }
-        char key[128]; int k = 0;
-        if (*p == '"') { p++; while (*p && *p != '"' && k < 127) key[k++] = *p++; if (*p == '"') p++; }
-        else while (*p && *p != ':' && *p != ' ' && k < 127) key[k++] = *p++;
-        key[k] = 0;
-        p = snbt_ws(p);
-        if (*p != ':') break;
-        p++;
-        Nbt *v = snbt_value(&p, key);
-        if (!v) break;
-        nbt_add(c, v);
-        p = snbt_ws(p);
-        if (*p == ',') p++;
-    }
-    *pp = p;
-    return c;
-}
-
-static Nbt *snbt_value(const char **pp, const char *name) {
-    const char *p = snbt_ws(*pp);
-    if (*p == '{') { Nbt *c = snbt_compound(&p, name); *pp = p; return c; }
-    if (*p == '[') {
-        p++;
-        Nbt *l = nbt_new(TAG_LIST, name);
-        for (;;) {
-            p = snbt_ws(p);
-            if (*p == ']') { p++; break; }
-            Nbt *v = snbt_value(&p, NULL);
-            if (!v) break;
-            nbt_add(l, v);
-            p = snbt_ws(p);
-            if (*p == ',') p++;
-        }
-        *pp = p;
-        return l;
-    }
-    if (*p == '"') {
-        p++;
-        char buf[512]; int k = 0;
-        while (*p && *p != '"' && k < 511) { if (*p == '\\' && p[1]) p++; buf[k++] = *p++; }
-        buf[k] = 0;
-        if (*p == '"') p++;
-        *pp = p;
-        Nbt *s = nbt_new(TAG_STRING, name);
-        free(s->str);
-        s->str = xstrdup(buf);
-        return s;
-    }
-    char buf[128]; int k = 0;
-    while (*p && *p != ',' && *p != '}' && *p != ']' && k < 127) buf[k++] = *p++;
-    while (k > 0 && buf[k - 1] == ' ') k--;
-    buf[k] = 0;
-    *pp = p;
-    char suffix = k > 0 ? buf[k - 1] : 0;
-    if (suffix == 'b' || suffix == 'B') { buf[k - 1] = 0; Nbt *n = nbt_new(TAG_BYTE, name); n->v.i = atoi(buf); return n; }
-    if (suffix == 's' || suffix == 'S') { buf[k - 1] = 0; Nbt *n = nbt_new(TAG_SHORT, name); n->v.i = atoi(buf); return n; }
-    if (suffix == 'L' || suffix == 'l') { buf[k - 1] = 0; Nbt *n = nbt_new(TAG_LONG, name); n->v.i = atoll(buf); return n; }
-    if (suffix == 'f' || suffix == 'F') { buf[k - 1] = 0; Nbt *n = nbt_new(TAG_FLOAT, name); n->v.d = atof(buf); return n; }
-    if (suffix == 'd' || suffix == 'D') { buf[k - 1] = 0; Nbt *n = nbt_new(TAG_DOUBLE, name); n->v.d = atof(buf); return n; }
-    if (!strcmp(buf, "true") || !strcmp(buf, "false")) { Nbt *n = nbt_new(TAG_BYTE, name); n->v.i = buf[0] == 't'; return n; }
-    if (strchr(buf, '.')) { Nbt *n = nbt_new(TAG_DOUBLE, name); n->v.d = atof(buf); return n; }
-    int numeric = k > 0;
-    for (int i = 0; i < k; i++) if (!((buf[i] >= '0' && buf[i] <= '9') || (i == 0 && buf[i] == '-'))) numeric = 0;
-    if (numeric) { Nbt *n = nbt_new(TAG_INT, name); n->v.i = atoi(buf); return n; }
-    Nbt *s = nbt_new(TAG_STRING, name);
-    free(s->str);
-    s->str = xstrdup(buf);
-    return s;
-}
-
-/* JsonToNBT.getTagFromJson for command arguments (/summon, /give data tags); NULL unless a compound */
-Nbt *nbt_parse_snbt(const char *s) {
-    const char *p = snbt_ws(s);
-    if (*p != '{') return NULL;
-    return snbt_compound(&p, "");
-}
+/* JsonToNBT.getTagFromJson (commands.c) for the tags the engine reads outside commands: an advancement's NBTPredicate */
+Nbt *nbt_parse_snbt(const char *s) { return s ? commands_parse_snbt(s, NULL, 0) : NULL; }
 
 int stack_is_damageable(const ItemStack *s);   /* item.c */
 
@@ -250,9 +414,12 @@ static void nbt_merge_into(Nbt *dst, Nbt *src) {
     nbt_free(src);
 }
 
+/* Enchantment.REGISTRY.getObject(new ResourceLocation(name)) */
 static int ench_id_by_name(const char *name) {
-    if (!name) return -1;
-    if (!strncmp(name, "minecraft:", 10)) name += 10;
+    char nb[96];
+    int mod = name ? ench_lookup(name) : -1;   /* a mod's "mod:name" */
+    if (mod >= 0) return mod;
+    if (!name || !(name = rl_minecraft_path(name, nb, sizeof nb))) return -1;
     for (int i = 0; i < ench_count(); i++) {
         int id = ench_id_at(i);
         if (!strcmp(ench_registry_name(id), name)) return id;
@@ -266,7 +433,8 @@ static void enchant_randomly(const JVal *f, ItemStack *st, JRandom *rand) {
     const JVal *list = json_get(f, "enchantments");
     if (list && list->type == J_ARR && list->count > 0) {
         for (int i = 0; i < list->count && n < 64; i++) {
-            int id = list->items[i] && list->items[i]->type == J_STR ? ench_id_by_name(list->items[i]->str) : -1;
+            char eb[40];
+            int id = ench_id_by_name(jv_string(list->items[i], eb, sizeof eb));
             if (id >= 0) ids[n++] = id;
         }
         if (n == 0) return;
@@ -306,25 +474,33 @@ static int equipment_slot_from_string(const char *s) {
  * loot Random), then random.nextInt(slots.length) for the slot and amount.generateFloat(random); appended to the
  * stack's AttributeModifiers list by ItemStack.addAttributeModifier (Name, Amount, Operation, UUIDMost / UUIDLeast,
  * AttributeName, Slot). A malformed modifier makes vanilla reject the whole table; here the function is skipped. */
+/* JsonUtils.getString of member k (a number's text, "true" / "false"), in one of four rotating buffers */
+static const char *jget_str(const JVal *o, const char *k) {
+    static char bufs[4][48];
+    static int n;
+    n = (n + 1) & 3;
+    return jv_string(json_get(o, k), bufs[n], sizeof bufs[n]);
+}
+
 static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
     const JVal *mods = json_get(f, "modifiers");
     if (!mods || mods->type != J_ARR || mods->count == 0) { log_warn("set_attributes: missing modifiers"); return; }
     for (int i = 0; i < mods->count; i++) {                 /* deserialize everything first */
         const JVal *m = mods->items[i];
         const JVal *slot = m ? json_get(m, "slot") : NULL;
-        int ok = m && m->type == J_OBJ && json_str(m, "name", NULL) && json_str(m, "attribute", NULL) &&
-                 attr_operation(json_str(m, "operation", NULL)) >= 0 && json_get(m, "amount") && slot &&
+        int ok = m && m->type == J_OBJ && jget_str(m, "name") && jget_str(m, "attribute") &&
+                 attr_operation(jget_str(m, "operation")) >= 0 && json_get(m, "amount") && slot &&
                  ((slot->type == J_STR && equipment_slot_from_string(slot->str) >= 0) || (slot->type == J_ARR && slot->count > 0));
         for (int k = 0; ok && slot->type == J_ARR && k < slot->count; k++)
             ok = slot->items[k]->type == J_STR && equipment_slot_from_string(slot->items[k]->str) >= 0;
         int64_t most, least;
-        if (ok && json_get(m, "id") && !uuid_from_string(json_str(m, "id", ""), &most, &least)) ok = 0;
+        if (ok && json_get(m, "id") && !uuid_from_string(jget_str(m, "id"), &most, &least)) ok = 0;
         if (!ok) { log_warn("set_attributes: invalid modifier %d", i); return; }
     }
     for (int i = 0; i < mods->count; i++) {
         const JVal *m = mods->items[i];
         int64_t most, least;
-        if (json_get(m, "id")) uuid_from_string(json_str(m, "id", ""), &most, &least);
+        if (json_get(m, "id")) uuid_from_string(jget_str(m, "id"), &most, &least);
         else living_random_uuid(&most, &least);
         const JVal *slot = json_get(m, "slot");
         int pick = jr_next_int_n(rand, slot->type == J_STR ? 1 : slot->count);   /* nextInt(1) still draws */
@@ -338,20 +514,21 @@ static void set_attributes(const JVal *f, ItemStack *st, JRandom *rand) {
             list = nbt_add(st->tag, nbt_new(TAG_LIST, "AttributeModifiers"));
         }
         Nbt *c = nbt_new(TAG_COMPOUND, NULL);
-        nbt_set_string(c, "Name", json_str(m, "name", ""));
+        nbt_set_string(c, "Name", jget_str(m, "name"));
         nbt_set_double(c, TAG_DOUBLE, "Amount", (double)amount);
-        nbt_set_int(c, TAG_INT, "Operation", attr_operation(json_str(m, "operation", NULL)));
+        nbt_set_int(c, TAG_INT, "Operation", attr_operation(jget_str(m, "operation")));
         nbt_set_int(c, TAG_LONG, "UUIDMost", most);
         nbt_set_int(c, TAG_LONG, "UUIDLeast", least);
-        nbt_set_string(c, "AttributeName", json_str(m, "attribute", ""));
+        nbt_set_string(c, "AttributeName", jget_str(m, "attribute"));
         nbt_set_string(c, "Slot", slot_name);
         nbt_add(list, c);
     }
 }
 
 static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const LootCtx *ctx) {
-    const char *fn = json_str(f, "function", "");
-    if (!strncmp(fn, "minecraft:", 10)) fn += 10;
+    char fb[64], fnb[128];
+    const char *fn = rl_minecraft_path(jv_string(json_get(f, "function"), fb, sizeof fb), fnb, sizeof fnb);
+    if (!fn) return;
     const Item *it = item_by_id(st->id);
     if (!strcmp(fn, "set_count")) {
         Range r = range_of(json_get(f, "count"), 1.0f);
@@ -363,7 +540,7 @@ static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const Lo
     } else if (!strcmp(fn, "enchant_with_levels")) {
         Range r = range_of(json_get(f, "levels"), 0.0f);
         int levels = range_int(&r, rand);
-        *st = ench_add_random(rand, *st, levels, json_bool(f, "treasure", 0));
+        *st = ench_add_random(rand, *st, levels, jv_boolean(json_get(f, "treasure")));
     } else if (!strcmp(fn, "enchant_randomly")) {
         enchant_randomly(f, st, rand);
     } else if (!strcmp(fn, "set_damage")) {
@@ -391,11 +568,12 @@ static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const Lo
     } else if (!strcmp(fn, "set_attributes")) {
         set_attributes(f, st, rand);
     } else if (!strcmp(fn, "set_nbt")) {
-        const char *tag = json_str(f, "tag", NULL);
-        if (!tag) return;
-        const char *p = tag;
-        Nbt *c = snbt_compound(&p, "tag");
+        char tb[40];
+        const char *tag = jv_string(json_get(f, "tag"), tb, sizeof tb);
+        Nbt *c = tag ? commands_parse_snbt(tag, NULL, 0) : NULL;   /* SetNBT: JsonToNBT.getTagFromJson */
         if (!c) return;
+        free(c->name);
+        c->name = xstrdup("tag");
         if (!st->tag) st->tag = c;
         else nbt_merge_into(st->tag, c);
     }
@@ -404,10 +582,12 @@ static void apply_function(const JVal *f, ItemStack *st, JRandom *rand, const Lo
 static int gen_table(const char *name, JRandom *rand, const LootCtx *ctx, ItemStack *out, int n, int max, int depth);
 
 static int add_entry(const JVal *entry, JRandom *rand, const LootCtx *ctx, ItemStack *out, int n, int max, int depth) {
-    const char *type = json_str(entry, "type", "item");
-    if (!strcmp(type, "empty")) return n;
-    if (!strcmp(type, "loot_table")) return gen_table(json_str(entry, "name", NULL), rand, ctx, out, n, max, depth + 1);
-    const Item *it = item_by_name(json_str(entry, "name", ""));
+    char tb[64], nb[160];
+    const char *type = jv_string(json_get(entry, "type"), tb, sizeof tb);
+    if (!type || !strcmp(type, "empty")) return n;
+    if (!strcmp(type, "loot_table")) return gen_table(jv_string(json_get(entry, "name"), nb, sizeof nb), rand, ctx, out, n, max, depth + 1);
+    const char *iname = jv_string(json_get(entry, "name"), nb, sizeof nb);
+    const Item *it = iname ? item_by_name(iname) : NULL;
     if (!it) return n;
     ItemStack st = stack_make(it->id, 1, 0);
     JVal *fns = json_get(entry, "functions");
@@ -489,6 +669,9 @@ static int gen_table(const char *name, JRandom *rand, const LootCtx *ctx, ItemSt
     g_active_n--;
     return n;
 }
+
+/* 1 when the table loads as a table (not the empty table a missing or malformed one becomes) */
+int loot_table_loads(const char *name) { return load_table(name) != NULL; }
 
 int loot_generate(const char *table, JRandom *rand, const LootCtx *ctx, ItemStack *out, int max) {
     return gen_table(table, rand, ctx, out, 0, max, 0);

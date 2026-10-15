@@ -2,6 +2,7 @@
 #include "player.h"
 #include "world.h"
 #include "blocks_internal.h"
+#include "mods.h"   /* Forge's PlayerSleepInBedEvent / PlayerWakeUpEvent (mods agent) */
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,16 +67,23 @@ void player_open_sign_editor(Entity *e, int x, int y, int z) {
 int server_queue_dimension_change(Entity *e, int dim);   /* server_players.c: 1 when the server took it */
 int sv_entity_change_dimension(Entity *e, int dim);      /* server_players.c: any other entity of a server world */
 
+void pearl_before_change_dimension(Entity *e, int dim);  /* projectiles.c: EntityEnderPearl.changeDimension */
+
 void entity_change_dimension(Entity *e, int dim) {
+    pearl_before_change_dimension(e, dim);
     if (server_queue_dimension_change(e, dim)) return;
     if (sv_entity_change_dimension(e, dim)) return;
     if (g_client_hooks.change_dimension) g_client_hooks.change_dimension(g_client_hooks.ctx, e, dim);
 }
 
+/* [items] Item.rayTrace: five blocks from the eyes in every game mode - Forge's reads REACH_DISTANCE, 5.0 unless a
+ * mod's modifier changes it [fgmisc]; the 4.5 of survival is only PlayerControllerMP's block selection - and
+ * rayTraceBlocks(start, end, useLiquids, !useLiquids, false): without liquids, blocks with no collision box (tall
+ * grass, flowers, torches) are passed through */
 RayHit player_ray_trace_liquid(Entity *e, int stop_on_liquid) {
     Vec3d eye = entity_eye_pos(e, 1.0f), look = entity_look(e, 1.0f);
-    double reach = entity_is_creative(e) ? 5.0 : 4.5;
-    return world_ray_trace(e->world, eye, v3d_add(eye, v3d_scale(look, reach)), stop_on_liquid, 0, 0);
+    double d = e->kind == ENT_PLAYER ? player_reach_distance(e) : 5.0;
+    return world_ray_trace(e->world, eye, v3d_add(eye, v3d_scale(look, d)), stop_on_liquid, !stop_on_liquid, 0);
 }
 
 int world_check_no_entity_collision(World *w, AABB box, Entity *except) {
@@ -115,45 +123,104 @@ static int sleep_enemy(Entity *o, void *player) {
 }
 
 void server_player_slept(Entity *e, int x, int y, int z);   /* server_players.c */
+void player_spawn_shoulder_entities(Entity *player);        /* entity.c: EntityPlayer.spawnShoulderEntities */
 
-/* EntityPlayer.trySleep (single player) */
-int player_try_sleep(Entity *e, int x, int y, int z) {
+/* the bed's EnumFacing (BlockHorizontal.FACING) at x y z; vanilla reads it without checking the block, here a block
+ * that is not a bed reads as south, the facing of a bed's default state */
+static Facing bed_facing_at(World *w, int x, int y, int z) {
+    BState s = world_get_state(w, x, y, z);
+    const Block *bed = block_by_name("bed");
+    return bed && bs_block(s) == bed ? hf_to_face(bs_get(s, &PROP_HFACING)) : FACE_SOUTH;
+}
+
+/* EntityPlayer.bedInRange: within 3 / 2 / 3 of the clicked (head) block, or of the block behind it */
+static int bed_in_range(Entity *e, int x, int y, int z, Facing f) {
+    if (fabs(e->posX - x) <= 3.0 && fabs(e->posY - y) <= 2.0 && fabs(e->posZ - z) <= 3.0) return 1;
+    Facing o = FACE_OPPOSITE[f];
+    int fx = x + FACE_DX[o], fz = z + FACE_DZ[o];
+    return fabs(e->posX - fx) <= 3.0 && fabs(e->posY - y) <= 2.0 && fabs(e->posZ - fz) <= 3.0;
+}
+
+int player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);
+
+/* EntityPlayer.trySleep (the server's; BlockBed.onBlockActivated returns early on a client) */
+int player_try_sleep(Entity *e, int x, int y, int z) { return player_try_sleep_ex(e, x, y, z, -1, 1); }
+
+/* the same with Forge's Block.getBedDirection already asked (facing, -1: read the vanilla bed there) - a Forge mod's
+ * own bed (a sleeping bag) lies the way its block says - and post_event 0 when the caller (the Forge layer's
+ * EntityPlayer.trySleep, which is Forge's own code) has posted PlayerSleepInBedEvent itself */
+int player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event) {
     Player *p = as_player(e);
     if (!p) return 4;
+    /* ForgeEventFactory.onPlayerSleepInBed first: a PlayerSleepInBedEvent listener's SleepResult is the answer */
+    if (!e->world->is_remote && post_event) {
+        int r = mods_event_player_sleep(e, x, y, z);
+        if (r > 0) return r - 1;
+    }
     World *w = e->world;
-    if (p->sleeping || e->health <= 0.0f) return 4;
-    if (w->dimension != 0) return 1;
-    int64_t t = w->info.world_time % 24000;
-    int daytime = w->skylight_subtracted < 4;
-    (void)t;
-    if (daytime) return 2;
-    if (fabs(e->posX - x) > 3.0 || fabs(e->posY - y) > 2.0 || fabs(e->posZ - z) > 3.0) return 3;
-    /* any EntityMob in bed +-8 / +-5 / +-8 whose isPreventingPlayerRest(player) is true (EntityPigZombie: isAngry()) */
-    Entity *near[64];
-    AABB box = aabb(x - 8.0, y - 5.0, z - 8.0, x + 8.0, y + 5.0, z + 8.0);
-    int n = world_entities_in_aabb(w, NULL, box, sleep_enemy, e, near, 64);
-    if (n > 0) return 5;   /* NOT_SAFE */
-    entity_set_position(e, x + 0.5, y + 0.6875, z + 0.5);
-    e->motionX = e->motionY = e->motionZ = 0.0;
+    Facing f = facing >= 2 && facing <= 5 ? (Facing)facing : bed_facing_at(w, x, y, z);
+    if (!w->is_remote) {
+        if (p->sleeping || e->isDead || e->health <= 0.0f) return 4;   /* OTHER_PROBLEM */
+        if (w->dimension != 0) return 1;                               /* !isSurfaceWorld: NOT_POSSIBLE_HERE */
+        /* ForgeEventFactory.fireSleepingTimeCheck: SleepingTimeCheckEvent's ALLOW / DENY, else isDaytime */
+        int tc = mods_event_sleep_check(0, e, x, y, z);
+        if (tc < 0 || (tc == 0 && w->skylight_subtracted < 4)) return 2;   /* NOT_POSSIBLE_NOW */
+        if (!bed_in_range(e, x, y, z, f)) return 3;                    /* TOO_FAR_AWAY */
+        /* any EntityMob in bed +-8 / +-5 / +-8 whose isPreventingPlayerRest(player) is true (EntityPigZombie:
+         * isAngry()) */
+        Entity *near[1];
+        AABB box = aabb(x - 8.0, y - 5.0, z - 8.0, x + 8.0, y + 5.0, z + 8.0);
+        if (world_entities_in_aabb(w, NULL, box, sleep_enemy, e, near, 1) > 0) return 5;   /* NOT_SAFE */
+    }
+    if (e->riding) entity_dismount(e);
+    player_spawn_shoulder_entities(e);
+    entity_set_size(e, 0.2f, 0.2f);
+    /* in a loaded bed the player lies 0.4 towards the head end (setRenderOffsetForSleep is render_player.c's) */
+    if (y >= 0 && y < 256 && world_is_chunk_loaded(w, x >> 4, z >> 4))   /* World.isBlockLoaded */
+        entity_set_position(e, (double)((float)x + (0.5f + (float)FACE_DX[f] * 0.4f)), (double)((float)y + 0.6875f),
+                            (double)((float)z + (0.5f + (float)FACE_DZ[f] * 0.4f)));
+    else
+        entity_set_position(e, (double)((float)x + 0.5f), (double)((float)y + 0.6875f), (double)((float)z + 0.5f));
     p->sleeping = 1;
     p->sleep_timer = 0;
     p->bed_x = x; p->bed_y = y; p->bed_z = z;
-    p->has_spawn = 1;
-    p->spawn_x = x; p->spawn_y = y; p->spawn_z = z;
-    p->spawn_forced = 0;
-    server_player_slept(e, x, y, z);   /* EntityPlayerMP.trySleep's SPacketUseBed and the teleport (server_players.c) */
+    e->motionX = e->motionY = e->motionZ = 0.0;
+    /* updateAllPlayersSleepingFlag: server_all_players_asleep counts the sleepers when it is asked */
+    if (!w->is_remote) server_player_slept(e, x, y, z);   /* EntityPlayerMP.trySleep's SPacketUseBed and teleport */
     return 0;
 }
 
-void player_wake_up(Player *p) {
-    if (!p->sleeping) return;
+/* EntityPlayer.wakeUpPlayer(immediately, updateWorldFlag, setSpawn): Forge's PlayerWakeUpEvent first; full size; if
+ * the bed is still there it is marked unoccupied (flag 4: no re-render) and the player stands at its safe exit (or on
+ * top of it); the sleep timer is 0 when woken immediately, else 100 so the dark overlay fades over ten ticks; setSpawn
+ * makes the bed the spawn point (not forced; setSpawnPoint fires PlayerSetSpawnEvent). updateWorldFlag only
+ * refreshes WorldServer.allPlayersSleeping, which server_all_players_asleep recomputes. */
+void player_wake_up_ex(Player *p, int immediately, int set_spawn) {
+    mods_event_player_wake(&p->e, immediately, 1, set_spawn);
     int ox, oy, oz;
     int bed_get_safe_exit_location(World *w, int x, int y, int z, int tries, int *ox, int *oy, int *oz);
     World *w = p->e.world;
-    if (bed_get_safe_exit_location(w, p->bed_x, p->bed_y, p->bed_z, 0, &ox, &oy, &oz))
-        entity_set_position(&p->e, ox + 0.5, oy + 0.1, oz + 0.5);
-    else
-        entity_set_position(&p->e, p->bed_x + 0.5, p->bed_y + 1.1, p->bed_z + 0.5);
+    entity_set_size(&p->e, 0.6f, 1.8f);
+    const Block *bed = block_by_name("bed");
+    BState s = w ? world_get_state(w, p->bed_x, p->bed_y, p->bed_z) : 0;
+    if (w && bed && bs_block(s) == bed) {
+        world_set_state(w, p->bed_x, p->bed_y, p->bed_z, bs_with(s, &PROP_OCCUPIED, 0), SET_NO_RERENDER);
+        if (!bed_get_safe_exit_location(w, p->bed_x, p->bed_y, p->bed_z, 0, &ox, &oy, &oz)) {
+            ox = p->bed_x; oy = p->bed_y + 1; oz = p->bed_z;
+        }
+        entity_set_position(&p->e, (double)((float)ox + 0.5f), (double)((float)oy + 0.1f), (double)((float)oz + 0.5f));
+    }
     p->sleeping = 0;
-    p->sleep_timer = 0;
+    p->sleep_timer = immediately ? 0 : 100;
+    if (set_spawn && mods_event_player_set_spawn(&p->e, p->bed_x, p->bed_y, p->bed_z, 0, 0)) {
+        p->has_spawn = 1;
+        p->spawn_x = p->bed_x; p->spawn_y = p->bed_y; p->spawn_z = p->bed_z;
+        p->spawn_forced = 0;
+    }
+}
+
+/* wakeUpPlayer(true, true, false): hurt while asleep, the bed gone, a player loaded asleep */
+void player_wake_up(Player *p) {
+    if (!p->sleeping) return;
+    player_wake_up_ex(p, 1, 0);
 }

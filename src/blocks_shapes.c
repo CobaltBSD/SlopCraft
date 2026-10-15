@@ -138,9 +138,14 @@ static int stairs_boxes(BState s, AABB *out) {
     }
     return n;
 }
+/* [blocks] Block.addCollisionBoxToList's isActualState: set by a moving piston block (TileEntityPiston passes true), whose
+ * carried state already holds the connections and stair shape it had where it started. Per thread: the client's world
+ * collides on its own thread. */
+__thread int g_collision_state_is_actual;
+
 static void stairs_add_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out) {
     AABB boxes[3];
-    int n = stairs_boxes(stairs_actual(b, s, w, x, y, z), boxes);
+    int n = stairs_boxes(g_collision_state_is_actual ? s : stairs_actual(b, s, w, x, y, z), boxes);
     for (int i = 0; i < n; i++) block_add_box_if_intersects(x, y, z, mask, out, boxes[i]);
 }
 static FaceShape stairs_face_shape(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
@@ -287,7 +292,7 @@ static AABB fence_bb(const Block *b, BState s, World *w, int x, int y, int z) {
     return aabb((i & 2) ? 0.0 : 0.375, 0, (i & 4) ? 0.0 : 0.375, (i & 8) ? 1.0 : 0.625, 1, (i & 1) ? 1.0 : 0.625);
 }
 static void fence_add_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out) {
-    s = fence_actual(b, s, w, x, y, z);
+    if (!g_collision_state_is_actual) s = fence_actual(b, s, w, x, y, z);
     block_add_box_if_intersects(x, y, z, mask, out, aabb(0.375, 0, 0.375, 0.625, 1.5, 0.625));
     if (bs_get(s, &PROP_NORTH)) block_add_box_if_intersects(x, y, z, mask, out, aabb(0.375, 0, 0, 0.625, 1.5, 0.375));
     if (bs_get(s, &PROP_EAST)) block_add_box_if_intersects(x, y, z, mask, out, aabb(0.625, 0, 0.375, 1, 1.5, 0.625));
@@ -494,7 +499,7 @@ static BState pane_actual(const Block *b, BState s, World *w, int x, int y, int 
 }
 static AABB pane_bb(const Block *b, BState s, World *w, int x, int y, int z) { return PANE_AABB[conn_index(pane_actual(b, s, w, x, y, z))]; }
 static void pane_add_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out) {
-    s = pane_actual(b, s, w, x, y, z);
+    if (!g_collision_state_is_actual) s = pane_actual(b, s, w, x, y, z);
     block_add_box_if_intersects(x, y, z, mask, out, PANE_AABB[0]);
     if (bs_get(s, &PROP_NORTH)) block_add_box_if_intersects(x, y, z, mask, out, PANE_AABB[4]);
     if (bs_get(s, &PROP_SOUTH)) block_add_box_if_intersects(x, y, z, mask, out, PANE_AABB[1]);

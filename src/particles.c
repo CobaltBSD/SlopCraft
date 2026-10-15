@@ -4,10 +4,12 @@
  * (the block/item atlas), each split into a depth-mask-off pass (shouldDisableDepth) and a normal pass, then the
  * "lit" layer 3 particles (explosion.png, sweep.png, footprint.png) like ParticleManager.renderLitParticles.
  *
- * GL 1.1: no lightmap texture unit exists, so Particle.getBrightnessForRender is resolved on the CPU through the
- * current 16x16 lightmap (rw_lightmap_argb) and folded into the vertex colour. */
+ * Particle.getBrightnessForRender is resolved on the CPU through the current 16x16 lightmap (rw_lightmap_argb) and
+ * folded into the vertex colour: vanilla's per-vertex lightmap coordinates sample exactly that texel, and a particle
+ * has no GL lighting for the order of the two products to matter. */
 #include "particles.h"
 #include "render.h"
+#include "render_gl.h"
 #include "render_world.h"
 #include "textures.h"
 #include "model.h"
@@ -16,6 +18,7 @@
 #include "sound.h"
 #include "audio.h"
 #include "util.h"
+#include "ultrafps.h"   /* UltraFPS: particle distance, particle limit, pool trimming */
 #include <stdlib.h>
 #include <string.h>
 
@@ -271,8 +274,9 @@ static Entity *snapshot_entity(const Entity *src, int count) {
     e->custom_name = NULL;
     e->lv = NULL;
     e->riding = NULL;
-    memset(e->passengers, 0, sizeof e->passengers);
+    e->passengers = NULL;   /* a display copy carries no passengers */
     e->passenger_count = 0;
+    e->passenger_cap = 0;
     e->player = NULL;
     e->item = stack_copy(&src->item);
     if (count > 0 && e->kind == ENT_ITEM) e->item.count = count;
@@ -291,10 +295,15 @@ static int ignores_range(int type) {
            type == PT_MOB_APPEARANCE || type == PT_DAMAGE_INDICATOR || type == PT_SWEEP_ATTACK || type == PT_SPIT;
 }
 
-/* RenderGlobal.calculateParticleLevel: "decreased" drops one particle in three, "minimal" drops them all */
-static int particle_level_drops(void) {
+/* RenderGlobal.calculateParticleLevel: "decreased" drops one particle in three, "minimal" drops them all - but for
+ * an always-visible particle (minimise) one in ten under "minimal" is treated as "decreased". Both rolls are the
+ * client World's rand (this.world.rand), as vanilla's are. */
+static int particle_level_drops(World *w, int minimise) {
+    JRandom *r = w ? &w->rand : &prand;
+    prand_init();
     int n = g_options.particles;   /* 0 all, 1 decreased, 2 minimal */
-    if (n == 1 && jr_next_int_n(&prand, 3) == 0) n = 2;
+    if (minimise && n == 2 && jr_next_int_n(r, 10) == 0) n = 1;
+    if (n == 1 && jr_next_int_n(r, 3) == 0) n = 2;
     return n > 1;
 }
 
@@ -492,15 +501,21 @@ void particles_spawn(World *w, int type, double x, double y, double z, double vx
     /* RenderGlobal.spawnParticle0: cull beyond 32 blocks and honour the particles option, unless the type ignores the
      * range or the caller asked for it (ignoreRange: SPacketParticles' long distance flag); ParticleItemPickup is
      * added with addEffect directly, so neither applies to it */
-    int long_distance = (type & PT_FLAG_LONG_DISTANCE) != 0;
-    type &= ~PT_FLAG_LONG_DISTANCE;
-    if (!ignores_range(type) && !long_distance && type != PT_ITEM_TAKE) {
+    int long_distance = (type & PT_FLAG_LONG_DISTANCE) != 0, minimise = (type & PT_FLAG_ALWAYS_VISIBLE) != 0;
+    type &= ~(PT_FLAG_LONG_DISTANCE | PT_FLAG_ALWAYS_VISIBLE);
+    if (type != PT_ITEM_TAKE) {
         double vx0, vy0, vz0;
         if (view_pos(&vx0, &vy0, &vz0)) {
-            double dx = vx0 - x, dy = vy0 - y, dz = vz0 - z;
-            if (dx * dx + dy * dy + dz * dz > 1024.0) return;
+            /* calculateParticleLevel comes first, so its rolls are made whether or not the particle is then kept */
+            int drops = particle_level_drops(w, minimise);
+            if (!ignores_range(type) && !long_distance) {
+                double dx = vx0 - x, dy = vy0 - y, dz = vz0 - z;
+                if (dx * dx + dy * dy + dz * dz > 1024.0) return;
+                if (drops) return;
+                /* UltraFPS "Particle Distance": after vanilla's checks, so its rolls above are made all the same */
+                if (g_ultrafps && dx * dx + dy * dy + dz * dz > ultra_particle_distance_sq()) return;
+            }
         }
-        if (particle_level_drops()) return;
     }
 
     /* the three types whose behaviour is a block/item sprite go through their own constructors */
@@ -1388,7 +1403,8 @@ void particles_tick(World *w) {
         int total[8] = {0}, drop[8];
         for (int i = 0; i < part_count; i++) total[list_of(&parts[i])]++;
         int any = 0;
-        for (int l = 0; l < 8; l++) { drop[l] = total[l] > LIST_CAP ? total[l] - LIST_CAP : 0; any |= drop[l]; }
+        int cap = ultra_particle_limit(LIST_CAP);   /* UltraFPS "Particle Limit"; LIST_CAP otherwise */
+        for (int l = 0; l < 8; l++) { drop[l] = total[l] > cap ? total[l] - cap : 0; any |= drop[l]; }
         if (any) {
             j = 0;
             for (int i = 0; i < part_count; i++) {
@@ -1399,6 +1415,16 @@ void particles_tick(World *w) {
             }
             part_count = j;
         }
+    }
+    /* UltraFPS: the arrays give back what a burst grew them to once it is over (vanilla's ArrayDeques never shrink
+     * either; here it is memory a constrained machine wants back) */
+    if (g_ultrafps && part_cap > 4096 && part_count < part_cap / 4) {
+        part_cap /= 2;
+        parts = xrealloc(parts, sizeof *parts * (size_t)part_cap);
+    }
+    if (g_ultrafps && queue_cap > 4096 && queue_count < queue_cap / 4) {
+        queue_cap /= 2;
+        pqueue = xrealloc(pqueue, sizeof *pqueue * (size_t)queue_cap);
     }
 }
 
@@ -1523,8 +1549,8 @@ static void emit_quad(const Particle *p, const Billboard *bb, float px, float py
     if (p->kind == PK_DIGGING || p->kind == PK_BREAKING) { float t = u0; u0 = u1; u1 = t; }
     const float uv[4][2] = { {u1, v1}, {u1, v0}, {u0, v0}, {u0, v1} };
     for (int i = 0; i < 4; i++) {
-        glTexCoord2f(uv[i][0], uv[i][1]);
-        glVertex3f(px + o[i][0], py + o[i][1], pz + o[i][2]);
+        rb_texcoord2f(uv[i][0], uv[i][1]);
+        rb_vertex3f(px + o[i][0], py + o[i][1], pz + o[i][2]);
     }
 }
 
@@ -1554,9 +1580,9 @@ static void render_lit(World *w, const Particle *p, const Billboard *bb, double 
         uint32_t lm = rw_lightmap_argb(0xF0);
         glColor4f(p->r * (float)(lm >> 16 & 255) / 255.0f, p->g * (float)(lm >> 8 & 255) / 255.0f,
                   p->b * (float)(lm & 255) / 255.0f, 1.0f);
-        glBegin(GL_QUADS);
+        rb_begin(GL_QUADS);
         emit_quad(p, bb, px, py, pz, scale, u0, v0, u1, v1, partial, ys);
-        glEnd();
+        rb_end();
         break;
     }
     case PK_FOOTSTEP: {
@@ -1577,12 +1603,12 @@ static void render_lit(World *w, const Particle *p, const Billboard *bb, double 
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(f13 * lr, f13 * lg, f13 * lb, f7);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0.0f, 1.0f); glVertex3f(px - 0.125f, py, pz + 0.125f);
-        glTexCoord2f(1.0f, 1.0f); glVertex3f(px + 0.125f, py, pz + 0.125f);
-        glTexCoord2f(1.0f, 0.0f); glVertex3f(px + 0.125f, py, pz - 0.125f);
-        glTexCoord2f(0.0f, 0.0f); glVertex3f(px - 0.125f, py, pz - 0.125f);
-        glEnd();
+        rb_begin(GL_QUADS);
+        rb_texcoord2f(0.0f, 1.0f); rb_vertex3f(px - 0.125f, py, pz + 0.125f);
+        rb_texcoord2f(1.0f, 1.0f); rb_vertex3f(px + 0.125f, py, pz + 0.125f);
+        rb_texcoord2f(1.0f, 0.0f); rb_vertex3f(px + 0.125f, py, pz - 0.125f);
+        rb_texcoord2f(0.0f, 0.0f); rb_vertex3f(px - 0.125f, py, pz - 0.125f);
+        rb_end();
         glDisable(GL_BLEND);
         break;
     }
@@ -1677,7 +1703,7 @@ void particles_render(World *w, Player *pl, float partial) {
             if (layer == 0) tex_bind("textures/particle/particles.png");
             else glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
             glColor4f(1, 1, 1, 1);
-            glBegin(GL_QUADS);
+            rb_begin(GL_QUADS);
             for (int i = 0; i < part_count; i++) {
                 const Particle *p = &parts[i];
                 if (p->layer != layer || (p->disable_depth ? 0 : 1) != pass) continue;
@@ -1714,10 +1740,10 @@ void particles_render(World *w, Player *pl, float partial) {
                 brightness(w, p, partial, &lr, &lg, &lb);
                 /* ParticleDigging/Breaking/Barrier always draw opaque */
                 float a = layer == 1 ? 1.0f : alpha_override >= 0.0f ? alpha_override : p->a;
-                glColor4f(p->r * lr, p->g * lg, p->b * lb, a);
+                rb_color4f(p->r * lr, p->g * lg, p->b * lb, a);
                 emit_quad(p, &bb, px, py, pz, scale, u0, v0, u1, v1, partial, 1.0f);
             }
-            glEnd();
+            rb_end();
         }
     }
     glDepthMask(GL_TRUE);
@@ -1728,6 +1754,25 @@ void particles_render(World *w, Player *pl, float partial) {
 /* ------------------------------------------------------------------ test hooks */
 
 /* the live particles followed by the queued ones (index part_count.. = the queue) */
+int particles_spawn_adjusted(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param,
+                             float vel_mul) {
+    int before = queue_count;
+    particles_spawn(w, type, x, y, z, vx, vy, vz, param);
+    if (queue_count <= before) return 0;   /* beyond 32 blocks, or dropped by the particles option */
+    Particle *p = &pqueue[queue_count - 1];
+    /* Particle.multiplyVelocity */
+    p->mx *= (double)vel_mul;
+    p->my = (p->my - (double)0.1f) * (double)vel_mul + (double)0.1f;
+    p->mz *= (double)vel_mul;
+    return 1;
+}
+
+void particles_tint_last(float r, float g, float b) {
+    if (queue_count <= 0) return;
+    Particle *p = &pqueue[queue_count - 1];
+    p->r = r; p->g = g; p->b = b;   /* Particle.setRBGColorF */
+}
+
 int particles_count(void) { return part_count + queue_count; }
 int particles_queued(void) { return queue_count; }
 void particles_debug_motion(int i, double *mx, double *my, double *mz) {

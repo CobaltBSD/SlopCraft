@@ -3,14 +3,48 @@
 #include "entity_internal.h"
 #include "gen.h"
 #include "gen_biome.h"   /* ChunkGenerator.sea_level */
+#include "mods.h"        /* g_mods_possible_creatures_hook */
+#include "mods_reg.h"    /* the Lua mods' biomes and EntityRegistry.addSpawn */
+#include "server.h"      /* g_server: a dedicated server's spawn-monsters / spawn-animals / spawn-npcs */
 
-typedef struct { const char *name; int weight, min, max; } SpawnEntry;
-typedef struct { SpawnEntry e[12]; int n; } SpawnList;
+/* placement: EntitySpawnPlacementRegistry's type when a mod's list gave it (1 in water, 0 on the ground), -1 for the
+ * engine's own table (entity_spawn_placement) */
+typedef struct { const char *name; int weight, min, max, placement; } SpawnEntry;
+#define SPAWN_LIST_MAX 32
+/* source: which List object this is, for canCreatureTypeSpawnHere's list.contains(entry), which compares
+ * Biome.SpawnListEntry objects by identity - every Biome instance (and structure generator) builds its own. A biome
+ * list is its biome id; the structure lists are negative; a mod's list compares by name (its objects are Java's). */
+enum { SRC_FORTRESS = -1, SRC_SWAMP_HUT = -2, SRC_MONUMENT = -3, SRC_MOD = -1000 };
+typedef struct { SpawnEntry e[SPAWN_LIST_MAX]; int n; int source; } SpawnList;
 
 static void add(SpawnList *l, const char *name, int weight, int min, int max) {
-    if (l->n >= 12) return;
+    if (l->n >= SPAWN_LIST_MAX) return;
     l->e[l->n].name = name; l->e[l->n].weight = weight; l->e[l->n].min = min; l->e[l->n].max = max;
+    l->e[l->n].placement = -1;
     l->n++;
+}
+
+int (*g_mods_possible_creatures_hook)(World *w, int what, int cat, int x, int y, int z, ModSpawnEntry *out, int max,
+                                      float *chance);
+
+/* The mod's answer where the mod decides what spawns (mods.h): a dimension of a mod's own chunk generator, or a
+ * biome a mod registered. 1 when out is the mod's list (what 0: WorldServer.getPossibleCreatures, 1: the biome's
+ * Biome.getSpawnableList with *chance its getSpawningChance); 0 leaves the engine's vanilla tables. A vanilla
+ * world without the Forge layer never gets past the first test. */
+static int mod_spawn_list(World *w, int what, int cat, int x, int y, int z, SpawnList *out, float *chance) {
+    if (!g_mods_possible_creatures_hook || !w) return 0;
+    const ChunkGenerator *g = (const ChunkGenerator *)w->generator;
+    if (!(g && g->kind == GEN_MOD) && !gen_biome_is_mod(world_get_biome(w, x, z))) return 0;
+    ModSpawnEntry e[SPAWN_LIST_MAX];
+    int n = g_mods_possible_creatures_hook(w, what, cat, x, y, z, e, SPAWN_LIST_MAX, chance);
+    if (n < 0) return 0;
+    memset(out, 0, sizeof *out);
+    out->source = SRC_MOD;
+    for (int i = 0; i < n && i < SPAWN_LIST_MAX; i++) {
+        add(out, e[i].name, e[i].weight, e[i].min, e[i].max);
+        out->e[out->n - 1].placement = e[i].placement;
+    }
+    return 1;
 }
 static void remove_named(SpawnList *l, const char *name) {
     for (int i = 0; i < l->n; i++)
@@ -19,13 +53,13 @@ static void remove_named(SpawnList *l, const char *name) {
 
 /* Biome constructors: default lists then per-class changes. Mutated biomes (id >= 128) share their parent's class. */
 /* ChunkGenerator*.getPossibleCreatures structure part: swamp huts, ocean monuments and nether fortresses replace the
- * biome's monster list entirely. Vanilla asks each MapGenStructure whether the position is inside one of its
- * components; the generator exposes structs_find_nearest (gen.h), so the test here is "the nearest structure of that
- * kind is close enough to be the one covering this position", using vanilla's own component extents.
- * The nether fortress test is vanilla's: inside a component (isInsideStructure), or inside the start's box
- * (isPositionInStructure) while standing on nether brick. */
-static void structure_monsters(const char *const *names, const int *weights, const int *mins, const int *maxs, int n, SpawnList *out) {
+ * biome's monster list entirely. Which one applies is the generator's question (structs_possible_creatures, gen.h):
+ * the overworld's isSwampHut and, with useMonuments, isPositionInStructure; the Nether's isInsideStructure, or the
+ * fortress's box over nether brick; nothing for the flat, End and debug generators. source names the list, as the
+ * List object vanilla's canCreatureTypeSpawnHere compares with contains(). */
+static void structure_monsters(const char *const *names, const int *weights, const int *mins, const int *maxs, int n, SpawnList *out, int source) {
     memset(out, 0, sizeof *out);
+    out->source = source;
     for (int i = 0; i < n; i++) add(out, names[i], weights[i], mins[i], maxs[i]);
 }
 
@@ -33,31 +67,27 @@ static void structure_monsters(const char *const *names, const int *weights, con
 /* 1 if a structure list was written to out */
 static int structure_spawn_list(World *w, int cat, int x, int y, int z, SpawnList *out) {
     if (cat != CAT_MONSTER) return 0;
-    if (w->dimension == -1) {
+    int which = structs_possible_creatures(w->generator, w, x, y, z);
+    if (which == STRUCT_MOBS_FORTRESS) {
         /* ChunkGeneratorHell.getPossibleCreatures: MapGenNetherBridge.getSpawnList */
-        /* inside a fortress piece, or anywhere in the fortress's overall box when standing on nether brick */
-        if (!structs_inside_structure(w->generator, w, "Fortress", x, y, z)
-            && !(structs_position_in_structure(w->generator, w, "Fortress", x, y, z)
-                 && BS_ID(world_get_state(w, x, y - 1, z)) == 112)) return 0;   /* nether_brick */
         static const char *const names[] = {"blaze", "zombie_pigman", "wither_skeleton", "skeleton", "magma_cube"};
         static const int weights[] = {10, 5, 8, 2, 3}, mins[] = {2, 4, 5, 5, 4}, maxs[] = {3, 4, 5, 5, 4};
-        structure_monsters(names, weights, mins, maxs, 5, out);
+        structure_monsters(names, weights, mins, maxs, 5, out, SRC_FORTRESS);
         return 1;
     }
-    if (w->dimension != 0 || !w->info.map_features) return 0;
     /* ChunkGeneratorOverworld.getPossibleCreatures asks isSwampHut / isPositionInStructure, which look the position
      * up in the structure map. Using getNearestStructurePos here instead would both scan outwards over thousands of
      * chunk positions (it dominated the entity tick) and answer a different question. */
-    if (structs_is_swamp_hut(w->generator, w, x, y, z)) {
+    if (which == STRUCT_MOBS_SWAMP_HUT) {
         static const char *const names[] = {"witch"};
         static const int weights[] = {1}, mins[] = {1}, maxs[] = {1};
-        structure_monsters(names, weights, mins, maxs, 1, out);
+        structure_monsters(names, weights, mins, maxs, 1, out, SRC_SWAMP_HUT);
         return 1;
     }
-    if (structs_position_in_structure(w->generator, w, "Monument", x, y, z)) {
+    if (which == STRUCT_MOBS_MONUMENT) {
         static const char *const names[] = {"guardian"};
         static const int weights[] = {1}, mins[] = {2}, maxs[] = {4};
-        structure_monsters(names, weights, mins, maxs, 1, out);
+        structure_monsters(names, weights, mins, maxs, 1, out, SRC_MONUMENT);
         return 1;
     }
     return 0;
@@ -68,8 +98,7 @@ int world_sea_level(World *w) {
     return w && w->generator ? ((ChunkGenerator *)w->generator)->sea_level : 63;
 }
 
-static void biome_spawn_list(int biome, int cat, SpawnList *out) {
-    memset(out, 0, sizeof *out);
+static void biome_class_spawn_list(int biome, int cat, SpawnList *out) {
     int b = biome >= 128 ? biome - 128 : biome;
     if (biome == 140) b = 12;
     if (biome == 155 || biome == 156) b = 27;
@@ -148,8 +177,29 @@ static void biome_spawn_list(int biome, int cat, SpawnList *out) {
     }
 }
 
-/* WorldServer.getPossibleCreatures -> IChunkGenerator.getPossibleCreatures */
+/* Biome.getSpawnableList: the lists the biome's class constructor made (a Lua mod's biome: those of the vanilla
+ * class it extends), then what mods changed - EntityRegistry.addSpawn (an entry of that entity updated in place, else
+ * a new one at the end), removeSpawn, and a mod biome's own list of a category, which replaces its class's */
+static void biome_spawn_list(int biome, int cat, SpawnList *out) {
+    memset(out, 0, sizeof *out);
+    out->source = biome;
+    int base = mods_reg_biome_spawn_base(biome);
+    biome_class_spawn_list(base >= 0 ? base : biome, cat, out);
+    ModSpawnEdit ed[64];
+    int n = mods_reg_biome_spawn_edits(biome, cat, ed, 64);
+    for (int i = 0; i < n; i++) {
+        if (ed[i].op == 2) { out->n = 0; continue; }
+        if (ed[i].op == 1) { remove_named(out, ed[i].entity); continue; }
+        int k;
+        for (k = 0; k < out->n && strcmp(out->e[k].name, ed[i].entity); k++) {}
+        if (k < out->n) { out->e[k].weight = ed[i].weight; out->e[k].min = ed[i].min; out->e[k].max = ed[i].max; }
+        else add(out, ed[i].entity, ed[i].weight, ed[i].min, ed[i].max);
+    }
+}
+
+/* WorldServer.getPossibleCreatures -> IChunkGenerator.getPossibleCreatures (a mod's, in its world) */
 static void possible_creatures(World *w, int cat, int x, int y, int z, SpawnList *out) {
+    if (mod_spawn_list(w, 0, cat, x, y, z, out, NULL)) return;
     if (structure_spawn_list(w, cat, x, y, z, out)) return;
     biome_spawn_list(world_get_biome(w, x, z), cat, out);
 }
@@ -164,7 +214,9 @@ int spawner_possible_creatures(World *w, int cat, int x, int y, int z, const cha
 }
 
 static float biome_spawning_chance(int biome) {
-    return (biome == 12 || biome == 13 || biome == 140) ? 0.07f : 0.1f;
+    int base = mods_reg_biome_spawn_base(biome);   /* a Lua mod's biome: its own, else its class's */
+    int b = base >= 0 ? base : biome;
+    return mods_reg_biome_spawning_chance(biome, (b == 12 || b == 13 || b == 140) ? 0.07f : 0.1f);
 }
 
 static const SpawnEntry *weighted_pick(const SpawnList *l, JRandom *r) {
@@ -229,12 +281,22 @@ static int count_category(World *w, int cat) {
     return n;
 }
 
-static int in_list(const SpawnList *l, const SpawnEntry *e) {
-    for (int i = 0; i < l->n; i++) if (!strcmp(l->e[i].name, e->name)) return 1;
-    return 0;
+/* WorldServer.canCreatureTypeSpawnHere: list.contains(entry), the very SpawnListEntry object (audit: matched by name,
+ * so a pack picked in one biome went on spawning across the border into another biome with that mob) */
+static int in_list(const SpawnList *l, const SpawnList *from, const SpawnEntry *e) {
+    if (l->source == SRC_MOD || from->source == SRC_MOD) {
+        for (int i = 0; i < l->n; i++) if (!strcmp(l->e[i].name, e->name)) return 1;
+        return 0;
+    }
+    int idx = (int)(e - from->e);
+    return l->source == from->source && idx >= 0 && idx < l->n;
 }
 
 typedef struct { int cx, cz; } CPos;
+
+/* server_chunks.c (PlayerChunkMap): -1 when the chunk has no entry, *sent = PlayerChunkMapEntry.isSentToPlayers */
+int sv_chunkmap_entry_players(World *w, int cx, int cz, int *sent, struct ServerPlayer **out, int max);
+int sv_chunkmap_player_count(World *w);
 
 #define math_random java_math_random   /* the shared java.lang.Math.random() stream (entity.c) */
 
@@ -243,6 +305,8 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
     if (!hostile && !peaceful) return 0;
     CPos *chunks = NULL;
     int count = 0, cap = 0, eligible_total = 0;
+    /* a world the server streams to players has a PlayerChunkMap; a bare world (tests) uses its loaded chunks */
+    int served = sv_chunkmap_player_count(w) > 0;
     for (int p = 0; p < world_entity_count(w); p++) {
         Entity *pl = world_entity_at(w, p);
         if (pl->kind != ENT_PLAYER || !pl->player || pl->player->game_type == 3) continue;
@@ -254,7 +318,15 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                 for (int q = 0; q < count; q++) if (chunks[q].cx == cx && chunks[q].cz == cz) { dup = 1; break; }
                 if (dup) continue;
                 eligible_total++;
-                if (edge || !wb_contains_chunk(world_border(w), cx, cz) || !world_get_chunk_if_loaded(w, cx, cz)) continue;
+                if (edge || !wb_contains_chunk(world_border(w), cx, cz)) continue;
+                /* PlayerChunkMap.getEntry(x, z) != null && isSentToPlayers(): only chunks within the view distance
+                 * that went out to the players (audit: any loaded chunk, e.g. the spawn chunks or a short render
+                 * distance's unloaded margin, counted) */
+                if (served) {
+                    int sent = 0;
+                    if (sv_chunkmap_entry_players(w, cx, cz, &sent, NULL, 0) < 0 || !sent) continue;
+                }
+                if (!world_get_chunk_if_loaded(w, cx, cz)) continue;
                 if (count == cap) { cap = cap ? cap * 2 : 512; chunks = xrealloc(chunks, sizeof(CPos) * (size_t)cap); }
                 chunks[count].cx = cx; chunks[count].cz = cz; count++;
             }
@@ -294,9 +366,9 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                     x += jr_next_int_n(&w->rand, 6) - jr_next_int_n(&w->rand, 6);
                     y += jr_next_int_n(&w->rand, 1) - jr_next_int_n(&w->rand, 1);
                     z += jr_next_int_n(&w->rand, 6) - jr_next_int_n(&w->rand, 6);
-                    double fx = (double)x + 0.5, fz = (double)z + 0.5;
-                    if (world_is_any_player_within(w, fx, (double)y, fz, 24.0)) continue;
-                    double dsx = sx - fx, dsy = sy - (double)y, dsz = sz - fz;
+                    float fx = (float)x + 0.5f, fz = (float)z + 0.5f;   /* float, as vanilla (differs past 2^23) */
+                    if (world_is_any_player_within(w, (double)fx, (double)y, (double)fz, 24.0)) continue;
+                    double dsx = sx - (double)fx, dsy = sy - (double)y, dsz = sz - (double)fz;
                     if (dsx * dsx + dsy * dsy + dsz * dsz < 576.0) continue;
                     if (!entry) {
                         possible_creatures(w, cat, x, y, z, &list);
@@ -305,15 +377,20 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
                     }
                     SpawnList here;
                     possible_creatures(w, cat, x, y, z, &here);
-                    if (!in_list(&here, entry)) continue;
+                    if (!in_list(&here, &list, entry)) continue;
                     const EntityType *t = entity_type_by_name(entry->name);
-                    if (!t || !spawner_can_creature_type_spawn_at(entity_spawn_placement(t), w, x, y, z)) continue;
+                    if (!t || !spawner_can_creature_type_spawn_at(entry->placement >= 0 ? entry->placement : entity_spawn_placement(t),
+                                                                  w, x, y, z)) continue;
                     Entity *e = entity_create(w, t);
                     if (!e) break;
-                    entity_set_location_and_angles(e, fx, (double)y, fz, jr_next_float(&w->rand) * 360.0f, 0.0f);
+                    entity_set_location_and_angles(e, (double)fx, (double)y, (double)fz, jr_next_float(&w->rand) * 360.0f, 0.0f);
                     const EntityVT *vt = entity_vt(e);
-                    if (vt->can_spawn_here(e) && vt->is_not_colliding(e)) {
-                        entity_after_spawn_init_group(e, &group);
+                    /* ForgeEventFactory.canEntitySpawn: LivingSpawnEvent.CheckSpawn's ALLOW / DENY, or the mob's own
+                     * checks for DEFAULT */
+                    int cs = mods_event_check_spawn(w, e, fx, (double)y, fz, 0);
+                    if (cs > 0 || (cs == 0 && vt->can_spawn_here(e) && vt->is_not_colliding(e))) {
+                        /* ForgeEventFactory.doSpecialSpawn: cancelled, the mob is not given its onInitialSpawn */
+                        if (mods_event_special_spawn(w, e, fx, (double)y, fz, 0)) entity_after_spawn_init_group(e, &group);
                         int failed = 0;
                         if (vt->is_not_colliding(e)) {
                             spawned++;
@@ -337,19 +414,46 @@ static int find_chunks_for_spawning(World *w, int hostile, int peaceful, int ani
     return spawned_total;
 }
 
+/* World.spawnHostileMobs / spawnPeacefulMobs as MinecraftServer.setDifficultyForAllWorlds sets them: hardcore both;
+ * single player (the integrated server) monsters unless peaceful and always animals; a dedicated server its
+ * spawn-monsters and spawn-animals properties, whatever the difficulty (audit: both were taken from the difficulty
+ * and the properties were ignored) */
+static void allowed_spawn_types(World *w, int *hostile, int *peaceful) {
+    if (w->info.hardcore) { *hostile = 1; *peaceful = 1; return; }
+    if (g_server.running && g_server.dedicated) { *hostile = g_server.spawn_monsters; *peaceful = g_server.spawn_animals; return; }
+    *hostile = w->info.difficulty != 0;
+    *peaceful = 1;
+}
+
+/* WorldServer.updateEntityWithOptionalForce: with spawn-animals off every EntityAnimal and EntityWaterMob it updates
+ * is set dead, with spawn-npcs off every INpc (the villager); MinecraftServer.canSpawnAnimals / canSpawnNPCs are true
+ * on an integrated server */
+int spawner_server_rejects_entity(World *w, Entity *e) {
+    if (!w || w->is_remote || !e->type || !g_server.running || !g_server.dedicated) return 0;
+    if (!g_server.spawn_animals && ((e->type->flags & ETF_ANIMAL) ||
+        ((e->type->flags & ETF_WATER) && !entity_is_type(e, "guardian") && !entity_is_type(e, "elder_guardian")))) return 1;
+    if (!g_server.spawn_npcs && entity_is_type(e, "villager")) return 1;
+    return 0;
+}
+
+/* WorldServer.tick's mobSpawner section: doMobSpawning, never in a debug world (audit: it spawned there) */
 void world_spawn_tick(World *w) {
     if (!w || w->is_remote) return;
-    if (!gamerule_bool(w, "doMobSpawning", 1)) return;
-    find_chunks_for_spawning(w, w->info.difficulty != 0, 1, w->info.total_time % 400 == 0);
+    if (!gamerule_bool(w, "doMobSpawning", 1) || !strcmp(w->info.generator_name, "debug_all_block_states")) return;
+    int hostile, peaceful;
+    allowed_spawn_types(w, &hostile, &peaceful);
+    find_chunks_for_spawning(w, hostile, peaceful, w->info.total_time % 400 == 0);
 }
 
 /* WorldEntitySpawner.performWorldGenSpawning (called by chunk population with the generator's random) */
 void entity_world_gen_spawning(World *w, int biome, int cx, int cz, JRandom *rand) {
     SpawnList list;
-    biome_spawn_list(biome, CAT_CREATURE, &list);
+    float chance = biome_spawning_chance(biome);
+    /* the populate's biome is the one at the chunk's corner + 16 (getBiome(blockpos.add(16, 0, 16))) */
+    if (!mod_spawn_list(w, 1, CAT_CREATURE, cx * 16 + 16, 0, cz * 16 + 16, &list, &chance)) biome_spawn_list(biome, CAT_CREATURE, &list);
     if (list.n == 0) return;
     int center_x = cx * 16 + 8, center_z = cz * 16 + 8, dx = 16, dz = 16;
-    while (jr_next_float(rand) < biome_spawning_chance(biome)) {
+    while (jr_next_float(rand) < chance) {
         const SpawnEntry *entry = weighted_pick(&list, &w->rand);
         if (!entry) return;
         int count = entry->min + jr_next_int_n(rand, 1 + entry->max - entry->min);
@@ -497,6 +601,29 @@ void mob_spawner_write(const MobSpawnerLogic *s, Nbt *t) {
 static void spawner_reset_timer(MobSpawnerLogic *s, World *w) {
     s->spawn_delay = s->max_delay <= s->min_delay ? s->min_delay : s->min_delay + jr_next_int_n(&w->rand, s->max_delay - s->min_delay);
     spawner_pick_potential(s, w);
+    /* broadcastEvent(1): EntityMinecartMobSpawner sends entity state 1 (audit: not sent) */
+    if (s->owner && !w->is_remote) world_set_entity_state(s->owner, 1);
+}
+
+/* MobSpawnerBaseLogic.setDelayToMin(1) on a client: the delay restarts at the minimum */
+void mob_spawner_set_delay_to_min(MobSpawnerLogic *s, World *w, int id) {
+    if (id == 1 && w && w->is_remote) s->spawn_delay = s->min_delay;
+}
+
+/* MobSpawnerBaseLogic.updateSpawner, isRemote branch, for the spawner minecart (the block's is in render_tile.c):
+ * while a non-spectator is within RequiredPlayerRange, SMOKE_NORMAL and FLAME at one point of the cart's block drawn
+ * from the client world's Random, the delay counting down and the mob rotation advancing (audit: a client cart never
+ * puffed) */
+void mob_spawner_client_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz) {
+    if (!world_is_any_player_within(w, bx + 0.5, by + 0.5, bz + 0.5, s->activating_range)) { s->prev_mob_rot = s->mob_rot; return; }
+    double x = (double)((float)bx + jr_next_float(&w->rand));
+    double y = (double)((float)by + jr_next_float(&w->rand));
+    double z = (double)((float)bz + jr_next_float(&w->rand));
+    world_spawn_particle(w, PT_SMOKE_NORMAL, x, y, z, 0.0, 0.0, 0.0, 0);
+    world_spawn_particle(w, PT_FLAME, x, y, z, 0.0, 0.0, 0.0, 0);
+    if (s->spawn_delay > 0) s->spawn_delay--;
+    s->prev_mob_rot = s->mob_rot;
+    s->mob_rot = fmod(s->mob_rot + (double)(1000.0f / ((float)s->spawn_delay + 200.0f)), 360.0);
 }
 
 /* AnvilChunkLoader.readWorldEntityPos(tag, world, x, y, z, false): the entity (with its own rotation) and, recursively,
@@ -566,9 +693,13 @@ void mob_spawner_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz) {
         int mob = e->lv && e->lv->is_mob;
         if (mob) {
             const EntityVT *vt = entity_vt(e);
-            if (!vt->can_spawn_here(e) || !vt->is_not_colliding(e)) { entity_free(e); continue; }
+            /* ForgeEventFactory.canEntitySpawnSpawner: CheckSpawn (from a spawner), the mob's checks for DEFAULT */
+            int cs = mods_event_check_spawn(w, e, e->posX, e->posY, e->posZ, 1);
+            if (cs < 0 || (cs == 0 && (!vt->can_spawn_here(e) || !vt->is_not_colliding(e)))) { entity_free(e); continue; }
             const Nbt *idt = nbt_get(s->spawn_data, "id");
-            if (s->spawn_data->count == 1 && idt && idt->type == TAG_STRING) entity_after_spawn_init(e);
+            if (s->spawn_data->count == 1 && idt && idt->type == TAG_STRING &&
+                mods_event_special_spawn(w, e, e->posX, e->posY, e->posZ, 1))
+                entity_after_spawn_init(e);
         }
         spawner_spawn_with_passengers(w, e, s->spawn_data, x, y, z);
         world_play_event(w, NULL, 2004, bx, by, bz, 0);

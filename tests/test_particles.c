@@ -5,7 +5,7 @@
  * Build (Git Bash, project root):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_particles.c src/particles.c \
  *     src/world.c src/region.c src/block.c src/mathx.c src/util.c src/compress.c src/zip.c src/png.c src/json.c \
- *     src/nbt.c src/blocks_liquids.c -Itools/deps/include -o build/test_particles.exe \
+ *     src/nbt.c src/blocks_liquids.c src/ultrafps.c -Itools/deps/include -o build/test_particles.exe \
  *     -lopengl32 -lgdi32 -luser32 -Ltools/deps/lib -lpng -lz
  *   (not src/datafix.c: datafix_process is stubbed below, and linking both duplicates it)
  */

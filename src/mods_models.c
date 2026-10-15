@@ -77,6 +77,8 @@ typedef struct ModBlockModels {
     BakedModel **models;       /* by state index; NULL = none */
     int16_t meta_index[16];    /* the state index each metadata value stands for, -1 = none */
     uint16_t dynamic;          /* a bit per metadata value whose model is resolved per position */
+    uint8_t by_index;          /* [luaent] the models are the engine's state indices' (a Lua block's, whose actual
+                                * states are past its metadata): the state a position has picks its model */
 } ModBlockModels;
 
 static ModBlockModels *g_blocks[4096];
@@ -138,6 +140,11 @@ void mods_models_block_meta(int block_id, int meta, int index, int dynamic) {
     b->meta_index[meta] = (int16_t)index;
     if (dynamic) b->dynamic |= (uint16_t)(1u << meta);
     else b->dynamic &= (uint16_t)~(1u << meta);
+}
+
+void mods_models_block_by_index(int block_id) {
+    ModBlockModels *b = block_models(block_id, 1);
+    if (b) b->by_index = 1;
 }
 
 int mods_models_has_block(int block_id) { return block_id > 0 && block_id < 4096 && g_blocks[block_id] != NULL; }
@@ -218,6 +225,23 @@ void mods_models_position_tints(int x, int y, int z, const int32_t *tints) {
     net_mutex_unlock(g_pos_lock);
 }
 
+/* positions whose block's model is its state's own and whose colour handler alone follows the position (Twilight
+ * Forest's leaves): the tints, and no model of their own - a model a dynamic block left there earlier is dropped,
+ * so the state's own is drawn (mods_models_for) */
+void mods_models_position_tints_only(int n, const int *xyz, const int32_t *tints) {
+    if (n <= 0) return;
+    if (!g_pos_lock) g_pos_lock = net_mutex_new();
+    net_mutex_lock(g_pos_lock);
+    for (int i = 0; i < n; i++) {
+        PosEntry *e = pos_find(xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2], 1);
+        bury(e->m);
+        e->m = NULL;
+        e->has_tint = 1;
+        memcpy(e->tint, tints + i * 4, sizeof e->tint);
+    }
+    net_mutex_unlock(g_pos_lock);
+}
+
 /* the world the positions belong to went away: everything resolved for it, and the models it outlived */
 void mods_models_positions_clear(void) {
     if (g_pos_lock) net_mutex_lock(g_pos_lock);
@@ -246,7 +270,7 @@ const BakedModel *mods_models_for(uint32_t s, int x, int y, int z, int *handled)
         net_mutex_unlock(g_pos_lock);
         if (m) return m;
     }
-    int idx = b->meta_index[meta];
+    int idx = b->by_index ? BS_INDEX(s) : b->meta_index[meta];
     return idx >= 0 && idx < b->count ? b->models[idx] : NULL;
 }
 
@@ -400,9 +424,35 @@ void mods_models_bake(void) {
     for (int i = 0; i < g_mods_model_hook_count; i++) if (g_mods_model_hooks[i].bake) g_mods_model_hooks[i].bake(g_mods_model_hooks[i].ctx);
 }
 
+/* The positions to resolve go to each front end in one call (resolve_many) where it has one: a chunk of Twilight
+ * Forest holds a thousand-odd dynamic leaves, and one crossing into the JVM - with the bus lock taken - for each of
+ * them was most of what a chunk's arrival cost the client's thread. */
+typedef struct PosList { int *xyz; int n, cap; } PosList;
+
+static void pos_list_add(PosList *l, int x, int y, int z) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 256;
+        l->xyz = xrealloc(l->xyz, sizeof(int) * 3 * (size_t)l->cap);
+    }
+    l->xyz[l->n * 3] = x; l->xyz[l->n * 3 + 1] = y; l->xyz[l->n * 3 + 2] = z;
+    l->n++;
+}
+
+static void resolve_list(World *w, const PosList *l) {
+    for (int k = 0; k < g_mods_model_hook_count; k++) {
+        const ModModelHooks *h = &g_mods_model_hooks[k];
+        if (h->resolve_many) { if (l->n) h->resolve_many(h->ctx, w, l->xyz, l->n); continue; }
+        if (!h->resolve) continue;
+        for (int i = 0; i < l->n; i++) h->resolve(h->ctx, w, l->xyz[i * 3], l->xyz[i * 3 + 1], l->xyz[i * 3 + 2]);
+    }
+}
+
 /* a block changed in the world being drawn, or its tile entity did: the dynamic blocks around it are resolved again */
 void mods_models_touch(World *w, int x, int y, int z) {
+    int xyz[27 * 3];
+    PosList l = {xyz, 0, 27};   /* the 27 positions at most: never grown */
     if (!w || !w->is_remote) return;
+    mods_blocks_touch(w, x, y, z);   /* [luaent] the actual states first: a dynamic model may read them */
     for (int dx = -1; dx <= 1; dx++)
         for (int dy = -1; dy <= 1; dy++)
             for (int dz = -1; dz <= 1; dz++) {
@@ -411,23 +461,25 @@ void mods_models_touch(World *w, int x, int y, int z) {
                 uint32_t st = world_get_state(w, px, py, pz);
                 ModBlockModels *b = block_models(BS_ID(st), 0);
                 if (!b || !(b->dynamic >> (block_state_to_legacy(st, &lid) & 15) & 1)) continue;
-                for (int i = 0; i < g_mods_model_hook_count; i++)
-                    if (g_mods_model_hooks[i].resolve) g_mods_model_hooks[i].resolve(g_mods_model_hooks[i].ctx, w, px, py, pz);
+                pos_list_add(&l, px, py, pz);
             }
+    resolve_list(w, &l);
 }
 
 /* a chunk of the world being drawn arrived: resolve its dynamic blocks */
 void mods_models_chunk(World *w, Chunk *c) {
+    static PosList l;   /* the client's thread only */
     if (!w || !w->is_remote || !c) return;
+    mods_blocks_chunk(w, c);   /* [luaent] the actual states of its blocks */
+    l.n = 0;
     for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
         ChunkSection *s = c->sections[sy];
         if (!s || !s->block_ref_count) continue;
         for (int i = 0; i < 4096; i++) {
             int id = s->blocks[i] >> 4;
             if (!id || id >= 4096 || !g_blocks[id] || !(g_blocks[id]->dynamic >> (s->blocks[i] & 15) & 1)) continue;
-            int x = c->cx * 16 + (i & 15), y = sy * 16 + (i >> 8), z = c->cz * 16 + ((i >> 4) & 15);
-            for (int k = 0; k < g_mods_model_hook_count; k++)
-                if (g_mods_model_hooks[k].resolve) g_mods_model_hooks[k].resolve(g_mods_model_hooks[k].ctx, w, x, y, z);
+            pos_list_add(&l, c->cx * 16 + (i & 15), sy * 16 + (i >> 8), c->cz * 16 + ((i >> 4) & 15));
         }
     }
+    resolve_list(w, &l);
 }

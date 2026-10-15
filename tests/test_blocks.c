@@ -11,7 +11,7 @@
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_blocks.c $(find src -name "*.o" ! -name game.o) \
  *     build/tmp/game_nomain.o -o build/test_blocks.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_blocks.exe ..
  */
 #include "../src/entity_internal.h"
@@ -536,6 +536,32 @@ static void test_explosion_drops(World *w) {
         for (int z = Z - 3; z <= Z + 3; z++) set_block(w, x, Y - 1, z, 2, 0);
 }
 
+/* A Forge mod's own Explosion object (explosion.c, the forge stubs sweep): doExplosionA's rays list the blocks,
+ * doExplosionB breaks only those still in the list - a cleared list breaks nothing, as under Forge */
+int  explosion_affected_blocks(World *w, Entity *exploder, double x, double y, double z, float size, int **xyz);
+void explosion_destroy(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int damages_terrain,
+                       int particles, const int *xyz, int n);
+static void test_explosion_halves(World *w) {
+    enum { X = 50, Y = 5, Z = 72 };
+    kill_items(w);
+    clear_area(w, X - 3, Y, Z - 3, X + 3, Y + 2, Z + 3);
+    set_block(w, X + 1, Y, Z, 1, 0);
+    int *xyz = NULL;
+    int n = explosion_affected_blocks(w, NULL, X + 0.5, Y + 0.5, Z + 0.5, 3.0f, &xyz), listed = 0;
+    for (int i = 0; i < n; i++) listed += xyz[i * 3] == X + 1 && xyz[i * 3 + 1] == Y && xyz[i * 3 + 2] == Z;
+    explosion_destroy(w, NULL, X + 0.5, Y + 0.5, Z + 0.5, 3.0f, 0, 1, 0, NULL, 0);
+    int kept = BS_ID(world_get_state(w, X + 1, Y, Z)) == 1;
+    explosion_destroy(w, NULL, X + 0.5, Y + 0.5, Z + 0.5, 3.0f, 0, 1, 0, xyz, n);
+    int broken = BS_ID(world_get_state(w, X + 1, Y, Z)) == 0;
+    free(xyz);
+    CHECK("a mod's Explosion: A lists, a cleared B keeps, a full B breaks", n > 0 && listed == 1 && kept && broken,
+          "n %d listed %d kept %d broken %d", n, listed, kept, broken);
+    kill_items(w);
+    clear_area(w, X - 3, Y - 1, Z - 3, X + 3, Y + 2, Z + 3);
+    for (int x = X - 3; x <= X + 3; x++)
+        for (int z = Z - 3; z <= Z + 3; z++) set_block(w, x, Y - 1, z, 2, 0);
+}
+
 /* ------------------------------------------------------------------ tile NBT that must survive a save */
 static void test_note_and_comparator_nbt(World *w) {
     enum { X = 70, Y = 5, Z = 40 };
@@ -1029,6 +1055,214 @@ static void test_tile_items(World *w, Player *p) {
     floor_at(w, X - 3, Z - 3, X + 3, Z + 3, Y - 1);
 }
 
+/* ------------------------------------------------------------------ parity sweep (blocks): command block logic,
+ * detector rails, pistons and spectators, spawner class counts, BlockEntityTag rules, golems, dispenser behaviours,
+ * end gateways */
+void block_dispense(World *w, int x, int y, int z, int dropper);                 /* dispense.c */
+int  end_gateway_teleport_entity(World *w, int x, int y, int z, Entity *e);     /* end_gateway.c */
+ItemStack *minecart_inventory(Entity *e, int *count);                           /* mobs_misc.c */
+
+static int stub_quiet(World *w, int x, int y, int z, const char *command, char *out, int out_len) {
+    (void)w; (void)x; (void)y; (void)z; (void)command;
+    if (out_len > 0) out[0] = 0;   /* a command that says nothing */
+    return 1;
+}
+
+static void test_parity_sweep_blocks(World *w, Player *p) {
+    /* CommandBlockBaseLogic.trigger */
+    enum { CX = 20, CY = 5, CZ = 60 };
+    clear_area(w, CX - 1, CY, CZ - 1, CX + 1, CY + 2, CZ + 1);
+    set_block(w, CX, CY, CZ, 137, 5);
+    const Block *cb = block_by_id(137);
+    Nbt *t = tile_get_or_create(w, CX, CY, CZ);
+    nbt_set_string(t, "Command", "SEARGE");
+    nbt_set_int(t, TAG_BYTE, "TrackOutput", 0);
+    nbt_set_int(t, TAG_BYTE, "conditionMet", 1);
+    JRandom r;
+    jr_seed(&r, 7);
+    w->info.total_time += 10;
+    cb->cls->update_tick(cb, w, CX, CY, CZ, world_get_state(w, CX, CY, CZ), &r);
+    t = tile_get(w, CX, CY, CZ);
+    CHECK("command block: Searge -> SuccessCount 1, no LastOutput without TrackOutput, no LastExecution",
+          nbt_int(t, "SuccessCount", -1) == 1 && !nbt_get(t, "LastOutput") && !nbt_get(t, "LastExecution"), "-");
+    g_command_block_hook = stub_quiet;
+    nbt_set_string(t, "Command", "say");
+    nbt_set_int(t, TAG_BYTE, "TrackOutput", 1);
+    nbt_set_string(t, "LastOutput", "{\"text\":\"old\"}");
+    nbt_set_int(t, TAG_BYTE, "UpdateLastExecution", 0);
+    w->info.total_time++;
+    cb->cls->update_tick(cb, w, CX, CY, CZ, world_get_state(w, CX, CY, CZ), &r);
+    t = tile_get(w, CX, CY, CZ);
+    CHECK("command block: a silent run clears LastOutput; UpdateLastExecution 0 writes no LastExecution",
+          !nbt_get(t, "LastOutput") && !nbt_get(t, "LastExecution") && nbt_int(t, "SuccessCount", -1) == 1, "-");
+    g_command_block_hook = NULL;
+    clear_area(w, CX - 1, CY, CZ - 1, CX + 1, CY + 2, CZ + 1);
+
+    /* BlockRailDetector: only minecarts power it; a chest minecart drives the comparator */
+    enum { RX = 26, RY = 5, RZ = 60 };
+    clear_area(w, RX - 1, RY, RZ - 1, RX + 1, RY + 2, RZ + 1);
+    floor_at(w, RX - 1, RZ - 1, RX + 1, RZ + 1, RY - 1);
+    set_block(w, RX, RY, RZ, 28, 0);
+    const Block *det = block_by_id(28);
+    Entity *cow = spawn(w, "cow", RX + 0.5, RY, RZ + 0.5);
+    det->cls->on_entity_collision(det, w, RX, RY, RZ, world_get_state(w, RX, RY, RZ), cow);
+    int by_cow = powered_at(w, RX, RY, RZ);
+    if (cow) cow->isDead = 1;
+    world_remove_dead_entities(w);
+    Entity *cart = spawn(w, "chest_minecart", RX + 0.5, RY + 0.0625, RZ + 0.5);
+    int n = 0;
+    ItemStack *ci = cart ? minecart_inventory(cart, &n) : NULL;
+    if (ci) for (int i = 0; i < 27; i++) { stack_free(&ci[i]); ci[i] = stack_make(1, 64, 0); }
+    det->cls->on_entity_collision(det, w, RX, RY, RZ, world_get_state(w, RX, RY, RZ), cart);
+    int by_cart = powered_at(w, RX, RY, RZ);
+    int cmp = det->cls->comparator_output(det, world_get_state(w, RX, RY, RZ), w, RX, RY, RZ);
+    CHECK("detector rail: a cow does not power it, a minecart does", !by_cow && by_cart, "cow %d cart %d", by_cow, by_cart);
+    CHECK("detector rail: comparator reads a full chest minecart as 15", cmp == 15, "%d", cmp);
+    if (cart) cart->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, RX - 1, RY, RZ - 1, RX + 1, RY + 2, RZ + 1);
+
+    /* TileEntityPiston: a spectator is not pushed (getEntitiesWithinAABBExcludingEntity: NOT_SPECTATING) */
+    enum { PX = 32, PY = 5, PZ = 60 };
+    clear_area(w, PX - 2, PY, PZ - 2, PX + 6, PY + 2, PZ + 2);
+    floor_at(w, PX - 2, PZ - 2, PX + 6, PZ + 2, PY - 1);
+    set_block(w, PX, PY, PZ, 33, 5);
+    set_block(w, PX + 1, PY, PZ, 1, 0);
+    player_set_game_type(p, 3);
+    entity_set_position(&p->e, PX + 2.5, PY, PZ + 0.5);
+    double px0 = p->e.posX;
+    world_set_state(w, PX - 1, PY, PZ, block_by_id(152)->default_state, SET_DEFAULT);
+    flush_events(w);
+    tick_tiles(w, 3);
+    CHECK("piston: a spectator in front is not pushed", BS_ID(world_get_state(w, PX + 2, PY, PZ)) == 1 && fabs(p->e.posX - px0) < 1e-9,
+          "stone at +2: %d, moved %.3f", BS_ID(world_get_state(w, PX + 2, PY, PZ)) == 1, p->e.posX - px0);
+    player_set_game_type(p, 0);
+    clear_area(w, PX - 2, PY, PZ - 2, PX + 6, PY + 2, PZ + 2);
+    flush_events(w);
+
+    /* MobSpawnerBaseLogic: the nearby count is by Java class - husks count for a zombie spawner */
+    enum { SX = 44, SY = 5, SZ = 60 };
+    clear_area(w, SX - 5, SY, SZ - 5, SX + 5, SY + 3, SZ + 5);
+    floor_at(w, SX - 5, SZ - 5, SX + 5, SZ + 5, SY - 1);
+    set_block(w, SX, SY, SZ, 52, 0);
+    Nbt *st = tile_get_or_create(w, SX, SY, SZ);
+    Nbt *sd = nbt_get(st, "SpawnData");
+    nbt_set_string(sd, "id", "minecraft:zombie");
+    nbt_set_int(st, TAG_SHORT, "Delay", 0);
+    for (int i = 0; i < 6; i++) spawn(w, "husk", SX - 3.5 + i, SY, SZ + 2.5);
+    player_set_game_type(p, 0);
+    entity_set_position(&p->e, SX + 0.5, SY, SZ - 3.5);
+    tick_tiles(w, 1);
+    int zombies = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (!e->isDead && entity_is_type(e, "zombie")) zombies++;
+        if (entity_is_type(e, "husk")) e->isDead = 1;
+    }
+    int delay = (int)nbt_int(tile_get(w, SX, SY, SZ), "Delay", -1);
+    CHECK("spawner: six husks count as zombies (getEntitiesWithinAABB(EntityZombie.class))", zombies == 0 && delay >= 200,
+          "zombies %d delay %d", zombies, delay);
+    world_remove_dead_entities(w);
+    clear_area(w, SX - 5, SY, SZ - 5, SX + 5, SY + 3, SZ + 5);
+
+    /* ItemBlock.setTileEntityNBT: a sign takes BlockEntityTag only from a player who can send commands, and reports a
+     * change only when the merge changed something */
+    enum { GX = 58, GY = 5, GZ = 60 };
+    clear_area(w, GX, GY, GZ, GX, GY, GZ);
+    set_block(w, GX, GY, GZ, 63, 0);
+    ItemStack sign = stack_make(323, 1, 0);
+    sign.tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *bet = nbt_add(sign.tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
+    nbt_set_string(bet, "Text1", "{\"text\":\"hi\"}");
+    int old_cmds = w->info.allow_commands;
+    w->info.allow_commands = 0;
+    int r0 = tile_entity_apply_item(w, GX, GY, GZ, &p->e, &sign, 0);
+    const char *t0 = nbt_string(tile_get(w, GX, GY, GZ), "Text1", "");
+    w->info.allow_commands = 1;
+    int r1 = tile_entity_apply_item(w, GX, GY, GZ, &p->e, &sign, 0);
+    int r2 = tile_entity_apply_item(w, GX, GY, GZ, &p->e, &sign, 0);
+    const char *t1 = nbt_string(tile_get(w, GX, GY, GZ), "Text1", "");
+    w->info.allow_commands = old_cmds;
+    CHECK("BlockEntityTag on a sign: refused without commands, applied with, unchanged the second time",
+          r0 == 0 && strcmp(t0, "{\"text\":\"hi\"}") && r1 == 1 && r2 == 0 && !strcmp(t1, "{\"text\":\"hi\"}"), "%d %d %d", r0, r1, r2);
+    stack_free(&sign);
+    clear_area(w, GX, GY, GZ, GX, GY, GZ);
+
+    /* BlockPumpkin.trySpawnGolem: new EntitySnowman with yaw 0, no random yaw and no onInitialSpawn - World.rand only
+     * gives the 120 particles their 360 nextDouble draws */
+    enum { OX = 64, OY = 5, OZ = 60 };
+    clear_area(w, OX - 1, OY, OZ - 1, OX + 1, OY + 3, OZ + 1);
+    floor_at(w, OX - 1, OZ - 1, OX + 1, OZ + 1, OY - 1);
+    set_block(w, OX, OY, OZ, 80, 0);
+    set_block(w, OX, OY + 1, OZ, 80, 0);
+    JRandom expect = w->rand;
+    for (int i = 0; i < 360; i++) (void)jr_next_double(&expect);
+    world_set_state(w, OX, OY + 2, OZ, block_by_id(86)->default_state, SET_DEFAULT);
+    Entity *golem = NULL;
+    for (int i = 0; i < world_entity_count(w); i++)
+        if (!world_entity_at(w, i)->isDead && entity_is_type(world_entity_at(w, i), "snowman")) golem = world_entity_at(w, i);
+    JRandom after = w->rand;
+    CHECK("snow golem: built with yaw 0, World.rand advanced by the 360 particle draws only",
+          golem && golem->rotationYaw == 0.0f && jr_next_long(&after) == jr_next_long(&expect), "golem %p yaw %.1f", (void *)golem,
+          golem ? golem->rotationYaw : -1.0f);
+    if (golem) golem->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, OX - 1, OY, OZ - 1, OX + 1, OY + 3, OZ + 1);
+
+    /* BehaviorDispenseShulkerBox: an item lying in front does not stop the box (only preventEntitySpawning does) */
+    enum { DX = 70, DY = 5, DZ = 60 };
+    clear_area(w, DX - 1, DY, DZ - 1, DX + 2, DY + 2, DZ + 1);
+    floor_at(w, DX - 1, DZ - 1, DX + 2, DZ + 1, DY - 1);
+    set_block(w, DX, DY, DZ, 23, 5);   /* dispenser facing east */
+    ItemStack ds[9] = {{0}};
+    ds[0] = stack_make(219, 1, 0);
+    tile_items_save(w, tile_get_or_create(w, DX, DY, DZ), ds, 9);
+    stack_free(&ds[0]);
+    Entity *item = entity_spawn_item(w, DX + 1.5, DY + 0.1, DZ + 0.5, stack_make(1, 1, 0));
+    block_dispense(w, DX, DY, DZ, 0);
+    CHECK("dispenser: a shulker box is placed over a dropped item", BS_ID(world_get_state(w, DX + 1, DY, DZ)) == 219, "block %d",
+          BS_ID(world_get_state(w, DX + 1, DY, DZ)));
+    if (item) item->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, DX - 1, DY, DZ - 1, DX + 2, DY + 2, DZ + 1);
+
+    /* BehaviorDispenseBoat facing up: rotationYaw = getHorizontalAngle() = 270 */
+    clear_area(w, DX - 1, DY, DZ - 1, DX + 1, DY + 3, DZ + 1);
+    set_block(w, DX, DY, DZ, 23, 1);   /* facing up */
+    set_block(w, DX, DY + 1, DZ, 9, 0);
+    ds[0] = stack_make(333, 1, 0);
+    tile_items_save(w, tile_get_or_create(w, DX, DY, DZ), ds, 9);
+    stack_free(&ds[0]);
+    block_dispense(w, DX, DY, DZ, 0);
+    Entity *boat = NULL;
+    for (int i = 0; i < world_entity_count(w); i++)
+        if (!world_entity_at(w, i)->isDead && entity_is_type(world_entity_at(w, i), "boat")) boat = world_entity_at(w, i);
+    CHECK("dispenser: a boat dispensed upwards faces 270", boat && boat->rotationYaw == 270.0f, "yaw %.1f", boat ? boat->rotationYaw : -1.0f);
+    if (boat) boat->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, DX - 1, DY, DZ - 1, DX + 1, DY + 3, DZ + 1);
+
+    /* Entity.setPositionAndUpdate through an end gateway: the entity keeps its motion and fall distance */
+    enum { EX = 76, EY = 5, EZ = 60 };
+    clear_area(w, EX, EY, EZ, EX, EY, EZ);
+    set_block(w, EX, EY, EZ, 209, 0);
+    Nbt *gt = tile_get_or_create(w, EX, EY, EZ);
+    Nbt *exit = nbt_add(gt, nbt_new(TAG_COMPOUND, "ExitPortal"));
+    nbt_set_int(exit, TAG_INT, "X", 30);
+    nbt_set_int(exit, TAG_INT, "Y", 20);
+    nbt_set_int(exit, TAG_INT, "Z", 30);
+    nbt_set_int(gt, TAG_BYTE, "ExactTeleport", 1);
+    Entity *pig = spawn(w, "pig", EX + 0.5, EY, EZ + 0.5);
+    if (pig) { pig->motionX = 0.3; pig->fallDistance = 2.5f; }
+    int tp = pig ? end_gateway_teleport_entity(w, EX, EY, EZ, pig) : 0;
+    CHECK("end gateway: a teleported pig keeps its motion and fall distance", tp && pig && fabs(pig->posX - 30.5) < 1e-9 &&
+          pig->motionX == 0.3 && pig->fallDistance == 2.5f, "x %.2f motion %.2f fall %.2f", pig ? pig->posX : 0.0,
+          pig ? pig->motionX : 0.0, pig ? pig->fallDistance : 0.0f);
+    if (pig) pig->isDead = 1;
+    world_remove_dead_entities(w);
+    clear_area(w, EX, EY, EZ, EX, EY, EZ);
+}
+
 World *g_test_world;
 
 int main(int argc, char **argv) {
@@ -1061,6 +1295,7 @@ int main(int argc, char **argv) {
     test_grass_bonemeal(w);
     test_weather_blocks(w);
     test_explosion_drops(w);
+    test_explosion_halves(w);
     test_note_and_comparator_nbt(w);
     test_piston(w);
     test_container_use(w);
@@ -1070,6 +1305,7 @@ int main(int argc, char **argv) {
     test_double_plant_shears(w, p);
     test_command_blocks(w);
     test_tile_items(w, p);
+    test_parity_sweep_blocks(w, p);
 
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

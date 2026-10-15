@@ -5,7 +5,8 @@
  *   forge_boot            there are jars in <gamedir>/mods and the layer is not turned off
  *                         -> find a JVM, start it on slopcraft-forge.jar, register the natives of
  *                            slopcraft.forge.Native, call Host.boot: discovery, construction, preInit, registries
- *   forge_finish_loading  Host.finishLoading: init, IMC, postInit, loadComplete
+ *   forge_finish_loading  Host.finishLoading: init, IMC, postInit
+ *   forge_loading_complete  Host.loadingComplete: loadComplete, after the engine has baked the models
  *   forge_shutdown        the VM is left to die with the process (see fj_shutdown)
  *
  * Anything that goes wrong - no Java, no shim jar, a broken mod, a Java exception - is one warning in the log and
@@ -22,13 +23,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern char g_jvm_java_version[64];   /* mods.c (mods.h): the F3 screen's "Java:" line */
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dirent.h>
 #endif
+#ifdef __OpenBSD__
+#include <link.h>
+#ifndef PT_OPENBSD_WXNEEDED
+#define PT_OPENBSD_WXNEEDED 0x65a3dbe7
+#endif
+
+/* HotSpot's code cache is memory that is writable and executable at once, which OpenBSD's W^X allows only to a
+ * process whose executable carries PT_OPENBSD_WXNEEDED (and which the kernel then runs only from a file system
+ * mounted wxallowed). Without it the JVM fails with "Could not reserve enough space for code cache" - and HotSpot
+ * ends the whole process when it fails to initialise, so the game would go with it. make forge links the client
+ * with -z wxneeded on OpenBSD (tools/gen/jvmlink.sh); a client linked some other way is asked here, first.
+ * dl_iterate_phdr reports the executable first, and the callback stops there. */
+static int exe_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_OPENBSD_WXNEEDED) *(int *)data = 1;
+    return 1;
+}
+
+static int exe_wxneeded(void) {
+    int found = 0;
+    dl_iterate_phdr(exe_phdr_cb, &found);
+    return found;
+}
+#endif
 
 static int g_booted;                 /* Host.boot ran and returned >= 0 */
+static char g_jar[1200];             /* the shim jar forge_will_boot / forge_boot found */
 static char g_status[320];           /* why the jars in mods/ were not loaded; empty when they were */
 static jclass g_host;                /* global ref to slopcraft.forge.Host */
 static char **g_mod_lines;
@@ -140,17 +168,37 @@ static int find_jar(const struct settings *s, const char *root, const char *game
 
 /* ------------------------------------------------------------------ the natives slopcraft.forge.Native declares */
 
+static int (*g_progress_hook)(int op, int bar, const char *text, int steps);
+static void (*g_pump_hook)(void);
+
+void forge_set_splash_hooks(int (*progress)(int op, int bar, const char *text, int steps), void (*pump)(void)) {
+    g_progress_hook = progress;
+    g_pump_hook = pump;
+}
+
 static void JNICALL n_log(JNIEnv *env, jclass cls, jint level, jstring msg) {
     (void)cls;
     char buf[2048];
     fj_cstr(env, msg, buf, sizeof buf);
     if (level > 0) log_warn("%s", buf);
     else log_info("%s", buf);
+    /* a mod's log line is the loading screen's chance to redraw in a long stretch without a progress step (the
+     * hook draws only on the client thread, and only while the loading screen is up) */
+    if (g_pump_hook) g_pump_hook();
 }
 
 static jstring JNICALL n_game_version(JNIEnv *env, jclass cls) {
     (void)cls;
     return fj_str(env, "1.12.2");
+}
+
+/* FML's ProgressManager (Native.progress): op 0 push(title, steps) returns the bar's handle, 1 step(bar, message),
+ * 2 pop(bar). The loading screen draws the bars (forge_set_splash_hooks); with nobody listening the handle is 0. */
+static jint JNICALL n_progress(JNIEnv *env, jclass cls, jint op, jint bar, jstring text, jint steps) {
+    (void)cls;
+    char buf[512];
+    fj_cstr(env, text, buf, sizeof buf);
+    return g_progress_hook ? (jint)g_progress_hook((int)op, (int)bar, buf, (int)steps) : 0;
 }
 
 static const JNINativeMethod g_natives[] = {
@@ -182,6 +230,14 @@ static int register_natives(JNIEnv *env) {
     jclass c = (*env)->FindClass(env, "slopcraft/forge/Native");
     if (!c) { fj_check(env, "finding slopcraft.forge.Native"); return 0; }
     jint r = (*env)->RegisterNatives(env, c, g_natives, (jint)(sizeof g_natives / sizeof g_natives[0]));
+    if (r == JNI_OK) {
+        /* the progress bars on their own: a shim from before them has no Native.progress and still loads (its
+         * ProgressManager then draws nothing) */
+        static const JNINativeMethod progress[] = {
+            {(char *)"progress", (char *)"(IILjava/lang/String;I)I", (void *)(void (*)(void))n_progress},
+        };
+        if ((*env)->RegisterNatives(env, c, progress, 1) != JNI_OK) (*env)->ExceptionClear(env);
+    }
     (*env)->DeleteLocalRef(env, c);
     if (r != JNI_OK) { fj_check(env, "RegisterNatives"); return 0; }
     return 1;
@@ -242,6 +298,7 @@ int forge_boot(const char *root, const char *gamedir) {
         log_warn("forge: there are mods in %s/mods but no slopcraft-forge.jar; build it with \"make -C java\"", gamedir);
         return -2;
     }
+    snprintf(g_jar, sizeof g_jar, "%s", jar);
     char home[1024], lib[1200];
     if (!fj_find_java(s.java_home, root, home, sizeof home, lib, sizeof lib)) {
         snprintf(g_status, sizeof g_status,
@@ -249,6 +306,16 @@ int forge_boot(const char *root, const char *gamedir) {
         log_warn("forge: there are mods in %s/mods but no Java; set javaHome in slopcraft-forge.txt or JAVA_HOME", gamedir);
         return -1;
     }
+#ifdef __OpenBSD__
+    if (!exe_wxneeded()) {
+        snprintf(g_status, sizeof g_status,
+                 "this client was not linked for a JVM (OpenBSD W^X); build it with \"make forge\"");
+        log_warn("forge: this executable has no PT_OPENBSD_WXNEEDED, so OpenBSD would refuse the JVM its code cache "
+                 "and the JVM would end the game; build the client with \"make forge\" (it links -z wxneeded) and run it "
+                 "from a file system mounted wxallowed. The game runs unmodded");
+        return -1;
+    }
+#endif
     /* The shim built against the real libraries has a class path file beside it: the vanilla resources jar and
      * the library jars, one per line, relative to the project root. The shim built without them has none. */
     static char classpath[32000];
@@ -318,6 +385,7 @@ int forge_boot(const char *root, const char *gamedir) {
         if (sys) (*env)->DeleteLocalRef(env, sys);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         log_info("forge: Java %s (%s %s, %s) from %s", val[0][0] ? val[0] : "?", val[1], val[2], val[3], home);
+        snprintf(g_jvm_java_version, sizeof g_jvm_java_version, "%s", val[0]);   /* the F3 screen's "Java:" line */
     }
     if (jar_has_entry(jar, "slopcraft/forge/EventTransformer.class")) early_transformer(env, "slopcraft.forge.EventTransformer");
     if (!register_natives(env)) {
@@ -391,6 +459,15 @@ int forge_boot(const char *root, const char *gamedir) {
 
 void (*g_forge_loaded_hook)(JNIEnv *env);
 
+/* the states a mod may have reached only now (errored during init, or at load complete) belong on the mods screen */
+static void reread_mod_list(JNIEnv *env) {
+    for (int i = 0; i < g_mod_count; i++) free(g_mod_lines[i]);
+    free(g_mod_lines);
+    g_mod_lines = NULL;
+    g_mod_count = 0;
+    read_mod_list(env);
+}
+
 void forge_finish_loading(void) {
     if (!g_booted || !g_host) return;
     JNIEnv *env = fj_get_env();
@@ -400,12 +477,73 @@ void forge_finish_loading(void) {
     (*env)->CallStaticVoidMethod(env, g_host, m);
     fj_check(env, "Host.finishLoading");
     if (g_forge_loaded_hook) g_forge_loaded_hook(env);   /* what the bridge reads once the mods have loaded */
-    /* the states a mod may have reached only now (errored during init) belong on the mods screen */
-    for (int i = 0; i < g_mod_count; i++) free(g_mod_lines[i]);
-    free(g_mod_lines);
-    g_mod_lines = NULL;
-    g_mod_count = 0;
-    read_mod_list(env);
+    reread_mod_list(env);
+}
+
+/* FMLClientHandler.finishMinecraftLoading -> Loader.loadingComplete: FMLLoadCompleteEvent - after the engine's model
+ * bake, as Forge's mods meet their models baked there (Host.loadingComplete) - and the "Loading" bar comes off the
+ * loading screen */
+void forge_loading_complete(void) {
+    if (!g_booted || !g_host) return;
+    JNIEnv *env = fj_get_env();
+    if (!env) return;
+    jmethodID m = (*env)->GetStaticMethodID(env, g_host, "loadingComplete", "()V");
+    if (!m) { (*env)->ExceptionClear(env); return; }    /* a shim from before it */
+    (*env)->CallStaticVoidMethod(env, g_host, m);
+    fj_check(env, "Host.loadingComplete");
+    reread_mod_list(env);
+}
+
+/* What the loading screen asks before forge_boot runs: whether it is going to start a JVM - the settings allow it,
+ * there are jars in mods/ and there is a shim jar - which is when FML's splash is shown rather than vanilla's. Java
+ * itself is not looked for here: a machine without it is found out (and told) by forge_boot a moment later. */
+int forge_will_boot(const char *root, const char *gamedir) {
+    struct settings s;
+    settings_load(&s, gamedir);
+    if (!s.enabled || !mods_present(gamedir)) return 0;
+    return find_jar(&s, root, gamedir, g_jar, sizeof g_jar);
+}
+
+/* The shim jar forge_will_boot found, or "" (the loading screen reads FML's anvil out of it) */
+const char *forge_shim_jar(void) { return g_jar; }
+
+/* SplashProgress.drawMemoryBar's numbers: Runtime.maxMemory, totalMemory and freeMemory, in bytes. 0 while there is
+ * no JVM. The loading screen's own thread asks for every frame it draws (gui_splash.c), and is attached to the JVM
+ * by the first call (fj_get_env); it is the one caller while the mods load, so the lookups below are made once, by
+ * whichever thread asks first. */
+int forge_memory(long long *max, long long *total, long long *free_bytes) {
+    static jclass rt_class;
+    static jmethodID get_rt, m_max, m_total, m_free;
+    if (!fj_env) return 0;
+    JNIEnv *env = fj_get_env();
+    if (!env) return 0;
+    if (!rt_class) {
+        jclass c = (*env)->FindClass(env, "java/lang/Runtime");
+        if (!c) { (*env)->ExceptionClear(env); return 0; }
+        rt_class = (jclass)(*env)->NewGlobalRef(env, c);
+        (*env)->DeleteLocalRef(env, c);
+        get_rt = (*env)->GetStaticMethodID(env, rt_class, "getRuntime", "()Ljava/lang/Runtime;");
+        m_max = (*env)->GetMethodID(env, rt_class, "maxMemory", "()J");
+        m_total = (*env)->GetMethodID(env, rt_class, "totalMemory", "()J");
+        m_free = (*env)->GetMethodID(env, rt_class, "freeMemory", "()J");
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if (!get_rt || !m_max || !m_total || !m_free) return 0;
+    jobject rt = (*env)->CallStaticObjectMethod(env, rt_class, get_rt);
+    if (!rt) { (*env)->ExceptionClear(env); return 0; }
+    *max = (long long)(*env)->CallLongMethod(env, rt, m_max);
+    *total = (long long)(*env)->CallLongMethod(env, rt, m_total);
+    *free_bytes = (long long)(*env)->CallLongMethod(env, rt, m_free);
+    (*env)->DeleteLocalRef(env, rt);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return 0; }
+    return 1;
+}
+
+/* the loading screen's thread, before it ends: the JVM forgets it (a thread that was never attached is left alone) */
+void forge_thread_detach(void) {
+    JNIEnv *env = NULL;
+    if (!fj_vm || thread_is_client()) return;
+    if ((*fj_vm)->GetEnv(fj_vm, (void **)&env, JNI_VERSION_1_8) == JNI_OK) fj_detach_thread();
 }
 
 void forge_shutdown(void) {
@@ -415,6 +553,33 @@ void forge_shutdown(void) {
 }
 
 int forge_mod_count(void) { return g_mod_count; }
+
+/* Host.haltReport, once: FML's error screen's lines (forge.h) */
+int forge_halt_report(const char *const **lines) {
+    static char **report;
+    static int count = -1;
+    if (count < 0) {
+        count = 0;
+        JNIEnv *env = g_booted && g_host ? fj_get_env() : NULL;
+        jmethodID m = env ? (*env)->GetStaticMethodID(env, g_host, "haltReport", "()[Ljava/lang/String;") : NULL;
+        if (env && !m) (*env)->ExceptionClear(env);          /* a shim from before it */
+        jobjectArray a = m ? (jobjectArray)(*env)->CallStaticObjectMethod(env, g_host, m) : NULL;
+        if (env && fj_check(env, "Host.haltReport")) a = NULL;
+        if (a) {
+            jsize n = (*env)->GetArrayLength(env, a);
+            report = (char **)xcalloc((size_t)n + 1, sizeof *report);
+            for (jsize i = 0; i < n; i++) {
+                jstring s = (jstring)(*env)->GetObjectArrayElement(env, a, i);
+                report[i] = fj_cstr_dup(env, s);
+                if (s) (*env)->DeleteLocalRef(env, s);
+            }
+            count = (int)n;
+            (*env)->DeleteLocalRef(env, a);
+        }
+    }
+    if (lines) *lines = (const char *const *)report;
+    return count;
+}
 
 const char *forge_status(void) { return g_status[0] ? g_status : NULL; }
 

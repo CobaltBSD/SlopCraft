@@ -82,6 +82,10 @@ extern Options g_options;
 void options_defaults(Options *o);
 void options_load(Options *o, const char *path);
 void options_save(const Options *o, const char *path);
+/* [fgmisc] saveOptions' text (malloc'd), and one "key:value" line applied as loadOptions applies it (1: a key of
+ * vanilla's) - the Forge layer's GameSettings reads and writes the engine's options through them */
+char *options_text(const Options *o);
+int  options_set(Options *o, const char *key, const char *value);
 float options_fov_degrees(const Options *o);
 /* Float.toString (e.g. 1.0, 0.44366196, 1.0E-4) */
 void options_java_float(float f, char *out, int n);

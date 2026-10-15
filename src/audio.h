@@ -6,6 +6,7 @@
 #ifndef SC_AUDIO_H
 #define SC_AUDIO_H
 
+#include <stddef.h>     /* size_t: <stdint.h> does not define it (mingw's happens to; OpenBSD's does not) */
 #include <stdint.h>
 
 #define AUDIO_RATE 44100
@@ -52,14 +53,27 @@ int sound_pick_file(const char *event, char *out, size_t n, float *volume, float
 /* a sound file with no sounds.json event (ns, "sounds/x.ogg"): a mod driving paulscode itself; 0 when not started */
 uint32_t sound_play_file(const char *ns, const char *path, int category, float x, float y, float z, float volume,
                          float pitch, int attenuate, int loop);
-/* ITickableSound: move a playing sound and change its volume/pitch (the values a MovingSound would report this tick) */
+/* paulscode's setPosition / setVolume / setPitch on a playing source (volume and pitch before the sounds.json factors) */
 void sound_update_handle(uint32_t handle, float x, float y, float z, float volume, float pitch);
+/* ITickableSound (MovingSound): SoundManager.playSound starts it from `init`, the ISound fields its constructor set,
+ * and every SoundManager.updateAllSounds (sound_tick) then calls `tick` with a copy of `ctx` and the fields to
+ * change; tick returns ISound.isDonePlaying. It stops being called once the sound is stopped and removed. tick runs
+ * with the sound engine's lock held and must not call any sound_* function. Returns 0 when playSound skipped it. */
+typedef struct { float x, y, z, volume, pitch; } SoundTickState;
+typedef int (*SoundTickFn)(void *ctx, SoundTickState *st);
+#define SOUND_TICK_CTX 32
+uint32_t sound_play_tickable(const char *event, int category, int attenuate, const SoundTickState *init,
+                             SoundTickFn tick, const void *ctx, size_t ctx_size);
+/* SoundManager.isSoundPlaying (MusicTicker): playing, or stopped but not yet removed at least 20 ticks after start */
+int  sound_manager_is_playing(uint32_t handle);
 /* SoundManager.pauseAllSounds / resumeAllSounds (singleplayer pause menu) */
 void sound_pause_all(void);
 void sound_resume_all(void);
 /* SoundManager.playDelayedSound: starts the sound `ticks` client ticks from now */
 void sound_play_delayed(const char *event, int category, float x, float y, float z, float volume, float pitch, int ticks);
 int  sound_is_playing(uint32_t handle);
+/* the ISoundEventListeners (subtitles) told of a known event played some other way (the Forge layer's SoundManager) */
+void sound_notify_listeners(const char *event, float x, float y, float z, float volume, int attenuate);
 /* SoundManager.stop(name, category): event "" = all; category < 0 = any category */
 void sound_stop(const char *event, int category);
 /* Minecraft.getAmbientMusicType inputs the listener entity can't provide: GuiWinGame open, dragon fight */

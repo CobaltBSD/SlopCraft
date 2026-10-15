@@ -31,6 +31,9 @@
 #include "particles.h"
 #include "scoreboard.h"
 #include <setjmp.h>
+void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out);   /* server_send.c */
+const char *item_translation_key(const ItemStack *s);                                                     /* item.c */
+int sv_player_in_world(const ServerPlayer *sp, const World *w);                                           /* server_players.c */
 #include <math.h>
 #include <ctype.h>
 #include <stdarg.h>
@@ -47,12 +50,14 @@
  * prototype, see crafting.c / dispense.c) */
 Nbt *tile_get(World *w, int x, int y, int z);            /* tileentity.c */
 Nbt *tile_get_or_create(World *w, int x, int y, int z);  /* tileentity.c */
+void tile_fill_loot(World *w, int x, int y, int z, Entity *player);   /* tileentity.c: TileEntityLockableLoot.fillWithLoot */
 Nbt *nbt_clone(const Nbt *t);                             /* item.c */
 void nbt_remove(Nbt *c, const char *name);                /* entity.c */
 int  potion_is_instant(int p);                            /* potion.c */
 int  potion_id_by_name(const char *n);                    /* potion.c */
 int  potion_lookup(const char *n, int *id);               /* potion.c */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out); /* gui.c */
+void hud_set_default_title_times(void);                                                              /* gui.c */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);                          /* gui.c */
 void loot_set_world_dir(const char *save_dir);                                                     /* loot.c */
 
@@ -503,18 +508,6 @@ static void sb_quote(SB *s, const char *t) {
     }
     sb_put(s, "\"");
 }
-static void sb_quote_json(SB *s, const char *t) {
-    sb_put(s, "\"");
-    char ch[8];
-    for (; *t; t++) {
-        unsigned char c = (unsigned char)*t;
-        if (c == '"' || c == '\\') { ch[0] = '\\'; ch[1] = (char)c; ch[2] = 0; }
-        else if (c < 0x20) snprintf(ch, sizeof ch, "\\u%04x", c);
-        else { ch[0] = (char)c; ch[1] = 0; }
-        sb_put(s, ch);
-    }
-    sb_put(s, "\"");
-}
 static void nbt_str(SB *s, const Nbt *t) {
     char num[64];
     switch (t->type) {
@@ -663,6 +656,7 @@ typedef struct Sender {
     int depth;
     char *capture;         /* CommandBlockBaseLogic.sendMessage: the last message becomes LastOutput (NULL: chat) */
     int capture_len;
+    struct TC *capture_tc; /* [items] that message as the component it was sent as */
     const char *name;      /* ICommandSender.getName override (a command block logic's CustomName, "@" by default) */
     int broadcast;         /* sendCommandFeedback(): notifications also reach the other operators (the local player) */
     int is_logic;          /* a CommandBlockBaseLogic: notifications reach it only while track_output is set */
@@ -778,9 +772,23 @@ static const char *strip_codes(const char *text, char *out, size_t n) {
     return out;
 }
 
+typedef struct TC TC;
+static void tc_free(TC *c);
+static TC *tc_message(const char *style, const char *text, const char *key, int n, const char *const *args);
+
 /* ICommandSender.sendMessage. A command block captures the text as its LastOutput instead of printing it; the
- * dedicated server's console sender writes it to the server log. */
-static void sender_message(Sender *s, const char *style, const char *text) {
+ * dedicated server's console sender writes it to the server log. tc: the message as a component (NULL: a text one) */
+static void sender_message_tc(Sender *s, const char *style, const char *text, TC *tc);
+static void sender_message(Sender *s, const char *style, const char *text) { sender_message_tc(s, style, text, NULL); }
+static void sender_message_tc(Sender *s, const char *style, const char *text, TC *tc) {
+    if (!s->feedback) { tc_free(tc); return; }
+    if (s->capture) {
+        snprintf(s->capture, (size_t)s->capture_len, "%s%s", style, text);
+        tc_free(s->capture_tc);
+        s->capture_tc = tc ? tc : tc_message(style, text, NULL, 0, NULL);
+        return;
+    }
+    tc_free(tc);
     if (!s->feedback) return;
     if (s->rcon) { buf_push(s->rcon, text, strlen(text)); return; }
     if (s->is_console) {
@@ -796,8 +804,7 @@ static void sender_message(Sender *s, const char *style, const char *text) {
         sv_send_chat_text(s->remote, joined, 1);    /* ChatType.SYSTEM */
         return;
     }
-    if (!s->capture) { game_chat(s->g, "%s%s", style, text); return; }
-    snprintf(s->capture, (size_t)s->capture_len, "%s%s", style, text);
+    game_chat(s->g, "%s%s", style, text);
 }
 static void say_raw(Sender *s, const char *text) { sender_message(s, "", text); }
 
@@ -818,10 +825,13 @@ const char *commands_owner(const char *name) {
 }
 static void say_tr(Sender *s, const char *style, const char *key, int n, ...) {
     va_list ap;
+    const char *v[8] = {0};
     va_start(ap, n);
-    const char *t = tr_va(key, n, ap);
+    for (int i = 0; i < n && i < 8; i++) v[i] = va_arg(ap, const char *);
     va_end(ap);
-    sender_message(s, style, t);
+    const char *t = tr_args(key, n, v);
+    /* a command block keeps the TextComponentTranslation it was sent (LastOutput) */
+    sender_message_tc(s, style, t, s->capture && s->feedback ? tc_message(style, NULL, key, n < 8 ? n : 8, v) : NULL);
 }
 /* the local player's sendMessage (reaches the chat even from a muted wrapper, like EntityPlayerMP.sendMessage) */
 static void player_say(Sender *s, const char *style, const char *text) {
@@ -953,9 +963,11 @@ static const char *ent_name(const Entity *e) {
     if (e->custom_name && e->custom_name[0]) return e->custom_name;
     char key[128];
     snprintf(key, sizeof key, "entity.%s.name", e->type && e->type->old_name ? e->type->old_name : "generic");
+    /* [player agent] Entity.getName: I18n.translateToLocal hands back the key itself when it has no translation
+     * (1.12 has no entity.ItemFrame.name, so an item frame is "entity.ItemFrame.name") */
     const char *v = i18n(key);
     char *b = ring();
-    snprintf(b, 128, "%s", v == key ? i18n("entity.generic.name") : v);
+    snprintf(b, 128, "%s", v);
     return b;
 }
 /* Entity.getCachedUniqueIdString */
@@ -1342,6 +1354,10 @@ static int slot_for_stack(const ItemStack *st) {
     if (stack_empty(st)) return EQ_MAINHAND;
     if (st->id == 86 || st->id == 397) return EQ_HEAD;                       /* pumpkin, skull */
     const Item *it = item_by_id(st->id);
+    if (it && it->mod_handle > 0) {                                          /* Forge: Item.getEquipmentSlot first */
+        int ms = stack_mod_equip_slot(st, NULL);
+        if (ms >= 0) return ms;
+    }
     if (it && it->kind == ITEM_ARMOR) return EQ_FEET + it->armor_slot;
     if (st->id == 443) return EQ_CHEST;                                      /* elytra */
     if (st->id == 442) return EQ_OFFHAND;                                    /* shield */
@@ -1639,7 +1655,15 @@ static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {
     int players_only = kind != 'e';
     int r_type = kind == 'r' && type_arg;
     int r = sm_int(&m, "r", -1);
-    int count_ent = world_entity_count(w);
+    /* EntitySelector.getWorlds: a selector with none of x, y, z, dx, dy, dz, r, rm searches every world the server
+     * has (server.worlds: the overworld, the Nether, the End, then the rest), else the sender's */
+    World *worlds[SV_MAX_WORLDS + 1];
+    int nworlds = 0;
+    int bound = sm_has(&m, "x") || sm_has(&m, "y") || sm_has(&m, "z") || has_delta || sm_has(&m, "r") || sm_has(&m, "rm");
+    if (!bound && g_server.running) {
+        for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i]) worlds[nworlds++] = g_server.worlds[i];
+    }
+    if (!nworlds) worlds[nworlds++] = w;
     enum { Q_PLAYERS, Q_PLAYERS_ALIVE, Q_PLAYERS_BOX, Q_BOX, Q_ALL } q;
     AABB box = {0, 0, 0, 0, 0, 0};
     if (has_delta) {
@@ -1652,8 +1676,14 @@ static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {
     } else if (kind == 'a') q = Q_PLAYERS;
     else if (kind == 'p' || (kind == 'r' && !r_type)) q = Q_PLAYERS_ALIVE;
     else q = Q_ALL;
+    for (int wi = 0; wi < nworlds; wi++) {
+    World *ww = worlds[wi];
+    int count_ent = world_entity_count(ww);
     for (int i = 0; i < count_ent && n < MAX_SEL; i++) {
-        Entity *e = world_entity_at(w, i);
+        Entity *e = world_entity_at(ww, i);
+        /* [player agent] lightning bolts are World.weatherEffects: in neither loadedEntityList nor the chunk lists the
+         * selectors read */
+        if (e->type && e->kind != ENT_PLAYER && entity_is_type(e, "lightning_bolt")) continue;
         if (!cls_ok(e, cls)) continue;
         int player_query = q == Q_PLAYERS || q == Q_PLAYERS_ALIVE || q == Q_PLAYERS_BOX;
         if (player_query && !is_player(e)) continue;
@@ -1662,6 +1692,7 @@ static int sel_match(X *x, const char *str, int cls, Entity **out, int max) {
         if ((q == Q_PLAYERS_BOX || q == Q_BOX) && !bb_intersects(box, e->bb)) continue;
         if (!sel_pred(&p, e)) continue;
         list[n++] = e;
+    }
     }
 
     /* getEntitiesFromPredicates */
@@ -1728,6 +1759,8 @@ void sv_send_particles(ServerPlayer *sp, int type, int long_distance, double x, 
 void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z,
                           float vol, float pitch);
 void sv_player_set_game_type(ServerPlayer *sp, int gt);   /* EntityPlayerMP.setGameType */
+void sv_world_particles(World *w, ServerPlayer *only, int type, int long_distance, double x, double y, double z, int count,
+                        double dx, double dy, double dz, double speed, int param);   /* server_send.c */
 
 /* the connection to send a one-player effect over, or NULL for the local client (which plays it itself) */
 static ServerPlayer *served_player(Player *p) {
@@ -1817,6 +1850,13 @@ static Nbt *cmd_tile(World *w, int x, int y, int z) {
 
 /* shared block helpers */
 static void clear_inventory(World *w, int x, int y, int z) {           /* IInventory.clear */
+    /* [luaent] a mod's tile entity: its live inventory written to its record, emptied there and read back */
+    if (g_mods_tile_command_hook && g_mods_tile_command_hook(w, x, y, z, 0)) {
+        Nbt *t = tile_get(w, x, y, z);
+        if (t) nbt_remove(t, "Items");
+        g_mods_tile_command_hook(w, x, y, z, 1);
+        return;
+    }
     Nbt *t = tile_get(w, x, y, z);
     if (t) nbt_remove(t, "Items");
 }
@@ -1825,6 +1865,7 @@ static void mark_tile_dirty(World *w, int x, int z) {
     if (c) c->is_modified = 1;
 }
 /* TileEntity.readFromNBT: the compound's content becomes `src` (id kept, x/y/z forced) */
+void tile_spawner_mark_read(Nbt *t);   /* tileentity.c */
 static void tile_read_nbt(World *w, Nbt *te, const Nbt *src, int x, int y, int z) {
     char id[96];
     snprintf(id, sizeof id, "%s", nbt_string(te, "id", ""));
@@ -1842,6 +1883,7 @@ static void tile_read_nbt(World *w, Nbt *te, const Nbt *src, int x, int y, int z
     nbt_set_int(te, TAG_INT, "x", x);
     nbt_set_int(te, TAG_INT, "y", y);
     nbt_set_int(te, TAG_INT, "z", z);
+    if (!strcmp(id, "minecraft:mob_spawner")) tile_spawner_mark_read(te);   /* [adv] MobSpawnerBaseLogic.readFromNBT */
     mark_tile_dirty(w, x, z);
     if (g_mods_tile_command_hook) g_mods_tile_command_hook(w, x, y, z, 1);
 }
@@ -1881,7 +1923,7 @@ static int adv_perform(Player *p, Advancement *a, int grant) {
     }
     if (!adv_player_has_progress(p, a)) return 0;
     for (int i = 0; i < a->criteria_count; i++)
-        if (adv_player_obtained(p, a, i, NULL)) adv_revoke(a, a->criteria[i].name);
+        if (adv_player_obtained(p, a, i, NULL)) adv_revoke(p, a, a->criteria[i].name);
     return 1;
 }
 static void adv_collect_children(Advancement *a, Advancement ***l, int *n) {
@@ -1918,7 +1960,7 @@ static void c_advancement(X *x, int argc, char **argv) {
         Advancement *a = find_adv(x, argv[3]);
         if (mode == 0 && argc == 5) {
             if (adv_crit_index(a, argv[4]) < 0) xfail(x, "commands.advancement.criterionNotFound", 2, a->id, argv[4]);
-            int ok = grant ? adv_grant(p, a, argv[4]) : adv_revoke(a, argv[4]);
+            int ok = grant ? adv_grant(p, a, argv[4]) : adv_revoke(p, a, argv[4]);
             if (!ok) { snprintf(key, sizeof key, "%s.criterion.failed", base); xfail(x, key, 3, a->id, ent_name(&p->e), argv[4]); }
             snprintf(key, sizeof key, "%s.criterion.success", base);
             notify(x, 0, key, 3, a->id, ent_name(&p->e), argv[4]);
@@ -1957,6 +1999,849 @@ static void c_advancement(X *x, int argc, char **argv) {
     notify(x, 0, "commands.advancement.test.criterion.success", 3, ent_name(&tp->e), a->id, argv[3]);
 }
 
+/* ---- ITextComponent: the deserializer, TextComponentUtils.processComponent and the serializer ----
+ * A component is kept as vanilla's object graph (TC below) so that what /tellraw and /title send, and what a
+ * resolved written book stores, is the JSON vanilla's ITextComponent.Serializer writes for it: style keys first
+ * (bold, italic, underlined, strikethrough, obfuscated, color, insertion, clickEvent, hoverEvent), then "extra", then
+ * the content (text / translate + with / score / selector / keybind), with Gson's HTML-safe string escapes. */
+enum { TC_OK, TC_PARSE, TC_RUNTIME, TC_NONE };
+enum { TK_TEXT, TK_TRANSLATE, TK_SCORE, TK_SELECTOR, TK_KEYBIND };
+typedef struct { char *s; TC *c; } TCArg;   /* a TextComponentTranslation argument: a String, a component or null */
+struct TC {
+    int kind;
+    char *a;                 /* text, translation key, score name, selector or keybind */
+    char *objective, *value; /* TextComponentScore */
+    TCArg *args;
+    int nargs;
+    TC **sib;
+    int nsib;
+    signed char flag[5];     /* bold, italic, underlined, strikethrough, obfuscated: -1 = null */
+    int color;               /* TextFormatting ordinal, -1 = null */
+    char *insertion;
+    int click;               /* ClickEvent.Action + 1 (0: none) */
+    char *click_value;
+    int hover;               /* HoverEvent.Action + 1 (0: none) */
+    TC *hover_value;
+};
+static const char *const TC_FLAGS[5] = {"bold", "italic", "underlined", "strikethrough", "obfuscated"};
+static const char *const TC_CLICK[5] = {"open_url", "open_file", "run_command", "suggest_command", "change_page"};
+static const char *const TC_HOVER[3] = {"show_text", "show_item", "show_entity"};
+
+static TC *tc_new(int kind, const char *a) {
+    TC *c = xcalloc(1, sizeof *c);
+    c->kind = kind;
+    c->a = xstrdup(a ? a : "");
+    memset(c->flag, -1, sizeof c->flag);
+    c->color = -1;
+    return c;
+}
+static void tc_free(TC *c) {
+    if (!c) return;
+    free(c->a); free(c->objective); free(c->value); free(c->insertion); free(c->click_value);
+    for (int i = 0; i < c->nargs; i++) { free(c->args[i].s); tc_free(c->args[i].c); }
+    free(c->args);
+    for (int i = 0; i < c->nsib; i++) tc_free(c->sib[i]);
+    free(c->sib);
+    tc_free(c->hover_value);
+    free(c);
+}
+static void tc_append(TC *c, TC *s) {
+    c->sib = xrealloc(c->sib, sizeof(TC *) * (size_t)(c->nsib + 1));
+    c->sib[c->nsib++] = s;
+}
+static int tc_style_empty(const TC *c) {
+    for (int i = 0; i < 5; i++) if (c->flag[i] >= 0) return 0;
+    return c->color < 0 && !c->insertion && !c->click && !c->hover;
+}
+static TC *tc_clone(const TC *c) {
+    TC *r = tc_new(c->kind, c->a);
+    r->objective = c->objective ? xstrdup(c->objective) : NULL;
+    r->value = c->value ? xstrdup(c->value) : NULL;
+    r->nargs = c->nargs;
+    r->args = xcalloc((size_t)(c->nargs > 0 ? c->nargs : 1), sizeof(TCArg));
+    for (int i = 0; i < c->nargs; i++) {
+        r->args[i].s = c->args[i].s ? xstrdup(c->args[i].s) : NULL;
+        r->args[i].c = c->args[i].c ? tc_clone(c->args[i].c) : NULL;
+    }
+    for (int i = 0; i < c->nsib; i++) tc_append(r, tc_clone(c->sib[i]));
+    memcpy(r->flag, c->flag, sizeof r->flag);
+    r->color = c->color;
+    r->insertion = c->insertion ? xstrdup(c->insertion) : NULL;
+    r->click = c->click;
+    r->click_value = c->click_value ? xstrdup(c->click_value) : NULL;
+    r->hover = c->hover;
+    r->hover_value = c->hover_value ? tc_clone(c->hover_value) : NULL;
+    return r;
+}
+/* Style.createShallowCopy */
+static void tc_copy_style(TC *to, const TC *from) {
+    memcpy(to->flag, from->flag, sizeof to->flag);
+    to->color = from->color;
+    free(to->insertion);
+    to->insertion = from->insertion ? xstrdup(from->insertion) : NULL;
+    to->click = from->click;
+    free(to->click_value);
+    to->click_value = from->click_value ? xstrdup(from->click_value) : NULL;
+    to->hover = from->hover;
+    tc_free(to->hover_value);
+    to->hover_value = from->hover_value ? tc_clone(from->hover_value) : NULL;   /* the same HoverEvent object */
+}
+
+/* JsonElement.getAsString (a primitive, or an array of exactly one element that has one); NULL when it throws */
+static const char *tc_as_string(const JVal *v) {
+    if (!v) return NULL;
+    if (v->type == J_STR) return v->str;
+    if (v->type == J_BOOL) return v->boolean ? "true" : "false";
+    if (v->type == J_NUM) return v->str ? v->str : "0";
+    if (v->type == J_ARR && v->count == 1) return tc_as_string(v->items[0]);
+    return NULL;
+}
+static int tc_is_prim(const JVal *v) { return v && (v->type == J_STR || v->type == J_NUM || v->type == J_BOOL); }
+/* JsonElement.getAsBoolean: Boolean.parseBoolean of a string; -1 when it throws */
+static int tc_as_bool(const JVal *v) {
+    if (!v) return -1;
+    if (v->type == J_BOOL) return v->boolean;
+    if (v->type == J_ARR && v->count == 1) return tc_as_bool(v->items[0]);
+    if (v->type != J_STR && v->type != J_NUM) return -1;
+    const char *s = tc_as_string(v);
+    return (s[0] | 32) == 't' && (s[1] | 32) == 'r' && (s[2] | 32) == 'u' && (s[3] | 32) == 'e' && !s[4];
+}
+
+static TC *tc_parse(const JVal *j, int *err);
+
+/* ITextComponent.Serializer.deserialize; NULL with *err == TC_OK is a null component (an empty array) */
+static TC *tc_parse(const JVal *j, int *err) {
+    if (*err) return NULL;
+    if (tc_is_prim(j)) return tc_new(TK_TEXT, tc_as_string(j));
+    if (j->type == J_NULL) { *err = TC_PARSE; return NULL; }   /* "Don't know how to turn null into a Component" */
+    if (j->type == J_ARR) {
+        TC *c = NULL;
+        for (int i = 0; i < j->count && !*err; i++) {
+            TC *s = tc_parse(j->items[i], err);
+            if (*err) { tc_free(s); break; }
+            if (!c) c = s;
+            else if (!s) *err = TC_RUNTIME;                    /* appendSibling(null) */
+            else tc_append(c, s);
+        }
+        if (*err) { tc_free(c); return NULL; }
+        return c;
+    }
+    const JVal *t;
+    TC *c = NULL;
+    if ((t = json_get(j, "text"))) {
+        const char *s = tc_as_string(t);
+        if (!s) { *err = TC_RUNTIME; return NULL; }
+        c = tc_new(TK_TEXT, s);
+    } else if ((t = json_get(j, "translate"))) {
+        const char *s = tc_as_string(t);
+        if (!s) { *err = TC_RUNTIME; return NULL; }
+        c = tc_new(TK_TRANSLATE, s);
+        const JVal *w = json_get(j, "with");
+        if (w) {
+            if (w->type != J_ARR) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+            c->args = xcalloc((size_t)(w->count > 0 ? w->count : 1), sizeof(TCArg));
+            for (int i = 0; i < w->count; i++) {
+                TC *a = tc_parse(w->items[i], err);
+                c->nargs++;
+                if (*err) { tc_free(a); tc_free(c); return NULL; }
+                /* a plain TextComponentString argument (no style, no siblings) becomes its String */
+                if (a && a->kind == TK_TEXT && tc_style_empty(a) && !a->nsib) { c->args[i].s = xstrdup(a->a); tc_free(a); }
+                else c->args[i].c = a;
+            }
+        }
+    } else if ((t = json_get(j, "score"))) {
+        if (t->type != J_OBJ) { *err = TC_RUNTIME; return NULL; }
+        const JVal *n = json_get(t, "name"), *o = json_get(t, "objective"), *v = json_get(t, "value");
+        if (!n || !o || !tc_is_prim(n) || !tc_is_prim(o) || (v && !tc_is_prim(v))) { *err = TC_PARSE; return NULL; }
+        c = tc_new(TK_SCORE, tc_as_string(n));
+        c->objective = xstrdup(tc_as_string(o));
+        if (v) c->value = xstrdup(tc_as_string(v));
+    } else if ((t = json_get(j, "selector")) || (t = json_get(j, "keybind"))) {
+        if (!tc_is_prim(t)) { *err = TC_PARSE; return NULL; }
+        c = tc_new(json_get(j, "selector") ? TK_SELECTOR : TK_KEYBIND, tc_as_string(t));
+    } else {
+        *err = TC_PARSE;
+        return NULL;
+    }
+    const JVal *extra = json_get(j, "extra");
+    if (extra) {
+        if (extra->type != J_ARR) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        if (extra->count <= 0) { tc_free(c); *err = TC_PARSE; return NULL; }   /* "Unexpected empty array of components" */
+        for (int i = 0; i < extra->count; i++) {
+            TC *s = tc_parse(extra->items[i], err);
+            if (!*err && !s) *err = TC_RUNTIME;
+            if (*err) { tc_free(s); tc_free(c); return NULL; }
+            tc_append(c, s);
+        }
+    }
+    /* Style.Serializer.deserialize */
+    for (int i = 0; i < 5; i++) {
+        const JVal *f = json_get(j, TC_FLAGS[i]);
+        if (!f) continue;
+        int b = tc_as_bool(f);
+        if (b < 0) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        c->flag[i] = (signed char)b;
+    }
+    if ((t = json_get(j, "color"))) {   /* EnumTypeAdapterFactory: nextString of a string or a number, else it throws */
+        if (t->type == J_STR || t->type == J_NUM) {
+            const char *s = tc_as_string(t);
+            for (int i = 0; i < 22 && c->color < 0; i++) if (!strcmp(sb_formatting_name(i), s)) c->color = i;
+        } else if (t->type != J_NULL) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+    }
+    if ((t = json_get(j, "insertion"))) {
+        const char *s = tc_as_string(t);
+        if (!s) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        c->insertion = xstrdup(s);
+    }
+    if ((t = json_get(j, "clickEvent"))) {
+        if (t->type != J_OBJ) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        const JVal *a = json_get(t, "action"), *v = json_get(t, "value");
+        if ((a && !tc_is_prim(a)) || (v && !tc_is_prim(v))) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        int act = 0;
+        for (int k = 0; a && k < 5; k++) if (!strcmp(TC_CLICK[k], tc_as_string(a))) act = k + 1;
+        if (act && v && act != 2) { c->click = act; c->click_value = xstrdup(tc_as_string(v)); }   /* open_file: not in chat */
+    }
+    if ((t = json_get(j, "hoverEvent"))) {
+        if (t->type != J_OBJ) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        const JVal *a = json_get(t, "action"), *v = json_get(t, "value");
+        if (a && !tc_is_prim(a)) { tc_free(c); *err = TC_RUNTIME; return NULL; }
+        TC *val = v && v->type != J_NULL ? tc_parse(v, err) : NULL;
+        if (*err) { tc_free(val); tc_free(c); return NULL; }
+        int act = 0;
+        for (int k = 0; a && k < 3; k++) if (!strcmp(TC_HOVER[k], tc_as_string(a))) act = k + 1;
+        if (act && val) { c->hover = act; c->hover_value = val; }
+        else tc_free(val);
+    }
+    return c;
+}
+
+/* JsonWriter with htmlSafe (Gson's default, which ITextComponent.Serializer's GSON keeps) */
+static void tc_quote(SB *b, const char *s) {
+    sb_put(b, "\"");
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char t[8];
+        switch (*p) {
+        case '"': sb_put(b, "\\\""); break;
+        case '\\': sb_put(b, "\\\\"); break;
+        case '\t': sb_put(b, "\\t"); break;
+        case '\b': sb_put(b, "\\b"); break;
+        case '\n': sb_put(b, "\\n"); break;
+        case '\r': sb_put(b, "\\r"); break;
+        case '\f': sb_put(b, "\\f"); break;
+        case '<': case '>': case '&': case '=': case '\'':
+            snprintf(t, sizeof t, "\\u%04x", *p);
+            sb_put(b, t);
+            break;
+        default:
+            if (*p < 0x20) { snprintf(t, sizeof t, "\\u%04x", *p); sb_put(b, t); }
+            else if (*p == 0xE2 && p[1] == 0x80 && (p[2] == 0xA8 || p[2] == 0xA9)) { sb_put(b, p[2] == 0xA8 ? "\\u2028" : "\\u2029"); p += 2; }
+            else { t[0] = (char)*p; t[1] = 0; sb_put(b, t); }
+        }
+    }
+    sb_put(b, "\"");
+}
+
+/* ITextComponent.Serializer.serialize */
+static void tc_write(SB *b, const TC *c) {
+    int first = 1;
+#define TC_KEY(k) do { sb_put(b, first ? "{" : ","); first = 0; tc_quote(b, k); sb_put(b, ":"); } while (0)
+    for (int i = 0; i < 5; i++) if (c->flag[i] >= 0) { TC_KEY(TC_FLAGS[i]); sb_put(b, c->flag[i] ? "true" : "false"); }
+    if (c->color >= 0) { TC_KEY("color"); tc_quote(b, sb_formatting_name(c->color)); }
+    if (c->insertion) { TC_KEY("insertion"); tc_quote(b, c->insertion); }
+    if (c->click) {
+        TC_KEY("clickEvent");
+        sb_put(b, "{\"action\":");
+        tc_quote(b, TC_CLICK[c->click - 1]);
+        sb_put(b, ",\"value\":");
+        tc_quote(b, c->click_value);
+        sb_put(b, "}");
+    }
+    if (c->hover) {
+        TC_KEY("hoverEvent");
+        sb_put(b, "{\"action\":");
+        tc_quote(b, TC_HOVER[c->hover - 1]);
+        sb_put(b, ",\"value\":");
+        tc_write(b, c->hover_value);
+        sb_put(b, "}");
+    }
+    if (c->nsib) {
+        TC_KEY("extra");
+        sb_put(b, "[");
+        for (int i = 0; i < c->nsib; i++) { if (i) sb_put(b, ","); tc_write(b, c->sib[i]); }
+        sb_put(b, "]");
+    }
+    switch (c->kind) {
+    case TK_TEXT: TC_KEY("text"); tc_quote(b, c->a); break;
+    case TK_TRANSLATE:
+        TC_KEY("translate");
+        tc_quote(b, c->a);
+        if (c->nargs > 0) {
+            sb_put(b, ",\"with\":[");
+            for (int i = 0; i < c->nargs; i++) {
+                if (i) sb_put(b, ",");
+                if (c->args[i].c) tc_write(b, c->args[i].c);
+                else tc_quote(b, c->args[i].s ? c->args[i].s : "null");   /* String.valueOf */
+            }
+            sb_put(b, "]");
+        }
+        break;
+    case TK_SCORE:
+        TC_KEY("score");
+        sb_put(b, "{\"name\":");
+        tc_quote(b, c->a);
+        sb_put(b, ",\"objective\":");
+        tc_quote(b, c->objective ? c->objective : "");
+        sb_put(b, ",\"value\":");
+        tc_quote(b, c->value ? c->value : "");
+        sb_put(b, "}");
+        break;
+    case TK_SELECTOR: TC_KEY("selector"); tc_quote(b, c->a); break;
+    default: TC_KEY("keybind"); tc_quote(b, c->a); break;
+    }
+    sb_put(b, "}");
+#undef TC_KEY
+}
+
+/* a TextComponentTranslation(key, args) (or, key NULL, a TextComponentString(text)) with the style a run of
+ * section-sign codes sets (CommandBase's red errors, the grey italic admin echo) */
+static TC *tc_message(const char *style, const char *text, const char *key, int n, const char *const *args) {
+    TC *c = tc_new(key ? TK_TRANSLATE : TK_TEXT, key ? key : text);
+    if (key) {
+        c->nargs = n;
+        c->args = xcalloc((size_t)(n > 0 ? n : 1), sizeof(TCArg));
+        for (int i = 0; i < n; i++) c->args[i].s = xstrdup(args[i] ? args[i] : "null");
+    }
+    for (const unsigned char *p = (const unsigned char *)(style ? style : ""); p[0]; p++) {
+        if (p[0] != 0xC2 || p[1] != 0xA7 || !p[2]) continue;
+        char code = (char)(p[2] | 32);
+        p += 2;
+        for (int i = 0; i < 22; i++) {
+            if (sb_formatting_code(i) != code) continue;
+            if (i < 16) c->color = i;
+            else if (i == 16) c->flag[4] = 1;   /* obfuscated */
+            else if (i == 17) c->flag[0] = 1;   /* bold */
+            else if (i == 18) c->flag[3] = 1;   /* strikethrough */
+            else if (i == 19) c->flag[2] = 1;   /* underline */
+            else if (i == 20) c->flag[1] = 1;   /* italic */
+        }
+    }
+    return c;
+}
+
+/* the JSON of a component (malloc'd) */
+static char *tc_to_json(const TC *c) {
+    SB b = {0};
+    sb_put(&b, "");
+    tc_write(&b, c);
+    return b.b;
+}
+
+/* NBTTagString.quoteAndEscape */
+static void tc_quote_nbt(SB *b, const char *s) {
+    sb_put(b, "\"");
+    for (; *s; s++) {
+        char t[3] = {0, 0, 0};
+        if (*s == '"' || *s == '\\') { t[0] = '\\'; t[1] = *s; } else t[0] = *s;
+        sb_put(b, t);
+    }
+    sb_put(b, "\"");
+}
+
+/* Entity.getName: a custom name, the player's name, EntityItem's "item." + its translation key, a tamed ocelot's
+ * "Cat", else "entity.<EntityList name>.name" - each through the server's I18n */
+static void tc_entity_name(Entity *e, char *out, size_t n) {
+    char key[160];
+    if (is_player(e)) { snprintf(out, n, "%s", ent_name(e)); return; }
+    if (e->custom_name && e->custom_name[0]) { snprintf(out, n, "%s", e->custom_name); return; }
+    if (e->kind == ENT_ITEM) {
+        const ItemStack *st = entity_display_item(e);
+        snprintf(key, sizeof key, "item.%s", stack_empty(st) ? "air" : item_translation_key(st));
+        snprintf(out, n, "%s", i18n(key));
+        return;
+    }
+    if (entity_is_type(e, "ocelot") && entity_get_int(e, "tamed", 0)) { snprintf(out, n, "%s", i18n("entity.Cat.name")); return; }
+    if (e->type && e->type->old_name && !(e->type->flags & ETF_UNKNOWN)) snprintf(key, sizeof key, "entity.%s.name", e->type->old_name);
+    else snprintf(key, sizeof key, "entity.generic.name");
+    snprintf(out, n, "%s", i18n(key));
+}
+
+/* Entity.getHoverEvent: show_entity with NBTTagCompound{name, id, type}.toString() (HashMap order name, id, type;
+ * players have no EntityList key, so no type) */
+static TC *tc_entity_hover(Entity *e) {
+    char name[256], uuid[64];
+    tc_entity_name(e, name, sizeof name);
+    uuid_string(e->uuid_most, e->uuid_least, uuid, sizeof uuid);
+    SB b = {0};
+    sb_put(&b, "{name:");
+    tc_quote_nbt(&b, name);
+    sb_put(&b, ",id:");
+    tc_quote_nbt(&b, uuid);
+    const char *type = is_player(e) ? NULL : entity_type_name(e);
+    if (type && type[0]) {
+        char rl[160];
+        snprintf(rl, sizeof rl, "%s%s", strchr(type, ':') ? "" : "minecraft:", type);
+        sb_put(&b, ",type:");
+        tc_quote_nbt(&b, rl);
+    }
+    sb_put(&b, "}");
+    TC *t = tc_new(TK_TEXT, b.b);
+    free(b.b);
+    return t;
+}
+
+/* Entity.getDisplayName / EntityPlayer.getDisplayName / EntityVillager.getDisplayName */
+static TC *tc_entity_display(Entity *e) {
+    char name[256], shown[320];
+    TC *c;
+    if (!is_player(e) && !(e->custom_name && e->custom_name[0]) && entity_is_type(e, "villager")) {
+        const char *career = villager_career_name(entity_get_int(e, "villager.profession", 0), entity_get_int(e, "villager.career", 0));
+        if (career) {
+            char key[96];
+            snprintf(key, sizeof key, "entity.Villager.%s", career);
+            c = tc_new(TK_TRANSLATE, key);
+            SbTeam *t = sb_entity_team(e);
+            if (t) c->color = t->color;
+            c->hover = 3;
+            c->hover_value = tc_entity_hover(e);
+            c->insertion = xstrdup(ent_uuid(e));
+            return c;
+        }
+    }
+    tc_entity_name(e, name, sizeof name);
+    SbTeam *team = sb_entity_team(e);                 /* ScorePlayerTeam.formatPlayerName: prefix + name + suffix */
+    if (team) snprintf(shown, sizeof shown, "%s%s%s", team->prefix, name, team->suffix);
+    else snprintf(shown, sizeof shown, "%s", name);
+    c = tc_new(TK_TEXT, shown);
+    if (is_player(e)) {
+        char cmd[96];
+        snprintf(cmd, sizeof cmd, "/msg %s ", name);
+        c->click = 4;
+        c->click_value = xstrdup(cmd);
+    }
+    c->hover = 3;
+    c->hover_value = tc_entity_hover(e);
+    c->insertion = xstrdup(is_player(e) ? name : ent_uuid(e));
+    return c;
+}
+
+/* TextComponentUtils.processComponent(sender, component, entity) */
+static TC *tc_process(X *x, const TC *c, Entity *target) {
+    TC *r;
+    if (c->kind == TK_SCORE) {
+        char name[200];
+        snprintf(name, sizeof name, "%s", c->a);
+        if (is_selector(name)) {
+            Entity *l[2];
+            int n = sel_match(x, name, CLS_ENTITY, l, 2);
+            if (n != 1) xfail(x, "commands.generic.selector.notFound", 1, name);
+            snprintf(name, sizeof name, "%s", is_player(l[0]) ? ent_name(l[0]) : ent_uuid(l[0]));
+        }
+        if (target && !strcmp(name, "*")) snprintf(name, sizeof name, "%s", ent_name(target));
+        r = tc_new(TK_SCORE, name);
+        r->objective = xstrdup(c->objective ? c->objective : "");
+        r->value = xstrdup(c->value ? c->value : "");
+        if (!r->value[0]) {                              /* TextComponentScore.resolve */
+            SbObjective *o = sb_objective(r->objective);
+            free(r->value);
+            r->value = NULL;
+            if (o && sb_has_score(name, o)) { char v[24]; snprintf(v, sizeof v, "%d", sb_score(name, o)->value); r->value = xstrdup(v); }
+            else r->value = xstrdup("");
+        }
+    } else if (c->kind == TK_SELECTOR) {
+        /* EntitySelector.matchEntitiesToTextComponent: CommandBase.join of the display names, or "" for none */
+        r = tc_new(TK_TEXT, "");
+        if (is_selector(c->a)) {
+            Entity **l = xmalloc(sizeof(Entity *) * MAX_SEL);
+            int n = sel_match(x, c->a, CLS_ENTITY, l, MAX_SEL);
+            for (int j = 0; j < n; j++) {
+                if (j > 0) tc_append(r, tc_new(TK_TEXT, j == n - 1 ? " and " : ", "));   /* appendText */
+                tc_append(r, tc_entity_display(l[j]));
+            }
+            free(l);
+        }
+    } else if (c->kind == TK_TRANSLATE) {
+        r = tc_new(TK_TRANSLATE, c->a);
+        r->nargs = c->nargs;
+        r->args = xcalloc((size_t)(c->nargs > 0 ? c->nargs : 1), sizeof(TCArg));
+        for (int i = 0; i < c->nargs; i++) {
+            if (c->args[i].c) r->args[i].c = tc_process(x, c->args[i].c, target);
+            else if (c->args[i].s) r->args[i].s = xstrdup(c->args[i].s);
+        }
+    } else {
+        r = tc_new(c->kind, c->a);
+    }
+    tc_copy_style(r, c);
+    for (int i = 0; i < c->nsib; i++) tc_append(r, tc_process(x, c->sib[i], target));
+    return r;
+}
+
+/* ---- TileEntity.readFromNBT + writeToNBT, as /blockdata, /testforblock and /clone see a tile entity ----
+ * The engine keeps a tile entity as the compound it was stored with, which may lack fields vanilla's writeToNBT
+ * always writes (a chest's empty Items list, a furnace's zero BurnTime, a lockable's Lock "") or hold them with other
+ * types. tile_vanilla_nbt reads a compound the way the vanilla class's readFromNBT does (NBTTagCompound's typed getters
+ * and their defaults, clamps, registry lookups) and writes it back the way its writeToNBT does. A tile entity this
+ * does not know (a mod's) is returned as stored. process_signs: TileEntitySign.readFromNBT's processComponent of the
+ * lines (a compound being read in, not the one already held). */
+static int nb_numeric(const Nbt *t) { return t && t->type >= TAG_BYTE && t->type <= TAG_DOUBLE; }
+/* NBTPrimitive.getInt / getLong / getShort / getByte / getFloat of a tag, or 0 when it is no number */
+static int64_t nb_long(const Nbt *c, const char *k) {
+    const Nbt *t = nbt_get(c, k);
+    if (!nb_numeric(t)) return 0;
+    if (t->type == TAG_FLOAT || t->type == TAG_DOUBLE) return (int64_t)t->v.d;   /* (long)data */
+    return t->v.i;
+}
+static int32_t nb_int(const Nbt *c, const char *k) {
+    const Nbt *t = nbt_get(c, k);
+    if (!nb_numeric(t)) return 0;
+    if (t->type == TAG_FLOAT || t->type == TAG_DOUBLE) return (int32_t)floor(t->v.d);   /* MathHelper.floor */
+    return (int32_t)t->v.i;
+}
+static int nb_short(const Nbt *c, const char *k) { return (int16_t)nb_int(c, k); }
+static int nb_byte(const Nbt *c, const char *k) { return (int8_t)nb_int(c, k); }
+static float nb_float(const Nbt *c, const char *k) {
+    const Nbt *t = nbt_get(c, k);
+    if (!nb_numeric(t)) return 0.0f;
+    return t->type == TAG_FLOAT || t->type == TAG_DOUBLE ? (float)t->v.d : (float)t->v.i;
+}
+static int nb_has_type(const Nbt *c, const char *k, int type) {
+    const Nbt *t = nbt_get(c, k);
+    return t && (type == 99 ? nb_numeric(t) : (int)t->type == type);
+}
+static const char *nb_string(const Nbt *c, const char *k) { const Nbt *t = nbt_get(c, k); return t && t->type == TAG_STRING && t->str ? t->str : ""; }
+
+/* ItemStackHelper.loadAllItems + saveAllItems(saveEmpty) */
+static void nb_items(Nbt *out, const Nbt *in, int slots, int save_empty) {
+    ItemStack st[54];
+    memset(st, 0, sizeof st);
+    if (slots > 54) slots = 54;
+    const Nbt *l = nbt_get(in, "Items");
+    for (int i = 0; l && l->type == TAG_LIST && i < l->count; i++) {
+        const Nbt *c = l->children[i];
+        if (c->type != TAG_COMPOUND) continue;
+        int j = (int)((uint32_t)nb_byte(c, "Slot") & 255);
+        if (j >= slots) continue;
+        stack_free(&st[j]);
+        st[j] = stack_from_nbt(c);
+    }
+    Nbt *list = nbt_new(TAG_LIST, "Items");
+    list->list_type = TAG_COMPOUND;
+    for (int i = 0; i < slots; i++) {
+        if (stack_empty(&st[i])) { stack_free(&st[i]); continue; }
+        Nbt *c = stack_to_nbt(&st[i], NULL);
+        nbt_set_int(c, TAG_BYTE, "Slot", i);
+        nbt_add(list, c);
+        stack_free(&st[i]);
+    }
+    if (list->count > 0 || save_empty) nbt_add(out, list);
+    else nbt_free(list);
+}
+/* TileEntityLockableLoot.checkLootAndRead / checkLootAndWrite: 1 when a LootTable stands in for the items */
+static int nb_loot(Nbt *out, const Nbt *in) {
+    if (!nb_has_type(in, "LootTable", TAG_STRING)) return 0;
+    char rl[200];
+    const char *s = nb_string(in, "LootTable"), *colon = strchr(s, ':');   /* ResourceLocation.toString */
+    snprintf(rl, sizeof rl, "%.*s:%s", colon ? (int)(colon - s) : 9, colon ? (colon == s ? "minecraft" : s) : "minecraft", colon ? colon + 1 : s);
+    for (char *p = rl; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    nbt_set_string(out, "LootTable", rl);
+    int64_t seed = nb_long(in, "LootTableSeed");
+    if (seed != 0) nbt_set_int(out, TAG_LONG, "LootTableSeed", seed);
+    return 1;
+}
+static void nb_custom_name(Nbt *out, const Nbt *in) {
+    if (nb_has_type(in, "CustomName", TAG_STRING) && nb_string(in, "CustomName")[0]) nbt_set_string(out, "CustomName", nb_string(in, "CustomName"));
+}
+/* CommandResultStats.readStatsFromNBT / writeStatsToNBT */
+static void nb_command_stats(Nbt *out, const Nbt *in) {
+    const Nbt *c = nbt_get(in, "CommandStats");
+    if (!c || c->type != TAG_COMPOUND) return;
+    Nbt *o = nbt_new(TAG_COMPOUND, "CommandStats");
+    for (int i = 0; i < ST_COUNT; i++) {
+        char n[48], ob[48];
+        snprintf(n, sizeof n, "%sName", STAT_NAMES[i]);
+        snprintf(ob, sizeof ob, "%sObjective", STAT_NAMES[i]);
+        if (nb_has_type(c, n, TAG_STRING) && nb_has_type(c, ob, TAG_STRING)) {
+            nbt_set_string(o, n, nb_string(c, n));
+            nbt_set_string(o, ob, nb_string(c, ob));
+        }
+    }
+    if (o->count) nbt_add(out, o);
+    else nbt_free(o);
+}
+/* a text component as the tile holds it (jsonToComponent, then componentToJson); NULL when the JSON throws */
+static char *nb_component(const char *json, X *process_as) {
+    char err[256];
+    JVal *v = json_parse_gson(json, 0, err, sizeof err);
+    int e = TC_OK;
+    TC *c = v && v->type != J_NULL ? tc_parse(v, &e) : NULL;
+    json_free(v);
+    if (!v || e) { tc_free(c); return NULL; }
+    if (!c) return xstrdup("null");   /* Gson.toJson(null) */
+    if (process_as) {
+        TC *volatile p = NULL;
+        X y;
+        memset(&y, 0, sizeof y);
+        y.s = process_as->s;
+        if (!setjmp(y.jb)) p = tc_process(&y, c, NULL);   /* a CommandException keeps the unprocessed line */
+        if (p) { tc_free(c); c = p; }
+    }
+    char *out = tc_to_json(c);
+    tc_free(c);
+    return out;
+}
+
+Nbt *game_profile_normalize(const Nbt *o, const char *name);   /* tileentity.c: NBTUtil.readGameProfileFromNBT + write */
+static const int BEACON_EFFECTS[6] = {1, 3, 11, 8, 5, 10};    /* TileEntityBeacon.VALID_EFFECTS */
+
+/* returns a new compound; *known is 0 for a tile entity this does not model (copied as stored) */
+static Nbt *tile_vanilla_nbt(World *w, const Nbt *in, int x, int y, int z, X *process_signs, int *known) {
+    char id[96];
+    snprintf(id, sizeof id, "%s", nb_string(in, "id"));
+    const char *n = !strncmp(id, "minecraft:", 10) ? id + 10 : id;
+    Nbt *out = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(out, "id", id);   /* TileEntity.writeInternal */
+    nbt_set_int(out, TAG_INT, "x", x);
+    nbt_set_int(out, TAG_INT, "y", y);
+    nbt_set_int(out, TAG_INT, "z", z);
+    int lockable = !strcmp(n, "furnace") || !strcmp(n, "chest") || !strcmp(n, "dispenser") || !strcmp(n, "dropper") ||
+                   !strcmp(n, "hopper") || !strcmp(n, "brewing_stand") || !strcmp(n, "beacon") || !strcmp(n, "shulker_box");
+    if (lockable) nbt_set_string(out, "Lock", nb_has_type(in, "Lock", TAG_STRING) ? nb_string(in, "Lock") : "");   /* LockCode */
+    *known = 1;
+    if (!strcmp(n, "furnace")) {
+        nbt_set_int(out, TAG_SHORT, "BurnTime", nb_short(in, "BurnTime"));
+        nbt_set_int(out, TAG_SHORT, "CookTime", nb_short(in, "CookTime"));
+        nbt_set_int(out, TAG_SHORT, "CookTimeTotal", nb_short(in, "CookTimeTotal"));
+        nb_items(out, in, 3, 1);
+        nb_custom_name(out, in);
+    } else if (!strcmp(n, "chest") || !strcmp(n, "dispenser") || !strcmp(n, "dropper") || !strcmp(n, "hopper")) {
+        if (!nb_loot(out, in)) nb_items(out, in, !strcmp(n, "chest") ? 27 : !strcmp(n, "hopper") ? 5 : 9, 1);
+        if (!strcmp(n, "hopper")) nbt_set_int(out, TAG_INT, "TransferCooldown", nb_int(in, "TransferCooldown"));
+        nb_custom_name(out, in);
+    } else if (!strcmp(n, "shulker_box")) {
+        if (!nb_loot(out, in) && nb_has_type(in, "Items", TAG_LIST)) nb_items(out, in, 27, 0);
+        nb_custom_name(out, in);
+    } else if (!strcmp(n, "brewing_stand")) {
+        nbt_set_int(out, TAG_SHORT, "BrewTime", nb_short(in, "BrewTime"));
+        nb_items(out, in, 5, 1);
+        nb_custom_name(out, in);
+        nbt_set_int(out, TAG_BYTE, "Fuel", nb_byte(in, "Fuel"));
+    } else if (!strcmp(n, "beacon")) {
+        static const char *const K[2] = {"Primary", "Secondary"};
+        for (int i = 0; i < 2; i++) {
+            int v = nb_int(in, K[i]), ok = 0;
+            for (int k = 0; k < 6; k++) ok |= BEACON_EFFECTS[k] == v;
+            nbt_set_int(out, TAG_INT, K[i], ok ? v : 0);   /* getIdFromPotion(null) is 0 */
+        }
+        nbt_set_int(out, TAG_INT, "Levels", nb_int(in, "Levels"));
+    } else if (!strcmp(n, "banner")) {
+        int base = nb_int(in, "Base");
+        nbt_set_int(out, TAG_INT, "Base", base >= 0 && base < 16 ? base : 0);   /* byDyeDamage: BLACK otherwise */
+        const Nbt *pl = nbt_get(in, "Patterns");
+        Nbt *p = pl && pl->type == TAG_LIST && (pl->list_type == TAG_COMPOUND || pl->count == 0) ? nbt_clone(pl) : NULL;
+        if (!p) { p = nbt_new(TAG_LIST, "Patterns"); p->list_type = TAG_COMPOUND; }
+        free(p->name);
+        p->name = xstrdup("Patterns");
+        nbt_add(out, p);
+        nb_custom_name(out, in);
+    } else if (!strcmp(n, "bed")) {
+        int c = nbt_get(in, "color") ? nb_int(in, "color") : 14;   /* RED unless a color key exists */
+        nbt_set_int(out, TAG_INT, "color", c >= 0 && c < 16 ? c : 0);
+    } else if (!strcmp(n, "command_block")) {
+        nbt_set_string(out, "Command", nb_string(in, "Command"));
+        nbt_set_int(out, TAG_INT, "SuccessCount", nb_int(in, "SuccessCount"));
+        nbt_set_string(out, "CustomName", nb_has_type(in, "CustomName", TAG_STRING) ? nb_string(in, "CustomName") : "@");
+        int track = nb_has_type(in, "TrackOutput", TAG_BYTE) ? nb_byte(in, "TrackOutput") != 0 : 1;
+        nbt_set_int(out, TAG_BYTE, "TrackOutput", track);
+        if (track && nb_has_type(in, "LastOutput", TAG_STRING)) {
+            char *lo = nb_component(nb_string(in, "LastOutput"), NULL);
+            nbt_set_string(out, "LastOutput", lo ? lo : "{\"text\":\"\"}");
+            free(lo);
+        }
+        int upd = nbt_get(in, "UpdateLastExecution") ? nb_byte(in, "UpdateLastExecution") != 0 : 1;
+        nbt_set_int(out, TAG_BYTE, "UpdateLastExecution", upd);
+        int64_t last = upd && nbt_get(in, "LastExecution") ? nb_long(in, "LastExecution") : -1;
+        if (upd && last > 0) nbt_set_int(out, TAG_LONG, "LastExecution", last);
+        nb_command_stats(out, in);
+        nbt_set_int(out, TAG_BYTE, "powered", nb_byte(in, "powered") != 0);
+        nbt_set_int(out, TAG_BYTE, "conditionMet", nb_byte(in, "conditionMet") != 0);
+        nbt_set_int(out, TAG_BYTE, "auto", nb_byte(in, "auto") != 0);
+    } else if (!strcmp(n, "comparator")) {
+        nbt_set_int(out, TAG_INT, "OutputSignal", nb_int(in, "OutputSignal"));
+    } else if (!strcmp(n, "end_gateway")) {
+        nbt_set_int(out, TAG_LONG, "Age", nb_long(in, "Age"));
+        const Nbt *ep = nbt_get(in, "ExitPortal");
+        if (ep && ep->type == TAG_COMPOUND) {   /* NBTUtil.getPosFromTag / createPosTag */
+            Nbt *o = nbt_new(TAG_COMPOUND, "ExitPortal");
+            nbt_set_int(o, TAG_INT, "X", nb_int(ep, "X"));
+            nbt_set_int(o, TAG_INT, "Y", nb_int(ep, "Y"));
+            nbt_set_int(o, TAG_INT, "Z", nb_int(ep, "Z"));
+            nbt_add(out, o);
+        }
+        if (nb_byte(in, "ExactTeleport")) nbt_set_int(out, TAG_BYTE, "ExactTeleport", 1);
+    } else if (!strcmp(n, "flower_pot")) {
+        const Item *it = nb_has_type(in, "Item", TAG_STRING) ? item_by_name(nb_string(in, "Item")) : item_by_id(nb_int(in, "Item"));
+        char rl[160] = "";
+        if (it && it->name) snprintf(rl, sizeof rl, strchr(it->name, ':') ? "%s" : "minecraft:%s", it->name);
+        nbt_set_string(out, "Item", rl);
+        nbt_set_int(out, TAG_INT, "Data", nb_int(in, "Data"));
+    } else if (!strcmp(n, "mob_spawner")) {
+        const Nbt *sd = nbt_get(in, "SpawnData"), *sp = nbt_get(in, "SpawnPotentials");
+        Nbt *data = sd && sd->type == TAG_COMPOUND ? nbt_clone(sd) : NULL;
+        if (!data && sp && sp->type == TAG_LIST && sp->count > 0 && sp->children[0]->type == TAG_COMPOUND) {
+            /* WeightedRandom.getRandomItem(world.rand, potentialSpawns): the first when there is no world to draw from */
+            const Nbt *e = nbt_get(sp->children[0], "Entity");
+            data = e && e->type == TAG_COMPOUND ? nbt_clone(e) : nbt_new(TAG_COMPOUND, NULL);
+        }
+        if (!data) { data = nbt_new(TAG_COMPOUND, NULL); nbt_set_string(data, "id", "minecraft:pig"); }
+        free(data->name);
+        data->name = xstrdup("SpawnData");
+        if (nb_string(data, "id")[0]) {   /* MobSpawnerBaseLogic.getEntityId != null */
+            int has_min = nb_has_type(in, "MinSpawnDelay", 99), has_max = nb_has_type(in, "MaxNearbyEntities", 99);
+            nbt_set_int(out, TAG_SHORT, "Delay", nb_short(in, "Delay"));
+            nbt_set_int(out, TAG_SHORT, "MinSpawnDelay", has_min ? nb_short(in, "MinSpawnDelay") : 200);
+            nbt_set_int(out, TAG_SHORT, "MaxSpawnDelay", has_min ? nb_short(in, "MaxSpawnDelay") : 800);
+            nbt_set_int(out, TAG_SHORT, "SpawnCount", has_min ? nb_short(in, "SpawnCount") : 4);
+            nbt_set_int(out, TAG_SHORT, "MaxNearbyEntities", has_max ? nb_short(in, "MaxNearbyEntities") : 6);
+            nbt_set_int(out, TAG_SHORT, "RequiredPlayerRange", has_max ? nb_short(in, "RequiredPlayerRange") : 16);
+            nbt_set_int(out, TAG_SHORT, "SpawnRange", nb_has_type(in, "SpawnRange", 99) ? nb_short(in, "SpawnRange") : 4);
+            nbt_add(out, nbt_clone(data));
+            Nbt *list = nbt_new(TAG_LIST, "SpawnPotentials");
+            list->list_type = TAG_COMPOUND;
+            for (int i = 0; sp && sp->type == TAG_LIST && i < sp->count; i++) {   /* WeightedSpawnerEntity.toCompoundTag */
+                const Nbt *c = sp->children[i];
+                if (c->type != TAG_COMPOUND) continue;
+                const Nbt *e = nbt_get(c, "Entity");
+                Nbt *o = nbt_new(TAG_COMPOUND, NULL);
+                Nbt *ec = e && e->type == TAG_COMPOUND ? nbt_clone(e) : nbt_new(TAG_COMPOUND, NULL);
+                free(ec->name);
+                ec->name = xstrdup("Entity");
+                nbt_add(o, ec);
+                nbt_set_int(o, TAG_INT, "Weight", nb_has_type(c, "Weight", 99) ? nb_int(c, "Weight") : 1);
+                nbt_add(list, o);
+            }
+            if (list->count == 0) {
+                Nbt *o = nbt_new(TAG_COMPOUND, NULL);
+                Nbt *ec = nbt_clone(data);
+                free(ec->name);
+                ec->name = xstrdup("Entity");
+                nbt_add(o, ec);
+                nbt_set_int(o, TAG_INT, "Weight", 1);
+                nbt_add(list, o);
+            }
+            nbt_add(out, list);
+        }
+        nbt_free(data);
+    } else if (!strcmp(n, "noteblock")) {
+        int note = nb_byte(in, "note");
+        nbt_set_int(out, TAG_BYTE, "note", note < 0 ? 0 : note > 24 ? 24 : note);
+        nbt_set_int(out, TAG_BYTE, "powered", nb_byte(in, "powered") != 0);
+    } else if (!strcmp(n, "piston")) {
+        int bid = nb_int(in, "blockId"), meta = nb_int(in, "blockData"), id2 = 0;
+        if (bid < 0 || bid >= 4096 || !BLOCKS[bid]) bid = 0;   /* Block.getBlockById: air for an unknown id */
+        int m2 = block_state_to_legacy(block_state_from_legacy(bid, meta & 15), &id2);
+        nbt_set_int(out, TAG_INT, "blockId", bid);
+        nbt_set_int(out, TAG_INT, "blockData", m2);
+        int f = nb_int(in, "facing") % 6;
+        nbt_set_int(out, TAG_INT, "facing", f < 0 ? -f : f);   /* EnumFacing.byIndex: abs(index % 6) */
+        nbt_set_double(out, TAG_FLOAT, "progress", nb_float(in, "progress"));
+        nbt_set_int(out, TAG_BYTE, "extending", nb_byte(in, "extending") != 0);
+        nbt_set_int(out, TAG_BYTE, "source", nb_byte(in, "source") != 0);
+    } else if (!strcmp(n, "sign")) {
+        for (int i = 0; i < 4; i++) {
+            char k[8];
+            snprintf(k, sizeof k, "Text%d", i + 1);
+            char *t = nb_component(nb_string(in, k), process_signs);
+            if (!t) { nbt_free(out); *known = -1; return NULL; }   /* readFromNBT throws */
+            nbt_set_string(out, k, t);
+            free(t);
+        }
+        nb_command_stats(out, in);
+    } else if (!strcmp(n, "skull")) {
+        int type = nb_byte(in, "SkullType");
+        nbt_set_int(out, TAG_BYTE, "SkullType", type);
+        nbt_set_int(out, TAG_BYTE, "Rot", nb_byte(in, "Rot"));
+        if (type == 3) {
+            Nbt *o = NULL;
+            if (nb_has_type(in, "Owner", TAG_COMPOUND)) o = game_profile_normalize(nbt_get(in, "Owner"), "Owner");
+            else if (nb_string(in, "ExtraType")[0]) { o = nbt_new(TAG_COMPOUND, "Owner"); nbt_set_string(o, "Name", nb_string(in, "ExtraType")); }
+            if (o) nbt_add(out, o);
+        }
+    } else if (!strcmp(n, "enchanting_table")) {
+        nb_custom_name(out, in);
+    } else if (!strcmp(n, "jukebox")) {
+        ItemStack r = stack_make(0, 0, 0);
+        if (nb_has_type(in, "RecordItem", TAG_COMPOUND)) r = stack_from_nbt(nbt_get(in, "RecordItem"));
+        else if (nb_int(in, "Record") > 0 && item_by_id(nb_int(in, "Record"))) r = stack_make(nb_int(in, "Record"), 1, 0);
+        if (!stack_empty(&r)) nbt_add(out, stack_to_nbt(&r, "RecordItem"));
+        stack_free(&r);
+    } else if (!strcmp(n, "structure_block")) {
+        char name[256];
+        snprintf(name, sizeof name, "%s", nb_string(in, "name"));
+        for (char *p = name; *p; p++) if (strchr("/\n\r\t\f`?*\\<>|\":", *p)) *p = '_';   /* ILLEGAL_STRUCTURE_CHARACTERS */
+        nbt_set_string(out, "name", name);
+        nbt_set_string(out, "author", nb_string(in, "author"));
+        nbt_set_string(out, "metadata", nb_string(in, "metadata"));
+        static const char *const P[6] = {"posX", "posY", "posZ", "sizeX", "sizeY", "sizeZ"};
+        for (int i = 0; i < 6; i++) {
+            int v = nb_int(in, P[i]), lo = i < 3 ? -32 : 0;
+            nbt_set_int(out, TAG_INT, P[i], v < lo ? lo : v > 32 ? 32 : v);
+        }
+        static const char *const ROT[4] = {"NONE", "CLOCKWISE_90", "CLOCKWISE_180", "COUNTERCLOCKWISE_90"};
+        static const char *const MIR[3] = {"NONE", "LEFT_RIGHT", "FRONT_BACK"};
+        static const char *const MODE[4] = {"SAVE", "LOAD", "CORNER", "DATA"};
+        const char *rot = "NONE", *mir = "NONE", *mode = "DATA";
+        for (int i = 0; i < 4; i++) if (!strcmp(ROT[i], nb_string(in, "rotation"))) rot = ROT[i];
+        for (int i = 0; i < 3; i++) if (!strcmp(MIR[i], nb_string(in, "mirror"))) mir = MIR[i];
+        for (int i = 0; i < 4; i++) if (!strcmp(MODE[i], nb_string(in, "mode"))) mode = MODE[i];
+        nbt_set_string(out, "rotation", rot);
+        nbt_set_string(out, "mirror", mir);
+        nbt_set_string(out, "mode", mode);
+        nbt_set_int(out, TAG_BYTE, "ignoreEntities", nb_byte(in, "ignoreEntities") != 0);
+        nbt_set_int(out, TAG_BYTE, "powered", nb_byte(in, "powered") != 0);
+        nbt_set_int(out, TAG_BYTE, "showair", nb_byte(in, "showair") != 0);
+        nbt_set_int(out, TAG_BYTE, "showboundingbox", nb_byte(in, "showboundingbox") != 0);
+        nbt_set_double(out, TAG_FLOAT, "integrity", nbt_get(in, "integrity") ? nb_float(in, "integrity") : 1.0f);
+        nbt_set_int(out, TAG_LONG, "seed", nb_long(in, "seed"));
+    } else if (!strcmp(n, "daylight_detector") || !strcmp(n, "end_portal") || !strcmp(n, "ender_chest")) {
+        /* no fields of their own */
+    } else {
+        nbt_free(out);
+        *known = 0;
+        Nbt *c = nbt_clone(in);
+        free(c->name);
+        c->name = NULL;
+        return c;
+    }
+    (void)w;
+    return out;
+}
+
+/* TileEntitySign.readFromNBT's ICommandSender: "Sign", every permission, at the block's centre */
+static void sign_reader(Sender *s, X *x, World *w, int bx, int by, int bz) {
+    memset(s, 0, sizeof *s);
+    memset(x, 0, sizeof *x);
+    s->g = &g_game;
+    s->w = w;
+    s->name = "Sign";
+    s->perm = 4;
+    s->pos.x = bx + 0.5; s->pos.y = by + 0.5; s->pos.z = bz + 0.5;
+    s->bx = bx; s->by = by; s->bz = bz;
+    x->s = s;
+}
+
+/* readFromNBT(nbt) of the tile entity te at x,y,z: what it stores afterwards is what its writeToNBT gives; 0 when
+ * the read throws (a sign line that is no JSON) */
+static int tile_read_vanilla(World *w, Nbt *te, const Nbt *nbt, int x, int y, int z) {
+    Sender ss;
+    X sx;
+    sign_reader(&ss, &sx, w, x, y, z);
+    int known;
+    Nbt *norm = tile_vanilla_nbt(w, nbt, x, y, z, &sx, &known);
+    if (!norm) return 0;
+    tile_read_nbt(w, te, known ? norm : nbt, x, y, z);
+    nbt_free(norm);
+    return 1;
+}
+
 /* ---- CommandBlockData ---- */
 static void c_blockdata(X *x, int argc, char **argv) {
     if (argc < 4) xusage(x, "commands.blockdata.usage");
@@ -1972,7 +2857,11 @@ static void c_blockdata(X *x, int argc, char **argv) {
     Nbt *tag = commands_parse_snbt(text, err, sizeof err);
     free(text);
     if (!tag) xfail(x, "commands.blockdata.tagError", 1, err);
-    Nbt *merged = nbt_clone(te);
+    /* [items] tileentity.writeToNBT, merge, the position, equals, then readFromNBT */
+    int known;
+    Nbt *full = tile_vanilla_nbt(s->w, te, p[0], p[1], p[2], NULL, &known);
+    if (!full) { nbt_free(tag); xinternal(x); }
+    Nbt *merged = nbt_clone(full);
     nbt_merge_vanilla(merged, tag);
     nbt_free(tag);
     nbt_set_int(merged, TAG_INT, "x", p[0]);
@@ -1980,9 +2869,12 @@ static void c_blockdata(X *x, int argc, char **argv) {
     nbt_set_int(merged, TAG_INT, "z", p[2]);
     char buf[4096];
     commands_nbt_to_string(merged, buf, sizeof buf);
-    if (nbt_equal(merged, te)) { nbt_free(merged); xfail(x, "commands.blockdata.failed", 1, buf); }
-    tile_read_nbt(s->w, te, merged, p[0], p[1], p[2]);
+    int same = nbt_equal(merged, full);
+    nbt_free(full);
+    if (same) { nbt_free(merged); xfail(x, "commands.blockdata.failed", 1, buf); }
+    int read_ok = tile_read_vanilla(s->w, te, merged, p[0], p[1], p[2]);
     nbt_free(merged);
+    if (!read_ok) xinternal(x);
     redraw(s->w, p[0], p[1], p[2]);
     set_stat(s, ST_BLOCKS, 1);
     notify(x, 0, "commands.blockdata.success", 1, buf);
@@ -2110,7 +3002,9 @@ static void c_clone(X *x, int argc, char **argv) {
                 CloneData cd = {xx + off[0], y + off[1], z + off[2], st, NULL};
                 Nbt *te = cmd_tile(w, xx, y, z);
                 if (te) {
-                    cd.nbt = nbt_clone(te);
+                    int known;   /* [items] tileentity.writeToNBT */
+                    cd.nbt = tile_vanilla_nbt(w, te, xx, y, z, NULL, &known);
+                    if (!cd.nbt) cd.nbt = nbt_clone(te);
                     tes[nt++] = cd;
                     srcpos[nlast][0] = xx; srcpos[nlast][1] = y; srcpos[nlast][2] = z; nlast++;
                 } else if (bl->cls->is_full_block(bl, st) || bl->cls->is_full_cube(bl, st)) {
@@ -2148,7 +3042,7 @@ static void c_clone(X *x, int argc, char **argv) {
     for (int i = 0; i < total; i++) if (world_set_state(w, all[i].x, all[i].y, all[i].z, all[i].s, 2)) n++;
     for (int i = 0; i < nt; i++) {
         Nbt *te = cmd_tile(w, tes[i].x, tes[i].y, tes[i].z);
-        if (tes[i].nbt && te) tile_read_nbt(w, te, tes[i].nbt, tes[i].x, tes[i].y, tes[i].z);
+        if (tes[i].nbt && te) tile_read_vanilla(w, te, tes[i].nbt, tes[i].x, tes[i].y, tes[i].z);   /* [items] readFromNBT */
         world_set_state(w, tes[i].x, tes[i].y, tes[i].z, tes[i].s, 2);
     }
     for (int i = total - 1; i >= 0; i--) world_notify_neighbors(w, all[i].x, all[i].y, all[i].z, bs_block(all[i].s), 0);
@@ -2197,9 +3091,13 @@ static void c_testforblocks(X *x, int argc, char **argv) {
                 if (masked && BS_ID(s1) == 0) continue;
                 int diff = 0;
                 if (s1 == world_get_state(w, xx + off[0], y + off[1], z + off[2])) {
-                    Nbt *t1 = tile_get(w, xx, y, z), *t2 = tile_get(w, xx + off[0], y + off[1], z + off[2]);
+                    Nbt *t1 = cmd_tile(w, xx, y, z), *t2 = cmd_tile(w, xx + off[0], y + off[1], z + off[2]);
                     if (t1 && t2) {
-                        Nbt *c1 = nbt_clone(t1), *c2 = nbt_clone(t2);
+                        int k1, k2;   /* [items] writeToNBT of both */
+                        Nbt *c1 = tile_vanilla_nbt(w, t1, xx, y, z, NULL, &k1);
+                        Nbt *c2 = tile_vanilla_nbt(w, t2, xx + off[0], y + off[1], z + off[2], NULL, &k2);
+                        if (!c1) c1 = nbt_new(TAG_COMPOUND, NULL);
+                        if (!c2) c2 = nbt_new(TAG_COMPOUND, NULL);
                         const char *xyz[3] = {"x", "y", "z"};
                         for (int k = 0; k < 3; k++) { nbt_remove(c1, xyz[k]); nbt_remove(c2, xyz[k]); }
                         diff = !nbt_equal(c1, c2);
@@ -2215,23 +3113,137 @@ static void c_testforblocks(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandDebug ---- */
-static int g_debug_on;
+/* ---- net.minecraft.profiler.Profiler (the server's), which /debug start and stop drive ----
+ * Sections are dotted paths ("root.levels.<world>.tick") with the nanoseconds spent in each, summed while profiling
+ * is on. The server thread opens and closes them around its tick (server_net.c). */
+#define PROF_MAX 64
+static struct { char path[160]; int64_t ns; } g_prof[PROF_MAX];
+static int g_prof_n, g_prof_on, g_prof_pending, g_prof_depth;
+static char g_prof_section[160];
+static int64_t g_prof_stamp[16];
+static int g_prof_cut[16];
+
+static int64_t prof_nanos(void) { return (int64_t)(plat_time() * 1.0e9); }
+
+/* MinecraftServer.tick: a pending enableProfiling turns the profiler on (cleared) at the start of a tick */
+void commands_profiler_tick_start(void) {
+    if (!g_prof_pending) return;
+    g_prof_pending = 0;
+    g_prof_on = 1;
+    g_prof_n = 0;
+    g_prof_depth = 0;
+    g_prof_section[0] = 0;
+}
+
+void commands_profiler_start(const char *name) {
+    if (!g_prof_on || g_prof_depth >= 16) return;
+    size_t l = strlen(g_prof_section);
+    g_prof_cut[g_prof_depth] = (int)l;
+    snprintf(g_prof_section + l, sizeof g_prof_section - l, "%s%s", l ? "." : "", name);
+    g_prof_stamp[g_prof_depth++] = prof_nanos();
+}
+
+void commands_profiler_end(void) {
+    if (!g_prof_on || g_prof_depth <= 0) return;
+    int64_t k = prof_nanos() - g_prof_stamp[--g_prof_depth];
+    int i = 0;
+    while (i < g_prof_n && strcmp(g_prof[i].path, g_prof_section)) i++;
+    if (i == g_prof_n && g_prof_n < PROF_MAX) { snprintf(g_prof[g_prof_n].path, sizeof g_prof[0].path, "%s", g_prof_section); g_prof[g_prof_n++].ns = 0; }
+    if (i < g_prof_n) g_prof[i].ns += k;
+    if (k > 100000000LL) log_warn("Something's taking too long! '%s' took aprox %f ms", g_prof_section, (double)k / 1000000.0);
+    g_prof_section[g_prof_cut[g_prof_depth]] = 0;
+}
+
+void commands_profiler_end_start(const char *name) { commands_profiler_end(); commands_profiler_start(name); }
+
+typedef struct { char name[160]; double use, total; } ProfResult;
+static int64_t prof_get(const char *path) {
+    for (int i = 0; i < g_prof_n; i++) if (!strcmp(g_prof[i].path, path)) return g_prof[i].ns;
+    return -1;
+}
+/* ProfilerResult.compareTo: larger use first, ties by name reversed */
+static int prof_before(const ProfResult *a, const ProfResult *b) {
+    if (a->use != b->use) return a->use > b->use;
+    return strcmp(b->name, a->name) < 0;
+}
+/* Profiler.getProfilingData(name): its direct children with their share of it and of root, "unspecified" for the
+ * rest, sorted; every total then decays by 999/1000 as vanilla's does on each call */
+static int prof_data(const char *name, ProfResult *out, int max) {
+    int64_t root = prof_get("root"), self = prof_get(name);
+    if (root < 0) root = 0;
+    char prefix[170];
+    snprintf(prefix, sizeof prefix, "%s%s", name, name[0] ? "." : "");
+    size_t pl = strlen(prefix);
+    int64_t k = 0;
+    for (int i = 0; i < g_prof_n; i++)
+        if (strlen(g_prof[i].path) > pl && !strncmp(g_prof[i].path, prefix, pl) && !strchr(g_prof[i].path + pl + 1, '.')) k += g_prof[i].ns;
+    float f = (float)k;
+    if (k < self) k = self;
+    if (root < k) root = k;
+    int n = 1;
+    for (int i = 0; i < g_prof_n && n < max - 1; i++) {
+        if (!(strlen(g_prof[i].path) > pl && !strncmp(g_prof[i].path, prefix, pl) && !strchr(g_prof[i].path + pl + 1, '.'))) continue;
+        ProfResult *r = &out[n++];
+        snprintf(r->name, sizeof r->name, "%s", g_prof[i].path + pl);
+        r->use = (double)g_prof[i].ns * 100.0 / (double)k;
+        r->total = (double)g_prof[i].ns * 100.0 / (double)root;
+    }
+    for (int i = 0; i < g_prof_n; i++) g_prof[i].ns = g_prof[i].ns * 999 / 1000;
+    if ((float)k > f) {
+        ProfResult *r = &out[n++];
+        snprintf(r->name, sizeof r->name, "unspecified");
+        r->use = (double)((float)k - f) * 100.0 / (double)k;
+        r->total = (double)((float)k - f) * 100.0 / (double)root;
+    }
+    for (int i = 2; i < n; i++) {   /* Collections.sort (stable) of the children */
+        ProfResult t = out[i];
+        int j = i - 1;
+        while (j >= 1 && prof_before(&t, &out[j])) { out[j + 1] = out[j]; j--; }
+        out[j + 1] = t;
+    }
+    snprintf(out[0].name, sizeof out[0].name, "%s", name);
+    out[0].use = 100.0;
+    out[0].total = (double)k * 100.0 / (double)root;
+    return n;
+}
+/* CommandDebug.appendProfilerResults */
+static void prof_append(int depth, const char *name, Buf *b) {
+    ProfResult r[PROF_MAX + 2];
+    int n = prof_data(name, r, PROF_MAX + 2);
+    if (n < 3 || depth > 16) return;
+    for (int i = 1; i < n; i++) {
+        char line[512];
+        int o = snprintf(line, sizeof line, "[%02d] ", depth);
+        for (int j = 0; j < depth && o < (int)sizeof line; j++) o += snprintf(line + o, sizeof line - (size_t)o, "|   ");
+        if (o < (int)sizeof line) o += snprintf(line + o, sizeof line - (size_t)o, "%s - %.2f%%/%.2f%%\n", r[i].name, r[i].use, r[i].total);
+        buf_push(b, line, strlen(line));
+        if (strcmp(r[i].name, "unspecified")) {
+            char sub[200];
+            snprintf(sub, sizeof sub, "%s.%s", name, r[i].name);
+            prof_append(depth + 1, sub, b);
+        }
+    }
+}
+
 static double g_debug_start;
 static int64_t g_debug_tick;
+static int64_t debug_ticks(Game *g) { return g_server.running ? (int64_t)g_server.tick_counter : (int64_t)g->ticks; }   /* getTickCounter */
 static void c_debug(X *x, int argc, char **argv) {
     if (argc < 1) xusage(x, "commands.debug.usage");
     Game *g = x->s->g;
     if (!strcmp(argv[0], "start")) {
         if (argc != 1) xusage(x, "commands.debug.usage");
         notify(x, 0, "commands.debug.start", 0);
-        g_debug_on = 1;
+        g_prof_pending = 1;                 /* MinecraftServer.enableProfiling: on, cleared, at the next tick */
+        if (!g_server.running) commands_profiler_tick_start();
         g_debug_start = plat_time();
-        g_debug_tick = g->ticks;
+        g_debug_tick = debug_ticks(g);
     } else if (!strcmp(argv[0], "stop")) {
         if (argc != 1) xusage(x, "commands.debug.usage");
-        if (!g_debug_on) xfail(x, "commands.debug.notStarted", 0);
+        if (!g_prof_on) xfail(x, "commands.debug.notStarted", 0);
         long long ms = (long long)((plat_time() - g_debug_start) * 1000.0);
-        int ticks = (int)(g->ticks - g_debug_tick);
+        int ticks = (int)(debug_ticks(g) - g_debug_tick);
+        g_prof_on = 0;
         char dir[1200], path[1400], stamp[64];
         snprintf(dir, sizeof dir, "%s/debug", g->game_dir);
         dir_create(dir);
@@ -2249,10 +3261,14 @@ static void c_debug(X *x, int argc, char **argv) {
         int len = snprintf(text, sizeof text,
                            "---- Minecraft Profiler Results ----\n// %s\n\nTime span: %lld ms\nTick span: %d ticks\n"
                            "// This is approximately %.2f ticks per second. It should be 20 ticks per second\n\n"
-                           "--- BEGIN PROFILE DUMP ---\n\n--- END PROFILE DUMP ---\n\n",
+                           "--- BEGIN PROFILE DUMP ---\n\n",
                            WITTY[(int)(nano % 14 < 0 ? -(nano % 14) : nano % 14)], ms, ticks, ms > 0 ? (float)ticks / ((float)ms / 1000.0f) : 0.0f);
-        file_write(path, (const uint8_t *)text, (size_t)len);
-        g_debug_on = 0;
+        Buf dump = {0};
+        buf_push(&dump, text, (size_t)len);
+        prof_append(0, "root", &dump);
+        buf_push(&dump, "--- END PROFILE DUMP ---\n\n", strlen("--- END PROFILE DUMP ---\n\n"));
+        file_write(path, dump.data, dump.len);
+        buf_free(&dump);
         notify(x, 0, "commands.debug.stop", 2, S_fmt("%.2f", (float)ms / 1000.0f), S_int(ticks));
     } else xusage(x, "commands.debug.usage");
 }
@@ -2360,11 +3376,7 @@ static void c_enchant(X *x, int argc, char **argv) {
     else {
         char rl[160];
         resloc(argv[1], rl, sizeof rl);
-        for (int i = 0; i < ench_count() && id < 0; i++) {
-            char full[96];
-            snprintf(full, sizeof full, "minecraft:%s", ench_registry_name(ench_id_at(i)));
-            if (!strcmp(full, rl)) id = ench_id_at(i);
-        }
+        id = ench_lookup(rl);   /* Enchantment.getEnchantmentByLocation: vanilla's, or a mod's "mod:name" */
     }
     if (id < 0) xfail(x, "commands.enchant.notFound", 1, argv[1]);
     ItemStack held = is_player(e) ? stack_copy(player_held(e->player)) : stack_copy(entity_equipment(e, EQ_MAINHAND));
@@ -2396,8 +3408,9 @@ static void c_enchant(X *x, int argc, char **argv) {
 }
 
 /* ---- CommandEntityData ---- */
-/* Entity.writeToNBT (CommandBase.entityToNBT): no "id", players get SelectedItem */
-static Nbt *entity_nbt(Entity *e) {
+/* Entity.writeToNBT: no "id"; with selected, CommandBase.entityToNBT's SelectedItem of a player too (commands.h:
+ * the Forge layer's Entity.writeToNBT of an engine entity) */
+Nbt *commands_entity_to_nbt(Entity *e, int selected) {
     Nbt *t;
     if (is_player(e)) {
         /* EntityPlayer.writeToNBT writes InventoryEnderChest, and player_save reads it out of gui_containers.c's
@@ -2412,7 +3425,7 @@ static Nbt *entity_nbt(Entity *e) {
         t = player_save(e->player, NULL);
         if (swapped) memcpy(global, saved, sizeof saved);
         ItemStack *h = player_held(e->player);
-        if (!stack_empty(h)) nbt_add(t, stack_to_nbt(h, "SelectedItem"));
+        if (selected && !stack_empty(h)) nbt_add(t, stack_to_nbt(h, "SelectedItem"));
     } else {
         t = entity_to_nbt(e, NULL);
         if (!t) t = nbt_new(TAG_COMPOUND, NULL);
@@ -2422,29 +3435,7 @@ static Nbt *entity_nbt(Entity *e) {
     t->name = NULL;
     return t;
 }
-/* Entity.readFromNBT through a replacement entity: same UUID and NBT, new runtime id */
-static Entity *entity_reload(World *w, Entity *old, const Nbt *merged) {
-    Nbt *c = nbt_clone(merged);
-    free(c->name);
-    c->name = NULL;
-    nbt_set_string(c, "id", entity_type_name(old));
-    nbt_remove(c, "Passengers");
-    Entity *n = entity_create_from_nbt(w, c, 1);
-    nbt_free(c);
-    if (!n) return NULL;
-    for (int guard = 0; old->passenger_count > 0 && guard < 8; guard++) {
-        Entity *p = old->passengers[0];
-        entity_dismount(p);
-        entity_start_riding(p, n, 1);
-    }
-    if (old->riding) {
-        Entity *v = old->riding;
-        entity_dismount(old);
-        entity_start_riding(n, v, 1);
-    }
-    entity_set_dead(old);
-    return n;
-}
+static Nbt *entity_nbt(Entity *e) { return commands_entity_to_nbt(e, 1); }
 static void c_entitydata(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.entitydata.usage");
     Entity *e = get_entity(x, argv[0], CLS_ENTITY);
@@ -2455,6 +3446,8 @@ static void c_entitydata(X *x, int argc, char **argv) {
     Nbt *tag = commands_parse_snbt(text, err, sizeof err);
     free(text);
     if (!tag) { nbt_free(cur); xfail(x, "commands.entitydata.tagError", 1, err); }
+    nbt_remove(tag, "UUIDMost");   /* the entity keeps its UUID */
+    nbt_remove(tag, "UUIDLeast");
     Nbt *merged = nbt_clone(cur);
     nbt_merge_vanilla(merged, tag);
     nbt_free(tag);
@@ -2463,7 +3456,7 @@ static void c_entitydata(X *x, int argc, char **argv) {
     int same = nbt_equal(merged, cur);
     nbt_free(cur);
     if (same) { nbt_free(merged); xfail(x, "commands.entitydata.failed", 1, buf); }
-    entity_reload(x->s->w, e, merged);
+    entity_read_nbt_live(e, merged);   /* [items] entity.readFromNBT on the entity itself */
     nbt_free(merged);
     notify(x, 0, "commands.entitydata.success", 1, buf);
 }
@@ -2853,7 +3846,8 @@ static Entity *drop_from_player(Player *p, ItemStack st, int no_delay) {
     it->motionY += (jr_next_float(r) - jr_next_float(r)) * 0.1f;
     it->motionZ += sin(f2) * f3;
     it->pickupDelay = no_delay == 1 ? 0 : no_delay == 2 ? 32767 : 40;
-    if (no_delay == 2) it->age = 5999;
+    /* Forge's makeFakeItem: age = getEntityLifespan - 1 (vanilla's 5999 for every item but a mod's own) [fgmisc] */
+    if (no_delay == 2) it->age = 6000 + it->item_extra_life - 1;
     return it;
 }
 static void c_give(X *x, int argc, char **argv) {
@@ -2960,8 +3954,9 @@ static void c_locate(X *x, int argc, char **argv) {
     if (argc != 1) xusage(x, "commands.locate.usage");
     World *w = x->s->w;
     int ox, oz;
-    if (!w->generator || !structs_find_nearest(w->generator, w, argv[0], x->s->bx, x->s->bz, &ox, &oz))
-        xfail(x, "commands.locate.failure", 1, argv[0]);
+    int r = w->generator ? structs_find_nearest(w->generator, w, argv[0], x->s->bx, x->s->bz, &ox, &oz) : 0;
+    if (r < 0) xinternal(x);     /* the generator's lookup threw (a stronghold / fortress generator without a world) */
+    if (!r) xfail(x, "commands.locate.failure", 1, argv[0]);
     say_tr(x->s, "", "commands.locate.success", 3, argv[0], S_int(ox), S_int(oz));
 }
 
@@ -2999,192 +3994,102 @@ static void c_tell(X *x, int argc, char **argv) {
     free(msg);
 }
 
-/* Gson (strict) validation of a text component, returning the vanilla toSyntaxException text or NULL when valid */
-typedef struct { const char *s; int i, depth; char err[160]; } JV;
-static void jv_ws(JV *j) { while (j->s[j->i] == ' ' || j->s[j->i] == '\t' || j->s[j->i] == '\n' || j->s[j->i] == '\r') j->i++; }
-static int jv_fail(JV *j, const char *what) {
-    if (!j->err[0]) snprintf(j->err, sizeof j->err, "%s at line 1 column %d path $", what, j->i + 1);
-    return 0;
+/* the component of the last /tellraw or /title, freed by the next (a CommandException can longjmp past its owner) */
+static TC *g_tc_inflight[2];
+static void tc_inflight(TC *a, TC *b) {
+    tc_free(g_tc_inflight[0]);
+    tc_free(g_tc_inflight[1]);
+    g_tc_inflight[0] = a;
+    g_tc_inflight[1] = b;
 }
-static int jv_value(JV *j);
-static int jv_string(JV *j) {
-    j->i++;
-    while (j->s[j->i] && j->s[j->i] != '"') {
-        if (j->s[j->i] == '\\') { j->i++; if (!j->s[j->i]) break; }
-        j->i++;
+
+/* ITextComponent.Serializer.jsonToComponent for a /tellraw or /title argument: Gson's errors as
+ * commands.tellraw.jsonException with CommandBase.toSyntaxException's message, a JsonParseException thrown by the
+ * deserializer with none, anything else as commands.generic.exception */
+static TC *component_parse(X *x, const char *text) {
+    char err[256];
+    tc_inflight(NULL, NULL);
+    JVal *v = json_parse_gson(text, 0, err, sizeof err);
+    if (!v) {
+        const char *m = strstr(err, "setLenient") && strstr(err, "to accept ") ? strstr(err, "to accept ") + 10 : err;
+        char e[256];
+        snprintf(e, sizeof e, "%s", m);
+        xfail(x, "commands.tellraw.jsonException", 1, e);
     }
-    if (j->s[j->i] != '"') return jv_fail(j, "Unterminated string");
-    j->i++;
-    return 1;
-}
-static int jv_value(JV *j) {
-    jv_ws(j);
-    char c = j->s[j->i];
-    if (++j->depth > 200) return jv_fail(j, "malformed JSON");
-    if (c == '"') { j->depth--; return jv_string(j); }
-    if (c == '{' || c == '[') {
-        char close = c == '{' ? '}' : ']';
-        j->i++;
-        jv_ws(j);
-        if (j->s[j->i] == close) { j->i++; j->depth--; return 1; }
-        for (;;) {
-            jv_ws(j);
-            if (c == '{') {
-                if (j->s[j->i] != '"') return jv_fail(j, j->s[j->i] ? "malformed JSON" : "End of input");
-                if (!jv_string(j)) return 0;
-                jv_ws(j);
-                if (j->s[j->i] != ':') return jv_fail(j, j->s[j->i] ? "malformed JSON" : "End of input");
-                j->i++;
-            }
-            if (!jv_value(j)) return 0;
-            jv_ws(j);
-            if (j->s[j->i] == ',') { j->i++; continue; }
-            if (j->s[j->i] == close) { j->i++; j->depth--; return 1; }
-            return jv_fail(j, j->s[j->i] ? (c == '{' ? "Unterminated object" : "Unterminated array") : "End of input");
-        }
-    }
-    if (c == '-' || isdigit((unsigned char)c)) {
-        int st = j->i;
-        if (c == '-') j->i++;
-        while (isdigit((unsigned char)j->s[j->i]) || j->s[j->i] == '.' || j->s[j->i] == 'e' || j->s[j->i] == 'E' || j->s[j->i] == '+' || j->s[j->i] == '-') j->i++;
-        j->depth--;
-        return j->i > st ? 1 : jv_fail(j, "malformed JSON");
-    }
-    if (!strncmp(j->s + j->i, "true", 4)) { j->i += 4; j->depth--; return 1; }
-    if (!strncmp(j->s + j->i, "false", 5)) { j->i += 5; j->depth--; return 1; }
-    if (!strncmp(j->s + j->i, "null", 4)) { j->i += 4; j->depth--; return 1; }
-    return jv_fail(j, c ? "malformed JSON" : "End of input");
-}
-static const char *json_component_error(const char *text) {
-    static JV j;
-    memset(&j, 0, sizeof j);
-    j.s = text;
-    jv_ws(&j);
-    if (!j.s[j.i]) return NULL;                            /* empty: jsonToComponent returns null */
-    if (!jv_value(&j)) return j.err;
-    jv_ws(&j);
-    if (j.s[j.i]) { jv_fail(&j, "malformed JSON"); return j.err; }
-    /* ITextComponent.Serializer.deserialize: an object needs text/translate/score/selector/keybind, arrays must
-     * not be empty (the JsonParseException has no cause, so the message part is empty) */
-    JVal *v = json_parse(text);
-    const char *bad = NULL;
-    if (v && v->type == J_OBJ && !json_get(v, "text") && !json_get(v, "translate") && !json_get(v, "score") &&
-        !json_get(v, "selector") && !json_get(v, "keybind")) bad = "";
-    if (v && v->type == J_ARR && v->count == 0) bad = "";
+    int e = TC_OK;
+    TC *c = v->type == J_NULL ? NULL : tc_parse(v, &e);
     json_free(v);
-    return bad;
+    if (e == TC_RUNTIME) xinternal(x);
+    if (e || !c) xfail(x, "commands.tellraw.jsonException", 1, "");
+    tc_inflight(c, NULL);
+    return c;
 }
-/* JSON text writer for the processed component tree */
-static void json_write(SB *b, const JVal *v) {
-    char num[64];
-    switch (v ? v->type : J_NULL) {
-    case J_STR: sb_quote_json(b, v->str ? v->str : ""); break;
-    case J_NUM: snprintf(num, sizeof num, "%.17g", v->num); sb_put(b, num); break;
-    case J_BOOL: sb_put(b, v->boolean ? "true" : "false"); break;
-    case J_ARR:
-        sb_put(b, "[");
-        for (int i = 0; i < v->count; i++) { if (i) sb_put(b, ","); json_write(b, v->items[i]); }
-        sb_put(b, "]");
-        break;
-    case J_OBJ:
-        sb_put(b, "{");
-        for (int i = 0; i < v->count; i++) {
-            if (i) sb_put(b, ",");
-            sb_quote_json(b, v->keys[i]);
-            sb_put(b, ":");
-            json_write(b, v->items[i]);
-        }
-        sb_put(b, "}");
-        break;
-    default: sb_put(b, "null"); break;
-    }
+
+/* processComponent(sender, c, target) as JSON (malloc'd) */
+static char *component_processed_json(X *x, TC *c, Entity *target) {
+    TC *p = tc_process(x, c, target);
+    g_tc_inflight[1] = p;   /* c is [0] already */
+    return tc_to_json(p);
 }
-/* turns component c's "score" / "selector" key into a plain "text" with the given value (styles and siblings kept) */
-static void json_set_text(JVal *c, int key_index, const char *text) {
-    json_free(c->items[key_index]);
-    JVal *t = xcalloc(1, sizeof *t);
-    t->type = J_STR;
-    t->str = xstrdup(text);
-    c->items[key_index] = t;
-    free(c->keys[key_index]);
-    c->keys[key_index] = xstrdup("text");
-}
-/* TextComponentUtils.processComponent(sender, component, target): TextComponentScore names (a selector must match
- * exactly one entity; "*" is the target) are resolved and, without a "value", read from the scoreboard;
- * TextComponentSelector becomes the matched entities' display names ("" when none), in translation arguments and
- * siblings too */
-static void process_component(X *x, JVal *c, Entity *target) {
-    if (!c) return;
-    if (c->type == J_ARR) { for (int i = 0; i < c->count; i++) process_component(x, c->items[i], target); return; }
-    if (c->type != J_OBJ) return;
-    for (int i = 0; i < c->count; i++) {
-        const char *k = c->keys[i];
-        JVal *v = c->items[i];
-        if (!strcmp(k, "score") && v->type == J_OBJ && !json_get(c, "text") && !json_get(c, "translate")) {
-            char name[200];
-            snprintf(name, sizeof name, "%s", json_str(v, "name", ""));
-            if (is_selector(name)) {
-                Entity *l[2];
-                int n = sel_match(x, name, CLS_ENTITY, l, 2);
-                if (n != 1) xfail(x, "commands.generic.selector.notFound", 1, name);
-                snprintf(name, sizeof name, "%s", is_player(l[0]) ? ent_name(l[0]) : ent_uuid(l[0]));
-            }
-            if (target && !strcmp(name, "*")) snprintf(name, sizeof name, "%s", ent_name(target));
-            const JVal *val = json_get(v, "value");
-            char value[32] = "";
-            if (val && val->type == J_STR && val->str && val->str[0]) snprintf(value, sizeof value, "%.31s", val->str);
-            else {                                       /* TextComponentScore.resolve */
-                SbObjective *o = sb_objective(json_str(v, "objective", ""));
-                if (o && sb_has_score(name, o)) snprintf(value, sizeof value, "%d", sb_score(name, o)->value);
-            }
-            json_set_text(c, i, value);
-        } else if (!strcmp(k, "selector") && v->type == J_STR && !json_get(c, "text") && !json_get(c, "translate") && !json_get(c, "score")) {
-            /* EntitySelector.matchEntitiesToTextComponent */
-            SB sb = {0};
-            sb_put(&sb, "");
-            if (is_selector(v->str)) {
-                Entity **l = xmalloc(sizeof(Entity *) * MAX_SEL);
-                int n = sel_match(x, v->str, CLS_ENTITY, l, MAX_SEL);
-                for (int j = 0; j < n; j++) {
-                    if (j > 0) sb_put(&sb, j == n - 1 ? " and " : ", ");
-                    char dn[256];
-                    entity_display_name(l[j], dn, sizeof dn);
-                    sb_put(&sb, dn);
-                }
-                free(l);
-            }
-            json_set_text(c, i, sb.b);
-            free(sb.b);
-        } else if ((!strcmp(k, "with") || !strcmp(k, "extra")) && v->type == J_ARR) {
-            for (int j = 0; j < v->count; j++) process_component(x, v->items[j], target);
-        }
-    }
-}
-/* ITextComponent.Serializer.jsonToComponent + processComponent, formatted; the result is malloc'd */
-static char *component_text(X *x, const char *json, Entity *target) {
-    JVal *v = json_parse(json);
-    if (!v) return net_text_format_json(json);
-    process_component(x, v, target);
-    SB sb = {0};
-    sb_put(&sb, "");
-    json_write(&sb, v);
+
+/* ItemWrittenBook.resolveContents for one page (malloc'd JSON): ITextComponent.Serializer.fromJsonLenient,
+ * processComponent(player, ., player) and componentToJson; any exception makes it new TextComponentString(page).
+ * The sender is the player at its position with its permission level (a selector needs level 1). */
+static void entity_blockpos(const Entity *e, int out[3]);
+char *commands_book_page(Entity *player, const char *page) {
+    commands_init();
+    char err[256];
+    JVal *v = json_parse_gson(page, 1, err, sizeof err);
+    int e = TC_OK;
+    TC *c = v && v->type != J_NULL ? tc_parse(v, &e) : NULL;
     json_free(v);
-    char *text = net_text_format_json(sb.b);
-    free(sb.b);
-    return text;
+    TC *volatile r = NULL;
+    if (c && !e && !player) { r = c; c = NULL; }   /* no sender to process for: the parsed page as it is */
+    if (c && !e && player) {
+        Sender s;
+        memset(&s, 0, sizeof s);
+        s.g = &g_game;
+        s.w = player->world;
+        s.entity = player;
+        s.is_player = is_player(player);
+        s.pos.x = player->posX; s.pos.y = player->posY; s.pos.z = player->posZ;
+        int bp[3];
+        entity_blockpos(player, bp);
+        s.bx = bp[0]; s.by = bp[1]; s.bz = bp[2];
+        ServerPlayer *sp = g_server.running ? sv_player_of(player) : NULL;
+        s.perm = sp ? sp->perm_level : (player->world && player->world->info.allow_commands ? 4 : 0);
+        X x;
+        memset(&x, 0, sizeof x);
+        x.s = &s;
+        if (!setjmp(x.jb)) r = tc_process(&x, c, player);
+    }
+    tc_free(c);
+    if (!r) r = tc_new(TK_TEXT, page);   /* also fromJsonLenient returning null (an empty page) */
+    char *out = tc_to_json(r);
+    tc_free(r);
+    return out;
 }
+
+/* EntityPlayerMP.sendMessage(component): an SPacketChat (ChatType.SYSTEM) to a player the server serves */
+static void send_component_to_player(Sender *s, Player *p, const char *json) {
+    ServerPlayer *sp = g_server.running && p ? sv_player_of(&p->e) : NULL;
+    if (sp) { sv_send_chat_json(sp, json, 1); return; }
+    char *text = net_text_format_json(json);
+    if (s->is_console || s->rcon) sender_message(s, "", text ? text : "");
+    else game_chat(s->g, "%s", text ? text : "");
+    free(text);
+}
+
 static void c_tellraw(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.tellraw.usage");
     Player *target = get_player(x, argv[0]);
     char *json = build_string(argc, argv, 1);
-    const char *err = json_component_error(json);
-    if (err) { char e[200]; snprintf(e, sizeof e, "%s", err); free(json); xfail(x, "commands.tellraw.jsonException", 1, e); }
     char buf[4096];
     snprintf(buf, sizeof buf, "%s", json);
     free(json);
-    char *text = component_text(x, buf, &target->e);
-    send_to_player(x->s, target, "", text ? text : "");
-    free(text);
+    char *out = component_processed_json(x, component_parse(x, buf), &target->e);
+    send_component_to_player(x->s, target, out);
+    free(out);
 }
 
 /* ---- CommandParticle ---- */
@@ -3197,7 +4102,6 @@ static const char *const PARTICLE_NAMES[] = {
     "sweepAttack", "fallingdust", "totem", "spit"};
 #define PARTICLE_COUNT ((int)(sizeof PARTICLE_NAMES / sizeof PARTICLE_NAMES[0]))
 static int particle_arg_count(int t) { return t == PT_ITEM_CRACK ? 2 : (t == PT_BLOCK_CRACK || t == PT_BLOCK_DUST || t == PT_FALLING_DUST) ? 1 : 0; }
-static JRandom g_particle_rand;
 static void c_particle(X *x, int argc, char **argv) {
     if (argc < 8) xusage(x, "commands.particle.usage");
     int type = -1;
@@ -3215,30 +4119,11 @@ static void c_particle(X *x, int argc, char **argv) {
         if (!java_parse_int(argv[11 + i], &params[i])) xfail(x, "commands.particle.invalidParam", 1, argv[11 + i]);
     }
     int param = type == PT_ITEM_CRACK ? (params[0] & 0xFFFF) | (params[1] << 16) : params[0];
-    /* WorldServer.spawnParticle -> the player within 32 (force: 512) blocks -> NetHandlerPlayClient.handleParticles */
-    Player *p = target ? target : (s->remote ? (s->entity && is_player(s->entity) ? s->entity->player : NULL) : s->g->player);
-    if (p) {
-        double ex = p->e.posX - px, ey = p->e.posY - py, ez = p->e.posZ - pz, d = ex * ex + ey * ey + ez * ez;
-        if (d <= 1024.0 || (force && d <= 262144.0)) {
-            ServerPlayer *sp = served_player(p);
-            if (sp) {
-                /* one SPacketParticles with the count, as vanilla sends it; the client does the expansion */
-                int args[2];
-                int nargs = particle_arg_count(type);
-                args[0] = params[0];
-                args[1] = params[1];
-                sv_send_particles(sp, type, force, px, py, pz, (float)dx, (float)dy, (float)dz, (float)speed, count, args, nargs);
-            } else if (count == 0) {
-                particles_spawn(s->w, type, px, py, pz, speed * dx, speed * dy, speed * dz, param);
-            } else {
-                for (int i = 0; i < count; i++) {
-                    double ox = jr_next_gaussian(&g_particle_rand) * dx, oy = jr_next_gaussian(&g_particle_rand) * dy, oz = jr_next_gaussian(&g_particle_rand) * dz;
-                    double vx = jr_next_gaussian(&g_particle_rand) * speed, vy = jr_next_gaussian(&g_particle_rand) * speed, vz = jr_next_gaussian(&g_particle_rand) * speed;
-                    particles_spawn(s->w, type, px + ox, py + oy, pz + oz, vx, vy, vz, param);
-                }
-            }
-        }
-    }
+    /* WorldServer.spawnParticle(type, force, ...) to every player of the world in reach, or
+     * WorldServer.spawnParticle(player, type, force, ...) to the named player alone (wherever it is): one
+     * SPacketParticles each, with the count - the client's handleParticles does the spreading (server_send.c) */
+    ServerPlayer *only = target ? served_player(target) : NULL;
+    if (!target || only) sv_world_particles(s->w, only, type, force, px, py, pz, count, dx, dy, dz, speed, param);
     notify(x, 0, "commands.particle.success", 2, argv[0], S_int(count > 1 ? count : 1));
 }
 
@@ -3311,14 +4196,23 @@ static void recipe_rl(int i, char *out, size_t n) {
 /* CraftingManager's dynamic (special) recipes: registered, but not in the recipe book */
 static const char *const DYNAMIC_RECIPES[11] = {"armordye", "bookcloning", "mapcloning", "mapextending", "fireworks",
     "repairitem", "tippedarrow", "bannerduplicate", "banneraddpattern", "shielddecoration", "shulkerboxcoloring"};
-/* EntityPlayerMP.resetRecipes -> RecipeBookServer.remove: lock the recipes (index -1: all of them) */
-static void recipe_lock(int index) {
+/* EntityPlayerMP.resetRecipes -> RecipeBookServer.remove: the target player's own book loses the recipes (index -1:
+ * all of them) and that player gets SPacketRecipeBook REMOVE (server_progress.c) */
+void server_recipe_book_remove(Entity *player, const char *const *names, int n);
+static void recipe_lock(Player *p, int index) {
     int total = crafting_recipe_count();
-    int *ids = xmalloc(sizeof(int) * (size_t)(total ? total : 1));
+    const char **names = xmalloc(sizeof(char *) * (size_t)(total ? total : 1));
+    char (*buf)[160] = xmalloc(sizeof(char[160]) * (size_t)(total ? total : 1));
     int n = 0;
-    for (int i = 0; i < total; i++) if (index < 0 || i == index) ids[n++] = 11 + i;   /* CraftingManager.REGISTRY ids */
-    adv_recipe_book_apply(2, adv_recipe_book_gui_open(), adv_recipe_book_filtering(), ids, n, NULL, 0);
-    free(ids);
+    for (int i = 0; i < total; i++) {
+        if (index >= 0 && i != index) continue;
+        recipe_rl(i, buf[n], sizeof buf[n]);
+        names[n] = buf[n];
+        n++;
+    }
+    server_recipe_book_remove(&p->e, names, n);
+    free(names);
+    free(buf);
 }
 static void c_recipe(X *x, int argc, char **argv) {
     if (argc < 2) xusage(x, "commands.recipe.usage");
@@ -3334,10 +4228,10 @@ static void c_recipe(X *x, int argc, char **argv) {
         if (!strcmp(argv[2], "*")) {
             if (give) {
                 char rl[160];
-                for (int i = 0; i < crafting_recipe_count(); i++) { recipe_rl(i, rl, sizeof rl); if (!adv_recipe_unlocked(rl)) adv_trigger_recipe_unlocked(p, rl); }
+                for (int i = 0; i < crafting_recipe_count(); i++) { recipe_rl(i, rl, sizeof rl); if (!adv_player_recipe_unlocked(p, rl)) adv_trigger_recipe_unlocked(p, rl); }
                 notify(x, 0, "commands.recipe.give.success.all", 1, ent_name(&p->e));
             } else {
-                recipe_lock(-1);
+                recipe_lock(p, -1);
                 notify(x, 0, "commands.recipe.take.success.all", 1, ent_name(&p->e));
             }
             continue;
@@ -3359,12 +4253,12 @@ static void c_recipe(X *x, int argc, char **argv) {
         char name[128];
         gui_item_display_name(&out, name, sizeof name);
         stack_free(&out);
-        if (give == adv_recipe_unlocked(want)) xfail(x, give ? "commands.recipe.alreadyHave" : "commands.recipe.dontHave", 2, ent_name(&p->e), name);
+        if (give == adv_player_recipe_unlocked(p, want)) xfail(x, give ? "commands.recipe.alreadyHave" : "commands.recipe.dontHave", 2, ent_name(&p->e), name);
         if (give) {
             adv_trigger_recipe_unlocked(p, want);
             notify(x, 0, "commands.recipe.give.success.one", 2, ent_name(&p->e), name);
         } else {
-            recipe_lock(idx);
+            recipe_lock(p, idx);
             notify(x, 0, "commands.recipe.take.success.one", 2, name, ent_name(&p->e));
         }
     }
@@ -3373,12 +4267,20 @@ static void c_recipe(X *x, int argc, char **argv) {
 /* ---- CommandReload ---- */
 static void c_reload(X *x, int argc, char **argv) {
     if (argc > 0) xusage(x, "commands.reload.usage");
-    /* MinecraftServer.reload: LootTableManager.reloadLootTables (the <world>/data/loot_tables cache), then
-     * FunctionManager.reload; the advancement definitions come from the built-in files only here, so reloading them
-     * changes nothing */
+    /* MinecraftServer.reload: PlayerList.saveAllPlayerData, LootTableManager.reloadLootTables (the
+     * <world>/data/loot_tables cache), AdvancementManager.reload (the world's data/advancements and the built-in
+     * ones again), FunctionManager.reload, then PlayerList.reloadResources: every PlayerAdvancements reads its file
+     * again against the new list and starts its packets over with a firstSync. [adv] Without a server (the tests)
+     * the local player's progress goes the same way through its file. */
+    Game *lg = g_server.running ? NULL : x->s->g;
+    if (g_server.running) sv_save_all_players();
+    else if (lg) advancements_save(lg);
     loot_set_world_dir("");
     loot_set_world_dir(x->s->w->dir);
+    advancements_reload();
     if (g_func_executing) g_funcs_stale = 1; else { funcs_free(); funcs_load(x->s->w); }
+    if (g_server.running) sv_progress_reload_advancements();
+    else if (lg) advancements_load(lg);
     notify(x, 0, "commands.reload.success", 0);
 }
 
@@ -3417,7 +4319,9 @@ static int replace_item(Entity *e, int slot, ItemStack st) {
         if (slot >= 100 && slot <= 103) {
             int eq = EQ_FEET + (slot - 100);
             const Item *it = stack_empty(&st) ? NULL : item_by_id(st.id);
-            int armorish = it && (it->kind == ITEM_ARMOR || st.id == 443);
+            int fl = 0;
+            int armorish = it && (it->kind == ITEM_ARMOR || st.id == 443 ||
+                                  (it->mod_handle > 0 && stack_mod_equip_slot(&st, &fl) >= EQ_FEET));
             if (!stack_empty(&st) && (armorish ? slot_for_stack(&st) != eq : eq != EQ_HEAD)) return 0;
             stack_free(&p->armor[slot - 100]);
             p->armor[slot - 100] = st;
@@ -3440,10 +4344,16 @@ static int replace_item(Entity *e, int slot, ItemStack st) {
      * AbstractChestHorse (499) overrides, incl. the AbstractSkeleton combat task switch (entity_living.c) */
     return entity_replace_item_in_inventory(e, slot, st);
 }
+/* IInventory.getSizeInventory of the tile entities that are one (every other tile entity is noContainer). [items]
+ * TileEntityBeacon is one too: its single slot is the payment, which takes whatever it is given -
+ * setInventorySlotContents neither checks isItemValidForSlot nor caps the count (only SlotBeacon does, in the GUI) */
+/* [luaent] IInventory.getSizeInventory of a mod's tile entity (mod_lua_ent.c); 0 for none */
+int (*g_mods_tile_inv_size_hook)(World *w, int x, int y, int z);
 static int container_size(const char *id) {
     static const struct { const char *id; int n; } T[] = {
         {"minecraft:chest", 27}, {"minecraft:trapped_chest", 27}, {"minecraft:dispenser", 9}, {"minecraft:dropper", 9},
-        {"minecraft:hopper", 5}, {"minecraft:furnace", 3}, {"minecraft:brewing_stand", 5}, {"minecraft:shulker_box", 27}};
+        {"minecraft:hopper", 5}, {"minecraft:furnace", 3}, {"minecraft:brewing_stand", 5}, {"minecraft:shulker_box", 27},
+        {"minecraft:beacon", 1}};
     for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) if (!strcmp(T[i].id, id)) return T[i].n;
     return 0;
 }
@@ -3476,11 +4386,17 @@ static void c_replaceitem(X *x, int argc, char **argv) {
         set_stat(x->s, ST_ITEMS, 0);
         int p[3];
         p_blockpos(x, argv, 1, 0, p);
+        /* [luaent] a mod's tile entity: its record brought up to date first (and read back below), its own size */
+        int mod_te = g_mods_tile_command_hook && g_mods_tile_command_hook(x->s->w, p[0], p[1], p[2], 0);
         Nbt *te = tile_get(x->s->w, p[0], p[1], p[2]);
         if (!te && block_has_te(bs_block(world_get_state(x->s->w, p[0], p[1], p[2])))) te = tile_get_or_create(x->s->w, p[0], p[1], p[2]);
         int size = te ? container_size(nbt_string(te, "id", "")) : 0;
+        if (!size && mod_te && g_mods_tile_inv_size_hook) size = g_mods_tile_inv_size_hook(x->s->w, p[0], p[1], p[2]);
         if (!size) { stack_free(&st); xfail(x, "commands.replaceitem.noContainer", 3, S_int(p[0]), S_int(p[1]), S_int(p[2])); }
         if (slot >= 0 && slot < size) {
+            /* [items] TileEntityLockableLoot / TileEntityHopper.setInventorySlotContents roll a pending loot table
+             * first (fillWithLoot(null)); the others never look at one */
+            tile_fill_loot(x->s->w, p[0], p[1], p[2], NULL);
             /* CommandReplaceItem calls IInventory.setInventorySlotContents, so the container's own override runs.
              * TileEntityFurnace's (TileEntityFurnace.java:80-92) restarts cooking when the input slot is given a
              * different item: totalCookTime = getCookTime (200 in 1.12) and cookTime = 0. Writing the Items list
@@ -3512,7 +4428,11 @@ static void c_replaceitem(X *x, int argc, char **argv) {
                 nbt_set_int(s2, TAG_BYTE, "Slot", slot);
                 nbt_add(items, s2);
             }
-            mark_tile_dirty(x->s->w, p[0], p[2]);
+            /* [items] a beacon's payment is TileEntityBeacon.payment, held in its compound while loaded and never
+             * saved (tileentity.c): its setInventorySlotContents marks nothing dirty. An open GuiBeacon's
+             * ContainerBeacon sees the new slot at its next detectAndSendChanges (server_window.c tile_reload). */
+            if (strcmp(nbt_string(te, "id", ""), "minecraft:beacon")) mark_tile_dirty(x->s->w, p[0], p[2]);
+            if (mod_te) g_mods_tile_command_hook(x->s->w, p[0], p[1], p[2], 1);   /* [luaent] read back */
         }
         stack_free(&st);
     } else {
@@ -4124,9 +5044,11 @@ static void c_spawnpoint(X *x, int argc, char **argv) {
     int pos[3];
     if (argc > 3) p_blockpos(x, argv, 1, 1, pos);
     else entity_blockpos(&p->e, pos);
-    p->spawn_x = pos[0]; p->spawn_y = pos[1]; p->spawn_z = pos[2];
-    p->spawn_forced = 1;
-    p->has_spawn = 1;
+    if (mods_event_player_set_spawn(&p->e, pos[0], pos[1], pos[2], 1, 0)) {   /* setSpawnPoint: PlayerSetSpawnEvent */
+        p->spawn_x = pos[0]; p->spawn_y = pos[1]; p->spawn_z = pos[2];
+        p->spawn_forced = 1;
+        p->has_spawn = 1;
+    }
     notify(x, 0, "commands.spawnpoint.success", 4, ent_name(&p->e), S_int(pos[0]), S_int(pos[1]), S_int(pos[2]));
 }
 static void c_setworldspawn(X *x, int argc, char **argv) {
@@ -4517,7 +5439,10 @@ static void c_testforblock(X *x, int argc, char **argv) {
     if (tpl) {
         Nbt *te = cmd_tile(w, p[0], p[1], p[2]);   /* a mod's tile entity: its live state (a machine's items) */
         if (!te) { nbt_free(tpl); xfail(x, "commands.testforblock.failed.tileEntity", 3, S_int(p[0]), S_int(p[1]), S_int(p[2])); }
-        int ok = nbt_template_match(tpl, te);
+        int known;
+        Nbt *full = tile_vanilla_nbt(w, te, p[0], p[1], p[2], NULL, &known);   /* [items] tileentity.writeToNBT */
+        int ok = full && nbt_template_match(tpl, full);
+        nbt_free(full);
         nbt_free(tpl);
         if (!ok) xfail(x, "commands.testforblock.failed.nbt", 3, S_int(p[0]), S_int(p[1]), S_int(p[2]));
     }
@@ -4567,28 +5492,42 @@ static void c_title(X *x, int argc, char **argv) {
     const char *t = argv[1];
     int type = str_ieq(t, "title") ? 0 : str_ieq(t, "subtitle") ? 1 : str_ieq(t, "actionbar") ? 2 : str_ieq(t, "times") ? 3
              : str_ieq(t, "clear") ? 4 : str_ieq(t, "reset") ? 5 : 0;     /* SPacketTitle.Type.byName defaults to TITLE */
+    /* [items] the target's own connection gets the SPacketTitle; the HUD below is only for a world without a server */
+    ServerPlayer *tsp = g_server.running ? sv_player_of(&target->e) : NULL;
     if (type == 4 || type == 5) {
         if (argc != 2) xusage(x, "commands.title.usage");
-        if (type == 5) hud_display_title(NULL, NULL, 10, 70, 20);
-        hud_display_title(NULL, NULL, -1, -1, -1);
+        if (tsp) sv_send_title(tsp, type, NULL, 0, 0, 0);
+        else {
+            /* [gui] NetHandlerPlayClient.handleTitle: RESET restarts an empty title (the subtitle stays) and puts the
+             * default times back; CLEAR, handed over in single player without serialisation, has times of -1 */
+            if (type == 5) { hud_display_title("", "", -1, -1, -1); hud_set_default_title_times(); }
+            else hud_display_title(NULL, NULL, -1, -1, -1);
+        }
         notify(x, 0, "commands.title.success", 0);
         return;
     }
     if (type == 3) {
         if (argc != 5) xusage(x, "commands.title.usage");
         int a = p_int(x, argv[2]), b = p_int(x, argv[3]), c = p_int(x, argv[4]);
-        hud_display_title(NULL, NULL, a, b, c);
+        if (tsp) sv_send_title(tsp, 3, NULL, a, b, c);
+        else hud_display_title(NULL, NULL, a, b, c);
         notify(x, 0, "commands.title.success", 0);
         return;
     }
     if (argc < 3) xusage(x, "commands.title.usage");
     char *json = build_string(argc, argv, 2);
-    const char *err = json_component_error(json);
-    if (err) { char e[200]; snprintf(e, sizeof e, "%s", err); free(json); xfail(x, "commands.tellraw.jsonException", 1, e); }
     char buf[4096];
     snprintf(buf, sizeof buf, "%s", json);
     free(json);
-    char *text = component_text(x, buf, &target->e);
+    char *out = component_processed_json(x, component_parse(x, buf), &target->e);
+    if (tsp) {
+        sv_send_title(tsp, type, out, 0, 0, 0);
+        free(out);
+        notify(x, 0, "commands.title.success", 0);
+        return;
+    }
+    char *text = net_text_format_json(out);
+    free(out);
     if (type == 0) hud_display_title(text ? text : "", NULL, -1, -1, -1);
     else if (type == 1) hud_display_title(NULL, text ? text : "", -1, -1, -1);
     else {                                            /* setOverlayMessage(component.getUnformattedText()) */
@@ -4830,7 +5769,7 @@ static void comp_items(Comp *c) {
     StrList l = {0};
     char b[96];
     sl_add(&l, "minecraft:air");
-    for (int id = 1; id < 4096; id++) { const Item *it = item_by_id(id); if (it && it->name) { snprintf(b, sizeof b, strchr(it->name, ':') ? "%s" : "minecraft:%s", it->name); sl_add(&l, b); } }
+    for (int id = 1; id < ITEM_ID_LIMIT; id++) { const Item *it = item_by_id(id); if (it && it->name) { snprintf(b, sizeof b, strchr(it->name, ':') ? "%s" : "minecraft:%s", it->name); sl_add(&l, b); } }
     sl_done(c, &l, 1);
 }
 static void comp_blocks(Comp *c) {
@@ -4931,7 +5870,11 @@ static void t_enchant(Comp *c, int argc, char **a) {
     else if (argc == 2) {
         StrList l = {0};
         char b[96];
-        for (int i = 0; i < ench_count(); i++) { snprintf(b, sizeof b, "minecraft:%s", ench_registry_name(ench_id_at(i))); sl_add(&l, b); }
+        for (int i = 0; i < ench_count(); i++) {
+            const char *n = ench_registry_name(ench_id_at(i));
+            snprintf(b, sizeof b, "%s%s", strchr(n, ':') ? "" : "minecraft:", n);   /* a mod's carries its namespace */
+            sl_add(&l, b);
+        }
         sl_done(c, &l, 1);
     }
 }
@@ -5329,18 +6272,27 @@ static int is_username_index(const Cmd *c, int argc, char **argv, int i) {
     return 0;
 }
 
+/* CommandHandler.tryExecute's red TextComponentTranslation (for a WrongUsageException "commands.generic.usage" with the
+ * usage as a translation component argument); a command block keeps the component as LastOutput */
 static void print_error(Sender *s, X *x) {
+    const char *a[8];
+    for (int i = 0; i < x->nargs; i++) a[i] = x->args[i];
+    int keep = s->capture && s->feedback;
     if (x->usage) {
-        const char *a[8];
-        for (int i = 0; i < x->nargs; i++) a[i] = x->args[i];
         char inner[640];
         snprintf(inner, sizeof inner, "%s", tr_args(x->key, x->nargs, a));
-        say_tr(s, SECT "c", "commands.generic.usage", 1, inner);
+        const char *outer = tr_args("commands.generic.usage", 1, (const char *const[]){inner});
+        TC *c = NULL;
+        if (keep) {
+            c = tc_message(SECT "c", NULL, "commands.generic.usage", 0, NULL);
+            c->nargs = 1;
+            c->args = xcalloc(1, sizeof(TCArg));
+            c->args[0].c = tc_message("", NULL, x->key, x->nargs, a);
+        }
+        sender_message_tc(s, SECT "c", outer, c);
     } else {
-        const char *a[8];
-        for (int i = 0; i < x->nargs; i++) a[i] = x->args[i];
         const char *t = tr_args(x->key, x->nargs, a);
-        sender_message(s, SECT "c", t);
+        sender_message_tc(s, SECT "c", t, keep ? tc_message(SECT "c", NULL, x->key, x->nargs, a) : NULL);
     }
 }
 
@@ -5481,7 +6433,11 @@ done:
  * component "[HH:mm:ss] message" (empty when nothing was said). */
 int commands_run_logic(World *w, Entity *entity, double x, double y, double z, const char *command, char *out, int out_len) {
     Game *g = &g_game;
-    if (!g->world || g->world != w || !command[0]) { if (out_len > 0) out[0] = 0; return 0; }
+    /* CommandBlockBaseLogic.trigger: if (!worldIn.isRemote) - any server world, whichever one the client shows */
+    if (!w || w->is_remote || !command[0]) { if (out_len > 0) out[0] = 0; return 0; }
+    /* [blocks] MinecraftServer.isCommandBlockEnabled: a dedicated server's enable-command-block (the integrated
+     * server's is always true); when it is off the command does not run and the success count is 0 */
+    if (g_server.dedicated && !g_server.command_blocks) { if (out_len > 0) out[0] = 0; return 0; }
     char msg[512] = "";
     Sender s;
     memset(&s, 0, sizeof s);
@@ -5511,17 +6467,21 @@ int commands_run_logic(World *w, Entity *entity, double x, double y, double z, c
     logic_depth--;
     sb_sync_client();
     if (out_len > 0) out[0] = 0;
-    if (msg[0] && out_len > 32) {
+    if (s.capture_tc && out_len > 32) {
+        /* sendMessage: lastOutput = new TextComponentString("[HH:mm:ss] ").appendSibling(component) */
         time_t now = time(NULL);
         struct tm *tm = localtime(&now);
-        int o = snprintf(out, (size_t)out_len, "{\"text\":\"[%02d:%02d:%02d] ", tm ? tm->tm_hour : 0, tm ? tm->tm_min : 0,
-                         tm ? tm->tm_sec : 0);
-        for (const char *c = msg; *c && o < out_len - 4; c++) {
-            if (*c == '"' || *c == '\\') out[o++] = '\\';
-            out[o++] = *c;
-        }
-        snprintf(out + o, (size_t)(out_len - o), "\"}");
+        char stamp[32];
+        snprintf(stamp, sizeof stamp, "[%02d:%02d:%02d] ", tm ? tm->tm_hour : 0, tm ? tm->tm_min : 0, tm ? tm->tm_sec : 0);
+        TC *wrap = tc_new(TK_TEXT, stamp);
+        tc_append(wrap, s.capture_tc);
+        s.capture_tc = NULL;
+        char *json = tc_to_json(wrap);
+        tc_free(wrap);
+        snprintf(out, (size_t)out_len, "%s", json);
+        free(json);
     }
+    tc_free(s.capture_tc);
     return n;
 }
 
@@ -5534,7 +6494,7 @@ static int command_block_run(World *w, int x, int y, int z, const char *command,
  * sendMessage that discards everything. */
 static int sign_command_run(Entity *player, World *w, int x, int y, int z, const char *command) {
     Game *g = &g_game;
-    if (!g->world || g->world != w) return 0;
+    if (!w || w->is_remote) return 0;   /* TileEntitySign.executeCommand runs on the server's world */
     Sender s;
     memset(&s, 0, sizeof s);
     s.g = g;
@@ -5551,15 +6511,17 @@ static int sign_command_run(Entity *player, World *w, int x, int y, int z, const
 
 extern int (*g_command_block_hook)(World *w, int x, int y, int z, const char *command, char *out, int out_len);
 extern int (*g_sign_command_hook)(Entity *player, World *w, int x, int y, int z, const char *command);
+extern int (*g_can_send_commands_hook)(Entity *player);   /* tileentity.c */
+int server_player_can_send_commands(Entity *e);           /* server_players.c */
 
 void commands_init(void) {
     static int done;
     if (done) return;
     done = 1;
-    jr_seed(&g_particle_rand, (int64_t)time(NULL));
     jr_seed(&g_cmd_rand, (int64_t)time(NULL) * 6364136223846793005LL + 1442695040888963407LL);
     g_command_block_hook = command_block_run;
     g_sign_command_hook = sign_command_run;
+    g_can_send_commands_hook = server_player_can_send_commands;   /* [blocks] ItemBlock.setTileEntityNBT */
 }
 
 static void sender_for_player(Sender *s, Game *g) {

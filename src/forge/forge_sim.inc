@@ -62,6 +62,15 @@ static const EntityVT *orig(const Entity *e) {
 
 /* ------------------------------------------------------------------ the calls into the Java object */
 
+/* A call for the client's copy of an entity takes the bus lock alone, as the Forge layer's other entries do
+ * (mods.h, THREADING): its Java cannot run Lua, and an event it fires that a Lua handler listens to takes the tick
+ * lock on its way (mods_fire). With mods_lock the client's thread waited out the rest of the server's tick for
+ * every one of them - each Twilight Forest mob drawn asks isChild. On the server's thread the two are the same. */
+static void sim_lock(const Entity *e, const char *site) {
+    if (e->world->is_remote) mods_lock_forge_at(site);
+    else mods_lock_at(site);
+}
+
 /* Sim.virt's ops (Sim.V_*) */
 enum { SV_CAN_DESPAWN = 1, SV_CAN_COLLIDE, SV_CAN_PUSH, SV_EYE_HEIGHT, SV_POTION_OK, SV_ATTRIBUTE, SV_BREATHE, SV_IS_CHILD,
        SV_VOLUME, SV_PITCH, SV_XP, SV_SPAWN_HERE, SV_NOT_COLLIDING, SV_MAX_IN_CHUNK, SV_INITIAL_SPAWN, SV_INVULNERABLE,
@@ -80,7 +89,7 @@ static double sim_call(const Entity *ce, int op, int i0, int i1, int i2, double 
     st = sim_state(e);
     if (st->handle <= 0) return NAN;
     if (s && !(js = fj_str(env, s))) return NAN;
-    mods_lock();
+    sim_lock(e, __func__);
     r = (*env)->CallStaticDoubleMethod(env, g_sim, m_virt, (jint)op, (jint)st->handle, (jint)e->id, (jint)e->world->dimension,
                                        e->world->is_remote ? JNI_TRUE : JNI_FALSE, (jint)i0, (jint)i1, (jint)i2, d0, d1, d2, js);
     mods_unlock();
@@ -98,7 +107,7 @@ static const char *sim_call_s(Entity *e, int op, int i0, int i1, int i2, const c
     st = sim_state(e);
     if (st->handle <= 0) return NULL;
     if (s && !(js = fj_str(env, s))) return NULL;
-    mods_lock();
+    sim_lock(e, __func__);
     r = (jstring)(*env)->CallStaticObjectMethod(env, g_sim, m_virt_s, (jint)op, (jint)st->handle, (jint)e->id,
                                                 (jint)e->world->dimension, e->world->is_remote ? JNI_TRUE : JNI_FALSE,
                                                 (jint)i0, (jint)i1, (jint)i2, js);
@@ -118,7 +127,7 @@ static void t_tick(Entity *e) {
     int pending = st->pending_spawn;
     if (!env || !g_sim || st->handle <= 0 || !e->world) return;
     st->pending_spawn = 0;
-    mods_lock();
+    sim_lock(e, __func__);
     (*env)->CallStaticVoidMethod(env, g_sim, m_tick, (jint)st->handle, (jint)e->id, (jint)e->world->dimension,
                                  e->world->is_remote ? JNI_TRUE : JNI_FALSE, pending ? JNI_TRUE : JNI_FALSE);
     fj_check(env, "Sim.tick");
@@ -458,8 +467,13 @@ static void JNICALL n_push(JNIEnv *env, jclass c, jint dim, jboolean remote, jin
     }
     if (e->lv) e->lv->no_ai = v[41] != 0;
     if (name) {
+        /* every push of every sim carries its name, nearly always none: that answer needs no conversion (a
+         * GetStringUTFChars is a malloc and a copy, and was half of what a push cost) */
         char nm[256];
-        fj_cstr(env, name, nm, sizeof nm);
+        jsize len = (*env)->GetStringLength(env, name), ulen = len ? (*env)->GetStringUTFLength(env, name) : 0;
+        if (!len) nm[0] = 0;
+        else if (ulen < (jsize)sizeof nm) { (*env)->GetStringUTFRegion(env, name, 0, len, nm); nm[ulen] = 0; }
+        else fj_cstr(env, name, nm, sizeof nm);
         if (nm[0] && (!e->custom_name || strcmp(e->custom_name, nm))) { free(e->custom_name); e->custom_name = xstrdup(nm); }
         else if (!nm[0] && e->custom_name) { free(e->custom_name); e->custom_name = NULL; }
     }
@@ -579,6 +593,27 @@ static int prop(Entity *e, const char *k, int set, double v, double *out) {
     if (!strcmp(k, "invulnerable")) { if (set) e->invulnerable = v != 0; *out = e->invulnerable; return 1; }
     if (!strcmp(k, "custom_name_visible")) { if (set) e->custom_name_visible = v != 0; *out = e->custom_name_visible; return 1; }
     if (!strcmp(k, "fire")) { if (set) e->fire = (int)v; *out = e->fire; return 1; }
+    /* EntityPlayer's: the attack cooldown (ticksSinceLastSwing: getCooledAttackStrength, resetCooldown), the score
+     * (getScore / setScore, PLAYER_SCORE), the skin parts shown (isWearing, PLAYER_MODEL_FLAG: a server's player's
+     * from its CPacketClientSettings, a client's from the data parameter) */
+    if (e->kind == ENT_PLAYER && e->player) {
+        Player *p = e->player;
+        if (!strcmp(k, "player.swing_ticks")) { if (set) p->ticks_since_last_swing = (int)v; *out = p->ticks_since_last_swing; return 1; }
+        if (!strcmp(k, "player.score")) { if (set) p->score = (int)v; *out = p->score; return 1; }
+        if (!strcmp(k, "player.skin_parts")) {
+            const ServerPlayer *sp = e->world && !e->world->is_remote ? sv_player_of(e) : NULL;
+            *out = sp ? sp->settings.skin_parts : e->model_parts_set ? e->model_parts : 0x7F;
+            return 1;
+        }
+    }
+    /* EntityItem.setNoDespawn (-6000) / setAgeToCreativeDespawnTime (4800): the item's age, which it despawns by */
+    if (!strcmp(k, "item.age") && e->kind == ENT_ITEM) { if (set) e->age = (int)v; *out = e->age; return 1; }
+    /* [fgmisc] Forge's EntityItem.lifespan, the age it expires at (6000 + the extra life an ItemExpireEvent gave) */
+    if (!strcmp(k, "item.lifespan") && e->kind == ENT_ITEM) {
+        if (set) e->item_extra_life = (int)v - 6000;
+        *out = 6000 + e->item_extra_life;
+        return 1;
+    }
     if (!lv) return 0;
     if (!strcmp(k, "health")) { if (set) living_set_health(e, (float)v); *out = e->health; return 1; }
     if (!strcmp(k, "absorption")) { if (set) lv->absorption_amount = (float)(v < 0 ? 0 : v); *out = lv->absorption_amount; return 1; }
@@ -836,6 +871,11 @@ static jlong JNICALL n_world_info_field(JNIEnv *env, jclass c, jint dim, jboolea
     else if (!strcmp(k, "rain_time")) f = &w->info.rain_time;
     else if (!strcmp(k, "thunder_time")) f = &w->info.thunder_time;
     else if (!strcmp(k, "clear_weather_time")) f = &w->info.clear_weather_time;
+    /* read only: WorldInfo.areCommandsAllowed, isMapFeaturesEnabled, isDifficultyLocked, isInitialized */
+    else if (!strcmp(k, "allow_commands")) return w->info.allow_commands;
+    else if (!strcmp(k, "map_features")) return w->info.map_features;
+    else if (!strcmp(k, "difficulty_locked")) return w->info.difficulty_locked;
+    else if (!strcmp(k, "initialized")) return w->info.initialized;
     if (!f) return 0;
     if (set && !remote) *f = (int)value;
     return *f;
@@ -856,20 +896,21 @@ static Player *served_player(int id) {
     return NULL;
 }
 
-static jobjectArray JNICALL n_advancements(JNIEnv *env, jclass c) {
-    int n = adv_count(), rows = n;
+/* the records of a list of advancements: "id\tparent\tcriterion,...\tgroup;group" each, then
+ * "C\tid\tcriterion\ttrigger\tjson" for every criterion whose trigger is a mod's */
+static jobjectArray adv_records(JNIEnv *env, Advancement **list, int n) {
+    int rows = n;
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     jobjectArray out;
-    (void)c;
     for (int i = 0; i < n; i++) {
-        Advancement *a = adv_at(i);
+        Advancement *a = list[i];
         for (int k = 0; a && k < a->criteria_count; k++) if (a->criteria[k].mod_trigger) rows++;
     }
     out = (*env)->NewObjectArray(env, rows, sc, NULL);
     if (!out) return NULL;
     int r = 0;
     for (int i = 0; i < n; i++) {
-        Advancement *a = adv_at(i);
+        Advancement *a = list[i];
         Buf b = {0};
         char tmp[256];
         if (!a) continue;
@@ -908,6 +949,28 @@ static jobjectArray JNICALL n_advancements(JNIEnv *env, jclass c) {
     return out;
 }
 
+/* the server's AdvancementList (AdvancementManager.ADVANCEMENT_LIST) */
+static jobjectArray JNICALL n_advancements(JNIEnv *env, jclass c) {
+    int n = adv_count();
+    Advancement **list = xcalloc((size_t)n + 1, sizeof(Advancement *));
+    (void)c;
+    for (int i = 0; i < n; i++) list[i] = adv_at(i);
+    jobjectArray out = adv_records(env, list, n);
+    free(list);
+    return out;
+}
+
+/* the client's own AdvancementList (ClientAdvancementManager: what SPacketAdvancementInfo sent; client thread) */
+static jobjectArray JNICALL n_client_advancements(JNIEnv *env, jclass c) {
+    Advancement **list = NULL;
+    int n = adv_visible_list(&list);
+    (void)c;
+    jobjectArray out = adv_records(env, list, n);
+    free(list);
+    return out;
+}
+static jint JNICALL n_client_adv_generation(JNIEnv *env, jclass c) { (void)env; (void)c; return (jint)adv_client_generation(); }
+
 static jboolean JNICALL n_adv_grant(JNIEnv *env, jclass c, jint player, jstring id, jstring crit, jboolean grant) {
     char i[128], k[128];
     Player *p = served_player(player);
@@ -918,25 +981,46 @@ static jboolean JNICALL n_adv_grant(JNIEnv *env, jclass c, jint player, jstring 
     return a && adv_grant(p, a, fj_cstr(env, crit, k, sizeof k)) ? JNI_TRUE : JNI_FALSE;
 }
 
-/* player -1: the client's own progress (ClientAdvancementManager: what the server's SPacketAdvancementInfo said) */
+/* player -1: the client's own progress (ClientAdvancementManager: what the server's SPacketAdvancementInfo said,
+ * on the client's own list of advancements - [adv] advancements.c keeps it apart from the server's) */
 static jobjectArray JNICALL n_adv_done(JNIEnv *env, jclass c, jint player, jstring id) {
     char i[128];
-    Player *p = player < 0 ? NULL : served_player(player);     /* -1: the client's own (local) progress */
-    Advancement *a = adv_get(fj_cstr(env, id, i, sizeof i));
+    Player *p = player < 0 ? NULL : served_player(player);     /* -1: the client's own progress */
+    fj_cstr(env, id, i, sizeof i);
+    Advancement *a = player < 0 ? adv_client_get(i) : adv_get(i);
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     int n = 0;
     (void)c;
     if ((!p && player >= 0) || !a) return (*env)->NewObjectArray(env, 0, sc, NULL);
-    for (int k = 0; k < a->criteria_count; k++) if (adv_player_obtained(p, a, k, NULL)) n++;
+#define ADV_GOT(k) (player < 0 ? a->got[k] != 0 : adv_player_obtained(p, a, (k), NULL))
+    for (int k = 0; k < a->criteria_count; k++) if (ADV_GOT(k)) n++;
     jobjectArray out = (*env)->NewObjectArray(env, n, sc, NULL);
     n = 0;
     for (int k = 0; out && k < a->criteria_count; k++) {
-        if (!adv_player_obtained(p, a, k, NULL)) continue;
+        if (!ADV_GOT(k)) continue;
         jstring s = fj_str(env, a->criteria[k].name);
         (*env)->SetObjectArrayElement(env, out, n++, s);
         if (s) (*env)->DeleteLocalRef(env, s);
     }
     return out;
+}
+
+#undef ADV_GOT
+
+/* [adv] advancements.c made its list again (a world's own advancements, /reload): the mod's view of it (vanilla's
+ * Advancement objects, the listeners of the mods' own triggers) is made again too */
+static jmethodID m_adv_reloaded;
+static void adv_reloaded(void) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_adv_reloaded) return;
+    jclass adv = (*env)->FindClass(env, "slopcraft/forge/Advancements");
+    if (adv) {
+        mods_lock_forge();
+        (*env)->CallStaticVoidMethod(env, adv, m_adv_reloaded);
+        fj_check(env, "Advancements.reloaded");
+        mods_unlock();
+        (*env)->DeleteLocalRef(env, adv);
+    } else fj_check(env, "Advancements");
 }
 
 static jmethodID m_adv_completed;
@@ -998,6 +1082,7 @@ static int pot_by_name(const char *n) {
     return -1;
 }
 static const char *pot_key(int p) { return g_pots[p].key; }
+static const char *pot_name(int p) { return g_pots[p].name; }
 static int pot_color(int p) { return g_pots[p].color; }
 static int pot_bad(int p) { return g_pots[p].bad; }
 static int pot_good(int p) { return g_pots[p].good; }
@@ -1051,7 +1136,8 @@ static void pot_draw(int p, int duration, int amp, int ambient, int x, int y, fl
 
 static const ModPotionHooks POT_HOOKS = {
     pot_known, pot_by_name, pot_key, pot_color, pot_bad, pot_good, pot_instant, pot_icon, pot_ready, pot_perform, pot_attrs,
-    pot_draw,
+    pot_draw, NULL,   /* affectEntity: performEffect (luareg added the member) */
+    pot_name,         /* r4: the world's potion map names a Forge mod's potion by it */
 };
 
 /* EntityLivingBase: one of a potion's attribute modifiers on the engine's attribute (IAttribute's name) */
@@ -1091,8 +1177,129 @@ static int adv_conditions(const char *ns, const char *json) {
     return (int)r;
 }
 
+/* ------------------------------------------------------------------ the mods' enchantments (slopcraft.forge.Enchantments)
+ * [r4] A Forge mod's Enchantment is one of the engine's (mods_reg.h ModEnchDef, java set): it is in the registry's
+ * order at the id Forge gave it, and the enchanting table, the anvil, the loot functions, the villagers' books,
+ * /enchant and combat find it there as they find vanilla's and the Lua mods'. Its fixed properties are read once the
+ * mods have registered; what its class decides is asked of the object each time. */
+static jclass g_enchs_cls;
+static jmethodID m_en_table, m_en_ability, m_en_apply, m_en_together, m_en_type, m_en_damage, m_en_prot, m_en_effect;
+
+static int en_ability(int id, int level, int max) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_ability) return 0;
+    mods_lock_forge();
+    jint r = (*env)->CallStaticIntMethod(env, g_enchs_cls, m_en_ability, (jint)id, (jint)level, (jint)max);
+    if (fj_check(env, "Enchantments.enchantability")) r = 0;
+    mods_unlock();
+    return (int)r;
+}
+
+static int en_apply(int id, const ItemStack *st, int table) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_apply) return 0;
+    jbyteArray a = stack_bytes(env, st);
+    mods_lock_forge();
+    jboolean r = (*env)->CallStaticBooleanMethod(env, g_enchs_cls, m_en_apply, (jint)id, a, table ? JNI_TRUE : JNI_FALSE);
+    if (fj_check(env, "Enchantments.canApply")) r = JNI_FALSE;
+    mods_unlock();
+    if (a) (*env)->DeleteLocalRef(env, a);
+    return r == JNI_TRUE;
+}
+
+static int en_together(int id, int other) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_together) return id != other;
+    mods_lock_forge();
+    jboolean r = (*env)->CallStaticBooleanMethod(env, g_enchs_cls, m_en_together, (jint)id, (jint)other);
+    if (fj_check(env, "Enchantments.together")) r = (jboolean)(id != other);
+    mods_unlock();
+    return r == JNI_TRUE;
+}
+
+static int en_type(int id, const char *item) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_type) return 0;
+    jstring s = fj_str(env, item);
+    mods_lock_forge();
+    jboolean r = (*env)->CallStaticBooleanMethod(env, g_enchs_cls, m_en_type, (jint)id, s);
+    if (fj_check(env, "Enchantments.typeCan")) r = JNI_FALSE;
+    mods_unlock();
+    if (s) (*env)->DeleteLocalRef(env, s);
+    return r == JNI_TRUE;
+}
+
+static float en_damage(int id, int level, int attr) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_damage) return 0.0f;
+    mods_lock_forge();
+    jfloat r = (*env)->CallStaticFloatMethod(env, g_enchs_cls, m_en_damage, (jint)id, (jint)level, (jint)attr);
+    if (fj_check(env, "Enchantments.damage")) r = 0.0f;
+    mods_unlock();
+    return (float)r;
+}
+
+static int en_prot(int id, int level, const DamageSource *s) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_prot || !s) return 0;
+    World *w = s->source ? s->source->world : s->immediate ? s->immediate->world : NULL;
+    jstring type = fj_str(env, s->name ? s->name : "generic");
+    mods_lock_forge();
+    jint r = (*env)->CallStaticIntMethod(env, g_enchs_cls, m_en_prot, (jint)id, (jint)level, (jint)(w ? w->dimension : 0), type,
+                                         (jint)(s->immediate ? s->immediate->id : -1), (jint)(s->source ? s->source->id : -1),
+                                         (jint)s->flags);
+    if (fj_check(env, "Enchantments.protection")) r = 0;
+    mods_unlock();
+    if (type) (*env)->DeleteLocalRef(env, type);
+    return (int)r;
+}
+
+static void en_effect(int id, int hurt, Entity *user, Entity *other, int level) {
+    JNIEnv *env = fj_get_env();
+    if (!env || !m_en_effect || !user || !user->world || user->world->is_remote) return;
+    mods_lock();
+    (*env)->CallStaticVoidMethod(env, g_enchs_cls, m_en_effect, (jint)id, hurt ? JNI_TRUE : JNI_FALSE,
+                                 (jint)user->world->dimension, (jint)user->id, (jint)(other ? other->id : -1), (jint)level);
+    fj_check(env, hurt ? "Enchantments.onUserHurt" : "Enchantments.onEntityDamaged");
+    mods_unlock();
+}
+
+static const ModEnchJavaHooks ENCH_HOOKS = {en_ability, en_apply, en_together, en_type, en_damage, en_prot, en_effect};
+
+static void enchs_load(JNIEnv *env) {
+    if (!g_enchs_cls || !m_en_table) return;
+    jobjectArray t = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_enchs_cls, m_en_table);
+    if (fj_check(env, "Enchantments.table") || !t) return;
+    jsize n = (*env)->GetArrayLength(env, t);
+    for (jsize i = 0; i < n; i++) {
+        char line[512], full[128], key[160];
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, t, i);
+        fj_cstr(env, s, line, sizeof line);
+        if (s) (*env)->DeleteLocalRef(env, s);
+        ModEnchDef d;
+        memset(&d, 0, sizeof d);
+        int treasure = 0, curse = 0, books = 1;
+        /* id name key weight type slots min max treasure curse books, tab-separated */
+        if (sscanf(line, "%d	%127[^	]	%159[^	]	%d	%d	%d	%d	%d	%d	%d	%d", &d.id, full, key, &d.weight, &d.type, &d.slots,
+                   &d.min_level, &d.max_level, &treasure, &curse, &books) != 11) continue;
+        const char *colon = strchr(full, ':');
+        if (!colon) continue;
+        snprintf(d.mod, sizeof d.mod, "%.*s", (int)(colon - full), full);
+        snprintf(d.name, sizeof d.name, "%s", colon + 1);
+        snprintf(d.full, sizeof d.full, "%s", full);
+        snprintf(d.key, sizeof d.key, "%s", key);
+        if (d.type < 0) d.type = MOD_ENCH_CUSTOM_TYPE;
+        d.treasure = treasure;
+        d.curse = curse;
+        d.allowed_on_books = books;
+        const char *err = NULL;
+        if (!mods_reg_ench_java(&d, &ENCH_HOOKS, &err)) log_warn("forge: enchantment %s (id %d): %s", full, d.id, err ? err : "?");
+    }
+    (*env)->DeleteLocalRef(env, t);
+}
+
 /* forge_main.c: the mods have loaded (their potions are registered) */
-static void forge_loaded(JNIEnv *env) { pots_load(env); }
+static void forge_loaded(JNIEnv *env) { pots_load(env); enchs_load(env); }
 
 /* GameRules.addGameRule / setOrCreateGameRule on the server's World: the rule goes into the overworld's level.dat
  * (DerivedWorldInfo), where /gamerule finds it and the world saves it, as vanilla's WorldInfo keeps a mod's rule */
@@ -1146,6 +1353,8 @@ static const JNINativeMethod g_sim_natives[] = {
     NM("worldInfo", "(IZLjava/lang/String;ZJ)J", n_world_info_field),
     NM("clientUse", "(III)V", n_client_use),
     NM("advancements", "()[Ljava/lang/String;", n_advancements),
+    NM("clientAdvancements", "()[Ljava/lang/String;", n_client_advancements),
+    NM("clientAdvGeneration", "()I", n_client_adv_generation),
     NM("advGrant", "(ILjava/lang/String;Ljava/lang/String;Z)Z", n_adv_grant),
     NM("advDone", "(ILjava/lang/String;)[Ljava/lang/String;", n_adv_done),
 };
@@ -1247,6 +1456,9 @@ void forge_sim_install(JNIEnv *env) {
         m_adv_conditions = adv ? (*env)->GetStaticMethodID(env, adv, "conditions", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
         if (m_adv_conditions) g_adv_conditions_hook = adv_conditions;
         else fj_check(env, "Advancements.conditions");
+        m_adv_reloaded = adv ? (*env)->GetStaticMethodID(env, adv, "reloaded", "()V") : NULL;
+        if (m_adv_reloaded) g_adv_reloaded_hook = adv_reloaded;
+        else fj_check(env, "Advancements.reloaded");
         if (adv) (*env)->DeleteLocalRef(env, adv);
     }
     {
@@ -1260,7 +1472,7 @@ void forge_sim_install(JNIEnv *env) {
             m_pot_attrs = (*env)->GetStaticMethodID(env, g_potions, "attributes", "(IIIIZ)V");
             m_pot_draw = (*env)->GetStaticMethodID(env, g_potions, "draw", "(IIIZIIFZ)[Ljava/lang/Object;");
             if (m_pot_table && m_pot_ready && m_pot_perform && m_pot_attrs && m_pot_draw) {
-                g_mod_potion_hooks = &POT_HOOKS;
+                potion_add_mod_hooks(&POT_HOOKS);      /* beside the Lua mods' potions (potion.c) */
                 g_forge_loaded_hook = forge_loaded;
             } else {
                 fj_check(env, "Potions");
@@ -1268,6 +1480,28 @@ void forge_sim_install(JNIEnv *env) {
             }
         } else {
             fj_check(env, "slopcraft.forge.Potions");
+        }
+    }
+    {   /* r4: the mods' enchantments */
+        jclass ec = (*env)->FindClass(env, "slopcraft/forge/Enchantments");
+        if (ec) {
+            g_enchs_cls = (jclass)(*env)->NewGlobalRef(env, ec);
+            (*env)->DeleteLocalRef(env, ec);
+            m_en_table = (*env)->GetStaticMethodID(env, g_enchs_cls, "table", "()[Ljava/lang/String;");
+            m_en_ability = (*env)->GetStaticMethodID(env, g_enchs_cls, "enchantability", "(III)I");
+            m_en_apply = (*env)->GetStaticMethodID(env, g_enchs_cls, "canApply", "(I[BZ)Z");
+            m_en_together = (*env)->GetStaticMethodID(env, g_enchs_cls, "together", "(II)Z");
+            m_en_type = (*env)->GetStaticMethodID(env, g_enchs_cls, "typeCan", "(ILjava/lang/String;)Z");
+            m_en_damage = (*env)->GetStaticMethodID(env, g_enchs_cls, "damage", "(III)F");
+            m_en_prot = (*env)->GetStaticMethodID(env, g_enchs_cls, "protection", "(IIILjava/lang/String;III)I");
+            m_en_effect = (*env)->GetStaticMethodID(env, g_enchs_cls, "effect", "(IZIIII)V");
+            if (!m_en_table || !m_en_ability || !m_en_apply || !m_en_together || !m_en_type || !m_en_damage || !m_en_prot || !m_en_effect) {
+                fj_check(env, "Enchantments");
+                g_enchs_cls = NULL;
+                m_en_table = NULL;
+            } else if (!g_forge_loaded_hook) g_forge_loaded_hook = forge_loaded;
+        } else {
+            fj_check(env, "slopcraft.forge.Enchantments");   /* an older jar: the mods' enchantments stay Java's alone */
         }
     }
     m_rule_changed = (*env)->GetStaticMethodID(env, g_sim, "gameRuleChanged", "(ILjava/lang/String;)V");

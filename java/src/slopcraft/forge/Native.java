@@ -14,4 +14,14 @@ public final class Native {
 
     /** The client's version string, for the mods screen and for @Mod acceptedMinecraftVersions. */
     public static native String gameVersion();
+
+    /** FML's ProgressManager, for the loading screen (src/gui_splash.c): op 0 push(text = title, steps) returns the
+     *  bar's handle, 1 step(bar, text = message), 2 pop(bar). */
+    public static native int progress(int op, int bar, String text, int steps);
+
+    /** The language table, for the loader-only shim's I18n and TextComponentTranslation. That shim has no engine
+     *  bridge (the full one's I18n asks NativeBridge.translate), so a key is its own translation, as vanilla's
+     *  I18n answers a key its table does not have, and no key is known. */
+    public static String translate(String key) { return key; }
+    public static boolean hasTranslation(String key) { return false; }
 }

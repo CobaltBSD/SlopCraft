@@ -35,6 +35,9 @@ void  gen_pool_set_sky(ChunkGenerator *g, int has_sky_light);
 /* world.c's World.notifyNeighborsRespectDebug(pos, block, false) - the six neighbours' neighborChanged - which
  * Template.addBlocksToWorld runs over a placed template; NULL (nothing notified) where no World runs block logic */
 extern void (*gw_notify_neighbors_fn)(struct World *w, int x, int y, int z, int block_id);
+/* [blocks] world.c's TileEntity.markDirty of the tile entity at x/y/z, if one stands there (the chunk modified, the
+ * comparators told), which the same pass runs for every template block with tile entity data; NULL: nothing */
+extern void (*gw_tile_mark_dirty_fn)(struct World *w, int x, int y, int z);
 /* world.c's World.immediateBlockTick(pos, block.getDefaultState(), rand) for the population's springs, with the real
  * block logic; NULL where no World runs it, and gen_features.c emulates the liquids' part of it instead */
 extern void (*gw_immediate_tick_fn)(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
@@ -66,6 +69,11 @@ int   gen_chunk_populating(struct World *w, int cx, int cz);
 /* a front end's logger for a cascade (Forge's Chunk.logCascadingWorldGeneration): chunk (cx, cz) of w is about to
  * be populated while (populating_cx, populating_cz) is; NULL without one */
 extern void (*g_gen_cascade_hook)(struct World *w, int cx, int cz, int populating_cx, int populating_cz);
+/* Called before each populate gen_populate_around runs (of a chunk not yet populated) when no populate is in
+ * progress around it, so the world is whole there (server_chunks.c lets a client waiting for the mods' tick lock in
+ * at that point when the chunk map is loading: after the chunk's generate, between two populates, each of a mod's
+ * dimension tens of milliseconds). NULL: nothing. */
+extern void (*g_gen_between_populates_hook)(void);
 /* IChunkGenerator.recreateStructures: ChunkProviderServer.loadChunk calls it for every chunk read from disk so the
  * structure starts around it exist again (needed before neighbouring chunks populate, and for /locate, witch-hut
  * and fortress spawn lists). Call it right after a saved chunk is loaded, before gen_populate_around. */
@@ -78,14 +86,22 @@ void  gen_provider_biomes(ChunkGenerator *g, int x, int z, int w, int h, int *ou
  * name: "Stronghold", "Mansion", "Monument", "Village", "Mineshaft", "Temple", "Fortress", "EndCity".
  * Strongholds use MapGenStronghold's precomputed ring positions, everything else scans outward like vanilla.
  * On success writes the centre of the structure chunk ((cx << 4) + 8) to *out_x / *out_z and returns 1;
- * returns 0 when the name does not belong to this generator or nothing was found. w may be NULL. */
+ * returns 0 when the generator has no such MapGenStructure or nothing was found, and -1 where vanilla's lookup throws
+ * (a stronghold or fortress generator whose world is still null; /locate says commands.generic.exception).
+ * The overworld answers for every type whatever its customized use* settings, like ChunkGeneratorOverworld; a flat
+ * world only for the structures its preset names, and only with structures on. w may be NULL. */
 int   structs_find_nearest(ChunkGenerator *g, struct World *w, const char *name, int x, int z, int *out_x, int *out_z);
-/* MapGenStructure.isPositionInStructure / MapGenScatteredFeature.isSwampHut: a containment test against the starts
- * already in the structure map. getPossibleCreatures uses these; structs_find_nearest is the outward scan behind
- * /locate and the eye of ender and is far too slow to call per spawn attempt. */
+/* MapGenStructure.isPositionInStructure (the start's box) / IChunkGenerator.isInsideStructure (a component's box; false
+ * while the MapGenStructure has no world) / MapGenScatteredFeature.isSwampHut: containment tests against the starts
+ * already in the structure map. structs_find_nearest is the outward scan behind /locate and the eye of ender and is
+ * far too slow to call per spawn attempt. */
 int   structs_position_in_structure(ChunkGenerator *g, struct World *w, const char *name, int x, int y, int z);
 int   structs_inside_structure(ChunkGenerator *g, struct World *w, const char *name, int x, int y, int z); /* isInsideStructure: within a component */
 int   structs_is_swamp_hut(ChunkGenerator *g, struct World *w, int x, int y, int z);
+/* The structure half of IChunkGenerator.getPossibleCreatures(MONSTER, pos): which spawn list replaces the biome's
+ * (the overworld's swamp huts and, with useMonuments, ocean monuments; the Nether's fortresses), per generator. */
+enum { STRUCT_MOBS_NONE, STRUCT_MOBS_SWAMP_HUT, STRUCT_MOBS_MONUMENT, STRUCT_MOBS_FORTRESS };
+int   structs_possible_creatures(ChunkGenerator *g, struct World *w, int x, int y, int z);
 /* [entities] The same with World.findNearestStructure's findUnexplored (EntityVillager.TreasureMapForEmeralds): a
  * candidate whose chunk generated(w, cx, cz) reports as already generated is skipped (spaced structures only), and
  * world_rand (World.rand, may be NULL) ends in the state vanilla's World.setRandomSeed calls leave it in. */
@@ -123,5 +139,15 @@ void  gen_create_bonus_chest(struct World *w);
 struct Nbt;
 int   gen_template_place_nbt(struct World *w, const struct Nbt *root, int x, int y, int z, int mirror, int rotation,
                              int ignore_entities, float integrity, int64_t seed);
+/* The save's TemplateManager (one per save directory, shared by every dimension, the generator and the structure
+ * blocks; keyed by the resource path alone). gen_templates_get is TemplateManager.get(server, name): the cached
+ * template, else <world>/structures/<path>.nbt when it exists, else the jar's assets/<namespace>/structures/<path>.nbt,
+ * each through the STRUCTURE data fixer; NULL (and nothing cached) when none can be read. gen_templates_put replaces
+ * the template under name's path with root (takes it; Template.takeBlocksFromWorld on the cached template), and
+ * gen_templates_remove is TemplateManager.remove. The generator's fossils and igloos read through the same cache
+ * (the save's folder first); end city and mansion pieces ask with a null server, i.e. the cache or the jar. */
+const struct Nbt *gen_templates_get(struct World *w, const char *name);
+void  gen_templates_put(struct World *w, const char *name, struct Nbt *root);
+void  gen_templates_remove(struct World *w, const char *name);
 
 #endif

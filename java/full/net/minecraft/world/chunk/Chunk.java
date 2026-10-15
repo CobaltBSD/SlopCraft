@@ -31,7 +31,48 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
     /* the sections a mod's generator may fill directly instead of a primer (Twilight Forest's makeChunk: new
      * Chunk(world, x, z), then getBlockStorageArray()[y >> 4].set(...)); Worldgen reads them back like a primer */
     private final net.minecraft.world.chunk.storage.ExtendedBlockStorage[] storageArrays = new net.minecraft.world.chunk.storage.ExtendedBlockStorage[16];
-    public net.minecraft.world.chunk.storage.ExtendedBlockStorage[] getBlockStorageArray() { return storageArrays; }
+
+    /** this is the engine's chunk at (x, z), as World.getChunk hands it out (not a generator's own new Chunk) */
+    public boolean sc_engine;
+    /* the engine's chunk's sections, made the first time a mod asks this view for them (slopcraft.forge.EngineSection) */
+    private net.minecraft.world.chunk.storage.ExtendedBlockStorage[] sc_sections;
+
+    /** vanilla's chunk storage: for the engine's chunk, its sections, whose writes reach the engine's chunk (a mod
+     *  that rewrites a chunk through them: Underground Biomes' strata, from PopulateChunkEvent.Post); for a
+     *  generator's own chunk, the sections it fills */
+    public net.minecraft.world.chunk.storage.ExtendedBlockStorage[] getBlockStorageArray() {
+        if (sc_engine && sc_primer == null && world != null && !sc_hasStorage()) {
+            if (sc_sections == null) sc_sections = slopcraft.forge.EngineSection.of(world, this.x, this.z);
+            if (sc_sections != null) return sc_sections;
+        }
+        return storageArrays;
+    }
+
+    /** vanilla's Chunk.setBlockState: the old state, or null when nothing changed. A generator's own chunk keeps the
+     *  block in its primer or sections; the engine's chunk takes it as World.setBlockState does with flags 2 (the
+     *  block's own callbacks, light and tile entity, no neighbour updates; the clients that have the chunk are told) */
+    public net.minecraft.block.state.IBlockState setBlockState(net.minecraft.util.math.BlockPos pos, net.minecraft.block.state.IBlockState state) {
+        if (pos == null || state == null || pos.getY() < 0 || pos.getY() > 255) return null;
+        net.minecraft.block.state.IBlockState old = getBlockState(pos);
+        if (old == state) return null;
+        int lx = pos.getX() & 15, y = pos.getY(), lz = pos.getZ() & 15;
+        if (sc_primer != null) {
+            sc_primer.setBlockState(lx, y, lz, state);
+            return old;
+        }
+        if (!sc_engine || world == null) {
+            net.minecraft.world.chunk.storage.ExtendedBlockStorage e = storageArrays[y >> 4];
+            if (e == null) {
+                if (state.getBlock() == net.minecraft.init.Blocks.AIR) return null;
+                e = storageArrays[y >> 4] = new net.minecraft.world.chunk.storage.ExtendedBlockStorage(y >> 4 << 4,
+                    world == null || world.provider == null || world.provider.hasSkyLight());
+            }
+            e.set(lx, y & 15, lz, state);
+            return old;
+        }
+        sc_sections = null;     // read again when next asked for
+        return world.setBlockState(sc_world(pos), state, 2) ? old : null;
+    }
     public void setStorageArrays(net.minecraft.world.chunk.storage.ExtendedBlockStorage[] newStorageArrays) {
         if (newStorageArrays != null) System.arraycopy(newStorageArrays, 0, storageArrays, 0, Math.min(16, newStorageArrays.length));
     }
@@ -49,7 +90,13 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
         if (biomeArray != null && biomeArray.length == 256) System.arraycopy(biomeArray, 0, blockBiomeArray, 0, 256);
     }
 
-    public void generateSkylightMap() {}
+    /** vanilla's: the height map and sky light of the chunk worked out again from its blocks - the engine's chunk's
+     *  (world.c); a generator's own chunk gets its light when the engine takes it in, as vanilla's generators call
+     *  this before handing it over */
+    public void generateSkylightMap() {
+        if (sc_engine && sc_primer == null && world != null && !sc_hasStorage())
+            slopcraft.forge.Engine.world(world, 9, new net.minecraft.util.math.BlockPos(this.x, 0, this.z), 0, null);
+    }
     /** the engine's chunk is saved with its next save (TileEntity.markDirty's way there) */
     public void setModified(boolean modified) {
         if (modified && primer() == null && !sc_hasStorage() && world != null) slopcraft.forge.Tiles.markDirty(world, new net.minecraft.util.math.BlockPos(x << 4, 0, z << 4));
@@ -58,7 +105,11 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
     private ChunkPrimer primer() { return sc_primer; }
     public void resetRelightChecks() {}
     public World getWorld() { return world; }
-    public boolean isLoaded() { return true; }
+    /** vanilla's loaded flag (onLoad / onUnload): for the engine's chunk, whether the engine has it loaded; a
+     *  generator's own chunk is not loaded until the world takes it */
+    public boolean isLoaded() {
+        return sc_engine && world != null && slopcraft.forge.Bridge.isLoaded(world.sc_dim, world.isRemote, (this.x << 4) + 8, (this.z << 4) + 8);
+    }
 
     public net.minecraft.block.state.IBlockState getBlockState(int x, int y, int z) {
         if (sc_primer != null) return sc_primer.getBlockState(x & 15, y, z & 15);
@@ -107,7 +158,10 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
         return new net.minecraft.util.math.BlockPos((this.x << 4) + (pos.getX() & 15), pos.getY(), (this.z << 4) + (pos.getZ() & 15));
     }
     /** the height map's value of a column (x, z in the chunk): the first block above the highest light-blocking one */
-    public int getHeightValue(int x, int z) { return world == null ? 0 : world.getHeight((this.x << 4) + (x & 15), (this.z << 4) + (z & 15)); }
+    public int getHeightValue(int x, int z) {
+        if (sc_heightMap != null && !sc_engine) return sc_heightMap[(z & 15) << 4 | (x & 15)];
+        return world == null ? 0 : world.getHeight((this.x << 4) + (x & 15), (this.z << 4) + (z & 15));
+    }
     public int getHeight(net.minecraft.util.math.BlockPos pos) { return getHeightValue(pos.getX() & 15, pos.getZ() & 15); }
     public int[] getHeightMap() {
         int[] m = new int[256];
@@ -145,7 +199,10 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
     private boolean sc_in(net.minecraft.entity.Entity e) {
         return net.minecraft.util.math.MathHelper.floor(e.posX) >> 4 == this.x && net.minecraft.util.math.MathHelper.floor(e.posZ) >> 4 == this.z;
     }
-    public long getInhabitedTime() { return world == null ? 0L : slopcraft.forge.Engine.chunkInhabited(world, this.x, this.z); }
+    public long getInhabitedTime() {
+        if (!sc_engine) return sc_inhabitedTime;
+        return world == null ? 0L : slopcraft.forge.Engine.chunkInhabited(world, this.x, this.z);
+    }
 
     /** vanilla's: whether every section from startY to endY is empty (a path finder's ChunkCache skips such a box) -
      *  the generator's sections or primer, or the engine's chunk's (one that is not loaded is empty, as vanilla's
@@ -189,6 +246,49 @@ public class Chunk implements net.minecraftforge.common.capabilities.ICapability
             if (sc_in(e) && !listToFill.contains(e)) listToFill.add(e);
     }
 
-    public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) { return false; }
-    public <T> T getCapability(net.minecraftforge.common.capabilities.Capability<T> capability, net.minecraft.util.EnumFacing facing) { return null; }
+    /* [fgmisc] Forge's chunk capabilities (its Chunk constructor: ForgeEventFactory.gatherCapabilities), for the view
+     * the world keeps of a loaded chunk (World.sc_chunk), saved in the chunk's Level.ForgeCaps (slopcraft.forge.ChunkData) */
+    private net.minecraftforge.common.capabilities.CapabilityDispatcher capabilities;
+
+    /** World.sc_chunk: AttachCapabilitiesEvent<Chunk> for the view it keeps */
+    public void sc_gatherCapabilities() {
+        try { capabilities = net.minecraftforge.event.ForgeEventFactory.gatherCapabilities(this); }
+        catch (Throwable t) { slopcraft.forge.Host.log(1, "forge: AttachCapabilitiesEvent<Chunk> failed: " + t); }
+    }
+
+    public net.minecraftforge.common.capabilities.CapabilityDispatcher getCapabilities() { return capabilities; }
+    public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) {
+        return capabilities != null && capabilities.hasCapability(capability, facing);
+    }
+    public <T> T getCapability(net.minecraftforge.common.capabilities.Capability<T> capability, net.minecraft.util.EnumFacing facing) {
+        return capabilities == null ? null : capabilities.getCapability(capability, facing);
+    }
+
+    /* ---- [fgmisc] */
+    /** vanilla's heightMapMinimum: the lowest of the height map's columns */
+    public int getLowestHeight() {
+        int low = Integer.MAX_VALUE;
+        for (int i = 0; i < 256; i++) low = Math.min(low, getHeightValue(i & 15, i >> 4));
+        return low;
+    }
+    /** vanilla's: the chunk's light checked again column by column - the engine's chunk lit again (world.c), as
+     *  generateSkylightMap; a generator's own chunk is lit when the engine takes it in */
+    public void checkLight() { generateSkylightMap(); }
+
+    /* ---- [fgmisc] what a chunk a mod reads from a region file keeps (AnvilChunkLoader's readChunkFromNBT) */
+    private int[] sc_heightMap;
+    private boolean sc_terrainPopulated, sc_lightPopulated;
+    private long sc_inhabitedTime;
+    public void setHeightMap(int[] newHeightMap) { if (newHeightMap != null && newHeightMap.length == 256) sc_heightMap = newHeightMap.clone(); }
+    public void setTerrainPopulated(boolean terrainPopulated) { sc_terrainPopulated = terrainPopulated; }
+    public boolean isTerrainPopulated() { return sc_engine || sc_terrainPopulated; }
+    public void setLightPopulated(boolean lightPopulated) { sc_lightPopulated = lightPopulated; }
+    public boolean isLightPopulated() { return sc_engine || sc_lightPopulated; }
+    public void setInhabitedTime(long newInhabitedTime) { sc_inhabitedTime = newInhabitedTime; }
+
+    /** [fgmisc] Forge's: how much light the block at pos stops (World.getBlockLightOpacity's chunk half) */
+    public int getBlockLightOpacity(net.minecraft.util.math.BlockPos pos) {
+        net.minecraft.block.state.IBlockState s = getBlockState(pos);
+        return world != null ? s.getLightOpacity(world, sc_world(pos)) : s.getLightOpacity();
+    }
 }

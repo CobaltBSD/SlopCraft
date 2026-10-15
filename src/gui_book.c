@@ -8,7 +8,6 @@
 #include <string.h>
 
 #define BOOK_TEX "textures/gui/book.png"
-#define BOOK_AUTHOR "Player"
 #define SECT "\xC2\xA7"
 
 /* ================================================================== NBT logic */
@@ -126,24 +125,24 @@ int book_apply_sign(ItemStack *held, const char *const *pages, int count, const 
     return 1;
 }
 
-void book_resolve(ItemStack *st) {
-    if (stack_empty(st) || !st->tag) return;
-    if (nbt_int(st->tag, "resolved", 0)) return;
+char *commands_book_page(Entity *player, const char *page);   /* commands.c: one page through processComponent */
+
+/* ItemWrittenBook.resolveContents: once ("resolved"), every page of a valid book goes through fromJsonLenient,
+ * processComponent with the player as sender and target, and componentToJson; a page that fails either is a
+ * TextComponentString of its raw text */
+int book_resolve(ItemStack *st, Entity *player) {
+    if (stack_empty(st) || !st->tag) return 0;
+    if (nbt_int(st->tag, "resolved", 0)) return 0;
     nbt_set_int(st->tag, TAG_BYTE, "resolved", 1);
-    if (!book_written_valid(st->tag)) return;
+    if (!book_written_valid(st->tag)) return 0;
     Nbt *l = pages_list(st->tag);
     for (int i = 0; l && i < l->count; i++) {
         Nbt *pg = l->children[i];
-        const char *raw = pg->str ? pg->str : "";
-        JVal *v = json_parse(raw);
-        char *repl = NULL;
-        /* fromJsonLenient + componentToJson: components are kept as written (no selector/score resolution) */
-        if (!v) repl = json_text_alloc(raw);
-        else if (v->type == J_STR) repl = json_text_alloc(v->str);
-        else if (v->type != J_OBJ && v->type != J_ARR) repl = json_text_alloc(raw);
-        json_free(v);
-        if (repl) { free(pg->str); pg->str = repl; }
+        char *repl = commands_book_page(player, pg->str ? pg->str : "");
+        free(pg->str);
+        pg->str = repl;
     }
+    return 1;
 }
 
 /* ================================================================== FontRenderer.listFormattedStringToWidth */
@@ -372,7 +371,7 @@ static void send_book(BookData *d, Game *g, int sign) {
         }
         return;
     }
-    if (sign) book_apply_sign(st, (const char *const *)d->pages, d->page_count, title, BOOK_AUTHOR);
+    if (sign) book_apply_sign(st, (const char *const *)d->pages, d->page_count, title, entity_player_name(&g->player->e));
     else book_apply_edit(st, (const char *const *)d->pages, d->page_count);
 }
 
@@ -430,7 +429,7 @@ static void book_draw(Screen *s, Game *g, int mx, int my, float partial) {
         const char *edit = i18n("book.editTitle");
         font_draw(edit, (float)(n3 + 36 + (116 - font_width(edit)) / 2), 34.0f, 0);
         font_draw(str, (float)(n3 + 36 + (116 - font_width(str)) / 2), 50.0f, 0);
-        const char *by = i18n_fmt("book.byAuthor", BOOK_AUTHOR);
+        const char *by = i18n_fmt("book.byAuthor", g_game.player ? entity_player_name(&g_game.player->e) : "");   /* editingPlayer.getName() */
         char by2[300];
         snprintf(by2, sizeof by2, SECT "8%s", by);
         font_draw(by2, (float)(n3 + 36 + (116 - font_width(by)) / 2), 60.0f, 0);
@@ -445,7 +444,8 @@ static void book_draw(Screen *s, Game *g, int mx, int my, float partial) {
         if (d->is_unsigned) {
             size_t n = strlen(page) + 8;
             text = xmalloc(n);
-            snprintf(text, n, "%s%s", page, d->update_count / 6 % 2 == 0 ? SECT "0_" : SECT "7_");
+            /* a right-to-left font gets a plain "_" (its colour codes would be reordered with the text) */
+            snprintf(text, n, "%s%s", page, font_get_bidi() ? "_" : d->update_count / 6 % 2 == 0 ? SECT "0_" : SECT "7_");
         } else if (d->cached_page != d->curr_page) {
             lines_free(&d->cached);
             d->cached_valid = 0;

@@ -8,6 +8,13 @@
 #include "events.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
+
+int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
+
+int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
 
 int world_entity_count(World *w);
 Entity *world_entity_at(World *w, int i);
@@ -90,18 +97,19 @@ static JRandom g_client_rand, g_fire_rand;
 static int g_rand_init;
 static void expl_rand_init(void) {
     if (g_rand_init) return;
-    jr_seed(&g_client_rand, 0x5DEECE66DLL ^ 77777LL);
-    jr_seed(&g_fire_rand, 0x5DEECE66DLL ^ 99999LL);
+    /* [blocks] both are Java's new Random(), seeded from the clock (seedUniquifier ^ System.nanoTime) */
+    int64_t clock_seed = (int64_t)time(NULL) * 1000000007LL ^ (int64_t)clock();
+    jr_seed(&g_client_rand, clock_seed ^ INT64_C(8682522807148012));
+    jr_seed(&g_fire_rand, clock_seed ^ INT64_C(181783497276652981));
     g_rand_init = 1;
 }
 
 int (*g_explosion_hook)(World *w, int send, double x, double y, double z, float size, const int *blocks, int nblocks,
                         Entity *const *players, const double *knockback, int nplayers);
 
-void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke) {
-    /* ForgeEventFactory.onExplosionStart */
-    if (!w->is_remote && !mods_event_explosion(w, exploder, x, y, z, size)) return;
-    /* ---- doExplosionA ---- */
+/* Explosion.doExplosionA's rays: the blocks they reach (affectedBlockPositions), in vanilla's HashSet order; *out is
+ * malloc'd (NULL when none), the count returned */
+static int explosion_rays(World *w, Entity *exploder, double x, double y, double z, float size, EPos **out) {
     EPos *set = NULL;
     int n = 0, cap = 0;
     for (int i = 0; i < 16; i++)
@@ -132,25 +140,50 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
             }
     g_cap = 16;
     while (n > g_cap * 3 / 4) g_cap *= 2;
-    qsort(set, (size_t)n, sizeof(EPos), epos_cmp);
+    if (n > 0) qsort(set, (size_t)n, sizeof(EPos), epos_cmp);
+    *out = set;
+    return n;
+}
 
+/* World.getEntitiesWithinAABBExcludingEntity(exploder, area): the entities in doExplosionA's box, each followed by
+ * those of its parts (the dragon's MultiPartEntityPart) that are in it too; collected first, as vanilla's list is.
+ * *out malloc'd. */
+static int explosion_entities(World *w, Entity *exploder, double x, double y, double z, float size, Entity ***out) {
     float f2 = size * 2.0f;
     AABB area = aabb(floor_i(x - f2 - 1.0), floor_i(y - f2 - 1.0), floor_i(z - f2 - 1.0),
                      floor_i(x + f2 + 1.0), floor_i(y + f2 + 1.0), floor_i(z + f2 + 1.0));
+    Entity **hit = NULL;
+    int nhit = 0, hcap = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i), **parts;
+        if (e->isDead || !aabb_intersects(e->bb, area)) continue;
+        int np = entity_parts(e, &parts);
+        if (nhit + 1 + np > hcap) { hcap = (nhit + 1 + np) * 2; hit = xrealloc(hit, sizeof *hit * (size_t)hcap); }
+        if (e != exploder) hit[nhit++] = e;
+        for (int k = 0; k < np; k++)
+            if (parts[k] != exploder && !parts[k]->isDead && aabb_intersects(parts[k]->bb, area)) hit[nhit++] = parts[k];
+    }
+    *out = hit;
+    return nhit;
+}
+
+/* the rest of doExplosionA: each entity of the list hurt and pushed by how much of it the explosion sees; a player's
+ * push goes into *kb_players / *kb (Explosion.playerKnockbackMap, malloc'd) */
+static void explosion_hit(World *w, Entity *exploder, double x, double y, double z, float size, Entity **hit, int nhit,
+                          Entity ***kb_players_out, double **kb_out, int *nkb_out) {
+    float f2 = size * 2.0f;
     Vec3d center = v3d(x, y, z);
     Entity *placer = explosive_placed_by(exploder);
-    /* Explosion.playerKnockbackMap */
     Entity **kb_players = NULL;
     double *kb = NULL;
     int nkb = 0;
-    for (int i = 0; i < world_entity_count(w); i++) {
-        Entity *e = world_entity_at(w, i);
-        if (e == exploder || e->isDead || !aabb_intersects(e->bb, area)) continue;
+    for (int i = 0; i < nhit; i++) {
+        Entity *e = hit[i];
         /* [entities] Entity.isImmuneToExplosions: an invisible armor stand is skipped entirely */
         if (e->type && entity_is_type(e, "armor_stand") && e->invisible) continue;
         double dist = sqrt((e->posX - x) * (e->posX - x) + (e->posY - y) * (e->posY - y) + (e->posZ - z) * (e->posZ - z)) / (double)f2;
         if (dist > 1.0) continue;
-        double ex = e->posX - x, ey = e->posY + (double)e->eyeHeight - y, ez = e->posZ - z;
+        double ex = e->posX - x, ey = e->posY + (double)entity_get_eye_height(e) - y, ez = e->posZ - z;   /* getEyeHeight() */
         double el = (double)(float)sqrt(ex * ex + ey * ey + ez * ez);
         if (el == 0.0) continue;
         ex /= el; ey /= el; ez /= el;
@@ -179,8 +212,17 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
         e->motionY += ey * push;
         e->motionZ += ez * push;
     }
+    *kb_players_out = kb_players;
+    *kb_out = kb;
+    *nkb_out = nkb;
+}
 
-    /* ---- doExplosionB ---- */
+/* Explosion.doExplosionB over the block list: the sound, the particles, the blocks destroyed (smoke: damagesTerrain),
+ * the fire. particles: doExplosionB(spawnParticles)'s block particles. packet: this is WorldServer.newExplosion,
+ * whose SPacketExplosion (the blocks, each player's knockback) goes to the served players afterwards. */
+static void explosion_b(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke,
+                        int particles, EPos *set, int n, int packet, Entity **kb_players, double *kb, int nkb) {
+    Entity *placer = explosive_placed_by(exploder);
     world_play_sound(w, NULL, x, y, z, "entity.generic.explode", SC_BLOCKS, 4.0f,
                      (1.0f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.2f) * 0.7f);
     /* [entities] the client's Explosion (SPacketExplosion, players within 64 blocks) always damagesTerrain: a big
@@ -204,7 +246,7 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
             int bx = set[i].x, by = set[i].y, bz = set[i].z;
             BState s = world_get_state(w, bx, by, bz);
             const Block *b = bs_block(s);
-            if (client) {
+            if (client && particles) {
                 JRandom *cr = &g_client_rand;
                 double px = (float)bx + jr_next_float(cr), py = (float)by + jr_next_float(cr), pz = (float)bz + jr_next_float(cr);
                 double dx = px - x, dy = py - y, dz = pz - z;
@@ -230,15 +272,13 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
             }
         }
     }
-    if (served) {
+    if (served && packet) {
         /* WorldServer.newExplosion: clearAffectedBlockPositions when it does not damage terrain, then the packet */
         int *xyz = xmalloc(sizeof *xyz * 3 * (size_t)(n > 0 ? n : 1));
         for (int i = 0; i < n; i++) { xyz[i * 3] = set[i].x; xyz[i * 3 + 1] = set[i].y; xyz[i * 3 + 2] = set[i].z; }
         g_explosion_hook(w, 1, x, y, z, size, xyz, smoke ? n : 0, kb_players, kb, nkb);
         free(xyz);
     }
-    free(kb_players);
-    free(kb);
     if (fire) {
         JRandom r = g_fire_rand;   /* Explosion.random: new Random() per explosion */
         jr_seed(&g_fire_rand, jr_next_long(&g_fire_rand));
@@ -251,6 +291,79 @@ void world_new_explosion(World *w, Entity *exploder, double x, double y, double 
             world_set_state(w, bx, by, bz, block_by_id(ID_FIRE)->default_state, 3);
         }
     }
+}
+
+void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke) {
+    /* ForgeEventFactory.onExplosionStart */
+    if (!w->is_remote && !mods_event_explosion(w, exploder, x, y, z, size)) return;
+    /* ---- doExplosionA ---- */
+    EPos *set = NULL;
+    int n = explosion_rays(w, exploder, x, y, z, size, &set), cap = n;
+    Entity **hit = NULL;
+    int nhit = explosion_entities(w, exploder, x, y, z, size, &hit);
+    /* Forge's ForgeEventFactory.onExplosionDetonate(world, this, list, f3): the blocks to destroy and that entity list,
+     * which a listener may shorten, before anything is hit */
+    if (!w->is_remote && mods_listened(MOD_EV_EXPLOSION_DETONATE)) {
+        int *blocks = n > 0 ? xmalloc(sizeof(int) * 3 * (size_t)n) : NULL, nb = n * 3;
+        for (int i = 0; i < n; i++) { blocks[i * 3] = set[i].x; blocks[i * 3 + 1] = set[i].y; blocks[i * 3 + 2] = set[i].z; }
+        mods_event_explosion_detonate(w, exploder, x, y, z, size, &blocks, &nb, hit, &nhit);
+        /* affectedBlockPositions as the listeners left it, in its order */
+        n = 0;
+        for (int i = 0; i + 2 < nb; i += 3) {
+            if (n == cap) { cap = cap ? cap * 2 : 256; set = xrealloc(set, sizeof(EPos) * (size_t)cap); }
+            set[n].x = blocks[i]; set[n].y = blocks[i + 1]; set[n].z = blocks[i + 2];
+            set[n].hash = blockpos_hash(set[n].x, set[n].y, set[n].z);
+            set[n].order = n;
+            n++;
+        }
+        free(blocks);
+    }
+    Entity **kb_players = NULL;
+    double *kb = NULL;
+    int nkb = 0;
+    explosion_hit(w, exploder, x, y, z, size, hit, nhit, &kb_players, &kb, &nkb);
+    free(hit);
+    /* ---- doExplosionB ---- */
+    explosion_b(w, exploder, x, y, z, size, fire, smoke, 1, set, n, 1, kb_players, kb, nkb);
+    free(kb_players);
+    free(kb);
+    free(set);
+}
+
+/* ---- a Forge mod's own Explosion object (forge_ext.c): new Explosion(...), then its doExplosionA and doExplosionB,
+ * which run vanilla's halves of the above one at a time - the mod sees and edits affectedBlockPositions between them
+ * (clearAffectedBlockPositions for an explosion that breaks nothing), posts ExplosionEvent.Detonate with its own
+ * object, and no SPacketExplosion is sent (vanilla sends one only from WorldServer.newExplosion) */
+int explosion_affected_blocks(World *w, Entity *exploder, double x, double y, double z, float size, int **xyz) {
+    EPos *set = NULL;
+    int n = explosion_rays(w, exploder, x, y, z, size, &set);
+    int *v = xmalloc(sizeof *v * 3 * (size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) { v[i * 3] = set[i].x; v[i * 3 + 1] = set[i].y; v[i * 3 + 2] = set[i].z; }
+    free(set);
+    *xyz = v;
+    return n;
+}
+
+int explosion_victims(World *w, Entity *exploder, double x, double y, double z, float size, Entity ***out) {
+    return explosion_entities(w, exploder, x, y, z, size, out);
+}
+
+int explosion_hit_entities(World *w, Entity *exploder, double x, double y, double z, float size, Entity **hit, int nhit,
+                           Entity ***players, double **knockback) {
+    int nkb = 0;
+    explosion_hit(w, exploder, x, y, z, size, hit, nhit, players, knockback, &nkb);
+    return nkb;
+}
+
+void explosion_destroy(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int damages_terrain,
+                       int particles, const int *xyz, int n) {
+    EPos *set = xmalloc(sizeof(EPos) * (size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) {
+        set[i].x = xyz[i * 3]; set[i].y = xyz[i * 3 + 1]; set[i].z = xyz[i * 3 + 2];
+        set[i].hash = blockpos_hash(set[i].x, set[i].y, set[i].z);
+        set[i].order = i;
+    }
+    explosion_b(w, exploder, x, y, z, size, fire, damages_terrain, particles, set, n, 0, NULL, NULL, 0);
     free(set);
 }
 

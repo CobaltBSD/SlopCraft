@@ -1,6 +1,7 @@
 /* mobs_passive2.c - AbstractHorse family (horse, donkey, mule, skeleton horse, zombie horse), EntityLlama, EntityParrot,
  * EntityBat, EntitySquid, EntityPolarBear, EntityVillager (professions, careers, trades), EntityIronGolem, EntitySnowman. */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's AnimalTameEvent / BabyEntitySpawnEvent (mods agent) */
 #include "advancements.h"   /* advancements hooks */
 #include "village.h"
 #include "net.h"      /* CPacketEntityAction OPEN_INVENTORY */
@@ -122,8 +123,9 @@ static int horse_can_mate(Entity *e, Entity *o);
 static int any_horse_filter(Entity *o, void *ctx) { (void)ctx; return o->type && ai_type_matches(o, "*horse"); }
 static int horse_mate_exec(Entity *e, AITask *t) {
     if (!animal_is_in_love(e)) return 0;
-    Entity *list[128];
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 8.0, 8.0, 8.0), any_horse_filter, NULL, list, 128);
+    Entity *local[128], **list;
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, 8.0, 8.0, 8.0), any_horse_filter, NULL, local, 128, &n);
     double bd = 1.7976931348623157E308;
     Entity *best = NULL;
     for (int i = 0; i < n; i++) {
@@ -133,6 +135,7 @@ static int horse_mate_exec(Entity *e, AITask *t) {
         best = list[i];
         bd = d;
     }
+    if (list != local) free(list);
     t->target = best;
     return best != NULL;
 }
@@ -202,15 +205,17 @@ static int scaled_nat_find(Entity *e, AITask *t) {
         t->target2 = best;
         return best != NULL;
     }
-    Entity *list[256];
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, d, 4.0, d), scaled_filter, &c, list, 256);
-    if (n <= 0) return 0;
-    Entity *best = list[0];   /* Collections.sort by distance (stable): the first of the nearest */
-    double bd = entity_dist_sq(e, best);
+    Entity *local[256], **list;
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, d, 4.0, d), scaled_filter, &c, local, 256, &n);
+    Entity *best = n > 0 ? list[0] : NULL;   /* Collections.sort by distance (stable): the first of the nearest */
+    double bd = best ? entity_dist_sq(e, best) : 0.0;
     for (int i = 1; i < n; i++) {
         double dd = entity_dist_sq(e, list[i]);
         if (dd < bd) { bd = dd; best = list[i]; }
     }
+    if (list != local) free(list);
+    if (!best) return 0;
     t->target2 = best;
     return 1;
 }
@@ -607,9 +612,23 @@ static void horse_living_update(Entity *e) {
     if (d->htype == HT_SKELETON && d->trap && d->trap_time++ >= 18000) entity_set_dead(e);
 }
 
+static void horse_update_animation(Entity *e);
 static void horse_tick(Entity *e) {
     living_tick(e);
     if (e->isDead) return;
+    horse_update_animation(e);
+}
+
+/* AbstractHorse.onLivingUpdate on a client: the tail flick roll before super.onLivingUpdate, then nothing (the
+ * healing, grass eating and mother following are server-only); then AbstractHorse.onUpdate's animation part */
+static void horse_client_tick(Entity *e) {
+    if (jr_next_int_n(R(e), 200) == 0) HD(e)->tail_counter = 1;   /* moveTail */
+    horse_update_animation(e);
+}
+
+/* AbstractHorse.onUpdate after super.onUpdate, both sides: the mouth / rearing / tail / sprint counters and the head
+ * lean, rearing and mouth animations the renderer reads */
+static void horse_update_animation(Entity *e) {
     HorseData *d = HD(e);
     if (d->open_mouth_counter > 0 && ++d->open_mouth_counter > 30) { d->open_mouth_counter = 0; hset(e, HS_MOUTH, 0); }
     if (horse_passenger_steer(e) && d->jump_rearing_counter > 0 && ++d->jump_rearing_counter > 20) { d->jump_rearing_counter = 0; horse_set_rearing(e, 0); }
@@ -969,6 +988,7 @@ static int horse_get_int(const Entity *e, const char *k, int *o) {
         if (!strcmp(k, "eating")) { *o = hflag(e, HS_EATING); return 1; }
         if (!strcmp(k, "rearing")) { *o = hflag(e, HS_REARING); return 1; }
         if (!strcmp(k, "type")) { *o = d->htype; return 1; }
+        if (!strcmp(k, "tail_counter")) { *o = d->tail_counter; return 1; }   /* ModelHorse: the tail flick */
         return 0;
     }
     if (!strncmp(k, "llama.", 6)) {
@@ -1025,7 +1045,8 @@ static int horse_replace_item(Entity *e, int slot, ItemStack *st);
     .fall = horse_fall, .attack_from = horse_attack_from, .ambient_sound = horse_ambient, .hurt_sound = horse_hurt, \
     .death_sound = horse_death, .step_sound = horse_step, .sound_volume = horse_volume, .talk_interval = horse_talk, \
     .max_spawned_in_chunk = horse_max_spawned, .process_interact = horse_interact, .is_movement_blocked = horse_movement_blocked, \
-    .on_death = horse_on_death, .living_update = horse_living_update, .tick = horse_tick, .travel = horse_travel, \
+    .on_death = horse_on_death, .living_update = horse_living_update, .tick = horse_tick, .client_tick = horse_client_tick, \
+    .travel = horse_travel, \
     .update_passenger = horse_update_passenger, .mounted_y_offset = horse_mounted, .eye_height = horse_eye, \
     .creature_attribute = horse_creature_attr, .is_breeding_item = horse_breeding, .controlling_passenger = first_passenger, \
     .can_mate_with = horse_can_mate, .create_child = horse_child, .on_initial_spawn = horse_initial, .loot_table = horse_loot, \
@@ -1143,11 +1164,12 @@ static int sound_category_of(const Entity *e) { return e->kind == ENT_PLAYER ? S
 /* EntityParrot.playMimicSound(world, entity) (world.rand; the sound plays at the entity in its category) */
 static int parrot_play_mimic(World *w, Entity *e) {
     if (e->silent || jr_next_int_n(&w->rand, 50) != 0) return 0;
-    Entity *list[64];
-    int n = world_entities_in_aabb(w, NULL, aabb_grow(e->bb, 20.0, 20.0, 20.0), mimic_filter, NULL, list, 64);
-    if (n <= 0) return 0;
-    Entity *o = list[jr_next_int_n(&w->rand, n)];
-    if (o->silent) return 0;
+    Entity *local[64], **list;
+    int n;
+    list = living_query_all(w, NULL, aabb_grow(e->bb, 20.0, 20.0, 20.0), mimic_filter, NULL, local, 64, &n);
+    Entity *o = n > 0 ? list[jr_next_int_n(&w->rand, n)] : NULL;   /* rand.nextInt(list.size()) of the whole list */
+    if (list != local) free(list);
+    if (!o || o->silent) return 0;
     world_play_sound(w, NULL, e->posX, e->posY, e->posZ, mimic_sound(o), sound_category_of(e), 0.7f, parrot_pitch(&w->rand));
     return 1;
 }
@@ -1164,30 +1186,34 @@ void parrot_play_ambient_sound(World *w, Entity *entity) {
 /* RenderGlobal.playRecord -> setPartying(pos, playing) on every EntityLivingBase in AxisAlignedBB(pos).grow(3);
  * only EntityParrot overrides setPartying */
 void parrot_set_partying_near(World *w, int x, int y, int z, int playing) {
-    Entity *list[128];
-    int n = world_entities_in_aabb(w, NULL, aabb(x - 3.0, y - 3.0, z - 3.0, x + 4.0, y + 4.0, z + 4.0), NULL, NULL, list, 128);
+    Entity *local[128], **list;
+    int n;
+    list = living_query_all(w, NULL, aabb(x - 3.0, y - 3.0, z - 3.0, x + 4.0, y + 4.0, z + 4.0), NULL, NULL, local, 128, &n);
     for (int i = 0; i < n; i++) {
         if (!entity_is_type(list[i], "parrot") || !list[i]->data) continue;
         ParrotData *d = DATA(list[i], ParrotData);
         d->has_jukebox = 1; d->jx = x; d->jy = y; d->jz = z;
         d->party = playing != 0;
     }
+    if (list != local) free(list);
 }
 
-static void parrot_living_update(Entity *e) {
-    World *w = e->world;
+/* EntityParrot.onLivingUpdate before super: jukeboxPosition == null || distanceSq(pos) > 12 || not a jukebox any
+ * more: stop dancing (the client's own record player sets partying, parrot_set_partying_near) */
+static void parrot_check_jukebox(Entity *e) {
     ParrotData *pd = DATA(e, ParrotData);
-    parrot_play_mimic(w, e);
-    /* jukeboxPosition == null || distanceSq(pos) > 12 || not a jukebox any more: stop dancing */
     if (!pd->has_jukebox) pd->party = 0;
     else {
         double dx = pd->jx - e->posX, dy = pd->jy - e->posY, dz = pd->jz - e->posZ;
-        if (dx * dx + dy * dy + dz * dz > 12.0 || BS_ID(world_get_state(w, pd->jx, pd->jy, pd->jz)) != ID_JUKEBOX) {
+        if (dx * dx + dy * dy + dz * dz > 12.0 || BS_ID(world_get_state(e->world, pd->jx, pd->jy, pd->jz)) != ID_JUKEBOX) {
             pd->party = 0;
             pd->has_jukebox = 0;
         }
     }
-    living_on_living_update(e);
+}
+
+/* EntityParrot.calculateFlapping, both sides */
+static void parrot_calc_flap(Entity *e) {
     ParrotData *d = DATA(e, ParrotData);
     d->o_flap = d->flap;
     d->o_flap_speed = d->flap_speed;
@@ -1199,13 +1225,28 @@ static void parrot_living_update(Entity *e) {
     d->flap += d->flapping * 2.0f;
 }
 
+static void parrot_living_update(Entity *e) {
+    parrot_play_mimic(e->world, e);
+    parrot_check_jukebox(e);
+    living_on_living_update(e);
+    parrot_calc_flap(e);
+}
+
+/* EntityParrot.onLivingUpdate on a client: playMimicSound plays nothing there (WorldClient.playSound with a null
+ * player), the rest is the same */
+static void parrot_client_tick(Entity *e) {
+    parrot_check_jukebox(e);
+    parrot_calc_flap(e);
+}
+
 static int parrot_interact(Entity *e, Entity *player, int hand) {
     ItemStack *st = held(player, hand);
     Living *lv = e->lv;
     if (!lv->tamed && !stack_empty(st) && (st->id == PARROT_ITEMS[0] || st->id == PARROT_ITEMS[1] || st->id == PARROT_ITEMS[2] || st->id == PARROT_ITEMS[3])) {
         shrink(player, st);
         if (!e->silent) entity_play_sound(e, "entity.parrot.eat", 1.0f, 1.0f + (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f);
-        if (jr_next_int_n(R(e), 10) == 0) { tameable_set_tamed_by(e, player); tameable_play_tame_effect(e, 1); }
+        if (e->world->is_remote) return 1;   /* [particles] the taming and its effect are the server's (!world.isRemote) */
+        if (jr_next_int_n(R(e), 10) == 0 && mods_event_animal_tame(e, player)) { tameable_set_tamed_by(e, player); tameable_play_tame_effect(e, 1); }
         else tameable_play_tame_effect(e, 0);
         return 1;
     }
@@ -1269,7 +1310,8 @@ static int parrot_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT PARROT_VT = {
-    .construct = parrot_construct, .tick = parrot_tick, .living_update = parrot_living_update, .process_interact = parrot_interact,
+    .construct = parrot_construct, .tick = parrot_tick, .living_update = parrot_living_update, .client_tick = parrot_client_tick,
+    .process_interact = parrot_interact,
     .can_spawn_here = parrot_can_spawn, .attack_entity_as_mob = parrot_attack_as_mob, .attack_from = parrot_attack_from,
     .ambient_sound = parrot_ambient, .hurt_sound = parrot_hurt, .death_sound = parrot_death, .step_sound = parrot_step,
     .eye_height = parrot_eye, .is_breeding_item = parrot_breeding, .can_mate_with = parrot_can_mate, .fall = no_fall,
@@ -1342,7 +1384,7 @@ static void bat_update_ai(Entity *e) {
     e->motionX += ((dx > 0 ? 1 : dx < 0 ? -1 : 0) * 0.5 - e->motionX) * (double)0.1f;
     e->motionY += ((dy > 0 ? 1 : dy < 0 ? -1 : 0) * (double)0.7f - e->motionY) * (double)0.1f;
     e->motionZ += ((dz > 0 ? 1 : dz < 0 ? -1 : 0) * 0.5 - e->motionZ) * (double)0.1f;
-    float yaw = (float)(atan2(e->motionZ, e->motionX) * 57.2957763671875) - 90.0f;
+    float yaw = (float)(mh_atan2(e->motionZ, e->motionX) * 57.2957763671875) - 90.0f;
     float dyaw = wrapf(yaw - e->rotationYaw);
     e->moveForward = 0.5f;
     e->rotationYaw += dyaw;
@@ -1423,14 +1465,22 @@ static void squid_construct(Entity *e) {
     ai_add(e, 0, &AI_SQUID_MOVE);
 }
 
-static void squid_living_update(Entity *e) {
-    living_on_living_update(e);
+/* EntitySquid.onLivingUpdate after super.onLivingUpdate, both sides: the client clamps squidRotation at 2 PI until the
+ * server's entity state 19 (squid_handle_status) resets it, and takes its motion from the server instead of the
+ * random swim vector */
+static void squid_update_animation(Entity *e) {
     SquidData *d = DATA(e, SquidData);
+    int remote = e->world && e->world->is_remote;
     d->prev_pitch = d->pitch; d->prev_yaw = d->yaw; d->prev_rot = d->rot; d->last_tentacle = d->tentacle;
     d->rot += d->rot_velocity;
     if ((double)d->rot > M_PI * 2) {
-        d->rot = (float)((double)d->rot - M_PI * 2);
-        if (jr_next_int_n(R(e), 10) == 0) d->rot_velocity = 1.0f / (jr_next_float(R(e)) + 1.0f) * 0.2f;
+        if (remote) {
+            d->rot = (float)M_PI * 2.0f;
+        } else {
+            d->rot = (float)((double)d->rot - M_PI * 2);
+            if (jr_next_int_n(R(e), 10) == 0) d->rot_velocity = 1.0f / (jr_next_float(R(e)) + 1.0f) * 0.2f;
+            world_set_entity_state(e, 19);
+        }
     }
     if (e->inWater) {
         if (d->rot < (float)M_PI) {
@@ -1443,23 +1493,37 @@ static void squid_living_update(Entity *e) {
             d->motion_speed *= 0.9f;
             d->rotate_speed *= 0.99f;
         }
-        e->motionX = d->vx * d->motion_speed;
-        e->motionY = d->vy * d->motion_speed;
-        e->motionZ = d->vz * d->motion_speed;
+        if (!remote) {
+            e->motionX = d->vx * d->motion_speed;
+            e->motionY = d->vy * d->motion_speed;
+            e->motionZ = d->vz * d->motion_speed;
+        }
         float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-        e->renderYawOffset += (-((float)atan2(e->motionX, e->motionZ)) * 57.295776f - e->renderYawOffset) * 0.1f;
+        e->renderYawOffset += (-((float)mh_atan2(e->motionX, e->motionZ)) * 57.295776f - e->renderYawOffset) * 0.1f;
         e->rotationYaw = e->renderYawOffset;
         d->yaw = (float)((double)d->yaw + M_PI * (double)d->rotate_speed * 1.5);
-        d->pitch += (-((float)atan2(f, e->motionY)) * 57.295776f - d->pitch) * 0.1f;
+        d->pitch += (-((float)mh_atan2(f, e->motionY)) * 57.295776f - d->pitch) * 0.1f;
     } else {
         d->tentacle = absf(mh_sin(d->rot)) * (float)M_PI * 0.25f;
-        e->motionX = 0.0; e->motionZ = 0.0;
-        int lev = entity_potion_amplifier(e, EFF_LEVITATION);
-        if (lev >= 0) e->motionY += 0.05 * (double)(lev + 1) - e->motionY;
-        else if (!e->no_gravity) e->motionY -= 0.08;
-        e->motionY *= (double)0.98f;
+        if (!remote) {
+            e->motionX = 0.0; e->motionZ = 0.0;
+            int lev = entity_potion_amplifier(e, EFF_LEVITATION);
+            if (lev >= 0) e->motionY += 0.05 * (double)(lev + 1) - e->motionY;
+            else if (!e->no_gravity) e->motionY -= 0.08;
+            e->motionY *= (double)0.98f;
+        }
         d->pitch = (float)((double)d->pitch + (double)(-90.0f - d->pitch) * 0.02);
     }
+}
+
+static void squid_living_update(Entity *e) {
+    living_on_living_update(e);
+    squid_update_animation(e);
+}
+
+/* EntitySquid.handleStatusUpdate(19), the server's wrap of squidRotation (from world_set_entity_state) */
+void squid_handle_status(Entity *e, int state) {
+    if (state == 19 && e->world && e->world->is_remote && entity_is_type(e, "squid") && e->data) DATA(e, SquidData)->rot = 0.0f;
 }
 
 static void squid_travel(Entity *e, float s, float v, float f) { (void)s; (void)v; (void)f; entity_move(e, 0, e->motionX, e->motionY, e->motionZ); }
@@ -1487,7 +1551,8 @@ static int squid_get_float(const Entity *e, const char *k, float *o) {
 }
 
 const EntityVT SQUID_VT = {
-    .construct = squid_construct, .living_update = squid_living_update, .travel = squid_travel, .can_spawn_here = squid_can_spawn,
+    .construct = squid_construct, .living_update = squid_living_update, .client_tick = squid_update_animation,
+    .travel = squid_travel, .can_spawn_here = squid_can_spawn,
     .eye_height = squid_eye, .ambient_sound = squid_ambient, .hurt_sound = squid_hurt, .death_sound = squid_death,
     .sound_volume = squid_volume, .loot_table = squid_loot, .can_breathe_underwater = squid_breathe, .get_float = squid_get_float,
     .nav_kind = NAV_SWIMMER,
@@ -1525,9 +1590,12 @@ static int bear_panic_exec(Entity *e, AITask *t) { (void)t; return bear_is_child
 static int bear_attack_player_exec(Entity *e, AITask *t) {
     if (bear_is_child(e)) return 0;
     if (scaled_nat_find(e, t)) {
-        Entity *list[64];
-        int n = world_entities_in_aabb(e->world, NULL, aabb_grow(e->bb, 8.0, 4.0, 8.0), NULL, NULL, list, 64);
-        for (int i = 0; i < n; i++) if (entity_is_type(list[i], "polar_bear") && list[i]->lv->growing_age < 0) return 1;
+        Entity *local[64], **list;
+        int n, cub = 0;
+        list = living_query_all(e->world, NULL, aabb_grow(e->bb, 8.0, 4.0, 8.0), NULL, NULL, local, 64, &n);
+        for (int i = 0; i < n && !cub; i++) cub = entity_is_type(list[i], "polar_bear") && list[i]->lv->growing_age < 0;
+        if (list != local) free(list);
+        if (cub) return 1;
     }
     entity_vt(e)->set_attack_target(e, NULL);
     return 0;
@@ -1559,12 +1627,17 @@ static void bear_construct(Entity *e) {
     t = ai_add_target(e, 2, &AI_BEAR_ATTACK_PLAYER); t->type_name = "player"; t->i1 = 20; t->b1 = 1; t->b2 = 1; t->f1 = 0.5f;
 }
 
-static void bear_tick(Entity *e) {
-    living_tick(e);
+/* EntityPolarBear.onUpdate after super.onUpdate: the stand animation (vanilla's isRemote branch; the server's copy
+ * keeps one too) and the warning sound cooldown */
+static void bear_update_stand(Entity *e) {
     BearData *d = DATA(e, BearData);
     d->prev_stand = d->stand;
     d->stand = d->standing ? clampf(d->stand + 1.0f, 0.0f, 6.0f) : clampf(d->stand - 1.0f, 0.0f, 6.0f);
     if (d->warning_ticks > 0) d->warning_ticks--;
+}
+static void bear_tick(Entity *e) {
+    living_tick(e);
+    bear_update_stand(e);
 }
 static int bear_attack_as_mob(Entity *e, Entity *t) {
     DamageSource s = ds_mob(e);
@@ -1604,7 +1677,8 @@ static int bear_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT POLAR_BEAR_VT = {
-    .construct = bear_construct, .tick = bear_tick, .attack_entity_as_mob = bear_attack_as_mob, .ambient_sound = bear_ambient,
+    .construct = bear_construct, .tick = bear_tick, .client_tick = bear_update_stand, .attack_entity_as_mob = bear_attack_as_mob,
+    .ambient_sound = bear_ambient,
     .hurt_sound = bear_hurt, .death_sound = bear_death, .step_sound = bear_step, .loot_table = bear_loot, .water_slow_down = bear_water,
     .create_child = bear_child, .is_breeding_item = bear_breeding, .on_initial_spawn = bear_initial, .get_int = bear_get_int, .set_int = bear_set_int,
     .get_float = bear_get_float,
@@ -1841,8 +1915,8 @@ static void populate_buying_list(Entity *e) {
             World *w = e->world;
             int sx, sz;
             if (!w || w->is_remote || !w->generator ||
-                !structs_find_nearest_ex(w->generator, w, t->item, floor_i(e->posX), floor_i(e->posZ), 1,
-                                         chunk_generated_at, &w->rand, &sx, &sz))
+                structs_find_nearest_ex(w->generator, w, t->item, floor_i(e->posX), floor_i(e->posZ), 1,
+                                        chunk_generated_at, &w->rand, &sx, &sz) <= 0)   /* <= 0: not found (-1 included) */
                 break;
             int monument = !strcmp(t->item, "Monument");
             ItemStack map = maps_setup_new_map(w, (double)sx, (double)sz, 2, 1, 1);
@@ -2317,11 +2391,18 @@ static void golem_collide_with_entity(Entity *e, Entity *o) {
         entity_vt(e)->set_attack_target(e, o);
 }
 
-static void golem_living_update(Entity *e) {
-    living_on_living_update(e);
+/* EntityIronGolem.onLivingUpdate after super, both sides: the attack swing and rose timers (entity states 4 / 11 / 34
+ * set them on a client). The client half is only this: the running particles come from the server's copy. */
+static void golem_count_down(Entity *e) {
     GolemData *d = DATA(e, GolemData);
     if (d->attack_timer > 0) d->attack_timer--;
     if (d->hold_rose_tick > 0) d->hold_rose_tick--;
+}
+
+/* EntityIronGolem.onLivingUpdate after super, both sides: the timers, then (one time in five while it moves) a
+ * BLOCK_CRACK of the block underfoot from the golem's own Random - drawn by the client's copy (golem_client_tick),
+ * nothing from the server's but the Random it uses */
+static void golem_step_particles(Entity *e) {
     if (e->motionX * e->motionX + e->motionZ * e->motionZ > 2.500000277905201E-7 && jr_next_int_n(R(e), 5) == 0) {
         int x = floor_i(e->posX), y = floor_i(e->posY - (double)0.2f), z = floor_i(e->posZ);
         BState s = world_get_state(e->world, x, y, z);
@@ -2332,6 +2413,17 @@ static void golem_living_update(Entity *e) {
                                  ((double)jr_next_float(R(e)) - 0.5) * 4.0, id | (meta << 12));
         }
     }
+}
+
+static void golem_living_update(Entity *e) {
+    living_on_living_update(e);
+    golem_count_down(e);
+    golem_step_particles(e);
+}
+
+static void golem_client_tick(Entity *e) {
+    golem_count_down(e);
+    golem_step_particles(e);
 }
 
 static int golem_can_attack(Entity *e, Entity *t) {
@@ -2350,13 +2442,7 @@ static int golem_attack_as_mob(Entity *e, Entity *t) {
         /* Entity.applyEnchantments: thorns of the target, then applyArthropodEnchantments over the golem's
          * getEquipmentAndArmor (bane of arthropods: slowness IV for 20 + nextInt(10 * level) ticks) */
         if (entity_is_living(t)) combat_apply_thorns(t, e);
-        for (int slot = EQ_MAINHAND; slot <= EQ_HEAD; slot++) {
-            int bane = ench_level(living_slot(e, slot), 18);
-            if (bane <= 0 || !entity_is_living(t) || !t->type) continue;
-            const EntityVT *tvt = entity_vt(t);
-            if (tvt->creature_attribute && tvt->creature_attribute(t) == CREATURE_ARTHROPOD)
-                entity_add_potion(t, EFF_SLOWNESS, 20 + jr_next_int_n(R(e), 10 * bane), 3, 0, 1);
-        }
+        combat_apply_arthropod(e, t);
     }
     entity_play_sound(e, "entity.irongolem.attack", 1.0f, 1.0f);
     return ok;
@@ -2400,6 +2486,7 @@ static int golem_set_int(Entity *e, const char *k, int v) {
 }
 const EntityVT IRON_GOLEM_VT = {
     .construct = golem_construct, .update_ai_tasks = golem_update_ai, .living_update = golem_living_update,
+    .client_tick = golem_client_tick,
     .can_attack = golem_can_attack, .attack_entity_as_mob = golem_attack_as_mob, .on_death = golem_on_death,
     .hurt_sound = golem_hurt, .death_sound = golem_death, .step_sound = golem_step, .loot_table = golem_loot,
     .read_nbt = golem_read, .write_nbt = golem_write, .get_int = golem_get_int, .set_int = golem_set_int, .apply_collision = golem_apply_collision,

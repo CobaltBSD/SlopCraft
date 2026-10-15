@@ -30,6 +30,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* tileentity.c's World.tickableTileEntities order, in a tree that has it (weak: the order is the record list's
+ * otherwise) */
+void tile_order_assign(World *w, Nbt *t, int x, int y, int z) __attribute__((weak));
+
+static int tile_record_ticks(World *w, const Nbt *t);
+static void tile_tick_at(World *w, int x, int y, int z);
+
 #define MAX_PROVIDERS 4
 #define MAX_TILE_IDS 1024
 
@@ -50,6 +57,10 @@ int mods_tile_provider(const ModTileProvider *p) {
     g_mods_tile_client_hook = mods_tile_client_update;
     g_mods_tile_chunk_tag_hook = mods_tile_client_chunk_tag;
     g_mods_tile_tick_hook = mods_tile_tick;
+    if (p->tick_one) {
+        g_mods_tile_record_hook = tile_record_ticks;
+        g_mods_tile_tick_at_hook = tile_tick_at;
+    }
     g_mods_tile_update_tag_hook = mods_tile_update_tag;
     g_mods_world_closed_hook = mods_tile_world_closed;
     g_mods_tile_command_hook = mods_tile_command;
@@ -134,6 +145,8 @@ static Nbt *record_at(World *w, int x, int y, int z) {
     nbt_set_int(t, TAG_INT, "y", y);
     nbt_set_int(t, TAG_INT, "z", z);
     nbt_add(c->tile_entities_nbt, t);
+    /* World.setTileEntity: the new tile goes last in World.tickableTileEntities (tileentity.c's order keys) */
+    if (tile_order_assign) tile_order_assign(w, t, x, y, z);
     return t;
 }
 
@@ -320,7 +333,20 @@ void mods_tile_item_extract(World *w, int x, int y, int z, int side, int slot, i
 }
 
 void mods_tile_tick(World *w) {
-    for (int i = 0; i < g_provider_count; i++) if (g_providers[i].tick) g_providers[i].tick(g_providers[i].ctx, w);
+    /* a server world's tiles of a provider that ticks per tile are ticked by tile_entities_tick, in vanilla's order */
+    for (int i = 0; i < g_provider_count; i++)
+        if (g_providers[i].tick && (w->is_remote || !g_providers[i].tick_one)) g_providers[i].tick(g_providers[i].ctx, w);
+}
+
+/* tile_tick.c: a record of a provider that ticks per tile */
+static int tile_record_ticks(World *w, const Nbt *t) {
+    int p = provider_of_record(w, t);
+    return p >= 0 && g_providers[p].tick_one != NULL;
+}
+
+static void tile_tick_at(World *w, int x, int y, int z) {
+    int p = provider_of_record(w, tile_get(w, x, y, z));
+    if (p >= 0 && g_providers[p].tick_one) g_providers[p].tick_one(g_providers[p].ctx, w, x, y, z);
 }
 
 void mods_tile_world_closed(World *w) {
@@ -354,6 +380,8 @@ void mods_tiles_clear(void) {
     g_mods_tile_client_hook = NULL;
     g_mods_tile_chunk_tag_hook = NULL;
     g_mods_tile_tick_hook = NULL;
+    g_mods_tile_record_hook = NULL;
+    g_mods_tile_tick_at_hook = NULL;
     g_mods_tile_update_tag_hook = NULL;
     g_mods_world_closed_hook = NULL;
     g_mods_tile_command_hook = NULL;

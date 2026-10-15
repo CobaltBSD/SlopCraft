@@ -2,6 +2,7 @@
 #ifndef SC_GUI_H
 #define SC_GUI_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "game.h"
 
@@ -14,16 +15,28 @@ int  font_draw_shadow(const char *s, float x, float y, uint32_t color);
 void font_draw_centered(const char *s, int cx, int y, uint32_t color);   /* drawCenteredString (with shadow) */
 int  font_width(const char *s);
 int  font_char_width(uint32_t cp);
+void font_ascii_page(uint32_t codes[256], int widths[256]);   /* the ASCII page's code points and widths, copied */
 /* trims to width, writes into out (listFormattedStringToWidth / trimStringToWidth) */
 void font_trim(const char *s, int width, char *out, int out_len);
 /* word-wraps into lines separated by '\n' written into out; returns line count */
 int  font_wrap(const char *s, int width, char *out, int out_len);
+/* FontRenderer.drawSplitString (no shadow; right-aligned lines with the bidi flag) */
+void font_draw_split(const char *s, int x, int y, int width, uint32_t color);
+/* GuiUtilRenderComponents.splitText(...)'s first line of a formatted component text (getFormattedText) */
+void gui_split_first_line(const char *formatted, int width, int force_color, char *out, size_t n);
+/* FontRenderer.setBidiFlag / getBidiFlag: right-to-left languages draw every string through bidiReorder */
+void font_set_bidi(int on);
+int  font_get_bidi(void);
+/* FontRenderer.bidiReorder (gui_bidi.c, ICU4J 51.2's ArabicShaping + Bidi): UTF-8 in and out */
+void font_bidi_reorder(const char *in, char *out, size_t out_max);
 
 /* ---- I18n (lang/en_us.lang or selected language) ---- */
 void i18n_load(const char *lang);                                        /* also re-reads on a resource reload */
 int  i18n_is_unicode(void);                                               /* Locale.isUnicode */
 int  gui_is_unicode(void);                                                /* Minecraft.isUnicode (+ forceUnicodeFont) */
+int  gui_language_bidirectional(const char *code);                         /* Language.isBidirectional (gui_options.c) */
 const char *i18n(const char *key);                                        /* returns key if missing */
+const char *i18n_fallback(const char *key);   /* I18n.translateToFallback: the default en_us string, NULL if missing */
 const char *i18n_fmt(const char *key, ...);                               /* %s/%d/%1$s formats; static rotating buffer */
 void i18n_put(const char *key, const char *value);                        /* mods.c: add or replace one entry */
 int  i18n_has(const char *key);
@@ -70,6 +83,8 @@ typedef struct TextField {
     int x, y, w, h;
     char text[TEXTFIELD_MAX + 1];
     int max_len, cursor, sel_end, line_scroll, focused, enabled, bordered, cursor_counter;
+    /* GuiTextField.setValidator: an edit whose result it refuses is not made (NULL takes everything) */
+    int (*validator)(const char *text);
 } TextField;
 void textfield_init(TextField *t, int x, int y, int w, int h, int max_len);
 void textfield_draw(TextField *t);
@@ -77,6 +92,7 @@ int  textfield_key(TextField *t, int key, uint32_t chr);                  /* ret
 void textfield_click(TextField *t, int mx, int my, int button);
 void textfield_tick(TextField *t);
 void textfield_set(TextField *t, const char *s);
+void textfield_write(TextField *t, const char *s);   /* writeText: at the cursor, replacing the selection */
 
 /* ---- potion effects shown by the HUD and by the inventory screen (Potion / PotionEffect) ---- */
 typedef struct GuiEffect { int potion, duration, amplifier, ambient, particles; } GuiEffect;
@@ -87,6 +103,11 @@ int  gui_potion_icon_index(int potion);      /* Potion.getStatusIconIndex, -1 wh
 int  gui_potion_beneficial(int potion);      /* Potion.isBeneficial */
 const char *gui_potion_duration_string(int ticks, char *out, int len);   /* Potion.getPotionDurationString */
 float gui_player_absorption(Game *g);        /* EntityLivingBase.getAbsorptionAmount */
+
+/* ---- CreativeSettings (gui_inventory.c): the saved hotbars of hotbar.nbt, read at start-up; hotbar key n with the
+ * load / save toolbar key held (creative, no screen) is GuiContainerCreative.handleHotbarSnapshots ---- */
+void creative_settings_read(Game *g);
+void gui_handle_hotbar_snapshot(Game *g, int n, int load, int save);
 
 /* ---- InventoryEnderChest of the local player (gui_containers.c); player.c persists it as "EnderItems" ---- */
 ItemStack *gui_ender_items(void);                 /* the 27 slots */
@@ -101,6 +122,7 @@ Screen *screen_sleep_mp(void);
 /* RecipeToast.addOrUpdate (gui_advancements.c): "New Recipes Unlocked!" toast cycling through the unlocked outputs.
  * advancements.c calls it where a recipe becomes unlocked (adv_trigger_recipe_unlocked). */
 void toasts_add_recipe(int item_id, int damage);
+void recipe_book_recipes_updated(void);   /* gui_recipebook.c: IRecipeShownListener.recipesUpdated */
 /* SystemToast.addOrUpdate (type: 0 TUTORIAL_HINT, 1 NARRATOR_TOGGLE); subtitle may be NULL */
 enum { SYSTEM_TOAST_TUTORIAL_HINT, SYSTEM_TOAST_NARRATOR_TOGGLE };
 void toasts_system(int type, const char *title, const char *subtitle);
@@ -186,8 +208,29 @@ void structure_block_apply(World *w, Player *p, int perm_ok, int x, int y, int z
                            const char *metadata, int ignore_entities, int show_air, int show_bb, float integrity, int64_t seed,
                            void (*reply)(void *ctx, const char *text), void *ctx);
 
+/* ---- the loading screen before the main menu (gui_splash.c): Minecraft.drawSplashScreen, or FML's SplashProgress
+ * when Forge mods load (forge 1). Redrawn from splash_pump and the bars' calls, at most 30 times a second and only on
+ * the client thread; on_event gets the window's resize and focus events meanwhile. splash_push / step / pop are
+ * ProgressManager's (a bar's handle, 0 when nothing is shown); splash_progress is the same for the Forge layer's
+ * Native.progress (op 0 push, returning the handle, 1 step, 2 pop). splash_finish returns 1 when the window was
+ * closed during loading. ---- */
+void splash_start(Game *g, int forge, void (*on_event)(Game *g, const Event *ev));
+int  splash_active(void);
+void splash_pump(void);
+int  splash_push(const char *title, int steps);
+void splash_step(int bar, const char *message);
+void splash_pop(int bar);
+int  splash_progress(int op, int bar, const char *text, int steps);
+int  splash_finish(void);
+
 /* ---- GuiErrorScreen (gui_menus.c) ---- */
 Screen *screen_error(const char *title, const char *message);
+/* FML's error screen after loading (GuiModsMissing, or a registry that overflowed): severe 0 for the missing mods'
+ * lines, 1 for an overflow's. Nothing on it leads on; see gui_menus.c */
+Screen *screen_mod_loading_error(int severe, const char *const *lines, int count);
+int screen_is_mod_loading_error(const Screen *s);
+/* that one, or FML's StartupQuery asking about a world (screen_startup_query): what start-up leaves up */
+int screen_is_startup_screen(const Screen *s);
 
 /* ---- HUD (GuiIngame) ---- */
 void hud_draw(Game *g, float partial);
@@ -198,13 +241,24 @@ void hud_tick(Game *g);
 void gui_frame_timer_mark(void);
 void gui_profiler_frame(Game *g);
 void gui_debug_profiler_select(int n);
-/* GuiNewChat.getChatComponent geometry: index into Game.chat of the message under the mouse while the chat is open,
- * and the pixel column inside that message's full text; -1 when none. */
-int  hud_chat_line_at(Game *g, int mouse_x, int mouse_y, int *out_col);
+/* GuiNewChat (gui.c): printChatMessageWithOptionalDeletion (game_chat / game_chat_id call it), refreshChat (a chat
+ * option changed), clearChatMessages' lines, and getChatComponent for the open chat - the message under the pointer
+ * and the byte offset in it of the component under the pointer, NULL for none */
+void hud_chat_print(Game *g, const char *text, int id);
+void hud_chat_refresh(Game *g);
+void hud_chat_clear(Game *g);
+const char *hud_chat_component_at(Game *g, int *out_src);
+/* r4: the drawn lines and the messages as ITextComponent JSON, for a Forge mod's view of GuiNewChat's lists (gui.c) */
+unsigned hud_chat_version(void);
+int  hud_chat_drawn_count(void);
+int  hud_chat_scroll_state(int *scrolled);
+int  hud_chat_drawn_line(int k, int *created, int *id, char *json, size_t n);
+int  hud_chat_message_json(Game *g, int i, char *json, size_t n);
 /* GuiIngame.displayTitle: a title (re)starts the timer, a subtitle only replaces the text, NULL / NULL with all
  * times < 0 clears, NULL / NULL with times only changes the timings (restarting a title that is showing).
  * fade_in / stay / fade_out < 0 keep the current value. */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out);
+void hud_set_default_title_times(void);   /* GuiIngame.setDefaultTitlesTimes */
 /* GuiIngame.setOverlayMessage / setRecordPlayingMessage (animate_color = the rainbow "Now playing" tint) */
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color);
 

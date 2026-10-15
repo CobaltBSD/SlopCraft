@@ -41,6 +41,8 @@ public class ItemModelMesher {
      *  where it can (JEI's item list) then draws it through RenderItem instead, which the engine does; the quads of
      *  the missing model would have drawn nothing, or the purple and black checks. */
     private IBakedModel sc_engineDrawn;
+    /** the model is the engine's own drawing of an item (RenderItem asks the engine about it) [fgmisc] */
+    public boolean sc_isEngineDrawn(IBakedModel m) { return m != null && m == sc_engineDrawn; }
     private IBakedModel engineDrawn() {
         if (sc_engineDrawn == null) {
             final IBakedModel missing = modelManager.getMissingModel();

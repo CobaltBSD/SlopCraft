@@ -2,6 +2,8 @@
  * Encoder, NettyCompressionDecoder / Encoder, the encrypting codec hookup, ITextComponent JSON formatting and the
  * network form of BlockStateContainer (palette + BitArray). */
 #include "net.h"
+#include "item.h"   /* ITEM_ID_LIMIT: FML's registry sync */
+#include "sc_thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -110,11 +112,21 @@ void pw_nbt(Buf *b, const Nbt *c) {
     free(raw);
 }
 
+/* [luaent] Item.getNBTShareTag: what of a stack's tag goes over the wire - its capabilities (the "ForgeCaps" the engine
+ * keeps in the tag, item.c stack_to_nbt) only where the mod layer says they are synced. NULL without one. */
+Nbt *(*g_stack_share_tag_hook)(const ItemStack *s);
+
 void pw_slot(Buf *b, const ItemStack *s) {
     if (!s || stack_empty(s)) { pw_i16(b, -1); return; }
-    pw_i16(b, s->id);
+    pw_i16(b, fml_item_out(s->id));   /* [fgmisc] the server's number for it (FML's registry sync; else the same) */
     pw_u8(b, s->count);
     pw_i16(b, s->damage);
+    if (s->tag && g_stack_share_tag_hook && nbt_get(s->tag, "ForgeCaps")) {
+        Nbt *share = g_stack_share_tag_hook(s);
+        pw_nbt(b, share);
+        nbt_free(share);
+        return;
+    }
     pw_nbt(b, s->tag);
 }
 
@@ -377,7 +389,7 @@ ItemStack pr_slot(PRead *r) {
     memset(&s, 0, sizeof s);
     int id = pr_i16(r);
     if (id < 0 || r->err) return s;
-    s.id = id;
+    s.id = fml_item_in(id);   /* [fgmisc] the server's number, as this game's (FML's registry sync; else the same) */
     s.count = pr_i8(r);
     s.damage = pr_i16(r);
     s.tag = pr_nbt(r);
@@ -516,7 +528,7 @@ void net_frame_packet(Buf *out, int compression, int id, const uint8_t *payload,
             pw_bytes(&c, body.data, body.len);
         } else {
             size_t zn;
-            uint8_t *z = zlib_compress(body.data, body.len, &zn);
+            uint8_t *z = zlib_compress_fast(body.data, body.len, &zn);   /* any valid stream: compress.c */
             pw_varint(&c, (int32_t)body.len);
             pw_bytes(&c, z, zn);
             free(z);
@@ -553,7 +565,7 @@ int net_unframe_packet(const uint8_t *p, size_t len, int compression, Buf *frame
             if (dlen < compression) { snprintf(err, errlen, "Badly compressed packet - size of %d is below server threshold of %d", dlen, compression); return -1; }
             if (dlen > MAX_PACKET) { snprintf(err, errlen, "Badly compressed packet - size of %d is larger than protocol maximum of %d", dlen, MAX_PACKET); return -1; }
             size_t out_n;
-            uint8_t *u = zlib_decompress(body + m, (size_t)flen - (size_t)m, &out_n);
+            uint8_t *u = zlib_decompress_sized(body + m, (size_t)flen - (size_t)m, (size_t)dlen, &out_n);
             if (!u || out_n != (size_t)dlen) { free(u); snprintf(err, errlen, "Badly compressed packet (inflate failed)"); return -1; }
             pw_bytes(frame_out, u, out_n);
             free(u);
@@ -739,6 +751,7 @@ struct NetReader {
 };
 
 static int sock_flush(NetConn *c);
+static int sock_write_out(NetConn *c);
 static int sock_send(NetConn *c, int id, const uint8_t *payload, size_t len);
 static int sock_decode(NetConn *c, Buf *frame, int compression, int *id, PRead *body);
 
@@ -847,6 +860,131 @@ int net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout) 
     return 0;
 }
 
+/* ---- the writer thread (net.h, net_conn_start_writer) ---- */
+typedef struct NetWriterMsg { uint8_t *data; size_t len; int id, compression; } NetWriterMsg;
+typedef struct NetWriter {
+    ScMutex m;
+    ScCond cv;                      /* a packet was queued, or the thread finished one / stopped */
+    NetWriterMsg *v;
+    int head, count, cap;
+    int busy;                       /* the thread holds a packet it has not written yet */
+    int stop, failed;
+    ScThread thread;
+} NetWriter;
+
+static void writer_thread(void *arg) {
+    NetConn *c = arg;
+    NetWriter *w = c->writer;
+    Buf frame = {0};
+    sc_mutex_lock(&w->m);
+    for (;;) {
+        while (!w->count && !w->stop) sc_cond_wait(&w->cv, &w->m);
+        if (!w->count) break;                               /* stopped, and everything sent is written */
+        NetWriterMsg m = w->v[w->head];
+        w->head = (w->head + 1) % w->cap;
+        w->count--;
+        w->busy = 1;
+        sc_mutex_unlock(&w->m);
+        /* NettyCompressionEncoder + NettyVarint21FrameEncoder: the deflate, which is most of a chunk's sending */
+        frame.len = 0;
+        net_frame_packet(&frame, m.compression, m.id, m.data, m.len);
+        free(m.data);
+        /* NettyEncryptingEncoder and the socket write, under the reader's send lock as every write is */
+        /* (closed may already be set: the owner marks a connection closed straight after its last send - the status
+         * handler after the pong, a disconnect after its packet - and that send still goes out, as it did when the
+         * owner wrote it itself; net_conn_close waits for it) */
+        net_mutex_lock(c->reader->send_m);
+        size_t start = c->out.len;
+        pw_bytes(&c->out, frame.data, frame.len);
+        if (c->encrypted) cfb8_encrypt(&c->enc, c->out.data + start, c->out.len - start);
+        int r = sock_write_out(c);
+        net_mutex_unlock(c->reader->send_m);
+        sc_mutex_lock(&w->m);
+        w->busy = 0;
+        if (r < 0) w->failed = 1;
+        sc_cond_broadcast(&w->cv);
+    }
+    sc_mutex_unlock(&w->m);
+    buf_free(&frame);
+}
+
+int net_conn_start_writer(NetConn *c) {
+    if (!c || !c->reader || c->writer || c->closed) return -1;
+    NetWriter *w = xcalloc(1, sizeof *w);
+    sc_mutex_init(&w->m);
+    sc_cond_init(&w->cv);
+    c->writer = w;
+    if (!sc_thread_start(&w->thread, writer_thread, c)) {
+        c->writer = NULL;
+        sc_cond_free(&w->cv);
+        sc_mutex_free(&w->m);
+        free(w);
+        return -1;
+    }
+    return 0;
+}
+
+static int writer_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
+    NetWriter *w = c->writer;
+    uint8_t *copy = xmalloc(len ? len : 1);
+    if (len) memcpy(copy, payload, len);
+    sc_mutex_lock(&w->m);
+    if (w->failed) {
+        sc_mutex_unlock(&w->m);
+        free(copy);
+        return -1;
+    }
+    if (w->count == w->cap) {
+        int cap = w->cap ? w->cap * 2 : 64;
+        NetWriterMsg *v = xcalloc((size_t)cap, sizeof *v);
+        for (int i = 0; i < w->count; i++) v[i] = w->v[(w->head + i) % w->cap];
+        free(w->v);
+        w->v = v;
+        w->head = 0;
+        w->cap = cap;
+    }
+    NetWriterMsg *m = &w->v[(w->head + w->count) % w->cap];
+    m->data = copy;
+    m->len = len;
+    m->id = id;
+    m->compression = c->compression;   /* the threshold this packet is sent under, as of now */
+    w->count++;
+    sc_cond_broadcast(&w->cv);
+    sc_mutex_unlock(&w->m);
+    return 0;
+}
+
+/* everything sent so far has been handed to the socket buffer (1), or timeout_s passed first (0) */
+static int writer_wait_written(NetWriter *w, double timeout_s) {
+    double end = net_time() + timeout_s;
+    sc_mutex_lock(&w->m);
+    while ((w->count || w->busy) && !w->failed && net_time() < end) {
+        sc_mutex_unlock(&w->m);
+        net_sleep_ms(1);
+        sc_mutex_lock(&w->m);
+    }
+    int done = !w->count && !w->busy;
+    sc_mutex_unlock(&w->m);
+    return done;
+}
+
+static void writer_stop(NetConn *c) {
+    NetWriter *w = c->writer;
+    writer_wait_written(w, 0.2);       /* what was sent before the close still goes out, as it did when sent */
+    sc_mutex_lock(&w->m);
+    w->stop = 1;
+    for (int i = 0; i < w->count; i++) free(w->v[(w->head + i) % w->cap].data);
+    w->count = 0;
+    sc_cond_broadcast(&w->cv);
+    sc_mutex_unlock(&w->m);
+    sc_thread_join(&w->thread);
+    c->writer = NULL;
+    free(w->v);
+    sc_cond_free(&w->cv);
+    sc_mutex_free(&w->m);
+    free(w);
+}
+
 static void reader_stop(NetConn *c) {
     NetReader *r = c->reader;
     r->stop = 1;
@@ -885,6 +1023,7 @@ static int reader_recv(NetConn *c, int *id, PRead *body) {
 }
 
 void net_conn_close(NetConn *c) {
+    if (c->writer) writer_stop(c);     /* before the reader: it writes under the reader's send lock */
     if (c->reader) reader_stop(c);
     if (c->pipe) pipe_close(c);
     if (c->sock != NET_INVALID_SOCKET) net_sock_close(c->sock);
@@ -912,6 +1051,12 @@ void net_conn_enable_encryption(NetConn *c, const uint8_t secret[16]) {
 
 int net_conn_flush(NetConn *c) {
     if (c->pipe) return c->closed ? -1 : 0;   /* the peer already has it; there is no buffer to drain */
+    if (c->writer) {
+        sc_mutex_lock(&c->writer->m);
+        int failed = c->writer->failed;
+        sc_mutex_unlock(&c->writer->m);
+        if (failed) return -1;
+    }
     if (c->reader) {
         net_mutex_lock(c->reader->send_m);
         int r = sock_flush(c);
@@ -923,6 +1068,12 @@ int net_conn_flush(NetConn *c) {
 
 static int sock_flush(NetConn *c) {
     if (c->closed || c->sock == NET_INVALID_SOCKET) return -1;
+    return sock_write_out(c);
+}
+
+/* sock_flush without the closed check: what is in c->out goes to the socket while it is there to take it */
+static int sock_write_out(NetConn *c) {
+    if (c->sock == NET_INVALID_SOCKET) return -1;
     while (c->out_pos < c->out.len) {
         int r = net_sock_send(c->sock, c->out.data + c->out_pos, c->out.len - c->out_pos);
         if (r < 0) { c->closed = 1; snprintf(c->error, sizeof c->error, "Connection reset (send failed)"); return -1; }
@@ -941,6 +1092,7 @@ static int sock_flush(NetConn *c) {
 
 int net_conn_flush_blocking(NetConn *c, int timeout_ms) {
     double end = net_time() + timeout_ms / 1000.0;
+    if (c->writer && !writer_wait_written(c->writer, timeout_ms / 1000.0)) return -1;
     while (!c->closed && c->out_pos < c->out.len) {
         if (net_conn_flush(c) < 0) return -1;
         if (c->out_pos >= c->out.len) break;
@@ -953,6 +1105,12 @@ int net_conn_flush_blocking(NetConn *c, int timeout_ms) {
 int net_conn_send(NetConn *c, int id, const uint8_t *payload, size_t len) {
     if (c->closed) return -1;
     if (c->pipe) return pipe_send(c, id, payload, len);
+    if (c->writer) {
+        if (writer_send(c, id, payload, len) == 0) { c->packets_out++; return 0; }
+        c->closed = 1;
+        snprintf(c->error, sizeof c->error, "Connection reset (send failed)");
+        return -1;
+    }
     if (c->reader) {
         net_mutex_lock(c->reader->send_m);
         int r = sock_send(c, id, payload, len);
@@ -1048,6 +1206,7 @@ int net_conn_recv(NetConn *c, int *id, PRead *body) {
 
 /* ================================================================== text components */
 const char *(*net_translate)(const char *key);
+const char *(*net_translate_fallback)(const char *key);
 const char *(*net_keybind_name)(const char *keybind_id);
 const char *(*net_score_lookup)(const char *entry, const char *objective);
 
@@ -1059,6 +1218,7 @@ typedef struct {
     signed char bold, italic, underlined, strikethrough, obfuscated;
     EvCtx *evc;
     int ev;          /* index into evc->events of the enclosing span, -1 = none */
+    int *failed;     /* set when a translation could not be formatted at all (net_text_format_events_ex) */
 } TStyle;
 
 static const char *const COLOR_NAMES[] = {
@@ -1111,37 +1271,45 @@ static void emit_text(const TStyle *st, const char *text, size_t n, Buf *out) {
 
 static void format_component(const JVal *v, const TStyle *parent, Buf *out, int depth);
 
-/* Style.setChatClickEvent / setChatHoverEvent: opens a new span inheriting the enclosing one. */
+/* Style.setClickEvent / setHoverEvent / setInsertion: opens a new span inheriting what the enclosing one has and
+ * this style does not set. (ITextComponent.Serializer drops an event whose action is unknown or whose value is
+ * missing, as HoverEvent.Action.getValueByCanonicalName / ClickEvent's do.) */
 static void style_events(TStyle *st, const JVal *v) {
     EvCtx *c = st->evc;
     if (!c || !v || v->type != J_OBJ) return;
-    const JVal *ce = json_get(v, "clickEvent"), *he = json_get(v, "hoverEvent");
-    if ((!ce || ce->type != J_OBJ) && (!he || he->type != J_OBJ)) return;
+    const JVal *ce = json_get(v, "clickEvent"), *he = json_get(v, "hoverEvent"), *ins = json_get(v, "insertion");
+    if ((!ce || ce->type != J_OBJ) && (!he || he->type != J_OBJ) && (!ins || ins->type != J_STR)) return;
     if (c->count >= c->max) return;
     NetTextEvent *e = &c->events[c->count];
     memset(e, 0, sizeof *e);
     e->start = e->end = -1;
-    if (st->ev >= 0 && st->ev < c->count) {
-        const NetTextEvent *p = &c->events[st->ev];   /* inherit the half that is not overridden */
-        e->click = p->click;
-        snprintf(e->value, sizeof e->value, "%s", p->value);
-        snprintf(e->hover, sizeof e->hover, "%s", p->hover);
-    }
+    if (st->ev >= 0 && st->ev < c->count) *e = c->events[st->ev], e->start = e->end = -1;   /* the parent's */
     if (ce && ce->type == J_OBJ) {
         static const char *const ACTIONS[] = {"", "open_url", "open_file", "run_command", "suggest_command", "change_page"};
         const char *act = json_str(ce, "action", "");
-        e->click = NET_CLICK_NONE;
-        for (int i = 1; i <= NET_CLICK_CHANGE_PAGE; i++) if (!strcmp(act, ACTIONS[i])) e->click = i;
-        snprintf(e->value, sizeof e->value, "%s", json_str(ce, "value", ""));
+        const JVal *val = json_get(ce, "value");
+        int a = NET_CLICK_NONE;
+        for (int i = 1; i <= NET_CLICK_CHANGE_PAGE; i++) if (!strcmp(act, ACTIONS[i])) a = i;
+        if (a != NET_CLICK_NONE && val && val->type == J_STR) {
+            e->click = a;
+            snprintf(e->value, sizeof e->value, "%s", val->str);
+        }
     }
-    if (he && he->type == J_OBJ && !strcmp(json_str(he, "action", ""), "show_text")) {
+    if (he && he->type == J_OBJ) {
+        static const char *const ACTIONS[] = {"", "show_text", "show_item", "show_entity"};
+        const char *act = json_str(he, "action", "");
         const JVal *val = json_get(he, "value");
-        if (val) {
+        int a = NET_HOVER_NONE;
+        for (int i = 1; i <= NET_HOVER_ENTITY; i++) if (!strcmp(act, ACTIONS[i])) a = i;
+        if (a != NET_HOVER_NONE && val) {
             char *s = net_text_format(val);     /* nested formatting never collects events (evc is NULL there) */
+            if (a != NET_HOVER_TEXT) net_strip_formatting(s);   /* getUnformattedText */
+            e->hover_action = a;
             snprintf(e->hover, sizeof e->hover, "%s", s);
             free(s);
         }
     }
+    if (ins && ins->type == J_STR) snprintf(e->insertion, sizeof e->insertion, "%s", ins->str);
     st->ev = c->count++;
 }
 
@@ -1158,20 +1326,42 @@ static void primitive_text(const JVal *v, char *tmp, size_t n) {
     }
 }
 
+/* TextComponentTranslation.initializeFromFormat over PATTERN "%(?:(\d+)\$)?([A-Za-z%]|$)". Returns 0, or -1 for what
+ * throws TextComponentTranslationFormatException ("Unsupported format": a conversion other than s, or %% written
+ * with an index), or -2 for what String.format throws on a literal stretch (a '%' the pattern did not take), which
+ * nothing catches. Nothing is written to out unless the whole format is good. */
+static int translation_check(const char *fmt) {
+    size_t len = strlen(fmt), i = 0;
+    while (i < len) {
+        if (fmt[i] != '%') { i++; continue; }
+        size_t j = i + 1, d = j;
+        while (d < len && fmt[d] >= '0' && fmt[d] <= '9') d++;
+        int indexed = d > j && d < len && fmt[d] == '$';
+        if (indexed) j = d + 1;
+        char conv = j < len ? fmt[j] : 0;
+        int letter = (conv >= 'A' && conv <= 'Z') || (conv >= 'a' && conv <= 'z');
+        if (conv != 0 && !letter && conv != '%') return -2;          /* no match here: String.format sees the '%' */
+        if (conv == '%' && !indexed) { i = j + 1; continue; }      /* "%%" */
+        if (conv != 's') return -1;
+        if (indexed && atoi(fmt + i + 1) == 0) return -2;          /* %0$s: formatArgs[-1] throws */
+        i = j + 1;
+    }
+    return 0;
+}
+
 static void format_translation(const char *fmt, const JVal *with, const TStyle *st, Buf *out, int depth) {
     size_t len = strlen(fmt), lit = 0;
     int next_arg = 0;
     size_t i = 0;
     while (i < len) {
         if (fmt[i] != '%') { i++; continue; }
-        /* %(?:(\d+)\$)?([A-Za-z%]|$) */
+        /* %(?:(\d+)\$)?([A-Za-z%]|$) - translation_check has made sure every match is %s or %% */
         size_t j = i + 1;
         int explicit_idx = -1;
         size_t d = j;
         while (d < len && fmt[d] >= '0' && fmt[d] <= '9') d++;
         if (d > j && d < len && fmt[d] == '$') { explicit_idx = atoi(fmt + j) - 1; j = d + 1; }
         char conv = j < len ? fmt[j] : 0;
-        if (conv != 0 && conv != '%' && conv != 's') { i++; continue; }  /* not a supported placeholder */
         emit_text(st, fmt + lit, i - lit, out);
         if (conv == '%') {
             emit_text(st, "%", 1, out);
@@ -1220,9 +1410,22 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
         primitive_text(t, tmp, sizeof tmp);
         emit_text(&st, tmp, strlen(tmp), out);
     } else if ((t = json_get(v, "translate")) && t->type == J_STR) {
+        /* TextComponentTranslation.ensureInitialized: the current language's string; when that throws
+         * "Unsupported format", I18n.translateToFallback's (en_us) instead; when that throws too, the exception
+         * escapes and the component is never shown (the key is left in its place here, and *failed is set) */
         const char *fmt = net_translate ? net_translate(t->str) : t->str;
         if (!fmt) fmt = t->str;
-        format_translation(fmt, json_get(v, "with"), &st, out, depth);
+        int rc = translation_check(fmt);
+        if (rc == -1) {
+            const char *fb = net_translate_fallback ? net_translate_fallback(t->str) : NULL;
+            fmt = fb ? fb : t->str;
+            rc = translation_check(fmt);
+        }
+        if (rc == 0) format_translation(fmt, json_get(v, "with"), &st, out, depth);
+        else {
+            if (st.failed) *st.failed = 1;
+            emit_text(&st, t->str, strlen(t->str), out);
+        }
     } else if ((t = json_get(v, "score")) && t->type == J_OBJ) {
         /* TextComponentScore.getUnformattedComponentText: the resolved value, else the scoreboard lookup */
         const JVal *val = json_get(t, "value");
@@ -1246,14 +1449,19 @@ static void format_component(const JVal *v, const TStyle *parent, Buf *out, int 
 
 char *net_text_format(const JVal *component) {
     Buf out = {0};
-    TStyle st = {-1, -1, -1, -1, -1, -1, NULL, -1};
+    TStyle st = {-1, -1, -1, -1, -1, -1, NULL, -1, NULL};
     format_component(component, &st, &out, 0);
     buf_push(&out, "", 1);
     return (char *)out.data;
 }
 
 char *net_text_format_events(const char *json, NetTextEvent *events, int max, int *count) {
+    return net_text_format_events_ex(json, events, max, count, NULL);
+}
+
+char *net_text_format_events_ex(const char *json, NetTextEvent *events, int max, int *count, int *failed) {
     if (count) *count = 0;
+    if (failed) *failed = 0;
     if (!json) return xstrdup("");
     if (!events || max <= 0) return net_text_format_json(json);
     const char *p = json;
@@ -1263,7 +1471,7 @@ char *net_text_format_events(const char *json, NetTextEvent *events, int max, in
     if (!v) return xstrdup(json);
     EvCtx c = {events, max, 0};
     Buf out = {0};
-    TStyle st = {-1, -1, -1, -1, -1, -1, &c, -1};
+    TStyle st = {-1, -1, -1, -1, -1, -1, &c, -1, failed};
     format_component(v, &st, &out, 0);
     buf_push(&out, "", 1);
     json_free(v);
@@ -1306,7 +1514,10 @@ void net_strip_formatting(char *s) {
 static int effective_bits(int bits) {
     if (bits <= 4) return 4;
     if (bits <= 8) return bits;
-    return 13;  /* BlockStatePaletteRegistry: MathHelper.log2DeBruijn(Block.BLOCK_STATE_IDS.size()) */
+    /* BlockStatePaletteRegistry: MathHelper.log2DeBruijn(Block.BLOCK_STATE_IDS.size()) - 13 for vanilla's states. With
+     * mod blocks past id 511 the registry holds more, as Forge's does with its mods' blocks, and the section says how
+     * many bits its ids take [luaent] */
+    return bits > 13 && bits <= 16 ? bits : 13;
 }
 
 int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
@@ -1329,34 +1540,43 @@ int net_read_block_states(PRead *r, uint16_t blocks[4096]) {
     const uint8_t *data = pr_ptr(r, (size_t)longs * 8);
     if (!data || r->err) return -1;
     uint64_t mask = (1ull << bits) - 1;
+    /* The longs the entries can reach, big-endian on the wire, turned into native words once: the loop used to put
+     * one or two of them together from bytes for every one of the 4096 entries. An entry never starts or ends past
+     * long need - 1, so the words past that (a padded array) are never read, as before. */
+    uint64_t words[(4096 * 13 + 63) / 64];
+    size_t nw = (size_t)longs < need ? (size_t)longs : need;
+    for (size_t k = 0; k < nw; k++) {
+        uint64_t w = 0;
+        for (int j = 0; j < 8; j++) w = (w << 8) | data[k * 8 + j];
+        words[k] = w;
+    }
     for (int i = 0; i < 4096; i++) {
         uint64_t bit = (uint64_t)i * (uint64_t)bits;
         size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
         int off = (int)(bit % 64);
         uint64_t v = 0;
-        if (start < (size_t)longs) {
-            uint64_t w = 0;
-            for (int k = 0; k < 8; k++) w = (w << 8) | data[start * 8 + k];
-            v = (w >> off) & mask;
-            if (end != start && end < (size_t)longs) {
-                uint64_t w2 = 0;
-                for (int k = 0; k < 8; k++) w2 = (w2 << 8) | data[end * 8 + k];
-                v = (v | (w2 << (64 - off))) & mask;
-            }
+        if (start < nw) {
+            v = (words[start] >> off) & mask;
+            if (end != start && end < nw) v = (v | (words[end] << (64 - off))) & mask;
         }
         int32_t id;
         if (global) id = (int32_t)v;
         else id = (int64_t)v < palette_len ? palette[v] : 0;   /* out-of-palette: air (vanilla: null -> air) */
+        if (g_fml_remap) id = fml_block_in(id);   /* [fgmisc] the server's numbers (FML's registry sync) */
         blocks[i] = (uint16_t)(id & 0xFFFF);
     }
-    (void)need;
     return 0;
 }
 
 void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     int32_t palette[256];
     int n = 0, overflow = 0;
+    /* the palette in order of first appearance; a block equal to the one before it (most of a section: runs of
+     * stone, air, water) is already in it, so the search is skipped for it - here and in the index pass below */
+    int prev = -1;
     for (int i = 0; i < 4096 && !overflow; i++) {
+        if (blocks[i] == prev) continue;
+        prev = blocks[i];
         int found = 0;
         for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { found = 1; break; }
         if (!found) { if (n == 256) overflow = 1; else palette[n++] = blocks[i]; }
@@ -1364,7 +1584,12 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     int bits = 4;
     while (!overflow && (1 << bits) < n) bits++;
     int global = overflow || bits > 8;
-    if (global) bits = 13;
+    if (global) {
+        /* the global palette's width: 13 bits hold vanilla's ids; a mod block past id 511 needs 16 [luaent] */
+        int maxid = 0;
+        for (int i = 0; i < 4096; i++) if (blocks[i] > maxid) maxid = blocks[i];
+        bits = maxid < 8192 ? 13 : 16;
+    }
     pw_u8(b, bits);
     if (!global) {
         pw_varint(b, n);
@@ -1374,9 +1599,18 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     }
     size_t longs = (size_t)((4096 * bits + 63) / 64);
     uint64_t *data = xcalloc(longs, sizeof(uint64_t));
+    int prev_block = -1;
+    uint64_t prev_v = 0;
     for (int i = 0; i < 4096; i++) {
         uint64_t v = blocks[i];
-        if (!global) for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { v = (uint64_t)k; break; }
+        if (!global) {
+            if (blocks[i] == prev_block) v = prev_v;
+            else {
+                for (int k = 0; k < n; k++) if (palette[k] == blocks[i]) { v = (uint64_t)k; break; }
+                prev_block = blocks[i];
+                prev_v = v;
+            }
+        }
         uint64_t bit = (uint64_t)i * (uint64_t)bits;
         size_t start = (size_t)(bit / 64), end = (size_t)(((uint64_t)(i + 1) * bits - 1) / 64);
         int off = (int)(bit % 64);
@@ -1386,4 +1620,40 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]) {
     pw_varint(b, (int32_t)longs);
     for (size_t i = 0; i < longs; i++) pw_i64(b, (int64_t)data[i]);
     free(data);
+}
+
+/* ================================================================== FML's registry sync (net_fml.c): the numbers on the wire
+ * The server's numbers -> this game's, and back: identity until a remote server's registry data came (fml_set_tables,
+ * which takes the arrays over; NULL ends it). [fgmisc] */
+static uint16_t *g_block_in;        /* [4096] the server's block id -> ours (0 when we lack it) */
+static int32_t *g_item_in, *g_item_out;   /* [ITEM_ID_LIMIT] */
+int g_fml_remap;                    /* the tables are in use */
+
+void fml_set_tables(uint16_t *block_in, int32_t *item_in, int32_t *item_out) {
+    free(g_block_in); free(g_item_in); free(g_item_out);
+    g_block_in = block_in;
+    g_item_in = item_in;
+    g_item_out = item_out;
+    g_fml_remap = block_in && item_in && item_out;
+}
+
+int fml_block_in(int state) {
+    if (!g_fml_remap || !g_block_in) return state;
+    int id = (state >> 4) & 4095;
+    return (g_block_in[id] << 4) | (state & 15);
+}
+
+int fml_state_id_in(int sid) {
+    if (!g_fml_remap || !g_block_in) return sid;
+    return (int)g_block_in[sid & 4095] | (sid & ~4095);
+}
+
+int fml_item_in(int id) {
+    if (!g_fml_remap || !g_item_in || id < 0 || id >= ITEM_ID_LIMIT) return id;
+    return g_item_in[id] >= 0 ? g_item_in[id] : 0;   /* an item we lack is air, as an unknown id reads */
+}
+
+int fml_item_out(int id) {
+    if (!g_fml_remap || !g_item_out || id < 0 || id >= ITEM_ID_LIMIT) return id;
+    return g_item_out[id] >= 0 ? g_item_out[id] : id;
 }

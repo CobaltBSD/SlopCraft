@@ -5,7 +5,9 @@
 #include "entity_internal.h"
 #include "village.h"
 
-#define MAX_WORLDS 4
+/* the server's PlayerProfileCache (server_props.c, misc sweep) */
+int server_profile_by_uuid(const char *uuid, char *name, size_t n);
+int server_profile_by_name(const char *name, char uuid[37]);
 
 typedef struct VillageCollection {
     World *world;
@@ -21,7 +23,6 @@ typedef struct VillageCollection {
     Village *siege_village;
 } VillageCollection;
 
-static VillageCollection g_cols[MAX_WORLDS];
 static int g_next_village_id;
 
 static Village *village_new(void) {
@@ -41,17 +42,16 @@ static void villages_load(VillageCollection *c);
 static VillageDoor *door_alloc(VillageCollection *c);
 static void village_siege_tick(VillageCollection *c);
 
+/* World.villageCollection: each World its own (the overworld, the Nether, the End and any mod dimension), made and
+ * read from its villages*.dat when first asked for, freed with the World's entities (villages_free) */
 static VillageCollection *col_for(World *w) {
-    for (int i = 0; i < MAX_WORLDS; i++) if (g_cols[i].world == w) return &g_cols[i];
-    for (int i = 0; i < MAX_WORLDS; i++)
-        if (!g_cols[i].world) {
-            memset(&g_cols[i], 0, sizeof g_cols[i]);
-            g_cols[i].world = w;
-            g_cols[i].siege_state = -1;   /* VillageSiege.siegeState */
-            villages_load(&g_cols[i]);
-            return &g_cols[i];
-        }
-    return &g_cols[0];
+    if (w->villages) return w->villages;
+    VillageCollection *c = xcalloc(1, sizeof *c);
+    c->world = w;
+    c->siege_state = -1;   /* VillageSiege.siegeState */
+    w->villages = c;
+    villages_load(c);
+    return c;
 }
 
 static void col_free(VillageCollection *c) {
@@ -63,12 +63,12 @@ static void col_free(VillageCollection *c) {
 }
 
 void villages_free(World *w) {
-    for (int i = 0; i < MAX_WORLDS; i++) {
-        VillageCollection *c = &g_cols[i];
-        if (c->world != w) continue;
-        villages_save(w);
-        col_free(c);
-    }
+    VillageCollection *c = w ? w->villages : NULL;
+    if (!c) return;
+    villages_save(w);
+    col_free(c);
+    free(c);
+    w->villages = NULL;
 }
 
 static VillageDoor *door_alloc(VillageCollection *c) {
@@ -108,8 +108,8 @@ static void village_read_nbt(VillageCollection *c, Village *v, const Nbt *t) {
         v->doors = xrealloc(v->doors, sizeof(VillageDoor *) * (size_t)(v->door_count + 1));
         v->doors[v->door_count++] = d;
     }
-    /* "Players": {UUID, S} (vanilla resolves the UUID to a name through the profile cache and drops unknown ones;
-     * here the UUID is kept and matched against player entities) or the pre-1.8 {Name, S} */
+    /* "Players": {UUID, S}, resolved to a name through the server's profile cache (usercache.json), an entry whose
+     * UUID the cache does not know being dropped, or the pre-1.8 {Name, S}. (misc sweep: the cache is server.h's) */
     const Nbt *players = nbt_get(t, "Players");
     for (int i = 0; players && players->type == TAG_LIST && i < players->count; i++) {
         const Nbt *pt = players->children[i];
@@ -119,9 +119,15 @@ static void village_read_nbt(VillageCollection *c, Village *v, const Nbt *t) {
         if (nbt_has(pt, "UUID")) {
             const char *uuid = nbt_string(pt, "UUID", NULL);
             if (!uuid || !uuid_from_string(uuid, &r.most, &r.least)) continue;
+            int known = server_profile_by_uuid(uuid, r.name, sizeof r.name);   /* getProfileByUUID */
+            if (known == 0) continue;
+            if (known < 0) {
+                /* no server (World.getMinecraftServer() == null): vanilla reads the entry's "Name", which a UUID
+                 * entry does not have; the UUID is kept here instead */
+                Entity *pl = c->world ? world_player_by_uuid(c->world, r.most, r.least) : NULL;
+                if (pl) entity_display_name(pl, r.name, sizeof r.name);
+            }
             r.has_uuid = 1;
-            Entity *pl = c->world ? world_player_by_uuid(c->world, r.most, r.least) : NULL;
-            if (pl) entity_display_name(pl, r.name, sizeof r.name);
         } else {
             snprintf(r.name, sizeof r.name, "%s", nbt_string(pt, "Name", ""));
         }
@@ -155,12 +161,17 @@ static Nbt *village_write_nbt(VillageCollection *c, const Village *v) {
         nbt_add(doors, dt);
     }
     nbt_add(t, doors);
-    /* every entry whose player has a UUID (getGameProfileForUsername == null entries are skipped) */
+    /* every entry whose player has a UUID (getGameProfileForUsername == null entries are skipped): the profile
+     * cache's, which an offline server always has (misc sweep) */
     Nbt *pl = nbt_list("Players", TAG_COMPOUND);
     for (int i = 0; i < v->rep_count; i++) {
         const VillageRep *r = &v->reps[i];
         int64_t most = r->most, least = r->least;
         int known = r->has_uuid;
+        char cached[37];
+        if (!known && r->name[0] && !strstr(r->name, "\xC2\xA7") && server_profile_by_name(r->name, cached) > 0 &&
+            uuid_from_string(cached, &most, &least))
+            known = 1;   /* a name only (an old {Name, S} entry): its profile */
         for (int k = 0; !known && c->world && k < world_entity_count(c->world); k++) {
             Entity *e = world_entity_at(c->world, k);
             char name[40];
@@ -207,9 +218,8 @@ static void villages_load(VillageCollection *c) {
 }
 
 void villages_save(World *w) {
-    VillageCollection *c = NULL;
-    for (int i = 0; i < MAX_WORLDS; i++) if (g_cols[i].world == w) c = &g_cols[i];
-    if (!c || !w || !w->dir[0] || w->read_only || w->is_remote) return;
+    VillageCollection *c = w ? w->villages : NULL;
+    if (!c || !w->dir[0] || w->read_only || w->is_remote) return;
     char path[1200], dir[1100];
     snprintf(dir, sizeof dir, "%s/data", w->dir);
     dir_create(dir);
@@ -355,18 +365,22 @@ static void village_tick_one(VillageCollection *c, Village *v) {
         v->aggr_count--; i--;
     }
     if (c->tick % 20 == 0) {
-        Entity *list[256];
+        Entity *local[256], **list;   /* every villager counts, however many (audit: 256 entities at most) */
         AABB box = aabb(v->cx - v->radius, v->cy - 4, v->cz - v->radius, v->cx + v->radius, v->cy + 4, v->cz + v->radius);
-        int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 256), k = 0;
+        int n, k = 0;
+        list = living_query_all(w, NULL, box, NULL, NULL, local, 256, &n);
         for (int i = 0; i < n; i++) if (entity_is_type(list[i], "villager")) k++;
+        if (list != local) free(list);
         v->num_villagers = k;
         if (k == 0) v->rep_count = 0;   /* playerReputation.clear() */
     }
     if (c->tick % 30 == 0) {
-        Entity *list[256];
+        Entity *local[256], **list;
         AABB box = aabb(v->cx - v->radius, v->cy - 4, v->cz - v->radius, v->cx + v->radius, v->cy + 4, v->cz + v->radius);
-        int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 256), k = 0;
+        int n, k = 0;
+        list = living_query_all(w, NULL, box, NULL, NULL, local, 256, &n);
         for (int i = 0; i < n; i++) if (entity_is_type(list[i], "villager_golem")) k++;
+        if (list != local) free(list);
         v->num_golems = k;
     }
     if (v->num_golems < v->num_villagers / 10 && v->door_count > 20 && jr_next_int_n(&w->rand, 7000) == 0) {

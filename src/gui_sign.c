@@ -1,6 +1,10 @@
 /* gui_sign.c - GuiEditSign: edits the four lines of a sign tile entity ("Text1".."Text4" JSON text components).
- * The sign board is drawn flat (front face of textures/entity/sign.png) at the position/scale the vanilla
- * TileEntitySignRenderer produces in this screen, instead of a rotated 3D model. */
+ * Vanilla draws the sign with TileEntitySignRenderer under an orthographic, straight-on view, where only the
+ * board's front face (and a standing sign's stick under it) can be seen; that face is drawn here directly, at the
+ * place and scale the renderer's transforms give it on this screen, which is the same picture. A line keeps its
+ * styles until a key is pressed on it, which makes it a plain TextComponentString of its unformatted text, as
+ * GuiEditSign.keyTyped does; the server then sets all four lines to plain text (NetHandlerPlayServer
+ * .processUpdateSign). */
 #include "gui_screens.h"
 #include "net.h"
 #include "textures.h"
@@ -13,7 +17,9 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z);
 typedef struct {
     ButtonList buttons;
     int x, y, z;
-    char lines[4][384];
+    char lines[4][384];        /* getUnformattedText of each line */
+    char formatted[4][512];    /* getFormattedText while the line is still the sign's own component */
+    int plain[4];              /* the line has been replaced by a TextComponentString */
     int edit_line, update_counter;
 } SignData;
 
@@ -51,6 +57,9 @@ static void sign_load(SignData *d, Game *g) {
         JVal *v = json_parse(raw);
         if (v) { component_text(v, d->lines[i], sizeof d->lines[i]); json_free(v); }
         else snprintf(d->lines[i], sizeof d->lines[i], "%s", raw);
+        char *f = net_text_format_json(raw);
+        snprintf(d->formatted[i], sizeof d->formatted[i], "%s", f);
+        free(f);
     }
 }
 
@@ -119,11 +128,17 @@ static void sign_draw(Screen *s, Game *g, int mx, int my, float partial) {
     glScalef(fs, fs, 1.0f);
     int editing = d->update_counter / 6 % 2 == 0 ? d->edit_line : -1;
     for (int i = 0; i < 4; i++) {
-        char line[512];
-        char trimmed[400];
-        font_trim(d->lines[i], 90, trimmed, sizeof trimmed);
-        if (i == editing) snprintf(line, sizeof line, "> %s <", trimmed);
-        else snprintf(line, sizeof line, "%s", trimmed);
+        /* TileEntitySignRenderer: the first line of splitText(signText[i], 90, font, false, true), formatted */
+        char line[1100], first[1024];
+        if (d->plain[i]) {
+            char src[400];
+            snprintf(src, sizeof src, "%s", d->lines[i]);
+            gui_split_first_line(src, 90, 1, first, sizeof first);
+        } else {
+            gui_split_first_line(d->formatted[i], 90, 1, first, sizeof first);
+        }
+        if (i == editing) snprintf(line, sizeof line, "> %s <", first);
+        else snprintf(line, sizeof line, "%s", first);
         font_draw(line, (float)(-font_width(line) / 2), (float)(i * 10 - 4 * 5), 0x000000);
     }
     glPopMatrix();
@@ -139,7 +154,8 @@ static void sign_done(Screen *s, Game *g) {
 static void sign_key(Screen *s, Game *g, int key, uint32_t chr) {
     SignData *d = s->data;
     if (key == KEY_UP) d->edit_line = (d->edit_line - 1) & 3;
-    if (key == KEY_DOWN || key == KEY_RETURN) d->edit_line = (d->edit_line + 1) & 3;
+    if (key == KEY_DOWN || key == KEY_RETURN || key == 156) d->edit_line = (d->edit_line + 1) & 3;
+    d->plain[d->edit_line] = 1;   /* signText[editLine] = new TextComponentString(s), whatever the key */
     char *line = d->lines[d->edit_line];
     size_t len = strlen(line);
     if (key == KEY_BACK && len > 0) {

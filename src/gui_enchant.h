@@ -20,10 +20,13 @@ enum {
 
 typedef struct { int id, level; } EnchData;          /* EnchantmentData */
 
-int  ench_exists(int id);
-int  ench_count(void);                               /* registry size (30) */
-int  ench_id_at(int index);                          /* registry order */
-const char *ench_registry_name(int id);              /* "sharpness" */
+int  ench_exists(int id);                            /* vanilla's or a mod's (mods_reg.h) */
+int  ench_vanilla_exists(int id);
+int  ench_count(void);                               /* registry size (30, and the mods') */
+int  ench_id_at(int index);                          /* registry order: by id, a mod's among vanilla's */
+const char *ench_registry_name(int id);              /* "sharpness"; a mod's in full, "coppermagic:conductive" */
+int  ench_lookup(const char *name);                  /* "sharpness", "minecraft:sharpness", "mod:name"; -1 */
+int  ench_min_level(int id);                         /* getMinLevel: 1 but for a mod's */
 int  ench_max_level(int id);
 int  ench_min_enchantability(int id, int level);
 int  ench_max_enchantability(int id, int level);
@@ -31,6 +34,8 @@ int  ench_rarity_weight(int id);                     /* 10 / 5 / 2 / 1 */
 int  ench_is_treasure(int id);
 int  ench_is_curse(int id);
 int  ench_type_can_enchant(int id, int item_id);     /* enchantment.type.canEnchantItem */
+int  ench_type_class_can(int type, int item_id);     /* EnumEnchantmentType (ET_* order) .canEnchantItem */
+int  ench_type_by_name(const char *name);            /* "all", "armor", "armor_feet" .. "wearable"; -1 */
 int  ench_can_apply(int id, const ItemStack *st);    /* Enchantment.canApply */
 int  ench_compatible(int a, int b);                  /* Enchantment.isCompatibleWith */
 /* Enchantment.getTranslatedName ("Sharpness V", curses prefixed with a red formatting code) */
@@ -57,6 +62,50 @@ void player_set_xp_seed(Player *p, int seed);
 /* EntityPlayer.addExperienceLevel with a negative amount (onEnchant / ContainerRepair's output slot) */
 void player_remove_levels(Player *p, int n);
 
+/* ---- GuiBeacon's buttons (the tile's fields: levels, primary, secondary potion ids), drawn and clicked the same way
+ * for a local tile and for a server window (net_gui.c) ---- */
+enum { BEACON_BTN_CONFIRM, BEACON_BTN_CANCEL, BEACON_BTN_POWER };
+typedef struct { int x, y, kind, effect, tier, enabled, selected, u, v; } BeaconButton;
+typedef struct {
+    int levels, primary, secondary;   /* TileEntityBeacon fields 0, 1, 2 (-1 levels: not known yet) */
+    BeaconButton btn[12];
+    int nbtn, built;                  /* !buttonsNotDrawn */
+} BeaconView;
+struct ContainerScreen;
+void beacon_view_init(BeaconView *v, int has_payment);                     /* initGui + updateScreen */
+void beacon_view_tick(BeaconView *v, int has_payment);                     /* updateScreen */
+void beacon_view_draw_bg(const BeaconView *v, struct ContainerScreen *cs, int mx, int my);
+void beacon_view_draw_fg(const BeaconView *v, struct ContainerScreen *cs, Game *g, int mx, int my);
+/* actionPerformed for a left click: BEACON_BTN_CONFIRM / _CANCEL, BEACON_BTN_POWER after a power was chosen (the
+ * fields are set and the buttons rebuilt), -1 for none */
+int  beacon_view_click(BeaconView *v, struct ContainerScreen *cs, int mx, int my, int has_payment);
+
+/* ---- GuiEnchantment's drawing (the container's levels, clues and xp seed; the book), shared by the local table and
+ * the server's window (net_gui.c) ---- */
+typedef struct EnchantView {
+    int levels[3], clue[3], world_clue[3], xp_seed;   /* ContainerEnchantment's client fields */
+    JRandom rand;                                     /* GuiEnchantment.random (the book's page turns) */
+    int ticks;
+    float flip, oflip, flip_t, flip_a, open, oopen;
+    ItemStack last;
+} EnchantView;
+void ench_view_init(EnchantView *v);
+void ench_view_free(EnchantView *v);
+void ench_view_tick(EnchantView *v, const ItemStack *item);                       /* tickBook */
+void ench_view_draw_bg(EnchantView *v, struct ContainerScreen *cs, Game *g, int mx, int my, float partial, int lapis);
+void ench_view_draw_tooltip(const EnchantView *v, struct ContainerScreen *cs, Game *g, int mx, int my, int lapis);
+int  ench_view_row_at(struct ContainerScreen *cs, int mx, int my);              /* the offer under the mouse, -1 */
+/* ContainerEnchantment.enchantItem's checks (all a client makes before sending the click) */
+int  ench_view_can_enchant(const EnchantView *v, Player *p, const ItemStack *item, const ItemStack *lapis, int row);
+struct Container;
+ItemStack ench_transfer_stack(struct Container *c, int n);   /* ContainerEnchantment.transferStackInSlot */
+
+/* ---- GuiRepair's drawing, shared by the local anvil and the server's window (net_gui.c) ---- */
+void anvil_view_draw_bg(struct ContainerScreen *cs, const ItemStack *left, const ItemStack *right, const ItemStack *out);
+/* the title and, for a cost above 0, "Enchantment Cost: n" / "Too Expensive!" in green or red */
+void anvil_view_draw_fg(struct ContainerScreen *cs, Game *g, int max_cost, const ItemStack *out, int can_take);
+void anvil_view_draw_field(TextField *t);   /* the unbordered name field in white */
+
 /* ---- ContainerEnchantment ---- */
 typedef struct EnchantTable {
     int xp_seed;
@@ -82,6 +131,7 @@ ItemStack anvil_update_output(AnvilLogic *a, const ItemStack *left, const ItemSt
  * holding right now. Both callers (GuiRepair's text field and the server's MC|ItemName handler) run
  * anvil_update_output straight afterwards, which is updateItemName's second half. */
 void anvil_set_item_name(AnvilLogic *a, ItemStack *output, const char *name);
+
 
 /* ---- screens (dispatched from gui_containers.c) ---- */
 Screen *screen_enchanting(Game *g, int x, int y, int z);

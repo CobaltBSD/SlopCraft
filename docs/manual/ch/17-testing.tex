@@ -36,6 +36,9 @@ Before the first run, build the test worlds the suite opens: \texttt{make}, then
 \src{test\_render\_chunks.c}  & chunk meshing, face culling, smooth lighting against hand-computed ambient
                                 occlusion, fluid heights, and the face-group safety property \\
 \src{test\_models\_entity.c}  & every registered entity model: part and box counts, texture sizes, UVs \\
+\src{test\_render\_gl.c}      & the GL fast paths without a context: a batch captures exactly what immediate mode
+                                would send, the \texttt{SC\_GLOFF} switches, and the UltraFPS terrain vertex's
+                                exactness on the block and texel grids (Section~\ref{sec:rend-fast}) \\
 \src{test\_gen.c}             & world generation determinism for fixed seeds \\
 \src{test\_mobs.c}            & entity loading and saving, AI, combat, spawning, leashes, elytra, villages \\
 \src{test\_dispense.c}        & dispenser and dropper behaviours, including slot selection against a known
@@ -59,6 +62,8 @@ Before the first run, build the test worlds the suite opens: \texttt{make}, then
 \src{test\_gui.c}             & font metrics, container slot clicks, options round-trips, the resource pack
                                 repository \\
 \src{test\_particles.c}       & particle textures, lifetimes and motion against the vanilla particle classes \\
+\src{test\_ultrafps.c}        & UltraFPS mode: with it off every value the engine reads is vanilla's whatever the
+  settings say; with it on they follow the settings; \texttt{ultrafps.txt} round-trips and is clamped \\
 \src{test\_saves.c}           & region files, \java{AnvilSaveConverter}, \src{level.dat} and the data fixer \\
 \src{test\_deflate.c}         & every chunk and \texttt{.dat} file in the test worlds recompressed and compared
                                 byte for byte with what vanilla wrote \\
@@ -173,6 +178,8 @@ each was first learned as a run that reported complete success and had done noth
 whatever holds the foreground; a mouse wheel event scrolling half a row however many notches it carries, so the
 world \emph{next} to the one asked for gets opened and then edited; and \java{GuiTextField.mouseClicked} dropping
 the focus whenever any button is clicked, so the name and seed are typed nowhere.
+This is a difference between the two clients' test tooling, not in anything a player meets: DESIGN.md's fourth
+exception covers the \flag{--script} option the harness needs on this side.
 \end{deviation}
 
 The comparison is numeric, region by region --- the mean brightness of a named patch of the picture, not an
@@ -224,6 +231,7 @@ opened with the world's \texttt{read\_only} flag set, which suppresses every wri
 
 \begin{deviation}{read-only worlds}
 The Java client has no read-only mode. It exists here so tests can open real saves without altering them.
+Allowed under DESIGN.md's fourth exception: a testing aid that changes nothing when it is not asked for.
 \end{deviation}
 
 Every one of those worlds is declared in \src{tests/testworlds.h} and built by \src{tools/testworlds.sh}. Nothing

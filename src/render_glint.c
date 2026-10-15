@@ -1,10 +1,12 @@
 /* render_glint.c - the enchantment glint (RenderItem.renderEffect) and Item.hasEffect for GUI, held and dropped items. */
 #include "render.h"
+#include "render_shader.h"
 #include "model.h"
 #include "item.h"
 #include "textures.h"
 #include "platform.h"
 #include "util.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,7 +34,8 @@ int item_has_effect(const ItemStack *st) {
 }
 
 /* The glint is blended with glBlendFunc(GL_SRC_COLOR, GL_ONE): the framebuffer gains (texel * colour)^2 per channel.
- * GL 1.1 (GDI Generic) has no GL_SRC_COLOR source factor, but (texel * colour)^2 = texel^2 * colour^2, so the same sum
+ * That source factor is OpenGL 1.4 (or NV_blend_square), and with it the glint is drawn exactly so (render_glint_begin).
+ * OpenGL 1.1 (GDI Generic) has no GL_SRC_COLOR source factor, but (texel * colour)^2 = texel^2 * colour^2, so the same sum
  * is drawn with GL_ONE, GL_ONE from a copy of the texture whose RGB channels are squared, tinted by the squared
  * colour. The copy is filtered linearly like the original (enchanted_item_glint.png.mcmeta: blur), so between texels
  * it interpolates the squares instead of squaring the interpolation: at most a quarter of the squared difference of
@@ -58,7 +61,20 @@ void render_bind_glint_squared(void) {
     glBindTexture(GL_TEXTURE_2D, t.id);
 }
 
-static void glint_pass(const BakedModel *m, double period_ms, float direction, float rotation) {
+/* RenderItem.renderEffect / LayerArmorBase.renderEnchantedGlint: binds the glint and sets the blend; returns 1 when
+ * the caller must square its colour (the OpenGL 1.1 path above) */
+int render_glint_begin(void) {
+    if (gl_caps()->blend_square) {
+        tex_bind("textures/misc/enchanted_item_glint.png");
+        glBlendFunc(GL_SRC_COLOR, GL_ONE);
+        return 0;
+    }
+    render_bind_glint_squared();
+    glBlendFunc(GL_ONE, GL_ONE);
+    return 1;
+}
+
+static void glint_pass(const BakedModel *m, double period_ms, float direction, float rotation, int squared) {
     long long now = (long long)(plat_time() * 1000.0);
     float f = (float)(now % (long long)period_ms) / (float)period_ms / 8.0f;
     glMatrixMode(GL_TEXTURE);
@@ -68,7 +84,9 @@ static void glint_pass(const BakedModel *m, double period_ms, float direction, f
     glRotatef(rotation, 0.0f, 0.0f, 1.0f);
     glMatrixMode(GL_MODELVIEW);
     /* renderModel(model, -8372020): colour 0x8040CC, squared for the squared texture */
-    glColor4f((128.0f / 255.0f) * (128.0f / 255.0f), (64.0f / 255.0f) * (64.0f / 255.0f), (204.0f / 255.0f) * (204.0f / 255.0f), 1.0f);
+    float r = 128.0f / 255.0f, g = 64.0f / 255.0f, b = 204.0f / 255.0f;
+    if (squared) { r *= r; g *= g; b *= b; }
+    glColor4f(r, g, b, 1.0f);
     glBegin(GL_QUADS);
     for (int i = 0; i < m->quad_count; i++) {
         const BakedQuad *q = &m->quads[i];
@@ -91,10 +109,9 @@ void render_item_glint(const BakedModel *m) {
     glDepthFunc(GL_EQUAL);
     glDisable(GL_LIGHTING);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE);   /* GL_SRC_COLOR, GL_ONE with the squared texture and colour */
-    render_bind_glint_squared();
-    glint_pass(m, 3000.0, 1.0f, -50.0f);
-    glint_pass(m, 4873.0, -1.0f, 10.0f);
+    int squared = render_glint_begin();
+    glint_pass(m, 3000.0, 1.0f, -50.0f, squared);
+    glint_pass(m, 4873.0, -1.0f, 10.0f, squared);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     if (!blend) glDisable(GL_BLEND);
     if (lighting) glEnable(GL_LIGHTING);

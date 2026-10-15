@@ -105,6 +105,7 @@ static void c_save_all(void *x, int argc, char **argv) {
     int saving_was_off = g_server.saving_disabled;
     g_server.saving_disabled = 0;
     for (int i = 0; i < SV_MAX_WORLDS; i++) if (g_server.worlds[i]) world_save_all(g_server.worlds[i]);
+    sv_queue_unwatched_chunks();          /* saveAllChunks, with disableLevelSaving lifted for it */
     sv_save_all_players();
     g_server.saving_disabled = saving_was_off;
     (void)argc; (void)argv;

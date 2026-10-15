@@ -31,8 +31,9 @@ void glfb_resize(int w, int h);
 
 /* plat_gl_proc for this GL. src/gl_egl.c forwards to eglGetProcAddress, so the client's run-time-resolved
  * extensions (vertex buffer objects above all) are really there; src/gl_soft.c answers for the handful it
- * implements beyond GL 1.1 (glActiveTexture, glClientActiveTexture, glMultiDrawArrays) and NULL for the rest,
- * so the chunk renderer takes its client-array path. */
+ * implements beyond GL 1.1 (glActiveTexture, glClientActiveTexture, glMultiDrawArrays) and for the GL 1.1 entry
+ * points it implements (a caller that looks GL up by name: the Forge layer's LWJGL), and NULL for the rest, so the
+ * chunk renderer takes its client-array path. */
 void *glfb_proc(const char *name);
 
 #endif

@@ -43,8 +43,12 @@ float   rw_camera_eye_height(Player *p, float partial);   /* the -eye rw_setup_c
 void post_view_entity(const Entity *e);            /* Minecraft.setRenderViewEntity: loads on a change of entity */
 void post_load_entity_shader(const Entity *e);     /* EntityRenderer.loadEntityShader (NULL unloads) */
 void post_switch_use_shader(void);                 /* F4 */
+int  post_load_shader(const char *location);       /* EntityRenderer.loadShader (a mod's group): 1 when there is one */
+void post_stop_shader(void);                       /* EntityRenderer.stopUseShader */
+const char *post_shader_name(void);                /* the group's location, NULL with none */
 int  post_active(void);
-void post_apply(int width, int height);            /* ShaderGroup.render */
+void post_apply(int width, int height, float partial);   /* ShaderGroup.render */
+void render_entity_outline_overlay(int width, int height);   /* render_mobs.c: renderEntityOutlineFramebuffer */
 /* GuiBossOverlay flags (1 darken sky, 2 end-boss music, 4 create fog) of the bars shown, set once per tick */
 void rw_set_boss_flags(int flags);
 /* DebugRenderer: F3+G (toggle returns the new state) and the per-frame draw after the selection box */

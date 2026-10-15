@@ -55,25 +55,41 @@ public final class SCModContainer extends FMLModContainer {
         if (a != null) parseDependencies(a.str("dependencies", ""));
     }
 
+    /** the version range each dependency names ("[3.1.9,)"), required or not: FML checks an installed mod's version
+     *  against it either way (Loader.sortModList) */
+    final Map<String, String> versions = new HashMap<>();
+
+    /** FML's DependencyParser: "required-after:codechickenlib@[3.1.9,);after:jei", each entry's instructions
+     *  ('-' separated) one of required, before / after and client / server - an entry for the server side only is
+     *  not this one's - and its target "modid" or "modid@range". */
     void parseDependencies(String deps) {
         for (String d : deps.split(";")) {
             d = d.trim();
             int colon = d.indexOf(':');
             if (colon < 0) continue;
-            String kind = d.substring(0, colon).trim(), target = d.substring(colon + 1).trim();
+            String target = d.substring(colon + 1).trim();
             String ver = null;
             int at = target.indexOf('@');
-            if (at >= 0) { ver = target.substring(at + 1); target = target.substring(0, at); }
+            if (at >= 0) { ver = target.substring(at + 1).trim(); target = target.substring(0, at).trim(); }
             if (target.isEmpty()) continue;
-            switch (kind) {
-                case "required-after": requiredAfter.add(target); required.add(target); break;
-                case "required-before": before.add(target); required.add(target); break;
-                case "required": required.add(target); break;
-                case "after": after.add(target); break;
-                case "before": before.add(target); break;
-                default: break;
+            boolean req = false, server = false;
+            String order = null;
+            for (String ins : d.substring(0, colon).trim().split("-")) {
+                switch (ins.trim()) {
+                    case "required": req = true; break;
+                    case "before": case "after": order = ins.trim(); break;
+                    case "server": server = true; break;
+                    default: break;          // "client" is this side
+                }
             }
-            if (ver != null && required.contains(target)) requiredVersions.put(target, ver);
+            if (server || target.equals("*") && req) continue;
+            if (req) required.add(target);
+            if ("after".equals(order)) { if (req) requiredAfter.add(target); else after.add(target); }
+            else if ("before".equals(order)) before.add(target);
+            if (ver != null && !target.equals("*")) {
+                versions.put(target, ver);
+                if (req) requiredVersions.put(target, ver);
+            }
         }
     }
 

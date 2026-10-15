@@ -174,6 +174,8 @@ void plat_get_mouse(int *x, int *y) {
     if (y) *y = H.mouse_y;
 }
 
+void plat_set_mouse(int x, int y) { H.mouse_x = x; H.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+
 /* Recorded, and that is all: there is no cursor to hide, confine or recentre. The pending delta is cleared the way
  * the windowed backends clear it on a grab change, so the first look after a grab does not jump. */
 void plat_grab_mouse(int grab) {
@@ -248,3 +250,12 @@ int plat_open_url(const char *url_or_path) {
 
 /* --no-show (platform.h) is a Windows benchmarking option: this backend never puts anything on screen. */
 void plat_set_no_show(int on) { (void)on; }
+
+/* A GL thread of its own (platform.h): this backend has one context and no second to give, so the loading screen
+ * draws on the main thread. */
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) { (void)fn; (void)arg; return NULL; }
+void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) { (void)t; plat_get_size(w, h); }
+void plat_gl_thread_swap(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_lock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_unlock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_join(PlatGLThread *t) { (void)t; }

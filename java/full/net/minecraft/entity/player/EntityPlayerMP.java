@@ -29,23 +29,11 @@ public class EntityPlayerMP extends EntityPlayer implements net.minecraft.invent
      *  advancements, so nothing is ever listened for here */
     public net.minecraft.advancements.PlayerAdvancements getAdvancements() { return slopcraft.forge.Advancements.of(this); }
 
-    /** the player's statistics a mod counts in (IndustrialCraft's achievement predicates): kept for this session */
+    /** the player's statistics (IndustrialCraft's achievement predicates read them): the engine's table of this
+     *  player, through vanilla's StatisticsManagerServer (slopcraft.forge.PlayerStats) */
     private net.minecraft.stats.StatisticsManagerServer sc_stats;
     public net.minecraft.stats.StatisticsManagerServer getStatFile() {
-        if (sc_stats == null) {
-            sc_stats = slopcraft.forge.Reflect.allocate(net.minecraft.stats.StatisticsManagerServer.class);
-            for (Class<?> c = net.minecraft.stats.StatisticsManager.class; c != null; c = null)
-                for (java.lang.reflect.Field f : c.getDeclaredFields()) {
-                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !java.util.Map.class.isAssignableFrom(f.getType())) continue;
-                    try { slopcraft.forge.Reflect.setField(f, sc_stats, new java.util.concurrent.ConcurrentHashMap<>()); } catch (IllegalAccessException e) { }
-                }
-            for (java.lang.reflect.Field f : net.minecraft.stats.StatisticsManagerServer.class.getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
-                try {
-                    if (java.util.Set.class.isAssignableFrom(f.getType())) slopcraft.forge.Reflect.setField(f, sc_stats, new java.util.HashSet<>());
-                } catch (IllegalAccessException e) { }
-            }
-        }
+        if (sc_stats == null) sc_stats = new slopcraft.forge.PlayerStats(this);
         return sc_stats;
     }
 

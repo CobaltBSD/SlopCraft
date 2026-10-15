@@ -183,6 +183,10 @@ typedef struct {
     int lan_count;
 } MultiplayerData;
 
+/* the GuiMultiplayer to come back to (see screen_multiplayer_resume) */
+static MultiplayerData *g_mp_kept;
+static int g_mp_keep;   /* the GuiMultiplayer being closed is the one to come back to */
+
 static void ping_state_reset(PingState *ps) {
     if (ps->job) {
         net_mutex_lock(ps->job->lock);
@@ -424,6 +428,7 @@ static void mp_join(Game *g, MultiplayerData *d, int index) {
     net_parse_address(addr, host, sizeof host, &port);
     /* Minecraft.setCurrentServerData: a LAN entry has no ServerData, so it keeps the fresh-ServerData default */
     net_set_server_resource_mode(kind == ENTRY_NORMAL ? d->servers.items[index].accept_textures : NET_RESOURCE_PROMPT);
+    g_mp_keep = 1;   /* GuiConnecting's previousGuiScreen: this GuiMultiplayer */
     net_connect(g, host, port);
 }
 
@@ -451,11 +456,25 @@ static void mp_move_down(MultiplayerData *d, Game *g, int n, int shift) {     /*
     if (d->list.selected == n) mp_select(d, n2);
 }
 
-/* GuiMultiplayer is re-displayed after its sub screens (add / edit / direct connect / delete): the LAN worlds found
- * before stay listed, but the detector stopped in onGuiClosed is not started again (only the first initGui does) */
-static int g_mp_to_sub_screen, g_mp_resume;
-static LanServer g_lan_keep[LAN_MAX_SERVERS];
-static int g_lan_keep_count;
+/* The GuiMultiplayer a sub screen (add / edit / delete / direct connect) or a connection attempt was opened from:
+ * vanilla comes back to that same object - its server list, the pings it made (a server is pinged once per
+ * GuiMultiplayer, ServerData.pinged), its selection and scroll, the LAN worlds found - and its initGui does not start
+ * the LAN detector again (onGuiClosed stopped it). Only a new GuiMultiplayer (the main menu, Refresh, F5, the pause
+ * menu's Disconnect) starts over. */
+static const ScreenClass MULTIPLAYER_CLASS;
+
+static void mp_free(MultiplayerData *d) {
+    if (!d) return;
+    mp_reset_all_pings(d);
+    free(d->ping);
+    serverlist_free(&d->servers);
+    free(d);
+}
+
+static void mp_drop_kept(void) {
+    mp_free(g_mp_kept);
+    g_mp_kept = NULL;
+}
 
 static void mp_init(Screen *s, Game *g) {
     MultiplayerData *d = s->data;
@@ -463,13 +482,7 @@ static void mp_init(Screen *s, Game *g) {
         serverlist_load(&d->servers, g);
         d->loaded = 1;
         d->list.selected = -1;
-        if (g_mp_resume) {
-            memcpy(d->lan, g_lan_keep, sizeof g_lan_keep[0] * (size_t)g_lan_keep_count);
-            d->lan_count = g_lan_keep_count;
-            g_mp_resume = 0;
-        } else {
-            lan_detector_start();   /* ThreadLanServerFind; a failure is logged and the scan entry just stays */
-        }
+        lan_detector_start();   /* ThreadLanServerFind; a failure is logged and the scan entry just stays */
     }
     mp_sync_ping_array(d);
     int sel = d->list.selected;
@@ -531,42 +544,51 @@ static void mp_close(Screen *s, Game *g) {
     MultiplayerData *d = s->data;
     if (!d) return;
     lan_detector_stop();   /* onGuiClosed: lanServerDetector.interrupt() */
-    if (g_mp_to_sub_screen) {
-        g_lan_keep_count = d->lan_count;
-        memcpy(g_lan_keep, d->lan, sizeof g_lan_keep[0] * (size_t)d->lan_count);
-        g_mp_to_sub_screen = 0;
-    }
-    mp_reset_all_pings(d);
-    free(d->ping);
-    serverlist_free(&d->servers);
-    free(d);
     s->data = NULL;
+    if (g_mp_keep) {       /* kept for the screens that come back to it */
+        g_mp_keep = 0;
+        if (g_mp_kept != d) mp_drop_kept();
+        g_mp_kept = d;
+        return;
+    }
+    mp_free(d);
 }
 
 /* navigation targets need the list index; screens are re-created on return */
 static Screen *screen_add_server(int edit_index, const ServerData *initial);
 static Screen *screen_direct_connect(void);
 
-/* back from a sub screen to the same GuiMultiplayer */
+/* back to the same GuiMultiplayer (displayGuiScreen(this) / a previousGuiScreen), or a new one when there is none */
 static Screen *screen_multiplayer_resume(void) {
-    Screen *s = screen_multiplayer(NULL);
-    g_mp_resume = 1;
-    return s;
+    if (!g_mp_kept) return screen_multiplayer(NULL);
+    MultiplayerData *d = g_mp_kept;
+    g_mp_kept = NULL;
+    gui_menu_displayed(&g_game);
+    return screen_new(&MULTIPLAYER_CLASS, d);
 }
 
 static void mp_to_sub_screen(Game *g, Screen *sub) {
-    g_mp_to_sub_screen = 1;
+    g_mp_keep = 1;
     game_display_screen(g, sub);
 }
 
+/* ServerSelectionList.updateOnlineServers: new entries for the same ServerData (their last click time starts over) */
+static void mp_entries_rebuilt(MultiplayerData *d) {
+    for (int i = 0; i < d->ping_cap; i++) d->ping[i].last_click = 0;
+}
+
+/* GuiMultiplayer.confirmClicked (deletingServer): the entry and its ping state go, the selection is cleared */
 static void mp_delete_confirm(Game *g, int yes, int id, const char *arg) {
     (void)arg;
-    if (yes) {
-        ServerList l = {0};
-        serverlist_load(&l, g);
-        serverlist_remove(&l, id);
-        serverlist_save(&l, g);
-        serverlist_free(&l);
+    MultiplayerData *d = g_mp_kept;
+    if (yes && d && id >= 0 && id < d->servers.count) {
+        serverlist_remove(&d->servers, id);
+        ping_state_reset(&d->ping[id]);
+        memmove(d->ping + id, d->ping + id + 1, sizeof(PingState) * (size_t)(d->ping_cap - id - 1));
+        memset(&d->ping[d->ping_cap - 1], 0, sizeof(PingState));
+        serverlist_save(&d->servers, g);
+        d->list.selected = -1;
+        mp_entries_rebuilt(d);
     }
     game_display_screen(g, screen_multiplayer_resume());
 }
@@ -590,7 +612,7 @@ static void mp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         case 3: mp_to_sub_screen(g, screen_add_server(-1, NULL)); return;
         case 4: mp_to_sub_screen(g, screen_direct_connect()); return;
         case 7: if (mp_entry_kind(d, sel) == ENTRY_NORMAL) mp_to_sub_screen(g, screen_add_server(sel, &d->servers.items[sel])); return;
-        case 8: game_display_screen(g, screen_multiplayer(NULL)); return;
+        case 8: game_display_screen(g, screen_multiplayer(NULL)); return;   /* refreshServerList: a new GuiMultiplayer */
         default: return;
         }
     }
@@ -692,6 +714,7 @@ static const ScreenClass MULTIPLAYER_CLASS = {"GuiMultiplayer", mp_init, mp_draw
 
 Screen *screen_multiplayer(Screen *parent) {
     (void)parent;   /* screens are freed when replaced; "Cancel" returns to the main menu like GuiMultiplayer's parent */
+    mp_drop_kept();   /* a new GuiMultiplayer: the old one is not come back to */
     MultiplayerData *d = xcalloc(1, sizeof *d);
     d->list.selected = -1;
     gui_menu_displayed(&g_game);   /* Minecraft.displayGuiScreen: GuiMultiplayer clears the chat */
@@ -699,6 +722,134 @@ Screen *screen_multiplayer(Screen *parent) {
 }
 
 /* ================================================================== GuiScreenAddServer */
+#include "gui_idna_tables.h"
+
+static int idna_in(const uint32_t (*t)[2], int n, uint32_t c) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (c < t[mid][0]) hi = mid - 1;
+        else if (c > t[mid][1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+#define IDNA_IN(table, c) idna_in(table, (int)(sizeof table / sizeof table[0]), c)
+
+/* RFC 3492 Punycode.encode: only the length of the result matters here */
+static int punycode_length(const uint32_t *cp, int n) {
+    enum { BASE = 36, TMIN = 1, TMAX = 26, SKEW = 38, DAMP = 700 };
+    int out = 0, b = 0;
+    for (int i = 0; i < n; i++) if (cp[i] < 0x80) out++;
+    b = out;
+    if (b > 0) out++;   /* the delimiter */
+    uint32_t nn = 0x80, delta = 0, bias = 72;
+    int h = b;
+    while (h < n) {
+        uint32_t m = 0xFFFFFFFFu;
+        for (int i = 0; i < n; i++) if (cp[i] >= nn && cp[i] < m) m = cp[i];
+        if ((uint64_t)(m - nn) * (uint64_t)(h + 1) + delta > 0x7FFFFFFFu) return 1000;   /* overflow: ParseException */
+        delta += (m - nn) * (uint32_t)(h + 1);
+        nn = m;
+        for (int i = 0; i < n; i++) {
+            if (cp[i] < nn) delta++;
+            if (cp[i] == nn) {
+                uint32_t q = delta;
+                for (uint32_t k = BASE;; k += BASE) {
+                    uint32_t t = k <= bias ? TMIN : k >= bias + TMAX ? TMAX : k - bias;
+                    if (q < t) break;
+                    out++;
+                    q = (q - t) / (BASE - t);
+                }
+                out++;
+                /* adapt */
+                uint32_t d = h == b ? delta / DAMP : delta / 2, k = 0;
+                d += d / (uint32_t)(h + 1);
+                while (d > ((BASE - TMIN) * TMAX) / 2) { d /= BASE - TMIN; k += BASE; }
+                bias = k + (BASE - TMIN + 1) * d / (d + SKEW);
+                delta = 0;
+                h++;
+            }
+        }
+        delta++;
+        nn++;
+    }
+    return out;
+}
+
+/* java.net.IDN.toASCII(label) for one label: 1 when it would not throw. An all-ASCII label only has to be 1 to 63
+ * characters; any other goes through nameprep (unassigned code points refused, B.1 dropped, B.2 case folding and
+ * NFKC, the prohibited ones and the bidi rule) and Punycode, "xn--" in front, and then has to be 63 at most. NFKC is
+ * applied a character at a time: what it would compose across characters (a letter and a combining accent) only
+ * shortens the Punycode, which can matter only to a label right at the 63 limit. */
+static int idn_label_ok(const uint32_t *cp, int n) {
+    int ascii = 1;
+    for (int i = 0; i < n; i++) if (cp[i] >= 0x80) ascii = 0;
+    if (ascii) return n >= 1 && n <= 63;
+    static uint32_t m[1024];
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t c = cp[i];
+        if (IDNA_IN(IDNA_A1, c)) return 0;           /* StringPrep without ALLOW_UNASSIGNED */
+        if (IDNA_IN(IDNA_B1, c)) continue;
+        int lo = 0, hi = (int)(sizeof IDNA_MAP / sizeof IDNA_MAP[0]) - 1, found = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            if (IDNA_MAP[mid][0] == c) { found = mid; break; }
+            if (IDNA_MAP[mid][0] < c) lo = mid + 1; else hi = mid - 1;
+        }
+        if (found >= 0) {
+            for (uint32_t j = 0; j < IDNA_MAP[found][2] && k < 1024; j++) m[k++] = IDNA_MAP_DATA[IDNA_MAP[found][1] + j];
+        } else if (k < 1024) {
+            m[k++] = c;
+        }
+    }
+    int ral = 0, l = 0;
+    for (int i = 0; i < k; i++) {
+        if (IDNA_IN(IDNA_PROHIBITED, m[i])) return 0;
+        if (IDNA_IN(IDNA_D1, m[i])) ral = 1;
+        if (IDNA_IN(IDNA_D2, m[i])) l = 1;
+    }
+    if (ral && (l || !IDNA_IN(IDNA_D1, m[0]) || !IDNA_IN(IDNA_D1, m[k - 1]))) return 0;
+    if (k == 0) return 0;   /* "Empty label is not a legal name" */
+    ascii = 1;
+    for (int i = 0; i < k; i++) if (m[i] >= 0x80) ascii = 0;
+    if (ascii) return k <= 63;
+    if (k >= 4 && (m[0] | 32) == 'x' && (m[1] | 32) == 'n' && m[2] == '-' && m[3] == '-') return 0;   /* the ACE prefix */
+    return 4 + punycode_length(m, k) <= 63;
+}
+
+/* GuiScreenAddServer.addressFilter: empty, or the part before the first ':' (String.split(":")) passes
+ * IDN.toASCII - its labels split at the four full stops IDNA knows, a single one being the root */
+int gui_add_server_address_ok(const char *text) {
+    if (!text[0]) return 1;
+    const char *colon = strchr(text, ':');
+    if (colon == text) {   /* split drops trailing empty strings: all colons gives none */
+        const char *p = text;
+        while (*p == ':') p++;
+        if (!*p) return 1;
+    }
+    static uint32_t cp[TEXTFIELD_MAX + 1];
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p && *p != ':' && n < TEXTFIELD_MAX;) {
+        uint32_t c = *p++;
+        if (c >= 0xF0 && p[0] && p[1] && p[2]) { c = (c & 7) << 18 | (p[0] & 63u) << 12 | (p[1] & 63u) << 6 | (p[2] & 63u); p += 3; }
+        else if (c >= 0xE0 && p[0] && p[1]) { c = (c & 15) << 12 | (p[0] & 63u) << 6 | (p[1] & 63u); p += 2; }
+        else if (c >= 0xC0 && p[0]) { c = (c & 31) << 6 | (p[0] & 63u); p += 1; }
+        cp[n++] = c;
+    }
+    #define IS_DOT(c) ((c) == 0x2E || (c) == 0x3002 || (c) == 0xFF0E || (c) == 0xFF61)
+    if (n == 1 && IS_DOT(cp[0])) return 1;   /* isRootLabel */
+    for (int p = 0; p < n;) {
+        int q = p;
+        while (q < n && !IS_DOT(cp[q])) q++;
+        if (!idn_label_ok(cp + p, q - p)) return 0;
+        p = q + 1;
+    }
+    #undef IS_DOT
+    return 1;
+}
+
 typedef struct {
     ButtonList buttons;
     TextField name, ip;
@@ -737,6 +888,7 @@ static void add_init(Screen *s, Game *g) {
     textfield_init(&d->name, w / 2 - 100, 66, 200, 20, 32);
     textfield_set(&d->name, name);
     textfield_init(&d->ip, w / 2 - 100, 106, 200, 20, 128);
+    d->ip.validator = gui_add_server_address_ok;   /* serverIPField.setValidator(addressFilter) */
     textfield_set(&d->ip, ip);
     d->name.focused = !d->inited || d->name.focused;
     d->inited = 1;
@@ -762,15 +914,26 @@ static void add_tick(Screen *s, Game *g) {
     textfield_tick(&d->ip);
 }
 
+/* GuiMultiplayer.confirmClicked (addingServer / editingServer): a new ServerData at the end (not pinged yet, the
+ * selection cleared), or the edited one's name, address and resource mode - it keeps its ping, as copyFrom leaves
+ * ServerData.pinged alone */
 static void add_commit(Game *g, AddServerData *d) {
-    ServerList l = {0};
-    serverlist_load(&l, g);
-    ServerData *sd = d->edit_index >= 0 && d->edit_index < l.count ? &l.items[d->edit_index] : serverlist_add(&l);
+    MultiplayerData *m = g_mp_kept;
+    ServerList l = {0}, *list = m ? &m->servers : &l;
+    if (!m) serverlist_load(&l, g);
+    int edit = d->edit_index >= 0 && d->edit_index < list->count;
+    ServerData *sd = edit ? &list->items[d->edit_index] : serverlist_add(list);
     snprintf(sd->name, sizeof sd->name, "%s", d->name.text);
     snprintf(sd->ip, sizeof sd->ip, "%s", d->ip.text);
     sd->accept_textures = d->accept_textures;
-    serverlist_save(&l, g);
-    serverlist_free(&l);
+    serverlist_save(list, g);
+    if (m) {
+        mp_sync_ping_array(m);
+        if (!edit) m->list.selected = -1;
+        mp_entries_rebuilt(m);
+    } else {
+        serverlist_free(&l);
+    }
     game_display_screen(g, screen_multiplayer_resume());
 }
 
@@ -925,7 +1088,7 @@ static void connecting_draw(Screen *s, Game *g, int mx, int my, float partial) {
 
 static void connecting_cancel(Game *g) {
     net_disconnect(g, NULL);
-    game_display_screen(g, screen_multiplayer(NULL));
+    game_display_screen(g, screen_multiplayer_resume());   /* previousGuiScreen */
 }
 
 static void connecting_mouse_down(Screen *s, Game *g, int x, int y, int button) {
@@ -990,7 +1153,7 @@ static void disconnected_draw(Screen *s, Game *g, int mx, int my, float partial)
 static void disconnected_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     DisconnectedData *d = s->data;
     Button *b = bl_press(&d->buttons, x, y, button);
-    if (b && b->id == 0) game_display_screen(g, screen_multiplayer(NULL));
+    if (b && b->id == 0) game_display_screen(g, screen_multiplayer_resume());   /* GuiDisconnected.parentScreen */
 }
 
 static void disconnected_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -1017,7 +1180,7 @@ static void on_block_change(void *ctx, int x, int y, int z, BState o, BState n, 
 
 static void on_light_change(void *ctx, int x, int y, int z) {
     (void)ctx;
-    chunks_mark_dirty(x, y, z, x, y, z);
+    chunks_light_set(x, y, z);   /* RenderGlobal.notifyLightSet */
 }
 
 static void hook_world_created(Game *g, World *w) {
@@ -1035,7 +1198,9 @@ static void hook_world_created(Game *g, World *w) {
     rs.biome_blend = 1;
     chunks_init(w, &rs);
     rw_set_nether_brightness(w->dimension);
-    g->ticks = 0;
+    /* g->ticks is GuiIngame.updateCounter (and EntityRenderer.rendererUpdateCount), which no world change resets:
+     * chat lines fade by their age against it, so zeroing it here made every old line count as new again and the
+     * whole chat came back on each dimension change */
     game_display_screen(g, screen_loading(i18n("multiplayer.downloadingTerrain")));
 }
 
@@ -1115,10 +1280,12 @@ static void working_draw(Screen *s, Game *g, int mx, int my, float partial) {
         return;
     }
     gui_draw_default_background(g);
-    char line[260];
-    snprintf(line, sizeof line, "%s %d%%", stage, progress);
     font_draw_centered(title, s->width / 2, 70, 0xFFFFFF);
-    font_draw_centered(line, s->width / 2, 90, 0xFFFFFF);
+    if (stage[0] && progress != 0) {   /* only a non-empty stage with some progress */
+        char line[260];
+        snprintf(line, sizeof line, "%s %d%%", stage, progress);
+        font_draw_centered(line, s->width / 2, 90, 0xFFFFFF);
+    }
 }
 
 static void working_key(Screen *s, Game *g, int key, uint32_t chr) {

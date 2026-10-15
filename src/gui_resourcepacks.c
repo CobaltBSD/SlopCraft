@@ -57,30 +57,54 @@ void resourcepacks_init(Game *g) {
 /* Minecraft.refreshResources: the listeners in their registration order (LanguageManager, TextureManager,
  * SoundHandler, the two FontRenderers, the colour maps, ModelManager / RenderItem / BlockRendererDispatcher), then
  * RenderGlobal.loadRenderers. A failed atlas stitch drops every pack, like the RuntimeException fallback. */
+/* SC_TIMELOG=1: how long each listener of a reload took, on one line at the end */
+static void reload_time(char *buf, size_t n, const char *step, double *last) {
+    double now = plat_time();
+    size_t l = strlen(buf);
+    if (l < n) snprintf(buf + l, n - l, " %s %.0f", step, (now - *last) * 1e3);
+    *last = now;
+}
+
 void game_refresh_resources(Game *g) {
+    int timelog = getenv("SC_TIMELOG") != NULL;
+    char tl[512] = "";
+    double t0 = plat_time(), tlast = t0;
+    /* the model loader's default files, read on workers while the meshing stops and the listeners before it run
+     * (assets.c): the default resources do not depend on which packs are selected */
+    assets_prefetch_models();
     AssetPack *active[OPT_MAX_PACKS];
     int n = assets_active_pack_count();
     for (int i = 0; i < n && i < OPT_MAX_PACKS; i++) active[i] = assets_active_pack_at(i);
+    chunks_quiesce();                     /* no section is being meshed with what is about to be freed */
+    if (timelog) reload_time(tl, sizeof tl, "quiesce", &tlast);
     assets_set_active_packs(active, n);   /* new generation: the private caches rebuild */
     for (int attempt = 0; attempt < 2; attempt++) {
         i18n_load(g_options.lang);
+        if (timelog) reload_time(tl, sizeof tl, "lang", &tlast);
         tex_reload_all();
+        if (timelog) reload_time(tl, sizeof tl, "textures", &tlast);
         sound_reload();
+        if (timelog) reload_time(tl, sizeof tl, "sounds", &tlast);
         font_init(gui_is_unicode());
         biome_colors_init();
         particles_clear();
+        if (timelog) reload_time(tl, sizeof tl, "fonts+colours", &tlast);
         models_set_mipmap_levels(g_options.mipmap_levels);   /* TextureMap.setMipmapLevels, before the stitch */
-        if (models_init()) break;
+        int ok = models_init();
+        if (timelog) reload_time(tl, sizeof tl, "models", &tlast);
+        if (ok) break;
         log_warn("Caught error stitching, removing all assigned resourcepacks");
         assets_set_active_packs(NULL, 0);
         g_options.resource_pack_count = g_options.incompatible_pack_count = 0;
         gui_save_options(g);
     }
     models_upload_atlas(g_options.mipmap_levels);
+    if (timelog) reload_time(tl, sizeof tl, "atlas upload", &tlast);
     if (g->world) {
         RenderSettings rs = {g_options.render_distance, g_options.ao, g_options.fancy_graphics, g_options.mipmap_levels, 1};
         chunks_settings_changed(&rs);
     }
+    if (timelog) log_info("reload: %.0f ms (ms:%s)", (plat_time() - t0) * 1e3, tl);
 }
 
 /* ================================================================== GuiScreenResourcePacks */

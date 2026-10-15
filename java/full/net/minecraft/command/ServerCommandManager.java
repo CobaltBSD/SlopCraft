@@ -72,7 +72,10 @@ public class ServerCommandManager extends CommandHandler implements ICommandList
         if (w == null || w.isRemote) w = server.getWorld(0);
         Vec3d pos = sender == null ? Vec3d.ZERO : sender.getPositionVector();
         boolean feedback = sender == null || sender.sendCommandFeedback();
-        return slopcraft.forge.Engine.runCommand(w, e, pos.x, pos.y, pos.z, rawCommand.trim(), feedback);
+        int n = slopcraft.forge.Engine.runCommand(w, e, pos.x, pos.y, pos.z, rawCommand.trim(), feedback);
+        // a /scoreboard teams line changed the engine's teams: the view reads them again (vanilla's is the same map)
+        net.minecraft.scoreboard.Scoreboard.sc_view(false).sc_invalidate();
+        return n;
     }
 
     @Override

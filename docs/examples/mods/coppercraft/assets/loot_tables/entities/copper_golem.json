@@ -1,0 +1,32 @@
+{
+    "pools": [
+        {
+            "name": "copper_golem",
+            "rolls": 1,
+            "entries": [
+                {
+                    "type": "item",
+                    "name": "coppercraft:copper_ingot",
+                    "weight": 1,
+                    "functions": [
+                        { "function": "set_count", "count": { "min": 3, "max": 5 } }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "flower",
+            "rolls": 1,
+            "entries": [
+                {
+                    "type": "item",
+                    "name": "minecraft:red_flower",
+                    "weight": 1,
+                    "functions": [
+                        { "function": "set_count", "count": { "min": 0, "max": 2 } }
+                    ]
+                }
+            ]
+        }
+    ]
+}

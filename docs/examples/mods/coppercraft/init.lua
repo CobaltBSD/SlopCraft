@@ -18,6 +18,41 @@ sc.items.register {
     max_stack = 64,
 }
 
+-- Forge's item kinds: a tool, a weapon, armour and food are fields of the registration, with an ItemPickaxe's,
+-- ItemSword's, ItemArmor's and ItemFood's numbers (an iron ToolMaterial's / ArmorMaterial's where none is given). The
+-- armour is drawn with textures/models/armor/copper_layer_1.png and _layer_2.png out of this mod's assets.
+
+sc.items.register {
+    name        = "copper_pickaxe",
+    tool        = { type = "pickaxe", level = 2, efficiency = 5.0, damage = 1.5 },
+    durability  = 200,
+    repair      = "coppercraft:copper_ingot",
+}
+
+sc.items.register {
+    name        = "copper_sword",
+    tool        = { type = "sword", damage = 1.5 },
+    durability  = 200,
+    repair      = "coppercraft:copper_ingot",
+}
+
+sc.items.register {
+    name        = "copper_helmet",
+    armor       = { slot = "head", points = 2, texture = "copper" },
+    repair      = "coppercraft:copper_ingot",
+}
+
+sc.items.register {
+    name        = "copper_chestplate",
+    armor       = { slot = "chest", points = 5, toughness = 0.5, texture = "copper" },
+    repair      = "coppercraft:copper_ingot",
+}
+
+sc.items.register {
+    name        = "copper_apple",
+    food        = { hunger = 6, saturation = 0.8, always_edible = true },
+}
+
 sc.blocks.register {
     name       = "copper_ore",
     texture    = "copper_ore",
@@ -49,6 +84,24 @@ sc.entities.register {
     attack_damage = 9,
     egg_primary   = 0xB87333,
     egg_secondary = 0x4E9A70,
+    -- getLootTable: assets/loot_tables/entities/copper_golem.json, in the mod's own namespace
+    loot_table    = "entities/copper_golem",
+    -- the subclass's own processInteract: a copper ingot mends it, the way an iron ingot mends an iron golem in
+    -- later versions. Returning true takes the click, so the golem's own interaction does not happen as well.
+    on_interact   = function(golem, player, hand)
+        local held = hand == "off_hand" and player.off_hand or player.main_hand
+        if held ~= "coppercraft:copper_ingot" or golem.health >= 60 then return false end
+        sc.entities.heal(golem.id, 15, golem.dimension)
+        sc.command("clear " .. player.player .. " coppercraft:copper_ingot 0 1")
+        sc.world.play_sound("minecraft:entity.irongolem.attack", golem.x, golem.y, golem.z, 1.0, 1.3, golem.dimension)
+        return true
+    end,
+    -- attackEntityFrom: copper does not burn, so fire and lava leave it alone; nil keeps vanilla's damage
+    on_hurt       = function(golem, source, amount)
+        if source.damage_type == "inFire" or source.damage_type == "onFire" or source.damage_type == "lava" then
+            return false
+        end
+    end,
 }
 
 -- ---------------------------------------------------------------- a dimension
@@ -187,6 +240,27 @@ sc.on("player_join", function(e)
     sc.schedule(40, function() sc.players.message(name, "Coppercraft is loaded: try /copper") end)
 end)
 
+-- Forge's game events: copper ore mined with a copper pickaxe gives an extra ingot (HarvestDropsEvent), a creeper
+-- also drops a copper ingot (LivingDropsEvent), and a player wearing the copper helmet falls half as hard
+-- (LivingFallEvent)
+sc.on("harvest_drops", function(e)
+    if e.block == "coppercraft:copper_ore" and e.harvester then
+        local p = sc.players.get(e.harvester)
+        if p and p.held == "coppercraft:copper_pickaxe" then
+            table.insert(e.drops, { item = "coppercraft:copper_ingot", count = 1 })
+        end
+    end
+end)
+sc.on("living_drops", function(e)
+    if e.entity.type == "minecraft:creeper" then table.insert(e.drops, { item = "coppercraft:copper_ingot", count = 1 }) end
+end)
+sc.on("living_fall", function(e)
+    if e.player then
+        local inv = sc.players.inventory(e.player)
+        if inv[39] and inv[39].item == "coppercraft:copper_helmet" then e.distance = e.distance / 2 end
+    end
+end)
+
 -- ================================================================ what Forge has beyond its registries
 --
 -- The same features the Forge sample (java/testmods/coppercraft) has, through the Lua API: a block with states, a
@@ -304,20 +378,37 @@ end)
 
 -- ---------------------------------------------------------------- drawing in the world and on the HUD
 --
--- RenderWorldLastEvent: an outline round every copper beacon within 16 blocks. RenderGameOverlayEvent: two lines
--- of text in the corner.
+-- RenderWorldLastEvent: an outline round every copper beacon within 16 blocks, and a copper square over it lit by
+-- the world's light map - full light at its top edge, the light of the beacon's own block at its bottom, as a
+-- vertex's light coordinates make it (a glowing layer's EntityRenderer.enableLightmap and setLightmapTextureCoords).
+-- RenderGameOverlayEvent: two lines of text in the corner.
 
 sc.render.on("world", function(draw)
     local c = draw.camera
     local bx, by, bz = math.floor(c.x), math.floor(c.y), math.floor(c.z)
+    local beacons = {}
     draw:disable("texture")
     draw:line_width(3)
     for dx = -16, 16 do for dz = -16, 16 do for dy = -6, 6 do
         local x, y, z = bx + dx, by + dy, bz + dz
         if sc.world.get_block(x, y, z) == "coppercraft:copper_beacon" then
             draw:box(x - c.x - 0.02, y - c.y - 0.02, z - c.z - 0.02, x - c.x + 1.02, y - c.y + 1.02, z - c.z + 1.02, 1, 0.55, 0.2, 1)
+            beacons[#beacons + 1] = {x, y, z}
         end
     end end end
+    draw:disable("cull")
+    draw:lightmap(true)
+    for _, b in ipairs(beacons) do
+        local x, y, z = b[1] - c.x, b[2] - c.y + 1.5, b[3] - c.z + 0.5
+        -- x, y, z, colour, then the light map's block and sky light (0..240)
+        draw:draw("quads", "color light", {
+            x,     y,     z, 0.72, 0.45, 0.2, 1, 0, 0,
+            x,     y + 1, z, 0.72, 0.45, 0.2, 1, 240, 240,
+            x + 1, y + 1, z, 0.72, 0.45, 0.2, 1, 240, 240,
+            x + 1, y,     z, 0.72, 0.45, 0.2, 1, 0, 0})
+    end
+    draw:lightmap(false)
+    draw:enable("cull")
     draw:enable("texture")
 end)
 

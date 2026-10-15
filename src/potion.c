@@ -2,6 +2,8 @@
  * EntityLivingBase potion handling, PotionType / PotionUtils, ItemFood effects, ItemPotion / milk drinking,
  * splash potion application and EntityLivingBase.attemptTeleport. */
 #include "entity_internal.h"
+#include "mods.h"          /* Forge's potion events */
+#include "mods_reg.h"      /* the Lua mods' potion types */
 
 typedef struct {
     const char *name, *key;
@@ -41,9 +43,67 @@ static const PotionDef POTIONS[EFF_COUNT] = {
 };
 
 const ModPotionHooks *g_mod_potion_hooks;
+
+/* The front ends' potions: the Lua mods' (mods_reg.c) and the Forge layer's, each answering for the ids it holds -
+ * Forge's registry gives every one of them its own number. With one front end g_mod_potion_hooks is that one's;
+ * with two it is DISPATCH, which asks the one that knows the id. */
+static const ModPotionHooks *g_potion_fronts[2];
+static int g_potion_front_count;
+
+static const ModPotionHooks *front_of(int p) {
+    for (int i = 0; i < g_potion_front_count; i++) if (g_potion_fronts[i]->known(p)) return g_potion_fronts[i];
+    return NULL;
+}
+static int pd_known(int p) { return front_of(p) != NULL; }
+static int pd_by_name(const char *n) {
+    for (int i = 0; i < g_potion_front_count; i++) {
+        int r = g_potion_fronts[i]->by_name(n);
+        if (r >= 0) return r;
+    }
+    return -1;
+}
+static const char *pd_key(int p) { return front_of(p)->key(p); }
+static int pd_color(int p) { return front_of(p)->color(p); }
+static int pd_bad(int p) { return front_of(p)->bad(p); }
+static int pd_good(int p) { return front_of(p)->beneficial(p); }
+static int pd_instant(int p) { return front_of(p)->instant(p); }
+static int pd_icon(int p) { return front_of(p)->icon(p); }
+static int pd_ready(int p, int d, int a) { return front_of(p)->ready(p, d, a); }
+static void pd_perform(Entity *e, int p, int a) { front_of(p)->perform(e, p, a); }
+static void pd_attrs(Entity *e, int p, int a, int apply) { front_of(p)->attributes(e, p, a, apply); }
+static void pd_draw(int p, int d, int a, int amb, int x, int y, float alpha, int inv) { front_of(p)->draw(p, d, a, amb, x, y, alpha, inv); }
+static void pd_affect(Entity *src, Entity *ind, Entity *t, int p, int a, double h) {
+    const ModPotionHooks *f = front_of(p);
+    if (f->affect) f->affect(src, ind, t, p, a, h);
+    else f->perform(t, p, a);
+}
+static const char *pd_name(int p) { const ModPotionHooks *f = front_of(p); return f && f->name ? f->name(p) : NULL; }
+static const ModPotionHooks DISPATCH = {
+    pd_known, pd_by_name, pd_key, pd_color, pd_bad, pd_good, pd_instant, pd_icon, pd_ready, pd_perform, pd_attrs,
+    pd_draw, pd_affect, pd_name,
+};
+
+void potion_add_mod_hooks(const ModPotionHooks *h) {
+    for (int i = 0; i < g_potion_front_count; i++) if (g_potion_fronts[i] == h) return;
+    if (!h || g_potion_front_count >= 2) return;
+    g_potion_fronts[g_potion_front_count++] = h;
+    g_mod_potion_hooks = g_potion_front_count == 1 ? h : &DISPATCH;
+}
+
+void potion_remove_mod_hooks(const ModPotionHooks *h) {
+    for (int i = 0; i < g_potion_front_count; i++) {
+        if (g_potion_fronts[i] != h) continue;
+        g_potion_fronts[i] = g_potion_fronts[--g_potion_front_count];
+        break;
+    }
+    g_mod_potion_hooks = g_potion_front_count == 0 ? NULL : g_potion_front_count == 1 ? g_potion_fronts[0] : &DISPATCH;
+}
 /* Forge's potion registry hands out 0, which vanilla leaves free, to the first mod potion */
 int potion_is_mod(int p) { return (p == 0 || (p >= EFF_COUNT && p < 256)) && g_mod_potion_hooks && g_mod_potion_hooks->known(p); }
 int potion_is_valid(int p) { return (p > 0 && p < EFF_COUNT) || potion_is_mod(p); }
+const char *potion_mod_registry_name(int p) {
+    return potion_is_mod(p) && g_mod_potion_hooks->name ? g_mod_potion_hooks->name(p) : NULL;
+}
 
 const char *potion_name(int p) {
     if (potion_is_mod(p)) { const char *k = g_mod_potion_hooks->key(p); return k ? k : ""; }
@@ -53,6 +113,9 @@ int potion_liquid_color(int p) {
     if (potion_is_mod(p)) return g_mod_potion_hooks->color(p);
     return p > 0 && p < EFF_COUNT ? POTIONS[p].color : 0;
 }
+/* the registry name's path for vanilla's ("speed"), NULL for a mod's */
+const char *potion_short_name(int p) { return p > 0 && p < EFF_COUNT ? POTIONS[p].name : NULL; }
+
 int potion_is_bad(int p) {
     if (potion_is_mod(p)) return g_mod_potion_hooks->bad(p);
     return p > 0 && p < EFF_COUNT ? POTIONS[p].bad : 0;
@@ -144,8 +207,15 @@ void entity_add_potion(Entity *e, int potion, int duration, int amplifier, int a
     if (!e || !potion_is_valid(potion)) return;
     Living *lv = entity_living(e);
     const EntityVT *vt = entity_vt(e);
-    if (vt->is_potion_applicable && !vt->is_potion_applicable(e, potion)) return;
+    /* isPotionApplicable: the entity's own answer, then Forge's PotionApplicableEvent (ALLOW lets an undead take
+     * regeneration and poison, DENY refuses any) */
+    int applicable = !vt->is_potion_applicable || vt->is_potion_applicable(e, potion);
+    int r = mods_event_potion_applicable(e, potion, amplifier, duration);
+    if (r) applicable = r > 0;
+    if (!applicable) return;
     Effect *cur = find_effect(e, potion);
+    /* addPotionEffect: Forge's PotionAddedEvent, with the effect it had, before the two combine */
+    mods_event_potion_added(e, potion, duration, amplifier, cur != NULL, cur ? cur->amplifier : 0, cur ? cur->duration : 0);
     if (!cur) {
         if (lv->effect_count >= MAX_EFFECTS) return;
         Effect *ef = &lv->effects[lv->effect_count++];
@@ -163,7 +233,15 @@ void entity_add_potion(Entity *e, int potion, int duration, int amplifier, int a
     apply_modifiers(e, potion, cur->amplifier);
 }
 
+/* removePotionEffect: Forge's PotionRemoveEvent may keep it */
 void entity_remove_potion(Entity *e, int potion) {
+    Effect *ef = e ? find_effect(e, potion) : NULL;
+    if (!ef || !mods_event_potion_remove(e, potion, ef->duration, ef->amplifier)) return;
+    potion_remove_active(e, potion);
+}
+
+/* removeActivePotionEffect: no event (a client told the effect is gone, an effect whose time ran out) */
+void potion_remove_active(Entity *e, int potion) {
     Living *lv = e->lv;
     if (!lv) return;
     for (int i = 0; i < lv->effect_count; i++) {
@@ -177,10 +255,15 @@ void entity_remove_potion(Entity *e, int potion) {
     }
 }
 
+/* clearActivePotions: each effect a PotionRemoveEvent handler does not keep */
 void entity_clear_potions(Entity *e) {
     Living *lv = e->lv;
     if (!lv) return;
-    while (lv->effect_count > 0) entity_remove_potion(e, lv->effects[lv->effect_count - 1].potion);
+    for (int i = lv->effect_count - 1; i >= 0; i--) {
+        if (i >= lv->effect_count) continue;
+        Effect ef = lv->effects[i];
+        if (mods_event_potion_remove(e, ef.potion, ef.duration, ef.amplifier)) potion_remove_active(e, ef.potion);
+    }
 }
 
 static int is_ready(int potion, int duration, int amp) {
@@ -222,6 +305,12 @@ static void perform_effect(Entity *e, int potion, int amp) {
 }
 
 void potion_apply_instant(Entity *target, int potion, int amp, Entity *immediate, Entity *source, double factor) {
+    /* a mod's: its Potion.affectEntity(source, indirectSource, entity, amplifier, health) */
+    if (potion_is_mod(potion)) {
+        if (g_mod_potion_hooks->affect) g_mod_potion_hooks->affect(immediate, source, target, potion, amp, factor);
+        else g_mod_potion_hooks->perform(target, potion, amp);
+        return;
+    }
     int undead = target->lv && living_is_undead(target);
     if ((potion == EFF_INSTANT_HEALTH && !undead) || (potion == EFF_INSTANT_DAMAGE && undead)) {
         entity_heal(target, (float)(int)(factor * (double)(4 << amp) + 0.5));
@@ -251,14 +340,32 @@ int potion_color_of(const Effect *list, int n) {
     return (int)r << 16 | (int)g << 8 | (int)b;
 }
 
+/* the tail of EntityLivingBase.updatePotionEffects, on both sides: from the POTION_EFFECTS colour and the
+ * HIDE_PARTICLES (all ambient) flag of the data watcher, a swirl one tick in two (one in fifteen while invisible,
+ * and only one in five of those when ambient), from the entity's own Random. The server's shows nothing; a client's
+ * copy - its own player, another player, a mob (entity_net.c) - draws it. */
+static void potion_swirl(Entity *e) {
+    Living *lv = e->lv;
+    int n = lv->potion_color;
+    if (n <= 0) return;
+    int show = e->invisible ? jr_next_int_n(&e->rand, 15) == 0 : jr_next_bool(&e->rand);
+    if (lv->potion_ambient) show &= jr_next_int_n(&e->rand, 5) == 0;
+    if (!show) return;
+    world_spawn_particle(e->world, lv->potion_ambient ? PT_SPELL_MOB_AMBIENT : PT_SPELL_MOB,
+                         e->posX + (jr_next_double(&e->rand) - 0.5) * (double)e->width, e->posY + jr_next_double(&e->rand) * (double)e->height,
+                         e->posZ + (jr_next_double(&e->rand) - 0.5) * (double)e->width, (double)(n >> 16 & 0xFF) / 255.0,
+                         (double)(n >> 8 & 0xFF) / 255.0, (double)(n & 0xFF) / 255.0, 0);
+}
+
 /* EntityLivingBase.updatePotionEffects */
 void potion_tick_effects(Entity *e) {
     Living *lv = entity_living(e);
     if (e->world && e->world->is_remote) {
         /* a client's copy (EntityLivingBase.updatePotionEffects on a WorldClient): the durations count down, which
          * the inventory's timers and night vision's fading read, but only the server applies an effect or ends one
-         * (SPacketRemoveEntityEffect) */
+         * (SPacketRemoveEntityEffect); the swirl comes from the colour the server's data watcher sent */
         for (int i = 0; i < lv->effect_count; i++) if (lv->effects[i].duration > 0) lv->effects[i].duration--;
+        potion_swirl(e);
         return;
     }
     for (int i = 0; i < lv->effect_count; i++) {
@@ -271,7 +378,10 @@ void potion_tick_effects(Entity *e) {
         }
         alive = ef->duration > 0;
         if (!alive) {
-            entity_remove_potion(e, ef->potion);
+            /* updatePotionEffects: Forge's PotionExpiryEvent, then onFinishedPotionEffect */
+            mods_event_potion_expiry(e, ef->potion, ef->duration, ef->amplifier);
+            if (i >= lv->effect_count || lv->effects[i].potion != ef->potion) { i--; continue; }
+            potion_remove_active(e, ef->potion);
             i--;
             continue;
         }
@@ -290,17 +400,7 @@ void potion_tick_effects(Entity *e) {
             e->invisible = find_effect(e, EFF_INVISIBILITY) != NULL;
         }
     }
-    int n = lv->potion_color;
-    if (n > 0) {
-        int show = e->invisible ? jr_next_int_n(&e->rand, 15) == 0 : jr_next_bool(&e->rand);
-        if (lv->potion_ambient) show &= jr_next_int_n(&e->rand, 5) == 0;
-        if (show) {
-            world_spawn_particle(e->world, lv->potion_ambient ? PT_SPELL_MOB_AMBIENT : PT_SPELL_MOB,
-                                 e->posX + (jr_next_double(&e->rand) - 0.5) * (double)e->width, e->posY + jr_next_double(&e->rand) * (double)e->height,
-                                 e->posZ + (jr_next_double(&e->rand) - 0.5) * (double)e->width, (double)(n >> 16 & 0xFF) / 255.0,
-                                 (double)(n >> 8 & 0xFF) / 255.0, (double)(n & 0xFF) / 255.0, 0);
-        }
-    }
+    potion_swirl(e);
 }
 
 /* ------------------------------------------------------------------ PotionType / PotionUtils */
@@ -321,9 +421,58 @@ static const struct { const char *name; int potion, duration, amp; } POTION_TYPE
     {"luck", EFF_LUCK, 6000, 0},
 };
 
+/* the PotionTypes that give no effect */
+static const char *const PLAIN_TYPES[] = {"empty", "water", "mundane", "thick", "awkward"};
+
+/* PotionUtils.getPotionTypeFromNBT -> PotionType.getPotionTypeForName: new ResourceLocation(name) (no colon or an
+ * empty domain: "minecraft"; both halves lower-cased), looked up in PotionType.REGISTRY, whose default is "empty".
+ * Writes the registry name ("minecraft:swiftness") into out; NULL name (no Potion tag) is "minecraft:empty". */
+const char *potion_type_canonical(const char *name, char *out, size_t n) {
+    char dom[64], path[96];
+    const char *c = name ? strchr(name, ':') : NULL;
+    if (!name) name = "";
+    if (c) {
+        snprintf(dom, sizeof dom, "%.*s", (int)(c - name), name);
+        snprintf(path, sizeof path, "%s", c + 1);
+    } else {
+        dom[0] = 0;
+        snprintf(path, sizeof path, "%s", name);
+    }
+    if (!dom[0]) snprintf(dom, sizeof dom, "minecraft");
+    for (char *p = dom; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    for (char *p = path; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    int known = 0;
+    if (!strcmp(dom, "minecraft")) {
+        for (size_t i = 0; i < sizeof PLAIN_TYPES / sizeof PLAIN_TYPES[0] && !known; i++) known = !strcmp(PLAIN_TYPES[i], path);
+        for (size_t i = 0; i < sizeof POTION_TYPES / sizeof POTION_TYPES[0] && !known; i++) known = !strcmp(POTION_TYPES[i].name, path);
+    } else if (mods_reg_potion_type_count()) {
+        char full[160];
+        snprintf(full, sizeof full, "%s:%s", dom, path);
+        known = mods_reg_potion_type_by_name(full) != NULL;
+    }
+    if (known) snprintf(out, n, "%s:%s", dom, path);
+    else snprintf(out, n, "minecraft:empty");
+    return out;
+}
+
 int potion_type_effects(const char *name, PotionSpec *out, int max) {
     if (!name) return 0;
-    if (!strncmp(name, "minecraft:", 10)) name += 10;
+    char canon[160];
+    potion_type_canonical(name, canon, sizeof canon);
+    if (strncmp(canon, "minecraft:", 10)) {
+        /* a mod's PotionType: its effects, in the order it gave them */
+        const ModPotionTypeDef *t = mods_reg_potion_type_by_name(canon);
+        int n = 0;
+        for (int i = 0; t && i < t->effect_count && n < max; i++, n++) {
+            out[n].potion = t->effects[i].potion;
+            out[n].duration = t->effects[i].duration;
+            out[n].amplifier = t->effects[i].amplifier;
+            out[n].ambient = t->effects[i].ambient;
+            out[n].particles = t->effects[i].particles;
+        }
+        return n;
+    }
+    name = canon + 10;
     for (size_t i = 0; i < sizeof POTION_TYPES / sizeof POTION_TYPES[0]; i++) {
         if (strcmp(POTION_TYPES[i].name, name)) continue;
         if (max < 1) return 0;
@@ -344,8 +493,9 @@ int potion_effects_from_stack(const ItemStack *s, PotionSpec *out, int max) {
     if (l && l->type == TAG_LIST) {
         for (int i = 0; i < l->count && n < max; i++) {
             Nbt *c = l->children[i];
-            int id = (int)(int8_t)nbt_int(c, "Id", 0);
-            if (id <= 0 || id >= EFF_COUNT) continue;
+            /* PotionEffect.readCustomPotionEffectFromNBT: Potion.getPotionById(getByte("Id") & 0xFF), a mod's too */
+            int id = (int)(nbt_int(c, "Id", 0) & 0xFF);
+            if (!potion_is_valid(id)) continue;
             int amp = (int)(int8_t)nbt_int(c, "Amplifier", 0);
             out[n].potion = id;
             out[n].amplifier = amp < 0 ? 0 : amp;
@@ -361,8 +511,9 @@ int potion_effects_from_stack(const ItemStack *s, PotionSpec *out, int max) {
 int potion_color_from_stack(const ItemStack *s) {
     if (stack_empty(s)) return 0xF800F8;
     if (s->tag && nbt_has(s->tag, "CustomPotionColor")) return (int)nbt_int(s->tag, "CustomPotionColor", 0);
-    const char *type = s->tag ? nbt_string(s->tag, "Potion", "minecraft:empty") : "minecraft:empty";
-    if (!strcmp(type, "minecraft:empty") || !strcmp(type, "empty")) return 0xF800F8;
+    char type[160];
+    potion_type_canonical(s->tag ? nbt_string(s->tag, "Potion", NULL) : NULL, type, sizeof type);
+    if (!strcmp(type, "minecraft:empty")) return 0xF800F8;
     PotionSpec sp[16];
     int n = potion_effects_from_stack(s, sp, 16);
     Effect ef[16];
@@ -459,11 +610,23 @@ void entity_food_effects(Entity *player, const ItemStack *food) {
 
 void entity_potion_drink(Entity *player, const ItemStack *potion) {
     if (!player || stack_empty(potion)) return;
-    if (potion->id == 335) { entity_clear_potions(player); return; }
+    if (potion->id == 335) {
+        /* ItemBucketMilk.onItemUseFinish: Forge's curePotionEffects(stack) - every effect whose isCurativeItem holds
+         * for the milk (all of vanilla's; a Lua potion's own list decides for it) */
+        if (!mods_reg_potion_count()) { entity_clear_potions(player); return; }
+        Living *lv = player->lv;
+        for (int i = lv ? lv->effect_count - 1 : -1; i >= 0; i--) {
+            if (i >= lv->effect_count) continue;
+            Effect ef = lv->effects[i];
+            if (mods_reg_potion_cured_by(ef.potion, potion) && mods_event_potion_remove(player, ef.potion, ef.duration, ef.amplifier))
+                potion_remove_active(player, ef.potion);
+        }
+        return;
+    }
     PotionSpec sp[16];
     int n = potion_effects_from_stack(potion, sp, 16);
     for (int i = 0; i < n; i++) {
-        if (POTIONS[sp[i].potion].instant) potion_apply_instant(player, sp[i].potion, sp[i].amplifier, player, player, 1.0);
+        if (potion_is_instant(sp[i].potion)) potion_apply_instant(player, sp[i].potion, sp[i].amplifier, player, player, 1.0);
         else entity_add_potion(player, sp[i].potion, sp[i].duration, sp[i].amplifier, sp[i].ambient, sp[i].particles);
     }
 }
@@ -483,8 +646,8 @@ void potion_splash(Entity *pe, const ItemStack *stack, Entity *hit, int lingerin
     const char *type = stack->tag ? nbt_string(stack->tag, "Potion", "") : "";
     int water = (!strcmp(type, "minecraft:water") || !strcmp(type, "water")) && n == 0;
     if (water) {
-        Entity *list[64];
-        int c = world_entities_in_aabb(w, NULL, aabb_grow(pe->bb, 4.0, 2.0, 4.0), living_filter, NULL, list, 64);
+        Entity *list[1024];   /* World.getEntitiesWithinAABB has no limit; a mob farm can pack hundreds in range */
+        int c = world_entities_in_aabb(w, NULL, aabb_grow(pe->bb, 4.0, 2.0, 4.0), living_filter, NULL, list, 1024);
         for (int i = 0; i < c; i++) {
             if (!(entity_is_type(list[i], "enderman") || entity_is_type(list[i], "blaze"))) continue;
             if (entity_dist_sq(pe, list[i]) < 16.0) entity_attack(list[i], DMG_DROWN, 1.0f);
@@ -493,8 +656,8 @@ void potion_splash(Entity *pe, const ItemStack *stack, Entity *hit, int lingerin
         if (lingering) {
             area_effect_cloud_from_potion(pe, stack);
         } else {
-            Entity *list[128];
-            int c = world_entities_in_aabb(w, NULL, aabb_grow(pe->bb, 4.0, 2.0, 4.0), living_filter, NULL, list, 128);
+            Entity *list[1024];
+            int c = world_entities_in_aabb(w, NULL, aabb_grow(pe->bb, 4.0, 2.0, 4.0), living_filter, NULL, list, 1024);
             for (int i = 0; i < c; i++) {
                 Entity *t = list[i];
                 if (entity_is_type(t, "armor_stand")) continue;
@@ -503,7 +666,7 @@ void potion_splash(Entity *pe, const ItemStack *stack, Entity *hit, int lingerin
                 double f = 1.0 - sqrt(d) / 4.0;
                 if (t == hit) f = 1.0;
                 for (int k = 0; k < n; k++) {
-                    if (POTIONS[sp[k].potion].instant) potion_apply_instant(t, sp[k].potion, sp[k].amplifier, pe, thrower, f);
+                    if (potion_is_instant(sp[k].potion)) potion_apply_instant(t, sp[k].potion, sp[k].amplifier, pe, thrower, f);
                     else {
                         int dur = (int)(f * (double)sp[k].duration + 0.5);
                         if (dur > 20) entity_add_potion(t, sp[k].potion, dur, sp[k].amplifier, sp[k].ambient, sp[k].particles);
@@ -515,7 +678,7 @@ void potion_splash(Entity *pe, const ItemStack *stack, Entity *hit, int lingerin
     /* PotionType.hasInstantEffect: the potion TYPE's effects only; CustomPotionEffects do not pick event 2007 */
     PotionSpec tsp[4];
     int tn = potion_type_effects(type, tsp, 4), instant = 0;
-    for (int k = 0; k < tn; k++) if (POTIONS[tsp[k].potion].instant) instant = 1;
+    for (int k = 0; k < tn; k++) if (potion_is_instant(tsp[k].potion)) instant = 1;
     world_play_event(w, NULL, instant ? 2007 : 2002, floor_i(pe->posX), floor_i(pe->posY), floor_i(pe->posZ), potion_color_from_stack(stack));
 }
 

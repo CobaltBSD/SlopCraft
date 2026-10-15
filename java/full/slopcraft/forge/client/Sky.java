@@ -127,7 +127,8 @@ public final class Sky {
         IRenderHandler r = what == F_SKY ? w.provider.getSkyRenderer() : what == F_WEATHER ? w.provider.getWeatherRenderer()
                          : what == F_CLOUDS ? w.provider.getCloudRenderer() : null;
         if (r == null) return null;
-        return Draw.record(() -> {
+        // drawn where the engine's sky would be, as it records: its own GL calls among its drawing in their order
+        return Draw.recordHere(() -> {
             try { r.render(partial, (net.minecraft.client.multiplayer.WorldClient) w, mc); }
             catch (Throwable t) { failed("the renderer " + r.getClass().getName(), t); }
         });
@@ -229,6 +230,7 @@ public final class Sky {
     /** GlStateManager.setFog / setFogStart / setFogEnd / setFogDensity (0 or negative: that one unchanged) */
     public static void fog(int mode, float start, float end, float density) {
         if (Draw.recording()) { Draw.fog(mode, start, end, density); return; }
+        if (slopcraft.forge.GuiOps.recording()) { slopcraft.forge.GuiOps.fog(mode, start, end, density); return; }   // r4: a screen's
         if (!capturing) return;
         fogSet = true;
         if (mode != 0) fogMode = mode;

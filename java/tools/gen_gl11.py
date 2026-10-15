@@ -2,18 +2,23 @@
 """gen_gl11.py - writes java/full/slopcraft/forge/client/GL11Recorder.java (and GL12Recorder ... GL14Recorder): the
 calls of LWJGL 2's core GL classes that the Forge layer does not hand to OpenGL as they are.
 
-The layer reports GL 1.4 at most (org.lwjgl.opengl.ContextCapabilities, java/tools/gen_glcaps.py), so what a mod may
-call of core GL is GL11 to GL14. Those classes are LWJGL's own bytecode here, on the engine's GL context
-(slopcraft.forge.client.GLBridge; java/tools/ShimGen.java, emitLwjglStandIns), except for the methods of the same
-name and signature as one in the recorder for the class, which call it instead:
+Every GL class is LWJGL's own bytecode here, on the engine's GL context (slopcraft.forge.client.GLBridge;
+java/tools/ShimGen.java, emitLwjglStandIns), except for the methods of the same name and signature as one in the
+recorder for the class, which call it instead:
 
   - what is recorded with the drawing a mod does through vanilla's calls - the matrix stack, the colour, the
     capabilities and blending GlStateManager has calls for, the texture environment, fog, the attribute stack,
     clears, display lists - and replayed by the engine (slopcraft.forge.client.Draw, slopcraft.forge.GuiOps): a
     matrix pushed one way and popped the other must be one stack;
-  - immediate mode (glBegin, glTexCoord2, glVertex, glEnd), as one Tessellator draw;
+  - immediate mode (glBegin, glTexCoord2, glColor, glNormal3, glVertex, glEnd), as one Tessellator draw whose vertices
+    carry the texture coordinate, colour and normal current as each was made (the colour and normal GlStateManager
+    has when glBegin comes, as GL has them);
   - texture objects, which are the engine's (a mod's texture id names an engine texture of its own pixels:
-    slopcraft.forge.client.GLTextures, TextureUtil): made, filled and deleted there, their parameters the engine's.
+    slopcraft.forge.client.GLTextures, TextureUtil): made, bound, filled and deleted there. Their parameters, copies
+    and reads are GL's own calls on the GL texture the id stands for (GLBridge.sync binds it), and an image the
+    engine's copy does not hold is the driver's (GLTextures.image);
+  - the texture unit a mod makes active and the light map coordinates it sets there (glActiveTexture,
+    glMultiTexCoord2f), which the replay carries.
 
 Usage (from the project root; the output is checked in, so this only runs when the mapping changes):
     javap -constants -cp libraries/org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar \\
@@ -40,9 +45,6 @@ CAPS = {
     32823: ('enablePolygonOffset', 'disablePolygonOffset'), 2903: ('enableColorMaterial', 'disableColorMaterial'),
 }
 
-# texture object state: the engine's (a texture id is the engine's texture of a mod's pixels), never GL's own
-TEXTURE_STATE = re.compile(r'gl(Get)?Tex(Parameter|Image|SubImage|LevelParameter)|glCopyTex|glCompressedTex|glGetCompressedTex'
-                           r'|glIsTexture|glPrioritizeTextures|glAreTexturesResident|glGenTextures|glDeleteTextures')
 
 
 def body(name, params, ret):
@@ -77,6 +79,9 @@ def body(name, params, ret):
     if name == 'glBindTexture': return '%s.bind(p1);' % TEX
     if name == 'glMultMatrix' and params == ['java.nio.FloatBuffer']: return GSM + '.multMatrix(p0);'
     if name == 'glBegin': return 'begin(p0);'
+    if re.match(r'glNormal3[fdbi]$', name):
+        conv = (lambda i: '(p%d / 127.0F)' % i) if params[0] == 'byte' else (lambda i: '(p%d / 2147483647.0F)' % i) if params[0] == 'int' else (lambda i: '(float) p%d' % i)
+        return 'normal(%s, %s, %s);' % (conv(0), conv(1), conv(2))
     if name == 'glEnd': return 'end();'
     if re.match(r'glTexCoord2[fdis]$', name) and 'Buffer' not in params[0]:
         return 'u = (float) p0; v = (float) p1;'
@@ -108,10 +113,10 @@ def body(name, params, ret):
     if name == 'glLoadIdentity': return GSM + '.loadIdentity();'
     if name == 'glOrtho': return '%s.ortho(p0, p1, p2, p3, p4, p5);' % GSM
     if name == 'glFrustum': return '%s.frustum(p0, p1, p2, p3, p4, p5);' % DRAW
-    # GL 1.2 - 1.4 (GL12, GL13, GL14): multitexturing is the engine's (the replay draws with unit 0; a mod's switch
-    # to the light map's unit, and what it does there, is the engine's light and is not drawn), and blending
+    # GL 1.2 - 1.4 (GL12, GL13, GL14): the texture unit (what a mod binds and sets is on the unit it made active:
+    # the light map's, a hurt mob's flash), the light map coordinates, and blending
     if name == 'glActiveTexture': return '%s.activeTexture(p0);' % DRAW
-    if name == 'glMultiTexCoord2f': return 'net.minecraft.client.renderer.OpenGlHelper.setLightmapTextureCoords(p0, p1, p2);'
+    if name == 'glMultiTexCoord2f': return '%s.multiTexCoord(p0, p1, p2);' % DRAW
     if name == 'glBlendFuncSeparate': return GSM + '.tryBlendFuncSeparate(p0, p1, p2, p3);'
     if name == 'glBlendColor': return '%s.blendColor(p0, p1, p2, p3);' % DRAW
     if name == 'glBlendEquation': return '%s.blendEquation(p0);' % DRAW
@@ -121,11 +126,9 @@ def body(name, params, ret):
     if name == 'glDeleteTextures' and params == ['int']: return '%s.delete(p0);' % TEX
     if name == 'glDeleteTextures' and params == ['java.nio.IntBuffer']: return '%s.delete(p0);' % TEX
     if name == 'glTexImage2D' and len(params) == 9 and params[8].startswith('java.nio.'):
-        return '%s.image(p1, p3, p4, p6, p7, p8);' % TEX
+        return '%s.image(p0, p1, p2, p3, p4, p5, p6, p7, p8);' % TEX
     if name == 'glTexSubImage2D' and len(params) == 9 and params[8].startswith('java.nio.'):
-        return '%s.subImage(p1, p2, p3, p4, p5, p6, p7, p8);' % TEX
-    if name == 'glGetTexLevelParameteri' and params == ['int', 'int', 'int']: return 'return %s.levelParameter(p1, p2);' % TEX
-    if TEXTURE_STATE.match(name): return ''
+        return '%s.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8);' % TEX
     return None
 
 
@@ -161,27 +164,40 @@ out.append('')
 out.append('public final class %sRecorder {' % CLS)
 out.append('    private %sRecorder() {}' % CLS)
 out.append('')
-out.append('    /* ---- immediate mode, as one Tessellator draw */')
-out.append('    private static float u, v;')
+out.append('    /* ---- immediate mode, as one Tessellator draw: each vertex with the coordinate, colour and normal current then */')
+out.append('    private static float u, v, r = 1.0F, g = 1.0F, b = 1.0F, a = 1.0F, nx, ny, nz = 1.0F;')
+out.append('    private static boolean colored;')
 out.append('    private static boolean drawing;')
 out.append('')
 out.append('    private static void begin(int mode) {')
 out.append('        if (drawing) end();')
-out.append('        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX);')
+out.append('        float[] c = %s.sc_currentColor(), n = %s.sc_currentNormal();' % (GSM, GSM))
+out.append('        r = c[0]; g = c[1]; b = c[2]; a = c[3]; nx = n[0]; ny = n[1]; nz = n[2];')
+out.append('        colored = false;')
+out.append('        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);')
 out.append('        drawing = true;')
 out.append('    }')
 out.append('')
 out.append('    private static void vertex(float x, float y, float z) {')
-out.append('        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).endVertex();')
+out.append('        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).color(r, g, b, a).normal(nx, ny, nz).endVertex();')
 out.append('    }')
 out.append('')
 out.append('    private static void end() {')
 out.append('        if (!drawing) return;')
 out.append('        drawing = false;')
 out.append('        net.minecraft.client.renderer.Tessellator.getInstance().draw();')
+out.append('        if (colored) %s.color(r, g, b, a);    // the last glColor is the current colour after glEnd' % GSM)
 out.append('    }')
 out.append('')
-out.append('    private static void color(float r, float g, float b, float a) { if (!drawing) %s.color(r, g, b, a); }' % GSM)
+out.append('    private static void color(float cr, float cg, float cb, float ca) {')
+out.append('        if (drawing) { r = cr; g = cg; b = cb; a = ca; colored = true; }')
+out.append('        else %s.color(cr, cg, cb, ca);' % GSM)
+out.append('    }')
+out.append('')
+out.append('    private static void normal(float x, float y, float z) {')
+out.append('        if (drawing) { nx = x; ny = y; nz = z; }')
+out.append('        else %s.glNormal3f(x, y, z);' % GSM)
+out.append('    }')
 out.append('')
 seen = set()
 n = 0

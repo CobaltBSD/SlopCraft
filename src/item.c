@@ -2,6 +2,8 @@
  * (net.minecraft.item.*). Requires blocks_init() before item_init(). */
 #include "item.h"
 #include "mods.h"
+#include "mods_reg.h"     /* the Lua mods' potions and potion types */
+const char *attribute_name(int attr);   /* entity_living.c */
 #include "stats.h"
 #include "world.h"
 #include "entity.h"
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ external hooks (implemented elsewhere) */
 void   player_open_sign_editor(Entity *player, int x, int y, int z);
@@ -73,16 +76,21 @@ typedef struct {
     int enchantability;
     float attack_speed, toughness;
     int always_edible;
+    /* a Lua mod's item of a kind (item_set_mod_kind) */
+    char *armor_tex;        /* "mod:name" of its armour texture */
+    int repair_item;        /* getIsRepairable's material, -1 none (0: not set) */
+    int lua_use;            /* its Lua on_use is asked before its kind's use */
+    int eat_ticks;          /* ItemFood.itemUseDuration, 0 for vanilla's 32 */
 } ItemX;
 #define XI(it) ((const ItemX *)(it))
 
 enum { CAT_BLOCKS = 4, CAT_NEUTRAL = 6, CAT_PLAYERS = 7 };
 enum { PARTICLE_SMOKE_NORMAL = 11, PARTICLE_SMOKE_LARGE = 12 };
 
-/* Vanilla's last item id is 2267. The array runs to 4096 so that mod items, which start at MOD_ITEM_ID_FIRST
- * (2268), have somewhere to live; with no mods loaded the tail is all NULL and nothing reads it. g_block_item is
- * indexed by BLOCK id, which runs to 4096 for the same reason - vanilla stops at 255. */
-#define MAX_ITEM_ID 4096
+/* Vanilla's last item id is 2267. The array runs to ITEM_ID_LIMIT (Forge's 31999 + 1) so that mod items, which
+ * start at MOD_ITEM_ID_FIRST (2268), have somewhere to live; with no mods loaded the tail is all NULL and nothing
+ * reads it. g_block_item is indexed by BLOCK id, which runs to 4096 - vanilla stops at 255. */
+#define MAX_ITEM_ID ITEM_ID_LIMIT
 static ItemX *g_items[MAX_ITEM_ID];
 static int g_block_item[4096];
 static StrMap g_item_names;
@@ -712,11 +720,174 @@ void item_set_mod(int id, int handle, int max_damage, int has_subtypes) {
     if (has_subtypes) g_items[id]->base.has_subtypes = 1;
 }
 
+void item_set_mod_kind(int id, const ItemModKind *k) {
+    static const int TYPE[] = {T_MOD, T_PICKAXE, T_AXE, T_SPADE, T_SWORD, T_HOE, T_SHEARS, T_ARMOR, T_FOOD};
+    if (id < 0 || id >= MAX_ITEM_ID || !g_items[id] || !k || k->kind < ITEMK_PLAIN || k->kind > ITEMK_FOOD) return;
+    ItemX *x = g_items[id];
+    Item *it = &x->base;
+    int t = TYPE[k->kind];
+    if (k->kind == ITEMK_PLAIN) t = x->type;               /* durability, repair and the like on a plain item */
+    x->type = t;
+    it->kind = t >= T_PICKAXE && t <= T_SHEARS ? ITEM_TOOL : t == T_FOOD ? ITEM_FOOD : t == T_ARMOR ? ITEM_ARMOR
+             : t == T_ITEM ? ITEM_GENERIC : ITEM_OTHER;
+    if (k->max_damage > 0) it->max_damage = k->max_damage;
+    if (t >= T_PICKAXE && t <= T_HOE) {
+        it->max_stack = 1;
+        it->tool_level = k->harvest_level;
+        it->efficiency = k->efficiency;
+        it->attack_damage = k->attack_damage;
+        x->attack_speed = k->attack_speed;
+    } else if (t == T_SHEARS) {
+        it->max_stack = 1;
+    } else if (t == T_ARMOR) {
+        it->max_stack = 1;
+        it->armor_slot = k->armor_slot;
+        it->armor_amount = k->armor_points;
+        x->toughness = k->toughness;
+        x->arg = k->equip_sound >= 0 && k->equip_sound < 5 ? k->equip_sound : 2;
+        x->arg2 = k->armor_slot;
+        free(x->armor_tex);
+        x->armor_tex = k->armor_texture && k->armor_texture[0] ? xstrdup(k->armor_texture) : NULL;
+    } else if (t == T_FOOD) {
+        it->food_amount = k->hunger;
+        it->saturation = k->saturation;
+        x->always_edible = k->always_edible;
+        x->eat_ticks = k->eat_ticks;
+    }
+    x->enchantability = k->enchantability;
+    x->repair_item = k->repair_item >= 0 ? k->repair_item + 1 : 0;
+    x->lua_use = k->lua_use && t != T_MOD;
+}
+
+const char *item_armor_texture(const Item *it) { return it ? XI(it)->armor_tex : NULL; }
+
+int item_class_kind(const Item *it) {
+    if (!it) return ITEMK_PLAIN;
+    switch (XI(it)->type) {
+    case T_PICKAXE: return ITEMK_PICKAXE;
+    case T_AXE: return ITEMK_AXE;
+    case T_SPADE: return ITEMK_SHOVEL;
+    case T_SWORD: return ITEMK_SWORD;
+    case T_HOE: return ITEMK_HOE;
+    case T_SHEARS: return ITEMK_SHEARS;
+    case T_ARMOR: return ITEMK_ARMOR;
+    case T_BOW: return ITEMK_BOW;
+    default: return IS_FOOD(XI(it)->type) ? ITEMK_FOOD : ITEMK_PLAIN;
+    }
+}
+
+int item_eat_ticks(const Item *it) { return it && XI(it)->eat_ticks > 0 ? XI(it)->eat_ticks : 32; }
+
 /* the hooks, when this stack's item is a front end's */
 static const ItemModHooks *mod_hooks(const ItemStack *s) {
     const Item *it;
     if (!g_item_mod_hooks || stack_empty(s) || !(it = item_by_id(s->id)) || it->mod_handle <= 0) return NULL;
     return g_item_mod_hooks;
+}
+
+int item_entity_lifespan(const ItemStack *s, World *w) {
+    const ItemModHooks *h = mod_hooks(s);
+    int l = 6000;
+    if (h && h->entity_lifespan && h->entity_lifespan(s, w, &l)) return l;
+    if (mods_item_entity_lifespan(s, w, &l)) return l;   /* r4: a Lua item's sc.items.register entity_lifespan */
+    return 6000;
+}
+
+static uint64_t nbt_hash(const Nbt *t, uint64_t h) {
+    if (!t) return h * 1099511628211ull;
+    h = (h ^ (uint64_t)t->type) * 1099511628211ull;
+    for (const char *c = t->name; c && *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+    switch (t->type) {
+    case TAG_STRING: for (const char *c = t->str; c && *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull; break;
+    case TAG_BYTE_ARRAY: for (int i = 0; t->bytes && i < t->count; i++) h = (h ^ t->bytes[i]) * 1099511628211ull; break;
+    case TAG_INT_ARRAY: for (int i = 0; t->ints && i < t->count; i++) h = (h ^ (uint32_t)t->ints[i]) * 1099511628211ull; break;
+    case TAG_LONG_ARRAY: for (int i = 0; t->longs && i < t->count; i++) h = (h ^ (uint64_t)t->longs[i]) * 1099511628211ull; break;
+    case TAG_LIST: case TAG_COMPOUND:
+        for (int i = 0; t->children && i < t->count; i++) h = nbt_hash(t->children[i], h);
+        break;
+    default: h = (h ^ (uint64_t)t->v.i) * 1099511628211ull; break;
+    }
+    return h;
+}
+
+uint64_t nbt_content_hash(const Nbt *t) { return nbt_hash(t, 14695981039346656037ull); }
+
+/* A mod item's equipment slot is asked whenever a piece is drawn or a slot is checked, so the answer is kept as the
+ * attribute modifiers' is (below): per thread, by the stack's item, damage and tag */
+#define MOD_SLOT_CACHE 16
+typedef struct { int id, damage, slot, flags; uint64_t tag; } ModSlotEntry;
+static __thread ModSlotEntry t_mod_slot[MOD_SLOT_CACHE];
+static __thread int t_mod_slot_next;
+
+int stack_mod_equip_slot(const ItemStack *s, int *flags) {
+    const ItemModHooks *h = mod_hooks(s);
+    int slot = -1, f = 0;
+    if (flags) *flags = 0;
+    if (!h || !h->equip_slot) return -1;
+    uint64_t tag = s->tag ? nbt_content_hash(s->tag) : 0;
+    for (int i = 0; i < MOD_SLOT_CACHE; i++) {
+        const ModSlotEntry *c = &t_mod_slot[i];
+        if (c->id == s->id && c->damage == s->damage && c->tag == tag) {
+            if (flags) *flags = c->flags;
+            return c->slot;
+        }
+    }
+    if (!h->equip_slot(s, &slot, &f) || slot < EQ_MAINHAND || slot > EQ_HEAD) { slot = -1; f = 0; }
+    ModSlotEntry *c = &t_mod_slot[t_mod_slot_next];
+    t_mod_slot_next = (t_mod_slot_next + 1) % MOD_SLOT_CACHE;
+    c->id = s->id; c->damage = s->damage; c->tag = tag; c->slot = slot; c->flags = f;
+    if (flags) *flags = f;
+    return slot;
+}
+
+int item_mod_repairable(const ItemStack *tool, const ItemStack *material) {
+    const ItemModHooks *h = mod_hooks(tool);
+    const Item *it;
+    int ok = 0;
+    if (h && h->repairable && h->repairable(tool, material, &ok)) return ok != 0;
+    if (stack_empty(tool) || !(it = item_by_id(tool->id)) || !XI(it)->repair_item) return -1;
+    /* ItemTool.getIsRepairable: the material's repair stack, by item (OreDictionary.itemMatches with no wildcard) */
+    return !stack_empty(material) && material->id == XI(it)->repair_item - 1;
+}
+
+int stack_mod_valid_armor(const ItemStack *s, int slot, Entity *e) {
+    const ItemModHooks *h = mod_hooks(s);
+    int ok = 0;
+    if (!h || !h->valid_armor || !h->valid_armor(s, slot, e, &ok)) return -1;
+    return ok != 0;
+}
+
+/* A mod item's attribute modifiers (Item.getAttributeModifiers(slot, stack)) are asked for every time vanilla reads
+ * an attribute - an entity's speed, its attack damage, its armour - so the answer is kept per thread (the client's
+ * and the server's threads read attributes, and need no lock between them this way), keyed by what the answer is a
+ * function of under Forge: the stack's item, damage and tag, and the slot. A tag is told apart by a hash of its
+ * whole contents, so a tool whose modifiers follow its NBT (Tinkers' Construct's) is asked again when that changes. */
+#define MOD_ATTR_CACHE 32
+#define MOD_ATTR_MAX 8
+typedef struct { int id, damage, slot, n; uint64_t tag; ItemAttrMod mods[MOD_ATTR_MAX]; } ModAttrEntry;
+static __thread ModAttrEntry t_mod_attr[MOD_ATTR_CACHE];
+static __thread int t_mod_attr_next;
+
+static int mod_attribute_modifiers(const ItemModHooks *h, const ItemStack *s, int slot, ItemAttrMod *out, int max) {
+    uint64_t tag = s->tag ? nbt_content_hash(s->tag) : 0;
+    ModAttrEntry *e = NULL;
+    for (int i = 0; i < MOD_ATTR_CACHE; i++) {
+        ModAttrEntry *c = &t_mod_attr[i];
+        if (c->id == s->id && c->n >= 0 && c->damage == s->damage && c->slot == slot && c->tag == tag && c->id) { e = c; break; }
+    }
+    if (!e) {
+        ItemAttrMod tmp[MOD_ATTR_MAX];
+        int n = h->attributes(s, slot, tmp, MOD_ATTR_MAX);
+        if (n < 0) return -1;
+        e = &t_mod_attr[t_mod_attr_next];
+        t_mod_attr_next = (t_mod_attr_next + 1) % MOD_ATTR_CACHE;
+        e->id = s->id; e->damage = s->damage; e->slot = slot; e->tag = tag;
+        e->n = n > MOD_ATTR_MAX ? MOD_ATTR_MAX : n;
+        memcpy(e->mods, tmp, sizeof(ItemAttrMod) * (size_t)e->n);
+    }
+    int n = e->n < max ? e->n : max;
+    memcpy(out, e->mods, sizeof(ItemAttrMod) * (size_t)n);
+    return n;
 }
 
 int item_register_mod(const char *full_name, const char *translation_key, int block_id, int max_stack, int has_use) {
@@ -725,7 +896,7 @@ int item_register_mod(const char *full_name, const char *translation_key, int bl
     char *key;
     int id;
     while (next < MAX_ITEM_ID && g_items[next]) next++;
-    if (next >= MAX_ITEM_ID) { log_warn("items: no free id left for %s", full_name); return -1; }
+    if (next >= MAX_ITEM_ID) { log_warn("items: no free id left for %s (ids run to %d, as Forge's)", full_name, MAX_ITEM_ID - 1); return -1; }
     id = next++;
     key = fmt_str(block_id >= 0 ? "tile." : "item.", translation_key);
     x = reg(id, xstrdup(full_name), key, block_id >= 0 ? T_BLOCK : (has_use ? T_MOD : T_ITEM));
@@ -741,6 +912,20 @@ int item_register_mod(const char *full_name, const char *translation_key, int bl
 const Item *item_by_id(int id) {
     if (id < 0 || id >= MAX_ITEM_ID || !g_items[id]) return NULL;
     return &g_items[id]->base;
+}
+
+/* [fgmisc] ForgeRegistry's aliases of the items (item_alias_add): a mod's name -> the name it answers to now */
+#define ITEM_ALIASES_MAX 128
+static char g_item_alias_from[ITEM_ALIASES_MAX][128], g_item_alias_to[ITEM_ALIASES_MAX][128];
+static int g_item_alias_count;
+
+void item_alias_add(const char *from, const char *to) {
+    if (!from || !to || !strcmp(from, to)) return;
+    for (int i = 0; i < g_item_alias_count; i++)
+        if (!strcmp(g_item_alias_from[i], from)) { snprintf(g_item_alias_to[i], sizeof g_item_alias_to[i], "%s", to); return; }
+    if (g_item_alias_count >= ITEM_ALIASES_MAX) return;
+    snprintf(g_item_alias_from[g_item_alias_count], sizeof g_item_alias_from[0], "%s", from);
+    snprintf(g_item_alias_to[g_item_alias_count++], sizeof g_item_alias_to[0], "%s", to);
 }
 
 const Item *item_by_name(const char *name) {
@@ -760,6 +945,8 @@ const Item *item_by_name(const char *name) {
                 /* a mod's namespace: mod items are registered under the whole "mod:name", so that is what is
                  * looked up. With no mods loaded there is no such key and this is the NULL it was before. */
                 ItemX *mx = strmap_get(&g_item_names, name);
+                for (int i = 0; !mx && i < g_item_alias_count; i++)   /* [fgmisc] a remapped name */
+                    if (!strcmp(g_item_alias_from[i], name)) mx = strmap_get(&g_item_names, g_item_alias_to[i]);
                 return mx ? &mx->base : NULL;
             }
         }
@@ -810,10 +997,72 @@ static void attr_mod_put(ItemAttrMod *out, int *n, int max, const char *attr, co
     m->is_default = 1;
 }
 
+/* the bucket of a java.util.HashMap / HashSet entry: (h ^ h >>> 16) & (table - 1) */
+static int java_bucket(int32_t h, int table) { uint32_t u = (uint32_t)h; return (int)((u ^ (u >> 16)) & (uint32_t)(table - 1)); }
+
+/* the table a HashMap that started at 'initial' slots (threshold 3/4) has after n insertions */
+static int java_table_size(int initial, int n) {
+    int t = initial;
+    while (n > t / 4 * 3) t *= 2;
+    return t;
+}
+
+/* Puts mods[0..n) in the iteration order of a HashMultimap filled in that order: keys (attribute names) in a HashMap
+ * of 16 slots, each key's modifiers in a HashSet of Sets.newHashSetWithExpectedSize(2) (4 slots) hashed by
+ * UUID.hashCode, a modifier whose UUID the key already holds being dropped (AttributeModifier.equals). Entries of one
+ * bucket keep their insertion order. Returns the new count. */
+static int multimap_order(ItemAttrMod *mods, int n) {
+    int keep = 0;
+    for (int i = 0; i < n; i++) {   /* HashSet.add: a duplicate UUID under the same name is not added */
+        int dup = 0;
+        for (int j = 0; j < keep && !dup; j++)
+            dup = !strcmp(mods[j].attr, mods[i].attr) && mods[j].most == mods[i].most && mods[j].least == mods[i].least;
+        if (!dup) mods[keep++] = mods[i];
+    }
+    n = keep;
+    int nkeys = 0;
+    for (int i = 0; i < n; i++) {
+        int first = 1;
+        for (int j = 0; j < i && first; j++) first = strcmp(mods[j].attr, mods[i].attr) != 0;
+        nkeys += first;
+    }
+    int ktable = java_table_size(16, nkeys);
+    /* sort key: key bucket, key first insertion, value bucket in that key's set, insertion */
+    int64_t rank[64];
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) {
+        int kfirst = i, nvals = 0;
+        for (int j = 0; j < n; j++)
+            if (!strcmp(mods[j].attr, mods[i].attr)) { if (j < kfirst) kfirst = j; nvals++; }
+        int vtable = java_table_size(4, nvals);
+        int64_t hilo = mods[i].most ^ mods[i].least;
+        int32_t uh = (int32_t)(uint32_t)((uint64_t)hilo >> 32) ^ (int32_t)(uint32_t)(uint64_t)hilo;
+        rank[i] = ((int64_t)java_bucket(java_string_hash(mods[i].attr), ktable) << 40) | ((int64_t)kfirst << 28) |
+                  ((int64_t)java_bucket(uh, vtable) << 12) | i;
+    }
+    for (int i = 1; i < n; i++) {   /* insertion sort: n is a handful */
+        ItemAttrMod m = mods[i];
+        int64_t r = rank[i];
+        int j = i - 1;
+        while (j >= 0 && rank[j] > r) { mods[j + 1] = mods[j]; rank[j + 1] = rank[j]; j--; }
+        mods[j + 1] = m;
+        rank[j + 1] = r;
+    }
+    return n;
+}
+
+static int stack_attribute_modifiers_raw(const ItemStack *s, int slot, ItemAttrMod *out, int max);
+
+/* ItemStack.getAttributeModifiers(slot), in the order its HashMultimap iterates (the tooltip lists them that way and
+ * AbstractAttributeMap.applyAttributeModifiers applies them that way) */
+int stack_attribute_modifiers(const ItemStack *s, int slot, ItemAttrMod *out, int max) {
+    return multimap_order(out, stack_attribute_modifiers_raw(s, slot, out, max));
+}
+
 /* ItemStack.getAttributeModifiers(slot): the stack's "AttributeModifiers" list when present (entries with a Slot
  * other than this one, an empty Name, an Operation outside 0..2 or a zero UUID half are skipped), else
  * Item.getItemAttributeModifiers (ItemSword / ItemTool / ItemHoe in the main hand, ItemArmor in its own slot). */
-int stack_attribute_modifiers(const ItemStack *s, int slot, ItemAttrMod *out, int max) {
+static int stack_attribute_modifiers_raw(const ItemStack *s, int slot, ItemAttrMod *out, int max) {
     int n = 0;
     if (stack_empty(s)) return 0;
     const Nbt *list = s->tag ? nbt_get(s->tag, "AttributeModifiers") : NULL;
@@ -840,6 +1089,15 @@ int stack_attribute_modifiers(const ItemStack *s, int slot, ItemAttrMod *out, in
     }
     const Item *it = item_by_id(s->id);
     if (!it) return 0;
+    if (it->mod_handle > 0) {
+        /* Forge's ItemStack.getAttributeModifiers: the NBT list above, else Item.getAttributeModifiers(slot, stack) -
+         * a mod's sword its damage and speed, a mod's armour its armour and toughness, anything else it gives */
+        const ItemModHooks *h = mod_hooks(s);
+        if (h && h->attributes) {
+            int k = mod_attribute_modifiers(h, s, slot, out, max);
+            if (k >= 0) return k;
+        }
+    }
     int t = XI(it)->type;
     if (slot == 0 && t >= T_PICKAXE && t <= T_HOE) {
         attr_mod_put(out, &n, max, "generic.attackDamage", "CB3F55D3-645C-4F38-A497-9C13A33DB5CF", (double)it->attack_damage, 0);
@@ -912,6 +1170,8 @@ ItemStack stack_make(int id, int count, int damage) {
     s.damage = damage < 0 ? 0 : damage;
     s.tag = NULL;
     s.animations_to_go = 0;
+    static unsigned next_uid;   /* stacks are made on the client and the server threads */
+    s.uid = (unsigned)__sync_add_and_fetch(&next_uid, 1);
     return s;
 }
 
@@ -964,6 +1224,7 @@ int stack_can_merge(const ItemStack *a, const ItemStack *b) {
     return stack_tags_equal(a, b) && stack_is_stackable(a);
 }
 
+extern struct Nbt *(*g_stack_share_tag_hook)(const ItemStack *s);   /* net_protocol.c: the mod layer's stack capabilities */
 Nbt *stack_to_nbt(const ItemStack *s, const char *name) {
     Nbt *c = nbt_new(TAG_COMPOUND, name);
     const Item *it = item_by_id(s->id);
@@ -982,7 +1243,22 @@ Nbt *stack_to_nbt(const ItemStack *s, const char *name) {
         free(t->name);
         t->name = xstrdup("tag");
         t->type = TAG_COMPOUND;
-        nbt_add(c, t);
+        /* [luaent] Forge's ItemStack.writeToNBT: the stack's capabilities (CapabilityDispatcher.serializeNBT) are
+         * "ForgeCaps" beside "tag", not in it. The engine keeps them in the tag while the stack lives (so two stacks
+         * whose capabilities differ do not stack, as areCapsCompatible keeps them apart) and puts them back here. Only
+         * with the mod layer's stack capabilities in use (g_stack_share_tag_hook): vanilla's ItemStack writes its tag as
+         * it is. */
+        Nbt *caps = NULL;
+        for (int i = 0; g_stack_share_tag_hook && i < t->count; i++)
+            if (t->children[i]->name && !strcmp(t->children[i]->name, "ForgeCaps")) {
+                caps = t->children[i];
+                memmove(&t->children[i], &t->children[i + 1], sizeof t->children[0] * (size_t)(t->count - i - 1));
+                t->count--;
+                break;
+            }
+        if (t->count || !caps) nbt_add(c, t);
+        else nbt_free(t);
+        if (caps) nbt_add(c, caps);
     }
     return c;
 }
@@ -1001,6 +1277,14 @@ ItemStack stack_from_nbt(const Nbt *c) {
     if (r.damage < 0) r.damage = 0;
     const Nbt *tag = nbt_get(c, "tag");
     if (tag && tag->type == TAG_COMPOUND) r.tag = nbt_clone(tag);
+    /* [luaent] ItemStack(NBTTagCompound): capNBT = "ForgeCaps", deserialized into the stack's capabilities - kept in the
+     * tag here (stack_to_nbt); without the mod layer's stack capabilities, vanilla's, which never reads it */
+    const Nbt *caps = g_stack_share_tag_hook ? nbt_get(c, "ForgeCaps") : NULL;
+    if (caps && caps->type == TAG_COMPOUND && caps->count) {
+        if (!r.tag) r.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *old = (Nbt *)nbt_get(r.tag, "ForgeCaps");
+        if (!old) nbt_add(r.tag, nbt_clone(caps));
+    }
     return r;
 }
 
@@ -1064,7 +1348,11 @@ static const char *potion_base_name(const ItemStack *s) {
     size_t k = 0;
     const char *colon = strchr(n, ':');
     if (colon) {
-        if (colon - n != 9 || strncmp(n, "minecraft", 9)) return "empty";
+        if (colon - n != 9 || strncmp(n, "minecraft", 9)) {
+            /* a mod's PotionType (mods_reg.c): its baseName */
+            const ModPotionTypeDef *t = mods_reg_potion_type_by_name(n);
+            return t ? t->base : "empty";
+        }
         n = colon + 1;
     }
     for (; n[k] && k < sizeof low - 1; k++) low[k] = (char)(n[k] >= 'A' && n[k] <= 'Z' ? n[k] + 32 : n[k]);
@@ -1123,7 +1411,7 @@ char *item_display_name(const ItemStack *st, char *out, int len) {
     case 383: {  /* ItemMonsterPlacer: "Spawn" + " " + entity.<translation name>.name */
         const Nbt *et = st->tag ? nbt_get(st->tag, "EntityTag") : NULL;
         const char *eid = et && et->type == TAG_COMPOUND ? nbt_string(et, "id", NULL) : NULL;
-        const EntityType *t = eid ? entity_type_by_name(eid) : NULL;
+        const EntityType *t = eid ? entity_type_by_resource(eid) : NULL;   /* [player agent] getNamedIdFrom */
         char base[96];
         snprintf(base, sizeof base, "%s", i18n("item.monsterPlacer.name"));
         if (t && t->old_name) {
@@ -1260,6 +1548,14 @@ static void potion_tooltip(InfoLines *t, const ItemStack *st, float factor) {
         }
         amount = base * (double)(amp + 1);
         if (attr && nm < 16) { mods[nm].attr = attr; mods[nm].amount = amount; mods[nm].op = op; nm++; }
+        /* a Lua mod's potion: the modifiers it registered (Potion.getAttributeModifierMap), each times amp + 1 */
+        const ModPotionDef *mp = p >= EFF_COUNT || p == 0 ? mods_reg_potion_by_id(p) : NULL;
+        for (int k = 0; mp && k < mp->attr_count && nm < 16; k++) {
+            mods[nm].attr = attribute_name(mp->attrs[k].attr);
+            mods[nm].amount = mp->attrs[k].amount * (double)(amp + 1);
+            mods[nm].op = mp->attrs[k].op;
+            nm++;
+        }
         int k = snprintf(buf, sizeof buf, "%s", tr(potion_name(p)));
         if (amp > 0) k += snprintf(buf + k, sizeof buf - (size_t)k, " %s", trf(key, sizeof key, "potion.potency.%d", amp));
         if (sp[i].duration > 20) {
@@ -1394,7 +1690,8 @@ int item_use_duration(const ItemStack *s) {
     int action, duration;
     if (h && h->use_info && h->use_info(s, &action, &duration)) return duration;
     switch (item_use_action(s)) {
-    case 1: case 2: return 32;
+    case 1: { const Item *it = stack_item(s); return it ? item_eat_ticks(it) : 32; }
+    case 2: return 32;
     case 3: case 4: return 72000;
     default: return 0;
     }
@@ -1468,7 +1765,8 @@ int stack_can_harvest(const ItemStack *s, BState state) {
 }
 
 /* ------------------------------------------------------------------ damage */
-static JRandom g_item_rand;  /* Item.itemRand stand-in when no world is at hand */
+static JRandom g_item_rand;  /* attemptDamageItem's Random when no entity is given */
+double java_math_random(void);   /* entity.c: Math.random */
 
 static int enchant_level(const ItemStack *s, int ench_id) {
     const Nbt *l = s->tag ? nbt_get(s->tag, "ench") : NULL;
@@ -1482,10 +1780,12 @@ static int enchant_level(const ItemStack *s, int ench_id) {
 struct Player;
 void adv_trigger_item_durability_changed(struct Player *p, const ItemStack *item, int new_damage);   /* advancements.c */
 
+/* ItemStack.damageItem -> attemptDamageItem(amount, entityIn.getRNG(), player): the Unbreaking rolls come from the
+ * holder's own Random; a broken stack plays renderBrokenItemStack, shrinks by one and counts stat.breakItem */
 void stack_damage_item(ItemStack *s, int n, Entity *e) {
     if (e && e->kind == ENT_PLAYER && entity_is_creative(e)) return;
     if (!stack_is_damageable(s)) return;
-    JRandom *r = (e && e->world) ? &e->world->rand : &g_item_rand;
+    JRandom *r = e ? &e->rand : &g_item_rand;
     if (n > 0) {
         int lvl = enchant_level(s, 34), neg = 0;  /* unbreaking */
         const Item *it = item_by_id(s->id);
@@ -1501,28 +1801,48 @@ void stack_damage_item(ItemStack *s, int n, Entity *e) {
     if (s->damage > item_by_id(s->id)->max_damage) {
         if (e) living_render_broken_item(e, s);          /* EntityLivingBase.renderBrokenItemStack: sound + particles */
         s->count--;
+        if (e && e->player) stat_add_item(e->player, "stat.breakItem.", s->id, 1);   /* StatList.getObjectBreakStats */
         s->damage = 0;
     }
 }
 
+/* ItemStack.onBlockDestroyed -> Item.onBlockDestroyed: ItemTool wears by one on the server for a block of non-zero
+ * hardness, ItemSword by two on both sides, ItemShears by one on the server for any block; every other item
+ * (hoes, bows, flint and steel ...) is left alone. A Forge item's own onBlockDestroyed is not reached from here: a
+ * damageable one wears as an ItemTool does. When the item's method answers true, ItemStack.onBlockDestroyed counts
+ * stat.useItem for the player (EntityPlayerSP.addStat does nothing, so only the server's counts). */
 void stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *e) {
     const Item *it = stack_empty(s) ? NULL : item_by_id(s->id);
     if (!it) return;
     const Block *b = bs_block(state);
-    int t = XI(it)->type;
-    if (t == T_PICKAXE || t == T_AXE || t == T_SPADE || t == T_SWORD) {
-        if ((double)b->cls->block_hardness(b, state, w, x, y, z) != 0.0) stack_damage_item(s, t == T_SWORD ? 2 : 1, e);
+    int t = XI(it)->type, remote = w && w->is_remote, used = 0, id = s->id;
+    int hard = (double)b->cls->block_hardness(b, state, w, x, y, z) != 0.0;
+    if (t == T_PICKAXE || t == T_AXE || t == T_SPADE) {
+        if (!remote && hard) stack_damage_item(s, 1, e);
+        used = 1;
+    } else if (t == T_SWORD) {
+        if (hard) stack_damage_item(s, 2, e);
+        used = 1;
     } else if (t == T_SHEARS) {
-        stack_damage_item(s, 1, e);
+        if (!remote) stack_damage_item(s, 1, e);
+        used = b->material == &MAT_LEAVES || b->id == 30 || b->id == 31 || b->id == 106 || b->id == 132 || b->id == 35;
+    } else if (it->mod_handle > 0 && it->max_damage > 0) {
+        if (!remote && hard) stack_damage_item(s, 1, e);
     }
+    if (used && !remote && e && e->player) stat_add_item(e->player, "stat.useItem.", id, 1);
 }
 
+/* ItemStack.hitEntity -> Item.hitEntity: ItemTool wears by two, ItemSword and ItemHoe by one, and those answer true,
+ * which counts stat.useItem for the attacking player */
 void stack_hit_entity(ItemStack *s, Entity *attacker) {
     const Item *it = stack_empty(s) ? NULL : item_by_id(s->id);
     if (!it) return;
-    int t = XI(it)->type;
+    int t = XI(it)->type, id = s->id;
     if (t == T_PICKAXE || t == T_AXE || t == T_SPADE) stack_damage_item(s, 2, attacker);
     else if (t == T_SWORD || t == T_HOE) stack_damage_item(s, 1, attacker);
+    else return;
+    if (attacker && attacker->player && !(attacker->world && attacker->world->is_remote))
+        stat_add_item(attacker->player, "stat.useItem.", id, 1);
 }
 
 /* ------------------------------------------------------------------ use helpers */
@@ -1545,6 +1865,12 @@ static const struct { const char *place; float volume, pitch; } SOUND_TYPES[SOUN
  * placed block (and tilled field, lit fire, emptied bucket...) sound twice for the player who did it. */
 static void sound_at(World *w, int x, int y, int z, const char *snd, int cat, float vol, float pitch) {
     world_play_sound(w, g_user, x + 0.5, y + 0.5, z + 0.5, snd, cat, vol, pitch);
+}
+/* World.playSound(null, pos, ...): the uses that return SUCCESS on the client before doing anything (ItemEnderEye,
+ * ItemFireball, ItemBed) have no client prediction to hear, so the server's sound goes to everyone, the user too.
+ * Through sound_at they were silent for the player who used the item. */
+static void sound_at_all(World *w, int x, int y, int z, const char *snd, int cat, float vol, float pitch) {
+    world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, snd, cat, vol, pitch);
 }
 static void play_place(World *w, const Block *b, int x, int y, int z) {
     int st = (unsigned)b->sound < (unsigned)SOUND_COUNT ? (int)b->sound : SOUND_STONE;
@@ -1584,6 +1910,15 @@ static Facing facing_from_yaw(float yaw) { return HORIZONTAL[floor_i((double)yaw
 static const Block *block_or_null(int id) { return (id >= 0 && id < 4096) ? BLOCKS[id] : NULL; }
 
 /* ------------------------------------------------------------------ ItemBlock family */
+struct Player;
+void adv_trigger_placed_block(struct Player *p, int x, int y, int z, const ItemStack *item);   /* advancements.c */
+/* CriteriaTriggers.PLACED_BLOCK.trigger for an EntityPlayerMP, where each item class fires it (ItemBlock,
+ * ItemBlockSpecial, ItemSlab, ItemSnow, ItemBed, ItemSign, ItemBanner, ItemSkull, ItemSeeds, ItemRedstone,
+ * ItemFlintAndSteel, ItemBucket, ItemLilyPad - not doors, cocoa beans, eyes of ender or carrots) */
+static void placed_block(Entity *p, World *w, int x, int y, int z, const ItemStack *st) {
+    if (w && !w->is_remote && p && p->player) adv_trigger_placed_block(p->player, x, y, z, st);
+}
+
 static int use_itemblock(const Item *it, Entity *p, World *w, int x, int y, int z, int hand, Facing face, float hx, float hy, float hz) {
     const Block *b = it->block;
     if (!b) return 0;
@@ -1597,6 +1932,7 @@ static int use_itemblock(const Item *it, Entity *p, World *w, int x, int y, int 
         if (BS_ID(s) == b->id) {
             tile_entity_apply_item(w, x, y, z, p, st, 0);
             b->cls->on_placed_by(b, w, x, y, z, s, p, st);
+            placed_block(p, w, x, y, z, st);
         }
         play_place(w, b, x, y, z);
         shrink(st, 1);
@@ -1621,6 +1957,7 @@ static void slab_place_double(Entity *p, ItemStack *st, World *w, int x, int y, 
     if (no_entity_collision(w, db, ds, x, y, z, &has_box) && has_box && world_set_state(w, x, y, z, ds, 11)) {
         play_place(w, db, x, y, z);
         shrink(st, 1);
+        placed_block(p, w, x, y, z, st);   /* ItemSlab: after the shrink */
     }
 }
 
@@ -1665,6 +2002,7 @@ static int use_snow(const Item *it, Entity *p, World *w, int x, int y, int z, in
             int has_box;
             if (no_entity_collision(w, b, ns, px, py, pz, &has_box) && has_box && world_set_state(w, px, py, pz, ns, 10)) {
                 play_place(w, b, px, py, pz);
+                placed_block(p, w, x, y, z, st);   /* ItemSnow passes the clicked position */
                 shrink(st, 1);
                 return 1;
             }
@@ -1706,6 +2044,7 @@ static int use_special(const Item *it, Entity *p, World *w, int x, int y, int z,
     if (BS_ID(s) == b->id) {
         tile_entity_apply_item(w, x, y, z, p, st, 0);
         b->cls->on_placed_by(b, w, x, y, z, s, p, st);
+        placed_block(p, w, x, y, z, st);
     }
     play_place(w, b, x, y, z);
     shrink(st, 1);
@@ -1774,11 +2113,15 @@ static int use_bed(Entity *p, World *w, int x, int y, int z, Facing face) {
     s = bs_with(s, &PROP_HFACING, (int)f - 2);
     world_set_state(w, x, y, z, bs_with(s, &PROP_BED_PART, 1), 10);
     world_set_state(w, x2, y, z2, bs_with(s, &PROP_BED_PART, 0), 10);
-    play_place(w, bed, x, y, z);
+    {   /* ItemBed: playSound(null, ...) - see sound_at_all */
+        int bs = (unsigned)bed->sound < (unsigned)SOUND_COUNT ? (int)bed->sound : SOUND_STONE;
+        sound_at_all(w, x, y, z, SOUND_TYPES[bs].place, CAT_BLOCKS, (SOUND_TYPES[bs].volume + 1.0f) / 2.0f, SOUND_TYPES[bs].pitch * 0.8f);
+    }
     tile_entity_apply_item(w, x2, y, z2, p, st, 0);
     tile_entity_apply_item(w, x, y, z, p, st, 0);
     world_notify_neighbors(w, x, y, z, here, 0);
     world_notify_neighbors(w, x2, y, z2, other, 0);
+    placed_block(p, w, x, y, z, st);
     shrink(st, 1);
     return 1;
 }
@@ -1803,6 +2146,7 @@ static int use_sign_like(Entity *p, World *w, int x, int y, int z, Facing face, 
     }
     int applied = tile_entity_apply_item(w, x, y, z, p, st, 0);
     if (is_sign && !applied) player_open_sign_editor(p, x, y, z);
+    placed_block(p, w, x, y, z, st);
     shrink(st, 1);
     return 1;
 }
@@ -1823,6 +2167,7 @@ static int use_skull(Entity *p, World *w, int x, int y, int z, Facing face) {
     int rot = face == FACE_UP ? floor_i((double)(p->rotationYaw * 16.0f / 360.0f) + 0.5) & 15 : 0;
     tile_entity_apply_item(w, x, y, z, p, st, rot);
     block_skull_check_wither_spawn(w, x, y, z);
+    placed_block(p, w, x, y, z, st);
     shrink(st, 1);
     return 1;
 }
@@ -1833,6 +2178,7 @@ static int use_seeds(const Item *it, Entity *p, World *w, int x, int y, int z, F
     if (!crop || face != FACE_UP || !can_edit_at(p, x, y + 1, z, face) || BS_ID(world_get_state(w, x, y, z)) != XI(it)->arg2 || !world_is_air(w, x, y + 1, z))
         return -1;
     world_set_state(w, x, y + 1, z, crop->default_state, flags);
+    if (XI(it)->type == T_SEEDS) placed_block(p, w, x, y + 1, z, held());   /* ItemSeeds; ItemSeedFood has no trigger */
     shrink(held(), 1);
     return 1;
 }
@@ -1847,6 +2193,10 @@ static void hoe_till(Entity *p, World *w, int x, int y, int z, BState s) {
 
 static int use_hoe(Entity *p, World *w, int x, int y, int z, Facing face) {
     if (!can_edit_at(p, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face], face)) return -1;
+    /* ForgeEventFactory.onHoeUse: UseHoeEvent - cancelled is FAIL; ALLOW (the mod tilled it) wears the hoe, SUCCESS */
+    int hook = mods_event_use_hoe(p, x, y, z, held());
+    if (hook < 0) return -1;
+    if (hook > 0) { stack_damage_item(held(), 1, p); return 1; }
     BState s = world_get_state(w, x, y, z);
     int id = BS_ID(s);
     const Block *farmland = block_or_null(60);
@@ -1889,6 +2239,7 @@ static int use_flint(Entity *p, World *w, int x, int y, int z, Facing face) {
         sound_at(w, x, y, z, "item.flintandsteel.use", CAT_BLOCKS, 1.0f, pitch);
         ignite(w, x, y, z, 11);
     }
+    placed_block(p, w, x, y, z, held());   /* whether or not fire was set */
     stack_damage_item(held(), 1, p);
     return 1;
 }
@@ -1899,7 +2250,7 @@ static int use_fireball(Entity *p, World *w, int x, int y, int z, Facing face) {
     if (!can_edit_at(p, x, y, z, face)) return -1;
     if (blk_material(world_get_state(w, x, y, z)) == &MAT_AIR) {
         float a = jr_next_float(&w->rand), b = jr_next_float(&w->rand);
-        sound_at(w, x, y, z, "item.firecharge.use", CAT_BLOCKS, 1.0f, (a - b) * 0.2f + 1.0f);
+        sound_at_all(w, x, y, z, "item.firecharge.use", CAT_BLOCKS, 1.0f, (a - b) * 0.2f + 1.0f);
         ignite(w, x, y, z, 3);
     }
     if (!entity_is_creative(p)) shrink(held(), 1);
@@ -1912,6 +2263,7 @@ static int use_redstone(Entity *p, World *w, int x, int y, int z, Facing face) {
     if (!replaceable_at(w, x, y, z)) { x += FACE_DX[face]; y += FACE_DY[face]; z += FACE_DZ[face]; }
     if (!(can_edit_at(p, x, y, z, face) && may_place(w, blk_at(w, x, y, z), x, y, z, 0, face) && wire->cls->can_place_at(wire, w, x, y, z))) return -1;
     world_set_state(w, x, y, z, wire->default_state, 3);
+    placed_block(p, w, x, y, z, held());
     shrink(held(), 1);
     return 1;
 }
@@ -1923,6 +2275,7 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
     if (dd == 15) {  /* white: bone meal */
         /* Forge's ItemDye.applyBonemeal begins with BonemealEvent: cancelled, nothing; allowed, the meal is used */
         int ev = g_forge_bonemeal_hook ? g_forge_bonemeal_hook(w, p, x, y, z, 0) : 0;
+        if (ev == 0) ev = mods_event_bonemeal(w, p, x, y, z, world_get_state(w, x, y, z));   /* the Lua mods' */
         if (ev < 0) return 0;
         if (ev > 0) {
             if (!w->is_remote) {
@@ -1959,6 +2312,13 @@ static int use_dye(Entity *p, World *w, int x, int y, int z, Facing face, float 
 }
 
 int block_end_portal_try_create(World *w, int x, int y, int z);   /* block_patterns.c: BlockPattern portalShape */
+/* Item.itemRand: the static Random the items share (new Random(), seeded once) - never a World's */
+static JRandom *item_rand(void) {
+    static JRandom r;
+    static int seeded;
+    if (!seeded) { jr_seed(&r, (int64_t)time(NULL) * 0x5DEECE66DLL + 11); seeded = 1; }
+    return &r;
+}
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* blocks_redstone.c */
 
 static int use_ender_eye(Entity *p, World *w, int x, int y, int z, Facing face) {
@@ -1969,13 +2329,15 @@ static int use_ender_eye(Entity *p, World *w, int x, int y, int z, Facing face) 
     world_set_state(w, x, y, z, block_state_from_legacy(120, meta_of(s) | 4), 2);
     world_update_comparator_output(w, x, y, z, bs_block(s));   /* World.updateComparatorOutputLevel */
     shrink(st, 1);
+    /* the smoke comes from Item.itemRand and goes to World.spawnParticle - on this server world it shows nothing
+     * (ServerWorldEventHandler), and the client returned SUCCESS above without making any */
     for (int i = 0; i < 16; i++) {
-        double px = (float)x + (5.0f + jr_next_float(&w->rand) * 6.0f) / 16.0f;
+        double px = (float)x + (5.0f + jr_next_float(item_rand()) * 6.0f) / 16.0f;
         double py = (float)y + 0.8125f;
-        double pz = (float)z + (5.0f + jr_next_float(&w->rand) * 6.0f) / 16.0f;
+        double pz = (float)z + (5.0f + jr_next_float(item_rand()) * 6.0f) / 16.0f;
         world_spawn_particle(w, PARTICLE_SMOKE_NORMAL, px, py, pz, 0.0, 0.0, 0.0, 0);
     }
-    sound_at(w, x, y, z, "block.end_portal_frame.fill", CAT_BLOCKS, 1.0f, 1.0f);
+    sound_at_all(w, x, y, z, "block.end_portal_frame.fill", CAT_BLOCKS, 1.0f, 1.0f);
     block_end_portal_try_create(w, x, y, z);
     return 1;
 }
@@ -2001,6 +2363,12 @@ static int ic_on_item_use(const Item *it, Entity *p, World *w, int x, int y, int
     /* a Forge item, its ItemBlocks included, is used by its own Item.onItemUse (the block's subtype, its facing,
      * its tile entity's data are the mod's to decide) */
     if (it->mod_handle > 0) return mods_item_use_on_block(it, p, w, x, y, z, hand, (int)face, hx, hy, hz);
+    if (XI(it)->lua_use) {
+        /* a Lua item of a kind (a hoe, a food) with its own on_use_block: the mod's override answers first, and a
+         * PASS leaves it to the kind's own use, as a subclass's super.onItemUse would */
+        int r = mods_item_use_on_block(it, p, w, x, y, z, hand, (int)face, hx, hy, hz);
+        if (r != 0) return r;
+    }
     switch (XI(it)->type) {
     case T_BLOCK: case T_MULTI: case T_CLOTH: case T_COLORED: case T_LEAVES: case T_PISTON: case T_ANVIL:
     case T_LILYPAD: case T_SHULKER:
@@ -2083,8 +2451,9 @@ static int bucket_place(const Item *it, World *w, int x, int y, int z) {
     if (w->dimension == -1 && XI(it)->arg == 8) {
         float a = jr_next_float(&w->rand), b = jr_next_float(&w->rand);
         sound_at(w, x, y, z, "block.fire.extinguish", CAT_BLOCKS, 0.5f, 2.6f + (a - b) * 0.8f);
+        /* Math.random, not World.rand; both sides run this, and only the client's world draws the smoke */
         for (int i = 0; i < 8; i++) {
-            double px = x + jr_next_double(&w->rand), py = y + jr_next_double(&w->rand), pz = z + jr_next_double(&w->rand);
+            double px = x + java_math_random(), py = y + java_math_random(), pz = z + java_math_random();
             world_spawn_particle(w, PARTICLE_SMOKE_LARGE, px, py, pz, 0.0, 0.0, 0.0, 0);
         }
     } else {
@@ -2115,12 +2484,20 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
         default: break;
         }
     }
+    {
+        /* the Lua mods' FillBucketEvent */
+        ItemStack filled = stack_make(0, 0, 0);
+        int r = mods_event_fill_bucket(p, st, h.type == HIT_BLOCK ? 1 : h.type == HIT_ENTITY ? 2 : 0, h.x, h.y, h.z, &filled);
+        if (r < 0) return -1;
+        if (r > 0) { convert_held(w, p, st, filled, 1); return 1; }
+    }
     if (h.type != HIT_BLOCK) return 0;
     if (!world_border_allows(w, h.x, h.z)) return -1;          /* World.isBlockModifiable: FAIL */
     if (empty) {
         if (!can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face)) return -1;
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER)) {
             world_set_state(w, h.x, h.y, h.z, BS_AIR, 11);
+            stat_use_item(p, it->id);   /* the empty bucket's use, before fillBucket */
             world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bucket.fill", CAT_PLAYERS, 1.0f, 1.0f);
             convert_held(w, p, st, stack_make(326, 1, 0), 1);
             return 1;
@@ -2128,6 +2505,7 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
         if (liquid_source_at(w, h.x, h.y, h.z, &MAT_LAVA)) {
             world_play_sound(w, p, p->posX, p->posY, p->posZ, "item.bucket.fill_lava", CAT_PLAYERS, 1.0f, 1.0f);
             world_set_state(w, h.x, h.y, h.z, BS_AIR, 11);
+            stat_use_item(p, it->id);
             convert_held(w, p, st, stack_make(327, 1, 0), 1);
             return 1;
         }
@@ -2137,6 +2515,8 @@ static int rc_bucket(const Item *it, World *w, Entity *p, int hand) {
     if (!(replaceable_at(w, x, y, z) && h.face == FACE_UP)) { x += FACE_DX[h.face]; y += FACE_DY[h.face]; z += FACE_DZ[h.face]; }
     if (!can_edit_at(p, x, y, z, h.face)) return -1;
     if (bucket_place(it, w, x, y, z)) {
+        placed_block(p, w, x, y, z, st);
+        stat_use_item(p, it->id);   /* the full bucket's use */
         if (!entity_is_creative(p)) replace_held(st, stack_make(325, 1, 0));
         return 1;
     }
@@ -2152,7 +2532,9 @@ static int rc_lilypad(const Item *it, World *w, Entity *p, int hand) {
         !can_edit_at(p, h.x + FACE_DX[h.face], h.y + FACE_DY[h.face], h.z + FACE_DZ[h.face], h.face) || !lily) return -1;
     if (liquid_source_at(w, h.x, h.y, h.z, &MAT_WATER) && world_is_air(w, h.x, h.y + 1, h.z)) {
         world_set_state(w, h.x, h.y + 1, h.z, lily->default_state, 11);
+        placed_block(p, w, h.x, h.y + 1, h.z, st);
         if (!entity_is_creative(p)) shrink(st, 1);
+        stat_use_item(p, it->id);
         sound_at(w, h.x, h.y, h.z, "block.waterlily.place", CAT_BLOCKS, 1.0f, 1.0f);
         return 1;
     }
@@ -2169,6 +2551,7 @@ static int rc_bottle(World *w, Entity *p) {
     ItemStack n = stack_make(373, 1, 0);
     n.tag = nbt_new(TAG_COMPOUND, "tag");
     nbt_set_string(n.tag, "Potion", "minecraft:water");
+    stat_use_item(p, 374);   /* ItemGlassBottle.turnBottleIntoItem counts the bottle's use */
     convert_held(w, p, held(), n, 0);
     return 1;
 }
@@ -2217,6 +2600,8 @@ static int rc_carrot_on_a_stick(Entity *p) {
             return 1;
         }
     }
+    /* not boosting: the stick's use is counted (and PASS answered) - the boost itself counts nothing */
+    if (!p->world->is_remote) stat_use_item(p, 398);
     return 0;
 }
 
@@ -2238,6 +2623,7 @@ static int rc_knowledge_book(Entity *p) {
             if (!crafting_recipe_exists(name)) { log_warn("Invalid recipe: %s", name); r = -1; }
         }
         for (int i = 0; r > 0 && p->player && i < list->count; i++) adv_trigger_recipe_unlocked(p->player, list->children[i]->str);
+        if (r > 0) stat_use_item(p, 453);   /* after unlockRecipes, on the server only (stat_use_item) */
     } else {
         log_warn("Tag not valid: knowledge book without Recipes");
     }
@@ -2247,6 +2633,10 @@ static int rc_knowledge_book(Entity *p) {
 
 static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
     if (it->mod_handle > 0) return mods_item_right_click(it, w, p, hand);
+    if (XI(it)->lua_use) {
+        int r = mods_item_right_click(it, w, p, hand);     /* a Lua item's on_use before its kind's (see above) */
+        if (r != 0) return r;
+    }
     int t = XI(it)->type;
     if (IS_FOOD(t)) {
         if (player_can_eat(p, XI(it)->always_edible)) { player_set_active_hand(p, hand); return 1; }
@@ -2259,9 +2649,15 @@ static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
     case T_BUCKET: return rc_bucket(it, w, p, hand);
     case T_LILYPAD: return rc_lilypad(it, w, p, hand);
     case T_BOTTLE: return rc_bottle(w, p);
-    case T_BOW:
-        if (entity_is_creative(p) || (p->player && player_has_ammo(p->player))) { player_set_active_hand(p, hand); return 1; }
+    case T_BOW: {
+        int ammo = entity_is_creative(p) || (p->player && player_has_ammo(p->player));
+        /* ForgeEventFactory.onArrowNock: an ArrowNockEvent's action, when a listener set one, is the answer */
+        int nock = mods_event_arrow_nock(p, held(), hand, ammo);
+        if (nock > 0) { player_set_active_hand(p, hand); return 1; }
+        if (nock < 0) return -1;
+        if (ammo) { player_set_active_hand(p, hand); return 1; }
         return -1;
+    }
     case T_SHIELD: case T_MILK: case T_POTION:
         player_set_active_hand(p, hand);
         return 1;
@@ -2270,8 +2666,11 @@ static int ic_right_click_impl(const Item *it, World *w, Entity *p, int hand) {
         RayHit h = player_ray_trace_liquid(p, 0);
         if (h.type == HIT_BLOCK && BS_ID(world_get_state(w, h.x, h.y, h.z)) == 120) return 0;
         player_set_active_hand(p, hand);
-        /* locates the nearest stronghold and sends an EntityEnderEye towards it */
-        if (!w->is_remote && ender_eye_launch(w, p) && !entity_is_creative(p)) shrink(held(), 1);
+        /* locates the nearest stronghold and sends an EntityEnderEye towards it; only a launched eye counts */
+        if (!w->is_remote && ender_eye_launch(w, p)) {
+            if (!entity_is_creative(p)) shrink(held(), 1);
+            stat_use_item(p, it->id);
+        }
         return 1;
     }
     case T_MOD: return mods_item_right_click(it, w, p, hand);

@@ -35,6 +35,12 @@
 #                        so this is the form to use when the layer is required, or to rebuild the Java half
 #                        after changing it. Needs a JDK for jni.h and for javac; see docs/manual/ch/19-forge.tex
 #                        for what the layer does and, more to the point, what it does not do.
+#   make release         the same client built for speed: -O3 and link-time optimisation (RELEASE_CFLAGS below).
+#                        The results are the same as a plain build's - nothing in it relaxes floating point -
+#                        only sooner: see "release and profile-guided builds" below and the manual's ch. 16
+#   make pgo             release plus profile-guided optimisation: builds an instrumented client, plays
+#                        tests/scripts/pgo.txt in it off-screen, and builds again from the profile it wrote.
+#                        Needs clang with llvm-profdata, or gcc; and a display for the training run
 #   make drm             build/slopcraft-drm: Linux or OpenBSD on a bare console - DRM/KMS mode setting,
 #                        no X server and no terminal; hardware through GBM + EGL when Mesa is installed
 #                        and software through gl_soft.c on DRM dumb buffers when it is not (see below)
@@ -74,6 +80,12 @@
 # are built on zlib, OpenSSL/LibreSSL, libpng and libogg/libvorbis. All four are required and none of them is
 # vendored: the REQUIRE fragment below looks for them and stops the build with instructions when one is missing.
 # On Windows "make deps" fetches and builds them into tools/deps/{include,lib} once, and the build looks there.
+#
+# Two more are optional and only make it faster - the "optimized third-party libraries" of docs/DESIGN.md:
+# libdeflate (every inflate, and the network's deflate) and libspng on zlib-ng (PNG decoding). "make fastlibs"
+# builds them from the sources under tools/deps/src into build/deps; the REQUIRE fragment looks there and nowhere
+# else, and a tree without build/deps builds exactly as before. See the FASTLIBS notes below and docs/manual
+# ch. 16 for what each one measured (and why mimalloc, measured beside them, is not among them).
 #
 # LuaJIT is a fifth, and the only optional one: it is the runtime behind the Lua modding API (src/mods.c, and
 # chapter 19 of the manual). When the probe finds it the build defines SC_HAVE_LUA and mods load; when it does
@@ -119,10 +131,11 @@ TLS_OBJ = src/tls/net_tls.o
 #   make openbsd LDEXTRA=-Wl,-z,nobtcfi
 #
 # which sets OpenBSD's PT_OPENBSD_NOBTCFI program header and turns branch-target control-flow integrity off for the
-# whole process - IBT on amd64, BTI on arm64. It is the last resort for a LuaJIT with no landing pads in it, and it
-# is deliberately not automatic: it gives up a hardening feature for every library in the client, not just LuaJIT,
-# and the client already detects that fault at run time and keeps going without mods. Read the BTCFI section of
-# docs/manual/ch/02-building.tex before using it. Nothing else here sets it, and on every other system it is empty.
+# whole process - IBT on amd64, BTI on arm64. It is the last resort for a LuaJIT with no landing pads in it. The
+# search for LuaJIT below adds it by itself on OpenBSD when, and only when, the LuaJIT it found dies when run
+# without it (tools/gen/luacheck.sh), because with such a LuaJIT no Lua mod can run at all; it says so when it
+# does, and "pkg_add -u luajit" (a LuaJIT with landing pads) makes it unnecessary. Read the BTCFI section of
+# docs/manual/ch/02-building.tex. LIBLIBS given on the command line skips that search, and with it this choice.
 LDEXTRA =
 
 # Windows only: the resource object carrying the executable's icon. Empty by default, so nothing below that builds
@@ -158,6 +171,7 @@ OBJS = \
 	src/combat.o \
 	src/commands.o \
 	src/compress.o \
+	src/cpu.o \
 	src/crafting.o \
 	src/datafix.o \
 	src/dimension.o \
@@ -186,6 +200,7 @@ OBJS = \
 	src/glue.o \
 	src/gui.o \
 	src/gui_advancements.o \
+	src/gui_bidi.o \
 	src/gui_book.o \
 	src/gui_chat.o \
 	src/gui_command.o \
@@ -202,7 +217,10 @@ OBJS = \
 	src/gui_resourcepacks.o \
 	src/gui_sign.o \
 	src/gui_spectator.o \
+	src/gui_splash.o \
 	src/gui_subtitle.o \
+	src/gui_ultrafps.o \
+	src/gui_sysinfo.o \
 	src/item.o \
 	src/item_models.o \
 	src/item_props.o \
@@ -219,17 +237,23 @@ OBJS = \
 	src/mobs_passive2.o \
 	src/mod_lua.o \
 	src/mod_lua_ext.o \
+	src/mod_lua_ent.o \
+	src/mod_lua_mob.o \
+	src/mod_lua_reg.o \
 	src/mods.o \
 	src/mods_net.o \
 	src/mods_tiles.o \
+	src/mods_blocks.o \
 	src/mods_models.o \
 	src/mods_draw.o \
+	src/mods_reg.o \
 	src/model.o \
 	src/model_entity.o \
 	src/model_entity_hostile.o \
 	src/model_entity_misc.o \
 	src/model_entity_passive.o \
 	src/model_entity_tile.o \
+	src/narrator.o \
 	src/nbt.o \
 	src/net_client.o \
 	src/net_crypto.o \
@@ -238,6 +262,8 @@ OBJS = \
 	src/net_http.o \
 	src/net_lan.o \
 	src/net_play.o \
+	src/net_fml.o \
+	src/server_fml.o \
 	src/net_protocol.o \
 	src/net_socket.o \
 	src/options.o \
@@ -253,6 +279,7 @@ OBJS = \
 	src/render_chunks.o \
 	src/render_colors.o \
 	src/render_entities.o \
+	src/render_gl.o \
 	src/render_glint.o \
 	src/render_map.o \
 	src/render_misc.o \
@@ -261,6 +288,8 @@ OBJS = \
 	src/render_mobs_passive.o \
 	src/render_player.o \
 	src/render_post.o \
+	src/render_shader.o \
+	src/render_terrain_glsl.o \
 	src/render_tile.o \
 	src/render_util.o \
 	src/render_world.o \
@@ -280,6 +309,7 @@ OBJS = \
 	src/server_send.o \
 	src/server_track.o \
 	src/server_window.o \
+	src/skins.o \
 	src/sound.o \
 	src/soundtype.o \
 	src/spawner.o \
@@ -290,6 +320,7 @@ OBJS = \
 	src/tileentity.o \
 	src/treegen.o \
 	src/tutorial.o \
+	src/ultrafps.o \
 	src/util.o \
 	src/village.o \
 	src/vorbis.o \
@@ -325,7 +356,10 @@ HDRS = \
 	src/headless/GL/gl.h \
 	src/soft/GL/gl.h \
 	src/gui.h \
+	src/gui_bidi_tables.h \
 	src/gui_container.h \
+	src/gui_dateformats.h \
+	src/gui_idna_tables.h \
 	src/gui_enchant.h \
 	src/gui_screens.h \
 	src/item.h \
@@ -333,6 +367,7 @@ HDRS = \
 	src/mathx.h \
 	src/mod_lua_internal.h \
 	src/mods.h \
+	src/mods_reg.h \
 	src/model.h \
 	src/model_entity.h \
 	src/model_entity_hostile.h \
@@ -346,10 +381,12 @@ HDRS = \
 	src/player.h \
 	src/profiler.h \
 	src/render.h \
+	src/render_gl.h \
 	src/render_mobs.h \
 	src/render_tile.h \
 	src/render_world.h \
 	src/sandbox.h \
+	src/sc_thread.h \
 	src/scoreboard.h \
 	src/server.h \
 	src/server_internal.h \
@@ -357,10 +394,12 @@ HDRS = \
 	src/stats.h \
 	src/textures.h \
 	src/tile_tick.h \
+	src/ultrafps.h \
 	src/util.h \
 	src/village.h \
 	src/vorbis.h \
-	src/world.h
+	src/world.h \
+	src/world_javamaps.inc
 
 # --- the shell fragments the platform targets share -----------------------------------------------------------
 # POSIX make has no conditionals and no functions, but a macro is plain text and a recipe is plain shell, so what
@@ -406,6 +445,12 @@ JOBS = jobs=`(nproc || getconf _NPROCESSORS_ONLN || sysctl -n hw.ncpuonline || s
 #
 # What was linked is printed once per build, and goes into the build/.mode stamp below, so changing the answer
 # rebuilds the tree rather than linking objects compiled against two different sets of headers.
+#
+# FASTLIBS: after the required five, the two optional speed libraries are looked for in build/deps (only there:
+# "make fastlibs" puts them there, built the way their probe expects - libspng against zlib-ng) and each one that
+# compiles and links adds -DSC_HAVE_<NAME> to the flags and its library to the link. Their link flags are also
+# written to build/.fastlibs, because a test that links the tree's objects (tests/test_*.c) needs them when the
+# objects were built with them: the tests' build lines add `cat build/.fastlibs`, which is empty when there are none.
 REQUIRE = libflags=''; liblibs=''; missing=''; \
 	try_lib() { \
 	  printf '\043include <%s>\nint main(void){%s}\n' "$$1" "$$2" > build/.probe.c; \
@@ -414,7 +459,7 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	mkdir -p build; \
 	if [ -n '$(LIBFLAGS)$(LIBLIBS)' ]; then \
 	  libflags='$(LIBFLAGS)'; liblibs='$(LIBLIBS)'; \
-	  echo "make: system libraries: as given on the command line" >&2; \
+	  echo "make: system libraries: as given on the command line" >&2; : > build/.fastlibs; \
 	else \
 	  pc=''; \
 	  for c in pkg-config pkgconf; do \
@@ -454,6 +499,10 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	      IFS=';'; \
 	    done; \
 	    IFS=$$saveifs; \
+	    if [ -n "$$ok" ] && [ -n "$$opt" ]; then \
+	      lc=`sh tools/gen/luacheck.sh "$$probe_cc $$probe_flags $$cf" "$$dep_ldflags $$ok"`; \
+	      case "$$lc" in nolua) ok=''; pkg='one that runs here: see above' ;; ?*) ok="$$ok $$lc" ;; esac; \
+	    fi; \
 	    if [ -n "$$ok" ]; then \
 	      case " $$libflags " in *" $$cf "*) ;; *) libflags="$$libflags $$cf" ;; esac; \
 	      liblibs="$$liblibs $$ok"; \
@@ -467,6 +516,15 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 	    rm -f build/.probe.c build/.probe build/.probe.exe; \
 	  done; \
 	  liblibs="$$dep_ldflags$$liblibs"; \
+	  fast=''; \
+	  [ ! -d build/deps/lib ] || for f in LIBDEFLATE:libdeflate.h:-ldeflate SPNG:spng.h:-lspng,-lz-ng; do \
+	    l=`echo "$$f" | cut -d: -f3 | tr , ' '`; h=`echo "$$f" | cut -d: -f2`; \
+	    try_lib "$$h" 'return 0;' -Ibuild/deps/include "-Lbuild/deps/lib $$l" && fast="$$fast $$l" && \
+	      libflags="$$libflags -DSC_HAVE_$${f%%:*}"; \
+	    rm -f build/.probe.c build/.probe build/.probe.exe; \
+	  done; \
+	  [ -z "$$fast" ] || { libflags="$$libflags -Ibuild/deps/include"; fast="-Lbuild/deps/lib$$fast"; }; \
+	  [ -z "$$fast" ] || liblibs="$$fast $$liblibs"; echo "$$fast" > build/.fastlibs; \
 	fi; \
 	if [ -n "$$missing" ]; then \
 	  echo "" >&2; \
@@ -502,10 +560,15 @@ REQUIRE = libflags=''; liblibs=''; missing=''; \
 # that is already there.
 #
 # The probe itself is tools/gen/forge.sh, which explains why it is a file; what comes back is $forge_obj and
-# $forge_flags. Expand this after REQUIRE and pass both on to "exe".
-FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; \
+# $forge_flags. Expand this after REQUIRE and pass both on to "exe", with $forge_ld added to LDEXTRA: on OpenBSD,
+# the link flags of a client with the JVM inside it (tools/gen/jvmlink.sh, as "make forge" links it), and the
+# client removed so that it is linked again with them - the link rule depends on the objects only. Empty elsewhere,
+# when the layer is not in, and when the caller named the layer's objects itself ("make forge" links its own).
+FORGE_PROBE = forge_obj='$(FORGE_OBJ)'; forge_flags='$(FORGE_FLAGS)'; forge_ld=; \
 	if [ -z "$$forge_obj$$forge_flags" ]; then \
 	  eval "`sh tools/gen/forge.sh '$(MAKE)'`"; \
+	  [ -z "$$forge_obj" ] || forge_ld=`sh tools/gen/jvmlink.sh '$(CC)' '$(EXE)'`; \
+	  [ -z "$$forge_ld" ] || rm -f '$(EXE)'; \
 	fi
 
 # Objects are built beside their sources, so there is exactly one src/world.o for the whole tree - but the headless
@@ -549,7 +612,7 @@ UNIX_BUILD = probe_cc='$(CC)'; probe_flags="$$os_flags $$os_libs"; dep_cflags=''
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
 	$(MAKE) $$jobs CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
 	  PLATFORM_LIBS="$$libs $$liblibs" OSFLAGS="$$osf $$libflags" EXE='$(EXE)' \
-	  FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags" exe
+	  FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags" LDEXTRA='$(LDEXTRA) '"$$forge_ld" exe
 
 # --- the default target: detect, then re-run make on one of the platform targets ------------------------------
 
@@ -760,6 +823,10 @@ server-check: server
 # cell, U+2580), the keyboard and the mouse come from stdin, and the terminal is restored on the way out
 # including on a signal. -DSC_TTY turns on the --tty-mode, --tty-size and --tty-render options in game.c.
 #
+# Under X, the keyboard's real state comes from libX11, which src/platform_tty.c dlopens at run time rather than
+# linking (a terminal build must run where there is no X at all). dlopen is in libc on the BSDs and on glibc 2.34
+# and later; older glibc keeps it in libdl, so a Linux link adds -ldl, which on a newer glibc is an empty stub.
+#
 # Where that framebuffer comes from is decided HERE, not at run time, because src/gl_soft.c and libGL define the
 # same symbols and a binary links one or the other. EGL is preferred, and the probe below is the REQUIRE
 # fragment's try_lib, the same compile-and-link test the required libraries get:
@@ -821,6 +888,7 @@ tty:
 	  alsa)  audio_obj=src/audio_alsa.o;  audio_lib='-lasound -lm -lpthread' ;; \
 	  sndio) audio_obj=src/audio_sndio.o; audio_lib='-lsndio -lm -lpthread' ;; \
 	esac; \
+	dl_lib=; [ "`uname -s`" != Linux ] || dl_lib=-ldl; \
 	mkdir -p build; \
 	tryg() { \
 	  printf '\043include <%s>\nint main(void){%s}\n' "$$1" "$$2" > build/.probe.c; \
@@ -854,7 +922,7 @@ tty:
 	fi; \
 	pobj='$(PLATFORM_OBJ)'; [ -n "$$pobj" ] || pobj="src/platform_tty.o $$gobj"; \
 	aobj='$(AUDIO_OBJ)'; [ -n "$$aobj" ] || aobj="$$audio_obj"; \
-	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$gl_libs $$audio_lib"; \
+	libs='$(PLATFORM_LIBS)'; [ -n "$$libs" ] || libs="$$gl_libs $$audio_lib $$dl_lib"; \
 	osf='$(OSFLAGS)'; [ -n "$$osf" ] || osf="$$os_flags"; \
 	$(MAKE) $$jobs CC="$$compiler" CFLAGS='$(CFLAGS)' PLATFORM_OBJ="$$pobj" AUDIO_OBJ="$$aobj" \
 	  PLATFORM_LIBS="$$libs" OSFLAGS="$$osf" EXE="$$out" TTY_MODE="$$mode" TTY_HFLAGS="$$hflags" tty-link
@@ -873,9 +941,11 @@ tty-link:
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) dep_cflags='-Itools/deps/include'; dep_ldflags='-Ltools/deps/lib' ;; \
 	esac; \
 	$(REQUIRE); \
+	$(FORGE_PROBE); \
 	mode='$(TTY_MODE)'"$$libflags"; $(MODE); \
 	$(MAKE) $$jobs CC='$(CC)' CFLAGS='$(CFLAGS)' PLATFORM_OBJ='$(PLATFORM_OBJ)' AUDIO_OBJ='$(AUDIO_OBJ)' \
-	  PLATFORM_LIBS='$(PLATFORM_LIBS) '"$$liblibs" OSFLAGS='$(OSFLAGS) $(TTY_HFLAGS) '"$$libflags" EXE='$(EXE)' exe
+	  PLATFORM_LIBS='$(PLATFORM_LIBS) '"$$liblibs" OSFLAGS='$(OSFLAGS) $(TTY_HFLAGS) '"$$libflags" EXE='$(EXE)' \
+	  FORGE_OBJ="$$forge_obj" FORGE_FLAGS="$$forge_flags" LDEXTRA='$(LDEXTRA) '"$$forge_ld" exe
 
 # --- the DRM/KMS front end ------------------------------------------------------------------------------------
 
@@ -1010,6 +1080,8 @@ build/slopcraft.ico: tools/gen/mkicon.sh
 $(OBJS) $(PLATFORM_OBJ) $(AUDIO_OBJ) $(FORGE_OBJ): $(HDRS)
 # forge_bridge.c includes the simulated entities' half of the bridge (slopcraft.forge.Sim)
 src/forge/forge_bridge.o: src/forge/forge_sim.inc
+# forge_ext.c includes FML's plumbing: ChunkDataEvent, missing mappings, the handshake and the rest (fgmisc)
+src/forge/forge_ext.o: src/forge/forge_fml.inc
 
 .SUFFIXES:
 .SUFFIXES: .c .o
@@ -1021,30 +1093,87 @@ src/forge/forge_bridge.o: src/forge/forge_sim.inc
 # Builds the client with the embedded JVM in it and then the Java side beside it. Everything else about the build
 # is unchanged, and the result still runs on a machine with no Java: the JVM library is looked for and opened at
 # run time, nothing links against it, and the layer says one line and stands aside when there is none. The JDK is
-# needed here only for jni.h - JAVA_HOME when it is set, a bundled tools/jdk* otherwise (one of Java 9 or newer
-# before a Java 8 one, as java/Makefile chooses; any Java from 8 up will do) - and every directory under its
-# include/ goes on the include path, which is how the per-system jni_md.h (include/win32, include/linux,
-# include/openbsd) is found without naming the system. See docs/manual/ch/19-forge.tex.
+# needed here only for jni.h. tools/gen/findjdk.sh chooses it, as it does for java/Makefile: JAVA_HOME, a bundled
+# tools/jdk*, then the system's own (/usr/local/jdk-* on OpenBSD) - only ever a JDK whose javac runs on this machine,
+# because a Windows JDK copied along with the tree has a jni_md.h that clang rejects elsewhere (__declspec). Every
+# directory under its include/ goes on the include path, which is how the per-system jni_md.h (include/win32,
+# include/linux, include/openbsd) is found without naming the system. See docs/manual/ch/19-forge.tex.
+# full and full-mods are two makes, one after the other: full-mods compiles the test mods against build/java/
+# real-mcp and genout, which full deletes and writes again, and in one make with -j (which this Makefile passes
+# down) they ran side by side - a first build failed with "build the full shim first", a rebuild with a class
+# file of real-mcp vanishing under the reader (java.nio.file.NoSuchFileException).
+# On OpenBSD the client is linked for the JVM it runs in-process: -z wxneeded for HotSpot's code cache, -z nobtcfi
+# for its generated code, and it must then sit on a file system mounted wxallowed (tools/gen/jvmlink.sh says why).
+# The client is removed first so that it IS linked again: the link rule depends on the objects only, so a client
+# linked earlier without the flags (by make, or by a make forge before them) was otherwise kept as it was.
 forge:
-	@set -e; jh='$(JAVA_HOME)'; \
-	if [ -z "$$jh" ]; then \
-	  for d in tools/jdk*; do \
-	    [ -f "$$d/include/jni.h" ] && { [ -z "$$jh" ] || [ -f "$$d/lib/modules" ]; } && jh=$$d; \
-	  done; \
-	fi; \
+	@set -e; jh=`JAVA_HOME='$(JAVA_HOME)' sh tools/gen/findjdk.sh`; \
 	[ -n "$$jh" ] || { echo "make forge: no JDK for jni.h (set JAVA_HOME)" >&2; exit 1; }; \
 	[ -f "$$jh/include/jni.h" ] || { echo "make forge: no $$jh/include/jni.h" >&2; exit 1; }; \
 	inc="-I$$jh/include"; \
 	for d in "$$jh/include"/*/; do [ -d "$$d" ] && inc="$$inc -I$$d"; done; \
-	$(MAKE) FORGE_OBJ='src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o' FORGE_FLAGS="-DFORGE $$inc"
+	jl=`sh tools/gen/jvmlink.sh '$(CC)' '$(EXE)'`; \
+	[ -z "$$jl" ] || echo "make forge: linking with $$jl for the JVM inside the client (tools/gen/jvmlink.sh)"; \
+	[ -z "$$jl" ] || rm -f '$(EXE)'; \
+	$(MAKE) FORGE_OBJ='src/forge/forge_main.o src/forge/forge_jvm.o src/forge/forge_bridge.o src/forge/forge_ext.o' FORGE_FLAGS="-DFORGE $$inc" \
+	  LDEXTRA="$(LDEXTRA) $$jl"
 	@if [ -f libraries/com/mojang/minecraft/1.12.2/minecraft-1.12.2-client.jar ] && [ -f tools/mcp/joined.srg ] && \
 	   [ -f tools/forge/forge-1.12.2-14.23.5.2860-universal.jar ] && [ -f tools/forge/forge-1.12.2-14.23.5.2860-sources.jar ]; then \
 	  echo "forge: the vanilla jar, the mappings and Forge's jars are here: building the full shim (java/Makefile, full)"; \
-	  $(MAKE) -f java/Makefile ROOT=. full full-mods; \
+	  $(MAKE) -f java/Makefile ROOT=. full && $(MAKE) -f java/Makefile ROOT=. full-mods; \
 	else \
 	  echo "forge: building the loader-only shim (the full one needs libraries/, tools/mcp and tools/forge: see java/Makefile)"; \
 	  $(MAKE) -f java/Makefile ROOT=.; \
 	fi
+
+# --- release and profile-guided builds ---------------------------------------------------------------------------
+#
+# RELEASE_CFLAGS is CFLAGS with -O3 and link-time optimisation (-flto=auto: clang and gcc both take it; the link
+# line passes CFLAGS too, so the link is the LTO link). Measured on the benchmarks of the manual's ch. 16 against
+# the plain -O2 build: terrain generation 13 % and chunk meshing 16 % fewer cycles; with the profile of "make pgo"
+# 16 % and 25 %. Same results bit for bit: test_gen's vanilla oracle and the mesh checksum agree.
+#
+# Floating point is the thing to be careful with, and the reason these flags are spelled out instead of left to
+# taste. Java rounds every multiply and every add on its own; a C compiler may fuse a*b+c into one FMA instruction
+# wherever the target has one (-march=native on most x86 since 2013, -mfma), and one rounding instead of two moves
+# worldgen and the simulation off vanilla's numbers. -ffp-contract=off forbids that here, and src/util.h repeats it
+# as a pragma for clang so that a hand-written -march=native cannot reintroduce it either. -ffast-math and -Ofast must
+# never be used: they reorder sums and drop the IEEE rules wholesale. No -march either: the binary has to run on
+# any x86_64, and the SIMD paths choose themselves at run time (src/cpu.c).
+#
+# "make pgo": an instrumented client (the same flags plus the compiler's profiling instrumentation) plays
+# tests/scripts/pgo.txt off-screen in a throwaway game directory under build/pgo - a new world, a sprinting
+# flight over fresh terrain, chunk reloads, night, mobs, the inventory - and writes a profile when it quits; the
+# release build is then compiled again with that profile. clang writes build/pgo/game/*.profraw (the game runs in
+# its game directory), which llvm-profdata merges; gcc writes a .gcda beside every object, which -fprofile-use
+# finds there. Either way the training only steers code layout and inlining: the program computes exactly what it
+# did.
+RELEASE_CFLAGS = -O3 -g -std=c99 -Wall -Wextra -Wno-unused-parameter -Isrc -ffp-contract=off -flto=auto
+
+release:
+	@$(MAKE) CFLAGS='$(RELEASE_CFLAGS)' EXE='$(EXE)'
+
+pgo:
+	@set -e; toolchain=`cd $(WIN_TOOLCHAIN) 2>/dev/null && pwd -P || :`; \
+	[ -z "$$toolchain" ] || { PATH="$$toolchain:$$PATH"; export PATH; }; \
+	cc='$(CC)'; command -v "$$cc" >/dev/null 2>&1 || cc=clang; \
+	if "$$cc" --version 2>/dev/null | grep clang >/dev/null; then \
+	  command -v llvm-profdata >/dev/null 2>&1 || { echo "make pgo: clang needs llvm-profdata on PATH" >&2; exit 1; }; \
+	  gen=-fprofile-instr-generate=train-%p.profraw; \
+	  use="-fprofile-instr-use=build/pgo/merged.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"; \
+	else \
+	  gen='-fprofile-generate -fprofile-update=prefer-atomic'; use='-fprofile-use -fprofile-partial-training -Wno-missing-profile'; \
+	  rm -f src/*.gcda src/tls/*.gcda src/forge/*.gcda; \
+	fi; \
+	rm -rf build/pgo; mkdir -p build/pgo/game; \
+	printf 'enableVsync:false\nmaxFps:260\nrenderDistance:8\n' > build/pgo/game/options.txt; \
+	$(MAKE) CFLAGS='$(RELEASE_CFLAGS) '"$$gen" EXE=build/pgo/slopcraft-train; \
+	exe=build/pgo/slopcraft-train; [ ! -f $$exe.exe ] || exe=$$exe.exe; \
+	echo "make pgo: training run (tests/scripts/pgo.txt, off-screen, a few minutes)"; \
+	$$exe --gamedir build/pgo/game --new-world train 1234567 --script tests/scripts/pgo.txt --width 854 --height 480 \
+	  --no-show > build/pgo/train.log 2>&1 || { echo "make pgo: the training run failed: build/pgo/train.log" >&2; exit 1; }; \
+	if "$$cc" --version 2>/dev/null | grep clang >/dev/null; then llvm-profdata merge -o build/pgo/merged.profdata build/pgo/game/*.profraw; rm -f train-*.profraw; fi; \
+	$(MAKE) CFLAGS='$(RELEASE_CFLAGS) '"$$use" EXE='$(EXE)'
 
 # The test worlds the headless tests open, under build/testgame/saves. Not part of all, and not something the
 # tests do for themselves as a whole: three of the four are generated here from a pinned seed and generator (a
@@ -1098,6 +1227,21 @@ deps:
 
 deps-clean:
 	sh tools/deps/fetch.sh clean
+
+# --- the optional speed libraries -----------------------------------------------------------------------------
+# libdeflate, libspng and zlib-ng (libspng's inflate), built from the sources already unpacked under
+# tools/deps/src (this does not download anything) with their own CMake and ninja, static, into build/deps - which
+# the REQUIRE fragment then finds on the next build (see FASTLIBS there). Needs cmake and ninja on PATH; a few minutes, most
+# of it zlib-ng's configure. Not part of all: a tree without them is the same game, only slower to load.
+#
+#   make fastlibs          all three
+#   make fastlibs-clean    remove build/deps; the next build goes back to zlib and libpng alone
+
+fastlibs:
+	sh tools/deps/fastlibs.sh
+
+fastlibs-clean:
+	sh tools/deps/fastlibs.sh clean
 
 # --- the example mods -----------------------------------------------------------------------------------------
 # A mod only exists as far as the player is concerned when it is in their game directory, so this puts the
@@ -1185,6 +1329,8 @@ clean:
 	rm -f build/.probe.c build/.probe build/.probe.exe
 	rm -f build/.imports
 	rm -f build/testworlds build/testworlds.exe
+	rm -f src/*.gcda src/tls/*.gcda src/forge/*.gcda
+	rm -rf build/pgo
 
 # Always out of date, and so is whatever names it as a prerequisite (see docs). The empty command is needed: GNU
 # make counts a target with no rule at all as updated, but POSIX does not say so and pdpmake does not do it.
@@ -1192,4 +1338,5 @@ FORCE:
 	@:
 
 # .PHONY is POSIX.1-2024; to a POSIX.1-2017 make it is an ordinary target that nothing asks for, so it costs nothing.
-.PHONY: all exe windows linux freebsd openbsd netbsd headless tty tty-link drm server server-check forge example-mods install uninstall clean docs testworlds deps deps-clean
+.PHONY: all exe windows linux freebsd openbsd netbsd headless tty tty-link drm server server-check forge release pgo example-mods install uninstall clean docs testworlds deps deps-clean
+.PHONY: fastlibs fastlibs-clean

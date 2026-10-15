@@ -19,7 +19,9 @@ with Lua mods loaded does the same whatever the flag says. What the two shapes c
 Section~\ref{sec:perf-tick}. The other two jobs big enough to be worth a thread of their own already have one:
 section meshes are built by the chunk batcher (Chapter~\ref{ch:rendering}) and chunks are written by
 \src{region.c}'s writer. Terrain generation and chunk reads run a step ahead of the server's chunk provider on two
-workers of their own (\src{gen\_pool.c}, \S\ref{sec:responsiveness}).
+workers of their own (\src{gen\_pool.c}, \S\ref{sec:responsiveness}). The start-up's file reads, the chunk writer's
+compression and the server's network compression have workers too, none of them changing an order or a byte
+(\S\ref{sec:perf-threads}).
 
 \section{The benchmark}
 \label{sec:benchmark}
@@ -172,6 +174,7 @@ by facing and whole groups are skipped on the CPU. Every quad skipped is one \gl
 discarded --- audited above over seventeen billion of them without an exception, and \gl{glCullFace} and
 \gl{glFrontFace} are never moved off \gl{GL\_BACK}/\gl{GL\_CCW} anywhere in the terrain path --- so the image is
 identical; only the submission differs.
+Allowed under DESIGN.md's fourth exception: a performance difference with the same image.
 \end{deviation}
 
 \subsection{Measured effect}
@@ -291,6 +294,7 @@ is the floor: the sub-tick sun and the last far sections still meshing move that
 one run. The batching sits inside the client's own run-to-run noise, which is as strong a statement as this scene
 supports --- and stronger than the ``pixel-identical'' this note used to claim, which was not something the
 comparison could have established.
+Allowed under DESIGN.md's fourth exception, for the same reason.
 \end{deviation}
 
 End to end on the RX~590 over a remote desktop session, vsync off, spectator turning over loaded terrain, the same
@@ -344,8 +348,9 @@ before and after this session's fixes to the light retry (Chapter~\ref{ch:blocks
 
 \noindent About 3.2\,ms of every one of those ticks is \java{TextureMap.updateAnimations} --- roughly 98
 \gl{glTexSubImage2D} calls at some 32\,\textmu s each inside the driver --- which vanilla also runs once a tick. Also
-in the numbers: the chunk unload sweep (\java{ChunkProviderServer.tick}) skips its full-map scan while neither the
-loaded set nor the square around the player has changed, and missing biomes in chunks saved without them are now
+in the numbers: the chunk unload sweep (\java{ChunkProviderServer.tick}) skipped its full-map scan while neither the
+loaded set nor the square around the player had changed (the sweep has since been replaced by vanilla's own drop
+queue, which scans nothing: chapter~\ref{ch:world}), and missing biomes in chunks saved without them are now
 resolved during the time-budgeted chunk load rather than in the frame's build-queue step.
 
 \paragraph{The entity spatial index.} \java{World.\allowbreak{}getEntitiesWithinAABBExcludingEntity},
@@ -580,6 +585,13 @@ stream: t 6.03s fps 202 vis 2742/67600 built 11 chunks 4225 gen 0 (0.0ms)
         With the server on its own thread --- the default --- the \texttt{server} phase reads zero here, because
         that work is not on the thread this measures; \texttt{SC\_STREAMLOG}'s \texttt{provider} field is where the
         server's own chunk work shows up, and \flag{--no-server-thread} brings the rest of it back into this line.
+        The server thread's own line (\texttt{svtick}) ends with its time inside the network send calls
+        (\texttt{sending}, \S\ref{sec:perf-threads}).
+  \item[\texttt{SC\_JNILOG=1}] Every five seconds, each call site that entered a mod's code --- for the Forge
+        layer, one crossing into the JVM each --- with its entries a second on the client's and the server's thread,
+        the time the outermost entries held the bus lock and the time they waited for it
+        (\S\ref{sec:perf-twilight}). The per-frame and per-tick crossing counts there are this line divided by the
+        frame rate and by 20.
   \item[\texttt{SC\_PROFDUMP=N}] The pie chart's own data without the pie chart: the profiler keeps recording
         with nothing on screen and the whole section tree is logged every \texttt{N} seconds (default 5), depth
         first, biggest share first. The shares are milliseconds per wall second rather than per frame --- the game
@@ -587,6 +599,14 @@ stream: t 6.03s fps 202 vis 2742/67600 built 11 chunks 4225 gen 0 (0.0ms)
         second goes here'' is the more directly useful number anyway: it adds up to 1000\,ms/s when the thread is
         never idle. This is the one to reach for in a scripted benchmark, where Shift+F3 cannot be pressed and
         where the pie would be costing the frame it is measuring.
+  \item[\texttt{SC\_TIMELOG=1}] The start-up, phase by phase (\S\ref{sec:forge-startup}): a \texttt{startup:} line
+        at each step of \java{main} with the seconds since the process started and its memory (the working set
+        now and at its peak, and the committed private bytes; on Unix the peak resident size), the model loader's
+        own steps (\texttt{models:}), the Forge layer's Java phases with the heap after each (\texttt{startup:
+        java:}), and how the loading screen was drawn (\texttt{splash:}: frames, rate and the longest gap); after
+        the start-up, the time of each resource reload's listeners (\texttt{reload:}), what closing a world saved and
+        how long its queued writes took (\texttt{save:}), and the asset prefetch's account (\texttt{assets:
+        prefetch}, \S\ref{sec:perf-threads}).
   \item[Shift+F3] The in-game profiler pie chart (Chapter~\ref{ch:gui}), fed by \src{src/profiler.c}, a port of
         \java{net.\allowbreak{}minecraft.\allowbreak{}profiler.\allowbreak{}Profiler} with vanilla's own section
         names, and navigated with the number keys
@@ -1394,8 +1414,962 @@ critical path.
 order is the byte-level parity contract; it is 55--60\,\% of the provider and it stays on the thread that owns the
 world.
 
+\section{A mod's dimension: the Twilight Forest}
+\label{sec:perf-twilight}
+
+The report was that the Twilight Forest's frame rate was awful next to the overworld's. It was: in the user's game
+directory (Twilight Forest 3.11, IndustrialCraft Classic, Underground Biomes, JEI and four Lua mods), at render
+distance~16, the first minute in the dimension ran at 8--9\,fps against the overworld's hundred.
+
+\paragraph{How it was measured.} Two saves, made once by script and restored before every run: the overworld one
+with a portal pool built and lit (a diamond dropped into a 2$\times$2 pool ringed with grass and flowers, as the
+mod asks), and the same world after walking into it. Each run sets spectator mode, puts the camera at the same
+place in its dimension, \texttt{settle}s, holds still for 25 wall seconds and then flies forward with sprint held
+for 25 more (\S\ref{sec:benchmark}'s travelling); a second script holds still for 150 seconds instead, and its last
+60 are the settled scene. \texttt{SC\_FRAMELOG}, \texttt{SC\_TICKLOG} and \texttt{SC\_JNILOG} on; the baseline
+binary and shim jar and this one run interleaved, three repeats of each, median of the one-second windows.
+Where the time went was found with a sampling profiler of the client's and the server's thread (a scratch one,
+not part of the client) and Java Flight Recorder in the JVM.
+
+\paragraph{\texttt{SC\_JNILOG=1}.} Every entry into a mod's code takes the bus lock (\texttt{mods\_lock} or
+\texttt{mods\_lock\_forge}), so the lock's call sites are the crossings into the JVM. With this set,
+\src{mods.c} logs every five seconds, per site and per thread, the entries a second, the time the outermost
+entries held the lock and the time they waited for it.
+
+\paragraph{What it found.} Three things, all the bridge's and none of them the mod's own work.
+\begin{itemize}[nosep]
+  \item \textbf{A model resolve per leaf.} A block whose colour handler answers differently by position is
+        resolved per position (Chapter~\ref{ch:forge}), and the Twilight Forest's leaves are one: their handler
+        averages the foliage colours of the 3$\times$3 biomes around. Every leaf of every chunk that arrived, and
+        the 27 positions around every block that changed (a leaf losing \texttt{check\_decay}, a thousand a
+        second), was one crossing into the JVM that rebuilt the leaf's model --- the same model as its state's ---
+        with a fresh float array and a \texttt{BakedModel} malloc'd for that one position, and asked all four tint
+        indices. 18\,000 crossings a second, 2000 a frame, 100--700\,ms of the client's thread a second, and the
+        bus lock held all that time, so the server's thread waited for it too. Now a block that is dynamic only for
+        its colours keeps its state's model and is asked for the tint indices its quads use (and 0, which digging
+        particles ask for); a model is still built per position for any block whose actual or extended state is its
+        own, or whose model depends on the position's random. And a chunk's positions go over in one call
+        (\java{Models.resolveMany}), their colours back in one.
+  \item \textbf{The light retry on a write that does not touch light.} A chunk whose \java{checkLight} fails is
+        retried each tick unless none of the 25 chunks around it has changed since the last failure
+        (Chapter~\ref{ch:blocks}). ``Changed'' counted every block write, so the canopy's \texttt{check\_decay}
+        writes kept 2500--5000 retries a second running, 1\,\% of them succeeding, 50--170\,ms of the server's
+        thread a second. The counter now counts what \java{checkLight} reads: light writes, light opacity, light
+        value and new sections.
+  \item \textbf{The language list, parsed per call.} \java{LanguageManager.getCurrentLanguage} built the whole
+        list, and the native under it read and parsed \texttt{pack.mcmeta} out of the asset index every time ---
+        7.7\,\% of the server's thread while the dimension generated. It is read once.
+\end{itemize}
+\noindent Smaller: a Forge block's ticks (\java{randomDisplayTick} on the client) and the client half of a mod's
+entity took the tick lock as well as the bus lock, and so waited for the rest of the server's tick, which no other
+Forge entry does; and a drawing pass's recording was copied in a float at a time into a list grown from nothing
+and freed again every frame.
+
+\paragraph{Results.} Render distance~16, interleaved, median of the per-second frame rates (frame p50 in brackets),
+three repeats each for the first two rows and two for the settled ones:
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+& \textbf{Before} & \textbf{After} \\
+\midrule
+\endhead
+Twilight Forest, still, first 25\,s   & 8--9\,fps (119--128\,ms) & 14--15\,fps (63--65\,ms) \\
+Twilight Forest, travelling            & 8--9\,fps (125--128\,ms) & 12--13\,fps (46--66\,ms) \\
+Twilight Forest, settled (last 60\,s)  & 60\,fps                   & 63--64\,fps \\
+Overworld, still, first 25\,s          & 100--105\,fps             & 103--110\,fps \\
+Overworld, travelling                  & 83--87\,fps               & 86--89\,fps \\
+Overworld, settled                     & 106--110\,fps             & 107\,fps \\
+\midrule
+JNI crossings, TF client, first 25\,s  & 18\,000/s, 2000/frame     & 1300/s, 90/frame \\
+JNI crossings, TF server, settled      & 460/tick                  & 460/tick \\
+Server tick, TF still, first 25\,s     & 76\,ms                    & 67\,ms \\
+\bottomrule
+\end{longtable}
+
+\paragraph{What is left, and why it is not the frame's.} The Twilight Forest still runs at about half the
+overworld's settled rate, and the instruments say where: the client's thread spends 200--250\,ms a second waiting
+for the tick lock, against 25--55 in the overworld. With Lua mods loaded the server's thread holds that lock across
+each of its ticks (\src{mods.c}, THREADING), and the client takes it for the Lua mods' tick event and their HUD
+pass every frame, so a frame that starts while the server ticks waits for the tick's end. The overworld's tick is
+4\,ms; the Twilight Forest's is 14, of which 12 are its mobs --- some 330 entities of the mod's own classes, each
+ticked by its Java (\java{Sim.tick}), 460 crossings a tick --- where the overworld's animals are the engine's own.
+While terrain is still being generated the tick is far longer: the mod's \java{ChunkGeneratorTwilightForest} and
+its populate are 88\,\% of the JVM's samples on the server's thread (its noise, its caves, its trees), holding
+both locks for 20--50\,ms a chunk, and the client waits out up to one of them per frame. None of that is a
+crossing that could be batched; it is the mod's own work, run where vanilla runs it.
+
+A consequence worth knowing: travelling, the server gets through fewer chunks a wall second than it did --- at the
+end of the 25-second flight the client held 725--820 chunks against the baseline's 950--990. The light counter is not
+the cause (the same binary counting every write, as before, ends at 769 and 829 against 741 and 819), and neither
+is a lock the client holds longer: the likeliest reading is that the client, at half again the frame rate, asks for
+its turn of the tick lock half again as often, and the server's thread stands aside for each (\src{mods.c},
+\texttt{mods\_lock\_yield}).
+
+\subsection{Second round: the frame that waited for the server}
+
+The round above left the client's thread waiting 200--250\,ms of every second for the server's locks in the
+settled dimension and more than half of every second while the dimension loaded, a server tick of 14\,ms, and fewer
+chunks a second while flying. This round went after the waits, the bridge the mobs run through and the layer's own
+part of the mod's terrain.
+
+\paragraph{How it was measured.} As above, rebuilt: a world from seed 12345, the 2$\times$2 water pool ringed with
+grass and flowers built by \texttt{/fill} and lit by a \texttt{/summon}ed diamond, and the same world after
+\texttt{/tp} into the portal (the player lands in dimension~7), each save restored before every run; spectator,
+render distance~16, 960$\times$600, \texttt{--no-show}, \texttt{SC\_FRAMELOG}, \texttt{SC\_TICKLOG},
+\texttt{SC\_JNILOG} and \texttt{SC\_STREAMLOG} on. The fly script holds still for 25\,s and then flies forward with
+sprint held for 25 more; the still script stands for 150\,s, and its last 60 are the settled scene. The baseline is
+the commit before this round, built in a worktree of its own, with its own shim jar; the two run interleaved, two
+repeats of each, the game at \emph{above normal} priority (the machine, four logical processors, was shared with
+other agents' builds, games and a virtual machine throughout). The game directory has Twilight Forest 3.11,
+IndustrialCraft Classic, Underground Biomes, JEI and the four Lua mods: Advent of Ascension and Avaritia are left
+out (the first dies during item registration, the second stops at a missing-dependency screen).
+
+One thing went wrong with the machine half way: the remote session's display adapter crashed, and from then on the
+native OpenGL driver hung in \texttt{wglCreateContext} for every program, the baseline's included. The comparison
+below was therefore run on Mesa's OpenGL over Direct3D~12 (\texttt{GALLIUM\_DRIVER=d3d12}, the same GPU), for both
+binaries alike; its frame rates are not those of the native driver --- the settled dimension draws at about 35\,fps
+on it against 60--75 natively --- but the locks, the server and the chunks do not care which driver draws. Two runs
+with the native driver, made before it broke, are given beside the table.
+
+The instruments were \texttt{SC\_JNILOG} (which now also counts the worldgen yields below), a wall-clock stack
+sampler of the client's and the server's threads (a scratch tool, not part of the client) and Java Flight
+Recorder's samples of the server's worldgen from the first round.
+
+\paragraph{Where the client waited.} Loading the dimension, the client's thread waited 550--620\,ms of every
+second, and \texttt{SC\_JNILOG} names the call sites: the Lua tick event (\texttt{mods\_fire}, the tick lock)
+190--260, the first Forge call of each frame, the sky (\texttt{sky\_frame}), 130, the fog 55--80, a chunk's models
+(\texttt{md\_resolve\_many}) 45--55, the mods' drawing 15--60, the client half of the mods' entities 25--30. The
+server's thread held the bus lock 600\,ms/s, more than half of it inside the Twilight Forest's populate (20\,ms a
+chunk) and generate (7\,ms). Settled, nearly all of it was one call site: the Lua mods' drawing passes (166\,ms/s
+of the 171).
+
+\paragraph{The drawing callbacks.} Each Lua drawing pass took the tick lock where it was drawn, two or three times a
+frame, and the server holds that lock across each of its 14\,ms ticks; the test mod's world callback looks at
+14\,000 blocks a frame, so the pass held the lock 0.5\,ms besides. Now a frame runs every Lua drawing callback once,
+together, after its ticks and before it draws anything, and only if it can have the locks without waiting
+(\src{mod\_lua\_ext.c}, THE FRAME'S RECORDINGS); each pass replays what it recorded. A frame that finds the server
+ticking draws the last recordings again, the world and tile passes moved by however far the camera has moved since
+they were made (they are relative to the camera, and the Lua API has nothing that loads an absolute matrix). A
+recording half a second old, or of another world, is not reused: that frame waits as before. The callbacks still
+run with the tick lock, so what they may do is unchanged; what changes is that a frame that comes mid-tick skips
+them (Chapter~\ref{ch:modding} says so to mod authors).
+
+\paragraph{A mod's worldgen, let into.} The Forge layer's calls take only the bus lock, but a Forge mod's populate
+holds it for the whole of its 20\,ms, and every Forge call of the client's frame --- the sky, the fog, the drawing,
+the models of a chunk that arrived --- waited out whatever was left of it, several times a frame; the server
+releasing the lock between two calls did not help, as it took it back at once for the next. The engine's natives
+that a mod's worldgen reaches the world through (a block read or written, a biome, the light, the world's seed, a
+chunk's sections) are now points where the server's thread, inside a mod's generate, populate or
+\java{IWorldGenerator}, lets go of the bus lock when the client's thread is waiting for it and takes it back once the
+client has had it (\src{mods.c}, A MOD'S WORLDGEN, LET INTO). The server keeps the tick lock, so nothing that may run
+Lua --- nothing that may look at the server's worlds --- gets in; the client's Forge calls reach only the client's
+world; and the Java side's per-side state is per thread. What the client's Java does while the server's is stopped
+inside a native is one of the interleavings Forge itself allows, where the two threads run at once. The one danger
+is a Java lock the stopped thread holds that the client's call then wants, and the yield is skipped whenever the
+server's Java stack shows a static initialiser, a class loader or one of the layer's own classes (JVMTI's
+\texttt{GetStackTrace}; \src{forge\_bridge.c}, \texttt{gen\_yield\_ok}) --- the layer's own locks are the monitors of
+its classes. The mods' own locks cannot be seen from outside (JVMTI tells a thread's monitors only to an agent
+loaded with the JVM): Twilight Forest and IndustrialCraft take no Java lock at all, Underground Biomes one around a
+list of its own; \texttt{SC\_GEN\_YIELD=0} turns the yield off. Loading the dimension, the server lets the client in
+about 120 times a second and refuses under one.
+
+\paragraph{The tick lock's points.} The Lua tick event needs the tick lock, which the server lets go only where its
+worlds are whole: between two ticks, and between two chunks the PlayerChunkMap loads. A Twilight Forest load is a
+generate and up to four populates, 20\,ms each, and the random-tick pass of a world still loading lights each new
+chunk (Chapter~\ref{ch:blocks}) --- 10--20\,ms of a tick with no point in it. Now the server also lets a waiting
+client in before each populate a chunk-map load runs (\src{gen.c}, \texttt{g\_gen\_between\_populates\_hook}, only
+when no populate is in progress around it) and between two chunks of the random-tick pass
+(\texttt{world\_update\_blocks\_chunks}); should the client's code let in move a player and free chunk-map entries,
+the map's loop starts again from its lists. So the tick event waits at most one populate. It is still the largest
+wait while the dimension loads (160--200\,ms/s): a Lua handler on the client's thread may read and change the
+server's worlds, and a world half populated is not one it may see.
+
+\paragraph{The turn, and the two clocks.} \texttt{mods\_lock\_yield} lets a waiting client in and then stays aside
+for the client's turn, which lasted until the client's frame was on screen; with a faster client that was most of
+every frame of a server generating terrain, and the server stood idle through it. The turn now ends once the frame
+has recorded its drawing callbacks, before it draws (\src{game.c}). The animated sprites' uploads, which ran inside
+each client tick and so inside the turn, run after the frame's ticks, once for all the ticks the frame ran (each
+sprite's last frame of them, which is what the atlas would hold): ten milliseconds a tick of driver calls with the
+Twilight Forest's textures, and no game state. And the client's ticks and the server's both run at 20\,Hz, so a
+client tick that once fell inside a server tick fell inside every one after it; a client tick that had to wait now
+moves the client's tick clock on by the wait (and 2\,ms), at most once a second and not when the server is behind,
+so the client's tick rate is not changed.
+
+\paragraph{The mobs' bridge.} Timed from both sides, a sim's tick in the settled dimension cost 29--31\,$\mu$s:
+taking the locks 0.7--1.1, finding the view and pulling the engine's state 2.0, the mob's own \java{onUpdate}
+23--24, pushing its state back 3.3. One crossing per tick for all of a world's sims would change the order in which
+they and the engine's own entities tick, which is vanilla's list order, for about a microsecond a mob; it was not
+done. The time is inside \java{onUpdate}, in what the mob's code asks the engine: of 130\,000 calls a second from the
+server's thread, 43\,000 block reads, 26\,000 state pulls, 22\,000 pushes, 16\,000 riding questions, 10\,000 player
+lists and 10\,000 asks for a player's abilities. Now a view pulls into an array it keeps and a sim pushes from one,
+an empty name is not converted, the pull of a player carries its abilities, and two answers are kept on the Java
+side while they cannot have changed: a view's riding and passengers (\java{Entity.isRiding} and the rest, several
+times a mob a tick), behind a count of every riding change the engine makes, which the Java side reads from shared
+memory (\texttt{g\_entity\_riding\_epoch}); and the block state a number stands for --- below.
+
+\paragraph{The terrain.} The primer comes over in one array copy and the mod's \java{generateChunk} and
+\java{populate} are one crossing each (\texttt{Worldgen}); the server thread's time in a Twilight Forest chunk is the
+mod's noise, caves and trees, and the engine relighting each block a tree sets, which is vanilla's
+\java{setBlockState} work too. What was the layer's own was the block read itself: vanilla's
+\java{World.getBlockState} hands out the state object its chunk keeps, and the layer's came back as a number and went
+through \java{Block.getStateById} --- the registry's map and the block's \java{getStateFromMeta}, which hashes every
+property it reads (\java{PropertyEnum.hashCode} walks its map each time). That was a tenth of Java Flight Recorder's
+samples of the server's worldgen, and it is in every mob's pathfinding too. The answer for a number cannot change
+once the registries are frozen, so it is kept (\java{World.sc\_stateOf}, a number no block has is not), for the
+block reads, the sections Underground Biomes rewrites (\texttt{EngineSection}) and \java{setBlockState}'s check.
+
+\paragraph{Results.} Median of the per-second frame rates (frame p50 in brackets), Mesa over Direct3D~12,
+interleaved, two runs each:
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+& \textbf{Before} & \textbf{After} \\
+\midrule
+\endhead
+Twilight Forest, still, first 25\,s        & 11, 11.5\,fps (104, 85\,ms) & 31.5, 34\,fps (32, 30\,ms) \\
+Twilight Forest, flying                     & 16, 13\,fps (63, 75\,ms)    & 45, 44\,fps (17, 23\,ms) \\
+Twilight Forest, settled (last 60\,s)       & 35, 25\,fps (30, 42\,ms)    & 33, 35\,fps (30, 30\,ms) \\
+Overworld, still, first 25\,s               & 30, 27\,fps (34, 37\,ms)    & 34, 34\,fps (30, 30\,ms) \\
+Overworld, flying                           & 28, 27\,fps (36, 37\,ms)    & 35, 38\,fps (25, 24\,ms) \\
+Overworld, settled                          & 46, 43\,fps (20, 24\,ms)    & 41, 43\,fps (26, 25\,ms) \\
+\midrule
+Client's lock waits, TF first 25\,s         & 653, 639\,ms/s              & 211, 224\,ms/s \\
+Client's lock waits, TF flying              & 649, 639\,ms/s              & 220, 215\,ms/s \\
+Client's lock waits, TF settled             & 81, 163\,ms/s               & 15, 19\,ms/s \\
+Client's lock waits, overworld first 25\,s  & 358, 297\,ms/s              & 178, 160\,ms/s \\
+Client's lock waits, overworld settled      & 19, 15\,ms/s                & 0.2, 0.3\,ms/s \\
+Server tick, TF first 25\,s                 & 60, 62\,ms                  & 53, 52\,ms \\
+Server tick, TF settled (its entities)      & 12.5, 14.1\,ms (9.4, 10.8)  & 12.0, 11.6\,ms (8.6, 8.3) \\
+Server tick, overworld first 25\,s          & 98, 100\,ms                 & 29, 27\,ms \\
+Calls into the JVM, TF settled client       & 104, 139/frame              & 112, 106/frame \\
+Calls into the JVM, TF settled server       & 402, 461/tick               & 404, 420/tick \\
+Chunks received, TF 25\,s flight            & 378, 397                    & 459, 457 \\
+Chunks generated in it                      & 398, 413                    & 489, 489 \\
+Chunks loaded at the end of it              & 381, 464                    & 322, 328 \\
+Chunks generated, TF 150\,s still           & 1031, 1029                  & 1190, 1085 \\
+Chunks received, overworld 25\,s flight     & 636, 631                    & 1059, 1068 \\
+Chunks loaded at the end of it              & 523, 536                    & 1062, 1071 \\
+\bottomrule
+\end{longtable}
+
+\noindent With the native driver, before it broke, one run of each against the round-two code as this round found it
+(the mechanisms up to the drawing callbacks, the turn and the per-chunk points): the Twilight Forest's first 25\,s
+went from 14 to 36\,fps (73 to 26\,ms), its flight from 17 to 45\,fps (57 to 16\,ms), the client's waits from 553
+and 622 to 311 and 293\,ms/s; settled, the new client drew 67--68\,fps, where the first round's had 63--64.
+
+The frame rate of a dimension still loading is three times what it was, and the client waits a third as long. The
+server's tick lock is held at most a populate at a stretch now, and its bus lock is let go inside one; what the
+overworld shows besides is the end of the long turn: its server stood idle through most of each of the client's
+frames, which is why it ticked at 100\,ms while loading and now at 28, and why it now sends the client every chunk of
+the flight (1060 received, a full square at the end) where it sent 630 and fell behind. In the Twilight Forest the
+server generates a fifth more chunks a second, and is still the limit: the loaded square shrinks during the flight
+either way, and faster now, because a client at 45\,fps gets through the server's unload packets as they come (the
+count at the end is not the throughput; the chunks received are). Settled, the dimension's server tick is 1.5\,ms
+shorter, almost all of it its mobs; the settled frame rates on this driver are its own (the overworld's frame is
+16--19\,ms of buffer swap on both binaries, where the client's own drawing fell from 3--4.5 to 1.3--1.7\,ms and its
+tick from 3 to 0.6).
+
+\paragraph{What is left.} Loading the dimension, the client's largest wait is the Lua tick event's for the tick lock,
+at most one populate each and once a tick; the bus lock's are for a generate (the mod's noise, 7\,ms, with no
+block read to stop at) or the server's other calls into the JVM (its mobs' ticks, its tick events). Of the client's
+own time, replaying the Forge layer's world pass (the mod's tile entity renderers, the fireflies among them) and the
+animated sprites' \gl{glTexSubImage2D} calls are the largest, both almost all inside the GL driver. The server's
+time in the dimension is the mod's own Java, as it would be under Forge: its terrain while it loads, its 330 mobs'
+AI once it is settled.
+
+\section{Starting with Forge mods}
+\label{sec:forge-startup}
+
+With Forge mods the start-up is mostly the mods' own: a JVM, some seven thousand classes defined and verified,
+vanilla's \java{Bootstrap}, each mod's construction, pre-initialisation, registry events and init, Forge's
+\java{ModelLoader} over the mods' blockstates, and JEI building its ingredient index. What the layer adds on top of
+what FML itself would do is what this section is about. It was measured with \texttt{SC\_TIMELOG=1}
+(\S\ref{sec:profiling}), JFR (\flag{jvmArgs=-XX:StartFlightRecording=settings=profile}, dumped with \texttt{jcmd
+<pid> JFR.dump} at the main menu, since the JVM is never shut down), \texttt{jcmd PerfCounter.print} (the class
+loader's own counters), and \flag{-XX:NativeMemoryTracking=summary} with \texttt{jcmd VM.native\_memory}. The mod
+set was IndustrialCraft~2 Classic, Twilight Forest, JEI, Underground Biomes, Neat, hellomod and the four Lua examples
+(Avaritia is in the folder but needs CodeChickenLib, so is not loaded), started to the main menu with
+\flag{--no-show} on the 4-core Windows machine of \S\ref{sec:benchmark}, in a remote desktop session. That machine
+is shared, and a run takes anywhere from 30 to 100 seconds depending on what else runs on it, so the times below
+are the fastest of six runs of each build, alternated. The process's CPU time, which the other load disturbs far
+less, says the same: 77 seconds of it before, 61--64 after.
+
+\begin{center}
+\begin{tabular}{lrr}
+  \toprule
+  seconds from the start, to the end of                        & before & after \\
+  \midrule
+  \texttt{forge boot} (JVM, coremods, Bootstrap, construction, pre-init, registries) & 25.3 & 17.5 \\
+  \texttt{forge finish loading} (recipes, init, IMC, post-init) & 33.8 & 19.4 \\
+  models, item models and atlas                                & 52.2 & 28.0 \\
+  load complete (JEI starts here now)                          & ---  & 30.5 \\
+  the first frame of the main menu                             & 52.3 & 30.7 \\
+  \midrule
+  JEI's start (\texttt{Starting JEI took})                      & 6.2 + 6.4 & 2.4--3.3 \\
+  the loading screen, on the main thread                       & 230 redraws, 2.5 & none \\
+  process CPU time to the menu                                 & 76.7--77.5 & 60.6--63.8 \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent What was the layer's, and what was done about it:
+
+\begin{description}[style=nextline,nosep]
+  \item[JEI started twice] The engine stitches and bakes once, after the mods' post-initialisation, and then tells
+        the mods' resource reload listeners (\java{SCResourceManager.reloadAll}), which is where a mod that only has
+        its quads from a listener gets them. FML's load complete ran before that bake, and JEI starts at load
+        complete --- so the listener call after the bake was JEI's \emph{Restarting JEI}, a second full start (its
+        recipe registry, ingredient list and search index) of 6--12\,s here, and 9--15\,s with Advent of Ascension.
+        Under Forge the models are baked in \java{Minecraft.init}, before any mod's init, so a mod meets them baked at
+        its load complete and nothing reloads after it. Now \java{FMLLoadCompleteEvent} comes after the engine's bake
+        (\java{Host.loadingComplete}, from \texttt{forge\_loading\_complete}): the reload after the bake finds JEI not
+        started, and JEI starts once, with the models there --- as under Forge.
+  \item[The loading screen on the main thread] Each redraw ended in a swap that waits for vsync: some 10\,ms on this
+        machine, 230 times in a load --- 2.5\,s of the main thread, which is the loading. The splash is now drawn by a
+        thread of its own (chapter~\ref{ch:forge}, \emph{The loading screen}), so this is off the main thread
+        altogether, and the screen moves continuously as well.
+  \item[The current language, rebuilt for every string] \java{LanguageManager.getCurrentLanguage} read the engine's
+        whole language list over JNI and built a sorted set of 120 \java{Language} objects to find one --- and JEI's
+        \java{Translator} asks it for every string it lower-cases, tens of thousands of times as it builds its index:
+        nearly half of JEI's start in JFR. The list is read once and kept until the resources reload, as vanilla's
+        \java{languageMap} is. With the restart gone too, JEI's start fell from twice 6--16\,s to once 2.4--3.3\,s.
+  \item[A jar opened again for every class] \java{LaunchClassLoader} read each class through a URL connection with
+        the JDK's jar cache turned off, so every class opened its jar again --- the file, its central directory, and
+        for a signed jar the check of its signatures. With Advent of Ascension's 85\,MB jar that was over eight
+        minutes of the start-up (construction 200\,s, pre-initialisation 74\,s, registry events 286\,s, against 3.5,
+        6.0 and 12.1\,s with each jar opened once). LaunchWrapper reads a class through the cache; the class loader
+        now keeps each jar open once.
+  \item[Smaller things] FML's access transformer reads a mod's \texttt{FMLAT} rules; the layer also parsed every
+        class of the jars that carry rules (JEI's, Twilight Forest's, Avaritia's: 1700 classes) for the members they
+        use, which only matters when a rule names a member an engine class does not have --- that scan now happens
+        the first time such a rule meets its class, which on this set is never. \java{ImageIO.setUseCache(false)} is
+        set as \java{Minecraft.init} sets it (without it ImageIO writes a temporary file for every image a mod
+        decodes from a stream: IndustrialCraft's sprite sheets). The per-class scan of the mod jars (for the mods'
+        \java{@Config} classes) is dropped after construction; the \java{ASMDataTable} keeps what FML keeps.
+\end{description}
+
+\noindent What is not the layer's, and is left as Forge has it:
+
+\begin{description}[style=nextline,nosep]
+  \item[Class loading] The JVM's own counters at the main menu: 7004 classes defined by the game class loader,
+        13.1\,s of class loading on the main thread all told, 5.3\,s of it bytecode verification and 4.3\,s
+        defining them. Forge's \java{LaunchClassLoader} defines and verifies the same classes. Class data sharing
+        does not reach them: HotSpot takes no archived class for the system class loader's own definitions, and
+        \java{LaunchClassLoader} \emph{is} the system class loader here; the default archive of the JDK's own classes
+        is what \flag{-Xshare:off} turns off, and turning it back on makes the JVM print a warning about the class
+        loader at every start for no difference that the runs could separate.
+  \item[The mods' own work] IndustrialCraft's cable block builds a state table of thousands of states in its
+        constructor (\java{BlockStateContainer}, hashing \java{PropertyEnum}s), Bootstrap registers vanilla, and the
+        mods' registry handlers, their model JSON and JEI's ingredient filter run as under Forge.
+\end{description}
+
+\paragraph{JVM options.} Those that launchers pass and that bear on start-up were each tried in three alternated
+runs: \flag{-XX:TieredStopAtLevel=1} (C1 only), \flag{-XX:+UseStringDeduplication}, \flag{-Xshare:auto} and
+\flag{-XX:+UseParallelGC}. On a shared machine whose load moved a run between 25 and 80 seconds none of the first
+three made a difference that could be told from that, and each has a cost: C1 alone slows the game once it runs,
+string deduplication spends a GC thread's time, and \flag{-Xshare:auto} prints its warning. \flag{-XX:+UseParallelGC}
+grows the heap far more eagerly than G1, the default: a 2.7\,GB peak working set against 1.0--1.7\,GB. Verification
+can only be turned off with a diagnostic switch, which a launcher does not pass and which would take away the JVM's
+check of the mods' bytecode. So the layer sets none of them, and the heap's size is left to the JVM's default and the
+player's \texttt{jvmArgs}.
+
+\paragraph{Memory.} At the main menu, with the same mods: a run of each with
+\flag{-XX:NativeMemoryTracking=summary} (\texttt{jcmd VM.native\_memory}, \texttt{GC.heap\_info}, and
+\texttt{GC.class\_histogram}, whose full collection gives the live heap), and the process's peak working set over all
+the runs:
+
+\begin{center}
+\begin{tabular}{lrr}
+  \toprule
+  & before & after \\
+  \midrule
+  process working set, peak (range over the runs)  & 1.03--1.64\,GB & 0.94--1.38\,GB \\
+  Java heap used / committed at the menu           & 839 / 1240\,MB & 386 / 540\,MB \\
+  Java heap live (after a full collection)         & 272\,MB & 264\,MB \\
+  metaspace committed (61\,MB used)                & 61\,MB & 61\,MB \\
+  code cache committed                             & 26\,MB & 24\,MB \\
+  JVM total committed (NMT)                        & 1438\,MB & 712\,MB \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The committed heap at the menu is G1's choice and moves with how fast the load ran and when it last
+collected (600\,MB to 1.4\,GB between runs of one build), so the two NMT runs show more than the change does. What
+the layer changes is what is in it: one JEI index instead of a first one left for the collector while the second is
+built, and the jars' per-class scan data (\java{ClassScanner}'s: 3800 classes and 37\,000 members on this set)
+dropped after construction --- 8.5\,MB less live heap. The engine's own part of the working set --- its blocks,
+models, the atlas and the mods' quads copied out of Java --- is some 50\,MB of the growth over the model pass; the
+rest of that growth is the Java side's models, which are kept as Forge keeps them (a mod's \java{ModelBakeEvent}
+handler and its renderers look them up). The splash thread costs a second GL context and a thread stack.
+
+\section{The GL fast paths}
+\label{sec:perf-gl}
+
+Chapter~\ref{ch:rendering}, Section~\ref{sec:rend-fast} describes the paths; this is what they were measured to do.
+The machine was shared with several builds and benchmark runs of other work for the whole session --- the CPU sat at
+100\,\% and the GPU at 10--20\,\% --- so the frame rate of the benchmark scene was 30--60\,fps where the same scene
+gave several hundred alone, and the figures below are of the kind that survives that. \texttt{SC\_FRAMELOG} now
+also logs the drawing thread's own CPU time per frame (\texttt{framecpu}, from the thread's CPU clock, which another
+process taking the core does not inflate) and the wall time the animated sprites took; the benchmark harness also
+reads the process's total CPU time and private memory. Every comparison is between arms of one binary, switched with
+\texttt{SC\_GLOFF} or \flag{--ultrafps}, interleaved with the order rotated between rounds, 15~seconds measured per run
+after the scene has settled. The scene is Section~\ref{sec:benchmark}'s camera on a world of seed 1234567 generated
+for the purpose, at render distance~12, $854\times480$, off-screen.
+
+\paragraph{Batches.} The particle scene sends four \texttt{/particle} commands of 80--150 particles every three
+frames into the view (flame, redstone, block crack, snowball), some two to four thousand live particles. Three
+rounds:
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Path} & \textbf{Drawing thread} & \textbf{Whole process} & \textbf{Frame rate, p50} \\
+\midrule
+\endhead
+Immediate mode (\texttt{SC\_GLOFF=batch})      & 7.11\,ms/frame & 13.10\,ms/frame & 27--32\,fps \\
+Batches from client memory (the default)        & 6.76\,ms/frame & 11.50\,ms/frame & 33--39\,fps \\
+Batches streamed through a buffer object        & 7.18\,ms/frame & 12.94\,ms/frame & 30--32\,fps \\
+\bottomrule
+\end{longtable}
+
+\noindent The drawing thread saves a third of a millisecond, five per cent; the process saves 1.6\,ms a frame,
+twelve per cent, because most of what immediate mode costs on this driver is not on the calling thread but in the
+driver's own thread, which has to replay three calls a vertex. An earlier four-round comparison of the first
+two arms gave the same 0.3\,ms on the drawing thread. The third arm is the reason the batches are drawn from client
+memory: writing each one into a stream buffer with \gl{glMapBufferRange} costs more than the copy the driver makes of
+client memory at the draw call, because most batches are small --- a run of glyphs, one item model --- and each
+pays a bind, a map and an unmap (Section~\ref{sec:negative}).
+
+\paragraph{Text.} The same comparison with the F3 overlay up, which is about four thousand glyphs a frame in some
+eighty runs: 3.78 against 3.93\,ms a frame on the drawing thread over three rounds, inside the run-to-run spread.
+The font had already been made to share one primitive block per run (Section~\ref{sec:measured-now}), and a run
+is a few dozen glyphs, so the per-vertex calls batching removes are a small share of what the overlay costs.
+
+\paragraph{UltraFPS terrain.} The standing-still scene, normal mode against \flag{--ultrafps} (which there changes
+nothing but the terrain program and its vertex), four rounds. Private memory falls from 406--428\,MB to
+364--366\,MB, about 50\,MB: the region buffers are half the size, and on this driver the process holds a copy of
+every buffer object as well. The drawing thread's CPU time is the same, 3.55 against 3.53\,ms a frame on average,
+as it should be --- the program replaces four pointer calls per region with four attribute calls. The GPU time was
+measured with \texttt{SC\_GPUTIME=1} and \texttt{SC\_TERRAIN\_REPEAT=8}: eight passes of the three opaque layers took
+3.6--5.0\,ms in the best second of a run either way, 0.45--0.6\,ms a pass, and the medians crossed between rounds.
+The RX~590 is not short of vertex bandwidth at 260\,000 quads; the program is for the GPU that is (an integrated
+one sharing system memory, where the halved vertex is also halved memory traffic), and on this machine what it
+measurably buys is the memory.
+\section{Instruction-level work: SIMD, the CPU it runs on, and the release build}
+\label{sec:perf-simd}
+
+DESIGN.md asks for the client to be optimised for x86\_64 with assembly-level work where it is acceptable, and
+the rest of this chapter is about where the time goes at the level of frames and ticks. This section is the level
+below: the inner loops that the frame and the tick call thousands of times, and the compiler. The rule for all of it
+is the same as for everything else in normal mode --- nothing it does may change a result. Worldgen has to stay bit
+for bit what vanilla's is, the mesher has to produce the same vertices, a chunk packet has to carry the same bytes;
+each change below was checked against the code it replaced on those terms, and the figures are measured.
+
+\paragraph{How it was measured.} Every figure here is a count of CPU cycles spent by the thread doing the work
+(\texttt{QueryThreadCycleTime} on Windows, \texttt{CLOCK\_THREAD\_CPUTIME\_ID} elsewhere), on the Intel Core
+i5-2500 (Sandy Bridge, four cores, SSE4.2 and AVX, no AVX2 or FMA) this chapter's other numbers come from. A cycle
+count is what is left when the machine is shared: the wall clock of a run on this machine moves by a factor of two
+with what else is running, the cycle count of the same work by a few per cent. The harnesses are small programs
+linked against the client's own objects, run from the copy root:
+\begin{itemize}[nosep]
+  \item \emph{terrain} and \emph{populate}: \src{tests/test\_gen.c}'s in-memory world, generating 256 chunks of
+        seed 1234567890123 (noise, biomes, surface, caves) and then populating a $17\times17$ square around the
+        origin (which generates another 289); cycles per chunk, and the hash of every chunk, which has to come out
+        the same in every build;
+  \item \emph{meshing}: every section within six chunks of the origin of the benchmark world
+        (\S\ref{sec:benchmark}, 919 sections, 584\,069 quads) built single-threaded through the batcher's own
+        \java{ChunkCache} view, three times, best of three; cycles per section, and a checksum over every vertex
+        attribute and every face group of every layer;
+  \item \emph{noise}: one chunk's worth of \java{NoiseGeneratorOctaves} calls (the depth noise and the main,
+        minimum and maximum limit noises of \java{ChunkGeneratorOverworld.generateHeightmap}, and the surface
+        noise), 576 chunks, compared double for double against the code it replaced on those and 20\,000 random
+        shapes, scales and positions (including coordinates near $\pm10^9$, where the 16\,777\,216 wrap matters).
+\end{itemize}
+\noindent In the game itself \texttt{SC\_MESHLOG=1} logs the batcher threads' CPU time per section built.
+
+\subsection{Choosing the instruction set at run time}
+
+The client is built for plain x86\_64 --- SSE2 is part of the architecture and nothing newer is assumed --- so one
+binary runs on any 64-bit x86 CPU. Code that has a faster form for a newer instruction set compiles that form with a
+function-level \texttt{target} attribute and picks it at run time from \src{src/cpu.c}, which reads CPUID and, for
+AVX, also asks XGETBV whether the operating system saves the YMM registers (a CPU that has AVX under a system that
+does not enable it must take the SSE path). Other architectures --- the client is built on OpenBSD and Linux on
+whatever they run on --- take the portable C path, which is the same code without the attribute. The start of the
+log says what was found:
+
+\begin{lstlisting}
+[INFO] cpu: Intel(R) Core(TM) i5-2500 CPU @ 3.30GHz: SSE2 SSSE3 SSE4.1 SSE4.2 POPCNT PCLMUL AVX; SIMD paths: avx
+\end{lstlisting}
+
+\noindent \texttt{SC\_SIMD} caps it --- \texttt{none} for the portable C everywhere, or \texttt{sse2},
+\texttt{sse41}, \texttt{avx}, \texttt{avx2} --- which is how the paths are compared with each other.
+
+FMA is detected and never used, and that is a decision rather than an omission. A fused multiply-add rounds once
+where Java rounds the product and then the sum, so any FMA in worldgen or in the simulation would move results off
+vanilla's. The same is true of the compiler doing it behind the code's back, which is the next subsection.
+
+\subsection{Floating point that rounds as Java's does}
+
+Java's \texttt{double} arithmetic is IEEE~754 with every operation rounded on its own, which is exactly what SSE2
+does --- \emph{as long as the compiler emits one instruction per operation}. Two things can stop it. One is
+\texttt{-ffast-math} (or \texttt{-Ofast}), which licenses the compiler to reorder sums and ignore the IEEE rules;
+nothing in the tree uses it, and it must never be added. The other is quieter: C allows a compiler to
+\emph{contract} \texttt{a*b+c} into one fused multiply-add wherever the target has one, and clang does so by
+default. The default x86\_64 target has no FMA instruction, so the default build cannot contract, but
+\texttt{CFLAGS='-O2 -march=native'} on any x86 CPU from 2013 on can --- a one-line test file shows one
+\texttt{vfmadd} in \texttt{a*b+c} under \texttt{-march=haswell}. The worldgen files had a
+\texttt{\#pragma STDC FP\_CONTRACT OFF} of their own already; the entities, physics, mob AI and the rest did not.
+The pragma is now in \src{src/util.h} and \src{src/mathx.h}, which every simulation file includes, and the same test
+file compiled through them has no \texttt{vfmadd}. Gcc ignores the pragma but does not contract in the ISO~C mode
+the build uses (\texttt{-std=c99}); the release flags below say \texttt{-ffp-contract=off} to both compilers anyway.
+
+\subsection{Worldgen noise}
+
+\java{NoiseGeneratorImproved.populateNoiseArray} fills a $5\times33\times5$ array per octave, forty octaves a
+chunk, and recomputes a great deal of it for every element: the $y$ coordinate, its lattice cell and its fade curve
+depend on $k$ alone, the $z$ ones on $j$ alone, and the first two levels of the permutation hash
+(\texttt{p[p[px] + py]} and its three neighbours) do not depend on $z$ at all --- yet vanilla works all of it out
+again for each of the 825 elements. The 3D case now works those out once per call and per column. What stays per
+element is vanilla's own quirk, kept exactly: the four $x$-lerps are recomputed only when the lattice cell in $y$
+changes (\texttt{k == 0 || py != last\_py}), so every $k$ of a run that shares a cell reuses lerps made with the
+$dy$ of the run's first $k$. Which $k$ start a run depends on $k$ alone too, so that is worked out once per call
+as well. The tail of the $y$ loop --- two lerps in $y$, one in $z$, the scaled add into the array --- is then a
+straight run over $k$, and the SSE2 and AVX versions do it two or four elements at a time with the same sequence of
+operations: subtract, multiply, add, each rounded. No double of the result changes, which the noise harness checks
+over 576 chunks and 20\,000 random calls, \src{tests/test\_gen.c} checks on every run (3000 calls against
+vanilla's loop written out in the test, run once per \texttt{SC\_SIMD} level), and its vanilla oracle checks end to
+end.
+
+\begin{longtable}{@{}lrr@{}}
+\toprule
+\textbf{Noise, one chunk's calls} & \textbf{Cycles} & \\
+\midrule
+\endhead
+vanilla's loop (before)            & 2.25\,M & \\
+reorganised, portable C            & 1.24\,M & $-45\,\%$ \\
+\quad with the SSE2 tail           & 1.22\,M & \\
+\quad with the AVX tail            & 1.20\,M & $-47\,\%$ \\
+\bottomrule
+\end{longtable}
+
+\noindent Almost all of it is the reorganisation; the vector tail is the smaller half of what is left, because
+what dominates now are the leading elements of each run, which are eight table look-ups and eight gradients
+apiece and do not vectorise without a gather the target does not have. Over the whole terrain step that is
+5.87 against 4.81\,Mcycles a chunk, $-18\,\%$.
+
+\java{WorldGenMinable} --- the ore and stone veins, some 2200 blobs a chunk --- was the single most expensive
+function of population. Its innermost loop divided once per cell to get the cell's distance along $z$, but that
+term depends on the cell's $z$ alone, as the $x$ and $y$ terms depend on $x$ and $y$; they are now computed once per
+blob and axis, and the test in the loop is vanilla's expression on the very same doubles. Population (with the
+terrain of the chunks it generates) went from 10.16 to 9.08\,Mcycles a chunk, $-11\,\%$; with the noise,
+11.18 to 9.08, $-19\,\%$, and every chunk hash and \src{tests/test\_gen.c}'s oracle unchanged.
+
+\subsection{Chunk meshing}
+
+A section's mesh build asks the world the same few thousand questions dozens of times over: every block's six
+\java{shouldSideBeRendered} tests read a neighbour each, every visible face's ambient occlusion reads a dozen block
+states and as many light values, a fluid reads its neighbours' heights. Each of those went chunk view, section,
+block, legacy-id table. Vanilla 1.12.2 already answers them from a cache (\java{RegionRenderCache}); the mesher
+now has its own, \texttt{WorldSectionCache} in \src{src/world.h}: the $20^3$ window of the section and the two
+blocks around it, its block states copied in once when the build starts and its light read on first use. While a
+build has it installed, \texttt{world\_get\_state} and \texttt{world\_get\_light\_for} answer from it, with
+exactly what the uncached path returns.
+
+The larger part is not reading at all. Most blocks of an underground section are a plain model --- stone, dirt,
+ore --- buried in other opaque cubes, and for such a block \java{BlockRendererDispatcher.renderBlock} draws
+nothing: every face's \java{shouldSideBeRendered} says no, and there is nothing else. It still cost the model
+lookup, the actual-state and offset calls and six face tests. \texttt{blockrender\_block\_hidden}
+(\src{src/render\_block.c}) recognises that case and skips the block: render type MODEL, neither
+\java{getActualState} nor \java{shouldSideBeRendered} overridden, a full bounding box, every quad of every variant
+the state could pick culled against a face, and all six neighbours opaque cubes (read from a byte per cell the
+cache fills in). Each of those is a pure read, the state-dependent half is remembered from one block to the next
+of the same state, and any ``no'' falls through to the full path. Mod blocks never take it (their class overrides
+the side test), nor does anything while a Lua mod supplies its own block models.
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Meshing, kcycles per section} & \textbf{Before} & \textbf{After} & \\
+\midrule
+\endhead
+smooth lighting, fancy graphics (the defaults) & 4484 & 2713 & $-39\,\%$ \\
+smooth lighting minimum, fancy                 & 4670 & 2712 & $-42\,\%$ \\
+smooth lighting off, fancy                     & 3182 & 1500 & $-53\,\%$ \\
+smooth lighting, fast graphics                 & 3963 & 2158 & $-46\,\%$ \\
+smooth lighting off, fast graphics             & 3091 & 1370 & $-56\,\%$ \\
+\bottomrule
+\end{longtable}
+
+\noindent The checksum over every vertex of every layer and every face group is the same before and after in all
+five, and on the halloween test world as well (2200 against 3878\,kcycles). \src{tests/test\_render\_chunks.c}
+--- the face culling, the hand-computed ambient occlusion values and the face-group sweep --- passes unchanged.
+On screen, the frozen benchmark scene was shot from four cameras by the binary before and after the change and
+compared pixel by pixel: two runs of the old binary disagree with each other in up to 64\,000 pixels (by one level:
+the sky's sub-tick phase), and the new binary's shots fall inside that noise, agreeing with one of the old runs
+to within 0--9 pixels, the same floor two runs of one binary show (\S\ref{sec:drawbatch}). A section is built on
+a batcher thread, so this is the time terrain takes to appear while travelling, not the frame rate.
+
+\subsection{Chunk packets and chunk loading}
+
+\java{BlockStateContainer.write} turns a section into the palette and the packed longs of \java{SPacketChunkData},
+and the server does it for every section it sends. Its palette search ran for every one of the 4096 entries, twice
+--- once to build the palette, once to find each entry's index; a block equal to the one before it, which is most
+of a section, is now taken from the one before. The client's \java{BlockStateContainer.read} put the longs back
+together byte by byte for every entry; it now turns them into native words once. Over 6000 sections of mixed
+palettes, runs and sizes, and garbled and truncated copies of the same, the bytes written and every value read
+back (including the failures) are the same as before; writing takes 105 instead of 324\,kcycles a section, reading
+43 instead of 70. Loading a chunk from its region file converts every block from its saved id and metadata to the
+stored state through \java{Block.getStateFromMeta} and back; runs of the same id share the answer now. Loading the
+225 chunks around the benchmark's origin --- the read, the inflate, the NBT and the conversion --- went from 3.26 to
+2.39\,Mcycles a chunk ($-27\,\%$) with that and the inline block look-up together, the chunks unchanged (the mesh
+checksum above is computed from them).
+
+\subsection{The release build}
+
+\texttt{make} builds with \texttt{-O2}, as it always has. \texttt{make release} builds the same client with
+\texttt{-O3} and link-time optimisation, and \texttt{make pgo} adds profile-guided optimisation on top: an
+instrumented client plays \src{tests/scripts/pgo.txt} off-screen in a throwaway game directory (a new world, a
+sprinting flight over fresh terrain, chunk reloads, night, mobs, the inventory) and the release build is compiled
+again with the profile it wrote (Chapter~\ref{ch:building}). Neither changes what the program computes --- the flags
+are spelled out so that floating point cannot be relaxed (\texttt{-ffp-contract=off}, never \texttt{-ffast-math})
+and they name no \texttt{-march}, so the binary still runs on any x86\_64 --- and the hashes and checksums of both
+harnesses come out the same in every build.
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Mcycles (meshing: kcycles)} & \textbf{make} (\texttt{-O2}) & \textbf{make release} & \textbf{make pgo} \\
+\midrule
+\endhead
+terrain, per chunk               & 4.77 & 4.16 ($-13\,\%$) & 4.00 ($-16\,\%$) \\
+terrain and population, per chunk & 9.14 & 8.30 ($-9\,\%$)  & 8.02 ($-12\,\%$) \\
+meshing, per section              & 2729 & 2292 ($-16\,\%$) & 2044 ($-25\,\%$) \\
+loading from the region file, per chunk & 2.41 & 2.30 ($-4\,\%$) & 2.25 ($-7\,\%$) \\
+\bottomrule
+\end{longtable}
+
+\noindent The profile is the one \texttt{make pgo} wrote from its own training run, not one taken on the harnesses,
+so these are what the target gives and not a best case. Against the code before this section's changes, built the
+plain way, terrain is $-32\,\%$, terrain with population $-28\,\%$ and meshing $-54\,\%$ (4480\,kcycles a section
+to 2044). \src{tests/test\_gen.c} built with the release flags passes, oracle included, and so does it with
+\texttt{SC\_SIMD=none} and \texttt{sse2}; the client \texttt{make pgo} produced plays the screenshot scene above
+within the same noise floor as the plain build.
+
+\subsection{What was measured and left alone}
+
+\paragraph{The frustum test.} Six planes against a section's box, once per section the visibility walk reaches.
+The whole walk is 0.13--0.19\,ms of a frame at render distance~12 (\texttt{SC\_FRAMELOG}'s \texttt{walk}), and
+most of that is the walk's column look-ups, not the plane tests; four planes at a time would save microseconds.
+
+\paragraph{The animated textures.} \java{TextureMap.updateAnimations} is 3.2\,ms of a tick, and all of it is the
+driver's \gl{glTexSubImage2D} calls (\S\ref{sec:negative}). The one piece of it that is CPU arithmetic, the
+interpolated sprites (command blocks, magma, prismarine), mixes some 4800 pixels a tick, a few hundredths of a
+millisecond however it is done.
+
+\paragraph{The mipmaps.} \java{TextureUtil.generateMipmapData} is a \texttt{pow} per channel per pixel and could
+be a table, but a table only reproduces \texttt{pow} if the C library's \texttt{pow} is monotonic in the last place,
+which no standard promises and which the atlas would then depend on; it runs once per resource load.
+
+\paragraph{Light propagation.} \java{World.checkLightFor} is a breadth-first walk whose every step depends on the
+last; there is nothing in it for SIMD, and it is about 3\,\% of the server thread while travelling. What did help
+it is the mesher's cache above, which takes the client's light reads during a build off the chunk path.
+
+\paragraph{Smaller changes to the mesher that did not show.} Before the cache and the skip, three changes that
+each removed instructions from the per-block path were measured and made no difference beyond the harness's
+1--2\,\% spread: \texttt{bs\_block} inline instead of a call, the face loop gathering the model's cull faces once
+instead of once per face, and \java{shouldSideBeRendered}'s bounding box fetched once per block instead of once per
+face. Measured again on top of the cache and the skip, where what is left of a build is mostly the visible blocks,
+the last of them is worth 1--2\,\% (2705 against 2740\,kcycles a section, three runs each), and they are kept;
+but they were never where the time went. The time was in asking the same questions again, and the answer was to
+stop asking.
+
+\paragraph{AVX2.} The test machine has no AVX2, so no AVX2 path was written: a path nobody has run is a path
+nobody has checked against the portable one, and every path here is required to agree with it. The dispatch in
+\src{src/cpu.c} has the level ready for when one is.
+
+\paragraph{Third-party libraries.} Two would pay, and neither is fetched here. \emph{libdeflate}
+(github.com/ebiggers/libdeflate) decompresses DEFLATE two to three times faster than zlib, and decompression ---
+reading region files and chunk packets --- has no byte-identity constraint, since any correct inflater gives the
+same bytes back. Compression does: \src{src/compress.c} reproduces vanilla's region files byte for byte because
+\java{java.util.zip.Deflater} \emph{is} zlib at level~6 (\src{tests/test\_deflate.c}), and libdeflate's or
+zlib-ng's compressors produce different, equally valid streams, so they could only ever replace the reading half.
+\emph{zlib-ng} in its zlib-compatible mode is the other candidate for the same reading half (and its CRC-32 and
+Adler-32 use PCLMUL and SSSE3), with the same caveat for writing.
+\section{Work off the main threads}
+\label{sec:perf-threads}
+
+DESIGN.md asks for multithreading where it pays. The rule every piece of it keeps is the one the server thread, the
+chunk batcher and the generation pool already keep: a worker computes a value from inputs nobody else is writing, and
+the thread that owns the state takes it at the moment the single-threaded code would have computed it. So nothing
+below changes the order in which anything happens on the game thread or the server thread, the bytes written to a
+save or to the network, or a pixel. The proof: the suites (the same results as the build before, failures
+included); the loading screen's frames compared pixel for pixel with the build before's (identical); a scripted
+scene on a saved world, which differs from the build before by no more than the build before differs from itself
+run twice (water and lava animation frames and the camera's position within a tick); a spawn area generated with
+and without the pool, identical chunk for chunk; and region files written with and without the compressors,
+identical byte for byte but for the timestamp table.
+None of it is an UltraFPS deviation: it is all on in normal mode, and each part has an environment variable that
+turns it off for an A/B run. \src{src/sc\_thread.h} holds the mutex, condition variable and thread wrappers the new
+code shares, header-only so that the tests and the dedicated server link nothing new.
+
+What was measured was measured on the four-core machine of \S\ref{sec:benchmark} while it was fully loaded by other
+work --- a virtual machine and three other builds held it at 100\,\% throughout --- so every comparison is between
+arms of one binary, interleaved, and the spread is given. On an idle machine the workers have whole cores to
+themselves and the gains are larger, not smaller.
+
+\paragraph{Start-up: the model loader's files.} \java{ModelLoader} and \java{TextureMap} read some 2800 of the
+default resources one after another (every blockstate, every block and item model, every block and item texture),
+and on Windows the cost is the file opens, not the bytes: a third of a millisecond each with the virus scanner
+looking at every one, 0.8--1.3\,s in all in a scratch benchmark of the bare reads, and some 1.5\,s of the model
+phase in the game. \src{assets.c} now has three workers (\texttt{SC\_ASSET\_WORKERS}, one fewer than the cores)
+read those files and decode the PNGs, started the moment the default resources are indexed --- so at start-up
+they run while the window and its GL context are created, which is two seconds of the main thread spent inside the
+driver --- and \texttt{default\_load} hands over the bytes a worker read instead of opening the file again. It is a
+cache of \texttt{default\_load}'s own result for files that do not change during a run, taken only where
+\texttt{default\_load} would have read the file itself, so a resource pack, a Forge jar or a Lua mod still answers
+first wherever it did, every warning is the same, and the parse order on the main thread is unchanged. A resource
+reload starts the same prefetch at the top of \java{Minecraft.refreshResources}.
+
+\paragraph{Start-up: the loading screen.} \java{Minecraft.drawSplashScreen} draws vanilla's Mojang screen once and
+leaves it there. This client redrew it from every \texttt{splash\_push} and \texttt{splash\_pop} of the model loader
+--- ten redraws, each ending in a buffer swap that waits for vsync, 0.9--1.1\,s of a two-second model load with
+vsync on (0.19--0.45\,s with it off). It is now drawn once, and again only when what it shows changes: the window's
+size or focus, or a resource pack that replaces the logo. FML's screen, which animates, is unchanged (and is drawn
+on its own thread anyway). The first frame is pixel-identical; there are two redraws in a start instead of ten.
+
+\paragraph{Start-up: the narrator.} \java{Narrator.getNarrator} looks for a speech engine, which on Windows is COM
+and the SAPI voice: 0.3--0.45\,s, already on the narrator's own thread but waited for where \texttt{narrator\_init}
+is called. The search now starts with the asset prefetch, so it too runs during the window's creation, and
+\texttt{narrator\_init} waits only for what is left of it (usually nothing).
+
+\noindent Five interleaved start-ups to the main menu of each build, the one before this work and this one (vsync on,
+as \texttt{options.txt} defaults it), seconds:
+
+\begin{center}
+\begin{tabular}{lrr}
+  \toprule
+                                                         & before            & after \\
+  \midrule
+  model loading (sound ready $\rightarrow$ models done)  & 1.60--3.34 (mean 2.31) & 0.15--0.52 (mean 0.27) \\
+  the loading screen's redraws                           & 13--16 frames, 1.11--2.35 & 2 frames, 0.16--0.67 \\
+  window created $\rightarrow$ first frame of the menu   & 1.99--4.32 (mean 2.89) & 0.52--1.91 (mean 0.83) \\
+  process start $\rightarrow$ first frame of the menu    & 3.55--7.62 (mean 5.16) & 1.68--4.61 (mean 3.08) \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Of the 2.3\,s the model phase lost, the prefetch alone is worth some 1.2\,s (the same binary with
+\texttt{SC\_ASSET\_WORKERS=0}: 1.47\,s against 0.23\,s over five pairs) and the splash the rest.
+\noindent The window itself (1.2--5.3\,s on this machine, all of it in the driver) is where the spread comes from;
+nothing in the client can shorten it, which is why the work above is moved underneath it rather than sped up.
+
+\paragraph{Resource reloads.} F3+T or a change of packs: the model loader's half fell from 0.86--1.44\,s (mean
+1.16) to 0.38--0.70\,s (mean 0.54) over eight reloads of each arm. Two waits that had nothing to do with resources
+went too. \texttt{chunks\_quiesce} waited for every section build in the batcher's queue to finish, and then the
+reload marked every section for a rebuild anyway; the builds no thread has started are now taken back instead
+(the section is marked for its rebuild, its columns unpinned), and only the running ones are waited for --- the
+same is done before the renderer shuts down for a dimension change or a quit. And the batcher threads run below the
+game thread's priority, so on a machine whose cores are busy with something else at normal priority they got no
+time at all until Windows' starvation boost let them finish, every few seconds: the wait was 1.5--6.2\,s. They now
+run at normal priority for as long as the game thread waits for them (\texttt{pool\_drain}), and the wait is
+2--90\,ms. \texttt{SC\_TIMELOG=1} logs each reload's listeners: \texttt{reload: 525 ms (ms: quiesce 2 lang 3
+textures 10 sounds 58 fonts+colours 2 models 395 atlas upload 53)}.
+
+\paragraph{Saving.} The chunk writer (\java{ThreadedFileIOBase}) spends nearly all its time in zlib: 2.6\,ms a chunk
+at level~6, against well under a millisecond for the file write, so a world left right after exploring --- hundreds
+of chunks still queued --- kept ``Saving world'' up for seconds. Compressor threads (\texttt{SC\_SAVE\_WORKERS},
+one fewer than the cores) now deflate the queued chunks ahead of the writer, which still takes the entries one at a
+time in queue order and writes them itself, so the region files get the same sectors in the same order. Same zlib
+call, same bytes: 800 chunks written with and without the compressors give region files identical byte for byte
+except the timestamp table. The compressors run below the game thread's priority, so a frame never waits for one,
+except while somebody waits for the queue to empty (a world being closed), when they run at the waiter's priority
+for the same reason the batcher does. From the last of 800 queued chunks to the last written, three interleaved
+runs: 2.07--2.47\,s with the writer alone, 1.28--1.44\,s with two compressors, 1.03--1.16\,s with three.
+\texttt{SC\_TIMELOG=1} logs what a world's close saved and how long the queued writes took after it.
+
+\paragraph{The server's network writes.} Vanilla's \java{NettyCompressionEncoder} and
+\java{NettyEncryptingEncoder} run on Netty's event loop, so the server thread only serialises a packet. Here the
+server thread framed and deflated every packet for a remote player itself --- 0.4\,ms for a chunk, the larger half of
+sending it. Every remote connection now has a writer thread beside its reader (\texttt{net\_conn\_start\_writer};
+\texttt{SC\_NET\_WRITER=0} turns it off): a send copies the payload into the connection's queue with the compression
+threshold it was sent under, and the thread frames, compresses, encrypts and writes in that order, so the bytes on
+the wire are the same. A packet the server marks the connection closed straight after (the status pong, a
+disconnect) still goes out, as it did. Measured with a LAN-published world and a second client teleporting into new
+terrain every four seconds, two pairs of runs, from \texttt{SC\_TICKLOG}'s \texttt{svtick} line, which now ends with
+the server thread's time inside the send calls: 69 and 78\,ms of every second (worst second 519 and 617\,ms) before,
+10 and 11\,ms (worst 93 and 107) after; the server thread's CPU time fell from 223 and 190\,ms/s to 183 and
+165\,ms/s. The dedicated server shares the code and the gain. The client keeps its sends on its own thread: they
+are few and small.
+
+\paragraph{Spawn area and dimension changes.} \texttt{world\_request\_chunks} --- a player's landing site in another
+dimension, and once both servers' start, whose spawn area is now \java{initialWorldChunkLoad}'s own loop over its 625
+chunks in vanilla's order (chapter~\ref{ch:world}), which tells the pool its chunks the same way --- loads a
+spiral of chunks synchronously on the server thread. It now names the spiral to the terrain generation pool
+(\src{gen\_pool.c}) forty chunks ahead of the loop, so their terrain is generated (or, saved, read) on the pool's
+workers while the chunks before them are populated; the loop loads them in the same order as before. 289 chunks
+generated through it with and without the pool are identical chunk for chunk; the pool served 264 of them, the
+rest it had not started and the loop generated itself. On this loaded machine the time was within the noise
+(6.1--7.6\,s either way): population and lighting, which stay on the server thread in their order, are most of a
+chunk here.
+
+\paragraph{What was already off the main threads.} Chunk saves were already written by a thread of their own, a
+saved chunk's region read, inflate and NBT parse were already done by the generation pool ahead of the chunk
+provider, sound files are decoded on the sound loader's thread and streams on the mixer's, the integrated server
+has its own thread, and section meshes are built by the batcher. The client's reader thread already inflates and
+decrypts what arrives.
+
+\paragraph{Not done, because it does not pay.} Particle updates in parallel: with some thousands of particles alive
+--- a block-crack and cloud storm of 500 new particles every ten frames over a stone floor ---
+\texttt{SC\_PROFDUMP} put the whole of \java{ParticleManager.updateEffects} at 0.8--5.5\,ms per wall second, a
+quarter of a millisecond a tick at most; a thread hand-off would cost about what it saves, and the particles share
+one random stream whose order would have to be kept. The texture animation is one \gl{glTexSubImage2D} per sprite
+on the thread that owns the context (\S\ref{sec:negative}), so there is nothing to move. The client's parse of a
+chunk packet is a few tens of microseconds a chunk (\S\ref{sec:perf-tick}), and the decompression of what arrives is
+already on the reader thread.
+
+\section{Libraries}
+\label{sec:perf-libs}
+
+DESIGN.md's third item is optimised third-party libraries. Three were candidates beside the required ones
+(\S\ref{sec:syslibs}): libdeflate for DEFLATE, libspng (on zlib-ng) for PNG, and mimalloc as the allocator. Two are
+in, as optional libraries the build finds in \src{build/deps} (\S\ref{sec:fastlibs}); the third measured as a loss
+and is out. None of them may change an output byte, and none does: inflate and PNG decoding are deterministic, and
+the tests compare every stream and every image both ways (Chapter~\ref{ch:formats}).
+
+\paragraph{How it was measured.} The machine was what \S\ref{sec:perf-threads} describes, only more so: a virtual
+machine held it at 100\,\% throughout, and the frame-rate benchmark of \S\ref{sec:benchmark} could not separate the
+arms at all --- the same binary took between 7 and 72\,s to settle render distance~16 on the frozen world, run to
+run. So each library was measured in the client's own code where it is called, in the calling thread's own cycles
+(\texttt{QueryThreadCycleTime}, which a preempted thread is not charged for), with the arms interleaved, and the
+end-to-end runs were kept for what they can still show, which is memory. The arms were one tree built five ways
+--- none, each library alone, all three --- differing only in \src{compress.o}, \src{png.o} and the allocator.
+
+\paragraph{libdeflate: inflate.} Every chunk of the reference worlds and the halloween save (16\,191 chunks,
+49\,MB compressed, 875\,MB of NBT), decoded by each inflater in turn:
+
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Inflater & Time \\
+\midrule
+zlib 1.3 (\texttt{inflate}, streaming)               & 2.84--2.89\,s \\
+zlib-ng 2.2 (\texttt{zng\_inflate}, streaming)       & 1.29--1.38\,s \\
+libdeflate, first guess 4$\times$ the input           & 1.54--1.83\,s (34\,596 second passes) \\
+libdeflate, first guess 32$\times$ the input          & 0.65--0.75\,s (213 second passes) \\
+libdeflate, size known                               & 0.59--0.78\,s \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent libdeflate decodes a whole stream into a buffer that must already be big enough, and a region chunk does
+not say how big its NBT is. A chunk's NBT is 18 times its compressed size on average, so a first guess of four
+times meant three passes for nearly every chunk and lost to zlib-ng; 32 times needs a second pass for one chunk in
+76 and the buffer is trimmed afterwards. Every other caller knows the size. In the client's own chunk read ---
+\texttt{region\_read\_chunk}: the read, the inflate and the NBT parse --- over the 2427 chunks of the frozen
+benchmark world, a chunk went from 545--573 to 261--276\,kcycles ($-52\,\%$).
+
+\paragraph{libdeflate: the network.} \java{NettyCompressionEncoder} deflates every packet over the threshold, and a
+chunk packet is the big one; the other end inflates whatever stream it is sent. Over 2353 chunks' NBT as payloads,
+zlib at level~6 took 3.3--3.5\,Mcycles a payload and libdeflate at level~6 1.38 (2.4 times as fast), the two
+streams together 9.09\,MB either way --- the same bandwidth. Inflating a payload of known length went from 0.40--0.42
+to 0.12--0.13\,Mcycles. Region files and \texttt{.dat} files stay on zlib, so that saved bytes stay vanilla's
+(\S\ref{sec:compression}): UltraFPS mode could take the faster deflate there too without breaking compatibility, but
+saves are written on the region writer's thread and the queued writes at a world's close finish in 150\,ms, so there
+is nothing for it to win and the files would stop being byte-identical. It does not.
+
+\paragraph{libspng and zlib-ng: PNG.} Every PNG of the default resources (1407), of the mod corpus's jars (7686) and
+the generated set of \src{tests/test\_png.c} (416), decoded by each:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Decoder & All 9509 & Default resources \\
+\midrule
+libpng 1.6 (on zlib)          & 5418--5584\,Mcycles & 657--697 \\
+libspng on stock zlib         & 4076--4095 (1.33$\times$) & 580--587 \\
+libspng on zlib-ng            & 2907--2939 (1.90$\times$) & 559--567 (1.23$\times$) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Half of what libspng gains is zlib-ng's inflate, which is why zlib-ng is built at all. The default
+resources gain least because most of them are 16$\times$16 sprites, where both decoders spend their time setting up
+(85 against 88\,kcycles an image); on the 350 images of up to 256$\times$256 it is 1392 against 1766. At start-up
+the decoding is on the asset prefetch's workers (\S\ref{sec:perf-threads}), hidden behind the window's creation, so
+it shortens the start only on a machine with fewer cores than workers; what it always saves is CPU, and a resource
+pack's reload or a modpack's textures (the corpus) are where the factor of two lands.
+
+\paragraph{mimalloc: measured, and left out.} mimalloc 2.1.7 was put in as the process allocator by defining
+\texttt{malloc}, \texttt{calloc}, \texttt{realloc} and \texttt{free} in the executable --- mingw-w64 declares those
+four without \texttt{dllimport}, so a definition in the executable wins at link time for all statically linked
+code --- with pointers mimalloc does not own (\texttt{mi\_is\_in\_heap\_region}) handed back to the UCRT's own
+\texttt{free}, so that nothing allocated by \texttt{ucrtbase.dll} could be freed by the wrong heap. It helped
+single-threaded allocation: the chunk read above went from 560 to 485\,kcycles alone and from 270 to 214 with
+libdeflate, and a 16$\times$16 PNG cost 52 instead of 85\,kcycles. It did not help where the client is
+multithreaded, and it cost memory everywhere:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & UCRT heap & mimalloc \\
+\midrule
+test\_mobs, CPU                                & 67.3--67.7\,s & 66.3--68.7\,s \\
+test\_commands, CPU                            & 10.5--12.1\,s & 11.1--11.3\,s \\
+test\_blocks, CPU                              & 3.2--3.4\,s & 5.3--5.9\,s \\
+start-up to the menu, working set              & 76--77\,MB & 88--98\,MB \\
+loading render distance 16, peak working set   & 370--405\,MB & 416--463\,MB \\
+loading render distance 16, peak private bytes & 585--633\,MB & 768--816\,MB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Its options were tried against the memory: \texttt{MIMALLOC\_EAGER\_COMMIT=0},
+\texttt{MIMALLOC\_PURGE\_DELAY=0} and both brought the private bytes down to 679--726\,MB but not the working set
+(410--425\,MB), and the immediate purge doubled the CPU of the load (13--18\,s against 7.5). Eleven per cent more
+resident memory and a quarter more committed, for no measurable CPU in the threaded workloads, is not what UltraFPS
+mode or anybody else wants; the UCRT heap stays. \src{tools/deps/fastlibs.sh} no longer builds it.
+
 \section{Things that were tried and did not pay}
 \label{sec:negative}
+
+\paragraph{Copying the animated sprites on the GPU.} \java{TextureMap.\allowbreak{}updateAnimations}' uploads are expensive
+here in wall time: with \texttt{SC\_FRAMELOG}'s new \texttt{animated sprites} figure they take 0.6--7\,ms of a frame,
+more than the drawing thread's whole CPU time, because a \gl{glTexSubImage2D} into the atlas the GPU is still drawing
+from waits for it or makes the driver copy the texture. So every frame of every animated sprite, with its mip
+levels, was put once into a texture of its own when the atlas is uploaded (256 frames, $1024\times128$), and a tick's
+frame changes became GPU copies --- one framebuffer draw per mip level of texel-aligned quads with nearest sampling,
+or, where the driver has it, one \gl{glCopyImageSubData} per sprite and level. Both are exact: with
+\texttt{SC\_ANIMCHECK} reading the atlas back after every tick, 54\,510 and 18\,585 copied sprite levels compared
+byte for byte with what the upload writes, and none differed. Both are much slower. Three arms, interleaved:
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+\textbf{Path} & \textbf{Animated sprites} & \textbf{Drawing thread} & \textbf{Frame rate, p50} \\
+\midrule
+\endhead
+\gl{glTexSubImage2D}, vanilla's way          & 1.0--1.1\,ms/frame & 2.64--2.74\,ms/frame & 74--81\,fps \\
+Framebuffer draw                             & 3.3--3.5\,ms/frame & 3.96--4.66\,ms/frame & 43--52\,fps \\
+\gl{glCopyImageSubData}                     & 3.5--4.2\,ms/frame & 4.49--4.88\,ms/frame & 32--46\,fps \\
+\bottomrule
+\end{longtable}
+
+\noindent The copies themselves are cheap; what is not is what follows them. A texture the GPU has written is, to
+this driver, one it has to treat differently from one the CPU uploaded --- every frame's drawing got slower, not just
+the copy. The upload stays as vanilla has it, and the code was taken out again.
+
+\paragraph{The sky in vertex buffers.} Vanilla's \java{RenderGlobal} puts the two sky planes and the star field in
+buffer objects when \java{useVbo} is on, and this client keeps them in display lists. Doing what vanilla does ---
+the same geometry in three vertex buffers, drawn with the position pointer and \gl{glDrawArrays}\texttt{(GL\_QUADS)},
+rebuilt when the option changes --- drew the same pixels (\texttt{freeze} and \texttt{glpath}: the sky at dusk and
+at midnight) and cost the drawing thread more, 2.96, 2.96 and 3.32\,ms a frame against 2.65, 2.80 and 4.18 with
+the display lists, in three interleaved rounds whose last was disturbed. A display list of quads is compiled once by
+this driver; a buffer of quads is converted at every draw. The display lists stayed.
+
+\paragraph{Streaming the batches.} See Section~\ref{sec:perf-gl}: a 4\,MB buffer object written with
+\gl{glMapBufferRange}\texttt{(INVALIDATE\_RANGE | UNSYNCHRONIZED)} and orphaned when full, against the driver's copy of
+client memory. It gave back everything the batching had saved. Taken out.
+
+\paragraph{Instanced particles.} Drawing each particle as an instance, its billboard built in a vertex shader, was
+considered for UltraFPS and not built: the batch is already one draw call per layer, and of the 3\,ms a frame the
+particle scene adds to the drawing thread, the submission is the third of a millisecond batching removed --- the rest
+is the per-particle work on the CPU (the light lookup, the billboard, the ticking), which instancing would not touch.
 
 \paragraph{Giving a dropped column's vertex spans back in one merge.} (What this was chasing has since gone
 somewhere else: most of what a dropped column was freeing were the meshes of sections the visibility walk never

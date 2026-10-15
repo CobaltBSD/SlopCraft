@@ -1,34 +1,49 @@
-/* render_player.c - RenderPlayer (ModelPlayer + LayerBipedArmor, LayerHeldItem, LayerCustomHead, LayerElytra) and
- * GuiInventory.drawEntityOnScreen. Skins: DefaultPlayerSkin without a UUID -> steve. */
+/* render_player.c - RenderPlayer (ModelPlayer, default and slim, with LayerBipedArmor, LayerHeldItem, LayerArrow,
+ * LayerDeadmau5Head, LayerCape, LayerCustomHead, LayerElytra and LayerEntityOnShoulder), RenderPlayer.renderRightArm /
+ * renderLeftArm for the first-person hand, and GuiInventory.drawEntityOnScreen. Skins come from skins.c: the player
+ * list entry's textures when the launcher's cache holds them, else DefaultPlayerSkin for the UUID (Steve, or Alex
+ * with the slim arms for half of all UUIDs). */
 #include "render_mobs.h"
 #include "options.h"
 #include "item.h"
 #include "model_entity_passive.h"
 #include "net.h"               /* another player's bed (SPacketUseBed) */
+#include "skins.h"
 #include <string.h>
 #include <math.h>
 
 int item_use_action(const ItemStack *s);
 
-static LivingRenderer *g_player_renderer;
+static LivingRenderer *g_player_renderer;     /* RenderManager.playerRenderer, skinMap "default" */
+static LivingRenderer *g_slim_renderer;       /* skinMap "slim": new RenderPlayer(renderManager, true) */
+
+#define wearing(e, part) skins_wearing(e, part)
+enum { PART_CAPE = SKIN_PART_CAPE, PART_JACKET = SKIN_PART_JACKET, PART_LEFT_SLEEVE = SKIN_PART_LEFT_SLEEVE,
+       PART_RIGHT_SLEEVE = SKIN_PART_RIGHT_SLEEVE, PART_LEFT_PANTS = SKIN_PART_LEFT_PANTS,
+       PART_RIGHT_PANTS = SKIN_PART_RIGHT_PANTS, PART_HAT = SKIN_PART_HAT };
 
 /* RenderPlayer.setModelVisibilities */
 static void set_model_visibilities(LivingRenderer *r, Entity *e) {
     ModelPlayer *mp = (ModelPlayer *)r->model;
     Player *p = e->player;
-    if (p && p->game_type == 3) {
+    int spectator = p ? p->game_type == 3 : entity_is_spectator(e);
+    if (spectator) {
         mdl_player_set_visible(mp, 0);
         mp->b.head->show = 1;
         mp->b.headwear->show = 1;
         return;
     }
     mdl_player_set_visible(mp, 1);
-    mp->cape->show = 0;
-    mp->deadmau5->show = 0;
+    mp->b.headwear->show = (unsigned char)wearing(e, PART_HAT);
+    mp->body_wear->show = (unsigned char)wearing(e, PART_JACKET);
+    mp->left_legwear->show = (unsigned char)wearing(e, PART_LEFT_PANTS);
+    mp->right_legwear->show = (unsigned char)wearing(e, PART_RIGHT_PANTS);
+    mp->left_armwear->show = (unsigned char)wearing(e, PART_LEFT_SLEEVE);
+    mp->right_armwear->show = (unsigned char)wearing(e, PART_RIGHT_SLEEVE);
     mp->b.is_sneak = entity_is_sneaking(e);
     const ItemStack *main = ent_equipment(e, 0), *off = ent_equipment(e, 1);
     ArmPose a = ARM_EMPTY, a2 = ARM_EMPTY;
-    int in_use = p ? p->item_in_use_count > 0 : 0;
+    int in_use = p ? p->item_in_use_count > 0 : ent_int(e, "hand_active", 0);
     if (!stack_empty(main)) {
         a = ARM_ITEM;
         if (in_use) {
@@ -41,7 +56,7 @@ static void set_model_visibilities(LivingRenderer *r, Entity *e) {
         a2 = ARM_ITEM;
         if (in_use && item_use_action(off) == 3) a2 = ARM_BLOCK;
     }
-    if (e->kind != ENT_PLAYER || g_options.main_hand_right) {
+    if (!rm_main_hand_left(e)) {   /* getPrimaryHand() == RIGHT */
         mp->b.right_arm_pose = a;
         mp->b.left_arm_pose = a2;
     } else {
@@ -69,7 +84,7 @@ static int bed_facing(Entity *e, int bx, int by, int bz) {
     return w && BS_ID(bs) == 26 ? bs_get(bs, &PROP_HFACING) + 2 : -1;
 }
 
-static void player_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
+static void player_do_render_as(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
     double d4 = y;
     if (entity_is_sneaking(e)) d4 -= 0.125;
     /* RenderPlayer.renderLivingAt: a sleeping player is drawn at its renderOffset (EntityPlayer.setRenderOffsetFor-
@@ -84,6 +99,17 @@ static void player_do_render(LivingRenderer *r, Entity *e, double x, double y, d
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);   /* GlStateManager.Profile.PLAYER_SKIN */
     rl_do_render(r, e, x, d4, z, yaw, partial);
     glDisable(GL_BLEND);
+}
+
+/* RenderManager.getEntityRenderObject: AbstractClientPlayer.getSkinType picks the "default" or the "slim" renderer;
+ * Forge's RenderPlayer.doRender posts RenderPlayerEvent.Pre before it all (a handler may cancel the drawing) and
+ * RenderPlayerEvent.Post after */
+static void player_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
+    PlayerSkin sk;
+    if (g_rm_render_event_hook && g_rm_render_event_hook(e, 1, 0, x, y, z, partial)) return;
+    skins_for_entity(e, &sk);
+    player_do_render_as(sk.slim && g_slim_renderer ? g_slim_renderer : r, e, x, y, z, yaw, partial);
+    if (g_rm_render_event_hook) g_rm_render_event_hook(e, 1, 1, x, y, z, partial);
 }
 
 static void player_pre_render(LivingRenderer *r, Entity *e, float partial) {
@@ -109,6 +135,22 @@ static void player_apply_rotations(LivingRenderer *r, Entity *e, float age, floa
         return;
     }
     rl_apply_rotations_default(r, e, age, yaw, partial);
+    if (entity_is_elytra_flying(e)) {
+        /* RenderPlayer.applyRotations while gliding: the body pitched along the look (eased in over the first ten
+         * ticks of flight), then turned from the look towards the direction of travel */
+        float f4 = (float)entity_get_int(e, "ticks_elytra_flying", 0) + partial;
+        float f5 = clampf(f4 * f4 / 100.0f, 0.0f, 1.0f);
+        glRotatef(f5 * (-90.0f - e->rotationPitch), 1.0f, 0.0f, 0.0f);
+        Vec3d look = entity_look(e, partial);
+        double d = e->motionX * e->motionX + e->motionZ * e->motionZ;
+        double d2 = look.x * look.x + look.z * look.z;
+        if (d > 0.0 && d2 > 0.0) {
+            double d3 = (e->motionX * look.x + e->motionZ * look.z) / (sqrt(d) * sqrt(d2));
+            double d4 = e->motionX * look.z - e->motionZ * look.x;
+            double sign = d4 > 0.0 ? 1.0 : d4 < 0.0 ? -1.0 : 0.0;   /* Math.signum */
+            glRotatef((float)(sign * acos(d3)) * 180.0f / (float)M_PI, 0.0f, 1.0f, 0.0f);
+        }
+    }
 }
 
 /* LayerArrow: arrows stuck in the player, placed on random model boxes (java.util.Random seeded by entity id) */
@@ -152,6 +194,109 @@ static void layer_arrow(LivingRenderer *r, Entity *e, float f, float f2, float p
     rm_lighting(1);
 }
 
+/* LayerDeadmau5Head: the two ears, for a player named deadmau5 (hasSkin is true for anyone with a player list
+ * entry: NetworkPlayerInfo.getLocationSkin falls back to the default skin, never null) */
+static void layer_deadmau5(LivingRenderer *r, Entity *e, float f, float f2, float partial, float f4, float f5, float f6, float f7, void *data) {
+    (void)f; (void)f2; (void)f4; (void)f5; (void)f6; (void)data;
+    const char *name = net_player_entity_name(e);
+    if (!name || strcmp(name, "deadmau5") || e->invisible) return;
+    PlayerSkin sk;
+    skins_for_entity(e, &sk);
+    if (!sk.has_info) return;
+    ModelPlayer *mp = (ModelPlayer *)r->model;
+    rm_bind(sk.skin);
+    for (int i = 0; i < 2; i++) {
+        float yaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial -
+                    (e->prevRenderYawOffset + (e->renderYawOffset - e->prevRenderYawOffset) * partial);
+        float pitch = e->prevRotationPitch + (e->rotationPitch - e->prevRotationPitch) * partial;
+        glPushMatrix();
+        glRotatef(yaw, 0.0f, 1.0f, 0.0f);
+        glRotatef(pitch, 1.0f, 0.0f, 0.0f);
+        glTranslatef(0.375f * (float)(i * 2 - 1), 0.0f, 0.0f);
+        glTranslatef(0.0f, -0.375f, 0.0f);
+        glRotatef(-pitch, 1.0f, 0.0f, 0.0f);
+        glRotatef(-yaw, 0.0f, 1.0f, 0.0f);
+        glScalef(1.3333334f, 1.3333334f, 1.3333334f);
+        /* ModelPlayer.renderDeadmau5Head: the head's angles, rotation point at the origin */
+        mp_copy_angles(mp->b.head, mp->deadmau5);
+        mp->deadmau5->rpx = 0.0f;
+        mp->deadmau5->rpy = 0.0f;
+        rm_part_render(mp->deadmau5, f7);
+        glPopMatrix();
+    }
+}
+
+/* EntityPlayer.updateCape, once a tick, and EntityOtherPlayerMP's cameraYaw for another player (the local player's
+ * is the player's own); run from the renderer when the entity's tick count has moved on */
+static void cape_tick(Entity *e) {
+    if (e->cape_tick == e->ticksExisted) return;
+    e->cape_tick = e->ticksExisted;
+    double pos[3] = {e->posX, e->posY, e->posZ};
+    for (int i = 0; i < 3; i++) {
+        e->prev_chasing[i] = e->chasing[i];
+        double d = pos[i] - e->chasing[i];
+        if (d > 10.0 || d < -10.0) e->prev_chasing[i] = e->chasing[i] = pos[i];
+        e->chasing[i] += d * 0.25;
+    }
+    if (!e->player) {
+        e->cape_prev_camera_yaw = e->cape_camera_yaw;
+        float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
+        if (f > 0.1f) f = 0.1f;
+        if (!e->onGround || e->health <= 0.0f) f = 0.0f;
+        e->cape_camera_yaw += (f - e->cape_camera_yaw) * 0.4f;
+    }
+}
+
+/* LayerCape */
+static void layer_cape(LivingRenderer *r, Entity *e, float f, float f2, float partial, float f4, float f5, float f6, float f7, void *data) {
+    (void)f; (void)f2; (void)f4; (void)f5; (void)f6; (void)data;
+    cape_tick(e);
+    PlayerSkin sk;
+    skins_for_entity(e, &sk);
+    if (!sk.has_info || e->invisible || !wearing(e, PART_CAPE) || !sk.cape) return;
+    const ItemStack *chest = ent_equipment(e, 4);
+    if (!stack_empty(chest) && chest->id == 443) return;   /* an elytra takes the cape's place */
+    ModelPlayer *mp = (ModelPlayer *)r->model;
+    rm_color(1.0f, 1.0f, 1.0f, 1.0f);
+    rm_bind(sk.cape);
+    glPushMatrix();
+    glTranslatef(0.0f, 0.0f, 0.125f);
+    double cx = e->prev_chasing[0], cy = e->prev_chasing[1], cz = e->prev_chasing[2];
+    double nx = e->chasing[0], ny = e->chasing[1], nz = e->chasing[2];
+    double d0 = cx + (nx - cx) * (double)partial - (e->prevPosX + (e->posX - e->prevPosX) * (double)partial);
+    double d1 = cy + (ny - cy) * (double)partial - (e->prevPosY + (e->posY - e->prevPosY) * (double)partial);
+    double d2 = cz + (nz - cz) * (double)partial - (e->prevPosZ + (e->posZ - e->prevPosZ) * (double)partial);
+    float fy = e->prevRenderYawOffset + (e->renderYawOffset - e->prevRenderYawOffset) * partial;
+    double d3 = (double)mh_sin(fy * 0.017453292f);
+    double d4 = (double)(-mh_cos(fy * 0.017453292f));
+    float f1 = (float)d1 * 10.0f;
+    f1 = clampf(f1, -6.0f, 32.0f);
+    float fa = (float)(d0 * d3 + d2 * d4) * 100.0f;
+    float fb = (float)(d0 * d4 - d2 * d3) * 100.0f;
+    if (fa < 0.0f) fa = 0.0f;
+    float ccy, pcy;
+    if (e->player) { ccy = e->player->camera_yaw; pcy = e->player->prev_camera_yaw; }
+    else { ccy = e->cape_camera_yaw; pcy = e->cape_prev_camera_yaw; }
+    float fc = pcy + (ccy - pcy) * partial;
+    f1 += mh_sin((e->prevDistanceWalkedModified + (e->distanceWalkedModified - e->prevDistanceWalkedModified) * partial) * 6.0f) * 32.0f * fc;
+    if (entity_is_sneaking(e)) f1 += 25.0f;
+    glRotatef(6.0f + fa / 2.0f + f1, 1.0f, 0.0f, 0.0f);
+    glRotatef(fb / 2.0f, 0.0f, 0.0f, 1.0f);
+    glRotatef(-fb / 2.0f, 0.0f, 1.0f, 0.0f);
+    glRotatef(180.0f, 0.0f, 1.0f, 0.0f);
+    rm_part_render(mp->cape, f7);   /* ModelPlayer.renderCape */
+    glPopMatrix();
+}
+
+/* LayerElytra's texture for a player: its elytra texture, else its cape when worn, else the plain elytra */
+const char *render_player_elytra_texture(Entity *e) {
+    PlayerSkin sk;
+    skins_for_entity(e, &sk);
+    if (sk.has_info && sk.elytra) return sk.elytra;
+    if (sk.has_info && sk.cape && wearing(e, PART_CAPE)) return sk.cape;
+    return NULL;
+}
+
 /* LayerEntityOnShoulder: a parrot sitting on a shoulder slot, drawn with its own ModelParrot (state STANDING, since
  * the holder is not an EntityParrot) 0.4 to the side and 1.5 (1.3 sneaking) above the model origin, age 0. */
 static void layer_entity_on_shoulder(LivingRenderer *r, Entity *e, float f, float f2, float partial, float f4, float f5, float f6, float f7, void *data) {
@@ -179,33 +324,69 @@ static void layer_entity_on_shoulder(LivingRenderer *r, Entity *e, float f, floa
     }
 }
 
+/* AbstractClientPlayer.getLocationSkin */
 static const char *player_texture(LivingRenderer *r, Entity *e) {
-    (void)r; (void)e;
-    return "textures/entity/steve.png";
+    (void)r;
+    PlayerSkin sk;
+    skins_for_entity(e, &sk);
+    return sk.skin;
 }
 
-void render_player_register(void) {
-    Model *m = mdl_player_new(0.0f, 0);
+static LivingRenderer *make_renderer(int slim) {
+    Model *m = mdl_player_new(0.0f, slim);
     LivingRenderer *r = rl_new(m, 0.5f, "textures/entity/steve.png");
     r->is_render_living = 0;
     r->get_texture = player_texture;
-    r->do_render = player_do_render;
+    r->do_render = slim ? player_do_render_as : player_do_render;
     r->pre_render = player_pre_render;
     r->apply_rotations = player_apply_rotations;
     rl_add_layer(r, layer_biped_armor, 0, armor_layer_data(mdl_biped_new(0.5f, 0.0f, 64, 32), mdl_biped_new(1.0f, 0.0f, 64, 32)));
     rl_add_layer(r, layer_held_item, 0, NULL);
     rl_add_layer(r, layer_arrow, 0, NULL);
+    rl_add_layer(r, layer_deadmau5, 0, NULL);
+    rl_add_layer(r, layer_cape, 0, NULL);
     rl_add_layer(r, layer_custom_head, 0, ((ModelBiped *)m)->head);
     rl_add_layer(r, layer_elytra, 0, NULL);
     rl_add_layer(r, layer_entity_on_shoulder, 0, NULL);
-    g_player_renderer = r;
+    return r;
+}
+
+void render_player_register(void) {
+    g_player_renderer = make_renderer(0);
+    g_slim_renderer = make_renderer(1);
     EntityRenderDef d = {0};
     d.type = "minecraft:player";
-    d.living = r;
+    d.living = g_player_renderer;
     render_register(&d);
 }
 
-void render_mobs_init(void);
+/* ItemRenderer.renderArmFirstPerson's tail: the skin bound, then RenderPlayer.renderRightArm / renderLeftArm - the
+ * arm and its sleeve layer, swing and sneak cleared, the arm's X rotation zeroed. light is the lightmap colour (white
+ * with the lightmap unit). */
+void render_player_first_person_arm(Player *p, int right, const float light[3]) {
+    render_mobs_init();
+    if (!p || !g_player_renderer) return;
+    Entity *e = &p->e;
+    PlayerSkin sk;
+    skins_for_entity(e, &sk);
+    LivingRenderer *r = sk.slim && g_slim_renderer ? g_slim_renderer : g_player_renderer;
+    ModelPlayer *mp = (ModelPlayer *)r->model;
+    tex_bind(sk.skin);
+    glColor4f(light[0], light[1], light[2], 1.0f);
+    set_model_visibilities(r, e);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    r->model->swing_progress = 0.0f;
+    mp->b.is_sneak = 0;
+    model_set_angles(r->model, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0625f, e);
+    MPart *arm = right ? mp->b.right_arm : mp->b.left_arm, *wear = right ? mp->right_armwear : mp->left_armwear;
+    arm->rx = 0.0f;
+    mp_render(arm, 0.0625f);
+    wear->rx = 0.0f;
+    mp_render(wear, 0.0625f);
+    glDisable(GL_BLEND);
+    glColor4f(1, 1, 1, 1);
+}
 
 /* GuiInventory.drawEntityOnScreen(x, y, scale, mouseX, mouseY, player) - mouse_x/y are already
  * (posX + 51 - oldMouseX, posY + 75 - 50 - oldMouseY) as in GuiInventory.drawScreen */
@@ -220,6 +401,8 @@ void render_player_inventory_preview(Player *p, int x, int y, int scale, float m
     g_rm.in_gui = 1;
     g_rm.render_shadow = 0;
     g_rm.overlay_active = 0;
+    g_rm.lm_unit = 0;
+    g_rm.outline = 0;
     g_rm.light[0] = g_rm.light[1] = g_rm.light[2] = 1.0f;
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);

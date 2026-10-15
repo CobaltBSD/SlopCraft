@@ -59,6 +59,7 @@ void      st_set(ItemStack *dst, ItemStack src);      /* frees dst, takes owners
 
 /* ---- player helpers ---- */
 void player_toss_stack(Player *p, ItemStack st, int trace_item);   /* EntityPlayer.dropItem(stack, false, trace) */
+Entity *player_toss_stack_entity(Player *p, ItemStack st, int trace_item);  /* the same, returning the EntityItem (NULL on the client) */
 void player_place_back(Player *p, ItemStack st);                   /* InventoryPlayer.placeItemBackInInventory */
 int  equipment_slot_for(const ItemStack *st);                      /* EntityLiving.getSlotForItemStack: 0 feet..3 head, 4 offhand, -1 main */
 
@@ -143,6 +144,8 @@ typedef struct NetForgeGuiHooks {
 extern NetForgeGuiHooks g_net_forge_gui_hooks;
 /* slots: n triples (code, x, y), code as g_net.window_layout */
 Screen *net_gui_forge_container(Game *g, int window_id, int handle, int xsize, int ysize, const int *slots, int n);
+/* r4: the crafting table screen over a ContainerWorkbench the client made itself (no server window): net_gui.c */
+Screen *net_gui_local_window(Game *g, int window_id, const char *type, const char *title);
 Screen *net_gui_forge_screen(Game *g, int handle);
 /* vanilla's GuiContainer class for a container screen the engine shows (GuiInventory, GuiChest, GuiFurnace ...),
  * with geom = {guiLeft, guiTop, xSize, ySize}; NULL for any other screen, a Forge mod's own included */
@@ -185,6 +188,8 @@ void recipe_book_free(RecipeBook *rb);
 /* GuiContainer.initGui: returns the guiLeft the window should use (updateScreenPosition) */
 int  recipe_book_layout(RecipeBook *rb, ContainerScreen *cs, Game *g, int screen_w, int screen_h);
 int  recipe_book_visible(const RecipeBook *rb);
+/* the open screen's book: {visible, xOffset, width, height, tabs}, as GuiRecipeBook holds them; 0 for none */
+int  recipe_book_state(int out[5]);
 void recipe_book_toggle(RecipeBook *rb, ContainerScreen *cs, Game *g);
 int  recipe_book_narrow(const RecipeBook *rb);               /* widthTooNarrow: the book covers the window */
 void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my);          /* panel + buttons */
@@ -194,8 +199,15 @@ int  recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx
 int  recipe_book_key(RecipeBook *rb, ContainerScreen *cs, Game *g, int key, uint32_t chr);
 void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g);
 void recipe_book_slot_clicked(RecipeBook *rb, int slot);
-/* GuiRecipeBook.placeRecipe / ServerRecipePlacer: the grid goes back into the inventory and the recipe is laid
- * out in it (repeated while the inventory allows when `all`).  Returns the ingredient slots filled. */
+void recipe_book_recipes_updated(void);
+/* the containers' transferStackInSlot, also run for a server's window (net_gui.c), as vanilla's client runs them */
+ItemStack gui_transfer_furnace(Container *c, int n);   /* ContainerFurnace (gui_containers.c) */
+ItemStack gui_transfer_brewing(Container *c, int n);   /* ContainerBrewingStand */
+ItemStack gui_transfer_beacon(Container *c, int n);    /* ContainerBeacon (gui_enchant.c) */
+/* gui_entity.c: GuiInventory.drawEntityOnScreen for any entity (the horse screens) */
+void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y);   /* IRecipeShownListener.recipesUpdated: the player's recipe book changed */
+/* ServerRecipeBookHelper: a recipe clicked in the book laid out in the crafting grid (as many as the inventory
+ * allows when `all`); 1 laid out, 0 not at hand (the grid emptied: send the ghost recipe), -1 nothing done */
 int  recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all);
 void recipe_book_server_ghost(int recipe);   /* SPacketPlaceGhostRecipe: ghost recipe of the open crafting screen */     /* GuiRecipeBook.slotClicked: drops the ghost recipe */
 /* the toggle button drawn by the container screen itself (GuiButtonImage 10) */

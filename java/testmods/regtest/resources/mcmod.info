@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "regtest",
+    "name": "RegTest",
+    "description": "The acceptance test for a Forge mod's enchantments and potions reaching the engine: the registries, missing mappings for every registry, PotionBrewEvent, and structure templates through the save's numbering.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

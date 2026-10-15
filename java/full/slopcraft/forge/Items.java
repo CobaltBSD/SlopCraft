@@ -230,6 +230,142 @@ public final class Items {
         }
     }
 
+    /* ---- equipment: a mod's armour and weapons, worn and held in the engine's slots ---------------------------- */
+
+    private static final net.minecraft.inventory.EntityEquipmentSlot[] SLOTS = net.minecraft.inventory.EntityEquipmentSlot.values();
+
+    /** Forge's EntityLiving.getSlotForItemStack for the stack: Item.getEquipmentSlot(stack), else vanilla's rule (a
+     *  pumpkin or skull on the head, an ItemArmor in its armorType, an elytra on the chest, a shield - isShield - in
+     *  the off hand, the main hand otherwise). slot | flags << 8 (bit 0 ItemArmor, bit 1 ISpecialArmor), -1 none. */
+    static int equipSlot(byte[] stack) {
+        ItemStack s = Bridge.stackFromNbt(stack);
+        if (s.isEmpty()) return -1;
+        try {
+            Item it = s.getItem();
+            net.minecraft.inventory.EntityEquipmentSlot slot = it.getEquipmentSlot(s);
+            if (slot == null) {
+                if (it == Item.getItemFromBlock(net.minecraft.init.Blocks.PUMPKIN) || it == net.minecraft.init.Items.SKULL)
+                    slot = net.minecraft.inventory.EntityEquipmentSlot.HEAD;
+                else if (it instanceof net.minecraft.item.ItemArmor) slot = ((net.minecraft.item.ItemArmor) it).armorType;
+                else if (it == net.minecraft.init.Items.ELYTRA) slot = net.minecraft.inventory.EntityEquipmentSlot.CHEST;
+                else slot = it.isShield(s, null) ? net.minecraft.inventory.EntityEquipmentSlot.OFFHAND
+                                                 : net.minecraft.inventory.EntityEquipmentSlot.MAINHAND;
+            }
+            int flags = (it instanceof net.minecraft.item.ItemArmor ? 1 : 0)
+                      | (it instanceof net.minecraftforge.common.ISpecialArmor ? 2 : 0);
+            return slot.ordinal() | flags << 8;
+        } catch (Throwable t) { failed(s, "getEquipmentSlot", t); return -1; }
+    }
+
+    /** SlotArmor.isItemValid: Item.isValidArmor(stack, armorType, entity); 1 / 0, -1 not answered */
+    static int validArmor(byte[] stack, int slot, int entityId, int dim, boolean remote) {
+        ItemStack s = Bridge.stackFromNbt(stack);
+        if (s.isEmpty() || slot < 0 || slot >= SLOTS.length) return -1;
+        net.minecraft.entity.Entity e = null;
+        try {
+            if (entityId >= 0) e = Peers.view(Peers.world(dim, remote), entityId);
+            else {
+                World w = clientWorld();
+                int[] cp = Engine.clientPlayer();
+                if (w != null && cp != null) e = Peers.player(w, cp[0]);
+            }
+        } catch (Throwable ignored) { /* no entity to say */ }
+        try { return s.getItem().isValidArmor(s, SLOTS[slot], e) ? 1 : 0; }
+        catch (Throwable t) { failed(s, "isValidArmor", t); return -1; }
+    }
+
+    /** Item.getAttributeModifiers(slot, stack) - Forge's ItemStack.getAttributeModifiers without an NBT list, which
+     *  the engine reads itself: "name|uuidMost|uuidLeast|amount|operation" each, or null for no answer */
+    static String[] attributes(byte[] stack, int slot) {
+        ItemStack s = Bridge.stackFromNbt(stack);
+        if (s.isEmpty() || slot < 0 || slot >= SLOTS.length) return null;
+        try {
+            com.google.common.collect.Multimap<String, net.minecraft.entity.ai.attributes.AttributeModifier> m =
+                s.getItem().getAttributeModifiers(SLOTS[slot], s);
+            List<String> out = new ArrayList<>();
+            if (m != null)
+                for (java.util.Map.Entry<String, net.minecraft.entity.ai.attributes.AttributeModifier> e : m.entries()) {
+                    net.minecraft.entity.ai.attributes.AttributeModifier a = e.getValue();
+                    if (a == null || e.getKey() == null) continue;
+                    java.util.UUID u = a.getID();
+                    out.add(e.getKey() + "|" + u.getMostSignificantBits() + "|" + u.getLeastSignificantBits() + "|"
+                            + a.getAmount() + "|" + a.getOperation());
+                }
+            return out.toArray(new String[0]);
+        } catch (Throwable t) { failed(s, "getAttributeModifiers", t); return null; }
+    }
+
+    /** LayerArmorBase.getArmorResource with Forge's hook, for an ItemArmor the engine draws on vanilla's biped
+     *  armour model: "location|rgb|flags", rgb the colour of a piece with an overlay (hasOverlay: getColor) or -1,
+     *  flags bit 0 hasOverlay; null when the item is no ItemArmor */
+    static String armorTexture(byte[] stack, int slot, boolean overlay, int entityId, int dim) {
+        ItemStack s = Bridge.stackFromNbt(stack);
+        if (s.isEmpty() || slot < 0 || slot >= SLOTS.length || !(s.getItem() instanceof net.minecraft.item.ItemArmor)) return null;
+        net.minecraft.item.ItemArmor a = (net.minecraft.item.ItemArmor) s.getItem();
+        net.minecraft.inventory.EntityEquipmentSlot es = SLOTS[slot];
+        net.minecraft.entity.Entity e = null;
+        try {
+            World w = Peers.world(dim, true);
+            if (w != null && entityId >= 0) e = Peers.view(w, entityId);
+            if (e == null) {
+                int[] cp = Engine.clientPlayer();
+                World cw = clientWorld();
+                if (cw != null && cp != null) e = Peers.player(cw, cp[0]);
+            }
+        } catch (Throwable ignored) { /* drawn without one */ }
+        try {
+            String texture = a.getArmorMaterial().getName(), domain = "minecraft";
+            int idx = texture.indexOf(':');
+            if (idx != -1) { domain = texture.substring(0, idx); texture = texture.substring(idx + 1); }
+            String def = String.format("%s:textures/models/armor/%s_layer_%d%s.png", domain, texture,
+                                       es == net.minecraft.inventory.EntityEquipmentSlot.LEGS ? 2 : 1, overlay ? "_overlay" : "");
+            String loc = net.minecraftforge.client.ForgeHooksClient.getArmorTexture(e, s, def, es, overlay ? "overlay" : null);
+            boolean hasOverlay = a.hasOverlay(s);
+            int rgb = hasOverlay ? a.getColor(s) & 0xFFFFFF : -1;
+            return loc + "|" + rgb + "|" + (hasOverlay ? 1 : 0);
+        } catch (Throwable t) { failed(s, "getArmorTexture", t); return null; }
+    }
+
+    /** Forge's EntityPlayer.damageEntity armour step: ISpecialArmor.ArmorProperties.applyArmor over the player's
+     *  armour, which absorbs and damages the pieces by their own rules; the damage left, NaN for no answer */
+    static float applyArmor(int entityId, int dim, boolean remote, String type, int immediateId, int sourceId, int flags,
+                            float damage) {
+        World w = Peers.world(dim, remote);
+        EntityPlayer p = w == null ? null : Peers.player(w, entityId);
+        if (p == null) return Float.NaN;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(!remote);
+        try {
+            net.minecraft.entity.Entity imm = immediateId >= 0 ? Peers.view(w, immediateId) : null;
+            net.minecraft.entity.Entity src = sourceId >= 0 ? Peers.view(w, sourceId) : null;
+            net.minecraft.util.DamageSource ds = Damage.of(type, imm, src, flags);
+            return net.minecraftforge.common.ISpecialArmor.ArmorProperties.applyArmor(p, p.inventory.armorInventory, ds, damage);
+        } catch (Throwable t) {
+            Host.log(1, "forge: ArmorProperties.applyArmor failed: " + t);
+            Host.logThrowable(t);
+            return Float.NaN;
+        } finally {
+            p.inventory.sc_flush();
+            Host.setLogicalServer(saved);
+        }
+    }
+
+    /** ContainerRepair.updateRepairOutput's question: Item.getIsRepairable(toRepair, repair); 1 / 0, -1 none */
+    static int repairable(byte[] tool, byte[] material) {
+        ItemStack t = Bridge.stackFromNbt(tool), m = Bridge.stackFromNbt(material);
+        if (t.isEmpty()) return -1;
+        try { return t.getItem().getIsRepairable(t, m) ? 1 : 0; }
+        catch (Throwable e) { failed(t, "getIsRepairable", e); return -1; }
+    }
+
+    /** [fgmisc] Item.getEntityLifespan(stack, world): the engine's EntityItem constructor (entity.c entity_spawn_item) */
+    static int entityLifespan(byte[] stack, int dim) {
+        ItemStack s = Bridge.stackFromNbt(stack);
+        if (s.isEmpty()) return -1;
+        try { return s.getItem().getEntityLifespan(s, Peers.world(dim, false)); }
+        catch (Throwable e) { failed(s, "getEntityLifespan", e); return -1; }
+    }
+
     private static boolean isMod(Item it) {
         return it != null && it.getRegistryName() != null && !"minecraft".equals(it.getRegistryName().getNamespace());
     }

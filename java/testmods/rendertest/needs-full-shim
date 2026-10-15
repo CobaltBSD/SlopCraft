@@ -1,0 +1,3 @@
+This mod draws with vanilla's Framebuffer, LWJGL's GL15 / GL20 / GL30 classes, the light map and vanilla's player and
+mob renderers, so it needs the full shim, which has the vanilla and Forge classes (make -C java full full-mods). The
+loader-only testmods target skips it.

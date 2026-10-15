@@ -62,4 +62,59 @@ public class FMLCommonHandler {
 
     public void firePlayerLoggedIn(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedInEvent(player)); }
     public void firePlayerLoggedOut(net.minecraft.entity.player.EntityPlayer player) { MinecraftForge.EVENT_BUS.post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.PlayerLoggedOutEvent(player)); }
+
+    /* [fgmisc] */
+    /** Forge's: the client's language (FMLClientHandler.getCurrentLanguage) */
+    public String getCurrentLanguage() { return net.minecraftforge.fml.client.FMLClientHandler.instance().getCurrentLanguage(); }
+    /** Forge's: the client's saves folder */
+    public java.io.File getSavesDirectory() { return net.minecraftforge.fml.client.FMLClientHandler.instance().getSavesDirectory(); }
+    /** Forge's: PlayerEvent.ItemPickupEvent, for a pickup a mod makes itself (Avaritia's collation item) */
+    public void firePlayerItemPickupEvent(net.minecraft.entity.player.EntityPlayer player, net.minecraft.entity.item.EntityItem item, net.minecraft.item.ItemStack clone) {
+        bus().post(new net.minecraftforge.fml.common.gameevent.PlayerEvent.ItemPickupEvent(player, item, clone));
+    }
+    /** Forge's: the task run now, on this thread, and waited for */
+    public static void callFuture(java.util.concurrent.FutureTask<?> task) {
+        try {
+            task.run();
+            task.get();
+        } catch (InterruptedException | java.util.concurrent.ExecutionException e) {
+            FMLLog.log.fatal("Exception caught executing FutureTask: {}", e.toString(), e);
+        }
+    }
+    /** Forge's: the lines its main menu shows at the bottom left (computeBranding) */
+    private java.util.List<String> sc_brandings, sc_brandingsNoMC;
+    public synchronized java.util.List<String> getBrandings(boolean includeMC) {
+        if (sc_brandings == null) {
+            com.google.common.collect.ImmutableList.Builder<String> brd = com.google.common.collect.ImmutableList.builder();
+            net.minecraftforge.fml.common.Loader l = net.minecraftforge.fml.common.Loader.instance();
+            brd.add(l.getMCVersionString());
+            brd.add(l.getMCPVersionString());
+            brd.add("Powered by Forge " + net.minecraftforge.common.ForgeVersion.getVersion());
+            brd.addAll(net.minecraftforge.fml.client.FMLClientHandler.instance().getAdditionalBrandingInformation());
+            int tModCount = l.getModList().size();
+            int aModCount = l.getActiveModList().size();
+            brd.add(String.format("%d mod%s loaded, %d mod%s active", tModCount, tModCount != 1 ? "s" : "", aModCount, aModCount != 1 ? "s" : ""));
+            sc_brandings = brd.build();
+            sc_brandingsNoMC = sc_brandings.subList(1, sc_brandings.size());
+        }
+        return includeMC ? sc_brandings : sc_brandingsNoMC;
+    }
+    /** Forge's: a .lang file that says PARSE_ESCAPES on its first line is read as a properties file into table (and
+     *  null returned); any other comes back to be read as vanilla reads it */
+    public java.io.InputStream loadLanguage(java.util.Map<String, String> table, java.io.InputStream inputstream) throws java.io.IOException {
+        byte[] data = org.apache.commons.io.IOUtils.toByteArray(inputstream);
+        boolean isEnhanced = false;
+        for (String line : org.apache.commons.io.IOUtils.readLines(new java.io.ByteArrayInputStream(data), java.nio.charset.StandardCharsets.UTF_8)) {
+            if (!line.isEmpty()) {
+                isEnhanced = line.contains("PARSE_ESCAPES");
+                break;
+            }
+        }
+        if (!isEnhanced) return new java.io.ByteArrayInputStream(data);
+        java.util.Properties props = new java.util.Properties();
+        props.load(new java.io.InputStreamReader(new java.io.ByteArrayInputStream(data), java.nio.charset.StandardCharsets.UTF_8));
+        for (java.util.Map.Entry<Object, Object> e : props.entrySet()) table.put((String) e.getKey(), (String) e.getValue());
+        props.clear();
+        return null;
+    }
 }

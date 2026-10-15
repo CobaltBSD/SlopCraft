@@ -1,0 +1,6 @@
+tile.copperworks.copper_pipe.name=Copper Pipe
+tile.copperworks.copper_crate.name=Copper Crate
+item.copperworks.copper_battery.name=Copper Battery
+entity.copperworks.copper_crab.name=Copper Crab
+container.copperworks.crate=Copper Crate
+itemGroup.copperworks=Copperworks

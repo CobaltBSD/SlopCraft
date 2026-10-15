@@ -67,9 +67,15 @@ public abstract class GuiContainer extends GuiScreen {
 
     /** the mouse the engine last drew the screen with, for getSlotUnderMouse */
     private int sc_mouseX = -1, sc_mouseY = -1;
+    /** a view of the engine's own container screen (slopcraft.forge.Guis): the slot the engine's drawScreen found
+     *  under the pointer (vanilla's hoveredSlot), -1 none; -2 for a mod's own screen, which asks its slots */
+    private int sc_hovered = -2;
 
+    /** Forge's GuiContainer.getSlotUnderMouse: vanilla's hoveredSlot, the slot drawScreen last found the pointer on */
     public net.minecraft.inventory.Slot getSlotUnderMouse() {
         if (inventorySlots == null) return null;
+        if (sc_hovered != -2)
+            return sc_hovered >= 0 && sc_hovered < inventorySlots.inventorySlots.size() ? inventorySlots.inventorySlots.get(sc_hovered) : null;
         for (net.minecraft.inventory.Slot s : inventorySlots.inventorySlots)
             if (s.isEnabled() && isPointInRegion(s.xPos, s.yPos, 16, 16, sc_mouseX, sc_mouseY)) return s;
         return null;
@@ -124,6 +130,15 @@ public abstract class GuiContainer extends GuiScreen {
             @Override public boolean canInteractWith(net.minecraft.entity.player.EntityPlayer playerIn) { return true; }
         };
     }
+
+    /** slopcraft.forge.Guis: the engine's container screen's slots, as a Container of vanilla's class for it, and
+     *  the one its drawScreen found under the pointer (-1 none) */
+    public final void sc_engineSlots(net.minecraft.inventory.Container slots, int hovered) {
+        if (slots != null) this.inventorySlots = slots;
+        this.sc_hovered = hovered < 0 ? -1 : hovered;
+    }
+    /** whether this is a view of one of the engine's container screens (sc_engineSlots) */
+    public final boolean sc_isEngineView() { return sc_hovered != -2; }
 
     /** vanilla's keyTyped closes on Esc and the inventory key, swaps with the hotbar keys, picks and drops: the
      *  engine's container screen does all of that, so a key the mod's override hands on to here is left to it */

@@ -18,6 +18,9 @@ public class InventoryPlayer implements net.minecraft.inventory.IInventory {
     public final NonNullList<ItemStack> mainInventory = new Slots(0, 36);
     public final NonNullList<ItemStack> armorInventory = new Slots(36, 4);
     public final NonNullList<ItemStack> offHandInventory = new Slots(40, 1);
+    /** vanilla's: the three lists, which its own bodies of the rest of the class walk (java/tools/Transplant.java) */
+    private final java.util.List<NonNullList<ItemStack>> allInventories = java.util.Arrays.asList(mainInventory, armorInventory, offHandInventory);
+    private int timesChanged;
 
     private final class Slots extends NonNullList<ItemStack> {
         Slots(final int off, final int n) {
@@ -173,8 +176,10 @@ public class InventoryPlayer implements net.minecraft.inventory.IInventory {
     public void setItemStack(ItemStack itemStackIn) { sc_cursor = itemStackIn == null ? ItemStack.EMPTY : itemStackIn; }
 
     public int getInventoryStackLimit() { return 64; }
-    public void markDirty() {}
-    public boolean isUsableByPlayer(EntityPlayer p) { return true; }
+    /** vanilla's: the change counter a crafting screen's recipe book watches (getTimesChanged) */
+    public void markDirty() { ++this.timesChanged; }
+    /** vanilla's: a living player within 8 blocks */
+    public boolean isUsableByPlayer(EntityPlayer p) { return this.player != null && !this.player.isDead && p != null && p.getDistanceSq(this.player) <= 64.0D; }
     public void openInventory(EntityPlayer p) {}
     public void closeInventory(EntityPlayer p) {}
     public boolean isItemValidForSlot(int index, ItemStack stack) { return true; }

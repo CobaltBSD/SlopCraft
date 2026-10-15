@@ -1,5 +1,6 @@
 /* net.minecraft.client.audio.SoundHandler, bridged: Minecraft.getSoundHandler(), whose playSound is how a mod's client
- * code makes a sound (a button click, a machine starting). The engine plays it (src/sound.c) by its event name.
+ * code makes a sound (a button click, a machine starting, a looping MovingSound). Vanilla's: the SoundManager plays it
+ * (over the engine's mixer, src/sound.c) and update() is its tick; the sound events are the engine's sounds.json.
  *
  * The fields are declared in vanilla's order, because mods reach past the API by index: IndustrialCraft takes field 5,
  * sndManager, and then field 5 of that, the paulscode SoundSystem (see SoundManager).
@@ -9,7 +10,7 @@ package net.minecraft.client.audio;
 import net.minecraft.util.ResourceLocation;
 
 public class SoundHandler implements net.minecraft.client.resources.IResourceManagerReloadListener, net.minecraft.util.ITickable {
-    public static final Sound MISSING_SOUND = null;
+    public static final Sound MISSING_SOUND = new Sound("meta:missing_sound", 1.0F, 1.0F, 1, Sound.Type.FILE, false);
     private static final Object LOGGER = null;
     private static final Object GSON = null;
     private static final Object TYPE = null;
@@ -30,42 +31,31 @@ public class SoundHandler implements net.minecraft.client.resources.IResourceMan
     }
 
     @Override public void onResourceManagerReload(net.minecraft.client.resources.IResourceManager resourceManager) {}
-    @Override public void update() {}
+    /** Minecraft.runTick's mcSoundHandler.update() (every client tick the game is not paused) */
+    @Override public void update() { sndManager.updateAllSounds(); }
 
-    public void playSound(ISound sound) {
-        if (sound == null) return;
-        ResourceLocation id;
-        float volume = 1.0F, pitch = 1.0F, x = 0, y = 0, z = 0;
-        int category = 0;
-        boolean ui;
-        try {
-            id = sound.getSoundLocation();
-            volume = sound.getVolume();
-            pitch = sound.getPitch();
-            x = sound.getXPosF();
-            y = sound.getYPosF();
-            z = sound.getZPosF();
-            category = sound.getCategory() == null ? 0 : sound.getCategory().ordinal();
-            ui = sound.getAttenuationType() == ISound.AttenuationType.NONE;
-        } catch (RuntimeException e) {
-            return;                                          // a sound made of a stub: nothing to play
-        }
-        if (id == null) return;
-        String name = "minecraft".equals(id.getNamespace()) ? id.getPath() : id.toString();
-        slopcraft.forge.Engine.playSound(name, x, y, z, volume, pitch, category, ui);
-    }
+    public void playSound(ISound sound) { if (sound != null) sndManager.playSound(sound); }
 
-    public void playDelayedSound(ISound sound, int delay) { playSound(sound); }
+    public void playDelayedSound(ISound sound, int delay) { sndManager.playDelayedSound(sound, delay); }
+    public SoundManager sc_manager() { return sndManager; }
     /** a sound event's accessor: its sounds are the engine's sounds.json entries (cloneEntry picks one) */
     public SoundEventAccessor getAccessor(ResourceLocation location) {
         if (location == null) return null;
         String name = "minecraft".equals(location.getNamespace()) ? location.getPath() : location.toString();
         return slopcraft.forge.Engine.soundPick(name) == null ? null : new SoundEventAccessor(location, null);
     }
-    public void stopSounds() {}
-    public void pauseSounds() {}
-    public void resumeSounds() {}
-    public void stopSound(ISound sound) {}
-    public boolean isSoundPlaying(ISound sound) { return false; }
-    public void unloadSounds() {}
+    public void stopSounds() { sndManager.stopAllSounds(); }
+    public void pauseSounds() { sndManager.pauseAllSounds(); }
+    public void resumeSounds() { sndManager.resumeAllSounds(); }
+    public void stopSound(ISound sound) { sndManager.stopSound(sound); }
+    public boolean isSoundPlaying(ISound sound) { return sndManager.isSoundPlaying(sound); }
+    public void unloadSounds() { sndManager.unloadSoundSystem(); }
+    public void addListener(ISoundEventListener listener) { sndManager.addListener(listener); }
+    public void removeListener(ISoundEventListener listener) { sndManager.removeListener(listener); }
+    public void stop(String name, net.minecraft.util.SoundCategory category) { sndManager.stop(name, category); }
+    /** vanilla's: a master level of 0 stops everything, and the manager follows the level */
+    public void setSoundLevel(net.minecraft.util.SoundCategory category, float volume) {
+        if (category == net.minecraft.util.SoundCategory.MASTER && volume <= 0.0F) stopSounds();
+        sndManager.setVolume(category, volume);
+    }
 }

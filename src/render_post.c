@@ -2,7 +2,9 @@
  * views of a spectator looking through a creeper (shaders/post/creeper.json), a spider (spider.json) or an enderman
  * (invert.json).
  *
- * OpenGL 1.1 has no shaders or framebuffer objects, so the passes run on the CPU: the finished world image (hand
+ * Where the driver has framebuffers and GLSL (OpenGlHelper.shadersSupported) the group is vanilla's own: the JSON
+ * and the programs are loaded and run by render_shader.c exactly as ShaderGroup does. Vanilla shows nothing at all
+ * without them; here the OpenGL 1.1 fallback runs the same passes on the CPU instead: the finished world image (hand
  * included, before the GUI, like updateCameraAndRender) is read back with glReadPixels, every pass of the JSON chain is
  * evaluated per pixel with the same float arithmetic as its GLSL program (blur.fsh, color_convolve.fsh, bits.fsh,
  * spiderclip.fsh with rotscale.vsh, invert.fsh, blit.fsh), each target is stored as 8-bit RGBA like the RGBA8
@@ -16,13 +18,16 @@
  * (EntityRenderer.SHADERS_TEXTURES) has no caller in 1.12.2. */
 #include "render.h"
 #include "render_world.h"
+#include "render_shader.h"
+#include "textures.h"   /* assets_generation */
 #include "entity.h"
 #include "util.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-enum { POST_NONE, POST_CREEPER, POST_SPIDER, POST_INVERT };
+enum { POST_NONE, POST_CREEPER, POST_SPIDER, POST_INVERT, POST_CUSTOM };
+static char post_custom[256];   /* EntityRenderer.loadShader's location for POST_CUSTOM ("ns:shaders/post/x.json") */
 
 static int post_kind;          /* EntityRenderer.shaderGroup (by kind) */
 static int post_use = 1;       /* EntityRenderer.useShader */
@@ -204,12 +209,61 @@ static int kind_for(const Entity *e) {
     return POST_NONE;
 }
 
+static ShaderGroup *post_group;   /* EntityRenderer.shaderGroup on the GLSL path */
+static int post_group_kind = POST_NONE;
+static char post_group_custom[256];   /* the location post_group was loaded from, for POST_CUSTOM */
+
 void post_load_entity_shader(const Entity *e) {
     post_kind = kind_for(e);
     if (post_kind != POST_NONE) post_use = 1;   /* loadShader: useShader = true */
 }
 
+/* EntityRenderer.loadShader: the group for the current kind, made on first use and again after a change */
+static ShaderGroup *gpu_group(int w, int h) {
+    static int gen = -1;
+    /* EntityRenderer.onResourceManagerReload: the group is deleted and loaded again from the new resources */
+    if (gen != assets_generation()) { gen = assets_generation(); post_group_kind = -1; }
+    if (post_group_kind != post_kind || (post_kind == POST_CUSTOM && strcmp(post_group_custom, post_custom))) {
+        sg_free(post_group);
+        post_group = NULL;
+        post_group_kind = post_kind;
+        snprintf(post_group_custom, sizeof post_group_custom, "%s", post_custom);
+        static const char *const PATH[4] = {NULL, "shaders/post/creeper.json", "shaders/post/spider.json",
+                                            "shaders/post/invert.json"};
+        if (post_kind != POST_NONE) post_group = sg_load(post_kind == POST_CUSTOM ? post_custom : PATH[post_kind], w, h);
+        /* a mod's group that failed to load: vanilla's loadShader logs it and keeps none (useShader false) */
+        if (!post_group && post_kind == POST_CUSTOM) post_kind = post_group_kind = POST_NONE;
+    }
+    sg_resize(post_group, w, h);
+    return post_group;
+}
+
 void post_switch_use_shader(void) { post_use = !post_use; }   /* F4 */
+
+/* EntityRenderer.loadShader(location), a mod's (Ice and Fire's): the group of that location where the context has
+ * framebuffers and GLSL, loaded with the next frame; vanilla's three spectator views are also the CPU fallback's, and
+ * any other is nothing without GLSL, as on a card without shaders (OpenGlHelper.isFramebufferEnabled) [fgmisc] */
+static const char *const POST_LOCATION[4] = {NULL, "minecraft:shaders/post/creeper.json", "minecraft:shaders/post/spider.json",
+                                             "minecraft:shaders/post/invert.json"};
+int post_load_shader(const char *location) {
+    if (!location || !location[0]) return 0;
+    for (int k = POST_CREEPER; k <= POST_INVERT; k++)
+        if (!strcmp(location, POST_LOCATION[k])) { post_kind = k; post_use = 1; return 1; }
+    if (!sg_supported()) return 0;
+    snprintf(post_custom, sizeof post_custom, "%s", location);
+    post_kind = POST_CUSTOM;
+    post_use = 1;
+    return 1;
+}
+
+/* EntityRenderer.stopUseShader: the group deleted (with the next frame's group check) */
+void post_stop_shader(void) { post_kind = POST_NONE; }
+
+/* ShaderGroup.getShaderGroupName of EntityRenderer's group: its location, NULL with none */
+const char *post_shader_name(void) {
+    if (post_kind == POST_CUSTOM) return post_custom;
+    return post_kind > POST_NONE && post_kind <= POST_INVERT ? POST_LOCATION[post_kind] : NULL;
+}
 int  post_active(void) { return post_kind != POST_NONE && post_use; }
 
 /* Minecraft.setRenderViewEntity: a changed view entity loads its shader */
@@ -221,8 +275,25 @@ void post_view_entity(const Entity *e) {
 }
 
 /* ShaderGroup.render on the finished world image */
-void post_apply(int w, int h) {
+void post_apply(int w, int h, float partial) {
     if (!post_active() || w <= 0 || h <= 0) return;
+    if (sg_supported()) {
+        /* EntityRenderer.updateCameraAndRender: the texture matrix pushed as identity around shaderGroup.render,
+         * then mc.getFramebuffer().bindFramebuffer(true) */
+        ShaderGroup *g = gpu_group(w, h);
+        if (!g) return;                          /* loadShader failed: vanilla logs it and shows the plain view */
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        glMatrixMode(GL_TEXTURE);
+        glPushMatrix();
+        glLoadIdentity();
+        sg_render(g, partial);
+        glMatrixMode(GL_TEXTURE);
+        glPopMatrix();
+        glMatrixMode(GL_MODELVIEW);
+        sg_target_bind(g, SG_MAIN, 1);
+        glPopAttrib();
+        return;
+    }
     target_size(&t_main, w, h);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, t_main.px);

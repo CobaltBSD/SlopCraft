@@ -163,7 +163,7 @@ enum {
     BF_HAS_TILE_ENTITY  = 1 << 4,
     BF_NO_STATS         = 1 << 5,
     BF_UNBREAKABLE      = 1 << 6,
-    BF_LEAVES           = 1 << 7,   /* a mod's BlockLeaves: see-through and cut out with fancy graphics, as vanilla's */
+    BF_LEAVES           = 1 << 7,   /* a mod's BlockLeaves (or a block drawn as leaves are): cut out with fancy graphics, as vanilla's */
     BF_WOOD             = 1 << 8,   /* a mod's block whose Forge isWood is true (vanilla's logs are known by id) */
     BF_FOREIGN_PROPS    = 1 << 9,   /* a mod's block with properties of its own, which vanilla's may equal (hook below) */
     BF_MOD_LIQUID       = 1 << 10,  /* a mod's BlockLiquid subclass: drawn and flowing as vanilla's water or lava */
@@ -205,7 +205,13 @@ void blocks_init(void);                /* registers all vanilla 1.12.2 blocks */
 void block_post_register_late(int id); /* blocks_init's post-pass for a block registered after it (mods.c) */
 const Block *block_by_id(int id);      /* never NULL: falls back to air */
 const Block *block_by_name(const char *name); /* accepts "minecraft:stone" or "stone" */
-static inline const Block *bs_block(BState s) { return block_by_id(BS_ID(s)); }
+/* block_by_id, inline: every block access in the game goes through here, and a call per lookup was a few per cent
+ * of a chunk mesh build. BS_ID is never negative, so one unsigned compare covers block_by_id's range test. */
+static inline const Block *bs_block(BState s) {
+    unsigned id = (unsigned)BS_ID(s);
+    const Block *b = id < 4096u ? BLOCKS[id] : NULL;
+    return b ? b : BLOCKS[0];
+}
 
 /* state helpers */
 int    bs_get(BState s, const Property *p);           /* value index, or -1 if block lacks property */
@@ -241,6 +247,7 @@ extern const BlockClass BLOCK_BASE;   /* vanilla Block defaults */
 /* default implementations, for class tables that override only part of the behaviour */
 BState block_default_actual_state(const Block *b, BState s, World *w, int x, int y, int z);
 int    block_default_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side);
+int    block_default_side_with_box(const AABB *bb, World *w, int x, int y, int z, Facing side);   /* the same, box given */
 int    block_default_collision_box(const Block *b, BState s, World *w, int x, int y, int z, AABB *out);
 void   block_default_add_collision_boxes(const Block *b, BState s, World *w, int x, int y, int z, AABB mask, BoxList *out);
 void   block_add_box_if_intersects(int x, int y, int z, AABB mask, BoxList *out, AABB local);

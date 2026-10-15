@@ -9,6 +9,7 @@
 #include <time.h>
 
 void server_player_died(Entity *e);   /* server_players.c: SPacketCombatEvent + the death message in chat */
+int server_player_changing_dimension(const Entity *e);   /* server_players.c: isInvulnerableDimensionChange */
 
 void player_wake_up(Player *p);   /* glue.c */
 
@@ -26,6 +27,7 @@ static const struct { const char *name; double def, lo, hi; } ATTRS[ATTR_COUNT] 
     {"generic.luck", 0.0, -1024.0, 1024.0},
     {"zombie.spawnReinforcements", 0.0, 0.0, 1.0},
     {"horse.jumpStrength", 0.7, 0.0, 2.0},
+    {"generic.reachDistance", 5.0, 0.0, 1024.0},   /* [fgmisc] Forge's EntityPlayer.REACH_DISTANCE */
 };
 
 const char *attribute_name(int a) { return a >= 0 && a < ATTR_COUNT ? ATTRS[a].name : ""; }
@@ -135,6 +137,20 @@ double entity_attribute(const Entity *e, int a) {
     return clampd(d2, ATTRS[a].lo, ATTRS[a].hi);
 }
 
+/* IAttributeInstance.getBaseValue (0 if not registered) - [gui] the tooltip adds the player's to its own modifiers */
+double entity_attribute_base(const Entity *e, int a) {
+    if (!e || a < 0 || a >= ATTR_COUNT) return 0.0;
+    Living *lv = e->lv;
+    if (!lv && e->kind == ENT_PLAYER) lv = entity_living((Entity *)e);
+    return lv && lv->attr[a].registered ? lv->attr[a].base : 0.0;
+}
+
+double player_reach_distance(const Entity *e) {
+    const Living *lv = e ? e->lv : NULL;
+    if (!lv || !lv->attr[ATTR_REACH_DISTANCE].registered) return 5.0;
+    return entity_attribute(e, ATTR_REACH_DISTANCE);
+}
+
 float entity_max_health(const Entity *e) {
     if (!e) return 20.0f;
     if (!e->lv && e->kind != ENT_PLAYER) return 20.0f;
@@ -196,6 +212,9 @@ void living_construct_player(Entity *e) {
     living_register_attr(e, ATTR_ATTACK_DAMAGE, 1.0);
     living_register_attr(e, ATTR_ATTACK_SPEED, 4.0);
     living_register_attr(e, ATTR_LUCK, 0.0);
+    /* [fgmisc] Forge's EntityPlayer.applyEntityAttributes registers REACH_DISTANCE too: with a mod loaded the player
+     * has it (saved, and sent to the clients as a watched attribute, as by a Forge server); without, vanilla's map */
+    if (mods_active()) living_register_attr(e, ATTR_REACH_DISTANCE, 5.0);
     World *w = e->world;
     int64_t m, l;
     if (w && w->info.player && nbt_get_uuid(w->info.player, "UUID", &m, &l)) { e->uuid_most = m; e->uuid_least = l; }
@@ -246,6 +265,8 @@ void living_set_health(Entity *e, float h) {
 }
 
 void living_heal(Entity *e, float amount) {
+    /* ForgeEventFactory.onLivingHeal first: LivingHealEvent may change the amount or cancel it (to 0) */
+    if (!mods_event_living_heal(e, &amount) || amount <= 0.0f) return;
     if (e->health > 0.0f) living_set_health(e, e->health + amount);
 }
 
@@ -307,6 +328,8 @@ static int is_type_flag(const Entity *e, int f) { return e->type && (e->type->fl
 
 void living_fall_default(Entity *e, float dist, float mult) {
     if (is_type_flag(e, ETF_FLYING) || is_type_flag(e, ETF_GOLEM)) return;
+    /* EntityLivingBase.fall: ForgeHooks.onLivingFall first, which may cancel it or change the distance and multiplier */
+    if (!mods_event_living_fall(e, &dist, &mult)) return;
     for (int i = 0; i < e->passenger_count; i++) entity_fall(e->passengers[i], dist, mult);
     int jb = entity_potion_amplifier(e, EFF_JUMP_BOOST);
     float f3 = jb < 0 ? 0.0f : (float)(jb + 1);
@@ -572,6 +595,11 @@ int living_slot_for_item(const ItemStack *s) {
     if (stack_empty(s)) return EQ_MAINHAND;
     if (s->id == ID_PUMPKIN || s->id == 397) return EQ_HEAD;
     const Item *it = item_by_id(s->id);
+    if (it && it->mod_handle > 0) {
+        /* Forge's getSlotForItemStack: a mod item's own getEquipmentSlot, then its ItemArmor type / shield */
+        int ms = stack_mod_equip_slot(s, NULL);
+        if (ms >= 0) return ms;
+    }
     if (it && it->kind == ITEM_ARMOR) return EQ_FEET + it->armor_slot;
     if (s->id == 443) return EQ_CHEST;   /* elytra */
     if (s->id == 442) return EQ_OFFHAND; /* shield */
@@ -712,6 +740,36 @@ void living_on_initial_spawn(Entity *e, float clamped) {
 
 void living_enable_persistence(Entity *e) { entity_living(e)->persistence_required = 1; }
 
+/* the armour points a piece gives in its slot: the generic.armor modifiers of ItemStack.getAttributeModifiers */
+static int item_slot_armor(const ItemStack *st, int slot) {
+    ItemAttrMod m[16];
+    double a = 0.0;
+    int n = stack_attribute_modifiers(st, slot, m, 16);
+    for (int i = 0; i < n; i++) if (m[i].op == 0 && !strcmp(m[i].attr, "generic.armor")) a += m[i].amount;
+    return (int)a;
+}
+
+/* EntityLivingBase.onUpdate's equipment pass, server side: a slot whose stack is no longer ItemStack.areItemStacksEqual
+ * to the one it held is Forge's LivingEquipmentChangeEvent. Kept only while somebody listens. */
+int nbt_equal(const Nbt *a, const Nbt *b);   /* item.c */
+void living_equipment_change_check(Entity *e) {
+    if (!mods_listened(MOD_EV_EQUIPMENT_CHANGE) || !e->world || e->world->is_remote) return;
+    Living *lv = entity_living(e);
+    if (!lv->equip_seen) lv->equip_seen = xcalloc(6, sizeof *lv->equip_seen);   /* handInventory starts empty */
+    for (int slot = EQ_MAINHAND; slot <= EQ_HEAD; slot++) {
+        const ItemStack *now = entity_equipment(e, slot);
+        ItemStack *was = &lv->equip_seen[slot];
+        int ne = stack_empty(now), we = stack_empty(was);
+        if (ne && we) continue;
+        if (!ne && !we && now->id == was->id && now->count == was->count && now->damage == was->damage &&
+            nbt_equal(now->tag, was->tag)) continue;
+        ItemStack before = *was;
+        *was = ne ? (ItemStack){0} : stack_copy(now);
+        mods_event_equipment_change(e, slot, &before, was);
+        stack_free(&before);
+    }
+}
+
 /* EntityLiving.updateEquipmentIfNeeded */
 void living_update_equipment_default(Entity *e, Entity *item) {
     Living *lv = e->lv;
@@ -723,15 +781,21 @@ void living_update_equipment_default(Entity *e, Entity *item) {
     if (ci) {
         int nsword = ni && ni->name && strstr(ni->name, "_sword") != NULL;
         int csword = ci->name && strstr(ci->name, "_sword") != NULL;
+        /* "instanceof ItemArmor" and its damageReduceAmount, for a mod's armour too (its front end says which it is;
+         * the amount is the armour its own slot's modifiers give, which is ItemArmor's damageReduceAmount) */
+        int narmor = ni && ni->kind == ITEM_ARMOR, carmor = ci->kind == ITEM_ARMOR, f;
+        int namount = ni ? ni->armor_amount : 0, camount = ci->armor_amount;
+        if (ni && ni->mod_handle > 0 && stack_mod_equip_slot(st, &f) >= 0 && (f & 1)) { narmor = 1; namount = item_slot_armor(st, slot); }
+        if (ci->mod_handle > 0 && stack_mod_equip_slot(cur, &f) >= 0 && (f & 1)) { carmor = 1; camount = item_slot_armor(cur, slot); }
         if (slot < 2) {
             if (nsword && !csword) take = 1;
             else if (nsword && csword) take = ni->attack_damage == ci->attack_damage ? (st->damage > cur->damage || (st->tag && !cur->tag)) : ni->attack_damage > ci->attack_damage;
             else if (st->id == 261 && cur->id == 261) take = st->tag && !cur->tag;
             else take = 0;
-        } else if (ni && ni->kind == ITEM_ARMOR && ci->kind != ITEM_ARMOR) {
+        } else if (narmor && !carmor) {
             take = 1;
-        } else if (ni && ni->kind == ITEM_ARMOR && ci->kind == ITEM_ARMOR && !ench_level(cur, 10)) {
-            take = ni->armor_amount == ci->armor_amount ? (st->damage > cur->damage || (st->tag && !cur->tag)) : ni->armor_amount > ci->armor_amount;
+        } else if (narmor && carmor && !ench_level(cur, 10)) {
+            take = namount == camount ? (st->damage > cur->damage || (st->tag && !cur->tag)) : namount > camount;
         } else {
             take = 0;
         }
@@ -779,45 +843,78 @@ void living_update_arm_swing(Entity *e) {
 }
 
 int item_use_duration(const ItemStack *s);
+/* the stack's identity as activeItemStack holds it: ItemStack.EMPTY is 0 */
+static unsigned stack_identity(const ItemStack *st) { return stack_empty(st) ? 0u : st->uid; }
+
+/* EntityLivingBase.setActiveHand (a mob's: EntityAIAttackRangedBow's skeletons, strays and illusioners; the player's
+ * is item_use.c). activeItemStack is the held stack itself, kept by identity (active_uid), and the countdown starts
+ * at its getMaxItemUseDuration, 0 for an item with no use. HAND_STATES (active_hand) is the server's to set. */
 void living_set_active_hand(Entity *e, int hand) {
     Living *lv = entity_living(e);
     ItemStack *st = living_slot(e, hand ? EQ_OFFHAND : EQ_MAINHAND);
     if (stack_empty(st) || lv->active_hand >= 0) return;
-    lv->active_hand = hand;
+    lv->active_uid = st->uid;
     lv->item_in_use_count = item_use_duration(st);
-    if (lv->item_in_use_count <= 0) lv->item_in_use_count = 72000;
+    if (!e->world || !e->world->is_remote) lv->active_hand = hand;
 }
 
+/* EntityLivingBase.resetActiveHand: HAND_STATES cleared by the server only; activeItemStack and the count on both
+ * sides (a client's mob whose held stack was replaced keeps its hand flag until the server's update arrives) */
 void living_reset_active_hand(Entity *e) {
     Living *lv = entity_living(e);
-    lv->active_hand = -1;
+    if (!e->world || !e->world->is_remote) lv->active_hand = -1;
+    lv->active_uid = 0;
     lv->item_in_use_count = 0;
 }
 
+/* EntityLivingBase.getActiveItemStack: the held stack while it is still the one the use began with, else NULL
+ * (ItemStack.EMPTY) */
+ItemStack *living_active_stack(Entity *e) {
+    Living *lv = e ? e->lv : NULL;
+    if (!lv || lv->active_hand < 0 || !lv->active_uid) return NULL;
+    ItemStack *st = living_slot(e, lv->active_hand ? EQ_OFFHAND : EQ_MAINHAND);
+    return stack_identity(st) == lv->active_uid ? st : NULL;
+}
+
+/* EntityLivingBase.getItemInUseMaxCount: activeItemStack.getMaxItemUseDuration() - the count, 0 with no hand active */
 int living_item_in_use_max_count(Entity *e) {
     Living *lv = entity_living(e);
     if (lv->active_hand < 0) return 0;
-    ItemStack *st = living_slot(e, lv->active_hand ? EQ_OFFHAND : EQ_MAINHAND);
-    int d = item_use_duration(st);
-    if (d <= 0) d = 72000;
-    return d - lv->item_in_use_count;
+    const ItemStack *a = living_active_stack(e);
+    return (a ? item_use_duration(a) : 0) - lv->item_in_use_count;
 }
 
-static void update_active_hand(Entity *e) {
+/* EntityLivingBase.updateActiveHand, on the server and on a client: the held stack is compared with activeItemStack
+ * by reference, so a bow replaced by another stack - another bow included, from /replaceitem, a picked-up item or the
+ * client's SPacketEntityEquipment - stops the use, while one changed in place does not. updateItemUse's eating and
+ * drinking effects need an eaten or drunk item, which no vanilla mob uses. The countdown runs out on the server only:
+ * onItemUseFinish gives the bow (the one item a vanilla mob uses) back unchanged and resets the hand. */
+void living_update_active_hand(Entity *e) {
     Living *lv = e->lv;
-    if (lv->active_hand < 0) return;
-    ItemStack *st = living_slot(e, lv->active_hand ? EQ_OFFHAND : EQ_MAINHAND);
-    if (stack_empty(st)) { living_reset_active_hand(e); return; }
-    if (--lv->item_in_use_count == 0) living_reset_active_hand(e);   /* mobs only use bows/potions (handled by AI) */
+    if (!lv || lv->active_hand < 0) return;
+    const ItemStack *held = living_slot(e, lv->active_hand ? EQ_OFFHAND : EQ_MAINHAND);
+    if (stack_identity(held) != lv->active_uid) {
+        living_reset_active_hand(e);
+        return;
+    }
+    /* updateItemUse(activeItemStack, 5) every 4 ticks of the last 25: the eating / drinking crumbs and sounds */
+    if (lv->item_in_use_count <= 25 && lv->item_in_use_count % 4 == 0 && !stack_empty(held)) entity_update_item_use(e, held, 5);
+    if (--lv->item_in_use_count == 0 && e->world && !e->world->is_remote && lv->active_uid) living_reset_active_hand(e);
 }
 
 /* ------------------------------------------------------------------ targets */
-void living_set_attack_target(Entity *e, Entity *target) { entity_living(e)->attack_target = target; }
+void living_set_attack_target(Entity *e, Entity *target) {
+    entity_living(e)->attack_target = target;
+    /* EntityLiving.setAttackTarget's last line: ForgeHooks.onLivingSetAttackTarget */
+    if (e->world && !e->world->is_remote) mods_event_living_set_target(e, target);
+}
 Entity *living_attack_target(const Entity *e) { return e->lv ? e->lv->attack_target : NULL; }
 void living_set_revenge_target(Entity *e, Entity *target) {
     Living *lv = entity_living(e);
     lv->revenge_target = target;
     lv->revenge_timer = e->ticksExisted;
+    /* EntityLivingBase.setRevengeTarget: Forge posts LivingSetAttackTargetEvent for it too */
+    if (e->world && !e->world->is_remote) mods_event_living_set_target(e, target);
 }
 void living_set_last_attacked(Entity *e, Entity *target) {
     Living *lv = entity_living(e);
@@ -838,8 +935,8 @@ void living_face_entity(Entity *e, Entity *t, float max_yaw, float max_pitch) {
     if (entity_is_living(t)) dy = t->posY + entity_get_eye_height(t) - (e->posY + entity_get_eye_height(e));
     else dy = (t->bb.minY + t->bb.maxY) / 2.0 - (e->posY + entity_get_eye_height(e));
     double d = (double)(float)sqrt(dx * dx + dz * dz);
-    float yaw = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
-    float pitch = (float)(-(atan2(dy, d) * 57.2957763671875));
+    float yaw = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
+    float pitch = (float)(-(mh_atan2(dy, d) * 57.2957763671875));
     e->rotationPitch = update_rotation(e->rotationPitch, pitch, max_pitch);
     e->rotationYaw = update_rotation(e->rotationYaw, yaw, max_yaw);
 }
@@ -867,8 +964,8 @@ void living_look_helper_default(Entity *e) {
         double dy = lv->look.y - (e->posY + entity_get_eye_height(e));
         double dz = lv->look.z - e->posZ;
         double d = (double)(float)sqrt(dx * dx + dz * dz);
-        float yaw = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
-        float pitch = (float)(-(atan2(dy, d) * 57.2957763671875));
+        float yaw = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
+        float pitch = (float)(-(mh_atan2(dy, d) * 57.2957763671875));
         e->rotationPitch = update_rotation(e->rotationPitch, pitch, lv->look.dpitch);
         e->rotationYawHead = update_rotation(e->rotationYawHead, yaw, lv->look.dyaw);
     } else {
@@ -943,7 +1040,7 @@ void living_move_helper_default(Entity *e) {
         double dx = m->x - e->posX, dy = m->y - e->posY, dz = m->z - e->posZ;
         double d4 = dx * dx + dy * dy + dz * dz;
         if (d4 < 2.500000277905201E-7) { e->moveForward = 0.0f; return; }
-        float yaw = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
+        float yaw = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
         e->rotationYaw = limit_angle(e->rotationYaw, yaw, 90.0f);
         set_ai_move_speed(e, (float)(m->speed * entity_attribute(e, ATTR_MOVEMENT_SPEED)));
         float wmax = e->width > 1.0f ? e->width : 1.0f;
@@ -969,12 +1066,12 @@ void living_fly_move_helper(Entity *e) {
         double dx = m->x - e->posX, dy = m->y - e->posY, dz = m->z - e->posZ;
         double d4 = dx * dx + dy * dy + dz * dz;
         if (d4 < 2.500000277905201E-7) { e->moveVertical = 0.0f; e->moveForward = 0.0f; return; }
-        float yaw = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
+        float yaw = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
         e->rotationYaw = limit_angle(e->rotationYaw, yaw, 10.0f);
         float f2 = e->onGround ? (float)(m->speed * entity_attribute(e, ATTR_MOVEMENT_SPEED)) : (float)(m->speed * entity_attribute(e, ATTR_FLYING_SPEED));
         set_ai_move_speed(e, f2);
         double d5 = (double)(float)sqrt(dx * dx + dz * dz);
-        float pitch = (float)(-(atan2(dy, d5) * 57.2957763671875));
+        float pitch = (float)(-(mh_atan2(dy, d5) * 57.2957763671875));
         e->rotationPitch = limit_angle(e->rotationPitch, pitch, 10.0f);
         e->moveVertical = dy > 0.0 ? f2 : -f2;
     } else {
@@ -1203,11 +1300,35 @@ void ai_tasks_update(Entity *e, int target_list) {
     }
 }
 
+/* World.getEntitiesWithinAABB without a cap (audit: the AI's lists stopped at 16..256 entries, so in a crowd - a
+ * gold farm's pigmen, a breeder - the nearest mate / target or the pigmen to anger could be left out) */
+Entity **living_query_all(World *w, Entity *except, AABB box, int (*filter)(Entity *, void *), void *ctx, Entity **local,
+                          int n, int *count) {
+    Entity **all = local;
+    int cap = n;
+    int k = world_entities_in_aabb(w, except, box, NULL, NULL, all, cap);
+    while (k == cap) {
+        cap *= 4;
+        all = xrealloc(all == local ? NULL : all, sizeof(Entity *) * (size_t)cap);
+        k = world_entities_in_aabb(w, except, box, NULL, NULL, all, cap);
+    }
+    int m = 0;
+    for (int i = 0; i < k; i++) if (!filter || filter(all[i], ctx)) all[m++] = all[i];
+    *count = m;
+    return all;
+}
+
 /* ------------------------------------------------------------------ despawn */
 static void despawn_entity(Entity *e) {
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
     if (lv->persistence_required) { lv->idle_time = 0; return; }
+    /* Forge: every 32nd idle tick LivingSpawnEvent.AllowDespawn may decide instead (DENY: idle again, ALLOW: gone) */
+    if ((lv->idle_time & 0x1F) == 0x1F) {
+        int res = mods_event_allow_despawn(e->world, e);
+        if (res < 0) { lv->idle_time = 0; return; }
+        if (res > 0) { entity_set_dead(e); return; }
+    }
     /* World.getClosestPlayerToEntity(this, -1): NOT_SPECTATING; only persistenceRequired (name tags, picked-up items,
      * structure mobs ...) protects a mob (audit: spectators counted and any custom name kept a mob) */
     Entity *p = world_closest_player(e->world, e->posX, e->posY, e->posZ, -1.0, 1);
@@ -1235,7 +1356,9 @@ void living_update_entity_action_state(Entity *e) {
     if (e->isDead) return;
     if (e->riding && e->riding->lv && e->riding->lv->is_mob) {
         Entity *v = e->riding;
-        nav_set_path(v, lv->nav.path ? path_copy(lv->nav.path) : NULL, 1.5);
+        /* entityliving.getNavigator().setPath(this.getNavigator().getPath(), 1.5): the mount takes the rider's Path
+         * object itself, so both navigators advance the same index (audit: it got a copy) */
+        nav_set_path(v, path_share(lv->nav.path), 1.5);
         v->lv->move = lv->move;
         if (v->lv->move.speed < 1.0) v->lv->move.speed = 1.0;
     }
@@ -1246,6 +1369,40 @@ void living_update_entity_action_state(Entity *e) {
 }
 
 /* ------------------------------------------------------------------ update chain */
+void ageable_client_update(Entity *e) {
+    /* EntityAgeable.onLivingUpdate with world.isRemote: the growing age is the server's (getGrowingAge answers -1 or 1
+     * from the BABY flag), and a forcedAgeTimer this client's own ageUp started (feeding a baby: animal_process_interact
+     * on this copy) counts down with a happy-villager sparkle every fourth tick. EntityAnimal's inLove is reset at once
+     * on a client for the same reason (getGrowingAge() != 0), so a client shows no in-love hearts but status 18's. */
+    Living *lv = e->lv;
+    if (!lv || !is_type_flag(e, ETF_AGEABLE)) return;
+    if (is_type_flag(e, ETF_ANIMAL)) lv->in_love = 0;
+    if (lv->forced_age_timer <= 0) return;
+    if (lv->forced_age_timer % 4 == 0)
+        world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
+                             e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
+                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
+    lv->forced_age_timer--;
+}
+
+/* EntityLivingBase.onEntityUpdate's air on a client's copy of a living entity (a mob, EntityOtherPlayerMP): the copy
+ * runs the same countdown between the server's air updates (data watcher entry 1), and when its own count reaches
+ * -20 it makes the eight drowning bubbles from its own Random. attackEntityFrom(DROWN) does nothing on a client. */
+void living_client_air_update(Entity *e) {
+    if (e->isDead || e->health <= 0.0f) return;
+    if (!entity_is_inside_of_material(e, &MAT_WATER)) { e->air = 300; return; }
+    const EntityVT *vt = entity_vt(e);
+    if ((vt->can_breathe_underwater && vt->can_breathe_underwater(e)) || entity_potion_amplifier(e, EFF_WATER_BREATHING) >= 0) return;
+    int resp = ench_max_level_armor(e, 5);                           /* decreaseAirSupply */
+    if (!(resp > 0 && jr_next_int_n(&e->rand, resp + 1) > 0)) e->air--;
+    if (e->air != -20) return;
+    e->air = 0;
+    for (int i = 0; i < 8; i++) {
+        float a = jr_next_float(&e->rand) - jr_next_float(&e->rand), b = jr_next_float(&e->rand) - jr_next_float(&e->rand), c = jr_next_float(&e->rand) - jr_next_float(&e->rand);
+        world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX + a, e->posY + b, e->posZ + c, e->motionX, e->motionY, e->motionZ, 0);
+    }
+}
+
 void living_base_update(Entity *e) {
     Living *lv = entity_living(e);
     const EntityVT *vt = entity_vt(e);
@@ -1283,15 +1440,6 @@ void living_base_update(Entity *e) {
         }
     }
     if (entity_is_alive(e) && entity_is_wet(e)) e->fire = e->fire > 0 ? 0 : e->fire;
-    if (is_type_flag(e, ETF_WATER) && e->type->kind == ENT_OTHER && !entity_is_type(e, "guardian") && !entity_is_type(e, "elder_guardian")) {
-        /* EntityWaterMob.onEntityUpdate */
-        if (entity_is_alive(e) && !e->inWater) {
-            e->air = air_before - 1;
-            if (e->air == -20) { e->air = 0; entity_attack(e, DMG_DROWN, 2.0f); }
-        } else {
-            e->air = 300;
-        }
-    }
     e->prevCameraPitch = e->cameraPitch;
     if (e->hurtTime > 0) e->hurtTime--;
     if (e->hurtResistantTime > 0) e->hurtResistantTime--;
@@ -1309,6 +1457,16 @@ void living_base_update(Entity *e) {
     e->prevRotationYawHead = e->rotationYawHead;
     e->prevRotationYaw = e->rotationYaw;
     e->prevRotationPitch = e->rotationPitch;
+    if (is_type_flag(e, ETF_WATER) && e->type->kind == ENT_OTHER && !entity_is_type(e, "guardian") && !entity_is_type(e, "elder_guardian")) {
+        /* EntityWaterMob.onEntityUpdate, after the whole of super.onEntityUpdate (audit: it ran before the hurt timers,
+         * the death update and the potion ticks, so a drowning squid's hit landed one hurt-resistance tick early) */
+        if (entity_is_alive(e) && !e->inWater) {
+            e->air = air_before - 1;
+            if (e->air == -20) { e->air = 0; entity_attack(e, DMG_DROWN, 2.0f); }
+        } else {
+            e->air = 300;
+        }
+    }
 }
 
 /* EntityLivingBase.collideWithNearbyEntities */
@@ -1319,9 +1477,17 @@ static void collide_with_nearby(Entity *e) {
     /* audit: EntityBat overrides collideWithNearbyEntities with nothing (skip_collide_with(e, NULL)) */
     const EntityVT *svt = e->kind != ENT_PLAYER && e->type ? entity_vt(e) : NULL;
     if (svt && svt->skip_collide_with && svt->skip_collide_with(e, NULL)) return;
-    Entity *list[64];
-    int n = world_entities_in_aabb(e->world, e, e->bb, push_filter, e, list, 64);
-    if (n <= 0) return;
+    /* getEntitiesInAABBexcluding has no limit: a crowd of more than 64 (a farm with maxEntityCramming 0 or above 64)
+     * is queried again into a heap list (audit: the 64 nearest were kept, so a cram limit above 64 never hit) */
+    Entity *local[64], **list = local;
+    int cap = 64;
+    int n = world_entities_in_aabb(e->world, e, e->bb, push_filter, e, list, cap);
+    while (n == cap) {
+        cap *= 4;
+        list = xrealloc(list == local ? NULL : list, sizeof(Entity *) * (size_t)cap);
+        n = world_entities_in_aabb(e->world, e, e->bb, push_filter, e, list, cap);
+    }
+    if (n <= 0) { if (list != local) free(list); return; }
     int cram = gamerule_int_value(e->world, "maxEntityCramming", 24);
     if (cram > 0 && n > cram - 1 && jr_next_int_n(&e->rand, 4) == 0) {
         int c = 0;
@@ -1337,6 +1503,7 @@ static void collide_with_nearby(Entity *e) {
         if (o->kind != ENT_PLAYER && ovt->apply_collision) ovt->apply_collision(o, e);
         else if (!(o->kind == ENT_PLAYER && o->player && o->player->sleeping)) entity_apply_entity_collision(o, e);
     }
+    if (list != local) free(list);
 }
 
 void living_jump(Entity *e) {
@@ -1350,6 +1517,7 @@ void living_jump(Entity *e) {
         e->motionZ += (double)(mh_cos(f) * 0.2f);
     }
     e->isAirBorne = 1;
+    mods_event_living_jump(e);   /* EntityLivingBase.jump's last line: ForgeHooks.onLivingJump */
 }
 
 void living_travel(Entity *e, float strafe, float vertical, float forward) { entity_travel(e, strafe, vertical, forward); }
@@ -1400,6 +1568,28 @@ int living_try_start_elytra(Entity *e) {
 }
 
 void living_stop_elytra(Entity *e) { if (e->lv) e->lv->fall_flying = 0; }
+
+/* EntityLivingBase.onUpdate, after onLivingUpdate: ticksElytraFlying, the ticks flag 7 has been on. updateElytra
+ * wears the elytra out by it, RenderPlayer.applyRotations tilts the body by it and ModelBiped poses a glider by it;
+ * living_tick does it for the mobs, this is for the players (player.c, and the other players' copies on a client). */
+void entity_count_elytra_ticks(Entity *e) {
+    Living *lv = e ? e->lv : NULL;
+    if (lv) lv->ticks_elytra_flying = lv->fall_flying ? lv->ticks_elytra_flying + 1 : 0;
+}
+
+/* EntityPlayer.updateSize, the gliding half: a player with flag 7 on is 0.6 x 0.6, and 1.8 tall again once it is off,
+ * each only when the new box is clear of blocks (World.collidesWithAnyBlock). The sleeping 0.2 is EntityPlayer.trySleep
+ * and wakeUpPlayer's (set where they are); the sneaking 1.65 is not modelled, so it is left to stay 1.8. */
+void entity_player_update_size(Entity *e) {
+    if (!e || e->kind != ENT_PLAYER || !e->world) return;
+    float w = 0.6f, h;
+    if (living_is_elytra_flying(e)) h = 0.6f;
+    else if (e->height == 0.6f) h = 1.8f;
+    else return;
+    if (w == e->width && h == e->height) return;
+    AABB b = aabb(e->bb.minX, e->bb.minY, e->bb.minZ, e->bb.minX + (double)w, e->bb.minY + (double)h, e->bb.minZ + (double)w);
+    if (!world_collides_with_any(e->world, NULL, b)) entity_set_size(e, w, h);
+}
 
 int  entity_try_start_elytra(Entity *player) { return living_try_start_elytra(player); }
 int  entity_is_elytra_flying(const Entity *e) { return living_is_elytra_flying(e); }
@@ -1500,11 +1690,13 @@ void living_on_living_update(Entity *e) {
     living_on_living_update_base(e);
     if (e->isDead) return;
     if (lv->is_mob && lv->can_pick_up_loot && !lv->dead && gamerule_bool(e->world, "mobGriefing", 1)) {
-        Entity *items[32];
-        int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 1.0, 0.0, 1.0), item_filter, NULL, items, 32);
+        Entity *items_local[32], **items;
+        int n;
+        items = living_query_all(e->world, e, aabb_grow(e->bb, 1.0, 0.0, 1.0), item_filter, NULL, items_local, 32, &n);
         /* updateEquipmentIfNeeded for each live item in reach; the EntityLiving version reports the pickup itself
          * (onItemPickup), EntityVillager's does not (audit: every pickup showed the particle, none the sound) */
         for (int i = 0; i < n; i++) if (!items[i]->isDead) vt->update_equipment_from_item(e, items[i]);
+        if (items != items_local) free(items);
     }
     if (is_type_flag(e, ETF_AGEABLE)) {
         int n = lv->growing_age;
@@ -1514,13 +1706,7 @@ void living_on_living_update(Entity *e) {
         } else if (n > 0) {
             ageable_set_growing_age(e, --n);
         }
-        if (lv->forced_age_timer > 0) {
-            if (lv->forced_age_timer % 4 == 0)
-                world_spawn_particle(e->world, PT_VILLAGER_HAPPY, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                                     e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
-                                     e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, 0, 0, 0, 0);
-            lv->forced_age_timer--;
-        }
+        /* the forcedAgeTimer sparkles are the else branch's: only a client's copy runs them (ageable_client_update) */
     }
     if (is_type_flag(e, ETF_ANIMAL)) {
         if (lv->growing_age != 0) lv->in_love = 0;
@@ -1543,26 +1729,18 @@ void living_on_living_update(Entity *e) {
  * Called once per tick from entity_travel for the local player (player.c does not use living_tick). */
 void living_elytra_sound_tick(Entity *e) {
     Living *lv = e->lv;
-    if (lv->fall_flying && !lv->elytra_sound_on) { lv->elytra_sound_on = 1; lv->elytra_sound_time = 0; }
-    if (!lv->elytra_sound_on) return;
-    ++lv->elytra_sound_time;
-    if (e->isDead || (lv->elytra_sound_time > 20 && !lv->fall_flying)) {
-        moving_sound_stop(&lv->elytra_sound);
-        lv->elytra_sound_on = 0;
-        return;
-    }
-    float f = mhf_sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ + e->motionY * e->motionY);
-    float f2 = f / 2.0f;
-    float vol = (double)f >= 0.01 ? (f2 * f2 > 1.0f ? 1.0f : f2 * f2) : 0.0f;
-    if (lv->elytra_sound_time < 20) vol = 0.0f;
-    else if (lv->elytra_sound_time < 40) vol = (float)((double)vol * ((double)(lv->elytra_sound_time - 20) / 20.0));
-    float pitch = vol > 0.8f ? 1.0f + (vol - 0.8f) : 1.0f;
-    moving_sound_update(e->world, &lv->elytra_sound, "item.elytra.flying", SC_PLAYERS, e->posX, e->posY, e->posZ, vol, pitch, 1);
+    /* EntityPlayerSP.notifyDataManagerChange(FLAGS): elytra flying now and not when onLivingUpdate last looked
+     * (wasFallFlying) plays a new ElytraSound, whose own update() (mobs_misc.c) does the rest. One still fading out
+     * is not stopped: landing and taking off again within a second leaves both playing, as in vanilla. */
+    if (lv->fall_flying && !lv->was_fall_flying) moving_sound_elytra(e);
+    lv->was_fall_flying = lv->fall_flying;
 }
 
 void living_tick(Entity *e) {
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
+    /* EntityLivingBase.onUpdate's first line: ForgeHooks.onLivingUpdate, which skips the rest when cancelled */
+    if (!mods_event_living_update(e)) return;
     /* Entity.onUpdate -> EntityLiving.onEntityUpdate */
     living_base_update(e);
     if (e->isDead) return;
@@ -1570,8 +1748,9 @@ void living_tick(Entity *e) {
         lv->living_sound_time = -vt->talk_interval(e);
         living_play_living_sound(e);
     }
-    update_active_hand(e);
+    living_update_active_hand(e);
     combat_tracker_tick(e);
+    living_equipment_change_check(e);
     if (lv->arrow_count > 0) {
         if (lv->arrow_hit_timer <= 0) lv->arrow_hit_timer = 20 * (30 - lv->arrow_count);
         if (--lv->arrow_hit_timer <= 0) lv->arrow_count--;
@@ -1585,7 +1764,7 @@ void living_tick(Entity *e) {
     if (f > 0.0025000002f) {
         f4 = 1.0f;
         f3 = (float)sqrt(f) * 3.0f;
-        float f5 = (float)atan2(dz, dx) * 57.295776f - 90.0f;
+        float f5 = (float)mh_atan2(dz, dx) * 57.295776f - 90.0f;
         float f6 = absf(wrapf(e->rotationYaw) - f5);
         f2 = 95.0f < f6 && f6 < 265.0f ? f5 - 180.0f : f5;
     }
@@ -1619,6 +1798,17 @@ void living_tick(Entity *e) {
 
 /* ------------------------------------------------------------------ damage */
 static float apply_armor(Entity *e, const DamageSource *s, float f) {
+    /* Forge's EntityPlayer.damageEntity: ISpecialArmor.ArmorProperties.applyArmor in place of this, which for armour
+     * with no ISpecialArmor piece comes to what vanilla's does; so it is asked only when a mod's piece is one (its
+     * getProperties, absorption and damageArmor are its own), and is asked for unblockable damage too */
+    if (e->kind == ENT_PLAYER && e->player && g_item_mod_hooks && g_item_mod_hooks->apply_armor) {
+        int special = 0, fl;
+        for (int i = 0; i < INV_ARMOR && !special; i++)
+            if (!stack_empty(&e->player->armor[i]) && stack_mod_equip_slot(&e->player->armor[i], &fl) >= 0 && (fl & 2)) special = 1;
+        float out;
+        if (special && g_item_mod_hooks->apply_armor(e, s->name ? s->name : "generic", s->immediate, s->source, s->flags, f, &out))
+            return out;
+    }
     if (s->flags & DS_UNBLOCKABLE) return f;
     /* damageArmor */
     if (e->kind == ENT_PLAYER && e->player) {
@@ -1627,7 +1817,8 @@ static float apply_armor(Entity *e, const DamageSource *s, float f) {
         for (int i = 0; i < INV_ARMOR; i++) {
             ItemStack *st = &e->player->armor[i];
             const Item *it = stack_empty(st) ? NULL : item_by_id(st->id);
-            if (it && it->kind == ITEM_ARMOR) {
+            int fl;
+            if (it && (it->kind == ITEM_ARMOR || (it->mod_handle > 0 && stack_mod_equip_slot(st, &fl) >= 0 && (fl & 1)))) {
                 stack_damage_item(st, (int)d, e);
                 if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
             }
@@ -1669,10 +1860,14 @@ static void damage_entity(Entity *e, const DamageSource *s, float f) {
     if (f < 0.0f) f = 0.0f;
     lv->absorption_amount -= (f2 - f);
     if (lv->absorption_amount < 0.0f) lv->absorption_amount = 0.0f;
+    /* ForgeHooks.onLivingDamage: LivingDamageEvent, the amount after everything, which a listener may change or
+     * cancel (to 0) */
+    if (!e->world->is_remote && !mods_event_living_damage(e, s->name ? s->name : "generic", s->source, &f)) f = 0.0f;
     if (f == 0.0f) return;
     if (e->kind == ENT_PLAYER && e->player) player_add_exhaustion(e->player, s->hunger);
-    combat_track_damage(e, s, e->health, f);
-    living_set_health(e, e->health - f);
+    float f3 = e->health;
+    living_set_health(e, f3 - f);
+    combat_track_damage(e, s, f3, f);   /* after setHealth, with the health before it */
     /* EntityPlayer.damageEntity: addStat(DAMAGE_TAKEN, Math.round(damageAmount * 10)) when damageAmount < 3.4028235E37 */
     if (e->kind == ENT_PLAYER && e->player) stat_add_damage(e->player, "stat.damageTaken", f);
     lv->absorption_amount -= f;
@@ -1697,6 +1892,18 @@ static int totem_protection(Entity *e, const DamageSource *s) {
     return 0;
 }
 
+/* the seven particles of EntityTameable.playTameEffect (HEART or SMOKE_NORMAL) and EntityAnimal.handleStatusUpdate(18)
+ * (HEART): gaussian speeds of 0.02, anywhere in the box from half way up, from the entity's own Random */
+static void explosion_poof(Entity *e);   /* below, living_spawn_explosion_particles */
+static void living_seven_particles(Entity *e, int pt) {
+    for (int i = 0; i < 7; i++) {
+        double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
+        world_spawn_particle(e->world, pt, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
+                             e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
+                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
+    }
+}
+
 void world_set_entity_state(Entity *e, int state) {
     World *w = e->world;
     /* WorldServer.setEntityState: a world the server owns only sends SPacketEntityStatus to the players tracking the
@@ -1715,8 +1922,7 @@ void world_set_entity_state(Entity *e, int state) {
         break;
     case 21:   /* audit: NetHandlerPlayClient.handleEntityStatus(21) -> GuardianSound (mobs_hostile2.c) */
         if (entity_is_type(e, "guardian") || entity_is_type(e, "elder_guardian")) {
-            void guardian_start_beam_sound(Entity *e);
-            guardian_start_beam_sound(e);
+            moving_sound_guardian(e);
         }
         break;
     case 17:   /* audit: EntityFireworkRocket.handleStatusUpdate -> World.makeFireworks (mobs_misc.c) */
@@ -1751,19 +1957,58 @@ void world_set_entity_state(Entity *e, int state) {
             break;
         }
         if (villager) break;
-        for (int i = 0; i < 7; i++) {
-            double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-            world_spawn_particle(w, pt, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                                 e->posY + 0.5 + (double)(jr_next_float(&e->rand) * e->height),
-                                 e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
-        }
+        living_seven_particles(e, pt);   /* EntityTameable.playTameEffect / EntityAnimal's 18 */
         break;
     }
-    case 20: living_spawn_explosion_particles(e); break;
+    case 20: explosion_poof(e); break;   /* EntityLiving.handleStatusUpdate -> spawnExplosionParticle */
     case 32:   /* EntityArmorStand.handleStatusUpdate: the punch sound at 0.3 (the client also copies punchCooldown) */
-        if (e->type && entity_is_type(e, "armor_stand"))
+        if (e->type && entity_is_type(e, "armor_stand")) {
+            void armor_stand_handle_status(Entity *e, int state);
             world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.armorstand.hit", living_sound_category(e), 0.3f, 1.0f);
+            armor_stand_handle_status(e, state);   /* the hit wobble (punchCooldown) */
+        }
         break;
+    /* the client-side animation states (each handler only acts on a client's copy, World.isRemote) */
+    case 1: {   /* EntityRabbit.handleStatusUpdate: a hop (mobs_passive.c); EntityMinecartMobSpawner's delay reset */
+        void rabbit_handle_status(Entity *e, int state);
+        void minecart_handle_status(Entity *e, int state);
+        rabbit_handle_status(e, state);
+        if (e->kind == ENT_VEHICLE) minecart_handle_status(e, state);
+        minecart_handle_status(e, state);
+        break;
+    }
+    case 3: {   /* EntitySnowball / EntityEgg.handleStatusUpdate: the impact (projectiles.c; living deaths go elsewhere) */
+        void throwable_handle_status(Entity *e, int state);
+        throwable_handle_status(e, state);
+        break;
+    }
+    case 0: {   /* EntityTippedArrow.handleStatusUpdate: the expired effects' last twenty particles (projectiles.c) */
+        void arrow_handle_status(Entity *e, int state);
+        arrow_handle_status(e, state);
+        break;
+    }
+    case 31: {  /* EntityFishHook.handleStatusUpdate: the hooked user is pulled in (projectiles.c) */
+        void fishing_hook_handle_status(Entity *e, int state);
+        fishing_hook_handle_status(e, state);
+        break;
+    }
+    case 8: {   /* EntityWolf.handleStatusUpdate: the shake after a swim (mobs_passive.c) */
+        void wolf_handle_status(Entity *e, int state);
+        wolf_handle_status(e, state);
+        break;
+    }
+    case 10: {  /* EntitySheep: the grass eating head (mobs_passive.c); EntityMinecartTNT: ignite (mobs_misc.c) */
+        void sheep_handle_status(Entity *e, int state);
+        void minecart_handle_status(Entity *e, int state);
+        sheep_handle_status(e, state);
+        minecart_handle_status(e, state);
+        break;
+    }
+    case 19: {  /* EntitySquid.handleStatusUpdate: squidRotation back to 0 (mobs_passive2.c) */
+        void squid_handle_status(Entity *e, int state);
+        squid_handle_status(e, state);
+        break;
+    }
     case 4: case 11: case 34:   /* audit: EntityIronGolem.handleStatusUpdate: attack swing (the client playSound is silent) / rose */
         if (e->type && entity_is_type(e, "villager_golem") && entity_vt(e)->set_int)
             entity_vt(e)->set_int(e, state == 4 ? "iron_golem.attack_timer" : "iron_golem.holding_rose", state == 4 ? 10 : state == 11 ? 400 : 0);
@@ -1779,7 +2024,16 @@ void world_set_entity_state(Entity *e, int state) {
     }
 }
 
+/* EntityLiving.spawnExplosionParticle: on a client's world twenty EXPLOSION_NORMAL puffs from the entity's Random;
+ * on a server's only setEntityState(20), whose handleStatusUpdate brings each client back here - nothing drawn from
+ * the server copy's Random (a spawner's mob, a silverfish leaving its block or hiding in one) */
 void living_spawn_explosion_particles(Entity *e) {
+    if (!e || !e->world) return;
+    if (e->world->is_remote) explosion_poof(e);
+    else world_set_entity_state(e, 20);
+}
+
+static void explosion_poof(Entity *e) {
     for (int i = 0; i < 20; i++) {
         double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
         world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width - a * 10.0,
@@ -1810,6 +2064,10 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
     const EntityVT *vt = entity_vt(e);
     Player *p = entity_player(e);
     float adv_amount = f;   /* advancements: DamagePredicate dealt */
+    /* EntityPlayerMP.attackEntityFrom's first test, isEntityInvulnerable: Entity's, or isInvulnerableDimensionChange -
+     * from changeDimension until the client confirms where it arrived, and through the End exit's credits until the
+     * respawn. Nothing hurts the player then, /kill included, and EntityPlayer's Forge hook below never runs. */
+    if (p && e->world && !e->world->is_remote && server_player_changing_dimension(e)) return 0;
     /* ForgeHooks.onLivingAttack / onPlayerAttack, the first thing attackEntityFrom does on the server: a mod may
      * refuse the hit outright (Twilight Forest's fortification shields each take one) */
     if (e->world && !e->world->is_remote && mods_active() &&
@@ -1830,9 +2088,9 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
     }
     lv->idle_time = 0;
     if (e->health <= 0.0f) return 0;
-    if (p) player_spawn_shoulder_entities(e);   /* EntityPlayer.attackEntityFrom */
+    if (p && p->sleeping && !e->world->is_remote) player_wake_up(p);   /* EntityPlayer.attackEntityFrom: woken first */
+    if (p) player_spawn_shoulder_entities(e);
     if (p) {
-        if (p->sleeping) player_wake_up(p);
         if (s->flags & DS_DIFFICULTY_SCALED) {
             int d = e->world->info.difficulty;
             if (d == 0) f = 0.0f;
@@ -1859,10 +2117,13 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
         int shield = active && !stack_empty(active) && active->id == 442 && item_use_duration(active) - p->item_in_use_count >= 5;
         Entity *src = s->immediate ? s->immediate : s->source;
         if (shield && src) {
+            /* [player agent] canBlockDamageSource: (own position - getDamageLocation()).normalize() with y then dropped,
+             * dotted with the 3D look vector, must be negative (a source straight above still has its x / z) */
             Vec3d look = entity_look(e, 1.0f);
-            Vec3d to = v3d(src->posX - e->posX, 0.0, src->posZ - e->posZ);
-            double len = sqrt(to.x * to.x + to.z * to.z);
-            if (len > 1e-4 && (to.x / len) * look.x + (to.z / len) * look.z > 0.0) {
+            double vx = e->posX - src->posX, vy = e->posY - src->posY, vz = e->posZ - src->posZ;
+            double vl = sqrt(vx * vx + vy * vy + vz * vz);
+            if (vl < 1.0E-4) vx = vz = 0.0; else { vx /= vl; vz /= vl; }
+            if (vx * look.x + vz * look.z < 0.0) {
                 /* EntityPlayer.damageShield */
                 if (f >= 3.0f) {
                     stack_damage_item(active, 1 + floor_i(f), e);
@@ -1882,7 +2143,7 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
                     const Item *wi = stack_empty(w) ? NULL : item_by_id(w->id);
                     if (wi && wi->name && strstr(wi->name, "_axe")) player_disable_shield(e, 1);
                 }
-                world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, "item.shield.block", SC_PLAYERS, 1.0f, 0.8f + jr_next_float(&e->world->rand) * 0.4f);
+                /* the block sound is the blocker's own client's, on entity state 29 (a full hit only) */
             }
         }
     }
@@ -1906,7 +2167,8 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
         if (src->kind == ENT_PLAYER) {
             e->recentlyHit = 100;
             lv->attacking_player = src;
-        } else if (entity_is_type(src, "wolf") && src->lv && src->lv->tamed) {
+        } else if (src->lv && src->lv->tamed && (entity_is_type(src, "wolf") || entity_is_type(src, "ocelot") ||
+                                                  entity_is_type(src, "parrot"))) {   /* a tamed EntityTameable */
             e->recentlyHit = 100;
             lv->attacking_player = NULL;
         }
@@ -1919,17 +2181,17 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
         }
         if (src) {
             double dx = src->posX - e->posX, dz = src->posZ - e->posZ;
-            while (dx * dx + dz * dz < 1.0E-4) {
-                dx = (jr_next_double(&e->world->rand) - jr_next_double(&e->world->rand)) * 0.01;
-                dz = (jr_next_double(&e->world->rand) - jr_next_double(&e->world->rand)) * 0.01;
+            while (dx * dx + dz * dz < 1.0E-4) {   /* [player agent] Math.random, not the world's */
+                dx = (java_math_random() - java_math_random()) * 0.01;
+                dz = (java_math_random() - java_math_random()) * 0.01;
             }
-            e->attackedAtYaw = (float)(atan2(dz, dx) * 57.2957763671875 - (double)e->rotationYaw);
+            e->attackedAtYaw = (float)(mh_atan2(dz, dx) * 57.2957763671875 - (double)e->rotationYaw);
             if (p || vt->knock_back) {
                 if (p) living_knock_back(e, src, 0.4f, dx, dz);
                 else vt->knock_back(e, src, 0.4f, dx, dz);
             }
         } else {
-            e->attackedAtYaw = (float)((int)(jr_next_double(&e->world->rand) * 2.0) * 180);
+            e->attackedAtYaw = (float)((int)(java_math_random() * 2.0) * 180);   /* Math.random */
         }
     }
     if (e->health <= 0.0f) {
@@ -1968,7 +2230,8 @@ int living_attack_from(Entity *e, const DamageSource *s, float f) {
 }
 
 void living_knock_back(Entity *e, Entity *src, float strength, double dx, double dz) {
-    (void)src;
+    /* ForgeHooks.onLivingKnockBack before anything: LivingKnockBackEvent may cancel it or change its numbers */
+    if (!mods_event_living_knockback(e, src, &strength, &dx, &dz)) return;
     if (jr_next_double(&e->rand) < entity_attribute(e, ATTR_KNOCKBACK_RESISTANCE)) return;
     e->isAirBorne = 1;
     float f = (float)sqrt(dx * dx + dz * dz);
@@ -2025,12 +2288,7 @@ int living_attack_entity_as_mob(Entity *e, Entity *target) {
         }
         /* Entity.applyEnchantments: thorns on the victim, bane of arthropods from the attacker */
         if (entity_is_living(target)) combat_apply_thorns(target, e);
-        int bane = ench_max_level_held(e, 18);
-        if (bane > 0 && entity_is_living(target)) {
-            const EntityVT *tvt = entity_vt(target);
-            if (target->kind != ENT_PLAYER && tvt->creature_attribute && tvt->creature_attribute(target) == CREATURE_ARTHROPOD)
-                entity_add_potion(target, EFF_SLOWNESS, 20 + jr_next_int_n(&e->rand, 10 * bane), 3, 0, 1);
-        }
+        combat_apply_arthropod(e, target);   /* over the mob's getEquipmentAndArmor */
     }
     living_set_last_attacked(e, target);
     return ok;
@@ -2053,12 +2311,18 @@ void living_on_death(Entity *e, const DamageSource *s) {
     sb_on_death(e, combat_death_attacker(e));   /* awardKillScore: scoreboard kill criteria (commands agent) */
     int looting = 0;
     if (src && src->kind == ENT_PLAYER) looting = ench_max_level_held(src, 21);
+    /* ForgeHooks.getLootingLevel: LootingLevelEvent may change it */
+    looting = mods_event_looting_level(e, src, s->name ? s->name : "generic", looting);
     const EntityVT *vt = entity_vt(e);
     int child = vt->is_child ? vt->is_child(e) : 0;
     int can_drop = is_type_flag(e, ETF_MONSTER) || !child;
+    /* Forge's onDeath: the drops are captured and offered to LivingDropsEvent before they enter the world */
+    int capture = mods_listened(MOD_EV_LIVING_DROPS) && !e->world->is_remote;
+    if (capture) entity_drops_capture_begin(e);
     if (can_drop && gamerule_bool(e->world, "doMobLoot", 1)) {
         vt->drop_loot(e, e->recentlyHit > 0, looting, s);
     }
+    if (capture) entity_drops_capture_end(e, s->name ? s->name : "generic", s->source, looting, e->recentlyHit > 0);
 }
 
 void living_on_death_update(Entity *e) {
@@ -2070,6 +2334,8 @@ void living_on_death_update(Entity *e) {
         int can_drop = is_type_flag(e, ETF_MONSTER) || !child;
         if (e->recentlyHit > 0 && can_drop && gamerule_bool(e->world, "doMobLoot", 1)) {
             int n = vt->experience(e, lv->attacking_player);
+            /* ForgeEventFactory.getExperienceDrop: LivingExperienceDropEvent may change it, or cancel it to none */
+            if (!e->world->is_remote && !mods_event_living_xp_drop(e, lv->attacking_player, &n)) n = 0;
             while (n > 0) {
                 int k = xp_orb_split(n);
                 n -= k;
@@ -2077,12 +2343,18 @@ void living_on_death_update(Entity *e) {
             }
         }
         entity_set_dead(e);
-        for (int i = 0; i < 20; i++) {
-            double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
-            world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
-                                 e->posY + (double)(jr_next_float(&e->rand) * e->height),
-                                 e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
-        }
+        living_death_poof(e);
+    }
+}
+
+/* EntityLivingBase.onDeathUpdate's twenty EXPLOSION_NORMAL puffs at deathTime 20, from the entity's own Random. Both
+ * sides run it: the server's show nothing, the client's copy (entity_net.c, tick_living) draws them. */
+void living_death_poof(Entity *e) {
+    for (int i = 0; i < 20; i++) {
+        double a = jr_next_gaussian(&e->rand) * 0.02, b = jr_next_gaussian(&e->rand) * 0.02, c = jr_next_gaussian(&e->rand) * 0.02;
+        world_spawn_particle(e->world, PT_EXPLOSION_NORMAL, e->posX + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width,
+                             e->posY + (double)(jr_next_float(&e->rand) * e->height),
+                             e->posZ + (double)(jr_next_float(&e->rand) * e->width * 2.0f) - (double)e->width, a, b, c, 0);
     }
 }
 
@@ -2090,6 +2362,8 @@ void living_drop_loot(Entity *e, int recently_hit, int looting, const DamageSour
     Living *lv = e->lv;
     const EntityVT *vt = entity_vt(e);
     const char *table = lv->death_loot_table[0] ? lv->death_loot_table : NULL;
+    /* a mod type that names its own table overrides getLootTable over its base's (a sheep's colours, a golem's) */
+    if (!table && e->type->legacy_id >= MOD_ENTITY_ID_FIRST) table = e->type->loot_table;
     if (!table) table = vt->loot_table ? vt->loot_table(e) : e->type->loot_table;
     if (table) {
         JRandom seeded;
@@ -2181,7 +2455,7 @@ static const EntityType *spawn_egg_type(const ItemStack *s) {
     if (stack_empty(s) || s->id != 383 || !s->tag) return NULL;
     Nbt *et = nbt_get(s->tag, "EntityTag");
     const char *id = et ? nbt_string(et, "id", NULL) : NULL;
-    return id ? entity_type_by_name(id) : NULL;
+    return id ? entity_type_by_resource(id) : NULL;   /* ItemMonsterPlacer.getNamedIdFrom: a ResourceLocation */
 }
 
 int animal_process_interact(Entity *e, Entity *player, int hand) {
@@ -2241,7 +2515,14 @@ void tameable_set_tamed_by(Entity *e, Entity *player) {
     adv_on_tamed(e, player);   /* advancements: tame_animal */
 }
 
-void tameable_play_tame_effect(Entity *e, int success) { world_set_entity_state(e, success ? 7 : 6); }
+/* the server's playTameEffect(success) and world.setEntityState(this, 7 / 6), which every taming caller (EntityWolf,
+ * EntityOcelot, EntityParrot.processInteract, behind !world.isRemote) makes together: the server's own seven
+ * particles show nothing (ServerWorldEventHandler) but draw from the entity's Random as vanilla's do; each client
+ * then runs playTameEffect on its copy (handleStatusUpdate) */
+void tameable_play_tame_effect(Entity *e, int success) {
+    living_seven_particles(e, success ? PT_HEART : PT_SMOKE_NORMAL);
+    world_set_entity_state(e, success ? 7 : 6);
+}
 
 /* ------------------------------------------------------------------ living NBT */
 static Nbt *stack_or_empty(const ItemStack *s) {

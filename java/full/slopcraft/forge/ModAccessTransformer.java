@@ -66,7 +66,7 @@ public final class ModAccessTransformer implements IClassTransformer {
                     if (e == null) { Host.log(1, "forge: " + f.getName() + " names access transformer " + name + ", which it does not have"); continue; }
                     try (InputStream in = jf.getInputStream(e)) { n += parse(new String(ModLoader.readAll(in), StandardCharsets.UTF_8)); }
                 }
-                collectUses(jf);
+                RULE_JARS.add(f);
             } catch (Exception ex) {
                 Host.log(1, "forge: could not read the access transformer of " + f.getName() + ": " + ex);
             }
@@ -91,6 +91,19 @@ public final class ModAccessTransformer implements IClassTransformer {
      * static-ness the mod's own code uses it with (a field starts at its default; a method does nothing and returns
      * a neutral value). What the mod's classes reference is collected here, from the jars that carry the rules. */
     private static final Map<String, String[]> USES = new HashMap<>();     // owner.name[desc] -> {desc, "static"|""}
+    /* The jars that carry rules, read for USES only when a rule names a member a class does not have - which is rare
+     * (most rules widen what is there), so the jars' classes are not all parsed at every start-up for it. */
+    private static final List<File> RULE_JARS = new ArrayList<>();
+    private static boolean usesCollected;
+
+    private static synchronized void collectUses() {
+        if (usesCollected) return;
+        usesCollected = true;
+        for (File f : RULE_JARS) {
+            try (JarFile jf = new JarFile(f)) { collectUses(jf); }
+            catch (Exception ex) { Host.log(1, "forge: could not read " + f.getName() + " for its access transformer: " + ex); }
+        }
+    }
 
     private static void collectUses(JarFile jf) {
         for (JarEntry e : java.util.Collections.list(jf.entries())) {
@@ -201,6 +214,7 @@ public final class ModAccessTransformer implements IClassTransformer {
                     if (r.member == null || r.member.startsWith("*")) continue;
                     String key = r.desc == null ? r.member : r.member + r.desc;
                     if (present.contains(key)) continue;
+                    collectUses();
                     String[] use = USES.get(transformedName + "." + key);
                     if (use == null) continue;
                     int acc = r.access | (use[1].isEmpty() ? 0 : Opcodes.ACC_STATIC);

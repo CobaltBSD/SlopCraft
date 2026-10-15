@@ -1,9 +1,10 @@
-/* net.minecraftforge.fml.client.registry.RenderingRegistry, bridged. The engine draws every entity (src/render_mobs.c)
- * and a Forge mob is drawn as the vanilla type its class extends; what a mod's renderer contributes is its skin. So
- * the registry keeps the factories exactly as Forge does, and slopcraft.forge.Registrar asks sc_texture for each mob
- * it hands the engine: the factory builds the mod's Render (against a RenderManager that is only a placeholder - the
- * engine has the real one) and the Render's own getEntityTexture names the skin. A renderer that draws a model of
- * its own is drawn with its vanilla base's model and this skin; the log says so once per mob.
+/* net.minecraftforge.fml.client.registry.RenderingRegistry, bridged. The registry keeps the factories exactly as Forge
+ * does; RenderManager's constructor makes the renderers of them. A Forge mob whose renderer is the mod's own living
+ * renderer (sc_rendersItself: its own ModelBase, or a vanilla mob renderer it extends with its own model, layers,
+ * scale or skin) is drawn by that renderer (slopcraft.forge.client.Draw's entity pass), as in Forge; one handed a
+ * vanilla renderer as it is is drawn by the engine as the vanilla type its class extends, with the skin
+ * slopcraft.forge.Registrar asks sc_texture for: the factory builds the Render (against a RenderManager that is only
+ * a placeholder) and the Render's own getEntityTexture names it.
  * The whole of Forge's API for the class. */
 package net.minecraftforge.fml.client.registry;
 
@@ -42,7 +43,8 @@ public class RenderingRegistry {
                 Render<? extends Entity> r = e.getValue().createRenderFor(manager);
                 if (r != null) renderMap.put(e.getKey(), r);
             } catch (Throwable t) {
-                slopcraft.forge.Host.log(1, "forge: the renderer factory for " + e.getKey().getName() + " failed: " + t);
+                slopcraft.forge.Host.log(1, "forge: the renderer factory for " + e.getKey().getName() + " failed: " + t
+                                            + (t.getCause() != null && t.getCause() != t ? " <- " + t.getCause() : ""));
             }
         }
     }
@@ -72,20 +74,18 @@ public class RenderingRegistry {
         return null;
     }
 
-    /** the renderer registered for the class draws the mob itself: it is a RenderLiving / RenderLivingBase /
-     *  RenderBiped of the mod's (the first of vanilla's classes above the mod's own is one of those), with the mod's
-     *  ModelBase, rather than a vanilla mob's renderer a mod re-skins */
+    /** the renderer registered for the class draws the mob itself: it is a renderer of the mod's own (a class outside
+     *  net.minecraft) that is a RenderLivingBase - one with its own ModelBase, or one extending a vanilla mob's
+     *  renderer (RenderSpider, RenderWolf, RenderZombie...) with its own model, layers, scale or skin - which is what
+     *  Forge draws the mob with, vanilla's own drawing code included. A vanilla renderer handed to the mod's class as it
+     *  is draws what the engine's own drawing of that kind draws, so the engine draws that one. */
     public static boolean sc_rendersItself(Class<? extends Entity> cls) {
         Render<? extends Entity> r = INSTANCE.entityRenderersOld.get(cls);
         IRenderFactory<? extends Entity> f = INSTANCE.entityRenderers.get(cls);
         try {
             if (r == null && f != null) r = f.createRenderFor(placeholderManager());
             if (r == null) return false;
-            for (Class<?> c = r.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-                if (!c.getName().startsWith("net.minecraft.")) continue;
-                String n = c.getSimpleName();
-                return n.equals("RenderLiving") || n.equals("RenderLivingBase") || n.equals("RenderBiped");
-            }
+            return r instanceof net.minecraft.client.renderer.entity.RenderLivingBase && !r.getClass().getName().startsWith("net.minecraft.");
         } catch (Throwable t) { /* not drawn by it */ }
         return false;
     }

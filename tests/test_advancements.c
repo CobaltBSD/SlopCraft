@@ -10,13 +10,15 @@
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/advtest/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_advancements.c $(find src -name '*.o' ! -name game.o) \
  *     build/advtest/game_nomain.o -o build/test_advancements.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_advancements.exe ..
  */
 #include "../src/advancements.h"
 #include "../src/entity_internal.h"
 #include "../src/assets.h"
 #include "../src/gui.h"
+#include "../src/crafting.h"   /* crafting_result_allowed */
+#include "../src/commands.h"   /* /reload */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -96,6 +98,7 @@ int main(int argc, char **argv) {
 
     /* ------------------------------------------------------------ a real (throw-away) world + player */
     dir_create("advtest");
+    dir_delete_tree("advtest/world");   /* a fresh world each run: an earlier run's files (its own advancements) stay out */
     dir_create("advtest/world");
     World *w = world_create("advtest/world", "advtest", 555, 0, "flat");
     if (!w) { printf("could not create advtest/world\n"); return 1; }
@@ -167,17 +170,204 @@ int main(int argc, char **argv) {
     adv_on_death(skel2, &ads);
     CHECK("sniper_duel: 60 blocks with an arrow", adv_is_done(adv_get("adventure/sniper_duel")), "%d", adv_is_done(adv_get("adventure/sniper_duel")));
 
-    /* placed_block through the item use bracket: wheat seeds on farmland */
+    /* placed_block from ItemSeeds.onItemUse itself (item.c), and stat.useItem from ItemStack.onItemUse's SUCCESS */
     world_set_state(w, 2, 3, 2, block_by_name("farmland")->default_state, 2);
     world_set_air(w, 2, 4, 2);
     p->main[p->current_item] = stack_make(295, 4, 0);
-    AdvUseSnapshot snap;
-    adv_use_begin(&snap, p, 0, 2, 3, 2, FACE_UP);
-    world_set_state(w, 2, 4, 2, block_by_name("wheat")->default_state, 2);   /* what ItemSeeds.onItemUse does */
-    p->main[p->current_item].count--;
-    adv_use_end(&snap, 1);
-    CHECK("placed_block: wheat -> husbandry/plant_seed", adv_is_done(seed), "%d", adv_is_done(seed));
+    int used_r = player_use_item_on_block_ex(p, 2, 3, 2, FACE_UP, v3d(2.5, 4.0, 2.5), 0, 1);
+    CHECK("placed_block: wheat -> husbandry/plant_seed", used_r && adv_is_done(seed), "%d %d", used_r, adv_is_done(seed));
     CHECK("stats: useItem wheat_seeds", stat_get("stat.useItem.minecraft.wheat_seeds") == 1, "%d", stat_get("stat.useItem.minecraft.wheat_seeds"));
+    used_r = player_use_item_on_block_ex(p, 2, 4, 2, FACE_UP, v3d(2.5, 5.0, 2.5), 0, 1);   /* seeds on the crop: FAIL */
+    CHECK("stats: a failed onItemUse counts nothing", !used_r && stat_get("stat.useItem.minecraft.wheat_seeds") == 1, "%d %d", used_r,
+          stat_get("stat.useItem.minecraft.wheat_seeds"));
+
+    /* ------------------------------------------------------------ stat.useItem at vanilla's own call points */
+    {
+        ItemStack *hand = &p->main[p->current_item];
+        #define USE_STAT(name) stat_get("stat.useItem.minecraft." name)
+        #define HOLD(id, n, dmg) do { stack_free(hand); *hand = stack_make(id, n, dmg); } while (0)
+        p->e.rotationYaw = 0.0f; p->e.rotationPitch = 0.0f;
+        /* the throwables count every throw (ItemSnowball after the shrink); creative counts too */
+        HOLD(332, 4, 0);
+        player_use_item(p, 0);
+        CHECK("useItem: a thrown snowball", USE_STAT("snowball") == 1 && hand->count == 3, "%d count %d", USE_STAT("snowball"), hand->count);
+        p->is_creative = 1;
+        player_use_item(p, 0);
+        p->is_creative = 0;
+        CHECK("useItem: creative throws count too", USE_STAT("snowball") == 2 && hand->count == 3, "%d count %d", USE_STAT("snowball"), hand->count);
+        /* ItemFishingRod: the cast counts, the retraction does not */
+        HOLD(346, 1, 0);
+        player_use_item(p, 0);
+        int cast = USE_STAT("fishing_rod");
+        player_use_item(p, 0);
+        CHECK("useItem: fishing rod cast 1, retraction 0", cast == 1 && USE_STAT("fishing_rod") == 1, "%d %d", cast, USE_STAT("fishing_rod"));
+        /* ItemCarrotOnAStick: counted when it does NOT boost a pig (it answers PASS then) */
+        HOLD(398, 1, 0);
+        player_use_item(p, 0);
+        CHECK("useItem: carrot on a stick off a pig", USE_STAT("carrot_on_a_stick") == 1, "%d", USE_STAT("carrot_on_a_stick"));
+        /* ItemEmptyMap: counted only when maps are left over (the last map returns the filled one first) */
+        HOLD(395, 2, 0);
+        player_use_item(p, 0);
+        int maps1 = USE_STAT("map");
+        player_use_item(p, 0);
+        CHECK("useItem: empty map 1 of 2 counts, the last does not", maps1 == 1 && USE_STAT("map") == 1 && hand->id == 358, "%d %d held %d",
+              maps1, USE_STAT("map"), hand->id);
+        for (int i = 0; i < INV_MAIN; i++) if (p->main[i].id == 358) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
+        /* ItemBucket: filling counts the empty bucket, emptying the full one; ItemGlassBottle counts its filling */
+        world_set_state(w, 0, 3, 0, block_by_name("water")->default_state, 2);
+        p->e.rotationPitch = 90.0f;
+        HOLD(325, 1, 0);
+        player_use_item(p, 0);
+        CHECK("useItem: a bucket filled with water", USE_STAT("bucket") == 1 && hand->id == 326, "%d held %d", USE_STAT("bucket"), hand->id);
+        player_use_item(p, 0);
+        CHECK("useItem: the water bucket emptied", USE_STAT("water_bucket") == 1 && hand->id == 325, "%d held %d", USE_STAT("water_bucket"), hand->id);
+        HOLD(374, 2, 0);
+        player_use_item(p, 0);
+        CHECK("useItem: a glass bottle filled", USE_STAT("glass_bottle") == 1, "%d", USE_STAT("glass_bottle"));
+        for (int i = 0; i < INV_MAIN; i++) if (p->main[i].id == 373) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
+        HOLD(325, 1, 0);
+        p->e.rotationPitch = -90.0f;   /* nothing in reach: PASS, nothing counted */
+        player_use_item(p, 0);
+        CHECK("useItem: a bucket with nothing hit", USE_STAT("bucket") == 1, "%d", USE_STAT("bucket"));
+        p->e.rotationPitch = 0.0f;
+        /* ItemFood / ItemPotion / ItemBucketMilk count in onItemUseFinish; a shield's use never does */
+        p->food.food_level = 10;
+        HOLD(260, 2, 0);
+        player_use_item(p, 0);
+        int begun = USE_STAT("apple");
+        player_item_use_finished(p);
+        CHECK("useItem: an apple counts when eaten, not when begun", begun == 0 && USE_STAT("apple") == 1 && hand->count == 1, "%d %d count %d",
+              begun, USE_STAT("apple"), hand->count);
+        HOLD(442, 1, 0);
+        player_use_item(p, 0);
+        player_item_use_finished(p);
+        CHECK("useItem: a shield finished counts nothing", USE_STAT("shield") == 0, "%d", USE_STAT("shield"));
+        /* ItemBow.onPlayerStoppedUsing: a shot counts, a short draw does not */
+        HOLD(261, 1, 0);
+        p->main[20] = stack_make(262, 8, 0);
+        entity_player_release_bow(&p->e, hand, 2);
+        int short_draw = USE_STAT("bow");
+        entity_player_release_bow(&p->e, hand, 20);
+        CHECK("useItem: bow 0 for a short draw, 1 for a shot", short_draw == 0 && USE_STAT("bow") == 1 && p->main[20].count == 7, "%d %d arrows %d",
+              short_draw, USE_STAT("bow"), p->main[20].count);
+        stack_free(&p->main[20]); memset(&p->main[20], 0, sizeof p->main[20]);
+        /* a sword in the air counts nothing (it has no use of its own) */
+        HOLD(267, 1, 0);
+        player_use_item(p, 0);
+        CHECK("useItem: a sword right-clicked in the air", USE_STAT("iron_sword") == 0, "%d", USE_STAT("iron_sword"));
+        /* ItemMonsterPlacer: onItemUse succeeds (counted) even when the egg names nothing to spawn; on a spawner it
+         * sets the spawner's entity; aimed at a liquid (onItemRightClick) it spawns the mob there */
+        world_set_air(w, 4, 4, 4);
+        HOLD(383, 3, 0);
+        player_use_item_on_block_ex(p, 4, 3, 4, FACE_UP, v3d(4.5, 4.0, 4.5), 0, 1);
+        CHECK("useItem: an egg without an id still succeeds and is kept", USE_STAT("spawn_egg") == 1 && hand->count == 3, "%d count %d",
+              USE_STAT("spawn_egg"), hand->count);
+        hand->tag = nbt_new(TAG_COMPOUND, "tag");
+        nbt_set_string(nbt_add(hand->tag, nbt_new(TAG_COMPOUND, "EntityTag")), "id", "Zombie");
+        world_set_state(w, 6, 3, 6, block_by_name("mob_spawner")->default_state, 3);
+        Nbt *tile_get_or_create(World *w, int x, int y, int z);   /* tileentity.c */
+        Nbt *te = tile_get_or_create(w, 6, 3, 6);
+        player_use_item_on_block_ex(p, 6, 3, 6, FACE_UP, v3d(6.5, 4.0, 6.5), 0, 1);
+        const Nbt *sd = te ? nbt_get(te, "SpawnData") : NULL, *pots = te ? nbt_get(te, "SpawnPotentials") : NULL;
+        const Nbt *pe = pots && pots->count == 1 ? nbt_get(pots->children[0], "Entity") : NULL;
+        CHECK("spawn egg on a spawner: SpawnData id minecraft:zombie", sd && !strcmp(nbt_string(sd, "id", ""), "minecraft:zombie") &&
+              pe && !strcmp(nbt_string(pe, "id", ""), "minecraft:zombie") && hand->count == 2 && USE_STAT("spawn_egg") == 2,
+              "%s / %s count %d stat %d", sd ? nbt_string(sd, "id", "") : "-", pe ? nbt_string(pe, "id", "") : "-", hand->count, USE_STAT("spawn_egg"));
+        world_set_state(w, 0, 3, 0, block_by_name("water")->default_state, 2);
+        p->e.rotationPitch = 90.0f;
+        int zombies_before = 0, zombies_after = 0;
+        for (int i = 0; i < world_entity_count(w); i++) zombies_before += entity_is_type(world_entity_at(w, i), "zombie") && !world_entity_at(w, i)->isDead;
+        player_use_item(p, 0);
+        Entity *spawned = NULL;
+        for (int i = 0; i < world_entity_count(w); i++)
+            if (entity_is_type(world_entity_at(w, i), "zombie") && !world_entity_at(w, i)->isDead) { zombies_after++; spawned = world_entity_at(w, i); }
+        CHECK("spawn egg aimed at water spawns the mob in it", zombies_after == zombies_before + 1 && spawned && spawned->posY == 3.5 &&
+              hand->count == 1 && USE_STAT("spawn_egg") == 3, "%d -> %d y %.2f count %d stat %d", zombies_before, zombies_after,
+              spawned ? spawned->posY : -1.0, hand->count, USE_STAT("spawn_egg"));
+        p->e.rotationPitch = 0.0f;
+        /* the client's world counts nothing (EntityPlayerSP.addStat) */
+        w->is_remote = 1;
+        stat_use_item(&p->e, 332);
+        w->is_remote = 0;
+        CHECK("useItem: nothing counted on a client's world", USE_STAT("snowball") == 2, "%d", USE_STAT("snowball"));
+        stack_free(hand); memset(hand, 0, sizeof *hand);
+        #undef USE_STAT
+        #undef HOLD
+    }
+
+    /* [adv] MobSpawnerBaseLogic.setEntityId across resetTimer and a read from NBT: an egg writes into spawnData only,
+     * which is a potential's own object after resetTimer (the egg's mob stays), an object of its own after
+     * readFromNBT (resetTimer picks the old potential again), and the only potential while potentialSpawns is empty */
+    {
+        void tile_entities_tick(World *w);
+        Nbt *tile_get_or_create(World *w, int x, int y, int z);
+        ItemStack *hand = &p->main[p->current_item];
+        world_set_state(w, 8, 3, 8, block_by_name("mob_spawner")->default_state, 3);
+        Nbt *t = tile_get_or_create(w, 8, 3, 8);
+        #define EGG(name) do { stack_free(hand); *hand = stack_make(383, 1, 0); hand->tag = nbt_new(TAG_COMPOUND, "tag"); \
+            nbt_set_string(nbt_add(hand->tag, nbt_new(TAG_COMPOUND, "EntityTag")), "id", name); \
+            player_use_item_on_block_ex(p, 8, 3, 8, FACE_UP, v3d(8.5, 4.0, 8.5), 0, 1); } while (0)
+        #define SD_ID() nbt_string(nbt_get(t, "SpawnData"), "id", "-")
+        #define POT_ID(k) (nbt_get(t, "SpawnPotentials") && nbt_get(t, "SpawnPotentials")->count > (k) ? \
+            nbt_string(nbt_get(nbt_get(t, "SpawnPotentials")->children[k], "Entity"), "id", "-") : "-")
+        #define RESET_TIMER() do { nbt_set_int(t, TAG_SHORT, "Delay", 0); tile_entities_tick(w); } while (0)
+        nbt_set_int(t, TAG_SHORT, "MaxNearbyEntities", 0);   /* every update ends in resetTimer and spawns nothing */
+        EGG("minecraft:zombie");
+        RESET_TIMER();
+        CHECK("spawner: a new spawner keeps the egg's mob past resetTimer", !strcmp(SD_ID(), "minecraft:zombie") &&
+              !strcmp(POT_ID(0), "minecraft:zombie") && nbt_int(t, "Delay", 0) >= 200, "%s / %s delay %d", SD_ID(), POT_ID(0),
+              (int)nbt_int(t, "Delay", 0));
+        /* as a chunk read it back: SpawnPotentials [skeleton], SpawnData skeleton (an object of its own) */
+        nbt_set_string(nbt_get(t, "SpawnData"), "id", "minecraft:skeleton");
+        nbt_set_string(nbt_get(nbt_get(t, "SpawnPotentials")->children[0], "Entity"), "id", "minecraft:skeleton");
+        t->list_type = TAG_END;
+        EGG("minecraft:creeper");
+        int own = !strcmp(SD_ID(), "minecraft:creeper") && !strcmp(POT_ID(0), "minecraft:skeleton");
+        RESET_TIMER();
+        CHECK("spawner: an egg after a read changes SpawnData only, resetTimer goes back", own && !strcmp(SD_ID(), "minecraft:skeleton"),
+              "own %d, now %s / %s", own, SD_ID(), POT_ID(0));
+        EGG("minecraft:spider");
+        int entry = !strcmp(SD_ID(), "minecraft:spider") && !strcmp(POT_ID(0), "minecraft:spider");
+        RESET_TIMER();
+        CHECK("spawner: an egg after resetTimer changes the picked potential too", entry && !strcmp(SD_ID(), "minecraft:spider"),
+              "entry %d, now %s / %s", entry, SD_ID(), POT_ID(0));
+        /* read back without SpawnData: readFromNBT picks a potential, which the egg then changes along */
+        nbt_remove(t, "SpawnData");
+        t->list_type = TAG_END;
+        RESET_TIMER();
+        EGG("minecraft:witch");
+        CHECK("spawner: read without SpawnData, the picked potential changes with the egg", !strcmp(SD_ID(), "minecraft:witch") &&
+              !strcmp(POT_ID(0), "minecraft:witch"), "%s / %s", SD_ID(), POT_ID(0));
+        #undef EGG
+        #undef SD_ID
+        #undef POT_ID
+        #undef RESET_TIMER
+        stack_free(hand); memset(hand, 0, sizeof *hand);
+        world_set_air(w, 8, 3, 8);
+    }
+
+    /* Container.slotChangedCraftingGrid on the server: doLimitedCrafting gives a non-dynamic recipe's result only when
+     * the player's recipe book has it; a dynamic recipe (a repair) is always made; without the rule, everything */
+    {
+        ItemStack grid[9];
+        memset(grid, 0, sizeof grid);
+        grid[0] = stack_make(1, 1, 0);
+        grid[1] = stack_make(1, 1, 0);                     /* two stone side by side: stone_pressure_plate */
+        int had = adv_player_recipe_unlocked(p, "minecraft:stone_pressure_plate");
+        int off = crafting_result_allowed(grid, 3, 3, w, p);
+        nbt_set_string(w->info.game_rules, "doLimitedCrafting", "true");
+        int locked = crafting_result_allowed(grid, 3, 3, w, p);
+        adv_trigger_recipe_unlocked(p, "minecraft:stone_pressure_plate");
+        int unlocked = crafting_result_allowed(grid, 3, 3, w, p);
+        stack_free(&grid[0]); stack_free(&grid[1]);
+        grid[0] = stack_make(257, 1, 200);
+        grid[1] = stack_make(257, 1, 200);                 /* RecipeRepairItem */
+        int repair = crafting_result_allowed(grid, 3, 3, w, p);
+        nbt_set_string(w->info.game_rules, "doLimitedCrafting", "false");
+        stack_free(&grid[0]); stack_free(&grid[1]);
+        CHECK("doLimitedCrafting: rule off / locked / unlocked / dynamic", !had && off == 1 && locked == 0 && unlocked == 1 && repair == 1,
+              "had %d off %d locked %d unlocked %d repair %d", had, off, locked, unlocked, repair);
+    }
 
     /* changed_dimension */
     adv_trigger_changed_dimension(p, 0, -1);
@@ -238,6 +428,95 @@ int main(int argc, char **argv) {
     advancements_save(g);
     CHECK("read-only worlds are not written", !file_exists(path), "%s", path);
     w->read_only = 0;
+
+    /* ------------------------------------------------------------ [adv] a world's own advancements (AdvancementManager
+     * with <world>/data/advancements): custom ones, an override of a built-in id, broken and empty files, a file with
+     * no namespace, the HashMap order, /reload, and CONSUME_ITEM after ItemPotion's shrink */
+    {
+        static const char *const FILES[][2] = {
+            {"advtest/world/data/advancements/advtest/drink.json",
+             "{\"criteria\": {\"bottle\": {\"trigger\": \"minecraft:consume_item\", \"conditions\": {\"item\": {\"item\": \"minecraft:potion\"}}},"
+             " \"water\": {\"trigger\": \"minecraft:consume_item\", \"conditions\": {\"item\": {\"potion\": \"minecraft:water\"}}}},"
+             " \"requirements\": [[\"bottle\"], [\"water\"]]}"},
+            {"advtest/world/data/advancements/minecraft/story/mine_stone.json",
+             "{\"parent\": \"minecraft:story/root\", \"display\": {\"icon\": {\"item\": \"minecraft:cake\"}, \"title\": \"Overridden\","
+             " \"description\": \"by the world\"}, \"criteria\": {\"never\": {\"trigger\": \"minecraft:impossible\"}}}"},
+            {"advtest/world/data/advancements/advtest/broken.json", "{\"criteria\": {"},
+            {"advtest/world/data/advancements/advtest/nocriteria.json", "{\"criteria\": {}}"},
+            {"advtest/world/data/advancements/advtest/empty.json", ""},
+            {"advtest/world/data/advancements/toplevel.json", "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:impossible\"}}}"},
+            {"advtest/world/data/advancements/advtest/Sub Dir/Upper.json", "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:impossible\"}}}"},
+        };
+        remove("advtest/world/data/advancements/advtest/later.json");   /* the /reload check below adds it: a rerun starts without */
+        dir_create_all("advtest/world/data/advancements/advtest/Sub Dir");
+        dir_create_all("advtest/world/data/advancements/minecraft/story");
+        for (size_t i = 0; i < sizeof FILES / sizeof FILES[0]; i++)
+            file_write(FILES[i][0], (const uint8_t *)FILES[i][1], strlen(FILES[i][1]));
+        stack_free(&p->main[0]);
+        p->main[0] = stack_make(58, 1, 0);   /* story/root done, so there is progress to carry across */
+        adv_trigger_inventory_changed(p);
+        int had_root = adv_is_done(adv_get("story/root"));
+        advancements_save(g);
+        advancements_server_open("advtest/world", 0);
+        advancements_load(g);
+        int count = adv_count();
+        Advancement *drink = adv_get("advtest:drink"), *ms = adv_get("story/mine_stone");
+        char t2[256] = "";
+        if (ms) adv_title(ms, t2, sizeof t2);
+        CHECK("custom: the world's advancements join the built-in ones", count == 488 + 2 && drink && adv_get("advtest:sub%20dir/upper"),
+              "count %d, drink %p, %p", count, (void *)drink, (void *)adv_get("advtest:sub%20dir/upper"));
+        CHECK("custom: a world's file overrides the built-in id", ms && !strcmp(t2, "Overridden") && ms->criteria_count == 1 &&
+              !strcmp(ms->criteria[0].name, "never") && ms->parent == adv_get("story/root"), "'%s' %d", t2, ms ? ms->criteria_count : -1);
+        CHECK("custom: broken, criterion-less, empty and namespace-less files are left out", !adv_get("advtest:broken") &&
+              !adv_get("advtest:nocriteria") && !adv_get("advtest:empty") && !adv_get("minecraft:toplevel"), "-");
+        CHECK("custom: the progress file was read against the new list", had_root && adv_is_done(adv_get("story/root")), "%d", had_root);
+        /* getAdvancements(): a HashMap of capacity 1024 iterated by bucket */
+        int sorted = 1;
+        uint32_t last = 0;
+        for (int i = 0; i < count; i++) {
+            uint32_t h = (uint32_t)adv_rl_hash(adv_at(i)->id), b = (h ^ h >> 16) & 1023u;
+            if (b < last) sorted = 0;
+            last = b;
+        }
+        CHECK("custom: getAdvancements() in HashMap order", sorted, "-");
+
+        /* ItemPotion: CONSUME_ITEM after shrink(1) - the last potion is an emptied stack: no "item" match, the potion
+         * (read from the tag it keeps) still matches */
+        ItemStack *hand = &p->main[p->current_item];
+        stack_free(hand);
+        *hand = stack_make(373, 1, 0);
+        hand->tag = nbt_new(TAG_COMPOUND, "tag");
+        nbt_set_string(hand->tag, "Potion", "minecraft:water");
+        player_use_item(p, 0);
+        player_item_use_finished(p);
+        drink = adv_get("advtest:drink");
+        int bottle1 = crit_obtained("advtest:drink", "bottle"), water1 = crit_obtained("advtest:drink", "water");
+        CHECK("consume_item: the last potion does not match an item predicate", bottle1 == 0 && water1 == 1 && hand->id == 374,
+              "bottle %d water %d held %d", bottle1, water1, hand->id);
+        stack_free(hand);
+        *hand = stack_make(373, 2, 0);
+        hand->tag = nbt_new(TAG_COMPOUND, "tag");
+        nbt_set_string(hand->tag, "Potion", "minecraft:water");
+        player_use_item(p, 0);
+        player_item_use_finished(p);
+        CHECK("consume_item: one of two potions does", crit_obtained("advtest:drink", "bottle") == 1 && hand->count == 1 &&
+              adv_is_done(drink), "bottle %d count %d", crit_obtained("advtest:drink", "bottle"), hand->count);
+        stack_free(hand); memset(hand, 0, sizeof *hand);
+        for (int i = 0; i < INV_MAIN; i++) if (p->main[i].id == 374) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
+
+        /* /reload: the progress saved, the list made again from the folder as it is now, the progress read back */
+        const char *later = "{\"criteria\": {\"x\": {\"trigger\": \"minecraft:impossible\"}}}";
+        file_write("advtest/world/data/advancements/advtest/later.json", (const uint8_t *)later, strlen(later));
+        remove("advtest/world/data/advancements/minecraft/story/mine_stone.json");
+        int ran = commands_execute_console(g, "reload");
+        ms = adv_get("story/mine_stone");
+        CHECK("/reload: the folder is read again, the progress comes back", ran && adv_get("advtest:later") && ms &&
+              strcmp(ms->criteria[0].name, "never") && adv_is_done(adv_get("advtest:drink")) && adv_is_done(adv_get("story/root")),
+              "ran %d later %p mine_stone %s", ran, (void *)adv_get("advtest:later"), ms && ms->criteria_count ? ms->criteria[0].name : "-");
+        /* back to the built-in list for what follows */
+        advancements_server_open("", 0);
+        advancements_load(g);
+    }
 
     /* ------------------------------------------------------------ statistics */
     stats_reset();

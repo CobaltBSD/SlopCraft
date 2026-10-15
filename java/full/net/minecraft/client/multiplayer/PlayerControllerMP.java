@@ -27,11 +27,38 @@ public class PlayerControllerMP {
     public boolean isSpectator() { return isSpectatorMode(); }
     public boolean shouldDrawHUD() { return getCurrentGameType().isSurvivalOrAdventure(); }
     public boolean extendedReach() { return getCurrentGameType().isCreative(); }
-    public float getBlockReachDistance() { return getCurrentGameType().isCreative() ? 5.0F : 4.5F; }
+    /** Forge's: the player's reach attribute, half a block less out of creative (vanilla's 5 and 4.5 by default) */
+    public float getBlockReachDistance() {
+        net.minecraft.client.entity.EntityPlayerSP p = net.minecraft.client.Minecraft.getMinecraft().player;
+        net.minecraft.entity.ai.attributes.IAttributeInstance a = p == null ? null : p.getEntityAttribute(net.minecraft.entity.player.EntityPlayer.REACH_DISTANCE);
+        float attrib = a == null ? 5.0F : (float) a.getAttributeValue();
+        return getCurrentGameType().isCreative() ? attrib : attrib - 0.5F;
+    }
     public boolean isRidingHorse() {
         net.minecraft.client.entity.EntityPlayerSP p = mc == null ? null : mc.player;
         return p != null && p.isRiding() && p.getRidingEntity() instanceof net.minecraft.entity.passive.AbstractHorse;
     }
     public boolean getIsHittingBlock() { return false; }
     public void updateController() {}
+
+    /* [fgmisc] */
+    /** vanilla's: the client player's use of the item in hand on a block - the engine's (player.c
+     *  player_use_item_on_block: the packet, then the item or the block), as its right click does it */
+    public net.minecraft.util.EnumActionResult processRightClickBlock(net.minecraft.client.entity.EntityPlayerSP player, WorldClient worldIn,
+                                                                     net.minecraft.util.math.BlockPos pos, net.minecraft.util.EnumFacing direction,
+                                                                     net.minecraft.util.math.Vec3d vec, net.minecraft.util.EnumHand hand) {
+        int r = slopcraft.forge.Fml.useOnBlock(hand == net.minecraft.util.EnumHand.OFF_HAND ? 1 : 0, pos.getX(), pos.getY(), pos.getZ(),
+                                               direction.getIndex(), (float) vec.x, (float) vec.y, (float) vec.z);
+        return r > 0 ? net.minecraft.util.EnumActionResult.SUCCESS : r < 0 ? net.minecraft.util.EnumActionResult.FAIL : net.minecraft.util.EnumActionResult.PASS;
+    }
+    /** vanilla's: CPacketEnchantItem for a container's button */
+    public void sendEnchantPacket(int windowID, int button) {
+        net.minecraft.client.network.NetHandlerPlayClient c = mc.getConnection();
+        if (c != null) c.sendPacket(new net.minecraft.network.play.client.CPacketEnchantItem(windowID, button));
+    }
+    /** vanilla's: in creative, a slot of the inventory set (CPacketCreativeInventoryAction) */
+    public void sendSlotPacket(net.minecraft.item.ItemStack itemStackIn, int slotId) {
+        net.minecraft.client.network.NetHandlerPlayClient c = mc.getConnection();
+        if (c != null && isInCreativeMode()) c.sendPacket(new net.minecraft.network.play.client.CPacketCreativeInventoryAction(slotId, itemStackIn));
+    }
 }

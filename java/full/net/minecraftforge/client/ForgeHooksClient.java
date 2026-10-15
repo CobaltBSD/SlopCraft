@@ -33,6 +33,13 @@ import org.apache.commons.lang3.tuple.Pair;
 
 public class ForgeHooksClient {
     private static final Map<Pair<Item, Integer>, Class<? extends TileEntity>> tileItemMap = new HashMap<>();
+
+    /** Forge's: a tinted quad's colour (LightUtil.renderQuadColor) - the four vertices just added, their colour
+     *  multiplied by the tint, alpha included */
+    public static void putQuadColor(net.minecraft.client.renderer.BufferBuilder renderer, net.minecraft.client.renderer.block.model.BakedQuad quad, int color) {
+        float cr = (color >>> 16 & 255) / 255.0F, cg = (color >>> 8 & 255) / 255.0F, cb = (color & 255) / 255.0F, ca = (color >>> 24) / 255.0F;
+        for (int k = 1; k <= 4; k++) renderer.sc_multiplyColor(cr, cg, cb, ca, k);
+    }
     private static int slotMainHand = 0;
 
     /** the block layer being built, which a mod's model reads (MinecraftForgeClient.getRenderLayer) to give the quads
@@ -226,5 +233,43 @@ public class ForgeHooksClient {
     public static IBakedModel handleCameraTransforms(IBakedModel model, ItemCameraTransforms.TransformType cameraTransformType, boolean leftHandHackery) {
         Pair<? extends IBakedModel, Matrix4f> pair = model.handlePerspective(cameraTransformType);
         return pair.getLeft() != null ? pair.getLeft() : model;
+    }
+
+    /** Forge's: SoundManager.playSound's PlaySoundEvent, whose handlers may swap the sound or silence it (null) */
+    public static net.minecraft.client.audio.ISound playSound(net.minecraft.client.audio.SoundManager manager, net.minecraft.client.audio.ISound sound) {
+        net.minecraftforge.client.event.sound.PlaySoundEvent e = new net.minecraftforge.client.event.sound.PlaySoundEvent(manager, sound);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(e);
+        return e.getResultSound();
+    }
+
+    /* [fgmisc] */
+    /** Forge's: the update checker's lines over a main menu (a mod's own menu calls this as GuiMainMenu does); Forge's
+     *  version check never ran here (it would ask files.minecraftforge.net), so its status is PENDING and nothing is
+     *  drawn, as on a Forge client whose check has not come back */
+    public static String renderMainMenu(net.minecraft.client.gui.GuiMainMenu gui, net.minecraft.client.gui.FontRenderer font, int width, int height, String splashText) {
+        net.minecraftforge.common.ForgeVersion.Status status = net.minecraftforge.common.ForgeVersion.getStatus();
+        if (status == net.minecraftforge.common.ForgeVersion.Status.BETA || status == net.minecraftforge.common.ForgeVersion.Status.BETA_OUTDATED) {
+            String line = net.minecraft.client.resources.I18n.format("forge.update.beta.1", net.minecraft.util.text.TextFormatting.RED, net.minecraft.util.text.TextFormatting.RESET);
+            gui.drawString(font, line, (width - font.getStringWidth(line)) / 2, 4, -1);
+            line = net.minecraft.client.resources.I18n.format("forge.update.beta.2");
+            gui.drawString(font, line, (width - font.getStringWidth(line)) / 2, 4 + (font.FONT_HEIGHT + 1), -1);
+        }
+        String line = null;
+        if (status == net.minecraftforge.common.ForgeVersion.Status.OUTDATED || status == net.minecraftforge.common.ForgeVersion.Status.BETA_OUTDATED)
+            line = net.minecraft.client.resources.I18n.format("forge.update.newversion", net.minecraftforge.common.ForgeVersion.getTarget());
+        if (line != null) gui.drawString(font, line, width - font.getStringWidth(line) - 2, height - (2 * (font.FONT_HEIGHT + 1)), -1);
+        return splashText;
+    }
+    /** Forge's: ScreenshotEvent for a screenshot about to be written */
+    public static net.minecraftforge.client.event.ScreenshotEvent onScreenshot(java.awt.image.BufferedImage image, java.io.File screenshotFile) {
+        net.minecraftforge.client.event.ScreenshotEvent event = new net.minecraftforge.client.event.ScreenshotEvent(image, screenshotFile);
+        MinecraftForge.EVENT_BUS.post(event);
+        return event;
+    }
+    /** Forge's: a sleeping camera turned to the bed's facing */
+    public static void orientBedCamera(net.minecraft.world.IBlockAccess world, net.minecraft.util.math.BlockPos pos, net.minecraft.block.state.IBlockState state, net.minecraft.entity.Entity entity) {
+        net.minecraft.block.Block block = state.getBlock();
+        if (block != null && block.isBed(state, world, pos, entity))
+            net.minecraft.client.renderer.GlStateManager.rotate((float) (block.getBedDirection(state, world, pos).getHorizontalIndex() * 90), 0.0F, 1.0F, 0.0F);
     }
 }

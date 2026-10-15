@@ -52,6 +52,7 @@ import net.minecraftforge.client.event.ModelBakeEvent;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.client.model.ModelLoader;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.fml.common.ProgressManager;
 import net.minecraftforge.fml.common.registry.ForgeRegistries;
 import slopcraft.forge.Host;
 import slopcraft.forge.Peers;
@@ -75,6 +76,7 @@ public final class Models {
     static native void nItemTint(int item, int damage, int tint, int color);
     static native void nItemBuiltin(int item, int damage);
     static native void nPositionTints(int x, int y, int z, int[] tints);
+    static native void nPositionTintsOnly(int[] xyz, int[] tints, int n);
 
     private static TextureMap textureMap;
     private static IRegistry<ModelResourceLocation, IBakedModel> registry = new RegistrySimple<>();
@@ -166,12 +168,40 @@ public final class Models {
         return img.getRGB(0, 0, w, h, null, 0, w);
     }
 
+    /** Under Forge the models are baked during Minecraft.init's resource reload, between preInit and init, and from then
+     *  on ModelLoader.VanillaLoader has a loader - which a mod's handler of a stitch event in init may ask for: JEI
+     *  stitches its own sheet in init, and CodeChicken Lib's blockstate loader reaches for the loader at every stitch
+     *  (VanillaLoader.getLoader, its block model shapes, its resource manager). The layer loads the models after
+     *  postInit (sprites, bake), and the loader is made again there; this only puts one in place at Forge's time.
+     *  Called by ModLoader once ModelRegistryEvent has gone out. */
+    public static void earlyLoader() {
+        try {
+            new ModelLoader(Minecraft.getMinecraft().getResourceManager(), textureMap(),
+                            new net.minecraft.client.renderer.BlockModelShapes(modelManager())).sc_registerVariantNames();
+        } catch (Throwable t) {
+            Host.log(1, "forge: the model loader: " + t);
+        }
+    }
+
     static void sprites() {
         loadColormaps();
         TextureMap map = textureMap();
         map.sc_clear();
+        // ModelLoader.setupModelRegistry: the loader is made first, and the stitch event fires inside it - a mod's
+        // handler of the event may reach for it (CodeChicken Lib's blockstate loader: VanillaLoader.getLoader, its
+        // block model shapes and their state mapper, its resource manager)
+        ModelLoader loader;
+        try {
+            loader = new ModelLoader(Minecraft.getMinecraft().getResourceManager(), map,
+                                     new net.minecraft.client.renderer.BlockModelShapes(modelManager()));
+            loader.sc_registerVariantNames();
+        } catch (Throwable t) {
+            Host.log(1, "forge: the mods' model JSON cannot be loaded: " + t);
+            Host.logThrowable(t);
+            loader = null;
+        }
         post(new TextureStitchEvent.Pre(map));
-        loadJson(map);
+        if (loader != null) loadJson(map, loader);
         net.minecraft.client.resources.IResourceManager rm = Minecraft.getMinecraft().getResourceManager();
         java.util.Set<TextureAtlasSprite> loaded = new java.util.HashSet<>();
         for (Map.Entry<String, TextureAtlasSprite> e : new ArrayList<>(map.sc_registered().entrySet())) {
@@ -444,21 +474,22 @@ public final class Models {
     /** Forge's ModelLoader, for the mods' blocks and items: every state's location (through the block's state mapper)
      *  and every item's (mesh definition, custom locations, the default), loaded as Forge loads them - a blockstate
      *  in Forge's format included, which the engine does not read - and their textures registered for the stitch */
-    private static void loadJson(TextureMap map) {
+    private static void loadJson(TextureMap map, ModelLoader loader) {
         long t0 = System.nanoTime();
-        ModelLoader loader;
-        try {
-            loader = new ModelLoader(Minecraft.getMinecraft().getResourceManager(), map, null);
-        } catch (Throwable t) {
-            Host.log(1, "forge: the mods' model JSON cannot be loaded: " + t);
-            Host.logThrowable(t);
-            return;
-        }
         int blocks = 0, items = 0;
         long t1 = System.nanoTime();
         ENGINE_ITEMS.clear();
-        for (Block b : ForgeRegistries.BLOCKS.getValuesCollection()) {
-            if (b.getRegistryName() == null || b.getRegistryName().getNamespace().equals("minecraft") || Registrar.isEngineThing(b)) continue;   // a Lua block: the engine models it
+        // ModelLoader.loadBlocks and loadItemModels' bars on the loading screen, a step per block and item, as
+        // Forge's: thousands of them in a large pack, and seconds with nothing else moving
+        List<Block> modBlocks = new ArrayList<>();
+        for (Block b : ForgeRegistries.BLOCKS.getValuesCollection())
+            if (b.getRegistryName() != null && !b.getRegistryName().getNamespace().equals("minecraft") && !Registrar.isEngineThing(b)) modBlocks.add(b);   // a Lua block: the engine models it
+        List<Item> modItems = new ArrayList<>();
+        for (Item it : ForgeRegistries.ITEMS.getValuesCollection())
+            if (it.getRegistryName() != null && !it.getRegistryName().getNamespace().equals("minecraft") && !Registrar.isEngineThing(it)) modItems.add(it);
+        ProgressManager.ProgressBar blockBar = ProgressManager.push("ModelLoader: blocks", modBlocks.size());
+        for (Block b : modBlocks) {
+            blockBar.step(b.getRegistryName().toString());
             try {
                 long tb = System.nanoTime();
                 LOCATIONS.remove(b);
@@ -471,9 +502,11 @@ public final class Models {
                 Host.log(1, "forge: the blockstate of " + b.getRegistryName() + ": " + t);
             }
         }
+        ProgressManager.pop(blockBar);
         long t2 = System.nanoTime();
-        for (Item it : ForgeRegistries.ITEMS.getValuesCollection()) {
-            if (it.getRegistryName() == null || it.getRegistryName().getNamespace().equals("minecraft") || Registrar.isEngineThing(it)) continue;
+        ProgressManager.ProgressBar itemBar = ProgressManager.push("ModelLoader: items", modItems.size());
+        for (Item it : modItems) {
+            itemBar.step(it.getRegistryName().toString());
             java.util.Set<ModelResourceLocation> locs = new java.util.LinkedHashSet<>(itemLocations(it).values());
             // and every name the mod registered for it (ModelBakery.registerItemVariants: a mesh definition's choices)
             for (String v : ModelLoader.sc_variantNames(it)) {
@@ -491,6 +524,7 @@ public final class Models {
                 catch (Throwable t) { Host.log(1, "forge: the item model " + mrl + ": " + t); }
             }
         }
+        ProgressManager.pop(itemBar);
         long t3 = System.nanoTime();
         int n = 0;
         for (ResourceLocation tex : loader.sc_textures()) {
@@ -526,7 +560,12 @@ public final class Models {
         int missing = 0, shown = 0;
         for (Map.Entry<ResourceLocation, Exception> e : loader.sc_exceptions().entrySet()) {
             // a location the JSON had nothing for has the missing model (Forge's), unless a mod baked its own there
-            if (!(e.getKey() instanceof ModelResourceLocation) || MOD_BAKED.contains(e.getKey())) continue;
+            if (!(e.getKey() instanceof ModelResourceLocation)) {
+                // a file a mod's own model loader failed on (CodeChicken Lib keeps its blockstate files' here)
+                if (TRACE) Host.log(0, "models: " + e.getKey() + ": " + chain(e.getValue()));
+                continue;
+            }
+            if (MOD_BAKED.contains(e.getKey())) continue;
             if (registry.getObject((ModelResourceLocation) e.getKey()) != null && !loader.sc_missing((ModelResourceLocation) e.getKey())) continue;
             missing++;
             if (shown++ >= (TRACE ? 1000 : 12)) continue;
@@ -535,6 +574,13 @@ public final class Models {
             Host.log(1, "forge: no model for " + e.getKey() + ": " + (c == e.getValue() ? c.toString() : e.getValue().getMessage() + " <- " + c));
         }
         Host.log(0, "forge: baked " + jsonBaked + " model location(s) of the mods' JSON" + (missing == 0 ? "" : "; " + missing + " location(s) have no model"));
+    }
+
+    /** an exception and its causes on one line, for the model trace */
+    private static String chain(Throwable t) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; t != null && i < 8; t = t.getCause() == t ? null : t.getCause(), i++) b.append(i == 0 ? "" : " <- ").append(t);
+        return b.toString();
     }
 
     private static final java.util.Map<String, Boolean> ITEM_JSON = new HashMap<>();
@@ -613,9 +659,33 @@ public final class Models {
         return Block.class;
     }
 
+    private static boolean dynamicModel(Block b) {
+        return declarer(b, "func_176221_a", "getActualState") != Block.class || declarer(b, "getExtendedState") != Block.class;
+    }
+
     private static boolean dynamic(Block b) {
-        return declarer(b, "func_176221_a", "getActualState") != Block.class || declarer(b, "getExtendedState") != Block.class
-            || POSITIONAL_TINT.contains(b);
+        return dynamicModel(b) || POSITIONAL_TINT.contains(b);
+    }
+
+    /* A block that is dynamic only for its colour handler (Twilight Forest's leaves: a 3x3 average of the biomes
+     * around, and the rainbow oak's colour by position) has the same model wherever it stands: its actual and
+     * extended states are the state itself, and if no state's model depends on the position's random either, what
+     * resolve would hand the engine at any position is the state's own model, already baked. Such a block is
+     * resolved for its colours alone (resolveMany): the tint indices its quads use (and 0, which the digging
+     * particles ask for), answered by its handler at the position, as vanilla's BlockModelRenderer asks per quad.
+     * The value is that mask of tint indices, by block. */
+    private static final Map<Block, Integer> TINT_ONLY = new HashMap<>();
+
+    /** the same quads at a few positions' randoms as at the bake's (MathHelper.getPositionRandom, as resolve uses) */
+    private static boolean positionFree(IBakedModel m, IBlockState s, Quads q0) {
+        if (m instanceof net.minecraft.client.renderer.block.model.WeightedBakedModel) return false;
+        BlockPos[] probe = {new BlockPos(1, 64, 0), new BlockPos(0, 70, 1), new BlockPos(-37, 12, 91), new BlockPos(1234, 200, -567),
+                            new BlockPos(-8, 33, -8), new BlockPos(29999, 1, 77)};
+        for (BlockPos p : probe) {
+            Quads q = quads(m, s, MathHelper.getPositionRandom(p));
+            if (q.count != q0.count || !java.util.Arrays.equals(q.data, q0.data)) return false;
+        }
+        return true;
     }
 
     private static boolean bakeBlock(Block b) {
@@ -627,6 +697,9 @@ public final class Models {
         Throwable first = null;
         IBlockState firstState = null;
         java.util.Set<Integer> failed = new java.util.HashSet<>();
+        TINT_ONLY.remove(b);
+        boolean tintOnly = POSITIONAL_TINT.contains(b) && !dynamicModel(b);
+        int tintMask = 1;
         for (int i = 0; i < valid.size(); i++) {
             IBlockState s = valid.get(i);
             IBakedModel m;
@@ -655,12 +728,22 @@ public final class Models {
             }
             nBlockState(id, i, q.data, q.count, m.isAmbientOcclusion(), sprite(m.getParticleTexture()));
             any = true;
+            if (tintOnly) {
+                try { tintOnly = positionFree(m, s, q); } catch (Throwable t) { tintOnly = false; }
+                for (int k = 0; k < q.count; k++) {
+                    int tint = (int) q.data[k * 25 + 21];
+                    if (tint >= 0 && tint < 4) tintMask |= 1 << tint;
+                }
+            }
         }
         if (!any) {
             if (first != null) Host.log(1, "forge: the model of " + firstState + " failed: " + first);
             return false;
         }
         boolean dyn = dynamic(b);
+        // a state whose model failed here is resolved per position, model and all
+        if (tintOnly && failed.isEmpty()) TINT_ONLY.put(b, tintMask);
+        if (TRACE && TINT_ONLY.containsKey(b)) Host.log(0, "models: " + b.getRegistryName() + " is resolved for its tints only, mask " + tintMask);
         for (int meta = 0; meta < 16; meta++) {
             IBlockState s;
             try { s = b.getStateFromMeta(meta); } catch (Throwable t) { continue; }
@@ -674,7 +757,41 @@ public final class Models {
     static void resolve(int dim, int x, int y, int z) {
         World w = Peers.world(dim, true);
         BlockPos pos = new BlockPos(x, y, z);
-        IBlockState s = w.getBlockState(pos);
+        resolve(w, pos, w.getBlockState(pos), x, y, z);
+    }
+
+    /** resolve for every position of xyz (x, y, z each): the positions of a chunk that arrived, or around a block that
+     *  changed (mods_models.c), in one call; those of a block whose colours alone follow the position go back to the
+     *  engine together at the end */
+    static void resolveMany(int dim, int[] xyz) {
+        World w = Peers.world(dim, true);
+        int n = xyz.length / 3, tn = 0;
+        int[] tp = null, tv = null;
+        net.minecraft.client.renderer.color.BlockColors bc = Minecraft.getMinecraft().getBlockColors();
+        for (int i = 0; i < n; i++) {
+            int x = xyz[i * 3], y = xyz[i * 3 + 1], z = xyz[i * 3 + 2];
+            BlockPos pos = new BlockPos(x, y, z);
+            IBlockState s = w.getBlockState(pos);
+            Block b = s.getBlock();
+            Integer mask = TINT_ONLY.get(b);
+            net.minecraft.client.renderer.color.IBlockColor h = mask == null ? null : bc.sc_handler(b);
+            if (h == null) { resolve(w, pos, s, x, y, z); continue; }
+            if (tp == null) { tp = new int[n * 3]; tv = new int[n * 4]; }
+            tp[tn * 3] = x; tp[tn * 3 + 1] = y; tp[tn * 3 + 2] = z;
+            for (int t = 0; t < 4; t++) {
+                int c = -1;
+                if ((mask >> t & 1) != 0) {
+                    try { c = h.colorMultiplier(s, w, pos, t); c = c == -1 ? -1 : c & 0xFFFFFF; }
+                    catch (Throwable e) { c = -1; }
+                }
+                tv[tn * 4 + t] = c;
+            }
+            tn++;
+        }
+        if (tn > 0) nPositionTintsOnly(tp, tv, tn);
+    }
+
+    private static void resolve(World w, BlockPos pos, IBlockState s, int x, int y, int z) {
         Block b = s.getBlock();
         try {
             IBlockState actual = b.getActualState(s, w, pos);

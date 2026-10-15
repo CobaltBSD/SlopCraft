@@ -6,7 +6,8 @@
  * The tile entity is the "minecraft:structure_block" compound in the chunk's tile entity list (tileentity.c); the
  * structure editor (gui_command.c) writes the same fields and calls g_structure_block_action, which is installed here
  * by structure_block_install (blocks_terrain.c registration). Placing a loaded template uses the worldgen template
- * code (gen_template_place_nbt). */
+ * code (gen_template_place_nbt), which is the whole of Template.addBlocksToWorld: the blocks, then the
+ * notifyNeighborsRespectDebug / markDirty pass, then the entities. */
 #include "entity_internal.h"
 #include "assets.h"
 #include "gen.h"
@@ -17,7 +18,6 @@
 Nbt *tile_get(World *w, int x, int y, int z);                 /* tileentity.c */
 Nbt *tile_get_or_create(World *w, int x, int y, int z);
 void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
-static void template_notify_pass(World *w, const Nbt *root, int x, int y, int z, int mirror, int rotation, int ignore_entities);
 extern int (*g_structure_block_action)(World *w, int x, int y, int z, int action);   /* gui_command.c (gui.h) */
 int player_can_use_command_block(Entity *player);             /* glue.c */
 void player_open_container(Entity *player, World *w, int x, int y, int z, int gui_kind);   /* glue.c */
@@ -78,21 +78,9 @@ static void mark_dirty(World *w, int x, int y, int z) {
     if (w->on_block_change) w->on_block_change(w->listener_ctx, x, y, z, s, s, 3);   /* notifyBlockUpdate */
 }
 
-/* ================================================================== TemplateManager */
-typedef struct { char path[256]; Nbt *root; } CachedTemplate;
-static CachedTemplate *g_tpl;
-static int g_tpl_count;
-static char g_tpl_dir[1024];   /* the save the cache belongs to: SaveHandler holds one TemplateManager for all dimensions */
-
-/* a World of another save directory has another SaveHandler, so another (empty) TemplateManager */
-static void tpl_bind(World *w) {
-    if (!strcmp(g_tpl_dir, w->dir)) return;
-    for (int i = 0; i < g_tpl_count; i++) nbt_free(g_tpl[i].root);
-    free(g_tpl);
-    g_tpl = NULL;
-    g_tpl_count = 0;
-    snprintf(g_tpl_dir, sizeof g_tpl_dir, "%s", w->dir);
-}
+/* ================================================================== TemplateManager
+ * The save's TemplateManager lives with the generator (gen.h gen_templates_*), which places fossils, igloos, end
+ * cities and mansions out of the same cache: a template saved here replaces the one the world generates with. */
 
 /* ResourceLocation: "ns:path" (namespace minecraft when absent), both lower-cased */
 static void resource_location(const char *name, char *ns, size_t nn, char *path, size_t pn) {
@@ -104,56 +92,8 @@ static void resource_location(const char *name, char *ns, size_t nn, char *path,
     for (char *p = path; *p; p++) *p = (char)tolower((unsigned char)*p);
 }
 
-static CachedTemplate *tpl_cached(const char *path) {
-    for (int i = 0; i < g_tpl_count; i++) if (!strcmp(g_tpl[i].path, path)) return &g_tpl[i];
-    return NULL;
-}
-
-static CachedTemplate *tpl_put(const char *path, Nbt *root) {
-    CachedTemplate *c = tpl_cached(path);
-    if (!c) {
-        g_tpl = xrealloc(g_tpl, sizeof *g_tpl * (size_t)(g_tpl_count + 1));
-        c = &g_tpl[g_tpl_count++];
-        snprintf(c->path, sizeof c->path, "%s", path);
-        c->root = NULL;
-    }
-    if (c->root != root) nbt_free(c->root);
-    c->root = root;
-    return c;
-}
-
 /* TemplateManager.get: cache, then readTemplate (the world's structures folder, falling back to the jar) */
-static const Nbt *tpl_get(World *w, const char *name) {
-    tpl_bind(w);
-    char ns[128], path[256];
-    resource_location(name, ns, sizeof ns, path, sizeof path);
-    CachedTemplate *c = tpl_cached(path);
-    if (c) return c->root;
-    Nbt *root = NULL;
-    if (w->dir[0]) {
-        char file[1400];
-        snprintf(file, sizeof file, "%s/structures/%s.nbt", w->dir, path);
-        FILE *f = fopen(file, "rb");
-        if (f) { fclose(f); root = nbt_load_gzip(file); if (!root) return NULL; }
-    }
-    if (!root) {
-        char res[300];
-        snprintf(res, sizeof res, "structures/%s.nbt", path);
-        size_t len = 0, rawlen = 0;
-        uint8_t *gz = assets_load(ns, res, &len);
-        if (!gz) return NULL;
-        uint8_t *raw = gzip_decompress(gz, len, &rawlen);
-        free(gz);
-        if (!raw) return NULL;
-        root = nbt_parse(raw, rawlen);
-        free(raw);
-        if (!root) return NULL;
-    }
-    if (!nbt_has(root, "DataVersion")) nbt_set_int(root, TAG_INT, "DataVersion", 500);
-    /* then template.read(fixer.process(FixTypes.STRUCTURE, nbt)); a fixer exception makes readTemplate fail */
-    if (!datafix_process(DF_STRUCTURE, root)) { nbt_free(root); return NULL; }
-    return tpl_put(path, root)->root;
-}
+static const Nbt *tpl_get(World *w, const char *name) { return gen_templates_get(w, name); }
 
 /* NBTUtil.writeBlockState */
 static Nbt *write_block_state(BState s) {
@@ -286,17 +226,22 @@ static int st_save(World *w, int x, int y, int z, int write) {
     if (st.mode != SM_SAVE || w->is_remote || !st.name[0]) return 0;
     char ns[128], path[256];
     resource_location(st.name, ns, sizeof ns, path, sizeof path);
-    const Nbt *old = tpl_get(w, st.name);   /* binds the cache to this save */
+    const Nbt *old = tpl_get(w, st.name);
     int start[3] = {x + st.pos[0], y + st.pos[1], z + st.pos[2]};
     Nbt *root = take_blocks(w, start, st.size, !st.ignore_entities, st.author, old);
-    tpl_put(path, root);
+    gen_templates_put(w, st.name, root);
     if (!write) return 1;
     if (!w->dir[0] || w->read_only) return 0;
     char dir[1300], file[1600];
     snprintf(dir, sizeof dir, "%s/structures", w->dir);
     dir_create(dir);
     snprintf(file, sizeof file, "%s/%s.nbt", dir, path);   /* sub-folders of structures/ are not created (vanilla) */
-    return nbt_save_gzip(file, root) ? 1 : 0;
+    /* r4: the file holds the world's registry numbers, as everything else the world saves does (world.c) */
+    Nbt *out = nbt_clone(root);
+    world_regids_template_translate(w, out, 1);
+    int ok = nbt_save_gzip(file, out);
+    nbt_free(out);
+    return ok ? 1 : 0;
 }
 
 /* load(place_only_if_same_size): LOAD mode, server side, non-empty name, template found. The template's author and
@@ -326,57 +271,7 @@ static int st_load(World *w, int x, int y, int z, int require_same_size) {
     if (st.integrity < 1.0f && seed == 0) seed = (int64_t)time(NULL) * 1000;   /* new Random(System.currentTimeMillis()) */
     gen_template_place_nbt(w, root, x + st.pos[0], y + st.pos[1], z + st.pos[2], st.mirror, st.rotation, st.ignore_entities,
                            st.integrity, seed);
-    template_notify_pass(w, root, x + st.pos[0], y + st.pos[1], z + st.pos[2], st.mirror, st.rotation, st.ignore_entities);
     return 1;
-}
-
-/* Template.transformedBlockPos(pos, mirror, rotation) */
-static void transformed_pos(int x, int y, int z, int mirror, int rotation, int out[3]) {
-    int flag = 1;
-    if (mirror == 1) z = -z;             /* LEFT_RIGHT */
-    else if (mirror == 2) x = -x;        /* FRONT_BACK */
-    else flag = 0;
-    (void)flag;
-    switch (rotation) {
-    case 3: out[0] = z; out[1] = y; out[2] = -x; break;    /* COUNTERCLOCKWISE_90 */
-    case 1: out[0] = -z; out[1] = y; out[2] = x; break;    /* CLOCKWISE_90 */
-    case 2: out[0] = -x; out[1] = y; out[2] = -z; break;   /* CLOCKWISE_180 */
-    default: out[0] = x; out[1] = y; out[2] = z; break;
-    }
-}
-
-/* The second loop of Template.addBlocksToWorld, which the worldgen placement (gen_template_place_nbt) leaves out:
- * for every block of the template (also those the integrity roll skipped) notifyNeighborsRespectDebug(pos, block,
- * false) with the template's block, and TileEntity.markDirty (chunk modified, comparator update) where the block has
- * tile entity data and a tile entity now stands. Skipped when addBlocksToWorld returns early (no blocks and no
- * entities to place, or a size below 1). */
-static void template_notify_pass(World *w, const Nbt *root, int x, int y, int z, int mirror, int rotation, int ignore_entities) {
-    const Nbt *blocks = nbt_get(root, "blocks"), *palette = nbt_get(root, "palette"), *ents = nbt_get(root, "entities");
-    const Nbt *size = nbt_get(root, "size");
-    int nblocks = blocks && blocks->type == TAG_LIST ? blocks->count : 0;
-    int nents = ents && ents->type == TAG_LIST ? ents->count : 0;
-    int sz[3] = {0, 0, 0};
-    for (int i = 0; size && size->type == TAG_LIST && i < 3 && i < size->count; i++) sz[i] = (int)size->children[i]->v.i;
-    if ((nblocks == 0 && (ignore_entities || nents == 0)) || sz[0] < 1 || sz[1] < 1 || sz[2] < 1) return;
-    for (int i = 0; i < nblocks; i++) {
-        const Nbt *b = blocks->children[i];
-        const Nbt *pos = nbt_get(b, "pos");
-        if (!pos || pos->type != TAG_LIST || pos->count < 3) continue;
-        int si = (int)nbt_int(b, "state", 0);
-        const Nbt *ps = palette && palette->type == TAG_LIST && si >= 0 && si < palette->count ? palette->children[si] : NULL;
-        const Block *blk = ps ? block_by_name(nbt_string(ps, "Name", "minecraft:air")) : NULL;   /* NBTUtil.readBlockState */
-        if (!blk) blk = block_by_id(0);
-        int p[3];
-        transformed_pos((int)pos->children[0]->v.i, (int)pos->children[1]->v.i, (int)pos->children[2]->v.i, mirror, rotation, p);
-        p[0] += x; p[1] += y; p[2] += z;
-        world_notify_neighbors(w, p[0], p[1], p[2], blk, 0);
-        if (nbt_get(b, "nbt") && tile_get(w, p[0], p[1], p[2])) {
-            Chunk *c = world_get_chunk_if_loaded(w, p[0] >> 4, p[2] >> 4);
-            if (c) c->is_modified = 1;
-            const Block *here = bs_block(world_get_state(w, p[0], p[1], p[2]));
-            if (here->id != 0) world_update_comparator_output(w, p[0], p[1], p[2], here);
-        }
-    }
 }
 
 /* isStructureLoadable */
@@ -477,14 +372,9 @@ void structure_block_neighbor_changed(World *w, int x, int y, int z) {
         switch (st.mode) {
         case SM_SAVE: st_save(w, x, y, z, 0); break;
         case SM_LOAD: st_load(w, x, y, z, 0); break;
-        case SM_CORNER: {
-            char ns[128], path[256];
-            resource_location(st.name, ns, sizeof ns, path, sizeof path);
-            tpl_bind(w);
-            CachedTemplate *c = tpl_cached(path);
-            if (c) { nbt_free(c->root); *c = g_tpl[--g_tpl_count]; }   /* TemplateManager.remove */
+        case SM_CORNER:
+            gen_templates_remove(w, st.name);    /* TemplateManager.remove */
             break;
-        }
         default: break;
         }
     } else if (!powered && was) {

@@ -141,9 +141,12 @@ public final class Tiles {
         if (te.isInvalid()) return;
         BlockPos p = te.getPos();
         try {
-            if (h.live != null) h.live.sync();
+            // r4: a readFromNBT of the mod's put a list of its own where the live one stood: its items are a key the
+            // mod's code changed like any other, and go into the record whole
+            boolean live = h.live != null && h.live.installedIn(te);
+            if (live) h.live.sync();
             NBTTagCompound mine = te.writeToNBT(new NBTTagCompound());
-            if (h.live != null) mine.removeTag("Items");
+            if (live) mine.removeTag("Items");
             byte[] cur = Engine.nVanillaTile(w.sc_dim, p.getX(), p.getY(), p.getZ());
             NBTTagCompound out;
             boolean changed = false;
@@ -199,7 +202,7 @@ public final class Tiles {
     private static synchronized void vanillaDirty(World w, BlockPos pos) {
         Map<Long, Held> m = VANILLA.get(w);
         Held h = m == null ? null : m.get(pos.toLong());
-        if (h != null && h.live != null) h.live.sync();
+        if (h != null && h.live != null && h.live.installedIn(h.te)) h.live.sync();
     }
 
     /** A vanilla container's items as the engine's record has them, slot by slot (forge_ext.c n_container_slot /
@@ -210,6 +213,16 @@ public final class Tiles {
         final int dim, x, y, z, size;
         final net.minecraft.item.ItemStack[] cache, snap;
         final byte[][] seen;
+        /** r4: the field the list stands in and the list itself, to tell whether the mod's code replaced it */
+        java.lang.reflect.Field field;
+        Object list;
+
+        /** whether the container still keeps its items in this list: a readFromNBT of the mod's (Template.
+         *  addBlocksToWorld, a mod's own copy of a chest) puts a NonNullList of its own there */
+        boolean installedIn(TileEntity te) {
+            try { return field != null && field.get(te) == list; }
+            catch (IllegalAccessException e) { return false; }
+        }
 
         LiveSlots(World w, BlockPos p, int size) {
             this.dim = w.sc_dim; this.x = p.getX(); this.y = p.getY(); this.z = p.getZ(); this.size = size;
@@ -229,7 +242,10 @@ public final class Tiles {
                     Object was = f.get(te);
                     if (!(was instanceof net.minecraft.util.NonNullList)) continue;
                     LiveSlots s = new LiveSlots(w, p, ((net.minecraft.util.NonNullList<?>) was).size());
-                    f.set(te, new LiveList(s));
+                    LiveList l = new LiveList(s);
+                    f.set(te, l);
+                    s.field = f;
+                    s.list = l;
                     return s;
                 }
             }
@@ -552,6 +568,40 @@ public final class Tiles {
         IBlockState n = Block.getStateById((newLegacy >> 4) | ((newLegacy & 15) << 12));
         try { return !te.shouldRefresh(w, pos, o, n); }
         catch (Throwable t) { failed(te, "shouldRefresh", t); return (oldLegacy >> 4) == (newLegacy >> 4); }
+    }
+
+    /** the tick a world's tickable list was last read for, and its tiles then (by identity) */
+    private static final Map<World, Long> TICKABLE_AT = new java.util.WeakHashMap<>();
+    private static final Map<World, java.util.Set<TileEntity>> TICKABLE = new java.util.WeakHashMap<>();
+
+    /** World.updateEntities' ITickable.update of the tile at x,y,z, in the engine's order of the world's tickable tile
+     *  entities, vanilla's and the mods' together (tile_tick.c): ticked when it is on the world's tickableTileEntities
+     *  as the tick started (read once a tick), valid and in its world */
+    static void tickOne(int dim, boolean remote, int x, int y, int z) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(!remote);
+        try {
+            World w = Peers.world(dim, remote);
+            if (w == null) return;
+            long now = w.getTotalWorldTime();
+            java.util.Set<TileEntity> set;
+            synchronized (Tiles.class) {
+                Long at = TICKABLE_AT.get(w);
+                set = TICKABLE.get(w);
+                if (at == null || at != now || set == null) {
+                    set = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                    set.addAll(w.tickableTileEntities);
+                    TICKABLE.put(w, set);
+                    TICKABLE_AT.put(w, now);
+                }
+            }
+            TileEntity te = get(w, new BlockPos(x, y, z));
+            if (!(te instanceof ITickable) || te.isInvalid() || !te.hasWorld() || !set.contains(te)) return;
+            try { ((ITickable) te).update(); }
+            catch (Throwable t) { failed(te, "update", t); }
+        } finally {
+            Host.setLogicalServer(saved);
+        }
     }
 
     private static void tick0(int dim, boolean remote) {

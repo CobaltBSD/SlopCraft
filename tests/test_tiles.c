@@ -11,7 +11,7 @@
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_tiles.c $(find src -name "*.o" ! -name game.o) \
  *     build/tmp/game_nomain.o -o build/test_tiles.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_tiles.exe ..
  */
 #include "../src/entity_internal.h"
@@ -32,6 +32,8 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z);
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-62s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
     if (ok_) passes++; else fails++; } while (0)
+
+void entity_chunk_refile(World *w, Entity *e);   /* entity_internal.h */
 
 static void tick(World *w, int n) {
     for (int i = 0; i < n; i++) {
@@ -601,6 +603,178 @@ static void test_anvil(World *w, Player *p) {
     stack_free(&old); stack_free(&ir);
 }
 
+/* ------------------------------------------------------------------ parity sweep: World.tickableTileEntities order,
+ * the comparator update order, TileEntityChest's resync, TileEntityHopper's beacon / minecart / dropper rules */
+ItemStack *minecart_inventory(Entity *e, int *count);   /* mobs_misc.c */
+void world_update_comparator_output(World *w, int x, int y, int z, const Block *b);   /* world.c */
+void tile_prepare_save(Nbt *list);                      /* tileentity.c */
+
+static int slot_id(World *w, int x, int y, int z, int n, int slot) {
+    ItemStack s[27] = {{0}};
+    tile_items_load(tile_get(w, x, y, z), s, n);
+    int id = s[slot].id;
+    for (int i = 0; i < n; i++) stack_free(&s[i]);
+    return id;
+}
+
+/* a chest with one free slot, fed by two hoppers in different chunks: the one that joined World.tickableTileEntities
+ * first fills it, whichever chunk it is in */
+static int race_into_chest(World *w, int first_west) {
+    int x = 48, y = 101, z = 30;   /* the west hopper is in chunk 2, the north one in chunk 3 */
+    clear_area(w, x - 2, y - 1, z - 2, x + 2, y + 2, z + 2);
+    set_block(w, x, y, z, 54, 2);
+    ItemStack c[27] = {{0}};
+    for (int i = 0; i < 26; i++) c[i] = stack_make(1, 64, 0);
+    set_items(w, x, y, z, c, 27);
+    for (int k = 0; k < 2; k++) {
+        int west = first_west ? k == 0 : k == 1;
+        if (west) set_block(w, x - 1, y, z, 154, 5);   /* facing east into the chest */
+        else set_block(w, x, y, z - 1, 154, 3);        /* facing south into the chest */
+    }
+    ItemStack h[5] = {{0}};
+    h[0] = stack_make(3, 1, 0);                        /* dirt in the west hopper */
+    set_items(w, x - 1, y, z, h, 5);
+    h[0] = stack_make(4, 1, 0);                        /* cobblestone in the north one */
+    set_items(w, x, y, z - 1, h, 5);
+    tick(w, 1);
+    return slot_id(w, x, y, z, 27, 26);
+}
+
+static void test_parity_sweep(World *w, Player *p) {
+    int a = race_into_chest(w, 1), b = race_into_chest(w, 0);
+    CHECK("tile order: the hopper placed first ticks first (west first)", a == 3, "free slot got %d", a);
+    CHECK("tile order: the hopper placed first ticks first (north first)", b == 4, "free slot got %d", b);
+
+    /* a furnace that lights keeps its tile entity: its name and its place in the list */
+    int fx = 56, fy = 101, fz = 30;
+    clear_area(w, fx - 1, fy, fz - 1, fx + 1, fy + 1, fz + 1);
+    set_block(w, fx, fy, fz, 61, 2);
+    Nbt *ft = tile_get_or_create(w, fx, fy, fz);
+    nbt_set_string(ft, "CustomName", "Oven");
+    uint32_t key = tile_order_key(ft, fx, fy, fz);
+    ItemStack fs[3] = {{0}};
+    fs[0] = stack_make(4, 2, 0);
+    fs[1] = stack_make(263, 1, 0);
+    set_items(w, fx, fy, fz, fs, 3);
+    tick(w, 1);
+    ft = tile_get(w, fx, fy, fz);
+    CHECK("furnace: lighting keeps CustomName and the tick-order key", BS_ID(world_get_state(w, fx, fy, fz)) == 62 && ft &&
+          !strcmp(nbt_string(ft, "CustomName", ""), "Oven") && tile_order_key(ft, fx, fy, fz) == key,
+          "block %d name '%s' key %u -> %u", BS_ID(world_get_state(w, fx, fy, fz)), ft ? nbt_string(ft, "CustomName", "") : "-",
+          key, ft ? tile_order_key(ft, fx, fy, fz) : 0);
+
+    /* World.updateComparatorOutputLevel visits north, east, south, west: the north comparator is scheduled first */
+    int cx = 60, cy = 101, cz = 30;
+    clear_area(w, cx - 2, cy - 1, cz - 2, cx + 2, cy + 1, cz + 2);
+    for (int dx = -1; dx <= 1; dx++)
+        for (int dz = -1; dz <= 1; dz++) set_block(w, cx + dx, cy - 1, cz + dz, 1, 0);
+    set_block(w, cx, cy, cz, 54, 2);
+    set_block(w, cx, cy, cz - 1, 149, 0);   /* north of the chest, FACING south: reads the chest */
+    set_block(w, cx - 1, cy, cz, 149, 3);   /* west of the chest, FACING east */
+    w->tick_count = 0;                      /* nothing left over from placing them */
+    ItemStack one[27] = {{0}};
+    one[0] = stack_make(1, 64, 0);
+    set_items(w, cx, cy, cz, one, 27);
+    world_update_comparator_output(w, cx, cy, cz, block_by_id(54));
+    int64_t on = -1, ow = -1;
+    for (int i = 0; i < w->tick_count; i++) {
+        const ScheduledTick *t = &w->ticks[i];
+        if (t->x == cx && t->y == cy && t->z == cz - 1) on = t->order;
+        if (t->x == cx - 1 && t->y == cy && t->z == cz) ow = t->order;
+    }
+    CHECK("comparators: north before west (EnumFacing.Plane.HORIZONTAL)", on >= 0 && ow >= 0 && on < ow, "north %lld west %lld",
+          (long long)on, (long long)ow);
+
+    /* TileEntityChest: every 200 ticks (offset by x + y + z) numPlayersUsing is recounted from the players within 5
+     * blocks whose open container shows the chest */
+    int hx = 70, hy = 101, hz = 30;
+    clear_area(w, hx - 1, hy, hz - 1, hx + 1, hy + 1, hz + 1);
+    set_block(w, hx, hy, hz, 54, 2);
+    entity_set_position(&p->e, hx + 0.5, hy, hz + 3.5);
+    entity_chunk_refile(w, &p->e);          /* the player's updateEntityWithOptionalForce, not ticked here */
+    tile_container_use(w, hx, hy, hz, 1, &p->e);
+    tick(w, 200);
+    int near = tile_chest_viewers(w, hx, hy, hz);
+    entity_set_position(&p->e, hx + 0.5, hy, hz + 7.5);
+    entity_chunk_refile(w, &p->e);
+    tick(w, 200);
+    int far = tile_chest_viewers(w, hx, hy, hz);
+    tile_container_use(w, hx, hy, hz, -1, &p->e);
+    CHECK("chest resync: a viewer 3 blocks away still counts", near == 1, "%d", near);
+    CHECK("chest resync: a viewer more than 5 blocks away stops counting", far == 0, "%d", far);
+    entity_set_position(&p->e, 0.5, 120.0, 0.5);
+
+    /* the beacon's payment slot is a hopper target (payment items only) and a hopper source */
+    int bx = 80, by = 101, bz = 30;
+    clear_area(w, bx - 1, by - 1, bz - 1, bx + 1, by + 2, bz + 1);
+    set_block(w, bx, by, bz, 138, 0);
+    set_block(w, bx, by + 1, bz, 154, 0);
+    ItemStack bh[5] = {{0}};
+    bh[0] = stack_make(4, 1, 0);
+    bh[1] = stack_make(388, 2, 0);
+    set_items(w, bx, by + 1, bz, bh, 5);
+    tick(w, 20);
+    ItemStack pay[1] = {{0}};
+    tile_items_load(tile_get(w, bx, by, bz), pay, 1);
+    CHECK("hopper -> beacon: emeralds go into the payment slot, cobblestone stays", pay[0].id == 388 && pay[0].count == 2 &&
+          count_items(w, bx, by + 1, bz, 5, 4) == 1, "payment %d x%d hopper cobble %d", pay[0].id, pay[0].count,
+          count_items(w, bx, by + 1, bz, 5, 4));
+    stack_free(&pay[0]);
+    set_block(w, bx, by - 1, bz, 154, 0);
+    tick(w, 20);
+    CHECK("beacon -> hopper below: the payment is pulled out", count_items(w, bx, by - 1, bz, 5, 388) == 2, "%d",
+          count_items(w, bx, by - 1, bz, 5, 388));
+    Nbt *saved = nbt_clone(tile_get(w, bx, by, bz));
+    Nbt *list = nbt_new(TAG_LIST, "TileEntities");
+    list->list_type = TAG_COMPOUND;
+    nbt_add(list, saved);
+    tile_prepare_save(list);
+    CHECK("beacon: the payment slot is never saved", !nbt_get(list->children[0], "Items"), "-");
+    nbt_free(list);
+
+    /* a hopper pushes into a hopper minecart in the block below it */
+    int mx = 90, my = 101, mz = 30;
+    clear_area(w, mx - 1, my - 1, mz - 1, mx + 1, my + 2, mz + 1);
+    set_block(w, mx, my - 1, mz, 1, 0);
+    set_block(w, mx, my + 1, mz, 154, 0);
+    ItemStack mh[5] = {{0}};
+    mh[0] = stack_make(3, 3, 0);
+    set_items(w, mx, my + 1, mz, mh, 5);
+    Entity *cart = entity_summon(w, "hopper_minecart", mx + 0.5, my, mz + 0.5);
+    tick(w, 30);
+    int cn = 0, in_cart = 0;
+    ItemStack *ci = cart ? minecart_inventory(cart, &cn) : NULL;
+    for (int i = 0; ci && i < cn; i++) if (ci[i].id == 3) in_cart += ci[i].count;
+    CHECK("hopper -> hopper minecart below", cart && in_cart == 3 && count_items(w, mx, my + 1, mz, 5, 3) == 0, "cart %d hopper %d",
+          in_cart, count_items(w, mx, my + 1, mz, 5, 3));
+    if (cart) entity_set_dead(cart);
+
+    /* BlockDropper into an empty hopper: insertStack puts the hopper on an 8-tick cooldown */
+    int dx = 100, dy = 101, dz = 30;
+    clear_area(w, dx - 1, dy - 1, dz - 1, dx + 1, dy + 2, dz + 1);
+    set_block(w, dx, dy, dz, 158, 5);       /* dropper facing east */
+    set_block(w, dx + 1, dy, dz, 154, 0);   /* hopper facing down into air */
+    ItemStack ds[9] = {{0}};
+    ds[0] = stack_make(1, 1, 0);
+    set_items(w, dx, dy, dz, ds, 9);
+    tick(w, 2);
+    block_dispense(w, dx, dy, dz, 1);
+    Nbt *hop = tile_get(w, dx + 1, dy, dz);
+    CHECK("dropper -> empty hopper: TransferCooldown 8", hop && count_items(w, dx + 1, dy, dz, 5, 1) == 1 &&
+          nbt_int(hop, "TransferCooldown", -1) == 8, "items %d cooldown %d", count_items(w, dx + 1, dy, dz, 5, 1),
+          hop ? (int)nbt_int(hop, "TransferCooldown", -1) : -9);
+
+    /* TileEntityLockableLoot only: a furnace ignores a LootTable */
+    int lx = 110, ly = 101, lz = 30;
+    clear_area(w, lx, ly, lz, lx, ly, lz);
+    set_block(w, lx, ly, lz, 61, 2);
+    Nbt *lt = tile_get_or_create(w, lx, ly, lz);
+    nbt_set_string(lt, "LootTable", "minecraft:chests/simple_dungeon");
+    tile_fill_loot(w, lx, ly, lz, NULL);
+    lt = tile_get(w, lx, ly, lz);
+    CHECK("loot: a furnace's LootTable is not rolled", lt && nbt_get(lt, "LootTable") && count_items(w, lx, ly, lz, 3, 0) == 0, "-");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *root = argc > 1 ? argv[1] : "..";
@@ -624,6 +798,7 @@ int main(int argc, char **argv) {
     test_beacon_etc(w, p);
     test_enchanting(w, p);
     test_anvil(w, p);
+    test_parity_sweep(w, p);
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
 }

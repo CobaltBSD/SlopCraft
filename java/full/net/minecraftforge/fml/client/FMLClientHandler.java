@@ -45,7 +45,11 @@ public class FMLClientHandler implements net.minecraftforge.fml.common.IFMLSided
     public MinecraftServer getServer() { return slopcraft.forge.Peers.server(); }
     public java.io.File getSavesDirectory() { return new java.io.File(slopcraft.forge.Host.gameDir(), "saves"); }
     public java.io.File getSavesDir() { return getSavesDirectory(); }
-    public String getCurrentLanguage() { return "en_us"; }
+    /** Forge's: the language the client is in (LanguageManager, the engine's option) */
+    public String getCurrentLanguage() {
+        net.minecraft.client.resources.Language l = net.minecraft.client.Minecraft.getMinecraft().getLanguageManager().getCurrentLanguage();
+        return l == null ? "en_us" : l.getLanguageCode();
+    }
     public java.util.List<String> getAdditionalBrandingInformation() { return java.util.Collections.emptyList(); }
     public String stripSpecialChars(String message) { return net.minecraft.util.StringUtils.stripControlCodes(message); }
     public net.minecraft.util.IThreadListener getWorldThread(net.minecraft.network.INetHandler net) { return getClient(); }
@@ -64,4 +68,18 @@ public class FMLClientHandler implements net.minecraftforge.fml.common.IFMLSided
     public void reloadSearchTrees() {}
     public void reloadCreativeSettings() {}
     public void updateCloudSettings() {}
+
+    /* [fgmisc] */
+    /** Forge's: the client's connection to its server, null with none */
+    public net.minecraft.network.NetworkManager getClientToServerNetworkManager() {
+        net.minecraft.client.network.NetHandlerPlayClient h = getClient().getConnection();
+        return h == null ? null : h.getNetworkManager();
+    }
+    /** Forge's: the mod's IModGuiFactory (@Mod guiFactory), made once; null when it names none */
+    public net.minecraftforge.fml.client.IModGuiFactory getGuiFactoryFor(net.minecraftforge.fml.common.ModContainer selectedMod) {
+        return selectedMod == null ? null : slopcraft.forge.Guis.guiFactory(selectedMod.getModId());
+    }
+    /** Forge's: FML's GuiNotification drawn while it is the screen (a StartupQuery while a world loads). The engine
+     *  shows its StartupQuery screens itself, so a mod's loading screen never has one of FML's to draw */
+    public boolean handleLoadingScreen(net.minecraft.client.gui.ScaledResolution scaledResolution) throws java.io.IOException { return false; }
 }

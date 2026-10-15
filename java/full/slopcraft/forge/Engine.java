@@ -46,6 +46,19 @@ public final class Engine {
     static native void nPacksChanged(int count);
     static native void nReloadResources();
     static native boolean nOpenEngineScreen(String simpleName, String arg);
+    /** r4: the engine's container screen of a window type ("minecraft:crafting_table") over a container the client
+     *  made itself, under its window id */
+    static native boolean nOpenLocalWindow(String type, int windowId, String title);
+    /** r4: Minecraft.updateDisplay - a GUI recording ({ops, strings}) drawn over the window, then the frame swapped */
+    static native void nPresent(Object[] recording);
+    public static void present(Object[] recording) {
+        try { if (wired) nPresent(recording); }
+        catch (UnsatisfiedLinkError e) { /* an older engine: nothing is presented */ }
+    }
+    public static boolean openLocalWindow(String type, int windowId, String title) {
+        try { return wired && nOpenLocalWindow(type, windowId, title); }
+        catch (UnsatisfiedLinkError e) { return false; }   // an older engine: the mod's own drawing of it
+    }
     /** the engine's own screen for one of vanilla's classes (GuiOptions, GuiScreenOptionsSounds ...) */
     public static boolean openEngineScreen(String simpleName) { return openEngineScreen(simpleName, null); }
     /** the engine's screen of vanilla's class simpleName (arg: a chat screen's text) */
@@ -88,6 +101,8 @@ public final class Engine {
     static native void nSound(int dim, boolean remote, int except, double x, double y, double z, String name, int category, float volume, float pitch);
     static native void nEvent(int dim, boolean remote, int except, int type, int x, int y, int z, int data);
     static native void nParticle(int dim, boolean remote, int type, double x, double y, double z, double vx, double vy, double vz, int param);
+    static native void nServerParticles(int dim, int type, boolean longDistance, double x, double y, double z, int count,
+                                        double dx, double dy, double dz, double speed, int param, int player);
     static native int nSpawnItem(int dim, boolean remote, double x, double y, double z, byte[] stack, double mx, double my, double mz, int delay);
     static native int nSpawnXp(int dim, double x, double y, double z, int value);
     static native int nLightning(int dim, double x, double y, double z, boolean effectOnly);
@@ -111,7 +126,13 @@ public final class Engine {
     static native String[] nPlayerList();
     static native void nDynamicTexture(String name, int w, int h, int[] argb);
     /** a mod's pixels (ARGB) as the engine's texture of that name (DynamicTexture, TextureUtil.uploadTexture) */
-    public static void dynamicTexture(String name, int w, int h, int[] argb) { if (wired && name != null && argb != null) nDynamicTexture(name, w, h, argb); }
+    /** a texture of a mod's pixels into the engine - now on the game's thread once its GL context exists, and at the
+     *  next drawing pass otherwise (a DynamicTexture a renderer's class makes as it loads, before the window) */
+    public static void dynamicTexture(String name, int w, int h, int[] argb) {
+        if (!wired || name == null || argb == null) return;
+        if (slopcraft.forge.client.GLBridge.init()) nDynamicTexture(name, w, h, argb);
+        else slopcraft.forge.client.Textures.upload(name, w, h, argb);
+    }
     static native void nForceChunk(int dim, int cx, int cz, boolean on);
     /** ForgeChunkManager's forced chunks: kept loaded and ticking by the engine (slopcraft.forge.ChunkLoading) */
     public static void forceChunk(net.minecraft.world.World w, int cx, int cz, boolean on) { if (on(w) && !w.isRemote) nForceChunk(w.sc_dim, cx, cz, on); }
@@ -123,12 +144,26 @@ public final class Engine {
     static native int nCreativeTab();
     /** the creative screen's selected tab (CreativeTabs index) */
     public static int creativeTab() { return wired ? nCreativeTab() : 0; }
+    static native byte[] nScreenSlot(int slot);
+    /** what slot n of the engine's open container screen holds (its NBT, empty for nothing); null: no such slot */
+    public static byte[] screenSlot(int slot) { return wired ? nScreenSlot(slot) : null; }
     /** the server's PlayerChunkMap entry of a chunk: {sent to its players (0/1), their entity ids...}; null: none */
     public static int[] chunkEntry(net.minecraft.world.World w, int cx, int cz) { return on(w) && !w.isRemote ? nChunkEntry(w.sc_dim, cx, cz) : null; }
     public static long chunkInhabited(net.minecraft.world.World w, int cx, int cz) { return on(w) ? nChunkInhabited(w.sc_dim, w.isRemote, cx, cz) : 0L; }
+    static native char[] nChunkBlocks(int dim, boolean remote, int cx, int cz);
+    /** the engine's chunk (cx, cz) block for block, as legacy ids (id << 4 | meta) section after section, each indexed
+     *  (y << 8) | (z << 4) | x; null when the chunk is not there (Chunk.getBlockStorageArray: EngineSection) */
+    public static char[] chunkBlocks(net.minecraft.world.World w, int cx, int cz) { return on(w) ? nChunkBlocks(w.sc_dim, w.isRemote, cx, cz) : null; }
+    /** ExtendedBlockStorage.set on the engine's chunk: the block alone, no light, neighbour or tile entity update */
+    public static void setRaw(net.minecraft.world.World w, int x, int y, int z, int legacy) {
+        if (on(w)) nWorld(w.sc_dim, w.isRemote, 6, x, y, z, legacy, 0, 0, 0, false);
+    }
     static native int[] nClientFlags();
     /** {Locale.isUnicode, Minecraft.isUnicode, debug FPS, ambient occlusion, GUI update counter, LAN open} */
-    public static int[] clientFlags() { int[] r = wired ? nClientFlags() : null; return r == null ? new int[6] : r; }
+    public static int[] clientFlags() { int[] r = wired ? nClientFlags() : null; return r == null || r.length < 9 ? java.util.Arrays.copyOf(r == null ? new int[0] : r, 9) : r; }
+    static native void nIngameFocus(boolean on);
+    /** Minecraft.setIngameNotInFocus / setIngameFocus's grab: the engine's mouse let go or grabbed */
+    public static void ingameFocus(boolean on) { if (wired) nIngameFocus(on); }
     static native String[] nLanguages();
     /** the game's languages: "code\tname\tregion\tbidirectional" each */
     public static String[] languages() { String[] r = wired ? nLanguages() : null; return r == null ? new String[0] : r; }
@@ -250,6 +285,12 @@ public final class Engine {
         if (on(w)) nParticle(w.sc_dim, w.isRemote, type, x, y, z, vx, vy, vz, param);
     }
 
+    /** WorldServer.spawnParticle: one SPacketParticles to each player in reach (player = -1), or to that player */
+    public static void serverParticles(net.minecraft.world.World w, int type, boolean longDistance, double x, double y, double z,
+                                       int count, double dx, double dy, double dz, double speed, int param, int player) {
+        if (on(w) && !w.isRemote) nServerParticles(w.sc_dim, type, longDistance, x, y, z, count, dx, dy, dz, speed, param, player);
+    }
+
     /** a new item entity: the stack, where, its motion and pickup delay; its id, or -1 */
     public static int spawnItem(net.minecraft.world.World w, double x, double y, double z, net.minecraft.item.ItemStack s,
                                 double mx, double my, double mz, int delay) {
@@ -329,6 +370,17 @@ public final class Engine {
         return s == null ? null : s.split("\\|");
     }
     public static void soundStop(int handle) { if (wired && handle != 0) nSoundStop(handle); }
+    static native void nSoundOp(int op, String event, int category, float x, float y, float z, float volume, boolean attenuate);
+    static native float nSoundLevel(int category, boolean set, float value);
+    /** SoundManager's listeners (the engine's subtitles) told of a sound event the layer played from its file */
+    public static void soundNotify(String event, float x, float y, float z, float volume, boolean attenuate) {
+        if (wired && event != null) nSoundOp(0, event, 0, x, y, z, volume, attenuate);
+    }
+    /** 1 stop by event and category ("" any event, -1 any category), 2 stop everything, 3 pause all, 4 resume all */
+    public static void soundOp(int op, String event, int category) { if (wired) nSoundOp(op, event == null ? "" : event, category, 0, 0, 0, 0, false); }
+    /** the options' level of a SoundCategory (by its ordinal) */
+    public static float soundLevel(int category) { return wired ? nSoundLevel(category, false, 0.0F) : 1.0F; }
+    public static void setSoundLevel(int category, float value) { if (wired) nSoundLevel(category, true, value); }
     public static void soundUpdate(int handle, float x, float y, float z, float volume, float pitch) {
         if (wired && handle != 0) nSoundUpdate(handle, x, y, z, volume, pitch);
     }
@@ -439,6 +491,120 @@ public final class Engine {
     public static boolean blockTaken(int id) { return wired && nBlockTaken(id); }
     /** {x, y from the bottom, buttons held (a bit each), display width, display height}: LWJGL's Mouse */
     public static int[] mouse() { return wired ? nMouse() : null; }
+
+    /* ---- what used to be constants of the engine's classes (forge_ext.c, "forge stubs sweep") */
+    static native int nStat(int dim, boolean remote, int id, String name, int op, int value);
+    static native double nAttr(int dim, boolean remote, int id, String name, int op, double value);
+    static native String[] nAttrMods(int dim, boolean remote, int id, String name);
+    static native boolean nAttrMod(int dim, boolean remote, int id, String name, boolean add, long most, long least,
+                                   String modName, double amount, int op, boolean saved);
+    static native int[] nPlayerState(int dim, boolean remote, int id);
+    static native int nSleep(int dim, boolean remote, int id, int x, int y, int z, int facing);
+    static native void nWake(int dim, boolean remote, int id, boolean immediately, boolean setSpawn);
+    static native int nRecipes(int dim, int id, String[] names, boolean unlock);
+    static native int[] nServerInfo();
+    static native String nServerFolder();
+    static native boolean nCanSendCommands(String name, long most, long least);
+    static native void nUpdatePermission(int eid);
+    static native String nWorldInfoString(int dim, boolean remote, String key);
+
+    public static final int STAT_ADD = 0, STAT_SET = 1, STAT_TAKE = 2, STAT_READ = 3;
+    /** a server player's statistic (EntityPlayerMP.addStat / takeStat, StatisticsManagerServer): op STAT_*; the value
+     *  it has afterwards. A client's player has none of its own (its file is the one SPacketStatistics fills). */
+    public static int stat(net.minecraft.entity.Entity player, String name, int op, int value) {
+        return on(player) && !player.world.isRemote && name != null ? nStat(player.world.sc_dim, false, player.sc_id, name, op, value) : 0;
+    }
+
+    public static final int ATTR_REGISTERED = 0, ATTR_BASE = 1, ATTR_SET_BASE = 2, ATTR_VALUE = 3;
+    /** the engine's instance of a vanilla attribute (by its name) of a bound living thing: NaN where the engine has
+     *  none, which the Java instance then answers itself (a mod's own attribute, an entity not bound yet) */
+    public static double attribute(net.minecraft.entity.Entity e, String name, int op, double value) {
+        return on(e) && name != null ? nAttr(e.world.sc_dim, e.world.isRemote, e.sc_id, name, op, value) : Double.NaN;
+    }
+    /** its modifiers, own and the equipment's: "most least amount-bits operation saved name" each */
+    public static String[] attributeModifiers(net.minecraft.entity.Entity e, String name) {
+        return on(e) && name != null ? nAttrMods(e.world.sc_dim, e.world.isRemote, e.sc_id, name) : null;
+    }
+    public static boolean attributeModifier(net.minecraft.entity.Entity e, String name, boolean add, java.util.UUID id,
+                                            String modName, double amount, int op, boolean saved) {
+        return on(e) && name != null && id != null && nAttrMod(e.world.sc_dim, e.world.isRemote, e.sc_id, name, add,
+            id.getMostSignificantBits(), id.getLeastSignificantBits(), modName == null ? "" : modName, amount, op, saved);
+    }
+
+    /** the engine player's {main hand (1 right), sleeping, sleep timer, bed x, y, z, a bed known, spawn set, spawn x, y,
+     *  z, forced, ticks elytra flying, score}; null when it is not bound */
+    public static int[] playerState(net.minecraft.entity.Entity player) {
+        return on(player) ? nPlayerState(player.world.sc_dim, player.world.isRemote, player.sc_id) : null;
+    }
+    /** EntityPlayer.trySleep past Forge's event: the SleepResult's ordinal (4, OTHER_PROBLEM, unbound) */
+    public static int sleep(net.minecraft.entity.Entity player, int x, int y, int z, int facing) {
+        return on(player) ? nSleep(player.world.sc_dim, player.world.isRemote, player.sc_id, x, y, z, facing) : 4;
+    }
+    public static void wake(net.minecraft.entity.Entity player, boolean immediately, boolean setSpawn) {
+        if (on(player)) nWake(player.world.sc_dim, player.world.isRemote, player.sc_id, immediately, setSpawn);
+    }
+    /** a server player's recipe book: the recipes (registry names) unlocked or locked */
+    public static int recipes(net.minecraft.entity.Entity player, String[] names, boolean unlock) {
+        return on(player) && !player.world.isRemote && names != null ? nRecipes(player.world.sc_dim, player.sc_id, names, unlock) : 0;
+    }
+    /** {running, dedicated, pvp, allow nether, online mode, max players, spawn protection, demo, allow flight,
+     *  commands allowed for all, op permission level}; null without the engine */
+    public static int[] serverInfo() { return wired ? nServerInfo() : null; }
+    public static String serverFolder() { return wired ? nServerFolder() : null; }
+    public static boolean canSendCommands(com.mojang.authlib.GameProfile profile) {
+        if (!wired || profile == null) return false;
+        java.util.UUID u = profile.getId() != null ? profile.getId() : net.minecraft.entity.player.EntityPlayer.getOfflineUUID(profile.getName());
+        return nCanSendCommands(profile.getName(), u.getMostSignificantBits(), u.getLeastSignificantBits());
+    }
+    public static void updatePermission(net.minecraft.entity.Entity player) { if (wired && player != null && player.sc_bound) nUpdatePermission(player.sc_id); }
+    public static String worldInfoString(int dim, boolean remote, String key) { return wired ? nWorldInfoString(dim, remote, key) : null; }
+
+    static native int[] nExplosionBlocks(int dim, boolean remote, int exploder, double x, double y, double z, float size);
+    static native int[] nExplosionVictims(int dim, boolean remote, int exploder, double x, double y, double z, float size);
+    static native double[] nExplosionHit(int dim, boolean remote, int exploder, double x, double y, double z, float size, int[] ids);
+    static native void nExplosionDestroy(int dim, boolean remote, int exploder, double x, double y, double z, float size,
+                                         boolean fire, boolean terrain, boolean particles, int[] xyz);
+    /** a mod's own Explosion (net.minecraft.world.Explosion): doExplosionA's rays, x y z each */
+    public static int[] explosionBlocks(net.minecraft.world.World w, net.minecraft.entity.Entity exploder, double x, double y, double z, float size) {
+        return on(w) ? nExplosionBlocks(w.sc_dim, w.isRemote, idOf(exploder), x, y, z, size) : null;
+    }
+    /** the ids of the entities in its box */
+    public static int[] explosionVictims(net.minecraft.world.World w, net.minecraft.entity.Entity exploder, double x, double y, double z, float size) {
+        return on(w) ? nExplosionVictims(w.sc_dim, w.isRemote, idOf(exploder), x, y, z, size) : null;
+    }
+    /** those entities hurt and pushed: {player id, knockback x, y, z} each */
+    public static double[] explosionHit(net.minecraft.world.World w, net.minecraft.entity.Entity exploder, double x, double y, double z, float size, int[] ids) {
+        return on(w) ? nExplosionHit(w.sc_dim, w.isRemote, idOf(exploder), x, y, z, size, ids) : null;
+    }
+    /** doExplosionB over the list */
+    public static void explosionDestroy(net.minecraft.world.World w, net.minecraft.entity.Entity exploder, double x, double y, double z, float size,
+                                        boolean fire, boolean terrain, boolean particles, int[] xyz) {
+        if (on(w)) nExplosionDestroy(w.sc_dim, w.isRemote, idOf(exploder), x, y, z, size, fire, terrain, particles, xyz);
+    }
+
+    static native String nServerAddress();
+    /** the multiplayer server the client is connected to, "host:port"; null in single player */
+    public static String serverAddress() { return wired ? nServerAddress() : null; }
+
+    static native byte[] nEntityNbt(int dim, int id);
+    static native boolean nEntityNbtSet(int dim, int id, byte[] nbt);
+    /** Entity.writeToNBT of an engine entity on the server (no "id"); null when the engine has none for it */
+    public static net.minecraft.nbt.NBTTagCompound entityNbt(net.minecraft.entity.Entity e) {
+        if (!on(e) || e.world.isRemote) return null;
+        byte[] b = nEntityNbt(e.world.sc_dim, e.sc_id);
+        return b == null || b.length == 0 ? null : Tiles.nbt(b);
+    }
+    /** Entity.readFromNBT of an engine entity on the server */
+    public static boolean entityNbtSet(net.minecraft.entity.Entity e, net.minecraft.nbt.NBTTagCompound c) {
+        return on(e) && !e.world.isRemote && c != null && nEntityNbtSet(e.world.sc_dim, e.sc_id, Tiles.bytes(c));
+    }
+
+    static native void nParticleOp(int op, int dim, int x, int y, int z, int a, int b, int c);
+    /** the engine's vanilla particle effects on the client's world: 0 a block's destroy effects (a: state id), 1 its
+     *  hit effects (a: side), 2 a ParticleEmitter at an entity (a: its id, b: the type's id, c: the lifetime) */
+    public static void particleOp(int op, net.minecraft.world.World w, int x, int y, int z, int a, int b, int c) {
+        if (on(w) && w.isRemote) nParticleOp(op, w.sc_dim, x, y, z, a, b, c);
+    }
 
     /** IThreadListener.addScheduledTask: the engine calls a mod on the thread its task belongs to (the client's or
      *  the server's), so the task runs now, and the future is already done. */

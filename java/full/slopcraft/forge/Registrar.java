@@ -180,6 +180,9 @@ public final class Registrar {
                     case "E": LUA_MOB_BASE.put(f[1], f[2]); break;
                     case "S": LUA_SMELTING.add(f); break;
                     case "R": LUA_RECIPES.add(f); break;
+                    /* luareg: the Lua mods' potions, potion types, enchantments, biomes, professions and sounds, as
+                     * stand-ins at the engine's numbers (EngineThings) */
+                    case "P": case "T": case "N": case "G": case "V": case "U": luaEntry(f, add); break;
                     default: break;
                 }
             } catch (Throwable t) {
@@ -199,6 +202,29 @@ public final class Registrar {
         if (nb + ni + blocked > 0)
             Host.log(0, "forge: the Lua mods' " + nb + " block(s) and " + ni + " item(s) are in Forge's registries at their engine ids"
                         + (blocked > 0 ? " (" + blocked + " more id(s) reserved)" : "") + "; " + ores.size() + " ore name(s) shared");
+    }
+
+    /** luareg: one of the Lua mods' other registry entries (src/mods_reg.c), "P\tid\tname" and the like, into Forge's
+     *  registry of its kind at the engine's number */
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void luaEntry(String[] f, java.lang.reflect.Method add) throws Exception {
+        int id = Integer.parseInt(f[1]);
+        ResourceLocation rl = new ResourceLocation(f[2]);
+        net.minecraftforge.registries.IForgeRegistry reg;
+        IForgeRegistryEntry.Impl entry;
+        switch (f[0]) {
+            case "P": reg = ForgeRegistries.POTIONS; entry = new EngineThings.LuaPotion("effect." + rl.getNamespace() + "." + rl.getPath()); break;
+            case "T": reg = ForgeRegistries.POTION_TYPES; entry = new EngineThings.LuaPotionType(rl.getPath()); break;
+            case "N": reg = ForgeRegistries.ENCHANTMENTS; entry = new EngineThings.LuaEnchantment(rl.getNamespace() + "." + rl.getPath()); break;
+            case "G": reg = ForgeRegistries.BIOMES; entry = new EngineThings.LuaBiome(rl.getPath()); break;
+            case "V": reg = ForgeRegistries.VILLAGER_PROFESSIONS; entry = new EngineThings.LuaProfession(rl.toString()); break;
+            case "U": reg = ForgeRegistries.SOUND_EVENTS; entry = new EngineThings.LuaSound(rl); break;
+            default: return;
+        }
+        if (reg.containsKey(rl) || add == null) return;
+        if (entry.getRegistryName() == null) EngineThings.name(entry, rl);
+        int got = (Integer) add.invoke(reg, id, entry, rl.getNamespace());
+        if (got != id) Host.log(1, "forge: the Lua mods' " + rl + " (id " + id + ") took id " + got + " in Forge's registry");
     }
 
     // ------------------------------------------------------------------ the ore dictionary, one for both front ends
@@ -317,6 +343,17 @@ public final class Registrar {
             });
     }
 
+    private static boolean glDone;
+
+    /** Minecraft.init's OpenGlHelper.initializeTextures, before FML loads the mods as in Forge: its flags (vertex
+     *  buffers, framebuffers, shaders) and texture units from the engine's GL context, on the game's thread once the
+     *  context is there (else after the resources: fireRegistryEvents) */
+    public static void initGl() {
+        if (glDone || !slopcraft.forge.client.GLBridge.init()) return;
+        glDone = true;
+        net.minecraft.client.renderer.OpenGlHelper.initializeTextures();
+    }
+
     /** Forge's Loader order: every registry but the recipes before init, the recipes after the resources. */
     public static void fireRegistryEvents(boolean afterResources) {
         try {
@@ -327,9 +364,13 @@ public final class Registrar {
                 push();
             } else {
                 Recipes.loadJson();
-                // Minecraft.init's OpenGlHelper.initializeTextures: the engine's window - its GL context - exists now
-                try { net.minecraft.client.renderer.OpenGlHelper.initializeTextures(); }
-                catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
+                // Minecraft.init's OpenGlHelper.initializeTextures, if the GL context was not there to ask before the
+                // mods' pre-initialisation (initGl)
+                if (!glDone) {
+                    glDone = true;
+                    try { net.minecraft.client.renderer.OpenGlHelper.initializeTextures(); }
+                    catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
+                }
                 fireGameDataEvents(rl -> rl.equals(GameData.RECIPES));
                 Recipes.registerLua(LUA_RECIPES);
                 Recipes.report();
@@ -500,9 +541,14 @@ public final class Registrar {
         for (Item it : ForgeRegistries.ITEMS.getValuesCollection())
             if (it.getRegistryName() != null && !it.getRegistryName().getNamespace().equals("minecraft") && !EngineThings.isProxy(it))
                 tabName(it.getCreativeTab(), it.getRegistryName().getNamespace(), tabs);
-        for (Map.Entry<CreativeTabs, String> t : tabs.entrySet()) {
+        // in CreativeTabs' own order (the index each tab got when it was made), as vanilla's menu lists them: the
+        // map is an identity map, whose order is the tabs' hash codes and so different on every run
+        List<Map.Entry<CreativeTabs, String>> ordered = new ArrayList<>(tabs.entrySet());
+        ordered.sort(java.util.Comparator.comparingInt(e -> e.getKey().getIndex()));
+        for (Map.Entry<CreativeTabs, String> t : ordered) {
             ItemStack icon = ItemStack.EMPTY;
             try { icon = t.getKey().getIcon(); } catch (Throwable ignored) { /* an icon that needs the game running */ }
+            if (icon == null) icon = ItemStack.EMPTY;   // getTabIconItem answered null: the mod sets its icon later (Underground Biomes, in init)
             String iconName = icon.isEmpty() || icon.getItem().getRegistryName() == null ? "" : icon.getItem().getRegistryName().toString();
             if (PUSHED.add("tab:" + t.getKey().getTabLabel()))
                 NativeBridge.addCreativeTab(t.getValue(), tabId(t.getKey()), t.getKey().getTabLabel(), iconName);
@@ -618,7 +664,7 @@ public final class Registrar {
         }
         for (net.minecraft.world.biome.Biome b : ForgeRegistries.BIOMES.getValuesCollection()) {
             ResourceLocation rl = b.getRegistryName();
-            if (rl == null || rl.getNamespace().equals("minecraft") || !PUSHED.add("biome:" + rl)) continue;
+            if (rl == null || rl.getNamespace().equals("minecraft") || EngineThings.isProxy(b) || !PUSHED.add("biome:" + rl)) continue;
             pushBiome(b);
         }
         for (Map.Entry<Integer, DimensionType> d : DIMENSIONS.entrySet()) {

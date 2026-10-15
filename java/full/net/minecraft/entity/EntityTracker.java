@@ -20,4 +20,28 @@ public class EntityTracker {
     public java.util.Set<? extends net.minecraft.entity.player.EntityPlayer> getTrackingPlayers(Entity entity) {
         return slopcraft.forge.Sim.trackingPlayers(entity);
     }
+
+    /* ---- [fgmisc] */
+    /** vanilla's set of the entries (private there; mods widen it): the engine's tracked entities, a view of each made
+     *  as the set is walked */
+    private final java.util.Set<EntityTrackerEntry> entries = new java.util.AbstractSet<EntityTrackerEntry>() {
+        @Override public java.util.Iterator<EntityTrackerEntry> iterator() {
+            java.util.List<EntityTrackerEntry> out = new java.util.ArrayList<>();
+            int[] ids = slopcraft.forge.Fml.tracker(0, world.provider.getDimension(), 0, 0);
+            for (int i = 0; ids != null && i < ids.length; i++) {
+                Entity e = slopcraft.forge.Peers.view(world, ids[i]);
+                if (e != null) out.add(new EntityTrackerEntry(e, 0, 0, 0, false));
+            }
+            return java.util.Collections.unmodifiableList(out).iterator();
+        }
+        @Override public int size() {
+            int[] ids = slopcraft.forge.Fml.tracker(0, world.provider.getDimension(), 0, 0);
+            return ids == null ? 0 : ids.length;
+        }
+    };
+    /** vanilla's: what stands in a chunk just sent to the player starts being tracked by them, with its leads and
+     *  passengers (server_track.c sv_track_chunk_sent) */
+    public void sendLeashedEntitiesInChunk(net.minecraft.entity.player.EntityPlayerMP player, net.minecraft.world.chunk.Chunk chunkIn) {
+        if (player != null && chunkIn != null) slopcraft.forge.Fml.leashedInChunk(world.provider.getDimension(), player.getEntityId(), chunkIn.x, chunkIn.z);
+    }
 }

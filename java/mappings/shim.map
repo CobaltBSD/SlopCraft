@@ -24,6 +24,71 @@ F net/minecraft/util/math/Vec3i NULL_VECTOR field_177959_e
 F net/minecraft/util/math/Vec3i x field_177962_a
 F net/minecraft/util/math/Vec3i y field_177960_b
 F net/minecraft/util/math/Vec3i z field_177961_c
+F net/minecraft/util/text/Style ROOT field_150250_j
+F net/minecraft/util/text/Style bold field_150248_c
+F net/minecraft/util/text/Style clickEvent field_150251_h
+F net/minecraft/util/text/Style color field_150247_b
+F net/minecraft/util/text/Style hoverEvent field_150252_i
+F net/minecraft/util/text/Style insertion field_179990_j
+F net/minecraft/util/text/Style italic field_150245_d
+F net/minecraft/util/text/Style obfuscated field_150244_g
+F net/minecraft/util/text/Style parentStyle field_150249_a
+F net/minecraft/util/text/Style strikethrough field_150243_f
+F net/minecraft/util/text/Style underlined field_150246_e
+F net/minecraft/util/text/TextComponentBase siblings field_150264_a
+F net/minecraft/util/text/TextComponentBase style field_150263_b
+F net/minecraft/util/text/TextComponentString text field_150267_b
+F net/minecraft/util/text/TextComponentTranslation formatArgs field_150277_e
+F net/minecraft/util/text/TextComponentTranslation key field_150276_d
+F net/minecraft/util/text/TextFormatting $VALUES $VALUES
+F net/minecraft/util/text/TextFormatting AQUA AQUA
+F net/minecraft/util/text/TextFormatting BLACK BLACK
+F net/minecraft/util/text/TextFormatting BLUE BLUE
+F net/minecraft/util/text/TextFormatting BOLD BOLD
+F net/minecraft/util/text/TextFormatting DARK_AQUA DARK_AQUA
+F net/minecraft/util/text/TextFormatting DARK_BLUE DARK_BLUE
+F net/minecraft/util/text/TextFormatting DARK_GRAY DARK_GRAY
+F net/minecraft/util/text/TextFormatting DARK_GREEN DARK_GREEN
+F net/minecraft/util/text/TextFormatting DARK_PURPLE DARK_PURPLE
+F net/minecraft/util/text/TextFormatting DARK_RED DARK_RED
+F net/minecraft/util/text/TextFormatting FORMATTING_CODE_PATTERN field_96330_y
+F net/minecraft/util/text/TextFormatting GOLD GOLD
+F net/minecraft/util/text/TextFormatting GRAY GRAY
+F net/minecraft/util/text/TextFormatting GREEN GREEN
+F net/minecraft/util/text/TextFormatting ITALIC ITALIC
+F net/minecraft/util/text/TextFormatting LIGHT_PURPLE LIGHT_PURPLE
+F net/minecraft/util/text/TextFormatting OBFUSCATED OBFUSCATED
+F net/minecraft/util/text/TextFormatting RED RED
+F net/minecraft/util/text/TextFormatting RESET RESET
+F net/minecraft/util/text/TextFormatting STRIKETHROUGH STRIKETHROUGH
+F net/minecraft/util/text/TextFormatting UNDERLINE UNDERLINE
+F net/minecraft/util/text/TextFormatting WHITE WHITE
+F net/minecraft/util/text/TextFormatting YELLOW YELLOW
+F net/minecraft/util/text/TextFormatting colorIndex field_175747_C
+F net/minecraft/util/text/TextFormatting controlString field_96304_B
+F net/minecraft/util/text/TextFormatting fancyStyling field_96303_A
+F net/minecraft/util/text/TextFormatting formattingCode field_96329_z
+F net/minecraft/util/text/TextFormatting name field_175748_y
+F net/minecraft/util/text/event/ClickEvent action field_150671_a
+F net/minecraft/util/text/event/ClickEvent value field_150670_b
+F net/minecraft/util/text/event/ClickEvent$Action $VALUES $VALUES
+F net/minecraft/util/text/event/ClickEvent$Action CHANGE_PAGE CHANGE_PAGE
+F net/minecraft/util/text/event/ClickEvent$Action OPEN_FILE OPEN_FILE
+F net/minecraft/util/text/event/ClickEvent$Action OPEN_URL OPEN_URL
+F net/minecraft/util/text/event/ClickEvent$Action RUN_COMMAND RUN_COMMAND
+F net/minecraft/util/text/event/ClickEvent$Action SUGGEST_COMMAND SUGGEST_COMMAND
+F net/minecraft/util/text/event/ClickEvent$Action allowedInChat field_150676_f
+F net/minecraft/util/text/event/ClickEvent$Action canonicalName field_150677_g
+F net/minecraft/util/text/event/HoverEvent action field_150704_a
+F net/minecraft/util/text/event/HoverEvent value field_150703_b
+F net/minecraft/util/text/event/HoverEvent$Action $VALUES $VALUES
+F net/minecraft/util/text/event/HoverEvent$Action SHOW_ENTITY SHOW_ENTITY
+F net/minecraft/util/text/event/HoverEvent$Action SHOW_ITEM SHOW_ITEM
+F net/minecraft/util/text/event/HoverEvent$Action SHOW_TEXT SHOW_TEXT
+F net/minecraft/util/text/event/HoverEvent$Action allowedInChat field_150691_e
+F net/minecraft/util/text/event/HoverEvent$Action canonicalName field_150688_f
+M net/minecraft/client/resources/I18n format (Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String; func_135052_a
+M net/minecraft/client/resources/I18n hasKey (Ljava/lang/String;)Z func_188566_a
 M net/minecraft/item/ItemStack getCount ()I func_190916_E
 M net/minecraft/item/ItemStack getMetadata ()I func_77960_j
 M net/minecraft/item/ItemStack getTagCompound ()Lnet/minecraft/nbt/NBTTagCompound; func_77978_p
@@ -315,3 +380,97 @@ M net/minecraft/util/math/Vec3i getY ()I func_177956_o
 M net/minecraft/util/math/Vec3i getZ ()I func_177952_p
 M net/minecraft/util/math/Vec3i hashCode ()I hashCode
 M net/minecraft/util/math/Vec3i toString ()Ljava/lang/String; toString
+M net/minecraft/util/text/ITextComponent appendSibling (Lnet/minecraft/util/text/ITextComponent;)Lnet/minecraft/util/text/ITextComponent; func_150257_a
+M net/minecraft/util/text/ITextComponent appendText (Ljava/lang/String;)Lnet/minecraft/util/text/ITextComponent; func_150258_a
+M net/minecraft/util/text/ITextComponent createCopy ()Lnet/minecraft/util/text/ITextComponent; func_150259_f
+M net/minecraft/util/text/ITextComponent getFormattedText ()Ljava/lang/String; func_150254_d
+M net/minecraft/util/text/ITextComponent getSiblings ()Ljava/util/List; func_150253_a
+M net/minecraft/util/text/ITextComponent getStyle ()Lnet/minecraft/util/text/Style; func_150256_b
+M net/minecraft/util/text/ITextComponent getUnformattedComponentText ()Ljava/lang/String; func_150261_e
+M net/minecraft/util/text/ITextComponent getUnformattedText ()Ljava/lang/String; func_150260_c
+M net/minecraft/util/text/ITextComponent setStyle (Lnet/minecraft/util/text/Style;)Lnet/minecraft/util/text/ITextComponent; func_150255_a
+M net/minecraft/util/text/ITextComponent$Serializer componentToJson (Lnet/minecraft/util/text/ITextComponent;)Ljava/lang/String; func_150696_a
+M net/minecraft/util/text/ITextComponent$Serializer jsonToComponent (Ljava/lang/String;)Lnet/minecraft/util/text/ITextComponent; func_150699_a
+M net/minecraft/util/text/Style createDeepCopy ()Lnet/minecraft/util/text/Style; func_150206_m
+M net/minecraft/util/text/Style createShallowCopy ()Lnet/minecraft/util/text/Style; func_150232_l
+M net/minecraft/util/text/Style getBold ()Z func_150223_b
+M net/minecraft/util/text/Style getClickEvent ()Lnet/minecraft/util/text/event/ClickEvent; func_150235_h
+M net/minecraft/util/text/Style getColor ()Lnet/minecraft/util/text/TextFormatting; func_150215_a
+M net/minecraft/util/text/Style getFormattingCode ()Ljava/lang/String; func_150218_j
+M net/minecraft/util/text/Style getHoverEvent ()Lnet/minecraft/util/text/event/HoverEvent; func_150210_i
+M net/minecraft/util/text/Style getInsertion ()Ljava/lang/String; func_179986_j
+M net/minecraft/util/text/Style getItalic ()Z func_150242_c
+M net/minecraft/util/text/Style getObfuscated ()Z func_150233_f
+M net/minecraft/util/text/Style getParent ()Lnet/minecraft/util/text/Style; func_150224_n
+M net/minecraft/util/text/Style getStrikethrough ()Z func_150236_d
+M net/minecraft/util/text/Style getUnderlined ()Z func_150234_e
+M net/minecraft/util/text/Style isEmpty ()Z func_150229_g
+M net/minecraft/util/text/Style setBold (Ljava/lang/Boolean;)Lnet/minecraft/util/text/Style; func_150227_a
+M net/minecraft/util/text/Style setClickEvent (Lnet/minecraft/util/text/event/ClickEvent;)Lnet/minecraft/util/text/Style; func_150241_a
+M net/minecraft/util/text/Style setColor (Lnet/minecraft/util/text/TextFormatting;)Lnet/minecraft/util/text/Style; func_150238_a
+M net/minecraft/util/text/Style setHoverEvent (Lnet/minecraft/util/text/event/HoverEvent;)Lnet/minecraft/util/text/Style; func_150209_a
+M net/minecraft/util/text/Style setInsertion (Ljava/lang/String;)Lnet/minecraft/util/text/Style; func_179989_a
+M net/minecraft/util/text/Style setItalic (Ljava/lang/Boolean;)Lnet/minecraft/util/text/Style; func_150217_b
+M net/minecraft/util/text/Style setObfuscated (Ljava/lang/Boolean;)Lnet/minecraft/util/text/Style; func_150237_e
+M net/minecraft/util/text/Style setParentStyle (Lnet/minecraft/util/text/Style;)Lnet/minecraft/util/text/Style; func_150221_a
+M net/minecraft/util/text/Style setStrikethrough (Ljava/lang/Boolean;)Lnet/minecraft/util/text/Style; func_150225_c
+M net/minecraft/util/text/Style setUnderlined (Ljava/lang/Boolean;)Lnet/minecraft/util/text/Style; func_150228_d
+M net/minecraft/util/text/Style$1 getBold ()Z func_150223_b
+M net/minecraft/util/text/Style$1 getClickEvent ()Lnet/minecraft/util/text/event/ClickEvent; func_150235_h
+M net/minecraft/util/text/Style$1 getColor ()Lnet/minecraft/util/text/TextFormatting; func_150215_a
+M net/minecraft/util/text/Style$1 getHoverEvent ()Lnet/minecraft/util/text/event/HoverEvent; func_150210_i
+M net/minecraft/util/text/Style$1 getInsertion ()Ljava/lang/String; func_179986_j
+M net/minecraft/util/text/Style$1 getItalic ()Z func_150242_c
+M net/minecraft/util/text/Style$1 getObfuscated ()Z func_150233_f
+M net/minecraft/util/text/Style$1 getStrikethrough ()Z func_150236_d
+M net/minecraft/util/text/Style$1 getUnderlined ()Z func_150234_e
+M net/minecraft/util/text/TextComponentBase appendSibling (Lnet/minecraft/util/text/ITextComponent;)Lnet/minecraft/util/text/ITextComponent; func_150257_a
+M net/minecraft/util/text/TextComponentBase appendText (Ljava/lang/String;)Lnet/minecraft/util/text/ITextComponent; func_150258_a
+M net/minecraft/util/text/TextComponentBase createDeepCopyIterator (Ljava/lang/Iterable;)Ljava/util/Iterator; func_150262_a
+M net/minecraft/util/text/TextComponentBase equals (Ljava/lang/Object;)Z equals
+M net/minecraft/util/text/TextComponentBase getFormattedText ()Ljava/lang/String; func_150254_d
+M net/minecraft/util/text/TextComponentBase getSiblings ()Ljava/util/List; func_150253_a
+M net/minecraft/util/text/TextComponentBase getStyle ()Lnet/minecraft/util/text/Style; func_150256_b
+M net/minecraft/util/text/TextComponentBase getUnformattedText ()Ljava/lang/String; func_150260_c
+M net/minecraft/util/text/TextComponentBase hashCode ()I hashCode
+M net/minecraft/util/text/TextComponentBase iterator ()Ljava/util/Iterator; iterator
+M net/minecraft/util/text/TextComponentBase setStyle (Lnet/minecraft/util/text/Style;)Lnet/minecraft/util/text/ITextComponent; func_150255_a
+M net/minecraft/util/text/TextComponentBase toString ()Ljava/lang/String; toString
+M net/minecraft/util/text/TextComponentString createCopy ()Lnet/minecraft/util/text/ITextComponent; func_150259_f
+M net/minecraft/util/text/TextComponentString createCopy ()Lnet/minecraft/util/text/TextComponentString; func_150259_f
+M net/minecraft/util/text/TextComponentString equals (Ljava/lang/Object;)Z equals
+M net/minecraft/util/text/TextComponentString getText ()Ljava/lang/String; func_150265_g
+M net/minecraft/util/text/TextComponentString getUnformattedComponentText ()Ljava/lang/String; func_150261_e
+M net/minecraft/util/text/TextComponentString toString ()Ljava/lang/String; toString
+M net/minecraft/util/text/TextComponentTranslation createCopy ()Lnet/minecraft/util/text/ITextComponent; func_150259_f
+M net/minecraft/util/text/TextComponentTranslation createCopy ()Lnet/minecraft/util/text/TextComponentTranslation; func_150259_f
+M net/minecraft/util/text/TextComponentTranslation equals (Ljava/lang/Object;)Z equals
+M net/minecraft/util/text/TextComponentTranslation getFormatArgs ()[Ljava/lang/Object; func_150271_j
+M net/minecraft/util/text/TextComponentTranslation getKey ()Ljava/lang/String; func_150268_i
+M net/minecraft/util/text/TextComponentTranslation getUnformattedComponentText ()Ljava/lang/String; func_150261_e
+M net/minecraft/util/text/TextComponentTranslation hashCode ()I hashCode
+M net/minecraft/util/text/TextComponentTranslation initializeFromFormat (Ljava/lang/String;)V func_150269_b
+M net/minecraft/util/text/TextComponentTranslation setStyle (Lnet/minecraft/util/text/Style;)Lnet/minecraft/util/text/ITextComponent; func_150255_a
+M net/minecraft/util/text/TextComponentTranslation toString ()Ljava/lang/String; toString
+M net/minecraft/util/text/TextFormatting fromColorIndex (I)Lnet/minecraft/util/text/TextFormatting; func_175744_a
+M net/minecraft/util/text/TextFormatting getColorIndex ()I func_175746_b
+M net/minecraft/util/text/TextFormatting getFriendlyName ()Ljava/lang/String; func_96297_d
+M net/minecraft/util/text/TextFormatting getTextWithoutFormattingCodes (Ljava/lang/String;)Ljava/lang/String; func_110646_a
+M net/minecraft/util/text/TextFormatting getValidValues (ZZ)Ljava/util/Collection; func_96296_a
+M net/minecraft/util/text/TextFormatting getValueByName (Ljava/lang/String;)Lnet/minecraft/util/text/TextFormatting; func_96300_b
+M net/minecraft/util/text/TextFormatting isColor ()Z func_96302_c
+M net/minecraft/util/text/TextFormatting isFancyStyling ()Z func_96301_b
+M net/minecraft/util/text/TextFormatting toString ()Ljava/lang/String; toString
+M net/minecraft/util/text/TextFormatting values ()[Lnet/minecraft/util/text/TextFormatting; values
+M net/minecraft/util/text/event/ClickEvent getAction ()Lnet/minecraft/util/text/event/ClickEvent$Action; func_150669_a
+M net/minecraft/util/text/event/ClickEvent getValue ()Ljava/lang/String; func_150668_b
+M net/minecraft/util/text/event/ClickEvent$Action getCanonicalName ()Ljava/lang/String; func_150673_b
+M net/minecraft/util/text/event/ClickEvent$Action getValueByCanonicalName (Ljava/lang/String;)Lnet/minecraft/util/text/event/ClickEvent$Action; func_150672_a
+M net/minecraft/util/text/event/ClickEvent$Action shouldAllowInChat ()Z func_150674_a
+M net/minecraft/util/text/event/ClickEvent$Action values ()[Lnet/minecraft/util/text/event/ClickEvent$Action; values
+M net/minecraft/util/text/event/HoverEvent getAction ()Lnet/minecraft/util/text/event/HoverEvent$Action; func_150701_a
+M net/minecraft/util/text/event/HoverEvent getValue ()Lnet/minecraft/util/text/ITextComponent; func_150702_b
+M net/minecraft/util/text/event/HoverEvent$Action getCanonicalName ()Ljava/lang/String; func_150685_b
+M net/minecraft/util/text/event/HoverEvent$Action getValueByCanonicalName (Ljava/lang/String;)Lnet/minecraft/util/text/event/HoverEvent$Action; func_150684_a
+M net/minecraft/util/text/event/HoverEvent$Action shouldAllowInChat ()Z func_150686_a
+M net/minecraft/util/text/event/HoverEvent$Action values ()[Lnet/minecraft/util/text/event/HoverEvent$Action; values

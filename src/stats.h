@@ -17,11 +17,19 @@ void stat_add(Player *p, const char *name, int amount);   /* p may be NULL (= lo
 void stat_add_damage(Player *p, const char *name, float amount);   /* "stat.damageDealt" / "stat.damageTaken", x10 rounded */
 void stat_set(const char *name, int value);
 int  stat_get(const char *name);
+/* the same for one player's own table (EntityPlayerMP.getStatFile / takeStat; p NULL = the local player) */
+void stat_set_player(Player *p, const char *name, int value);   /* StatisticsManager.unlockAchievement */
+void stat_take(Player *p, const char *name);                    /* EntityPlayerMP.takeStat: 0, and the scores */
+int  stat_get_player(Player *p, const char *name);              /* StatisticsManager.readStat */
 void stats_reset(void);
 int  stats_count(void);                                  /* non-zero entries */
 
 /* helpers building the per item / block / entity names */
 void stat_add_item(Player *p, const char *prefix, int item_id, int amount);   /* prefix "stat.useItem." etc */
+/* EntityPlayer.addStat(StatList.getObjectUseStats(item)), at the points vanilla calls it: ItemStack.onItemUse on
+ * SUCCESS, and inside the item classes that count their own use (ItemBow, ItemFood, ItemBucket ...). Nothing for an
+ * entity that is not a player, nor on a client's world (EntityPlayerSP.addStat ignores item stats). */
+void stat_use_item(Entity *e, int item_id);
 void stat_add_mined(Player *p, BState state);                                   /* stat.mineBlock (similar blocks merged) */
 void stat_add_entity(Player *p, const char *prefix, const Entity *e);          /* "stat.killEntity." / "stat.entityKilledBy." */
 int  stat_item_name(const char *prefix, int item_id, char *out, int n);         /* 0 if the item has no stat */

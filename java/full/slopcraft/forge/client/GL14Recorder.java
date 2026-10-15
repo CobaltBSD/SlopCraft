@@ -13,27 +13,40 @@ package slopcraft.forge.client;
 public final class GL14Recorder {
     private GL14Recorder() {}
 
-    /* ---- immediate mode, as one Tessellator draw */
-    private static float u, v;
+    /* ---- immediate mode, as one Tessellator draw: each vertex with the coordinate, colour and normal current then */
+    private static float u, v, r = 1.0F, g = 1.0F, b = 1.0F, a = 1.0F, nx, ny, nz = 1.0F;
+    private static boolean colored;
     private static boolean drawing;
 
     private static void begin(int mode) {
         if (drawing) end();
-        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX);
+        float[] c = net.minecraft.client.renderer.GlStateManager.sc_currentColor(), n = net.minecraft.client.renderer.GlStateManager.sc_currentNormal();
+        r = c[0]; g = c[1]; b = c[2]; a = c[3]; nx = n[0]; ny = n[1]; nz = n[2];
+        colored = false;
+        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
         drawing = true;
     }
 
     private static void vertex(float x, float y, float z) {
-        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).endVertex();
+        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).color(r, g, b, a).normal(nx, ny, nz).endVertex();
     }
 
     private static void end() {
         if (!drawing) return;
         drawing = false;
         net.minecraft.client.renderer.Tessellator.getInstance().draw();
+        if (colored) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a);    // the last glColor is the current colour after glEnd
     }
 
-    private static void color(float r, float g, float b, float a) { if (!drawing) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a); }
+    private static void color(float cr, float cg, float cb, float ca) {
+        if (drawing) { r = cr; g = cg; b = cb; a = ca; colored = true; }
+        else net.minecraft.client.renderer.GlStateManager.color(cr, cg, cb, ca);
+    }
+
+    private static void normal(float x, float y, float z) {
+        if (drawing) { nx = x; ny = y; nz = z; }
+        else net.minecraft.client.renderer.GlStateManager.glNormal3f(x, y, z);
+    }
 
     public static void glBlendEquation(int p0) { slopcraft.forge.client.Draw.blendEquation(p0); }
     public static void glBlendColor(float p0, float p1, float p2, float p3) { slopcraft.forge.client.Draw.blendColor(p0, p1, p2, p3); }

@@ -8,11 +8,43 @@ weather, game rules, dimensions, and the local player's life cycle.
 
 Chunks live in a hash table keyed by chunk coordinates (\src{world.c}). A chunk is loaded from its region file if
 present, generated otherwise, then populated once all the neighbours population needs are present --- vanilla's
-rule. Chunks far from the player are unloaded every second and saved on the way out if they changed or hold entities.
+rule.
 
-The radius the integrated server keeps loaded is the render distance clamped to 3--32 chunks, as
-\java{PlayerChunkMap.setPlayerViewRadius} clamps it; chunks are unloaded two chunks beyond that. At a render
-distance of 2 the world around the player therefore still loads, and its entities still tick, three chunks out.
+Which chunks stay loaded is \java{ChunkProviderServer}'s rule (\src{world.c}, ``unloading chunks''). Nothing unloads a
+chunk but the server's world tick, which saves and unloads up to 100 chunks a tick from its drop queue
+(\java{droppedChunks}), in that queue's order, and none while saving is off (\texttt{/save-off}). A chunk joins the
+queue when the last player watching it leaves (\java{PlayerChunkMap.removeEntry}); at every save for each loaded chunk
+no player watches (\java{WorldServer.saveAllChunks}: the autosave every 900 ticks, the pause, \texttt{/save-all}); and
+every tick for every chunk of the Nether, the End or a mod's dimension nobody can respawn in, once nobody is in it
+(\java{PlayerChunkMap.tick}'s \java{queueUnloadAll}). Any read or write of the chunk before the drop takes it off the
+queue again, as \java{getLoadedChunk} does; asking whether it is loaded does not. The queue is a
+\java{java.util.HashSet<Long>} in vanilla and its order decides which of more than 100 chunks go first, so its order is
+Java~8's own here, red-black tree bins and all, fed in \java{loadedChunks}' order (fastutil's
+\java{Long2ObjectOpenHashMap}); both were checked against the Java classes operation for operation. A chunk is saved as
+it unloads whether or not it changed, as \java{saveChunkData} does --- which keeps the \texttt{InhabitedTime} its
+watchers added (\java{PlayerChunkMapEntry.updateChunkInhabitedTime}: every 8000 ticks and when the last watcher
+leaves), and with it the regional difficulty.
+
+The overworld's \emph{spawn chunks} --- those whose centre is within 128 blocks of the spawn point on both axes
+(\java{World.isSpawnChunk}) --- never join the queue (\java{WorldProviderSurface.canDropChunk}): once loaded they stay.
+Their scheduled block ticks, tile entities and entities run whenever a player is anywhere in the overworld, which is
+what spawn-chunk farms are built on; like every chunk's, their random ticks need a player within 128 blocks, and the
+entities and tile entities of a world nobody has been in for 300 ticks stand still (\java{WorldServer.updateEntities};
+under Forge, not while the world has forced chunks).
+
+\paragraph{The spawn area.} Both servers load the overworld's spawn area before anybody can join, as
+\java{MinecraftServer.initialWorldChunkLoad} does once all three worlds are open: the $25 \times 25$ chunks within 192
+blocks of the spawn point, the $x$ offsets outside and the $z$ offsets inside, each loaded or generated and populated in
+that order. The log says ``Preparing start region for level 0'', then ``Preparing spawn area: $N$\%'' (the chunks begun
+out of 625) whenever more than a second has passed since the loop started or since the last such line; the integrated
+server's loading screen says ``Building terrain'' (\texttt{menu.generatingTerrain}) meanwhile, redrawn every 200\,ms. The
+terrain workers are told the chunks a few dozen ahead (\src{gen\_pool.c}); the order they are loaded and populated in
+is the loop's. Those of the area's chunks outside the spawn chunks leave at the first save that finds no player
+watching them.
+
+The radius the integrated server sends a player is the render distance clamped to 3--32 chunks, as
+\java{PlayerChunkMap.setPlayerViewRadius} clamps it. At a render distance of 2 the world around the player therefore
+still loads, and its entities still tick, three chunks out.
 
 \section{Time and the tick}
 
@@ -112,7 +144,8 @@ blocks inside the destination's border. The client draws the border as \java{Ren
 The Nether and the End are separate \texttt{World} objects with their own region directories (\texttt{DIM-1},
 \texttt{DIM1}), as in vanilla. Nether portals are lit, validated and linked by a port of \java{Teleporter}: an
 existing portal within 128 blocks is reused, otherwise one is built, with the Nether's 1:8 coordinate scale. Entering
-the End places the obsidian platform; leaving it through the exit portal returns the player to their spawn point.
+the End places the obsidian platform; leaving it through the exit portal takes the player out of the End's world at
+once and, after the credits (Chapter~\ref{ch:gui}), returns it to its spawn point with its inventory.
 
 A player standing in a Nether portal travels after \java{getMaxInPortalTime} ticks in it (80, or 1 with damage
 disabled) whether or not it moves. What keeps it ``in'' the portal every tick is the server's own move of its

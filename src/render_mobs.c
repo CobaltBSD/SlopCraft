@@ -12,6 +12,9 @@
 #include "model.h"
 #include "blocks_internal.h"
 #include "mods.h"   /* ModEntityDef: types only, reached through the hooks below */
+#include "render_shader.h"
+#include "assets.h"
+#include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -29,6 +32,9 @@ void render_tile_skull(float x, float y, float z, int facing, float rotation, in
 
 RenderMgr g_rm;
 
+static void outline_mode(int on, uint32_t color);   /* GlStateManager.enableOutlineMode (below) */
+static uint32_t team_color(Entity *e);              /* Render.getTeamColor */
+
 /* ------------------------------------------------------------------ state helpers */
 void rm_color(float r, float g, float b, float a) {
     if (g_rm.overlay_active < 0) return;   /* inside the overlay pass the overlay colour wins */
@@ -36,10 +42,41 @@ void rm_color(float r, float g, float b, float a) {
 }
 
 void rm_set_light_packed(int packed) {
+    g_rm.light_packed = packed;
+    if (g_rm.lm_unit) {
+        /* OpenGlHelper.setLightmapTextureCoords: unit 1 multiplies after GL lighting, as in vanilla */
+        chunks_lightmap_coords(packed);
+        g_rm.light[0] = g_rm.light[1] = g_rm.light[2] = 1.0f;
+        return;
+    }
     uint32_t c = rw_lightmap_argb(packed);
     g_rm.light[0] = (float)(c >> 16 & 255) / 255.0f;
     g_rm.light[1] = (float)(c >> 8 & 255) / 255.0f;
     g_rm.light[2] = (float)(c & 255) / 255.0f;
+}
+
+void rm_lightmap_begin(void) {
+    g_rm.lm_unit = chunks_lightmap_tex();
+    if (g_rm.lm_unit) chunks_lightmap_bind(1);
+}
+
+void rm_lightmap_end(void) {
+    if (g_rm.lm_unit) chunks_lightmap_bind(0);
+    g_rm.lm_unit = 0;
+}
+
+void rm_light_rgb_at(World *w, int x, int y, int z, float rgb[3]) {
+    int packed = w ? world_get_combined_light(w, x, y, z, 0) : 0xF000F0;
+    if (g_rm.lm_unit) {
+        g_rm.light_packed = packed;
+        chunks_lightmap_coords(packed);
+        rgb[0] = rgb[1] = rgb[2] = 1.0f;
+        return;
+    }
+    uint32_t c = rw_lightmap_argb(packed);
+    rgb[0] = (float)(c >> 16 & 255) / 255.0f;
+    rgb[1] = (float)(c >> 8 & 255) / 255.0f;
+    rgb[2] = (float)(c & 255) / 255.0f;
 }
 
 void rm_fullbright(void) { rm_set_light_packed(0xF000F0); }
@@ -76,6 +113,11 @@ float rm_interp_rot(float f, float f2, float f3) {
     while (f4 < -180.0f) f4 += 360.0f;
     while (f4 >= 180.0f) f4 -= 360.0f;
     return f + f3 * f4;
+}
+
+int rm_main_hand_left(Entity *e) {
+    if (e->kind == ENT_PLAYER && e->player) return !g_options.main_hand_right;
+    return ent_int(e, "left_handed", 0);   /* another player's MAIN_HAND metadata, a mob's LeftHanded */
 }
 
 int rm_entity_light(Entity *e) {
@@ -180,8 +222,7 @@ void rm_render_item(Entity *holder, const ItemStack *st, int slot, int left) {
             render_item_stack_builtin(st, slot);
         }
     } else {
-        float br = (g_rm.light[0] + g_rm.light[1] + g_rm.light[2]) / 3.0f;
-        blockrender_item_model(m, st->id, st->damage, br);
+        blockrender_item_model_rgb(m, st->id, st->damage, g_rm.light);   /* the lightmap colour, or white + unit 1 */
         if (item_has_effect(st)) render_item_glint(m);
     }
     glPopMatrix();
@@ -199,14 +240,14 @@ int rm_stack_enchanted(const ItemStack *st) {
 
 void rm_enchant_glint(Entity *e, Model *m, float f, float f2, float partial, float f4, float f5, float f6, float scale) {
     float f8 = (float)e->ticksExisted + partial;
-    render_bind_glint_squared();                     /* render_glint.c: texel^2, see there */
     glEnable(GL_BLEND);
     glDepthFunc(GL_EQUAL);
     glDepthMask(GL_FALSE);
     for (int i = 0; i < 2; i++) {
         glDisable(GL_LIGHTING);
-        glBlendFunc(GL_ONE, GL_ONE);                 /* GL_SRC_COLOR, GL_ONE: squared texture times squared colour */
-        glColor4f(0.38f * 0.38f, 0.19f * 0.19f, 0.608f * 0.608f, 1.0f);
+        /* GL_SRC_COLOR, GL_ONE (or on OpenGL 1.1 the squared texture times the squared colour, render_glint.c) */
+        int sq = render_glint_begin();
+        glColor4f(sq ? 0.38f * 0.38f : 0.38f, sq ? 0.19f * 0.19f : 0.19f, sq ? 0.608f * 0.608f : 0.608f, 1.0f);
         glMatrixMode(GL_TEXTURE);
         glLoadIdentity();
         glScalef(0.33333334f, 0.33333334f, 0.33333334f);
@@ -331,7 +372,7 @@ void rl_apply_rotations_default(LivingRenderer *r, Entity *e, float f, float f2,
 }
 
 void rl_render_model_default(LivingRenderer *r, Entity *e, float f, float f2, float f3, float f4, float f5, float f6) {
-    if (e->invisible) {
+    if (e->invisible && !g_rm.outline) {   /* isVisible: !isInvisible() || renderOutlines */
         /* RenderLivingBase.renderModel: an invisible entity that is not invisible to the player (a scoreboard team
          * mate with seeFriendlyInvisibles, or any to a spectator) is drawn with the TRANSPARENT_MODEL profile
          * (commands agent) */
@@ -393,15 +434,23 @@ static int can_render_name_living(LivingRenderer *r, Entity *e) {
     return ent_int(e, "custom_name_visible", 0) || e == g_rm.pointed;
 }
 
+int  (*g_rm_render_event_hook)(Entity *e, int player, int phase, double x, double y, double z, float partial);
+void (*g_rm_layers_hook)(Entity *e, float limb_swing, float limb_amount, float partial, float age, float head_yaw,
+                         float head_pitch, float scale);
+int  (*g_rm_hand_hook)(int hand, float partial, float pitch, float swing, float equip, const ItemStack *stack);
+unsigned g_rm_player_layers = ~0u;
+
 void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
     (void)yaw;
     Model *m = r->model;
+    /* Forge's RenderLivingBase.doRender: RenderLivingEvent.Pre first, which a handler may cancel */
+    if (g_rm_render_event_hook && g_rm_render_event_hook(e, 0, 0, x, y, z, partial)) return;
     glPushMatrix();
     glDisable(GL_CULL_FACE);
     m->swing_progress = rl_swing_progress(e, partial);
     m->is_riding = ent_int(e, "riding", 0);
     m->is_child = ent_is_child(e);
-    if (m->is_biped) ((ModelBiped *)m)->main_hand_left = e->kind == ENT_PLAYER ? !g_options.main_hand_right : ent_int(e, "left_handed", 0);
+    if (m->is_biped) ((ModelBiped *)m)->main_hand_left = rm_main_hand_left(e);
     float f4 = rm_interp_rot(e->prevRenderYawOffset, e->renderYawOffset, partial);
     float f5 = rm_interp_rot(e->prevRotationYawHead, e->rotationYawHead, partial);
     float f6 = f5 - f4;
@@ -434,23 +483,51 @@ void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, fl
     model_living_anims(m, e, f10, f9, partial);
     model_set_angles(m, f10, f9, f3, f6, f7, f8, e);
     rm_color(1, 1, 1, 1);
+    /* RenderLivingBase.doRender: renderLayers is skipped for a spectator player */
+    int layers = !(e->kind == ENT_PLAYER && (e->player ? e->player->game_type == 3 : entity_is_spectator(e)));
+    /* UltraFPS "Entity Detail": beyond its distance the model alone - no armour, held items or other layers */
+    int lod_far = g_ultrafps && ultra_entity_lod_far(dist_sq_to_view(e));
+    if (lod_far) layers = 0;
+    if (g_rm.outline) {
+        /* setScoreTeamColor (lighting and the lightmap texture off), enableOutlineMode(getTeamColor) */
+        glDisable(GL_LIGHTING);
+        chunks_lightmap_texturing(0);
+        glEnable(GL_COLOR_MATERIAL);
+        outline_mode(1, team_color(e));
+        if (r->render_model) r->render_model(r, e, f10, f9, f3, f6, f7, f8);
+        else rl_render_model_default(r, e, f10, f9, f3, f6, f7, f8);
+        for (int i = 0; layers && i < r->layer_count; i++)
+            if (e->kind != ENT_PLAYER || g_rm_player_layers & 1u << i) r->layers[i].fn(r, e, f10, f9, partial, f3, f6, f7, f8, r->layers[i].data);
+        if (layers && g_rm_layers_hook) g_rm_layers_hook(e, f10, f9, partial, f3, f6, f7, f8);
+        outline_mode(0, 0);
+        glDisable(GL_COLOR_MATERIAL);
+        glEnable(GL_LIGHTING);                     /* unsetScoreTeamColor */
+        chunks_lightmap_texturing(g_rm.lm_unit);
+        glEnable(GL_CULL_FACE);
+        glPopMatrix();
+        return;                                    /* Render.doRender: no name while renderOutlines */
+    }
     int bl = set_brightness(r, e, partial, 1);
     if (r->render_model) r->render_model(r, e, f10, f9, f3, f6, f7, f8);
     else rl_render_model_default(r, e, f10, f9, f3, f6, f7, f8);
     if (bl) g_rm.overlay_active = 0;
     glDepthMask(GL_TRUE);
-    for (int i = 0; i < r->layer_count; i++) {
+    for (int i = 0; layers && i < r->layer_count; i++) {
+        if (e->kind == ENT_PLAYER && !(g_rm_player_layers & 1u << i)) continue;
         int b2 = set_brightness(r, e, partial, r->layers[i].combine_textures);
         rm_color(1, 1, 1, 1);
         r->layers[i].fn(r, e, f10, f9, partial, f3, f6, f7, f8, r->layers[i].data);
         if (b2) g_rm.overlay_active = 0;
     }
     g_rm.overlay_active = 0;
+    /* the layers a mod added to the renderer, after vanilla's (renderLayers walks them in the order added) */
+    if (layers && g_rm_layers_hook) { rm_color(1, 1, 1, 1); g_rm_layers_hook(e, f10, f9, partial, f3, f6, f7, f8); }
     rm_color(1, 1, 1, 1);
     glEnable(GL_CULL_FACE);
     glPopMatrix();
-    /* Render.doRender -> RenderLivingBase.renderName */
-    if (can_render_name_living(r, e)) {
+    /* Render.doRender -> RenderLivingBase.renderName (UltraFPS "Entity Detail": far mobs lose their name tags,
+     * players keep theirs) */
+    if ((!lod_far || e->kind == ENT_PLAYER) && can_render_name_living(r, e)) {
         double d4 = dist_sq_to_view(e);
         float lim = entity_is_sneaking(e) ? 32.0f : 64.0f;
         if (d4 < (double)(lim * lim)) {
@@ -470,6 +547,7 @@ void rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, fl
             }
         }
     }
+    if (g_rm_render_event_hook) g_rm_render_event_hook(e, 0, 1, x, y, z, partial);   /* RenderLivingEvent.Post */
 }
 
 /* ------------------------------------------------------------------ layers */
@@ -494,8 +572,66 @@ static void biped_slot_visible(ModelBiped *mb, int slot) {
     }
 }
 
+/* LayerArmorBase.renderArmorLayer for a mod's ItemArmor: its texture from ForgeHooksClient.getArmorTexture (the
+ * material's "<domain>:textures/models/armor/<name>_layer_<n>.png" unless the item names its own), its colour and
+ * overlay as a dyeable piece has them, on vanilla's biped armour model. 0 when the piece is not a mod's armour. */
+static int render_mod_armor_slot(LivingRenderer *r, Entity *e, const ItemStack *st, float f, float f2, float f3, float f4,
+                                 float f5, float f6, float f7, ArmorLayerData *d, int slot) {
+    const Item *it = item_by_id(st->id);
+    int fl = 0, rgb = -1, tfl = 0;
+    char path[256];
+    if (!it || it->mod_handle <= 0 || !g_item_mod_hooks || !g_item_mod_hooks->armor_texture) return 0;
+    if (stack_mod_equip_slot(st, &fl) != slot || !(fl & 1)) return 0;
+    if (!g_item_mod_hooks->armor_texture(e, st, slot, 0, path, (int)sizeof path, &rgb, &tfl)) return 1;
+    Model *m = slot == 3 ? d->legs : d->armor;
+    if (!m) return 1;
+    model_copy_attributes(m, r->model);
+    model_living_anims(m, e, f, f2, f3);
+    if (m->is_biped) biped_slot_visible((ModelBiped *)m, slot);
+    rm_bind(path);
+    if (rgb >= 0) {
+        /* a coloured piece: the dyed layer, then the overlay when it has one (vanilla's leather) */
+        rm_color((float)(rgb >> 16 & 255) / 255.0f, (float)(rgb >> 8 & 255) / 255.0f, (float)(rgb & 255) / 255.0f, 1.0f);
+        model_render(m, e, f, f2, f4, f5, f6, f7);
+        int has_overlay = tfl & 1;
+        if (has_overlay && g_item_mod_hooks->armor_texture(e, st, slot, 1, path, (int)sizeof path, &rgb, &tfl)) {
+            rm_bind(path);
+            rm_color(1, 1, 1, 1);
+            model_render(m, e, f, f2, f4, f5, f6, f7);
+        }
+    } else {
+        rm_color(1, 1, 1, 1);
+        model_render(m, e, f, f2, f4, f5, f6, f7);
+    }
+    if (rm_stack_enchanted(st)) rm_enchant_glint(e, m, f, f2, f3, f4, f5, f6, f7);
+    rm_color(1, 1, 1, 1);
+    return 1;
+}
+
 static void render_armor_slot(LivingRenderer *r, Entity *e, float f, float f2, float f3, float f4, float f5, float f6, float f7, ArmorLayerData *d, int slot) {
     const ItemStack *st = ent_equipment(e, slot);
+    if (!stack_empty(st) && st->id > 317 && render_mod_armor_slot(r, e, st, f, f2, f3, f4, f5, f6, f7, d, slot)) return;
+    if (!stack_empty(st) && st->id > 317) {
+        /* a Lua mod's armour: its own material texture, "<mod>:<name>" as an ArmorMaterial's name is */
+        const Item *it = item_by_id(st->id);
+        const char *tex = item_armor_texture(it);
+        if (!tex || it->kind != ITEM_ARMOR || EQ_FEET + it->armor_slot != slot) return;
+        Model *m = slot == 3 ? d->legs : d->armor;
+        if (!m) return;
+        model_copy_attributes(m, r->model);
+        model_living_anims(m, e, f, f2, f3);
+        if (m->is_biped) biped_slot_visible((ModelBiped *)m, slot);
+        const char *colon = strchr(tex, ':');
+        char path[256];
+        if (colon) snprintf(path, sizeof path, "textures/%.*s/models/armor/%s_layer_%d.png", (int)(colon - tex), tex, colon + 1, slot == 3 ? 2 : 1);
+        else snprintf(path, sizeof path, "textures/models/armor/%s_layer_%d.png", tex, slot == 3 ? 2 : 1);
+        rm_bind(path);
+        rm_color(1, 1, 1, 1);
+        model_render(m, e, f, f2, f4, f5, f6, f7);
+        if (rm_stack_enchanted(st)) rm_enchant_glint(e, m, f, f2, f3, f4, f5, f6, f7);
+        rm_color(1, 1, 1, 1);
+        return;
+    }
     if (stack_empty(st) || st->id < 298 || st->id > 317) return;
     int k = st->id - 298, mat = k / 4, piece = k % 4;   /* piece 0 helmet 1 chest 2 legs 3 boots */
     static const int PIECE_SLOT[4] = {5, 4, 3, 2};
@@ -546,7 +682,7 @@ static void render_held(LivingRenderer *r, Entity *e, const ItemStack *st, int l
 
 void layer_held_item(LivingRenderer *r, Entity *e, float f, float f2, float f3, float f4, float f5, float f6, float f7, void *data) {
     (void)f; (void)f2; (void)f3; (void)f4; (void)f5; (void)f6; (void)f7; (void)data;
-    int right_handed = e->kind == ENT_PLAYER ? g_options.main_hand_right : !ent_int(e, "left_handed", 0);
+    int right_handed = !rm_main_hand_left(e);
     const ItemStack *main = ent_equipment(e, 0), *off = ent_equipment(e, 1);
     const ItemStack *left_st = right_handed ? off : main;
     const ItemStack *right_st = right_handed ? main : off;
@@ -569,6 +705,13 @@ void layer_custom_head(LivingRenderer *r, Entity *e, float f, float f2, float f3
     const char *type = ent_type(e);
     int villager = !strcmp(type, "minecraft:villager") || !strcmp(type, "minecraft:zombie_villager");
     int is_armor_helmet = st->id >= 298 && st->id <= 317 && (st->id - 298) % 4 == 0;
+    if (!is_armor_helmet && st->id > 317) {
+        /* "!(item instanceof ItemArmor) || armorType != HEAD": a mod's helmet is LayerBipedArmor's to draw */
+        int fl = 0;
+        const Item *hi = item_by_id(st->id);
+        if ((hi && hi->kind == ITEM_ARMOR && hi->armor_slot == 3) || (stack_mod_equip_slot(st, &fl) == EQ_HEAD && (fl & 1)))
+            is_armor_helmet = 1;
+    }
     glPushMatrix();
     if (entity_is_sneaking(e)) glTranslatef(0.0f, 0.2f, 0.0f);
     if (ent_is_child(e) && strcmp(type, "minecraft:villager")) {
@@ -604,7 +747,10 @@ void layer_elytra(LivingRenderer *r, Entity *e, float f, float f2, float f3, flo
     rm_color(1, 1, 1, 1);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ZERO);
-    rm_bind("textures/entity/elytra.png");
+    /* a player's own elytra texture, or its cape when it wears one (AbstractClientPlayer.getLocationElytra /
+     * getLocationCape) */
+    const char *tex = e->kind == ENT_PLAYER ? render_player_elytra_texture(e) : NULL;
+    rm_bind(tex ? tex : "textures/entity/elytra.png");
     glPushMatrix();
     glTranslatef(0.0f, 0.0f, 0.125f);
     model_set_angles(elytra, f, f2, f4, f5, f6, f7, e);
@@ -636,6 +782,7 @@ const EntityRenderDef *render_lookup(const char *type) { return type ? strmap_ge
  * borrowed from. Reached through pointers because render_mobs.o is linked into programs with no mod loader. */
 int (*g_mods_entity_count_hook)(void);
 const ModEntityDef *(*g_mods_entity_at_hook)(int i);
+int (*g_mods_entity_render_hook)(const ModEntityDef *d);   /* [luaent] a mob drawn with a model of its own */
 
 static void register_mod_renderers(void) {
     int count = g_mods_entity_count_hook ? g_mods_entity_count_hook() : 0;
@@ -647,6 +794,8 @@ static void register_mod_renderers(void) {
         if (!d || d->legacy_id < 0) continue;
         if (!d->base[0] && !d->model[0]) continue;   /* an entity of the mod's own kind: its Java draws it */
         if (d->java_render) continue;                 /* a Forge mob its own Render draws (Draw's entity pass) */
+        /* [luaent] a Lua mob with a model built in code: its own RenderLiving (mod_lua_mob.c) */
+        if (g_mods_entity_render_hook && g_mods_entity_render_hook(d)) continue;
         snprintf(full, sizeof full, "minecraft:%s", d->model[0] ? d->model : d->base);
         base = render_lookup(full);
         if (!base) base = render_lookup(d->model[0] ? d->model : d->base);
@@ -833,7 +982,11 @@ static void draw_bounding_box(double d, double d2, double d3, double d4, double 
 #undef BV
 }
 
-/* the white bounding box, the red eye-height slab (living entities) and the blue 2-block look vector */
+int entity_parts(Entity *e, Entity ***out);   /* entity.c: Entity.getParts */
+
+/* the white bounding box, the green boxes of its parts (the dragon's MultiPartEntityPart; drawn from their boxes
+ * relative to the camera, moved by the part's own last step times the partial tick, as vanilla does), the red
+ * eye-height slab (living entities) and the blue 2-block look vector */
 static void render_debug_bounding_box(Entity *e, double d, double d2, double d3, float partial) {
     glDepthMask(GL_FALSE);
     glDisable(GL_TEXTURE_2D);
@@ -847,6 +1000,16 @@ static void render_debug_bounding_box(Entity *e, double d, double d2, double d3,
     AABB bb = e->bb;
     draw_bounding_box(bb.minX - e->posX + d, bb.minY - e->posY + d2, bb.minZ - e->posZ + d3,
                       bb.maxX - e->posX + d, bb.maxY - e->posY + d2, bb.maxZ - e->posZ + d3, 1.0f, 1.0f, 1.0f, 1.0f);
+    Entity **parts;
+    int np = entity_parts(e, &parts);
+    for (int i = 0; i < np; i++) {
+        const Entity *p = parts[i];
+        double d4 = (p->posX - p->prevPosX) * (double)partial, d5 = (p->posY - p->prevPosY) * (double)partial;
+        double d6 = (p->posZ - p->prevPosZ) * (double)partial;
+        draw_bounding_box(p->bb.minX - g_rm.view_x + d4, p->bb.minY - g_rm.view_y + d5, p->bb.minZ - g_rm.view_z + d6,
+                          p->bb.maxX - g_rm.view_x + d4, p->bb.maxY - g_rm.view_y + d5, p->bb.maxZ - g_rm.view_z + d6,
+                          0.25f, 1.0f, 0.0f, 1.0f);
+    }
     float eye = entity_get_eye_height(e);
     if (entity_is_living(e) || e->kind == ENT_PLAYER)
         draw_bounding_box(d - (double)f3, d2 + (double)eye - (double)0.01f, d3 - (double)f3,
@@ -873,7 +1036,10 @@ void rm_render_entity(Entity *e, double x, double y, double z, float yaw, float 
         if (d->living->do_render) d->living->do_render(d->living, e, x, y, z, yaw, partial);
         else rl_do_render(d->living, e, x, y, z, yaw, partial);
     } else if (d->do_render) {
+        /* the non-living renderers' "if (this.renderOutlines) enableOutlineMode(getTeamColor(entity))" */
+        if (g_rm.outline) { glEnable(GL_COLOR_MATERIAL); outline_mode(1, team_color(e)); }
         d->do_render(e, x, y, z, yaw, partial);
+        if (g_rm.outline) { outline_mode(0, 0); glDisable(GL_COLOR_MATERIAL); return; }
         int show = d->can_render_name ? d->can_render_name(e) : ent_int(e, "custom_name_visible", 0) && custom_name(e);
         if (show && !g_rm.in_gui) rm_name_label(e, custom_name(e), x, y, z, 64);
     }
@@ -909,24 +1075,192 @@ static int should_render_default(Entity *e, const Frustum *f, double cx, double 
                                (float)(bb.maxX - cx), (float)(bb.maxY - cy), (float)(bb.maxZ - cz));
 }
 
-/* RenderGlobal entity outlines (Entity.isGlowing: the Glowing tag or the Glowing effect). Vanilla draws the glowing
- * entities flat in their team colour into a separate framebuffer and runs the entity_outline shader (Sobel edge + blur)
- * over it, so the outline shows through walls. GL 1.1 has neither framebuffers nor shaders; the same look is built
- * with the stencil buffer: pass 1 marks each silhouette (depth test off, colour writes off), pass 2 draws the models
- * as 3 px wide lines where the stencil is NOT marked, which leaves only a ring just outside the silhouette. The flat
- * colour comes from a fog whose factor is 0 at every depth (fragment colour = fog colour), a GL 1.0 way to override
- * textured colours. The outline is hard-edged (no blur) and uses white, the default team colour. */
+/* ------------------------------------------------------------------ entity outlines
+ * RenderGlobal.isOutlineActive / entityOutlineShader. The entities that glow (Entity.isGlowing: the Glowing tag or
+ * effect), and other players while a spectator holds key.spectatorOutlines, are drawn a second time into the
+ * "final" target of shaders/post/entity_outline.json - flat in their team colour (GlStateManager.enableOutlineMode:
+ * the texture environment replaces the colour by a constant and keeps the texture's alpha), with the depth test
+ * passing always - and the group's Sobel edge and blur passes turn the silhouettes into a soft ring that
+ * RenderGlobal.renderEntityOutlineFramebuffer lays over the finished world. render_shader.c runs vanilla's JSON and
+ * GLSL for it. Without framebuffers and GLSL vanilla draws no outlines at all; the OpenGL 1.1 fallback here builds a
+ * hard 3 pixel ring in the team colour with the stencil buffer instead (render_outlines_stencil). */
 static int entity_glows(Entity *e) {
     return e->glowing || entity_potion_amplifier(e, EFF_GLOWING) >= 0;
 }
 
-static void render_glowing_outlines(World *w, Entity *v, float partial, const Frustum *f, double weight) {
-    int n = world_entity_count(w), any = 0;
-    for (int i = 0; i < n && !any; i++) {
-        Entity *e = world_entity_at(w, i);
-        if (!e->isDead && !e->removed && e != v && entity_glows(e)) any = 1;
+/* Render.getTeamColor: FontRenderer.getFormatFromString(team prefix), its second character through getColorCode */
+static uint32_t team_color(Entity *e) {
+    const unsigned char *s = (const unsigned char *)sb_client_team_prefix(e);
+    char code = 0;
+    int have = 0;
+    for (size_t i = 0; s[i]; i++) {
+        size_t adv;
+        if (s[i] == 0xC2 && s[i + 1] == 0xA7) adv = 2;
+        else continue;
+        char c = (char)s[i + adv];
+        if (!c) break;
+        int color = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        int special = (c >= 'k' && c <= 'o') || (c >= 'K' && c <= 'O') || c == 'r' || c == 'R';
+        if (color) { code = c; have = 1; }           /* s = "�" + c */
+        else if (special && !have) { code = c; have = 1; }   /* s += "�" + c: only the first one is charAt(1) */
+        i += adv - 1;
     }
-    if (!any) return;
+    if (!have) return 0xFFFFFF;
+    const char *hex = "0123456789abcdef";
+    const char *at = strchr(hex, code);
+    if (!at || !code) return 0xFFFFFFFFu;            /* getColorCode answers -1 */
+    int i = (int)(at - hex);
+    int j = (i >> 3 & 1) * 85;
+    int r = (i >> 2 & 1) * 170 + j, g = (i >> 1 & 1) * 170 + j, b = (i & 1) * 170 + j;
+    if (i == 6) r += 85;
+    return (uint32_t)((r & 255) << 16 | (g & 255) << 8 | (b & 255));
+}
+
+#define SC_COMBINE 0x8570
+#define SC_COMBINE_RGB 0x8571
+#define SC_COMBINE_ALPHA 0x8572
+#define SC_SOURCE0_RGB 0x8580
+#define SC_SOURCE0_ALPHA 0x8588
+#define SC_OPERAND0_RGB 0x8590
+#define SC_OPERAND0_ALPHA 0x8598
+#define SC_CONSTANT 0x8576
+
+/* GlStateManager.enableOutlineMode / disableOutlineMode (texture unit 0) */
+static void outline_mode(int on, uint32_t color) {
+    if (on) {
+        float c[4] = {(float)(color >> 16 & 255) / 255.0f, (float)(color >> 8 & 255) / 255.0f,
+                      (float)(color & 255) / 255.0f, (float)(color >> 24 & 255) / 255.0f};
+        glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, c);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, SC_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_RGB, GL_REPLACE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_RGB, SC_CONSTANT);
+        glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_RGB, GL_SRC_COLOR);
+        glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_ALPHA, GL_REPLACE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_ALPHA, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_ALPHA, GL_SRC_ALPHA);
+    } else {
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_RGB, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_COMBINE_ALPHA, GL_MODULATE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_RGB, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_SOURCE0_ALPHA, GL_TEXTURE);
+        glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_RGB, GL_SRC_COLOR);
+        glTexEnvi(GL_TEXTURE_ENV, SC_OPERAND0_ALPHA, GL_SRC_ALPHA);
+    }
+}
+
+/* RenderGlobal.isOutlineActive(entity, viewEntity, camera) */
+static int outline_active(Entity *e, Entity *view, int view_sleeping, Player *viewer, const Frustum *f) {
+    if (e == view && g_options.third_person_view == 0 && !view_sleeping) return 0;
+    if (entity_glows(e)) return 1;
+    if (viewer && viewer->game_type == 3 && key_is_down(&g_options, KB_SPECTATOR_OUTLINES) && e->kind == ENT_PLAYER) {
+        if (e->riding == &viewer->e || viewer->e.riding == e) return 1;   /* isRidingOrBeingRiddenBy(mc.player) */
+        AABB bb = e->bb;
+        return frustum_box_visible(f, (float)(bb.minX - g_rm.view_x), (float)(bb.minY - g_rm.view_y), (float)(bb.minZ - g_rm.view_z),
+                                   (float)(bb.maxX - g_rm.view_x), (float)(bb.maxY - g_rm.view_y), (float)(bb.maxZ - g_rm.view_z));
+    }
+    return 0;
+}
+
+#define MAX_OUTLINED 512
+static Entity *g_outlined[MAX_OUTLINED];
+static int g_outlined_n;
+
+static ShaderGroup *g_outline_sg;         /* RenderGlobal.entityOutlineShader */
+static int g_outline_final = -1;          /* entityOutlineFramebuffer: the group's "final" target */
+static int g_outline_gen = -1, g_outline_failed;
+static int g_outlines_rendered;           /* RenderGlobal.entityOutlinesRendered */
+
+/* RenderGlobal.makeEntityOutlineShader: made when the shaders are supported, again after a resource reload */
+static ShaderGroup *outline_group(void) {
+    if (g_outline_gen != assets_generation()) {
+        sg_free(g_outline_sg);
+        g_outline_sg = NULL;
+        g_outline_failed = 0;
+        g_outline_gen = assets_generation();
+    }
+    if (!sg_supported()) return NULL;
+    int w = g_game.display_width, h = g_game.display_height;
+    if (!g_outline_sg && !g_outline_failed) {
+        g_outline_sg = sg_load("shaders/post/entity_outline.json", w, h);
+        g_outline_failed = g_outline_sg == NULL;
+        g_outline_final = g_outline_sg ? sg_target(g_outline_sg, "final") : -1;
+        if (g_outline_final < 0 && g_outline_sg) { sg_free(g_outline_sg); g_outline_sg = NULL; g_outline_failed = 1; }
+    }
+    if (g_outline_sg) sg_resize(g_outline_sg, w, h);
+    return g_outline_sg;
+}
+
+/* RenderManager.renderEntityStatic(entity, partial, false) for an outline pass */
+static void render_outlined(Entity *e, float partial) {
+    double lx = e->lastTickPosX, ly = e->lastTickPosY, lz = e->lastTickPosZ;
+    if (e->ticksExisted == 0) { lx = e->posX; ly = e->posY; lz = e->posZ; }
+    double ex = lx + (e->posX - lx) * (double)partial;
+    double ey = ly + (e->posY - ly) * (double)partial;
+    double ez = lz + (e->posZ - lz) * (double)partial;
+    float yaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial;
+    int light = rm_entity_light(e);
+    if (entity_is_burning(e)) light = 0xF000F0;
+    rm_set_light_packed(light);
+    glColor4f(1, 1, 1, 1);
+    rm_render_entity(e, ex - g_rm.view_x, ey - g_rm.view_y, ez - g_rm.view_z, yaw, partial, 0);
+    g_rm.overlay_active = 0;
+}
+
+/* the second half of RenderGlobal.renderEntities on the GLSL path: the silhouettes into "final", then the group */
+static void render_outlines_shader(ShaderGroup *sg, float partial) {
+    if (!g_outlined_n && !g_outlines_rendered) return;
+    sg_target_clear(sg, g_outline_final);
+    g_outlines_rendered = g_outlined_n > 0;
+    if (g_outlined_n) {
+        glDepthFunc(GL_ALWAYS);
+        glDisable(GL_FOG);
+        sg_target_bind(sg, g_outline_final, 0);
+        rm_lighting(0);                            /* RenderHelper.disableStandardItemLighting */
+        g_rm.outline = 1;
+        for (int i = 0; i < g_outlined_n; i++) render_outlined(g_outlined[i], partial);
+        g_rm.outline = 0;
+        rm_lighting(1);
+        glDepthMask(GL_FALSE);
+        glPushAttrib(GL_ALL_ATTRIB_BITS);
+        sg_render(sg, partial);
+        glPopAttrib();
+        glEnable(GL_LIGHTING);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_FOG);
+        glEnable(GL_BLEND);
+        glEnable(GL_COLOR_MATERIAL);
+        glDepthFunc(GL_LEQUAL);
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_ALPHA_TEST);
+    }
+    sg_target_bind(sg, SG_MAIN, 0);                /* mc.getFramebuffer().bindFramebuffer(false) */
+}
+
+void render_entity_outline_overlay(int width, int height) {
+    if (!g_outline_sg || g_outline_final < 0 || !g_game.player || !sg_supported()) return;
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glEnable(GL_BLEND);
+    gl_blend_func_separate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    sg_target_draw(g_outline_sg, g_outline_final, width, height);
+    glDisable(GL_BLEND);
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    glPopAttrib();
+}
+
+/* The OpenGL 1.1 fallback: pass 1 marks each silhouette in the stencil buffer (depth test off, colour writes off),
+ * pass 2 draws the models as 3 px wide lines where the stencil is NOT marked, which leaves a ring just outside the
+ * silhouette. The flat team colour comes from a fog whose factor is 0 at every depth (fragment colour = fog colour),
+ * a GL 1.0 way to override textured colours. Hard-edged: the blur needs the shader. */
+static void render_outlines_stencil(float partial) {
+    if (!g_outlined_n) return;
     GLint stencil_bits = 0;
     glGetIntegerv(GL_STENCIL_BITS, &stencil_bits);
     if (stencil_bits <= 0) return;
@@ -956,37 +1290,19 @@ static void render_glowing_outlines(World *w, Entity *v, float partial, const Fr
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
             glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
             glLineWidth(3.0f);
-            static const GLfloat white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            glEnable(GL_FOG);
             glFogi(GL_FOG_MODE, GL_LINEAR);
             glFogf(GL_FOG_START, -2.0f);
             glFogf(GL_FOG_END, -1.0f);               /* factor (end - z) / (end - start) < 0 -> clamped to 0 */
-            glFogfv(GL_FOG_COLOR, white);
         }
-        for (int i = 0; i < n; i++) {
-            Entity *e = world_entity_at(w, i);
-            if (e->isDead || e->removed || e == v || !entity_glows(e)) continue;
-            if (!entity_client_tracked(e)) continue;   /* [entities] EntityTracker: never sent to the client */
-            const EntityRenderDef *d = render_lookup(ent_type(e));
-            if (!d) continue;
-            int vis = d->should_render ? d->should_render(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z)
-                                       : should_render_default(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z, weight);
-            if (!vis) continue;
-            double lx = e->lastTickPosX, ly = e->lastTickPosY, lz = e->lastTickPosZ;
-            if (e->ticksExisted == 0) { lx = e->posX; ly = e->posY; lz = e->posZ; }
-            double ex = lx + (e->posX - lx) * (double)partial;
-            double ey = ly + (e->posY - ly) * (double)partial;
-            double ez = lz + (e->posZ - lz) * (double)partial;
-            float yaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial;
-            rm_set_light_packed(0xF000F0);
-            glColor4f(1, 1, 1, 1);
-            rm_render_entity(e, ex - g_rm.view_x, ey - g_rm.view_y, ez - g_rm.view_z, yaw, partial, 0);
-            g_rm.overlay_active = 0;
-            if (pass == 1) {                           /* renderers may have touched the fog colour (eye layers) */
-                static const GLfloat white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        for (int i = 0; i < g_outlined_n; i++) {
+            Entity *e = g_outlined[i];
+            if (pass == 1) {                          /* renderers may touch the fog colour (eye layers): set per entity */
+                uint32_t c = team_color(e);
+                GLfloat col[4] = {(float)(c >> 16 & 255) / 255.0f, (float)(c >> 8 & 255) / 255.0f, (float)(c & 255) / 255.0f, 1.0f};
                 glEnable(GL_FOG);
-                glFogfv(GL_FOG_COLOR, white);
+                glFogfv(GL_FOG_COLOR, col);
             }
+            render_outlined(e, partial);
         }
     }
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -1002,6 +1318,15 @@ static void render_glowing_outlines(World *w, Entity *v, float partial, const Fr
     if (fog_on) glEnable(GL_FOG); else glDisable(GL_FOG);
     g_rm.in_gui = saved_in_gui;
 }
+
+typedef struct { Entity *e; int key, seq; } EntOrder;
+static int cmp_ent_order(const void *a, const void *b) {
+    const EntOrder *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return x->seq - y->seq;
+}
+/* [gui] RenderGlobal.countEntitiesRendered / countEntitiesTotal of the last frame, for the F3 screen's "E:" line */
+int g_rm_entities_rendered, g_rm_entities_total;
 
 void render_world_entities(World *w, Player *viewer, float partial, const Frustum *f) {
     render_mobs_init();
@@ -1033,26 +1358,56 @@ void render_world_entities(World *w, Player *viewer, float partial, const Frustu
     g_rm.view_y = v->lastTickPosY + (v->posY - v->lastTickPosY) * partial;
     g_rm.view_z = v->lastTickPosZ + (v->posZ - v->lastTickPosZ) * partial;
     double weight = clampd((double)g_options.render_distance / 8.0, 1.0, 2.5);
+    weight = ultra_entity_weight(weight);   /* UltraFPS "Entity Distance" (the same weight when it is off) */
 
+    rm_lightmap_begin();                  /* EntityRenderer.enableLightmap */
     rm_lighting(1);
     glEnable(GL_NORMALIZE);
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, 0.1f);
+    g_outlined_n = 0;
+    /* RenderGlobal.renderEntities: the weather effects (lightning) first, then the entities section by section in
+     * renderInfos order - an entity whose section the visibility walk did not reach is not drawn, nor outlined, nor
+     * name-tagged - and within a section in the order they joined the world */
     int n = world_entity_count(w);
+    static EntOrder *order;
+    static int order_cap;
+    int no = 0;
+    g_rm_entities_total = n;
+    g_rm_entities_rendered = 0;
     for (int i = 0; i < n; i++) {
         Entity *e = world_entity_at(w, i);
         if (e->isDead || e->removed) continue;
+        int key;
+        if (entity_is_type(e, "lightning_bolt")) key = -1;
+        else {
+            int sy = floor_i(e->posY / 16.0);
+            if (sy < 0) sy = 0;
+            if (sy > 15) sy = 15;
+            key = chunks_section_walk_index(floor_i(e->posX) >> 4, sy, floor_i(e->posZ) >> 4);
+            if (key < 0) continue;
+        }
+        if (no == order_cap) { order_cap = order_cap ? order_cap * 2 : 256; order = xrealloc(order, sizeof *order * (size_t)order_cap); }
+        order[no].e = e;
+        order[no].key = key;
+        order[no].seq = i;
+        no++;
+    }
+    qsort(order, (size_t)no, sizeof *order, cmp_ent_order);
+    for (int i = 0; i < no; i++) {
+        Entity *e = order[i].e;
+        int lightning = order[i].key < 0;
         const char *type = ent_type(e);
         const EntityRenderDef *d = render_lookup(type);
         if (!d) continue;
-        if (e == v && g_options.third_person_view == 0 && !view_sleeping) continue;
         /* RenderPlayer.doRender: the local player (isUser) is drawn only while it is the render view entity */
         if (e == &viewer->e && e != v) continue;
         if (e != v && !entity_client_tracked(e)) continue;   /* [entities] EntityTracker: never sent to the client */
         int vis = d->should_render ? d->should_render(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z)
                                    : should_render_default(e, f, g_rm.view_x, g_rm.view_y, g_rm.view_z, weight);
-        if (!vis && e != v) continue;
-        if (e->posY >= 0.0 && e->posY < 256.0 && !world_is_chunk_loaded(w, floor_i(e->posX) >> 4, floor_i(e->posZ) >> 4)) continue;
+        if (!vis && !(e->riding == &viewer->e || viewer->e.riding == e)) continue;   /* || isRidingOrBeingRiddenBy */
+        if (e == v && g_options.third_person_view == 0 && !view_sleeping) continue;
+        if (!lightning && e->posY >= 0.0 && e->posY < 256.0 && !world_is_chunk_loaded(w, floor_i(e->posX) >> 4, floor_i(e->posZ) >> 4)) continue;
         /* renderEntityStatic */
         double lx = e->lastTickPosX, ly = e->lastTickPosY, lz = e->lastTickPosZ;
         if (e->ticksExisted == 0) { lx = e->posX; ly = e->posY; lz = e->posZ; }
@@ -1064,11 +1419,16 @@ void render_world_entities(World *w, Player *viewer, float partial, const Frustu
         if (entity_is_burning(e)) light = 0xF000F0;   /* renderEntityStatic: Entity.isBurning */
         rm_set_light_packed(light);
         glColor4f(1, 1, 1, 1);
+        g_rm_entities_rendered++;
         rm_render_entity(e, ex - g_rm.view_x, ey - g_rm.view_y, ez - g_rm.view_z, yaw, partial, 1);
         g_rm.overlay_active = 0;
+        if (!lightning && g_outlined_n < MAX_OUTLINED && outline_active(e, v, view_sleeping, viewer, f)) g_outlined[g_outlined_n++] = e;
     }
-    render_glowing_outlines(w, v, partial, f, weight);
+    ShaderGroup *sg = outline_group();
+    if (sg) render_outlines_shader(sg, partial);
+    else render_outlines_stencil(partial);
     rm_lighting(0);
+    rm_lightmap_end();                    /* EntityRenderer.disableLightmap */
     glDisable(GL_NORMALIZE);
     glEnable(GL_CULL_FACE);
     glDepthMask(GL_TRUE);

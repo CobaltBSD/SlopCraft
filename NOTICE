@@ -16,6 +16,13 @@ They are:
   libpng (PNG Reference Library licence)    src/png.c
   libogg and libvorbis (3-clause BSD)       src/vorbis.c
 
+and, only when "make fastlibs" has built them into build/deps (optional):
+
+  libdeflate (MIT)                          src/compress.c, inflate and the
+                                            network's deflate
+  libspng (2-clause BSD) on zlib-ng         src/png.c, PNG decoding
+    (zlib licence)
+
 ================================================================================
 src/datafix.c - the strict-JSON handling that the sign and book data fixes need
 is a port of a subset of Gson 2.8.0 (the lenient JsonReader, the HTML-safe

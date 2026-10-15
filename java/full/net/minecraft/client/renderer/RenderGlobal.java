@@ -138,4 +138,41 @@ public class RenderGlobal {
     }
 
     public void notifyLightSet(BlockPos pos) { markBlockRangeForRenderUpdate(pos.getX(), pos.getY(), pos.getZ(), pos.getX(), pos.getY(), pos.getZ()); }
+
+    /* ---- [fgmisc] */
+    /** vanilla's set of the tile entities whose renderer draws them wherever they are (isGlobalRenderer), which the
+     *  chunk renderer's compile keeps up to date; the engine draws those of its own chunks itself */
+    private final java.util.Set<net.minecraft.tileentity.TileEntity> setTileEntities = com.google.common.collect.Sets.newHashSet();
+    /** vanilla's: the set changed as a chunk renderer's compile found it (Valkyrien Skies' ship chunks) */
+    public void updateTileEntities(java.util.Collection<net.minecraft.tileentity.TileEntity> tileEntitiesToRemove,
+                                   java.util.Collection<net.minecraft.tileentity.TileEntity> tileEntitiesToAdd) {
+        synchronized (this.setTileEntities) {
+            this.setTileEntities.removeAll(tileEntitiesToRemove);
+            this.setTileEntities.addAll(tileEntitiesToAdd);
+        }
+    }
+    /** vanilla's: the outline of the block a ray hit (Tinkers' tools outline the other blocks they break), drawn with
+     *  the recorded calls */
+    public void drawSelectionBox(net.minecraft.entity.player.EntityPlayer player, net.minecraft.util.math.RayTraceResult movingObjectPositionIn, int execute, float partialTicks) {
+        net.minecraft.world.World w = player == null ? null : player.world;
+        if (w == null || execute != 0 || movingObjectPositionIn == null || movingObjectPositionIn.typeOfHit != net.minecraft.util.math.RayTraceResult.Type.BLOCK) return;
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA, GlStateManager.SourceFactor.ONE, GlStateManager.DestFactor.ZERO);
+        GlStateManager.glLineWidth(2.0F);
+        GlStateManager.disableTexture2D();
+        GlStateManager.depthMask(false);
+        BlockPos blockpos = movingObjectPositionIn.getBlockPos();
+        net.minecraft.block.state.IBlockState iblockstate = w.getBlockState(blockpos);
+        if (iblockstate.getMaterial() != net.minecraft.block.material.Material.AIR && w.getWorldBorder().contains(blockpos)) {
+            double d3 = player.lastTickPosX + (player.posX - player.lastTickPosX) * (double) partialTicks;
+            double d4 = player.lastTickPosY + (player.posY - player.lastTickPosY) * (double) partialTicks;
+            double d5 = player.lastTickPosZ + (player.posZ - player.lastTickPosZ) * (double) partialTicks;
+            drawSelectionBoundingBox(iblockstate.getSelectedBoundingBox(w, blockpos).grow(0.0020000000949949026D).offset(-d3, -d4, -d5), 0.0F, 0.0F, 0.0F, 0.4F);
+        }
+        GlStateManager.depthMask(true);
+        GlStateManager.enableTexture2D();
+        GlStateManager.disableBlend();
+    }
+    /** vanilla's (1.12.2: never in a cloud) */
+    public boolean hasCloudFog(double x, double y, double z, float partialTicks) { return false; }
 }

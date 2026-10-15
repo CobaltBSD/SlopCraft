@@ -18,6 +18,8 @@
 #include "entity.h"
 #include "player.h"
 #include "world.h"
+#include "mathx.h"
+#include "ultrafps.h"   /* UltraFPS: sound channel count, decoded sound cache cap */
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -71,6 +73,7 @@ typedef struct {
     int16_t *data;
     int channels, rate;
     int64_t frames;
+    uint64_t last_use;   /* UltraFPS: the play count when it was last started, for the cache cap's eviction */
 } Pcm;
 
 /* ---- channels ---- */
@@ -113,6 +116,19 @@ typedef struct {
 /* SoundManager.playDelayedSound / delayedSounds: started when the tick counter reaches `due` */
 typedef struct { int used; int64_t due; char event[96]; int category; float x, y, z, volume, pitch; } Delayed;
 
+/* SoundManager.playingSounds + playingSoundsStopTime (+ tickableSounds): every sound playSound started, from its start
+ * until updateAllSounds finds its source not playing at least 20 ticks after it began. The source itself stays with
+ * paulscode until then, so `src` keeps what is needed to start it again: resumeAllSounds calls play() on every entry,
+ * which restarts one that has already finished. Kept in insertion order, the order tickableSounds updates in. */
+typedef struct {
+    uint32_t id;
+    int64_t stop_time;
+    Channel src;                 /* the source as created (position, volume and pitch follow the tickable updates) */
+    SoundTickFn tick;            /* ITickableSound.update, NULL for a plain ISound */
+    SoundTickState st;
+    unsigned char ctx[SOUND_TICK_CTX];
+} Entry;
+
 static struct {
     int inited;        /* sound_init succeeded (registry loaded) */
     int device;        /* output device open */
@@ -131,10 +147,14 @@ static struct {
 
     float *mixbuf;
 
-    /* listener */
-    int has_listener;
-    double lx, ly, lz;
-    float lyaw;
+    /* listener: paulscode's ListenerData, as SoundManager.setListener last set it (it is never reset to "no
+     * listener": in the menus a sound is placed relative to wherever the player last was) */
+    float lx, ly, lz;
+    float lat[3], lup[3];
+    float last_level[SC_COUNT];   /* SoundHandler.setSoundLevel: the category levels the sounds were last set to */
+
+    Entry *entries;
+    int n_entries, cap_entries;
 
     /* MusicTicker */
     int music_has_current;
@@ -367,29 +387,67 @@ static void channel_release(Channel *c) {
     memset(c, 0, sizeof *c);
 }
 
+/* OpenAL Soft 1.15 (the OpenAL32 LWJGL 2.9.4 ships) on a stereo device without HRTF, CalcSourceParams for a mono
+ * source: the position is taken into the listener's frame (the AT/UP matrix), normalised, and panned by its azimuth
+ * between the two speakers, which sit at -90 and +90 degrees (ComputeAngleGains: sqrt(1 - a) and sqrt(a) of the
+ * dry gain times the horizontal part of the direction); what the direction has vertically, (1 - DirGain), is spread
+ * over both channels as the ambient gain sqrt(1/2). A source on the listener is the ambient gain alone. Every
+ * mono source is placed, AttenuationType.NONE included - paulscode only sets its rolloff to 0, the source is not
+ * listener-relative - so a UI click at (0, 0, 0) leans towards the world origin as it does in vanilla. */
+static void openal_pan(const Channel *c, float g, float *gl, float *gr) {
+    const float *n0 = S.lat, *v0 = S.lup;
+    float nl = sqrtf(n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]);
+    float vl = sqrtf(v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2]);
+    float N[3] = {0.0f, 0.0f, -1.0f}, V[3] = {0.0f, 1.0f, 0.0f}, U[3];
+    if (nl > 0.0f) { N[0] = n0[0] / nl; N[1] = n0[1] / nl; N[2] = n0[2] / nl; }
+    if (vl > 0.0f) { V[0] = v0[0] / vl; V[1] = v0[1] / vl; V[2] = v0[2] / vl; }
+    U[0] = N[1] * V[2] - N[2] * V[1];                      /* aluCrossproduct(N, V, U), then aluNormalize(U) */
+    U[1] = N[2] * V[0] - N[0] * V[2];
+    U[2] = N[0] * V[1] - N[1] * V[0];
+    float ul = sqrtf(U[0] * U[0] + U[1] * U[1] + U[2] * U[2]);
+    if (ul > 0.0f) { U[0] /= ul; U[1] /= ul; U[2] /= ul; }
+    float dx = (float)c->x - S.lx, dy = (float)c->y - S.ly, dz = (float)c->z - S.lz;
+    float px = dx * U[0] + dy * U[1] + dz * U[2];          /* listener space: x right, y up, z backwards */
+    float py = dx * V[0] + dy * V[1] + dz * V[2];
+    float pz = -(dx * N[0] + dy * N[1] + dz * N[2]);
+    float dist = sqrtf(px * px + py * py + pz * pz);
+    float dir_gain = 0.0f, l = 0.0f, r = 0.0f;
+    if (dist > 1.192092896e-07f) {                         /* FLT_EPSILON */
+        px /= dist;
+        pz /= dist;
+        dir_gain = sqrtf(px * px + pz * pz);
+        const float left = -(float)M_PI / 2.0f, right = (float)M_PI / 2.0f, two_pi = 2.0f * (float)M_PI;
+        float angle = atan2f(px, -pz), a, in = g * dir_gain;
+        if (angle >= left && angle < right) {              /* between speaker 0 (left) and speaker 1 (right) */
+            a = (angle - left) / (right - left);
+            l = sqrtf(1.0f - a) * in;
+            r = sqrtf(a) * in;
+        } else {                                           /* between the last speaker and the first, behind */
+            if (angle < left) angle += two_pi;
+            a = (angle - right) / (two_pi + left - right);
+            r = sqrtf(1.0f - a) * in;
+            l = sqrtf(a) * in;
+        }
+    }
+    float ambient = g * sqrtf(1.0f / 2.0f) * (1.0f - dir_gain);
+    *gl = l > ambient ? l : ambient;
+    *gr = r > ambient ? r : ambient;
+}
+
 static void compute_gains(Channel *c) {
     float cat = c->category == SC_MASTER ? 1.0f : category_level(c->category);
     float g = snd_clampf(c->volume * cat, 0.0f, 1.0f) * category_level(SC_MASTER);
-    float gl = g, gr = g;
-    if (c->positional && S.has_listener) {
-        double dx = c->x - S.lx, dy = c->y - S.ly, dz = c->z - S.lz;
-        double dist = sqrt(dx * dx + dy * dy + dz * dz);
-        /* paulscode LINEAR model: gain = 1 - distance / distOrRoll, clamped */
-        float att = dist <= 0 ? 1.0f : dist >= c->att_dist ? 0.0f : (float)(1.0 - dist / c->att_dist);
+    float gl, gr;
+    if (c->positional) {
+        /* paulscode's ATTENUATION_LINEAR is computed by paulscode itself (SourceLWJGLOpenAL.calculateDistance and
+         * calculateGain): gain = 1 - distance / distOrRoll, clamped, with OpenAL's own rolloff set to 0 */
+        double dx = (double)((float)c->x - S.lx), dy = (double)((float)c->y - S.ly), dz = (double)((float)c->z - S.lz);
+        float dist = (float)sqrt(dx * dx + dy * dy + dz * dz);
+        float att = dist <= 0.0f ? 1.0f : dist >= c->att_dist ? 0.0f : 1.0f - dist / c->att_dist;
         g *= snd_clampf(att, 0.0f, 1.0f);
-        gl = gr = g;
-        if (c->src_channels != 2 && dist > 1e-3) {
-            /* listener right vector for Minecraft yaw (yaw 0 faces +Z, right hand points to -X) */
-            double yaw = S.lyaw * M_PI / 180.0;
-            double rx = -cos(yaw), rz = -sin(yaw);
-            double pan = (dx * rx + dz * rz) / dist;          /* -1 left .. 1 right */
-            if (pan < -1) pan = -1;
-            if (pan > 1) pan = 1;
-            double a = (pan + 1.0) * M_PI / 4.0;              /* constant power, unity at centre */
-            gl = g * (float)fmin(1.0, M_SQRT2 * cos(a));
-            gr = g * (float)fmin(1.0, M_SQRT2 * sin(a));
-        }
     }
+    if (c->src_channels == 2) gl = gr = g;                 /* OpenAL never places a multi-channel buffer */
+    else openal_pan(c, g, &gl, &gr);
     c->gl = gl;
     c->gr = gr;
     if (!c->gains_started) { c->cur_gl = gl; c->cur_gr = gr; }
@@ -401,8 +459,10 @@ static void compute_gains(Channel *c) {
 static int next_channel[2];
 
 static Channel *channel_alloc(int stream) {
-    int lo = stream ? MAX_NORMAL : 0, n = stream ? MAX_STREAM : MAX_NORMAL;
+    /* UltraFPS "Sound Channels": the normal sources are the first n of the 28 (all 28 when it is off) */
+    int lo = stream ? MAX_NORMAL : 0, n = stream ? MAX_STREAM : ultra_sound_channels(MAX_NORMAL);
     int *next = &next_channel[stream ? 1 : 0];
+    if (*next >= n) *next = 0;
     int k = *next;
     for (int i = 0; i < n; i++) {
         Channel *c = &S.ch[lo + k];
@@ -419,6 +479,45 @@ static Channel *channel_alloc(int stream) {
     return &S.ch[lo + k];
 }
 
+/* ---- SoundManager.playingSounds (lock held) ---- */
+
+static Channel *find_handle(uint32_t id) {
+    if (!id) return NULL;
+    for (int i = 0; i < MAX_CHANNELS; i++) if (S.ch[i].active && S.ch[i].id == id) return &S.ch[i];
+    return NULL;
+}
+
+static Entry *entry_find(uint32_t id) {
+    for (int i = 0; id && i < S.n_entries; i++) if (S.entries[i].id == id) return &S.entries[i];
+    return NULL;
+}
+
+/* SoundManager.playSound, after sndSystem.play: playingSoundsStopTime.put(id, playTime + 20), playingSounds.put */
+static void entry_add(const Channel *c) {
+    if (S.n_entries == S.cap_entries) {
+        S.cap_entries = S.cap_entries ? S.cap_entries * 2 : 64;
+        S.entries = xrealloc(S.entries, (size_t)S.cap_entries * sizeof *S.entries);
+    }
+    Entry *e = &S.entries[S.n_entries++];
+    memset(e, 0, sizeof *e);
+    e->id = c->id;
+    e->stop_time = S.play_ticks + 20;
+    e->src = *c;
+}
+
+/* paulscode's SoundSystem.playing(source): attached to a channel, not paused and not stopped */
+static int source_playing(uint32_t id) {
+    Channel *c = find_handle(id);
+    return c && !c->paused;
+}
+
+/* SoundManager.stopAllSounds: every source stopped, playingSounds, delayedSounds and tickableSounds cleared */
+static void stop_all_locked(void) {
+    for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+    S.n_entries = 0;
+    memset(S.delayed, 0, sizeof S.delayed);
+}
+
 static Pcm *pcm_get(const char *ns, const char *path) {
     char key[200];
     snprintf(key, sizeof key, "%s:%s", ns, path);
@@ -429,7 +528,43 @@ static Pcm *pcm_get(const char *ns, const char *path) {
         snprintf(p->path, sizeof p->path, "%s", path);
         strmap_put(&S.pcm, key, p);
     }
+    static uint64_t use_clock;
+    p->last_use = ++use_clock;
     return p;
+}
+
+/* UltraFPS "Sound Cache" (lock held, game thread): vanilla keeps every sound it has decoded for the rest of the
+ * session (paulscode's buffer map is only cleared by a reload), which a long session grows to tens of megabytes.
+ * With a cap, the least recently started sounds are dropped back to "not loaded" until the decoded total fits; one
+ * that a channel is playing, or that the playing-sounds list may restart, is never dropped. A dropped sound is
+ * decoded again the next time it is played, as on its first play. */
+static void pcm_trim(void) {
+    long long cap = ultra_sound_cache_bytes();
+    if (cap <= 0) return;
+    long long total = 0;
+    for (uint32_t i = 0; i < S.pcm.cap; i++) {
+        if (!S.pcm.keys[i]) continue;
+        Pcm *p = S.pcm.vals[i];
+        if (p->state == PCM_READY && p->data) total += (long long)p->frames * p->channels * 2;
+    }
+    while (total > cap) {
+        Pcm *lru = NULL;
+        for (uint32_t i = 0; i < S.pcm.cap; i++) {
+            if (!S.pcm.keys[i]) continue;
+            Pcm *p = S.pcm.vals[i];
+            if (p->state != PCM_READY || !p->data || (lru && p->last_use >= lru->last_use)) continue;
+            int busy = 0;
+            for (int c = 0; c < MAX_CHANNELS && !busy; c++) busy = S.ch[c].active && S.ch[c].pcm == p;
+            for (int e = 0; e < S.n_entries && !busy; e++) busy = S.entries[e].src.pcm == p;
+            if (!busy) lru = p;
+        }
+        if (!lru) break;
+        total -= (long long)lru->frames * lru->channels * 2;
+        free(lru->data);
+        lru->data = NULL;
+        lru->frames = 0;
+        lru->state = PCM_NEW;
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------ */
@@ -650,6 +785,13 @@ static void opener_main(void *arg) {
     log_info("sound: engine started (%d Hz stereo)", AUDIO_RATE);
 }
 
+/* paulscode's default ListenerData: at the origin, facing -Z with +Y up (a new SoundSystem, before any setListener) */
+static void listener_default(void) {
+    S.lx = S.ly = S.lz = 0.0f;
+    S.lat[0] = 0.0f; S.lat[1] = 0.0f; S.lat[2] = -1.0f;
+    S.lup[0] = 0.0f; S.lup[1] = 1.0f; S.lup[2] = 0.0f;
+}
+
 static int sound_init_common(int offline) {
     if (S.inited) return S.device != 0;
     memset(&S, 0, sizeof S);
@@ -658,6 +800,8 @@ static int sound_init_common(int offline) {
     S.next_id = 1;
     S.time_until_next_music = 100;
     S.music_type = -1;
+    listener_default();
+    for (int i = 0; i < SC_COUNT; i++) S.last_level[i] = category_level(i);
     if (!load_sounds_json()) {
         log_warn("sound: no sound events loaded, sound disabled");
         return 0;
@@ -742,7 +886,8 @@ void sound_reload(void) {
     if (S.loader) audio_thread_join(S.loader);
     S.loader = NULL;
     audio_mutex_lock(S.lock);
-    for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+    stop_all_locked();
+    listener_default();   /* SoundManager.reloadSoundSystem: a new SoundSystem */
     S.q_head = S.q_tail = 0;
     free_registry();   /* MusicTicker notices on its next update that the current music stopped */
     audio_mutex_unlock(S.lock);
@@ -761,6 +906,7 @@ void sound_shutdown(void) {
     if (S.loader) audio_thread_join(S.loader);
     S.loader = NULL;
     for (int i = 0; i < MAX_CHANNELS; i++) channel_release(&S.ch[i]);
+    free(S.entries);
     free_registry();
     strmap_free(&S.warned);
     audio_mutex_destroy(S.lock);
@@ -783,8 +929,23 @@ void sound_remove_listener(SoundPlayListener fn, void *ctx) {
         if (g_listeners[i].fn == fn && g_listeners[i].ctx == ctx) { g_listeners[i].fn = NULL; g_listeners[i].ctx = NULL; }
 }
 
+/* Forge's PlaySoundEvent (ForgeHooksClient.playSound, SoundManager.playSound's first line): 0 for silence, and another
+ * sound event in *replacement (malloc'd) for a listener's own; NULL without mods */
+int (*g_sound_play_hook)(const char *event, int category, float volume, float pitch, double x, double y, double z,
+                         char **replacement);
+
 static uint32_t play_sound(const char *event, int category, float x, float y, float z, float volume, float pitch, int attenuate, int loop) {
     if (!S.inited || !event) return 0;
+    if (g_sound_play_hook) {
+        char *other = NULL;
+        if (!g_sound_play_hook(event, category, volume, pitch, x, y, z, &other)) { free(other); return 0; }
+        if (other) {
+            uint32_t r = other[0] && strcmp(other, event) ? play_sound(other, category, x, y, z, volume, pitch, attenuate, loop) : 0;
+            int same = !strcmp(other, event);
+            free(other);
+            if (!same) return r;
+        }
+    }
     /* SC_SOUNDLOG=1: one log line per sound started, for finding a sound that plays twice or not at all */
     static int trace = -1;
     if (trace < 0) trace = getenv("SC_SOUNDLOG") != NULL;
@@ -847,8 +1008,21 @@ static uint32_t play_sound(const char *event, int category, float x, float y, fl
     c->loop = loop;
     compute_gains(c);
     uint32_t id = c->id;
+    entry_add(c);
     audio_mutex_unlock(S.lock);
     return id;
+}
+
+/* SoundManager.playSound's call to its ISoundEventListeners (the subtitles), for a sound the Forge layer's own
+ * SoundManager plays from a file it picked (a mod's ISound): the listeners hear a known event as they hear the
+ * engine's own */
+void sound_notify_listeners(const char *event, float x, float y, float z, float volume, int attenuate) {
+    if (!S.inited || !event) return;
+    const char *name = strip_ns(event);
+    SoundEvt *ev = strmap_get(&S.events, name);
+    if (!ev) return;
+    for (int i = 0; i < MAX_LISTENERS; i++)
+        if (g_listeners[i].fn) g_listeners[i].fn(g_listeners[i].ctx, name, ev->subtitle, x, y, z, volume, attenuate);
 }
 
 /* SoundHandler.getAccessor(event).cloneEntry(): one of the event's sounds as sounds.json names it ("ic2:machines/x"),
@@ -926,12 +1100,6 @@ void sound_play_at(const char *event, int category, float x, float y, float z, f
     sound_play_ex(event, category, x, y, z, volume, pitch, category != SC_MASTER);
 }
 
-static Channel *find_handle(uint32_t id) {
-    if (!id) return NULL;
-    for (int i = 0; i < MAX_CHANNELS; i++) if (S.ch[i].active && S.ch[i].id == id) return &S.ch[i];
-    return NULL;
-}
-
 void sound_stop_handle(uint32_t handle) {
     if (!S.inited || !S.lock) return;
     audio_mutex_lock(S.lock);
@@ -940,12 +1108,11 @@ void sound_stop_handle(uint32_t handle) {
     audio_mutex_unlock(S.lock);
 }
 
-/* ITickableSound support (MovingSound: ElytraSound, GuardianSound, MovingSoundMinecart[Riding]): SoundManager.updateAllSounds
- * re-reads position, volume and pitch of a tickable sound every tick. Volume/pitch are the sound's own values; the
- * variant's sounds.json volume/pitch factors picked at start are kept. */
-void sound_update_handle(uint32_t handle, float x, float y, float z, float volume, float pitch) {
-    if (!S.inited || !S.lock) return;
-    audio_mutex_lock(S.lock);
+/* paulscode's setPosition / setVolume / setPitch on a source, as SoundManager.updateAllSounds sends them for an
+ * ITickableSound: volume and pitch are the ISound's own, times the picked Sound's sounds.json factors (ISound.getVolume /
+ * getPitch), clamped by getClampedVolume / getClampedPitch. The entry's copy follows, so a restarted source starts
+ * where the sound now is. (Lock held.) */
+static void source_update_locked(uint32_t handle, float x, float y, float z, float volume, float pitch) {
     Channel *c = find_handle(handle);
     if (c) {
         c->x = x; c->y = y; c->z = z;
@@ -953,9 +1120,22 @@ void sound_update_handle(uint32_t handle, float x, float y, float z, float volum
         c->pitch = snd_clampf(pitch * c->pitch_factor, 0.5f, 2.0f);
         compute_gains(c);
     }
+    Entry *e = entry_find(handle);
+    if (e) {
+        e->src.x = x; e->src.y = y; e->src.z = z;
+        e->src.volume = volume * e->src.vol_factor;
+        e->src.pitch = snd_clampf(pitch * e->src.pitch_factor, 0.5f, 2.0f);
+    }
+}
+
+void sound_update_handle(uint32_t handle, float x, float y, float z, float volume, float pitch) {
+    if (!S.inited || !S.lock) return;
+    audio_mutex_lock(S.lock);
+    source_update_locked(handle, x, y, z, volume, pitch);
     audio_mutex_unlock(S.lock);
 }
 
+/* paulscode's SoundSystem.playing(source) */
 int sound_is_playing(uint32_t handle) {
     if (!S.inited || !S.lock) return 0;
     audio_mutex_lock(S.lock);
@@ -964,21 +1144,63 @@ int sound_is_playing(uint32_t handle) {
     return r;
 }
 
+/* SoundManager.isSoundPlaying: the source is playing, or it is still in playingSounds although it has stopped, which
+ * it is from its 20th tick until the next updateAllSounds removes it. A sound that stops sooner is "not playing" at
+ * once. (MusicTicker asks this the tick after its music ends, and the answer is yes once more.) */
+int sound_manager_is_playing(uint32_t handle) {
+    if (!S.inited || !S.lock || !handle) return 0;
+    audio_mutex_lock(S.lock);
+    Entry *e = entry_find(handle);
+    int r = e && (source_playing(handle) || e->stop_time <= S.play_ticks);
+    audio_mutex_unlock(S.lock);
+    return r;
+}
+
+/* SoundManager.playSound of an ITickableSound (a MovingSound): the sound starts from the ISound's fields as its
+ * constructor left them, and from then on updateAllSounds calls update() every tick before it moves the source,
+ * until isDonePlaying stops it or the source is found stopped and removed. One that playSound skips (volume 0) is
+ * never added, and so never updated or started again. */
+uint32_t sound_play_tickable(const char *event, int category, int attenuate, const SoundTickState *init,
+                             SoundTickFn tick, const void *ctx, size_t ctx_size) {
+    thread_guard_client_only("sound_play_tickable");
+    if (ctx_size > SOUND_TICK_CTX) return 0;
+    uint32_t id = play_sound(event, category, init->x, init->y, init->z, init->volume, init->pitch, attenuate, 1);
+    if (!id) return 0;
+    audio_mutex_lock(S.lock);
+    Entry *e = entry_find(id);
+    if (e) {
+        e->tick = tick;
+        e->st = *init;
+        if (ctx_size) memcpy(e->ctx, ctx, ctx_size);
+    }
+    audio_mutex_unlock(S.lock);
+    return id;
+}
+
+/* SoundManager.stop(name, category), what /stopsound and the jukebox use: with neither, stopAllSounds; otherwise
+ * stopSound on every sound in playingSounds of that event and/or category (their entries stay until updateAllSounds) */
 void sound_stop(const char *event, int category) {
     if (!S.inited || !S.lock) return;
     const char *name = event ? strip_ns(event) : "";
     audio_mutex_lock(S.lock);
-    for (int i = 0; i < MAX_CHANNELS; i++) {
-        Channel *c = &S.ch[i];
-        if (!c->active) continue;
-        if (category >= 0 && c->category != category) continue;
-        if (*name && strcmp(c->event, name) != 0) continue;
-        channel_release(c);
+    if (!*name && category < 0) stop_all_locked();
+    for (int i = 0; i < S.n_entries; i++) {
+        Entry *e = &S.entries[i];
+        if (category >= 0 && e->src.category != category) continue;
+        if (*name && strcmp(e->src.event, name) != 0) continue;
+        Channel *c = find_handle(e->id);
+        if (c) channel_release(c);
     }
     audio_mutex_unlock(S.lock);
 }
 
-void sound_stop_all(void) { sound_stop("", -1); }
+/* SoundHandler.stopSounds -> SoundManager.stopAllSounds (Minecraft.loadWorld, a master volume of 0) */
+void sound_stop_all(void) {
+    if (!S.inited || !S.lock) return;
+    audio_mutex_lock(S.lock);
+    stop_all_locked();
+    audio_mutex_unlock(S.lock);
+}
 
 void sound_set_music_context(int credits_screen, int end_boss) {
     S.credits_screen = credits_screen;
@@ -1040,7 +1262,7 @@ static void music_tick(int type) {
             sound_stop_handle(S.music_handle);
             S.time_until_next_music = rnd_range(0, mn / 2);
         }
-        if (!sound_is_playing(S.music_handle)) {
+        if (!sound_manager_is_playing(S.music_handle)) {
             S.music_has_current = 0;
             S.music_handle = 0;
             int d = rnd_range(mn, mx);
@@ -1061,30 +1283,83 @@ void sound_update(struct Entity *listener, float partial) {
     if (!S.inited || !S.device) return;
     audio_mutex_lock(S.lock);
     if (listener) {
-        /* SoundManager.setListener */
-        S.lx = listener->prevPosX + (listener->posX - listener->prevPosX) * partial;
-        S.ly = listener->prevPosY + (listener->posY - listener->prevPosY) * partial + listener->eyeHeight;
-        S.lz = listener->prevPosZ + (listener->posZ - listener->prevPosZ) * partial;
-        S.lyaw = listener->prevRotationYaw + (listener->rotationYaw - listener->prevRotationYaw) * partial;
-        S.has_listener = 1;
-    } else S.has_listener = 0;
-    int master_off = category_level(SC_MASTER) <= 0.0f;
+        /* SoundManager.setListener: the eye position, and AT / UP from the interpolated yaw and pitch through
+         * MathHelper's sine table, as paulscode's setListenerPosition / setListenerOrientation take them */
+        float pitch = listener->prevRotationPitch + (listener->rotationPitch - listener->prevRotationPitch) * partial;
+        float yaw = listener->prevRotationYaw + (listener->rotationYaw - listener->prevRotationYaw) * partial;
+        double d = listener->prevPosX + (listener->posX - listener->prevPosX) * (double)partial;
+        double d2 = listener->prevPosY + (listener->posY - listener->prevPosY) * (double)partial + (double)listener->eyeHeight;
+        double d3 = listener->prevPosZ + (listener->posZ - listener->prevPosZ) * (double)partial;
+        const float rad = (float)M_PI / 180;
+        float f4 = mh_cos((yaw + 90.0f) * rad), f5 = mh_sin((yaw + 90.0f) * rad);
+        float f6 = mh_cos(-pitch * rad), f7 = mh_sin(-pitch * rad);
+        float f8 = mh_cos((-pitch + 90.0f) * rad), f9 = mh_sin((-pitch + 90.0f) * rad);
+        S.lx = (float)d; S.ly = (float)d2; S.lz = (float)d3;
+        S.lat[0] = f4 * f6; S.lat[1] = f7; S.lat[2] = f5 * f6;
+        S.lup[0] = f4 * f8; S.lup[1] = f9; S.lup[2] = f5 * f8;
+    }
+    /* SoundHandler.setSoundLevel (GameSettings.setSoundLevel, the sound options' sliders): a master level of 0 is
+     * stopSounds; for any other category SoundManager.setVolume stops each of its sounds whose clamped volume is now
+     * 0 and gives the rest the new volume - a silent moving sound is stopped by any move of its slider */
+    for (int cat = 0; cat < SC_COUNT; cat++) {
+        float lvl = category_level(cat);
+        if (lvl == S.last_level[cat]) continue;
+        S.last_level[cat] = lvl;
+        if (cat == SC_MASTER) {
+            if (lvl <= 0.0f) stop_all_locked();
+            continue;
+        }
+        for (int i = 0; i < S.n_entries; i++) {
+            Entry *e = &S.entries[i];
+            if (e->src.category != cat || snd_clampf(e->src.volume * lvl, 0.0f, 1.0f) > 0.0f) continue;
+            Channel *c = find_handle(e->id);
+            if (c) channel_release(c);
+        }
+    }
     for (int i = 0; i < MAX_CHANNELS; i++) {
         Channel *c = &S.ch[i];
-        if (!c->active) continue;
-        if (master_off) channel_release(c);                /* SoundHandler.setSoundLevel(MASTER, 0) stops all */
-        else compute_gains(c);
+        if (c->active) compute_gains(c);
     }
     audio_mutex_unlock(S.lock);
 }
 
-/* Minecraft.runTick (skipped while the game is paused): MusicTicker.update, then SoundHandler.update */
+/* Minecraft.runTick (skipped while the game is paused), after World.updateEntities: MusicTicker.update, then
+ * SoundHandler.update -> SoundManager.updateAllSounds */
 void sound_tick(struct Entity *listener) {
     thread_guard_client_only("sound_tick");
     if (!S.inited || !S.device) return;
     music_tick(ambient_music_type(listener));
-    S.play_ticks++;                              /* SoundManager.updateAllSounds */
-    for (int i = 0; i < 64; i++) {               /* due delayed sounds */
+    audio_mutex_lock(S.lock);
+    S.play_ticks++;
+    if (g_ultrafps) pcm_trim();
+    /* tickableSounds, in the order they started: update(), then a done one is stopped (it stays in the list until it
+     * is removed below, and keeps being updated until then) and the others are moved. The update functions only
+     * read the game's state; they never call back into the sound engine. */
+    for (int i = 0; i < S.n_entries; i++) {
+        Entry *e = &S.entries[i];
+        if (!e->tick) continue;
+        if (e->tick(e->ctx, &e->st)) {
+            Channel *c = find_handle(e->id);
+            if (c) channel_release(c);
+            continue;
+        }
+        source_update_locked(e->id, e->st.x, e->st.y, e->st.z, e->st.volume, e->st.pitch);
+    }
+    /* playingSounds: a source that is not playing and is at least 20 ticks old is removed (removeSource) */
+    int n = 0;
+    for (int i = 0; i < S.n_entries; i++) {
+        Entry *e = &S.entries[i];
+        if (!source_playing(e->id) && e->stop_time <= S.play_ticks) {
+            Channel *c = find_handle(e->id);
+            if (c) channel_release(c);
+            continue;
+        }
+        if (n != i) S.entries[n] = *e;
+        n++;
+    }
+    S.n_entries = n;
+    audio_mutex_unlock(S.lock);
+    for (int i = 0; i < 64; i++) {               /* delayedSounds that are due */
         Delayed *d = &S.delayed[i];
         if (!d->used || d->due > S.play_ticks) continue;
         d->used = 0;
@@ -1092,7 +1367,8 @@ void sound_tick(struct Entity *listener) {
     }
 }
 
-/* SoundManager.pauseAllSounds / resumeAllSounds (the pause menu in singleplayer): playing channels hold their place */
+/* SoundManager.pauseAllSounds (the pause menu in single player): every source in playingSounds is paused and holds
+ * its place */
 void sound_pause_all(void) {
     if (!S.inited || !S.lock) return;
     audio_mutex_lock(S.lock);
@@ -1100,10 +1376,26 @@ void sound_pause_all(void) {
     audio_mutex_unlock(S.lock);
 }
 
+/* SoundManager.resumeAllSounds: sndSystem.play on every source in playingSounds. A paused one continues; one that
+ * has already finished (or was stopped) but is not yet removed - it ended within its first 20 ticks, or since the
+ * last tick - is played again from the start, as paulscode's play() does for a stopped source. */
 void sound_resume_all(void) {
     if (!S.inited || !S.lock) return;
     audio_mutex_lock(S.lock);
     for (int i = 0; i < MAX_CHANNELS; i++) S.ch[i].paused = 0;
+    for (int i = 0; i < S.n_entries; i++) {
+        Entry *e = &S.entries[i];
+        if (find_handle(e->id)) continue;
+        if (e->src.pcm && e->src.pcm->state == PCM_FAILED) continue;
+        Channel *c = channel_alloc(e->src.stream);
+        *c = e->src;
+        c->active = 1;
+        c->paused = 0;
+        c->pos = 0.0;
+        c->gains_started = 0;
+        c->stream_state = STREAM_NEED_OPEN;
+        compute_gains(c);
+    }
     audio_mutex_unlock(S.lock);
 }
 

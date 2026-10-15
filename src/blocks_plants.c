@@ -575,8 +575,14 @@ static void crops_tick(const Block *b, World *w, int x, int y, int z, BState s, 
     int age;
     if (world_get_light(w, x, y + 1, z, 1) >= 9 && (age = crop_age(b, s)) < crop_max_age(b)) {
         float f = growth_chance(b, w, x, y, z);
-        if (jr_next_int_n(r, (int)(25.0f / f) + 1) == 0)
+        /* Forge: ForgeHooks.onCropsGrowPre(world, pos, state, <the draw>) - CropGrowEvent.Pre's ALLOW / DENY over
+         * the draw, which is made either way - then CropGrowEvent.Post */
+        int grow = jr_next_int_n(r, (int)(25.0f / f) + 1) == 0;
+        int res = mods_event_crop_grow_pre(w, x, y, z, s);
+        if (res > 0 || (res == 0 && grow)) {
             world_set_state(w, x, y, z, bs_with(b->default_state, crop_prop(b), age + 1), 2);
+            mods_event_crop_grow_post(w, x, y, z, s, world_get_state(w, x, y, z));
+        }
     }
 }
 static void beetroot_tick(const Block *b, World *w, int x, int y, int z, BState s, JRandom *r) {
@@ -660,7 +666,8 @@ static void farmland_fallen_upon(const Block *b, World *w, int x, int y, int z, 
     /* EntityLivingBase that is a player, or any living mob while the mobGriefing rule is on */
     if (!w->is_remote && jr_next_float(&w->rand) < dist - 0.5f &&
         (e->kind == ENT_PLAYER || (e->kind == ENT_OTHER && gamerule_bool(w, "mobGriefing", 1))) &&
-        e->width * e->width * e->height > 0.512f)
+        e->width * e->width * e->height > 0.512f &&
+        mods_event_farmland_trample(w, x, y, z, e, dist))   /* Forge's FarmlandTrampleEvent, once it would trample */
         farmland_turn_to_dirt(w, x, y, z);
     entity_fall(e, dist, 1.0f);
 }
@@ -849,19 +856,27 @@ static void stem_update_tick(const Block *b, World *w, int x, int y, int z, BSta
     check_and_drop(b, w, x, y, z, s);
     if (world_get_light(w, x, y + 1, z, 1) < 9) return;
     float f = growth_chance(b, w, x, y, z);
-    if (jr_next_int_n(r, (int)(25.0f / f) + 1) != 0) return;
+    /* Forge's BlockStem.updateTick: CropGrowEvent.Pre over the draw, CropGrowEvent.Post after whatever grew */
+    int grow = jr_next_int_n(r, (int)(25.0f / f) + 1) == 0;
+    int res = mods_event_crop_grow_pre(w, x, y, z, s);
+    if (!(res > 0 || (res == 0 && grow))) return;
     int age = bs_get(s, &PROP_AGE7);
     if (age < 7) {
         world_set_state(w, x, y, z, bs_with(s, &PROP_AGE7, age + 1), 2);
+        mods_event_crop_grow_post(w, x, y, z, s, world_get_state(w, x, y, z));
         return;
     }
+    int has_fruit = 0;
     for (int i = 0; i < 4; i++)
-        if (id_at(w, x + FACE_DX[PLANE_H[i]], y, z + FACE_DZ[PLANE_H[i]]) == b->data_int) return;
-    Facing d = PLANE_H[jr_next_int_n(r, 4)];
-    int px = x + FACE_DX[d], pz = z + FACE_DZ[d];
-    int below = id_at(w, px, y - 1, pz);
-    if (bs_block(st_at(w, px, y, pz))->material == &MAT_AIR && (below == ID_FARMLAND || below == ID_DIRT || below == ID_GRASS))
-        world_set_state(w, px, y, pz, block_by_id(b->data_int)->default_state, SET_DEFAULT);
+        if (id_at(w, x + FACE_DX[PLANE_H[i]], y, z + FACE_DZ[PLANE_H[i]]) == b->data_int) has_fruit = 1;
+    if (!has_fruit) {
+        Facing d = PLANE_H[jr_next_int_n(r, 4)];
+        int px = x + FACE_DX[d], pz = z + FACE_DZ[d];
+        int below = id_at(w, px, y - 1, pz);
+        if (bs_block(st_at(w, px, y, pz))->material == &MAT_AIR && (below == ID_FARMLAND || below == ID_DIRT || below == ID_GRASS))
+            world_set_state(w, px, y, pz, block_by_id(b->data_int)->default_state, SET_DEFAULT);
+    }
+    mods_event_crop_grow_post(w, x, y, z, s, world_get_state(w, x, y, z));
 }
 static BState stem_from_meta(const Block *b, int meta) { return bs_with(b->default_state, &PROP_AGE7, meta); }
 static int stem_to_meta(const Block *b, BState s) { return bs_get(s, &PROP_AGE7); }

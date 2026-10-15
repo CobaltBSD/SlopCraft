@@ -78,6 +78,12 @@ typedef struct Player {
     /* EntityLivingBase.activeHand + 1 (0: no hand active) and the id / damage of activeItemStack (item_use.c). Per
      * player: the client's own player and every EntityPlayerMP of the server each have their own. */
     int using_hand, using_id, using_damage;
+    unsigned using_uid;         /* ItemStack.uid of activeItemStack: updateActiveHand's reference comparison */
+    /* EntityPlayerMP's lastHealthScore .. lastExperienceScore: what this player object last wrote to the health,
+     * food, air, armor, xp and level criteria (scoreboard.c sb_player_tick; sb_last_set 0 = never: the MIN_VALUEs) */
+    int sb_last_set;
+    float sb_last_health;
+    int sb_last_food, sb_last_air, sb_last_armor, sb_last_xp, sb_last_level;
     int dead, respawn_ticks;
     int death_handled;          /* EntityPlayer.onDeath has run for the current death */
     int seen_credits;           /* EntityPlayerMP.seenCredits ("seenCredits"): the end poem was shown once */

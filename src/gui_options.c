@@ -6,6 +6,7 @@
 #include "textures.h"
 #include "assets.h"
 #include "net.h"
+#include "ultrafps.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -124,11 +125,12 @@ static void opt_set_float(Game *g, int opt, float f) {
         if (old != (int)f) apply_render_settings(g);
         break;
     }
-    case OPT_CHAT_OPACITY: g_options.chat_opacity = f; break;
-    case OPT_CHAT_SCALE: g_options.chat_scale = f; break;
-    case OPT_CHAT_WIDTH: g_options.chat_width = f; break;
-    case OPT_CHAT_HEIGHT_FOCUSED: g_options.chat_height_focused = f; break;
-    case OPT_CHAT_HEIGHT_UNFOCUSED: g_options.chat_height_unfocused = f; break;
+    /* GameSettings.setOptionFloatValue: each of the chat's sliders calls GuiNewChat.refreshChat */
+    case OPT_CHAT_OPACITY: g_options.chat_opacity = f; hud_chat_refresh(g); break;
+    case OPT_CHAT_SCALE: g_options.chat_scale = f; hud_chat_refresh(g); break;
+    case OPT_CHAT_WIDTH: g_options.chat_width = f; hud_chat_refresh(g); break;
+    case OPT_CHAT_HEIGHT_FOCUSED: g_options.chat_height_focused = f; hud_chat_refresh(g); break;
+    case OPT_CHAT_HEIGHT_UNFOCUSED: g_options.chat_height_unfocused = f; hud_chat_refresh(g); break;
     default: break;
     }
 }
@@ -191,7 +193,7 @@ static void opt_label(int opt, char *out, size_t n) {
         } else if (opt == OPT_MIPMAP_LEVELS) {
             if (f == 0.0f) snprintf(p, rem, "%s", i18n("options.off"));
             else snprintf(p, rem, "%d", (int)f);
-        } else if (opt == OPT_CHAT_OPACITY || opt == OPT_CHAT_SCALE) {
+        } else if (opt == OPT_CHAT_OPACITY) {
             snprintf(p, rem, "%d%%", (int)(f2 * 90.0f + 10.0f));
         } else if (opt == OPT_CHAT_HEIGHT_FOCUSED || opt == OPT_CHAT_HEIGHT_UNFOCUSED) {
             /* GuiNewChat.calculateChatboxHeight */
@@ -246,34 +248,35 @@ static void recompute_scaled(Game *g) {
     g->scaled_height = (g->display_height + scale - 1) / scale;
 }
 
-/* GameSettings.setOptionValue(option, 1) + saveOptions */
-static void opt_cycle(Game *g, int opt) {
+/* GameSettings.setOptionValue(option, n) + saveOptions (the screens' buttons pass 1; a Forge mod's GameSettings any n) */
+static void opt_cycle_n(Game *g, int opt, int n) {
     switch (opt) {
-    case OPT_RENDER_DISTANCE: opt_set_float(g, opt, clampf((float)(g_options.render_distance + 1), OPTS[opt].min, OPTS[opt].max)); break;
+    case OPT_RENDER_DISTANCE: opt_set_float(g, opt, clampf((float)(g_options.render_distance + n), OPTS[opt].min, OPTS[opt].max)); break;
     case OPT_INVERT_MOUSE: g_options.invert_mouse = !g_options.invert_mouse; break;
-    case OPT_GUI_SCALE: g_options.gui_scale = (g_options.gui_scale + 1) & 3; break;
-    case OPT_PARTICLES: g_options.particles = (g_options.particles + 1) % 3; break;
+    case OPT_GUI_SCALE: g_options.gui_scale = (g_options.gui_scale + n) & 3; break;
+    case OPT_PARTICLES: g_options.particles = (g_options.particles + n) % 3; break;
     case OPT_VIEW_BOBBING: g_options.bob_view = !g_options.bob_view; break;
-    case OPT_RENDER_CLOUDS: g_options.render_clouds = (g_options.render_clouds + 1) % 3; break;
+    case OPT_RENDER_CLOUDS: g_options.render_clouds = (g_options.render_clouds + n) % 3; break;
     case OPT_ANAGLYPH: g_options.anaglyph = !g_options.anaglyph; break;
     case OPT_FBO_ENABLE: g_options.fbo_enable = !g_options.fbo_enable; break;
     case OPT_SNOOPER_ENABLED: g_options.snooper_enabled = !g_options.snooper_enabled; break;
     case OPT_NARRATOR:
         /* only a working text-to-speech engine cycles the modes; otherwise the value drops to off */
-        g_options.narrator = narrator_active() ? (g_options.narrator + 1) % 4 : 0;
+        g_options.narrator = narrator_active() ? (g_options.narrator + n) % 4 : 0;
         narrator_announce_mode(g_options.narrator);
         break;
     case OPT_GRAPHICS: g_options.fancy_graphics = !g_options.fancy_graphics; apply_render_settings(g); break;
-    case OPT_AMBIENT_OCCLUSION: g_options.ao = (g_options.ao + 1) % 3; apply_render_settings(g); break;
+    case OPT_AMBIENT_OCCLUSION: g_options.ao = (g_options.ao + n) % 3; apply_render_settings(g); break;
     case OPT_TOUCHSCREEN: g_options.touchscreen = !g_options.touchscreen; break;
     case OPT_USE_FULLSCREEN: g_options.fullscreen = !g_options.fullscreen; plat_set_fullscreen(g_options.fullscreen); break;
     case OPT_ENABLE_VSYNC: g_options.vsync = !g_options.vsync; plat_set_vsync(g_options.vsync); break;
     case OPT_ENTITY_SHADOWS: g_options.entity_shadows = !g_options.entity_shadows; break;
-    case OPT_ATTACK_INDICATOR: g_options.attack_indicator = (g_options.attack_indicator + 1) % 3; break;
+    case OPT_USE_VBO: g_options.use_vbo = !g_options.use_vbo; apply_render_settings(g); break;   /* loadRenderers */
+    case OPT_ATTACK_INDICATOR: g_options.attack_indicator = (g_options.attack_indicator + n) % 3; break;
     case OPT_SHOW_SUBTITLES: g_options.show_subtitles = !g_options.show_subtitles; break;
     case OPT_REALMS_NOTIFICATIONS: g_options.realms_notifications = !g_options.realms_notifications; break;
     case OPT_AUTO_JUMP: g_options.auto_jump = !g_options.auto_jump; break;
-    case OPT_CHAT_VISIBILITY: g_options.chat_visibility = (g_options.chat_visibility + 1) % 3; break;
+    case OPT_CHAT_VISIBILITY: g_options.chat_visibility = (g_options.chat_visibility + n) % 3; break;
     case OPT_CHAT_COLOR: g_options.chat_colors = !g_options.chat_colors; break;
     case OPT_CHAT_LINKS: g_options.chat_links = !g_options.chat_links; break;
     case OPT_CHAT_LINKS_PROMPT: g_options.chat_links_prompt = !g_options.chat_links_prompt; break;
@@ -288,6 +291,40 @@ static void opt_cycle(Game *g, int opt) {
     }
     gui_save_options(g);
 }
+static void opt_cycle(Game *g, int opt) { opt_cycle_n(g, opt, 1); }
+
+/* ================================================================== [fgmisc] a Forge mod's GameSettings
+ * Minecraft.gameSettings is the engine's options (java/full/net/minecraft/client/settings/GameSettings.java): its
+ * option calls, by GameSettings.Options ordinal, are the ones the screens above make, and a field a mod sets arrives
+ * as an options.txt line (options_set), after which what vanilla does on its own when that field changes is done
+ * here - the frame reads renderDistanceChunks (RenderGlobal.setupTerrain loads the renderers again) and guiScale
+ * (ScaledResolution) as they are; anything else waits for whatever reads it, as in vanilla. */
+float gui_option_float(int opt) { return opt >= 0 && opt < OPT_COUNT ? opt_get_float(opt) : 0.0f; }
+int gui_option_bool(int opt) {
+    if (opt == OPT_ENABLE_WEAK_ATTACKS) return g_options.enable_weak_attacks;
+    return opt >= 0 && opt < OPT_COUNT ? opt_get_bool(opt) : 0;
+}
+void gui_option_label(int opt, char *out, size_t n) {
+    if (opt >= 0 && opt < OPT_COUNT && n) opt_label(opt, out, n);
+    else if (n) out[0] = 0;
+}
+void gui_option_set_float(Game *g, int opt, float f) { if (opt >= 0 && opt < OPT_COUNT) opt_set_float(g, opt, f); }
+void gui_option_cycle(Game *g, int opt, int n) { if (opt >= 0 && opt < OPT_COUNT) opt_cycle_n(g, opt, n); }
+void gui_option_changed(Game *g, const char *key) {
+    if (!strcmp(key, "renderDistance")) apply_render_settings(g);
+    else if (!strcmp(key, "guiScale") || !strcmp(key, "forceUnicodeFont")) {
+        if (!strcmp(key, "forceUnicodeFont")) font_init(gui_is_unicode());
+        recompute_scaled(g);
+        if (g->screen && (g->screen->width != g->scaled_width || g->screen->height != g->scaled_height)) {
+            g->screen->width = g->scaled_width;
+            g->screen->height = g->scaled_height;
+            if (g->screen->cls->init) g->screen->cls->init(g->screen, g);
+        }
+    }
+}
+
+/* UltraFPS (gui_ultrafps.c): a setting that changes the meshes */
+void gui_apply_render_settings(Game *g) { apply_render_settings(g); }
 
 /* ================================================================== widgets */
 enum { W_BUTTON, W_OPTION, W_SLIDER, W_SOUND, W_LOCK };
@@ -586,26 +623,47 @@ static void video_draw_entry(ScrollList *l, int index, int x, int y, int w, int 
     }
 }
 
+/* OpenGlHelper.vboSupported: OpenGL 1.5, or GL_ARB_vertex_buffer_object */
+static int gl_vbo_supported(void) {
+    const char *v = (const char *)glGetString(GL_VERSION);
+    int major = 0, minor = 0;
+    if (v && sscanf(v, "%d.%d", &major, &minor) == 2 && (major > 1 || (major == 1 && minor >= 5))) return 1;
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    return ext && strstr(ext, "GL_ARB_vertex_buffer_object") != NULL;
+}
+
 static void video_init(Screen *s, Game *g) {
     (void)g;
     VideoData *d = s->data;
     d->done.n = 0;
     d->done.selected = -1;
-    w_add(&d->done, W_BUTTON, 200, s->width / 2 - 100, s->height - 27, 200, 20, i18n("gui.done"));
+    /* UltraFPS: "UltraFPS Settings..." beside Done, the two 150 wide as on vanilla's two-button screens
+     * (GuiScreenResourcePacks' Open Pack Folder / Done) */
+    if (g_ultrafps) {
+        w_add(&d->done, W_BUTTON, 201, s->width / 2 - 155, s->height - 27, 150, 20, "UltraFPS Settings...");
+        w_add(&d->done, W_BUTTON, 200, s->width / 2 + 5, s->height - 27, 150, 20, i18n("gui.done"));
+    } else {
+        w_add(&d->done, W_BUTTON, 200, s->width / 2 - 100, s->height - 27, 200, 20, i18n("gui.done"));
+    }
     float amount = d->list.amount;
     sl_init(&d->list, s->width, s->height, 32, s->height - 32, 25, 400, s->width / 2 + 124 + 32);
     d->list.amount = amount;
     d->list.ctx = d;
     d->list.draw_entry = video_draw_entry;
-    /* VBOs are not supported by the GL 1.1 renderer: vanilla's fallback copies options up to USE_VBO and stops,
-     * leaving the final entry empty */
+    /* OpenGlHelper.vboSupported (GL 1.5 or ARB_vertex_buffer_object): all sixteen options; otherwise vanilla copies
+     * the options up to USE_VBO into an array one shorter and stops, so Entity Shadows goes too and the last entry is
+     * empty */
     int count = 16, opts[16];
     for (int i = 0; i < 16; i++) opts[i] = -1;
-    for (int i = 0, k = 0; i < 16; i++) {
-        if (VIDEO_OPTIONS[i] == OPT_USE_VBO) break;
-        opts[k++] = VIDEO_OPTIONS[i];
+    if (gl_vbo_supported()) {
+        for (int i = 0; i < 16; i++) opts[i] = VIDEO_OPTIONS[i];
+    } else {
+        for (int i = 0, k = 0; i < 16; i++) {
+            if (VIDEO_OPTIONS[i] == OPT_USE_VBO) break;
+            opts[k++] = VIDEO_OPTIONS[i];
+        }
+        count = 15;
     }
-    count = 15;
     d->nrows = 0;
     for (int i = 0; i < count; i += 2) {
         int r = d->nrows++;
@@ -643,6 +701,12 @@ static void video_mouse_down(Screen *s, Game *g, int x, int y, int button) {
         BackRef back = d->back;
         gui_save_options(g);
         game_display_screen(g, backref_screen(back));
+        return;
+    }
+    if (wd && wd->s.b.id == 201) {   /* UltraFPS Settings... */
+        const ScreenClass *options_parent = d->back.grandparent;
+        gui_save_options(g);
+        game_display_screen(g, screen_ultrafps_settings(options_parent));
         return;
     }
     /* GuiListExtended.mouseClicked -> GuiOptionsRowList.Row.mousePressed */
@@ -691,6 +755,14 @@ const ScreenClass VIDEO_SETTINGS_CLASS = {"GuiVideoSettings", video_init, video_
 Screen *screen_video_settings(Screen *parent) {
     VideoData *d = xcalloc(1, sizeof *d);
     d->back = backref_from(parent);
+    return screen_new(&VIDEO_SETTINGS_CLASS, d);
+}
+
+/* back from the UltraFPS screen: Video Settings over GuiOptions over options_parent */
+Screen *screen_video_settings_back(const ScreenClass *options_parent) {
+    VideoData *d = xcalloc(1, sizeof *d);
+    d->back.parent = &OPTIONS_CLASS;
+    d->back.grandparent = options_parent;
     return screen_new(&VIDEO_SETTINGS_CLASS, d);
 }
 
@@ -949,18 +1021,19 @@ Screen *screen_controls(Screen *parent) {
  * LanguageManager.parseLanguageMetadata: the "language" sections of the default pack.mcmeta (the asset index copy)
  * and of each selected resource pack, the first definition of a code winning; GuiLanguage lists them sorted by code
  * (Language.compareTo) as "name (region)". The list follows the resource stack (rebuilt when it changes). */
-typedef struct { char code[24], name[64], region[64]; } LangEntry;
+typedef struct { char code[24], name[64], region[64]; int bidirectional; } LangEntry;
 
 static LangEntry *g_langs;
 static int g_lang_count, g_langs_gen = -1;
 
-static void lang_add(const char *code, const char *name, const char *region) {
+static void lang_add(const char *code, const char *name, const char *region, int bidirectional) {
     for (int i = 0; i < g_lang_count; i++) if (!strcmp(g_langs[i].code, code)) return;
     g_langs = xrealloc(g_langs, sizeof(LangEntry) * (size_t)(g_lang_count + 1));
     LangEntry *e = &g_langs[g_lang_count++];
     snprintf(e->code, sizeof e->code, "%s", code);
     snprintf(e->name, sizeof e->name, "%s", name);
     snprintf(e->region, sizeof e->region, "%s", region);
+    e->bidirectional = bidirectional;
 }
 
 static int lang_cmp(const void *a, const void *b) { return strcmp(((const LangEntry *)a)->code, ((const LangEntry *)b)->code); }
@@ -978,24 +1051,37 @@ static void langs_load(void) {
     JVal *l = j ? json_get(j, "language") : NULL;
     for (int i = 0; l && l->type == J_OBJ && i < l->count; i++)
         if (l->items[i] && l->items[i]->type == J_OBJ)
-            lang_add(l->keys[i], json_str(l->items[i], "name", ""), json_str(l->items[i], "region", ""));
+            lang_add(l->keys[i], json_str(l->items[i], "name", ""), json_str(l->items[i], "region", ""),
+                     json_bool(l->items[i], "bidirectional", 0));
     json_free(j);
     for (int p = 0; p < assets_active_pack_count(); p++) {
         const AssetPack *pk = assets_active_pack_at(p);
         for (int i = 0; i < pk->language_count; i++)
-            lang_add(pk->languages[i].code, pk->languages[i].name, pk->languages[i].region);
+            lang_add(pk->languages[i].code, pk->languages[i].name, pk->languages[i].region, pk->languages[i].bidirectional);
     }
     if (g_lang_count > 1) qsort(g_langs, (size_t)g_lang_count, sizeof(LangEntry), lang_cmp);
 }
 
 typedef struct { Widgets ws; ScrollList list; BackRef back; } LanguageData;
 
+/* LanguageManager.isCurrentLanguageBidirectional: the current language's metadata, en_us's when the code is unknown */
+int gui_language_bidirectional(const char *code) {
+    langs_load();
+    for (int i = 0; i < g_lang_count; i++) if (!strcmp(g_langs[i].code, code)) return g_langs[i].bidirectional;
+    for (int i = 0; i < g_lang_count; i++) if (!strcmp(g_langs[i].code, "en_us")) return g_langs[i].bidirectional;
+    return 0;
+}
+
 static void language_draw_entry(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered) {
     (void)l; (void)x; (void)w; (void)h; (void)mx; (void)my; (void)hovered;
     char line[160];
     const LangEntry *e = &g_langs[index];
     snprintf(line, sizeof line, "%s (%s)", e->name, e->region);   /* Language.toString */
+    /* GuiLanguage.List.drawSlot: every name is drawn with the bidi flag on (Arabic and Hebrew names read right), then
+     * the flag goes back to the current language's */
+    font_set_bidi(1);
     font_draw_centered(line, g_game.scaled_width / 2, y + 1, 0xFFFFFF);
+    font_set_bidi(gui_language_bidirectional(g_options.lang));
 }
 
 static void language_init(Screen *s, Game *g) {
@@ -1042,6 +1128,7 @@ static void language_mouse_down(Screen *s, Game *g, int x, int y, int button) {
             snprintf(g_options.lang, sizeof g_options.lang, "%s", g_langs[idx].code);
             game_refresh_resources(g);
             font_init(gui_is_unicode());
+            font_set_bidi(gui_language_bidirectional(g_options.lang));   /* setBidiFlag(isCurrentLanguageBidirectional) */
             gui_save_options(g);
             recompute_scaled(g);
             s->width = g->scaled_width;
@@ -1102,8 +1189,8 @@ static void chat_options_init(Screen *s, Game *g) {
     ws->selected = -1;
     for (int n = 0; n < (int)(sizeof CHAT_OPTION_LIST / sizeof CHAT_OPTION_LIST[0]); n++) {
         Widget *wd = w_option(ws, CHAT_OPTION_LIST[n], s->width / 2 - 155 + n % 2 * 160, s->height / 6 + 24 * (n >> 1));
-        /* the narrator needs a text-to-speech engine, which this client does not have */
-        if (CHAT_OPTION_LIST[n] == OPT_NARRATOR) wd->s.b.enabled = 0;
+        /* ScreenChatOptions.initGui: the narrator button works only with a speech engine (NarratorChatListener.isActive) */
+        if (CHAT_OPTION_LIST[n] == OPT_NARRATOR) wd->s.b.enabled = narrator_active();
     }
     w_add(ws, W_BUTTON, 200, s->width / 2 - 100, s->height / 6 + 144, 200, 20, i18n("gui.done"));
 }

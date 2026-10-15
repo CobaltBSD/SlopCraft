@@ -1,0 +1,8 @@
+{
+    "id": "coppermagic",
+    "name": "Coppermagic",
+    "version": "1.0.0",
+    "description": "Forge's registries past blocks and items, from Lua: a potion with its potion types and brewing, an enchantment, a biome in the overworld and in a dimension of its own, a villager profession with its trades, a sound event, advancements with a trigger of the mod's own, and a configuration file of the mod's choosing.",
+    "authors": ["SlopCraft"],
+    "entry": "init.lua"
+}

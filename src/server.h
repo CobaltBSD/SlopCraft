@@ -42,9 +42,9 @@
  *                      world-spawn rules, the 8:1 coordinate scaling, the End's arrival platform and
  *                      Teleporter.placeInPortal (dimension.c), and the portal counter of Entity.onEntityUpdate
  *   server_send.c      the clientbound writers, the PlayerList broadcast helpers, and ServerWorldEventHandler:
- *                      the sounds, world events and particles a world the server owns raises become
- *                      SPacketSoundEffect / SPacketCustomSound / SPacketEffect / SPacketParticles for the
- *                      players in range
+ *                      the sounds and world events a world the server owns raises become SPacketSoundEffect /
+ *                      SPacketCustomSound / SPacketEffect for the players in range (its generic particles show
+ *                      nothing, as vanilla's); WorldServer.spawnParticle's SPacketParticles (sv_world_particles)
  *   server_chunks.c    PlayerChunkMap / PlayerChunkMapEntry: chunk streaming in vanilla's order and budgets, unload,
  *                      block and multi-block changes, SPacketChunkData
  *   server_play.c      NetHandlerPlayServer: the teleport handshake, movement (with handleFalling, so a remote
@@ -210,12 +210,18 @@ ItemStack *server_player_ender_items(const Entity *e);
  * ask here first. */
 const char *server_player_name(const Entity *e);
 
-/* PlayerAdvancements.grantCriterion for a player the server serves: its client is told with an
- * SPacketAdvancementInfo carrying just that advancement, and the completion announcement goes to the whole player
- * list as a chat component instead of into the local client's chat buffer.  Both return 0 when the entity is not
- * a player the server serves, which is when single player takes its own path. */
-int server_advancement_progress(Entity *player, const void *advancement);
-int server_advancement_announce(Entity *player, const char *key, const char *title);
+/* PlayerAdvancements.grantCriterion's announcement for a player the server serves: to the whole player list as a
+ * chat component. 0 when the entity is not a player the server serves. (Its client hears of the progress from the
+ * player's next flushDirty, server_progress.c.) */
+int server_advancement_announce(Entity *player, const char *key, const struct Advancement *advancement);
+void sv_progress_reload_advancements(void);   /* PlayerList.reloadResources (/reload) */
+/* MinecraftServer.getPlayerProfileCache (usercache.json): getProfileByUUID (1 with the name, 0 unknown) and
+ * getGameProfileForUsername (1 with the UUID: an unknown name gets its offline profile, cached); -1 for both when
+ * no server is running */
+int server_profile_by_uuid(const char *uuid, char *name, size_t n);
+int server_profile_by_name(const char *name, char uuid[37]);
+/* EntityPlayer.getDisplayName as a JSON component (team name, "/msg" click, SHOW_ENTITY hover, insertion) */
+void sv_player_display_json(Entity *e, const char *name, char *out, size_t n);
 
 /* NetworkManager + the connection's current INetHandler */
 typedef struct ServerConn {
@@ -240,6 +246,8 @@ typedef struct ServerConn {
     double close_deadline;
     int dead;                  /* closed; removed by the network tick */
     char reason[256];          /* disconnect reason (plain text, for the log) */
+    int fml_marker;            /* [fgmisc] the handshake's address had FML's marker (C00Handshake.hasFMLMarker) */
+    struct FmlConn *fml;       /* [fgmisc] FML's handshake with this client, while it runs (net_fml.c) */
 } ServerConn;
 
 /* Client settings (CPacketClientSettings) */
@@ -275,6 +283,10 @@ struct ServerPlayer {
     int move_packets, last_move_packets;
     int invulnerable_dimension_change;
     int queued_end_exit;
+    /* World.removeEntity took the player out of its world (EntityPlayerMP.changeDimension's End exit): it is in
+     * no entity list and nobody tracks it, but it keeps its world, its chunk map entry and its place in the player
+     * list until recreatePlayerEntity (sv_player_in_world) */
+    int removed_from_world;
     int disconnected;          /* onDisconnect ran */
     /* PlayerChunkMap */
     int chunk_map_added;
@@ -298,9 +310,6 @@ struct ServerPlayer {
     int tracked_self;
     int *entity_remove_queue;  /* EntityPlayerMP.entityRemoveQueue: one SPacketDestroyEntities per tick */
     int remove_queue_count, remove_queue_cap;
-    /* statistics requests / advancement tab */
-    int adv_sent;              /* the first SPacketAdvancementInfo (reset = true) went out */
-    char selected_tab[128];
     /* spectator camera */
     Entity *spectating;
     /* resource pack */
@@ -323,6 +332,8 @@ struct ServerPlayer {
     int digging, dig_x, dig_y, dig_z, dig_start_tick, dig_last_progress;
     int dig_delayed, dig_delayed_x, dig_delayed_y, dig_delayed_z, dig_delayed_start;
     int dig_ticks;
+    /* [gui] DemoPlayerInteractionManager: displayedIntro, demoTimeExpired, demoEndedReminder, gameModeTicks */
+    int demo_intro_shown, demo_expired, demo_reminder, demo_ticks;
     /* per-player state kept for the single-player globals (ender chest; advancements / stats / recipe book) */
     void *selected_tab_extra;
     void *progress;
@@ -385,12 +396,13 @@ typedef struct ServerUserList {
     char file[64];
 } ServerUserList;
 
-/* 3 vanilla dimensions plus MAX_MOD_DIMENSIONS (mods.h) mod ones */
-#define SV_MAX_WORLDS 19
+/* 3 vanilla dimensions plus MAX_MOD_DIMENSIONS (mods.c, 64) mod ones: Advent of Ascension alone has 22 */
+#define SV_MAX_WORLDS 67
 
 typedef struct Server {
     int running;
     int dedicated;             /* DedicatedServer (else IntegratedServer shared to LAN) */
+    int demo;                  /* [gui] MinecraftServer.isDemo: IntegratedServer.setDemo(Minecraft.isDemo) */
     /* the split single player (server_start_split): the server owns its worlds and the host plays through a
      * NetPipe like any other client, so there is no host player and no socket until the world is opened to LAN.
      * This is vanilla's ordinary IntegratedServer; the shared-world integrated server above is the deviation. */
@@ -408,6 +420,8 @@ typedef struct Server {
      * server thread has no business writing them */
     int saving, autosave_timer;
     int stopping;
+    const char *current_task;  /* MinecraftServer.currentTask / percentDone (outputPercentRemaining) */
+    int percent_done;
     Game *g;                   /* the client (integrated) or the headless stand-in (dedicated) */
     char data_dir[1024];       /* MinecraftServer.getDataDirectory: where server.properties / ops.json live */
     char props_path[1200];     /* PropertyManager.getPropertiesFile */
@@ -420,6 +434,7 @@ typedef struct Server {
     int compression_threshold;
     int online_mode;
     int allow_flight, pvp, spawn_animals, spawn_npcs, allow_nether, command_blocks, hardcore;
+    int spawn_monsters;        /* DedicatedServer.allowSpawnMonsters ("spawn-monsters") */
     int build_limit;
     int spawn_protection;
     int player_idle_timeout;   /* minutes, 0 = never */
@@ -481,10 +496,17 @@ void server_close_listener(void);
 int  server_start_split(Game *g, const char *world_dir, const char *level_name, const struct WorldSettings *ws,
                         char *err, size_t errlen);
 int  server_is_split(void);                       /* an integrated server runs (i.e. not the dedicated one) */
+/* MinecraftServer.setUserMessage while server_start_split runs on the client's thread: the language key of what
+ * it is doing (menu.loadingLevel, then menu.generatingTerrain), for the client's loading screen. NULL: nobody asks. */
+extern void (*g_server_user_message_hook)(const char *key);
 /* IntegratedServer.shareToLAN's first half: bind the listening socket of an already-running integrated server.
  * port 0 picks a free ephemeral one (HttpUtil.getSuitableLanPort). */
 int  server_publish_split(int port, char *err, size_t errlen);
 void server_set_paused(int paused);               /* IntegratedServer.tick: only the network runs while paused */
+void server_set_demo(int on);                     /* [gui] the next server is a demo one (--demo) */
+void server_set_bonus_chest(int on);              /* the dedicated server's --bonusChest */
+void server_set_owner(const char *name);          /* the dedicated server's --singleplayer <name> */
+void server_set_universe(const char *dir);        /* the dedicated server's --universe <dir> */
 /* IntegratedServer.tick's difficulty sync: the client's WorldClient difficulty and lock, recorded every client tick
  * and applied by the server's tick (setDifficultyForAllWorlds / the lock) */
 void server_set_client_difficulty(int difficulty, int locked);
@@ -582,12 +604,33 @@ extern SvForgeWindowHooks g_sv_forge_window_hooks;
  * id, or -1. */
 int sv_window_attach_forge(ServerPlayer *sp, int handle, int window_id, const int *layout, int n);
 int sv_window_next_id(ServerPlayer *sp);
+/* [luaent] a Lua mod's container (server_window.c sv_window_open_mod): the mod layer's inventory and what a window
+ * asks of it - Slot.isItemValid, getSlotStackLimit, markDirty after a click, isUsableByPlayer, closeInventory */
+typedef struct SvModContainer {
+    void *inv;
+    int  (*valid)(void *inv, int slot, const ItemStack *st);
+    int  (*limit)(void *inv, int slot);
+    void (*changed)(void *inv, Entity *player);
+    int  (*alive)(void *inv);
+    void (*closed)(void *inv, Entity *player);
+} SvModContainer;
+int sv_window_open_mod(ServerPlayer *sp, ItemStack *items, int n, const char *type_id, const char *title_json,
+                       const int *pos, const SvModContainer *mc);
 void sv_window_property(ServerPlayer *sp, int window_id, int prop, int value);
 int sv_window_open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id, int x, int y, int z,
                          const int *layout, int n);
 void sv_send_payload(ServerPlayer *sp, const char *channel, const uint8_t *data, size_t len);   /* server_send.c */
 void sv_accept_player(ServerConn *c);                          /* NetHandlerLoginServer.tryAcceptPlayer */
 void sv_login_tick(ServerConn *c);                             /* NetHandlerLoginServer.update */
+/* [fgmisc] FML's handshake on the server (net_fml.c): a client refused at the handshake packet (1), the handshake
+ * started instead of the join (1: initializeConnectionToPlayer waits for it), a packet of it, its timeout, its end */
+int  fml_server_refuses(ServerConn *c, int marker);
+int  fml_server_begin(ServerConn *c, ServerPlayer *sp);
+void fml_server_packet(ServerConn *c, int id, PRead *r);
+int  fml_server_handshaking(const ServerConn *c);
+void fml_server_tick(ServerConn *c);
+void fml_conn_free(ServerConn *c);
+void sv_initialize_connection(ServerConn *c, ServerPlayer *sp);   /* server_players.c: initializeConnectionToPlayer */
 void sv_player_disconnected(ServerPlayer *sp, const char *reason);   /* NetHandlerPlayServer.onDisconnect */
 void sv_players_tick(void);                                    /* NetHandlerPlayServer.update for everyone + onTick */
 void sv_broadcast_chat_json(const char *json, int type);       /* PlayerList.sendMessage (host: game_chat) */

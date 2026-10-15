@@ -45,10 +45,13 @@ inertness directly.
             models/block/*.json        optional: overrides the generated model
             models/item/*.json         optional
             blockstates/*.json         optional
+            sounds.json, sounds/*.ogg  optional: the mod's sound events
+            advancements/*.json        optional: the mod's advancements
 \end{verbatim}
 
 Three worked examples are in \src{docs/examples/mods}: \src{examplemod} (a block and an item),
-\src{blockguard} (nothing but events) and \src{copper\_tools} (a dependency on another mod). Between them
+\src{blockguard} (nothing but events) and \src{copper\_tools} (a dependency on another mod); \src{coppercraft} and
+\src{coppermagic} go through the rest of the API. Between them
 they also show both creative-tab models: \src{examplemod} declares a tab of its own and puts its block and its
 ingot on it, and \src{copper\_tools} puts its lamp at the end of vanilla's \emph{Decoration Blocks} instead. Copy
 any of them into \src{<gamedir>/mods} and start the game, or let the Makefile do it:
@@ -61,6 +64,11 @@ any of them into \src{<gamedir>/mods} and start the game, or let the Makefile do
 That target also installs the example Forge mod when a build with a JDK has produced it
 (chapter~\ref{ch:forge}). Nothing else in the game directory is touched, and a mod is picked up on the next
 start --- there is no reload.
+
+The dedicated server (\src{build/slopcraft-server}) loads the Lua mods of its own directory's \src{mods} the same way,
+before its registries are made (\flag{--no-mods} leaves them out): a server and the SlopCraft clients that join it
+with the same mods have the same blocks, items and mobs under the same ids, as Forge servers and clients do, and a
+mod's blocks, screens, tile entities and mobs work for every player. \src{copperworks} is the example that shows it.
 
 With all four installed, the client shows four entries on the Mods screen, a \emph{Copper Lamp} at the end of
 vanilla's \emph{Decoration Blocks} tab, and an \emph{Example Mod} tab of its own on page 2 of the creative menu
@@ -83,13 +91,32 @@ what it found. Every start prints one line naming the directory it searched, wha
 and each mod that loads, and each that does not, gets its own line with the reason. A \texttt{.jar} in the
 directory is a Forge mod rather than a Lua one, and is left to the Forge layer (chapter~\ref{ch:forge}).
 
-The main menu has a \textbf{Mods} button beside \textbf{Minecraft Realms}, in the place Forge puts its own. It
-lists every mod --- Lua and Forge together --- with its name, version, id or jar name and description; a mod that
-failed is listed in red with the error that stopped it. That includes a \texttt{.jar} nothing loaded: a client
-built without the Forge layer, or one that could not find a Java to run it, lists the file by name with the reason
-and what to do about it, rather than leaving the answer in a log line nobody reads. With nothing installed it
-names the directory to put mods in, which is the answer to the question that screen is usually opened to ask. The screen is
-\java{GuiModList} in \src{src/gui\_menus.c}.
+\subsection{The Mods screen}
+\label{sec:modding-mods-screen}
+
+The main menu has a \textbf{Mods} button beside \textbf{Minecraft Realms}, in the place Forge puts its own, and behind
+it is FML's \java{GuiModList} (\src{src/gui\_menus.c}), laid out as FML lays it out. On the left every mod --- Lua and
+Forge together --- with its name, its version and a third line (``Lua mod'', or for a Forge mod FML's child mod
+count); a mod that failed is in red with ``NOT LOADED'' or ``ERRORED''. Above the list are FML's sort buttons
+(Normal, A-Z, Z-A), below it a search field that filters by name (a right click empties it), then \textbf{Config},
+which opens a Forge mod's config screen when it has one, and \textbf{Open mods folder} where FML has a
+\textbf{Disable} button that does nothing in 1.12.2.
+
+Picking a mod fills the panel on the right (FML's \java{GuiModList.Info}, a \java{GuiScrollingList} whose whole content
+is its header): the mod's logo, scaled down to fit $200 \times 65$, then its name, ``Version: \emph{display version}
+(\emph{version})'', ``Mod ID: '\emph{id}' Mod State: Available'', the credits if there are any, the authors, the URL,
+the child mods or ``No child mods for this mod'', a blank line and the \emph{whole} description, word-wrapped to the
+panel with its own line breaks kept. When that is taller than the panel it scrolls: the mouse wheel over it moves it
+half a slot a notch, and the scrollbar at its right edge can be dragged, as in FML. Web addresses in any of the lines
+are links, blue and underlined (\java{ForgeHooks.newChatWithLinks}): a click opens one, through the ``Are you sure?''
+screen when \emph{Prompt on Links} is on and not at all when \emph{Web Links} is off, as a chat link would. A mod that
+did not load shows what it is and the error that stopped it; a Forge mod with no \src{mcmod.info} shows FML's ``No mod
+information found''.
+
+That includes a \texttt{.jar} nothing loaded: a client built without the Forge layer, or one that could not find a
+Java to run it, lists the file by name with the reason and what to do about it, rather than leaving the answer in a
+log line nobody reads. With nothing installed it names the directory to put mods in, which is the answer to the
+question that screen is usually opened to ask.
 
 \subsection{The manifest}
 
@@ -104,8 +131,18 @@ names the directory to put mods in, which is the answer to the question that scr
                         everything the mod registers, a path component inside the resource layer, and what other
                         mods name in their dependencies. Required, and must be unique. \\
 \texttt{name}         & a human-readable name (default: the id) \\
-\texttt{version}      & a version string, shown in the log (default \texttt{0.0.0}). Nothing parses it yet. \\
-\texttt{description}  & one line \\
+\texttt{version}      & a version string, shown in the log (default \texttt{0.0.0}), and the mod's version in FML's
+                        handshake (chapter~\ref{ch:forge}, \emph{FML's handshake}) \\
+\texttt{acceptableRemoteVersions} & what the other side of a connection must have of this mod, as \java{@Mod}'s
+                        field of that name says it: empty (the default) this version exactly, \texttt{"*"} anything,
+                        nothing included --- so a vanilla client may join a world with this mod --- or a Maven version
+                        range (\texttt{"[1.0,2.0)"}). A client that fails is refused with FML's ``Server Mod
+                        rejections'' text; a server's list is never refused \\
+\texttt{description}  & free text for the Mods screen, which shows all of it (up to 4\,KB), wrapped, with its
+                        \texttt{\textbackslash n} line breaks kept \\
+\texttt{authors}      & a string, or an array of them (FML's \texttt{authorList}, which is accepted too) \\
+\texttt{url}, \texttt{credits} & shown on the Mods screen; a web address there is a link \\
+\texttt{logoFile}     & a PNG inside the mod, shown at the top of its panel on the Mods screen \\
 \texttt{entry}        & the Lua file to run, relative to the mod root (default \texttt{init.lua}) \\
 \texttt{dependencies} & an array of mod ids. \texttt{"othermod"} is required --- this mod will not load without
                         it --- and \texttt{"othermod?"} is optional, which only orders the load. The id may be a
@@ -160,14 +197,27 @@ With Lua mods loaded the server's thread also holds a second lock, the \emph{tic
 lock. So a handler on the client's thread --- the tick event, \texttt{sc.schedule}, drawing, key bindings --- sees
 the server's worlds only between two of its ticks, and may read and change them there, as it could when the server
 ticked on the client's thread. A Lua call that comes while the server is ticking waits for it; a tick spent
-generating terrain lets it in between two chunks and then stays out of the way until the client's frame is on
-screen (\texttt{mods\_lock\_yield}), so exploring does not freeze the picture. The Forge layer's calls reach only
-the world of their own side and take the bus lock alone (\texttt{mods\_lock\_forge}): a Forge mod's drawing, its
-client-side entities and tile entities never wait for the server's tick, Lua mods or not. What a handler running on
+generating terrain lets it in between two chunks and before each populate of one chunk's load, and a tick lighting
+new chunks between two chunks of its random-tick pass; the server then stays out of the way for the rest of the
+client's ticks of that frame (\texttt{mods\_lock\_yield}). So a Lua call of the client's waits at most one populate.
+A client tick that had to wait moves the client's tick clock on by the wait, so that its next tick falls after the
+server's tick rather than inside it again. The Forge layer's calls reach only the world of their own side and take
+the bus lock alone (\texttt{mods\_lock\_forge}): a Forge mod's drawing, its client-side entities and tile entities
+never wait for the server's tick, Lua mods or not, and a Forge mod's chunk generator or populator, which holds the
+bus lock as long as it runs, lets them in at its block reads and writes (Chapter~\ref{ch:forge}). What a handler running on
 the server's thread asks of the client --- a line in its chat (\texttt{sc.chat}), a screen (\texttt{sc.gui.open})
 --- is queued and done on the client's thread at the start of its next frame, where vanilla's client runs what its
-server sent it. A drawing pass that has nothing to draw (no \texttt{sc.render.on} handler for it, no tile entity in
-the client's world) does not take either lock at all.
+server sent it.
+
+Drawing does not wait for the server either. A frame's \texttt{sc.render.on} callbacks and Lua tile entity
+renderers are run together once, after the frame's ticks and before anything is drawn, and only if the locks are
+free at that moment (the server between two ticks, or standing aside for this frame's ticks); each pass then draws
+what its callbacks recorded. A frame that comes while the server is ticking does not run them: it draws the last
+recording again, moved by however far the camera has moved since. A recording half a second old, or one of another
+world, is not drawn again --- that frame waits for the locks and records afresh. So a drawing callback runs at most
+once a frame and not on every frame: work that must happen at a steady rate belongs in the tick event. A pass that
+has nothing to draw (no \texttt{sc.render.on} handler for it, no tile entity in the client's world) takes neither
+lock at all.
 A Forge mod's own check, \java{MinecraftServer.isCallingFromMinecraftThread}, answers true on the server's
 thread, and on the game's thread whenever the server is ticking there.
 
@@ -228,9 +278,10 @@ sc.blocks.register {
 }
 \end{verbatim}
 
-\paragraph{States.} A block may have properties, as Forge's \java{BlockStateContainer} gives it --- up to sixteen
-combinations, because every state is a metadata value and is stored in the chunk as it is (the state index, the
-properties sorted by name, the last one varying fastest):
+\paragraph{States.} A block may have properties, as Forge's \java{BlockStateContainer} gives it. With sixteen
+combinations or fewer every state is a metadata value and is stored in the chunk as it is (the state index, the
+properties sorted by name, the last one varying fastest); a block with more says how its states map to the metadata
+(below, \emph{States past the metadata}):
 
 \begin{verbatim}
 sc.blocks.register {
@@ -278,11 +329,76 @@ them. Each gets a table with \texttt{x, y, z}, \texttt{dimension}, \texttt{remot
 \bottomrule
 \end{longtable}
 
+\paragraph{States past the metadata.} A chunk stores sixteen metadata values of a block, so a block with more
+states keeps some of its properties out of them, as a Forge block does: \texttt{actual = \{"north", "south"\}} names
+the properties the metadata does not store (the rest are numbered as above), or \texttt{to\_meta(state)} and
+\texttt{from\_meta(meta)} are \java{getMetaFromState} and \java{getStateFromMeta} written out. Both are asked once per
+state when the block registers. \texttt{actual\_state(ctx)} is \java{getActualState}: it returns the properties the
+world makes of the stored state (a fence's connections, a pipe's arms), and the block's state is that wherever
+vanilla's code asks for it --- the model drawn, the outline, what an entity bumps into, the F3 screen. In a server
+world it is asked every time, on the server's thread; the client world's chunk mesher works on threads that never
+call a mod, so there it is asked on the client's thread when the block, one of its 26 neighbours or its tile
+entity's data changes and when its chunk arrives, and the mesher reads the answer --- the points at which a dynamic
+model is resolved (section~\ref{sec:modding-beyond}). \texttt{extended\_state(ctx)} is \java{getExtendedState}: what
+it returns is the third argument of the block's \texttt{sc.models.block} function. A block's model built in code is
+asked for every state, the unstored ones included.
+
+\paragraph{Shape.} A block's shape is \java{Block}'s methods of it, each a value or a function of the state,
+worked out once per state when the block registers:
+
+\begin{verbatim}
+sc.blocks.register {
+    name = "copper_pipe", opaque = false,
+    properties = { north = "bool", south = "bool" }, actual = { "north", "south" },
+    actual_state    = function(ctx) return { north = ..., south = ... } end,
+    bounding_box    = function(state) return { 5/16, 5/16, 0, 11/16, 11/16, 1 } end,
+    collision_boxes = function(state) return { {...}, {...} } end,
+    face_shape      = "center_small",
+}
+\end{verbatim}
+
+\begin{longtable}{@{}p{0.26\linewidth}p{0.68\linewidth}@{}}
+\toprule
+\textbf{Field} & \textbf{} \\
+\midrule
+\endhead
+\texttt{bounding\_box}      & \java{getBoundingBox}: \texttt{\{x0, y0, z0, x1, y1, z1\}} in blocks; the whole block
+                               when not given. The outline and the default of the rest. \\
+\texttt{collision\_box}     & \java{getCollisionBoundingBox}: the bounding box unless given; \texttt{false} is
+                               \java{NULL\_AABB} (nothing collides). \\
+\texttt{collision\_boxes}   & \java{addCollisionBoxToList}: any number of boxes, \texttt{\{\}} for none; the
+                               collision box when not given. \\
+\texttt{selection\_box}     & \java{getSelectedBoundingBox}: the bounding box unless given. \\
+\texttt{full\_cube}, \texttt{opaque} & \java{isFullCube}, \java{isOpaqueCube}: a bounding box of the whole block
+                               is a full cube, and a full cube is opaque, unless said. \\
+\texttt{light\_opacity}     & \java{getLightOpacity(state)}, 0..255: the \java{Block} constructor's (255 when the
+                               default state is an opaque cube, else 0) unless given. \\
+\texttt{face\_shape}        & \java{getBlockFaceShape}: one of \texttt{solid}, \texttt{bowl},
+                               \texttt{center\_small}, \texttt{middle\_pole\_thin}, \texttt{center},
+                               \texttt{middle\_pole}, \texttt{center\_big}, \texttt{middle\_pole\_thick},
+                               \texttt{undefined}; one per side (\texttt{\{up = ..., default = ...\}}); or a function of
+                               the state and the side. A full cube is \texttt{solid} and anything else
+                               \texttt{undefined} unless said. \\
+\texttt{passable}           & \java{isPassable}: the material's (\texttt{!blocksMovement}) unless given. \\
+\texttt{comparator}         & \java{getComparatorInputOverride}: a number, a function of \texttt{ctx}, or
+                               \texttt{"inventory"} --- \java{Container.calcRedstone} of the block's tile entity's
+                               inventory. \\
+\bottomrule
+\end{longtable}
+
+What a shape depends on in the world is a property of the state, made by \texttt{actual\_state}: that is what Forge's
+fences and walls do, and it is what lets the shapes be worked out ahead and read without calling Lua by the threads
+that ask for them (the server's entities moving, the client's player predicting its own movement, the mesher). The
+two defaults that are the Lua API's own --- a non-full box is not a full cube, and not solid on its faces --- are what
+a Forge mod writes out by hand for such a block; a mod can say otherwise for each.
+
 Returns the registry name, \texttt{"examplemod:copper\_block"}. That is what \texttt{/setblock},
 \texttt{/give} and \texttt{sc.world.set\_block} take, and what the block reports back through the event bus.
 
 Ids are taken from 256 upwards --- vanilla 1.12.2 stops at 255 --- so a mod block can never take an id a vanilla
-block wants. Its item form is created for it automatically and places the block exactly as a vanilla
+block wants. They go over the wire as any block's do: a chunk section whose states need more than 13 bits of the
+global palette (a mod block past id 511) says so in its bits-per-block, as a Forge server's registry makes it, and
+two SlopCraft instances with the same mods see the same blocks. Its item form is created for it automatically and places the block exactly as a vanilla
 \java{ItemBlock} does.
 
 \subsection{Items}
@@ -316,6 +432,34 @@ anything the callback does with a side effect happens twice.
 Which side a mod wants depends on what it is doing: a screen belongs to the client
 (\texttt{e.remote} true), and changing the world or sending the player to another dimension belongs to the
 server (\texttt{e.remote} false). \src{docs/examples/mods/coppercraft} does both in one item.
+
+\paragraph{Tools, armour and food.} An item may be one of Forge's kinds, which is the class a Forge item extends:
+
+\begin{verbatim}
+sc.items.register { name = "copper_pickaxe", durability = 200, repair = "coppercraft:copper_ingot",
+                    enchantability = 14,
+                    tool = { type = "pickaxe", level = 2, efficiency = 5.0, damage = 1.5 } }
+sc.items.register { name = "copper_helmet", repair = "coppercraft:copper_ingot",
+                    armor = { slot = "head", points = 2, toughness = 0, sound = "iron", texture = "copper" } }
+sc.items.register { name = "copper_apple",
+                    food = { hunger = 4, saturation = 0.6, always_edible = false, ticks = 32 } }
+\end{verbatim}
+
+\texttt{tool.type} is \texttt{pickaxe}, \texttt{axe}, \texttt{shovel}, \texttt{hoe}, \texttt{sword} or
+\texttt{shears} --- \java{ItemPickaxe}, \java{ItemAxe}, \java{ItemSpade}, \java{ItemHoe}, \java{ItemSword},
+\java{ItemShears} over a \java{ToolMaterial} of that harvest level, efficiency and damage; the attack damage and
+speed default to what vanilla's class makes of the material and can be given as \texttt{attack\_damage} and
+\texttt{attack\_speed}. The tool mines what its vanilla class mines at that level, wears with use, and its
+main-hand attribute modifiers are in its tooltip and on the player. \texttt{armor.slot} is \texttt{head},
+\texttt{chest}, \texttt{legs} or \texttt{feet} (\java{ItemArmor} with an \java{ArmorMaterial}): the item goes in
+that slot on a shift-click, from a dispenser and with \texttt{/replaceitem}, its points and toughness count in the
+damage worked out and on the HUD, it wears, and the player wears it drawn with
+\src{assets/textures/models/armor/<texture>\_layer\_1.png} (\texttt{\_layer\_2} for the legs).
+\texttt{food} is \java{ItemFood}. \texttt{durability} on any item makes it damageable, \texttt{repair} is what mends
+it in an anvil (\java{getIsRepairable}), and \texttt{enchantability} is \java{getItemEnchantability}. An item is at
+most one of the three kinds. Any item may have \texttt{entity\_lifespan} (\java{Item.getEntityLifespan}): the ticks
+it lives as a dropped item, a number or a function of \texttt{\{stack, dimension, remote\}} that returns one, asked as
+the item entity is made (vanilla's 6000 when absent).
 
 \subsection{Creative tabs}
 
@@ -388,11 +532,10 @@ keys \texttt{tile.<modid>.<name>.name} and \texttt{item.<modid>.<name>.name}. Th
 
 \subsection{Entities}
 
-A mod mob is a vanilla mob with different numbers and a different skin. That is not a simplification of the
-API --- it is what the API can honestly offer: behaviour is virtual methods written in C, and a manifest cannot
-express one. \texttt{base} names the vanilla type whose virtual table the new one starts from, which is exactly
-what a Forge mob that extends \java{EntityZombie} inherits and what one that extends \java{EntityMob} writes out
-by hand.
+A mod mob starts from a vanilla mob: \texttt{base} names the vanilla type whose virtual table the new one starts
+from, which is exactly what a Forge mob that extends \java{EntityZombie} inherits and what one that extends
+\java{EntityMob} writes out by hand. On top of it the mob has its own numbers, its own model, its own AI tasks and its
+own tick, interaction, damage and loot (below).
 
 \begin{verbatim}
 sc.entities.register {
@@ -417,8 +560,97 @@ which is equally true of Forge.
 The three attributes are applied after the base type's constructor has set the base's, which is where a Forge
 mob's \java{applyEntityAttributes} override puts them too. Omitting one keeps the base's value.
 
-Borrowing a renderer copies it, so a re-skin never changes the mob it was borrowed from. There is no spawn egg
-item yet: the colours are recorded and \texttt{/summon} is how you get one.
+Borrowing a renderer copies it, so a re-skin never changes the mob it was borrowed from. With egg colours the type
+has a spawn egg, vanilla's \texttt{minecraft:spawn\_egg} naming it in its \texttt{EntityTag}, as a Forge mob's
+\java{registerModEntity} egg is.
+
+\paragraph{Behaviour of its own.} The methods a Forge mob overrides most are callbacks of the type, run on the
+server for every mob of it:
+
+\begin{verbatim}
+sc.entities.register {
+  name = "copper_golem", base = "villager_golem", ...,
+  loot_table  = "entities/copper_golem",              -- getLootTable
+  on_tick     = function(golem) ... end,               -- onLivingUpdate, after the base's own
+  on_interact = function(golem, player, hand)          -- processInteract
+    return true                                        -- took the click: the base's interaction does not run
+  end,
+  on_hurt     = function(golem, source, amount)        -- attackEntityFrom
+    if source.damage_type == "lava" then return false end   -- refused: no damage
+    return amount / 2                                  -- super.attackEntityFrom with this amount
+  end,                                                 -- nothing: super's, unchanged
+}
+\end{verbatim}
+
+\texttt{source} is \texttt{damage\_type}, and \texttt{source} and \texttt{immediate} (the true and the immediate
+source's entity tables) when there are any. \texttt{player.main\_hand} and \texttt{.off\_hand} are the names of what
+the player holds. \texttt{loot\_table} is a table of the mod's own, \src{assets/loot\_tables/<name>.json}, or any
+\texttt{"namespace:path"}; it replaces the base's (an iron golem's iron) and goes through the
+\texttt{loot\_table\_load} event as a vanilla table does. Without one a mob drops what its base type's table gives
+it. What a mob keeps of its own --- a Forge mob's \java{writeEntityToNBT} --- is an entity capability
+(section~\ref{sec:modding-beyond}), saved with the world and keyed by the mob's UUID.
+
+\paragraph{A model of its own.} \texttt{model} is either a vanilla type whose renderer the mob borrows, or a
+\java{ModelBase} built in code --- \java{ModelRenderer}s with their boxes, rotation points and children --- drawn by a
+\java{RenderLiving} of its own:
+
+\begin{verbatim}
+model = {
+  texture_size = { 64, 32 }, shadow = 0.6, scale = 1.0,
+  parts = {
+    { name = "body", pivot = { 0, 19, 0 }, boxes = { { -5, -2, -4, 10, 4, 9, uv = { 0, 0 } } } },
+    { name = "claw", parent = "body", pivot = { 4, 0, -4 }, rotation = { 0, 0, 0.3 },
+      boxes = { { -1, -1, -5, 3, 3, 5, uv = { 0, 14 } } } },
+  },
+  animate = function(pose, mob, a)                          -- setRotationAngles
+    pose.claw.rx = math.sin(a.age * 0.15) * 0.25
+  end,
+},
+\end{verbatim}
+
+A box is \java{addBox(x, y, z, width, height, depth, delta)} with its texture offset (\java{setTextureOffset}) and
+\texttt{mirror}; a part's \texttt{pivot}, \texttt{rotation} (radians) and \texttt{offset} are its rotation point,
+\java{rotateAngle} and offset, in model pixels. \texttt{animate} gets a pose --- each part's \texttt{x, y, z, rx, ry,
+rz, ox, oy, oz} and \texttt{visible}, at the values the model defines --- the mob, and \java{RenderLivingBase}'s
+arguments for the frame: \texttt{limb\_swing}, \texttt{limb\_amount}, \texttt{age}, \texttt{head\_yaw},
+\texttt{head\_pitch}, \texttt{swing\_progress}, \texttt{partial}, \texttt{child}, \texttt{hurt\_time}. It is run as
+the mod's drawing is (section~\ref{sec:modding-beyond}, \emph{Drawing}): once a frame for the mobs being drawn, before
+anything is drawn and only while the server is not ticking; a frame that comes during a server tick draws the last
+pose. \texttt{texture} is the skin, \src{assets/textures/entity/<texture>.png}. The renderer is vanilla's for the
+rest: the hurt flash, the death roll, the name tag, the shadow.
+
+\paragraph{AI of its own.} \texttt{ai(mob)} is \java{initEntityAI}, run on the server as each mob of the type is
+made, after the base's own --- a Forge override that calls \texttt{super} first; \texttt{sc.ai.clear} starts from
+nothing.
+
+\begin{verbatim}
+ai = function(mob)
+  sc.ai.clear(mob.id, "all")
+  sc.ai.add(mob.id, 0, "swimming")
+  sc.ai.add(mob.id, 3, { mutex = 3,
+      should_execute = function(m, self) ... end, should_continue = ..., start = ..., update = ..., reset = ...,
+      interruptible = ... })
+  sc.ai.add(mob.id, 5, "wander", { speed = 0.8 })
+  sc.ai.add_target(mob.id, 1, "hurt_by_target", { call_for_help = true })
+end,
+\end{verbatim}
+
+\texttt{sc.ai.add} and \texttt{add\_target} are \java{EntityAITasks.addTask} on \java{tasks} and \java{targetTasks}.
+A task is one of vanilla's \java{EntityAIBase} classes by name with its constructor's arguments ---
+\texttt{swimming}, \texttt{wander}, \texttt{wander\_avoid\_water}, \texttt{look\_idle}, \texttt{watch\_closest}
+(\texttt{type}, \texttt{distance}, \texttt{chance}), \texttt{panic}, \texttt{mate}, \texttt{tempt} (\texttt{speed},
+\texttt{items}, \texttt{scared\_by\_movement}), \texttt{follow\_parent}, \texttt{eat\_grass}, \texttt{attack\_melee}
+(\texttt{speed}, \texttt{long\_memory}), \texttt{avoid\_entity}, \texttt{leap\_at\_target}, \texttt{flee\_sun},
+\texttt{restrict\_sun}, \texttt{open\_door}, \texttt{move\_through\_village}, \texttt{follow\_owner},
+\texttt{hurt\_by\_target}, \texttt{nearest\_attackable\_target} (\texttt{type}, \texttt{check\_sight},
+\texttt{nearby\_only}) and the rest of vanilla's --- or one of the mod's own: a table of \texttt{should\_execute},
+\texttt{should\_continue} (\texttt{should\_execute} when not given), \texttt{start}, \texttt{update}, \texttt{reset} and
+\texttt{interruptible}, each \texttt{fn(mob, self)} with \texttt{self} the task's own table, and its \texttt{mutex}
+bits. Both kinds are run by the engine's \java{EntityAITasks} as vanilla's are: by priority and mutex, every third
+tick, in start order. \texttt{sc.ai.remove(id, name or handle [, "target"])}, \texttt{sc.ai.clear(id [, "target" |
+"all"])}, \texttt{sc.ai.tasks(id)} (each task's name, priority, mutex, whether it runs); and for what a task does,
+\texttt{sc.ai.set\_target} / \texttt{target} (\java{setAttackTarget}), \texttt{sc.ai.move\_to(id, x, y, z, speed)} /
+\texttt{stop} / \texttt{no\_path} (\java{PathNavigate}) and \texttt{sc.ai.look\_at} (\java{EntityLookHelper}).
 
 \subsection{Dimensions}
 
@@ -464,11 +696,15 @@ sc.gui.open("forge")           -- from an item callback or an event handler, not
 vanilla: a mod sees the result of a move, as an \java{IInventory.markDirty} listener does, and cannot silently
 refuse one.
 
-The storage belongs to the screen definition, not to a block position --- one inventory per screen, like an ender
-chest rather than like a chest --- because per-position storage needs a tile entity, which is on the list in
-\S\ref{sec:modding-gaps} rather than here. A mod that wants two independent machines registers two screens.
-\texttt{sc.gui.open} opens the screen for the local player; there is no server-side container path yet, so a mod
-cannot open one for a remote player.
+\texttt{sc.gui.open(name, player [, x, y, z])} in server code (a callback whose \texttt{remote} is false, or
+with a player named) is FML's \java{openGui} for an \java{EntityPlayerMP}: the screen opens as a window of the
+server's for that player, remote or the host, over the inventory of the tile entity at \texttt{x, y, z}
+(\emph{Tile entities}, below) or, without a position, the screen's own storage --- one inventory per screen, like an
+ender chest's, saved with the world in \src{<world>/data/slopcraft\_screens.dat}. The window is vanilla's for that
+many slots (a hopper's five, a dispenser's nine, a chest's rows of nine up to 54) with the screen's title, so a
+SlopCraft client draws it, and \texttt{on\_click(ctx)} runs on the server after each click that changed a slot
+(\texttt{ctx.player}, \texttt{x, y, z}). Without a player, on the client, \texttt{sc.gui.open} shows the screen there
+and nowhere else, which is what \java{openGui} does on the client side.
 
 \section{The event bus}
 
@@ -491,8 +727,9 @@ may un-cancel it; a Forge handler's cancellation is seen by the Lua handlers aft
 Every block and item name crossing into Lua is a full \texttt{"namespace:name"} --- \texttt{"minecraft:stone"},
 \texttt{"examplemod:copper\_block"} --- so a comparison is right about every block there is. An entity crosses as a
 table: \texttt{id}, \texttt{type} (\texttt{"minecraft:zombie"}, \texttt{"coppercraft:copper\_golem"}), \texttt{x},
-\texttt{y}, \texttt{z}, \texttt{motion\_x/y/z}, \texttt{dimension}, \texttt{health}, \texttt{dead}, and \texttt{player}
-(the name) for a player or \texttt{item} and \texttt{count} for a dropped item. It is a snapshot: the
+\texttt{y}, \texttt{z}, \texttt{motion\_x/y/z}, \texttt{dimension}, \texttt{health}, \texttt{dead}, \texttt{player}
+(the name) for a player, \texttt{main\_hand} and \texttt{off\_hand} (what a living one holds) and \texttt{item} and
+\texttt{count} for a dropped item. It is a snapshot: the
 \texttt{sc.entities} functions below take the \texttt{id} back to change the entity.
 
 Every event that happens somewhere also carries \texttt{e.entity} (the entity it is about), \texttt{e.player} (when
@@ -547,8 +784,176 @@ events that fire on both sides. Each event is fired where Forge fires its counte
                               a chunk's data has just gone out to the player (\texttt{watch} true) or the chunk was
                               unloaded on the player's side --- the moment to send what the client needs about the
                               chunk's own blocks. (\java{ChunkWatchEvent.Watch}, \java{UnWatch}) \\
+\texttt{server\_tick}, \texttt{world\_tick} & no & \texttt{phase}; the logical server's tick and each of its
+                              worlds', on the server's thread. (\java{ServerTickEvent}, \java{WorldTickEvent}) \\
+\texttt{world\_load}, \texttt{world\_save}, \texttt{world\_unload} & no & a world opened, saved or closed.
+                              (\java{WorldEvent.Load}, \java{.Save}, \java{.Unload}) \\
+\texttt{key\_input}   & no  & a key went down or up in the world. (\java{InputEvent.KeyInputEvent}) \\
 \bottomrule
 \end{longtable}
+
+The rest of Forge's game events are on the same bus, each fired where Forge's patches to vanilla post its own, for
+Lua and Forge handlers alike. Fields marked \emph{rw} may be changed by a handler, and the change is what happens.
+Where Forge's event has a \java{Result}, \texttt{e.result} is \texttt{"allow"}, \texttt{"deny"} or
+\texttt{"default"}. An item stack crosses as \texttt{\{item, count, damage\}}, and a list of drops as an array of
+them that a handler may add to, remove from or replace.
+
+\begin{longtable}{@{}p{0.21\linewidth}p{0.08\linewidth}p{0.65\linewidth}@{}}
+\toprule
+\textbf{Event} & \textbf{Cancel} & \textbf{Fields on \texttt{e}, and the Forge event it is} \\
+\midrule
+\endhead
+\multicolumn{3}{@{}l}{\emph{Living things}} \\
+\texttt{living\_update} & yes & the start of a living thing's tick, both sides; cancelled, the rest of the tick
+                              is skipped. (\java{LivingUpdateEvent}) \\
+\texttt{living\_jump}   & no  & (\java{LivingJumpEvent}) \\
+\texttt{living\_fall}   & yes & \texttt{distance}, \texttt{multiplier} (rw); cancelled, no damage and no sound.
+                              (\java{LivingFallEvent}) \\
+\texttt{living\_drops}  & yes & \texttt{damage\_type}, \texttt{source}, \texttt{looting}, \texttt{recently\_hit},
+                              \texttt{drops} (rw), a player's included. (\java{LivingDropsEvent},
+                              \java{PlayerDropsEvent}) \\
+\texttt{living\_xp\_drop} & yes & \texttt{attacker}, \texttt{xp} (rw), \texttt{original\_xp}.
+                              (\java{LivingExperienceDropEvent}) \\
+\texttt{living\_set\_target} & no & \texttt{target} (none: nil). (\java{LivingSetAttackTargetEvent}) \\
+\texttt{living\_heal}   & yes & \texttt{amount} (rw). (\java{LivingHealEvent}) \\
+\texttt{living\_damage} & yes & \texttt{damage\_type}, \texttt{source}, \texttt{amount} (rw), after armour,
+                              potions and absorption. (\java{LivingDamageEvent}) \\
+\texttt{living\_knockback} & yes & \texttt{attacker}, \texttt{strength}, \texttt{ratio\_x}, \texttt{ratio\_z} (rw).
+                              (\java{LivingKnockBackEvent}) \\
+\texttt{living\_destroy\_block} & yes & \texttt{x, y, z}, \texttt{block}: a wither, a dragon or an enderman about to
+                              break a block. (\java{LivingDestroyBlockEvent}) \\
+\texttt{equipment\_change} & no & \texttt{slot} (\texttt{mainhand}, \texttt{offhand}, \texttt{feet}, \ldots),
+                              \texttt{from}, \texttt{to}. (\java{LivingEquipmentChangeEvent}) \\
+\texttt{use\_item\_start}, \texttt{\_tick}, \texttt{\_stop} & yes & \texttt{stack}, \texttt{duration} (rw): eating,
+                              drinking, drawing a bow, raising a shield. (\java{LivingEntityUseItemEvent.Start},
+                              \java{.Tick}, \java{.Stop}) \\
+\texttt{use\_item\_finish} & no & \texttt{stack}, \texttt{result} (rw). (\java{.Finish}) \\
+\texttt{check\_spawn}   & no  & \texttt{entity\_type}, \texttt{x, y, z}, \texttt{spawner}, \texttt{result} (rw):
+                              allow skips the mob's own checks. (\java{LivingSpawnEvent.CheckSpawn}) \\
+\texttt{allow\_despawn} & no  & \texttt{result} (rw). (\java{LivingSpawnEvent.AllowDespawn}) \\
+\texttt{looting\_level} & no  & \texttt{killer}, \texttt{damage\_type}, \texttt{level} (rw). (\java{LootingLevelEvent}) \\
+\texttt{ender\_teleport} & yes & \texttt{target\_x/y/z}, \texttt{damage} (rw). (\java{EnderTeleportEvent}) \\
+\texttt{struck\_by\_lightning} & yes & \texttt{bolt}. (\java{EntityStruckByLightningEvent}) \\
+\texttt{entity\_mount}  & yes & \texttt{mount}, \texttt{mounting}. (\java{EntityMountEvent}) \\
+\texttt{travel\_dimension} & yes & \texttt{to}. (\java{EntityTravelToDimensionEvent}) \\
+\texttt{projectile\_impact} & yes & \texttt{hit} (\texttt{"block"}: \texttt{x, y, z}; \texttt{"entity"}:
+                              \texttt{target}). (\java{ProjectileImpactEvent}) \\
+\texttt{animal\_tame}   & yes & \texttt{tamer}. (\java{AnimalTameEvent}) \\
+\texttt{baby\_spawn}    & yes & \texttt{mate}; \texttt{child} (rw), the one the parents made, not in the world yet:
+                              another one the handler spawned (its table or its id) is born in its place, nil none.
+                              (\java{BabyEntitySpawnEvent}, \java{setChild}) \\
+\texttt{special\_spawn} & yes & \texttt{entity\_type}, \texttt{x, y, z}, \texttt{spawner}: a mob spawned naturally or
+                              by a spawner, before it is given its equipment and variant; cancelled, it is not.
+                              (\java{LivingSpawnEvent.SpecialSpawn}) \\
+\texttt{potion\_applicable} & no & \texttt{effect} (\texttt{"minecraft:speed"}), \texttt{effect\_id},
+                              \texttt{amplifier}, \texttt{seconds}, \texttt{result} (rw): deny refuses the effect,
+                              allow lets an undead take regeneration or poison. (\java{PotionApplicableEvent}) \\
+\texttt{potion\_added}  & no  & the same, and \texttt{old} (\texttt{amplifier}, \texttt{seconds}) when the entity
+                              already had it. (\java{PotionAddedEvent}) \\
+\texttt{potion\_remove} & yes & the same: milk, \texttt{/effect clear}, \texttt{sc.entities.remove\_effect};
+                              cancelled, the effect stays. (\java{PotionRemoveEvent}) \\
+\texttt{potion\_expiry} & no  & the same, as its time runs out. (\java{PotionExpiryEvent}) \\
+\multicolumn{3}{@{}l}{\emph{Players}} \\
+\texttt{entity\_interact}, \texttt{entity\_interact\_at} & yes & \texttt{target}, \texttt{hand}
+                              (\texttt{hit\_x/y/z} for the second). (\java{PlayerInteractEvent.EntityInteract},
+                              \java{.EntityInteractSpecific}) \\
+\texttt{block\_click}   & yes & \texttt{x, y, z}, \texttt{block}, \texttt{face}, \texttt{deny\_block},
+                              \texttt{deny\_item} (rw). (\java{PlayerInteractEvent.LeftClickBlock}) \\
+\texttt{click\_empty}   & no  & \texttt{button}, \texttt{hand}, on the client. (\java{LeftClickEmpty},
+                              \java{RightClickEmpty}) \\
+\texttt{critical\_hit}  & no  & \texttt{target}, \texttt{vanilla}, \texttt{modifier} and \texttt{result} (rw).
+                              (\java{CriticalHitEvent}) \\
+\texttt{break\_speed}   & yes & \texttt{x, y, z}, \texttt{block}, \texttt{speed}, \texttt{new\_speed} (rw); cancelled,
+                              the block cannot be broken. (\java{PlayerEvent.BreakSpeed}) \\
+\texttt{harvest\_check} & no  & \texttt{block}, \texttt{can\_harvest} (rw). (\java{PlayerEvent.HarvestCheck}) \\
+\texttt{item\_toss}     & yes & \texttt{stack}; cancelled, the item is gone. (\java{ItemTossEvent}) \\
+\texttt{item\_expire}   & yes & \texttt{stack}, \texttt{extra\_life} (rw); cancelled, it lives that much longer.
+                              (\java{ItemExpireEvent}) \\
+\texttt{pickup\_xp}     & yes & \texttt{orb}. (\java{PlayerPickupXpEvent}) \\
+\texttt{player\_clone}  & no  & \texttt{original}, \texttt{was\_death}: copy what the mod keeps on the player.
+                              (\java{PlayerEvent.Clone}) \\
+\texttt{start\_tracking}, \texttt{stop\_tracking} & no & \texttt{target}. (\java{PlayerEvent.StartTracking},
+                              \java{.StopTracking}) \\
+\texttt{player\_sleep}  & no  & \texttt{x, y, z}; \texttt{result} (rw): \texttt{not\_possible\_here},
+                              \texttt{not\_possible\_now}, \texttt{too\_far\_away}, \texttt{other\_problem},
+                              \texttt{not\_safe} refuses the bed. (\java{PlayerSleepInBedEvent}) \\
+\texttt{player\_wake}   & no  & \texttt{immediately}, \texttt{update\_world}, \texttt{set\_spawn}.
+                              (\java{PlayerWakeUpEvent}) \\
+\texttt{sleep\_time\_check}, \texttt{sleep\_location\_check} & no & \texttt{x, y, z}, \texttt{result} (rw).
+                              (\java{SleepingTimeCheckEvent}, \java{SleepingLocationCheckEvent}) \\
+\texttt{flyable\_fall}  & no  & \texttt{distance}, \texttt{multiplier}: a player who may fly landed, which does
+                              no damage. (\java{PlayerFlyableFallEvent}) \\
+\texttt{advancement}   & no  & \texttt{advancement}: one of the player's has just become done.
+                              (\java{PlayerEvent.AdvancementEvent}) \\
+\texttt{player\_set\_spawn} & yes & \texttt{x, y, z}, \texttt{forced}, \texttt{cleared}. (\java{PlayerSetSpawnEvent}) \\
+\texttt{container\_open}, \texttt{container\_close} & no & \texttt{window}. (\java{PlayerContainerEvent}) \\
+\texttt{use\_hoe}       & yes & \texttt{x, y, z}, \texttt{stack}, \texttt{result} (rw): allow when the mod tilled
+                              the ground itself. (\java{UseHoeEvent}) \\
+\texttt{bonemeal}       & yes & \texttt{x, y, z}, \texttt{block}, \texttt{result} (rw). (\java{BonemealEvent}) \\
+\texttt{fill\_bucket}   & yes & \texttt{bucket}, \texttt{hit}, \texttt{x, y, z}; \texttt{result} allow with
+                              \texttt{filled} (rw), the bucket it becomes. (\java{FillBucketEvent}) \\
+\texttt{arrow\_nock}    & no  & \texttt{bow}, \texttt{hand}, \texttt{has\_ammo}, \texttt{result} (rw).
+                              (\java{ArrowNockEvent}) \\
+\texttt{arrow\_loose}   & yes & \texttt{bow}, \texttt{has\_ammo}, \texttt{charge} (rw). (\java{ArrowLooseEvent}) \\
+\texttt{item\_fished}   & yes & \texttt{angler}, \texttt{drops}, \texttt{rod\_damage} (rw). (\java{ItemFishedEvent}) \\
+\texttt{anvil\_update}  & yes & \texttt{left}, \texttt{right}, \texttt{name}; \texttt{output}, \texttt{cost},
+                              \texttt{material\_cost} (rw). (\java{AnvilUpdateEvent}) \\
+\texttt{anvil\_repair}  & no  & \texttt{left}, \texttt{right}, \texttt{output}, \texttt{break\_chance} (rw).
+                              (\java{AnvilRepairEvent}) \\
+\multicolumn{3}{@{}l}{\emph{Blocks and the world}} \\
+\texttt{harvest\_drops} & no  & \texttt{x, y, z}, \texttt{block}, \texttt{harvester}, \texttt{fortune},
+                              \texttt{silk\_touch}; \texttt{chance} and \texttt{drops} (rw).
+                              (\java{BlockEvent.HarvestDropsEvent}) \\
+\texttt{crop\_grow\_pre} & no & \texttt{x, y, z}, \texttt{block}, \texttt{result} (rw): allow grows now, deny
+                              not at all. (\java{CropGrowEvent.Pre}) \\
+\texttt{crop\_grow\_post} & no & \texttt{block}, \texttt{new\_block}. (\java{CropGrowEvent.Post}) \\
+\texttt{farmland\_trample} & yes & \texttt{x, y, z}, \texttt{distance}. (\java{FarmlandTrampleEvent}) \\
+\texttt{note\_play}     & yes & \texttt{x, y, z}, \texttt{instrument}, \texttt{note} (rw). (\java{NoteBlockEvent.Play}) \\
+\texttt{neighbor\_notify} & yes & \texttt{x, y, z}, \texttt{block}, \texttt{sides}, \texttt{force\_redstone}.
+                              (\java{NeighborNotifyEvent}) \\
+\texttt{explosion\_detonate} & no & \texttt{x, y, z}, \texttt{size}; \texttt{blocks} (\texttt{\{x, y, z\}} each)
+                              and \texttt{entities} (rw). (\java{ExplosionEvent.Detonate}) \\
+\texttt{chunk\_load}, \texttt{chunk\_unload} & no & \texttt{chunk\_x}, \texttt{chunk\_z}, both sides.
+                              (\java{ChunkEvent}) \\
+\texttt{chunk\_data\_load}, \texttt{chunk\_data\_save} & no & \texttt{chunk\_x}, \texttt{chunk\_z}, \texttt{data}
+                              (rw), \texttt{keys}: on the server, a chunk just read from its region file (after its
+                              entities are in) or about to be written to it. \texttt{data} is the chunk's root
+                              compound (the one with \texttt{Level} and \texttt{DataVersion}) for the length of the
+                              handler: \texttt{e.data.key} reads a copy of that child as a Lua value,
+                              \texttt{e.data.key = v} writes one there (nil removes it), and what a save's handler
+                              writes is in the file and comes back to the load's; \texttt{keys} lists its children's
+                              names. (\java{ChunkDataEvent.Load}, \java{.Save}) \\
+\texttt{loot\_table\_load} & yes & \texttt{name}, \texttt{json} (rw): a built-in table as it loads; the JSON a
+                              handler leaves is the table. (\java{LootTableLoadEvent}) \\
+\texttt{potion\_brew\_pre} & yes & \texttt{x, y, z}, \texttt{stacks} (rw): the brewing stand's five slots (three
+                              bottles, the ingredient, the fuel) before it brews; cancelled, nothing brews and the
+                              slots become the event's. (\java{PotionBrewEvent.Pre}) \\
+\texttt{potion\_brew\_post} & no & the same, after it brewed. (\java{PotionBrewEvent.Post}) \\
+\texttt{missing\_mappings} & no & \texttt{registry} (\texttt{"minecraft:items"}, \texttt{"minecraft:potions"},
+                              \ldots), \texttt{all\_mappings} and \texttt{mappings}, each \texttt{\{name, id, action,
+                              target\}}: before a world opens, the entries of one registry its save names and the game
+                              has not now --- every registry FML saves, a mod's own included --- all of them, and those of
+                              the handler's own mod. A handler sets \texttt{action} to \texttt{"ignore"},
+                              \texttt{"warn"}, \texttt{"fail"}, or \texttt{"remap"} with \texttt{target} the entry's
+                              name now; what nobody answered is what the player is asked about.
+                              (\java{RegistryEvent.MissingMappings}) \\
+\multicolumn{3}{@{}l}{\emph{The client}} \\
+\texttt{client\_connect}, \texttt{client\_disconnect} & no & \texttt{local}.
+                              (\java{FMLNetworkEvent.ClientConnectedToServerEvent}, \ldots) \\
+\texttt{fov\_update}    & no  & \texttt{fov}, \texttt{new\_fov} (rw). (\java{FOVUpdateEvent}) \\
+\texttt{mouse}          & yes & \texttt{button}, \texttt{pressed}, \texttt{wheel}. (\java{MouseEvent}) \\
+\texttt{play\_sound}    & yes & \texttt{original}, \texttt{sound} (rw: another sound in its place),
+                              \texttt{category}, \texttt{volume}, \texttt{pitch}, \texttt{x, y, z}.
+                              (\java{PlaySoundEvent}) \\
+\texttt{gui\_open}      & yes & \texttt{screen} (\texttt{"inventory"}, \texttt{"chat"}, \ldots; nil when one
+                              closes). (\java{GuiOpenEvent}) \\
+\texttt{item\_tooltip}  & no  & \texttt{stack}, \texttt{advanced}, \texttt{lines} (rw), the lines after the
+                              name. (\java{ItemTooltipEvent}) \\
+\bottomrule
+\end{longtable}
+
+Most of these come once per entity or block. An event no handler listens to --- Lua or Forge --- is not built at
+all, so a game with mods that do not care pays a load and a branch for it.
 
 \section{The rest of the API}
 
@@ -586,14 +991,24 @@ match any.
     sequences, and every Forge mod's generation, are untouched \\
 \texttt{sc.config.get(key, default)}, \texttt{.set(key, value)}, \texttt{.save()} & \src{config/<mod>.cfg}, one
     \texttt{key=value} a line; a missing key is written with its default, so the file lists every setting \\
+\texttt{sc.config.open(path)} & Forge's \java{Configuration} over any file under \src{config/}
+    (section~\ref{sec:modding-registries}) \\
 \multicolumn{2}{@{}l}{\emph{Entities}} \\
 \texttt{sc.entities.spawn(type, x, y, z [, dim])} & as \texttt{/summon} does it; returns the entity \\
 \texttt{sc.entities.get(id [, dim])}, \texttt{.near(x, y, z, r [, type [, dim]])} & look entities up \\
-\texttt{sc.entities.damage(id, n)}, \texttt{.heal(id, n)}, \texttt{.kill(id)} & \java{attackEntityFrom},
-    \java{heal}, \java{onKillCommand} \\
+\texttt{sc.entities.damage(id, n [, dim [, type [, attacker]]])}, \texttt{.heal(id, n)}, \texttt{.kill(id)} &
+    \java{attackEntityFrom} with \java{DamageSource.GENERIC}, one of vanilla's sources by name (\texttt{"inFire"},
+    \texttt{"lava"}, \texttt{"fall"}, \texttt{"magic"}, \ldots) or, given an attacker's id, \java{causeMobDamage} /
+    \java{causePlayerDamage}; \java{heal}; \java{onKillCommand} \\
 \texttt{sc.entities.teleport(id, x, y, z)}, \texttt{.set\_motion(id, x, y, z)} & move one \\
 \texttt{sc.entities.effect(id, effect, seconds [, amplifier])} & \java{addPotionEffect}, by name
     (\texttt{"speed"}) \\
+\texttt{sc.entities.remove\_effect(id, effect)}, \texttt{.effects(id)} & \java{removePotionEffect};
+    \java{getActivePotionEffects} as \texttt{\{effect, effect\_id, amplifier, seconds\}} \\
+\texttt{sc.ai.add}, \texttt{.add\_target}, \texttt{.remove}, \texttt{.clear}, \texttt{.tasks} & a mob's
+    \java{EntityAITasks} (\emph{AI of its own}, above) \\
+\texttt{sc.ai.set\_target}, \texttt{.target}, \texttt{.move\_to}, \texttt{.stop}, \texttt{.no\_path},
+    \texttt{.look\_at} & \java{setAttackTarget}, \java{PathNavigate}, \java{EntityLookHelper} \\
 \multicolumn{2}{@{}l}{\emph{Players}} \\
 \texttt{sc.players.list()}, \texttt{.get(name)} & the names; a player's entity table plus \texttt{food},
     \texttt{xp\_level}, \texttt{game\_mode}, \texttt{sneaking}, \texttt{held} \\
@@ -602,6 +1017,8 @@ match any.
 \texttt{sc.players.teleport(name, x, y, z [, dim])}, \texttt{.set\_game\_mode(name, 0..3)} & \\
 \texttt{sc.players.inventory(name)} & \texttt{\{[slot] = \{item, count, damage\}\}}: 0--35 main, 36--39 armour
     from the feet up, 40 the off hand \\
+\texttt{sc.items.held(name [, "off\_hand"])}, \texttt{.stack(name, slot)}, \texttt{.read(ref)} & a reference to a
+    stack, for its capabilities; the stack with its \texttt{caps} \\
 \texttt{sc.player.change\_dimension(dim)} & travel, as the wand in the example does \\
 \multicolumn{2}{@{}l}{\emph{The world}} \\
 \texttt{sc.world.get\_block(x, y, z [, dim])}, \texttt{.set\_block(x, y, z, name [, dim])} & a block's registry name;
@@ -655,6 +1072,35 @@ them. \texttt{tile:sync()} sends it to the clients watching the chunk (\java{get
 \java{markDirty}. \texttt{sc.tiles.get(x, y, z [, dim])} finds one. \texttt{render} is a
 \java{TileEntitySpecialRenderer}: it draws with the tile's corner at the origin.
 
+A tile ticks in its place in the world's one list of ticking tile entities (\java{World.tickableTileEntities}),
+in the order the tiles were added, between vanilla's own and a Forge mod's --- a hopper beside a mod's machine
+sees the machine as it was left by its tick in vanilla's order, not after every other tile has run.
+
+\paragraph{Inventories.} A tile type's \texttt{inventory} gives each of its tiles slots of its own --- an
+\java{IInventory}, or an \java{ISidedInventory} with \texttt{sides}:
+
+\begin{verbatim}
+inventory = {
+    size = 27, stack_limit = 64,                        -- getSizeInventory, getInventoryStackLimit
+    sides = { down = { 18, 19, ... }, default = { 0, 1, ... } },   -- getSlotsForFace
+    valid       = function(tile, slot, stack) end,      -- isItemValidForSlot
+    can_insert  = function(tile, slot, stack, side) end,  -- canInsertItem
+    can_extract = function(tile, slot, stack, side) end,  -- canExtractItem
+    on_change   = function(tile) end,                   -- markDirty, after a hopper, a window or a dropper
+    drop_on_break = true, screen = "crate",
+},
+\end{verbatim}
+
+The slots are the engine's, saved in the tile's record as vanilla's \texttt{Items}, so a hopper, a dropper, a hopper
+minecart and a pipe of another mod reach them from each side as Forge's \java{SidedInvWrapper} does, a comparator reads
+them (\texttt{comparator = "inventory"} on the block), \texttt{/replaceitem block}, \texttt{/blockdata} and
+\texttt{/setblock} (which empties it first, as vanilla's does) see them, and breaking the block drops them
+(\java{InventoryHelper.dropInventoryItems}) unless \texttt{drop\_on\_break} is false. The inventory is the server's:
+\texttt{tile:get\_item(slot)}, \texttt{:set\_item(slot, stack)}, \texttt{:items()}, \texttt{:size()},
+\texttt{:insert(stack [, side])} (what did not fit), \texttt{:extract(slot, n)}, \texttt{:comparator()},
+\texttt{:open(player)} (its screen, as \texttt{sc.gui.open} with the tile's position) and \texttt{:stack(slot)} (a
+reference for the stack's capabilities). A stack is \texttt{\{item, count, damage\}} or \texttt{"mod:item@damage"}.
+
 \subsection{Capabilities}
 
 \texttt{sc.capabilities.register\{name, default, persist\}} declares one; \texttt{sc.capabilities.get(name, kind,
@@ -663,6 +1109,19 @@ them. \texttt{tile:sync()} sends it to the clients watching the chunk (\java{get
 function of the owner) the first time. Players and entities are keyed by UUID. \texttt{.has} and \texttt{.remove}
 do what they say. A persistent capability is kept in \src{<world>/data/slopcraft\_capabilities.dat}, written with the
 world and read when it opens (Forge's \java{ICapabilitySerializable}).
+
+\paragraph{On item stacks.} \texttt{sc.capabilities.register\{name, default, items = \{"battery"\}\}} (or
+\texttt{attach = function(stack) ... end}) attaches the capability to every stack of those items, as an
+\java{AttachCapabilitiesEvent<ItemStack>} handler does. Its data is the stack's: kept in its \texttt{ForgeCaps} ---
+beside \texttt{tag} when the stack is saved, as Forge's \java{ItemStack.writeToNBT} writes it, so a Forge world's are
+read and kept and Forge reads ours --- moved, split and copied with the stack, and two stacks whose data differs do
+not stack (\java{areCapsCompatible}). A stack is reached by where it is: \texttt{sc.items.held(player [,
+"off\_hand"])}, \texttt{sc.items.stack(player, slot)}, \texttt{tile:stack(slot)}, and an item callback's
+\texttt{e.stack}; \texttt{sc.capabilities.get(name, "stack", ref)} gives the data, which the code may change --- it is
+written into the stack when the call into Lua returns, if the same stack is still there. Forge sends a stack's
+capabilities to no client; \texttt{sync = true} is the mod's \java{getNBTShareTag} including them, and then a
+client-side stack (a tooltip's \texttt{e.stack.caps}) has them too. \texttt{sc.items.read(ref)} is the stack with
+its \texttt{caps}.
 
 \subsection{Key bindings}
 
@@ -678,10 +1137,13 @@ world and read when it opens (Forge's \java{ICapabilitySerializable}).
 \texttt{draw:push()}, \texttt{:pop()}, \texttt{:translate}, \texttt{:rotate(deg, x, y, z)}, \texttt{:scale},
 \texttt{:color(r, g, b, a)}, \texttt{:bind(texture)}, \texttt{:enable(cap)}, \texttt{:disable(cap)} (\texttt{blend},
 \texttt{texture}, \texttt{depth}, \texttt{cull}, \texttt{lighting}, \texttt{alpha}, \texttt{fog}),
-\texttt{:depth\_mask}, \texttt{:blend\_func}, \texttt{:line\_width}; \texttt{:draw(mode, format, vertices)} (a
-\java{Tessellator} draw: \texttt{"lines"}, \texttt{"quads"}, \ldots; a format of \texttt{"tex"}, \texttt{"color"},
-\texttt{"light"}, \texttt{"normal"}); and the helpers \texttt{:line}, \texttt{:box} (an outline, as a selection box
-is drawn), \texttt{:rect} and \texttt{:text}. A world callback's coordinates are relative to the camera,
+\texttt{:depth\_mask}, \texttt{:blend\_func}, \texttt{:blend\_func\_separate(src, dst, src\_alpha, dst\_alpha)},
+\texttt{:line\_width}; \texttt{:lightmap(on)} and \texttt{:light(block, sky)} (\java{EntityRenderer.enableLightmap}
+and \java{OpenGlHelper.setLightmapTextureCoords}: the world's light map, at the light values 0--240 given, or each
+vertex's own); \texttt{:draw(mode, format, vertices)} (a \java{Tessellator} draw: \texttt{"lines"},
+\texttt{"quads"}, \ldots; a format of \texttt{"tex"}, \texttt{"color"}, \texttt{"light"} --- block and sky light,
+which the light map reads where it is on --- and \texttt{"normal"}); and the helpers \texttt{:line}, \texttt{:box}
+(an outline, as a selection box is drawn), \texttt{:rect} and \texttt{:text}. A world callback's coordinates are relative to the camera,
 \texttt{draw.camera}; a HUD callback's are the scaled screen, \texttt{draw.width} by \texttt{draw.height}.
 
 \subsection{Models}
@@ -723,6 +1185,269 @@ A manifest's \texttt{"coremod": "core.lua"} names a file that runs before every 
 Lua: every mod's entry point passes through it as it loads, and what it returns is what runs. A coremod may also
 replace \texttt{sc.*} functions before any mod uses them. \texttt{sc.core} refuses an ordinary entry point.
 
+\section{Forge's other registries}
+\label{sec:modding-registries}
+
+What a Forge mod registers in \java{RegistryEvent.Register} beyond blocks, items, mobs and dimensions --- potions,
+potion types, enchantments, biomes, villager professions and sound events --- a Lua mod registers with the calls below,
+while it loads. Each entry gets the number Forge's registry would give it, the lowest free one (a potion 0 and then 28
+up, an enchantment 11 up, a biome 40 up, a profession 6 up, a sound event past vanilla's), and is the engine's own from
+then on: the game asks it what vanilla's code asks the Java object, and where a Forge mod would override a method the
+mod gives a function (\src{src/mods\_reg.c}, \src{src/mod\_lua\_reg.c}). With the Forge layer loaded each one also
+stands in Forge's registry of its kind under its name and number, so a Forge mod's entries take other numbers and a
+Forge mod that looks one up by name finds it (chapter~\ref{ch:forge}). \src{docs/examples/mods/coppermagic} uses every
+call in this section.
+
+\subsection{Potions}
+
+\begin{verbatim}
+local GALVANIZED = sc.potions.register {
+    name = "galvanized", display_name = "Galvanized",    -- effect.<mod>.<name> (key = "..." for another)
+    color = 0xD8803A,                                     -- getLiquidColor
+    bad = false, beneficial = true, instant = false,      -- isBadEffect, isBeneficial, isInstant
+    icon = "gui/effects", icon_u = 0, icon_v = 0, icon_size = 18,   -- or icon_index on vanilla's sheet
+    attributes = {{ attribute = "generic.knockbackResistance", uuid = "6f2b1d6e-...", amount = 0.25, operation = 0 }},
+    ready   = function(duration, amplifier) return duration % 40 == 0 end,   -- isReady
+    perform = function(entity, amplifier) sc.entities.heal(entity.id, 1) end, -- performEffect
+    affect  = function(source, indirect, target, amplifier, health) end,      -- affectEntity (instant ones)
+    curative_items = { "minecraft:milk_bucket" },                             -- getCurativeItems
+}
+\end{verbatim}
+
+The potion is an effect of the engine's like vanilla's: it counts down on an entity, goes to the client in
+\java{SPacketEntityEffect}, is saved, \texttt{/effect} and \texttt{sc.entities.effect} know its name, the potion events
+carry it, and the HUD and the inventory draw its frame with the mod's 18\,$\times$\,18 picture from
+\src{assets/textures/<icon>.png} where vanilla's icon goes. While it lasts each attribute modifier is on the entity,
+named and scaled as \java{Potion.applyAttributesModifiersToEntity} does it (the amount times the amplifier plus one),
+and the potion's tooltip lists them. Without \texttt{ready} a potion is ready as \java{Potion}'s are --- never, or for an
+instant one \java{PotionHealth}'s \texttt{duration >= 1}; without \texttt{affect} an instant potion's splash or drink
+runs \texttt{perform}, as \java{Potion.affectEntity} does. Milk cures what Forge's \java{curePotionEffects} cures:
+each effect whose \texttt{curative\_items} hold the milk bucket, which is every potion's but one that gives a list
+without it. \texttt{sc.potions.id(name)} is \java{Potion.getIdFromPotion}.
+
+\subsection{Potion types and brewing}
+
+\begin{verbatim}
+sc.potions.type { name = "galvanized", display_name = "Galvanization", effects = {{ GALVANIZED, 3600, 0 }} }
+sc.potions.type { name = "long_galvanized", base = "galvanized", effects = {{ GALVANIZED, 9600, 0 }} }
+sc.brewing.mix("minecraft:awkward", "minecraft:iron_nugget", "coppermagic:galvanized")   -- PotionHelper.addMix
+sc.brewing.container("minecraft:potion", "minecraft:slime_ball", "minecraft:splash_potion") -- addContainerRecipe
+sc.brewing.recipe { input = "minecraft:potion", ingredient = "minecraft:dye@4",          -- BrewingRecipeRegistry
+                    output = "minecraft:experience_bottle", count = 1, potion = nil }
+\end{verbatim}
+
+A \java{PotionType} is what an item's \texttt{Potion} tag names: drinking, splashing, a lingering cloud and a tipped
+arrow give its effects, the bottle is their colour, and it is called \texttt{potion.effect.<base>} (and
+\texttt{splash\_potion}, \texttt{lingering\_potion}, \texttt{tipped\_arrow}), which \texttt{display\_name} fills in as
+``Potion of \ldots'' when no \src{.lang} file does. The creative tabs list the mod's types after vanilla's under each
+of the four items, as \java{getSubItems} walks \java{PotionType.REGISTRY}, and the search tab finds them.
+
+Brewing is Forge's \java{BrewingRecipeRegistry}: vanilla's \java{PotionHelper} first, with a mod's mixes added to its
+two lists after vanilla's own (container mixes before type mixes, as \java{doReaction} tries them), then each
+\java{BrewingRecipe} in the order it was added --- an input and an ingredient matched as \java{OreDictionary.itemMatches}
+matches them (the item, and the metadata unless none was given; an \texttt{"ore:name"} ingredient is a
+\java{BrewingOreRecipe}), the output a fresh stack. A recipe's input and ingredient are valid in the stand's slots for
+a hopper too, as Forge's \java{isValidInput} and \java{isValidIngredient} make them. The brewing stand posts
+\java{PotionBrewEvent.Pre} (cancellable: nothing brews, the slots become the event's) and \java{.Post}, as the Lua events
+\texttt{potion\_brew\_pre} and \texttt{potion\_brew\_post} with the stand's five slots in \texttt{e.stacks}.
+
+\subsection{Enchantments}
+
+\begin{verbatim}
+sc.enchantments.register {
+    name = "conductive", display_name = "Conductive",  -- enchantment.<mod>.<name>
+    rarity = "rare",                                   -- common, uncommon, rare, very_rare
+    type = "weapon",                                   -- all, armor, armor_feet .. armor_head, weapon, digger,
+                                                       -- fishing_rod, breakable, bow, wearable; or a function(item)
+    slots = { "mainhand" },                            -- getEntityEquipment's
+    min_level = 1, max_level = 3,
+    min_enchantability = { base = 12, per_level = 11 }, -- or function(level); default 1 + 10 * level
+    max_enchantability = { base = 50, per_level = 0 },  -- default min + 5
+    treasure = false, curse = false, allowed_on_books = true,
+    incompatible = { "minecraft:sharpness" },          -- or compatible = function(other, default)
+    can_apply = function(stack, default) end,          -- canApply
+    can_apply_at_table = function(stack, default) end, -- canApplyAtEnchantingTable
+    damage_bonus = function(level, creature) return 1.5 * level end,   -- calcDamageByCreature
+    protection = function(level, source) return 0 end,                -- calcModifierDamage
+    on_entity_damaged = function(user, target, level) end,             -- onEntityDamaged
+    on_user_hurt = function(user, attacker, level) end,                -- onUserHurt
+}
+\end{verbatim}
+
+The enchantment is one of \java{Enchantment.REGISTRY}'s at its number, in its order: the enchanting table offers it
+(Forge's \java{getEnchantmentDatas}: \texttt{can\_apply\_at\_table}, or a book and \texttt{allowed\_on\_books}, the
+highest level whose enchantability range holds the table's level), the anvil combines it under its compatibility and
+maximum, a librarian may sell its book, \texttt{enchant\_randomly} loot and \texttt{/enchant} name it, the tooltip
+shows its name (red for a curse) and the creative tabs list its books at its place among vanilla's. Its effects are run
+where vanilla runs every enchantment's: \texttt{damage\_bonus} in \java{getModifierForCreature} (a creature of
+\texttt{"undefined"}, \texttt{"undead"}, \texttt{"arthropod"} or \texttt{"illager"}), \texttt{protection} in
+\java{getEnchantmentModifierDamage} (the source as an \texttt{entity\_hurt} handler sees it), \texttt{on\_entity\_damaged}
+and \texttt{on\_user\_hurt} in \java{applyArthropodEnchantments} and \java{applyThornEnchantments}, each stack's
+enchantments in their NBT order. A type is checked against what an item is, a Lua mod's sword being an
+\java{ItemSword}. A mod that reads an enchantment in its own handlers has \texttt{sc.enchantments.level(name, id,
+slot)} (\java{getEnchantmentLevel}), \texttt{.max\_level(name, id)} (\java{getMaxEnchantmentLevel} over the
+enchantment's slots), \texttt{.list(id, slot)} and \texttt{.id(name)}.
+
+\subsection{Biomes}
+
+\begin{verbatim}
+GROVE = sc.biomes.register {
+    name = "copper_grove", display_name = "Copper Grove",
+    base = "birch_forest",            -- the vanilla Biome class it extends ("" for Biome itself)
+    temperature = 0.8, rainfall = 0.5, base_height = 0.15, height_variation = 0.15,   -- BiomeProperties
+    water_color = 0xE0A060, snow = false, rain = true,
+    grass_color = 0xC89A50, foliage_color = 0xD87A30,   -- getGrassColorAtPos / getFoliageColorAtPos
+    sky_color = nil,                                    -- getSkyColorByTemp
+    top_block = "minecraft:grass", filler_block = "minecraft:dirt",
+    decorator = { trees = 6, flowers = 4, grass = 6 },  -- BiomeDecorator's counts
+    mutation_of = nil,                                  -- BiomeProperties.setBaseBiome
+    generation = {{ "warm", 10 }},                      -- BiomeManager.addBiome
+    village = true, spawn_biome = true, stronghold = nil, ocean = false,
+    types = { "FOREST", "MAGICAL" },                    -- BiomeDictionary
+    spawns = { creature = {{ "minecraft:cow", 8, 2, 4 }} },   -- replaces the class's list of that category
+    spawning_chance = nil,
+    tree = function(random) return "birch" end,         -- getRandomTreeFeature
+    decorate = function(ctx) end,                       -- Biome.decorate, after its class's
+}
+\end{verbatim}
+
+A Lua biome is one of the engine's generators' biomes as vanilla's are: the overworld's layers place it where
+\java{BiomeManager} has it (\texttt{generation}: \texttt{desert}, \texttt{warm}, \texttt{cool} or \texttt{icy} with a
+weight, Forge's \java{GenLayerBiome} drawing \texttt{nextInt(total)} over a list a mod changed and vanilla's
+\texttt{nextInt(total / 10) * 10} over the others, which is vanilla's own draw), the noise reads its heights, its
+top and filler blocks surface it, its class's decorator decorates it with the counts the mod gave, and its trees, its
+flowers and its own \texttt{decorate} draw from the decorator's Random; it rains, snows and tints the grass, the
+leaves and the water as it says. \texttt{tree} names a vanilla tree (\texttt{oak}, \texttt{big\_oak}, \texttt{birch},
+\texttt{super\_birch}, \texttt{spruce}, \texttt{pine}, \texttt{mega\_spruce}, \texttt{mega\_pine}, \texttt{swamp},
+\texttt{jungle}, \texttt{jungle\_shrub}, \texttt{mega\_jungle}, \texttt{savanna}, \texttt{roofed}); \texttt{decorate(ctx)}
+gets the chunk's corner (\texttt{ctx.x}, \texttt{ctx.z}), \texttt{ctx.random} and \texttt{ctx.dimension}, and the
+\texttt{sc.world} calls reach the world being populated. Its class is its own, as a Forge mod's subclass is: the layers'
+\java{isEqualTo} matches it alone. \texttt{village}, \texttt{spawn\_biome} and \texttt{stronghold} are
+\java{addVillageBiome}, \java{addSpawnBiome} and \java{addStrongholdBiome} (false: \java{removeStrongholdBiome}),
+\texttt{ocean} puts it in \java{BiomeManager.oceanBiomes}. A biome's mobs are its class's lists with the categories in
+\texttt{spawns} replaced, and its \texttt{spawning\_chance} is \java{getSpawningChance}.
+
+\texttt{sc.biomes.add\_to\_generation(type, biome, weight)} and \texttt{.remove\_from\_generation(type, biome)} change
+the generator's lists for any biome, \texttt{.spawn\_biome}, \texttt{.village\_biome} and \texttt{.stronghold\_biome(biome,
+allow)} the others; \texttt{.add\_spawn(biomes, category, entity, weight, min, max)} and \texttt{.remove\_spawn(biomes,
+category, entity)} are \java{EntityRegistry.addSpawn} and \java{removeSpawn} on any biome, vanilla's included (an entry
+of the entity already there updated in place, as Forge's is). \texttt{.types(biome)}, \texttt{.has\_type(biome,
+type)}, \texttt{.with\_type(type)} and \texttt{.add\_types(biome, \{...\})} are \java{BiomeDictionary}, vanilla's
+biomes with Forge's types and a biome given none with \java{makeBestGuess}'s; a type nobody declared is made, as
+\java{Type.getType} makes it. \texttt{.id(name)} is \java{Biome.getIdForBiome}.
+
+A dimension takes a biome by name: \texttt{sc.dimensions.register\{generator = "overworld", biome = GROVE\}} is the
+overworld's generator over that one biome (\java{BiomeProviderSingle}), and a \texttt{custom} generator's chunks are of
+it.
+
+\subsection{Villager professions and trades}
+
+\begin{verbatim}
+sc.villagers.profession {
+    name = "coppersmith",
+    skin = "entity/villager/coppersmith", zombie_skin = "entity/zombie_villager/coppersmith",
+    careers = {{ name = "coppersmith", display_name = "Coppersmith",       -- entity.Villager.<name>
+        trades = {
+            [1] = { { emerald_for = "minecraft:iron_nugget", price = { 18, 24 } },               -- EmeraldForItems
+                    function(villager, random) return {{ buy = "minecraft:emerald#3", sell = "minecraft:glowstone" }} end },
+            [2] = { { enchanted = "minecraft:iron_sword", price = { 6, 9 } },                    -- ListEnchantedItemForEmeralds
+                    { buy = "minecraft:iron_ingot", buy_count = { 4, 6 },                        -- ItemAndEmeraldToItem
+                      sell = "minecraft:golden_apple", sell_count = { 1, 1 } } },
+        } }},
+}
+sc.villagers.trade("minecraft:priest", "cleric", 2, { sell = "minecraft:iron_nugget", price = { -8, -6 } })
+\end{verbatim}
+
+A profession comes after vanilla's six at Forge's numeric id, with its careers, skins (\src{assets/textures/<skin>.png})
+and names: a villager or a zombie villager rolls it among all of them, saves it as Forge does
+(\texttt{ProfessionName}), wears its skin, and its trading screen is titled by its career. A career's trades at each
+level are vanilla's \java{ITradeList} classes --- \texttt{emerald\_for} (\java{EmeraldForItems}), \texttt{sell}
+(\java{ListItemForEmeralds}, a negative price being items per emerald), \texttt{buy} with \texttt{sell}
+(\java{ItemAndEmeraldToItem}), \texttt{enchanted} (\java{ListEnchantedItemForEmeralds}), \texttt{enchanted\_book = true}
+(\java{ListEnchantedBookForEmeralds}), each drawing from the villager's own Random in vanilla's order --- a fixed
+\texttt{\{buy1, buy2, sell, max\_uses\}}, or the mod's own function, which gets the villager and its Random and returns
+the offers it adds (\texttt{\{buy, buy2, sell, max\_uses, uses, reward\_exp\}}, a stack a name with
+\texttt{"@meta\#count"} or a table). \texttt{sc.villagers.trade} is \java{VillagerCareer.addTrade} on any profession's
+career --- vanilla's, a Lua mod's or a Forge mod's --- by name; a vanilla career's offers are vanilla's and then the mods',
+the Lua mods' first, as they register first.
+
+\subsection{Sound events}
+
+\texttt{sc.sounds.register("zap")} is a \java{SoundEvent} of the mod's own, \texttt{"coppermagic:zap"}. A mod's
+\src{assets/sounds.json} is read with vanilla's, its \texttt{sounds} named \texttt{"<mod>:<path>"} and loaded from
+\src{assets/sounds/<path>.ogg}, its subtitles shown from the mod's \src{.lang} lines. The server's
+\texttt{sc.world.play\_sound} plays it to everyone near (a name vanilla's registry has not goes out as
+\java{SPacketCustomSound}, which a vanilla client plays when its resources have the sound); \texttt{sc.sounds.play(name
+[, \{volume, pitch, category, x, y, z\}])} is \java{SoundHandler.playSound} on the client, at the listener or at a
+place.
+
+\subsection{Advancements}
+
+A mod's \src{assets/advancements/*.json} load as \java{ForgeHooks.loadAdvancements} loads a Forge mod's: a file whose
+name starts with \texttt{\_} is not one, and a file's \texttt{conditions} are tested first --- Forge's
+\texttt{forge:mod\_loaded} (a Lua mod or a Forge mod of that id), \texttt{minecraft:item\_exists}, \texttt{forge:not},
+\texttt{forge:or}, \texttt{forge:and} and \texttt{forge:false}, and the mod's own types (a type without a namespace is
+the mod's, as \java{JsonContext.appendModId} makes it). An advancement whose conditions are not met is left out
+without a word; one whose conditions do not parse is left out with Forge's error. The criteria may name vanilla's
+triggers --- a location in the mod's biome, an item of its potion type --- or one of the mod's own:
+
+\begin{verbatim}
+sc.advancements.trigger { name = "galvanized",                        -- CriteriaTriggers.register
+    test = function(conditions, data, player) return data.amplifier >= (conditions.amplifier or 0) end }
+sc.advancements.condition { name = "always", test = function(json) return json.value == true end }
+sc.on("potion_added", function(e)
+    if e.effect == GALVANIZED and e.player then sc.advancements.fire(e.player, "galvanized", { amplifier = e.amplifier }) end
+end)
+\end{verbatim}
+
+\texttt{sc.advancements.fire(player, trigger, data)} is the trigger's \java{trigger(player, ...)}: each criterion of
+that trigger the player has not got is tested with \texttt{test(conditions, data, player)}, the criterion's
+\texttt{conditions} as a table, and granted when it passes. A criterion naming a trigger of a Lua mod's namespace that
+the mod never registered does not parse, as \java{CriteriaTriggers.get} returns nothing for it. The triggers are the
+mod's code, so they stay whatever \texttt{/reload} makes of the list. \texttt{sc.advancements.grant(player, id [,
+criterion])}, \texttt{.revoke} and \texttt{.done(player, id)} are \java{PlayerAdvancements}' own; the
+\texttt{advancement} event (\java{AdvancementEvent}) fires as a player's advancement becomes done.
+
+\subsection{Configuration files}
+
+\begin{verbatim}
+local cfg = sc.config.open("coppermagic/coppermagic.cfg")          -- any file under config/
+local weight = cfg:get_int("worldgen", "groveWeight", 10, 0, 100, "How often the grove is picked")
+local name   = cfg:get("general", "name", "copper", "A plain get")  -- Configuration.get: type from the default
+cfg:comment("worldgen", "Where the copper grove grows")
+if cfg:has_changed() then cfg:save() end
+\end{verbatim}
+
+\texttt{sc.config.open(path)} is Forge's \java{Configuration} over \src{<gamedir>/config/<path>} --- any file under
+\src{config/}, read when it is opened, written in Forge's format by \texttt{:save()}: \texttt{\# Configuration file}, the
+categories by name (a \texttt{"a.b"} category is \texttt{b} inside \texttt{a}), each with its comment block, its
+properties by name with their comments and their type letter (\texttt{I}, \texttt{D}, \texttt{B}, \texttt{S}), a list
+between \texttt{<} and \texttt{>}. \texttt{:get\_int}, \texttt{:get\_float}, \texttt{:get\_bool}, \texttt{:get\_string}
+and \texttt{:get\_list} are \java{getInt} \ldots{} \java{getStringList}: a missing property is made with its default, the
+comment gets Forge's \texttt{[range: \ldots, default: \ldots]}, and a number is clamped to its range. \texttt{:get} is the
+plain \java{get}; \texttt{:set}, \texttt{:has}, \texttt{:remove}, \texttt{:categories}, \texttt{:keys},
+\texttt{:has\_changed} and \texttt{:save} do what Forge's do. A path that leaves \src{config/} is refused. The one-file
+\texttt{sc.config.get} / \texttt{set} / \texttt{save} of \src{config/<mod>.cfg} stay as they were.
+
+\subsection{A world's numbers}
+\label{sec:modding-regids}
+
+A potion's number is in every saved effect, an enchantment's in every enchanted item, a biome's in every chunk --- and
+the numbers depend on which mods are installed. So a world keeps its own, as FML does: \src{level.dat}'s
+\texttt{FML/Registries} holds \texttt{minecraft:potions}, \texttt{minecraft:enchantments}, \texttt{minecraft:biomes},
+\texttt{minecraft:soundevents}, \texttt{minecraft:potiontypes} and \texttt{minecraft:villagerprofessions} beside the
+blocks (section~\ref{sec:forge-block-ids}), each a list of \texttt{\{K: "mod:name", V: id\}} in Forge's layout. When a
+world opens its numbers are matched by name against the game's; where they differ, its chunks and players are
+translated as they load and back as they save --- the \texttt{Id} of an entity's \texttt{ActiveEffects}, an item's
+\texttt{CustomPotionEffects} and an area effect cloud's \texttt{Effects}, a beacon's powers, the \texttt{id} of every
+\texttt{ench} and \texttt{StoredEnchantments} entry wherever an item is (a chest, an item frame, a shulker box in a
+chest, an ender chest), and a chunk's \texttt{Biomes}. An entry the world knows that is not registered now keeps its
+number reserved: an effect of it is dropped as vanilla drops an unknown potion's, an enchantment entry stays on the
+item, unread, to come back with the mod, and a biome column is worked out again by the generator. An entry the world
+has never seen takes the game's number when that is free in the world and the lowest free one otherwise. Professions
+and potion types are saved by name, so their lists are written for Forge's sake only. A vanilla world, or one where
+nothing differs, is never walked.
+
 \section{The error boundary}
 
 Every call into Lua goes through \texttt{lua\_pcall} with a traceback handler. A mod that raises while loading is
@@ -744,13 +1469,28 @@ working, never a crash.
                        stubs without LuaJIT. \\
 \src{src/mod\_lua\_ext.c} & block states and behaviour, tile entities, capabilities, keys, drawing, models,
                        channels, chunk generators and coremods --- the Lua side of section~\ref{sec:modding-beyond} \\
-\src{src/mods\_tiles.c}, \src{mods\_net.c}, \src{mods\_models.c}, \src{mods\_draw.c} & the engine layers both
-                       front ends share: tile entities; channels and chunk generators; sprites and baked models;
-                       recorded drawing \\
+\src{src/mod\_lua\_ent.c} & block shapes and states past the metadata, comparators, tile entities' inventories,
+                       screens as server windows, item stack capabilities \\
+\src{src/mod\_lua\_mob.c} & a mob's AI tasks and its model built in code \\
+\src{src/mod\_lua\_reg.c} & potions, potion types, brewing, enchantments, biomes, professions, sound events,
+                       advancements and configuration files --- the Lua side of section~\ref{sec:modding-registries} \\
+\src{src/mods\_reg.c} & the engine's side of them: the registries, the potion and profession hooks beside the Forge
+                       layer's, BiomeDictionary, spawn lists, the creative tabs' places, advancement conditions, and a
+                       world's numbers (section~\ref{sec:modding-regids}) \\
+\src{src/mods\_tiles.c}, \src{mods\_net.c}, \src{mods\_models.c}, \src{mods\_draw.c}, \src{mods\_blocks.c} & the
+                       engine layers both front ends share: tile entities; channels and chunk generators; sprites and
+                       baked models; recorded drawing; a block's shapes, states past the metadata and actual states \\
 \src{src/crafting.c} & a mod's recipes, smelting and ore dictionary, after vanilla's \\
 \src{tests/test\_mods.c} & the loader, every failure mode, the sandbox, the boundary, the bus, the registries,
                        recipes, configuration, commands, the scheduler and the events that change what happens;
-                       block states, a coremod, keys, a channel, a chunk generator, capabilities, models \\
+                       block states, a coremod, keys, a channel, a chunk generator, capabilities, models; shapes,
+                       states past the metadata, actual states, comparators, stack capabilities, the handshake list \\
+\src{tests/test\_luareg.c} & section~\ref{sec:modding-registries}: every registry and its numbers, a potion's
+                       modifiers and behaviour, brewing, an enchantment's effects, the biome layers with and without
+                       a mod, spawn lists, a villager's trades, conditions, a configuration file in Forge's format,
+                       and a world's numbers translated both ways \\
+\src{docs/examples/mods/copperworks} & a pipe of its own shape, a crate with an inventory, a battery with a stack
+                       capability, a crab with its own model and AI: the scripted checks of this section's last part \\
 \bottomrule
 \end{longtable}
 
@@ -772,32 +1512,49 @@ signatures --- is the Forge layer's job, and chapter~\ref{ch:forge} says how far
 Forge 1.12.2 offers stands as follows.
 
 \begin{description}[style=nextline,nosep]
-  \item[Here] Blocks with states and behaviour, items, creative tabs, mobs, dimensions (with chunk generators of
-        their own) and container screens; tile entities with saved and synced data and their renderers;
-        capabilities; key bindings; drawing in the world and on the HUD; sprites and models built in code; named
-        channels with FML's targets; coremods that rewrite other mods as they load; the event bus with the events
-        above; recipes, smelting and the ore dictionary; ore generation; per-mod configuration; commands; a
-        scheduler; and the entity, player and world functions, with \texttt{sc.command} reaching every vanilla
-        command for the rest.
-  \item[Not yet] Custom collision shapes; tools, armour and food items; a mod's own sounds and advancements, which
-        the resource layer already carries as data; capabilities on item stacks; Forge's handshake, which refuses a
-        client whose mod list does not match the server's.
+  \item[Here] Blocks with states and behaviour, of their own shapes and with states past their metadata (actual and
+        extended states), items, creative tabs, mobs with their own models and AI, dimensions (with chunk generators
+        of their own) and container screens, opened for any player as the server's windows; tile entities with saved
+        and synced data, inventories hoppers and comparators reach, and their renderers; capabilities, on item stacks
+        too; key bindings; drawing in the world and on the HUD; sprites and models built in code; named channels with
+        FML's targets; coremods that rewrite other mods as they load; tools, armour and food; mobs with their own tick,
+        interaction, damage and loot; the event bus with Forge's game events above; recipes, smelting and the ore
+        dictionary; ore generation; potions, potion types and brewing, enchantments, biomes with \java{BiomeManager}
+        and \java{BiomeDictionary}, villager professions and trades, sound events with the mod's own sounds, the mod's
+        advancements with their conditions and triggers, all kept in a world by name as FML keeps them; per-mod
+        configuration and Forge's \java{Configuration} over any file; commands; a scheduler; and the entity, player and
+        world functions, with \texttt{sc.command} reaching every vanilla command for the rest. The Lua mods present
+        themselves to FML's handshake as Forge mods do (\texttt{mods\_handshake\_list}: their ids and versions, and
+        \texttt{acceptable\_remote\_versions}, \texttt{client\_side\_only} and \texttt{server\_side\_only} in
+        \src{mod.json}, which are \java{@Mod}'s).
+        Forge's \java{ChunkDataEvent} (the chunk's compound, read and added to), \java{RegistryEvent.MissingMappings}
+        (every registry), the child a \java{BabyEntitySpawnEvent} handler sets and \java{Item.getEntityLifespan} are
+        here as the Forge layer has them.
 \end{description}
 
 \subsection*{Known gaps in what is already here}
 \label{sec:modding-gaps}
 
+What is listed here differs from Forge for a reason that cannot be removed, each with it.
+
 \begin{itemize}[nosep]
-  \item Mod blocks are full cubes as far as collision goes, and at most sixteen states.
-  \item Mod block ids above 255 are outside the 1.12.2 protocol's block-state range, so a mod block does not
-        survive being sent to a vanilla client. Single player and an integrated server are fine; multiplayer with
-        mod blocks is not yet.
   \item A world saved with mod blocks needs the mod present to show them: a block whose mod is gone loads as air
         (its id stays reserved, so the blocks come back with the mod in chunks not saved meanwhile). The ids
         themselves are kept in the save, as FML keeps them, so installing or removing another mod renumbers nothing
         in an existing world (section~\ref{sec:forge-block-ids}).
-  \item Registration is load-time only, and there is no reload. Changing a mod means restarting the game.
-  \item A mod reads and writes one file, its own \src{config/<mod>.cfg}, and nothing else.
+  \item Registration is load-time only, and there is no reload: changing a mod means restarting the game. This is
+        Forge's rule too (its registries freeze after loading), so it is no difference from Forge.
+  \item A Lua block's shapes are worked out per state when it registers rather than asked of the mod each time, and a
+        Lua block's actual state in the client's world is asked when the world around it changes rather than every
+        time: the threads that ask for them (the chunk mesher, the client's movement prediction) cannot call Lua
+        (chapter~\ref{ch:forge}'s threading rule, and the sandbox's one Lua state). Anything a shape depends on goes
+        through the state, as Forge's own fences do; what the client's \texttt{actual\_state} reads beyond the block's
+        neighbours and tile entity is seen at the next change there.
+  \item A mob's \texttt{animate} runs once a frame, before the frame is drawn, rather than inside the draw: drawing
+        never waits for the server's tick (section~\ref{sec:modding-beyond}, \emph{Drawing}), so a frame that comes
+        during one draws the last pose.
   \item \texttt{sc.net} messages are strings between the Lua halves of SlopCraft clients and servers; a vanilla
-        client ignores the channel, and no handshake checks that both sides have the mod.
+        client ignores the channel. FML's handshake checks that both sides have the mod (its id and version, by its
+        \texttt{acceptableRemoteVersions}) before a player joins, as it checks a Forge mod.
 \end{itemize}
+

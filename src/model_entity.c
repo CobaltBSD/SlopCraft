@@ -19,7 +19,7 @@ const ItemStack *entity_equipment(const Entity *e, int slot) __attribute__((weak
 const ItemStack *entity_display_item(const Entity *e) __attribute__((weak));
 
 const ItemStack *ent_display_item(const Entity *e) {
-    static const ItemStack empty = {0, 0, 0, NULL, 0};
+    static const ItemStack empty = {0, 0, 0, NULL, 0, 0};
     const ItemStack *s = entity_display_item ? entity_display_item(e) : NULL;
     return s ? s : &empty;
 }
@@ -44,7 +44,7 @@ const char *ent_string(const Entity *e, const char *key) { return entity_get_str
 int ent_is_child(const Entity *e) { return ent_int(e, "child", ent_int(e, "is_child", 0)) != 0; }
 
 const ItemStack *ent_equipment(const Entity *e, int slot) {
-    static const ItemStack empty = {0, 0, 0, NULL, 0};
+    static const ItemStack empty = {0, 0, 0, NULL, 0, 0};
     if (e->kind == ENT_PLAYER && e->player) {
         const Player *p = e->player;
         switch (slot) {
@@ -344,14 +344,23 @@ void mdl_biped_render(Model *mm, Entity *e, float f, float f2, float f3, float f
 void mdl_biped_set_angles(Model *mm, float f, float f2, float f3, float f4, float f5, float f6, Entity *e) {
     ModelBiped *m = (ModelBiped *)mm;
     (void)f6;
+    /* a glider (getTicksElytraFlying() > 4) looks ahead (head at -45 degrees) and swings its limbs less the faster
+     * it goes */
+    int gliding = e && ent_int(e, "ticks_elytra_flying", 0) > 4;
     m->head->ry = f4 * (PI_F / 180);
-    m->head->rx = f5 * (PI_F / 180);
+    m->head->rx = gliding ? -0.7853982f : f5 * (PI_F / 180);
     m->body->ry = 0.0f;
     m->right_arm->rpz = 0.0f;
     m->right_arm->rpx = -5.0f;
     m->left_arm->rpz = 0.0f;
     m->left_arm->rpx = 5.0f;
     float f7 = 1.0f;
+    if (gliding) {
+        f7 = (float)(e->motionX * e->motionX + e->motionY * e->motionY + e->motionZ * e->motionZ);
+        f7 /= 0.2f;
+        f7 *= f7 * f7;
+    }
+    if (f7 < 1.0f) f7 = 1.0f;
     m->right_arm->rx = mh_cos(f * 0.6662f + PI_F) * 2.0f * f2 * 0.5f / f7;
     m->left_arm->rx = mh_cos(f * 0.6662f) * 2.0f * f2 * 0.5f / f7;
     m->right_arm->rz = 0.0f;

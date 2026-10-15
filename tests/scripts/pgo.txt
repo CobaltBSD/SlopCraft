@@ -1,0 +1,30 @@
+2 cheats 1
+4 cmd /gamemode 3
+6 cmd /gamerule doMobSpawning true
+8 cmd /time set 1000
+10 cmd /tp 0 100 0 0 10
+12 look 0 10
+20 settle 150 1500
+30 key 29
+32 key 17
+900 look 90 15
+1400 keyup 17
+1402 keyup 29
+1410 f3 30
+1420 settle 100 1000
+1430 look 200 40
+1440 cmd /time set 14000
+1450 cmd /gamemode 1
+1460 cmd /summon zombie ~3 ~ ~3
+1462 cmd /summon pig ~-3 ~ ~3
+1464 cmd /summon creeper ~3 ~ ~-3
+1470 cmd /tp ~ ~-30 ~
+1480 look 0 60
+1490 f3 30
+1500 settle 20 600
+1520 key 18
+1522 keyup 18
+1560 key 1
+1562 keyup 1
+1600 cmd /weather rain 1000
+1700 quit

@@ -77,6 +77,9 @@ void    plat_set_fullscreen(int on);
 int     plat_key_down(int key);
 int     plat_mouse_down(int button);
 void    plat_get_mouse(int *x, int *y);      /* window coords, top-left origin */
+/* [fgmisc] LWJGL's Mouse.setCursorPosition: the pointer to (x, y) of the window (top-left origin). While the mouse is
+ * grabbed only the position the game reads moves; an off-screen (--no-show) window never moves the desktop's cursor */
+void    plat_set_mouse(int x, int y);
 void    plat_grab_mouse(int grab);           /* hide cursor + relative motion */
 void    plat_mouse_delta(int *dx, int *dy);  /* accumulated since last call */
 double  plat_time(void);                     /* seconds, monotonic */
@@ -87,6 +90,26 @@ void    plat_clipboard_set(const char *utf8);
  * opener (Windows: ShellExecuteA "open"; Unix: xdg-open, falling back to firefox, in a detached child). Returns 1 when
  * the request was handed over. Never called unless the player asked for it. */
 int     plat_open_url(const char *url_or_path);
+
+/* A thread with a GL context of its own on the game's window, for the loading screen (gui_splash.c), which FML's
+ * SplashProgress draws on a thread of its own while the main thread loads. plat_gl_thread_start (main thread, after
+ * plat_init) makes a second context for the window - shared with nothing, so the game's GL state and objects are
+ * not touched, and every texture the thread uses it makes itself - and starts fn on a new thread with that context
+ * current; it returns NULL where the backend has none to give (headless, tty, DRM) or the driver refused one, and
+ * the caller then draws on the main thread as before. On that thread fn may call plat_gl_thread_size (the window's
+ * size now), plat_gl_thread_swap (presents what it drew), plat_time and plat_sleep_ms, and nothing else of the
+ * platform. plat_gl_thread_lock / unlock are a mutex the two threads share for whatever state they share.
+ * plat_gl_thread_join (main thread) waits for fn to return, then deletes the context and the handle.
+ *   Win32: a second WGL context on the window's pixel format, made current on the thread with the window's DC.
+ *   X11: a second connection to the display (Xlib's calls stay one thread's each, so XInitThreads is not needed)
+ *        and a GLX context of the window's visual on it; the window is drawn into from both connections. */
+typedef struct PlatGLThread PlatGLThread;
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg);
+void    plat_gl_thread_size(PlatGLThread *t, int *w, int *h);
+void    plat_gl_thread_swap(PlatGLThread *t);
+void    plat_gl_thread_lock(PlatGLThread *t);
+void    plat_gl_thread_unlock(PlatGLThread *t);
+void    plat_gl_thread_join(PlatGLThread *t);
 
 /* The terminal front end only (make tty, which compiles with -DSC_TTY): --tty-mode, --tty-size and --tty-render,
  * which have to be recorded before plat_init sets the terminal up. Implemented in platform_tty.c; no other

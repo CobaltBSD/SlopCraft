@@ -76,7 +76,17 @@ public final class Sim {
      *  its eye height, whether a crosshair picks it, whether it is pushed) */
     public static void push(Entity e) {
         if (!e.sc_bound || e.world == null) return;
-        double[] v = new double[42];
+        // the array is the entity's own, kept for the next push (SimNative.push copies it out before anything that could
+        // come back here); a push of the same entity from inside this one - a mod's getEyeHeight pushing it - gets its own.
+        // The slots a kind of entity does not write stay as they were made, zero, as in a new array.
+        if (e.sc_pushing) { push(e, new double[42]); return; }
+        if (e.sc_pushBuf == null) e.sc_pushBuf = new double[42];
+        e.sc_pushing = true;
+        try { push(e, e.sc_pushBuf); }
+        finally { e.sc_pushing = false; }
+    }
+
+    private static void push(Entity e, double[] v) {
         v[0] = e.posX; v[1] = e.posY; v[2] = e.posZ;
         v[3] = e.motionX; v[4] = e.motionY; v[5] = e.motionZ;
         v[6] = e.rotationYaw; v[7] = e.rotationPitch;

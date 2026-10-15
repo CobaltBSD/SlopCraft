@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-void player_wake_up(Player *p);   /* glue.c */
+void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
 
 /* GuiNewChat.sentMessages: every line sent since the chat was last cleared */
 static char **g_sent;
@@ -41,21 +41,24 @@ int gui_chat_sent(const char ***out) { *out = (const char **)g_sent; return g_se
 
 /* GuiNewChat.clearChatMessages: the lines, and with sent the input history too (GuiMainMenu / GuiMultiplayer) */
 void gui_chat_clear(Game *g, int sent) {
-    g->chat_count = 0;
+    hud_chat_clear(g);
     chat_reset_scroll();
     if (!sent) return;
     for (int i = 0; i < g_sent_count; i++) free(g_sent[i]);
     g_sent_count = 0;
 }
 
-/* ================================================================== NarratorChatListener (unsupported platform) */
-int narrator_active(void) { return 0; }   /* Narrator.active(): no text-to-speech engine */
+/* ================================================================== NarratorChatListener (narrator.c speaks) */
+static const char *const NARRATOR_MODES[4] = {"options.narrator.off", "options.narrator.all", "options.narrator.chat",
+                                              "options.narrator.system"};
 
-/* NarratorChatListener.announceMode: clear + say (nothing to speak through), then the SystemToast */
+/* NarratorChatListener.announceMode: the queue cleared, "Narrator : <mode>" said, then the SystemToast */
 void narrator_announce_mode(int mode) {
-    static const char *const MODES[4] = {"options.narrator.off", "options.narrator.all", "options.narrator.chat",
-                                         "options.narrator.system"};
+    const char *const *MODES = NARRATOR_MODES;
     char title[256];
+    narrator_clear();
+    snprintf(title, sizeof title, "%s : %s", i18n("options.narrator"), i18n(MODES[mode & 3]));
+    narrator_say(title);
     if (narrator_active()) {
         snprintf(title, sizeof title, "%s", i18n(mode == 0 ? "narrator.toast.disabled" : "narrator.toast.enabled"));
         toasts_system(SYSTEM_TOAST_NARRATOR_TOGGLE, title, mode == 0 ? NULL : i18n(MODES[mode & 3]));
@@ -65,20 +68,17 @@ void narrator_announce_mode(int mode) {
     }
 }
 
-/* ---- GuiNewChat.scroll / resetScroll: how many lines the HUD chat is scrolled back ---- */
-static int g_chat_scroll;
-
-int chat_scroll_offset(void) { return g_chat_scroll; }
-void chat_reset_scroll(void) { g_chat_scroll = 0; }
-
-/* GuiNewChat.scroll: clamped to drawnChatLines.size() - getLineCount() (both from the last HUD frame, gui.c) */
-extern int hud_chat_drawn_lines, hud_chat_line_count;
-void chat_scroll(int lines) {
-    g_chat_scroll += lines;
-    int max = hud_chat_drawn_lines - hud_chat_line_count;
-    if (g_chat_scroll > max) g_chat_scroll = max;
-    if (g_chat_scroll < 0) g_chat_scroll = 0;
+/* NarratorChatListener.say(chatType, message): with the narrator on "All", or on "Chat" for player chat and
+ * "System" for the rest, the message's unformatted text is spoken - player chat (chat.type.text) as
+ * chat.type.text.narrate, "<name> says <message>". text is the formatted message, narrate_text the narration's. */
+void narrator_chat(int type, const char *narrate_text) {
+    int mode = g_options.narrator;
+    if (mode == 0 || !narrator_active() || !narrate_text) return;
+    if (mode == 1 || (mode == 2 && type == 0) || (mode == 3 && type == 1)) narrator_say(narrate_text);
 }
+
+/* GuiNewChat.scroll / resetScroll live with the drawn lines in gui.c (chat_scroll, chat_reset_scroll) */
+extern int hud_chat_line_count;
 
 /* ================================================================== TabCompleter (net.minecraft.util.TabCompleter) */
 static int word_start(const TextField *t) {   /* getNthWordFromPosWS(-1, cursor, false) */
@@ -227,7 +227,7 @@ static void chat_init(Screen *s, Game *g) {
 /* GuiSleepMP.wakeFromSleep: CPacketEntityAction STOP_SLEEPING (the integrated server wakes the player) */
 static void sleep_wake(Game *g) {
     if (net_active()) net_send_entity_action(EA_STOP_SLEEPING);
-    else if (g->player && g->player->sleeping) player_wake_up(g->player);
+    else if (g->player && g->player->sleeping) player_wake_up_ex(g->player, 0, 1);   /* the server's STOP_SLEEPING */
 }
 
 static void chat_tick(Screen *s, Game *g) {
@@ -323,18 +323,64 @@ static void chat_key(Screen *s, Game *g, int key, uint32_t chr) {
     }
 }
 
+/* GuiScreen.handleComponentHover: show_item draws the item's tooltip (JsonToNBT of the value's text, then new
+ * ItemStack(compound)), "Invalid Item!" when that is empty; show_entity, only with advanced tooltips (F3+H), its name,
+ * "Type: <type>" when the compound has a string type, and its id, or "Invalid Entity!"; show_text the value wrapped to
+ * max(width / 2, 200) (FontRenderer.listFormattedStringToWidth) */
+static void component_hover(Screen *s, Game *g, const NetTextEvent *ev, int mx, int my) {
+    if (ev->hover_action == NET_HOVER_ITEM) {
+        Nbt *t = commands_parse_snbt(ev->hover, NULL, 0);
+        ItemStack st = t ? stack_from_nbt(t) : stack_make(0, 0, 0);
+        nbt_free(t);
+        if (stack_empty(&st)) {
+            const char *line = "\xC2\xA7" "cInvalid Item!";
+            gui_draw_tooltip(g, &line, 1, mx, my);
+        } else {
+            gui_draw_item_tooltip(g, &st, mx, my);
+        }
+        stack_free(&st);
+    } else if (ev->hover_action == NET_HOVER_ENTITY) {
+        if (!g_options.advanced_tooltips) return;
+        Nbt *t = commands_parse_snbt(ev->hover, NULL, 0);
+        if (!t) {
+            const char *line = "\xC2\xA7" "cInvalid Entity!";
+            gui_draw_tooltip(g, &line, 1, mx, my);
+            return;
+        }
+        char type[160];
+        const char *lines[3];
+        int n = 0;
+        lines[n++] = nbt_string(t, "name", "");
+        const Nbt *ty = nbt_get(t, "type");
+        if (ty && ty->type == TAG_STRING) { snprintf(type, sizeof type, "Type: %s", ty->str ? ty->str : ""); lines[n++] = type; }
+        lines[n++] = nbt_string(t, "id", "");
+        gui_draw_tooltip(g, lines, n, mx, my);
+        nbt_free(t);
+    } else if (ev->hover_action == NET_HOVER_TEXT) {
+        static char wrapped[4096];
+        const char *lines[64];
+        int n = 0;
+        font_wrap(ev->hover, s->width / 2 > 200 ? s->width / 2 : 200, wrapped, sizeof wrapped);
+        for (char *p = wrapped; n < 64;) {
+            lines[n++] = p;
+            char *nl = strchr(p, '\n');
+            if (!nl) break;
+            *nl = 0;
+            p = nl + 1;
+        }
+        gui_draw_tooltip(g, lines, n, mx, my);
+    }
+}
+
 static void chat_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)partial;
     ChatData *d = s->data;
     gui_draw_rect(2, s->height - 14, s->width - 2, s->height - 2, 0x80000000u);
     textfield_draw(&d->input);
     bl_draw(&d->buttons, mx, my);
-    /* GuiChat.drawScreen: the hover text of the chat component under the cursor */
-    char tip[512];
-    if (net_chat_hover(g, mx, my, tip, sizeof tip)) {
-        const char *lines[1] = {tip};
-        gui_draw_tooltip(g, lines, 1, mx, my);
-    }
+    /* GuiChat.drawScreen: GuiScreen.handleComponentHover for the chat component under the cursor */
+    const NetTextEvent *ev = chat_event_at(g, mx, my);
+    if (ev && ev->hover_action != NET_HOVER_NONE) component_hover(s, g, ev, mx, my);
 }
 
 /* GuiScreen.confirmClicked(31102009): open the remembered link on "Yes", then show this chat screen again (initGui
@@ -365,8 +411,13 @@ static int uri_scheme(const char *s, char *scheme, size_t n) {
 /* GuiScreen.handleComponentClick; returns 1 when the click was used */
 static int handle_component_click(Screen *s, Game *g, const NetTextEvent *ev) {
     ChatData *d = s->data;
-    if (!ev || ev->click == NET_CLICK_NONE) return 0;
-    if (plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)) return 0;   /* insertion only (not kept here) */
+    if (!ev) return 0;
+    if (plat_key_down(KEY_LSHIFT) || plat_key_down(KEY_RSHIFT)) {
+        /* the insertion goes in at the cursor (GuiChat.setText(text, false)), and the click is not used */
+        if (ev->insertion[0]) textfield_write(&d->input, ev->insertion);
+        return 0;
+    }
+    if (ev->click == NET_CLICK_NONE) return 0;
     switch (ev->click) {
     case NET_CLICK_OPEN_URL: {
         if (!g_options.chat_links) return 0;

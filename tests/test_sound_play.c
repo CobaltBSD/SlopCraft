@@ -11,7 +11,7 @@
  * Build (Git Bash, project root, Windows):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_sound_play.exe tests/test_sound_play.c \
  *     src/sound.c src/vorbis.c src/audio_win32.c src/options.c src/assets.c src/util.c src/zip.c src/compress.c \
- *     src/json.c src/png.c src/nbt.c -Itools/deps/include -lwinmm \
+ *     src/json.c src/png.c src/nbt.c src/ultrafps.c src/mathx.c -Itools/deps/include -lwinmm \
  *     -Ltools/deps/lib -lvorbisfile -lvorbis -logg -lpng -lz \
  *     && ./build/test_sound_play.exe . --offline
  * (Linux: replace audio_win32.c with audio_alsa.c and -lwinmm with -lasound -lpthread -lm) */

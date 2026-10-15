@@ -79,7 +79,25 @@ public abstract class EntityPlayer extends net.minecraft.entity.EntityLivingBase
     public final void sc_refreshPlayer() {
         if (!sc_bound || world == null) return;
         inventory.currentItem = sc_heldSlot;
-        float[] a = slopcraft.forge.Engine.abilities(this);
+        refreshAbilities(slopcraft.forge.Engine.abilities(this));
+    }
+
+    /** the same straight after a pull (slopcraft.forge.Peers.player), from the abilities the pull read with the rest */
+    public final void sc_refreshPlayerPulled() {
+        if (!sc_bound || world == null) return;
+        inventory.currentItem = sc_heldSlot;
+        double[] v = sc_lastPull;
+        if (v == null || v.length < 66 || v[54] == 0) return;
+        capabilities.isCreativeMode = v[55] != 0;
+        capabilities.isFlying = v[56] != 0;
+        capabilities.allowFlying = v[57] != 0;
+        capabilities.disableDamage = v[58] != 0;
+        capabilities.allowEdit = v[59] != 0;
+        experienceLevel = (int) (float) v[62]; experience = (float) v[63]; experienceTotal = (int) (float) v[64];
+        sc_gameType = (int) (float) v[65];
+    }
+
+    private void refreshAbilities(float[] a) {
         if (a == null) return;
         capabilities.isCreativeMode = a[0] != 0;
         capabilities.isFlying = a[1] != 0;
@@ -132,9 +150,45 @@ public abstract class EntityPlayer extends net.minecraft.entity.EntityLivingBase
         return net.minecraftforge.event.ForgeEventFactory.getBreakSpeed(this, state, f, pos);
     }
 
-    public boolean canAttackPlayer(EntityPlayer other) { return true; }
-    public void unlockRecipes(java.util.List<net.minecraft.item.crafting.IRecipe> p_192021_1_) {}
-    public void unlockRecipes(net.minecraft.util.ResourceLocation[] p_193102_1_) {}
+    /** vanilla's EntityPlayer.canAttackPlayer by the teams (the engine's scoreboard), and EntityPlayerMP's
+     *  canPlayersAttack before it on a server: the server's pvp setting */
+    public boolean canAttackPlayer(EntityPlayer other) {
+        if (world != null && !world.isRemote) {
+            int[] s = slopcraft.forge.Engine.serverInfo();
+            if (s != null && s[0] != 0 && s[2] == 0) return false;
+        }
+        net.minecraft.scoreboard.Team team = this.getTeam();
+        net.minecraft.scoreboard.Team team1 = other == null ? null : other.getTeam();
+        if (team == null) return true;
+        return !team.isSameTeam(team1) || team.getAllowFriendlyFire();
+    }
+
+    /* ---- the recipe book: EntityPlayerMP's (RecipeBookServer.add / remove), the engine player's book, which the
+     * engine sends as SPacketRecipeBook; EntityPlayer's own (a client's) does nothing, as vanilla's */
+    public void unlockRecipes(java.util.List<net.minecraft.item.crafting.IRecipe> p_192021_1_) {
+        if (world == null || world.isRemote || p_192021_1_ == null) return;
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (net.minecraft.item.crafting.IRecipe r : p_192021_1_) {
+            if (r == null || r.isDynamic()) continue;
+            net.minecraft.util.ResourceLocation rl = net.minecraft.item.crafting.CraftingManager.REGISTRY.getNameForObject(r);
+            if (rl != null) names.add(rl.toString());
+        }
+        slopcraft.forge.Engine.recipes(this, names.toArray(new String[0]), true);
+    }
+    public void unlockRecipes(net.minecraft.util.ResourceLocation[] p_193102_1_) {
+        java.util.List<net.minecraft.item.crafting.IRecipe> list = new java.util.ArrayList<>();
+        if (p_193102_1_ != null) for (net.minecraft.util.ResourceLocation rl : p_193102_1_) list.add(net.minecraft.item.crafting.CraftingManager.getRecipe(rl));
+        unlockRecipes(list);
+    }
+    public void resetRecipes(java.util.List<net.minecraft.item.crafting.IRecipe> p_192022_1_) {
+        if (world == null || world.isRemote || p_192022_1_ == null) return;
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (net.minecraft.item.crafting.IRecipe r : p_192022_1_) {
+            net.minecraft.util.ResourceLocation rl = r == null ? null : net.minecraft.item.crafting.CraftingManager.REGISTRY.getNameForObject(r);
+            if (rl != null) names.add(rl.toString());
+        }
+        slopcraft.forge.Engine.recipes(this, names.toArray(new String[0]), false);
+    }
 
     /* ---- EntityPlayer's rules, over the engine's player */
     /** vanilla: a player allowed to edit may; one in adventure mode only with a stack that says it can */
@@ -202,13 +256,109 @@ public abstract class EntityPlayer extends net.minecraft.entity.EntityLivingBase
         return !s.isEmpty() && s.canHarvestBlock(state);
     }
 
-    public void addStat(net.minecraft.stats.StatBase stat) {}
-    public void addStat(net.minecraft.stats.StatBase stat, int amount) {}
-    public void takeStat(net.minecraft.stats.StatBase stat) {}
-    public float getLuck() { return 0.0F; }
-    public net.minecraft.util.EnumHandSide getPrimaryHand() { return net.minecraft.util.EnumHandSide.RIGHT; }
+    /* ---- statistics: a server's player counts in the engine's table of that player (src/stats.c, which also
+     * moves the stat criteria's scores and sends SPacketStatistics), as EntityPlayerMP.addStat does through its
+     * StatisticsManagerServer; a client's player counts nothing, as EntityPlayerSP's only passes independent stats
+     * to EntityPlayer's, which is empty */
+    public void addStat(net.minecraft.stats.StatBase stat) { addStat(stat, 1); }
+    public void addStat(net.minecraft.stats.StatBase stat, int amount) {
+        if (stat != null && world != null && !world.isRemote) slopcraft.forge.Engine.stat(this, stat.statId, slopcraft.forge.Engine.STAT_ADD, amount);
+    }
+    public void takeStat(net.minecraft.stats.StatBase stat) {
+        if (stat != null && world != null && !world.isRemote) slopcraft.forge.Engine.stat(this, stat.statId, slopcraft.forge.Engine.STAT_TAKE, 0);
+    }
+    /** vanilla's: the generic.luck attribute, the engine's (the luck and unluck effects, a mod's modifiers) */
+    public float getLuck() {
+        net.minecraft.entity.ai.attributes.IAttributeInstance a = getEntityAttribute(net.minecraft.entity.SharedMonsterAttributes.LUCK);
+        return a == null ? 0.0F : (float) a.getAttributeValue();
+    }
+    /** the player's main hand option: the client's own, the one a server's player sent (CPacketClientSettings), the
+     *  MAIN_HAND data parameter of another player on a client */
+    public net.minecraft.util.EnumHandSide getPrimaryHand() {
+        int[] s = slopcraft.forge.Engine.playerState(this);
+        if (s != null) return s[0] != 0 ? net.minecraft.util.EnumHandSide.RIGHT : net.minecraft.util.EnumHandSide.LEFT;
+        return this.dataManager.get(MAIN_HAND) == 0 ? net.minecraft.util.EnumHandSide.LEFT : net.minecraft.util.EnumHandSide.RIGHT;
+    }
     public String getDisplayNameString() { return getName(); }
-    public boolean isPlayerSleeping() { return false; }
+
+    /* ---- the attack cooldown, the score and the skin parts: the engine player's */
+    /** vanilla's, over the engine's ticksSinceLastSwing (what a sword's swing reset and the ticks since counted) */
+    public float getCooledAttackStrength(float adjustTicks) {
+        if (sc_bound && world != null) this.ticksSinceLastSwing = (int) slopcraft.forge.Sim.prop(this, "player.swing_ticks", false, 0);
+        return net.minecraft.util.math.MathHelper.clamp(((float) this.ticksSinceLastSwing + adjustTicks) / this.getCooldownPeriod(), 0.0F, 1.0F);
+    }
+    public void resetCooldown() {
+        this.ticksSinceLastSwing = 0;
+        if (sc_bound && world != null) slopcraft.forge.Sim.prop(this, "player.swing_ticks", true, 0);
+    }
+    /** the score the death screen shows (PLAYER_SCORE) */
+    public int getScore() { return sc_bound && world != null ? (int) slopcraft.forge.Sim.prop(this, "player.score", false, 0) : this.dataManager.get(PLAYER_SCORE); }
+    public void setScore(int scoreIn) {
+        if (sc_bound && world != null) slopcraft.forge.Sim.prop(this, "player.score", true, scoreIn);
+        else this.dataManager.set(PLAYER_SCORE, scoreIn);
+    }
+    public void addScore(int scoreIn) { setScore(getScore() + scoreIn); }
+    /** vanilla's: the part's bit in PLAYER_MODEL_FLAG, the player's skin customisation */
+    public boolean isWearing(EnumPlayerModelParts part) {
+        int parts = sc_bound && world != null ? (int) slopcraft.forge.Sim.prop(this, "player.skin_parts", false, 0) : this.dataManager.get(PLAYER_MODEL_FLAG);
+        return (parts & part.getPartMask()) == part.getPartMask();
+    }
+
+    /* ---- sleeping: the engine player's (src/glue.c), read into vanilla's fields when asked, so vanilla's own bodies
+     * that read them (getBedOrientationInDegrees) see the engine's bed too */
+    private int sleepTimer;
+    private void sc_syncSleep() {
+        int[] s = slopcraft.forge.Engine.playerState(this);
+        if (s == null) return;
+        this.sleeping = s[1] != 0;
+        this.sleepTimer = s[2];
+        if (s[6] != 0) this.bedLocation = new net.minecraft.util.math.BlockPos(s[3], s[4], s[5]);
+    }
+    public boolean isPlayerSleeping() { sc_syncSleep(); return this.sleeping; }
+    public boolean isPlayerFullyAsleep() { sc_syncSleep(); return this.sleeping && this.sleepTimer >= 100; }
+    public int getSleepTimer() { sc_syncSleep(); return this.sleepTimer; }
+
+    /** Forge's EntityPlayer.trySleep: PlayerSleepInBedEvent, then the bed's own direction (Block.getBedDirection, a
+     *  mod's bed included), then the engine's checks and sleep (and on a server EntityPlayerMP's SPacketUseBed) */
+    public EntityPlayer.SleepResult trySleep(net.minecraft.util.math.BlockPos bedLocation) {
+        EntityPlayer.SleepResult ret = net.minecraftforge.event.ForgeEventFactory.onPlayerSleepInBed(this, bedLocation);
+        if (ret != null) return ret;
+        if (!sc_bound || bedLocation == null) return EntityPlayer.SleepResult.OTHER_PROBLEM;
+        int facing = -1;
+        try {
+            if (world.isBlockLoaded(bedLocation)) {
+                net.minecraft.block.state.IBlockState state = world.getBlockState(bedLocation);
+                net.minecraft.util.EnumFacing f = state.getBlock().getBedDirection(state, world, bedLocation);
+                if (f != null) facing = f.getIndex();
+            }
+        } catch (RuntimeException e) { /* a block without a facing: the engine reads the bed there itself */ }
+        int r = slopcraft.forge.Engine.sleep(this, bedLocation.getX(), bedLocation.getY(), bedLocation.getZ(), facing);
+        sc_syncSleep();
+        EntityPlayer.SleepResult[] v = EntityPlayer.SleepResult.values();
+        return r >= 0 && r < v.length ? v[r] : EntityPlayer.SleepResult.OTHER_PROBLEM;
+    }
+
+    /** EntityPlayer.wakeUpPlayer (Forge's PlayerWakeUpEvent is the engine's to post); on a server EntityPlayerMP's:
+     *  the leave-bed animation and the player's new position sent */
+    public void wakeUpPlayer(boolean immediately, boolean updateWorldFlag, boolean setSpawn) {
+        slopcraft.forge.Engine.wake(this, immediately, setSpawn);
+        sc_syncSleep();
+    }
+
+    /** Forge's per-dimension spawn: the overworld's is the engine player's (it respawns there), the others vanilla's map */
+    public net.minecraft.util.math.BlockPos getBedLocation(int dimension) {
+        if (dimension == 0) {
+            int[] s = slopcraft.forge.Engine.playerState(this);
+            if (s != null) { this.spawnPos = s[7] != 0 ? new net.minecraft.util.math.BlockPos(s[8], s[9], s[10]) : null; this.spawnForced = s[11] != 0; }
+            return this.spawnPos;
+        }
+        return spawnChunkMap.get(dimension);
+    }
+    public boolean isSpawnForced(int dimension) {
+        if (dimension == 0) { getBedLocation(0); return this.spawnForced; }
+        Boolean forced = spawnForcedMap.get(dimension);
+        return forced != null && forced;
+    }
     public net.minecraft.util.SoundCategory getSoundCategory() { return net.minecraft.util.SoundCategory.PLAYERS; }
     public void playSound(net.minecraft.util.SoundEvent soundIn, float volume, float pitch) {
         world.playSound(this, posX, posY, posZ, soundIn, getSoundCategory(), volume, pitch);

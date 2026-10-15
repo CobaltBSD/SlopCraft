@@ -214,7 +214,8 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
      *  player's view moves with it (the engine keeps its id), so the mod's reference stays good. */
     public Entity changeDimension(int dimensionIn, net.minecraftforge.common.util.ITeleporter teleporter) {
         if (!sc_bound || world == null || world.isRemote) return null;
-        if (!net.minecraftforge.common.ForgeHooks.onTravelToDimension(this, dimensionIn)) return null;
+        // ForgeHooks.onTravelToDimension: the engine's changeDimension posts it (MOD_EV_TRAVEL_DIMENSION), for every
+        // traveller, and refuses the journey when a handler cancels it
         boolean portal = teleporter == null || teleporter.getClass() == net.minecraft.world.Teleporter.class;
         sc_push();
         if (!slopcraft.forge.Bridge.changeDimension(this, dimensionIn, portal)) return null;
@@ -367,7 +368,11 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
 
     /** vanilla's: the team of the entity's UUID on its world's scoreboard (the engine's) */
     public net.minecraft.scoreboard.Team getTeam() { return world == null ? null : world.getScoreboard().getPlayersTeam(getCachedUniqueIdString()); }
-    public boolean isOnSameTeam(Entity entityIn) { return false; }
+    /** vanilla's: isOnScoreboardTeam(entityIn.getTeam()), over the engine's teams (World.getScoreboard) */
+    public boolean isOnSameTeam(Entity entityIn) {
+        net.minecraft.scoreboard.Team t = getTeam();
+        return t != null && entityIn != null && t.isSameTeam(entityIn.getTeam());
+    }
 
     /* ---- riding: the engine's (entity_start_riding) */
     public boolean startRiding(Entity entityIn) { return startRiding(entityIn, false); }
@@ -382,7 +387,20 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
     public void dismountRidingEntity() { if (sc_bound && world != null) { sc_push(); slopcraft.forge.Bridge.ride(this, null, false); sc_pull(); } }
     public void removePassengers() { for (Entity p : getPassengers()) p.dismountRidingEntity(); }
 
-    private int[] sc_riding() { return sc_bound && world != null ? slopcraft.forge.Bridge.riding(this) : null; }
+    /* what riding last gave, and the engine's riding count then: the same answer while no entity anywhere has mounted,
+     * dismounted or gone (vanilla reads its own fields; this was a crossing each time, several a tick for every mob) */
+    private int[] sc_ridingSeen;
+    private int sc_ridingEpoch = slopcraft.forge.Bridge.NO_EPOCH;
+    private int[] sc_riding() {
+        if (!sc_bound || world == null) return null;
+        int epoch = slopcraft.forge.Bridge.ridingEpoch();
+        int[] r = sc_ridingSeen;
+        if (r != null && epoch != slopcraft.forge.Bridge.NO_EPOCH && epoch == sc_ridingEpoch) return r;
+        r = slopcraft.forge.Bridge.riding(this);
+        sc_ridingSeen = r;
+        sc_ridingEpoch = epoch;
+        return r;
+    }
     public Entity getRidingEntity() {
         int[] r = sc_riding();
         return r == null || r.length == 0 || r[0] < 0 ? null : slopcraft.forge.Peers.view(world, r[0]);
@@ -447,13 +465,15 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
     /** an entity with no equipment of its own (the living ones and the players have theirs) */
     public void setItemStackToSlot(net.minecraft.inventory.EntityEquipmentSlot slotIn, net.minecraft.item.ItemStack stack) {}
 
-    /** Entity.getBrightnessForRender: the packed light at the entity's eyes (sky << 20 | block << 4) */
+    /** Entity.getBrightnessForRender: the packed light at the entity's eyes (sky << 20 | block << 4), the world's
+     *  getCombinedLight there - 0 where the column is not loaded */
     public int getBrightnessForRender() {
         if (world == null) return 0xF000F0;
-        int x = net.minecraft.util.math.MathHelper.floor(posX), z = net.minecraft.util.math.MathHelper.floor(posZ);
-        int y = net.minecraft.util.math.MathHelper.floor(posY + getEyeHeight());
-        int sky = slopcraft.forge.Engine.light(world, x, y, z, 1), block = slopcraft.forge.Engine.light(world, x, y, z, 2);
-        return sky << 20 | block << 4;
+        net.minecraft.util.math.BlockPos.MutableBlockPos pos = new net.minecraft.util.math.BlockPos.MutableBlockPos(
+            net.minecraft.util.math.MathHelper.floor(posX), 0, net.minecraft.util.math.MathHelper.floor(posZ));
+        if (!world.isBlockLoaded(pos)) return 0;
+        pos.setY(net.minecraft.util.math.MathHelper.floor(posY + (double) getEyeHeight()));
+        return world.getCombinedLight(pos, 0);
     }
 
     /** Entity.getBrightness: the light where the entity is, 0..1 */
@@ -472,6 +492,42 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
     /** a status a server sent (World.setEntityState): the engine's client already did vanilla's part of it, so a
      *  mod's handleStatusUpdate calling super gets nothing more here */
     public void handleStatusUpdate(byte id) {}
+
+    /** vanilla's Entity.writeToNBT. An engine entity on the server writes the engine's compound of it (Forge's
+     *  ForgeData and ForgeCaps with it, and a Forge entity's own writeEntityToNBT, which the engine's save asks it
+     *  for): what a mod that carries a mob about (Carry On) or copies one keeps is the whole of it. An object not in
+     *  the world (one a mod made and set up) and a client's view write vanilla's fields of the Java object. */
+    public NBTTagCompound writeToNBT(NBTTagCompound compound) {
+        if (sc_bound && world != null && !world.isRemote) {
+            NBTTagCompound c = slopcraft.forge.Engine.entityNbt(this);
+            if (c != null) {
+                if (!sc_sim) {
+                    if (customEntityData != null && !customEntityData.isEmpty()) c.setTag("ForgeData", customEntityData);
+                    if (capabilities != null) {
+                        try { c.setTag("ForgeCaps", capabilities.serializeNBT()); } catch (Throwable t) { /* not written */ }
+                    }
+                }
+                compound.merge(c);
+                return compound;
+            }
+        }
+        return sc_vanilla_writeToNBT(compound);
+    }
+    private NBTTagCompound sc_vanilla_writeToNBT(NBTTagCompound compound) { return compound; }
+
+    /** vanilla's Entity.readFromNBT. An engine entity on the server reads it into the engine's entity (as
+     *  /entitydata does), and the Java object its own fields (writeEntityToNBT's, ForgeData, ForgeCaps); then the
+     *  view is pulled again */
+    public void readFromNBT(NBTTagCompound compound) {
+        if (sc_bound && world != null && !world.isRemote && compound != null && slopcraft.forge.Engine.entityNbtSet(this, compound)) {
+            try { sc_readOwn(compound); }
+            catch (Throwable t) { slopcraft.forge.Host.log(1, "forge: " + getClass().getName() + ".readEntityFromNBT failed: " + t); }
+            sc_pull();
+            return;
+        }
+        sc_vanilla_readFromNBT(compound);
+    }
+    private void sc_vanilla_readFromNBT(NBTTagCompound compound) {}
 
     /** the mod's own fields and Forge's ForgeData, into / out of the engine's compound (slopcraft.forge.Entities) */
     public final void sc_writeOwn(NBTTagCompound c) {
@@ -506,6 +562,7 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
     public final void sc_bind(World w, int id) {
         this.world = w;
         this.sc_id = id;
+        this.sc_ridingSeen = null;
         this.entityId = id;
         this.sc_bound = true;
         this.sc_uuidKnown = false;
@@ -532,11 +589,30 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
         return r;
     }
 
+    /* the array a pull is read into, kept with the view; a pull inside a pull of the same view (a mod's
+     * setPosition asking for its own view again) gets an array of its own */
+    private double[] sc_pullBuf;
+    private boolean sc_pulling;
+    /** what the last pull read (EntityPlayer.sc_refreshPlayer takes the abilities from it) */
+    protected double[] sc_lastPull;
+    /** the same for slopcraft.forge.Sim.push */
+    public double[] sc_pushBuf;
+    public boolean sc_pushing;
+
     /** Refresh the fields from the engine; false if the engine entity is gone. */
     public final boolean sc_pull() {
         if (sc_part) return !isDead;
         if (!sc_bound || world == null) return false;
-        double[] v = slopcraft.forge.Bridge.entityState(this);
+        if (sc_pulling) return sc_pull(new double[slopcraft.forge.Bridge.ENTITY_FIELDS]);
+        if (sc_pullBuf == null) sc_pullBuf = new double[slopcraft.forge.Bridge.ENTITY_FIELDS];
+        sc_pulling = true;
+        try { return sc_pull(sc_pullBuf); }
+        finally { sc_pulling = false; }
+    }
+
+    private boolean sc_pull(double[] buf) {
+        double[] v = slopcraft.forge.Bridge.entityState(this, buf);
+        sc_lastPull = v;
         if (v == null || v.length < 23 || v[22] == 0) return false;
         double x = sc_merge(S_X, v[0], posX), y = sc_merge(S_Y, v[1], posY), z = sc_merge(S_Z, v[2], posZ);
         float w = (float) sc_merge(S_W, v[16], width), h = (float) sc_merge(S_H, v[17], height);
@@ -592,7 +668,11 @@ public abstract class Entity implements net.minecraft.command.ICommandSender,
         sc_last[S_NOCLIP] = noClip ? 1 : 0; sc_last[S_PORTAL] = timeUntilPortal;
         sc_last[S_FALL] = fallDistance; sc_last[S_GROUND] = onGround ? 1 : 0;
         sc_lastValid = true;
+        sc_pushed();
     }
+
+    /** [fgmisc] what a subclass sends back of its own fields after a push (EntityItem: its lifespan) */
+    protected void sc_pushed() {}
 
     /** a client's copy: nothing goes back, so the next pull takes all of the engine's */
     public final void sc_forget() { sc_lastValid = false; }

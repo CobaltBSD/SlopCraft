@@ -4,6 +4,7 @@
  * (assets_set_server_pack, ResourcePackRepository.serverPackInstance). No jar is read at run time. */
 #include "assets.h"
 #include "util.h"
+#include "sc_thread.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
@@ -88,6 +89,7 @@ int assets_init(const char *root) {
 }
 
 void assets_shutdown(void) {
+    assets_prefetch_end();
     for (int i = 0; i < A.file_count; i++) free(A.files[i]);
     free(A.files);
     A.files = NULL;
@@ -509,11 +511,183 @@ static uint8_t *pack_load(AssetPack *pk, const char *ns, const char *path, size_
     return pack_read_name(pk, name, len);
 }
 
+/* ================================================================== the model loader's prefetch
+ * ModelLoader and TextureMap read some 2800 of the default resources one after another - every blockstate file,
+ * every block and item model, every block and item texture - and on Windows the cost is the file opens, not the
+ * bytes: a third of a millisecond each with the virus scanner looking at every one, over a second in all. None of
+ * it depends on anything but the file. So a few workers read those files ahead of the model loader (and decode the
+ * PNGs), and default_load hands over the bytes a worker read instead of opening the file again.
+ *
+ * What it is a cache of is exactly default_load's own result for a file of the default resources, which are fixed
+ * for the whole run: a resource pack, a Forge jar or a mod still answers first wherever it would have, because the
+ * prefetched copy is only taken at the point where default_load would read the file itself. The bytes are the same
+ * bytes file_read returns, so every parse and every warning downstream is unchanged, and so is the order things
+ * happen in on the main thread. An entry nobody has started yet when it is asked for is read by the asker
+ * (nothing is gained by waiting for a worker to get to it); one being read is waited for.
+ *
+ * game.c starts it as soon as the default resources are indexed, so at start-up it runs while the window and its GL
+ * context are created (two seconds of the main thread, most of it in the driver); a resource reload starts it at
+ * the top of Minecraft.refreshResources, beside the other listeners; models_init starts it if neither did. It ends
+ * with models_init, which drops whatever was not taken. SC_ASSET_WORKERS=N sets the workers (0: off). */
+enum { PF_QUEUED, PF_RUNNING, PF_DONE, PF_TAKEN };
+#define PF_MAX_THREADS 4
+typedef struct {
+    const char *name;        /* the A.files entry, "assets/minecraft/..." */
+    int state, png;
+    uint8_t *data;           /* file_read's result (NULL: the read failed) */
+    size_t len;
+    uint8_t *rgba;           /* png: the decoded image (NULL: it did not decode, and the asker decodes and fails) */
+    int w, h;
+} PfItem;
+static struct {
+    PfItem *items;
+    int count, next, quit, nthreads, running, started;
+    StrMap map;              /* name -> index + 1: complete before the first worker starts, read-only after */
+    ScMutex lock;
+    ScCond done;
+    ScThread threads[PF_MAX_THREADS];
+    double t0, t_done;       /* for SC_TIMELOG */
+    int taken, waited, stolen;
+    double wait_s;
+} PF;
+
+static int pf_worker_count(void) {
+    const char *e = getenv("SC_ASSET_WORKERS");
+    int n = e && *e ? atoi(e) : sc_cpu_count() - 1;
+    return n < 0 ? 0 : n > PF_MAX_THREADS ? PF_MAX_THREADS : n;
+}
+
+static void pf_read(PfItem *it) {
+    char file[1900];
+    snprintf(file, sizeof file, "%s/resources/%s", A.root, it->name);
+    it->data = file_read(file, &it->len);
+    if (it->data && it->png) it->rgba = png_decode(it->data, it->len, &it->w, &it->h);
+}
+
+static void pf_worker(void *arg) {
+    (void)arg;
+    sc_mutex_lock(&PF.lock);
+    for (;;) {
+        while (PF.next < PF.count && PF.items[PF.next].state != PF_QUEUED) PF.next++;
+        if (PF.quit || PF.next >= PF.count) break;
+        PfItem *it = &PF.items[PF.next++];
+        it->state = PF_RUNNING;
+        sc_mutex_unlock(&PF.lock);
+        pf_read(it);
+        sc_mutex_lock(&PF.lock);
+        it->state = PF_DONE;
+        sc_cond_broadcast(&PF.done);
+    }
+    if (--PF.running == 0) PF.t_done = sc_mono_time();
+    sc_mutex_unlock(&PF.lock);
+}
+
+static int pf_wanted(const char *name, int *png) {
+    static const char *const dirs[] = {"assets/minecraft/blockstates/", "assets/minecraft/models/",
+                                       "assets/minecraft/textures/blocks/", "assets/minecraft/textures/items/"};
+    size_t l = strlen(name);
+    for (int i = 0; i < 4; i++)
+        if (!strncmp(name, dirs[i], strlen(dirs[i]))) {
+            *png = i >= 2;
+            return i < 2 ? l > 5 && !strcmp(name + l - 5, ".json") : l > 4 && !strcmp(name + l - 4, ".png");
+        }
+    return 0;
+}
+
+void assets_prefetch_models(void) {
+    if (PF.started || !A.inited) return;
+    int n = pf_worker_count();
+    if (n <= 0) return;
+    PF.started = 1;
+    PF.t0 = sc_mono_time();
+    /* in the order the model loader asks: the blockstates, then the models, then the textures */
+    PF.items = xcalloc((size_t)A.file_count + 1, sizeof(PfItem));
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < A.file_count; i++) {
+            int png;
+            if (!pf_wanted(A.files[i], &png)) continue;
+            int kind = !strncmp(A.files[i], "assets/minecraft/blockstates/", 29) ? 0 : png ? 2 : 1;
+            if (kind != pass) continue;
+            PfItem *it = &PF.items[PF.count];
+            it->name = A.files[i];
+            it->png = png;
+            it->state = PF_QUEUED;
+            strmap_put(&PF.map, it->name, (void *)(intptr_t)(PF.count + 1));
+            PF.count++;
+        }
+    sc_mutex_init(&PF.lock);
+    sc_cond_init(&PF.done);
+    PF.running = n;
+    for (int i = 0; i < n; i++) {
+        if (!sc_thread_start(&PF.threads[i], pf_worker, NULL)) { PF.running -= n - i; break; }
+        PF.nthreads++;
+    }
+}
+
+/* the prefetched copy of name, once read (waiting for a worker that is reading it); 0 when the caller reads it */
+static int pf_take(const char *name, PfItem *out) {
+    if (!PF.started) return 0;
+    intptr_t v = (intptr_t)strmap_get(&PF.map, name);
+    if (!v) return 0;
+    PfItem *it = &PF.items[v - 1];
+    sc_mutex_lock(&PF.lock);
+    if (it->state == PF_QUEUED) {
+        it->state = PF_TAKEN;
+        PF.stolen++;
+        sc_mutex_unlock(&PF.lock);
+        return 0;
+    }
+    if (it->state == PF_RUNNING) {
+        double t = sc_mono_time();
+        while (it->state == PF_RUNNING) sc_cond_wait(&PF.done, &PF.lock);
+        PF.waited++;
+        PF.wait_s += sc_mono_time() - t;
+    }
+    int got = it->state == PF_DONE;
+    if (got) {
+        *out = *it;
+        it->data = it->rgba = NULL;
+        it->state = PF_TAKEN;
+        PF.taken++;
+    }
+    sc_mutex_unlock(&PF.lock);
+    return got;
+}
+
+void assets_prefetch_end(void) {
+    if (!PF.started) return;
+    sc_mutex_lock(&PF.lock);
+    PF.quit = 1;
+    sc_mutex_unlock(&PF.lock);
+    for (int i = 0; i < PF.nthreads; i++) sc_thread_join(&PF.threads[i]);
+    int dropped = 0;
+    for (int i = 0; i < PF.count; i++) {
+        if (PF.items[i].data || PF.items[i].rgba) dropped++;
+        free(PF.items[i].data);
+        free(PF.items[i].rgba);
+    }
+    if (getenv("SC_TIMELOG"))
+        log_info("assets: prefetch of %d files on %d threads: read in %.0f ms; %d taken, %d waited for (%.0f ms), "
+                 "%d read by the model loader itself, %d not wanted", PF.count, PF.nthreads,
+                 PF.t_done > 0 ? (PF.t_done - PF.t0) * 1e3 : -1.0, PF.taken, PF.waited, PF.wait_s * 1e3, PF.stolen,
+                 dropped);
+    sc_cond_free(&PF.done);
+    sc_mutex_free(&PF.lock);
+    free(PF.items);
+    strmap_free(&PF.map);
+    memset(&PF, 0, sizeof PF);
+}
+
 /* the default resources: the client jar's files, then the asset index (DefaultResourcePack) */
 static uint8_t *default_load(const char *ns, const char *path, size_t *len) {
     char name[1024];
     snprintf(name, sizeof name, "assets/%s/%s", ns, path);
     if (strmap_get(&A.file_set, name)) {
+        PfItem it;
+        if (pf_take(name, &it)) {
+            free(it.rgba);
+            if (it.data) { *len = it.len; return it.data; }
+        }
         char file[1900];
         snprintf(file, sizeof file, "%s/resources/%s", A.root, name);
         uint8_t *d = file_read(file, len);
@@ -666,6 +840,34 @@ uint8_t *assets_load_png(const char *ns, const char *path, int *w, int *h) {
     size_t n;
     uint8_t *d = assets_load(ns, path, &n);
     if (!d) return NULL;
+    uint8_t *img = png_decode(d, n, w, h);
+    free(d);
+    return img;
+}
+
+uint8_t *assets_load_png_found(const char *ns, const char *path, int *w, int *h, int *found) {
+    if (!ns || !*ns) ns = "minecraft";
+    *found = 0;
+    /* where assets_load would end up in default_load (no pack holds it, no Forge jar is asked), the image a
+     * prefetch worker decoded is that same file decoded */
+    if (PF.started && !g_override && !pack_for(ns, path, -1)) {
+        char name[1024];
+        snprintf(name, sizeof name, "assets/%s/%s", ns, path);
+        PfItem it;
+        if (strmap_get(&A.file_set, name) && pf_take(name, &it)) {
+            if (it.rgba) { free(it.data); *w = it.w; *h = it.h; *found = 1; return it.rgba; }
+            if (it.data) {
+                *found = 1;
+                uint8_t *img = png_decode(it.data, it.len, w, h);
+                free(it.data);
+                return img;
+            }
+        }
+    }
+    size_t n;
+    uint8_t *d = assets_load(ns, path, &n);
+    if (!d) return NULL;
+    *found = 1;
     uint8_t *img = png_decode(d, n, w, h);
     free(d);
     return img;

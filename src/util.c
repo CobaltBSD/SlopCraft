@@ -1,5 +1,6 @@
 /* util.c - logging, allocation, file IO, buffers, string map. */
 #include "util.h"
+#include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,43 @@ int64_t util_wall_millis(void) {
 #endif
 }
 
+#ifdef _WIN32
+/* psapi's PROCESS_MEMORY_COUNTERS_EX, through kernel32's K32GetProcessMemoryInfo (Windows 7 on), so that nothing
+ * new is linked */
+typedef struct {
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage,
+           QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage;
+} SCProcessMemory;
+#else
+#include <sys/resource.h>
+#endif
+
+void util_process_memory(int64_t *resident, int64_t *peak_resident, int64_t *committed) {
+    *resident = *peak_resident = *committed = 0;
+#ifdef _WIN32
+    typedef BOOL (WINAPI *Info)(HANDLE, SCProcessMemory *, DWORD);
+    static Info info;
+    static int looked;
+    if (!looked) {
+        looked = 1;
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        if (k) info = (Info)(void (*)(void))GetProcAddress(k, "K32GetProcessMemoryInfo");
+    }
+    SCProcessMemory m;
+    memset(&m, 0, sizeof m);
+    m.cb = sizeof m;
+    if (info && info(GetCurrentProcess(), &m, sizeof m)) {
+        *resident = (int64_t)m.WorkingSetSize;
+        *peak_resident = (int64_t)m.PeakWorkingSetSize;
+        *committed = (int64_t)m.PrivateUsage;
+    }
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) *peak_resident = (int64_t)ru.ru_maxrss * 1024;   /* kilobytes (Linux, BSDs) */
+#endif
+}
+
 static void vlog(const char *prefix, const char *fmt, va_list ap) {
     fputs(prefix, stderr);
     vfprintf(stderr, fmt, ap);
@@ -38,9 +76,29 @@ void log_info(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[INFO
 void log_warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[WARN] ", fmt, ap); va_end(ap); }
 void fatal(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vlog("[FATAL] ", fmt, ap); va_end(ap); exit(1); }
 
-void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) fatal("out of memory (%zu)", n); return p; }
-void *xcalloc(size_t n, size_t sz) { void *p = calloc(n ? n : 1, sz ? sz : 1); if (!p) fatal("out of memory"); return p; }
-void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) fatal("out of memory (%zu)", n); return p; }
+/* [gui] Minecraft.run's OutOfMemoryError catch: a failed allocation first asks the game whether it can give memory
+ * back (game.c: the client thread's 10 MB memoryReserve, then GuiMemoryErrorScreen), and is retried once if so */
+int (*g_util_oom_hook)(void);
+static int oom_retry(void) { return g_util_oom_hook && g_util_oom_hook(); }
+
+void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p && oom_retry()) p = malloc(n ? n : 1);
+    if (!p) fatal("out of memory (%zu)", n);
+    return p;
+}
+void *xcalloc(size_t n, size_t sz) {
+    void *p = calloc(n ? n : 1, sz ? sz : 1);
+    if (!p && oom_retry()) p = calloc(n ? n : 1, sz ? sz : 1);
+    if (!p) fatal("out of memory");
+    return p;
+}
+void *xrealloc(void *p, size_t n) {
+    void *q = realloc(p, n ? n : 1);
+    if (!q && oom_retry()) q = realloc(p, n ? n : 1);
+    if (!q) fatal("out of memory (%zu)", n);
+    return q;
+}
 char *xstrdup(const char *s) { size_t n = strlen(s) + 1; char *d = xmalloc(n); memcpy(d, s, n); return d; }
 
 uint8_t *file_read(const char *path, size_t *len) {
@@ -77,22 +135,40 @@ int dir_create(const char *path) {
 }
 
 /* File.mkdirs: creates every missing component, not just the last one, and succeeds if the directory is already
- * there. dir_create alone cannot make <world>/DIM-1/region, whose parent does not exist either. */
+ * there. dir_create alone cannot make <world>/DIM-1/region, whose parent does not exist either.
+ *
+ * Like File.mkdirs it starts at the far end - the directory itself, then its parent only if that could not be made,
+ * and so on up - and creates downwards from the first one that exists. It never looks at the components above
+ * that, and must not: on OpenBSD, once unveil(2) is in force (sandbox.c), every directory above the unveiled game
+ * directory (/home, /home/<user>, ...) is outside the view, so stat says ENOENT and mkdir fails. Walking down from
+ * the root, as this did, stopped at /home and created nothing, so after the sandbox was up no new world ever got
+ * its region/, DIM-1/region or DIM1/region and every chunk save failed. On Windows a missing component's errno is
+ * ENOENT too, and "C:" or "/" at the top is never created. errno is mkdir's when this returns 0. */
 int dir_create_all(const char *path) {
     char buf[1900];
     snprintf(buf, sizeof buf, "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p != '/' && *p != '\\') continue;
-        char c = *p;
-        *p = 0;
-        /* an empty leading component ("/usr") or a bare drive ("C:") is a root, not something to create */
-        if (p > buf + 1 && !(p == buf + 2 && buf[1] == ':') && !file_exists(buf) && !dir_create(buf)) {
-            *p = c;
-            return 0;
-        }
-        *p = c;
+    size_t len = strlen(buf);
+    while (len > 1 && (buf[len - 1] == '/' || buf[len - 1] == '\\')) buf[--len] = 0;   /* "a/b/" is "a/b" */
+    if (!len) return 0;
+    /* upwards: cut the last component off until what is left exists or can be made */
+    int cut = 0;
+    while (!file_exists(buf) && !dir_create(buf)) {
+        char *s = NULL;
+        for (char *p = buf; *p; p++) if (*p == '/' || *p == '\\') s = p;
+        /* nothing left above it but a root ("/x", "C:/x") or the current directory ("x"): it cannot be made */
+        if (!s || s == buf || (s == buf + 2 && buf[1] == ':')) return 0;
+        *s = 0;
+        cut++;
     }
-    return file_exists(buf) || dir_create(buf);
+    /* downwards: put each cut separator back (buf is still path's characters, so path has it) and make that one */
+    while (cut-- > 0) {
+        size_t n = strlen(buf);
+        buf[n] = path[n];
+        if (dir_create(buf)) continue;
+        int err = errno;
+        if (!file_exists(buf)) { errno = err; return 0; }
+    }
+    return 1;
 }
 
 /* SaveFormatOld.deleteWorldDirectory: recursive delete of a folder (a world's; the tests' scratch worlds) */

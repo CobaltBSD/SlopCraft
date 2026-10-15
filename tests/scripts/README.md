@@ -34,7 +34,10 @@ frame cleared to — screenshots to inspect by eye have to come from the windowe
 | `worldgen1.txt`, `worldgen2.txt` | spectator fly-overs of villages, huts, mesa, monuments, mansions (seed 1234567890123) |
 
 Script lines are `<frame> <op> <args>`: `key`, `keyup`, `down`, `up`, `char`, `mouse`, `look`, `cmd`, `shot`, `quit`,
-and the developer ops `wheel`, `cheats`, `pickup`, `sound` and `open` (see `script_run` in `src/game.c`).
+and the developer ops `wheel`, `cheats`, `pickup`, `sound`, `open`, `freeze` (hold the world still with no screen
+over it) and `glpath NAME 0|1` (switch one of the GL fast paths of `src/render_gl.h`) - see `script_run` in
+`src/game.c`. `freeze` and `glpath` together draw one frame both ways for a pixel-by-pixel comparison. `pngdiff.py A.png B.png [DIFF.png]`
+compares the two shots (differing pixels, the largest channel difference, a histogram, a diff image).
 
 ## `settle` before a screenshot
 

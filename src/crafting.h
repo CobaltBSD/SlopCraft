@@ -21,6 +21,8 @@ void crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remainin
 /* FurnaceRecipes.getSmeltingResult: returns a fresh stack (count from the recipe) or an empty stack. */
 ItemStack furnace_smelting_result(const ItemStack *input);
 float     furnace_smelting_xp(const ItemStack *output);
+/* SlotFurnaceOutput.onCrafting: the craft statistic and the experience orbs for n items of out taken (server side) */
+void      furnace_output_taken(Entity *player, const ItemStack *out, int n);
 /* TileEntityFurnace.getItemBurnTime / isItemFuel */
 int  furnace_burn_time(const ItemStack *s);
 int  furnace_is_fuel(const ItemStack *s);
@@ -29,21 +31,27 @@ int  item_container_item(int item_id);
 /* BrewingRecipeRegistry.isValidIngredient (approximate item list) */
 int  brewing_is_ingredient(const ItemStack *s);
 
-/* TileEntityFurnace.update for every furnace tile entity in loaded chunks; call once per world tick.
- * Works directly on the chunk tile entity NBT (Items / BurnTime / CookTime / CookTimeTotal) and toggles
- * lit/unlit furnace blocks. */
-void tile_furnaces_tick(World *w);
-/* currentItemBurnTime of the furnace at x,y,z as tracked by tile_furnaces_tick (fallback: fuel slot burn time) */
+/* TileEntityFurnace.update of the furnace at x,y,z; tile_entities_tick (tile_tick.c) calls it in its place in
+ * World.tickableTileEntities. Works directly on the chunk tile entity NBT (Items / BurnTime / CookTime /
+ * CookTimeTotal) and toggles lit/unlit furnace blocks. */
+void tile_furnace_update(World *w, int x, int y, int z);
+/* currentItemBurnTime of the furnace at x,y,z as tracked by tile_furnace_update (fallback: fuel slot burn time) */
 int  tile_furnace_current_item_burn_time(World *w, int x, int y, int z);
 
 /* --- recipe book agent: read-only access to the loaded recipe list (gui_recipebook.c) --- */
 int  crafting_recipe_count(void);
 const char *crafting_recipe_name(int index);              /* asset path, e.g. "recipes/stick.json" */
+int  crafting_recipe_registry_name(int index, char *out, size_t n);   /* "minecraft:stick"; 0 for a dynamic recipe */
+struct Player;
+/* doLimitedCrafting: 0 when the grid's (non-dynamic) recipe is not in the player's recipe book */
+int  crafting_result_allowed(const ItemStack *grid, int w, int h, World *world, struct Player *p);
 int  crafting_recipe_result(int index, ItemStack *out);   /* fresh copy (caller frees); 0 for a bad index */
 int  crafting_recipe_shape(int index, int *w, int *h);    /* 1 = shaped (w x h), 0 = shapeless (w = count, h = 1) */
 int  crafting_recipe_ingredient_count(int index);
 /* one accepted stack of ingredient slot `slot` (Ingredient.getMatchingStacks); returns the number of options */
 int  crafting_recipe_ingredient(int index, int slot, int option, ItemStack *out);
+/* gui sweep: 1 when that option takes any metadata (a mod's item named without @meta; vanilla's JSON never does) */
+int  crafting_recipe_ingredient_wildcard(int index, int slot, int option);
 
 /* ---- what a mod adds (sc.recipes and sc.oredict, mod_lua.c; Forge's GameRegistry.addShapedRecipe,
  * FurnaceRecipes.addSmelting and OreDictionary) ----

@@ -103,7 +103,35 @@ void stat_add(Player *p, const char *name, int amount) {
     StatTable *t = table_for(p);
     if (t == &ST_local) thread_guard_client_only("stat_add");
     table_add(t, name, amount);
-    sb_on_stat(name, amount);   /* commands agent: EntityPlayerMP.addStat -> the stat criteria's scores (scoreboard.c) */
+    /* EntityPlayerMP.addStat -> the stat criteria's scores of this player (scoreboard.c) */
+    sb_on_stat(p ? entity_player_name(&p->e) : sb_player_name(), name, amount);
+}
+
+/* StatisticsManager.unlockAchievement(player, stat, value): the player's entry set outright (dirty for
+ * SPacketStatistics), no scoreboard change - that is takeStat's */
+void stat_set_player(Player *p, const char *name, int value) {
+    if (!name || !local_ok(p)) return;
+    StatTable *t = table_for(p);
+    if (t == &ST_local) thread_guard_client_only("stat_set_player");
+    StatEntry *e = table_entry(t, name, 1);
+    e->value = value;
+    e->dirty = 1;
+    t->dirty = 1;
+}
+
+/* EntityPlayerMP.takeStat: statsFile.unlockAchievement(this, stat, 0), then every objective of the stat's criteria
+ * sets this player's score to 0 */
+void stat_take(Player *p, const char *name) {
+    if (!name || !local_ok(p)) return;
+    stat_set_player(p, name, 0);
+    sb_take_stat(p ? entity_player_name(&p->e) : sb_player_name(), name);
+}
+
+/* StatisticsManager.readStat of a player's own table (the local client's when p is not served) */
+int stat_get_player(Player *p, const char *name) {
+    if (!name || !local_ok(p)) return 0;
+    StatEntry *e = table_entry(table_for(p), name, 0);
+    return e ? e->value : 0;
 }
 
 /* ---- the per-player tables the server hangs off ServerProgress (stats.h) ---- */
@@ -254,7 +282,7 @@ int stats_count(void) {
 /* ================================================================== StatList naming */
 enum { SK_MINE, SK_CRAFT, SK_USE, SK_BREAK, SK_PICKUP, SK_DROP };
 
-static unsigned char craftable[4096];   /* 0 unknown, 1 no, 2 yes */
+static unsigned char craftable[ITEM_ID_LIMIT];   /* 0 unknown, 1 no, 2 yes */
 static int craftable_done;
 
 static void visit_recipe_result(void *ctx, const char *path) {
@@ -264,7 +292,7 @@ static void visit_recipe_result(void *ctx, const char *path) {
     if (!txt) return;
     JVal *j = json_parse(txt);
     const Item *it = item_by_name(json_str(json_get(j, "result"), "item", ""));
-    if (it && it->id >= 0 && it->id < 4096) craftable[it->id] = 2;
+    if (it && it->id >= 0 && it->id < ITEM_ID_LIMIT) craftable[it->id] = 2;
     json_free(j);
     free(txt);
 }
@@ -274,14 +302,14 @@ static void init_craftable(void) {
     if (craftable_done) return;
     craftable_done = 1;
     assets_list("minecraft", "recipes/", visit_recipe_result, NULL);
-    for (int id = 1; id < 4096; id++) {
+    for (int id = 1; id < ITEM_ID_LIMIT; id++) {
         const Item *it = item_by_id(id);
         if (!it) continue;
         int metas = it->has_subtypes ? 16 : 1;
         for (int m = 0; m < metas; m++) {
             ItemStack in = stack_make(id, 1, m);
             ItemStack out = furnace_smelting_result(&in);
-            if (!stack_empty(&out) && out.id < 4096) craftable[out.id] = 2;
+            if (!stack_empty(&out) && out.id < ITEM_ID_LIMIT) craftable[out.id] = 2;
             stack_free(&out);
         }
     }
@@ -297,7 +325,7 @@ static int base_exists(int kind, int id) {
     }
     it = item_by_id(id);
     if (!it || !it->name) return 0;
-    if (kind == SK_CRAFT) { init_craftable(); return id < 4096 && craftable[id] == 2; }
+    if (kind == SK_CRAFT) { init_craftable(); return id < ITEM_ID_LIMIT && craftable[id] == 2; }
     if (kind == SK_BREAK) return it->max_damage > 0 && (!it->has_subtypes || it->max_stack == 1);
     return 1;
 }
@@ -347,6 +375,10 @@ int stat_item_name(const char *prefix, int item_id, char *out, int n) {
 void stat_add_item(Player *p, const char *prefix, int item_id, int amount) {
     char name[160];
     if (stat_item_name(prefix, item_id, name, sizeof name)) stat_add(p, name, amount);
+}
+
+void stat_use_item(Entity *e, int item_id) {
+    if (e && e->kind == ENT_PLAYER && e->player && item_id > 0) stat_add_item(e->player, "stat.useItem.", item_id, 1);
 }
 
 void stat_add_mined(Player *p, BState state) {
@@ -563,8 +595,11 @@ static void tick_player(Player *p, StatTable *t) {
             } else if (e->onGround) {
                 int n = (int)lroundf(sqrtf((float)(dx * dx + dz * dz)) * 100.0f);
                 if (n > 0) stat_add(p, e->sprinting ? "stat.sprintOneCm" : entity_is_sneaking(e) ? "stat.crouchOneCm" : "stat.walkOneCm", n);
+            } else if (entity_is_elytra_flying(e)) {
+                /* gliding counts all three axes, and every tick of it (no 25 cm floor) */
+                int n = (int)lroundf(sqrtf((float)d2) * 100.0f);
+                stat_add(p, "stat.aviateOneCm", n);
             } else {
-                /* elytra flight is not simulated: everything airborne counts as flying */
                 int n = (int)lroundf(sqrtf((float)(dx * dx + dz * dz)) * 100.0f);
                 if (n > 25) stat_add(p, "stat.flyOneCm", n);
             }

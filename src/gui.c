@@ -9,17 +9,25 @@
 #include "assets.h"
 #include "model.h"
 #include "render.h"
+#include "render_gl.h"
 #include "render_world.h"
 #include "blocks_internal.h"
 #include "particles.h"
 #include "net.h"
 #include "profiler.h"
+#include "ultrafps.h"   /* the F3 line in UltraFPS mode */
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
 void sound_play_ui(const char *name, float pitch);
 const char *item_translation_key(const ItemStack *s);
+float ench_modifier_for_creature(const ItemStack *s, int creature_attribute);   /* combat.c: EnchantmentHelper */
+int   entity_is_inside_of_material(Entity *e, const Material *m);                 /* entity.c: Entity.isInsideOfMaterial */
+Nbt  *tile_get(World *w, int x, int y, int z);                                    /* tileentity.c */
+extern int g_rm_entities_rendered, g_rm_entities_total;                           /* render_mobs.c */
+void sysinfo_memory(uint64_t *in_use, uint64_t *allocated, uint64_t *physical);   /* gui_sysinfo.c */
+const char *sysinfo_cpu(void);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c: ItemStack.areItemStackTagsEqual */
 static uint32_t hsv_to_rgb(float h, float s, float v);         /* MathHelper.hsvToRGB (below) */
 
@@ -104,6 +112,16 @@ void font_init(int force_unicode) {
     }
 }
 
+/* The ASCII page as font_init measured it - the code point and the width of each of its 256 glyphs - copied, for a
+ * renderer of its own on another thread (the loading screen's, gui_splash.c), which must not read these tables
+ * while the main thread's font_init writes them again. */
+void font_ascii_page(uint32_t codes[256], int widths[256]) {
+    for (int i = 0; i < 256; i++) {
+        codes[i] = ASCII_TABLE[i];
+        widths[i] = char_width[i];
+    }
+}
+
 int font_char_width(uint32_t c) {
     if (c == 0xA7) return -1;
     if (c == ' ') return 4;
@@ -151,6 +169,16 @@ typedef struct { float x, y; float r, g, b, a; int bold, italic, random, strike,
  * that a redundant bind is skipped. A run ends when the page changes, when an underline or strikethrough rule
  * has to be drawn untextured, or when the string does. */
 static const char *font_batch_tex;     /* the page currently bound inside a run, NULL when no run is open */
+static float font_rgba[4];             /* the colour the glyphs take: FontRenderer's red, green, blue, alpha */
+
+/* A run is one render_gl.h batch, so its glyphs reach GL in one glDrawArrays as vanilla's Tessellator would
+ * draw them (BufferBuilder per glyph in FontRenderer, but the driver cost here is the per-vertex call, which the
+ * batch removes). The run's colour is an array from its first vertex, so a colour code in the middle of a run is
+ * a colour change between two of its quads, as glColor between glBegin and glEnd was. */
+static void font_color(float r, float g, float b, float a) {
+    font_rgba[0] = r; font_rgba[1] = g; font_rgba[2] = b; font_rgba[3] = a;
+    rb_color4f(r, g, b, a);   /* inside a run: the next glyph's colour; outside one: glColor4f */
+}
 
 /* SC_FONTBATCH=0 restores the old one-bind-one-primitive-block-per-glyph submission, for an A/B measurement. */
 static int font_batching(void) {
@@ -161,7 +189,7 @@ static int font_batching(void) {
 
 static void font_batch_end(void) {
     if (!font_batch_tex) return;
-    glEnd();
+    rb_end();
     font_batch_tex = NULL;
 }
 
@@ -170,7 +198,8 @@ static void font_batch_use(const char *path) {
     font_batch_end();
     tex_bind(path);
     font_batch_tex = path;
-    glBegin(GL_QUADS);
+    rb_begin(GL_QUADS);
+    rb_color4f(font_rgba[0], font_rgba[1], font_rgba[2], font_rgba[3]);
 }
 
 /* The unicode page paths, formatted once each instead of once per character drawn - vanilla holds the same 256
@@ -188,10 +217,10 @@ static float render_default_char(FontState *st, int idx) {
     int l = char_width[idx];
     float f = (float)l - 0.01f;
     font_batch_use("textures/font/ascii.png");
-    glTexCoord2f((float)u / 128.0f, (float)v / 128.0f); glVertex3f(st->x + k, st->y, 0);
-    glTexCoord2f((float)u / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
-    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, ((float)v + 7.99f) / 128.0f); glVertex3f(st->x + f - 1.0f - k, st->y + 7.99f, 0);
-    glTexCoord2f(((float)u + f - 1.0f) / 128.0f, (float)v / 128.0f); glVertex3f(st->x + f - 1.0f + k, st->y, 0);
+    rb_texcoord2f((float)u / 128.0f, (float)v / 128.0f); rb_vertex3f(st->x + k, st->y, 0);
+    rb_texcoord2f((float)u / 128.0f, ((float)v + 7.99f) / 128.0f); rb_vertex3f(st->x - k, st->y + 7.99f, 0);
+    rb_texcoord2f(((float)u + f - 1.0f) / 128.0f, ((float)v + 7.99f) / 128.0f); rb_vertex3f(st->x + f - 1.0f - k, st->y + 7.99f, 0);
+    rb_texcoord2f(((float)u + f - 1.0f) / 128.0f, (float)v / 128.0f); rb_vertex3f(st->x + f - 1.0f + k, st->y, 0);
     return (float)l;
 }
 
@@ -204,10 +233,10 @@ static float render_unicode_char(FontState *st, uint32_t c) {
     float u = (float)(c % 16 * 16) + start, v = (float)((c & 255) / 16 * 16);
     float wd = end - start - 0.02f;
     float k = st->italic ? 1.0f : 0.0f;
-    glTexCoord2f(u / 256.0f, v / 256.0f); glVertex3f(st->x + k, st->y, 0);
-    glTexCoord2f(u / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x - k, st->y + 7.99f, 0);
-    glTexCoord2f((u + wd) / 256.0f, (v + 15.98f) / 256.0f); glVertex3f(st->x + wd / 2.0f - k, st->y + 7.99f, 0);
-    glTexCoord2f((u + wd) / 256.0f, v / 256.0f); glVertex3f(st->x + wd / 2.0f + k, st->y, 0);
+    rb_texcoord2f(u / 256.0f, v / 256.0f); rb_vertex3f(st->x + k, st->y, 0);
+    rb_texcoord2f(u / 256.0f, (v + 15.98f) / 256.0f); rb_vertex3f(st->x - k, st->y + 7.99f, 0);
+    rb_texcoord2f((u + wd) / 256.0f, (v + 15.98f) / 256.0f); rb_vertex3f(st->x + wd / 2.0f - k, st->y + 7.99f, 0);
+    rb_texcoord2f((u + wd) / 256.0f, v / 256.0f); rb_vertex3f(st->x + wd / 2.0f + k, st->y, 0);
     return (end - start) / 2.0f + 1.0f;
 }
 
@@ -227,8 +256,25 @@ static void draw_line_quad(float x0, float y0, float x1, float y1) {
     glEnable(GL_TEXTURE_2D);
 }
 
+/* FontRenderer.bidiFlag: Minecraft sets it from LanguageManager.isCurrentLanguageBidirectional (the language's
+ * "bidirectional" in pack.mcmeta: Arabic, Hebrew, Persian); GuiLanguage turns it on for each entry it draws */
+static int bidi_flag;
+void font_set_bidi(int on) { bidi_flag = on != 0; }
+int  font_get_bidi(void) { return bidi_flag; }
+
+/* FontRenderer.bidiReorder into a buffer of the font's own (the GUI draws on the main thread only) */
+static const char *font_bidi(const char *s) {
+    static char *buf;
+    static size_t cap;
+    size_t need = strlen(s) * 3 + 16;   /* shaping and mirroring keep every unit within three UTF-8 bytes */
+    if (need > cap) { cap = need * 2; buf = xrealloc(buf, cap); }
+    font_bidi_reorder(s, buf, cap);
+    return buf;
+}
+
 static int render_string(const char *s, float x, float y, uint32_t color, int shadow) {
     if (!s) return 0;
+    if (bidi_flag) s = font_bidi(s);   /* FontRenderer.renderString: the reordered text is what is drawn */
     if ((color & 0xFC000000u) == 0) color |= 0xFF000000u;
     if (shadow) color = (color & 0xFCFCFC) >> 2 | (color & 0xFF000000u);
     FontState st = {0};
@@ -236,7 +282,7 @@ static int render_string(const char *s, float x, float y, uint32_t color, int sh
     st.g = (float)(color >> 8 & 255) / 255.0f;
     st.b = (float)(color & 255) / 255.0f;
     st.a = (float)(color >> 24 & 255) / 255.0f;
-    glColor4f(st.r, st.g, st.b, st.a);
+    font_color(st.r, st.g, st.b, st.a);
     st.x = x; st.y = y;
     const char *p = s;
     while (*p) {
@@ -253,7 +299,7 @@ static int render_string(const char *s, float x, float y, uint32_t color, int sh
                 if (n < 0 || n > 15) n = 15;
                 if (shadow) n += 16;
                 int cc = color_code[n];
-                glColor4f((float)(cc >> 16) / 255.0f, (float)(cc >> 8 & 255) / 255.0f, (float)(cc & 255) / 255.0f, st.a);
+                font_color((float)(cc >> 16) / 255.0f, (float)(cc >> 8 & 255) / 255.0f, (float)(cc & 255) / 255.0f, st.a);
             } else if (n == 16) st.random = 1;
             else if (n == 17) st.bold = 1;
             else if (n == 18) st.strike = 1;
@@ -261,7 +307,7 @@ static int render_string(const char *s, float x, float y, uint32_t color, int sh
             else if (n == 20) st.italic = 1;
             else if (n == 21) {
                 st.random = st.bold = st.strike = st.underline = st.italic = 0;
-                glColor4f(st.r, st.g, st.b, st.a);
+                font_color(st.r, st.g, st.b, st.a);
             }
             p = q;
             continue;
@@ -307,6 +353,26 @@ int font_draw_shadow(const char *s, float x, float y, uint32_t color) {
 }
 
 void font_draw_centered(const char *s, int cx, int y, uint32_t color) { font_draw_shadow(s, (float)(cx - font_width(s) / 2), (float)y, color); }
+
+/* FontRenderer.drawSplitString: trailing newlines trimmed, wrapped to the width (listFormattedStringToWidth), each
+ * line drawn without a shadow - right-aligned within the width when the bidi flag is on (renderStringAligned, which
+ * measures the reordered line) */
+void font_draw_split(const char *s, int x, int y, int width, uint32_t color) {
+    static char trimmed[8192], wrapped[16384];
+    snprintf(trimmed, sizeof trimmed, "%s", s);
+    size_t l = strlen(trimmed);
+    while (l && trimmed[l - 1] == '\n') trimmed[--l] = 0;
+    font_wrap(trimmed, width, wrapped, sizeof wrapped);
+    for (char *line = wrapped; line;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        int lx = x;
+        if (bidi_flag) lx = x + width - font_width(font_bidi(line));
+        render_string(line, (float)lx, (float)y, color, 0);
+        y += FONT_HEIGHT;
+        line = nl ? nl + 1 : NULL;
+    }
+}
 
 /* FontRenderer.trimStringToWidth(text, width, false): the format code after a section sign is copied but costs
  * nothing; stops as soon as the running width reaches the limit. */
@@ -425,7 +491,8 @@ static int g_locale_unicode;
 /* Locale.loadLocaleData: "key=value" lines (value up to the end, '=' allowed), '#' comments, and every %d / %.2f
  * style argument rewritten to %s (PATTERN "%(\d+\$)?[\d\.]*[df]" -> "%$1s") */
 static void lang_parse_copy(void *ctx, const uint8_t *data, size_t len) {
-    (void)ctx; (void)len;
+    (void)len;
+    StrMap *map = ctx ? (StrMap *)ctx : &lang_map;
     const char *line = (const char *)data;
     while (line && *line) {
         const char *end = line;
@@ -457,8 +524,8 @@ static void lang_parse_copy(void *ctx, const uint8_t *data, size_t len) {
                 buf_push(&v, p, 1);
             }
             buf_push(&v, "", 1);
-            free(strmap_get(&lang_map, key));
-            strmap_put(&lang_map, key, v.data);
+            free(strmap_get(map, key));
+            strmap_put(map, key, v.data);
         }
         line = *end == '\r' && end[1] == '\n' ? end + 2 : *end ? end + 1 : end;
     }
@@ -488,8 +555,27 @@ static void lang_check_unicode(void) {
 
 /* LanguageManager.onResourceManagerReload -> Locale.loadLocaleDataFiles(["en_us", current]): each language file of
  * every resource domain (minecraft, realms, then the packs' own), every copy from the default resources up */
+/* net.minecraft.util.text.translation.I18n's fallbackTranslator: a LanguageMap of the default en_us.lang alone, read
+ * once (the resource packs never reach it). TextComponentTranslation falls back to it when the current language's
+ * string cannot be formatted. */
+static StrMap fallback_map;
+static int fallback_loaded;
+
+static void fallback_first_copy(void *ctx, const uint8_t *data, size_t len) {
+    int *seen = ctx;
+    if ((*seen)++ == 0) lang_parse_copy(&fallback_map, data, len);
+}
+
+const char *i18n_fallback(const char *key) { return strmap_get(&fallback_map, key); }
+
 void i18n_load(const char *lang) {
     options_translate = i18n;
+    if (!fallback_loaded) {
+        int seen = 0;
+        fallback_loaded = 1;
+        assets_load_all("minecraft", "lang/en_us.lang", fallback_first_copy, &seen);
+        net_translate_fallback = i18n_fallback;
+    }
     for (uint32_t i = 0; i < lang_map.cap; i++) if (lang_map.keys[i]) free(lang_map.vals[i]);
     strmap_free(&lang_map);
     const char *langs[2] = {"en_us", lang};
@@ -840,8 +926,6 @@ void gui_draw_tooltip(Game *g, const char *const *lines, int count, int x, int y
     }
 }
 
-float item_attack_speed(const Item *it);                     /* item.c */
-float item_armor_toughness(const Item *it);
 void  ench_translated_name(int id, int level, char *out, int len);   /* gui_enchant.c */
 
 /* DecimalFormat("#.##") */
@@ -862,21 +946,6 @@ static void tip_add(TipLines *t, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(t->text[t->n++], sizeof t->text[0], fmt, ap);
     va_end(ap);
-}
-
-static void tip_modifier(TipLines *t, double amount, int base_attr, const char *attr_name) {
-    char num[32];
-    const char *name = i18n(attr_name);
-    if (base_attr) {
-        fmt_decimal(amount, num, sizeof num);
-        tip_add(t, " %s", i18n_fmt("attribute.modifier.equals.0", num, name));
-    } else if (amount > 0.0) {
-        fmt_decimal(amount, num, sizeof num);
-        tip_add(t, "§" "9 %s", i18n_fmt("attribute.modifier.plus.0", num, name));
-    } else if (amount < 0.0) {
-        fmt_decimal(-amount, num, sizeof num);
-        tip_add(t, "§" "c %s", i18n_fmt("attribute.modifier.take.0", num, name));
-    }
 }
 
 /* ItemStack.getTooltip */
@@ -979,24 +1048,52 @@ int gui_item_tooltip_lines(const ItemStack *st, char out[][256], int max) {
                 if (lore->children[i]->str) tip_add(&t, "\xC2\xA7" "5\xC2\xA7" "o%s", lore->children[i]->str);
         }
     }
-    /* attribute modifiers per equipment slot (MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD) */
+    /* [items] ItemStack.getTooltip's attribute part: for each EntityEquipmentSlot (MAINHAND, OFFHAND, FEET, LEGS, CHEST,
+     * HEAD) the stack's getAttributeModifiers (the AttributeModifiers NBT list, else the item's own modifiers) in
+     * HashMultimap order. With a player (getTooltip(playerIn, ...): Minecraft.player), only the item's own
+     * ATTACK_DAMAGE_MODIFIER / ATTACK_SPEED_MODIFIER objects (compared by reference, so not an NBT modifier with the
+     * same UUID) get the player's base value - and for damage EnchantmentHelper.getModifierForCreature(UNDEFINED) - and
+     * an "equals" line; the rest are blue "plus" or red "take" lines, and a zero amount shows nothing. Operations 1
+     * and 2 are shown times 100. */
     if (it && (hide & 2) == 0) {
-        if (it->kind == ITEM_TOOL) {
+        for (int slot = 0; slot < 6; slot++) {
+            ItemAttrMod mods[16];
+            int nm = stack_attribute_modifiers(st, slot, mods, 16);
+            if (nm <= 0) continue;
+            char key[96];
+            snprintf(key, sizeof key, "item.modifiers.%s", equipment_slot_name(slot));
             tip_add(&t, "%s", "");
-            tip_add(&t, "%s", i18n("item.modifiers.mainhand"));
-            int sharp = 0;
-            Nbt *ench = st->tag ? nbt_get(st->tag, "ench") : NULL;
-            for (int i = 0; ench && i < ench->count; i++)
-                if (nbt_int(ench->children[i], "id", -1) == 16) sharp = (int)nbt_int(ench->children[i], "lvl", 0);
-            double bonus = sharp > 0 ? 1.0 + (double)(sharp - 1 > 0 ? sharp - 1 : 0) * 0.5 : 0.0;
-            tip_modifier(&t, (double)it->attack_damage + 1.0 + bonus, 1, "attribute.name.generic.attackDamage");
-            tip_modifier(&t, (double)item_attack_speed(it) + 4.0, 1, "attribute.name.generic.attackSpeed");
-        } else if (it->kind == ITEM_ARMOR && it->armor_slot >= 0 && it->armor_slot < 4) {
-            static const char *const slots[4] = {"item.modifiers.feet", "item.modifiers.legs", "item.modifiers.chest", "item.modifiers.head"};
-            tip_add(&t, "%s", "");
-            tip_add(&t, "%s", i18n(slots[it->armor_slot]));
-            tip_modifier(&t, (double)it->armor_amount, 0, "attribute.name.generic.armor");
-            tip_modifier(&t, (double)item_armor_toughness(it), 0, "attribute.name.generic.armorToughness");
+            tip_add(&t, "%s", i18n(key));
+            for (int i = 0; i < nm; i++) {
+                const ItemAttrMod *m = &mods[i];
+                double d = m->amount;
+                int base = 0;
+                if (g_game.player && m->is_default && !strcmp(m->attr, "generic.attackDamage")) {
+                    d += entity_attribute_base(&g_game.player->e, ATTR_ATTACK_DAMAGE);
+                    d += (double)ench_modifier_for_creature(st, 0);   /* EnumCreatureAttribute.UNDEFINED */
+                    base = 1;
+                } else if (g_game.player && m->is_default && !strcmp(m->attr, "generic.attackSpeed")) {
+                    d += entity_attribute_base(&g_game.player->e, ATTR_ATTACK_SPEED);
+                    base = 1;
+                }
+                double shown = m->op == 1 || m->op == 2 ? d * 100.0 : d;
+                char num[32], fmt[48], an[96];
+                snprintf(an, sizeof an, "attribute.name.%s", m->attr);
+                const char *name = i18n(an);
+                if (base) {
+                    fmt_decimal(shown, num, sizeof num);
+                    snprintf(fmt, sizeof fmt, "attribute.modifier.equals.%d", m->op);
+                    tip_add(&t, " %s", i18n_fmt(fmt, num, name));
+                } else if (d > 0.0) {
+                    fmt_decimal(shown, num, sizeof num);
+                    snprintf(fmt, sizeof fmt, "attribute.modifier.plus.%d", m->op);
+                    tip_add(&t, "§" "9 %s", i18n_fmt(fmt, num, name));
+                } else if (d < 0.0) {
+                    fmt_decimal(-shown, num, sizeof num);
+                    snprintf(fmt, sizeof fmt, "attribute.modifier.take.%d", m->op);
+                    tip_add(&t, "§" "c %s", i18n_fmt(fmt, num, name));
+                }
+            }
         }
     }
     if (st->tag && nbt_int(st->tag, "Unbreakable", 0) && (hide & 4) == 0) tip_add(&t, "\xC2\xA7" "9%s", i18n("item.unbreakable"));
@@ -1009,12 +1106,21 @@ int gui_item_tooltip_lines(const ItemStack *st, char out[][256], int max) {
             snprintf(b, sizeof b, "%d", it->max_damage);
             tip_add(&t, "%s", i18n_fmt("item.durability", a, b));
         }
-        tip_add(&t, "\xC2\xA7" "8minecraft:%s", it->name);
-        if (st->tag) {
+        /* Item.REGISTRY.getNameForObject: a mod item's name has its own namespace [luaent] */
+        tip_add(&t, strchr(it->name, ':') ? "\xC2\xA7" "8%s" : "\xC2\xA7" "8minecraft:%s", it->name);
+        /* getTagCompound().getKeySet().size(): the stack's capabilities ("ForgeCaps", kept in the tag) are not in it */
+        int keys = st->tag ? st->tag->count - (nbt_get(st->tag, "ForgeCaps") != NULL) : 0;
+        if (keys > 0) {
             char c[16];
-            snprintf(c, sizeof c, "%d", st->tag->count);
+            snprintf(c, sizeof c, "%d", keys);
             tip_add(&t, "\xC2\xA7" "8%s", i18n_fmt("item.nbt_tags", c));
         }
+    }
+    /* ItemStack.getTooltip's last step: Forge's ItemTooltipEvent over the lines after the name */
+    if (t.n > 0) {
+        int rest = t.n - 1;
+        mods_event_item_tooltip(st, g_game.player ? &g_game.player->e : NULL, g_options.advanced_tooltips, &t.text[1], &rest, TIP_MAX - 1);
+        t.n = rest + 1;
     }
     /* GuiScreen.getItemToolTip */
     int n = 0;
@@ -1185,6 +1291,7 @@ static void tf_move_cursor_by(TextField *t, int chars) {   /* moveCursorBy: from
 }
 
 void textfield_set(TextField *t, const char *s) {   /* setText: cut to the maximum length, cursor to the end */
+    if (t->validator && !t->validator(s)) return;
     int bytes = 0, units = 0;
     while (s[bytes]) {
         const char *p = s + bytes;
@@ -1200,6 +1307,8 @@ void textfield_set(TextField *t, const char *s) {   /* setText: cut to the maxim
 }
 
 /* writeText: ChatAllowedCharacters.filterAllowedCharacters, replaces the selection, stops at the maximum length */
+static void tf_write(TextField *t, const char *s);
+void textfield_write(TextField *t, const char *s) { tf_write(t, s); }   /* GuiTextField.writeText */
 static void tf_write(TextField *t, const char *s) {
     char filtered[TEXTFIELD_MAX + 1];
     int fn = 0;
@@ -1223,6 +1332,11 @@ static void tf_write(TextField *t, const char *s) {
         units += u;
         take = (int)(p - filtered);
     }
+    if (t->validator) {   /* the text this edit would leave, checked first */
+        static char next[TEXTFIELD_MAX + 1];
+        snprintf(next, sizeof next, "%.*s%.*s%s", lo, t->text, take, filtered, t->text + hi);
+        if (!t->validator(next)) return;
+    }
     memmove(t->text + lo + take, t->text + hi, (size_t)(len - hi + 1));
     memcpy(t->text + lo, filtered, (size_t)take);
     t->sel_end = lo;   /* moveCursorBy(start - selectionEnd + inserted) from the selection end */
@@ -1235,6 +1349,11 @@ static void tf_delete_from_cursor(TextField *t, int chars) {   /* deleteFromCurs
     int a = t->cursor, b = t->cursor;
     for (int i = 0; i < -chars; i++) a = tf_prev(t, a);
     for (int i = 0; i < chars; i++) b = tf_next(t, b);
+    if (t->validator) {
+        static char next[TEXTFIELD_MAX + 1];
+        snprintf(next, sizeof next, "%.*s%s", a, t->text, t->text + b);
+        if (!t->validator(next)) return;
+    }
     memmove(t->text + a, t->text + b, strlen(t->text + b) + 1);
     if (chars < 0) tf_set_cursor(t, a);   /* moveCursorBy(n) from the old selection end (= cursor) */
 }
@@ -1261,6 +1380,11 @@ static void tf_delete_words(TextField *t, int n) {   /* deleteWords */
     if (t->sel_end != t->cursor) { tf_write(t, ""); return; }
     int target = tf_nth_word(t, n, t->cursor);
     int a = target < t->cursor ? target : t->cursor, b = target < t->cursor ? t->cursor : target;
+    if (t->validator) {
+        static char next[TEXTFIELD_MAX + 1];
+        snprintf(next, sizeof next, "%.*s%s", a, t->text, t->text + b);
+        if (!t->validator(next)) return;
+    }
     memmove(t->text + a, t->text + b, strlen(t->text + b) + 1);
     if (target < t->cursor) tf_set_cursor(t, a);
 }
@@ -1469,23 +1593,33 @@ static char hud_title[256], hud_subtitle[256];
 static int hud_titles_timer, hud_title_fade_in = 10, hud_title_display = 70, hud_title_fade_out = 20;
 static int hud_overlay_animate;
 
-/* GuiIngame.displayTitle: no text and three non-negative times = new timings (a running title restarts with them);
- * a title starts the timer; a subtitle only replaces the subtitle; anything else (CLEAR / RESET) clears both. */
+/* GuiIngame.displayTitle: no text and all three times negative clears both texts and stops the timer; a title
+ * (re)starts the timer; a subtitle only replaces the subtitle; otherwise each non-negative time replaces its own,
+ * and a title on screen restarts with the new total. (NetHandlerPlayClient: SPacketTitle RESET is
+ * displayTitle("", "", -1, -1, -1) - an empty title restarting with the old subtitle - and then the default times;
+ * CLEAR from a server reads its times as 0, so it goes down the last branch.) */
 void hud_display_title(const char *title, const char *subtitle, int fade_in, int stay, int fade_out) {
-    if (!title && !subtitle && fade_in >= 0 && stay >= 0 && fade_out >= 0) {
-        hud_title_fade_in = fade_in;
-        hud_title_display = stay;
-        hud_title_fade_out = fade_out;
-        if (hud_titles_timer > 0) hud_titles_timer = hud_title_fade_in + hud_title_display + hud_title_fade_out;
+    if (!title && !subtitle && fade_in < 0 && stay < 0 && fade_out < 0) {
+        hud_title[0] = hud_subtitle[0] = 0;
+        hud_titles_timer = 0;
     } else if (title) {
         snprintf(hud_title, sizeof hud_title, "%s", title);
         hud_titles_timer = hud_title_fade_in + hud_title_display + hud_title_fade_out;
     } else if (subtitle) {
         snprintf(hud_subtitle, sizeof hud_subtitle, "%s", subtitle);
     } else {
-        hud_title[0] = hud_subtitle[0] = 0;
-        hud_titles_timer = 0;
+        if (fade_in >= 0) hud_title_fade_in = fade_in;
+        if (stay >= 0) hud_title_display = stay;
+        if (fade_out >= 0) hud_title_fade_out = fade_out;
+        if (hud_titles_timer > 0) hud_titles_timer = hud_title_fade_in + hud_title_display + hud_title_fade_out;
     }
+}
+
+/* GuiIngame.setDefaultTitlesTimes: 10 / 70 / 20 ticks, nothing restarted */
+void hud_set_default_title_times(void) {
+    hud_title_fade_in = 10;
+    hud_title_display = 70;
+    hud_title_fade_out = 20;
 }
 
 void hud_set_overlay_message(Game *g, const char *msg, int animate_color) {
@@ -1519,13 +1653,51 @@ static int stack_has_display_name(const ItemStack *st) {
     return d && nbt_get(d, "Name") != NULL;
 }
 
-/* EntityPlayer.isRidingHorse(): riding an AbstractHorse. */
+/* EntityPlayerSP.isRidingHorse(): riding an IJumpingMount that canJump - an AbstractHorse with a saddle (the same
+ * test player.c's jump charging makes) */
 static int hud_riding_horse(const Player *p) {
     Entity *m = p->e.riding;
     if (!m) return 0;
     static const char *const HORSES[] = {"horse", "donkey", "mule", "skeleton_horse", "zombie_horse", "llama"};
-    for (int i = 0; i < 6; i++) if (entity_is_type(m, HORSES[i])) return 1;
+    for (int i = 0; i < 6; i++) if (entity_is_type(m, HORSES[i])) return entity_get_int(m, "horse.saddled", 0) != 0;
     return 0;
+}
+
+/* GuiIngame.renderAttackIndicator's spectator test: a block whose tile entity is an IInventory (a chest, a furnace,
+ * a dispenser or dropper, a hopper, a brewing stand, a beacon, a shulker box) */
+static int hud_block_has_inventory(World *w, int x, int y, int z) {
+    static const char *const IDS[] = {"minecraft:chest", "minecraft:furnace", "minecraft:dispenser", "minecraft:dropper",
+                                      "minecraft:hopper", "minecraft:brewing_stand", "minecraft:beacon",
+                                      "minecraft:shulker_box"};
+    Nbt *t = w ? tile_get(w, x, y, z) : NULL;
+    const char *id = t ? nbt_string(t, "id", NULL) : NULL;
+    if (!id) return 0;
+    for (size_t i = 0; i < sizeof IDS / sizeof IDS[0]; i++) if (!strcmp(id, IDS[i])) return 1;
+    return 0;
+}
+
+/* OpenGlHelper.renderDirections(n): the debug screen's crosshair, the three axes from the camera's point of view -
+ * black 4 px lines under red X, green Y and light blue Z lines 2 px wide */
+static void render_directions(float n) {
+    glDisable(GL_TEXTURE_2D);
+    glDepthMask(GL_FALSE);
+    glLineWidth(4.0f);
+    glBegin(GL_LINES);
+    glColor4ub(0, 0, 0, 255);
+    glVertex3f(0, 0, 0); glVertex3f(n, 0, 0);
+    glVertex3f(0, 0, 0); glVertex3f(0, n, 0);
+    glVertex3f(0, 0, 0); glVertex3f(0, 0, n);
+    glEnd();
+    glLineWidth(2.0f);
+    glBegin(GL_LINES);
+    glColor4ub(255, 0, 0, 255); glVertex3f(0, 0, 0); glVertex3f(n, 0, 0);
+    glColor4ub(0, 255, 0, 255); glVertex3f(0, 0, 0); glVertex3f(0, n, 0);
+    glColor4ub(127, 127, 255, 255); glVertex3f(0, 0, 0); glVertex3f(0, 0, n);
+    glEnd();
+    glLineWidth(1.0f);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
 }
 /* EntityPlayerSP.getHorseJumpPower(): the charge accumulated by the jump key in player.c */
 static float hud_horse_jump_power(const Player *p) { return player_horse_jump_power(p); }
@@ -1763,10 +1935,12 @@ static void draw_debug(Game *g) {
     int reduced = debug_info_reduced(g);
     int bx = floor_i(e->posX), by = floor_i(e->bb.minY), bz = floor_i(e->posZ);
     int ents = world_entity_count(w);
-    /* getVersion() + " (" + getVersion() + "/" + ClientBrandRetriever.getClientModName() + ")". The mod name says
-     * "slopcraft" here only, so a screenshot tells the two clients apart; the MC|Brand sent to servers stays
-     * "vanilla". */
-    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/slopcraft)");
+    /* "Minecraft 1.12.2 (" + getVersion() + "/" + ClientBrandRetriever.getClientModName() + ")": the launched version
+     * and the brand MC|Brand sends, "vanilla" */
+    snprintf(lines[n++], 256, "Minecraft 1.12.2 (1.12.2/vanilla)");
+    /* UltraFPS (ultrafps.h): SlopCraft's own line, with the two settings that change the picture most */
+    if (g_ultrafps)
+        snprintf(lines[n++], 256, "%s: scale %d%%, particles %d", ULTRAFPS_LABEL, ultra_render_scale(), g_ultra.particle_limit);
     /* Minecraft.debug: the fps and RenderChunk.renderChunksUpdated, both counted over a second and refreshed once a
      * second by the game loop */
     char tpart[32];
@@ -1775,9 +1949,20 @@ static void draw_debug(Game *g) {
              tpart, g_options.vsync ? " vsync" : "", g_options.fancy_graphics ? "" : " fast",
              g_options.render_clouds == 0 ? "" : g_options.render_clouds == 1 ? " fast-clouds" : " fancy-clouds",
              g_options.use_vbo ? " vbo" : "");
-    /* RenderGlobal.getDebugInfoRenders / getDebugInfoEntities */
-    snprintf(lines[n++], 256, "C: %d/%d D: %d, L: 0, pC: 000, pU: 0, aB: 0", cs.sections_visible, cs.sections_total, g_options.render_distance);
-    snprintf(lines[n++], 256, "E: %d/%d, B: 0", ents, ents);
+    /* RenderGlobal.getDebugInfoRenders ("(s) ": Minecraft.renderChunksMany, never turned off; L: the light updates
+     * waiting, setLightUpdates.size()) and ChunkRenderDispatcher.getDebugInfo; then
+     * getDebugInfoEntities (B: countEntitiesHidden, which 1.12.2 never counts) */
+    {
+        int pc, pu, ab, threads;
+        chunks_dispatch_info(&pc, &pu, &ab, &threads);
+        if (threads > 0)
+            snprintf(lines[n++], 256, "C: %d/%d (s) D: %d, L: %d, pC: %03d, pU: %1d, aB: %1d", cs.sections_visible,
+                     cs.sections_total, g_options.render_distance, chunks_light_pending(), pc, pu, ab);
+        else
+            snprintf(lines[n++], 256, "C: %d/%d (s) D: %d, L: %d, pC: %03d, single-threaded", cs.sections_visible,
+                     cs.sections_total, g_options.render_distance, chunks_light_pending(), pc);
+    }
+    snprintf(lines[n++], 256, "E: %d/%d, B: 0", g_rm_entities_rendered, g_rm_entities_total);
     snprintf(lines[n++], 256, "P: %d. T: All: %d", particles_count(), ents);
     snprintf(lines[n++], 256, "MultiplayerChunkCache: %d, %d", w->chunk_count, w->chunk_count);
     lines[n++][0] = 0;
@@ -1827,9 +2012,23 @@ static void draw_debug(Game *g) {
     /* right column: system information, then the targeted block state */
     char right[40][256];
     int m = 0;
-    /* vanilla starts with the Java version and heap lines; a native client has neither, so this names the client
-     * and its build instead (SLOPCRAFT_GIT may be passed in CFLAGS as a string) */
-    snprintf(right[m++], 256, "SlopCraft %s %dbit", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
+    /* GuiOverlayDebug.getDebugInfoRight: "Java: <java.version> <32|64>bit". With the Forge layer the game runs a JVM,
+     * and that one is named exactly so; without it there is no Java runtime to name, and the line names the client
+     * and its build instead (SLOPCRAFT_GIT may be passed in CFLAGS as a string). The memory lines are the process's
+     * (gui_sysinfo.c): in use and committed against the machine's memory, in vanilla's format. */
+    if (g_jvm_java_version[0]) snprintf(right[m++], 256, "Java: %s %dbit", g_jvm_java_version, (int)(sizeof(void *) * 8));
+    else snprintf(right[m++], 256, "SlopCraft %s %dbit", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
+    {
+        uint64_t used, alloc, total;
+        sysinfo_memory(&used, &alloc, &total);
+        if (total == 0) total = alloc > used ? alloc : used;
+        if (total == 0) total = 1;
+        snprintf(right[m++], 256, "Mem: % 2d%% %03d/%03dMB", (int)(used * 100 / total), (int)(used / 1024 / 1024),
+                 (int)(total / 1024 / 1024));
+        snprintf(right[m++], 256, "Allocated: % 2d%% %03dMB", (int)(alloc * 100 / total), (int)(alloc / 1024 / 1024));
+    }
+    right[m++][0] = 0;
+    snprintf(right[m++], 256, "CPU: %s", sysinfo_cpu());   /* OpenGlHelper.getCpu */
     right[m++][0] = 0;
     snprintf(right[m++], 256, "Display: %dx%d (%s)", g->display_width, g->display_height, (const char *)glGetString(GL_VENDOR));
     snprintf(right[m++], 256, "%s", (const char *)glGetString(GL_RENDERER));
@@ -1838,7 +2037,7 @@ static void draw_debug(Game *g) {
         BState s = world_get_actual_state(w, g->hit.x, g->hit.y, g->hit.z);
         const Block *b = bs_block(s);
         right[m++][0] = 0;
-        snprintf(right[m++], 256, "minecraft:%s", b->name);
+        snprintf(right[m++], 256, strchr(b->name, ':') ? "%s" : "minecraft:%s", b->name);   /* a mod block carries its own namespace */
         for (int i = 0; i < b->prop_count && m < 40; i++) {
             const Property *pr = b->props[i];
             const char *val = pr->values[bs_get(s, pr)];
@@ -1850,18 +2049,29 @@ static void draw_debug(Game *g) {
     if (g_options.show_lagometer) render_lagometer(g);
 }
 
-int chat_scroll_offset(void);   /* gui_chat.c (GuiNewChat.scrollPos) */
-
-/* GuiNewChat.drawnChatLines: every message split to the chat width (GuiUtilRenderComponents.splitText), newest
- * line first. Rebuilt from Game.chat each frame, so a change of chat width or scale re-wraps like refreshChat. */
-#define CHAT_DRAWN_MAX 1024
-typedef struct { char text[512]; int created_tick; int msg; int col0; } DrawnChatLine;
+/* ------------------------------------------------------------------ GuiNewChat
+ * chatLines is Game.chat (oldest first, at most 100 messages, kept by game.c). drawnChatLines is kept here, newest
+ * first, at most 100: every message is split to the chat width by GuiUtilRenderComponents.splitText when it
+ * arrives (setChatLine), and the whole list is rebuilt from chatLines only by refreshChat - when a chat option
+ * changes. A message is the formatted text of its components (getFormattedText: each component's style codes, its
+ * text and a reset); the components are found again by those resets. */
+#define CHAT_DRAWN_MAX 100
+#define CHAT_PIECES_MAX 32
+typedef struct {
+    char text[1024];                 /* getFormattedText of the line's components, as drawn */
+    int created_tick, id;
+    int npieces;
+    struct { int width, src, toff; } pieces[CHAT_PIECES_MAX];   /* each component's width and where it came from,
+                                                                  * and (r4) where its text is in text, -1 empty */
+    char source[512];                /* the whole message, for its click / hover events (net_gui.c) */
+} DrawnChatLine;
 static DrawnChatLine g_drawn[CHAT_DRAWN_MAX];
 static int g_drawn_count;
-int hud_chat_drawn_lines;          /* read by gui_chat.c to clamp GuiNewChat.scroll */
-int hud_chat_line_count = 10;      /* GuiNewChat.getLineCount of the last frame */
+static int g_chat_scroll, g_chat_scrolled;   /* GuiNewChat.scrollPos, isScrolled */
+static unsigned g_chat_version;               /* r4: bumped whenever the drawn lines, the messages or the scroll change */
+int hud_chat_line_count = 10;                /* GuiNewChat.getLineCount of the last frame */
 
-static int chat_is_open(Game *g) {
+static int chat_is_open(Game *g) {   /* GuiNewChat.getChatOpen: a GuiChat (or GuiSleepMP) is up */
     return g->screen && g->screen->cls->name &&
            (!strcmp(g->screen->cls->name, "GuiChat") || !strcmp(g->screen->cls->name, "GuiSleepMP"));
 }
@@ -1872,59 +2082,397 @@ static int chat_line_count(Game *g) {                                           
     return (int)floorf(h * 160.0f + 20.0f) / 9;
 }
 
-static void build_drawn_chat(Game *g) {
-    static char wrapped[4096];
-    int wrap_w = (int)floorf((float)chat_width() / chat_scale());
-    g_drawn_count = 0;
-    for (int i = g->chat_count - 1; i >= 0 && g_drawn_count < CHAT_DRAWN_MAX; i--) {
-        font_wrap(g->chat[i].text, wrap_w, wrapped, sizeof wrapped);
-        /* the pieces go in bottom-up: last piece of the newest message is the bottom line */
-        const char *pieces[64];
-        int np = 0;
-        pieces[np++] = wrapped;
-        for (char *q = wrapped; *q && np < 64; q++) if (*q == '\n') { *q = 0; pieces[np++] = q + 1; }
-        int col = 0, cols[64];
-        for (int k = 0; k < np; k++) { cols[k] = col; col += font_width(pieces[k]); }
-        for (int k = np - 1; k >= 0 && g_drawn_count < CHAT_DRAWN_MAX; k--) {
-            DrawnChatLine *d = &g_drawn[g_drawn_count++];
-            snprintf(d->text, sizeof d->text, "%s", pieces[k]);
-            d->created_tick = g->chat[i].created_tick;
-            d->msg = i;
-            d->col0 = cols[k];
+/* GuiNewChat.resetScroll / scroll(n) */
+void chat_reset_scroll(void) { g_chat_scroll = 0; g_chat_scrolled = 0; g_chat_version++; }
+int  chat_scroll_offset(void) { return g_chat_scroll; }
+void chat_scroll(int lines) {
+    g_chat_version++;
+    g_chat_scroll += lines;
+    int max = g_drawn_count - chat_line_count(&g_game);
+    if (g_chat_scroll > max) g_chat_scroll = max;
+    if (g_chat_scroll <= 0) { g_chat_scroll = 0; g_chat_scrolled = 0; }
+}
+
+/* TextFormatting.getTextWithoutFormattingCodes: every section sign and the code after it ("(?i)§[0-9A-FK-OR]") */
+static void strip_codes(char *s) {
+    char *w = s;
+    for (char *r = s; *r;) {
+        if ((unsigned char)r[0] == 0xC2 && (unsigned char)r[1] == 0xA7 && r[2] && strchr("0123456789abcdefklmnorABCDEFKLMNOR", r[2])) {
+            r += 3;
+            continue;
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+}
+
+/* GuiUtilRenderComponents.removeTextColorsIfConfigured(text, false): the "Colors" chat option off strips them */
+static void chat_colours(char *s) { if (!g_options.chat_colors) strip_codes(s); }
+
+typedef struct { char style[64]; char text[512]; int src; } ChatComp;
+
+/* The components of a formatted message: each runs up to a reset ("§r"), its style the codes it starts with. A
+ * string with no reset is one component. */
+static int chat_components(const char *msg, ChatComp *out, int max) {
+    int n = 0;
+    const char *p = msg;
+    while (*p && n < max) {
+        ChatComp *c = &out[n++];
+        c->src = (int)(p - msg);
+        int sl = 0;
+        while ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA7 && p[2] && p[2] != 'r' && p[2] != 'R' &&
+               sl + 3 < (int)sizeof c->style) {
+            memcpy(c->style + sl, p, 3);
+            sl += 3;
+            p += 3;
+        }
+        c->style[sl] = 0;
+        const char *end = strstr(p, "\xC2\xA7r");
+        size_t tl = end ? (size_t)(end - p) : strlen(p);
+        if (tl >= sizeof c->text) tl = sizeof c->text - 1;
+        memcpy(c->text, p, tl);
+        c->text[tl] = 0;
+        p += end ? (size_t)(end - p) + 3 : strlen(p);
+    }
+    return n;
+}
+
+typedef struct { DrawnChatLine line; int width; } ChatLineBuild;
+
+static void chat_line_append(DrawnChatLine *d, const char *style, const char *text, int width, int src) {
+    size_t l = strlen(d->text);
+    if (d->npieces < CHAT_PIECES_MAX) {
+        d->pieces[d->npieces].width = width;
+        d->pieces[d->npieces].src = src;
+        d->pieces[d->npieces].toff = text[0] ? (int)l : -1;
+        d->npieces++;
+    }
+    if (!text[0]) return;   /* getFormattedText skips an empty component */
+    snprintf(d->text + l, sizeof d->text - l, "%s%s\xC2\xA7r", style, text);
+}
+
+/* GuiUtilRenderComponents.splitText(component, width, font, trimSpace false, forceTextColor false): the components
+ * fill a line one after another; one that does not fit is cut at the last space inside what fits (the space goes to
+ * the next line), moved whole to the next line when it has no space and the line is not empty, or else cut where
+ * the width runs out. A newline in a component ends the line there. Returns the lines (oldest first). */
+static int chat_split(const char *msg, int max_width, DrawnChatLine *lines, int max_lines, int force_color) {
+    static ChatComp comps[160];
+    int nc = chat_components(msg, comps, 128), n = 0, w = 0;
+    DrawnChatLine *cur = &lines[0];
+    memset(cur, 0, sizeof *cur);
+    for (int j = 0; j < nc && n < max_lines; j++) {
+        ChatComp *c = &comps[j];
+        int flag = 0;
+        char *nl = strchr(c->text, '\n');
+        if (nl && nc < 160) {   /* the rest after the newline becomes the next component */
+            memmove(&comps[j + 2], &comps[j + 1], sizeof comps[0] * (size_t)(nc - j - 1));
+            nc++;
+            comps[j + 1] = *c;
+            snprintf(comps[j + 1].text, sizeof comps[j + 1].text, "%s", nl + 1);
+            nl[1] = 0;
+            flag = 1;
+        }
+        char s4[600], s5[600], s2[600];
+        snprintf(s4, sizeof s4, "%s%s", c->style, c->text);
+        if (!force_color) chat_colours(s4);
+        snprintf(s5, sizeof s5, "%s", s4);
+        size_t l5 = strlen(s5);
+        if (l5 && s5[l5 - 1] == '\n') s5[l5 - 1] = 0;
+        int i1 = font_width(s5);
+        const char *piece = s5;
+        if (w + i1 > max_width) {
+            font_trim(s4, max_width - w, s2, sizeof s2);
+            size_t l2 = strlen(s2), l4 = strlen(s4);
+            if (l2 < l4 && s4[l2]) {
+                char s3[600];
+                snprintf(s3, sizeof s3, "%s", s4 + l2);
+                char *sp = strrchr(s2, ' ');
+                if (sp) {
+                    char head[600];
+                    snprintf(head, sizeof head, "%.*s", (int)(sp - s2), s4);
+                    if (font_width(head) > 0) {
+                        snprintf(s3, sizeof s3, "%s", s4 + (sp - s2));
+                        snprintf(s2, sizeof s2, "%s", head);
+                    } else sp = NULL;
+                }
+                if (!sp && w > 0 && !strchr(s4, ' ')) {
+                    snprintf(s3, sizeof s3, "%s", s4);
+                    s2[0] = 0;
+                }
+                if (nc < 160) {   /* what did not fit comes next, with the same style */
+                    memmove(&comps[j + 2], &comps[j + 1], sizeof comps[0] * (size_t)(nc - j - 1));
+                    nc++;
+                    snprintf(comps[j + 1].style, sizeof comps[j + 1].style, "%s", c->style);
+                    snprintf(comps[j + 1].text, sizeof comps[j + 1].text, "%s", s3);
+                    comps[j + 1].src = c->src;
+                }
+            }
+            i1 = font_width(s2);
+            piece = s2;
+            flag = 1;
+            /* nothing of it fits on an empty line (a first glyph wider than the line): vanilla would hand the same
+             * text back forever; the first glyph goes on a line of its own instead */
+            if (w == 0 && i1 == 0 && j + 1 < nc && comps[j + 1].src == c->src) {
+                const char *q = s4;
+                while ((unsigned char)q[0] == 0xC2 && (unsigned char)q[1] == 0xA7 && q[2]) q += 3;
+                if (*q) utf8_next(&q);
+                snprintf(s2, sizeof s2, "%.*s", (int)(q - s4), s4);
+                snprintf(comps[j + 1].text, sizeof comps[j + 1].text, "%s", q);
+                i1 = font_width(s2);
+                chat_line_append(cur, c->style, s2, i1, c->src);
+                i1 = -1;
+            }
+        }
+        if (i1 >= 0) {   /* (-1: the glyph went on its line above) */
+            if (w + i1 <= max_width) {
+                w += i1;
+                chat_line_append(cur, c->style, piece, i1, c->src);
+            } else {
+                flag = 1;
+            }
+        }
+        if (flag) {
+            if (++n >= max_lines) return n;
+            cur = &lines[n];
+            memset(cur, 0, sizeof *cur);
+            w = 0;
         }
     }
-    hud_chat_drawn_lines = g_drawn_count;
-    hud_chat_line_count = chat_line_count(g);
+    return n + 1;
 }
 
-/* GuiNewChat.getChatComponent: the message under the mouse (scaled GUI pixels) and the pixel column inside its full
- * text, or -1. For net_gui.c's hover / click events. */
-int hud_chat_line_at(Game *g, int mouse_x, int mouse_y, int *out_col) {
-    if (!chat_is_open(g)) return -1;
+/* GuiNewChat.deleteChatLine: every drawn line of that id, and the newest message of it */
+static void chat_delete_id(Game *g, int id) {
+    int k = 0;
+    g_chat_version++;
+    for (int i = 0; i < g_drawn_count; i++) if (g_drawn[i].id != id) g_drawn[k++] = g_drawn[i];
+    g_drawn_count = k;
+    for (int i = g->chat_count - 1; i >= 0; i--) {
+        if (g->chat[i].id != id) continue;
+        memmove(&g->chat[i], &g->chat[i + 1], sizeof g->chat[0] * (size_t)(g->chat_count - i - 1));
+        g->chat_count--;
+        break;
+    }
+}
+
+/* GuiNewChat.setChatLine for the message g->chat[index] (already stored when display_only is 0) */
+static void chat_set_line(Game *g, const char *text, int id, int created, int display_only) {
+    static DrawnChatLine split[CHAT_DRAWN_MAX];
+    g_chat_version++;
+    char msg[512];
+    snprintf(msg, sizeof msg, "%s", text);   /* the delete below can move chatLines under the caller */
+    if (id != 0) chat_delete_id(g, id);
+    int width = (int)floorf((float)chat_width() / chat_scale());
+    int n = chat_split(msg, width, split, CHAT_DRAWN_MAX, 0);
+    int open = chat_is_open(g);
+    for (int k = 0; k < n; k++) {
+        if (open && g_chat_scroll > 0) {   /* a scrolled view stays where it is */
+            g_chat_scrolled = 1;
+            chat_scroll(1);
+        }
+        if (g_drawn_count == CHAT_DRAWN_MAX) g_drawn_count--;   /* the oldest drawn line goes */
+        memmove(&g_drawn[1], &g_drawn[0], sizeof g_drawn[0] * (size_t)g_drawn_count);
+        g_drawn[0] = split[k];
+        g_drawn[0].created_tick = created;
+        g_drawn[0].id = id;
+        snprintf(g_drawn[0].source, sizeof g_drawn[0].source, "%s", msg);
+        g_drawn_count++;
+    }
+    if (!display_only) {   /* GuiNewChat.chatLines: the message itself, at most 100 */
+        if (g->chat_count == 100) {
+            memmove(g->chat, g->chat + 1, sizeof(ChatLine) * 99);
+            g->chat_count--;
+        }
+        ChatLine *c = &g->chat[g->chat_count++];
+        snprintf(c->text, sizeof c->text, "%s", msg);
+        c->created_tick = created;
+        c->id = id;
+    }
+}
+
+/* GuiUtilRenderComponents.splitText(component, width, font, false, forceTextColor)'s first line, formatted - what
+ * TileEntitySignRenderer draws of each line */
+void gui_split_first_line(const char *formatted, int width, int force_color, char *out, size_t n) {
+    static DrawnChatLine lines[4];
+    int k = chat_split(formatted, width, lines, 4, force_color);
+    snprintf(out, n, "%s", k > 0 ? lines[0].text : "");
+}
+
+/* GuiNewChat.printChatMessageWithOptionalDeletion (game_chat / game_chat_id) */
+void hud_chat_print(Game *g, const char *text, int id) {
+    chat_set_line(g, text, id, (int)g->ticks, 0);
+}
+
+/* GuiNewChat.refreshChat: the drawn lines again from the messages, oldest first (a message with an id deletes the
+ * newest of its id from chatLines on the way, as vanilla's does) */
+void hud_chat_refresh(Game *g) {
+    g_drawn_count = 0;
+    chat_reset_scroll();
+    for (int i = 0; i < g->chat_count; i++) {
+        int before = g->chat_count;
+        ChatLine c = g->chat[i];
+        chat_set_line(g, c.text, c.id, c.created_tick, 1);
+        if (g->chat_count < before) i--;   /* this one (or a newer one of its id) left chatLines */
+    }
+}
+
+/* GuiNewChat.clearChatMessages: the drawn lines and the messages (the sent history is gui_chat.c's) */
+void hud_chat_clear(Game *g) {
+    g_chat_version++;
+    g_drawn_count = 0;
+    g->chat_count = 0;
+}
+
+/* r4 ---- the lines as a Forge mod reads them: GuiNewChat.drawnChatLines (and chatLines) by reflection, each a
+ * ChatLine of an ITextComponent - Quark draws the item an item link in the chat names beside it. A line is given as
+ * JSON (ITextComponent.Serializer's) as GuiUtilRenderComponents.splitText makes one: a TextComponentString "" whose
+ * siblings are the line's pieces, each with its style - the colour and the formats of its codes - and its events, the
+ * message's click and hover spans where the piece came from (net_gui.c chat_event_in). */
+static size_t json_put(char *out, size_t n, size_t at, const char *s) {
+    for (; *s; s++) if (at + 1 < n) out[at++] = *s;
+    if (at < n) out[at] = 0;
+    return at;
+}
+
+static size_t chat_json_str(char *out, size_t n, size_t at, const char *s) {
+    at = json_put(out, n, at, "\"");
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char e[8];
+        if (*p == '"' || *p == '\\') { e[0] = '\\'; e[1] = (char)*p; e[2] = 0; }
+        else if (*p < 0x20) snprintf(e, sizeof e, "\\u%04x", *p);
+        else { e[0] = (char)*p; e[1] = 0; }
+        at = json_put(out, n, at, e);
+    }
+    return json_put(out, n, at, "\"");
+}
+
+/* a piece: its style codes (Style.getFormattingCode) and its text, the event of the message at src */
+static size_t chat_piece_json(char *out, size_t n, size_t at, const char *style, const char *text, const char *message, int src) {
+    static const char *const COLORS[16] = {"black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+                                           "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple",
+                                           "yellow", "white"};
+    const char *color = NULL;
+    int fmt[5] = {0};   /* obfuscated bold strikethrough underlined italic */
+    for (const char *p = style; p[0] && p[1] && p[2]; ) {
+        if ((unsigned char)p[0] != 0xC2 || (unsigned char)p[1] != 0xA7) { p++; continue; }
+        char c = (char)tolower((unsigned char)p[2]);
+        const char *hex = "0123456789abcdef", *f = "klmno", *q;
+        if ((q = strchr(hex, c)) && c) { color = COLORS[q - hex]; memset(fmt, 0, sizeof fmt); }
+        else if ((q = strchr(f, c)) && c) fmt[q - f] = 1;
+        p += 3;
+    }
+    at = json_put(out, n, at, "{\"text\":");
+    at = chat_json_str(out, n, at, text);
+    if (color) { at = json_put(out, n, at, ",\"color\":"); at = chat_json_str(out, n, at, color); }
+    static const char *const FMT[5] = {"obfuscated", "bold", "strikethrough", "underlined", "italic"};
+    for (int i = 0; i < 5; i++) if (fmt[i]) { at = json_put(out, n, at, ",\""); at = json_put(out, n, at, FMT[i]); at = json_put(out, n, at, "\":true"); }
+    const NetTextEvent *ev = message ? chat_event_in(message, src) : NULL;
+    if (ev && ev->click != NET_CLICK_NONE) {
+        static const char *const CLICK[6] = {"", "open_url", "open_file", "run_command", "suggest_command", "change_page"};
+        at = json_put(out, n, at, ",\"clickEvent\":{\"action\":");
+        at = chat_json_str(out, n, at, CLICK[ev->click < 6 ? ev->click : 0]);
+        at = json_put(out, n, at, ",\"value\":");
+        at = chat_json_str(out, n, at, ev->value);
+        at = json_put(out, n, at, "}");
+    }
+    if (ev && ev->hover_action != NET_HOVER_NONE) {
+        static const char *const HOVER[4] = {"", "show_text", "show_item", "show_entity"};
+        at = json_put(out, n, at, ",\"hoverEvent\":{\"action\":");
+        at = chat_json_str(out, n, at, HOVER[ev->hover_action < 4 ? ev->hover_action : 0]);
+        at = json_put(out, n, at, ",\"value\":{\"text\":");
+        at = chat_json_str(out, n, at, ev->hover);
+        at = json_put(out, n, at, "}}");
+    }
+    if (ev && ev->insertion[0]) { at = json_put(out, n, at, ",\"insertion\":"); at = chat_json_str(out, n, at, ev->insertion); }
+    return json_put(out, n, at, "}");
+}
+
+unsigned hud_chat_version(void) { return g_chat_version; }
+int hud_chat_drawn_count(void) { return g_drawn_count; }
+int hud_chat_scroll_state(int *scrolled) { if (scrolled) *scrolled = g_chat_scrolled; return g_chat_scroll; }
+
+/* drawnChatLines.get(k) (0 the newest): its updateCounter, its id and its component; 0 past the end */
+int hud_chat_drawn_line(int k, int *created, int *id, char *json, size_t n) {
+    if (k < 0 || k >= g_drawn_count || !json || !n) return 0;
+    const DrawnChatLine *d = &g_drawn[k];
+    *created = d->created_tick;
+    *id = d->id;
+    size_t at = json_put(json, n, 0, "{\"text\":\"\",\"extra\":[");
+    for (int i = 0; i < d->npieces; i++) {
+        char style[64] = "", text[600] = "";
+        int off = d->pieces[i].toff;
+        if (off >= 0 && off < (int)sizeof d->text) {
+            const char *p = d->text + off;
+            size_t sl = 0;
+            while ((unsigned char)p[0] == 0xC2 && (unsigned char)p[1] == 0xA7 && p[2] && sl + 3 < sizeof style) {
+                memcpy(style + sl, p, 3);
+                sl += 3;
+                p += 3;
+            }
+            style[sl] = 0;
+            const char *end = strstr(p, "\xC2\xA7r");
+            size_t tl = end ? (size_t)(end - p) : strlen(p);
+            if (tl >= sizeof text) tl = sizeof text - 1;
+            memcpy(text, p, tl);
+            text[tl] = 0;
+        }
+        if (i) at = json_put(json, n, at, ",");
+        at = chat_piece_json(json, n, at, style, text, d->source, d->pieces[i].src);
+    }
+    json_put(json, n, at, "]}");
+    return 1;
+}
+
+/* chatLines.get(i) (0 the oldest, as Game.chat keeps them): its component, its parts as getFormattedText made them */
+int hud_chat_message_json(Game *g, int i, char *json, size_t n) {
+    static ChatComp comps[160];
+    if (i < 0 || i >= g->chat_count || !json || !n) return 0;
+    const char *msg = g->chat[i].text;
+    int nc = chat_components(msg, comps, 128);
+    size_t at = json_put(json, n, 0, "{\"text\":\"\",\"extra\":[");
+    for (int k = 0; k < nc; k++) {
+        if (k) at = json_put(json, n, at, ",");
+        at = chat_piece_json(json, n, at, comps[k].style, comps[k].text, msg, comps[k].src);
+    }
+    json_put(json, n, at, "]}");
+    return 1;
+}
+
+/* GuiNewChat.getChatComponent(Mouse.getX(), Mouse.getY()) for the open chat: the message under the pointer and the
+ * byte offset in it where the component under the pointer came from, or NULL */
+const char *hud_chat_component_at(Game *g, int *out_src) {
+    if (!chat_is_open(g)) return NULL;
+    int mx, my;
+    if (!game_script_mouse(&mx, &my)) plat_get_mouse(&mx, &my);
+    int sf = g->scale_factor > 0 ? g->scale_factor : 1;
     float scale = chat_scale();
-    int x = (int)floorf((float)(mouse_x - 2) / scale);
-    int y = (int)floorf((float)(g->scaled_height - 40 - mouse_y) / scale);
-    if (x < 0 || y < 0) return -1;
-    build_drawn_chat(g);
-    int lines = hud_chat_line_count < g_drawn_count ? hud_chat_line_count : g_drawn_count;
-    if (x > (int)floorf((float)chat_width() / scale) || y >= FONT_HEIGHT * lines + lines) return -1;
-    int idx = y / FONT_HEIGHT + chat_scroll_offset();
-    if (idx < 0 || idx >= g_drawn_count) return -1;
-    if (x > font_width(g_drawn[idx].text)) return -1;
-    if (out_col) *out_col = g_drawn[idx].col0 + x;
-    return g_drawn[idx].msg;
+    int x = mx / sf - 2, y = (g->display_height - my - 1) / sf - 40;   /* LWJGL's Mouse.getY counts from the bottom */
+    x = (int)floorf((float)x / scale);
+    y = (int)floorf((float)y / scale);
+    if (x < 0 || y < 0) return NULL;
+    int lines = chat_line_count(g) < g_drawn_count ? chat_line_count(g) : g_drawn_count;
+    if (x > (int)floorf((float)chat_width() / scale) || y >= FONT_HEIGHT * lines + lines) return NULL;
+    int idx = y / FONT_HEIGHT + g_chat_scroll;
+    if (idx < 0 || idx >= g_drawn_count) return NULL;
+    int sum = 0;
+    for (int k = 0; k < g_drawn[idx].npieces; k++) {
+        sum += g_drawn[idx].pieces[k].width;
+        if (sum > x) {
+            if (out_src) *out_src = g_drawn[idx].pieces[k].src;
+            return g_drawn[idx].source;
+        }
+    }
+    return NULL;
 }
 
+/* GuiNewChat.drawChat */
 static void draw_chat(Game *g) {
+    hud_chat_line_count = chat_line_count(g);
     if (g_options.chat_visibility == 2) return;       /* EnumChatVisibility.HIDDEN */
-    build_drawn_chat(g);
     int n6 = hud_chat_line_count, n7 = g_drawn_count;
     if (n7 <= 0) return;
     float opacity = g_options.chat_opacity * 0.9f + 0.1f;
     int open = chat_is_open(g);
-    int scroll = open ? chat_scroll_offset() : 0;
-    if (scroll > n7 - n6) scroll = n7 - n6;
-    if (scroll < 0) scroll = 0;
     float scale = chat_scale();
     int n8 = (int)ceilf((float)chat_width() / scale);
     glPushMatrix();
@@ -1932,8 +2480,8 @@ static void draw_chat(Game *g) {
     glTranslatef(2.0f, 8.0f, 0.0f);
     glScalef(scale, scale, 1.0f);
     int shown = 0;
-    for (int k = 0; k + scroll < n7 && k < n6; k++) {
-        DrawnChatLine *d = &g_drawn[k + scroll];
+    for (int k = 0; k + g_chat_scroll < n7 && k < n6; k++) {
+        DrawnChatLine *d = &g_drawn[k + g_chat_scroll];
         int age = (int)g->ticks - d->created_tick;
         if (age >= 200 && !open) continue;
         double f = clampd((1.0 - (double)age / 200.0) * 10.0, 0.0, 1.0);
@@ -1947,17 +2495,19 @@ static void draw_chat(Game *g) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         font_draw_shadow(d->text, 0.0f, (float)(y - 8), 0xFFFFFFu + ((uint32_t)alpha << 24));
+        glDisable(GL_ALPHA_TEST);
+        glDisable(GL_BLEND);
     }
-    /* the scroll bar while the chat is open */
+    /* the scroll bar while the chat is open: red while lines have arrived under a scrolled view */
     if (open) {
         glTranslatef(-3.0f, 0.0f, 0.0f);
         int total = n7 * FONT_HEIGHT + n7;
         int visible = shown * FONT_HEIGHT + shown;
-        int pos = scroll * visible / n7;
+        int pos = g_chat_scroll * visible / n7;
         int len = total > 0 ? visible * visible / total : 0;
         if (total != visible) {
             int a = pos > 0 ? 170 : 96;
-            uint32_t col = 0x3333AAu;     /* 0xCC3333 only when lines arrived while scrolled (isScrolled) */
+            uint32_t col = g_chat_scrolled ? 0xCC3333u : 0x3333AAu;
             gui_draw_rect(0, -pos, 2, -pos - len, col + ((uint32_t)a << 24));
             gui_draw_rect(2, -pos, 1, -pos - len, 0xCCCCCCu + ((uint32_t)a << 24));
         }
@@ -2001,6 +2551,8 @@ void hud_draw(Game *g, float partial) {
         warn = (double)warn < reach ? 1.0f - (float)((double)warn / reach) : 0.0f;
         static float vignette = 1.0f;
         vignette = (float)((double)vignette + (double)(bright - vignette) * 0.01);
+        /* UltraFPS "Vignette: OFF" leaves the darkening out but not the world border's warning */
+        if (warn > 0.0f || UF_ON(vignette)) {
         glDepthMask(GL_FALSE);
         glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
         if (warn > 0.0f) glColor4f(0.0f, warn, warn, 1.0f);
@@ -2015,6 +2567,7 @@ void hud_draw(Game *g, float partial) {
         glDepthMask(GL_TRUE);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glColor4f(1, 1, 1, 1);
+        }
     }
     /* GuiIngame.renderPumpkinOverlay: a carved pumpkin worn on the head, first person only */
     if (g_options.third_person_view == 0 && p->armor[3].id == 86) {
@@ -2088,13 +2641,24 @@ void hud_draw(Game *g, float partial) {
     } else {
         gui_spectator_draw_hotbar(g, partial);   /* GuiSpectator.renderTooltip replaces the hotbar */
     }
-    /* crosshair (GuiIngame.renderAttackIndicator) */
+    /* crosshair (GuiIngame.renderAttackIndicator): a spectator gets one only over an entity or a block with an
+     * inventory; with the debug screen up it is the camera's axes instead */
     glEnable(GL_BLEND);
     tex_bind("textures/gui/icons.png");
-    if (g_options.third_person_view == 0 && !(spectator && g->hit.type == HIT_MISS)) {
-        if (g_options.show_debug_info && !debug_info_reduced(g)) {
-            /* debug crosshair axes */
-        }
+    int crosshair = g_options.third_person_view == 0;
+    if (crosshair && spectator && g->hit.type != HIT_ENTITY)
+        crosshair = g->hit.type == HIT_BLOCK && hud_block_has_inventory(g->world, g->hit.x, g->hit.y, g->hit.z);
+    if (crosshair && g_options.show_debug_info && !g_options.hide_gui && !debug_info_reduced(g)) {
+        Entity *view = rw_view_entity(p);
+        glPushMatrix();
+        glTranslatef((float)(sw / 2), (float)(sh / 2), 0.0f);
+        glRotatef(view->prevRotationPitch + (view->rotationPitch - view->prevRotationPitch) * partial, -1.0f, 0.0f, 0.0f);
+        glRotatef(view->prevRotationYaw + (view->rotationYaw - view->prevRotationYaw) * partial, 0.0f, 1.0f, 0.0f);
+        glScalef(-1.0f, -1.0f, -1.0f);
+        render_directions(10.0f);
+        glPopMatrix();
+        tex_bind("textures/gui/icons.png");
+    } else if (crosshair) {
         glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_COLOR);
         glColor4f(1, 1, 1, 1);
         gui_draw_tex(sw / 2 - 7, sh / 2 - 7, 0, 0, 16, 16);
@@ -2117,7 +2681,7 @@ void hud_draw(Game *g, float partial) {
     /* GuiBossOverlay.renderBossHealth, between the attack indicator and the player's stats: a client of a server
      * (single player included) draws the server's bars (net_gui.c) */
     if (net_in_play()) {
-        if (!g_options.hide_gui) net_boss_overlay_draw(g);
+        net_boss_overlay_draw(g);   /* (renderGameOverlay runs at all only without F1 or with a screen open) */
     } else {
         BossBarInfo bar = entity_boss_bar(g->world, &p->e);
         if (bar.visible) {
@@ -2158,11 +2722,9 @@ void hud_draw(Game *g, float partial) {
         int armor_y = top - (rows - 1) * row_h - 10;
         int air_y = top - 10;
         int absorb_left = absorb;
-        int armor = 0;
-        for (int i = 0; i < INV_ARMOR; i++) {
-            const Item *it = item_by_id(p->armor[i].id);
-            if (!stack_empty(&p->armor[i]) && it) armor += it->armor_amount;
-        }
+        /* EntityPlayer.getTotalArmorValue: the generic.armor attribute, every slot's modifiers in (an ItemArmor's
+         * damageReduceAmount, a mod's armour's own, an NBT AttributeModifiers list's) */
+        int armor = (int)floor(entity_attribute(&p->e, ATTR_ARMOR));
         /* the heart that bobs up as regeneration ticks round the bar */
         int regen_heart = -1;
         if (entity_potion_duration(&p->e, EFF_REGENERATION) > 0)
@@ -2212,10 +2774,9 @@ void hud_draw(Game *g, float partial) {
                 if (i * 2 + 1 == food) gui_draw_tex(x, y, food_u + 45, 27, 9, 9);
             }
         }
-        /* air bubbles: only while the head is actually submerged (Entity.isInsideOfMaterial(WATER)) */
+        /* air bubbles: only while the eyes are under the water's surface (Entity.isInsideOfMaterial(WATER)) */
         {
-            int ex = floor_i(p->e.posX), ey = floor_i(p->e.posY + (double)p->e.eyeHeight), ez = floor_i(p->e.posZ);
-            if (blk_material(world_get_state(g->world, ex, ey, ez)) == &MAT_WATER) {
+            if (entity_is_inside_of_material(&p->e, &MAT_WATER)) {
                 int air = p->e.air;
                 int full = (int)ceil((double)(air - 2) * 10.0 / 300.0), partial_b = (int)ceil((double)air * 10.0 / 300.0) - full;
                 for (int i = 0; i < full + partial_b; i++) {
@@ -2298,6 +2859,20 @@ void hud_draw(Game *g, float partial) {
             font_draw_shadow(highlight_name, (float)x, (float)y, 0xFFFFFF | (uint32_t)(alpha << 24));
         }
     }
+    /* GuiIngame.renderDemo: the time left (StringUtils.ticksToElapsedTime) or that it is over, top right */
+    if (game_is_demo() && g->world) {
+        int64_t t = g->world->info.total_time;
+        char line[256];
+        if (t >= 120500) {
+            snprintf(line, sizeof line, "%s", i18n("demo.demoExpired"));
+        } else {
+            int s = (int)(120500 - t) / 20;
+            char el[32];
+            snprintf(el, sizeof el, "%d:%02d", s / 60, s % 60);
+            snprintf(line, sizeof line, "%s", i18n_fmt("demo.remainingTime", el));
+        }
+        font_draw_shadow(line, (float)(sw - font_width(line) - 10), 5.0f, 0xFFFFFF);
+    }
     /* GuiIngame.renderPotionEffects: beneficial icons along the top right, harmful ones on a second row */
     {
         GuiEffect eff[GUI_MAX_EFFECTS];
@@ -2314,6 +2889,7 @@ void hud_draw(Game *g, float partial) {
             int mod = potion_is_mod(ef->potion);     /* Forge: a potion with no icon of vanilla's draws its own */
             if ((icon < 0 && !mod) || !ef->particles) continue;
             int x = sw, y = 1;
+            if (game_is_demo()) y += 15;   /* under the demo's remaining-time line */
             if (gui_potion_beneficial(ef->potion)) x -= 25 * ++good;
             else { x -= 25 * ++bad; y += 26; }
             glColor4f(1, 1, 1, 1);

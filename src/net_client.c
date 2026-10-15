@@ -4,6 +4,7 @@
  * gui_multiplayer.c), so the whole client can be driven headlessly. Also: the server list ping (ServerPinger). */
 #include "mods.h"
 #include "net.h"
+#include "skins.h"   /* rendering (rnd) */
 #include "world.h"
 #include "player.h"
 #include "entity.h"
@@ -14,6 +15,7 @@
 #include "maps.h"           /* SPacketMaps */
 #include "assets.h"         /* SPacketResourcePackSend: the server pack stacks over the selected ones */
 #include "render_tile.h"    /* SPacketBlockAction: chest and shulker lids */
+#include "sound.h"          /* Minecraft.loadWorld: SoundHandler.stopSounds */
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -27,6 +29,8 @@ NetHooks g_net_hooks;
 /* provided elsewhere in the game */
 void section_recalc_refs(ChunkSection *s);                 /* region.c */
 void tutorial_handle_set_slot(const ItemStack *st);         /* tutorial.c */
+ItemStack *inventory_craft_slot(int slot);                  /* gui_inventory.c: the ContainerPlayer's result and 2x2 grid */
+void inventory_craft_reset(void);
 Nbt *tile_get_or_create(World *w, int x, int y, int z);    /* tileentity.c */
 Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 
@@ -36,7 +40,7 @@ Nbt *nbt_clone(const Nbt *t);                              /* item.c */
 /* entity system (entity*.c); the multiplayer entry points are declared in entity.h (entity_net.c) */
 Entity *entity_create_by_name(World *w, const char *name);   /* entity_internal.h */
 void    projectile_fireball_set_acceleration(Entity *e, double ax, double ay, double az);   /* projectiles.c */
-void    player_wake_up(Player *p);                                   /* glue.c: EntityPlayer.wakeUpPlayer */
+void    player_wake_up_ex(Player *p, int immediately, int set_spawn); /* glue.c: EntityPlayer.wakeUpPlayer */
 void    world_set_entity_state(Entity *e, int state);         /* entity_internal.h */
 #endif
 
@@ -242,6 +246,7 @@ static World *create_remote_world(Game *g, int dimension, int game_type, int dif
 
 static void destroy_world(Game *g, World *w, int free_player) {
     if (!w) return;
+    sound_stop_all();           /* Minecraft.loadWorld: SoundHandler.stopSounds before the world changes */
     if (g_net_hooks.world_destroying) g_net_hooks.world_destroying(g, w);
     Player *p = g->player;
     if (p && p->e.world == w) world_remove_entity_ptr(w, &p->e);
@@ -274,6 +279,18 @@ static void clear_window(void) {
     memset(g_net.window_props, 0, sizeof g_net.window_props);
 }
 
+/* SPacketOpenWindow's work: the window the server opened, shown as vanilla's screen of its type - also for a Forge
+ * mod's IGuiHandler that hands back vanilla's own screen class for the window (GuiCrafting: forge_bridge.c) [fgmisc] */
+void net_client_open_window(Game *g, int window, const char *type, const char *title, int slots, int entity) {
+    clear_window();
+    g_net.window_id = window;
+    snprintf(g_net.window_type, sizeof g_net.window_type, "%s", type);
+    snprintf(g_net.window_title, sizeof g_net.window_title, "%s", title);
+    g_net.window_slot_count = slots;
+    g_net.window_entity_id = entity;
+    if (g_net_hooks.open_window) g_net_hooks.open_window(g, window, type, title, slots, entity);
+}
+
 /* a mod's message over "SC|net" (sc.net, mods.h): mod_lua.c sets it; NULL without the mod layer */
 void (*g_mods_net_client_hook)(const uint8_t *data, size_t len);
 /* a mod's named channel (mods.h, mods_net.c sets it); NULL without the mod layer */
@@ -303,7 +320,7 @@ static void reset_session_state(void) {
     clear_window();
     profile_names_clear();
     scoreboard_clear();
-    for (int i = 0; i < 5; i++) stack_free(&g_net.craft[i]);
+    inventory_craft_reset();   /* [items] a new EntityPlayerSP's empty ContainerPlayer */
     free(g_net.players);
     g_net.players = NULL;
     g_net.player_count = g_net.player_cap = 0;
@@ -399,7 +416,7 @@ int net_client_start_local(Game *g, const char *username) {
     log_info("net: joining the integrated server as %s", g_net.username);
     Buf b = {0};
     pw_varint(&b, NET_PROTOCOL_VERSION);
-    pw_string(&b, g_net.host);
+    fml_write_handshake_host(&b, g_net.host);   /* [fgmisc] C00Handshake: FML's marker when modded */
     pw_i16(&b, g_net.port);
     pw_varint(&b, 2);
     send_packet(0x00, &b);
@@ -420,6 +437,8 @@ void net_disconnect(Game *g, const char *reason) {
         net_conn_close(&g_net.conn);
     }
     g_net.state = NET_IDLE;
+    mods_event_client_connection(0, g_net.local);   /* FML's ClientDisconnectionFromServerEvent */
+    fml_client_reset();                /* [fgmisc] the server's numbers go with the connection */
     adv_client_end();                  /* the ClientAdvancementManager goes with the connection */
     if (reason) log_info("net: disconnected: %s", reason);
     else log_info("net: disconnected");
@@ -440,7 +459,7 @@ static void disconnect_json(Game *g, const char *json) {
 static void send_brand_and_settings(void) {
     net_send_client_settings();
     Buf data = {0};
-    pw_string(&data, "vanilla");   /* ClientBrandRetriever.getClientModName */
+    pw_string(&data, g_fml_hooks ? "fml,forge" : "vanilla");   /* ClientBrandRetriever.getClientModName (Forge's) */
     net_send_custom_payload("MC|Brand", data.data, data.len);
     buf_free(&data);
 }
@@ -500,6 +519,7 @@ static void handle_login(Game *g, int id, PRead *r) {
         }
         g_net.state = NET_PLAY;
         g_net.state_time = net_time();
+        fml_client_begin(g_net.local);   /* [fgmisc] FMLNetworkHandler.fmlClientHandshake */
         /* from here a remote connection is read on a network thread of its own, as Netty's I/O thread reads it:
          * the keep-alive is answered there and ReadTimeoutHandler(30) measured there, whatever this thread is
          * doing. The compression threshold and the cipher are settled by now (both are login-only). */
@@ -691,6 +711,7 @@ static void handle_chunk_data(Game *g, PRead *r) {
 }
 
 static BState state_from_id(int32_t id) {
+    id = fml_block_in(id);   /* [fgmisc] the server's numbers (FML's registry sync) */
     return block_state_from_legacy((id >> 4) & 0xFFF, id & 15);
 }
 
@@ -702,7 +723,7 @@ static void set_block_remote(World *w, int x, int y, int z, int32_t state_id) {
 /* ================================================================== inventory */
 ItemStack *net_player_container_slot(Player *p, int slot) {
     if (!p) return NULL;
-    if (slot >= 0 && slot <= 4) return &g_net.craft[slot];
+    if (slot >= 0 && slot <= 4) return inventory_craft_slot(slot);   /* [items] what the inventory screen shows */
     if (slot >= 5 && slot <= 8) return &p->armor[8 - slot];          /* 5 head .. 8 feet; armor[0] = feet */
     if (slot >= 9 && slot <= 35) return &p->main[slot];
     if (slot >= 36 && slot <= 44) return &p->main[slot - 36];
@@ -791,6 +812,9 @@ static void handle_particles(Game *g, PRead *r) {
     int args[2] = {0, 0};
     for (int i = 0; i < particle_arg_count(type); i++) args[i] = pr_varint(r);
     if (r->err) return;
+    /* [fgmisc] the server's numbers: a block's state id, an item's id */
+    if (type == PT_ITEM_CRACK) args[0] = fml_item_in(args[0]);
+    else if (particle_arg_count(type) == 1) args[0] = fml_state_id_in(args[0]);
     /* ITEM_CRACK carries (item id, metadata); the particle system packs them as id | damage << 16 */
     int param = type == PT_ITEM_CRACK ? (args[0] & 0xFFFF) | (args[1] << 16) : args[0];
     int ptype = type | (long_distance ? PT_FLAG_LONG_DISTANCE : 0);
@@ -867,9 +891,13 @@ static void handle_player_list(PRead *r) {
             pr_string(r, tmp.name, sizeof tmp.name, 16);
             int props = pr_varint(r);
             for (int k = 0; k < props && !r->err; k++) {
-                free(pr_string_alloc(r, 32767));
-                free(pr_string_alloc(r, 32767));
-                if (pr_bool(r)) free(pr_string_alloc(r, 32767));
+                char *pname = pr_string_alloc(r, 32767);
+                char *pvalue = pr_string_alloc(r, 32767);
+                char *psig = pr_bool(r) ? pr_string_alloc(r, 32767) : NULL;
+                /* rendering (rnd): GameProfile "textures" -> NetworkPlayerInfo's skin, cape and elytra (skins.c) */
+                if (!r->err && pname && pvalue && !strcmp(pname, "textures"))
+                    skins_parse_property(pvalue, psig, uuid, tmp.tex_hash, &tmp.skin_slim);
+                free(pname); free(pvalue); free(psig);
             }
             tmp.game_mode = pr_varint(r);
             tmp.ping = pr_varint(r);
@@ -952,18 +980,53 @@ static void handle_boss_bar(PRead *r) {
 }
 
 /* ================================================================== scoreboard (Scoreboard / ScorePlayerTeam) */
-static NetObjective *objective_find(const char *name, int create) {
-    NetObjective *slot = NULL;
-    for (int i = 0; i < NET_MAX_OBJECTIVES; i++) {
-        if (g_net.objectives[i].used) {
-            if (!strcmp(g_net.objectives[i].name, name)) return &g_net.objectives[i];
-        } else if (!slot) {
-            slot = &g_net.objectives[i];
-        }
+/* a free entry of a mirror array (zeroed, used set), the array doubling when every entry is in use */
+static void *mirror_slot(void **arr, int *cap, size_t elem) {
+    char *a = *arr;
+    for (int i = 0; i < *cap; i++) {
+        char *e = a + (size_t)i * elem;
+        if (!*(int *)e) { memset(e, 0, elem); *(int *)e = 1; return e; }   /* "used" is each struct's first field */
     }
-    if (!create || !slot) return NULL;
-    memset(slot, 0, sizeof *slot);
-    slot->used = 1;
+    int old = *cap, ncap = old ? old * 2 : 16;
+    a = xrealloc(a, elem * (size_t)ncap);
+    memset(a + (size_t)old * elem, 0, elem * (size_t)(ncap - old));
+    *arr = a;
+    *cap = ncap;
+    *(int *)(a + (size_t)old * elem) = 1;
+    return a + (size_t)old * elem;
+}
+NetObjective *net_mirror_new_objective(void) { return mirror_slot((void **)&g_net.objectives, &g_net.objective_cap, sizeof(NetObjective)); }
+NetScore *net_mirror_new_score(void) { return mirror_slot((void **)&g_net.scores, &g_net.score_cap, sizeof(NetScore)); }
+NetTeam *net_mirror_new_team(void) {
+    /* a reused entry keeps no members (team removal only clears "used") */
+    for (int i = 0; i < g_net.team_cap; i++)
+        if (!g_net.teams[i].used) { free(g_net.teams[i].members); g_net.teams[i].members = NULL; g_net.teams[i].member_count = g_net.teams[i].member_cap = 0; }
+    return mirror_slot((void **)&g_net.teams, &g_net.team_cap, sizeof(NetTeam));
+}
+void net_mirror_team_add_member(NetTeam *t, const char *entry) {
+    if (t->member_count == t->member_cap) {
+        t->member_cap = t->member_cap ? t->member_cap * 2 : 8;
+        t->members = xrealloc(t->members, sizeof t->members[0] * (size_t)t->member_cap);
+    }
+    snprintf(t->members[t->member_count++], sizeof t->members[0], "%s", entry);
+}
+void net_mirror_clear(void) {
+    for (int i = 0; i < g_net.team_cap; i++) free(g_net.teams[i].members);
+    free(g_net.objectives);
+    free(g_net.scores);
+    free(g_net.teams);
+    g_net.objectives = NULL;
+    g_net.scores = NULL;
+    g_net.teams = NULL;
+    g_net.objective_cap = g_net.score_cap = g_net.team_cap = 0;
+    memset(g_net.display_slot, 0, sizeof g_net.display_slot);
+}
+
+static NetObjective *objective_find(const char *name, int create) {
+    for (int i = 0; i < g_net.objective_cap; i++)
+        if (g_net.objectives[i].used && !strcmp(g_net.objectives[i].name, name)) return &g_net.objectives[i];
+    if (!create) return NULL;
+    NetObjective *slot = net_mirror_new_objective();
     snprintf(slot->name, sizeof slot->name, "%s", name);
     return slot;
 }
@@ -976,17 +1039,10 @@ const NetObjective *net_display_objective(int slot) {
 }
 
 static NetScore *score_find(const char *entry, const char *objective, int create) {
-    NetScore *slot = NULL;
-    for (int i = 0; i < NET_MAX_SCORES; i++) {
-        if (g_net.scores[i].used) {
-            if (!strcmp(g_net.scores[i].entry, entry) && !strcmp(g_net.scores[i].objective, objective)) return &g_net.scores[i];
-        } else if (!slot) {
-            slot = &g_net.scores[i];
-        }
-    }
-    if (!create || !slot) return NULL;
-    memset(slot, 0, sizeof *slot);
-    slot->used = 1;
+    for (int i = 0; i < g_net.score_cap; i++)
+        if (g_net.scores[i].used && !strcmp(g_net.scores[i].entry, entry) && !strcmp(g_net.scores[i].objective, objective)) return &g_net.scores[i];
+    if (!create) return NULL;
+    NetScore *slot = net_mirror_new_score();
     snprintf(slot->entry, sizeof slot->entry, "%s", entry);
     snprintf(slot->objective, sizeof slot->objective, "%s", objective);
     return slot;
@@ -1032,9 +1088,10 @@ const NetObjective *net_sidebar_objective(void) {
 int net_sidebar_rows(const NetScore **rows, int max) {
     const NetObjective *o = net_sidebar_objective();
     if (!o || max <= 0) return 0;
-    const NetScore *all[NET_MAX_SCORES];
+    const NetScore **all = xmalloc(sizeof(NetScore *) * (size_t)(g_net.score_cap ? g_net.score_cap : 1) * 2);
+    const NetScore **filtered = all + (g_net.score_cap ? g_net.score_cap : 1);
     int total = 0, n = 0;
-    for (int i = 0; i < NET_MAX_SCORES; i++)
+    for (int i = 0; i < g_net.score_cap; i++)
         if (g_net.scores[i].used && !strcmp(g_net.scores[i].objective, o->name)) all[total++] = &g_net.scores[i];
     for (int i = 1; i < total; i++) {   /* insertion sort */
         const NetScore *k = all[i];
@@ -1042,27 +1099,20 @@ int net_sidebar_rows(const NetScore **rows, int max) {
         while (j >= 0 && score_before(k, all[j])) { all[j + 1] = all[j]; j--; }
         all[j + 1] = k;
     }
-    const NetScore *filtered[NET_MAX_SCORES];
     for (int i = 0; i < total; i++) if (all[i]->entry[0] != '#') filtered[n++] = all[i];
     int skip = n > 15 ? total - 15 : 0;
     if (skip > n) skip = n;
     int out = 0;
     for (int i = skip; i < n && out < max; i++) rows[out++] = filtered[i];
+    free(all);
     return out;
 }
 
 static NetTeam *team_find(const char *name, int create) {
-    NetTeam *slot = NULL;
-    for (int i = 0; i < NET_MAX_TEAMS; i++) {
-        if (g_net.teams[i].used) {
-            if (!strcmp(g_net.teams[i].name, name)) return &g_net.teams[i];
-        } else if (!slot) {
-            slot = &g_net.teams[i];
-        }
-    }
-    if (!create || !slot) return NULL;
-    memset(slot, 0, sizeof *slot);
-    slot->used = 1;
+    for (int i = 0; i < g_net.team_cap; i++)
+        if (g_net.teams[i].used && !strcmp(g_net.teams[i].name, name)) return &g_net.teams[i];
+    if (!create) return NULL;
+    NetTeam *slot = net_mirror_new_team();
     slot->color = 21;   /* TextFormatting.RESET */
     snprintf(slot->name, sizeof slot->name, "%s", name);
     return slot;
@@ -1070,7 +1120,7 @@ static NetTeam *team_find(const char *name, int create) {
 
 const NetTeam *net_team_of(const char *entry) {
     if (!entry || !entry[0]) return NULL;
-    for (int i = 0; i < NET_MAX_TEAMS; i++) {
+    for (int i = 0; i < g_net.team_cap; i++) {
         NetTeam *t = &g_net.teams[i];
         if (!t->used) continue;
         for (int k = 0; k < t->member_count; k++) if (!strcmp(t->members[k], entry)) return t;
@@ -1103,12 +1153,7 @@ static const char *score_lookup(const char *entry, const char *objective) {
     return buf;
 }
 
-static void scoreboard_clear(void) {
-    memset(g_net.objectives, 0, sizeof g_net.objectives);
-    memset(g_net.scores, 0, sizeof g_net.scores);
-    memset(g_net.teams, 0, sizeof g_net.teams);
-    memset(g_net.display_slot, 0, sizeof g_net.display_slot);
-}
+static void scoreboard_clear(void) { net_mirror_clear(); }
 
 static void handle_scoreboard_objective(PRead *r) {
     char name[65], value[128] = "", type[65] = "";
@@ -1122,7 +1167,7 @@ static void handle_scoreboard_objective(PRead *r) {
     if (mode == 1) {
         NetObjective *o = objective_find(name, 0);
         if (o) o->used = 0;
-        for (int i = 0; i < NET_MAX_SCORES; i++)
+        for (int i = 0; i < g_net.score_cap; i++)
             if (g_net.scores[i].used && !strcmp(g_net.scores[i].objective, name)) g_net.scores[i].used = 0;
         for (int i = 0; i < NET_DISPLAY_SLOTS; i++)
             if (!strcmp(g_net.display_slot[i], name)) g_net.display_slot[i][0] = 0;
@@ -1142,7 +1187,7 @@ static void handle_update_score(PRead *r) {
     int value = action != 1 ? pr_varint(r) : 0;
     if (r->err || !entry[0]) return;
     if (action == 1) {
-        for (int i = 0; i < NET_MAX_SCORES; i++) {
+        for (int i = 0; i < g_net.score_cap; i++) {
             NetScore *s = &g_net.scores[i];
             if (s->used && !strcmp(s->entry, entry) && (!objective[0] || !strcmp(s->objective, objective))) s->used = 0;
         }
@@ -1161,7 +1206,7 @@ static void handle_display_objective(PRead *r) {
 }
 
 static void team_drop_member(const char *entry) {
-    for (int i = 0; i < NET_MAX_TEAMS; i++) {
+    for (int i = 0; i < g_net.team_cap; i++) {
         NetTeam *t = &g_net.teams[i];
         if (!t->used) continue;
         for (int k = 0; k < t->member_count; k++)
@@ -1214,7 +1259,7 @@ static void handle_teams(PRead *r) {
             if (mode == 4) { team_drop_member(entry); continue; }
             if (!t) continue;
             team_drop_member(entry);   /* Scoreboard.addPlayerToTeam removes the player from its previous team */
-            if (t->member_count < NET_MAX_TEAM_MEMBERS) snprintf(t->members[t->member_count++], sizeof t->members[0], "%s", entry);
+            net_mirror_team_add_member(t, entry);
         }
     }
 }
@@ -1602,7 +1647,9 @@ static void handle_custom_payload(Game *g, PRead *r) {
     char channel[32];
     pr_string(r, channel, sizeof channel, 20);
     if (r->err) return;
-    if (g_mods_channel_client_hook && g_mods_channel_client_hook(channel, r->data + r->pos, r->len - r->pos)) {
+    if (fml_client_payload(g, channel, r->data + r->pos, r->len - r->pos)) {
+        /* [fgmisc] FML's handshake (FML|HS) and the server's channel list (REGISTER) */
+    } else if (g_mods_channel_client_hook && g_mods_channel_client_hook(channel, r->data + r->pos, r->len - r->pos)) {
         /* a mod's own channel (Forge's NetworkRegistry, sc.net.channel) */
     } else if (!strcmp(channel, "MC|Brand")) {
         pr_string(r, g_net.server_brand, sizeof g_net.server_brand, 32767);
@@ -1843,7 +1890,7 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
             entity_set_int(e, "fishing_hook.owner_id", angler->id);
             angler->player->fishing_hook = e;
         }
-        if (type == 70) e->fallTile = block_state_from_legacy(data & 4095, (data >> 12) & 15);
+        if (type == 70) { data = fml_state_id_in(data); e->fallTile = block_state_from_legacy(data & 4095, (data >> 12) & 15); }
         add_network_entity(g, e, eid, x, y, z, yaw, pitch);
         /* new EntityLargeFireball / EntitySmallFireball / EntityWitherSkull / EntityDragonFireball(world, x, y, z,
          * speedX / 8000, ...): the speed fields carry the fireball's acceleration */
@@ -1856,6 +1903,11 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         if (type == 90 || type == 63 || type == 64 || type == 66 || type == 67 || type == 70 || type == 73 || type == 75 || type == 93)
             data = 0;   /* handleSpawnObject clears the data of these types before its velocity check */
         if (data > 0 || type == 68) { e->motionX = vx / 8000.0; e->motionY = vy / 8000.0; e->motionZ = vz / 8000.0; }
+        if (type == 68)   /* new EntityLlamaSpit(world, x, y, z, speed / 8000): seven SPIT puffs fanning out from the mouth */
+            for (int i = 0; i < 7; i++) {
+                double d7 = 0.4 + 0.1 * (double)i;
+                world_spawn_particle(w, PT_SPIT, x, y, z, vx / 8000.0 * d7, vy / 8000.0, vz / 8000.0 * d7, 0);
+            }
         return 1;
     }
     case SP_SPAWN_XP_ORB: {
@@ -1865,6 +1917,7 @@ static int handle_entity_packet(Game *g, int id, PRead *r) {
         if (r->err) return 1;
         remove_network_entity(g, eid);
         Entity *e = entity_create_by_name(w, "minecraft:xp_orb");
+        if (e) entity_set_size(e, 0.5f, 0.5f);   /* new EntityXPOrb(world, x, y, z, value): 0.5 x 0.5 */
         add_network_entity(g, e, eid, x, y, z, 0, 0);
         entity_set_int(e, "xp_orb.value", value);
         return 1;
@@ -2078,10 +2131,13 @@ static void handle_join_game(Game *g, PRead *r) {
     pr_string(r, level_type, sizeof level_type, 16);
     int reduced = pr_bool(r);
     if (r->err) { net_disconnect(g, "Malformed Join Game packet"); return; }
+    /* FML's ClientConnectedToServerEvent: the session is up, MODDED or VANILLA as FML's handshake went [fgmisc] */
+    mods_event_client_connection(1, g_net.local | fml_client_join_game() << 1);
     /* createPlayer(..., client.player == null ? new RecipeBookClient() : the old book) */
     if (!g->player) adv_recipe_book_clear();
     g_net.valid_health = 0;          /* a new EntityPlayerSP */
     if (g->world) destroy_world(g, g->world, 1);
+    else sound_stop_all();           /* Minecraft.loadWorld(new WorldClient): SoundHandler.stopSounds */
     reset_session_state();
     g_net.entity_id = eid;
     g_net.dimension = dim;
@@ -2200,10 +2256,18 @@ static void handle_player_pos_look(Game *g, PRead *r) {
 static void handle_chat(Game *g, PRead *r) {
     char *json = pr_string_alloc(r, 32767);
     int type = pr_i8(r);
-    NetTextEvent events[16];
-    int event_count = 0;
-    char *text = net_text_format_events(json, events, 16, &event_count);
+    static NetTextEvent events[32];
+    int event_count = 0, failed = 0;
+    char *text = net_text_format_events_ex(json, events, 32, &event_count, &failed);
+    if (type != 2 && g_net_hooks.narrate) g_net_hooks.narrate(g, type, json);   /* [gui] the narrator's listener */
     free(json);
+    if (failed) {
+        /* the TextComponentTranslation threw while the line was being added (handleChat runs as a scheduled task,
+         * and Util.runTask logs the exception): nothing reaches the chat */
+        log_warn("Error executing task: a translation in a chat component could not be formatted");
+        free(text);
+        return;
+    }
     g_net.chat_received++;
     snprintf(g_net.last_chat, sizeof g_net.last_chat, "%s", text);
     if (g_net_hooks.chat_events) g_net_hooks.chat_events(g, type, text, events, event_count);
@@ -2264,7 +2328,7 @@ static void handle_title(Game *g, PRead *r) {
     case 5:                                             /* RESET: displayTitle("", "", -1, -1, -1) + default times */
         display_title(g, "", "", -1, -1, -1);
         g_net.title_fade_in = 10; g_net.title_stay = 70; g_net.title_fade_out = 20;
-        if (g_net_hooks.display_title) g_net_hooks.display_title(g, NULL, NULL, 10, 70, 20);
+        if (g_net_hooks.default_title_times) g_net_hooks.default_title_times(g);   /* [gui] setDefaultTitlesTimes */
         break;
     default: break;
     }
@@ -2292,6 +2356,7 @@ static void handle_change_game_state(Game *g, PRead *r) {
             if (g_net_hooks.download_terrain) g_net_hooks.download_terrain(g);
         }
         break;
+    case 5: if (g_net_hooks.demo_event) g_net_hooks.demo_event(g, value); break;   /* [gui] the demo */
     case 6:
         world_play_sound(w, NULL, p->e.posX, p->e.posY + player_get_eye_height(p), p->e.posZ, "entity.arrow.hit_player", SC_PLAYERS, 0.18f, 0.45f);
         break;
@@ -2361,6 +2426,23 @@ static void adv_def_free(NetAdvDef *d) {
     free(d->req_len);
 }
 
+/* the iteration order of a java.util.HashMap<ResourceLocation, ?> the ids were put into in this order: perm[k] is
+ * the index of its k-th entry. ResourceLocation.hashCode is 31 * namespace.hashCode() + path.hashCode(), with
+ * "minecraft" when the id names none. */
+static void net_rl_hashmap_order(const char **ids, int n, int *perm) {
+    if (n <= 0) return;
+    int32_t *h = xmalloc(sizeof(int32_t) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        if (!ids[i]) ids[i] = "";
+        const char *colon = strchr(ids[i], ':');
+        char ns[128];
+        snprintf(ns, sizeof ns, "%.*s", colon ? (int)(colon - ids[i]) : 0, ids[i]);
+        h[i] = (int32_t)(31u * (uint32_t)java_string_hash(ns[0] ? ns : "minecraft") + (uint32_t)java_string_hash(colon ? colon + 1 : ids[i]));
+    }
+    java_hashmap_order_keys(h, ids, n, perm);
+    free(h);
+}
+
 static void handle_advancement_info(Game *g, PRead *r) {
     int first_sync = pr_bool(r);
     int n = pr_varint(r);
@@ -2420,22 +2502,25 @@ static void handle_advancement_info(Game *g, PRead *r) {
         }
     }
     if (!r->err) {
-        if (first_sync) {
-            /* ClientAdvancementManager.read with firstSync: the advancement progress starts over; the recipe book
-             * is a separate object (RecipeBookClient) that SPacketRecipeBook INIT already filled, so it is kept */
-            Nbt *book = adv_recipe_book_write("recipeBook");
-            adv_reset_progress();
-            adv_recipe_book_read(book);
-            nbt_free(book);
-        }
+        /* ClientAdvancementManager.read with firstSync: the list and the progress start over (the recipe book is
+         * another object, RecipeBookClient, and stays) */
         adv_client_begin(first_sync);
         for (int i = 0; i < ngone; i++) adv_client_remove(gone[i]);
-        /* AdvancementList.loadAdvancements: as many passes as it takes for the parents to resolve */
+        /* AdvancementList.loadAdvancements over the packet's HashMap (read in wire order into a new HashMap): passes
+         * in its iteration order, as many as it takes for the parents to resolve */
+        int *dorder = xmalloc(sizeof(int) * ((size_t)nd + 1));
+        {
+            const char **ids = xmalloc(sizeof(char *) * ((size_t)nd + 1));
+            for (int i = 0; i < nd; i++) ids[i] = defs[i].id;
+            net_rl_hashmap_order(ids, nd, dorder);
+            free(ids);
+        }
         int left = nd, pass = 1;
         uint8_t *done = xcalloc((size_t)nd + 1, 1);
         while (left > 0 && pass) {
             pass = 0;
-            for (int i = 0; i < nd; i++) {
+            for (int oi = 0; oi < nd; oi++) {
+                int i = dorder[oi];
                 if (done[i]) continue;
                 NetAdvDef *d = &defs[i];
                 AdvClientDef cd;
@@ -2454,16 +2539,28 @@ static void handle_advancement_info(Game *g, PRead *r) {
                 pass = 1;
             }
         }
-        if (left > 0) log_warn("net: couldn't load %d advancements (their parents are unknown)", left);
+        for (int i = 0; i < nd; i++)
+            if (!done[i]) log_warn("Couldn't load advancement %s (its parent %s is not known)", defs[i].id, defs[i].parent ? defs[i].parent : "-");
         free(done);
-        for (int i = 0; i < nprog; i++) {
-            Advancement *a = adv_client_known(prog[i].id) ? adv_get(prog[i].id) : NULL;
+        free(dorder);
+        /* the progressUpdates HashMap, in its iteration order (which is also the order the toasts queue in) */
+        int *porder = xmalloc(sizeof(int) * ((size_t)nprog + 1));
+        {
+            const char **ids = xmalloc(sizeof(char *) * ((size_t)nprog + 1));
+            for (int i = 0; i < nprog; i++) ids[i] = prog[i].id;
+            net_rl_hashmap_order(ids, nprog, porder);
+            free(ids);
+        }
+        for (int oi = 0; oi < nprog; oi++) {
+            int i = porder[oi];
+            Advancement *a = adv_client_get(prog[i].id);
             if (!a) { log_warn("Server informed client about progress for unknown advancement %s", prog[i].id); continue; }
             adv_client_set_progress(a, (const char *const *)prog[i].names, prog[i].times, prog[i].count);
             g_net.advancements_received++;
             if (!first_sync && adv_is_done(a) && a->has_display && a->show_toast && g_net_hooks.advancement_toast)
                 g_net_hooks.advancement_toast(g, a);
         }
+        free(porder);
     }
     for (int i = 0; i < nd; i++) adv_def_free(&defs[i]);
     free(defs);
@@ -2618,15 +2715,7 @@ static void handle_play(Game *g, int id, PRead *r) {
         int entity = !strcmp(type, "EntityHorse") ? pr_i32(r) : 0;
         char *title = net_text_format_json(json);
         free(json);
-        if (!r->err) {
-            clear_window();
-            g_net.window_id = window;
-            snprintf(g_net.window_type, sizeof g_net.window_type, "%s", type);
-            snprintf(g_net.window_title, sizeof g_net.window_title, "%s", title);
-            g_net.window_slot_count = slots;
-            g_net.window_entity_id = entity;
-            if (g_net_hooks.open_window) g_net_hooks.open_window(g, window, type, title, slots, entity);
-        }
+        if (!r->err) net_client_open_window(g, window, type, title, slots, entity);
         free(title);
         break;
     }
@@ -2696,6 +2785,8 @@ static void handle_play(Game *g, int id, PRead *r) {
         int data = pr_i32(r);
         int server_wide = pr_bool(r);
         if (r->err) break;
+        if (type == 2001) data = fml_state_id_in(data);     /* [fgmisc] a block's state id, in the server's numbers */
+        else if (type == 1010) data = fml_item_in(data);    /* a record's item id */
         if (!server_wide) { world_play_event(w, NULL, type, x, y, z, data); break; }
         /* World.playBroadcastSound -> RenderGlobal.broadcastSound: heard at full volume from 2 blocks towards the source */
         if (!p || (type != 1023 && type != 1028 && type != 1038)) break;
@@ -2912,14 +3003,10 @@ static void handle_play(Game *g, int id, PRead *r) {
         int n = pr_varint(r);
         Entity *vehicle = world_entity_by_id(w, vehicle_id);
         if (p && vehicle_id == p->e.id) vehicle = &p->e;
-        int ids[8];
-        if (n < 0) break;
-        for (int i = 0; i < n && !r->err; i++) {
-            int pid = pr_varint(r);
-            if (i < 8) ids[i] = pid;
-        }
-        if (r->err || !vehicle) break;
-        if (n > 8) n = 8;
+        if (n < 0 || n > 32767) break;
+        int *ids = xmalloc(sizeof(int) * (size_t)(n + 1));   /* every passenger the packet lists */
+        for (int i = 0; i < n && !r->err; i++) ids[i] = pr_varint(r);
+        if (r->err || !vehicle) { free(ids); break; }
         /* SPacketSetPassengers: passengers not listed any more dismount, the listed ones start riding */
         for (int i = vehicle->passenger_count - 1; i >= 0; i--) {
             Entity *pe = vehicle->passengers[i];
@@ -2932,6 +3019,7 @@ static void handle_play(Game *g, int id, PRead *r) {
             if (p && ids[k] == p->e.id) pe = &p->e;
             if (pe && pe->riding != vehicle) entity_start_riding(pe, vehicle, 1);
         }
+        free(ids);
         break;
     }
     case SP_ENTITY_ATTACH: {
@@ -3073,9 +3161,7 @@ static void handle_play(Game *g, int id, PRead *r) {
         if (!r->err && p && eid == p->e.id && anim == 2 && p->sleeping) {
             /* EntityPlayer.wakeUpPlayer(false, false, false): full size, out at the bed's safe exit, and the
              * sleep timer at 100 so the dark overlay fades out over the next ten ticks */
-            entity_set_size(&p->e, 0.6f, 1.8f);
-            player_wake_up(p);
-            p->sleep_timer = 100;
+            player_wake_up_ex(p, 0, 0);
         }
         break;
     }
@@ -3214,7 +3300,7 @@ void net_poll(Game *g) {
         g_net.state_time = g_net.last_packet_time = net_time();
         Buf b = {0};
         pw_varint(&b, NET_PROTOCOL_VERSION);
-        pw_string(&b, g_net.host);
+        fml_write_handshake_host(&b, g_net.host);   /* [fgmisc] C00Handshake: FML's marker when modded */
         pw_i16(&b, g_net.port);
         pw_varint(&b, 2);
         send_packet(0x00, &b);
@@ -3264,8 +3350,11 @@ void net_tick(Game *g) {
     if (g_net.state == NET_IDLE || g_net.state == NET_CONNECTING) return;
 #ifdef NET_ENTITIES
     /* WorldClient.updateEntities: interpolation / client animation of the server's entities (entity_net.c).
-     * Runs here once per game tick, so run_tick must not also call world_tick_entities for a remote world. */
-    if (g_net.state == NET_PLAY && g->world && g->world->is_remote && g_net.done_loading_terrain) {
+     * Runs here once per game tick, so run_tick must not also call world_tick_entities for a remote world.
+     * Minecraft.runTick skips it (and the effect renderer) while the game is paused: the client halves of the
+     * entities' ticks play sounds of their own - the dragon's wings, its growl - and kept replaying them on the
+     * pause screen. is_game_paused is the previous tick's, as vanilla's isGamePaused is in runTick. */
+    if (g_net.state == NET_PLAY && g->world && g->world->is_remote && g_net.done_loading_terrain && !g->is_game_paused) {
         entity_net_tick_remote(g->world);
         tick_emitters(g);
     }
@@ -3434,7 +3523,7 @@ int net_status_ping(const char *host, int port, int timeout_ms, NetServerStatus 
     net_conn_init(&c, s);
     Buf b = {0};
     pw_varint(&b, NET_PROTOCOL_VERSION);
-    pw_string(&b, host);
+    fml_write_handshake_host(&b, host);   /* [fgmisc] Forge's C00Handshake carries the marker on a ping too */
     pw_i16(&b, port);
     pw_varint(&b, 1);
     net_conn_send(&c, 0x00, b.data, b.len);

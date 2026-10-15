@@ -4,11 +4,12 @@
  *   statistics     StatisticsManagerServer.  Every served player has its own table (stats.h), loaded from and
  *                  saved to <world>/stats/<uuid>.json, and CPacketClientStatus REQUEST_STATS answers with
  *                  SPacketStatistics carrying the entries that changed since the last request (getDirty).
- *   advancements   PlayerAdvancements.  Progress per player (advancements.h) in <world>/advancements/<uuid>.json.
- *                  The join sequence sends one SPacketAdvancementInfo with firstSync set, carrying every visible
- *                  advancement's definition (Advancement.Builder.writeTo, DisplayInfo.writeTo) and its progress;
- *                  afterwards only the advancements whose progress moved are sent.  CPacketSeenAdvancements
- *                  OPENED_TAB is remembered and echoed back with SPacketSelectAdvancementsTab.
+ *   advancements   PlayerAdvancements.  Progress per player (advancements.h) in <world>/advancements/<uuid>.json,
+ *                  with vanilla's visibility. flushDirty runs once a tick: the first packet of a PlayerAdvancements
+ *                  has firstSync set, and every packet carries the definitions of what became visible
+ *                  (Advancement.Builder.writeTo, DisplayInfo.writeTo), the ids of what stopped being visible and the
+ *                  progress that moved of what is visible. CPacketSeenAdvancements OPENED_TAB is setSelectedTab,
+ *                  answered with SPacketSelectAdvancementsTab when the tab changed; /reload reloads them all.
  *   recipe book    RecipeBookServer.  The unlocked set per player is in the same ServerProgress, saved inside the
  *                  player's own NBT ("recipeBook") like vanilla.  SPacketRecipeBook INIT goes out on join, ADD
  *                  whenever a recipe is unlocked, and CPacketRecipeInfo carries the two settings and markSeen.
@@ -159,68 +160,146 @@ static void write_progress(Buf *b, ServerPlayer *sp, const Advancement *a) {
     }
 }
 
-/* PlayerAdvancements.flushDirty.  first_sync sends every advancement's definition and the progress of the ones
- * that have any; afterwards only `only` (NULL = every advancement with progress) is sent as a progress update. */
-static void send_advancement_info(ServerPlayer *sp, int first_sync, const Advancement *only) {
-    if (!sp || !sp->p) return;
-    Buf add = {0}, prog = {0};
-    int n_add = 0, n_prog = 0;
-    int count = adv_count();
-    for (int i = 0; i < count; i++) {
-        Advancement *a = adv_at(i);
-        if (first_sync) {
-            write_advancement(&add, a);
-            n_add++;
-        }
-        if (only ? a == only : adv_player_has_progress(sp->p, a)) {
-            write_progress(&prog, sp, a);
-            n_prog++;
-        }
-    }
+/* PlayerAdvancements.flushDirty, at the end of every EntityPlayerMP.onUpdate: what became visible (its definition),
+ * what stopped being visible (its id) and the progress that changed of what is visible, all in one packet, the very
+ * first of a PlayerAdvancements (a join, /reload) with firstSync set - and nothing at all while none of it changed.
+ * The three parts come in the orders the packet's HashMaps give them (advancements.c adv_player_flush). */
+void sv_flush_advancements(ServerPlayer *sp) {
+    AdvFlush f;
+    if (!sp || !sp->p || !adv_player_flush(sp->p, &f)) return;
     Buf b = {0};
-    pw_bool(&b, first_sync);
-    pw_varint(&b, n_add);
-    pw_bytes(&b, add.data, add.len);
-    pw_varint(&b, 0);                          /* advancementsToRemove */
-    pw_varint(&b, n_prog);
-    pw_bytes(&b, prog.data, prog.len);
-    buf_free(&add);
-    buf_free(&prog);
+    pw_bool(&b, f.first_sync);
+    pw_varint(&b, f.n_added);
+    for (int i = 0; i < f.n_added; i++) write_advancement(&b, f.added[i]);
+    pw_varint(&b, f.n_removed);
+    for (int i = 0; i < f.n_removed; i++) pw_string(&b, f.removed[i]->id);
+    pw_varint(&b, f.n_progress);
+    for (int i = 0; i < f.n_progress; i++) write_progress(&b, sp, f.progress[i]);
+    adv_flush_free(&f);
     sv_pkt(sp, SP_ADVANCEMENT_INFO, &b);
 }
 
-void sv_send_advancements(ServerPlayer *sp, int reset) {
-    send_advancement_info(sp, reset, NULL);
-    if (reset) sp->adv_sent = 1;
-    /* PlayerAdvancements.setSelectedTab: the tab the client last opened is echoed back on join */
-    if (reset) sv_send_selected_tab(sp);
-}
-
-void sv_send_selected_tab(ServerPlayer *sp) {
-    if (!sp) return;
+/* NetHandlerPlayServer.handleSeenAdvancements, OPENED_TAB with an advancement the manager has:
+ * PlayerAdvancements.setSelectedTab, which answers with SPacketSelectAdvancementsTab only when the tab changed */
+void sv_select_advancement_tab(ServerPlayer *sp, const char *id) {
+    Advancement *a = sp && sp->p && id ? adv_get(id) : NULL;
+    const char *tab = NULL;
+    if (!a || !adv_player_select_tab(sp->p, a, &tab)) return;
     Buf b = {0};
-    pw_bool(&b, sp->selected_tab[0] != 0);
-    if (sp->selected_tab[0]) pw_string(&b, sp->selected_tab);
+    pw_bool(&b, tab != NULL);
+    if (tab) pw_string(&b, tab);
     sv_pkt(sp, SP_SELECT_ADVANCEMENT_TAB, &b);
 }
 
-/* PlayerAdvancements.grantCriterion's "this one moved" update (server.h) */
-int server_advancement_progress(Entity *player, const void *advancement) {
-    ServerPlayer *sp = g_server.running ? sv_player_of(player) : NULL;
-    if (!sp || !sp->c) return 0;
-    if (sp->adv_sent) send_advancement_info(sp, 0, advancement);
-    return 1;
+/* PlayerList.reloadResources (MinecraftServer.reload, after AdvancementManager.reload): every PlayerAdvancements
+ * reloads - its file, which saveAllPlayerData has just written, against the new list - and its next flushDirty is a
+ * firstSync again */
+void sv_progress_reload_advancements(void) {
+    char path[1300];
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (sp && sp->p && progress_path(sp, "advancements", path, sizeof path)) adv_player_reload(sp->p, path);
+    }
 }
 
-/* PlayerList.sendMessage of the completion announcement */
-int server_advancement_announce(Entity *player, const char *key, const char *title) {
+/* a text component's JSON with members set: an object keeps its own members (but the ones set here), a primitive
+ * becomes {"text": ...}, and an array its first element with the rest as its "extra" (ITextComponent.Serializer's
+ * reading of the three) */
+static void comp_with(Buf *b, const JVal *v, const char *k1, const char *raw1, const char *k2, const char *raw2) {
+    const JVal *base = v && v->type == J_ARR ? (v->count ? v->items[0] : NULL) : v;
+    pw_u8(b, '{');
+    int first = 1;
+#define MEMBER(k) do { if (!first) pw_u8(b, ','); first = 0; sv_json_escape(b, (k)); pw_u8(b, ':'); } while (0)
+    if (base && base->type == J_OBJ) {
+        for (int i = 0; i < base->count; i++) {
+            const char *k = base->keys[i];
+            if ((k1 && !strcmp(k, k1)) || (k2 && !strcmp(k, k2))) continue;
+            if (v->type == J_ARR && !strcmp(k, "extra")) continue;
+            char *t = json_to_text(base->items[i]);
+            MEMBER(k);
+            pw_bytes(b, (const uint8_t *)t, strlen(t));
+            free(t);
+        }
+    } else if (base) {
+        char *t = base->type == J_STR ? NULL : json_to_text(base);
+        MEMBER("text");
+        sv_json_escape(b, base->type == J_STR ? base->str : t);
+        free(t);
+    } else {
+        MEMBER("text");
+        pw_bytes(b, (const uint8_t *)"\"\"", 2);
+    }
+    if (v && v->type == J_ARR && v->count > 1) {
+        MEMBER("extra");
+        pw_u8(b, '[');
+        const JVal *own = base && base->type == J_OBJ ? json_get(base, "extra") : NULL;
+        int n = 0;
+        for (int i = 0; own && own->type == J_ARR && i < own->count; i++, n++) {
+            char *t = json_to_text(own->items[i]);
+            if (n) pw_u8(b, ',');
+            pw_bytes(b, (const uint8_t *)t, strlen(t));
+            free(t);
+        }
+        for (int i = 1; i < v->count; i++, n++) {
+            char *t = json_to_text(v->items[i]);
+            if (n) pw_u8(b, ',');
+            pw_bytes(b, (const uint8_t *)t, strlen(t));
+            free(t);
+        }
+        pw_u8(b, ']');
+    }
+    if (k1) { MEMBER(k1); pw_bytes(b, (const uint8_t *)raw1, strlen(raw1)); }
+    if (k2) { MEMBER(k2); pw_bytes(b, (const uint8_t *)raw2, strlen(raw2)); }
+#undef MEMBER
+    pw_u8(b, '}');
+    pw_u8(b, 0);
+}
+
+/* Advancement.getDisplayText: "[" in the frame's colour (green, a challenge dark purple), then a copy of the title
+ * whose hover shows the title in that colour, a line break and the description, then "]" */
+#define PW_LIT(buf, lit) pw_bytes((buf), (const uint8_t *)(lit), sizeof(lit) - 1)
+static char *advancement_display_json(const Advancement *a) {
+    const char *color = a->frame == FRAME_CHALLENGE ? "\"dark_purple\"" : "\"green\"";
+    char *desc = a->description ? json_to_text((const JVal *)a->description) : xstrdup("\"\"");
+    Buf t2 = {0};
+    comp_with(&t2, (const JVal *)a->title, "color", color, NULL, NULL);
+    Buf hover = {0};
+    PW_LIT(&hover, "{\"action\":\"show_text\",\"value\":{\"text\":\"\",\"extra\":[");
+    pw_bytes(&hover, t2.data, strlen((const char *)t2.data));
+    PW_LIT(&hover, ",{\"text\":\"\\n\"},");
+    pw_bytes(&hover, (const uint8_t *)desc, strlen(desc));
+    PW_LIT(&hover, "]}}");
+    pw_u8(&hover, 0);
+    Buf t1 = {0};
+    comp_with(&t1, (const JVal *)a->title, "hoverEvent", (const char *)hover.data, NULL, NULL);
+    Buf b = {0};
+    PW_LIT(&b, "{\"color\":");
+    pw_bytes(&b, (const uint8_t *)color, strlen(color));
+    PW_LIT(&b, ",\"extra\":[");
+    pw_bytes(&b, t1.data, strlen((const char *)t1.data));
+    PW_LIT(&b, ",{\"text\":\"]\"}],\"text\":\"[\"}");
+    pw_u8(&b, 0);
+    free(desc);
+    buf_free(&t2);
+    buf_free(&hover);
+    buf_free(&t1);
+    return (char *)b.data;
+}
+#undef PW_LIT
+
+/* PlayerList.sendMessage (a SYSTEM message) of new TextComponentTranslation("chat.type.advancement.<frame>",
+ * player.getDisplayName(), advancement.getDisplayText()) */
+int server_advancement_announce(Entity *player, const char *key, const struct Advancement *a) {
     ServerPlayer *sp = g_server.running ? sv_player_of(player) : NULL;
-    if (!sp || !sp->c) return 0;
-    const char *args[2] = {sp->name, title};
+    if (!sp || !sp->c || !a) return 0;
+    char name[1024];
+    sv_player_display_json(player, sp->name, name, sizeof name);
+    char *disp = advancement_display_json(a);
+    const char *args[2] = {name, disp};
     char *json = sv_translate_json(key, 2, args);
-    for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], json, CHAT_CHAT);
+    sv_broadcast_chat_json(json, CHAT_SYSTEM);   /* MinecraftServer.sendMessage logs its unformatted text */
     free(json);
-    sv_log("%s has made the advancement %s", sp->name, title);
+    free(disp);
     return 1;
 }
 
@@ -292,6 +371,19 @@ void sv_send_recipe_book(ServerPlayer *sp) {
     send_recipe_book(sp, 0, names, n);
     free(names);
     free(buf);
+}
+
+/* RecipeBookServer.remove(recipes, player) (CommandRecipe's take, EntityPlayerMP.resetRecipes): the recipes the
+ * player's book has are locked, and SPacketRecipeBook REMOVE goes out at once with them - an empty list too */
+void server_recipe_book_remove(Entity *player, const char *const *names, int n) {
+    Player *p = player ? player->player : NULL;
+    if (!p) return;
+    char **removed = NULL;
+    int k = adv_player_recipe_lock(p, names, n, &removed);
+    ServerPlayer *sp = sv_player_of(player);
+    if (sp && sp->c) send_recipe_book(sp, 2, (const char *const *)removed, k);
+    for (int i = 0; i < k; i++) free(removed[i]);
+    free(removed);
 }
 
 /* the recipes unlocked since the last tick, as one SPacketRecipeBook ADD (RecipeBookServer.sendPacket) */
@@ -479,6 +571,22 @@ static void send_map_packet(ServerPlayer *sp, MapData *d, int map_id) {
     sv_pkt(sp, SP_MAP, &b);
 }
 
+/* [items] EntityTrackerEntry.updatePlayerList's item frame branch, every tenth update of a frame's entry: a framed
+ * filled map is updated for every player in the world (MapData.updateVisiblePlayers with the frame: the players'
+ * MapInfos and the frame marker) and each is sent ItemMap.createMapDataPacket */
+void sv_frame_maps(World *w, Entity *frame) {
+    ItemStack *st = (ItemStack *)entity_display_item(frame);   /* getMapData may give the stack a new map id */
+    if (!w || w->is_remote || stack_empty(st) || st->id != ITEM_FILLED_MAP) return;
+    MapData *d = maps_data_for_stack(w, st);
+    if (!d) return;
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp || !sp->p || !sp->c || !sv_player_in_world(sp, w)) continue;
+        maps_update_visible_players(w, sp->p, d, st, frame);
+        send_map_packet(sp, d, st->damage);
+    }
+}
+
 static void send_maps_of(ServerPlayer *sp, ItemStack *st) {
     if (stack_empty(st) || st->id != ITEM_FILLED_MAP) return;
     MapData *d = maps_get(sp->p->e.world, st->damage);
@@ -500,13 +608,14 @@ void sv_progress_tick(ServerPlayer *sp) {
     sb_player_tick(sp->p);            /* EntityPlayerMP.onUpdateEntity's scoreboard criteria (health .. level) */
     stats_tick_player(sp->p);
     advancements_tick_player(sp->p);
+    sv_flush_advancements(sp);        /* PlayerAdvancements.flushDirty, the end of EntityPlayerMP.onUpdate */
     sv_progress_flush_recipes(sp);
     maps_tick_player(sp->p);          /* ItemMap.onUpdate: the exploration pass and the player markers */
     sv_send_maps(sp);
 }
 
 void sv_progress_join(ServerPlayer *sp) {
-    sv_send_advancements(sp, 1);
+    /* the advancements go out with the player's first flushDirty (sv_progress_tick) */
     sv_send_recipe_book(sp);
     sv_send_scoreboard(sp);
 }

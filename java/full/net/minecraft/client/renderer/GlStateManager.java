@@ -19,6 +19,21 @@ public class GlStateManager {
     private static final ClearState clearState = sc_new(ClearState.class);
     private static final TextureState[] textureState = new TextureState[8];
     private static int activeTextureUnit;
+    /* and the rest of vanilla's, as its static initialiser makes them: mods read them - CodeChicken Lib's GlStateTracker
+     * saves and restores the GL state from them around the items it draws, through its access transformer */
+    private static final AlphaState alphaState = sc_new(AlphaState.class);
+    private static final BooleanState lightingState = new BooleanState(2896);
+    private static final BlendState blendState = sc_new(BlendState.class);
+    private static final DepthState depthState = sc_new(DepthState.class);
+    private static final FogState fogState = sc_new(FogState.class);
+    private static final CullState cullState = sc_new(CullState.class);
+    private static final PolygonOffsetState polygonOffsetState = sc_new(PolygonOffsetState.class);
+    private static final StencilState stencilState = sc_new(StencilState.class);
+    private static final BooleanState normalizeState = new BooleanState(2977);
+    private static int activeShadeModel = 7425;
+    private static final BooleanState rescaleNormalState = new BooleanState(32826);
+    private static final ColorMask colorMaskState = sc_new(ColorMask.class);
+    private static final Color colorState = sc_new(Color.class);
     static {
         for (int i = 0; i < 8; i++) lightState[i] = new BooleanState(16384 + i);
         for (int i = 0; i < 8; i++) textureState[i] = sc_new(TextureState.class);
@@ -33,9 +48,14 @@ public class GlStateManager {
         }
     }
     public static void color(float colorRed, float colorGreen, float colorBlue, float colorAlpha) {
+        colorState.red = colorRed; colorState.green = colorGreen; colorState.blue = colorBlue; colorState.alpha = colorAlpha;
         if (GuiOps.recording()) GuiOps.color(colorRed, colorGreen, colorBlue, colorAlpha);
         else Draw.color(colorRed, colorGreen, colorBlue, colorAlpha);
     }
+    /** the current colour and normal, as GL has them for immediate mode (slopcraft.forge.client.GL11Recorder) */
+    public static float[] sc_currentColor() { return new float[] {colorState.red, colorState.green, colorState.blue, colorState.alpha}; }
+    public static float[] sc_currentNormal() { return sc_normal.clone(); }
+    private static final float[] sc_normal = {0.0F, 0.0F, 1.0F};
     public static void color(float colorRed, float colorGreen, float colorBlue) { color(colorRed, colorGreen, colorBlue, 1.0F); }
     public static void resetColor() { color(1.0F, 1.0F, 1.0F, 1.0F); }
 
@@ -65,8 +85,15 @@ public class GlStateManager {
     public static void disableBlend() { if (GuiOps.recording()) GuiOps.blend(false); else Draw.disable(Draw.CAP_BLEND); }
     public static void blendFunc(SourceFactor srcFactor, DestFactor dstFactor) { blendFunc(srcFactor.factor, dstFactor.factor); }
     public static void blendFunc(int srcFactor, int dstFactor) { if (GuiOps.recording()) GuiOps.blendFunc(srcFactor, dstFactor); else Draw.blendFunc(srcFactor, dstFactor); }
-    public static void tryBlendFuncSeparate(SourceFactor srcFactor, DestFactor dstFactor, SourceFactor srcFactorAlpha, DestFactor dstFactorAlpha) { blendFunc(srcFactor.factor, dstFactor.factor); }
-    public static void tryBlendFuncSeparate(int srcFactor, int dstFactor, int srcFactorAlpha, int dstFactorAlpha) { blendFunc(srcFactor, dstFactor); }
+    public static void tryBlendFuncSeparate(SourceFactor srcFactor, DestFactor dstFactor, SourceFactor srcFactorAlpha, DestFactor dstFactorAlpha) {
+        tryBlendFuncSeparate(srcFactor.factor, dstFactor.factor, srcFactorAlpha.factor, dstFactorAlpha.factor);
+    }
+    /** OpenGlHelper.glBlendFunc: the colour's factors and the alpha's apart (glBlendFuncSeparate, GL 1.4 or
+     *  EXT_blend_func_separate; the colour's for both without them), recorded */
+    public static void tryBlendFuncSeparate(int srcFactor, int dstFactor, int srcFactorAlpha, int dstFactorAlpha) {
+        if (GuiOps.recording()) GuiOps.blendFuncSeparate(srcFactor, dstFactor, srcFactorAlpha, dstFactorAlpha);
+        else Draw.blendFuncSeparate(srcFactor, dstFactor, srcFactorAlpha, dstFactorAlpha);
+    }
 
     /* ---- on a screen or over the HUD the depth, alpha and colour-mask state goes with the drawing too (GuiOps): a
      * minimap clips its round map with the depth buffer - a cleared depth, a mask drawn with the colour off, then the
@@ -90,7 +117,7 @@ public class GlStateManager {
     public static void disableTexture2D() { if (GuiOps.recording()) GuiOps.texture(false); else Draw.disable(Draw.CAP_TEXTURE); }
     public static void enableRescaleNormal() { Draw.enable(Draw.CAP_RESCALE_NORMAL); }
     public static void disableRescaleNormal() { Draw.disable(Draw.CAP_RESCALE_NORMAL); }
-    public static void enableFog() { Draw.enable(Draw.CAP_FOG); }
+    public static void enableFog() { Draw.enable(Draw.CAP_FOG); }       // a screen's too (Draw.guiCap)
     public static void disableFog() { Draw.disable(Draw.CAP_FOG); }
     public static void enablePolygonOffset() { Draw.enable(Draw.CAP_POLYGON_OFFSET); }
     public static void disablePolygonOffset() { Draw.disable(Draw.CAP_POLYGON_OFFSET); }
@@ -99,20 +126,46 @@ public class GlStateManager {
     public static void disableColorMaterial() { Draw.disable(Draw.CAP_COLOR_MATERIAL); }
     public static void shadeModel(int mode) { Draw.shade(mode == 7425); }
     public static void glLineWidth(float width) { Draw.lineWidth(width); }
-    public static void colorMask(boolean red, boolean green, boolean blue, boolean alpha) { if (GuiOps.recording()) GuiOps.colorMask(red, green, blue, alpha); }
-    /** the depth (and stencil) buffer cleared on a screen or over the HUD; the frame's own clears are the engine's */
-    public static void clear(int mask) { if (GuiOps.recording()) GuiOps.clear(mask); }
-    public static void enableNormalize() {}
-    public static void disableNormalize() {}
+    /** the colour mask: a screen's recorded, elsewhere GL's own call in its place among the drawing (GL11.glColorMask) */
+    public static void colorMask(boolean red, boolean green, boolean blue, boolean alpha) {
+        if (GuiOps.recording()) GuiOps.colorMask(red, green, blue, alpha);
+        else org.lwjgl.opengl.GL11.glColorMask(red, green, blue, alpha);
+    }
+    /** a clear: on a screen or over the HUD the depth and stencil buffers (the frame's own colour is the engine's), in
+     *  a world pass whatever the mod clears (a framebuffer of its own: Framebuffer.framebufferClear), and outside a
+     *  pass GL's own call (a framebuffer cleared as it is made) */
+    public static void clear(int mask) {
+        if (GuiOps.recording()) GuiOps.clear(mask);
+        else if (Draw.recording()) Draw.clear(mask);
+        else slopcraft.forge.client.GLBridge.clear(mask);
+    }
+    /** vanilla's, without its cache of the value: the engine sets GL's clear colour and depth itself between a mod's
+     *  calls, so the cache would skip a call that is needed */
+    public static void clearColor(float red, float green, float blue, float alpha) {
+        clearState.color.red = red; clearState.color.green = green; clearState.color.blue = blue; clearState.color.alpha = alpha;
+        org.lwjgl.opengl.GL11.glClearColor(red, green, blue, alpha);
+    }
+    public static void clearDepth(double depth) {
+        clearState.depth = depth;
+        org.lwjgl.opengl.GL11.glClearDepth(depth);
+    }
+    /** vanilla's, without its cache of the unit: a drawing pass begins on unit 0 (slopcraft.forge.client.Draw) */
+    public static void setActiveTexture(int texture) {
+        activeTextureUnit = texture - OpenGlHelper.defaultTexUnit;
+        OpenGlHelper.setActiveTexture(texture);
+    }
+    public static void enableNormalize() { Draw.enable(Draw.CAP_NORMALIZE); }
+    public static void disableNormalize() { Draw.disable(Draw.CAP_NORMALIZE); }
     /** a GL id of a Java texture object (AbstractTexture.getGlTextureId): the resource it names, bound */
     public static void bindTexture(int texture) {
         net.minecraft.client.renderer.texture.TextureUtil.sc_bound(texture);
         String name = net.minecraft.client.renderer.texture.AbstractTexture.sc_nameOf(texture);
+        slopcraft.forge.client.GLTextures.noteBound(name);
         if (name == null) return;
         if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.bind(name);
         else Draw.bind(name);
     }
-    public static void glNormal3f(float nx, float ny, float nz) {}
+    public static void glNormal3f(float nx, float ny, float nz) { sc_normal[0] = nx; sc_normal[1] = ny; sc_normal[2] = nz; Draw.normal(nx, ny, nz); }
 
     /* ---- the matrix mode (an enchantment glint scrolls the texture matrix) and the fog: recorded in a pass; the
      * fog set outside one - from an EntityViewRenderEvent.RenderFogEvent handler, which the engine posts as it sets
@@ -132,13 +185,10 @@ public class GlStateManager {
     public static int generateTexture() { return net.minecraft.client.renderer.texture.TextureUtil.glGenTextures(); }
     public static void deleteTexture(int texture) { net.minecraft.client.renderer.texture.TextureUtil.deleteTexture(texture); }
     public static void glTexImage2D(int target, int level, int internalFormat, int width, int height, int border, int format, int type, java.nio.IntBuffer pixels) {
-        if (target == 3553) slopcraft.forge.client.GLTextures.image(level, width, height, format, type, pixels);
+        slopcraft.forge.client.GLTextures.image(target, level, internalFormat, width, height, border, format, type, pixels);
     }
     public static void glTexSubImage2D(int target, int level, int xOffset, int yOffset, int width, int height, int format, int type, java.nio.IntBuffer pixels) {
-        if (target == 3553) slopcraft.forge.client.GLTextures.subImage(level, xOffset, yOffset, width, height, format, type, pixels);
-    }
-    public static int glGetTexLevelParameteri(int target, int level, int parameterName) {
-        return target == 3553 ? slopcraft.forge.client.GLTextures.levelParameter(level, parameterName) : 0;
+        slopcraft.forge.client.GLTextures.subImage(target, level, xOffset, yOffset, width, height, format, type, pixels);
     }
     public static void setFog(FogMode fogMode) { slopcraft.forge.client.Sky.fog(fogMode.capabilityId, -1.0F, -1.0F, -1.0F); }
     public static void setFogDensity(float param) { slopcraft.forge.client.Sky.fog(0, -1.0F, -1.0F, param); }
@@ -151,8 +201,4 @@ public class GlStateManager {
     public static void glNewList(int list, int mode) { Draw.newList(list, mode); }
     public static void glEndList() { Draw.endList(); }
     public static void callList(int list) { Draw.callList(list); }
-    public static int glGetError() { return 0; }
-    public static String glGetString(int name) { return ""; }
-    public static int glGetInteger(int parameterName) { return 0; }
-    public static void glGetInteger(int parameterName, java.nio.IntBuffer p1) {}
 }

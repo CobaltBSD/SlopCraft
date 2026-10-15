@@ -13,9 +13,11 @@
 #include "block.h"
 #include "util.h"
 #include "datafix.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
@@ -694,7 +696,13 @@ static inline int64_t chunk_key(int cx, int cz) { return (int64_t)(((uint64_t)(u
 
 /* ---- MapGenStructure instances ---- */
 typedef struct MapGenS {
-    int type, enabled;
+    int type, enabled;              /* enabled: the generator generates and populates this structure */
+    int exists;                     /* the generator owns this MapGenStructure, so it answers getNearestStructurePos /
+                                     * isInsideStructure (vanilla's overworld keeps all six even when its settings turn
+                                     * one off; its flat generator has only the ones the preset names, and none with
+                                     * structures off) */
+    int world_set;                  /* MapGenBase.world != null: set by generate, and by getNearestStructurePos of the
+                                     * types that assign it */
     JRandom rand;                   /* MapGenBase.rand */
     LongMap map;                    /* structureMap */
     /* parameters */
@@ -848,7 +856,7 @@ static Placement placement_default(void) {
 
 uint8_t *assets_load(const char *ns, const char *path, size_t *len);
 
-static Template *template_get(const char *name);
+static Template *template_get(W *w, const char *name, int server);   /* TemplateManager.getTemplate */
 
 /* Template.transformedBlockPos */
 static void tpl_transform(int x, int y, int z, int mirror, int rotation, int *ox, int *oy, int *oz) {
@@ -929,7 +937,38 @@ static Nbt *nbt_pos_list(double x, double y, double z) {
 }
 
 
-/* Template.addEntitiesToWorld: every stored entity inside the box, rotated/mirrored, with a fresh UUID */
+/* UUID.randomUUID() for a template entity: version 4 from a generator of its own (never the world's or the
+ * populate Random), one per thread */
+static void tpl_random_uuid(int64_t *most, int64_t *least) {
+    static __thread JRandom r;
+    static __thread int seeded;
+    if (!seeded) {
+        jr_seed(&r, (int64_t)time(NULL) ^ (int64_t)(intptr_t)&r ^ 0x5DEECE66DLL);
+        seeded = 1;
+    }
+    *most = (int64_t)(((uint64_t)jr_next_long(&r) & ~0xF000ULL) | 0x4000ULL);
+    *least = (int64_t)(((uint64_t)jr_next_long(&r) & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL);
+}
+
+/* EnumFacing horizontal indices (EnumFacing.byHorizontalIndex: SOUTH 0, WEST 1, NORTH 2, EAST 3) turned by a
+ * Rotation as EntityHanging.getRotatedYaw turns facingDirection: CLOCKWISE_90 is rotateY, COUNTERCLOCKWISE_90
+ * rotateYCCW, CLOCKWISE_180 getOpposite */
+static int hfacing_rotate(int h, int rotation) {
+    switch (rotation) {
+    case ROT_CW90: return (h + 1) & 3;
+    case ROT_CW180: return (h + 2) & 3;
+    case ROT_CCW90: return (h + 3) & 3;
+    default: return h;
+    }
+}
+
+/* Template.addEntitiesToWorld: every stored entity inside the box, its compound given the transformed Pos and a
+ * random UUID, created (EntityList.createEntityFromNBT), then setLocationAndAngles with
+ *   yaw = getMirroredYaw(mirror) + (rotationYaw - getRotatedYaw(rotation))
+ * where rotationYaw is the value readFromNBT left (Rotation[0] % 360). EntityHanging overrides both getters: they
+ * turn facingDirection (mirror.toRotation(facing), then the rotation) and add 90 for COUNTERCLOCKWISE_90 and 270 for
+ * CLOCKWISE_90; its setPosition makes the hanging position the block the transformed Pos is in. A leash knot has no
+ * facing, so Mirror.toRotation throws there and the entities after it are not placed. */
 static void template_add_entities(W *w, const Template *t, int x, int y, int z, const Placement *ps) {
     for (int i = 0; i < t->nents; i++) {
         const TplEntity *e = &t->ents[i];
@@ -947,25 +986,45 @@ static void template_add_entities(W *w, const Template *t, int x, int y, int z, 
         nbt_add(pos, nbt_num(TAG_DOUBLE, vy));
         nbt_add(pos, nbt_num(TAG_DOUBLE, vz));
         nbt_add(tag, pos);
-        /* UUID.randomUUID(): any value unique to this copy (deterministic, and off the world Random) */
-        JRandom ur;
-        jr_seed(&ur, jl_add(jl_mul((int64_t)ji_add(ji_mul(ji_add(ji_mul((int)vx, 31), (int)vy), 31), (int)vz),
-                                   (int64_t)0x9E3779B97F4A7C15ULL), i));
-        nbt_set_int(tag, TAG_LONG, "UUIDMost", (jr_next_long(&ur) & ~0xF000LL) | 0x4000LL);
-        nbt_set_int(tag, TAG_LONG, "UUIDLeast", (int64_t)(((uint64_t)jr_next_long(&ur) & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL));
-        /* setLocationAndAngles(.., getMirroredYaw(mirror) + rotationYaw - getRotatedYaw(rotation), pitch) */
-        const Nbt *rot = nbt_get(tag, "Rotation");
-        float yaw = rot && rot->type == TAG_LIST && rot->count >= 1 ? (float)rot->children[0]->v.d : 0.0f;
-        float pitch = rot && rot->type == TAG_LIST && rot->count >= 2 ? (float)rot->children[1]->v.d : 0.0f;
-        float wy = wrap_degrees(yaw);
-        float my = ps->mirror == MIRROR_LEFT_RIGHT ? -wy : ps->mirror == MIRROR_FRONT_BACK ? 180.0f - wy : wy;
-        float ry = wy + (ps->rotation == ROT_CW180 ? 180.0f : ps->rotation == ROT_CCW90 ? 270.0f : ps->rotation == ROT_CW90 ? 90.0f : 0.0f);
-        Nbt *nr = nbt_new(TAG_LIST, "Rotation");
-        nr->list_type = TAG_FLOAT;
-        nbt_add(nr, nbt_num(TAG_FLOAT, (double)(my + yaw - ry)));
-        nbt_add(nr, nbt_num(TAG_FLOAT, (double)pitch));
-        nbt_add(tag, nr);
-        gw_spawn_entity_nbt(w, tag);
+        int64_t most, least;
+        tpl_random_uuid(&most, &least);
+        nbt_set_int(tag, TAG_LONG, "UUIDMost", most);
+        nbt_set_int(tag, TAG_LONG, "UUIDLeast", least);
+        const char *id = nbt_string(tag, "id", "");
+        if (!strncmp(id, "minecraft:", 10)) id += 10;
+        if (!strcmp(id, "leash_knot")) { nbt_free(tag); return; }
+        float f;
+        if (!strcmp(id, "item_frame") || !strcmp(id, "painting")) {
+            /* readEntityFromNBT: updateFacingWithBoundingBox(byHorizontalIndex(Facing)) sets rotationYaw = index * 90 */
+            int h = (int)(int8_t)nbt_int(tag, "Facing", 0) % 4;
+            if (h < 0) h = -h;
+            float ry0 = (float)(h * 90);
+            float wy = wrap_degrees(ry0);
+            static const float HANG_ADD[4] = {0.0f, 270.0f, 180.0f, 90.0f};   /* NONE, CW90, CW180, CCW90 */
+            /* Mirror.toRotation(facing): CLOCKWISE_180 for LEFT_RIGHT on the z axis (north / south) and FRONT_BACK
+             * on the x axis (west / east) */
+            int mrot = (ps->mirror == MIRROR_LEFT_RIGHT && (h == 0 || h == 2)) ||
+                       (ps->mirror == MIRROR_FRONT_BACK && (h == 1 || h == 3)) ? ROT_CW180 : ROT_NONE;
+            h = hfacing_rotate(h, mrot);
+            float my = wy + HANG_ADD[mrot];
+            h = hfacing_rotate(h, ps->rotation);
+            float rr = wy + HANG_ADD[ps->rotation];
+            f = my + (ry0 - rr);
+            nbt_set_int(tag, TAG_BYTE, "Facing", h);
+            nbt_set_int(tag, TAG_INT, "TileX", mh_floor(vx));   /* EntityHanging.setPosition: new BlockPos(x, y, z) */
+            nbt_set_int(tag, TAG_INT, "TileY", mh_floor(vy));
+            nbt_set_int(tag, TAG_INT, "TileZ", mh_floor(vz));
+        } else {
+            /* Entity.readFromNBT: setRotation(Rotation[0], Rotation[1]) keeps yaw % 360 */
+            const Nbt *rot = nbt_get(tag, "Rotation");
+            float yaw = rot && rot->type == TAG_LIST && rot->count >= 1 ? (float)rot->children[0]->v.d : 0.0f;
+            float r0 = fmodf(yaw, 360.0f);
+            float wy = wrap_degrees(r0);
+            float my = ps->mirror == MIRROR_LEFT_RIGHT ? -wy : ps->mirror == MIRROR_FRONT_BACK ? 180.0f - wy : wy;
+            float ry = wy + (ps->rotation == ROT_CW180 ? 180.0f : ps->rotation == ROT_CCW90 ? 270.0f : ps->rotation == ROT_CW90 ? 90.0f : 0.0f);
+            f = my + (r0 - ry);
+        }
+        gw_spawn_template_entity(w, tag, f);
     }
 }
 
@@ -1012,8 +1071,10 @@ static void template_place(W *w, const Template *t, int x, int y, int z, const P
         }
     }
     /* the second pass: notifyNeighborsRespectDebug(pos, block, false) at every template block in the box but the
-     * replaced block's - with no integrity draw and structure blocks included - once all are placed. A mansion
-     * room's mushrooms come off here when the room is too bright for them (BlockBush.checkAndDropBlock). */
+     * replaced block's - with no integrity draw and structure blocks included - once all are placed, and
+     * TileEntity.markDirty where the block came with tile entity data and a tile entity stands there. A mansion
+     * room's mushrooms come off here when the room is too bright for them (BlockBush.checkAndDropBlock). Then the
+     * entities. */
     if (gw_notify_neighbors_fn)
         for (int i = 0; i < t->count; i++) {
             const TplBlock *b = &t->blocks[i];
@@ -1024,6 +1085,7 @@ static void template_place(W *w, const Template *t, int x, int y, int z, const P
             tx += x; ty += y; tz += z;
             if (ps->has_bb && !sbb_inside(&ps->bb, tx, ty, tz)) continue;
             gw_notify_neighbors_fn(w, tx, ty, tz, id);
+            if (b->te && gw_tile_mark_dirty_fn) gw_tile_mark_dirty_fn(w, tx, ty, tz);   /* [blocks] */
         }
     if (!ps->ignore_entities) template_add_entities(w, t, x, y, z, ps);
 }
@@ -1147,10 +1209,6 @@ static uint16_t tpl_state_from_nbt(const Nbt *entry) {
     return LEG(id, meta);
 }
 
-#define MAX_TEMPLATES 256
-static Template templates[MAX_TEMPLATES];
-static int template_count;
-
 /* Template.read: size, palette, blocks (with the DATA structure block markers) and entities of a template compound */
 static void template_parse(Template *t, const Nbt *root) {
     const Nbt *size = nbt_get(root, "size");
@@ -1242,33 +1300,171 @@ int gen_template_place_nbt(World *w, const Nbt *root, int x, int y, int z, int m
     return 1;
 }
 
-static Template *template_get(const char *name) {
-    for (int i = 0; i < template_count; i++)
-        if (!strcmp(templates[i].name, name)) return &templates[i];
-    if (template_count >= MAX_TEMPLATES) return NULL;
-    Template *t = &templates[template_count++];
-    memset(t, 0, sizeof *t);
-    snprintf(t->name, sizeof t->name, "%s", name);
+/* ================================================================== TemplateManager
+ * One per save, like SaveHandler.getStructureTemplateManager (every dimension of a save shares it), and shared with
+ * the structure blocks (structure_block.c, through gen_templates_*): a template saved by a structure block is what
+ * the generator places from then on, and one the generator cached is what a structure block loads. The map is keyed
+ * by the resource path alone, as vanilla's is. Entries are never moved (the generator holds a Template while it
+ * places it) and live until another save is bound. Server thread only. */
+typedef struct {
     char path[160];
-    snprintf(path, sizeof path, "structures/%s.nbt", name);
-    size_t len = 0;
-    uint8_t *gz = assets_load("minecraft", path, &len);
-    if (!gz) return t;
+    Nbt *root;              /* the fixed compound (an empty Template's when nothing could be read) */
+    Template t;             /* Template.read of root; t.loaded is 0 for the empty stand-in */
+} TmEntry;
+static TmEntry **tm_entries;
+static int tm_count;
+static char tm_dir[1100];
+
+static void tm_bind(W *w) {
+    if (!w || !strcmp(tm_dir, w->dir)) return;      /* no world (tests, /locate without one): the current save */
+    for (int i = 0; i < tm_count; i++) {
+        template_release(&tm_entries[i]->t);
+        nbt_free(tm_entries[i]->root);
+        free(tm_entries[i]);
+    }
+    free(tm_entries);
+    tm_entries = NULL;
+    tm_count = 0;
+    snprintf(tm_dir, sizeof tm_dir, "%s", w->dir);
+}
+
+/* ResourceLocation(name): "namespace:path", minecraft when there is no namespace; both lower-cased */
+static void tm_location(const char *name, char *ns, size_t nn, char *path, size_t pn) {
+    const char *colon = strchr(name, ':');
+    if (colon && colon - name > 1) snprintf(ns, nn, "%.*s", (int)(colon - name), name);
+    else snprintf(ns, nn, "minecraft");
+    snprintf(path, pn, "%s", colon ? colon + 1 : name);
+    for (char *p = ns; *p; p++) *p = (char)tolower((unsigned char)*p);
+    for (char *p = path; *p; p++) *p = (char)tolower((unsigned char)*p);
+}
+
+static TmEntry *tm_find(const char *path) {
+    for (int i = 0; i < tm_count; i++) if (!strcmp(tm_entries[i]->path, path)) return tm_entries[i];
+    return NULL;
+}
+
+static TmEntry *tm_store(const char *path, Nbt *root, int parse) {
+    TmEntry *e = tm_find(path);
+    if (!e) {
+        tm_entries = xrealloc(tm_entries, sizeof *tm_entries * (size_t)(tm_count + 1));
+        e = tm_entries[tm_count++] = xcalloc(1, sizeof *e);
+        snprintf(e->path, sizeof e->path, "%s", path);
+    } else {
+        template_release(&e->t);
+        if (e->root != root) nbt_free(e->root);
+    }
+    e->root = root;
+    snprintf(e->t.name, sizeof e->t.name, "%s", path);
+    if (parse) template_parse(&e->t, root);
+    return e;
+}
+
+/* Template.writeToNBT of a new Template() */
+static Nbt *tm_empty_root(void) {
+    Nbt *t = nbt_new(TAG_COMPOUND, "");
+    const char *lists[3] = {"palette", "blocks", "entities"};
+    for (int i = 0; i < 3; i++) {
+        Nbt *l = nbt_new(TAG_LIST, lists[i]);
+        l->list_type = TAG_COMPOUND;
+        nbt_add(t, l);
+    }
+    Nbt *size = nbt_new(TAG_LIST, "size");
+    size->list_type = TAG_INT;
+    for (int i = 0; i < 3; i++) nbt_add(size, nbt_new(TAG_INT, NULL));
+    nbt_add(t, size);
+    nbt_set_string(t, "author", "?");
+    nbt_set_int(t, TAG_INT, "DataVersion", 1343);
+    return t;
+}
+
+/* TemplateManager.readTemplateFromStream: CompressedStreamTools.readCompressed, DataVersion 500 when there is no
+ * numeric one, then fixer.process(FixTypes.STRUCTURE); a read or fixer exception makes the read fail (NULL) */
+static Nbt *tm_read_gzip(const uint8_t *gz, size_t len) {
     size_t rawlen = 0;
     uint8_t *raw = gzip_decompress(gz, len, &rawlen);
-    free(gz);
-    if (!raw) return t;
+    if (!raw) return NULL;
     Nbt *root = nbt_parse(raw, rawlen);
     free(raw);
-    if (!root) return t;
-    /* TemplateManager.readTemplateFromStream: DataVersion 500 when there is no numeric one, then
-     * fixer.process(FixTypes.STRUCTURE) (old tile entity / entity ids in the jar's templates); a fixer exception makes
-     * readTemplate fail */
+    if (!root) return NULL;
     const Nbt *dv = nbt_get(root, "DataVersion");
     if (!dv || dv->type < TAG_BYTE || dv->type > TAG_DOUBLE) nbt_set_int(root, TAG_INT, "DataVersion", 500);
-    if (datafix_process(DF_STRUCTURE, root)) template_parse(t, root);
-    nbt_free(root);
-    return t;
+    if (!datafix_process(DF_STRUCTURE, root)) { nbt_free(root); return NULL; }
+    return root;
+}
+
+/* TemplateManager.readTemplateFromJar: /assets/<namespace>/structures/<path>.nbt on the class path */
+static Nbt *tm_read_jar(const char *ns, const char *path) {
+    char res[200];
+    snprintf(res, sizeof res, "structures/%s.nbt", path);
+    size_t len = 0;
+    uint8_t *gz = assets_load(ns, res, &len);
+    if (!gz) return NULL;
+    Nbt *root = tm_read_gzip(gz, len);
+    free(gz);
+    return root;
+}
+
+/* TemplateManager.get(server, id): the cached template, else readTemplate - <world>/structures/<path>.nbt when that
+ * file exists (and nothing else if it cannot be read), the jar otherwise - or, with a null server (the end city and
+ * mansion pieces pass one), readTemplateFromJar only. Nothing is cached when the read fails. */
+static TmEntry *tm_get(W *w, const char *name, int server) {
+    tm_bind(w);
+    char ns[64], path[160];
+    tm_location(name, ns, sizeof ns, path, sizeof path);
+    TmEntry *e = tm_find(path);
+    if (e) return e;
+    Nbt *root = NULL;
+    char file[1400];
+    file[0] = 0;
+    if (server && w && w->dir[0]) snprintf(file, sizeof file, "%s/structures/%s.nbt", w->dir, path);
+    if (file[0] && file_exists(file)) {
+        size_t len = 0;
+        uint8_t *gz = file_read(file, &len);
+        if (gz) { root = tm_read_gzip(gz, len); free(gz); }
+        if (!root) return NULL;
+    } else {
+        root = tm_read_jar(ns, path);
+    }
+    /* r4: the numbers in it (an item's enchantments, a mob's effects) are the world's: to the engine's (world.c) */
+    if (root) world_regids_template_translate(w, root, 0);
+    return root ? tm_store(path, root, 1) : NULL;
+}
+
+/* TemplateManager.getTemplate: get, or a new empty Template stored under the path */
+static Template *template_get(W *w, const char *name, int server) {
+    TmEntry *e = tm_get(w, name, server);
+    if (!e) {
+        char ns[64], path[160];
+        tm_location(name, ns, sizeof ns, path, sizeof path);
+        e = tm_store(path, tm_empty_root(), 0);
+    }
+    return &e->t;
+}
+
+const Nbt *gen_templates_get(World *w, const char *name) {
+    TmEntry *e = tm_get(w, name, 1);
+    return e ? e->root : NULL;
+}
+
+void gen_templates_put(World *w, const char *name, Nbt *root) {
+    tm_bind(w);
+    char ns[64], path[160];
+    tm_location(name, ns, sizeof ns, path, sizeof path);
+    tm_store(path, root, 1);
+}
+
+void gen_templates_remove(World *w, const char *name) {
+    tm_bind(w);
+    char ns[64], path[160];
+    tm_location(name, ns, sizeof ns, path, sizeof path);
+    for (int i = 0; i < tm_count; i++) {
+        if (strcmp(tm_entries[i]->path, path)) continue;
+        template_release(&tm_entries[i]->t);
+        nbt_free(tm_entries[i]->root);
+        free(tm_entries[i]);
+        tm_entries[i] = tm_entries[--tm_count];
+        return;
+    }
 }
 
 /* ================================================================== family interfaces */
@@ -1342,7 +1538,7 @@ static void start_generate(SCtx *c, Start *s, JRandom *rand, const SBB *clip) {
 }
 
 /* ================================================================== MapGenStructure */
-static const int VILLAGE_BIOMES[] = {BIOME_PLAINS, BIOME_DESERT, BIOME_SAVANNA, BIOME_TAIGA};
+/* MapGenVillage.VILLAGE_SPAWN_BIOMES (plains, desert, savanna, taiga) is gen_biome.c's biome_manager_village_list */
 static const int TEMPLE_BIOMES[] = {BIOME_DESERT, BIOME_DESERT_HILLS, BIOME_JUNGLE, BIOME_JUNGLE_HILLS, BIOME_SWAMPLAND, BIOME_ICE_PLAINS, BIOME_COLD_TAIGA};
 static const int MONUMENT_WATER_BIOMES[] = {BIOME_OCEAN, BIOME_DEEP_OCEAN, BIOME_RIVER, BIOME_FROZEN_OCEAN, BIOME_FROZEN_RIVER};
 static const int MONUMENT_SPAWN_BIOMES[] = {BIOME_DEEP_OCEAN};
@@ -1370,13 +1566,16 @@ static void stronghold_positions(SCtx *c) {
         m->sh_cz[n] = s->cz;
         n++;
     }
-    static int allowed[256];
-    static int nallowed = -1;
-    if (nallowed < 0) {
-        nallowed = 0;
-        for (int i = 0; i < 256; i++)
-            if (gen_biomes[i].valid && gen_biomes[i].base_height > 0.0f) allowed[nallowed++] = i;
-    }
+    /* MapGenStronghold.generatePositions as Forge has it: every biome of Biome.REGISTRY above sea level that
+     * BiomeManager.strongHoldBiomesBlackList does not hold, then the strongHoldBiomes a mod added */
+    int allowed[256];
+    int nallowed = 0;
+    for (int i = 0; i < 256; i++)
+        if (gen_biomes[i].valid && gen_biomes[i].base_height > 0.0f && biome_manager_stronghold_allowed(i) != 0)
+            allowed[nallowed++] = i;
+    for (int i = 0; i < 256; i++)
+        if (gen_biomes[i].valid && !(gen_biomes[i].base_height > 0.0f) && biome_manager_stronghold_allowed(i) > 0)
+            allowed[nallowed++] = i;
     JRandom r;
     jr_seed(&r, c->g->seed);
     double d = gr_double(&r) * M_PI * 2.0;
@@ -1433,7 +1632,11 @@ static int can_spawn(SCtx *c, int cx, int cz) {
         if (cx != gx) return 0;
         gz += gr_int(&r, m->distance - 8);
         if (cz != gz) return 0;
-        return biomes_viable(c->g, cx * 16 + 8, cz * 16 + 8, 0, VILLAGE_BIOMES, 4);
+        {
+            /* MapGenVillage.VILLAGE_SPAWN_BIOMES, with BiomeManager.addVillageBiome / removeVillageBiome's changes */
+            int vb[128], nvb = biome_manager_village_list(vb, 128);
+            return biomes_viable(c->g, cx * 16 + 8, cz * 16 + 8, 0, vb, nvb);
+        }
     }
     case ST_TEMPLE: {
         int x = cx, z = cz;
@@ -1545,6 +1748,7 @@ static Start *create_start(SCtx *c, int cx, int cz) {
 static void mapgen_structure_generate(SCtx *c, int cx, int cz) {
     MapGenS *m = c->m;
     const int range = 8;
+    m->world_set = 1;               /* MapGenBase.generate: this.world = worldIn */
     sd_init(c);                     /* recursiveGenerate: initializeStructureData(world) (touches no Random) */
     jr_seed(&m->rand, c->g->seed);
     int64_t l1 = gr_long(&m->rand);
@@ -1641,6 +1845,9 @@ void structs_init(ChunkGenerator *g) {
         sg->gens[ST_TEMPLE].enabled = st->useTemples;
         sg->gens[ST_MONUMENT].enabled = st->useMonuments;
         sg->gens[ST_MANSION].enabled = st->useMansions;
+        /* ChunkGeneratorOverworld builds all six MapGenStructures whatever the settings say; useVillages etc. only
+         * decide whether they generate (getNearestStructurePos / isInsideStructure check mapFeaturesEnabled only) */
+        for (int i = ST_MINESHAFT; i <= ST_MANSION; i++) sg->gens[i].exists = 1;
         static const int order[] = {ST_MINESHAFT, ST_VILLAGE, ST_STRONGHOLD, ST_TEMPLE, ST_MONUMENT, ST_MANSION};
         memcpy(sg->order, order, sizeof order);
         sg->norder = 6;
@@ -1652,6 +1859,8 @@ void structs_init(ChunkGenerator *g) {
         sg->gens[ST_MINESHAFT].enabled = mi;
         sg->gens[ST_STRONGHOLD].enabled = s;
         sg->gens[ST_MONUMENT].enabled = mo;
+        /* ChunkGeneratorFlat puts a MapGenStructure in structureGenerators only when generateStructures is set */
+        for (int i = ST_MINESHAFT; i <= ST_MONUMENT; i++) sg->gens[i].exists = sg->gens[i].enabled && g->map_features;
         /* ChunkGeneratorFlat.structureGenerators is a HashMap: iteration order Monument, Temple, Village,
          * Mineshaft, Stronghold */
         static const int order[] = {ST_MONUMENT, ST_TEMPLE, ST_VILLAGE, ST_MINESHAFT, ST_STRONGHOLD};
@@ -1674,11 +1883,11 @@ void structs_init(ChunkGenerator *g) {
         if (flat_structure_param(g, "oceanmonument", "spacing", buf, sizeof buf)) m->spacing = param_int(buf, 32, 1);
         if (flat_structure_param(g, "oceanmonument", "separation", buf, sizeof buf)) m->separation = param_int(buf, 5, 1);
     } else if (g->kind == GEN_HELL) {
-        sg->gens[ST_FORTRESS].enabled = 1;
+        sg->gens[ST_FORTRESS].enabled = sg->gens[ST_FORTRESS].exists = 1;
         sg->order[0] = ST_FORTRESS;
         sg->norder = 1;
     } else if (g->kind == GEN_END) {
-        sg->gens[ST_ENDCITY].enabled = 1;
+        sg->gens[ST_ENDCITY].enabled = sg->gens[ST_ENDCITY].exists = 1;
         sg->order[0] = ST_ENDCITY;
         sg->norder = 1;
     }
@@ -1813,8 +2022,9 @@ static int find_nearest_by_spacing(SCtx *c, int x, int z, int spacing, int separ
     return found;
 }
 
-/* MapGenMineshaft / MapGenNetherBridge.getNearestStructurePos: a plain outward chunk scan (1000 rings) */
-static int find_nearest_by_chunk(SCtx *c, int x, int z, int seed_rand, int *out_x, int *out_z) {
+/* MapGenMineshaft / MapGenNetherBridge.getNearestStructurePos: a plain outward chunk scan (1000 rings); with
+ * findUnexplored a candidate whose chunk World.isChunkGeneratedAt is passed over */
+static int find_nearest_by_chunk(SCtx *c, int x, int z, int seed_rand, const FindOpts *o, int *out_x, int *out_z) {
     int n2 = x >> 4, n3 = z >> 4;
     for (int i = 0; i <= 1000; i++)
         for (int j = -i; j <= i; j++) {
@@ -1827,22 +2037,51 @@ static int find_nearest_by_chunk(SCtx *c, int x, int z, int seed_rand, int *out_
                     jr_seed(&c->m->rand, (int64_t)(n4 ^ n5) ^ c->g->seed);
                     (void)gr_next(&c->m->rand);
                 }
-                if (can_spawn(c, n4, n5)) { *out_x = (n4 << 4) + 8; *out_z = (n5 << 4) + 8; return 1; }
+                if (!can_spawn(c, n4, n5)) continue;
+                if (o && o->unexplored && o->generated && o->generated(c->w, n4, n5)) continue;
+                *out_x = (n4 << 4) + 8; *out_z = (n5 << 4) + 8;
+                return 1;
             }
         }
     return 0;
 }
 
-static int find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z, const FindOpts *o, int *out_x, int *out_z) {
+/* The IChunkGenerator's MapGenStructure for a lookup by name (getNearestStructurePos, isInsideStructure): NULL when
+ * the generator has none. ChunkGeneratorOverworld answers only with mapFeaturesEnabled, but then for every type
+ * whatever its use* setting; ChunkGeneratorFlat only for the structures its preset names, and only with structures
+ * on; the Nether and the End always, for their one type. */
+static MapGenS *lookup_gen(ChunkGenerator *g, const char *name, int *type_out) {
     StructGen *sg = g ? g->structs : NULL;
-    if (!sg || !name || !out_x || !out_z) return 0;
-    if (g->kind == GEN_OVERWORLD && !g->map_features) return 0;   /* ChunkGeneratorOverworld.mapFeaturesEnabled */
+    if (!sg || !name) return NULL;
+    if (g->kind == GEN_OVERWORLD && !g->map_features) return NULL;   /* ChunkGeneratorOverworld.mapFeaturesEnabled */
     int type = struct_type_by_name(name);
-    if (type < 0) return 0;
-    MapGenS *m = &sg->gens[type];
-    if (!m->enabled) return 0;
+    if (type < 0 || !sg->gens[type].exists) return NULL;
+    if (type_out) *type_out = type;
+    return &sg->gens[type];
+}
+
+/* 1 found, 0 none, -1 where vanilla's lookup throws: MapGenStronghold.generatePositions and
+ * MapGenNetherBridge.canSpawnStructureAtCoords read this.world, which is still null for a structure the generator
+ * never generated (useStrongholds false; a Nether with structures off before any of its chunks was read from disk).
+ * CommandLocate then reports commands.generic.exception, and ItemEnderEye's server half stops there. */
+static int find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z, const FindOpts *o, int *out_x, int *out_z) {
+    int type = -1;
+    MapGenS *m = lookup_gen(g, name, &type);
+    if (!m || !out_x || !out_z) return 0;
     if (st_modded(g, w, type))
         return st_modded_op(w, type, 2, NULL, 0, 0, x, 64, z, o && o->unexplored, out_x, out_z);
+    switch (type) {     /* the getNearestStructurePos overrides that begin with this.world = worldIn */
+    case ST_VILLAGE: case ST_TEMPLE: case ST_MONUMENT: case ST_MANSION: case ST_ENDCITY:
+        m->world_set = 1;
+        break;
+    case ST_STRONGHOLD:
+        if (!m->sh_ran && !m->world_set) return -1;
+        break;
+    case ST_FORTRESS:
+        if (!m->world_set) return -1;
+        break;
+    default: break;
+    }
     SCtx c = {g, w, m};
     switch (type) {
     case ST_STRONGHOLD: {
@@ -1862,8 +2101,8 @@ static int find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z,
         *out_z = (m->sh_cz[best] << 4) + 8;
         return 1;
     }
-    case ST_MINESHAFT: return find_nearest_by_chunk(&c, x, z, 1, out_x, out_z);
-    case ST_FORTRESS: return find_nearest_by_chunk(&c, x, z, 0, out_x, out_z);
+    case ST_MINESHAFT: return find_nearest_by_chunk(&c, x, z, 1, o, out_x, out_z);
+    case ST_FORTRESS: return find_nearest_by_chunk(&c, x, z, 0, o, out_x, out_z);
     case ST_VILLAGE: return find_nearest_by_spacing(&c, x, z, m->distance, 8, 10387312, 0, o, out_x, out_z);
     case ST_TEMPLE: return find_nearest_by_spacing(&c, x, z, m->temple_distance, 8, 14357617, 0, o, out_x, out_z);
     case ST_MONUMENT: return find_nearest_by_spacing(&c, x, z, m->spacing, m->separation, 10387313, 1, o, out_x, out_z);
@@ -1877,52 +2116,54 @@ int structs_find_nearest(ChunkGenerator *g, W *w, const char *name, int x, int z
     return find_nearest(g, w, name, x, z, NULL, out_x, out_z);
 }
 
-/* MapGenStructure.getStructureAt: the loaded start whose bounding box contains the position. This is a lookup over
- * the starts already in the structure map - unlike getNearestStructurePos, which scans outwards over chunk
- * coordinates and is what /locate and the eye of ender use. getPossibleCreatures needs THIS one. */
-static Start *start_at(ChunkGenerator *g, W *w, int type, int x, int y, int z) {
-    StructGen *sg = g ? g->structs : NULL;
-    if (!sg) return NULL;
-    MapGenS *m = &sg->gens[type];
-    if (!m->enabled) return NULL;
-    SCtx c = {g, w, m};
-    sd_init(&c);
+/* MapGenStructure.getStructureAt: the first start in the structure map whose box and one of whose components contain
+ * the position. A lookup over the starts already in the map - unlike getNearestStructurePos, which scans outwards
+ * over chunk coordinates and is what /locate and the eye of ender use. It does not initializeStructureData. */
+static Start *structure_at(MapGenS *m, int x, int y, int z) {
     LMapIter it = lmap_iter(&m->map);
     for (Start *s; (s = lmap_next(&it));) {
-        if (!s->sizeable) continue;
-        if (x < s->bb.x0 || x > s->bb.x1 || y < s->bb.y0 || y > s->bb.y1 || z < s->bb.z0 || z > s->bb.z1) continue;
-        return s;   /* StructureBoundingBox.isVecInside */
+        if (!s->sizeable || !sbb_inside(&s->bb, x, y, z)) continue;
+        for (int i = 0; i < s->pieces.count; i++)
+            if (sbb_inside(&s->pieces.items[i]->bb, x, y, z)) return s;
     }
     return NULL;
 }
 
-int structs_position_in_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
-    int type = struct_type_by_name(name);
-    if (type >= 0 && g && g->structs && g->structs->gens[type].enabled && st_modded(g, w, type))
-        return st_modded_op(w, type, 4, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
-    return type >= 0 && start_at(g, w, type, x, y, z) != NULL;
-}
-
-/* MapGenStructure.isInsideStructure / getStructureAt: inside the start's box and inside one of its components */
-int structs_inside_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
-    int type = struct_type_by_name(name);
-    StructGen *sg = g ? g->structs : NULL;
-    if (type < 0 || !sg) return 0;
-    MapGenS *m = &sg->gens[type];
-    if (!m->enabled) return 0;
-    if (st_modded(g, w, type)) return st_modded_op(w, type, 3, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
+/* MapGenStructure.isPositionInStructure(world, pos): initializeStructureData(world), then any sizeable start whose
+ * own box contains the position (its components are not consulted) */
+static int position_in(ChunkGenerator *g, W *w, MapGenS *m, int x, int y, int z) {
     SCtx c = {g, w, m};
     sd_init(&c);
     LMapIter it = lmap_iter(&m->map);
-    for (Start *s; (s = lmap_next(&it));) {
-        if (!s->sizeable) continue;
-        if (x < s->bb.x0 || x > s->bb.x1 || y < s->bb.y0 || y > s->bb.y1 || z < s->bb.z0 || z > s->bb.z1) continue;
-        for (int i = 0; i < s->pieces.count; i++) {
-            const SBB *b = &s->pieces.items[i]->bb;
-            if (x >= b->x0 && x <= b->x1 && y >= b->y0 && y <= b->y1 && z >= b->z0 && z <= b->z1) return 1;
-        }
-    }
+    for (Start *s; (s = lmap_next(&it));)
+        if (s->sizeable && sbb_inside(&s->bb, x, y, z)) return 1;
     return 0;
+}
+
+/* MapGenStructure.isInsideStructure(pos): false while this.world is null, else initializeStructureData(this.world)
+ * and getStructureAt */
+static int inside_structure(ChunkGenerator *g, W *w, MapGenS *m, int x, int y, int z) {
+    if (!m->world_set) return 0;
+    SCtx c = {g, w, m};
+    sd_init(&c);
+    return structure_at(m, x, y, z) != NULL;
+}
+
+int structs_position_in_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
+    int type = struct_type_by_name(name);
+    StructGen *sg = g ? g->structs : NULL;
+    if (type < 0 || !sg || !sg->gens[type].exists) return 0;
+    if (st_modded(g, w, type)) return st_modded_op(w, type, 4, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
+    return position_in(g, w, &sg->gens[type], x, y, z);
+}
+
+/* IChunkGenerator.isInsideStructure (ChunkProviderServer.isInsideStructure; the advancements' location "feature") */
+int structs_inside_structure(ChunkGenerator *g, W *w, const char *name, int x, int y, int z) {
+    int type = -1;
+    MapGenS *m = lookup_gen(g, name, &type);
+    if (!m) return 0;
+    if (st_modded(g, w, type)) return st_modded_op(w, type, 3, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
+    return inside_structure(g, w, m, x, y, z);
 }
 
 
@@ -2333,8 +2574,9 @@ void gen_fossil(W *w, int64_t seed, int bx, int bz) {
     char name[64], name_coal[64];
     snprintf(name, sizeof name, "fossils/fossil_%s", SPINES_SKULLS[idx]);
     snprintf(name_coal, sizeof name_coal, "fossils/fossil_%s_coal", SPINES_SKULLS[idx]);
-    Template *t = template_get(name);
-    Template *t2 = template_get(name_coal);
+    /* WorldGenFossils: templateManager.getTemplate(world.getMinecraftServer(), ...) - the save's own first */
+    Template *t = template_get(w, name, 1);
+    Template *t2 = template_get(w, name_coal, 1);
     if (!t || !t->loaded || !t2) return; /* structure templates unavailable (no game jar) */
     Placement ps = placement_default();
     ps.rotation = rotation;
@@ -4870,11 +5112,35 @@ static int village_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
 enum { PK_TP_DESERT = 200, PK_TP_JUNGLE = 201, PK_TP_SWAMP = 202, PK_TP_IGLOO = 203 };
 
 /* MapGenScatteredFeature.isSwampHut: the scattered feature at this position whose first component is a SwampHut */
+/* MapGenScatteredFeature.isSwampHut: getStructureAt, and the start's first component is a SwampHut */
 int structs_is_swamp_hut(ChunkGenerator *g, W *w, int x, int y, int z) {
-    if (g && g->structs && g->structs->gens[ST_TEMPLE].enabled && st_modded(g, w, ST_TEMPLE))
-        return st_modded_op(w, ST_TEMPLE, 5, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
-    Start *s = start_at(g, w, ST_TEMPLE, x, y, z);
+    StructGen *sg = g ? g->structs : NULL;
+    if (!sg || !sg->gens[ST_TEMPLE].exists) return 0;
+    if (st_modded(g, w, ST_TEMPLE)) return st_modded_op(w, ST_TEMPLE, 5, NULL, x >> 4, z >> 4, x, y, z, 0, NULL, NULL);
+    Start *s = structure_at(&sg->gens[ST_TEMPLE], x, y, z);
     return s && s->pieces.count > 0 && s->pieces.items[0]->kind == PK_TP_SWAMP;
+}
+
+/* The structure half of IChunkGenerator.getPossibleCreatures for EnumCreatureType.MONSTER: which list replaces the
+ * biome's. ChunkGeneratorOverworld (with mapFeaturesEnabled): a swamp hut's witches (isSwampHut, whatever useTemples
+ * says), then with useMonuments an ocean monument's guardians (isPositionInStructure). ChunkGeneratorHell: a
+ * fortress's list inside a fortress component (isInsideStructure), or inside the fortress's box
+ * (isPositionInStructure) over nether brick. The flat, End and debug generators only ever use the biome's. */
+int structs_possible_creatures(ChunkGenerator *g, W *w, int x, int y, int z) {
+    StructGen *sg = g ? g->structs : NULL;
+    if (!sg) return STRUCT_MOBS_NONE;
+    if (g->kind == GEN_OVERWORLD) {
+        if (!g->map_features) return STRUCT_MOBS_NONE;
+        if (structs_is_swamp_hut(g, w, x, y, z)) return STRUCT_MOBS_SWAMP_HUT;
+        if (g->settings.useMonuments && structs_position_in_structure(g, w, "Monument", x, y, z)) return STRUCT_MOBS_MONUMENT;
+        return STRUCT_MOBS_NONE;
+    }
+    if (g->kind == GEN_HELL) {
+        if (structs_inside_structure(g, w, "Fortress", x, y, z)) return STRUCT_MOBS_FORTRESS;
+        if (structs_position_in_structure(g, w, "Fortress", x, y, z) && w && LEG_ID(gw_get(w, x, y - 1, z)) == B_NETHER_BRICK)
+            return STRUCT_MOBS_FORTRESS;
+    }
+    return STRUCT_MOBS_NONE;
 }
 /* Feature fields */
 #define TP_HPOS(p) ((p)->v[0])
@@ -5343,11 +5609,11 @@ static int tp_igloo(SCtx *c, Piece *p, JRandom *rand, const SBB *clip) {
     /* setBoundingBox(piece box) is discarded: Template.addBlocksToWorldChunk calls setBoundingBoxFromChunk() with a
      * null chunk, which sets the bounding box to null for this and every later use of these settings. */
     ps.has_bb = 0;
-    Template *top = template_get("igloo/igloo_top");
+    Template *top = template_get(w, "igloo/igloo_top", 1);     /* getTemplate(world.getMinecraftServer(), ...) */
     template_place(w, top, bx, by, bz, &ps, 2);
     if (gr_double(rand) < 0.5) {
-        Template *mid = template_get("igloo/igloo_middle");
-        Template *bot = template_get("igloo/igloo_bottom");
+        Template *mid = template_get(w, "igloo/igloo_middle", 1);
+        Template *bot = template_get(w, "igloo/igloo_bottom", 1);
         int n = gr_int(rand, 8) + 4;
         int ax, ay, az, qx, qy, qz;
         tpl_transform(1, 2, 1, ps.mirror, ps.rotation, &qx, &qy, &qz);
@@ -5417,7 +5683,7 @@ static Piece *ec_template_new(int name, int64_t x, int64_t y, int64_t z, int rot
     p->tpl_y = y;
     p->tpl_z = z;
     /* setBoundingBoxFromTemplate (mirror is always NONE for end city pieces) */
-    Template *t = template_get(EC_NAMES[name]);
+    Template *t = template_get(NULL, EC_NAMES[name], 0);   /* getTemplate(null, ...): the cache, else the jar */
     int sx = 0, sy = 0, sz = 0;
     if (t) tpl_transformed_size(t, rot, &sx, &sy, &sz);
     SBB b = sbb(0, 0, 0, sx, sy - 1, sz);
@@ -5647,7 +5913,7 @@ static int endcity_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
     (void)s;
     if (p->kind != PK_EC_TEMPLATE) return 1;
     /* StructureComponentTemplate.addComponentParts */
-    Template *t = template_get(EC_NAMES[EC_NAME(p)]);
+    Template *t = template_get(c->w, EC_NAMES[EC_NAME(p)], 0);
     Placement ps = placement_default();
     ps.ignore_entities = 1;
     ps.replaced_block = EC_OW(p) ? -1 : B_AIR; /* OVERWRITE: none; INSERT: Blocks.AIR */
@@ -7283,7 +7549,7 @@ static void wm_add_template(PieceList *list, const char *name, WmPos pos, int ro
     piece_set_facing(p, F_NORTH); /* StructureComponentTemplate.setup */
     char path[128];
     snprintf(path, sizeof path, "mansion/%s", name);
-    Template *t = template_get(path);
+    Template *t = template_get(NULL, path, 0);   /* WoodlandMansionPieces: getTemplate(null, ...) */
     /* setBoundingBoxFromTemplate */
     int sx = 0, sy = 0, sz = 0;
     if (t) tpl_transformed_size(t, rot, &sx, &sy, &sz);
@@ -7730,7 +7996,7 @@ static int mansion_parts(SCtx *c, Start *s, Piece *p, JRandom *rand, const SBB *
     W *w = c->w;
     char path[128];
     snprintf(path, sizeof path, "mansion/%s", (const char *)p->extra);
-    Template *t = template_get(path);
+    Template *t = template_get(c->w, path, 0);   /* WoodlandMansionPieces: getTemplate(null, ...) */
     int rot = p->v[0], mirror = p->v[1];
     Placement ps = placement_default();
     ps.ignore_entities = 1;

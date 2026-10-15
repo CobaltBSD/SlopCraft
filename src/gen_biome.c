@@ -14,6 +14,10 @@
 
 GenBiome gen_biomes[256];
 static int biomes_ready;
+/* the Forge mods' biomes (gen_biome_register_mod): what the client and the weather read of them */
+typedef struct { int set; char name[64], reg[96]; float temperature, rainfall; int water, grass, foliage; uint8_t snow, rain; } ModBiome;
+static ModBiome g_mod_biomes[256];
+static int g_bm_ocean[64], g_bm_ocean_n;
 static NoisePerlin temperature_noise, grass_color_noise;
 
 enum { HILLS_NORMAL, HILLS_EXTRA_TREES, HILLS_MUTATED };
@@ -173,6 +177,169 @@ void gen_biomes_init(void) {
         if (gen_biomes[i].valid && gen_biomes[i].mutation_base >= 0) gen_biomes[gen_biomes[i].mutation_base].mutation = (int16_t)i;
 }
 
+/* Biome.MUTATION_TO_BASE_ID_MAP.getByValue: the last mutation registered for a base wins - vanilla's in id order,
+ * then the mods' (registered after them, under Forge too) */
+static void relink_mutations(void) {
+    for (int i = 0; i < 256; i++) gen_biomes[i].mutation = -1;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < 256; i++) {
+            GenBiome *b = &gen_biomes[i];
+            if (b->valid && b->lua == pass && b->mutation_base >= 0 && biome_valid(b->mutation_base))
+                gen_biomes[b->mutation_base].mutation = (int16_t)i;
+        }
+}
+
+/* ------------------------------------------------------------------ the Lua mods' biomes (gen_biome.h) */
+/* the vanilla class a mod's biome extends: its BiomeClass and subtype, and the vanilla biome of that class whose
+ * spawn lists (the class constructor's changes to Biome's) it starts from - 200 for Biome's own, which no switch in
+ * spawner.c names */
+static const struct { const char *name; BiomeClass cls; int subtype, spawn; } BASES[] = {
+    {"", BC_NONE, 0, 200}, {"biome", BC_NONE, 0, 200},
+    {"plains", BC_PLAINS, 0, 1}, {"sunflower_plains", BC_PLAINS, 1, 129}, {"desert", BC_DESERT, 0, 2},
+    {"hills", BC_HILLS, HILLS_NORMAL, 3}, {"extreme_hills", BC_HILLS, HILLS_NORMAL, 3},
+    {"hills_with_trees", BC_HILLS, HILLS_EXTRA_TREES, 34}, {"extreme_hills_with_trees", BC_HILLS, HILLS_EXTRA_TREES, 34},
+    {"forest", BC_FOREST, FOREST_NORMAL, 4}, {"flower_forest", BC_FOREST, FOREST_FLOWER, 132},
+    {"birch_forest", BC_FOREST, FOREST_BIRCH, 27}, {"roofed_forest", BC_FOREST, FOREST_ROOFED, 29},
+    {"taiga", BC_TAIGA, TAIGA_NORMAL, 5}, {"mega_taiga", BC_TAIGA, TAIGA_MEGA, 32},
+    {"mega_spruce_taiga", BC_TAIGA, TAIGA_MEGA_SPRUCE, 160}, {"swamp", BC_SWAMP, 0, 6}, {"river", BC_RIVER, 0, 7},
+    {"ocean", BC_OCEAN, 0, 0}, {"hell", BC_HELL, 0, 8}, {"end", BC_END, 0, 9}, {"snow", BC_SNOW, 0, 12},
+    {"ice_spikes", BC_SNOW, 1, 140}, {"mushroom_island", BC_MUSHROOM, 0, 14}, {"beach", BC_BEACH, 0, 16},
+    {"stone_beach", BC_STONE_BEACH, 0, 25}, {"jungle", BC_JUNGLE, 0, 21}, {"jungle_edge", BC_JUNGLE, 1, 23},
+    {"savanna", BC_SAVANNA, 0, 35}, {"mesa", BC_MESA, 0, 37}, {"mesa_forest", BC_MESA, 2, 38}, {"mesa_bryce", BC_MESA, 1, 165},
+    {"void", BC_VOID, 0, 127},
+};
+
+GenBiome *gen_biome_add(int id, const char *reg_name, const char *name, const char *base, int *spawn_base) {
+    gen_biomes_init();
+    if (id < 0 || id >= 256 || gen_biomes[id].valid || g_mod_biomes[id].set) return NULL;
+    for (size_t i = 0; i < sizeof BASES / sizeof BASES[0]; i++) {
+        if (strcmp(BASES[i].name, base ? base : "")) continue;
+        GenBiome *b = reg(id, reg_name, name, BASES[i].cls, BASES[i].subtype);
+        b->lua = 1;
+        b->grass_color = b->foliage_color = b->sky_color = -1;
+        if (spawn_base) *spawn_base = BASES[i].spawn;
+        return b;
+    }
+    return NULL;
+}
+
+void gen_biome_remove(int id) {
+    if (id < 0 || id >= 256 || !gen_biomes[id].lua) return;
+    memset(&gen_biomes[id], 0, sizeof gen_biomes[id]);
+    relink_mutations();
+}
+
+/* the mods' mutations are linked once they are all in (gen_biome_add's caller sets mutation_base) */
+void gen_biome_relink(void) { relink_mutations(); }
+
+/* ------------------------------------------------------------------ Forge's BiomeManager (gen_biome.h) */
+typedef struct { int biome, weight; } BMEntry;
+static BMEntry g_bm[BMT_COUNT][64];
+static int g_bm_n[BMT_COUNT], g_bm_modded[BMT_COUNT], g_bm_ready;
+/* the other lists: vanilla's entries are implied, these are the changes (a biome added, or removed: allow 0) */
+typedef struct { int biome, allow; } BMChange;
+static BMChange g_bm_spawn[64], g_bm_village[64], g_bm_stronghold[64];
+static int g_bm_spawn_n, g_bm_village_n, g_bm_stronghold_n;
+
+static void bm_ready(void) {
+    if (g_bm_ready) return;
+    g_bm_ready = 1;
+    /* BiomeManager.setupBiomes */
+    static const BMEntry WARM[] = {{4, 10}, {29, 10}, {3, 10}, {1, 10}, {27, 10}, {6, 10}};
+    static const BMEntry COOL[] = {{4, 10}, {3, 10}, {5, 10}, {1, 10}};
+    static const BMEntry ICY[] = {{12, 30}, {30, 10}};
+    memcpy(g_bm[BMT_WARM], WARM, sizeof WARM); g_bm_n[BMT_WARM] = 6;
+    memcpy(g_bm[BMT_COOL], COOL, sizeof COOL); g_bm_n[BMT_COOL] = 4;
+    memcpy(g_bm[BMT_ICY], ICY, sizeof ICY); g_bm_n[BMT_ICY] = 2;
+    g_bm_n[BMT_DESERT] = 0;
+}
+
+void biome_manager_add(int type, int biome, int weight) {
+    bm_ready();
+    if (type < 0 || type >= BMT_COUNT || g_bm_n[type] >= 64) return;
+    g_bm[type][g_bm_n[type]].biome = biome;
+    g_bm[type][g_bm_n[type]++].weight = weight;
+    g_bm_modded[type] = 1;            /* TrackedList.add */
+}
+
+int biome_manager_remove(int type, int biome) {
+    bm_ready();
+    if (type < 0 || type >= BMT_COUNT) return 0;
+    for (int i = 0; i < g_bm_n[type]; i++) {
+        if (g_bm[type][i].biome != biome) continue;
+        memmove(&g_bm[type][i], &g_bm[type][i + 1], sizeof(BMEntry) * (size_t)(g_bm_n[type] - i - 1));
+        g_bm_n[type]--;
+        g_bm_modded[type] = 1;        /* TrackedList.remove */
+        return 1;
+    }
+    return 0;
+}
+
+int biome_manager_count(int type) { bm_ready(); return type >= 0 && type < BMT_COUNT ? g_bm_n[type] : 0; }
+int biome_manager_at(int type, int i, int *weight) {
+    bm_ready();
+    if (type < 0 || type >= BMT_COUNT || i < 0 || i >= g_bm_n[type]) return -1;
+    if (weight) *weight = g_bm[type][i].weight;
+    return g_bm[type][i].biome;
+}
+int biome_manager_modded(int type) { return type >= 0 && type < BMT_COUNT && g_bm_modded[type]; }
+
+static void change(BMChange *l, int *n, int biome, int allow) {
+    for (int i = 0; i < *n; i++) if (l[i].biome == biome) { l[i].allow = allow; return; }
+    if (*n < 64) { l[*n].biome = biome; l[(*n)++].allow = allow; }
+}
+static int changed(const BMChange *l, int n, int biome) {
+    for (int i = 0; i < n; i++) if (l[i].biome == biome) return l[i].allow;
+    return -1;
+}
+/* a vanilla list with the changes: removals out, additions after it in the order they were made */
+static int list_with(const int *vanilla, int nv, const BMChange *l, int n, int *out, int max) {
+    int k = 0;
+    for (int i = 0; i < nv && k < max; i++) if (changed(l, n, vanilla[i]) != 0) out[k++] = vanilla[i];
+    for (int i = 0; i < n && k < max; i++) {
+        int in = 0;
+        for (int j = 0; j < nv && !in; j++) in = vanilla[j] == l[i].biome;
+        if (l[i].allow && !in) out[k++] = l[i].biome;
+    }
+    return k;
+}
+
+void biome_manager_spawn(int biome, int allow) { change(g_bm_spawn, &g_bm_spawn_n, biome, allow); }
+void biome_manager_village(int biome, int allow) { change(g_bm_village, &g_bm_village_n, biome, allow); }
+void biome_manager_stronghold(int biome, int allow) { change(g_bm_stronghold, &g_bm_stronghold_n, biome, allow); }
+int biome_manager_stronghold_allowed(int biome) { return changed(g_bm_stronghold, g_bm_stronghold_n, biome); }
+void biome_manager_ocean(int biome) {
+    if (biome_is_oceanic(biome) || g_bm_ocean_n >= 64) return;
+    g_bm_ocean[g_bm_ocean_n++] = biome;
+}
+
+/* BiomeProvider.allowedBiomes: forest, plains, taiga, taiga hills, forest hills, jungle, jungle hills */
+int biome_manager_spawn_list(int *out, int max) {
+    static const int V[] = {BIOME_FOREST, BIOME_PLAINS, BIOME_TAIGA, BIOME_TAIGA_HILLS, BIOME_FOREST_HILLS, BIOME_JUNGLE, BIOME_JUNGLE_HILLS};
+    return list_with(V, 7, g_bm_spawn, g_bm_spawn_n, out, max);
+}
+int biome_manager_spawn_allowed(int biome) {
+    int l[128], n = biome_manager_spawn_list(l, 128);
+    for (int i = 0; i < n; i++) if (l[i] == biome) return 1;
+    return 0;
+}
+/* MapGenVillage.VILLAGE_SPAWN_BIOMES: plains, desert, savanna, taiga */
+int biome_manager_village_list(int *out, int max) {
+    static const int V[] = {BIOME_PLAINS, BIOME_DESERT, BIOME_SAVANNA, BIOME_TAIGA};
+    return list_with(V, 4, g_bm_village, g_bm_village_n, out, max);
+}
+int biome_manager_village_allowed(int biome) {
+    int l[128], n = biome_manager_village_list(l, 128);
+    for (int i = 0; i < n; i++) if (l[i] == biome) return 1;
+    return 0;
+}
+
+void biome_manager_reset(void) {
+    g_bm_ready = 0;
+    memset(g_bm_modded, 0, sizeof g_bm_modded);
+    g_bm_spawn_n = g_bm_village_n = g_bm_stronghold_n = g_bm_ocean_n = 0;
+}
+
 int biome_temp_category(int id) {
     const GenBiome *b = biome_get(id);
     if (!b) return TEMP_MEDIUM;
@@ -182,18 +349,22 @@ int biome_temp_category(int id) {
     return TEMP_WARM;
 }
 
-int biome_is_oceanic(int id) { return id == BIOME_OCEAN || id == BIOME_DEEP_OCEAN || id == BIOME_FROZEN_OCEAN; }
+/* Forge's GenLayer.isBiomeOceanic: BiomeManager.oceanBiomes.contains - vanilla's three and what mods added */
+int biome_is_oceanic(int id) {
+    if (id == BIOME_OCEAN || id == BIOME_DEEP_OCEAN || id == BIOME_FROZEN_OCEAN) return 1;
+    for (int i = 0; i < g_bm_ocean_n; i++) if (g_bm_ocean[i] == id) return 1;
+    return 0;
+}
 
 int biome_equal_or_mesa_plateau(int a, int b) {
     if (a == b) return 1;
     if (!biome_valid(a) || !biome_valid(b)) return 0;
     if (a == BIOME_MESA_ROCK || a == BIOME_MESA_CLEAR_ROCK) return b == BIOME_MESA_ROCK || b == BIOME_MESA_CLEAR_ROCK;
+    /* Biome.isEqualTo: getBiomeClass() ==, and a mod's biome is of its own class */
+    if (gen_biomes[a].lua || gen_biomes[b].lua) return 0;
     return gen_biomes[a].cls == gen_biomes[b].cls;
 }
 
-/* ------------------------------------------------------------------ the mods' biomes (gen_biome.h) */
-typedef struct { int set; char name[64], reg[96]; float temperature, rainfall; int water, grass, foliage; uint8_t snow, rain; } ModBiome;
-static ModBiome g_mod_biomes[256];
 
 static const ModBiome *mod_biome(int id) {
     return id >= 0 && id < 256 && !biome_valid(id) && g_mod_biomes[id].set ? &g_mod_biomes[id] : NULL;
@@ -222,8 +393,18 @@ void gen_biome_set_mod_registry_name(int id, const char *registry_name) {
     snprintf(g_mod_biomes[id].reg, sizeof g_mod_biomes[id].reg, "%s", registry_name);
 }
 
+int gen_biome_sky_color(int id) { return biome_valid(id) && gen_biomes[id].lua ? gen_biomes[id].sky_color : -1; }
+
+int gen_biome_mod_registry_name(int id, char *out, size_t n) {
+    if (id < 0 || id >= 256 || !g_mod_biomes[id].set || !g_mod_biomes[id].reg[0]) return 0;
+    snprintf(out, n, "%s", g_mod_biomes[id].reg);
+    return 1;
+}
+
 int gen_biome_mod_by_registry_name(const char *registry_name) {
     if (!registry_name) return -1;
+    /* a Lua mod's biome (gen_biome_add), whose registry name is its own in full */
+    for (int i = 0; i < 256; i++) if (gen_biomes[i].lua && gen_biomes[i].reg_name && !strcmp(gen_biomes[i].reg_name, registry_name)) return i;
     for (int i = 0; i < 256; i++) if (g_mod_biomes[i].set && !strcmp(g_mod_biomes[i].reg, registry_name)) return i;
     return -1;
 }
@@ -309,6 +490,7 @@ int gen_biome_grass_color(int id, int x, int y, int z) {
     const ModBiome *mb = b ? NULL : mod_biome(id);
     if (mb) return mod_biome_color(mb, id, x, y, z, mb->grass, grass_buf, 0x91BD59);
     if (!b) b = &gen_biomes[BIOME_PLAINS];
+    if (b->lua && b->grass_color >= 0) return b->grass_color & 0xFFFFFF;   /* the mod's getGrassColorAtPos */
     int bid = (int)(b - gen_biomes);
     if (b->cls == BC_SWAMP) {
         double d = noise_perlin_value(&grass_color_noise, (double)x * 0.0225, (double)z * 0.0225);
@@ -333,6 +515,7 @@ int gen_biome_foliage_color(int id, int x, int y, int z) {
     const ModBiome *mb = b ? NULL : mod_biome(id);
     if (mb) return mod_biome_color(mb, id, x, y, z, mb->foliage, foliage_buf, 0x77AB2F);
     if (!b) b = &gen_biomes[BIOME_PLAINS];
+    if (b->lua && b->foliage_color >= 0) return b->foliage_color & 0xFFFFFF;   /* getFoliageColorAtPos */
     int bid = (int)(b - gen_biomes);
     if (b->cls == BC_SWAMP) return modded_color(GEV_FOLIAGE_COLOR, bid, 6975545);
     if (b->cls == BC_MESA) return modded_color(GEV_FOLIAGE_COLOR, bid, 10387789);

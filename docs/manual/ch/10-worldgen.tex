@@ -88,19 +88,16 @@ the kind:
 \bottomrule
 \end{longtable}
 
-\noindent Any other name is treated as \texttt{default}, as a \texttt{null} result of \java{World\allowbreak{}Type.\allowbreak{}by\allowbreak{}Name}
-is in vanilla. The generator object holds everything a vanilla generator holds: the seed, the parsed
+\noindent \texttt{level.\allowbreak{}dat} is read as \java{World\allowbreak{}Info} reads it: the name is matched ignoring case
+(\java{World\allowbreak{}Type.\allowbreak{}by\allowbreak{}Name}), any other name is treated as \texttt{default}, and \texttt{default} with
+\texttt{generator\allowbreak{}Version} 0 --- or with no version tag at all, as in worlds from before Beta~1.8 --- becomes
+\texttt{default\_\allowbreak{}1\_\allowbreak{}1} (\java{World\allowbreak{}Type.\allowbreak{}get\allowbreak{}World\allowbreak{}Type\allowbreak{}For\allowbreak{}Generator\allowbreak{}Version}), so such a save goes on with the
+1.1 biome set. \texttt{generator\allowbreak{}Options} is read only together with a name. The version written back is
+\java{World\allowbreak{}Type.\allowbreak{}get\allowbreak{}Version}: 1 for \texttt{default}, 0 for every other type.
+
+The generator object holds everything a vanilla generator holds: the seed, the parsed
 \java{Chunk\allowbreak{}Generator\allowbreak{}Settings}, the layer stack, the generator's own \java{Random}, the noise generators, the
 per-dimension state (flat layers, Nether and End noise, the End spike table) and the structure generators.
-
-\begin{deviation}{\texttt{generator\allowbreak{}Version} is ignored}
-Vanilla reads \texttt{generator\allowbreak{}Version} from \texttt{level.dat} and turns \texttt{default} with version 0 --- or with
-no version tag at all --- into \texttt{default\_\allowbreak{}1\_\allowbreak{}1} (\java{World\allowbreak{}Type.\allowbreak{}get\allowbreak{}World\allowbreak{}Type\allowbreak{}For\allowbreak{}Generator\allowbreak{}Version}). The client
-ignores the tag when loading and always writes version 1. A save that vanilla would continue with the 1.1 biome set
-(worlds from before Beta~1.8, or a hand-written \texttt{level.dat} without the tag) is continued here with the
-current set, so new chunks would not match the old ones. Relatedly, \java{WorldType.byName} ignores case, while the
-names here must match exactly; \texttt{level.dat} files written by either client use the exact names above.
-\end{deviation}
 
 \subsection{When chunks are generated and populated}
 
@@ -136,11 +133,16 @@ in vanilla. Several other pieces of mutable state are shared the same way (secti
 vanilla generates with cascades are reproduced only if chunks are requested in the same order, which is why the
 tests generate in a fixed order.
 
-\begin{deviation}{generation shares the frame}
-Vanilla generates on the integrated server's thread. Here generation runs on the one simulation thread inside the
-chunk loader's time budget (Chapter~\ref{ch:architecture}), so new terrain appears a little later when moving fast.
-The order in which chunks are requested --- and hence the cascade behaviour --- follows the player's position the same
-way it does on the server.
+Generation runs on the integrated server's thread, inside the \java{Player\allowbreak{}Chunk\allowbreak{}Map} tick's own budget of 49
+chunks or 50\,ms, so the order in which chunks are requested --- and hence the cascade behaviour --- is vanilla's.
+
+\begin{deviation}{terrain is prefetched on worker threads}
+\emph{Allowed: DESIGN.md exception~4 (performance; nothing a player or a save can tell).} \src{gen\_\allowbreak{}pool.\allowbreak{}c}
+computes \java{generate\allowbreak{}Chunk}'s terrain half for the chunks the \java{Player\allowbreak{}Chunk\allowbreak{}Map} will ask for next on one or two
+worker threads, each with a generator of its own, and hands the finished chunk over when the server's thread reaches
+it, together with the generator \java{Random} state and the \java{Biome.\allowbreak{}top\allowbreak{}Block} entries that generation leaves
+behind. The structure half, population and the order of every request stay on the server's thread. Worlds are
+identical with the pool on or off (\texttt{SC\_\allowbreak{}GEN\_\allowbreak{}WORKERS=0}), checked against vanilla's own generator.
 \end{deviation}
 
 \section{Random numbers}
@@ -490,13 +492,16 @@ is passed to ignores it --- in vanilla too. The ore keys are \texttt{\textit{ore
 iron, gold, redstone and diamond, and \texttt{lapisSize}, \texttt{lapisCount}, \texttt{lapis\allowbreak{}Center\allowbreak{}Height},
 \texttt{lapisSpread}; their defaults are in table~\ref{tab:wg-ores}.
 
-\begin{deviation}{malformed customized options}
-The type checks are looser than vanilla's \java{JsonUtils} in two places. A number written as a string
-(\texttt{\textquotedbl{}seaLevel\textquotedbl{}:\textquotedbl{}70\textquotedbl{}}) is accepted here, where vanilla stops parsing at that key. A boolean written as a number
-stops parsing here, where vanilla reads it as false and continues, and a boolean string is true here only when it is
-exactly \texttt{\textquotedbl{}true\textquotedbl{}}, where vanilla also accepts other capitalisations. Options written by the customization screen
-never contain such values, so only hand-edited worlds are affected.
-\end{deviation}
+The options are read as \java{Factory.\allowbreak{}json\allowbreak{}To\allowbreak{}Factory} reads them, through Gson's strict reader: a comment, an unquoted
+or single-quoted string, a trailing comma, \texttt{=} or \texttt{;} as a separator, \texttt{NaN}, a number with a
+leading zero or an invalid escape makes the whole string fail, and every value keeps its default; \texttt{true},
+\texttt{false} and \texttt{null} are accepted in any case, a repeated key keeps its last value, and anything after
+the closing brace is ignored. The keys are then read in the order of the table above, and the first value of the
+wrong kind ends the reading with the values read so far kept: a string where a number is expected
+(\texttt{\textquotedbl{}seaLevel\textquotedbl{}:\textquotedbl{}70\textquotedbl{}}) stops there, a number where a boolean is expected reads as false and
+the reading goes on, a string is true when it says \texttt{true} in any case. Integers are the integer part of the
+number, truncated and kept to 32 bits (\java{Lazily\allowbreak{}Parsed\allowbreak{}Number.\allowbreak{}int\allowbreak{}Value}: \texttt{1e2} is 100, \texttt{63.9} is 63),
+floats \java{Float.\allowbreak{}parse\allowbreak{}Float} of the text.
 
 \subsection{The density field}
 
@@ -648,12 +653,11 @@ or 2 for overworld lava), EnumSet iteration order, mixing, falling sand and grav
 population), and the neighbour checks of the plants a flow can wash away. The first tick draws from the populate
 \java{Random} as in vanilla.
 
-\begin{deviation}{springs do not drop items}
-When an immediate flow replaces a plant or other non-solid block, vanilla drops it as an item entity and draws from
-\java{World.rand}; the simulator replaces the block without dropping anything, and nested ticks use a fixed stand-in
-for \java{World.rand}. The terrain is the same; a freshly generated chunk just lacks the occasional item lying near a
-spring.
-\end{deviation}
+In the game the generator does not use that simulator: \texttt{world.\allowbreak{}c} hands it the World's own
+\java{immediate\allowbreak{}Block\allowbreak{}Tick}, which runs the block's \java{update\allowbreak{}Tick} with \java{scheduled\allowbreak{}Updates\allowbreak{}Are\allowbreak{}Immediate} set, so every
+update the flow schedules runs at once with \java{World.\allowbreak{}rand} when the 8-block area around it is loaded, and a plant
+the water washes away drops as an item, as in vanilla. The simulator only serves the generator's unit tests, which run
+without a World.
 
 \subsection{Biome decoration}
 
@@ -839,23 +843,25 @@ Block states that pieces rotate or mirror (stairs, torches, doors, rails, vines,
 their legacy metadata.
 
 Newer structures (igloos, fossils, end cities, mansions) are built from \texttt{.nbt} templates read from the client
-jar (\texttt{assets/\allowbreak{}minecraft/\allowbreak{}structures/\allowbreak{}}). \java{Template.\allowbreak{}add\allowbreak{}Blocks\allowbreak{}To\allowbreak{}World} is ported with rotation, mirror, a
+jar (\texttt{assets/\allowbreak{}minecraft/\allowbreak{}structures/\allowbreak{}}) or, for igloos and fossils, from the save (below). \java{Template.\allowbreak{}add\allowbreak{}Blocks\allowbreak{}To\allowbreak{}World} is ported with rotation, mirror, a
 replaced block (\texttt{structure\_\allowbreak{}void} or air), the placement box, integrity with its position- or seed-derived
 \java{Random}, stored tile-entity data (including the rotation of skulls, which the end ship's dragon head needs),
 and entities. Data structure blocks (markers such as \texttt{Chest}, \texttt{Sentry} and \texttt{Mage}) are delivered in
 the iteration order of the \java{Hash\allowbreak{}Map<Block\allowbreak{}Pos,String>} vanilla returns from \java{get\allowbreak{}Data\allowbreak{}Blocks}, including the
 table resizes that change that order, because the chest markers draw loot seeds from the populate \java{Random}.
 
-\begin{deviation}{template entity UUIDs}
-Template entities (in world generation: the villager and zombie villager of an igloo basement) get a UUID derived
-from their position instead of a random one. Two worlds with the same seed therefore give those entities the same
-UUIDs.
-\end{deviation}
+Template entities (in world generation: the villager and zombie villager of an igloo basement; any entity in a
+template a structure block loads) are created from their stored compound with the transformed position and a fresh
+random UUID, without passengers, and turned as \java{Template.\allowbreak{}add\allowbreak{}Entities\allowbreak{}To\allowbreak{}World} turns them: the yaw becomes
+\java{get\allowbreak{}Mirrored\allowbreak{}Yaw} plus the stored yaw minus \java{get\allowbreak{}Rotated\allowbreak{}Yaw}. Item frames and paintings use
+\java{Entity\allowbreak{}Hanging}'s versions of those two, which turn the facing itself, and hang in the block their transformed
+position falls in, so a rotated or mirrored template keeps its frames on their walls.
 
-\begin{deviation}{custom templates in the save}
-Vanilla's \java{Template\allowbreak{}Manager} looks in the world's \texttt{structures/} folder before the jar, so a save can
-replace, for example, \texttt{endcity/\allowbreak{}ship}. Templates here come only from the jar.
-\end{deviation}
+Templates come from the save's \java{Template\allowbreak{}Manager}: one cache per save, shared by all three dimensions, the
+generator and the structure blocks (Chapter~\ref{ch:blocks}), keyed by the template's path. Fossils and igloos look
+in the world's \texttt{structures/} folder before the jar, so a save can replace them; end cities and mansions ask
+without a server, as vanilla does, which means the cache or the jar. A template a structure block saves replaces the
+cached one, and later fossils or igloos are built from it.
 
 \subsection{Placement}
 
@@ -983,46 +989,46 @@ position (chest minecarts, shulkers, the elytra frame, template entities, ender 
 compound and loaded like \java{Anvil\allowbreak{}Chunk\allowbreak{}Loader.\allowbreak{}read\allowbreak{}World\allowbreak{}Entity}. None of this draws from the populate \java{Random}
 beyond what vanilla draws.
 
-\subsection{Missing persistence}
+\subsection{Structure data files}
 
-\begin{deviation}{structure starts are not saved}
-Vanilla saves every structure start to \texttt{data/\allowbreak{}Village.\allowbreak{}dat}, \texttt{data/\allowbreak{}Temple.\allowbreak{}dat} and so on
-(\java{Map\allowbreak{}Gen\allowbreak{}Structure\allowbreak{}Data}) and loads them before generating. Those files are neither written nor read. Starts are
-rebuilt from the seed instead: \java{recreate\allowbreak{}Structures} runs for every chunk loaded from disk, which recreates every
-start within eight chunks. The observable differences are small but real. Per-piece state --- how many villagers a
-house has spawned, whether a witch hut's witch or a chest corridor's chest was placed --- starts from zero after a
-restart, which matters only for a piece whose chunks were populated in different sessions. The set and order of
-starts in the map can differ from a vanilla session that loaded them, and with it the order in which overlapping
-starts draw from the populate \java{Random}. The End has no \java{recreate\allowbreak{}Structures}, so an end city piece in a
-chunk that was saved unpopulated is lost if no new chunk near its start is generated before that chunk is populated.
-Worlds created by vanilla keep their \texttt{.dat} files untouched.
-\end{deviation}
+Every structure start is saved with the world to \texttt{data/\allowbreak{}Village.\allowbreak{}dat}, \texttt{Mineshaft.\allowbreak{}dat},
+\texttt{Stronghold.\allowbreak{}dat}, \texttt{Temple.\allowbreak{}dat}, \texttt{Monument.\allowbreak{}dat}, \texttt{Mansion.\allowbreak{}dat}, \texttt{Fortress.\allowbreak{}dat} and
+\texttt{EndCity.\allowbreak{}dat} (\java{Map\allowbreak{}Gen\allowbreak{}Structure\allowbreak{}Data}; all dimensions share the save's \texttt{data} folder), in the form
+\java{Map\allowbreak{}Gen\allowbreak{}Structure\allowbreak{}IO} writes: a \texttt{Features} compound keyed \texttt{[x,z]} holding each start's id, chunk,
+box and components with their own fields. A generator reads its file the first time it uses a structure type with a
+world (\java{initialize\allowbreak{}Structure\allowbreak{}Data}), so per-piece state --- villagers already spawned, chests and spawners
+placed, a witch hut's witch, the monument chunks already decorated --- survives a restart, and the starts come back
+in the order vanilla's reload gives them. Files written here are byte for byte the ones vanilla writes for the same
+starts; files vanilla wrote are read the same way. Like every compound, \texttt{Features} is written in
+\java{java.\allowbreak{}util.\allowbreak{}Hash\allowbreak{}Map} order, replayed from the insertion history --- including the red-black tree a bin
+becomes in Java~8 once it holds nine keys in a table of 64 or more, whose order follows \java{String.\allowbreak{}compare\allowbreak{}To}.
 
 \subsection{Locating structures}
 
-\texttt{structs\_\allowbreak{}find\_\allowbreak{}nearest} serves \texttt{/locate} (Chapter~\ref{ch:commands}), eyes of ender, and the
-structure spawn lists. It is vanilla's \java{get\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos} with \texttt{find\allowbreak{}Unexplored} false: strongholds
+\texttt{structs\_\allowbreak{}find\_\allowbreak{}nearest} serves \texttt{/locate} (Chapter~\ref{ch:commands}), eyes of ender and the
+cartographers' explorer maps (with \texttt{find\allowbreak{}Unexplored}). It is vanilla's \java{get\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos}: strongholds
 return the nearest of the precomputed ring positions; villages, temples, monuments, mansions and end cities use
 \java{find\allowbreak{}Nearest\allowbreak{}Structure\allowbreak{}Pos\allowbreak{}By\allowbreak{}Spacing} over up to 100 rings of grid cells with their own spacing, separation and salt;
 mineshafts and fortresses scan chunks outward over up to 1000 rings. The mineshaft scan seeds its \java{Random} with
 $(x\oplus z)\oplus s$, not with the generation seed --- so vanilla's \texttt{/\allowbreak{}locate Mineshaft} usually points at a chunk
 without one, and so does the client's. The result is the centre of the structure's chunk.
 
-\begin{deviation}{\texttt{/locate} of a disabled structure}
-In a customized world with, say, \texttt{useVillages} false, vanilla's overworld generator still owns a village
-generator and \texttt{/\allowbreak{}locate Village} still answers; eyes of ender likewise still fly with \texttt{use\allowbreak{}Strongholds}
-false. Here a disabled structure type is not found. Conversely, in a superflat world created with structures off
-but a preset that names them, vanilla has no structure generators and finds nothing, while the client finds them.
-\end{deviation}
+Which structures a world can be asked about follows the generator vanilla would have built. The overworld's keeps
+all six structure generators whatever the customized settings say, so in a world with \texttt{useVillages} false
+\texttt{/\allowbreak{}locate Village} still names the place a village would be; with map features off it answers nothing. A
+superflat world has only the generators its preset names, and none when it was created with structures off; the
+Nether and the End always have their one. Where vanilla's search reads a generator's world before it has one --- the
+stronghold generator of a world with \texttt{use\allowbreak{}Strongholds} false, the fortress generator of a Nether with
+structures off before any of its chunks was read from disk --- it throws: \texttt{/\allowbreak{}locate} then reports
+``An unknown error occurred while attempting to perform this command'', and an eye of ender is not thrown.
 
-\begin{deviation}{structure spawn lists}
-\java{get\allowbreak{}Possible\allowbreak{}Creatures} replaces the monster list inside witch huts, ocean monuments and Nether fortresses by
-asking the structure generator whether the position is inside a component. The spawner (Chapter~\ref{ch:entities})
-approximates this with the distance to the nearest structure of that kind and, for fortresses, a nether brick floor;
-the advancement location test (\java{is\allowbreak{}Inside\allowbreak{}Structure}) looks for characteristic blocks. Mobs can therefore appear
-slightly outside or fail to appear at the edge of a structure where vanilla's bounding-box test would decide
-otherwise.
-\end{deviation}
+\java{get\allowbreak{}Possible\allowbreak{}Creatures} replaces the biome's monster list in three places, asked of the structure map as vanilla
+asks it. In the overworld (with map features) a position inside a witch hut's component gets witches
+(\java{is\allowbreak{}Swamp\allowbreak{}Hut}, whatever \texttt{use\allowbreak{}Temples} says), and with \texttt{use\allowbreak{}Monuments} a position inside an ocean
+monument's overall box gets guardians (\java{is\allowbreak{}Position\allowbreak{}In\allowbreak{}Structure}). In the Nether a position inside a fortress
+piece, or inside a fortress's overall box over nether brick, gets the fortress list. Superflat, End and debug
+worlds always use the biome's list. The advancements' location condition \texttt{feature} is
+\java{is\allowbreak{}Inside\allowbreak{}Structure}: inside one of the structure's components.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The Nether}
@@ -1076,13 +1082,11 @@ When a player first uses a gateway without a stored exit, \src{end\_\allowbreak{
 \java{Tile\allowbreak{}Entity\allowbreak{}End\allowbreak{}Gateway.\allowbreak{}find\allowbreak{}Exit\allowbreak{}Portal}: it walks along the gateway's direction from the origin to 1024 blocks,
 steps back or forward in 16-block steps to find the first chunk with terrain, picks the end stone block closest to the
 origin with two free blocks above, or, if there is none, grows an end island at $y=75$, and builds the partner gateway
-ten blocks above the highest block nearby.
-
-\begin{deviation}{fallback island of a gateway}
-The fallback island's \java{Random} is seeded from the exit position with $x$ and $z$ swapped relative to
-\java{Block\allowbreak{}Pos.\allowbreak{}to\allowbreak{}Long} (which puts $x$ in the high 26 bits). When a gateway finds no end stone and has to make its own
-landing island, the island has a different shape from vanilla's. Gateways generated with the world are unaffected.
-\end{deviation}
+ten blocks above the highest block nearby. The direction is \java{Vec3d.\allowbreak{}normalize}'s, with its single-precision
+length; a chunk counts as having terrain when it has any section at all (\java{get\allowbreak{}Top\allowbreak{}Filled\allowbreak{}Segment}); the end stone
+search walks the chunk as \java{Block\allowbreak{}Pos.\allowbreak{}get\allowbreak{}All\allowbreak{}In\allowbreak{}Box} does, $x$ fastest, and keeps the first of equally
+near blocks; the island's \java{Random} is seeded with \java{Block\allowbreak{}Pos.\allowbreak{}to\allowbreak{}Long} of its centre; and the island and
+the gateway are placed without neighbour updates, as generators built with \texttt{new} place their blocks.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Superflat}
@@ -1123,12 +1127,8 @@ its last non-air layer (air layers between solid ones count). The structure gene
 by name, whose iteration order is Monument, Temple, Village, Mineshaft, Stronghold; that order is used for both
 generation and population. Population reseeds like the overworld, places structures, then lakes, lava lakes, dungeons
 and decoration. Decoration is skipped when every layer is air, unless the biome is The Void. The spawn search uses an
-average ground level of 4.
-
-\begin{deviation}{unknown superflat biome}
-A preset whose biome id is not a registered biome gets Plains here; vanilla's
-\java{Biome.\allowbreak{}get\allowbreak{}Biome(id, Biomes.\allowbreak{}DEFAULT)} falls back to Ocean.
-\end{deviation}
+average ground level of 4. A preset whose biome id is not a registered biome gets Ocean, as
+\java{Biome.\allowbreak{}get\allowbreak{}Biome(id, Biomes.\allowbreak{}DEFAULT)} gives it.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The debug world}
@@ -1139,13 +1139,9 @@ $w = \lceil\sqrt{n}\rceil$ for $n$ states, and nothing is populated. The list is
 order, each block's states as the product of its properties sorted by name with the last property varying fastest,
 and boolean properties reordered to list \texttt{true} first as \java{Property\allowbreak{}Bool} does. States that differ only in
 properties that are not stored in metadata collapse to one stored block, as they do in a vanilla chunk. The spawn is
-$(0,1,0)$.
-
-\begin{deviation}{debug world ordering}
-The grid position of a state is correct only if every non-boolean property of the registry lists its values in the
-same order as vanilla's property. The registry follows vanilla's order by convention, but this has not been checked
-property by property, so individual states may sit in different cells.
-\end{deviation}
+$(0,1,0)$. The whole grid --- 5485 states on 75 columns --- was compared cell by cell with the list vanilla's own
+\java{Chunk\allowbreak{}Generator\allowbreak{}Debug} builds (\texttt{sh tests/\allowbreak{}oracle/\allowbreak{}run.\allowbreak{}sh debug}), and every state sits where vanilla
+puts it.
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Spawn point and bonus chest}

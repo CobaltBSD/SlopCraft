@@ -40,6 +40,13 @@ static Channel *find(const char *name) {
 
 int mods_channel_is_open(const char *name) { return name && find(name) != NULL; }
 
+/* [fgmisc] every channel opened, for FML's REGISTER (net_fml.c) */
+int mods_channel_names(const char **out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_channel_count && n < max; i++) out[n++] = g_channels[i].name;
+    return n;
+}
+
 static void dispatch(Channel *c, int to_server, int eid, const char *player, const uint8_t *data, size_t len) {
     /* a receiver may open another channel while it runs; the Channel does not move (a fixed array) */
     for (int i = 0; i < c->receivers; i++) c->fn[i](c->ctx[i], c->name, to_server, eid, player, data, len);

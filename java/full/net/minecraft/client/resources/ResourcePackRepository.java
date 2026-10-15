@@ -10,10 +10,76 @@ public class ResourcePackRepository {
         if (!d.isDirectory()) d.mkdirs();
         return d;
     }
-    public java.util.List<ResourcePackRepository.Entry> getRepositoryEntriesAll() { return new java.util.ArrayList<>(); }
-    public java.util.List<ResourcePackRepository.Entry> getRepositoryEntries() { return new java.util.ArrayList<>(); }
+    /** vanilla's: every pack in the folder (a zip, or a folder with a pack.mcmeta) */
+    public java.util.List<ResourcePackRepository.Entry> getRepositoryEntriesAll() {
+        java.util.List<ResourcePackRepository.Entry> out = new java.util.ArrayList<>();
+        java.io.File[] files = getDirResourcepacks().listFiles();
+        if (files == null) return out;
+        java.util.Arrays.sort(files);
+        for (java.io.File f : files) {
+            if (!(f.isFile() && f.getName().endsWith(".zip")) && !(f.isDirectory() && new java.io.File(f, "pack.mcmeta").isFile())) continue;
+            Entry e = new Entry(f);
+            try { e.updateResourcePack(); out.add(e); } catch (Exception ex) { /* not a pack */ }
+        }
+        return out;
+    }
+    /** vanilla's: the packs selected, bottom first - the engine's choice (options.txt's resourcePacks, which
+     *  GameSettings.resourcePacks holds) */
+    public java.util.List<ResourcePackRepository.Entry> getRepositoryEntries() {
+        java.util.List<ResourcePackRepository.Entry> out = new java.util.ArrayList<>();
+        net.minecraft.client.settings.GameSettings gs = net.minecraft.client.Minecraft.getMinecraft().gameSettings;
+        if (gs == null || gs.resourcePacks == null) return out;
+        for (String name : gs.resourcePacks) {
+            java.io.File f = new java.io.File(getDirResourcepacks(), name);
+            if (!f.exists()) continue;
+            Entry e = new Entry(f);
+            try { e.updateResourcePack(); out.add(e); } catch (Exception ex) { /* not a pack */ }
+        }
+        return out;
+    }
     public void updateRepositoryEntriesAll() {}
     public void setRepositories(java.util.List<ResourcePackRepository.Entry> repositories) {}
     public IResourcePack getServerResourcePack() { return null; }
     public void clearResourcePack() {}
+
+    /** [fgmisc] vanilla's entry: a pack in the folder, read as vanilla reads one (FolderResourcePack, FileResourcePack) */
+    public class Entry {
+        private final IResourcePack reResourcePack;
+        private net.minecraft.client.resources.data.PackMetadataSection rePackMetadataSection;
+
+        private Entry(java.io.File file) {
+            this.reResourcePack = file.isDirectory() ? new FolderResourcePack(file) : new FileResourcePack(file);
+        }
+
+        public void updateResourcePack() throws java.io.IOException {
+            this.rePackMetadataSection = this.reResourcePack.getPackMetadata(sc_metadataSerializer(), "pack");
+            this.closeResourcePack();
+        }
+
+        public void closeResourcePack() {
+            if (this.reResourcePack instanceof java.io.Closeable) org.apache.commons.io.IOUtils.closeQuietly((java.io.Closeable) this.reResourcePack);
+        }
+
+        public IResourcePack getResourcePack() { return this.reResourcePack; }
+        public String getResourcePackName() { return this.reResourcePack.getPackName(); }
+        public String getTexturePackDescription() {
+            return this.rePackMetadataSection == null ? net.minecraft.util.text.TextFormatting.RED + "Invalid pack.mcmeta (or missing 'pack' section)"
+                                                      : this.rePackMetadataSection.getPackDescription().getFormattedText();
+        }
+        public int getPackFormat() { return this.rePackMetadataSection == null ? 0 : this.rePackMetadataSection.getPackFormat(); }
+        @Override public boolean equals(Object o) { return this == o || (o instanceof Entry && this.toString().equals(o.toString())); }
+        @Override public int hashCode() { return this.toString().hashCode(); }
+        @Override public String toString() { return String.format("%s:%s", this.reResourcePack.getPackName(), this.reResourcePack instanceof FolderResourcePack ? "folder" : "zip"); }
+    }
+
+    /** vanilla's metadata serializer of the repository (Minecraft.metadataSerializer): the pack section's reader */
+    private static net.minecraft.client.resources.data.MetadataSerializer sc_serializer;
+    private static synchronized net.minecraft.client.resources.data.MetadataSerializer sc_metadataSerializer() {
+        if (sc_serializer == null) {
+            net.minecraft.client.resources.data.MetadataSerializer m = new net.minecraft.client.resources.data.MetadataSerializer();
+            m.registerMetadataSectionType(new net.minecraft.client.resources.data.PackMetadataSectionSerializer(), net.minecraft.client.resources.data.PackMetadataSection.class);
+            sc_serializer = m;
+        }
+        return sc_serializer;
+    }
 }

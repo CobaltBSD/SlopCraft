@@ -36,7 +36,7 @@
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_saves.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_saves.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_saves.exe
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_saves.exe
  */
 #include "world.h"
 #include "block.h"
@@ -1376,6 +1376,103 @@ static void test_block_ids(void) {
     delete_tree_simple(D);
 }
 
+/* [fgmisc] FML's missing mappings (world.c world_missing_read / world_missing_apply, GameData.injectSnapshot): a
+ * registry nobody has now is listed; a missing block that FML marked a dummy when the world was saved is not asked
+ * about again, one that is not is; a missing item is listed; a remap onto a block the world already numbers is
+ * refused, as Forge's registry refuses it (the old id stays missing, saved as a dummy, with the alias kept), the
+ * registry let go is not saved again, and the items are saved by name as FML saves them. */
+static const Nbt *saved_registry_list(const Nbt *root, const char *reg, const char *list) {
+    const Nbt *fml = root ? nbt_get(root, "FML") : NULL;
+    const Nbt *regs = fml ? nbt_get(fml, "Registries") : NULL;
+    const Nbt *r = regs ? nbt_get(regs, reg) : NULL;
+    return r ? nbt_get(r, list) : NULL;
+}
+
+static void test_missing_mappings(void) {
+    const char *D = "build/tmp/missing_ids";
+    delete_tree_simple(D);
+    dir_create_all("build/tmp/missing_ids/w");
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *data = nbt_add(root, nbt_new(TAG_COMPOUND, "Data"));
+    nbt_set_string(data, "LevelName", "missing");
+    nbt_set_string(data, "generatorName", "flat");
+    nbt_set_int(data, TAG_INT, "DataVersion", 1343);
+    Nbt *fml = nbt_add(root, nbt_new(TAG_COMPOUND, "FML"));
+    Nbt *regs = nbt_add(fml, nbt_new(TAG_COMPOUND, "Registries"));
+    Nbt *blocks = nbt_add(regs, nbt_new(TAG_COMPOUND, "minecraft:blocks"));
+    Nbt *ids = nbt_add(blocks, nbt_new(TAG_LIST, "ids"));
+    ids->list_type = TAG_COMPOUND;
+    nbt_add(ids, id_entry("minecraft:stone", 1));
+    nbt_add(ids, id_entry("nosuchmod:thing", 300));
+    nbt_add(ids, id_entry("nosuchmod:ghost", 301));
+    Nbt *dm = nbt_add(blocks, nbt_new(TAG_LIST, "dummied"));
+    dm->list_type = TAG_STRING;
+    Nbt *g = nbt_new(TAG_STRING, NULL);
+    g->str = xstrdup("nosuchmod:ghost");
+    nbt_add(dm, g);
+    Nbt *items = nbt_add(regs, nbt_new(TAG_COMPOUND, "minecraft:items"));
+    Nbt *iids = nbt_add(items, nbt_new(TAG_LIST, "ids"));
+    iids->list_type = TAG_COMPOUND;
+    nbt_add(iids, id_entry("nosuchmod:gadget", 5000));
+    nbt_add(regs, nbt_new(TAG_COMPOUND, "nosuchmod:things"));
+    CHECK(nbt_save_gzip("build/tmp/missing_ids/w/level.dat", root), "writing level.dat");
+    nbt_free(root);
+
+    WorldMissing m;
+    world_missing_read("build/tmp/missing_ids/w", &m);
+    CHECK(m.unknown_count == 1 && !strcmp(m.unknown[0], "nosuchmod:things"), "the unknown registry is listed (%d)", m.unknown_count);
+    int thing = -1, ghost = -1, gadget = -1;
+    for (int i = 0; i < m.count; i++) {
+        if (!strcmp(m.e[i].name, "nosuchmod:thing")) thing = i;
+        if (!strcmp(m.e[i].name, "nosuchmod:ghost")) ghost = i;
+        if (!strcmp(m.e[i].name, "nosuchmod:gadget")) gadget = i;
+    }
+    CHECK(thing >= 0 && m.e[thing].id == 300 && !strcmp(m.e[thing].registry, "minecraft:blocks"), "a missing block is listed with its id");
+    CHECK(ghost < 0, "a block FML marked a dummy is not asked about again");
+    CHECK(gadget >= 0 && !strcmp(m.e[gadget].registry, "minecraft:items"), "a missing item is listed");
+    CHECK(world_missing_defaulted(&m) == 2, "nobody answered: both asked about (%d)", world_missing_defaulted(&m));
+    if (thing >= 0) {
+        m.e[thing].action = MISSING_REMAP;
+        snprintf(m.e[thing].target, sizeof m.e[thing].target, "minecraft:dirt");
+    }
+    if (gadget >= 0) m.e[gadget].action = MISSING_IGNORE;
+    CHECK(world_missing_defaulted(&m) == 0, "answered: nothing to ask");
+    world_missing_apply("build/tmp/missing_ids/w", &m);
+    world_missing_free(&m);
+
+    World *w = world_open("build/tmp/missing_ids/w", 0);
+    CHECK(w != NULL, "world_open");
+    if (!w) return;
+    CHECK(world_block_id_to_world(w, 3) == 3, "dirt keeps its own id: the remap onto it is refused, as Forge refuses it");
+    world_close(w);
+    region_flush();
+    root = nbt_load_gzip("build/tmp/missing_ids/w/level.dat");
+    CHECK(saved_id_of("build/tmp/missing_ids/w/level.dat", "nosuchmod:thing") == 300, "the missing block's id stays reserved");
+    const Nbt *al = saved_registry_list(root, "minecraft:blocks", "aliases");
+    int alias = 0;
+    for (int i = 0; al && i < al->count; i++)
+        if (!strcmp(nbt_string(al->children[i], "K", ""), "nosuchmod:thing") && !strcmp(nbt_string(al->children[i], "V", ""), "minecraft:dirt")) alias = 1;
+    CHECK(alias, "the remap's alias is saved");
+    const Nbt *d = saved_registry_list(root, "minecraft:blocks", "dummied");
+    int dummies = 0;
+    for (int i = 0; d && i < d->count; i++)
+        if (d->children[i]->str && (!strcmp(d->children[i]->str, "nosuchmod:thing") || !strcmp(d->children[i]->str, "nosuchmod:ghost"))) dummies++;
+    CHECK(dummies == 2, "the missing blocks are saved as dummies (%d)", dummies);
+    const Nbt *fr = nbt_get(root, "FML"), *rr = fr ? nbt_get(fr, "Registries") : NULL;
+    CHECK(rr && !nbt_get(rr, "nosuchmod:things"), "the registry let go is not saved again");
+    const Nbt *il = saved_registry_list(root, "minecraft:items", "ids");
+    int item_stone = -1, item_gadget = -1;
+    for (int i = 0; il && i < il->count; i++) {
+        if (!strcmp(nbt_string(il->children[i], "K", ""), "minecraft:stone")) item_stone = (int)nbt_int(il->children[i], "V", -1);
+        if (!strcmp(nbt_string(il->children[i], "K", ""), "nosuchmod:gadget")) item_gadget = 1;
+    }
+    CHECK(item_gadget < 0, "a missing item is not saved again, as FML drops it");
+    (void)item_stone;   /* the items are item_init's, which this program does not run */
+    nbt_free(root);
+    world_missing_apply(NULL, NULL);
+    delete_tree_simple(D);
+}
+
 int main(int argc, char **argv) {
     const char *saves = argc > 1 ? argv[1] : "build/testgame/saves";
     if (strstr(saves, "1.12.2/saves")) { printf("refusing to run on the real saves folder\n"); return 2; }
@@ -1387,6 +1484,7 @@ int main(int argc, char **argv) {
     }
     test_converter();
     test_block_ids();
+    test_missing_mappings();
     DIR *dd = opendir(saves);
     if (!dd) { printf("no saves folder %s\n", saves); return 1; }
     struct dirent *e;

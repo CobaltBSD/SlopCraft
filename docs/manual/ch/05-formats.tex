@@ -30,11 +30,21 @@ inflate beside it, are gone. What remains of the latter is a bit reader and a Hu
 count its length-3 matches --- that is how it tells a stream written by a 4-byte-hash zlib fork from one written
 by stock zlib.
 
-\begin{deviation}{compression level}
-Only the default level is reproduced. Vanilla never uses another one for saves, and neither does this client, so a
+Only the default level is reproduced, which is all either game ever writes: a
 world written by either is byte-identical to one written by the other; a stream compressed at some other level
 would still decompress correctly but would not match.
-\end{deviation}
+
+\paragraph{libdeflate.} When the build has it (\S\ref{sec:fastlibs}), \texttt{inflate\_raw} --- every inflate the
+client does: region chunks, \texttt{.dat} files, packets, zip entries --- is libdeflate's one-shot decoder, and
+zlib's only for a stream libdeflate refuses, so a damaged chunk is refused or not exactly as zlib refuses it. A
+valid DEFLATE stream has exactly one decoding, so the bytes are the same; \src{test\_deflate.c}, built with
+libdeflate, inflates every stream of the test worlds both ways and compares them (4137 of 4137 identical). The
+decoder wants the whole output buffer up front: where the size is known (a gzip trailer, a zip entry, a packet's
+data length) that is exact, and for a region chunk it is 32 times the compressed size, decoded again into twice
+that in the rare case it is short (1 chunk in 76 over the reference worlds), then trimmed. Deflating is not
+touched where the bytes are saved --- region files and \texttt{.dat} files are zlib's, in UltraFPS mode too ---
+and is libdeflate's only for the network (\texttt{zlib\_compress\_fast}), where the other end inflates whatever it
+is sent: a different stream of the same size at the same level 6.
 
 \section{Default resources}
 
@@ -78,10 +88,23 @@ deliberately not enforced, because that decoder never checked them and packs exi
 compares written PNGs with vanilla's --- it writes screenshots and maps with \java{ImageIO} --- so the encoder is
 free to differ, and libpng's does, by choosing filters per row.
 
+\paragraph{libspng.} When the build has it (\S\ref{sec:fastlibs}), \texttt{png\_decode} asks libspng first, for
+RGBA8 with \texttt{tRNS} applied and nothing else --- no gamma, no \texttt{sBIT} scaling, which libspng applies only
+when asked and libpng is not asked for either --- and hands anything libspng refuses to libpng as before.
+\src{tests/test\_png.c} decodes every PNG it can find both ways and requires the same width, height and RGBA bytes:
+the 1407 of the default resources, the 7686 inside the mod corpus's jars (palette images of 1, 2, 4 and 8 bits,
+grey, grey with alpha, RGB, RGBA at 8 and 16 bits) and 416 generated ones covering every colour type and bit depth,
+with and without \texttt{tRNS}, plain and Adam7-interlaced. All 9509 are identical, and libspng refused none.
+CRC errors are ignored as on the libpng path. libpng remains the encoder.
+
 \section{JSON}
 
 \src{json.c} is deliberately lenient: it accepts comments and trailing commas, both of which appear in the asset
-JSON Mojang ships. It does not preserve key order beyond the order of appearance, which is all the models,
+JSON Mojang ships, and --- as Gson's lenient \java{JsonParser}, which reads a texture's \texttt{.mcmeta} --- names and
+string values in single quotes or in none (Avaritia's \texttt{infinity\_ingot.png.mcmeta} has
+\texttt{\{index: 0, time: 3\}} frames, which vanilla reads and a strict parser rejects, leaving the item untextured). An
+unquoted value that is not \texttt{true}, \texttt{false}, \texttt{null} or a number is a string, as Gson's
+\java{nextUnquotedValue} reads it. It does not preserve key order beyond the order of appearance, which is all the models,
 blockstates, advancements and loot tables require.
 
 There is no \texttt{SC\_USE\_*} for JSON, and that is a decision rather than an omission. Neither JSON parser here
@@ -108,6 +131,8 @@ containing an emoji, for instance --- round-trips byte for byte.
 Java's \java{writeUTF} refuses a string whose encoding exceeds 65\,535 bytes, and the save fails with an exception.
 Here such a string is cut at the last whole character before that limit and the save goes ahead. No vanilla data
 comes near the limit; only hand-edited NBT could.
+Allowed under DESIGN.md's fourth exception: everything vanilla can save is saved the same, and a save vanilla would
+abort is kept.
 \end{deviation}
 
 The client also accepts SNBT --- the text form used in commands, such as \texttt{\{Saddle:1b\}} --- through
@@ -120,9 +145,11 @@ a length, a compression type, and the compressed NBT. It reads compression types
 type~2, as vanilla does.
 
 \begin{deviation}{region files are opened for writing only when a chunk is saved}
-Vanilla's \java{RegionFileCache} opens every region file it touches read-write, which updates the file even when a
+\emph{Allowed: DESIGN.md exception~4 (quality of life; the chunks in the files, and so the world either client loads,
+are the same).} Vanilla's \java{RegionFileCache} opens every region file it touches read-write, which updates the file even when a
 world is only being viewed. Here a region file is opened for writing only when a chunk in it is actually saved, so
 opening a world and looking around changes nothing on disk.
+Allowed under the fourth exception: what either game reads is unchanged.
 \end{deviation}
 
 Chunk NBT is converted by \texttt{chunk\_from\_nbt} and \texttt{chunk\_to\_nbt}, which handle sections, the legacy
@@ -150,10 +177,12 @@ is rotated into \texttt{level.dat\_old} only if it is itself valid. The exact se
 Chapter~\ref{ch:network}.
 
 \begin{deviation}{level.dat rotation}
+\emph{Allowed: DESIGN.md exception~4 (quality of life; a save that succeeds leaves the same files as vanilla's).}
 Vanilla renames the current \texttt{level.dat} to \texttt{level.dat\_old} and \texttt{level.dat\_new} to
 \texttt{level.dat} without checking either. A failed write can therefore replace a good file with a bad one, and a
 corrupt current file overwrites the last good backup. This client verifies the new file and the current one first,
 and keeps the good copies.
+Allowed under the fourth exception: the files are vanilla's whenever the write succeeds (Chapter~\ref{ch:network}).
 \end{deviation}
 
 In single player the local player's data --- position, inventory, health, experience, abilities, and so on --- lives

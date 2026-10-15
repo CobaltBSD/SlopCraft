@@ -88,6 +88,7 @@ void sv_send_chat_text(ServerPlayer *sp, const char *formatted, int type) {
 
 void sv_broadcast_chat_json(const char *json, int type) {
     char *text = net_text_format_json(json);
+    net_strip_formatting(text);   /* MinecraftServer.sendMessage logs getUnformattedText */
     sv_log("%s", text);
     free(text);
     for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], json, type);
@@ -104,7 +105,7 @@ int sv_can_send_commands(const char *name, const uint8_t uuid[16]) {
     /* PlayerList.canSendCommands: the owner of an integrated server, but only in a world that allows commands -
      * without that test a split single-player world would have cheats on whatever the world says */
     World *ow = sv_world(0);
-    if (!g_server.dedicated && g_server.owner[0] && ci_equal(g_server.owner, name) && ow && ow->info.allow_commands)
+    if (g_server.owner[0] && ci_equal(g_server.owner, name) && ow && ow->info.allow_commands)   /* isSinglePlayer */
         return 1;
     if (g_server.commands_allowed_for_all) return 1;
     char id[37];
@@ -113,6 +114,15 @@ int sv_can_send_commands(const char *name, const uint8_t uuid[16]) {
 }
 
 int sv_player_perm(ServerPlayer *sp) { return sp ? sp->perm_level : 0; }
+
+/* [blocks] PlayerList.canSendCommands(player.getGameProfile()) for a player entity (ItemBlock.setTileEntityNBT's
+ * operator check): a served player by its profile; the player of a world nobody serves is the single-player owner,
+ * who can when the world allows commands */
+int server_player_can_send_commands(Entity *e) {
+    ServerPlayer *sp = g_server.running && e ? sv_player_of(e) : NULL;
+    if (sp) return sv_can_send_commands(sp->name, sp->uuid);
+    return e && e->world && e->world->info.allow_commands;
+}
 
 /* PlayerList.getPermissionLevel: the level recorded in ops.json, else 4 for the owner of an integrated server,
  * else none. op-permission-level is what /op writes into the file, not a cap applied here. */
@@ -124,8 +134,7 @@ void sv_update_permission_level(ServerPlayer *sp) {
     int n = op ? op->level : 0;
     /* MinecraftServer.getPermissionLevel: ops.json first, then the owner of an integrated server whose world
      * allows commands, then PlayerList.commandsAllowedForAll (which is what "Open to LAN" with Allow Cheats sets) */
-    if (!op && !g_server.dedicated && g_server.owner[0] && ci_equal(g_server.owner, sp->name) &&
-        w && w->info.allow_commands)
+    if (!op && g_server.owner[0] && ci_equal(g_server.owner, sp->name) && w && w->info.allow_commands)
         n = g_server.op_level;
     if (g_server.commands_allowed_for_all) n = 4;
     sp->perm_level = n;
@@ -200,6 +209,7 @@ static World *player_data_load(ServerPlayer *sp, World *w) {
     }
     /* player_load fills the single-player InventoryEnderChest global; bind / unbind make that this player's own
      * copy for the duration (server_window.c), so "EnderItems" is per player and the host's is left alone */
+    world_regids_player_translate(w, tag, 0);   /* its potions' and enchantments' numbers as the game's */
     sv_window_ender_bind(sp);
     player_load(sp->p, tag);
     sv_window_ender_unbind(sp);
@@ -232,6 +242,7 @@ void sv_save_player(ServerPlayer *sp) {
     if (!tag) return;
     nbt_set_int(tag, TAG_INT, "Dimension", sp->p->e.dimension);
     sv_progress_write_nbt(sp, tag);       /* RecipeBookServer.write */
+    world_regids_player_translate(w, tag, 1);   /* in the world's own numbers */
     world_write_player_data(w, tag, sp->uuid_str);
     /* IntegratedPlayerList.writePlayerData (IntegratedPlayerList.java:23-28) writes playerdata for everybody and
      * keeps the host's compound as well, for the Data/Player that WorldServer.saveLevel puts in level.dat. The
@@ -310,8 +321,11 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
     sv_update_permission_level(sp);
     sv_refresh_status();
 
-    /* "<name> joined the game", yellow, as a system message */
-    const char *arg = sp->name;
+    /* "<name> joined the game" - TextComponentTranslation("multiplayer.player.joined", getDisplayName()), yellow,
+     * as a system message */
+    char name[1024];
+    sv_player_display_json(&sp->p->e, sp->name, name, sizeof name);
+    const char *arg = name;
     sv_broadcast_system_tr("multiplayer.player.joined", "yellow", 1, &arg);
 
     /* PlayerList.playerLoggedIn */
@@ -351,6 +365,8 @@ static void initialize_connection(ServerConn *c, ServerPlayer *sp) {
     sp->keepalive_time = (int64_t)(net_time() * 1000.0);
     sp->last_active = sp->keepalive_time;
 }
+
+void sv_initialize_connection(ServerConn *c, ServerPlayer *sp) { initialize_connection(c, sp); }   /* [fgmisc] */
 
 /* NetHandlerLoginServer.tryAcceptPlayer */
 void sv_accept_player(ServerConn *c) {
@@ -409,6 +425,8 @@ void sv_accept_player(ServerConn *c) {
         sv_disconnect_tr(old->c, "multiplayer.disconnect.duplicate_login");
         return;
     }
+    /* FMLNetworkHandler.fmlServerHandshake: an FML client's join waits for FML's handshake [fgmisc] */
+    if (fml_server_begin(c, sp)) return;
     initialize_connection(c, sp);
 }
 
@@ -420,7 +438,7 @@ void sv_login_tick(ServerConn *c) {
         c->login_state = SVL_READY_TO_ACCEPT;
         ServerPlayer *sp = c->delayed;
         c->delayed = NULL;
-        if (sp) initialize_connection(c, sp);
+        if (sp && !fml_server_begin(c, sp)) initialize_connection(c, sp);
     }
     if (c->login_timer++ == 600) sv_disconnect_tr(c, "multiplayer.disconnect.slow_login");
 }
@@ -431,7 +449,10 @@ void sv_player_disconnected(ServerPlayer *sp, const char *reason) {
     sp->disconnected = 1;
     sv_log("%s lost connection: %s", sp->name, reason ? reason : "Disconnected");
     sv_refresh_status();
-    const char *arg = sp->name;
+    char name[1024];
+    if (sp->p) sv_player_display_json(&sp->p->e, sp->name, name, sizeof name);
+    else snprintf(name, sizeof name, "%s", sp->name);
+    const char *arg = name;   /* NetHandlerPlayServer.onDisconnect: the player's getDisplayName, yellow */
     mods_event_player_leave(sp->name, sp->p ? &sp->p->e : NULL);   /* PlayerLoggedOutEvent */
     sv_broadcast_system_tr("multiplayer.player.left", "yellow", 1, &arg);
     World *w = sp->p ? sp->p->e.world : NULL;
@@ -483,7 +504,9 @@ void sv_player_sync(ServerPlayer *sp) {
     int hungry_now = p->food.saturation == 0.0f;
     if (p->e.health != sp->last_health || p->food.food_level != sp->last_food || hungry_now != sp->last_saturation_zero)
         sv_send_health(sp);
-    if (p->xp_total != sp->last_experience) sv_send_experience(sp);
+    /* experienceTotal != lastExperience; addExperienceLevel and onEnchant (the /xp levels, the enchanting table, the
+     * anvil), which leave the total alone, set lastExperience to -1 - the level they change stands for that here */
+    if (p->xp_total != sp->last_experience || p->xp_level != sp->last_xp_level) sv_send_experience(sp);
     /* the capabilities and the selected slot can be changed by the game logic (a game mode change, /clear) */
     int caps = (p->disable_damage ? 1 : 0) | (p->is_flying ? 2 : 0) | (p->allow_flying ? 4 : 0) | (p->is_creative ? 8 : 0);
     if (caps != sp->last_caps) sv_send_abilities(sp);
@@ -550,6 +573,15 @@ int server_send_player_message(Entity *player, const char *text) {
     return 1;
 }
 
+/* the same with an ITextComponent (JSON), e.g. a tamed pet's CombatTracker message to its owner */
+int server_send_player_json(Entity *player, const char *json) {
+    if (!g_server.running || !player || !json || !json[0]) return 0;
+    ServerPlayer *sp = sv_player_of(player);
+    if (!sp || !sp->c) return 0;
+    sv_send_chat_json(sp, json, CHAT_SYSTEM);
+    return 1;
+}
+
 /* EntityPlayerMP.onDeath, the part that is packets: SPacketCombatEvent(ENTITY_DIED) gives the player's own death
  * screen its message (an empty one when showDeathMessages is off), and the message goes to the player list the way
  * the dying player's team says - everybody (no team, ALWAYS), the other members of its team (HIDE_FOR_OTHER_TEAMS),
@@ -560,9 +592,7 @@ void server_player_died(Entity *e) {
     ServerPlayer *sp = sv_player_of(e);
     if (!sp || !sp->p) return;
     int show = gamerule_bool(e->world, "showDeathMessages", 1);
-    char msg[512];
-    entity_death_message(e, msg, sizeof msg);
-    char *json = sv_text_json(show ? msg : "");
+    char *json = show ? entity_death_message_json(e) : sv_text_json("");   /* CombatTracker.getDeathMessage */
     Entity *killer = combat_death_attacker(e);        /* CombatTracker.getBestAttacker */
     Buf b = {0};
     pw_varint(&b, 2);                                 /* SPacketCombatEvent.Event.ENTITY_DIED */
@@ -639,6 +669,13 @@ int server_queue_dimension_change(Entity *e, int dim) {
     return 1;
 }
 
+/* EntityPlayerMP.isInvulnerableDimensionChange, for its attackEntityFrom (entity_living.c) */
+int server_player_changing_dimension(const Entity *e) {
+    if (!g_server.running || !e || e->kind != ENT_PLAYER) return 0;
+    ServerPlayer *sp = sv_player_of(e);
+    return sp && sp->c && sp->invulnerable_dimension_change;
+}
+
 /* Entity.changeDimension for an entity that is not a player (Entity.onEntityUpdate's portal travel, BlockEndPortal):
  * the entity leaves its WorldServer and a copy of it (EntityList.newEntity + copyDataFromOld: its NBT, without
  * "Dimension") is spawned in the other one with forceSpawn, at the scaled coordinates moved into an existing portal
@@ -660,6 +697,9 @@ int sv_entity_change_dimension(Entity *e, int dim) {
     if (!g_server.running || !e || e->kind == ENT_PLAYER || e->isDead) return 0;
     World *from = e->world;
     if (!from || from->is_remote || sv_world(from->dimension) != from) return 0;
+    /* Entity.changeDimension's first check: ForgeHooks.onTravelToDimension (EntityTravelToDimensionEvent); a
+     * cancelled one stays where it is (taken: nothing else moves it) */
+    if (!mods_event_travel_dimension(e, dim)) return 1;
     int i = from->dimension;
     int to_dim = (i == 1 && dim == 1) ? 0 : dim;
     World *to = sv_world_open(to_dim);
@@ -744,8 +784,15 @@ static void sv_player_sleep_tick(ServerPlayer *sp) {
         if (++p->sleep_timer > 100) p->sleep_timer = 100;
         World *w = p->e.world;
         const Block *bed = block_by_name("bed");
-        int in_bed = w && bed && bs_block(world_get_state(w, p->bed_x, p->bed_y, p->bed_z)) == bed;
-        if (!in_bed || (w && w->skylight_subtracted < 4)) sv_wake_player(sp);
+        /* Forge: isInBed is SleepingLocationCheckEvent's answer (DEFAULT: the bed block is there), and
+         * fireSleepingTimeCheck's ALLOW / DENY replaces !isDaytime */
+        int loc = mods_event_sleep_check(1, &p->e, p->bed_x, p->bed_y, p->bed_z);
+        int in_bed = loc > 0 || (loc == 0 && w && bed && bs_block(world_get_state(w, p->bed_x, p->bed_y, p->bed_z)) == bed);
+        if (!in_bed) sv_wake_player(sp, 1, 0);                                  /* wakeUpPlayer(true, true, false) */
+        else {
+            int t = mods_event_sleep_check(0, &p->e, p->bed_x, p->bed_y, p->bed_z);
+            if (t < 0 || (t == 0 && w && w->skylight_subtracted < 4)) sv_wake_player(sp, 0, 1);   /* (false, true, true) */
+        }
     } else if (p->sleep_timer > 0 && ++p->sleep_timer >= 110) {
         p->sleep_timer = 0;
     }
@@ -759,9 +806,12 @@ void sv_player_tick(ServerPlayer *sp) {
     sp->first_good[1] = sp->last_good[1] = sp->p->e.posY;
     sp->first_good[2] = sp->last_good[2] = sp->p->e.posZ;
     sv_capture_ridden(sp);
-    sv_dig_tick(sp);             /* EntityPlayerMP.onUpdate: interactionManager.updateBlockRemoving() first */
+    /* EntityPlayerMP.onUpdate, which WorldServer.tickPlayers runs for the players in World.playerEntities - so not
+     * for one the End's exit portal took out (remove_player_from_world): no digging, no spectator camera */
+    int in_world = !sp->removed_from_world;
+    if (in_world) sv_dig_tick(sp);   /* EntityPlayerMP.onUpdate: interactionManager.updateBlockRemoving() first */
     sv_player_portal_tick(sp);
-    sv_spectator_tick(sp);
+    if (in_world) sv_spectator_tick(sp);
     sv_player_sync(sp);
     sp->network_tick_count++;
     sp->last_move_packets = sp->move_packets;
@@ -803,7 +853,8 @@ void sv_player_tick(ServerPlayer *sp) {
     if (sp->last_active > 0 && g_server.player_idle_timeout > 0 &&
         now - sp->last_active > (int64_t)g_server.player_idle_timeout * 60000)
         sv_disconnect_tr(sp->c, "multiplayer.disconnect.idling");
-    sv_window_tick(sp);
+    /* the open container's detectAndSendChanges is EntityPlayerMP.onUpdate's, run with the world's entities
+     * (server_net.c sv_tick_world), after the pickups */
     sv_progress_tick(sp);
     {
         /* captureCurrentPosition / onUpdateEntity / setPositionAndRotation(firstGood): whatever the server-side
@@ -811,6 +862,11 @@ void sv_player_tick(ServerPlayer *sp) {
         Entity *pe = &sp->p->e;
         double gx = pe->posX, gy = pe->posY, gz = pe->posZ;
         player_server_tick(sp->p);   /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate (player.c) */
+        /* the rest of EntityPlayer.onUpdate / onLivingUpdate (the effects counting down, the cooldowns, the items
+         * it walks into) is run by the world's entity loop for everybody in it (entity.c); a player the End's exit
+         * portal took out of the world is in no entity loop, but onUpdateEntity is NetHandlerPlayServer.update's
+         * and goes on while the credits run */
+        if (sp->p && sp->removed_from_world) entity_player_tick_extras(sp->p);
         if (sp->p && (pe->posX != gx || pe->posY != gy || pe->posZ != gz))
             entity_net_set_position_and_rotation(pe, gx, gy, gz, pe->rotationYaw, pe->rotationPitch);
     }
@@ -837,8 +893,39 @@ void sv_players_tick(void) {
  * Player here is kept instead and reset in place, which is the same thing on the wire: the id does not change and
  * the client rebuilds its own EntityPlayerSP from SPacketRespawn either way. */
 
+int sv_player_in_world(const ServerPlayer *sp, const World *w) {
+    return sp && sp->p && w && sp->p->e.world == w && !sp->removed_from_world;
+}
+
+/* World.removeEntity for an EntityPlayerMP, which is what the End's exit portal does to it (changeDimension):
+ * removePassengers / dismountRidingEntity, setDead, playerEntities.remove (updateAllPlayersSleepingFlag works the
+ * list out afresh here: server_all_players_asleep) and onEntityRemoved -> EntityTracker.untrack, whose
+ * removeFromTrackedPlayers makes every entry forget the player (without destroy packets to it) and whose own entry
+ * goes with an SPacketDestroyEntities to everybody who was tracking it; WorldServer.onEntityRemoved drops it from
+ * entitiesById. Nothing else: EntityPlayerMP.world, dimension and position stay, so do its PlayerChunkMap entry
+ * and its place in the PlayerList, and NetHandlerPlayServer.update goes on calling onUpdateEntity for it. What the
+ * world did for it stops - WorldServer.tickPlayers' EntityPlayerMP.onUpdate (the open container's
+ * detectAndSendChanges, the entityRemoveQueue), mobs and the dragon finding it, selectors, the boss bars - until
+ * recreatePlayerEntity puts it in the overworld. A second call (it stands in the portal, so every tick's
+ * collisions ask again) changes nothing. */
+static void remove_player_from_world(ServerPlayer *sp, World *w) {
+    Player *p = sp->p;
+    if (!w || sp->removed_from_world) return;
+    entity_remove_passengers(&p->e);
+    if (p->e.riding) entity_dismount(&p->e);
+    p->e.isDead = 1;
+    sv_track_player_removed(sp, w);
+    world_remove_entity_ptr(w, &p->e);
+    sp->removed_from_world = 1;
+}
+
 /* the work shared by both: take the player out of `from`, put it into `to`, and move the server's per-world views
- * (EntityTracker, PlayerChunkMap) with it */
+ * (EntityTracker, PlayerChunkMap) with it.
+ *
+ * `from` may have let the player go already (remove_player_from_world: the End exit, whose respawn lands here),
+ * as recreatePlayerEntity's untrack and removeEntityDangerously find it gone in vanilla: the tracker has no entry
+ * left to destroy and world_remove_entity_ptr finds nothing to take out, so nothing happens twice. The chunk map
+ * is the one view World.removeEntity left alone, and it is let go of here. */
 static void move_player_between_worlds(ServerPlayer *sp, World *from, World *to) {
     Player *p = sp->p;
     if (from) {
@@ -846,6 +933,7 @@ static void move_player_between_worlds(ServerPlayer *sp, World *from, World *to)
         sv_chunkmap_remove_player(sp, from);
         world_remove_entity_ptr(from, &p->e);
     }
+    sp->removed_from_world = 0;
     p->e.world = to;
     p->e.dimension = to->dimension;
     p->e.isDead = 0;
@@ -853,9 +941,7 @@ static void move_player_between_worlds(ServerPlayer *sp, World *from, World *to)
      * destroy queue of the world it just left has nothing left to name (EntityPlayerMP.entityRemoveQueue is a
      * field of the new EntityPlayerMP in vanilla, and therefore empty) */
     sp->remove_queue_count = 0;
-    /* World.spawnEntity with the id it already had: the client knows this player by that id and nothing about the
-     * respawn changes it (EntityPlayerMP.setEntityId in recreatePlayerEntity) */
-    world_add_entity_id(to, &p->e, p->e.id);
+    /* World.spawnEntity waits for prepare_player, once the player stands where it arrives */
 }
 
 /* PlayerList.updateTimeAndWeatherForPlayer */
@@ -870,9 +956,19 @@ static void update_time_and_weather(ServerPlayer *sp, World *w) {
     }
 }
 
-/* PlayerList.preparePlayer + ChunkProviderServer.provideChunk for the chunk the player lands in */
+/* PlayerList.preparePlayer + ChunkProviderServer.provideChunk for the chunk the player lands in, with the
+ * WorldServer.spawnEntity that goes with it in both callers (transferEntityToWorld's after placeInPortal,
+ * recreatePlayerEntity's after addPlayer).
+ *
+ * The spawn comes last, at the position the player arrives at: World.onEntityAdded -> EntityTracker.track makes
+ * its entry there and tests every player against it. Spawned where it left from - as the player used to be, in
+ * move_player_between_worlds - the entry carried the old dimension's coordinates, nobody near the arrival point
+ * was shown the player, and nothing tested them again until it had moved four blocks. */
 static void prepare_player(ServerPlayer *sp, World *to) {
     sv_chunkmap_add_player(sp);
+    /* World.spawnEntity with the id it already had: the client knows this player by that id and nothing about the
+     * respawn changes it (EntityPlayerMP.setEntityId in recreatePlayerEntity) */
+    world_add_entity_id(to, &sp->p->e, sp->p->e.id);
     sv_track_player_added(sp);
     world_get_chunk(to, floor_i(sp->p->e.posX) >> 4, floor_i(sp->p->e.posZ) >> 4);
 }
@@ -890,6 +986,8 @@ void sv_respawn(ServerPlayer *sp, int end_exit) {
     if (!to) { sv_disconnect_tr(sp->c, "multiplayer.disconnect.generic"); return; }
     sv_window_close(sp, 0);                          /* closeContainer: the container's world is about to go */
     move_player_between_worlds(sp, from, to);
+    /* the new EntityPlayerMP starts with invulnerableDimensionChange false; the End exit had set it on the old one */
+    sp->invulnerable_dimension_change = 0;
     if (end_exit) {
         /* conqueredEnd: the player keeps what it is carrying and is put at the world spawn (or its bed) */
         sp->queued_end_exit = 0;
@@ -902,6 +1000,7 @@ void sv_respawn(ServerPlayer *sp, int end_exit) {
      * which single player has been running since before there was a server */
     int had_bed = p->has_spawn;
     player_respawn(p);
+    p->sb_last_set = 0;   /* the new EntityPlayerMP's last...Score fields start from MIN_VALUE again */
     sv_player_set_game_type(sp, p->game_type);       /* setPlayerGameTypeBasedOnOther, before the packets below */
     /* recreatePlayerEntity: a bed that is no longer there is SPacketChangeGameState(0), which is what makes the
      * client print "tile.bed.notValid" (player_respawn's own status hook only serves the local player) */
@@ -913,6 +1012,11 @@ void sv_respawn(ServerPlayer *sp, int end_exit) {
     update_time_and_weather(sp, to);
     sv_update_permission_level(sp);
     prepare_player(sp, to);
+    /* EntityPlayerMP.copyFrom's last line: ForgeEventFactory.onPlayerClone(new, old, wasDeath). The engine keeps one
+     * player, so to a Lua listener the two are the same entity; the Forge layer hands its handlers the view of the
+     * player as it was and a new one from here on, as Forge's recreatePlayerEntity does. Posted once the player is
+     * in its world again, where the new view can see it. */
+    mods_event_player_clone(&p->e, &p->e, !end_exit);
     sv_window_init(sp);                              /* addSelfToInternalCraftingInventory */
     sv_window_send_all(sp);
     /* setHealth(getHealth()) - the change detection starts again, so the next tick sends health and food */
@@ -938,11 +1042,19 @@ void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place) {
     Player *p = sp->p;
     World *from = p->e.world;
     if (!from) return;
+    /* EntityPlayerMP.changeDimension's first line: ForgeHooks.onTravelToDimension */
+    if (!mods_event_travel_dimension(&p->e, dim)) return;
     int old_dim = from->dimension;
-    /* EntityPlayerMP.changeDimension: asking for dimension 1 while in it means "leave the End". The credits are a
-     * client screen, so the server only sends the game-state packet that opens them and waits for the
-     * CPacketClientStatus(PERFORM_RESPAWN) that follows. */
+    /* EntityPlayerMP.changeDimension: asking for dimension 1 while in it means "leave the End". The player leaves
+     * the End's world there and then (World.removeEntity: nobody sees it standing in the portal while the credits
+     * run, and nothing in the End can reach it), but goes nowhere yet: the credits are a client screen, so the
+     * server only sends the game-state packet that opens them and waits for the CPacketClientStatus(PERFORM_RESPAWN)
+     * that follows (recreatePlayerEntity, sv_respawn). invulnerableDimensionChange is changeDimension's first line,
+     * and only a teleport confirmation clears it (processPlayer ignores the player while queuedEndExit is set), so
+     * nothing hurts it meanwhile, /kill included. The host is an ordinary loopback client and comes this way too. */
     if (old_dim == 1 && dim == 1) {
+        sp->invulnerable_dimension_change = 1;
+        remove_player_from_world(sp, from);
         if (!sp->queued_end_exit) {
             sp->queued_end_exit = 1;
             sv_send_game_state(sp, 4, p->seen_credits ? 0.0f : 1.0f);
@@ -1058,4 +1170,25 @@ void sv_spectate_teleport(ServerPlayer *sp, Entity *target) {
     sv_window_send_all(sp);
     sp->last_health = -1.0e8f;                       /* setPlayerHealthUpdated */
     sv_send_held_item(sp);
+}
+
+/* WorldServer.updateWeather's broadcasts. World.updateWeather (world_tick) has just moved the strengths, so
+ * prev_rain_strength is what isRaining read before it: a change of either strength goes to the players in that
+ * dimension (sendPacketToAllPlayersInDimension), and rain starting or stopping to every player, as vanilla sends it. */
+void sv_weather_broadcast(World *w) {
+    if (!g_server.running || !w) return;
+    int was = w->prev_rain_strength > 0.2f, is = w->rain_strength > 0.2f;
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp || !sp->p) continue;
+        World *pw = sp->p->e.world;
+        int here = pw && pw->dimension == w->dimension;
+        if (here && w->prev_rain_strength != w->rain_strength) sv_send_game_state(sp, 7, w->rain_strength);
+        if (here && w->prev_thunder_strength != w->thunder_strength) sv_send_game_state(sp, 8, w->thunder_strength);
+        if (was != is) {
+            sv_send_game_state(sp, was ? 2 : 1, 0.0f);
+            sv_send_game_state(sp, 7, w->rain_strength);
+            sv_send_game_state(sp, 8, w->thunder_strength);
+        }
+    }
 }

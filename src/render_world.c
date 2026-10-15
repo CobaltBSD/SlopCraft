@@ -1,5 +1,5 @@
 /* render_world.c - EntityRenderer / RenderGlobal environment rendering: lightmap, fog colour and fog, sky dome,
- * sunrise glow, sun, moon, stars, clouds, block selection box and camera transforms. GL 1.1 only. */
+ * sunrise glow, sun, moon, stars, clouds, block selection box and camera transforms. */
 #include "render_world.h"
 #include "mods.h"
 #include "render.h"
@@ -11,6 +11,8 @@
 #include "game.h"
 #include "platform.h"
 #include "net.h"
+#include "render_shader.h"
+#include "ultrafps.h"   /* UltraFPS: sky, stars, sun and moon, fog, lightmap rate */
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,6 +20,7 @@ int player_is_hand_active(Player *p);   /* item_use.c */
 int player_active_hand(Player *p);
 
 float gen_biome_temperature_at(int id, int x, int y, int z);  /* gen_biome.c */
+int gen_biome_sky_color(int id);                              /* gen_biome.c: a Lua biome's own, -1 */
 
 static GLuint sky_list, sky_list2, star_list;
 static float light_brightness[16];
@@ -287,7 +290,8 @@ void rw_tick(World *w, Player *p) {
     }
     torch_flicker_dx = (float)((double)torch_flicker_dx * 0.9);
     torch_flicker_x += torch_flicker_dx - torch_flicker_x;
-    lightmap_needed = 1;
+    /* UltraFPS "Lightmap": every n-th tick only (the flicker above still advances every tick); always without it */
+    if (ultra_lightmap_due()) lightmap_needed = 1;
     float d = (float)g_options.render_distance / 32.0f;
     /* World.getLightBrightness(new BlockPos(renderViewEntity)): the block at the feet, not the eyes */
     Entity *v = rw_view_entity(p);
@@ -305,6 +309,7 @@ void rw_tick(World *w, Player *p) {
     }
     cloud_ticks++;
     render_damage_tick();   /* RenderGlobal.updateClouds */
+    chunks_light_tick();    /* and its setLightUpdates pass */
     if (activation_ticks > 0 && --activation_ticks == 0) stack_free(&activation_item);
     /* Minecraft.runTick decrements lastLightningBolt; a client EntityLightningBolt with lightningState >= 0 sets 2 */
     if (lightning_flash > 0) lightning_flash--;
@@ -395,9 +400,12 @@ Vec3d rw_sky_color_body(World *w, Entity *e, float partial) {
     float angle = world_get_celestial_angle(w, partial);
     float f = clampf(mh_cos(angle * ((float)M_PI * 2.0f)) * 2.0f + 0.5f, 0.0f, 1.0f);
     int x = floor_i(e->posX), y = floor_i(e->posY), z = floor_i(e->posZ);
-    float temp = gen_biome_temperature_at(world_get_biome(w, x, z), x, y, z);
+    int biome = world_get_biome(w, x, z);
+    float temp = gen_biome_temperature_at(biome, x, y, z);
     temp = clampf(temp / 3.0f, -1.0f, 1.0f);
     int c = hsv_to_rgb(0.62222224f - temp * 0.05f, 0.5f + temp * 0.1f, 1.0f);
+    int own = gen_biome_sky_color(biome);   /* a Lua mod's biome's getSkyColorByTemp (luareg) */
+    if (own >= 0) c = own;
     float r = (float)(c >> 16 & 255) / 255.0f * f, g = (float)(c >> 8 & 255) / 255.0f * f, b = (float)(c & 255) / 255.0f * f;
     float rs = rain(w, partial);
     if (rs > 0.0f) {
@@ -544,6 +552,13 @@ void rw_update_fog_color(World *w, Player *p, float partial) {
     glClearColor(fog_r, fog_g, fog_b, 0.0f);
 }
 
+/* EntityRenderer.setupFog's glFogi(GL_FOG_DISTANCE_MODE_NV, GL_EYE_RADIAL_NV) when the context has
+ * GL_NV_fog_distance: fog by the true distance from the eye instead of the eye-plane depth. Vanilla sets it on the
+ * linear branches only and never clears it, so once set it holds for every later fog mode too, as here. */
+static void fog_radial(void) {
+    if (gl_caps()->nv_fog_distance) glFogi(0x855A, 0x855B);
+}
+
 /* EntityRenderer.setupFog (mode -1 = sky, 0 = terrain) */
 void rw_setup_fog(World *w, Player *p, int mode, float partial) {
     GLfloat col[4] = {fog_r, fog_g, fog_b, 1.0f};
@@ -565,6 +580,7 @@ void rw_setup_fog(World *w, Player *p, int mode, float partial) {
         glFogi(GL_FOG_MODE, GL_LINEAR);
         if (mode == -1) { glFogf(GL_FOG_START, 0.0f); glFogf(GL_FOG_END, f2 * 0.8f); }
         else { glFogf(GL_FOG_START, f2 * 0.25f); glFogf(GL_FOG_END, f2); }
+        fog_radial();
     } else if (m == &MAT_WATER) {
         glFogi(GL_FOG_MODE, GL_EXP);
         if (!entity_is_living(v)) glFogf(GL_FOG_DENSITY, 0.1f);
@@ -582,12 +598,20 @@ void rw_setup_fog(World *w, Player *p, int mode, float partial) {
             glFogf(GL_FOG_START, far_dist * 0.75f);
             glFogf(GL_FOG_END, far_dist);
         }
+        fog_radial();
         /* WorldProvider.doesXZShowFog (the Nether) or GuiBossOverlay.shouldCreateFog (the dragon fight) */
         if (w->dimension == -1 || (boss_flags & 4)) {
             glFogf(GL_FOG_START, far_dist * 0.05f);
             glFogf(GL_FOG_END, (far_dist < 192.0f ? far_dist : 192.0f) * 0.5f);
         }
         mods_sky_fog_render(mode, far_dist, partial);   /* ForgeHooksClient.onFogRender */
+        /* UltraFPS "Fog: OFF": the distance fog of the terrain pass starts beyond the far plane, so it never shows
+         * (the sky's own fog, which blends the sky dome into the horizon, and the fogs of water, lava and
+         * blindness stay - those tell the player something) */
+        if (mode != -1 && !UF_ON(fog)) {
+            glFogf(GL_FOG_START, far_dist * 4.0f);
+            glFogf(GL_FOG_END, far_dist * 5.0f);
+        }
     }
     glEnable(GL_FOG);
 }
@@ -612,7 +636,8 @@ static float fov_modifier(Player *p) {
             f *= 1.0f - f1 * 0.15f;
         }
     }
-    return f;
+    /* Forge's last line: ForgeHooksClient.getOffsetFOV(this, f) - FOVUpdateEvent's newfov */
+    return mods_event_fov_update(&p->e, f);
 }
 
 /* EntityRenderer.updateFovModifierHand: the render view entity's modifier when it is a player, else 1 */
@@ -918,6 +943,7 @@ void rw_render_debug(World *w, Player *p, float partial) {
 void rw_render_sky(World *w, Player *p, float partial) {
     /* RenderGlobal.renderSky: WorldProvider.getSkyRenderer, when there is one, draws the sky instead */
     if (mods_sky_render(w->dimension, MOD_SKY_RENDERER, partial)) return;
+    if (!UF_ON(sky)) return;   /* UltraFPS "Sky: OFF": the frame's clear colour (the fog colour) is the sky */
     if (!world_dimension_is_surface(w->dimension)) {      /* RenderGlobal.renderSky: provider.isSurfaceWorld() */
         if (w->dimension == 1) {
             /* RenderGlobal.renderSkyEnd */
@@ -988,29 +1014,31 @@ void rw_render_sky(World *w, Player *p, float partial) {
     glColor4f(1.0f, 1.0f, 1.0f, bright);
     glRotatef(-90.0f, 0.0f, 1.0f, 0.0f);
     glRotatef(angle * 360.0f, 1.0f, 0.0f, 0.0f);
-    float s = 30.0f;
-    tex_bind("textures/environment/sun.png");
-    glBegin(GL_QUADS);
-    glTexCoord2f(0, 0); glVertex3f(-s, 100.0f, -s);
-    glTexCoord2f(1, 0); glVertex3f(s, 100.0f, -s);
-    glTexCoord2f(1, 1); glVertex3f(s, 100.0f, s);
-    glTexCoord2f(0, 1); glVertex3f(-s, 100.0f, s);
-    glEnd();
-    s = 20.0f;
-    tex_bind("textures/environment/moon_phases.png");
-    int phase = world_get_moon_phase(w);
-    float u0 = (float)(phase % 4) / 4.0f, v0 = (float)(phase / 4 % 2) / 2.0f;
-    float u1 = (float)(phase % 4 + 1) / 4.0f, v1 = (float)(phase / 4 % 2 + 1) / 2.0f;
-    glBegin(GL_QUADS);
-    glTexCoord2f(u1, v1); glVertex3f(-s, -100.0f, s);
-    glTexCoord2f(u0, v1); glVertex3f(s, -100.0f, s);
-    glTexCoord2f(u0, v0); glVertex3f(s, -100.0f, -s);
-    glTexCoord2f(u1, v0); glVertex3f(-s, -100.0f, -s);
-    glEnd();
+    if (UF_ON(sun_moon)) {   /* UltraFPS "Sun & Moon" */
+        float s = 30.0f;
+        tex_bind("textures/environment/sun.png");
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 0); glVertex3f(-s, 100.0f, -s);
+        glTexCoord2f(1, 0); glVertex3f(s, 100.0f, -s);
+        glTexCoord2f(1, 1); glVertex3f(s, 100.0f, s);
+        glTexCoord2f(0, 1); glVertex3f(-s, 100.0f, s);
+        glEnd();
+        s = 20.0f;
+        tex_bind("textures/environment/moon_phases.png");
+        int phase = world_get_moon_phase(w);
+        float u0 = (float)(phase % 4) / 4.0f, v0 = (float)(phase / 4 % 2) / 2.0f;
+        float u1 = (float)(phase % 4 + 1) / 4.0f, v1 = (float)(phase / 4 % 2 + 1) / 2.0f;
+        glBegin(GL_QUADS);
+        glTexCoord2f(u1, v1); glVertex3f(-s, -100.0f, s);
+        glTexCoord2f(u0, v1); glVertex3f(s, -100.0f, s);
+        glTexCoord2f(u0, v0); glVertex3f(s, -100.0f, -s);
+        glTexCoord2f(u1, v0); glVertex3f(-s, -100.0f, -s);
+        glEnd();
+    }
     glDisable(GL_TEXTURE_2D);
     float star = clampf(1.0f - (mh_cos(angle * ((float)M_PI * 2.0f)) * 2.0f + 0.25f), 0.0f, 1.0f);
     star = star * star * 0.5f * bright;
-    if (star > 0.0f) {
+    if (star > 0.0f && UF_ON(stars)) {   /* UltraFPS "Stars" */
         glColor4f(star, star, star, star);
         glCallList(star_list);
     }

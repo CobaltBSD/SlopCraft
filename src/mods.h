@@ -13,13 +13,27 @@
  * into them holds the bus lock (mods_lock: recursive, one owning thread at a time), and the other thread waits.
  * With Lua mods loaded the server's thread also holds a second lock, the tick lock, across each whole tick
  * (server_net.c), and on the client's thread every entry that may run Lua takes it before the bus lock; so the Lua
- * state only ever sees the server's worlds where they are whole - between two ticks, or between two chunks a tick
- * loads - whichever thread it runs on: what the client's thread runs (the tick event, sc.schedule,
- * drawing, key bindings) may read and change them as it did when the server ticked on the client's thread. The Forge
- * layer's calls, which only reach the world of their own side, take the bus lock alone (mods_lock_forge) and do not
- * wait for the server's tick. The Lua API's client-only effects (sc.chat, sc.gui.open) asked for on the server's
- * thread are run on the client's at its next frame. The chunk mesher, the region writer, the terrain generation
- * workers, the socket readers and the audio mixer never call a mod.
+ * state only ever sees the server's worlds where they are whole - between two ticks, or at the points inside one where
+ * the server lets a waiting client in (mods_lock_yield, from sv_bus_yield: between two chunks the PlayerChunkMap
+ * loads and before each populate of one, between two chunks of the random-tick pass) - whichever thread it runs on:
+ * what the client's thread runs (the tick event, sc.schedule, drawing, key bindings) may read and change them as it
+ * did when the server ticked on the client's thread. The Forge layer's calls, which only reach the world of their
+ * own side, take the bus lock alone (mods_lock_forge) and do not wait for the server's tick; and a Forge mod's
+ * worldgen call, which holds the bus lock for tens of milliseconds, lets them in while it runs, at its block reads
+ * and writes (mods.c, A MOD'S WORLDGEN, LET INTO). The Lua API's client-only effects (sc.chat, sc.gui.open) asked
+ * for on the server's thread are run on the client's at its next frame. The chunk mesher, the region writer, the
+ * terrain generation workers, the socket readers and the audio mixer never call a mod.
+ *
+ * What the client's frame takes, in order: its ticks' tick events (mods_lock, waiting for the server to reach the
+ * end of its tick or one of the points above - the server then stands aside for the rest of the client's turn,
+ * mods_lock_yield); the Lua mods' drawing callbacks for the whole frame, recorded at once and only if the locks are
+ * free or the server is standing aside (mod_lua_ext.c, THE FRAME'S RECORDINGS: a frame that comes while the server
+ * ticks draws the last recordings again, and waits only when they are half a second old); then the turn ends
+ * (game.c, before the frame is drawn), and what remains are the Forge layer's calls, each holding the bus lock for
+ * one call into the JVM and waiting at most for the server's current call into it to end or to reach a block of a
+ * mod's worldgen. So the longest the frame waits is one populate of a mod's chunk (the tick lock: the tick event,
+ * once a tick) or one call of the server's into the JVM that is not a populate (the bus lock: a chunk's generate,
+ * a few milliseconds of a mod's noise).
  *
  * NOTHING LOADED, NOTHING HAPPENS. Every entry point here begins with a check on mods_active(), which is 0 until
  * a mod has actually been loaded. With an empty (or missing) mods directory, or in a build without LuaJIT, the
@@ -47,6 +61,7 @@ struct EntityType;
 struct Game;
 struct Item;
 struct Block;
+struct DamageSource;
 
 /* ---- lifecycle ---------------------------------------------------------------------------------------------
  * The order matters and is fixed by the engine's own startup, which is why these are five calls and not one:
@@ -77,6 +92,8 @@ void mods_start(struct Game *g);
 void mods_shutdown(void);
 
 /* 0 when no mod is loaded. Every hook below returns immediately on 0. */
+/* System.getProperty("java.version") of the JVM the Forge layer runs (forge_main.c), "" without one */
+extern char g_jvm_java_version[64];
 int  mods_active(void);
 int  mods_count(void);                      /* loaded mods */
 const char *mods_id_at(int i);
@@ -84,9 +101,22 @@ const char *mods_version_at(int i);
 /* the manifest's "name" and "description", for the mods screen; never NULL */
 const char *mods_name_at(int i);
 const char *mods_desc_at(int i);
+/* and the rest of GuiModList.Info for a Lua mod: mod.json's "authors" (field 0), "url" (1) and "credits" (2), never
+ * NULL; its "logoFile" read out of the mod (a PNG), or NULL; and a Forge mod's file out of its jar (the logo) */
+const char *mods_info_at(int i, int field);
+uint8_t *mods_logo_at(int i, size_t *len);
+uint8_t *mods_forge_jar_file(const char *modid, const char *name, size_t *len);
 /* the mods that were found but refused to load, with why - the mod list screen and the log use this */
 int  mods_failed_count(void);
 const char *mods_failed_at(int i, const char **reason);
+/* A registry the engine could not add to: a block, item, entity or dimension refused because its table or its id
+ * space is full, or the id Forge gave a block is the engine's already. Under Forge the registry throws ("Invalid id
+ * ... - maximum id range exceeded") and FML halts the game; going on would make every such block air in every world
+ * without a word. So it is recorded (and logged) here, and the game stops on a screen that says so once loading is
+ * over (game.c, screen_mod_loading_error) instead of opening a world. */
+void mods_registry_full(const char *kind, const char *mod, const char *name, const char *why);
+int  mods_registry_full_count(void);          /* how many were refused */
+const char *mods_registry_full_line(int i);   /* "block aoa3:x: why", for the first few (NULL past them) */
 
 /* ---- the event bus -----------------------------------------------------------------------------------------
  * Forge's shape: a listener registers for a named event at one of five priorities, sees the event in priority
@@ -125,7 +155,8 @@ enum {
     MOD_EV_SERVER_STOP,       /* FMLServerStoppingEvent. */
     /* the client's input, as Forge's InputEvent fires it: a key or a mouse button went down or up while the player
      * was in the world with no screen open (Minecraft.runTickKeyboard / runTickMouse) */
-    MOD_EV_KEY_INPUT,         /* KeyInputEvent / MouseInputEvent: i0 = LWJGL key code (a mouse button is -100 + button),
+    MOD_EV_KEY_INPUT,         /* KeyInputEvent / MouseInputEvent: i0 = LWJGL key code (a mouse button is -100 + button,
+                               * -101 the wheel: LWJGL's button -1),
                                * i1 = 1 pressed, 0 released. */
     /* a world's life, as WorldEvent: the server opened one (or the client joined one), saved it, is closing it */
     MOD_EV_WORLD_LOAD,        /* WorldEvent.Load: w. */
@@ -139,8 +170,170 @@ enum {
      * none), as FML's ServerTickEvent and WorldTickEvent bracket MinecraftServer.tick and each WorldServer's tick */
     MOD_EV_SERVER_TICK,       /* i0: 0 = start, 1 = end. Not posted while the integrated server is paused. */
     MOD_EV_WORLD_TICK,        /* w (a server world), i0: 0 = start, 1 = end. */
+    /* ---- the rest of Forge's game events, each where Forge's patches to vanilla post it (mods_event_* in
+     * mods.c, the call sites named there). From here on an event reaches the Forge layer only while a Forge
+     * handler listens for its class (mods_forge_gate): most of these come once per entity or block, and an event
+     * nobody listens to costs a load and a branch. "rw" marks what a listener may change. */
+    MOD_EV_LIVING_UPDATE,     /* LivingEvent.LivingUpdateEvent, both sides, at the start of a living thing's tick:
+                               * w, entity. Cancellable (the rest of the tick is skipped, as Forge returns from
+                               * EntityLivingBase.onUpdate). */
+    MOD_EV_LIVING_JUMP,       /* LivingEvent.LivingJumpEvent, at the end of EntityLivingBase.jump: entity. */
+    MOD_EV_LIVING_FALL,       /* LivingFallEvent, at the start of EntityLivingBase.fall: entity, f0 = the distance (rw),
+                               * f1 = the damage multiplier (rw). Cancellable (no fall damage, no sound). */
+    MOD_EV_LIVING_DROPS,      /* LivingDropsEvent (PlayerDropsEvent for a player), server: entity, other = the
+                               * damage's true source, s0 = damage type, i0 = looting level, i1 = recently hit,
+                               * stacks = what it drops (rw). Cancellable (nothing is dropped). */
+    MOD_EV_LIVING_XP_DROP,    /* LivingExperienceDropEvent, server: entity, other = the attacking player, i0 = the
+                               * experience (rw), i1 = the original amount. Cancellable (no orbs). */
+    MOD_EV_LIVING_SET_TARGET, /* LivingSetAttackTargetEvent, server: entity, other = the new target (NULL: none). */
+    MOD_EV_LIVING_HEAL,       /* LivingHealEvent: entity, f0 = the amount (rw). Cancellable. */
+    MOD_EV_LIVING_DAMAGE,     /* LivingDamageEvent, server, after armour, potions and absorption: entity, s0 = damage
+                               * type, other = the source, f0 = the amount (rw). Cancellable. */
+    MOD_EV_LIVING_KNOCKBACK,  /* LivingKnockBackEvent: entity, other = the attacker, f0 = strength (rw), d0 / d1 = the
+                               * x / z ratio (rw). Cancellable. */
+    MOD_EV_STRUCK_BY_LIGHTNING, /* EntityStruckByLightningEvent, server: entity, other = the bolt. Cancellable. */
+    MOD_EV_ENTITY_MOUNT,      /* EntityMountEvent: entity = the rider, other = the mount, i0 = 1 mounting, 0
+                               * dismounting. Cancellable. */
+    MOD_EV_TRAVEL_DIMENSION,  /* EntityTravelToDimensionEvent, server: entity, i0 = the dimension. Cancellable. */
+    MOD_EV_ITEM_TOSS,         /* ItemTossEvent, server: entity = the item, other = the player. Cancellable (the item
+                               * is gone: Forge returns null for it). */
+    MOD_EV_ITEM_EXPIRE,       /* ItemExpireEvent, server: entity = the item, i0 = the extra life (rw). Cancellable (it
+                               * lives i0 ticks more). */
+    MOD_EV_ENTITY_INTERACT,   /* PlayerInteractEvent.EntityInteract: entity = the player, other = the target, i0 = hand.
+                               * Cancellable. */
+    MOD_EV_BLOCK_CLICK,       /* PlayerInteractEvent.LeftClickBlock: w, entity = the player, x/y/z, i0 = face.
+                               * Cancellable; result as MOD_EV_BLOCK_INTERACT's (useBlock / useItem DENY). */
+    MOD_EV_PLAYER_CLONE,      /* PlayerEvent.Clone, server: entity = the player now, other = the player before, i0 = 1
+                               * after a death, 0 after leaving the End. */
+    MOD_EV_START_TRACKING,    /* PlayerEvent.StartTracking, server: entity = the player, other = what it now sees. */
+    MOD_EV_STOP_TRACKING,     /* PlayerEvent.StopTracking: the same, when it stops. */
+    MOD_EV_PLAYER_SLEEP,      /* PlayerSleepInBedEvent, server: entity, x/y/z = the bed; i0 (rw): 0 go on, n > 0 the
+                               * EntityPlayer.SleepResult of ordinal n - 1 instead. */
+    MOD_EV_PLAYER_WAKE,       /* PlayerWakeUpEvent: entity, i0 = wake immediately, i1 = update the world, i2 = set
+                               * the spawn. */
+    MOD_EV_PICKUP_XP,         /* PlayerPickupXpEvent, server: entity = the player, other = the orb. Cancellable. */
+    MOD_EV_HARVEST_DROPS,     /* BlockEvent.HarvestDropsEvent, server: w, x/y/z, i0 = the state, entity = the
+                               * harvester (NULL: none), i1 = fortune, i2 = silk touch, f0 = the drop chance (rw),
+                               * stacks = the drops (rw). */
+    MOD_EV_CHUNK_LOAD,        /* ChunkEvent.Load, both sides: w, x/z = the chunk. */
+    MOD_EV_CHUNK_UNLOAD,      /* ChunkEvent.Unload: w, x/z. */
+    MOD_EV_CROP_GROW_PRE,     /* BlockEvent.CropGrowEvent.Pre, server: w, x/y/z, i0 = the state; i1 (rw) the result:
+                               * 1 ALLOW (grow now), -1 DENY, 0 DEFAULT (the random chance). */
+    MOD_EV_CROP_GROW_POST,    /* BlockEvent.CropGrowEvent.Post: w, x/y/z, i0 = the state before, i1 = after. */
+    MOD_EV_CHECK_SPAWN,       /* LivingSpawnEvent.CheckSpawn, server: w, entity (made, not yet in the world), s0 = its
+                               * type, d0..d2 = where, i0 = 1 from a spawner; i1 (rw) the result: 1 ALLOW, -1 DENY,
+                               * 0 DEFAULT (the mob's own checks). */
+    MOD_EV_ALLOW_DESPAWN,     /* LivingSpawnEvent.AllowDespawn, server: w, entity; i1 (rw) as CHECK_SPAWN's. */
+    MOD_EV_ENDER_TELEPORT,    /* EnderTeleportEvent, server: entity, d0..d2 = the target (rw), f0 = the damage it
+                               * takes (rw). Cancellable. */
+    MOD_EV_EQUIPMENT_CHANGE,  /* LivingEquipmentChangeEvent, server: entity, i0 = the slot (EQ_*), stacks[0] = what
+                               * was there, stacks[1] = what is there now. */
+    MOD_EV_NOTE_PLAY,         /* NoteBlockEvent.Play, server: w, x/y/z, i0 = the instrument (rw), i1 = the note (rw),
+                               * i2 = the state. Cancellable. */
+    MOD_EV_FARMLAND_TRAMPLE,  /* BlockEvent.FarmlandTrampleEvent, server: w, x/y/z, entity, f0 = the fall distance.
+                               * Cancellable. */
+    MOD_EV_CLIENT_CONNECT,    /* FMLNetworkEvent.ClientConnectedToServerEvent: the client's connection is up; i0 = 1
+                               * for the integrated server's, 0 for a remote one. */
+    MOD_EV_CLIENT_DISCONNECT, /* FMLNetworkEvent.ClientDisconnectionFromServerEvent: it went down. */
+    MOD_EV_FOV_UPDATE,        /* FOVUpdateEvent, client: entity = the player, f0 = vanilla's fov modifier, f1 = the new
+                               * one (rw). */
+    MOD_EV_ENTITY_INTERACT_AT, /* PlayerInteractEvent.EntityInteractSpecific: entity = the player, other = the target,
+                               * d0..d2 = the hit relative to it, i0 = hand. Cancellable. */
+    MOD_EV_PLAYER_SET_SPAWN,  /* PlayerSetSpawnEvent: entity, x/y/z (i2 = 0: the spawn is cleared), i0 = forced.
+                               * Cancellable. */
+    MOD_EV_EXPLOSION_DETONATE, /* ExplosionEvent.Detonate, server: w, entity = the exploder (or NULL), d0..d2 = the
+                               * centre, f0 = the size; list = the blocks it destroys as x, y, z triples (rw), ents =
+                               * the entities it affects (rw). */
+    MOD_EV_NEIGHBOR_NOTIFY,   /* BlockEvent.NeighborNotifyEvent, server: w, x/y/z, i0 = the state, i1 = the sides
+                               * notified (a bit per EnumFacing index), i2 = force redstone. Cancellable. */
+    MOD_EV_CONTAINER_OPEN,    /* PlayerContainerEvent.Open, server: entity = the player, i0 = the window id. */
+    MOD_EV_CONTAINER_CLOSE,   /* PlayerContainerEvent.Close: the same as it closes. */
+    MOD_EV_CLICK_EMPTY,       /* PlayerInteractEvent.LeftClickEmpty / RightClickEmpty, client: entity = the player,
+                               * i0 = 0 left, 1 right, i1 = hand. */
+    MOD_EV_USE_HOE,           /* UseHoeEvent, both sides: entity = the player, x/y/z, stacks[0] = the hoe; i0 (rw): 1
+                               * ALLOW (the mod tilled it; the hoe is worn), -1 cancelled (FAIL), 0 vanilla's. */
+    MOD_EV_ARROW_NOCK,        /* ArrowNockEvent: entity = the player, stacks[0] = the bow, i0 = hand, i1 = has ammo;
+                               * i2 (rw): 1 SUCCESS, -1 FAIL, 0 vanilla's. */
+    MOD_EV_ARROW_LOOSE,       /* ArrowLooseEvent: entity, stacks[0] = the bow, i0 = the charge (rw), i1 = has ammo.
+                               * Cancellable (no arrow). */
+    MOD_EV_USE_ITEM_START,    /* LivingEntityUseItemEvent.Start: entity, stacks[0] = the item, i0 = the duration (rw;
+                               * 0 or less: not used). Cancellable. */
+    MOD_EV_USE_ITEM_TICK,     /* .Tick: the same, i0 = the ticks left (rw). Cancellable (the use stops). */
+    MOD_EV_USE_ITEM_STOP,     /* .Stop: let go early, i0 = the ticks left. Cancellable (onPlayerStoppedUsing is skipped). */
+    MOD_EV_USE_ITEM_FINISH,   /* .Finish: stacks[0] = the item, stacks[1] = the result (rw). */
+    MOD_EV_CRITICAL_HIT,      /* CriticalHitEvent: entity = the player, other = the target, i0 = vanilla's crit,
+                               * f0 = the damage modifier (rw); i1 (rw): 1 ALLOW (a crit), -1 DENY, 0 vanilla's. */
+    MOD_EV_SLEEP_TIME_CHECK,  /* SleepingTimeCheckEvent: entity, x/y/z; i1 (rw): 1 ALLOW (it may be slept now), -1
+                               * DENY, 0 vanilla's (night). */
+    MOD_EV_SLEEP_LOCATION_CHECK, /* SleepingLocationCheckEvent: entity, x/y/z; i1 (rw): 1 ALLOW, -1 DENY, 0 vanilla's
+                               * (a bed there). */
+    MOD_EV_LOOTING_LEVEL,     /* LootingLevelEvent, server: entity = the dying one, other = the killer, s0 = damage
+                               * type, i0 = the level (rw). */
+    MOD_EV_ANVIL_UPDATE,      /* AnvilUpdateEvent: stacks[0] = left, [1] = right, [2] = the output (rw), s0 = the name,
+                               * i0 = the cost (rw), i1 = the material cost (rw). Cancellable (no output). */
+    MOD_EV_ANVIL_REPAIR,      /* AnvilRepairEvent, server: entity = the player, stacks[0] = left, [1] = right, [2] =
+                               * the output, f0 = the anvil's break chance (rw). */
+    MOD_EV_PROJECTILE_IMPACT, /* ProjectileImpactEvent (.Arrow, .Fireball, .Throwable by entity): entity = the
+                               * projectile, i0 = what it hit (1 a block, 2 an entity), x/y/z, other = the entity hit.
+                               * Cancellable (the impact does not happen). */
+    MOD_EV_ANIMAL_TAME,       /* AnimalTameEvent, server: entity = the animal, other = the player. Cancellable. */
+    MOD_EV_BABY_SPAWN,        /* BabyEntitySpawnEvent, server: entity = one parent, other = the other. Cancellable. */
+    MOD_EV_ITEM_FISHED,       /* ItemFishedEvent, server: entity = the hook, other = the angler, stacks = the catch,
+                               * i0 = the rod damage (rw). Cancellable (nothing is caught). */
+    MOD_EV_LIVING_DESTROY_BLOCK, /* LivingDestroyBlockEvent, server: entity, x/y/z, i0 = the state. Cancellable. */
+    MOD_EV_MOUSE,             /* MouseEvent, client, in the world: i0 = the button (-1 none), i1 = pressed, i2 = the
+                               * wheel's delta, x / y = the pointer's motion. Cancellable (the game does not see it). */
+    MOD_EV_PLAY_SOUND,        /* PlaySoundEvent, client: s0 = the sound event's name, i0 = its category, f0 / f1 =
+                               * volume / pitch, d0..d2 = where; s1 (rw, as replacement) another sound to play.
+                               * Cancellable (silence). */
+    MOD_EV_LOOT_TABLE_LOAD,   /* LootTableLoadEvent, server: s0 = the table's name, s1 = its JSON; replacement (rw) the
+                               * table a listener made of it. Cancellable (an empty table). */
+    MOD_EV_GUI_OPEN,          /* GuiOpenEvent, client: s0 = the screen ("inventory", "chat", ..., NULL for none).
+                               * Cancellable (it does not open). For the Lua mods: the Forge layer posts its own. */
+    MOD_EV_ITEM_TOOLTIP,      /* ItemTooltipEvent, client: stacks[0] = the stack, entity = the player, i0 =
+                               * advanced, lines (rw) the tooltip's lines after the name. */
+    MOD_EV_BREAK_SPEED,       /* PlayerEvent.BreakSpeed: entity = the player, x/y/z, i0 = the state, f0 = the speed,
+                               * f1 = the new speed (rw). Cancellable (the block cannot be broken). */
+    MOD_EV_HARVEST_CHECK,     /* PlayerEvent.HarvestCheck: entity, i0 = the state, i1 = whether it is harvested (rw). */
+    MOD_EV_BONEMEAL,          /* BonemealEvent, for the Lua mods (the Forge layer posts its own): w, entity = the player,
+                               * x/y/z, i0 = the state; i1 (rw): 1 ALLOW (the meal is used), -1 DENY, 0 vanilla's.
+                               * Cancellable (nothing happens). */
+    MOD_EV_FILL_BUCKET,       /* FillBucketEvent, for the Lua mods (the Forge layer posts its own): entity = the player,
+                               * stacks[0] = the bucket, i0 = what it points at (0 nothing, 1 a block, 2 an entity),
+                               * x/y/z; i1 (rw) 1 ALLOW with stacks[1] (rw) the filled bucket. Cancellable (FAIL). */
+    MOD_EV_POTION_APPLICABLE, /* PotionEvent.PotionApplicableEvent (isPotionApplicable): entity, i0 = the potion, i2 =
+                               * its amplifier, x = its duration; i1 (rw): 1 ALLOW (an undead's regeneration too), -1
+                               * DENY, 0 the entity's own answer. */
+    MOD_EV_POTION_ADDED,      /* PotionEvent.PotionAddedEvent (addPotionEffect, before it combines): entity, i0 = the
+                               * potion, i1 = duration, i2 = amplifier; x = 1 with y / z the old one's amplifier and
+                               * duration when it already had it. */
+    MOD_EV_POTION_REMOVE,     /* PotionEvent.PotionRemoveEvent (removePotionEffect, clearActivePotions): entity, i0 =
+                               * the potion, i1 = duration, i2 = amplifier. Cancellable (it stays). */
+    MOD_EV_POTION_EXPIRY,     /* PotionEvent.PotionExpiryEvent, server: the same, as its time runs out. */
+    MOD_EV_FLYABLE_FALL,      /* PlayerFlyableFallEvent: entity = a player who may fly, f0 = the distance, f1 = the
+                               * multiplier (a fall that does no damage). */
+    MOD_EV_SPECIAL_SPAWN,     /* LivingSpawnEvent.SpecialSpawn, server: w, entity (not yet in the world), s0 = its type,
+                               * d0..d2 = where, i0 = 1 from a spawner. Cancellable (onInitialSpawn is not called). */
+    /* luareg */
+    MOD_EV_ADVANCEMENT,       /* PlayerEvent.AdvancementEvent, server: entity = the player, s0 = the advancement that has
+                               * just become done (PlayerAdvancements.grantCriterion). */
+    MOD_EV_POTION_BREW_PRE,   /* PotionBrewEvent.Pre (ForgeEventFactory.onPotionAttemptBrew), server: the brewing stand at
+                               * x, y, z; stacks (rw) its five slots, a copy. Cancellable: nothing brews, the slots
+                               * become the event's. */
+    MOD_EV_POTION_BREW_POST,  /* PotionBrewEvent.Post (onPotionBrewed): the same slots after brewing (rw). */
+    /* r4: the Lua mods' side of what the Forge layer posts on its own path (forge_fml.inc), never gated open to it */
+    MOD_EV_CHUNK_DATA_LOAD,   /* ChunkDataEvent.Load (AnvilChunkLoader, after the chunk's entities are in), server: w,
+                               * x/z = the chunk, data = the compound it was read from (Nbt *, read and changed in
+                               * place). */
+    MOD_EV_CHUNK_DATA_SAVE,   /* ChunkDataEvent.Save (before the compound is written): the same, what a listener adds
+                               * to data is written. */
+    MOD_EV_MISSING_MAPPINGS,  /* RegistryEvent.MissingMappings (GameData.injectSnapshot, before a world opens): s0 = the
+                               * registry, data = the WorldMissing whose entries of that registry a listener answers
+                               * (action, a REMAP's target). */
     MOD_EV_COUNT
 };
+/* the first of the events above that reach the Forge layer only while it listens for them */
+#define MOD_EV_FIRST_GATED MOD_EV_LIVING_UPDATE
 
 /* five levels, highest first, exactly as Forge orders them */
 enum { MOD_PRIO_HIGHEST, MOD_PRIO_HIGH, MOD_PRIO_NORMAL, MOD_PRIO_LOW, MOD_PRIO_LOWEST, MOD_PRIO_COUNT };
@@ -161,19 +354,53 @@ typedef struct ModEvent {
     float f0;             /* an amount: damage, explosion strength */
     int result;           /* what a listener decided besides cancelling: a block interaction's
                            * PlayerInteractEvent.RightClickBlock useBlock (bit 0) / useItem (bit 1) DENY */
+    int i2;
+    float f1;             /* a second amount: a fall's damage multiplier */
+    double d0, d1, d2;    /* a position or ratios carried in full (an ender teleport's target, a knockback) */
+    struct ItemStack *stacks; /* a list of stacks a listener may change (drops): malloc'd; the caller of mods_fire owns
+                               * it and frees it with mods_event_stacks_free (a listener replaces it whole with
+                               * mods_event_stacks_set) */
+    int nstacks;
+    int *list;            /* a list of numbers a listener may change (an explosion's blocks, x y z): malloc'd, owned as
+                           * stacks is, nlist numbers in it */
+    int nlist;
+    struct Entity **ents; /* a list of entities a listener may shorten (an explosion's victims): the caller's array */
+    int nents;
+    char **lines;         /* lines of text a listener may change (a tooltip): malloc'd, each malloc'd; the caller of
+                           * mods_fire owns them and frees them with mods_event_lines_free */
+    int nlines;
+    void *data;           /* r4: what an event hands over whole: a chunk's compound (Nbt *), a world's missing
+                           * mappings (WorldMissing *) */
 } ModEvent;
 
 int  mods_fire(ModEvent *ev);       /* returns !ev->cancelled; 1 when no mod is loaded */
+/* 1 when firing an event of this type would reach a listener: a call site whose event costs work to make (a list
+ * of drops to collect) asks first */
+int  mods_listened(int type);
+/* The Forge layer listens for every type, but from MOD_EV_FIRST_GATED on only reaches Java while a Forge handler
+ * listens for the type's event class: forge_ext.c sets that here whenever Forge's bus changes. */
+void mods_forge_gate(int type, int on);
+/* the event's stack list: replaced whole (st is taken over; the old one freed), and freed */
+void mods_event_stacks_set(ModEvent *ev, struct ItemStack *st, int n);
+void mods_event_stacks_free(ModEvent *ev);
+void mods_event_lines_set(ModEvent *ev, char **lines, int n);
+void mods_event_lines_free(ModEvent *ev);
 /* The lock every entry into the mods' code holds - the Lua state and the Java side are one-thread-at-a-time, and
  * both the client's thread and the integrated server's reach them. Reentrant for the thread that holds it.
  * mods_lock is for an entry that may run Lua: on the client's thread it also waits for the tick lock the server's
  * thread holds across its tick (mods.c). mods_lock_forge is for one that cannot - the Forge layer's calls - and
- * takes the bus lock alone. mods_unlock ends either. */
-void mods_lock(void);
-void mods_lock_forge(void);
+ * takes the bus lock alone. mods_unlock ends either. Each records the function it is called from, for SC_JNILOG
+ * (mods.c): how many entries each call site makes on each thread, how long it held the lock and waited for it. */
+void mods_lock_at(const char *site);
+void mods_lock_forge_at(const char *site);
+#define mods_lock() mods_lock_at(__func__)
+#define mods_lock_forge() mods_lock_forge_at(__func__)
 void mods_unlock(void);
 /* mods_lock if it can be had without waiting (1), else nothing (0) */
-int  mods_lock_try(void);
+int  mods_lock_try_at(const char *site);
+int  mods_lock_forge_try_at(const char *site);
+#define mods_lock_try() mods_lock_try_at(__func__)
+#define mods_lock_forge_try() mods_lock_forge_try_at(__func__)
 /* game.c, once a frame before the ticks: what the mods' handlers on the server's thread queued for the client */
 void mods_client_frame(void);
 /* The integrated server's thread with Lua mods loaded (server_net.c): the tick lock is in use, and the thread holds
@@ -182,9 +409,22 @@ void mods_tick_set_in_use(int on);
 void mods_tick_hold(void);
 void mods_tick_release(void);
 /* The server's thread, between two ticks it runs holding the tick lock, or two chunks it generates: a thread waiting
- * for it goes first, and has it until its frame is done - game.c calls mods_lock_turn_end after each swap. */
+ * for it goes first, and has it for the rest of its turn - game.c calls mods_lock_turn_end once the frame's ticks and
+ * drawing callbacks are done, and again after the swap. */
 void mods_lock_yield(void);
 void mods_lock_turn_end(void);
+/* A Forge mod's worldgen call on the server's thread (mods.c, A MOD'S WORLDGEN, LET INTO): begin and end around the
+ * call, with the bus lock held (the value restores an outer one); the yield point is called by the engine's natives
+ * such a call reaches for every block it reads or writes, and lets a client thread waiting for the bus lock in there.
+ * The Forge layer sets the hook that says whether the thread's Java may be stopped where it is. */
+int  mods_gen_begin(void);
+void mods_gen_end(int saved);
+void mods_gen_yield_point(void);
+extern int (*g_mods_gen_yield_ok_hook)(void);
+/* The seconds the client's thread waited for the server's tick lock since the last call (game.c: a tick of the
+ * client that waited for one of the server's moves the client's tick clock on by as much, so the next one comes
+ * after the server's tick rather than inside it again) */
+double mods_tick_lock_waited(void);
 /* Let go of both locks however deep this thread holds them, and take them back (the value is opaque). */
 int  mods_lock_release_all(void);
 void mods_lock_restore(int depth);
@@ -228,6 +468,109 @@ void mods_event_item_crafted(struct Entity *player, int item_id, int count);
 void mods_event_item_smelted(struct Entity *player, int item_id, int count);
 int  mods_event_explosion(struct World *w, struct Entity *exploder, double x, double y, double z, float strength);
 int  mods_event_command(const char *sender, const char *line);
+/* The events from MOD_EV_LIVING_UPDATE on, one call each where Forge's patches post them; every one is "go ahead" (1),
+ * or changes nothing, with no mod loaded or nobody listening. A stack list (drops) is taken over and given back:
+ * *drops / *n in, what is to drop out (*drops NULL and *n 0 when the event was cancelled). */
+int  mods_event_living_update(struct Entity *e);
+void mods_event_living_jump(struct Entity *e);
+int  mods_event_living_fall(struct Entity *e, float *distance, float *multiplier);
+int  mods_event_living_drops(struct Entity *e, const char *damage_type, struct Entity *source, int looting,
+                             int recently_hit, struct ItemStack **drops, int *n);
+int  mods_event_living_xp_drop(struct Entity *e, struct Entity *player, int *xp);
+void mods_event_living_set_target(struct Entity *e, struct Entity *target);
+int  mods_event_living_heal(struct Entity *e, float *amount);
+int  mods_event_living_damage(struct Entity *e, const char *damage_type, struct Entity *source, float *amount);
+int  mods_event_living_knockback(struct Entity *e, struct Entity *attacker, float *strength, double *xr, double *zr);
+int  mods_event_struck_by_lightning(struct Entity *e, struct Entity *bolt);
+int  mods_event_entity_mount(struct Entity *rider, struct Entity *mount, int mounting);
+int  mods_event_travel_dimension(struct Entity *e, int dim);
+int  mods_event_item_toss(struct Entity *item, struct Entity *player);
+int  mods_event_item_expire(struct Entity *item, int *extra_life);
+int  mods_event_entity_interact(struct Entity *player, struct Entity *target, int hand);
+int  mods_event_block_click(struct World *w, struct Entity *player, int x, int y, int z, int face, int *deny);
+void mods_event_player_clone(struct Entity *now, struct Entity *before, int death);
+void mods_event_tracking(struct Entity *player, struct Entity *target, int start);
+/* 0: sleep as vanilla decides; n > 0: EntityPlayer.SleepResult ordinal n - 1, which trySleep returns instead */
+int  mods_event_player_sleep(struct Entity *player, int x, int y, int z);
+void mods_event_player_wake(struct Entity *player, int immediately, int update_world, int set_spawn);
+int  mods_event_pickup_xp(struct Entity *player, struct Entity *orb);
+int  mods_event_harvest_drops(struct World *w, int x, int y, int z, uint32_t state, struct Entity *harvester,
+                              int fortune, int silk_touch, float *chance, struct ItemStack **drops, int *n);
+void mods_event_chunk(struct World *w, int cx, int cz, int load);
+/* the event's result: 1 ALLOW, -1 DENY, 0 DEFAULT */
+int  mods_event_crop_grow_pre(struct World *w, int x, int y, int z, uint32_t state);
+void mods_event_crop_grow_post(struct World *w, int x, int y, int z, uint32_t before, uint32_t after);
+int  mods_event_check_spawn(struct World *w, struct Entity *e, double x, double y, double z, int spawner);
+int  mods_event_allow_despawn(struct World *w, struct Entity *e);
+int  mods_event_ender_teleport(struct Entity *e, double *x, double *y, double *z, float *damage);
+void mods_event_equipment_change(struct Entity *e, int slot, const struct ItemStack *from, const struct ItemStack *to);
+int  mods_event_note_play(struct World *w, int x, int y, int z, uint32_t state, int *instrument, int *note);
+int  mods_event_farmland_trample(struct World *w, int x, int y, int z, struct Entity *e, float distance);
+/* local bit 0: the integrated server's pipe; bit 1 [fgmisc]: FML's handshake made it a MODDED connection */
+void mods_event_client_connection(int connected, int local);
+float mods_event_fov_update(struct Entity *player, float fov);              /* the new modifier */
+int  mods_event_entity_interact_at(struct Entity *player, struct Entity *target, double hx, double hy, double hz, int hand);
+int  mods_event_player_set_spawn(struct Entity *player, int x, int y, int z, int forced, int clear);
+/* blocks: x, y, z triples, taken over and given back; victims: the caller's array, shortened in place */
+int  mods_event_explosion_detonate(struct World *w, struct Entity *exploder, double x, double y, double z, float size,
+                                   int **blocks, int *nblocks, struct Entity **victims, int *nvictims);
+int  mods_event_neighbor_notify(struct World *w, int x, int y, int z, uint32_t state, int sides, int force_redstone);
+void mods_event_container(struct Entity *player, int window, int open);
+void mods_event_click_empty(struct Entity *player, int right, int hand);
+int  mods_event_use_hoe(struct Entity *player, int x, int y, int z, const struct ItemStack *hoe);
+int  mods_event_arrow_nock(struct Entity *player, const struct ItemStack *bow, int hand, int has_ammo);
+int  mods_event_arrow_loose(struct Entity *player, const struct ItemStack *bow, int *charge, int has_ammo);
+/* phase 0 Start, 1 Tick, 2 Stop: 0 when cancelled, *duration as a listener left it */
+int  mods_event_use_item(int phase, struct Entity *e, const struct ItemStack *st, int *duration);
+/* *result is replaced by the listener's (freed and remade) */
+void mods_event_use_item_finish(struct Entity *e, const struct ItemStack *item, struct ItemStack *result);
+/* whether the hit is a critical one, and its modifier (1.5 for vanilla's) */
+int  mods_event_critical_hit(struct Entity *player, struct Entity *target, int vanilla, float *modifier);
+/* location 0: SleepingTimeCheckEvent, 1: SleepingLocationCheckEvent; the result (1 ALLOW, -1 DENY, 0 DEFAULT) */
+int  mods_event_sleep_check(int location, struct Entity *player, int x, int y, int z);
+int  mods_event_looting_level(struct Entity *target, struct Entity *killer, const char *damage_type, int level);
+/* 0: cancelled (no output), 1: vanilla's own, 2: *out, *cost and *material_cost are the listener's */
+int  mods_event_anvil_update(const struct ItemStack *left, const struct ItemStack *right, const char *name, int base_cost,
+                             struct ItemStack *out, int *cost, int *material_cost);
+float mods_event_anvil_repair(struct Entity *player, const struct ItemStack *left, const struct ItemStack *right,
+                              const struct ItemStack *out, float chance);
+int  mods_event_projectile_impact(struct Entity *projectile, int hit, int x, int y, int z, struct Entity *hit_entity);
+int  mods_event_animal_tame(struct Entity *animal, struct Entity *player);
+/* [fgmisc] *child in: the child the parents made (not yet in the world; NULL: none), out: the one to be born - the
+ * same, NULL, or a listener's own (BabyEntitySpawnEvent.setChild), which is in the world already (*spawned = 1) */
+int  mods_event_baby_spawn(struct Entity *a, struct Entity *b, struct Entity **child, int *spawned);
+int  mods_event_item_fished(struct Entity *hook, struct Entity *angler, const struct ItemStack *drops, int n, int *rod_damage);
+int  mods_event_living_destroy_block(struct Entity *e, int x, int y, int z, uint32_t state);
+int  mods_event_mouse(int button, int pressed, int wheel, int dx, int dy);
+/* 0: silence; *replacement (malloc'd, or NULL) another sound event to play instead */
+int  mods_event_play_sound(const char *name, int category, float volume, float pitch, double x, double y, double z,
+                           char **replacement);
+/* 0: cancelled; *replacement (malloc'd, or NULL) the table's JSON as a listener left it */
+int  mods_event_loot_table_load(const char *name, const char *json, char **replacement);
+int  mods_event_gui_open(const char *screen);
+/* the lines after the name, up to max of 256 bytes: a listener may add, remove or change them */
+void mods_event_item_tooltip(const struct ItemStack *st, struct Entity *player, int advanced, char lines[][256], int *n, int max);
+/* the speed a listener left (below 0: it cannot be broken) */
+float mods_event_break_speed(struct Entity *player, int x, int y, int z, uint32_t state, float speed);
+int  mods_event_harvest_check(struct Entity *player, uint32_t state, int can);
+/* -1 cancelled / DENY, 1 ALLOW, 0 vanilla's */
+int  mods_event_bonemeal(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state);
+/* -1 cancelled, 1 ALLOW with *filled the listener's bucket, 0 vanilla's */
+int  mods_event_fill_bucket(struct Entity *player, const struct ItemStack *bucket, int hit, int x, int y, int z,
+                            struct ItemStack *filled);
+/* EntityLivingBase's potion hooks (potion.c): 1 ALLOW, -1 DENY, 0 the entity's own answer; Remove 0 = cancelled */
+int  mods_event_potion_applicable(struct Entity *e, int potion, int amplifier, int duration);
+void mods_event_potion_added(struct Entity *e, int potion, int duration, int amplifier, int had, int old_amp, int old_dur);
+int  mods_event_potion_remove(struct Entity *e, int potion, int duration, int amplifier);
+void mods_event_potion_expiry(struct Entity *e, int potion, int duration, int amplifier);
+void mods_event_flyable_fall(struct Entity *player, float distance, float multiplier);
+/* luareg: AdvancementEvent; the brewing stand's PotionBrewEvent.Pre (0: cancelled - slots[] are then the event's, and
+ * Post has been fired when Forge fires it) and .Post (slots[] as the handlers left them) */
+void mods_event_advancement(struct Entity *player, const char *advancement);
+int  mods_event_potion_brew_pre(struct World *w, int x, int y, int z, struct ItemStack *slots, int n);
+void mods_event_potion_brew_post(struct World *w, int x, int y, int z, struct ItemStack *slots, int n);
+/* 0: cancelled, the mob's onInitialSpawn is skipped */
+int  mods_event_special_spawn(struct World *w, struct Entity *e, double x, double y, double z, int spawner);
 void mods_event_server(int started, const char *world_name);
 void mods_event_key_input(int code, int down);   /* game.c, in the world with no screen open */
 /* world.c, server_net.c and net_client.c reach this through g_mods_world_hook (0 load, 1 save, 2 unload) */
@@ -270,6 +613,33 @@ void mods_populate_listener(void (*fn)(struct World *w, int cx, int cz));
 extern void (*g_mods_populate_hook)(struct World *w, int cx, int cz);   /* gen.c calls it; NULL without mods */
 /* world.c calls it when a server chunk has been loaded and the chunks around it populated; NULL without mods */
 extern void (*g_mods_chunk_loaded_hook)(struct World *w, int cx, int cz);
+/* world.c calls it as a chunk loads (ChunkEvent.Load) and unloads (Unload), on both sides; NULL without mods */
+extern void (*g_mods_chunk_event_hook)(struct World *w, int cx, int cz, int load);
+/* [fgmisc] world.c, with a chunk's whole compound as it is read (op 0) and written (op 1), and as it unloads (op 2,
+ * root NULL): Forge's ChunkDataEvent.Load / .Save. mods.c sets it once a mod is loaded and hands it to the Forge layer's
+ * g_mods_forge_chunk_data (forge_ext.c), under the bus lock; a handler may change the compound being saved. */
+struct Nbt;
+extern void (*g_mods_chunk_data_hook)(struct World *w, int cx, int cz, struct Nbt *root, int op);
+extern void (*g_mods_forge_chunk_data)(struct World *w, int cx, int cz, struct Nbt *root, int op);
+/* [fgmisc] FML's missing mappings before a world opens (world.h WorldMissing, game.c): the Forge layer's
+ * RegistryEvent.MissingMappings (forge_ext.c sets it), reached through world.c's g_mods_missing_hook */
+struct WorldMissing;
+extern void (*g_mods_forge_missing)(struct WorldMissing *m);
+/* [fgmisc] FML's handshake: the Lua mods' ids and versions (FML's ModList; the handshake asks through net.h's
+ * g_fml_hooks, which mods.c sets once a mod is loaded), and the Forge layer's part of it (forge_ext.c sets it: its
+ * mods, FMLNetworkHandler.checkModList, NetworkRegistry.isVanillaAccepted) */
+int mods_handshake_list(const char **ids, const char **versions, int max);
+struct FmlHooks;
+extern const struct FmlHooks *g_mods_forge_fml;
+/* the channels mods have opened (Forge's NetworkRegistry, sc.net.channel), for FML's REGISTER (mods_net.c) */
+int mods_channel_names(const char **out, int max);
+/* world.c's notifyNeighborsOfStateChange: Forge's NeighborNotifyEvent (0: cancelled); NULL without mods */
+extern int (*g_mods_neighbor_notify_hook)(struct World *w, int x, int y, int z, int sides, int force_redstone);
+/* sound.c's SoundManager.playSound: Forge's PlaySoundEvent (0: silence, *replacement another sound); NULL without mods */
+extern int (*g_sound_play_hook)(const char *event, int category, float volume, float pitch, double x, double y, double z,
+                                char **replacement);
+/* loot.c's built-in table loads: Forge's LootTableLoadEvent; NULL without mods */
+extern int (*g_loot_table_hook)(const char *name, const char *json, char **replacement);
 
 /* sc.net: a mod's messages between the client and the server, over the "SC|net" plugin channel. The two hooks are
  * set by mod_lua.c and called by the packet handlers (server_play.c, net_client.c): the payload is the mod id and
@@ -337,6 +707,10 @@ typedef struct ModTileProvider {
      * while the block id is the same */
     int (*keep)(void *ctx, struct World *w, int x, int y, int z, uint32_t old_state, uint32_t new_state);
     void (*tick)(void *ctx, struct World *w);            /* once per tick of w (ITickable.update of its tiles) */
+    /* ITickable.update of the one tile at x,y,z, when it is on its world's tickable list: a provider that has it is
+     * ticked tile by tile on the server, in vanilla's tickable order with vanilla's tiles (tile_tick.c), and tick is
+     * then only the client's */
+    void (*tick_one)(void *ctx, struct World *w, int x, int y, int z);
     void (*world_closed)(void *ctx, struct World *w);    /* w is being freed: forget everything in it */
     /* a command rewrote its record (/setblock or /fill with a tag, /blockdata, /clone): the live object reads it
      * (TileEntity.readFromNBT); NULL = it is made again from the record */
@@ -381,6 +755,8 @@ extern void (*g_mods_world_closed_hook)(struct World *w);
 /* commands.c: phase 0 before a command reads a tile entity's record (the live object's state is written to it),
  * phase 1 after it rewrote the record (the live object reads it); 0 when no mod's tile entity is there */
 int mods_tile_command(struct World *w, int x, int y, int z, int phase);
+/* [luaent] commands.c: IInventory.getSizeInventory of a mod tile entity (/replaceitem block); 0 when it has none */
+extern int (*g_mods_tile_inv_size_hook)(struct World *w, int x, int y, int z);
 extern int (*g_mods_tile_command_hook)(struct World *w, int x, int y, int z, int phase);
 /* commands.c: Block.hasTileEntity of a mod's block (some of its states carry a provider's tile entity) */
 int mods_tile_block_has(int block_id);
@@ -405,6 +781,8 @@ typedef struct ModModelHooks {
     void (*atlas)(void *ctx);     /* the atlas is built: read the sprites' places (models_find_sprite / models_sprite) */
     void (*bake)(void *ctx);      /* give the models (mods_models_block_*, mods_models_item) */
     void (*resolve)(void *ctx, struct World *w, int x, int y, int z);   /* a dynamic block's model here, now */
+    /* the same for n positions (xyz: x, y, z each) in one call into the front end; NULL: resolve one by one */
+    void (*resolve_many)(void *ctx, struct World *w, const int *xyz, int n);
     void *ctx;
 } ModModelHooks;
 void mods_models_hooks(const ModModelHooks *h);
@@ -415,6 +793,7 @@ const char *mods_models_sprite_name(int i);
 void mods_models_block_state(int block_id, int index, const float *quads, int quad_count, int ao, int particle);
 void mods_models_block_meta(int block_id, int meta, int index, int dynamic);
 int  mods_models_has_block(int block_id);
+void mods_models_block_by_index(int block_id);   /* [luaent] its models are by the engine's state index, not meta */
 void mods_models_position(int x, int y, int z, const float *quads, int quad_count, int ao, int particle);
 void mods_models_positions_clear(void);
 void mods_models_item(int item_id, int damage, const float *quads, int quad_count, int gui3d, int particle,
@@ -425,6 +804,9 @@ void mods_models_touch(struct World *w, int x, int y, int z);
 void mods_models_block_tint(int block_id, int meta, int tint, int color);
 void mods_models_item_tint(int item_id, int damage, int tint, int color);
 void mods_models_position_tints(int x, int y, int z, const int32_t *tints);
+/* n positions (xyz) whose model is the block state's own and only the colours follow the position: their tints
+ * (4 per position), and no model of their own any more */
+void mods_models_position_tints_only(int n, const int *xyz, const int32_t *tints);
 void mods_models_item_builtin(int item_id, int damage);
 void mods_models_chunk(struct World *w, struct Chunk *c);
 /* model.c's side, NULL until a front end registers hooks */
@@ -455,19 +837,30 @@ enum {
     MOD_OP_TEXT /* i3: string, shadow, ARGB colour; f2: x, y */,
     MOD_OP_ITEM /* i3: item id, damage, XFS_* transform (-1 none): the engine's model of the stack, at the origin */,
     MOD_OP_BLOCK /* i2: block id, metadata; f: brightness - BlockRendererDispatcher.renderBlockBrightness */,
-    MOD_OP_MATRIX_MODE /* i: GL_MODELVIEW or GL_TEXTURE (an enchantment glint's scrolling) */, MOD_OP_LOAD_IDENTITY,
+    MOD_OP_MATRIX_MODE /* i: GL_MODELVIEW, GL_PROJECTION or GL_TEXTURE (an enchantment glint's scrolling) */,
+    MOD_OP_LOAD_IDENTITY /* of the current matrix */,
     MOD_OP_SKULL /* i2: skull type, EnumFacing index; f5: x, y, z, rotation, animation - TileEntitySkullRenderer.renderSkull */,
     MOD_OP_FOG /* i: GL fog mode (0 = leave it); f3: start, end, density (negative = leave it) - GlStateManager.setFog* */,
     MOD_OP_CULL_FACE /* i: GL_FRONT, GL_BACK or GL_FRONT_AND_BACK - GlStateManager.cullFace */,
     MOD_OP_TEX_ENV /* i3: target, pname, param - glTexEnvi (an outline's GL_COMBINE / GL_CONSTANT) */,
     MOD_OP_TEX_ENV_COLOR /* i2: target, pname; f4 - glTexEnvfv (GL_TEXTURE_ENV_COLOR) */,
     MOD_OP_FOGI /* i2: pname, param - glFogi */, MOD_OP_PUSH_ATTRIB /* i: mask */, MOD_OP_POP_ATTRIB,
-    MOD_OP_LOAD_MATRIX /* f16: column-major, the whole modelview (a billboard from glGetFloat's matrix) */,
+    MOD_OP_LOAD_MATRIX /* f16: column-major, the whole current matrix (a billboard from glGetFloat's modelview) */,
     MOD_OP_CLEAR /* i: glClear's mask */, MOD_OP_BLEND_COLOR /* f4 - glBlendColor */, MOD_OP_BLEND_EQUATION /* i */,
-    MOD_OP_FOGF /* i: pname; f */, MOD_OP_FOGV /* i: pname; f4 - glFogfv (GL_FOG_COLOR) */
+    MOD_OP_FOGF /* i: pname; f */, MOD_OP_FOGV /* i: pname; f4 - glFogfv (GL_FOG_COLOR) */,
+    MOD_OP_STD_LIGHTING /* i: 0 RenderHelper.disableStandardItemLighting, 1 enableStandardItemLighting, 2 the GUI's */,
+    MOD_OP_NORMAL /* f3 - GlStateManager.glNormal3f, the normal of what is drawn without one of its own */,
+    MOD_OP_ACTIVE_TEXTURE /* i: GL_TEXTURE0 + n - the unit BIND, ENABLE/DISABLE(TEXTURE), TEX_ENV and the texture
+                           * matrix work on from here (OpenGlHelper.setActiveTexture) */,
+    MOD_OP_MULTI_TEX_COORD /* i: GL_TEXTURE0 + n; f2 - the unit's coordinates for vertices without their own: on the
+                            * light map's unit (1) the block and sky light, 0..240 (setLightmapTextureCoords) */,
+    MOD_OP_LIGHTMAP /* i: 1 EntityRenderer.enableLightmap, 0 disableLightmap - the engine's light map on unit 1 */,
+    MOD_OP_BLEND_FUNC_SEPARATE /* i4: source, destination, source alpha, destination alpha - OpenGlHelper.glBlendFunc */,
+    MOD_OP_CALL_GL_LIST /* i: a GL display list - what a mod's own GL calls compiled into the display list it was
+                         * recording (GL keeping what it compiles and running what it does not), called in its place */
 };
 enum { MOD_CAP_BLEND = 1, MOD_CAP_TEXTURE, MOD_CAP_DEPTH, MOD_CAP_CULL, MOD_CAP_LIGHTING, MOD_CAP_ALPHA, MOD_CAP_FOG,
-       MOD_CAP_RESCALE_NORMAL, MOD_CAP_POLYGON_OFFSET, MOD_CAP_COLOR_MATERIAL };
+       MOD_CAP_RESCALE_NORMAL, MOD_CAP_POLYGON_OFFSET, MOD_CAP_COLOR_MATERIAL, MOD_CAP_NORMALIZE };
 /* a vertex: x, y, z, then these in this order */
 enum { MOD_VF_TEX = 1, MOD_VF_COLOR = 2 /* r, g, b, a in 0..1 */, MOD_VF_LIGHT = 4 /* block, sky */, MOD_VF_NORMAL = 8 };
 /* the passes: after the engine's tile entities (TESRs), after the clouds (RenderWorldLastEvent), after the HUD */
@@ -482,8 +875,22 @@ void mods_draw_free(ModDrawList *l);
 void mods_draw_clear(ModDrawList *l);
 void mods_draw_op(ModDrawList *l, int op);
 void mods_draw_float(ModDrawList *l, float v);
+/* room for n more ops / floats at the end of the list, counted as written: the caller fills them (a front end
+ * copying a whole recording in at once) */
+int *mods_draw_ops_append(ModDrawList *l, int n);
+float *mods_draw_floats_append(ModDrawList *l, int n);
 int  mods_draw_string(ModDrawList *l, const char *s);
 int  mods_draw_vertex_floats(int fmt);
+/* r4: a GUI recording's replay of the texture units past 0, the light map and vertices' light coordinates, over the
+ * world replay's handling of them (mods_draw.c); mode is a GL primitive, unit 0.. the texture unit */
+void mods_draw_gui_begin(void);
+void mods_draw_gui_end(void);
+void mods_draw_gui_color(float r, float g, float b, float a);
+void mods_draw_gui_unit(int unit);
+int  mods_draw_gui_unit_now(void);
+void mods_draw_gui_lightmap(int on);
+void mods_draw_gui_multi_tex_coord(int unit, float s, float t);
+void mods_draw_gui_vertices(unsigned mode, int fmt, const float *p, int n);
 void mods_draw_replay(const ModDrawList *l);
 /* A recording replayed in pieces (the Forge layer: a mod's own GL calls between its recorded drawing, which goes to
  * GL first - forge_ext.c, slopcraft.forge.client.GLBridge). A session is opened before the mod's code runs; each
@@ -492,15 +899,34 @@ void mods_draw_replay(const ModDrawList *l);
 void mods_draw_session_open(void);
 void mods_draw_session_chunk(const ModDrawList *l);
 void mods_draw_session_close(const ModDrawList *rest);
+/* A recording's texture name ("minecraft:textures/entity/pig.png", a mod's "ic2:textures/...", "*blocks" for the block
+ * atlas, a mod's own texture "minecraft:dynamic/...") as the GL texture it stands for - a mod's own made, empty, when
+ * the engine has none of it yet (it fills it with its own GL: a framebuffer's colour texture); mods_texture_bind binds
+ * it on the active unit. "*main" is the frame's pixels (Minecraft.getFramebuffer's texture), copied as it is bound. */
+unsigned mods_texture_gl(const char *name);
+void   mods_texture_bind(const char *name);
+/* the framebuffer the frame is drawn into, as the engine has it bound when a pass begins (0: the window's) */
+unsigned mods_frame_framebuffer(void);
+/* a front end whose own GL calls a recording may carry (MOD_OP_CALL_GL_LIST): called before such a list runs, to save
+ * the engine's state its calls may change (the Forge layer's forge_gl_settle puts it back) */
+extern void (*g_mods_draw_raw_hook)(void);
+/* RenderHelper's lights for a replay of another kind (the Forge layer's GUI drawing): 0 off, 1 the standard item
+ * lighting at the current modelview, 2 the GUI's */
+void mods_draw_std_lighting(int kind);
 typedef struct ModDrawHooks {
     /* record the pass into out; width and height are the scaled GUI size for the HUD pass */
     void (*pass)(void *ctx, int pass, float partial, int width, int height, ModDrawList *out);
+    /* optional: once a frame, before any pass is drawn, with the passes (1 << MOD_PASS_*) the frame will draw - a
+     * front end may record them all here and hand the recordings out at each pass (the Lua mods: mod_lua_ext.c) */
+    void (*frame)(void *ctx, int passes, float partial, int width, int height);
     void *ctx;
 } ModDrawHooks;
 void mods_draw_hooks(const ModDrawHooks *h);
 int  mods_draw_active(void);
 void mods_draw_pass(int pass, float partial, int width, int height);   /* game.c: each front end's list, replayed */
+void mods_draw_frame(int passes, float partial, int width, int height);   /* game.c: once a frame, after the ticks */
 extern void (*g_mods_draw_pass_hook)(int pass, float partial, int width, int height);
+extern void (*g_mods_draw_frame_hook)(int passes, float partial, int width, int height);
 
 /* ---- a mod dimension's sky (mods_draw.c) ------------------------------------------------------------------------
  * What vanilla's EntityRenderer and RenderGlobal ask the client world's WorldProvider every frame, for a dimension a
@@ -587,8 +1013,13 @@ typedef struct ModBlockDef {
     uint8_t state_flags[16];
     int has_state_flags;
     int fluid;                    /* MOD_FLUID_*: a BlockLiquid subclass or a Forge IFluidBlock */
-    int fluid_layer;              /* a fluid's BlockRenderLayer + 1; 0: not given */
+    int render_layer;             /* the Java block's BlockRenderLayer + 1; 0: not given */
+    int leaves_layer;             /* its layer follows the graphics setting, as BlockLeaves' does */
     void *foreign;                /* its Java properties and their values per metadata (mods.c ForeignProps) */
+    /* [luaent] beyond the 16 metadata values and the full cube (mods_blocks.c): */
+    struct ModBlockShapes *shapes;   /* per state: its boxes, opacity and faces; NULL: the full cube / opaque rules */
+    uint8_t *state_meta;             /* per state index: getMetaFromState; NULL: the state index is the meta (<= 16) */
+    int16_t meta_state[16];          /* with state_meta, per metadata value: getStateFromMeta's state index (-1: none) */
 } ModBlockDef;
 enum { MSF_VALID = 1, MSF_NO_COLLISION = 2, MSF_COLLIDE = 4, MSF_COLLIDE_LIQUID = 8 };
 enum { MOD_FLUID_NONE, MOD_FLUID_LIQUID, MOD_FLUID_FORGE };
@@ -618,7 +1049,9 @@ enum {
     MOD_BCB_ADDED     = 1u << 10,  /* onBlockAdded */
     MOD_BCB_BROKEN    = 1u << 11,  /* breakBlock */
     MOD_BCB_POWER     = 1u << 12,  /* canProvidePower / getWeakPower / getStrongPower */
-    MOD_BCB_GROWABLE  = 1u << 13   /* an IGrowable: bone meal (canGrow / canUseBonemeal / grow) */
+    MOD_BCB_GROWABLE  = 1u << 13,  /* an IGrowable: bone meal (canGrow / canUseBonemeal / grow) */
+    MOD_BCB_ACTUAL    = 1u << 14,  /* [luaent] getActualState (the unstored properties, from the world) */
+    MOD_BCB_COMPARATOR = 1u << 15  /* [luaent] hasComparatorInputOverride / getComparatorInputOverride */
 };
 struct ItemStack;
 typedef struct ModBlockHooks {
@@ -643,8 +1076,54 @@ typedef struct ModBlockHooks {
     /* ItemDye.applyBonemeal on an IGrowable: 0 canGrow is false, 1 it is (and on the server canUseBonemeal decided
      * whether it grew) */
     int  (*grow)(void *ctx, const ModBlockDef *d, struct World *w, int x, int y, int z, uint32_t s);
+    /* [luaent] Block.getActualState: s with its unstored properties as the world makes them (0: s unchanged). Asked
+     * on the thread that owns w; the client world's answers are kept per position for the chunk mesher (mods_blocks.c) */
+    uint32_t (*actual)(void *ctx, const ModBlockDef *d, struct World *w, int x, int y, int z, uint32_t s);
+    /* [luaent] getComparatorInputOverride (0..15) */
+    int  (*comparator)(void *ctx, const ModBlockDef *d, struct World *w, int x, int y, int z, uint32_t s);
     void *ctx;
 } ModBlockHooks;
+
+/* ---- [luaent] a mod block's shape, and its states beyond its metadata (mods_blocks.c) -----------------------------
+ * What vanilla's Block asks of a state, answered per state index (the block's own numbering: its properties sorted by
+ * name, the last varying fastest, the unstored ones included), worked out once when the block is registered:
+ * getBoundingBox (the outline and the default of the rest), addCollisionBoxToList's boxes (any number, none for a
+ * block nothing collides with), getSelectedBoundingBox, isFullCube, isOpaqueCube, getLightOpacity and
+ * getBlockFaceShape per side. A block's state is its getActualState first wherever vanilla's code asks that (a fence's
+ * boxes follow its connections), so whatever a shape depends on in the world is a property of the state. Boxes are
+ * block-local, in blocks. */
+enum { MSH_FULL_CUBE = 1, MSH_OPAQUE = 2, MSH_PASSABLE = 4, MSH_NO_CBOX = 8, MSH_PASS_DEFAULT = 16 /* the material's */ };
+typedef struct ModBlockShapes {
+    int states;
+    double (*bbox)[6];            /* per state: getBoundingBox */
+    double (*sel)[6];             /* per state: getSelectedBoundingBox */
+    double (*cbox)[6];            /* per state: getCollisionBoundingBox (MSH_NO_CBOX: NULL_AABB) */
+    int *col_first;               /* per state + 1: the state's boxes are col[col_first[s] .. col_first[s + 1]) */
+    double (*col)[6];             /* addCollisionBoxToList's boxes */
+    uint8_t *flags;               /* per state: MSH_* (MSH_PASSABLE: isPassable) */
+    uint8_t *opacity;             /* per state: getLightOpacity, 0..255 */
+    uint8_t (*faces)[6];          /* per state and Facing: BlockFaceShape (block.h FaceShape) */
+} ModBlockShapes;
+ModBlockShapes *mods_shapes_new(int states, int boxes);
+void mods_shapes_free(ModBlockShapes *s);
+/* the engine's class functions for every mod block (mods.c's class calls this once): shapes, the metadata mapping,
+ * actual states, comparators; what a block without them has is left as mods.c set it */
+struct BlockClass;
+struct Block;
+void mods_blocks_class(struct BlockClass *c);
+void mods_blocks_settle(struct Block *b);   /* mods.c, as a block is registered: fullBlock, lightOpacity */
+/* the front end's hooks of a mod block that has the MOD_BCB_* bit, NULL otherwise (mods.c) */
+const ModBlockHooks *mods_block_hooks_for(const struct Block *b, uint32_t bit);
+/* the client world's actual states (MOD_BCB_ACTUAL), kept per position for the mesher: a block or its neighbour
+ * changed / a chunk arrived (mods_models.c calls these from its own world hooks) */
+void mods_blocks_touch(struct World *w, int x, int y, int z);
+void mods_blocks_chunk(struct World *w, struct Chunk *c);
+void mods_blocks_clear(void);
+/* a state space: the properties of a spec ("name=v|v;...") sorted by name as block.c sorts them, with their values
+ * and strides, so a front end can number the states before the block exists. Returns the state count; 0 when it is
+ * not one block.c could hold (more than 10 properties, 16 values each, or 65535 states). */
+typedef struct ModStateSpace { int n; char name[10][32]; int count[10]; char value[10][16][32]; int stride[10]; } ModStateSpace;
+int  mods_state_space(const char *props, ModStateSpace *out);
 /* bone meal on a mod block (blocks_plants.c block_try_bonemeal): 1 when it is an IGrowable that canGrow */
 int  mods_block_bonemeal(struct World *w, int x, int y, int z);
 /* Forge's BonemealEvent (ForgeEventFactory.onApplyBonemeal), before bone meal is tried on a block: 0 go on, 1 a
@@ -669,6 +1148,19 @@ typedef struct ModItemDef {
     int java;                     /* > 0: a Forge item, whose use is its Java onItemUse / onItemRightClick */
     int max_damage;               /* a Forge item's getMaxDamage (0: not damageable) */
     int has_subtypes;             /* and getHasSubtypes: its metadata values are different items */
+    /* a Lua item of one of Forge's kinds (sc.items.register's durability / tool / armor / food): item.h ItemModKind,
+     * with the names it gives resolved once every item exists (repair: getIsRepairable's material; armor_texture:
+     * the ArmorMaterial's "mod:name") */
+    int has_kind;
+    int kind;                     /* item.h ITEMK_* */
+    int uses;                     /* setMaxDamage */
+    int harvest_level, enchantability, armor_slot, armor_points, equip_sound, hunger, always_edible, eat_ticks;
+    float efficiency, attack_damage, attack_speed, toughness, saturation;
+    char repair[160];
+    char armor_texture[128];
+    /* r4: Item.getEntityLifespan(stack, world) - the ticks an EntityItem of it lives (EntityItem.lifespan): a fixed
+     * number (0: vanilla's 6000), or the mod's own function (lifespan_fn) */
+    int lifespan, lifespan_fn;
 } ModItemDef;
 
 /* ---- entities ------------------------------------------------------------------------------------------------
@@ -680,10 +1172,9 @@ typedef struct ModItemDef {
  * Legacy ids start at 300: vanilla's highest EntityList id is 200 (EntityPolarBear is 102, the shulker 69, the
  * ender crystal 200), so no mod can take one. SPacketSpawnMob writes the type as a varint, so the width is fine.
  *
- * RENDERING. A mod mob reuses a vanilla mob's model, named by `model`. Writing a model means writing a
- * ModelBase subclass in C (model_entity.h), which is not something a Lua manifest can express; `texture`
- * re-skins the borrowed model, which is what most Forge mobs of this shape do anyway. An unknown model name is
- * an error at load rather than an invisible mob at run time.
+ * RENDERING. A mod mob borrows a vanilla mob's renderer, named by `model`, which `texture` re-skins; or a front end
+ * draws it with a model of its own (a Forge mob's Render, a Lua mob's ModelBase built in code: mod_lua_mob.c, through
+ * g_mods_entity_render_hook). An unknown model name is an error at load rather than an invisible mob at run time.
  */
 #define MOD_ENTITY_ID_FIRST 300
 
@@ -714,6 +1205,9 @@ typedef struct ModEntityDef {
                                                    * simulates the entity, the type's virtual methods are its
                                                    * (src/forge/forge_sim.inc) */
     int parts;                                    /* a multi-part entity's part count: the ids after its own */
+    int lua_behaviour;                            /* a Lua type with on_tick / on_interact / on_hurt of its own (the
+                                                   * subclass's onLivingUpdate, processInteract, attackEntityFrom) */
+    char loot_table[96];                          /* getLootTable: "" = none (a Lua mob's drops are its handlers') */
 } ModEntityDef;
 
 /* ---- dimensions ----------------------------------------------------------------------------------------------
@@ -747,6 +1241,23 @@ void mods_chunk_populate(const char *name, struct World *w, int cx, int cz);
 extern int  (*g_mods_chunk_generate_hook)(const char *name, struct World *w, int cx, int cz, uint16_t *primer, uint8_t *biomes);
 extern void (*g_mods_chunk_populate_hook)(const char *name, struct World *w, int cx, int cz);
 
+/* ---- natural spawning in a mod's world ----------------------------------------------------------------------
+ * What may spawn where is the mod's wherever a mod decides it: in a dimension a mod's own chunk generator makes
+ * (its IChunkGenerator.getPossibleCreatures answers for its structures and its biomes - Twilight Forest's give a
+ * major feature its own monsters and a TF biome its underground list below y 31) and at a biome a mod registered
+ * (Biome.getSpawnableList). spawner.c's WorldEntitySpawner asks there instead of its own vanilla tables:
+ *   what 0: WorldServer.getPossibleCreatures as Forge has it (ChunkProviderServer.getPossibleCreatures, then
+ *           WorldEvent.PotentialSpawns), for findChunksForSpawning
+ *   what 1: the biome's own list (Biome.getSpawnableList) and *chance its getSpawningChance, for
+ *           performWorldGenSpawning
+ * Each entry is the entity's registry name (interned: valid for the run), its weight and pack size, and its
+ * EntitySpawnPlacementRegistry type (1 in water, 0 on the ground). Returns how many were written (up to max), or
+ * -1 when it was not answered and the engine's own list stands. spawner.c defines it; NULL without the Forge
+ * layer. */
+typedef struct ModSpawnEntry { const char *name; int weight, min, max, placement; } ModSpawnEntry;
+extern int (*g_mods_possible_creatures_hook)(struct World *w, int what, int cat, int x, int y, int z, ModSpawnEntry *out,
+                                             int max, float *chance);
+
 typedef struct ModDimensionDef {
     char mod[64], name[64];
     char display[128];
@@ -772,8 +1283,9 @@ typedef struct ModDimensionDef {
  * slots over storage the mod owns, drawn with vanilla's generic_54 background - which is what the large majority
  * of Forge mod screens are. on_click fires after a slot changes, so a mod can implement a machine.
  *
- * The storage is per screen definition, not per block: one shared inventory, like an ender chest rather than a
- * chest. Per-position storage needs a tile entity, which is on the list in ch. 19 and not here yet.
+ * Opened on the client side, the storage is per screen definition: one shared inventory, like an ender chest. The
+ * Lua API's server side opens a screen as a server window (server_window.c sv_window_open_mod) over a tile entity's
+ * own inventory or the screen's saved storage, for any player (mod_lua_ent.c).
  */
 typedef struct ModGuiDef {
     char mod[64], name[64];
@@ -813,6 +1325,11 @@ enum { SIM_F_SIM = 1, SIM_F_LIVING = 2, SIM_F_MONSTER = 4, SIM_F_ANIMAL = 8, SIM
        SIM_F_WATER = 64, SIM_F_FIRE = 128, SIM_F_MULTIPART = 256, SIM_F_AGEABLE = 512 };
 void mods_entity_set_sim(const char *mod, const char *name, int flags);
 extern void (*g_forge_sim_type_hook)(const struct EntityType *t, const ModEntityDef *d);
+/* [luaent] a Lua mob as it is made (mods.c mod_entity_created, after its attributes): its initEntityAI
+ * (mod_lua_mob.c); and render_mobs.c's question, as it registers the mod mobs' renderers, whether a front end draws
+ * the type with a model of its own (1: it registered the renderer). NULL without the Lua API. */
+extern void (*g_mods_lua_entity_created_hook)(const ModEntityDef *d, struct Entity *e);
+extern int (*g_mods_entity_render_hook)(const ModEntityDef *d);
 /* gui_containers.c defines these and mods_init assigns them, the way g_mods_creative_hook works: the GUI is
  * linked into programs with no mod loader. lookup fills *storage with the screen's rows*9 stacks. */
 struct ItemStack;
@@ -853,6 +1370,11 @@ extern int (*g_forge_block_harvest_hook)(int handle, struct World *w, int x, int
 extern int (*g_forge_item_use_hook)(int handle, struct Entity *player, struct World *w, int on_block,
                                     int x, int y, int z, int hand, int face, float hx, float hy, float hz);
 extern void (*g_forge_entity_created_hook)(int handle, struct Entity *e);
+/* a Forge entity's onLivingUpdate, processInitialInteract and attackEntityFrom (forge_bridge.c): mods.c owns
+ * entity.h's g_mods_entity_tick/interact/attack_from hooks and gives a Forge type to these, a Lua one to Lua */
+extern void (*g_forge_entity_tick_hook)(struct Entity *e);
+extern int (*g_forge_entity_interact_hook)(struct Entity *e, struct Entity *player, int hand);
+extern int (*g_forge_entity_attack_from_hook)(struct Entity *e, const struct DamageSource *s, float amount, int *result);
 /* a Forge mod's jar as an asset source: assets/<modid>/... in it answer for the mod's own namespace */
 /* the Forge layer's resource packs (Minecraft.defaultResourcePacks: IndustrialCraft's addon packs), asked for an
  * asset before a mod's own jar, since a pack added to the defaults comes after the mods' own and wins: malloc'd
@@ -940,6 +1462,8 @@ void mods_disable(void);
 int  mods_item_use_on_block(const struct Item *it, struct Entity *player, struct World *w,
                             int x, int y, int z, int hand, int face, float hx, float hy, float hz);
 int  mods_item_right_click(const struct Item *it, struct World *w, struct Entity *player, int hand);
+/* r4: Item.getEntityLifespan for a Lua item (sc.items.register's entity_lifespan): 1 and *out when it has one */
+int  mods_item_entity_lifespan(const struct ItemStack *s, struct World *w, int *out);
 /* model.c asks this for an item no vanilla table names: "examplemod/copper_ingot", or NULL */
 const char *mods_item_model_name(int item_id, int damage);
 
@@ -959,10 +1483,27 @@ void modlua_lifecycle(const char *phase);
 void modlua_dispatch(void *ctx, ModEvent *ev);
 void modlua_client_frame(void);                         /* mods_client_frame's Lua half */
 /* an item's on_use callback; returns 1 when the mod handled it */
+extern int g_mods_use_hand;   /* [luaent] mods.c: the hand of the use modlua_item_use is called for (0 main, 1 off) */
+/* [luaent] the Lua mods as FML's handshake presents mods: id and version of each loaded one (mods.c); whether the
+ * other side's version of one is acceptable (FML's NetworkModHolder: mod.json's acceptable_remote_versions, "" the
+ * same version, "*" anything or nothing, else a Maven range; client_side_only / server_side_only); and the whole
+ * check, NULL or the rejection text. For the Forge layer's FML handshake to call. */
+typedef struct ModHandshakeEntry { char id[64]; char version[32]; } ModHandshakeEntry;
+int mods_handshake_entries(ModHandshakeEntry *out, int max);
+int mods_handshake_accepts(const char *id, const char *remote_version, int remote_is_server);
+const char *mods_handshake_check(const ModHandshakeEntry *remote, int n, int remote_is_server, char *why, size_t cap);
 int  modlua_item_use(const char *mod_id, const char *item_name, const char *which,
                      struct Entity *player, struct World *w, int x, int y, int z);
+/* r4: an item's entity_lifespan function (Item.getEntityLifespan): 1 and *out when it answered with a number */
+int  modlua_item_lifespan(const char *mod_id, const char *item_name, const struct ItemStack *s, struct World *w, int *out);
 /* a mod screen's on_click, after a slot changed */
 void modlua_gui_click(const char *mod_id, const char *gui_name);
+/* a Lua mob type's own behaviour (sc.entities.register's on_tick, on_interact, on_hurt), on the server: interact
+ * returns 1 when the mod took the click; hurt returns 1 with *result when it decided the hit itself */
+void modlua_entity_tick(const char *mod_id, const char *name, struct Entity *e);
+int  modlua_entity_interact(const char *mod_id, const char *name, struct Entity *e, struct Entity *player, int hand);
+int  modlua_entity_hurt(const char *mod_id, const char *name, struct Entity *e, const struct DamageSource *s,
+                        float amount, int *result);
 /* coremods (mod.json "coremod"): their files run first, with sc.core open; then every mod's source passes through
  * the transformers they registered (NULL: unchanged; else a new buffer of *out_len bytes the caller frees) */
 void modlua_core_phase(int on);

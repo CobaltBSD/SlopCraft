@@ -12,6 +12,7 @@
  * sends CPacketSpectate. Input reaches this file through the game.c hooks listed in gui.h. */
 #include "gui.h"
 #include "net.h"
+#include "skins.h"   /* rendering (rnd) */
 #include "textures.h"
 #include <stdlib.h>
 #include <string.h>
@@ -68,13 +69,6 @@ static int uuid_cmp(const void *pa, const void *pb) {
     return al < bl ? -1 : al > bl ? 1 : 0;
 }
 
-/* DefaultPlayerSkin.getDefaultSkin(uuid): (uuid.hashCode() & 1) == 1 -> alex */
-static const char *default_skin(const uint8_t *uuid) {
-    int64_t hilo = uuid_long(uuid) ^ uuid_long(uuid + 8);
-    int h = (int)(int32_t)(hilo >> 32) ^ (int)(int32_t)hilo;
-    return (h & 1) ? "textures/entity/alex.png" : "textures/entity/steve.png";
-}
-
 static const NetPlayerInfo *player_info_by_name(const char *name) {
     for (int i = 0; i < g_net.player_count; i++)
         if (!strcmp(g_net.players[i].name, name)) return &g_net.players[i];
@@ -110,7 +104,7 @@ static int collect_players(SpecPlayer *out, int max) {
 static void collect_teams(void) {
     S.team_count = 0;
     if (!net_active()) return;   /* the single player scoreboard has no teams (no client scoreboard model) */
-    for (int t = 0; t < NET_MAX_TEAMS; t++) {
+    for (int t = 0; t < g_net.team_cap && S.team_count < NET_MAX_TEAMS; t++) {
         const NetTeam *nt = &g_net.teams[t];
         if (!nt->used) continue;
         SpecTeam *st = &S.teams[S.team_count++];
@@ -300,7 +294,7 @@ static void obj_icon(SpecObj o, float b, int a) {
         break;
     }
     case SO_PLAYER:
-        tex_bind(default_skin(S.view_players[o.index].uuid));
+        tex_bind(skins_legacy_for_name(S.view_players[o.index].name));   /* rendering (rnd): getDownloadImageSkin by name */
         glColor4f(1.0f, 1.0f, 1.0f, af);   /* PlayerMenuObject ignores the brightness */
         gui_draw_tex_scaled(2, 2, 8.0f, 8.0f, 12, 12, 8, 8, 64.0f, 64.0f);
         gui_draw_tex_scaled(2, 2, 40.0f, 8.0f, 12, 12, 8, 8, 64.0f, 64.0f);
@@ -329,7 +323,7 @@ static void obj_icon(SpecObj o, float b, int a) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
-        tex_bind(t->skin_member >= 0 ? default_skin(t->members[t->skin_member].uuid) : "textures/entity/steve.png");
+        tex_bind(t->skin_member >= 0 ? skins_legacy_for_name(t->members[t->skin_member].name) : "textures/entity/steve.png");   /* rendering (rnd) */
         glColor4f(b, b, b, af);
         gui_draw_tex_scaled(2, 2, 8.0f, 8.0f, 12, 12, 8, 8, 64.0f, 64.0f);
         gui_draw_tex_scaled(2, 2, 40.0f, 8.0f, 12, 12, 8, 8, 64.0f, 64.0f);

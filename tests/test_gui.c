@@ -3,7 +3,9 @@
  *   getStringWidth bold / section-sign quirks, trimStringToWidth, wrapFormattedStringToWidth (word breaks and the
  *   colour / style carried onto the next line), Container.slotClick for PICKUP (left / right, merge, swap),
  *   QUICK_CRAFT (even split, one each), PICKUP_ALL (two passes, full stacks last), SWAP with a hotbar key, CLONE,
- *   ContainerPlayer.transferStackInSlot (hotbar <-> main, armour to its slot), the potion icon table
+ *   ContainerPlayer.transferStackInSlot (hotbar <-> main, armour to its slot), GuiContainerCreative over a loopback
+ *   connection (the CPacketCreativeInventoryAction a drag or a click onto the hotbar and a drop send, and no
+ *   client-side item entity for a drop), the potion icon table
  *   (Potion.setIconIndex) and Potion.getPotionDurationString, the ender chest "EnderItems" round trip, the spectator
  *   menu (SpectatorMenu slots, selection, scrolling, close), LanServerDetector parsing / LanServerList, the GuiWinGame
  *   text (PLAYERNAME, Random(8124371) scrambling, 274 px wrap), GuiSubtitleOverlay de-duplication,
@@ -17,7 +19,7 @@
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_gui.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_gui.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_gui.exe ..) */
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_gui.exe ..) */
 #include "../src/gui_container.h"
 #include "../src/entity.h"
 #include "../src/assets.h"
@@ -37,6 +39,96 @@ static int fails, passes;
     if (ok_) passes++; else fails++; } while (0)
 
 #define SS "\xC2\xA7"   /* section sign */
+
+/* ------------------------------------------------------------------ FontRenderer.bidiReorder (gui_bidi.c) */
+/* tests/bidi/cases.txt -> expected.txt: each line a string as backslash-u escaped UTF-16 units, expected.txt what
+ * ICU4J 51.2's ArabicShaping(8) + Bidi(127) + writeReordered(2) make of it (tests/bidi/GenBidi.java) */
+static int unescape_units(const char *line, char *out, size_t max) {
+    static uint16_t u[8192];
+    int n = 0;
+    for (const char *p = line; *p && n < 8190;) {
+        if (p[0] == 92 && p[1] == 'u') {   /* a backslash */ char h[5] = {p[2], p[3], p[4], p[5], 0}; u[n++] = (uint16_t)strtol(h, NULL, 16); p += 6; }
+        else p++;
+    }
+    size_t o = 0;
+    for (int k = 0; k < n && o + 5 < max; k++) {
+        uint32_t c = u[k];
+        if (c >= 0xD800 && c <= 0xDBFF && k + 1 < n) { c = 0x10000 + ((c - 0xD800) << 10) + (u[k + 1] - 0xDC00u); k++; }
+        if (c < 0x80) out[o++] = (char)c;
+        else if (c < 0x800) { out[o++] = (char)(0xC0 | c >> 6); out[o++] = (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out[o++] = (char)(0xE0 | c >> 12); out[o++] = (char)(0x80 | (c >> 6 & 63)); out[o++] = (char)(0x80 | (c & 63)); }
+        else { out[o++] = (char)(0xF0 | c >> 18); out[o++] = (char)(0x80 | (c >> 12 & 63)); out[o++] = (char)(0x80 | (c >> 6 & 63)); out[o++] = (char)(0x80 | (c & 63)); }
+    }
+    out[o] = 0;
+    return n;
+}
+
+static void test_bidi(const char *root) {
+    char pa[1100], pb[1100];
+    snprintf(pa, sizeof pa, "%s/tests/bidi/cases.txt", root);
+    snprintf(pb, sizeof pb, "%s/tests/bidi/expected.txt", root);
+    FILE *a = fopen(pa, "rb"), *b = fopen(pb, "rb");
+    CHECK("bidi test strings present", a && b, "%s", pa);
+    if (!a || !b) { if (a) fclose(a); if (b) fclose(b); return; }
+    static char la[65536], lb[65536], sa[16384], sb[16384], got[16384];
+    int lines = 0, bad = 0, first_bad = 0;
+    while (fgets(la, sizeof la, a) && fgets(lb, sizeof lb, b)) {
+        lines++;
+        unescape_units(la, sa, sizeof sa);
+        unescape_units(lb, sb, sizeof sb);
+        font_bidi_reorder(sa, got, sizeof got);
+        if (strcmp(got, sb) && !bad++) first_bad = lines;
+    }
+    fclose(a);
+    fclose(b);
+    CHECK("bidiReorder matches ICU4J 51.2 on every test string", lines > 1000 && bad == 0, "%d strings, %d differ (first: line %d)",
+          lines, bad, first_bad);
+    /* a few by hand: "12 34" has no strong character, so the paragraph is right to left (127 = DEFAULT_RTL) */
+    font_bidi_reorder("12 34", got, sizeof got);
+    CHECK("bidiReorder(\"12 34\") = \"34 12\"", !strcmp(got, "34 12"), "got %s", got);
+    /* lam + alef: one ligature (U+FEFB), drawn as one glyph */
+    font_bidi_reorder("\xD9\x84\xD8\xA7", got, sizeof got);
+    CHECK("bidiReorder(lam alef) = U+FEFB", !strcmp(got, "\xEF\xBB\xBB"), "got %d bytes", (int)strlen(got));
+}
+
+/* ------------------------------------------------------------------ GuiScreenAddServer.addressFilter */
+/* tests/gen/idn_cases.txt: addresses ({XXXX} = a code point); tests/gen/idn_expected.txt: "1" / "0" for whether
+ * Java 8's IDN.toASCII took the host part (GuiScreenAddServer's predicate, run on the real java.net.IDN) */
+static void test_add_server_filter(const char *root) {
+    char pa[1100], pb[1100];
+    snprintf(pa, sizeof pa, "%s/tests/gen/idn_cases.txt", root);
+    snprintf(pb, sizeof pb, "%s/tests/gen/idn_expected.txt", root);
+    FILE *a = fopen(pa, "rb"), *b = fopen(pb, "rb");
+    CHECK("IDN test addresses present", a && b, "%s", pa);
+    if (!a || !b) { if (a) fclose(a); if (b) fclose(b); return; }
+    char la[4096], lb[4096], s[4096];
+    int lines = 0, bad = 0, first = 0;
+    while (fgets(la, sizeof la, a) && fgets(lb, sizeof lb, b)) {
+        la[strcspn(la, "\r\n")] = 0;
+        lines++;
+        size_t o = 0;
+        for (const char *p = la; *p && o + 5 < sizeof s;) {
+            if (*p == '{') {
+                unsigned c = (unsigned)strtoul(p + 1, NULL, 16);
+                p = strchr(p, '}');
+                p = p ? p + 1 : p;
+                if (c < 0x80) s[o++] = (char)c;
+                else if (c < 0x800) { s[o++] = (char)(0xC0 | c >> 6); s[o++] = (char)(0x80 | (c & 63)); }
+                else if (c < 0x10000) { s[o++] = (char)(0xE0 | c >> 12); s[o++] = (char)(0x80 | (c >> 6 & 63)); s[o++] = (char)(0x80 | (c & 63)); }
+                else { s[o++] = (char)(0xF0 | c >> 18); s[o++] = (char)(0x80 | (c >> 12 & 63)); s[o++] = (char)(0x80 | (c >> 6 & 63)); s[o++] = (char)(0x80 | (c & 63)); }
+                if (!p) break;
+            } else {
+                s[o++] = *p++;
+            }
+        }
+        s[o] = 0;
+        int want = lb[0] == '1', got = gui_add_server_address_ok(s);
+        if (want != got) { if (!bad) first = lines; bad++; printf("    IDN differs on line %d: %s (Java %d)\n", lines, la, want); }
+    }
+    fclose(a);
+    fclose(b);
+    CHECK("address field filter agrees with java.net.IDN", lines > 400 && bad == 0, "%d addresses, %d differ (first: %d)", lines, bad, first);
+}
 
 /* ------------------------------------------------------------------ font */
 static void test_font(void) {
@@ -183,9 +275,152 @@ static void test_slot_click(void) {
     stack_free(&r);
     CHECK("shift-click a helmet goes to the head slot", P->armor[3].id == helmet && cnt(&P->main[0]) == 0, "head %d", P->armor[3].id);
     stack_free(&P->armor[3]);
+
+    /* Container.slotChangedCraftingGrid: a client's container computes no result (doLimitedCrafting or not, the client
+     * does not know the rule); only a world no server serves does it here */
+    {
+        int planks = id_of("planks"), stick = id_of("stick");
+        World *client = calloc(1, sizeof *client);
+        client->is_remote = 1;
+        World *old_world = P->e.world;
+        for (int pass = 0; pass < 2; pass++) {
+            P->e.world = pass == 0 ? client : old_world;
+            for (int i = 0; i < 4; i++) { stack_free(&craft.grid[i]); memset(&craft.grid[i], 0, sizeof craft.grid[i]); }
+            stack_free(&craft.result); memset(&craft.result, 0, sizeof craft.result);
+            stack_free(&P->cursor);
+            P->cursor = stack_make(planks, 1, 0);
+            r = container_slot_click(&pc, 1, 0, CT_PICKUP); stack_free(&r);    /* grid top left */
+            P->cursor = stack_make(planks, 1, 0);
+            r = container_slot_click(&pc, 3, 0, CT_PICKUP); stack_free(&r);    /* grid bottom left */
+            if (pass == 0)
+                CHECK("client container: two planks in the grid, no result of its own", craft.grid[0].id == planks && craft.grid[2].id == planks &&
+                      stack_empty(&craft.result), "result %d", craft.result.id);
+            else
+                CHECK("a world no server serves: the grid's result is computed", craft.result.id == stick && craft.result.count == 4, "result %d x%d",
+                      craft.result.id, craft.result.count);
+        }
+        P->e.world = old_world;
+        free(client);
+        for (int i = 0; i < 4; i++) { stack_free(&craft.grid[i]); memset(&craft.grid[i], 0, sizeof craft.grid[i]); }
+        stack_free(&craft.result); memset(&craft.result, 0, sizeof craft.result);
+        /* SPacketSetSlot for window 0 slots 0..4 lands in the inventory screen's own result and grid */
+        ItemStack *inventory_craft_slot(int slot);   /* gui_inventory.c */
+        CHECK("window 0 slots 0..4 are the inventory screen's craft result and grid",
+              net_player_container_slot(P, 0) == inventory_craft_slot(0) && net_player_container_slot(P, 4) == inventory_craft_slot(4) &&
+              inventory_craft_slot(0) != NULL && net_player_container_slot(P, 5) == &P->armor[3], "%p %p",
+              (void *)net_player_container_slot(P, 0), (void *)inventory_craft_slot(0));
+    }
 }
 
 /* ------------------------------------------------------------------ potions / ender chest */
+/* ------------------------------------------------------------------ GuiContainerCreative over a connection
+ * The creative screen with the client's connection up (a loopback pipe, read back here as the server would): what
+ * PlayerControllerMP.sendSlotPacket / sendPacketDropItem put on the wire, and the client world, which a drop must
+ * leave alone (EntityPlayerSP.dropItemAndGetStack spawns nothing; the item is the server's). */
+static ItemStack g_told[46];   /* what the server was told of each inventory slot */
+static int g_told_drops, g_told_drop_count;
+Screen *screen_creative_inventory(void);   /* gui_inventory.c */
+
+static void creative_drain(NetConn *srv) {
+    int id;
+    PRead r;
+    while (net_conn_recv(srv, &id, &r) == 1) {
+        if (id != CP_CREATIVE_INVENTORY_ACTION) continue;
+        int slot = pr_i16(&r);
+        ItemStack st = pr_slot(&r);
+        if (slot < 0) { g_told_drops++; g_told_drop_count += stack_empty(&st) ? 0 : st.count; stack_free(&st); continue; }
+        if (slot < 46) { stack_free(&g_told[slot]); g_told[slot] = st; }
+        else stack_free(&st);
+    }
+}
+
+static void test_creative_screen(void) {
+    World *w = calloc(1, sizeof *w);
+    w->is_remote = 1;                       /* a WorldClient, as single player's is too */
+    World *old_world = P->e.world;
+    P->e.world = w;
+    P->is_creative = 1;
+    P->game_type = 1;
+    stack_free(&P->cursor);
+    for (int i = 0; i < 9; i++) stack_free(&P->main[i]);
+    NetPipe *pipe = net_pipe_new();
+    NetConn srv;
+    memset(&srv, 0, sizeof srv);
+    net_conn_init_pipe(&g_net.conn, pipe, 0);
+    net_conn_init_pipe(&srv, pipe, 1);
+    NetState old_state = g_net.state;
+    g_net.state = NET_PLAY;
+    g_game.scaled_width = 480;
+    g_game.scaled_height = 300;
+
+    Screen *s = screen_creative_inventory();
+    s->width = 480;
+    s->height = 300;
+    s->cls->init(s, &g_game);
+    ContainerScreen *cs = s->data;
+    int cx = cs->left + cs->c.slots[0].x + 4, cy = cs->top + cs->c.slots[0].y + 4;   /* the first creative slot */
+    int hx = cs->left + cs->c.slots[45].x + 4, hy = cs->top + cs->c.slots[45].y + 4; /* hotbar slot 0 */
+    ItemStack want = stack_copy(cs->c.slots[0].st);
+    CHECK("creative screen: the first slot of the tab holds an item", !stack_empty(&want), "id %d", want.id);
+    creative_drain(&srv);
+
+    /* pick the item up, then drag it onto hotbar slot 0: press, move inside the slot (which makes it a drag of one
+     * slot, mouseClickMove), release. The drag is applied by its end event, which sends the whole hotbar. */
+    s->cls->mouse_down(s, &g_game, cx, cy, 0);
+    s->cls->mouse_up(s, &g_game, cx, cy, 0);
+    CHECK("creative screen: a click on a creative slot fills the cursor", !stack_empty(&P->cursor) && P->cursor.id == want.id, "cursor %d", P->cursor.id);
+    s->cls->mouse_down(s, &g_game, hx, hy, 0);
+    s->cls->mouse_drag(s, &g_game, hx + 2, hy + 1, 0);
+    s->cls->mouse_up(s, &g_game, hx + 2, hy + 1, 0);
+    creative_drain(&srv);
+    CHECK("creative screen: the drag put the item in hotbar slot 0", P->main[0].id == want.id && stack_empty(&P->cursor), "slot %d cursor %d", P->main[0].id, P->cursor.id);
+    CHECK("creative screen: the server was told of the dragged item (slot 36)", g_told[36].id == want.id && g_told[36].count == P->main[0].count,
+          "told %d x%d", g_told[36].id, cnt(&g_told[36]));
+
+    /* a plain click (press and release without moving) onto hotbar slot 1 */
+    s->cls->mouse_down(s, &g_game, cx, cy, 0);
+    s->cls->mouse_up(s, &g_game, cx, cy, 0);
+    s->cls->mouse_down(s, &g_game, hx + 18, hy, 0);
+    s->cls->mouse_up(s, &g_game, hx + 18, hy, 0);
+    creative_drain(&srv);
+    CHECK("creative screen: a click put the item in hotbar slot 1, and the server knows", P->main[1].id == want.id && g_told[37].id == want.id,
+          "slot %d told %d", P->main[1].id, g_told[37].id);
+
+    /* pick it up again and click outside the window: one drop request, no client-side item entity */
+    int drops0 = g_told_drops, dropped0 = g_told_drop_count;
+    s->cls->mouse_down(s, &g_game, cx, cy, 0);
+    s->cls->mouse_up(s, &g_game, cx, cy, 0);
+    s->cls->mouse_down(s, &g_game, 4, 150, 0);
+    s->cls->mouse_up(s, &g_game, 4, 150, 0);
+    creative_drain(&srv);
+    CHECK("creative screen: a click outside drops the cursor stack", stack_empty(&P->cursor), "cursor %d", P->cursor.id);
+    CHECK("creative screen: the drop is one CPacketCreativeInventoryAction(-1) of one item",
+          g_told_drops - drops0 == 1 && g_told_drop_count - dropped0 == 1, "%d packets, %d items", g_told_drops - drops0, g_told_drop_count - dropped0);
+    CHECK("creative screen: the client world gets no item entity of its own", world_entity_count(w) == 0, "%d entities", world_entity_count(w));
+
+    /* closing with a stack on the cursor: Container.onContainerClosed's dropItem is a no-op on the client too */
+    s->cls->mouse_down(s, &g_game, cx, cy, 0);
+    s->cls->mouse_up(s, &g_game, cx, cy, 0);
+    s->cls->close(s, &g_game);
+    free(s);
+    creative_drain(&srv);
+    CHECK("creative screen: closing with a cursor stack spawns nothing on the client", world_entity_count(w) == 0 && stack_empty(&P->cursor),
+          "%d entities", world_entity_count(w));
+
+    stack_free(&want);
+    for (int i = 0; i < 46; i++) stack_free(&g_told[i]);
+    for (int i = 0; i < 9; i++) stack_free(&P->main[i]);
+    g_net.state = old_state;
+    net_conn_close(&g_net.conn);
+    net_conn_close(&srv);
+    memset(&g_net.conn, 0, sizeof g_net.conn);
+    P->e.world = old_world;
+    P->is_creative = 0;
+    P->game_type = 0;
+    free(w->entities);
+    free(w);
+}
+
 static void test_misc(void) {
     CHECK("icon speed (0,0)", gui_potion_icon_index(EFF_SPEED) == 0, "%d", gui_potion_icon_index(EFF_SPEED));
     CHECK("icon regeneration (7,0)", gui_potion_icon_index(EFF_REGENERATION) == 7, "%d", gui_potion_icon_index(EFF_REGENERATION));
@@ -659,7 +894,10 @@ int main(int argc, char **argv) {
     P = calloc(1, sizeof *P);
     g_game.player = P;
     test_font();
+    test_bidi(root);
+    test_add_server_filter(root);
     test_slot_click();
+    test_creative_screen();
     test_misc();
     crafting_init();
     test_spectator();

@@ -44,7 +44,6 @@ typedef struct { int64_t uuid_most, uuid_least; char name[48]; double amount; in
 /* ModifiableAttributeInstance: the modifier list grows without limit (freed with the entity) */
 typedef struct { int registered; double base; AttrMod *mods; int mod_count, mod_cap; } Attr;
 typedef struct { int potion, duration, amplifier, ambient, particles; } Effect;
-typedef struct { uint32_t handle; } MovingSnd;   /* audit: see moving_sound_update */
 #define MAX_EFFECTS 28
 
 const char *attribute_name(int attr);          /* "generic.maxHealth" */
@@ -64,8 +63,11 @@ typedef enum { PNT_BLOCKED, PNT_OPEN, PNT_WALKABLE, PNT_TRAPDOOR, PNT_FENCE, PNT
 extern const float PATH_NODE_PRIORITY[PNT_COUNT];
 
 typedef struct { int x, y, z; } PathPt;
-typedef struct Path { PathPt *pts; int length; int index; int count; } Path;   /* length may be shortened (sun) */
+/* length may be shortened (sun). refs: further holders of the same object - vanilla's navigators share a Path (a
+ * jockey's mount follows its rider's own Path, both advancing its index); path_free drops one holder. */
+typedef struct Path { PathPt *pts; int length; int index; int count; int refs; } Path;
 Path *path_copy(const Path *p);
+Path *path_share(Path *p);   /* one more holder of p (vanilla: the same object reference) */
 void  path_free(Path *p);
 Vec3d path_vector_at(const Path *p, const Entity *e, int i);   /* getVectorFromIndex */
 int   path_is_finished(const Path *p);
@@ -219,10 +221,13 @@ enum { MOVE_WAIT, MOVE_TO, MOVE_STRAFE, MOVE_JUMPING };
 typedef struct { int action; double x, y, z, speed; float forward, strafe; } MoveHelper;
 typedef struct { float dyaw, dpitch; int looking; double x, y, z; } LookHelper;
 
+void living_equipment_change_check(Entity *e);   /* Forge's LivingEquipmentChangeEvent (entity_living.c) */
 typedef struct Living {
     Attr attr[ATTR_COUNT];
     Effect effects[MAX_EFFECTS]; int effect_count; int potions_dirty; int potion_color; int potion_ambient;
     ItemStack hands[2], armor[4];
+    ItemStack *equip_seen;        /* Forge's LivingEquipmentChangeEvent: the six slots as last seen (mods agent; NULL
+                                   * until a listener wants them) */
     float hand_drop[2], armor_drop[4];
     float absorption_amount;
     int max_hurt_resistant_time;
@@ -231,13 +236,14 @@ typedef struct Living {
     Entity *attacking_player, *revenge_target, *last_attacked;
     int revenge_timer, last_attacked_time;
     int arrow_count, arrow_hit_timer;
-    int active_hand;           /* -1 none */
+    int active_hand;           /* HAND_STATES: -1 none */
+    unsigned active_uid;       /* activeItemStack by identity (ItemStack.uid of the held stack), 0 = ItemStack.EMPTY */
     int item_in_use_count;
     float moved_distance, prev_moved_distance, on_ground_speed_factor, prev_on_ground_speed_factor;
     int64_t last_damage_stamp; int last_damage_type;
     int fall_flying;           /* EntityLivingBase flag 7 (elytra) */
     int ticks_elytra_flying;
-    MovingSnd elytra_sound; int elytra_sound_on, elytra_sound_time;   /* audit: ElytraSound (local player) */
+    int was_fall_flying;       /* EntityPlayerSP.wasFallFlying (the local player: starts an ElytraSound) */
     /* EntityLiving */
     int is_mob;                /* has AI (EntityLiving) */
     int no_ai, left_handed, can_pick_up_loot, persistence_required, experience_value, living_sound_time;
@@ -312,6 +318,11 @@ struct EntityVT {
     int   (*set_int)(Entity *e, const char *key, int value);
     int   (*set_float)(Entity *e, const char *key, float value);
     int   (*set_stack)(Entity *e, const char *key, ItemStack stack);
+    /* the client half of onUpdate / onLivingUpdate: what vanilla's own tick does on a remote world (World.isRemote),
+     * mostly the animation state the renderer reads. entity_net_tick_remote runs it on the client's copy as part of
+     * the generic client update: for a living entity where EntityLivingBase.onLivingUpdate returns (after the
+     * interpolation and limb swing, before the body yaw), for anything else before the client motion. NULL = none. */
+    void  (*client_tick)(Entity *e);
     /* EntityLivingBase */
     void  (*living_update)(Entity *e);                               /* onLivingUpdate */
     void  (*update_ai_tasks)(Entity *e);                             /* updateAITasks (after navigation) */
@@ -380,7 +391,19 @@ struct EntityVT {
     void  (*eat_grass_bonus)(Entity *e);
     void  (*setup_tamed_ai)(Entity *e);
     int   nav_kind;                                                  /* NAV_* */
+    /* Entity.getParts (IEntityMultiPart): the MultiPartEntityPart entities, which are in no world list, are not
+     * ticked, saved or tracked on their own, take the ids after their parent's and are found by id and by the
+     * entity-excluding box queries (world_entities_in_aabb_parts); NULL / 0 for every other entity */
+    int   (*parts)(Entity *e, Entity ***out);
 };
+
+int   entity_parts(Entity *e, Entity ***out);                          /* Entity.getParts: count, 0 for none */
+/* World.getEntitiesWithinAABBExcludingEntity / getEntitiesInAABBexcluding: world_entities_in_aabb plus the parts of
+ * every entity whose own box meets `box` (Chunk.getEntitiesWithinAABBForEntity), each part tested on its own box */
+int   world_entities_in_aabb_parts(World *w, Entity *except, AABB box, EntityFilter filter, void *ctx, Entity **out, int max);
+int   entity_next_id(void);                                            /* Entity.nextEntityID++ */
+void  entity_chunk_refile(World *w, Entity *e);   /* World.updateEntityWithOptionalForce's chunk / section step */
+Entity *entity_part_parent(const Entity *e);   /* dragon_fight.c: MultiPartEntityPart.parent, NULL for others */
 
 /* dispatch with defaults (entity_types.c resolves NULL members once) */
 const EntityVT *entity_vt(const Entity *e);
@@ -396,7 +419,12 @@ void  living_tick(Entity *e);                    /* EntityLiving.onUpdate (full)
 void  living_base_update(Entity *e);             /* EntityLivingBase.onEntityUpdate (+ Entity.onEntityUpdate) */
 void  living_on_living_update(Entity *e);        /* EntityLiving.onLivingUpdate chain for the type's flags */
 void  living_on_living_update_base(Entity *e);   /* EntityLivingBase.onLivingUpdate only */
-void  living_update_entity_action_state(Entity *e);  /* EntityLiving.updateEntityActionState */
+void  living_update_entity_action_state(Entity *e);
+/* World.getEntitiesWithinAABB(..., predicate) with no limit on the answer: the matches go into local when n is
+ * enough, else into a heap array the caller frees (when the result is not local). The query is made without the
+ * filter, which then runs once per entity. */
+Entity **living_query_all(World *w, Entity *except, AABB box, int (*filter)(Entity *, void *), void *ctx, Entity **local,
+                          int n, int *count);  /* EntityLiving.updateEntityActionState */
 int   living_attack_from(Entity *e, const DamageSource *s, float amount);  /* EntityLivingBase.attackEntityFrom */
 void  living_on_death(Entity *e, const DamageSource *s);
 void  living_on_death_update(Entity *e);
@@ -494,6 +522,8 @@ float living_sound_pitch(Entity *e);
 int   living_sound_category(const Entity *e);
 void  living_set_active_hand(Entity *e, int hand);
 void  living_reset_active_hand(Entity *e);
+void  living_update_active_hand(Entity *e);              /* EntityLivingBase.updateActiveHand, both sides */
+ItemStack *living_active_stack(Entity *e);               /* getActiveItemStack: NULL for ItemStack.EMPTY */
 int   living_item_in_use_max_count(Entity *e);
 void  living_enable_persistence(Entity *e);
 void  living_spawn_explosion_particles(Entity *e);
@@ -556,6 +586,7 @@ void  potion_on_new(Entity *e, Effect *ef);
 void  potion_apply_instant(Entity *target, int potion, int amplifier, Entity *immediate, Entity *source, double factor);
 int   potion_color_of(const Effect *list, int n);
 int   potion_type_effects(const char *name, PotionSpec *out, int max);
+const char *potion_type_canonical(const char *name, char *out, size_t n);   /* PotionType registry name, "minecraft:empty" if none */
 void  potion_splash(Entity *potion_entity, const ItemStack *stack, Entity *hit, int lingering);
 
 /* ------------------------------------------------------------------ loot.c */
@@ -574,6 +605,8 @@ int   nbt_has(const Nbt *c, const char *name);
 float nbt_float(const Nbt *c, const char *name, float def);
 void  nbt_remove(Nbt *c, const char *name);
 int   uuid_from_string(const char *s, int64_t *most, int64_t *least);
+/* EnchantmentHelper.applyArthropodEnchantments(user, target) (combat.c): bane of arthropods and the mods' own */
+void  combat_apply_arthropod(Entity *user, Entity *target);
 void  uuid_to_string(int64_t most, int64_t least, char *out);          /* 37 bytes */
 void  entity_random_uuid(Entity *e);
 void  entity_base_update(Entity *e);            /* Entity.onEntityUpdate */
@@ -591,9 +624,16 @@ int   entity_is_being_ridden(const Entity *e);
 void  entity_set_rotation(Entity *e, float yaw, float pitch);
 void  entity_set_render_yaw_offset(Entity *e, float f);            /* Entity.setRenderYawOffset (+ overrides) */
 void  entity_do_water_splash(Entity *e);                             /* Entity.doWaterSplashEffect */
-/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed, param) (client offsets from a client stream) */
-void  world_server_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz,
-                             double speed, int param);
+void  entity_create_running_particles(Entity *e);                    /* Entity.createRunningParticles */
+void  living_client_air_update(Entity *e);       /* EntityLivingBase.onEntityUpdate's air and bubbles, client copy */
+void  ageable_client_update(Entity *e);          /* EntityAgeable / EntityAnimal.onLivingUpdate, client copy */
+void  living_death_poof(Entity *e);              /* EntityLivingBase.onDeathUpdate's twenty puffs at deathTime 20 */
+void  ender_eye_trail(Entity *e);                /* EntityEnderEye.onUpdate's bubbles / portal particle (mobs_misc.c) */
+void  throwable_client_impact(Entity *e);        /* EntityThrowable's ray trace + the pearl's particles, client (projectiles.c) */
+void  entity_update_item_use(Entity *e, const ItemStack *st, int particles);   /* EntityLivingBase.updateItemUse (item_use.c) */
+/* WorldServer.spawnParticle's sender (server_send.c), behind world_server_particles (entity.h) */
+extern void (*g_server_particles_hook)(World *w, Entity *only, int type, int long_distance, double x, double y, double z,
+                                       int count, double dx, double dy, double dz, double speed, int param);
 void  entity_forget_references(World *w, Entity *gone);
 int   entity_is_player(const Entity *e);
 struct Player *entity_player(Entity *e);
@@ -662,12 +702,16 @@ typedef struct MobSpawnerLogic {
     int spawn_weight;              /* weight of the current spawnData (WeightedSpawnerEntity.itemWeight) */
     Nbt *spawn_data;               /* "SpawnData" compound (owned) */
     Nbt *potentials;               /* "SpawnPotentials" list (owned) or NULL */
+    double mob_rot, prev_mob_rot;  /* client: mobRotation / prevMobRotation */
+    struct Entity *owner;          /* the spawner minecart (broadcastEvent(1) = its entity state 1), NULL for a block */
 } MobSpawnerLogic;
 void mob_spawner_init(MobSpawnerLogic *s);
 void mob_spawner_free(MobSpawnerLogic *s);
 void mob_spawner_read(MobSpawnerLogic *s, const Nbt *t, World *w);
 void mob_spawner_write(const MobSpawnerLogic *s, Nbt *t);
 void mob_spawner_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz);   /* updateSpawner (server side) */
+void mob_spawner_client_update(MobSpawnerLogic *s, World *w, int bx, int by, int bz);   /* updateSpawner, isRemote */
+void mob_spawner_set_delay_to_min(MobSpawnerLogic *s, World *w, int id);   /* setDelayToMin (entity state / event) */
 int   entity_spawn_placement(const EntityType *t);
 
 /* mob-specific hooks used by shared AI tasks (implemented in mobs_*.c) */
@@ -722,17 +766,21 @@ int   leash_process_interact(Entity *target, Entity *player, int hand);
 int   leash_attach_to_fence(Entity *player, World *w, int x, int y, int z);
 /* EntityLeashKnot (an EntityHanging in mobs_misc.c) */
 Entity *leash_knot_at(World *w, int x, int y, int z);               /* getKnotForPosition */
-/* audit: client MovingSound (ITickableSound with repeat = true, repeatDelay 0) for entity-bound loops: call every
- * client tick while the sound is wanted (moves it, sets volume / pitch, restarts the sample when it ends), and
- * moving_sound_stop when it is done (donePlaying). mobs_misc.c. Used by the minecart rolling / riding sounds
- * (MovingSoundMinecart, MovingSoundMinecartRiding) and the guardian beam (GuardianSound). */
-void moving_sound_update(World *w, MovingSnd *s, const char *event, int category, double x, double y, double z,
-                         float volume, float pitch, int attenuate);
-void moving_sound_stop(MovingSnd *s);
+/* audit: the client's MovingSounds (ITickableSound, repeat with repeatDelay 0), mobs_misc.c. Each is played where
+ * vanilla constructs and plays it, from its constructor's fields; the sound engine then runs its update() every
+ * tick (SoundManager.updateAllSounds) until it is done or its source is gone. A client world only. */
+void moving_sound_minecart(Entity *cart);                         /* WorldClient.spawnEntity: MovingSoundMinecart */
+void moving_sound_minecart_riding(Entity *player, Entity *cart);  /* EntityPlayerSP.startRiding */
+void moving_sound_elytra(Entity *player);                         /* EntityPlayerSP.notifyDataManagerChange */
+void moving_sound_guardian(Entity *guardian);                     /* NetHandlerPlayClient.handleEntityStatus(21) */
 Entity *leash_knot_create(World *w, int x, int y, int z);           /* createKnot (spawned + place sound) */
 int   leash_knot_interact(Entity *knot, Entity *player);            /* EntityLeashKnot.processInitialInteract */
 void  skeleton_horse_set_trap(Entity *e, int trap);
 int   entity_is_over_water(Entity *e);
 int   entity_material_acceleration(World *w, AABB bb, const Material *m, Entity *e);   /* World.handleMaterialAcceleration */
+/* Entity.onEntityUpdate / handleWaterMovement with world.isRemote (entity_net.c): for the entities a client runs the
+ * whole onUpdate of (items, experience orbs) */
+void  entity_client_base_update(Entity *e);
+void  entity_client_water_movement(Entity *e);
 
 #endif

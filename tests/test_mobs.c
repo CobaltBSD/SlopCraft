@@ -9,7 +9,7 @@
  *   clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Isrc tests/test_mobs.c $(find src -name '*.o' ! -name game.o) build/tmp/game_nomain.o \
  *     -o build/test_mobs.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_mobs.exe ..) */
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_mobs.exe ..) */
 #include "../src/entity_internal.h"
 #include "testworlds.h"
 #include "../src/assets.h"
@@ -20,6 +20,8 @@
 #include "../src/audio.h"
 #include "../src/options.h"
 #include "../src/maps.h"
+#include "../src/mods.h"
+#include "../src/gen_biome.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,7 +468,8 @@ static void test_elytra(World *w, Player *p) {
     p->e.motionX = 0.0; p->e.motionY = -0.5; p->e.motionZ = 0.6;
     p->e.onGround = 0;
     entity_travel(&p->e, 0.0f, 0.0f, 0.0f);
-    double ex = 0.0, ey = -0.44513032182040924, ez = 0.6281506415204815;
+    /* MathHelper.cos / sin are the 65536-entry table (the expected values are the formula evaluated in float with that table) */
+    double ex = 0.0, ey = -0.4451370618363862, ez = 0.6281520662932947;
     int ok = fabs(p->e.motionX - ex) < 1e-9 && fabs(p->e.motionY - ey) < 1e-9 && fabs(p->e.motionZ - ez) < 1e-9;
     CHECK("elytra travel matches hand-computed vanilla motion", ok,
           "got %.17g %.17g %.17g", p->e.motionX, p->e.motionY, p->e.motionZ);
@@ -658,6 +661,65 @@ static void test_structure_spawn_lists(const char *root) {
         int back = n != 1 || strcmp(names[0], "guardian") != 0;
         CHECK("monument spawn list stops at the structure bounds", back, "%d entries outside", n);
     }
+    world_free_entities(w);
+    world_close(w);
+}
+
+/* Natural spawning where a mod decides what spawns (mods.h g_mods_possible_creatures_hook): a dimension of a mod's own
+ * generator, or a mod's biome, gets the mod's list (Twilight Forest: nothing on the surface of most biomes, its
+ * underground list below y 31) and none of the engine's vanilla tables - whose slime entry (and the slime-chunk rule
+ * under y 40, where TF's ground is) put slimes on TF's surface. A vanilla world's biomes never ask. */
+static int g_spawn_hook_calls, g_spawn_hook_answer;
+static int test_spawn_hook(World *w, int what, int cat, int x, int y, int z, ModSpawnEntry *out, int max, float *chance) {
+    (void)w; (void)what; (void)x; (void)z; (void)chance;
+    g_spawn_hook_calls++;
+    if (!g_spawn_hook_answer) return -1;
+    if (cat != CAT_MONSTER || y >= 31 || max < 2) return 0;
+    out[0].name = "twilightforest:kobold"; out[0].weight = 10; out[0].min = 4; out[0].max = 8; out[0].placement = 0;
+    out[1].name = "minecraft:skeleton"; out[1].weight = 10; out[1].min = 4; out[1].max = 4; out[1].placement = 0;
+    return 2;
+}
+
+static void test_mod_spawn_lists(const char *root) {
+    World *w = testworld_open(root, "halloween");
+    if (!w) { CHECK("mod spawn lists", 0, "cannot open the halloween copy (run tools/testworlds.sh)"); return; }
+    w->read_only = 1;
+    const char *names[32];
+    int weights[32], n, has_slime = 0;
+    g_mods_possible_creatures_hook = test_spawn_hook;
+    g_spawn_hook_answer = 1;
+    g_spawn_hook_calls = 0;
+    /* a vanilla biome of the engine's own generator: vanilla's list, the mod is not asked */
+    n = spawner_possible_creatures(w, CAT_MONSTER, 40, 64, 40, names, weights, 32);
+    for (int i = 0; i < n; i++) if (!strcmp(names[i], "slime")) has_slime = 1;
+    CHECK("vanilla biome keeps vanilla's list without asking the mod", g_spawn_hook_calls == 0 && has_slime,
+          "%d entries, slime %d, %d calls", n, has_slime, g_spawn_hook_calls);
+    /* the same place in a dimension a mod's generator makes: the mod's answer, empty on the surface */
+    ChunkGenerator *g = (ChunkGenerator *)w->generator;
+    int kind = g ? g->kind : 0;
+    if (g) g->kind = GEN_MOD;
+    n = spawner_possible_creatures(w, CAT_MONSTER, 40, 64, 40, names, weights, 32);
+    CHECK("mod dimension: the mod's (empty) surface list", g && n == 0 && g_spawn_hook_calls == 1, "%d entries, %d calls", n,
+          g_spawn_hook_calls);
+    n = spawner_possible_creatures(w, CAT_MONSTER, 40, 20, 40, names, weights, 32);
+    CHECK("mod dimension: the mod's underground list", n == 2 && !strcmp(names[0], "twilightforest:kobold") && weights[0] == 10 &&
+          !strcmp(names[1], "minecraft:skeleton"), "%d entries, first '%s'", n, n ? names[0] : "-");
+    g_spawn_hook_answer = 0;   /* not answered (no Java): the engine's own list stands */
+    n = spawner_possible_creatures(w, CAT_MONSTER, 40, 64, 40, names, weights, 32);
+    CHECK("an unanswered mod list falls back to the engine's", n > 1, "%d entries", n);
+    g_spawn_hook_answer = 1;
+    if (g) g->kind = kind;
+    /* a mod's biome in a vanilla generator's world asks the mod too */
+    gen_biome_register_mod(100, "test:biome", 0.5f, 0.5f, 0x3F76E4, -1, -1, 0, 1);
+    Chunk *c = world_get_chunk(w, 2, 2);
+    int bi = ((40 & 15) << 4) | (40 & 15);
+    uint8_t old = c ? c->biomes[bi] : 0;
+    if (c) c->biomes[bi] = 100;
+    g_spawn_hook_calls = 0;
+    n = spawner_possible_creatures(w, CAT_MONSTER, 40, 20, 40, names, weights, 32);
+    CHECK("mod biome: the mod's list", c && g_spawn_hook_calls == 1 && n == 2, "%d entries, %d calls", n, g_spawn_hook_calls);
+    if (c) c->biomes[bi] = old;
+    g_mods_possible_creatures_hook = NULL;
     world_free_entities(w);
     world_close(w);
 }
@@ -883,6 +945,13 @@ static void test_parity_fire_immune(World *w, Player *p) {
     reset_player(p, 24.5, 100.0, 8.5);
 }
 
+/* CombatTracker.getDeathMessage is an ITextComponent: its text as the client draws it, without the formatting codes */
+void net_strip_formatting(char *s);
+static void death_text(Player *p, char *msg, size_t n) {
+    entity_death_message(&p->e, msg, n);
+    net_strip_formatting(msg);
+}
+
 static void test_parity_death_messages(World *w, Player *p) {
     i18n_load("en_us");
     combat_set_player_name("Steve");
@@ -894,8 +963,40 @@ static void test_parity_death_messages(World *w, Player *p) {
     if (z) living_set_slot(z, EQ_MAINHAND, (ItemStack){0});
     p->e.health = 2.0f;
     if (z) living_attack_entity_as_mob(z, &p->e);
-    entity_death_message(&p->e, msg, sizeof msg);
+    death_text(p, msg, sizeof msg);
     CHECK("death message: slain by a zombie", !strcmp(msg, "Steve was slain by Zombie"), "'%s'", msg);
+    {
+        /* the component: TextComponentTranslation("death.attack.mob", victim, attacker); the zombie's display name has
+         * its SHOW_ENTITY hover (type minecraft:zombie) and its UUID as insertion; the player's the /msg suggestion */
+        char *json = entity_death_message_json(&p->e);
+        char uuid[40];
+        if (z) uuid_to_string(z->uuid_most, z->uuid_least, uuid);
+        CHECK("death message component: translate key and hovers", json && strstr(json, "\"translate\":\"death.attack.mob\"") &&
+              strstr(json, "\"action\":\"show_entity\"") && strstr(json, "minecraft:zombie") && z && strstr(json, uuid) &&
+              strstr(json, "\"value\":\"/msg Steve \""), "%.300s", json ? json : "(null)");
+        free(json);
+    }
+    /* a custom-named weapon: EntityDamageSource.getDeathMessage only adds it when "<key>.item" translates - there is
+     * no death.attack.mob.item in 1.12, so a zombie's named sword is not mentioned */
+    reset_player(p, 24.5, 100.0, 8.5);
+    p->e.ticksExisted += 400;
+    combat_tracker_tick(&p->e);
+    combat_clear_death_message(&p->e);
+    if (z) {
+        ItemStack sword = stack_make(276, 1, 0);
+        sword.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *disp = nbt_new(TAG_COMPOUND, "display");
+        nbt_set_string(disp, "Name", "Ouch");
+        nbt_add(sword.tag, disp);
+        living_set_slot(z, EQ_MAINHAND, sword);
+        z->hurtResistantTime = 0;
+        p->e.hurtResistantTime = 0;
+        p->e.health = 1.0f;
+        living_attack_entity_as_mob(z, &p->e);
+    }
+    death_text(p, msg, sizeof msg);
+    CHECK("death message: a zombie's named sword is not named", !strcmp(msg, "Steve was slain by Zombie"), "'%s'", msg);
+    if (z) living_set_slot(z, EQ_MAINHAND, (ItemStack){0});
 
     /* a long fall on its own: death.fell.accident.generic */
     reset_player(p, 24.5, 100.0, 8.5);
@@ -903,7 +1004,7 @@ static void test_parity_death_messages(World *w, Player *p) {
     combat_tracker_tick(&p->e);
     p->e.fallDistance = 30.0f;
     entity_attack(&p->e, DMG_FALL, 27.0f);
-    entity_death_message(&p->e, msg, sizeof msg);
+    death_text(p, msg, sizeof msg);
     CHECK("death message: fell from a high place", !strcmp(msg, "Steve fell from a high place"), "'%s'", msg);
 
     /* hit by a zombie, then a 10-block fall: getBestCombatEntry picks the entry before the fall -> doomed to fall */
@@ -914,8 +1015,11 @@ static void test_parity_death_messages(World *w, Player *p) {
     p->e.hurtResistantTime = 0;
     p->e.fallDistance = 10.0f;
     entity_attack(&p->e, DMG_FALL, 20.0f);
-    entity_death_message(&p->e, msg, sizeof msg);
-    CHECK("death message: doomed to fall by a zombie", !strcmp(msg, "Steve was doomed to fall by Zombie"), "'%s'", msg);
+    death_text(p, msg, sizeof msg);
+    /* EntityPlayer.damageEntity lowers the health before CombatTracker.trackDamage, whose reset() then sees a fighter
+     * that is no longer alive and clears the zombie's entry: a lethal fall leaves only itself, so 1.12.2 says "fell
+     * from a high place" (assist messages need the fall's entry to survive, which a lethal one never does) */
+    CHECK("death message: a lethal fall after a zombie's hit", !strcmp(msg, "Steve fell from a high place"), "'%s'", msg);
 
     /* indirect source: an arrow from a skeleton names the shooter */
     reset_player(p, 24.5, 100.0, 8.5);
@@ -925,8 +1029,31 @@ static void test_parity_death_messages(World *w, Player *p) {
     DamageSource s = ds_arrow(NULL, sk);
     p->e.health = 1.0f;
     entity_attack_from(&p->e, &s, 5.0f);
-    entity_death_message(&p->e, msg, sizeof msg);
+    death_text(p, msg, sizeof msg);
     CHECK("death message: shot by a skeleton", sk && !strcmp(msg, "Steve was shot by Skeleton"), "'%s'", msg);
+    /* EntityDamageSourceIndirect with a custom-named bow in the shooter's hand: death.attack.arrow.item and
+     * ItemStack.getTextComponent ("[" + italic name + "]", SHOW_ITEM hover, rarity colour) */
+    reset_player(p, 24.5, 100.0, 8.5);
+    p->e.ticksExisted += 400;
+    combat_tracker_tick(&p->e);
+    combat_clear_death_message(&p->e);
+    if (sk) {
+        ItemStack bow = stack_make(261, 1, 0);
+        bow.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *disp = nbt_new(TAG_COMPOUND, "display");
+        nbt_set_string(disp, "Name", "Twang");
+        nbt_add(bow.tag, disp);
+        living_set_slot(sk, EQ_MAINHAND, bow);
+        p->e.health = 1.0f;
+        entity_attack_from(&p->e, &s, 5.0f);
+    }
+    death_text(p, msg, sizeof msg);
+    {
+        char *json = entity_death_message_json(&p->e);
+        CHECK("death message: shot by a skeleton using [Twang]", sk && !strcmp(msg, "Steve was shot by Skeleton using [Twang]") && json &&
+              strstr(json, "\"show_item\"") && strstr(json, "\"italic\":true") && strstr(json, "\"color\":\"white\""), "'%s'", msg);
+        free(json);
+    }
     kill_all_non_players(w);
     reset_player(p, 24.5, 100.0, 8.5);
     combat_clear_death_message(&p->e);
@@ -2833,7 +2960,8 @@ static void test_audit_hostileC(const char *root) {
     }
 
     /* ---- EntityEvokerFangs: no caster -> DamageSource.MAGIC 6 at warmup -8 (skeleton 20 -> 14); server lifeTicks 22
-     * -> dead on the 23rd tick after the warmup; client lifeTicks (animation) 21 after the first attack tick */
+     * -> dead on the 23rd tick after the warmup. The client lifeTicks (animation) are the client copy's alone: the
+     * server's copy only sends status 4, so its own stays at 22. */
     {
         Entity *sk = entity_summon(w, "skeleton", 12.5, 100.0, 0.5);
         Entity *f = evoker_fangs_create(w, 12.5, 100.0, 0.5, 0.0f, 0, NULL);
@@ -2846,8 +2974,8 @@ static void test_audit_hostileC(const char *root) {
             for (int i = 8; i < 22; i++) entity_vt(f)->tick(f);
             int dead22 = f->isDead;
             entity_vt(f)->tick(f);
-            CHECK("EntityEvokerFangs damage / lifetime", life1 == 21 && h == 14.0f && !dead22 && f->isDead,
-                  "anim life %d, skeleton %.1f, dead after 22 %d, after 23 %d (want 21, 14, 0, 1)", life1, h, dead22, f->isDead);
+            CHECK("EntityEvokerFangs damage / lifetime", life1 == 22 && h == 14.0f && !dead22 && f->isDead,
+                  "anim life %d, skeleton %.1f, dead after 22 %d, after 23 %d (want 22, 14, 0, 1)", life1, h, dead22, f->isDead);
         }
         kill_all_non_players(w);
     }
@@ -3053,12 +3181,19 @@ static void test_audit_passiveB(const char *root) {
         int far = 0, near = 0;
         /* the bears are pinned every tick: wandering would otherwise carry them across the 10 / 8 block limits */
         for (int i = 0; i < 300; i++) { reset_player(p, 25.5, 100.0, 20.5); pin_mob(b, 10.5, 20.5); pin_mob(c, 11.5, 20.5); tick_world(w, p); if (living_attack_target(b) == pe) far = 1; }
-        for (int i = 0; i < 300 && !near; i++) { reset_player(p, 16.5, 100.0, 20.5); pin_mob(b, 10.5, 20.5); pin_mob(c, 11.5, 20.5); tick_world(w, p); if (living_attack_target(b) == pe) near = 1; }
+        /* AIAttackPlayer tries one tick in targetChance (20), the tasks re-select every third tick, and a failed
+         * canEasilyReach waits 10-14 ticks: the time to the first target is random, so this phase may take long */
+        for (int i = 0; i < 3000 && !near; i++) { reset_player(p, 16.5, 100.0, 20.5); pin_mob(b, 10.5, 20.5); pin_mob(c, 11.5, 20.5); tick_world(w, p); if (living_attack_target(b) == pe) near = 1; }
         c->isDead = 1;
         world_remove_dead_entities(w);
         entity_vt(b)->set_attack_target(b, NULL);
         int nocub = 0;
         for (int i = 0; i < 300; i++) { reset_player(p, 16.5, 100.0, 20.5); pin_mob(b, 10.5, 20.5); tick_world(w, p); if (living_attack_target(b) == pe) nocub = 1; }
+        if (!near)   /* (diagnosis of a rare failure seen only inside full test runs) */
+            fprintf(stderr, "diag polar bear: bear %.2f %.2f %.2f dead %d hp %.1f; player %.2f %.2f %.2f type %d dead %d "
+                    "invisible %d; world entities %d, time %lld, difficulty %d\n", b->posX, b->posY, b->posZ, b->isDead,
+                    b->health, pe->posX, pe->posY, pe->posZ, p->game_type, pe->isDead, pe->invisible,
+                    world_entity_count(w), (long long)w->info.world_time, w->info.difficulty);
         CHECK("passiveB: polar bear targets players within 10 only, only with a cub near", !far && near && !nocub,
               "15 blocks %d, 6 blocks %d, 6 blocks without cub %d", far, near, nocub);
         kill_all_non_players(w);
@@ -3427,11 +3562,19 @@ static void test_audit_passiveA(const char *root) {
         reset_player(p, 24.5, 100.0, 8.5);
         Entity *wolf = entity_summon(w, "wolf", 25.5, 100.0, 8.5);
         float dh0 = entity_get_float(wolf, "wolf.data_health", -1.0f);
-        /* taming: bone shrinks first, then rand.nextInt(3) == 0 tames (seed chosen so the first roll fails, second hits) */
+        /* taming: bone shrinks first, then rand.nextInt(3) == 0 tames (seed chosen so the first roll fails, second hits).
+         * The failed try's playTameEffect(false) draws its seven smokes from the wolf's Random on the server too (three
+         * gaussians and three floats each) before the second roll, as vanilla's does - and in this world, which no server
+         * owns, setEntityState(6) runs handleStatusUpdate in place, whose seven come from the same Random. */
         int seed = 0;
         for (int s = 1; s < 1000 && !seed; s++) {
             JRandom q; jr_seed(&q, s);
-            if (jr_next_int_n(&q, 3) != 0 && jr_next_int_n(&q, 3) == 0) seed = s;
+            if (jr_next_int_n(&q, 3) == 0) continue;
+            for (int i = 0; i < 14; i++) {
+                jr_next_gaussian(&q); jr_next_gaussian(&q); jr_next_gaussian(&q);
+                jr_next_float(&q); jr_next_float(&q); jr_next_float(&q);
+            }
+            if (jr_next_int_n(&q, 3) == 0) seed = s;
         }
         jr_seed(&wolf->rand, seed);
         pA_hold(p, 352, 5, 0);
@@ -3658,7 +3801,7 @@ static void test_hooks(const char *root) {
         p->e.health = 1.0f;
         world_new_explosion(w, cr, cr->posX, cr->posY, cr->posZ, 3.0f, 0, 0);
         char msg[256];
-        entity_death_message(&p->e, msg, sizeof msg);
+        death_text(p, msg, sizeof msg);
         CHECK("hooks: death message: blown up by Creeper", !strcmp(msg, "Steve was blown up by Creeper"), "'%s'", msg);
         /* llama spit: indirect "mob" source named after the llama */
         reset_player(p, 24.5, 100.0, 8.5);
@@ -3668,7 +3811,7 @@ static void test_hooks(const char *root) {
         DamageSource sp = {DMG_SPIT, "mob", spit, ll, DS_PROJECTILE, 0.1f};
         p->e.health = 1.0f;
         entity_attack_from(&p->e, &sp, 1.0f);
-        entity_death_message(&p->e, msg, sizeof msg);
+        death_text(p, msg, sizeof msg);
         CHECK("hooks: death message: llama spit names the llama", !strcmp(msg, "Steve was slain by Llama"), "'%s'", msg);
         if (spit) entity_free(spit);
         combat_clear_death_message(&p->e);
@@ -4170,6 +4313,167 @@ static void test_player_actions(const char *root) {
  * EntityTracker ranges, ...). Values follow the Java; each check says which method it covers. */
 static int pe_has_task(Entity *e, const char *cls) { return hb_task_pri(e, 0, cls) >= 0; }
 
+/* ------------------------------------------------------------------ sweep_mobs: the DESIGN.md parity sweep (mobs) */
+void vex_setup(Entity *vex, Entity *owner, int bx, int by, int bz, int life);         /* mobs_hostile2.c */
+void shulker_client_set_attached(Entity *e, int present, int x, int y, int z);       /* mobs_hostile2.c */
+
+/* EntityLivingBase.setActiveHand / updateActiveHand for a mob: activeItemStack is kept by reference (ItemStack.uid),
+ * so a bow damaged in place stays drawn while any replacement - another bow too - ends the use; on a client the
+ * reset leaves HAND_STATES alone */
+static void test_items2_active_hand(const char *root) {
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+    Entity *sk = entity_summon(w, "skeleton", 34.5, 100.0, 8.5);
+    if (!sk) { CHECK("active hand: skeleton summoned", 0, "-"); audit_close(w, p); return; }
+    sk->lv->no_ai = 1;
+    entity_set_equipment(sk, EQ_MAINHAND, stack_make(261, 1, 0));
+    living_set_active_hand(sk, 0);
+    int c0 = sk->lv->item_in_use_count;
+    for (int i = 0; i < 3; i++) living_update_active_hand(sk);
+    CHECK("active hand: a bow drawn counts down from 72000", sk->lv->active_hand == 0 && c0 == 72000 && living_item_in_use_max_count(sk) == 3,
+          "hand %d start %d drawn %d", sk->lv->active_hand, c0, living_item_in_use_max_count(sk));
+    living_slot(sk, EQ_MAINHAND)->damage = 7;   /* changed in place: the same object */
+    living_update_active_hand(sk);
+    CHECK("active hand: the same bow damaged keeps it drawn", sk->lv->active_hand == 0 && living_active_stack(sk) == living_slot(sk, EQ_MAINHAND),
+          "hand %d", sk->lv->active_hand);
+    entity_set_equipment(sk, EQ_MAINHAND, stack_make(261, 1, 7));   /* an equal bow, another object */
+    living_update_active_hand(sk);
+    CHECK("active hand: an equal replacement bow stops the use", sk->lv->active_hand < 0 && !living_active_stack(sk) &&
+          living_item_in_use_max_count(sk) == 0, "hand %d count %d", sk->lv->active_hand, sk->lv->item_in_use_count);
+    /* an item without a use: the countdown starts at 0 and the hand stays active (getMaxItemUseDuration 0) */
+    entity_set_equipment(sk, EQ_MAINHAND, stack_make(280, 1, 0));
+    living_set_active_hand(sk, 0);
+    living_update_active_hand(sk);
+    living_update_active_hand(sk);
+    CHECK("active hand: a stick's use never finishes", sk->lv->active_hand == 0 && sk->lv->item_in_use_count == -2 &&
+          living_item_in_use_max_count(sk) == 2, "hand %d count %d", sk->lv->active_hand, sk->lv->item_in_use_count);
+    living_reset_active_hand(sk);
+    /* a client's mob: the replaced stack drops activeItemStack, while the hand flag waits for the server */
+    entity_set_equipment(sk, EQ_MAINHAND, stack_make(261, 1, 0));
+    living_set_active_hand(sk, 0);
+    w->is_remote = 1;
+    entity_set_equipment(sk, EQ_MAINHAND, stack_make(261, 1, 0));
+    living_update_active_hand(sk);
+    int flag = sk->lv->active_hand, uid = (int)sk->lv->active_uid, count = sk->lv->item_in_use_count;
+    w->is_remote = 0;
+    CHECK("active hand: on a client the flag stays, the stack goes", flag == 0 && uid == 0 && count == 0 && !living_active_stack(sk),
+          "flag %d uid %d count %d", flag, uid, count);
+    living_reset_active_hand(sk);
+    audit_close(w, p);
+}
+
+static void test_sweep_mobs(const char *root) {
+    /* MathHelper.atan2, bit for bit against a Java 8 HotSpot run of the decompiled method (the second column of the
+     * comment is java.lang.Math.atan2, which the old libm call matched instead) */
+    {
+        static const double in[][2] = {{1, 2}, {-3, 0.5}, {0.1, -7}, {-2, -2}, {5, 0}, {0.3, 0.30000001}};
+        static const uint64_t want[] = {0x3fddac65925c792dULL /* Math: ...670561bb4f */, 0xbff67d88de8c16bdULL,
+                                        0x400904b98b613ffbULL, 0xc002d97c82ca78ccULL, 0x3ff921fb54442d18ULL, 0x3fe921fb034f4775ULL};
+        int bad = -1;
+        for (int i = 0; i < 6 && bad < 0; i++) {
+            double r = mh_atan2(in[i][0], in[i][1]);
+            uint64_t b;
+            memcpy(&b, &r, sizeof b);
+            if (b != want[i]) bad = i;
+        }
+        CHECK("MathHelper.atan2 bits (table, fastInvSqrt, cubic step)", bad < 0, "first mismatch at %d", bad);
+    }
+    Player *p;
+    World *w = audit_open(root, &p);
+    if (!w) return;
+
+    /* EntityPig.processInteract: a name tag is SUCCESS even when it names nothing; ItemSaddle answers true for a pig
+     * that is saddled already, ItemDye for a sheep of that colour already */
+    {
+        Entity *pig = entity_summon(w, "pig", 26.5, 100.0, 8.5), *sheep = entity_summon(w, "sheep", 28.5, 100.0, 8.5);
+        for (int i = 0; i < INV_MAIN; i++) { stack_free(&p->main[i]); memset(&p->main[i], 0, sizeof p->main[i]); }
+        p->current_item = 0;
+        p->main[0] = stack_make(421, 1, 0);
+        int r1 = pig ? player_interact_entity(p, pig, 0) : -1;
+        int kept = p->main[0].id == 421 && p->main[0].count == 1;
+        stack_free(&p->main[0]);
+        p->main[0] = stack_make(329, 2, 0);
+        int r2 = pig ? player_interact_entity(p, pig, 0) : -1;   /* saddles it, one used */
+        int c2 = p->main[0].count;
+        int r3 = pig ? player_interact_entity(p, pig, 0) : -1;   /* saddled and nobody rides: the player gets on */
+        if (pig) entity_dismount(&p->e);
+        Entity *piglet = entity_summon(w, "pig", 30.5, 100.0, 8.5);
+        if (piglet) ageable_set_growing_age(piglet, -24000);
+        int r4 = piglet ? player_interact_entity(p, piglet, 0) : -1;   /* a piglet: nothing happens, still true */
+        stack_free(&p->main[0]);
+        p->main[0] = stack_make(351, 1, 15);   /* bone meal = white dye, the colour of a fresh white sheep */
+        if (sheep) entity_set_int(sheep, "sheep.color", 0);
+        int r5 = sheep ? player_interact_entity(p, sheep, 0) : -1;
+        CHECK("pig name tag / saddle and sheep dye interactions answer true", r1 == 1 && kept && r2 == 1 && c2 == 1 && r3 == 1 &&
+              r4 == 1 && r5 == 1 && p->main[0].count == 1, "tag %d kept %d saddle %d (%d left) ride %d piglet %d dye %d (%d left)",
+              r1, kept, r2, c2, r3, r4, r5, p->main[0].count);
+        stack_free(&p->main[0]);
+        memset(&p->main[0], 0, sizeof p->main[0]);
+        kill_all_non_players(w);
+        reset_player(p, 24.5, 100.0, 8.5);
+    }
+
+    /* EntityLiving.updateEntityActionState: a rider hands its mount its own Path object (setPath keeps a different
+     * object only when the points differ), so the two navigators share it */
+    {
+        Entity *ch = entity_summon(w, "chicken", 4.5, 100.0, 4.5), *z = entity_summon(w, "zombie", 4.5, 100.0, 4.5);
+        int same = 0;
+        if (ch && z) {
+            entity_start_riding(z, ch, 1);
+            nav_try_move_to_xyz(z, 12.5, 100.0, 4.5, 1.0);
+            living_update_entity_action_state(z);
+            same = z->lv->nav.path && ch->lv->nav.path == z->lv->nav.path && z->lv->nav.path->refs == 1;
+        }
+        CHECK("jockey: the mount navigates the rider's own Path", same, "rider %p mount %p", ch && z ? (void *)z->lv->nav.path : NULL,
+              ch ? (void *)ch->lv->nav.path : NULL);
+        kill_all_non_players(w);
+    }
+
+    /* EntityShulker on a client: the first ATTACHED_BLOCK_POS is taken as is, a change starts the 6-tick slide that
+     * RenderShulker draws from the old block */
+    {
+        Entity *sh = entity_summon(w, "shulker", 6.5, 100.0, 6.5);
+        if (sh) {
+            shulker_client_set_attached(sh, 1, 6, 100, 6);
+            int t0 = entity_get_int(sh, "shulker.tp_interp", -1);
+            shulker_client_set_attached(sh, 1, 9, 101, 6);
+            int t1 = entity_get_int(sh, "shulker.tp_interp", -1);
+            CHECK("shulker client attachment: first taken, then a 6-tick slide from the old block",
+                  t0 == 0 && t1 == 6 && entity_get_int(sh, "shulker.old_x", 0) == 6 && entity_get_int(sh, "shulker.ax", 0) == 9 &&
+                  sh->posX == 9.5 && sh->posY == 101.0, "interp %d -> %d old x %d new x %d pos %.1f %.1f", t0, t1,
+                  entity_get_int(sh, "shulker.old_x", 0), entity_get_int(sh, "shulker.ax", 0), sh->posX, sh->posY);
+        }
+        kill_all_non_players(w);
+    }
+
+    /* EntityVex.owner outlives the evoker: AICopyOwnerTarget keeps copying the dead evoker's attack target */
+    {
+        Entity *ev = entity_summon(w, "evocation_illager", 4.5, 100.0, 4.5), *vex = entity_summon(w, "vex", 6.5, 101.0, 4.5);
+        Entity *cow = entity_summon(w, "cow", 10.5, 100.0, 4.5);
+        Entity *got = NULL;
+        if (ev && vex && cow) {
+            vex_setup(vex, ev, 6, 101, 4, 20 * (30 + 30));
+            entity_vt(ev)->set_attack_target(ev, cow);
+            tick_world(w, p);
+            ev->isDead = 1;
+            tick_world(w, p);   /* the evoker leaves the world */
+            entity_vt(vex)->set_attack_target(vex, NULL);
+            for (int i = 0; i < 6 && !got; i++) { tick_world(w, p); got = living_attack_target(vex); }
+        }
+        CHECK("vex copies its removed evoker's target", got == cow, "vex target %s", got ? entity_type_name(got) : "none");
+        kill_all_non_players(w);
+    }
+
+    /* EntityList: no spawn egg for the illusioner */
+    {
+        const EntityType *t = entity_type_by_name("illusion_illager"), *e = entity_type_by_name("evocation_illager");
+        CHECK("illusioner has no spawn egg, the evoker has", t && e && !t->egg_primary && !t->egg_secondary && e->egg_primary,
+              "illusioner %d/%d evoker %d", t ? t->egg_primary : -1, t ? t->egg_secondary : -1, e ? e->egg_primary : -1);
+    }
+    audit_close(w, p);
+}
+
 static void test_parity_entities(const char *root) {
     Player *p;
     World *w = audit_open(root, &p);
@@ -4358,11 +4662,13 @@ int main(int argc, char **argv) {
     /* optional argv[2]: run only the groups whose name contains it (e.g. "audit" or "audit_projectiles") */
     const char *only = argc > 2 ? argv[2] : NULL;
 #define RUN_GROUP(name, call) do { if (!only || strstr(name, only)) { call; } } while (0)
+    RUN_GROUP("items2_active_hand", test_items2_active_hand(root));
     RUN_GROUP("halloween", test_halloween(root));
     RUN_GROUP("entity_persist", test_entity_persist(root));
     RUN_GROUP("flat", test_flat(root));
     RUN_GROUP("new_features", test_new_features(root));
     RUN_GROUP("structure_spawn_lists", test_structure_spawn_lists(root));
+    RUN_GROUP("mod_spawn_lists", test_mod_spawn_lists(root));
     /* per-area line-by-line audit groups; each uses audit_open()/audit_close() */
     RUN_GROUP("audit_path", test_audit_path(root));
     RUN_GROUP("audit_aiA", test_audit_aiA(root));
@@ -4381,6 +4687,7 @@ int main(int argc, char **argv) {
     RUN_GROUP("sound_hooks", test_sound_hooks(root));
     RUN_GROUP("player_actions", test_player_actions(root));
     RUN_GROUP("parity_entities", test_parity_entities(root));
+    RUN_GROUP("sweep_mobs", test_sweep_mobs(root));
 #undef RUN_GROUP
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;

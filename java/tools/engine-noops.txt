@@ -1,9 +1,8 @@
 # The engine's members that do nothing by design (java/tools/ShimGen.java, SILENT): "owner name" or "owner *" for
 # every member of the class not written by hand. A generated member listed here is not reported as unwired when a
-# mod reaches it - it is not a gap. GL state: the engine draws, and what a mod draws through GlStateManager is
-# recorded with the state the layer does carry (slopcraft.forge.client.Draw, GuiOps) and replayed with the engine's
-# own state; the frame's viewport, clears, texture units, outline mode, tex-gen and the like are the engine's. (A
-# mod's own GL11 call of the same kind reaches the context: slopcraft.forge.client.GLBridge.)
+# mod reaches it - it is not a gap. GL state: GlStateManager's members not written by hand are vanilla's bodies
+# (java/tools/Transplant.java), which call LWJGL's GL classes as vanilla's do - recorded with the drawing, or GL's own
+# call in its place among it (slopcraft.forge.client.Draw, GuiOps, GLBridge); none is left a stub.
 net/minecraft/client/renderer/GlStateManager *
 net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
 # vanilla's data fixers, which a mod's MinecraftServer.getDataFixer builds (a structure template's): the engine
@@ -11,3 +10,13 @@ net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
 net/minecraft/world/storage/WorldInfo registerFixes
 net/minecraft/world/chunk/storage/AnvilChunkLoader registerFixes
 net/minecraft/entity/item/EntityItem registerFixesItem
+# [fgmisc] the game loop is the engine's: it presents its frames itself (a mod's loading screen drawing to present one
+# now has nothing to present: what it drew is recorded for the engine's next frame), and it runs F2 / F11 / Ctrl+B
+# after a screen's key itself, a mod's screen's included (game.c dispatch_keypresses)
+net/minecraft/client/Minecraft updateDisplay
+net/minecraft/client/Minecraft dispatchKeypresses
+# the engine files a chunk's entities by where they are and loads its chunks itself: a chunk's own entity lists and
+# its onLoad (which vanilla's provider calls as it loads one) have nothing to add (Valkyrien Skies, SecurityCraft)
+net/minecraft/world/chunk/Chunk addEntity
+net/minecraft/world/chunk/Chunk removeEntity
+net/minecraft/world/chunk/Chunk onLoad

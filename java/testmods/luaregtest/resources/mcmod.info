@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "luaregtest",
+    "name": "LuaRegTest",
+    "description": "Registers a potion, an enchantment, a biome, a villager profession and a sound event beside a Lua mod's, and checks that Forge's registries hold the Lua mod's at the engine's numbers and its own at others: the acceptance test for the Lua mods' registries beside Forge's.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "authorList": ["SlopCraft"]
+  }
+]

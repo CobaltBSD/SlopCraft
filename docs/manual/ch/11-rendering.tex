@@ -11,15 +11,14 @@ The renderer draws everything the 1.12.2 client draws in the world: terrain, flu
 entities, held and dropped items, particles and the first-person hand. It is a port of the classes in
 \java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}renderer} and its sub-packages, of the entity models in
 \java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}model}, and of
-\java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}particle}, with one overriding constraint: the baseline is
-OpenGL~1.1 fixed function, and the client must stay correct and playable on exactly that. The development machine's
-only OpenGL driver under Windows is the software ``GDI Generic'' renderer, which implements 1.1 and nothing above it,
-so no shaders, no framebuffer objects and no context above 1.1 are used anywhere. The chunk renderer alone asks for
-three named extensions by name at run time --- \texttt{ARB\_vertex\_buffer\_object}, multitexture
-(\gl{glActiveTexture} and \gl{glClientActiveTexture}) and \gl{glMultiDrawArrays} --- and has a 1.1 path for each when
-the driver does not resolve them (Section~\ref{sec:rend-gl11}). Everything else is plain 1.1. Most of the rendering
-code is a direct port that happens to fit inside that limit; the places where it does not fit are marked below with
-deviation boxes whose titles start with ``OpenGL~1.1''.
+\java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}particle}, of \java{net.\allowbreak{}minecraft.\allowbreak{}client.\allowbreak{}shader},
+and of the skin classes. Every OpenGL feature above 1.1 that vanilla uses --- vertex buffers, multitexture,
+\gl{glMultiDrawArrays}, framebuffer objects and GLSL, \texttt{GL\_NV\_fog\_distance}, the 1.4 blend factors --- is
+resolved by name at run time and used whenever the driver has it, exactly where \java{OpenGlHelper} would use it
+(Section~\ref{sec:rend-gl11}). Behind each sits an OpenGL~1.1 path, so that the client still starts on a driver vanilla
+cannot run on at all, such as the software ``GDI Generic'' renderer, and looks as close to vanilla there as fixed
+function allows; those fallbacks are the deviation boxes whose titles start with ``OpenGL~1.1 fallback''. Every
+remaining deviation box names the DESIGN.md exception it falls under.
 
 This chapter describes the data structures and algorithms of every part of the renderer, names the vanilla class and
 method each piece ports, and lists every observable difference. GUI rendering (fonts, widgets, screens, the item slot
@@ -57,12 +56,18 @@ Chapter~\ref{ch:performance}.
 \src{model.c}, \src{item\_models.c} & Blockstate and model loading and baking, item models, the block atlas, mipmaps
   and animated sprites. \src{item\_models.c} is generated from \java{RenderItem.\allowbreak{}registerItems}. \\
 \src{textures.c} & \java{TextureManager}, \java{SimpleTexture}, \java{DynamicTexture}. \\
+\src{render\_shader.c} & \java{OpenGlHelper}'s capability detection; \java{Framebuffer}, \java{ShaderGroup},
+  \java{Shader}, \java{ShaderManager}, \java{ShaderUniform}, \java{JsonBlendingMode}. \\
+\src{render\_post.c} & \java{EntityRenderer.\allowbreak{}loadEntityShader}: the spectator's creeper, spider and enderman views,
+  and their OpenGL~1.1 fallback on the CPU. \\
+\src{skins.c} & \java{DefaultPlayerSkin}, \java{SkinManager}, \java{NetworkPlayerInfo}'s textures,
+  \java{ImageBufferDownload} and the cache half of \java{ThreadDownloadImageData}. \\
 \src{platform\_win32.c}, \src{platform\_x11.c} & Window and OpenGL context creation, buffer swapping, vsync. \\
 \bottomrule
 \end{longtable}
 
 %% ---------------------------------------------------------------------------------------------------------------
-\section{The OpenGL 1.1 baseline}
+\section{OpenGL capabilities}
 \label{sec:rend-gl11}
 
 \subsection{The context}
@@ -85,11 +90,17 @@ test with \gl{GL\_LEQUAL} and a clear depth of 1, alpha test \gl{GL\_GREATER}~0.
 \subsection{Extensions resolved at run time}
 \label{sec:rend-exts}
 
-The context is used as a 1.1 context, but three entry points above 1.1 are asked for by name through
-\texttt{plat\_gl\_proc} (\texttt{wglGetProcAddress} with a \texttt{GetProcAddress} fallback on Windows,
-\texttt{glXGetProcAddressARB} on X11), once, at the first frame the chunk renderer draws. Each resolves to
-\texttt{NULL} on a driver that does not have it, and each has a 1.1 path behind it. Nothing else in the renderer ---
-the sky, entities, tile entities, items, particles, the GUI --- uses anything above 1.1 at all.
+The context is created as a legacy context, and everything above OpenGL~1.1 that vanilla uses is asked for by name
+through \texttt{plat\_gl\_proc} (\texttt{wglGetProcAddress} with a \texttt{GetProcAddress} fallback on Windows,
+\texttt{glXGetProcAddressARB} on X11), once, the first time it is needed. \rid{gl_caps} in \src{render\_shader.c} is
+\java{OpenGlHelper.\allowbreak{}initializeTextures}: it reads the version and extension strings, decides
+\java{framebufferSupported} and \java{shadersSupported} exactly as vanilla does, resolves the entry points, and logs one
+line saying what it found (\texttt{render: OpenGL 4.6, framebuffers yes, shaders yes, NV\_fog\_distance no}). Every
+feature is used whenever the driver has it, as in vanilla; each resolves to \texttt{NULL} on a driver that lacks it,
+and then the OpenGL~1.1 path behind it is taken. A driver without multitexture cannot run vanilla 1.12.2 at all
+(\java{OpenGlHelper} calls the multitexture entry points unconditionally), so those paths only exist so that the
+client still starts on such a driver --- the software ``GDI Generic'' renderer, for instance --- and look as close to
+vanilla as the fixed function allows.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.33\linewidth}@{}}
 \toprule
@@ -109,6 +120,24 @@ Multitexture (GL~1.3): \gl{glActiveTexture}, \gl{glClientActiveTexture} & The li
   \texttt{SC\_NO\_MULTIDRAW=1}. \\
 \gl{glCopyBufferSubData} (GL~3.1) & Growing a full region buffer on the GPU. & The region is repacked from the CPU
   copies of its sections instead. \\
+GLSL~1.20 (GL~2.0) with vertex buffers and multitexture & UltraFPS only: the terrain program and its 16-byte vertex
+  (Section~\ref{sec:rend-tsh}). & UltraFPS draws terrain the normal way. \\
+\texttt{ARB\_timer\_query} (GL~3.3): \gl{glQueryCounter} & \texttt{SC\_GPUTIME=1} only: GPU time stamps between
+  the stretches of the frame (Section~\ref{sec:rend-fast}). & The variable logs a warning and does nothing. \\
+\gl{glMultiTexCoord2f} (GL~1.3) & The lightmap coordinates of an entity, a block entity or the hand
+  (\java{OpenGlHelper.\allowbreak{}setLightmapTextureCoords}), so that their lit models take the lightmap after GL lighting
+  as vanilla's do (Section~\ref{sec:rend-lightmap}). & The lightmap colour is folded into the current colour. \\
+Framebuffer objects (GL~3.0, \texttt{ARB\_framebuffer\_object} or \texttt{EXT\_framebuffer\_object}) and GLSL (GL~2.0
+  or the three ARB shader extensions), \gl{glBlendEquation}, \gl{glBlendFuncSeparate} & \java{ShaderGroup}: the
+  spectator's creeper, spider and enderman views and the glowing entity outlines, from vanilla's own JSON and GLSL
+  (Section~\ref{sec:rend-post}). Only with the \texttt{fboEnable} option on, as \java{isFramebufferEnabled}.
+  \texttt{SC\_NO\_SHADERS=1} forces the fallback. & Vanilla shows neither. Here the spectator views are evaluated on
+  the CPU and the outlines are drawn with the stencil buffer. \\
+\texttt{GL\_NV\_fog\_distance} & Radial fog, set by \java{EntityRenderer.\allowbreak{}setupFog} exactly where vanilla sets it
+  (Section~\ref{sec:rend-fog}). & Eye-plane fog --- which is also what vanilla has on such a driver. \\
+\texttt{GL\_SRC\_COLOR} as a source factor (GL~1.4 or \texttt{NV\_blend\_square}) & The enchantment glint's
+  \texttt{(GL\_SRC\_COLOR, GL\_ONE)} (Section~\ref{sec:rend-glint}). & A pre-squared texture and colour with
+  \texttt{(GL\_ONE, GL\_ONE)}. \\
 \bottomrule
 \end{longtable}
 
@@ -116,53 +145,141 @@ Multitexture (GL~1.3): \gl{glActiveTexture}, \gl{glClientActiveTexture} & The li
 \texttt{applied on the CPU}, and \texttt{chunks: vertex buffers enabled} or \texttt{unavailable, using client
 arrays}.
 
-\subsection{What replaces the later features}
+\subsection{The OpenGL 1.1 fallbacks}
 
-Vanilla 1.12.2 detects capabilities in \java{OpenGlHelper} and chooses between several paths. The table lists what
-the client does instead of each feature it is not willing to require. The first two rows are the fallbacks of
-Section~\ref{sec:rend-exts} and apply only on a driver that has not got the extension; the rest apply always.
+The table collects what the client does on a driver that lacks a feature, in one place. None of it applies on a
+driver that has the feature; every row is DESIGN.md's fourth exception (a driver vanilla does not run on, or a path
+whose pixels are vanilla's).
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.60\linewidth}@{}}
 \toprule
-\textbf{Vanilla} & \textbf{Here} \\
+\textbf{Vanilla} & \textbf{Without the feature} \\
 \midrule
 \endhead
-Vertex buffer objects for chunk layers, sky and stars (\java{OpenGlHelper.\allowbreak{}useVbo}) & Without the extension,
-  chunk layers are client-side interleaved arrays drawn with
-  \gl{glInterleavedArrays}\texttt{(GL\_T2F\_C4UB\_V3F)} and \gl{glDrawArrays}. The sky planes, the star field and
-  every entity model part are display lists in either case; everything else is immediate mode. \\
-The lightmap on texture unit~1 (\java{OpenGlHelper.\allowbreak{}lightmapTexUnit}) & Without multitexture, applied on the CPU:
-  folded into chunk vertex colours, and in every case into the current colour for entities and into each particle's
-  colour (Section~\ref{sec:rend-lightmap}). \\
-Texture environment combiners for the red hurt tint (\java{RenderLivingBase.\allowbreak{}setBrightness}) & A second depth-equal
-  pass over the model (Section~\ref{sec:rend-living}). \\
+Vertex buffer objects for chunk layers (\java{OpenGlHelper.\allowbreak{}useVbo}) & Client-side interleaved arrays drawn with
+  \gl{glInterleavedArrays}\texttt{(GL\_T2F\_C4UB\_V3F)} and \gl{glDrawArrays}. \\
+The lightmap on texture unit~1 (\java{OpenGlHelper.\allowbreak{}lightmapTexUnit}) & Applied on the CPU: folded into chunk vertex
+  colours, and into the current colour for entities, block entities, items and the hand
+  (Section~\ref{sec:rend-lightmap}). \\
 A framebuffer and the \texttt{entity\_outline} shader for glowing entities & The stencil buffer
   (Section~\ref{sec:rend-outline}). \\
-\java{ShaderGroup} post-processing & The spectator's creeper, spider and enderman views, evaluated pass by
-  pass on the CPU (\src{render\_post.c}); the ``Super Secret Settings'' list has no caller in 1.12.2. \\
+\java{ShaderGroup} post-processing & The spectator's creeper, spider and enderman views, evaluated pass by pass on the
+  CPU (\src{render\_post.c}). \\
 \gl{GL\_TEXTURE\_MAX\_LEVEL} to cap the mip chain & A complete chain down to $1\times1$
   (Section~\ref{sec:rend-mips}). \\
-\texttt{GL\_NV\_fog\_distance} radial fog & Eye-plane depth fog (Section~\ref{sec:rend-fog}). \\
-\gl{glBlendFunc}\texttt{(GL\_SRC\_COLOR, GL\_ONE)} for the glint & \texttt{(GL\_ONE, GL\_ONE)} with a pre-squared colour
-  (Section~\ref{sec:rend-glint}). \\
+\gl{glBlendFunc}\texttt{(GL\_SRC\_COLOR, GL\_ONE)} for the glint & \texttt{(GL\_ONE, GL\_ONE)} with a pre-squared
+  texture and colour (Section~\ref{sec:rend-glint}). \\
 \bottomrule
 \end{longtable}
+
+\noindent Two things differ from vanilla on every driver, and neither changes a pixel: the hurt tint is a second pass
+over the model instead of texture environment combiners on three units (Section~\ref{sec:rend-living}), and what
+vanilla builds in a \java{BufferBuilder} is collected into an array here rather than built by a
+\java{BufferBuilder} (Section~\ref{sec:rend-fast}). The sky planes and the star field are display lists where
+vanilla uses buffer objects under \java{useVbo}; every entity model part is a display list, as in vanilla.
 
 One rule deserves stating on its own because it is easy to break by accident: in OpenGL~1.1, \texttt{GL\_SRC\_COLOR}
 and \texttt{GL\_ONE\_MINUS\_SRC\_COLOR} are valid only as \emph{destination} blend factors, and
 \texttt{GL\_DST\_COLOR}/\texttt{GL\_ONE\_MINUS\_DST\_COLOR} only as \emph{source} factors. A call such as
 \texttt{glBlendFunc(GL\_SRC\_COLOR, GL\_ONE)} raises \texttt{GL\_INVALID\_ENUM} on a strict 1.1 implementation and the
 blend function silently stays at its previous value. Vanilla uses \texttt{GL\_SRC\_COLOR} as a source factor in exactly
-two places, both for the enchantment glint; both are rewritten here. The block-breaking overlay's
+two places, both for the enchantment glint; both take the fallback when the driver is a strict 1.1 one. The block-breaking overlay's
 \texttt{(GL\_DST\_COLOR, GL\_SRC\_COLOR)} and the credits vignette's \texttt{(GL\_ZERO, GL\_ONE\_MINUS\_SRC\_COLOR)} are
 valid 1.1 combinations and are used unchanged.
 
-\begin{deviation}{sky and model geometry are display lists}
-Vanilla puts the sky planes and the star field in buffer objects along with the chunk layers. Here only the chunk
-layers use them; the sky, the stars and every entity model part are display lists, and the rest is immediate mode.
-Chunk geometry is additionally split into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}) and
-batched per 8$\times$8-column region rather than per section (Section~\ref{sec:rend-regions}). The submitted vertices
-are the same in every case and the image is identical; only the transfer path differs.
+\begin{deviation}{sky geometry is display lists; chunk geometry is batched differently}
+Vanilla puts the sky planes and the star field in buffer objects when \java{useVbo} is on. Here they are display lists
+(vanilla's own non-VBO form); buffer objects for them were built, drew the same pixels and cost more CPU
+(Chapter~\ref{ch:performance}, Section~\ref{sec:negative}). Chunk geometry is split into per-facing groups on the CPU (Section~\ref{sec:rend-facegroups}) and batched per
+8$\times$8-column region rather than per section (Section~\ref{sec:rend-regions}). The submitted vertices are the same
+and the image is identical; only the transfer path differs. DESIGN.md exception~4 (performance, no visible
+difference).
+\end{deviation}
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{The GL fast paths}
+\label{sec:rend-fast}
+
+DESIGN.md asks for the renderer to use what the GPU offers --- buffer objects, shaders, fewer state changes and
+draw calls --- and for normal mode to keep vanilla's pixels while doing it. The paths in this section are all
+resolved at run time like the rest of this chapter, all keep the OpenGL~1.1 path behind them, and all are in
+\src{render\_gl.c} except where noted. Each is registered under a short name with \rid{glx_register} so that it can be
+switched off for a measurement or a comparison: \texttt{SC\_GLOFF=batch} at start, or the developer script op
+\texttt{glpath NAME 0|1} mid-run.
+
+\subsection{Batches instead of immediate mode}
+
+Vanilla draws nearly everything that is not a chunk or a model part through \java{Tessellator}: the vertices of a
+whole batch --- every particle of a layer, a weather pass, a line of text --- go into a \java{BufferBuilder} and reach
+GL in one draw call. This client was written against immediate mode, where the same batch is a \gl{glColor}, a
+\gl{glTexCoord} and a \gl{glVertex} call per vertex. \rid{rb_begin}, \rid{rb_color4f}, \rid{rb_texcoord2f},
+\rid{rb_vertex3f} and \rid{rb_end} have immediate mode's names and \java{BufferBuilder}'s shape: the calls between
+\rid{rb_begin} and \rid{rb_end} append to an array, and \rid{rb_end} draws it with one \gl{glDrawArrays}. The
+particles (\src{particles.c}), rain, snow and the world border (\src{render\_entities.c}), every run of glyphs
+(\src{gui.c}) and every item model (\src{render\_block.c}) are drawn this way --- batch \texttt{batch}.
+
+The vertices, their attributes and their order are exactly what immediate mode submitted, and \gl{glDrawArrays} is
+defined as that same sequence, so the picture cannot change. Two details make it a drop-in replacement. Only the
+attributes a batch sets become arrays; an attribute it never sets keeps GL's current value, as it did. And
+immediate mode leaves the last colour, texture coordinate and normal current after \gl{glEnd}, which drawing from
+arrays leaves undefined, so \rid{rb_end} sets them again: code after a batch that relies on ``the colour is still
+the last \gl{glColor}'' is not disturbed. A colour first set after a batch's first vertex is back-filled from GL's
+current colour into the vertices before it, which is what immediate mode gave them.
+
+The batch is drawn from client memory, which OpenGL~1.1 already has, so this path needs nothing of the driver.
+Streaming it through a buffer object instead was built and measured and does not pay
+(Section~\ref{sec:negative}).
+
+\subsection{How they are checked}
+
+A pixel comparison between two runs is spoiled by everything that moves: particles, rain, clouds, the animated
+textures and the vignette, which eases towards the light level a little every frame. The developer script op
+\texttt{freeze 1} pauses the game as the pause menu does --- no ticks, the partial tick held --- without putting a
+screen over the world, and \texttt{glpath} then switches a path between two \texttt{shot}s of the same frame:
+
+\begin{lstlisting}
+200 cmd /particle flame 0 92 8 2 1 2 0.002 300 force
+210 freeze 1
+1300 shot a.png
+1302 glpath batch 0
+1310 shot b.png
+\end{lstlisting}
+
+\noindent (the thousand frames in between let the vignette settle). A frame with flame, redstone, block-crack and
+snowball particles, rain, coloured, bold and underlined chat and the F3 overlay was identical with and without
+batching but for the F3 frame-rate digits; so was the creative inventory, but for the two potions, whose enchantment
+glint follows the system clock. \src{tests/test\_render\_gl.c} checks the batch against what immediate mode would
+send, attribute by attribute.
+
+\texttt{SC\_GPUTIME=1} puts GPU time stamps (\gl{glQueryCounter}, read back three frames later so nothing waits)
+between the stretches of the frame --- clear, sky, terrain, entities, particles, translucent, hand, GUI --- and logs
+milliseconds of GPU time per frame for each once a second. On a machine whose CPU is shared the stamps include the
+bubbles the starved driver leaves, so \texttt{SC\_TERRAIN\_REPEAT=N} draws the three opaque layers $N$ times over
+themselves (the same depth, \gl{GL\_LEQUAL}: the same pixels) to keep the GPU busy with terrain alone. The results
+are in Chapter~\ref{ch:performance}, Section~\ref{sec:perf-gl}.
+
+\subsection{UltraFPS: the terrain program}
+\label{sec:rend-tsh}
+
+With \flag{--ultrafps}, and where the driver has GLSL, vertex buffers and multitexture, the four terrain layers are
+drawn by a small GLSL program (\src{render\_terrain\_glsl.c}) from vertices of 16~bytes instead of 32: position as
+three shorts in $1/128$ of a block relative to the region's corner ($y$ offset by $-128$ so the build height fits),
+the atlas coordinates as two unsigned shorts in $1/65536$ of the atlas, the lightmap coordinates as two bytes and the
+colour as four. Block models are built on a $1/16$-block grid and atlas coordinates on a power-of-two atlas's texel
+grid, so both are exact in that form; rotated model elements and fluid surface heights round, by at most $1/256$ of a
+block. The vertex shader looks the lightmap up once per vertex (a \gl{texture2DLod} on unit~1 at the coordinates
+vanilla's texture matrix gives) and computes the fog factor from \texttt{gl\_Fog} with the eye-plane distance; the
+fragment shader samples the atlas once, applies the layer's alpha test as a \texttt{discard} and mixes in the fog
+colour. On a driver with no texture units in the vertex stage the lightmap is sampled per fragment instead. The
+region buffers are written in this format by \rid{arena_write} for the whole session; \texttt{SC\_GLOFF=terrainshader}
+keeps the normal format and the fixed-function path.
+
+\begin{deviation}{UltraFPS: terrain lit and fogged per vertex}
+Under \flag{--ultrafps} only. A smoothly lit face's light varies linearly in colour rather than in light level across
+a block --- the same per-vertex lookup the OpenGL~1.1 fallback makes (Section~\ref{sec:rend-lightmap}) --- the fog is
+linear across a triangle, and rotated model elements and fluid heights are placed to $1/256$ of a block. Against
+normal mode a frame differs by one or two levels per channel on smoothly lit terrain. Allowed by DESIGN.md's
+UltraFPS section: it changes how terrain is drawn, never what is saved, sent or simulated.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -180,14 +297,15 @@ in order:
   \item if the render distance is at least 4, set up sky fog (mode $-1$) and draw the sky with its own projection whose
         far plane is twice the fog distance (\java{RenderGlobal.\allowbreak{}renderSky});
   \item set up terrain fog (mode~0) and, when the eyes are below $y=128$, draw the clouds;
-  \item rebuild dirty chunk sections for at most 8\,ms (\rid{chunks_update});
+  \item collect and upload the meshes the batcher threads finished, build the sections near the eye at once and
+        queue the others (\rid{chunks_update});
   \item draw the \texttt{SOLID} layer with alpha testing off, then \texttt{CUTOUT\_MIPPED} and \texttt{CUTOUT} with
         \gl{GL\_GREATER}~0.5, all with smooth shading;
-  \item switch to flat shading and alpha 0.1, and draw dropped items, falling blocks and primed TNT
-        (\rid{render_entities}), tile entities (\rid{render_tile_entities}), then every other entity and the glowing
-        outlines (\rid{render_world_entities});
+  \item switch to flat shading and alpha 0.1, and draw the entities section by section in walk order, the glowing
+        outlines into their framebuffer (\rid{render_world_entities}), then the block entities
+        (\rid{render_tile_entities}), all under the lightmap texture;
   \item draw the block selection box and the block-breaking overlay;
-  \item draw particles, then rain and snow, then the world border (\rid{render_world_border},
+  \item draw particles (the lit ones first), then rain and snow, then the world border (\rid{render_world_border},
         \java{RenderGlobal.\allowbreak{}renderWorldBorder}): within the render distance of the border,
         \texttt{forcefield.png} on each wall in reach, from $y=0$ to 256 in one-block columns, scrolling diagonally once
         every three seconds, added on (\texttt{SRC\_ALPHA, ONE}) with alpha $(1 - d/r)^4$ for a distance $d$ and a
@@ -198,15 +316,10 @@ in order:
   \item clear the depth buffer and draw the first-person hand (\java{EntityRenderer.\allowbreak{}renderHand}).
 \end{enumerate}
 
-\noindent The GUI is then drawn over the frame by \texttt{render\_frame}.
+\noindent \texttt{render\_frame} then lays the glowing outlines over the world and runs the view entity's
+\java{ShaderGroup} (\java{EntityRenderer.\allowbreak{}updateCameraAndRender}), and draws the GUI over the frame.
 
-\begin{deviation}{draw order inside the entity and particle passes}
-Vanilla's \java{RenderGlobal.\allowbreak{}renderEntities} draws all entities, dropped items included, before tile entities; here
-dropped items, falling blocks and TNT come first, then tile entities, then the other entities. Vanilla also draws the
-``lit'' particles (large explosions, sweep attacks, footprints) before the ordinary ones; here they come after. The
-order only matters where two translucent objects overlap on screen, where the one drawn later ends up in front of a
-blend.
-\end{deviation}
+
 
 \subsection{Camera and projection}
 
@@ -216,7 +329,8 @@ The projection is a perspective frustum with a near plane of 0.05 and a far plan
 divided by $(1-500/(t+500))\cdot2+1$ while the player is dead ($t$ is the death time plus the partial tick), and scaled
 by $60/70$ when the eyes are in water. The FOV modifier is recomputed every tick by \rid{rw_update_fov}
 (\java{AbstractClientPlayer.\allowbreak{}getFovModifier} and \java{updateFovModifierHand}): 1.1 while flying, times
-$(\textit{speed}/\textit{walkSpeed}+1)/2$, approached with a factor of 0.5 per tick and clamped to $[0.1, 1.5]$.
+$(\textit{speed}/\textit{walkSpeed}+1)/2$, times $1-0.15p^2$ while a bow is drawn ($p$ the pull time over 20
+ticks, capped at 1), approached with a factor of 0.5 per tick and clamped to $[0.1, 1.5]$.
 
 The modelview matrix is built in vanilla's order:
 
@@ -239,23 +353,17 @@ The terrain, entity and particle passes are drawn in a camera-relative space: th
 and every object is translated by its position minus the interpolated camera position. This keeps coordinates small
 enough for single-precision floats far from the origin.
 
-\begin{deviation}{no bow zoom}
-\java{AbstractClientPlayer.\allowbreak{}getFovModifier} narrows the field of view by up to 15\,\% while a bow is drawn
-(\,$1 - 0.15\,p^2$ with $p$ the pull time over 20 ticks, capped at 1). \rid{rw_update_fov} ports the flying and speed
-factors but not the bow term, so drawing a bow does not zoom.
-\end{deviation}
+
 
 \subsection{The block selection box}
 
 \rid{rw_draw_selection} ports \java{RenderGlobal.\allowbreak{}drawSelectionBox}: the actual state's selection box (with the block's
-random offset) grown by 0.002, drawn as 2-pixel black lines with alpha 0.4, depth writes off.
+random offset) grown by 0.002, drawn as 2-pixel black lines with alpha 0.4, depth writes off, inside the world border
+only. It is drawn when \java{EntityRenderer.\allowbreak{}isDrawBlockOutline} allows it and the view entity is not in water:
+the view entity must be a player; one without edit rights sees the box only on blocks its held item may break or be
+placed on (adventure mode), or, as a spectator, on blocks with an inventory.
 
-\begin{deviation}{when the selection box is drawn}
-Vanilla draws the box only when \java{EntityRenderer.\allowbreak{}isDrawBlockOutline} allows it and the camera is not in water:
-players without edit rights (adventure mode) only see it on blocks their held item may break or be placed on, and
-spectators only on blocks with an inventory. Here the box is drawn whenever the crosshair is on a block and the HUD is
-not hidden, in every game mode and under water.
-\end{deviation}
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Chunk meshes}
@@ -389,8 +497,9 @@ block change and light change through callbacks installed in \src{game.c}, which
 changed range grown by one block in every direction, like \java{RenderGlobal.\allowbreak{}markBlocksForUpdate}. Chunks that are
 loaded, generated or received from a server start with every section dirty.
 
-\rid{chunks_update} runs once per frame, before drawing, and is \java{RenderGlobal.updateChunks}: it collects what
-the batcher threads finished and queues more, but builds nothing itself.
+\rid{chunks_update} runs once per frame, before drawing, and is \java{RenderGlobal.updateChunks} with the
+``rebuildNear'' loop of \java{setupTerrain}: it collects what the batcher threads finished, builds the sections near
+the eye at once, and queues the rest.
 
 \begin{enumerate}[nosep]
   \item \textbf{Collect.} Finished meshes are swapped into their sections, the old meshes freed, the geometry
@@ -404,13 +513,18 @@ the batcher threads finished and queues more, but builds nothing itself.
         has already spent, with at least one upload always taken. Vanilla counts that from the start of
         \java{runGameLoop}; here the count starts at the beginning of rendering, because the tick runs on this
         thread and a slow tick would otherwise leave terrain one upload a frame.
+  \item \textbf{Build near.} Every section of the last walk's \java{renderInfos} that needs a rebuild and whose
+        centre is within $\sqrt{768}$ blocks of the eye is built on this thread there and then, uploaded, and drawn
+        the same frame (\java{ChunkRenderDispatcher.\allowbreak{}updateChunkNow}), as vanilla does; a block the player
+        breaks or places is never on screen a frame late. \texttt{SC\_NO\_BUILD\_NOW=1} turns it off.
   \item \textbf{Free.} Chunks unloaded earlier are released, but only at a moment when nothing is queued and
         nothing is running, since a worker may still be reading one.
   \item \textbf{Drop.} The meshes of every column farther than the render distance plus one, or whose chunk is no
         longer loaded, are freed --- unless a build for that column is still in flight.
-  \item \textbf{Queue.} Every section within the render distance that is unbuilt or dirty, and whose column has all
-        eight neighbouring chunks loaded, is sorted by the squared distance from the camera to its centre and
-        pushed to the batcher nearest first. The queue is kept to a few jobs per thread: it is sorted once, the
+  \item \textbf{Queue.} Every section of \java{renderInfos} that is unbuilt or dirty is sorted by the squared
+        distance from the camera to its centre and pushed to the batcher nearest first --- if it is within 24~blocks of
+        the player, or the four chunks beside its column are loaded (\java{ChunkRenderWorker.\allowbreak{}processTask}: an
+        unloaded neighbour of a near section reads as air with full sky light, as the empty chunk does). The queue is kept to a few jobs per thread: it is sorted once, the
         camera keeps moving, and a deep queue would spend its time on sections the player has already left.
 \end{enumerate}
 
@@ -446,11 +560,7 @@ of a frame. The candidate scan over every section in range is skipped while the 
 The measured effect on the simulation thread, at render distance 7 on the reference machine: chunk update time per
 frame fell from 2.6--7.8\,ms to 0.1--1.5\,ms, and from up to 7.8\,ms to 0.1--0.8\,ms while terrain streams in.
 
-\begin{deviation}{neighbour chunks required for meshing}
-Vanilla's workers postpone a distant section until the four chunks sharing its column's edges are loaded, but build
-sections within 24~blocks at once. Here a section is built only when all eight surrounding chunks are loaded, near or
-far. At the edge of the loaded area the last ring of chunks therefore stays invisible until the next ring arrives.
-\end{deviation}
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Visibility}
@@ -647,12 +757,7 @@ vertex buffer is then written again, which is what vanilla's \java{RESORT\_TRANS
 still, nothing is sorted and nothing is uploaded and the layer is drawn straight out of the buffers --- which is the
 whole point of keeping it there, and is measured in Chapter~\ref{ch:performance}.
 
-\begin{deviation}{the cutout layer is mipmapped}
-Vanilla draws \texttt{CUTOUT} blocks --- glass, flowers, saplings, torches, rails and the like --- with mipmapping
-switched off for that layer (\java{setBlurMipmap(false, false)} before the layer, restored after), and only
-\texttt{CUTOUT\_MIPPED} blocks with mipmaps. Here all three opaque layers sample the same mipmapped atlas. Thin
-features of cutout textures therefore fade or break up at a distance, where vanilla keeps them crisp.
-\end{deviation}
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{The lightmap}
@@ -685,8 +790,13 @@ and in the Nether $B[i]\cdot0.9 + 0.1$. The torch flicker is \java{updateTorchFl
 \java{World.\allowbreak{}lastLightningBolt}: set to 2 while a client-side bolt entity with a non-negative state exists and counted
 down every tick.
 
-The lightmap is recomputed once per client tick, at the end of the tick, which is also vanilla's rate: vanilla sets
-\java{lightmapUpdateNeeded} in \java{updateTorchFlicker}, once per tick, and recomputes in the next frame.
+While a boss bar asks to darken the sky (\java{bossColorModifier}, which rises by 0.05 a tick and falls by 0.0125)
+every entry is darkened towards $(0.7r, 0.6g, 0.6b)$ by the interpolated modifier before the night vision and gamma
+steps, and the fog colour likewise.
+
+The lightmap is recomputed once per client tick, in the first frame after the tick with that frame's partial tick:
+vanilla sets \java{lightmapUpdateNeeded} in \java{updateTorchFlicker}, once per tick, and recomputes in the next
+frame's \java{renderWorld}.
 
 \subsection{Applying it}
 
@@ -695,12 +805,17 @@ coordinate, the packed light. The texture matrix $\textit{scale}(1/256)\,\textit
 in $0\ldots240$ to the texel centre $c/16$, and \gl{GL\_LINEAR} filtering with clamping blends the four nearest texels.
 Every fragment's colour is then the texel times the vertex colour times the lightmap sample.
 
-Terrain does exactly that wherever multitexture resolves (Section~\ref{sec:rend-exts}). Texel $(s,t)$ of the
+The client does exactly that wherever multitexture resolves (Section~\ref{sec:rend-exts}). Texel $(s,t)$ of the
 $16\times16$ \gl{GL\_RGB8} texture is the entry for sky light $s$ and block light $t$, so a vertex's stored $(sky,
 block)$ pair is directly its unit-1 texture coordinate; the texture is re-uploaded with \gl{glTexSubImage2D} whenever
-the table changes, and unit~1 modulates with the same texture matrix vanilla uses. Everything else --- entities, tile
-entities, held and dropped items, weather and particles --- has a single light value per object and takes the lightmap
-colour for it from \rid{rw_lightmap_argb}, multiplying it into the current colour, as it did before.
+the table changes, and unit~1 modulates with the same texture matrix vanilla uses. The entity pass, the block entity
+pass and the hand turn the same unit on (\java{EntityRenderer.\allowbreak{}enableLightmap}) and give each object its packed
+light as the unit-1 coordinate (\rid{rm_set_light_packed}, \java{setLightmapTextureCoords}). That order matters for lit
+models: GL lighting's sum of the two standard lights and the 0.4 ambient reaches 1.37 on an upward face and is clamped
+to 1 before the texture units multiply, so the lightmap must come after it --- folding it into the colour instead, as
+this client did, left the tops of mobs and items up to 37\,\% brighter than vanilla wherever the light was below full.
+Weather and particles have no GL lighting and a single light value, and take the lightmap colour from
+\rid{rw_lightmap_argb} into their vertex colours, which is the same product.
 
 Without multitexture, and under \texttt{SC\_NO\_LIGHTMAP\_TEX=1}, terrain falls back to doing the lightmap's work on
 the CPU:
@@ -724,25 +839,20 @@ second: 1000--1300 buffer uploads and a 50--85\,ms frame at render distance~24.
 On the CPU fallback only, the lightmap is looked up at the vertices and the resulting colours are interpolated, where
 vanilla looks it up per fragment and interpolates the light coordinates. The corner colours are identical, but the
 gradient across a smoothly lit face is linear in colour rather than in light level, which can make light falloff
-across one block slightly softer or harder than in the Java client. With the lightmap texture the lookup is per
-fragment, as in vanilla. Entities and particles have a single light value, so for them the result is the same either
-way.
+across one block slightly softer or harder than in the Java client; lit models take the colour before GL lighting's
+clamp. With the lightmap texture the lookup is per fragment, as in vanilla. DESIGN.md exception~4: only a driver
+without multitexture, on which vanilla does not start, takes this path.
 \end{deviation}
 
 \begin{deviation}{OpenGL 1.1 fallback: small lightmap changes are not applied to terrain}
 Recolouring every visible section is expensive on the CPU, and during sunrise and sunset the sky light drifts by a
 fraction of a level almost every tick. On the fallback path a new lightmap is therefore ignored for terrain while no
 entry differs from the one currently applied by 3/255 or more, so the terrain can lag behind the exact lightmap by up
-to 2/255 per channel during dawn and dusk. The lightmap texture has no threshold and is always exact.
+to 2/255 per channel during dawn and dusk. The lightmap texture has no threshold and is always exact. DESIGN.md
+exception~4, as above.
 \end{deviation}
 
-\begin{deviation}{lightmap timing and the boss darkening}
-The lightmap is computed during the tick with a partial tick of 1, where vanilla computes it in the first frame after
-the tick with that frame's partial tick; only the Night Vision flicker depends on the partial tick, so the difference
-is at most a fraction of a tick in that flicker. Vanilla also darkens the lightmap (and the fog) by up to 30--40\,\%
-while a boss bar asks to darken the sky (\java{bossColorModifier}); the boss bar state is not available to the
-renderer, so the darkening during the wither and ender dragon fights is missing.
-\end{deviation}
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Sky, fog and clouds}
@@ -781,25 +891,21 @@ Blindness & Linear; for the sky from 0 to $0.8f$, for terrain from $0.25f$ to $f
   $F$ during the last second of the effect. \\
 Eyes in water & Exponential, density 0.1 minus 0.03 per Respiration level, or 0.01 with Water Breathing. \\
 Eyes in lava & Exponential, density 2. \\
-Otherwise & Linear; for the sky from 0 to $F$, for terrain from $0.75F$ to $F$; in the Nether from $0.05F$ to
+Otherwise & Linear; for the sky from 0 to $F$, for terrain from $0.75F$ to $F$; in the Nether, and in any
+  dimension while a boss bar asks for fog (\java{BossInfo.\allowbreak{}shouldCreateFog}, the ender dragon's), from $0.05F$ to
   $\min(F, 192)/2$. \\
 \bottomrule
 \end{longtable}
 
 \noindent ``In water'' uses the block at the eyes, and counts a fluid block only below its surface less $1/9$, as
-\java{ActiveRenderInfo.\allowbreak{}getBlockStateAtEntityViewpoint} does.
+\java{ActiveRenderInfo.\allowbreak{}getBlockStateAtEntityViewpoint} does. On the two linear branches, where the context
+has \texttt{GL\_NV\_fog\_distance}, the distance mode is set to \texttt{GL\_EYE\_RADIAL\_NV} as vanilla sets it --- and
+never reset, as vanilla never resets it --- so fog follows the true distance from the eye on such a driver and the
+eye-plane depth elsewhere, exactly as in the Java client on the same driver.
 
-\begin{deviation}{OpenGL 1.1: planar fog}
-Where the driver offers \texttt{GL\_NV\_fog\_distance}, vanilla switches fog to the true radial distance from the eye.
-GL~1.1 fog uses the eye-plane depth, so fog is slightly thinner towards the sides of the screen than straight ahead,
-and turning the camera moves the fog line across distant terrain.
-\end{deviation}
 
-\begin{deviation}{no boss fog}
-Vanilla also uses the Nether's close fog in any dimension while a boss bar asks for fog
-(\java{BossInfo.\allowbreak{}shouldCreateFog}, the ender dragon's bar). The boss bar state is not available to the renderer, so the
-dragon fight has normal fog.
-\end{deviation}
+
+
 
 \subsection{The sky}
 
@@ -813,17 +919,14 @@ In the overworld the upper plane is drawn in the sky colour with fog; then, with
 sunrise fan (a triangle fan of 16 segments whose colour comes from \java{calcSunriseSunsetColors}, turned towards the
 sun); then, with additive blending \texttt{(GL\_SRC\_ALPHA, GL\_ONE)}, the sun (a quad of half-width 30 at distance 100) and the current moon phase (half-width 20) rotated by the
 celestial angle with alpha $1 - \textit{rain}$, and the stars with brightness
-$\mathrm{clamp}(1-(2\cos(2\pi\alpha)+0.25))^2/2$ times the same factor. Below the horizon the lower plane is drawn black
-12 blocks up, and in any case the lower plane is drawn in the darkened sky colour
+$\mathrm{clamp}(1-(2\cos(2\pi\alpha)+0.25))^2/2$ times the same factor. The horizon is
+\java{World.\allowbreak{}getHorizon}: 63, or 0 in a superflat world. With the eyes below it the lower plane is drawn black 12 blocks
+up together with a small black box around the camera reaching from the plane's depth to $y=-1$, which hides the void,
+and in any case the lower plane is drawn in the darkened sky colour
 $(0.2r+0.04,\ 0.2g+0.04,\ 0.6b+0.1)$ at the horizon's depth below the eyes. In the End, six faces of a box of radius
 100 are textured with \texttt{end\_sky.png} repeated 16 times, in colour $(40,40,40)$. The Nether has no sky.
 
-\begin{deviation}{the horizon and the void box}
-Vanilla measures the eye height against \java{World.\allowbreak{}getHorizon}, which is 63 but 0 in superflat worlds, and below the
-horizon also draws a small black box around the camera that hides the void. Here the horizon is always 63 and the box
-is not drawn. In a superflat world whose ground is below $y=63$ the lower half of the sky therefore turns dark as in a
-normal world at that height, where vanilla keeps it sky-coloured.
-\end{deviation}
+
 
 \subsection{Clouds}
 
@@ -843,8 +946,9 @@ the second draws colour with \gl{GL\_LEQUAL}, so overlapping cloud faces blend o
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Weather}
 
-\rid{render_weather} ports \java{EntityRenderer.\allowbreak{}renderRainSnow}. It runs only in the overworld --- the only dimension
-whose rain strength ever changes --- and only while the interpolated rain strength is positive. A $32\times32$ table of
+\rid{render_weather} ports \java{EntityRenderer.\allowbreak{}renderRainSnow}. It runs while the interpolated rain strength is
+positive, in any dimension as vanilla's does; the Nether and the End never get a rain strength, and their biomes have
+rain disabled. A $32\times32$ table of
 unit vectors perpendicular to the direction from the centre (\java{rainXCoords}, \java{rainYCoords}) orients the
 quads. For every column within 10 blocks (5 with fast graphics) whose biome can rain or snow, a quad is drawn from
 $\max(\textit{precipitation height}, y-r)$ to $\max(\textit{precipitation height}, y+r)$; the per-column
@@ -877,16 +981,21 @@ its own draw function. The passive mobs, hostile mobs, players and miscellaneous
 own files at first use.
 
 \rid{render_world_entities} is the entity half of \java{RenderGlobal.\allowbreak{}renderEntities}. It records the view position and
-the player's view angles (turned to face the bed while sleeping, and by 180 degrees in the front view), enables the two
+the player's view angles (turned to face the bed while sleeping, and by 180 degrees in the front view), turns the
+lightmap texture on, enables the two
 standard item lights (\java{RenderHelper.\allowbreak{}enableStandardItemLighting}: directional lights along $(0.2, 1, -0.7)$ and
-$(-0.2, 1, 0.7)$, diffuse 0.6, ambient 0.4), and visits every entity:
+$(-0.2, 1, 0.7)$, diffuse 0.6, ambient 0.4), and visits the entities in vanilla's order --- lightning bolts first,
+then section by section in the order the visibility walk reached them (\java{renderInfos}), and within a section in
+the order they joined the world:
 
 \begin{itemize}[nosep]
-  \item dead entities, dropped items, falling blocks and primed TNT are skipped (the last three are drawn by
-        \rid{render_entities}, below); so is the viewer in first person;
+  \item an entity whose section the walk did not reach is not drawn, outlined or name-tagged, as in vanilla, where
+        \java{renderEntities} only reads the entity lists of the \java{renderInfos} sections;
+  \item the viewer is skipped in first person;
   \item the renderer's \java{shouldRender} decides, by default \java{isInRangeToRender3d} --- within
         $64\cdot w$ times the average edge of the bounding box, $w = \mathrm{clamp}(d/8, 1, 2.5)$ for render distance
-        $d$ --- and the bounding box grown by 0.5 inside the frustum;
+        $d$ --- and the bounding box grown by 0.5 inside the frustum; an entity riding the player or ridden by it is
+        drawn regardless;
   \item an entity inside the world whose chunk is not loaded is skipped;
   \item the position is interpolated (from the current position in the entity's first tick), and the light at the
         eyes is taken from the lightmap, full bright while the entity burns (\java{renderEntityStatic}).
@@ -906,11 +1015,11 @@ for children); the model's living animations and angles; the model; then every l
 \java{getColorMultiplier} colour (the creeper's white flash) when its alpha is non-zero. Layers get the overlay only
 when they are registered as combining textures.
 
-\begin{deviation}{OpenGL 1.1: the hurt tint is a second pass}
-Vanilla mixes the tint into the texture colour with texture environment combiners on the first two texture units,
-before the lightmap is applied. Here the model is drawn normally and then drawn again, untextured and unlit, in the
-tint colour times the entity's light colour, with \gl{GL\_EQUAL} depth testing and alpha blending, which produces the
-same mix. The only cost is a second draw of the model; there is no visible difference.
+\begin{deviation}{the hurt tint is a second pass}
+Vanilla mixes the tint into the texture colour with texture environment combiners on three texture units, before the
+lightmap is applied. Here the model is drawn normally and then drawn again, untextured and unlit, in the tint colour,
+with \gl{GL\_EQUAL} depth testing and alpha blending, the lightmap applied to both passes; that produces the same mix.
+The only cost is a second draw of the model; there is no visible difference. DESIGN.md exception~4.
 \end{deviation}
 
 Name tags (\java{Render.\allowbreak{}renderLivingLabel}) are drawn for players and, for other living entities, when a custom name is
@@ -927,42 +1036,52 @@ name is decorated with the scoreboard team's prefix, suffix and colour.
   \item The shadow is \texttt{shadow.png} projected onto the top of every full-cube block under the entity within the
         shadow radius (half for children), with opacity $(1 - \textit{dist}^2/256)\cdot\textit{shadowOpaque}$, fading
         with the height above the block and scaled by that block's brightness; blocks whose render type is invisible or
-        whose light is 3 or less are skipped.
+        whose light is 3 or less are skipped. The Entity Shadows option alone decides; the graphics mode does not.
   \item Burning entities other than fire-immune ones and spectators get the two fire sprites stacked in 0.45-block steps,
         each 10\,\% narrower than the one below and 0.03 farther along the view axis, turned to face the camera.
   \item A leashed mob gets its leash (\java{RenderLiving.\allowbreak{}renderLeash}): two twisted strips of 24 untextured segments
         sagging from the mob to the holder, brown $(0.5, 0.4, 0.3)$ with every other segment at 70\,\%.
+  \item With F3+B (\java{RenderManager.\allowbreak{}setDebugBoundingBox}) every entity gets its white bounding box, a red slab at
+        eye height for living ones and a blue line two blocks along its look, unless the debug info is reduced.
 \end{itemize}
 
-\begin{deviation}{shadows need fancy graphics}
-In vanilla 1.12.2 entity shadows depend only on the Entity Shadows option. Here they are drawn only when fancy
-graphics is also on, so with fast graphics no entity casts a shadow.
-\end{deviation}
+
 
 \subsection{Glowing outlines}
 \label{sec:rend-outline}
 
-Entities with the Glowing effect or the \texttt{Glowing} tag are outlined through walls. Vanilla renders them flat in
-their team colour into a separate framebuffer and runs the \texttt{entity\_outline} post shader (an edge filter and a
-blur) over it. With neither framebuffers nor shaders, \texttt{render\_glowing\_outlines} uses the stencil buffer after
-all entities are drawn:
+Entities with the Glowing effect or the \texttt{Glowing} tag --- and, while a spectator holds the spectator-outlines
+key, the other players in view --- are outlined through walls (\java{RenderGlobal.\allowbreak{}isOutlineActive}). As each is
+drawn in the entity pass it is added to a list; afterwards, where the driver has framebuffers and GLSL, vanilla's own
+\texttt{shaders/post/entity\_outline.json} group (Section~\ref{sec:rend-post}) does the work:
 
 \begin{enumerate}[nosep]
-  \item If no entity glows, or the context has no stencil bits, nothing happens.
-  \item The stencil buffer is cleared; depth testing and depth writes are turned off.
-  \item Pass~1 draws every glowing entity with colour writes off and the stencil set to 1 wherever a fragment lands,
-        marking the silhouettes.
-  \item Pass~2 draws the same models as 3-pixel-wide lines (\gl{glPolygonMode}\texttt{(GL\_LINE)}) where the stencil is
-        \emph{not} 1, in flat white. The white comes from linear fog with start $-2$ and end $-1$, whose factor clamps to
-        0 at every depth, so every fragment takes the fog colour --- a GL~1.0 way to override textured colours.
+  \item the group's \texttt{final} target is cleared (also on the first frame after the list became empty, so no
+        outline lingers), and with the depth test always passing and fog off the listed entities are drawn into it
+        again, lighting off;
+  \item each is drawn in outline mode (\java{RenderManager.\allowbreak{}setRenderOutlines}): a living entity with lighting and the
+        lightmap texture off (\java{setScoreTeamColor}) and the texture environment replacing the colour by its team
+        colour while keeping the texture's alpha (\java{GlStateManager.\allowbreak{}enableOutlineMode}); the team colour is
+        \java{Render.\allowbreak{}getTeamColor}, the colour of the team prefix's formatting code, white without a team. No name
+        tags, shadows or fire, and invisible entities drawn as if visible;
+  \item the group runs: \texttt{entity\_sobel} turns the silhouettes' alpha edges into a ring, two blur passes soften it
+        and \texttt{blit} copies it back --- with \java{JsonBlendingMode}'s quirks, so that from the second frame on the
+        edge pass writes unblended;
+  \item after the world and the hand, \rid{render_entity_outline_overlay}
+        (\java{renderEntityOutlineFramebuffer}) lays the target over the window with
+        \texttt{(SRC\_ALPHA, ONE\_MINUS\_SRC\_ALPHA, ZERO, ONE)}, before the view entity's shader.
 \end{enumerate}
 
-\noindent The lines that fall inside a silhouette are rejected by the stencil, leaving a ring just outside it. Name
-tags, shadows and fire are suppressed during both passes, and the fog state is restored afterwards.
+\noindent Without framebuffers or GLSL, vanilla draws no outline at all. The fallback \rid{render_outlines_stencil}
+uses the stencil buffer instead: pass~1 marks the silhouettes with colour writes off, pass~2 draws the same models as
+3-pixel-wide lines where the stencil is \emph{not} set, coloured by a linear fog from $-2$ to $-1$ whose factor clamps
+to 0 --- every fragment takes the fog colour, set to the entity's team colour --- leaving a ring just outside each
+silhouette.
 
-\begin{deviation}{OpenGL 1.1: glowing outlines}
-The outline is a hard-edged white ring about 3 pixels wide, drawn through walls like vanilla's but without the
-shader's soft falloff, and always white: team colours are not used. Without a stencil buffer no outline is drawn.
+\begin{deviation}{OpenGL 1.1 fallback: glowing outlines}
+On a driver without framebuffers or GLSL the outline is a hard-edged ring about 3 pixels wide in the team colour, drawn
+through walls like vanilla's but without the blur, and none at all without a stencil buffer. DESIGN.md exception~4:
+vanilla itself shows nothing on such a driver.
 \end{deviation}
 
 \subsection{Models}
@@ -981,7 +1100,45 @@ tile entity model of 1.12.2 is built in \src{model\_entity\_passive.c}, \src{mod
 The per-type entity renderers and layers --- armour with dyed leather and its overlay, held items, heads and skulls,
 elytra, saddles, wool, collars, the creeper charge, spider and enderman eyes, the wither aura, llama decor, the iron
 golem's flower, the snow golem's pumpkin and so on --- are listed in the parity tables at the end of the chapter.
-Players always use the default Steve skin: skins and capes need Mojang's session service and are not downloaded.
+
+\subsection{Players and skins}
+\label{sec:rend-skins}
+
+\src{render\_player.c} registers vanilla's two player renderers, ``default'' and ``slim'' (\java{RenderManager.\allowbreak{}skinMap}),
+and picks one per player by its skin type. Their layers are vanilla's, in vanilla's order: armour, held items, stuck
+arrows, the deadmau5 ears, the cape, a worn head, the elytra (with the player's elytra or cape texture) and shoulder
+parrots. \java{setModelVisibilities} shows the hat, jacket, sleeves and trouser legs from the player's
+\texttt{PLAYER\_MODEL\_FLAG} (metadata~13, which for the local player is its own skin customisation sent and echoed
+back) and poses the arms by each player's own main hand. The cape swings from \java{EntityPlayer.\allowbreak{}updateCape}'s chasing
+position, the walk and the camera yaw. The first-person arm is \java{RenderPlayer.\allowbreak{}renderRightArm}: the arm and its
+sleeve from the same model, so an Alex-type skin shows the slim arm.
+
+\src{skins.c} decides the textures:
+
+\begin{itemize}[nosep]
+  \item Without loaded textures a player has \java{DefaultPlayerSkin}'s skin for its UUID: Alex with the slim model when
+        \texttt{(uuid.hashCode() \& 1) == 1}, Steve otherwise. The offline profile ``Player'' of a fresh install is an Alex.
+  \item The server sends each player's profile in the player list with a \texttt{textures} property.
+        \java{SkinManager.\allowbreak{}loadProfileTextures} accepts it only with a valid SHA1withRSA signature by Mojang's key ---
+        read here from \texttt{yggdrasil\_session\_pubkey.der} in the launcher's authlib library --- for the same
+        profile, with every URL on a Mojang domain; offline-mode servers' unsigned properties are ignored, as vanilla
+        ignores them.
+  \item The skin, cape and elytra are then looked up in the launcher's skin cache,
+        \texttt{assets/skins/}\emph{hash[0..2]}\texttt{/}\emph{hash}, exactly where \java{ThreadDownloadImageData}
+        keeps them, and a skin goes through \java{ImageBufferDownload}: a 64$\times$32 legacy skin gets the mirrored
+        1.8 leg and arm copies, the base layer is made opaque and an entirely opaque legacy hat cleared. The
+        \texttt{model} metadata of the skin chooses the slim renderer.
+  \item Skulls use their owner's cached texture when the profile carries one, else the default skin of the owner's
+        UUID, or of the offline UUID of its name. The player list's heads use the same skins; the spectator menu's
+        heads, which vanilla downloads by name, show the default skin of the name's offline UUID.
+\end{itemize}
+
+\begin{deviation}{skins that are not cached are not downloaded}
+A skin or cape that is not in the launcher's cache would be fetched from \texttt{textures.minecraft.net} (and the
+spectator menu's heads from \texttt{skins.minecraft.net}). Those are requests to Microsoft's servers, which SlopCraft
+does not make: DESIGN.md exception~1. Such a player keeps the default skin, which is what vanilla shows until its
+download completes; a skin the vanilla launcher has cached is shown exactly as vanilla shows it.
+\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Items}
@@ -1011,7 +1168,9 @@ ender and trapped chests, shulker boxes and plain chests.
 
 \subsection{Dropped items, falling blocks and TNT}
 
-\rid{render_entities} draws the three entity kinds whose rendering is an item or a block model:
+Three entity kinds render as an item or a block model; they are ordinary entities of the entity pass, drawn
+through the RenderManager within the same \java{shouldRender} range as any other (about 16~blocks for a dropped item
+at render distance 8 or less):
 
 \begin{itemize}[nosep]
   \item Dropped items (\java{RenderEntityItem}) bob by $0.1\sin(\textit{age}/10 + \textit{hoverStart}) + 0.1$, sit
@@ -1025,12 +1184,7 @@ ender and trapped chests, shulker boxes and plain chests.
         with blending \texttt{(GL\_SRC\_ALPHA, GL\_DST\_ALPHA)} and a polygon offset.
 \end{itemize}
 
-\begin{deviation}{render range of items, falling blocks and TNT}
-Vanilla draws these entities within $64\cdot w$ times their bounding box's average edge, like every other entity: about
-16~blocks for a dropped item at render distance 8 or less, up to 40 at the largest distances. Here they are drawn up to
-64~blocks away, if a 2-block box around them is in the frustum, so dropped items stay visible much farther than in the
-Java client.
-\end{deviation}
+
 
 \subsection{The first-person hand}
 
@@ -1041,16 +1195,14 @@ field of view without the options setting, far plane twice the fog distance), vi
 (10\,\% of the difference between the view and the interpolated arm angles) and the standard item lights. The main
 hand and the off hand are drawn in turn with their swing progress and equip progress; a bow being drawn hides the other
 hand. The transforms are vanilla's: \java{transformSideFirstPerson}, \java{transformFirstPerson} for the swing,
-\java{transformEatFirstPerson} for eating and drinking, and the bow's pull. An empty main hand shows the arm: the right
-arm box of \java{ModelPlayer} with the Steve texture, placed like \java{renderArmFirstPerson}. Maps are drawn by
+\java{transformEatFirstPerson} for eating and drinking, and the bow's pull. An empty main hand shows the arm, placed like
+\java{renderArmFirstPerson} and drawn by \java{RenderPlayer.\allowbreak{}renderRightArm} with the player's skin
+(Section~\ref{sec:rend-skins}). Everything in the hand is lit by the lightmap at the eye's block
+(\java{ItemRenderer.\allowbreak{}setLightmap}), as a unit-1 coordinate, or folded in as a colour per channel on the
+fallback, so items and the arm show the warm tint of torch light and the blue of moonlight like the blocks around them. Maps are drawn by
 \src{render\_map.c} as \java{renderMapFirstPerson} and \java{renderMapFirstPersonSide} do.
 
-\begin{deviation}{OpenGL 1.1: items and the hand are lit in grey}
-Without a lightmap texture unit, items and the empty arm take their light as a colour. For entities and tile entities
-that colour is the lightmap entry itself, but held items, dropped items and the arm use a single grey level --- the
-mean of the entry's three channels. Items and the arm therefore lack the warm tint of torch light and the blue tint of
-moonlight that surrounding blocks and mobs show.
-\end{deviation}
+
 
 \subsection{The block-breaking overlay}
 
@@ -1083,28 +1235,30 @@ translation by the entity's age times $(0.001+0.003i)\cdot20$ for pass $i$.
 
 Vanilla blends both glints with \texttt{glBlendFunc(GL\_SRC\_COLOR, GL\_ONE)}. With the colour $c$ (\texttt{0x8040CC},
 i.e.\ $(0.502, 0.251, 0.8)$, for items; $(0.38, 0.19, 0.608)$ for armour) and a texel value $x$, the fragment is
-$xc$ and the blend adds its square, $x^2c^2$, to the frame. That factor does not exist in OpenGL~1.1, so the port
-blends with \texttt{(GL\_ONE, GL\_ONE)} and draws with the colour $k\,c^2$, adding $k\,x\,c^2$. Matching the average
-brightness requires $k = \overline{x^2}/\overline{x}$ over the texture; the code uses $k = 0.6$, giving the colours
-$(0.151, 0.038, 0.384)$ for items and $(0.087, 0.022, 0.222)$ for armour.
+$xc$ and the blend adds its square, $x^2c^2$, to the frame. \rid{render_glint_begin} does exactly that where the driver
+accepts \texttt{GL\_SRC\_COLOR} as a source factor (OpenGL~1.4 or \texttt{NV\_blend\_square}). A strict OpenGL~1.1
+driver does not; there the glint is drawn with \texttt{(GL\_ONE, GL\_ONE)} from a copy of the texture whose RGB is
+squared, in the squared colour, which adds the same $x^2c^2$. The glint texture is sampled linearly, as its
+\texttt{.mcmeta} asks.
 
-\begin{deviation}{OpenGL 1.1: the glint blend}
-The added light is linear in the glint texel rather than quadratic, so the contrast between the bright streaks and the
-dark gaps of the glint is lower than in vanilla. The glint texture's actual $\overline{x^2}/\overline{x}$ is about 0.56,
-so with $k=0.6$ the glint is also about 7\,\% brighter on average. The texture is additionally sampled without the
-linear filtering its metadata asks for (Section~\ref{sec:rend-textures}), which makes the scaled-up streaks blockier.
+\begin{deviation}{OpenGL 1.1 fallback: the glint blend}
+On the fallback the squaring happens per texel before filtering, so between texels the squares are interpolated rather
+than the interpolation squared --- at most a quarter of the squared difference of two neighbouring texels brighter ---
+plus the 8-bit rounding of $x^2$. DESIGN.md exception~4: only a driver vanilla does not run on takes this path.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Tile entities}
 
-\rid{render_tile_entities} ports \java{TileEntityRendererDispatcher}. It walks the tile entity lists of the loaded
-chunks within the render distance and dispatches on the tile entity id (both the 1.12 names and the pre-1.11 ones such
-as \texttt{Chest} and \texttt{Airportal} are recognised), provided the block at the position still matches. Tile
-entities farther than 64~blocks from the camera are skipped (256 for beacons and end gateways,
-\java{getMaxRenderDistanceSquared}); the others must have their $3\times3\times3$ box around the block inside the
-frustum, except beacons (global renderers in vanilla too) and end gateways, whose beams reach far beyond the block. Before each renderer the
-standard item lights are enabled and the lightmap colour of the tile's position is made current.
+\rid{render_tile_entities} ports \java{TileEntityRendererDispatcher} and the block entity half of
+\java{RenderGlobal.\allowbreak{}renderEntities}. It walks the tile entity lists of the loaded chunks within the render distance and
+dispatches on the tile entity id (both the 1.12 names and the pre-1.11 ones such as \texttt{Chest} and
+\texttt{Airportal} are recognised), provided the block at the position still matches. As in vanilla a block entity is
+drawn only if its section has been built and is in the visibility walk's \java{renderInfos} --- or, for the global
+renderers (beacons and structure blocks, \java{isGlobalRenderer}), if its section has been built at all --- and it is
+within \java{getMaxRenderDistanceSquared} of the camera: 64~blocks, 256 for beacons and end gateways. Before each
+renderer the standard item lights are enabled and the light at the block is set on the lightmap unit. Chest lids
+follow the server's block events (\java{SPacketBlockAction}, the viewer count), whoever opened the chest.
 
 Vanilla keeps animation state (chest lid angles, the enchanting table's book, beacon beam segments and scale, the
 powered dragon head's ticks, the spawner's spin) in the \java{TileEntity} objects and advances it in their
@@ -1117,7 +1271,10 @@ The special renderers are ported from their classes: chests, trapped chests and 
 and the lid's $1-(1-f)^3$ easing; shulker boxes; signs with their four text lines rendered from JSON text components;
 standing and wall banners with swaying from the world time; skulls, including the animated dragon head; beds in their
 16 colours; beacons with segment colours averaged through stained glass and the rotating inner and outer beams; the end
-portal and end gateway; the enchanting table's book; moving pistons; and the mob spawner's spinning mob. Banner and
+portal and end gateway, whose beam shows magenta while the gateway is young (Age under 200) and purple through the
+40-tick cooldown after a teleport; the enchanting table's book; moving pistons; the mob spawner's spinning mob, set to
+camera-relative coordinates as \java{renderMob} does and lit by the spawner's own block; and a structure block's
+bounding box with its air and structure-void markers for players who may use command blocks. Banner and
 shield textures are built by compositing the pattern masks tinted with their dye colours
 (\java{LayeredColorMaskTexture}) and cached by pattern (\java{BannerTextures}).
 
@@ -1130,17 +1287,48 @@ eye-linear mode from the identity planes and transformed by a per-layer texture 
 from the layer number and the system time, then the projection and modelview matrices), so the stars stay fixed to
 the screen as the camera moves. This is all GL~1.0 functionality and is ported unchanged.
 
-\begin{deviation}{tile entity visibility and chest lids}
-Vanilla draws tile entities only for the sections the visibility walk reached; here any tile entity in range and in
-the frustum is drawn, including ones hidden behind terrain, which costs time but changes nothing on screen because the
-depth test hides them. Chest lids open and close when the local player opens or closes the container through its
-screen; block events sent by a server when \emph{other} players open a chest do not move the lid.
-\end{deviation}
 
-\begin{deviation}{end gateway beam and the spawner's lighting}
-A gateway's beam age is its stored \texttt{Age} plus the ticks since the renderer first saw it, and the teleport
-cooldown flash is not tracked. The spinning mob inside a spawner is lit at the spawner's own position; vanilla moves
-its cached entity to camera-relative coordinates first, so its brightness there is effectively arbitrary.
+
+
+
+%% ---------------------------------------------------------------------------------------------------------------
+\section{Post-processing}
+\label{sec:rend-post}
+
+\src{render\_shader.c} ports \java{net.minecraft.client.shader}. \rid{sg_load} is \java{ShaderGroup}: it reads a post
+chain from the resources --- \texttt{shaders/post/}\emph{name}\texttt{.json} --- with its targets (named, at the main
+framebuffer's size or a size of their own) and its passes, each a program from
+\texttt{shaders/program/}\emph{name}\texttt{.json} with an input, an output, auxiliary targets or
+\texttt{textures/effect} textures, and uniform values. A program (\java{ShaderManager}) lists its vertex and fragment
+shaders, compiled from the \texttt{.vsh} and \texttt{.fsh} files, its samplers, its uniforms with their types and
+defaults, its blend mode and face culling. A target (\java{Framebuffer}) is an RGBA8 texture with nearest filtering
+and \gl{GL\_CLAMP}, with a 24-bit depth renderbuffer.
+
+\rid{sg_render} is \java{ShaderGroup.\allowbreak{}render}: the Time uniform accumulates partial ticks and wraps every 20, and each
+pass (\java{Shader.\allowbreak{}render}) resets the state, sets \texttt{ProjMat} (the main framebuffer's orthographic matrix),
+\texttt{InSize}, \texttt{OutSize}, \texttt{Time}, \texttt{ScreenSize} and \texttt{AuxSize}\emph{n}, binds the samplers
+to units in their declared order, applies the blend mode, clears the output and draws one quad at depth 500.
+\java{JsonBlendingMode.\allowbreak{}apply} is ported with its static ``last applied'' mode, whose quirks are part of what the
+outline looks like. ``minecraft:main'' --- \java{Minecraft.\allowbreak{}getFramebuffer} in vanilla --- is the window here, since the world
+is drawn straight into it: a pass that reads it gets a copy of the back buffer made at that moment
+(\gl{glCopyTexSubImage2D}), a pass that writes it clears it to $(1,1,1,0)$ and draws into it.
+
+Two things use it. \java{EntityRenderer.\allowbreak{}loadEntityShader} gives a spectator looking through a creeper, a spider or an
+enderman the \texttt{creeper}, \texttt{spider} or \texttt{invert} group (\src{render\_post.c}): loaded when the view
+entity changes, reloaded by the perspective key in first person and dropped in third, switched on and off by F4
+(\java{switchUseShader}), and run after the world with the texture matrix reset, before the GUI. The ``Super Secret
+Settings'' list (\java{SHADERS\_TEXTURES}) has no caller in 1.12.2. The other user is the glowing outline
+(Section~\ref{sec:rend-outline}).
+
+Where the driver has no framebuffers or GLSL, vanilla shows neither effect. The fallback evaluates the three
+spectator groups' passes on the CPU: the finished image is read back with \gl{glReadPixels}, every pass is computed per
+pixel with its program's float arithmetic over 8-bit targets sampled nearest and clamped, and the result is drawn back
+with \gl{glDrawPixels}.
+
+\begin{deviation}{OpenGL 1.1 fallback: the spectator views on the CPU}
+On a driver without framebuffers or GLSL the creeper, spider and enderman views are computed on the CPU. They match the
+shaders up to a GPU's own rounding of a coordinate exactly on a texel edge, but cost tens of milliseconds a frame at
+large window sizes. DESIGN.md exception~4: vanilla shows no view at all there.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -1168,36 +1356,31 @@ particles; hitting one spawns one on the hit face, slowed to 20\,\% and scaled t
 \subsection{Ticking and drawing}
 
 \rid{particles_tick} runs once per client tick. Particles spawned during the tick (lava smoke, huge-explosion children,
-drip splashes, firework sparks) join the list only afterwards, untouched in that tick, as vanilla's queue does; expired
-particles are then removed.
+drip splashes, firework sparks) join the lists only afterwards, untouched in that tick, as vanilla's queue does; expired
+particles are then removed. Each of vanilla's eight lists --- four layers, with and without depth writes --- holds at
+most 16384 particles, the oldest dropped first when a new one would exceed that. A cloud particle above the feet of a
+player within 2~blocks is pulled a fifth of the way down to them each tick and takes on a fifth of their vertical
+motion (\java{ParticleCloud}). A picked-up item, orb or arrow flies into its collector over three ticks
+(\java{ParticleItemPickup}), and Mining Fatigue from an elder guardian shows its face (\java{ParticleMobAppearance}).
 
-\rid{particles_render} draws in \java{ParticleManager.\allowbreak{}renderParticles} order. Layer~0 uses \texttt{particles.png}, layer~1
-the block atlas; within each, particles that disable depth writes (\java{shouldDisableDepth}: spell particles, end rods,
-totems, firework sparks) are drawn first with depth writes off, then the others. The layer-3 classes that bind their
-own texture --- large explosions from \texttt{explosion.png}, sweep attacks from \texttt{sweep.png} and footprints from
-\texttt{footprint.png} --- come last. Blending is on and the alpha test is \gl{GL\_GREATER}~$1/255$. Each particle is a
+\rid{particles_render} draws in \java{EntityRenderer.\allowbreak{}renderWorldPass} order: first the layer-3 classes that bind
+their own texture (\java{renderLitParticles}) --- large explosions from \texttt{explosion.png}, sweep attacks from
+\texttt{sweep.png} and footprints from \texttt{footprint.png} --- then \java{ParticleManager.\allowbreak{}renderParticles}: layer~0 with
+\texttt{particles.png}, layer~1 with the block atlas; within each, particles that disable depth writes
+(\java{shouldDisableDepth}: spell particles, end rods, totems, firework sparks) are drawn first with depth writes off,
+then the others. Blending is on and the alpha test is \gl{GL\_GREATER}~$1/255$. Each particle is a
 camera-facing quad built from \java{ActiveRenderInfo}'s billboard vectors, with the $x$ and $z$ vectors flipped in the
 front third-person view for layers~0 and~1 (but not for the lit layer, as in \java{renderLitParticles}); falling dust
 spins its quad about the view direction. Colour is the particle's colour times the lightmap colour of its light value,
-resolved per particle on the CPU with the per-class overrides of \java{getBrightnessForRender} (full bright for
+resolved per particle on the CPU --- the texel vanilla's per-vertex lightmap coordinates sample, so the product is the
+same --- with the per-class overrides of \java{getBrightnessForRender} (full bright for
 animated particles, large explosions and sweeps; flames brightening to block light 15 over their life; portal and
 enchantment particles gaining sky light as they arrive; lava drips at full block light; digging particles falling
 back to the source block's light when their own position is dark).
 
-\begin{deviation}{particle limit}
-Vanilla keeps up to 16384 particles in each of its eight lists (four layers, with and without depth writes) and drops
-the oldest when a list is full. Here all particles share one array of 4000; when it is full, a new particle replaces a
-randomly chosen one. Scenes with thousands of particles --- large explosions, many firework rockets, massed potion
-effects --- show fewer particles, and a random selection of old ones vanishes early.
-\end{deviation}
 
-\begin{deviation}{simplified particle behaviours}
-The pull of a cloud particle towards a player standing within 2~blocks (\java{ParticleCloud} following
-\java{getClosestPlayer}) is not applied. In single player, crit, magic-crit and totem bursts are spawned as individual
-particles at the moment of the event instead of by a \java{ParticleEmitter} that tries 16 positions per tick around
-the moving entity for 3 ticks; in multiplayer the real emitter is used. The item pickup animation
-(\java{ParticleItemPickup}) and the elder guardian's face (\java{ParticleMobAppearance}) are spawned but draw nothing.
-\end{deviation}
+
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Textures, the atlas and animation}
@@ -1206,20 +1389,14 @@ the moving entity for 3 ticks; in multiplayer the real emitter is used. The item
 \subsection{Ordinary textures}
 
 \rid{tex_get} is \java{TextureManager.\allowbreak{}getTexture} with \java{SimpleTexture}: a PNG resource is decoded, uploaded and
-cached by its resource path; a missing file logs a warning and yields the $16\times16$ magenta and black checkerboard.
-\rid{tex_create} and \rid{tex_update} are \java{DynamicTexture}'s upload and update, used for map textures and
-composited banner and horse textures (\java{LayeredTexture}). All these textures use nearest filtering and repeat
-wrapping.
+cached by its resource path; a missing file logs a warning and yields the $16\times16$ checkerboard of
+\java{TextureUtil.\allowbreak{}MISSING\_TEXTURE}, magenta in the top-left and bottom-right quarters. The \texttt{texture} section of
+the PNG's \texttt{.mcmeta} is read as \java{SimpleTexture} reads it: \texttt{blur} selects linear filtering (the
+enchantment glint, the pumpkin overlay and the vignette ask for it) and \texttt{clamp} clamped coordinates (the entity
+shadow); everything else is nearest and repeating. \rid{tex_create} and \rid{tex_update} are \java{DynamicTexture}'s
+upload and update, used for map textures and composited banner and horse textures (\java{LayeredTexture}).
 
-\begin{deviation}{texture metadata is ignored}
-\java{SimpleTexture} reads the \texttt{texture} section of a PNG's \texttt{.mcmeta} file, which asks for linear
-filtering (\texttt{blur}) or clamped coordinates (\texttt{clamp}). In 1.12.2 four textures use it: the enchantment
-glint, the pumpkin overlay and the vignette ask for blur, and the entity shadow asks for clamp. Here the metadata is
-not read, so the glint, pumpkin and vignette are sampled with nearest filtering and look blockier when scaled up, and
-the shadow texture repeats rather than clamps at its edges. The missing-texture checkerboard of ordinary textures also
-has its quadrants the other way round (black in the top left, where vanilla has magenta); the atlas's missing sprite
-has vanilla's layout.
-\end{deviation}
+
 
 \subsection{The block atlas}
 
@@ -1265,16 +1442,19 @@ when the sprite has transparent texels, the alpha is averaged the same way over 
 set to zero below 96. As in vanilla, the ``has transparency'' test looks only at the first \textit{levels}${}+1$ texels of
 the sprite. The levels are assembled into full atlas levels and uploaded with minification
 \gl{GL\_NEAREST\_MIPMAP\_LINEAR} (or \gl{GL\_NEAREST} with mipmaps off) and nearest magnification, as
-\java{TextureMap} with \java{setBlurMipmapDirect(false, levels > 0)}. Changing the mipmap option re-uploads the atlas
+\java{TextureMap} with \java{setBlurMipmapDirect(false, levels > 0)}. Around the \texttt{CUTOUT} layer the minification
+is switched to \gl{GL\_NEAREST} and back (\java{setBlurMipmap(false, false)} and \java{restoreLastBlurMipmap}), so
+glass, flowers, torches and rails stay crisp at a distance. Changing the mipmap option re-uploads the atlas
 with the new level count.
 
-\begin{deviation}{OpenGL 1.1: the mip chain goes down to $1\times1$}
+\begin{deviation}{OpenGL 1.1 fallback: the mip chain goes down to $1\times1$}
 Vanilla limits sampling to the configured levels with \gl{GL\_TEXTURE\_MAX\_LEVEL}, a GL~1.2 parameter. In GL~1.1 a
 mipmapped texture is incomplete --- and texturing silently disabled --- unless every level down to $1\times1$ exists.
 The levels beyond the configured count are therefore generated by simple $2\times2$ box filtering of the last one and
 uploaded too; the parameter is still set, so drivers newer than 1.1 honour vanilla's limit. On a pure 1.1 driver, very
 distant or very oblique terrain samples these extra levels, which mix neighbouring sprites and look blurrier and
-blotchier than vanilla. The extra levels are not updated by sprite animation.
+blotchier than vanilla. The extra levels are not updated by sprite animation. DESIGN.md exception~4: vanilla does not
+run on a pure 1.1 driver.
 \end{deviation}
 
 \subsection{Animated sprites}
@@ -1287,22 +1467,21 @@ index advances and, if the new frame differs from the old one, all its mip level
 rectangle with \gl{glTexSubImage2D} (\java{TextureAtlasSprite.\allowbreak{}updateAnimation}). Between frame changes, interpolated
 sprites upload a blend of the current and next frame with weight $1 - \textit{tick}/\textit{frameTime}$ per colour
 channel, alpha taken from the current frame (\java{updateAnimationInterpolated}); 1.12.2 uses this for rough
-prismarine, magma and the command blocks.
+prismarine, magma and the command blocks. Copying the frames on the GPU instead of uploading them was built and
+measured, and is slower on the drivers it was measured on (Chapter~\ref{ch:performance},
+Section~\ref{sec:negative}).
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Not implemented}
 \label{sec:rend-missing}
 
 \begin{itemize}[nosep]
-  \item \textbf{First-person overlays} (\java{ItemRenderer.\allowbreak{}renderOverlays}): the texture of a block the camera is inside,
-        the underwater overlay and the fire in front of a burning player are not drawn. The portal swirl is drawn, by the
-        GUI (Chapter~\ref{ch:gui}).
-  \item \textbf{Debug renderers} (\java{DebugRenderer}): the F3+G chunk borders and the developer-only views (collision
-        boxes, height map, pathfinding, water, neighbour updates, solid faces). The F3+B entity hit boxes are also not
-        drawn.
-  \item \textbf{The structure block's bounding box} (\java{TileEntityStructureRenderer}) in save mode.
-  \item \textbf{Skins and capes}: \java{ThreadDownloadImageData}, \java{LayerCape} and \java{LayerDeadmau5Head} need
-        Mojang's texture service. Every player uses the default skin.
+  \item \textbf{Skin downloads} (\java{ThreadDownloadImageData}'s network half): skins and capes that the launcher has
+        not cached are not fetched from Microsoft's texture servers (DESIGN.md exception~1,
+        Section~\ref{sec:rend-skins}).
+  \item \textbf{The developer debug views} of \java{DebugRenderer} (pathfinding, water, height map, collision boxes,
+        neighbour updates, solid faces): their switches are private fields nothing in 1.12.2 sets, so no player can see
+        them. F3+G's chunk borders and F3+B's hit boxes are implemented.
 \end{itemize}
 
 %% ---------------------------------------------------------------------------------------------------------------

@@ -90,6 +90,8 @@ On disk a stack is the usual compound:
 \java{ItemStack(NBTTagCompound)} only accepts a string \texttt{id}; a numeric id (the pre-1.8 format) reads as air.
 \texttt{stack\_from\_nbt} also accepts a numeric \texttt{id} of any integer type, so a very old or hand-edited save that
 still has numeric ids keeps its items here where vanilla would drop them. Stacks are always written with string ids.
+Allowed by DESIGN.md as a quality-of-life deviation: every save vanilla writes loads exactly as in vanilla, and what is
+written back is what vanilla writes.
 \end{deviation}
 
 \subsection{Stack sizes and merging}
@@ -175,13 +177,14 @@ maximum damage $n$ survives $n$ points of wear and breaks on the next, exactly a
         count drops by one and the damage resets to 0. The caller clears the stack when the count reaches zero.
 \end{enumerate}
 
-\begin{deviation}{durability rolls use the world's random generator}
-Vanilla draws the Unbreaking rolls from the holding entity's own \texttt{Random} (\java{getRNG()}); here they come from
-the world's generator (a module-level generator is used when no entity is given). The distribution is the same; only
-the sequence of other random events sharing the world generator shifts. The same holds for the eating particles and
-sounds of the active hand (\ref{sec:items-use}), which vanilla draws from the entity generator and
-\texttt{Math.random}.
-\end{deviation}
+The rolls come from the holder's own \texttt{Random} (\java{EntityLivingBase.getRNG}), a module-level one only when no
+entity is given; a player also counts \texttt{stat.breakItem} when the stack breaks. \java{ItemStack.onBlockDestroyed}
+and \java{hitEntity} are per item class: tools wear by one on the server for a block of non-zero hardness and by two
+when hitting, swords by two (on both sides) and one, hoes by one when hitting, shears by one per block on the server;
+each of those that answers \texttt{true} counts \texttt{stat.useItem} for the player (the other places that count it are
+listed under ``The use statistic'' below). Bows, flint and steel and other
+damageable items do not wear when they break blocks. The harvest itself uses a copy of the tool taken before the wear
+(\java{PlayerInteractionManager.tryHarvestBlock}), so a tool that breaks on a block still applies its enchantments.
 
 What costs durability, and how much:
 
@@ -342,8 +345,11 @@ most 25 and divisible by 4 it runs \java{updateItemUse} with 5 particles, then d
 use. \java{updateItemUse} plays \texttt{entity.generic.drink} (volume 0.5, pitch $0.9 + 0.1r$) for drinks, or spawns
 item-crack particles from the mouth (rotated by pitch then yaw as \java{Vec3d.rotatePitch} / \java{rotateYaw}) and
 plays \texttt{entity.generic.eat} (volume 0.5 or 1, pitch $1 + 0.2(r_1 - r_2)$) for food. Finishing runs
-\java{updateItemUse} with 16 particles, fires the \texttt{consume\_item} advancement trigger and the
-\texttt{stat.useItem} statistic, and then:
+\java{updateItemUse} with 16 particles and, for food and drinks only (the \java{onItemUseFinish} of \java{ItemFood},
+\java{ItemPotion} and \java{ItemBucketMilk}; a shield or a bow held for its whole 72000 ticks gets \java{Item}'s, which
+does nothing), fires the \texttt{consume\_item} advancement trigger and the \texttt{stat.useItem} statistic ---
+food and milk before the stack shrinks, a potion after it, so the last potion of a stack is seen as an emptied stack
+that no \texttt{item} condition matches, as in vanilla --- and then:
 
 \begin{itemize}[nosep]
   \item food: the food stats above, then one item is removed (stews become a bowl);
@@ -360,12 +366,42 @@ of durability and, unless in creative or shooting a plain arrow with Infinity, c
 searched in the off hand, the main hand and then the inventory (\java{ItemBow.findAmmo}); arrows, spectral arrows and
 tipped arrows all count. The arrow itself is described in Chapter~\ref{ch:entities}.
 
-\begin{deviation}{the active item is tracked by id and damage}
-Vanilla compares the held stack with the active stack by identity: any replacement of the stack object --- switching to
-another hotbar slot that happens to hold the same food, for instance --- cancels the use. Here the hand is compared by
-item id and damage (damage is ignored for bows), so scrolling from one stack of bread to another stack of bread keeps
-eating, and a bow drawn in one slot stays drawn when the player switches to another bow.
-\end{deviation}
+The held stack is compared with the active stack by identity (\java{EntityLivingBase.updateActiveHand}): each
+\texttt{ItemStack} carries a \texttt{uid} that a new stack gets and that moving a stack between slots keeps, so food
+shrunk by a bite or a shield damaged while blocking is still the active stack, while switching to another hotbar
+slot, or a slot the server rewrote with \java{SPacketSetSlot}, ends the use even when it holds the same item. A
+Forge item keeps being used through a replacement by an equal stack (\java{Item.canContinueUsing}). Mobs keep their
+active stack the same way (\src{entity\_living.c}): a skeleton's bow damaged in place stays drawn, while any other
+stack in its hand --- an equal bow from \texttt{/replaceitem} included --- ends the draw; a mob's countdown starts at
+the item's use duration, which is 0 for an item with no use, so such a use never finishes. On a client the reset
+drops the stack but leaves the hand flag (\java{HAND\_STATES}) to the server.
+
+\paragraph{The use statistic.} \texttt{stat.useItem} is counted exactly where vanilla's code counts it, on the
+server only (\java{EntityPlayerSP.addStat} ignores item statistics):
+
+\begin{itemize}[nosep]
+  \item \java{ItemStack.onItemUse}: any item used on a block that answers SUCCESS, a mod's included, in creative
+        too; a FAIL or PASS counts nothing;
+  \item \java{onBlockDestroyed} and \java{hitEntity}, as above;
+  \item on a right click in the air, only the items that count their own use, each at its own point: the
+        throwables (snowball, egg, ender pearl, bottle o' enchanting, splash and lingering potions) after every
+        throw; the fishing rod when it casts, not when it reels in; a boat that is placed; a glass bottle that is
+        filled (water or dragon's breath); a bucket that fills (the empty bucket's statistic) or empties (the full
+        bucket's); a lily pad; an eye of ender that is launched; a knowledge book after its recipes are unlocked; a
+        carrot on a stick that does \emph{not} boost a pig; an empty map only when maps are left over in the hand (the
+        last one turns into the new map and returns first); writable and written books; a spawn egg aimed at a
+        liquid;
+  \item the bow when a shot leaves it (a draw shorter than the 0.1 charge counts nothing);
+  \item food, potions and milk when finished; the totem of undying when it saves its holder.
+\end{itemize}
+
+\noindent Items that do something on a right click but are not in this list --- armour, the elytra, a firework boosting
+an elytra flight, a shield --- count nothing. Spawn eggs also follow \java{ItemMonsterPlacer} to the letter: used on a
+mob spawner they set its entity (\java{MobSpawnerBaseLogic.setEntityId}, the egg used up; whether the spawner keeps the
+mob is the spawner's business, Chapter~\ref{ch:blocks}), aimed at water or lava they
+spawn the mob in the middle of that block, and an egg that names no mob still ``succeeds'' (and is counted) without
+being used up. The ray these items aim with (\java{Item.rayTrace}) reaches five blocks in every game mode, and when it
+does not look for liquids it passes through blocks that have no collision box.
 
 \section{Using an item on a block}
 
@@ -466,13 +502,6 @@ lily pad & \java{ItemLilyPad}: in the air, traces onto still water and places th
         through \java{BlockPattern}, with the same result.
 \end{itemize}
 
-\begin{deviation}{adventure mode: CanPlaceOn does not allow placement}
-\src{player.c} checks the stack's \texttt{CanPlaceOn} list in adventure mode (and \texttt{CanDestroy} when mining,
-which works), but the item classes then call their own stand-in for \java{EntityPlayer.canPlayerEdit}, which refuses
-every edit in adventure and spectator mode. The effect is that a block item or hoe carrying a \texttt{CanPlaceOn}
-list still cannot be used in adventure mode. The lists are shown in the tooltip as in vanilla.
-\end{deviation}
-
 \section{Using an item in the air}
 
 Right-clicking with nothing targeted, or after the block path passes, runs \texttt{player\_use\_item}: an item on
@@ -519,19 +548,10 @@ writable / written book & opens the book screen (\ref{sec:items-books}) \\
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{creative players use up some items}
-In vanilla single-player the integrated server restores the count and damage of the held stack after any right-click
-in creative mode (\java{PlayerInteractionManager.processRightClick}). Here each item handles creative mode itself, and
-three do not: equipping armour or an elytra by right-clicking empties the hand (vanilla keeps a copy in the hand), and
-using an empty map or filling a glass bottle from water uses one up. Throwables, buckets, the eye of ender, fireworks
-and the knowledge book behave as in vanilla.
-\end{deviation}
+In creative mode the server puts the original count (and the damage of a damageable item) back on whatever stack the
+right click left in the hand (\java{PlayerInteractionManager.processRightClick}): equipping armour keeps a copy in the
+hand, an empty map or glass bottle is not used up, and a single bottle filled with water stays a water bottle.
 
-\begin{deviation}{records cannot be put into a jukebox}
-\java{ItemRecord.onItemUse} has no counterpart in the item classes: a record passes when used on a jukebox, and the
-jukebox's insertion routine in \src{blocks\_containers.c} has no caller. An empty jukebox therefore cannot be filled by
-hand. A jukebox loaded from a save with a record plays and ejects it normally.
-\end{deviation}
 
 \section{Model property overrides}
 
@@ -564,11 +584,11 @@ not register returns NaN, so a predicate naming it never matches, like a null \j
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{compasses in item frames and left-handed players}
-A compass in an item frame always shows angle 0: frames are drawn without a holder, and vanilla's branch that uses
-the frame's own rotation (without wobble) is not reproduced. The \texttt{lefthanded} property of the local player is
-always 0 even with \texttt{mainHand:left}; no vanilla model uses it, so this is visible only with resource packs.
-\end{deviation}
+In an item frame (the frame is the stack's \java{getItemFrame}; renderers pass no entity) the compass points from
+the frame's facing, \java{MathHelper.wrapDegrees}$(180 + 90\,i)$ for horizontal index $i$, without the wobble; a
+dropped compass reads 0. \texttt{lefthanded} is 1 when the holder's main hand is the left one: the Main Hand option
+for the local player, the synced metadata for other players and the mob's own flag for mobs.
+
 
 \section{The enchantment glint}
 
@@ -592,12 +612,13 @@ by $-t/4873/8$ and rotated by $10^\circ$. Worn armour and elytras get the glint 
 passes scaled by 1/3, rotated by $30^\circ - 60^\circ i$ and scrolled by $(\text{age} + \text{partial})
 (0.001 + 0.003 i) \cdot 20$; the armour layer tests the stack's \texttt{ench} or \texttt{StoredEnchantments} list.
 
-\begin{deviation}{glint blending}
+\begin{deviation}{glint blending without OpenGL 1.4}
 Vanilla blends the glint with \texttt{glBlendFunc(GL\_SRC\_COLOR, GL\_ONE)}, which adds the square of the tinted
-texel. OpenGL~1.1 has no \texttt{GL\_SRC\_COLOR} source factor, so the glint is added linearly (\texttt{GL\_ONE,
-GL\_ONE}) with the tint pre-squared and scaled by 0.6, the ratio of the glint texture's mean square to its mean: items
-use $(0.151, 0.038, 0.384)$ for vanilla's $0x8040CC$, armour $(0.087, 0.022, 0.222)$ for $(0.38, 0.19, 0.608)$. The
-average brightness matches; the bright streaks are slightly softer and the dark parts slightly brighter.
+texel, and that is what is drawn on any driver with OpenGL~1.4 or \texttt{GL\_NV\_blend\_square}. OpenGL~1.1 (the
+GDI generic driver, the software renderer) has no \texttt{GL\_SRC\_COLOR} source factor, so there the same sum is drawn
+with \texttt{GL\_ONE, GL\_ONE} from a copy of the glint texture with squared RGB, tinted by the squared colour; it
+differs only where the blurred texture interpolates between two texels (it interpolates the squares). Allowed by
+DESIGN.md: the closest a driver without the blend factor can draw, with no effect on gameplay, saves or servers.
 \end{deviation}
 
 \section{Enchantments}
@@ -751,11 +772,11 @@ modifiers). Maps and written books add theirs from \src{maps.c}. The GUI assembl
 Unbreakable, CanDestroy and CanPlaceOn lists, advanced durability, registry name and tag count) as described in
 Chapter~\ref{ch:gui}.
 
-\begin{deviation}{shears show attack attributes}
-The tooltip's ``When in main hand'' block is generated for every item of the tool kind, and shears are registered in
-that kind. Shears therefore list ``1 Attack Damage'' and ``4 Attack Speed'', which vanilla's \java{ItemShears} (no
-attribute modifiers) does not.
-\end{deviation}
+The attribute block is \java{ItemStack.getTooltip}'s: for each slot (main hand, off hand, feet, legs, chest, head) the
+stack's \java{getAttributeModifiers} in \texttt{HashMultimap} order (so ``Attack Speed'' comes before ``Attack Damage''),
+the item's own weapon modifiers with the player's base value and Sharpness folded into an ``equals'' line, every other
+modifier a blue ``plus'' or red ``take'' line (operations 1 and 2 shown times 100). Shears have no modifiers.
+
 
 \section{Crafting}
 
@@ -809,12 +830,16 @@ lava and milk buckets, a glass bottle for dragon's breath) plus the special case
 grid. Taking the result removes one of every stack and puts the remainders back, merging, or into the inventory or
 onto the ground.
 
-\begin{deviation}{recipe order and limited crafting}
-Vanilla reads the recipe directory with \texttt{Files.walk} over the jar's file system; here the jar's own listing
-order is used. Only recipes whose inputs overlap could resolve differently, and none in the vanilla set do in a way
-that matters. The \texttt{doLimitedCrafting} game rule is stored but not applied: every recipe can be crafted whether
-or not it is unlocked in the recipe book.
-\end{deviation}
+The JSON recipes are registered in the order \java{Files.walk} gives over the jar's \texttt{ZipFileSystem} under
+Java~8, the reverse of the jar's entries; that order is the recipe ids the recipe book and the server's packets use.
+On the server's crafting grids --- the inventory's 2x2 one and the crafting table's alike --- the
+\texttt{doLimitedCrafting} rule withholds the result of a recipe that is not dynamic and not in the player's recipe
+book (\java{Container.slotChangedCraftingGrid}); crafting unlocks exactly the recipe used. The client computes no
+result at all: vanilla's \java{slotChangedCraftingGrid} returns at once on a client's world, and the result slot shows
+what the server's \java{SPacketSetSlot} sends every time the grid changes (a second batch identical to the first is
+sent again). The client therefore never needs to know the game rule, which vanilla's client indeed never learns, and
+single player and a server look the same.
+
 
 \subsection{Dynamic recipes}
 
@@ -848,14 +873,9 @@ remaining durability $r_1 + r_2 + \lfloor 5m/100\rfloor$, capped at full, and no
 
 \paragraph{Tipped arrows (\java{RecipeTippedArrow}).}
 Only in a $3\times3$ grid: a lingering potion in the centre and plain arrows in all eight other cells. Eight tipped
-arrows carry the potion's \texttt{Potion} (omitted for \texttt{empty}) and its \texttt{CustomPotionEffects}.
-
-\begin{deviation}{tipped arrow tags are copied, not re-serialized}
-Vanilla parses the lingering potion's effects and writes them back (\java{PotionEffect.writeCustomPotionEffectToNBT}),
-and resolves the \texttt{Potion} name through the registry, so an unprefixed name gains \texttt{minecraft:} and an
-unknown one is dropped. Here the \texttt{Potion} string and the \texttt{CustomPotionEffects} compounds are copied as
-stored. With potions made by the game the result is identical; hand-edited potions can differ in the saved NBT.
-\end{deviation}
+arrows carry the potion's \texttt{Potion} through \java{PotionType}'s registry (an unprefixed or upper-case name is
+normalised, an unknown one and \texttt{empty} are left out) and its \texttt{CustomPotionEffects} read and written back
+by \java{PotionEffect} (unknown ids dropped, negative amplifiers 0, \texttt{ShowParticles} defaulting to true).
 
 \paragraph{Banner duplication (\java{RecipesBanners.RecipeDuplicatePattern}).}
 Exactly two banners of the same base colour (damage \texttt{\& 15}), one with patterns and one without. The result is
@@ -913,11 +933,10 @@ wooden doors 200, boats 400. The furnace itself (\java{TileEntityFurnace.update}
 when something can smelt, cook progress falling back by 2 per tick when unlit, the wet sponge filling a bucket in the
 fuel slot) runs on the tile entity NBT.
 
-\begin{deviation}{smelting experience is given directly}
-\java{SlotFurnaceOutput.onCrafting} splits the experience into orbs that spawn at the player. Here the same amount,
-computed with vanilla's rounding (fractional parts awarded with the matching probability), is added to the player
-directly, so no orbs appear and no orb pickup sound plays.
-\end{deviation}
+Taking smelted items (\java{SlotFurnaceOutput.onCrafting}) counts \texttt{stat.craftItem} and, on the server, spawns
+the experience as orbs at the player: $\lfloor n x\rfloor$ plus one more with the probability of the fraction (drawn
+from \java{Math.random}) when $x < 1$, $n$ otherwise, split by \java{EntityXPOrb.getXPSplit}.
+
 
 \section{Loot tables}
 
@@ -974,7 +993,8 @@ given seed produces the same items as vanilla; the fishing and igloo tables are 
   from the killer's main hand \\
 \texttt{entity\_properties} & the \texttt{entity} (\texttt{this}, \texttt{killer}, \texttt{killer\_player}) exists and
   every property holds; \texttt{on\_fire} is the only property in 1.12.2 \\
-\texttt{entity\_scores} & not implemented: always fails \\
+\texttt{entity\_scores} & the \texttt{entity} exists and, for every objective named, the objective exists and the
+  entity (a player by name, anything else by UUID) has a score in the range (\java{EntityHasScore}) \\
 \bottomrule
 \end{longtable}
 
@@ -999,19 +1019,18 @@ given seed produces the same items as vanilla; the fishing and igloo tables are 
 \bottomrule
 \end{longtable}
 
-Condition and function names are accepted with or without the \texttt{minecraft:} prefix. The context
+Condition and function names go through \java{ResourceLocation}: with or without the \texttt{minecraft:} prefix, in any case. The context
 (\texttt{LootCtx}) holds the looted entity, the killer, the killer player and the luck; the mob drop, fishing and
 advancement reward callers fill it (Chapter~\ref{ch:entities}). There is no world reference in it; only
 \texttt{entity\_scores} would need one.
 
-\begin{deviation}{malformed loot tables}
 Tables are read from the world's own \texttt{data/loot\_tables/<namespace>/<path>.json} first and then from the
 default resources, one cache per save directory, as \java{LootTableManager} does; a name containing a period is the
-empty table. The SNBT parser for \texttt{set\_nbt} is minimal --- no typed
-arrays such as \texttt{[I;1,2]} --- which covers the two vanilla uses. A malformed table is tolerated rather than
-rejected: an unknown enchantment name is skipped and a pool without \texttt{rolls} rolls once, where vanilla would fail
-to load the table.
-\end{deviation}
+empty table. Each is read by Gson's strict reader (\texttt{json\_parse\_gson}) and checked the way the deserializers
+would throw: missing \texttt{rolls}, a range without \texttt{min} or \texttt{max}, an unknown entry type, item,
+function, condition, property, enchantment, operation, slot or entity target, a bad UUID or SNBT. Such a table loads
+as the empty table, and an empty file falls through to the built-in one, as a null table does. \texttt{set\_nbt} uses
+\java{JsonToNBT} (Chapter~\ref{ch:commands}).
 
 \subsection{Filling containers}
 
@@ -1088,15 +1107,10 @@ and tag. \java{RecipesMapExtending} is a filled map surrounded by eight paper in
 scale 4 and not for explorer maps (those with a mansion or monument marker); the result is a copy tagged
 \texttt{map\_scale\_direction: 1}. When that tag (or \texttt{map\_tracking\_position}) is seen on a map, a new map id
 is allocated with the scale raised by one and the centre recomputed, or with tracking enabled, and the tag is removed
-(\java{ItemMap.onCreated}). Map rendering is in Chapter~\ref{ch:rendering}.
-
-\begin{deviation}{map differences}
-\java{ItemMap.onCreated} runs when a crafted map is taken from the result slot in vanilla; here it runs on the next
-inventory tick, so an extended map moved straight into a chest keeps its \texttt{map\_scale\_direction} tag until a
-player carries it again. Exploration skips chunks that are not loaded, where vanilla's server would load or generate
-them. Item frames holding a map are not tracked, so no green frame markers appear. The local player's marker is keyed
-by the fixed name ``Player''.
-\end{deviation}
+(\java{ItemMap.onCreated}, when the crafted map is taken from the result slot). Exploration reads chunks through
+\java{World.getChunk}, so a server world loads or generates what a map reaches. An item frame holding a map adds the
+green \texttt{frame-<id>} marker and keeps the map updated for every player of the world every tenth tracker update;
+breaking it removes the marker from the map. Map rendering is in Chapter~\ref{ch:rendering}.
 
 \section{Books}
 \label{sec:items-books}
@@ -1115,27 +1129,26 @@ Gson's escaping (including
 the HTML-safe \texttt{\textbackslash u003c}-style escapes). In single-player this is applied to the held stack
 directly; online the packet is sent after updating the local stack.
 
-Opening a written book resolves it once (\java{ItemWrittenBook.resolveContents}): \texttt{resolved} is set and, if the
-tag is valid, a page that is not JSON or is a bare JSON string becomes a text component. \java{RecipeBookCloning}
+Opening a written book resolves it once on the server (\java{ItemWrittenBook.resolveContents}): \texttt{resolved} is
+set and, if the tag is valid, each page is read with \java{fromJsonLenient}, its selectors and scores are evaluated for
+the reader (\java{TextComponentUtils.processComponent}) and it is written back by \java{componentToJson}; a page that
+fails becomes a text component of its raw text. The server then sends the slot and \texttt{MC|BOpen}, which opens the
+screen. A book signed records the player's name. \java{RecipeBookCloning}
 copies a written book with a tag onto $k$ writable books: $k$ written books with the tag and \texttt{generation}
 $+1$, allowed while the original's generation is below 2 (at 2 the recipe matches but gives nothing); the original
 stays in the grid.
 
-\begin{deviation}{book differences}
-Resolving keeps JSON components as written: vanilla parses them, evaluates selectors and scores for the reader, and
-writes them back normalized, so a book with \texttt{selector} or \texttt{score} components shows the raw component
-here. A book signed in single-player records the author ``Player'' rather than the profile name.
-\end{deviation}
-
 \section{Tests}
 
-\src{tests/test\_items.c} (54 checks) covers stack sizes, durability and subtypes of 57 items, enchantability and food
+\src{tests/test\_items.c} (68 checks) covers stack sizes, durability and subtypes of 57 items, enchantability and food
 values, shaped (including mirrored) and shapeless JSON recipes, every dynamic recipe with hand-computed results and
 negative cases, the fishing and igloo loot tables against a reference \texttt{java.util.Random} over 200 and 300 seeds,
 \texttt{enchant\_with\_levels}, \texttt{enchant\_randomly}, the \java{fillInventory} invariants and
-\texttt{loot\_fill\_tile}, and display names, rarity and tooltips against the language file.
-\src{tests/test\_maps.c} (38 checks) covers map colours, exploration updates, map NBT, the empty map, map cloning and
-extending, book cloning and book NBT.
+\texttt{loot\_fill\_tile}, display names, rarity and tooltips against the language file, the tooltip's attribute
+lines, tipped arrow tag normalisation, every built-in loot table through the strict reader and the deserializers'
+checks, and malformed world tables loading as the empty table.
+\src{tests/test\_maps.c} (40 checks) covers map colours, exploration updates, map NBT, the empty map, map cloning and
+extending (with \java{onCreated} when the map is taken), book cloning, book NBT and \java{resolveContents}.
 
 \endgroup
 

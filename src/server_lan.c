@@ -203,7 +203,7 @@ static void share_mouse_down(Screen *s, Game *g, int x, int y, int button) {
 
 static void share_key(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)chr;
-    if (key == KEY_ESCAPE) game_display_screen(g, screen_pause());
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);   /* GuiScreen.keyTyped: GuiShareToLan has no keyTyped of its own */
 }
 
 static void share_close(Screen *s, Game *g) { (void)g; free(s->data); s->data = NULL; }

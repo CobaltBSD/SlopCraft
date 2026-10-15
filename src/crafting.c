@@ -2,6 +2,7 @@
  * extending (maps.c), fireworks, repair, tipped arrows, banner duplicate / add pattern, shield decoration, shulker box
  * colouring), FurnaceRecipes, TileEntityFurnace fuel + ticking. */
 #include "crafting.h"
+#include "mods_reg.h"   /* the Lua mods' brewing, potion types and enchantments */
 #include "assets.h"
 #include "util.h"
 #include "blocks_internal.h"
@@ -11,10 +12,13 @@
 Nbt *tile_get(World *w, int x, int y, int z);
 Nbt *tile_get_or_create(World *w, int x, int y, int z);
 void furnace_set_lit(World *w, int x, int y, int z, int lit);
+void tile_put_back(World *w, int x, int y, int z, Nbt *t);   /* tileentity.c */
 Nbt *nbt_clone(const Nbt *t);
 int  stack_tags_equal(const ItemStack *a, const ItemStack *b);
 /* maps.c: RecipeBookCloning / RecipesMapCloning / RecipesMapExtending (registered before the JSON recipes) */
 int  maps_crafting_match(const ItemStack *grid, int w, int h, ItemStack *out);
+int  potion_is_valid(int potion);                                            /* potion.c: Potion.getPotionById != null */
+const char *potion_type_canonical(const char *name, char *out, size_t n);   /* potion.c: PotionType registry name */
 int  maps_crafting_remaining(const ItemStack *grid, int w, int h, ItemStack *remaining);
 
 #define WILDCARD 32767
@@ -736,18 +740,37 @@ static int sp_tipped_arrow(const ItemStack *grid, int w, int h, ItemStack *out) 
     if (!out) return 1;
     ItemStack r = stack_make(IT_TIPPED_ARROW, 8, 0);
     const Nbt *pt = grid[4].tag;
-    const Nbt *pot = pt ? nbt_get(pt, "Potion") : NULL;
-    const Nbt *eff = pt ? nbt_get(pt, "CustomPotionEffects") : NULL;
-    const char *pname = pot && pot->type == TAG_STRING && pot->str ? pot->str : "minecraft:empty";
-    if (strcmp(pname, "minecraft:empty") && strcmp(pname, "empty")) {  /* PotionUtils.addPotionToItemStack */
+    /* PotionUtils.addPotionToItemStack(getPotionFromItem): the Potion string through PotionType's registry, so
+     * "Swiftness" becomes "minecraft:swiftness" and an unknown name is left out (EMPTY) */
+    char pname[160];
+    potion_type_canonical(pt ? nbt_string(pt, "Potion", NULL) : NULL, pname, sizeof pname);
+    if (strcmp(pname, "minecraft:empty")) {
         r.tag = nbt_new(TAG_COMPOUND, "tag");
         nbt_set_string(r.tag, "Potion", pname);
     }
-    if (eff && eff->type == TAG_LIST && eff->count > 0) {               /* appendEffects(getFullEffectsFromItem) */
-        /* getFullEffectsFromItem only returns the CustomPotionEffects entries; vanilla re-serializes each one
-         * (PotionEffect.writeCustomPotionEffectToNBT), here the compounds are copied as they are. */
-        if (!r.tag) r.tag = nbt_new(TAG_COMPOUND, "tag");
-        nbt_add(r.tag, nbt_clone(eff));
+    /* appendEffects(getFullEffectsFromItem): each CustomPotionEffects compound read by
+     * PotionEffect.readCustomPotionEffectFromNBT (an unknown Id is dropped, a negative Amplifier is 0, ShowParticles
+     * defaults to true) and written back by writeCustomPotionEffectToNBT */
+    const Nbt *eff = pt ? nbt_get(pt, "CustomPotionEffects") : NULL;
+    Nbt *list = NULL;
+    for (int i = 0; eff && eff->type == TAG_LIST && i < eff->count; i++) {
+        const Nbt *c = eff->children[i];
+        if (c->type != TAG_COMPOUND) continue;
+        int id = (int8_t)nbt_int(c, "Id", 0);
+        if (!potion_is_valid(id)) continue;
+        int amp = (int8_t)nbt_int(c, "Amplifier", 0);
+        const Nbt *sp = nbt_get(c, "ShowParticles");
+        if (!list) {
+            if (!r.tag) r.tag = nbt_new(TAG_COMPOUND, "tag");
+            list = nbt_add(r.tag, nbt_new(TAG_LIST, "CustomPotionEffects"));
+            list->list_type = TAG_COMPOUND;
+        }
+        Nbt *o = nbt_add(list, nbt_new(TAG_COMPOUND, NULL));
+        nbt_set_int(o, TAG_BYTE, "Id", (int8_t)id);
+        nbt_set_int(o, TAG_BYTE, "Amplifier", (int8_t)(amp < 0 ? 0 : amp));
+        nbt_set_int(o, TAG_INT, "Duration", (int32_t)nbt_int(c, "Duration", 0));
+        nbt_set_int(o, TAG_BYTE, "Ambient", (int8_t)nbt_int(c, "Ambient", 0) != 0);
+        nbt_set_int(o, TAG_BYTE, "ShowParticles", sp && sp->type == TAG_BYTE ? sp->v.i != 0 : 1);
     }
     *out = r;
     return 1;
@@ -1051,6 +1074,34 @@ float furnace_smelting_xp(const ItemStack *out) {
     return 0.0f;
 }
 
+double java_math_random(void);                                                   /* entity.c */
+Entity *entity_spawn_xp_orb(World *w, double x, double y, double z, int value);   /* mobs_misc.c */
+int xp_orb_split(int value);                                                      /* EntityXPOrb.getXPSplit */
+void stat_add_item(struct Player *p, const char *prefix, int item_id, int amount);   /* stats.c */
+
+/* SlotFurnaceOutput.onCrafting for n items taken: ItemStack.onCrafting's stat.craftItem, then on the server the
+ * smelting experience - floor(n * xp) plus one more with the probability of the fraction (Math.random) when xp < 1,
+ * n when xp >= 1 - as EntityXPOrb.getXPSplit orbs at the player (posY + 0.5, posZ + 0.5) */
+void furnace_output_taken(Entity *player, const ItemStack *out, int n) {
+    if (!player || n <= 0 || stack_empty(out)) return;
+    World *w = player->world;
+    if (!w || w->is_remote) return;
+    if (player->player) stat_add_item(player->player, "stat.craftItem.", out->id, n);
+    float f = furnace_smelting_xp(out);
+    if (f == 0.0f) {
+        n = 0;
+    } else if (f < 1.0f) {
+        int k = floor_i((double)((float)n * f));
+        if (k < (int)ceilf((float)n * f) && java_math_random() < (double)((float)n * f - (float)k)) k++;
+        n = k;
+    }
+    while (n > 0) {
+        int k = xp_orb_split(n);
+        n -= k;
+        entity_spawn_xp_orb(w, player->posX, player->posY + 0.5, player->posZ + 0.5, k);
+    }
+}
+
 static int vanilla_burn_time(const ItemStack *s);
 
 /* TileEntityFurnace.getItemBurnTime: a mod's item answers first (Item.getItemBurnTime, FurnaceFuelBurnTimeEvent),
@@ -1097,9 +1148,11 @@ int brewing_is_ingredient(const ItemStack *s) {
     case 353: case 414: case 377: case 382: case 375: case 378: case 396: case 370: case 376:
     case 331: case 348: case 372: case 289: case 437:
         return 1;
-    case 349: return s->damage == 3;
-    default: return 0;
+    case 349: if (s->damage == 3) return 1; break;
+    default: break;
     }
+    /* Forge's isValidIngredient: what the mods' mixes and BrewingRecipes take (mods_reg.c) */
+    return mods_reg_brew_any() && mods_reg_brew_is_reagent(s);
 }
 
 /* ------------------------------------------------------------------ tile entity item lists */
@@ -1196,7 +1249,7 @@ static void furnace_smelt(ItemStack *items) {
     if (--items[0].count <= 0) stack_free(&items[0]);
 }
 
-static void furnace_update(World *w, int x, int y, int z) {
+void tile_furnace_update(World *w, int x, int y, int z) {
     Nbt *t = tile_get(w, x, y, z);
     if (!t) return;
     int bid = BS_ID(world_get_state(w, x, y, z));
@@ -1244,16 +1297,17 @@ static void furnace_update(World *w, int x, int y, int z) {
         dirty = 1;
         Nbt *saved = nbt_clone(t);
         furnace_set_lit(w, x, y, z, burn > 0);
-        t = tile_get(w, x, y, z);
-        if (!t) {
-            t = tile_get_or_create(w, x, y, z);
-            for (int i = 0; t && i < saved->count; i++) {
-                const char *n = saved->children[i]->name;
-                if (!n || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z") || !strcmp(n, "id")) continue;
-                nbt_add(t, nbt_clone(saved->children[i]));
-            }
+        /* [blocks] BlockFurnace.setState: the TileEntity taken before the block change is validated and put back
+         * with World.setTileEntity, so it keeps all its data (custom name, recipes used) and its place in
+         * World.tickableTileEntities */
+        int nb = BS_ID(world_get_state(w, x, y, z));
+        if (nb == ID_FURNACE || nb == ID_LIT_FURNACE) {
+            tile_put_back(w, x, y, z, saved);
+            t = saved;
+        } else {
+            nbt_free(saved);
+            t = tile_get(w, x, y, z);
         }
-        nbt_free(saved);
     }
     if (t) {
         if (dirty) tile_items_save(w, t, items, 3);
@@ -1266,29 +1320,6 @@ static void furnace_update(World *w, int x, int y, int z) {
         }
     }
     for (int i = 0; i < 3; i++) stack_free(&items[i]);
-}
-
-void tile_furnaces_tick(World *w) {
-    if (!w || !w->chunk_hash) return;
-    int n = 0, cap = 0;
-    int *pos = NULL;
-    for (int i = 0; i < w->chunk_hash_cap; i++) {
-        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
-            Nbt *list = c->tile_entities_nbt;
-            if (!list) continue;
-            for (int k = 0; k < list->count; k++) {
-                const Nbt *t = list->children[k];
-                if (strcmp(nbt_string(t, "id", ""), "minecraft:furnace")) continue;
-                if (n == cap) { cap = cap ? cap * 2 : 16; pos = xrealloc(pos, sizeof(int) * 3 * (size_t)cap); }
-                pos[n * 3] = (int)nbt_int(t, "x", 0);
-                pos[n * 3 + 1] = (int)nbt_int(t, "y", 0);
-                pos[n * 3 + 2] = (int)nbt_int(t, "z", 0);
-                n++;
-            }
-        }
-    }
-    for (int i = 0; i < n; i++) furnace_update(w, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
-    free(pos);
 }
 
 /* ------------------------------------------------------------------ recipe book query API (gui_recipebook.c)
@@ -1320,6 +1351,29 @@ const char *crafting_recipe_name(int index) {
     return g_recipes[index].name ? g_recipes[index].name : "";
 }
 
+/* CraftingManager.REGISTRY.getNameForObject of a crafting_find index: "minecraft:stick" for recipes/stick.json, a
+ * mod's "<mod>:<name>" as stored; 0 for the dynamic recipes (IRecipe.isDynamic) and a front end's own */
+int crafting_recipe_registry_name(int index, char *out, size_t n) {
+    const char *p = crafting_recipe_name(index);
+    if (!p[0]) return 0;
+    size_t l = strlen(p);
+    if (!strncmp(p, "recipes/", 8) && l > 13 && !strcmp(p + l - 5, ".json")) snprintf(out, n, "minecraft:%.*s", (int)(l - 13), p + 8);
+    else snprintf(out, n, "%s", p);
+    return 1;
+}
+
+int adv_player_recipe_unlocked(struct Player *p, const char *recipe);   /* advancements.c: RecipeBook.isUnlocked */
+
+/* Container.slotChangedCraftingGrid on the server: with the doLimitedCrafting rule a recipe that is not dynamic gives
+ * no result unless the player's recipe book has it */
+int crafting_result_allowed(const ItemStack *grid, int w, int h, World *world, struct Player *p) {
+    if (!world || !p || !gamerule_int(world, "doLimitedCrafting", 0)) return 1;
+    char nm[200];
+    int idx = crafting_find(grid, w, h, NULL);
+    if (idx < 0 || !crafting_recipe_registry_name(idx, nm, sizeof nm)) return 1;
+    return adv_player_recipe_unlocked(p, nm);
+}
+
 int crafting_recipe_result(int index, ItemStack *out) {
     crafting_init();
     if (index < 0 || index >= g_recipe_count) { if (out) *out = stack_make(0, 0, 0); return 0; }
@@ -1340,6 +1394,16 @@ int crafting_recipe_ingredient_count(int index) {
     crafting_init();
     if (index < 0 || index >= g_recipe_count) return 0;
     return g_recipes[index].n;
+}
+
+/* gui sweep: the option takes any metadata (RecipeItemHelper packs every sub-item of it, as Forge's
+ * Ingredient.getValidItemStacksPacked does) */
+int crafting_recipe_ingredient_wildcard(int index, int slot, int option) {
+    crafting_init();
+    if (index < 0 || index >= g_recipe_count) return 0;
+    const Recipe *r = &g_recipes[index];
+    if (slot < 0 || slot >= r->n || option < 0 || option >= r->ing[slot].count) return 0;
+    return r->ing[slot].opts[option].data == WILDCARD;
 }
 
 /* the option'th accepted stack of ingredient slot `slot` (Ingredient.getMatchingStacks) */

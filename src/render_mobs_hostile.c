@@ -8,6 +8,7 @@
 #include "blocks_internal.h"
 #include "options.h"
 #include "model.h"
+#include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
 #include <string.h>
 #include <math.h>
 
@@ -746,13 +747,58 @@ static void layer_shulker_head(LivingRenderer *r, Entity *e, float f, float f2, 
     glPopMatrix();
 }
 
+/* RenderShulker.doRender: for the 6 ticks after a teleport (clientSideTeleportInterpolation) the body is drawn moved
+ * back toward getOldAttachPos by ((n - partial) / 6)^2 of the jump (audit: the slide was missing) */
+static void shulker_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
+    int n = ent_int(e, "shulker.tp_interp", 0);
+    if (n > 0 && ent_int(e, "shulker.has_pos", 0)) {
+        double f = (double)((float)n - partial) / 6.0;
+        f *= f;
+        double dx = (double)(ent_int(e, "shulker.ax", 0) - ent_int(e, "shulker.old_x", 0)) * f;
+        double dy = (double)(ent_int(e, "shulker.ay", 0) - ent_int(e, "shulker.old_y", 0)) * f;
+        double dz = (double)(ent_int(e, "shulker.az", 0) - ent_int(e, "shulker.old_z", 0)) * f;
+        rl_do_render(r, e, x - dx, y - dy, z - dz, yaw, partial);
+    } else {
+        rl_do_render(r, e, x, y, z, yaw, partial);
+    }
+}
+
+/* RenderShulker.shouldRender: Render.shouldRender, or while sliding the box between the old and the new block */
+static int shulker_should_render(Entity *e, const Frustum *f, double cx, double cy, double cz) {
+    AABB bb = e->bb;
+    double edge = ((bb.maxX - bb.minX) + (bb.maxY - bb.minY) + (bb.maxZ - bb.minZ)) / 3.0;
+    if (edge != edge) edge = 1.0;
+    double weight = ultra_entity_weight(clampd((double)g_options.render_distance / 8.0, 1.0, 2.5));   /* Entity.renderDistanceWeight (UltraFPS: scaled) */
+    double dx = e->posX - cx, dy = e->posY - cy, dz = e->posZ - cz, d2 = edge * 64.0 * weight;
+    if (dx * dx + dy * dy + dz * dz < d2 * d2) {   /* isInRangeToRender3d, then the camera test (ignoreFrustumCheck off) */
+        bb = aabb_grow(bb, 0.5, 0.5, 0.5);
+        if (edge == 0.0) bb = aabb(e->posX - 2.0, e->posY - 2.0, e->posZ - 2.0, e->posX + 2.0, e->posY + 2.0, e->posZ + 2.0);
+        if (frustum_box_visible(f, (float)(bb.minX - cx), (float)(bb.minY - cy), (float)(bb.minZ - cz),
+                                (float)(bb.maxX - cx), (float)(bb.maxY - cy), (float)(bb.maxZ - cz))) return 1;
+    }
+    if (ent_int(e, "shulker.tp_interp", 0) > 0 && ent_int(e, "shulker.has_pos", 0)) {
+        /* new AxisAlignedBB(old attach pos, attach pos): the box between the two block corners */
+        double ox = ent_int(e, "shulker.old_x", 0), oy = ent_int(e, "shulker.old_y", 0), oz = ent_int(e, "shulker.old_z", 0);
+        double ax = ent_int(e, "shulker.ax", 0), ay = ent_int(e, "shulker.ay", 0), az = ent_int(e, "shulker.az", 0);
+        AABB b = aabb(fmin(ox, ax), fmin(oy, ay), fmin(oz, az), fmax(ox, ax), fmax(oy, ay), fmax(oz, az));
+        if (frustum_box_visible(f, (float)(b.minX - cx), (float)(b.minY - cy), (float)(b.minZ - cz),
+                                (float)(b.maxX - cx), (float)(b.maxY - cy), (float)(b.maxZ - cz))) return 1;
+    }
+    return 0;
+}
+
 static void register_shulker(void) {
     LivingRenderer *r = rl_new(mdl_shulker_new(), 0.0f, NULL);
     r->get_texture = shulker_texture;
     r->apply_rotations = shulker_apply_rotations;
     r->pre_render = shulker_pre_render;
+    r->do_render = shulker_do_render;
     rl_add_layer(r, layer_shulker_head, 0, NULL);
-    reg("minecraft:shulker", r);
+    EntityRenderDef d = {0};
+    d.type = "minecraft:shulker";
+    d.living = r;
+    d.should_render = shulker_should_render;
+    render_register(&d);
 }
 
 /* ================================================================== silverfish / endermite / vex */
@@ -808,16 +854,23 @@ static void illusioner_render_model(LivingRenderer *r, Entity *e, float f, float
 
 static void illusioner_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial) {
     if (!e->invisible) { rl_do_render(r, e, x, y, z, yaw, partial); return; }
-    /* getRenderLocations: the simulation's mirror-image offsets are read as "illusioner.offset<i>_x/_y/_z" (default 0) */
+    /* getRenderLocations(partialTicks): renderLocations[1] while ghostTime is 0, else blended towards [0] by
+     * ((ghostTime - partial) / 3) ^ 0.25 (the simulation's "illusioner.ghost_time" / "old" / "new", default 0) */
     float f3 = (float)e->ticksExisted + partial;
+    int ghost = ent_int(e, "illusioner.ghost_time", 0);
+    double blend = ghost > 0 ? pow((double)(((float)ghost - partial) / 3.0f), 0.25) : 0.0;
     for (int i = 0; i < 4; i++) {
-        char kx[40], ky[40], kz[40];
-        snprintf(kx, sizeof kx, "illusioner.offset%d_x", i);
-        snprintf(ky, sizeof ky, "illusioner.offset%d_y", i);
-        snprintf(kz, sizeof kz, "illusioner.offset%d_z", i);
-        rl_do_render(r, e, x + ent_float(e, kx, 0.0f) + (double)mh_cos((float)i + f3 * 0.5f) * 0.025,
-                     y + ent_float(e, ky, 0.0f) + (double)mh_cos((float)i + f3 * 0.75f) * 0.0125,
-                     z + ent_float(e, kz, 0.0f) + (double)mh_cos((float)i + f3 * 0.7f) * 0.025, yaw, partial);
+        double off[3];
+        for (int a = 0; a < 3; a++) {
+            char ko[40], kn[40];
+            snprintf(ko, sizeof ko, "illusioner.old%d_%c", i, "xyz"[a]);
+            snprintf(kn, sizeof kn, "illusioner.new%d_%c", i, "xyz"[a]);
+            double n = ent_float(e, kn, 0.0f), o = ent_float(e, ko, 0.0f);
+            off[a] = ghost > 0 ? n * (1.0 - blend) + o * blend : n;
+        }
+        rl_do_render(r, e, x + off[0] + (double)mh_cos((float)i + f3 * 0.5f) * 0.025,
+                     y + off[1] + (double)mh_cos((float)i + f3 * 0.75f) * 0.0125,
+                     z + off[2] + (double)mh_cos((float)i + f3 * 0.7f) * 0.025, yaw, partial);
     }
 }
 

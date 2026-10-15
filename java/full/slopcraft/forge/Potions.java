@@ -30,7 +30,7 @@ public final class Potions {
         java.util.List<String> out = new java.util.ArrayList<>();
         for (Potion p : Potion.REGISTRY) {
             net.minecraft.util.ResourceLocation rl = Potion.REGISTRY.getNameForObject(p);
-            if (rl == null || "minecraft".equals(rl.getNamespace())) continue;
+            if (rl == null || "minecraft".equals(rl.getNamespace()) || EngineThings.isProxy(p)) continue;   // a Lua mod's: the engine's
             int id = Potion.getIdFromPotion(p);
             if (id < 0 || id > 255) continue;
             int icon = -1;

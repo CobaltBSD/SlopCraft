@@ -1496,12 +1496,44 @@ static void APIENTRY soft_multi_draw_arrays(GLenum mode, const GLint *first, con
     for (GLsizei i = 0; i < n; i++) glDrawArrays(mode, first[i], count[i]);
 }
 
+/* the GL 1.1 entry points this file implements, by name: a caller that looks GL up by name (the Forge layer's
+ * LWJGL classes, a mod's own GL calls) finds them as it would in a GL library */
+#define GL1(n) {#n, (void *)n}
+static const struct { const char *name; void *fn; } SOFT_GL11[] = {
+    GL1(glAlphaFunc), GL1(glArrayElement), GL1(glBegin), GL1(glBindTexture), GL1(glBlendFunc), GL1(glCallList),
+    GL1(glCallLists), GL1(glClear), GL1(glClearColor), GL1(glClearDepth), GL1(glColor3d), GL1(glColor3f),
+    GL1(glColor3fv), GL1(glColor3ub), GL1(glColor3ubv), GL1(glColor4d), GL1(glColor4f), GL1(glColor4fv),
+    GL1(glColor4ub), GL1(glColor4ubv), GL1(glColorMask), GL1(glColorMaterial), GL1(glColorPointer), GL1(glCullFace),
+    GL1(glDeleteLists), GL1(glDeleteTextures), GL1(glDepthFunc), GL1(glDepthMask), GL1(glDepthRange),
+    GL1(glDisable), GL1(glDisableClientState), GL1(glDrawArrays), GL1(glDrawElements), GL1(glDrawPixels),
+    GL1(glEnable), GL1(glEnableClientState), GL1(glEnd), GL1(glEndList), GL1(glFinish), GL1(glFlush), GL1(glFogf),
+    GL1(glFogfv), GL1(glFogi), GL1(glFogiv), GL1(glFrontFace), GL1(glFrustum), GL1(glGenLists), GL1(glGenTextures),
+    GL1(glGetBooleanv), GL1(glGetDoublev), GL1(glGetError), GL1(glGetFloatv), GL1(glGetIntegerv), GL1(glGetString),
+    GL1(glGetTexImage), GL1(glGetTexLevelParameteriv), GL1(glInterleavedArrays), GL1(glIsEnabled), GL1(glIsList),
+    GL1(glIsTexture), GL1(glLightModelf), GL1(glLightModelfv), GL1(glLightModeli), GL1(glLightf), GL1(glLightfv),
+    GL1(glLineWidth), GL1(glListBase), GL1(glLoadIdentity), GL1(glLoadMatrixd), GL1(glLoadMatrixf),
+    GL1(glMaterialf), GL1(glMaterialfv), GL1(glMatrixMode), GL1(glMultMatrixd), GL1(glMultMatrixf), GL1(glNewList),
+    GL1(glNormal3d), GL1(glNormal3f), GL1(glNormal3fv), GL1(glNormal3i), GL1(glNormalPointer), GL1(glOrtho),
+    GL1(glPixelStorei), GL1(glPixelZoom), GL1(glPolygonOffset), GL1(glPopAttrib), GL1(glPopMatrix),
+    GL1(glPushAttrib), GL1(glPushMatrix), GL1(glRasterPos2i), GL1(glReadPixels), GL1(glRotated), GL1(glRotatef),
+    GL1(glScaled), GL1(glScalef), GL1(glScissor), GL1(glShadeModel), GL1(glTexCoord1f), GL1(glTexCoord2d),
+    GL1(glTexCoord2f), GL1(glTexCoord2fv), GL1(glTexCoord2i), GL1(glTexCoord3f), GL1(glTexCoord4f),
+    GL1(glTexCoordPointer), GL1(glTexEnvf), GL1(glTexEnvfv), GL1(glTexEnvi), GL1(glTexImage2D),
+    GL1(glTexParameterf), GL1(glTexParameterfv), GL1(glTexParameteri), GL1(glTexParameteriv), GL1(glTexSubImage2D),
+    GL1(glTranslated), GL1(glTranslatef), GL1(glVertex2d), GL1(glVertex2f), GL1(glVertex2fv), GL1(glVertex2i),
+    GL1(glVertex2iv), GL1(glVertex3d), GL1(glVertex3dv), GL1(glVertex3f), GL1(glVertex3fv), GL1(glVertex3i),
+    GL1(glVertex4d), GL1(glVertex4f), GL1(glVertexPointer), GL1(glViewport),
+};
+#undef GL1
+
 void *glfb_proc(const char *name) {
     if (!name) return NULL;
     if (!strcmp(name, "glActiveTexture") || !strcmp(name, "glActiveTextureARB")) return (void *)soft_active_texture;
     if (!strcmp(name, "glClientActiveTexture") || !strcmp(name, "glClientActiveTextureARB"))
         return (void *)soft_client_active_texture;
     if (!strcmp(name, "glMultiDrawArrays")) return (void *)soft_multi_draw_arrays;
+    for (size_t i = 0; i < sizeof SOFT_GL11 / sizeof SOFT_GL11[0]; i++)
+        if (!strcmp(name, SOFT_GL11[i].name)) return SOFT_GL11[i].fn;
     return NULL;   /* no vertex buffer objects: the chunk renderer keeps its geometry in client memory */
 }
 

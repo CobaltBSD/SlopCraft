@@ -10,4 +10,10 @@ public class GuiScreenAdvancements extends net.minecraft.client.gui.GuiScreen im
     private final ClientAdvancementManager clientAdvancementManager;
 
     public GuiScreenAdvancements(ClientAdvancementManager manager) { this.clientAdvancementManager = manager; }
+
+    /** [fgmisc] ClientAdvancementManager.IListener's: the tab of that root advancement is the one shown (the engine's
+     *  screen, open or the next time it opens) */
+    public void setSelectedTab(net.minecraft.advancements.Advancement advancement) {
+        if (advancement != null) slopcraft.forge.Fml.advancementTab(advancement.getId().toString());
+    }
 }

@@ -21,12 +21,12 @@
  *
  * NBTTagCompound is a java.util.HashMap: the Features compound, and every compound in the file, is written in HashMap
  * iteration order of its keys (String.hashCode buckets, insertion order within a bucket, table growth replayed from the
- * insertion history), and a reloaded Features compound is walked in that order when the starts are put back into the
- * structure map, as initializeStructureData does. Residual difference: a bucket that turns into a red-black tree bin
- * (9 or more keys colliding in one bucket of a table of 64 or more) keeps list order here. */
+ * insertion history, and a bucket of 9 or more keys in a table of 64 or more ordered as Java 8's red-black tree bin
+ * orders it), and a reloaded Features compound is walked in that order when the starts are put back into the
+ * structure map, as initializeStructureData does. */
 
 /* ================================================================== java.util.HashMap iteration order */
-/* java_string_hash / java_hashmap_order live in nbt.c (NBTTagCompound writes every compound in this order) */
+/* java_string_hash / java_hashmap_order(_keys) live in nbt.c (NBTTagCompound writes every compound in this order) */
 #define jstr_hash java_string_hash
 #define jhm_order java_hashmap_order
 /* NBTTagCompound.write order: reorders every compound in the tree (children taken as the insertion order) */
@@ -37,9 +37,11 @@ static void nbt_java_order(Nbt *t) {
         int32_t *h = xmalloc(sizeof(int32_t) * (size_t)n);
         int *perm = xmalloc(sizeof(int) * (size_t)n);
         Nbt **old = xmalloc(sizeof(Nbt *) * (size_t)n);
-        for (int i = 0; i < n; i++) { h[i] = jstr_hash(t->children[i]->name); old[i] = t->children[i]; }
-        jhm_order(h, n, perm);
+        const char **names = xmalloc(sizeof(char *) * (size_t)n);
+        for (int i = 0; i < n; i++) { h[i] = jstr_hash(t->children[i]->name); old[i] = t->children[i]; names[i] = old[i]->name; }
+        java_hashmap_order_keys(h, names, n, perm);
         for (int i = 0; i < n; i++) t->children[i] = old[perm[i]];
+        free(names);
         free(old);
         free(perm);
         free(h);
@@ -670,8 +672,10 @@ static void sd_init(SCtx *c) {
     if (d->n == 0) return;
     int32_t *h = xmalloc(sizeof(int32_t) * (size_t)d->n);
     int *perm = xmalloc(sizeof(int) * (size_t)d->n);
-    for (int i = 0; i < d->n; i++) h[i] = jstr_hash(d->e[i].key);
-    jhm_order(h, d->n, perm);
+    const char **keys = xmalloc(sizeof(char *) * (size_t)d->n);
+    for (int i = 0; i < d->n; i++) { h[i] = jstr_hash(d->e[i].key); keys[i] = d->e[i].key; }
+    java_hashmap_order_keys(h, keys, d->n, perm);
+    free(keys);
     for (int i = 0; i < d->n; i++) {
         const Nbt *t = d->e[perm[i]].raw;
         if (!t || t->type != TAG_COMPOUND || !nbt_get(t, "ChunkX") || !nbt_get(t, "ChunkZ")) continue;

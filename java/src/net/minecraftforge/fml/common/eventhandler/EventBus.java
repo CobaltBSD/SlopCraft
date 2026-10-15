@@ -145,6 +145,9 @@ public class EventBus implements IEventExceptionHandler {
             }
             ModContainer prev = Loader.instance().activeModContainer();
             if (l.owner != null) Loader.instance().setActiveModContainer(l.owner);
+            // FML's bus gives an IContextSetter event the listener's mod (RegistryEvent.MissingMappings.getMappings
+            // filters by it) [fgmisc]
+            if (l.owner != null && event instanceof IContextSetter) ((IContextSetter) event).setModContainer(l.owner);
             try {
                 if (l.direct != null) l.direct.invoke(event);
                 else l.method.invoke(l.target, event);

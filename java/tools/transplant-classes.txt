@@ -10,6 +10,9 @@ net/minecraft/client/entity/AbstractClientPlayer
 # "stubs <class>": a view the engine runs - only its stubs get vanilla's bodies, and ShimGen gives it none of
 # vanilla's overrides of its hand-written superclasses' members
 stubs net/minecraft/entity/item/EntityBoat
+# the player's inventory: its lists are views of the engine player's slots, so vanilla's bodies of the rest
+# (getFirstEmptyStack, storeItemStack, damageArmor, writeToNBT / readFromNBT, ...) work over the engine's items
+stubs net/minecraft/entity/player/InventoryPlayer
 stubs net/minecraft/entity/passive/EntityVillager
 stubs net/minecraft/client/gui/Gui
 stubs net/minecraft/client/gui/GuiScreen
@@ -20,8 +23,8 @@ stubs net/minecraft/client/renderer/GlStateManager
 stubs net/minecraft/client/renderer/entity/RenderWolf
 stubs net/minecraft/client/shader/Framebuffer
 stubs net/minecraft/client/renderer/RenderGlobal drawSelectionBoundingBox drawBoundingBox renderFilledBox addChainedFilledBoxVertices
-stubs net/minecraft/world/chunk/storage/AnvilChunkLoader readWorldEntity readWorldEntityPos spawnEntity readChunkEntity createEntityFromNBT
-stubs net/minecraft/world/World getCurrentMoonPhaseFactorBody getSunBrightnessFactor getSunBrightnessBody checkBlockCollision isFlammableWithin extinguishFire isMaterialInBB isAnyPlayerWithinRangeAt
+stubs net/minecraft/world/chunk/storage/AnvilChunkLoader readWorldEntity readWorldEntityPos spawnEntity readChunkEntity createEntityFromNBT isChunkGeneratedAt chunkExists loadChunk__Async checkedReadChunkFromNBT__Async checkedReadChunkFromNBT
+stubs net/minecraft/world/World getCurrentMoonPhaseFactorBody getSunBrightnessFactor getSunBrightnessBody checkBlockCollision isFlammableWithin extinguishFire isMaterialInBB isAnyPlayerWithinRangeAt getLightFromNeighborsFor getBlockLightOpacity getChunksLowestHorizon isSpawnChunk sendPacketToServer
 stubs net/minecraft/client/gui/FontRenderer wrapFormattedStringToWidth getFormatFromString setColor enableAlpha getResource sizeStringToWidth
 stubs net/minecraft/client/renderer/entity/RenderPlayer
 stubs net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
@@ -30,3 +33,10 @@ stubs net/minecraft/client/gui/inventory/GuiInventory drawEntityOnScreen
 net/minecraft/client/gui/GuiButton
 net/minecraft/client/gui/GuiTextField
 net/minecraft/client/gui/inventory/GuiContainer
+# [fgmisc] a mod's inventory screen over vanilla's InventoryEffectRenderer (Baubles' expanded inventory): the potion
+# shift of the screen and its effects drawn, vanilla's over the bridged drawing; the first-person item a mod draws
+# itself (vanilla's transforms, then the engine's model of the item: renderItemSide); a mod's own carrying of an
+# entity to another world (the Aether's mounts): vanilla's placing over the engine's spawnEntity there
+stubs net/minecraft/client/renderer/InventoryEffectRenderer
+stubs net/minecraft/client/renderer/ItemRenderer renderItemInFirstPerson
+stubs net/minecraft/server/management/PlayerList transferEntityToWorld

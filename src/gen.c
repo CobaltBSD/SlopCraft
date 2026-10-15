@@ -13,6 +13,7 @@ void section_recalc_refs(ChunkSection *s);
 /* entity.h hooks (declared here so the generator does not depend on the entity headers) */
 struct Entity *entity_spawn_structure_mob(World *w, const char *name, double x, double y, double z, int profession);
 struct Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world);
+int entity_spawn_template(World *w, const Nbt *tag, float yaw);
 
 /* ------------------------------------------------------------------ creation */
 /* Everything the generator initialises lazily, forced now, on the thread that creates the generator. A worker must
@@ -62,8 +63,10 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
     /* A mod dimension (mods.h) picks one of the generators below rather than bringing one of its own, the way a
      * Forge WorldProvider names a ChunkGenerator rather than writing one. Its own generatorOptions replace the
      * world's for the flat generator, which is how a mod gets a layer stack of its own. */
+    int single = -1;      /* a mod dimension's overworld generator over one biome (BiomeProviderSingle) */
     if (dimension >= MOD_DIM_ID_FIRST && g_mods_dimension_by_id_hook) {
         const ModDimensionDef *md = g_mods_dimension_by_id_hook(dimension);
+        if (md && md->generator == MOD_GEN_OVERWORLD && md->biome > 0) single = md->biome;
         if (md) {
             switch (md->generator) {
             case MOD_GEN_NETHER: dimension = -1; break;
@@ -109,6 +112,7 @@ ChunkGenerator *gen_create(const char *generator_name, const char *options, int6
         g->layers = layers_create(seed, g->world_type, have ? bs.biomeSize : 4, have ? bs.riverSize : 4, have ? bs.fixedBiome : -1);
         overworld_init(g);
         structs_init(g);
+        if (single >= 0) g->single_biome = single;
     }
     return g;
 }
@@ -545,6 +549,15 @@ void gen_recreate_structures(ChunkGenerator *g, struct World *w, int cx, int cz)
     structs_generate(g, w, cx, cz, NULL);
 }
 
+/* gen.h: before each of the populates below when none is in progress around it */
+void (*g_gen_between_populates_hook)(void);
+
+static void populate_step(ChunkGenerator *g, World *w, Chunk *c) {
+    if (g_gen_between_populates_hook && g_populating_depth == 0 && g_populate_deferred_count == 0 && !c->terrain_populated)
+        g_gen_between_populates_hook();
+    populate_chunk(g, w, c);
+}
+
 void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {
     Chunk *self = world_get_chunk_if_loaded(w, cx, cz);
     if (!self) return;
@@ -552,12 +565,12 @@ void gen_populate_around(ChunkGenerator *g, struct World *w, int cx, int cz) {
     Chunk *east = world_get_chunk_if_loaded(w, cx + 1, cz);
     Chunk *south = world_get_chunk_if_loaded(w, cx, cz + 1);
     Chunk *west = world_get_chunk_if_loaded(w, cx - 1, cz);
-    if (east && south && world_get_chunk_if_loaded(w, cx + 1, cz + 1)) populate_chunk(g, w, self);
-    if (west && south && world_get_chunk_if_loaded(w, cx - 1, cz + 1)) populate_chunk(g, w, west);
-    if (north && east && world_get_chunk_if_loaded(w, cx + 1, cz - 1)) populate_chunk(g, w, north);
+    if (east && south && world_get_chunk_if_loaded(w, cx + 1, cz + 1)) populate_step(g, w, self);
+    if (west && south && world_get_chunk_if_loaded(w, cx - 1, cz + 1)) populate_step(g, w, west);
+    if (north && east && world_get_chunk_if_loaded(w, cx + 1, cz - 1)) populate_step(g, w, north);
     if (north && west) {
         Chunk *nw = world_get_chunk_if_loaded(w, cx - 1, cz - 1);
-        if (nw) populate_chunk(g, w, nw);
+        if (nw) populate_step(g, w, nw);
     }
 }
 
@@ -587,14 +600,17 @@ void gen_find_spawn(ChunkGenerator *g, struct World *w, int *ox, int *oy, int *o
         g->spawn_x = 0; g->spawn_y = g->sea_level + 1; g->spawn_z = 0;
         return;
     }
-    static const int allowed[] = {BIOME_FOREST, BIOME_PLAINS, BIOME_TAIGA, BIOME_TAIGA_HILLS, BIOME_FOREST_HILLS, BIOME_JUNGLE, BIOME_JUNGLE_HILLS};
+    /* BiomeProvider.allowedBiomes: forest, plains, taiga, taiga hills, forest hills, jungle, jungle hills, with
+     * BiomeManager.addSpawnBiome / removeSpawnBiome's changes */
+    int allowed[128];
+    int nallowed = biome_manager_spawn_list(allowed, 128);
     JRandom rand;
     jr_seed(&rand, g->seed);
     int x = 8, z = 8, found = 0;
     int avg = g->kind == GEN_FLAT ? 4 : g->sea_level + 1;
     if (g->single_biome >= 0) {
         int ok = 0;
-        for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) if (allowed[i] == g->single_biome) ok = 1;
+        for (int i = 0; i < nallowed; i++) if (allowed[i] == g->single_biome) ok = 1;
         if (ok) {
             x = 0 - 256 + gr_int(&rand, 513);
             z = 0 - 256 + gr_int(&rand, 513);
@@ -610,7 +626,7 @@ void gen_find_spawn(ChunkGenerator *g, struct World *w, int *ox, int *oy, int *o
         for (int i = 0; i < wd * ht; i++) {
             int bx = (x0 + i % wd) << 2, bz = (z0 + i / wd) << 2;
             int ok = 0;
-            for (size_t k = 0; k < sizeof allowed / sizeof allowed[0]; k++) if (allowed[k] == arr[i]) ok = 1;
+            for (int k = 0; k < nallowed; k++) if (allowed[k] == arr[i]) ok = 1;
             if (!ok) continue;
             if (found && gr_int(&rand, n + 1) != 0) continue;
             x = bx;
@@ -716,6 +732,7 @@ void gw_set_tile_nbt(World *w, int x, int y, int z, const Nbt *data) {
     for (int i = 0; i < l->count; i++) {
         Nbt *o = l->children[i];
         if (nbt_int(o, "x", 0) == x && nbt_int(o, "y", -1) == y && nbt_int(o, "z", 0) == z) {
+            t->v.i = o->v.i;   /* [blocks] the same TileEntity read from the data: it keeps its tick order */
             nbt_free(o);
             l->children[i] = t;
             c->is_modified = 1;
@@ -740,10 +757,12 @@ void gw_set_loot_table(World *w, int x, int y, int z, const char *table, int64_t
 }
 
 /* MobSpawnerBaseLogic.setEntityId(name) on a freshly generated spawner: SpawnData {id:name}, everything else default. */
+void tile_spawner_mark_new(Nbt *t);   /* tileentity.c: [adv] its potentialSpawns is empty until it is read from NBT */
 void gw_set_spawner_entity(World *w, int x, int y, int z, const char *entity) {
     if (gw_id(w, x, y, z) != B_MOB_SPAWNER) return;
     Nbt *t = gw_tile(w, x, y, z, "minecraft:mob_spawner");
     if (!t) return;
+    tile_spawner_mark_new(t);
     /* [blocks] the new TileEntityMobSpawner's writeToNBT: spawnDelay 20 and the constructor's defaults (a spawner read
      * without Delay would start at 0), SpawnPotentials = [spawnData with weight 1] */
     nbt_set_int(t, TAG_SHORT, "Delay", 20);
@@ -774,6 +793,13 @@ void gw_spawn_structure_mob(World *w, const char *name, double x, double y, doub
  * built as their save-file compound and loaded like AnvilChunkLoader.readWorldEntity. Takes ownership of tag. */
 void gw_spawn_entity_nbt(World *w, Nbt *tag) {
     entity_create_from_nbt(w, tag, 1);
+    nbt_free(tag);
+}
+
+/* Template.addEntitiesToWorld: the template's compound (Pos, UUID and, for a hanging entity, TileX/Y/Z and Facing
+ * already transformed), created without passengers, then given the transformed yaw. Takes ownership of tag. */
+void gw_spawn_template_entity(World *w, Nbt *tag, float yaw) {
+    entity_spawn_template(w, tag, yaw);
     nbt_free(tag);
 }
 
@@ -818,6 +844,7 @@ int gw_light_block(World *w, int x, int y, int z) { return world_get_light_for(w
 int gw_light_sky(World *w, int x, int y, int z) { return world_get_light_for(w, LIGHT_SKY, x, y, z); }
 
 void (*gw_notify_neighbors_fn)(World *w, int x, int y, int z, int block_id);
+void (*gw_tile_mark_dirty_fn)(World *w, int x, int y, int z);
 void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRandom *rand);
 
 /* World.getLight(pos), which BlockMushroom.canBlockStay asks: Chunk.getLightSubtracted(pos, 0) of the chunk, loaded

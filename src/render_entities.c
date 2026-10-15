@@ -5,6 +5,7 @@
 #include "game.h"
 #include "gui.h"
 #include "render.h"
+#include "render_gl.h"
 #include "mods.h"
 #include "render_world.h"
 #include "textures.h"
@@ -16,6 +17,7 @@
 #include "options.h"
 #include "render_mobs.h"
 #include "model_entity_hostile.h"
+#include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,18 +51,10 @@ static void standard_item_lighting(int on) {
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
 }
 
-static float light_brightness(World *w, double x, double y, double z) {
-    int packed = world_get_combined_light(w, floor_i(x), floor_i(y), floor_i(z), 0);
-    uint32_t c = rw_lightmap_argb(packed);
-    return (float)(((c >> 16 & 255) + (c >> 8 & 255) + (c & 255)) / 3) / 255.0f;
-}
-
-/* ItemRenderer.setLightmap: the lightmap at the eye position is a colour, not a grey level */
+/* ItemRenderer.setLightmap: the lightmap at the eye position is a colour, not a grey level (white while the lightmap
+ * unit is active, which then gets the coordinates instead) */
 static void light_rgb(World *w, double x, double y, double z, float *rgb) {
-    uint32_t c = rw_lightmap_argb(world_get_combined_light(w, floor_i(x), floor_i(y), floor_i(z), 0));
-    rgb[0] = (float)(c >> 16 & 255) / 255.0f;
-    rgb[1] = (float)(c >> 8 & 255) / 255.0f;
-    rgb[2] = (float)(c & 255) / 255.0f;
+    rm_light_rgb_at(w, floor_i(x), floor_i(y), floor_i(z), rgb);
 }
 
 static void apply_display(const BakedModel *m, int slot, int left) {
@@ -82,7 +76,7 @@ void render_item_glint(const BakedModel *m);
 /* RenderItem.isThereOneNegativeScale */
 static int one_negative_scale(const float *d) { return (d[6] < 0.0f) ^ (d[7] < 0.0f) ^ (d[8] < 0.0f); }
 
-static void render_item_model_side(const ItemStack *st, Entity *holder, World *w, int slot, float bright, int left) {
+static void render_item_model_side(const ItemStack *st, Entity *holder, World *w, int slot, const float *light, int left) {
     const BakedModel *m = item_model_for(st, holder, w);
     if (!m) return;
     /* ItemCameraTransforms.getTransform: the left hand has entries of its own, parsed from the model with a fall
@@ -104,15 +98,15 @@ static void render_item_model_side(const ItemStack *st, Entity *holder, World *w
         render_item_stack_builtin(st, slot);
         glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
     } else {
-        blockrender_item_model(m, st->id, st->damage, bright);
+        blockrender_item_model_rgb(m, st->id, st->damage, light);
         if (item_has_effect(st)) render_item_glint(m);
     }
     if (flip) glCullFace(GL_BACK);
     glPopMatrix();
 }
 
-static void render_item_model(const ItemStack *st, Entity *holder, World *w, int slot, float bright) {
-    render_item_model_side(st, holder, w, slot, bright, 0);
+static void render_item_model(const ItemStack *st, Entity *holder, World *w, int slot, const float *light) {
+    render_item_model_side(st, holder, w, slot, light, 0);
 }
 
 int  item_use_action(const ItemStack *s);        /* item.c: 0 none 1 eat 2 drink 3 block 4 bow */
@@ -167,10 +161,11 @@ static void render_held_item_first_person(Game *g, Player *p, float partial, int
         glRotatef(n * -45.0f, 0.0f, 1.0f, 0.0f);
     }
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-    float bright = light_brightness(g->world, e->posX, e->posY + e->eyeHeight, e->posZ);
+    float light[3];
+    light_rgb(g->world, e->posX, e->posY + e->eyeHeight, e->posZ, light);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    render_item_model_side(st, e, e->world, 4, bright, !right);
+    render_item_model_side(st, e, e->world, 4, light, !right);
     glDisable(GL_BLEND);
     glPopMatrix();
 }
@@ -178,7 +173,6 @@ static void render_held_item_first_person(Game *g, Player *p, float partial, int
 /* ------------------------------------------------------------------ RenderEntityItem / RenderFallingBlock /
  * RenderTNTPrimed, registered with the RenderManager (render_mobs.c) so they are drawn in entity-list order with the
  * other entities, get their shadows (0.15 / 0.5 / 0.5) and can be drawn by ParticleItemPickup */
-static float rm_grey(void) { return (g_rm.light[0] + g_rm.light[1] + g_rm.light[2]) / 3.0f; }
 
 /* RenderEntityItem.doRender */
 static void item_entity_render(Entity *e, double x, double y, double z, float yaw, float partial) {
@@ -199,13 +193,13 @@ static void item_entity_render(Entity *e, double x, double y, double z, float ya
     glTranslatef((float)x, (float)y + bob + 0.25f * ground_y, (float)z);
     glRotatef((age / 20.0f + e->hoverStart) * 57.295776f, 0, 1, 0);
     int copies = e->item.count > 48 ? 5 : e->item.count > 32 ? 4 : e->item.count > 16 ? 3 : e->item.count > 1 ? 2 : 1;
+    if (g_ultrafps && g_ultra.item_lod) copies = 1;   /* UltraFPS "Dropped Items: Fast": one model for any stack */
     /* random seeded with item id + metadata (187 for an empty stack) */
     JRandom r;
     jr_seed(&r, stack_empty(&e->item) ? 187 : (int64_t)(e->item.id + e->item.damage));
     float gz = m->has_display[1] ? m->display[1][8] : 1.0f;
     /* flat items: the copies are spread 0.09375 * ground scale apart along z, centred on the entity */
     if (!m->gui_3d) glTranslatef(0.0f, 0.0f, -0.09375f * (float)(copies - 1) * 0.5f * gz);
-    float bright = rm_grey();
     for (int k = 0; k < copies; k++) {
         glPushMatrix();
         if (k > 0) {
@@ -220,7 +214,7 @@ static void item_entity_render(Entity *e, double x, double y, double z, float ya
                 glTranslatef(tx, ty, 0.0f);
             }
         }
-        render_item_model(&e->item, NULL, w, 1, bright);
+        render_item_model(&e->item, NULL, w, 1, g_rm.light);
         glPopMatrix();
         if (!m->gui_3d) glTranslatef(0.0f, 0.0f, 0.09375f * gz);
     }
@@ -314,10 +308,12 @@ void render_entities(World *w, Player *p, float partial, const Frustum *f) {
  * entity (a detached copy) at camera-relative x/y/z, lit by the particle's brightness; standard item lighting stays on
  * afterwards like vanilla leaves it */
 void render_particle_entity(Entity *e, double x, double y, double z, float yaw, float partial, int packed_light, int shadow) {
+    rm_lightmap_begin();   /* renderLitParticles runs inside enableLightmap; the coordinates are the particle's */
     rm_set_light_packed(packed_light);
     glEnable(GL_LIGHTING);
     rm_render_entity(e, x, y, z, yaw, partial, shadow);
     g_rm.overlay_active = 0;
+    rm_lightmap_end();
 }
 
 /* ParticleMobAppearance.renderParticle: a ghost elder guardian (spikes in) in front of the camera, fading in and out
@@ -369,38 +365,17 @@ static void render_arm(Game *g, Player *p, float equip, float swing) {
     float f8 = mh_sin(swing * swing * (float)M_PI), f9 = mh_sin(sq * (float)M_PI);
     glRotatef(s * f9 * 70.0f, 0.0f, 1.0f, 0.0f);
     glRotatef(s * f8 * -20.0f, 0.0f, 0.0f, 1.0f);
-    tex_bind("textures/entity/steve.png");
     glTranslatef(s * -1.0f, 3.6f, 3.5f);
     glRotatef(s * 120.0f, 0.0f, 0.0f, 1.0f);
     glRotatef(200.0f, 1.0f, 0.0f, 0.0f);
     glRotatef(s * -135.0f, 0.0f, 1.0f, 0.0f);
     glTranslatef(s * 5.6f, 0.0f, 0.0f);
     glDisable(GL_CULL_FACE);
-    /* ModelPlayer.bipedRightArm: box (-3,-2,-2) size 4x12x4 at rotation point (-5,2,0), texture offset (40,16), scale 1/16 */
-    glScalef(0.0625f, 0.0625f, 0.0625f);
-    glTranslatef(s * -5.0f, 2.0f, 0.0f);
-    glRotatef(0.1f * 57.295776f * s, 0, 0, 1);   /* ModelBiped arm zangle 0.1 */
-    float x0 = s > 0 ? -3.0f : -1.0f, y0 = -2.0f, z0 = -2.0f, x1 = x0 + 4, y1 = y0 + 12, z1 = z0 + 4;
-    float tu = 40.0f, tv = 16.0f;
-    if (s < 0) { tu = 32.0f; tv = 48.0f; }
-    const float k = 1.0f / 64.0f;
+    /* the skin is bound and RenderPlayer.renderRightArm / renderLeftArm draws the arm and its sleeve, with the slim
+     * arms of an Alex-type skin */
     float rgb[3];
     light_rgb(g->world, p->e.posX, p->e.posY + p->e.eyeHeight, p->e.posZ, rgb);
-    glColor4f(rgb[0], rgb[1], rgb[2], 1.0f);
-    glBegin(GL_QUADS);
-    /* ModelBox faces with the ModelRenderer texture layout (dx=4, dy=12, dz=4). TexturedQuad.draw emits a normal
-     * per quad; without them GL lighting (still on from standard_item_lighting) shades all six faces from whatever
-     * normal the world pass left behind, which floors the arm at the 0.4 light model ambient. */
-    float dx = 4, dy = 12, dz = 4;
-    #define V(u, v, x, y, z) glTexCoord2f((u) * k, (v) * k), glVertex3f(x, y, z)
-    /* east (+x) */ glNormal3f(1, 0, 0);  V(tu + dz + dx + dz, tv + dz, x1, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z1); V(tu + dz + dx, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z0);
-    /* west */      glNormal3f(-1, 0, 0); V(tu + dz, tv + dz, x0, y0, z1); V(tu, tv + dz, x0, y0, z0); V(tu, tv + dz + dy, x0, y1, z0); V(tu + dz, tv + dz + dy, x0, y1, z1);
-    /* down (y0) */ glNormal3f(0, -1, 0); V(tu + dz + dx, tv, x1, y0, z1); V(tu + dz, tv, x0, y0, z1); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z0);
-    /* up (y1) */   glNormal3f(0, 1, 0);  V(tu + dz + dx + dx, tv + dz, x1, y1, z0); V(tu + dz + dx, tv + dz, x0, y1, z0); V(tu + dz + dx, tv, x0, y1, z1); V(tu + dz + dx + dx, tv, x1, y1, z1);
-    /* north */     glNormal3f(0, 0, -1); V(tu + dz + dx, tv + dz, x1, y0, z0); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz, tv + dz + dy, x0, y1, z0); V(tu + dz + dx, tv + dz + dy, x1, y1, z0);
-    /* south */     glNormal3f(0, 0, 1);  V(tu + dz + dx + dz + dx, tv + dz, x0, y0, z1); V(tu + dz + dx + dz, tv + dz, x1, y0, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz + dx, tv + dz + dy, x0, y1, z1);
-    #undef V
-    glEnd();
+    render_player_first_person_arm(p, s > 0.0f, rgb);
     glEnable(GL_CULL_FACE);
     glColor4f(1, 1, 1, 1);
 }
@@ -492,7 +467,23 @@ static void render_overlays(Game *g, float partial) {
 
 void render_hand(Game *g, float partial) {
     Player *p = g->player;
-    if (!p || g_options.third_person_view != 0 || p->sleeping) return;
+    if (!p) return;
+    int first = g_options.third_person_view == 0 && !p->sleeping;
+    if (!first) {
+        /* EntityRenderer.renderHand posts Forge's RenderHandEvent whatever the view; with no hand to draw it is all
+         * that happens (what a handler draws, in the hand's projection) */
+        if (!g_rm_hand_hook) return;
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        float fov = rw_fov(g->world, p, partial, 0);
+        double zn = 0.05, zf = g_options.render_distance * 16 * 2.0, top = zn * tan(fov * M_PI / 360.0);
+        double aspect = (double)g->display_width / (double)(g->display_height ? g->display_height : 1);
+        glFrustum(-top * aspect, top * aspect, -top, top, zn, zf);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL);
+        return;
+    }
     if (g_options.hide_gui || p->game_type == 3) {   /* no hand or item, but EntityRenderer.renderHand still draws the overlays */
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
@@ -503,6 +494,7 @@ void render_hand(Game *g, float partial) {
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glEnable(GL_DEPTH_TEST);
+        if (g_rm_hand_hook) g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL);
         render_overlays(g, partial);
         return;
     }
@@ -529,6 +521,13 @@ void render_hand(Game *g, float partial) {
         glRotatef(fabsf(mh_cos(walked * (float)M_PI - 0.2f) * cyaw) * 5.0f, 1.0f, 0.0f, 0.0f);
         glRotatef(cp, 1.0f, 0.0f, 0.0f);
     }
+    /* ForgeHooksClient.renderFirstPersonHand: RenderHandEvent, which a handler cancels to draw the hand itself */
+    if (g_rm_hand_hook && g_rm_hand_hook(-1, partial, 0.0f, 0.0f, 0.0f, NULL)) {
+        glPopMatrix();
+        glColor4f(1, 1, 1, 1);
+        render_overlays(g, partial);
+        return;
+    }
     /* ItemRenderer.renderItemInFirstPerson: rotateArm + lighting */
     float pitch = e->prevRotationPitch + (e->rotationPitch - e->prevRotationPitch) * partial;
     float yaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * partial;
@@ -546,6 +545,7 @@ void render_hand(Game *g, float partial) {
     float equip = 1.0f - (p->prev_equipped_progress + (p->equipped_progress - p->prev_equipped_progress) * partial);
     glEnable(GL_NORMALIZE);
     glEnable(GL_DEPTH_TEST);
+    rm_lightmap_begin();   /* EntityRenderer.renderHand: enableLightmap around renderItemInFirstPerson */
     ItemStack *held = player_held(p);
     /* renderItemInFirstPerson(partial): a bow being drawn hides the other hand */
     int draw_main = 1, draw_off = 1;
@@ -555,6 +555,10 @@ void render_hand(Game *g, float partial) {
         if (item_use_action(active) == 4) { draw_main = ah == 0; draw_off = !draw_main; }
     }
     int swing_hand = e->swinging_hand;
+    /* ForgeHooksClient.renderSpecificFirstPersonHand: RenderSpecificHandEvent for each hand that is drawn, which a
+     * handler cancels to draw that hand's item itself */
+    if (draw_main && g_rm_hand_hook && g_rm_hand_hook(0, partial, pitch, swing_hand == 0 ? swing : 0.0f, equip, held)) draw_main = 0;
+    if (draw_off && g_rm_hand_hook && g_rm_hand_hook(1, partial, pitch, swing_hand == 1 ? swing : 0.0f, 0.0f, &p->offhand)) draw_off = 0;
     if (draw_main) {
         float s = swing_hand == 0 ? swing : 0.0f;
         glPushMatrix();
@@ -574,6 +578,7 @@ void render_hand(Game *g, float partial) {
             render_held_item_first_person(g, p, partial, 1, s, &p->offhand, 0.0f);
         }
     }
+    rm_lightmap_end();
     standard_item_lighting(0);
     glDisable(GL_NORMALIZE);
     glPopMatrix();
@@ -832,9 +837,12 @@ void render_weather(Game *g, float partial) {
     World *w = g->world;
     /* EntityRenderer.renderRainSnow: WorldProvider.getWeatherRenderer, when there is one, draws instead */
     if (mods_sky_render(w->dimension, MOD_SKY_WEATHER, partial)) return;
-    if (w->dimension != 0) return;   /* only the overworld updates rain strength (provider.hasSkyLight) */
+    /* no dimension test: renderRainSnow draws wherever the client world's rain strength is above 0 and the biome
+     * rains or snows - in the Nether and the End neither ever holds (World.updateWeather needs provider.hasSkyLight,
+     * and Hell and Sky have rain disabled), and a mod's dimension rains like vanilla would draw it */
     static int64_t last_tick = -1;
     if (g->player && g->ticks != last_tick) { last_tick = g->ticks; add_rain_particles(g); }
+    if (!UF_ON(weather)) return;   /* UltraFPS "Weather: OFF": no rain or snow drawn; the splashes and the sound stay */
     float rain = w->prev_rain_strength + (w->rain_strength - w->prev_rain_strength) * partial;
     if (rain <= 0.0f) return;
     static float xc[1024], yc[1024];
@@ -882,20 +890,20 @@ void render_weather(Game *g, float partial) {
             float t = gen_biome_temperature_at(biome, x, y0, z);
             int light = world_get_combined_light(w, x, ly, z, 0);
             if (t >= 0.15f) {
-                if (mode != 0) { if (mode >= 0) glEnd(); mode = 0; tex_bind("textures/environment/rain.png"); glBegin(GL_QUADS); }
+                if (mode != 0) { if (mode >= 0) rb_end(); mode = 0; tex_bind("textures/environment/rain.png"); rb_begin(GL_QUADS); }
                 double off = -((double)((int)g->ticks + x * x * 3121 + x * 45238971 + z * z * 418711 + z * 13761 & 31) + partial) / 32.0 * (3.0 + jr_next_double(&r));
                 double ddx = (double)((float)x + 0.5f) - e->posX, ddz = (double)((float)z + 0.5f) - e->posZ;
                 float dist = (float)sqrt(ddx * ddx + ddz * ddz) / (float)radius;
                 float a = ((1.0f - dist * dist) * 0.5f + 0.5f) * rain;
                 uint32_t lm = rw_lightmap_argb(light);
-                glColor4f((float)(lm >> 16 & 255) / 255.0f, (float)(lm >> 8 & 255) / 255.0f, (float)(lm & 255) / 255.0f, a);
+                rb_color4f((float)(lm >> 16 & 255) / 255.0f, (float)(lm >> 8 & 255) / 255.0f, (float)(lm & 255) / 255.0f, a);
                 float X = (float)(x - cx), Z = (float)(z - cz), Y0 = (float)(y0 - cy), Y1 = (float)(y1 - cy);
-                glTexCoord2d(0.0, y0 * 0.25 + off); glVertex3f(X - (float)dx + 0.5f, Y1, Z - (float)dz + 0.5f);
-                glTexCoord2d(1.0, y0 * 0.25 + off); glVertex3f(X + (float)dx + 0.5f, Y1, Z + (float)dz + 0.5f);
-                glTexCoord2d(1.0, y1 * 0.25 + off); glVertex3f(X + (float)dx + 0.5f, Y0, Z + (float)dz + 0.5f);
-                glTexCoord2d(0.0, y1 * 0.25 + off); glVertex3f(X - (float)dx + 0.5f, Y0, Z - (float)dz + 0.5f);
+                rb_texcoord2d(0.0, y0 * 0.25 + off); rb_vertex3f(X - (float)dx + 0.5f, Y1, Z - (float)dz + 0.5f);
+                rb_texcoord2d(1.0, y0 * 0.25 + off); rb_vertex3f(X + (float)dx + 0.5f, Y1, Z + (float)dz + 0.5f);
+                rb_texcoord2d(1.0, y1 * 0.25 + off); rb_vertex3f(X + (float)dx + 0.5f, Y0, Z + (float)dz + 0.5f);
+                rb_texcoord2d(0.0, y1 * 0.25 + off); rb_vertex3f(X - (float)dx + 0.5f, Y0, Z - (float)dz + 0.5f);
             } else {
-                if (mode != 1) { if (mode >= 0) glEnd(); mode = 1; tex_bind("textures/environment/snow.png"); glBegin(GL_QUADS); }
+                if (mode != 1) { if (mode >= 0) rb_end(); mode = 1; tex_bind("textures/environment/snow.png"); rb_begin(GL_QUADS); }
                 double off = -((float)((int)g->ticks & 511) + partial) / 512.0f;
                 /* Java evaluates operands left to right; C does not, so sequence the random draws explicitly */
                 double r0 = jr_next_double(&r), g0 = jr_next_gaussian(&r);
@@ -907,16 +915,16 @@ void render_weather(Game *g, float partial) {
                 float a = ((1.0f - dist * dist) * 0.3f + 0.5f) * rain;
                 int l2 = (light * 3 + 0xF000F0) / 4;
                 uint32_t lm = rw_lightmap_argb(l2);
-                glColor4f((float)(lm >> 16 & 255) / 255.0f, (float)(lm >> 8 & 255) / 255.0f, (float)(lm & 255) / 255.0f, a);
+                rb_color4f((float)(lm >> 16 & 255) / 255.0f, (float)(lm >> 8 & 255) / 255.0f, (float)(lm & 255) / 255.0f, a);
                 float X = (float)(x - cx), Z = (float)(z - cz), Y0 = (float)(y0 - cy), Y1 = (float)(y1 - cy);
-                glTexCoord2d(0.0 + du, y0 * 0.25 + off + dv); glVertex3f(X - (float)dx + 0.5f, Y1, Z - (float)dz + 0.5f);
-                glTexCoord2d(1.0 + du, y0 * 0.25 + off + dv); glVertex3f(X + (float)dx + 0.5f, Y1, Z + (float)dz + 0.5f);
-                glTexCoord2d(1.0 + du, y1 * 0.25 + off + dv); glVertex3f(X + (float)dx + 0.5f, Y0, Z + (float)dz + 0.5f);
-                glTexCoord2d(0.0 + du, y1 * 0.25 + off + dv); glVertex3f(X - (float)dx + 0.5f, Y0, Z - (float)dz + 0.5f);
+                rb_texcoord2d(0.0 + du, y0 * 0.25 + off + dv); rb_vertex3f(X - (float)dx + 0.5f, Y1, Z - (float)dz + 0.5f);
+                rb_texcoord2d(1.0 + du, y0 * 0.25 + off + dv); rb_vertex3f(X + (float)dx + 0.5f, Y1, Z + (float)dz + 0.5f);
+                rb_texcoord2d(1.0 + du, y1 * 0.25 + off + dv); rb_vertex3f(X + (float)dx + 0.5f, Y0, Z + (float)dz + 0.5f);
+                rb_texcoord2d(0.0 + du, y1 * 0.25 + off + dv); rb_vertex3f(X - (float)dx + 0.5f, Y0, Z - (float)dz + 0.5f);
             }
         }
     }
-    if (mode >= 0) glEnd();
+    if (mode >= 0) rb_end();
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
@@ -954,7 +962,7 @@ void render_world_border(Game *g, float partial) {
     float t = (float)((int64_t)(plat_time() * 1000.0) % 3000) / 3000.0f;   /* Minecraft.getSystemTime() % 3000 */
     float top = (float)(256.0 - cy), bottom = (float)(0.0 - cy);
     double min_x = wb_min_x(b), max_x = wb_max_x(b), min_z = wb_min_z(b), max_z = wb_max_z(b);
-    glBegin(GL_QUADS);
+    rb_begin(GL_QUADS);
     for (int side = 0; side < 4; side++) {
         int along_z = side < 2;                      /* the east and west walls run along z */
         double edge = side == 0 ? max_x : side == 1 ? min_x : side == 2 ? max_z : min_z;
@@ -969,13 +977,13 @@ void render_world_border(Game *g, float partial) {
             double p0 = p, p1 = p + len;
             float a0 = along_z ? (float)(edge - cx) : (float)(p0 - cx), b0 = along_z ? (float)(p0 - cz) : (float)(edge - cz);
             float a1 = along_z ? (float)(edge - cx) : (float)(p1 - cx), b1 = along_z ? (float)(p1 - cz) : (float)(edge - cz);
-            glTexCoord2f(t + u, t + 0.0f);       glVertex3f(a0, top, b0);
-            glTexCoord2f(t + du + u, t + 0.0f);  glVertex3f(a1, top, b1);
-            glTexCoord2f(t + du + u, t + 128.0f); glVertex3f(a1, bottom, b1);
-            glTexCoord2f(t + u, t + 128.0f);     glVertex3f(a0, bottom, b0);
+            rb_texcoord2f(t + u, t + 0.0f);       rb_vertex3f(a0, top, b0);
+            rb_texcoord2f(t + du + u, t + 0.0f);  rb_vertex3f(a1, top, b1);
+            rb_texcoord2f(t + du + u, t + 128.0f); rb_vertex3f(a1, bottom, b1);
+            rb_texcoord2f(t + u, t + 128.0f);     rb_vertex3f(a0, bottom, b0);
         }
     }
-    glEnd();
+    rb_end();
     glEnable(GL_CULL_FACE);
     glPolygonOffset(0.0f, 0.0f);
     glDisable(GL_POLYGON_OFFSET_FILL);

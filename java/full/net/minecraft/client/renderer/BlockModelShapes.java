@@ -11,6 +11,19 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 public class BlockModelShapes {
     public BlockModelShapes(ModelManager manager) {}
 
+    /** vanilla's BlockStateMapper with every custom state mapper a mod gave ModelLoader.setCustomStateMapper on it, as
+     *  Forge's ModelLoader.onRegisterAllBlocks puts them there; the rest map by DefaultStateMapper, as in vanilla.
+     *  Made when asked, since the mods may still be adding mappers: CodeChicken Lib's blockstate loader asks for it
+     *  at the stitch, to find each block's state locations. */
+    public net.minecraft.client.renderer.block.statemap.BlockStateMapper getBlockStateMapper() {
+        net.minecraft.client.renderer.block.statemap.BlockStateMapper m = new net.minecraft.client.renderer.block.statemap.BlockStateMapper();
+        for (net.minecraft.block.Block b : net.minecraftforge.fml.common.registry.ForgeRegistries.BLOCKS.getValuesCollection()) {
+            net.minecraft.client.renderer.block.statemap.IStateMapper s = net.minecraftforge.client.model.ModelLoader.sc_stateMapper(b);
+            if (s != null) m.registerBlockStateMapper(b, s);
+        }
+        return m;
+    }
+
     public TextureAtlasSprite getTexture(IBlockState state) { return getModelForState(state).getParticleTexture(); }
     public IBakedModel getModelForState(IBlockState state) { return slopcraft.forge.client.Models.modelForState(state); }
     public ModelManager getModelManager() { return slopcraft.forge.client.Models.modelManager(); }

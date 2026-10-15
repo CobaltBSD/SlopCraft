@@ -172,6 +172,8 @@ session service whether the user joined. SlopCraft has no Mojang account support
 so every online-mode server disconnects it with ``Failed to verify username!''. Only offline-mode servers can be
 joined. The encryption itself is complete and tested, so a proxy that encrypts without authenticating would also be accepted.
 Mojang authentication and skins are an online service and out of scope.
+Allowed under DESIGN.md's first exception: Mojang and Microsoft authentication is an online service that phones
+home.
 \end{deviation}
 
 \subsection{Joining the world}
@@ -318,6 +320,8 @@ The trust anchors are a JRE's own when there is one on the machine: the trusted 
 Vanilla trusts the \texttt{cacerts} of the JRE the launcher bundles (1.8.0\_51), an older list than any JRE found
 here, and without a JRE (or with a Java~18+ PKCS12 \texttt{cacerts}) the operating system's roots stand in. A proxy
 is never used; vanilla uses one only when the client was started with \texttt{--proxyHost}.
+Allowed under the fourth exception: every pack vanilla's client downloads is downloaded here too; the
+operating system's roots, used only without a JRE, can only accept more servers, and nothing a pack does changes.
 \end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
@@ -445,12 +449,15 @@ Four things that read like single-player globals are per player on the server, i
 \item \java{StatisticsManagerServer}: a table per player in \texttt{stats/}\emph{uuid}\texttt{.json}, with
       \java{SPacketStatistics} answering \java{CPacketClientStatus} \texttt{REQUEST\_STATS} with the entries that
       changed since the last request (\java{getDirty});
-\item \java{PlayerAdvancements}: progress in \texttt{advancements/}\emph{uuid}\texttt{.json}. The join sequence
-      sends one \java{SPacketAdvancementInfo} with \texttt{firstSync} set, carrying every advancement's
-      definition (\java{Advancement.Builder.writeTo} and \java{DisplayInfo.writeTo}) and the progress of the ones
-      that have any; afterwards only the advancement whose progress moved is sent. The completion announcement
-      goes to the whole player list, and \java{CPacketSeenAdvancements} is remembered and echoed back with
-      \java{SPacketSelectAdvancementsTab};
+\item \java{PlayerAdvancements}: progress in \texttt{advancements/}\emph{uuid}\texttt{.json}, and which
+      advancements the player may see: one that is done or has a done descendant, and the two generations below a
+      done one unless a hidden one is in between. Once a tick \java{flushDirty} sends what changed in one
+      \java{SPacketAdvancementInfo}: the definitions of what became visible (\java{Advancement.Builder.writeTo} and
+      \java{DisplayInfo.writeTo}), the ids of what stopped being visible and the progress that moved of what is
+      visible --- with \texttt{firstSync} on the first packet after a join or a \texttt{/reload}, and nothing at all
+      while nothing visible changed, so a new world's advancements screen is empty until something is earned. The
+      completion announcement goes to the whole player list, and \java{CPacketSeenAdvancements} for an opened tab
+      is answered with \java{SPacketSelectAdvancementsTab} when the selected tab changed;
 \item \java{RecipeBookServer}: the unlocked set, saved inside the player's own NBT as \texttt{recipeBook}.
       \java{SPacketRecipeBook} \texttt{INIT} goes out on join and \texttt{ADD} when a recipe is unlocked;
       \java{CPacketRecipeInfo} carries the two settings and \java{markSeen}, and \java{CPacketPlaceRecipe} fills
@@ -464,11 +471,9 @@ Four things that read like single-player globals are per player on the server, i
 has not been sent, and \java{EntityPlayerMP.onUpdate} sends one \java{SPacketMaps} per filled map the player
 carries --- the whole dirty rectangle the first time, decorations only every fifth tick after that.
 
-\begin{deviation}{the editors that are not containers}
 The command block, structure block and command minecart editors are not windows: vanilla answers a right click on
-one with the tile entity update the chunk map already sends and opens a screen from it. The server does the same,
-so those three screens are driven by the client's own copy of the tile entity rather than by a container.
-\end{deviation}
+one with the tile entity update the chunk map already sends, and the client opens a screen from it. The server does
+the same, so those three screens are driven by the client's own copy of the tile entity rather than by a container.
 
 \subsection{The entity tracker}
 \label{sec:net-tracker}
@@ -631,7 +636,9 @@ rather than from the link line.
 \src{server\_main.c} is \java{DedicatedServer}. Startup reads the block and item registries and the resources,
 then \texttt{server\_start\_dedicated} reads \texttt{server.properties} (writing the vanilla defaults on the first
 run), checks \texttt{eula.txt}, loads the four user lists, opens or creates the world named by
-\texttt{level-name} in the server directory, generates the spawn area and binds the socket. The tick loop is
+\texttt{level-name} in the server directory, binds the socket, opens the Nether and the End, loads the spawn area
+(\java{MinecraftServer.initialWorldChunkLoad}, chapter~\ref{ch:world}) and says ``Done ($t$s)! For help, type
+"help" or "?"'', $t$ the seconds since the world began to load, as \java{DedicatedServer.init} times it. The tick loop is
 \java{MinecraftServer.run}: elapsed milliseconds are accumulated, 50\,ms are taken off for each tick, a backlog
 over 2000\,ms is dropped with ``Can't keep up!'' (at most one warning every 15\,s), and the loop sleeps
 $\max(1, 50 - \text{carried})$ between passes. Each tick is \java{updateTimeLightAndEntities}: the network pump,
@@ -641,6 +648,14 @@ the tile entities, the entity tracker and the chunk map, and an autosave sweep e
 \texttt{stop}, \texttt{SIGINT} and \texttt{SIGTERM} all set one flag; the loop finishes the tick it is in, saves
 every world and every player, closes the socket and exits. The signal handler does nothing else --- writing a
 region file from a signal handler is not something to do.
+
+The command line takes \java{MinecraftServer.main}'s options besides SlopCraft's own (\texttt{-{}-dir},
+\texttt{-{}-root}): \texttt{nogui} or \texttt{-{}-nogui} (accepted; there is no server window), \texttt{-{}-port},
+\texttt{-{}-world}, \texttt{-{}-demo} (the demo world's settings over whatever \texttt{level.dat} says, and every
+player under \java{DemoPlayerInteractionManager}'s rules), \texttt{-{}-bonusChest} (a new world gets the bonus
+chest), \texttt{-{}-singleplayer} \emph{name} (\java{setServerOwner}: the server counts as single player, so its
+owner may use commands in a world that allows them and is exempt from the moved-too-quickly and keep-alive
+checks) and \texttt{-{}-universe} \emph{dir} (the folder the world is in, the server directory by default).
 
 \paragraph{Configuration.} \src{server\_props.c} reads and writes \texttt{server.properties} as
 \java{java.util.Properties} does, under the same \texttt{\#Minecraft server properties} header: the file is
@@ -665,6 +680,8 @@ refuses to start rather than accept anybody under any name while appearing to ha
 identified by name only, with the offline UUID above. \texttt{eula.txt} is written and read in vanilla's format,
 but created already accepted with a comment saying why: SlopCraft is not Mojang's software, so Mojang's EULA does
 not cover it. Setting \texttt{eula=false} still stops the server.
+The online mode is DESIGN.md's first exception (Mojang authentication), the EULA file its fourth: a first start goes
+ahead, and nothing a player, a world or a client could notice changes.
 \end{deviation}
 
 \paragraph{The console.} Standard input is read by a thread, as vanilla's ``Server console handler'' is, into a
@@ -792,19 +809,40 @@ Chat, titles, kick reasons, boss bar names, window titles, tab-list entries and 
   \item A string that is not JSON is shown as it is, as vanilla's lenient \java{JsonUtils} parses a bare word.
 \end{itemize}
 
-For chat lines, \texttt{net\_text\_format\_events} also records up to 16 \texttt{clickEvent} and
-\texttt{hoverEvent} spans, as byte ranges in the formatted string, inheriting from the enclosing component whichever
-half a child does not set. \src{net\_gui.c} hit-tests the mouse against the chat as it is drawn (wrapped, scaled and
-scrolled), as \java{GuiNewChat.getChatComponent} does. A \texttt{run\_command} click sends the value as a chat
-message, and \texttt{suggest\_command} opens the chat screen with it. A \texttt{show\_text} hover shows its formatted
-text as a tooltip.
+A \texttt{translate} format is \java{TextComponentTranslation.initializeFromFormat} over the pattern
+\verb|%(?:(\d+)\$)?([A-Za-z%]|\verb+|$)+: a conversion other than \texttt{s} --- \texttt{\%d}, a trailing
+\texttt{\%}, \texttt{\%}$n$\texttt{\$\%} --- throws ``Unsupported format'', and \java{ensureInitialized} formats the
+English string of the jar's \texttt{en\_us.lang} instead (\java{I18n.translateToFallback}, read once, never from a
+resource pack); a \texttt{\%} the pattern does not take at all, or \texttt{\%0\$s}, throws from
+\java{String.format} or the argument array, which nothing catches. A chat line in which that happens is lost, as
+vanilla's scheduled \java{handleChat} task is, with the error in the log.
 
-\begin{deviation}{text component details}
-An \texttt{open\_url} click prints the URL in grey in the chat instead of asking to open a browser.
-\texttt{show\_item}, \texttt{show\_entity} and \texttt{show\_achievement} hovers show nothing. A translation
-placeholder other than \texttt{\%s} or \texttt{\%\%} (for example \texttt{\%d}) is kept as literal text; vanilla's
-\java{TextComponentTranslation} throws on it and falls back to the English string.
-\end{deviation}
+For chat lines, \texttt{net\_text\_format\_events} also records up to 32 spans, as byte ranges in the formatted
+string: one for every style with a \texttt{clickEvent}, a \texttt{hoverEvent} or an \texttt{insertion}, each
+inheriting from the enclosing span what it does not set itself; at a position the innermost span applies.
+\src{net\_gui.c} hit-tests the mouse against the chat as it is drawn (wrapped, scaled and scrolled), as
+\java{GuiNewChat.getChatComponent} does. \java{GuiScreen.handleComponentClick}: with shift held the insertion is
+written at the chat field's cursor and the click goes on to the field; otherwise \texttt{run\_command} sends the value
+as a chat message, \texttt{suggest\_command} puts it in the field, and \texttt{open\_url} asks first, with
+\java{GuiConfirmOpenLink}, for an \texttt{http} or \texttt{https} link when chat links are on.
+\java{handleComponentHover}: \texttt{show\_text} draws the value wrapped to $\max(\text{width}/2, 200)$ and split at
+its line breaks; \texttt{show\_item} reads the value's text with \java{JsonToNBT} into \java{new
+ItemStack(compound)} and draws that item's tooltip, or ``Invalid Item!''; \texttt{show\_entity} draws, with advanced
+tooltips on (F3+H), the entity's name, ``Type: \ldots'' and its id, or ``Invalid Entity!''.
+
+A player in a chat line the server sends --- a chat message, a player joining or leaving, an advancement made --- is
+\java{EntityPlayer.getDisplayName}: the team-formatted name with ``/msg \textit{name} '' suggested on a click, a
+\texttt{show\_entity} hover with its name and UUID, and its name as the insertion. The advancement line is a system
+message whose advancement is \java{Advancement.getDisplayText}, the title in brackets in the frame's colour with the
+title and the description in its hover, translated on each client in that client's language.
+
+A death message is \java{CombatTracker.getDeathMessage} as vanilla sends it, a \java{TextComponentTranslation}
+(\texttt{death.attack.}\ldots, \texttt{death.fell.}\ldots) whose arguments are the victim's and the attackers'
+\java{getDisplayName}, read from the entities when the message is built, and the weapon's
+\java{ItemStack.getTextComponent} --- its name in brackets, in its rarity's colour, with a \texttt{show\_item} hover
+--- so each client reads it in its own language. The same component goes to the dying player's death screen
+(\java{SPacketCombatEvent}) and, from a tamed animal, to its owner. The server's log has its unformatted text.
+
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Packet reference}
@@ -882,7 +920,7 @@ important ones in detail.
 \texttt{0x1C} & \java{SPacketExplosion} & Sound, particles, removed blocks and knockback. \\
 \texttt{0x1D} & \java{SPacketUnloadChunk} & Chunk removed. \\
 \texttt{0x1E} & \java{SPacketChangeGameState} & Bed message, rain, game mode, credits or respawn, arrow ding,
-  rain and thunder strength, guardian curse; the demo messages (5) are ignored. \\
+  rain and thunder strength, guardian curse, and the demo's (5: the welcome screen, the help lines, the end message). \\
 \texttt{0x1F} & \java{SPacketKeepAlive} & Echoed. \\
 \texttt{0x20} & \java{SPacketChunkData} & Full or partial chunk (Section~\ref{sec:net-world}). \\
 \texttt{0x21} & \java{SPacketEffect} & World event, or a server-wide sound from 2 blocks away. \\
@@ -1183,13 +1221,24 @@ A remote world does not run \texttt{world\_tick\_entities}. Instead \texttt{enti
 tick, what \java{WorldClient.updateEntities} does with \java{isServerWorld()} false:
 
 \begin{itemize}[nosep]
-  \item Living entities and other players: the previous-tick values, hurt and death timers (a dead entity is
-        removed after 20 ticks, the dragon excepted), the item-use countdown, the stuck-arrow timer, one
+  \item Living entities and other players: the previous-tick values, the sprint dust, the splash on entering water,
+        the drowning bubbles of the copy's own air count, the potion swirl from the data watcher's colour, hurt and
+        death timers (a dead entity is removed after 20 ticks with its twenty puffs, the dragon excepted), the
+        item-use countdown with another player's eating crumbs, the stuck-arrow timer, one
         interpolation step or, without one, motion damped by 0.98, then the swing progress, the limb swing and the
         body yaw (\java{EntityBodyHelper} for mobs, \java{updateDistance} for players and armour stands).
-  \item Items, experience orbs, falling blocks and primed TNT: gravity, collision with blocks, friction and bounce.
-  \item Arrows and thrown objects: straight-line flight with drag and gravity, stopped by the first solid block.
-        Fireballs, skulls, shulker bullets, rockets and eyes of ender fly without gravity.
+  \item Items: \java{EntityItem.onUpdate} with \java{isRemote}: gravity, the move, the hop out of lava, the
+        friction of the block underneath (an item slides on ice as it does on the server), the bounce and the
+        water's flow. Experience orbs run their whole \java{onUpdate}, the pull towards the nearest player included.
+        Primed TNT: gravity, the drag, the ground's friction and bounce, and the copy gone when its fuse reaches 0
+        (the explosion is the server's). Falling blocks: gravity and the drag.
+  \item Arrows: \java{EntityArrow.onUpdate} with \java{isRemote}: the ray to the next position and the entities on
+        the way --- a living target refuses the hit on a client, so the arrow turns back as vanilla's does until the
+        server removes it, any other takes it --- the block hit and the in-ground state, the drag of water (0.6) and
+        gravity. Thrown objects fly on through whatever they hit, which only the server acts on, with a drag of 0.99
+        (0.8 in water) and their gravity; llama spit is gone in water or once there is no air around it; shulker
+        bullets turn towards their motion. Fireballs, skulls, rockets and eyes of ender fly as their own
+        \java{onUpdate} has it on a client.
   \item Boats and minecarts: hit-wobble and damage decay, paddle animation, and interpolation.
   \item Lightning: the flash and thunder countdown. Evoker fangs: the client countdown.
 \end{itemize}
@@ -1197,12 +1246,16 @@ tick, what \java{WorldClient.updateEntities} does with \java{isServerWorld()} fa
 \noindent Non-living entities below $y=-64$ are removed. The local player is not part of this update; it is ticked
 by the normal player code once \texttt{net\_player\_ready} is true.
 
-\begin{deviation}{simplified client physics}
-Vanilla runs each entity's full \java{onUpdate} on the client, which is where items slide on ice and projectiles
-hit entities and slow down in water. The update above is simpler. Items and orbs always use the friction of an
-ordinary block (0.6), and projectiles fly straight until they meet a solid block, without entity hits or water
-drag. The server's regular position packets correct the difference, so it shows only as small jumps.
-\end{deviation}
+After the entities, the client's world updates its tickable tile entities as vanilla's \java{World.updateEntities}
+does on a client (\texttt{tile\_entities\_tick\_client}): a moving piston block advances, pushes the entities it
+meets --- the local player too, which is how a piston or a slime block moves the player on a server --- and puts its
+block down when it arrives; a shulker box's lid opens or closes and pushes what is on it. The client made both itself,
+from the \java{SPacketBlockAction} that runs the block's \java{eventReceived} on its world. Every other tickable tile
+does its work behind \java{!world.isRemote}, or is animated by the renderer.
+
+Particles that vanilla's client makes for itself in these updates --- a splash, a crit trail, bubbles, an enderman's
+portal specks, a blaze's smoke, a lingering cloud's --- are made here by the client's copy, from its own
+\java{Random}, as vanilla's client makes them (Section~\ref{sec:server-particles}).
 
 \subsection{Other entity packets}
 
@@ -1290,7 +1343,12 @@ contents, and whose player slots point into the local inventory, so both halves 
 \java{SPacketWindowItems} and \java{SPacketSetSlot}. Chests (and the generic \texttt{minecraft:container}), crafting
 tables, furnaces, dispensers and droppers, enchanting tables, brewing stands, villagers, beacons, anvils, hoppers,
 shulker boxes and horses are supported; any other type is closed again at once.
-\java{SPacketWindowProperty} feeds the progress bars and the enchantment table's levels.
+\java{SPacketWindowProperty} feeds the progress bars and the fields of the enchanting table and the beacon, whose
+screens are vanilla's \java{GuiEnchantment} and \java{GuiBeacon} over those fields: the book turning to the item and
+opening while an offer exists, the galactic offer names from the window's seed, the clue tooltips and a click going
+out only when the client's \java{enchantItem} test passes; the beacon's power buttons built from the levels the first
+time the screen updates, a power choice kept in the client's copy of the fields, and done sending
+\texttt{MC|Beacon} with them.
 
 A click is sent as \java{CPacketClickWindow} with window id, slot, button, a fresh action number, mode and the stack
 the client expects in the slot. The client does not predict the result; the server's slot updates bring it. When
@@ -1370,14 +1428,34 @@ block dust and falling dust. With count 0, one particle is spawned with the offs
 velocity. Otherwise each particle is displaced by Gaussian offsets and given a Gaussian velocity scaled by the
 speed, as in \java{handleParticles}. Item-crack arguments are packed as \texttt{id | damage${}\ll16$}, the
 particle system's encoding, so potion and dye crumbs use the right texture.
+\label{sec:server-particles}
+
+\paragraph{Which particles travel as packets.} Vanilla has two ways of making a particle, and so has SlopCraft.
+\java{WorldServer.spawnParticle} with a count is a packet (\src{server\_send.c}, \texttt{sv\_world\_particles}): one
+\java{SPacketParticles}, built once with the position, offsets and speed as floats and the count unexpanded, goes to
+each player of the world whose \java{getPosition()} --- the block at $(x, y + 0.5, z)$ --- is within 32 blocks of the
+point (512 with the long-distance flag), as \java{sendPacketWithinDistance} measures it. That is how a critical hit's
+damage indicators, a sweep, a landing's block dust, an armour stand's splinters, a magma block's steam, a shulker
+bullet's burst, the fishing bobber's wake and \texttt{/particle} reach the clients. \java{World.spawnParticle}
+without a count does nothing at all on a server --- \java{ServerWorldEventHandler.spawnParticle} is empty, and the
+server's code still draws the random numbers vanilla's draws for it --- and each client makes those particles itself:
+in its own copy of the entity (a splash, an arrow's crit trail, an enderman's specks, the death puffs), in
+\java{handleStatusUpdate} (hearts, smoke, a snowball's burst, a spawned mob's poof), in \java{randomDisplayTick}
+(torches, portals, redstone), in \java{playEvent} (a splash potion, a dispenser, a block breaking) and in its own
+\java{Explosion}. Single player is a split session, so it behaves exactly as multiplayer; a vanilla client on a
+SlopCraft server and a SlopCraft client on a vanilla server see every particle once.
 
 \subsection{Statistics, advancements, maps and resource packs}
 
 \java{SPacketStatistics} writes each named value into the statistics table the statistics screen shows.
-\java{SPacketAdvancementInfo} carries advancement definitions, removals and progress. The definitions are parsed and
-skipped, because the client loads the same advancements from the jar. The progress is turned into the JSON of an
-\texttt{advancements/<uuid>.json} file (criteria with their dates, and a done flag) and applied through the same
-code that reads that file. On the first sync all progress is reset first. \java{SPacketMaps} updates a map's scale,
+\java{SPacketAdvancementInfo} carries advancement definitions, removals and progress, and the client builds its
+own list of advancements from it alone (\java{ClientAdvancementManager}): each definition becomes an advancement
+with the server's title, icon, frame, layout, criteria and requirements, whatever the jar has under the same id, so
+a world's own advancements, a data pack's and a server's version of a vanilla one all show up as the server defines
+them. A first sync starts the list over; removals take an advancement and its children away; the progress replaces
+each advancement's, and an advancement that becomes done after the first sync raises its toast when its display
+asks for one. The advancements screen and the toasts read only this list --- in single player too, which is a
+client of its own server like any other. \java{SPacketMaps} updates a map's scale,
 decorations (type${}\ll4\,|\,$rotation, then two position bytes) and a rectangle of colours, skipping the
 rectangle when its column count is 0, as vanilla does; the map renderer picks the change up on the next frame.
 
@@ -1447,6 +1525,8 @@ Up to 64 region files are kept open, the least recently used being closed first,
 \java{RegionFileCache} keeps up to 256 and closes all of them when it fills up; and a region file is opened for
 writing only when a chunk in it is saved, where vanilla's \java{createOrLoadRegionFile} creates an empty one as soon
 as a chunk in it is read. Neither changes what either game reads.
+Allowed under the fourth exception: a performance and quality-of-life difference that changes nothing either game
+reads.
 \end{deviation}
 
 \subsection{Chunk NBT}
@@ -1560,6 +1640,7 @@ truncation and corruption on the way to disk, but not a correct file with wrong 
 parse of a file of a few kilobytes per save. The files on disk have the same names and format as vanilla's, and
 the Java game reads them unchanged. The only visible difference is that after a failed save
 \texttt{level.dat\_old} may be older than vanilla's would be.
+Allowed under the fourth exception: the files and their contents are vanilla's whenever the write succeeds.
 \end{deviation}
 
 \subsection{Player data}

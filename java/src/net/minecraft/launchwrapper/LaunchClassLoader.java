@@ -239,7 +239,56 @@ public class LaunchClassLoader extends URLClassLoader {
         return url;
     }
 
+    /* A class out of a jar is read through a ZipFile of the loader's own, opened once per jar and kept: a
+     * JarURLConnection without caches opens the jar again for every class, reading its central directory each time
+     * and, for a signed jar, verifying the whole signature file against its manifest before the first entry -
+     * Advent of Ascension's 89 MB jar is signed and has 18000 entries, and its 3400 classes took three minutes that
+     * way. A ZipFile does not verify (the classes are defined without signers either way, as CodeSource says); and
+     * it is the loader's alone, so a mod that closes the JarFile a cached JarURLConnection hands it cannot close it. */
+    private static final Map<String, java.util.zip.ZipFile> JARS = new ConcurrentHashMap<>();
+
+    /** an entry name as URLClassPath escaped it into the URL (%XX only; a '+' is a '+') */
+    private static String unescape(String s) {
+        if (s.indexOf('%') < 0) return s;
+        ByteArrayOutputStream b = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < s.length()) { b.write(Integer.parseInt(s.substring(i + 1, i + 3), 16)); i += 2; }
+            else if (c < 0x80) b.write(c);
+            else { byte[] u = String.valueOf(c).getBytes(java.nio.charset.StandardCharsets.UTF_8); b.write(u, 0, u.length); }
+        }
+        return new String(b.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private static byte[] readFully(URL url) throws IOException {
+        if ("jar".equals(url.getProtocol())) {
+            String spec = url.getFile();
+            int bang = spec.indexOf("!/");
+            if (bang > 0 && spec.startsWith("file:")) {
+                String jar = spec.substring(0, bang);
+                java.util.zip.ZipFile zf = JARS.get(jar);
+                if (zf == null) {
+                    try {
+                        zf = new java.util.zip.ZipFile(new File(new URL(jar).toURI()));
+                    } catch (java.net.URISyntaxException | IllegalArgumentException e) {
+                        zf = null;
+                    }
+                    if (zf != null) {
+                        java.util.zip.ZipFile had = JARS.putIfAbsent(jar, zf);
+                        if (had != null) { zf.close(); zf = had; }
+                    }
+                }
+                java.util.zip.ZipEntry e = zf == null ? null : zf.getEntry(unescape(spec.substring(bang + 2)));
+                if (e != null) {
+                    try (InputStream in = zf.getInputStream(e)) {
+                        ByteArrayOutputStream out = new ByteArrayOutputStream(e.getSize() > 0 ? (int) e.getSize() : BUFFER_SIZE);
+                        byte[] buf = new byte[BUFFER_SIZE];
+                        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                        return out.toByteArray();
+                    }
+                }
+            }
+        }
         URLConnection c = url.openConnection();
         c.setUseCaches(false);
         try (InputStream in = c.getInputStream()) {
@@ -313,7 +362,14 @@ public class LaunchClassLoader extends URLClassLoader {
     public void addClassLoaderExclusion(String toExclude) { classLoaderExceptions.add(toExclude); }
     public void addTransformerExclusion(String toExclude) { transformerExceptions.add(toExclude); }
 
+    /* SlopCraft: the client jar has a vanilla class under its obfuscated name only, so under FML asking for one by its
+     * deobfuscated name finds nothing - and mods take that to mean an obfuscated game: CodeChicken Lib's ObfMapping
+     * asks for net.minecraft.world.World, and when it gets the class takes the game for a development workspace and
+     * looks members up by their MCP names, which this game's classes (SRG-named, as Forge's) do not have. The shim's
+     * jar holds the classes under the deobfuscated names, so those names are answered as the client jar answers them.
+     * Loading the class is another path (findClass), which finds it. */
     public byte[] getClassBytes(String name) throws IOException {
+        if (name != null && !notchName(name).equals(name)) return null;
         URL url = findResource(name.replace('.', '/') + ".class");
         return url == null ? null : readFully(url);
     }

@@ -13,45 +13,52 @@ package slopcraft.forge.client;
 public final class GL11Recorder {
     private GL11Recorder() {}
 
-    /* ---- immediate mode, as one Tessellator draw */
-    private static float u, v;
+    /* ---- immediate mode, as one Tessellator draw: each vertex with the coordinate, colour and normal current then */
+    private static float u, v, r = 1.0F, g = 1.0F, b = 1.0F, a = 1.0F, nx, ny, nz = 1.0F;
+    private static boolean colored;
     private static boolean drawing;
 
     private static void begin(int mode) {
         if (drawing) end();
-        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX);
+        float[] c = net.minecraft.client.renderer.GlStateManager.sc_currentColor(), n = net.minecraft.client.renderer.GlStateManager.sc_currentNormal();
+        r = c[0]; g = c[1]; b = c[2]; a = c[3]; nx = n[0]; ny = n[1]; nz = n[2];
+        colored = false;
+        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
         drawing = true;
     }
 
     private static void vertex(float x, float y, float z) {
-        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).endVertex();
+        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).color(r, g, b, a).normal(nx, ny, nz).endVertex();
     }
 
     private static void end() {
         if (!drawing) return;
         drawing = false;
         net.minecraft.client.renderer.Tessellator.getInstance().draw();
+        if (colored) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a);    // the last glColor is the current colour after glEnd
     }
 
-    private static void color(float r, float g, float b, float a) { if (!drawing) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a); }
+    private static void color(float cr, float cg, float cb, float ca) {
+        if (drawing) { r = cr; g = cg; b = cb; a = ca; colored = true; }
+        else net.minecraft.client.renderer.GlStateManager.color(cr, cg, cb, ca);
+    }
+
+    private static void normal(float x, float y, float z) {
+        if (drawing) { nx = x; ny = y; nz = z; }
+        else net.minecraft.client.renderer.GlStateManager.glNormal3f(x, y, z);
+    }
 
     public static void glAlphaFunc(int p0, float p1) { net.minecraft.client.renderer.GlStateManager.alphaFunc(p0, p1); }
     public static void glClear(int p0) { slopcraft.forge.client.Draw.clear(p0); }
     public static void glCallList(int p0) { slopcraft.forge.client.Draw.callList(p0); }
     public static void glBlendFunc(int p0, int p1) { net.minecraft.client.renderer.GlStateManager.blendFunc(p0, p1); }
     public static void glBindTexture(int p0, int p1) { slopcraft.forge.client.GLTextures.bind(p1); }
-    public static void glPrioritizeTextures(java.nio.IntBuffer p0, java.nio.FloatBuffer p1) {  }
-    public static boolean glAreTexturesResident(java.nio.IntBuffer p0, java.nio.ByteBuffer p1) { return false; }
     public static void glBegin(int p0) { begin(p0); }
     public static void glEnd() { end(); }
     public static void glDeleteLists(int p0, int p1) { slopcraft.forge.client.Draw.deleteLists(p0, p1); }
     public static void glDeleteTextures(java.nio.IntBuffer p0) { slopcraft.forge.client.GLTextures.delete(p0); }
     public static void glDeleteTextures(int p0) { slopcraft.forge.client.GLTextures.delete(p0); }
     public static void glCullFace(int p0) { slopcraft.forge.client.Draw.cullFace(p0); }
-    public static void glCopyTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7) {  }
-    public static void glCopyTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5) {  }
-    public static void glCopyTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7) {  }
-    public static void glCopyTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6) {  }
     public static void glColor3b(byte p0, byte p1, byte p2) { color((p0 & 255) / 255.0F, (p1 & 255) / 255.0F, (p2 & 255) / 255.0F, 1.0F); }
     public static void glColor3f(float p0, float p1, float p2) { color((float) p0, (float) p1, (float) p2, 1.0F); }
     public static void glColor3d(double p0, double p1, double p2) { color((float) p0, (float) p1, (float) p2, 1.0F); }
@@ -73,28 +80,17 @@ public final class GL11Recorder {
     public static void glFogf(int p0, float p1) { slopcraft.forge.client.Draw.fogf(p0, p1); }
     public static void glFogi(int p0, int p1) { slopcraft.forge.client.Draw.fogi(p0, p1); }
     public static void glFog(int p0, java.nio.FloatBuffer p1) { slopcraft.forge.client.Draw.fogv(p0, p1); }
-    public static void glGetTexParameter(int p0, int p1, java.nio.FloatBuffer p2) {  }
-    public static float glGetTexParameterf(int p0, int p1) { return 0; }
-    public static void glGetTexParameter(int p0, int p1, java.nio.IntBuffer p2) {  }
-    public static int glGetTexParameteri(int p0, int p1) { return 0; }
-    public static void glGetTexLevelParameter(int p0, int p1, int p2, java.nio.FloatBuffer p3) {  }
-    public static float glGetTexLevelParameterf(int p0, int p1, int p2) { return 0; }
-    public static void glGetTexLevelParameter(int p0, int p1, int p2, java.nio.IntBuffer p3) {  }
-    public static int glGetTexLevelParameteri(int p0, int p1, int p2) { return slopcraft.forge.client.GLTextures.levelParameter(p1, p2); }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, java.nio.ByteBuffer p4) {  }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, java.nio.DoubleBuffer p4) {  }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, java.nio.FloatBuffer p4) {  }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, java.nio.IntBuffer p4) {  }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, java.nio.ShortBuffer p4) {  }
-    public static void glGetTexImage(int p0, int p1, int p2, int p3, long p4) {  }
     public static java.lang.String glGetString(int p0) { return slopcraft.forge.client.Draw.glString(p0); }
     public static void glLoadMatrix(java.nio.FloatBuffer p0) { slopcraft.forge.client.Draw.loadMatrix(p0); }
     public static void glLoadIdentity() { net.minecraft.client.renderer.GlStateManager.loadIdentity(); }
     public static void glLineWidth(float p0) { net.minecraft.client.renderer.GlStateManager.glLineWidth(p0); }
-    public static boolean glIsTexture(int p0) { return false; }
     public static void glMatrixMode(int p0) { net.minecraft.client.renderer.GlStateManager.matrixMode(p0); }
     public static void glPolygonOffset(float p0, float p1) { net.minecraft.client.renderer.GlStateManager.doPolygonOffset(p0, p1); }
     public static void glOrtho(double p0, double p1, double p2, double p3, double p4, double p5) { net.minecraft.client.renderer.GlStateManager.ortho(p0, p1, p2, p3, p4, p5); }
+    public static void glNormal3b(byte p0, byte p1, byte p2) { normal((p0 / 127.0F), (p1 / 127.0F), (p2 / 127.0F)); }
+    public static void glNormal3f(float p0, float p1, float p2) { normal((float) p0, (float) p1, (float) p2); }
+    public static void glNormal3d(double p0, double p1, double p2) { normal((float) p0, (float) p1, (float) p2); }
+    public static void glNormal3i(int p0, int p1, int p2) { normal((p0 / 2147483647.0F), (p1 / 2147483647.0F), (p2 / 2147483647.0F)); }
     public static void glNewList(int p0, int p1) { slopcraft.forge.client.Draw.newList(p0, p1); }
     public static void glEndList() { slopcraft.forge.client.Draw.endList(); }
     public static void glMultMatrix(java.nio.FloatBuffer p0) { net.minecraft.client.renderer.GlStateManager.multMatrix(p0); }
@@ -115,34 +111,16 @@ public final class GL11Recorder {
     public static void glVertex3i(int p0, int p1, int p2) { vertex((float) p0, (float) p1, (float) p2); }
     public static void glTranslatef(float p0, float p1, float p2) { net.minecraft.client.renderer.GlStateManager.translate((float) p0, (float) p1, (float) p2); }
     public static void glTranslated(double p0, double p1, double p2) { net.minecraft.client.renderer.GlStateManager.translate((float) p0, (float) p1, (float) p2); }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, java.nio.ByteBuffer p7) {  }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, java.nio.DoubleBuffer p7) {  }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, java.nio.FloatBuffer p7) {  }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, java.nio.IntBuffer p7) {  }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, java.nio.ShortBuffer p7) {  }
-    public static void glTexImage1D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, long p7) {  }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ByteBuffer p8) { slopcraft.forge.client.GLTextures.image(p1, p3, p4, p6, p7, p8); }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.DoubleBuffer p8) { slopcraft.forge.client.GLTextures.image(p1, p3, p4, p6, p7, p8); }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.FloatBuffer p8) { slopcraft.forge.client.GLTextures.image(p1, p3, p4, p6, p7, p8); }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.IntBuffer p8) { slopcraft.forge.client.GLTextures.image(p1, p3, p4, p6, p7, p8); }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ShortBuffer p8) { slopcraft.forge.client.GLTextures.image(p1, p3, p4, p6, p7, p8); }
-    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, long p8) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, java.nio.ByteBuffer p6) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, java.nio.DoubleBuffer p6) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, java.nio.FloatBuffer p6) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, java.nio.IntBuffer p6) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, java.nio.ShortBuffer p6) {  }
-    public static void glTexSubImage1D(int p0, int p1, int p2, int p3, int p4, int p5, long p6) {  }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ByteBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p1, p2, p3, p4, p5, p6, p7, p8); }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.DoubleBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p1, p2, p3, p4, p5, p6, p7, p8); }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.FloatBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p1, p2, p3, p4, p5, p6, p7, p8); }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.IntBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p1, p2, p3, p4, p5, p6, p7, p8); }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ShortBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p1, p2, p3, p4, p5, p6, p7, p8); }
-    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, long p8) {  }
-    public static void glTexParameterf(int p0, int p1, float p2) {  }
-    public static void glTexParameteri(int p0, int p1, int p2) {  }
-    public static void glTexParameter(int p0, int p1, java.nio.FloatBuffer p2) {  }
-    public static void glTexParameter(int p0, int p1, java.nio.IntBuffer p2) {  }
+    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ByteBuffer p8) { slopcraft.forge.client.GLTextures.image(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.DoubleBuffer p8) { slopcraft.forge.client.GLTextures.image(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.FloatBuffer p8) { slopcraft.forge.client.GLTextures.image(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.IntBuffer p8) { slopcraft.forge.client.GLTextures.image(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ShortBuffer p8) { slopcraft.forge.client.GLTextures.image(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ByteBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.DoubleBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.FloatBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.IntBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
+    public static void glTexSubImage2D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, java.nio.ShortBuffer p8) { slopcraft.forge.client.GLTextures.subImage(p0, p1, p2, p3, p4, p5, p6, p7, p8); }
     public static void glTexEnvf(int p0, int p1, float p2) { slopcraft.forge.client.Draw.texEnv(p0, p1, (int) p2); }
     public static void glTexEnvi(int p0, int p1, int p2) { slopcraft.forge.client.Draw.texEnv(p0, p1, p2); }
     public static void glTexEnv(int p0, int p1, java.nio.FloatBuffer p2) { slopcraft.forge.client.Draw.texEnvColor(p0, p1, p2); }

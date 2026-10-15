@@ -69,15 +69,20 @@ public final class Advancements {
     /** the engine's advancements as vanilla's objects, made once (parents first) */
     static synchronized Map<ResourceLocation, Advancement> all() {
         if (byId != null) return byId;
-        byId = new LinkedHashMap<>();
-        String[] recs = SimNative.advancements();
+        byId = parse(SimNative.advancements(), MOD_CRITERIA);
+        return byId;
+    }
+
+    /** vanilla's objects for a list of the engine's records (parents first); the mods' criteria into mods when given */
+    private static Map<ResourceLocation, Advancement> parse(String[] recs, List<ModCriterion> mods) {
+        Map<ResourceLocation, Advancement> byId = new LinkedHashMap<>();
         if (recs == null) return byId;
         // id \t parent \t criterion,criterion \t group;group (criteria names joined by ,)
         Map<String, String[]> pending = new LinkedHashMap<>();
         for (String r : recs) {
             if (r.startsWith("C\t")) {
                 String[] f = r.split("\t", 5);
-                if (f.length == 5) MOD_CRITERIA.add(new ModCriterion(f[1], f[2], f[3], f[4]));
+                if (f.length == 5 && mods != null) mods.add(new ModCriterion(f[1], f[2], f[3], f[4]));
                 continue;
             }
             String[] f = r.split("\t", -1);
@@ -107,6 +112,19 @@ public final class Advancements {
         return byId;
     }
 
+    /** the engine made its list again - a world's own advancements when a world opens, /reload
+     *  (src/advancements.c g_adv_reloaded_hook): vanilla's objects are made afresh on their next use, and every
+     *  player's listeners on the mods' own triggers are registered again against them, as PlayerAdvancements.reload
+     *  disposes of its listeners and registers them anew */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static synchronized void reloaded() {
+        for (Progress p : PLAYERS.values())
+            for (ICriterionTrigger t : CriteriaTriggers.getAll()) t.removeAllListeners(p);
+        byId = null;
+        MOD_CRITERIA.clear();
+        for (Progress p : PLAYERS.values()) p.listen();
+    }
+
     /* ---- the client's: ClientAdvancementManager (NetHandlerPlayClient.getAdvancementManager) */
     private static net.minecraft.client.multiplayer.ClientAdvancementManager client;
 
@@ -115,11 +133,30 @@ public final class Advancements {
         return client;
     }
 
-    /** ClientAdvancementManager's list: the engine's advancements, loaded into it once (AdvancementList.loadAdvancements) */
-    public static void fillClientList(net.minecraft.advancements.AdvancementList list) {
-        if (list.getAdvancements().iterator().hasNext()) return;
+    /* the client's own list as the engine's client has it (built from SPacketAdvancementInfo, src/advancements.c),
+     * made again whenever that list changes - never the server's list, which another thread owns */
+    private static Map<ResourceLocation, Advancement> clientById = new LinkedHashMap<>();
+    private static int clientGeneration = Integer.MIN_VALUE;
+
+    static synchronized Map<ResourceLocation, Advancement> clientAll() {
+        int g = SimNative.clientAdvGeneration();
+        if (g != clientGeneration) {
+            clientGeneration = g;
+            clientById = parse(SimNative.clientAdvancements(), null);
+        }
+        return clientById;
+    }
+
+    /** ClientAdvancementManager's list: the client's advancements (AdvancementList.loadAdvancements), loaded again
+     *  after the server's packets changed them */
+    private static int filledGeneration = Integer.MIN_VALUE;
+    public static synchronized void fillClientList(net.minecraft.advancements.AdvancementList list) {
+        Map<ResourceLocation, Advancement> all = clientAll();
+        if (filledGeneration == clientGeneration && list.getAdvancements().iterator().hasNext()) return;
+        filledGeneration = clientGeneration;
+        list.clear();
         Map<ResourceLocation, Advancement.Builder> builders = new LinkedHashMap<>();
-        for (Advancement a : all().values()) builders.put(a.getId(), a.copy());
+        for (Advancement a : all.values()) builders.put(a.getId(), a.copy());
         list.loadAdvancements(builders);
     }
 
@@ -139,7 +176,7 @@ public final class Advancements {
             @Override public boolean containsKey(Object key) { return get(key) != null; }
             @Override public java.util.Set<Map.Entry<Advancement, AdvancementProgress>> entrySet() {
                 java.util.Set<Map.Entry<Advancement, AdvancementProgress>> s = new java.util.LinkedHashSet<>();
-                for (Advancement a : all().values()) {
+                for (Advancement a : clientAll().values()) {
                     AdvancementProgress p = get(a);
                     if (p != null) s.add(new java.util.AbstractMap.SimpleImmutableEntry<>(a, p));
                 }

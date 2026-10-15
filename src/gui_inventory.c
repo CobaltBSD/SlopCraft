@@ -1,6 +1,7 @@
 /* gui_inventory.c - Container.slotClick framework, GuiContainer input/drawing, ContainerPlayer + GuiInventory and
  * GuiContainerCreative (all creative tabs, search, scrolling, survival inventory tab, destroy slot). */
 #include "gui_container.h"
+#include "mods_reg.h"   /* the Lua mods' brewing, potion types and enchantments */
 #include "advancements.h"   /* statistics + recipe book hooks */
 #include "net.h"
 #include "textures.h"
@@ -50,13 +51,23 @@ static int shift_down(void) {
 static int ctrl_down(void) { return plat_key_down(KEY_LCONTROL) || plat_key_down(KEY_RCONTROL); }
 
 /* ================================================================== player helpers */
-void player_toss_stack(Player *p, ItemStack st, int trace) {
-    if (stack_empty(&st)) { stack_free(&st); return; }
+Entity *player_toss_stack_entity(Player *p, ItemStack st, int trace) {
+    if (stack_empty(&st)) { stack_free(&st); return NULL; }
     Entity *e = &p->e;
     World *w = e->world;
-    if (!w) { stack_free(&st); return; }
+    if (!w) { stack_free(&st); return NULL; }
+    if (w->is_remote) {
+        /* EntityPlayerSP.dropItemAndGetStack returns ItemStack.EMPTY without spawning anything: on the client a
+         * drop is only the request already sent (CPacketPlayerDigging, CPacketClickWindow,
+         * CPacketCreativeInventoryAction) and the item entity is the server's, which reaches the client through
+         * the tracker. Spawned here as well it would be a second, client-only item that nothing can pick up.
+         * dropItem(stack, false, trace) still draws its motion from the player's Random: four nextFloat calls. */
+        for (int i = 0; i < 4; i++) (void)jr_next_float(&e->rand);
+        stack_free(&st);
+        return NULL;
+    }
     Entity *it = entity_spawn_item(w, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, st);
-    if (!it) return;
+    if (!it) return NULL;
     it->pickupDelay = 40;
     if (trace) entity_item_set_thrower(it, entity_player_name(e));   /* [entities] EntityPlayer.dropItem traceItem */
     float f = 0.3f;
@@ -69,7 +80,13 @@ void player_toss_stack(Player *p, ItemStack st, int trace) {
     it->motionX += cos((double)a) * (double)f;
     it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
+    /* ForgeHooks.onPlayerTossEvent: ItemTossEvent; a cancelled toss has no item (it leaves the world before its
+     * first tick, and the stack is gone from the player, as under Forge) */
+    if (!mods_event_item_toss(it, e)) { entity_set_dead(it); return NULL; }
+    return it;
 }
+
+void player_toss_stack(Player *p, ItemStack st, int trace) { (void)player_toss_stack_entity(p, st, trace); }
 
 void player_place_back(Player *p, ItemStack st) {
     if (stack_empty(&st)) { stack_free(&st); return; }
@@ -82,6 +99,11 @@ int equipment_slot_for(const ItemStack *st) {
     if (stack_empty(st)) return -1;
     if (st->id == 86 || st->id == 397) return 3;
     const Item *it = item_by_id(st->id);
+    if (it && it->mod_handle > 0) {
+        /* a mod item's own slot (Forge's getSlotForItemStack: getEquipmentSlot, an ItemArmor's type, isShield) */
+        int ms = stack_mod_equip_slot(st, NULL);
+        if (ms >= 0) return ms == EQ_MAINHAND ? -1 : ms == EQ_OFFHAND ? 4 : ms - EQ_FEET;
+    }
     if (it && it->kind == ITEM_ARMOR) return it->armor_slot;
     if (st->id == 443) return 2;
     if (st->id == 442) return 4;
@@ -101,10 +123,16 @@ static Player *cplayer(Container *c) { return c->player ? c->player : c->g ? c->
 int slot_is_valid(Container *c, int i, const ItemStack *st) {
     const CSlot *s = &c->slots[i];
     switch (s->kind) {
-    case SK_ARMOR: return equipment_slot_for(st) == s->armor_type;
+    case SK_ARMOR: {
+        /* Forge's SlotArmor.isItemValid: Item.isValidArmor(stack, slot, player), which a mod item may answer */
+        int v = stack_empty(st) ? -1 : stack_mod_valid_armor(st, EQ_FEET + s->armor_type, NULL);
+        if (v >= 0) return v;
+        return equipment_slot_for(st) == s->armor_type;
+    }
     case SK_CRAFT_RESULT: case SK_FURNACE_OUT: case SK_OUTPUT: return 0;
     case SK_FURNACE_FUEL: return furnace_is_fuel(st) || (!stack_empty(st) && st->id == 325);
-    case SK_POTION: return !stack_empty(st) && (st->id == 373 || st->id == 438 || st->id == 441 || st->id == 374);
+    case SK_POTION: return !stack_empty(st) && (st->id == 373 || st->id == 438 || st->id == 441 || st->id == 374 ||
+                                               (mods_reg_brew_any() && mods_reg_brew_is_input(st)));   /* Forge's isValidInput */
     case SK_BREW_INGREDIENT: return brewing_is_ingredient(st);
     case SK_BREW_FUEL: return !stack_empty(st) && st->id == 377;
     case SK_SHULKER: return !(st->id >= 219 && st->id <= 234);
@@ -513,7 +541,11 @@ void craft_on_take(Container *c, CraftState *cs) {
             stack_free(r);
         }
     }
-    craft_recompute(cs);
+    /* [items] every decrStackSize / setInventorySlotContents on the matrix is InventoryCrafting's
+     * onCraftMatrixChanged: the container's slotChangedCraftingGrid, which a client's container answers with nothing
+     * (the server's SPacketSetSlot brings the result) */
+    if (c->changed) c->changed(c, cs->first_grid_slot);
+    else craft_recompute(cs);
     c->dirty = 1;
 }
 
@@ -529,11 +561,43 @@ void craft_return_grid(CraftState *cs, Player *p) {
     memset(&cs->result, 0, sizeof cs->result);
 }
 
-/* ContainerPlayer */
+/* ContainerPlayer: EntityPlayer.inventoryContainer, one for the player's whole life. Its result and 2x2 matrix are
+ * window 0's slots 0..4, which the server's SPacketSetSlot / SPacketWindowItems write (net_client.c) */
 static CraftState g_player_craft = {.w = 2, .h = 2, .first_grid_slot = 1};
 
+ItemStack *inventory_craft_slot(int slot) {
+    if (slot == 0) return &g_player_craft.result;
+    return slot >= 1 && slot <= 4 ? &g_player_craft.grid[slot - 1] : NULL;
+}
+
+/* a new EntityPlayerSP (login, respawn, dimension change) comes with a new, empty ContainerPlayer */
+void inventory_craft_reset(void) {
+    for (int i = 0; i < 9; i++) stack_free(&g_player_craft.grid[i]);
+    stack_free(&g_player_craft.result);
+    memset(g_player_craft.grid, 0, sizeof g_player_craft.grid);
+    memset(&g_player_craft.result, 0, sizeof g_player_craft.result);
+}
+
+/* [items] the world the container's player is in belongs to a client (a server's world, single player's
+ * included): Container.slotChangedCraftingGrid returns there without computing anything */
+static int client_container(Container *c) {
+    Player *p = cplayer(c);
+    return p && p->e.world && p->e.world->is_remote;
+}
+
 static void player_container_changed(Container *c, int i) {
-    if (c->slots[i].inv == INV_CRAFT_MATRIX) craft_recompute((CraftState *)c->owner);
+    if (c->slots[i].inv == INV_CRAFT_MATRIX && !client_container(c)) craft_recompute((CraftState *)c->owner);
+}
+
+/* ContainerPlayer.onContainerClosed: the result is cleared, and the matrix goes back to the player - by the server
+ * only (clearContainer is guarded by !world.isRemote); the client's matrix empties when the server's slots arrive */
+static void player_craft_closed(Game *g) {
+    if (g->player && g->player->e.world && g->player->e.world->is_remote) {
+        stack_free(&g_player_craft.result);
+        memset(&g_player_craft.result, 0, sizeof g_player_craft.result);
+        return;
+    }
+    craft_return_grid(&g_player_craft, g->player);
 }
 
 static void player_container_on_take(Container *c, int i, ItemStack *taken) {
@@ -1121,7 +1185,7 @@ static int inventory_tick(ContainerScreen *cs, Game *g) {
 
 static void inventory_close(ContainerScreen *cs, Game *g) {
     (void)cs;
-    craft_return_grid(&g_player_craft, g->player);
+    player_craft_closed(g);
     recipe_book_free(g_inventory_book);
     g_inventory_book = NULL;
 }
@@ -1166,6 +1230,31 @@ static int g_selected_tab = TAB_BUILDING;
 
 /* GuiContainerCreative.getSelectedTabIndex: the tab the creative screen shows (it is remembered while it is shut) */
 int gui_creative_selected_tab(void) { return g_selected_tab; }
+
+static const ModCreative *mod_creative(void);
+
+/* Item.getCreativeTab of an item: the tab its creative entries are on (search aside), -1 for none (a command block,
+ * a barrier); a mod's item, the tab the mod put it on */
+int gui_item_creative_tab(int item_id) {
+    for (int i = 0; i < N_CREATIVE; i++) {
+        if (CREATIVE_ITEMS[i].id != item_id) continue;
+        int tabs = CREATIVE_ITEMS[i].tabs & ~TB(TAB_SEARCH);
+        for (int t = 0; t < 12; t++) if (tabs & TB(t)) return t;
+    }
+    const ModCreative *mc = mod_creative();
+    for (int i = 0; i < mc->item_count; i++) if (mc->items[i].item_id == item_id) return mc->items[i].tab;
+    return -1;
+}
+
+/* Item.getSubItems(CreativeTabs.SEARCH): the metadata of each of an item's creative stacks, in order */
+int gui_item_sub_damages(int item_id, int *out, int max) {
+    int n = 0;
+    for (int i = 0; i < N_CREATIVE && n < max; i++)
+        if (CREATIVE_ITEMS[i].id == item_id && (CREATIVE_ITEMS[i].tabs & ~TB(TAB_SEARCH))) out[n++] = CREATIVE_ITEMS[i].damage;
+    const ModCreative *mc = mod_creative();
+    for (int i = 0; i < mc->item_count && n < max; i++) if (mc->items[i].item_id == item_id) out[n++] = mc->items[i].damage;
+    return n;
+}
 static ItemStack g_basic_inv[45];
 
 /* ---- mods in the creative menu ------------------------------------------------------------------------------
@@ -1373,18 +1462,31 @@ static int creative_search_match(const ItemStack *st, const char *query) {
     return 0;
 }
 
+/* a stack the mods put between two of vanilla's (mods_reg.c: their potion types, their enchantments' books) */
+typedef struct { CreativeExt *x; const char *query; } CreativeMore;
+static void creative_more(void *ctx, ItemStack st) {
+    CreativeMore *m = ctx;
+    if (m->query && m->query[0] && !creative_search_match(&st, m->query)) { stack_free(&st); return; }
+    creative_push(m->x, st);
+}
+
 static void creative_update_search(CreativeExt *x) {
     creative_clear_items(x);
     char query[256];
     snprintf(query, sizeof query, "%s", x->search.text);
     str_lower(query);
+    CreativeMore more = {x, query};
+    const CreativeEntry *prev = NULL;
     for (int i = 0; i < N_CREATIVE; i++) {
         const CreativeEntry *e = &CREATIVE_ITEMS[i];
         if (!(e->tabs & TB(TAB_SEARCH)) || !item_by_id(e->id)) continue;
+        if (prev) mods_reg_creative_between(TAB_SEARCH, prev->id, prev->arg, e->id, e->arg, creative_more, &more);
+        prev = e;
         ItemStack st = creative_make_stack(e);
         if (query[0] && !creative_search_match(&st, query)) { stack_free(&st); continue; }
         creative_push(x, st);
     }
+    if (prev) mods_reg_creative_between(TAB_SEARCH, prev->id, prev->arg, -1, NULL, creative_more, &more);
     /* Every mod item is in the search tab whichever tab it lives on, the way vanilla's are: the search tree is
      * built from all of them and not from one tab's contents. */
     {
@@ -1449,16 +1551,89 @@ static ItemStack creative_transfer(Container *c, int n) {
     return stack_make(0, 0, 0);
 }
 
+/* ------------------------------------------------------------------ CreativeSettings
+ * The nine saved hotbars (HotbarSnapshot), kept in <game dir>/hotbar.nbt: a compound whose lists "0" .. "8" hold
+ * each one's nine ItemStack compounds, read once when the game starts and written whenever one is saved. */
+static ItemStack g_hotbars[9][9];
+
+void creative_settings_read(Game *g) {
+    char path[1300];
+    snprintf(path, sizeof path, "%s/hotbar.nbt", g->game_dir);
+    Nbt *root = nbt_load_gzip(path);
+    if (!root) return;   /* (no file: nine empty snapshots) */
+    for (int i = 0; i < 9; i++) {
+        char key[4];
+        snprintf(key, sizeof key, "%d", i);
+        const Nbt *list = nbt_get(root, key);   /* getTagList(key, 10): empty unless a list of compounds */
+        if (list && (list->type != TAG_LIST || (list->count && list->list_type != TAG_COMPOUND))) list = NULL;
+        for (int j = 0; j < 9; j++) {   /* fromTag: getCompoundTagAt(j), an empty compound past the end */
+            stack_free(&g_hotbars[i][j]);
+            g_hotbars[i][j] = list && j < list->count ? stack_from_nbt(list->children[j]) : stack_make(0, 0, 0);
+        }
+    }
+    nbt_free(root);
+}
+
+static void creative_settings_write(Game *g) {
+    char path[1300];
+    snprintf(path, sizeof path, "%s/hotbar.nbt", g->game_dir);
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    for (int i = 0; i < 9; i++) {
+        char key[4];
+        snprintf(key, sizeof key, "%d", i);
+        Nbt *list = nbt_add(root, nbt_new(TAG_LIST, key));
+        list->list_type = TAG_COMPOUND;
+        for (int j = 0; j < 9; j++) nbt_add(list, stack_to_nbt(&g_hotbars[i][j], NULL));   /* createTag */
+    }
+    if (!nbt_save_gzip(path, root)) log_warn("Failed to save creative mode options");
+    nbt_free(root);
+}
+
+static int hotbar_snapshot_empty(int n) {
+    for (int j = 0; j < 9; j++) if (!stack_empty(&g_hotbars[n][j])) return 0;
+    return 1;
+}
+
+/* GuiContainerCreative.handleHotbarSnapshots: with the load key held, hotbar key n puts snapshot n into the hotbar
+ * (each slot sent as CPacketCreativeInventoryAction); with the save key held it keeps the hotbar as snapshot n,
+ * says so in the action bar and writes the file */
+void gui_handle_hotbar_snapshot(Game *g, int n, int load, int save) {
+    Player *p = g->player;
+    if (!p || n < 0 || n > 8) return;
+    if (load) {
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = stack_copy(&g_hotbars[n][i]);
+            stack_free(&p->main[i]);
+            p->main[i] = st;
+            if (net_active() && p->game_type == 1) net_send_creative_slot(36 + i, &p->main[i]);   /* sendSlotPacket */
+        }
+    } else if (save) {
+        for (int i = 0; i < 9; i++) {
+            stack_free(&g_hotbars[n][i]);
+            g_hotbars[n][i] = stack_copy(&p->main[i]);
+        }
+        char hot[64], ld[64];
+        snprintf(hot, sizeof hot, "%s", key_display_name(g_options.keys[KB_HOTBAR_1 + n].code));
+        snprintf(ld, sizeof ld, "%s", key_display_name(g_options.keys[KB_LOAD_TOOLBAR].code));
+        hud_set_overlay_message(g, i18n_fmt("inventory.hotbarSaved", ld, hot), 0);
+        creative_settings_write(g);
+    }
+}
+
 static void creative_set_tab(ContainerScreen *cs, Game *g, int tab) {
     CreativeExt *x = cs->ext;
     Player *p = g->player;
-    g_selected_tab = tab;
-    g_tab_page = tab_page(tab);     /* selecting a tab brings its page up, so the selected tab is always drawn */
+    g_selected_tab = tab;           /* Forge's setCurrentCreativeTab leaves tabPage alone: search and inventory are on
+                                     * every page, and the other tabs can only be clicked on their own */
     cs->split_count = 0;
     creative_clear_items(x);
     if (tab == TAB_HOTBAR) {
-        /* saved toolbars are not persisted: every row shows the "how to save" placeholder */
+        /* each saved hotbar as a row, or for an empty one the paper that says how to save it */
         for (int i = 0; i < 9; i++) {
+            if (!hotbar_snapshot_empty(i)) {
+                for (int j = 0; j < 9; j++) creative_push(x, stack_copy(&g_hotbars[i][j]));
+                continue;
+            }
             for (int j = 0; j < 9; j++) {
                 if (j != i) { creative_push(x, stack_make(0, 0, 0)); continue; }
                 ItemStack st = stack_make(339, 1, 0);
@@ -1474,11 +1649,18 @@ static void creative_set_tab(ContainerScreen *cs, Game *g, int tab) {
         }
     } else if (tab != TAB_SEARCH) {
         const ModCreative *mc = mod_creative();
-        if (tab < 12)
+        if (tab < 12) {
+            CreativeMore more = {x, NULL};
+            const CreativeEntry *prev = NULL;
             for (int i = 0; i < N_CREATIVE; i++) {
                 const CreativeEntry *e = &CREATIVE_ITEMS[i];
-                if ((e->tabs & TB(tab)) && item_by_id(e->id)) creative_push(x, creative_make_stack(e));
+                if (!(e->tabs & TB(tab)) || !item_by_id(e->id)) continue;
+                if (prev) mods_reg_creative_between(tab, prev->id, prev->arg, e->id, e->arg, creative_more, &more);
+                prev = e;
+                creative_push(x, creative_make_stack(e));
             }
+            if (prev) mods_reg_creative_between(tab, prev->id, prev->arg, -1, NULL, creative_more, &more);
+        }
         /* Mod items come after vanilla's on a shared tab - a mod adds to the end of a tab, it does not shuffle
          * what was there - and are the whole of a tab the mod owns. */
         for (int i = 0; i < mc->item_count; i++)
@@ -1546,7 +1728,8 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
             for (int i = 0; i < INV_ARMOR; i++) { stack_free(&p->armor[i]); memset(&p->armor[i], 0, sizeof p->armor[i]); }
             stack_free(&p->offhand); memset(&p->offhand, 0, sizeof p->offhand);
             for (int i = 0; i < 4; i++) { stack_free(&g_player_craft.grid[i]); memset(&g_player_craft.grid[i], 0, sizeof(ItemStack)); }
-            craft_recompute(&g_player_craft);
+            stack_free(&g_player_craft.result);   /* slot 0 went out empty with the rest */
+            memset(&g_player_craft.result, 0, sizeof g_player_craft.result);
         } else if (g_selected_tab == TAB_INVENTORY) {
             if (slot >= 0 && slot == x->destroy_slot) {
                 stack_free(cursor);
@@ -1616,13 +1799,16 @@ static void creative_handle_click(ContainerScreen *cs, Game *g, int n, int n2, i
             }
         } else {
             /* hotbar slots / quick craft (ContainerCreative: 45 creative slots, then the hotbar at 45..53). The
-             * container click already drops a thrown item once on the client; the server is told with the slot
-             * packets below, and a THROW whose slot still holds items also sends the creative drop (vanilla reads the
-             * clicked stack after the click, so throwing the last item of a stack sends no drop). */
+             * container click's own drop of a thrown item spawns nothing on the client (player_toss_stack); the
+             * server is told with the slot packets below, and a THROW whose slot still holds items also sends the
+             * creative drop (vanilla reads the clicked stack after the click, so throwing the last item of a stack
+             * sends no drop). A drag is applied by its end event alone (Container.getDragEvent(n2) == 2, which is
+             * n2 & 3 - the drag mode is bits 2..3), and that event, on no slot, sends the whole hotbar: the add
+             * events before it only send their slots' old contents. */
             ItemStack r = container_slot_click(&cs->c, slot >= 0 ? slot : n, n2, type);
             stack_free(&r);
             int size = cs->c.count;
-            if (((n2 >> 2) & 3) == 2) {                             /* Container.getDragEvent(n2) == 2 */
+            if ((n2 & 3) == 2) {                                   /* Container.getDragEvent(n2) == 2, as the drag end is */
                 for (int i = 0; i < 9 && 45 + i < size; i++) creative_send_slot(g, cs->c.slots[45 + i].st, 36 + i);
             } else if (slot >= 0) {
                 creative_send_slot(g, cs->c.slots[slot].st, slot - size + 9 + 36);
@@ -1711,6 +1897,10 @@ static void creative_draw_bg(ContainerScreen *cs, Game *g, int mx, int my, float
     glColor4f(1, 1, 1, 1);
     if (tab_has_scrollbar(g_selected_tab))
         gui_draw_tex(sx, sy + (int)((float)(sy2 - sy - 17) * x->scroll), 232 + (creative_needs_scrollbars(x) ? 0 : 12), 0, 12, 15);
+    /* Forge's drawGuiContainerBackgroundLayer stops here when the selected tab is on another page (search and
+     * inventory excepted, which every page shows): drawn anyway, it lands on the slot the page's own tab has there,
+     * highlighted and with the other page's icon, over a tab that is not the one whose items are showing */
+    if (tab_page(g_selected_tab) != g_tab_page && g_selected_tab != TAB_SEARCH && g_selected_tab != TAB_INVENTORY) return;
     creative_draw_tab(cs, g_selected_tab);
     /* GuiContainerCreative.drawGuiContainerBackgroundLayer: the inventory tab ends with
      * GuiInventory.drawEntityOnScreen(guiLeft + 88, guiTop + 45, 20, guiLeft + 88 - mouseX, guiTop + 45 - 30 - mouseY) */
@@ -1880,8 +2070,8 @@ static void creative_close(ContainerScreen *cs, Game *g) {
     x->items = NULL;
     for (int i = 0; i < 45; i++) stack_free(&g_basic_inv[i]);
     memset(g_basic_inv, 0, sizeof g_basic_inv);
-    /* the survival 2x2 grid is only reachable in the inventory tab (hidden slots); give items back like GuiInventory */
-    craft_return_grid(&g_player_craft, g->player);
+    /* the survival 2x2 grid is only reachable in the inventory tab (hidden slots); closed like GuiInventory's */
+    player_craft_closed(g);
 }
 
 static void creative_layout(ContainerScreen *cs, Game *g) {

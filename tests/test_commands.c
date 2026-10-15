@@ -7,7 +7,7 @@
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_commands.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_commands.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_commands.exe ..) */
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_commands.exe ..) */
 #include "../src/commands.h"
 #include "../src/gui.h"
 #include "../src/entity.h"
@@ -343,10 +343,68 @@ static void test_commands(void) {
     run("setblock 0 4 5 chest");
     CHECK("/blockdata on a chest", strstr(run("blockdata 0 4 5 {CustomName:\"Box\"}"), "Block data updated to: {") == last() && strstr(last(), "CustomName:\"Box\""), "%s", last());
     CHECK("/blockdata unchanged", strstr(run("blockdata 0 4 5 {CustomName:\"Box\"}"), RED "The data tag did not change: {") == last(), "%s", last());
+    {
+        /* CommandBlockBaseLogic.sendMessage: LastOutput is "[HH:mm:ss] " with the message component as its sibling */
+        char lo[1024];
+        commands_run_logic(w, NULL, 0.5, 4.5, 0.5, "testforblock 0 4 5 stone", lo, sizeof lo);
+        CHECK("LastOutput keeps the translation component (red, its arguments)",
+              !strncmp(lo, "{\"extra\":[{\"color\":\"red\",\"translate\":\"commands.testforblock.failed.tile\",\"with\":[\"0\",\"4\",\"5\",", 87) &&
+              strstr(lo, "],\"text\":\"[") != NULL, "%s", lo);
+    }
+    /* TileEntityChest.writeToNBT lists Lock "" and an empty Items list, in NBTTagCompound's HashMap order */
+    CHECK("/blockdata prints writeToNBT", !strcmp(run("blockdata 0 4 5 {CustomName:\"Crate\"}"),
+          "Block data updated to: {CustomName:\"Crate\",x:0,y:4,z:5,Items:[],id:\"minecraft:chest\",Lock:\"\"}"), "%s", last());
+    CHECK("/blockdata restating a default is no change", strstr(run("blockdata 0 4 5 {Lock:\"\",Items:[]}"), RED "The data tag did not change: {") == last(), "%s", last());
+    CHECK("/testforblock template naming a default field", !strcmp(run("testforblock 0 4 5 chest -1 {Lock:\"\"}"), "Successfully found the block at 0, 4, 5"), "%s", last());
+    run("setblock 1 4 5 noteblock");
+    CHECK("/blockdata noteblock clamps the note (readFromNBT)", !strcmp(run("blockdata 1 4 5 {note:40b}"),
+          "Block data updated to: {note:40b,powered:0b,x:1,y:4,z:5,id:\"minecraft:noteblock\"}") &&
+          strstr(run("blockdata 1 4 5 {note:24b}"), RED "The data tag did not change") == last(), "%s", last());
     CHECK("/blockdata not a tile", !strcmp(run("blockdata 5 4 5 {a:1}"), RED "The target block is not a data holder block"), "%s", last());
     CHECK("/replaceitem block chest", !strcmp(run("replaceitem block 0 4 5 slot.container.3 diamond 2"), "Replaced slot slot.container.3 with 2 * [Diamond]"), "%s", last());
     CHECK("/testforblock chest with NBT", !strcmp(run("testforblock 0 4 5 chest -1 {Items:[{Slot:3b,id:\"minecraft:diamond\"}]}"), "Successfully found the block at 0, 4, 5"), "%s", last());
     CHECK("/testforblock NBT mismatch", !strcmp(run("testforblock 0 4 5 chest * {Items:[{Slot:4b}]}"), RED "The block at 0, 4, 5 did not have the required NBT keys"), "%s", last());
+    /* [items] TileEntityBeacon is an IInventory of one slot (the payment): setInventorySlotContents takes any item at
+     * any count (isItemValidForSlot is the GUI slot's business), a slot past it is ignored but still reported, and
+     * neither the save nor the update tag carries it */
+    {
+        Nbt *tile_get(World *w, int x, int y, int z);                              /* tileentity.c */
+        void tile_items_load(const Nbt *tile, ItemStack *slots, int count);        /* crafting.c */
+        void tile_prepare_save(Nbt *list);                                         /* tileentity.c */
+        Nbt *sv_tile_update_tag(const Nbt *te);                                    /* server_chunks.c */
+        run("setblock 3 4 5 beacon");
+        CHECK("/replaceitem block beacon: 64 emeralds", !strcmp(run("replaceitem block 3 4 5 slot.container.0 emerald 64"),
+              "Replaced slot slot.container.0 with 64 * [Emerald]"), "%s", last());
+        Nbt *bt = tile_get(w, 3, 4, 5);
+        ItemStack pay = {0};
+        if (bt) tile_items_load(bt, &pay, 1);
+        CHECK("the beacon's payment holds all 64", pay.id == 388 && pay.count == 64, "%d x%d", pay.id, pay.count);
+        stack_free(&pay);
+        CHECK("/replaceitem block beacon: a sword is not refused", !strcmp(run("replaceitem block 3 4 5 slot.container.0 diamond_sword"),
+              "Replaced slot slot.container.0 with 1 * [Diamond Sword]"), "%s", last());
+        CHECK("/replaceitem block beacon: slot 1 is ignored, still reported", !strcmp(run("replaceitem block 3 4 5 slot.container.1 dirt"),
+              "Replaced slot slot.container.1 with 1 * [Dirt]"), "%s", last());
+        memset(&pay, 0, sizeof pay);
+        if (bt) tile_items_load(bt, &pay, 1);
+        CHECK("the payment is the sword", pay.id == 276 && pay.count == 1, "%d x%d", pay.id, pay.count);
+        stack_free(&pay);
+        Nbt *list = nbt_new(TAG_LIST, "TileEntities");
+        list->list_type = TAG_COMPOUND;
+        if (bt) nbt_add(list, nbt_clone(bt));
+        tile_prepare_save(list);
+        Nbt *upd = bt ? sv_tile_update_tag(bt) : NULL;
+        CHECK("beacon: the payment is neither saved nor sent", bt && list->count == 1 && !nbt_get(list->children[0], "Items") && upd &&
+              !nbt_get(upd, "Items"), "save %d update %d", bt && list->count ? nbt_get(list->children[0], "Items") != NULL : -1,
+              upd ? nbt_get(upd, "Items") != NULL : -1);
+        nbt_free(list);
+        nbt_free(upd);
+        /* TileEntityLockableLoot.setInventorySlotContents: fillWithLoot(null) first */
+        run("setblock 4 4 5 chest 0 replace {LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:5L}");
+        run("replaceitem block 4 4 5 slot.container.0 stone");
+        Nbt *ct = tile_get(w, 4, 4, 5);
+        CHECK("/replaceitem on a loot chest rolls its loot first", ct && !nbt_get(ct, "LootTable") && nbt_get(ct, "Items") &&
+              nbt_get(ct, "Items")->count > 1, "items %d", ct && nbt_get(ct, "Items") ? nbt_get(ct, "Items")->count : -1);
+    }
 
     /* entities: summon / tp / teleport / kill / entitydata / testfor / execute */
     CHECK("/summon cow with NBT", !strcmp(run("summon cow 2 4 8 {CustomName:\"Bessie\",Tags:[\"moo\"]}"), "Object successfully summoned"), "%s", last());
@@ -378,6 +436,9 @@ static void test_commands(void) {
     CHECK("/entitydata rename", strstr(run("entitydata @e[tag=moo] {CustomName:\"Daisy\"}"), "Entity data updated to: {") == last(), "%s", last());
     n = sel("@e[tag=moo]", o);
     CHECK("entitydata kept UUID and tag, new name", n == 1 && o[0]->custom_name && !strcmp(o[0]->custom_name, "Daisy") && cow && o[0]->uuid_most == cow->uuid_most, "n=%d", n);
+    CHECK("entitydata reads into the same entity (readFromNBT: same runtime id)", n == 1 && o[0] == cow && !cow->isDead, "");
+    run("entitydata @e[tag=moo] {UUIDMost:5L,UUIDLeast:7L,Silent:1b}");
+    CHECK("entitydata cannot change the UUID", cow->uuid_most != 5 && cow->silent, "");
     CHECK("/entitydata on the player", !strcmp(run("entitydata @p {a:1}"), RED "Player is a player and cannot be changed"), "%s", last());
     G->chat_count = 0;
     CHECK("/kill @e[type=zombie] (two invocations)", commands_execute(G, "kill @e[type=zombie]") && commands_last_success() == 2 && !strcmp(last(), "Killed Bob"), "%s", last());
@@ -400,6 +461,13 @@ static void test_commands(void) {
     CHECK("/tellraw", !strcmp(run("tellraw @p {\"text\":\"raw\"}"), "raw\xC2\xA7" "r"), "%s", last());   /* getFormattedText ends every component with a reset */
     CHECK("/tellraw bad json", !strcmp(run("tellraw @p hello"), RED "Invalid json: malformed JSON at line 1 column 1 path $"), "%s", last());
     CHECK("/tellraw {} ", !strcmp(run("tellraw @p {}"), RED "Invalid json: "), "%s", last());
+    /* Gson's own messages and paths; text after the first value is not read; a getAsString on an object is no
+     * JsonParseException */
+    CHECK("/tellraw path in the message", !strcmp(run("tellraw @p {\"a\":x}"), RED "Invalid json: malformed JSON at line 1 column 6 path $.a"), "%s", last());
+    CHECK("/tellraw trailing comma", !strcmp(run("tellraw @p {\"text\":\"a\",}"), RED "Invalid json: Expected name at line 1 column 14 path $.text"), "%s", last());
+    CHECK("/tellraw unterminated array", !strcmp(run("tellraw @p [\"a\" \"b\"]"), RED "Invalid json: Unterminated array at line 1 column 7 path $[1]"), "%s", last());
+    CHECK("/tellraw text after the value is ignored", !strcmp(run("tellraw @p {\"text\":\"hi\"} junk"), "hi\xC2\xA7" "r"), "%s", last());
+    CHECK("/tellraw text that is an object", !strcmp(run("tellraw @p {\"text\":{}}"), RED "An unknown error occurred while attempting to perform this command"), "%s", last());
     CHECK("/title actionbar", !strcmp(run("title @p actionbar {\"text\":\"bar\"}"), "Title command successfully executed") && !strcmp(G->title_overlay, "bar"), "%s", G->title_overlay);
     CHECK("/title @p times", !strcmp(run("title @p times"), RED "Usage: /title <player> times <fadeIn> <stay> <fadeOut>"), "%s", last());
     CHECK("/help 1 header (50 commands: 8 pages)", strstr(run("help"), "Tip: Use the <tab> key") != NULL && strstr(line_back(8), "--- Showing help page 1 of 8") != NULL, "%s", line_back(8));
@@ -722,6 +790,19 @@ static void test_scoreboard(void) {
     sb_sync_client();
     side = net_sidebar_objective();
     CHECK("sidebar.team.<colour> wins for the player's team", side && !strcmp(side->name, "hp"), "%s", side ? side->name : "(none)");
+    /* the client copy has no fixed limits: 40 teams and 300 scores all arrive */
+    for (int i = 0; i < 40; i++) { char c[96]; snprintf(c, sizeof c, "scoreboard teams add many%d", i); run(c); }
+    run("scoreboard objectives add manyobj dummy");
+    run("scoreboard objectives setdisplay belowName manyobj");
+    for (int i = 0; i < 300; i++) { char c[96]; snprintf(c, sizeof c, "scoreboard players set #f%d manyobj %d", i, i); run(c); }
+    sb_sync_client();
+    int teams_seen = 0, scores_seen = 0;
+    for (int i = 0; i < g_net.team_cap; i++) teams_seen += g_net.teams[i].used && !strncmp(g_net.teams[i].name, "many", 4);
+    for (int i = 0; i < g_net.score_cap; i++) scores_seen += g_net.scores[i].used && !strcmp(g_net.scores[i].objective, "manyobj");
+    CHECK("client mirror: 40 extra teams and 300 scores", teams_seen == 40 && scores_seen == 300, "%d %d", teams_seen, scores_seen);
+    for (int i = 0; i < 40; i++) { char c[96]; snprintf(c, sizeof c, "scoreboard teams remove many%d", i); run(c); }
+    run("scoreboard objectives remove manyobj");
+    sb_sync_client();
 
     /* tellraw / title: TextComponentUtils.processComponent */
     run("scoreboard players set Player q 77");

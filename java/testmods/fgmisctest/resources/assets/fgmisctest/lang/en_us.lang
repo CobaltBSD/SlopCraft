@@ -1,0 +1,5 @@
+tile.fgmisctest.new_block.name=New Block
+tile.fgmisctest.old_block.name=Old Block
+item.fgmisctest.new_item.name=New Item
+item.fgmisctest.old_item.name=Old Item
+item.fgmisctest.ephemeral.name=Ephemeral

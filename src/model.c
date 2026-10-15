@@ -16,6 +16,7 @@
 #include "mods.h"
 #include "assets.h"
 #include "util.h"
+#include "ultrafps.h"   /* UltraFPS: atlas resolution, atlas limit, animated textures */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -546,6 +547,7 @@ static int g_sprite_cap;
 static int g_missing_sprite = -1;
 static int g_stitch_mips = 4;
 static int g_uploaded_levels = -1;
+static int g_tex_skip;          /* UltraFPS: mip levels the GPU's atlas starts below the CPU's level 0 */
 
 static int sprite_register(const char *name_in) {
     char name[128];
@@ -634,11 +636,9 @@ static int sprite_load(int idx) {
     }
     snprintf(path, sizeof path, "textures/%s.png", s->name);
     size_t len;
-    uint8_t *png = assets_load("minecraft", path, &len);
-    if (!png) { log_warn("models: using missing texture, unable to load %s", path); return 0; }
-    int w, h;
-    uint8_t *img = png_decode(png, len, &w, &h);
-    free(png);
+    int w, h, found;
+    uint8_t *img = assets_load_png_found("minecraft", path, &w, &h, &found);   /* decoded ahead when it could be */
+    if (!found) { log_warn("models: using missing texture, unable to load %s", path); return 0; }
     if (!img) { log_warn("models: unable to decode %s", path); return 0; }
     /* [gui] FallbackResourceManager.getResource: the .mcmeta comes from the top-most pack at or above the texture's */
     uint8_t *meta = assets_load_mcmeta("minecraft", path, &len);
@@ -910,6 +910,10 @@ static int build_atlas(void) {
     g_holders = xcalloc((size_t)n_all, sizeof(Holder));
     int nh = 0;
     int levels = g_stitch_mips;
+    /* UltraFPS "Textures" / "Atlas Limit": the GPU gets the atlas from a lower mip level down (models_upload_atlas),
+     * which needs every sprite on that level's grid - so the sprites are laid out for four levels whatever the
+     * Mipmap Levels slider says (the dropping below still caps it at what the smallest sprite allows) */
+    if (ultra_texture_skip() > 0 || ultra_atlas_limit(0x40000000) < 0x40000000) levels = 4;
     g_mip_stitch_level = levels;
     int n2 = 0x7FFFFFFF, n3 = 1 << levels;
     for (int i = 0; i < n_all; i++) {
@@ -954,7 +958,7 @@ static int build_atlas(void) {
      * can want more than the driver will give; vanilla then throws StitcherException ("Maybe try a lower
      * resolution resourcepack?") and drops every pack, which is at least visible. Building an atlas the driver
      * silently refuses is not. */
-    st.max_w = st.max_h = models_gl_max_texture_size();
+    st.max_w = st.max_h = models_gl_max_texture_size();   /* (UltraFPS' Atlas Limit is applied at upload) */
     for (int i = 0; i < nh; i++) {
         if (!stitch_allocate(&st, i)) {
             log_warn("models: unable to fit %s into the atlas", A->sprites[g_holders[i].sprite].name);
@@ -1593,8 +1597,15 @@ static void item_collect_textures(const MBlock *m) {
 
 static int g_models_ready;
 
+/* the loading screen's progress bars (gui_splash.c): Forge's ModelLoader and TextureMap push these while the
+ * resources load, and they are no-ops when no loading screen is up (a resource reload, the tests) */
+int  splash_push(const char *title, int steps);
+void splash_step(int bar, const char *message);
+void splash_pop(int bar);
+
 int models_init(void) {
     models_time(NULL);
+    assets_prefetch_models();          /* the files below, read ahead on workers (assets.c); already running at start-up */
     if (g_models_ready) models_shutdown();
     rot_init();
     uvrot_init();
@@ -1602,11 +1613,14 @@ int models_init(void) {
     g_scale_general = 1.0f / (float)cos(0.7853981852531433) - 1.0f;
 
     /* 1. blockstates for every registered block state */
-    int total_states = 0;
+    int total_states = 0, block_count = 0;
     StatePlan *plans[4096] = {0};
+    for (int id = 0; id < BLOCK_COUNT_MAX && id < 4096; id++) if (BLOCKS[id]) block_count++;
+    int bar = splash_push("ModelLoader: blocks", block_count);   /* ModelLoader.loadBlocks */
     for (int id = 0; id < BLOCK_COUNT_MAX && id < 4096; id++) {
         Block *b = BLOCKS[id];
         if (!b) continue;
+        splash_step(bar, b->name);
         plans[id] = xcalloc((size_t)b->state_count, sizeof(StatePlan));
         for (int si = 0; si < b->state_count; si++) {
             StatePlan *pl = &plans[id][si];
@@ -1639,6 +1653,7 @@ int models_init(void) {
         }
     }
 
+    splash_pop(bar);
     models_time("blockstates");
     /* 2. texture collection (ModelBakery.getVariantsTextureLocations + getItemsTextureLocations) */
     g_missing_vlist.v = xcalloc(1, sizeof(Variant));
@@ -1665,12 +1680,15 @@ int models_init(void) {
     }
     NameList items = {0};
     assets_list("minecraft", "models/item/", item_model_visit, &items);
+    bar = splash_push("ModelLoader: items", items.n);           /* ModelLoader.loadItemModels */
     for (int i = 0; i < items.n; i++) {
+        splash_step(bar, items.names[i]);
         MBlock *m = model_get(items.names[i]);
         if (m) item_collect_textures(m);
         free(items.names[i]);
     }
     free(items.names);
+    splash_pop(bar);
     for (size_t i = 0; i < sizeof BUILTIN_TEXTURES / sizeof BUILTIN_TEXTURES[0]; i++) sprite_register(BUILTIN_TEXTURES[i]);
     models_time("texture collection");
     /* the mods' own sprites (TextureStitchEvent.Pre, sc.models.sprite) */
@@ -1681,7 +1699,11 @@ int models_init(void) {
 
     models_time("mods' sprites");
     /* 3. atlas */
-    if (!build_atlas()) return 0;
+    bar = splash_push("Texture stitching", 1);                   /* TextureMap.loadTextureAtlas */
+    splash_step(bar, "Stitching the block atlas");
+    int stitched = build_atlas();
+    splash_pop(bar);
+    if (!stitched) { assets_prefetch_end(); return 0; }
     models_time("atlas");
     if (g_models_mod_after_atlas) g_models_mod_after_atlas();   /* TextureStitchEvent.Post: the sprites' places */
     models_time("mods' atlas event");
@@ -1694,11 +1716,13 @@ int models_init(void) {
                     for (int s = 0; s < plans[id][si].def->nsel; s++)
                         if (plans[id][si].def->sel[s].list.bake_done == 2) plans[id][si].def->sel[s].list.bake_done = 0;
     g_missing_set = vlist_bake(&g_missing_vlist);
-    if (!g_missing_set) { log_warn("models: unable to bake the missing model"); return 0; }
+    if (!g_missing_set) { log_warn("models: unable to bake the missing model"); assets_prefetch_end(); return 0; }
 
+    bar = splash_push("ModelLoader: baking", block_count + (g_models_mod_bake ? 1 : 0));   /* ModelLoader.setupModelRegistry */
     for (int id = 0; id < BLOCK_COUNT_MAX && id < 4096; id++) {
         Block *b = BLOCKS[id];
         if (!b) continue;
+        splash_step(bar, b->name);
         g_states[id] = xcalloc((size_t)b->state_count, sizeof(StateEntry));
         const char *special = special_particle(b);
         for (int si = 0; si < b->state_count; si++) {
@@ -1744,8 +1768,13 @@ int models_init(void) {
              total_states, g_variant_sets, g_baked_models, g_baked_quads, g_block_atlas.sprite_count);
     g_models_ready = 1;
     models_time("bake");
-    if (g_models_mod_bake) g_models_mod_bake();   /* ModelBakeEvent: the mods' own models */
+    if (g_models_mod_bake) {
+        splash_step(bar, "ModelBakeEvent");
+        g_models_mod_bake();                      /* ModelBakeEvent: the mods' own models */
+    }
+    splash_pop(bar);
     models_time("mods' bake");
+    assets_prefetch_end();
     return 1;
 }
 
@@ -2200,10 +2229,12 @@ static uint8_t **generate_mips(const uint8_t *lvl0, int w, int h, int levels) {
  * format of any one of them, so the swizzle was taken out again rather than paid for nothing. The measurement is
  * in the manual, chapter "Performance". */
 static void upload_frame_levels(const Sprite *s, uint8_t **levels, int nlev) {
-    for (int l = 0; l <= nlev; l++) {
+    /* g_tex_skip: the CPU levels above the GPU's level 0 (UltraFPS "Textures"; 0 otherwise) */
+    for (int l = g_tex_skip; l <= nlev; l++) {
         int w = s->w >> l, h = s->h >> l;
         if (w <= 0 || h <= 0) break;
-        GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE, levels[l]);
+        GLCALL(TexSubImage2D)(GL_TEXTURE_2D, l - g_tex_skip, s->x >> l, s->y >> l, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
+                              levels[l]);
     }
 }
 
@@ -2230,6 +2261,21 @@ void models_upload_atlas(int mipmap_levels) {
     if (!gl_load()) { log_warn("models: OpenGL not available for atlas upload"); return; }
     gamma_init();
     int levels = clampi(mipmap_levels, 0, A->mip_levels);
+    /* UltraFPS "Textures" and "Atlas Limit": the texture the GPU holds starts `skip` levels down the mip chain - half,
+     * a quarter, an eighth of the resolution in each direction - and the sprites' texture coordinates, which are
+     * fractions of the atlas, stay what they are. skip is 0 when the mode is off. The chain is built on the CPU as
+     * far as skip + the levels the slider asks for, and only the lower part is uploaded. */
+    int skip = ultra_texture_skip();
+    {
+        int limit = ultra_atlas_limit(models_gl_max_texture_size());
+        while (skip < A->mip_levels && ((A->width >> skip) > limit || (A->height >> skip) > limit)) skip++;
+    }
+    if (skip > A->mip_levels) skip = A->mip_levels;
+    int gl_levels = levels + skip > A->mip_levels ? A->mip_levels - skip : levels;
+    levels = skip + gl_levels;      /* the CPU's chain: levels 0 .. skip + gl_levels */
+    g_tex_skip = skip;
+    if (skip) log_info("models: UltraFPS atlas at 1/%d resolution (%dx%d), %d mip level(s)", 1 << skip, A->width >> skip,
+                       A->height >> skip, gl_levels);
     /* free previous mip data */
     for (int i = 0; i < A->sprite_count; i++) {
         SpriteX *x = &g_spx[i];
@@ -2270,23 +2316,24 @@ void models_upload_atlas(int mipmap_levels) {
     }
     GLCALL(BindTexture)(GL_TEXTURE_2D, A->gl_texture);
     GLCALL(PixelStorei)(GL_UNPACK_ALIGNMENT, 1);
-    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels);
+    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, gl_levels);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, 0);
-    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, levels);
-    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels > 0 ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
+    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, gl_levels);
+    GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_levels > 0 ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     GLCALL(TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    for (int l = 0; l <= levels; l++)
-        GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, A->width >> l, A->height >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv[l]);
+    for (int l = 0; l <= gl_levels; l++)   /* (skip is 0 outside UltraFPS: GL level l is the CPU's level l) */
+        GLCALL(TexImage2D)(GL_TEXTURE_2D, l, GL_RGBA, A->width >> (l + skip), A->height >> (l + skip), 0, GL_RGBA,
+                           GL_UNSIGNED_BYTE, lv[l + skip]);
     /* OpenGL 1.1 has no GL_TEXTURE_MAX_LEVEL: a mipmapped texture is incomplete (and texturing silently
      * disabled) unless every level down to 1x1 exists. Fill the tail with box-filtered levels; on GL >= 1.2
      * MAX_LEVEL keeps sampling within vanilla's levels. */
-    if (levels > 0) {
+    if (gl_levels > 0) {
         int pw = A->width >> levels, ph = A->height >> levels;
         uint8_t *prev = xmalloc((size_t)pw * (size_t)ph * 4);
         memcpy(prev, lv[levels], (size_t)pw * (size_t)ph * 4);
-        for (int l = levels + 1; pw > 1 || ph > 1; l++) {
+        for (int l = gl_levels + 1; pw > 1 || ph > 1; l++) {
             int nw = pw > 1 ? pw / 2 : 1, nh = ph > 1 ? ph / 2 : 1;
             uint8_t *next = xmalloc((size_t)nw * (size_t)nh * 4);
             for (int y = 0; y < nh; y++)
@@ -2306,7 +2353,7 @@ void models_upload_atlas(int mipmap_levels) {
     }
     for (int l = 1; l <= levels; l++) free(lv[l]);
     free(lv);
-    g_uploaded_levels = levels;
+    g_uploaded_levels = gl_levels;
 
     /* ModelBakery.setupModelRegistry drops a sprite's pixel data once the atlas is built, and vanilla never keeps
      * a whole-atlas bitmap at all - it uploads sprite by sprite. Both matter at high resolution: with a 512x pack
@@ -2330,9 +2377,14 @@ void models_upload_atlas(int mipmap_levels) {
 
 static int interpolate_color(double d, int a, int b) { return (int)(d * (double)a + (1.0 - d) * (double)b); }
 
-void models_tick_animations(void) {
+void models_tick_animations(void) { models_tick_animations_n(1); }
+
+/* TextureMap.updateAnimations n times over, as n client ticks run it; each sprite's frame goes up once, the last one
+ * those ticks would have uploaded (what the atlas holds afterwards is the same). A frame that ran several ticks - a
+ * slow one - pays for the GL uploads once (game.c runs them after the frame's ticks). */
+void models_tick_animations_n(int n) {
     TextureAtlas *A = &g_block_atlas;
-    if (!g_models_ready) return;
+    if (!g_models_ready || n <= 0) return;
     /* SC_NO_ANIM freezes every animated sprite on its first frame. It exists for screenshot comparisons: water,
      * lava, fire and the portal advance with the tick, which is wall-clock paced, so the same scripted frame of
      * two runs catches them at different phases and tens of thousands of pixels differ between two runs of one
@@ -2340,40 +2392,47 @@ void models_tick_animations(void) {
     static int frozen = -1;
     if (frozen < 0) frozen = getenv("SC_NO_ANIM") != NULL;
     if (frozen) return;
+    if (!UF_ON(animated_textures)) return;   /* UltraFPS "Animated Textures: OFF": the frames shown now stay */
     int gl = A->gl_texture && g_uploaded_levels >= 0 && gl_load();
     if (gl) GLCALL(BindTexture)(GL_TEXTURE_2D, A->gl_texture);
     for (int i = 0; i < A->sprite_count; i++) {
         SpriteX *x = &g_spx[i];
         Sprite *s = &A->sprites[i];
         if (!x->ok || !x->animated || s->anim_len <= 0) continue;
-        s->anim_tick++;
-        if (s->anim_tick >= s->frame_time[s->anim_index]) {
-            int n = s->frame_order[s->anim_index];
-            s->anim_index = (s->anim_index + 1) % s->anim_len;
-            s->anim_tick = 0;
-            int n3 = s->frame_order[s->anim_index];
-            if (n != n3 && n3 >= 0 && n3 < x->frame_count && gl && x->mips)
-                upload_frame_levels(s, x->mips[n3], x->mip_levels);
-        } else if (s->interpolate && gl && x->mips) {
-            double d = 1.0 - (double)s->anim_tick / (double)s->frame_time[s->anim_index];
-            int n3 = s->frame_order[s->anim_index];
-            int n2 = s->frame_order[(s->anim_index + 1) % s->anim_len];
-            if (n3 == n2 || n2 < 0 || n2 >= x->frame_count || n3 < 0 || n3 >= x->frame_count) continue;
-            if (!x->interp) x->interp = xcalloc((size_t)x->mip_levels + 1, sizeof(uint8_t *));
-            for (int l = 0; l <= x->mip_levels; l++) {
-                int npx = (s->w >> l) * (s->h >> l);
-                if (!x->interp[l]) x->interp[l] = xcalloc((size_t)npx + 1, 4);
-                const uint8_t *a = x->mips[n3][l], *b = x->mips[n2][l];
-                uint8_t *o = x->interp[l];
-                for (int p = 0; p < npx; p++) {
-                    o[p * 4 + 0] = (uint8_t)interpolate_color(d, a[p * 4 + 0], b[p * 4 + 0]);
-                    o[p * 4 + 1] = (uint8_t)interpolate_color(d, a[p * 4 + 1], b[p * 4 + 1]);
-                    o[p * 4 + 2] = (uint8_t)interpolate_color(d, a[p * 4 + 2], b[p * 4 + 2]);
-                    o[p * 4 + 3] = a[p * 4 + 3];
-                }
+        int up = 0, frame = 0, n2 = 0;     /* the last upload of the n ticks: 1 a frame, 2 frame and n2 interpolated */
+        double d = 0.0;
+        for (int t = 0; t < n; t++) {
+            s->anim_tick++;
+            if (s->anim_tick >= s->frame_time[s->anim_index]) {
+                int f = s->frame_order[s->anim_index];
+                s->anim_index = (s->anim_index + 1) % s->anim_len;
+                s->anim_tick = 0;
+                int n3 = s->frame_order[s->anim_index];
+                if (f != n3 && n3 >= 0 && n3 < x->frame_count) { up = 1; frame = n3; }
+            } else if (s->interpolate) {
+                int n3 = s->frame_order[s->anim_index];
+                int nx = s->frame_order[(s->anim_index + 1) % s->anim_len];
+                if (n3 == nx || nx < 0 || nx >= x->frame_count || n3 < 0 || n3 >= x->frame_count) continue;
+                up = 2; frame = n3; n2 = nx;
+                d = 1.0 - (double)s->anim_tick / (double)s->frame_time[s->anim_index];
             }
-            upload_frame_levels(s, x->interp, x->mip_levels);
         }
+        if (!up || !gl || !x->mips) continue;
+        if (up == 1) { upload_frame_levels(s, x->mips[frame], x->mip_levels); continue; }
+        if (!x->interp) x->interp = xcalloc((size_t)x->mip_levels + 1, sizeof(uint8_t *));
+        for (int l = 0; l <= x->mip_levels; l++) {
+            int npx = (s->w >> l) * (s->h >> l);
+            if (!x->interp[l]) x->interp[l] = xcalloc((size_t)npx + 1, 4);
+            const uint8_t *a = x->mips[frame][l], *b = x->mips[n2][l];
+            uint8_t *o = x->interp[l];
+            for (int p = 0; p < npx; p++) {
+                o[p * 4 + 0] = (uint8_t)interpolate_color(d, a[p * 4 + 0], b[p * 4 + 0]);
+                o[p * 4 + 1] = (uint8_t)interpolate_color(d, a[p * 4 + 1], b[p * 4 + 1]);
+                o[p * 4 + 2] = (uint8_t)interpolate_color(d, a[p * 4 + 2], b[p * 4 + 2]);
+                o[p * 4 + 3] = a[p * 4 + 3];
+            }
+        }
+        upload_frame_levels(s, x->interp, x->mip_levels);
     }
 }
 

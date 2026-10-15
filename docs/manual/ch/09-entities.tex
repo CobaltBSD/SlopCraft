@@ -137,11 +137,9 @@ stream, so creating an entity never touches the world generator --- which matter
 \java{MathHelper.getRandomUUID(rand)} from the entity's own generator. Attribute-modifier UUIDs, which vanilla takes
 from \java{ThreadLocalRandom}, come from a third, time-seeded generator.
 
-\begin{deviation}{entity ids and UUIDs}
-Vanilla numbers entities with a global counter starting at 0 that never resets; here the counter is per world and
-starts at 1. Ids are never saved, so this is only visible in debugging output and in multiplayer (where the server's
-ids are used anyway). Because the per-entity seed stream starts from a fixed value, the UUIDs of new entities are the
-same from run to run; vanilla's are unpredictable.
+\begin{deviation}{entity ids (DESIGN.md exception 4: no observable effect)}
+Vanilla's global entity id counter starts at 0; here it starts at 1, because 0 means ``none'' in several places. Ids
+are never saved and a client uses the server's, so only debugging output could show the difference.
 \end{deviation}
 
 \subsection{Common NBT}
@@ -182,12 +180,6 @@ therefore survives a load and save unchanged --- \texttt{Tags} (which the \textt
 copy),\texttt{CommandStats}, \texttt{Team}, and whole entities whose id is unknown,
 which are kept verbatim as ``unknown'' entities and written back.
 
-\begin{deviation}{keys kept but not acted on}
-\texttt{Team} is preserved but ignored (there are no scoreboard teams), and so is an item stack's
-\texttt{AttributeModifiers} tag: equipment contributes only the armour, toughness, attack damage and attack speed of
-the item itself. A dropped item never writes \texttt{Owner} or \texttt{Thrower}, and both are removed when a loaded
-item is saved again, so an item reserved for one player by a command becomes free for anyone.
-\end{deviation}
 
 \section{The entity registry}
 
@@ -293,13 +285,11 @@ override or $0.85 \times$ height, as in \java{Entity.getEyeHeight}.
 
 Babies are half size (\java{EntityAgeable.setScale}); slimes and magma cubes scale with their size.
 
-\begin{deviation}{registry details}
-The lookup also accepts the post-1.12 names \texttt{iron\_golem}, \texttt{snow\_golem}, \texttt{evoker},
-\texttt{vindicator}, \texttt{illusioner} and \texttt{end\_crystal}, so \texttt{/summon iron\_golem} works here and
-fails in vanilla. The illusioner has spawn egg colours although vanilla 1.12 registers none; the only effect is that
-kills of it are counted in the statistics. The lightning bolt has size $0 \times 0$ rather than the default
-$0.6 \times 1.8$, and dropped items, experience orbs and end crystals have eye heights of 0.125, 0 and 0 instead of
-0.2125, 0.425 and 1.7 --- which only moves the point from which they are ray-traced for line of sight.
+\begin{deviation}{the lightning bolt's box (DESIGN.md exception 4: no observable effect)}
+Vanilla keeps lightning bolts in \java{World.weatherEffects}, outside the entity list and the chunk lists; here they
+are in the entity list (ticked in a pass of their own before every other entity, left out of the box queries and the
+selectors) with a $0 \times 0$ box instead of the default $0.6 \times 1.8$, so nothing can find them by their box
+either.
 \end{deviation}
 
 \section{The entity tick}
@@ -324,20 +314,19 @@ are removed; living ones take void damage in their own tick.
 
 \paragraph{How far entities tick.} The world keeps one flat list of entities; an entity's chunk is only recorded in
 it. The integrated server loads chunks within the \emph{server view distance}, which is the render distance clamped
-to 3--32 as \java{PlayerChunkMap.setPlayerViewRadius} clamps it, and unloads chunks beyond that distance plus two
-every second, saving their entities into the chunk. Because of the 32-block rule an entity ticks only when every chunk
+to 3--32 as \java{PlayerChunkMap.setPlayerViewRadius} clamps it; a chunk no player watches any more is unloaded by
+\java{ChunkProviderServer}'s rule (chapter~\ref{ch:world}), its entities saved into it, and the overworld's spawn chunks
+stay. Because of the 32-block rule an entity ticks only when every chunk
 within two of its own is loaded, so with view distance $r$ the ticking area reaches $r-2$ chunks from the player:
 at least the $3 \times 3$ chunks around the player, even at render distance 2. (Before the clamp was added, render
 distance 2 left only the player's own chunk ticking, and the entities around the player froze.) Entities in the ring
-between $r-2$ and the unload distance are kept and saved but not ticked, exactly as in vanilla.
+between $r-2$ and $r$ are kept and saved but not ticked, exactly as in vanilla.
 
-\begin{deviation}{tick order}
-Vanilla ticks weather effects (lightning) in a separate pass that ignores the loaded-area test, runs spawning and
-villages inside \java{WorldServer.tick} before any entity, removes dead entities as it goes, and repairs a NaN
-position before ticking. Here lightning bolts are ordinary entities in the list, spawning and villages run at the
-start of the entity pass, removal is batched, and positions are not checked for NaN. The tail of
-\java{EntityLivingBase.updateRidden} (clearing the fall distance of a mob that rides) is not ported, so a mob that has
-been riding keeps the fall distance it had when it mounted. Vehicles carry at most four passengers.
+\begin{deviation}{dead entities in box queries (DESIGN.md exception 4: no observable effect)}
+A dead entity stays in the lists until its own turn in the next tick, as in vanilla, but the box queries
+(\java{World.getEntitiesWithinAABB} and the excluding form) leave it out: every vanilla caller either filters dead
+entities itself (\java{IS\_ALIVE}, \java{isEntityAlive}, \java{isDead} checks) or does nothing a player could see to
+them.
 \end{deviation}
 
 \paragraph{Despawning.} \java{EntityLiving.despawnEntity} runs in the AI step of every mob that is not persistent:
@@ -345,13 +334,8 @@ beyond 128 blocks from the nearest player the mob is removed if \texttt{can\_des
 idle ticks, it is removed with chance 1/800 per tick; within 32 blocks the idle counter resets. Monsters add 2 to the
 idle counter in light above 0.5 (\java{EntityMob.onLivingUpdate}) and are removed outright on peaceful. Animals,
 golems and villagers return false from \texttt{can\_despawn}; a mob that picked up an item, was named with a name
-tag or was placed by a structure is persistent.
-
-\begin{deviation}{despawning of named mobs and spectators}
-A mob with any custom name never despawns here. In vanilla only the name tag makes a mob persistent; a mob named by
-\texttt{/summon} or hatched from a renamed spawn egg still despawns. A spectator also counts as the nearest player,
-so a spectator keeps the mobs around it from despawning, which vanilla's \java{NOT\_SPECTATING} filter prevents.
-\end{deviation}
+tag or was placed by a structure is persistent. A name given any other way (\texttt{/summon}, a renamed spawn egg)
+does not protect a mob, and the nearest player is the nearest non-spectator.
 
 \section{Movement and collision}
 
@@ -393,10 +377,6 @@ ticks at a time without damage. As in vanilla, \java{attackEntityFrom} itself do
 Resistance effect blocks fire damage there), and \java{isBurning} and therefore \java{canRenderOnFire} are false for
 fire-immune entities, so they never show the burning overlay.
 
-\begin{deviation}{sneaking edges and rain}
-The sneaking edge test applies to every move of the player, not only its own movement (vanilla restricts it to
-\java{MoverType.SELF} and \java{PLAYER}), and players are put out only by water, not by rain.
-\end{deviation}
 
 \subsection{Travel}
 
@@ -498,20 +478,12 @@ on load. The modifiers the game adds itself --- potion effects (Table~\ref{tab:e
 boost, the random spawn bonuses, the zombie leader bonus, the endermen's and pigmen's attacking speed boost, the
 witch's drinking penalty, the shulker's closed-shell armour --- use vanilla's names, UUIDs and operations.
 
-Equipment is not applied as modifiers. \texttt{entity\_attribute} adds the armour and toughness of each armour
-piece in its own slot and the attack damage and speed of the main-hand item to the operation-0 sum; the result is the
-same as vanilla's modifiers with the fixed item UUIDs, but those modifiers never appear in the entity's
-\texttt{Attributes}, and an item's own \texttt{AttributeModifiers} tag is ignored. Sprinting likewise is not the
-vanilla $+30\,\%$ operation-2 modifier: the player's land speed is multiplied by 1.3 directly, which is the same number
-while no other modifier is present.
+Equipment works as in \java{EntityLivingBase.onUpdate}: each slot's \java{ItemStack.getAttributeModifiers} --- the
+stack's \texttt{AttributeModifiers} tag, else the item's own weapon or armour modifiers with their fixed UUIDs --- is
+applied in \java{EntityEquipmentSlot} order, a later modifier with the same UUID replacing an earlier one. Sprinting
+is the vanilla ``Sprinting speed boost'' ($+30\,\%$, operation 2, not saved), present exactly while sprinting, and
+the player's walking speed is its movement speed attribute, so Speed and Slowness change it.
 
-\begin{deviation}{the player's speed and jump ignore potion effects}
-The player's walking speed is its \texttt{walkSpeed} ability (0.1) times 1.3 when sprinting; it never reads the
-movement speed attribute, so Speed and Slowness change the attribute (and the field of view) but not how fast the
-player walks. The player's jump is a fixed 0.42 plus the sprint boost, without the $0.1(a+1)$ of Jump Boost, so the
-effect lowers fall damage but does not raise the jump. Mobs use \java{EntityLivingBase.jump} and their attributes and
-are not affected.
-\end{deviation}
 
 \subsection{Health, damage and invulnerability ticks}
 
@@ -519,6 +491,9 @@ are not affected.
 folded in:
 
 \begin{enumerate}[nosep]
+  \item A served player changing dimension ignores everything, \texttt{/kill} included, from
+        \java{changeDimension} until its client confirms the teleport that follows, and through the End exit's
+        credits until the respawn (\java{EntityPlayerMP.isInvulnerableDimensionChange}).
   \item An invulnerable entity ignores everything but \texttt{/kill} and the void; a type may refuse other sources
         (\java{isEntityInvulnerable}); an animal falls out of love; a creative or spectator player, a dead player
         or an entity at 0 health ignores the hit. The idle timer resets.
@@ -551,12 +526,6 @@ The Totem of Undying (either hand, not against the void) is used up: health beco
 Regeneration II for 900 ticks and Absorption II for 100 ticks are given, and entity state 35 plays the totem sound and
 particles.
 
-\begin{deviation}{shield sound and client effects}
-The block sound plays for every blocked hit (vanilla sends it with the full-hit entity state only), and the random
-direction of knockback without a source uses the world generator rather than \java{Math.random}. The hurt, block,
-thorns, drown and burn entity states are not broadcast; the local client plays their sounds and flash directly, so
-only a remote observer would notice.
-\end{deviation}
 
 \subsection{Armour and protection}
 \label{sec:ent-armour}
@@ -574,10 +543,6 @@ Protection against explosions and $2L$ for Projectile Protection against project
 harms creative players (the void). Four pieces of Protection IV thus give 16, i.e.\ 64\,\% less damage; Feather
 Falling IV on top of that reaches the cap of 20 (80\,\%) for falls.
 
-\begin{deviation}{blast protection knockback}
-The fire-time and blast knockback reductions ($-15\,\%$ per level) have the 1.12 form, but the blast one is never
-applied (Section~\ref{sec:ent-explosions}).
-\end{deviation}
 
 \subsection{Potion effects}
 
@@ -693,11 +658,6 @@ The elytra loses one durability every 20 ticks of flight. A firework rocket used
 (Section~\ref{sec:ent-misc}). The local player's gliding sound fades in over 20 ticks after a silent 20 and follows
 the speed.
 
-\begin{deviation}{elytra trigonometry and enchantment slots}
-The glide uses the C library's sine and cosine; vanilla uses the 65536-entry lookup table of \java{MathHelper}. The
-difference is below $10^{-4}$ per tick and only shows over very long glides. Depth Strider and Respiration are read
-from every armour slot rather than the boots or helmet, which only matters for enchantments applied by command.
-\end{deviation}
 
 \section{Damage sources and combat}
 
@@ -764,11 +724,6 @@ through \java{EntityMob.attackEntityAsMob}: the attack damage attribute plus the
 $0.5 \times$ level (slowing the attacker to 0.6 of its speed), Fire Aspect, and the target's thorns. An axe that lands on
 a shield user who is not blocking has a $25\,\% + 5\,\%$ per Efficiency level chance to put the shield on cooldown.
 
-\begin{deviation}{attack particles}
-The crit particles are one burst of 16; vanilla's particle emitter repeats for three ticks. The damage indicator
-particles have no vertical velocity; vanilla's have a Gaussian spread of 0.2 on every axis. Clicking a target that
-cannot be attacked (an item or experience orb) also resets the attack cooldown.
-\end{deviation}
 
 \subsection{Shields}
 \label{sec:ent-shields}
@@ -800,14 +755,6 @@ explosion damage and is pushed by $i$ along the direction from the centre to its
 \texttt{explosion.player} naming the exploder when that is living (creeper, ghast fireball's shooter, wither), plain
 \texttt{explosion} otherwise. Spectators and flying creative players are not pushed.
 
-\begin{deviation}{explosions and entities}
-Blast Protection's knockback reduction ($-15\,\%$ per level, \java{EnchantmentProtection.getBlastDamageReduction})
-is never applied, so mobs in blast-protection armour are thrown as far as unarmoured ones (a vanilla player's own
-knockback is not reduced either, because the client applies the unreduced value from the packet). Invisible armour
-stands are not immune. Primed TNT does not remember who lit it, so its explosion is always plain
-\texttt{explosion}: a TNT death reads ``blew up'' rather than ``was blown up by'' the player, and a mob killed by
-player-lit TNT drops no player-kill experience or loot.
-\end{deviation}
 
 \subsection{Death messages}
 
@@ -817,13 +764,12 @@ and whether the victim was on a ladder, vines or in water. The message picks the
 most damage (a player that dealt at least a third of that wins); it produces \texttt{death.attack.<type>}, its
 \texttt{.player} variant when the victim was last fighting someone, its \texttt{.item} variant for a named weapon,
 and the \texttt{death.fell.accident.*}, \texttt{assist}, \texttt{finish} and \texttt{killer} forms. The tracker is
-reset after 100 ticks out of combat (300 in combat). A tamed pet's death message is sent to its owner.
+reset after 100 ticks out of combat (300 in combat). A tamed pet's death message is sent to its owner. The message
+is a text component: the \texttt{death.*} key is translated by each client in its own language, the names carry the
+entity's hover card and insertion (a player's also the \texttt{/msg} suggestion), and a named weapon is the item's
+\texttt{[name]} with its hover tooltip. As in vanilla, the health is lowered before the hit is recorded, and a lethal
+hit clears the earlier entries of a fight, so a lethal fall after a mob's hit reads ``fell from a high place''.
 
-\begin{deviation}{death message text}
-Messages are plain text: the names are captured when the damage is taken, and the \texttt{[item]} of a named weapon
-has no hover tooltip. The tracker entry is recorded before the health is lowered (vanilla records it after), which
-only changes whether a lethal first hit counts as ``in combat''.
-\end{deviation}
 
 \section{Experience}
 
@@ -845,10 +791,6 @@ ticks, and flies towards the nearest player within 8 blocks with an acceleration
 A player collects one orb every 2 ticks; Mending repairs 2 durability per point from a random damaged mending item in
 the hands or armour before the rest goes to the bar.
 
-\begin{deviation}{Mending choice}
-Vanilla picks a random item with Mending among all equipment and gives it nothing if it is undamaged; here the pick
-is among damaged Mending items only, so a damaged item is repaired even when an undamaged Mending item is also worn.
-\end{deviation}
 
 \section{Death and drops}
 \label{sec:ent-death}
@@ -981,12 +923,14 @@ within 75 degrees of the body. \java{EntityBodyHelper} turns the body with the m
 follow the head after 10 ticks. \java{EntitySenses} caches the ``can see'' answers (a ray from eye to eye) for one AI
 tick.
 
+A rider hands its mount its own \java{Path} object, so a jockey's two navigators advance through the same points
+(paths are shared by reference count). Scoreboard teams stop target tasks and protect team mates as in vanilla.
+
 \begin{deviation}{AI details}
-There are no scoreboard teams, so a target task never ends because the target joined the mob's team, and teams
-never protect an entity from being targeted. A rider hands its mount a copy of its path instead of the same object,
-so the two advance through it separately (visible only on jockeys). The senses cache holds 16 entries per answer
-(beyond that the answer is recomputed, not cached) and at most 64 tasks can run at once; neither limit is reached by
-any vanilla mob.
+Allowed as a performance deviation that does not change gameplay (the design document's fourth exception): the
+senses cache holds 16 entries per answer --- beyond that the answer is recomputed, which gives the same result unless
+a block between the two entities changed earlier in the same tick --- and at most 64 tasks can run at once, which no
+vanilla mob comes near.
 \end{deviation}
 
 \section{Path finding}
@@ -1061,12 +1005,14 @@ A navigator that has not moved 1.5 blocks in 100 ticks, or has spent three times
 drops its path. \java{PathWorldListener}: when a block's collision box changes near the remaining part of a path, the
 path is recomputed at once if the last recomputation was more than 20 ticks ago, otherwise at the next opportunity.
 
+The stuck timeout reads the system clock as vanilla's does, so it fires sooner in ticks when the server lags. The point
+table is keyed by \java{PathPoint.makeHash} alone, so two positions whose hashes collide (128 blocks apart along $z$)
+share one point, as in vanilla's \java{IntHashMap}. \java{EntityAIBreakDoor} sends its breaking progress, and the
+crack is drawn on the door.
+
 \begin{deviation}{path finding}
-The stuck timeout counts world ticks at 50\,ms each instead of reading the system clock, so it differs only when the
-server lags. The search reads the live world instead of a \java{ChunkCache} copy; inside the search range the result
-is the same. The point table is keyed by exact coordinates instead of vanilla's lossy hash, whose collisions are at
-least 128 blocks apart and never within one search. \java{EntityAIBreakDoor} computes the breaking progress but no
-crack is drawn on the door. The node pool holds 65536 points, far more than 199 expansions can create.
+Allowed as a performance deviation (the fourth exception): the node pool is a fixed 65536 points, far more than the
+199 expansions of one search can open; vanilla's grows without a limit.
 \end{deviation}
 
 \section{Mobs}
@@ -1198,14 +1144,10 @@ wither & Spawns invulnerable for 220 ticks, healing, then explodes with power 7.
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{monster details}
-A zombie's reinforcement modifiers are merged into one saved modifier after the eighth, which gives the same value.
-An enderman's stare sound plays when its target is set, not on the client's data change, so in multiplayer everyone
-nearby hears it. A slime's size change on a multiplayer client does not snap its yaw or splash. The silverfish's
-\java{setRenderYawOffset} override is missing, visible only for a silverfish riding a boat. A vex remembers its owner
-by id, so an owner that was unloaded is forgotten. On a client world the shulker has no 6-tick teleport slide. A
-spider's skeleton rider and a baby zombie's chicken advance through a copied path (see the AI deviation).
-\end{deviation}
+A vex's owner outlives the evoker as it does in vanilla: after the evoker has died and left the world the vex keeps
+copying its last attack target, and its scoreboard team still counts. A shulker's attached block travels in its
+metadata; after a teleport the client slides the body from the old block over 6 ticks, and an opening shell pushes
+the local player out of its way.
 
 \subsection{Animals and other passive mobs}
 
@@ -1280,7 +1222,7 @@ polar bear & Neutral; attacks players near its cubs, rears up; a hurt cub calls 
   is an adult, the rest cubs \\
 bat & Hangs from ceilings and wakes when a survival player approaches; spawns below $y$ 63 in darkness (more
   generously from 20 October to 3 November) \\
-squid & Swims at random, spawns with $45 < y < 63$ \\
+squid & Swims at random, spawns with $45 < y <$ sea level \\
 iron golem & Built by players or spawned by villages; attacks monsters (not creepers) and, for a village golem,
   players with bad reputation; throws its target up by 0.4; offers roses to villager children \\
 snow golem & Throws snowballs at monsters; hurt by water and warm biomes; leaves snow where the temperature is below
@@ -1288,13 +1230,10 @@ snow golem & Throws snowballs at monsters; hurt by water and warm biomes; leaves
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{passive mob details}
-The bat turns with the C library's \texttt{atan2} rather than \java{MathHelper.atan2}. A squid's generator is not
-reseeded with $1 + $ its entity id (ids are only assigned when it is added to the world), and on a client the
-rotation wrap has no status-19 reset. A name tag or saddle click that does nothing does not swing the arm. Sheep
-colour mixing uses a fixed table of the two-dye recipes rather than asking the crafting manager, with the same
-results for the vanilla recipes. Cartographers never offer explorer maps (below).
-\end{deviation}
+Every angle vanilla takes from \java{MathHelper.atan2} --- the move, look and fly helpers, the bat, squid, ghast,
+vex, wither and rabbit --- comes from a port of that function (a 257-entry arcsine table with
+\java{fastInvSqrt}), which matches Java bit for bit; the C library's \texttt{atan2} differs in the low bits. A
+lamb's colour is whatever the crafting manager makes of its parents' two dyes, so a mod's dye recipes apply.
 
 \subsection{Breeding and taming}
 
@@ -1362,12 +1301,9 @@ NBT: \texttt{Profession}, \texttt{Career}, \texttt{CareerLevel}, \texttt{Riches}
 \texttt{Inventory} and \texttt{Offers.Recipes}, each recipe with \texttt{buy}, \texttt{buyB}, \texttt{sell},
 \texttt{uses}, \texttt{maxUses} and \texttt{rewardExp}. The trading screen itself is in Chapter~\ref{ch:gui}.
 
-\begin{deviation}{no explorer maps}
-Cartographers' fourth level (the ocean and woodland explorer maps) is not offered: the prices are still rolled so the
-random sequence stays in step, but the structure search and map decoration that the maps need are not available.
-\texttt{/replaceitem} cannot reach a villager's inventory (slots 300--307) or a horse's saddle, armour and chest
-slots (400, 401, 499, 500 and up); vanilla's \java{replaceItemInInventory} overrides for those are not ported.
-\end{deviation}
+Cartographers' fourth level sells the ocean and woodland explorer maps: the nearest unexplored monument or mansion,
+a scale 2 map with the biome preview and the target marked. \texttt{/replaceitem} reaches a villager's inventory
+(slots 300--307) and a horse's saddle, armour and chest slots (400, 401, 499, 500 and up).
 
 \subsection{Villages}
 
@@ -1391,21 +1327,27 @@ Villages are saved in \texttt{data/villages.dat} (\texttt{villages\_nether.dat},
 vanilla keys (\texttt{Tick}, \texttt{Villages} with \texttt{PopSize}, \texttt{Radius}, \texttt{Golems},
 \texttt{Stable}, \texttt{MTick}, the centre and door sums, \texttt{Doors} and \texttt{Players}).
 
-\begin{deviation}{village details}
-Reputation entries are matched by UUID and a UUID that is not a known player is kept, where vanilla drops UUIDs its
-profile cache does not know; old name-keyed entries are read. Villagers and golems remember their village by id, so a
-village that was removed reads as none instead of a stale object. At most 16 aggressors are remembered. The siege
-zombie's regional difficulty is taken at the village rather than at $(0, 0, 0)$, as vanilla does by accident, which
-can change its equipment on hard.
-\end{deviation}
+A village that is removed stays readable to the villagers and golems that hold it, as vanilla's dead object does;
+aggressors are not limited in number; the siege zombie's \java{onInitialSpawn} runs at $(0, 0, 0)$ before it is
+placed, as vanilla's does, so its regional difficulty is the one there.
+
+Reputation entries are saved by UUID and, when the villages are read, each UUID is resolved through the server's
+\java{PlayerProfileCache} (\texttt{usercache.json}, which the integrated server loads as the dedicated one does);
+an entry the cache does not know is dropped, as vanilla drops it. Old name-keyed entries are read.
 
 \section{Natural spawning}
 
 \subsection{WorldEntitySpawner}
 
-\java{WorldEntitySpawner.findChunksForSpawning} runs every tick with \texttt{doMobSpawning}: monsters when the
-difficulty is not peaceful, animals only every 400 ticks. Each non-spectator player marks the $17 \times 17$ chunks
-around it; all of them count towards the cap, and the loaded ones that are not on the edge are eligible. For each
+\java{WorldEntitySpawner.findChunksForSpawning} runs every tick with \texttt{doMobSpawning} (never in a debug world),
+in \java{WorldServer.tick} before the clock advances and before the scheduled and random block ticks: monsters when
+\java{spawnHostileMobs}, animals when \java{spawnPeacefulMobs} and only every 400 ticks. In single player these are
+``not peaceful'' and ``always''; a dedicated server takes them from \texttt{spawn-monsters} and \texttt{spawn-animals}
+whatever the difficulty (on peaceful its monster passes still spawn jungle ocelots), and with \texttt{spawn-animals}
+or \texttt{spawn-npcs} off it removes every animal and squid, or villager, it updates; hardcore allows both. Each
+non-spectator player marks the $17 \times 17$ chunks around it; all of them count towards the cap, and those that are
+not on the edge, lie inside the world border and have been sent to the players (their \java{PlayerChunkMap} entry,
+so only chunks within the view distance) are eligible. For each
 category the mob count (not counting persistent mobs) is compared with $\textit{cap} \times \textit{chunks}/289$:
 
 \begin{longtable}{@{}llrl@{}}
@@ -1423,11 +1365,15 @@ water creature & squid & 5 & in water \\
 Below the cap, each eligible chunk gets one random position whose $y$ is \texttt{nextInt} of the column's height plus
 one, rounded up to a multiple of 16. If that block is not a normal cube, three packs are tried; each takes $\lceil 4\,\texttt{Math.random}()
 \rceil$ steps of $\texttt{nextInt}(6) - \texttt{nextInt}(6)$ in $x$ and $z$. A position is skipped within 24 blocks of
-a player or the world spawn. The first valid position picks a weighted entry from the biome's list (or the structure's:
+a player or the world spawn, measured from the block centre as a \texttt{float}. The first valid position picks a
+weighted entry from the biome's list (or the structure's:
 witch huts spawn witches, ocean monuments guardians, nether fortresses blazes, pigmen, wither skeletons, skeletons and
-magma cubes); later positions must allow the same entry. Which structure a position is in is
-\java{MapGenStructure.isInsideStructure}: the stored starts are walked, and the position must lie inside a start's
-overall box \emph{and} inside one of that start's component boxes. The nether fortress list is
+magma cubes); later positions must offer the very same entry, which every biome builds for itself, so a pack stops at
+a biome border. Which structure a position is in is asked of the generator's stored starts
+(Chapter~\ref{ch:worldgen}): a witch hut is \java{MapGenScatteredFeature.isSwampHut}, the position inside a start's
+overall box \emph{and} inside one of that start's component boxes; a monument, only with \texttt{useMonuments}, is
+\java{isPositionInStructure}, the overall box alone; superflat and End worlds always use the biome's list. The nether
+fortress list is
 \java{ChunkGeneratorHell.getPossibleCreatures}: inside a fortress component, or inside the fortress's overall box
 while standing on nether brick. The mob must pass the placement test (\java{IN\_WATER}:
 water here and below and no cube above; \java{ON\_GROUND}: a solid top below that is not bedrock or barrier, and no
@@ -1448,11 +1394,11 @@ $\texttt{nextInt}(8)$. Animals need grass below and light above 8. The per-mob r
 \midrule
 \endhead
 mooshroom & mycelium below, light above 8 \\
-ocelot & two in three pass; grass or leaves below, $y \ge 63$ \\
+ocelot & two in three pass; grass or leaves below, at or above sea level \\
 parrot & leaves, grass or a log below, or air with light above 8 where the animal rule holds \\
-bat & below $y = 63$; the light must not exceed \texttt{nextInt}(4), or \texttt{nextInt}(7) around Halloween; half of
+bat & below sea level; the light must not exceed \texttt{nextInt}(4), or \texttt{nextInt}(7) around Halloween; half of
   the attempts fail outside that season \\
-squid & $45 < y < 63$ \\
+squid & $45 < y <$ sea level \\
 slime & swamp (biome 6) with $50 < y < 70$, a coin flip, the moon phase and darkness; or one in ten in a slime chunk
   below 40; superflat worlds reject three tries in four \\
 ghast & one in 20 \\
@@ -1468,15 +1414,6 @@ World generation spawns animals once per chunk (\java{performWorldGenSpawning}):
 (0.07 in the ice plains and ice mountains) a pack of the biome's creatures is placed on the ground within the chunk, sharing one
 group-data object.
 
-\begin{deviation}{spawning}
-Eligible chunks are the loaded chunks around players rather than those the server has sent to clients; within the
-server view distance the two are the same. (A chunk outside the world border is not eligible, and nothing spawns at a
-block outside it, as in vanilla.) When a mob
-fails the second collision test the chunk limit falls back to 4 instead of that mob's own limit. The biome lists
-differ in three places: jungle edges also spawn ocelots, the savanna plateau lacks llamas, and the ice plains list
-strays before skeletons (same odds, different pick for a given roll); and the squid, bat and ocelot height tests use
-sea level 63 instead of the world's (different only in customized worlds).
-\end{deviation}
 
 \subsection{Mob spawners}
 
@@ -1488,13 +1425,9 @@ position is \texttt{Pos} from \texttt{SpawnData} or random within the range at $
 id. After a spawn the next entry is drawn from \texttt{SpawnPotentials} by weight. The keys are \texttt{Delay},
 \texttt{MinSpawnDelay}, \texttt{MaxSpawnDelay}, \texttt{SpawnCount}, \texttt{MaxNearbyEntities},
 \texttt{RequiredPlayerRange}, \texttt{SpawnRange}, \texttt{SpawnData} and \texttt{SpawnPotentials}.
-
-\begin{deviation}{spawner minecart}
-A spawner minecart without \texttt{SpawnData} spawns nothing and saves no spawner keys (vanilla defaults to a pig).
-Passengers in \texttt{SpawnData} are not spawned, at most 64 nearby entities are counted, the spawn yaw is rolled
-before the nearby-entity test instead of after it (so a full spawner shifts the random sequence), and the client is
-not told when the delay resets.
-\end{deviation}
+A spawner minecart without \texttt{SpawnData} spawns pigs, passengers in \texttt{SpawnData} ride the spawned mob, the
+nearby count includes subclasses (a zombie spawner counts husks), and each reset of the delay is sent to the clients
+as entity state 1; on a client the cart puffs smoke and flames while a player is in range.
 
 \section{Projectiles}
 
@@ -1554,13 +1487,6 @@ Reeling in a bite rolls the fishing loot table with Luck of the Sea; a hooked en
 0.1 of the distance. The rod loses 1 for a catch, 3 for an item, 5 for an entity and 2 when the bobber is stuck in
 the ground. The bobber breaks beyond 32 blocks, when the rod is no longer held, and is never saved.
 
-\begin{deviation}{projectiles}
-Pistons moving an arrow stuck in a block do not update its block position. There is no hit ping sound
-(\java{SPacketChangeGameState} 6) when an arrow hits a player. A thrown item's \texttt{ownerName} is saved as the
-literal ``Player'' and after a reload resolves to the first player in the world. A pearl that changes dimension keeps
-its thrower. On a client the pull-in of a hooked player comes from the simulated motion change rather than entity
-state 31.
-\end{deviation}
 
 \section{Vehicles}
 
@@ -1620,14 +1546,6 @@ number of successes becomes \texttt{SuccessCount} and, while \texttt{TrackOutput
 editor, which edits that compound in place --- the command, and \texttt{TrackOutput}, clearing \texttt{LastOutput}
 when tracking is turned off. The command side is described in Section~\ref{sec:cmd-blocks}.
 
-\begin{deviation}{minecarts}
-The furnace minecart's maximum speed is 0.4, like the other carts; vanilla's is 0.2, so it travels twice as fast
-here. A TNT minecart's explosion also starts fires; a TNT cart destroyed by fire, an explosion or while moving
-explodes at once instead of after a random 0--38 tick fuse, so chains of carts explode together; and running into a
-wall at speed does not set it off. The command minecart's sender is always named \texttt{@} (a custom name is not
-used), \texttt{LastOutput} is not cleared before a run that prints nothing, \texttt{LastExecution} is updated even
-when \texttt{UpdateLastExecution} is false, and there is no ``Searge'' easter egg.
-\end{deviation}
 
 \subsection{Boats}
 
@@ -1673,12 +1591,6 @@ defaults). A player's click puts the held item into the slot at the height click
 ticks, or any arrow, break it and drop the stand item; fire wears it down; a creative player removes it at once;
 lightning does nothing to it.
 
-\begin{deviation}{armour stand slots}
-\texttt{DisabledSlots} bit $n$ is tested against this client's slot order (main hand, off hand, feet, legs, chest,
-head) rather than vanilla's slot index (main hand, feet, legs, chest, head, off hand), and the $+8$ (no placing) and
-$+16$ (no taking) bits are ignored. The common all-locked value 2039583 still locks everything, but a map that
-locks only some slots locks the wrong ones here.
-\end{deviation}
 
 \section{Items, falling blocks and TNT}
 
@@ -1729,11 +1641,6 @@ evoker fangs & bite after their warm-up for 6 magic damage, then vanish \\
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{lightning}
-Thunderstorm strikes are rolled over all loaded chunks in one pass instead of inside each chunk's random-tick loop,
-so the world's random sequence differs during storms, and bolts tick in list order rather than before all other
-entities. The sky flash is client state and is not saved.
-\end{deviation}
 
 \section{Leashes}
 
@@ -1790,7 +1697,10 @@ its beam; destroying that crystal deals the dragon 10 damage.
 \bottomrule
 \end{longtable}
 
-The phase is saved as \texttt{DragonPhase}. The dragon has 200 health; a hit not on the head deals
+The dragon is made of eight \java{MultiPartEntityPart} entities (head, neck, body, three tail segments, two wings)
+that follow it every tick, take the entity ids after the dragon's and are what crosshairs, arrows and explosions hit;
+the dragon itself takes only thorns. The phase is saved as \texttt{DragonPhase}. The dragon has 200 health; a hit not
+on the head deals
 $f/4 + \min(f, 1)$, only damage from players and explosions counts, arrows are set on fire and ignored while it sits,
 and losing a quarter of its health while sitting makes it take off. Its wings knock entities away and deal 5 damage,
 its head and neck deal 10, and with \texttt{mobGriefing} it breaks every block its body touches except barriers,
@@ -1802,14 +1712,10 @@ gives 12000 experience on the first kill and 500 afterwards. The boss bar is pin
 are cleared, blown up (power 5) and rebuilt with a new invulnerable crystal; then the four crystals explode (power 6)
 and a new dragon spawns. Destroying one of the four crystals during the sequence aborts it.
 
-\begin{deviation}{the dragon}
-The dragon is one entity, not a \java{MultiPartEntityPart} per body part: the parts' boxes are tracked for the wing
-and head attacks and for breaking blocks, but a player's hit is never a head hit, so every melee hit is reduced to a
-quarter. Potions, fangs and void damage do nothing to it; \texttt{/kill} removes it at once and still runs the portal
-logic; the death sound is the generic one. The first-kill test is taken from the fight state, so a dragon killed
-outside the End also counts as a first kill and gives 12000. During the respawn the pillar explosions start fires and
-the final crystal explosions break blocks --- the reverse of vanilla, where neither does --- and after the dragon is
-dead four crystals put on the portal by any means, \texttt{/summon} included, start a respawn.
+\begin{deviation}{the dragon's push at its very centre (DESIGN.md exception 4: no gameplay change)}
+\java{collideWithEntities} divides by the squared horizontal distance from the body's centre as it is; an entity
+exactly at the centre would get a NaN motion. Here the distance is taken as at least $10^{-2}$, which only matters at
+that single point.
 \end{deviation}
 
 \section{The player}
@@ -1860,13 +1766,6 @@ regeneration from food & as above \\
 Eating is described with the items in Chapter~\ref{ch:items}. On peaceful the player regains 1 health every 20 ticks
 and 1 food point every 10.
 
-\begin{deviation}{hunger}
-Health regenerates from food only up to 20, not up to the maximum health, so the extra hearts of Health Boost are
-never refilled; peaceful regeneration also stops at 20 and ignores \texttt{naturalRegeneration}. Food stats are not
-updated at all in creative mode. Jumping, sprinting, swimming and breaking blocks add exhaustion even in creative and
-spectator mode (vanilla's \java{addExhaustion} ignores invulnerable players); nothing consumes it there, but after
-switching to survival up to 40 stored exhaustion drains ten points of saturation or food at once.
-\end{deviation}
 
 \subsection{Digging and placing}
 
@@ -1881,11 +1780,6 @@ In adventure mode \java{EntityPlayer.canPlayerEdit} lets an item change the worl
 \texttt{CanPlaceOn} list names, and \java{PlayerControllerMP} lets the player start digging only blocks the main-hand
 item's \texttt{CanDestroy} list names.
 
-\begin{deviation}{adventure mode cannot break blocks}
-The final step of digging (\texttt{player\_destroy\_block}) also refuses when the player may not build, which is
-always the case in adventure mode. An adventure player can therefore start digging a block its tool's
-\texttt{CanDestroy} allows, but the block never breaks; in vanilla it does.
-\end{deviation}
 
 \subsection{Sleeping}
 
@@ -1896,12 +1790,6 @@ away horizontally or 2 vertically, or with a hostile mob that prevents rest (an 
 its spawn point. After 100 ticks asleep at night the time jumps to the next morning and the player wakes at the bed's
 safe exit.
 
-\begin{deviation}{sleeping}
-Sleeping through the night advances the time even when \texttt{doDaylightCycle} is false, and does not end rain or
-thunder (vanilla clears the weather when \texttt{doWeatherCycle} is true). The distance test uses the clicked bed
-half without the facing offset, a riding player is not dismounted first, and a sleeper is not woken when the bed is
-removed or day breaks by other means.
-\end{deviation}
 
 \subsection{Death}
 
@@ -1909,10 +1797,6 @@ removed or day breaks by other means.
 is set, Curse of Vanishing items are destroyed and everything else is thrown out; after 20 ticks experience orbs worth
 $\min(7L, 100)$ drop. The death message comes from the combat tracker.
 
-\begin{deviation}{death experience}
-The dropped experience also requires \texttt{doMobLoot}; vanilla drops a player's experience regardless of that
-rule.
-\end{deviation}
 
 \subsection{Shoulder parrots and cooldowns}
 

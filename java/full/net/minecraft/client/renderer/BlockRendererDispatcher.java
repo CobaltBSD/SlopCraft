@@ -43,4 +43,15 @@ public class BlockRendererDispatcher implements net.minecraft.client.resources.I
     }
 
     public void onResourceManagerReload(IResourceManager resourceManager) {}
+
+    /** [fgmisc] vanilla's (Forge's getDamageModel): the block's model again with every face in the crack sprite, into
+     *  the Tessellator's buffer */
+    public void renderBlockDamage(IBlockState state, net.minecraft.util.math.BlockPos pos, net.minecraft.client.renderer.texture.TextureAtlasSprite texture, net.minecraft.world.IBlockAccess blockAccess) {
+        if (state.getRenderType() != net.minecraft.util.EnumBlockRenderType.MODEL) return;
+        state = state.getActualState(blockAccess, pos);
+        IBakedModel model = getModelForState(state);
+        state = state.getBlock().getExtendedState(state, blockAccess, pos);
+        IBakedModel damage = new net.minecraft.client.renderer.block.model.SimpleBakedModel.Builder(state, model, texture, pos).makeBakedModel();
+        getBlockModelRenderer().renderModel(blockAccess, damage, state, pos, Tessellator.getInstance().getBuffer(), true);
+    }
 }

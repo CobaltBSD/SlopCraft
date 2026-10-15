@@ -113,6 +113,8 @@ enum { EA_START_SNEAKING, EA_STOP_SNEAKING, EA_STOP_SLEEPING, EA_START_SPRINTING
 enum { CLICK_PICKUP, CLICK_QUICK_MOVE, CLICK_SWAP, CLICK_CLONE, CLICK_THROW, CLICK_QUICK_CRAFT, CLICK_PICKUP_ALL };
 
 Screen *screen_multiplayer(Screen *parent);
+/* SPacketOpenWindow's work (net_client.c): the window shown as vanilla's screen of its type */
+void net_client_open_window(Game *g, int window, const char *type, const char *title, int slots, int entity);
 /* Set by net_gui.c: builds the GuiContainer for an SPacketOpenWindow (NULL = unsupported, the window is closed). */
 extern Screen *(*net_container_screen_factory)(Game *g, int window_id, const char *type, const char *title, int slots);
 
@@ -165,6 +167,8 @@ NetSocket net_sock_listen(int *port);                                 /* 127.0.0
 NetSocket net_sock_listen_on(const char *ip, int *port);
 int       net_sock_peer_ip(NetSocket s, char *out, size_t n);         /* InetAddress.getHostAddress of the peer */
 int       net_sock_peer_port(NetSocket s);                            /* the peer's port, 0 when unknown */
+int       net_sock_local_port(NetSocket s);                           /* this end's own port, 0 when unknown */
+int       net_sock_pending(NetSocket s);                              /* bytes received and not yet read, -1 error */
 /* InetSocketAddress.toString of the peer: "/127.0.0.1:54321", "/0:0:0:0:0:0:0:1:54321" (an IPv4-mapped peer prints as
  * its IPv4 address, as Java makes it an Inet4Address) */
 int       net_sock_peer_string(NetSocket s, char *out, size_t n);
@@ -266,6 +270,9 @@ void pw_position(Buf *b, int x, int y, int z);
 void pw_uuid(Buf *b, const uint8_t uuid[16]);
 void pw_nbt(Buf *b, const Nbt *compound);                  /* NULL writes TAG_End */
 void pw_slot(Buf *b, const ItemStack *s);                  /* short id (-1 empty), byte count, short damage, nbt */
+/* [luaent] Item.getNBTShareTag for a stack whose tag holds capabilities ("ForgeCaps"): a new tag with only the synced
+ * ones (NULL: none at all); the mod layer sets it */
+extern struct Nbt *(*g_stack_share_tag_hook)(const ItemStack *s);
 
 /* fail says why a read failed the way vanilla's PacketBuffer would have thrown (NetHandler decoders turn it into
  * the DecoderException text, pr_exception_text): PR_FAIL_* with the reader index of the failing read and its
@@ -330,6 +337,7 @@ typedef struct NetConn {
     struct NetReader *reader;
     int timed_out;           /* the reader's ReadTimeoutHandler fired (error says "Timed out") */
     int id_limit;            /* NettyPacketDecoder: ids from here on are a "Bad packet id" (0: not checked) */
+    struct NetWriter *writer;   /* net_conn_start_writer: the thread that frames, compresses and writes the sends */
 } NetConn;
 void net_conn_init(NetConn *c, NetSocket sock);
 void net_conn_close(NetConn *c);                               /* closes socket, frees buffers */
@@ -387,6 +395,16 @@ void net_conn_set_pipe_io_handler(NetConn *c, NetPipeIoHandler fn);
  * waiting to be written, so a send left half-written by a busy main thread still goes out. net_conn_close stops
  * and joins it. 0 ok, -1 when it could not start (the connection then stays as it was). */
 int  net_conn_start_reader(NetConn *c, NetPipeIoHandler io, double read_timeout);
+/* The write side of the same event loop: NettyCompressionEncoder and NettyEncryptingEncoder run on Netty's I/O
+ * thread, so the thread that sends a packet only serialises it. net_conn_start_writer gives a socket NetConn with a
+ * reader (above) a thread of its own that takes the sent packets in order, frames, compresses and encrypts them and
+ * writes them out; net_conn_send then copies the payload and returns. The bytes on the wire are the same in the same
+ * order: each packet is framed with the compression threshold that was set when it was sent. net_conn_flush reports
+ * a write failure, net_conn_flush_blocking also waits for the thread to have written everything sent before it, and
+ * net_conn_close lets it finish what was sent (briefly) before it stops and joins it. 0 ok, -1 when it could not
+ * start (the sends then stay on the caller's thread, as before). The server starts one for every remote
+ * connection; the client keeps its few, small sends on its own thread. */
+int  net_conn_start_writer(NetConn *c);
 /* NettyPacketDecoder's getPacket(direction, id) == null check, made where the frame is decoded - on the reader
  * thread when there is one: an id at or past count ends the connection with the decoder's IOException ("Bad packet
  * id N", wrapped as NetworkManager.exceptionCaught words it), after the packets before it were delivered. 0 turns
@@ -410,18 +428,30 @@ char *net_text_format_json(const char *json);                /* malloc'd formatt
 char *net_text_format(const JVal *component);                /* malloc'd */
 void  net_strip_formatting(char *s);                         /* TextFormatting.getTextWithoutFormattingCodes, in place */
 
-/* ClickEvent.Action (open_file is never produced by a server; open_url is ignored by this client) */
+/* ClickEvent.Action */
 enum { NET_CLICK_NONE, NET_CLICK_OPEN_URL, NET_CLICK_OPEN_FILE, NET_CLICK_RUN_COMMAND, NET_CLICK_SUGGEST_COMMAND,
        NET_CLICK_CHANGE_PAGE };
-/* One clickEvent / hoverEvent span of a formatted component (Style.getChatClickEvent / getChatHoverEvent). */
+/* HoverEvent.Action */
+enum { NET_HOVER_NONE, NET_HOVER_TEXT, NET_HOVER_ITEM, NET_HOVER_ENTITY };
+/* One span of a formatted component whose style has a clickEvent, a hoverEvent or an insertion (Style.getClickEvent /
+ * getHoverEvent / getInsertion, each inherited from the parent style when the component does not set its own). Spans
+ * nest: the innermost one at a position is the one that applies. */
 typedef struct NetTextEvent {
     int start, end;          /* byte range inside the formatted string */
     int click;               /* NET_CLICK_* */
     char value[256];         /* click value (command / url / page) */
-    char hover[512];         /* show_text hover text, already formatted; "" when absent */
+    int hover_action;        /* NET_HOVER_* */
+    char hover[1024];        /* show_text: the value's formatted text; show_item / show_entity: its unformatted text
+                              * (the item's or the entity's NBT as JsonToNBT reads it) */
+    char insertion[256];     /* shift-click text, "" when absent */
 } NetTextEvent;
 /* Like net_text_format_json, but also records up to max click/hover spans; *count gets the number written. */
 char *net_text_format_events(const char *json, NetTextEvent *events, int max, int *count);
+/* The same, and *failed is set when a TextComponentTranslation could not be formatted even from the en_us fallback
+ * (an unsupported conversion, a stray '%'): vanilla's formatting throws there, and the chat line is lost. */
+char *net_text_format_events_ex(const char *json, NetTextEvent *events, int max, int *count, int *failed);
+/* I18n.translateToFallback: the en_us string of a key (NULL when unset; then the key itself is the fallback) */
+extern const char *(*net_translate_fallback)(const char *key);
 
 /* ---- chunk sections (BlockStateContainer.read) ----
  * Reads bits-per-block, palette and the packed long array into legacy (id << 4 | meta) values. 0 ok, -1 error. */
@@ -432,11 +462,60 @@ void net_write_block_states(Buf *b, const uint16_t blocks[4096]);
 /* ================================================================== client state (net_client.c) */
 typedef enum { NET_IDLE, NET_CONNECTING, NET_LOGIN, NET_PLAY } NetState;
 
+/* ---- [fgmisc] FML's handshake and registry sync (net_fml.c) ------------------------------------------------------
+ * A game with a mod loaded is a Forge game on the wire: g_fml_hooks (mods.c sets it once a mod is loaded; NULL keeps
+ * every byte vanilla's) gives the mods this side presents, checks the other side's list as FML's NetworkModHolders
+ * do, says whether a peer without FML is taken, lists the mod channels for REGISTER and asks the mods about
+ * registry entries the server has and this client lacks (RegistryEvent.MissingMappings). */
+typedef struct { char id[64], version[64]; } FmlMod;
+struct WorldMissing;
+typedef struct FmlHooks {
+    int   (*mods)(FmlMod *out, int max);                              /* the mods after FML's own containers */
+    char *(*check)(const FmlMod *remote, int n, int from_client);     /* NULL, or the rejection (malloc'd) */
+    int   (*vanilla_ok)(int from_client, char *refusing, size_t n);   /* 1: a peer without FML may connect */
+    int   (*channels)(const char **out, int max);                     /* this side's mod channels */
+    void  (*missing)(struct WorldMissing *m);                         /* the client's missing entries, answered */
+} FmlHooks;
+extern const FmlHooks *g_fml_hooks;
+/* C00Handshake's address, with FML's marker when modded; whether an address read from one carries it */
+void fml_write_handshake_host(Buf *b, const char *host);
+/* the server's ping: ",\"modinfo\":{...}" (FMLNetworkHandler.enhanceStatusQuery) when modded, nothing otherwise */
+void fml_status_modinfo(Buf *b);
+int  fml_has_marker(const char *addr, size_t len);
+/* the client: the handshake starts at LoginSuccess (local: the integrated server's pipe), a payload of FML's
+ * channels is taken (1), JoinGame ends it (1: a modded connection), and a disconnect forgets it; the rejection
+ * text a failed one ended with */
+void fml_client_begin(int local);
+int  fml_client_payload(struct Game *g, const char *channel, const uint8_t *data, size_t len);
+int  fml_client_join_game(void);
+int  fml_client_modded(void);
+void fml_client_reset(void);
+const char *fml_client_rejection(void);
+/* the server's numbers on the wire as this client's (identity unless a remote server's registry data came; the tables
+ * are net_protocol.c's, set by net_fml.c - a NULL ends them) */
+extern int g_fml_remap;
+void fml_set_tables(uint16_t *block_in, int32_t *item_in, int32_t *item_out);
+/* the messages both halves write (net_fml.c): the mod list (FML's own containers, then the front ends'), FML|HS's
+ * ModList, REGISTER's channel list, a list for the log */
+int  fml_mod_list(FmlMod *out, int max);
+void fml_write_mod_list(Buf *b);
+int  fml_read_mod_list(PRead *r, FmlMod *out, int max);
+void fml_write_register(Buf *b);
+void fml_mods_text(const FmlMod *m, int n, char *out, size_t cap);
+int  fml_block_in(int state);      /* a block state id << 4 | meta */
+int  fml_state_id_in(int sid);     /* Block.getStateId: id | meta << 12 */
+int  fml_item_in(int id);
+int  fml_item_out(int id);
+
 typedef struct NetPlayerInfo {
     uint8_t uuid[16];
     char name[17];
     char display[256];        /* formatted display name or "" */
     int game_mode, ping;
+    /* rendering (rnd): the "textures" property's SKIN / CAPE / ELYTRA hashes ("" when absent or refused) and the
+     * skin's model (skins.c, NetworkPlayerInfo.loadPlayerTextures) */
+    char tex_hash[3][72];
+    uint8_t skin_slim;
 } NetPlayerInfo;
 
 typedef struct NetBossBar {
@@ -451,9 +530,10 @@ typedef struct NetBossBar {
 #define NET_MAX_BOSS_BARS 8
 #define NET_MAX_WINDOW_SLOTS 128
 
-/* ---- scoreboard (net.minecraft.scoreboard) ---- */
-#define NET_MAX_OBJECTIVES 16
-#define NET_MAX_SCORES 256
+/* ---- scoreboard (net.minecraft.scoreboard) ----
+ * [items] The client's Scoreboard has no limits: objectives, scores, teams and team members grow as the server sends
+ * them (a server that gives every player a team of its own has hundreds). NET_MAX_TEAMS / NET_MAX_TEAM_MEMBERS only
+ * size the spectator menu's own pages. */
 #define NET_MAX_TEAMS 24
 #define NET_MAX_TEAM_MEMBERS 32
 #define NET_DISPLAY_SLOTS 19     /* 0 list, 1 sidebar, 2 belowName, 3..18 sidebar.team.<colour> */
@@ -482,8 +562,8 @@ typedef struct NetTeam {
     int friendly_flags;      /* 1 friendly fire, 2 see friendly invisibles */
     char visibility[32];     /* "always" / "hideForOtherTeams" / "hideForOwnTeam" / "never" */
     char collision[32];
-    char members[NET_MAX_TEAM_MEMBERS][161];
-    int member_count;
+    char (*members)[161];
+    int member_count, member_cap;
 } NetTeam;
 
 /* ---- villager trades (MC|TrList) ---- */
@@ -524,8 +604,8 @@ typedef struct NetClient {
     int position_ticks, prev_on_ground, server_sprint, server_sneak, have_last;
     int last_held_slot;        /* PlayerControllerMP.currentPlayerItem */
     int server_flying;         /* PlayerCapabilities.isFlying as last agreed with the server (sendPlayerAbilities) */
-    /* inventory container (window 0) extras not stored in Player */
-    ItemStack craft[5];        /* 0 result, 1..4 crafting grid */
+    /* inventory container (window 0): its result and crafting grid are the inventory screen's own
+     * (gui_inventory.c inventory_craft_slot), the rest is the Player's */
     /* open container */
     int window_id;             /* 0 = none/player inventory */
     char window_type[64];
@@ -551,9 +631,10 @@ typedef struct NetClient {
     NetPlayerInfo *players;
     int player_count, player_cap;
     /* scoreboard */
-    NetObjective objectives[NET_MAX_OBJECTIVES];
-    NetScore scores[NET_MAX_SCORES];
-    NetTeam teams[NET_MAX_TEAMS];
+    NetObjective *objectives;   /* objective_cap entries, "used" marks a live one */
+    NetScore *scores;
+    NetTeam *teams;
+    int objective_cap, score_cap, team_cap;
     char display_slot[NET_DISPLAY_SLOTS][65];
     /* chat tab completion */
     char completions[NET_MAX_COMPLETIONS][80];
@@ -596,6 +677,8 @@ typedef struct NetHooks {
     /* SPacketUpdateTileEntity 2 for a command block: GuiCommandBlock.updateGui (gui_command.c) */
     void (*command_block_updated)(Game *g, int x, int y, int z);
     void (*chat)(Game *g, int type, const char *formatted);  /* default (NULL): game_chat / action bar */
+    /* [gui] after the chat line is out: NarratorChatListener.say (ChatType 0 CHAT, 1 SYSTEM) with the packet's JSON */
+    void (*narrate)(Game *g, int type, const char *json);
     /* called before ->chat / the default output: records the click / hover spans of the line (net_gui.c) */
     void (*chat_events)(Game *g, int type, const char *formatted, const NetTextEvent *events, int count);
     void (*window_property)(Game *g, int window_id, int property, int value);
@@ -605,6 +688,7 @@ typedef struct NetHooks {
     void (*open_book)(Game *g, int hand);                     /* MC|BOpen: GuiScreenBook for the held written book */
     /* SPacketTitle -> GuiIngame.displayTitle (same arguments: NULL / -1 = unchanged) and setOverlayMessage */
     void (*display_title)(Game *g, const char *title, const char *subtitle, int fade_in, int stay, int fade_out);
+    void (*default_title_times)(Game *g);                      /* [gui] GuiIngame.setDefaultTitlesTimes (RESET) */
     void (*overlay_message)(Game *g, const char *text);       /* action bar (SPacketTitle ACTIONBAR, chat type 2) */
     void (*place_ghost_recipe)(Game *g, int recipe);          /* SPacketPlaceGhostRecipe: crafting recipe index */
     void (*stats_updated)(Game *g);                           /* SPacketStatistics applied (IProgressMeter) */
@@ -615,6 +699,8 @@ typedef struct NetHooks {
     void (*resource_pack_working)(Game *g);
     /* a server pack was applied or dropped: Minecraft.refreshResources (gui_resourcepacks.c) */
     void (*resources_reloaded)(Game *g);
+    /* [gui] SPacketChangeGameState 5: 0 opens GuiScreenDemo, 101 / 102 / 103 print the demo's help lines */
+    void (*demo_event)(Game *g, float value);
 } NetHooks;
 extern NetHooks g_net_hooks;
 /* FML's OpenGui (a Forge mod's screen); the Forge layer sets it, NULL without one */
@@ -630,6 +716,12 @@ ItemStack *net_player_container_slot(Player *p, int slot);
 
 /* ---- scoreboard queries (Scoreboard / ScorePlayerTeam), usable from the renderer and the HUD ---- */
 const NetObjective *net_objective(const char *name);
+/* the mirror's storage (net_client.c): a free entry (zeroed, used set), growing the arrays as needed */
+NetObjective *net_mirror_new_objective(void);
+NetScore *net_mirror_new_score(void);
+NetTeam *net_mirror_new_team(void);
+void net_mirror_team_add_member(NetTeam *t, const char *entry);
+void net_mirror_clear(void);   /* every objective, score, team and display slot gone */
 const NetObjective *net_display_objective(int slot);             /* NULL when the slot shows nothing */
 int  net_score_value(const char *entry, const char *objective, int *out);   /* 1 if the score exists */
 const NetTeam *net_team_of(const char *entry);                   /* Scoreboard.getPlayersTeam */
@@ -650,6 +742,7 @@ int  net_boss_overlay_flags(void);                                /* OR of the f
 /* GuiNewChat.getChatComponent: chat line hit testing (mouse in scaled GUI pixels), in single player too. */
 int  net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n);   /* 1 if a tooltip should be shown */
 const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y);          /* the click / hover span, or NULL */
+const NetTextEvent *chat_event_in(const char *message, int off);               /* r4: a message's span at off, or NULL */
 void chat_add_events(const char *formatted, const NetTextEvent *events, int count);   /* styles of a chat line */
 
 /* ---- server list ping (GuiMultiplayer / ServerPinger), blocking ---- */

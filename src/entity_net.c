@@ -115,10 +115,13 @@ static void apply_entity(Entity *e, int index, const MetaValue *v, int local) {
             e->sprinting = (f & 0x08) != 0;
             /* Entity.isBurning on a remote world: fire > 0 || getFlag(0) */
             e->fire = (f & 0x01) ? (e->fire > 0 ? e->fire : 1) : 0;
-            if (e->lv) e->lv->fall_flying = (f & 0x80) != 0;
         } else {
             e->fire_flag = (f & 0x01) != 0;     /* the local player burns as the server says (a mod's setFire) */
         }
+        /* flag 7 (isElytraFlying) is the server's for every entity, the local EntityPlayerSP included: only
+         * EntityLivingBase.updateElytra on the server and EntityPlayerMP.setElytraFlying (START_FALL_FLYING) set
+         * it, so without it the local player never glided after the server accepted the start */
+        if (e->lv) e->lv->fall_flying = (f & 0x80) != 0;
         e->invisible = (f & 0x20) != 0;
         e->glowing = (f & 0x40) != 0;
         return;
@@ -154,12 +157,15 @@ static void apply_living_base(Entity *e, int index, const MetaValue *v, int loca
             else if (!active && player_is_hand_active(p)) { p->using_hand = 0; p->item_in_use_count = 0; }
             return;
         }
-        if (!active) { lv->active_hand = -1; lv->item_in_use_count = 0; }
-        else if (lv->active_hand != hand) {
-            /* EntityLivingBase.notifyDataManagerChange(HAND_STATES) on the client */
-            lv->active_hand = hand;
-            int d = item_use_duration(entity_equipment(e, hand ? EQ_OFFHAND : EQ_MAINHAND));
-            lv->item_in_use_count = d > 0 ? d : 72000;
+        /* EntityLivingBase.notifyDataManagerChange(HAND_STATES) on the client: a hand that became active with no
+         * activeItemStack takes the held stack (by identity) and its full use duration; one that stopped drops it */
+        lv->active_hand = active ? hand : -1;
+        if (active && !lv->active_uid) {
+            const ItemStack *st = entity_equipment(e, hand ? EQ_OFFHAND : EQ_MAINHAND);
+            if (!stack_empty(st)) { lv->active_uid = st->uid; lv->item_in_use_count = item_use_duration(st); }
+        } else if (!active && lv->active_uid) {
+            lv->active_uid = 0;
+            lv->item_in_use_count = 0;
         }
         return;
     }
@@ -244,6 +250,12 @@ static void apply_mob(Entity *e, int index, MetaValue *v) {
     if (IS(n, "shulker")) {
         /* 12 attached face, 13 attached block pos, 14 peek tick, 15 color */
         if (index == 12 && v->type == SER_FACING) entity_set_int(e, "shulker.attach_face", v->i);
+        else if (index == 13 && v->type == SER_OPT_POS) {
+            /* notifyDataManagerChange(ATTACHED_BLOCK_POS): the only way a client shulker moves (audit: not read, so a
+             * teleported shulker stayed where it spawned) [mobs agent] */
+            if (v->i) { entity_set_int(e, "shulker.attach_x", v->x); entity_set_int(e, "shulker.attach_y", v->y); entity_set_int(e, "shulker.attach_z", v->z); }
+            entity_set_int(e, "shulker.attach_present", v->i);
+        }
         else if (index == 14 && v->type == SER_BYTE) entity_set_int(e, "shulker.peek", v->i);
         else if (index == 15 && v->type == SER_BYTE) entity_set_int(e, "shulker.color", v->i & 0xFF);
         return;
@@ -280,7 +292,7 @@ static void apply_mob(Entity *e, int index, MetaValue *v) {
         return;
     }
     if (IS(n, "enderman")) {
-        if (index == 12 && v->type == SER_OPT_BLOCK) entity_set_int(e, "enderman.carried_state", state_key(v->i));
+        if (index == 12 && v->type == SER_OPT_BLOCK) entity_set_int(e, "enderman.carried_state", state_key(fml_state_id_in(v->i)));
         else if (index == 13 && v->type == SER_BOOL) entity_set_int(e, "enderman.screaming", v->i);
         return;
     }
@@ -305,6 +317,9 @@ static void apply_living(Entity *e, int index, MetaValue *v, int local) {
     Living *lv = e->lv;
     if (e->kind == ENT_PLAYER) {
         /* EntityPlayer: 11 absorption, 12 score, 13 skin parts, 14 main hand, 15 / 16 shoulder entities */
+        /* rendering (rnd): PLAYER_MODEL_FLAG for RenderPlayer.setModelVisibilities, the local player's included (its
+         * own client settings, echoed back by the server) */
+        if (index == 13 && v->type == SER_BYTE) { e->model_parts = v->i & 0xFF; e->model_parts_set = 1; }
         if (local) return;
         if (index == 11 && v->type == SER_FLOAT) lv->absorption_amount = v->f;
         else if (index == 14 && v->type == SER_BYTE) lv->left_handed = v->i == 0;
@@ -351,14 +366,32 @@ static void apply_object(Entity *e, int index, MetaValue *v) {
     }
     if (e->kind == ENT_TNT) { if (index == 6 && v->type == SER_VARINT) e->fuse = v->i; return; }
     if (IS(n, "potion")) { if (index == 6) give_stack(e, "thrown.item", v); return; }
+    if (IS(n, "fishing_bobber")) { if (index == 6 && v->type == SER_VARINT) entity_set_int(e, "fishing_hook.caught_id", v->i - 1); return; }
     if (IS(n, "wither_skull")) { if (index == 6 && v->type == SER_BOOL) entity_set_int(e, "wither_skull.invulnerable", v->i); return; }
-    if (IS(n, "fireworks_rocket")) { if (index == 6) give_stack(e, "firework.item", v); return; }   /* 7 boosted entity */
+    if (IS(n, "fireworks_rocket")) {
+        /* 7: BOOSTED_ENTITY_ID, the elytra flier the rocket pushes (EntityFireworkRocket.onUpdate does the push on the
+         * client too, and the client's push is the one that moves the client's own player) */
+        if (index == 6) give_stack(e, "firework.item", v);
+        else if (index == 7 && v->type == SER_VARINT) entity_set_int(e, "firework.boosted_id", v->i);
+        return;
+    }
     if (IS(n, "item_frame")) {
         if (index == 6) give_stack(e, "item_frame.item", v);
         else if (index == 7 && v->type == SER_VARINT) entity_set_int(e, "item_frame.rotation", v->i);
         return;
     }
     if (IS(n, "ender_crystal")) { if (index == 7 && v->type == SER_BOOL) entity_set_int(e, "end_crystal.show_bottom", v->i); return; }
+    if (IS(n, "area_effect_cloud")) {
+        /* EntityAreaEffectCloud: 6 RADIUS, 7 COLOR, 8 IGNORE_RADIUS, 9 PARTICLE, 10 / 11 its arguments - what the
+         * client's onUpdate draws its particles from */
+        if (index == 6 && v->type == SER_FLOAT) entity_set_float(e, "cloud.radius", v->f);
+        else if (index == 7 && v->type == SER_VARINT) entity_set_int(e, "cloud.color", v->i);
+        else if (index == 8 && v->type == SER_BOOL) entity_set_int(e, "cloud.waiting", v->i);
+        else if (index == 9 && v->type == SER_VARINT) entity_set_int(e, "cloud.particle", v->i);
+        else if (index == 10 && v->type == SER_VARINT) entity_set_int(e, "cloud.particle_p1", v->i);
+        else if (index == 11 && v->type == SER_VARINT) entity_set_int(e, "cloud.particle_p2", v->i);
+        return;
+    }
     if (IS(n, "boat")) {
         /* 6 time since hit, 7 forward direction, 8 damage, 9 type, 10 / 11 paddles */
         switch (index) {
@@ -379,7 +412,7 @@ static void apply_object(Entity *e, int index, MetaValue *v) {
         case 6: if (v->type == SER_VARINT) entity_set_int(e, "minecart.rolling_amplitude", v->i); break;
         case 7: if (v->type == SER_VARINT) entity_set_int(e, "minecart.rolling_direction", v->i); break;
         case 8: if (v->type == SER_FLOAT) entity_set_float(e, "minecart.damage", v->f); break;
-        case 9: if (v->type == SER_VARINT) entity_set_int(e, "minecart.display_state", state_key(v->i)); break;
+        case 9: if (v->type == SER_VARINT) entity_set_int(e, "minecart.display_state", state_key(fml_state_id_in(v->i))); break;
         case 10: if (v->type == SER_VARINT) entity_set_int(e, "minecart.display_offset", v->i); break;
         case 11: if (v->type == SER_BOOL) entity_set_int(e, "minecart.custom_display", v->i); break;
         case 12: if (v->type == SER_BOOL && IS(n, "furnace_minecart")) entity_set_int(e, "minecart.powered", v->i); break;
@@ -528,6 +561,99 @@ static void wrap_prev(float cur, float *prev) {
     while (cur - *prev >= 180.0f) *prev += 360.0f;
 }
 
+/* Entity.onEntityUpdate -> handleWaterMovement on the client: inWater (squids, guardians and wet wolves animate by
+ * it), the flow push, and on the way in (not on the first update) doWaterSplashEffect - the bubbles and splash this
+ * client's world draws from the copy's own Random (its Entity.playSound is silent here). fire is not reset: on a
+ * client copy it stands for the server's burning flag (apply_entity), which is vanilla's getFlag(0) and stays set
+ * until the server clears it. */
+static int not_first_update(const Entity *e) { return e->ticksExisted > 1 || e->first_update_done; }   /* !firstUpdate */
+static void client_water_movement(Entity *e) {
+    if (!e->world) return;
+    if (e->riding && e->riding->type && e->riding->kind == ENT_VEHICLE && entity_is_type(e->riding, "boat")) {
+        e->inWater = 0;
+        return;
+    }
+    AABB bb = aabb_grow(aabb_grow(e->bb, 0.0, -0.4f, 0.0), -0.001, -0.001, -0.001);
+    if (entity_material_acceleration(e->world, bb, &MAT_WATER, e)) {
+        if (!e->inWater && not_first_update(e)) entity_do_water_splash(e);
+        e->fallDistance = 0.0f;
+        e->inWater = 1;
+    } else {
+        e->inWater = 0;
+    }
+}
+
+/* Entity.onEntityUpdate with world.isRemote, for the entities whose whole onUpdate the client runs: no portal logic,
+ * no damage, the running particles while the server says it sprints, the flow of water and its splash (as above),
+ * and an entity below y -64 removed (outOfWorld). fire is the server's burning flag here, see above. */
+void entity_client_base_update(Entity *e) {
+    if (e->riding && e->riding->isDead) entity_dismount(e);
+    if (e->ride_cooldown > 0) e->ride_cooldown--;
+    e->prevDistanceWalkedModified = e->distanceWalkedModified;
+    e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
+    e->prevRotationPitch = e->rotationPitch; e->prevRotationYaw = e->rotationYaw;
+    if (e->sprinting && !e->inWater) entity_create_running_particles(e);   /* spawnRunningParticles */
+    entity_client_water_movement(e);
+    if (e->posY < -64.0) e->isDead = 1;
+    e->first_update_done = 1;
+}
+
+/* handleWaterMovement on a client copy: EntityItem's takes its whole box and sets inWater, EntityXPOrb's only
+ * pushes; the rest as above */
+void entity_client_water_movement(Entity *e) {
+    if (!e->world) return;
+    if (e->kind == ENT_XP_ORB) { entity_material_acceleration(e->world, e->bb, &MAT_WATER, e); return; }
+    if (e->kind == ENT_ITEM) {
+        if (entity_material_acceleration(e->world, e->bb, &MAT_WATER, e)) {
+            if (!e->inWater && not_first_update(e)) entity_do_water_splash(e);
+            e->inWater = 1;
+        } else {
+            e->inWater = 0;
+        }
+        return;
+    }
+    client_water_movement(e);
+}
+
+/* EntityItem.onUpdate with world.isRemote: gravity, no pushOutOfBlocks (noClip false), the move, the lava hop from
+ * the item's own Random, the friction of the block underneath (ice slides), the bounce, the age and the flow */
+static void client_item_tick(Entity *e) {
+    World *w = e->world;
+    if (stack_empty(&e->item)) { e->isDead = 1; return; }
+    entity_client_base_update(e);
+    if (e->pickupDelay > 0 && e->pickupDelay != 32767) e->pickupDelay--;
+    e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
+    if (!e->no_gravity) e->motionY -= (double)0.04f;
+    e->noClip = 0;
+    entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
+    int moved = (int)e->prevPosX != (int)e->posX || (int)e->prevPosY != (int)e->posY || (int)e->prevPosZ != (int)e->posZ;
+    if ((moved || e->ticksExisted % 25 == 0) &&
+        blk_material(world_get_state(w, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ))) == &MAT_LAVA) {
+        e->motionY = (double)0.2f;
+        e->motionX = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+        e->motionZ = (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.2f);
+        (void)jr_next_float(&e->rand);   /* the burn sound's pitch: Entity.playSound is silent on a client */
+    }
+    float slip = 0.98f;
+    if (e->onGround) slip = bs_block(world_get_state(w, floor_i(e->posX), floor_i(e->bb.minY) - 1, floor_i(e->posZ)))->slipperiness * 0.98f;
+    e->motionX *= (double)slip;
+    e->motionY *= (double)0.98f;
+    e->motionZ *= (double)slip;
+    if (e->onGround) e->motionY *= -0.5;
+    if (e->age != -32768) e->age++;
+    entity_client_water_movement(e);
+}
+
+/* EntityVT.client_tick of a vanilla type (a Forge class's own client half runs through the mod hooks instead) */
+static void run_client_tick(Entity *e) {
+    if (e->isDead || !e->type || (e->type->flags & (ETF_UNKNOWN | ETF_JAVA | ETF_SIM))) return;
+    const EntityVT *vt = entity_vt(e);
+    if (vt->client_tick) vt->client_tick(e);
+}
+
+/* EntityLivingBase.updateActiveHand on a client's copy of another player (or any living entity the server says is
+ * using its hand): the crumbs and sips of the last 25 ticks, every fourth one (updateItemUse, item_use.c, from the
+ * copy's own Random), before the count goes down */
 /* EntityLivingBase.onUpdate / EntityOtherPlayerMP.onUpdate with isServerWorld() == false */
 static void tick_living(Entity *e) {
     Living *lv = e->lv;
@@ -537,20 +663,29 @@ static void tick_living(Entity *e) {
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     e->prevRotationPitch = e->rotationPitch;
     e->prevRotationYaw = e->rotationYaw;
+    if (e->sprinting && !e->inWater) entity_create_running_particles(e);   /* spawnRunningParticles */
+    client_water_movement(e);
+    e->first_update_done = 1;
     /* EntityLivingBase.onEntityUpdate, client parts */
+    living_client_air_update(e);
     e->prevSwingProgress = e->swingProgress;
     e->prevCameraPitch = e->cameraPitch;
     if (e->hurtTime > 0) e->hurtTime--;
     if (e->hurtResistantTime > 0) e->hurtResistantTime--;
+    potion_tick_effects(e);   /* updatePotionEffects: the copy's durations and the swirl (potion.c) */
     if (e->health <= 0.0f) {
-        /* onDeathUpdate: the client removes the corpse after 20 ticks too (the dragon waits for the server) */
-        if (++e->deathTime >= 20 && !entity_is_type(e, "ender_dragon")) e->isDead = 1;
+        /* onDeathUpdate: the client removes the corpse after 20 ticks too, with the twenty puffs of smoke (the dragon
+         * has its own, dragon_fight_client_living_update, and waits for the server) */
+        if (++e->deathTime >= 20 && !entity_is_type(e, "ender_dragon") && !e->isDead) {
+            e->isDead = 1;
+            living_death_poof(e);
+        }
     }
     lv->prev_moved_distance = lv->moved_distance;
     e->prevRenderYawOffset = e->renderYawOffset;
     e->prevRotationYawHead = e->rotationYawHead;
     /* EntityLivingBase.onUpdate: active item countdown, stuck arrows */
-    if (lv->active_hand >= 0 && lv->item_in_use_count > 0) lv->item_in_use_count--;
+    living_update_active_hand(e);
     if (lv->arrow_count > 0) {
         if (lv->arrow_hit_timer <= 0) lv->arrow_hit_timer = 20 * (30 - lv->arrow_count);
         if (--lv->arrow_hit_timer <= 0) lv->arrow_count--;
@@ -581,6 +716,8 @@ static void tick_living(Entity *e) {
         e->limbSwing += e->limbSwingAmount;
     }
     }
+    ageable_client_update(e);   /* EntityAgeable / EntityAnimal.onLivingUpdate's client half, after their super */
+    run_client_tick(e);   /* the type's onLivingUpdate / onUpdate, client half */
     /* body yaw (EntityLivingBase.onUpdate) */
     double dx = e->posX - e->prevPosX, dz = e->posZ - e->prevPosZ;
     float f = (float)(dx * dx + dz * dz);
@@ -603,39 +740,120 @@ static void tick_living(Entity *e) {
     wrap_prev(e->rotationPitch, &e->prevRotationPitch);
     wrap_prev(e->rotationYawHead, &e->prevRotationYawHead);
     lv->moved_distance += f3;
+    entity_count_elytra_ticks(e);                           /* ticksElytraFlying (ModelBiped's gliding pose) */
+    if (e->kind == ENT_PLAYER) entity_player_update_size(e);   /* EntityOtherPlayerMP -> EntityPlayer.updateSize */
 }
 
-/* EntityItem / EntityXPOrb / EntityTNTPrimed / EntityFallingBlock client motion (gravity, collisions, friction) */
-static void tick_physics(Entity *e, double gravity, double ground_friction) {
-    if (!e->no_gravity) e->motionY -= gravity;
+/* EntityFallingBlock.onUpdate with world.isRemote: gravity, the move and the drag (the landing is the server's) */
+static void client_falling_block_tick(Entity *e) {
+    e->fuse++;                                            /* fallTime */
+    if (!e->no_gravity) e->motionY -= 0.03999999910593033;
     entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
-    double f = 0.98;
-    if (e->onGround) f = ground_friction;
-    e->motionX *= f;
-    e->motionY *= 0.98;
-    e->motionZ *= f;
-    if (e->onGround) e->motionY *= -0.5;
+    e->motionX *= 0.9800000190734863;
+    e->motionY *= 0.9800000190734863;
+    e->motionZ *= 0.9800000190734863;
 }
 
-/* EntityArrow / EntityThrowable / fireballs: straight-line flight until a block is hit (the server corrects the rest) */
-static void tick_projectile(Entity *e, double gravity, double drag, int face_motion) {
-    if (e->motionX == 0.0 && e->motionY == 0.0 && e->motionZ == 0.0) return;
-    double nx = e->posX + e->motionX, ny = e->posY + e->motionY, nz = e->posZ + e->motionZ;
-    World *w = e->world;
-    if (w) {
-        const Material *m = blk_material(world_get_state(w, floor_i(nx), floor_i(ny), floor_i(nz)));
-        if (m->blocks_movement && !m->liquid) { e->motionX = e->motionY = e->motionZ = 0.0; return; }
+/* EntityTNTPrimed.onUpdate with world.isRemote: gravity, the move, the drag, the ground's friction and bounce, then
+ * the fuse; at 0 the client's copy is gone (the explosion is the server's), before that the water's flow and the
+ * fuse's smoke puff, which only a client's world draws */
+static void client_tnt_tick(Entity *e) {
+    if (!e->no_gravity) e->motionY -= 0.03999999910593033;
+    entity_move(e, 0, e->motionX, e->motionY, e->motionZ);
+    e->motionX *= 0.9800000190734863;
+    e->motionY *= 0.9800000190734863;
+    e->motionZ *= 0.9800000190734863;
+    if (e->onGround) {
+        e->motionX *= 0.699999988079071;
+        e->motionZ *= 0.699999988079071;
+        e->motionY *= -0.5;
     }
-    entity_set_position(e, nx, ny, nz);
-    if (face_motion) {
-        double h = sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
-        e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.2957763671875);
-        e->rotationPitch = (float)(atan2(e->motionY, h) * 57.2957763671875);
-        wrap_prev(e->rotationYaw, &e->prevRotationYaw);
-        wrap_prev(e->rotationPitch, &e->prevRotationPitch);
+    if (--e->fuse <= 0) e->isDead = 1;
+    else {
+        client_water_movement(e);
+        world_spawn_particle(e->world, PT_SMOKE_NORMAL, e->posX, e->posY + 0.5, e->posZ, 0.0, 0.0, 0.0, 0);
     }
-    e->motionX *= drag; e->motionY *= drag; e->motionZ *= drag;
-    if (!e->no_gravity) e->motionY -= gravity;
+}
+
+/* the facing EntityThrowable / EntityLlamaSpit / EntityEnderEye take from their motion each tick: the target angles,
+ * the previous ones wrapped to within 180 degrees of them, then a fifth of the way there */
+static void face_motion_smoothed(Entity *e) {
+    float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
+    e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * 57.29577951308232);
+    e->rotationPitch = (float)(atan2(e->motionY, (double)f) * 57.29577951308232);
+    while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
+    while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
+    while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
+    while (e->rotationYaw - e->prevRotationYaw >= 180.0f) e->prevRotationYaw += 360.0f;
+    e->rotationPitch = e->prevRotationPitch + (e->rotationPitch - e->prevRotationPitch) * 0.2f;
+    e->rotationYaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * 0.2f;
+}
+
+/* ProjectileHelper.rotateTowardsMovement(entity, 0.5) */
+static void rotate_towards_movement_half(Entity *e) {
+    float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
+    e->rotationYaw = (float)(atan2(e->motionZ, e->motionX) * 57.29577951308232) + 90.0f;
+    e->rotationPitch = (float)(atan2((double)f, e->motionY) * 57.29577951308232) - 90.0f;
+    while (e->rotationPitch - e->prevRotationPitch < -180.0f) e->prevRotationPitch -= 360.0f;
+    while (e->rotationPitch - e->prevRotationPitch >= 180.0f) e->prevRotationPitch += 360.0f;
+    while (e->rotationYaw - e->prevRotationYaw < -180.0f) e->prevRotationYaw -= 360.0f;
+    while (e->rotationYaw - e->prevRotationYaw >= 180.0f) e->prevRotationYaw += 360.0f;
+    e->rotationPitch = e->prevRotationPitch + (e->rotationPitch - e->prevRotationPitch) * 0.5f;
+    e->rotationYaw = e->prevRotationYaw + (e->rotationYaw - e->prevRotationYaw) * 0.5f;
+}
+
+/* The client's copy of a thrown or launched projectile runs the same onUpdate as the server's, and nothing it hits
+ * stops it: onImpact / onHit do their work behind !world.isRemote, and the server removes the projectile. What is
+ * left is the flight itself. EntityThrowable (snowball, egg, ender pearl, splash potion, bottle o' enchanting): the
+ * water's flow, the ray trace (an ender pearl's portal burst), the move, the facing, a drag of 0.99 (0.8 in water,
+ * with bubbles) and its gravity. EntityLlamaSpit: gone once there is no air at all in its box (isMaterialInBB) or it
+ * is in water, else a drag of 0.99 and gravity 0.06. EntityShulkerBullet: the move, rotateTowardsMovement and its
+ * END_ROD trail (the steering and the gravity are the server's). EntityEnderEye: the move, the facing and its trail.
+ * The particles are this copy's own, from its own Random. */
+static void tick_projectile(Entity *e, const char *n) {
+    if (IS(n, "shulker_bullet")) {
+        entity_client_base_update(e);
+        entity_set_position(e, e->posX + e->motionX, e->posY + e->motionY, e->posZ + e->motionZ);
+        rotate_towards_movement_half(e);
+        /* world.isRemote: the END_ROD trail behind it */
+        world_spawn_particle(e->world, PT_END_ROD, e->posX - e->motionX, e->posY - e->motionY + 0.15, e->posZ - e->motionZ, 0, 0, 0, 0);
+        return;
+    }
+    if (IS(n, "eye_of_ender_signal")) {
+        entity_client_base_update(e);
+        e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;   /* no setPosition on a client */
+        face_motion_smoothed(e);
+        ender_eye_trail(e);
+        return;
+    }
+    if (IS(n, "llama_spit")) {
+        entity_client_base_update(e);
+        e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
+        face_motion_smoothed(e);
+        if (!world_is_material_in_bb(e->world, e->bb, &MAT_AIR) || e->inWater) { e->isDead = 1; return; }
+        e->motionX *= 0.9900000095367432; e->motionY *= 0.9900000095367432; e->motionZ *= 0.9900000095367432;
+        if (!e->no_gravity) e->motionY -= 0.05999999865889549;
+        entity_set_position(e, e->posX, e->posY, e->posZ);
+        return;
+    }
+    /* EntityThrowable */
+    e->lastTickPosX = e->posX; e->lastTickPosY = e->posY; e->lastTickPosZ = e->posZ;
+    entity_client_base_update(e);
+    throwable_client_impact(e);   /* the ray trace; only an ender pearl's onImpact shows anything here */
+    if (e->isDead) return;
+    e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
+    face_motion_smoothed(e);
+    float f1 = 0.99f;
+    if (e->inWater) {   /* isInWater: four bubbles behind it, from both sides' copies */
+        for (int j = 0; j < 4; j++)
+            world_spawn_particle(e->world, PT_WATER_BUBBLE, e->posX - e->motionX * 0.25, e->posY - e->motionY * 0.25, e->posZ - e->motionZ * 0.25,
+                                 e->motionX, e->motionY, e->motionZ, 0);
+        f1 = 0.8f;
+    }
+    float f2 = IS(n, "potion") ? 0.05f : IS(n, "xp_bottle") ? 0.07f : 0.03f;   /* getGravityVelocity */
+    e->motionX *= (double)f1; e->motionY *= (double)f1; e->motionZ *= (double)f1;
+    if (!e->no_gravity) e->motionY -= (double)f2;
+    entity_set_position(e, e->posX, e->posY, e->posZ);
 }
 
 static void tick_vehicle(Entity *e, const char *n) {
@@ -655,6 +873,7 @@ static void tick_vehicle(Entity *e, const char *n) {
         /* EntityBoat.onUpdate client parts: hit wobble decay, paddle animation, lerp */
         if (vt->get_int && vt->get_int(e, "boat.time_since_hit", &iv) && iv > 0) entity_set_int(e, "boat.time_since_hit", iv - 1);
         if (vt->get_float && vt->get_float(e, "boat.damage", &fv) && fv > 0.0f) entity_set_float(e, "boat.damage", fv - 1.0f);
+        client_water_movement(e);   /* super.onUpdate -> handleWaterMovement: inWater and the splash on the way in */
         static const char *const MOVING[2] = {"boat.paddle_left_moving", "boat.paddle_right_moving"};
         static const char *const PADDLE[2] = {"boat.paddle_left", "boat.paddle_right"};
         for (int i = 0; i < 2; i++) {
@@ -681,27 +900,27 @@ static void tick_object(Entity *e) {
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     e->prevRotationPitch = e->rotationPitch;
     e->prevRotationYaw = e->rotationYaw;
+    run_client_tick(e);   /* the type's onUpdate, client half (crystal spin, arrow shake, orb colour, TNT cart fuse) */
     switch (e->kind) {
     case ENT_VEHICLE: tick_vehicle(e, n); break;
-    case ENT_ITEM:
-        if (e->age != -32768) e->age++;
-        tick_physics(e, 0.04, 0.6 * 0.98);
-        break;
-    case ENT_XP_ORB: tick_physics(e, 0.03, 0.6 * 0.98); break;
-    case ENT_FALLING_BLOCK: e->fuse++; tick_physics(e, 0.04, 0.98); break;
-    case ENT_TNT: tick_physics(e, 0.04, 0.7); if (e->fuse > 0) e->fuse--; break;
-    case ENT_ARROW: tick_projectile(e, 0.05, 0.99, 1); break;
+    case ENT_ITEM: client_item_tick(e); break;
+    case ENT_XP_ORB: break;   /* its client_tick is the whole EntityXPOrb.onUpdate (mobs_misc.c) */
+    case ENT_FALLING_BLOCK: client_falling_block_tick(e); break;
+    case ENT_TNT: client_tnt_tick(e); break;
+    case ENT_ARROW: break;    /* its client_tick is the whole EntityArrow.onUpdate (projectiles.c) */
     case ENT_PROJECTILE:
         if (IS(n, "fireball") || IS(n, "small_fireball") || IS(n, "dragon_fireball") || IS(n, "wither_skull"))
             projectile_fireball_client_tick(e);   /* EntityFireball.onUpdate: acceleration, drag, trail */
-        else if (IS(n, "shulker_bullet") || IS(n, "fireworks_rocket"))
-            tick_projectile(e, 0.0, 1.0, 0);
+        else if (IS(n, "fireworks_rocket")) {
+            const EntityVT *vt = entity_vt(e);
+            if (vt->tick) vt->tick(e);   /* EntityFireworkRocket.onUpdate: the climb or the boost, the sparks */
+        }
         else if (!IS(n, "fishing_bobber"))
-            tick_projectile(e, IS(n, "potion") ? 0.05 : IS(n, "xp_bottle") ? 0.07 : IS(n, "llama_spit") ? 0.06 : 0.03, 0.99, 1);
+            tick_projectile(e, n);
         break;
     case ENT_MISC:
         if (IS(n, "lightning_bolt")) entity_vt(e)->tick(e);   /* effect-only bolt: state countdown + thunder sounds */
-        else if (IS(n, "eye_of_ender_signal")) tick_projectile(e, 0.0, 1.0, 0);
+        else if (IS(n, "eye_of_ender_signal")) tick_projectile(e, n);
         else if (IS(n, "evocation_fangs")) entity_set_int(e, "fangs.client_tick", 1);   /* client lifeTicks + crit burst */
         break;
     default: break;
@@ -722,6 +941,11 @@ void entity_net_tick_remote(World *w) {
         if (e->type && (e->type->flags & ETF_SIM) && g_mods_entity_client_tick_hook && !e->isDead) g_mods_entity_client_tick_hook(e);
         else if (e->type && (e->type->flags & ETF_JAVA) && g_mods_entity_tick_hook && !e->isDead) g_mods_entity_tick_hook(e);
         if (e->posY < -64.0 && !e->lv) e->isDead = 1;
+        entity_chunk_refile(w, e);   /* [player agent] updateEntityWithOptionalForce's chunk step */
+    }
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->player) entity_chunk_refile(w, e);   /* the local player's, after its own update */
     }
     world_remove_dead_entities(w);
 }
@@ -737,7 +961,7 @@ int entity_net_add_effect(Entity *e, int potion, int amplifier, int duration, in
 /* handleRemoveEntityEffect: EntityLivingBase.removeActivePotionEffect */
 int entity_net_remove_effect(Entity *e, int potion) {
     if (!e || (!e->lv && e->kind != ENT_PLAYER)) return 0;
-    entity_remove_potion(e, potion);
+    potion_remove_active(e, potion);
     return 1;
 }
 

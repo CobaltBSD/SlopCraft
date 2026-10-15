@@ -7,7 +7,7 @@
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_maps.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_maps.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_maps.exe ..) */
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_maps.exe ..) */
 #include "../src/maps.h"
 #include "../src/entity.h"
 #include "../src/assets.h"
@@ -104,7 +104,8 @@ static void test_update(void) {
     CHECK("surrounding grass pixels (GRASS, shade 1)", grass == 79 * 79 - 64 - 36 - 2, "%d/%d", grass, 79 * 79 - 64 - 36 - 2);
     int pillar = d->colors[84 + 84 * 128], after = d->colors[84 + 85 * 128];
     CHECK("pillar pixel brighter, next row darker", pillar == 11 * 4 + 2 && after == 1 * 4 + 0, "pillar %d after %d", pillar, after);
-    CHECK("unloaded chunks untouched", d->colors[0] == 0 && d->colors[127 + 127 * 128] != 0, "%d %d", d->colors[0], d->colors[127 + 127 * 128]);
+    /* World.getChunk loads or generates what the exploration reaches, as ChunkProviderServer.provideChunk does */
+    CHECK("chunks the map reaches are generated and drawn", d->colors[0] != 0 && d->colors[127 + 127 * 128] != 0, "%d %d", d->colors[0], d->colors[127 + 127 * 128]);
     CHECK("map marked dirty", d->dirty, "");
     CHECK("player decoration", d->deco_count == 1 && d->decorations[0].type == MAPDECO_PLAYER && d->decorations[0].x == 1 &&
           d->decorations[0].y == 1 && d->decorations[0].rotation == 4, "count %d x %d y %d rot %d", d->deco_count,
@@ -126,6 +127,10 @@ static void test_update(void) {
     crafting_find(grid, 3, 3, &out);
     CHECK("RecipesMapExtending result", out.id == ITEM_FILLED_MAP && out.tag && nbt_int(out.tag, "map_scale_direction", 0) == 1, "%d", out.id);
     p->main[5] = out;
+    /* ItemMap.onCreated runs when the crafted map is taken (SlotCrafting.onCrafting), not in the inventory tick */
+    maps_tick_player(p);
+    CHECK("map_scale_direction left alone by the inventory tick", p->main[5].tag && nbt_get(p->main[5].tag, "map_scale_direction"), "");
+    maps_on_crafted(w, &p->main[5]);
     maps_tick_player(p);
     MapData *d2 = maps_get(w, p->main[5].damage);
     CHECK("scaled map (onCreated)", p->main[5].damage != d->id && d2 && d2->scale == 1 && d2->x_center == 64 && d2->z_center == 64 &&
@@ -224,12 +229,19 @@ static void test_books(void) {
     net_strip_formatting(net);
     CHECK("JSON page renders back to text", !strcmp(net, "Hello <world> & \"friends\""), "%s", net);
     free(net);
-    /* resolve: plain (non-JSON) page strings become text components */
+    /* resolve: fromJsonLenient reads the first value of a page, so a plain page keeps its first word; a page that
+     * does not parse becomes a text component of its raw text; components are re-serialized (style first) */
     free(pl->children[1]->str);
     pl->children[1]->str = xstrdup("plain words");
-    book_resolve(&b);
-    CHECK("resolveContents", nbt_int(b.tag, "resolved", 0) == 1 && nbt_get(b.tag, "resolved")->type == TAG_BYTE &&
-          !strcmp(pl->children[1]->str, "{\"text\":\"plain words\"}") && !strcmp(pl->children[0]->str, want0), "%s", pl->children[1]->str);
+    nbt_add(pl, nbt_new(TAG_STRING, NULL))->str = xstrdup("{\"text\":}");
+    nbt_add(pl, nbt_new(TAG_STRING, NULL))->str = xstrdup("{\"text\":\"x\",\"bold\":true,\"extra\":[\"y\"],\"color\":\"RED\"}");
+    int resolved_now = book_resolve(&b, NULL);
+    CHECK("resolveContents", resolved_now && nbt_int(b.tag, "resolved", 0) == 1 && nbt_get(b.tag, "resolved")->type == TAG_BYTE &&
+          !strcmp(pl->children[1]->str, "{\"text\":\"plain\"}") && !strcmp(pl->children[0]->str, want0) &&
+          !strcmp(pl->children[2]->str, "{\"text\":\"{\\\"text\\\":}\"}") &&
+          !strcmp(pl->children[3]->str, "{\"bold\":true,\"extra\":[{\"text\":\"y\"}],\"text\":\"x\"}"),
+          "%s | %s | %s", pl->children[1]->str, pl->children[2]->str, pl->children[3]->str);
+    CHECK("resolveContents runs once", book_resolve(&b, NULL) == 0, "");
     /* book cloning */
     ItemStack grid[4];
     memset(grid, 0, sizeof grid);

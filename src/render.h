@@ -45,12 +45,25 @@ typedef struct RenderSettings {
 void chunks_init(World *w, const RenderSettings *s);
 void chunks_shutdown(void);
 void chunks_settings_changed(const RenderSettings *s);         /* rebuild everything */
+void chunks_quiesce(void);                                    /* wait for the batcher threads (a resource reload) */
 /* Rebuild dirty sections, nearest first, spending at most budget_seconds; also drops meshes out of range. */
 void chunks_update(double cam_x, double cam_y, double cam_z, double budget_seconds);
 /* Marks sections containing the block range for rebuild (RenderGlobal.markBlocksForUpdate: range grown by 1). */
 void chunks_mark_dirty(int x0, int y0, int z0, int x1, int y1, int z1);
+void chunks_light_set(int x, int y, int z);   /* RenderGlobal.notifyLightSet: remembered until chunks_light_tick */
+void chunks_light_tick(void);                 /* RenderGlobal.updateClouds' setLightUpdates pass */
+int  chunks_light_pending(void);              /* setLightUpdates.size(), the F3 "L:" */
 /* Current lightmap: 256 entries, index = sky * 16 + block (texel x = block, y = sky), RGB bytes, as EntityRenderer.updateLightmap computes. */
 void chunks_set_lightmap(const uint8_t *rgb256);
+/* The same lightmap as a texture on unit 1 for entities, block entities and the hand (EntityRenderer.enableLightmap
+ * + OpenGlHelper.setLightmapTextureCoords). chunks_lightmap_tex is 0 without multitexture; the others are then no-ops. */
+int  chunks_lightmap_tex(void);
+void chunks_lightmap_bind(int on);
+void chunks_lightmap_coords(int packed);       /* sky << 20 | block << 4 */
+void chunks_lightmap_texturing(int on);
+/* whether a section is in the last visibility walk (renderInfos) and/or built; see render_chunks.c */
+int  chunks_section_rendered(int cx, int sy, int cz, int in_walk, int compiled);
+int  chunks_section_walk_index(int cx, int sy, int cz);     /* place in renderInfos, -1 when not reached */
 /* Draws one layer with the atlas bound by the caller. Translucent layer is depth-sorted per section back-to-front
  * and per-quad sorted when the camera moves more than 1 block (RenderChunk.resortTransparency). Returns quads drawn. */
 int  chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_z, const Frustum *f);
@@ -61,6 +74,9 @@ void chunks_set_eye_height(float eye);
 void chunks_set_view(int spectator, float look_x, float look_y, float look_z);
 typedef struct { int sections_total, sections_visible, sections_built_last, quads; } ChunkStats;
 void chunks_stats(ChunkStats *out);
+/* the section meshes' CPU bytes per layer, and the bytes of vertices in the region buffers and allocated for them
+ * (the "mem" script op) */
+void chunks_mesh_bytes(long long cpu[LAYER_COUNT], long long *gpu_vertices, long long *gpu_allocated);
 /* SC_STREAMLOG's frontier diagnosis: over the render-distance square, how many loaded chunks have no Column at all
  * (the walk stops dead at those), how many of their sections are unbuilt, how many have a build in flight, and how
  * deep the batcher queue is. A world that has stopped growing short of its final section count is one of these
@@ -72,6 +88,7 @@ void chunks_frontier(int *no_column, int *unbuilt, int *in_flight, int *queue_de
 void chunks_note_edit(int x, int y, int z);
 /* RenderChunk.renderChunksUpdated: sections rebuilt since the last call, which resets it (Minecraft.debug, 1/s) */
 int  chunks_take_updated_count(void);
+void chunks_dispatch_info(int *pending, int *uploads, int *free_builders, int *threads);   /* [gui] the F3 pC / pU / aB */
 /* Frame-timing instrumentation (SC_FRAMELOG): seconds spent in the last frame in chunks_update (collect + queue),
  * the visibility walk, list building/sorting, and GL submission (all layers), plus the walks run so far. */
 typedef struct { double update, walk, list, draw; int walks, uploads; double u_collect, u_free, u_cols, u_scan, u_queue;
@@ -99,8 +116,12 @@ int  render_item_tint_lookup(int item_id, int damage, int tint_index);
  * block breaking overlay uses override sprite). light = packed lightmap coords (sky<<20|block<<4) or -1 for full bright. */
 void blockrender_model_immediate(BState s, World *w, int x, int y, int z, int light, const Sprite *override_sprite, float alpha);
 void blockrender_item_model(const BakedModel *m, int item_id, int damage, float brightness);
+void blockrender_item_model_rgb(const BakedModel *m, int item_id, int damage, const float light[3]);
 
 /* binds the enchantment glint texture with squared RGB (render_glint.c), for GL_ONE, GL_ONE blending of texel^2 */
 void render_bind_glint_squared(void);
+/* binds the glint and sets its blend: GL_SRC_COLOR, GL_ONE where the driver has it (returns 0), else the squared
+ * texture with GL_ONE, GL_ONE (returns 1: the caller squares its colour) */
+int  render_glint_begin(void);
 
 #endif

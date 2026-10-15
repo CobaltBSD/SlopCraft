@@ -2,12 +2,15 @@
  * EntityPlayer.interactOn + ItemStack.interactWithEntity, experience (addExperience / xpBarCap) and the per-tick player
  * extras driven by the entity system (potions, attack cooldown, pickups, entity collisions). */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's player events (mods agent) */
+#include "mods_reg.h"   /* the Lua mods' enchantments */
 #include "gui.h"    /* i18n / i18n_fmt */
 #include "game.h"   /* game_chat (EntityTameable.onDeath owner message) */
 #include "net.h"    /* g_net.username: the local player's name */
 #include "stats.h"  /* stat.damageDealt */
 #include "scoreboard.h"   /* team-formatted display names (commands agent) */
 #include "server.h"       /* server_player_name: a served player is not the local one */
+#include "commands.h"     /* commands_nbt_to_string: the SNBT of a hover event */
 #include <float.h>
 
 void player_wake_up(Player *p);
@@ -123,9 +126,14 @@ int ench_level(const ItemStack *s, int id) {
     return 0;
 }
 
+/* EnchantmentHelper.getMaxEnchantmentLevel: over Enchantment.getEntityEquipment, the enchantment's own slots -
+ * Respiration and Aqua Affinity the head, Depth Strider and Frost Walker the feet, the protections all four */
 int ench_max_level_armor(Entity *e, int id) {
     int m = 0;
-    for (int s = EQ_FEET; s <= EQ_HEAD; s++) {
+    int lo = EQ_FEET, hi = EQ_HEAD;
+    if (id == 5 || id == 6) lo = EQ_HEAD;            /* respiration, aqua_affinity */
+    else if (id == 8 || id == 9) hi = EQ_FEET;       /* depth_strider, frost_walker */
+    for (int s = lo; s <= hi; s++) {
         int l = ench_level(entity_equipment(e, s), id);
         if (l > m) m = l;
     }
@@ -141,6 +149,10 @@ int ench_max_level_held(Entity *e, int id) {
  * against DamageSource.FALL, Blast and Projectile Protection 2L against explosions / projectiles; 0 for sources that
  * harm creative players (the void). Every other enchantment contributes 0. */
 static int protection_calc(int ench, int level, const DamageSource *s) {
+    if (ench > 4) {   /* a mod's: its calcModifierDamage (Enchantment's own is 0) */
+        const ModEnchDef *m = mods_reg_ench_count() ? mods_reg_ench_by_id(ench) : NULL;
+        return m ? mods_reg_ench_protection(m, level, s) : 0;
+    }
     if (s->flags & DS_CREATIVE) return 0;
     switch (ench) {
     case 0: return level;
@@ -172,12 +184,24 @@ int ench_protection_modifier(Entity *e, const DamageSource *s) {
     return n;
 }
 
+/* EnchantmentHelper.getModifierForCreature: every "ench" entry of the stack in NBT order, each enchantment's
+ * calcDamageByCreature added - EnchantmentDamage's for sharpness, smite and bane, a mod's own for its */
 float ench_modifier_for_creature(const ItemStack *s, int attr) {
     float f = 0.0f;
-    int sharp = ench_level(s, 16), smite = ench_level(s, 17), bane = ench_level(s, 18);
-    if (sharp > 0) f += 1.0f + (float)(sharp - 1 > 0 ? sharp - 1 : 0) * 0.5f;
-    if (smite > 0 && attr == CREATURE_UNDEAD) f += (float)smite * 2.5f;
-    if (bane > 0 && attr == CREATURE_ARTHROPOD) f += (float)bane * 2.5f;
+    if (stack_empty(s) || !s->tag) return 0.0f;
+    const Nbt *l = nbt_get(s->tag, "ench");
+    for (int i = 0; l && l->type == TAG_LIST && i < l->count; i++) {
+        const Nbt *c = l->children[i];
+        if (c->type != TAG_COMPOUND) continue;
+        int id = (int16_t)nbt_int(c, "id", 0), lvl = (int16_t)nbt_int(c, "lvl", 0);
+        if (id == 16) f += 1.0f + (float)(lvl - 1 > 0 ? lvl - 1 : 0) * 0.5f;
+        else if (id == 17) { if (attr == CREATURE_UNDEAD) f += (float)lvl * 2.5f; }
+        else if (id == 18) { if (attr == CREATURE_ARTHROPOD) f += (float)lvl * 2.5f; }
+        else if (mods_reg_ench_count()) {
+            const ModEnchDef *m = mods_reg_ench_by_id(id);
+            if (m) f += mods_reg_ench_damage_bonus(m, lvl, attr);
+        }
+    }
     return f;
 }
 
@@ -215,44 +239,110 @@ static void thorns_roll(Entity *victim, Entity *attacker, int level) {
     if (pick && pick->count <= 0) { stack_free(pick); memset(pick, 0, sizeof *pick); }
 }
 
+/* EnchantmentHelper.applyEnchantmentModifier(ENCHANTMENT_ITERATOR_HURT) over one stack: each "ench" entry in NBT
+ * order, onUserHurt - thorns' roll, a mod's own */
+static void thorns_stack(Entity *victim, Entity *attacker, int slot) {
+    const ItemStack *st = living_slot(victim, slot);
+    if (stack_empty(st) || !st->tag) return;
+    Nbt *l = nbt_get(st->tag, "ench");
+    for (int i = 0; l && l->type == TAG_LIST && i < l->count; i++) {
+        const Nbt *c = l->children[i];
+        if (c->type != TAG_COMPOUND) continue;
+        int id = (int)nbt_int(c, "id", -1), lvl = (int)nbt_int(c, "lvl", 0);
+        const ModEnchDef *m;
+        if (id == 7) { if (lvl > 0) thorns_roll(victim, attacker, lvl); }
+        else if (mods_reg_ench_count() && (m = mods_reg_ench_by_id((int16_t)id)) != NULL)
+            mods_reg_ench_on_user_hurt(m, victim, attacker, (int16_t)lvl);
+        st = living_slot(victim, slot);                /* the roll may have broken the stack */
+        if (stack_empty(st) || !st->tag || nbt_get(st->tag, "ench") != l) break;
+    }
+}
+
 /* EnchantmentHelper.applyThornEnchantments: every stack of getEquipmentAndArmor() rolls, and when the attacker is a
  * player the main hand rolls a second time. */
 void combat_apply_thorns(Entity *victim, Entity *attacker) {
     if (!victim || !entity_is_living(victim)) return;
-    for (int slot = EQ_MAINHAND; slot <= EQ_HEAD; slot++) {
-        int level = ench_level(living_slot(victim, slot), 7);
-        if (level > 0) thorns_roll(victim, attacker, level);
+    for (int slot = EQ_MAINHAND; slot <= EQ_HEAD; slot++) thorns_stack(victim, attacker, slot);
+    if (attacker && attacker->kind == ENT_PLAYER) thorns_stack(victim, attacker, EQ_MAINHAND);
+}
+
+/* EnchantmentDamage.onEntityDamaged (bane of arthropods: slowness IV for 20 + nextInt(10 * level) ticks of the
+ * user's Random, on an arthropod) and a mod's own, for each "ench" entry of one stack in NBT order */
+static void arthropod_stack(Entity *user, Entity *target, const ItemStack *st) {
+    if (stack_empty(st) || !st->tag) return;
+    const Nbt *l = nbt_get(st->tag, "ench");
+    for (int i = 0; l && l->type == TAG_LIST && i < l->count; i++) {
+        const Nbt *c = l->children[i];
+        if (c->type != TAG_COMPOUND) continue;
+        int id = (int16_t)nbt_int(c, "id", -1), lvl = (int16_t)nbt_int(c, "lvl", 0);
+        if (id == 18) {
+            if (!entity_is_living(target) || !target->type) continue;
+            const EntityVT *tvt = entity_vt(target);
+            if (tvt->creature_attribute && tvt->creature_attribute(target) == CREATURE_ARTHROPOD)
+                entity_add_potion(target, EFF_SLOWNESS, 20 + jr_next_int_n(&user->rand, 10 * lvl), 3, 0, 1);
+        } else if (mods_reg_ench_count()) {
+            const ModEnchDef *m = mods_reg_ench_by_id(id);
+            if (m) mods_reg_ench_on_damaged(m, user, target, lvl);
+        }
     }
-    if (attacker && attacker->kind == ENT_PLAYER) {
-        int level = ench_level(living_slot(victim, EQ_MAINHAND), 7);
-        if (level > 0) thorns_roll(victim, attacker, level);
-    }
+}
+
+/* EnchantmentHelper.applyArthropodEnchantments(user, target): user.getEquipmentAndArmor() - main hand, off hand, the
+ * armour from the feet up - and the main hand a second time when the user is a player */
+void combat_apply_arthropod(Entity *user, Entity *target) {
+    if (!user || !target || !entity_is_living(user)) return;
+    for (int slot = EQ_MAINHAND; slot <= EQ_HEAD; slot++) arthropod_stack(user, target, living_slot(user, slot));
+    if (user->kind == ENT_PLAYER) arthropod_stack(user, target, living_slot(user, EQ_MAINHAND));
 }
 
 /* ------------------------------------------------------------------ CombatTracker / death messages
  * net.minecraft.util.CombatTracker + CombatEntry + DamageSource / EntityDamageSource / EntityDamageSourceIndirect
- * .getDeathMessage. Entries snapshot the display names of the sources when the damage is taken (vanilla keeps entity
- * references and reads the names when the message is built; the names cannot change in between except by renaming). */
-#define CT_MAX 64
+ * .getDeathMessage. Vanilla keeps the DamageSource (entity references) in each entry and asks the entities for their
+ * getDisplayName and held item when the message is built; here an entry keeps the entities' ids and reads them the
+ * same way while they are in the world, with the components it took when the damage was dealt standing in for an
+ * entity that has left it. The message is an ITextComponent (JSON): a TextComponentTranslation of the death.* key
+ * (translated by each client in its own language) whose arguments are the entities' display names (team formatted,
+ * with their SHOW_ENTITY hover, insertion and, for players, the "/msg" click) and the weapon's "[name]" (rarity
+ * colour, italic name, SHOW_ITEM hover). */
 enum { DSK_PLAIN, DSK_ENTITY, DSK_INDIRECT };
 
 typedef struct {
     int type, kind;
     char dmg_name[32];
     int has_src, src_living, src_player, src_id;
-    char src_name[96];      /* getTrueSource().getDisplayName() */
-    char src_item[112];     /* "[name]" of the true source's custom-named main-hand item, or "" */
-    char imm_name[96];      /* getImmediateSource() (EntityDamageSource: the attacker itself) */
+    char *src_json;         /* getTrueSource().getDisplayName() when the damage was dealt */
+    char *src_item_json;    /* that source's custom-named main-hand item (getTextComponent), or NULL */
+    int imm_id;
+    char *imm_json;         /* getImmediateSource().getDisplayName() (EntityDamageSource: the attacker itself) */
     float health, damage, fall_distance;
     char fall_suffix[8];    /* "" == null */
 } CombatEntry;
 
 typedef struct CombatTracker {
-    CombatEntry e[CT_MAX]; int n;
+    CombatEntry *e; int n, cap;   /* combatEntries: a List, unbounded until the tracker resets */
     int last_damage_time, combat_start, combat_end, in_combat, taking_damage;
-    char death_msg[512]; int has_death_msg;
+    char *death_json; int has_death_msg;
     int death_attacker_id;  /* getAttackingEntity at onDeath (commands agent, scoreboard kill criteria) */
 } CombatTracker;
+
+static void entry_free(CombatEntry *c) {
+    free(c->src_json); free(c->src_item_json); free(c->imm_json);
+    c->src_json = c->src_item_json = c->imm_json = NULL;
+}
+
+static void entries_clear(CombatTracker *t) {
+    for (int i = 0; i < t->n; i++) entry_free(&t->e[i]);
+    t->n = 0;
+}
+
+/* the entity is freed: its tracker with it */
+void combat_tracker_free(struct CombatTracker *t) {
+    if (!t) return;
+    entries_clear(t);
+    free(t->e);
+    free(t->death_json);
+    free(t);
+}
 
 static char g_player_name[64];
 void combat_set_player_name(const char *name) { snprintf(g_player_name, sizeof g_player_name, "%s", name ? name : ""); }
@@ -276,6 +366,18 @@ static CombatTracker *tracker(Entity *e) {
     return lv->combat;
 }
 
+/* Entity.getName: the custom name, else the translated type name (EntityOcelot: "Cat" when tamed); a player's
+ * profile name */
+static void entity_plain_name(Entity *e, char *out, size_t n) {
+    if (e->kind == ENT_PLAYER) { snprintf(out, n, "%s", entity_player_name(e)); return; }
+    if (e->custom_name && e->custom_name[0]) { snprintf(out, n, "%s", e->custom_name); return; }
+    if (entity_is_type(e, "ocelot") && e->lv && e->lv->tamed) { snprintf(out, n, "%s", i18n("entity.Cat.name")); return; }
+    char key[96];
+    if (e->type && e->type->old_name && !(e->type->flags & ETF_UNKNOWN)) snprintf(key, sizeof key, "entity.%s.name", e->type->old_name);
+    else snprintf(key, sizeof key, "entity.generic.name");
+    snprintf(out, n, "%s", i18n(key));
+}
+
 /* Entity.getDisplayName (text only) */
 /* commands agent: ScorePlayerTeam.formatPlayerName(getTeam(), getName()) through the scoreboard (scoreboard.c) */
 static void team_name(Entity *e, const char *name, char *out, size_t n) { sb_display_name(e, name, out, n); }
@@ -296,26 +398,109 @@ void entity_display_name(Entity *e, char *out, size_t n) {
             else snprintf(out, n, "%s", i18n(key));
             return;
         }
-        team_name(e, i18n("entity.Villager.name"), out, n);
-        return;
     }
-    /* EntityOcelot.getName: a tamed ocelot is a "Cat" */
-    if (entity_is_type(e, "ocelot") && e->lv && e->lv->tamed) { team_name(e, i18n("entity.Cat.name"), out, n); return; }
-    char key[96];
-    if (e->type && e->type->old_name && !(e->type->flags & ETF_UNKNOWN)) snprintf(key, sizeof key, "entity.%s.name", e->type->old_name);
-    else snprintf(key, sizeof key, "entity.generic.name");
-    team_name(e, i18n(key), out, n);
+    char name[96];
+    entity_plain_name(e, name, sizeof name);
+    team_name(e, name, out, n);
 }
 
-/* ItemStack.getTextComponent for a stack with hasDisplayName(): "[" + name + "]"; "" when not custom-named */
-static void held_item_text(Entity *holder, char *out, size_t n) {
-    out[0] = 0;
-    if (!holder || !entity_is_living(holder)) return;
+/* ---- the components (ITextComponent.Serializer's key order: style, "extra", then "text" / "translate", "with") */
+static void jraw(Buf *b, const char *s) { pw_bytes(b, (const uint8_t *)s, strlen(s)); }
+static char *buf_take(Buf *b) { pw_u8(b, 0); return (char *)b->data; }
+
+/* TextFormatting.getFriendlyName by ordinal (Style.color) */
+static const char *const TF_NAMES[] = {
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue",
+    "green", "aqua", "red", "light_purple", "yellow", "white", "obfuscated", "bold", "strikethrough", "underline",
+    "italic", "reset",
+};
+
+/* NBTTagCompound.toString as a TextComponentString (the value of a SHOW_ENTITY / SHOW_ITEM hover) */
+static void jhover(Buf *b, const char *action, const Nbt *t) {
+    char *snbt = xcalloc(1, 32768);
+    commands_nbt_to_string(t, snbt, 32768);
+    jraw(b, "\"hoverEvent\":{\"action\":");
+    sv_json_escape(b, action);
+    jraw(b, ",\"value\":{\"text\":");
+    sv_json_escape(b, snbt);
+    jraw(b, "}}");
+    free(snbt);
+}
+
+/* Entity.getDisplayName as a component: the team-formatted name with getHoverEvent (SHOW_ENTITY of {id: the UUID,
+ * type: EntityList.getKey (none for players), name: getName()}) and the UUID as insertion; EntityPlayer's has the
+ * name as insertion and a "/msg <name> " suggestion; EntityVillager's career name is a translation coloured by the
+ * team. */
+static char *entity_json(Entity *e) {
+    Buf b = {0};
+    char uuid[40], plain[96], shown[192];
+    uuid_to_string(e->uuid_most, e->uuid_least, uuid);
+    entity_plain_name(e, plain, sizeof plain);
+    const char *career = NULL;
+    if (e->kind != ENT_PLAYER && !(e->custom_name && e->custom_name[0]) && entity_is_type(e, "villager"))
+        career = villager_career_name(entity_get_int(e, "villager.profession", 0), entity_get_int(e, "villager.career", 0));
+    pw_u8(&b, '{');
+    if (career) {
+        SbTeam *team = sb_entity_team(e);
+        if (team && team->color >= 0 && team->color < (int)(sizeof TF_NAMES / sizeof TF_NAMES[0])) {
+            jraw(&b, "\"color\":");
+            sv_json_escape(&b, TF_NAMES[team->color]);
+            pw_u8(&b, ',');
+        }
+    }
+    jraw(&b, "\"insertion\":");
+    sv_json_escape(&b, e->kind == ENT_PLAYER ? plain : uuid);
+    pw_u8(&b, ',');
+    if (e->kind == ENT_PLAYER) {
+        char cmd[128];
+        snprintf(cmd, sizeof cmd, "/msg %s ", plain);
+        jraw(&b, "\"clickEvent\":{\"action\":\"suggest_command\",\"value\":");
+        sv_json_escape(&b, cmd);
+        jraw(&b, "},");
+    }
+    Nbt *t = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(t, "id", uuid);
+    if (e->kind != ENT_PLAYER) nbt_set_string(t, "type", entity_type_name(e));
+    nbt_set_string(t, "name", plain);
+    jhover(&b, "show_entity", t);
+    nbt_free(t);
+    if (career) {
+        char key[64];
+        snprintf(key, sizeof key, "entity.Villager.%s", career);
+        jraw(&b, ",\"translate\":");
+        sv_json_escape(&b, key);
+    } else {
+        entity_display_name(e, shown, sizeof shown);
+        jraw(&b, ",\"text\":");
+        sv_json_escape(&b, shown);
+    }
+    pw_u8(&b, '}');
+    return buf_take(&b);
+}
+
+/* ItemStack.getTextComponent for the holder's main-hand stack when it hasDisplayName: "[" + the italic name + "]",
+ * coloured by its rarity, with SHOW_ITEM of the stack's NBT; NULL when the stack has no custom name */
+static const char *const RARITY_NAMES[] = {"white", "yellow", "aqua", "light_purple"};
+static char *held_item_json(Entity *holder) {
+    if (!holder || !entity_is_living(holder)) return NULL;
     const ItemStack *st = living_slot(holder, EQ_MAINHAND);
-    if (stack_empty(st) || !st->tag) return;
+    if (stack_empty(st) || !st->tag) return NULL;
     const Nbt *disp = nbt_get(st->tag, "display");
-    const char *name = disp ? nbt_string(disp, "Name", NULL) : NULL;
-    if (name && nbt_get(disp, "Name")->type == TAG_STRING) snprintf(out, n, "[%s]", name);
+    const Nbt *nm = disp && disp->type == TAG_COMPOUND ? nbt_get(disp, "Name") : NULL;
+    if (!nm || nm->type != TAG_STRING) return NULL;
+    int r = item_rarity_code(st);
+    const char *color = RARITY_NAMES[r == 'e' ? 1 : r == 'b' ? 2 : r == 'd' ? 3 : 0];
+    Buf b = {0};
+    jraw(&b, "{\"color\":");
+    sv_json_escape(&b, color);
+    pw_u8(&b, ',');
+    Nbt *t = stack_to_nbt(st, NULL);
+    jhover(&b, "show_item", t);
+    nbt_free(t);
+    jraw(&b, ",\"extra\":[{\"italic\":true,\"text\":");
+    sv_json_escape(&b, nbt_string(disp, "Name", ""));
+    jraw(&b, "},{\"text\":\"]\"}],\"text\":\"[\"}");
+    return buf_take(&b);
 }
 
 static int source_kind(const DamageSource *s) {
@@ -336,7 +521,7 @@ static void tracker_reset(Entity *e, CombatTracker *t) {
         t->taking_damage = 0;
         t->in_combat = 0;
         t->combat_end = e->ticksExisted;
-        t->n = 0;
+        entries_clear(t);
     }
 }
 
@@ -346,11 +531,15 @@ void combat_tracker_tick(Entity *e) {
     if (e->ticksExisted % 20 == 0) tracker_reset(e, e->lv->combat);
 }
 
-/* CombatTracker.trackDamage (called from damageEntity just before the health is lowered) */
+/* CombatTracker.trackDamage (EntityLivingBase / EntityPlayer.damageEntity, right after setHealth: health is the value
+ * before the damage, and a lethal first hit does not start a combat since the fighter is no longer alive) */
 void combat_track_damage(Entity *e, const DamageSource *s, float health, float amount) {
     CombatTracker *t = tracker(e);
     tracker_reset(e, t);
-    if (t->n >= CT_MAX) { memmove(&t->e[0], &t->e[1], sizeof(CombatEntry) * (CT_MAX - 1)); t->n--; }
+    if (t->n == t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 8;
+        t->e = xrealloc(t->e, sizeof *t->e * (size_t)t->cap);
+    }
     CombatEntry *c = &t->e[t->n++];
     memset(c, 0, sizeof *c);
     c->type = s->type;
@@ -358,19 +547,15 @@ void combat_track_damage(Entity *e, const DamageSource *s, float health, float a
     snprintf(c->dmg_name, sizeof c->dmg_name, "%s", s->name ? s->name : "generic");
     Entity *src = c->kind == DSK_PLAIN ? NULL : s->source;
     /* EntityDamageSourceIndirect: getTrueSource() is the indirect entity (may be null), getImmediateSource() the projectile */
-    if (c->kind == DSK_INDIRECT) {
-        Entity *imm = s->immediate ? s->immediate : s->source;
-        entity_display_name(imm, c->imm_name, sizeof c->imm_name);
-    } else if (c->kind == DSK_ENTITY) {
-        entity_display_name(s->source, c->imm_name, sizeof c->imm_name);
-    }
+    Entity *imm = c->kind == DSK_INDIRECT ? (s->immediate ? s->immediate : s->source) : c->kind == DSK_ENTITY ? s->source : NULL;
+    if (imm) { c->imm_id = imm->id; c->imm_json = entity_json(imm); }
     if (src) {
         c->has_src = 1;
         c->src_living = entity_is_living(src);
         c->src_player = src->kind == ENT_PLAYER;
         c->src_id = src->id;
-        entity_display_name(src, c->src_name, sizeof c->src_name);
-        held_item_text(src, c->src_item, sizeof c->src_item);
+        c->src_json = entity_json(src);
+        c->src_item_json = held_item_json(src);
     }
     c->health = health;
     c->damage = amount;
@@ -429,60 +614,112 @@ static const CombatEntry *best_attacker(const CombatTracker *t) {
 }
 
 static int can_translate(const char *key) { return strcmp(i18n(key), key) != 0; }
-#define FMT(key, a, b, c) i18n_fmt(key, a, b, c, NULL, NULL, NULL, NULL, NULL)
+
+/* the entity an entry names, read now while it is in the world (vanilla's reference); NULL once it has left */
+static Entity *entry_entity(Entity *victim, int id) { return id && victim->world ? world_entity_by_id(victim->world, id) : NULL; }
+
+/* CombatEntry.getDamageSrcDisplayName (the true source) and the true source's held item, as of now */
+static char *entry_src_json(Entity *victim, const CombatEntry *c) {
+    if (!c->has_src) return NULL;
+    Entity *s = entry_entity(victim, c->src_id);
+    return s ? entity_json(s) : xstrdup(c->src_json);
+}
+static char *entry_item_json(Entity *victim, const CombatEntry *c) {
+    if (!c->has_src) return NULL;
+    Entity *s = entry_entity(victim, c->src_id);
+    if (s) return held_item_json(s);
+    return c->src_item_json ? xstrdup(c->src_item_json) : NULL;
+}
+
+/* new TextComponentTranslation(key, args...) */
+static char *translation_json(const char *key, const char *a, const char *b2, const char *c) {
+    Buf b = {0};
+    jraw(&b, "{\"translate\":");
+    sv_json_escape(&b, key);
+    jraw(&b, ",\"with\":[");
+    const char *args[3] = {a, b2, c};
+    for (int i = 0; i < 3 && args[i]; i++) {
+        if (i) pw_u8(&b, ',');
+        jraw(&b, args[i]);
+    }
+    jraw(&b, "]}");
+    return buf_take(&b);
+}
 
 /* DamageSource.getDeathMessage family for one entry */
-static void source_death_message(Entity *victim, const CombatTracker *t, const CombatEntry *c, char *out, size_t n) {
-    char vname[96], key[96], key2[112];
-    entity_display_name(victim, vname, sizeof vname);
+static char *source_death_message(Entity *victim, const CombatTracker *t, const CombatEntry *c) {
+    char key[96], key2[112];
+    char *vname = entity_json(victim), *out;
     snprintf(key, sizeof key, "death.attack.%s", c->dmg_name);
     if (c->kind == DSK_PLAIN) {
-        /* getAttackingEntity(): best attacker, else attackingPlayer, else revenge target */
-        char aname[96] = "";
+        /* DamageSource.getDeathMessage: getAttackingEntity() (best attacker, else attackingPlayer, else the revenge
+         * target) with the ".player" key when the server can translate it */
+        char *aname = NULL;
         const CombatEntry *ba = best_attacker(t);
         Living *lv = victim->lv;
-        if (ba) snprintf(aname, sizeof aname, "%s", ba->src_name);
-        else if (lv && lv->attacking_player) entity_display_name(lv->attacking_player, aname, sizeof aname);
-        else if (lv && lv->revenge_target) entity_display_name(lv->revenge_target, aname, sizeof aname);
+        if (ba) aname = entry_src_json(victim, ba);
+        else if (lv && lv->attacking_player) aname = entity_json(lv->attacking_player);
+        else if (lv && lv->revenge_target) aname = entity_json(lv->revenge_target);
         snprintf(key2, sizeof key2, "%s.player", key);
-        if (aname[0] && can_translate(key2)) snprintf(out, n, "%s", FMT(key2, vname, aname, NULL));
-        else snprintf(out, n, "%s", FMT(key, vname, NULL, NULL));
-        return;
+        out = aname && can_translate(key2) ? translation_json(key2, vname, aname, NULL) : translation_json(key, vname, NULL, NULL);
+        free(aname);
+        free(vname);
+        return out;
     }
-    /* EntityDamageSource: (victim, attacker[, item]); Indirect: (victim, indirect ?: projectile[, item]) */
-    const char *who = c->has_src ? c->src_name : c->imm_name;
+    /* EntityDamageSource: (victim, attacker[, item]); Indirect: (victim, indirect ?: projectile[, item]); the item
+     * is the true source's main hand */
+    char *who = c->has_src ? entry_src_json(victim, c) : NULL;
+    if (!who) {
+        Entity *im = entry_entity(victim, c->imm_id);
+        who = im ? entity_json(im) : xstrdup(c->imm_json ? c->imm_json : "\"\"");
+    }
+    char *item = entry_item_json(victim, c);
     snprintf(key2, sizeof key2, "%s.item", key);
-    if (c->has_src && c->src_item[0] && can_translate(key2)) snprintf(out, n, "%s", FMT(key2, vname, who, c->src_item));
-    else snprintf(out, n, "%s", FMT(key, vname, who, NULL));
+    out = item && can_translate(key2) ? translation_json(key2, vname, who, item) : translation_json(key, vname, who, NULL);
+    free(item);
+    free(who);
+    free(vname);
+    return out;
 }
 
 /* CombatTracker.getDeathMessage */
-static void build_death_message(Entity *e, const CombatTracker *t, char *out, size_t n) {
-    char vname[96];
-    entity_display_name(e, vname, sizeof vname);
-    if (!t || t->n == 0) { snprintf(out, n, "%s", FMT("death.attack.generic", vname, NULL, NULL)); return; }
-    const CombatEntry *best = best_entry(t), *last = &t->e[t->n - 1];
-    const char *last_name = last->has_src ? last->src_name : NULL;
-    if (best && last->type == DMG_FALL) {
-        const char *best_name = best->has_src ? best->src_name : NULL;
-        char key[64];
-        if (entry_is_fall_or_void(best)) {
-            snprintf(key, sizeof key, "death.fell.accident.%s", best->fall_suffix[0] ? best->fall_suffix : "generic");
-            snprintf(out, n, "%s", FMT(key, vname, NULL, NULL));
-        } else if (best_name && !(last_name && !strcmp(best_name, last_name))) {
-            if (best->src_item[0]) snprintf(out, n, "%s", FMT("death.fell.assist.item", vname, best_name, best->src_item));
-            else snprintf(out, n, "%s", FMT("death.fell.assist", vname, best_name, NULL));
-        } else if (last_name) {
-            if (last->src_item[0]) snprintf(out, n, "%s", FMT("death.fell.finish.item", vname, last_name, last->src_item));
-            else snprintf(out, n, "%s", FMT("death.fell.finish", vname, last_name, NULL));
-        } else {
-            snprintf(out, n, "%s", FMT("death.fell.killer", vname, NULL, NULL));
-        }
-        return;
+static char *build_death_message(Entity *e, const CombatTracker *t) {
+    if (!t || t->n == 0) {
+        char *vname = entity_json(e);
+        char *out = translation_json("death.attack.generic", vname, NULL, NULL);
+        free(vname);
+        return out;
     }
-    source_death_message(e, t, last, out, n);
+    const CombatEntry *best = best_entry(t), *last = &t->e[t->n - 1];
+    if (!(best && last->type == DMG_FALL)) return source_death_message(e, t, last);
+    char *vname = entity_json(e), *out;
+    char *last_name = entry_src_json(e, last);
+    if (entry_is_fall_or_void(best)) {
+        char key[64];
+        snprintf(key, sizeof key, "death.fell.accident.%s", best->fall_suffix[0] ? best->fall_suffix : "generic");
+        out = translation_json(key, vname, NULL, NULL);
+    } else {
+        char *best_name = entry_src_json(e, best);
+        /* ITextComponent.equals: the same name, style and hover - the same entity */
+        if (best_name && !(last_name && !strcmp(best_name, last_name))) {
+            char *item = entry_item_json(e, best);
+            out = item ? translation_json("death.fell.assist.item", vname, best_name, item)
+                       : translation_json("death.fell.assist", vname, best_name, NULL);
+            free(item);
+        } else if (last_name) {
+            char *item = entry_item_json(e, last);
+            out = item ? translation_json("death.fell.finish.item", vname, last_name, item)
+                       : translation_json("death.fell.finish", vname, last_name, NULL);
+            free(item);
+        } else {
+            out = translation_json("death.fell.killer", vname, NULL, NULL);
+        }
+        free(best_name);
+    }
+    free(last_name);
+    free(vname);
+    return out;
 }
-#undef FMT
 
 /* Snapshot the message at the moment of death (onDeath resets the tracker right after vanilla sends it); tamed pets
  * tell their owner (EntityTameable.onDeath, gated by showDeathMessages). */
@@ -504,33 +741,56 @@ Entity *combat_death_attacker(Entity *e) {
     return id && e->world ? world_entity_by_id(e->world, id) : NULL;
 }
 
+int server_send_player_json(Entity *player, const char *json);   /* server_players.c */
+
 void combat_on_death(Entity *e) {
     if (!e || !e->lv) return;
     CombatTracker *t = tracker(e);
     Entity *attacker = combat_attacking_entity(e);
     t->death_attacker_id = attacker ? attacker->id : 0;
-    build_death_message(e, t, t->death_msg, sizeof t->death_msg);
+    free(t->death_json);
+    t->death_json = build_death_message(e, t);
     t->has_death_msg = 1;
     if (e->kind != ENT_PLAYER && e->lv->tamed && e->lv->has_owner && e->world && gamerule_bool(e->world, "showDeathMessages", 1)) {
         Entity *owner = tameable_owner(e);
         Game *g = (Game *)e->world->game;
-        int server_send_player_message(Entity *player, const char *text);   /* server_players.c */
-        if (owner && owner->kind == ENT_PLAYER && !server_send_player_message(owner, t->death_msg) && g)
-            game_chat(g, "%s", t->death_msg);
+        if (owner && owner->kind == ENT_PLAYER && !server_send_player_json(owner, t->death_json) && g) {
+            if (!net_translate) net_translate = i18n;
+            char *text = net_text_format_json(t->death_json);
+            game_chat(g, "%s", text);
+            free(text);
+        }
     }
-    t->n = 0;
+    entries_clear(t);
     t->taking_damage = 0;
     t->in_combat = 0;
     t->combat_end = e->ticksExisted;
 }
 
+/* CombatTracker.getDeathMessage as the JSON of its ITextComponent (malloc'd): the one taken at death, else built now */
+char *entity_death_message_json(Entity *e) {
+    if (!e) return xstrdup("{\"text\":\"\"}");
+    CombatTracker *t = e->lv ? e->lv->combat : NULL;
+    if (t && t->has_death_msg && t->death_json) return xstrdup(t->death_json);
+    if (!e->lv) {
+        char *vname = entity_json(e), *out = translation_json("death.attack.generic", vname, NULL, NULL);
+        free(vname);
+        return out;
+    }
+    return build_death_message(e, t);
+}
+
+/* the same message as the text the client draws (formatting codes, this client's language) */
 void entity_death_message(Entity *e, char *out, size_t n) {
     if (!out || n == 0) return;
     out[0] = 0;
     if (!e) return;
-    CombatTracker *t = e->lv ? e->lv->combat : NULL;
-    if (t && t->has_death_msg) { snprintf(out, n, "%s", t->death_msg); return; }
-    build_death_message(e, t, out, n);
+    char *json = entity_death_message_json(e);
+    if (!net_translate) net_translate = i18n;   /* this client's own language (I18n), as for a server's messages */
+    char *text = net_text_format_json(json);
+    snprintf(out, n, "%s", text);
+    free(text);
+    free(json);
 }
 
 /* respawn / totem: forget the snapshot */
@@ -768,7 +1028,11 @@ void player_attack_entity(Player *p, Entity *target) {
         int crit = strong && e->fallDistance > 0.0f && !e->onGround && !entity_is_on_ladder(e) && !e->inWater &&
                    entity_potion_amplifier(e, EFF_BLINDNESS) < 0 && !e->riding && entity_is_living(target);
         crit = crit && !e->sprinting;
-        if (crit) f *= 1.5f;
+        /* ForgeHooks.getCriticalHit(this, target, crit, crit ? 1.5 : 1): CriticalHitEvent may make it a crit or not,
+         * at its own modifier */
+        float crit_mod = crit ? 1.5f : 1.0f;
+        crit = mods_event_critical_hit(e, target, crit, &crit_mod);
+        if (crit) f *= crit_mod;
         f += f2;
         int sweep = 0;
         double walked = (double)(e->distanceWalkedModified - e->prevDistanceWalkedModified);
@@ -816,8 +1080,10 @@ void player_attack_entity(Player *p, Entity *target) {
                     entity_attack_from(o, &s2, f5);
                 }
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.sweep", SC_PLAYERS, 1.0f, 1.0f);
+                /* EntityPlayer.spawnSweepParticles: only a WorldServer's, as one SPacketParticles (count 0, offsets
+                 * (d, 0, d2), speed 0 - a still particle); the attacking client's own copy of the swing shows none */
                 double dx = -mh_sin(yaw), dz = mh_cos(yaw);
-                world_spawn_particle(w, PT_SWEEP_ATTACK, e->posX + dx, e->posY + (double)e->height * 0.5, e->posZ + dz, 0.0, 0.0, 0.0, 0);
+                world_server_particles(w, PT_SWEEP_ATTACK, e->posX + dx, e->posY + (double)e->height * 0.5, e->posZ + dz, 0, dx, 0.0, dz, 0.0, 0);
             }
             if (crit) {
                 if (!w->is_remote) world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.player.attack.crit", SC_PLAYERS, 1.0f, 1.0f);
@@ -828,13 +1094,13 @@ void player_attack_entity(Player *p, Entity *target) {
             if (f2 > 0.0f) spawn_crit_particles(w, e, target, PT_CRIT_MAGIC);
             living_set_last_attacked(e, target);
             if (entity_is_living(target)) combat_apply_thorns(target, e);
-            /* EnchantmentHelper.applyArthropodEnchantments: bane of arthropods slowness */
-            int bane = ench_level(held, 18);
-            if (bane > 0 && tattr == CREATURE_ARTHROPOD) {
-                int dur = 20 + jr_next_int_n(&e->rand, 10 * bane);
-                entity_add_potion(target, EFF_SLOWNESS, dur, 3, 0, 1);
-            }
-            if (!stack_empty(held) && entity_is_living(target)) {
+            /* EnchantmentHelper.applyArthropodEnchantments: bane of arthropods' slowness, and a mod enchantment's
+             * onEntityDamaged, over the player's equipment and its main hand again */
+            (void)tattr;
+            combat_apply_arthropod(e, target);
+            /* ItemStack.hitEntity on the target, or on the dragon when the target is one of its parts */
+            Entity *struck = entity_part_parent(target) ? entity_part_parent(target) : target;
+            if (!stack_empty(held) && entity_is_living(struck)) {
                 stack_hit_entity(held, e);
                 if (held->count <= 0) {   /* the break sound/particles come from stack_damage_item (renderBrokenItemStack) */
                     stack_free(held);
@@ -845,12 +1111,11 @@ void player_attack_entity(Player *p, Entity *target) {
                 float dealt = before - target->health;
                 stat_add_damage(p, "stat.damageDealt", dealt);   /* addStat(DAMAGE_DEALT, Math.round(f5 * 10)) */
                 if (fire_aspect > 0) entity_set_fire(target, fire_aspect * 4);
-                if (dealt > 2.0f) {
-                    int n = (int)((double)dealt * 0.5);
-                    for (int i = 0; i < n; i++)
-                        world_spawn_particle(w, PT_DAMAGE_INDICATOR, target->posX + jr_next_gaussian(&w->rand) * 0.1, target->posY + (double)(target->height * 0.5f),
-                                             target->posZ + jr_next_gaussian(&w->rand) * 0.1, jr_next_gaussian(&w->rand) * 0.2, 0.0, jr_next_gaussian(&w->rand) * 0.2, 0);
-                }
+                /* WorldServer.spawnParticle(DAMAGE_INDICATOR, x, y + height / 2, z, n, 0.1, 0, 0.1, 0.2): the client spreads
+                 * the n particles and their speeds with its own Random (gaussian speed on every axis) */
+                if (dealt > 2.0f && !w->is_remote)
+                    world_server_particles(w, PT_DAMAGE_INDICATOR, target->posX, target->posY + (double)(target->height * 0.5f), target->posZ,
+                                           (int)((double)dealt * 0.5), 0.1, 0.0, 0.1, 0.2, 0);
             }
             player_add_exhaustion(p, 0.1f);
         } else {
@@ -883,7 +1148,9 @@ static int item_interact_with_entity(Player *p, ItemStack *st, Entity *target, i
         return 1;
     }
     if (st->id == 329 && entity_is_type(target, "pig")) {   /* saddle */
-        if (entity_get_int(target, "pig.saddled", 0) || ageable_growing_age(target) < 0) return 0;
+        /* ItemSaddle.itemInteractionForEntity answers true for every pig, saddled or a piglet included (audit: those
+         * answered false, so the click went on to the other hand / the item's own use) [mobs agent] */
+        if (entity_get_int(target, "pig.saddled", 0) || ageable_growing_age(target) < 0) return 1;
         extern void pig_set_saddled(Entity *e, int saddled);
         pig_set_saddled(target, 1);
         world_play_sound(target->world, NULL, target->posX, target->posY, target->posZ, "entity.pig.saddle", SC_NEUTRAL, 0.5f, 1.0f);
@@ -893,7 +1160,9 @@ static int item_interact_with_entity(Player *p, ItemStack *st, Entity *target, i
     if (st->id == 351 && entity_is_type(target, "sheep")) {   /* dye */
         extern void sheep_set_color(Entity *e, int color);
         int color = 15 - (st->damage & 15);
-        if (entity_get_int(target, "sheep.sheared", 0) || entity_get_int(target, "sheep.color", 0) == color) return 0;
+        /* ItemDye.itemInteractionForEntity: true for every sheep, also a sheared one or one already that colour
+         * (audit: those answered false) [mobs agent] */
+        if (entity_get_int(target, "sheep.sheared", 0) || entity_get_int(target, "sheep.color", 0) == color) return 1;
         sheep_set_color(target, color);
         shrink_held(p, st);
         return 1;
@@ -901,9 +1170,14 @@ static int item_interact_with_entity(Player *p, ItemStack *st, Entity *target, i
     return 0;
 }
 
-int player_interact_entity(Player *p, Entity *target, int hand) {
+int player_interact_entity(Player *p, Entity *target, int hand) { return player_interact_entity_ex(p, target, hand, 1); }
+
+int player_interact_entity_ex(Player *p, Entity *target, int hand, int post_event) {
     if (!p || !target || target->isDead) return 0;
     Entity *e = &p->e;
+    /* EntityPlayer.interactOn, after its spectator branch: ForgeHooks.onInteractEntity, whose cancelled
+     * EntityInteract answers PASS */
+    if (post_event && p->game_type != 3 && !mods_event_entity_interact(e, target, hand)) return 0;
     if (p->game_type == 3) {
         /* EntityPlayer.interactOn: a spectator only gets displayGUIChest for an IInventory entity (the chest and
          * hopper minecarts), then PASS. PlayerControllerMP already answered PASS on the client. */
@@ -957,6 +1231,9 @@ void entity_player_tick_extras(Player *p) {
     World *w = e->world;
     entity_living(e);
     if (p->dead) return;
+    /* Forge's LivingUpdateEvent, which EntityLivingBase.onUpdate posts for a player too (its cancellation, which
+     * would skip the living part of the player's tick, is not honoured here: the player's tick is the engine's) */
+    mods_event_living_update(e);
     /* EntityPlayer.onUpdate: cooldown reset when the main hand item changes */
     ItemStack *held = &p->main[p->current_item];
     int hid = stack_empty(held) ? 0 : held->id, hdmg = stack_empty(held) ? 0 : held->damage;
@@ -968,6 +1245,7 @@ void entity_player_tick_extras(Player *p) {
     p->ticks_since_last_swing++;
     cooldown_tick(e);
     combat_tracker_tick(e);
+    living_equipment_change_check(e);   /* EntityLivingBase.onUpdate: LivingEquipmentChangeEvent */
     potion_tick_effects(e);
     e->invisible = entity_potion_amplifier(e, EFF_INVISIBILITY) >= 0;
     if (e->health > 0.0f && p->game_type != 3) {

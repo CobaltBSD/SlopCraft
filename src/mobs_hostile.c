@@ -3,6 +3,7 @@
  * EntitySilverfish, EntityEndermite, EntityWitch, EntityBlaze, EntityGhast, EntitySlime / EntityMagmaCube.
  * Guardians, shulkers, illagers, vex and the bosses are in mobs_hostile2.c. */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's EnderTeleportEvent (mods agent) */
 #include "advancements.h"   /* advancements hooks */
 #include <time.h>
 
@@ -242,8 +243,9 @@ static void pigman_hbt_start(Entity *e, AITask *t) {
     if (!help || !rt) return;
     double d = follow_range(e);
     AABB box = aabb_grow(aabb(e->posX, e->posY, e->posZ, e->posX + 1.0, e->posY + 1.0, e->posZ + 1.0), d, 10.0, d);
-    Entity *list[128];
-    int n = world_entities_in_aabb(e->world, NULL, box, pigman_help_filter, NULL, list, 128);
+    Entity *local[128], **list;
+    int n;
+    list = living_query_all(e->world, NULL, box, pigman_help_filter, NULL, local, 128, &n);
     for (int i = 0; i < n; i++) {
         Entity *o = list[i];
         if (o == e || living_attack_target(o)) continue;
@@ -252,6 +254,7 @@ static void pigman_hbt_start(Entity *e, AITask *t) {
         ovt->set_attack_target(o, rt);
         pigman_become_angry(o, rt);
     }
+    if (list != local) free(list);
 }
 
 static void pigman_setup_ai(Entity *e) {
@@ -966,23 +969,34 @@ static void creeper_explode(Entity *e) {
     creeper_lingering_cloud(e);
 }
 
-static void creeper_tick(Entity *e) {
+/* EntityCreeper.onUpdate before super.onUpdate, both sides: the swell (timeSinceIgnited, read by the renderer's flash
+ * and scale) follows the creeper state; 1 when the fuse has run out (explode() is server-only) */
+static int creeper_update_fuse(Entity *e) {
     CreeperData *d = CRD(e);
-    if (entity_is_alive(e)) {
-        d->last_active = d->since_ignited;
-        if (d->ignited) d->state = 1;
-        int n = d->state;
-        if (n > 0 && d->since_ignited == 0) entity_play_sound(e, "entity.creeper.primed", 1.0f, 0.5f);
-        d->since_ignited += n;
-        if (d->since_ignited < 0) d->since_ignited = 0;
-        if (d->since_ignited >= d->fuse) {
-            d->since_ignited = d->fuse;
-            creeper_explode(e);
-            return;
-        }
+    if (!entity_is_alive(e)) return 0;
+    d->last_active = d->since_ignited;
+    if (d->ignited) d->state = 1;
+    int n = d->state;
+    if (n > 0 && d->since_ignited == 0) entity_play_sound(e, "entity.creeper.primed", 1.0f, 0.5f);
+    d->since_ignited += n;
+    if (d->since_ignited < 0) d->since_ignited = 0;
+    if (d->since_ignited >= d->fuse) {
+        d->since_ignited = d->fuse;
+        return 1;
+    }
+    return 0;
+}
+
+static void creeper_tick(Entity *e) {
+    if (creeper_update_fuse(e)) {
+        creeper_explode(e);
+        return;
     }
     living_tick(e);
 }
+
+/* the client half of EntityCreeper.onUpdate: the swell only */
+static void creeper_client_tick(Entity *e) { (void)creeper_update_fuse(e); }
 
 static void creeper_on_death(Entity *e, const DamageSource *s) {
     living_on_death(e, s);
@@ -1063,7 +1077,8 @@ static int creeper_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT CREEPER_VT = {
-    .construct = creeper_construct, .tick = creeper_tick, .max_fall_height = creeper_max_fall, .fall = creeper_fall,
+    .construct = creeper_construct, .tick = creeper_tick, .client_tick = creeper_client_tick, .max_fall_height = creeper_max_fall,
+    .fall = creeper_fall,
     .on_death = creeper_on_death, .attack_entity_as_mob = creeper_attack_as_mob, .on_struck_by_lightning = creeper_lightning,
     .process_interact = creeper_interact, .read_nbt = creeper_read, .write_nbt = creeper_write, .get_int = creeper_get_int, .set_int = creeper_set_int,
     .hurt_sound = creeper_hurt, .death_sound = creeper_death, .loot_table = creeper_loot,
@@ -1181,6 +1196,9 @@ typedef struct { BState carried; int screaming, target_change_time, last_creepy_
 #define END(e) DATA(e, EndermanData)
 
 static int enderman_teleport_to(Entity *e, double x, double y, double z) {
+    /* Forge's EntityEnderman.teleportTo: EnderTeleportEvent first, whose target is where it goes */
+    float dmg = 0.0f;
+    if (!mods_event_ender_teleport(e, &x, &y, &z, &dmg)) return 0;
     int ok = living_attempt_teleport(e, x, y, z);
     if (ok) {
         world_play_sound(e->world, NULL, e->prevPosX, e->prevPosY, e->prevPosZ, "entity.endermen.teleport", SC_HOSTILE, 1.0f, 1.0f);
@@ -1371,12 +1389,17 @@ static void enderman_construct(Entity *e) {
     t = nat(e, 3, "endermite", 1); t->i1 = 10; t->pred = endermite_player_spawned;
 }
 
-static void enderman_living_update(Entity *e) {
+/* EntityEnderman.onLivingUpdate's world.isRemote part: two portal particles a tick from the copy's own Random, which
+ * the server's copy never draws */
+static void enderman_client_tick(Entity *e) {
     for (int i = 0; i < 2; i++)
         world_spawn_particle(e->world, PT_PORTAL, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
                              e->posY + jr_next_double(R(e)) * (double)e->height - 0.25,
                              e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width,
                              (jr_next_double(R(e)) - 0.5) * 2.0, -jr_next_double(R(e)), (jr_next_double(R(e)) - 0.5) * 2.0, 0);
+}
+
+static void enderman_living_update(Entity *e) {
     e->isJumping = 0;
     living_on_living_update(e);
 }
@@ -1497,7 +1520,7 @@ static int enderman_set_int(Entity *e, const char *k, int v) {
 }
 const EntityVT ENDERMAN_VT = {
     .construct = enderman_construct, .living_update = enderman_living_update, .update_ai_tasks = enderman_update_ai,
-    .attack_from = enderman_attack_from, .drop_equipment = enderman_drop_equipment, .read_nbt = enderman_read,
+    .client_tick = enderman_client_tick, .attack_from = enderman_attack_from, .drop_equipment = enderman_drop_equipment, .read_nbt = enderman_read,
     .write_nbt = enderman_write, .get_int = enderman_get_int, .set_int = enderman_set_int, .ambient_sound = enderman_ambient, .hurt_sound = enderman_hurt,
     .death_sound = enderman_death, .loot_table = enderman_loot, .eye_height = enderman_eye, .set_attack_target = enderman_set_target,
 };
@@ -1631,14 +1654,19 @@ static void silverfish_tick(Entity *e) {
     living_tick(e);
 }
 
-static void endermite_living_update(Entity *e) {
-    living_on_living_update(e);
-    if (e->isDead) return;
+/* EntityEndermite.onLivingUpdate's world.isRemote branch: two portal particles from the copy's own Random */
+static void endermite_client_tick(Entity *e) {
     for (int i = 0; i < 2; i++)
         world_spawn_particle(e->world, PT_PORTAL, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
                              e->posY + jr_next_double(R(e)) * (double)e->height,
                              e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width,
                              (jr_next_double(R(e)) - 0.5) * 2.0, -jr_next_double(R(e)), (jr_next_double(R(e)) - 0.5) * 2.0, 0);
+}
+
+static void endermite_living_update(Entity *e) {
+    living_on_living_update(e);
+    if (e->isDead) return;
+    /* the server's branch: the lifetime (the particles are the client's, endermite_client_tick) */
     if (!e->lv->persistence_required) SFD(e)->lifetime++;
     if (SFD(e)->lifetime >= 2400) entity_set_dead(e);
 }
@@ -1681,7 +1709,7 @@ const EntityVT SILVERFISH_VT = {
 };
 const EntityVT ENDERMITE_VT = {
     .construct = silverfish_construct, .tick = silverfish_tick, .living_update = endermite_living_update, .can_spawn_here = silverfish_can_spawn,
-    .read_nbt = endermite_read, .write_nbt = endermite_write, .get_int = endermite_get_int,
+    .client_tick = endermite_client_tick, .read_nbt = endermite_read, .write_nbt = endermite_write, .get_int = endermite_get_int,
     .y_offset = small_y_offset, .eye_height = small_eye, .creature_attribute = arthropod_attr, .ambient_sound = silverfish_ambient,
     .hurt_sound = silverfish_hurt, .death_sound = silverfish_death, .step_sound = silverfish_step, .loot_table = silverfish_loot,
 };
@@ -1868,14 +1896,20 @@ static void blaze_construct(Entity *e) {
     nat(e, 2, "player", 1);
 }
 
-static void blaze_living_update(Entity *e) {
-    if (!e->onGround && e->motionY < 0.0) e->motionY *= 0.6;
+/* EntityBlaze.onLivingUpdate's world.isRemote part: the burning sound one tick in 24, played by the client itself
+ * (WorldClient.playSound, no packet), and two large smoke particles, all from the copy's own Random - the server's
+ * copy draws none of it */
+static void blaze_client_tick(Entity *e) {
     if (jr_next_int_n(R(e), 24) == 0 && !e->silent)
         world_play_sound(e->world, NULL, e->posX + 0.5, e->posY + 0.5, e->posZ + 0.5, "entity.blaze.burn", SC_HOSTILE,
                          1.0f + jr_next_float(R(e)), jr_next_float(R(e)) * 0.7f + 0.3f);
     for (int i = 0; i < 2; i++)
         world_spawn_particle(e->world, PT_SMOKE_LARGE, e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width,
                              e->posY + jr_next_double(R(e)) * (double)e->height, e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width, 0, 0, 0, 0);
+}
+
+static void blaze_living_update(Entity *e) {
+    if (!e->onGround && e->motionY < 0.0) e->motionY *= 0.6;
     living_on_living_update(e);
 }
 
@@ -1908,7 +1942,7 @@ static float blaze_eye(const Entity *e) { (void)e; return 1.53f; }
 static int blaze_set_int(Entity *e, const char *k, int v) { if (!strcmp(k, "blaze.on_fire")) { BZD(e)->on_fire = v != 0; return 1; } return 0; }
 const EntityVT BLAZE_VT = {
     .construct = blaze_construct, .living_update = blaze_living_update, .update_ai_tasks = blaze_update_ai, .fall = no_fall,
-    .get_int = blaze_get_int, .set_int = blaze_set_int, .can_spawn_here = blaze_can_spawn, .ambient_sound = blaze_ambient, .hurt_sound = blaze_hurt,
+    .client_tick = blaze_client_tick, .get_int = blaze_get_int, .set_int = blaze_set_int, .can_spawn_here = blaze_can_spawn, .ambient_sound = blaze_ambient, .hurt_sound = blaze_hurt,
     .death_sound = blaze_death, .loot_table = blaze_loot, .eye_height = blaze_eye,
 };
 
@@ -1971,11 +2005,11 @@ static void gla_update(Entity *e, AITask *t) {
     (void)t;
     Entity *tg = living_attack_target(e);
     if (!tg) {
-        e->rotationYaw = -((float)atan2(e->motionX, e->motionZ)) * 57.295776f;
+        e->rotationYaw = -((float)mh_atan2(e->motionX, e->motionZ)) * 57.295776f;
         e->renderYawOffset = e->rotationYaw;
     } else if (entity_dist_sq(tg, e) < 4096.0) {
         double dx = tg->posX - e->posX, dz = tg->posZ - e->posZ;
-        e->rotationYaw = -((float)atan2(dx, dz)) * 57.295776f;
+        e->rotationYaw = -((float)mh_atan2(dx, dz)) * 57.295776f;
         e->renderYawOffset = e->rotationYaw;
     }
 }
@@ -2179,13 +2213,16 @@ static void slime_construct(Entity *e) {
     slime_set_size(e, 1, 1);
 }
 
-static void slime_tick(Entity *e) {
+/* EntitySlime.onUpdate around super.onUpdate, both sides: the squish eases toward squishAmount before the move, and
+ * landing / leaving the ground sets a new squishAmount after it. Both copies make the landing particles from their
+ * own Random; only the client's world draws them (ServerWorldEventHandler.spawnParticle is empty). */
+static void slime_squish_before(Entity *e) {
     SlimeData *d = SLD(e);
-    /* audit: Java only flags isDead and still runs the rest of this onUpdate (no early returns) */
-    if (e->world->info.difficulty == 0 && d->size > 0) e->isDead = 1;
     d->squish_factor += (d->squish_amount - d->squish_factor) * 0.5f;
     d->prev_squish_factor = d->squish_factor;
-    living_tick(e);
+}
+static void slime_squish_after(Entity *e) {
+    SlimeData *d = SLD(e);
     if (e->onGround && !d->was_on_ground) {
         int n = d->size;
         for (int j = 0; j < n * 8; j++) {
@@ -2201,7 +2238,22 @@ static void slime_tick(Entity *e) {
         d->squish_amount = 1.0f;
     }
     d->was_on_ground = e->onGround;
-    d->squish_amount *= is_magma(e) ? 0.9f : 0.6f;
+    d->squish_amount *= is_magma(e) ? 0.9f : 0.6f;   /* alterSquishAmount */
+}
+
+static void slime_tick(Entity *e) {
+    SlimeData *d = SLD(e);
+    /* audit: Java only flags isDead and still runs the rest of this onUpdate (no early returns) */
+    if (e->world->info.difficulty == 0 && d->size > 0) e->isDead = 1;
+    slime_squish_before(e);
+    living_tick(e);
+    slime_squish_after(e);
+}
+
+/* the client half of EntitySlime.onUpdate (the peaceful despawn is server-only) */
+static void slime_client_tick(Entity *e) {
+    slime_squish_before(e);
+    slime_squish_after(e);
 }
 
 static void slime_jump(Entity *e) {
@@ -2342,7 +2394,8 @@ static int slime_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT SLIME_VT = {
-    .construct = slime_construct, .tick = slime_tick, .jump = slime_jump, .collide_with_player = slime_collide_player,
+    .construct = slime_construct, .tick = slime_tick, .client_tick = slime_client_tick, .jump = slime_jump,
+    .collide_with_player = slime_collide_player,
     .apply_collision = slime_apply_collision, .set_dead = slime_set_dead, .on_initial_spawn = slime_initial,
     .can_spawn_here = slime_can_spawn, .read_nbt = slime_read, .write_nbt = slime_write, .get_int = slime_get_int, .set_int = slime_set_int,
     .get_float = slime_get_float, .eye_height = slime_eye, .sound_volume = slime_volume, .vertical_face_speed = slime_vface,
@@ -2351,7 +2404,8 @@ const EntityVT SLIME_VT = {
 };
 
 const EntityVT MAGMA_CUBE_VT = {
-    .construct = slime_construct, .tick = slime_tick, .jump = slime_jump, .collide_with_player = slime_collide_player,
+    .construct = slime_construct, .tick = slime_tick, .client_tick = slime_client_tick, .jump = slime_jump,
+    .collide_with_player = slime_collide_player,
     .apply_collision = slime_apply_collision, .set_dead = slime_set_dead, .on_initial_spawn = slime_initial,
     .can_spawn_here = slime_can_spawn, .read_nbt = slime_read, .write_nbt = slime_write, .get_int = slime_get_int, .set_int = slime_set_int,
     .get_float = slime_get_float, .eye_height = slime_eye, .sound_volume = slime_volume, .vertical_face_speed = slime_vface,

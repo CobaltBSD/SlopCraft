@@ -59,6 +59,7 @@
 #include "advancements.h"
 #include "crafting.h"
 #include "tile_tick.h"
+#include "maps.h"            /* [items] ItemMap.onCreated */
 #include "world.h"
 #include "util.h"
 #include <stdio.h>
@@ -81,6 +82,7 @@ enum {
 };
 #define GUI_INVENTORY (-1)
 #define GUI_FORGE 200           /* a Forge mod's Container (Guis.java): its slots in its order, mirrored below */
+#define GUI_MOD_INV 201         /* [luaent] a Lua mod's container over storage the mod layer owns (sv_window_open_mod) */
 
 #define ID_CHEST 54
 #define ID_TRAPPED_CHEST 146
@@ -131,6 +133,7 @@ typedef struct SvWindow {
     int fields[SV_MAX_FIELDS], last_fields[SV_MAX_FIELDS], field_count;
     int fields_always;              /* ContainerEnchantment / ContainerRepair resend every detectAndSendChanges */
     int send_result_slot;           /* SlotMerchantResult is an ordinary Slot, so sendSlotContents does send it */
+    int craft_grid_changed;         /* slotChangedCraftingGrid ran: its SPacketSetSlot of the result is due */
     /* Container.inventoryItemStacks */
     ItemStack last[MAX_SLOTS];
     int last_known;
@@ -141,6 +144,9 @@ typedef struct SvWindow {
     int forge_handle, forge_slots, forge_own;
     int forge_layout[MAX_SLOTS];
     ItemStack forge_items[MAX_SLOTS];
+    /* [luaent] GUI_MOD_INV: the slots point into the mod layer's own array (entity_items), kept alive by it while the
+     * window is open (mod_c->closed lets go) */
+    SvModContainer mod_c;
 } SvWindow;
 
 /* The Forge layer's half of a GUI_FORGE window (src/forge/forge_bridge.c installs it; all NULL without one). */
@@ -245,7 +251,7 @@ static void tile_store(SvWindow *w, World *world) {
         if (!nbt) continue;
         if (w->kind == GUI_FURNACE) {
             /* TileEntityFurnace.setInventorySlotContents(0, a different item): cooking restarts */
-            ItemStack old[3] = {{0, 0, 0, NULL, 0}, {0, 0, 0, NULL, 0}, {0, 0, 0, NULL, 0}};
+            ItemStack old[3] = {{0, 0, 0, NULL, 0, 0}, {0, 0, 0, NULL, 0, 0}, {0, 0, 0, NULL, 0, 0}};
             tile_items_load(nbt, old, 3);
             if (!(st_item_equal(&old[0], &w->items[0]) && stack_tags_equal(&old[0], &w->items[0]))) {
                 nbt_set_int(nbt, TAG_SHORT, "CookTimeTotal", 200);
@@ -321,6 +327,20 @@ static int forge_limit(Container *c, int i) {
     return g_sv_forge_window_hooks.limit(w->forge_handle, c->slots[i].index);
 }
 
+/* [luaent] Slot.isItemValidForSlot / getSlotStackLimit over a Lua mod's inventory (IInventory.isItemValidForSlot,
+ * getInventoryStackLimit) */
+static int mod_inv_valid(Container *c, int i, const ItemStack *st) {
+    SvWindow *w = c->owner;
+    if (c->slots[i].inv != INV_TILE || !w->mod_c.valid) return 1;
+    return w->mod_c.valid(w->mod_c.inv, c->slots[i].index, st);
+}
+
+static int mod_inv_limit(Container *c, int i) {
+    SvWindow *w = c->owner;
+    if (c->slots[i].inv != INV_TILE || !w->mod_c.limit) return 64;
+    return w->mod_c.limit(w->mod_c.inv, c->slots[i].index);
+}
+
 /* ================================================================== transferStackInSlot per container */
 static ItemStack transfer_generic(Container *c, int n) {
     SvWindow *w = c->owner;
@@ -390,8 +410,11 @@ static ItemStack transfer_workbench(Container *c, int n) {
     if (stack_empty(s)) return ret;
     ret = stack_copy(s);
     int fail;
-    if (n == 0) fail = !container_merge(c, s, 10, 46, 1);
-    else if (n >= 10 && n < 37) fail = !container_merge(c, s, 37, 46, 0);
+    if (n == 0) {
+        /* [items] Item.onCreated before the merge (a map from RecipesMapExtending is scaled) */
+        if (c->player) maps_on_crafted(c->player->e.world, s);
+        fail = !container_merge(c, s, 10, 46, 1);
+    } else if (n >= 10 && n < 37) fail = !container_merge(c, s, 37, 46, 0);
     else if (n >= 37 && n < 46) fail = !container_merge(c, s, 10, 37, 0);
     else fail = !container_merge(c, s, 10, 46, 0);
     if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
@@ -404,7 +427,15 @@ static ItemStack transfer_workbench(Container *c, int n) {
 
 static void craft_changed(Container *c, int i) {
     SvWindow *w = c->owner;
-    if (c->slots[i].inv == INV_CRAFT_MATRIX) craft_recompute(&w->craft);
+    if (c->slots[i].inv != INV_CRAFT_MATRIX) return;
+    craft_recompute(&w->craft);
+    /* [items] Container.slotChangedCraftingGrid: doLimitedCrafting withholds a recipe the recipe book lacks */
+    if (!stack_empty(&w->craft.result) && c->player &&
+        !crafting_result_allowed(w->craft.grid, w->craft.w, w->craft.h, c->player->e.world, c->player)) {
+        stack_free(&w->craft.result);
+        memset(&w->craft.result, 0, sizeof w->craft.result);
+    }
+    w->craft_grid_changed = 1;   /* [items] and the SPacketSetSlot of the result it sends (detect_and_send_changes) */
 }
 
 static void craft_taken(Container *c, int i, ItemStack *taken) {
@@ -412,6 +443,8 @@ static void craft_taken(Container *c, int i, ItemStack *taken) {
     if (c->slots[i].kind != SK_CRAFT_RESULT) return;
     /* ItemCraftedEvent (SlotCrafting.onCrafting) */
     if (c->player && taken && !stack_empty(taken)) mods_event_item_crafted(&c->player->e, taken->id, taken->count);
+    /* [items] SlotCrafting.onCrafting -> ItemStack.onCrafting -> Item.onCreated on the stack taken */
+    if (c->player && taken) maps_on_crafted(c->player->e.world, taken);
     craft_on_take(c, &w->craft);
 }
 
@@ -428,17 +461,7 @@ static void furnace_taken(Container *c, int i, ItemStack *taken) {
     c->removed = 0;
     (void)w;
     if (!p || n <= 0 || stack_empty(taken)) return;
-    float f = furnace_smelting_xp(taken);
-    if (f <= 0.0f) return;
-    int amount;
-    if (f < 1.0f) {
-        double v = (double)n * (double)f;
-        amount = (int)v;
-        if ((double)amount < v && jr_next_float(&p->e.rand) < (float)(v - (double)amount)) amount++;
-    } else {
-        amount = (int)((double)n * (double)f);
-    }
-    if (amount > 0) player_add_experience(p, amount);
+    furnace_output_taken(&p->e, taken, n);   /* [items] the statistic and the orbs */
 }
 
 /* ================================================================== ContainerEnchantment */
@@ -519,7 +542,6 @@ static int sv_anvil_can_take(Container *c, int i) {
 
 /* the output Slot.onTake of ContainerRepair: the levels, the inputs and the anvil's own damage */
 static void sv_anvil_on_take(Container *c, int i, ItemStack *taken) {
-    (void)taken;
     if (i != 2) return;
     SvWindow *w = c->owner;
     Player *p = c->player;
@@ -527,6 +549,8 @@ static void sv_anvil_on_take(Container *c, int i, ItemStack *taken) {
     World *world = p->e.world;
     int cost = w->anvil.maximum_cost;
     if (!p->is_creative) player_remove_levels(p, cost);
+    /* ForgeHooks.onAnvilRepair(player, output, left, right): AnvilRepairEvent's break chance */
+    float break_chance = mods_event_anvil_repair(&p->e, &w->items[0], &w->items[1], taken, 0.12f);
     slot_put(c, 0, stack_make(0, 0, 0));
     if (w->anvil.material_cost > 0 && !stack_empty(&w->items[1]) && w->items[1].count > w->anvil.material_cost) {
         w->items[1].count -= w->anvil.material_cost;
@@ -539,7 +563,7 @@ static void sv_anvil_on_take(Container *c, int i, ItemStack *taken) {
     w->fields[0] = 0;
     if (!world) return;
     BState st = world_get_state(world, w->pos[0][0], w->pos[0][1], w->pos[0][2]);
-    if (!p->is_creative && BS_ID(st) == ID_ANVIL_BLOCK && jr_next_float(&p->e.rand) < 0.12f) {
+    if (!p->is_creative && BS_ID(st) == ID_ANVIL_BLOCK && jr_next_float(&p->e.rand) < break_chance) {
         int id;
         int meta = block_state_to_legacy(st, &id);
         int dmg = (meta >> 2 & 3) + 1;
@@ -652,6 +676,8 @@ static void sv_merchant_on_take(Container *c, int i, ItemStack *taken) {
     SvWindow *w = c->owner;
     Player *p = c->player;
     World *world = p ? p->e.world : NULL;
+    /* [items] onCrafting first: ItemStack.onCrafting's stat.craftItem for the items taken, traded or not */
+    if (p && taken && !stack_empty(taken)) stat_add_item(p, "stat.craftItem.", taken->id, taken->count);
     Entity *v = sv_merchant(w, world);
     if (!v) return;
     int count = 0;
@@ -801,6 +827,11 @@ static void build_container(SvWindow *w, Player *p) {
         w->craft.w = w->craft.h = 2;
         w->craft.first_grid_slot = 1;
         build_player_container(c, p, &w->craft);
+        /* [items] ContainerPlayer.onCraftMatrixChanged is the same slotChangedCraftingGrid as ContainerWorkbench's
+         * (doLimitedCrafting, and the result's SPacketSetSlot), and its SlotCrafting the same onCrafting */
+        c->owner = w;
+        c->changed = craft_changed;
+        c->on_take = craft_taken;
         w->container_slots = 46;
         return;
     case GUI_CRAFTING_TABLE:
@@ -876,6 +907,14 @@ static void build_container(SvWindow *w, Player *p) {
         c->transfer = transfer_merchant;
         c->changed = sv_merchant_changed;
         c->on_take = sv_merchant_on_take;
+        break;
+    case GUI_MOD_INV:
+        /* [luaent] ContainerChest / ContainerHopper / ContainerDispenser over the mod's IInventory: its slots, then
+         * the player's, shift-click moving between the two groups as ContainerChest.transferStackInSlot does */
+        add_grid(c, w->entity_items, w->container_slots, SK_NORMAL);
+        c->custom_valid = mod_inv_valid;
+        c->custom_limit = mod_inv_limit;
+        c->transfer = transfer_generic;
         break;
     case GUI_ENTITY_HORSE:
         /* the slots point straight into the horse's own array; disabled slots stay in the container */
@@ -966,20 +1005,26 @@ static int stacks_equal(const ItemStack *a, const ItemStack *b) {
 static void detect_and_send_changes(ServerPlayer *sp, SvWindow *w, int changing_quantity_only) {
     for (int i = 0; i < w->c.count; i++) {
         const ItemStack *cur = w->c.slots[i].st;
-        if (w->last_known && stacks_equal(cur, &w->last[i])) continue;
-        stack_free(&w->last[i]);
-        w->last[i] = stack_copy(cur);
+        int same = w->last_known && stacks_equal(cur, &w->last[i]);
         /* EntityPlayerMP.sendSlotContents: a SlotCrafting result is never sent, and nothing is sent while the
-         * client's own prediction of this click is still authoritative - but a crafting grid's new result is:
-         * ContainerWorkbench / ContainerPlayer.slotChangedCraftingGrid sends it (SPacketSetSlot) whatever the click */
+         * client's own prediction of this click is still authoritative - but a crafting grid's result is:
+         * ContainerWorkbench / ContainerPlayer.slotChangedCraftingGrid sends it (SPacketSetSlot) every time the grid
+         * changes, whatever the click and whether or not the result is a new one. The client computes no result of
+         * its own (slotChangedCraftingGrid returns on a remote world), so a result the client's click took and the
+         * server made again - a second batch from the same grid - must still be sent. */
         if (w->c.slots[i].kind == SK_CRAFT_RESULT && !w->send_result_slot) {
-            if (w->c.slots[i].inv == INV_CRAFT_RESULT) send_set_slot(sp, w->window_id, i, cur);
+            if (w->c.slots[i].inv == INV_CRAFT_RESULT && w->craft_grid_changed) send_set_slot(sp, w->window_id, i, cur);
+            if (!same) { stack_free(&w->last[i]); w->last[i] = stack_copy(cur); }
             continue;
         }
+        if (same) continue;
+        stack_free(&w->last[i]);
+        w->last[i] = stack_copy(cur);
         if (changing_quantity_only) continue;
         send_set_slot(sp, w->window_id, i, cur);
     }
     w->last_known = 1;
+    w->craft_grid_changed = 0;
     for (int i = 0; i < w->field_count; i++)
         if (w->fields_always || w->fields[i] != w->last_fields[i]) {
             w->last_fields[i] = w->fields[i];
@@ -994,6 +1039,9 @@ static int can_interact_with(ServerPlayer *sp, SvWindow *w) {
     if (!p || !world) return 0;
     if (w->kind == GUI_INVENTORY || w->kind == GUI_ENDER_CHEST) return 1;
     if (w->kind == GUI_FORGE) return !g_sv_forge_window_hooks.can_interact || g_sv_forge_window_hooks.can_interact(w->forge_handle);
+    /* [luaent] IInventory.isUsableByPlayer: the inventory is still there (its tile entity was not removed) and, for one
+     * at a position, the player within 8 blocks of it */
+    if (w->kind == GUI_MOD_INV && w->mod_c.alive && !w->mod_c.alive(w->mod_c.inv)) return 0;
     if (w->entity_id) {
         Entity *e = world_entity_by_id(world, w->entity_id);
         if (!e || e->isDead) return 0;
@@ -1043,10 +1091,10 @@ static void window_dispose(ServerPlayer *sp, SvWindow *w) {
             player_place_back(p, t);
         }
     }
-    /* ContainerBeacon.onContainerClosed: the payment is dropped on the floor */
+    /* ContainerBeacon.onContainerClosed: beaconSlot.decrStackSize(getSlotStackLimit() = 1) is dropped on the floor;
+     * [blocks] the rest of a payment a hopper piled up stays in the beacon (stored below) */
     if (w->kind == GUI_BEACON && p && !stack_empty(&w->items[0])) {
-        ItemStack t = w->items[0];
-        memset(&w->items[0], 0, sizeof t);
+        ItemStack t = slot_decr(&w->c, 0, 1);
         player_toss_stack(p, t, 0);
     }
     /* ContainerMerchant.onContainerClosed: setCustomer(null), and both payment slots are dropped */
@@ -1074,6 +1122,12 @@ static void window_dispose(ServerPlayer *sp, SvWindow *w) {
         forge_store(w);
         if (g_sv_forge_window_hooks.closed) g_sv_forge_window_hooks.closed(w->forge_handle);
     }
+    /* [luaent] closeInventory; the window no longer holds the mod's inventory, whose slots are not the window's to free */
+    if (w->kind == GUI_MOD_INV) {
+        for (int i = 0; i < w->container_slots; i++) w->c.slots[i].st = NULL;
+        if (w->mod_c.closed) w->mod_c.closed(w->mod_c.inv, p ? &p->e : NULL);
+        w->entity_items = NULL;
+    }
     if (w->kind == GUI_ENDER_CHEST) {
         EnderBox *b = ender_box(sp, 1);
         for (int i = 0; i < 27; i++) { stack_free(&b->items[i]); b->items[i] = w->items[i]; memset(&w->items[i], 0, sizeof w->items[i]); }
@@ -1085,6 +1139,8 @@ static void window_dispose(ServerPlayer *sp, SvWindow *w) {
 void sv_window_close(ServerPlayer *sp, int send) {
     if (!sp || !sp->window) return;
     SvWindow *w = sp->window;
+    /* EntityPlayerMP.closeContainer: onContainerClosed, then PlayerContainerEvent.Close */
+    if (sp->p) mods_event_container(&sp->p->e, w->window_id, 0);
     if (send) {
         Buf b = {0};
         pw_u8(&b, w->window_id);
@@ -1099,6 +1155,24 @@ void sv_window_close(ServerPlayer *sp, int send) {
         inv->last_known = 0;
         detect_and_send_changes(sp, inv, 0);
     }
+}
+
+/* NetHandlerPlayServer.processCloseWindow -> EntityPlayerMP.closeContainer: openContainer.onContainerClosed, which
+ * with nothing else open is the inventory's own ContainerPlayer: Container.onContainerClosed drops the cursor stack
+ * and clearContainer puts the 2x2 crafting grid back (InventoryPlayer.placeItemBackInInventory). The client did
+ * the same when its GuiInventory closed (it emptied its cursor and its grid), so the server has to: it used to
+ * return here with no window open, keeping the cursor stack and the grid that the client no longer showed - and
+ * the next stack put back from the client's grid landed in a slot the server had something else in. */
+void sv_window_close_packet(ServerPlayer *sp) {
+    if (!sp || !sp->p) return;
+    if (sp->window) { sv_window_close(sp, 0); return; }
+    Player *p = sp->p;
+    if (!stack_empty(&p->cursor)) {
+        ItemStack held = p->cursor;
+        memset(&p->cursor, 0, sizeof p->cursor);
+        player_toss_stack(p, held, 0);
+    }
+    if (sp->inv_window) craft_return_grid(&((SvWindow *)sp->inv_window)->craft, p);
 }
 
 static int next_window_id(ServerPlayer *sp) {
@@ -1123,6 +1197,8 @@ static void window_finish(ServerPlayer *sp, SvWindow *w) {
     sp->window = w;
     send_all_contents(sp, w);
     for (int i = 0; i < w->field_count; i++) send_window_property(sp, w, i, w->fields[i]);
+    /* EntityPlayerMP.displayGUIChest & co.: PlayerContainerEvent.Open once the container has its listener */
+    if (sp->p) mods_event_container(&sp->p->e, w->window_id, 1);
 }
 
 /* ================================================================== the block containers */
@@ -1154,7 +1230,7 @@ void sv_window_open_block(ServerPlayer *sp, int x, int y, int z, int gui_kind) {
         {GUI_SHULKER_BOX, "minecraft:shulker_box", "container.shulkerBox", 27, 27, 0},
         {GUI_ENCHANTING_TABLE, "minecraft:enchanting_table", "container.enchant", 2, 0, ID_ENCHANTING_TABLE},
         {GUI_ANVIL, "minecraft:anvil", "container.repair", 3, 0, ID_ANVIL_BLOCK},
-        {GUI_BEACON, "minecraft:beacon", "container.beacon", 1, 0, ID_BEACON},
+        {GUI_BEACON, "minecraft:beacon", "container.beacon", 1, 1, ID_BEACON},   /* [blocks] the tile's payment */
     };
     const char *type = NULL, *key = NULL;
     int slots = 0, per_tile = 0, block = 0;
@@ -1175,7 +1251,8 @@ void sv_window_open_block(ServerPlayer *sp, int x, int y, int z, int gui_kind) {
     w->spectator = p->game_type == 3;
 
     if (gui_kind == GUI_ENCHANTING_TABLE || gui_kind == GUI_ANVIL || gui_kind == GUI_BEACON) {
-        /* the block position is all canInteractWith needs; the slots are the container's own, not the tile's.
+        /* the block position is all canInteractWith needs; the slots are the container's own, not the tile's -
+         * except the beacon's payment slot, which is TileEntityBeacon's own (a hopper can fill it, tile_tick.c).
          * The enchanting table and the beacon do have a tile entity (the custom name, and the beacon's fields). */
         w->tiles = 1;
         w->pos[0][0] = x; w->pos[0][1] = y; w->pos[0][2] = z;
@@ -1314,6 +1391,41 @@ static void entity_display_json(Entity *e, char *out, size_t n) {
     PW_LIT(&b, "{\"insertion\":");
     sv_json_escape(&b, uuid);
     PW_LIT(&b, ",\"hoverEvent\":{\"action\":\"show_entity\",\"value\":{\"text\":");
+    sv_json_escape(&b, (const char *)nbt.data);
+    PW_LIT(&b, "}},\"text\":");
+    sv_json_escape(&b, shown);
+#undef PW_LIT
+    pw_u8(&b, '}');
+    pw_u8(&b, 0);
+    snprintf(out, n, "%s", (const char *)b.data);
+    buf_free(&nbt);
+    buf_free(&b);
+}
+
+/* EntityPlayer.getDisplayName as JSON: ScorePlayerTeam.formatPlayerName(team, getName()) as a TextComponentString
+ * whose style suggests "/msg <name> " when clicked, has Entity.getHoverEvent (SHOW_ENTITY with the text of an
+ * NBTTagCompound {id, name} - EntityList.getKey of a player is null, so there is no type; HashMap order puts name
+ * first) and the name as its insertion. Gson writes the style before the text. */
+void sv_player_display_json(Entity *e, const char *name, char *out, size_t n) {
+    char shown[300], uuid[37];
+    entity_display_name(e, shown, sizeof shown);
+    uuid_to_string(e->uuid_most, e->uuid_least, uuid);
+#define PW_LIT(buf, s) pw_bytes((buf), (const uint8_t *)(s), sizeof(s) - 1)
+    Buf nbt = {0};
+    PW_LIT(&nbt, "{name:");
+    nbt_quote(&nbt, name);
+    PW_LIT(&nbt, ",id:");
+    nbt_quote(&nbt, uuid);
+    PW_LIT(&nbt, "}");
+    pw_u8(&nbt, 0);
+    char msg[300];
+    snprintf(msg, sizeof msg, "/msg %s ", name);
+    Buf b = {0};
+    PW_LIT(&b, "{\"insertion\":");
+    sv_json_escape(&b, name);
+    PW_LIT(&b, ",\"clickEvent\":{\"action\":\"suggest_command\",\"value\":");
+    sv_json_escape(&b, msg);
+    PW_LIT(&b, "},\"hoverEvent\":{\"action\":\"show_entity\",\"value\":{\"text\":");
     sv_json_escape(&b, (const char *)nbt.data);
     PW_LIT(&b, "}},\"text\":");
     sv_json_escape(&b, shown);
@@ -1510,7 +1622,7 @@ void sv_window_send_all(ServerPlayer *sp) {
     if (w) send_all_contents(sp, w);
 }
 
-/* EntityPlayerMP.onUpdateEntity: detectAndSendChanges, then canInteractWith */
+/* EntityPlayerMP.onUpdate: detectAndSendChanges, then canInteractWith (sv_tick_world, after the entities) */
 void sv_window_tick(ServerPlayer *sp) {
     if (!sp || !sp->p || !sp->c) return;
     SvWindow *w = win_of(sp);
@@ -1557,6 +1669,8 @@ void sv_window_click(ServerPlayer *sp, PRead *r) {
         if (w->c.dirty) {
             tile_store(w, world);
             forge_store(w);
+            /* [luaent] IInventory.markDirty of a Lua mod's inventory: its on_change, its comparators */
+            if (w->kind == GUI_MOD_INV && w->mod_c.changed) w->mod_c.changed(w->mod_c.inv, &sp->p->e);
             w->c.dirty = 0;
         }
     }
@@ -1622,10 +1736,12 @@ void sv_window_trade_select(ServerPlayer *sp, int index) {
 void sv_window_beacon(ServerPlayer *sp, int primary, int secondary) {
     SvWindow *w = sp ? sp->window : NULL;
     if (!w || w->kind != GUI_BEACON || !sp->p) return;
+    World *world = sp->p->e.world;
+    tile_reload(w, world);
     if (stack_empty(&w->items[0])) return;
     ItemStack paid = slot_decr(&w->c, 0, 1);
     stack_free(&paid);
-    World *world = sp->p->e.world;
+    tile_store(w, world);   /* [blocks] the payment slot is the tile's */
     Nbt *t = world ? tile_get_or_create(world, w->pos[0][0], w->pos[0][1], w->pos[0][2]) : NULL;
     if (t) {
         nbt_set_int(t, TAG_INT, "Primary", beacon_valid_effect(primary));
@@ -1660,6 +1776,9 @@ void sv_window_place_recipe(ServerPlayer *sp, int window, int recipe, int make_a
     int placed = 0;
     if (index >= 0) placed = recipe_place_into_grid(sp->p, &w->craft, index, make_all);
     if (!placed) sv_send_place_ghost_recipe(sp, w->window_id, recipe);
+    /* [items] the stacks ServerRecipePlacer moved into the matrix are onCraftMatrixChanged: the result again
+     * through slotChangedCraftingGrid (doLimitedCrafting included), and sent */
+    if (placed && w->c.changed) w->c.changed(&w->c, w->craft.first_grid_slot);
     w->c.dirty = 0;
     w->last_known = 0;                        /* the inventory moved under every slot: re-send the window */
     detect_and_send_changes(sp, w, 0);
@@ -1670,12 +1789,33 @@ int sv_window_id(ServerPlayer *sp) {
     return w ? w->window_id : 0;
 }
 
-/* CPacketCreativeInventoryAction: applied to the inventory container, so detectAndSendChanges sees it.
- * Vanilla's PlayerInteractionManager path validates the slot and drops the item when slot == -1. */
+/* NetHandlerPlayServer.processCreativeInventoryAction: applied to the inventory container, so detectAndSendChanges
+ * sees it; slot -1 (any negative) is a drop, at most ten in quick succession (itemDropThreshold). */
 void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st) {
     Player *p = sp->p;
     if (!p || p->game_type != 1) { stack_free(&st); return; }
-    int valid = stack_empty(&st) || (st.damage >= 0 && st.count <= 64);
+    /* PacketBuffer.readItemStack builds new ItemStack(Item.getItemById(id), count, damage): an id no item is
+     * registered under, or a count under one, is ItemStack.EMPTY, and a negative damage is 0 */
+    if (stack_empty(&st) || !item_by_id(st.id)) { stack_free(&st); st = stack_make(0, 0, 0); }
+    if (st.damage < 0) st.damage = 0;
+    /* a Ctrl+pick-block stack carries the client's copy of the tile entity, which lacks what the server never sent
+     * (a chest's items): with an x, y and z in its BlockEntityTag, the server's own tile entity there replaces it,
+     * as TileEntity.writeToNBT writes it less x, y and z */
+    Nbt *bet = !stack_empty(&st) && st.tag ? nbt_get(st.tag, "BlockEntityTag") : NULL;
+    if (bet && bet->type == TAG_COMPOUND && nbt_get(bet, "x") && nbt_get(bet, "y") && nbt_get(bet, "z") && p->e.world) {
+        Nbt *held = tile_get(p->e.world, (int)nbt_int(bet, "x", 0), (int)nbt_int(bet, "y", 0), (int)nbt_int(bet, "z", 0));
+        if (held) {
+            Nbt *te = nbt_clone(held);
+            nbt_remove(te, "x");
+            nbt_remove(te, "y");
+            nbt_remove(te, "z");
+            free(te->name);
+            te->name = xstrdup("BlockEntityTag");
+            nbt_remove(st.tag, "BlockEntityTag");                /* ItemStack.setTagInfo */
+            nbt_add(st.tag, te);
+        }
+    }
+    int valid = stack_empty(&st) || st.count <= 64;
     if (slot >= 1 && slot <= 45 && valid) {
         SvWindow *w = sp->inv_window;
         if (w && slot < w->c.count) {
@@ -1696,7 +1836,8 @@ void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st) {
     }
     if (slot < 0 && valid && sp->item_drop_threshold < 200) {
         sp->item_drop_threshold += 20;
-        player_toss_stack(p, st, 1);
+        Entity *it = player_toss_stack_entity(p, st, 1);
+        if (it) it->age = 4800;                 /* EntityItem.setAgeToCreativeDespawnTime */
         return;
     }
     stack_free(&st);
@@ -1728,6 +1869,7 @@ static int open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id,
     if (window_id > 0) {
         sp->window = w;
         send_all_contents(sp, w);
+        if (sp->p) mods_event_container(&sp->p->e, w->window_id, 1);   /* PlayerContainerEvent.Open */
         return w->window_id;
     }
     Buf b = {0}, payload = {0};
@@ -1744,6 +1886,7 @@ static int open_forge(ServerPlayer *sp, int handle, const char *mod, int gui_id,
     sv_pkt(sp, SP_CUSTOM_PAYLOAD, &b);
     sp->window = w;
     send_all_contents(sp, w);
+    if (sp->p) mods_event_container(&sp->p->e, w->window_id, 1);       /* FML's openGui: PlayerContainerEvent.Open */
     return w->window_id;
 }
 
@@ -1758,6 +1901,25 @@ int sv_window_attach_forge(ServerPlayer *sp, int handle, int window_id, const in
 
 /* EntityPlayerMP.getNextWindowId */
 int sv_window_next_id(ServerPlayer *sp) { return sp ? next_window_id(sp) : 1; }
+
+/* [luaent] EntityPlayerMP.displayGUIChest(IInventory) for a Lua mod's inventory: SPacketOpenWindow with the window type
+ * the inventory's GUI is ("minecraft:container" for a chest's rows, "minecraft:hopper", "minecraft:dispenser"), its
+ * title, its slots over the mod's own array, then the player's. pos (x, y, z) is where it is, for isUsableByPlayer's
+ * distance; NULL for one that is nowhere (a screen's shared storage). Returns the window id, 0 when not opened. */
+int sv_window_open_mod(ServerPlayer *sp, ItemStack *items, int n, const char *type_id, const char *title_json,
+                       const int *pos, const SvModContainer *mc) {
+    Player *p = sp ? sp->p : NULL;
+    if (!p || !items || n <= 0 || n > 54) return 0;
+    SvWindow *w = window_open(sp, GUI_MOD_INV, type_id, "");
+    w->entity_items = items;
+    w->container_slots = n;
+    w->spectator = p->game_type == 3;
+    snprintf(w->title_json, sizeof w->title_json, "%s", title_json && title_json[0] ? title_json : "{\"text\":\"\"}");
+    if (pos) { w->tiles = 1; w->pos[0][0] = pos[0]; w->pos[0][1] = pos[1]; w->pos[0][2] = pos[2]; }
+    if (mc) w->mod_c = *mc;
+    window_finish(sp, w);
+    return w->window_id;
+}
 
 /* Container.sendWindowProperty, for a mod's container */
 void sv_window_property(ServerPlayer *sp, int window_id, int prop, int value) {

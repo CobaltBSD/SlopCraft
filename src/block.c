@@ -287,17 +287,23 @@ void block_default_add_collision_boxes(const Block *b, BState s, World *w, int x
     AABB box;
     if (b->cls->collision_box(b, s, w, x, y, z, &box)) block_add_box_if_intersects(x, y, z, mask, out, box);
 }
-int block_default_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
-    AABB bb = b->cls->bounding_box(b, s, w, x, y, z);
+/* Block.shouldSideBeRendered once the block's bounding box is known: the chunk mesher (render_block.c) asks it for
+ * up to six faces of one block and fetches the box once, where the per-face entry point below fetches it each time. */
+int block_default_side_with_box(const AABB *bb, World *w, int x, int y, int z, Facing side) {
     switch (side) {
-    case FACE_DOWN: if (bb.minY > 0.0) return 1; break;
-    case FACE_UP: if (bb.maxY < 1.0) return 1; break;
-    case FACE_NORTH: if (bb.minZ > 0.0) return 1; break;
-    case FACE_SOUTH: if (bb.maxZ < 1.0) return 1; break;
-    case FACE_WEST: if (bb.minX > 0.0) return 1; break;
-    case FACE_EAST: if (bb.maxX < 1.0) return 1; break;
+    case FACE_DOWN: if (bb->minY > 0.0) return 1; break;
+    case FACE_UP: if (bb->maxY < 1.0) return 1; break;
+    case FACE_NORTH: if (bb->minZ > 0.0) return 1; break;
+    case FACE_SOUTH: if (bb->maxZ < 1.0) return 1; break;
+    case FACE_WEST: if (bb->minX > 0.0) return 1; break;
+    case FACE_EAST: if (bb->maxX < 1.0) return 1; break;
     }
     return !blk_opaque(world_get_state(w, x + FACE_DX[side], y + FACE_DY[side], z + FACE_DZ[side]));
+}
+
+int block_default_should_side_render(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
+    AABB bb = b->cls->bounding_box(b, s, w, x, y, z);
+    return block_default_side_with_box(&bb, w, x, y, z, side);
 }
 static FaceShape d_face_shape(const Block *b, BState s, World *w, int x, int y, int z, Facing f) {
     (void)b; (void)s; (void)w; (void)x; (void)y; (void)z; (void)f;

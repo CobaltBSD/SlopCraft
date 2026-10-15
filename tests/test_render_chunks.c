@@ -6,6 +6,7 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc tests/test_render_chunks.c src/render_util.c \
  *     src/render_colors.c src/render_block.c src/render_chunks.c src/world.c src/region.c src/block.c src/mathx.c \
  *     src/util.c src/compress.c src/zip.c src/png.c src/json.c src/nbt.c src/blocks_liquids.c src/datafix.c \
+ *     src/ultrafps.c \
  *     -Itools/deps/include -o build/test_render_chunks.exe -lopengl32 -lgdi32 -luser32 \
  *     -Ltools/deps/lib -lpng -lz && ./build/test_render_chunks.exe
  */
@@ -22,6 +23,21 @@ Entity *entity_summon(World *w, const char *name, double x, double y, double z) 
 double plat_time(void) { return 0.0; }
 int world_entity_count(World *w) { (void)w; return 0; }
 Entity *world_entity_at(World *w, int i) { (void)w; (void)i; return 0; }
+/* ... nor the generator pool, the generator's world hooks or the tile entities (gen.h, tileentity.h) */
+struct ChunkGenerator;
+struct Nbt;
+void gen_prefetch(struct ChunkGenerator *g, int cx, int cz) { (void)g; (void)cx; (void)cz; }
+void gen_prefetch_read(struct ChunkGenerator *g, const char *region_dir, int cx, int cz) { (void)g; (void)region_dir; (void)cx; (void)cz; }
+struct Nbt *gen_pool_take_read(struct ChunkGenerator *g, int cx, int cz, int *found) { (void)g; (void)cx; (void)cz; *found = 0; return 0; }
+struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
+void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
+void gen_pool_set_sky(struct ChunkGenerator *g, int has_sky_light) { (void)g; (void)has_sky_light; }
+void (*gw_notify_neighbors_fn)(World *w, int x, int y, int z, int block_id);
+void (*gw_tile_mark_dirty_fn)(World *w, int x, int y, int z);
+void (*gw_immediate_tick_fn)(World *w, int x, int y, int z, int block_id, JRandom *rand);
+struct Nbt *tile_get(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; return 0; }
+void tile_order_chunk_loaded(World *w, struct Chunk *c) { (void)w; (void)c; }
+void tile_spawners_chunk_read(World *w, struct Chunk *c) { (void)w; (void)c; }
 #include "../src/gen.h"
 #include "../src/assets.h"
 #include "../src/item.h"
@@ -154,6 +170,16 @@ int models_get_for_state(BState actual, int x, int y, int z, const BakedModel **
     out[0] = &g_cube;
     return 1;
 }
+/* the same model as a variant set, for blockrender_block_hidden (render_block.c) */
+int models_get_state_sets(BState s, const ModelVariantSet **out, int max) {
+    static BakedModel *one[1] = {&g_cube};
+    static int weight[1] = {1};
+    static const ModelVariantSet set = {one, weight, 1, 1};
+    if (BS_ID(s) != ID_STONE || max < 1) return 0;
+    out[0] = &set;
+    return 1;
+}
+const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);
 const Sprite *models_sprite(int index) { return index >= 0 && index < 6 ? &g_sprites[index] : NULL; }
 int models_find_sprite(const char *name) {
     for (int i = 0; i < 6; i++) if (!strcmp(g_sprites[i].name, name)) return i;

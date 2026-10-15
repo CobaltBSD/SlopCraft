@@ -292,7 +292,7 @@ const char *modlua_ext_block_def(lua_State *ls, int t, ModBlockDef *d) {
         lua_pop(ls, 1);
     }
     d->tick_rate = (int)tnum(ls, t, "tick_rate", 0);
-    return NULL;
+    return modlua_ent_block_def(ls, t, d);   /* [luaent] shapes, states past the metadata, comparators */
 }
 
 void modlua_ext_block_store(lua_State *ls, int t, const char *mod, const char *name) {
@@ -642,6 +642,7 @@ static void t_load(void *ctx, World *w, int x, int y, int z, const Nbt *tag) {
     if (ti < 0 || !L) return;
     mods_lock();
     tile_new(w, x, y, z, ti, tag);
+    modlua_ent_tile_load(w, x, y, z, g_tile_ids[ti], tag);   /* [luaent] its inventory, before on_load sees it */
     tile_call(-1, "on_load", 0, w);
     lua_pop(L, 1);
     mods_unlock();
@@ -653,6 +654,7 @@ static void t_unload(void *ctx, World *w, int x, int y, int z, int removed) {
     if (!L) return;
     mods_lock();
     if (tile_get_obj(w, x, y, z)) {
+        modlua_ent_tile_unload(w, x, y, z, removed);   /* [luaent] its inventory: dropped when broken, then freed */
         lua_pushboolean(L, removed);
         tile_call(-2, "on_remove", 1, w);
         lua_pop(L, 1);
@@ -684,7 +686,7 @@ static Nbt *t_save(void *ctx, World *w, int x, int y, int z) {
     (void)ctx;
     if (!L) return NULL;
     mods_lock();
-    if (tile_get_obj(w, x, y, z)) { t = tile_record(); lua_pop(L, 1); }
+    if (tile_get_obj(w, x, y, z)) { t = tile_record(); lua_pop(L, 1); modlua_ent_tile_save(w, x, y, z, t); }
     mods_unlock();
     return t;
 }
@@ -747,11 +749,26 @@ static void t_tick(void *ctx, World *w) {
     mods_unlock();
 }
 
+/* one tile's tick, in vanilla's tickable order (tile_tick.c) - the server's; the client's world ticks them all (t_tick) */
+static void t_tick_one(void *ctx, World *w, int x, int y, int z) {
+    char key[96];
+    (void)ctx;
+    if (!L || !g_tile_count) return;
+    mods_lock();
+    tile_key(key, sizeof key, w, x, y, z);
+    reg_get(&K_TILE_OBJS);
+    lua_getfield(L, -1, key);
+    if (lua_istable(L, -1)) tile_call(-1, w->is_remote ? "client_tick" : "tick", 0, w);
+    lua_pop(L, 2);
+    mods_unlock();
+}
+
 static void t_closed(void *ctx, World *w) {
     int n;
     (void)ctx;
     if (!L) return;
     mods_lock();
+    modlua_ent_world_closed(w);   /* [luaent] the inventories of its tiles */
     n = tiles_of(w);
     reg_get(&K_TILE_OBJS);
     for (int i = 1; i <= n; i++) { lua_rawgeti(L, -2, i); lua_pushnil(L); lua_rawset(L, -3); }
@@ -854,7 +871,9 @@ static void tiles_resolve(void) {
     p.save = t_save;
     p.client_data = t_client;
     p.tick = t_tick;
+    p.tick_one = t_tick_one;
     p.world_closed = t_closed;
+    modlua_ent_tile_provider(&p);   /* [luaent] the inventories' hopper side (ISidedInventory) */
     g_tile_provider = mods_tile_provider(&p);
     if (g_tile_provider < 0) { log_warn("mods: no room for the Lua tile entities"); return; }
     for (int i = 0; i < g_tile_count; i++) {
@@ -1155,6 +1174,34 @@ static int l_d_blend_func(lua_State *ls) {
     return 0;
 }
 
+/* draw:lightmap(on) - EntityRenderer.enableLightmap / disableLightmap: the world's light map on unit 1, which a
+ * vertex's "light" coordinates (block, sky, 0..240) or draw:light's look up; draw:light(block, sky) -
+ * OpenGlHelper.setLightmapTextureCoords: those for the vertices that carry none */
+static int l_d_lightmap(lua_State *ls) {
+    ModDrawList *l = need_dl(ls);
+    mods_draw_op(l, MOD_OP_LIGHTMAP);
+    mods_draw_op(l, lua_isnoneornil(ls, 2) || lua_toboolean(ls, 2));
+    return 0;
+}
+static int l_d_light(lua_State *ls) {
+    ModDrawList *l = need_dl(ls);
+    mods_draw_op(l, MOD_OP_MULTI_TEX_COORD);
+    mods_draw_op(l, 0x84C1);                             /* GL_TEXTURE1, the light map's unit */
+    mods_draw_float(l, (float)luaL_optnumber(ls, 2, 240.0));
+    mods_draw_float(l, (float)luaL_optnumber(ls, 3, 240.0));
+    return 0;
+}
+/* draw:blend_func_separate(src, dst, src_alpha, dst_alpha) - OpenGlHelper.glBlendFunc's four factors */
+static int l_d_blend_func_separate(lua_State *ls) {
+    ModDrawList *l = need_dl(ls);
+    mods_draw_op(l, MOD_OP_BLEND_FUNC_SEPARATE);
+    mods_draw_op(l, (int)luaL_optnumber(ls, 2, 0x0302));
+    mods_draw_op(l, (int)luaL_optnumber(ls, 3, 0x0303));
+    mods_draw_op(l, (int)luaL_optnumber(ls, 4, 1));
+    mods_draw_op(l, (int)luaL_optnumber(ls, 5, 0));
+    return 0;
+}
+
 static int mode_of(lua_State *ls, int idx) {
     static const char *const MODES[] = {"points", "lines", "line_loop", "line_strip", "triangles", "triangle_strip", "triangle_fan", "quads", NULL};
     const char *s = luaL_checkstring(ls, idx);
@@ -1288,12 +1335,10 @@ static void push_draw(int pass, float partial, int width, int height) {
     lua_setmetatable(L, -2);
 }
 
-static void lua_draw_pass(void *ctx, int pass, float partial, int width, int height, ModDrawList *out) {
-    (void)ctx;
-    if (!L || !g_game.player || !g_game.world) return;
-    /* nothing to draw in this pass: no bus lock taken, so no wait for a server tick that holds it */
-    if (pass == MOD_PASS_TILES ? !g_remote_tiles : !g_render_count[pass == MOD_PASS_HUD]) return;
-    mods_lock();
+static int pass_wanted(int pass) { return pass == MOD_PASS_TILES ? g_remote_tiles > 0 : g_render_count[pass == MOD_PASS_HUD] > 0; }
+
+/* One pass's callbacks, recorded into out. The caller holds the locks. */
+static void record_pass(int pass, float partial, int width, int height, ModDrawList *out) {
     g_dl = out;
     rw_view_pos(g_game.player, partial, &g_cam[0], &g_cam[1], &g_cam[2]);
     if (pass == MOD_PASS_TILES) {
@@ -1337,6 +1382,83 @@ static void lua_draw_pass(void *ctx, int pass, float partial, int width, int hei
         lua_pop(L, 2);
     }
     g_dl = NULL;
+}
+
+/* THE FRAME'S RECORDINGS. A drawing callback runs on the client's thread with the tick lock (mods.h, THREADING), and
+ * the server's thread holds that lock across each of its ticks: drawn where the pass is, a callback made the frame
+ * wait out the rest of whatever tick was running - 12 ms of a Twilight Forest tick's mobs, a whole chunk of its
+ * terrain - two or three times a frame. So the passes are recorded together once a frame, before the frame is drawn
+ * (lua_draw_frame, from game.c after the ticks), and each pass replays its recording where it is drawn. The frame
+ * takes the locks only if it can have them at once: the server between two ticks, or standing aside for the client
+ * (a tick event of this frame waited for it). Otherwise each pass draws the last recording it has, moved by however
+ * far the camera has moved since (the world and tile passes are recorded relative to the camera); a recording older
+ * than PREP_STALE_MAX, or none at all, or one of another world, and the frame waits for the locks as before. So a
+ * callback runs at most once a frame, and on a frame that came while the server was ticking it does not run: what it
+ * drew last is drawn again. */
+#define PREP_STALE_MAX 0.5
+static struct { ModDrawList list; double cam[3]; double at; World *w; int dim, frame; } g_prep[3];
+/* the client world a recording was made in, a new one at the same address told apart by its dimension */
+static int prep_world_is(int p) { return g_prep[p].w == g_game.world && g_prep[p].dim == g_game.world->dimension; }
+static int g_prep_frame;              /* lua_draw_frame's count: a pass prepared for this frame has it */
+
+static void lua_draw_frame(void *ctx, int passes, float partial, int width, int height) {
+    int want = 0, fresh = 0;
+    double now = net_time();
+    (void)ctx;
+    g_prep_frame++;
+    if (!L || !g_game.player || !g_game.world) return;
+    for (int p = MOD_PASS_TILES; p <= MOD_PASS_HUD; p++) if ((passes >> p & 1) && pass_wanted(p)) want |= 1 << p;
+    if (!want) return;
+    if (mods_lock_try()) fresh = 1;
+    else {
+        for (int p = MOD_PASS_TILES; p <= MOD_PASS_HUD; p++)
+            if ((want >> p & 1) && (!prep_world_is(p) || g_prep[p].at == 0.0 || now - g_prep[p].at > PREP_STALE_MAX)) fresh = 1;
+        if (fresh) mods_lock();
+    }
+    for (int p = MOD_PASS_TILES; p <= MOD_PASS_HUD; p++) {
+        if (!(want >> p & 1)) continue;
+        if (fresh) {
+            mods_draw_clear(&g_prep[p].list);
+            rw_view_pos(g_game.player, partial, &g_prep[p].cam[0], &g_prep[p].cam[1], &g_prep[p].cam[2]);
+            record_pass(p, partial, width, height, &g_prep[p].list);
+            g_prep[p].at = now;
+            g_prep[p].w = g_game.world;
+            g_prep[p].dim = g_game.world->dimension;
+        }
+        g_prep[p].frame = g_prep_frame;
+    }
+    if (fresh) mods_unlock();
+}
+
+/* a recording appended to out (which holds nothing yet: the strings keep their indices) */
+static void append_list(ModDrawList *out, const ModDrawList *l) {
+    if (l->nops) memcpy(mods_draw_ops_append(out, l->nops), l->ops, sizeof *l->ops * (size_t)l->nops);
+    if (l->nf) memcpy(mods_draw_floats_append(out, l->nf), l->f, sizeof *l->f * (size_t)l->nf);
+    for (int i = 0; i < l->nstr; i++) mods_draw_string(out, l->strs[i]);
+}
+
+static void lua_draw_pass(void *ctx, int pass, float partial, int width, int height, ModDrawList *out) {
+    (void)ctx;
+    if (!L || !g_game.player || !g_game.world) return;
+    /* nothing to draw in this pass: no lock taken, so no wait for a server tick that holds it */
+    if (!pass_wanted(pass)) return;
+    if (g_prep[pass].frame == g_prep_frame && prep_world_is(pass)) {
+        const ModDrawList *l = &g_prep[pass].list;
+        double cam[3];
+        if (!l->nops) return;
+        if (pass == MOD_PASS_HUD) { append_list(out, l); return; }
+        rw_view_pos(g_game.player, partial, &cam[0], &cam[1], &cam[2]);
+        if (cam[0] == g_prep[pass].cam[0] && cam[1] == g_prep[pass].cam[1] && cam[2] == g_prep[pass].cam[2]) { append_list(out, l); return; }
+        mods_draw_op(out, MOD_OP_PUSH);
+        mods_draw_op(out, MOD_OP_TRANSLATE);
+        for (int i = 0; i < 3; i++) mods_draw_float(out, (float)(g_prep[pass].cam[i] - cam[i]));
+        append_list(out, l);
+        mods_draw_op(out, MOD_OP_POP);
+        return;
+    }
+    /* a pass the frame did not prepare (drawn from somewhere other than game.c's frame): recorded where it is */
+    mods_lock();
+    record_pass(pass, partial, width, height, out);
     mods_unlock();
 }
 
@@ -1345,6 +1467,7 @@ static void draw_hook(void) {
     if (g_draw_hooked) return;
     memset(&h, 0, sizeof h);
     h.pass = lua_draw_pass;
+    h.frame = lua_draw_frame;
     mods_draw_hooks(&h);
     g_draw_hooked = 1;
 }
@@ -1503,7 +1626,10 @@ static int model_quads(BState s, World *w, int x, int y, int z, int *particle, i
         lua_pushinteger(L, w->dimension); lua_setfield(L, -2, "dimension");
     } else lua_pushnil(L);
     *particle = -1;
-    if (mod && run_as(mod, w, 2, 1)) { n = quads_of(-1, g_quad_buf, MAX_LUA_QUADS, particle); lua_pop(L, 1); }
+    /* [luaent] Block.getExtendedState: what the model reads beyond the state, as a third argument */
+    if (w) modlua_ent_push_extended(s, w, x, y, z);
+    else lua_pushnil(L);
+    if (mod && run_as(mod, w, 3, 1)) { n = quads_of(-1, g_quad_buf, MAX_LUA_QUADS, particle); lua_pop(L, 1); }
     return n;
 }
 
@@ -1548,11 +1674,17 @@ static void mh_bake(void *ctx) {
         dynamic = lua_toboolean(L, -1);
         lua_pop(L, 1);
         if (b && b->id > 0) {
-            for (int i = 0; i < b->state_count && i < 16; i++) {
+            /* [luaent] every state, by the engine's state index: a block whose actual states are past its metadata
+             * picks its model by the state a position has */
+            for (int i = 0; i < b->state_count; i++) {
                 int particle, ao, n = model_quads(BS_MAKE(b->id, i), NULL, 0, 0, 0, &particle, &ao);
                 mods_models_block_state(b->id, i, g_quad_buf, n, ao, particle);
-                mods_models_block_meta(b->id, i, i, dynamic);
             }
+            for (int m = 0; m < 16; m++) {
+                BState ms = b->cls->state_from_meta(b, m);
+                if (b->cls->meta_from_state(b, ms) == m) mods_models_block_meta(b->id, m, BS_INDEX(ms), dynamic);
+            }
+            mods_models_block_by_index(b->id);
         }
         lua_pop(L, 1);
     }
@@ -1563,6 +1695,7 @@ static void mh_bake(void *ctx) {
 static void mh_resolve(void *ctx, World *w, int x, int y, int z) {
     BState s = world_get_state(w, x, y, z);
     const Block *b = bs_block(s);
+    s = b->cls->actual_state(b, s, w, x, y, z);   /* [luaent] getActualState, as BlockRendererDispatcher asks it */
     (void)ctx;
     if (!b->name || !strchr(b->name, ':')) return;     /* only mod blocks have Lua models */
     mods_lock();
@@ -1991,6 +2124,121 @@ static void sc_table(const char *name) {
     }
 }
 
+/* ---------------------------------------------------------------- sc.json
+ * What Forge mods have in Gson, for the Lua mods: a loot table (LootTableLoadEvent), a mod's own data files. decode
+ * makes tables of JSON's objects and arrays (null is nil); encode writes a table whose keys are 1..n as an array and
+ * any other as an object. */
+
+static void push_jval(lua_State *ls, const JVal *v) {
+    if (!v) { lua_pushnil(ls); return; }
+    switch (v->type) {
+    case J_BOOL: lua_pushboolean(ls, v->boolean); break;
+    case J_NUM: lua_pushnumber(ls, v->num); break;
+    case J_STR: lua_pushstring(ls, v->str ? v->str : ""); break;
+    case J_ARR:
+        lua_createtable(ls, v->count, 0);
+        for (int i = 0; i < v->count; i++) { push_jval(ls, v->items[i]); lua_rawseti(ls, -2, i + 1); }
+        break;
+    case J_OBJ:
+        lua_createtable(ls, 0, v->count);
+        for (int i = 0; i < v->count; i++) {
+            if (!v->keys[i]) continue;
+            push_jval(ls, v->items[i]);
+            lua_setfield(ls, -2, v->keys[i]);
+        }
+        break;
+    default: lua_pushnil(ls); break;
+    }
+}
+
+static int l_json_decode(lua_State *ls) {
+    JVal *v = json_parse(luaL_checkstring(ls, 1));
+    if (!v) { lua_pushnil(ls); lua_pushliteral(ls, "not JSON"); return 2; }
+    push_jval(ls, v);
+    json_free(v);
+    return 1;
+}
+
+static void json_str_out(Buf *b, const char *s, size_t n) {
+    buf_push(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        char esc[8];
+        if (c == '"' || c == '\\') { esc[0] = '\\'; esc[1] = (char)c; buf_push(b, esc, 2); }
+        else if (c == '\n') buf_push(b, "\\n", 2);
+        else if (c == '\r') buf_push(b, "\\r", 2);
+        else if (c == '\t') buf_push(b, "\\t", 2);
+        else if (c < 0x20) { snprintf(esc, sizeof esc, "\\u%04x", c); buf_push(b, esc, 6); }
+        else buf_push(b, &s[i], 1);
+    }
+    buf_push(b, "\"", 1);
+}
+
+static int json_out(lua_State *ls, Buf *b, int idx, int depth) {
+    char num[64];
+    if (depth > 64) return 0;
+    switch (lua_type(ls, idx)) {
+    case LUA_TNIL: buf_push(b, "null", 4); return 1;
+    case LUA_TBOOLEAN: if (lua_toboolean(ls, idx)) buf_push(b, "true", 4); else buf_push(b, "false", 5); return 1;
+    case LUA_TNUMBER: {
+        double d = lua_tonumber(ls, idx);
+        if (d != d || d > 1e300 || d < -1e300) { buf_push(b, "null", 4); return 1; }
+        if (d == floor(d) && fabs(d) < 1e15) snprintf(num, sizeof num, "%.0f", d);
+        else snprintf(num, sizeof num, "%.17g", d);
+        buf_push(b, num, strlen(num));
+        return 1;
+    }
+    case LUA_TSTRING: { size_t n; const char *s = lua_tolstring(ls, idx, &n); json_str_out(b, s, n); return 1; }
+    case LUA_TTABLE: {
+        int t = idx < 0 ? lua_gettop(ls) + idx + 1 : idx;
+        int n = (int)lua_objlen(ls, t), keys = 0;
+        lua_pushnil(ls);
+        while (lua_next(ls, t)) { keys++; lua_pop(ls, 1); }
+        if (n > 0 && keys == n) {
+            buf_push(b, "[", 1);
+            for (int i = 1; i <= n; i++) {
+                if (i > 1) buf_push(b, ",", 1);
+                lua_rawgeti(ls, t, i);
+                int ok = json_out(ls, b, -1, depth + 1);
+                lua_pop(ls, 1);
+                if (!ok) return 0;
+            }
+            buf_push(b, "]", 1);
+            return 1;
+        }
+        buf_push(b, "{", 1);
+        int first = 1;
+        lua_pushnil(ls);
+        while (lua_next(ls, t)) {
+            if (lua_type(ls, -2) == LUA_TSTRING || lua_type(ls, -2) == LUA_TNUMBER) {
+                if (!first) buf_push(b, ",", 1);
+                first = 0;
+                lua_pushvalue(ls, -2);
+                size_t kn;
+                const char *k = lua_tolstring(ls, -1, &kn);
+                json_str_out(b, k, kn);
+                lua_pop(ls, 1);
+                buf_push(b, ":", 1);
+                if (!json_out(ls, b, -1, depth + 1)) { lua_pop(ls, 2); return 0; }
+            }
+            lua_pop(ls, 1);
+        }
+        buf_push(b, "}", 1);
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+static int l_json_encode(lua_State *ls) {
+    Buf b = {0};
+    luaL_checkany(ls, 1);
+    if (!json_out(ls, &b, 1, 0)) { buf_free(&b); return luaL_error(ls, "sc.json.encode: a value JSON cannot hold (a function, or a table nested too deep)"); }
+    lua_pushlstring(ls, b.data ? (const char *)b.data : "", b.len);
+    buf_free(&b);
+    return 1;
+}
+
 void modlua_ext_open(void) {
     static const luaL_Reg TILE_M[] = {{"mark_dirty", l_tile_mark_dirty}, {"sync", l_tile_sync}, {NULL, NULL}};
     static const luaL_Reg CH_M[] = {
@@ -2002,6 +2250,7 @@ void modlua_ext_open(void) {
         {"push", l_d_push}, {"pop", l_d_pop}, {"translate", l_d_translate}, {"rotate", l_d_rotate}, {"scale", l_d_scale},
         {"color", l_d_color}, {"bind", l_d_bind}, {"enable", l_d_enable}, {"disable", l_d_disable},
         {"depth_mask", l_d_depth_mask}, {"blend_func", l_d_blend_func}, {"line_width", l_d_line_width},
+        {"lightmap", l_d_lightmap}, {"light", l_d_light}, {"blend_func_separate", l_d_blend_func_separate},
         {"draw", l_d_draw}, {"line", l_d_line}, {"box", l_d_box}, {"rect", l_d_rect}, {"text", l_d_text}, {NULL, NULL}};
     static const luaL_Reg CHUNK_M[] = {{"set", l_chunk_set}, {"get", l_chunk_get}, {"fill", l_chunk_fill}, {"biome", l_chunk_biome}, {"height", l_chunk_height}, {NULL, NULL}};
     static const luaL_Reg WORLD_F[] = {{"get_state", l_get_state}, {"set_state", l_set_state}, {"get_property", l_get_property}, {"set_property", l_set_property}, {NULL, NULL}};
@@ -2043,6 +2292,8 @@ void modlua_ext_open(void) {
     sc_table("render"); set_fns(L, RENDER_F); lua_pop(L, 1);
     sc_table("models"); set_fns(L, MODELS_F); lua_pop(L, 1);
     sc_table("core"); set_fns(L, CORE_F); lua_pop(L, 1);
+    sc_table("json"); lua_pushcfunction(L, l_json_decode); lua_setfield(L, -2, "decode");
+    lua_pushcfunction(L, l_json_encode); lua_setfield(L, -2, "encode"); lua_pop(L, 1);
     sc_table("net"); lua_pushcfunction(L, l_net_channel); lua_setfield(L, -2, "channel"); lua_pop(L, 1);
     sc_table("worldgen"); lua_pushcfunction(L, l_worldgen_generator); lua_setfield(L, -2, "generator"); lua_pop(L, 1);
     lua_pushinteger(L, 3);
@@ -2060,6 +2311,7 @@ void modlua_ext_open(void) {
     bh.added = lb_added;
     bh.broken = lb_broken;
     bh.power = lb_power;
+    modlua_ent_open(&bh);   /* [luaent] the third part of the API (mod_lua_ent.c), and its block hooks */
     mods_block_hooks(0, &bh);
     mods_listen(MOD_EV_WORLD_LOAD, MOD_PRIO_HIGHEST, 1, cap_world_listener, NULL);
     mods_listen(MOD_EV_WORLD_SAVE, MOD_PRIO_LOWEST, 1, cap_world_listener, NULL);
@@ -2067,6 +2319,7 @@ void modlua_ext_open(void) {
 }
 
 void modlua_ext_lifecycle(const char *phase) {
+    modlua_ent_lifecycle(phase);   /* [luaent] */
     /* by "ready" the registries are frozen and the mods' blocks have their ids ("init" runs before the blocks are
      * registered): the tiles' blocks are known; tile types with a render draw */
     if (!strcmp(phase, "ready")) {
@@ -2081,17 +2334,34 @@ void modlua_ext_lifecycle(const char *phase) {
 }
 
 void modlua_ext_close(void) {
+    modlua_ent_close();   /* [luaent] */
     g_tile_count = 0;
     g_tile_provider = -1;
     memset(g_tile_of_block, 0, sizeof g_tile_of_block);
     g_dl = NULL;
     g_draw_hooked = 0;
+    for (int p = 0; p < 3; p++) { mods_draw_free(&g_prep[p].list); memset(&g_prep[p], 0, sizeof g_prep[p]); }
     g_render_count[0] = g_render_count[1] = 0;
     g_remote_tiles = 0;
     g_models_hooked = 0;
     g_core_phase = 0;
     for (int i = 0; i < 8; i++) g_cache_name[i] = NULL;
 }
+
+/* ================================================================== [luaent] what mod_lua_ent.c shares of this file */
+int  modlua_run_as(const char *mod, World *w, int nargs, int nres) { return run_as(mod, w, nargs, nres); }
+void modlua_push_nbt(lua_State *ls, const Nbt *t) { push_nbt(ls, t); }
+Nbt *modlua_to_nbt(lua_State *ls, int idx, const char *name) { return to_nbt(ls, idx, name, 0); }
+void modlua_push_props(lua_State *ls, BState s) { push_props(ls, s); }
+BState modlua_with_props(lua_State *ls, BState base, int idx, const char **bad) { return with_props(ls, base, idx, bad); }
+void modlua_push_block_ctx(World *w, int x, int y, int z, BState s) { push_block_ctx(w, x, y, z, s); }
+int  modlua_block_field(const ModBlockDef *d, const char *field) { return block_field(d, field); }
+const char *modlua_tile_def(const char *id) { return tile_def(id); }
+int  modlua_tile_get_obj(World *w, int x, int y, int z) { return tile_get_obj(w, x, y, z); }
+World *modlua_tile_world(lua_State *ls, int idx) { return tile_world(ls, idx); }
+void modlua_tile_pos(lua_State *ls, int idx, int *x, int *y, int *z) { tile_pos(ls, idx, x, y, z); }
+void modlua_push_tile_mt(void) { reg_get(&K_TILE_MT); }
+void modlua_ctx_entity(Entity *e, const char *field) { ctx_entity(e, field); }
 
 #else
 

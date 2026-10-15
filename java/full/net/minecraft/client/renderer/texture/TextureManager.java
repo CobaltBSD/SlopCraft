@@ -13,6 +13,7 @@ public class TextureManager implements ITickable, net.minecraft.client.resources
         if (resource == null) return;
         // as vanilla's: a resource bound for the first time is a SimpleTexture of it from then on (getTexture)
         if (!textures.containsKey(resource) && !resource.equals(TextureMap.LOCATION_BLOCKS_TEXTURE)) textures.put(resource, new SimpleTexture(resource));
+        slopcraft.forge.client.GLTextures.noteBound(resource.toString());
         if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.bind(resource.toString());
         else slopcraft.forge.client.Draw.bind(resource.toString());
     }

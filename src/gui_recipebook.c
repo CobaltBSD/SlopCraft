@@ -2,17 +2,15 @@
  * GuiRecipeOverlay) of Minecraft 1.12.2: the recipe panel that slides out of the survival inventory and the crafting
  * table screen.
  *
- * Recipes are grouped like RecipeBookClient: per tab, recipes that share a "group" in their JSON form one RecipeList
- * (one button that cycles through its recipes every 30 partial ticks), every other recipe is a list of its own.
- * Right-clicking a button with more than one option opens GuiRecipeOverlay, the popup with one small button per
- * recipe (craftable ones first) showing the ingredients at 0.42 scale.
+ * Recipes are grouped like RecipeBookClient: per tab (by the result's creative tab), recipes that share a "group" in
+ * their JSON form one RecipeList (one button that cycles through its recipes every 30 partial ticks), every other
+ * recipe is a list of its own. Right-clicking a button with more than one option opens GuiRecipeOverlay, the popup
+ * with one small button per recipe (craftable ones first) showing the ingredients at 0.42 scale.
  *
- * Deviations from vanilla, all noted in the report:
- *   - the tab a recipe belongs to is derived from its result item (Item.getCreativeTab is not modelled);
- *   - "unlocked" comes from advancements.c (adv_recipe_unlocked) or the ingredients being at hand. The book state
- *     (open, craftable filter, new recipes) is the player's RecipeBookServer in advancements.c, saved in the player
- *     NBT; a new recipe makes its button pulse once when shown, the tab buttons do not pulse;
- *   - placing a recipe is done locally (there is no integrated server to send CPacketPlaceRecipe to). */
+ * The book is the player's RecipeBook (advancements.c: the server's RecipeBookServer, sent over the connection):
+ * what it has unlocked, its open / craftable-filter settings and its new recipes, which make their button - and the
+ * tab they are on - pulse. Placing a recipe is CPacketPlaceRecipe on a server; in single player the grid is filled
+ * (or the ghost shown) here, as the integrated server would. */
 #include "gui_container.h"
 #include "gui_screens.h"
 #include "crafting.h"
@@ -38,28 +36,16 @@ enum { TAB_SEARCH, TAB_BUILDING, TAB_REDSTONE, TAB_EQUIPMENT, TAB_MISC, RB_TAB_C
 static const int TAB_ICON1[RB_TAB_COUNT] = {345, 45, 331, 258, 327};   /* compass, bricks, redstone, iron axe, lava bucket */
 static const int TAB_ICON2[RB_TAB_COUNT] = {0, 0, 0, 283, 260};        /* golden sword, apple (two-icon tabs) */
 
-/* redstone components, by item/block id (CreativeTabs.REDSTONE) */
-static int is_redstone_item(int id) {
-    switch (id) {
-    case 23: case 25: case 27: case 28: case 29: case 33: case 46: case 54: case 55: case 63: case 64: case 69:
-    case 70: case 71: case 72: case 76: case 77: case 84: case 93: case 94: case 96: case 107: case 123: case 131:
-    case 132: case 143: case 146: case 147: case 148: case 149: case 151: case 152: case 154: case 157: case 158:
-    case 167: case 193: case 194: case 195: case 196: case 197: case 218: case 331: case 356: case 404: case 410:
-        return 1;
-    default: return 0;
-    }
-}
-
+/* RecipeBookClient.getItemStackTab: by the result item's creative tab - building blocks, redstone, tools and
+ * combat (both "equipment") have tabs of their own, everything else is "misc" */
 static int recipe_tab_of(int id, int damage) {
     (void)damage;
-    if (is_redstone_item(id)) return TAB_REDSTONE;
-    const Item *it = item_by_id(id);
-    if (it) {
-        if (it->kind == ITEM_TOOL || it->kind == ITEM_ARMOR || it->attack_damage > 0.0f) return TAB_EQUIPMENT;
-        if (it->kind == ITEM_FOOD) return TAB_MISC;
+    switch (gui_item_creative_tab(id)) {
+    case 0: return TAB_BUILDING;      /* CreativeTabs.BUILDING_BLOCKS */
+    case 2: return TAB_REDSTONE;      /* REDSTONE */
+    case 8: case 9: return TAB_EQUIPMENT;   /* TOOLS, COMBAT */
+    default: return TAB_MISC;
     }
-    if (id > 0 && id < 256) return TAB_BUILDING;
-    return TAB_MISC;
 }
 
 /* ---------------------------------------------------------------- RecipeList (RecipeBookClient.RECIPES_BY_TAB) */
@@ -132,8 +118,15 @@ static void build_lists(void) {
 }
 
 /* ---------------------------------------------------------------- recipe book state */
-/* per-recipe state of the lists on the current tab (RecipeList.inBook / canFit / craftable bit sets) */
+/* per-recipe state (RecipeList.inBook / canFit / craftable bit sets). Like vanilla's RecipeList objects these are
+ * shared by every book and only the lists of the tab being shown are brought up to date (updateCollections), so the
+ * other tabs' visibility and pulse go by what they were when last computed */
 enum { RF_IN_BOOK = 1, RF_CAN_FIT = 2, RF_CRAFTABLE = 4 };
+static unsigned char *g_rflags;
+static int g_rflags_cap;
+
+#define RIH_MAX 64
+typedef struct { int key[RIH_MAX], val[RIH_MAX], n; } Rih;   /* RecipeItemHelper.itemToCount */
 
 #define OV_MAX 64
 struct RecipeBook {
@@ -144,56 +137,262 @@ struct RecipeBook {
     TextField search;
     int *list;                 /* indices into g_lists shown for the current tab / search / filter */
     int count, cap;
-    unsigned char *flags;      /* RF_* per recipe index (crafting_recipe_count entries) */
-    int flags_cap;
     int hovered;               /* index into list, or -1 */
     int ghost;                 /* recipe index of the ghost recipe, or -1 */
     int dirty;
     float time;                /* GuiButtonRecipe.time (all buttons advance together) */
     float anim[RB_PER_PAGE];   /* GuiButtonRecipe.animationTime of the buttons of the current page */
+    /* GuiButtonRecipeTab: visible, y, stateTriggered (drawn selected) and animationTime of each tab */
+    int tab_visible[RB_TAB_COUNT], tab_y[RB_TAB_COUNT], tab_triggered[RB_TAB_COUNT];
+    float tab_anim[RB_TAB_COUNT];
+    int init_pending;          /* initVisuals is due (the screen was laid out or the book toggled) */
+    int recipes_updated;       /* recipesUpdated is due (the recipe book changed) */
+    Rih stacked;               /* stackedContents: refilled when the inventory changes or a grid slot is clicked */
+    int refill;
+    uint32_t inv_sig;
     /* GuiRecipeOverlay */
     int ov_visible, ov_x, ov_y, ov_list, ov_n, ov_craftable_n;
     int ov_recipes[OV_MAX];
     float ov_time;
+    int screen_w, screen_h;    /* GuiRecipeBook.width / height: the screen it was laid out in */
 };
 
-/* ---- ItemStack availability (RecipeItemHelper) ---- */
-#define RB_MAX_ITEMS 64
-typedef struct { int id, damage, count; } Have;
-typedef struct { Have h[RB_MAX_ITEMS]; int n; } Contents;
-
-static void contents_add(Contents *c, const ItemStack *st) {
-    if (stack_empty(st)) return;
-    for (int i = 0; i < c->n; i++)
-        if (c->h[i].id == st->id && c->h[i].damage == st->damage) { c->h[i].count += st->count; return; }
-    if (c->n < RB_MAX_ITEMS) { c->h[c->n].id = st->id; c->h[c->n].damage = st->damage; c->h[c->n].count = st->count; c->n++; }
+/* ---- RecipeItemHelper ----
+ * The stacks at hand as packed item -> count (Item id << 16 | metadata when the item has subtypes), and
+ * RecipePicker: a recipe's ingredients matched to them as a bipartite matching, by augmenting paths over a bit set,
+ * written as vanilla writes it. That includes how tryPick gives back what it took: when it is not asked for the
+ * stacks, a shaped recipe's empty cells are counted as ingredients there, so the later ingredients' bits are read at
+ * shifted places and some counts come back larger than they were - the same helper then believes in more items, as
+ * vanilla's does, for as long as it is kept. */
+static int rih_get(const Rih *h, int k) {
+    for (int i = 0; i < h->n; i++) if (h->key[i] == k) return h->val[i];
+    return 0;
 }
 
-static void contents_fill(Contents *c, Player *p, CraftState *craft) {
-    memset(c, 0, sizeof *c);
-    for (int i = 0; i < INV_MAIN; i++) contents_add(c, &p->main[i]);
-    contents_add(c, &p->offhand);
-    if (craft) for (int i = 0; i < craft->w * craft->h; i++) contents_add(c, &craft->grid[i]);
+static void rih_put(Rih *h, int k, int v) {
+    for (int i = 0; i < h->n; i++) if (h->key[i] == k) { h->val[i] = v; return; }
+    if (h->n < RIH_MAX) { h->key[h->n] = k; h->val[h->n] = v; h->n++; }
 }
 
-/* takes one item matching any option of ingredient `slot`; returns the id taken or 0 */
-static int contents_take(Contents *c, int recipe, int slot) {
-    ItemStack opt;
-    int options = crafting_recipe_ingredient(recipe, slot, 0, &opt);
-    stack_free(&opt);
-    for (int o = 0; o < options; o++) {
-        crafting_recipe_ingredient(recipe, slot, o, &opt);
-        for (int i = 0; i < c->n; i++) {
-            if (c->h[i].count <= 0 || c->h[i].id != opt.id) continue;
-            if (opt.damage != 0 && c->h[i].damage != opt.damage) continue;
-            c->h[i].count--;
-            int id = c->h[i].id;
-            stack_free(&opt);
-            return id;
+static int rih_pack(const ItemStack *st) {   /* RecipeItemHelper.pack */
+    const Item *it = item_by_id(st->id);
+    int meta = it && it->cls->has_subtypes(it) ? st->damage : 0;
+    return st->id << 16 | (meta & 0xFFFF);
+}
+
+static int stack_damaged(const ItemStack *st) {   /* ItemStack.isItemDamaged */
+    const Item *it = item_by_id(st->id);
+    return it && it->max_damage > 0 && !(st->tag && nbt_int(st->tag, "Unbreakable", 0)) && st->damage > 0;
+}
+
+static int stack_enchanted(const ItemStack *st) {   /* ItemStack.isItemEnchanted */
+    const Nbt *l = st->tag ? nbt_get(st->tag, "ench") : NULL;
+    return l && l->type == TAG_LIST && l->count > 0;
+}
+
+static int stack_named(const ItemStack *st) {   /* ItemStack.hasDisplayName */
+    const Nbt *d = st->tag ? nbt_get(st->tag, "display") : NULL;
+    return d && nbt_get(d, "Name") != NULL;
+}
+
+static void rih_account(Rih *h, const ItemStack *st) {   /* accountStack */
+    if (stack_empty(st) || stack_damaged(st) || stack_enchanted(st) || stack_named(st)) return;
+    int k = rih_pack(st);
+    rih_put(h, k, rih_get(h, k) + st->count);
+}
+
+/* InventoryPlayer.fillStackedContents(helper, false): the main inventory, then InventoryCrafting's */
+static void rih_fill(Rih *h, Player *p, CraftState *craft) {
+    h->n = 0;
+    for (int i = 0; i < INV_MAIN; i++) rih_account(h, &p->main[i]);
+    if (craft) for (int i = 0; i < craft->w * craft->h; i++) rih_account(h, &craft->grid[i]);
+}
+
+#define PK_ING 9
+#define PK_OPTS 128
+#define PK_POSS 256
+typedef struct {
+    Rih *h;
+    int recipe, slots;                 /* recipe.getIngredients().size() */
+    int empty[PK_ING];                 /* Ingredient.EMPTY cells */
+    int ic;                            /* ingredientCount: the others */
+    int ing_n[PK_ING], ing[PK_ING][PK_OPTS];   /* getValidItemStacksPacked of each, sorted */
+    int pc, poss[PK_POSS];             /* possessedIngredientStacks */
+    unsigned char *data;               /* the BitSet, a byte a bit; reads past what vanilla allocated are 0 */
+    int data_n;
+    int path[2 * (PK_ING + PK_POSS) + 2], path_n;
+} Picker;
+
+static int int_cmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return x < y ? -1 : x > y; }
+
+static int packed_contains(const int *list, int n, int v) {
+    for (int i = 0; i < n; i++) if (list[i] == v) return 1;
+    return 0;
+}
+
+static int pk_index(const Picker *k, int item_side, int n, int n2) {   /* getIndex */
+    int n3 = item_side ? n * k->ic + n2 : n2 * k->ic + n;
+    return k->ic + k->pc + k->ic + 2 * n3;
+}
+static int pk_get(const Picker *k, int i) { return i >= 0 && i < k->data_n ? k->data[i] : 0; }
+static void pk_set(Picker *k, int i, int v) { if (i >= 0 && i < k->data_n) k->data[i] = (unsigned char)v; }
+static int pk_satisfied(const Picker *k, int n) { return pk_get(k, k->ic + k->pc + n); }
+static int pk_connection(const Picker *k, int bl, int n, int n2) { return pk_get(k, pk_index(k, bl, n, n2)); }
+static int pk_residual(const Picker *k, int bl, int n, int n2) { return bl != pk_get(k, 1 + pk_index(k, bl, n, n2)); }
+static void pk_toggle_residual(Picker *k, int bl, int n, int n2) { int i = 1 + pk_index(k, bl, n, n2); pk_set(k, i, !pk_get(k, i)); }
+static int pk_visited_index(const Picker *k, int bl, int n) { return (bl ? 0 : k->ic) + n; }
+static void pk_visit(Picker *k, int bl, int n) { pk_set(k, pk_visited_index(k, bl, n), 1); k->path[k->path_n++] = n; }
+
+static void pk_init(Picker *k, Rih *h, int recipe) {
+    memset(k, 0, sizeof *k);
+    k->h = h;
+    k->recipe = recipe;
+    k->slots = crafting_recipe_ingredient_count(recipe);
+    if (k->slots > PK_ING) k->slots = PK_ING;
+    int all[PK_ING * PK_OPTS], all_n = 0;
+    for (int s = 0; s < k->slots; s++) {
+        int options = crafting_recipe_ingredient(recipe, s, 0, NULL);
+        if (options <= 0) { k->empty[s] = 1; continue; }
+        int *list = k->ing[k->ic], n = 0;
+        for (int o = 0; o < options && n < PK_OPTS; o++) {
+            ItemStack st;
+            crafting_recipe_ingredient(recipe, s, o, &st);
+            const Item *it = item_by_id(st.id);
+            if (crafting_recipe_ingredient_wildcard(recipe, s, o) && it && it->cls->has_subtypes(it)) {
+                int subs[64];
+                int m = gui_item_sub_damages(st.id, subs, 64);
+                for (int q = 0; q < m && n < PK_OPTS; q++) list[n++] = st.id << 16 | (subs[q] & 0xFFFF);
+            } else {
+                list[n++] = rih_pack(&st);
+            }
+            stack_free(&st);
         }
-        stack_free(&opt);
+        qsort(list, (size_t)n, sizeof(int), int_cmp);
+        k->ing_n[k->ic] = n;
+        for (int q = 0; q < n; q++) all[all_n++] = list[q];
+        k->ic++;
+    }
+    /* getUniqueAvailIngredientItems: the distinct packed items any ingredient takes, ascending, that are at hand */
+    qsort(all, (size_t)all_n, sizeof(int), int_cmp);
+    for (int q = 0; q < all_n; q++) {
+        if (q > 0 && all[q] == all[q - 1]) continue;
+        if (rih_get(h, all[q]) > 0 && k->pc < PK_POSS) k->poss[k->pc++] = all[q];
+    }
+    k->data_n = k->ic + k->pc + k->ic + 2 * (k->ic * k->pc + PK_ING) + 2;
+    k->data = xcalloc((size_t)k->data_n, 1);
+    for (int i = 0; i < k->ic; i++)
+        for (int j = 0; j < k->pc; j++)
+            if (packed_contains(k->ing[i], k->ing_n[i], k->poss[j])) pk_set(k, pk_index(k, 1, j, i), 1);
+}
+
+static void pk_free(Picker *k) { free(k->data); k->data = NULL; }
+
+static int pk_dfs(Picker *k, int n) {
+    int n2 = k->pc;
+    for (int i = 0; i < n2; i++) {
+        if (rih_get(k->h, k->poss[i]) < n) continue;
+        pk_visit(k, 0, i);
+        while (k->path_n > 0) {
+            int n4 = k->path_n;
+            int bl = (n4 & 1) == 1;
+            int n5 = k->path[n4 - 1];
+            if (!bl && !pk_satisfied(k, n5)) break;
+            int n6 = bl ? k->ic : n2;
+            for (int n3 = 0; n3 < n6; n3++) {
+                if (pk_get(k, pk_visited_index(k, bl, n3)) || !pk_connection(k, bl, n5, n3) || !pk_residual(k, bl, n5, n3)) continue;
+                pk_visit(k, bl, n3);
+                break;
+            }
+            if (k->path_n != n4) continue;
+            k->path_n--;
+        }
+        if (k->path_n > 0) return 1;
     }
     return 0;
+}
+
+/* RecipePicker.tryPick: whether n of the recipe can be made; out (when given) the packed stack per recipe cell */
+static int pk_try_pick(Picker *k, int n, int *out, int *out_n) {
+    if (n <= 0) return 1;
+    int picked = 0;
+    while (pk_dfs(k, n)) {
+        int t = k->poss[k->path[0]];   /* tryTake */
+        int have = rih_get(k->h, t);
+        if (have >= n) rih_put(k->h, t, have - n);
+        int last = k->path_n - 1;
+        pk_set(k, k->ic + k->pc + k->path[last], 1);   /* setSatisfied */
+        for (int i = 0; i < last; i++) pk_toggle_residual(k, (i & 1) == 0, k->path[i], k->path[i + 1]);
+        k->path_n = 0;
+        memset(k->data, 0, (size_t)(k->ic + k->pc));
+        picked++;
+    }
+    int ok = picked == k->ic;
+    int fill = ok && out;
+    if (fill) *out_n = 0;
+    memset(k->data, 0, (size_t)(k->ic + k->pc + k->ic));
+    int j6 = 0;
+    for (int i = 0; i < k->slots; i++) {
+        if (fill && k->empty[i]) { if (*out_n < PK_ING * 2) out[(*out_n)++] = 0; continue; }
+        for (int j = 0; j < k->pc; j++) {
+            if (!pk_residual(k, 0, j6, j)) continue;
+            pk_toggle_residual(k, 1, j, j6);
+            rih_put(k->h, k->poss[j], rih_get(k->h, k->poss[j]) + n);   /* increment */
+            if (fill && *out_n < PK_ING * 2) out[(*out_n)++] = k->poss[j];
+        }
+        j6++;
+    }
+    return ok;
+}
+
+static int pk_min_ingredient_count(const Picker *k) {
+    int n = 0x7FFFFFFF;
+    for (int i = 0; i < k->ic; i++) {
+        int n2 = 0;
+        for (int q = 0; q < k->ing_n[i]; q++) { int c = rih_get(k->h, k->ing[i][q]); if (c > n2) n2 = c; }
+        if (n > 0) n = n < n2 ? n : n2;
+    }
+    return n;
+}
+
+/* RecipeItemHelper.canCraft(recipe, out, n) */
+static int rih_can_craft(Rih *h, int recipe, int n, int *out, int *out_n) {
+    Picker k;
+    pk_init(&k, h, recipe);
+    int r = pk_try_pick(&k, n, out, out_n);
+    pk_free(&k);
+    return r;
+}
+
+/* RecipeItemHelper.getBiggestCraftableStack(recipe, null): RecipePicker.tryPickAll's binary search */
+static int rih_biggest_craftable(Rih *h, int recipe) {
+    Picker k;
+    pk_init(&k, h, recipe);
+    int mid = 0;
+    if (k.ic > 0) {
+        int lo = 0, hi = pk_min_ingredient_count(&k) + 1;
+        for (;;) {
+            mid = (lo + hi) / 2;
+            if (pk_try_pick(&k, mid, NULL, NULL)) {
+                if (hi - lo <= 1) break;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    pk_free(&k);
+    return mid;
+}
+
+/* the inventory as GuiRecipeBook's stackedContents last saw it (InventoryPlayer.getTimesChanged stands for it) */
+static uint32_t inventory_signature(const Player *p) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < INV_MAIN; i++) {
+        const ItemStack *s = &p->main[i];
+        uint32_t v[4] = {(uint32_t)s->id, (uint32_t)s->damage, (uint32_t)s->count, (uint32_t)(uintptr_t)s->tag};
+        for (int q = 0; q < 4; q++) { h ^= v[q]; h *= 16777619u; }
+    }
+    return h;
 }
 
 /* IRecipe.canFit(gridWidth, gridHeight) */
@@ -204,21 +403,6 @@ static int recipe_fits(int recipe, CraftState *craft) {
     int gw, gh;
     if (crafting_recipe_shape(recipe, &gw, &gh)) return gw <= craft->w && gh <= craft->h;
     return n <= craft->w * craft->h;
-}
-
-/* RecipeItemHelper.canCraft */
-static int recipe_has_ingredients(int recipe, Player *p, CraftState *craft) {
-    Contents c;
-    contents_fill(&c, p, craft);
-    int n = crafting_recipe_ingredient_count(recipe);
-    if (n <= 0) return 0;
-    for (int i = 0; i < n; i++) {
-        ItemStack probe;
-        if (!crafting_recipe_ingredient(recipe, i, 0, &probe)) { stack_free(&probe); continue; }  /* empty slot */
-        stack_free(&probe);
-        if (!contents_take(&c, recipe, i)) return 0;
-    }
-    return 1;
 }
 
 /* "recipes/stick.json" -> "minecraft:stick" (the name advancements.c records) */
@@ -239,7 +423,7 @@ static void str_lower_copy(const char *in, char *out, size_t n) {
     out[i] = 0;
 }
 
-static int rl_flags(const RecipeBook *rb, int recipe) { return recipe < rb->flags_cap ? rb->flags[recipe] : 0; }
+static int rl_flags(const RecipeBook *rb, int recipe) { (void)rb; return recipe < g_rflags_cap ? g_rflags[recipe] : 0; }
 
 /* RecipeList.getRecipes(onlyCraftable): in the book and craftable (or at least fitting) */
 static int rl_count_recipes(const RecipeBook *rb, const RList *l, int only_craftable) {
@@ -320,27 +504,32 @@ static void rb_update(RecipeBook *rb, Game *g) {
     rb->count = 0;
     rb->dirty = 0;
     if (!g->player) return;
+    if (rb->refill) {   /* updateStackedContents */
+        rb->refill = 0;
+        rih_fill(&rb->stacked, g->player, rb->craft);
+        rb->inv_sig = inventory_signature(g->player);
+    }
     build_lists();
     int total = crafting_recipe_count();
-    if (rb->flags_cap < total) {
-        rb->flags = xrealloc(rb->flags, (size_t)total);
-        rb->flags_cap = total;
+    if (g_rflags_cap < total) {
+        g_rflags = xrealloc(g_rflags, (size_t)total);
+        memset(g_rflags + g_rflags_cap, 0, (size_t)(total - g_rflags_cap));
+        g_rflags_cap = total;
     }
-    memset(rb->flags, 0, (size_t)rb->flags_cap);
     char needle[64];
     str_lower_copy(rb->search.text, needle, sizeof needle);
     for (int k = 0; k < g_list_count; k++) {
         RList *l = &g_lists[k];
         if (rb->tab != TAB_SEARCH && l->tab != rb->tab) continue;
-        /* RecipeList.updateKnownRecipes + canCraft */
+        /* RecipeList.updateKnownRecipes + canCraft: craftable asks stackedContents only for a fitting recipe */
         for (int i = 0; i < l->n; i++) {
             int r = l->recipes[i];
             char reg[192];
             recipe_registry_name(r, reg, sizeof reg);
-            int have = recipe_has_ingredients(r, g->player, rb->craft);
-            int in_book = adv_recipe_unlocked(reg) || have;
+            int in_book = adv_recipe_unlocked(reg);   /* RecipeBook.isUnlocked */
             int fit = in_book && recipe_fits(r, rb->craft);
-            rb->flags[r] = (unsigned char)((in_book ? RF_IN_BOOK : 0) | (fit ? RF_CAN_FIT : 0) | (fit && have ? RF_CRAFTABLE : 0));
+            int craftable = fit && rih_can_craft(&rb->stacked, r, 1, NULL, NULL);
+            g_rflags[r] = (unsigned char)((in_book ? RF_IN_BOOK : 0) | (fit ? RF_CAN_FIT : 0) | (craftable ? RF_CRAFTABLE : 0));
         }
         if (!rl_any(rb, l, RF_IN_BOOK) || !rl_any(rb, l, RF_CAN_FIT)) continue;
         if (needle[0]) {   /* SearchTreeManager.RECIPES: any recipe output of the list matches */
@@ -365,6 +554,63 @@ static void rb_update(RecipeBook *rb, Game *g) {
     rb_init_page_buttons(rb);
 }
 
+/* GuiRecipeBook.updateTabs: the search tab and every tab with a list in the book that fits the grid
+ * (GuiButtonRecipeTab.updateVisibility), one under the other; a shown tab holding a new recipe among
+ * getRecipes(filtering) pulses (startAnimation) */
+static void rb_update_tabs(RecipeBook *rb) {
+    build_lists();
+    int row = 0;
+    for (int t = 0; t < RB_TAB_COUNT; t++) {
+        int visible = t == TAB_SEARCH;
+        for (int k = 0; k < g_list_count && !visible; k++) {
+            const RList *l = &g_lists[k];
+            if (l->tab != t) continue;
+            int in_book = 0, fit = 0;
+            for (int i = 0; i < l->n; i++) {
+                char reg[192];
+                recipe_registry_name(l->recipes[i], reg, sizeof reg);
+                if (adv_recipe_unlocked(reg)) in_book = 1;                    /* isNotEmpty */
+                if (rl_flags(rb, l->recipes[i]) & RF_CAN_FIT) fit = 1;        /* containsValidRecipes */
+            }
+            visible = in_book && fit;
+        }
+        rb->tab_visible[t] = visible;
+        if (!visible) continue;
+        rb->tab_y[t] = rb->y + 3 + 27 * row++;
+        if (t == TAB_SEARCH) continue;
+        int want = rb->filtering ? RF_CRAFTABLE : RF_CAN_FIT;
+        for (int k = 0; k < g_list_count; k++) {
+            const RList *l = &g_lists[k];
+            if (l->tab != t) continue;
+            int found = 0;
+            for (int i = 0; i < l->n && !found; i++) {
+                if (!(rl_flags(rb, l->recipes[i]) & want)) continue;
+                char reg[192];
+                recipe_registry_name(l->recipes[i], reg, sizeof reg);
+                found = adv_recipe_is_new(reg);
+            }
+            if (found) { rb->tab_anim[t] = 15.0f; break; }
+        }
+    }
+}
+
+/* the deferred initVisuals (updateCollections, then updateTabs) and recipesUpdated (updateTabs, then
+ * updateCollections when shown) */
+static void rb_refresh(RecipeBook *rb, Game *g) {
+    if (rb->recipes_updated) {
+        rb->recipes_updated = 0;
+        rb_update_tabs(rb);
+        if (rb->visible) rb->dirty = 1;
+    }
+    if (!rb->visible) return;
+    if (rb->init_pending) {
+        rb->init_pending = 0;
+        rb_update(rb, g);
+        rb_update_tabs(rb);
+    }
+    if (rb->dirty) rb_update(rb, g);
+}
+
 /* ---------------------------------------------------------------- lifecycle */
 /* the book of the open crafting screen (at most one exists): SPacketPlaceGhostRecipe goes to it */
 static RecipeBook *g_live_book;
@@ -376,6 +622,7 @@ RecipeBook *recipe_book_create(CraftState *craft) {
     rb->ghost = -1;
     rb->hovered = -1;
     rb->dirty = 1;
+    rb->tab_triggered[TAB_SEARCH] = 1;
     rb->visible = adv_recipe_book_gui_open();       /* GuiRecipeBook.isVisible = RecipeBook.isGuiOpen */
     rb->filtering = adv_recipe_book_filtering();
     crafting_init();
@@ -386,44 +633,79 @@ void recipe_book_free(RecipeBook *rb) {
     if (!rb) return;
     if (g_live_book == rb) g_live_book = NULL;
     free(rb->list);
-    free(rb->flags);
     free(rb);
 }
 
+/* IRecipeShownListener.recipesUpdated: the player's recipe book changed (advancements.c) */
+void recipe_book_recipes_updated(void) {
+    if (g_live_book) g_live_book->recipes_updated = 1;
+}
+
 int recipe_book_visible(const RecipeBook *rb) { return rb && rb->visible; }
+
+/* The open screen's book as GuiRecipeBook's fields hold it - isVisible, xOffset, width, height - and its tab count:
+ * what a mod reads of IRecipeShownListener.getRecipeGui() (JEI keeps its item list clear of the panel and its
+ * tabs). 0 when no screen has a book. */
+int recipe_book_state(int out[5]) {
+    const RecipeBook *rb = g_live_book;
+    if (!rb) return 0;
+    out[0] = rb->visible;
+    out[1] = rb->narrow ? 0 : 86;
+    out[2] = rb->screen_w;
+    out[3] = rb->screen_h;
+    out[4] = RB_TAB_COUNT;
+    return 1;
+}
 int recipe_book_narrow(const RecipeBook *rb) { return rb && rb->narrow; }
 
 int recipe_book_layout(RecipeBook *rb, ContainerScreen *cs, Game *g, int screen_w, int screen_h) {
     rb->narrow = screen_w < 379;
+    rb->screen_w = screen_w;
+    rb->screen_h = screen_h;
     int x_offset = rb->narrow ? 0 : 86;
     rb->x = (screen_w - RB_W) / 2 - x_offset;
     rb->y = (screen_h - RB_H) / 2;
     textfield_init(&rb->search, rb->x + 25, rb->y + 14, 80, FONT_HEIGHT + 5, 50);
     rb->search.bordered = 0;
     rb->dirty = 1;
+    rb->init_pending = 1;
+    rb->refill = 1;
     rb->ov_visible = 0;
+    /* func_194303_a: the search tab becomes the current one again (the tab that was current stays drawn selected,
+     * as vanilla does not reset its stateTriggered) */
+    rb->tab = TAB_SEARCH;
+    rb->tab_triggered[TAB_SEARCH] = 1;
+    rb->page = 0;
     (void)cs; (void)g;
     /* GuiRecipeBook.updateScreenPosition */
     return rb->visible && !rb->narrow ? 177 + (screen_w - cs->xsize - 200) / 2 : (screen_w - cs->xsize) / 2;
 }
 
+/* GuiInventory / GuiCrafting's recipe button: initVisuals, toggleVisibility, the window moves; the current tab stays */
 void recipe_book_toggle(RecipeBook *rb, ContainerScreen *cs, Game *g) {
     rb->visible = !rb->visible;
     if (!rb->visible) { rb->ghost = -1; rb->ov_visible = 0; }
     rb_send_settings(rb);
+    int tab = rb->tab, page = rb->page, triggered[RB_TAB_COUNT];
+    memcpy(triggered, rb->tab_triggered, sizeof triggered);
     cs->left = recipe_book_layout(rb, cs, g, g->scaled_width, g->scaled_height);
+    rb->tab = tab;
+    rb->page = page;
+    memcpy(rb->tab_triggered, triggered, sizeof triggered);
     cs->top = (g->scaled_height - cs->ysize) / 2;
 }
 
 void recipe_book_slot_clicked(RecipeBook *rb, int slot) {
-    if (rb && slot <= 9) { rb->ghost = -1; rb->dirty = 1; }
+    if (rb && slot <= 9) { rb->ghost = -1; rb->refill = 1; rb->dirty = 1; }
 }
 
 void recipe_book_tick(RecipeBook *rb, ContainerScreen *cs, Game *g) {
     (void)cs;
+    rb_refresh(rb, g);
     if (!rb->visible) return;
+    /* GuiRecipeBook.tick: the inventory changed - stackedContents again, then updateCollections */
+    if (g->player && inventory_signature(g->player) != rb->inv_sig) { rb->refill = 1; rb_update(rb, g); }
     textfield_tick(&rb->search);
-    if (rb->dirty) rb_update(rb, g);
 }
 
 /* ---------------------------------------------------------------- drawing */
@@ -434,7 +716,7 @@ static void rb_button_pos(RecipeBook *rb, int i, int *x, int *y) {
 
 static void rb_tab_pos(RecipeBook *rb, int t, int *x, int *y) {
     *x = rb->x - 30;
-    *y = rb->y + 3 + 27 * t;
+    *y = rb->tab_y[t];
 }
 
 static void rb_toggle_pos(RecipeBook *rb, int *x, int *y) { *x = rb->x + 110; *y = rb->y + 12; }
@@ -454,16 +736,26 @@ static int button_recipe(RecipeBook *rb, const RList *l, int *ordered_n) {
 
 void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int my) {
     (void)cs;
+    rb_refresh(rb, g);
     if (!rb->visible) return;
-    if (rb->dirty) rb_update(rb, g);
     glColor4f(1, 1, 1, 1);
     tex_bind(RB_TEX);
     gui_draw_tex(rb->x, rb->y, 1, 1, RB_W, RB_H);
-    /* tabs (GuiButtonRecipeTab: 35x27 at u 153 / 188, v 2) */
+    /* tabs (GuiButtonRecipeTab.drawButton: 35x27 at u 153, or 188 two to the left when selected, v 2; a pulsing
+     * tab is stretched vertically by 1 + 0.1 sin(animationTime / 15 pi) about (x + 8, y + 12)) */
     for (int t = 0; t < RB_TAB_COUNT; t++) {
+        if (!rb->tab_visible[t]) continue;
         int tx, ty;
         rb_tab_pos(rb, t, &tx, &ty);
-        int selected = t == rb->tab;
+        int selected = rb->tab_triggered[t];
+        int pulse = rb->tab_anim[t] > 0.0f;
+        if (pulse) {
+            float f = 1.0f + 0.1f * (float)sin(rb->tab_anim[t] / 15.0f * (float)M_PI);
+            glPushMatrix();
+            glTranslatef((float)(tx + 8), (float)(ty + 12), 0.0f);
+            glScalef(1.0f, f, 1.0f);
+            glTranslatef((float)-(tx + 8), (float)-(ty + 12), 0.0f);
+        }
         tex_bind(RB_TEX);
         glColor4f(1, 1, 1, 1);
         gui_draw_tex(selected ? tx - 2 : tx, ty, 153 + (selected ? 35 : 0), 2, 35, 27);
@@ -477,6 +769,10 @@ void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int 
             ItemStack a = stack_make(TAB_ICON1[t], 1, 0);
             gui_draw_item(&a, tx + 9, ty + 5);
             stack_free(&a);
+        }
+        if (pulse) {
+            glPopMatrix();
+            rb->tab_anim[t] -= g->tick_length;
         }
     }
     /* "show craftable only" toggle (GuiButtonToggle 26x16 at u 152/180, v 41/59) */
@@ -493,7 +789,7 @@ void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int 
         font_draw(num, (float)(rb->x - font_width(num) / 2 + 73), (float)(rb->y + 141), 0xFFFFFF);
     }
     /* recipe buttons (GuiButtonRecipe.drawButton); time stands still while ctrl is held */
-    if (!plat_key_down(KEY_LCONTROL) && !plat_key_down(KEY_RCONTROL)) rb->time += g->partial;
+    if (!plat_key_down(KEY_LCONTROL) && !plat_key_down(KEY_RCONTROL)) rb->time += g->tick_length;   /* drawButton's partialTicks */
     rb->hovered = -1;
     int base = rb->page * RB_PER_PAGE;
     for (int i = 0; i < RB_PER_PAGE; i++) {
@@ -514,7 +810,7 @@ void recipe_book_draw(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx, int 
             glTranslatef((float)(x + 8), (float)(y + 12), 0.0f);
             glScalef(f2, f2, 1.0f);
             glTranslatef((float)-(x + 8), (float)-(y + 12), 0.0f);
-            rb->anim[i] -= g->partial;
+            rb->anim[i] -= g->tick_length;
         }
         gui_draw_tex(x, y, u, v, 25, 25);
         int n;
@@ -719,79 +1015,163 @@ int recipe_book_button_hit(int x, int y, int mx, int my) { return hit(x, y, 20, 
 
 /* ---------------------------------------------------------------- placing a recipe
  * ContainerPlayer/ContainerWorkbench + RecipeItemHelper on the server; done locally here. */
-static ItemStack *find_in_inventory(Player *p, const ItemStack *want) {
-    for (int i = 0; i < INV_MAIN; i++) {
-        ItemStack *s = &p->main[i];
-        if (stack_empty(s) || s->id != want->id) continue;
-        if (want->damage != 0 && s->damage != want->damage) continue;
-        return s;
-    }
-    return NULL;
+/* InventoryPlayer.storeItemStack: the selected slot, the off hand (40), then the main inventory - a stack that
+ * canMergeStacks below both limits; else getFirstEmptyStack; -1 for none */
+static int inv_slot_for_return(Player *p, const ItemStack *st) {
+    #define CAN_MERGE(s) (!stack_empty(s) && stack_can_merge((s), st) && (s)->count < stack_max_size(s) && (s)->count < 64)
+    if (CAN_MERGE(&p->main[p->current_item])) return p->current_item;
+    if (CAN_MERGE(&p->offhand)) return 40;
+    for (int i = 0; i < INV_MAIN; i++) if (CAN_MERGE(&p->main[i])) return i;
+    #undef CAN_MERGE
+    for (int i = 0; i < INV_MAIN; i++) if (stack_empty(&p->main[i])) return i;
+    return -1;
 }
 
-/* GuiRecipeBook.placeRecipe / ServerRecipePlacer: empties the grid back into the inventory and lays the recipe
- * out in it, `all` repeating it as often as the inventory allows (capped at a stack).  Returns the number of
- * ingredient slots it could fill, so the server can tell "nothing to place" from a real layout. */
-int recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all) {
-    if (!p || !cst) return 0;
-    int placed = 0;
-    craft_return_grid(cst, p);        /* Container.clearContainer */
-    int gw, gh;
-    int shaped = crafting_recipe_shape(recipe, &gw, &gh);
-    int n = crafting_recipe_ingredient_count(recipe);
-    int repeat = 1;
-    if (all) {
-        /* how many times the recipe fits, capped at a stack */
-        repeat = 64;
-        for (int i = 0; i < n; i++) {
-            ItemStack want;
-            if (!crafting_recipe_ingredient(recipe, i, 0, &want)) { stack_free(&want); continue; }
-            int total = 0;
-            for (int k = 0; k < INV_MAIN; k++)
-                if (!stack_empty(&p->main[k]) && p->main[k].id == want.id &&
-                    (want.damage == 0 || p->main[k].damage == want.damage)) total += p->main[k].count;
-            stack_free(&want);
-            if (total < repeat) repeat = total;
-        }
-        if (repeat < 1) repeat = 1;
+/* InventoryPlayer.add(slot, one item): addResource into that slot; with no slot, storePartialItemStack finds none
+ * either (the grid was checked first), and the item is gone, as it is in vanilla in creative mode */
+static void inv_add_one(Player *p, int slot, const ItemStack *one) {
+    if (slot < 0) return;
+    ItemStack *dst = slot == 40 ? &p->offhand : &p->main[slot];
+    if (stack_damaged(one)) {   /* a damaged item takes the slot whole */
+        stack_free(dst);
+        *dst = stack_copy(one);
+        dst->animations_to_go = 5;
+        return;
     }
-    for (int r = 0; r < repeat; r++) {
-        for (int i = 0; i < n; i++) {
-            int slot;
-            if (shaped) {
-                int col = i % gw, row = i / gw;
-                if (col >= cst->w || row >= cst->h) continue;
-                slot = row * cst->w + col;
-            } else {
-                slot = i;
-            }
-            if (slot >= cst->w * cst->h) continue;
-            int options = crafting_recipe_ingredient(recipe, i, 0, NULL);
-            ItemStack *src = NULL, want = stack_make(0, 0, 0);
-            for (int o = 0; o < options && !src; o++) {
-                stack_free(&want);
-                crafting_recipe_ingredient(recipe, i, o, &want);
-                src = find_in_inventory(p, &want);
-            }
-            if (!src) { stack_free(&want); continue; }
-            ItemStack *dst = &cst->grid[slot];
-            if (!stack_empty(dst) && (dst->id != src->id || dst->damage != src->damage)) { stack_free(&want); continue; }
-            if (!stack_empty(dst) && dst->count >= stack_max_size(dst)) { stack_free(&want); continue; }
-            if (stack_empty(dst)) st_set(dst, stack_make(src->id, 1, src->damage));
-            else dst->count++;
-            src->count--;
-            st_normalize(src);
-            stack_free(&want);
-            placed++;
+    if (stack_empty(dst)) { stack_free(dst); *dst = stack_copy(one); dst->count = 0; }
+    if (dst->count < stack_max_size(dst) && dst->count < 64) { dst->count++; dst->animations_to_go = 5; }
+}
+
+/* func_194326_a: the grid back into the inventory an item at a time, then the grid and result cleared */
+static void grid_return(Player *p, CraftState *cst) {
+    for (int i = 0; i < cst->w * cst->h; i++) {
+        ItemStack *g = &cst->grid[i];
+        while (!stack_empty(g)) {
+            ItemStack one = stack_copy(g);
+            one.count = 1;
+            inv_add_one(p, inv_slot_for_return(p, g), &one);
+            stack_free(&one);
+            g->count--;   /* decrStackSize(i, 1) */
         }
+        stack_free(g);
+        memset(g, 0, sizeof *g);
+    }
+    stack_free(&cst->result);
+    memset(&cst->result, 0, sizeof cst->result);
+}
+
+/* func_194328_c: every stack in the grid has somewhere to go */
+static int grid_can_return(Player *p, CraftState *cst) {
+    for (int i = 0; i < cst->w * cst->h; i++)
+        if (!stack_empty(&cst->grid[i]) && inv_slot_for_return(p, &cst->grid[i]) < 0) return 0;
+    return 1;
+}
+
+/* InventoryPlayer.findSlotMatchingUnusedItem: stackEqualExact (same item, metadata when it has subtypes, same tag)
+ * and neither damaged, enchanted nor named */
+static int inv_find_unused(Player *p, const ItemStack *want) {
+    const Item *it = item_by_id(want->id);
+    int sub = it && it->cls->has_subtypes(it);
+    for (int i = 0; i < INV_MAIN; i++) {
+        const ItemStack *s = &p->main[i];
+        if (stack_empty(s) || s->id != want->id || (sub && s->damage != want->damage) || !stack_tags_equal(want, s)) continue;
+        if (stack_damaged(s) || stack_enchanted(s) || stack_named(s)) continue;
+        return i;
+    }
+    return -1;
+}
+
+/* func_194325_a: one of the stack from the inventory into the grid cell (added to whatever is there) */
+static void grid_take_one(Player *p, ItemStack *cell, const ItemStack *want) {
+    int n = inv_find_unused(p, want);
+    if (n < 0) return;
+    ItemStack one = stack_copy(&p->main[n]);
+    if (stack_empty(&one)) { stack_free(&one); return; }
+    if (p->main[n].count > 1) p->main[n].count--;
+    else { stack_free(&p->main[n]); memset(&p->main[n], 0, sizeof p->main[n]); }
+    one.count = 1;
+    if (stack_empty(cell)) { stack_free(cell); *cell = one; }
+    else { cell->count++; stack_free(&one); }
+}
+
+/* ServerRecipeBookHelper.func_194327_a - a recipe clicked in the book (CPacketPlaceRecipe), for player p and the
+ * crafting grid of its open window: nothing unless the recipe is unlocked and (outside creative) the grid can be
+ * emptied; with the ingredients at hand the grid is laid out (func_194329_b), otherwise emptied, and the answer is a
+ * ghost recipe. Returns 1 when laid out (or left as it was), 0 when the ghost recipe is due, -1 for nothing. */
+int recipe_place_into_grid(Player *p, CraftState *cst, int recipe, int all) {
+    if (!p || !cst || recipe < 0 || recipe >= crafting_recipe_count()) return -1;
+    char reg[192];
+    recipe_registry_name(recipe, reg, sizeof reg);
+    if (!adv_player_recipe_unlocked(p, reg)) return -1;
+    if (!grid_can_return(p, cst) && !p->is_creative) return -1;
+    Rih h;
+    rih_fill(&h, p, cst);
+    if (!rih_can_craft(&h, recipe, 1, NULL, NULL)) {
+        grid_return(p, cst);
+        craft_recompute(cst);
+        return 0;
+    }
+    /* func_194329_b */
+    int matches = crafting_find(cst->grid, cst->w, cst->h, NULL) == recipe;   /* recipe.matches(grid) */
+    int biggest = rih_biggest_craftable(&h, recipe);
+    if (matches) {
+        int full = 1;
+        for (int i = 0; i < cst->w * cst->h; i++) {
+            const ItemStack *s = &cst->grid[i];
+            if (stack_empty(s)) continue;
+            int cap = biggest < stack_max_size(s) ? biggest : stack_max_size(s);
+            if (cap > s->count) full = 0;
+        }
+        if (full) return 1;
+    }
+    int n = 1;   /* func_194324_a */
+    if (all) {
+        n = biggest;
+    } else if (matches) {
+        n = 64;
+        for (int i = 0; i < cst->w * cst->h; i++)
+            if (!stack_empty(&cst->grid[i]) && n > cst->grid[i].count) n = cst->grid[i].count;
+        if (n < 64) n++;
+    }
+    int list[PK_ING * 2], list_n = 0;
+    if (!rih_can_craft(&h, recipe, n, list, &list_n)) return 1;
+    int n3 = n;
+    for (int i = 0; i < list_n; i++) {
+        int mx = 64;   /* unpack(0) is ItemStack.EMPTY: air stacks to 64 */
+        if (list[i]) {
+            ItemStack u = stack_make(list[i] >> 16 & 0xFFFF, 1, list[i] & 0xFFFF);
+            mx = stack_max_size(&u);
+            stack_free(&u);
+        }
+        if (mx < n3) n3 = mx;
+    }
+    n = n3;
+    if (!rih_can_craft(&h, recipe, n, list, &list_n)) return 1;
+    grid_return(p, cst);
+    /* func_194323_a: the cells row by row, a shaped recipe in its own width and height */
+    int rw = cst->w, rh = cst->h, gw, gh;
+    if (crafting_recipe_shape(recipe, &gw, &gh)) { rw = gw; rh = gh; }
+    int cell = 0, li = 0;
+    for (int i = 0; i < cst->w && rh != i; i++) {
+        for (int j = 0; j < cst->h; j++) {
+            if (rw == j || li >= list_n) { cell += cst->w - j; break; }
+            int packed = list[li++];
+            if (!packed) { cell++; continue; }
+            ItemStack want = stack_make(packed >> 16 & 0xFFFF, 1, packed & 0xFFFF);
+            for (int k = 0; k < n && cell < 9; k++) grid_take_one(p, &cst->grid[cell], &want);
+            stack_free(&want);
+            cell++;
+        }
+        if (li >= list_n) break;
     }
     craft_recompute(cst);
-    return placed;
+    return 1;
 }
 
 static void place_recipe(RecipeBook *rb, ContainerScreen *cs, Game *g, int recipe, int all) {
-    recipe_place_into_grid(g->player, rb->craft, recipe, all);
+    if (recipe_place_into_grid(g->player, rb->craft, recipe, all) == 0) rb->ghost = recipe;
     cs->c.dirty = 1;
+    rb->refill = 1;
     rb->dirty = 1;
 }
 
@@ -805,10 +1185,8 @@ static void recipe_clicked(RecipeBook *rb, ContainerScreen *cs, Game *g, int rec
         /* PlayerControllerMP.func_194338_a: CPacketPlaceRecipe for the open container; the server fills the grid or
          * answers with SPacketPlaceGhostRecipe */
         net_send_place_recipe(g_net.window_id, 11 + recipe, shift);
-    } else if (craftable) {
-        place_recipe(rb, cs, g, recipe, shift);
     } else {
-        rb->ghost = recipe;                           /* the integrated server answers with SPacketPlaceGhostRecipe */
+        place_recipe(rb, cs, g, recipe, shift);   /* the same, done here */
     }
     if (rb->narrow && button == 0) recipe_book_toggle(rb, cs, g);   /* !isOffsetNextToMainGUI: the book closes */
 }
@@ -865,12 +1243,19 @@ int recipe_book_mouse_down(RecipeBook *rb, ContainerScreen *cs, Game *g, int mx,
         gui_play_click();
         return 1;
     }
-    /* tabs */
+    /* tabs (GuiButton.mousePressed: a shown tab's own 35 x 27, wherever its selected picture is drawn) */
     for (int t = 0; t < RB_TAB_COUNT; t++) {
+        if (!rb->tab_visible[t]) continue;
         rb_tab_pos(rb, t, &x, &y);
-        if (hit(x - (t == rb->tab ? 2 : 0), y, 35, 27, mx, my)) {
-            if (rb->tab != t) { rb->tab = t; rb->page = 0; rb->dirty = 1; }
-            gui_play_click();
+        if (hit(x, y, 35, 27, mx, my)) {
+            if (rb->tab != t) {
+                gui_play_click();
+                rb->tab_triggered[rb->tab] = 0;
+                rb->tab = t;
+                rb->tab_triggered[t] = 1;
+                rb->page = 0;   /* updateCollections(true) */
+                rb->dirty = 1;
+            }
             return 1;
         }
     }

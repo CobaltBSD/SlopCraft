@@ -114,6 +114,7 @@ struct Entity {
     /* item / falling block payloads */
     ItemStack item;
     int pickupDelay, age;
+    int item_extra_life;          /* EntityItem.lifespan past 6000: what Forge's ItemExpireEvent added (mods agent) */
     float hoverStart;
     BState fallTile;
     int fuse;
@@ -130,8 +131,8 @@ struct Entity {
     int ride_cooldown;
     int in_portal, portal_counter;   /* Entity.inPortal / portalCounter (non-players; the player's live in dimension.c) */
     struct Entity *riding;
-    struct Entity *passengers[4];
-    int passenger_count;
+    struct Entity **passengers;     /* Entity.riddenByEntities: as many as NBT / commands give it (malloc'd) */
+    int passenger_count, passenger_cap;
     int prevent_spawning;         /* preventEntitySpawning */
     int velocity_changed;
     int swinging_hand;            /* EnumHand of the current swing */
@@ -160,6 +161,18 @@ struct Entity {
     int interp_steps;             /* newPosRotationIncrements / otherPlayerMPPosRotationIncrements / lerpSteps / turnProgress */
     double interp_x, interp_y, interp_z;
     float interp_yaw, interp_pitch;
+
+    /* ---- rendering (rnd): a player's client-side look (render_player.c, skins.c) ---- */
+    int model_parts;              /* PLAYER_MODEL_FLAG (metadata 13), valid once model_parts_set */
+    int model_parts_set;
+    int cape_tick;                /* the ticksExisted EntityPlayer.updateCape last ran for */
+    double chasing[3], prev_chasing[3];          /* chasingPosX/Y/Z, prevChasingPosX/Y/Z */
+    float cape_camera_yaw, cape_prev_camera_yaw; /* EntityOtherPlayerMP.cameraYaw for another player */
+    /* [player agent] Chunk.entityLists: the section the entity is filed in (chunkCoordY, 0..15) and its place in that
+     * section's list (a counter handed out by Chunk.addEntity; re-filing appends at the end) - the order
+     * World.getEntitiesWithinAABB returns entities in */
+    int chunk_y;
+    unsigned chunk_seq;
 };
 
 /* ------------------------------------------------------------------ registry (entity_types.c) */
@@ -187,6 +200,7 @@ enum { ETF_LIVING = 1, ETF_AI = 2, ETF_MONSTER = 4, ETF_ANIMAL = 8, ETF_AGEABLE 
 
 void entity_types_init(void);                             /* idempotent; called lazily by every lookup */
 const EntityType *entity_type_by_name(const char *name);  /* "minecraft:zombie", "zombie" or "Zombie" */
+const EntityType *entity_type_by_resource(const char *id); /* EntityList by ResourceLocation only (NBT "id", eggs) */
 const EntityType *entity_type_by_legacy_id(int id);
 int  entity_type_count(void);
 /* mods.h: append a mod type after the vanilla ones, starting from base's virtual methods (NULL = generic
@@ -242,6 +256,9 @@ Entity *world_entity_at(World *w, int i);
  * players); renderers skip entities that are not tracked (range by class, capped by the view distance) */
 int     entity_client_tracked(const Entity *e);
 Entity *world_entity_by_id(World *w, int id);
+/* [fgmisc] an entity made but not yet added to its world that a mod's event names (BabyEntitySpawnEvent's child):
+ * world_entity_by_id finds it by its id, on this thread, until it is set to NULL again */
+void world_entity_pending(Entity *e);
 void entity_status_broadcast(Entity *e, int status);          /* WorldServer.setEntityState (entity.c) */
 extern void (*g_entity_status_hook)(Entity *e, int status);
 /* EntityPlayerMP.onCriticalHit / onEnchantmentCritical: SPacketAnimation(target, 4 or 5) to everyone tracking
@@ -264,11 +281,15 @@ struct Chunk;
 void entities_load_chunk(World *w, struct Chunk *c);
 void entities_save_chunk(World *w, struct Chunk *c);
 void entities_unload_chunk(World *w, struct Chunk *c);
+void entity_read_nbt_live(Entity *e, const Nbt *tag);   /* Entity.readFromNBT on a live entity (CommandEntityData) */
 Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world); /* AnvilChunkLoader.readWorldEntity */
+int     entity_spawn_template(World *w, const Nbt *tag, float yaw);   /* [worldgen] Template.addEntitiesToWorld */
 Nbt    *entity_to_nbt(Entity *e, const char *name);      /* writeToNBTOptional incl. id + passengers; NULL if not saved */
 
 /* ------------------------------------------------------------------ ticking */
 void world_tick_entities(World *w);    /* natural spawning, lightning, all entity updates, pickups, removal */
+void world_update_entities(World *w);  /* WorldServer.updateEntities alone (the server runs spawning / villages itself) */
+int  spawner_server_rejects_entity(World *w, Entity *e);   /* spawn-animals / spawn-npcs off on a dedicated server */
 void world_spawn_tick(World *w);       /* WorldEntitySpawner.findChunksForSpawning (also called by the above) */
 /* WorldEntitySpawner.performWorldGenSpawning for chunk (cx, cz) using the biome creature list; rand = gen rand */
 void entity_world_gen_spawning(World *w, int biome, int cx, int cz, JRandom *rand);
@@ -323,6 +344,14 @@ float  entity_brightness(Entity *e);                  /* getBrightness */
 int    entity_can_see(Entity *e, Entity *other);      /* canEntityBeSeen */
 void   entity_play_sound(Entity *e, const char *sound, float volume, float pitch);
 void   entity_drop_item(Entity *e, ItemStack stack, float y_offset);  /* entityDropItem (takes ownership) */
+/* EntityLivingBase.captureDrops for Forge's LivingDropsEvent / PlayerDropsEvent: between begin and end what the
+ * entity drops is collected (with its spawn position, motion and pickup delay when the caller gives them), then
+ * offered to the event and what is left spawned */
+void   entity_drops_capture_begin(Entity *e);
+int    entity_drops_capturing(const Entity *e);
+void   entity_drops_capture_add(Entity *e, ItemStack st, double x, double y, double z, int has_motion, double mx,
+                                double my, double mz, int delay);
+void   entity_drops_capture_end(Entity *e, const char *damage_type, Entity *source, int looting, int recently_hit);
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
 /* EntityItem.setOwner (only that player may pick it up until 10 s before it despawns; CommandGive's leftovers) and
  * setThrower (EntityPlayer.dropItem with traceItem: the Q key); both saved as "Owner" / "Thrower". NULL clears. */
@@ -337,6 +366,10 @@ Facing entity_direction_from_living(int x, int y, int z, const Entity *placer);
 /* riding */
 int    entity_start_riding(Entity *e, Entity *vehicle, int force);
 void   entity_dismount(Entity *e);
+/* Counts every change to any entity's riding or passengers, in any world: what a reader of them may keep while it
+ * stays the same (the Forge layer's views, Entity.sc_riding, read it through shared memory instead of asking). */
+extern volatile unsigned g_entity_riding_epoch;
+#define entity_riding_changed() ((void)__atomic_add_fetch(&g_entity_riding_epoch, 1u, __ATOMIC_RELAXED))
 /* Entity.turn tail: ridingEntity.applyOrientationToEntity(this) (a boat keeps its rider within 105 degrees); call
  * after the mouse turned a riding player */
 void   entity_apply_orientation(Entity *vehicle, Entity *passenger);
@@ -362,14 +395,16 @@ void entity_player_write_shoulders(const Entity *player, Nbt *tag);
 const Nbt *entity_player_shoulder(const Entity *player, int right);   /* NULL when that shoulder is free */
 
 /* ---- elytra (entity_living.c / entity.c travel; EntityLivingBase flag 7) ----
- * player.c must, once per tick in its movement code (EntityPlayerSP.onLivingUpdate), call
- *     if (jump_pressed && !jump_was_pressed) entity_try_start_elytra(&p->e);
- * and skip its own walking / jumping motion while entity_is_elytra_flying(&p->e) is true: the whole movement is done
- * by entity_travel's elytra branch, which also ends the flight on landing. Elytra durability, the fly-into-wall
- * damage and the flag itself are handled entirely on this side. */
+ * EntityPlayerSP.onLivingUpdate (player.c) sends CPacketEntityAction START_FALL_FLYING on a fresh jump press while
+ * falling with a usable elytra; the server (server_play.c, processEntityAction) sets the flag, which reaches the
+ * client's own player through its metadata (entity_net.c) like every other entity's. While it is on, entity_travel's
+ * elytra branch does the whole movement and ends the flight on landing (server side). The durability (every 20
+ * ticks of entity_count_elytra_ticks), the fly-into-wall damage and the flag itself are the server's. */
 int  entity_try_start_elytra(Entity *player);   /* 1 = flight started (conditions checked inside) */
 int  entity_is_elytra_flying(const Entity *e);
 void entity_stop_elytra(Entity *e);
+void entity_count_elytra_ticks(Entity *e);       /* EntityLivingBase.onUpdate: ticksElytraFlying (players) */
+void entity_player_update_size(Entity *player);  /* EntityPlayer.updateSize: the 0.6 x 0.6 gliding box */
 /* ItemFirework.onItemRightClick while elytra flying: spawns a boosting rocket. 1 = SUCCESS (shrink the stack). */
 int  entity_firework_boost(World *w, Entity *player, const ItemStack *stack);
 
@@ -393,7 +428,9 @@ void    entity_grid_update(Entity *e);
 
 /* EntityRenderer.getMouseOver entity part: the closest entity (canBeCollidedWith, not a passenger/vehicle of viewer)
  * whose bounding box grown by getCollisionBorderSize intersects from->to within reach. hit receives the point. */
-Entity *world_ray_trace_entities(World *w, Entity *viewer, Vec3d from, Vec3d to, double reach, Vec3d *hit);
+/* EntityRenderer.getMouseOver's entity half: the entity the ray from..to points at nearer than reach (0 when the ray
+ * starts inside one), *hit where, *dist the distance it was taken at; the caller makes vanilla's 3 block check */
+Entity *world_ray_trace_entities(World *w, Entity *viewer, Vec3d from, Vec3d to, double reach, Vec3d *hit, double *dist);
 
 /* ------------------------------------------------------------------ combat / interaction (combat.c) */
 struct Player;
@@ -401,6 +438,7 @@ void  player_attack_entity(struct Player *p, Entity *target);          /* attack
 /* CombatTracker.getDeathMessage, translated and formatted (plain text), e.g. "Steve was slain by Zombie". Valid after
  * death (snapshot taken when the entity died) and while alive (message the current damage history would give). */
 void  entity_death_message(Entity *e, char *out, size_t n);
+char *entity_death_message_json(Entity *e);              /* CombatTracker.getDeathMessage's ITextComponent (malloc'd) */
 void  entity_display_name(Entity *e, char *out, size_t n);            /* Entity.getDisplayName, plain text */
 void  combat_set_player_name(const char *name);                       /* local player's name in messages (default: net username / "Player") */
 const char *entity_player_name(const Entity *player);                 /* EntityPlayer.getName */
@@ -417,6 +455,8 @@ void  living_render_broken_item(Entity *e, const ItemStack *st);
 /* EntityPlayer.interactOn (+ ItemStack.interactWithEntity for name tags / saddles / shears / dyes / leads).
  * hand 0 main, 1 off. Returns 1 SUCCESS, 0 PASS. */
 int   player_interact_entity(struct Player *p, Entity *target, int hand);
+/* the same without Forge's PlayerInteractEvent.EntityInteract, for a caller that posted it already */
+int   player_interact_entity_ex(struct Player *p, Entity *target, int hand, int post_event);
 /* Entity.applyPlayerInteraction (CPacketUseEntity INTERACT_AT; hit relative to the target's position): PASS (0) for
  * everything but the armour stand, whose equipment swap it is (SUCCESS 1, without the swap on the client or for a
  * spectator). */
@@ -465,6 +505,8 @@ typedef struct VillagerModHooks {
     int  (*profession_id)(const char *name);                  /* -1 when no profession has that name */
 } VillagerModHooks;
 extern const VillagerModHooks *g_villager_mod_hooks;
+/* the Forge layer's professions, beside the Lua mods' (mods_reg.c dispatches between them) */
+void  villager_set_forge_hooks(const VillagerModHooks *h);
 /* a trade the hooks add: MerchantRecipe's buy, second buy (may be empty), sell, uses, max uses, reward exp */
 void  villager_add_trade(Entity *villager, ItemStack buy1, ItemStack buy2, ItemStack sell, int uses, int max_uses, int reward_exp);
 /* EntityVillager's career name of a profession and career (1..), vanilla's or a mod's; NULL for none */
@@ -503,6 +545,8 @@ int   entity_potion_duration(const Entity *e, int potion);     /* 0 when not act
 void  entity_remove_potion(Entity *e, int potion);
 void  entity_clear_potions(Entity *e);
 const char *potion_name(int potion);                           /* "effect.moveSpeed" */
+const char *potion_short_name(int potion);                     /* "speed"; NULL for a mod's */
+void  potion_remove_active(Entity *e, int potion);             /* removeActivePotionEffect: no Forge event */
 int   potion_liquid_color(int potion);
 int   potion_is_bad(int potion);
 /* PotionUtils: effects of an item stack (Potion type + CustomPotionEffects); returns count written */
@@ -532,16 +576,30 @@ typedef struct ModPotionHooks {
     void (*attributes)(Entity *e, int potion, int amplifier, int apply);   /* apply / removeAttributesModifiers */
     /* renderHUDEffect (inventory 0) / renderInventoryEffect (1) at x, y */
     void (*draw)(int potion, int duration, int amplifier, int ambient, int x, int y, float alpha, int inventory);
+    /* affectEntity(source, indirectSource, entity, amplifier, health) of an instant potion; NULL: performEffect */
+    void (*affect)(Entity *source, Entity *indirect, Entity *target, int potion, int amplifier, double health);
+    const char *(*name)(int potion);                        /* r4: its registry name ("twilightforest:frosted") */
 } ModPotionHooks;
 extern const ModPotionHooks *g_mod_potion_hooks;
+/* a front end's potions (the Lua mods', a Forge layer's): g_mod_potion_hooks asks each for the ids it holds */
+void  potion_add_mod_hooks(const ModPotionHooks *h);
+void  potion_remove_mod_hooks(const ModPotionHooks *h);
 int   potion_is_mod(int potion);                                /* a mod potion's id the hooks know */
 int   potion_is_valid(int potion);                              /* vanilla's or a mod's */
+const char *potion_mod_registry_name(int potion);               /* r4: a mod potion's registry name, NULL for none */
 
 /* ------------------------------------------------------------------ attributes */
 enum { ATTR_MAX_HEALTH, ATTR_FOLLOW_RANGE, ATTR_KNOCKBACK_RESISTANCE, ATTR_MOVEMENT_SPEED, ATTR_FLYING_SPEED,
        ATTR_ATTACK_DAMAGE, ATTR_ATTACK_SPEED, ATTR_ARMOR, ATTR_ARMOR_TOUGHNESS, ATTR_LUCK,
-       ATTR_SPAWN_REINFORCEMENTS, ATTR_HORSE_JUMP_STRENGTH, ATTR_COUNT };
+       ATTR_SPAWN_REINFORCEMENTS, ATTR_HORSE_JUMP_STRENGTH,
+       ATTR_REACH_DISTANCE,   /* [fgmisc] Forge's EntityPlayer.REACH_DISTANCE: a player has it only while a mod is loaded */
+       ATTR_COUNT };
+/* [fgmisc] EntityPlayer.REACH_DISTANCE's value (generic.reachDistance, 5.0 and what mods' modifiers make of it), which
+ * Forge's PlayerControllerMP, PlayerInteractionManager, NetHandlerPlayServer and Item.rayTrace read: 5.0 for a player
+ * without it, as vanilla's fixed distances are */
+double player_reach_distance(const Entity *e);
 double entity_attribute(const Entity *e, int attr);         /* getAttributeValue (0 if not registered) */
+double entity_attribute_base(const Entity *e, int attr);    /* getBaseValue (0 if not registered) */
 float  entity_max_health(const Entity *e);
 
 /* ------------------------------------------------------------------ XP orbs */
@@ -559,7 +617,15 @@ BossBarInfo entity_boss_bar(World *w, Entity *viewer);
 void   world_spawn_item(World *w, double x, double y, double z, ItemStack stack);  /* Block.spawnAsEntity */
 void   world_play_sound(World *w, Entity *except, double x, double y, double z, const char *sound, int category, float volume, float pitch);
 void   world_play_event(World *w, Entity *except, int type, int x, int y, int z, int data);
+/* World.spawnParticle: drawn by a client's world only (a server's ServerWorldEventHandler.spawnParticle is empty) */
 void   world_spawn_particle(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param);
+/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed, param): one SPacketParticles to each player in
+ * range (entity.c, server_send.c); nothing on a world no server owns */
+void   world_server_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz,
+                              double speed, int param);
+/* the same with longDistance, or to one player only (WorldServer.spawnParticle(EntityPlayerMP, ...)) */
+void   world_server_particles_ex(World *w, Entity *only, int type, int long_distance, double x, double y, double z, int count,
+                                 double dx, double dy, double dz, double speed, int param);
 void   entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
 void   entity_spawn_tnt(World *w, double x, double y, double z, Entity *igniter);
 /* Silverfish from monster egg blocks, golems from pumpkin patterns: spawns "minecraft:<name>" (persistent). */
@@ -588,7 +654,7 @@ Entity *world_spawn_lightning(World *w, double x, double y, double z, int effect
  *  horse:    "horse.variant" int (color | marking<<8), "horse.saddled", "horse.chest", "horse.armor" int
  *            (0 none 1 iron 2 gold 3 diamond), "horse.tame", "horse.eating", "horse.rearing", "horse.mouth_open"
  *            float "horse.grass_eat"/"horse.prev_grass_eat"/"horse.rear"/"horse.prev_rear"/"horse.mouth"/
- *            "horse.prev_mouth", "horse.type" int (0 horse 1 donkey 2 mule 3 zombie 4 skeleton)
+ *            "horse.prev_mouth", "horse.type" int (0 horse 1 donkey 2 mule 3 zombie 4 skeleton), "horse.tail_counter" int
  *  llama:    "llama.variant" int 0-3, "llama.strength" int, "llama.carpet" int (-1 none, dye color), "llama.chest"
  *  villager: "villager.profession" int, "villager.career" int, "villager.head_shake" int
  *  zombie:   "zombie.villager_profession" int (-1 not a villager), "zombie.arms_raised" int, "zombie.converting"
@@ -602,7 +668,7 @@ Entity *world_spawn_lightning(World *w, double x, double y, double z, int effect
  *  parrot:   "parrot.variant" int, "parrot.flap" float, "parrot.prev_flap" float, "parrot.flap_speed" float,
  *            "parrot.prev_flap_speed" float, "parrot.party" int
  *  shulker:  "shulker.color" int (16 = default purple), "shulker.peek" float, "shulker.prev_peek" float,
- *            "shulker.attach_face" int (Facing), "shulker.client_peek" float
+ *            "shulker.attach_face" int (Facing), "shulker.client_peek" float, "shulker.peek_tick" int (PEEK_TICK 0..100)
  *  guardian: "guardian.elder" int, "guardian.spikes" float (tail animation), "guardian.prev_spikes" float,
  *            "guardian.moving" int, "guardian.target_id" int (beam target entity id, 0 none),
  *            "guardian.attack_time" int, "guardian.tail" float, "guardian.prev_tail" float
@@ -624,7 +690,8 @@ Entity *world_spawn_lightning(World *w, double x, double y, double z, int effect
  *  wither:   "wither.invulnerable" int, "wither.head_yaw1"/"wither.head_pitch1"/"wither.head_yaw2"/"wither.head_pitch2" float
  *  dragon:   "dragon.phase" int, "dragon.animtime" float, "dragon.prev_animtime" float, "dragon.death_ticks" int
  *  armor stand: "armor_stand.small", "armor_stand.show_arms", "armor_stand.no_baseplate", "armor_stand.marker" int,
- *            pose floats "armor_stand.<part>.<x|y|z>" with part head/body/left_arm/right_arm/left_leg/right_leg (degrees)
+ *            pose floats "armor_stand.<part>.<x|y|z>" with part head/body/left_arm/right_arm/left_leg/right_leg (degrees),
+ *            "armor_stand.last_hit" int (punchCooldown, world time of the last hit)
  *  item frame: "item_frame.rotation" int, "hanging.facing" int (Facing), "hanging.x/y/z" int (hanging position)
  *  painting: "painting.art" string, "painting.width"/"painting.height" int (pixels), "painting.u"/"painting.v" int
  *            (texel offset in paintings_kristoffer_zetterstrand.png)

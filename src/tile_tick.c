@@ -13,13 +13,13 @@
  * teleportCooldown, chest numPlayersUsing / lidAngle, shulker animation) are kept in a small position-keyed runtime
  * cache.
  *
- * Not implemented: entity inventories (minecarts with chest / hopper) as hopper sources / targets, the beacon's
- * payment slot as a hopper target (the payment item is GUI-only), spawner passengers use
- * entity_create_from_nbt ordering instead of readWorldEntityPos, and the nearby-entity count of spawners matches the
- * exact entity type rather than the Java class hierarchy. */
+ * Hoppers and droppers reach the chest and hopper minecarts too, and a beacon's payment slot, which lives in the
+ * beacon's compound while it is loaded and is never saved (TileEntityBeacon.payment). */
 #include "entity_internal.h"
 #include "crafting.h"
 #include "tile_tick.h"
+#include "mods.h"       /* luareg: PotionBrewEvent */
+#include "mods_reg.h"   /* the Lua mods' brewing, potion types and enchantments */
 #include "dragon_fight.h"
 #include <stdlib.h>
 #include <string.h>
@@ -57,10 +57,20 @@ typedef struct {
     int shulker_creative;       /* TileEntityShulkerBox.destroyedByCreativePlayer */
     float piston_progress, piston_last;   /* TileEntityPiston.progress / lastProgress (NBT keeps lastProgress) */
     int piston_init;
+    BState piston_actual;       /* TileEntityPiston.pistonState as doMove captured it (getActualState) */
+    int piston_has_actual;
+    int ticks_since_sync;       /* TileEntityChest / TileEntityEnderChest.ticksSinceSync */
+    uint32_t te_key;            /* the order key of the tile entity these fields belong to (rt_sync) */
 } TileRt;
 
-static TileRt *g_rt;
-static int g_rt_cap, g_rt_count;
+/* One table per World (World.tile_rt): a World is ticked by one thread - the client's by the game thread, the
+ * server's by the server thread - and the fields belong to that World's tile entity objects, as vanilla's do. */
+typedef struct TileRtTable { TileRt *tab; int cap, count; } TileRtTable;
+
+static TileRtTable *rt_table(World *w) {
+    if (!w->tile_rt) w->tile_rt = xcalloc(1, sizeof(TileRtTable));
+    return w->tile_rt;
+}
 
 static unsigned rt_hash(World *w, int x, int y, int z) {
     uintptr_t p = (uintptr_t)w;
@@ -74,40 +84,58 @@ static void rt_insert_raw(TileRt *tab, int cap, const TileRt *e) {
 }
 
 static TileRt *rt_get(World *w, int x, int y, int z) {
+    TileRtTable *t = rt_table(w);
     int64_t now = w->info.total_time;
-    if (g_rt_cap) {
-        unsigned h = rt_hash(w, x, y, z) & (unsigned)(g_rt_cap - 1);
-        while (g_rt[h].used) {
-            TileRt *e = &g_rt[h];
-            if (e->w == w && e->x == x && e->y == y && e->z == z) { e->last_seen = now; return e; }
-            h = (h + 1) & (unsigned)(g_rt_cap - 1);
+    if (t->cap) {
+        unsigned h = rt_hash(w, x, y, z) & (unsigned)(t->cap - 1);
+        while (t->tab[h].used) {
+            TileRt *e = &t->tab[h];
+            if (e->x == x && e->y == y && e->z == z) { e->last_seen = now; return e; }
+            h = (h + 1) & (unsigned)(t->cap - 1);
         }
     }
-    if ((g_rt_count + 1) * 2 > g_rt_cap) {
+    if ((t->count + 1) * 2 > t->cap) {
         /* grow (dropping entries not seen for a while: their tile entities are gone or unloaded) */
-        int cap = g_rt_cap ? g_rt_cap : 256;
+        int cap = t->cap ? t->cap : 256;
         int live = 0;
-        for (int i = 0; i < g_rt_cap; i++)
-            if (g_rt[i].used && g_rt[i].w == w && now - g_rt[i].last_seen < 1200) live++;
+        for (int i = 0; i < t->cap; i++)
+            if (t->tab[i].used && now - t->tab[i].last_seen < 1200) live++;
         while ((live + 1) * 2 > cap) cap *= 2;
         TileRt *tab = xcalloc((size_t)cap, sizeof *tab);
         int count = 0;
-        for (int i = 0; i < g_rt_cap; i++) {
-            if (!g_rt[i].used || g_rt[i].w != w || now - g_rt[i].last_seen >= 1200) continue;
-            rt_insert_raw(tab, cap, &g_rt[i]);
+        for (int i = 0; i < t->cap; i++) {
+            if (!t->tab[i].used || now - t->tab[i].last_seen >= 1200) continue;
+            rt_insert_raw(tab, cap, &t->tab[i]);
             count++;
         }
-        free(g_rt);
-        g_rt = tab;
-        g_rt_cap = cap;
-        g_rt_count = count;
+        free(t->tab);
+        t->tab = tab;
+        t->cap = cap;
+        t->count = count;
     }
     TileRt e = {0};
     e.w = w; e.x = x; e.y = y; e.z = z; e.used = 1; e.last_seen = now;
     e.hopper_ticked = 0; e.brew_ingredient = -1; e.brew_filled = -1; e.gateway_cooldown = 0;
-    rt_insert_raw(g_rt, g_rt_cap, &e);
-    g_rt_count++;
+    rt_insert_raw(t->tab, t->cap, &e);
+    t->count++;
     return rt_get(w, x, y, z);
+}
+
+/* The fields above belong to one TileEntity object: a tile entity made anew at the same position - a reloaded chunk
+ * makes every one anew - starts from the constructor's values. tile_entities_tick hands each tile's order key
+ * (tileentity.c) in before the update, which tells the objects apart. */
+static void rt_clear(TileRt *e) {
+    TileRt keep = *e;
+    memset(e, 0, sizeof *e);
+    e->w = keep.w; e->x = keep.x; e->y = keep.y; e->z = keep.z; e->used = 1; e->last_seen = keep.last_seen;
+    e->brew_ingredient = -1; e->brew_filled = -1;
+}
+static void rt_sync(World *w, int x, int y, int z, uint32_t key) {
+    TileRt *e = rt_get(w, x, y, z);
+    if (e->te_key != key) {
+        if (e->te_key) rt_clear(e);
+        e->te_key = key;
+    }
 }
 
 /* ================================================================== small helpers */
@@ -129,23 +157,9 @@ static int stack_can_combine(const ItemStack *a, const ItemStack *b) {   /* Tile
     return stack_tags_equal(a, b);
 }
 
-/* InventoryHelper.spawnItemStack */
-static void spawn_item_stack(World *w, double x, double y, double z, ItemStack s) {
-    float fx = jr_next_float(&w->rand) * 0.8f + 0.1f, fy = jr_next_float(&w->rand) * 0.8f + 0.1f, fz = jr_next_float(&w->rand) * 0.8f + 0.1f;
-    while (s.count > 0) {
-        int n = jr_next_int_n(&w->rand, 21) + 10;
-        if (n > s.count) n = s.count;
-        ItemStack part = stack_copy(&s);
-        part.count = n;
-        s.count -= n;
-        Entity *e = entity_spawn_item(w, x + fx, y + fy, z + fz, part);
-        if (!e) continue;
-        e->motionX = jr_next_gaussian(&w->rand) * (double)0.05f;
-        e->motionY = jr_next_gaussian(&w->rand) * (double)0.05f + (double)0.2f;
-        e->motionZ = jr_next_gaussian(&w->rand) * (double)0.05f;
-    }
-    stack_free(&s);
-}
+/* InventoryHelper.spawnItemStack (tileentity.c: InventoryHelper's own Random, not the world's) */
+void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st);
+static void spawn_item_stack(World *w, double x, double y, double z, ItemStack s) { inventory_helper_spawn_item_stack(w, x, y, z, s); }
 
 /* ================================================================== PotionHelper */
 static const char *const POTION_TYPE_NAMES[] = {
@@ -157,13 +171,17 @@ static const char *const POTION_TYPE_NAMES[] = {
     "strong_strength", "weakness", "long_weakness", "luck",
 };
 
-/* PotionUtils.getPotionFromItem -> registry name without namespace ("empty" for missing / unknown) */
+/* PotionUtils.getPotionFromItem -> registry name without namespace ("empty" for missing / unknown); a mod's type
+ * (mods_reg.c) by its own "mod:name", which no vanilla mix names */
 static const char *potion_type_of(const ItemStack *s) {
     const char *name = s->tag ? nbt_string(s->tag, "Potion", "") : "";
     char buf[64];
     size_t n = 0;
     if (!strncmp(name, "minecraft:", 10)) name += 10;
-    else if (strchr(name, ':')) return "empty";
+    else if (strchr(name, ':')) {
+        const ModPotionTypeDef *t = mods_reg_potion_type_by_name(name);
+        return t ? t->full : "empty";
+    }
     for (; name[n] && n < sizeof buf - 1; n++) buf[n] = (char)(name[n] >= 'A' && name[n] <= 'Z' ? name[n] + 32 : name[n]);
     buf[n] = 0;
     for (size_t i = 0; i < sizeof POTION_TYPE_NAMES / sizeof POTION_TYPE_NAMES[0]; i++)
@@ -213,10 +231,12 @@ static int is_potion_item(const ItemStack *s) {
     return !stack_empty(s) && (s->id == IT_POTION || s->id == IT_SPLASH_POTION || s->id == IT_LINGERING_POTION);
 }
 
+/* PotionHelper.isReagent, and with a mod's brewing Forge's BrewingRecipeRegistry.isValidIngredient: any recipe's
+ * ingredient - PotionHelper's own mixes (vanilla's, and those mods added to it), then the mods' BrewingRecipes */
 int potion_helper_is_reagent(const ItemStack *s) {
     for (int i = 0; i < N_ITEM_MIXES; i++) if (ingredient_match(ITEM_MIXES[i].reagent, -1, s)) return 1;
     for (int i = 0; i < N_TYPE_MIXES; i++) if (ingredient_match(TYPE_MIXES[i].item, TYPE_MIXES[i].meta, s)) return 1;
-    return 0;
+    return mods_reg_brew_any() && mods_reg_brew_is_reagent(s);
 }
 
 int potion_helper_has_conversions(const ItemStack *potion, const ItemStack *ingredient) {
@@ -226,6 +246,12 @@ int potion_helper_has_conversions(const ItemStack *potion, const ItemStack *ingr
     const char *type = potion_type_of(potion);
     for (int i = 0; i < N_TYPE_MIXES; i++)
         if (!strcmp(TYPE_MIXES[i].in, type) && ingredient_match(TYPE_MIXES[i].item, TYPE_MIXES[i].meta, ingredient)) return 1;
+    if (mods_reg_brew_any()) {
+        ItemStack out = {0};
+        int r = mods_reg_brew_container_output(potion, ingredient, &out) || mods_reg_brew_type_output(potion, ingredient, &out);
+        stack_free(&out);
+        return r;
+    }
     return 0;
 }
 
@@ -233,8 +259,8 @@ int potion_helper_has_conversions(const ItemStack *potion, const ItemStack *ingr
 static ItemStack potion_stack(int item, const char *type) {
     ItemStack s = stack_make(item, 1, 0);
     if (strcmp(type, "empty")) {
-        char buf[80];
-        snprintf(buf, sizeof buf, "minecraft:%s", type);
+        char buf[160];
+        snprintf(buf, sizeof buf, "%s%s", strchr(type, ':') ? "" : "minecraft:", type);
         s.tag = nbt_new(TAG_COMPOUND, "tag");
         nbt_set_string(s.tag, "Potion", buf);
     }
@@ -244,40 +270,71 @@ static ItemStack potion_stack(int item, const char *type) {
 ItemStack potion_helper_do_reaction(const ItemStack *ingredient, const ItemStack *potion) {
     if (!stack_empty(potion)) {
         const char *type = potion_type_of(potion);
+        ItemStack out = {0};
         for (int i = 0; i < N_ITEM_MIXES; i++)
             if (ITEM_MIXES[i].in == potion->id && ingredient_match(ITEM_MIXES[i].reagent, -1, ingredient))
                 return potion_stack(ITEM_MIXES[i].out, type);
+        if (mods_reg_brew_any() && mods_reg_brew_container_output(potion, ingredient, &out)) return out;
         for (int i = 0; i < N_TYPE_MIXES; i++)
             if (!strcmp(TYPE_MIXES[i].in, type) && ingredient_match(TYPE_MIXES[i].item, TYPE_MIXES[i].meta, ingredient))
                 return potion_stack(potion->id, TYPE_MIXES[i].out);
+        if (mods_reg_brew_any() && mods_reg_brew_type_output(potion, ingredient, &out)) return out;
     }
     return stack_copy(potion);
+}
+
+/* Forge's BrewingRecipeRegistry.getOutput(input, ingredient) once a mod added brewing: an input of count 1, then
+ * VanillaBrewingRecipe (PotionHelper.doReaction when it changes the input), then each BrewingRecipe a mod added.
+ * 1 and a fresh *out when something brews. */
+static int brew_output(const ItemStack *input, const ItemStack *ingredient, ItemStack *out) {
+    if (stack_empty(input) || input->count != 1 || stack_empty(ingredient)) return 0;
+    if (potion_helper_is_reagent(ingredient) && potion_helper_has_conversions(input, ingredient)) {
+        *out = potion_helper_do_reaction(ingredient, input);
+        return 1;
+    }
+    return mods_reg_brew_recipe_output(input, ingredient, out);
 }
 
 /* ================================================================== TileEntityBrewingStand */
 static int brewing_can_brew(const ItemStack *items) {
     if (stack_empty(&items[3]) || !potion_helper_is_reagent(&items[3])) return 0;
-    for (int i = 0; i < 3; i++)
-        if (!stack_empty(&items[i]) && potion_helper_has_conversions(&items[i], &items[3])) return 1;
+    for (int i = 0; i < 3; i++) {
+        if (stack_empty(&items[i])) continue;
+        if (potion_helper_has_conversions(&items[i], &items[3])) return 1;
+        if (mods_reg_brew_any()) {   /* BrewingRecipeRegistry.canBrew: hasOutput of a mod's recipe */
+            ItemStack o = {0};
+            int r = brew_output(&items[i], &items[3], &o);
+            stack_free(&o);
+            if (r) return 1;
+        }
+    }
     return 0;
 }
 
 static void brewing_brew(World *w, int x, int y, int z, ItemStack *items) {
+    /* ForgeEventFactory.onPotionAttemptBrew: a PotionBrewEvent.Pre handler may stop it */
+    if (!mods_event_potion_brew_pre(w, x, y, z, items, 5)) return;
     for (int i = 0; i < 3; i++) {
-        ItemStack r = potion_helper_do_reaction(&items[3], &items[i]);
+        ItemStack r = {0};
+        /* BrewingRecipeRegistry.brewPotions: the slot becomes its output when there is one (doReaction's own
+         * answer for the rest is the input unchanged) */
+        if (mods_reg_brew_any()) {
+            if (!brew_output(&items[i], &items[3], &r)) continue;
+        } else {
+            r = potion_helper_do_reaction(&items[3], &items[i]);
+        }
         stack_free(&items[i]);
         items[i] = r;
         if (stack_empty(&items[i])) stack_free(&items[i]);
     }
-    int id = items[3].id;
+    /* itemStack.shrink(1), then itemStack.getItem().hasContainerItem(): the item of a stack that just became empty is
+     * air, so the last dragon's breath leaves no bottle; otherwise the bottle is spawned beside the stand (the
+     * "slot is empty" branch can never be taken) */
     if (--items[3].count <= 0) stack_free(&items[3]);
-    int cont = item_container_item(id);          /* Item.hasContainerItem / getContainerItem */
-    if (cont) {
-        ItemStack c = stack_make(cont, 1, 0);
-        if (stack_empty(&items[3])) items[3] = c;
-        else spawn_item_stack(w, x, y, z, c);
-    }
+    int cont = stack_empty(&items[3]) ? 0 : item_container_item(items[3].id);   /* Item.getContainerItem */
+    if (cont) spawn_item_stack(w, x, y, z, stack_make(cont, 1, 0));
     world_play_event(w, NULL, 1035, x, y, z, 0);
+    mods_event_potion_brew_post(w, x, y, z, items, 5);   /* ForgeEventFactory.onPotionBrewed */
 }
 
 static void brewing_update(World *w, int x, int y, int z) {
@@ -330,19 +387,30 @@ static void brewing_update(World *w, int x, int y, int z) {
     }
 }
 
-/* ================================================================== inventories for hoppers */
-enum { IK_NONE, IK_CHEST, IK_FURNACE, IK_DISPENSER, IK_HOPPER, IK_BREWING, IK_SHULKER };
+/* ================================================================== inventories for hoppers and droppers
+ * TileEntityHopper's view of an IInventory: the tile entities whose block has one (chest - both halves of a double
+ * chest as InventoryLargeChest -, furnace, dispenser, dropper, hopper, brewing stand, shulker box, beacon) and the
+ * chest and hopper minecarts (EntityMinecartContainer). The stacks are loaded once and written back to the tile's
+ * NBT after every change, so a comparator that some markDirty asks along the way reads exactly the contents vanilla
+ * has in memory at that point. markDirty is called where vanilla calls it: TileEntityLockableLoot's decrStackSize
+ * and setInventorySlotContents (chest, dispenser, dropper, shulker box; the hopper overrides both without it),
+ * TileEntityFurnace.setInventorySlotContents of a new smelting item, insertStack, and the end of a transfer. */
+enum { IK_NONE, IK_CHEST, IK_FURNACE, IK_DISPENSER, IK_HOPPER, IK_BREWING, IK_SHULKER, IK_BEACON, IK_CART };
+enum { IT_IRON_INGOT = 265, IT_GOLD_INGOT = 266, IT_DIAMOND = 264, IT_EMERALD = 388 };
 
 typedef struct {
+    World *w;
     int kind, ntile, per;
     int pos[2][3];
     ItemStack slots[54];
     int size;
-    int dirty;
-    int furnace_reset;          /* setInventorySlotContents(0, different item) */
     int cooldown;               /* hopper TransferCooldown */
     int64_t ticked;             /* hopper tickedGameTime */
+    Entity *cart;               /* IK_CART: the minecart */
 } Inv;
+
+Entity *minecart_container_at(World *w, int x, int y, int z);   /* mobs_misc.c */
+ItemStack *minecart_inventory(Entity *e, int *count);            /* mobs_misc.c (EntityMinecartContainer.addLoot first) */
 
 static int inv_kind_of_block(int id) {
     switch (id) {
@@ -351,24 +419,27 @@ static int inv_kind_of_block(int id) {
     case B_DISPENSER: case B_DROPPER: return IK_DISPENSER;
     case ID_HOPPER: return IK_HOPPER;
     case 117: return IK_BREWING;
+    case B_BEACON: return IK_BEACON;
     default: return id >= ID_WHITE_SHULKER_BOX && id <= ID_BLACK_SHULKER_BOX ? IK_SHULKER : IK_NONE;
     }
 }
 
-static void inv_add_tile(World *w, Inv *inv, int x, int y, int z) {
+static void inv_add_tile(Inv *inv, int x, int y, int z) {
     int k = inv->ntile++;
     inv->pos[k][0] = x; inv->pos[k][1] = y; inv->pos[k][2] = z;
-    tile_fill_loot(w, x, y, z, NULL);   /* getStackInSlot / isEmpty -> fillWithLoot(null) */
-    Nbt *t = tile_get_or_create(w, x, y, z);
+    tile_fill_loot(inv->w, x, y, z, NULL);   /* getStackInSlot / isEmpty -> fillWithLoot(null) */
+    Nbt *t = tile_get_or_create(inv->w, x, y, z);
     ItemStack tmp[27] = {{0}};
     tile_items_load(t, tmp, inv->per);
     for (int i = 0; i < inv->per; i++) inv->slots[k * inv->per + i] = tmp[i];
     if (inv->kind == IK_HOPPER && t) inv->cooldown = (int)nbt_int(t, "TransferCooldown", -1);
 }
 
-/* TileEntityHopper.getInventoryAtPosition (block part; BlockChest.getContainer(allowBlocking = true)) */
-static int inv_open(World *w, int x, int y, int z, Inv *inv) {
+/* the block half of getInventoryAtPosition: a tile entity that is an IInventory (BlockChest.getContainer with
+ * allowBlocking for a chest) */
+static int inv_open_block(Inv *inv, World *w, int x, int y, int z) {
     memset(inv, 0, sizeof *inv);
+    inv->w = w;
     if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
     int id = BS_ID(world_get_state(w, x, y, z));
     inv->kind = inv_kind_of_block(id);
@@ -382,42 +453,126 @@ static int inv_open(World *w, int x, int y, int z, Inv *inv) {
         for (int i = 0; i < 4; i++)
             if (BS_ID(world_get_state(w, x + DIRS[i][0], y, z + DIRS[i][1])) == id) { other = i; break; }
         if (other == 3 || other == 0) {
-            inv_add_tile(w, inv, x + DIRS[other][0], y, z + DIRS[other][1]);
-            inv_add_tile(w, inv, x, y, z);
+            inv_add_tile(inv, x + DIRS[other][0], y, z + DIRS[other][1]);
+            inv_add_tile(inv, x, y, z);
         } else {
-            inv_add_tile(w, inv, x, y, z);
-            if (other >= 0) inv_add_tile(w, inv, x + DIRS[other][0], y, z + DIRS[other][1]);
+            inv_add_tile(inv, x, y, z);
+            if (other >= 0) inv_add_tile(inv, x + DIRS[other][0], y, z + DIRS[other][1]);
         }
         break;
     }
-    case IK_FURNACE: inv->per = 3; inv_add_tile(w, inv, x, y, z); break;
-    case IK_DISPENSER: inv->per = 9; inv_add_tile(w, inv, x, y, z); break;
-    case IK_HOPPER: inv->per = 5; inv_add_tile(w, inv, x, y, z); inv->ticked = rt_get(w, x, y, z)->hopper_ticked; break;
-    case IK_BREWING: inv->per = 5; inv_add_tile(w, inv, x, y, z); break;
-    case IK_SHULKER: inv->per = 27; inv_add_tile(w, inv, x, y, z); break;
+    case IK_FURNACE: inv->per = 3; inv_add_tile(inv, x, y, z); break;
+    case IK_DISPENSER: inv->per = 9; inv_add_tile(inv, x, y, z); break;
+    case IK_HOPPER: inv->per = 5; inv_add_tile(inv, x, y, z); inv->ticked = rt_get(w, x, y, z)->hopper_ticked; break;
+    case IK_BREWING: inv->per = 5; inv_add_tile(inv, x, y, z); break;
+    case IK_SHULKER: inv->per = 27; inv_add_tile(inv, x, y, z); break;
+    case IK_BEACON: inv->per = 1; inv_add_tile(inv, x, y, z); break;   /* the payment, held in memory only */
     }
     inv->size = inv->per * inv->ntile;
     return 1;
 }
 
-/* writes back (if dirty) and frees the stacks */
-static void inv_close(World *w, Inv *inv) {
-    for (int k = 0; k < inv->ntile; k++) {
-        int x = inv->pos[k][0], y = inv->pos[k][1], z = inv->pos[k][2];
-        Nbt *t = tile_get(w, x, y, z);
-        if (t && inv->kind == IK_HOPPER && inv->cooldown != (int)nbt_int(t, "TransferCooldown", -1))
-            nbt_set_int(t, TAG_INT, "TransferCooldown", inv->cooldown);
-        if (t && inv->dirty) {
-            if (inv->kind == IK_FURNACE && inv->furnace_reset) {
-                nbt_set_int(t, TAG_SHORT, "CookTimeTotal", 200);
-                nbt_set_int(t, TAG_SHORT, "CookTime", 0);
-            }
-            tile_items_save(w, t, inv->slots + k * inv->per, inv->per);
-            tile_mark_dirty(w, x, y, z);
+/* EntitySelectors.HAS_INVENTORY: a living (not dead) entity that is an IInventory - the chest and hopper minecarts */
+static int has_inventory(Entity *e, void *ctx) {
+    (void)ctx;
+    if (!entity_is_alive(e) || e->kind != ENT_VEHICLE) return 0;
+    const char *n = entity_type_name(e);
+    return n && (strstr(n, "chest_minecart") || strstr(n, "hopper_minecart"));
+}
+
+/* TileEntityHopper.getInventoryAtPosition(world, x, y, z): the block's inventory, else one of the inventory entities
+ * meeting the box of half a block around (x, y, z), picked with World.rand. A hopper asks with its own centre moved
+ * a block (the box is the block); a dropper with the integer corner of the block in front (the box straddles it). */
+static int inv_at(Inv *inv, World *w, double x, double y, double z) {
+    if (inv_open_block(inv, w, floor_i(x), floor_i(y), floor_i(z))) return 1;
+    Entity *list[64];
+    int n = world_entities_in_aabb(w, NULL, aabb(x - 0.5, y - 0.5, z - 0.5, x + 0.5, y + 0.5, z + 0.5), has_inventory,
+                                   NULL, list, 64);
+    if (n <= 0) return 0;
+    Entity *e = list[jr_next_int_n(&w->rand, n)];
+    int count = 0;
+    ItemStack *items = minecart_inventory(e, &count);
+    if (!items || count <= 0) return 0;
+    memset(inv, 0, sizeof *inv);
+    inv->w = w;
+    inv->kind = IK_CART;
+    inv->cart = e;
+    inv->per = inv->size = count;
+    for (int i = 0; i < count; i++) inv->slots[i] = stack_copy(&items[i]);
+    return 1;
+}
+
+/* the stacks back where they live: the tiles' Items (and a hopper's TransferCooldown), or the minecart's array */
+static void inv_sync(Inv *inv) {
+    if (inv->kind == IK_CART) {
+        int count = 0;
+        ItemStack *items = inv->cart && !inv->cart->isDead ? minecart_inventory(inv->cart, &count) : NULL;
+        for (int i = 0; items && i < count && i < inv->size; i++) {
+            stack_free(&items[i]);
+            items[i] = stack_copy(&inv->slots[i]);
         }
+        return;
     }
+    for (int k = 0; k < inv->ntile; k++) {
+        Nbt *t = tile_get(inv->w, inv->pos[k][0], inv->pos[k][1], inv->pos[k][2]);
+        if (!t) continue;
+        tile_items_save(inv->w, t, inv->slots + k * inv->per, inv->per);
+        if (inv->kind == IK_HOPPER && inv->cooldown != (int)nbt_int(t, "TransferCooldown", -1))
+            nbt_set_int(t, TAG_INT, "TransferCooldown", inv->cooldown);
+    }
+}
+
+/* TileEntity.markDirty of the tile holding slot n (-1: IInventory.markDirty of the whole inventory, which for
+ * InventoryLargeChest is the upper half's, then the lower half's). A minecart's markDirty does nothing. */
+static void inv_mark_dirty(Inv *inv, int n) {
+    inv_sync(inv);
+    if (inv->kind == IK_CART) return;
+    for (int k = 0; k < inv->ntile; k++) {
+        if (n >= 0 && n / inv->per != k) continue;
+        tile_mark_dirty(inv->w, inv->pos[k][0], inv->pos[k][1], inv->pos[k][2]);
+    }
+}
+
+static void inv_close(Inv *inv) {
+    inv_sync(inv);
     for (int i = 0; i < inv->size; i++) stack_free(&inv->slots[i]);
     inv->size = 0;
+}
+
+/* TileEntityLockableLoot: decrStackSize and setInventorySlotContents end in markDirty */
+static int inv_lockable_loot(const Inv *inv) { return inv->kind == IK_CHEST || inv->kind == IK_DISPENSER || inv->kind == IK_SHULKER; }
+
+/* IInventory.decrStackSize(n, 1) */
+static ItemStack inv_decr_one(Inv *inv, int n) {
+    ItemStack *s = &inv->slots[n];
+    ItemStack one = stack_copy(s);
+    if (stack_empty(s)) return one;
+    one.count = 1;
+    if (--s->count <= 0) stack_free(s);
+    inv_sync(inv);
+    if (inv_lockable_loot(inv)) inv_mark_dirty(inv, n);
+    return one;
+}
+
+/* IInventory.setInventorySlotContents(n, s); takes ownership of s */
+static void inv_set(Inv *inv, int n, ItemStack s) {
+    ItemStack *cur = &inv->slots[n];
+    /* TileEntityFurnace: a smelting item that is not the same item and tag restarts the cooking */
+    int furnace_new = inv->kind == IK_FURNACE && n == 0 &&
+                      !(!stack_empty(&s) && s.id == cur->id && s.damage == cur->damage && stack_tags_equal(&s, cur));
+    stack_free(cur);
+    *cur = s;
+    inv_sync(inv);
+    if (furnace_new) {
+        Nbt *t = tile_get(inv->w, inv->pos[0][0], inv->pos[0][1], inv->pos[0][2]);
+        if (t) {
+            nbt_set_int(t, TAG_SHORT, "CookTimeTotal", 200);   /* getCookTime */
+            nbt_set_int(t, TAG_SHORT, "CookTime", 0);
+        }
+        inv_mark_dirty(inv, n);
+    } else if (inv_lockable_loot(inv)) {
+        inv_mark_dirty(inv, n);
+    }
 }
 
 static int inv_is_sided(const Inv *inv) { return inv->kind == IK_FURNACE || inv->kind == IK_BREWING || inv->kind == IK_SHULKER; }
@@ -450,8 +605,12 @@ static int inv_item_valid(const Inv *inv, int n, const ItemStack *s) {
     case IK_BREWING:
         if (n == 3) return potion_helper_is_reagent(s);
         if (n == 4) return s->id == IT_BLAZE_POWDER;
-        return (s->id == IT_POTION || s->id == IT_SPLASH_POTION || s->id == IT_LINGERING_POTION || s->id == IT_GLASS_BOTTLE) &&
+        /* Forge's BrewingRecipeRegistry.isValidInput: vanilla's potions and bottle, or a mod recipe's input */
+        return (s->id == IT_POTION || s->id == IT_SPLASH_POTION || s->id == IT_LINGERING_POTION || s->id == IT_GLASS_BOTTLE ||
+                (mods_reg_brew_any() && mods_reg_brew_is_input(s))) &&
                stack_empty(&inv->slots[n]);
+    case IK_BEACON:   /* TileEntityBeacon: the four payment items */
+        return s->id == IT_EMERALD || s->id == IT_DIAMOND || s->id == IT_GOLD_INGOT || s->id == IT_IRON_INGOT;
     default: return 1;
     }
 }
@@ -493,15 +652,16 @@ static int inv_empty_for(const Inv *inv, Facing side) {  /* TileEntityHopper.isI
     return 1;
 }
 
-/* TileEntityHopper.insertStack. source may be NULL (item entity). side < 0 = null facing. Consumes / returns stack. */
+/* TileEntityHopper.insertStack. source may be NULL (item entity, or a dropper: neither is a hopper). side < 0 = null
+ * facing. Consumes / returns stack. Nothing caps the count at the slot's stack limit: a beacon's payment slot takes
+ * a hopper's emeralds one by one up to 64. */
 static ItemStack insert_stack(const Inv *source, Inv *dest, ItemStack s, int n, int side) {
-    ItemStack *cur = &dest->slots[n];
     if (!inv_can_insert(dest, &s, n, side)) return s;
     int moved = 0;
     int was_empty = inv_empty(dest);
+    ItemStack *cur = &dest->slots[n];
     if (stack_empty(cur)) {
-        if (dest->kind == IK_FURNACE && n == 0) dest->furnace_reset = 1;
-        *cur = s;
+        inv_set(dest, n, s);
         memset(&s, 0, sizeof s);
         moved = 1;
     } else if (stack_can_combine(cur, &s)) {
@@ -510,14 +670,15 @@ static ItemStack insert_stack(const Inv *source, Inv *dest, ItemStack s, int n, 
         s.count -= k;
         cur->count += k;
         moved = k > 0;
+        if (moved) inv_sync(dest);
     }
     if (moved) {
-        if (was_empty && dest->kind == IK_HOPPER && !(dest->cooldown > 8)) {
+        if (was_empty && dest->kind == IK_HOPPER && !(dest->cooldown > 8)) {   /* !mayTransfer() */
             int k = 0;
             if (source && source->kind == IK_HOPPER && dest->ticked >= source->ticked) k = 1;
             dest->cooldown = 8 - k;
         }
-        dest->dirty = 1;
+        inv_mark_dirty(dest, -1);
     }
     if (s.count <= 0) stack_free(&s);
     return s;
@@ -533,6 +694,19 @@ static ItemStack put_stack_all_slots(const Inv *source, Inv *dest, ItemStack s, 
         for (int i = 0; i < dest->size && !stack_empty(&s); i++) s = insert_stack(source, dest, s, i, side);
     }
     return s;
+}
+
+/* BlockDropper.dispense, the inventory branch: getInventoryAtPosition at the block in front's integer corner, then
+ * putStackInInventoryAllSlots(dropper, inventory, one item, facing.getOpposite()). Returns -1 when there is no
+ * inventory there (the dropper drops the item instead), 1 when the item went in, 0 when it did not. */
+int tile_dropper_insert(World *w, int x, int y, int z, int side, const ItemStack *one) {
+    Inv dest;
+    if (!inv_at(&dest, w, (double)x, (double)y, (double)z)) return -1;
+    ItemStack rest = put_stack_all_slots(NULL, &dest, stack_copy(one), side);
+    int ok = stack_empty(&rest);
+    stack_free(&rest);
+    inv_close(&dest);
+    return ok;
 }
 
 static int item_entity_alive(Entity *e, void *ctx) { (void)ctx; return e->kind == ENT_ITEM && entity_is_alive(e); }
@@ -567,6 +741,7 @@ static int hopper_insert_mod(World *w, Inv *self, int x, int y, int z, int side)
         stack_free(&one);
         if (taken) {
             if (--s->count <= 0) stack_free(s);
+            inv_sync(self);
             return 1;
         }
     }
@@ -590,6 +765,7 @@ static int hopper_extract_mod(World *w, Inv *self, int x, int y, int z) {
             if (stack_empty(&got)) { stack_free(&got); return 0; }
             if (stack_empty(d)) { stack_free(d); *d = got; }
             else { d->count++; stack_free(&got); }
+            inv_sync(self);
             return 1;
         }
         stack_free(&got);
@@ -597,44 +773,42 @@ static int hopper_extract_mod(World *w, Inv *self, int x, int y, int z) {
     return 0;
 }
 
-/* TileEntityHopper.transferItemsOut */
+/* TileEntityHopper.transferItemsOut: getInventoryForHopperTransfer is the inventory at the hopper's centre moved one
+ * block along its facing */
 static int hopper_transfer_out(World *w, Inv *self, int x, int y, int z, int facing) {
     Inv dest;
     int modded = hopper_insert_mod(w, self, x + FACE_DX[facing], y + FACE_DY[facing], z + FACE_DZ[facing], FACE_OPPOSITE[facing]);
     if (modded >= 0) return modded;
-    if (!inv_open(w, x + FACE_DX[facing], y + FACE_DY[facing], z + FACE_DZ[facing], &dest)) return 0;
+    if (!inv_at(&dest, w, x + 0.5 + FACE_DX[facing], y + 0.5 + FACE_DY[facing], z + 0.5 + FACE_DZ[facing])) return 0;
     Facing side = FACE_OPPOSITE[facing];
     int ok = 0;
     if (!inv_full_for(&dest, side)) {
         for (int i = 0; i < self->size; i++) {
-            ItemStack *s = &self->slots[i];
-            if (stack_empty(s)) continue;
-            ItemStack copy = stack_copy(s);
-            ItemStack one = stack_copy(s);
-            one.count = 1;
-            if (--s->count <= 0) stack_free(s);
-            ItemStack rest = put_stack_all_slots(self, &dest, one, (int)side);
+            if (stack_empty(&self->slots[i])) continue;
+            ItemStack copy = stack_copy(&self->slots[i]);
+            ItemStack rest = put_stack_all_slots(self, &dest, inv_decr_one(self, i), (int)side);
             if (stack_empty(&rest)) {
                 stack_free(&rest);
                 stack_free(&copy);
+                inv_mark_dirty(&dest, -1);
                 ok = 1;
                 break;
             }
             stack_free(&rest);
-            stack_free(s);
-            *s = copy;
+            inv_set(self, i, copy);
         }
     }
-    inv_close(w, &dest);
+    inv_close(&dest);
     return ok;
 }
 
-/* TileEntityHopper.pullItems */
+/* TileEntityHopper.pullItems: getSourceInventory is the inventory at the hopper's centre moved up a block; without
+ * one, the item entities in getCaptureItems' box */
 static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
     Inv src;
     int modded = hopper_extract_mod(w, self, x, y + 1, z);
     if (modded >= 0) return modded;
-    if (inv_open(w, x, y + 1, z, &src)) {
+    if (inv_at(&src, w, x + 0.5, y + 1.5, z + 0.5)) {
         int ok = 0;
         if (!inv_empty_for(&src, FACE_DOWN)) {
             int slots[54];
@@ -643,24 +817,20 @@ static int hopper_pull(World *w, Inv *self, int x, int y, int z) {
             for (int i = 0; i < n && !ok; i++) {
                 int k = sided ? slots[i] : i;
                 ItemStack *s = &src.slots[k];
-                if (stack_empty(s) || !inv_can_extract(&src, s, k, FACE_DOWN)) continue;
+                if (stack_empty(s) || !inv_can_extract(&src, s, k, FACE_DOWN)) continue;   /* pullItemFromSlot */
                 ItemStack copy = stack_copy(s);
-                ItemStack one = stack_copy(s);
-                one.count = 1;
-                if (--s->count <= 0) stack_free(s);
-                ItemStack rest = put_stack_all_slots(&src, self, one, -1);
+                ItemStack rest = put_stack_all_slots(&src, self, inv_decr_one(&src, k), -1);
                 if (stack_empty(&rest)) {
-                    src.dirty = 1;
+                    inv_mark_dirty(&src, -1);
                     ok = 1;
                     stack_free(&copy);
                 } else {
-                    stack_free(s);
-                    *s = copy;
+                    inv_set(&src, k, copy);
                 }
                 stack_free(&rest);
             }
         }
-        inv_close(w, &src);
+        inv_close(&src);
         return ok;
     }
     /* getCaptureItems: AABB(x - 0.5, y, z - 0.5, x + 0.5, y + 1.5, z + 0.5) around the hopper centre */
@@ -702,7 +872,7 @@ static void hopper_update(World *w, int x, int y, int z) {
     int facing = meta & 7;                          /* BlockHopper.getFacing */
     if (facing == FACE_UP || facing > 5) facing = FACE_DOWN;
     Inv self;
-    inv_open(w, x, y, z, &self);
+    inv_open_block(&self, w, x, y, z);
     self.cooldown = 0;
     self.ticked = rt->hopper_ticked;
     int moved = 0;
@@ -710,10 +880,9 @@ static void hopper_update(World *w, int x, int y, int z) {
     if (!hopper_is_full(&self)) moved = hopper_pull(w, &self, x, y, z) || moved;
     if (moved) {
         self.cooldown = 8;
-        self.dirty = 1;
+        inv_mark_dirty(&self, -1);
     }
-    nbt_set_int(t, TAG_INT, "TransferCooldown", self.cooldown);
-    inv_close(w, &self);
+    inv_close(&self);
 }
 
 /* ================================================================== TileEntityBeacon */
@@ -723,6 +892,9 @@ int beacon_valid_effect(int id) {
     default: return 0;
     }
 }
+
+void adv_trigger_construct_beacon(Player *p, int levels);   /* advancements.c */
+static int is_spectator_entity(const Entity *e);
 
 /* TileEntityBeacon.updateBeacon: updateSegmentColors (levels / isComplete) + addEffectsToPlayers */
 static void beacon_update_now(World *w, int x, int y, int z, Nbt *t) {
@@ -755,6 +927,16 @@ static void beacon_update_now(World *w, int x, int y, int z, Nbt *t) {
         nbt_set_int(t, TAG_INT, "Levels", levels);
         mark_modified(w, x, z);
     }
+    /* CriteriaTriggers.CONSTRUCT_BEACON for the (non-spectating) players in (x, y - 4, z)..(x, y, z) grown by 10 / 5 /
+     * 10, whenever the level went up (a missing Levels reads 0, as readFromNBT's getInteger) */
+    if (!w->is_remote && (old < 0 ? 0 : old) < levels) {
+        AABB box = aabb((double)x - 10.0, (double)(y - 4) - 5.0, (double)z - 10.0, (double)x + 10.0, (double)y + 5.0, (double)z + 10.0);
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_PLAYER && e->player && !is_spectator_entity(e) && aabb_intersects(e->bb, box))
+                adv_trigger_construct_beacon(e->player, levels);
+        }
+    }
     int primary = beacon_valid_effect((int)nbt_int(t, "Primary", 0));
     int secondary = beacon_valid_effect((int)nbt_int(t, "Secondary", 0));
     if (!complete || levels <= 0 || !primary) return;
@@ -767,7 +949,8 @@ static void beacon_update_now(World *w, int x, int y, int z, Nbt *t) {
         if (pass == 1 && !(levels >= 4 && primary != secondary && secondary)) break;
         for (int i = 0; i < count; i++) {
             Entity *e = world_entity_at(w, i);
-            if (e->kind != ENT_PLAYER || !e->player || !aabb_intersects(e->bb, box)) continue;
+            /* getEntitiesWithinAABB(EntityPlayer.class): EntitySelectors.NOT_SPECTATING */
+            if (e->kind != ENT_PLAYER || !e->player || is_spectator_entity(e) || !aabb_intersects(e->bb, box)) continue;
             if (pass == 0) entity_add_potion(e, primary, duration, amp, 1, 1);
             else entity_add_potion(e, secondary, duration, 0, 1, 1);
         }
@@ -789,7 +972,52 @@ static void beacon_tick(World *w, int x, int y, int z) {
 }
 
 /* ================================================================== MobSpawnerBaseLogic (server side) */
-static int same_entity_type(Entity *e, void *ctx) { return e->type == (const EntityType *)ctx; }
+/* World.getEntitiesWithinAABB(entity.getClass(), box): the entity's Java class and its subclasses - the only concrete
+ * entity classes with concrete subclasses are EntityZombie (husk, zombie pigman, zombie villager), EntitySpider (cave
+ * spider), EntitySlime (magma cube), EntityGuardian (elder guardian) and EntityCow (mooshroom) */
+static int same_entity_class(Entity *e, void *ctx) {
+    const EntityType *t = ctx;
+    if (e->type == t) return 1;
+    if (!e->type || !t || !t->name) return 0;
+    static const char *const SUB[][2] = {
+        {"minecraft:zombie", "minecraft:husk"}, {"minecraft:zombie", "minecraft:zombie_pigman"},
+        {"minecraft:zombie", "minecraft:zombie_villager"}, {"minecraft:spider", "minecraft:cave_spider"},
+        {"minecraft:slime", "minecraft:magma_cube"}, {"minecraft:guardian", "minecraft:elder_guardian"},
+        {"minecraft:cow", "minecraft:mooshroom"},
+    };
+    for (size_t i = 0; i < sizeof SUB / sizeof SUB[0]; i++)
+        if (!strcmp(t->name, SUB[i][0]) && entity_is_type(e, SUB[i][1])) return 1;
+    return 0;
+}
+
+/* AnvilChunkLoader.readWorldEntityPos(compound, world, x, y, z, false): the entity read from the compound and set at
+ * x/y/z with its own rotation, then its Passengers the same way (recursively), each riding it - none of them in the
+ * world yet */
+static Entity *spawner_read_entity(World *w, const Nbt *c, double x, double y, double z) {
+    Entity *e = entity_create_from_nbt(w, c, 0);
+    if (!e) return NULL;
+    entity_set_location_and_angles(e, x, y, z, e->rotationYaw, e->rotationPitch);
+    const Nbt *pl = nbt_get(c, "Passengers");
+    for (int k = 0; pl && pl->type == TAG_LIST && k < pl->count; k++) {
+        Entity *p = spawner_read_entity(w, pl->children[k], x, y, z);
+        if (p && !entity_start_riding(p, e, 1)) entity_free(p);
+    }
+    return e;
+}
+/* the entity and its passengers, never spawned */
+static void spawner_discard(Entity *e) {
+    while (e->passenger_count > 0) {
+        Entity *p = e->passengers[e->passenger_count - 1];
+        entity_dismount(p);
+        spawner_discard(p);
+    }
+    entity_free(e);
+}
+/* AnvilChunkLoader.spawnEntity: the entity, then (if it went in and is ridden) each passenger the same way */
+static void spawner_spawn_entity(World *w, Entity *e) {
+    world_add_entity(w, e);
+    for (int k = 0; k < e->passenger_count; k++) spawner_spawn_entity(w, e->passengers[k]);
+}
 
 /* WeightedRandom.getRandomItem over SpawnPotentials entries (Weight, default 1) */
 static const Nbt *spawner_pick_potential(World *w, const Nbt *pots) {
@@ -818,13 +1046,120 @@ static void spawner_set_spawn_data(Nbt *t, const Nbt *entry) {
     nbt_add(t, c);
 }
 
-/* MobSpawnerBaseLogic.resetTimer; returns the new delay */
+/* ---- [adv] what the compound cannot show of a MobSpawnerBaseLogic ----
+ * The compound is writeToNBT's picture of the logic, and different logics paint the same picture. potentialSpawns of
+ * a logic that was never read from NBT (a new TileEntityMobSpawner, a generated one) is empty, and writeToNBT then
+ * writes SpawnPotentials = [spawnData]; one read from NBT holds the list it read (readFromNBT clears it first, so an
+ * empty or missing list reads as empty). spawnData is either an object of its own (readFromNBT's new
+ * WeightedSpawnerEntity(1, SpawnData), or the constructor's pig) or one of potentialSpawns' entries itself, after
+ * setNextSpawnData(WeightedRandom.getRandomItem(potentialSpawns)) in resetTimer or in a readFromNBT without
+ * SpawnData. That decides what a spawn egg does - setEntityId writes the id into spawnData's compound, and so into
+ * the entry it is - and whether resetTimer draws from world.rand at all:
+ *   empty list         the egg's mob stays for good (writeToNBT writes it as the only potential)
+ *   spawnData its own  the egg's mob spawns until the next resetTimer picks a potential again
+ *   spawnData an entry the entry becomes the egg's mob too, for good
+ * The state is kept in the compound's list_type, which a TAG_COMPOUND does not use and which is never saved: a
+ * compound read from a chunk (or copied through the serializer) starts at SPAWNER_READ, which is resolved from its
+ * contents the first time the logic needs it, as readFromNBT would have. */
+static int spawner_pots_count(const Nbt *t) {
+    const Nbt *pots = nbt_get(t, "SpawnPotentials");
+    return pots && pots->type == TAG_LIST ? pots->count : 0;
+}
+
+/* writeToNBT's SpawnPotentials of a logic whose potentialSpawns is empty: [spawnData.toCompoundTag()], weight 1 */
+static void spawner_write_own_potential(Nbt *t) {
+    const Nbt *sd = nbt_get(t, "SpawnData");
+    Nbt *pots = nbt_add(t, nbt_new(TAG_LIST, "SpawnPotentials"));
+    pots->list_type = TAG_COMPOUND;
+    Nbt *e = nbt_new(TAG_COMPOUND, NULL);
+    Nbt *ent = sd && sd->type == TAG_COMPOUND ? nbt_clone(sd) : nbt_new(TAG_COMPOUND, NULL);
+    free(ent->name);
+    ent->name = xstrdup("Entity");
+    nbt_add(e, ent);
+    nbt_set_int(e, TAG_INT, "Weight", 1);
+    nbt_add(pots, e);
+}
+
+/* the logic's state, with SpawnData in place (SPAWNER_READ resolved as readFromNBT does, its random pick included) */
+static int spawner_link(World *w, int x, int z, Nbt *t) {
+    int link = (int)t->list_type;
+    if (link != SPAWNER_READ) return link;
+    const Nbt *sd = nbt_get(t, "SpawnData");
+    if (spawner_pots_count(t) == 0) {
+        link = SPAWNER_NEW;                      /* potentialSpawns empty: spawnData is the constructor's pig or its own */
+        if (!sd || sd->type != TAG_COMPOUND) {
+            if (sd) nbt_remove(t, "SpawnData");
+            nbt_set_string(nbt_add(t, nbt_new(TAG_COMPOUND, "SpawnData")), "id", "minecraft:pig");
+        }
+        spawner_write_own_potential(t);
+        mark_modified(w, x, z);
+    } else if (sd && sd->type == TAG_COMPOUND) {
+        link = SPAWNER_OWN;
+    } else {
+        const Nbt *pots = nbt_get(t, "SpawnPotentials");
+        const Nbt *e = spawner_pick_potential(w, pots);
+        int k = 0;
+        while (k < pots->count && pots->children[k] != e) k++;
+        if (sd) nbt_remove(t, "SpawnData");
+        if (e) spawner_set_spawn_data(t, e);
+        else nbt_set_string(nbt_add(t, nbt_new(TAG_COMPOUND, "SpawnData")), "id", "minecraft:pig");
+        link = e ? SPAWNER_ENTRY + k : SPAWNER_OWN;
+        mark_modified(w, x, z);
+    }
+    t->list_type = (TagType)link;
+    return link;
+}
+
+/* AnvilChunkLoader.loadEntities -> TileEntity.create: each tile entity of a chunk read from disk is made and
+ * readFromNBT'd, in the list's order, with its world set - so a spawner saved without SpawnData picks its potential
+ * from world.rand there and then, not at its first update */
+void tile_spawners_chunk_read(World *w, Chunk *c) {
+    if (!w || w->is_remote || !c || !c->tile_entities_nbt) return;
+    Nbt *list = c->tile_entities_nbt;
+    for (int i = 0; i < list->count; i++) {
+        Nbt *t = list->children[i];
+        if (t->type != TAG_COMPOUND || (int)t->list_type != SPAWNER_READ) continue;
+        const Nbt *idt = nbt_get(t, "id");
+        if (!idt || idt->type != TAG_STRING || !idt->str || (strcmp(idt->str, "minecraft:mob_spawner") && strcmp(idt->str, "mob_spawner"))) continue;
+        spawner_link(w, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "z", 0), t);
+    }
+}
+
+/* MobSpawnerBaseLogic.setEntityId (ItemMonsterPlacer.onItemUse on a spawner): the id goes into spawnData's compound -
+ * and so into SpawnPotentials where that compound is one of its entries, or where writeToNBT writes it as the only
+ * one. rl is the egg's id as a ResourceLocation. */
+void tile_spawner_set_entity_id(World *w, int x, int y, int z, const char *rl) {
+    Nbt *t = tile_get(w, x, y, z);
+    if (!t || !rl) return;
+    int link = spawner_link(w, x, z, t);
+    nbt_set_string(nbt_get(t, "SpawnData"), "id", rl);
+    if (link == SPAWNER_NEW) {
+        spawner_write_own_potential(t);
+    } else if (link >= SPAWNER_ENTRY) {
+        Nbt *pots = nbt_get(t, "SpawnPotentials");
+        Nbt *e = pots && link - SPAWNER_ENTRY < pots->count ? pots->children[link - SPAWNER_ENTRY] : NULL;
+        Nbt *ent = e && e->type == TAG_COMPOUND ? nbt_get(e, "Entity") : NULL;
+        if (ent && ent->type == TAG_COMPOUND) nbt_set_string(ent, "id", rl);
+    }
+    mark_modified(w, x, z);
+}
+
+/* MobSpawnerBaseLogic.resetTimer; returns the new delay. setNextSpawnData happens only when potentialSpawns is not
+ * empty - and then TileEntityMobSpawner's override calls notifyBlockUpdate(pos, state, state, 4), which sends the
+ * clients the tile with its new SpawnData (the mob in the cage) */
 static int spawner_reset_timer(World *w, int x, int y, int z, Nbt *t, int min, int max) {
     int delay = max <= min ? min : min + jr_next_int_n(&w->rand, max - min);
     const Nbt *pots = nbt_get(t, "SpawnPotentials");
-    if (pots && pots->type == TAG_LIST && pots->count > 0) {
+    if (spawner_link(w, x, z, t) != SPAWNER_NEW && pots && pots->type == TAG_LIST && pots->count > 0) {
         const Nbt *e = spawner_pick_potential(w, pots);
-        if (e) spawner_set_spawn_data(t, e);
+        if (e) {
+            int k = 0;
+            while (k < pots->count && pots->children[k] != e) k++;
+            spawner_set_spawn_data(t, e);
+            t->list_type = (TagType)(SPAWNER_ENTRY + k);
+            BState s = world_get_state(w, x, y, z);
+            if (w->on_block_change) w->on_block_change(w->listener_ctx, x, y, z, s, s, 4);
+        }
     }
     world_add_block_event(w, x, y, z, block_by_id(B_MOB_SPAWNER), 1, 0);
     mark_modified(w, x, z);
@@ -848,20 +1183,9 @@ static void spawner_update(World *w, int x, int y, int z) {
     }
     if (nbt_get(t, "SpawnRange")) spawn_range = (int16_t)nbt_int(t, "SpawnRange", 0);
     if (!world_is_any_player_within(w, x + 0.5, y + 0.5, z + 0.5, (double)player_range)) return;
-    Nbt *data = nbt_get(t, "SpawnData");
-    if (!data || data->type != TAG_COMPOUND) {
-        /* readFromNBT without SpawnData: a random potential, else the default pig */
-        const Nbt *pots = nbt_get(t, "SpawnPotentials");
-        const Nbt *e = pots && pots->type == TAG_LIST && pots->count > 0 ? spawner_pick_potential(w, pots) : NULL;
-        if (e) {
-            spawner_set_spawn_data(t, e);
-        } else {
-            Nbt *c = nbt_new(TAG_COMPOUND, "SpawnData");
-            nbt_set_string(c, "id", "minecraft:pig");
-            nbt_add(t, c);
-        }
-        mark_modified(w, x, z);
-    }
+    /* [adv] readFromNBT without SpawnData: a random potential, else the default pig (spawner_link) */
+    spawner_link(w, x, z, t);
+    Nbt *data;
     if (delay == -1) delay = spawner_reset_timer(w, x, y, z, t, min, max);
     if (delay > 0) {
         nbt_set_int(t, TAG_SHORT, "Delay", (int16_t)(delay - 1));
@@ -881,16 +1205,15 @@ static void spawner_update(World *w, int x, int y, int z) {
         else { r1 = jr_next_double(&w->rand); r2 = jr_next_double(&w->rand); ez = (double)z + (r1 - r2) * (double)spawn_range + 0.5; }
         const char *name = data ? nbt_string(data, "id", NULL) : NULL;
         const EntityType *type = name && name[0] ? entity_type_by_name(name) : NULL;
-        Entity *e = type && !(type->flags & ETF_UNKNOWN) ? entity_create_from_nbt(w, data, 0) : NULL;
+        Entity *e = type && !(type->flags & ETF_UNKNOWN) ? spawner_read_entity(w, data, ex, ey, ez) : NULL;
         if (!e) {                                   /* createEntityFromNBT == null: return (no timer reset) */
             nbt_set_int(t, TAG_SHORT, "Delay", 0);
             return;
         }
-        entity_set_location_and_angles(e, ex, ey, ez, e->rotationYaw, e->rotationPitch);
         Entity *near[256];
         AABB box = aabb_grow(aabb(x, y, z, x + 1, y + 1, z + 1), spawn_range, spawn_range, spawn_range);
-        if (world_entities_in_aabb(w, NULL, box, same_entity_type, (void *)type, near, 256) >= max_nearby) {
-            entity_free(e);
+        if (world_entities_in_aabb(w, NULL, box, same_entity_class, (void *)e->type, near, 256) >= max_nearby) {
+            spawner_discard(e);
             delay = spawner_reset_timer(w, x, y, z, t, min, max);
             nbt_set_int(t, TAG_SHORT, "Delay", (int16_t)delay);
             return;
@@ -900,20 +1223,13 @@ static void spawner_update(World *w, int x, int y, int z) {
         if (mob) {
             const EntityVT *vt = entity_vt(e);
             if ((vt->can_spawn_here && !vt->can_spawn_here(e)) || (vt->is_not_colliding && !vt->is_not_colliding(e))) {
-                entity_free(e);
+                spawner_discard(e);
                 continue;
             }
         }
         const Nbt *idtag = nbt_get(data, "id");
         if (data->count == 1 && idtag && idtag->type == TAG_STRING && mob) entity_after_spawn_init(e);
-        world_add_entity(w, e);
-        const Nbt *pl = nbt_get(data, "Passengers");
-        for (int k = 0; pl && pl->type == TAG_LIST && k < pl->count; k++) {
-            Entity *p = entity_create_from_nbt(w, pl->children[k], 1);
-            if (!p) continue;
-            entity_set_location_and_angles(p, ex, ey, ez, p->rotationYaw, p->rotationPitch);
-            entity_start_riding(p, e, 1);
-        }
+        spawner_spawn_entity(w, e);
         world_play_event(w, NULL, 2004, x, y, z, 0);
         if (mob) living_spawn_explosion_particles(e);
         spawned = 1;
@@ -940,7 +1256,12 @@ static void gateway_update(World *w, int x, int y, int z) {
     if (cooling) {
         rt->gateway_cooldown--;
     } else {
-        end_gateway_teleport(w, x, y, z, &rt->gateway_cooldown);   /* TileEntityEndGateway.teleportEntity */
+        /* TileEntityEndGateway.teleportEntity. The teleport can make tile entities (an exit gateway) and so move this
+         * cache entry: it works on a copy of the cooldown, written back through a fresh lookup */
+        int cooldown = rt->gateway_cooldown;
+        end_gateway_teleport(w, x, y, z, &cooldown);
+        rt = rt_get(w, x, y, z);
+        rt->gateway_cooldown = cooldown;
         if (age % 2400 == 0) {              /* triggerCooldown */
             rt->gateway_cooldown = 40;
             world_add_block_event(w, x, y, z, block_by_id(ID_END_GATEWAY), 1, 0);
@@ -949,7 +1270,7 @@ static void gateway_update(World *w, int x, int y, int z) {
         if (!t) return;
     }
     nbt_set_int(t, TAG_LONG, "Age", age);
-    if (spawning != (age < 200) || cooling != (rt->gateway_cooldown > 0)) mark_modified(w, x, z);
+    if (spawning != (age < 200) || cooling != (rt->gateway_cooldown > 0)) tile_mark_dirty(w, x, y, z);   /* markDirty */
 }
 
 /* ================================================================== chests, ender chests, shulker boxes */
@@ -958,6 +1279,48 @@ static int is_spectator_entity(const Entity *e) {
     return e && e->kind == ENT_PLAYER && e->player && e->player->game_type == 3;
 }
 static float sound_pitch(World *w) { return jr_next_float(&w->rand) * 0.1f + 0.9f; }
+
+/* EntityPlayer.openContainer, as far as TileEntityChest's resync asks about it: the chest halves of the ContainerChest
+ * each player has open (its lowerChestInventory, the chest or the InventoryLargeChest of both halves), kept from the
+ * screens' open and close calls below. Players are told apart by entity id. */
+typedef struct { World *w; int entity_id, n; int pos[2][3]; } ChestView;
+static ChestView *g_views;
+static int g_view_count, g_view_cap;
+
+static ChestView *chest_view(World *w, int entity_id, int create) {
+    for (int i = 0; i < g_view_count; i++) if (g_views[i].w == w && g_views[i].entity_id == entity_id) return &g_views[i];
+    if (!create) return NULL;
+    if (g_view_count == g_view_cap) {
+        g_view_cap = g_view_cap ? g_view_cap * 2 : 8;
+        g_views = xrealloc(g_views, sizeof *g_views * (size_t)g_view_cap);
+    }
+    ChestView *v = &g_views[g_view_count++];
+    memset(v, 0, sizeof *v);
+    v->w = w;
+    v->entity_id = entity_id;
+    return v;
+}
+static void chest_view_set(World *w, Entity *player, int x, int y, int z, int open) {
+    if (!player || player->kind != ENT_PLAYER) return;
+    ChestView *v = chest_view(w, player->id, open);
+    if (!v) return;
+    for (int k = 0; k < v->n; k++) {
+        if (v->pos[k][0] != x || v->pos[k][1] != y || v->pos[k][2] != z) continue;
+        if (open) return;
+        v->pos[k][0] = v->pos[v->n - 1][0]; v->pos[k][1] = v->pos[v->n - 1][1]; v->pos[k][2] = v->pos[v->n - 1][2];
+        v->n--;
+        break;
+    }
+    if (open && v->n < 2) { v->pos[v->n][0] = x; v->pos[v->n][1] = y; v->pos[v->n][2] = z; v->n++; }
+    if (!v->n) *v = g_views[--g_view_count];
+}
+static int chest_viewer(Entity *e, void *ctx) {
+    const int *p = ctx;
+    if (e->kind != ENT_PLAYER || is_spectator_entity(e)) return 0;   /* EntitySelectors.NOT_SPECTATING */
+    ChestView *v = chest_view(e->world, e->id, 0);
+    for (int k = 0; v && k < v->n; k++) if (v->pos[k][0] == p[0] && v->pos[k][1] == p[1] && v->pos[k][2] == p[2]) return 1;
+    return 0;
+}
 
 /* TileEntityChest.openInventory / closeInventory, TileEntityEnderChest.openChest / closeChest (via
  * InventoryEnderChest), TileEntityShulkerBox.openInventory / closeInventory. delta > 0 opens, otherwise closes.
@@ -969,6 +1332,7 @@ void tile_container_use(World *w, int x, int y, int z, int delta, Entity *player
     int open = delta > 0;
     if (!tile_get_or_create(w, x, y, z)) return;
     if (id == B_CHEST || id == B_TRAPPED_CHEST) {
+        chest_view_set(w, player, x, y, z, open);   /* the player's openContainer, spectator or not */
         if (is_spectator_entity(player)) return;
         TileRt *rt = rt_get(w, x, y, z);
         if (open && rt->players_using < 0) rt->players_using = 0;
@@ -1023,14 +1387,27 @@ int tile_receive_client_event(World *w, int x, int y, int z, int id, int param) 
     return 0;
 }
 
-/* TileEntityChest.update / TileEntityEnderChest.update: lid angle and the open / close sounds. The chest's
- * 200-tick numPlayersUsing resync against the players' open containers is not modelled (the GUI reports every
- * open and close through tile_container_use). */
+/* TileEntityChest.update / TileEntityEnderChest.update: the resync, lid angle and the open / close sounds. A chest
+ * that thinks it is open recounts its viewers every 200 ticks (offset by its position): the players, spectators
+ * left out, whose bounding box meets the block grown by 5 and whose open ContainerChest shows this chest - so a
+ * viewer who stepped more than 5 blocks away stops counting. The trapped chest's neighbours are not told. An ender
+ * chest instead repeats its block event 1 with numPlayersUsing every 20 ticks. */
 static void chest_update(World *w, int x, int y, int z) {
     int id = BS_ID(world_get_state(w, x, y, z));
     int ender = id == B_ENDER_CHEST;
     if (!ender && id != B_CHEST && id != B_TRAPPED_CHEST) return;
     TileRt *rt = rt_get(w, x, y, z);
+    ++rt->ticks_since_sync;
+    if (ender) {
+        if (rt->ticks_since_sync % 20 * 4 == 0) world_add_block_event(w, x, y, z, block_by_id(id), 1, rt->players_using);
+    } else if (rt->players_using != 0 && (rt->ticks_since_sync + x + y + z) % 200 == 0) {
+        int pos[3] = {x, y, z};
+        AABB box = aabb((double)((float)x - 5.0f), (double)((float)y - 5.0f), (double)((float)z - 5.0f),
+                        (double)((float)(x + 1) + 5.0f), (double)((float)(y + 1) + 5.0f), (double)((float)(z + 1) + 5.0f));
+        Entity *found[64];
+        rt->players_using = world_entities_in_aabb(w, NULL, box, chest_viewer, pos, found, 64);
+        rt = rt_get(w, x, y, z);
+    }
     /* checkForAdjacentChests: the half with a chest of the same type at -X or -Z stays silent */
     int xpos = 0, zpos = 0, neg = 0;
     if (!ender) {
@@ -1071,16 +1448,22 @@ static AABB shulker_top_box(int x, int y, int z, Facing f, float progress) {
 }
 
 /* TileEntityShulkerBox.moveCollidedEntities */
+/* getEntitiesWithinAABBExcludingEntity (EntitySelectors.NOT_SPECTATING) and getPushReaction() != IGNORE: not an area
+ * effect cloud or a marker armour stand (whose preventEntitySpawning is off) */
+static int shulker_pushable(Entity *e, void *ctx) {
+    (void)ctx;
+    if (is_spectator_entity(e) || entity_is_type(e, "area_effect_cloud")) return 0;
+    return !(entity_is_type(e, "armor_stand") && !e->prevent_spawning);
+}
 static void shulker_move_entities(World *w, int x, int y, int z, float progress) {
     BState s = world_get_state(w, x, y, z);
     if (!is_shulker_id(BS_ID(s))) return;
     Facing f = (Facing)bs_get(s, &PROP_FACING);
     AABB box = shulker_top_box(x, y, z, f, progress);
-    Entity *list[64];
-    int n = world_entities_in_aabb(w, NULL, box, NULL, NULL, list, 64);
+    Entity *list[256];
+    int n = world_entities_in_aabb(w, NULL, box, shulker_pushable, NULL, list, 256);
     for (int i = 0; i < n; i++) {
         Entity *e = list[i];
-        if (entity_is_type(e, "area_effect_cloud")) continue;   /* getPushReaction() == IGNORE */
         double d = 0.0;
         int positive = FACE_DX[f] + FACE_DY[f] + FACE_DZ[f] > 0;
         switch (f) {
@@ -1139,20 +1522,32 @@ void tile_shulker_on_harvested(World *w, int x, int y, int z, Entity *player) {
 /* Read from BlockShulkerBox.breakBlock, which world.c runs after the new block is already in place. */
 int tile_shulker_destroyed_by_creative(World *w, int x, int y, int z) { return rt_get(w, x, y, z)->shulker_creative; }
 
+/* world_close (through blocks_redstone_forget_world): every runtime entry and chest view of a closed World goes, so a
+ * World allocated later at the same address starts from nothing */
+void tile_tick_forget_world(World *w) {
+    TileRtTable *t = w->tile_rt;
+    if (t) {
+        free(t->tab);
+        free(t);
+        w->tile_rt = NULL;
+    }
+    for (int i = 0; i < g_view_count; )
+        if (g_views[i].w == w) g_views[i] = g_views[--g_view_count];
+        else i++;
+}
+
 /* A new TileEntity replaces the old one when the block changes: forget the transient fields of the old one. */
 void tile_rt_reset(World *w, int x, int y, int z) {
-    if (!g_rt_cap) return;
-    unsigned h = rt_hash(w, x, y, z) & (unsigned)(g_rt_cap - 1);
-    while (g_rt[h].used) {
-        TileRt *e = &g_rt[h];
-        if (e->w == w && e->x == x && e->y == y && e->z == z) {
-            TileRt keep = *e;
-            memset(e, 0, sizeof *e);
-            e->w = keep.w; e->x = keep.x; e->y = keep.y; e->z = keep.z; e->used = 1; e->last_seen = keep.last_seen;
-            e->brew_ingredient = -1; e->brew_filled = -1;
+    TileRtTable *t = w->tile_rt;
+    if (!t || !t->cap) return;
+    unsigned h = rt_hash(w, x, y, z) & (unsigned)(t->cap - 1);
+    while (t->tab[h].used) {
+        TileRt *e = &t->tab[h];
+        if (e->x == x && e->y == y && e->z == z) {
+            rt_clear(e);
             return;
         }
-        h = (h + 1) & (unsigned)(g_rt_cap - 1);
+        h = (h + 1) & (unsigned)(t->cap - 1);
     }
 }
 
@@ -1169,6 +1564,17 @@ void tile_piston_progress(World *w, int x, int y, int z, float *last, float *pro
     *last = rt->piston_last;
     *progress = rt->piston_progress;
 }
+int tile_piston_actual(World *w, int x, int y, int z, BState *out) {
+    TileRt *rt = rt_get(w, x, y, z);
+    if (!rt->piston_has_actual) return 0;
+    *out = rt->piston_actual;
+    return 1;
+}
+void tile_piston_set_actual(World *w, int x, int y, int z, BState s) {
+    TileRt *rt = rt_get(w, x, y, z);
+    rt->piston_actual = s;
+    rt->piston_has_actual = 1;
+}
 void tile_piston_set_progress(World *w, int x, int y, int z, float last, float progress) {
     TileRt *rt = rt_get(w, x, y, z);
     rt->piston_last = last;
@@ -1182,13 +1588,17 @@ void tile_piston_set_progress(World *w, int x, int y, int z, float last, float p
 }
 
 /* ================================================================== World.tickableTileEntities */
-enum { TK_NONE, TK_BREWING, TK_HOPPER, TK_BEACON, TK_SPAWNER, TK_DAYLIGHT, TK_GATEWAY, TK_CHEST, TK_SHULKER, TK_PISTON };
+enum { TK_NONE, TK_BREWING, TK_HOPPER, TK_BEACON, TK_SPAWNER, TK_DAYLIGHT, TK_GATEWAY, TK_CHEST, TK_SHULKER, TK_PISTON,
+       TK_FURNACE, TK_MOD };   /* TK_MOD: a Forge or Lua mod's ITickable tile (mods_tiles.c) */
+int  (*g_mods_tile_record_hook)(World *w, const Nbt *record);
+void (*g_mods_tile_tick_at_hook)(World *w, int x, int y, int z);
 
 static int tick_kind(const char *id) {
     if (!id) return TK_NONE;
     if (!strncmp(id, "minecraft:", 10)) {
         id += 10;
         if (!strcmp(id, "hopper")) return TK_HOPPER;
+        if (!strcmp(id, "furnace")) return TK_FURNACE;
         if (!strcmp(id, "brewing_stand")) return TK_BREWING;
         if (!strcmp(id, "beacon")) return TK_BEACON;
         if (!strcmp(id, "mob_spawner")) return TK_SPAWNER;
@@ -1199,21 +1609,20 @@ static int tick_kind(const char *id) {
         if (!strcmp(id, "piston")) return TK_PISTON;
         return TK_NONE;
     }
-    /* pre-1.11 ids */
-    if (!strcmp(id, "Hopper")) return TK_HOPPER;
-    if (!strcmp(id, "Cauldron")) return TK_BREWING;
-    if (!strcmp(id, "Beacon")) return TK_BEACON;
-    if (!strcmp(id, "MobSpawner")) return TK_SPAWNER;
-    if (!strcmp(id, "DLDetector")) return TK_DAYLIGHT;
-    if (!strcmp(id, "EndGateway")) return TK_GATEWAY;
-    if (!strcmp(id, "Chest") || !strcmp(id, "EnderChest")) return TK_CHEST;
-    if (!strcmp(id, "ShulkerBox")) return TK_SHULKER;
-    if (!strcmp(id, "Piston")) return TK_PISTON;
-    return TK_NONE;
+    return TK_NONE;   /* pre-1.11 ids were renamed by the data fixer (TileEntityId) when the chunk was read */
 }
 
-typedef struct { int x, y, z, kind; } TickRef;
+typedef struct { int x, y, z, kind; uint32_t key; } TickRef;
 
+static int tick_ref_cmp(const void *a, const void *b) {
+    uint32_t ka = ((const TickRef *)a)->key, kb = ((const TickRef *)b)->key;
+    return ka < kb ? -1 : ka > kb;
+}
+
+/* World.updateEntities, the tile entity half: every ITickable tile entity in World.tickableTileEntities order (the
+ * order keys of tileentity.c), when it is still valid, its block is loaded and the world border contains it. A tile
+ * entity removed during the pass is skipped, and one made during the pass (World.addedTileEntityList, which a
+ * replaced one also lands in) first ticks in the next pass. */
 void tile_entities_tick(World *w) {
     if (!w || w->is_remote || !w->chunk_hash) return;
     static TickRef *refs;
@@ -1221,26 +1630,37 @@ void tile_entities_tick(World *w) {
     int n = 0;
     for (int i = 0; i < w->chunk_hash_cap; i++) {
         for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
-            const Nbt *list = c->tile_entities_nbt;
+            Nbt *list = c->tile_entities_nbt;
             if (!list || list->count == 0) continue;
             for (int k = 0; k < list->count; k++) {
-                const Nbt *te = list->children[k];
+                Nbt *te = list->children[k];
                 const Nbt *idt = te->type == TAG_COMPOUND ? nbt_get(te, "id") : NULL;
                 int kind = idt && idt->type == TAG_STRING ? tick_kind(idt->str) : TK_NONE;
+                /* a mod's tile entity ticks in the same list, where its record stands (World.tickableTileEntities
+                 * holds every ITickable, vanilla's and the mods' alike) */
+                if (kind == TK_NONE && g_mods_tile_record_hook && g_mods_tile_record_hook(w, te)) kind = TK_MOD;
                 if (kind == TK_NONE) continue;
                 if (n == cap) { cap = cap ? cap * 2 : 64; refs = xrealloc(refs, sizeof *refs * (size_t)cap); }
-                refs[n].x = (int)nbt_int(te, "x", 0);
-                refs[n].y = (int)nbt_int(te, "y", 0);
-                refs[n].z = (int)nbt_int(te, "z", 0);
-                refs[n].kind = kind;
-                n++;
+                TickRef *r = &refs[n++];
+                r->x = (int)nbt_int(te, "x", 0);
+                r->y = (int)nbt_int(te, "y", 0);
+                r->z = (int)nbt_int(te, "z", 0);
+                r->kind = kind;
+                r->key = tile_order_key(te, r->x, r->y, r->z);
+                /* a compound some path added without World.setTileEntity's bookkeeping joins the list now */
+                if (!r->key) { tile_order_assign(w, te, r->x, r->y, r->z); r->key = tile_order_key(te, r->x, r->y, r->z); }
             }
         }
     }
+    if (n > 1) qsort(refs, (size_t)n, sizeof *refs, tick_ref_cmp);
     for (int i = 0; i < n; i++) {
         const TickRef *r = &refs[i];
-        if (!world_get_chunk_if_loaded(w, r->x >> 4, r->z >> 4)) continue;   /* unloaded by an earlier update */
+        if (!world_is_chunk_loaded(w, r->x >> 4, r->z >> 4)) continue;   /* isBlockLoaded: unloaded by an earlier update */
+        if (!world_border_allows(w, r->x, r->z)) continue;                     /* worldBorder.contains(pos) */
+        if (tile_order_key(tile_get(w, r->x, r->y, r->z), r->x, r->y, r->z) != r->key) continue;   /* isInvalid */
+        rt_sync(w, r->x, r->y, r->z, r->key);
         switch (r->kind) {
+        case TK_FURNACE: tile_furnace_update(w, r->x, r->y, r->z); break;
         case TK_BREWING: brewing_update(w, r->x, r->y, r->z); break;
         case TK_HOPPER: hopper_update(w, r->x, r->y, r->z); break;
         case TK_BEACON: beacon_tick(w, r->x, r->y, r->z); break;
@@ -1250,8 +1670,55 @@ void tile_entities_tick(World *w) {
         case TK_CHEST: chest_update(w, r->x, r->y, r->z); break;
         case TK_SHULKER: shulker_update(w, r->x, r->y, r->z); break;
         case TK_PISTON: block_piston_tile_update(w, r->x, r->y, r->z); break;
+        case TK_MOD: if (g_mods_tile_tick_at_hook) g_mods_tile_tick_at_hook(w, r->x, r->y, r->z); break;
         default: break;
         }
     }
     dragon_fight_tick(w);   /* WorldProviderEnd.onWorldUpdateEntities -> DragonFightManager.tick */
+}
+
+/* (misc sweep) World.updateEntities on a WorldClient: every ITickable tile entity the client has is updated too, with
+ * world.isRemote true, which leaves two whose update does anything a player can see or feel beyond what the
+ * renderer animates itself (chest lids, the beacon beam, the spawner's spin): TileEntityPiston - the moving block
+ * advances, pushes the entities it meets, the local player and the slime launch included, and at the end puts its
+ * block down (the server's SPacketBlockChange agrees) - and TileEntityShulkerBox, whose lid opens and closes and
+ * pushes the entities on it. The client created both itself: SPacketBlockAction runs the block's eventReceived
+ * (world_add_block_event), as vanilla's client does. Hoppers, brewing stands, daylight detectors, gateways and the
+ * dragon fight do their work behind !world.isRemote. */
+void tile_entities_tick_client(World *w) {
+    if (!w || !w->is_remote || !w->chunk_hash) return;
+    static TickRef *refs;
+    static int cap;
+    int n = 0;
+    for (int i = 0; i < w->chunk_hash_cap; i++) {
+        for (Chunk *c = w->chunk_hash[i]; c; c = c->hash_next) {
+            Nbt *list = c->tile_entities_nbt;
+            if (!list || list->count == 0) continue;
+            for (int k = 0; k < list->count; k++) {
+                Nbt *te = list->children[k];
+                const Nbt *idt = te->type == TAG_COMPOUND ? nbt_get(te, "id") : NULL;
+                int kind = idt && idt->type == TAG_STRING ? tick_kind(idt->str) : TK_NONE;
+                if (kind != TK_PISTON && kind != TK_SHULKER) continue;
+                if (n == cap) { cap = cap ? cap * 2 : 64; refs = xrealloc(refs, sizeof *refs * (size_t)cap); }
+                TickRef *r = &refs[n++];
+                r->x = (int)nbt_int(te, "x", 0);
+                r->y = (int)nbt_int(te, "y", 0);
+                r->z = (int)nbt_int(te, "z", 0);
+                r->kind = kind;
+                r->key = tile_order_key(te, r->x, r->y, r->z);
+                if (!r->key) { tile_order_assign(w, te, r->x, r->y, r->z); r->key = tile_order_key(te, r->x, r->y, r->z); }
+            }
+        }
+    }
+    /* the client's own World.tickableTileEntities order, as on the server */
+    if (n > 1) qsort(refs, (size_t)n, sizeof *refs, tick_ref_cmp);
+    for (int i = 0; i < n; i++) {
+        const TickRef *r = &refs[i];
+        if (!world_get_chunk_if_loaded(w, r->x >> 4, r->z >> 4)) continue;
+        if (!world_border_allows(w, r->x, r->z)) continue;
+        if (tile_order_key(tile_get(w, r->x, r->y, r->z), r->x, r->y, r->z) != r->key) continue;   /* isInvalid */
+        rt_sync(w, r->x, r->y, r->z, r->key);
+        if (r->kind == TK_PISTON) block_piston_tile_update(w, r->x, r->y, r->z);
+        else shulker_update(w, r->x, r->y, r->z);
+    }
 }

@@ -520,45 +520,21 @@ static Screen *open_workbench(Game *g, int x, int y, int z) {
 }
 
 /* ================================================================== furnace */
-static int xp_bar_cap(int level) { return level >= 30 ? 112 + (level - 30) * 9 : level >= 15 ? 37 + (level - 15) * 5 : 7 + level * 2; }
 
-/* EntityPlayer.addExperience (orbs are not spawned: the experience is given directly) */
-static void give_experience(Player *p, int amount) {
-    int max = 0x7FFFFFFF - p->xp_total;
-    if (amount > max) amount = max;
-    p->score += amount;
-    p->xp += (float)amount / (float)xp_bar_cap(p->xp_level);
-    p->xp_total += amount;
-    while (p->xp >= 1.0f) {
-        p->xp = (p->xp - 1.0f) * (float)xp_bar_cap(p->xp_level);
-        p->xp_level++;
-        p->xp /= (float)xp_bar_cap(p->xp_level);
-    }
-}
-
-/* SlotFurnaceOutput.onCrafting */
+/* SlotFurnaceOutput.onCrafting: [items] the statistic and the experience orbs are the server's (a client's world
+ * does nothing here) */
 static void furnace_award(Container *c, const ItemStack *out) {
     Player *p = c->g ? c->g->player : NULL;
     int n = c->removed;
     c->removed = 0;
-    if (!p || n <= 0) return;
-    float f = furnace_smelting_xp(out);
-    if (f == 0.0f) return;
-    if (f < 1.0f) {
-        int k = (int)floor((float)n * f);
-        if (k < (int)ceil((float)n * f) && (double)rand() / ((double)RAND_MAX + 1.0) < (double)((float)n * f - (float)k)) k++;
-        n = k;
-    } else {
-        n = (int)((float)n * f);
-    }
-    if (n > 0) give_experience(p, n);
+    if (p) furnace_output_taken(&p->e, out, n);
 }
 
 static void furnace_on_take(Container *c, int i, ItemStack *taken) {
     if (c->slots[i].kind == SK_FURNACE_OUT) furnace_award(c, taken);
 }
 
-static ItemStack transfer_furnace(Container *c, int n) {
+ItemStack gui_transfer_furnace(Container *c, int n) {
     ItemStack ret = stack_make(0, 0, 0);
     ItemStack *s2 = c->slots[n].st;
     if (stack_empty(s2)) return ret;
@@ -612,7 +588,7 @@ static Screen *open_furnace(Game *g, int x, int y, int z) {
     container_add(c, &t->items[2], INV_TILE, 2, 116, 35, SK_FURNACE_OUT);
     container_add_player_inventory(c, g->player, 8, 84);
     c->owner = t;
-    c->transfer = transfer_furnace;
+    c->transfer = gui_transfer_furnace;
     c->on_take = furnace_on_take;
     cs->draw_bg = furnace_bg;
     tile_reload(cs, g);
@@ -677,7 +653,7 @@ static Screen *open_shulker(Game *g, int x, int y, int z) {
 }
 
 /* ================================================================== brewing stand (screen + persistence; no brewing logic) */
-static ItemStack transfer_brewing(Container *c, int n) {
+ItemStack gui_transfer_brewing(Container *c, int n) {
     ItemStack ret = stack_make(0, 0, 0);
     ItemStack *s2 = c->slots[n].st;
     if (stack_empty(s2)) return ret;
@@ -741,7 +717,7 @@ static Screen *open_brewing(Game *g, int x, int y, int z) {
     container_add(c, &t->items[4], INV_TILE, 4, 17, 17, SK_BREW_FUEL);
     container_add_player_inventory(c, g->player, 8, 84);
     c->owner = t;
-    c->transfer = transfer_brewing;
+    c->transfer = gui_transfer_brewing;
     c->on_take = brewing_on_take;
     cs->draw_bg = brewing_bg;
     tile_reload(cs, g);

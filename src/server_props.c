@@ -630,9 +630,10 @@ void sv_userlist_save(ServerUserList *l) {
     int kind = list_kind(l);
     Buf b = {0};
     if (kind == UL_CACHE) {
-        /* PlayerProfileCache: a plain Gson, one line */
+        /* PlayerProfileCache: a plain Gson, one line, the most recently used profile first, at most 1000
+         * (getEntriesWithLimit) */
         buf_push(&b, "[", 1);
-        for (int i = 0; i < l->n; i++) {
+        for (int i = 0; i < l->n && i < 1000; i++) {
             if (i) buf_push(&b, ",", 1);
             buf_push(&b, "{\"name\":", 8);
             json_escape_into(&b, l->v[i].name);
@@ -712,7 +713,7 @@ void sv_userlists_load(void) {
     userlist_load(&g_server.whitelist, "whitelist.json");
     userlist_load(&g_server.banned_players, "banned-players.json");
     userlist_load(&g_server.banned_ips, "banned-ips.json");
-    userlist_load(&g_server.usercache, "usercache.json");
+    sv_usercache_load();
 }
 
 ServerUser *sv_userlist_add(ServerUserList *l) {
@@ -746,23 +747,97 @@ int sv_userlist_remove(ServerUserList *l, ServerUser *u) {
     return 1;
 }
 
-/* PlayerProfileCache.addEntry: the entry expires a month from now */
+/* the profile cache's list is PlayerProfileCache.gameProfiles, most recently used first: an entry moved to the
+ * front keeps its fields */
+static ServerUser *usercache_to_front(ServerUserList *l, ServerUser *u) {
+    ServerUser t = *u;
+    int i = (int)(u - l->v);
+    memmove(l->v + 1, l->v, sizeof *l->v * (size_t)i);
+    l->v[0] = t;
+    return &l->v[0];
+}
+
+/* PlayerProfileCache's constructor: usercache.json read in the order it was saved (load() puts the entries back
+ * through addEntry in reverse, each at the front). The integrated server has one as well, in the game directory
+ * (Minecraft.launchIntegratedServer); a missing file is no error and nothing is written until an entry is added. */
+void sv_usercache_load(void) {
+    ServerUserList *l = &g_server.usercache;
+    l->n = 0;
+    snprintf(l->file, sizeof l->file, "usercache.json");
+    char path[1200];
+    if (!list_path(l, path, sizeof path)) return;
+    size_t len = 0;
+    uint8_t *raw = file_read(path, &len);
+    if (!raw) return;
+    free(raw);
+    userlist_load(l, "usercache.json");
+}
+
+/* PlayerProfileCache.addEntry: the entry expires a month from now and goes to the front, replacing the profile's
+ * old entry (by UUID) */
 void sv_usercache_add(const char *name, const char *uuid) {
     ServerUserList *l = &g_server.usercache;
     if (!l->file[0]) snprintf(l->file, sizeof l->file, "usercache.json");
     ServerUser *u = sv_userlist_find(l, uuid, NULL);
-    if (!u) u = sv_userlist_add(l);
+    if (!u) {
+        u = sv_userlist_add(l);
+        memset(u, 0, sizeof *u);
+    }
+    u = usercache_to_front(l, u);
     snprintf(u->name, sizeof u->name, "%s", name);
     snprintf(u->uuid, sizeof u->uuid, "%s", uuid);
     user_date(u->expires_on, sizeof u->expires_on, 30LL * 24 * 3600 * 1000);
     sv_userlist_save(l);
 }
 
+/* PlayerProfileCache.getGameProfileForUsername, as far as the cache goes: an expired entry is dropped, a live one
+ * moves to the front, and the file is saved either way. (An unknown name is looked up with Mojang's profile
+ * repository there - an online service, not done here - and, the server being offline, otherwise becomes an
+ * offline profile: callers that need that do it themselves.) */
 int sv_usercache_lookup(const char *name, char uuid[37], char real_name[17]) {
-    ServerUser *u = sv_userlist_find(&g_server.usercache, NULL, name);
+    ServerUserList *l = &g_server.usercache;
+    ServerUser *u = NULL;
+    for (int i = 0; i < l->n && !u; i++) if (l->v[i].name[0] && ci_eq(l->v[i].name, name)) u = &l->v[i];
+    if (u) {
+        char now[40];
+        user_date(now, sizeof now, 0);
+        if (u->expires_on[0] && strncmp(now, u->expires_on, 19) >= 0) {   /* the same textual order as the bans */
+            memmove(u, u + 1, sizeof *u * (size_t)(l->n - (int)(u - l->v) - 1));
+            l->n--;
+            u = NULL;
+        } else {
+            u = usercache_to_front(l, u);
+        }
+    }
+    sv_userlist_save(l);
     if (!u) return 0;
     if (uuid) snprintf(uuid, 37, "%s", u->uuid);
     if (real_name) snprintf(real_name, 17, "%s", u->name);
+    return 1;
+}
+
+/* PlayerProfileCache.getProfileByUUID (no expiry test, no reordering): 1 with the name, 0 when the cache does not
+ * know the UUID, -1 when no server is running (World.getMinecraftServer() == null) */
+int server_profile_by_uuid(const char *uuid, char *name, size_t n) {
+    if (!g_server.running) return -1;
+    ServerUserList *l = &g_server.usercache;
+    for (int i = 0; i < l->n; i++)
+        if (l->v[i].uuid[0] && ci_eq(l->v[i].uuid, uuid)) { if (name && n) snprintf(name, n, "%s", l->v[i].name); return 1; }
+    return 0;
+}
+
+/* PlayerProfileCache.getGameProfileForUsername for the game's own callers (Village.writeVillageDataToNBT): the
+ * cached profile's UUID, or - the server being offline - the offline UUID of the name, which is then cached as
+ * addEntry would. -1 when no server is running. */
+int server_profile_by_name(const char *name, char uuid[37]) {
+    if (!g_server.running || !name || !name[0]) return -1;
+    if (sv_usercache_lookup(name, uuid, NULL)) return 1;
+    uint8_t id[16];
+    uint64_t most = 0, least = 0;
+    sv_offline_uuid(name, id);
+    for (int i = 0; i < 8; i++) { most = most << 8 | id[i]; least = least << 8 | id[8 + i]; }
+    uuid_to_string((int64_t)most, (int64_t)least, uuid);
+    sv_usercache_add(name, uuid);
     return 1;
 }
 

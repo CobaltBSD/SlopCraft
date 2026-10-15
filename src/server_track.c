@@ -25,6 +25,7 @@
  * Per player: the tracking set of each entry (which players see it) and EntityPlayerMP.entityRemoveQueue, the
  * batch of ids that becomes one SPacketDestroyEntities at the end of the tick.  Everything else is per entity. */
 #include "server_internal.h"
+#include "mods.h"   /* Forge's PlayerEvent.StartTracking / StopTracking (mods agent) */
 #include "world.h"
 #include "util.h"
 #include <math.h>
@@ -63,7 +64,7 @@ typedef struct SvTrackEntry {
     int player_entities_updated;
     int ticks_since_forced_teleport;
     int riding_entity, on_ground;
-    int passengers[4], passenger_count;
+    int *passengers, passenger_count;   /* the passenger ids last sent (malloc'd) */
     ServerPlayer **tracking;
     int tracking_count, tracking_cap;
     /* the watcher mirror */
@@ -171,8 +172,9 @@ static void meta_entity(MetaSet *m, const Entity *e) {
 static void meta_living_base(MetaSet *m, const Entity *e) {
     const Living *lv = e->lv;
     int hs = 0;
-    int hand = lv->active_hand, in_use = lv->item_in_use_count;
-    /* a player's activeHand is the Player's own (item_use.c), not the Living fields the mobs use */
+    /* [items] a mob's HAND_STATES is its flag as setActiveHand / resetActiveHand left it (a use with no duration
+     * stays active); a player's activeHand is the Player's own (item_use.c), not the Living fields the mobs use */
+    int hand = lv->active_hand, in_use = 1;
     if (e->kind == ENT_PLAYER && e->player) { hand = e->player->using_hand - 1; in_use = e->player->item_in_use_count; }
     if (hand >= 0 && in_use > 0) { hs |= 1; if (hand == 1) hs |= 2; }
     mb_byte(m, 6, hs);
@@ -238,7 +240,16 @@ static void meta_mob(MetaSet *m, const Entity *e) {
     if (IS(n, "snowman")) { mb_byte(m, 12, entity_get_int(e, "snowman.pumpkin", 1) ? 0x10 : 0); return; }
     if (IS(n, "shulker")) {
         mb_facing(m, 12, entity_get_int(e, "shulker.attach_face", 0));
-        mb_byte(m, 14, (int)entity_get_float(e, "shulker.peek", 0.0f));
+        {   /* ATTACHED_BLOCK_POS, Optional<BlockPos>: absent until the first tick (audit: never sent, so a vanilla
+             * client kept a teleported shulker at its old spot) [mobs agent] */
+            Buf *b = meta_add(m, 13, SER_OPT_POS);
+            int has = entity_get_int(e, "shulker.has_pos", 0);
+            if (b) {
+                pw_bool(b, has);
+                if (has) pw_position(b, entity_get_int(e, "shulker.ax", 0), entity_get_int(e, "shulker.ay", 0), entity_get_int(e, "shulker.az", 0));
+            }
+        }
+        mb_byte(m, 14, entity_get_int(e, "shulker.peek_tick", 0));   /* PEEK_TICK, not the eased peekAmount */
         mb_byte(m, 15, entity_get_int(e, "shulker.color", 16));
         return;
     }
@@ -337,6 +348,8 @@ static void meta_object(MetaSet *m, const Entity *e) {
     }
     if (e->kind == ENT_TNT) { mb_varint(m, 6, e->fuse); return; }
     if (IS(n, "potion")) { mb_item(m, 6, entity_display_item(e)); return; }
+    /* EntityFishHook.DATA_HOOKED_ENTITY: the caught entity's id + 1, 0 for none */
+    if (IS(n, "fishing_bobber")) { int c = entity_get_int(e, "fishing_hook.caught_id", 0); mb_varint(m, 6, c > 0 ? c + 1 : 0); return; }
     if (IS(n, "wither_skull")) { mb_bool(m, 6, entity_get_int(e, "wither_skull.invulnerable", 0)); return; }
     if (IS(n, "fireworks_rocket")) {
         mb_item(m, 6, entity_display_item(e));
@@ -350,6 +363,17 @@ static void meta_object(MetaSet *m, const Entity *e) {
     }
     if (IS(n, "ender_crystal")) {
         mb_bool(m, 7, entity_get_int(e, "end_crystal.show_bottom", 1));
+        return;
+    }
+    if (IS(n, "area_effect_cloud")) {
+        /* EntityAreaEffectCloud: RADIUS, COLOR, IGNORE_RADIUS, PARTICLE, PARTICLE_PARAM_1 / 2 - every client draws the
+         * cloud's particles itself from these */
+        mb_float(m, 6, entity_get_float(e, "cloud.radius", 0.5f));
+        mb_varint(m, 7, entity_get_int(e, "cloud.color", 0));
+        mb_bool(m, 8, entity_get_int(e, "cloud.waiting", 0));
+        mb_varint(m, 9, entity_get_int(e, "cloud.particle", PT_SPELL_MOB));
+        mb_varint(m, 10, entity_get_int(e, "cloud.particle_p1", 0));
+        mb_varint(m, 11, entity_get_int(e, "cloud.particle_p2", 0));
         return;
     }
     if (IS(n, "boat")) {
@@ -518,12 +542,14 @@ static int tracking_remove(SvTrackEntry *en, ServerPlayer *sp) {
             memmove(en->tracking + i, en->tracking + i + 1, sizeof *en->tracking * (size_t)(en->tracking_count - i - 1));
             en->tracking_count--;
             if (g_sv_track_changed_hook && sp->p) g_sv_track_changed_hook(en->e, &sp->p->e, 0);
+            if (sp->p) mods_event_tracking(&sp->p->e, en->e, 0);   /* ForgeEventFactory.onStopEntityTracking */
             return 1;
         }
     return 0;
 }
 
-/* EntityPlayerMP.entityRemoveQueue: the ids leave as one SPacketDestroyEntities at the end of the tick */
+/* EntityPlayerMP.entityRemoveQueue: the ids leave as one SPacketDestroyEntities from EntityPlayerMP.onUpdate, which
+ * WorldServer.tickPlayers runs at the start of the next updateEntities (sv_tick_world) */
 static void queue_removal(ServerPlayer *sp, int id) {
     if (!sp || !sp->c) return;
     if (sp->remove_queue_count == sp->remove_queue_cap) {
@@ -634,7 +660,8 @@ static int object_spawn(const Entity *e, int *type, int *data, int *hanging) {
         if (!*data) *data = e->id;
         return 1;
     }
-    if (IS(n, "item_frame")) { *type = 71; *data = entity_get_int(e, "hanging.facing", 2); *hanging = 1; return 1; }
+    /* [player agent] the data is facingDirection.getHorizontalIndex() (0 south, 1 west, 2 north, 3 east) */
+    if (IS(n, "item_frame")) { *type = 71; *data = entity_get_int(e, "hanging.hindex", 2); *hanging = 1; return 1; }
     if (IS(n, "leash_knot")) { *type = 77; *hanging = 1; return 1; }
     return 0;
 }
@@ -690,7 +717,7 @@ static int write_spawn_packet(Buf *b, SvTrackEntry *en) {
         pw_position(b, entity_get_int(e, "hanging.x", (int)floor(e->posX)),
                     entity_get_int(e, "hanging.y", (int)floor(e->posY)),
                     entity_get_int(e, "hanging.z", (int)floor(e->posZ)));
-        pw_u8(b, entity_get_int(e, "hanging.facing", 2));
+        pw_u8(b, entity_get_int(e, "hanging.hindex", 2));   /* [player agent] getHorizontalIndex */
         return SP_SPAWN_PAINTING;
     }
     if (e->kind == ENT_XP_ORB) {
@@ -736,7 +763,8 @@ static int write_spawn_packet(Buf *b, SvTrackEntry *en) {
 /* ================================================================== attributes, equipment, effects, passengers */
 /* the RangedAttribute.setShouldWatch(true) set of SharedMonsterAttributes */
 static const int WATCHED_ATTRS[] = {ATTR_MAX_HEALTH, ATTR_MOVEMENT_SPEED, ATTR_FLYING_SPEED, ATTR_ATTACK_SPEED,
-                                    ATTR_ARMOR, ATTR_ARMOR_TOUGHNESS, ATTR_LUCK};
+                                    ATTR_ARMOR, ATTR_ARMOR_TOUGHNESS, ATTR_LUCK,
+                                    ATTR_REACH_DISTANCE};   /* [fgmisc] Forge's, watched; only a player with a mod has it */
 #define WATCHED_ATTR_COUNT ((int)(sizeof WATCHED_ATTRS / sizeof WATCHED_ATTRS[0]))
 
 /* ModifiableAttributeInstance.getModifiers: a HashSet of the modifiers of the three operations, so they come out
@@ -831,11 +859,19 @@ static int stacks_equal(const ItemStack *a, const ItemStack *b) {
 }
 
 /* ================================================================== visibility (updatePlayerEntity) */
-/* Entity.chunkCoordX / chunkCoordZ: vanilla's world tick keeps them on the entity, and a player moved by the
- * network handler between two world ticks would still carry the old pair, so the live position is used. */
+/* Entity.chunkCoordX / chunkCoordZ, which World.updateEntityWithOptionalForce sets after the entity's own update (to
+ * the new chunk when that one is loaded): entity.c keeps the same pair, so an entity a piston moved later in the tick
+ * is still where vanilla's tracker thinks it is. A player's pair comes from the same pass in vanilla, run after the
+ * network has moved it and with nothing moving it afterwards; its own position is that pair here, the player's
+ * update being the server's movement handling rather than the entity list's. */
 static void entity_chunk(const Entity *e, int *cx, int *cz) {
-    *cx = (int)floor(e->posX) >> 4;
-    *cz = (int)floor(e->posZ) >> 4;
+    if (e->kind == ENT_PLAYER) {
+        *cx = (int)floor(e->posX) >> 4;
+        *cz = (int)floor(e->posZ) >> 4;
+        return;
+    }
+    *cx = e->chunk_x;
+    *cz = e->chunk_z;
 }
 
 static int player_watching_entity_chunk(ServerPlayer *sp, SvTrackEntry *en) {
@@ -911,6 +947,8 @@ static void send_spawn_to(SvTrackEntry *en, ServerPlayer *sp) {
     }
     /* Entity.addTrackingPlayer (a boss shows its bar to the player) */
     if (g_mods_entity_track_hook) g_mods_entity_track_hook(e, &sp->p->e, 1);
+    /* updatePlayerEntity's last line: ForgeEventFactory.onStartEntityTracking, once the client knows the entity */
+    mods_event_tracking(&sp->p->e, e, 1);
 }
 
 static int is_visible_to(SvTracker *t, SvTrackEntry *en, ServerPlayer *sp) {
@@ -932,8 +970,11 @@ static void update_player_entity(SvTracker *t, SvTrackEntry *en, ServerPlayer *s
     }
 }
 
+/* EntityTrackerEntry.updatePlayerEntities(world.playerEntities): not a player the End's exit portal took out of the
+ * world (World.removeEntity), which untrack has already made every entry forget */
 static void update_player_entities(SvTracker *t, SvTrackEntry *en) {
-    for (int i = 0; i < g_server.player_count; i++) update_player_entity(t, en, g_server.players[i]);
+    for (int i = 0; i < g_server.player_count; i++)
+        if (sv_player_in_world(g_server.players[i], t->w)) update_player_entity(t, en, g_server.players[i]);
 }
 
 /* ================================================================== sendMetadata (dirty diff) */
@@ -987,6 +1028,14 @@ static void send_metadata(SvTrackEntry *en) {
             Buf p = {0};
             if (write_properties_list(&p, e, dirty_attrs, nd)) send_to_tracking_and_self(en, SP_ENTITY_PROPERTIES, &p);
             buf_free(&p);
+        } else if (!en->attr_known && e->kind == ENT_PLAYER) {
+            /* [fgmisc] a player's own client: the instances its joining left dirty (applyEntityAttributes' bases,
+             * readEntityFromNBT's saved ones, a mod's modifier at login - REACH_DISTANCE) go to it at the first
+             * look, as getDirtyInstances sends them to the player itself (the trackers had them with the spawn) */
+            ServerPlayer *self = sv_player_of(e);
+            Buf p = {0};
+            if (self && write_properties_list(&p, e, WATCHED_ATTRS, WATCHED_ATTR_COUNT)) sv_pkt(self, SP_ENTITY_PROPERTIES, &p);
+            else buf_free(&p);
         }
         en->attr_known = 1;
         /* EntityLiving.updateEquipmentIfNeeded: a changed slot goes out as SPacketEntityEquipment */
@@ -1024,11 +1073,17 @@ static void entry_update(SvTracker *t, SvTrackEntry *en) {
         if (en->passengers[i] != (e->passengers[i] ? e->passengers[i]->id : 0)) changed = 1;
     if (changed) {
         en->passenger_count = e->passenger_count;
-        for (int i = 0; i < e->passenger_count && i < 4; i++) en->passengers[i] = e->passengers[i] ? e->passengers[i]->id : 0;
+        en->passengers = xrealloc(en->passengers, sizeof(int) * (size_t)(e->passenger_count + 1));
+        for (int i = 0; i < e->passenger_count; i++) en->passengers[i] = e->passengers[i] ? e->passengers[i]->id : 0;
         Buf b = {0};
         sv_write_passengers(&b, e);
         send_to_tracking(en, SP_SET_PASSENGERS, &b);
         buf_free(&b);
+    }
+    /* [items] an item frame: its map goes to every player of the world every tenth update, then sendMetadata */
+    if (entity_is_type(e, "item_frame") && en->update_counter % 10 == 0) {
+        sv_frame_maps(t->w, e);
+        send_metadata(en);
     }
     int freq = en->update_freq > 0 ? en->update_freq : 1;
     if (en->update_counter % freq == 0 || e->isAirBorne) {
@@ -1174,6 +1229,7 @@ static SvTrackEntry *track_entity(SvTracker *t, Entity *e) {
 }
 
 static void entry_free(SvTrackEntry *en) {
+    free(en->passengers);
     meta_clear(&en->meta);
     for (int i = 0; i < 6; i++) stack_free(&en->equip_last[i]);
     free(en->tracking);
@@ -1361,8 +1417,11 @@ void sv_track_tick(World *w) {
     for (int k = 0; k < moved_count; k++)
         for (int i = 0; i < t->entry_count; i++)
             if (t->entries[i]->e != &moved[k]->p->e) update_player_entity(t, t->entries[i], moved[k]);
-
-    for (int i = 0; i < g_server.player_count; i++) sv_track_flush_removals(g_server.players[i]);
+    /* [particles] the removals queued here and in the entity loop are not flushed now: EntityPlayerMP.onUpdate sends
+     * them in the next tick, before the regular entities (sv_tick_world). A mob that died in this tick is therefore
+     * destroyed on its clients a tick after its server copy's deathTime reached 20 - by then each client's own copy
+     * has counted to 20 as well and made its death puffs (EntityLivingBase.onDeathUpdate), which it never did when
+     * the SPacketDestroyEntities left at the end of this tick. */
 }
 
 /* ================================================================== one-off entity packets */
@@ -1386,13 +1445,57 @@ void sv_entity_animation(Entity *e, int anim, int and_self) {
 }
 
 /* EntityLivingBase.onItemPickup: SPacketCollectItem to everyone tracking the collected entity (entity.c hook) */
-void sv_entity_collect(Entity *collector, Entity *item, int amount) {
-    if (!g_server.running || !collector || !item || !item->world) return;
-    if (!tracker_of(item->world)) return;
+int sv_entity_collect(Entity *collector, Entity *item, int amount) {
+    if (!g_server.running || !collector || !item || !item->world) return 0;
+    if (!tracker_of(item->world)) return 0;
     Buf b = {0};
     pw_varint(&b, item->id);
     pw_varint(&b, collector->id);
     pw_varint(&b, amount);
     sv_track_send_to_tracking(item, SP_COLLECT_ITEM, &b, 1);
     buf_free(&b);
+    return 1;
+}
+
+/* ================================================================== the Forge layer's EntityTracker views [fgmisc] */
+
+/* EntityTracker.entries: the tracked entities' ids (at most max); the count */
+int sv_track_ids(World *w, int *out, int max) {
+    SvTracker *t = tracker_of(w);
+    if (!t) return 0;
+    int n = 0;
+    for (int i = 0; i < t->entry_count && n < max; i++) out[n++] = t->entries[i]->id;
+    return n;
+}
+
+/* EntityTrackerEntry.trackingPlayers: the entity ids of the players tracking entity id; -1 when it is not tracked */
+int sv_track_watchers(World *w, int id, int *out, int max) {
+    SvTracker *t = tracker_of(w);
+    SvTrackEntry *en = t ? entry_by_id(t, id) : NULL;
+    if (!en) return -1;
+    int n = 0;
+    for (int i = 0; i < en->tracking_count && n < max; i++)
+        if (en->tracking[i]->p) out[n++] = en->tracking[i]->p->e.id;
+    return n;
+}
+
+/* op 0 EntityTrackerEntry.isVisibleTo(sp), 1 updatePlayerEntity(sp), 2 trackingPlayers.remove(sp): forgotten without a
+ * packet (the next update sends the entity again, as vanilla's does) - 1 when it was there */
+int sv_track_player_op(World *w, int id, ServerPlayer *sp, int op) {
+    SvTracker *t = tracker_of(w);
+    SvTrackEntry *en = t ? entry_by_id(t, id) : NULL;
+    if (!en || !sp || !sp->p) return 0;
+    switch (op) {
+    case 0: return is_visible_to(t, en, sp);
+    case 1: update_player_entity(t, en, sp); return 1;
+    case 2:
+        for (int i = 0; i < en->tracking_count; i++)
+            if (en->tracking[i] == sp) {
+                memmove(en->tracking + i, en->tracking + i + 1, sizeof *en->tracking * (size_t)(en->tracking_count - i - 1));
+                en->tracking_count--;
+                return 1;
+            }
+        return 0;
+    default: return 0;
+    }
 }

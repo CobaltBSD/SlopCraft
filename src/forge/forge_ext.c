@@ -3,7 +3,11 @@
  * generators. Each block registers its natives on its own Java class (slopcraft.forge.Net, slopcraft.forge.Engine)
  * and sets that class's "wired" flag, so a shim built without the class simply goes without the feature. */
 #include "forge_internal.h"
+#ifndef _WIN32
+#include <dlfcn.h>   /* r4: the GLX half of NV_video_capture, where the context is GLX's */
+#endif
 #include "../mods.h"
+#include "../mods_reg.h"   /* luareg: the Lua mods' potions, enchantments, biomes, ... for Registrar */
 #include "../net.h"
 #include "../options.h"
 #include "../block.h"
@@ -11,6 +15,7 @@
 #include "../world.h"
 #include "../gen.h"
 #include "../entity.h"
+#include "../entity_internal.h"   /* the attribute instances (forge stubs sweep) */
 #include "../player.h"
 #include "../model.h"
 #include "../server.h"
@@ -32,6 +37,7 @@
 
 #include "../sound.h"
 #include "../maps.h"
+#include "../render_mobs.h"   /* the engine's drawing of players and mobs: RenderHooks */
 #include "../village.h"
 #include "../scoreboard.h"
 #include "../advancements.h"
@@ -111,15 +117,16 @@ static jstring JNICALL n_key_display(JNIEnv *env, jclass c, jint code) { (void)c
 
 static jintArray JNICALL n_options(JNIEnv *env, jclass c) {
     const Options *o = &g_options;
-    jint v[20] = {
+    jint v[22] = {
         o->third_person_view, o->hide_gui, o->show_debug_info, o->fancy_graphics, o->render_distance, o->particles,
         o->gui_scale, (jint)(options_fov_degrees(o) * 100.0f), (jint)(o->gamma * 100.0f), (jint)(o->mouse_sensitivity * 100.0f),
         o->bob_view, o->ao, o->render_clouds, o->smooth_camera, o->auto_jump, o->advanced_tooltips, o->invert_mouse,
-        o->entity_shadows, o->max_fps, o->mipmap_levels
+        o->entity_shadows, o->max_fps, o->mipmap_levels,
+        o->fbo_enable, o->use_vbo     /* fgrender: OpenGlHelper.isFramebufferEnabled / useVbo read them */
     };
     (void)c;
-    jintArray a = (*env)->NewIntArray(env, 20);
-    if (a) (*env)->SetIntArrayRegion(env, a, 0, 20, v);
+    jintArray a = (*env)->NewIntArray(env, 22);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 22, v);
     return a;
 }
 static jstring JNICALL n_language(JNIEnv *env, jclass c) { (void)c; return fj_str(env, g_options.lang[0] ? g_options.lang : "en_us"); }
@@ -204,6 +211,7 @@ void world_update_comparator_output(World *w, int x, int y, int z, const Block *
 /* World.neighborChanged / notifyNeighborsOfStateChange / markBlockRangeForRenderUpdate */
 static void JNICALL n_world(JNIEnv *env, jclass c, jint dim, jboolean remote, jint what, jint x, jint y, jint z, jint block,
                             jint x2, jint y2, jint z2, jboolean has2) {
+    mods_gen_yield_point();           /* mods.c, A MOD'S WORLDGEN: Underground Biomes' strata go in through here */
     World *w = ext_world_of(dim, remote);
     (void)env; (void)c;
     if (!w) return;
@@ -213,6 +221,23 @@ static void JNICALL n_world(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
     case 3: if (!w->is_remote) world_update_comparator_output(w, x, y, z, block_by_id(block)); break;
     case 4: world_check_light(w, x, y, z); break;                                               /* World.checkLight */
     case 5: if (!w->is_remote) world_add_block_event(w, x, y, z, block_by_id(block), x2, y2); break;   /* addBlockEvent */
+    case 6:
+        /* ExtendedBlockStorage.set on a section of the engine's chunk (slopcraft.forge.EngineSection): block is the
+         * state's legacy id; the server's world from its own thread, the client's from the game's */
+        if (w->is_remote ? ext_client_thread() : ext_server_thread())
+            world_set_state_raw(w, x, y, z, block_state_from_legacy(block >> 4, block & 15));
+        break;
+    case 7: case 8:
+        /* World.setLightFor (7 sky, 8 block; block is the value): the chunk's stored light, and notifyLightSet */
+        if (w->is_remote ? ext_client_thread() : ext_server_thread())
+            world_set_light_for(w, what == 7 ? LIGHT_SKY : LIGHT_BLOCK, x, y, z, block < 0 ? 0 : block > 15 ? 15 : block);
+        break;
+    case 9: {
+        /* Chunk.generateSkylightMap of a loaded chunk (x, z: the chunk's) - its height map and sky light again */
+        Chunk *ch = (w->is_remote ? ext_client_thread() : ext_server_thread()) ? world_get_chunk_if_loaded(w, x, z) : NULL;
+        if (ch) { world_generate_sky_light_map(w, ch); ch->is_modified = 1; }
+        break;
+    }
     case 2:
         /* only the client's world is drawn, and only from the client's thread */
         if (w->is_remote && !(g_server.thread && net_thread_is_current(g_server.thread))) {
@@ -276,6 +301,19 @@ static void JNICALL n_event(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
     World *w = ext_world_of(dim, remote);
     (void)env; (void)c;
     if (w) world_play_event(w, ext_entity(w, except), type, x, y, z, data);
+}
+
+/* WorldServer.spawnParticle(type, longDistance, x, y, z, count, dx, dy, dz, speed, args) and its EntityPlayerMP form
+ * (player >= 0): one SPacketParticles to each player in reach, or to that player (entity.c, server_send.c) */
+static void JNICALL n_server_particles(JNIEnv *env, jclass c, jint dim, jint type, jboolean long_distance, jdouble x,
+                                       jdouble y, jdouble z, jint count, jdouble dx, jdouble dy, jdouble dz, jdouble speed,
+                                       jint param, jint player) {
+    World *w = ext_world_of(dim, 0);
+    (void)env; (void)c;
+    if (!w || w->is_remote) return;
+    Entity *only = player >= 0 ? ext_entity(w, player) : NULL;
+    if (player >= 0 && !only) return;
+    world_server_particles_ex(w, only, type, long_distance ? 1 : 0, x, y, z, count, dx, dy, dz, speed, param);
 }
 
 /* World.spawnParticle on the client's world (the server's spawns none, as vanilla's) */
@@ -364,6 +402,7 @@ static jintArray JNICALL n_potion(JNIEnv *env, jclass c, jint dim, jboolean remo
  * 3 canSeeSky, 4 getHeight(x, z), 5 getPrecipitationHeight, 6 World.getLightFromNeighbors, 7 World.getSeaLevel,
  * 8 the non-empty sections of the chunk at (x, z) */
 static jint JNICALL n_light(JNIEnv *env, jclass c, jint dim, jboolean remote, jint x, jint y, jint z, jint what) {
+    mods_gen_yield_point();
     World *w = ext_world_of(dim, remote);
     (void)env; (void)c;
     if (!w) return what == 4 || what == 5 ? 64 : what == 7 ? 63 : 0;
@@ -390,8 +429,35 @@ static jint JNICALL n_light(JNIEnv *env, jclass c, jint dim, jboolean remote, ji
             if (ch->sections[i] && ch->sections[i]->block_ref_count > 0) mask |= 1 << i;
         return mask;
     }
-    default: return world_get_light(w, x, y, z, 1);
+    default:
+        /* World.getCombinedLight(pos, lightValue): the sky and block light from the neighbours, packed as the light map's
+         * coordinates (sky << 20 | block << 4), the block light at least lightValue (what - 16) */
+        if (what >= 16 && what < 32) return world_get_combined_light(w, x, y, z, what - 16);
+        return world_get_light(w, x, y, z, 1);
     }
+}
+
+/* Chunk.getBlockStorageArray of the engine's chunk (cx, cz): its blocks as legacy ids (id << 4 | meta), the sections
+ * one after another, each indexed (y << 8) | (z << 4) | x as vanilla's are, and a section with no block in it all 0
+ * (null in Java, as vanilla's array has an empty section). The server's world loads or generates the chunk, as
+ * WorldServer.getChunk does; a chunk that is not there is null. */
+static jcharArray JNICALL n_chunk_blocks(JNIEnv *env, jclass c, jint dim, jboolean remote, jint cx, jint cz) {
+    mods_gen_yield_point();
+    World *w = ext_world_of(dim, remote);
+    Chunk *ch;
+    jcharArray a;
+    (void)c;
+    if (!w) return NULL;
+    ch = !remote && ext_server_thread() && !world_chunk_generating(w, cx, cz) ? world_get_chunk(w, cx, cz)
+                                                                              : world_get_chunk_if_loaded(w, cx, cz);
+    if (!ch) return NULL;
+    a = (*env)->NewCharArray(env, CHUNK_SECTIONS * 4096);
+    if (!a) return NULL;
+    for (int i = 0; i < CHUNK_SECTIONS; i++) {
+        ChunkSection *s = ch->sections[i];
+        if (s && s->block_ref_count > 0) (*env)->SetCharArrayRegion(env, a, i * 4096, 4096, (const jchar *)s->blocks);
+    }
+    return a;
 }
 
 /* EntityPlayer.sendPlayerAbilities: the abilities a mod set, onto the engine's player (and to its client) */
@@ -948,7 +1014,7 @@ static void JNICALL n_villager_professions(JNIEnv *env, jclass c, jobjectArray r
         }
         free(row);
     }
-    g_villager_mod_hooks = g_prof_count > 0 ? &VILLAGER_HOOKS : NULL;
+    villager_set_forge_hooks(g_prof_count > 0 ? &VILLAGER_HOOKS : NULL);   /* beside the Lua mods' (mods_reg.c) */
 }
 
 /* a trade Villagers.trades made: onto the server's villager */
@@ -1058,21 +1124,21 @@ static jobjectArray JNICALL n_sb(JNIEnv *env, jclass c, jint op, jboolean remote
     if (remote) {
         /* the client's copy (net.h) */
         if (op == 0) {
-            for (int i = 0; i < NET_MAX_OBJECTIVES; i++) {
+            for (int i = 0; i < g_net.objective_cap; i++) {   /* [items] the mirror grows */
                 const NetObjective *o = &g_net.objectives[i];
                 if (!o->used) continue;
                 snprintf(line, sizeof line, "%s\tdummy\t%s\t%d", o->name, o->display, o->render_type);
                 sb_row_add(&rows, &n, &cap, line);
             }
         } else if (op == 1) {
-            for (int i = 0; i < NET_MAX_SCORES; i++) {
+            for (int i = 0; i < g_net.score_cap; i++) {
                 const NetScore *sc = &g_net.scores[i];
                 if (!sc->used || (pa && strcmp(sc->entry, pa))) continue;
                 snprintf(line, sizeof line, "%s\t%s\t%d\t0", sc->entry, sc->objective, sc->value);
                 sb_row_add(&rows, &n, &cap, line);
             }
         } else if (op == 2) {
-            for (int i = 0; i < NET_MAX_TEAMS; i++) {
+            for (int i = 0; i < g_net.team_cap; i++) {
                 const NetTeam *t = &g_net.teams[i];
                 if (!t->used) continue;
                 int k = snprintf(line, sizeof line, "%s\t%s\t%s\t%s\t%d\t%d\t%s\talways\t%s", t->name, t->display, t->prefix,
@@ -1231,22 +1297,36 @@ static jobjectArray JNICALL n_command_names(JNIEnv *env, jclass c) {
 
 /* LanguageManager.getLanguages: the game's languages - vanilla's (the asset index's pack.mcmeta) and the active
  * resource packs' (LanguageMetadataSection) - "code\tname\tregion\tbidirectional" each */
-static jobjectArray JNICALL n_languages(JNIEnv *env, jclass c) {
-    char **rows = NULL, line[256];
-    int n = 0, cap = 0;
+/* vanilla's own languages, from its pack.mcmeta in the asset index (rows "code\tname\tregion\tbidi") */
+static void vanilla_languages(char ***rows, int *n, int *cap) {
+    char line[256];
     size_t len;
     uint8_t *txt = assets_load_index_object("pack.mcmeta", &len);
     JVal *j = txt ? json_parse((const char *)txt) : NULL;
     JVal *l = j ? json_get(j, "language") : NULL;
-    (void)c;
     free(txt);
     for (int i = 0; l && l->type == J_OBJ && i < l->count; i++) {
         if (!l->items[i] || l->items[i]->type != J_OBJ) continue;
         snprintf(line, sizeof line, "%s\t%s\t%s\t%d", l->keys[i], json_str(l->items[i], "name", ""),
                  json_str(l->items[i], "region", ""), json_bool(l->items[i], "bidirectional", 0));
-        sb_row_add(&rows, &n, &cap, line);
+        sb_row_add(rows, n, cap, line);
     }
     json_free(j);
+}
+
+/* The index does not change while the game runs, so its languages are read once, by forge_ext_install before a
+ * second thread can ask (and read only afterwards). LanguageManager.getCurrentLanguage asks for the whole list, and
+ * mods ask for that often - from the server's thread too, where reading and parsing the file on every call came to
+ * several per cent of a Twilight Forest tick. Vanilla's LanguageManager builds its map once per resource reload. */
+static char **g_vanilla_langs;
+static int g_vanilla_lang_count = -1, g_vanilla_lang_cap;
+
+static jobjectArray JNICALL n_languages(JNIEnv *env, jclass c) {
+    char **rows = NULL, line[256];
+    int n = 0, cap = 0;
+    (void)c;
+    if (g_vanilla_lang_count < 0) vanilla_languages(&rows, &n, &cap);   /* the index was not there to read at install */
+    else for (int i = 0; i < g_vanilla_lang_count; i++) sb_row_add(&rows, &n, &cap, g_vanilla_langs[i]);
     for (int p = 0; p < assets_active_pack_count(); p++) {
         const AssetPack *pk = assets_active_pack_at(p);
         for (int i = 0; i < pk->language_count; i++) {
@@ -1261,7 +1341,7 @@ static jobjectArray JNICALL n_languages(JNIEnv *env, jclass c) {
 /* the client's state a mod reads of Minecraft: {Locale.isUnicode, Minecraft.isUnicode, Minecraft.getDebugFPS,
  * ambient occlusion level, the client's tick count (GuiIngame.getUpdateCounter), the open-to-LAN flag} */
 static jintArray JNICALL n_client_flags(JNIEnv *env, jclass c) {
-    jint v[6];
+    jint v[9];
     jintArray a;
     (void)c;
     v[0] = i18n_is_unicode();
@@ -1270,9 +1350,18 @@ static jintArray JNICALL n_client_flags(JNIEnv *env, jclass c) {
     v[3] = g_options.ao;
     v[4] = (jint)g_game.ticks;
     v[5] = g_server.running && g_server.port > 0;   /* shared to LAN: the server listens */
-    a = (*env)->NewIntArray(env, 6);
-    if (a) (*env)->SetIntArrayRegion(env, a, 0, 6, v);
+    v[6] = g_game.in_game_has_focus;                 /* Minecraft.inGameHasFocus */
+    v[7] = g_game.focused;                           /* Display.isActive */
+    v[8] = game_is_demo();                           /* Minecraft.isDemo */
+    a = (*env)->NewIntArray(env, 9);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 9, v);
     return a;
+}
+
+/* Minecraft.setIngameNotInFocus (and setIngameFocus's grab): the engine's mouse let go or grabbed */
+static void JNICALL n_ingame_focus(JNIEnv *env, jclass c, jboolean on) {
+    (void)env; (void)c;
+    if (ext_client_thread()) game_set_ingame_focus(&g_game, on != 0);
 }
 
 /* Chunk.getInhabitedTime: the engine's chunk's (0 for one not loaded) */
@@ -1296,7 +1385,11 @@ static jobjectArray JNICALL n_chat_gui(JNIEnv *env, jclass c, jint op, jstring t
         NetTextEvent ev[16];
         int ne = 0;
         char *f = t ? net_text_format_events(t, ev, 16, &ne) : NULL;
-        if (f) { if (id) game_chat_id(&g_game, id, f); else game_chat(&g_game, "%s", f); free(f); }
+        if (f) {
+            chat_add_events(f, ev, ne);   /* r4: its click and hover spans, as a server's chat line's are kept */
+            if (id) game_chat_id(&g_game, id, f); else game_chat(&g_game, "%s", f);
+            free(f);
+        }
         break;
     }
     case 1: gui_chat_add_sent(t); break;
@@ -1320,6 +1413,32 @@ static jobjectArray JNICALL n_chat_gui(JNIEnv *env, jclass c, jint op, jstring t
         sb_row_add(&rows, &n, &cap, line);
         free(t);
         return sb_rows(env, rows, n);
+    case 7: {   /* r4: drawnChatLines, newest first: "updateCounter id json" each */
+        static char json[16384], row[16448];
+        int created, lid;
+        for (int k = 0; hud_chat_drawn_line(k, &created, &lid, json, sizeof json); k++) {
+            snprintf(row, sizeof row, "%d\t%d\t%s", created, lid, json);
+            sb_row_add(&rows, &n, &cap, row);
+        }
+        free(t);
+        return sb_rows(env, rows, n);
+    }
+    case 8: {   /* r4: the version of the lines, scrollPos and isScrolled */
+        int scrolled = 0, pos = hud_chat_scroll_state(&scrolled);
+        snprintf(line, sizeof line, "%u\t%d\t%d", hud_chat_version(), pos, scrolled);
+        sb_row_add(&rows, &n, &cap, line);
+        free(t);
+        return sb_rows(env, rows, n);
+    }
+    case 9: {   /* r4: chatLines, oldest first: "updateCounter id json" each */
+        static char json[16384], row[16448];
+        for (int i = 0; hud_chat_message_json(&g_game, i, json, sizeof json); i++) {
+            snprintf(row, sizeof row, "%d\t%d\t%s", g_game.chat[i].created_tick, g_game.chat[i].id, json);
+            sb_row_add(&rows, &n, &cap, row);
+        }
+        free(t);
+        return sb_rows(env, rows, n);
+    }
     default: break;
     }
     free(t);
@@ -1374,6 +1493,7 @@ static void JNICALL n_overlay_message(JNIEnv *env, jclass c, jstring text, jbool
 /* World.getBiome: the biome id at a column. On the server it is World.getBiomeForCoordsBody: the chunk's own array
  * when the chunk is loaded, else the generator's BiomeProvider (not plains), without loading anything (gw_biome) */
 static jint JNICALL n_biome(JNIEnv *env, jclass c, jint dim, jboolean remote, jint x, jint z) {
+    mods_gen_yield_point();
     World *w = ext_world_of(dim, remote);
     (void)env; (void)c;
     if (!w) return 1;
@@ -1487,6 +1607,23 @@ static int screen_opening(Game *g, const char *name) {
 
 static jint JNICALL n_creative_tab(JNIEnv *env, jclass c) { (void)env; (void)c; return gui_creative_selected_tab(); }
 
+/* Engine.screenSlot: what slot n of the engine's open container screen holds (vanilla's Slot.getStack on the
+ * screen's container), as a stack's NBT, a zero-length array for nothing; null when no container screen is up or it
+ * has no such slot */
+static jbyteArray JNICALL n_screen_slot(JNIEnv *env, jclass c, jint n) {
+    int geom[4];
+    (void)c;
+    if (!ext_client_thread() || !g_game.screen || !net_gui_vanilla_container(g_game.screen, geom)) return NULL;
+    ContainerScreen *cs = g_game.screen->data;
+    if (n < 0 || n >= cs->c.count) return NULL;
+    const ItemStack *st = cs->c.slots[n].st;
+    if (!st || stack_empty(st)) return (*env)->NewByteArray(env, 0);
+    Nbt *t = stack_to_nbt(st, "");
+    jbyteArray a = t ? fj_nbt_to_java(env, t) : NULL;
+    nbt_free(t);
+    return a;
+}
+
 /* PlayerChunkMap.getEntry / PlayerChunkMapEntry: {sent, the entity ids of the entry's players...}, or null when the
  * server has no entry for the chunk (no player near it) */
 static jintArray JNICALL n_chunk_entry(JNIEnv *env, jclass c, jint dim, jint cx, jint cz) {
@@ -1504,6 +1641,42 @@ static jintArray JNICALL n_chunk_entry(JNIEnv *env, jclass c, jint dim, jint cx,
     return a;
 }
 
+static void fml_win_finished(Game *g);   /* forge_fml.inc: GuiWinGame's onFinished */
+
+/* r4: Minecraft.updateDisplay - what a mod drew outside the engine's passes (its LoadingScreenRenderer's frame while
+ * it works: GuiOps' loose recording) over the window, in the GUI's scaled pixels unless it set a projection of its own,
+ * then the frame swapped onto the window as Display.update swaps it */
+static void JNICALL n_present(JNIEnv *env, jclass c, jobjectArray rec) {
+    (void)c;
+    Game *g = &g_game;
+    if (g_server.thread && net_thread_is_current(g_server.thread)) return;
+    if (g->display_width <= 0 || g->display_height <= 0) return;
+    if (rec) {
+        glViewport(0, 0, g->display_width, g->display_height);
+        gui_begin_2d(g);
+        forge_gui_replay(env, rec, 1);
+    }
+    game_present_frame();
+}
+
+/* r4: vanilla's GuiCrafting a mod shows over a ContainerWorkbench it made on the client, with no window the server
+ * opened: the engine's crafting table screen, recipe book and all, over the client's own grid, clicks and recipe
+ * placements sent under the container's window id (net_gui.c net_gui_local_window) */
+static jboolean JNICALL n_open_local_window(JNIEnv *env, jclass c, jstring type, jint window_id, jstring title) {
+    char t[64], n[160] = "";
+    (void)c;
+    if (g_server.thread && net_thread_is_current(g_server.thread)) return JNI_FALSE;
+    if (!g_game.world || !g_game.player) return JNI_FALSE;
+    fj_cstr(env, type, t, sizeof t);
+    if (title) fj_cstr(env, title, n, sizeof n);
+    Screen *s = net_gui_local_window(&g_game, (int)window_id, t, n);
+    if (!s) return JNI_FALSE;
+    g_forge_screen_event_posted = 1;
+    game_display_screen(&g_game, s);
+    g_forge_screen_event_posted = 0;
+    return JNI_TRUE;
+}
+
 /* Minecraft.displayGuiScreen of one of vanilla's own screens (new GuiOptions(...), new GuiScreenOptionsSounds(...)):
  * the engine's screen of that class, after GuiOpenEvent was posted for it; 0 when the engine has no such screen.
  * arg: GuiChat's text to open with */
@@ -1514,6 +1687,16 @@ static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name
     if (g_server.thread && net_thread_is_current(g_server.thread)) return JNI_FALSE;
     fj_cstr(env, name, n, sizeof n);
     if (arg) fj_cstr(env, arg, a, sizeof a);
+    /* back to the container screen a mod's screen was shown over (JEI's recipes closing to their parent screen):
+     * that screen, still open, as vanilla's displayGuiScreen(parent) shows the same GuiContainer again */
+    int kg[4];
+    const char *kept = game_kept_screen() ? net_gui_vanilla_container(game_kept_screen(), kg) : NULL;
+    if (kept && !strcmp(kept, n)) {
+        g_forge_screen_event_posted = 1;
+        game_resume_screen(&g_game);
+        g_forge_screen_event_posted = 0;
+        return JNI_TRUE;
+    }
     int in_world = g_game.world && g_game.player;
     const ScreenClass *top = g_game.world ? &PAUSE_CLASS : &MAIN_MENU_CLASS;
     Screen *(*sub)(Screen *) = !strcmp(n, "GuiScreenOptionsSounds") ? screen_sounds : !strcmp(n, "GuiVideoSettings") ? screen_video_settings
@@ -1538,6 +1721,13 @@ static jboolean JNICALL n_open_engine_screen(JNIEnv *env, jclass c, jstring name
         if (in_world) s = screen_advancements();
     } else if (!strcmp(n, "GuiMultiplayer")) {
         s = screen_multiplayer(NULL);
+    } else if (!strcmp(n, "GuiWinGame")) {
+        s = screen_win_game(a[0] == '1', fml_win_finished);   /* [fgmisc] the credits, onFinished at their end */
+    } else if (!strcmp(n, "GuiStats")) {
+        if (in_world) s = screen_statistics();
+    } else if (!strcmp(n, "GuiEditSign")) {
+        int x, y, z;
+        if (in_world && sscanf(a, "%d %d %d", &x, &y, &z) == 3) s = screen_sign_editor(x, y, z);
     } else {
         static const ScreenClass *const TOP[] = {&MAIN_MENU_CLASS, &PAUSE_CLASS, &WORLD_SELECT_CLASS, &CREATE_WORLD_CLASS,
                                                  &GAME_OVER_CLASS, &MOD_LIST_CLASS, &OPTIONS_CLASS};
@@ -1557,16 +1747,41 @@ static jmethodID m_screen_draw, m_screen_input;
 
 static int screen_event(Game *g, int what, int a, int b, int c, float partial) {
     JNIEnv *env = fj_get_env();
-    int geom[4] = {0, 0, 0, 0};
+    /* {guiLeft, guiTop, xSize, ySize} and, for a container, {hoveredSlot, n, (x, y, code) * n}: its slots in the
+     * window's order, code -1 - the index in the player's inventory for a player's slot, 0 for the screen's own;
+     * then, for a screen with a recipe book (the inventory, the crafting table), {visible, xOffset, width, height,
+     * tabs} - GuiRecipeBook's fields */
+    jint geom[6 + MAX_SLOTS * 3 + 5] = {0, 0, 0, 0};
+    int len = 4, gq[4] = {0, 0, 0, 0};
     const char *name;
     jint r = 0;
     if (!env || !g_guis_ext || !m_screen_draw || !m_screen_input || !g->screen) return 0;
-    name = net_gui_vanilla_container(g->screen, geom);
-    if (!name) name = g->screen->cls->name;
+    name = net_gui_vanilla_container(g->screen, gq);
+    if (name) {
+        const ContainerScreen *cs = g->screen->data;
+        int n = cs->c.count < MAX_SLOTS ? cs->c.count : MAX_SLOTS;
+        geom[4] = cs->hovered;
+        geom[5] = n;
+        for (int i = 0; i < n; i++) {
+            const CSlot *s = &cs->c.slots[i];
+            geom[6 + i * 3] = s->x;
+            geom[7 + i * 3] = s->y;
+            geom[8 + i * 3] = s->inv == INV_PLAYER && s->index >= 0 && s->index <= 40 ? -1 - s->index : 0;
+        }
+        len = 6 + n * 3;
+        int book[5];
+        if ((!strcmp(name, "GuiInventory") || !strcmp(name, "GuiCrafting")) && recipe_book_state(book)) {
+            for (int i = 0; i < 5; i++) geom[len + i] = book[i];
+            len += 5;
+        }
+    } else {
+        name = g->screen->cls->name;
+    }
+    for (int i = 0; i < 4; i++) geom[i] = gq[i];
     if (!name || strncmp(name, "Gui", 3) || strchr(name, ' ')) return 0;          /* a Forge mod's own screen */
     jstring n = fj_str(env, name);
-    jintArray jg = (*env)->NewIntArray(env, 4);
-    if (jg) (*env)->SetIntArrayRegion(env, jg, 0, 4, geom);
+    jintArray jg = (*env)->NewIntArray(env, len);
+    if (jg) (*env)->SetIntArrayRegion(env, jg, 0, len, geom);
     mods_lock_forge();
     if (what == GSE_DRAW) {
         jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_guis_ext, m_screen_draw, n, jg,
@@ -1904,6 +2119,12 @@ static jobjectArray JNICALL n_lua_registry(JNIEnv *env, jclass c) {
         }
         for (int i = 0; crafting_smelting_at(i, &in, &out, &count, &xp); i++) LINE("S\t%s\t%s\t%d\t%g", in, out, count, (double)xp);
     }
+    /* luareg: the numbers the Lua mods' potions, potion types, enchantments, biomes, professions and sound events
+     * hold, which Registrar reserves in Forge's registries (mods_reg.c) */
+    {
+        char rl[300];
+        for (int i = 0; mods_reg_lua_registry_line(i, rl, sizeof rl); i++) LINE("%s", rl);
+    }
 #undef LINE
     jclass sc = (*env)->FindClass(env, "java/lang/String");
     jobjectArray a = sc ? (*env)->NewObjectArray(env, n, sc, NULL) : NULL;
@@ -2018,8 +2239,8 @@ static void install_ores(JNIEnv *env) {
 static jintArray JNICALL n_mouse(JNIEnv *env, jclass c) {
     int x = 0, y = 0, b = 0;
     (void)c;
-    plat_get_mouse(&x, &y);
-    for (int i = 0; i < 3; i++) if (plat_mouse_down(i)) b |= 1 << i;
+    if (!game_script_mouse(&x, &y)) plat_get_mouse(&x, &y);   /* the pointer the engine's screens use */
+    for (int i = 0; i < 3; i++) if (plat_mouse_down(i) || game_script_button_held(i)) b |= 1 << i;
     jint v[5] = {x, g_game.display_height - 1 - y, b, g_game.display_width, g_game.display_height};
     jintArray a = (*env)->NewIntArray(env, 5);
     if (a) (*env)->SetIntArrayRegion(env, a, 0, 5, v);
@@ -2058,7 +2279,475 @@ static jboolean JNICALL n_vanilla_packet(JNIEnv *env, jclass c, jint eid, jint i
     return JNI_FALSE;
 }
 
+/* ==================================================================================================================
+ * The members of the engine's classes that used to answer a constant (forge stubs sweep): EntityPlayer's statistics,
+ * its sleep, its main hand and its recipe book, the attribute instances of a living thing, the server's and the
+ * level's facts. Each is the engine's own state, read or changed where vanilla's member reads or changes its own.
+ * ================================================================================================================== */
+void server_recipe_book_remove(Entity *player, const char *const *names, int n);   /* server_progress.c */
+
+static Player *ext_player(int dim, int remote, int id) {
+    Entity *e = ext_entity(ext_world_of(dim, remote), id);
+    return e && e->kind == ENT_PLAYER ? e->player : NULL;
+}
+
+/* EntityPlayerMP.addStat / takeStat and its StatisticsManagerServer (getStatFile): op 0 add value (and the stat
+ * criteria's scores), 1 set it (unlockAchievement), 2 take (0, and the scores), 3 read. Only a server's player has
+ * statistics of its own here; the client's are the table SPacketStatistics fills (Engine.clientStat). */
+static jint JNICALL n_stat(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jstring name, jint op, jint value) {
+    Player *p = remote ? NULL : ext_player(dim, 0, id);
+    char n[160];
+    (void)c;
+    if (!p || !fj_cstr(env, name, n, sizeof n) || !n[0]) return 0;
+    switch (op) {
+    case 0: stat_add(p, n, value); break;
+    case 1: stat_set_player(p, n, value); break;
+    case 2: stat_take(p, n); break;
+    default: break;
+    }
+    return stat_get_player(p, n);
+}
+
+/* ---- IAttributeInstance over the engine's ModifiableAttributeInstance (entity_living.c) of the twelve attributes
+ * the engine has; a mod's own attribute stays the Java map's. */
+static Living *ext_living(int dim, int remote, int id, Entity **out) {
+    Entity *e = ext_entity(ext_world_of(dim, remote), id);
+    *out = e;
+    if (!e) return NULL;
+    return e->lv ? e->lv : e->kind == ENT_PLAYER ? entity_living(e) : NULL;
+}
+
+/* op 0: registered (1/0), 1: getBaseValue, 2: setBaseValue (returns it), 3: getAttributeValue; NaN when the engine
+ * has no such attribute for this entity, which the Java instance answers itself */
+static jdouble JNICALL n_attr(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jstring name, jint op, jdouble value) {
+    Entity *e;
+    Living *lv = ext_living(dim, remote, id, &e);
+    char n[64];
+    (void)c;
+    int a = attribute_by_name(fj_cstr(env, name, n, sizeof n));
+    if (!lv || a < 0) return op == 0 ? 0.0 : NAN;
+    if (op == 0) return lv->attr[a].registered ? 1.0 : 0.0;
+    if (!lv->attr[a].registered) return NAN;
+    switch (op) {
+    case 1: return lv->attr[a].base;
+    case 2: living_set_base(e, a, value); return lv->attr[a].base;
+    case 3: return entity_attribute(e, a);
+    default: return NAN;
+    }
+}
+
+/* the instance's modifiers as vanilla's getModifiers has them: the entity's own, and the equipment's (which
+ * vanilla's EntityLivingBase.onUpdate applies to the map as modifiers; the engine adds them up as it computes the
+ * value), one replacing another of its UUID. Each "most least amount-bits op saved name". */
+static jobjectArray JNICALL n_attr_mods(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jstring name) {
+    Entity *e;
+    Living *lv = ext_living(dim, remote, id, &e);
+    char n[64], line[160];
+    jclass sc = (*env)->FindClass(env, "java/lang/String");
+    (void)c;
+    int a = attribute_by_name(fj_cstr(env, name, n, sizeof n));
+    if (!sc) return NULL;
+    if (!lv || a < 0 || !lv->attr[a].registered) return (*env)->NewObjectArray(env, 0, sc, NULL);
+    const Attr *at = &lv->attr[a];
+    ItemAttrMod im[24], tmp[16];
+    int nim = 0;
+    for (int s = EQ_MAINHAND; s <= EQ_HEAD; s++) {
+        const ItemStack *st = entity_equipment(e, s);
+        if (stack_empty(st)) continue;
+        int k = stack_attribute_modifiers(st, s, tmp, 16);
+        for (int i = 0; i < k; i++) {
+            if (attribute_by_name(tmp[i].attr) != a) continue;
+            int j = 0;
+            while (j < nim && !(im[j].most == tmp[i].most && im[j].least == tmp[i].least)) j++;
+            if (j < nim) im[j] = tmp[i];
+            else if (nim < 24) im[nim++] = tmp[i];
+        }
+    }
+    int own = 0;
+    for (int i = 0; i < at->mod_count; i++) {
+        int replaced = 0;
+        for (int j = 0; j < nim && !replaced; j++) replaced = im[j].most == at->mods[i].uuid_most && im[j].least == at->mods[i].uuid_least;
+        own += !replaced;
+    }
+    jobjectArray out = (*env)->NewObjectArray(env, own + nim, sc, NULL);
+    int r = 0;
+    for (int i = 0; out && i < at->mod_count; i++) {
+        const AttrMod *m = &at->mods[i];
+        int replaced = 0;
+        for (int j = 0; j < nim && !replaced; j++) replaced = im[j].most == m->uuid_most && im[j].least == m->uuid_least;
+        if (replaced) continue;
+        union { double d; int64_t l; } u = {.d = m->amount};
+        snprintf(line, sizeof line, "%lld %lld %lld %d %d %s", (long long)m->uuid_most, (long long)m->uuid_least,
+                 (long long)u.l, m->op, m->saved, m->name);
+        jstring s = fj_str(env, line);
+        (*env)->SetObjectArrayElement(env, out, r++, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    for (int j = 0; out && j < nim; j++) {
+        union { double d; int64_t l; } u = {.d = im[j].amount};
+        /* the item's own modifier names (ItemStack.getAttributeModifiers): "Weapon modifier", "Armor modifier" or
+         * the tag's Name; a saved one, as vanilla's AttributeModifier is by default */
+        snprintf(line, sizeof line, "%lld %lld %lld %d 1 %s", (long long)im[j].most, (long long)im[j].least,
+                 (long long)u.l, im[j].op, im[j].is_default ? (a == ATTR_ARMOR || a == ATTR_ARMOR_TOUGHNESS ? "Armor modifier" : "Weapon modifier") : "Modifier");
+        jstring s = fj_str(env, line);
+        (*env)->SetObjectArrayElement(env, out, r++, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+
+/* applyModifier (add) / removeModifier: on the entity's own list, which the server's tracker sends on as
+ * SPacketEntityProperties when it changes; 0 when the engine has no such attribute */
+static jboolean JNICALL n_attr_mod(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jstring name, jboolean add,
+                                   jlong most, jlong least, jstring mod_name, jdouble amount, jint op, jboolean saved) {
+    Entity *e;
+    Living *lv = ext_living(dim, remote, id, &e);
+    char n[64], mn[48];
+    (void)c;
+    int a = attribute_by_name(fj_cstr(env, name, n, sizeof n));
+    if (!lv || a < 0 || !lv->attr[a].registered) return JNI_FALSE;
+    if (add) living_add_modifier(e, a, most, least, fj_cstr(env, mod_name, mn, sizeof mn), amount, op, saved != 0);
+    else living_remove_modifier(e, a, most, least);
+    return JNI_TRUE;
+}
+
+/* what EntityPlayer reads of the engine's player: {main hand (EnumHandSide: 0 left, 1 right), sleeping, sleep timer,
+ * bed x, y, z, a bed known, a spawn point set, its x, y, z, forced, ticks elytra flying, score}. The main hand is the
+ * player's own option where it is known: the client's own player's options, the server's from its
+ * CPacketClientSettings, another player on a client from its MAIN_HAND data parameter. */
+static jintArray JNICALL n_player_state(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id) {
+    Player *p = ext_player(dim, remote, id);
+    jint v[15] = {0};
+    jintArray a;
+    (void)c;
+    if (!p) return NULL;
+    Entity *e = &p->e;
+    if (remote) v[0] = g_game.player == p ? g_options.main_hand_right != 0 : !(e->lv && e->lv->left_handed);
+    else {
+        const ServerPlayer *sp = sv_player_of(e);
+        v[0] = sp ? sp->settings.main_hand != 0 : 1;
+    }
+    v[1] = p->sleeping; v[2] = p->sleep_timer;
+    v[3] = p->bed_x; v[4] = p->bed_y; v[5] = p->bed_z;
+    v[6] = p->sleeping || p->bed_x || p->bed_y || p->bed_z;
+    v[7] = p->has_spawn; v[8] = p->spawn_x; v[9] = p->spawn_y; v[10] = p->spawn_z; v[11] = p->spawn_forced;
+    v[12] = e->lv ? e->lv->ticks_elytra_flying : 0;
+    v[13] = p->score;
+    a = (*env)->NewIntArray(env, 15);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 15, v);
+    return a;
+}
+
+/* EntityPlayer.trySleep after Forge's PlayerSleepInBedEvent (which the Java posted): the engine's checks and
+ * the sleep itself (glue.c), facing as the bed block's getBedDirection gave it; the SleepResult's ordinal */
+static jint JNICALL n_sleep(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jint x, jint y, jint z, jint facing) {
+    Player *p = ext_player(dim, remote, id);
+    (void)env; (void)c;
+    return p ? player_try_sleep_ex(&p->e, x, y, z, facing, 0) : 4;
+}
+
+/* EntityPlayer.wakeUpPlayer(immediately, updateWorldFlag, setSpawn); a server's player as EntityPlayerMP's (the
+ * leave-bed animation to it and its trackers, and its position sent) */
+static void JNICALL n_wake(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jboolean immediately, jboolean set_spawn) {
+    Player *p = ext_player(dim, remote, id);
+    ServerPlayer *sp;
+    (void)env; (void)c;
+    if (!p) return;
+    if (!remote && p->sleeping && (sp = sv_player_of(&p->e)) != NULL) sv_wake_player(sp, immediately != 0, set_spawn != 0);
+    else player_wake_up_ex(p, immediately != 0, set_spawn != 0);
+}
+
+/* EntityPlayerMP.unlockRecipes / resetRecipes: the player's RecipeBookServer (advancements.c), whose changes go
+ * out as SPacketRecipeBook (ADD at the next tick, REMOVE at once); the number of recipes it did not have */
+static jint JNICALL n_recipes(JNIEnv *env, jclass c, jint dim, jint id, jobjectArray names, jboolean unlock) {
+    Player *p = ext_player(dim, 0, id);
+    jsize n = names ? (*env)->GetArrayLength(env, names) : 0;
+    int done = 0;
+    (void)c;
+    if (!p || n <= 0) return 0;
+    char **v = xcalloc((size_t)n, sizeof *v);
+    for (jsize i = 0; i < n; i++) {
+        jstring s = (jstring)(*env)->GetObjectArrayElement(env, names, i);
+        v[i] = s ? fj_cstr_dup(env, s) : NULL;
+        if (s) (*env)->DeleteLocalRef(env, s);
+        if (!v[i]) v[i] = xstrdup("");
+    }
+    if (unlock) {
+        for (jsize i = 0; i < n; i++)
+            if (v[i][0] && !adv_player_recipe_unlocked(p, v[i])) { adv_trigger_recipe_unlocked(p, v[i]); done++; }
+    } else {
+        server_recipe_book_remove(&p->e, (const char *const *)v, (int)n);
+        done = (int)n;
+    }
+    for (jsize i = 0; i < n; i++) free(v[i]);
+    free(v);
+    return done;
+}
+
+/* MinecraftServer's and PlayerList's facts: {running, dedicated, pvp, allow nether, online mode, max players,
+ * spawn protection, demo, allow flight, commands allowed for all, op permission level} */
+static jintArray JNICALL n_server_info(JNIEnv *env, jclass c) {
+    jint v[11] = {0};
+    jintArray a;
+    (void)c;
+    v[0] = server_is_running(); v[1] = g_server.dedicated; v[2] = g_server.pvp; v[3] = g_server.allow_nether;
+    v[4] = g_server.online_mode; v[5] = g_server.max_players; v[6] = g_server.spawn_protection; v[7] = g_server.demo;
+    v[8] = g_server.allow_flight; v[9] = g_server.commands_allowed_for_all; v[10] = g_server.op_level;
+    a = (*env)->NewIntArray(env, 11);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, 11, v);
+    return a;
+}
+
+/* MinecraftServer.getFolderName: the overworld's save directory's own name */
+static jstring JNICALL n_server_folder(JNIEnv *env, jclass c) {
+    (void)c;
+    if (!server_is_running() || !g_server.world_dir[0]) return NULL;
+    const char *d = g_server.world_dir, *s = d + strlen(d);
+    while (s > d && (s[-1] == '/' || s[-1] == '\\')) s--;
+    const char *b = s;
+    while (b > d && b[-1] != '/' && b[-1] != '\\') b--;
+    char name[256];
+    snprintf(name, sizeof name, "%.*s", (int)(s - b), b);
+    return fj_str(env, name);
+}
+
+/* PlayerList.canSendCommands(profile) and updatePermissionLevel(player) (server_players.c) */
+static jboolean JNICALL n_can_send_commands(JNIEnv *env, jclass c, jstring name, jlong most, jlong least) {
+    char n[64];
+    uint8_t uuid[16];
+    (void)c;
+    if (!server_is_running()) return JNI_FALSE;
+    for (int i = 0; i < 8; i++) { uuid[i] = (uint8_t)((uint64_t)most >> (56 - 8 * i)); uuid[8 + i] = (uint8_t)((uint64_t)least >> (56 - 8 * i)); }
+    return sv_can_send_commands(fj_cstr(env, name, n, sizeof n), uuid) ? JNI_TRUE : JNI_FALSE;
+}
+
+static void JNICALL n_update_permission(JNIEnv *env, jclass c, jint eid) {
+    (void)env; (void)c;
+    for (int i = 0; server_is_running() && i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (sp && sp->p && sp->p->e.id == eid) { sv_update_permission_level(sp); return; }
+    }
+}
+
+/* WorldInfo's strings: "level_name" (getWorldName), "generator_options" (getGeneratorOptions) */
+static jstring JNICALL n_world_info_string(JNIEnv *env, jclass c, jint dim, jboolean remote, jstring key) {
+    World *w = ext_world_of(dim, remote);
+    char k[32];
+    (void)c;
+    if (!w) return NULL;
+    fj_cstr(env, key, k, sizeof k);
+    if (!strcmp(k, "level_name")) return fj_str(env, w->info.level_name);
+    if (!strcmp(k, "generator_options")) return fj_str(env, w->info.generator_options);
+    return NULL;
+}
+
+/* ---- a mod's own Explosion object: doExplosionA (the rays, then the entities of its box, which Forge's Detonate
+ * event may shorten, hurt and pushed) and doExplosionB (explosion.c) */
+int  explosion_affected_blocks(World *w, Entity *exploder, double x, double y, double z, float size, int **xyz);
+int  explosion_victims(World *w, Entity *exploder, double x, double y, double z, float size, Entity ***out);
+int  explosion_hit_entities(World *w, Entity *exploder, double x, double y, double z, float size, Entity **hit, int nhit,
+                            Entity ***players, double **knockback);
+void explosion_destroy(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int damages_terrain,
+                       int particles, const int *xyz, int n);
+
+static jintArray JNICALL n_explosion_blocks(JNIEnv *env, jclass c, jint dim, jboolean remote, jint exploder, jdouble x,
+                                            jdouble y, jdouble z, jfloat size) {
+    World *w = ext_world_of(dim, remote);
+    int *xyz = NULL, n;
+    jintArray a;
+    (void)c;
+    if (!w) return NULL;
+    n = explosion_affected_blocks(w, ext_entity(w, exploder), x, y, z, size, &xyz);
+    a = (*env)->NewIntArray(env, n * 3);
+    if (a && n) (*env)->SetIntArrayRegion(env, a, 0, n * 3, xyz);
+    free(xyz);
+    return a;
+}
+
+static jintArray JNICALL n_explosion_victims(JNIEnv *env, jclass c, jint dim, jboolean remote, jint exploder, jdouble x,
+                                             jdouble y, jdouble z, jfloat size) {
+    World *w = ext_world_of(dim, remote);
+    Entity **hit = NULL;
+    int n;
+    jintArray a;
+    (void)c;
+    if (!w) return NULL;
+    n = explosion_victims(w, ext_entity(w, exploder), x, y, z, size, &hit);
+    jint *ids = xmalloc(sizeof *ids * (size_t)(n > 0 ? n : 1));
+    for (int i = 0; i < n; i++) ids[i] = hit[i]->id;
+    a = (*env)->NewIntArray(env, n);
+    if (a && n) (*env)->SetIntArrayRegion(env, a, 0, n, ids);
+    free(ids);
+    free(hit);
+    return a;
+}
+
+/* the entities hurt and pushed; {player id, knockback x, y, z} for each player pushed (playerKnockbackMap) */
+static jdoubleArray JNICALL n_explosion_hit(JNIEnv *env, jclass c, jint dim, jboolean remote, jint exploder, jdouble x,
+                                            jdouble y, jdouble z, jfloat size, jintArray ids) {
+    World *w = ext_world_of(dim, remote);
+    jsize n = ids ? (*env)->GetArrayLength(env, ids) : 0;
+    Entity **players = NULL;
+    double *kb = NULL;
+    jdoubleArray a;
+    (void)c;
+    if (!w) return NULL;
+    Entity **hit = xmalloc(sizeof *hit * (size_t)(n > 0 ? n : 1));
+    int nhit = 0;
+    if (n > 0) {
+        jint *v = (*env)->GetIntArrayElements(env, ids, NULL);
+        for (jsize i = 0; v && i < n; i++) {
+            Entity *e = ext_entity(w, v[i]);
+            if (e && !e->isDead) hit[nhit++] = e;
+        }
+        if (v) (*env)->ReleaseIntArrayElements(env, ids, v, JNI_ABORT);
+    }
+    int nkb = explosion_hit_entities(w, ext_entity(w, exploder), x, y, z, size, hit, nhit, &players, &kb);
+    jdouble *out = xmalloc(sizeof *out * 4 * (size_t)(nkb > 0 ? nkb : 1));
+    for (int i = 0; i < nkb; i++) { out[i * 4] = players[i]->id; out[i * 4 + 1] = kb[i * 3]; out[i * 4 + 2] = kb[i * 3 + 1]; out[i * 4 + 3] = kb[i * 3 + 2]; }
+    a = (*env)->NewDoubleArray(env, nkb * 4);
+    if (a && nkb) (*env)->SetDoubleArrayRegion(env, a, 0, nkb * 4, out);
+    free(out);
+    free(players);
+    free(kb);
+    free(hit);
+    return a;
+}
+
+static void JNICALL n_explosion_destroy(JNIEnv *env, jclass c, jint dim, jboolean remote, jint exploder, jdouble x, jdouble y,
+                                        jdouble z, jfloat size, jboolean fire, jboolean terrain, jboolean particles, jintArray xyz) {
+    World *w = ext_world_of(dim, remote);
+    jsize n = xyz ? (*env)->GetArrayLength(env, xyz) / 3 : 0;
+    (void)c;
+    if (!w) return;
+    jint *v = n > 0 ? (*env)->GetIntArrayElements(env, xyz, NULL) : NULL;
+    int *b = xmalloc(sizeof *b * 3 * (size_t)(n > 0 ? n : 1));
+    for (jsize i = 0; v && i < n * 3; i++) b[i] = v[i];
+    if (v) (*env)->ReleaseIntArrayElements(env, xyz, v, JNI_ABORT);
+    explosion_destroy(w, ext_entity(w, exploder), x, y, z, size, fire != 0, terrain != 0, particles != 0, b, v ? (int)n : 0);
+    free(b);
+}
+
+/* Minecraft.getCurrentServerData's address: "host:port" of the server the client is connected to, or null in a
+ * single player game (whose session runs over the loopback, NetworkManager.isLocalChannel) or none at all */
+static jstring JNICALL n_server_address(JNIEnv *env, jclass c) {
+    char a[300];
+    (void)c;
+    if (g_net.state == NET_IDLE || g_net.local || !g_net.host[0]) return NULL;
+    snprintf(a, sizeof a, "%s:%d", g_net.host, g_net.port);
+    return fj_str(env, a);
+}
+
+/* Entity.writeToNBT of an engine entity on the server: its whole compound as the engine saves it (the type's own
+ * fields, a Forge entity's writeEntityToNBT merged in; a player's inventory, ender chest and abilities), no "id" -
+ * what a mod that carries a mob about (Carry On) or copies one keeps; empty when there is none */
+static jbyteArray JNICALL n_entity_nbt(JNIEnv *env, jclass c, jint dim, jint id) {
+    Entity *e = ext_entity(ext_world_of(dim, 0), id);
+    size_t len = 0;
+    uint8_t *data = NULL;
+    jbyteArray a;
+    (void)c;
+    Nbt *t = e && !e->isDead && ext_server_thread() ? commands_entity_to_nbt(e, 0) : NULL;
+    if (t) data = nbt_serialize(t, &len);
+    nbt_free(t);
+    a = (*env)->NewByteArray(env, (jsize)len);
+    if (a && data) (*env)->SetByteArrayRegion(env, a, 0, (jsize)len, (const jbyte *)data);
+    free(data);
+    return a;
+}
+
+/* Entity.readFromNBT of an engine entity on the server: the compound read into the live entity (as /entitydata
+ * does it; a player's through EntityPlayer.readEntityFromNBT) */
+static jboolean JNICALL n_entity_nbt_set(JNIEnv *env, jclass c, jint dim, jint id, jbyteArray bytes) {
+    Entity *e = ext_entity(ext_world_of(dim, 0), id);
+    jsize n = bytes ? (*env)->GetArrayLength(env, bytes) : 0;
+    (void)c;
+    if (!e || n <= 0 || !ext_server_thread()) return JNI_FALSE;
+    uint8_t *data = xmalloc((size_t)n);
+    (*env)->GetByteArrayRegion(env, bytes, 0, n, (jbyte *)data);
+    Nbt *t = nbt_parse(data, (size_t)n);
+    free(data);
+    if (!t) return JNI_FALSE;
+    if (e->kind == ENT_PLAYER && e->player) player_load(e->player, t);
+    else entity_read_nbt_live(e, t);
+    nbt_free(t);
+    return JNI_TRUE;
+}
+
+/* ---- SoundManager over the engine's mixer (net.minecraft.client.audio.SoundManager): op 0 tell the listeners
+ * (subtitles) of an event played from a picked file; 1 stop by event and category (SoundManager.stop, "" any
+ * event, -1 any category); 2 stop everything; 3 pause everything; 4 resume */
+static void JNICALL n_sound_op(JNIEnv *env, jclass c, jint op, jstring event, jint category, jfloat x, jfloat y, jfloat z,
+                               jfloat volume, jboolean attenuate) {
+    char e[160];
+    (void)c;
+    if (g_server.thread && net_thread_is_current(g_server.thread)) return;   /* the client's thread only */
+    fj_cstr(env, event, e, sizeof e);
+    switch (op) {
+    case 0: sound_notify_listeners(e, x, y, z, volume, attenuate != 0); break;
+    case 1: sound_stop(e, category); break;
+    case 2: sound_stop_all(); break;
+    case 3: sound_pause_all(); break;
+    case 4: sound_resume_all(); break;
+    default: break;
+    }
+}
+
+/* GameSettings.getSoundLevel / setSoundLevel: the options' level of a SoundCategory (its ordinal) */
+static jfloat JNICALL n_sound_level(JNIEnv *env, jclass c, jint category, jboolean set, jfloat value) {
+    (void)env; (void)c;
+    if (category < 0 || category >= 10) return 0.0f;
+    if (set) g_options.sound_volume[category] = value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
+    return g_options.sound_volume[category];
+}
+
+/* ---- ParticleManager's vanilla effects on the client's world (particles.c): op 0 addBlockDestroyEffects (a is the
+ * state's legacy id << 4 | meta), 1 addBlockHitEffects (a is the side), 2 emitParticleAtEntity (a the entity, b the
+ * EnumParticleTypes id, c the lifetime) */
+void particles_add_block_destroy(World *w, int x, int y, int z, BState s);
+void particles_add_block_hit(World *w, int x, int y, int z, Facing face);
+void particles_emit_at_entity(World *w, Entity *e, int type, int lifetime);
+
+static void JNICALL n_particle_op(JNIEnv *env, jclass c, jint op, jint dim, jint x, jint y, jint z, jint a, jint b, jint cc) {
+    World *w = ext_world_of(dim, 1);
+    (void)env; (void)c;
+    if (!w || !ext_client_thread()) return;
+    switch (op) {
+    case 0: particles_add_block_destroy(w, x, y, z, block_state_from_legacy(a >> 4, a & 15)); break;
+    case 1: if (a >= 0 && a < 6) particles_add_block_hit(w, x, y, z, (Facing)a); break;
+    case 2: {
+        Entity *e = ext_entity(w, a);
+        if (e) particles_emit_at_entity(w, e, b, cc);
+        break;
+    }
+    default: break;
+    }
+}
+
 static const JNINativeMethod g_engine_natives[] = {
+    NM("nParticleOp", "(IIIIIIII)V", n_particle_op),
+    NM("nSoundOp", "(ILjava/lang/String;IFFFFZ)V", n_sound_op),
+    NM("nSoundLevel", "(IZF)F", n_sound_level),
+    NM("nEntityNbt", "(II)[B", n_entity_nbt),
+    NM("nEntityNbtSet", "(II[B)Z", n_entity_nbt_set),
+    NM("nServerAddress", "()Ljava/lang/String;", n_server_address),
+    NM("nExplosionBlocks", "(IZIDDDF)[I", n_explosion_blocks),
+    NM("nExplosionVictims", "(IZIDDDF)[I", n_explosion_victims),
+    NM("nExplosionHit", "(IZIDDDF[I)[D", n_explosion_hit),
+    NM("nExplosionDestroy", "(IZIDDDFZZZ[I)V", n_explosion_destroy),
+    NM("nStat", "(IZILjava/lang/String;II)I", n_stat),
+    NM("nAttr", "(IZILjava/lang/String;ID)D", n_attr),
+    NM("nAttrMods", "(IZILjava/lang/String;)[Ljava/lang/String;", n_attr_mods),
+    NM("nAttrMod", "(IZILjava/lang/String;ZJJLjava/lang/String;DIZ)Z", n_attr_mod),
+    NM("nPlayerState", "(IZI)[I", n_player_state),
+    NM("nSleep", "(IZIIIII)I", n_sleep),
+    NM("nWake", "(IZIZZ)V", n_wake),
+    NM("nRecipes", "(II[Ljava/lang/String;Z)I", n_recipes),
+    NM("nServerInfo", "()[I", n_server_info),
+    NM("nServerFolder", "()Ljava/lang/String;", n_server_folder),
+    NM("nCanSendCommands", "(Ljava/lang/String;JJ)Z", n_can_send_commands),
+    NM("nUpdatePermission", "(I)V", n_update_permission),
+    NM("nWorldInfoString", "(IZLjava/lang/String;)Ljava/lang/String;", n_world_info_string),
     NM("nVanillaPacket", "(II[B)Z", n_vanilla_packet),
     NM("nPermLevel", "(I)I", n_perm_level),
     NM("nScaled", "()[I", n_scaled),
@@ -2090,18 +2779,23 @@ static const JNINativeMethod g_engine_natives[] = {
     NM("nPacksChanged", "(I)V", n_packs_changed),
     NM("nReloadResources", "()V", n_reload_resources),
     NM("nOpenEngineScreen", "(Ljava/lang/String;Ljava/lang/String;)Z", n_open_engine_screen),
+    NM("nOpenLocalWindow", "(Ljava/lang/String;ILjava/lang/String;)Z", n_open_local_window),
+    NM("nPresent", "([Ljava/lang/Object;)V", n_present),
     NM("nChunkEntry", "(III)[I", n_chunk_entry),
     NM("nCreativeTab", "()I", n_creative_tab),
+    NM("nScreenSlot", "(I)[B", n_screen_slot),
     NM("nEntitiesIn", "(IZIDDDDDD)[I", n_entities_in),
     NM("nSound", "(IZIDDDLjava/lang/String;IFF)V", n_sound),
     NM("nEvent", "(IZIIIIII)V", n_event),
     NM("nParticle", "(IZIDDDDDDI)V", n_particle),
+    NM("nServerParticles", "(IIZDDDIDDDDII)V", n_server_particles),
     NM("nSpawnItem", "(IZDDD[BDDDI)I", n_spawn_item),
     NM("nSpawnXp", "(IDDDI)I", n_spawn_xp),
     NM("nLightning", "(IDDDZ)I", n_lightning),
     NM("nFire", "(IZII)V", n_fire),
     NM("nPotion", "(IZIIIIIZZ)[I", n_potion),
     NM("nLight", "(IZIIII)I", n_light),
+    NM("nChunkBlocks", "(IZII)[C", n_chunk_blocks),
     NM("nSetAbilities", "(IZII)V", n_set_abilities),
     NM("nFood", "(IZIIFF)[F", n_food),
     NM("nGive", "(IZI[B)I", n_give),
@@ -2120,6 +2814,7 @@ static const JNINativeMethod g_engine_natives[] = {
     NM("nChatGui", "(ILjava/lang/String;I)[Ljava/lang/String;", n_chat_gui),
     NM("nChunkInhabited", "(IZII)J", n_chunk_inhabited),
     NM("nClientFlags", "()[I", n_client_flags),
+    NM("nIngameFocus", "(Z)V", n_ingame_focus),
     NM("nLanguages", "()[Ljava/lang/String;", n_languages),
     NM("nRunCommand", "(IIDDDLjava/lang/String;Z)I", n_run_command),
     NM("nCommandNames", "()[Ljava/lang/String;", n_command_names),
@@ -2270,7 +2965,7 @@ static const JNINativeMethod g_net_natives[] = {
  * when they come and go and asking for their records. */
 
 static jclass g_tiles_cls;
-static jmethodID m_t_load, m_t_unload, m_t_save, m_t_update, m_t_client, m_t_keep, m_t_tick, m_t_closed, m_t_read;
+static jmethodID m_t_load, m_t_unload, m_t_save, m_t_update, m_t_client, m_t_keep, m_t_tick, m_t_closed, m_t_read, m_t_tick_one;
 static jmethodID m_t_slots, m_t_insert, m_t_extract;
 static int g_tiles_provider = -1;
 
@@ -2405,6 +3100,17 @@ static void t_tick(void *ctx, World *w) {
     fj_check(env, "Tiles.tick");
 }
 
+/* World.updateEntities' ITickable.update of one tile, in the engine's tickable order (tile_tick.c) */
+static void t_tick_one(void *ctx, World *w, int x, int y, int z) {
+    JNIEnv *env = fj_get_env();
+    (void)ctx;
+    if (!env || !m_t_tick_one) return;
+    mods_lock_forge();
+    (*env)->CallStaticVoidMethod(env, g_tiles_cls, m_t_tick_one, w->dimension, w->is_remote ? JNI_TRUE : JNI_FALSE, x, y, z);
+    fj_check(env, "Tiles.tickOne");
+    mods_unlock();
+}
+
 static void t_closed(void *ctx, World *w) {
     JNIEnv *env = fj_get_env();
     (void)ctx;
@@ -2458,6 +3164,8 @@ static void install_tiles(JNIEnv *env) {
     TM(m_t_client, "clientData", "(IIII[BI)V");
     TM(m_t_keep, "keep", "(IZIIIII)Z");
     TM(m_t_tick, "tick", "(IZ)V");
+    m_t_tick_one = (*env)->GetStaticMethodID(env, g_tiles_cls, "tickOne", "(IZIII)V");
+    if (!m_t_tick_one) (*env)->ExceptionClear(env);      /* an older jar: its tiles tick together after vanilla's */
     TM(m_t_closed, "worldClosed", "(IZ)V");
     TM(m_t_read, "read", "(IZIII[B)V");
     TM(m_t_slots, "itemSlots", "(IIIII)I");
@@ -2475,6 +3183,7 @@ static void install_tiles(JNIEnv *env) {
     p.client_data = t_client;
     p.keep = t_keep;
     p.tick = t_tick;
+    p.tick_one = m_t_tick_one ? t_tick_one : NULL;
     p.world_closed = t_closed;
     p.read = t_read;
     g_tiles_provider = mods_tile_provider(&p);
@@ -2493,6 +3202,240 @@ static jfieldID f_ev_amount, f_ev_component;
 
 static void tev_tick(World *w);
 
+/* The events from MOD_EV_FIRST_GATED on (slopcraft.forge.GameEvents): Events.fireEx with the fields they add, and
+ * what the handlers changed read back from GameEvents' out fields. They reach Java only while a Forge handler listens
+ * for their class: GameEvents.gate says which, and is asked again whenever Forge's bus may have changed (every tick;
+ * it answers -1, cheaply, when nothing did). */
+static jclass g_game_events_cls;
+static jmethodID m_ev_fire_ex, m_ge_gate;
+static jfieldID f_ge_i0, f_ge_i1, f_ge_i2, f_ge_f0, f_ge_f1, f_ge_d0, f_ge_d1, f_ge_d2, f_ge_stacks, f_ge_list, f_ge_ents,
+                f_ge_lines, f_ge_s1;
+
+static void gate_refresh(JNIEnv *env) {
+    if (!g_game_events_cls || !m_ge_gate) return;
+    jbooleanArray m = (jbooleanArray)(*env)->CallStaticObjectMethod(env, g_game_events_cls, m_ge_gate);
+    if (fj_check(env, "GameEvents.gate") || !m) return;
+    jsize n = (*env)->GetArrayLength(env, m);
+    jboolean *b = (*env)->GetBooleanArrayElements(env, m, NULL);
+    for (int t = MOD_EV_FIRST_GATED; t < MOD_EV_COUNT; t++) {
+        int i = t - MOD_EV_FIRST_GATED;
+        mods_forge_gate(t, b && i < n && b[i]);
+    }
+    if (b) (*env)->ReleaseBooleanArrayElements(env, m, b, JNI_ABORT);
+    (*env)->DeleteLocalRef(env, m);
+}
+
+static jintArray ints_to_java(JNIEnv *env, const int *v, int n) {
+    jintArray a = (*env)->NewIntArray(env, n);
+    if (a && n > 0) (*env)->SetIntArrayRegion(env, a, 0, n, (const jint *)v);
+    return a;
+}
+
+/* an event's stack list as one NBT compound, {L: [stacks]} (GameEvents.readStacks) */
+static jbyteArray stacks_to_java(JNIEnv *env, const ModEvent *ev) {
+    if (!ev->stacks) return NULL;
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *list = nbt_new(TAG_LIST, "L");
+    list->list_type = TAG_COMPOUND;
+    for (int i = 0; i < ev->nstacks; i++)
+        nbt_add(list, stack_empty(&ev->stacks[i]) ? nbt_new(TAG_COMPOUND, "") : stack_to_nbt(&ev->stacks[i], ""));
+    nbt_add(root, list);
+    size_t len = 0;
+    uint8_t *data = nbt_serialize(root, &len);
+    nbt_free(root);
+    jbyteArray a = (*env)->NewByteArray(env, (jsize)len);
+    if (a && data) (*env)->SetByteArrayRegion(env, a, 0, (jsize)len, (const jbyte *)data);
+    free(data);
+    return a;
+}
+
+/* r4: the same list read back place for place, an empty compound an empty slot (a brewing stand's five slots) */
+static void stacks_from_java_slots(JNIEnv *env, ModEvent *ev, jbyteArray a) {
+    jsize n = (*env)->GetArrayLength(env, a);
+    uint8_t *buf = xmalloc((size_t)n + 1);
+    (*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *)buf);
+    Nbt *root = nbt_parse(buf, (size_t)n);
+    free(buf);
+    const Nbt *list = root ? nbt_get(root, "L") : NULL;
+    for (int i = 0; list && list->type == TAG_LIST && i < ev->nstacks && i < list->count; i++) {
+        stack_free(&ev->stacks[i]);
+        ev->stacks[i] = stack_from_nbt(list->children[i]);
+    }
+    nbt_free(root);
+}
+
+static void stacks_from_java(JNIEnv *env, ModEvent *ev, jbyteArray a) {
+    jsize n = (*env)->GetArrayLength(env, a);
+    uint8_t *buf = xmalloc((size_t)n + 1);
+    (*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *)buf);
+    Nbt *root = nbt_parse(buf, (size_t)n);
+    free(buf);
+    const Nbt *list = root ? nbt_get(root, "L") : NULL;
+    int k = 0, cnt = list && list->type == TAG_LIST ? list->count : 0;
+    ItemStack *out = cnt > 0 ? xcalloc((size_t)cnt, sizeof *out) : NULL;
+    for (int i = 0; i < cnt; i++) {
+        ItemStack s = stack_from_nbt(list->children[i]);
+        if (stack_empty(&s)) { stack_free(&s); continue; }
+        out[k++] = s;
+    }
+    nbt_free(root);
+    mods_event_stacks_set(ev, out, k);
+}
+
+/* the engine's block states the events carry, as the legacy id << 4 | meta Events.stateOf reads */
+static int legacy_state(int bs) {
+    int id = 0, meta = block_state_to_legacy((BState)bs, &id);
+    return (id << 4) | (meta & 15);
+}
+
+static void forge_event_ex(JNIEnv *env, ModEvent *ev, World *w) {
+    int i0 = ev->i0, i1 = ev->i1, i2 = ev->i2;
+    switch (ev->type) {
+    case MOD_EV_HARVEST_DROPS: case MOD_EV_CROP_GROW_PRE: i0 = legacy_state(ev->i0); break;
+    case MOD_EV_CROP_GROW_POST: i0 = legacy_state(ev->i0); i1 = legacy_state(ev->i1); break;
+    case MOD_EV_NOTE_PLAY: i2 = legacy_state(ev->i2); break;
+    case MOD_EV_NEIGHBOR_NOTIFY: case MOD_EV_LIVING_DESTROY_BLOCK: case MOD_EV_BREAK_SPEED: case MOD_EV_HARVEST_CHECK:
+        i0 = legacy_state(ev->i0);
+        break;
+    default: break;
+    }
+    jstring s0 = ev->s0 ? fj_str(env, ev->s0) : NULL;
+    const char *s1c = ev->replacement ? ev->replacement : ev->s1;
+    jstring s1 = s1c ? fj_str(env, s1c) : NULL;
+    jbyteArray st = stacks_to_java(env, ev);
+    jintArray list = ev->list ? ints_to_java(env, ev->list, ev->nlist) : NULL;
+    jintArray ents = NULL;
+    if (ev->ents) {
+        int *ids = xmalloc(sizeof(int) * (size_t)(ev->nents + 1));
+        for (int i = 0; i < ev->nents; i++) ids[i] = ev->ents[i]->id;
+        ents = ints_to_java(env, ids, ev->nents);
+        free(ids);
+    }
+    jobjectArray lines = NULL;
+    if (ev->lines) {
+        jclass sc = (*env)->FindClass(env, "java/lang/String");
+        lines = (*env)->NewObjectArray(env, ev->nlines, sc, NULL);
+        for (int i = 0; lines && i < ev->nlines; i++) {
+            jstring l = fj_str(env, ev->lines[i] ? ev->lines[i] : "");
+            (*env)->SetObjectArrayElement(env, lines, i, l);
+            (*env)->DeleteLocalRef(env, l);
+        }
+        (*env)->DeleteLocalRef(env, sc);
+    }
+    jint r = (*env)->CallStaticIntMethod(env, g_events_cls, m_ev_fire_ex, ev->type, w ? w->dimension : 0,
+                                         w && w->is_remote ? JNI_TRUE : JNI_FALSE, ev->entity ? ev->entity->id : -1,
+                                         ev->other ? ev->other->id : -1, ev->x, ev->y, ev->z, i0, i1, i2, s0, s1, ev->f0,
+                                         ev->f1, ev->d0, ev->d1, ev->d2, st, list, ents, lines,
+                                         ev->cancellable && ev->cancelled ? JNI_TRUE : JNI_FALSE);
+    if (s0) (*env)->DeleteLocalRef(env, s0);
+    if (s1) (*env)->DeleteLocalRef(env, s1);
+    if (st) (*env)->DeleteLocalRef(env, st);
+    if (list) (*env)->DeleteLocalRef(env, list);
+    if (ents) (*env)->DeleteLocalRef(env, ents);
+    if (lines) (*env)->DeleteLocalRef(env, lines);
+    if (fj_check(env, "Events.fireEx")) return;
+    if ((r & 3) == 1 && ev->cancellable) ev->cancelled = 1;
+    else if ((r & 3) == 2 && ev->cancellable) ev->cancelled = 0;
+    jclass g = g_game_events_cls;
+#define GI(f) (*env)->GetStaticIntField(env, g, f)
+#define GF(f) (*env)->GetStaticFloatField(env, g, f)
+#define GD(f) (*env)->GetStaticDoubleField(env, g, f)
+    switch (ev->type) {
+    case MOD_EV_LIVING_FALL: ev->f0 = GF(f_ge_f0); ev->f1 = GF(f_ge_f1); break;
+    case MOD_EV_LIVING_XP_DROP: case MOD_EV_ITEM_EXPIRE: case MOD_EV_PLAYER_SLEEP: ev->i0 = GI(f_ge_i0); break;
+    case MOD_EV_LIVING_HEAL: case MOD_EV_LIVING_DAMAGE: ev->f0 = GF(f_ge_f0); break;
+    case MOD_EV_LIVING_KNOCKBACK: ev->f0 = GF(f_ge_f0); ev->d0 = GD(f_ge_d0); ev->d1 = GD(f_ge_d1); break;
+    case MOD_EV_BLOCK_CLICK: ev->result |= (r >> 2) & 3; break;
+    case MOD_EV_CROP_GROW_PRE: case MOD_EV_CHECK_SPAWN: case MOD_EV_ALLOW_DESPAWN: ev->i1 = GI(f_ge_i1); break;
+    case MOD_EV_ENDER_TELEPORT:
+        ev->d0 = GD(f_ge_d0); ev->d1 = GD(f_ge_d1); ev->d2 = GD(f_ge_d2); ev->f0 = GF(f_ge_f0);
+        break;
+    case MOD_EV_NOTE_PLAY: ev->i0 = GI(f_ge_i0); ev->i1 = GI(f_ge_i1); break;
+    case MOD_EV_HARVEST_DROPS: ev->f0 = GF(f_ge_f0); /* fall through: and the drops */
+    case MOD_EV_LIVING_DROPS: case MOD_EV_ANVIL_UPDATE: case MOD_EV_USE_ITEM_FINISH: {
+        jbyteArray a = (jbyteArray)(*env)->GetStaticObjectField(env, g, f_ge_stacks);
+        if (a) { stacks_from_java(env, ev, a); (*env)->DeleteLocalRef(env, a); }
+        if (ev->type == MOD_EV_ANVIL_UPDATE) { ev->i0 = GI(f_ge_i0); ev->i1 = GI(f_ge_i1); }
+        break;
+    }
+    case MOD_EV_POTION_BREW_PRE: case MOD_EV_POTION_BREW_POST: {   /* r4: PotionBrewEvent's slots, setItem by place */
+        jbyteArray a = (jbyteArray)(*env)->GetStaticObjectField(env, g, f_ge_stacks);
+        if (a) { stacks_from_java_slots(env, ev, a); (*env)->DeleteLocalRef(env, a); }
+        break;
+    }
+    case MOD_EV_FOV_UPDATE: case MOD_EV_BREAK_SPEED: ev->f1 = GF(f_ge_f1); break;
+    case MOD_EV_HARVEST_CHECK: ev->i1 = GI(f_ge_i1); break;
+    case MOD_EV_USE_HOE: case MOD_EV_ARROW_LOOSE: case MOD_EV_LOOTING_LEVEL: case MOD_EV_ITEM_FISHED:
+    case MOD_EV_USE_ITEM_START: case MOD_EV_USE_ITEM_TICK: case MOD_EV_USE_ITEM_STOP:
+        ev->i0 = GI(f_ge_i0);
+        break;
+    case MOD_EV_ARROW_NOCK: ev->i2 = GI(f_ge_i2); break;
+    case MOD_EV_BABY_SPAWN: ev->i0 = GI(f_ge_i0); break;   /* [fgmisc] the child to be born (its id, -1 none) */
+    case MOD_EV_CRITICAL_HIT: ev->i1 = GI(f_ge_i1); ev->f0 = GF(f_ge_f0); break;
+    case MOD_EV_SLEEP_TIME_CHECK: case MOD_EV_SLEEP_LOCATION_CHECK: ev->i1 = GI(f_ge_i1); break;
+    case MOD_EV_ANVIL_REPAIR: ev->f0 = GF(f_ge_f0); break;
+    case MOD_EV_EXPLOSION_DETONATE: {
+        jintArray a = (jintArray)(*env)->GetStaticObjectField(env, g, f_ge_list);
+        if (a) {
+            jsize n = (*env)->GetArrayLength(env, a);
+            int *v = n > 0 ? xmalloc(sizeof(int) * (size_t)n) : NULL;
+            if (n > 0) (*env)->GetIntArrayRegion(env, a, 0, n, (jint *)v);
+            free(ev->list);
+            ev->list = v;
+            ev->nlist = n;
+            (*env)->DeleteLocalRef(env, a);
+        }
+        jintArray b = (jintArray)(*env)->GetStaticObjectField(env, g, f_ge_ents);
+        if (b) {
+            /* the victims a handler kept, in the explosion's order */
+            jsize n = (*env)->GetArrayLength(env, b);
+            jint *ids = (*env)->GetIntArrayElements(env, b, NULL);
+            int k = 0;
+            for (int j = 0; j < ev->nents; j++) {
+                int keep = 0;
+                for (jsize i = 0; ids && i < n && !keep; i++) keep = ids[i] == ev->ents[j]->id;
+                if (keep) ev->ents[k++] = ev->ents[j];
+            }
+            ev->nents = k;
+            if (ids) (*env)->ReleaseIntArrayElements(env, b, ids, JNI_ABORT);
+            (*env)->DeleteLocalRef(env, b);
+        }
+        break;
+    }
+    case MOD_EV_PLAY_SOUND: case MOD_EV_LOOT_TABLE_LOAD: {
+        jstring js = (jstring)(*env)->GetStaticObjectField(env, g, f_ge_s1);
+        if (js) {
+            char *s = fj_cstr_dup(env, js);
+            (*env)->DeleteLocalRef(env, js);
+            if (s) { free(ev->replacement); ev->replacement = s; }
+        }
+        break;
+    }
+    case MOD_EV_ITEM_TOOLTIP: {
+        jobjectArray a = (jobjectArray)(*env)->GetStaticObjectField(env, g, f_ge_lines);
+        if (a) {
+            jsize n = (*env)->GetArrayLength(env, a);
+            char **out = n > 0 ? xmalloc(sizeof(char *) * (size_t)n) : NULL;
+            int k = 0;
+            for (jsize i = 0; i < n; i++) {
+                jstring l = (jstring)(*env)->GetObjectArrayElement(env, a, i);
+                char *s = l ? fj_cstr_dup(env, l) : NULL;
+                if (l) (*env)->DeleteLocalRef(env, l);
+                if (s) out[k++] = s;
+            }
+            mods_event_lines_set(ev, out, k);
+            (*env)->DeleteLocalRef(env, a);
+        }
+        break;
+    }
+    default: break;
+    }
+#undef GI
+#undef GF
+#undef GD
+    fj_check(env, "GameEvents' answer");
+}
+
 static void forge_event(void *ctx, ModEvent *ev) {
     JNIEnv *env = fj_get_env();
     World *w = ev->w ? ev->w : ev->entity ? ev->entity->world : NULL;
@@ -2500,6 +3443,12 @@ static void forge_event(void *ctx, ModEvent *ev) {
     (void)ctx;
     if (ev->type == MOD_EV_TICK) tev_tick(w);
     if (!env || !g_events_cls) return;
+    if (ev->type == MOD_EV_TICK || ev->type == MOD_EV_SERVER_TICK || ev->type == MOD_EV_WORLD_LOAD) gate_refresh(env);
+    if (ev->type >= MOD_EV_FIRST_GATED) {
+        if (m_ev_fire_ex) forge_event_ex(env, ev, w);
+        forge_gl_settle();
+        return;
+    }
     if (ev->type == MOD_EV_BLOCK_BREAK || ev->type == MOD_EV_BLOCK_INTERACT) {
         int id = 0, meta = block_state_to_legacy((BState)ev->i0, &id);
         i0 = (id << 4) | (meta & 15);
@@ -2539,14 +3488,44 @@ static void install_events(JNIEnv *env) {
     f_ev_component = (*env)->GetStaticFieldID(env, g_events_cls, "component", "Ljava/lang/String;");
     if (!f_ev_component) (*env)->ExceptionClear(env);   /* an older jar: no replaced chat lines */
     if (!m_ev_fire || !f_ev_amount) { fj_check(env, "Events"); g_events_cls = NULL; return; }
+    m_ev_fire_ex = (*env)->GetStaticMethodID(env, g_events_cls, "fireEx",
+                                             "(IIZIIIIIIIILjava/lang/String;Ljava/lang/String;FFDDD[B[I[I[Ljava/lang/String;Z)I");
+    jclass ge = (*env)->FindClass(env, "slopcraft/forge/GameEvents");
+    if (m_ev_fire_ex && ge) {
+        g_game_events_cls = (jclass)(*env)->NewGlobalRef(env, ge);
+        (*env)->DeleteLocalRef(env, ge);
+        m_ge_gate = (*env)->GetStaticMethodID(env, g_game_events_cls, "gate", "()[Z");
+        f_ge_i0 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outI0", "I");
+        f_ge_i1 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outI1", "I");
+        f_ge_i2 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outI2", "I");
+        f_ge_list = (*env)->GetStaticFieldID(env, g_game_events_cls, "outList", "[I");
+        f_ge_ents = (*env)->GetStaticFieldID(env, g_game_events_cls, "outEnts", "[I");
+        f_ge_lines = (*env)->GetStaticFieldID(env, g_game_events_cls, "outLines", "[Ljava/lang/String;");
+        f_ge_s1 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outS1", "Ljava/lang/String;");
+        f_ge_f0 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outF0", "F");
+        f_ge_f1 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outF1", "F");
+        f_ge_d0 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outD0", "D");
+        f_ge_d1 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outD1", "D");
+        f_ge_d2 = (*env)->GetStaticFieldID(env, g_game_events_cls, "outD2", "D");
+        f_ge_stacks = (*env)->GetStaticFieldID(env, g_game_events_cls, "outStacks", "[B");
+        if (!m_ge_gate || !f_ge_i0 || !f_ge_i1 || !f_ge_i2 || !f_ge_f0 || !f_ge_f1 || !f_ge_d0 || !f_ge_d1 || !f_ge_d2 ||
+            !f_ge_stacks || !f_ge_list || !f_ge_ents || !f_ge_lines || !f_ge_s1) {
+            fj_check(env, "GameEvents");
+            m_ev_fire_ex = NULL;
+        }
+    } else {
+        (*env)->ExceptionClear(env);          /* an older jar: the game events stay the engine's alone */
+        m_ev_fire_ex = NULL;
+    }
     for (int t = 0; t < MOD_EV_COUNT; t++) mods_listen_forge(t, MOD_PRIO_NORMAL, 1, forge_event, NULL);
+    if (m_ev_fire_ex) gate_refresh(env);
 }
 
 /* ------------------------------------------------------------------ slopcraft.forge.client.Models: textures, models
  * The Forge layer is a ModModelHooks front end (mods_models.c): model.c calls these while it stitches and bakes. */
 
 static jclass g_models_cls;
-static jmethodID m_md_sprites, m_md_atlas, m_md_bake, m_md_resolve;
+static jmethodID m_md_sprites, m_md_atlas, m_md_bake, m_md_resolve, m_md_resolve_many;
 
 static void md_call(jmethodID m, const char *what) {
     JNIEnv *env = fj_get_env();
@@ -2568,6 +3547,25 @@ static void md_resolve(void *ctx, World *w, int x, int y, int z) {
     (*env)->CallStaticVoidMethod(env, g_models_cls, m_md_resolve, w->dimension, x, y, z);
     fj_check(env, "Models.resolve");
     mods_unlock();
+}
+
+/* every position of a chunk that arrived, or around a block that changed: one crossing (Models.resolveMany) */
+static void md_resolve_many(void *ctx, World *w, const int *xyz, int n) {
+    JNIEnv *env = fj_get_env();
+    (void)ctx;
+    if (!env || !g_models_cls || n <= 0) return;
+    if (!m_md_resolve_many) {
+        for (int i = 0; i < n; i++) md_resolve(ctx, w, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]);
+        return;
+    }
+    jintArray a = (*env)->NewIntArray(env, n * 3);
+    if (!a) { fj_check(env, "Models.resolveMany"); return; }
+    (*env)->SetIntArrayRegion(env, a, 0, n * 3, (const jint *)xyz);
+    mods_lock_forge();
+    (*env)->CallStaticVoidMethod(env, g_models_cls, m_md_resolve_many, w->dimension, a);
+    fj_check(env, "Models.resolveMany");
+    mods_unlock();
+    (*env)->DeleteLocalRef(env, a);
 }
 
 static void JNICALL n_md_sprite(JNIEnv *env, jclass c, jstring name, jint w, jint h, jint frames, jint frametime, jbyteArray px) {
@@ -2608,6 +3606,17 @@ static void JNICALL n_md_position_tints(JNIEnv *env, jclass c, jint x, jint y, j
     if (tints) (*env)->GetIntArrayRegion(env, tints, 0, 4, v);
     for (int i = 0; i < 4; i++) t[i] = v[i];
     mods_models_position_tints(x, y, z, t);
+}
+
+/* the tints of n positions whose model is their state's own (Models.resolveMany): x, y, z and 4 tints each */
+static void JNICALL n_md_position_tints_only(JNIEnv *env, jclass c, jintArray xyz, jintArray tints, jint n) {
+    (void)c;
+    if (n <= 0 || !xyz || !tints || (*env)->GetArrayLength(env, xyz) < n * 3 || (*env)->GetArrayLength(env, tints) < n * 4) return;
+    jint *p = (*env)->GetIntArrayElements(env, xyz, NULL);
+    jint *t = (*env)->GetIntArrayElements(env, tints, NULL);
+    if (p && t) mods_models_position_tints_only(n, (const int *)p, (const int32_t *)t);
+    if (p) (*env)->ReleaseIntArrayElements(env, xyz, p, JNI_ABORT);
+    if (t) (*env)->ReleaseIntArrayElements(env, tints, t, JNI_ABORT);
 }
 
 static void JNICALL n_md_item_builtin(JNIEnv *env, jclass c, jint item, jint damage) {
@@ -2680,6 +3689,7 @@ static const JNINativeMethod g_models_natives[] = {
     NM("nItemTint", "(IIII)V", n_md_item_tint),
     NM("nItemBuiltin", "(II)V", n_md_item_builtin),
     NM("nPositionTints", "(III[I)V", n_md_position_tints),
+    NM("nPositionTintsOnly", "([I[II)V", n_md_position_tints_only),
     NM("nBlockState", "(II[FIZI)V", n_md_block_state),
     NM("nBlockMeta", "(IIIZ)V", n_md_block_meta),
     NM("nItem", "(II[FIZI[F[Z)V", n_md_item),
@@ -2694,11 +3704,14 @@ static void install_models(JNIEnv *env) {
     m_md_bake = (*env)->GetStaticMethodID(env, g_models_cls, "bake", "()V");
     m_md_resolve = (*env)->GetStaticMethodID(env, g_models_cls, "resolve", "(IIII)V");
     if (!m_md_sprites || !m_md_atlas || !m_md_bake || !m_md_resolve) { fj_check(env, "Models"); g_models_cls = NULL; return; }
+    m_md_resolve_many = (*env)->GetStaticMethodID(env, g_models_cls, "resolveMany", "(I[I)V");
+    if (!m_md_resolve_many) (*env)->ExceptionClear(env);   /* an older shim: one position at a time */
     memset(&h, 0, sizeof h);
     h.sprites = md_sprites;
     h.atlas = md_atlas;
     h.bake = md_bake;
     h.resolve = md_resolve;
+    h.resolve_many = md_resolve_many;
     mods_models_hooks(&h);
 }
 
@@ -2721,16 +3734,10 @@ static void list_from_java(JNIEnv *env, jobjectArray res, ModDrawList *l) {
     jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 2);
     jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
     jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
-    if (n) {
-        jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
-        for (jsize i = 0; i < n; i++) mods_draw_op(l, o[i]);
-        (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
-    }
-    if (nf) {
-        jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
-        for (jsize i = 0; i < nf; i++) mods_draw_float(l, fl[i]);
-        (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
-    }
+    /* the whole recording at once: a world full of Twilight Forest's fireflies records a few hundred thousand
+     * floats a frame */
+    if (n) (*env)->GetIntArrayRegion(env, ja, 0, n, (jint *)mods_draw_ops_append(l, n));
+    if (nf) (*env)->GetFloatArrayRegion(env, jf, 0, nf, (jfloat *)mods_draw_floats_append(l, nf));
     for (jsize i = 0; i < ns; i++) {
         char buf[512];
         jstring s = (jstring)(*env)->GetObjectArrayElement(env, js, i);
@@ -2802,11 +3809,18 @@ static void draw_pass(void *ctx, int pass, float partial, int width, int height,
         mods_draw_session_close(NULL);
         forge_gui_replay(env, res, 2);
     } else {
-        ModDrawList l;
-        mods_draw_init(&l);
-        list_from_java(env, res, &l);
-        mods_draw_session_close(&l);
-        mods_draw_free(&l);
+        /* the list's buffers are kept from one frame's pass to the next (on the client's thread only; a pass drawn
+         * inside another one's replay has its own) rather than grown from nothing and freed again every frame */
+        static ModDrawList kept;
+        static int depth;
+        ModDrawList own, *l = depth ? &own : &kept;
+        if (depth) mods_draw_init(&own);
+        else mods_draw_clear(&kept);
+        depth++;
+        list_from_java(env, res, l);
+        mods_draw_session_close(l);
+        depth--;
+        if (l == &own) mods_draw_free(&own);
         forge_gl_settle();
     }
     (*env)->DeleteLocalRef(env, res);
@@ -2830,20 +3844,21 @@ static const JNINativeMethod g_draw_natives[] = {
 };
 
 /* ------------------------------------------------------------------ slopcraft.forge.client.GLBridge: a mod's own GL
- * LWJGL 2's core GL classes - GL11 to GL14, the versions the layer reports (slopcraft.forge.client.GLInfo) - are
- * LWJGL's own Java in the shim, over natives this file implements (forge_gl_natives.inc, generated by
- * java/tools/GenGlNatives.java): each casts the function pointer in ContextCapabilities (GLBridge.addresses, which
- * asks n_glb_address: plat_gl_proc) and calls the driver on the engine's context. What those classes do that the
- * engine's replay must see in order - the matrix stack, the state GlStateManager has calls for, immediate mode,
- * texture objects - is recorded instead (java/tools/gen_gl11.py); the rest (the scissor and stencil tests, client
- * arrays drawn with glDrawArrays, glReadPixels, glPixelStore ...) is the real call. They are registered the first
- * time a mod's GL is used, on the game's thread (GLBridge.init). A 64-bit build only: LWJGL's long arguments are both
- * pointers and 64-bit integers, which only a 64-bit ABI passes alike.
+ * LWJGL 2's GL classes - GL11 to GL45 and every extension's - are LWJGL's own Java in the shim, over natives this
+ * file implements (forge_gl_natives.inc, generated by java/tools/GenGlNatives.java): each casts the function pointer
+ * LWJGL's ContextCapabilities looked up (org.lwjgl.opengl.GLContext.getFunctionAddress, which asks n_glb_address:
+ * plat_gl_proc, the driver's entry point as the chunk renderer resolves its own) and calls the driver on the engine's
+ * context. What GL11 - GL14 do that the engine's replay must see in order - the matrix stack, the state
+ * GlStateManager has calls for, immediate mode, texture objects - is recorded instead (java/tools/gen_gl11.py); the
+ * rest - framebuffers, buffer objects, shaders, queries, the scissor and stencil tests, client arrays drawn with
+ * glDrawArrays, glReadPixels, a texture's parameters ... - is the real call. They are registered the first time a
+ * mod's GL is used once the context exists, on the game's thread (GLBridge.init). A 64-bit build only: LWJGL's long
+ * arguments are both pointers and 64-bit integers, which only a 64-bit ABI passes alike.
  *
  * The first GL call a mod makes in a pass or an event saves the engine's state (n_glb_raw_begin), and the engine
  * puts it back when that pass or event is over (forge_gl_settle): the attributes, the client arrays, the projection
- * and texture matrices, and the bindings the attribute stack does not keep - the framebuffer, the program, the
- * vertex array and the buffers. */
+ * and texture matrices, and the bindings the attribute stack does not keep - the draw and read framebuffers, the
+ * renderbuffer, the program, the vertex array and the buffers. */
 #ifndef APIENTRY
 #define APIENTRY
 #endif
@@ -2851,7 +3866,12 @@ typedef struct { const char *cls, *name, *sig; void *fn; } ForgeGlNative;
 #include "forge_gl_natives.inc"
 
 #define SC_GL_FRAMEBUFFER 0x8D40
+#define SC_GL_READ_FRAMEBUFFER 0x8CA8
+#define SC_GL_DRAW_FRAMEBUFFER 0x8CA9
 #define SC_GL_FRAMEBUFFER_BINDING 0x8CA6
+#define SC_GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define SC_GL_RENDERBUFFER 0x8D41
+#define SC_GL_RENDERBUFFER_BINDING 0x8CA7
 #define SC_GL_CURRENT_PROGRAM 0x8B8D
 #define SC_GL_ARRAY_BUFFER 0x8892
 #define SC_GL_ELEMENT_ARRAY_BUFFER 0x8893
@@ -2862,13 +3882,14 @@ typedef struct { const char *cls, *name, *sig; void *fn; } ForgeGlNative;
 #define SC_GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
 #define SC_GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
 #define SC_GL_VERTEX_ARRAY_BINDING 0x85B5
+#define SC_GL_TEXTURE0 0x84C0
 
 typedef void (APIENTRY *ScGlBind)(GLenum target, GLuint name);
 typedef void (APIENTRY *ScGlUse)(GLuint name);
-static ScGlBind p_bind_fb, p_bind_buf;
-static ScGlUse p_use_prog, p_bind_vao;
-static int g_gl_procs_done, g_gl_raw;
-static GLint g_raw_mode, g_raw_fbo, g_raw_prog, g_raw_vao, g_raw_abuf, g_raw_ebuf, g_raw_pack, g_raw_unpack;
+static ScGlBind p_bind_fb, p_bind_buf, p_bind_rb;
+static ScGlUse p_use_prog, p_bind_vao, p_active_tex;
+static int g_gl_procs_done, g_gl_raw, g_fb_split;
+static GLint g_raw_mode, g_raw_fbo, g_raw_read_fbo, g_raw_rb, g_raw_prog, g_raw_vao, g_raw_abuf, g_raw_ebuf, g_raw_pack, g_raw_unpack;
 static GLfloat g_raw_proj[16], g_raw_tex[16];
 
 static void gl_procs(void) {
@@ -2876,10 +3897,16 @@ static void gl_procs(void) {
     g_gl_procs_done = 1;
     p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebuffer");
     if (!p_bind_fb) p_bind_fb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindFramebufferEXT");
+    /* separate read and draw framebuffers: GL 3.0 / ARB_framebuffer_object, or EXT_framebuffer_blit */
+    g_fb_split = p_bind_fb && (plat_gl_proc("glBlitFramebuffer") || plat_gl_proc("glBlitFramebufferEXT"));
+    p_bind_rb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindRenderbuffer");
+    if (!p_bind_rb) p_bind_rb = (ScGlBind)(uintptr_t)plat_gl_proc("glBindRenderbufferEXT");
     p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBuffer");
     if (!p_bind_buf) p_bind_buf = (ScGlBind)(uintptr_t)plat_gl_proc("glBindBufferARB");
     p_use_prog = (ScGlUse)(uintptr_t)plat_gl_proc("glUseProgram");
     p_bind_vao = (ScGlUse)(uintptr_t)plat_gl_proc("glBindVertexArray");
+    p_active_tex = (ScGlUse)(uintptr_t)plat_gl_proc("glActiveTexture");
+    if (!p_active_tex) p_active_tex = (ScGlUse)(uintptr_t)plat_gl_proc("glActiveTextureARB");
 }
 
 static int gl_client_thread(void) { return !g_server.thread || !net_thread_is_current(g_server.thread); }
@@ -2890,7 +3917,12 @@ static void JNICALL n_glb_raw_begin(JNIEnv *env, jclass c) {
     g_gl_raw = 1;
     gl_procs();
     glGetIntegerv(GL_MATRIX_MODE, &g_raw_mode);
-    if (p_bind_fb) glGetIntegerv(SC_GL_FRAMEBUFFER_BINDING, &g_raw_fbo);
+    if (p_bind_fb) {
+        glGetIntegerv(SC_GL_FRAMEBUFFER_BINDING, &g_raw_fbo);
+        g_raw_read_fbo = g_raw_fbo;
+        if (g_fb_split) glGetIntegerv(SC_GL_READ_FRAMEBUFFER_BINDING, &g_raw_read_fbo);
+    }
+    if (p_bind_rb) glGetIntegerv(SC_GL_RENDERBUFFER_BINDING, &g_raw_rb);
     if (p_use_prog) glGetIntegerv(SC_GL_CURRENT_PROGRAM, &g_raw_prog);
     if (p_bind_vao) glGetIntegerv(SC_GL_VERTEX_ARRAY_BINDING, &g_raw_vao);
     if (p_bind_buf) {
@@ -2912,7 +3944,13 @@ static void JNICALL n_glb_raw_begin(JNIEnv *env, jclass c) {
 void forge_gl_settle(void) {
     if (!g_gl_raw || !gl_client_thread()) return;
     g_gl_raw = 0;
-    if (p_bind_fb) p_bind_fb(SC_GL_FRAMEBUFFER, (GLuint)g_raw_fbo);
+    if (p_bind_fb) {
+        if (g_fb_split) {
+            p_bind_fb(SC_GL_DRAW_FRAMEBUFFER, (GLuint)g_raw_fbo);
+            p_bind_fb(SC_GL_READ_FRAMEBUFFER, (GLuint)g_raw_read_fbo);
+        } else p_bind_fb(SC_GL_FRAMEBUFFER, (GLuint)g_raw_fbo);
+    }
+    if (p_bind_rb) p_bind_rb(SC_GL_RENDERBUFFER, (GLuint)g_raw_rb);
     if (p_use_prog) p_use_prog((GLuint)g_raw_prog);
     if (p_bind_vao) p_bind_vao((GLuint)g_raw_vao);
     if (p_bind_buf) {
@@ -2947,24 +3985,341 @@ static jlong JNICALL n_glb_address(JNIEnv *env, jclass c, jstring name) {
     return (jlong)(intptr_t)plat_gl_proc(n);
 }
 
-static jboolean JNICALL n_glb_register(JNIEnv *env, jclass cls) {
-    int bound = 0, total = (int)(sizeof FORGE_GL_NATIVES / sizeof FORGE_GL_NATIVES[0]);
-    (void)cls;
-    if (sizeof(void *) != 8) return JNI_FALSE;
+/* ---- the natives of LWJGL's GL classes that are not one GL call over primitives, written as LWJGL's library has
+ * them */
+
+/* LWJGL's strings, as GL's array of them: count strings one after another in one buffer, each as long as its length
+ * says (lengths given), or each ending in a NUL (no lengths). A heap array for a long list. */
+static const char **gl_string_list(const char *p, int count, const GLint *lengths, const char **stack, int cap) {
+    const char **list = count <= cap ? stack : xmalloc(sizeof *list * (size_t)count);
+    for (int i = 0; i < count; i++) {
+        list[i] = p;
+        p += lengths ? (size_t)(lengths[i] < 0 ? 0 : lengths[i]) : strlen(p) + 1;
+    }
+    return list;
+}
+#define GL_STRINGS(var, ptr, count, lengths) \
+    const char *var##_stack[32]; \
+    const char **var = gl_string_list((const char *)(intptr_t)(ptr), (count), (lengths), var##_stack, 32)
+#define GL_STRINGS_FREE(var) do { if (var != var##_stack) free((void *)var); } while (0)
+
+typedef void (APIENTRY *GlShaderSourceFn)(GLuint, GLsizei, const char *const *, const GLint *);
+
+/* glShaderSource(shader, string): the one string and its length, each through a pointer */
+static void JNICALL n_gl_shader_source(JNIEnv *env, jclass c, jint shader, jint count, jlong string, jint length, jlong fp) {
+    const char *s = (const char *)(intptr_t)string;
+    GLint len = length;
+    (void)env; (void)c;
+    ((GlShaderSourceFn)(intptr_t)fp)((GLuint)shader, (GLsizei)count, &s, &len);
+}
+
+/* glShaderSource(shader, strings[]): the strings one after another, with their lengths */
+static void JNICALL n_gl_shader_source3(JNIEnv *env, jclass c, jint shader, jint count, jlong strings, jlong lengths, jlong fp) {
+    (void)env; (void)c;
+    if (count <= 0) return;
+    GL_STRINGS(list, strings, count, (const GLint *)(intptr_t)lengths);
+    ((GlShaderSourceFn)(intptr_t)fp)((GLuint)shader, (GLsizei)count, list, (const GLint *)(intptr_t)lengths);
+    GL_STRINGS_FREE(list);
+}
+
+/* glTransformFeedbackVaryings(program, varyings[], bufferMode): NUL-terminated names one after another */
+static void JNICALL n_gl_transform_feedback_varyings(JNIEnv *env, jclass c, jint program, jint count, jlong varyings, jint mode, jlong fp) {
+    (void)env; (void)c;
+    if (count <= 0) return;
+    GL_STRINGS(list, varyings, count, NULL);
+    ((void (APIENTRY *)(GLuint, GLsizei, const char *const *, GLenum))(intptr_t)fp)((GLuint)program, (GLsizei)count, list, (GLenum)mode);
+    GL_STRINGS_FREE(list);
+}
+
+/* glGetUniformIndices(program, names[], indices) */
+static void JNICALL n_gl_get_uniform_indices(JNIEnv *env, jclass c, jint program, jint count, jlong names, jlong indices, jlong fp) {
+    (void)env; (void)c;
+    if (count <= 0) return;
+    GL_STRINGS(list, names, count, NULL);
+    ((void (APIENTRY *)(GLuint, GLsizei, const char *const *, GLuint *))(intptr_t)fp)((GLuint)program, (GLsizei)count, list, (GLuint *)(intptr_t)indices);
+    GL_STRINGS_FREE(list);
+}
+
+typedef GLuint (APIENTRY *GlCreateShaderProgramvFn)(GLenum, GLsizei, const char *const *);
+
+/* glCreateShaderProgramv(type, string): the one string through a pointer */
+static jint JNICALL n_gl_create_shader_programv(JNIEnv *env, jclass c, jint type, jint count, jlong string, jlong fp) {
+    const char *s = (const char *)(intptr_t)string;
+    (void)env; (void)c;
+    return (jint)((GlCreateShaderProgramvFn)(intptr_t)fp)((GLenum)type, (GLsizei)count, &s);
+}
+
+/* glCreateShaderProgramv(type, strings[]): NUL-terminated strings one after another */
+static jint JNICALL n_gl_create_shader_programv2(JNIEnv *env, jclass c, jint type, jint count, jlong strings, jlong fp) {
+    GLuint p;
+    (void)env; (void)c;
+    if (count <= 0) return 0;
+    GL_STRINGS(list, strings, count, NULL);
+    p = ((GlCreateShaderProgramvFn)(intptr_t)fp)((GLenum)type, (GLsizei)count, list);
+    GL_STRINGS_FREE(list);
+    return (jint)p;
+}
+
+/* GL41.nglCreateShaderProgramv3(type, count, ByteBuffer[] strings, function): the strings' memory (each a direct,
+ * NUL-terminated buffer, as LWJGL's Java makes them) as GL's array of them */
+static jint JNICALL n_gl_create_shader_programv3(JNIEnv *env, jclass c, jint type, jint count, jobjectArray strings, jlong fp) {
+    const char *stack[32], **list;
+    jint n = count;
+    GLuint p;
+    (void)c;
+    if (!strings || n <= 0) return 0;
+    list = n <= 32 ? stack : xmalloc(sizeof *list * (size_t)n);
+    for (jint i = 0; i < n; i++) {
+        jobject b = (*env)->GetObjectArrayElement(env, strings, i);
+        list[i] = b ? (const char *)(*env)->GetDirectBufferAddress(env, b) : "";
+        if (b) (*env)->DeleteLocalRef(env, b);
+    }
+    p = ((GlCreateShaderProgramvFn)(intptr_t)fp)((GLenum)type, (GLsizei)n, list);
+    if (list != stack) free((void *)list);
+    return (jint)p;
+}
+
+/* glCompileShaderIncludeARB(shader, paths[], lengths): the paths one after another, with their lengths (or each
+ * ending in a NUL where there are none) */
+static void JNICALL n_gl_compile_shader_include(JNIEnv *env, jclass c, jint shader, jint count, jlong path, jlong length, jlong fp) {
+    (void)env; (void)c;
+    if (count <= 0) return;
+    GL_STRINGS(list, path, count, (const GLint *)(intptr_t)length);
+    ((void (APIENTRY *)(GLuint, GLsizei, const char *const *, const GLint *))(intptr_t)fp)((GLuint)shader, (GLsizei)count, list, (const GLint *)(intptr_t)length);
+    GL_STRINGS_FREE(list);
+}
+
+/* CallbackUtil: a debug callback's handler as a global reference (the userParam GL hands back), and the C
+ * functions GL calls with a message (ARB_debug_output, AMD_debug_output, KHR_debug), which call the handler's
+ * handleMessage on whatever thread the driver calls from */
+static jlong JNICALL n_cb_create_global_ref(JNIEnv *env, jclass c, jobject o) {
+    (void)c;
+    return o ? (jlong)(intptr_t)(*env)->NewGlobalRef(env, o) : 0;
+}
+
+static void JNICALL n_cb_delete_global_ref(JNIEnv *env, jclass c, jlong ref) {
+    (void)c;
+    if (ref) (*env)->DeleteGlobalRef(env, (jobject)(intptr_t)ref);
+}
+
+static void debug_message(const char *handler, const char *sig, int amd, GLenum a, GLenum b, GLuint id, GLenum severity,
+                          const char *message, const void *user) {
+    JNIEnv *env = fj_get_env();
+    jobject h = (jobject)(uintptr_t)user;
+    if (!env || !h) return;
+    jclass k = (*env)->FindClass(env, handler);
+    jmethodID m = k ? (*env)->GetMethodID(env, k, "handleMessage", sig) : NULL;
+    jstring s = (*env)->NewStringUTF(env, message ? message : "");
+    if (m && s) {
+        if (amd) (*env)->CallVoidMethod(env, h, m, (jint)id, (jint)a, (jint)severity, s);
+        else (*env)->CallVoidMethod(env, h, m, (jint)a, (jint)b, (jint)id, (jint)severity, s);
+    }
+    fj_check(env, "a GL debug callback");
+    if (s) (*env)->DeleteLocalRef(env, s);
+    if (k) (*env)->DeleteLocalRef(env, k);
+}
+
+static void APIENTRY debug_arb(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const char *message, const void *user) {
+    (void)length;
+    debug_message("org/lwjgl/opengl/ARBDebugOutputCallback$Handler", "(IIIILjava/lang/String;)V", 0, source, type, id, severity, message, user);
+}
+
+static void APIENTRY debug_khr(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const char *message, const void *user) {
+    (void)length;
+    debug_message("org/lwjgl/opengl/KHRDebugCallback$Handler", "(IIIILjava/lang/String;)V", 0, source, type, id, severity, message, user);
+}
+
+static void APIENTRY debug_amd(GLuint id, GLenum category, GLenum severity, GLsizei length, const char *message, void *user) {
+    (void)length;
+    debug_message("org/lwjgl/opengl/AMDDebugOutputCallback$Handler", "(IIILjava/lang/String;)V", 1, category, 0, id, severity, message, user);
+}
+
+static jlong JNICALL n_cb_arb(JNIEnv *env, jclass c) { (void)env; (void)c; return (jlong)(intptr_t)debug_arb; }
+static jlong JNICALL n_cb_amd(JNIEnv *env, jclass c) { (void)env; (void)c; return (jlong)(intptr_t)debug_amd; }
+static jlong JNICALL n_cb_khr(JNIEnv *env, jclass c) { (void)env; (void)c; return (jlong)(intptr_t)debug_khr; }
+
+/* r4 ---- the natives LWJGL's library writes by hand that hand back memory or reach the window system
+ *
+ * INTELMapTexture.nglMapTexture2DINTEL(texture, level, length, access, stride, layout, old_buffer, function): the
+ * texture's memory as a direct buffer of length bytes - the old buffer again when it is the same memory - as LWJGL's
+ * buffer mappings are. */
+static jobject JNICALL n_gl_map_texture_intel(JNIEnv *env, jclass c, jint texture, jint level, jlong length, jint access,
+                                              jlong stride, jlong layout, jobject old, jlong fp) {
+    (void)c;
+    void *p = ((void *(APIENTRY *)(GLuint, GLint, GLbitfield, GLint *, GLenum *))(intptr_t)fp)(
+        (GLuint)texture, (GLint)level, (GLbitfield)access, (GLint *)(intptr_t)stride, (GLenum *)(intptr_t)layout);
+    if (!p) return NULL;
+    if (old && (*env)->GetDirectBufferAddress(env, old) == p && (*env)->GetDirectBufferCapacity(env, old) == length) return old;
+    return (*env)->NewDirectByteBuffer(env, p, length);
+}
+
+/* NVVertexArrayRange.nglAllocateMemoryNV(size, readFrequency, writeFrequency, priority, result_size, function): the
+ * window system's allocator (wglAllocateMemoryNV, glXAllocateMemoryNV: the function ContextCapabilities found under
+ * the platform's name), its memory as a direct buffer of result_size bytes, or null */
+static jobject JNICALL n_gl_allocate_memory_nv(JNIEnv *env, jclass c, jint size, jfloat rf, jfloat wf, jfloat pr, jlong result_size,
+                                               jlong fp) {
+    (void)c;
+    void *p = ((void *(APIENTRY *)(GLsizei, GLfloat, GLfloat, GLfloat))(intptr_t)fp)((GLsizei)size, (GLfloat)rf, (GLfloat)wf, (GLfloat)pr);
+    return p ? (*env)->NewDirectByteBuffer(env, p, result_size) : NULL;
+}
+
+/* NVVideoCaptureUtil (org.lwjgl.opengl, the layer's stand-in: its peer info is the engine's context's): the window
+ * system's half of NV_video_capture, as LWJGL's library calls it - WGL_NV_video_capture on the context's device
+ * context, GLX_NV_video_capture on its display. A context whose window system has none of it answers false and 0;
+ * the extension's own check (LWJGL's IllegalStateException "NV_video_capture is not supported") comes first in Java. */
+#ifdef _WIN32
+static void *vc_target(void) { return (void *)wglGetCurrentDC(); }
+#else
+/* the program's own symbols (dlopen(NULL): POSIX's way to the libraries it was linked with) */
+static void *vc_symbol(const char *name) {
+    static void *self;
+    if (!self) self = dlopen(NULL, RTLD_LAZY);
+    return self ? dlsym(self, name) : NULL;
+}
+static void *vc_target(void) {
+    static void *(*cur)(void);
+    if (!cur) *(void **)&cur = vc_symbol("glXGetCurrentDisplay");   /* only where the context is GLX's */
+    return cur ? cur() : NULL;
+}
+#endif
+
+static jboolean JNICALL n_vc_bind(JNIEnv *env, jclass c, jobject peer, jint slot, jlong device) {
+    (void)env; (void)c; (void)peer;
+    void *t = vc_target(), *f;
+#ifdef _WIN32
+    if (!t || !(f = plat_gl_proc("wglBindVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((BOOL (WINAPI *)(UINT, HANDLE))f)((UINT)slot, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+#else
+    if (!t || !(f = plat_gl_proc("glXBindVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((int (*)(void *, unsigned int, unsigned long))f)(t, (unsigned int)slot, (unsigned long)device) == 0 ? JNI_TRUE : JNI_FALSE;
+#endif
+}
+
+static jint JNICALL n_vc_enumerate(JNIEnv *env, jclass c, jobject peer, jobject devices, jint pos) {
+    (void)c; (void)peer;
+    void *t = vc_target(), *f;
+    jlong *out = devices ? (jlong *)(*env)->GetDirectBufferAddress(env, devices) : NULL;
+    if (out) out += pos;
+#ifdef _WIN32
+    if (!t || !(f = plat_gl_proc("wglEnumerateVideoCaptureDevicesNV"))) return 0;
+    UINT n = ((UINT (WINAPI *)(HDC, HANDLE *))f)((HDC)t, NULL);
+    if (!out || !n) return (jint)n;
+    HANDLE *list = xcalloc(n, sizeof *list);
+    n = ((UINT (WINAPI *)(HDC, HANDLE *))f)((HDC)t, list);
+    for (UINT i = 0; i < n; i++) out[i] = (jlong)(intptr_t)list[i];
+    free(list);
+    return (jint)n;
+#else
+    void *xfree = vc_symbol("XFree");
+    if (!t || !(f = plat_gl_proc("glXEnumerateVideoCaptureDevicesNV"))) return 0;
+    int n = 0;
+    unsigned long *list = ((unsigned long *(*)(void *, int, int *))f)(t, 0, &n);
+    for (int i = 0; out && list && i < n; i++) out[i] = (jlong)list[i];
+    if (list && xfree) ((int (*)(void *))xfree)(list);
+    return (jint)n;
+#endif
+}
+
+static jboolean JNICALL n_vc_lock(JNIEnv *env, jclass c, jobject peer, jlong device) {
+    (void)env; (void)c; (void)peer;
+    void *t = vc_target(), *f;
+#ifdef _WIN32
+    if (!t || !(f = plat_gl_proc("wglLockVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE))f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+#else
+    if (!t || !(f = plat_gl_proc("glXLockVideoCaptureDeviceNV"))) return JNI_FALSE;
+    ((void (*)(void *, unsigned long))f)(t, (unsigned long)device);
+    return JNI_TRUE;
+#endif
+}
+
+static jboolean JNICALL n_vc_query(JNIEnv *env, jclass c, jobject peer, jlong device, jint attribute, jobject value, jint pos) {
+    (void)c; (void)peer;
+    void *t = vc_target(), *f;
+    int *out = value ? (int *)(*env)->GetDirectBufferAddress(env, value) : NULL;
+    if (!out) return JNI_FALSE;
+    out += pos;
+#ifdef _WIN32
+    if (!t || !(f = plat_gl_proc("wglQueryVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE, int, int *))f)((HDC)t, (HANDLE)(intptr_t)device, (int)attribute, out) ? JNI_TRUE : JNI_FALSE;
+#else
+    if (!t || !(f = plat_gl_proc("glXQueryVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((int (*)(void *, unsigned long, int, int *))f)(t, (unsigned long)device, (int)attribute, out) == 0 ? JNI_TRUE : JNI_FALSE;
+#endif
+}
+
+static jboolean JNICALL n_vc_release(JNIEnv *env, jclass c, jobject peer, jlong device) {
+    (void)env; (void)c; (void)peer;
+    void *t = vc_target(), *f;
+#ifdef _WIN32
+    if (!t || !(f = plat_gl_proc("wglReleaseVideoCaptureDeviceNV"))) return JNI_FALSE;
+    return ((BOOL (WINAPI *)(HDC, HANDLE))f)((HDC)t, (HANDLE)(intptr_t)device) ? JNI_TRUE : JNI_FALSE;
+#else
+    if (!t || !(f = plat_gl_proc("glXReleaseVideoCaptureDeviceNV"))) return JNI_FALSE;
+    ((void (*)(void *, unsigned long))f)(t, (unsigned long)device);
+    return JNI_TRUE;
+#endif
+}
+
+static const ForgeGlNative FORGE_GL_NATIVES_BY_HAND[] = {
+    {"org/lwjgl/opengl/INTELMapTexture", "nglMapTexture2DINTEL", "(IIJIJJLjava/nio/ByteBuffer;J)Ljava/nio/ByteBuffer;", (void *)n_gl_map_texture_intel},
+    {"org/lwjgl/opengl/NVVertexArrayRange", "nglAllocateMemoryNV", "(IFFFJJ)Ljava/nio/ByteBuffer;", (void *)n_gl_allocate_memory_nv},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglBindVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;IJ)Z", (void *)n_vc_bind},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglEnumerateVideoCaptureDevicesNV", "(Ljava/nio/ByteBuffer;Ljava/nio/LongBuffer;I)I", (void *)n_vc_enumerate},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglLockVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)n_vc_lock},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglQueryVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;JILjava/nio/IntBuffer;I)Z", (void *)n_vc_query},
+    {"org/lwjgl/opengl/NVVideoCaptureUtil", "nglReleaseVideoCaptureDeviceNV", "(Ljava/nio/ByteBuffer;J)Z", (void *)n_vc_release},
+    {"org/lwjgl/opengl/GL20", "nglShaderSource", "(IIJIJ)V", (void *)n_gl_shader_source},
+    {"org/lwjgl/opengl/GL20", "nglShaderSource3", "(IIJJJ)V", (void *)n_gl_shader_source3},
+    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB", "(IIJIJ)V", (void *)n_gl_shader_source},
+    {"org/lwjgl/opengl/ARBShaderObjects", "nglShaderSourceARB3", "(IIJJJ)V", (void *)n_gl_shader_source3},
+    {"org/lwjgl/opengl/GL30", "nglTransformFeedbackVaryings", "(IIJIJ)V", (void *)n_gl_transform_feedback_varyings},
+    {"org/lwjgl/opengl/EXTTransformFeedback", "nglTransformFeedbackVaryingsEXT", "(IIJIJ)V", (void *)n_gl_transform_feedback_varyings},
+    {"org/lwjgl/opengl/GL31", "nglGetUniformIndices", "(IIJJJ)V", (void *)n_gl_get_uniform_indices},
+    {"org/lwjgl/opengl/ARBUniformBufferObject", "nglGetUniformIndices", "(IIJJJ)V", (void *)n_gl_get_uniform_indices},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv", "(IIJJ)I", (void *)n_gl_create_shader_programv},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)n_gl_create_shader_programv2},
+    {"org/lwjgl/opengl/GL41", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)n_gl_create_shader_programv3},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv", "(IIJJ)I", (void *)n_gl_create_shader_programv},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv2", "(IIJJ)I", (void *)n_gl_create_shader_programv2},
+    {"org/lwjgl/opengl/ARBSeparateShaderObjects", "nglCreateShaderProgramv3", "(II[Ljava/nio/ByteBuffer;J)I", (void *)n_gl_create_shader_programv3},
+    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB", "(IIJJJ)V", (void *)n_gl_compile_shader_include},
+    {"org/lwjgl/opengl/ARBShadingLanguageInclude", "nglCompileShaderIncludeARB2", "(IIJJJ)V", (void *)n_gl_compile_shader_include},
+    {"org/lwjgl/opengl/CallbackUtil", "ncreateGlobalRef", "(Ljava/lang/Object;)J", (void *)n_cb_create_global_ref},
+    {"org/lwjgl/opengl/CallbackUtil", "deleteGlobalRef", "(J)V", (void *)n_cb_delete_global_ref},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackARB", "()J", (void *)n_cb_arb},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugOutputCallbackAMD", "()J", (void *)n_cb_amd},
+    {"org/lwjgl/opengl/CallbackUtil", "getDebugCallbackKHR", "()J", (void *)n_cb_khr},
+};
+
+/* each run of natives of one class registered on it: the classes LWJGL's jar has (a class missing from the shim is
+ * passed over, and so is a native it does not declare) */
+static int register_gl_natives(JNIEnv *env, const ForgeGlNative *t, int total) {
+    int bound = 0;
     for (int i = 0; i < total; ) {
-        const char *name = FORGE_GL_NATIVES[i].cls;
+        const char *name = t[i].cls;
         int j = i;
-        while (j < total && !strcmp(FORGE_GL_NATIVES[j].cls, name)) j++;
+        while (j < total && !strcmp(t[j].cls, name)) j++;
         jclass k = (*env)->FindClass(env, name);
         if (!k) { (*env)->ExceptionClear(env); i = j; continue; }
         for (; i < j; i++) {
-            JNINativeMethod m = {(char *)FORGE_GL_NATIVES[i].name, (char *)FORGE_GL_NATIVES[i].sig, FORGE_GL_NATIVES[i].fn};
+            JNINativeMethod m = {(char *)t[i].name, (char *)t[i].sig, t[i].fn};
             if ((*env)->RegisterNatives(env, k, &m, 1) == JNI_OK) bound++;
             else (*env)->ExceptionClear(env);
         }
         (*env)->DeleteLocalRef(env, k);
     }
-    log_info("forge: %d of %d LWJGL GL functions bound to the engine's context", bound, total);
+    return bound;
+}
+
+static jboolean JNICALL n_glb_register(JNIEnv *env, jclass cls) {
+    int total = (int)(sizeof FORGE_GL_NATIVES / sizeof FORGE_GL_NATIVES[0]);
+    int hand = (int)(sizeof FORGE_GL_NATIVES_BY_HAND / sizeof FORGE_GL_NATIVES_BY_HAND[0]);
+    (void)cls;
+    if (sizeof(void *) != 8) return JNI_FALSE;
+    int bound = register_gl_natives(env, FORGE_GL_NATIVES, total);
+    bound += register_gl_natives(env, FORGE_GL_NATIVES_BY_HAND, hand);
+    log_info("forge: %d of %d LWJGL GL natives bound to the engine's context", bound, total + hand);
     return bound > 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -2989,7 +4344,64 @@ static void JNICALL n_glb_capability(JNIEnv *env, jclass c, jint cap, jboolean o
     else glDisable((GLenum)cap);
 }
 
+/* GLBridge.nClear: glClear outside a drawing pass (a framebuffer a mod clears as it makes it) */
+static void JNICALL n_glb_clear(JNIEnv *env, jclass c, jint mask) {
+    (void)env; (void)c;
+    glClear((GLbitfield)mask & (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT | GL_ACCUM_BUFFER_BIT));
+}
+
 static void JNICALL n_glb_settle(JNIEnv *env, jclass c) { (void)env; (void)c; forge_gl_settle(); }
+
+/* GLBridge.nListBegin / nListEnd / nListDelete: a mod's own GL calls while it compiles a display list (Draw.newList)
+ * go into a GL display list of their own, which GL fills as it fills any - what it compiles kept, what it does not
+ * (a query, a buffer's data, a framebuffer's binding) done now - and the recording calls in their place
+ * (MOD_OP_CALL_GL_LIST) */
+static jint JNICALL n_glb_list_begin(JNIEnv *env, jclass c) {
+    GLuint id;
+    (void)env; (void)c;
+    if (!gl_client_thread()) return 0;
+    id = glGenLists(1);
+    if (id) glNewList(id, GL_COMPILE);
+    return (jint)id;
+}
+static void JNICALL n_glb_list_end(JNIEnv *env, jclass c) { (void)env; (void)c; if (gl_client_thread()) glEndList(); }
+static void JNICALL n_glb_list_delete(JNIEnv *env, jclass c, jint id) {
+    (void)env; (void)c;
+    if (id > 0 && gl_client_thread()) glDeleteLists((GLuint)id, 1);
+}
+/* the replay is about to run such a list: the engine's state saved as for any of a mod's own GL calls */
+static void raw_hook(void) { n_glb_raw_begin(NULL, NULL); }
+
+/* GLBridge.nTexture: the texture a mod has bound on a unit, bound in the driver before one of its own GL calls (the
+ * texture a glTexParameteri, a glCopyTexSubImage2D or a glGenerateMipmap works on); "" is texture 0 */
+static void JNICALL n_glb_texture(JNIEnv *env, jclass c, jint unit, jstring name) {
+    char n[320];
+    (void)c;
+    if (!name || !gl_client_thread()) return;
+    gl_procs();
+    if (unit != 0 && !p_active_tex) return;
+    if (p_active_tex) p_active_tex((GLenum)(SC_GL_TEXTURE0 + unit));
+    fj_cstr(env, name, n, sizeof n);
+    if (n[0]) mods_texture_bind(n);
+    else glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+/* GLBridge.nTextureName: the GL texture of a texture name (an engine texture of the mod's: made, empty, if there is
+ * none yet), for a call that names a texture - glFramebufferTexture2D's */
+static jint JNICALL n_glb_texture_name(JNIEnv *env, jclass c, jstring name) {
+    char n[320];
+    (void)c;
+    if (!name || !gl_client_thread()) return 0;
+    fj_cstr(env, name, n, sizeof n);
+    return n[0] ? (jint)mods_texture_gl(n) : 0;
+}
+
+/* GLBridge.nEngineFramebuffer: the framebuffer the engine draws the frame into */
+static jint JNICALL n_glb_engine_framebuffer(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    if (!gl_client_thread()) return 0;
+    return (jint)mods_frame_framebuffer();
+}
 
 static const JNINativeMethod g_glb_natives[] = {
     NM("nSettle", "()V", n_glb_settle),
@@ -2999,8 +4411,145 @@ static const JNINativeMethod g_glb_natives[] = {
     NM("nGuiChunk", "([Ljava/lang/Object;)V", n_glb_gui_chunk),
     NM("nWorldChunk", "([Ljava/lang/Object;)V", n_glb_world_chunk),
     NM("nCapability", "(IZ)V", n_glb_capability),
+    NM("nClear", "(I)V", n_glb_clear),
     NM("nAddress", "(Ljava/lang/String;)J", n_glb_address),
+    NM("nTexture", "(ILjava/lang/String;)V", n_glb_texture),
+    NM("nTextureName", "(Ljava/lang/String;)I", n_glb_texture_name),
+    NM("nEngineFramebuffer", "()I", n_glb_engine_framebuffer),
+    NM("nListBegin", "()I", n_glb_list_begin),
+    NM("nListEnd", "()V", n_glb_list_end),
+    NM("nListDelete", "(I)V", n_glb_list_delete),
 };
+
+/* ------------------------------------------------------------------ slopcraft.forge.client.RenderHooks: Forge around
+ * the engine's own drawing of its players and vanilla's mobs (render_mobs.h g_rm_render_event_hook, g_rm_layers_hook,
+ * g_rm_hand_hook): RenderPlayerEvent and RenderLivingEvent before and after, the layers a mod added to the renderer of
+ * the kind, RenderHandEvent and RenderSpecificHandEvent. Each is asked of Java only while it can do anything - an
+ * event with a handler, a kind with a layer of a mod's - which RenderHooks.gate tells once a frame. What the Java
+ * side draws comes back as a recording, replayed at once where the engine asked (the matrix it has there). */
+static jclass g_rh_cls;
+static jmethodID m_rh_gate, m_rh_event, m_rh_layers, m_rh_hand;
+static int g_rh_flags;
+static unsigned char g_rh_kinds[4096 / 8];      /* EntityList ids whose vanilla renderer has a mod's layer */
+enum { RH_PLAYER_EVENTS = 1, RH_LIVING_EVENTS = 2, RH_HAND_EVENT = 4, RH_SPECIFIC_HAND_EVENT = 8, RH_PLAYER_LAYERS = 16 };
+
+/* replays what the Java side drew, in the session opened before it was called; non-zero when it cancelled */
+static int rh_replay(JNIEnv *env, jobjectArray res) {
+    ModDrawList l;
+    int cancelled = 0;
+    mods_draw_init(&l);
+    if (res) {
+        list_from_java(env, res, &l);
+        jobject b = (*env)->GetObjectArrayElement(env, res, 3);
+        if (b) {
+            jclass bc = (*env)->FindClass(env, "java/lang/Boolean");
+            jmethodID bv = bc ? (*env)->GetMethodID(env, bc, "booleanValue", "()Z") : NULL;
+            if (bv) cancelled = (*env)->CallBooleanMethod(env, b, bv) != JNI_FALSE;
+            if (bc) (*env)->DeleteLocalRef(env, bc);
+            (*env)->DeleteLocalRef(env, b);
+        }
+        (*env)->DeleteLocalRef(env, res);
+    }
+    mods_draw_session_close(&l);
+    mods_draw_free(&l);
+    forge_gl_settle();
+    return cancelled;
+}
+
+static int rh_event(Entity *e, int player, int phase, double x, double y, double z, float partial) {
+    JNIEnv *env;
+    if (!(g_rh_flags & (player ? RH_PLAYER_EVENTS : RH_LIVING_EVENTS)) || !e || e->world != g_game.world) return 0;
+    if (!(env = fj_get_env()) || !g_rh_cls) return 0;
+    mods_draw_session_open();
+    mods_lock_forge();
+    jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_rh_cls, m_rh_event, e->id, player ? JNI_TRUE : JNI_FALSE,
+                                                                    phase, x, y, z, partial);
+    mods_unlock();
+    if (fj_check(env, "RenderHooks.event")) res = NULL;
+    return rh_replay(env, res);
+}
+
+static void rh_layers(Entity *e, float limb_swing, float limb_amount, float partial, float age, float head_yaw, float head_pitch,
+                      float scale) {
+    JNIEnv *env;
+    int id = e && e->type ? e->type->legacy_id : -1;
+    if (!e || e->world != g_game.world) return;
+    if (e->kind == ENT_PLAYER ? !(g_rh_flags & RH_PLAYER_LAYERS)
+                              : id < 0 || id >= 4096 || !(g_rh_kinds[id >> 3] & 1 << (id & 7))) return;
+    if (!(env = fj_get_env()) || !g_rh_cls) return;
+    mods_draw_session_open();
+    mods_lock_forge();
+    jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_rh_cls, m_rh_layers, e->id, limb_swing, limb_amount,
+                                                                    partial, age, head_yaw, head_pitch, scale);
+    mods_unlock();
+    if (fj_check(env, "RenderHooks.layers")) res = NULL;
+    rh_replay(env, res);
+}
+
+static int rh_hand(int hand, float partial, float pitch, float swing, float equip, const ItemStack *stack) {
+    JNIEnv *env;
+    jbyteArray b = NULL;
+    if (!(g_rh_flags & (hand < 0 ? RH_HAND_EVENT : RH_SPECIFIC_HAND_EVENT))) return 0;
+    if (!(env = fj_get_env()) || !g_rh_cls) return 0;
+    if (stack && !stack_empty(stack)) {
+        Nbt *c = stack_to_nbt(stack, "");
+        size_t len = 0;
+        uint8_t *data = nbt_serialize(c, &len);
+        nbt_free(c);
+        b = (*env)->NewByteArray(env, (jsize)len);
+        if (b && data) (*env)->SetByteArrayRegion(env, b, 0, (jsize)len, (const jbyte *)data);
+        free(data);
+    }
+    mods_draw_session_open();
+    mods_lock_forge();
+    jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_rh_cls, m_rh_hand, hand, partial, pitch, swing, equip, b);
+    mods_unlock();
+    if (b) (*env)->DeleteLocalRef(env, b);
+    if (fj_check(env, "RenderHooks.hand")) res = NULL;
+    return rh_replay(env, res);
+}
+
+/* once a frame (mods_draw_frame): which events have handlers, which vanilla layers the player's renderers keep, which
+ * kinds have a mod's layers */
+static void rh_frame(void *ctx, int passes, float partial, int width, int height) {
+    JNIEnv *env = fj_get_env();
+    (void)ctx; (void)passes; (void)partial; (void)width; (void)height;
+    if (!env || !g_rh_cls) return;
+    mods_lock_forge();
+    jintArray a = (jintArray)(*env)->CallStaticObjectMethod(env, g_rh_cls, m_rh_gate);
+    mods_unlock();
+    if (fj_check(env, "RenderHooks.gate") || !a) return;
+    jsize n = (*env)->GetArrayLength(env, a);
+    jint *v = (*env)->GetIntArrayElements(env, a, NULL);
+    if (v && n >= 2) {
+        g_rh_flags = v[0];
+        g_rm_player_layers = (unsigned)v[1];
+        memset(g_rh_kinds, 0, sizeof g_rh_kinds);
+        for (jsize i = 2; i < n; i++) if (v[i] >= 0 && v[i] < 4096) g_rh_kinds[v[i] >> 3] |= (unsigned char)(1 << (v[i] & 7));
+    }
+    if (v) (*env)->ReleaseIntArrayElements(env, a, v, JNI_ABORT);
+    (*env)->DeleteLocalRef(env, a);
+}
+
+static void install_render_hooks(JNIEnv *env) {
+    jclass k = (*env)->FindClass(env, "slopcraft/forge/client/RenderHooks");
+    if (!k) { (*env)->ExceptionClear(env); return; }
+    g_rh_cls = (jclass)(*env)->NewGlobalRef(env, k);
+    (*env)->DeleteLocalRef(env, k);
+    m_rh_gate = (*env)->GetStaticMethodID(env, g_rh_cls, "gate", "()[I");
+    m_rh_event = (*env)->GetStaticMethodID(env, g_rh_cls, "event", "(IZIDDDF)[Ljava/lang/Object;");
+    m_rh_layers = (*env)->GetStaticMethodID(env, g_rh_cls, "layers", "(IFFFFFFF)[Ljava/lang/Object;");
+    m_rh_hand = (*env)->GetStaticMethodID(env, g_rh_cls, "hand", "(IFFFF[B)[Ljava/lang/Object;");
+    if (fj_check(env, "RenderHooks") || !m_rh_gate || !m_rh_event || !m_rh_layers || !m_rh_hand) { g_rh_cls = NULL; return; }
+    ModDrawHooks h;
+    memset(&h, 0, sizeof h);
+    h.frame = rh_frame;
+    mods_draw_hooks(&h);
+    g_mods_draw_raw_hook = raw_hook;
+    g_rm_render_event_hook = rh_event;
+    g_rm_layers_hook = rh_layers;
+    g_rm_hand_hook = rh_hand;
+}
 
 static void install_draw(JNIEnv *env) {
     ModDrawHooks h;
@@ -3032,16 +4581,8 @@ static void recording_to_list(JNIEnv *env, jobjectArray res, ModDrawList *out) {
     jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 2);
     jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
     jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
-    if (n) {
-        jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
-        for (jsize i = 0; i < n; i++) mods_draw_op(out, o[i]);
-        (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
-    }
-    if (nf) {
-        jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
-        for (jsize i = 0; i < nf; i++) mods_draw_float(out, fl[i]);
-        (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
-    }
+    if (n) (*env)->GetIntArrayRegion(env, ja, 0, n, (jint *)mods_draw_ops_append(out, n));
+    if (nf) (*env)->GetFloatArrayRegion(env, jf, 0, nf, (jfloat *)mods_draw_floats_append(out, nf));
     for (jsize i = 0; i < ns; i++) {
         char buf[512];
         jstring s = (jstring)(*env)->GetObjectArrayElement(env, js, i);
@@ -3078,16 +4619,28 @@ static int sky_frame(void *ctx, int dim, float partial, ModSkyFrame *out) {
     return 1;
 }
 
+/* the renderer draws where the engine's sky would be: its recording replayed in a session its own GL calls may
+ * split (a sky drawn from a vertex buffer of its own: Ice and Fire's), left empty for mods_sky_render */
 static int sky_render(void *ctx, int what, float partial, ModDrawList *out) {
     JNIEnv *env = fj_get_env();
-    (void)ctx;
+    ModDrawList l;
+    (void)ctx; (void)out;
     if (!env || !g_sky_cls) return 0;
+    mods_draw_session_open();
     mods_lock_forge();
     jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_sky_cls, m_sky_render, what, partial);
     mods_unlock();
-    if (fj_check(env, "Sky.render") || !res) return 0;
-    recording_to_list(env, res, out);
+    if (fj_check(env, "Sky.render") || !res) {
+        mods_draw_session_close(NULL);
+        forge_gl_settle();
+        return 0;
+    }
+    mods_draw_init(&l);
+    recording_to_list(env, res, &l);
     (*env)->DeleteLocalRef(env, res);
+    mods_draw_session_close(&l);
+    mods_draw_free(&l);
+    forge_gl_settle();
     return 1;
 }
 
@@ -3220,10 +4773,11 @@ static void install_sky(JNIEnv *env) {
  * render_map.c's g_maps_mod_is_map_hook / g_maps_mod_data_hook: a Forge item that is an ItemMap (Twilight Forest's
  * magic and maze maps) is drawn as a filled map, from the item's own client MapData (Maps.data). Each stack's map is
  * kept here as an engine MapData, asked again at most every 50 ms; its colours are copied when their hash changes,
- * and the decorations that draw themselves come as recordings replayed after the rest (MapData.mod_draw). */
+ * and the decorations that draw themselves draw when the map does, after the rest (MapData.mod_draw: r4, recorded and
+ * replayed there and then, so their own GL calls happen in the map's drawing - Maps.decorations). */
 
 static jclass g_maps_cls;
-static jmethodID m_maps_is, m_maps_data;
+static jmethodID m_maps_is, m_maps_data, m_maps_decorations;
 static signed char g_map_item_kind[4096];   /* 0 not asked, 1 a map, 2 not */
 
 typedef struct ModMap {
@@ -3232,7 +4786,7 @@ typedef struct ModMap {
     int hash;
     double asked;
     int have;
-    ModDrawList hand, frame;
+    int own;                 /* r4: how many of its decorations draw themselves */
 } ModMap;
 enum { MOD_MAP_MAX = 256 };
 static ModMap *g_mod_maps;   /* never moved once made: a MapData's texture and index point into it */
@@ -3253,39 +4807,26 @@ static int map_is(int item_id) {
 }
 
 static void mod_map_draw(const MapData *d, int in_frame) {
-    if (d->mod_index < 0 || d->mod_index >= g_mod_map_count) return;
+    JNIEnv *env = fj_get_env();
+    if (d->mod_index < 0 || d->mod_index >= g_mod_map_count || !env || !m_maps_decorations) return;
     const ModMap *m = &g_mod_maps[d->mod_index];
-    mods_draw_replay(in_frame ? &m->frame : &m->hand);
-}
-
-/* a recording's three arrays (ops, floats, strings) at res[first..first+2] into a draw list */
-static void list_from(JNIEnv *env, jobjectArray res, int first, ModDrawList *out) {
-    jintArray ja = (jintArray)(*env)->GetObjectArrayElement(env, res, first);
-    jfloatArray jf = (jfloatArray)(*env)->GetObjectArrayElement(env, res, first + 1);
-    jobjectArray js = (jobjectArray)(*env)->GetObjectArrayElement(env, res, first + 2);
-    jsize n = ja ? (*env)->GetArrayLength(env, ja) : 0, nf = jf ? (*env)->GetArrayLength(env, jf) : 0;
-    jsize ns = js ? (*env)->GetArrayLength(env, js) : 0;
-    mods_draw_clear(out);
-    if (n) {
-        jint *o = (*env)->GetIntArrayElements(env, ja, NULL);
-        for (jsize i = 0; i < n; i++) mods_draw_op(out, o[i]);
-        (*env)->ReleaseIntArrayElements(env, ja, o, JNI_ABORT);
+    if (m->own <= 0) return;
+    const Item *it = item_by_id(m->item);
+    if (!it || it->mod_handle <= 0) return;
+    ModDrawList l;
+    mods_draw_session_open();
+    mods_lock_forge();
+    jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_maps_cls, m_maps_decorations, (jint)m->item,
+                                                                    (jint)m->damage, in_frame ? JNI_TRUE : JNI_FALSE);
+    mods_unlock();
+    mods_draw_init(&l);
+    if (!fj_check(env, "Maps.decorations") && res) {
+        list_from_java(env, res, &l);
+        (*env)->DeleteLocalRef(env, res);
     }
-    if (nf) {
-        jfloat *fl = (*env)->GetFloatArrayElements(env, jf, NULL);
-        for (jsize i = 0; i < nf; i++) mods_draw_float(out, fl[i]);
-        (*env)->ReleaseFloatArrayElements(env, jf, fl, JNI_ABORT);
-    }
-    for (jsize i = 0; i < ns; i++) {
-        char buf[512];
-        jstring str = (jstring)(*env)->GetObjectArrayElement(env, js, i);
-        fj_cstr(env, str, buf, sizeof buf);
-        mods_draw_string(out, buf);
-        if (str) (*env)->DeleteLocalRef(env, str);
-    }
-    if (ja) (*env)->DeleteLocalRef(env, ja);
-    if (jf) (*env)->DeleteLocalRef(env, jf);
-    if (js) (*env)->DeleteLocalRef(env, js);
+    mods_draw_session_close(&l);
+    mods_draw_free(&l);
+    forge_gl_settle();
 }
 
 static MapData *mod_map_data(World *w, const ItemStack *st) {
@@ -3359,8 +4900,15 @@ static MapData *mod_map_data(World *w, const ItemStack *st) {
         (*env)->ReleaseIntArrayElements(env, decos, v, JNI_ABORT);
         (*env)->DeleteLocalRef(env, decos);
     }
-    list_from(env, res, 3, &m->hand);
-    list_from(env, res, 6, &m->frame);
+    m->own = 0;
+    jobject own = (*env)->GetObjectArrayElement(env, res, 3);
+    if (own) {
+        jclass ic = (*env)->FindClass(env, "java/lang/Integer");
+        jmethodID iv = ic ? (*env)->GetMethodID(env, ic, "intValue", "()I") : NULL;
+        if (iv) m->own = (*env)->CallIntMethod(env, own, iv);
+        if (ic) (*env)->DeleteLocalRef(env, ic);
+        (*env)->DeleteLocalRef(env, own);
+    }
     (*env)->DeleteLocalRef(env, res);
     m->have = 1;
     return &m->d;
@@ -3373,7 +4921,8 @@ static void install_maps(JNIEnv *env) {
     (*env)->DeleteLocalRef(env, c);
     m_maps_is = (*env)->GetStaticMethodID(env, g_maps_cls, "isMap", "(I)Z");
     m_maps_data = (*env)->GetStaticMethodID(env, g_maps_cls, "data", "([BI)[Ljava/lang/Object;");
-    if (!m_maps_is || !m_maps_data) { fj_check(env, "Maps"); g_maps_cls = NULL; return; }
+    m_maps_decorations = (*env)->GetStaticMethodID(env, g_maps_cls, "decorations", "(IIZ)[Ljava/lang/Object;");
+    if (!m_maps_is || !m_maps_data || !m_maps_decorations) { fj_check(env, "Maps"); g_maps_cls = NULL; return; }
     g_maps_mod_is_map_hook = map_is;
     g_maps_mod_data_hook = mod_map_data;
 }
@@ -3388,7 +4937,9 @@ static int wg_generate(void *ctx, const char *name, World *w, int cx, int cz, ui
     (void)ctx; (void)w;
     if (!env || !g_gen_cls) return 0;
     jstring jn = fj_str(env, name);
+    int gen = mods_gen_begin();          /* mods.c, A MOD'S WORLDGEN, LET INTO */
     jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_gen_cls, m_gen_generate, jn, cx, cz);
+    mods_gen_end(gen);
     (*env)->DeleteLocalRef(env, jn);
     if (fj_check(env, "Worldgen.generate") || !res) return 0;
     jcharArray jp = (jcharArray)(*env)->GetObjectArrayElement(env, res, 0);
@@ -3406,7 +4957,9 @@ static void wg_populate(void *ctx, const char *name, World *w, int cx, int cz) {
     (void)ctx; (void)w;
     if (!env || !g_gen_cls) return;
     jstring jn = fj_str(env, name);
+    int gen = mods_gen_begin();
     (*env)->CallStaticVoidMethod(env, g_gen_cls, m_gen_populate, jn, cx, cz);
+    mods_gen_end(gen);
     (*env)->DeleteLocalRef(env, jn);
     fj_check(env, "Worldgen.populate");
 }
@@ -3418,9 +4971,64 @@ static void wg_generators(World *w, int cx, int cz) {
     JNIEnv *env = fj_get_env();
     if (!env || !g_gen_cls || !m_gen_generators) return;
     mods_lock_forge();
+    int gen = mods_gen_begin();
     (*env)->CallStaticVoidMethod(env, g_gen_cls, m_gen_generators, w->dimension, cx, cz);
+    mods_gen_end(gen);
     fj_check(env, "Worldgen.generators");
     mods_unlock();
+}
+
+/* Natural spawning in a mod's world (mods.h g_mods_possible_creatures_hook): Worldgen.possibleCreatures ->
+ * {String[] registry names, int[] weight, min, max, placement per entry, float[] {spawning chance}}, or null */
+static jmethodID m_gen_creatures;
+
+/* the registry names the lists name, kept for the run (a mod's list is a handful of names, asked again and again) */
+static const char *spawn_name(const char *n) {
+    static char **names;
+    static int count, cap;
+    for (int i = 0; i < count; i++) if (!strcmp(names[i], n)) return names[i];
+    if (count == cap) { cap = cap ? cap * 2 : 64; names = xrealloc(names, sizeof *names * (size_t)cap); }
+    names[count] = xstrdup(n);
+    return names[count++];
+}
+
+static int wg_possible_creatures(World *w, int what, int cat, int x, int y, int z, ModSpawnEntry *out, int max, float *chance) {
+    JNIEnv *env = fj_get_env();
+    int n = -1;
+    if (!env || !g_gen_cls || !m_gen_creatures || !w || w->is_remote) return -1;
+    mods_lock_forge();
+    jobjectArray res = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_gen_cls, m_gen_creatures, w->dimension, what, cat, x, y, z);
+    if (!fj_check(env, "Worldgen.possibleCreatures") && res) {
+        jobjectArray jn = (jobjectArray)(*env)->GetObjectArrayElement(env, res, 0);
+        jintArray jd = (jintArray)(*env)->GetObjectArrayElement(env, res, 1);
+        jfloatArray jc = (jfloatArray)(*env)->GetObjectArrayElement(env, res, 2);
+        int count = jn ? (*env)->GetArrayLength(env, jn) : 0;
+        if (jd && (*env)->GetArrayLength(env, jd) >= count * 4) {
+            jint *d = (*env)->GetIntArrayElements(env, jd, NULL);
+            n = 0;
+            for (int i = 0; d && i < count && n < max; i++) {
+                jstring s = (jstring)(*env)->GetObjectArrayElement(env, jn, i);
+                char name[128] = "";
+                if (s) { fj_cstr(env, s, name, sizeof name); (*env)->DeleteLocalRef(env, s); }
+                if (!name[0]) continue;
+                out[n].name = spawn_name(name);
+                out[n].weight = d[i * 4]; out[n].min = d[i * 4 + 1]; out[n].max = d[i * 4 + 2]; out[n].placement = d[i * 4 + 3];
+                n++;
+            }
+            if (d) (*env)->ReleaseIntArrayElements(env, jd, d, JNI_ABORT);
+        }
+        if (jc && chance && (*env)->GetArrayLength(env, jc) >= 1) {
+            jfloat f = 0.0f;
+            (*env)->GetFloatArrayRegion(env, jc, 0, 1, &f);
+            *chance = f;
+        }
+        if (jn) (*env)->DeleteLocalRef(env, jn);
+        if (jd) (*env)->DeleteLocalRef(env, jd);
+        if (jc) (*env)->DeleteLocalRef(env, jc);
+        (*env)->DeleteLocalRef(env, res);
+    }
+    mods_unlock();
+    return n;
 }
 
 /* ---- the engine's generator of a dimension, as the IChunkGenerator a mod is handed (slopcraft.forge.EngineGenerator) */
@@ -3508,7 +5116,7 @@ static jintArray JNICALL n_gen_engine_nearest(JNIEnv *env, jclass c, jint dim, j
     (void)c; (void)y;
     if (!w || !name) return NULL;
     fj_cstr(env, name, n, sizeof n);
-    if (!structs_find_nearest_ex(w->generator, w, n, x, z, unexplored ? 1 : 0, gen_chunk_generated_at, NULL, &ox, &oz))
+    if (structs_find_nearest_ex(w->generator, w, n, x, z, unexplored ? 1 : 0, gen_chunk_generated_at, NULL, &ox, &oz) <= 0)
         return NULL;
     jint v[3] = {ox, 64, oz};
     jintArray a = (*env)->NewIntArray(env, 3);
@@ -3769,6 +5377,9 @@ static void install_worldgen(JNIEnv *env) {
     m_gen_cascade = (*env)->GetStaticMethodID(env, g_gen_cls, "cascade", "(IIIII)V");
     if (m_gen_cascade) g_gen_cascade_hook = tev_cascade;
     else fj_check(env, "Worldgen.cascade");
+    m_gen_creatures = (*env)->GetStaticMethodID(env, g_gen_cls, "possibleCreatures", "(IIIIII)[Ljava/lang/Object;");
+    if (m_gen_creatures) g_mods_possible_creatures_hook = wg_possible_creatures;
+    else fj_check(env, "Worldgen.possibleCreatures");
     install_terrain_events(env);
 }
 
@@ -3904,10 +5515,18 @@ static void install_blocks(JNIEnv *env) {
     mods_block_hooks(1, &h);
 }
 
+/* [fgmisc] FML's plumbing: ChunkDataEvent, missing mappings, the handshake, ... (fml_install) */
+#include "forge_fml.inc"
+
 /* ------------------------------------------------------------------ install */
 
 void forge_ext_install(JNIEnv *env) {
     gl_strings_load();          /* the engine's context is current on this (the game's) thread now */
+    if (g_vanilla_lang_count < 0) {
+        int n = 0;
+        vanilla_languages(&g_vanilla_langs, &n, &g_vanilla_lang_cap);
+        if (n > 0) g_vanilla_lang_count = n;
+    }
     register_on(env, "slopcraft/forge/Engine", g_engine_natives, (int)(sizeof g_engine_natives / sizeof g_engine_natives[0]), NULL);
     if (register_on(env, "slopcraft/forge/Net", g_net_natives, (int)(sizeof g_net_natives / sizeof g_net_natives[0]), &g_net_cls)) {
         m_net_receive = (*env)->GetStaticMethodID(env, g_net_cls, "receive", "(Ljava/lang/String;ZII[B)V");
@@ -3920,6 +5539,7 @@ void forge_ext_install(JNIEnv *env) {
     world_add_mod_list_hook(forge_mod_list_nbt);
     install_models(env);
     install_draw(env);
+    install_render_hooks(env);
     register_on(env, "slopcraft/forge/client/GLBridge", g_glb_natives, (int)(sizeof g_glb_natives / sizeof g_glb_natives[0]), NULL);
     install_sky(env);
     install_maps(env);
@@ -3935,4 +5555,5 @@ void forge_ext_install(JNIEnv *env) {
         }
         fj_check(env, "Villagers.trades");
     }
+    fml_install(env);   /* [fgmisc] */
 }

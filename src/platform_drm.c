@@ -1242,6 +1242,8 @@ void plat_get_mouse(int *x, int *y) {
     if (y) *y = D.mouse_y;
 }
 
+void plat_set_mouse(int x, int y) { D.mouse_x = x; D.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+
 /* Nothing to hide and nothing to warp: the devices only ever give relative motion.  A grab therefore only parks
  * the GUI pointer in the middle and stops it wandering. */
 void plat_grab_mouse(int grab) {
@@ -1302,3 +1304,12 @@ void plat_inject_mouse(int x, int y, int dx, int dy) {
 
 /* --no-show (platform.h) is a Windows benchmarking option: this backend never puts anything on screen. */
 void plat_set_no_show(int on) { (void)on; }
+
+/* A GL thread of its own (platform.h): this backend has one context and no second to give, so the loading screen
+ * draws on the main thread. */
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) { (void)fn; (void)arg; return NULL; }
+void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) { (void)t; plat_get_size(w, h); }
+void plat_gl_thread_swap(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_lock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_unlock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_join(PlatGLThread *t) { (void)t; }

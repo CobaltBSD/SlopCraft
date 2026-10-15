@@ -137,6 +137,8 @@ typedef int XContext;
 #define CWEventMask (1L<<11)
 #define CWColormap (1L<<13)
 #define PSize (1L<<3)
+#define USPosition (1L<<0)
+#define USSize (1L<<1)
 #define PMinSize (1L<<4)
 #define XA_ATOM ((Atom)4)
 #define XA_STRING ((Atom)31)
@@ -172,6 +174,9 @@ Window XCreateWindow(Display *d, Window parent, int x, int y, unsigned int width
 int XDestroyWindow(Display *d, Window w);
 int XMapRaised(Display *d, Window w);
 int XUnmapWindow(Display *d, Window w);
+int XMoveResizeWindow(Display *d, Window w, int x, int y, unsigned int width, unsigned int height);
+int XChangeWindowAttributes(Display *d, Window w, unsigned long valuemask, XSetWindowAttributes *attrs);
+Bool XTranslateCoordinates(Display *d, Window src, Window dst, int sx, int sy, int *dx, int *dy, Window *child);
 Colormap XCreateColormap(Display *d, Window w, Visual *v, int alloc);
 int XFreeColormap(Display *d, Colormap c);
 Atom XInternAtom(Display *d, const char *name, Bool only_if_exists);
@@ -200,6 +205,8 @@ int XUndefineCursor(Display *d, Window w);
 int XGrabPointer(Display *d, Window grab, Bool owner_events, unsigned int mask, int pointer_mode, int keyboard_mode,
                  Window confine, Cursor cursor, Time time);
 int XUngrabPointer(Display *d, Time time);
+int XGrabKeyboard(Display *d, Window grab, Bool owner_events, int pointer_mode, int keyboard_mode, Time time);
+int XUngrabKeyboard(Display *d, Time time);
 Bool XQueryPointer(Display *d, Window w, Window *root, Window *child, int *rx, int *ry, int *wx, int *wy,
                    unsigned int *mask);
 int XWarpPointer(Display *d, Window src, Window dst, int sx, int sy, unsigned int sw, unsigned int sh, int dx, int dy);
@@ -219,4 +226,8 @@ void XSetICFocus(XIC ic);
 void XUnsetICFocus(XIC ic);
 char *XGetICValues(XIC ic, ...);
 int Xutf8LookupString(XIC ic, XKeyEvent *e, char *buf, int len, KeySym *keysym, Status *status);
+char *XDisplayString(Display *d);
+#define DisplayString(d) XDisplayString(d)
+Status XGetGeometry(Display *d, Drawable w, Window *root, int *x, int *y, unsigned int *width, unsigned int *height,
+                    unsigned int *border, unsigned int *depth);
 #endif

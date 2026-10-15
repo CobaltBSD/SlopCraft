@@ -51,6 +51,10 @@ public final class Bridge {
     }
 
     public static double[] entityState(Entity e) { return NativeBridge.entity(e.world.sc_dim, e.world.isRemote, e.sc_id); }
+    /** the same into out, which the caller keeps: ENTITY_FIELDS long, the 54 above and then, for a player, [54] 1 and
+     *  [55..65] what Engine.abilities gives */
+    public static final int ENTITY_FIELDS = 66;
+    public static double[] entityState(Entity e, double[] out) { NativeBridge.entityInto(e.world.sc_dim, e.world.isRemote, e.sc_id, out); return out; }
     public static void entityMove(Entity e) {
         NativeBridge.entityMove(e.world.sc_dim, e.world.isRemote, e.sc_id, e.posX, e.posY, e.posZ, e.motionX, e.motionY, e.motionZ);
     }
@@ -391,6 +395,25 @@ public final class Bridge {
         return NativeBridge.ride(e.world.sc_dim, e.world.isRemote, e.sc_id, vehicle == null ? -1 : vehicle.sc_id, force);
     }
     public static int[] riding(Entity e) { return NativeBridge.riding(e.world.sc_dim, e.world.isRemote, e.sc_id); }
+    /** The engine's count of changes to any entity's riding or passengers, read without crossing (Entity.sc_riding
+     *  keeps what riding gave while it stays the same); NO_EPOCH when the engine does not share it. */
+    public static final int NO_EPOCH = Integer.MIN_VALUE;
+    private static java.nio.ByteBuffer ridingEpoch;
+    private static boolean ridingEpochTried;
+    public static int ridingEpoch() {
+        java.nio.ByteBuffer b = ridingEpoch;
+        if (b == null) {
+            if (ridingEpochTried) return NO_EPOCH;
+            try {
+                java.nio.ByteBuffer r = NativeBridge.ridingEpoch();
+                if (r != null) ridingEpoch = b = r.order(java.nio.ByteOrder.nativeOrder());
+            } catch (Throwable t) { /* an engine without it: every call asks */ }
+            ridingEpochTried = true;
+            if (b == null) return NO_EPOCH;
+        }
+        int v = b.getInt(0);
+        return v == NO_EPOCH ? NO_EPOCH + 1 : v;
+    }
 
     /** a player's right click on a Forge entity: its processInitialInteract */
     public static boolean entityInteract(int handle, int entityId, int dim, int playerId, int hand) {

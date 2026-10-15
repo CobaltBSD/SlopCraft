@@ -108,8 +108,20 @@ static void unveil_system_paths(void) {
 #endif
 
     /* The X11 socket directory.  A connect(2) to a unix socket is a write to its path; the display can also be
-     * a TCP one, which needs no path at all (the inet promise covers it). */
+     * a TCP one, which needs no path at all (the inet promise covers it).  The terminal front end (make tty)
+     * uses X too, when the terminal runs under it: src/platform_tty.c dlopens libX11 (from /usr/X11R6, below)
+     * and connects in plat_init, before this lock, to read the real key state; after the lock it only reads
+     * and writes on that connection.  Nothing here is specific to it - this list is the one it shares with the
+     * X11 build - but nothing on it may go without breaking that either. */
     sandbox_unveil("/tmp/.X11-unix", "rw");
+    /* Mesa's DRI3 path gives every back buffer it allocates a shared-memory fence, and OpenBSD's libxshmfence makes
+     * one with shm_mkstemp(3): a new file /tmp/<hash>.shm, unlinked at once. The first buffers are made before this
+     * lock, so a sandbox that hid /tmp let the game start normally and broke it later: growing the window needs new
+     * back buffers, their allocation failed, and Mesa went on presenting the old-sized one (the area the window
+     * gained stayed frozen); and with vsync on, a frame that finds every buffer still queued for display allocates
+     * one more, which failed the same way and drew into a buffer being shown - flicker, on the heavy frames of
+     * walking through new terrain. The names are hashes, so nothing narrower than the directory will do. */
+    sandbox_unveil("/tmp", "rwc");
     /* Xlib re-reads the authority file when it opens a second display connection. */
     env = getenv("XAUTHORITY");
     if (env && env[0] == '/') sandbox_unveil(env, "r");
@@ -178,7 +190,8 @@ static void unveil_system_paths_headless(void) {
  *   wpath     options.txt, region files, screenshots, servers.dat.
  *   cpath     dir_create_all for saves/ and screenshots/, new region files, and deleting a world from the menu.
  *   flock     Mesa's shader cache locks its index file.  (driver)
- *   unix      the X11 socket and the sndiod socket.
+ *   unix      the X11 socket and the sndiod socket (the terminal front end's X11 key state too, though it
+ *             connects before this point).
  *   sendfd    DRI3 and Present hand buffer descriptors to the X server; libsndio passes one too.  (driver)
  *   recvfd    the X server hands descriptors back.  (driver)
  *   inet      multiplayer, and the DNS queries net_dns.c sends itself.
@@ -206,9 +219,9 @@ static void unveil_system_paths_headless(void) {
  * OpenBSD deleted the promise from the kernel on 2026-02-26 ("pledge \"tmppath\" goes away because it sucks"),
  * so from 7.9 onwards passing it is not a narrower sandbox, it is EINVAL - the whole call fails and this
  * function kills the process before the first frame.  Nothing is lost by dropping it: rpath/wpath/cpath are
- * already here, which is what pledge(2) now names as the replacement, and what actually bounds /tmp is unveil,
- * which only ever let through /tmp/.X11-unix and the sndio sockets below.  Anything else under /tmp was already
- * refused by the view, with or without the promise. */
+ * already here, which is what pledge(2) now names as the replacement, and what actually bounds /tmp is unveil.
+ * The view lets /tmp itself through in the windowed builds, for the GL driver's xshmfence files (see
+ * unveil_system_paths). */
 #define PLEDGE_FULL "stdio rpath wpath cpath flock unix sendfd recvfd inet dns mcast proc exec prot_exec drm audio tty"
 
 /* The headless build opens no display, no GL driver and no audio device (sound_init_offline), and its

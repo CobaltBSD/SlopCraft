@@ -1,6 +1,6 @@
 # Example mods
 
-Seven worked examples of SlopCraft's two modding interfaces. Four are Lua and live here; the other three are Forge
+Ten worked examples of SlopCraft's two modding interfaces. Six are Lua and live here; the other four are Forge
 mods and live under [`java/testmods`](../../../java/testmods), because they have to be compiled.
 
 | Mod | Kind | What it shows |
@@ -9,9 +9,12 @@ mods and live under [`java/testmods`](../../../java/testmods), because they have
 | [`blockguard`](blockguard) | Lua | nothing but the event bus: cancelling a block break, reacting to a place, greeting a player, rewriting chat, counting ticks |
 | [`copper_tools`](copper_tools) | Lua | dependencies: it declares `examplemod` as required and `blockguard` as optional, drops another mod's item, and puts its block on one of *vanilla's* creative tabs |
 | [`coppercraft`](coppercraft) | Lua | all four registries at once: items and a block, a mob, a dimension of its own and a screen, tied together by a wand; the rest of the API - recipes over the ore dictionary, smelting, ore in the world, a config file, a `/copper` command, events, the scheduler and a network round trip; and what Forge has beyond its registries - a lamp with block states and behaviour, a beacon tile entity that ticks, saves, syncs and draws, a capability, a key binding (K) over a channel of its own, drawing in the world and on the HUD, the Copper Islands with a chunk generator of their own (`/coppercore islands`), and a coremod (`core.lua`) |
+| [`coppermagic`](coppermagic) | Lua | Forge's registries past blocks and items: a potion with an icon, an attribute modifier and its own effect, three potion types brewed from an awkward potion, an enchantment with its own damage bonus and hit effect, the Copper Grove biome in the overworld's generator and in a dimension of its own (`/grove`), a coppersmith villager with his skin and trades, a sound event with its `sounds.json` and `.ogg` (`/zap`), advancements with Forge's conditions and a trigger of the mod's own, and Forge's `Configuration` over `config/coppermagic/coppermagic.cfg` |
+| [`copperworks`](copperworks) | Lua | blocks and mobs past the basics: a pipe of its own shape and actual states, a crate with an inventory that hoppers and comparators reach, a battery whose charge is an item stack capability, and a crab with its own model and AI tasks |
 | `hellomod` | Forge | that a Forge `.jar` is discovered, constructed and driven through FML's whole lifecycle; it touches no game class, so it runs on either shim |
 | `coppercraft` | Forge | the same things written as a real Forge 1.12.2 mod, working in the game on the full shim (docs/manual ch. 19): its blocks, items, golem, dimension and its own `GuiContainer`, a ticking tile entity with a `TileEntitySpecialRenderer`, a key binding over a `SimpleNetworkWrapper`, `RenderWorldLastEvent` and HUD drawing, and the Copper Islands with its own `IChunkGenerator` and `ITeleporter` (`/copperdim`) |
 | `coretest` | Forge | a coremod: an `IFMLLoadingPlugin` whose `IClassTransformer` rewrites a method with ASM's tree API before its own `@Mod` class loads |
+| `rendertest` | Forge | drawing past `GlStateManager`: a `Framebuffer` of its own, a GL15 vertex buffer, a GL20 program, the main framebuffer's texture, the light map (`enableLightmap`, `setLightmapTextureCoords`, a vertex's own light), a layer on the players' renderers, a re-skinned spider with a renderer of its own, and the player and hand render events (see its source's header for what a screenshot shows) |
 
 ## Installing them
 

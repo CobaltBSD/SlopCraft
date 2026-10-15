@@ -60,4 +60,8 @@ final class SimNative {
                                     double amount, int operation, boolean apply);
     /** the criteria of an advancement a server player has (player -1: the client's own progress) */
     static native String[] advDone(int player, String id);
+    /** the client's own advancements (what SPacketAdvancementInfo sent), as advancements() writes them */
+    static native String[] clientAdvancements();
+    /** changes whenever the client's list does */
+    static native int clientAdvGeneration();
 }

@@ -66,4 +66,35 @@ void modlua_ext_lifecycle(const char *phase);
 const char *modlua_ext_block_def(lua_State *ls, int t, ModBlockDef *d);
 void modlua_ext_block_store(lua_State *ls, int t, const char *mod, const char *name);
 
+/* [luaent] mod_lua_ext.c's helpers, for mod_lua_ent.c (the third part of the API) */
+struct Nbt;
+int  modlua_run_as(const char *mod, struct World *w, int nargs, int nres);
+void modlua_push_nbt(lua_State *ls, const struct Nbt *t);
+struct Nbt *modlua_to_nbt(lua_State *ls, int idx, const char *name);
+void modlua_push_props(lua_State *ls, uint32_t s);
+uint32_t modlua_with_props(lua_State *ls, uint32_t base, int idx, const char **bad);
+void modlua_push_block_ctx(struct World *w, int x, int y, int z, uint32_t s);
+int  modlua_block_field(const ModBlockDef *d, const char *field);
+const char *modlua_tile_def(const char *id);
+int  modlua_tile_get_obj(struct World *w, int x, int y, int z);
+struct World *modlua_tile_world(lua_State *ls, int idx);
+void modlua_tile_pos(lua_State *ls, int idx, int *x, int *y, int *z);
+void modlua_push_tile_mt(void);
+void modlua_ctx_entity(struct Entity *e, const char *field);
+
+/* [luaent] mod_lua_ent.c: block shapes and states past the metadata, tile inventories and mod containers, item stack
+ * capabilities, mobs' AI tasks and models built in code */
+void modlua_ent_open(ModBlockHooks *bh);
+void modlua_ent_close(void);
+void modlua_ent_lifecycle(const char *phase);
+const char *modlua_ent_block_def(lua_State *ls, int t, ModBlockDef *d);
+void modlua_ent_push_extended(uint32_t s, struct World *w, int x, int y, int z);
+void modlua_ent_tile_load(struct World *w, int x, int y, int z, const char *tile_id, const struct Nbt *tag);
+void modlua_ent_tile_unload(struct World *w, int x, int y, int z, int removed);
+void modlua_ent_tile_save(struct World *w, int x, int y, int z, struct Nbt *record);
+void modlua_ent_tile_provider(ModTileProvider *p);
+void modlua_ent_flush(void);
+void modlua_ent_world_closed(struct World *w);   /* its tiles' inventories go */
+void modlua_ent_push_held(struct Entity *player, struct World *w, int hand);   /* a stack reference: the held stack */   /* the outermost call into Lua returned (mod_lua.c protected_call) */
+
 #endif

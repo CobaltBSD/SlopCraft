@@ -3,6 +3,7 @@
  * hopper, observer, command blocks.
  * Ported from net.minecraft.block.* (1.12.2) and the BlockModelShapes state mappers. */
 #include "blocks_internal.h"
+#include "mods.h"   /* Forge's NoteBlockEvent.Play (mods agent) */
 #include "dispense.h"
 #include "events.h"
 #include "player.h"
@@ -371,10 +372,18 @@ static void tile_set_int_field(World *w, int x, int y, int z, int tag_type, cons
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (c) c->is_modified = 1;   /* TileEntity.markDirty */
 }
+/* findItemFrame's getEntitiesWithinAABB(EntityItemFrame.class, box, frame facing the comparator's way): item frames only,
+ * so no other entity in the block space can crowd one out */
+static int item_frame_facing(Entity *e, void *ctx) {
+    return entity_is_type(e, "item_frame") && entity_get_int(e, "hanging.facing", -1) == *(const int *)ctx;
+}
 /* TileEntityComparator.outputSignal, NBT "OutputSignal" (int). A missing tile entity reads as 0. */
 static int cmp_get(World *w, int x, int y, int z) { return tile_int_field(w, x, y, z, "OutputSignal", 0); }
 static void cmp_set(World *w, int x, int y, int z, int signal) { tile_set_int_field(w, x, y, z, TAG_INT, "OutputSignal", signal); }
-static void cmp_remove(World *w, int x, int y, int z) { UNUSED(w, x, y, z); /* world.c drops the tile with the block */ }
+/* BlockRedstoneComparator.breakBlock: world.removeTileEntity before notifyNeighbors, so a neighbour that asks the new
+ * block for its output in that notify reads 0 (a fresh TileEntityComparator), not the old signal */
+void tile_remove(World *w, int x, int y, int z);   /* tileentity.c */
+static void cmp_remove(World *w, int x, int y, int z) { tile_remove(w, x, y, z); }
 
 static int diode_is_powered(const Block *b, BState s) {
     if (diode_is_comparator(b)) return b->data_int || bs_get(s, &PROP_POWERED) == 1;
@@ -423,11 +432,11 @@ static int diode_input(const Block *b, World *w, int x, int y, int z, BState s) 
         else if (blk_material(ns) == &MAT_AIR) {
             /* BlockRedstoneComparator.findItemFrame: exactly one item frame in that block space facing the same way;
              * EntityItemFrame.getAnalogOutput = empty ? 0 : rotation % 8 + 1 */
-            Entity *list[16], *frame = NULL;
-            int c = world_entities_in_aabb(w, NULL, aabb(nx, y, nz, nx + 1, y + 1, nz + 1), NULL, NULL, list, 16), found = 0;
-            for (int i = 0; i < c; i++)
-                if (entity_is_type(list[i], "item_frame") && entity_get_int(list[i], "hanging.facing", -1) == (int)f) { frame = list[i]; found++; }
-            if (found == 1) n = stack_empty(entity_display_item(frame)) ? 0 : entity_get_int(frame, "item_frame.rotation", 0) % 8 + 1;
+            Entity *list[2];
+            int facing = (int)f;
+            int found = world_entities_in_aabb(w, NULL, aabb(nx, y, nz, nx + 1, y + 1, nz + 1), item_frame_facing, &facing, list, 2);
+            if (found == 1)
+                n = stack_empty(entity_display_item(list[0])) ? 0 : entity_get_int(list[0], "item_frame.rotation", 0) % 8 + 1;
         }
     }
     return n;
@@ -828,7 +837,8 @@ static void rtorch_tick(const Block *b, World *w, int x, int y, int z, BState s,
         if (off) {
             world_set_state(w, x, y, z, torch_with(block_by_id(ID_UNLIT_REDSTONE_TORCH)->default_state, torch_facing(s)), SET_DEFAULT);
             if (rtorch_burned_out(w, x, y, z, 1)) {
-                float pitch = 2.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.8f;
+                float r1 = jr_next_float(&w->rand), r2 = jr_next_float(&w->rand);   /* Java's left-to-right order */
+                float pitch = 2.6f + (r1 - r2) * 0.8f;
                 play_at(w, NULL, x, y, z, "block.redstone_torch.burnout", 0.5f, pitch);
                 for (int i = 0; i < 5; i++) {
                     double px = x + jr_next_double(r) * 0.6 + 0.2;
@@ -997,13 +1007,27 @@ static int button_strong(const Block *b, BState s, World *w, int x, int y, int z
     UNUSED(b, w, x, y, z);
     return bs_get(s, &PROP_POWERED) == 1 && bs_get(s, &PROP_FACING) == (int)side ? 15 : 0;
 }
+/* World.getEntitiesWithinAABB for the blocks that sense entities (wooden buttons, detector rails; the plates and the
+ * tripwire count their own): Chunk's entity lists keep an entity killed during this tick - an item a hopper took, a
+ * cart a player broke - until World.updateEntities reaches it, so a dead entity is still found, as it is here until
+ * world_remove_dead_entities. Every entity whose box meets the box and that the filter takes, in world order. */
+static int block_entities_in_aabb(World *w, AABB box, EntityFilter filter, void *ctx, Entity **out, int max) {
+    int n = 0;
+    for (int i = 0; i < world_entity_count(w) && n < max; i++) {
+        Entity *e = world_entity_at(w, i);
+        if (!aabb_intersects(e->bb, box) || (filter && !filter(e, ctx))) continue;
+        out[n++] = e;
+    }
+    return n;
+}
+
 /* BlockButton.checkPressed: world.getEntitiesWithinAABB(EntityArrow.class, boundingBox.offset(pos)).
  * Arrow / tipped arrow / spectral arrow all have kind ENT_ARROW. */
 static int is_arrow_entity(Entity *e, void *ctx) { UNUSED(ctx); return e->kind == ENT_ARROW; }
 static void button_check_pressed(const Block *b, World *w, int x, int y, int z, BState s) {
     AABB box = b->cls->bounding_box(b, s, w, x, y, z);
     Entity *list[8];
-    int arrows = world_entities_in_aabb(w, NULL, aabb_offset(box, x, y, z), is_arrow_entity, NULL, list, 8) > 0;
+    int arrows = block_entities_in_aabb(w, aabb_offset(box, x, y, z), is_arrow_entity, NULL, list, 8) > 0;
     int powered = bs_get(s, &PROP_POWERED) == 1;
     Facing f = (Facing)bs_get(s, &PROP_FACING);
     if (arrows && !powered) {
@@ -1197,7 +1221,7 @@ static int count_plate_entities(World *w, AABB box, int living_only, int check_p
     int n = 0;
     for (int i = 0; i < world_entity_count(w); i++) {
         Entity *e = world_entity_at(w, i);
-        if (e->isDead || !plate_not_spectating(e)) continue;
+        if (!plate_not_spectating(e)) continue;   /* a dead entity still counts: see block_entities_in_aabb */
         if (living_only && e->kind != ENT_PLAYER && e->kind != ENT_LIVING) continue;
         if (!aabb_intersects(e->bb, box)) continue;
         if (check_plate && !entity_triggers_plate(e)) continue;
@@ -1599,6 +1623,9 @@ static void note_clicked(const Block *b, World *w, int x, int y, int z, Entity *
 }
 static int note_event(const Block *b, BState s, World *w, int x, int y, int z, int id, int param) {
     UNUSED(b, s);
+    /* Forge's BlockNote.eventReceived starts with NoteBlockEvent.Play, which may silence it or change its
+     * instrument and note */
+    if (!mods_event_note_play(w, x, y, z, s, &id, &param)) return 0;
     float pitch = (float)pow(2.0, (double)(param - 12) / 12.0);
     char sound[64];
     snprintf(sound, sizeof sound, "block.note.%s", NOTE_INSTRUMENTS[id < 0 || id >= 10 ? 0 : id]);
@@ -2001,31 +2028,46 @@ static int cmd_set_condition_met(World *w, int x, int y, int z) {
     cmd_set_flag(w, x, y, z, "conditionMet", met);
     return met;
 }
-/* CommandBlockBaseLogic.trigger */
+void nbt_remove(Nbt *c, const char *name);   /* entity.c */
+/* CommandBlockBaseLogic.trigger, on the tile's NBT (readFromNBT / writeToNBT folded in): lastExecution is the saved
+ * LastExecution only while UpdateLastExecution is set (else -1), and a second trigger in the same world tick does
+ * nothing. "Searge" (any case) answers #itzlipofutzli with SuccessCount 1 and leaves LastExecution alone. Otherwise
+ * lastOutput is cleared, the whole stored command runs (no length limit), SuccessCount is its result and, while
+ * TrackOutput, the last message it sent becomes LastOutput; LastExecution is the world time, written only when
+ * UpdateLastExecution is set and it is above 0. LastOutput is only written while TrackOutput is set. */
 static int cmd_trigger(World *w, int x, int y, int z) {
     Nbt *t = tile_get_or_create(w, x, y, z);
     if (!t || w->is_remote) return 0;
     int64_t now = w->info.total_time;
     int update_last = nbt_get(t, "UpdateLastExecution") ? nbt_int(t, "UpdateLastExecution", 1) != 0 : 1;
-    if (update_last && nbt_get(t, "LastExecution") && nbt_int(t, "LastExecution", 0) == now) return 0;
-    char cmd[512];
-    snprintf(cmd, sizeof cmd, "%s", nbt_string(t, "Command", ""));
-    int n = 0;
+    int64_t last = update_last && nbt_get(t, "LastExecution") ? nbt_int(t, "LastExecution", -1) : -1;
+    if (now == last) return 0;
+    int track = nbt_int(t, "TrackOutput", 1) != 0;
+    char *cmd = xstrdup(nbt_string(t, "Command", ""));
     static const char searge[] = "searge";
     int is_searge = strlen(cmd) == 6;
     for (int i = 0; is_searge && i < 6; i++) if ((cmd[i] | 0x20) != searge[i]) is_searge = 0;   /* equalsIgnoreCase */
     if (is_searge) {
-        n = 1;
-        nbt_set_string(t, "LastOutput", "{\"text\":\"#itzlipofutzli\"}");
-    } else if (g_command_block_hook) {
+        free(cmd);
+        if (track) nbt_set_string(t, "LastOutput", "{\"text\":\"#itzlipofutzli\"}");
+        nbt_set_int(t, TAG_INT, "SuccessCount", 1);
+        Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+        if (c) c->is_modified = 1;
+        return 1;
+    }
+    nbt_remove(t, "LastOutput");   /* this.lastOutput = null */
+    int n = 0;
+    if (g_command_block_hook) {
         char out[1024] = "";
         n = g_command_block_hook(w, x, y, z, cmd, out, (int)sizeof out);
         t = tile_get(w, x, y, z);   /* the command may have changed the world */
-        if (!t) return 1;
-        if (out[0] && nbt_int(t, "TrackOutput", 1)) nbt_set_string(t, "LastOutput", out);
+        if (!t) { free(cmd); return 1; }
+        if (out[0] && track) nbt_set_string(t, "LastOutput", out);
     }
+    free(cmd);
     nbt_set_int(t, TAG_INT, "SuccessCount", n);
-    nbt_set_int(t, TAG_LONG, "LastExecution", update_last ? now : -1);
+    if (update_last && now > 0) nbt_set_int(t, TAG_LONG, "LastExecution", now);
+    else nbt_remove(t, "LastExecution");
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (c) c->is_modified = 1;
     return 1;
@@ -2121,7 +2163,6 @@ static BState command_placement(const Block *b, World *w, int x, int y, int z, F
     Facing f = placer ? entity_direction_from_living(x, y, z, placer) : FACE_NORTH;
     return bs_with(bs_with(b->default_state, &PROP_FACING, f), &PROP_CONDITIONAL, 0);
 }
-static int ret_zero_cmp(const Block *b, BState s, World *w, int x, int y, int z) { UNUSED(b, s, w, x, y, z); return 0; }
 
 static const BlockClass COMMAND_BLOCK = {
     .java_name = "BlockCommandBlock",
@@ -2293,13 +2334,19 @@ static int g_piston_moving_dir = -1;
 typedef struct { BState state; Facing facing; int extending, source; float progress, last; } PistonTile;
 
 /* BlockPistonMoving.getTilePistonAt */
+extern __thread int g_collision_state_is_actual;   /* blocks_shapes.c: addCollisionBoxToList's isActualState */
+int  tile_piston_actual(World *w, int x, int y, int z, BState *out);   /* tile_tick.c */
+void tile_piston_set_actual(World *w, int x, int y, int z, BState s);
 static int piston_tile_get(World *w, int x, int y, int z, PistonTile *pt) {
     if (BS_ID(world_get_state(w, x, y, z)) != ID_PISTON_EXTENSION) return 0;
     Nbt *t = tile_get(w, x, y, z);
     if (!t) return 0;
     const char *id = nbt_string(t, "id", "");
     if (strcmp(id, "minecraft:piston") != 0 && strcmp(id, "Piston") != 0) return 0;
-    pt->state = block_state_from_meta((int)nbt_int(t, "blockId", 0), (int)nbt_int(t, "blockData", 0));   /* readFromNBT */
+    /* TileEntityPiston.pistonState: the actual state doMove captured (fence arms, stair shape), kept while the tile
+     * lives; a tile read from NBT has the metadata state (readFromNBT) */
+    if (!tile_piston_actual(w, x, y, z, &pt->state))
+        pt->state = block_state_from_meta((int)nbt_int(t, "blockId", 0), (int)nbt_int(t, "blockData", 0));
     int f = (int)(nbt_int(t, "facing", 0) % 6);
     pt->facing = (Facing)(f < 0 ? -f : f);                                  /* EnumFacing.byIndex */
     pt->extending = nbt_int(t, "extending", 0) != 0;
@@ -2320,6 +2367,7 @@ static void piston_tile_create(World *w, int x, int y, int z, BState state, Faci
     nbt_set_int(t, TAG_BYTE, "extending", extending != 0);
     nbt_set_int(t, TAG_BYTE, "source", source != 0);
     tile_piston_set_progress(w, x, y, z, 0.0f, 0.0f);
+    tile_piston_set_actual(w, x, y, z, state);
 }
 static float pt_extended_progress(const PistonTile *pt, float p) { return pt->extending ? p - 1.0f : 1.0f - p; }
 /* getCollisionRelatedBlockState */
@@ -2364,8 +2412,13 @@ static AABB pt_movement_area(AABB a, Facing f, double d) {   /* getMovementArea 
     default: return aabb(a.minX, a.maxY + lo, a.minZ, a.maxX, a.maxY + hi, a.maxZ);
     }
 }
-static int pt_ignores_push(Entity *e) {   /* Entity.getPushReaction() == IGNORE */
-    return entity_is_type(e, "area_effect_cloud");
+/* World.getEntitiesWithinAABBExcludingEntity's EntitySelectors.NOT_SPECTATING, and Entity.getPushReaction() !=
+ * IGNORE: an area effect cloud and a marker armour stand (whose preventEntitySpawning is off) stay where they are */
+static int pt_pushable(Entity *e, void *ctx) {
+    UNUSED(ctx);
+    if (e->kind == ENT_PLAYER && entity_is_spectator(e)) return 0;
+    if (entity_is_type(e, "area_effect_cloud")) return 0;
+    return !(entity_is_type(e, "armor_stand") && !e->prevent_spawning);
 }
 static void pt_entity_move(Entity *e, Facing dir, double d, Facing along) {
     g_piston_moving_dir = (int)dir;
@@ -2393,19 +2446,27 @@ static void pt_move_entities(World *w, int x, int y, int z, const PistonTile *pt
     BState cs = pt_collision_state(pt);
     const Block *cb = bs_block(cs);
     BoxList list = {0};
-    cb->cls->add_collision_boxes(cb, cs, w, 0, 0, 0, aabb(0, 0, 0, 1, 1, 1), &list);   /* at BlockPos.ORIGIN */
+    g_collision_state_is_actual = 1;                    /* addCollisionBoxToList(..., true) at BlockPos.ORIGIN */
+    cb->cls->add_collision_boxes(cb, cs, w, 0, 0, 0, aabb(0, 0, 0, 1, 1, 1), &list);
+    g_collision_state_is_actual = 0;
     if (list.count == 0) { free(list.boxes); return; }
     AABB mm = aabb(0, 0, 0, 1, 1, 1);                          /* getMinMaxPiecesAABB */
     for (int i = 0; i < list.count; i++) mm = aabb_union2(mm, list.boxes[i]);
     double ep = (double)pt_extended_progress(pt, pt->progress);   /* moveByPositionAndProgress */
     double ox = x + ep * FACE_DX[pt->facing], oy = y + ep * FACE_DY[pt->facing], oz = z + ep * FACE_DZ[pt->facing];
     AABB moved = aabb_offset(mm, ox, oy, oz);
-    Entity *ents[128];
-    int n = world_entities_in_aabb(w, NULL, aabb_union2(pt_movement_area(moved, dir, d), moved), NULL, NULL, ents, 128);
+    AABB area = aabb_union2(pt_movement_area(moved, dir, d), moved);
+    static Entity **ents;
+    static int cap;
+    if (!cap) { cap = 128; ents = xmalloc(sizeof *ents * (size_t)cap); }
+    int n;
+    while ((n = world_entities_in_aabb(w, NULL, area, pt_pushable, NULL, ents, cap)) == cap) {   /* every one of them */
+        cap *= 2;
+        ents = xrealloc(ents, sizeof *ents * (size_t)cap);
+    }
     int slime = BS_ID(pt->state) == ID_SLIME;
     for (int i = 0; i < n; i++) {
         Entity *e = ents[i];
-        if (pt_ignores_push(e)) continue;
         if (slime) {
             if (FACE_DX[dir]) e->motionX = FACE_DX[dir];
             else if (FACE_DY[dir]) e->motionY = FACE_DY[dir];
@@ -2446,7 +2507,9 @@ void block_piston_tile_update(World *w, int x, int y, int z) {
         tile_remove(w, x, y, z);
         if (BS_ID(world_get_state(w, x, y, z)) == ID_PISTON_EXTENSION) {
             world_set_state(w, x, y, z, pt.state, SET_DEFAULT);
-            world_neighbor_changed(w, x, y, z, bs_block(pt.state), x, y, z);
+            /* (misc sweep) a client's copy puts the block down too; the neighbour updates that follow do nothing
+             * on a client in vanilla (every neighborChanged it can reach tests isRemote), and are not run there */
+            if (!w->is_remote) world_neighbor_changed(w, x, y, z, bs_block(pt.state), x, y, z);
         }
         return;
     }
@@ -2742,7 +2805,9 @@ static void moving_add_boxes(const Block *b, BState s, World *w, int x, int y, i
     double dx = (double)((float)FACE_DX[pt.facing] * f), dy = (double)((float)FACE_DY[pt.facing] * f),
            dz = (double)((float)FACE_DZ[pt.facing] * f);
     const Block *sb = bs_block(st);
+    g_collision_state_is_actual = 1;                    /* addCollisionBoxToList(..., true) */
     sb->cls->add_collision_boxes(sb, st, w, x, y, z, aabb_offset(mask, -dx, -dy, -dz), out);
+    g_collision_state_is_actual = 0;
     for (int i = n; i < out->count; i++) out->boxes[i] = aabb_offset(out->boxes[i], dx, dy, dz);
 }
 /* BlockPistonMoving.dropBlockAsItemWithChance: the moving block drops what it carries (explosions) */
@@ -3067,8 +3132,20 @@ static int rail_meta(const Block *b, BState s) {
 static const BlockClass RAIL = { .java_name = "BlockRail", RAIL_COMMON };
 static const BlockClass RAIL_POWERED = { .java_name = "BlockRailPowered", RAIL_COMMON };
 
-/* ---- BlockRailDetector. There are no minecarts: any entity in the detection box counts. */
+/* ---- BlockRailDetector: powered while a minecart (EntityMinecart, any kind) is in getDectectionBox, the block inset
+ * by 0.2 on the sides and the top */
+ItemStack *minecart_inventory(Entity *e, int *count);   /* mobs_misc.c: EntityMinecartContainer's slots (addLoot first) */
+Nbt *minecart_command_nbt(Entity *e);                   /* mobs_misc.c: EntityMinecartCommandBlock's logic */
 static int detector_tick_rate(const Block *b, World *w) { UNUSED(b, w); return 20; }
+static int is_minecart(Entity *e, void *ctx) {
+    UNUSED(ctx);
+    const char *n = e->kind == ENT_VEHICLE ? entity_type_name(e) : NULL;
+    return n && strstr(n, "minecart") != NULL;
+}
+static AABB detector_box(int x, int y, int z) {
+    return aabb((double)((float)x + 0.2f), (double)y, (double)((float)z + 0.2f),
+                (double)((float)(x + 1) - 0.2f), (double)((float)(y + 1) - 0.2f), (double)((float)(z + 1) - 0.2f));
+}
 static void detector_update_connected(World *w, int x, int y, int z, BState s) {
     Rail r;
     rail_init(&r, w, x, y, z, s);
@@ -3081,9 +3158,8 @@ static void detector_update_connected(World *w, int x, int y, int z, BState s) {
 }
 static void detector_update_powered(const Block *b, World *w, int x, int y, int z, BState s) {
     int was = bs_get(s, &PROP_POWERED) == 1;
-    AABB box = aabb((double)((float)x + 0.2f), (double)y, (double)((float)z + 0.2f),
-                    (double)((float)(x + 1) - 0.2f), (double)((float)(y + 1) - 0.2f), (double)((float)(z + 1) - 0.2f));
-    int now = world_count_entities_in_aabb(w, box, 0) > 0;
+    Entity *carts[1];
+    int now = block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, carts, 1) > 0;
     if (now != was) {
         world_set_state(w, x, y, z, bs_with(s, &PROP_POWERED, now), SET_DEFAULT);
         detector_update_connected(w, x, y, z, s);
@@ -3104,6 +3180,38 @@ static void detector_tick(const Block *b, World *w, int x, int y, int z, BState 
     if (w->is_remote || bs_get(s, &PROP_POWERED) != 1) return;
     detector_update_powered(b, w, x, y, z, s);
 }
+/* getComparatorInputOverride: while powered, a command block minecart's SuccessCount, else the fill level of a minecart
+ * with an inventory (Container.calcRedstoneFromInventory), else 0 */
+static int detector_comparator(const Block *b, BState s, World *w, int x, int y, int z) {
+    UNUSED(b);
+    if (bs_get(s, &PROP_POWERED) != 1) return 0;
+    Entity *carts[64];
+    int n = block_entities_in_aabb(w, detector_box(x, y, z), is_minecart, NULL, carts, 64);
+    for (int i = 0; i < n; i++) {
+        if (!strstr(entity_type_name(carts[i]), "commandblock_minecart")) continue;
+        Nbt *logic = minecart_command_nbt(carts[i]);
+        return logic ? (int)nbt_int(logic, "SuccessCount", 0) : 0;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!entity_is_alive(carts[i])) continue;   /* EntitySelectors.HAS_INVENTORY */
+        int count = 0;
+        const char *name = entity_type_name(carts[i]);
+        if (!strstr(name, "chest_minecart") && !strstr(name, "hopper_minecart")) continue;
+        ItemStack *items = minecart_inventory(carts[i], &count);
+        if (!items || count <= 0) return 0;
+        int filled = 0;
+        float f = 0.0f;
+        for (int k = 0; k < count; k++) {
+            if (stack_empty(&items[k])) continue;
+            int lim = stack_max_size(&items[k]) < 64 ? stack_max_size(&items[k]) : 64;
+            f += (float)items[k].count / (float)lim;
+            filled++;
+        }
+        f /= (float)count;
+        return floor_i((double)(f * 14.0f)) + (filled > 0 ? 1 : 0);
+    }
+    return 0;
+}
 static int detector_strong(const Block *b, BState s, World *w, int x, int y, int z, Facing side) {
     UNUSED(b, w, x, y, z);
     return bs_get(s, &PROP_POWERED) == 1 && side == FACE_UP ? 15 : 0;
@@ -3120,7 +3228,7 @@ static const BlockClass RAIL_DETECTOR = {
     .strong_power = detector_strong,
     .can_provide_power = ret_true,
     .has_comparator_output = ret_true,
-    .comparator_output = ret_zero_cmp, /* minecart inventories / command minecarts do not exist */
+    .comparator_output = detector_comparator,
 };
 
 /* ================================================================== registration */
@@ -3134,7 +3242,10 @@ static Block *reg(int id, const char *name, const BlockClass *cls, const Materia
     }
 }
 
+extern void (*g_blocks_world_closed_hook)(World *w);   /* world.c */
+void blocks_redstone_forget_world(World *w);
 void blocks_register_redstone(void) {
+    g_blocks_world_closed_hook = blocks_redstone_forget_world;
     Block *b;
 
     /* 23 dispenser */
@@ -3434,8 +3545,12 @@ void blocks_register_redstone(void) {
     b->translation_key = "observer";
 }
 
-/* Clears the per-world data kept in this file (redstone torch burnout lists). */
+/* Clears the per-world data kept in this file (redstone torch burnout lists) and in tile_tick.c, when a World is closed
+ * (world.c g_blocks_world_closed_hook): vanilla's maps are keyed by the World object, so a World allocated later at the
+ * same address must start empty. */
+void tile_tick_forget_world(World *w);   /* tile_tick.c */
 void blocks_redstone_forget_world(World *w) {
     ToggleList *l = toggles_get(w, 0);
     if (l) { free(l->items); l->items = NULL; l->count = l->cap = 0; }
+    tile_tick_forget_world(w);
 }

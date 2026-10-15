@@ -259,14 +259,45 @@ public final class Blocks {
             }
             int fluid = b instanceof net.minecraft.block.BlockLiquid ? FLUID_LIQUID
                       : b instanceof net.minecraftforge.fluids.IFluidBlock ? FLUID_FORGE : FLUID_NONE;
-            if (fluid != FLUID_NONE) {
-                // the layer it is drawn in (BlockLiquid: water translucent, lava solid; BlockFluidBase: its own)
-                try { fluid |= (b.getRenderLayer().ordinal() + 1) << 4; } catch (Throwable t) { }
-            }
+            // the layer it is drawn in, + 1 in bits 4..7: Forge's chunk builder draws a block in each layer its
+            // canRenderInLayer takes (Block's own: getRenderLayer - BlockLiquid: water translucent, lava solid; an
+            // ore drawn as a stone and an overlay with holes in it: CUTOUT_MIPPED), the engine in one, the most
+            // see-through of them for the default state. One whose layer follows the graphics setting, as leaves'
+            // does (BlockLeaves.setGraphicsLevel, which RenderGlobal sets on vanilla's two; a mod's leaves that ask
+            // Blocks.LEAVES.getRenderLayer), is drawn as the engine's leaves are: bit 8
+            int fancy = renderLayer(b, true), fast = renderLayer(b, false);
+            int[] o = Engine.options();
+            setLeavesGraphics(b, o == null || o.length < 4 || o[3] != 0);
+            if (fancy >= 0) fluid |= (fancy + 1) << 4;
+            if (fancy >= 0 && fast >= 0 && fancy != fast) fluid |= 1 << 8;
             NativeBridge.blockExtra(id, ps.toString(), vs.toString(), flags, fluid);
         } catch (Throwable t) {
             Host.log(1, "forge: the states of " + b.getRegistryName() + ": " + t);
         }
+    }
+
+    /** BlockLeaves.setGraphicsLevel on vanilla's leaves (RenderGlobal.loadRenderers) and on the block if it is one */
+    private static void setLeavesGraphics(Block b, boolean fancy) {
+        try {
+            ((net.minecraft.block.BlockLeaves) net.minecraft.init.Blocks.LEAVES).setGraphicsLevel(fancy);
+            ((net.minecraft.block.BlockLeaves) net.minecraft.init.Blocks.LEAVES2).setGraphicsLevel(fancy);
+            if (b instanceof net.minecraft.block.BlockLeaves) ((net.minecraft.block.BlockLeaves) b).setGraphicsLevel(fancy);
+        } catch (Throwable t) { /* leaves of a shape of their own */ }
+    }
+
+    /** the most see-through BlockRenderLayer the block's default state is drawn in, with fancy or fast leaves; -1 unknown */
+    private static int renderLayer(Block b, boolean fancyLeaves) {
+        setLeavesGraphics(b, fancyLeaves);
+        int layer = -1;
+        try {
+            IBlockState d = b.getDefaultState();
+            for (net.minecraft.util.BlockRenderLayer l : net.minecraft.util.BlockRenderLayer.values())
+                if (b.canRenderInLayer(d, l)) layer = l.ordinal();
+        } catch (Throwable t) { layer = -1; }
+        if (layer < 0) {
+            try { layer = b.getRenderLayer().ordinal(); } catch (Throwable t) { layer = -1; }
+        }
+        return layer;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

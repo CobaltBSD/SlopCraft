@@ -276,14 +276,6 @@ the block's $x$ and $z$ (\java{MathHelper.getCoordinateRandom} with $y = 0$) giv
 $\big((h_{16..19}/15) - 0.5\big)\cdot 0.5$ in $x$ and $\big((h_{24..27}/15) - 0.5\big)\cdot 0.5$ in $z$, and for
 the \texttt{XYZ} type $\big((h_{20..23}/15) - 1\big)\cdot 0.2$ in $y$.
 
-\begin{deviation}{selection outlines of offset plants and cactus}
-Vanilla draws the selection outline from \java{getSelectedBoundingBox}, which is the bounding box moved to the block
-position and nothing else. The outline here is also moved by the block's random offset. A flower's bounding box
-already contains its offset, so its outline is shifted twice and no longer matches the box that is actually hit;
-tall grass and double plants, whose vanilla outlines ignore the offset, are outlined where the plant is drawn. A cactus
-is outlined as a full cube, where vanilla outlines its 1/16-inset shape; its collision box and contact damage are
-exact.
-\end{deviation}
 
 \java{getBlockFaceShape} (\texttt{face\_shape}) returns one of the eight \java{BlockFaceShape} values (solid, bowl,
 centre small, middle pole thin, centre, middle pole, centre big, middle pole thick, undefined); fences, walls and
@@ -361,17 +353,14 @@ set air with flags 3.
 the six neighbours in the fixed order west, east, down, up, north, south, passing the block that changed and its
 position, and then, if asked, \java{updateObservingBlocksAt}, which visits the six neighbours in the same order and
 tells each observer found there. \texttt{world\_update\_comparator\_output}
-(\java{updateComparatorOutputLevel}) looks in the four horizontal directions for a comparator either adjacent or
-behind one normal cube in a loaded chunk, and sends it a neighbour change. Blocks that need the other vanilla
+(\java{updateComparatorOutputLevel}) looks in the four horizontal directions, in \java{EnumFacing.Plane.HORIZONTAL}
+order (north, east, south, west), for a comparator either adjacent or behind one normal cube in a loaded chunk, and
+sends it a neighbour change; when one container feeds several comparators, that order is the order in which their
+ticks are scheduled. Blocks that need the other vanilla
 variants --- \java{notifyNeighborsOfStateExcept}, the diode's update of the block in front and that block's
 neighbours, the rail's update of the block below --- call \texttt{world\_neighbor\_changed} directly in the same
 west, east, down, up, north, south order.
 
-\begin{deviation}{order of comparator updates}
-Vanilla visits the four directions in \java{EnumFacing.Plane.HORIZONTAL} order (north, east, south, west); the port
-visits them south, west, north, east. When one container is read by several comparators, their updates are scheduled
-in a different order, which only a circuit that depends on the order of same-tick comparator ticks can notice.
-\end{deviation}
 
 \subsection{Redstone power queries}
 
@@ -400,8 +389,11 @@ as one block.
 
 Every tick, after the weather and time, \texttt{tick\_updates} (\java{WorldServer.tickUpdates}) sorts the queue,
 takes every entry that is due, up to 65\,536 of them, out of the queue into a separate list, and runs them in order.
-An entry whose chunk is not loaded is scheduled again for the next tick; otherwise the block's \texttt{update\_tick}
-runs if the block at the position is still the scheduled block and not air. The world's \java{Random} is passed as
+An entry whose chunk is not loaded is scheduled again with delay and priority 0 (which \java{updateBlockTick} drops,
+since the chunk is not loaded); otherwise the block's \texttt{update\_tick} runs if the block at the position is still
+the scheduled block and not air. A new entry is accepted whenever the block's own chunk is loaded.
+\java{isBlockTickPending}, which repeaters and comparators ask before scheduling, sees only the entries of the batch
+being run that have not run yet, and is false outside it. The world's \java{Random} is passed as
 the tick's random source. Entries are saved with their chunk under \texttt{TileTicks} as vanilla writes them:
 \texttt{i} (the block name), \texttt{x}, \texttt{y}, \texttt{z}, \texttt{t} (the delay remaining) and \texttt{p}
 (the priority).
@@ -410,21 +402,7 @@ The priorities vanilla uses, all of which are ported, are: $-1$ for a repeater o
 diode, and for a repeater turning on; $-2$ for a repeater turning off; $-3$ for a repeater whose output feeds another
 diode (Section~\ref{sec:blocks-diodes}); 0 for everything else.
 
-\begin{deviation}{scheduling near unloaded chunks}
-\java{WorldServer.updateBlockTick} accepts a new entry whenever the block's own chunk is loaded. Here the entry is
-dropped if any chunk within 8 blocks of the position is missing (the check vanilla applies only to immediate updates
-during world generation). A liquid, a redstone clock or a falling block right at the edge of the loaded area can
-therefore stop until something updates it again. An entry rescheduled because its chunk unloaded keeps its priority;
-vanilla reschedules it with priority 0.
-\end{deviation}
 
-\begin{deviation}{``tick pending'' means ``scheduled''}
-Repeaters and comparators skip an update when a tick is already pending (\java{isBlockTickPending}). In vanilla that
-checks only the entries taken out of the queue for the \emph{current} tick; here it checks the entries still in the
-queue. In almost every circuit the result is the same, because scheduling a duplicate is a no-op either way. It
-differs when a diode whose tick is due in the current batch is updated by an earlier entry of that batch: vanilla
-ignores the update, while here a second tick is scheduled, which can lengthen a pulse in a contrived circuit.
-\end{deviation}
 
 \subsection{Random ticks}
 \label{sec:blk-randomtick}
@@ -496,6 +474,11 @@ changes make it cheap without changing a result: the 17-block loaded-area test d
 world, so it is made once per column rather than once per block, with opacity and light read from tables; and a
 retry that fails without writing anything records the load identity and write counter of the $5\times5$ chunks
 around it, so that while none of them has changed the identical retry is skipped. It now costs 0.4\,ms a tick.
+The write counter counts only what the retry reads: light writes, and block writes that change a light opacity or
+a light value or create a section. A write of metadata alone does not count --- in a Twilight Forest canopy, where
+leaf random ticks clear \texttt{check\_decay} on a thousand leaves a second, counting every write sent the 25
+chunks around each of them through a full retry that failed exactly as the last one had, 50--170\,ms of the
+server's thread a second while the dimension was loading (Chapter~\ref{ch:performance}).
 
 \subsection{Weather in the tick}
 
@@ -540,18 +523,17 @@ world runs an event at once, as the client does for \java{SPacketBlockAction}.
 
 \subsection{Tile entity ticks}
 
-Tickable tile entities are updated once per tick after the entities (\java{World.updateEntities}): first all furnaces
-(\texttt{tile\_furnaces\_tick}, \src{crafting.c}), then every other ticking tile entity (\texttt{tile\_entities\_tick}),
-found by walking the loaded chunks and their tile entity lists. The kinds that tick are hoppers, brewing stands,
-beacons, spawners, daylight detectors, End gateways, chests and ender chests, shulker boxes and moving pistons.
+Tickable tile entities are updated once per tick after the entities (\java{World.updateEntities},
+\texttt{tile\_entities\_tick}) in the order of \java{World.tickableTileEntities}: the tile entities of a chunk join
+the list when it loads, in the iteration order of the chunk's \java{HashMap} of positions (\java{Chunk.onLoad}), and
+any other tile entity joins at the end when it is made (\java{World.setTileEntity}); a furnace that lights or goes
+out keeps its place, because \java{BlockFurnace.setState} puts the same tile entity back. Each compound carries its
+place as an order key (\src{tileentity.c}). A tile entity removed during the pass is skipped, one made during it first
+ticks in the next pass, and nothing outside the world border ticks. The kinds that tick are furnaces
+(\texttt{tile\_furnace\_update}, \src{crafting.c}), hoppers, brewing stands, beacons, spawners, daylight detectors,
+End gateways, chests and ender chests, shulker boxes and moving pistons. Which of two hoppers, pistons or furnaces
+updates first in a tick is therefore the same as in vanilla.
 
-\begin{deviation}{tile entity update order}
-Vanilla ticks \java{World.tickableTileEntities} in the order the tile entities were loaded or created, with furnaces
-interleaved with the rest. Here furnaces all tick first, and the others tick in chunk-table order and then in each
-chunk's list order. Circuits whose timing depends on which of two hoppers or pistons updates first in a tick may
-behave differently; hopper chains are unaffected, because \java{TileEntityHopper}'s \texttt{tickedGameTime} rule
-exists precisely to make them independent of that order.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Drops and mining values}
@@ -678,11 +660,6 @@ Barrier, structure void & invisible; the barrier has full collision and drops no
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{pumpkins in liquids}
-\java{BlockPumpkin.canPlaceBlockAt} asks whether the \emph{material} at the position is replaceable; the port asks
-the block's \java{isReplaceable}, which is false for water, lava, fire and snow of more than one layer. Pumpkins and
-jack o'lanterns therefore cannot be placed into water or lava here, which blocks building golems under water.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Shaped blocks}
@@ -769,11 +746,6 @@ Cauldron & legs 5/16 high plus four 1/8 walls; filled by water buckets (level 3)
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{cake and cauldron statistics}
-Eating cake does not count \texttt{stat.cakeSlicesEaten}, and the cauldron, flower pot and banner washing statistics
-(\texttt{cauldronFilled}, \texttt{cauldronUsed}, \texttt{armorCleaned}, \texttt{bannerCleaned},
-\texttt{flowerPotted}) are never counted.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Plants}
@@ -1235,7 +1207,8 @@ Note block & instrument from the block below: rock basedrum, sand snare, glass h
   $2^{(n-12)/12}$ for note $n$ (0--24, cycled by right-clicking), volume 3; plays on a rising power edge and when
   left-clicked \\
 TNT & primed when powered (on placement or neighbour change), by flint and steel or a fire charge, by a burning
-  arrow (the shooter becomes the igniter), by fire, or by an explosion \\
+  arrow (the shooter becomes the igniter), or by fire, with the priming sound; by an explosion it is primed silently
+  with a fuse of 10--29 ticks and the explosion's placer as igniter (\java{onExplosionDestroy}) \\
 Observer & a change of the block in front schedules a 2-tick update (priority 0) if none is pending; the tick turns
   it on and schedules another, which turns it off: a 2-tick delay and a 2-tick pulse of strength 15 out of its back \\
 Daylight detector & every 20 ticks: $n = \textit{sky light} - \textit{darkening}$; inverted, $15 - n$; otherwise, for
@@ -1249,15 +1222,9 @@ Hopper & enabled unless powered; points into the block it was placed against, or
 \end{longtable}
 
 \noindent Note blocks keep \texttt{note} (a byte, clamped to 0--24 on every read) and \texttt{powered} (the last
-power state) in their tile entity, and play through a block event whose id is the instrument and parameter the note.
+power state) in their tile entity, and play through a block event whose id is the instrument and parameter the note;
+playing and tuning count \texttt{stat.noteblockPlayed} and \texttt{stat.noteblockTuned}.
 
-\begin{deviation}{TNT priming}
-TNT set off by an explosion is primed with the normal 80-tick fuse and plays the priming sound; vanilla
-(\java{BlockTNT.onExplosionDestroy}) gives it a random fuse of 10--29 ticks and no sound, so chains of TNT go off
-about four times more slowly here. TNT primed by power, fire or flint and steel plays the priming sound twice, and the
-igniter is not remembered by the primed entity, so its explosion damage is not attributed to the player or shooter.
-Note-block statistics (\texttt{stat.noteblockPlayed}, \texttt{stat.noteblockTuned}) are never counted.
-\end{deviation}
 
 \subsection{Command blocks}
 
@@ -1280,23 +1247,19 @@ is not \texttt{auto} evaluates the condition and schedules a tick. The tick
 
 \noindent A conditional block's condition is met when the command block behind it has a positive
 \texttt{SuccessCount}. \java{CommandBlockBaseLogic.trigger} runs a command at most once per game tick
-(\texttt{LastExecution} equal to the world time blocks a second run, unless \texttt{UpdateLastExecution} is false),
-answers the command \texttt{Searge} with \texttt{\#itzlipofutzli}, and otherwise runs the command through the hook
-the command system registers; the sender, the output capture and \texttt{LastOutput} are described in
-Chapter~\ref{ch:commands}, Section~\ref{sec:cmd-blocks}. Opening the editor needs creative mode and a world with
-commands allowed (\java{canUseCommandBlock}).
+(\texttt{LastExecution} equal to the world time blocks a second run; it is read and written only while
+\texttt{UpdateLastExecution} is set, and written only when above 0), answers the command \texttt{Searge} in any case
+with \texttt{\#itzlipofutzli} (success count 1, \texttt{LastExecution} untouched), and otherwise clears
+\texttt{LastOutput} and runs the whole stored command through the hook the command system registers --- nothing runs
+on a dedicated server whose \texttt{enable-command-block} is off. While \texttt{TrackOutput} is set the last message
+becomes \texttt{LastOutput}, a text component \texttt{[HH:mm:ss] } with the message as its sibling; the sender (named
+by \texttt{CustomName}, ``@'' by default) and the \texttt{CommandStats} it applies are described in
+Chapter~\ref{ch:commands}, Section~\ref{sec:cmd-blocks}. A chain command block made without NBT (by
+\texttt{/setblock} or \texttt{/fill}) is ``Always Active'', as \java{createNewTileEntity} makes it; placed from an
+item without \texttt{BlockEntityTag}, a command block takes \texttt{TrackOutput} from the
+\texttt{sendCommandFeedback} rule. Opening the editor needs creative mode and a world with commands allowed
+(\java{canUseCommandBlock}).
 
-\begin{deviation}{command block details}
-A chain command block created without NBT (by \texttt{/setblock} or \texttt{/fill}) is not \texttt{auto} (``Needs
-Redstone''), where vanilla's \java{createNewTileEntity} makes it ``Always Active''; placing it from the item sets
-\texttt{auto} correctly. Commands longer than 511 bytes are truncated (vanilla allows 32\,500 characters).
-\texttt{LastOutput} keeps the previous run's text when a run produces none (vanilla clears it before every run), and
-is stored as a plain text component with the time stamp rather than a translation component. The \texttt{Searge}
-answer is stored even when \texttt{TrackOutput} is off and updates \texttt{LastExecution}; with
-\texttt{UpdateLastExecution} false, \texttt{LastExecution} is written as $-1$ where vanilla leaves it out.
-\texttt{CommandStats} set by \texttt{/stats} are saved but never applied to the scoreboard, and a command block's
-\texttt{CustomName} is not used as the sender's name.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Pistons}
@@ -1366,18 +1329,17 @@ during tick $T$ is therefore placed on the third tile tick, at $T+2$. The saved 
 progress, as vanilla writes \java{lastProgress}.
 
 While it moves, the tile pushes entities (\java{moveCollidedEntities}): the collision boxes of the carried state, swept
-over the step, find the entities in the way, which are moved just clear of it plus 0.01 through
+over the step, find the entities in the way --- all of them, but not spectators, area effect clouds or marker armour
+stands --- which are moved just clear of it plus 0.01 through
 \java{Entity.move} with \java{MoverType.PISTON}, whose per-tick total is clamped to $\pm0.51$ per axis. A moving slime
 block instead sets the velocity of every entity in its path to 1 in the direction of motion. A retracting source
 drags entities standing on the piston back within the base (\java{fixEntityWithinPistonBase}). The moving block's
 collision is the union of the carried shape at the current and previous progress; while retracting, the base's
-extended shape is added. Breaking a moving block drops what it carries.
+extended shape is added. The carried state is the actual state \java{doMove} saw (a fence keeps its arms, stairs their
+shape, for pushing and collision), until a reload reads it back from the metadata. A painting, item frame or leash knot
+in the way is broken rather than moved (\java{EntityHanging.move}). Breaking a moving block drops what it carries. A piston checks the world border as vanilla
+does and pushes nothing out of it.
 
-\begin{deviation}{piston edge cases}
-A piston checks the world border as vanilla does and pushes nothing out of it. Spectators
-and marker armour stands are pushed and launched by slime (vanilla excludes both), and a moving block pushes at most
-128 entities.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Rails}
@@ -1401,16 +1363,12 @@ Powered, activator & powered when the block itself is powered, or when a chain o
   leads, within 8 rails along the track, to one whose block is powered (\java{findPoweredRailSignal}); golden and
   activator rails do not power each other; on a change the block
   below, and above if ascending, is notified. \\
-Detector & powered while an entity is in its box (inset 0.2, top at 0.8), rechecked every 20 ticks; weak power 15,
-  strong power 15 upward; updates comparators. \\
+Detector & powered while a minecart (of any kind) is in its box (inset 0.2, top at 0.8), rechecked every 20 ticks;
+  weak power 15, strong power 15 upward; updates comparators, which read a command block minecart's success count or
+  the fill level of a minecart with an inventory. \\
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{detector rails}
-Vanilla's detector rail reacts only to minecarts, and gives comparators the success count of a command block
-minecart or the fill level of a minecart with an inventory. The port was written before minecarts existed: it is
-powered by any entity --- players, mobs, dropped items --- and its comparator output is always 0.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Tile entities}
@@ -1423,15 +1381,18 @@ A tile entity is not an object here: it is its NBT compound, kept in the chunk's
 Anything the client does not interpret --- tags written by a newer tool, fields of a mod, the command statistics of a
 sign --- therefore survives a load and save untouched. The fields that vanilla keeps only in memory (the lid angle
 and viewer count of chests, a hopper's \texttt{tickedGameTime}, the brewing stand's remembered ingredient, the End
-gateway's teleport cooldown, a shulker box's animation, a moving piston's progress) live in a small position-keyed
-cache in \src{tile\_tick.c}, which is reset when the block at the position changes.
+gateway's teleport cooldown, a shulker box's animation, a moving piston's progress, a beacon's payment) live in a
+small position-keyed cache in \src{tile\_tick.c} --- the beacon's payment in its compound, left out of saves and
+of what clients are sent --- and start again from the constructor's values for a new tile entity at the position: when
+the block changes, and when its chunk is loaded again.
 
 \texttt{tile\_get\_or\_create} is \java{ITileEntityProvider.createNewTileEntity}: it adds a compound with the id and
 the position when the block has a tile entity type. \texttt{world\_set\_state} calls it whenever a block with a tile
 entity is placed, so the tile exists from the start, as in vanilla. When the block id at a position changes,
 \texttt{tile\_on\_block\_changed} removes the tile entity (after the old block's \java{breakBlock} has had a chance
-to drop its inventory). A furnace switching between lit and unlit keeps its tile by copying it across the change, as
-vanilla's \java{BlockFurnace.keepInventory} does.
+to drop its inventory). A furnace switching between lit and unlit keeps its tile entity: as
+\java{BlockFurnace.setState} does, the compound taken before the change is put back after it, with its name,
+contents and place in the tick order.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
 \caption{Tile entity ids, their blocks, and the NBT keys the client reads (all tiles also have \texttt{id},
@@ -1487,9 +1448,12 @@ vanilla's \java{BlockFurnace.keepInventory} does.
 \end{longtable}
 
 \noindent These are the 25 ids \java{TileEntity.register} knows. Placing a block from an item applies the item's
-\texttt{BlockEntityTag} (\java{ItemBlock.setTileEntityNBT}) and, for the containers, enchanting tables, beacons,
-command blocks and banners, copies the item's display name into \texttt{CustomName}; beds, banners and skulls also
-take their colour, base colour, skull type, rotation and owner from the item.
+\texttt{BlockEntityTag} (\java{ItemBlock.setTileEntityNBT}): it is merged into the tile's compound (nested compounds
+merge, $x$, $y$ and $z$ stay) and counts as applied only when that changed something; signs, spawners and command
+blocks take it only from a player who can use commands (\java{onlyOpsCanSetNbt}), and a sign whose tag was applied
+does not open its editor. For the containers, enchanting tables, beacons, command blocks and banners the item's
+display name becomes \texttt{CustomName}; beds, banners and skulls also take their colour, base colour, skull type,
+rotation and owner from the item.
 
 \subsection{Locks, loot tables and comparators}
 
@@ -1498,7 +1462,8 @@ display name of the item in the player's main hand; spectators ignore locks. A r
 \texttt{container.isLocked} with the container's name on the action bar and hears \texttt{block.chest.locked}. A double
 chest is locked if either half is.
 
-\java{TileEntityLockableLoot.fillWithLoot}: a container that still carries \texttt{LootTable} rolls it into its
+\java{TileEntityLockableLoot.fillWithLoot}: a chest, dispenser, dropper, hopper or shulker box that still carries
+\texttt{LootTable} (no other tile entity reads one) rolls it into its
 \texttt{Items} (with \texttt{LootTableSeed} as the seed when non-zero, and the opening player's luck) the first time
 anything looks at its contents --- a player opening it, breaking it, a hopper, a dispenser or dropper, or a comparator
 reading it --- and then drops both tags.
@@ -1509,8 +1474,9 @@ $m_i$ are the count and maximum stack size of each stack; a double chest counts 
 comparator outputs: a jukebox gives the record's index (1--12), a cake $2(7-\textit{bites})$, an End portal frame 15
 with an eye, a cauldron its level, a command block its \texttt{SuccessCount}.
 
-Breaking a container drops its contents (\java{InventoryHelper.dropInventoryItems}: each stack split into pieces of
-10--30 at random offsets of 0.1--0.9, with a small Gaussian velocity) and updates comparators.
+Breaking a container drops its contents slot by slot (\java{InventoryHelper.dropInventoryItems}: each stack split into
+pieces of 10--30 at random offsets of 0.1--0.9, with a small Gaussian velocity, all drawn from InventoryHelper's own
+\java{Random}, never the world's) and updates comparators.
 
 \subsection{Containers and other tile entity blocks}
 
@@ -1562,10 +1528,13 @@ is \java{openInventory} and \java{closeInventory}. Chests and ender chests count
 with the count; a trapped chest also notifies its neighbours and the block below. Their tile tick moves the lid by 0.1
 per tick and plays \texttt{block.chest.open} (or the ender chest's sound) when it starts to open and
 \texttt{block.chest.close} when it passes half-way closing, at volume 0.5 and pitch $0.9 + 0.1r$; in a double chest
-only the half without a partner to its west or north plays them, from the middle of the pair. Shulker boxes play
-their own open and close sounds from \texttt{tile\_container\_use}, animate their lid by 0.1 per tick, and push
-entities out of the space the opening lid sweeps (\java{TileEntityShulkerBox.moveCollidedEntities}), skipping area
-effect clouds.
+only the half without a partner to its west or north plays them, from the middle of the pair. A chest that believes
+it has viewers recounts them every 200 ticks (offset by $x+y+z$): the non-spectator players within 5 blocks whose open
+chest screen shows it, so a viewer who stepped further away stops counting; an ender chest instead repeats its block
+event 1 every 20 ticks. Shulker boxes play their own open and close sounds from \texttt{tile\_container\_use},
+animate their lid by 0.1 per tick, and push entities out of the space the opening lid sweeps
+(\java{TileEntityShulkerBox.moveCollidedEntities}), skipping spectators, area effect clouds and marker armour
+stands.
 
 \subsection{Ticking tile entities}
 
@@ -1582,15 +1551,22 @@ chains of hoppers move one item every 8 ticks regardless of their update order.
 Sided inventories follow \java{ISidedInventory}: a furnace takes fuel from the sides and input from the top and gives
 its output (and an empty bucket in the fuel slot) from below; a brewing stand takes the ingredient from the top and
 bottles and blaze powder from the sides, and gives bottles from below; a shulker box refuses other shulker boxes.
-Chests (double chests as one inventory, even when blocked), dispensers, droppers, hoppers, furnaces, brewing stands
-and shulker boxes are inventories. Inserting into a furnace's empty input slot resets its cook time.
+Chests (double chests as one inventory, even when blocked), dispensers, droppers, hoppers, furnaces, brewing stands,
+shulker boxes and a beacon's payment slot (emeralds, diamonds and gold and iron ingots, any number of them) are
+inventories (\java{getInventoryAtPosition}); where the block has none, a chest or hopper minecart in the block is
+one, picked with the world's random generator when there are several. Inserting into a furnace's empty input slot
+resets its cook time. The stacks are written back to the tile after every change, and \java{markDirty} --- and with
+it the comparator updates --- runs where vanilla runs it: when an item is taken from or put into a chest, dispenser,
+dropper or shulker box (not a hopper), when an item goes into an inventory, and at the end of a transfer, so the
+comparators around a hopper are told in vanilla's order.
 
 \paragraph{Brewing stands.} \java{TileEntityBrewingStand.update}: with no fuel, one blaze powder gives 20 brews. When it
 can brew --- an ingredient that is a reagent (\java{PotionHelper.isReagent}) and a bottle it converts --- and it has
 fuel, it uses one fuel and starts a 400-tick brew, remembering the ingredient. The brew is cancelled if the recipe
 stops being valid or the ingredient changes; at zero, every bottle is converted
 (\java{PotionHelper.doReaction}, with vanilla's mix table), one ingredient is used, a container item (the bottle of
-dragon's breath) is left or dropped, and event 1035 plays.
+dragon's breath) is dropped beside the stand while ingredients remain --- the last one leaves none, since vanilla asks
+the emptied stack for its container --- and event 1035 plays.
 
 \paragraph{Beacons.} Every 80 ticks of world time (\java{updateBeacon}): the beam is complete if every block above up
 to the height limit is stained glass, a stained glass pane, bedrock, or has light opacity below 15. The level is the
@@ -1603,12 +1579,20 @@ with a different secondary, the secondary at amplifier 0.
 \paragraph{Spawners.} \java{MobSpawnerBaseLogic.updateSpawner} with the defaults of the Java class: delay 20 for a new
 spawner, 200--800 between spawns, 4 attempts, at most 6 nearby, activation within 16 blocks of a player, spawn range 4.
 Each attempt places the \texttt{SpawnData} entity at a random position within the range (or at its \texttt{Pos}),
-gives up and resets the timer if at least \texttt{MaxNearbyEntities} of that type are within the range, checks
-\java{getCanSpawnHere} and \java{isNotColliding} for mobs, calls \java{onInitialSpawn} when the data is just an id,
-spawns it with its passengers, and plays event 2004. A successful round resets the delay and picks the next entry of
-\texttt{SpawnPotentials} by weight.
+gives up and resets the timer if at least \texttt{MaxNearbyEntities} entities of its Java class are within the range
+(subclasses count: husks, zombie pigmen and zombie villagers for a zombie spawner, cave spiders for spiders, magma cubes
+for slimes, elder guardians for guardians, mooshrooms for cows), checks \java{getCanSpawnHere} and
+\java{isNotColliding} for mobs, calls \java{onInitialSpawn} when the data is just an id, spawns it and then its
+passengers (read with it, riding before anything is spawned, as \java{readWorldEntityPos} builds them), and plays
+event 2004. A successful round resets the delay and picks the next entry of
+\texttt{SpawnPotentials} by weight --- unless the spawner was never read from NBT (placed or generated in this
+session), whose list of potentials is still empty: it keeps its entity and draws nothing from the world's random,
+and only its saved form lists that entity as the one potential. A spawn egg sets the entity's id in
+\texttt{SpawnData} alone. After a reset that \texttt{SpawnData} is one of the potentials themselves, so the egg changes
+that potential for good; after a load it is a copy of its own, and the next reset picks a potential again --- the
+old mob comes back. What a reset picks is sent to the clients, so the cage shows it.
 
-\paragraph{Furnaces.} \java{TileEntityFurnace.update} (\texttt{tile\_furnaces\_tick}, \src{crafting.c}): the burn
+\paragraph{Furnaces.} \java{TileEntityFurnace.update} (\texttt{tile\_furnace\_update}, \src{crafting.c}): the burn
 time counts down; an idle furnace that can smelt burns a new fuel item (leaving its container, a bucket for lava); the
 cook time counts up to \texttt{CookTimeTotal} (200) and then smelts one item; without fuel the cook time falls by 2 per
 tick. A wet sponge dries in a furnace and fills a bucket in the fuel slot.
@@ -1638,47 +1622,18 @@ carpet & 67 \\
 
 \paragraph{Daylight detectors and End gateways.} A daylight detector recalculates its power every 20 ticks of world
 time (above). An End gateway counts its \texttt{Age}; for the first 200 ticks it shows a spawning beam. When it is not
-cooling down, it teleports the first entity in its block to the \texttt{ExitPortal} --- found, and if necessary
-generated with an island, 1024 blocks out along the line from the origin in the End --- to the highest block near
-the exit, or exactly to it with \texttt{ExactTeleport}, and cools down for 40 ticks; every 2400 ticks it cools down
-anyway, with block event 1. Ender pearls landing in a gateway teleport their thrower through the same code.
+cooling down, it teleports the first entity in its block that is not a spectator to the \texttt{ExitPortal} ---
+found, and if necessary generated with an island, 1024 blocks out along the line from the origin in the End --- to
+the highest block near the exit, or exactly to it with \texttt{ExactTeleport}, and cools down for 40 ticks; every 2400
+ticks it cools down anyway, with block event 1. The entity keeps its motion and fall distance
+(\java{setPositionAndUpdate}); a player is sent the position, and its client stops it as the packet's handler does. Ender pearls landing in a gateway teleport their thrower through the same code.
 
-\begin{deviation}{tile entity details}
-\begin{itemize}[nosep,leftmargin=1.2em]
-  \item \emph{Banner names and picking.} A mined banner keeps its base colour and patterns as in vanilla: like
-        \java{PlayerInteractionManager.tryHarvestBlock}, the tile entity's item is taken before the block is removed
-        and handed to \java{BlockBanner.harvestBlock}; banners that pop off or are blown up keep theirs too. The
-        banner's custom name is not put back on the item, and picking a banner gives its base colour without
-        patterns.
-  \item \emph{Player heads.} A broken player head drops with a copy of its owner as \texttt{SkullOwner}, as vanilla
-        does; but a \texttt{SkullOwner} given as a plain name string
-        is ignored on placement (vanilla builds a profile from it), the legacy \texttt{ExtraType} key is not read,
-        and a head that carries only a name is never completed with skin data, which would need Mojang's profile
-        service.
-  \item \emph{Beacon names.} A beacon keeps the \texttt{CustomName} of the item it was placed from; vanilla does not
-        save it, so its screen says ``Beacon'' again after a reload.
-  \item \emph{Old and foreign data.} Tile entities saved with pre-1.11 ids (\texttt{Chest}, \texttt{Furnace}, \ldots)
-        are not converted, as vanilla's data fixer would convert them: most ticking kinds still tick, but furnaces
-        do not smelt, and comparators and loot tables do not see such containers. A jukebox with only the legacy
-        \texttt{Record} number holds nothing. A \texttt{LootTable} on a furnace, brewing stand or beacon is rolled
-        when it is opened; vanilla ignores it there.
-  \item \emph{Placing with NBT.} \texttt{BlockEntityTag} is merged one level deep (vanilla merges recursively) and is
-        applied for every player, while vanilla applies it to signs, spawners and command blocks only for operators;
-        a sign placed with a tag does not open its editor.
-  \item \emph{Signs.} Only a text component that is a single JSON object is checked for a click event; vanilla also
-        finds it in the first element of an array.
-  \item \emph{Chests.} Vanilla recounts a chest's viewers from the players' open screens every 200 ticks; here the
-        count comes only from screens opening and closing. A shulker box picked with the middle button in creative
-        mode is empty.
-  \item \emph{Hoppers.} Hoppers do not pull from or push into minecarts with chests or hoppers, and do not put
-        payment items into a beacon. A dropper facing a beacon spits the item out instead of doing nothing, and a
-        dropper inserting into an empty hopper does not set the hopper's cooldown.
-  \item \emph{Spawners.} A spawner whose saved NBT has no \texttt{Delay} starts at 20 (vanilla: 0); passengers are
-        placed in NBT order rather than through \java{readWorldEntityPos}; the nearby count matches the exact entity
-        type rather than the Java class and its subclasses.
-  \item \emph{End gateways.} A teleported entity loses its velocity and fall distance; vanilla keeps both (the
-        player's velocity is reset by the position packet in vanilla too).
-\end{itemize}
+\begin{deviation}{player head skins (DESIGN.md exception 1: Mojang's services)}
+In vanilla a player head's skin comes from Mojang's servers: \java{TileEntitySkull.updateGameprofile} completes an
+owner that has only a name through Mojang's profile and session services, and the client downloads the skin texture
+the profile names. SlopCraft contacts neither, so a player head shows the skin vanilla falls back to without them:
+Steve or Alex as \java{DefaultPlayerSkin.getDefaultSkin} picks by the owner's UUID (for an owner with only a name, the
+offline UUID of that name). The owner itself is stored, saved and dropped exactly as in vanilla.
 \end{deviation}
 
 \subsection{Structure blocks}
@@ -1696,19 +1651,19 @@ A rising redstone edge triggers the mode: \texttt{SAVE} saves into the template 
         world folder.
   \item \emph{Load}: copies the template's author and size; from the editor, a template of a different size only
         resizes the block (``prepare''); otherwise it is placed with the block's mirror, rotation, integrity and
-        seed, entities unless ignored.
+        seed (a seed of 0 below full integrity takes the clock, as vanilla's \java{PlacementSettings} does) by the
+        world generator's template code, which is the whole of \java{Template.addBlocksToWorld}: the blocks, then
+        \java{notifyNeighborsRespectDebug} and \java{markDirty} for every template block, then the entities unless
+        ignored. Templates read from files go through the data fixer.
   \item \emph{Detect size}: corner blocks with the same name within 80 blocks horizontally and at any height define
         the box.
-  \item Templates are looked up in the cache, then the world's \texttt{structures} folder, then the game jar.
+  \item Templates are looked up in the cache, then the world's \texttt{structures} folder, then the game jar. The
+        cache is the save's one \java{TemplateManager}, shared by its dimensions and by the world generator
+        (Chapter~\ref{ch:worldgen}): a template saved here is the one later fossils or igloos of that name are built
+        from. A new structure block's tile entity is written with the constructor's values (offset $(0,1,0)$, data
+        mode, \texttt{ignoreEntities}).
 \end{itemize}
 
-\begin{deviation}{structure blocks}
-Loading places the template with the world generation template code, which skips vanilla's final pass of neighbour
-notifications, so redstone and falling blocks in a loaded structure are not updated until something else touches
-them. Templates are not run through the data fixer; a seed of 0 with integrity below 1 uses the clock; one template
-cache is shared by all dimensions. A structure block that was placed and never edited is saved with only its author,
-so a vanilla client reading it sees offset $(0,0,0)$ and \texttt{ignoreEntities} false instead of the defaults.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Dispensers and droppers}
@@ -1721,14 +1676,19 @@ position is the block centre plus 0.7 in the facing direction. The slot is chose
 $\texttt{nextInt}(k) = 0$ for the $k$-th non-empty slot, using the dispenser class's own random generator. No
 non-empty slot plays event 1001 (the failure click). A pending loot table is rolled first.
 
-A dropper puts one item of the chosen stack into the inventory in front (the same inventories as hoppers, entered
-through the face towards the dropper) silently, or, without an inventory, drops it with the default behaviour.
-A dispenser runs the behaviour registered for the item (\java{BlockDispenser.DISPENSE\_BEHAVIOR\_REGISTRY}), then plays
-the behaviour's sound event and event 2000 (smoke in the facing direction).
+A dropper puts one item of the chosen stack into the inventory in front (the same inventories as hoppers, looked up at
+the integer corner of the block in front, so a minecart is found in a box straddling that corner, and entered through
+the face towards the dropper) silently, or, without an inventory, drops it with the default behaviour. An item that
+lands in an empty hopper puts it on its 8-tick cooldown. A dispenser runs the behaviour registered for the item
+(\java{BlockDispenser.DISPENSE\_BEHAVIOR\_REGISTRY}), then plays the behaviour's sound event and event 2000 (smoke in
+the facing direction). The slot generator is one static \java{Random} seeded from the clock.
 
 The default behaviour (\java{BehaviorDefaultDispenseItem}) drops one item at the dispense position, lowered by 0.125
 when facing up or down and by 0.15625 otherwise, with speed $0.2 + 0.1\,\texttt{nextDouble}$ in the facing direction,
-0.2 upwards, and Gaussian noise of $0.0075 \times 6$ on each axis; event 1000.
+0.2 upwards, and Gaussian noise of $0.0075 \times 6$ on each axis, and no pickup delay; event 1000. A behaviour that
+falls back on it (a boat or full bucket that cannot be placed, a minecart without a rail, an empty bucket's filled one
+with no free slot) uses a fresh one whose own dispense plays event 1000 and the smoke as well, so the sound and smoke
+come twice, as in vanilla.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.30\linewidth}>{\raggedright\arraybackslash}p{0.64\linewidth}@{}}
 \caption{Registered dispenser behaviours (\java{Bootstrap.registerDispenserBehaviors}).}\\
@@ -1740,48 +1700,35 @@ when facing up or down and by 0.15625 otherwise, with speed $0.2 + 0.1\,\texttt{
 \textbf{Items} & \textbf{Behaviour} \\
 \midrule
 \endhead
-Arrows, tipped and spectral arrows, eggs, snowballs & launched at velocity 1.1 with inaccuracy 6; event 1002 \\
+Arrows, tipped and spectral arrows, eggs, snowballs & launched at velocity 1.1 with inaccuracy 6 (arrows can be
+  picked up); event 1002 \\
 Bottle o' enchanting, splash and lingering potions & velocity 1.375, inaccuracy 3 \\
-Spawn eggs & spawn the egg's entity in front, 0.2 above the block; the egg is always used \\
+Spawn eggs & spawn the egg's entity in front, 0.2 above the block, as \java{ItemMonsterPlacer.spawnCreature} does:
+  only an id with an egg that is a living entity, with a random yaw, \java{onInitialSpawn} and its living sound, then
+  the stack's name and its \texttt{EntityTag}; the egg is always used \\
 Fireworks & launched from the block in front; event 1004 \\
 Fire charges & a small fireball from 0.3 beyond the dispense position, accelerating along the facing with Gaussian
   noise; event 1018 \\
-Boats & placed 1.125 blocks out, one block higher over water, level over air above water, else dropped \\
+Boats & placed 1.125 blocks out, one block higher over water, level over air above water, facing the dispenser's
+  direction (270\textdegree{} when it faces up or down), else dropped \\
 Water and lava buckets & empty into the block in front (water evaporates in the Nether) and leave a bucket, else
   dropped \\
 Empty bucket & picks up a source block of water or lava in front \\
 Flint and steel & sets fire to air in front (using durability) or primes TNT; otherwise fails \\
 Bone meal & bone meal on the block in front (event 2005); otherwise fails \\
 TNT & primed TNT in front \\
-Skulls, pumpkins & a wither skeleton skull completes a wither, a pumpkin a golem; otherwise equipped on an entity in
-  front, or failure \\
-Shulker boxes & placed in front, facing the dispenser's direction if the block below is air and up otherwise \\
+Skulls, pumpkins & placed only where the base of a wither or golem waits for them
+  (\java{canDispenserPlace}), completing it; otherwise equipped on an entity in front (which then always drops it),
+  or failure \\
+Shulker boxes & placed in front unless an entity that prevents spawning (a mob, player, vehicle, primed TNT, falling
+  block or end crystal --- not an item or arrow) is in the way, facing the dispenser's direction if the block below is
+  air and up otherwise \\
 Armour, elytra, shields & equipped on the first living entity in front that can wear it, else dropped \\
 Minecarts (all six kinds) & placed on a rail in front (slightly above a flat rail, higher on a slope, or one block
   lower over a rail below), else dropped \\
 \bottomrule
 \end{longtable}
 
-\begin{deviation}{dispensers}
-\begin{itemize}[nosep,leftmargin=1.2em]
-  \item Items dropped by a dispenser or dropper have the 10-tick pickup delay of block drops; vanilla leaves it at 0,
-        so a player standing in front picks them up at once. Saves store \texttt{PickupDelay} 10.
-  \item Dispensed arrows cannot be picked up; vanilla sets their pickup status to allowed.
-  \item A wither skeleton skull is placed into any air block in front (with enough height and a non-peaceful
-        difficulty) without checking the wither's base pattern first; a pumpkin is placed, the golem attempted, and
-        the pumpkin removed again if no golem formed, which sends neighbour and observer updates vanilla does not.
-  \item An entity equipped by a dispenser drops the item with its normal chance rather than always.
-  \item Spawn eggs with extra NBT spawn without \java{onInitialSpawn} (no random equipment, baby or jockey rolls),
-        and any entity id in the egg is spawned.
-  \item A shulker box is not placed if any entity (an item, an arrow) is in the way; vanilla only counts entities
-        that prevent spawning.
-  \item Fallbacks to the default behaviour inside another behaviour (a boat, bucket or minecart that cannot be
-        placed) play the dispense sound and smoke once; vanilla plays them twice. A boat dispensed up or down gets a
-        yaw of $-90^\circ$ rather than $270^\circ$.
-  \item The slot generator is seeded with a fixed value at start-up, where vanilla's is seeded from the clock, so the
-        sequence of slot choices repeats from one session to the next.
-\end{itemize}
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Block patterns}
@@ -1793,7 +1740,8 @@ blocks beyond it, and every pair of \emph{forwards} and \emph{up} directions tha
 \java{EnumFacing} order; the first match wins. A cell position is \java{translateOffset}: the corner moved down the
 \emph{up} axis by the row, along \emph{forwards}~$\times$~\emph{up} by the column, and along \emph{forwards} by the
 layer. The cell predicates are the block (\java{BlockMatcher}), air (\java{BlockMaterialMatcher}), and ``a pumpkin or
-jack o'lantern'' or ``a wither skeleton skull'' (checked on the skull's tile entity).
+jack o'lantern'' or ``a wither skeleton skull'' (checked on the skull's tile entity); a cell whose chunk is not loaded,
+or that lies outside heights 0--255, matches none of them, only ``anything''.
 
 \begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.16\linewidth}>{\raggedright\arraybackslash}p{0.14\linewidth}>{\raggedright\arraybackslash}p{0.62\linewidth}@{}}
 \toprule
@@ -1814,20 +1762,15 @@ Wither & \texttt{\textasciicircum\textasciicircum\textasciicircum}, \texttt{\#\#
 \bottomrule
 \end{longtable}
 
-\noindent (\texttt{\textasciicircum} is the head, \texttt{\#} the body block, \texttt{\textasciitilde} air.) After a
-golem or wither is built, neighbours of every cleared cell are notified. The End portal ring is the fourth pattern,
+\noindent (\texttt{\textasciicircum} is the head, \texttt{\#} the body block, \texttt{\textasciitilde} air.) The golems
+and the wither are constructed and placed directly (\java{setLocationAndAngles}), with no random yaw and no
+\java{onInitialSpawn}. After a golem or wither is built, neighbours of every cleared cell are notified. The End portal ring is the fourth pattern,
 \texttt{?vvv?}, \texttt{>???<} three times, \texttt{?\textasciicircum\textasciicircum\textasciicircum?}, where
 \texttt{v}, \texttt{\textasciicircum}, \texttt{>} and \texttt{<} are frames with an eye facing north, south, west and
 east and \texttt{?} is anything; the facings are absolute, so the only horizontal fit of a ring is the one whose frames
 all face its centre. The candidate corners are visited in \java{BlockPos.getAllInBox} order ($x$ fastest, then $y$,
 then $z$) and the orientations in \java{EnumFacing} order, as in vanilla.
 
-\begin{deviation}{pattern matching}
-Cells in unloaded chunks read as air; vanilla treats them as not matching. Golems and
-the wither are created through the general summoning path, which gives them a random head yaw and calls
-\java{onInitialSpawn} (vanilla sets both angles to 0 and does not), so they can get the random follow-range bonus or
-be left-handed in their NBT.
-\end{deviation}
 
 %% ---------------------------------------------------------------------------------------------------------------
 \section{Sound types}
@@ -1870,7 +1813,9 @@ slime & slime & 1.0 & 1.0 \\
         blocks, losing 0.225 per step plus $(R/5 + 0.3)\cdot 0.3$ in every non-air block, where $R$ is the stored
         resistance. A block is affected while the intensity is still positive after its own subtraction.
   \item An exploding entity can change the resistance. A blue (invulnerable) wither skull caps it at 0.8 for every
-        block the wither may destroy (\java{EntityWitherSkull.getExplosionResistance}).
+        block the wither may destroy (\java{EntityWitherSkull.getExplosionResistance}); an ignited TNT minecart gives a
+        rail, and the block under a rail, resistance 0 and destroys neither
+        (\java{EntityMinecartTNT.canExplosionDestroyBlock}).
   \item The affected positions are collected into a set and visited in the iteration order of Java's
         \java{HashSet} of \java{BlockPos} --- bucket order of \java{Vec3i.hashCode} spread and masked by the table
         size, insertion order within a bucket --- so the drops consume the world's random numbers exactly as in
@@ -1884,16 +1829,9 @@ slime & slime & 1.0 & 1.0 \\
         shulker boxes, jukeboxes and flower pots drop their contents from \java{breakBlock} here), and TNT is
         replaced by a primed TNT entity with a short fuse (\java{BlockTNT.onExplosionDestroy}).
   \item If the explosion causes fire, every affected position that is now air, above a full block, becomes fire with
-        chance $1/3$.
+        chance $1/3$, drawn from the explosion's own \java{Random} (seeded from the clock, not the world's).
 \end{enumerate}
 
-\begin{deviation}{explosion fire and TNT minecarts}
-The fire positions are drawn from a generator seeded with one draw from the world's random source, where vanilla uses an
-unseeded \java{java.util.Random}; nothing observable depends on it. An ignited TNT minecart does not protect rails:
-vanilla gives a rail, and any block under a rail, resistance 0 and refuses to destroy it
-(\java{EntityMinecartTNT.canExplosionDestroyBlock}), so the track under an exploding minecart survives; here it is
-destroyed like any other block.
-\end{deviation}
 
 \endgroup
 

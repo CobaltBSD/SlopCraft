@@ -34,6 +34,16 @@ public class PlayerInteractionManager {
         return slopcraft.forge.Sim.harvest(player, pos);
     }
 
+    /** Forge's: the player's reach attribute (EntityPlayer.REACH_DISTANCE, 5 unless a mod changes it) */
+    public double getBlockReachDistance() {
+        net.minecraft.entity.ai.attributes.IAttributeInstance a = player == null ? null : player.getEntityAttribute(net.minecraft.entity.player.EntityPlayer.REACH_DISTANCE);
+        return a == null ? 5.0D : a.getAttributeValue();
+    }
+    public void setBlockReachDistance(double distance) {
+        net.minecraft.entity.ai.attributes.IAttributeInstance a = player == null ? null : player.getEntityAttribute(net.minecraft.entity.player.EntityPlayer.REACH_DISTANCE);
+        if (a != null) a.setBaseValue(distance);
+    }
+
     /** the engine keeps the player's world; a mod's own dimension change tells this one too */
     public void setWorld(net.minecraft.world.WorldServer serverWorld) { this.world = serverWorld; }
 }

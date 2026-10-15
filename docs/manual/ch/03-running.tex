@@ -27,6 +27,9 @@ separate from real saves.
 \flag{--exec "/command"}     & run a command after the world loads (repeatable) \\
 \flag{--no-server-thread}    & tick the integrated server from the frame loop instead of on a thread of its own, which is the default (\S\ref{sec:no-server-thread}). Single player always runs through the integrated server either way; this only moves its clock. Also \texttt{SC\_SERVER\_THREAD=0} \\
 \flag{--look YAW PITCH}      & set the initial view direction \\
+\flag{--ultrafps}            & UltraFPS mode: trade fidelity for frame rate and memory, with the settings on Video
+  Settings' ``UltraFPS Settings'' screen and in \texttt{<gamedir>/ultrafps.txt}; worlds, servers and the simulation
+  stay vanilla, and the Forge layer does not run (Chapter~\ref{ch:ultrafps}) \\
 \flag{--width N --height N}  & window size (default $854 \times 480$) \\
 \flag{--tty-mode MODE}       & terminal build only: colour --- \texttt{auto}, \texttt{truecolor}, \texttt{256} or \texttt{ascii} \\
 \flag{--tty-size COLSxROWS}  & terminal build only: draw on that many cells instead of asking the terminal \\
@@ -239,16 +242,68 @@ already redirected it.
 
 \subsection{Input}
 
-The terminal goes into raw mode and stdin is parsed as VT sequences: the printable characters, the control
-characters as \texttt{Ctrl}+letter, the arrow, navigation and function keys with their xterm modifier parameter,
-and SGR~1006 mouse reports under any-motion tracking, so looking around and clicking work. A terminal sends no
-key-up event, so a key is released after 220~ms without another report of it and auto-repeat keeps a held key
-down; while the pointer is grabbed the arrow keys also turn the view, by four cells' worth of logical pixels a
+The terminal goes into raw mode and stdin is parsed as VT sequences: the printable characters (UTF-8 included),
+the control characters as \texttt{Ctrl}+letter, the arrow, navigation and function keys with their xterm modifier
+parameter, SGR~1006 mouse reports under any-motion tracking, so looking around and clicking work, and focus
+reports. While the pointer is grabbed the arrow keys also turn the view, by four cells' worth of logical pixels a
 press, because whole-cell mouse motion is coarse to aim with. On Windows the console input records are read
 instead, which carry key-up and the real modifier state, so the keyboard there behaves as it does in the windowed
 build --- except over a pseudo-terminal, where there is no console to hold a record and the same VT parser reads
-the bytes coming up the pipe. The terminal is restored --- alternate
-screen, cursor, auto-wrap, mouse reporting, \texttt{termios} or the console modes --- at exit, on
+the bytes coming up the pipe.
+
+What an ordinary terminal does not send is a key release: a key is reported when it goes down and on every
+auto-repeat, the repeat applies only to the last key pressed, and nothing says when a key comes up. Walking needs
+``W is down'', walking and jumping needs two keys down at once, and creative flight is a double tap of jump --- a
+release and a second press within seven ticks. So the front end takes its key releases from the best of three
+sources, chosen at start-up and logged in \src{slopcraft-tty.log} as \texttt{platform: keyboard: \ldots}:
+
+\begin{description}[nosep]
+  \item[kitty] The kitty keyboard protocol, in kitty, foot, WezTerm (with \texttt{enable\_kitty\_keyboard}),
+        Ghostty and Alacritty~0.13 and later. Every key, the modifiers included, is reported with a press, repeat
+        or release event, so the keyboard behaves exactly as in the windowed build. The log line reads
+        \texttt{kitty keyboard protocol (flags 31)}.
+  \item[x11] An X terminal that does not speak it --- xterm, urxvt, st --- when \texttt{DISPLAY} and
+        \texttt{WINDOWID} are set: \texttt{libX11} is loaded at run time (the binary does not link it, and runs
+        without X) and the X server's key state is read every frame while the terminal's window has the focus;
+        every key is up when it does not. The terminal still supplies the typed text and the mouse buttons. The
+        log line names the library, the display and the window. On OpenBSD the connection is made before the sandbox is
+        locked, and the shared pledge and unveil lists already admit it (\S\ref{sec:sandbox}).
+  \item[timing] Neither --- the Linux console, a terminal over \texttt{ssh}, \texttt{tmux}, xterm without
+        \texttt{WINDOWID}. Releases are inferred from the auto-repeat, whose delay and rate are measured as you
+        play (X's 660~ms and 25 a second are assumed until then; the log line records each measurement): a key is
+        held until its next report is due and released when that report does not arrive, so a tap holds a key for
+        the repeat delay. A second report too early to be an auto-repeat is a fresh press, which makes double-tap
+        flight and sprint work. A key that was auto-repeating when another key was pressed stays down for as long
+        as the new key does, so holding W and then Space walks and jumps; but the terminal never resumes repeating
+        W, so once Space comes up W does too, and has to be pressed again. This is a best guess, not a keyboard.
+\end{description}
+
+\noindent \texttt{SC\_TTY\_INPUT=kitty}, \texttt{x11} or \texttt{timing} restricts the choice to that source (with
+timing as the fallback), for a terminal that misreports itself. Whichever source is used, a key's changes reach the
+game at most once every 55~ms, a little over a tick, so that a release and a fresh press read in the same frame
+are still seen as two presses.
+
+A terminal reports the pointer only while it is over the terminal's window, so mouse look would stop dead at the
+window's edge. The front end gets past it in one of two ways, logged as \texttt{platform: pointer: \ldots}:
+
+\begin{description}[nosep]
+  \item[X11] With \texttt{DISPLAY} and \texttt{WINDOWID} set and \texttt{libX11} loadable --- whichever keyboard
+        source was chosen --- the pointer is read with \texttt{XQueryPointer} while it is grabbed and the terminal
+        has the focus, and put back in the middle of the terminal's window with \texttt{XWarpPointer}, as the
+        windowed X11 client does; the motion is in X pixels, so the mouse sensitivity feels the same as there. It
+        is taken only from inside the window and let go when the focus leaves. The terminal's own motion reports
+        are ignored while this runs; its button reports still click. The pointer stays visible, since its shape
+        belongs to the terminal's window.
+  \item[edges] Otherwise --- the Linux console, \texttt{ssh}, \texttt{tmux}, Windows --- while the last report put
+        the pointer in the outermost cells of the window (one cell, or a fortieth of the width or height on a
+        large terminal), the view keeps turning that way at half the picture's width a second. A terminal stops
+        reporting once the pointer leaves it, so pushing the pointer against or past an edge keeps turning until
+        it comes back. A grab does not turn until the pointer has moved since it began, so closing the inventory
+        with the pointer on an edge does not spin the view.
+\end{description}
+
+\noindent The terminal is restored --- the kitty keyboard flags, alternate screen, cursor,
+auto-wrap, mouse and focus reporting, \texttt{termios} or the console modes --- at exit, on
 \texttt{SIGINT}/\texttt{SIGTERM}/\texttt{SIGHUP} and on a crash.
 
 \subsection{What it draws, and what it does not}
@@ -504,6 +559,12 @@ The same Mesa is what \texttt{make tty} links when it takes the EGL path, and th
 \texttt{SC\_NO\_LIGHTMAP\_TEX=1} & apply the lightmap on the CPU instead of on texture unit~1 \\
 \texttt{SC\_NO\_MULTIDRAW=1} & do not resolve \texttt{glMultiDrawArrays} \\
 \texttt{SC\_BATCHER\_\allowbreak{}NORMAL\_\allowbreak{}PRIORITY=1} & Windows: leave the chunk batcher threads at normal thread priority (elsewhere the pool is already left at the default priority) \\
+\texttt{SC\_ASSET\_WORKERS=N} & the threads that read and decode the model loader's default resources ahead of it
+                               (default one fewer than the cores, at most four; \texttt{0} off, \S\ref{sec:perf-threads}) \\
+\texttt{SC\_SAVE\_WORKERS=N} & the threads that compress queued chunk saves ahead of the chunk writer (default one
+                               fewer than the cores, at most four; \texttt{0}: the writer alone) \\
+\texttt{SC\_NET\_WRITER=0}   & the server frames and compresses what it sends on its own thread instead of on a
+                               writer thread per remote connection \\
 \texttt{SC\_FAST\_CLOUDS=1}  & draw the flat fast clouds even with the clouds option on Fancy \\
 \texttt{SC\_PARTICLE\_DEMO=1}& spawn a row of particle types in front of the camera, for visual checks \\
 \texttt{SC\_EGRID\_CHECK=1}  & check every entity range query against the linear scan it replaced \\
@@ -522,7 +583,8 @@ The same Mesa is what \texttt{make tty} links when it takes the EGL path, and th
 \texttt{SC\_BATCHER\_NORMAL\_PRIORITY} exist to compare a path against the one it replaced; none of them is meant
 for play. Most are tested only for being set, so any value --- \texttt{1}, \texttt{0} or the empty string ---
 turns them on; the exceptions are \texttt{SC\_FRAMELOG} and \texttt{SC\_PROFDUMP}, whose values are read as a
-level and an interval, \texttt{SC\_DRAWBATCH} and \texttt{SC\_FONTBATCH}, where \texttt{0} means off and anything
+level and an interval, \texttt{SC\_ASSET\_WORKERS} and \texttt{SC\_SAVE\_WORKERS}, which are counts,
+\texttt{SC\_NET\_WRITER}, which only \texttt{0} turns off, \texttt{SC\_DRAWBATCH} and \texttt{SC\_FONTBATCH}, where \texttt{0} means off and anything
 else on, \texttt{SC\_CONVERT\_SHOT}, whose value is a path, and \texttt{SC\_NO\_UNVEIL}, where \texttt{0} and the
 empty string mean what they say and leave \texttt{unveil} on.
 \flag{--help} does not list them: it points at the manual page \src{docs/slopcraft.6}, which carries the same
@@ -570,6 +632,8 @@ was produced this way.
 \texttt{stall}               & seconds to block the client's thread for, as a long frame would (the server's thread
   runs on) \\
 \texttt{shot}                & a PNG path \\
+\texttt{mem}                 & a label: log the process's resident, peak and committed memory, and what the section
+  meshes hold on the CPU and in the region buffers (Chapter~\ref{ch:ultrafps}) \\
 \texttt{quit}                & --- \\
 \bottomrule
 \end{longtable}
@@ -604,4 +668,6 @@ frame number lands at a different world state on a faster or slower machine; pin
 
 \begin{deviation}{scripting}
 The scripting harness has no counterpart in the Java client.
+Allowed under DESIGN.md's fourth exception: a testing aid that a player who does not pass \flag{--script} never
+meets.
 \end{deviation}

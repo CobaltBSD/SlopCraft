@@ -111,6 +111,9 @@ public class Scoreboard {
     private Map<String, ScorePlayerTeam> sc_teamsRead;
     private long sc_teamsAt;
 
+    /** the teams are read again when next asked (a command the layer ran may have changed them) */
+    public synchronized void sc_invalidate() { sc_teamsRead = null; }
+
     private synchronized Map<String, ScorePlayerTeam> sc_readTeams() {
         long t = System.nanoTime();
         if (sc_teamsRead != null && t - sc_teamsAt < 25_000_000L) return sc_teamsRead;

@@ -91,4 +91,15 @@ public class FontRenderer implements net.minecraft.client.resources.IResourceMan
     }
 
     protected void bindTexture(ResourceLocation location) { net.minecraft.client.Minecraft.getMinecraft().getTextureManager().bindTexture(location); }
+
+    /** [fgmisc] vanilla's: a glyph of the unicode pages at posX, posY, in the colour of the GL state renderStringAtPos set, and its
+     *  advance - drawn by the engine's font (its unicode pages are the same textures), the advance its width */
+    protected float renderUnicodeChar(char ch, boolean italic) {
+        if (ch == ' ') return 4.0F;
+        String s = (italic ? "\u00a7o" : "") + ch;
+        int color = 0xFFFFFFFF;
+        if (GuiOps.recording()) GuiOps.text(s, posX, posY, color, false);
+        else slopcraft.forge.client.Draw.text(s, posX, posY, color, false);
+        return (float) getCharWidth(ch);
+    }
 }

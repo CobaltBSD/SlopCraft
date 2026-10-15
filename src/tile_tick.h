@@ -1,21 +1,47 @@
 /* tile_tick.h - ticking tile entities (ITickable TileEntity.update for the integrated server) that live as NBT in
  * Chunk.tile_entities_nbt: TileEntityBrewingStand, TileEntityHopper, TileEntityBeacon, TileEntityMobSpawner
- * (MobSpawnerBaseLogic), TileEntityDaylightDetector and TileEntityEndGateway counters. Furnaces are ticked by
- * tile_furnaces_tick (crafting.c). Implemented in tile_tick.c. */
+ * (MobSpawnerBaseLogic), TileEntityDaylightDetector and TileEntityEndGateway counters, and furnaces
+ * through tile_furnace_update (crafting.c). Implemented in tile_tick.c. */
 #ifndef SC_TILE_TICK_H
 #define SC_TILE_TICK_H
 
 #include "world.h"
 #include "item.h"
 
-/* Call once per world tick (after tile_furnaces_tick). No-op for remote worlds. */
+/* [adv] MobSpawnerBaseLogic's link between potentialSpawns and spawnData, which a mob spawner's compound keeps in
+ * its list_type field (unused by a TAG_COMPOUND, never saved): see tile_tick.c. A compound read from NBT starts at
+ * SPAWNER_READ; a new or generated spawner is SPAWNER_NEW (tile_spawner_mark_new, tileentity.c), and a readFromNBT of
+ * the live tile entity (/blockdata, BlockEntityTag) puts it back to SPAWNER_READ (tile_spawner_mark_read). */
+enum { SPAWNER_READ = 0, SPAWNER_NEW = 1, SPAWNER_OWN = 2, SPAWNER_ENTRY = 3 /* + the entry's index */ };
+void tile_spawner_mark_new(Nbt *t);
+void tile_spawner_mark_read(Nbt *t);
+/* MobSpawnerBaseLogic.setEntityId on the spawner tile at x,y,z (rl: the ResourceLocation) */
+void tile_spawner_set_entity_id(World *w, int x, int y, int z, const char *rl);
+
+/* Call once per world tick: World.updateEntities' tile entity pass. No-op for remote worlds. */
 void tile_entities_tick(World *w);
+void tile_entities_tick_client(World *w);   /* a WorldClient's tickable tiles: pistons, shulker boxes (misc sweep) */
+
+/* World.tickableTileEntities order (tileentity.c): tile_order_assign puts the compound t of the tile at x,y,z last,
+ * tile_order_key is its place (0: none yet, or the compound was handed out for another position),
+ * tile_order_chunk_loaded orders a chunk's tiles as Chunk.onLoad adds them, and tile_put_back is World.setTileEntity
+ * of a tile entity that was taken out (BlockFurnace.setState); it takes ownership of t. */
+void     tile_order_assign(World *w, Nbt *t, int x, int y, int z);
+uint32_t tile_order_key(const Nbt *t, int x, int y, int z);
+void     tile_order_chunk_loaded(World *w, Chunk *c);
+void     tile_spawners_chunk_read(World *w, Chunk *c);   /* TileEntity.create's readFromNBT of a loaded chunk's spawners */
+void     tile_put_back(World *w, int x, int y, int z, Nbt *t);
 
 /* A mod's tile entity with items (mods.h ModTileProvider.item_*), as a hopper reaches it: Forge's
  * VanillaInventoryCodeHooks over the tile entity's IItemHandler. mods_tiles.c sets these while a provider exists
  * (NULL otherwise). side is the Facing it is reached from; slots is -1 where there is no such inventory; insert
  * leaves in *stack what it did not take; extract puts what it took (or would take) in *out. */
 extern int  (*g_mods_tile_item_slots_hook)(World *w, int x, int y, int z, int side);
+/* A mod's tile entity in World.tickableTileEntities with vanilla's (mods_tiles.c; NULL without one): record says
+ * whether a TileEntities compound is a mod front end's tile that ticks per tile, tick_at ticks the one at x,y,z
+ * (ITickable.update, if it is still on its world's tickable list) */
+extern int  (*g_mods_tile_record_hook)(World *w, const Nbt *record);
+extern void (*g_mods_tile_tick_at_hook)(World *w, int x, int y, int z);
 extern void (*g_mods_tile_item_insert_hook)(World *w, int x, int y, int z, int side, ItemStack *stack, int simulate);
 extern void (*g_mods_tile_item_extract_hook)(World *w, int x, int y, int z, int side, int slot, int amount, int simulate,
                                              ItemStack *out);

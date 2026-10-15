@@ -7,23 +7,20 @@
  *   net.minecraft.world.gen.feature.WorldGenSpikes      (pillar crystals; the pillars themselves come from
  *                                                        gen_end.c's BiomeEndDecorator port)
  *
- * Deviations from the Java, all of them forced by what this client models:
- *  - EntityDragon is a single entity: MultiPartEntityPart positions/sizes are tracked in DragonData and used for
- *    the wing/head/neck hit boxes and the block breaking, but a player's attack always lands on "not the head"
- *    (EntityDragon.attackEntityFromPart with dragonPartHead == false), as the pre-existing code already did.
- *  - The boss bar is derived from the live dragon entity by mobs_hostile2.c (entity_boss_bar), so BossInfoServer
- *    only survives here as the "is a player watching the fight" test that gates DragonFightManager.tick().
- *  - hasDragonBeenKilled()/findExitPortal() look for END_PORTAL / the bedrock podium directly in the blocks around
- *    (0, *, 0) instead of walking TileEntityEndPortal tile entities and BlockPattern.
- *  - EntityEnderCrystal beam targets are set through entity_set_int("end_crystal.beam_*"), which mobs_misc.c does
- *    not implement yet; the respawn beams are therefore invisible until it does (see the report).
- *  - Crystal destruction is normally reported by dragon_fight_on_crystal_destroyed(); because mobs_misc.c does not
- *    call it yet, the manager also notices vanished crystals itself once per tick.
+ * The dragon's eight MultiPartEntityParts are entities of their own (DragonData.part_ent, ids after the dragon's),
+ * found by id and by the entity-excluding box queries (entity.c), so a hit lands on a part and attackEntityFromPart
+ * tells the head from the rest. The boss bar is derived from the live dragon by mobs_hostile2.c (entity_boss_bar);
+ * BossInfoServer's player set survives here as the players the fight ticks for (and SUMMONED_ENTITY goes to).
+ * EntityEnderCrystal reports its destruction through dragon_fight_on_crystal_destroyed and ItemEndCrystal asks for a
+ * respawn through dragon_fight_try_respawn (mobs_misc.c).
  */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's LivingDestroyBlockEvent (mods agent) */
 #include "dragon_fight.h"
 #include "gen.h"
+#include "advancements.h"   /* CriteriaTriggers.SUMMONED_ENTITY */
 #include <math.h>
+#include <string.h>
 
 #ifdef __clang__
 #pragma STDC FP_CONTRACT OFF
@@ -71,7 +68,12 @@ static Entity *nearest_attackable_player(World *w, double x, double y, double z,
 }
 
 static int is_crystal_filter(Entity *o, void *ctx) { (void)ctx; return !o->isDead && entity_is_type(o, "ender_crystal"); }
-static int is_living_filter(Entity *o, void *ctx) { (void)ctx; return entity_is_living(o) && entity_is_alive(o); }
+/* getEntitiesWithinAABBExcludingEntity's NOT_SPECTATING, then the instanceof EntityLivingBase of the loops */
+static int is_living_filter(Entity *o, void *ctx) {
+    (void)ctx;
+    if (o->kind == ENT_PLAYER && o->player && o->player->game_type == 3) return 0;
+    return entity_is_living(o) || o->kind == ENT_PLAYER;
+}
 
 /* ================================================================== WorldGenEndPodium */
 void end_podium_generate(World *w, int x, int y, int z, int active) {
@@ -199,8 +201,7 @@ typedef struct DFight {
     int respawn_state, respawn_ticks;
     int crystal_ids[8], crystal_count, has_crystals;
     int has_players;
-    int tracked[64], tracked_count, tracked_valid;
-    int respawn_check;
+    int boss_players[64], boss_player_count;   /* BossInfoServer.getPlayers: the ids updatePlayers found */
 } DFight;
 
 static DFight *g_fight;
@@ -228,7 +229,8 @@ static Nbt *level_dragon_fight(World *w, int create) {
  * closed on every visit, so the flag has to be remembered for the save instead: otherwise the scan re-runs each time
  * the player re-enters, and its legacy branch ("a dragon is alive but there is no exit portal yet") sets that live
  * dragon dead and creates a fresh full-health one on every trip. Cleared by dragon_fight_free(NULL), which
- * game_leave_world calls - a reload really is a new server and does re-scan, as in vanilla. */
+ * server_stop calls once every world is closed - a reload really is a new server and does re-scan, as in vanilla,
+ * and so does a new world that took a deleted one's folder name. */
 static char g_legacy_scanned[1024];
 static int g_legacy_scanned_set;
 
@@ -360,33 +362,109 @@ static void fight_load_chunks(DFight *f) {
         for (int j = -8; j <= 8; j++) world_get_chunk(f->w, i, j);
 }
 
-/* hasDragonBeenKilled(): vanilla looks for a TileEntityEndPortal in chunks -8..8; the exit portal is always at
- * (0, *, 0), so the END_PORTAL blocks around the podium are an equivalent and much cheaper test. */
+/* hasDragonBeenKilled(): any TileEntityEndPortal in the chunks -8..8 around the origin */
 static int has_dragon_been_killed(DFight *f) {
-    for (int x = END_PODIUM_X - 4; x <= END_PODIUM_X + 4; x++)
-        for (int z = END_PODIUM_Z - 4; z <= END_PODIUM_Z + 4; z++)
-            for (int y = 0; y < 256; y++)
-                if (block_id_at(f->w, x, y, z) == ID_END_PORTAL) return 1;
+    for (int i = -8; i <= 8; i++)
+        for (int j = -8; j <= 8; j++) {
+            Chunk *c = world_get_chunk(f->w, i, j);
+            const Nbt *l = c ? c->tile_entities_nbt : NULL;
+            for (int k = 0; l && k < l->count; k++)
+                if (!strcmp(nbt_string(l->children[k], "id", ""), "minecraft:end_portal")) return 1;
+        }
     return 0;
 }
 
-/* findExitPortal(): the podium's 4-tall bedrock pillar with the bedrock ring around its base. */
-static int find_exit_portal(DFight *f) {
+/* DragonFightManager.portalPattern (FactoryBlockPattern): five aisles (the finger direction) of seven rows (thumb) of
+ * seven columns (palm) - the 3-tall pillar, the ring layer with the pillar's foot in the middle, the base disk;
+ * '#' is bedrock, ' ' anything */
+static const char *const EXIT_PORTAL_AISLES[5][7] = {
+    {"       ", "       ", "       ", "   #   ", "       ", "       ", "       "},
+    {"       ", "       ", "       ", "   #   ", "       ", "       ", "       "},
+    {"       ", "       ", "       ", "   #   ", "       ", "       ", "       "},
+    {"  ###  ", " #   # ", "#     #", "#  #  #", "#     #", " #   # ", "  ###  "},
+    {"       ", "  ###  ", " ##### ", " ##### ", " ##### ", "  ###  ", "       "},
+};
+typedef struct { int x, y, z, finger, thumb; } PortalMatch;   /* BlockPattern.PatternHelper */
+
+/* BlockPattern.translateOffset(frontTopLeft, finger, thumb, palm, thumbOffset, fingerOffset) */
+static void portal_translate(const PortalMatch *m, int palm, int thumb, int finger, int out[3]) {
+    int f[3] = {FACE_DX[m->finger], FACE_DY[m->finger], FACE_DZ[m->finger]};
+    int t[3] = {FACE_DX[m->thumb], FACE_DY[m->thumb], FACE_DZ[m->thumb]};
+    int c[3] = {f[1] * t[2] - f[2] * t[1], f[2] * t[0] - f[0] * t[2], f[0] * t[1] - f[1] * t[0]};   /* crossProduct */
+    int base[3] = {m->x, m->y, m->z};
+    for (int i = 0; i < 3; i++) out[i] = base[i] + t[i] * -thumb + c[i] * palm + f[i] * finger;
+}
+
+/* BlockPattern.checkPatternAt */
+static int portal_check_at(World *w, const PortalMatch *m) {
+    for (int i = 0; i < 7; i++)
+        for (int j = 0; j < 7; j++)
+            for (int k = 0; k < 5; k++) {
+                if (EXIT_PORTAL_AISLES[k][j][i] != '#') continue;
+                int p[3];
+                portal_translate(m, i, j, k, p);
+                if (block_id_at(w, p[0], p[1], p[2]) != ID_BEDROCK) return 0;
+            }
+    return 1;
+}
+
+/* BlockPattern.match(world, pos): every corner in pos .. pos + 6 (x fastest, then y, then z), every finger and every
+ * thumb not on the finger's axis, in EnumFacing order */
+static int portal_match(World *w, int x, int y, int z, PortalMatch *out) {
+    for (int dz = 0; dz < 7; dz++)
+        for (int dy = 0; dy < 7; dy++)
+            for (int dx = 0; dx < 7; dx++)
+                for (int fi = 0; fi < 6; fi++)
+                    for (int th = 0; th < 6; th++) {
+                        if (th == fi || th == (int)FACE_OPPOSITE[fi]) continue;
+                        PortalMatch m = {x + dx, y + dy, z + dz, fi, th};
+                        if (!portal_check_at(w, &m)) continue;
+                        *out = m;
+                        return 1;
+                    }
+    return 0;
+}
+
+/* findExitPortal(): the pattern around any TileEntityEndPortal in chunks -8..8 (the first one that matches), else down
+ * the column at the podium location from the height map; the first match becomes exitPortalLocation (its 3, 3, 3
+ * cell: the foot of the pillar) when there is none yet - from a tile entity only when that is at x = z = 0 */
+static int find_exit_portal_pattern(DFight *f, PortalMatch *out) {
     World *w = f->w;
-    int top = world_get_height(w, END_PODIUM_X, END_PODIUM_Z);
-    if (top > 250) top = 250;
-    for (int y = top; y >= 0; y--) {
-        if (block_id_at(w, END_PODIUM_X, y, END_PODIUM_Z) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X, y + 1, END_PODIUM_Z) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X, y + 2, END_PODIUM_Z) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X + 3, y, END_PODIUM_Z) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X - 3, y, END_PODIUM_Z) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X, y, END_PODIUM_Z + 3) != ID_BEDROCK) continue;
-        if (block_id_at(w, END_PODIUM_X, y, END_PODIUM_Z - 3) != ID_BEDROCK) continue;
-        if (!f->has_exit_portal) { f->has_exit_portal = 1; f->exit_x = END_PODIUM_X; f->exit_y = y; f->exit_z = END_PODIUM_Z; }
-        return y;
+    for (int i = -8; i <= 8; i++)
+        for (int j = -8; j <= 8; j++) {
+            Chunk *c = world_get_chunk(w, i, j);
+            const Nbt *l = c ? c->tile_entities_nbt : NULL;
+            for (int k = 0; l && k < l->count; k++) {
+                const Nbt *t = l->children[k];
+                if (strcmp(nbt_string(t, "id", ""), "minecraft:end_portal")) continue;
+                PortalMatch m;
+                if (!portal_match(w, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0), &m)) continue;
+                int p[3];
+                portal_translate(&m, 3, 3, 3, p);
+                if (!f->has_exit_portal && p[0] == 0 && p[2] == 0) {
+                    f->has_exit_portal = 1; f->exit_x = p[0]; f->exit_y = p[1]; f->exit_z = p[2];
+                }
+                *out = m;
+                return 1;
+            }
+        }
+    for (int y = world_get_height(w, END_PODIUM_X, END_PODIUM_Z); y >= 0; y--) {
+        PortalMatch m;
+        if (!portal_match(w, END_PODIUM_X, y, END_PODIUM_Z, &m)) continue;
+        if (!f->has_exit_portal) {
+            int p[3];
+            portal_translate(&m, 3, 3, 3, p);
+            f->has_exit_portal = 1; f->exit_x = p[0]; f->exit_y = p[1]; f->exit_z = p[2];
+        }
+        *out = m;
+        return 1;
     }
-    return -1;
+    return 0;
+}
+
+static int find_exit_portal(DFight *f) {
+    PortalMatch m;
+    return find_exit_portal_pattern(f, &m) ? 0 : -1;
 }
 
 static void fight_generate_portal(DFight *f, int active) {
@@ -423,10 +501,10 @@ static void fight_find_alive_crystals(DFight *f) {
     f->ticks_since_crystals_scanned = 0;
     f->alive_crystals = 0;
     for (int i = 0; i < n; i++) {
-        Entity *list[16];
+        Entity *list[256];
         AABB box = aabb(sp[i].x - sp[i].radius, 0.0, sp[i].z - sp[i].radius,
                         sp[i].x + sp[i].radius, 256.0, sp[i].z + sp[i].radius);
-        f->alive_crystals += world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 16);
+        f->alive_crystals += world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 256);
     }
 }
 
@@ -434,10 +512,10 @@ static void fight_reset_spike_crystals(DFight *f) {
     EndSpike sp[10];
     int n = end_spikes_for_world(f->w, sp);
     for (int i = 0; i < n; i++) {
-        Entity *list[16];
+        Entity *list[256];
         AABB box = aabb(sp[i].x - sp[i].radius, 0.0, sp[i].z - sp[i].radius,
                         sp[i].x + sp[i].radius, 256.0, sp[i].z + sp[i].radius);
-        int c = world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 16);
+        int c = world_entities_in_aabb(f->w, NULL, box, is_crystal_filter, NULL, list, 256);
         for (int j = 0; j < c; j++) {
             list[j]->invulnerable = 0;
             entity_set_int(list[j], "end_crystal.has_beam", 0);
@@ -514,8 +592,9 @@ static void spawn_state_process(DFight *f, int state, int n) {
                 for (int x = sp[idx].x - 10; x <= sp[idx].x + 10; x++)
                     for (int y = sp[idx].height - 10; y <= sp[idx].height + 10; y++)
                         for (int z = sp[idx].z - 10; z <= sp[idx].z + 10; z++) set_block(w, x, y, z, ID_AIR, 0);
+                /* World.createExplosion(null, ..., 5, true): not flaming, breaking blocks */
                 world_new_explosion(w, NULL, (double)((float)sp[idx].x + 0.5f), (double)sp[idx].height,
-                                    (double)((float)sp[idx].z + 0.5f), 5.0f, 1, 1);
+                                    (double)((float)sp[idx].z + 0.5f), 5.0f, 0, 1);
                 int beam[3] = {0, 128, 0};
                 end_spike_generate(w, &sp[idx], 1, beam);
             }
@@ -532,7 +611,7 @@ static void spawn_state_process(DFight *f, int state, int n) {
                 Entity *c = world_entity_by_id(w, f->crystal_ids[i]);
                 if (!c) continue;
                 entity_set_int(c, "end_crystal.has_beam", 0);
-                world_new_explosion(w, c, c->posX, c->posY, c->posZ, 6.0f, 0, 1);
+                world_new_explosion(w, c, c->posX, c->posY, c->posZ, 6.0f, 0, 0);   /* createExplosion(crystal, ..., false) */
                 entity_set_dead(c);
             }
             f->crystal_count = 0;
@@ -562,7 +641,12 @@ static void fight_set_respawn_state(DFight *f, int state) {
     if (state == RS_END) {
         f->respawn_state = RS_NONE;
         f->dragon_killed = 0;
-        fight_create_new_dragon(f);
+        Entity *d = fight_create_new_dragon(f);
+        /* CriteriaTriggers.SUMMONED_ENTITY for every player of the boss bar */
+        for (int i = 0; d && i < f->boss_player_count; i++) {
+            Entity *p = world_entity_by_id(f->w, f->boss_players[i]);
+            if (p && p->kind == ENT_PLAYER && p->player) adv_trigger_summoned_entity(p->player, d);
+        }
     } else {
         f->respawn_state = state;
     }
@@ -571,14 +655,17 @@ static void fight_set_respawn_state(DFight *f, int state) {
 
 static void fight_respawn_dragon_with(DFight *f, const int *ids, int count) {
     if (!f->dragon_killed || f->respawn_state != RS_NONE) return;
-    /* turn every bedrock / end portal block of the existing exit portal into end stone, then rebuild it inactive */
-    int y = find_exit_portal(f);
-    if (y >= 0) {
-        for (int x = f->exit_x - 4; x <= f->exit_x + 4; x++)
-            for (int by = y - 1; by <= y + 3; by++)
-                for (int z = f->exit_z - 4; z <= f->exit_z + 4; z++) {
-                    int id = block_id_at(f->w, x, by, z);
-                    if (id == ID_BEDROCK || id == ID_END_PORTAL) set_block(f->w, x, by, z, ID_END_STONE, 0);
+    /* every bedrock and end portal block of each exit portal pattern found becomes end stone, until none is left;
+     * then the podium is rebuilt inactive */
+    PortalMatch m;
+    while (find_exit_portal_pattern(f, &m)) {
+        for (int i = 0; i < 7; i++)
+            for (int j = 0; j < 7; j++)
+                for (int k = 0; k < 5; k++) {
+                    int p[3];
+                    portal_translate(&m, i, j, k, p);
+                    int id = block_id_at(f->w, p[0], p[1], p[2]);
+                    if (id == ID_BEDROCK || id == ID_END_PORTAL) set_block(f->w, p[0], p[1], p[2], ID_END_STONE, 0);
                 }
     }
     f->respawn_state = RS_START;
@@ -590,16 +677,19 @@ static void fight_respawn_dragon_with(DFight *f, const int *ids, int count) {
     fight_write(f);
 }
 
+/* DragonFightManager.respawnDragon(): with no exit portal location, find the portal, or build an active one; then
+ * the crystals on the four sides of the portal (two blocks out, one up, Plane.HORIZONTAL: north, east, south, west) */
 void dragon_fight_try_respawn(World *w) {
     DFight *f = fight_get(w);
     if (!f || !f->dragon_killed || f->respawn_state != RS_NONE) return;
-    if (!f->has_exit_portal && find_exit_portal(f) < 0) return;
-    static const int off[4][2] = {{0, -2}, {0, 2}, {-2, 0}, {2, 0}};   /* EnumFacing.Plane.HORIZONTAL, offset 2 */
+    if (!f->has_exit_portal && find_exit_portal(f) < 0) fight_generate_portal(f, 1);
+    if (!f->has_exit_portal) return;   /* a portal found away from x = z = 0 leaves the location unset (vanilla: NPE) */
+    static const int off[4][2] = {{0, -2}, {2, 0}, {0, 2}, {-2, 0}};
     int ids[8], n = 0;
     for (int i = 0; i < 4; i++) {
         double bx = f->exit_x + off[i][0], by = f->exit_y + 1, bz = f->exit_z + off[i][1];
-        Entity *list[4];
-        int c = world_entities_in_aabb(w, NULL, aabb(bx, by, bz, bx + 1.0, by + 1.0, bz + 1.0), is_crystal_filter, NULL, list, 4);
+        Entity *list[8];
+        int c = world_entities_in_aabb(w, NULL, aabb(bx, by, bz, bx + 1.0, by + 1.0, bz + 1.0), is_crystal_filter, NULL, list, 8);
         if (c <= 0) return;
         for (int j = 0; j < c && n < 8; j++) ids[n++] = list[j]->id;
     }
@@ -629,43 +719,20 @@ void dragon_fight_on_crystal_destroyed(Entity *crystal, const DamageSource *s) {
     dragon_on_crystal_destroyed(d, crystal, bx, by, bz, s);
 }
 
-/* Fallback for the missing mobs_misc.c hook: notice crystals that disappeared since the previous tick. */
-static void fight_track_crystals(DFight *f) {
-    int cur[64], n = 0;
-    for (int i = 0; i < world_entity_count(f->w) && n < 64; i++) {
-        Entity *e = world_entity_at(f->w, i);
-        if (!e->isDead && entity_is_type(e, "ender_crystal")) cur[n++] = e->id;
-    }
-    if (f->tracked_valid) {
-        for (int i = 0; i < f->tracked_count; i++) {
-            int gone = 1;
-            for (int j = 0; j < n; j++) if (cur[j] == f->tracked[i]) { gone = 0; break; }
-            if (!gone) continue;
-            int in_respawn = 0;
-            for (int j = 0; j < f->crystal_count; j++) if (f->crystal_ids[j] == f->tracked[i]) in_respawn = 1;
-            if (f->respawn_state != RS_NONE && in_respawn) {
-                f->respawn_state = RS_NONE;
-                f->respawn_ticks = 0;
-                fight_reset_spike_crystals(f);
-                fight_generate_portal(f, 1);
-                fight_write(f);
-            } else {
-                fight_find_alive_crystals(f);
-            }
-        }
-    }
-    memcpy(f->tracked, cur, sizeof(int) * (size_t)n);
-    f->tracked_count = n;
-    f->tracked_valid = 1;
-}
-
 void dragon_fight_tick(World *w) {
     DFight *f = fight_get(w);
     if (!f) return;
     if (++f->ticks_since_player_scan >= 20) {
+        /* updatePlayers: the bar's players are the world's players that are alive (spectators too) and within 192
+         * blocks of (0, 128, 0) (EntitySelectors.withinRange: getDistanceSq <= 192 * 192) */
+        f->boss_player_count = 0;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *p = world_entity_at(w, i);
+            if (p->kind != ENT_PLAYER || !entity_is_alive(p) || f->boss_player_count >= 64) continue;
+            if (entity_dist_sq_xyz(p, 0.0, 128.0, 0.0) <= 192.0 * 192.0) f->boss_players[f->boss_player_count++] = p->id;
+        }
+        f->has_players = f->boss_player_count > 0;
         f->ticks_since_player_scan = 0;
-        /* BossInfoServer players: alive and within (0, 128, 0) +- (128, 192) */
-        f->has_players = world_closest_player(w, 0.0, 128.0, 0.0, 192.0, 1) != NULL;
     }
     if (!f->has_players) return;
     if (f->scan_for_legacy) {
@@ -696,12 +763,10 @@ void dragon_fight_tick(World *w) {
         fight_write(f);
     }
     if (f->respawn_state != RS_NONE) {
+        /* a respawn read from level.dat has no crystal list: look for the crystals again (vanilla then goes on to
+         * process a null state when there are none, and throws; here the sequence just stays off) */
         if (!f->has_crystals) { f->respawn_state = RS_NONE; dragon_fight_try_respawn(w); }
         if (f->respawn_state != RS_NONE) spawn_state_process(f, f->respawn_state, f->respawn_ticks++);
-    } else if (f->dragon_killed && ++f->respawn_check >= 20) {
-        /* ItemEndCrystal.onItemUse calls respawnDragon(); mobs_misc.c does not, so poll for the four crystals. */
-        f->respawn_check = 0;
-        dragon_fight_try_respawn(w);
     }
     if (!f->dragon_killed) {
         if (!f->has_dragon_uuid || ++f->ticks_since_dragon_seen >= 1200) {
@@ -719,7 +784,6 @@ void dragon_fight_tick(World *w) {
         }
         if (++f->ticks_since_crystals_scanned >= 100) fight_find_alive_crystals(f);
     }
-    fight_track_crystals(f);
 }
 
 /* ================================================================== EntityDragon: path nodes */
@@ -1223,6 +1287,33 @@ void dragon_on_crystal_destroyed(Entity *e, Entity *crystal, int x, int y, int z
         phase_strafe_player(e, player);
 }
 
+/* ================================================================== MultiPartEntityPart
+ * Not in EntityList (no registry name: EntityList.getKey is null, its name entity.generic.name), never saved,
+ * ticked or tracked by itself: the dragon moves it and the box queries and id lookups find it (entity.c). */
+typedef struct { Entity *parent; int index; } PartData;
+static void dragon_update_parts(Entity *e, int server);
+static void dragon_parts_prev_pos(Entity *e);
+
+/* MultiPartEntityPart.attackEntityFrom: isEntityInvulnerable, then the parent's attackEntityFromPart */
+static int part_attack_from(Entity *p, const DamageSource *s, float amount) {
+    PartData *pd = p->data;
+    if (!pd || !pd->parent || entity_invulnerable_to(p, s)) return 0;
+    return dragon_fight_attack_from(pd->parent, s, amount, pd->index);
+}
+static void part_tick(Entity *p) { (void)p; }
+static int part_collidable(const Entity *p) { (void)p; return 1; }   /* canBeCollidedWith */
+static int part_not_pushable(const Entity *p) { (void)p; return 0; }
+static const EntityVT PART_VT = {
+    .tick = part_tick, .attack_from = part_attack_from, .can_be_collided_with = part_collidable,
+    .can_be_pushed = part_not_pushable,
+};
+static const EntityType PART_TYPE = {-1, "MultiPartEntityPart", NULL, 0.0f, 0.0f, 0, 0, CAT_MISC, ENT_MISC, &PART_VT,
+                                     sizeof(PartData), NULL, ETF_NO_SAVE};
+
+Entity *entity_part_parent(const Entity *e) {
+    return e && e->type == &PART_TYPE && e->data ? ((const PartData *)e->data)->parent : NULL;
+}
+
 /* ================================================================== EntityDragon */
 void dragon_fight_construct(Entity *e) {
     DragonData *d = DRD(e);
@@ -1234,9 +1325,49 @@ void dragon_fight_construct(Entity *e) {
     d->phase = DP_HOVER;
     d->ring_index = -1;
     d->growl_time = 100;
+    /* the sizes onLivingUpdate assigns every tick (the constructor's setSize only lasts until the first update) */
     static const float pw[DPART_COUNT] = {1.0f, 3.0f, 5.0f, 2.0f, 2.0f, 2.0f, 4.0f, 4.0f};
     static const float ph[DPART_COUNT] = {1.0f, 3.0f, 3.0f, 2.0f, 2.0f, 2.0f, 2.0f, 3.0f};
     for (int i = 0; i < DPART_COUNT; i++) { d->parts[i].w = pw[i]; d->parts[i].h = ph[i]; }
+    /* new MultiPartEntityPart(this, name, w, h) for head 6x6, neck 6x6, body 8x8, three tails and two wings 4x4,
+     * right after the dragon's own Entity constructor: their ids follow the dragon's */
+    static const float cw[DPART_COUNT] = {6.0f, 6.0f, 8.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f};
+    for (int i = 0; i < DPART_COUNT; i++) {
+        Entity *p = entity_create(e->world, &PART_TYPE);
+        ((PartData *)p->data)->parent = e;
+        ((PartData *)p->data)->index = i;
+        entity_set_size(p, cw[i], cw[i]);
+        entity_set_position(p, 0.0, 0.0, 0.0);
+        d->part_ent[i] = p;
+    }
+}
+
+int dragon_fight_parts(Entity *e, Entity ***out) {
+    DragonData *d = DRD(e);
+    if (!d->part_ent[0]) return 0;
+    *out = d->part_ent;
+    return DPART_COUNT;
+}
+
+void dragon_fight_free_parts(Entity *e) {
+    DragonData *d = DRD(e);
+    for (int i = 0; i < DPART_COUNT; i++) { entity_free(d->part_ent[i]); d->part_ent[i] = NULL; }
+}
+
+/* MultiPartEntityPart.onUpdate (Entity.onUpdate: prevPos, water, fire, lava, the void), then
+ * setLocationAndAngles(x, y, z, 0, 0) with the width / height onLivingUpdate assigned */
+static void part_entity_update(Entity *e, int i) {
+    DragonData *d = DRD(e);
+    Entity *p = d->part_ent[i];
+    if (!p) return;
+    p->world = e->world;
+    entity_base_update(p);
+    p->width = d->parts[i].w;
+    p->height = d->parts[i].h;
+    p->posX = d->parts[i].x; p->posY = d->parts[i].y; p->posZ = d->parts[i].z;
+    p->rotationYaw = p->prevRotationYaw = 0.0f;
+    p->rotationPitch = p->prevRotationPitch = 0.0f;
+    entity_set_position(p, d->parts[i].x, d->parts[i].y, d->parts[i].z);
 }
 
 static double movement_offset_y(Entity *e, int n);
@@ -1283,8 +1414,8 @@ static void dragon_update_ender_crystal(Entity *e) {
         else if (e->ticksExisted % 10 == 0 && e->health < entity_max_health(e)) living_set_health(e, e->health + 1.0f);
     }
     if (jr_next_int_n(R(e), 10) != 0) return;
-    Entity *list[32];
-    int n = world_entities_in_aabb(w, NULL, aabb_grow(e->bb, 32.0, 32.0, 32.0), is_crystal_filter, NULL, list, 32);
+    Entity *list[256];
+    int n = world_entities_in_aabb(w, NULL, aabb_grow(e->bb, 32.0, 32.0, 32.0), is_crystal_filter, NULL, list, 256);
     Entity *best = NULL;
     double bd = 0.0;
     for (int i = 0; i < n; i++) {
@@ -1300,27 +1431,31 @@ static void collide_with_entities(Entity *e, AABB box) {
     DragonData *d = DRD(e);
     AABB body = part_bb(&d->parts[DPART_BODY]);
     double cx = (body.minX + body.maxX) / 2.0, cz = (body.minZ + body.maxZ) / 2.0;
-    Entity *list[24];
-    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 24);
+    Entity *list[256];
+    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 256);
     for (int i = 0; i < n; i++) {
         Entity *o = list[i];
         double d3 = o->posX - cx, d4 = o->posZ - cz;
         double d5 = d3 * d3 + d4 * d4;
+        /* vanilla divides by d5 as it is; at the exact centre that is 0 / 0 and the entity's motion becomes NaN,
+         * which would corrupt it for good: the centre gets the push of a hundredth of a block instead */
         if (d5 < 1.0E-4) d5 = 1.0E-4;
         entity_add_velocity(o, d3 / d5 * 4.0, 0.20000000298023224, d4 / d5 * 4.0);
         if (dragon_fight_phase_is_stationary(d->phase)) continue;
         if (o->lv && o->lv->revenge_timer >= o->ticksExisted - 2) continue;
         DamageSource s = ds_mob(e);
         entity_attack_from(o, &s, 5.0f);
+        combat_apply_thorns(o, e);   /* applyEnchantments: the victim's Thorns hits the dragon (its body part) */
     }
 }
 
 static void attack_entities_in_list(Entity *e, AABB box) {
-    Entity *list[24];
-    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 24);
+    Entity *list[256];
+    int n = world_entities_in_aabb(e->world, e, box, is_living_filter, NULL, list, 256);
     for (int i = 0; i < n; i++) {
         DamageSource s = ds_mob(e);
         entity_attack_from(list[i], &s, 10.0f);
+        combat_apply_thorns(list[i], e);   /* applyEnchantments */
     }
 }
 
@@ -1342,6 +1477,8 @@ static int destroy_blocks_in_aabb(Entity *e, AABB box) {
                 if (id == 166 || id == ID_OBSIDIAN || id == ID_END_STONE || id == ID_BEDROCK || id == ID_END_PORTAL ||
                     id == ID_END_PORTAL_FRAME) { blocked = 1; continue; }
                 if (id == 137 || id == 210 || id == 211 || id == ID_IRON_BARS || id == ID_END_GATEWAY) { blocked = 1; continue; }
+                /* Forge: ForgeEventFactory.onEntityDestroyBlock - a cancelled LivingDestroyBlockEvent stops the dragon */
+                if (!mods_event_living_destroy_block(e, x, y, z, s)) { blocked = 1; continue; }
                 broke = world_set_air(w, x, y, z) || broke;
             }
     if (broke) {
@@ -1370,6 +1507,7 @@ void dragon_fight_living_update(Entity *e) {
     else if (d->slowed) d->anim_time += f4 * 0.5f;
     else { f4 *= (float)pow(2.0, e->motionY); d->anim_time += f4; }
     e->rotationYaw = wrapf(e->rotationYaw);
+    if (e->lv && e->lv->no_ai) { d->anim_time = 0.5f; return; }   /* isAIDisabled */
     if (d->ring_index < 0) {
         for (int i = 0; i < 64; i++) { d->ring_buffer[i][0] = e->rotationYaw; d->ring_buffer[i][1] = e->posY; }
     }
@@ -1415,15 +1553,42 @@ void dragon_fight_living_update(Entity *e) {
     }
     e->renderYawOffset = e->rotationYaw;
     e->rotationYawHead = e->rotationYaw;
-    /* ---- body parts ---- */
+    dragon_update_parts(e, 1);
+    d->slowed = destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_HEAD])) |
+                destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_NECK])) |
+                destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_BODY]));
+    DFight *f = fight_get(w);
+    if (f && f->has_dragon_uuid && e->uuid_most == f->dragon_most && e->uuid_least == f->dragon_least)
+        f->ticks_since_dragon_seen = 0;
+    dragon_parts_prev_pos(e);
+}
+
+/* onLivingUpdate's last loop: each part's prevPos is where it stood before this update */
+static void dragon_parts_prev_pos(Entity *e) {
+    DragonData *d = DRD(e);
+    for (int i = 0; i < DPART_COUNT; i++) {
+        Entity *p = d->part_ent[i];
+        if (!p) continue;
+        p->prevPosX = d->parts[i].prev_x; p->prevPosY = d->parts[i].prev_y; p->prevPosZ = d->parts[i].prev_z;
+    }
+}
+
+/* EntityDragon.onLivingUpdate's body parts, both sides: body and wings, the wing knock-back and head / neck bites
+ * (server only, while hurtTime is 0), then head, neck and the three tail segments; each part entity has its own
+ * Entity.onUpdate first */
+static void dragon_update_parts(Entity *e, int server) {
+    DragonData *d = DRD(e);
     float f9 = (float)(movement_offset_y(e, 5) - movement_offset_y(e, 10)) * 10.0f * RAD;
     float f10 = mh_cos(f9), f11 = mh_sin(f9);
     float f12 = e->rotationYaw * RAD;
     float f13 = mh_sin(f12), f14 = mh_cos(f12);
     part_set(&d->parts[DPART_BODY], e->posX + (double)(f13 * 0.5f), e->posY, e->posZ - (double)(f14 * 0.5f));
+    part_entity_update(e, DPART_BODY);
     part_set(&d->parts[DPART_WING1], e->posX + (double)(f14 * 4.5f), e->posY + 2.0, e->posZ + (double)(f13 * 4.5f));
+    part_entity_update(e, DPART_WING1);
     part_set(&d->parts[DPART_WING2], e->posX - (double)(f14 * 4.5f), e->posY + 2.0, e->posZ - (double)(f13 * 4.5f));
-    if (e->hurtTime == 0) {
+    part_entity_update(e, DPART_WING2);
+    if (server && e->hurtTime == 0) {
         collide_with_entities(e, aabb_offset(aabb_grow(part_bb(&d->parts[DPART_WING1]), 4.0, 2.0, 4.0), 0.0, -2.0, 0.0));
         collide_with_entities(e, aabb_offset(aabb_grow(part_bb(&d->parts[DPART_WING2]), 4.0, 2.0, 4.0), 0.0, -2.0, 0.0));
         attack_entities_in_list(e, aabb_grow(part_bb(&d->parts[DPART_HEAD]), 1.0, 1.0, 1.0));
@@ -1438,6 +1603,8 @@ void dragon_fight_living_update(Entity *e) {
              e->posZ - (double)(f16 * 6.5f * f10));
     part_set(&d->parts[DPART_NECK], e->posX + (double)(f15 * 5.5f * f10), e->posY + (double)hy + (double)(f11 * 5.5f),
              e->posZ - (double)(f16 * 5.5f * f10));
+    part_entity_update(e, DPART_HEAD);
+    part_entity_update(e, DPART_NECK);
     for (int n = 0; n < 3; n++) {
         double off2[3];
         movement_offsets(e, 12 + n * 2, 1.0f, off2);
@@ -1447,20 +1614,158 @@ void dragon_fight_living_update(Entity *e) {
         part_set(&d->parts[DPART_TAIL1 + n], e->posX - (double)((f13 * 1.5f + f18 * f) * f10),
                  e->posY + (off2[1] - off5[1]) - (double)((f + 1.5f) * f11) + 1.5,
                  e->posZ + (double)((f14 * 1.5f + f19 * f) * f10));
+        part_entity_update(e, DPART_TAIL1 + n);
     }
     d->parts_ready = 1;
-    d->slowed = destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_HEAD])) |
-                destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_NECK])) |
-                destroy_blocks_in_aabb(e, part_bb(&d->parts[DPART_BODY]));
-    DFight *f = fight_get(w);
-    if (f && f->has_dragon_uuid && e->uuid_most == f->dragon_most && e->uuid_least == f->dragon_least)
-        f->ticks_since_dragon_seen = 0;
 }
 
 static double movement_offset_y(Entity *e, int n) {
     double o[3];
     movement_offsets(e, n, 1.0f, o);
     return o[1];
+}
+
+/* EntityDragon.onLivingUpdate on a client (the dragon has no super.onLivingUpdate; entity_net.c has already moved it
+ * toward the server position, which vanilla does inside its isRemote branch): the wing flap and growl sounds, which
+ * only the client plays (World.playSound(x, y, z, ...) on a WorldClient), animTime from the motion, the healing
+ * crystal the beam is drawn to, the phase's client effects, and the ring buffer of past yaw / height the neck and
+ * tail follow. The death explosions are this copy's own (onDeathUpdate counts deathTicks for the death beams too). */
+/* Vec3d.normalize: the length through MathHelper.sqrt (a float), zero below 1.0E-4 */
+static Vec3d vec_normalize(Vec3d v) {
+    double l = (double)(float)sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    return l < 1.0E-4 ? v3d(0.0, 0.0, 0.0) : v3d(v.x / l, v.y / l, v.z / l);
+}
+
+/* EntityDragon.getHeadLookVec(1.0f): landing or taking off, pitched down by the distance to the podium; sitting,
+ * 45 degrees down; otherwise the plain look */
+static Vec3d dragon_head_look(Entity *e) {
+    DragonData *d = DRD(e);
+    float pitch = e->rotationPitch;
+    if (d->phase == DP_LANDING || d->phase == DP_TAKEOFF) {
+        int py = world_get_top_solid_or_liquid(e->world, END_PODIUM_X, END_PODIUM_Z);
+        double dx = (double)END_PODIUM_X + 0.5 - e->posX, dy = (double)py + 0.5 - e->posY, dz = (double)END_PODIUM_Z + 0.5 - e->posZ;
+        float f2 = fmaxf((float)sqrt(dx * dx + dy * dy + dz * dz) / 4.0f, 1.0f);   /* getDistanceSqToCenter */
+        float f3 = 6.0f / f2;
+        e->rotationPitch = -f3 * 1.5f * 5.0f;
+    } else if (dragon_fight_phase_is_stationary(d->phase)) {
+        e->rotationPitch = -45.0f;
+    }
+    Vec3d v = entity_look(e, 1.0f);
+    e->rotationPitch = pitch;
+    return v;
+}
+
+/* IPhase.doClientRenderEffects, the client's half of the current phase (EntityDragon.onLivingUpdate, world.isRemote):
+ * PhaseDying's huge explosions every tenth tick, PhaseLanding's and PhaseSittingFlaming's dragon breath from the head
+ * (their vec3d.rotateYaw results are thrown away, so every particle leaves the same way), PhaseSittingAttacking's
+ * growl. d->t1 is the phase's own counter (time / flameTicks), which initPhase zeroes when the data watcher changes
+ * the phase (dragon_set_int, mobs_hostile2.c). */
+static void dragon_client_render_effects(Entity *e) {
+    DragonData *d = DRD(e);
+    World *w = e->world;
+    const DragonPart *head = &d->parts[DPART_HEAD];
+    switch (d->phase) {
+    case DP_DYING:
+        if (d->t1++ % 10 == 0) {
+            float f = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+            float f2 = (jr_next_float(R(e)) - 0.5f) * 4.0f;
+            float f3 = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+            world_spawn_particle(w, PT_EXPLOSION_HUGE, e->posX + (double)f, e->posY + 2.0 + (double)f2, e->posZ + (double)f3, 0, 0, 0, 0);
+        }
+        break;
+    case DP_LANDING: {
+        Vec3d v = vec_normalize(dragon_head_look(e));
+        double x = head->x, y = head->y + (double)(head->h / 2.0f), z = head->z;
+        for (int i = 0; i < 8; i++) {
+            double px = x + jr_next_gaussian(R(e)) / 2.0;
+            double py = y + jr_next_gaussian(R(e)) / 2.0;
+            double pz = z + jr_next_gaussian(R(e)) / 2.0;
+            world_spawn_particle(w, PT_DRAGON_BREATH, px, py, pz, -v.x * (double)0.08f + e->motionX, -v.y * (double)0.3f + e->motionY,
+                                 -v.z * (double)0.08f + e->motionZ, 0);
+        }
+        break;
+    }
+    case DP_SITTING_ATTACKING:
+        world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.enderdragon.growl", living_sound_category(e), 2.5f,
+                         0.8f + jr_next_float(R(e)) * 0.3f);
+        break;
+    case DP_SITTING_FLAMING:
+        if (++d->t1 % 2 == 0 && d->t1 < 10) {
+            Vec3d v = vec_normalize(dragon_head_look(e));
+            double x = head->x, y = head->y + (double)(head->h / 2.0f), z = head->z;
+            for (int i = 0; i < 8; i++) {
+                double px = x + jr_next_gaussian(R(e)) / 2.0;
+                double py = y + jr_next_gaussian(R(e)) / 2.0;
+                double pz = z + jr_next_gaussian(R(e)) / 2.0;
+                for (int j = 0; j < 6; j++)
+                    world_spawn_particle(w, PT_DRAGON_BREATH, px, py, pz, -v.x * (double)0.08f * (double)j, -v.y * (double)0.6f,
+                                         -v.z * (double)0.08f * (double)j, 0);
+            }
+        }
+        break;
+    default: break;
+    }
+}
+
+void dragon_fight_client_living_update(Entity *e) {
+    DragonData *d = DRD(e);
+    World *w = e->world;
+    if (e->health <= 0.0f) {
+        /* EntityLivingBase.onEntityUpdate -> EntityDragon.onDeathUpdate, before onLivingUpdate and on both sides:
+         * deathTicks, and from 180 to 200 a huge explosion a tick on the client's world */
+        d->death_ticks++;
+        if (d->death_ticks >= 180 && d->death_ticks <= 200) {
+            float f = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+            float f2 = (jr_next_float(R(e)) - 0.5f) * 4.0f;
+            float f3 = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+            world_spawn_particle(w, PT_EXPLOSION_HUGE, e->posX + (double)f, e->posY + 2.0 + (double)f2, e->posZ + (double)f3, 0, 0, 0, 0);
+        }
+    }
+    if (!e->silent) {
+        float f = mh_cos(d->anim_time * ((float)M_PI * 2.0f)), f2 = mh_cos(d->prev_anim_time * ((float)M_PI * 2.0f));
+        if (f2 <= -0.3f && f >= -0.3f)
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.enderdragon.flap", living_sound_category(e), 5.0f,
+                             0.8f + jr_next_float(R(e)) * 0.3f);
+        if (!dragon_fight_phase_is_stationary(d->phase) && --d->growl_time < 0) {
+            world_play_sound(w, NULL, e->posX, e->posY, e->posZ, "entity.enderdragon.growl", living_sound_category(e), 2.5f,
+                             0.8f + jr_next_float(R(e)) * 0.3f);
+            d->growl_time = 200 + jr_next_int_n(R(e), 200);
+        }
+    }
+    d->prev_anim_time = d->anim_time;
+    if (e->health <= 0.0f) {
+        float f4 = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+        float f3 = (jr_next_float(R(e)) - 0.5f) * 4.0f;
+        float f5 = (jr_next_float(R(e)) - 0.5f) * 8.0f;
+        world_spawn_particle(w, PT_EXPLOSION_LARGE, e->posX + (double)f4, e->posY + 2.0 + (double)f3, e->posZ + (double)f5, 0, 0, 0, 0);
+        return;
+    }
+    dragon_update_ender_crystal(e);
+    float f4 = 0.2f / (mhf_sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ) * 10.0f + 1.0f);
+    if (dragon_fight_phase_is_stationary(d->phase)) d->anim_time += 0.1f;
+    else if (d->slowed) d->anim_time += f4 * 0.5f;
+    else { f4 *= (float)pow(2.0, e->motionY); d->anim_time += f4; }
+    e->rotationYaw = wrapf(e->rotationYaw);
+    if (e->lv && e->lv->no_ai) { d->anim_time = 0.5f; return; }   /* isAIDisabled */
+    if (d->ring_index < 0) {
+        for (int i = 0; i < 64; i++) { d->ring_buffer[i][0] = e->rotationYaw; d->ring_buffer[i][1] = e->posY; }
+    }
+    if (++d->ring_index == 64) d->ring_index = 0;
+    d->ring_buffer[d->ring_index][0] = e->rotationYaw;
+    d->ring_buffer[d->ring_index][1] = e->posY;
+    dragon_client_render_effects(e);   /* phaseManager.getCurrentPhase().doClientRenderEffects() */
+    e->renderYawOffset = e->rotationYaw;
+    e->rotationYawHead = e->rotationYaw;
+    /* the parts follow on the client too: the crosshair picks them, and an attack names a part's id */
+    dragon_update_parts(e, 0);
+    dragon_parts_prev_pos(e);
+}
+
+/* EntityDragon.getMovementOffsets for the renderer: 0 until the ring buffer has its first entry */
+int dragon_fight_movement_offsets(const Entity *e, int n, float partial, double out[3]) {
+    if (!e || !e->data || !entity_is_type(e, "ender_dragon") || DRD(e)->ring_index < 0) return 0;
+    movement_offsets((Entity *)e, n, partial, out);
+    return 1;
 }
 
 /* EntityDragon.onDeathUpdate */
@@ -1475,7 +1780,8 @@ void dragon_fight_death_update(Entity *e) {
         world_spawn_particle(w, PT_EXPLOSION_HUGE, e->posX + (double)f, e->posY + 2.0 + (double)f2, e->posZ + (double)f3, 0, 0, 0, 0);
     }
     int loot = gamerule_bool(w, "doMobLoot", 1);
-    int total = dragon_fight_previously_killed(w) ? 500 : 12000;
+    /* 12000 only when the dragon has a fight manager (a server's End) that has never seen a dragon die */
+    int total = fight_get(w) && !dragon_fight_previously_killed(w) ? 12000 : 500;
     if (d->death_ticks > 150 && d->death_ticks % 5 == 0 && loot) {
         int n = (int)((float)total * 0.08f);
         while (n > 0) { int k = xp_orb_split(n); n -= k; entity_spawn_xp_orb(w, e->posX, e->posY, e->posZ, k); }
@@ -1493,20 +1799,20 @@ void dragon_fight_death_update(Entity *e) {
     entity_set_dead(e);
 }
 
-/* EntityDragon.attackEntityFromPart */
-int dragon_fight_attack_from(Entity *e, const DamageSource *s, float amount, int is_head) {
+/* EntityDragon.attackEntityFromPart: the phase's getAdjustedDamage (PhaseSittingBase: an arrow is set on fire and
+ * does nothing), a quarter plus at most 1 for any part but the head, and only a player's or an explosion's damage
+ * reaches the health (attackDragonFrom = EntityLivingBase.attackEntityFrom); a hit worth less than 0.01 is refused,
+ * which is what makes an arrow bounce off a sitting dragon */
+int dragon_fight_attack_from(Entity *e, const DamageSource *s, float amount, int part) {
     DragonData *d = DRD(e);
-    if (entity_invulnerable_to(e, s)) return 0;
-    /* PhaseSittingBase.getAdjustedDamage: arrows are set on fire and do nothing */
-    if (dragon_fight_phase_is_stationary(d->phase) && d->phase != DP_HOVER && s->immediate && s->immediate->kind == ENT_ARROW) {
+    if ((d->phase == DP_SITTING_FLAMING || d->phase == DP_SITTING_SCANNING || d->phase == DP_SITTING_ATTACKING) &&
+        s->immediate && s->immediate->kind == ENT_ARROW) {
         entity_set_fire(s->immediate, 1);
-        return 1;
+        amount = 0.0f;
     }
-    /* /kill and the void bypass attackEntityFromPart in vanilla (onKillCommand / outOfWorld); keep them working */
-    int direct = s->type == DMG_OUT_OF_WORLD;
-    if (!is_head && !direct) amount = amount / 4.0f + (amount < 1.0f ? amount : 1.0f);
+    if (part != DPART_HEAD) amount = amount / 4.0f + (amount < 1.0f ? amount : 1.0f);
     if (amount < 0.01f) return 0;
-    if (!direct && !(s->source && s->source->kind == ENT_PLAYER) && !(s->flags & DS_EXPLOSION)) return 1;
+    if (!(s->source && s->source->kind == ENT_PLAYER) && !(s->flags & DS_EXPLOSION)) return 1;
     float before = e->health;
     living_attack_from(e, s, amount);
     if (e->health <= 0.0f && !dragon_fight_phase_is_stationary(d->phase)) {

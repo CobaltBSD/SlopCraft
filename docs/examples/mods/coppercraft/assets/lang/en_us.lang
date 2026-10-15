@@ -1,6 +1,11 @@
 tile.coppercraft.copper_ore.name=Copper Ore
 item.coppercraft.copper_ingot.name=Copper Ingot
 item.coppercraft.copper_wand.name=Copper Wand
+item.coppercraft.copper_pickaxe.name=Copper Pickaxe
+item.coppercraft.copper_sword.name=Copper Sword
+item.coppercraft.copper_helmet.name=Copper Helmet
+item.coppercraft.copper_chestplate.name=Copper Chestplate
+item.coppercraft.copper_apple.name=Copper Apple
 entity.coppercraft.copper_golem.name=Copper Golem
 container.coppercraft.forge=Copper Forge
 itemGroup.coppercraft=Coppercraft

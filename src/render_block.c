@@ -4,11 +4,13 @@
  *
  * Internal exports (used by render_chunks.c):
  *   int  blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
+ *   int  blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
  *   void blockrender_reset_cache(void);
  * Needs from render_chunks.c:
  *   const uint8_t *chunks_lightmap_table(void);
  */
 #include "render.h"
+#include "render_gl.h"
 #include "blocks_internal.h"
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +28,10 @@ int  render_packed_light(World *w, BState s, int x, int y, int z);
 const uint8_t *chunks_lightmap_table(void);
 
 int  blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
+int  blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
 void blockrender_reset_cache(void);
+int  models_get_state_sets(BState s, const ModelVariantSet **out, int max);       /* model.c */
+extern const struct BakedModel *(*g_models_mod_state)(uint32_t s, int x, int y, int z, int *handled);   /* model.c */
 
 #define MAX_PARTS 32
 
@@ -309,15 +314,27 @@ static int render_model(BlockCtx *c, const BakedModel **parts, int np, int smoot
     AOFace ao;
     memset(&ao, 0, sizeof ao);
     int use_ao = smooth && c->b->cls->light_value(c->b, c->s) == 0 && np > 0 && parts[0]->ambient_occlusion;
+    /* the cull faces the parts have quads for (bit f), gathered in one pass rather than one pass per face */
+    unsigned faces = 0;
+    for (int p = 0; p < np; p++)
+        for (int i = 0; i < parts[p]->quad_count; i++) {
+            int cf = parts[p]->quads[i].cull_face;
+            if (cf >= 0 && cf < 6) faces |= 1u << cf;
+        }
+    int side_default = c->b->cls->should_side_render == block_default_should_side_render, have_bb = 0;
+    AABB bb;
     for (int f = 0; f < 6; f++) {
-        int has = 0;
-        for (int p = 0; p < np && !has; p++)
-            for (int i = 0; i < parts[p]->quad_count; i++) if (parts[p]->quads[i].cull_face == f) { has = 1; break; }
-        if (!has) continue;
+        if (!(faces >> f & 1)) continue;
         /* BlockRendererDispatcher.renderBlock reassigns iBlockState to getActualState before handing it to
          * renderModel, so BlockModelRenderer's shouldSideBeRendered check is on the ACTUAL state, not the stored
          * one. It matters wherever shouldSideBeRendered reads a property getActualState computes. */
-        if (!c->b->cls->should_side_render(c->b, c->s, c->w, c->x, c->y, c->z, (Facing)f)) continue;
+        if (side_default) {
+            /* Block.shouldSideBeRendered itself (block_default_side_with_box), with the bounding box fetched once
+             * for the block rather than once per face: built-in bounding boxes are pure functions of the block,
+             * the state and the world, which nothing changes in between, and mod blocks never take this path */
+            if (!have_bb) { bb = c->b->cls->bounding_box(c->b, c->s, c->w, c->x, c->y, c->z); have_bb = 1; }
+            if (!block_default_side_with_box(&bb, c->w, c->x, c->y, c->z, (Facing)f)) continue;
+        } else if (!c->b->cls->should_side_render(c->b, c->s, c->w, c->x, c->y, c->z, (Facing)f)) continue;
         int light = use_ao ? 0 : render_packed_light(c->w, c->s, c->x + FACE_DX[f], c->y + FACE_DY[f], c->z + FACE_DZ[f]);
         for (int p = 0; p < np; p++)
             for (int i = 0; i < parts[p]->quad_count; i++) {
@@ -535,6 +552,38 @@ int blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, 
     return render_model(&c, parts, np, smooth);
 }
 
+/* For a block whose six neighbours are all opaque cubes (the caller has checked that): 1 when blockrender_block would
+ * emit nothing for it because it is a plain model buried in them - render type MODEL, Block.getActualState and
+ * Block.shouldSideBeRendered not overridden, a full bounding box, and every quad of every variant the state can pick
+ * culled against a face. Then every face's shouldSideBeRendered is false and nothing else is drawn, whichever
+ * variant the position picks, so the mesher can skip the block without the model lookup and the six face tests -
+ * and that is most of the blocks of an underground section. Everything asked here is a pure read, and every "no"
+ * falls through to the full path. */
+int blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok) {
+    const Block *b = bs_block(stored);
+    const BlockClass *cls = b->cls;
+    if (cls->actual_state != block_default_actual_state || cls->should_side_render != block_default_should_side_render ||
+        g_models_mod_state)
+        return 0;
+    /* what depends on the state alone, kept for the next block of the same state (the caller's memo, one build) */
+    if (*memo != stored) {
+        int ok = cls->render_type(b, stored) == RENDER_MODEL;
+        const ModelVariantSet *sets[MAX_PARTS];
+        int n = ok ? models_get_state_sets(stored, sets, MAX_PARTS) : 0;
+        for (int p = 0; p < n && ok; p++)
+            for (int v = 0; v < sets[p]->count && ok; v++) {
+                const BakedModel *m = sets[p]->models[v];
+                for (int i = 0; i < m->quad_count; i++)
+                    if (m->quads[i].cull_face == -1) { ok = 0; break; }   /* drawn whatever the neighbours are */
+            }
+        *memo = stored;
+        *memo_ok = ok;
+    }
+    if (!*memo_ok) return 0;
+    AABB bb = cls->bounding_box(b, stored, w, x, y, z);
+    return !(bb.minX > 0.0 || bb.minY > 0.0 || bb.minZ > 0.0 || bb.maxX < 1.0 || bb.maxY < 1.0 || bb.maxZ < 1.0);
+}
+
 /* ======================================================================== immediate helpers */
 
 static VertexBuf g_imm;
@@ -595,10 +644,17 @@ void blockrender_model_immediate(BState s, World *w, int x, int y, int z, int li
 /* RenderItem.renderModel / renderQuads: colour = ItemColors tint (or white) * brightness, overwriting the baked
  * shade (putColor4). Normals are emitted per quad so the caller's GL lighting (RenderHelper item lighting) applies. */
 void blockrender_item_model(const BakedModel *m, int item_id, int damage, float brightness) {
+    float rgb[3] = {brightness, brightness, brightness};
+    blockrender_item_model_rgb(m, item_id, damage, rgb);
+}
+
+/* the same with the lightmap colour per channel (only the OpenGL 1.1 path folds it in; with the lightmap unit the
+ * caller passes white): items lit by a torch are warm and by the moon blue, like the blocks around them */
+void blockrender_item_model_rgb(const BakedModel *m, int item_id, int damage, const float light[3]) {
     if (!m || m->quad_count <= 0) return;
-    float br = clampf(brightness, 0.0f, 1.0f);
+    float lr = clampf(light[0], 0.0f, 1.0f), lg = clampf(light[1], 0.0f, 1.0f), lb = clampf(light[2], 0.0f, 1.0f);
     int last_tint = -2, color = 0xFFFFFF;
-    glBegin(GL_QUADS);
+    rb_begin(GL_QUADS);
     for (int i = 0; i < m->quad_count; i++) {
         const BakedQuad *q = &m->quads[i];
         int c = 0xFFFFFF;
@@ -606,13 +662,13 @@ void blockrender_item_model(const BakedModel *m, int item_id, int damage, float 
             if (q->tint_index != last_tint) { color = render_item_tint_lookup(item_id, damage, q->tint_index); last_tint = q->tint_index; }
             c = color;
         }
-        glColor4ub((GLubyte)(int)((float)(c >> 16 & 0xFF) * br), (GLubyte)(int)((float)(c >> 8 & 0xFF) * br),
-                   (GLubyte)(int)((float)(c & 0xFF) * br), 255);
-        glNormal3f((float)FACE_DX[q->face], (float)FACE_DY[q->face], (float)FACE_DZ[q->face]);
+        rb_color4ub((GLubyte)(int)((float)(c >> 16 & 0xFF) * lr), (GLubyte)(int)((float)(c >> 8 & 0xFF) * lg),
+                   (GLubyte)(int)((float)(c & 0xFF) * lb), 255);
+        rb_normal3f((float)FACE_DX[q->face], (float)FACE_DY[q->face], (float)FACE_DZ[q->face]);
         for (int v = 0; v < 4; v++) {
-            glTexCoord2f(q->uv[v][0], q->uv[v][1]);
-            glVertex3f(q->pos[v][0], q->pos[v][1], q->pos[v][2]);
+            rb_texcoord2f(q->uv[v][0], q->uv[v][1]);
+            rb_vertex3f(q->pos[v][0], q->pos[v][1], q->pos[v][2]);
         }
     }
-    glEnd();
+    rb_end();
 }

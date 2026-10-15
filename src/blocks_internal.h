@@ -75,6 +75,9 @@ int  block_is_exception_for_attaching(const Block *b);   /* Block.isExceptionBlo
 int  block_can_sustain_plant_default(BState soil);        /* grass/dirt/farmland (BlockBush.canSustainBush) */
 void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune);  /* dropBlockAsItem */
 void block_drop_as_item_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune);
+/* Block.harvesters: the player harvesting the block whose drops are being made (Forge's HarvestDropsEvent names it),
+ * set by the harvest around its drops; NULL otherwise. Per thread. */
+void block_set_harvester(Entity *player);
 void block_spawn_as_entity(World *w, int x, int y, int z, ItemStack st);
 /* EntityFallingBlock -> BlockFalling callbacks (anvil land / break events, concrete powder hardening in liquid) */
 void block_falling_on_end(World *w, int x, int y, int z, BState falling, BState hit);

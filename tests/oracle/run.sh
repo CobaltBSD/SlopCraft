@@ -10,6 +10,8 @@
 #   sh tests/oracle/run.sh pop SEED DIM TYPE CX CZ R       generation, population and cascades of the (2R+1)^2 chunks
 #                                                          around (CX, CZ), asked for in the same order on both sides
 #   sh tests/oracle/run.sh fixtures                        the values tests/test_gen.c's test_vanilla_fixtures pins
+#   sh tests/oracle/run.sh debug                           the debug world's state grid at y 70 (ChunkGeneratorDebug's
+#                                                          ALL_VALID_STATES) over every cell it covers, plus the floor
 #
 # Run from the project root after `make` (the engine side links every engine object, like build/runtests.sh). Needs
 # the JDK under tools/, the client jar and its libraries under libraries/, and tools/mcp. Writes only to build/oracle.
@@ -68,6 +70,13 @@ pop)
   python tests/oracle/oracle.py pop $t.v.bin $t.e.bin ;;
 fixtures)
   oracle fixtures 12345 2>&1 | grep -o 'fixture .*' ;;
+debug)
+  t=$O/debug
+  oracle debugstates 0 $t.v.txt > $t.log 2>&1 || { tail $t.log; exit 1; }
+  awk 'BEGIN { for (x = -1; x <= 10; x++) for (z = -1; z <= 10; z++) print x, z }' > $t.txt
+  engine final 0 0 debug_all_block_states $t.txt $t.e.bin 1 "" || exit 1
+  echo "== debug world"
+  python tests/oracle/oracle.py debug $t.v.txt $t.e.bin ;;
 *)
   sed -n '2,17p' "$0"; exit 2 ;;
 esac

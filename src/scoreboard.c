@@ -860,8 +860,9 @@ void sb_clear(void) {
 
 /* ================================================================== 5. entities */
 
+/* Entity.getCachedUniqueIdString, or for a player its getName - every player its own, the server's or not */
 const char *sb_entity_entry(const Entity *e, char *buf, size_t n) {
-    if (e && e->kind == ENT_PLAYER && e->player) { snprintf(buf, n, "%s", sb_player_name()); return buf; }
+    if (e && e->kind == ENT_PLAYER && e->player) { snprintf(buf, n, "%s", entity_player_name(e)); return buf; }
     char u[40];
     uuid_to_string(e ? e->uuid_most : 0, e ? e->uuid_least : 0, u);
     snprintf(buf, n, "%s", u);
@@ -963,30 +964,31 @@ static int any_objective_with(int criteria) {
 }
 
 /* EntityPlayerMP.addStat: getObjectivesFromCriteria(stat.getCriteria()) -> increaseScore(amount) */
-void sb_on_stat(const char *stat, int amount) {
-    if (!stat || !live() || S.nobj == 0) return;
+void sb_on_stat(const char *holder, const char *stat, int amount) {
+    if (!stat || !holder || !live() || S.nobj == 0) return;
     int c = sb_criteria_find(stat);
     if (c < 0 || !any_objective_with(c)) return;
     for (int i = 0; i < S.nobj; i++)
-        if (S.objs[i]->criteria == c) sb_score_add(sb_score(sb_player_name(), S.objs[i]), amount);
+        if (S.objs[i]->criteria == c) sb_score_add(sb_score(holder, S.objs[i]), amount);
 }
 /* EntityPlayerMP.takeStat: the scores become 0 */
-void sb_take_stat(const char *stat) {
-    if (!stat || !live() || S.nobj == 0) return;
+void sb_take_stat(const char *holder, const char *stat) {
+    if (!stat || !holder || !live() || S.nobj == 0) return;
     int c = sb_criteria_find(stat);
     for (int i = 0; c >= 0 && i < S.nobj; i++)
-        if (S.objs[i]->criteria == c) sb_score_set(sb_score(sb_player_name(), S.objs[i]), 0);
+        if (S.objs[i]->criteria == c) sb_score_set(sb_score(holder, S.objs[i]), 0);
 }
 
 static void increment_all(int criteria, const char *entry) {
     for (int i = 0; i < S.nobj; i++) if (S.objs[i]->criteria == criteria) sb_score_add(sb_score(entry, S.objs[i]), 1);
 }
 
-/* EntityPlayerMP.awardKillScore(victim) for the local player: totalKillCount (+ playerKillCount), then
+/* EntityPlayerMP.awardKillScore(victim) for the killing player: totalKillCount (+ playerKillCount), then
  * awardTeamKillScores: killedByTeam.<killer's colour> for the victim, teamkill.<victim's colour> for the killer */
 static void award_kill_score(Entity *killer, Entity *victim) {
     if (killer == victim) return;
-    const char *me = sb_player_name();
+    char mbuf[64];
+    const char *me = sb_entity_entry(killer, mbuf, sizeof mbuf);
     SbObjective **list = xmalloc(sizeof(SbObjective *) * (size_t)(S.nobj * 3 + 1));
     int n = 0;
     for (int i = 0; i < S.nobj; i++) if (S.objs[i]->criteria == CR_TOTAL_KILLS) list[n++] = S.objs[i];
@@ -1008,8 +1010,10 @@ void sb_on_death(Entity *victim, Entity *attacker) {
     if (victim->kind == ENT_PLAYER && victim->player) {
         /* EntityPlayerMP.onDeath: deathCount; the attacker's awardKillScore does nothing for a mob (and the player can
          * not be credited with its own kill); addStat(DEATHS) comes through stat_add; takeStat(TIME_SINCE_DEATH) */
-        increment_all(CR_DEATHS, sb_player_name());
-        sb_take_stat("stat.timeSinceDeath");
+        char vbuf[64];
+        const char *vname = sb_entity_entry(victim, vbuf, sizeof vbuf);
+        increment_all(CR_DEATHS, vname);
+        sb_take_stat(vname, "stat.timeSinceDeath");
         return;
     }
     /* EntityLivingBase.onDeath: getAttackingEntity().awardKillScore(this, scoreValue, source) */
@@ -1019,26 +1023,27 @@ void sb_on_death(Entity *victim, Entity *attacker) {
 
 /* EntityPlayerMP.onUpdateEntity: each criterion is written (getOrCreateScore + setScorePoints) when its value differs
  * from the last one written by this player object (the lasts start at Integer.MIN_VALUE / Float.MIN_VALUE) */
-static struct { Player *p; float health; int food, air, armor, xp, level; } LAST;
-static void update_criteria(int criteria, int value) {
-    for (int i = 0; i < S.nobj; i++) if (S.objs[i]->criteria == criteria) sb_score_set(sb_score(sb_player_name(), S.objs[i]), value);
+static void update_criteria(const char *holder, int criteria, int value) {
+    for (int i = 0; i < S.nobj; i++) if (S.objs[i]->criteria == criteria) sb_score_set(sb_score(holder, S.objs[i]), value);
 }
 void sb_player_tick(Player *p) {
     if (!p || !live()) return;
-    if (LAST.p != p) {
-        LAST.p = p;
-        LAST.health = 1.4E-45f;
-        LAST.food = LAST.air = LAST.armor = LAST.xp = LAST.level = INT_MIN;
+    if (!p->sb_last_set) {
+        p->sb_last_set = 1;
+        p->sb_last_health = 1.4E-45f;
+        p->sb_last_food = p->sb_last_air = p->sb_last_armor = p->sb_last_xp = p->sb_last_level = INT_MIN;
     }
     Entity *e = &p->e;
+    char nbuf[64];
+    const char *me = sb_entity_entry(e, nbuf, sizeof nbuf);
     float h = e->health + entity_absorption(e);
-    if (h != LAST.health) { LAST.health = h; update_criteria(CR_HEALTH, (int)ceilf(h)); }
-    if (p->food.food_level != LAST.food) { LAST.food = p->food.food_level; update_criteria(CR_FOOD, LAST.food); }
-    if (e->air != LAST.air) { LAST.air = e->air; update_criteria(CR_AIR, LAST.air); }
+    if (h != p->sb_last_health) { p->sb_last_health = h; update_criteria(me, CR_HEALTH, (int)ceilf(h)); }
+    if (p->food.food_level != p->sb_last_food) { p->sb_last_food = p->food.food_level; update_criteria(me, CR_FOOD, p->sb_last_food); }
+    if (e->air != p->sb_last_air) { p->sb_last_air = e->air; update_criteria(me, CR_AIR, p->sb_last_air); }
     int armor = living_total_armor(e);
-    if (armor != LAST.armor) { LAST.armor = armor; update_criteria(CR_ARMOR, armor); }
-    if (p->xp_total != LAST.xp) { LAST.xp = p->xp_total; update_criteria(CR_XP, LAST.xp); }
-    if (p->xp_level != LAST.level) { LAST.level = p->xp_level; update_criteria(CR_LEVEL, LAST.level); }
+    if (armor != p->sb_last_armor) { p->sb_last_armor = armor; update_criteria(me, CR_ARMOR, armor); }
+    if (p->xp_total != p->sb_last_xp) { p->sb_last_xp = p->xp_total; update_criteria(me, CR_XP, p->sb_last_xp); }
+    if (p->xp_level != p->sb_last_level) { p->sb_last_level = p->xp_level; update_criteria(me, CR_LEVEL, p->sb_last_level); }
 }
 
 /* ServerWorldEventHandler.onEntityRemoved -> Scoreboard.removeEntity: a dead non-player loses its scores and team */
@@ -1063,44 +1068,35 @@ void sb_read_entity_team(Entity *e, const Nbt *t) {
 
 /* ================================================================== 7. the client mirror */
 
-static void mirror_clear(void) {
-    memset(g_net.objectives, 0, sizeof g_net.objectives);
-    memset(g_net.scores, 0, sizeof g_net.scores);
-    memset(g_net.teams, 0, sizeof g_net.teams);
-    memset(g_net.display_slot, 0, sizeof g_net.display_slot);
-}
+static void mirror_clear(void) { net_mirror_clear(); }
 
 /* The client scoreboard as ServerScoreboard's packets leave it: the objectives shown in a display slot with the scores
- * the client was sent, every team with its members, the display slots. Limited by the mirror's array sizes. */
+ * the client was sent, every team with its members, the display slots. */
 void sb_sync_client(void) {
     if (net_active() || !live()) return;
     if (!S.client_dirty && S.mirror_used) return;
     S.client_dirty = 0;
     S.mirror_used = 1;
     mirror_clear();
-    int no = 0;
     SbObjective **objs = xmalloc(sizeof(SbObjective *) * (size_t)(S.nobj ? S.nobj : 1));
     int n = by_seq_objs(objs, S.nobj);
-    for (int i = 0; i < n && no < NET_MAX_OBJECTIVES; i++) {
+    for (int i = 0; i < n; i++) {
         SbObjective *o = objs[i];
         if (!o->added) continue;
-        NetObjective *m = &g_net.objectives[no++];
-        m->used = 1;
+        NetObjective *m = net_mirror_new_objective();
         snprintf(m->name, sizeof m->name, "%s", o->name);
         snprintf(m->display, sizeof m->display, "%s", o->display);
         m->render_type = o->render == SB_HEARTS;
     }
     free(objs);
-    int ns = 0;
     const char **names = xmalloc(sizeof(char *) * (size_t)(S.nent ? S.nent : 1));
     int ne = sb_entries(names, S.nent);
-    for (int i = 0; i < ne && ns < NET_MAX_SCORES; i++) {
+    for (int i = 0; i < ne; i++) {
         SbEntry *e = entry_find(names[i]);
-        for (int k = 0; e && k < e->n && ns < NET_MAX_SCORES; k++) {
+        for (int k = 0; e && k < e->n; k++) {
             SbScore *s = e->v[k];
             if (!s->obj->added || !s->client_known) continue;
-            NetScore *m = &g_net.scores[ns++];
-            m->used = 1;
+            NetScore *m = net_mirror_new_score();
             snprintf(m->entry, sizeof m->entry, "%s", e->name);
             snprintf(m->objective, sizeof m->objective, "%s", s->obj->name);
             m->value = s->value;
@@ -1109,10 +1105,9 @@ void sb_sync_client(void) {
     free(names);
     for (int i = 0; i < SB_SLOTS && i < NET_DISPLAY_SLOTS; i++)
         if (S.slots[i]) snprintf(g_net.display_slot[i], sizeof g_net.display_slot[i], "%s", S.slots[i]->name);
-    for (int i = 0; i < S.nteam && i < NET_MAX_TEAMS; i++) {
+    for (int i = 0; i < S.nteam; i++) {
         SbTeam *t = S.teams[i];
-        NetTeam *m = &g_net.teams[i];
-        m->used = 1;
+        NetTeam *m = net_mirror_new_team();
         snprintf(m->name, sizeof m->name, "%s", t->name);
         snprintf(m->display, sizeof m->display, "%s", t->display);
         snprintf(m->prefix, sizeof m->prefix, "%s", t->prefix);
@@ -1123,8 +1118,7 @@ void sb_sync_client(void) {
         snprintf(m->collision, sizeof m->collision, "%s", COLL_NAMES[t->collision]);
         const char **mem = xmalloc(sizeof(char *) * (size_t)(t->member_count ? t->member_count : 1));
         int nm = sb_team_members(t, mem, t->member_count);
-        for (int k = 0; k < nm && m->member_count < NET_MAX_TEAM_MEMBERS; k++)
-            snprintf(m->members[m->member_count++], sizeof m->members[0], "%s", mem[k]);
+        for (int k = 0; k < nm; k++) net_mirror_team_add_member(m, mem[k]);
         free(mem);
     }
 }
@@ -1154,6 +1148,12 @@ const char *sb_client_decorate(Entity *e, const char *name, char *out, size_t n)
     if (!t) snprintf(out, n, "%s", name);
     else snprintf(out, n, "%s%s%s", t->prefix, name, t->suffix);
     return out;
+}
+
+/* rendering (rnd): the client team's prefix (Render.getTeamColor reads its formatting), "" without a team */
+const char *sb_client_team_prefix(Entity *e) {
+    const NetTeam *t = client_team(e);
+    return t ? t->prefix : "";
 }
 
 /* Entity.isInvisibleToPlayer(mc.player) */

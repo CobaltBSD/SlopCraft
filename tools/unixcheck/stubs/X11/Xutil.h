@@ -7,6 +7,8 @@ typedef struct { unsigned char *value; Atom encoding; int format; unsigned long 
 #define XLookupKeySym 3
 #define XLookupBoth 4
 #define XUTF8StringStyle 4
+#define VisualIDMask 0x1
+#define VisualScreenMask 0x2
 XVisualInfo *XGetVisualInfo(Display *d, long mask, XVisualInfo *tmpl, int *n);
 Status Xutf8TextListToTextProperty(Display *d, char **list, int count, int style, XTextProperty *prop);
 void Xutf8SetWMProperties(Display *d, Window w, const char *window_name, const char *icon_name,

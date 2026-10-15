@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "stubtest",
+    "name": "StubTest",
+    "description": "Calls the members of the engine's classes that used to answer a constant - a player's statistics, attributes, luck, sleep, main hand and recipe book, the level's info, the server's folder, a mod's own explosion, an item's age, light, teams - and writes what each answered: the acceptance test for the forge stubs sweep.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

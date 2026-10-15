@@ -1,12 +1,12 @@
 /* test_gen.c - world generation tests without the block registry.
- * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c + datafix.c; the World / block-state functions the
+ * Links only gen_*.c + mathx.c + util.c + json.c + nbt.c + compress.c + zip.c + datafix.c + cpu.c; the World / block-state functions the
  * generator needs are provided here by a minimal in-memory world that stores legacy (id << 4 | meta) values.
  * Build + run from the project root (Git Bash):
  *   export PATH="$PWD/tools/llvm-mingw-20260908-ucrt-x86_64/bin:$PATH"
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_gen.exe tests/test_gen.c \
  *     src/gen.c src/gen_noise.c src/gen_layer.c src/gen_biome.c src/gen_overworld.c src/gen_carvers.c \
  *     src/gen_features.c src/gen_structures.c src/gen_flat.c src/gen_hell.c src/gen_end.c src/gen_pool.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c \
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/zip.c src/datafix.c src/cpu.c \
  *     -Itools/deps/include -Ltools/deps/lib -lz && ./build/test_gen.exe
  *   (datafix.c: templates go through the STRUCTURE data fixer like TemplateManager.readTemplateFromStream)
  * The structure section reads templates from the imported default resources (resources/assets/...) when present. */
@@ -52,7 +52,10 @@ void entity_world_gen_spawning(World *w, int biome, int cx, int cz, JRandom *ran
 }
 /* structure entity hooks: record what the generator asked for */
 #define MAX_SPAWNED 4096
-static struct { char name[40]; double x, y, z; int prof; char loot[64]; } spawned[MAX_SPAWNED];
+static struct {
+    char name[40]; double x, y, z; int prof; char loot[64];
+    float yaw; int facing, tx, ty, tz; int64_t uuid_most;   /* template entities */
+} spawned[MAX_SPAWNED];
 static int nspawned;
 static int count_spawned(const char *name) {
     int n = 0;
@@ -69,6 +72,20 @@ struct Entity *entity_spawn_structure_mob(World *w, const char *name, double x, 
         nspawned++;
     }
     return NULL;
+}
+struct Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world);
+int entity_spawn_template(World *w, const Nbt *tag, float yaw) {
+    int i = nspawned;
+    entity_create_from_nbt(w, tag, 0);
+    if (i < nspawned) {
+        spawned[i].yaw = yaw;
+        spawned[i].facing = (int)nbt_int(tag, "Facing", -1);
+        spawned[i].tx = (int)nbt_int(tag, "TileX", 0);
+        spawned[i].ty = (int)nbt_int(tag, "TileY", 0);
+        spawned[i].tz = (int)nbt_int(tag, "TileZ", 0);
+        spawned[i].uuid_most = nbt_int(tag, "UUIDMost", 0);
+    }
+    return 1;
 }
 struct Entity *entity_create_from_nbt(World *w, const Nbt *tag, int add_to_world) {
     (void)w; (void)add_to_world;
@@ -151,6 +168,9 @@ int world_set_state(World *w, int x, int y, int z, BState s, int flags) {
 
 void world_check_light(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; }
 void world_chunk_set_skylight_updated(World *w, Chunk *c) { (void)w; (void)c; }
+void tile_spawner_mark_new(Nbt *t) { (void)t; }   /* tileentity.c: a new spawner's potentialSpawns link */
+/* world.c: a template's registry numbers through the save's id maps - this world has none, so they stay */
+void world_regids_template_translate(World *w, Nbt *root, int to_world) { (void)w; (void)root; (void)to_world; }
 
 int world_get_height(World *w, int x, int z) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
@@ -368,6 +388,92 @@ static uint32_t box_hash(World *w, int x0, int y0, int z0, int x1, int y1, int z
     return h;
 }
 
+/* NoiseGeneratorImproved.populateNoiseArray (3D) and NoiseGeneratorOctaves.generateNoiseOctaves exactly as vanilla
+ * writes them, as the reference for gen_noise.c, whose 3D case is reorganised and has SIMD tails (src/cpu.c picks
+ * them; SC_SIMD=none / sse2 / avx runs this test on each). Every double must agree, not just come close. */
+static double ref_lerp(double t, double a, double b) { return a + t * (b - a); }
+static double ref_grad(int h, double x, double y, double z) {
+    static const double GX[16] = {1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0};
+    static const double GY[16] = {1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1};
+    static const double GZ[16] = {0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1};
+    h &= 15;
+    return GX[h] * x + GY[h] * y + GZ[h] * z;
+}
+static void ref_octaves3(const NoiseOctaves *o, double *arr, int x, int y, int z, int xs, int ys, int zs, double sx, double sy, double sz) {
+    memset(arr, 0, sizeof(double) * (size_t)xs * (size_t)ys * (size_t)zs);
+    double amp = 1.0;
+    for (int oc = 0; oc < o->count; oc++) {
+        const NoiseImproved *g = &o->gen[oc];
+        const int *p = g->p;
+        double ox = (double)x * amp * sx, oy = (double)y * amp * sy, oz = (double)z * amp * sz;
+        int64_t lx = mh_lfloor(ox), lz = mh_lfloor(oz);
+        ox -= (double)lx; oz -= (double)lz;
+        lx %= 16777216LL; lz %= 16777216LL;
+        ox += (double)lx; oz += (double)lz;
+        double ssx = sx * amp, ssy = sy * amp, ssz = sz * amp, inv = 1.0 / amp;
+        int idx = 0, last_py = -1, aa = 0, ab = 0, ba = 0, bb = 0;
+        double l1 = 0, l2 = 0, l3 = 0, l4 = 0;
+        for (int i = 0; i < xs; i++) {
+            double dx = ox + (double)i * ssx + g->xo;
+            int ix = jd2i(dx); if (dx < (double)ix) --ix;
+            int px = ix & 255; dx -= (double)ix;
+            double fx = dx * dx * dx * (dx * (dx * 6.0 - 15.0) + 10.0);
+            for (int j = 0; j < zs; j++) {
+                double dz = oz + (double)j * ssz + g->zo;
+                int iz = jd2i(dz); if (dz < (double)iz) --iz;
+                int pz = iz & 255; dz -= (double)iz;
+                double fz = dz * dz * dz * (dz * (dz * 6.0 - 15.0) + 10.0);
+                for (int k = 0; k < ys; k++) {
+                    double dy = oy + (double)k * ssy + g->yo;
+                    int iy = jd2i(dy); if (dy < (double)iy) --iy;
+                    int py = iy & 255; dy -= (double)iy;
+                    double fy = dy * dy * dy * (dy * (dy * 6.0 - 15.0) + 10.0);
+                    if (k == 0 || py != last_py) {
+                        last_py = py;
+                        int a = p[px] + py; aa = p[a] + pz; ab = p[a + 1] + pz;
+                        int b = p[px + 1] + py; ba = p[b] + pz; bb = p[b + 1] + pz;
+                        l1 = ref_lerp(fx, ref_grad(p[aa], dx, dy, dz), ref_grad(p[ba], dx - 1.0, dy, dz));
+                        l2 = ref_lerp(fx, ref_grad(p[ab], dx, dy - 1.0, dz), ref_grad(p[bb], dx - 1.0, dy - 1.0, dz));
+                        l3 = ref_lerp(fx, ref_grad(p[aa + 1], dx, dy, dz - 1.0), ref_grad(p[ba + 1], dx - 1.0, dy, dz - 1.0));
+                        l4 = ref_lerp(fx, ref_grad(p[ab + 1], dx, dy - 1.0, dz - 1.0), ref_grad(p[bb + 1], dx - 1.0, dy - 1.0, dz - 1.0));
+                    }
+                    double v = ref_lerp(fz, ref_lerp(fy, l1, l2), ref_lerp(fy, l3, l4));
+                    arr[idx] = arr[idx] + v * inv;
+                    idx++;
+                }
+            }
+        }
+        amp /= 2.0;
+    }
+}
+
+static void test_noise_identity(void) {
+    NoiseOctaves o;
+    JRandom r, q;
+    jr_seed(&r, 1234567);
+    noise_octaves_init(&o, &r, 16);
+    jr_seed(&q, 99);
+    static double a[40 * 17 * 17], b[40 * 17 * 17];
+    int bad = 0, calls = 0;
+    for (int t = 0; t < 3000; t++) {
+        int xs = 1 + jr_next_int_n(&q, 17), ys = 2 + jr_next_int_n(&q, 39), zs = 1 + jr_next_int_n(&q, 17);
+        int big = jr_next_int_n(&q, 4) == 0;
+        int x = jr_next_int_n(&q, big ? 2000000000 : 20000) - (big ? 1000000000 : 10000);
+        int y = jr_next_int_n(&q, 600) - 300;
+        int z = jr_next_int_n(&q, big ? 2000000000 : 20000) - (big ? 1000000000 : 10000);
+        double sx = jr_next_double(&q) * (jr_next_bool(&q) ? 1000.0 : 1.0);
+        double sy = jr_next_double(&q) * (jr_next_bool(&q) ? 3000.0 : 1.0);
+        double sz = jr_next_double(&q) * (jr_next_bool(&q) ? 1000.0 : 1.0);
+        if (t < 50) { xs = 5; ys = 33; zs = 5; x = t * 4; z = -t * 4; y = 0; sx = sz = 684.412; sy = t & 1 ? 684.412 : 684.412 / 160.0; }
+        noise_octaves_gen3(&o, a, x, y, z, xs, ys, zs, sx, sy, sz);
+        ref_octaves3(&o, b, x, y, z, xs, ys, zs, sx, sy, sz);
+        calls++;
+        if (memcmp(a, b, sizeof(double) * (size_t)(xs * ys * zs))) bad++;
+    }
+    printf("noise: %d octave calls against vanilla's loop, %d differ\n", calls, bad);
+    CHECK(bad == 0);
+}
+
 static void test_vanilla_fixtures(void) {
     /* 1. The terrain of the chunk the Forge route left uncarved (seed 12345, chunk -13,10: vanilla's MapGenCaves carves
      *    1958 blocks of it between y 11 and 50) and its neighbours, as ChunkGeneratorOverworld.generateChunk leaves it.
@@ -537,7 +643,9 @@ static void test_structure_io(World *w) {
         int fx = S[si].x, fz = S[si].z;
         if (!strcmp(name, "Fortress") || !strcmp(name, "EndCity")) {
             ChunkGenerator *g = gen_create("default", "", 1234567890123LL, S[si].dim, 1);
-            CHECK(structs_find_nearest(g, NULL, name, 0, 0, &fx, &fz));
+            /* MapGenNetherBridge.getNearestStructurePos needs the world that generate() gives it */
+            gen_warm_structures(g, NULL, 0, 0);
+            CHECK(structs_find_nearest(g, NULL, name, 0, 0, &fx, &fz) == 1);
             gen_destroy(g);
         }
         SioRun *a = xcalloc(1, sizeof *a), *b = xcalloc(1, sizeof *b);
@@ -752,10 +860,177 @@ static void test_structure_io(World *w) {
     }
 }
 
+/* ---- the parity sweep's fixes: generator options read as Gson's strict reader and JsonUtils read them,
+ * structure lookups per generator like vanilla's, template entities, the save's TemplateManager ---- */
+static Nbt *tlist(const char *name, TagType t) {
+    Nbt *l = nbt_new(TAG_LIST, name);
+    l->list_type = t;
+    return l;
+}
+static Nbt *tnum(TagType t, double v) {
+    Nbt *n = nbt_new(t, NULL);
+    if (t == TAG_FLOAT || t == TAG_DOUBLE) n->v.d = v;
+    else n->v.i = (int64_t)v;
+    return n;
+}
+/* a one-entity template: pos (0.5, 0.5, 0.03125) in block (0, 0, 0) */
+static Nbt *one_entity_template(Nbt *ent) {
+    Nbt *root = nbt_new(TAG_COMPOUND, "");
+    Nbt *size = tlist("size", TAG_INT);
+    for (int i = 0; i < 3; i++) nbt_add(size, tnum(TAG_INT, 1));
+    nbt_add(root, size);
+    nbt_add(root, tlist("palette", TAG_COMPOUND));
+    nbt_add(root, tlist("blocks", TAG_COMPOUND));
+    Nbt *ents = tlist("entities", TAG_COMPOUND), *e = nbt_new(TAG_COMPOUND, NULL);
+    Nbt *pos = tlist("pos", TAG_DOUBLE), *bp = tlist("blockPos", TAG_INT);
+    nbt_add(pos, tnum(TAG_DOUBLE, 0.5)); nbt_add(pos, tnum(TAG_DOUBLE, 0.5)); nbt_add(pos, tnum(TAG_DOUBLE, 0.03125));
+    for (int i = 0; i < 3; i++) nbt_add(bp, tnum(TAG_INT, 0));
+    nbt_add(e, pos);
+    nbt_add(e, bp);
+    free(ent->name);
+    ent->name = xstrdup("nbt");
+    nbt_add(e, ent);
+    nbt_add(ents, e);
+    nbt_add(root, ents);
+    nbt_set_int(root, TAG_INT, "DataVersion", 1343);
+    return root;
+}
+
+static void test_sweep_worldgen(World *w) {
+    /* ChunkGeneratorSettings.Factory.jsonToFactory */
+    GenSettings s;
+    gen_settings_parse(&s, "{\"seaLevel\":70}");
+    CHECK(s.seaLevel == 70);
+    gen_settings_parse(&s, "{\"coordinateScale\":100,\"seaLevel\":\"70\",\"useCaves\":false}");
+    CHECK(s.coordinateScale == 100.0f && s.seaLevel == 63 && s.useCaves == 1);       /* a string is no Int: stops */
+    gen_settings_parse(&s, "{\"useCaves\":0,\"dungeonChance\":3}");
+    CHECK(s.useCaves == 0 && s.dungeonChance == 3);                                  /* parseBoolean("0"), goes on */
+    gen_settings_parse(&s, "{\"useCaves\":false,\"useDungeons\":\"TRUE\",\"useRavines\":\"yes\"}");
+    CHECK(s.useCaves == 0 && s.useDungeons == 1 && s.useRavines == 0);
+    gen_settings_parse(&s, "{\"useCaves\":FALSE,\"seaLevel\":12}");
+    CHECK(s.useCaves == 0 && s.seaLevel == 12);                                      /* peekKeyword ignores case */
+    static const char *const strict_errors[] = {
+        "{\"seaLevel\":70,}", "{\"seaLevel\":70 /*c*/}", "{'seaLevel':70}", "{seaLevel:70}", "{\"seaLevel\":070}",
+        "{\"seaLevel\"=70}", "{\"seaLevel\":70;\"useCaves\":false}", "{\"seaLevel\":NaN}", "{\"seaLevel\":70,\"x\":[1,]}",
+        "{\"seaLevel\":70,\"x\":\"\\q\"}", "{\"seaLevel\":70,\"x\":\"\\u12G4\"}", "{\"seaLevel\":7.}", "[{\"seaLevel\":70}]",
+        "{\"seaLevel\":70", "{\"seaLevel\":-}",
+    };
+    for (size_t i = 0; i < sizeof strict_errors / sizeof strict_errors[0]; i++) {
+        gen_settings_parse(&s, strict_errors[i]);
+        if (s.seaLevel != 63) printf("strict JSON accepted: %s\n", strict_errors[i]);
+        CHECK(s.seaLevel == 63);
+    }
+    static const struct { const char *json; int sea; } ints[] = {
+        {"{\"seaLevel\":1e2}", 100}, {"{\"seaLevel\":63.9}", 63}, {"{\"seaLevel\":-0.5}", 0}, {"{\"seaLevel\":-63.9}", -63},
+        {"{\"seaLevel\":3000000000}", -1294967296}, {"{\"seaLevel\":-2147483649}", 2147483647}, {"{\"seaLevel\":1e40}", 0},
+        {"{\"seaLevel\":4.294967297E9}", 1}, {"{\"seaLevel\":70} trailing", 70}, {"{\"seaLevel\":70,\"seaLevel\":80}", 80},
+        {"{\"seaL\\u0065vel\":71}", 71}, {" \n{ \"seaLevel\" : 72 }", 72}, {"{\"x\":{\"seaLevel\":1},\"seaLevel\":73}", 73},
+    };
+    for (size_t i = 0; i < sizeof ints / sizeof ints[0]; i++) {
+        gen_settings_parse(&s, ints[i].json);
+        if (s.seaLevel != ints[i].sea) printf("%s -> seaLevel %d, want %d\n", ints[i].json, s.seaLevel, ints[i].sea);
+        CHECK(s.seaLevel == ints[i].sea);
+    }
+    gen_settings_parse(&s, "{\"coordinateScale\":0.1,\"heightScale\":1e40,\"baseSize\":null,\"stretchY\":5}");
+    CHECK(s.coordinateScale == 0.1f && isinf(s.heightScale) && s.baseSize == 8.5f && s.stretchY == 12.0f);
+
+    /* getNearestStructurePos per generator */
+    int x, z;
+    ChunkGenerator *g = gen_create("customized", "{\"useVillages\":false,\"useStrongholds\":false,\"useMansions\":false}",
+                                   1234567890123LL, 0, 1);
+    gen_warm_structures(g, NULL, 0, 0);
+    CHECK(structs_find_nearest(g, NULL, "Village", 0, 0, &x, &z) == 1 && x == -776 && z == 824);   /* still answers */
+    CHECK(structs_find_nearest(g, NULL, "Mansion", 0, 0, &x, &z) == 1 && x == -1032 && z == 632);
+    CHECK(structs_find_nearest(g, NULL, "Stronghold", 0, 0, &x, &z) == -1);   /* MapGenStronghold.world is null */
+    CHECK(structs_find_nearest(g, NULL, "Fortress", 0, 0, &x, &z) == 0);
+    CHECK(structs_inside_structure(g, NULL, "Village", -776, 70, 824) == 0);  /* never generated: no starts */
+    gen_destroy(g);
+    g = gen_create("default", "", 1234567890123LL, 0, 0);                     /* structures off */
+    gen_warm_structures(g, NULL, 0, 0);
+    CHECK(structs_find_nearest(g, NULL, "Village", 0, 0, &x, &z) == 0);
+    CHECK(structs_possible_creatures(g, NULL, 0, 64, 0) == STRUCT_MOBS_NONE);
+    gen_destroy(g);
+    g = gen_create("flat", "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;village,biome_1", 1234567890123LL, 0, 0);
+    CHECK(structs_find_nearest(g, NULL, "Village", 0, 0, &x, &z) == 0);      /* no generators with structures off */
+    gen_destroy(g);
+    g = gen_create("flat", "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;village,biome_1", 1234567890123LL, 0, 1);
+    gen_warm_structures(g, NULL, 0, 0);
+    CHECK(structs_find_nearest(g, NULL, "Village", 0, 0, &x, &z) == 1);
+    CHECK(structs_find_nearest(g, NULL, "Monument", 0, 0, &x, &z) == 0);     /* not in the preset */
+    CHECK(structs_find_nearest(g, NULL, "Mansion", 0, 0, &x, &z) == 0);
+    gen_destroy(g);
+    g = gen_create("default", "", 1234567890123LL, -1, 0);                    /* a Nether with structures off */
+    gen_warm_structures(g, NULL, 0, 0);
+    CHECK(structs_find_nearest(g, NULL, "Fortress", 0, 0, &x, &z) == -1);    /* MapGenNetherBridge.world is null */
+    gen_recreate_structures(g, NULL, 0, 0);                                    /* a chunk read from disk */
+    CHECK(structs_find_nearest(g, NULL, "Fortress", 0, 0, &x, &z) == 1);
+    gen_destroy(g);
+
+    /* Template.addEntitiesToWorld */
+    w->generator = NULL;
+    Nbt *frame = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(frame, "id", "minecraft:item_frame");
+    nbt_set_int(frame, TAG_BYTE, "Facing", 2);                   /* north */
+    Nbt *root = one_entity_template(frame);
+    nspawned = 0;
+    gen_template_place_nbt(w, root, 10, 64, 20, 0, 1, 0, 1.0f, 0);   /* CLOCKWISE_90 */
+    CHECK(nspawned == 1 && spawned[0].facing == 3 && spawned[0].tx == 10 && spawned[0].ty == 64 && spawned[0].tz == 20);
+    CHECK(nspawned == 1 && spawned[0].yaw == -90.0f);
+    printf("template item frame: facing %d tile %d %d %d yaw %g\n", spawned[0].facing, spawned[0].tx, spawned[0].ty,
+           spawned[0].tz, spawned[0].yaw);
+    nbt_free(root);
+    Nbt *vil = nbt_new(TAG_COMPOUND, NULL);
+    nbt_set_string(vil, "id", "minecraft:villager");
+    Nbt *rot = tlist("Rotation", TAG_FLOAT);
+    nbt_add(rot, tnum(TAG_FLOAT, 450.0)); nbt_add(rot, tnum(TAG_FLOAT, 0.0));
+    nbt_add(vil, rot);
+    root = one_entity_template(vil);
+    nspawned = 0;
+    gen_template_place_nbt(w, root, 0, 64, 0, 1, 2, 0, 1.0f, 0);    /* LEFT_RIGHT, CLOCKWISE_180 */
+    gen_template_place_nbt(w, root, 0, 64, 0, 1, 2, 0, 1.0f, 0);
+    CHECK(nspawned == 2 && spawned[0].yaw == -270.0f);
+    CHECK(nspawned == 2 && spawned[0].uuid_most != spawned[1].uuid_most);  /* UUID.randomUUID() each time */
+    CHECK(nspawned == 2 && ((spawned[0].uuid_most >> 12) & 15) == 4);
+    nbt_free(root);
+
+    /* the save's TemplateManager: <world>/structures first, one cache per save, keyed by the path */
+    char dir[128], sdir[200], file[260];
+    snprintf(dir, sizeof dir, "build/test_gen_tm_%lu", (unsigned long)time(NULL) ^ (unsigned long)clock());
+    snprintf(sdir, sizeof sdir, "%s/structures/igloo", dir);
+    dir_create_all(sdir);
+    snprintf(file, sizeof file, "%s/igloo_top.nbt", sdir);
+    root = one_entity_template(nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_string(root, "author", "sweep");
+    CHECK(nbt_save_gzip(file, root));
+    nbt_free(root);
+    snprintf(w->dir, sizeof w->dir, "%s", dir);
+    const Nbt *t1 = gen_templates_get(w, "igloo/igloo_top");
+    CHECK(t1 && !strcmp(nbt_string(t1, "author", ""), "sweep"));
+    CHECK(gen_templates_get(w, "minecraft:Igloo/Igloo_Top") == t1);
+    Nbt *mine = one_entity_template(nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_string(mine, "author", "mine");
+    gen_templates_put(w, "fossils/fossil_spine_01", mine);
+    CHECK(gen_templates_get(w, "fossils/fossil_spine_01") == mine);
+    gen_templates_remove(w, "fossils/fossil_spine_01");
+    /* the jar's again: told apart by content, since the freed template's address may be the new one's */
+    if (have_resources) {
+        const Nbt *jar = gen_templates_get(w, "fossils/fossil_spine_01");
+        CHECK(jar && strcmp(nbt_string(jar, "author", ""), "mine"));
+    }
+    CHECK(gen_templates_get(w, "no/such_template") == NULL);
+    remove(file);
+    snprintf(sdir, sizeof sdir, "%s/structures/igloo", dir); rmdir(sdir);
+    snprintf(sdir, sizeof sdir, "%s/structures", dir); rmdir(sdir);
+    rmdir(dir);
+    w->dir[0] = 0;
+    if (have_resources) CHECK(gen_templates_get(w, "igloo/igloo_top") != NULL);   /* another save: the jar's */
+}
+
 int main(void) {
     have_resources = file_exists("resources/index.txt");
     if (!have_resources) printf("default resources not imported: template structures (igloos, end cities, mansions, fossils) are skipped\n");
     test_vanilla_fixtures();   /* first: it grows the session's first big tree */
+    test_noise_identity();
     /* ---- java.util.Random known values ---- */
     JRandom r;
     jr_seed(&r, 0);
@@ -1019,6 +1294,7 @@ int main(void) {
             w->generator = g;
             nspawned = 0;
             int fx = 0, fz = 0;
+            gen_warm_structures(g, w, 0, 0);    /* the spawn chunks: MapGenStronghold gets its world */
             int found = structs_find_nearest(g, w, names[si], 0, 0, &fx, &fz);
             /* MapGenMineshaft.getNearestStructurePos seeds its Random with (x ^ z) ^ seed, unlike generation, so vanilla
              * /locate Mineshaft points at chunks without one; probe a fixed area far enough out that the distance
@@ -1098,6 +1374,7 @@ int main(void) {
         /* structure positions (/locate from the origin) */
         static const char *snames[] = {"Village", "Temple", "Monument", "Mansion", "Stronghold", "Mineshaft"};
         int spos[6][2];
+        gen_warm_structures(g, w, 0, 0);
         for (int i = 0; i < 6; i++) {
             spos[i][0] = spos[i][1] = 0;
             CHECK(structs_find_nearest(g, w, snames[i], 0, 0, &spos[i][0], &spos[i][1]));
@@ -1204,6 +1481,8 @@ int main(void) {
         world_reset();
         gen_destroy(g);
     }
+
+    test_sweep_worldgen(w);
 
     if (fails) printf("%d FAILURES\n", fails);
     else printf("all gen tests passed\n");

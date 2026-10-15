@@ -299,11 +299,9 @@ Matching follows \java{EntitySelector.matchEntities} step by step:
   \item A non-zero \texttt{c} truncates the list, after reversing it for a negative count.
 \end{enumerate}
 
-\begin{deviation}{selectors search only the current dimension}
-Vanilla looks for entities in every loaded dimension when a selector has no \texttt{x}, \texttt{y}, \texttt{z},
-\texttt{r}, \texttt{rm}, \texttt{dx}, \texttt{dy} or \texttt{dz} argument. Only one world is open here
-(Chapter~\ref{ch:world}), so only the entities of the dimension the player is in can match.
-\end{deviation}
+Without any of \texttt{x}, \texttt{y}, \texttt{z}, \texttt{r}, \texttt{rm}, \texttt{dx}, \texttt{dy} or
+\texttt{dz} a selector searches every world the server has, in \texttt{server.worlds} order (the overworld, the
+Nether, the End, then the rest), as \java{EntitySelector.getWorlds} does; with one of them only the sender's world.
 
 \section{NBT arguments}
 
@@ -509,22 +507,16 @@ difference is \ckey{commands.compare.failed}.
 template. A numeric data value that does not match reports the actual and expected metadata; a state string reports
 the full state (\java{IBlockState.toString}) and the string given.
 
-\paragraph{\texttt{/blockdata}} (\java{CommandBlockData}) merges the tag into the tile entity's compound, forces
-\texttt{x y z}, and refuses a merge that changes nothing with \ckey{commands.blockdata.failed}, printing the
-compound. The block is then redrawn and \texttt{AffectedBlocks} is 1.
-
-\begin{deviation}{\texttt{/blockdata} and \texttt{/testforblock} see the stored tile compound}
-Vanilla serialises the live tile entity with \java{TileEntity.writeToNBT}, which lists every field including those at
-their defaults. Here tile entities are their stored compounds, which may omit fields at default values. The compound
-printed by \texttt{/blockdata} can be shorter than vanilla's, a tag that only restates a default counts as a change
-instead of being refused, and a \texttt{/testforblock} template that names a default-valued field the compound does
-not hold fails.
-\end{deviation}
-
-\begin{deviation}{block names in \texttt{/testforblock} messages}
-The failure message names the blocks through their items' display names where an item exists, so it can say
-``White Wool'' where vanilla's \java{Block.getLocalizedName} says ``Wool''.
-\end{deviation}
+\paragraph{\texttt{/blockdata}} (\java{CommandBlockData}) takes the tile entity's \java{writeToNBT}, merges the tag into
+it, forces \texttt{x y z}, and refuses a merge that changes nothing with \ckey{commands.blockdata.failed}, printing the
+compound in \java{NBTTagCompound}'s HashMap order. The merged compound is then read back (\java{readFromNBT}), the
+block is redrawn and \texttt{AffectedBlocks} is 1. The engine keeps a tile entity as its stored compound, so
+\texttt{writeToNBT} and \texttt{readFromNBT} are reproduced per tile entity class (\texttt{tile\_vanilla\_nbt}): the
+fields vanilla always writes (a lockable's \texttt{Lock}, a chest's \texttt{Items} even when empty, a furnace's
+counters as shorts), the defaults and clamps of each \texttt{readFromNBT} (a note block's 0--24, a structure block's
+$\pm32$), registry lookups (a flower pot's item) and re-serialized text components (signs, \texttt{LastOutput}).
+\texttt{/testforblock} matches its template against the same compound, and \texttt{/testforblocks} and
+\texttt{/clone} compare and copy it.
 
 \subsection{Entities}
 
@@ -535,14 +527,9 @@ the tag's \texttt{id} is set to the name and the entity is created from the tag;
 \java{EntityLiving.onInitialSpawn} (random equipment, variants). Failure is \ckey{commands.summon.failed}.
 
 \paragraph{\texttt{/entitydata}} (\java{CommandEntityData}) refuses players (\ckey{commands.entitydata.noPlayers}),
-serialises the entity as \java{CommandBase.entityToNBT} does (no \texttt{id}), merges the tag, and refuses a merge
-that changes nothing.
-
-\begin{deviation}{\texttt{/entitydata} replaces the entity}
-Vanilla calls \java{Entity.readFromNBT} on the existing object. Here the merged compound is loaded into a new entity
-with the same UUID, riders and vehicle, and the old one is removed. The runtime entity id changes, and AI state that
-is not saved --- current targets, paths, task timers --- starts afresh.
-\end{deviation}
+serialises the entity as \java{CommandBase.entityToNBT} does (no \texttt{id}), merges the tag without its
+\texttt{UUIDMost} / \texttt{UUIDLeast}, refuses a merge that changes nothing, and reads the result into the entity
+itself (\java{Entity.readFromNBT}): its runtime id, riders and AI state stay.
 
 \paragraph{\texttt{/kill}} (\java{CommandKill}) without arguments kills the sender, which must be the player. Living
 entities take \java{Float.MAX\_VALUE} out-of-world damage, which also kills creative players; other entities are
@@ -614,15 +601,19 @@ counts without removing and answers \ckey{commands.clear.testing}. No matching i
 name is \ckey{commands.generic.parameter.invalid}. A number with a leading zero is not a slot. For players, armour
 slots accept only matching armour or elytra, and anything in the head slot. For mobs, a stack is accepted in its own
 slot, in either hand, or in the head slot (\java{EntityLiving.replaceItemInInventory}). For blocks, chests, trapped
-chests, dispensers, droppers, hoppers, furnaces, brewing stands and shulker boxes are containers; a slot past the end
-is silently ignored.
+chests, dispensers, droppers, hoppers, furnaces, brewing stands, shulker boxes and beacons are containers (the tile
+entities that are an \java{IInventory}); a slot past the end is silently ignored and the success message still
+given. A container that still has a loot table rolls it first, as its \java{setInventorySlotContents} does.
 
-\begin{deviation}{unsupported \texttt{/replaceitem} targets}
-Villager inventories (\texttt{slot.villager.*}), horse equipment and chests (\texttt{slot.horse.*}), and the player's
-ender chest (\texttt{slot.enderchest.*}) report \ckey{commands.replaceitem.failed}, because the command does not
-reach those inventories. A beacon is not treated as a container, so it reports \texttt{noContainer}. Armour stands
-accept items in slots their \texttt{DisabledSlots} lock.
-\end{deviation}
+A beacon's one slot is its payment (\java{TileEntityBeacon.payment}). \java{setInventorySlotContents} takes whatever
+it is given: \texttt{/replaceitem block \ldots{} slot.container.0 diamond\_sword} succeeds, and 64 emeralds stay 64 ---
+only the beacon screen's slot (\java{SlotBeacon}) accepts nothing but the four payment items, one at a time. An open
+beacon screen shows the new stack at once; the payment is not written to the save and not sent in the beacon's
+update packet, so it is lost when the chunk unloads, as in vanilla.
+
+Villager inventories (\texttt{slot.villager.*}), horse equipment and chests (\texttt{slot.horse.*}) and the
+player's ender chest (\texttt{slot.enderchest.*}) are reached as vanilla's \java{replaceItemInInventory} overrides
+reach them; armour stands, like vanilla's, do not check their \texttt{DisabledSlots}.
 
 \paragraph{\texttt{/xp}} (\java{CommandXP}) accepts points or levels (suffix \texttt{L} or \texttt{l}). Negative
 levels subtract, bottoming out at level 0 with no progress; negative points are
@@ -737,25 +728,24 @@ reach the chat directly, not through command feedback, so they appear even when 
 
 \paragraph{\texttt{/tellraw}} (\java{CommandMessageRaw}) validates the JSON with the strictness of Gson's
 non-lenient reader and \java{ITextComponent.Serializer}: an object needs one of \texttt{text}, \texttt{translate},
-\texttt{score}, \texttt{selector} or \texttt{keybind}, and an array must not be empty. The component then goes through
+\texttt{score}, \texttt{selector} or \texttt{keybind}, and an array must not be empty. The reader is a port of Gson
+2.8.0's \java{JsonReader} (\texttt{json\_parse\_gson}, checked against the real jar), so a syntax error reads exactly
+as vanilla reports it --- \texttt{Invalid json: Unterminated object at line 1 column 9 path \$.a} --- and text after
+the first value is ignored, as \java{JsonUtils.gsonDeserialize} does. The component then goes through
 \java{TextComponentUtils.processComponent} with the target player (also in translation arguments and siblings): a
 \texttt{score} name that is a selector must match exactly one entity (else \ckey{commands.generic.selector.notFound})
 and becomes its score holder name, \texttt{*} becomes the target's name, and a score without a \texttt{value} is read
 from the scoreboard (empty when the holder has none); a \texttt{selector} becomes the matched entities' display names
-joined like \java{joinNiceString}. The result is rendered to formatted chat text by the same code that renders server
-chat (\texttt{net\_text\_format\_json}).
+joined like \java{CommandBase.join}, each a display name with its hover, click and insertion events. The processed
+component is serialized as \java{ITextComponent.Serializer} writes it and sent to the target as an
+\java{SPacketChat}, so click and hover events reach the chat.
 
 \paragraph{\texttt{/title}} (\java{CommandTitle}) matches the action case-insensitively and, as
 \java{SPacketTitle.Type.byName} does, treats an unknown action as \texttt{title}. \texttt{title} and \texttt{subtitle}
-set the texts shown by the HUD; \texttt{actionbar} shows the unformatted text above the hotbar;
+go to the target's connection as an \java{SPacketTitle} with the processed component; \texttt{actionbar} shows it
+above the hotbar;
 \texttt{times} takes three integers (fade in, stay, fade out in ticks) and restarts a running title with them;
 \texttt{clear} removes the title; \texttt{reset} also restores the default times 10, 70 and 20.
-
-\begin{deviation}{JSON error paths}
-JSON syntax errors are reported as \texttt{malformed JSON}, \texttt{Unterminated object}, \texttt{Unterminated
-array}, \texttt{Unterminated string} or \texttt{End of input} with the column, but the Gson path is always given as
-\texttt{\$}.
-\end{deviation}
 
 \paragraph{\texttt{/help}} (\java{CommandHelp}) sorts the commands the sender may use by name, shows page $n$ of
 seven usages each with a dark green header, a green footer on the first page, and treats a command name as a request
@@ -782,11 +772,9 @@ or 512 with \texttt{force}, as \java{WorldServer.spawnParticle} decides; with co
 speed~$\times$~offset, otherwise each particle is displaced by a Gaussian times the offsets and given a Gaussian times
 the speed, as \java{NetHandlerPlayClient.handleParticles} does.
 
-\begin{deviation}{\texttt{/particle force}}
-On the Java client a forced particle also bypasses the renderer's 32-block limit and the ``Particles'' option. Here
-\texttt{force} only widens the server-side range; the particle renderer still discards particles more than 32 blocks
-from the camera and still thins them out on the ``Decreased'' and ``Minimal'' settings.
-\end{deviation}
+With \texttt{force} the client also draws the particles beyond 32 blocks and whatever the Particles option says
+(\java{SPacketParticles}' long-distance flag, \texttt{ignoreRange}). The particles go to the named player, or to every
+player of the world within range.
 
 \subsection{Functions and \texttt{/execute}}
 
@@ -824,9 +812,11 @@ once and left out. Function names are tab-completed. A function run by \texttt{g
 rule value, so \texttt{/say} inside it prints that id. A \texttt{/function} met while another function runs is queued
 and reports 0 entries, as \java{FunctionManager.execute} returns 0 then.
 
-\texttt{/reload} (\java{MinecraftServer.reload}) empties the loot table cache of the world's
-\texttt{data/loot\_tables} folder (Chapter~\ref{ch:items}) and reloads the functions. Advancements are read only from
-the built-in definitions, so reloading them changes nothing.
+\texttt{/reload} (\java{MinecraftServer.reload}) saves every player (their data, statistics and advancement progress),
+empties the loot table cache of the world's \texttt{data/loot\_tables} folder (Chapter~\ref{ch:items}), makes the
+advancement list again from the world's \texttt{data/advancements} folder and the built-in files, reloads the
+functions and then reloads every player's advancements: each reads its file back against the new list, and its
+client is sent everything it may see again, as a first sync (Chapter~\ref{ch:network}).
 
 \subsection{Statistics, triggers and debugging}
 
@@ -846,14 +836,13 @@ and the holder already has a score in it. Any error ends this silently.
 sets or adds the value (another mode is \ckey{commands.trigger.invalidMode}) and locks the score again until
 \texttt{/scoreboard players enable}. Only a player in creative mode sees the success message.
 
-\paragraph{\texttt{/debug}} (\java{CommandDebug}) records the real time and tick count on \texttt{start}, and on
-\texttt{stop} reports the elapsed seconds and ticks and writes \texttt{debug/profile-results-}\emph{date}\texttt{.txt}
-in the game directory with vanilla's header, the time and tick spans and the ticks per second.
-
-\begin{deviation}{\texttt{/debug} has no profiler}
-The client has no profiler, so the section between \texttt{BEGIN PROFILE DUMP} and \texttt{END PROFILE DUMP} is
-empty. The header's remark is picked from vanilla's fourteen by the nanosecond clock, as \java{getWittyComment} does.
-\end{deviation}
+\paragraph{\texttt{/debug}} (\java{CommandDebug}) turns the server's profiler on at the next tick on \texttt{start}
+(\java{MinecraftServer.enableProfiling}), and on \texttt{stop} reports the elapsed seconds and ticks and writes
+\texttt{debug/profile-results-}\emph{date}\texttt{.txt} in the game directory with vanilla's header, the time and tick
+spans, the ticks per second and the profile dump: the server tick's sections (\texttt{root}, \texttt{connection},
+\texttt{levels}, the level name, \texttt{tick}, \texttt{tracker}) with \java{Profiler.getProfilingData}'s shares,
+\texttt{unspecified} rest, decay and order. The header's remark is picked from vanilla's fourteen by the nanosecond
+clock, as \java{getWittyComment} does.
 
 \section{Tab completion}
 
@@ -964,10 +953,8 @@ sent for them, every team and the slots are copied into it, so the sidebar (the 
 \texttt{list} objective is displayed, with the player's head, and heart or yellow number columns) and the
 \texttt{belowName} line of player name tags are drawn by one code path (\src{src/net\_gui.c}, \src{src/render\_mobs.c}).
 
-\begin{deviation}{client copy limits}
-The client copy holds at most 16 displayed objectives, 256 scores, 24 teams and 32 members per team, the limits of the
-multiplayer mirror; the server side has no limits.
-\end{deviation}
+The copy grows with what it is sent: there is no limit on objectives, scores, teams or team members.
+
 
 \section{Parity tables}
 

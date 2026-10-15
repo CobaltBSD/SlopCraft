@@ -68,6 +68,37 @@ public final class Events {
     /** a RightClickBlock's useBlock (1) / useItem (2) DENY, shifted into fire's answer */
     private static int denied;
 
+    /** a LeftClickBlock's DENYs (GameEvents), as RightClickBlock's */
+    static void deny(int d) { denied |= d; }
+
+    /** The events from MOD_EV_LIVING_UPDATE on (GameEvents), with the fields they add: the same answer as fire's,
+     *  and what the handlers changed in GameEvents' out fields. */
+    static int fireEx(int type, int dim, boolean remote, int entity, int other, int x, int y, int z, int i0, int i1,
+                      int i2, String s0, String s1, float f0, float f1, double d0, double d1, double d2, byte[] stacks,
+                      int[] list, int[] ents, String[] lines, boolean cancelled) {
+        boolean outerIn = arrivedCancelled, outerUn = uncancelled;
+        arrivedCancelled = cancelled;
+        uncancelled = false;
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(!remote);
+        int outerDenied = denied;
+        denied = 0;
+        try {
+            boolean c = GameEvents.dispatch(type, Peers.world(dim, remote), remote, entity, other, x, y, z, i0, i1, i2, s0,
+                                            s1, f0, f1, d0, d1, d2, stacks, list, ents, lines);
+            return (c ? 1 : uncancelled ? 2 : 0) | (denied << 2);
+        } catch (Throwable t) {
+            Host.log(1, "forge: posting event " + type + " failed: " + t);
+            Host.logThrowable(t);
+            return 0;
+        } finally {
+            arrivedCancelled = outerIn;
+            uncancelled = outerUn;
+            denied = outerDenied;
+            Host.setLogicalServer(saved);
+        }
+    }
+
     /** 1 when the event is cancelled after the handlers, 2 when it came cancelled and a handler un-cancelled it;
      *  above that (shifted by 2) what a RightClickBlock handler denied: 1 the block's activation, 2 the item's use */
     static int fire(int type, int dim, boolean remote, int entity, int other, int x, int y, int z, int i0, int i1,
@@ -339,6 +370,7 @@ public final class Events {
     private static void tick(TickEvent.Phase phase) {
         net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
         if (phase == TickEvent.Phase.START && mc.gameSettings != null) mc.gameSettings.sc_refresh();
+        if (phase == TickEvent.Phase.START) mc.sc_refreshFocus();
         // the client: its tick, its world, its player
         Host.setLogicalServer(false);
         if (phase == TickEvent.Phase.START) Engine.runResourceReload();
@@ -346,6 +378,8 @@ public final class Events {
         if (phase == TickEvent.Phase.END) {
             net.minecraft.client.particle.ParticleManager pm = mc.effectRenderer;
             if (pm != null && !Engine.gamePaused()) pm.updateEffects();
+            // Minecraft.runTick's mcSoundHandler.update(): the mods' sounds' SoundManager tick
+            if (!Engine.gamePaused()) net.minecraft.client.audio.SoundHandler.sc_instance().update();
         }
         if (phase == TickEvent.Phase.START) mc.sc_tick();       // Minecraft.objectMouseOver, as the frame before left it
         post(new TickEvent.ClientTickEvent(phase));

@@ -33,6 +33,8 @@ public final class NativeBridge {
     static native void entityFlags(String mod, String name, boolean collidable, boolean pushable, boolean solid);
     static native void entityOverrides(String mod, String name, int mask);
     static native int[] riding(int dim, boolean remote, int id);
+    /** the engine's count of riding changes (entity.h g_entity_riding_epoch), as memory both sides read */
+    static native java.nio.ByteBuffer ridingEpoch();
     static native boolean addEntity(String mod, String name, String baseVanilla, String texture, String translationName, float width, float height,
                                     String category, int eggPrimary, int eggSecondary, int handle);
     /** a mod's biome: name, climate, water colour, and its grass / foliage colour when it is a constant (else -1) */
@@ -42,6 +44,8 @@ public final class NativeBridge {
     static native void addCreativeTab(String mod, String id, String label, String iconItem);
     static native void addSource(String modid, String name, String jarPath);
     static native void flush();
+    /** r4: a structure template's NBT from the save's registry numbers to the game's (toWorld false) or back */
+    static native byte[] regidsTemplate(byte[] nbt, boolean toWorld);
     static native int blockId(String name);
     static native int itemId(String name);
 
@@ -58,6 +62,7 @@ public final class NativeBridge {
     // ---- entities
     /** see ENTITY_FIELDS in forge_bridge.c for the layout */
     static native double[] entity(int dim, boolean remote, int id);
+    static native void entityInto(int dim, boolean remote, int id, double[] out);
     static native void entityMove(int dim, boolean remote, int id, double x, double y, double z,
                                   double mx, double my, double mz);
     static native boolean entityAttack(int dim, boolean remote, int id, String damageType, float amount);

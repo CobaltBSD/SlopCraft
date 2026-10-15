@@ -58,17 +58,30 @@ public abstract class World implements IBlockAccess {
     public IBlockState getBlockState(BlockPos pos) {
         if (pos == null || pos.getY() < 0 || pos.getY() > 255) return Blocks.AIR.getDefaultState();
         int legacy = slopcraft.forge.Bridge.getState(sc_dim, isRemote, pos.getX(), pos.getY(), pos.getZ());
-        int id = fromLegacy(legacy);
         if (!sc_exact.isEmpty()) {
             long k = pos.toLong();
             IBlockState e = sc_exact.get(k);
             if (e != null) {
-                if (Block.getStateId(e) == id) return e;
+                if (Block.getStateId(e) == fromLegacy(legacy)) return e;
                 sc_exact.remove(k);
             }
         }
-        IBlockState s = Block.getStateById(id);
-        return s != null ? s : Blocks.AIR.getDefaultState();
+        return sc_stateOf(legacy);
+    }
+
+    /** Block.getStateById of an engine block number (id << 4 | meta), air for none - remembered. Vanilla's
+     *  getBlockState hands out the state object its chunk keeps; here every read came back as a number and went
+     *  through the registry's map and the block's getStateFromMeta, which hashes each property it reads (a tenth of
+     *  a mod's worldgen). Once the game runs the registries do not change, so the answer for a number does not
+     *  either; a number no block has (yet) is not remembered. Both threads fill it with the same objects. */
+    private static final IBlockState[] SC_STATES = new IBlockState[1 << 16];
+    public static IBlockState sc_stateOf(int legacy) {
+        IBlockState s = legacy >= 0 && legacy < SC_STATES.length ? SC_STATES[legacy] : null;
+        if (s != null) return s;
+        s = Block.getStateById(fromLegacy(legacy));
+        if (s == null) return Blocks.AIR.getDefaultState();
+        if (legacy >= 0 && legacy < SC_STATES.length && (legacy == 0 || s.getBlock() != Blocks.AIR)) SC_STATES[legacy] = s;
+        return s;
     }
 
     /** Forge's block snapshots: while captureBlockSnapshots is on, a server World's setBlockState records what each
@@ -90,8 +103,8 @@ public abstract class World implements IBlockAccess {
         if (!isRemote) slopcraft.forge.Tiles.forgetVanilla(this, pos);
         int id = Block.getStateId(newState);
         boolean ok = slopcraft.forge.Bridge.setState(sc_dim, isRemote, pos.getX(), pos.getY(), pos.getZ(), toLegacy(id), flags);
-        if (ok || Block.getStateById(id) != newState) {
-            if (Block.getStateById(id) != newState) sc_exact.put(pos.toLong(), newState);
+        if (ok || sc_stateOf(toLegacy(id)) != newState) {
+            if (sc_stateOf(toLegacy(id)) != newState) sc_exact.put(pos.toLong(), newState);
             else sc_exact.remove(pos.toLong());
         }
         if (!ok && snap != null) capturedBlockSnapshots.remove(snap);
@@ -193,7 +206,11 @@ public abstract class World implements IBlockAccess {
                 if (!slopcraft.forge.Bridge.isLoaded(sc_dim, isRemote, cx << 4, cz << 4)) return false;
         return true;
     }
-    public int getCombinedLight(BlockPos pos, int lightValue) { return 15 << 20 | lightValue << 4; }
+    /** vanilla's: the sky and block light from the neighbours, the block light at least lightValue, packed as the light
+     *  map's coordinates (sky << 20 | block << 4) - the light a tile entity's renderer is drawn at */
+    public int getCombinedLight(BlockPos pos, int lightValue) {
+        return slopcraft.forge.Engine.light(this, pos.getX(), pos.getY(), pos.getZ(), 16 + Math.max(0, Math.min(15, lightValue)));
+    }
     /** the engine's biome of the column (its generator's, or the chunk's saved biome array) */
     public Biome getBiome(BlockPos pos) {
         // World.getBiomeForCoordsBody: an unloaded column's biome is the BiomeProvider's - which for a dimension a mod
@@ -323,7 +340,40 @@ public abstract class World implements IBlockAccess {
         slopcraft.forge.Engine.world(this, 3, pos, net.minecraft.block.Block.getIdFromBlock(blockIn), null);
     }
 
-    public net.minecraft.world.chunk.Chunk getChunk(int chunkX, int chunkZ) { return new net.minecraft.world.chunk.Chunk(this, chunkX, chunkZ); }
+    public net.minecraft.world.chunk.Chunk getChunk(int chunkX, int chunkZ) {
+        net.minecraft.world.chunk.Chunk c = sc_chunk(chunkX, chunkZ, true);
+        if (c != null) return c;
+        c = new net.minecraft.world.chunk.Chunk(this, chunkX, chunkZ);
+        c.sc_engine = true;     // a view of the engine's chunk: its sections are the engine's (Chunk.getBlockStorageArray)
+        return c;
+    }
+
+    /* [fgmisc] the views of the engine's loaded chunks, one per chunk while it is loaded (slopcraft.forge.ChunkData):
+     * a handler's Chunk is the same object every time it is handed one, with its capabilities, as Forge's is */
+    private final java.util.Map<Long, net.minecraft.world.chunk.Chunk> sc_chunks = new java.util.HashMap<>();
+
+    /** the view of the loaded chunk at (cx, cz), made (with its capabilities: AttachCapabilitiesEvent<Chunk>) when
+     *  create says so and there is none yet; null for a chunk the engine does not have loaded */
+    public net.minecraft.world.chunk.Chunk sc_chunk(int cx, int cz, boolean create) { return sc_chunk(cx, cz, create, false); }
+
+    /** the same, for a chunk the engine says it has (known: its loading or its saving, an unloading one's included) */
+    public synchronized net.minecraft.world.chunk.Chunk sc_chunk(int cx, int cz, boolean create, boolean known) {
+        long k = ((long) cx << 32) ^ (cz & 0xFFFFFFFFL);
+        net.minecraft.world.chunk.Chunk c = sc_chunks.get(k);
+        if (c != null || !create) return c;
+        if (!known && !isBlockLoaded(new BlockPos((cx << 4) + 8, 64, (cz << 4) + 8))) return null;
+        c = new net.minecraft.world.chunk.Chunk(this, cx, cz);
+        c.sc_engine = true;
+        sc_chunks.put(k, c);
+        slopcraft.forge.ChunkData.kept();
+        if (slopcraft.forge.ChunkData.capsWanted()) c.sc_gatherCapabilities();
+        return c;
+    }
+
+    /** the engine unloaded the chunk: its view goes (World.sc_chunk makes a new one if it comes back) */
+    public synchronized void sc_dropChunk(int cx, int cz) {
+        sc_chunks.remove(((long) cx << 32) ^ (cz & 0xFFFFFFFFL));
+    }
     public net.minecraft.world.chunk.Chunk getChunk(BlockPos pos) { return getChunk(pos.getX() >> 4, pos.getZ() >> 4); }
 
     /* ---- redstone: the engine's own (world.c), which is vanilla's */
@@ -492,11 +542,17 @@ public abstract class World implements IBlockAccess {
             if (entityIn instanceof net.minecraft.entity.item.EntityItem) {
                 net.minecraft.entity.item.EntityItem ei = (net.minecraft.entity.item.EntityItem) entityIn;
                 int id = slopcraft.forge.Engine.spawnItem(this, ei.posX, ei.posY, ei.posZ, ei.getItem(), ei.motionX, ei.motionY, ei.motionZ, ei.sc_pickupDelay);
-                if (id >= 0) { ei.sc_bind(this, id); return true; }
+                if (id >= 0) {
+                    ei.sc_bind(this, id);
+                    if (ei.sc_age != Integer.MIN_VALUE) slopcraft.forge.Sim.prop(ei, "item.age", true, ei.sc_age);
+                    slopcraft.forge.Sim.prop(ei, "item.lifespan", true, ei.lifespan);   // [fgmisc] the mod's object's
+                    return true;
+                }
                 return false;
             }
             if (entityIn instanceof net.minecraft.entity.item.EntityXPOrb) {
                 int id = slopcraft.forge.Engine.spawnXp(this, entityIn.posX, entityIn.posY, entityIn.posZ, ((net.minecraft.entity.item.EntityXPOrb) entityIn).xpValue);
+                if (id >= 0) entityIn.sc_bind(this, id);   // the mod's orb is the engine's from now (a pickarang collects it) [fgmisc]
                 return id >= 0;
             }
             if (slopcraft.forge.Entities.spawn(this, entityIn)) return true;
@@ -695,9 +751,11 @@ public abstract class World implements IBlockAccess {
     /** the engine works out who is asleep every tick itself (WorldServer's flag): nothing to recount on request */
     public void updateAllPlayersSleepingFlag() {}
 
-    /** a client world's chunks: the engine's client copies (a server world's provider is WorldServer's) */
+    /** a client world's chunks: the engine's client copies (a server world's provider is WorldServer's), vanilla's
+     *  ChunkProviderClient for the client's world */
     private net.minecraft.world.chunk.IChunkProvider sc_clientChunks;
     public net.minecraft.world.chunk.IChunkProvider getChunkProvider() {
+        if (sc_clientChunks == null && isRemote) sc_clientChunks = new net.minecraft.client.multiplayer.ChunkProviderClient(this);
         if (sc_clientChunks == null) {
             final World w = this;
             sc_clientChunks = new net.minecraft.world.chunk.IChunkProvider() {
@@ -858,9 +916,12 @@ public abstract class World implements IBlockAccess {
     /** vanilla's: a WorldServer asks its generator; any other world knows no structures */
     public BlockPos findNearestStructure(String name, BlockPos pos, boolean findUnexplored) { return null; }
 
-    /** the engine lights its own chunks: a light value a mod's generator sets by hand (a structure's lamp) is
-     *  worked out again from the blocks, as it is when the chunk relights */
-    public void setLightFor(EnumSkyBlock type, BlockPos pos, int lightValue) {}
+    /** vanilla's: the stored light of a loaded block set (Chunk.setLightFor) and the renderers told; the engine's
+     *  own relight works it out again from the blocks when something near changes, as vanilla's does */
+    public void setLightFor(EnumSkyBlock type, BlockPos pos, int lightValue) {
+        if (pos == null || type == null || pos.getY() < 0 || pos.getY() >= 256) return;
+        slopcraft.forge.Engine.world(this, type == EnumSkyBlock.SKY ? 7 : 8, pos, lightValue, null);
+    }
 
     public EnumDifficulty getDifficulty() { return EnumDifficulty.byId(slopcraft.forge.Engine.difficulty(this)); }
 

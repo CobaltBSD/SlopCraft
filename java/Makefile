@@ -23,9 +23,10 @@
 #   cd java && make JAVA_HOME=/usr/local/jdk-17    use that JDK
 #
 # Needs a JDK (javac, jar, java) of Java 8 or newer: JDK 8, 11 and 17 from OpenBSD ports work, as do Temurin's.
-# JAVA_HOME is used when it is set - in the environment or on the command line - and otherwise a bundled tools/jdk*,
-# the last one of Java 9 or newer if there is one and a Java 8 one if not, which is what an unpacked tree on
-# Windows has. Whichever it is, what it compiles is Java 8 class files against Java 8's API (javac --release 8 on
+# tools/gen/findjdk.sh chooses it: JAVA_HOME when it is set - in the environment or on the command line - and
+# otherwise a bundled tools/jdk* (the last one of Java 9 or newer if there is one and a Java 8 one if not, which is
+# what an unpacked tree on Windows has), then the system's (/usr/local/jdk-* on OpenBSD). Only a JDK whose javac
+# runs on this machine is taken, so Windows JDKs carried along in a copied tree are passed over elsewhere. Whichever it is, what it compiles is Java 8 class files against Java 8's API (javac --release 8 on
 # 9+, -source/-target 8 on 8), so the jars run on any Java from 8 up whatever built them. This is not part of the
 # client's build: the C client needs no JDK.
 #
@@ -90,13 +91,7 @@ ROOTS = java/src/slopcraft/forge/Host.java \
 #   tj    what ShimGen adds to its class path for javac's tree API (com.sun.source): lib/tools.jar on 8 only
 #   t8    sources compiled with the tools on 8 only: java/tools/jdk8, the ClassRemapper Java 8's ASM 5.0 lacks
 #   sep   the class path separator of the JDK that runs the recipes: ';' on Windows, ':' elsewhere
-JDK = jh='$(JAVA_HOME)'; \
-	if [ -z "$$jh" ]; then \
-	  for d in tools/jdk*; do \
-	    { [ -x "$$d/bin/javac" ] || [ -x "$$d/bin/javac.exe" ]; } || continue; \
-	    if [ -z "$$jh" ] || [ -f "$$d/lib/modules" ]; then jh=$$d; fi; \
-	  done; \
-	fi; \
+JDK = jh=`JAVA_HOME='$(JAVA_HOME)' sh tools/gen/findjdk.sh`; \
 	[ -n "$$jh" ] || { echo "java: no JDK (set JAVA_HOME)" >&2; exit 1; }; \
 	JAVAC="$$jh/bin/javac"; JAR="$$jh/bin/jar"; JAVA="$$jh/bin/java"; \
 	case "`uname -s 2>/dev/null`" in MINGW*|MSYS*|CYGWIN*|Windows*) sep=';';; *) sep=':';; esac; \
@@ -128,7 +123,7 @@ forge:
 	"$$JAVA" -cp "$$w/tools" Reobf $$map $$emit --check --in "$$w/mcp" --out "$$w/srg" > "$$w/reobf.log"; \
 	tail -n 1 "$$w/reobf.log"; \
 	grep "unmapped" "$$w/reobf.log" | head -n 40 || true; \
-	rm -f "$$b/slopcraft-forge.jar"; \
+	rm -f "$$b/slopcraft-forge.jar" "$$b/slopcraft-forge.classpath"; \
 	"$$JAR" cf "$$b/slopcraft-forge.jar" -C "$$w/srg" .; \
 	echo "java: built $$b/slopcraft-forge.jar"
 
@@ -244,8 +239,14 @@ asm-extras:
 	"$$JAVAC" $$axc -nowarn -d "$$w/asmtool" java/tools/AsmFromJdk.java $$t8; \
 	"$$JAVA" -cp "$$w/asmtool" AsmFromJdk "$$w/asm-extras.jar" --also "$$w/asmtool" --search tools
 
+# The jar and class path file of an earlier build are removed first: the loader-only jar carries small stand-ins
+# for guava, gson, log4j and netty, and a client that found it beside a class path naming the real libraries -
+# or found it still there after a full build that stopped part way - ran the stand-ins in front of the real
+# jars (java.lang.NoSuchMethodError: ...ImmutableList.sortedCopyOf). The loader-only build removes the class
+# path file for the same reason. No jar at all is a clear message from the client; a mismatched one is not.
 full: binpatches asm-extras
 	@set -e; cd '$(ROOT)'; $(JDK); \
+	rm -f "$$b/slopcraft-forge.jar" "$$b/slopcraft-forge.classpath"; \
 	for f in '$(CLIENT_JAR)' '$(FORGE_UNIVERSAL)' '$(FORGE_SOURCES)' tools/mcp/joined.srg; do \
 	  [ -f "$$f" ] || { echo "java: $$f is missing (see the notes above the full target)" >&2; exit 1; }; \
 	done; \
@@ -280,6 +281,9 @@ full: binpatches asm-extras
 	cp -r "$$w/genout-srg/." "$$w/jar/"; \
 	cp -r "$$w/override-srg/." "$$w/jar/"; \
 	cp "$$w/gen/slopcraft/forge/stubs.txt" "$$w/jar/slopcraft/forge/stubs.txt"; \
+	here=`pwd`; case "$$JAR" in /*|?:*) aj="$$JAR";; *) aj="$$here/$$JAR";; esac; \
+	case '$(FORGE_UNIVERSAL)' in /*|?:*) fu='$(FORGE_UNIVERSAL)';; *) fu="$$here/$(FORGE_UNIVERSAL)";; esac; \
+	(cd "$$w/jar" && "$$aj" xf "$$fu" assets/fml/textures/gui/forge.png); \
 	mkdir -p "$$w/jar/sc_vanilla"; cp -r "$$w/vanilla-srg/." "$$w/jar/sc_vanilla/"; \
 	sed -n 's/^CL: //p' tools/mcp/joined.srg > "$$w/jar/slopcraft/forge/notch-classes.txt"; \
 	grep -E '^(CL|FD|MD): ' tools/mcp/joined.srg > "$$w/jar/slopcraft/forge/notch.srg"; \
@@ -308,6 +312,8 @@ binpatches:
 	echo "java: unwrapped Forge's binary patches into $$b/forge/binpatches.jar"
 
 # The test mods against the full shim: the MCP-named copy of the real classes and the compiled engine classes.
+# Run it after full, never beside it in one make with -j: full deletes and rewrites what this compiles against
+# (the top Makefile's forge target runs the two as separate makes).
 full-mods:
 	@set -e; cd '$(ROOT)'; $(JDK); \
 	[ -d "$$w/genout" ] || { echo "java: build the full shim first (make -f java/Makefile ROOT=. full)" >&2; exit 1; }; \

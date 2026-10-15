@@ -34,6 +34,9 @@ inherit net/minecraft/entity/player/EntityPlayerMP takeStat
 inherit net/minecraft/entity/player/EntityPlayerMP unlockRecipes
 inherit net/minecraft/entity/player/EntityPlayerMP updateFallState
 inherit net/minecraft/entity/player/EntityPlayerMP writeEntityToNBT
+inherit net/minecraft/entity/player/EntityPlayerMP trySleep
+inherit net/minecraft/entity/player/EntityPlayerMP wakeUpPlayer
+inherit net/minecraft/entity/player/EntityPlayerMP resetRecipes
 inherit net/minecraft/client/entity/EntityPlayerSP addStat
 inherit net/minecraft/client/entity/EntityPlayerSP attackEntityFrom
 inherit net/minecraft/client/entity/EntityPlayerSP canUseCommand

@@ -39,6 +39,7 @@ typedef struct Chunk {
     uint8_t entities_detached;              /* the live entities have left the world; entities_nbt is the record */
     uint8_t mod_ores_pending;               /* populated, but the Lua mods' ores are still to come (mods.c) */
     uint8_t unloading;                      /* world_unload_chunk is writing it out: still loaded, going */
+    uint8_t unload_queued;                  /* Chunk.unloadQueued: in droppedChunks, and nobody has asked for it since */
     int64_t inhabited_time;
     Nbt *entities_nbt;         /* raw entity/tile entity NBT kept for round-tripping until entities are live */
     Nbt *tile_entities_nbt;
@@ -51,10 +52,11 @@ typedef struct Chunk {
     uint8_t needs_sky_recheck;              /* Chunk.isGapLightingUpdated */
     uint8_t dirty_sections[CHUNK_SECTIONS]; /* render dirtiness */
     uint8_t sky_gap_columns[256];           /* Chunk.updateSkylightColumns, index x + z * 16 */
-    /* The light retry memo (world.c chunk_on_tick): load_id names this load of the chunk, mod_count counts its block
-     * and light writes, and light_retry_key holds the 5x5 neighbourhood's (load_id, mod_count) as of a retry that
-     * failed without changing anything (NULL when there is none). */
-    uint32_t load_id, mod_count;
+    /* The light retry memo (world.c chunk_on_tick): load_id names this load of the chunk, light_count counts its light
+     * writes and the block writes that change what lighting reads (a light opacity, a light value, a new section),
+     * and light_retry_key holds the 5x5 neighbourhood's (load_id, light_count) as of a retry that failed without
+     * changing anything (NULL when there is none). */
+    uint32_t load_id, light_count;
     uint64_t *light_retry_key;
 } Chunk;
 
@@ -119,14 +121,18 @@ struct World {
     int32_t update_lcg;      /* World.updateLCG */
     Chunk **chunk_hash;
     int chunk_hash_cap, chunk_count;
+    struct TileRtTable *tile_rt;            /* tile_tick.c: the tile entities' runtime fields, this World's own */
+    struct VillageCollection *villages;     /* village.c: World.villageCollection, made when first asked for */
     struct Chunk *chunk_last;               /* the last chunk world_get_chunk_if_loaded found (game thread only) */
     int save_cursor;                        /* hash bucket the incremental autosave stopped at */
-    int unload_cursor;                      /* hash bucket world_unload_far_chunks looks at next */
     uint32_t chunk_loads;                   /* chunks inserted so far */
-    int unload_clean, unload_pcx, unload_pcz, unload_radius;   /* the last sweep that found nothing, and its square */
     int *forced, forced_count, forced_cap;  /* ForgeChunkManager's forced chunks (cx, cz pairs): kept loaded, ticking */
-    uint32_t unload_loads;
+    /* ChunkProviderServer.droppedChunks (a java.util.HashSet<Long>) and loadedChunks' iteration order (fastutil's
+     * Long2ObjectOpenHashMap), for a world that is not a client's: world.c, "unloading chunks" */
+    struct JLongSet *dropped;
+    struct FuLongMap *loaded_order;
     ScheduledTick *ticks; int tick_count, tick_cap; int64_t tick_order;
+    uint32_t tile_order_seq;   /* [blocks] World.tickableTileEntities: the last order key handed out (tileentity.c) */
     int skylight_subtracted; /* World.skylightSubtracted */
     float rain_strength, prev_rain_strength, thunder_strength, prev_thunder_strength;
     BlockChangeListener on_block_change; void *listener_ctx;
@@ -142,6 +148,9 @@ struct World {
     /* the numbers this world's chunks store blocks by, against the engine's (world.c, FML's id map in level.dat);
      * NULL for a world with no directory */
     struct BlockIdMap *block_ids;
+    /* the numbers of the other registries this world's data holds (potions, enchantments, biomes: FML/Registries),
+     * against the engine's (mods_reg.c through g_world_regids_hooks); NULL without the hooks */
+    void *reg_ids;
     /* the chunk batcher is meshing this World (chunks_init / chunks_shutdown). Only a rendered World defers the
      * free of an unloaded chunk until the workers are idle; every other one frees straight away (world.c). */
     int rendered;
@@ -206,10 +215,61 @@ void world_block_ids_to_engine(World *w, struct Nbt *chunk);
 void world_block_ids_to_world(World *w, struct Nbt *chunk);
 int  world_block_id_to_world(const World *w, int engine_id);
 void world_block_ids_free(World *w);
+/* the other registries' numbering (mods_reg.c sets the hooks; NULL leaves it to vanilla's, which is the game's) */
+typedef struct WorldRegidsHooks {
+    void *(*build)(const struct Nbt *level_root, const char *dir);
+    void (*free)(void *maps);
+    void (*write)(const void *maps, struct Nbt *registries);
+    void (*chunk)(const void *maps, struct Nbt *chunk, int to_world);
+    void (*player)(const void *maps, struct Nbt *player, int to_world);
+    int (*has)(const char *registry, const char *name);   /* r4: registered now (1), not (0), not a registry it keeps (-1) */
+} WorldRegidsHooks;
+extern const WorldRegidsHooks *g_world_regids_hooks;
+/* a player's compound (playerdata, level.dat's Player) from the world's numbers to the engine's, or back */
+void world_regids_player_translate(World *w, struct Nbt *player, int to_world);
+/* the block names a world's saved map (level.dat FML/Registries) has that are not registered now, one per line in out
+ * ("    mod:name"); returns how many (world.c) */
+int world_missing_blocks(const char *dir, char *out, size_t n);
+/* [fgmisc] FML's missing mappings (GameData.injectSnapshot, world.c): the registries and entries a world's saved map
+ * names that the game does not have now. world_missing_read fills m from <dir>/level.dat (unknown registries, missing
+ * blocks not marked dummied, missing items; each DEFAULT); g_mods_missing_hook (mods.c, for the Forge layer's
+ * RegistryEvent.MissingMappings) sets each entry's action and a REMAP's target; world_missing_defaulted counts what
+ * nobody answered (what FML asks about); world_missing_apply makes the answers the next world's that opens (the
+ * remaps, the registries let go). world_registry_known adds a registry the game has (the Forge layer's own). */
+enum { MISSING_DEFAULT, MISSING_IGNORE, MISSING_WARN, MISSING_FAIL, MISSING_REMAP };   /* MissingMappings.Action */
+typedef struct {
+    char registry[48];            /* "minecraft:blocks", "minecraft:items" */
+    char name[160];
+    int id;                       /* the world's number for it */
+    int action;
+    char target[160];             /* REMAP: the name it is now */
+} WorldMissingEntry;
+typedef struct WorldMissing {
+    WorldMissingEntry *e;
+    int count, cap;
+    char (*unknown)[96];          /* the registries nobody has now */
+    int unknown_count;
+} WorldMissing;
+int  world_missing_read(const char *dir, WorldMissing *m);
+void world_missing_free(WorldMissing *m);
+int  world_missing_defaulted(const WorldMissing *m);
+void world_missing_apply(const char *dir, const WorldMissing *m);
+void world_registry_known(const char *name);
+extern void (*g_mods_missing_hook)(WorldMissing *m);
+extern int (*g_world_registry_hook)(const char *name);   /* the Forge layer: it has this registry (RegistryManager.ACTIVE) */
+/* r4: the Forge layer: its registry has this entry now (1), not (0) */
+extern int (*g_world_registry_entry_hook)(const char *registry, const char *name);
+/* r4: what world_missing_apply recorded for the world in dir: the name a missing entry was remapped to (NULL for none),
+ * and whether a missing entry was let go (not remapped: FML loads nothing for it, and its number is free) */
+const char *world_missing_remap(const char *dir, const char *registry, const char *name);
+int  world_missing_dropped(const char *dir, const char *registry, const char *name);
+/* r4: a structure template's compound (Template.writeToNBT) from the world's registry numbers to the engine's, or back */
+void world_regids_template_translate(World *w, struct Nbt *root, int to_world);
 void world_add_mod_list_hook(void (*fn)(struct Nbt *list));   /* loads level.dat (falls back to level.dat_old) */
 /* WorldProvider.hasSkyLight / isSurfaceWorld / getFogColor (0xRRGGBB, -1 = the renderer's own) by dimension number;
  * a mod dimension answers through the hook, which mods.c installs (world.c) */
-enum { WORLD_DIM_HAS_SKY, WORLD_DIM_SURFACE, WORLD_DIM_FOG, WORLD_DIM_CELESTIAL /* angle * 1e6, -1 = vanilla's day */ };
+enum { WORLD_DIM_HAS_SKY, WORLD_DIM_SURFACE, WORLD_DIM_FOG, WORLD_DIM_CELESTIAL /* angle * 1e6, -1 = vanilla's day */,
+       WORLD_DIM_RESPAWN };
 extern int (*g_world_mod_dimension_hook)(int dimension, int what);   /* -1 = not a mod dimension */
 int world_dimension_has_sky(int dimension);
 int world_dimension_is_surface(int dimension);
@@ -249,7 +309,20 @@ int    world_chunk_forced(const World *w, int cx, int cz);
 int    world_is_chunk_loaded(World *w, int cx, int cz);
 int    world_is_area_loaded(World *w, int x0, int y0, int z0, int x1, int y1, int z1);
 void   world_unload_chunk(World *w, int cx, int cz);
-void   world_unload_far_chunks(World *w, int cx, int cz, int radius);
+/* Unloading chunks as ChunkProviderServer does (world.c), for a world that is not a client's. queue_unload is
+ * queueUnload: the chunk goes into droppedChunks unless WorldProvider.canDropChunk keeps it (the overworld's spawn
+ * chunks, World.isSpawnChunk); any access to it before the next unload_queued (world_get_chunk_if_loaded, so every
+ * block, light and entity access, as getLoadedChunk) takes it off again. queue_unload_all is queueUnloadAll, or with
+ * keep WorldServer.saveAllChunks' loop: every loaded chunk keep does not claim, in loadedChunks' order.
+ * unload_queued is ChunkProviderServer.tick: up to 100 of droppedChunks still queued are saved and unloaded, in the
+ * set's order, every one looked at leaving the set. */
+void   world_queue_unload(World *w, int cx, int cz);
+void   world_queue_unload_all(World *w, int (*keep)(World *w, int cx, int cz));
+void   world_unload_queued(World *w);
+/* World.isSpawnChunk: the chunk's centre within 128 blocks (each axis) of World.getSpawnPoint */
+int    world_is_spawn_chunk(World *w, int cx, int cz);
+/* WorldProvider.canRespawnHere: the overworld, or a mod dimension that says so (the hook's WORLD_DIM_RESPAWN) */
+int    world_dimension_can_respawn(int dimension);
 /* WorldSettings as GuiCreateWorld builds it. generator_options is the superflat / customized string ("" = default). */
 typedef struct WorldSettings {
     int64_t seed;
@@ -292,6 +365,7 @@ Nbt   *chunk_to_nbt(World *w, const Chunk *c);
 BState world_get_state(World *w, int x, int y, int z);            /* stored state (no actual-state) */
 BState world_get_actual_state(World *w, int x, int y, int z);
 int    world_set_state(World *w, int x, int y, int z, BState s, int flags);
+int    world_set_state_raw(World *w, int x, int y, int z, BState s);   /* ExtendedBlockStorage.set: the block alone */
 int    world_set_air(World *w, int x, int y, int z);
 int    world_destroy_block(World *w, int x, int y, int z, int drop);
 int    world_is_air(World *w, int x, int y, int z);
@@ -318,8 +392,10 @@ void   world_player_check_light(World *w, double px, double py, double pz);
 /* the same at a given player's position without the player draw (the server makes it over its own list) */
 void   world_check_light_near(World *w, double px, double py, double pz);
 /* WorldServer.updateBlocks over a chunk list (PlayerChunkMap.getChunkIterator's order): per chunk the relight
- * step, Chunk.onTick, the thunder roll, the ice and snow column and the random ticks; a debug world only ticks */
-void   world_update_blocks_chunks(World *w, Chunk **chunks, int n);
+ * step, Chunk.onTick, the thunder roll, the ice and snow column and the random ticks; a debug world only ticks.
+ * between (may be NULL) is called between two chunks, where the world is whole: the server lets a client thread
+ * waiting for the mods' tick lock in there (server_net.c), the chunks' light work being long while a world loads. */
+void   world_update_blocks_chunks(World *w, Chunk **chunks, int n, void (*between)(void));
 /* Pins a chunk against unloading while an off-thread mesh build reads it (see chunk_release in world.c). Both calls
  * are made by the game thread: +1 when a build is queued, -1 when its result is collected. */
 void   world_chunk_render_ref(Chunk *c, int delta);
@@ -329,6 +405,21 @@ void   world_chunk_render_ref(Chunk *c, int delta);
 typedef struct WorldChunkView { int cx0, cz0; Chunk *c[9]; } WorldChunkView;
 void   world_chunk_view_begin(void *view);
 void   world_chunk_view_end(void);
+/* A mesh build's block and light cache: a 20^3 window (the section and two blocks around it, as far as face culling,
+ * ambient occlusion and fluid heights reach). While installed on the calling thread, world_get_state and
+ * world_get_light_for answer positions inside the window from it - the states copied in by _begin, the light read
+ * once on first use - with exactly what the uncached path returns. Anything outside the window goes the usual way.
+ * Install it after the chunk view, remove it before. */
+#define WORLD_SCACHE_N 20
+typedef struct WorldSectionCache {
+    int x0, y0, z0;                                                   /* world position of the window's corner */
+    BState state[WORLD_SCACHE_N * WORLD_SCACHE_N * WORLD_SCACHE_N];   /* index (y * N + z) * N + x */
+    uint8_t sky[WORLD_SCACHE_N * WORLD_SCACHE_N * WORLD_SCACHE_N];    /* 0xFF until first read */
+    uint8_t blk[WORLD_SCACHE_N * WORLD_SCACHE_N * WORLD_SCACHE_N];
+    uint8_t opaque[WORLD_SCACHE_N * WORLD_SCACHE_N * WORLD_SCACHE_N];  /* blk_opaque of state[] */
+} WorldSectionCache;
+void   world_section_cache_begin(World *w, WorldSectionCache *c, int x0, int y0, int z0);
+void   world_section_cache_end(void);
 int    world_pending_free_count(void);           /* unloaded chunks still waiting for a quiet moment to be freed */
 /* SC_STREAMLOG: how many chunks world_get_chunk has generated and how many it has read off disk since the last
  * call, and the wall seconds each cost. Reading them resets the counters. Purely an instrument; no caller in the

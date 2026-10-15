@@ -73,4 +73,15 @@ public class PlayerChunkMapEntry {
     }
 
     public Chunk getChunk() { return playerChunkMap.getWorldServer().getChunk(pos.x, pos.z); }
+
+    /* ---- [fgmisc] the engine's entry (server_chunks.c) */
+    private int sc_dim() { return playerChunkMap.getWorldServer().provider.getDimension(); }
+    /** vanilla's: the player watches the chunk too (sent to them once it is), wherever they are */
+    public void addPlayer(EntityPlayerMP player) {
+        if (player != null) slopcraft.forge.Fml.chunkMap(0, sc_dim(), pos.x, pos.z, player.getEntityId());
+    }
+    /** vanilla's: the player stops watching it (SPacketUnloadChunk when it was sent); the entry goes with its last */
+    public void removePlayer(EntityPlayerMP player) {
+        if (player != null) slopcraft.forge.Fml.chunkMap(1, sc_dim(), pos.x, pos.z, player.getEntityId());
+    }
 }

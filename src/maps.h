@@ -89,11 +89,13 @@ void     maps_free(World *w);                              /* saves, then drops 
 
 /* ---- ItemMap behaviour ---- */
 void maps_update_map_data(World *w, Entity *viewer, MapData *d);                 /* ItemMap.updateMapData */
-void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st); /* MapData.updateVisiblePlayers */
+/* MapData.updateVisiblePlayers; frame: the EntityItemFrame st hangs in, NULL for a carried stack */
+void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st, const Entity *frame);
+void maps_frame_removed(World *w, ItemStack *st, int frame_entity_id);   /* EntityItemFrame.removeFrameFromMap */
 /* ItemMap.onUpdate for every filled map in the player's inventory (InventoryPlayer.decrementAnimations order);
  * also applies the crafted-result tags map_scale_direction / map_tracking_position (ItemMap.onCreated). */
 void maps_tick_player(Player *p);
-/* ItemMap.onCreated on a stack just taken from a crafting result (optional: maps_tick_player does it lazily) */
+/* ItemMap.onCreated on a stack just taken from a crafting result (server side) */
 void maps_on_crafted(World *w, ItemStack *st);
 /* SPacketMaps (ItemMap client data) for a future multiplayer handler: deco = count * 3 bytes (type<<4|rot, x, y) */
 void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t *deco, int deco_count,
@@ -125,7 +127,8 @@ int  book_written_valid(const Nbt *tag);                   /* ItemWrittenBook.va
 void book_apply_edit(ItemStack *held, const char *const *pages, int count);
 /* NetHandlerPlayServer MC|BSign: turns the held writable book into a written book (pages to JSON text components) */
 int  book_apply_sign(ItemStack *held, const char *const *pages, int count, const char *title, const char *author);
-void book_resolve(ItemStack *st);                          /* ItemWrittenBook.resolveContents (simplified) */
+/* ItemWrittenBook.resolveContents for the player opening it; 1 when it resolved the pages now */
+int  book_resolve(ItemStack *st, Entity *player);
 void book_json_text(const char *text, char *out, size_t n);/* ITextComponent.Serializer.componentToJson(TextComponentString) */
 void book_open(Player *p, int hand, int is_unsigned);      /* EntityPlayerSP.openBook -> GuiScreenBook */
 Screen *screen_book(Player *p, int hand, int is_unsigned);

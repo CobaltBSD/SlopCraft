@@ -398,12 +398,14 @@ public final class Coremods {
                     }
                 }
                 // as FML has it: the plugin's container inside an InjectedModContainer, whose source is the jar
-                // (the full shim's real class; the loader-only shim's is a stub, so the container stays as it is)
+                // (Forge's real class, which only the full shim has - so it is reached by name: java/src alone, the
+                // loader-only shim, must compile without it, and there the container stays as it is)
                 Object listed = c;
                 File jar = CONTAINER_JARS.get(n);
                 if (jar != null && c instanceof net.minecraftforge.fml.common.ModContainer && FULL_SHIM
                     && ((net.minecraftforge.fml.common.ModContainer) c).getSource() == null)
-                    listed = new net.minecraftforge.fml.common.InjectedModContainer((net.minecraftforge.fml.common.ModContainer) c, jar);
+                    listed = Class.forName("net.minecraftforge.fml.common.InjectedModContainer")
+                        .getConstructor(net.minecraftforge.fml.common.ModContainer.class, File.class).newInstance(c, jar);
                 FOREIGN.add(listed);
                 Host.log(0, "forge: coremod container " + n);
             } catch (Throwable t) {

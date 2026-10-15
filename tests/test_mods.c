@@ -17,7 +17,7 @@
  *   clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/game_nomain_mods.o && \
  *     clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include -DSC_HAVE_LUA \
  *     tests/test_mods.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) build/game_nomain_mods.o -o build/test_mods.exe \
- *     -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg \
+ *     -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg \
  *     -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && ./build/test_mods.exe
  */
 #include "../src/mods.h"
@@ -31,6 +31,8 @@
 #include <sys/stat.h>
 
 int item_is_block_item(const Item *it);   /* item.c; not in a header */
+int living_slot_for_item(const ItemStack *s);   /* entity_living.c (entity_internal.h) */
+static int equipment_slot_for_stack_test(const ItemStack *s) { return living_slot_for_item(s); }
 #include "../src/crafting.h"
 #include "../src/assets.h"
 #include "../src/options.h"
@@ -41,6 +43,9 @@ const char *i18n_fmt(const char *key, ...);   /* gui.c */
 static char g_reply[256];
 static void reply(void *ctx, const char *text) { (void)ctx; snprintf(g_reply, sizeof g_reply, "%s", text); }
 #include "../src/commands.h"
+#include "../src/stats.h"
+#include "../src/world.h"   /* [luaent] a server world for getActualState */
+#include "../src/net.h"     /* [luaent] g_stack_share_tag_hook */
 static void tile_stub_load(void *c, struct World *w, int x, int y, int z, const struct Nbt *t) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)t; }
 static void tile_stub_unload(void *c, struct World *w, int x, int y, int z, int r) { (void)c; (void)w; (void)x; (void)y; (void)z; (void)r; }
 static struct Nbt *tile_stub_save(void *c, struct World *w, int x, int y, int z) { (void)c; (void)w; (void)x; (void)y; (void)z; return NULL; }
@@ -247,6 +252,129 @@ static const char *EPSILON_LUA =
     "  return false\n"
     "end }\n";
 
+/* "rfour" (r4): the Forge hooks a Lua mod reaches through the bus since the Forge layer got them - ChunkDataEvent.Load and
+ * Save (a counter written into the chunk's compound and read back), RegistryEvent.MissingMappings (a remap, an ignore,
+ * and getMappings against getAllMappings), BabyEntitySpawnEvent's child (replaced by an id) and Item.getEntityLifespan
+ * (a number and a function) */
+static const char *RFOUR_LUA =
+    "sc.items.register { name = 'short_lived', entity_lifespan = 1234, creative_tab = 'none' }\n"
+    "sc.items.register { name = 'counted', creative_tab = 'none', entity_lifespan = function(e)\n"
+    "  return 100 + e.stack.count * 10 + e.dimension end }\n"
+    "sc.items.register { name = 'new_item', creative_tab = 'none' }\n"
+    "LOADED = 'none'\n"
+    "sc.on('chunk_data_save', function(e)\n"
+    "  local t = e.data.rfour or { saves = 0 }\n"
+    "  t.saves = t.saves + 1\n"
+    "  t.where = e.chunk_x .. ',' .. e.chunk_z\n"
+    "  e.data.rfour = t\n"
+    "  e.data.rfour_gone = nil\n"
+    "end)\n"
+    "sc.on('chunk_data_load', function(e)\n"
+    "  local t = e.data.rfour\n"
+    "  local level = e.data.Level\n"
+    "  LOADED = (t and (t.saves .. '@' .. t.where) or 'nothing') .. (level and (' x=' .. level.xPos) or '')\n"
+    "end)\n"
+    "MISSING = ''\n"
+    "sc.on('missing_mappings', function(e)\n"
+    "  MISSING = MISSING .. e.registry .. ':' .. #e.all_mappings .. '/' .. #e.mappings .. ';'\n"
+    "  for _, m in ipairs(e.mappings) do\n"
+    "    if m.name == 'rfour:old_item' then m.action = 'remap'; m.target = 'rfour:new_item' end\n"
+    "    if m.name == 'rfour:old_potion' then m.action = 'ignore' end\n"
+    "  end\n"
+    "end)\n"
+    "BABY = ''\n"
+    "sc.on('baby_spawn', function(e)\n"
+    "  BABY = (e.child and e.child.id or -1) .. '<' .. (e.mate and e.mate.id or -1)\n"
+    "  if e.child and e.child.id == 901 then e.child = 902\n"
+    "  elseif e.child and e.child.id == 903 then e.child = nil end\n"
+    "end)\n"
+    "sc.commands.register { name = 'rfour', run = function(ctx) return LOADED .. '|' .. MISSING .. '|' .. BABY end }\n";
+
+/* "zeta" is the rest of Forge's surface for Lua: items of Forge's kinds (ItemPickaxe, ItemSword, ItemArmor, ItemFood,
+ * a damageable plain item with a repair material) */
+static const char *ZETA_LUA =
+    "sc.items.register { name = 'pick', creative_tab = 'none', tool = { type = 'pickaxe', level = 3, efficiency = 9, damage = 4 },\n"
+    "                    durability = 777, repair = 'minecraft:diamond' }\n"
+    "sc.items.register { name = 'blade', creative_tab = 'none', tool = { type = 'sword', damage = 5 }, on_use = function(e) return false end }\n"
+    "sc.items.register { name = 'cap', creative_tab = 'none', armor = { slot = 'head', points = 4, toughness = 1.5, texture = 'zinc' } }\n"
+    "sc.items.register { name = 'pie', creative_tab = 'none', food = { hunger = 7, saturation = 0.6, always_edible = true, ticks = 16 } }\n"
+    "sc.items.register { name = 'charm', creative_tab = 'none', durability = 50, enchantability = 22 }\n"
+    "if pcall(function() sc.items.register { name = 'both', tool = { type = 'axe' }, food = {} } end) then\n"
+    "  error('an item of two kinds was accepted')\n"
+    "end\n"
+    "if pcall(function() sc.items.register { name = 'badslot', armor = { slot = 'tail' } } end) then\n"
+    "  error('an armour slot that does not exist was accepted')\n"
+    "end\n"
+    "sc.on('living_fall', function(e) e.distance = e.distance * 2; e.multiplier = 0.5 end)\n"
+    "sc.on('living_drops', function(e)\n"
+    "  if e.drops[1] and e.drops[1].item == 'minecraft:dirt' then table.remove(e.drops, 1) end\n"
+    "  table.insert(e.drops, { item = 'minecraft:diamond', count = 2 })\n"
+    "end)\n"
+    "sc.on('harvest_drops', function(e) e.chance = 0.5; e.drops = { { item = 'minecraft:emerald', count = 3 } } end)\n"
+    "sc.on('crop_grow_pre', function(e) e.result = 'deny' end)\n"
+    "sc.on('check_spawn', function(e) if e.entity_type == 'minecraft:creeper' then e.result = 'allow' end end)\n"
+    "sc.on('player_sleep', function(e) e.result = 'not_safe' end)\n"
+    "sc.on('ender_teleport', function(e) e.target_y = e.target_y + 10; e.damage = 0 end)\n"
+    "sc.on('living_heal', function(e) if e.amount > 100 then e.cancelled = true end end)\n"
+    "sc.on('note_play', function(e) e.note = 24; e.instrument = 3 end)\n"
+    "sc.on('equipment_change', function(e) LAST_EQUIP = e.slot .. '=' .. (e.to and e.to.item or '') end)\n"
+    "sc.on('living_knockback', function(e) e.strength = 0; e.ratio_x = 1 end)\n"
+    "sc.on('block_click', function(e) e.deny_item = true end)\n"
+    "sc.on('item_expire', function(e) e.extra_life = 100; e.cancelled = true end)\n"
+    "sc.on('potion_applicable', function(e) if e.effect == 'minecraft:poison' then e.result = 'deny' end end)\n"
+    "sc.on('potion_remove', function(e) if e.effect == 'minecraft:speed' and e.amplifier == 2 then e.cancelled = true end end)\n"
+    "sc.commands.register { name = 'zeta', run = function(ctx) return tostring(LAST_EQUIP) end }\n"
+    /* a mob with a subclass's own onLivingUpdate, processInteract, attackEntityFrom and getLootTable */
+    "sc.entities.register { name = 'imp', base = 'zombie', loot_table = 'entities/imp',\n"
+    "  on_tick = function(e) IMP_TICKS = (IMP_TICKS or 0) + 1 end,\n"
+    "  on_interact = function(e, player, hand) IMP_HAND = hand; return true end,\n"
+    "  on_hurt = function(e, src, amount) if src.damage_type == 'fall' then return false end end }\n"
+    "if pcall(function() sc.entities.register { name = 'badimp', on_tick = 5 } end) then\n"
+    "  error('an on_tick that is not a function was accepted')\n"
+    "end\n"
+    "sc.commands.register { name = 'imp', run = function(ctx) return tostring(IMP_TICKS) .. ',' .. tostring(IMP_HAND) end }\n";
+
+/* "luaent" reaches a block's shape and its states past the metadata, a comparator, and capabilities on item stacks
+ * [luaent]: a pipe whose boxes follow its (unstored) connections, a block of 32 states over 8 metadata values, a door-
+ * like block with its own getMetaFromState / getStateFromMeta, and a stack capability that is synced and one that is
+ * not. "luaent_bad" asks for 32 states with nothing to say which are stored, which is refused. */
+static const char *LUAENT_LUA =
+    "sc.blocks.register {\n"
+    "  name = 'pipe', opaque = false, creative_tab = 'none',\n"
+    "  properties = { north = 'bool', south = 'bool', powered = 'bool' },\n"
+    "  actual = { 'north', 'south' },\n"
+    "  bounding_box = function(s)\n"
+    "    local b = { 0.25, 0.25, 0.25, 0.75, 0.75, 0.75 }\n"
+    "    if s.north == 'true' then b[3] = 0 end\n"
+    "    if s.south == 'true' then b[6] = 1 end\n"
+    "    return b\n"
+    "  end,\n"
+    "  collision_boxes = function(s)\n"
+    "    local l = { { 0.25, 0.25, 0.25, 0.75, 0.75, 0.75 } }\n"
+    "    if s.north == 'true' then l[#l + 1] = { 0.25, 0.25, 0, 0.75, 0.75, 0.25 } end\n"
+    "    return l\n"
+    "  end,\n"
+    "  face_shape = { default = 'undefined', up = 'center_small' },\n"
+    "  light_opacity = 3,\n"
+    "  comparator = 7,\n"
+    "  actual_state = function(ctx) return { north = true, south = ctx.y > 64 } end,\n"
+    "}\n"
+    "sc.blocks.register { name = 'wide', creative_tab = 'none', properties = { a = 'bool', b = 'bool', c = 'bool', d = 'bool', e = 'bool' },\n"
+    "                     actual = { 'd', 'e' } }\n"
+    "local F = { north = 0, south = 1, west = 2, east = 3 }\n"
+    "local N = { 'north', 'south', 'west', 'east' }\n"
+    "sc.blocks.register {\n"
+    "  name = 'mapped', creative_tab = 'none', properties = { facing = 'horizontal', half = { 'lower', 'upper' }, open = 'bool', hinge = { 'left', 'right' } },\n"
+    "  to_meta = function(s) return F[s.facing] + (s.half == 'upper' and 4 or 0) + (s.open == 'true' and 8 or 0) end,\n"
+    "  from_meta = function(m) return { facing = N[m % 4 + 1], half = (m >= 4 and m < 8 or m >= 12) and 'upper' or 'lower',\n"
+    "                                   open = m >= 8 } end,\n"
+    "}\n"
+    "sc.items.register { name = 'battery', creative_tab = 'none' }\n"
+    "sc.capabilities.register { name = 'charge', items = { 'battery' }, default = { stored = 0 }, sync = true }\n"
+    "sc.capabilities.register { name = 'secret', items = { 'battery' }, default = { k = 1 } }\n";
+static const char *LUAENT_BAD_LUA =
+    "sc.blocks.register { name = 'too_many', properties = { a = 'bool', b = 'bool', c = 'bool', d = 'bool', e = 'bool' } }\n";
+
 static void build_tree(void) {
     dir_create_all(DIR_ROOT "/mods");
     write_mod("alpha", "{\"id\":\"alpha\",\"name\":\"Alpha\",\"version\":\"1.2.3\"}", ALPHA_LUA);
@@ -258,6 +386,10 @@ static void build_tree(void) {
     write_mod("thrower", "{\"id\":\"thrower\",\"version\":\"1\"}", THROWER_LUA);
     write_mod("epsilon", "{\"id\":\"epsilon\",\"version\":\"1\",\"coremod\":\"core.lua\"}", EPSILON_LUA);
     write_file(DIR_ROOT "/mods/epsilon/core.lua", EPSILON_CORE);
+    write_mod("zeta", "{\"id\":\"zeta\",\"version\":\"1\"}", ZETA_LUA);
+    write_mod("rfour", "{\"id\":\"rfour\",\"version\":\"1\"}", RFOUR_LUA);
+    write_mod("luaent", "{\"id\":\"luaent\",\"version\":\"2.1\",\"acceptable_remote_versions\":\"[2.0,3.0)\"}", LUAENT_LUA);
+    write_mod("luaent_bad", "{\"id\":\"luaent_bad\",\"version\":\"1\"}", LUAENT_BAD_LUA);
     /* a required dependency that is not installed */
     write_mod("orphan", "{\"id\":\"orphan\",\"version\":\"1\",\"dependencies\":[\"nosuchmod\"]}", "\n");
     /* a two-mod cycle */
@@ -349,7 +481,13 @@ int main(int argc, char **argv) {
     CHECK(loaded("gamma"), "gamma did not load");
     CHECK(loaded("delta"), "delta did not load: %s", failed_reason("delta") ? failed_reason("delta") : "no reason recorded");
     CHECK(loaded("epsilon"), "epsilon did not load: %s", failed_reason("epsilon") ? failed_reason("epsilon") : "no reason recorded");
-    CHECK(mods_count() == 6, "expected 6 mods loaded, got %d", mods_count());
+    CHECK(loaded("zeta"), "zeta did not load: %s", failed_reason("zeta") ? failed_reason("zeta") : "no reason recorded");
+    CHECK(loaded("luaent"), "luaent did not load: %s", failed_reason("luaent") ? failed_reason("luaent") : "no reason recorded");
+    CHECK(failed_reason("luaent_bad") && strstr(failed_reason("luaent_bad"), "16 states"),
+          "a block of 32 states with no metadata mapping was not refused: \"%s\"",
+          failed_reason("luaent_bad") ? failed_reason("luaent_bad") : "(loaded)");
+    CHECK(loaded("rfour"), "rfour did not load: %s", failed_reason("rfour") ? failed_reason("rfour") : "no reason recorded");
+    CHECK(mods_count() == 9, "expected 9 mods loaded, got %d", mods_count());
     CHECK(load_index("alpha") < load_index("beta"), "beta loaded before the alpha it depends on");
     {
         const char *v = mods_version_at(load_index("alpha"));
@@ -403,6 +541,131 @@ int main(int argc, char **argv) {
         CHECK(item_by_name("minecraft:diamond") && item_by_name("minecraft:diamond")->id == 264,
               "vanilla diamond is no longer item 264");
         CHECK(item_by_name("alpha:nosuchitem") == NULL, "an unknown mod item resolved to something");
+        /* Forge's item kinds, from Lua: each is the engine's tool, weapon, armour or food of those numbers */
+        {
+            const Item *pick = item_by_name("zeta:pick"), *blade = item_by_name("zeta:blade");
+            const Item *cap = item_by_name("zeta:cap"), *pie = item_by_name("zeta:pie"), *charm = item_by_name("zeta:charm");
+            CHECK(pick && pick->kind == ITEM_TOOL && pick->tool_level == 3 && pick->efficiency > 8.9f && pick->max_damage == 777
+                  && pick->max_stack == 1, "zeta:pick is not a level 3 pickaxe of 777 uses");
+            if (pick) {
+                ItemStack s = stack_make(pick->id, 1, 0), d = stack_make(264, 1, 0), g = stack_make(266, 1, 0);
+                ItemAttrMod m[8];
+                int n = stack_attribute_modifiers(&s, EQ_MAINHAND, m, 8), dmg = -1;
+                /* HashMultimap order: attack speed comes before attack damage */
+                for (int k = 0; k < n; k++) if (!strcmp(m[k].attr, "generic.attackDamage")) dmg = k;
+                CHECK(n == 2 && dmg >= 0 && m[dmg].amount > 4.99 && m[dmg].amount < 5.01,
+                      "zeta:pick's main hand modifiers are wrong (%d)", n);
+                CHECK(stack_destroy_speed(&s, BS_MAKE(1, 0)) > 8.9f, "zeta:pick does not mine stone at its efficiency");
+                CHECK(stack_can_harvest(&s, BS_MAKE(49, 0)), "a level 3 pickaxe cannot harvest obsidian");
+                CHECK(item_mod_repairable(&s, &d) == 1 && item_mod_repairable(&s, &g) == 0, "zeta:pick's repair material");
+            }
+            CHECK(blade && blade->kind == ITEM_TOOL && blade->attack_damage > 7.99f && blade->attack_damage < 8.01f,
+                  "zeta:blade is not a sword of 8 attack damage");
+            CHECK(cap && cap->kind == ITEM_ARMOR && cap->armor_slot == 3 && cap->armor_amount == 4,
+                  "zeta:cap is not a helmet of 4 points");
+            CHECK(cap && item_armor_texture(cap) && !strcmp(item_armor_texture(cap), "zeta:zinc"), "zeta:cap's texture");
+            if (cap) {
+                ItemStack s = stack_make(cap->id, 1, 0);
+                CHECK(equipment_slot_for_stack_test(&s) == EQ_HEAD, "zeta:cap is not worn on the head");
+            }
+            CHECK(pie && pie->kind == ITEM_FOOD && pie->food_amount == 7 && item_eat_ticks(pie) == 16, "zeta:pie's food values");
+            CHECK(charm && charm->max_damage == 50, "zeta:charm's durability is %d", charm ? charm->max_damage : -1);
+            CHECK(item_by_name("zeta:both") == NULL, "an item of two kinds was registered");
+        }
+        /* the rest of Forge's game events, through the Lua handlers zeta registered */
+        {
+            static Entity fake;
+            static World fake_world;
+            memset(&fake, 0, sizeof fake);
+            fake.kind = ENT_OTHER;
+            float dist = 4.0f, mult = 1.0f;
+            CHECK(mods_event_living_fall(&fake, &dist, &mult) == 1 && dist > 7.99f && dist < 8.01f && mult > 0.49f && mult < 0.51f,
+                  "living_fall's distance and multiplier came back as %f, %f", (double)dist, (double)mult);
+            ItemStack *drops = xcalloc(2, sizeof *drops);
+            int nd = 2;
+            drops[0] = stack_make(3, 1, 0);
+            drops[1] = stack_make(4, 5, 0);
+            CHECK(mods_event_living_drops(&fake, "player", NULL, 0, 1, &drops, &nd) == 1, "living_drops was cancelled");
+            CHECK(nd == 2 && drops && drops[0].id == 4 && drops[0].count == 5 && drops[1].id == 264 && drops[1].count == 2,
+                  "living_drops' list came back wrong (%d stacks)", nd);
+            for (int i = 0; i < nd; i++) stack_free(&drops[i]);
+            free(drops);
+            drops = xcalloc(1, sizeof *drops);
+            nd = 1;
+            drops[0] = stack_make(4, 1, 0);
+            float chance = 1.0f;
+            mods_event_harvest_drops(&fake_world, 1, 2, 3, 0, NULL, 0, 0, &chance, &drops, &nd);
+            CHECK(nd == 1 && drops[0].id == 388 && drops[0].count == 3 && chance > 0.49f && chance < 0.51f,
+                  "harvest_drops came back as %d stacks at chance %f", nd, (double)chance);
+            for (int i = 0; i < nd; i++) stack_free(&drops[i]);
+            free(drops);
+            CHECK(mods_event_crop_grow_pre(&fake_world, 0, 0, 0, 0) == -1, "crop_grow_pre's DENY did not come back");
+            CHECK(mods_event_player_sleep(&fake, 0, 64, 0) == 6, "player_sleep's NOT_SAFE did not come back");
+            double tx = 1, ty = 2, tz = 3;
+            float dmg = 5.0f;
+            CHECK(mods_event_ender_teleport(&fake, &tx, &ty, &tz, &dmg) == 1 && ty > 11.9 && ty < 12.1 && dmg == 0.0f,
+                  "ender_teleport's target / damage came back as %f / %f", ty, (double)dmg);
+            float heal = 500.0f;
+            CHECK(mods_event_living_heal(&fake, &heal) == 0, "a living_heal handler's cancellation did not hold");
+            int instrument = 0, note = 1;
+            CHECK(mods_event_note_play(&fake_world, 0, 0, 0, 0, &instrument, &note) == 1 && note == 24 && instrument == 3,
+                  "note_play's note / instrument came back as %d / %d", note, instrument);
+            float strength = 0.4f;
+            double rx = 0.0, rz = 0.5;
+            CHECK(mods_event_living_knockback(&fake, NULL, &strength, &rx, &rz) == 1 && strength == 0.0f && rx > 0.99,
+                  "living_knockback's strength / ratio came back as %f / %f", (double)strength, rx);
+            int deny = 0;
+            CHECK(mods_event_block_click(&fake_world, &fake, 0, 0, 0, 1, &deny) == 1 && deny == 2,
+                  "block_click's useItem DENY came back as %d", deny);
+            fake.kind = ENT_ITEM;
+            int extra = 6000;
+            CHECK(mods_event_item_expire(&fake, &extra) == 0 && extra == 100, "item_expire came back as %d", extra);
+            fake.kind = ENT_OTHER;
+            ItemStack from = {0}, to = stack_make(276, 1, 0);
+            mods_event_equipment_change(&fake, EQ_MAINHAND, &from, &to);
+            g_reply[0] = 0;
+            if (g_mods_command_hook) g_mods_command_hook("zeta", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL);
+            CHECK(!strcmp(g_reply, "mainhand=minecraft:diamond_sword"), "equipment_change was seen as \"%s\"", g_reply);
+            CHECK(mods_event_potion_applicable(&fake, EFF_POISON, 0, 100) == -1, "potion_applicable's DENY did not come back");
+            CHECK(mods_event_potion_applicable(&fake, EFF_SPEED, 0, 100) == 0, "potion_applicable decided an effect it left alone");
+            CHECK(mods_event_potion_remove(&fake, EFF_SPEED, 100, 2) == 0 && mods_event_potion_remove(&fake, EFF_SPEED, 100, 1) == 1,
+                  "potion_remove's cancellation came back wrong");
+            CHECK(!mods_listened(MOD_EV_CHUNK_LOAD), "an event nobody listens to is listened");
+        }
+        /* a Lua mob type's own behaviour, through the engine's hooks for a scripted entity */
+        {
+            const EntityType *imp = entity_type_by_name("zeta:imp");
+            CHECK(imp && (imp->flags & ETF_SCRIPTED), "zeta:imp is not a scripted type");
+            CHECK(imp && imp->loot_table && !strcmp(imp->loot_table, "zeta:entities/imp"), "zeta:imp's loot table is %s",
+                  imp && imp->loot_table ? imp->loot_table : "(none)");
+            CHECK(entity_type_by_name("gamma:test_golem") && !(entity_type_by_name("gamma:test_golem")->flags & ETF_SCRIPTED),
+                  "a Lua mob with no behaviour of its own is scripted");
+            if (imp && g_mods_entity_tick_hook && g_mods_entity_interact_hook && g_mods_entity_attack_from_hook) {
+                static Entity ie, pe;
+                static World iw;
+                memset(&ie, 0, sizeof ie);
+                memset(&pe, 0, sizeof pe);
+                memset(&iw, 0, sizeof iw);
+                ie.type = imp;
+                ie.kind = ENT_OTHER;
+                ie.world = &iw;
+                pe.kind = ENT_OTHER;
+                g_mods_entity_tick_hook(&ie);
+                g_mods_entity_tick_hook(&ie);
+                CHECK(g_mods_entity_interact_hook(&ie, &pe, 1) == 1, "zeta:imp's on_interact did not take the click");
+                DamageSource fall = {0}, hit = {0};
+                int r = 7;
+                fall.name = "fall";
+                hit.name = "generic";
+                CHECK(g_mods_entity_attack_from_hook(&ie, &fall, 3.0f, &r) == 1 && r == 0, "zeta:imp's on_hurt did not refuse the fall");
+                CHECK(g_mods_entity_attack_from_hook(&ie, &hit, 3.0f, &r) == 0, "zeta:imp's on_hurt decided a hit it left alone");
+                iw.is_remote = 1;
+                g_mods_entity_tick_hook(&ie);   /* the client's copy: on_tick is the server's */
+                g_reply[0] = 0;
+                if (g_mods_command_hook) g_mods_command_hook("imp", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL);
+                CHECK(!strcmp(g_reply, "2,off_hand"), "zeta:imp's callbacks were seen as \"%s\"", g_reply);
+            }
+        }
         CHECK(item_by_name("nosuchmod:test_item") == NULL, "an item resolved under the wrong mod namespace");
 
         /* ItemStack.writeToNBT / Block.REGISTRY.getNameForObject write a ResourceLocation, "<namespace>:<path>".
@@ -754,6 +1017,102 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* r4: the Lua mods' side of the Forge layer's newest hooks */
+    {
+        /* Item.getEntityLifespan: a number, and the mod's function of the stack and the world */
+        const Item *sl = item_by_name("rfour:short_lived"), *ct = item_by_name("rfour:counted");
+        static World lw;
+        memset(&lw, 0, sizeof lw);
+        lw.dimension = -1;
+        CHECK(sl && ct, "rfour's items are not registered");
+        if (sl && ct) {
+            ItemStack a = stack_make(sl->id, 1, 0), b = stack_make(ct->id, 3, 0), v = stack_make(1, 1, 0);
+            CHECK(item_entity_lifespan(&a, &lw) == 1234, "entity_lifespan = 1234 gave %d", item_entity_lifespan(&a, &lw));
+            CHECK(item_entity_lifespan(&b, &lw) == 100 + 30 - 1, "the entity_lifespan function gave %d", item_entity_lifespan(&b, &lw));
+            CHECK(item_entity_lifespan(&v, &lw) == 6000, "a vanilla item's lifespan is %d", item_entity_lifespan(&v, &lw));
+        }
+        /* ChunkDataEvent: Save adds to the compound (twice: the counter goes up), Load reads it back */
+        static World cw;
+        memset(&cw, 0, sizeof cw);
+        CHECK(g_mods_chunk_data_hook != NULL, "no chunk data hook");
+        if (g_mods_chunk_data_hook) {
+            Nbt *root = nbt_new(TAG_COMPOUND, "");
+            Nbt *level = nbt_add(root, nbt_new(TAG_COMPOUND, "Level"));
+            nbt_set_int(level, TAG_INT, "xPos", 5);
+            nbt_set_int(root, TAG_INT, "rfour_gone", 1);
+            g_mods_chunk_data_hook(&cw, 5, -7, root, 1);
+            g_mods_chunk_data_hook(&cw, 5, -7, root, 1);
+            const Nbt *rf = nbt_get(root, "rfour");
+            CHECK(rf && nbt_int(rf, "saves", 0) == 2 && !strcmp(nbt_string(rf, "where", ""), "5,-7"),
+                  "the save handler's data is not in the compound (saves %d)", rf ? (int)nbt_int(rf, "saves", 0) : -1);
+            CHECK(!nbt_get(root, "rfour_gone"), "e.data.key = nil did not remove the key");
+            /* through the bytes a region file holds */
+            size_t len = 0;
+            uint8_t *bytes = nbt_serialize(root, &len);
+            Nbt *back = bytes ? nbt_parse(bytes, len) : NULL;
+            free(bytes);
+            CHECK(back != NULL, "the compound did not survive serialisation");
+            if (back) g_mods_chunk_data_hook(&cw, 5, -7, back, 0);
+            g_reply[0] = 0;
+            if (g_mods_command_hook) g_mods_command_hook("rfour", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL);
+            CHECK(!strncmp(g_reply, "2@5,-7 x=5|", 11), "the load handler read \"%s\"", g_reply);
+            nbt_free(back);
+            nbt_free(root);
+            /* a client's world is not AnvilChunkLoader's: no event */
+            cw.is_remote = 1;
+            Nbt *r2 = nbt_new(TAG_COMPOUND, "");
+            g_mods_chunk_data_hook(&cw, 0, 0, r2, 1);
+            CHECK(!nbt_get(r2, "rfour"), "a client's chunk went through ChunkDataEvent.Save");
+            nbt_free(r2);
+        }
+        /* RegistryEvent.MissingMappings: a registry at a time, getMappings the mod's own */
+        CHECK(g_mods_missing_hook != NULL, "no missing mappings hook");
+        if (g_mods_missing_hook) {
+            WorldMissing m;
+            memset(&m, 0, sizeof m);
+            m.cap = 8;
+            m.e = calloc(8, sizeof m.e[0]);
+            const char *regs[4] = {"minecraft:items", "minecraft:items", "minecraft:potions", "minecraft:items"};
+            const char *names[4] = {"rfour:old_item", "other:thing", "rfour:old_potion", "rfour:unanswered"};
+            for (int i = 0; i < 4; i++) {
+                snprintf(m.e[i].registry, sizeof m.e[i].registry, "%s", regs[i]);
+                snprintf(m.e[i].name, sizeof m.e[i].name, "%s", names[i]);
+                m.e[i].id = 4000 + i;
+            }
+            m.count = 4;
+            g_mods_missing_hook(&m);
+            CHECK(m.e[0].action == MISSING_REMAP && !strcmp(m.e[0].target, "rfour:new_item"), "the remap came back as %d %s",
+                  m.e[0].action, m.e[0].target);
+            CHECK(m.e[1].action == MISSING_DEFAULT && m.e[3].action == MISSING_DEFAULT, "an entry nobody answered changed");
+            CHECK(m.e[2].action == MISSING_IGNORE, "the potion's ignore came back as %d", m.e[2].action);
+            CHECK(world_missing_defaulted(&m) == 2, "%d entries left to ask about", world_missing_defaulted(&m));
+            g_reply[0] = 0;
+            if (g_mods_command_hook) g_mods_command_hook("rfour", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL);
+            CHECK(strstr(g_reply, "|minecraft:items:3/2;minecraft:potions:1/1;|") != NULL, "the events were seen as \"%s\"", g_reply);
+            free(m.e);
+        }
+        /* BabyEntitySpawnEvent: the child it was made with, another one by its id, or none */
+        static Entity pa, pb, kid;
+        memset(&pa, 0, sizeof pa); memset(&pb, 0, sizeof pb); memset(&kid, 0, sizeof kid);
+        pa.id = 11; pb.id = 12; kid.id = 900;
+        pa.kind = pb.kind = kid.kind = ENT_OTHER;
+        Entity *child = &kid;
+        int spawned = 0;
+        CHECK(mods_event_baby_spawn(&pa, &pb, &child, &spawned) == 1 && child == &kid && !spawned,
+              "a child the handler left alone changed");
+        g_reply[0] = 0;
+        if (g_mods_command_hook) g_mods_command_hook("rfour", "Tester", NULL, NULL, 0, 0, NULL, reply, NULL);
+        CHECK(strstr(g_reply, "|900<12") != NULL, "baby_spawn saw \"%s\"", g_reply);
+        kid.id = 903;
+        child = &kid;
+        mods_event_baby_spawn(&pa, &pb, &child, &spawned);
+        CHECK(child == NULL, "e.child = nil left a child");
+        kid.id = 901;
+        child = &kid;
+        mods_event_baby_spawn(&pa, &pb, &child, &spawned);
+        CHECK(child == NULL && !spawned, "a child id that names no entity in the world was taken (%p)", (void *)child);
+    }
+
     /* 7. the bus from C: priority order, and a cancelled event stops at the first listener that did not ask for
      * cancelled events. This clears the Lua registrations, so it comes last. */
     mods_listeners_clear();
@@ -829,6 +1188,120 @@ int main(int argc, char **argv) {
             CHECK(gui->has_click, "the screen's on_click was not recorded");
             CHECK(mods_gui_at(gui->index) == gui, "the screen is not found by its index");
         }
+    }
+
+    /* [luaent] a block's shape, its states past the metadata, its comparator; stack capabilities; the handshake list */
+    {
+        const Block *pipe = block_by_name("luaent:pipe"), *wide = block_by_name("luaent:wide"), *mapped = block_by_name("luaent:mapped");
+        CHECK(pipe && pipe->state_count == 8, "luaent:pipe has %d states, expected 8", pipe ? pipe->state_count : -1);
+        if (pipe && pipe->state_count == 8) {
+            /* properties by name: north, powered, south - the last varies fastest */
+            BState plain = BS_MAKE(pipe->id, 0), north = BS_MAKE(pipe->id, 4), powered = BS_MAKE(pipe->id, 2);
+            const BlockClass *c = pipe->cls;
+            AABB bb = c->bounding_box(pipe, north, NULL, 0, 0, 0);
+            CHECK(bb.minZ == 0.0 && bb.maxZ == 0.75 && bb.minX == 0.25, "the pipe's north box is %f..%f", bb.minZ, bb.maxZ);
+            bb = c->bounding_box(pipe, plain, NULL, 0, 0, 0);
+            CHECK(bb.minZ == 0.25, "the pipe's plain box starts at %f", bb.minZ);
+            BoxList l = {0};
+            c->add_collision_boxes(pipe, north, NULL, 10, 20, 30, aabb(0, 0, 0, 100, 100, 100), &l);
+            CHECK(l.count == 2 && l.boxes[1].minZ == 30.0 && l.boxes[1].maxZ == 30.25,
+                  "the pipe's north collision boxes: %d", l.count);
+            free(l.boxes);
+            memset(&l, 0, sizeof l);
+            c->add_collision_boxes(pipe, plain, NULL, 10, 20, 30, aabb(0, 0, 0, 100, 100, 100), &l);
+            CHECK(l.count == 1, "the pipe's plain collision boxes: %d", l.count);
+            free(l.boxes);
+            CHECK(!c->is_full_cube(pipe, plain) && !c->is_opaque_cube(pipe, plain), "the pipe is a full / opaque cube");
+            CHECK(c->light_opacity(pipe, plain) == 3, "the pipe's light opacity is %d", c->light_opacity(pipe, plain));
+            CHECK(c->face_shape(pipe, plain, NULL, 0, 0, 0, FACE_UP) == SHAPE_CENTER_SMALL &&
+                  c->face_shape(pipe, plain, NULL, 0, 0, 0, FACE_NORTH) == SHAPE_UNDEFINED, "the pipe's face shapes");
+            /* the metadata stores only powered */
+            CHECK(c->meta_from_state(pipe, powered) == 1 && c->meta_from_state(pipe, north) == 0,
+                  "the pipe's metadata: %d %d", c->meta_from_state(pipe, powered), c->meta_from_state(pipe, north));
+            CHECK(c->state_from_meta(pipe, 1) == powered && c->state_from_meta(pipe, 0) == plain, "the pipe's states from metadata");
+            CHECK(block_state_from_legacy(pipe->id, 1) == powered, "the chunk's state for the pipe's metadata 1");
+            CHECK(c->has_comparator_output(pipe, plain) && c->comparator_output(pipe, plain, NULL, 0, 0, 0) == 7,
+                  "the pipe's comparator output");
+            /* getActualState, in a server world: asked of the mod each time */
+            static World sw;
+            memset(&sw, 0, sizeof sw);
+            BState a = c->actual_state(pipe, powered, &sw, 1, 70, 1);
+            CHECK(a == BS_MAKE(pipe->id, 2 + 4 + 1), "the pipe's actual state is index %d", BS_INDEX(a));
+            a = c->actual_state(pipe, plain, &sw, 1, 10, 1);
+            CHECK(a == north, "the pipe's actual state below 64 is index %d", BS_INDEX(a));
+        }
+        CHECK(wide && wide->state_count == 32, "luaent:wide has %d states", wide ? wide->state_count : -1);
+        if (wide && wide->state_count == 32) {
+            /* a=1 b=0 c=1 d=1 e=0: index 16 + 4 + 2 = 22; stored a, b, c -> metadata 5 */
+            BState s = BS_MAKE(wide->id, 22);
+            CHECK(wide->cls->meta_from_state(wide, s) == 5, "luaent:wide's metadata is %d", wide->cls->meta_from_state(wide, s));
+            BState back = block_state_from_legacy(wide->id, 5);
+            CHECK(BS_INDEX(back) == 20, "luaent:wide's chunk state for metadata 5 is index %d (unstored false)", BS_INDEX(back));
+        }
+        CHECK(mapped && mapped->state_count == 32, "luaent:mapped has %d states", mapped ? mapped->state_count : -1);
+        if (mapped && mapped->state_count == 32) {
+            /* facing (north south west east), half, hinge, open: east=3, upper, right, open -> to_meta 3 + 4 + 8 = 15 */
+            BState s = BS_MAKE(mapped->id, 3 * 8 + 1 * 4 + 1 * 2 + 1);
+            CHECK(mapped->cls->meta_from_state(mapped, s) == 15, "luaent:mapped's to_meta: %d", mapped->cls->meta_from_state(mapped, s));
+            BState f = mapped->cls->state_from_meta(mapped, 6);   /* west, upper, closed, hinge at its default */
+            CHECK(BS_INDEX(f) == 2 * 8 + 1 * 4, "luaent:mapped's from_meta(6) is index %d", BS_INDEX(f));
+        }
+        /* item stack capabilities: in the stack's tag while it lives, "ForgeCaps" beside it saved, and only the synced
+         * ones over the wire */
+        const Item *bat = item_by_name("luaent:battery");
+        CHECK(bat != NULL, "luaent:battery is not registered");
+        if (bat) {
+            ItemStack st = stack_make(bat->id, 1, 0);
+            char err[128];
+            st.tag = commands_parse_snbt("{ForgeCaps:{\"luaent:charge\":{stored:5},\"luaent:secret\":{k:2}},display:{Name:\"B\"}}",
+                                         err, sizeof err);
+            Nbt *saved = stack_to_nbt(&st, NULL);
+            const Nbt *fc = nbt_get(saved, "ForgeCaps"), *tag = nbt_get(saved, "tag");
+            CHECK(fc && nbt_get(fc, "luaent:charge") && tag && !nbt_get(tag, "ForgeCaps"),
+                  "a stack's capabilities are not saved as ForgeCaps beside its tag");
+            ItemStack back = stack_from_nbt(saved);
+            const Nbt *bc = back.tag ? nbt_get(back.tag, "ForgeCaps") : NULL;
+            CHECK(bc && nbt_get(bc, "luaent:secret"), "a saved stack's ForgeCaps did not come back");
+            CHECK(g_stack_share_tag_hook != NULL, "no share tag hook");
+            if (g_stack_share_tag_hook) {
+                Nbt *share = g_stack_share_tag_hook(&st);
+                const Nbt *sc = share ? nbt_get(share, "ForgeCaps") : NULL;
+                CHECK(sc && nbt_get(sc, "luaent:charge") && !nbt_get(sc, "luaent:secret") && nbt_get(share, "display"),
+                      "the share tag keeps the wrong capabilities");
+                nbt_free(share);
+            }
+            nbt_free(saved);
+            stack_free(&back);
+            stack_free(&st);
+        }
+        /* the Lua mods as FML's handshake presents them, and FML's version check over them */
+        ModHandshakeEntry list[32];
+        int n = mods_handshake_entries(list, 32), found = -1;
+        for (int i = 0; i < n; i++) if (!strcmp(list[i].id, "luaent")) found = i;
+        CHECK(found >= 0 && !strcmp(list[found].version, "2.1"), "luaent is not in the handshake list as 2.1");
+        CHECK(mods_handshake_accepts("luaent", "2.5", 0) && !mods_handshake_accepts("luaent", "3.0", 0) &&
+              !mods_handshake_accepts("luaent", NULL, 0), "luaent's acceptable remote versions [2.0,3.0)");
+        CHECK(mods_handshake_accepts("alpha", "1.2.3", 1) && !mods_handshake_accepts("alpha", "1.2.4", 1),
+              "an exact version is not what alpha accepts");
+        char why[512];
+        CHECK(mods_handshake_check(list, n, 1, why, sizeof why) == NULL, "a mod list matching ours was rejected: %s", why);
+        CHECK(mods_handshake_check(list, 1, 1, why, sizeof why) != NULL && strstr(why, "missing"),
+              "a short mod list was not rejected: %s", why);
+    }
+
+    /* the statistics a Forge mod's EntityPlayer.addStat / takeStat and StatisticsManagerServer reach (stats.c, the
+     * forge stubs sweep): addStat counts, unlockAchievement sets, takeStat zeroes, readStat reads - here the local
+     * player's table (p NULL), which is the one these calls use for a player no server serves */
+    {
+        const char *st = "stat.useItem.minecraft.apple";
+        int was = stat_get_player(NULL, st);
+        stat_add(NULL, st, 5);
+        CHECK(stat_get_player(NULL, st) == was + 5, "stat_add then stat_get_player: %d", stat_get_player(NULL, st));
+        stat_set_player(NULL, st, 42);
+        CHECK(stat_get_player(NULL, st) == 42 && stat_get(st) == 42, "stat_set_player: %d", stat_get_player(NULL, st));
+        stat_take(NULL, st);
+        CHECK(stat_get_player(NULL, st) == 0, "stat_take left %d", stat_get_player(NULL, st));
+        CHECK(stat_get_player(NULL, "stat.useItem.minecraft.never_counted") == 0, "a stat never counted reads non-zero");
     }
 
     mods_shutdown();

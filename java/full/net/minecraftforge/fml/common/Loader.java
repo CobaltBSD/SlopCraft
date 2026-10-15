@@ -24,8 +24,11 @@ public class Loader {
         for (ModContainer m : slopcraft.forge.ModLoader.MODS) if (!((slopcraft.forge.SCModContainer) m).disabled) l.add(m);
         return l;
     }
+    /** FML's: every mod by its id, Minecraft's and Forge's own containers included (a mod names the owner of a vanilla
+     *  block by getIndexedModList().get("minecraft").getName(): Underground Biomes' ore tooltips) */
     public Map<String, ModContainer> getIndexedModList() {
         Map<String, ModContainer> m = new LinkedHashMap<>();
+        for (String id : new String[] {"minecraft", "mcp", "FML", "forge"}) m.put(id, slopcraft.forge.ModLoader.byId(id));
         for (ModContainer c : slopcraft.forge.ModLoader.MODS) m.put(c.getModId(), c);
         return m;
     }

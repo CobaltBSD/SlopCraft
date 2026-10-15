@@ -63,4 +63,15 @@ public class ChunkProviderServer implements net.minecraft.world.chunk.IChunkProv
     public boolean isInsideStructure(net.minecraft.world.World worldIn, String structureName, BlockPos pos) {
         return chunkGenerator != null && chunkGenerator.isInsideStructure(worldIn, structureName, pos);
     }
+
+    /* ---- [fgmisc] */
+    /** vanilla's: how many chunks the world has loaded (the engine's) */
+    public int getLoadedChunkCount() { return slopcraft.forge.Fml.loadedChunks(world.provider.getDimension()); }
+    /** Forge's: the chunk if it is loaded (the engine loads a chunk when it needs it), the callback run now, as Forge's
+     *  runs it for a chunk it did not queue */
+    public Chunk loadChunk(int x, int z, Runnable runnable) {
+        Chunk c = loadChunk(x, z);
+        if (runnable != null) runnable.run();
+        return c;
+    }
 }

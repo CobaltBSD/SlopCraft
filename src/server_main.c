@@ -26,6 +26,7 @@
 #include "assets.h"
 #include "gui.h"
 #include "util.h"
+#include "mods.h"   /* [luaent] the Lua mods */
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -139,6 +140,11 @@ static void print_usage(const char *prog) {
     printf("  -p, --port <n>      listen on this port instead of the one in server.properties\n");
     printf("  -w, --world <name>  use this level-name instead of the one in server.properties\n");
     printf("      --nogui         accepted and ignored; there is no server GUI\n");
+    printf("      --demo          a demo server (the demo world, and every player in demo mode)\n");
+    printf("      --bonusChest    a new world gets the bonus chest\n");
+    printf("      --singleplayer <name>  the server's owner (MinecraftServer.setServerOwner)\n");
+    printf("      --universe <dir>       the folder the world is in (default: the server directory)\n");
+    printf("      --no-mods       do not load the Lua mods in <dir>/mods\n");
     printf("  -h, --help          this text\n");
     printf("  -V, --version\n\n");
     printf("server.properties is written with the defaults on the first run.  online-mode must be false:\n");
@@ -163,7 +169,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) root_arg = argv[++i];
         else if ((!strcmp(argv[i], "--port") || !strcmp(argv[i], "-p")) && i + 1 < argc) port_arg = atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--world") || !strcmp(argv[i], "-w")) && i + 1 < argc) world_arg = argv[++i];
-        else if (!strcmp(argv[i], "--nogui")) continue;
+        else if (!strcmp(argv[i], "--nogui") || !strcmp(argv[i], "nogui")) continue;
+        /* MinecraftServer.main's other options */
+        else if (!strcmp(argv[i], "--demo")) server_set_demo(1);                 /* setDemo(true) */
+        else if (!strcmp(argv[i], "--bonusChest")) server_set_bonus_chest(1);    /* canCreateBonusChest(true) */
+        else if (!strcmp(argv[i], "--singleplayer") && i + 1 < argc) server_set_owner(argv[++i]);   /* setServerOwner */
+        else if (!strcmp(argv[i], "--universe") && i + 1 < argc) server_set_universe(argv[++i]);    /* the worlds' folder */
+        else if (!strcmp(argv[i], "--no-mods")) mods_disable();
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { print_usage(prog); return 0; }
         else if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) {
             printf("SlopCraft server %s %dbit\n", SLOPCRAFT_BUILD, (int)(sizeof(void *) * 8));
@@ -180,6 +192,10 @@ int main(int argc, char **argv) {
 
     sv_log("Starting minecraft server version 1.12.2");
     sv_log("Loading properties from %s", g->game_dir);
+    /* [luaent] the Lua mods, as the client loads them (game.c): they register their blocks, items and mobs before
+     * blocks_init / item_init make them, so a dedicated server has the same registries - and the same block ids - as
+     * a SlopCraft client with the same mods; their "ready" runs once the resources are read */
+    mods_init(g->game_dir);
     blocks_init();
     item_init();
     /* the server needs the loot tables, the recipes and the language file, which all live in resources/ */
@@ -191,6 +207,7 @@ int main(int argc, char **argv) {
     i18n_load("en_us");
     commands_init();
     sv_commands_register();
+    mods_start(g);   /* [luaent] the Lua mods' "ready" */
 
     char err[512] = "";
     /* --world and --port override level-name and server-port for this run; the file keeps what it said */
@@ -230,18 +247,15 @@ int main(int argc, char **argv) {
 
     int exit_code = sv_watchdog_tripped() ? 1 : 0;   /* ServerHangWatchdog's System.exit(1) */
     sv_remote_stop();
-    sv_log("Stopping the server");
     sv_lan_stop();
     /* MinecraftServer.stopServer: kicks everyone (saving their playerdata), closes the socket, and saves and
      * closes every world the server owns - which for the dedicated server is all of them, so g->world is cleared
      * by it and there is nothing left to do here. */
-    sv_log("Saving worlds");
     server_stop();
     g_stop_requested = 1;
     /* the console thread is blocked in fgets; it is a daemon in vanilla too, so it is left to the exit rather
      * than joined (a join would wait for a line that may never come) */
     if (console) net_thread_detach(console);
-    sv_log("Saving is done");
     return exit_code;
 }
 

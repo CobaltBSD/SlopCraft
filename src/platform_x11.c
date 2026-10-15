@@ -4,6 +4,7 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/XKBlib.h>
 #include <GL/glx.h>
@@ -18,6 +19,7 @@
 
 #include "platform.h"
 #include "util.h"
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -66,6 +68,9 @@ static struct {
     int (*swap_interval_sgi)(int);
 
     int fullscreen;
+    int fs_legacy;       /* fullscreen is the override-redirect window, not the window manager's (see below) */
+    int kbd_grabbed;     /* XGrabKeyboard in effect: legacy fullscreen only */
+    int saved_x, saved_y, saved_w, saved_h;   /* the window's place before legacy fullscreen */
 
     char *sel_text;      /* text we own on CLIPBOARD */
     char *clip_buf;
@@ -493,6 +498,8 @@ static void handle_event(XEvent *ev) {
                      ev->xconfigure.width, ev->xconfigure.height);
             X.width = ev->xconfigure.width;
             X.height = ev->xconfigure.height;
+            /* the driver resizes the back buffers itself - on OpenBSD only if the sandbox lets it create its
+             * xshmfence files (sandbox.c, unveil_system_paths) */
             memset(&e, 0, sizeof e);
             e.type = EV_RESIZE;
             e.x = X.width; e.y = X.height;
@@ -825,10 +832,104 @@ void plat_set_vsync(int on) {
     }
 }
 
+/* Fullscreen, as LWJGL 2 (vanilla 1.12.2's Display) does it on X11. With a window manager that does EWMH
+ * fullscreen - one listing _NET_WM_STATE_FULLSCREEN in the root window's _NET_SUPPORTED - the window asks it to,
+ * which is LWJGL's WINDOWMODE_FULLSCREEN_NETWM. Without one the request would be ignored and nothing would happen:
+ * OpenBSD's default session runs xenocara's fvwm (2.2.x), which predates EWMH, as does twm. There LWJGL takes its
+ * legacy path, and so does this: the window is withdrawn, turned override-redirect so no window manager touches it,
+ * mapped again over the whole screen and given the keyboard (no window manager will focus it); leaving undoes each
+ * step and puts it back where it was. LWJGL also switches the video mode through XRandR there; this keeps the
+ * screen's mode, which is what "fullscreen" means in every other front end of this client. */
+static int wm_net_fullscreen(void) {
+    Atom supported = XInternAtom(X.dpy, "_NET_SUPPORTED", True);
+    Atom type = None;
+    int format = 0, found = 0;
+    unsigned long n = 0, after = 0, i;
+    unsigned char *data = NULL;
+    if (supported == None) return 0;
+    if (XGetWindowProperty(X.dpy, X.root, supported, 0, 4096, False, XA_ATOM, &type, &format, &n, &after,
+                           &data) == Success && data) {
+        if (type == XA_ATOM && format == 32)
+            for (i = 0; i < n && !found; i++) found = ((Atom *)(void *)data)[i] == X.net_wm_state_fullscreen;
+        XFree(data);
+    }
+    return found;
+}
+
+/* Pump events until the window's mapped state is `want` (MapNotify / UnmapNotify), for at most a second. */
+static void wait_mapped(int want) {
+    int i;
+    XFlush(X.dpy);
+    for (i = 0; i < 1000 && X.mapped != want; i++) {
+        while (XPending(X.dpy)) {
+            XEvent ev;
+            XNextEvent(X.dpy, &ev);
+            handle_event(&ev);
+        }
+        if (X.mapped != want) plat_sleep_ms(1);
+    }
+}
+
+static void legacy_fullscreen(int on) {
+    XSetWindowAttributes swa;
+    XSizeHints *hints;
+    if (on) {
+        XWindowAttributes wa;
+        Window child;
+        int x = 0, y = 0;
+        memset(&wa, 0, sizeof wa);
+        XGetWindowAttributes(X.dpy, X.win, &wa);
+        XTranslateCoordinates(X.dpy, X.win, X.root, 0, 0, &x, &y, &child);
+        X.saved_x = x; X.saved_y = y;
+        X.saved_w = wa.width > 0 ? wa.width : X.width;
+        X.saved_h = wa.height > 0 ? wa.height : X.height;
+    } else if (X.kbd_grabbed) {
+        XUngrabKeyboard(X.dpy, CurrentTime);
+        X.kbd_grabbed = 0;
+    }
+    XUnmapWindow(X.dpy, X.win);
+    wait_mapped(0);
+    memset(&swa, 0, sizeof swa);
+    swa.override_redirect = on ? True : False;
+    XChangeWindowAttributes(X.dpy, X.win, CWOverrideRedirect, &swa);
+    if (on) {
+        XMoveResizeWindow(X.dpy, X.win, 0, 0, (unsigned int)DisplayWidth(X.dpy, X.screen),
+                          (unsigned int)DisplayHeight(X.dpy, X.screen));
+    } else {
+        /* back where it was: USPosition/USSize make the window manager honour the place when it manages it again */
+        hints = XAllocSizeHints();
+        if (hints) {
+            hints->flags = PMinSize | USPosition | USSize;
+            hints->min_width = 64;
+            hints->min_height = 64;
+            hints->x = X.saved_x; hints->y = X.saved_y;
+            hints->width = X.saved_w; hints->height = X.saved_h;
+            XSetWMNormalHints(X.dpy, X.win, hints);
+            XFree(hints);
+        }
+        XMoveResizeWindow(X.dpy, X.win, X.saved_x, X.saved_y, (unsigned int)X.saved_w, (unsigned int)X.saved_h);
+    }
+    XMapRaised(X.dpy, X.win);
+    wait_mapped(1);
+    if (on) {
+        XSetInputFocus(X.dpy, X.win, RevertToParent, CurrentTime);
+        X.kbd_grabbed = XGrabKeyboard(X.dpy, X.win, True, GrabModeAsync, GrabModeAsync, CurrentTime) == GrabSuccess;
+    }
+    XFlush(X.dpy);
+}
+
 void plat_set_fullscreen(int on) {
     XEvent ev;
     on = on ? 1 : 0;
     if (!X.dpy || on == X.fullscreen) return;
+    if (on ? !wm_net_fullscreen() : X.fs_legacy) {
+        log_info("x11: %s fullscreen without the window manager (it does not offer _NET_WM_STATE_FULLSCREEN)",
+                 on ? "entering" : "leaving");
+        legacy_fullscreen(on);
+        X.fs_legacy = on;
+        X.fullscreen = on;
+        return;
+    }
     memset(&ev, 0, sizeof ev);
     ev.xclient.type = ClientMessage;
     ev.xclient.serial = 0;
@@ -862,6 +963,14 @@ int plat_mouse_down(int button) {
 void plat_get_mouse(int *x, int *y) {
     if (x) *x = X.mouse_x;
     if (y) *y = X.mouse_y;
+}
+
+void plat_set_mouse(int x, int y) {   /* [fgmisc] Mouse.setCursorPosition (platform.h) */
+    X.mouse_x = x;
+    X.mouse_y = y;
+    if (!X.dpy || X.grabbed || !X.mapped) return;
+    XWarpPointer(X.dpy, None, X.win, 0, 0, 0, 0, x, y);
+    XFlush(X.dpy);
 }
 
 void plat_grab_mouse(int grab) {
@@ -907,6 +1016,97 @@ void plat_sleep_ms(int ms) {
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+}
+
+/* -------------------------------------------------------------- a GL thread of its own (platform.h) */
+
+/* Xlib is used from one thread per connection, so the thread gets a connection of its own (the game's X.dpy is
+ * never touched from it, and XInitThreads, which would have to come before the first Xlib call, is not needed),
+ * and a GLX context of the window's own visual on that connection, made current on the game's window: a window is
+ * the server's, whichever connection draws into it. */
+struct PlatGLThread {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    Display *dpy;
+    GLXContext ctx;
+    Window win;
+    void (*fn)(PlatGLThread *t, void *arg);
+    void *arg;
+};
+
+static void *gl_thread_main(void *p) {
+    PlatGLThread *t = (PlatGLThread *)p;
+    if (glXMakeCurrent(t->dpy, t->win, t->ctx)) {
+        t->fn(t, t->arg);
+        glXMakeCurrent(t->dpy, None, NULL);    /* flushes what it drew */
+    } else {
+        log_warn("platform: the GL thread could not make its context current");
+    }
+    return NULL;
+}
+
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) {
+    if (!X.dpy || !X.win || !X.vi || !fn) return NULL;
+    Display *dpy = XOpenDisplay(DisplayString(X.dpy));
+    if (!dpy) {
+        log_warn("platform: no second connection to the display for the GL thread");
+        return NULL;
+    }
+    XVisualInfo tmpl, *vi;
+    int n = 0;
+    memset(&tmpl, 0, sizeof tmpl);
+    tmpl.visualid = X.vi->visualid;
+    tmpl.screen = X.screen;
+    vi = XGetVisualInfo(dpy, VisualIDMask | VisualScreenMask, &tmpl, &n);
+    GLXContext ctx = vi ? glXCreateContext(dpy, vi, NULL, True) : NULL;
+    if (vi && !ctx) ctx = glXCreateContext(dpy, vi, NULL, False);
+    if (vi) XFree(vi);
+    if (!ctx) {
+        log_warn("platform: no second GLX context for the window");
+        XCloseDisplay(dpy);
+        return NULL;
+    }
+    PlatGLThread *t = (PlatGLThread *)xcalloc(1, sizeof *t);
+    t->dpy = dpy;
+    t->ctx = ctx;
+    t->win = X.win;
+    t->fn = fn;
+    t->arg = arg;
+    pthread_mutex_init(&t->lock, NULL);
+    if (pthread_create(&t->thread, NULL, gl_thread_main, t) != 0) {
+        pthread_mutex_destroy(&t->lock);
+        glXDestroyContext(dpy, ctx);
+        XCloseDisplay(dpy);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) {
+    Window root;
+    int x, y;
+    unsigned int ww = 0, hh = 0, border, depth;
+    if (t && XGetGeometry(t->dpy, t->win, &root, &x, &y, &ww, &hh, &border, &depth)) {
+        *w = (int)ww;
+        *h = (int)hh;
+    } else {
+        *w = X.width;
+        *h = X.height;
+    }
+}
+
+void plat_gl_thread_swap(PlatGLThread *t) { if (t) glXSwapBuffers(t->dpy, t->win); }
+void plat_gl_thread_lock(PlatGLThread *t) { if (t) pthread_mutex_lock(&t->lock); }
+void plat_gl_thread_unlock(PlatGLThread *t) { if (t) pthread_mutex_unlock(&t->lock); }
+
+void plat_gl_thread_join(PlatGLThread *t) {
+    if (!t) return;
+    pthread_join(t->thread, NULL);
+    glXDestroyContext(t->dpy, t->ctx);
+    XCloseDisplay(t->dpy);
+    pthread_mutex_destroy(&t->lock);
+    free(t);
 }
 
 /* -------------------------------------------------------------- clipboard */

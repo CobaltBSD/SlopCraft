@@ -41,7 +41,7 @@ public final class SCSaveHandler implements ISaveHandler {
         synchronized (SCSaveHandler.class) {
             if (templates == null) {
                 File base = dir != null ? new File(dir, "structures") : new File(".");
-                templates = new net.minecraft.world.gen.structure.template.TemplateManager(base.getPath(),
+                templates = new SCTemplateManager(base.getPath(),   // r4: the save's registry numbers on disk
                     net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer());
             }
             return templates;

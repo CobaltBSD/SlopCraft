@@ -1,0 +1,7 @@
+{
+    "id": "copperworks",
+    "name": "Copperworks",
+    "version": "1.0.0",
+    "description": "A pipe whose shape follows its connections, a crate with an inventory hoppers and comparators reach, a battery that carries its charge on the stack, and a crab with its own model and AI.",
+    "entry": "init.lua"
+}

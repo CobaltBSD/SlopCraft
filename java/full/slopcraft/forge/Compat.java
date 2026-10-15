@@ -60,6 +60,45 @@ final class Compat {
         }
     }
 
+    /** An annotation's values as FML's ASMDataTable holds them: an enum constant is a ModAnnotation.EnumHolder
+     *  (ConfigManager.loadData casts @Config's type to one, FML's AutomaticEventSubscriber reads its sides as them),
+     *  in an array too. The scanner's own EnumValue would fail every mod's @Config with a ClassCastException as soon
+     *  as one mod names a type. */
+    static java.util.Map<String, Object> asmValues(java.util.Map<String, Object> values) {
+        java.util.Map<String, Object> out = null;
+        for (java.util.Map.Entry<String, Object> e : values.entrySet()) {
+            Object v = asmValue(e.getValue());
+            if (v == e.getValue()) continue;
+            if (out == null) out = new java.util.LinkedHashMap<>(values);
+            out.put(e.getKey(), v);
+        }
+        return out != null ? out : values;
+    }
+
+    private static Object asmValue(Object v) {
+        if (v instanceof ClassScanner.EnumValue)
+            return new net.minecraftforge.fml.common.discovery.asm.ModAnnotation.EnumHolder(((ClassScanner.EnumValue) v).desc, ((ClassScanner.EnumValue) v).value);
+        if (v instanceof List) {
+            List<Object> l = null;
+            List<?> in = (List<?>) v;
+            for (int i = 0; i < in.size(); i++) {
+                Object o = asmValue(in.get(i));
+                if (o == in.get(i)) continue;
+                if (l == null) l = new java.util.ArrayList<>(in);
+                l.set(i, o);
+            }
+            return l != null ? l : v;
+        }
+        return v;
+    }
+
+    /** an enum constant's name, as the scanner or the ASMDataTable holds it */
+    static String enumName(Object o) {
+        if (o instanceof net.minecraftforge.fml.common.discovery.asm.ModAnnotation.EnumHolder)
+            return ((net.minecraftforge.fml.common.discovery.asm.ModAnnotation.EnumHolder) o).getValue();
+        return o instanceof ClassScanner.EnumValue ? ((ClassScanner.EnumValue) o).value : String.valueOf(o);
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     static IForgeRegistry<?> registryFor(Class<?> type) {
         if (!IForgeRegistryEntry.class.isAssignableFrom(type)) return null;

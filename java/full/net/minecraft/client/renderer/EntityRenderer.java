@@ -1,6 +1,6 @@
 /* net.minecraft.client.renderer.EntityRenderer, bridged: the frame is the engine's (src/game.c, render_world.c).
- * Minecraft.entityRenderer is this view: what a mod's sky or weather renderer calls on it (the light map, which the
- * engine's replay of the drawing has on or off by the vertex format) does nothing, the fog events Forge posts with
+ * Minecraft.entityRenderer is this view: the light map a mod's drawing turns on and off through it is recorded with
+ * the drawing (the engine's own light map in the replay), the fog events Forge posts with
  * it as their renderer come from the engine (slopcraft.forge.client.Sky), and its MapItemRenderer holds the client
  * data of a mod's maps. A mod's drawing that resets the fog colour (setupFogColor: black for a starfield, then the
  * frame's own again, which slopcraft.forge.client.Sky keeps here as the engine works it out) or puts back the HUD's
@@ -51,12 +51,73 @@ public class EntityRenderer {
         GlStateManager.translate(0.0F, 0.0F, -2000.0F);
     }
 
-    public void disableLightmap() {}
-    public void enableLightmap() {}
+    /** vanilla's: the light map off on its unit (setActiveTexture(lightmapTexUnit), disableTexture2D) - recorded with
+     *  the drawing, which the engine replays with its own light map (slopcraft.forge.client.Draw.lightmap) */
+    public void disableLightmap() { slopcraft.forge.client.Draw.lightmap(false); }
+    /** vanilla's: the light map texture on its unit, its texture matrix mapping the coordinates 0..240 onto its texels */
+    public void enableLightmap() { slopcraft.forge.client.Draw.lightmap(true); }
+
+    /** vanilla's: a name tag facing the viewer - the dark backing quad, then the name, seen through blocks unless the
+     *  entity sneaks - drawn through the recorded calls where it is called (Render.renderLivingLabel) */
+    public static void drawNameplate(net.minecraft.client.gui.FontRenderer fontRendererIn, String str, float x, float y, float z, int verticalShift,
+                                     float viewerYaw, float viewerPitch, boolean isThirdPersonFrontal, boolean isSneaking) {
+        GlStateManager.pushMatrix();
+        GlStateManager.translate(x, y, z);
+        GlStateManager.glNormal3f(0.0F, 1.0F, 0.0F);
+        GlStateManager.rotate(-viewerYaw, 0.0F, 1.0F, 0.0F);
+        GlStateManager.rotate((float) (isThirdPersonFrontal ? -1 : 1) * viewerPitch, 1.0F, 0.0F, 0.0F);
+        GlStateManager.scale(-0.025F, -0.025F, 0.025F);
+        GlStateManager.disableLighting();
+        GlStateManager.depthMask(false);
+        if (!isSneaking) GlStateManager.disableDepth();
+        GlStateManager.enableBlend();
+        GlStateManager.tryBlendFuncSeparate(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA,
+                                            GlStateManager.SourceFactor.ONE, GlStateManager.DestFactor.ZERO);
+        int i = fontRendererIn.getStringWidth(str) / 2;
+        GlStateManager.disableTexture2D();
+        net.minecraft.client.renderer.Tessellator tessellator = net.minecraft.client.renderer.Tessellator.getInstance();
+        net.minecraft.client.renderer.BufferBuilder bufferbuilder = tessellator.getBuffer();
+        bufferbuilder.begin(7, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_COLOR);
+        bufferbuilder.pos((double) (-i - 1), (double) (-1 + verticalShift), 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+        bufferbuilder.pos((double) (-i - 1), (double) (8 + verticalShift), 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+        bufferbuilder.pos((double) (i + 1), (double) (8 + verticalShift), 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+        bufferbuilder.pos((double) (i + 1), (double) (-1 + verticalShift), 0.0D).color(0.0F, 0.0F, 0.0F, 0.25F).endVertex();
+        tessellator.draw();
+        GlStateManager.enableTexture2D();
+        if (!isSneaking) {
+            fontRendererIn.drawString(str, -fontRendererIn.getStringWidth(str) / 2, verticalShift, 553648127);
+            GlStateManager.enableDepth();
+        }
+        GlStateManager.depthMask(true);
+        fontRendererIn.drawString(str, -fontRendererIn.getStringWidth(str) / 2, verticalShift, isSneaking ? 553648127 : -1);
+        GlStateManager.enableLighting();
+        GlStateManager.disableBlend();
+        GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+        GlStateManager.popMatrix();
+    }
 
     /** the maps' client data, which a mod's map packet handler keeps there */
     public net.minecraft.client.gui.MapItemRenderer getMapItemRenderer() {
         if (mapItemRenderer == null) mapItemRenderer = new net.minecraft.client.gui.MapItemRenderer(null);
         return mapItemRenderer;
     }
+
+    /* ---- [fgmisc] the post-processing shader group: the engine's (render_post.c), which a mod loads, asks about and
+     * stops here as vanilla's EntityRenderer keeps it (a spectator's creeper view is one, Ice and Fire's are others) */
+    private net.minecraft.client.shader.ShaderGroup sc_shaderGroup;
+    public net.minecraft.client.shader.ShaderGroup getShaderGroup() {
+        String name = slopcraft.forge.Fml.shaderName();
+        if (name == null) { sc_shaderGroup = null; return null; }
+        if (sc_shaderGroup == null || !name.equals(sc_shaderGroup.getShaderGroupName())) sc_shaderGroup = net.minecraft.client.shader.ShaderGroup.sc_engine(name);
+        return sc_shaderGroup;
+    }
+    /** vanilla's: shaders supported and a group loaded */
+    public boolean isShaderActive() { return slopcraft.forge.Fml.shaderActive(); }
+    /** vanilla's: the group of that location, where framebuffers and GLSL are (OpenGlHelper.isFramebufferEnabled) -
+     *  else nothing, as on a card without them; a group that fails to load is logged and none is used */
+    public void loadShader(net.minecraft.util.ResourceLocation resourceLocationIn) {
+        if (resourceLocationIn != null) slopcraft.forge.Fml.shaderLoad(resourceLocationIn.toString());
+    }
+    /** vanilla's: the group deleted */
+    public void stopUseShader() { slopcraft.forge.Fml.shaderStop(); }
 }

@@ -84,10 +84,31 @@ void sv_send_payload(ServerPlayer *sp, const char *channel, const uint8_t *data,
     sv_pkt(sp, SP_CUSTOM_PAYLOAD, &b);
 }
 
+/* [items] ItemWrittenBook.onItemRightClick on the server: resolveContents' SPacketSetSlot(0, 36 + currentItem) for a
+ * book in the main hand (only when it resolved now), then EntityPlayerMP.openBook's MC|BOpen with the hand */
+void sv_send_open_book(ServerPlayer *sp, int hand, int resolved_main) {
+    Player *p = sp ? sp->p : NULL;
+    if (!p) return;
+    if (resolved_main) {
+        Buf s = {0};
+        pw_u8(&s, 0);
+        pw_i16(&s, 36 + p->current_item);
+        pw_slot(&s, &p->main[p->current_item]);
+        sv_pkt(sp, SP_SET_SLOT, &s);
+    }
+    Buf payload = {0};
+    pw_varint(&payload, hand);                       /* PacketBuffer.writeEnumValue(EnumHand) */
+    Buf b = {0};
+    pw_string(&b, "MC|BOpen");
+    pw_bytes(&b, payload.data, payload.len);
+    buf_free(&payload);
+    sv_pkt(sp, SP_CUSTOM_PAYLOAD, &b);
+}
+
 /* SPacketCustomPayload("MC|Brand", buffer.writeString(getServerModName())) */
 void sv_send_brand(ServerPlayer *sp) {
     Buf payload = {0};
-    pw_string(&payload, "vanilla");
+    pw_string(&payload, g_fml_hooks ? "fml,forge" : "vanilla");   /* getServerModName: Forge's "fml,forge" [fgmisc] */
     Buf b = {0};
     pw_string(&b, "MC|Brand");
     pw_bytes(&b, payload.data, payload.len);
@@ -418,29 +439,56 @@ static void sv_event_event(void *ctx, World *w, Entity *except, int type, int x,
     if (sv_prev_events.play_event && sv_pass_to_client(w)) sv_prev_events.play_event(ctx, w, except, type, x, y, z, data);
 }
 
+/* ServerWorldEventHandler.spawnParticle is empty: World.spawnParticle on a world the server owns shows nothing to
+ * anybody, and sends nothing. Whatever a player sees of it comes from the client's own World running the same code
+ * (an entity's client-side update, handleStatusUpdate, randomDisplayTick, playEvent), or from WorldServer.spawnParticle
+ * (sv_world_particles). Only a world the server does not own - the client's - reaches the client's hook. */
 static void sv_event_particle(void *ctx, World *w, int type, double x, double y, double z,
                               double vx, double vy, double vz, int param) {
-    if (sv_owns_world(w)) {
-        /* WorldServer.spawnParticle: 16 blocks, or 256 when the caller asked for long distance. count = 0 is
-         * NetHandlerPlayClient.handleParticles' "one particle moving by speed * (dx, dy, dz)" form, which is
-         * exactly one spawnParticle call. */
-        int long_distance = (type & PT_FLAG_LONG_DISTANCE) != 0;
-        int id = type & ~PT_FLAG_LONG_DISTANCE;
-        double range = long_distance ? 256.0 : 16.0;
-        int args[2];
-        int nargs = 0;
-        if (id == PT_ITEM_CRACK) { args[nargs++] = param & 0xFFFF; args[nargs++] = param >> 16; }
-        else if (id == PT_BLOCK_CRACK || id == PT_BLOCK_DUST || id == PT_FALLING_DUST) args[nargs++] = param;
-        for (int i = 0; i < g_server.player_count; i++) {
-            ServerPlayer *sp = g_server.players[i];
-            if (!sp->c || !sp->p || sp->p->e.world != w) continue;
-            double dx = x - sp->p->e.posX, dy = y - sp->p->e.posY, dz = z - sp->p->e.posZ;
-            if (dx * dx + dy * dy + dz * dz >= range * range) continue;
-            sv_send_particles(sp, id, long_distance, x, y, z, (float)vx, (float)vy, (float)vz, 1.0f, 0, args, nargs);
-        }
+    if (sv_owns_world(w)) return;
+    if (sv_prev_events.spawn_particle) sv_prev_events.spawn_particle(ctx, w, type, x, y, z, vx, vy, vz, param);
+}
+
+/* SPacketParticles' arguments: EnumParticleTypes.getArgumentCount (ITEM_CRACK the item id and metadata, packed here
+ * as id | meta << 16; BLOCK_CRACK / BLOCK_DUST / FALLING_DUST the state id; nothing for the rest) */
+static int sv_particle_args(int id, int param, int args[2]) {
+    if (id == PT_ITEM_CRACK) { args[0] = param & 0xFFFF; args[1] = param >> 16; return 2; }
+    if (id == PT_BLOCK_CRACK || id == PT_BLOCK_DUST || id == PT_FALLING_DUST) { args[0] = param; return 1; }
+    return 0;
+}
+
+/* WorldServer.sendPacketWithinDistance: the player's getPosition() - new BlockPos(posX, posY + 0.5, posZ), whole
+ * blocks - against the particle's point, BlockPos.distanceSq: 32 blocks, or 512 for longDistance */
+int sv_particles_in_reach(const ServerPlayer *sp, int long_distance, double x, double y, double z) {
+    const Entity *pe = &sp->p->e;
+    double dx = (double)floor_i(pe->posX) - x, dy = (double)floor_i(pe->posY + 0.5) - y, dz = (double)floor_i(pe->posZ) - z;
+    double d = dx * dx + dy * dy + dz * dz;
+    return d <= 1024.0 || (long_distance && d <= 262144.0);
+}
+
+/* WorldServer.spawnParticle(type, longDistance, x, y, z, count, dx, dy, dz, speed, args): one SPacketParticles, built
+ * once with the coordinates, offsets and speed as floats, to each of the world's players in reach (playerEntities:
+ * the players whose entity is in this world). only, when set, is WorldServer.spawnParticle(EntityPlayerMP, ...):
+ * that player alone, under the same reach rule, whichever world it is in (sendPacketWithinDistance does not ask). */
+void sv_world_particles(World *w, ServerPlayer *only, int type, int long_distance, double x, double y, double z, int count,
+                        double dx, double dy, double dz, double speed, int param) {
+    if (!sv_owns_world(w)) return;
+    int id = type & ~PT_FLAG_LONG_DISTANCE;
+    int args[2];
+    int nargs = sv_particle_args(id, param, args);
+    for (int i = 0; i < g_server.player_count; i++) {
+        ServerPlayer *sp = g_server.players[i];
+        if (!sp->c || !sp->p || (only ? sp != only : sp->p->e.world != w)) continue;
+        if (!sv_particles_in_reach(sp, long_distance, x, y, z)) continue;
+        sv_send_particles(sp, id, long_distance, x, y, z, (float)dx, (float)dy, (float)dz, (float)speed, count, args, nargs);
     }
-    if (sv_prev_events.spawn_particle && sv_pass_to_client(w))
-        sv_prev_events.spawn_particle(ctx, w, type, x, y, z, vx, vy, vz, param);
+}
+
+static void sv_particles_hook(World *w, Entity *only, int type, int long_distance, double x, double y, double z, int count,
+                              double dx, double dy, double dz, double speed, int param) {
+    ServerPlayer *sp = only ? sv_player_of(only) : NULL;
+    if (only && !sp) return;   /* not a player this server serves: nobody to send it to */
+    sv_world_particles(w, sp, type, long_distance, x, y, z, count, dx, dy, dz, speed, param);
 }
 
 /* WorldServer.sendBlockBreakProgress -> ServerWorldEventHandler.sendBlockBreakProgress: every player of the world
@@ -576,6 +624,7 @@ void sv_event_hooks_install(void) {
     g_block_break_progress_hook = sv_block_break_hook;
     g_explosion_hook = sv_explosion_hook;
     g_cooldown_hook = sv_cooldown_hook;
+    g_server_particles_hook = sv_particles_hook;
     sv_prev_events = g_event_hooks;
     g_event_hooks.play_sound = sv_event_sound;
     g_event_hooks.play_event = sv_event_event;
@@ -591,6 +640,7 @@ void sv_event_hooks_remove(void) {
     g_block_break_progress_hook = NULL;
     g_explosion_hook = NULL;
     g_cooldown_hook = NULL;
+    g_server_particles_hook = NULL;
     g_event_hooks = sv_prev_events;
     memset(&sv_prev_events, 0, sizeof sv_prev_events);
 }
@@ -598,7 +648,8 @@ void sv_event_hooks_remove(void) {
 void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out) {
     Buf b = {0};
     pw_varint(&b, action);
-    if (action == 0 || action == 1) pw_string(&b, json ? json : "{\"text\":\"\"}");
+    /* [items] TITLE, SUBTITLE and ACTIONBAR all carry the component (SPacketTitle.writePacketData) */
+    if (action == 0 || action == 1 || action == 2) pw_string(&b, json ? json : "{\"text\":\"\"}");
     if (action == 3) { pw_i32(&b, fade_in); pw_i32(&b, stay); pw_i32(&b, fade_out); }
     sv_pkt(sp, SP_TITLE, &b);
 }
@@ -679,6 +730,9 @@ void sv_sync_effects(ServerPlayer *sp) {
  * The bar's UUID is the boss entity's own. */
 static int boss_bar_of(ServerPlayer *sp, Entity *e, char *name, size_t n, float *percent, int *color, int *flags) {
     if (!e->type || e->isDead) return 0;
+    /* a player World.removeEntity took out (the End's exit portal) is in neither bar's player set: the wither's
+     * removeTrackingPlayer and the dragon fight's next updatePlayers (world.getPlayers) both let it go */
+    if (sp->removed_from_world) return 0;
     int wither = entity_is_type(e, "wither");
     if (!wither && !entity_is_type(e, "ender_dragon")) return 0;
     Entity *pe = &sp->p->e;

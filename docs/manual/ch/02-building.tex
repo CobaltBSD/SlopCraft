@@ -5,7 +5,8 @@
 
 The build needs a C99 compiler; on Unix the X11 and OpenGL development files plus an audio library; and, on every
 platform, the four system libraries of \S\ref{sec:syslibs} --- zlib, OpenSSL or LibreSSL, libpng and
-libogg/libvorbis. There are no others: everything else the client reads is decoded by code in \src{src/}.
+libogg/libvorbis. There are no other required ones: everything else the client reads is decoded by code in
+\src{src/}. Two more, libdeflate and libspng, are optional and only make it faster (\S\ref{sec:fastlibs}).
 
 \begin{longtable}{@{}lll@{}}
 \toprule
@@ -30,6 +31,8 @@ make -j8              # eight jobs; plain make already runs one job per CPU
 make headless         # build/slopcraft-headless: no window system, no GL
 make tty              # build/slopcraft-tty: no window system either, but a picture
 make forge            # the same client plus the optional Forge layer (Chapter 19); needs a JDK
+make release          # the same client with -O3 and link-time optimisation
+make pgo              # release plus profile-guided optimisation (a training run)
 make clean
 make docs             # the manual; not part of the default target
 \end{lstlisting}
@@ -95,6 +98,19 @@ rather than 2024. Both are environment variables, so every make in the recursion
 was built from source with a small compatibility layer for MinGW, the one essential piece being that each recipe
 line is handed to the \texttt{sh} of Git Bash rather than to \texttt{cmd.exe}.
 
+pdpmake, like GNU make, runs a recipe with \texttt{sh -c}; OpenBSD's make runs it with \texttt{sh -ec}, so a
+command that fails in the middle of a recipe ends it there. That half is tested separately: \texttt{forge},
+\texttt{server-check} and \texttt{headless} build with GNU make told to run every recipe the way OpenBSD's does,
+with a strict POSIX shell,
+
+\begin{lstlisting}
+make SHELL=/usr/bin/dash .SHELLFLAGS=-ec forge
+\end{lstlisting}
+
+\noindent and \texttt{make -n} of every Unix target (\texttt{openbsd}, \texttt{linux}, \texttt{freebsd},
+\texttt{netbsd}, \texttt{tty}, \texttt{drm}, \texttt{server}, \texttt{headless}) and of each \src{java/Makefile}
+target is parsed by \texttt{dash -n}.
+
 \texttt{target\_name} is the one liberty: POSIX.1-2017 only promises target names made of letters, digits,
 \texttt{.} and \texttt{\_}, so \texttt{src/world.o}, \texttt{build/slopcraft.exe} and \texttt{server-check} are
 outside it. POSIX.1-2024 allows \texttt{/} and \texttt{-}, and no make has ever refused them. What else a strict make
@@ -127,6 +143,40 @@ CPU when it does. A make that does not --- pdpmake in 2017 mode rejects \texttt{
 \texttt{-j} and builds one job at a time, rather than failing on an option it does not have. With GNU make or a BSD
 make the build therefore runs one job per CPU with no option at all; \texttt{make -j8} names the count instead, and
 \texttt{make -j1} asks for one job at a time.
+
+\subsection{Release and profile-guided builds}
+\label{sec:release-build}
+
+\begin{lstlisting}
+make release          # -O3 and link-time optimisation
+make pgo              # release, compiled again from a profile of a training run
+\end{lstlisting}
+
+\noindent A plain \texttt{make} compiles with \texttt{-O2}. \texttt{make release} is the same build with
+\texttt{RELEASE\_CFLAGS}: \texttt{-O3}, link-time optimisation (\texttt{-flto=auto}, which clang and gcc both
+take; the link line passes \texttt{CFLAGS} too, so the link is the LTO link) and \texttt{-ffp-contract=off}. It
+builds whatever front end plain \texttt{make} would, and every other macro passes through as usual
+(\texttt{make release EXE=build/fast}).
+
+\texttt{make pgo} builds an instrumented client under \src{build/pgo}, runs it off-screen in a throwaway game
+directory there with \src{tests/scripts/pgo.txt} --- a new world, a sprinting flight over fresh terrain, two
+reloads of every chunk, night, a few mobs, the inventory, rain --- and builds the release client again from the
+profile the run wrote. With clang the profile is \src{build/pgo/game/*.profraw}, merged by
+\texttt{llvm-profdata}, which has to be on \texttt{PATH} (it is in the bundled Windows toolchain; where it does not
+come with the compiler, the system's LLVM package has it, and \texttt{make pgo} says so before building anything);
+with gcc it is a \texttt{.gcda} file beside
+every object, which \texttt{-fprofile-use} finds there by itself. The training run needs what the client always
+needs to start: a display it can create its (hidden) window on. It takes a few minutes; its log
+is \src{build/pgo/train.log}. \texttt{make clean} removes the profiles.
+
+What the two buy is in Chapter~\ref{ch:performance}, \S\ref{sec:perf-simd}. What they do not do is change a
+result, and the flags are spelled out so that they cannot: Java rounds every multiply and every add on its own,
+and a compiler that fuses \texttt{a*b+c} into one FMA instruction --- which clang does by default wherever the
+target has one, \texttt{-march=native} included --- moves worldgen and the simulation off vanilla's numbers.
+\texttt{-ffp-contract=off} forbids it, \src{src/util.h} and \src{src/mathx.h} repeat it as a pragma that clang
+honours whatever \texttt{-march} says (only \texttt{-ffp-contract=fast} or \texttt{-ffast-math} override it), and \texttt{-ffast-math} or \texttt{-Ofast} must never be used. There is no
+\texttt{-march} either: the binary has to run on any x86\_64, and the SIMD paths choose themselves at run time
+(\src{src/cpu.c}).
 
 \section{Required system libraries}
 \label{sec:syslibs}
@@ -292,6 +342,56 @@ from the internet, pinned. Opting out is not running that command: no target loo
 unless it is there, \texttt{make tty} falls back to \src{src/gl\_soft.c} and says so in one line, and
 \texttt{rm -rf tools/deps/mesa tools/deps/.built-mesa build/mesa} undoes it.
 
+\subsection{The optional speed libraries: make fastlibs}
+\label{sec:fastlibs}
+
+DESIGN.md asks for optimised third-party libraries where they pay. Two are linked when they are there and not
+otherwise, and neither changes a byte the client writes or a pixel it draws:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Library & Module & What it does \\
+\midrule
+libdeflate 1.22          & \src{compress.c} & every inflate; the network's deflate \\
+libspng 0.7.4 on zlib-ng 2.2.2 & \src{png.c} & PNG decoding (libpng stays the encoder, and the fallback) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lstlisting}
+make fastlibs          # build them into build/deps (two minutes or so)
+make                   # finds them there, says so, and defines SC_HAVE_LIBDEFLATE, SC_HAVE_SPNG
+make fastlibs-clean    # remove build/deps; the next build is zlib and libpng alone again
+\end{lstlisting}
+
+\noindent \texttt{make fastlibs} runs \src{tools/deps/fastlibs.sh}. It downloads nothing: the sources are expected
+already unpacked under \src{tools/deps/src/dl\_\emph{name}/}, and each is configured with its own CMake and built
+with \texttt{ninja} --- so \texttt{cmake} and \texttt{ninja} have to be on \texttt{PATH} --- static, with the same
+compiler as the client (the bundled llvm-mingw on Windows). The output goes to \src{build/deps} of the tree it is run
+in, not \src{tools/deps}, so a checkout's libraries are its own. zlib-ng is built in its native API
+(\texttt{zng\_*}, \texttt{<zlib-ng.h>}, \texttt{libz-ng.a}), not its zlib-compatible one, so it sits beside the stock
+zlib instead of replacing it: saves have to keep being written by stock zlib (\S\ref{sec:compression}). libspng is
+compiled against it through a small \texttt{zlib.h} that the script writes into \src{build/deps/zshim}, mapping the
+dozen zlib names \texttt{spng.c} calls onto zlib-ng's.
+
+The REQUIRE fragment of the Makefile looks for them after the required libraries, in \src{build/deps} and nowhere
+else, with the same compile-and-link probe; each one found adds its \texttt{SC\_HAVE\_} define and its library, and
+the line it prints shows them first:
+
+\begin{lstlisting}
+make: system libraries:-Lbuild/deps/lib -ldeflate -lspng -lz-ng -Ltools/deps/lib -lz ...
+\end{lstlisting}
+
+\noindent The defines are part of the \src{build/.mode} stamp, so building or removing \src{build/deps} rebuilds the
+tree. A tree without \src{build/deps} --- any Unix build that has not run \texttt{make fastlibs}, OpenBSD's
+included --- builds exactly as before; on Unix the script works the same way, given \texttt{cmake}, \texttt{ninja}
+and a \texttt{cc}. The link flags are also written to \src{build/.fastlibs} (empty without them), because a test
+that links the tree's objects needs them: the build lines in the tests' headers add
+\texttt{\$(cat build/.fastlibs 2>/dev/null)} before \texttt{-Ltools/deps/lib}. What each library measured, and the
+allocator that was measured beside them and left out, are in Chapter~\ref{ch:performance},
+\S\ref{sec:perf-libs}.
+
 \section{The headless front end}
 \label{sec:headlessbuild}
 
@@ -396,6 +496,15 @@ exiting zero. \texttt{REQUIRE} alone is 4.4\,kB of the budget and this is the on
 probe for. Split, each half is about half the limit. \texttt{tty-link} is not meant to be run by hand; it takes
 everything it needs in macros, exactly as \texttt{exe} does.
 
+\noindent \textbf{Forge mods in the terminal.} \texttt{tty-link} runs the same Forge probe as the windowed build
+(\src{tools/gen/forge.sh}, the Makefile's \texttt{FORGE\_PROBE}): where there is a JDK the layer is linked in and
+\texttt{.jar} mods load, the loading screen is FML's with its progress bars, and the start of the build says
+\emph{``Forge layer: in''}. On OpenBSD the probe adds the link flags of a client with a JVM inside it, as
+\texttt{make forge} does (\S\ref{sec:forge-build}). The probe builds the loader-only shim when there is no
+\src{build/slopcraft-forge.jar}; for real mods run \texttt{make forge} first, which builds the full one, and then
+\texttt{make tty}, which uses it. The terminal build used to leave the layer out, so a mods folder that loaded in
+the window loaded nothing there --- no Forge mod, no JEI, no Forge error screen --- without a word.
+
 This front end stamps \src{build/.mode} as \texttt{tty-egl} or \texttt{tty}, so the ways of compiling the tree ---
 \texttt{windowed}, \texttt{headless} and these two --- clear each other's objects and can never be linked
 together.
@@ -465,6 +574,13 @@ needs no arguments. The build picks up OpenBSD specifics automatically:
         It is defined on Linux, where the reverse is true.
   \item \texttt{arc4random\_buf} supplies the random bytes for the multiplayer handshake
         (\src{src/net\_crypto.c}); elsewhere \texttt{/dev/urandom} is read.
+  \item Fullscreen works without an EWMH window manager. The default session runs Xenocara's fvwm, which, like
+        twm, ignores \texttt{\_NET\_WM\_STATE\_FULLSCREEN}. \src{src/platform\_x11.c} does what LWJGL~2 does:
+        it asks the window manager only when the root window's \texttt{\_NET\_SUPPORTED} lists that state, and
+        otherwise withdraws the window, makes it override-redirect, maps it over the whole screen and grabs the
+        keyboard, undoing each step (and restoring the old place and size) on the way out. The log says which
+        way it went (\texttt{x11: entering fullscreen without the window manager}). Unlike LWJGL it keeps the
+        screen's video mode.
 \end{itemize}
 
 \subsection{BTCFI, and why LuaJIT is the thing it catches}
@@ -509,17 +625,28 @@ that way since 2025-10 on amd64 and 2025-11 on arm64, and dropped \texttt{USE\_N
         change has the pads and there is nothing else to do. \texttt{tools/deps/fetch.sh}, for anyone building
         LuaJIT through this tree instead, passes \texttt{-DLUAJIT\_ENABLE\_CET\_BR} by itself whenever the
         compiler reports branch protection.
-  \item \textbf{Do nothing.} The client detects the fault rather than dying of it. \src{src/mod\_lua.c} makes
-        LuaJIT's first call with \texttt{SIGILL} caught --- it creates the state and then runs a hot loop, so the
-        interpreter's dispatch and one compiled trace are both exercised --- and if that faults it abandons the
-        state, turns the Lua layer off for the rest of the run and logs what happened and what to do. Mods are
-        optional, so the game starts and plays; it just has no mod loader, exactly as a build with no LuaJIT at
-        all has none.
-  \item \textbf{Last resort:} \texttt{make openbsd LDEXTRA=-Wl,-z,nobtcfi}. \texttt{LDEXTRA} is appended to the
-        link line and reaches every front end. This sets \texttt{PT\_OPENBSD\_NOBTCFI} and turns BTCFI off for
-        the whole process --- not just for LuaJIT, but for Mesa, the JVM, libc and everything else in the address
-        space. It gets the mods back and gives up a hardening feature to do it, which is why it is neither
-        automatic nor the default.
+  \item \textbf{Otherwise the build takes care of it.} With every Lua mod failing with ``the Lua runtime could
+        not be created'' as the alternative, the library search does not stop at ``LuaJIT compiles and links''
+        on OpenBSD. \src{tools/gen/luacheck.sh} builds and \emph{runs} the same thing the client does first ---
+        create a state, run a loop hot enough to be compiled to a trace --- and:
+        \begin{itemize}[nosep]
+          \item when it runs, nothing changes;
+          \item when it dies of a signal and runs once linked with \texttt{-z nobtcfi}, the client is linked
+                that way, and the build says so in one line (\texttt{make: this LuaJIT has no BTCFI landing
+                pads \ldots}). \texttt{PT\_OPENBSD\_NOBTCFI} turns BTCFI off for the whole process --- Mesa, the
+                JVM, libc and everything else in it, not only LuaJIT --- which is why updating LuaJIT, above,
+                is the better answer and makes the next build drop it again;
+          \item when it cannot run even then, or \texttt{luaL\_newstate} returns \texttt{NULL}, the client is
+                built without the Lua API, and the build says which.
+        \end{itemize}
+        \texttt{LIBLIBS} given on the command line skips the search, and this check with it.
+  \item \textbf{And at run time,} the client still detects the fault rather than dying of it.
+        \src{src/mod\_lua.c} makes LuaJIT's first call with \texttt{SIGILL} caught --- it creates the state and
+        then runs a hot loop, so the interpreter's dispatch and one compiled trace are both exercised --- and if
+        that faults it abandons the state, turns the Lua layer off for the rest of the run and logs what happened
+        and what to do; a \texttt{NULL} from \texttt{luaL\_newstate} is logged as well. Mods are optional, so the
+        game starts and plays either way. \texttt{make openbsd LDEXTRA=-Wl,-z,nobtcfi} still forces the marking
+        by hand.
 \end{enumerate}
 
 \noindent \textbf{What else in this client generates code at run time.} LuaJIT is not the only one, and the
@@ -551,6 +678,7 @@ is fine. (4) If something still dies with \texttt{SIGILL}, name it:
 faulting address; the library it lands in is the culprit and is a different bug from this one.
 
 \subsection{pledge and unveil}
+\label{sec:sandbox}
 
 \src{src/sandbox.c} restricts the process once the window, the GL context and the audio device are open and every
 run-time path (\flag{--root}, \flag{--gamedir}, \flag{--screenshot}) has been resolved. \src{src/game.c} calls it
@@ -575,7 +703,12 @@ prot_exec drm audio tty
   \item \texttt{cpath} --- \texttt{dir\_create\_all} for \texttt{saves/} and \texttt{screenshots/}, new region
         files, and deleting a world from the menu.
   \item \texttt{flock} --- Mesa's on-disk shader cache locks its index file.
-  \item \texttt{unix} --- the X11 socket and the \texttt{sndiod} socket.
+  \item \texttt{unix} --- the X11 socket and the \texttt{sndiod} socket. The terminal front end opens an X11
+        connection too when the terminal runs under X, to read the keyboard's real state (\S\ref{sec:tty}):
+        \texttt{libX11} is \texttt{dlopen}ed from \texttt{/usr/X11R6} and the connection made in
+        \texttt{plat\_init}, before the lock, so afterwards it only reads and writes on an open socket. The
+        unveil view it needs --- \texttt{/tmp/.X11-unix}, \texttt{\$XAUTHORITY}, \texttt{/usr/X11R6} --- is the
+        windowed build's, which it shares.
   \item \texttt{sendfd}, \texttt{recvfd} --- GLX/DRI3 and Present pass buffer descriptors to the X server, and the
         server passes descriptors back; libsndio passes one too. Without these a DRI3 client is killed on its
         first buffer exchange.
@@ -609,8 +742,19 @@ passing it is not a narrower sandbox but \texttt{EINVAL}, and \texttt{pledge} fa
 mandatory, every build of this client older than this one dies at start-up on 7.9 with
 \texttt{pledge(...) failed: Invalid argument} and never draws a frame. Nothing was lost by dropping it:
 \texttt{rpath wpath cpath} are already in every list, which is what \texttt{pledge(2)} now names as the
-replacement, and what actually bounds \texttt{/tmp} here is \texttt{unveil}, which only ever admitted
-\texttt{/tmp/.X11-unix} and the sndio sockets.
+replacement, and what actually bounds \texttt{/tmp} here is \texttt{unveil}.
+
+For a while that view admitted only \texttt{/tmp/.X11-unix} and the sndio sockets, and it cost two bugs that
+looked like driver trouble. Mesa's DRI3 path gives every back buffer it allocates a shared-memory fence, which
+OpenBSD's libxshmfence makes with \texttt{shm\_mkstemp(3)} --- a file \texttt{/tmp/<hash>.shm}, unlinked at once.
+The first buffers are made before the sandbox locks, so the game started normally; but growing the window needs
+new back buffers, whose allocation then failed quietly (\texttt{ENOENT}, not a kill), and Mesa went on presenting
+the old-sized one, leaving the area the window gained frozen. With vsync on, a frame that finds every buffer still
+queued for display allocates one more, which failed the same way, and the frame was drawn into a buffer being
+shown: flicker, on the heavy frames of walking through new terrain, none when looking at the sky. The windowed
+builds now unveil \texttt{/tmp} itself, \texttt{rwc}; the names are hashes, so nothing narrower will do.
+\texttt{SC\_NO\_UNVEIL=1} is the quick test for anything of this shape: a GL or audio problem that goes away
+with it is a path this list is missing.
 
 The general problem is that the lists are compile-time constants written on a machine that is not OpenBSD, and
 \texttt{pledge} reports \texttt{EINVAL} without saying \emph{which} word it did not recognise. So
@@ -675,7 +819,8 @@ game's own paths come from \texttt{main}, because only \texttt{main} knows them:
 
 \noindent \flag{--script} is not unveiled: \texttt{script\_load} has read the whole file before this point.
 \flag{--import-jar} never reaches it, since it exits from \texttt{main} long before. The system paths are
-\texttt{/dev/dri} and \texttt{/dev/drm0}; \texttt{/tmp/.X11-unix} and \texttt{\$XAUTHORITY} (or
+\texttt{/dev/dri} and \texttt{/dev/drm0}; \texttt{/tmp} (\texttt{rwc}, for the driver's xshmfence files),
+\texttt{/tmp/.X11-unix} and \texttt{\$XAUTHORITY} (or
 \texttt{\$HOME/.Xauthority}); \texttt{/tmp/sndio}, \texttt{/tmp/sndio-<uid>}, \texttt{/tmp/aucat-<uid>},
 \texttt{/dev/audio0}, \texttt{/dev/audioctl0} and \texttt{\$HOME/.sndio}; \texttt{/usr/X11R6},
 \texttt{/usr/local}, \texttt{/usr/lib}, \texttt{/usr/libexec} and \texttt{/usr/bin} read-and-execute for the
@@ -693,6 +838,7 @@ off.
 
 \begin{deviation}{sandboxing}
 The Java client does no sandboxing. \texttt{pledge} and \texttt{unveil} are an addition here, not a parity feature.
+It is DESIGN.md's second exception.
 \end{deviation}
 
 \section{Other Unix systems}
@@ -772,6 +918,22 @@ Typewriter text is set without the fonts' hyphen ligatures, so a command-line op
 en dash of a range such as 0--15. The generator writes a literal double hyphen from a report as \verb|-{}-|.
 
 \section{Checking the Unix front end from another OS}
+
+\paragraph{Headers that are not self-sufficient.} mingw's \texttt{<stdint.h>} defines \texttt{size\_t}, and so
+do several of its other headers; OpenBSD's and Linux's do not, so a header that uses \texttt{size\_t} after
+including only \texttt{<stdint.h>} builds on Windows and fails everywhere else (\src{src/audio.h} did). Cygwin's
+newlib headers are as strict as a BSD libc here, so with Cygwin installed every header can be compiled on its own:
+
+\begin{lstlisting}
+export PATH=/c/cygwin64/bin:$PATH
+for h in src/*.h src/*/*.h; do
+  printf '#include "%s"\nint x;\n' "${h#src/}" > /tmp/h.c
+  gcc -std=gnu99 -fsyntax-only -Isrc /tmp/h.c
+done
+\end{lstlisting}
+
+\noindent (a header whose library is not installed there, such as \texttt{jni.h}, reports a missing file, which
+is not this kind of error). The same gcc compiles \src{src/platform\_x11.c} against Cygwin's real Xlib headers.
 
 The Unix-only code can be type-checked without X11, sndio, libdrm, Mesa, evdev or wscons installed.
 \src{tools/unixcheck/stubs} contains minimal \texttt{X11/*}, \texttt{GL/glx.h}, \texttt{sndio.h},

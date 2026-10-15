@@ -25,6 +25,15 @@ int assets_exists(const char *ns, const char *path);
 
 /* Decodes a PNG resource to RGBA8. */
 uint8_t *assets_load_png(const char *ns, const char *path, int *w, int *h);
+/* The same, saying whether the file was there at all (*found) when NULL comes back, which is the model loader's
+ * "unable to load" against "unable to decode"; uses the image the prefetch below decoded when there is one. */
+uint8_t *assets_load_png_found(const char *ns, const char *path, int *w, int *h, int *found);
+
+/* The model loader's prefetch (assets.c): workers read the default resources' blockstates, models and block and
+ * item textures ahead of models_init, which takes the copies instead of opening the files. Same bytes, same order
+ * of everything on the calling thread; see the comment in assets.c. Start is a no-op while one is running. */
+void assets_prefetch_models(void);
+void assets_prefetch_end(void);           /* joins the workers and drops what nobody took (models_init's end) */
 
 /* Iterates resources whose name starts with "assets/<ns>/<dir_prefix>", default resources first in the order the
  * client jar stored them, then asset index entries */

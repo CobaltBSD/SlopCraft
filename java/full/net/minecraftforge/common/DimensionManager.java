@@ -87,4 +87,19 @@ public class DimensionManager {
     public static int[] getDimensions(DimensionType type) {
         return DIMENSIONS.entrySet().stream().filter(e -> e.getValue() == type).mapToInt(Map.Entry::getKey).sorted().toArray();
     }
+
+    /* ---- [fgmisc] */
+    /** Forge's: the running world's folder (saves/<folder>), null with no server */
+    public static java.io.File getCurrentSaveRootDirectory() {
+        net.minecraft.server.MinecraftServer srv = slopcraft.forge.Peers.server();
+        if (srv == null) return null;
+        return new java.io.File(net.minecraftforge.fml.client.FMLClientHandler.instance().getSavesDirectory(), srv.getFolderName());
+    }
+    /** Forge's: the dimension ids registered for each type */
+    public static Map<DimensionType, it.unimi.dsi.fastutil.ints.IntSortedSet> getRegisteredDimensions() {
+        Map<DimensionType, it.unimi.dsi.fastutil.ints.IntSortedSet> map = new java.util.IdentityHashMap<>();
+        for (Map.Entry<Integer, DimensionType> e : DIMENSIONS.entrySet())
+            map.computeIfAbsent(e.getValue(), k -> new it.unimi.dsi.fastutil.ints.IntRBTreeSet()).add(e.getKey().intValue());
+        return map;
+    }
 }

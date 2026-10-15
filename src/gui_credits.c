@@ -13,6 +13,8 @@
 #include "net.h"
 #include "assets.h"
 #include "textures.h"
+#include "sound.h"
+#include "player.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,7 +26,6 @@ typedef struct {
     int poem;
     void (*on_finished)(Game *g);
     float time;
-    double last_real;
     char **lines;
     int count, cap;
     int total_scroll;          /* totalScrollLength = lines * 12 */
@@ -173,7 +174,11 @@ static float end_time(Screen *s) {
     return (float)(d->total_scroll + s->height + s->height + 24) / d->speed;
 }
 
+/* GuiWinGame.updateScreen: the screen pauses a single-player game, and a paused runTick updates neither the music
+ * ticker nor the sound handler - so the screen does both itself, or music.credits would never start (and whatever
+ * was playing would carry on). Vanilla does it unconditionally, so in multiplayer they run twice a tick there too. */
 static void win_tick(Screen *s, Game *g) {
+    sound_tick(g->player ? &g->player->e : NULL);
     if (((WinGame *)s->data)->time > end_time(s)) win_finish(s, g);
 }
 
@@ -209,14 +214,9 @@ static void draw_background(Screen *s, WinGame *d) {
 static void win_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)g; (void)mx; (void)my;
     WinGame *d = s->data;
-    /* time += partialTicks per frame in vanilla, where the (paused) single player partial tick is a frozen value; here
-     * the scroll clock advances one unit per 50 ms of real time, the rate of one tick */
-    double now = plat_time();
-    if (d->last_real == 0.0) d->last_real = now;
-    float dt = (float)((now - d->last_real) * 20.0);
-    d->last_real = now;
-    if (dt > 5.0f) dt = 5.0f;   /* a long hitch (loading) does not skip text */
-    d->time += partial > 0.0f ? partial : dt;
+    /* GuiWinGame.drawScreen: time += partialTicks, which for a screen is Minecraft.getTickLength - the frame's length
+     * in ticks - so the scroll clock runs at 20 units a second whatever the frame rate, paused or not */
+    d->time += partial;
     draw_background(s, d);
     int x0 = s->width / 2 - 137, y0 = s->height + 50;
     float f2 = -d->time * d->speed;

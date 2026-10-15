@@ -1,0 +1,2 @@
+This mod registers potions, enchantments, biomes, professions and sounds through Forge's RegistryEvent.Register, so it
+needs the full shim (make -C java full full-mods).

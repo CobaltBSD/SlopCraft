@@ -95,8 +95,13 @@ tree and nothing is vendored, so these four are prerequisites of a build.
 | libpng | `src/png.c` | The decoder is handed images from resource packs, servers and server icons and sizes allocations from them. |
 | libogg + libvorbis | `src/vorbis.c` | Same reason, one step further out: a resource pack is a zip a stranger wrote and its `.ogg` files reach the decoder. Nothing compares audio samples with vanilla, so the reference decoder satisfies the same contract. |
 
-There is a fifth, and it is the only **optional** one: **LuaJIT**, the runtime behind the Lua modding API
-(`src/mods.c`, and "Mods" below). When the probe finds it the build defines `SC_HAVE_LUA` and mods load; when it
+Two more make it faster and are optional too: **libdeflate** (every inflate, and the network's deflate) and
+**libspng** on **zlib-ng** (PNG decoding). `make fastlibs` builds them from sources already unpacked under
+`tools/deps/src` into `build/deps`, where the build finds them; without `build/deps` the build is what it was.
+Neither changes a saved byte or a pixel (the manual's chapters 2, 5 and 16 have how, and what they measured).
+
+There is a fifth, and it is the only one that is optional for what it does rather than for speed: **LuaJIT**,
+the runtime behind the Lua modding API (`src/mods.c`, and "Mods" below). When the probe finds it the build defines `SC_HAVE_LUA` and mods load; when it
 does not, the build says so once and carries on, and the client is exactly the client it was. Optional rather
 than required because LuaJIT is not packaged everywhere, has no port for every architecture this tree targets,
 and nothing in vanilla behaviour depends on it.

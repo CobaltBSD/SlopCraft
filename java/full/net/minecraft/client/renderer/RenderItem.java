@@ -10,11 +10,13 @@ import net.minecraft.item.ItemStack;
 
 public class RenderItem implements net.minecraft.client.resources.IResourceManagerReloadListener {
     public float zLevel;
-    private ItemModelMesher sc_mesher;
+    /* vanilla's field, made with the object as vanilla makes it: mods read it directly - CodeChicken Lib's access
+     * transformer makes it public, and its CCRenderItem takes the model manager from it */
+    private ItemModelMesher itemModelMesher;
 
     public ItemModelMesher getItemModelMesher() {
-        if (sc_mesher == null) sc_mesher = new ItemModelMesher(slopcraft.forge.client.Models.modelManager());
-        return sc_mesher;
+        if (itemModelMesher == null) itemModelMesher = new ItemModelMesher(slopcraft.forge.client.Models.modelManager());
+        return itemModelMesher;
     }
 
     public net.minecraft.client.renderer.block.model.IBakedModel getItemModelWithOverrides(ItemStack stack, net.minecraft.world.World worldIn, EntityLivingBase entitylivingbaseIn) {
@@ -22,7 +24,11 @@ public class RenderItem implements net.minecraft.client.resources.IResourceManag
     }
 
     public RenderItem(TextureManager textureManager, net.minecraft.client.renderer.block.model.ModelManager modelManager,
-                      net.minecraft.client.renderer.color.ItemColors itemColors) {}
+                      net.minecraft.client.renderer.color.ItemColors itemColors) {
+        // the field, not getItemModelMesher(): a subclass overrides that (CodeChicken Lib's CCRenderItem asks the
+        // RenderItem it wraps, which it has not been given yet while this runs)
+        itemModelMesher = new ItemModelMesher(slopcraft.forge.client.Models.modelManager());
+    }
 
     public void renderItemIntoGUI(ItemStack stack, int x, int y) { item(stack, x, y, false, null); }
 
@@ -47,9 +53,46 @@ public class RenderItem implements net.minecraft.client.resources.IResourceManag
 
     public void renderItem(ItemStack stack, net.minecraft.client.renderer.block.model.IBakedModel model) {
         if (stack == null || stack.isEmpty()) return;
+        // inside a built-in model's drawing (slopcraft.forge.client.Draw.itemStack): vanilla's, with this model -
+        // a mod's RenderItem drew the parts it draws itself and hands the rest back here (CodeChicken Lib's
+        // CCRenderItem; Avaritia's halo items draw their plain model inside the halo)
+        if (slopcraft.forge.client.Draw.inItemRenderer() && model != null) { sc_vanilla(stack, model); return; }
         // on a screen: the item's icon where the matrix the mod set up puts the model (JEI draws its list so)
         if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.itemModel(sc_engineId(stack), stack.getCount(), stack.getMetadata());
         else slopcraft.forge.client.Draw.item(sc_engineId(stack), stack.getMetadata(), -1);
+    }
+
+    /** RenderItem.renderItem(stack, model) as vanilla's: the built-in renderer for a built-in model, else the model's
+     *  quads on the block atlas, tinted by ItemColors (renderModel / renderQuads) */
+    private void sc_vanilla(ItemStack stack, net.minecraft.client.renderer.block.model.IBakedModel model) {
+        GlStateManager.pushMatrix();
+        GlStateManager.translate(-0.5F, -0.5F, -0.5F);
+        if (model.isBuiltInRenderer()) {
+            GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+            GlStateManager.enableRescaleNormal();
+            stack.getItem().getTileEntityItemStackRenderer().renderByItem(stack);
+        } else {
+            net.minecraft.client.Minecraft.getMinecraft().getTextureManager().bindTexture(net.minecraft.client.renderer.texture.TextureMap.LOCATION_BLOCKS_TEXTURE);
+            Tessellator t = Tessellator.getInstance();
+            BufferBuilder bb = t.getBuffer();
+            bb.begin(7, net.minecraft.client.renderer.vertex.DefaultVertexFormats.ITEM);
+            for (net.minecraft.util.EnumFacing f : net.minecraft.util.EnumFacing.values()) sc_quads(bb, model.getQuads(null, f, 0L), stack);
+            sc_quads(bb, model.getQuads(null, null, 0L), stack);
+            t.draw();
+        }
+        GlStateManager.popMatrix();
+    }
+
+    private static void sc_quads(BufferBuilder bb, java.util.List<net.minecraft.client.renderer.block.model.BakedQuad> quads, ItemStack stack) {
+        for (net.minecraft.client.renderer.block.model.BakedQuad q : quads) {
+            int c = -1;
+            if (q.hasTintIndex()) {
+                try { c = net.minecraft.client.Minecraft.getMinecraft().getItemColors().colorMultiplier(stack, q.getTintIndex()) | 0xFF000000; }
+                catch (Throwable ignored) { c = -1; }
+            }
+            bb.addVertexData(q.getVertexData());
+            bb.putColor4(c);
+        }
     }
 
     public void renderItem(ItemStack stack, EntityLivingBase entitylivingbaseIn,
@@ -79,5 +122,39 @@ public class RenderItem implements net.minecraft.client.resources.IResourceManag
         if (stack == null || stack.isEmpty()) return;
         int id = slopcraft.forge.Registrar.engineItemId(stack.getItem());
         if (id > 0) slopcraft.forge.GuiOps.item(id, stack.getCount(), stack.getMetadata(), x, y, overlay, text);
+    }
+
+    /* ---- [fgmisc] */
+    /** vanilla's: the mesher's cache made again; the engine's item models reload with the resources themselves */
+    public void onResourceManagerReload(net.minecraft.client.resources.IResourceManager resourceManager) {
+        if (itemModelMesher != null) itemModelMesher.rebuildCache();
+    }
+    /** vanilla's: an item's model for a metadata, by its inventory variant */
+    protected void registerItem(net.minecraft.item.Item itm, int subType, String identifier) {
+        getItemModelMesher().register(itm, subType, new net.minecraft.client.renderer.block.model.ModelResourceLocation(identifier, "inventory"));
+    }
+    /** vanilla's: the model's camera transform for the place, then the model (inside a built-in model's drawing it is
+     *  vanilla's own drawing of the model; elsewhere the engine's model of the item for that place) */
+    protected void renderItemModel(ItemStack stack, net.minecraft.client.renderer.block.model.IBakedModel bakedmodel,
+                                   net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType transform, boolean leftHanded) {
+        if (stack == null || stack.isEmpty()) return;
+        if (slopcraft.forge.client.Draw.inItemRenderer() && bakedmodel != null) {
+            GlStateManager.pushMatrix();
+            bakedmodel = net.minecraftforge.client.ForgeHooksClient.handleCameraTransforms(bakedmodel, transform, leftHanded);
+            renderItem(stack, bakedmodel);
+            GlStateManager.popMatrix();
+            return;
+        }
+        renderItem(stack, transform);
+    }
+    /** vanilla's: the stack's model at a slot of a screen - the engine's icon of the item there */
+    protected void renderItemModelIntoGUI(ItemStack stack, int x, int y, net.minecraft.client.renderer.block.model.IBakedModel bakedmodel) {
+        item(stack, x, y, false, null);
+    }
+    /** vanilla's: whether the stack's model is a 3D one in a screen */
+    public boolean shouldRenderItemIn3D(ItemStack stack) {
+        net.minecraft.client.renderer.block.model.IBakedModel m = getItemModelMesher().getItemModel(stack);
+        if (getItemModelMesher().sc_isEngineDrawn(m)) return slopcraft.forge.Fml.itemGui3d(sc_engineId(stack), stack.getMetadata());
+        return m != null && m.isGui3d();
     }
 }

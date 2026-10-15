@@ -9,7 +9,7 @@
  * Build (Git Bash, project root, Windows):
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -o build/test_sound_mix.exe tests/test_sound_mix.c \
  *     src/sound.c src/vorbis.c src/audio_win32.c src/options.c src/assets.c src/util.c src/zip.c src/compress.c \
- *     src/json.c src/png.c src/nbt.c -Itools/deps/include -lwinmm \
+ *     src/json.c src/png.c src/nbt.c src/ultrafps.c src/mathx.c -Itools/deps/include -lwinmm \
  *     -Ltools/deps/lib -lvorbisfile -lvorbis -logg -lpng -lz
  * usage: test_sound_mix [root]   (root holds assets/ like the game) */
 #include "../src/sound.h"
@@ -72,6 +72,135 @@ static double energy(int from, int to) {
     double e = 0;
     for (int i = from; i < to; i++) e += (double)out[i * 2] * out[i * 2] + (double)out[i * 2 + 1] * out[i * 2 + 1];
     return e;
+}
+
+/* ---- OpenAL Soft's panning of a mono source, SoundManager's playingSounds and the ITickableSound life cycle ---- */
+
+static int calls, done_after;
+static int count_tick(void *ctx, SoundTickState *st) {
+    (void)ctx;
+    calls++;
+    st->volume = 1.0f;
+    return done_after > 0 && calls >= done_after;
+}
+
+/* the mono random/orb (entity.experience_orb.pickup) mixed at gains gl / gr: OpenAL Soft 1.15's sqrt(1 - a), sqrt(a)
+ * between speakers at -90 and +90 degrees, plus the ambient gain sqrt(1/2) * (1 - DirGain), worked out by hand */
+static int mono_err(uint32_t h, float gl, float gr) {
+    run(h);
+    int n = src_frames < 4000 ? (int)src_frames : 4000;
+    return max_err(gl, gr, 1, n);
+}
+
+static void place(float x, float y, float z, float yaw, float pitch) {
+    Entity l;
+    memset(&l, 0, sizeof l);
+    l.posX = l.prevPosX = x; l.posY = l.prevPosY = y; l.posZ = l.prevPosZ = z;
+    l.rotationYaw = l.prevRotationYaw = yaw;
+    l.rotationPitch = l.prevRotationPitch = pitch;
+    sound_update(&l, 1.0f);
+}
+
+static void more_checks(void) {
+    size_t len;
+    uint8_t *data = assets_load("minecraft", "sounds/random/orb.ogg", &len);
+    int16_t *click = src;
+    int click_ch = src_ch, click_rate = src_rate;
+    int64_t click_frames = src_frames;
+    src = data ? vorbis_decode_s16(data, len, &src_ch, &src_rate, &src_frames) : NULL;
+    free(data);
+    expect(src && src_ch == 1, "random/orb decodes as mono");
+    if (src && src_ch == 1 && src_rate == AUDIO_RATE) {
+        const float s = 0.70710678f;   /* sqrt(1/2) */
+        /* listener at the origin facing +Z (yaw 0, pitch 0): its right hand points to -X */
+        place(0, 0, 0, 0, 0);
+        uint32_t h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, -4.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, 0.0f, 0.75f) <= 1, "pan: 4 blocks to the right -> left 0, right 1 - 4/16");
+        h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, 0.0f, 0.0f, 8.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, 0.5f * s, 0.5f * s) <= 1, "pan: 8 blocks ahead -> 0.5 * sqrt(1/2) on both");
+        h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, 0.0f, 0.0f, -8.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, 0.5f * s, 0.5f * s) <= 1, "pan: 8 blocks behind -> the same as ahead");
+        /* up and to the right: distance 4 sqrt 2, DirGain sqrt(1/2) at +90 degrees, the rest ambient */
+        float g = 1.0f - 5.656854f / 16.0f;
+        h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, -4.0f, 4.0f, 0.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, g * s * (1.0f - s), g * s) <= 1, "pan: above and to the right -> the vertical part on both");
+        /* ahead and to the right: 45 degrees, a = 0.75 */
+        h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, -4.0f, 0.0f, 4.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, g * 0.5f, g * 0.8660254f) <= 1, "pan: 45 degrees right -> sqrt(1/4), sqrt(3/4)");
+        /* the same source with the listener looking straight down: it is now below and to the right */
+        place(0, 0, 0, 0, 90);
+        h = sound_play_ex("entity.experience_orb.pickup", SC_BLOCKS, -4.0f, 0.0f, 4.0f, 1.0f, 1.0f, 1);
+        expect(mono_err(h, g * s * (1.0f - s), g * s) <= 1, "pan: the pitch turns the listener (looking down)");
+        /* AttenuationType.NONE is not attenuated but still placed: a UI sound at (0, 0, 0) with the listener 100
+         * blocks east of it, facing south, comes from the right only */
+        place(100, 0, 0, 0, 0);
+        h = sound_play_ex("entity.experience_orb.pickup", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
+        expect(mono_err(h, 0.0f, 1.0f) <= 1, "pan: an unattenuated sound leans towards its position");
+        /* sound_update without a listener keeps the last one (SoundManager.setListener ignores a null player) */
+        sound_update(NULL, 1.0f);
+        h = sound_play_ex("entity.experience_orb.pickup", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
+        expect(mono_err(h, 0.0f, 1.0f) <= 1, "pan: the listener stays where it was last set");
+        place(0, 0, 0, 0, 0);
+    }
+    free(src);
+    src = click; src_ch = click_ch; src_rate = click_rate; src_frames = click_frames;
+
+    /* 14. SoundManager.isSoundPlaying: true while playing; a sound that ends in its first 20 ticks is not playing at
+     *     once; one stopped after that stays "playing" until the next updateAllSounds removes it */
+    sound_stop_all();
+    uint32_t h = sound_play_ex("ui.button.click", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
+    expect(sound_manager_is_playing(h), "isSoundPlaying: a new sound is playing");
+    run(h);
+    expect(!sound_manager_is_playing(h), "isSoundPlaying: ended within 20 ticks -> false");
+    h = sound_play_loop("ui.button.click", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
+    for (int i = 0; i < 20; i++) sound_tick(NULL);
+    sound_stop_handle(h);
+    expect(sound_manager_is_playing(h), "isSoundPlaying: stopped at 20 ticks -> still true before the next tick");
+    sound_tick(NULL);
+    expect(!sound_manager_is_playing(h), "isSoundPlaying: removed by updateAllSounds -> false");
+
+    /* 15. ITickableSound: skipped at volume 0 and never updated; otherwise update() runs once per tick, a done sound
+     *     is stopped but updated until it is removed 20 ticks after its start, then never again */
+    SoundTickState st = {0, 0, 0, 0.0f, 1.0f};
+    calls = 0; done_after = 0;
+    expect(sound_play_tickable("ui.button.click", SC_NEUTRAL, 1, &st, count_tick, NULL, 0) == 0, "tickable at volume 0 is skipped");
+    sound_tick(NULL);
+    expect(calls == 0, "a skipped tickable is never updated");
+    st.volume = 1.0f;
+    calls = 0; done_after = 3;
+    h = sound_play_tickable("ui.button.click", SC_NEUTRAL, 1, &st, count_tick, NULL, 0);
+    for (int i = 0; i < 3; i++) sound_tick(NULL);
+    expect(calls == 3 && !sound_is_playing(h), "tickable done after 3 updates: its source is stopped");
+    for (int i = 0; i < 30; i++) sound_tick(NULL);
+    expect(calls == 20, "a done tickable is updated until its entry goes, 20 ticks after it started");
+
+    /* 16. a slider move stops every sound of that category whose clamped volume is 0 (SoundManager.setVolume) */
+    calls = 0; done_after = 0;
+    st.volume = 1.0f;
+    h = sound_play_loop("ui.button.click", SC_NEUTRAL, 0, 0, 0, 1.0f, 1.0f, 0);
+    sound_update_handle(h, 0, 0, 0, 0.0f, 1.0f);
+    g_options.sound_volume[SC_NEUTRAL] = 0.8f;
+    sound_update(NULL, 1.0f);
+    expect(!sound_is_playing(h), "a silent sound is stopped when its category's level changes");
+    g_options.sound_volume[SC_NEUTRAL] = 1.0f;
+    sound_update(NULL, 1.0f);
+
+    /* 17. resumeAllSounds plays every source still in playingSounds: one that already ended is heard again */
+    sound_stop_all();
+    h = sound_play_ex("ui.button.click", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
+    run(h);
+    sound_pause_all();
+    sound_resume_all();
+    run(h);
+    if (src_rate == AUDIO_RATE) expect(max_err(1.0f, 1.0f, 1, 4000) <= 1, "a finished sound not yet removed replays on resume");
+    sound_tick(NULL);
+
+    /* 18. stopAllSounds also forgets the delayed sounds */
+    sound_play_delayed("ui.button.click", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 1);
+    sound_stop_all();
+    sound_tick(NULL);
+    run(0);
+    expect(energy(0, OUT_FRAMES) == 0.0, "stopAllSounds drops the delayed sounds");
 }
 
 int main(int argc, char **argv) {
@@ -142,7 +271,9 @@ int main(int argc, char **argv) {
     run(h);
     if (rate_ok) expect(max_err(0.5f, 0.5f, 1, n) <= 1, "moved tickable sound: gain follows the new position");
 
-    /* 6c. pauseAllSounds holds a sound in place; resumeAllSounds continues it from the start of the source */
+    /* 6c. pauseAllSounds holds a sound in place; resumeAllSounds continues it from the start of the source (the
+     *     sounds above are stopped first: resumeAllSounds would play them again, see 17) */
+    sound_stop_all();
     h = sound_play_ex("ui.button.click", SC_MASTER, 0, 0, 0, 1.0f, 1.0f, 0);
     audio_sleep_ms(400);
     sound_pause_all();
@@ -211,6 +342,8 @@ int main(int argc, char **argv) {
     sound_tick(NULL);
     run(0);
     expect(before == 0.0 && energy(0, OUT_FRAMES) > 1e6, "delayed sound starts after two client ticks");
+
+    more_checks();
 
     sound_shutdown();
     free(src);

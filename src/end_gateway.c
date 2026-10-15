@@ -13,9 +13,11 @@ Nbt *tile_get(World *w, int x, int y, int z);
 Nbt *tile_get_or_create(World *w, int x, int y, int z);
 int nbt_has(const Nbt *c, const char *name);
 
+/* WorldGenerator.setBlockAndNotifyAdequately for the generators built with new WorldGenEndGateway() /
+ * new WorldGenEndIsland() (doBlockNotify false): setBlockState(pos, state, 2), no neighbour updates */
 static void gw_set(World *w, int x, int y, int z, int id, int meta) {
     if (y < 0 || y > 255) return;
-    world_set_state(w, x, y, z, id ? block_state_from_legacy(id, meta) : BS_AIR, 3);
+    world_set_state(w, x, y, z, id ? block_state_from_legacy(id, meta) : BS_AIR, 2);
 }
 
 /* WorldGenEndGateway.generate */
@@ -64,12 +66,13 @@ static void end_island(World *w, JRandom *rand, int x, int y, int z) {
     }
 }
 
-/* Chunk.getTopFilledSegment() > 0: the chunk has a non-empty section above y = 15 */
+/* Chunk.getTopFilledSegment: the y of the highest section the chunk has (getLastExtendedBlockStorage - a section
+ * that has been emptied still counts, as long as it exists), 0 without any */
 static int chunk_top_filled_segment(World *w, int cx, int cz) {
     Chunk *c = world_get_chunk(w, cx, cz);
     if (!c) return 0;
     for (int i = CHUNK_SECTIONS - 1; i >= 0; i--)
-        if (c->sections[i] && c->sections[i]->block_ref_count > 0) return i << 4;
+        if (c->sections[i]) return i << 4;
     return 0;
 }
 
@@ -95,14 +98,15 @@ static int find_highest_block(World *w, int px, int py, int pz, int n, int allow
     return 1;
 }
 
-/* TileEntityEndGateway.findSpawnpointInChunk */
+/* TileEntityEndGateway.findSpawnpointInChunk: BlockPos.getAllInBox walks x fastest, then y, then z, and the first of
+ * equally near candidates is kept */
 static int find_spawnpoint_in_chunk(World *w, int cx, int cz, int *ox, int *oy, int *oz) {
     int top = chunk_top_filled_segment(w, cx, cz) + 16 - 1;
     int found = 0;
     double best = 0.0;
-    for (int x = cx * 16; x <= cx * 16 + 15; x++)
+    for (int z = cz * 16; z <= cz * 16 + 15; z++)
         for (int y = 30; y <= top; y++)
-            for (int z = cz * 16; z <= cz * 16 + 15; z++) {
+            for (int x = cx * 16; x <= cx * 16 + 15; x++) {
                 if (BS_ID(world_get_state(w, x, y, z)) != ID_END_STONE) continue;
                 if (blk_is_block_normal_cube(world_get_state(w, x, y + 1, z))) continue;
                 if (blk_is_block_normal_cube(world_get_state(w, x, y + 2, z))) continue;
@@ -119,10 +123,11 @@ static int find_spawnpoint_in_chunk(World *w, int cx, int cz, int *ox, int *oy, 
 /* TileEntityEndGateway.findExitPortal: walk out to r = 1024 along the gateway's direction from the origin, find
  * the first non-empty chunk, put the far portal on the highest block there (making an island if there is none). */
 static int gateway_find_exit_portal(World *w, int x, int y, int z, int *ox, int *oy, int *oz) {
-    double len = sqrt((double)x * x + (double)z * z);
+    /* Vec3d.normalize: the length is MathHelper.sqrt, a float; a zero vector stays zero (the search then stays at
+     * the origin) */
+    double len = (double)(float)sqrt((double)x * x + (double)z * z);
     double nx = len < 1.0E-4 ? 0.0 : (double)x / len;
     double nz = len < 1.0E-4 ? 0.0 : (double)z / len;
-    if (nx == 0.0 && nz == 0.0) nx = 1.0;
     double vx = nx * 1024.0, vz = nz * 1024.0;
     for (int n = 16; chunk_top_filled_segment(w, floor_i(vx / 16.0), floor_i(vz / 16.0)) > 0 && n-- > 0;) {
         vx += nx * -16.0;
@@ -152,7 +157,12 @@ static int gateway_find_exit_portal(World *w, int x, int y, int z, int *ox, int 
     return 1;
 }
 
-static int any_entity(Entity *o, void *ctx) { (void)ctx; return !o->isDead; }
+/* World.getEntitiesWithinAABB(Entity.class, box): EntitySelectors.NOT_SPECTATING */
+static int any_entity(Entity *o, void *ctx) {
+    (void)ctx;
+    return !o->isDead && !(o->kind == ENT_PLAYER && entity_is_spectator(o));
+}
+void server_sync_player_position(Entity *e);   /* server_players.c: EntityPlayerMP.setPositionAndUpdate */
 
 int *tile_gateway_cooldown(World *w, int x, int y, int z);   /* tile_tick.c: TileEntityEndGateway.teleportCooldown */
 static int teleport_entity(World *w, int x, int y, int z, Entity *e, int *cooldown);
@@ -171,7 +181,11 @@ int end_gateway_teleport_entity(World *w, int x, int y, int z, Entity *e) {
     if (!w || !e || w->is_remote || BS_ID(world_get_state(w, x, y, z)) != ID_END_GATEWAY) return 0;
     int *cooldown = tile_gateway_cooldown(w, x, y, z);
     if (cooldown && *cooldown > 0) return 0;   /* isCoolingDown() */
-    return teleport_entity(w, x, y, z, e, cooldown);
+    /* a copy: the teleport may make tile entities, which can move the cache entry the pointer is into */
+    int cd = cooldown ? *cooldown : 0;
+    int r = teleport_entity(w, x, y, z, e, cooldown ? &cd : NULL);
+    if (cooldown) *tile_gateway_cooldown(w, x, y, z) = cd;
+    return r;
 }
 
 static int teleport_entity(World *w, int x, int y, int z, Entity *e, int *cooldown) {
@@ -194,9 +208,14 @@ static int teleport_entity(World *w, int x, int y, int z, Entity *e, int *cooldo
             find_highest_block(w, ex, ey, ez, 5, 0, &hx, &hy, &hz);
             tx = hx; ty = hy + 1; tz = hz;
         }
-        entity_set_position(e, (double)tx + 0.5, (double)ty + 0.5, (double)tz + 0.5);
-        e->motionX = e->motionY = e->motionZ = 0.0;
-        e->fallDistance = 0.0f;
+        /* Entity.setPositionAndUpdate: setLocationAndAngles with the entity's own rotation - its motion and fall
+         * distance are kept. A player's is EntityPlayerMP's: an absolute SPacketPlayerPosLook, whose handler zeroes
+         * the client player's motion (the fall distance stays) */
+        entity_set_location_and_angles(e, (double)tx + 0.5, (double)ty + 0.5, (double)tz + 0.5, e->rotationYaw, e->rotationPitch);
+        if (e->kind == ENT_PLAYER) {
+            e->motionX = e->motionY = e->motionZ = 0.0;
+            server_sync_player_position(e);
+        }
     }
     /* triggerCooldown */
     if (cooldown) *cooldown = 40;

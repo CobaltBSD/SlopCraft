@@ -983,7 +983,11 @@ Model *mdl_wither_new(float f) {
 
 /* ------------------------------------------------------------------ ModelDragon */
 void dragon_movement_offsets(const Entity *e, int n, float partial, double out[3]) {
-    /* ring buffer entry k ticks ago ~ current - k * (per-tick delta); getMovementOffsets lerps entries n and n+1 by (1 - f) */
+    /* EntityDragon.getMovementOffsets: the dragon's own ring buffer (filled by its client tick, dragon_fight.c) */
+    int dragon_fight_movement_offsets(const Entity *e, int n, float partial, double out[3]);
+    if (dragon_fight_movement_offsets(e, n, partial, out)) return;
+    /* before its first tick: ring buffer entry k ticks ago ~ current - k * (per-tick delta); getMovementOffsets lerps
+     * entries n and n+1 by (1 - f) */
     float health = ent_float(e, "health", 200.0f);
     if (health <= 0.0f) partial = 0.0f;
     double back = (double)n + (1.0 - (double)partial);

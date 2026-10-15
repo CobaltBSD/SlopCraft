@@ -11,4 +11,12 @@ public class GuiInventory extends net.minecraft.client.renderer.InventoryEffectR
         super(player.inventoryContainer);
         this.allowUserInput = true;
     }
+
+    /** IRecipeShownListener.getRecipeGui: the engine's recipe book beside this screen, as slopcraft.forge.Guis keeps
+     *  it up to date (made on first use: the view of the engine's screen is made without its constructor) */
+    private net.minecraft.client.gui.recipebook.GuiRecipeBook sc_recipeBook;
+    public net.minecraft.client.gui.recipebook.GuiRecipeBook func_194310_f() {
+        if (sc_recipeBook == null) sc_recipeBook = new net.minecraft.client.gui.recipebook.GuiRecipeBook();
+        return sc_recipeBook;
+    }
 }

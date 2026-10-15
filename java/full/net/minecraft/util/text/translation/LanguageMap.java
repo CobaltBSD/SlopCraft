@@ -52,4 +52,26 @@ public class LanguageMap {
     }
     public synchronized boolean isKeyTranslated(String key) { return slopcraft.forge.Bridge.hasTranslation(key); }
     public long getLastUpdateTimeInMilliseconds() { return 0L; }
+
+    /* [fgmisc] Forge's: a .lang file as vanilla's constructor reads one (FMLCommonHandler.loadLanguage for one that
+     * says PARSE_ESCAPES), into a map of its own - nothing goes into the game's table */
+    private static final com.google.common.base.Splitter EQUAL_SIGN_SPLITTER = com.google.common.base.Splitter.on('=').limit(2);
+    private static final java.util.regex.Pattern NUMERIC_VARIABLE_PATTERN = java.util.regex.Pattern.compile("%(\\d+\\$)?[\\d\\.]*[df]");
+    public static java.util.Map<String, String> parseLangFile(InputStream inputstream) {
+        java.util.Map<String, String> table = com.google.common.collect.Maps.newHashMap();
+        try {
+            inputstream = net.minecraftforge.fml.common.FMLCommonHandler.instance().loadLanguage(table, inputstream);
+            if (inputstream == null) return table;
+            for (String s : org.apache.commons.io.IOUtils.readLines(inputstream, StandardCharsets.UTF_8)) {
+                if (!s.isEmpty() && s.charAt(0) != '#') {
+                    String[] astring = com.google.common.collect.Iterables.toArray(EQUAL_SIGN_SPLITTER.split(s), String.class);
+                    if (astring != null && astring.length == 2)
+                        table.put(astring[0], NUMERIC_VARIABLE_PATTERN.matcher(astring[1]).replaceAll("%$1s"));
+                }
+            }
+        } catch (Exception e) {
+            /* vanilla's: what was read is kept */
+        }
+        return table;
+    }
 }

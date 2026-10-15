@@ -113,6 +113,41 @@ final class EngineThings {
         LuaItemBlock(Block b, int maxStack) { super(b); setMaxStackSize(Math.max(1, Math.min(64, maxStack))); setCreativeTab(null); }
     }
 
+    /* luareg: the Lua mods' other registry entries (src/mods_reg.c), each at the number the engine holds it under, so a
+     * Forge mod's potion, enchantment, biome, profession or sound takes another and a Forge mod's code that looks one
+     * of them up by name finds something of its kind. The engine answers for all of them itself. */
+    static final class LuaPotion extends net.minecraft.potion.Potion implements Proxy {
+        LuaPotion(String key) { super(false, 0xFFFFFF); setPotionName(key); }
+    }
+
+    static final class LuaPotionType extends net.minecraft.potion.PotionType implements Proxy {
+        LuaPotionType(String base) { super(base); }
+    }
+
+    static final class LuaEnchantment extends net.minecraft.enchantment.Enchantment implements Proxy {
+        LuaEnchantment(String key) {
+            super(net.minecraft.enchantment.Enchantment.Rarity.COMMON, net.minecraft.enchantment.EnumEnchantmentType.ALL,
+                  new net.minecraft.inventory.EntityEquipmentSlot[] {net.minecraft.inventory.EntityEquipmentSlot.MAINHAND});
+            setName(key);
+        }
+    }
+
+    static final class LuaBiome extends net.minecraft.world.biome.Biome implements Proxy {
+        LuaBiome(String name) { super(new net.minecraft.world.biome.Biome.BiomeProperties(name)); }
+    }
+
+    static final class LuaProfession extends net.minecraftforge.fml.common.registry.VillagerRegistry.VillagerProfession implements Proxy {
+        LuaProfession(String name) {
+            super(name, "minecraft:textures/entity/villager/villager.png", "minecraft:textures/entity/zombie_villager/zombie_villager.png");
+            // one career of its own name, so that Forge code asking a villager of it for a career (getCareer) has one
+            new net.minecraftforge.fml.common.registry.VillagerRegistry.VillagerCareer(this, name.substring(name.indexOf(':') + 1));
+        }
+    }
+
+    static final class LuaSound extends net.minecraft.util.SoundEvent implements Proxy {
+        LuaSound(net.minecraft.util.ResourceLocation rl) { super(rl); }
+    }
+
     static Material material(String name) {
         switch (name) {
             case "ground": return Material.GROUND;

@@ -1,0 +1,2 @@
+This mod calls the members of the engine's classes that used to be stubs (EntityPlayer's statistics, attributes,
+sleep, main hand and recipe book; WorldInfo; Explosion; ...), so it needs the full shim (make -C java full full-mods).

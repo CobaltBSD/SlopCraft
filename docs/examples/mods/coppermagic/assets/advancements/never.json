@@ -1,0 +1,12 @@
+{
+    "parent": "coppermagic:root",
+    "display": {
+        "icon": { "item": "minecraft:redstone" },
+        "title": { "translate": "advancements.coppermagic.never.title" },
+        "description": { "translate": "advancements.coppermagic.never.description" }
+    },
+    "criteria": { "impossible": { "trigger": "minecraft:impossible" } },
+    "conditions": [ { "type": "forge:or", "values": [
+        { "type": "forge:mod_loaded", "modid": "thermalexpansion" },
+        { "type": "forge:false" } ] } ]
+}

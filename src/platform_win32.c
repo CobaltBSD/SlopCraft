@@ -780,6 +780,15 @@ void plat_get_mouse(int *x, int *y) {
     if (y) *y = W.mouse_y;
 }
 
+void plat_set_mouse(int x, int y) {   /* [fgmisc] Mouse.setCursorPosition (platform.h) */
+    W.mouse_x = x;
+    W.mouse_y = y;
+    if (W_no_show || !W.hwnd || W.grabbed) return;
+    POINT p = {x, y};
+    ClientToScreen(W.hwnd, &p);
+    SetCursorPos(p.x, p.y);
+}
+
 void plat_grab_mouse(int grab) {
     grab = grab ? 1 : 0;
     if (W_no_show) return;      /* an off-screen window must not take the cursor away from the desktop */
@@ -833,6 +842,78 @@ double plat_time(void) {
 
 void plat_sleep_ms(int ms) {
     Sleep(ms > 0 ? (DWORD)ms : 0);
+}
+
+/* -------------------------------------------------------------- a GL thread of its own (platform.h) */
+
+struct PlatGLThread {
+    HANDLE thread;
+    HGLRC rc;
+    CRITICAL_SECTION lock;
+    void (*fn)(PlatGLThread *t, void *arg);
+    void *arg;
+    HDC dc;               /* the window's DC as the thread got it (CS_OWNDC: the same one) */
+};
+
+static DWORD WINAPI gl_thread_main(LPVOID p) {
+    PlatGLThread *t = (PlatGLThread *)p;
+    t->dc = GetDC(W.hwnd);
+    if (t->dc && wglMakeCurrent(t->dc, t->rc)) {
+        t->fn(t, t->arg);
+        wglMakeCurrent(NULL, NULL);       /* flushes what it drew */
+    } else {
+        log_warn("platform: the GL thread could not make its context current (%lu)", (unsigned long)GetLastError());
+    }
+    if (t->dc) ReleaseDC(W.hwnd, t->dc);
+    return 0;
+}
+
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) {
+    if (!W.hwnd || !W.hdc || !fn) return NULL;
+    /* the window's pixel format is set once, so a context made against its DC is one the thread can use there */
+    HGLRC rc = wglCreateContext(W.hdc);
+    if (!rc) {
+        log_warn("platform: no second GL context for the window (%lu)", (unsigned long)GetLastError());
+        return NULL;
+    }
+    PlatGLThread *t = (PlatGLThread *)xcalloc(1, sizeof *t);
+    t->rc = rc;
+    t->fn = fn;
+    t->arg = arg;
+    InitializeCriticalSection(&t->lock);
+    t->thread = CreateThread(NULL, 0, gl_thread_main, t, 0, NULL);
+    if (!t->thread) {
+        DeleteCriticalSection(&t->lock);
+        wglDeleteContext(rc);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) {
+    RECT r;
+    (void)t;
+    if (W.hwnd && GetClientRect(W.hwnd, &r)) {
+        *w = r.right - r.left;
+        *h = r.bottom - r.top;
+    } else {
+        *w = W.width;
+        *h = W.height;
+    }
+}
+
+void plat_gl_thread_swap(PlatGLThread *t) { if (t && t->dc) SwapBuffers(t->dc); }
+void plat_gl_thread_lock(PlatGLThread *t) { if (t) EnterCriticalSection(&t->lock); }
+void plat_gl_thread_unlock(PlatGLThread *t) { if (t) LeaveCriticalSection(&t->lock); }
+
+void plat_gl_thread_join(PlatGLThread *t) {
+    if (!t) return;
+    WaitForSingleObject(t->thread, INFINITE);
+    CloseHandle(t->thread);
+    wglDeleteContext(t->rc);
+    DeleteCriticalSection(&t->lock);
+    free(t);
 }
 
 /* -------------------------------------------------------------- clipboard */

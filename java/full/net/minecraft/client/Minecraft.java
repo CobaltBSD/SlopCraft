@@ -80,6 +80,7 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
                 try { mc.timer = new net.minecraft.util.Timer(20.0F); } catch (Throwable t) { part("timer", t); }
                 try { mc.playerController = new net.minecraft.client.multiplayer.PlayerControllerMP(mc, null); } catch (Throwable t) { part("playerController", t); }
                 try { mc.mouseHelper = new net.minecraft.util.MouseHelper(); } catch (Throwable t) { part("mouseHelper", t); }
+                try { mc.loadingScreen = new net.minecraft.client.LoadingScreenRenderer(mc); } catch (Throwable t) { part("loadingScreen", t); }
                 mc.inGameHasFocus = true;
                 mc.renderChunksMany = true;
             } catch (ReflectiveOperationException e) {
@@ -98,6 +99,8 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     private net.minecraft.util.Timer timer;
     public net.minecraft.client.multiplayer.PlayerControllerMP playerController;
     public net.minecraft.util.MouseHelper mouseHelper;
+    /** what a mod draws a progress screen with between frames (LoadingScreenRenderer, presented by updateDisplay) */
+    public net.minecraft.client.LoadingScreenRenderer loadingScreen;
     public boolean inGameHasFocus;
     public boolean renderChunksMany;
     /** what the crosshair is on, refreshed every client tick (sc_tick) as vanilla's EntityRenderer.getMouseOver does */
@@ -105,7 +108,12 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     public net.minecraft.entity.Entity pointedEntity;
 
     /** the engine's frame: the partial tick into the timer mods read */
-    public void sc_frame(float partial) { if (timer != null) timer.renderPartialTicks = partial; sc_display(); }
+    public void sc_frame(float partial) {
+        if (timer != null) timer.renderPartialTicks = partial;
+        sc_display();
+        slopcraft.forge.client.MainFramebuffer fb = sc_framebuffer;
+        if (fb != null) fb.sc_follow(Math.max(1, displayWidth), Math.max(1, displayHeight));
+    }
 
     /** displayWidth / displayHeight, the window's size in pixels, as the engine has it now: a mod divides by them
      *  (Forge's own BackgroundDrawnEvent does, for the pointer), so they are never 0 */
@@ -119,7 +127,7 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     /** the client's tick (slopcraft.forge.Events): what the crosshair is on, by vanilla's rule - the nearest block
      *  within the controller's reach, or a collidable entity in front of it */
     public void sc_tick() {
-        net.minecraft.entity.Entity view = player;
+        net.minecraft.entity.Entity view = getRenderViewEntity();
         if (view == null || world == null) { objectMouseOver = null; pointedEntity = null; return; }
         try {
             double reach = playerController != null ? playerController.getBlockReachDistance() : 4.5D;
@@ -152,7 +160,11 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
 
     public net.minecraft.util.FrameTimer getFrameTimer() { return frameTimer; }
     public net.minecraft.profiler.Profiler sc_profiler() { return profiler; }
-    public static boolean isFancyGraphicsEnabled() { return true; }
+    /** vanilla's: the graphics option (the engine's, copied into gameSettings every client tick) */
+    public static boolean isFancyGraphicsEnabled() {
+        Minecraft mc = getMinecraft();
+        return mc == null || mc.gameSettings == null || mc.gameSettings.fancyGraphics;
+    }
     public net.minecraft.entity.Entity sc_pointed() { return pointedEntity; }
 
     /** the resource pack list: the folder is the game's own resourcepacks; the packs are the engine's choice */
@@ -164,8 +176,16 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
 
 
     public TextureManager getTextureManager() { return renderEngine; }
-    /** the camera is the player's own (the engine has no spectating camera a mod could set) */
-    public net.minecraft.entity.Entity getRenderViewEntity() { return player; }
+    /** the entity the camera looks from: the player, or the one setRenderViewEntity or the server's SPacketCamera
+     *  chose while it is there (render_world.c rw_view_entity) */
+    public net.minecraft.entity.Entity getRenderViewEntity() {
+        int id = slopcraft.forge.Fml.viewEntityId();
+        if (id != 0 && world != null && (player == null || id != player.getEntityId())) {
+            net.minecraft.entity.Entity e = world.getEntityByID(id);
+            if (e != null) return e;
+        }
+        return player;
+    }
     /** the frame's partial tick, as the engine drew the last frame */
     public float getRenderPartialTicks() { return slopcraft.forge.client.Draw.sc_lastPartial(); }
     public boolean isGamePaused() { return slopcraft.forge.Engine.gamePaused(); }
@@ -224,7 +244,12 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     }
     public RenderItem getRenderItem() { return renderItem; }
     public net.minecraft.client.renderer.ItemRenderer getItemRenderer() { return itemRenderer; }
-    public void setIngameNotInFocus() {}
+    /** vanilla's: the game loses the mouse (the engine lets it go), as when a screen opens */
+    public void setIngameNotInFocus() {
+        if (!this.inGameHasFocus) return;
+        this.inGameHasFocus = false;
+        slopcraft.forge.Engine.ingameFocus(false);
+    }
 
     private net.minecraft.client.renderer.BlockRendererDispatcher sc_blockRenderer;
     public net.minecraft.client.renderer.BlockRendererDispatcher getBlockRendererDispatcher() {
@@ -262,7 +287,17 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
         slopcraft.forge.Guis.display(gui);
     }
 
-    public void setIngameFocus() {}
+    /** vanilla's: with the window active and the game not already focused, the mouse grabbed and the screen closed
+     *  (displayGuiScreen(null), whose engine half grabs it) */
+    public void setIngameFocus() {
+        int[] f = slopcraft.forge.Engine.clientFlags();
+        if (f[7] == 0 || (this.inGameHasFocus && f[6] != 0)) return;
+        this.inGameHasFocus = true;
+        displayGuiScreen(null);
+        slopcraft.forge.Engine.ingameFocus(true);
+    }
+    /** Minecraft.inGameHasFocus as the engine has it, each client tick (Events.tick) */
+    public void sc_refreshFocus() { int[] f = slopcraft.forge.Engine.clientFlags(); this.inGameHasFocus = f[6] != 0; }
 
     /** the client's connection to its server (null before there is a player, as in vanilla) */
     public net.minecraft.client.network.NetHandlerPlayClient getConnection() {
@@ -304,20 +339,62 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
         if (mc != null && mc.gameSettings != null) mc.gameSettings.sc_refresh();
         return mc == null || mc.gameSettings == null || !mc.gameSettings.hideGUI;
     }
-    /** a single player game is connected to no server (Minecraft.currentServerData stays null) */
-    public net.minecraft.client.multiplayer.ServerData getCurrentServerData() { return null; }
+    /** Minecraft.currentServerData: null in a single player game; connected to a server, the ServerData of it - the
+     *  server list's entry of that address (servers.dat, its name and texture mode), or a new one for a direct
+     *  connection, named as GuiScreenServerList names it - kept while the connection lasts */
+    private net.minecraft.client.multiplayer.ServerData sc_serverData;
+    private String sc_serverAddress;
+    public net.minecraft.client.multiplayer.ServerData getCurrentServerData() {
+        String addr = slopcraft.forge.Engine.serverAddress();
+        if (addr == null) { sc_serverData = null; sc_serverAddress = null; return null; }
+        if (sc_serverData != null && addr.equals(sc_serverAddress)) return sc_serverData;
+        net.minecraft.client.multiplayer.ServerData found = null;
+        try {
+            net.minecraft.client.multiplayer.ServerList list = new net.minecraft.client.multiplayer.ServerList(this);
+            for (int i = 0; i < list.countServers() && found == null; i++) {
+                net.minecraft.client.multiplayer.ServerData d = list.getServerData(i);
+                if (d != null && d.serverIP != null && sc_sameAddress(d.serverIP.trim(), addr)) found = d;
+            }
+        } catch (Throwable t) { slopcraft.forge.Host.log(1, "forge: reading servers.dat: " + t); }
+        if (found == null) found = new net.minecraft.client.multiplayer.ServerData(
+            net.minecraft.client.resources.I18n.format("selectServer.defaultName"), addr.endsWith(":25565") ? addr.substring(0, addr.length() - 6) : addr, false);
+        sc_serverData = found;
+        sc_serverAddress = addr;
+        return found;
+    }
+    /** a server list address ("host", "host:port", "[ipv6]:port") against the engine's "host:port" */
+    private static boolean sc_sameAddress(String entry, String hostPort) {
+        String host = entry;
+        int port = 25565;
+        if (entry.startsWith("[")) {
+            int close = entry.indexOf(']');
+            if (close > 0) {
+                host = entry.substring(1, close);
+                if (entry.length() > close + 2 && entry.charAt(close + 1) == ':') try { port = Integer.parseInt(entry.substring(close + 2)); } catch (NumberFormatException e) { }
+            }
+        } else {
+            int colon = entry.lastIndexOf(':');
+            if (colon > 0 && entry.indexOf(':') == colon) {
+                host = entry.substring(0, colon);
+                try { port = Integer.parseInt(entry.substring(colon + 1)); } catch (NumberFormatException e) { }
+            }
+        }
+        return hostPort.equalsIgnoreCase(host + ":" + port);
+    }
     /** the engine has no Realms: never connected to one */
     public boolean isConnectedToRealms() { return false; }
     public void setConnectedToRealms(boolean isConnected) {}
-    public final boolean isDemo() { return false; }
+    /** started with --demo (the engine's demo mode) */
+    public final boolean isDemo() { int[] f = slopcraft.forge.Engine.clientFlags(); return f.length > 8 && f[8] != 0; }
     public String getVersion() { return "1.12.2"; }
     public String getVersionType() { return "release"; }
 
-    /** the main framebuffer: vanilla's object of the display's size, which with framebuffers unsupported
-     *  (OpenGlHelper) binds the screen - what a mod's bindFramebuffer after drawing elsewhere wants */
-    private net.minecraft.client.shader.Framebuffer sc_framebuffer;
+    /** the main framebuffer: the one the engine draws the frame into, at the window's size (its framebuffer object
+     *  bound by a mod's bindFramebuffer after drawing into one of its own, its texture the frame's pixels:
+     *  slopcraft.forge.client.MainFramebuffer) */
+    private slopcraft.forge.client.MainFramebuffer sc_framebuffer;
     public synchronized net.minecraft.client.shader.Framebuffer getFramebuffer() {
-        if (sc_framebuffer == null) sc_framebuffer = new net.minecraft.client.shader.Framebuffer(Math.max(1, displayWidth), Math.max(1, displayHeight), true);
+        if (sc_framebuffer == null) sc_framebuffer = new slopcraft.forge.client.MainFramebuffer(Math.max(1, displayWidth), Math.max(1, displayHeight));
         return sc_framebuffer;
     }
 
@@ -327,4 +404,73 @@ public class Minecraft implements net.minecraft.util.IThreadListener, net.minecr
     }
     public boolean isIntegratedServerRunning() { return slopcraft.forge.Peers.server() != null; }
     public boolean isSingleplayer() { return slopcraft.forge.Peers.server() != null; }
+
+    /* ---- [fgmisc] the rest of the game object the mods reach */
+
+    /** setRenderViewEntity: the camera the engine draws from (render_world.c rw_set_view_entity) - a mod's own entity
+     *  (SecurityCraft's cameras), or the player again - and the view's shader, as EntityRenderer.loadEntityShader */
+    public void setRenderViewEntity(net.minecraft.entity.Entity viewingEntity) {
+        slopcraft.forge.Fml.viewEntity(viewingEntity == null || viewingEntity == player ? 0 : viewingEntity.getEntityId());
+    }
+
+    /** updateDisplay (Display.update): what the mod drew since the engine's last pass - a LoadingScreenRenderer's frame
+     *  while it works - on the window now, the frame swapped [r4] */
+    public void updateDisplay() { slopcraft.forge.GuiOps.sc_present(); }
+
+    /** shutdown: the game stops at the end of this frame, as vanilla's running = false ends its loop */
+    public void shutdown() { slopcraft.forge.Fml.shutdown(); }
+
+    /** resize: the game's display size, as a resize of the window sets it (the screen laid out again for it); the
+     *  window keeps its size, as vanilla's does (the next resize of the window sets it back) */
+    public void resize(int width, int height) {
+        int w = Math.max(1, width), h = Math.max(1, height);
+        slopcraft.forge.Fml.resize(w, h);
+        displayWidth = w;
+        displayHeight = h;
+    }
+
+    /** launchIntegratedServer: the world in saves/folderName, opened when its level.dat is there, else made with the
+     *  settings (vanilla's new WorldInfo(settings, name)) - at the start of the next frame, after the handler that asked
+     *  has returned, the world the game is in left first (loadWorld(null)) */
+    public void launchIntegratedServer(String folderName, String worldName, net.minecraft.world.WorldSettings worldSettingsIn) {
+        String s = null;
+        if (worldSettingsIn != null) {
+            net.minecraft.world.WorldType t = worldSettingsIn.getTerrainType();
+            s = worldSettingsIn.getSeed() + "\t" + worldSettingsIn.getGameType().getID() + "\t" + (worldSettingsIn.getHardcoreEnabled() ? 1 : 0)
+                + "\t" + (worldSettingsIn.areCommandsAllowed() ? 1 : 0) + "\t" + (worldSettingsIn.isMapFeaturesEnabled() ? 1 : 0)
+                + "\t" + (worldSettingsIn.isBonusChestEnabled() ? 1 : 0) + "\t" + (t == null ? "default" : t.getName())
+                + "\t" + (worldSettingsIn.getGeneratorOptions() == null ? "" : worldSettingsIn.getGeneratorOptions());
+        }
+        slopcraft.forge.Fml.launchWorld(folderName, worldName == null ? folderName : worldName, s);
+    }
+
+    /** getSaveLoader: vanilla's AnvilSaveConverter over saves/ - the world list, a world's level.dat, deleting and
+     *  renaming a world - the folder the engine's own world list reads */
+    private net.minecraft.world.storage.ISaveFormat sc_saveLoader;
+    public synchronized net.minecraft.world.storage.ISaveFormat getSaveLoader() {
+        if (sc_saveLoader == null)
+            sc_saveLoader = new net.minecraft.world.chunk.storage.AnvilSaveConverter(new java.io.File(gameDir, "saves"),
+                net.minecraftforge.fml.common.FMLCommonHandler.instance().getDataFixer());
+        return sc_saveLoader;
+    }
+
+    /** getSkinManager: vanilla's, over the offline session service: a profile's skin comes from Mojang's session and
+     *  skin servers, which SlopCraft never asks (DESIGN.md), so a player's is the default one */
+    private net.minecraft.client.resources.SkinManager sc_skinManager;
+    public synchronized net.minecraft.client.resources.SkinManager getSkinManager() {
+        if (sc_skinManager == null)
+            sc_skinManager = new net.minecraft.client.resources.SkinManager(renderEngine, new java.io.File(new java.io.File(gameDir, "assets"), "skins"), getSessionService());
+        return sc_skinManager;
+    }
+
+    /** getSessionService: an offline one (Mojang's authentication and session servers are never asked: DESIGN.md) */
+    public com.mojang.authlib.minecraft.MinecraftSessionService getSessionService() { return slopcraft.forge.OfflineSessionService.INSTANCE; }
+    /** getProxy: the proxy the game was started with (vanilla's --proxyHost): none */
+    public java.net.Proxy getProxy() { return java.net.Proxy.NO_PROXY; }
+    /** getGLMaximumTextureSize: the largest square texture the driver takes, by vanilla's proxy-texture probe */
+    public static int getGLMaximumTextureSize() { return slopcraft.forge.Fml.maxTextureSize(); }
+    /** getTickLength: this frame's Timer.elapsedPartialTicks, the engine's */
+    public float getTickLength() { return slopcraft.forge.Fml.tickLength(); }
+    /** isReducedDebug: the option, or the reducedDebugInfo rule of the world (render_world.c rw_reduced_debug) */
+    public boolean isReducedDebug() { return slopcraft.forge.Fml.reducedDebug(); }
 }

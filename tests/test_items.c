@@ -9,7 +9,7 @@
  *   mkdir -p build/tmp && clang -std=c99 -O2 -Isrc -Dmain=slopcraft_game_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_items.c $(ls src/[a-z]*.o src/forge/*.o 2>/dev/null | grep -v game.o) \
  *     build/tmp/game_nomain.o -o build/test_items.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_items.exe ..) */
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm && (cd build && ./test_items.exe ..) */
 #include "../src/item.h"
 #include "../src/entity.h"
 #include "../src/entity_internal.h"
@@ -26,6 +26,7 @@ int   stack_food_heal(const ItemStack *s);
 float stack_food_saturation(const ItemStack *s);
 int   crafting_recipe_exists(const char *name);
 void  i18n_load(const char *lang);
+int   gui_item_tooltip_lines(const ItemStack *st, char out[][256], int max);
 
 static int fails, passes;
 #define CHECK(what, cond, ...) do { int ok_ = (cond); printf("%-64s %s  ", what, ok_ ? "ok" : "FAIL"); printf(__VA_ARGS__); printf("\n"); \
@@ -235,6 +236,35 @@ static void test_special_recipes(void) {
     CHECK("tipped arrow: a spectral arrow in the ring does not match", craft(g, 3, 3, NULL) < 0, "");
     free_grid(g, 9);
 
+    /* the lingering potion's tags go through PotionType's registry and PotionEffect's NBT round trip */
+    memset(g, 0, sizeof g);
+    for (int i = 0; i < 9; i++) g[i] = mk("arrow", 1, 0);
+    stack_free(&g[4]);
+    g[4] = mk("lingering_potion", 1, 0);
+    g[4].tag = nbt_new(TAG_COMPOUND, "tag");
+    nbt_set_string(g[4].tag, "Potion", "Strong_Swiftness");
+    Nbt *cl = nbt_add(g[4].tag, nbt_new(TAG_LIST, "CustomPotionEffects"));
+    cl->list_type = TAG_COMPOUND;
+    Nbt *c1 = nbt_add(cl, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_int(c1, TAG_INT, "Id", 1);                      /* any numeric type: getByte */
+    nbt_set_int(c1, TAG_BYTE, "Amplifier", -3);
+    nbt_set_int(c1, TAG_INT, "Duration", 200);
+    Nbt *c2 = nbt_add(cl, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_int(c2, TAG_BYTE, "Id", 99);                    /* no such potion: dropped */
+    r = craft(g, 3, 3, &out);
+    const Nbt *ol = out.tag ? nbt_get(out.tag, "CustomPotionEffects") : NULL;
+    const Nbt *o1 = ol && ol->count == 1 ? ol->children[0] : NULL;
+    CHECK("tipped arrow: Potion normalised, effects re-serialized (Amplifier 0, ShowParticles 1, unknown Id dropped)",
+          r >= 0 && !strcmp(nbt_string(out.tag, "Potion", ""), "minecraft:strong_swiftness") && o1 &&
+          nbt_get(o1, "Id")->type == TAG_BYTE && nbt_int(o1, "Amplifier", -1) == 0 && nbt_int(o1, "Duration", 0) == 200 &&
+          nbt_int(o1, "ShowParticles", 0) == 1 && nbt_get(o1, "Ambient") != NULL, "");
+    stack_free(&out);
+    nbt_set_string(g[4].tag, "Potion", "minecraft:no_such_potion");
+    r = craft(g, 3, 3, &out);
+    CHECK("tipped arrow: an unknown Potion name is left out", r >= 0 && out.tag && !nbt_get(out.tag, "Potion"), "");
+    stack_free(&out);
+    free_grid(g, 9);
+
     /* RecipesBanners.RecipeDuplicatePattern */
     memset(g, 0, sizeof g);
     g[0] = mk("banner", 1, 15); g[0].tag = banner_tag(2);
@@ -436,6 +466,20 @@ static void test_loot(void) {
 }
 
 
+void loot_set_world_dir(const char *save_dir);
+int  loot_table_loads(const char *name);
+/* every built-in table must get through the strict Gson read and the deserializers */
+static int g_tables_seen, g_tables_bad;
+static void visit_table(void *ctx, const char *path) {
+    (void)ctx;
+    size_t l = strlen(path);
+    if (l < 17 || strcmp(path + l - 5, ".json")) return;
+    char name[160];
+    snprintf(name, sizeof name, "minecraft:%.*s", (int)(l - 12 - 5), path + 12);   /* "loot_tables/" ... ".json" */
+    g_tables_seen++;
+    if (!loot_table_loads(name)) { g_tables_bad++; printf("  %s does not load\n", name); }
+}
+
 /* ------------------------------------------------------------------ SetAttributes + per-world loot tables */
 void loot_set_world_dir(const char *save_dir);
 static float jfloat(JR *r) { return (float)jnext(r, 24) / (float)(1 << 24); }
@@ -508,20 +552,60 @@ static void test_set_attributes(const char *root) {
     jr_seed(&r, 5);
     n = loot_generate("minecraft:chests/bad.name", &r, &ctx, out, 8);
     CHECK("a table name with a period is the empty table", n == 0, "n %d", n);
+    /* LootTableManager: a world table Gson or a deserializer rejects is the empty table; one with no value at all
+     * (deserialized as null) falls through to the built-in one */
+    static const char *const BAD[][2] = {
+        {"unknown_item", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:no_such_item\"}]}]}"},
+        {"trailing_comma", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\"},]}]}"},
+        {"no_rolls", "{\"pools\":[{\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\"}]}]}"},
+        {"range_without_max", "{\"pools\":[{\"rolls\":{\"min\":1},\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\"}]}]}"},
+        {"unknown_function", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\",\"functions\":[{\"function\":\"explode\"}]}]}]}"},
+        {"no_type", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"name\":\"minecraft:stick\"}]}]}"},
+        {"bad_snbt", "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\",\"functions\":[{\"function\":\"set_nbt\",\"tag\":\"{a:}\"}]}]}]}"},
+    };
+    int all_empty = 1;
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        snprintf(path, sizeof path, "%s/build/tmp/loot_world/data/loot_tables/minecraft/test/%s.json", root, BAD[i][0]);
+        file_write(path, (const uint8_t *)BAD[i][1], strlen(BAD[i][1]));
+        char name[96];
+        snprintf(name, sizeof name, "minecraft:test/%s", BAD[i][0]);
+        jr_seed(&r, 5);
+        n = loot_generate(name, &r, &ctx, out, 8);
+        if (n != 0) { all_empty = 0; printf("  %s rolled %d\n", BAD[i][0], n); }
+        for (int k = 0; k < n; k++) stack_free(&out[k]);
+    }
+    CHECK("malformed world tables (unknown item, trailing comma, missing rolls / max / type, unknown function, bad SNBT) are empty", all_empty, "");
+    snprintf(path, sizeof path, "%s/build/tmp/loot_world/data/loot_tables/minecraft/chests/simple_dungeon.json", root);
+    file_write(path, (const uint8_t *)"  ", 2);
+    CHECK("an empty world table falls through to the built-in one", loot_table_loads("minecraft:chests/simple_dungeon"), "");
+    {
+        /* JsonToNBT for set_nbt: typed arrays and the rest of the syntax */
+        const char *tj = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"item\",\"name\":\"minecraft:stick\",\"functions\":[{\"function\":\"minecraft:SET_NBT\",\"tag\":\"{a:[I;1,2,3],b:{c:1b}}\"}]}]}]}";
+        snprintf(path, sizeof path, "%s/build/tmp/loot_world/data/loot_tables/minecraft/test/typed.json", root);
+        file_write(path, (const uint8_t *)tj, strlen(tj));
+        jr_seed(&r, 5);
+        n = loot_generate("minecraft:test/typed", &r, &ctx, out, 8);
+        const Nbt *ta = n == 1 && out[0].tag ? nbt_get(out[0].tag, "a") : NULL;
+        CHECK("set_nbt: an int array, ResourceLocation-cased function name", ta && ta->type == TAG_INT_ARRAY && ta->count == 3, "n %d", n);
+        for (int k = 0; k < n; k++) stack_free(&out[k]);
+    }
     loot_set_world_dir("");
     jr_seed(&r, 5);
     n = loot_generate("minecraft:chests/igloo_chest", &r, &ctx, out, 8);
     CHECK("another save directory gets a fresh table cache", n >= 2 && out[n - 1].id == id_of("golden_apple"), "n %d", n);
+    assets_list("minecraft", "loot_tables/", visit_table, NULL);
+    CHECK("all built-in loot tables load", g_tables_seen >= 80 && g_tables_bad == 0, "%d of %d bad", g_tables_bad, g_tables_seen);
     for (int i = 0; i < n; i++) stack_free(&out[i]);
 
     /* default modifiers: diamond sword main hand only; diamond chestplate only in the chest slot, both UUID halves set */
     ItemStack sw = mk("diamond_sword", 1, 0), cp = mk("diamond_chestplate", 1, 0), sh = mk("shears", 1, 0);
     ItemAttrMod m[8];
     int k1 = stack_attribute_modifiers(&sw, EQ_MAINHAND, m, 8);
-    int ok1 = k1 == 2 && m[0].amount == 6.0 && fabs(m[1].amount + 2.4) < 1e-6 && m[0].most == (int64_t)0xCB3F55D3645C4F38ULL && m[0].is_default;
+    /* HashMultimap order: "generic.attackSpeed" hashes to bucket 10, "generic.attackDamage" to 11 */
+    int ok1 = k1 == 2 && m[1].amount == 6.0 && fabs(m[0].amount + 2.4) < 1e-6 && m[1].most == (int64_t)0xCB3F55D3645C4F38ULL && m[1].is_default;
     int k2 = stack_attribute_modifiers(&sw, EQ_OFFHAND, m, 8);
     int k3 = stack_attribute_modifiers(&cp, EQ_CHEST, m, 8);
-    int ok3 = k3 == 2 && m[0].amount == 8.0 && m[1].amount == 2.0 && !strcmp(m[1].attr, "generic.armorToughness");
+    int ok3 = k3 == 2 && m[1].amount == 8.0 && m[0].amount == 2.0 && !strcmp(m[0].attr, "generic.armorToughness");   /* buckets 12, 13 */
     int k4 = stack_attribute_modifiers(&cp, EQ_MAINHAND, m, 8), k5 = stack_attribute_modifiers(&sh, EQ_MAINHAND, m, 8);
     CHECK("getAttributeModifiers defaults: sword main hand, armour own slot, shears none", ok1 && k2 == 0 && ok3 && k4 == 0 && k5 == 0,
           "%d %d %d %d %d", k1, k2, k3, k4, k5);
@@ -586,6 +670,47 @@ static void test_names_tooltips(void) {
     item_display_name(&head, nm, sizeof nm);
     CHECK("player head: Notch's Head", !strcmp(nm, "Notch's Head"), "%s", nm);
     stack_free(&head);
+
+    /* ItemStack.getTooltip's modifier lines: HashMultimap order (speed before damage), base values and Sharpness
+     * folded into the "equals" lines; shears have no modifiers; an NBT modifier with the weapon UUID is a plus line */
+    /* getTooltip(Minecraft.player, ...): the base values come from a player (with none, vanilla shows the bare
+     * modifiers) */
+    static Player tooltip_player;
+    tooltip_player.e.kind = ENT_PLAYER;
+    tooltip_player.e.player = &tooltip_player;
+    g_game.player = &tooltip_player;
+    static char tl[40][256];
+    ItemStack sw = mk("diamond_sword", 1, 0);
+    sw.tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *el = nbt_add(sw.tag, nbt_new(TAG_LIST, "ench"));
+    el->list_type = TAG_COMPOUND;
+    Nbt *e1 = nbt_add(el, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_int(e1, TAG_SHORT, "id", 16);
+    nbt_set_int(e1, TAG_SHORT, "lvl", 2);
+    int nt = gui_item_tooltip_lines(&sw, tl, 40);
+    CHECK("tooltip: sword Sharpness II -> 1.6 Attack Speed, 8.5 Attack Damage",
+          nt == 6 && strstr(tl[3], "When in main hand:") && strstr(tl[4], " 1.6 Attack Speed") && strstr(tl[5], " 8.5 Attack Damage"),
+          "%d [%s] [%s] [%s]", nt, nt > 3 ? tl[3] : "", nt > 4 ? tl[4] : "", nt > 5 ? tl[5] : "");
+    stack_free(&sw);
+    ItemStack shr = mk("shears", 1, 0);
+    nt = gui_item_tooltip_lines(&shr, tl, 40);
+    CHECK("tooltip: shears show no attribute lines", nt == 1, "%d", nt);
+    stack_free(&shr);
+    ItemStack nb = mk("stick", 1, 0);
+    nb.tag = nbt_new(TAG_COMPOUND, "tag");
+    Nbt *al = nbt_add(nb.tag, nbt_new(TAG_LIST, "AttributeModifiers"));
+    al->list_type = TAG_COMPOUND;
+    Nbt *a1 = nbt_add(al, nbt_new(TAG_COMPOUND, NULL));
+    nbt_set_string(a1, "AttributeName", "generic.attackDamage");
+    nbt_set_string(a1, "Name", "x");
+    nbt_set_int(a1, TAG_LONG, "UUIDMost", (int64_t)0xCB3F55D3645C4F38ULL);
+    nbt_set_int(a1, TAG_LONG, "UUIDLeast", (int64_t)0xA4979C13A33DB5CFULL);
+    nbt_set_double(a1, TAG_DOUBLE, "Amount", 3.0);
+    nbt_set_int(a1, TAG_INT, "Operation", 0);
+    nt = gui_item_tooltip_lines(&nb, tl, 40);
+    CHECK("tooltip: NBT modifier with the weapon UUID is a blue plus line in every slot", nt == 1 + 6 * 3 && strstr(tl[3], "+3 Attack Damage"),
+          "%d [%s]", nt, nt > 3 ? tl[3] : "");
+    stack_free(&nb);
 }
 
 int main(int argc, char **argv) {

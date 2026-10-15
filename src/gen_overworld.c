@@ -4,6 +4,7 @@
 #include "world.h"
 #include "util.h"
 #include "entity.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,42 +49,272 @@ void gen_settings_defaults(GenSettings *s) {
     s->lapisSize = 7; s->lapisCount = 1; s->lapisCenterHeight = 16; s->lapisSpread = 16;
 }
 
-/* JsonUtils.getFloat / getInt / getBoolean: a present key of the wrong type throws, which aborts the rest of the
- * deserializer (values read so far are kept). */
-typedef struct { const JVal *o; int failed; } JReader;
+/* ChunkGeneratorSettings.Factory.jsonToFactory: JsonUtils.gsonDeserialize with a strict Gson JsonReader. Anything
+ * Gson's strict reader rejects (comments, unquoted or single-quoted strings, trailing commas, '=' or ';'
+ * separators, NaN, leading zeros, an invalid escape) throws before the deserializer runs, and jsonToFactory then
+ * returns a fresh Factory: every value at its default. Text after the first complete value is never read.
+ *
+ * The reader below follows JsonReader 2.8.0 (the client's library) and keeps, for each member of the top-level
+ * object, what JsonObject would hold: the last value under a name, its kind, a number's own text
+ * (LazilyParsedNumber) and a string's decoded characters. */
+typedef enum { GV_NUM, GV_STR, GV_BOOL, GV_NULL, GV_OBJ, GV_ARR } GsonKind;
+typedef struct {
+    char name[48];          /* decoded; longer names are no key of the deserializer and are not kept */
+    GsonKind kind;
+    const char *num;        /* GV_NUM: the number's text in the source (ended by a non-literal character) */
+    size_t num_len;
+    char str[8];            /* GV_STR: the decoded string, only to compare with "true"; str_len its full length */
+    size_t str_len;
+    int boolean;
+} GsonMember;
+typedef struct {
+    const char *p;
+    int ok;
+    GsonMember *m;
+    int n, cap;
+} GsonScan;
 
-static const JVal *jr_field(JReader *r, const char *key) {
+/* JsonReader.isLiteral: false for the structural characters and whitespace; '/', '\\', ';', '#' and '=' call
+ * checkLenient, which throws in strict mode */
+static int gs_literal(GsonScan *s, char c) {
+    switch (c) {
+    case '/': case '\\': case ';': case '#': case '=': s->ok = 0; return 0;
+    case '{': case '}': case '[': case ']': case ':': case ',': case ' ': case '\t': case '\f': case '\r': case '\n':
+        return 0;
+    default: return c != 0;
+    }
+}
+
+/* JsonReader.nextNonWhitespace: comments are lenient-only */
+static char gs_peek(GsonScan *s) {
+    while (*s->p == ' ' || *s->p == '\t' || *s->p == '\n' || *s->p == '\r') s->p++;
+    if (*s->p == '/' || *s->p == '#') s->ok = 0;
+    return *s->p;
+}
+
+static int gs_hex(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* JsonReader.nextQuotedValue('"') after the opening quote: readEscapeCharacter accepts \uXXXX, t b n r f, a
+ * backslash-newline, \' \" \\ \/ and throws for anything else; raw control characters are accepted. Writes the
+ * decoded string (UTF-8, cut to cap) and returns its full length. */
+static size_t gs_string(GsonScan *s, char *out, size_t cap) {
+    size_t n = 0;
+    for (;;) {
+        char c = *s->p++;
+        unsigned u;
+        int esc = c == '\\';
+        if (c == 0) { s->ok = 0; s->p--; break; }               /* Unterminated string */
+        if (c == '"') break;
+        if (esc) {
+            char e = *s->p++;
+            switch (e) {
+            case 'u':
+                u = 0;
+                for (int i = 0; i < 4; i++) {
+                    int h = gs_hex(s->p[i]);
+                    if (h < 0) { s->ok = 0; return n; }             /* NumberFormatException / unterminated */
+                    u = u << 4 | (unsigned)h;
+                }
+                s->p += 4;
+                break;
+            case 't': u = '\t'; break;
+            case 'b': u = '\b'; break;
+            case 'n': u = '\n'; break;
+            case 'r': u = '\r'; break;
+            case 'f': u = '\f'; break;
+            case '\n': case '\'': case '"': case '\\': case '/': u = (unsigned char)e; break;
+            default: s->ok = 0; if (!e) s->p--; return n;          /* Invalid escape sequence */
+            }
+        } else {
+            u = (unsigned char)c;
+        }
+        char b[3];
+        int k = 0;
+        if (!esc || u < 0x80) b[k++] = (char)u;                 /* source bytes pass through as they are */
+        else if (u < 0x800) { b[k++] = (char)(0xC0 | u >> 6); b[k++] = (char)(0x80 | (u & 0x3F)); }
+        else { b[k++] = (char)(0xE0 | u >> 12); b[k++] = (char)(0x80 | ((u >> 6) & 0x3F)); b[k++] = (char)(0x80 | (u & 0x3F)); }
+        for (int i = 0; i < k; i++, n++) if (n + 1 < cap) out[n] = b[i];
+    }
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+    return n;
+}
+
+/* JsonReader.peekNumber: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)? ended by a non-literal character */
+static int gs_number(GsonScan *s, GsonMember *into) {
+    const char *q = s->p;
+    if (*q == '-') q++;
+    if (*q == '0') q++;
+    else if (*q >= '1' && *q <= '9') while (*q >= '0' && *q <= '9') q++;
+    else return 0;
+    if (*q == '.') {
+        q++;
+        if (!(*q >= '0' && *q <= '9')) return 0;
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    if (*q == 'e' || *q == 'E') {
+        q++;
+        if (*q == '+' || *q == '-') q++;
+        if (!(*q >= '0' && *q <= '9')) return 0;
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    if (gs_literal(s, *q)) return 0;        /* "01", "1x", "1.": an unquoted literal, lenient-only */
+    into->num = s->p;
+    into->num_len = (size_t)(q - s->p);
+    s->p = q;
+    return 1;
+}
+
+/* JsonReader.peekKeyword: true / false / null, each letter in either case, not followed by a literal character */
+static int gs_keyword(GsonScan *s, const char *word) {
+    size_t n = strlen(word);
+    for (size_t i = 0; i < n; i++)
+        if (tolower((unsigned char)s->p[i]) != word[i]) return 0;
+    if (gs_literal(s, s->p[n])) return 0;
+    s->p += n;
+    return 1;
+}
+
+static void gs_value(GsonScan *s, GsonMember *into, int depth);
+
+static void gs_object(GsonScan *s, int top, int depth) {
+    s->p++;                                                     /* '{' */
+    if (gs_peek(s) == '}') { s->p++; return; }
+    for (;;) {
+        if (!s->ok) return;
+        if (gs_peek(s) != '"') { s->ok = 0; return; }           /* Expected name (unquoted / single quotes: lenient) */
+        s->p++;
+        char name[48];
+        size_t len = gs_string(s, name, sizeof name);
+        if (!s->ok) return;
+        if (gs_peek(s) != ':') { s->ok = 0; return; }           /* '=' and "=>" are lenient-only */
+        s->p++;
+        GsonMember tmp, *m = NULL;
+        if (top && len < sizeof name) {
+            for (int i = 0; i < s->n; i++) if (!strcmp(s->m[i].name, name)) m = &s->m[i];   /* JsonObject.add replaces */
+            if (!m) {
+                if (s->n == s->cap) { s->cap = s->cap ? s->cap * 2 : 64; s->m = xrealloc(s->m, sizeof *s->m * (size_t)s->cap); }
+                m = &s->m[s->n++];
+                memcpy(m->name, name, sizeof name);
+            }
+        }
+        gs_value(s, m ? m : &tmp, depth + 1);
+        if (!s->ok) return;
+        char c = gs_peek(s);
+        if (c == '}') { s->p++; return; }
+        if (c != ',') { s->ok = 0; return; }                    /* ';' is lenient-only */
+        s->p++;
+    }
+}
+
+static void gs_array(GsonScan *s, int depth) {
+    s->p++;                                                     /* '[' */
+    if (gs_peek(s) == ']') { s->p++; return; }
+    for (;;) {
+        GsonMember tmp;
+        gs_value(s, &tmp, depth + 1);                           /* "[1,]" / "[,1]": an implied null, lenient-only */
+        if (!s->ok) return;
+        char c = gs_peek(s);
+        if (c == ']') { s->p++; return; }
+        if (c != ',') { s->ok = 0; return; }
+        s->p++;
+    }
+}
+
+static void gs_value(GsonScan *s, GsonMember *into, int depth) {
+    char c = gs_peek(s);
+    if (!s->ok || depth > 512) { s->ok = 0; return; }
+    if (c == '{') { into->kind = GV_OBJ; gs_object(s, 0, depth); return; }
+    if (c == '[') { into->kind = GV_ARR; gs_array(s, depth); return; }
+    if (c == '"') { s->p++; into->kind = GV_STR; into->str_len = gs_string(s, into->str, sizeof into->str); return; }
+    if (gs_keyword(s, "true")) { into->kind = GV_BOOL; into->boolean = 1; return; }
+    if (gs_keyword(s, "false")) { into->kind = GV_BOOL; into->boolean = 0; return; }
+    if (gs_keyword(s, "null")) { into->kind = GV_NULL; return; }
+    if (s->ok && gs_number(s, into)) { into->kind = GV_NUM; return; }
+    s->ok = 0;                                                  /* an unquoted string, or "Expected value" */
+}
+
+/* LazilyParsedNumber.intValue: Integer.parseInt, else (int) Long.parseLong, else new BigDecimal(text).intValue() -
+ * in every case the integer part, truncated toward zero, kept to its low 32 bits */
+static int32_t gs_int_value(const char *t, size_t len) {
+    const char *end = t + len, *q = t;
+    int neg = *q == '-';
+    q += neg;
+    const char *mant = q;
+    long nd = 0, int_digits = -1;
+    for (; q < end && *q != 'e' && *q != 'E'; q++) {
+        if (*q == '.') int_digits = nd;
+        else nd++;
+    }
+    if (int_digits < 0) int_digits = nd;
+    if (q < end) {                                              /* the exponent moves the decimal point */
+        long e = strtol(q + 1, NULL, 10);
+        if (e > 100000) e = 100000;
+        if (e < -100000) e = -100000;
+        int_digits += e;
+    }
+    uint32_t v = 0;
+    long i = 0;
+    for (const char *d = mant; d < end && *d != 'e' && *d != 'E' && i < int_digits; d++) {
+        if (*d == '.') continue;
+        v = v * 10u + (uint32_t)(*d - '0');
+        i++;
+    }
+    /* trailing zeros of a positive exponent; 10^32 = 0 modulo 2^32, so more than 32 of them change nothing */
+    for (long z = 0; i < int_digits && z < 40; i++, z++) v *= 10u;
+    if (i < int_digits) v = 0;
+    return (int32_t)(neg ? 0u - v : v);
+}
+
+static int ascii_ieq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return *a == *b;
+}
+
+/* the JsonUtils getters on one member: a missing key keeps the default; a present key of the wrong kind throws,
+ * which ends the deserializer (Serializer.deserialize catches it and keeps what it read so far) */
+typedef struct { GsonScan *s; int failed; } JReader;
+
+static const GsonMember *jr_field(JReader *r, const char *key) {
     if (r->failed) return NULL;
-    return json_get(r->o, key);
+    for (int i = 0; i < r->s->n; i++) if (!strcmp(r->s->m[i].name, key)) return &r->s->m[i];
+    return NULL;
 }
+/* JsonUtils.getFloat: a JSON number, Float.parseFloat of its text (strtof stops where the number does) */
 static void rd_float(JReader *r, const char *key, float *v) {
-    const JVal *j = jr_field(r, key);
+    const GsonMember *j = jr_field(r, key);
     if (!j) return;
-    if (j->type == J_NUM) *v = (float)j->num;
-    else if (j->type == J_STR) { char *e; double d = strtod(j->str, &e); if (*e || e == j->str) r->failed = 1; else *v = (float)d; }
+    if (j->kind == GV_NUM) *v = strtof(j->num, NULL);
     else r->failed = 1;
 }
+/* JsonUtils.getInt: a JSON number, LazilyParsedNumber.intValue */
 static void rd_int(JReader *r, const char *key, int *v) {
-    const JVal *j = jr_field(r, key);
+    const GsonMember *j = jr_field(r, key);
     if (!j) return;
-    if (j->type == J_NUM) *v = jd2i(j->num);
-    else if (j->type == J_STR) { char *e; long d = strtol(j->str, &e, 10); if (*e || e == j->str) r->failed = 1; else *v = (int)d; }
+    if (j->kind == GV_NUM) *v = gs_int_value(j->num, j->num_len);
     else r->failed = 1;
 }
+/* JsonUtils.getBoolean: any primitive; JsonPrimitive.getAsBoolean is the boolean itself, else
+ * Boolean.parseBoolean(getAsString()) - "true" in any case for a string, false for a number */
 static void rd_bool(JReader *r, const char *key, int *v) {
-    const JVal *j = jr_field(r, key);
+    const GsonMember *j = jr_field(r, key);
     if (!j) return;
-    if (j->type == J_BOOL) *v = j->boolean != 0;
-    else if (j->type == J_STR) *v = strcmp(j->str, "true") == 0;
+    if (j->kind == GV_BOOL) *v = j->boolean;
+    else if (j->kind == GV_STR) *v = j->str_len == 4 && ascii_ieq(j->str, "true");
+    else if (j->kind == GV_NUM) *v = 0;
     else r->failed = 1;
 }
 
 int gen_settings_parse(GenSettings *s, const char *json) {
     gen_settings_defaults(s);
     if (!json || !*json) return 0;
-    JVal *root = json_parse(json);
-    if (!root || root->type != J_OBJ) { json_free(root); return 0; }
-    JReader r = {root, 0};
+    GsonScan scan = {json, 1, NULL, 0, 0};
+    /* TreeTypeAdapter -> Serializer.deserialize: getAsJsonObject throws for anything but an object */
+    if (gs_peek(&scan) != '{' || !scan.ok) return 0;
+    gs_object(&scan, 1, 0);
+    if (!scan.ok) { free(scan.m); return 0; }
+    JReader r = {&scan, 0};
     rd_float(&r, "coordinateScale", &s->coordinateScale);
     rd_float(&r, "heightScale", &s->heightScale);
     rd_float(&r, "lowerLimitScale", &s->lowerLimitScale);
@@ -133,7 +364,7 @@ int gen_settings_parse(GenSettings *s, const char *json) {
     rd_int(&r, "lapisCount", &s->lapisCount);
     rd_int(&r, "lapisCenterHeight", &s->lapisCenterHeight);
     rd_int(&r, "lapisSpread", &s->lapisSpread);
-    json_free(root);
+    free(scan.m);
     return 1;
 }
 

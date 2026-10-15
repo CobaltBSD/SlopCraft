@@ -12,6 +12,7 @@
 #else
 #  include <sys/types.h>
 #  include <sys/socket.h>
+#  include <sys/ioctl.h>
 #  include <sys/select.h>
 #  include <sys/time.h>
 #  include <netinet/in.h>
@@ -205,6 +206,17 @@ int net_sock_recv(NetSocket s, uint8_t *p, size_t n) {
 
 int net_sock_wait_readable(NetSocket s, int timeout_ms) { return wait_fd(RAW(s), 0, timeout_ms); }
 
+int net_sock_pending(NetSocket s) {
+#ifdef _WIN32
+    u_long n = 0;
+    if (ioctlsocket(RAW(s), FIONREAD, &n) != 0) return -1;
+#else
+    int n = 0;
+    if (ioctl(RAW(s), FIONREAD, &n) != 0) return -1;
+#endif
+    return (int)n;
+}
+
 /* InetAddress.getHostAddress of an address as Java holds it: an IPv4-mapped IPv6 address (what a dual-stack socket
  * reports for an IPv4 peer) is an Inet4Address, dotted quad; any other IPv6 address is Inet6Address's
  * numericToTextFormat - eight groups of lower-case hex without leading zeros and without "::" compression - with
@@ -375,6 +387,16 @@ int net_sock_peer_port(NetSocket s) {
     char tmp[80];
     int port = 0;
     if (getpeername(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
+    java_host_address((struct sockaddr *)&a, tmp, sizeof tmp, &port);
+    return port;
+}
+
+int net_sock_local_port(NetSocket s) {
+    struct sockaddr_storage a;
+    socklen_t al = sizeof a;
+    char tmp[80];
+    int port = 0;
+    if (getsockname(RAW(s), (struct sockaddr *)&a, &al) != 0) return 0;
     java_host_address((struct sockaddr *)&a, tmp, sizeof tmp, &port);
     return port;
 }

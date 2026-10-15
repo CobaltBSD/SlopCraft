@@ -11,13 +11,10 @@
  * Tile entity state lives as NBT in the chunk (tileentity.c / crafting.c tile_items_load / tile_items_save),
  * so TileEntityDispenser is 9 stacks loaded and saved around each dispense.
  *
- * Known divergences (all noted at the call sites):
- *   - EntityItem's constructor uses Math.random() in vanilla but world.rand here (entity.c), so the world RNG
- *     stream after a default dispense differs from vanilla even though the resulting velocity distribution does not.
- *   - TileEntityHopper.getInventoryAtPosition's entity part (chest / hopper minecarts) is not covered, exactly
- *     like the hopper implementation in tile_tick.c.
- *   - World events 1004 (firework shoot), 1018 (blaze / fire charge shoot), 2000 (dispense smoke) and
- *     2005 (bone meal) are emitted but game.c's playEvent hook does not render them yet. */
+ * A behaviour that falls back on a fresh BehaviorDefaultDispenseItem's dispense (a boat or a full bucket that cannot
+ * be placed, a minecart without a rail, an empty bucket's filled one with no free slot) plays that one's sound and
+ * smoke as well as its own, as vanilla does. The dropper's inventories are TileEntityHopper's (tile_tick.c
+ * tile_dropper_insert): block inventories, a beacon's payment slot, chest and hopper minecarts. */
 #include "blocks_internal.h"
 #include "dispense.h"
 #include "crafting.h"
@@ -25,6 +22,7 @@
 #include "events.h"
 #include <stdlib.h>
 #include <math.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ externs implemented elsewhere */
 Nbt *tile_get(World *w, int x, int y, int z);                       /* tileentity.c */
@@ -45,6 +43,9 @@ void    thrown_set_item(Entity *p, ItemStack st);
 Entity *boat_create(World *w, double x, double y, double z, int type);
 Entity *firework_create(World *w, double x, double y, double z, const ItemStack *st);
 Nbt    *nbt_clone(const Nbt *t);
+void    nbt_remove(Nbt *c, const char *name);                       /* entity.c */
+void    entity_after_spawn_init(Entity *e);                         /* EntityLiving.onInitialSpawn */
+void    living_play_living_sound(Entity *e);
 
 /* Items.* / Blocks.* ids used by the registry */
 enum {
@@ -134,8 +135,11 @@ static int g_dispenser_rng_ready;
 
 void dispense_seed_rng(int64_t seed) { jr_seed(&g_dispenser_rng, seed); g_dispenser_rng_ready = 1; }
 
+/* TileEntityDispenser.RNG is a static new Random(): seeded once, from the clock (seedUniquifier ^ System.nanoTime), so
+ * the slot choices differ from one session to the next */
 static JRandom *dispenser_rng(void) {
-    if (!g_dispenser_rng_ready) dispense_seed_rng(0x2545F4914F6CDD1DLL);
+    if (!g_dispenser_rng_ready)
+        dispense_seed_rng((int64_t)time(NULL) * 1000000007LL ^ (int64_t)clock() ^ INT64_C(8682522807148012));
     return &g_dispenser_rng;
 }
 
@@ -170,160 +174,7 @@ static void tile_dirty(World *w, int x, int y, int z) {
     if (BS_ID(s) != 0) world_update_comparator_output(w, x, y, z, bs_block(s));
 }
 
-/* ------------------------------------------------------------------ inventories for the dropper
- * TileEntityHopper.getInventoryAtPosition / putStackInInventoryAllSlots, block part only (the chest /
- * hopper minecart part of getInventoryAtPosition is not ported, like tile_tick.c's hopper). */
-enum { IK_NONE, IK_CHEST, IK_FURNACE, IK_DISPENSER, IK_HOPPER, IK_BREWING, IK_SHULKER };
-
-typedef struct {
-    int kind, ntile, per, size, dirty;
-    int pos[2][3];
-    ItemStack slots[54];
-} Inv;
-
-static int inv_kind_of_block(int id) {
-    switch (id) {
-    case ID_CHEST: case ID_TRAPPED_CHEST: return IK_CHEST;
-    case ID_FURNACE: case ID_LIT_FURNACE: return IK_FURNACE;
-    case ID_DISPENSER_: case ID_DROPPER_: return IK_DISPENSER;
-    case ID_HOPPER: return IK_HOPPER;
-    case ID_BREWING_STAND_: return IK_BREWING;
-    default: return id >= ID_WHITE_SHULKER_BOX && id <= ID_BLACK_SHULKER_BOX ? IK_SHULKER : IK_NONE;
-    }
-}
-
-static void inv_add_tile(World *w, Inv *inv, int x, int y, int z) {
-    int k = inv->ntile++;
-    inv->pos[k][0] = x; inv->pos[k][1] = y; inv->pos[k][2] = z;
-    tile_fill_loot(w, x, y, z, NULL);   /* getStackInSlot -> fillWithLoot(null) */
-    ItemStack tmp[27] = {{0}};
-    tile_items_load(tile_get_or_create(w, x, y, z), tmp, inv->per);
-    for (int i = 0; i < inv->per; i++) inv->slots[k * inv->per + i] = tmp[i];
-}
-
-static int inv_open(World *w, int x, int y, int z, Inv *inv) {
-    memset(inv, 0, sizeof *inv);
-    if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
-    int id = BS_ID(world_get_state(w, x, y, z));
-    inv->kind = inv_kind_of_block(id);
-    switch (inv->kind) {
-    case IK_NONE: return 0;
-    case IK_CHEST: {
-        inv->per = 27;
-        static const int DIRS[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};   /* north, east, south, west */
-        int other = -1;
-        for (int i = 0; i < 4; i++)
-            if (BS_ID(world_get_state(w, x + DIRS[i][0], y, z + DIRS[i][1])) == id) { other = i; break; }
-        if (other == 3 || other == 0) {
-            inv_add_tile(w, inv, x + DIRS[other][0], y, z + DIRS[other][1]);
-            inv_add_tile(w, inv, x, y, z);
-        } else {
-            inv_add_tile(w, inv, x, y, z);
-            if (other >= 0) inv_add_tile(w, inv, x + DIRS[other][0], y, z + DIRS[other][1]);
-        }
-        break;
-    }
-    case IK_FURNACE: inv->per = 3; inv_add_tile(w, inv, x, y, z); break;
-    case IK_DISPENSER: inv->per = 9; inv_add_tile(w, inv, x, y, z); break;
-    case IK_HOPPER: inv->per = 5; inv_add_tile(w, inv, x, y, z); break;
-    case IK_BREWING: inv->per = 5; inv_add_tile(w, inv, x, y, z); break;
-    case IK_SHULKER: inv->per = 27; inv_add_tile(w, inv, x, y, z); break;
-    }
-    inv->size = inv->per * inv->ntile;
-    return 1;
-}
-
-static void inv_close(World *w, Inv *inv) {
-    for (int k = 0; k < inv->ntile; k++) {
-        int x = inv->pos[k][0], y = inv->pos[k][1], z = inv->pos[k][2];
-        Nbt *t = tile_get(w, x, y, z);
-        if (t && inv->dirty) {
-            tile_items_save(w, t, inv->slots + k * inv->per, inv->per);
-            tile_dirty(w, x, y, z);
-        }
-    }
-    for (int i = 0; i < inv->size; i++) stack_free(&inv->slots[i]);
-    inv->size = 0;
-}
-
-static int inv_is_sided(const Inv *inv) { return inv->kind == IK_FURNACE || inv->kind == IK_BREWING || inv->kind == IK_SHULKER; }
-
-/* ISidedInventory.getSlotsForFace */
-static int inv_slots_for_face(const Inv *inv, Facing f, int *out) {
-    switch (inv->kind) {
-    case IK_FURNACE:
-        if (f == FACE_DOWN) { out[0] = 2; out[1] = 1; return 2; }
-        out[0] = f == FACE_UP ? 0 : 1;
-        return 1;
-    case IK_BREWING:
-        if (f == FACE_UP) { out[0] = 3; return 1; }
-        if (f == FACE_DOWN) { for (int i = 0; i < 4; i++) out[i] = i; return 4; }
-        out[0] = 0; out[1] = 1; out[2] = 2; out[3] = 4;
-        return 4;
-    default:
-        for (int i = 0; i < inv->size; i++) out[i] = i;
-        return inv->size;
-    }
-}
-
-static int inv_item_valid(const Inv *inv, int n, const ItemStack *s) {
-    switch (inv->kind) {
-    case IK_FURNACE:
-        if (n == 2) return 0;
-        if (n != 1) return 1;
-        return furnace_is_fuel(s) || (s->id == I_BUCKET && (stack_empty(&inv->slots[1]) || inv->slots[1].id != I_BUCKET));
-    case IK_BREWING:
-        if (n == 3) return potion_helper_is_reagent(s);
-        if (n == 4) return s->id == 377;   /* blaze powder */
-        return (s->id == 373 || s->id == I_SPLASH_POTION || s->id == I_LINGERING_POTION || s->id == 374) &&
-               stack_empty(&inv->slots[n]);
-    default: return 1;
-    }
-}
-
-static int inv_can_insert(const Inv *inv, const ItemStack *s, int n, int side) {
-    if (!inv_item_valid(inv, n, s)) return 0;
-    if (inv->kind == IK_SHULKER && side >= 0) return !(s->id >= ID_WHITE_SHULKER_BOX && s->id <= ID_BLACK_SHULKER_BOX);
-    return 1;
-}
-
-static int can_combine(const ItemStack *a, const ItemStack *b) {   /* TileEntityHopper.canCombine */
-    if (a->id != b->id || a->damage != b->damage) return 0;
-    if (a->count > stack_max_size(a)) return 0;
-    return stack_tags_equal(a, b);
-}
-
-/* TileEntityHopper.insertStack (source is always a TileEntityDispenser here, so the hopper cooldown path
- * of vanilla's insertStack does not apply: droppers never feed the hopper cooldown). Consumes / returns s. */
-static ItemStack inv_insert(Inv *dest, ItemStack s, int n, int side) {
-    ItemStack *cur = &dest->slots[n];
-    if (!inv_can_insert(dest, &s, n, side)) return s;
-    if (stack_empty(cur)) {
-        *cur = s;
-        memset(&s, 0, sizeof s);
-        dest->dirty = 1;
-    } else if (can_combine(cur, &s)) {
-        int room = stack_max_size(&s) - cur->count;
-        int k = s.count < room ? s.count : room;
-        s.count -= k;
-        cur->count += k;
-        if (k > 0) dest->dirty = 1;
-    }
-    if (s.count <= 0) st_clear(&s);
-    return s;
-}
-
-/* TileEntityHopper.putStackInInventoryAllSlots */
-static ItemStack inv_put_all(Inv *dest, ItemStack s, int side) {
-    if (inv_is_sided(dest) && side >= 0) {
-        int slots[54];
-        int n = inv_slots_for_face(dest, (Facing)side, slots);
-        for (int i = 0; i < n && !stack_empty(&s); i++) s = inv_insert(dest, s, slots[i], side);
-    } else {
-        for (int i = 0; i < dest->size && !stack_empty(&s); i++) s = inv_insert(dest, s, i, side);
-    }
-    return s;
-}
+int tile_dropper_insert(World *w, int x, int y, int z, int side, const ItemStack *one);   /* tile_tick.c */
 
 /* ------------------------------------------------------------------ BehaviorDefaultDispenseItem */
 /* BehaviorDefaultDispenseItem.doDispense (the EntityItem constructor draws from Math.random, not world.rand) */
@@ -353,6 +204,15 @@ static void default_dispense_stack(const Src *s, ItemStack *st) {
     double px, py, pz;
     dispense_position(s, &px, &py, &pz);
     do_dispense(s->w, st_split(st, 1), 6, s->facing, px, py, pz);
+}
+
+static int dispense_particle_data(Facing f) { return FACE_DX[f] + 1 + (FACE_DZ[f] + 1) * 3; }
+
+/* a behaviour's own BehaviorDefaultDispenseItem field: its dispense() is dispenseStack, then the sound and the smoke */
+static void nested_default_dispense(const Src *s, ItemStack *st) {
+    default_dispense_stack(s, st);
+    world_play_event(s->w, NULL, EV_DISPENSE, s->x, s->y, s->z, 0);
+    world_play_event(s->w, NULL, EV_DISPENSE_SMOKE, s->x, s->y, s->z, dispense_particle_data(s->facing));
 }
 
 /* ------------------------------------------------------------------ BehaviorProjectileDispense */
@@ -385,6 +245,18 @@ static Nbt *double_list(const char *name, double a, double b, double c) {
     return l;
 }
 
+/* NBTTagCompound.merge: every tag of src replaces the same-named one of dst, except that two compounds merge */
+static void dispense_nbt_merge(Nbt *dst, const Nbt *src) {
+    for (int i = 0; i < src->count; i++) {
+        const Nbt *c = src->children[i];
+        if (!c->name) continue;
+        Nbt *dd = nbt_get(dst, c->name);
+        if (c->type == TAG_COMPOUND && dd && dd->type == TAG_COMPOUND) { dispense_nbt_merge(dd, c); continue; }
+        if (dd) nbt_remove(dst, c->name);
+        nbt_add(dst, nbt_clone(c));
+    }
+}
+
 /* BlockRailBase.isRailBlock / BlockRailBase.EnumRailDirection.isAscending */
 static int is_rail_state(BState s) {
     int id = BS_ID(s);
@@ -405,6 +277,14 @@ enum {
 
 static int is_armor_item(int id) {
     const Item *it = item_by_id(id);
+    if (it && it->mod_handle > 0) {
+        /* a mod's ItemArmor: its constructor registers ItemArmor.DISPENSER_BEHAVIOR for it, as vanilla's do */
+        ItemStack st = stack_make(id, 1, 0);
+        int fl = 0;
+        int armor = stack_mod_equip_slot(&st, &fl) >= 0 && (fl & 1);
+        stack_free(&st);
+        return armor;
+    }
     return it && it->kind == ITEM_ARMOR;
 }
 
@@ -442,6 +322,10 @@ static int dispense_behavior_of(int id) {
 static int slot_for_item(const ItemStack *st) {
     if (st->id == ID_PUMPKIN || st->id == I_SKULL) return EQ_HEAD;
     const Item *it = item_by_id(st->id);
+    if (it && it->mod_handle > 0) {                     /* Forge: Item.getEquipmentSlot first */
+        int ms = stack_mod_equip_slot(st, NULL);
+        if (ms >= 0) return ms;
+    }
     if (it && it->kind == ITEM_ARMOR) return EQ_FEET + it->armor_slot;
     if (st->id == I_ELYTRA) return EQ_CHEST;
     if (st->id == I_SHIELD) return EQ_OFFHAND;
@@ -489,15 +373,17 @@ static void dispense_boat(const Src *s, ItemStack *st) {
     double dy;
     if (m == &MAT_WATER) dy = 1.0;
     else if (m == &MAT_AIR && blk_material(world_get_state(w, ox, oy - 1, oz)) == &MAT_WATER) dy = 0.0;
-    else { default_dispense_stack(s, st); return; }
+    else { nested_default_dispense(s, st); return; }
     int type = st->id == I_BOAT_OAK ? 0 : st->id - I_BOAT_SPRUCE + 1;
     Entity *b = boat_create(w, bx, by + dy, bz, type);
     if (!b) return;
-    b->rotationYaw = (float)(facing_horizontal_index(f) * 90);
+    b->rotationYaw = (float)((facing_horizontal_index(f) & 3) * 90);   /* EnumFacing.getHorizontalAngle */
     b->prevRotationYaw = b->rotationYaw;
     world_add_entity(w, b);
     st_shrink(st, 1);
 }
+
+double java_math_random(void);   /* entity.c: Math.random */
 
 /* ItemBucket.tryPlaceContainedLiquid(null, world, pos) */
 static int try_place_contained_liquid(World *w, int x, int y, int z, int block_id) {
@@ -510,9 +396,10 @@ static int try_place_contained_liquid(World *w, int x, int y, int z, int block_i
     if (w->dimension == -1 && block_id == ID_FLOWING_WATER) {   /* WorldProvider.doesWaterVaporize */
         world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, "block.fire.extinguish", SC_BLOCKS, 0.5f,
                          2.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.8f);
+        /* World.spawnParticle at Math.random offsets: a server world's shows nothing, and World.rand is not drawn */
         for (int i = 0; i < 8; i++)
-            world_spawn_particle(w, PT_SMOKE_LARGE, (double)x + jr_next_double(&w->rand), (double)y + jr_next_double(&w->rand),
-                                 (double)z + jr_next_double(&w->rand), 0, 0, 0, 0);
+            world_spawn_particle(w, PT_SMOKE_LARGE, (double)x + java_math_random(), (double)y + java_math_random(),
+                                 (double)z + java_math_random(), 0, 0, 0, 0);
         return 1;
     }
     if ((not_solid || replaceable) && !m->liquid) world_destroy_block(w, x, y, z, 1);
@@ -520,6 +407,19 @@ static int try_place_contained_liquid(World *w, int x, int y, int z, int block_i
                      block_id == ID_FLOWING_LAVA ? "item.bucket.empty_lava" : "item.bucket.empty", SC_BLOCKS, 1.0f, 1.0f);
     world_set_state(w, x, y, z, block_by_id(block_id)->default_state, SET_NOTIFY_NEIGHBORS | SET_SEND_TO_CLIENT | SET_NO_OBSERVERS);
     return 1;
+}
+
+/* Entity.preventEntitySpawning, which World.checkNoEntityCollision asks: every EntityLivingBase (players and
+ * spectators too) but a marker armour stand, boats, minecarts, primed TNT, falling blocks and end crystals - not
+ * items, XP orbs, arrows or other projectiles, or hanging entities */
+static int prevents_spawning(Entity *e, void *ctx) {
+    (void)ctx;
+    switch (e->kind) {
+    case ENT_PLAYER: case ENT_TNT: case ENT_FALLING_BLOCK: case ENT_VEHICLE: return 1;
+    case ENT_OTHER: return entity_is_type(e, "armor_stand") ? e->prevent_spawning : 1;
+    case ENT_MISC: return entity_is_type(e, "ender_crystal");
+    default: return 0;
+    }
 }
 
 /* BehaviorDispenseShulkerBox */
@@ -534,7 +434,8 @@ static int dispense_shulker_box(const Src *s, ItemStack *st) {
     BState def = b->default_state;
     if (b->cls->collision_box(b, def, w, ox, oy, oz, &box)) {
         AABB at = aabb(box.minX + ox, box.minY + oy, box.minZ + oz, box.maxX + ox, box.maxY + oy, box.maxZ + oz);
-        if (world_count_entities_in_aabb(w, at, 0) > 0) return 0;
+        Entity *found[4];
+        if (world_entities_in_aabb(w, NULL, at, prevents_spawning, NULL, found, 4) > 0) return 0;
     }
     if (!blk_material(world_get_state(w, ox, oy, oz))->replaceable) return 0;
     if (!b->cls->can_place_on_side(b, w, ox, oy, oz, FACE_DOWN)) return 0;
@@ -603,6 +504,40 @@ static int dispense_flint_and_steel(const Src *s, ItemStack *st) {
     return 0;
 }
 
+/* The spawn egg behaviour: ItemMonsterPlacer.spawnCreature(world, getNamedIdFrom(stack), x, y, z) makes only an id
+ * that has an egg (EntityList.ENTITY_EGGS) and is an EntityLiving - set at x/y/z with a random yaw from World.rand
+ * (head and body too), onInitialSpawn, spawned, its living sound played; then a named stack names it
+ * (setCustomNameTag) and applyItemEntityDataToEntity merges the stack's EntityTag over the entity's own NBT and
+ * reads it back, keeping its UUID (no player: the ignoreItemEntityData entities, which have no eggs, never get
+ * here). */
+static void dispense_spawn_egg(World *w, const ItemStack *st, double x, double y, double z) {
+    const Nbt *et = st->tag ? nbt_get(st->tag, "EntityTag") : NULL;
+    const Nbt *idt = et && et->type == TAG_COMPOUND ? nbt_get(et, "id") : NULL;
+    const char *name = idt && idt->type == TAG_STRING && idt->str && idt->str[0] ? idt->str : NULL;
+    const EntityType *t = name ? entity_type_by_name(name) : NULL;
+    if (!t || (t->flags & ETF_UNKNOWN) || !(t->flags & ETF_LIVING) || !(t->egg_primary || t->egg_secondary) || !t->vt) return;
+    Entity *e = entity_create(w, t);
+    if (!e) return;
+    float yaw = wrap_degrees(jr_next_float(&w->rand) * 360.0f);
+    entity_set_location_and_angles(e, x, y, z, yaw, 0.0f);
+    if (e->lv) { e->rotationYawHead = yaw; e->renderYawOffset = yaw; }
+    entity_after_spawn_init(e);
+    world_add_entity(w, e);
+    if (e->lv) living_play_living_sound(e);
+    const char *display = stack_display_name(st);
+    if (display) { free(e->custom_name); e->custom_name = xstrdup(display); }
+    if (et->count > 1) {
+        Nbt *cur = entity_to_nbt(e, NULL);
+        if (!cur) return;
+        dispense_nbt_merge(cur, et);
+        nbt_set_string(cur, "id", e->type->name);
+        nbt_remove(cur, "Passengers");
+        Entity *ne = entity_create_from_nbt(w, cur, 1);
+        nbt_free(cur);
+        if (ne) e->isDead = 1;   /* the entity read back from the merged data replaces it */
+    }
+}
+
 /* ------------------------------------------------------------------ dispenseStack dispatch
  * Returns the world event id for playDispenseSound (1000 / 1001 / 1002 / 1004 / 1018). */
 static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
@@ -653,26 +588,7 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
         double ex = src_x(s) + (double)FACE_DX[f];
         double ey = (double)((float)(s->y + FACE_DY[f]) + 0.2f);
         double ez = src_z(s) + (double)FACE_DZ[f];
-        const Nbt *et = st->tag ? nbt_get(st->tag, "EntityTag") : NULL;
-        const char *name = et ? nbt_string(et, "id", NULL) : NULL;
-        const char *display = stack_display_name(st);
-        if (name) {
-            Nbt *tag = NULL;
-            if ((et && et->count > 1) || display) {
-                tag = nbt_new(TAG_COMPOUND, NULL);
-                for (int i = 0; et && i < et->count; i++) {
-                    const char *cn = et->children[i]->name;
-                    if (!cn || !strcmp(cn, "id")) continue;
-                    nbt_add(tag, nbt_clone(et->children[i]));
-                }
-                if (display) nbt_set_string(tag, "CustomName", display);
-                /* keep the world RNG draw ItemMonsterPlacer.spawnCreature makes for the random yaw */
-                float yaw = wrap_degrees(jr_next_float(&w->rand) * 360.0f);
-                nbt_add(tag, float_list("Rotation", yaw, 0.0f));
-            }
-            entity_summon_nbt(w, name, ex, ey, ez, tag);
-            if (tag) nbt_free(tag);
-        }
+        dispense_spawn_egg(w, st, ex, ey, ez);
         st_shrink(st, 1);
         return EV_DISPENSE;
     }
@@ -694,7 +610,7 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
         double az = jr_next_gaussian(&w->rand) * 0.05 + (double)FACE_DZ[f];
         /* EntitySmallFireball(world, x, y, z, accel) has no shooter and no gaussian spread, unlike
          * fireball_create(); build it from NBT so the acceleration is exactly accel / |accel| * 0.1 */
-        double d = sqrt(ax * ax + ay * ay + az * az);
+        double d = (double)(float)sqrt(ax * ax + ay * ay + az * az);   /* MathHelper.sqrt is a float */
         if (d > 0.0) {
             Nbt *tag = nbt_new(TAG_COMPOUND, NULL);
             nbt_add(tag, double_list("power", ax / d * 0.1, ay / d * 0.1, az / d * 0.1));
@@ -715,7 +631,7 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
             *st = stack_make(I_BUCKET, 1, 0);
             return EV_DISPENSE;
         }
-        default_dispense_stack(s, st);
+        nested_default_dispense(s, st);
         return EV_DISPENSE;
     }
     case B_EMPTY_BUCKET: {
@@ -778,7 +694,7 @@ static int dispense_stack(const Src *s, ItemStack *st, int behavior) {
             BState below = world_get_state(w, ox, oy - 1, oz);
             dy = (f == FACE_DOWN || !rail_ascends(below)) ? -0.9 : -0.4;
         } else {
-            default_dispense_stack(s, st);
+            nested_default_dispense(s, st);
             return EV_DISPENSE;
         }
         static const char *const CARTS[] = {"minecart", "chest_minecart", "furnace_minecart", "tnt_minecart",
@@ -823,7 +739,7 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
      * so keep it in place (TileEntityDispenser.addItemStack must see slot n as occupied). */
     Src s = {w, x, y, z, state, (Facing)bs_get(state, &PROP_FACING)};
     ItemStack *cur = &slots[n];
-    int particle_data = FACE_DX[s.facing] + 1 + (FACE_DZ[s.facing] + 1) * 3;
+    int particle_data = dispense_particle_data(s.facing);
 
     if (dropper) {
         /* BlockDropper.dispense: push one item into the facing inventory, else the drop behaviour.
@@ -831,7 +747,6 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
         if (stack_empty(cur)) { for (int i = 0; i < 9; i++) stack_free(&slots[i]); return; }
         int ox, oy, oz;
         src_offset(&s, &ox, &oy, &oz);
-        Inv dest;
         int side = (int)FACE_OPPOSITE[s.facing];
         if (g_mods_tile_item_slots_hook && g_mods_tile_item_insert_hook && g_mods_tile_item_slots_hook(w, ox, oy, oz, side) >= 0) {
             /* VanillaInventoryCodeHooks.dropperInsertHook, before vanilla's own: a tile entity with an item handler on
@@ -843,17 +758,22 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
             g_mods_tile_item_insert_hook(w, ox, oy, oz, side, &one, 0);
             if (stack_empty(&one)) st_shrink(cur, 1);
             stack_free(&one);
-        } else if (!inv_open(w, ox, oy, oz, &dest)) {
-            default_dispense_stack(&s, cur);
-            world_play_event(w, NULL, EV_DISPENSE, x, y, z, 0);
-            world_play_event(w, NULL, EV_DISPENSE_SMOKE, x, y, z, particle_data);
         } else {
+            /* the dispenser's own slots go to NBT first: a comparator the target's markDirty reaches may read them */
+            tile_items_save(w, t, slots, 9);
             ItemStack one = stack_copy(cur);
             one.count = 1;
-            ItemStack rest = inv_put_all(&dest, one, (int)FACE_OPPOSITE[s.facing]);
-            if (stack_empty(&rest)) st_shrink(cur, 1);
-            stack_free(&rest);
-            inv_close(w, &dest);
+            int r = tile_dropper_insert(w, ox, oy, oz, side, &one);
+            stack_free(&one);
+            if (r < 0) {
+                default_dispense_stack(&s, cur);
+                world_play_event(w, NULL, EV_DISPENSE, x, y, z, 0);
+                world_play_event(w, NULL, EV_DISPENSE_SMOKE, x, y, z, particle_data);
+            } else if (r > 0) {
+                st_shrink(cur, 1);
+            }
+            t = tile_get(w, x, y, z);
+            if (!t) { for (int i = 0; i < 9; i++) stack_free(&slots[i]); return; }
         }
     } else {
         int ev = dispense_stack(&s, cur, dispense_behavior_of(cur->id));
@@ -861,7 +781,7 @@ void block_dispense(World *w, int x, int y, int z, int dropper) {
             int fill = -ev;
             if (dispenser_add_item(slots, 9, stack_make(fill, 1, 0)) < 0) {
                 ItemStack copy = stack_make(fill, 1, 0);
-                default_dispense_stack(&s, &copy);
+                nested_default_dispense(&s, &copy);
                 stack_free(&copy);
             }
             ev = EV_DISPENSE;

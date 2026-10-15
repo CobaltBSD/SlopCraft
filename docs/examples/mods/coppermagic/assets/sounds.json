@@ -1,0 +1,7 @@
+{
+    "zap": {
+        "category": "player",
+        "subtitle": "subtitles.coppermagic.zap",
+        "sounds": [ { "name": "coppermagic:zap", "volume": 0.8 } ]
+    }
+}

@@ -6,6 +6,7 @@
  * lives in a small position-keyed table here and is stepped once per elapsed world tick exactly like the Java
  * update() methods, then interpolated with the partial tick. */
 #include "render_tile.h"
+#include "skins.h"
 #include "render_mobs.h"
 #include "render_world.h"
 #include "model_entity_tile.h"
@@ -17,6 +18,7 @@
 #include "util.h"
 #include "particles.h"
 #include "events.h"
+#include "ultrafps.h"   /* UltraFPS mode: render distances and detail */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -506,34 +508,8 @@ static void render_banner(World *w, int x, int y, int z, const Nbt *t, BState s,
 }
 
 /* ------------------------------------------------------------------ TileEntitySkullRenderer */
-static uint32_t hex_nibbles(const char *s, int64_t *most, int64_t *least) {
-    uint64_t v[2] = {0, 0};
-    int n = 0;
-    for (; *s && n < 32; s++) {
-        int c = (unsigned char)*s, x;
-        if (c >= '0' && c <= '9') x = c - '0';
-        else if (c >= 'a' && c <= 'f') x = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') x = c - 'A' + 10;
-        else continue;
-        v[n / 16] = v[n / 16] << 4 | (uint64_t)x;
-        n++;
-    }
-    *most = (int64_t)v[0];
-    *least = (int64_t)v[1];
-    return (uint32_t)n;
-}
-
-/* DefaultPlayerSkin.getDefaultSkin(EntityPlayer.getUUID(profile)): steve unless (uuid.hashCode() & 1) == 1 */
-static const char *skull_player_texture(const Nbt *owner) {
-    if (!owner || owner->type != TAG_COMPOUND) return "textures/entity/steve.png";
-    const char *id = nbt_string(owner, "Id", NULL);
-    if (!id) return "textures/entity/steve.png";   /* offline-name profile: getOfflineUUID needs MD5; steve */
-    int64_t most, least;
-    if (hex_nibbles(id, &most, &least) != 32) return "textures/entity/steve.png";
-    uint64_t hilo = (uint64_t)most ^ (uint64_t)least;
-    int32_t hash = (int32_t)(uint32_t)(hilo >> 32) ^ (int32_t)(uint32_t)hilo;
-    return (hash & 1) == 1 ? "textures/entity/alex.png" : "textures/entity/steve.png";
-}
+/* the owner profile's cached skin, else DefaultPlayerSkin for its UUID (skins.c) */
+static const char *skull_player_texture(const Nbt *owner) { return skins_for_owner(owner); }
 
 void render_tile_skull(float f, float f2, float f3, int facing, float f4, int n, const Nbt *owner, float f5) {
     Model *model = model_get("ModelSkeletonHead");
@@ -1322,6 +1298,7 @@ static int kind_matches_block(TeKind k, int id) {
 }
 
 void render_tile_entities(World *w, Player *viewer, float partial, const Frustum *fr) {
+    (void)fr;   /* the sections of renderInfos are already the frustum's */
     if (!w || !viewer) return;
     g_w = w;
     g_viewer = viewer;
@@ -1338,6 +1315,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
     g_rm.partial = partial;
     g_rm.overlay_active = 0;
     GLboolean was_lit = glIsEnabled(GL_LIGHTING);
+    rm_lightmap_begin();   /* still inside renderEntities' enableLightmap */
     glEnable(GL_TEXTURE_2D);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -1367,11 +1345,14 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
                 if (d2sq >= 65536.0) continue;
                 TeKind k = te_kind(nbt_string(t, "id", ""));
                 if (k == TE_NONE) continue;
-                int global = k == TE_BEACON || k == TE_END_GATEWAY;
-                if (d2sq >= (global ? 65536.0 : 4096.0)) continue;
-                if (k == TE_STRUCTURE) global = 1;   /* isGlobalRenderer: drawn whether or not its chunk is in view */
+                /* getMaxRenderDistanceSquared: 65536 for beacons and end gateways, 4096 for the rest */
+                if (d2sq >= (k == TE_BEACON || k == TE_END_GATEWAY ? 65536.0 : ultra_tile_distance_sq(4096.0))) continue;
+                /* (UltraFPS "Block Entities" shortens the 4096; ultra_tile_distance_sq is 4096 when it is off) */
+                /* isGlobalRenderer (beacons, structure blocks): RenderGlobal.setTileEntities, drawn wherever their
+                 * section was compiled; the others come from the compiled sections of renderInfos */
+                int global = k == TE_BEACON || k == TE_STRUCTURE;
+                if (!chunks_section_rendered(cx, y >> 4, cz, !global, 1)) continue;
                 float d = (float)((double)x - g_cam_x), d2 = (float)((double)y - g_cam_y), d3 = (float)((double)z - g_cam_z);
-                if (!global && !frustum_box_visible(fr, d - 1.0f, d2 - 1.0f, d3 - 1.0f, d + 2.0f, d2 + 2.0f, d3 + 2.0f)) continue;
                 BState s = world_get_state(w, x, y, z);
                 if (!kind_matches_block(k, BS_ID(s))) continue;
 
@@ -1432,7 +1413,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
             const Nbt *t = tile_find_nbt(w, x, y, z);
             if (!t) continue;
             double dx = (double)x + 0.5 - g_cam_x, dy = (double)y + 0.5 - g_cam_y, dz = (double)z + 0.5 - g_cam_z;
-            if (dx * dx + dy * dy + dz * dz >= 4096.0) continue;
+            if (dx * dx + dy * dy + dz * dz >= ultra_tile_distance_sq(4096.0)) continue;   /* UltraFPS: as above */
             float d = (float)((double)x - g_cam_x), d2 = (float)((double)y - g_cam_y), d3 = (float)((double)z - g_cam_z);
             rm_lighting(1);
             rm_set_light_packed(world_get_combined_light(w, x, y, z, 0));
@@ -1457,6 +1438,7 @@ void render_tile_entities(World *w, Player *viewer, float partial, const Frustum
     }
 
     rm_lighting(was_lit);
+    rm_lightmap_end();
     glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);
     glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);

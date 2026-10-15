@@ -25,6 +25,8 @@
 #include "blocks_internal.h"
 #include "platform.h"   /* plat_gl_proc for the vertex buffer entry points */
 #include "options.h"
+#include "ultrafps.h"   /* UltraFPS: builder threads, uploads per frame, biome blend, mesh copies */
+#include "render_gl.h"   /* UltraFPS: the GLSL terrain program and its vertex */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,7 @@
 #else
 #include <pthread.h>
 #include <unistd.h>
+#include <time.h>       /* clock_gettime(CLOCK_THREAD_CPUTIME_ID) for SC_MESHLOG */
 #endif
 
 /* ---- keep in sync with render_util.c / render_block.c ---- */
@@ -48,6 +51,7 @@ void   rmesh_free(RMesh *m);
 void   lightmap_sample(const uint8_t *rgb256, float sky, float blk, uint8_t out[3]);
 double render_now_seconds(void);
 int    blockrender_block(World *w, BState stored, int x, int y, int z, RMesh *out, float ox, float oy, float oz, int smooth);
+int    blockrender_block_hidden(World *w, BState stored, int x, int y, int z, BState *memo, int *memo_ok);
 void   blockrender_reset_cache(void);
 void   render_colors_set_biome_blend(int enabled);
 
@@ -82,6 +86,8 @@ typedef struct Section {
     uint8_t vbo_ok[LAYER_COUNT];       /* uploaded and current */
     uint64_t vis;          /* SetVisibility: bit (from * 6 + to) set when faces connect through the section */
     int frame;             /* last BFS frame that reached this section */
+    int walked;            /* the walk (g_walk_no) that put it in renderInfos */
+    int walk_idx;          /* and its place in renderInfos */
 } Section;
 
 /* ARB_vertex_buffer_object, resolved at run time. Without it every visible section re-specifies its vertex array
@@ -142,6 +148,10 @@ static void vbo_init(void) {
     p_buffer_sub_data = (PFNBufferSubData)plat_gl_proc("glBufferSubData");
     g_vbo_ok = p_gen_buffers && p_delete_buffers && p_bind_buffer && p_buffer_data && p_buffer_sub_data;
     log_info("chunks: vertex buffers %s", g_vbo_ok ? "enabled" : "unavailable, using client arrays");
+    /* UltraFPS (ultrafps.h): the region buffers hold 16-byte vertices drawn by a GLSL program where the GL has one
+     * (render_terrain_glsl.c). It reads the lightmap texture, so only on the multitexture path. Decided once: the
+     * buffers are in one format or the other for the whole session. */
+    if (g_vbo_ok && g_mt) tsh_init(g_ultrafps);
 }
 
 /* Uploads the lightmap texture if it changed: texel (s, t) = (sky, block), so a vertex's RVAttr {sky, blk} is
@@ -189,6 +199,41 @@ static void lightmap_enable(int on) {
         glLoadIdentity();
         glMatrixMode(GL_MODELVIEW);
     }
+    p_active_texture(SC_TEXTURE0);
+}
+
+/* EntityRenderer.enableLightmap / disableLightmap for what is drawn outside the terrain layers - entities, block
+ * entities, the hand - with OpenGlHelper.setLightmapTextureCoords per object. Lit models must take the lightmap
+ * after GL lighting, as vanilla's texture unit does: folding it into glColor instead puts it before the lighting
+ * sum is clamped, which leaves a face lit by both lights (the top of a mob, sum 1.37) brighter than vanilla wherever
+ * the lightmap is below 1. Only with multitexture; without it callers fold the colour in as before. */
+typedef void (APIENTRY *PFNMultiTexCoord2f)(GLenum, GLfloat, GLfloat);
+static PFNMultiTexCoord2f p_multi_tex_coord2f;
+
+int chunks_lightmap_tex(void) {
+    vbo_init();
+    if (!p_multi_tex_coord2f && g_mt)
+        p_multi_tex_coord2f = (PFNMultiTexCoord2f)plat_gl_proc("glMultiTexCoord2f");
+    return g_mt && p_multi_tex_coord2f != NULL;
+}
+
+void chunks_lightmap_bind(int on) {
+    if (!chunks_lightmap_tex()) return;
+    if (on) lightmap_tex_update();
+    lightmap_enable(on);
+}
+
+/* the unit-1 coordinates of a packed light value (sky << 20 | block << 4); the texture is stored (sky, block) */
+void chunks_lightmap_coords(int packed) {
+    if (!chunks_lightmap_tex()) return;
+    p_multi_tex_coord2f(SC_TEXTURE1, (float)((packed >> 16) & 0xFFFF), (float)(packed & 0xFFFF));
+}
+
+/* the unit-1 texture switched on or off without touching its matrix (RenderLivingBase.setScoreTeamColor) */
+void chunks_lightmap_texturing(int on) {
+    if (!chunks_lightmap_tex()) return;
+    p_active_texture(SC_TEXTURE1);
+    if (on) glEnable(GL_TEXTURE_2D); else glDisable(GL_TEXTURE_2D);
     p_active_texture(SC_TEXTURE0);
 }
 
@@ -288,8 +333,45 @@ static BuildJob *g_todo_head, *g_todo_tail;   /* game thread -> workers, nearest
 static BuildJob *g_done_head, *g_done_tail;   /* workers -> game thread */
 static int g_todo_count, g_running;
 static int g_workers, g_pool_quit, g_pool_ready;
+#ifdef _WIN32
+static HANDLE g_worker_handles[MAX_WORKERS];   /* for pool_drain's priority boost */
+static int g_low_priority;                    /* the batcher threads run below the game thread's priority */
+#endif
 static void pool_start(void);
 static void pool_drain(void);
+static void pool_cancel_queued(void);
+
+/* SC_MESHLOG=1: the CPU time the batcher threads spend in build_section, logged every 1000 sections - the measure
+ * the meshing optimisations in the manual's performance chapter are given in. Thread CPU time, not wall time, so
+ * that other work on the machine does not count. Windows only offers it at full resolution as a cycle count. */
+static int g_meshlog = -1;
+static uint64_t g_mesh_ticks, g_mesh_sections, g_mesh_quads;
+static uint64_t thread_cpu_ticks(void) {
+#ifdef _WIN32
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return c;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
+}
+static void meshlog_report(void) {
+    if (!g_mesh_sections) return;
+#ifdef _WIN32
+    log_info("chunks: %llu sections meshed, %.1f kcycles CPU each, %.1f quads each", (unsigned long long)g_mesh_sections,
+             (double)g_mesh_ticks / (double)g_mesh_sections / 1e3, (double)g_mesh_quads / (double)g_mesh_sections);
+#else
+    log_info("chunks: %llu sections meshed, %.1f us CPU each, %.1f quads each", (unsigned long long)g_mesh_sections,
+             (double)g_mesh_ticks / (double)g_mesh_sections / 1e3, (double)g_mesh_quads / (double)g_mesh_sections);
+#endif
+}
+static void meshlog_add(uint64_t ticks, int quads) {   /* under g_q_lock */
+    g_mesh_ticks += ticks;
+    g_mesh_quads += (uint64_t)quads;
+    if (++g_mesh_sections % 1000 == 0) meshlog_report();
+}
 
 #define COL_BUCKETS 4096
 
@@ -315,6 +397,7 @@ struct Column;
 typedef struct Walk { Section *s; struct Column *col; int cx, sy, cz; uint8_t dirs; int8_t from; } Walk;
 static Walk *g_walk;
 static int g_walk_cap, g_walk_n, g_frame_no;
+static int g_walk_no;          /* counts the walks: Section.walked == g_walk_no means "in the current renderInfos" */
 static int *g_list[LAYER_COUNT], g_list_cap[LAYER_COUNT], g_list_n[LAYER_COUNT];
 
 static uint32_t col_hash(int cx, int cz) { return ((uint32_t)cx * 0x9E3779B1u ^ (uint32_t)cz * 0x85EBCA77u) & (COL_BUCKETS - 1); }
@@ -355,6 +438,11 @@ typedef struct Region {
 static Region *g_rgns[RGN_BUCKETS];
 static GpuVertex *g_stage;
 static int g_stage_cap;
+static TerrainVertex16 *g_stage16;   /* UltraFPS: the same staged in the GLSL program's format */
+static int g_stage16_cap;
+
+/* the size of one vertex in the region buffers: GpuVertex, or TerrainVertex16 under the UltraFPS program */
+static size_t gv_size(void) { return tsh_active() ? sizeof(TerrainVertex16) : sizeof(GpuVertex); }
 
 static uint32_t rgn_hash(int rx, int rz) { return ((uint32_t)rx * 0x9E3779B1u ^ (uint32_t)rz * 0x85EBCA77u) & (RGN_BUCKETS - 1); }
 
@@ -427,9 +515,21 @@ static void arena_write(const Column *c, int sy, int l) {
     const Section *s = &c->sec[sy];
     const RMesh *m = &s->layer[l];
     int n = m->count;
-    if (n > g_stage_cap) { g_stage_cap = n + n / 2; g_stage = xrealloc(g_stage, sizeof(GpuVertex) * (size_t)g_stage_cap); }
     float dx = (float)((c->cx - (c->rgn->rx << REGION_SHIFT)) * 16), dy = (float)(sy * 16);
     float dz = (float)((c->cz - (c->rgn->rz << REGION_SHIFT)) * 16);
+    if (tsh_active()) {     /* UltraFPS: the 16-byte vertex (the program only runs with the lightmap texture) */
+        if (n > g_stage16_cap) { g_stage16_cap = n + n / 2; g_stage16 = xrealloc(g_stage16, sizeof(TerrainVertex16) * (size_t)g_stage16_cap); }
+        for (int i = 0; i < n; i++) {
+            const Vertex *v = &m->v[i];
+            const RVAttr *a = &m->a[i];
+            tsh_pack(&g_stage16[i], v->x + dx, v->y + dy, v->z + dz, v->u, v->v, &a->r, a->sky, a->blk);
+        }
+        p_buffer_sub_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(TerrainVertex16) * (size_t)s->arena_off[l]),
+                          (ptrdiff_t)(sizeof(TerrainVertex16) * (size_t)n), g_stage16);
+        g_uploads_frame++;
+        return;
+    }
+    if (n > g_stage_cap) { g_stage_cap = n + n / 2; g_stage = xrealloc(g_stage, sizeof(GpuVertex) * (size_t)g_stage_cap); }
     for (int i = 0; i < n; i++) {
         const Vertex *v = &m->v[i];
         const RVAttr *a = &m->a[i];
@@ -462,9 +562,9 @@ static void arena_repack(Region *r, int l, int extra) {
         GLuint nb;
         p_gen_buffers(1, &nb);
         p_bind_buffer(SC_ARRAY_BUFFER, nb);
-        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)cap), NULL, SC_STATIC_DRAW);
+        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(gv_size() * (size_t)cap), NULL, SC_STATIC_DRAW);
         p_bind_buffer(SC_COPY_READ_BUFFER, a->buf);
-        p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER, 0, 0, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)a->cap));
+        p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER, 0, 0, (ptrdiff_t)(gv_size() * (size_t)a->cap));
         p_bind_buffer(SC_COPY_READ_BUFFER, 0);
         p_delete_buffers(1, &a->buf);
         a->buf = nb;
@@ -473,11 +573,44 @@ static void arena_repack(Region *r, int l, int extra) {
         span_insert(a, old, cap - old);
         return;
     }
+    if (a->buf && p_copy_buffer_sub_data && !ultra_keep_mesh_copies()) {
+        /* UltraFPS with the mesh copies dropped (mesh_drop_cpu): there is nothing on the CPU to re-upload from, so
+         * the live sections are packed on the GPU instead, each copied from the old buffer to its new place */
+        GLuint nb;
+        p_gen_buffers(1, &nb);
+        p_bind_buffer(SC_ARRAY_BUFFER, nb);
+        p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)cap), NULL, SC_STATIC_DRAW);
+        p_bind_buffer(SC_COPY_READ_BUFFER, a->buf);
+        int at = 0;
+        for (int x = 0; x < REGION_COLS; x++)
+            for (int z = 0; z < REGION_COLS; z++) {
+                Column *c = col_find((r->rx << REGION_SHIFT) + x, (r->rz << REGION_SHIFT) + z);
+                if (!c || c->rgn != r) continue;
+                for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
+                    Section *s = &c->sec[sy];
+                    if (s->arena_cnt[l] == 0) continue;
+                    p_copy_buffer_sub_data(SC_COPY_READ_BUFFER, SC_ARRAY_BUFFER,
+                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)s->arena_off[l]),
+                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)at),
+                                           (ptrdiff_t)(sizeof(GpuVertex) * (size_t)s->arena_cnt[l]));
+                    s->arena_off[l] = at;
+                    at += s->arena_cnt[l];
+                }
+            }
+        p_bind_buffer(SC_COPY_READ_BUFFER, 0);
+        p_delete_buffers(1, &a->buf);
+        a->buf = nb;
+        a->cap = cap;
+        a->live = at;
+        a->nfree = 0;
+        span_insert(a, at, cap - at);
+        return;
+    }
     /* empty, or fragmented to less than half live: pack the live sections from the start */
     g_timing.repacks_cpu++;
     if (!a->buf) p_gen_buffers(1, &a->buf);
     p_bind_buffer(SC_ARRAY_BUFFER, a->buf);
-    p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(sizeof(GpuVertex) * (size_t)cap), NULL, SC_STATIC_DRAW);
+    p_buffer_data(SC_ARRAY_BUFFER, (ptrdiff_t)(gv_size() * (size_t)cap), NULL, SC_STATIC_DRAW);
     a->cap = cap;
     int at = 0;
     for (int x = 0; x < REGION_COLS; x++)
@@ -540,6 +673,20 @@ static void section_upload(Column *c, int sy, int l) {
     s->vbo_ok[l] = 1;
 }
 
+/* UltraFPS (mesh_copies off): once an opaque layer is in its region's vertex buffer, the CPU copy is only needed to
+ * re-upload it - which the lightmap texture path never does (the colours on the GPU are the unlit base colours) and
+ * arena_repack then does on the GPU. So the copy is freed and only its vertex count kept; the next rebuild of the
+ * section brings a new mesh as always. The translucent layer keeps its copy: its sort is redone on the CPU. */
+static void mesh_drop_cpu(Section *s, int l) {
+    if (ultra_keep_mesh_copies() || l == LAYER_TRANSLUCENT || !g_mt || !p_copy_buffer_sub_data || !s->vbo_ok[l]) return;
+    RMesh *m = &s->layer[l];
+    free(m->v);
+    free(m->a);
+    m->v = NULL;
+    m->a = NULL;
+    m->cap = 0;
+}
+
 static Column *col_get(int cx, int cz) {
     Column *c = col_find(cx, cz);
     if (c) return c;
@@ -590,7 +737,7 @@ const uint8_t *chunks_lightmap_table(void) { return g_lightmap; }
 static void apply_settings(const RenderSettings *s) {
     if (s) g_set = *s;
     g_leaves_fancy = g_set.fancy_graphics ? 1 : 0;
-    render_colors_set_biome_blend(g_set.biome_blend);
+    render_colors_set_biome_blend(g_set.biome_blend && UF_ON(biome_blend));   /* UltraFPS "Biome Blend" */
     blockrender_reset_cache();
 }
 
@@ -612,10 +759,15 @@ void chunks_init(World *w, const RenderSettings *s) {
     apply_settings(s);
 }
 
+static void light_set_clear(void);   /* RenderGlobal.setLightUpdates, below */
+
 void chunks_shutdown(void) {
     thread_guard_client_only("chunks_shutdown");
-    /* Nothing may still be reading the world or a column: wait for the batcher and throw away what it produced. */
+    /* Nothing may still be reading the world or a column: take back what the batcher has not started, wait for what
+     * it has, and throw away what it produced. */
+    pool_cancel_queued();
     pool_drain();
+    if (g_meshlog > 0) meshlog_report();
     if (g_w) g_w->rendered = 0;
     for (BuildJob *j = g_done_head; j;) {
         BuildJob *n = j->next;
@@ -637,7 +789,18 @@ void chunks_shutdown(void) {
     free(g_lut); g_lut = NULL; g_lut_rev = 0;
     g_sort_x = g_sort_y = g_sort_z = -1e30;
     memset(&g_stats, 0, sizeof g_stats);
+    light_set_clear();   /* RenderGlobal.setWorldAndLoadRenderers: a new RenderGlobal state */
     g_w = NULL;
+}
+
+/* Before a resource reload: the batcher threads read the atlas's sprites and the baked models while they mesh, and a
+ * reload frees and rebuilds them, so the builds running finish first. What they made is uploaded as usual and then
+ * built again with the new resources (chunks_settings_changed marks every section after the reload) - which is also
+ * why the builds still waiting in the queue are taken back rather than waited for: they would be thrown away. */
+void chunks_quiesce(void) {
+    thread_guard_client_only("chunks_quiesce");
+    pool_cancel_queued();
+    pool_drain();
 }
 
 void chunks_settings_changed(const RenderSettings *s) {
@@ -664,6 +827,74 @@ void chunks_mark_dirty(int x0, int y0, int z0, int x1, int y1, int z1) {
             if (!c) { g_walk_dirty = 1; continue; }
             for (int sy = sy0; sy <= sy1; sy++) { c->sec[sy].dirty = 1; col_mark(c, sy); }
         }
+}
+
+/* RenderGlobal.setLightUpdates: notifyLightSet only remembers the position (a HashSet of BlockPos); updateClouds,
+ * once a client tick, marks every remembered one for a re-render (markBlocksForUpdate(x - 1 .. x + 1), which is
+ * chunks_mark_dirty of the block itself) and empties the set - but only while a render builder is free and no
+ * section is waiting to be built. The F3 screen's "L:" is the set's size. Client thread only. */
+static int64_t *g_light_set;
+static int g_light_cap, g_light_n;
+
+static int64_t light_key(int x, int y, int z) {   /* BlockPos.toLong's packing */
+    return (int64_t)(((uint64_t)(uint32_t)x & 0x3FFFFFFu) << 38 | ((uint64_t)(uint32_t)y & 0xFFFu) << 26 |
+                     ((uint64_t)(uint32_t)z & 0x3FFFFFFu));
+}
+static unsigned light_slot(int64_t k, int cap) {
+    uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ull;
+    return (unsigned)(h >> 32) & (unsigned)(cap - 1);
+}
+static void light_insert(int64_t *tab, int cap, int64_t k) {
+    unsigned i = light_slot(k, cap);
+    while (tab[i] != INT64_MIN && tab[i] != k) i = (i + 1) & (unsigned)(cap - 1);
+    tab[i] = k;
+}
+
+void chunks_light_set(int x, int y, int z) {
+    thread_guard_client_only("chunks_light_set");
+    if ((g_light_n + 1) * 2 > g_light_cap) {
+        int cap = g_light_cap ? g_light_cap * 2 : 256;
+        int64_t *tab = xmalloc(sizeof *tab * (size_t)cap);
+        for (int i = 0; i < cap; i++) tab[i] = INT64_MIN;
+        for (int i = 0; i < g_light_cap; i++) if (g_light_set[i] != INT64_MIN) light_insert(tab, cap, g_light_set[i]);
+        free(g_light_set);
+        g_light_set = tab;
+        g_light_cap = cap;
+    }
+    int64_t k = light_key(x, y, z);
+    unsigned i = light_slot(k, g_light_cap);
+    while (g_light_set[i] != INT64_MIN) {
+        if (g_light_set[i] == k) return;   /* already in the set */
+        i = (i + 1) & (unsigned)(g_light_cap - 1);
+    }
+    g_light_set[i] = k;
+    g_light_n++;
+}
+
+int chunks_light_pending(void) { return g_light_n; }
+
+void chunks_light_tick(void) {
+    thread_guard_client_only("chunks_light_tick");
+    if (!g_light_n) return;
+    int pending, uploads, free_builders, threads;
+    chunks_dispatch_info(&pending, &uploads, &free_builders, &threads);
+    /* !renderDispatcher.hasNoFreeRenderBuilders() && chunksToUpdate.isEmpty() (single-threaded, the client thread
+     * itself is the builder) */
+    if ((threads > 0 && free_builders <= 0) || pending > 0) return;
+    for (int i = 0; i < g_light_cap; i++) {
+        int64_t k = g_light_set[i];
+        if (k == INT64_MIN) continue;
+        g_light_set[i] = INT64_MIN;
+        int x = (int)(k >> 38), y = (int)((int64_t)((uint64_t)k << 26) >> 52), z = (int)((int64_t)((uint64_t)k << 38) >> 38);
+        chunks_mark_dirty(x, y, z, x, y, z);
+    }
+    g_light_n = 0;
+}
+
+static void light_set_clear(void) {
+    free(g_light_set);
+    g_light_set = NULL;
+    g_light_cap = g_light_n = 0;
 }
 
 void chunks_set_lightmap(const uint8_t *rgb256) {
@@ -864,6 +1095,12 @@ static int build_section(World *w, Section *sec, Chunk *ch, int cx, int sy, int 
     int ox = cx * 16, oy = sy * 16, oz = cz * 16;
     int smooth = g_set.smooth_lighting > 0;
     if (cs && cs->block_ref_count > 0) {
+        /* the section and the two blocks around it, read once (world.h, WorldSectionCache); one per thread */
+        static __thread WorldSectionCache *tls_cache;
+        if (!tls_cache) tls_cache = xmalloc(sizeof *tls_cache);
+        world_section_cache_begin(w, tls_cache, ox - 2, oy - 2, oz - 2);
+        BState hidden_memo = (BState)-1;
+        int hidden_ok = 0;
         for (int lz = 0; lz < 16; lz++)          /* BlockPos.getAllInBoxMutable order: x fastest, then y, then z */
             for (int ly = 0; ly < 16; ly++)
                 for (int lx = 0; lx < 16; lx++) {
@@ -873,9 +1110,16 @@ static int build_section(World *w, Section *sec, Chunk *ch, int cx, int sy, int 
                     const Block *b = bs_block(s);
                     /* BlockRendererDispatcher.renderBlock: getRenderType() is asked of the state being rendered */
                     if (b->cls->render_type(b, s) == RENDER_INVISIBLE) continue;
+                    /* a plain model buried in opaque cubes draws nothing (blockrender_block_hidden) */
+                    const uint8_t *op = &tls_cache->opaque[((ly + 2) * WORLD_SCACHE_N + lz + 2) * WORLD_SCACHE_N + lx + 2];
+                    if (op[-1] & op[1] & op[-WORLD_SCACHE_N] & op[WORLD_SCACHE_N] &
+                        op[-WORLD_SCACHE_N * WORLD_SCACHE_N] & op[WORLD_SCACHE_N * WORLD_SCACHE_N] &&
+                        blockrender_block_hidden(w, s, ox + lx, oy + ly, oz + lz, &hidden_memo, &hidden_ok))
+                        continue;
                     blockrender_block(w, s, ox + lx, oy + ly, oz + lz, &sec->layer[block_layer(b)],
                                       (float)ox, (float)oy, (float)oz, smooth);
                 }
+        world_section_cache_end();
     }
     int quads = 0;
     for (int l = 0; l < LAYER_COUNT; l++) {
@@ -936,10 +1180,13 @@ static void *batcher_main(void *arg)
         view.cz0 = j->cz - 1;
         memcpy(view.c, j->refs, sizeof view.c);
         world_chunk_view_begin(&view);
+        uint64_t mt0 = g_meshlog > 0 ? thread_cpu_ticks() : 0;
         j->quads = build_section(g_w, &j->out, j->refs[4], j->cx, j->sy, j->cz, j->cam_x, j->cam_y, j->cam_z);
+        uint64_t mt1 = g_meshlog > 0 ? thread_cpu_ticks() : 0;
         world_chunk_view_end();
 
         mutex_lock(&g_q_lock);
+        if (g_meshlog > 0) meshlog_add(mt1 - mt0, j->quads);
         if (g_done_tail) g_done_tail->next = j; else g_done_head = j;
         g_done_tail = j;
         g_running--;
@@ -955,6 +1202,7 @@ static void *batcher_main(void *arg)
 
 static void pool_start(void) {
     if (g_pool_ready) return;
+    if (g_meshlog < 0) g_meshlog = getenv("SC_MESHLOG") != NULL;   /* read here, before any worker exists */
     mutex_init(&g_q_lock);
     cond_init(&g_q_cond);
     g_pool_ready = 1;
@@ -962,6 +1210,7 @@ static void pool_start(void) {
      * One fewer than the cores here, capped, so the game thread and the chunk writer keep a core of their own. */
     int n = cpu_count() - 1;
     if (n < 1) n = 1;
+    n = ultra_builder_threads(n);   /* UltraFPS "Chunk Builders" */
     if (n > MAX_WORKERS) n = MAX_WORKERS;
     for (int i = 0; i < n; i++) {
 #ifdef _WIN32
@@ -969,8 +1218,9 @@ static void pool_start(void) {
         if (!h) break;
         /* Below the game thread, so a busy batcher cannot take its core for a scheduler quantum (15+ ms on Windows)
          * in the middle of a frame; the builds still get every cycle the game thread leaves idle. */
-        if (!getenv("SC_BATCHER_NORMAL_PRIORITY")) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
-        CloseHandle(h);
+        g_low_priority = !getenv("SC_BATCHER_NORMAL_PRIORITY");
+        if (g_low_priority) SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        g_worker_handles[g_workers] = h;
 #else
         pthread_t t;
         if (pthread_create(&t, NULL, batcher_main, NULL) != 0) break;
@@ -981,13 +1231,57 @@ static void pool_start(void) {
     log_info("chunks: %d chunk batcher thread(s)", g_workers);
 }
 
+/* Takes back the builds no batcher thread has started yet: their sections are left as they were, marked for a
+ * rebuild, and their columns unpinned. For the two callers that are about to throw the results away (a resource
+ * reload rebuilds every section, a renderer shutdown frees them all), waiting for a queue of builds - which the
+ * batcher threads, below the game thread's priority, may take seconds to get through on a busy machine - buys
+ * nothing. Game thread only. */
+static void pool_cancel_queued(void) {
+    if (!g_pool_ready) return;
+    mutex_lock(&g_q_lock);
+    BuildJob *j = g_todo_head;
+    g_todo_head = g_todo_tail = NULL;
+    g_todo_count = 0;
+    mutex_unlock(&g_q_lock);
+    while (j) {
+        BuildJob *n = j->next;
+        Column *col = col_find(j->cx, j->cz);
+        if (col) {
+            Section *s = &col->sec[j->sy];
+            s->queued = 0;
+            s->dirty = 1;                   /* the build job_new promised it never happened */
+            col_mark(col, j->sy);
+            col->in_flight--;
+        }
+        for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
+        free(j);
+        j = n;
+    }
+}
+
 /* Waits for everything queued and running to finish and hands the results back, so nothing is left holding a chunk
  * or a column. The caller drains g_done_head afterwards. */
 static void pool_drain(void) {
     if (!g_pool_ready) return;
     mutex_lock(&g_q_lock);
+    int busy = g_todo_head || g_running;
+    mutex_unlock(&g_q_lock);
+    if (!busy) return;
+#ifdef _WIN32
+    /* The game thread is about to wait for threads that run below its priority. On a machine whose cores are busy
+     * with something else at normal priority they get no time at all until Windows' starvation boost, every few
+     * seconds, lets them finish - so a reload or a world's unload waited seconds for one build. For the wait they
+     * run at the game thread's priority. */
+    if (g_low_priority)
+        for (int i = 0; i < g_workers; i++) SetThreadPriority(g_worker_handles[i], THREAD_PRIORITY_NORMAL);
+#endif
+    mutex_lock(&g_q_lock);
     while (g_todo_head || g_running) cond_wait(&g_q_cond, &g_q_lock);
     mutex_unlock(&g_q_lock);
+#ifdef _WIN32
+    if (g_low_priority)
+        for (int i = 0; i < g_workers; i++) SetThreadPriority(g_worker_handles[i], THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 }
 
 static Section g_debug_sec;
@@ -1030,11 +1324,18 @@ static int cmp_cand(const void *a, const void *b) {
     return da < db ? -1 : da > db ? 1 : 0;
 }
 
-static int neighbours_loaded(World *w, int cx, int cz) {
-    for (int dz = -1; dz <= 1; dz++)
-        for (int dx = -1; dx <= 1; dx++)
-            if (!world_get_chunk_if_loaded(w, cx + dx, cz + dz)) return 0;
-    return 1;
+/* ChunkRenderWorker.processTask: a section more than 24 blocks from the player (its centre against
+ * new BlockPos(mc.player), squared distance over 576) is only compiled once the four chunks beside its column are
+ * there (isChunkExisting: not the empty chunk); nearer ones are compiled whatever is loaded around them, an unloaded
+ * neighbour reading as air through the ChunkCache. g_player_block is the player's block, set by chunks_update. */
+static int g_player_block[3];
+
+static int section_neighbours_ok(World *w, int cx, int sy, int cz) {
+    double dx = (double)(cx * 16 + 8 - g_player_block[0]), dy = (double)(sy * 16 + 8 - g_player_block[1]),
+           dz = (double)(cz * 16 + 8 - g_player_block[2]);
+    if (dx * dx + dy * dy + dz * dz <= 576.0) return 1;
+    return world_get_chunk_if_loaded(w, cx - 1, cz) && world_get_chunk_if_loaded(w, cx, cz - 1) &&
+           world_get_chunk_if_loaded(w, cx + 1, cz) && world_get_chunk_if_loaded(w, cx, cz + 1);
 }
 
 /* SC_EDITLAG: the latency of a block edit, measured where the player sees it - the frame that swaps in the rebuilt
@@ -1060,6 +1361,42 @@ static void edit_built(int cx, int sy, int cz) {
              (render_now_seconds() - g_edit_t0) * 1e3);
 }
 
+/* swaps one finished build into its section and uploads it (ChunkRenderDispatcher.uploadChunk) */
+static void collect_one(BuildJob *j) {
+    Column *col = col_find(j->cx, j->cz);
+    if (col) {
+        Section *s = &col->sec[j->sy];
+        for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&s->layer[l]);
+        int off[LAYER_COUNT], cnt[LAYER_COUNT];   /* the arena places are kept, and reused when the size fits */
+        memcpy(off, s->arena_off, sizeof off);
+        memcpy(cnt, s->arena_cnt, sizeof cnt);
+        int frame = s->frame, walked = s->walked, walk_idx = s->walk_idx;
+        uint8_t dirty = s->dirty;           /* a block changed while the batcher was working on this section */
+        *s = j->out;                        /* meshes, face groups, vis, built = 1, dirty = 0 */
+        memcpy(s->arena_off, off, sizeof off);
+        memcpy(s->arena_cnt, cnt, sizeof cnt);
+        s->frame = frame;
+        s->walked = walked;
+        s->walk_idx = walk_idx;
+        s->dirty = dirty;
+        s->queued = 0;
+        col_mark(col, j->sy);
+        col->in_flight--;
+        /* ChunkRenderDispatcher.uploadChunk: the upload is part of this time-limited step, not of drawing */
+        for (int l = 0; l < LAYER_COUNT; l++) {
+            if (!g_mt && s->layer[l].count) { recolour(&s->layer[l]); s->lm_rev[l] = g_lm_rev; }
+            section_upload(col, j->sy, l);
+            mesh_drop_cpu(s, l);
+        }
+        g_walk_dirty = 1;                   /* RenderGlobal: displayListEntitiesDirty |= runChunkUploads */
+        if (g_edit_pending) edit_built(j->cx, j->sy, j->cz);
+    } else {
+        for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&j->out.layer[l]);
+    }
+    for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
+    free(j);
+}
+
 /* RenderGlobal.updateChunks' first half, ChunkRenderDispatcher.runChunkUploads: take the meshes the batcher threads
  * finished and swap them into their sections. Returns how many were taken. */
 static int collect_built(double budget_seconds, double t0) {
@@ -1073,40 +1410,71 @@ static int collect_built(double budget_seconds, double t0) {
         }
         mutex_unlock(&g_q_lock);
         if (!j) break;
-
-        Column *col = col_find(j->cx, j->cz);
-        if (col) {
-            Section *s = &col->sec[j->sy];
-            for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&s->layer[l]);
-            int off[LAYER_COUNT], cnt[LAYER_COUNT];   /* the arena places are kept, and reused when the size fits */
-            memcpy(off, s->arena_off, sizeof off);
-            memcpy(cnt, s->arena_cnt, sizeof cnt);
-            int frame = s->frame;
-            uint8_t dirty = s->dirty;           /* a block changed while the batcher was working on this section */
-            *s = j->out;                        /* meshes, face groups, vis, built = 1, dirty = 0 */
-            memcpy(s->arena_off, off, sizeof off);
-            memcpy(s->arena_cnt, cnt, sizeof cnt);
-            s->frame = frame;
-            s->dirty = dirty;
-            s->queued = 0;
-            col_mark(col, j->sy);
-            col->in_flight--;
-            /* ChunkRenderDispatcher.uploadChunk: the upload is part of this time-limited step, not of drawing */
-            for (int l = 0; l < LAYER_COUNT; l++) {
-                if (!g_mt && s->layer[l].count) { recolour(&s->layer[l]); s->lm_rev[l] = g_lm_rev; }
-                section_upload(col, j->sy, l);
-            }
-            g_walk_dirty = 1;                   /* RenderGlobal: displayListEntitiesDirty |= runChunkUploads */
-            if (g_edit_pending) edit_built(j->cx, j->sy, j->cz);
-        } else {
-            for (int l = 0; l < LAYER_COUNT; l++) rmesh_free(&j->out.layer[l]);
-        }
-        for (int i = 0; i < 9; i++) world_chunk_render_ref(j->refs[i], -1);
-        free(j);
+        collect_one(j);
         taken++;
-        if (render_now_seconds() - t0 > budget_seconds) break;
+        /* UltraFPS "Chunk Updates": a fixed count a frame instead of vanilla's time budget */
+        if (ultra_chunk_uploads() > 0) { if (taken >= ultra_chunk_uploads()) break; }
+        else if (render_now_seconds() - t0 > budget_seconds) break;
     }
     return taken;
+}
+
+/* a build job for a section, its 3x3 columns pinned and the section marked as in flight (the caller queues it or
+ * runs it) */
+static BuildJob *job_new(Chunk *ch, Column *col, int cx, int sy, int cz, double cam_x, double cam_y, double cam_z) {
+    BuildJob *j = xcalloc(1, sizeof *j);
+    j->cx = cx; j->sy = sy; j->cz = cz;
+    /* the build's translucency sort is RenderChunk.rebuildChunk(f, f2, f3), whose f2 is posY + getEyeHeight();
+     * the eye height is folded in here rather than read on the batcher thread, which the game thread owns */
+    j->cam_x = cam_x; j->cam_y = cam_y + g_eye_height; j->cam_z = cam_z;
+    /* ChunkCache over the 3x3 columns the build can read (BlockModelRenderer looks one block outside the
+     * section for ambient occlusion and light), pinned so an unload cannot free them under the worker */
+    for (int dz = -1, k = 0; dz <= 1; dz++)
+        for (int dx = -1; dx <= 1; dx++, k++) {
+            j->refs[k] = world_get_chunk_if_loaded(g_w, cx + dx, cz + dz);
+            world_ensure_biomes(g_w, j->refs[k]);   /* the generator is the game thread's alone */
+            world_chunk_render_ref(j->refs[k], 1);
+        }
+    Section *s = &col->sec[sy];
+    s->queued = 1;
+    s->dirty = 0;
+    col_mark(col, sy);
+    ch->dirty_sections[sy] = 0;    /* the build starts from the world as it is now */
+    col->in_flight++;
+    return j;
+}
+
+/* RenderGlobal.setupTerrain's "rebuildNear": every section of renderInfos that needs an update and whose centre is
+ * within sqrt(768) blocks of the eye is compiled at once on this thread (ChunkRenderDispatcher.updateChunkNow) and
+ * is on screen this frame - a block the player breaks or places is never drawn a frame late. The rest go to the
+ * batcher threads as before. */
+static int rebuild_near(double cam_x, double cam_y, double cam_z) {
+    if (getenv("SC_NO_BUILD_NOW")) return 0;
+    double ex = (double)floor_i(cam_x), ey = (double)floor_i(cam_y + g_eye_height), ez = (double)floor_i(cam_z);
+    int built = 0;
+    for (int i = 0; i < g_walk_n; i++) {
+        int cx = g_walk[i].cx, sy = g_walk[i].sy, cz = g_walk[i].cz;
+        double dx = cx * 16 + 8 - ex, dy = sy * 16 + 8 - ey, dz = cz * 16 + 8 - ez;
+        if (dx * dx + dy * dy + dz * dz >= 768.0) continue;
+        Chunk *ch = world_get_chunk_if_loaded(g_w, cx, cz);
+        if (!ch) continue;
+        Column *col = col_get(cx, cz);
+        Section *sec = &col->sec[sy];
+        if (sec->queued) continue;    /* a build already in flight: its result comes back through runChunkUploads */
+        if (sec->built && !sec->dirty && !ch->dirty_sections[sy]) continue;
+        if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
+        BuildJob *j = job_new(ch, col, cx, sy, cz, cam_x, cam_y, cam_z);
+        WorldChunkView view;
+        view.cx0 = cx - 1;
+        view.cz0 = cz - 1;
+        memcpy(view.c, j->refs, sizeof view.c);
+        world_chunk_view_begin(&view);
+        j->quads = build_section(g_w, &j->out, j->refs[4], cx, sy, cz, j->cam_x, j->cam_y, j->cam_z);
+        world_chunk_view_end();
+        collect_one(j);
+        built++;
+    }
+    return built;
 }
 
 void chunks_frontier(int *no_column, int *unbuilt, int *in_flight, int *queue_depth) {
@@ -1143,7 +1511,9 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
     int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
     g_frontier_ccx = ccx; g_frontier_ccz = ccz;
 
+    g_player_block[0] = floor_i(cam_x); g_player_block[1] = floor_i(cam_y); g_player_block[2] = floor_i(cam_z);
     int taken = collect_built(budget_seconds, t0);
+    taken += rebuild_near(cam_x, cam_y, cam_z);
     double tu1 = render_now_seconds();
 
     /* Chunks that were unloaded cannot be freed while a batcher thread might be walking the chunk hash, so they
@@ -1214,7 +1584,7 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
             Section *sec = &col->sec[sy];
             if (sec->queued) continue;
             if (sec->built && !sec->dirty && !ch->dirty_sections[sy]) continue;
-            if (!neighbours_loaded(g_w, cx, cz)) continue;
+            if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
             if (nc == cand_cap) { cand_cap = cand_cap ? cand_cap * 2 : 1024; cands = xrealloc(cands, sizeof(Cand) * (size_t)cand_cap); }
             double ex = cx * 16 + 8.0 - cam_x, ey = sy * 16 + 8.0 - cam_y, ez = cz * 16 + 8.0 - cam_z;
             cands[nc].cx = cx; cands[nc].sy = sy; cands[nc].cz = cz; cands[nc].d2 = ex * ex + ey * ey + ez * ez;
@@ -1241,13 +1611,11 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
                  * to read sixteen Sections to find that out. */
                 if (!col->todo && !(chd & (uint16_t)~col->qmask)) continue;
             }
-            int checked = 0, ready = 0;
             for (int sy = 0; sy < CHUNK_SECTIONS; sy++) {
                 Section *s = col ? &col->sec[sy] : NULL;
                 if (s && s->queued) continue;
                 if (s && s->built && !s->dirty && !ch->dirty_sections[sy]) continue;
-                if (!checked) { ready = neighbours_loaded(g_w, cx, cz); checked = 1; }
-                if (!ready) break;
+                if (!section_neighbours_ok(g_w, cx, sy, cz)) continue;
                 if (nc == cand_cap) { cand_cap = cand_cap ? cand_cap * 2 : 1024; cands = xrealloc(cands, sizeof(Cand) * (size_t)cand_cap); }
                 double ex = cx * 16 + 8.0 - cam_x, ey = sy * 16 + 8.0 - cam_y, ez = cz * 16 + 8.0 - cam_z;
                 cands[nc].cx = cx; cands[nc].sy = sy; cands[nc].cz = cz; cands[nc].d2 = ex * ex + ey * ey + ez * ez;
@@ -1275,24 +1643,7 @@ void chunks_update(double cam_x, double cam_y, double cam_z, double budget_secon
         Section *s = &col->sec[cands[i].sy];
         if (s->queued) continue;
 
-        BuildJob *j = xcalloc(1, sizeof *j);
-        j->cx = cands[i].cx; j->sy = cands[i].sy; j->cz = cands[i].cz;
-        /* the build's translucency sort is RenderChunk.rebuildChunk(f, f2, f3), whose f2 is posY + getEyeHeight();
-         * the eye height is folded in here rather than read on the batcher thread, which the game thread owns */
-        j->cam_x = cam_x; j->cam_y = cam_y + g_eye_height; j->cam_z = cam_z;
-        /* ChunkCache over the 3x3 columns the build can read (BlockModelRenderer looks one block outside the
-         * section for ambient occlusion and light), pinned so an unload cannot free them under the worker */
-        for (int dz = -1, k = 0; dz <= 1; dz++)
-            for (int dx = -1; dx <= 1; dx++, k++) {
-                j->refs[k] = world_get_chunk_if_loaded(g_w, cands[i].cx + dx, cands[i].cz + dz);
-                world_ensure_biomes(g_w, j->refs[k]);   /* the generator is the game thread's alone */
-                world_chunk_render_ref(j->refs[k], 1);
-            }
-        s->queued = 1;
-        s->dirty = 0;
-        col_mark(col, cands[i].sy);
-        ch->dirty_sections[cands[i].sy] = 0;    /* the build starts from the world as it is now */
-        col->in_flight++;
+        BuildJob *j = job_new(ch, col, cands[i].cx, cands[i].sy, cands[i].cz, cam_x, cam_y, cam_z);
 
         mutex_lock(&g_q_lock);
         if (g_todo_tail) g_todo_tail->next = j; else g_todo_head = j;
@@ -1421,6 +1772,7 @@ static void walk_push(Column *c, int cx, int sy, int cz, int dirs, int from) {
     }
     Walk *w = &g_walk[g_walk_n++];
     w->s = c ? &c->sec[sy] : NULL;
+    if (c) { c->sec[sy].walked = g_walk_no; c->sec[sy].walk_idx = g_walk_n - 1; }
     w->col = c;
     w->cx = cx; w->sy = sy; w->cz = cz; w->dirs = (uint8_t)dirs; w->from = (int8_t)from;
 }
@@ -1590,6 +1942,7 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
     static int occlusion = -1;
     if (occlusion < 0) occlusion = getenv("SC_NO_OCCLUSION") == NULL;
     g_frame_no++;
+    g_walk_no++;
     g_walk_n = 0;
     int r = g_set.render_distance < 2 ? 2 : g_set.render_distance;
     int ccx = floor_i(cam_x) >> 4, ccz = floor_i(cam_z) >> 4;
@@ -1645,6 +1998,25 @@ static void setup_terrain(double cam_x, double cam_y, double cam_z, const Frustu
     int reached_without_column = 0;
     for (int i = 0; i < g_walk_n && !reached_without_column; i++) reached_without_column = g_walk[i].col == NULL;
     g_walk_dirty = reached_without_column;
+}
+
+/* RenderGlobal.renderEntities iterates renderInfos: the entities of a section the last walk reached, and the block
+ * entities of the compiled ones (CompiledChunk.getTileEntities is filled when the section is built). in_walk 0 asks
+ * only whether the section has been built at all - the global block entity renderers (setTileEntities). */
+/* the section's place in renderInfos, -1 when the last walk did not reach it */
+int chunks_section_walk_index(int cx, int sy, int cz) {
+    if (sy < 0 || sy >= CHUNK_SECTIONS || g_walk_no == 0) return -1;
+    Column *c = col_find(cx, cz);
+    return c && c->sec[sy].walked == g_walk_no ? c->sec[sy].walk_idx : -1;
+}
+
+int chunks_section_rendered(int cx, int sy, int cz, int in_walk, int compiled) {
+    if (sy < 0 || sy >= CHUNK_SECTIONS) return 0;
+    Column *c = col_find(cx, cz);
+    if (!c) return 0;
+    const Section *s = &c->sec[sy];
+    if (in_walk && (g_walk_no == 0 || s->walked != g_walk_no)) return 0;
+    return !compiled || s->built;
 }
 
 /* tests: mesh everything in range of a camera and then run the visibility walk over it, with no GL, no window and
@@ -1893,6 +2265,34 @@ static void translated(const GLfloat cam_m[16], GLfloat out[16], float tx, float
     for (int i = 0; i < 4; i++) out[12 + i] = cam_m[i] * tx + cam_m[4 + i] * ty + cam_m[8 + i] * tz + cam_m[12 + i];
 }
 
+/* The client arrays a layer is drawn from, and the lightmap on unit 1 with its own coordinate array. */
+static void layer_arrays(int on) {
+    if (on) {
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_COLOR_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        if (g_mt) {
+            lightmap_tex_update();
+            lightmap_enable(1);
+            p_client_active_texture(SC_TEXTURE1);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            p_client_active_texture(SC_TEXTURE0);
+        }
+        return;
+    }
+    if (g_mt) {
+        p_client_active_texture(SC_TEXTURE1);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        p_client_active_texture(SC_TEXTURE0);
+        lightmap_enable(0);
+    }
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+}
+
+static int g_tsh_layer;   /* the layer being drawn goes through the UltraFPS program (render_terrain_glsl.c) */
+
 /* One matrix, one bind, one set of pointers and one multi-draw for the runs collected in a region's buffer. */
 static void draw_region_runs(const Region *r, int layer, const GLfloat cam_m[16], double cam_x, double cam_y, double cam_z) {
     GLfloat m16[16];
@@ -1900,6 +2300,7 @@ static void draw_region_runs(const Region *r, int layer, const GLfloat cam_m[16]
                (float)((r->rz << REGION_SHIFT) * 16 - cam_z));
     glLoadMatrixf(m16);
     p_bind_buffer(SC_ARRAY_BUFFER, r->ar[layer].buf);
+    if (g_tsh_layer) { tsh_pointers(); draw_runs(); return; }   /* UltraFPS: the GLSL program's attributes */
     glTexCoordPointer(2, GL_FLOAT, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, u));
     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, r));
     glVertexPointer(3, GL_FLOAT, sizeof(GpuVertex), (const void *)offsetof(GpuVertex, x));
@@ -1949,15 +2350,17 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
     g_timing.list += tm2 - tm1;
 
     int quads = 0;
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glEnableClientState(GL_COLOR_ARRAY);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    if (g_mt) {
+    /* UltraFPS: every path below that draws from the region buffers goes through the program instead of the client
+     * arrays; the per-section client-array path (SC_TRANSVBO=0) reads the CPU meshes and stays fixed-function */
+    g_tsh_layer = tsh_active() && (!back_to_front || translucent_vbo());
+    if (g_tsh_layer) {
         lightmap_tex_update();
-        lightmap_enable(1);
-        p_client_active_texture(SC_TEXTURE1);
-        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-        p_client_active_texture(SC_TEXTURE0);
+        lightmap_enable(1);          /* the program samples unit 1 */
+        /* the alpha test render_world sets around each layer (RenderGlobal.renderBlockLayer's callers): none for
+         * SOLID, GREATER 0.5 for the two cutout layers, GREATER 0.1 for TRANSLUCENT */
+        tsh_begin(layer == LAYER_SOLID ? -1.0f : layer == LAYER_TRANSLUCENT ? 0.1f : 0.5f);
+    } else {
+        layer_arrays(1);
     }
     float eye = (float)g_eye_height;
     int batched = back_to_front ? 0 : draw_batching();
@@ -2056,15 +2459,13 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
         }
     }
     glLoadMatrixf(cam_m);
-    if (g_mt) {
-        p_client_active_texture(SC_TEXTURE1);
-        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        p_client_active_texture(SC_TEXTURE0);
+    if (g_tsh_layer) {
+        tsh_end();
         lightmap_enable(0);
+        g_tsh_layer = 0;
+    } else {
+        layer_arrays(0);
     }
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisableClientState(GL_COLOR_ARRAY);
-    glDisableClientState(GL_VERTEX_ARRAY);
     g_timing.draw += render_now_seconds() - tm2;
     g_timing.uploads = g_uploads_frame;
 
@@ -2083,4 +2484,38 @@ int chunks_draw_layer(RenderLayer layer, double cam_x, double cam_y, double cam_
 
 void chunks_stats(ChunkStats *out) { if (out) *out = g_stats; }
 
+/* The "mem" script op's breakdown (UltraFPS measurements): bytes the section meshes hold on the CPU per layer, the
+ * bytes of vertices in the region buffers (all layers) and the bytes those buffers were allocated with. Walks every
+ * column and region, so only an instrument. */
+void chunks_mesh_bytes(long long cpu[LAYER_COUNT], long long *gpu_vertices, long long *gpu_allocated) {
+    for (int l = 0; l < LAYER_COUNT; l++) cpu[l] = 0;
+    *gpu_vertices = *gpu_allocated = 0;
+    for (int h = 0; h < RGN_BUCKETS; h++)
+        for (Region *r = g_rgns[h]; r; r = r->next)
+            for (int l = 0; l < LAYER_COUNT; l++)
+                if (r->ar[l].buf) *gpu_allocated += (long long)r->ar[l].cap * (long long)sizeof(GpuVertex);
+    for (int h = 0; h < COL_BUCKETS; h++)
+        for (Column *c = g_cols[h]; c; c = c->next)
+            for (int sy = 0; sy < CHUNK_SECTIONS; sy++)
+                for (int l = 0; l < LAYER_COUNT; l++) {
+                    const RMesh *m = &c->sec[sy].layer[l];
+                    if (m->v) cpu[l] += (long long)m->cap * (long long)(sizeof(Vertex) + sizeof(RVAttr));
+                    *gpu_vertices += (long long)c->sec[sy].arena_cnt[l] * (long long)sizeof(GpuVertex);
+                }
+}
+
 int chunks_take_updated_count(void) { int n = g_chunks_updated; g_chunks_updated = 0; return n; }
+
+/* [gui] ChunkRenderDispatcher.getDebugInfo for the F3 screen: the builds waiting (queueChunkUpdates), the finished
+ * ones waiting to be uploaded (queueChunkUploads) and the idle builders (queueFreeRenderBuilders); threads 0 means
+ * the single-threaded form */
+void chunks_dispatch_info(int *pending, int *uploads, int *free_builders, int *threads) {
+    int up = 0;
+    mutex_lock(&g_q_lock);
+    for (BuildJob *j = g_done_head; j; j = j->next) up++;
+    *pending = g_todo_count;
+    *uploads = up;
+    *free_builders = g_workers - g_running;
+    *threads = g_workers;
+    mutex_unlock(&g_q_lock);
+}

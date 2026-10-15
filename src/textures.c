@@ -173,6 +173,17 @@ void tex_reload_all(void) {
 
 uint8_t *tex_pixels(const char *path, int *w, int *h) { return assets_load_png("minecraft", path, w, h); }
 
+GLuint tex_dynamic_name(const char *path) {
+    TexEntry *e = tex_lookup(path);
+    if (!e) {
+        Texture t = {0};
+        glGenTextures(1, &t.id);
+        e = tex_add(path, t);
+        e->dynamic = 1;
+    }
+    return e->tex.id;
+}
+
 /* DynamicTexture.updateDynamicTexture / TextureUtil.uploadTexture / a mod's own TextureMap (JEI's GUI sprites): a
  * texture of a mod's own pixels under a name (TextureManager.getDynamicTextureLocation's "dynamic/<name>_<n>"), made
  * or replaced in place, and left as it is when the resources reload; tex_bind finds it. rgba is w*h*4 bytes. */

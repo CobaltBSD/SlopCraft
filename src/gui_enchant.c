@@ -9,9 +9,12 @@
  *
  * EntityPlayer.xpSeed is held here per player; it is read from the level.dat player's "XpSeed" on first use and
  * player.c saves it through player_xp_seed. enchantItem counts stat.itemEnchanted and fires the enchanted_item
- * advancement trigger. The beacon's payment item exists only while the screen is open (as in vanilla it is dropped
- * on close). */
+ * advancement trigger. The beacon's payment slot is TileEntityBeacon's own (kept in the tile's compound while it is
+ * loaded, never saved; a hopper can fill it, tile_tick.c): the screen reads it every tick, writes it after a click,
+ * and on close drops one item of it, as ContainerBeacon.onContainerClosed does. */
 #include "advancements.h"
+#include "mods.h"   /* Forge's AnvilUpdateEvent (mods agent) */
+#include "mods_reg.h"   /* the Lua mods' enchantments */
 #include "gui_container.h"
 #include "gui_enchant.h"
 #include "textures.h"
@@ -40,16 +43,16 @@ enum { IT_BOOK = 340, IT_ENCHANTED_BOOK = 403, IT_FISHING_ROD = 346, IT_BOW = 26
 enum { GUI_KIND_ENCHANTING_TABLE = 4, GUI_KIND_BEACON = 6, GUI_KIND_ANVIL = 10 };
 
 /* ================================================================== item classification */
-static int is_sword(int id) { return id == 267 || id == 268 || id == 272 || id == 276 || id == 283; }
-static int is_axe(int id) { return id == 258 || id == 271 || id == 275 || id == 279 || id == 286; }
+/* instanceof ItemSword / ItemAxe / ItemTool / ItemArmor, a mod's subclass of them included (item_class_kind) */
+static int is_sword(int id) { return item_class_kind(item_by_id(id)) == ITEMK_SWORD; }
+static int is_axe(int id) { return item_class_kind(item_by_id(id)) == ITEMK_AXE; }
 static int is_item_tool(int id) {   /* ItemTool: shovels, pickaxes, axes (hoes are ItemHoe) */
-    return id == 256 || id == 257 || id == 258 || (id >= 269 && id <= 271) || (id >= 273 && id <= 275) ||
-           (id >= 277 && id <= 279) || (id >= 284 && id <= 286);
+    int k = item_class_kind(item_by_id(id));
+    return k == ITEMK_PICKAXE || k == ITEMK_AXE || k == ITEMK_SHOVEL;
 }
 static int armor_slot_of(int id) {  /* 0 feet, 1 legs, 2 chest, 3 head; -1 not ItemArmor */
-    if (id < 298 || id > 317) return -1;
     const Item *it = item_by_id(id);
-    return it ? it->armor_slot : -1;
+    return it && item_class_kind(it) == ITEMK_ARMOR ? it->armor_slot : -1;
 }
 static int item_is_damageable(int id) {   /* Item.isDamageable */
     const Item *it = item_by_id(id);
@@ -129,16 +132,66 @@ static const EnchDef *ench_def(int id) {
     return NULL;
 }
 
-int ench_exists(int id) { return ench_def(id) != NULL; }
-int ench_count(void) { return N_ENCHANTS; }
-int ench_id_at(int index) { return index >= 0 && index < N_ENCHANTS ? ENCHANTS[index].id : -1; }
-const char *ench_registry_name(int id) { const EnchDef *d = ench_def(id); return d ? d->name : NULL; }
-int ench_max_level(int id) { const EnchDef *d = ench_def(id); return d ? d->max_level : 0; }
-int ench_rarity_weight(int id) { const EnchDef *d = ench_def(id); return d ? d->weight : 0; }
-int ench_is_treasure(int id) { const EnchDef *d = ench_def(id); return d && d->treasure; }
-int ench_is_curse(int id) { const EnchDef *d = ench_def(id); return d && d->curse; }
+/* Enchantment.REGISTRY in its iteration order - by id, a mod's (mods_reg.c) among vanilla's at the number Forge
+ * gave it - made again whenever a mod adds one */
+static int g_ench_order[512], g_ench_order_n, g_ench_order_mods = -1;
+static void ench_order(void) {
+    int mods = mods_reg_ench_count();
+    if (mods == g_ench_order_mods) return;
+    g_ench_order_mods = mods;
+    g_ench_order_n = 0;
+    int vi = 0, mi = 0;
+    int ids[512], n = 0;
+    for (int i = 0; i < mods && n < 512; i++) ids[n++] = mods_reg_ench_at(i)->id;
+    for (int a = 1; a < n; a++) for (int b = a; b > 0 && ids[b - 1] > ids[b]; b--) { int t = ids[b]; ids[b] = ids[b - 1]; ids[b - 1] = t; }
+    while ((vi < N_ENCHANTS || mi < n) && g_ench_order_n < 512) {
+        if (mi >= n || (vi < N_ENCHANTS && ENCHANTS[vi].id < ids[mi])) g_ench_order[g_ench_order_n++] = ENCHANTS[vi++].id;
+        else g_ench_order[g_ench_order_n++] = ids[mi++];
+    }
+}
+
+int ench_vanilla_exists(int id) { return ench_def(id) != NULL; }
+int ench_exists(int id) { return ench_def(id) != NULL || mods_reg_ench_by_id(id) != NULL; }
+int ench_count(void) { ench_order(); return g_ench_order_n; }
+int ench_id_at(int index) { ench_order(); return index >= 0 && index < g_ench_order_n ? g_ench_order[index] : -1; }
+const char *ench_registry_name(int id) {
+    const EnchDef *d = ench_def(id);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    return d ? d->name : m ? m->full : NULL;
+}
+int ench_lookup(const char *name) {
+    if (!name) return -1;
+    const ModEnchDef *m = mods_reg_ench_by_name(name);
+    if (m) return m->id;
+    if (!strncmp(name, "minecraft:", 10)) name += 10;
+    else if (strchr(name, ':')) return -1;
+    for (int i = 0; i < N_ENCHANTS; i++) if (!strcmp(ENCHANTS[i].name, name)) return ENCHANTS[i].id;
+    return -1;
+}
+int ench_min_level(int id) { const ModEnchDef *m = mods_reg_ench_by_id(id); return m ? m->min_level : 1; }
+int ench_max_level(int id) {
+    const EnchDef *d = ench_def(id);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    return d ? d->max_level : m ? m->max_level : 0;
+}
+int ench_rarity_weight(int id) {
+    const EnchDef *d = ench_def(id);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    return d ? d->weight : m ? m->weight : 0;
+}
+int ench_is_treasure(int id) {
+    const EnchDef *d = ench_def(id);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    return d ? d->treasure : m ? m->treasure : 0;
+}
+int ench_is_curse(int id) {
+    const EnchDef *d = ench_def(id);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    return d ? d->curse : m ? m->curse : 0;
+}
 
 int ench_min_enchantability(int id, int n) {
+    if (!ench_def(id)) { const ModEnchDef *m = mods_reg_ench_by_id(id); if (m) return mods_reg_ench_min_ench(m, n); }
     switch (id) {
     case 0: return 1 + (n - 1) * 11;
     case 1: return 10 + (n - 1) * 8;
@@ -169,6 +222,7 @@ int ench_min_enchantability(int id, int n) {
 }
 
 int ench_max_enchantability(int id, int n) {
+    if (!ench_def(id)) { const ModEnchDef *m = mods_reg_ench_by_id(id); if (m) return mods_reg_ench_max_ench(m, n); }
     int base50 = 1 + n * 10 + 50;   /* super.getMinEnchantability(n) + 50 */
     switch (id) {
     case 0: return ench_min_enchantability(id, n) + 11;
@@ -207,13 +261,24 @@ static int type_can_enchant(int type, int id) {
     }
 }
 
+int ench_type_class_can(int type, int item_id) { return item_id > 0 && type >= 0 && type < ET_COUNT && type_can_enchant(type, item_id); }
+
+int ench_type_by_name(const char *name) {
+    static const char *const NAMES[ET_COUNT] = {"all", "armor", "armor_feet", "armor_legs", "armor_chest", "armor_head",
+                                                "weapon", "digger", "fishing_rod", "breakable", "bow", "wearable"};
+    for (int i = 0; name && i < ET_COUNT; i++) if (!strcmp(NAMES[i], name)) return i;
+    return -1;
+}
+
 int ench_type_can_enchant(int id, int item_id) {
     const EnchDef *d = ench_def(id);
-    return d && item_id > 0 && type_can_enchant(d->type, item_id);
+    if (!d) { const ModEnchDef *m = mods_reg_ench_by_id(id); return m && item_id > 0 && mods_reg_ench_type_can(m, item_id); }
+    return item_id > 0 && type_can_enchant(d->type, item_id);
 }
 
 int ench_can_apply(int id, const ItemStack *st) {
     if (stack_empty(st)) return 0;
+    if (!ench_def(id)) { const ModEnchDef *m = mods_reg_ench_by_id(id); return m && mods_reg_ench_can_apply(m, st); }
     if ((id == ENCH_SHARPNESS || id == ENCH_SMITE || id == ENCH_BANE_OF_ARTHROPODS) && is_axe(st->id)) return 1;
     if (id == ENCH_EFFICIENCY && st->id == IT_SHEARS) return 1;
     if (id == ENCH_UNBREAKING && stack_is_damageable(st)) return 1;
@@ -238,17 +303,28 @@ static int can_apply_together(int a, int b) {
     }
 }
 
-int ench_compatible(int a, int b) { return can_apply_together(a, b) && can_apply_together(b, a); }
+/* canApplyTogether of a (this) and b, a mod's own for a mod's enchantment */
+static int apply_together(int a, int b) {
+    const ModEnchDef *m = ench_def(a) ? NULL : mods_reg_ench_by_id(a);
+    if (m) return mods_reg_ench_apply_together(m, b);
+    if (!ench_def(b)) return a != b;   /* vanilla's against a mod's: Enchantment's this != ench */
+    return can_apply_together(a, b);
+}
+
+int ench_compatible(int a, int b) { return apply_together(a, b) && apply_together(b, a); }
 
 void ench_translated_name(int id, int level, char *out, int len) {
     const EnchDef *d = ench_def(id);
-    if (!d) { snprintf(out, (size_t)len, "?"); return; }
-    char key[64], lkey[64];
-    snprintf(key, sizeof key, "enchantment.%s", d->key);
+    const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+    if (!d && !m) { snprintf(out, (size_t)len, "?"); return; }
+    char key[200], lkey[64];
+    if (d) snprintf(key, sizeof key, "enchantment.%s", d->key);
+    else snprintf(key, sizeof key, "%s", m->key);
     const char *name = i18n(key);
-    char base[160];
-    snprintf(base, sizeof base, "%s%s", d->curse ? "\xC2\xA7" "c" : "", name);
-    if (level == 1 && d->max_level == 1) { snprintf(out, (size_t)len, "%s", base); return; }
+    char base[200];
+    int curse = d ? d->curse : m->curse, maxl = d ? d->max_level : m->max_level;
+    snprintf(base, sizeof base, "%s%s", curse ? "\xC2\xA7" "c" : "", name);
+    if (level == 1 && maxl == 1) { snprintf(out, (size_t)len, "%s", base); return; }
     snprintf(lkey, sizeof lkey, "enchantment.level.%d", level);
     snprintf(out, (size_t)len, "%s %s", base, i18n(lkey));
 }
@@ -267,15 +343,25 @@ int ench_calc_stack_enchantability(JRandom *r, int slot, int power, const ItemSt
     return n > power * 2 ? n : power * 2;
 }
 
+/* EnchantmentHelper.getEnchantmentDatas as Forge patches it: over Enchantment.REGISTRY, each enchantment that may be
+ * at the table (canApplyAtEnchantingTable, or isAllowedOnBooks for a book), its highest level from getMaxLevel down to
+ * getMinLevel whose enchantability range holds the level */
 int ench_get_datas(int level, const ItemStack *st, int allow_treasure, EnchData *out, int max) {
     int n = 0;
     int book = st->id == IT_BOOK;
-    for (int i = 0; i < N_ENCHANTS && n < max; i++) {
-        const EnchDef *d = &ENCHANTS[i];
-        if ((d->treasure && !allow_treasure) || (!type_can_enchant(d->type, st->id) && !book)) continue;
-        for (int lv = d->max_level; lv > 0; lv--) {
-            if (level < ench_min_enchantability(d->id, lv) || level > ench_max_enchantability(d->id, lv)) continue;
-            out[n].id = d->id;
+    ench_order();
+    for (int i = 0; i < g_ench_order_n && n < max; i++) {
+        int id = g_ench_order[i];
+        const EnchDef *d = ench_def(id);
+        const ModEnchDef *m = d ? NULL : mods_reg_ench_by_id(id);
+        int treasure = d ? d->treasure : m->treasure;
+        int table = d ? type_can_enchant(d->type, st->id) : mods_reg_ench_can_apply_table(m, st);
+        int books = d ? 1 : m->allowed_on_books;
+        int lo = d ? 1 : m->min_level, hi = d ? d->max_level : m->max_level;
+        if ((treasure && !allow_treasure) || !(table || (book && books))) continue;
+        for (int lv = hi; lv > lo - 1; lv--) {
+            if (level < ench_min_enchantability(id, lv) || level > ench_max_enchantability(id, lv)) continue;
+            out[n].id = id;
             out[n].level = lv;
             n++;
             break;
@@ -597,11 +683,25 @@ ItemStack anvil_update_output(AnvilLogic *a, const ItemStack *left, const ItemSt
     n3 += stack_repair_cost(left) + (has_right ? stack_repair_cost(right) : 0);
     a->material_cost = 0;
     if (has_right) {
+        /* ForgeHooks.onAnvilChange(this, left, right, output, name, baseCost): AnvilUpdateEvent - cancelled, no output;
+         * an output of the listener's, with its cost and material cost, in place of vanilla's */
+        ItemStack mod_out = {0};
+        int mod_cost = a->maximum_cost, mod_material = 0;
+        int ar = mods_event_anvil_update(left, right, a->has_name ? a->name : NULL, n3, &mod_out, &mod_cost, &mod_material);
+        if (ar == 0) { stack_free(&out); return none; }
+        if (ar == 2) {
+            stack_free(&out);
+            a->maximum_cost = mod_cost;
+            a->material_cost = mod_material;
+            return mod_out;
+        }
         EnchData rmap[64];
         int nr = right->id == IT_ENCHANTED_BOOK ? ench_get_enchantments(right, rmap, 64) : 0;
         int book = right->id == IT_ENCHANTED_BOOK && nr > 0;
         int max_damage = item_max_damage(out.id);
-        if (stack_is_damageable(&out) && repair_material(left->id) == right->id) {
+        /* a mod's item answers getIsRepairable itself (its front end, or a Lua item's repair material) */
+        int mod_rep = item_mod_repairable(left, right);
+        if (stack_is_damageable(&out) && (mod_rep >= 0 ? mod_rep : repair_material(left->id) == right->id)) {
             int k = out.damage < max_damage / 4 ? out.damage : max_damage / 4;
             if (k <= 0) { stack_free(&out); a->maximum_cost = 0; return none; }
             int used;
@@ -860,11 +960,24 @@ typedef struct {
     ItemStack slots[2];
     EnchantTable table;
     char title[128];
-    JRandom rand;                          /* GuiEnchantment.random */
-    int ticks;
-    float flip, oflip, flip_t, flip_a, open, oopen;
-    ItemStack last;
+    EnchantView v;
 } EnchExt;
+
+static void enchant_sync_view(EnchExt *x) {   /* the local container's fields, as a client's are */
+    for (int i = 0; i < 3; i++) {
+        x->v.levels[i] = x->table.levels[i];
+        x->v.clue[i] = x->table.clue[i];
+        x->v.world_clue[i] = x->table.world_clue[i];
+    }
+    x->v.xp_seed = x->table.xp_seed;
+}
+
+void ench_view_init(EnchantView *v) {
+    memset(v, 0, sizeof *v);
+    jr_seed(&v->rand, (int64_t)(plat_time() * 1000000.0) ^ (int64_t)(intptr_t)v);
+}
+
+void ench_view_free(EnchantView *v) { stack_free(&v->last); }
 
 static void enchant_recompute(EnchExt *x, Game *g) {
     int power = g->world ? ench_bookshelf_power(g->world, x->x, x->y, x->z) : 0;
@@ -875,8 +988,8 @@ static void enchant_changed(Container *c, int i) {
     if (i == 0 || i == 1) enchant_recompute(c->owner, c->g);
 }
 
-/* ContainerEnchantment.transferStackInSlot */
-static ItemStack transfer_enchant(Container *c, int n) {
+/* ContainerEnchantment.transferStackInSlot (also the server window's, net_gui.c) */
+ItemStack ench_transfer_stack(Container *c, int n) {
     ItemStack none = stack_make(0, 0, 0);
     ItemStack *s2 = c->slots[n].st;
     if (stack_empty(s2)) return none;
@@ -905,7 +1018,7 @@ static ItemStack transfer_enchant(Container *c, int n) {
     return ret;
 }
 
-static void enchant_draw_book(Game *g, EnchExt *x, float partial) {
+static void enchant_draw_book(Game *g, EnchantView *x, float partial) {
     Model *book = model_get("ModelBook");
     if (!book) return;
     int sf = g->scale_factor > 0 ? g->scale_factor : 1;
@@ -955,8 +1068,7 @@ static void enchant_draw_book(Game *g, EnchExt *x, float partial) {
     glColor4f(1, 1, 1, 1);
 }
 
-static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    EnchExt *x = cs->ext;
+void ench_view_draw_bg(EnchantView *x, struct ContainerScreen *cs, Game *g, int mx, int my, float partial, int lapis) {
     Player *p = g->player;
     int left = cs->left, top = cs->top;
     tex_bind(ENCH_TEX);
@@ -964,13 +1076,12 @@ static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float parti
     gui_draw_tex(left, top, 0, 0, cs->xsize, cs->ysize);
     enchant_draw_book(g, x, partial);
     /* the client container's xpSeed is the server value & 0xFFFFFFF0 */
-    jr_seed(&g_name_rand, (int64_t)(int32_t)((uint32_t)x->table.xp_seed & 0xFFFFFFF0u));
-    int lapis = stack_empty(&x->slots[1]) ? 0 : x->slots[1].count;
+    jr_seed(&g_name_rand, (int64_t)(int32_t)((uint32_t)x->xp_seed & 0xFFFFFFF0u));
     for (int i = 0; i < 3; i++) {
         int n6 = left + 60, n7 = n6 + 20, row = top + 14 + 19 * i;
         tex_bind(ENCH_TEX);
         glColor4f(1, 1, 1, 1);
-        int lvl = x->table.levels[i];
+        int lvl = x->levels[i];
         if (lvl == 0) {
             gui_draw_tex(n6, row, 0, 185, 108, 19);
             continue;
@@ -1002,6 +1113,12 @@ static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float parti
     }
 }
 
+static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    EnchExt *x = cs->ext;
+    enchant_sync_view(x);
+    ench_view_draw_bg(&x->v, cs, g, mx, my, partial, stack_empty(&x->slots[1]) ? 0 : x->slots[1].count);
+}
+
 static void enchant_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     (void)g; (void)mx; (void)my;
     EnchExt *x = cs->ext;
@@ -1009,14 +1126,13 @@ static void enchant_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
 }
 
-static void enchant_draw(Screen *s, Game *g, int mx, int my, float partial) {
-    ContainerScreen *cs = s->data;
-    EnchExt *x = cs->ext;
+/* GuiEnchantment.drawScreen's tooltip over an offer: the clue, then outside creative the level requirement or the
+ * lapis and level costs */
+void ench_view_draw_tooltip(const EnchantView *x, struct ContainerScreen *cs, Game *g, int mx, int my, int lapis) {
     Player *p = g->player;
-    cs_draw(s, g, mx, my, partial);
-    int lapis = stack_empty(&x->slots[1]) ? 0 : x->slots[1].count;
+    if (!p) return;
     for (int i = 0; i < 3; i++) {
-        int lvl = x->table.levels[i], clue = x->table.clue[i], wl = x->table.world_clue[i], cost = i + 1;
+        int lvl = x->levels[i], clue = x->clue[i], wl = x->world_clue[i], cost = i + 1;
         if (!cs_point_in_region(cs, 60, 14 + 19 * i, 108, 17, mx, my) || lvl <= 0 || wl < 0 || !ench_exists(clue)) continue;
         char name[160], l0[256], l2[256], l3[256];
         const char *lines[4];
@@ -1046,6 +1162,30 @@ static void enchant_draw(Screen *s, Game *g, int mx, int my, float partial) {
     }
 }
 
+static void enchant_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    ContainerScreen *cs = s->data;
+    EnchExt *x = cs->ext;
+    cs_draw(s, g, mx, my, partial);
+    enchant_sync_view(x);
+    ench_view_draw_tooltip(&x->v, cs, g, mx, my, stack_empty(&x->slots[1]) ? 0 : x->slots[1].count);
+}
+
+int ench_view_row_at(struct ContainerScreen *cs, int mx, int my) {
+    for (int i = 0; i < 3; i++) {
+        int n6 = mx - (cs->left + 60), n7 = my - (cs->top + 14 + 19 * i);
+        if (n6 >= 0 && n7 >= 0 && n6 < 108 && n7 < 19) return i;
+    }
+    return -1;
+}
+
+int ench_view_can_enchant(const EnchantView *v, Player *p, const ItemStack *item, const ItemStack *lapis, int row) {
+    if (!p || row < 0 || row > 2) return 0;
+    int n = row + 1, have = stack_empty(lapis) ? 0 : lapis->count;
+    if (have < n && !p->is_creative) return 0;
+    if (v->levels[row] <= 0 || stack_empty(item)) return 0;
+    return (p->xp_level >= n && p->xp_level >= v->levels[row]) || p->is_creative;
+}
+
 static void enchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     cs_mouse_down(s, g, mx, my, button);
@@ -1059,10 +1199,10 @@ static void enchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
 }
 
 /* GuiEnchantment.tickBook */
-static void enchant_tick_book(EnchExt *x) {
-    if (!stacks_equal(&x->slots[0], &x->last)) {
+void ench_view_tick(EnchantView *x, const ItemStack *item) {
+    if (!stacks_equal(item, &x->last)) {
         stack_free(&x->last);
-        x->last = stack_copy(&x->slots[0]);
+        x->last = stack_copy(item);
         do {
             int a = jr_next_int_n(&x->rand, 4);
             int b = jr_next_int_n(&x->rand, 4);
@@ -1072,7 +1212,7 @@ static void enchant_tick_book(EnchExt *x) {
     x->ticks++;
     x->oflip = x->flip;
     x->oopen = x->open;
-    int any = x->table.levels[0] || x->table.levels[1] || x->table.levels[2];
+    int any = x->levels[0] || x->levels[1] || x->levels[2];
     x->open += any ? 0.2f : -0.2f;
     if (x->open < 0.0f) x->open = 0.0f;
     if (x->open > 1.0f) x->open = 1.0f;
@@ -1089,7 +1229,8 @@ static int enchant_tick(ContainerScreen *cs, Game *g) {
         game_display_screen(g, NULL);
         return 1;
     }
-    enchant_tick_book(x);
+    enchant_sync_view(x);
+    ench_view_tick(&x->v, &x->slots[0]);
     return 0;
 }
 
@@ -1097,7 +1238,7 @@ static void enchant_close(ContainerScreen *cs, Game *g) {
     EnchExt *x = cs->ext;
     give_back(g, &x->slots[0]);
     give_back(g, &x->slots[1]);
-    stack_free(&x->last);
+    ench_view_free(&x->v);
 }
 
 static const ScreenClass ENCHANT_SCREEN_CLASS = {
@@ -1111,7 +1252,7 @@ Screen *screen_enchanting(Game *g, int x, int y, int z) {
     cs->ext = e;
     cs->texture = ENCH_TEX;
     e->x = x; e->y = y; e->z = z;
-    jr_seed(&e->rand, (int64_t)(plat_time() * 1000000.0) ^ (int64_t)(intptr_t)e);
+    ench_view_init(&e->v);
     e->table.xp_seed = player_xp_seed(g->player);
     Nbt *t = tile_get(g->world, x, y, z);
     const char *custom = t ? nbt_string(t, "CustomName", NULL) : NULL;
@@ -1121,7 +1262,7 @@ Screen *screen_enchanting(Game *g, int x, int y, int z) {
     container_add(c, &e->slots[1], INV_OTHER, 1, 35, 47, SK_ENCHANT_LAPIS);
     container_add_player_inventory(c, g->player, 8, 84);
     c->owner = e;
-    c->transfer = transfer_enchant;
+    c->transfer = ench_transfer_stack;
     c->changed = enchant_changed;
     cs->draw_bg = enchant_bg;
     cs->draw_fg = enchant_fg;
@@ -1259,49 +1400,64 @@ static void anvil_layout(ContainerScreen *cs, Game *g) {
     a->field.y = cs->top + 24;
 }
 
-static void anvil_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)g; (void)mx; (void)my; (void)partial;
-    AnvilExt *a = cs->ext;
+/* GuiRepair.drawGuiContainerBackgroundLayer: the window, the field's box (dark without an item), and the cross
+ * over the arrow when there are inputs but no output */
+void anvil_view_draw_bg(struct ContainerScreen *cs, const ItemStack *left, const ItemStack *right, const ItemStack *out) {
     tex_bind(ANVIL_TEX);
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
-    gui_draw_tex(cs->left + 59, cs->top + 20, 0, cs->ysize + (stack_empty(&a->slots[0]) ? 16 : 0), 110, 16);
-    if ((!stack_empty(&a->slots[0]) || !stack_empty(&a->slots[1])) && stack_empty(&a->slots[2]))
+    gui_draw_tex(cs->left + 59, cs->top + 20, 0, cs->ysize + (stack_empty(left) ? 16 : 0), 110, 16);
+    if ((!stack_empty(left) || !stack_empty(right)) && stack_empty(out))
         gui_draw_tex(cs->left + 99, cs->top + 45, cs->xsize, 0, 28, 21);
 }
 
-static void anvil_fg(ContainerScreen *cs, Game *g, int mx, int my) {
-    (void)mx; (void)my;
+static void anvil_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    (void)g; (void)mx; (void)my; (void)partial;
     AnvilExt *a = cs->ext;
+    anvil_view_draw_bg(cs, &a->slots[0], &a->slots[1], &a->slots[2]);
+}
+
+/* GuiRepair.drawGuiContainerForegroundLayer */
+void anvil_view_draw_fg(struct ContainerScreen *cs, Game *g, int max_cost, const ItemStack *out, int can_take) {
     glDisable(GL_LIGHTING);
     glDisable(GL_BLEND);
     cs_draw_label(i18n("container.repair"), 60, 6);
-    if (a->logic.maximum_cost <= 0) return;
+    if (max_cost <= 0) return;
     uint32_t color = 8453920;
     int show = 1;
     char num[16];
-    snprintf(num, sizeof num, "%d", a->logic.maximum_cost);
+    snprintf(num, sizeof num, "%d", max_cost);
     const char *str = I18N_FMT1("container.repair.cost", num);
-    if (a->logic.maximum_cost >= 40 && !g->player->is_creative) {
+    if (max_cost >= 40 && !(g->player && g->player->is_creative)) {
         str = i18n("container.repair.expensive");
         color = 0xFF6060;
-    } else if (stack_empty(&a->slots[2])) {
+    } else if (stack_empty(out)) {
         show = 0;
-    } else if (!anvil_can_take(&cs->c, 2)) {
+    } else if (!can_take) {
         color = 0xFF6060;
     }
     if (!show) return;
     uint32_t shade = 0xFF000000u | (color & 0xFCFCFC) >> 2 | (color & 0xFF000000u);
     int x = cs->xsize - 8 - font_width(str);
-    font_draw(str, (float)x, 68.0f, shade);
-    font_draw(str, (float)(x + 1), 67.0f, shade);
-    font_draw(str, (float)(x + 1), 68.0f, shade);
+    if (gui_is_unicode()) {   /* the unicode font gets a dark box instead of the three shadow copies */
+        gui_draw_rect(x - 3, 65, cs->xsize - 7, 77, 0xFF000000u);
+        gui_draw_rect(x - 2, 66, cs->xsize - 8, 76, 0xFF3B3B3Bu);
+    } else {
+        font_draw(str, (float)x, 68.0f, shade);
+        font_draw(str, (float)(x + 1), 67.0f, shade);
+        font_draw(str, (float)(x + 1), 68.0f, shade);
+    }
     font_draw(str, (float)x, 67.0f, color);
 }
 
+static void anvil_fg(ContainerScreen *cs, Game *g, int mx, int my) {
+    (void)mx; (void)my;
+    AnvilExt *a = cs->ext;
+    anvil_view_draw_fg(cs, g, a->logic.maximum_cost, &a->slots[2], anvil_can_take(&cs->c, 2));
+}
+
 /* GuiTextField.drawTextBox without background (text / disabled colour -1) */
-static void anvil_draw_field(AnvilExt *a) {
-    TextField *t = &a->field;
+void anvil_view_draw_field(TextField *t) {
     uint32_t color = 0xFFFFFF;
     int len = (int)strlen(t->text);
     if (t->line_scroll > len) t->line_scroll = len;
@@ -1322,7 +1478,7 @@ static void anvil_draw(Screen *s, Game *g, int mx, int my, float partial) {
     cs_draw(s, g, mx, my, partial);
     glDisable(GL_LIGHTING);
     glDisable(GL_BLEND);
-    anvil_draw_field(cs->ext);
+    anvil_view_draw_field(&((AnvilExt *)cs->ext)->field);
 }
 
 static void anvil_key(Screen *s, Game *g, int key, uint32_t chr) {
@@ -1401,14 +1557,10 @@ Screen *screen_anvil(Game *g, int x, int y, int z) {
 /* ================================================================== GuiBeacon */
 #define BEACON_TEX "textures/gui/container/beacon.png"
 
-enum { BB_CONFIRM, BB_CANCEL, BB_POWER };
-typedef struct { int x, y, kind, effect, tier, enabled, selected, u, v; } BeaconButton;
 typedef struct {
     int x, y, z;
     ItemStack payment;
-    int levels, primary, secondary;
-    BeaconButton btn[12];
-    int nbtn, built;
+    BeaconView v;
 } BeaconExt;
 
 static const int BEACON_EFFECTS[4][2] = {{EFF_SPEED, EFF_HASTE}, {EFF_RESISTANCE, EFF_JUMP_BOOST}, {EFF_STRENGTH, 0}, {EFF_REGENERATION, 0}};
@@ -1426,59 +1578,67 @@ static int potion_icon_index(int id) {   /* Potion.getStatusIconIndex */
     }
 }
 
-static BeaconButton *beacon_add_button(BeaconExt *b, int kind, int x, int y, int u, int v) {
+static BeaconButton *beacon_add_button(BeaconView *b, int kind, int x, int y, int u, int v) {
     BeaconButton *bt = &b->btn[b->nbtn++];
     memset(bt, 0, sizeof *bt);
     bt->kind = kind; bt->x = x; bt->y = y; bt->u = u; bt->v = v; bt->enabled = 1;
     return bt;
 }
 
-static BeaconButton *beacon_add_power(BeaconExt *b, int x, int y, int effect, int tier) {
+static BeaconButton *beacon_add_power(BeaconView *b, int x, int y, int effect, int tier) {
     int icon = potion_icon_index(effect);
-    BeaconButton *bt = beacon_add_button(b, BB_POWER, x, y, icon % 8 * 18, 198 + icon / 8 * 18);
+    BeaconButton *bt = beacon_add_button(b, BEACON_BTN_POWER, x, y, icon % 8 * 18, 198 + icon / 8 * 18);
     bt->effect = effect;
     bt->tier = tier;
     return bt;
 }
 
-/* GuiBeacon.initGui + the button part of updateScreen (positions relative to guiLeft / guiTop) */
-static void beacon_build(BeaconExt *b) {
-    b->nbtn = 0;
-    b->built = 0;
-    beacon_add_button(b, BB_CONFIRM, 164, 107, 90, 220)->enabled = !stack_empty(&b->payment) && b->primary != 0;
-    beacon_add_button(b, BB_CANCEL, 190, 107, 112, 220);
-    if (b->levels < 0) return;
-    b->built = 1;
-    for (int tier = 0; tier <= 2; tier++) {
-        int count = BEACON_EFFECT_COUNT[tier], width = count * 22 + (count - 1) * 2;
-        for (int j = 0; j < count; j++) {
-            int effect = BEACON_EFFECTS[tier][j];
-            BeaconButton *bt = beacon_add_power(b, 76 + j * 24 - width / 2, 22 + tier * 25, effect, tier);
-            if (tier >= b->levels) bt->enabled = 0;
-            else if (effect == b->primary) bt->selected = 1;
+/* GuiBeacon.updateScreen: the confirm button follows the payment and the primary power; the first time the levels
+ * are known (buttonsNotDrawn) the power buttons are made, each tier's centred over its row */
+void beacon_view_tick(BeaconView *b, int has_payment) {
+    int primary = beacon_valid_effect(b->primary);
+    if (!b->built && b->levels >= 0) {
+        b->built = 1;
+        for (int tier = 0; tier <= 2; tier++) {
+            int count = BEACON_EFFECT_COUNT[tier], width = count * 22 + (count - 1) * 2;
+            for (int j = 0; j < count; j++) {
+                int effect = BEACON_EFFECTS[tier][j];
+                BeaconButton *bt = beacon_add_power(b, 76 + j * 24 - width / 2, 22 + tier * 25, effect, tier);
+                if (tier >= b->levels) bt->enabled = 0;
+                else if (effect == primary) bt->selected = 1;
+            }
+        }
+        int count = BEACON_EFFECT_COUNT[3] + 1, width = count * 22 + (count - 1) * 2;
+        for (int j = 0; j < count - 1; j++) {
+            BeaconButton *bt = beacon_add_power(b, 167 + j * 24 - width / 2, 47, BEACON_EFFECTS[3][j], 3);
+            if (3 >= b->levels) bt->enabled = 0;
+            else if (BEACON_EFFECTS[3][j] == beacon_valid_effect(b->secondary)) bt->selected = 1;
+        }
+        if (primary) {
+            BeaconButton *bt = beacon_add_power(b, 167 + (count - 1) * 24 - width / 2, 47, primary, 3);
+            if (3 >= b->levels) bt->enabled = 0;
+            else if (primary == beacon_valid_effect(b->secondary)) bt->selected = 1;
         }
     }
-    int count = BEACON_EFFECT_COUNT[3] + 1, width = count * 22 + (count - 1) * 2;
-    for (int j = 0; j < count - 1; j++) {
-        BeaconButton *bt = beacon_add_power(b, 167 + j * 24 - width / 2, 47, BEACON_EFFECTS[3][j], 3);
-        if (3 >= b->levels) bt->enabled = 0;
-        else if (BEACON_EFFECTS[3][j] == b->secondary) bt->selected = 1;
-    }
-    if (b->primary) {
-        BeaconButton *bt = beacon_add_power(b, 167 + (count - 1) * 24 - width / 2, 47, b->primary, 3);
-        if (3 >= b->levels) bt->enabled = 0;
-        else if (b->primary == b->secondary) bt->selected = 1;
-    }
+    b->btn[0].enabled = has_payment && primary != 0;
 }
 
-static int beacon_button_hovered(ContainerScreen *cs, const BeaconButton *bt, int mx, int my) {
+/* GuiBeacon.initGui (the confirm and cancel buttons, buttonsNotDrawn), then updateScreen */
+void beacon_view_init(BeaconView *b, int has_payment) {
+    b->nbtn = 0;
+    b->built = 0;
+    beacon_add_button(b, BEACON_BTN_CONFIRM, 164, 107, 90, 220);
+    beacon_add_button(b, BEACON_BTN_CANCEL, 190, 107, 112, 220);
+    beacon_view_tick(b, has_payment);
+}
+
+static int beacon_button_hovered(struct ContainerScreen *cs, const BeaconButton *bt, int mx, int my) {
     int x = cs->left + bt->x, y = cs->top + bt->y;
     return mx >= x && my >= y && mx < x + 22 && my < y + 22;
 }
 
-static void beacon_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)g; (void)partial;
-    BeaconExt *b = cs->ext;
+/* drawGuiContainerBackgroundLayer (the window, the four payment items) and the buttons */
+void beacon_view_draw_bg(const BeaconView *b, struct ContainerScreen *cs, int mx, int my) {
     tex_bind(BEACON_TEX);
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
@@ -1497,26 +1657,65 @@ static void beacon_bg(ContainerScreen *cs, Game *g, int mx, int my, float partia
         else if (bt->selected) u += 22;
         else if (beacon_button_hovered(cs, bt, mx, my)) u += 66;
         gui_draw_tex(x, y, u, 219, 22, 22);
-        if (bt->kind == BB_POWER) tex_bind("textures/gui/container/inventory.png");
+        if (bt->kind == BEACON_BTN_POWER) tex_bind("textures/gui/container/inventory.png");
         gui_draw_tex(x + 2, y + 2, bt->u, bt->v, 18, 18);
     }
 }
 
-static void beacon_fg(ContainerScreen *cs, Game *g, int mx, int my) {
-    BeaconExt *b = cs->ext;
+/* drawGuiContainerForegroundLayer: the two headings and the hovered button's tooltip */
+void beacon_view_draw_fg(const BeaconView *b, struct ContainerScreen *cs, Game *g, int mx, int my) {
     font_draw_centered(i18n("tile.beacon.primary"), 62, 10, 0xE0E0E0);
     font_draw_centered(i18n("tile.beacon.secondary"), 169, 10, 0xE0E0E0);
     for (int i = 0; i < b->nbtn; i++) {
         const BeaconButton *bt = &b->btn[i];
         if (!beacon_button_hovered(cs, bt, mx, my)) continue;
         char text[128];
-        if (bt->kind == BB_CONFIRM) snprintf(text, sizeof text, "%s", i18n("gui.done"));
-        else if (bt->kind == BB_CANCEL) snprintf(text, sizeof text, "%s", i18n("gui.cancel"));
+        if (bt->kind == BEACON_BTN_CONFIRM) snprintf(text, sizeof text, "%s", i18n("gui.done"));
+        else if (bt->kind == BEACON_BTN_CANCEL) snprintf(text, sizeof text, "%s", i18n("gui.cancel"));
         else snprintf(text, sizeof text, "%s%s", i18n(potion_name(bt->effect)), bt->tier >= 3 && bt->effect != EFF_REGENERATION ? " II" : "");
         const char *line = text;
         gui_draw_tooltip(g, &line, 1, mx - cs->left, my - cs->top);
         break;
     }
+}
+
+int beacon_view_click(BeaconView *b, struct ContainerScreen *cs, int mx, int my, int has_payment) {
+    for (int i = 0; i < b->nbtn; i++) {
+        BeaconButton bt = b->btn[i];
+        if (!bt.enabled || !beacon_button_hovered(cs, &bt, mx, my)) continue;
+        gui_play_click();
+        if (bt.kind != BEACON_BTN_POWER) return bt.kind;
+        if (bt.selected) return -1;
+        if (bt.tier < 3) b->primary = bt.effect;   /* tileBeacon.setField(1 / 2, Potion.getIdFromPotion(effect)) */
+        else b->secondary = bt.effect;
+        beacon_view_init(b, has_payment);         /* buttonList.clear(); initGui(); updateScreen() */
+        return BEACON_BTN_POWER;
+    }
+    return -1;
+}
+
+/* [blocks] TileEntityBeacon.payment, which the container's slot is */
+static void beacon_payment_load(BeaconExt *b, Game *g) {
+    Nbt *t = g->world ? tile_get(g->world, b->x, b->y, b->z) : NULL;
+    stack_free(&b->payment);
+    memset(&b->payment, 0, sizeof b->payment);
+    if (t) tile_items_load(t, &b->payment, 1);
+}
+static void beacon_payment_store(BeaconExt *b, Game *g) {
+    Nbt *t = g->world ? tile_get(g->world, b->x, b->y, b->z) : NULL;
+    if (t) tile_items_save(g->world, t, &b->payment, 1);
+}
+static void beacon_after_click(ContainerScreen *cs, Game *g) { beacon_payment_store(cs->ext, g); }
+
+static void beacon_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    (void)g; (void)partial;
+    BeaconExt *b = cs->ext;
+    beacon_view_draw_bg(&b->v, cs, mx, my);
+}
+
+static void beacon_fg(ContainerScreen *cs, Game *g, int mx, int my) {
+    BeaconExt *b = cs->ext;
+    beacon_view_draw_fg(&b->v, cs, g, mx, my);
 }
 
 static int beacon_tick(ContainerScreen *cs, Game *g) {
@@ -1526,9 +1725,9 @@ static int beacon_tick(ContainerScreen *cs, Game *g) {
         game_display_screen(g, NULL);
         return 1;
     }
-    b->levels = nbt_get(t, "Levels") ? (int)nbt_int(t, "Levels", 0) : -1;
-    if (!b->built && b->levels >= 0) beacon_build(b);
-    b->btn[0].enabled = !stack_empty(&b->payment) && b->primary != 0;
+    beacon_payment_load(b, g);
+    b->v.levels = nbt_get(t, "Levels") ? (int)nbt_int(t, "Levels", 0) : -1;
+    beacon_view_tick(&b->v, !stack_empty(&b->payment));
     return 0;
 }
 
@@ -1536,42 +1735,33 @@ static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
     BeaconExt *b = cs->ext;
     if (button == 0) {
-        for (int i = 0; i < b->nbtn; i++) {
-            BeaconButton bt = b->btn[i];
-            if (!bt.enabled || !beacon_button_hovered(cs, &bt, mx, my)) continue;
-            gui_play_click();
-            if (bt.kind == BB_CANCEL) {
-                game_display_screen(g, NULL);
-                return;
-            }
-            if (bt.kind == BB_CONFIRM) {
-                /* NetHandlerPlayServer "MC|Beacon": consume one payment item, store the powers */
-                if (!stack_empty(&b->payment)) {
-                    b->payment.count--;
-                    st_normalize(&b->payment);
-                    Nbt *t = tile_get_or_create(g->world, b->x, b->y, b->z);
-                    if (t) {
-                        nbt_set_int(t, TAG_INT, "Primary", beacon_valid_effect(b->primary));
-                        nbt_set_int(t, TAG_INT, "Secondary", beacon_valid_effect(b->secondary));
-                        Chunk *ch = world_get_chunk_if_loaded(g->world, b->x >> 4, b->z >> 4);
-                        if (ch) ch->is_modified = 1;
-                    }
+        int r = beacon_view_click(&b->v, cs, mx, my, !stack_empty(&b->payment));
+        if (r == BEACON_BTN_CANCEL) { game_display_screen(g, NULL); return; }
+        if (r == BEACON_BTN_CONFIRM) {
+            /* NetHandlerPlayServer "MC|Beacon": consume one payment item, store the powers */
+            beacon_payment_load(b, g);
+            if (!stack_empty(&b->payment)) {
+                b->payment.count--;
+                st_normalize(&b->payment);
+                beacon_payment_store(b, g);
+                Nbt *t = tile_get_or_create(g->world, b->x, b->y, b->z);
+                if (t) {
+                    nbt_set_int(t, TAG_INT, "Primary", beacon_valid_effect(b->v.primary));
+                    nbt_set_int(t, TAG_INT, "Secondary", beacon_valid_effect(b->v.secondary));
+                    Chunk *ch = world_get_chunk_if_loaded(g->world, b->x >> 4, b->z >> 4);
+                    if (ch) ch->is_modified = 1;
                 }
-                game_display_screen(g, NULL);
-                return;
             }
-            if (bt.selected) break;
-            if (bt.tier < 3) b->primary = bt.effect;
-            else b->secondary = bt.effect;
-            beacon_build(b);
-            break;
+            game_display_screen(g, NULL);
+            return;
         }
+        if (r == BEACON_BTN_POWER) return;
     }
     cs_mouse_down(s, g, mx, my, button);
 }
 
 /* ContainerBeacon.transferStackInSlot */
-static ItemStack transfer_beacon(Container *c, int n) {
+ItemStack gui_transfer_beacon(Container *c, int n) {
     ItemStack none = stack_make(0, 0, 0);
     ItemStack *s2 = c->slots[n].st;
     if (stack_empty(s2)) return none;
@@ -1592,10 +1782,16 @@ static ItemStack transfer_beacon(Container *c, int n) {
 
 static void beacon_close(ContainerScreen *cs, Game *g) {
     BeaconExt *b = cs->ext;
+    beacon_payment_load(b, g);
     if (stack_empty(&b->payment)) { stack_free(&b->payment); return; }
-    ItemStack t = b->payment;
-    memset(&b->payment, 0, sizeof t);
-    player_toss_stack(g->player, t, 0);   /* ContainerBeacon.onContainerClosed: dropItem */
+    /* ContainerBeacon.onContainerClosed: beaconSlot.decrStackSize(getSlotStackLimit() = 1) is dropped (dropItem) */
+    ItemStack t = stack_copy(&b->payment);
+    t.count = 1;
+    b->payment.count--;
+    st_normalize(&b->payment);
+    beacon_payment_store(b, g);
+    stack_free(&b->payment);
+    player_toss_stack(g->player, t, 0);
 }
 
 static const ScreenClass BEACON_SCREEN_CLASS = {
@@ -1612,18 +1808,20 @@ Screen *screen_beacon(Game *g, int x, int y, int z) {
     cs->xsize = 230;
     cs->ysize = 219;
     b->x = x; b->y = y; b->z = z;
-    b->levels = t && nbt_get(t, "Levels") ? (int)nbt_int(t, "Levels", 0) : -1;
-    b->primary = t ? beacon_valid_effect((int)nbt_int(t, "Primary", 0)) : 0;
-    b->secondary = t ? beacon_valid_effect((int)nbt_int(t, "Secondary", 0)) : 0;
-    beacon_build(b);
+    b->v.levels = t && nbt_get(t, "Levels") ? (int)nbt_int(t, "Levels", 0) : -1;
+    b->v.primary = t ? beacon_valid_effect((int)nbt_int(t, "Primary", 0)) : 0;
+    b->v.secondary = t ? beacon_valid_effect((int)nbt_int(t, "Secondary", 0)) : 0;
+    beacon_payment_load(b, g);
+    beacon_view_init(&b->v, 0);
     Container *c = &cs->c;
     container_add(c, &b->payment, INV_OTHER, 0, 136, 110, SK_BEACON_PAYMENT);
     container_add_player_inventory(c, g->player, 36, 137);
     c->owner = b;
-    c->transfer = transfer_beacon;
+    c->transfer = gui_transfer_beacon;
     cs->draw_bg = beacon_bg;
     cs->draw_fg = beacon_fg;
     cs->on_tick = beacon_tick;
     cs->on_close = beacon_close;
+    cs->after_click = beacon_after_click;
     return screen_new(&BEACON_SCREEN_CLASS, cs);
 }

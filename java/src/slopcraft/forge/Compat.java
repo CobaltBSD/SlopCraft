@@ -19,6 +19,12 @@ final class Compat {
         net.minecraftforge.common.config.ConfigManager.sc_load(modid, classes);
     }
 
+    /** an annotation's values as the ASMDataTable holds them (the full shim's Compat makes FML's EnumHolders) */
+    static java.util.Map<String, Object> asmValues(java.util.Map<String, Object> values) { return values; }
+
+    /** an enum constant's name, as the scanner or the ASMDataTable holds it */
+    static String enumName(Object o) { return o instanceof ClassScanner.EnumValue ? ((ClassScanner.EnumValue) o).value : String.valueOf(o); }
+
     static IForgeRegistry<?> registryFor(Class<?> type) {
         return net.minecraftforge.registries.RegistryManager.registryFor(type);
     }

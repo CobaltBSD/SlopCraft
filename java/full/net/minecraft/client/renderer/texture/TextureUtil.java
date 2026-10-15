@@ -24,8 +24,17 @@ public class TextureUtil {
     /* the textures made here: id -> {width, height} and their pixels (ARGB) */
     private static final Map<Integer, int[]> SIZE = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<Integer, int[]> PIXELS = new java.util.concurrent.ConcurrentHashMap<>();
-    /** the texture bound last through bindTexture (uploadTextureMipmap writes to the bound one, as GL does) */
-    private static volatile int bound = -1;
+    /** the texture bound last through bindTexture on each texture unit (uploadTextureMipmap writes to the bound one
+     *  of the active unit, as GL does) */
+    private static final int[] BOUND = {-1, -1, -1, -1, -1, -1, -1, -1};
+    private static int boundNow() {
+        int u = slopcraft.forge.client.Draw.activeUnitIndex();
+        return u >= 0 && u < BOUND.length ? BOUND[u] : -1;
+    }
+    private static void bindNow(int id) {
+        int u = slopcraft.forge.client.Draw.activeUnitIndex();
+        if (u >= 0 && u < BOUND.length) BOUND[u] = id;
+    }
 
     public static int glGenTextures() { return AbstractTexture.sc_newId(null); }
 
@@ -36,16 +45,26 @@ public class TextureUtil {
     }
 
     public static void bindTexture(int textureId) {
-        bound = textureId;
+        bindNow(textureId);
         net.minecraft.client.renderer.GlStateManager.bindTexture(textureId);
     }
 
     /** GlStateManager.bindTexture: the texture GL's own calls on "the bound texture" mean (slopcraft.forge.client.GLTextures) */
-    public static void sc_bound(int textureId) { bound = textureId; }
+    public static void sc_bound(int textureId) { bindNow(textureId); }
+
+    /** the texture bound on the active unit (-1 for none) */
+    public static int sc_boundId() { return boundNow(); }
+
+    /** GL11.glTexImage2D of an image the driver keeps (slopcraft.forge.client.GLTextures): the texture is w x h, its
+     *  pixels the driver's - a later upload through this class makes them the engine's copy again */
+    public static void sc_driverImage(int id, int w, int h) {
+        SIZE.put(id, new int[] {w, h});
+        PIXELS.remove(id);
+    }
 
     /** GL11.glTexImage2D: the bound texture made w x h, with the pixels (ARGB) when there are any */
     public static void sc_image(int w, int h, int[] argb) {
-        int id = bound;
+        int id = boundNow();
         if (id < 0) return;
         SIZE.put(id, new int[] {w, h});
         PIXELS.put(id, argb != null && argb.length == w * h ? argb : new int[w * h]);
@@ -53,11 +72,12 @@ public class TextureUtil {
     }
 
     /** GL11.glTexSubImage2D: a rectangle of the bound texture */
-    public static void sc_subImage(int x, int y, int w, int h, int[] argb) { if (bound >= 0) put(bound, argb, w, h, x, y); }
+    public static void sc_subImage(int x, int y, int w, int h, int[] argb) { int b = boundNow(); if (b >= 0) put(b, argb, w, h, x, y); }
 
     /** the bound texture's width (0) or height (1), 0 for none */
     public static int sc_size(int which) {
-        int[] s = bound < 0 ? null : SIZE.get(bound);
+        int b = boundNow();
+        int[] s = b < 0 ? null : SIZE.get(b);
         return s == null ? 0 : s[which];
     }
 
@@ -67,6 +87,7 @@ public class TextureUtil {
         bindTexture(glTextureId);
         SIZE.put(glTextureId, new int[] {width, height});
         PIXELS.put(glTextureId, new int[Math.max(0, width * height)]);
+        push(glTextureId);       // vanilla's glTexImage2D of no pixels: the texture has its size (a framebuffer may draw into it)
     }
 
     private static void push(int id) {
@@ -80,6 +101,7 @@ public class TextureUtil {
         int[] s = SIZE.get(id);
         if (s == null) { allocateTextureImpl(id, 0, x + w, y + h); s = SIZE.get(id); }
         int[] p = PIXELS.get(id);
+        if (p == null) { p = new int[s[0] * s[1]]; PIXELS.put(id, p); }   // a driver's image (a framebuffer's) made the engine's
         for (int j = 0; j < h && y + j < s[1]; j++)
             for (int i = 0; i < w && x + i < s[0]; i++)
                 if (j * w + i < data.length) p[(y + j) * s[0] + x + i] = data[j * w + i];
@@ -109,8 +131,9 @@ public class TextureUtil {
 
     /** a mip chain's first level into the bound texture at (x, y) */
     public static void uploadTextureMipmap(int[][] p_147955_0_, int p_147955_1_, int p_147955_2_, int p_147955_3_, int p_147955_4_, boolean p_147955_5_, boolean p_147955_6_) {
-        if (bound >= 0 && p_147955_0_ != null && p_147955_0_.length > 0)
-            put(bound, p_147955_0_[0], p_147955_1_, p_147955_2_, p_147955_3_, p_147955_4_);
+        int b = boundNow();
+        if (b >= 0 && p_147955_0_ != null && p_147955_0_.length > 0)
+            put(b, p_147955_0_[0], p_147955_1_, p_147955_2_, p_147955_3_, p_147955_4_);
     }
 
     /** vanilla's: each level half the one before, its pixels the gamma-correct blend of four (transparent ones count

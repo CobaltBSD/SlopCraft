@@ -4,11 +4,13 @@
 
 /* Vanilla 1.12.2 has 81 EntityList entries. The headroom above that is for mod types, which
  * entity_type_register_mod appends after entity_types_init has filled the vanilla ones - so a mod can never
- * displace a vanilla type, change its index, or take its legacy id. */
-#define MAX_TYPES 512
+ * displace a vanilla type, change its index, or take its legacy id. Forge has no limit of its own, and a mod set
+ * has many (Advent of Ascension registers 740, a projectile for every gun among them): each type and its table are
+ * allocated as they come and never move, since an entity holds its type's address. */
+#define MAX_TYPES 8192
 
-static EntityType g_types[MAX_TYPES];
-static EntityVT g_vts[MAX_TYPES];
+typedef struct { EntityType t; EntityVT vt; } TypeSlot;
+static TypeSlot *g_types[MAX_TYPES];
 static int g_type_count;
 static int g_inited;
 static EntityType g_player_type;
@@ -120,10 +122,12 @@ static void resolve(EntityVT *v, const EntityType *t) {
 static void reg(const EntityType *t) {
     if (g_type_count >= MAX_TYPES) { log_warn("entity type table full"); return; }
     int i = g_type_count++;
-    g_types[i] = *t;
-    g_vts[i] = t->vt ? *t->vt : (EntityVT){0};
-    resolve(&g_vts[i], &g_types[i]);
-    g_types[i].vt = &g_vts[i];
+    TypeSlot *slot = xcalloc(1, sizeof *slot);
+    slot->t = *t;
+    slot->vt = t->vt ? *t->vt : (EntityVT){0};
+    resolve(&slot->vt, &slot->t);
+    slot->t.vt = &slot->vt;
+    g_types[i] = slot;
 }
 
 static const EntityType CORE_TYPES[] = {
@@ -172,7 +176,7 @@ const EntityType *entity_type_register_mod(const EntityType *def, const EntityTy
     if (!t.data_size && base) t.data_size = base->data_size;
     int i = g_type_count;
     reg(&t);
-    return g_type_count > i ? &g_types[i] : NULL;
+    return g_type_count > i ? &g_types[i]->t : NULL;
 }
 
 static const char *strip_ns(const char *n) {
@@ -184,30 +188,41 @@ const EntityType *entity_type_by_name(const char *name) {
     if (!name) return NULL;
     const char *s = strip_ns(name);
     for (int i = 0; i < g_type_count; i++) {
-        if (!strcmp(strip_ns(g_types[i].name), s)) return &g_types[i];
+        if (!strcmp(strip_ns(g_types[i]->t.name), s)) return &g_types[i]->t;
     }
     for (int i = 0; i < g_type_count; i++) {
-        if (g_types[i].old_name && !strcmp(g_types[i].old_name, name)) return &g_types[i];
+        if (g_types[i]->t.old_name && !strcmp(g_types[i]->t.old_name, name)) return &g_types[i]->t;
     }
-    /* common aliases */
-    if (!strcmp(s, "iron_golem")) return entity_type_by_name("villager_golem");
-    if (!strcmp(s, "snow_golem")) return entity_type_by_name("snowman");
-    if (!strcmp(s, "evoker")) return entity_type_by_name("evocation_illager");
-    if (!strcmp(s, "vindicator")) return entity_type_by_name("vindication_illager");
-    if (!strcmp(s, "illusioner")) return entity_type_by_name("illusion_illager");
-    if (!strcmp(s, "end_crystal")) return entity_type_by_name("ender_crystal");
+    /* EntityList knows only the 1.12 names: the 1.13 ones (iron_golem, snow_golem, evoker, vindicator, illusioner,
+     * end_crystal) are not aliases (audit: they were, so an entity saved or summoned under them loaded) [mobs agent] */
     if (!strcmp(s, "player")) return &g_player_type;
+    return NULL;
+}
+
+/* [player agent] EntityList.getClass(new ResourceLocation(id)): the namespace defaults to minecraft and both halves
+ * are lower-cased, then the registry name must match exactly - no 1.10 names ("PigZombie") and no later aliases
+ * ("iron_golem"); what NBT, spawn eggs and spawners name goes through this */
+const EntityType *entity_type_by_resource(const char *id) {
+    entity_types_init();
+    if (!id) return NULL;
+    char rl[256];
+    const char *colon = strchr(id, ':');
+    if (!colon) snprintf(rl, sizeof rl, "minecraft:%s", id);
+    else if (colon == id) snprintf(rl, sizeof rl, "minecraft:%s", id + 1);   /* ":name": an empty namespace */
+    else snprintf(rl, sizeof rl, "%.*s:%s", (int)(colon - id), id, colon + 1);
+    for (char *p = rl; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+    for (int i = 0; i < g_type_count; i++) if (!strcmp(g_types[i]->t.name, rl)) return &g_types[i]->t;
     return NULL;
 }
 
 const EntityType *entity_type_by_legacy_id(int id) {
     entity_types_init();
-    for (int i = 0; i < g_type_count; i++) if (g_types[i].legacy_id == id && id >= 0) return &g_types[i];
+    for (int i = 0; i < g_type_count; i++) if (g_types[i]->t.legacy_id == id && id >= 0) return &g_types[i]->t;
     return NULL;
 }
 
 int entity_type_count(void) { entity_types_init(); return g_type_count; }
-const EntityType *entity_type_at(int i) { entity_types_init(); return i >= 0 && i < g_type_count ? &g_types[i] : NULL; }
+const EntityType *entity_type_at(int i) { entity_types_init(); return i >= 0 && i < g_type_count ? &g_types[i]->t : NULL; }
 
 const char *entity_type_name(const Entity *e) {
     if (!e) return "";

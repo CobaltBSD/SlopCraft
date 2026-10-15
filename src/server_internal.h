@@ -14,9 +14,10 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z);        /* tileentity.c *
 void uuid_to_string(int64_t most, int64_t least, char *out);   /* entity.c */
 const char *i18n(const char *key);                             /* gui.c */
 void world_random_ticks(World *w, int pcx, int pcz, int radius);   /* world.c */
-void tile_furnaces_tick(World *w);                             /* tile_tick.c */
 void tile_entities_tick(World *w);
 void player_wake_up(Player *p);                                /* player.c / blocks */
+void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
+int  player_try_sleep_ex(Entity *e, int x, int y, int z, int facing, int post_event);   /* glue.c: EntityPlayer.trySleep */
 
 /* ChatType */
 enum { CHAT_CHAT = 0, CHAT_SYSTEM = 1, CHAT_GAME_INFO = 2 };
@@ -46,6 +47,8 @@ void sv_chunkmap_remove_player(ServerPlayer *sp, World *w);
 void sv_chunkmap_update_moving(ServerPlayer *sp);
 int  sv_chunkmap_watching(ServerPlayer *sp, World *w, int cx, int cz);
 int  sv_chunkmap_contains(World *w, int cx, int cz);
+void sv_chunkmap_queue_unwatched(World *w);   /* WorldServer.saveAllChunks: queue what no player's map holds */
+void sv_queue_unwatched_chunks(void);         /* server_net.c: the same for every world (saveAllWorlds) */
 void sv_chunkmap_set_view(World *w, int n);
 void sv_chunkmap_block_changed(World *w, int x, int y, int z);
 void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b);
@@ -71,6 +74,11 @@ void sv_track_player_removed(ServerPlayer *sp, World *w);      /* untrack + remo
 void sv_track_entity_removed(World *w, Entity *e);             /* World.onEntityRemoved (entity.c, before the free) */
 void sv_track_entity_added(World *w, Entity *e);               /* World.onEntityAdded (entity.c, as it joins) */
 void sv_track_chunk_sent(ServerPlayer *sp, World *w, int cx, int cz);   /* sendLeashedEntitiesInChunk */
+/* the Forge layer's EntityTracker / EntityTrackerEntry views (server_track.c) and PlayerChunkMap ops (server_chunks.c) */
+int  sv_track_ids(World *w, int *out, int max);
+int  sv_track_watchers(World *w, int id, int *out, int max);
+int  sv_track_player_op(World *w, int id, ServerPlayer *sp, int op);
+void sv_chunkmap_op(World *w, int op, int cx, int cz, ServerPlayer *sp);
 void sv_track_send_to_tracking(Entity *e, int id, const Buf *b, int and_self);
 int  sv_track_is_tracking(ServerPlayer *sp, Entity *e);
 void sv_track_update_visibility(ServerPlayer *sp);             /* updateVisibility */
@@ -95,6 +103,8 @@ void sv_send_entity_status_self(ServerPlayer *sp, int status);
 void sv_send_time(ServerPlayer *sp, World *w);
 void sv_send_spawn_position(ServerPlayer *sp, World *w);
 void sv_send_game_state(ServerPlayer *sp, int reason, float value);
+/* WorldServer.updateWeather's packets, after world_tick has moved w's rain and thunder strengths */
+void sv_weather_broadcast(World *w);
 uint32_t sv_identity_hash(void);   /* server_net.c: a System.identityHashCode-shaped value for a log line */
 void sv_send_world_border_init(ServerPlayer *sp);
 void sv_write_world_border(Buf *b, WorldBorder *wb, int action);   /* SPacketWorldBorder.writePacketData */
@@ -109,16 +119,20 @@ void sv_broadcast_player_list_latency(void);
 void sv_send_effects(ServerPlayer *sp);
 void sv_sync_boss_bars(ServerPlayer *sp);                        /* BossInfoServer: wither, ender dragon */
 void sv_sync_effects(ServerPlayer *sp);
-void sv_wake_player(ServerPlayer *sp);           /* EntityPlayerMP.wakeUpPlayer: out of bed, and the clients told */          /* the player's own effects that changed since the last call */
+void sv_wake_player(ServerPlayer *sp, int immediately, int set_spawn);   /* EntityPlayerMP.wakeUpPlayer */
 void sv_broadcast_time(void);                    /* SPacketTimeUpdate to every player, for its own world */
 void sv_send_title(ServerPlayer *sp, int action, const char *json, int fade_in, int stay, int fade_out);
 void sv_send_sound(ServerPlayer *sp, int sound_id, int category, double x, double y, double z, float vol, float pitch);
 void sv_send_custom_sound(ServerPlayer *sp, const char *name, int category, double x, double y, double z, float vol, float pitch);
 void sv_send_effect_packet(ServerPlayer *sp, int type, int x, int y, int z, int data, int global);
 void sv_send_particles(ServerPlayer *sp, int type, int long_distance, double x, double y, double z, float ox, float oy, float oz, float speed, int count, const int *args, int nargs);
+/* WorldServer.spawnParticle([player,] type, longDistance, x, y, z, count, dx, dy, dz, speed, args) */
+void sv_world_particles(World *w, ServerPlayer *only, int type, int long_distance, double x, double y, double z, int count,
+                        double dx, double dy, double dz, double speed, int param);
+int  sv_particles_in_reach(const ServerPlayer *sp, int long_distance, double x, double y, double z);
 void sv_send_resource_pack(ServerPlayer *sp, const char *url, const char *hash);
 void sv_send_scoreboard(ServerPlayer *sp);
-void sv_send_advancements(ServerPlayer *sp, int reset);
+void sv_flush_advancements(ServerPlayer *sp);                  /* PlayerAdvancements.flushDirty */
 void sv_send_recipe_book(ServerPlayer *sp);
 void sv_send_statistics(ServerPlayer *sp);
 void sv_send_tab_complete(ServerPlayer *sp, char (*list)[64], int n);
@@ -136,6 +150,9 @@ void sv_player_tick(ServerPlayer *sp);                         /* NetHandlerPlay
 void sv_player_sync(ServerPlayer *sp);                         /* onUpdateEntity's health / XP packets */
 void sv_player_set_game_type(ServerPlayer *sp, int gt);        /* EntityPlayerMP.setGameType */
 void sv_respawn(ServerPlayer *sp, int end_exit);               /* PlayerList.recreatePlayerEntity */
+/* World.playerEntities.contains(player): sp's world is w and World.removeEntity has not taken it out (the End's exit
+ * portal does, for as long as the credits run) */
+int  sv_player_in_world(const ServerPlayer *sp, const World *w);
 void sv_change_dimension(ServerPlayer *sp, int dim);           /* EntityPlayerMP.changeDimension */
 void sv_change_dimension_ex(ServerPlayer *sp, int dim, int place);   /* place 0: no portal (a mod's ITeleporter) */
 void sv_apply_pending_dimension_changes(void);                 /* the portals that fired during the world tick */
@@ -170,6 +187,7 @@ void sv_window_free(ServerPlayer *sp);
 void sv_window_tick(ServerPlayer *sp);                         /* detectAndSendChanges + canInteractWith */
 void sv_window_click(ServerPlayer *sp, PRead *r);              /* CPacketClickWindow */
 void sv_window_close(ServerPlayer *sp, int send);              /* closeScreen / closeContainer */
+void sv_window_close_packet(ServerPlayer *sp);                 /* processCloseWindow: closeContainer, inventory too */
 void sv_window_confirm(ServerPlayer *sp, int window, int action, int accepted);
 void sv_window_creative(ServerPlayer *sp, int slot, ItemStack st);
 void sv_window_enchant(ServerPlayer *sp, int window, int button);
@@ -192,7 +210,7 @@ void sv_window_ender_unbind(ServerPlayer *sp);
 
 /* ------------------------------------------------------------------ server_progress.c
  * statistics, advancements, the recipe book and the scoreboard of a player the server serves.  The four senders
- * declared above (sv_send_statistics / sv_send_advancements / sv_send_recipe_book / sv_send_scoreboard) live
+ * declared above (sv_send_statistics / sv_flush_advancements / sv_send_recipe_book / sv_send_scoreboard) live
  * there too. */
 void sv_progress_load(ServerPlayer *sp);                       /* stats/<uuid>.json + advancements/<uuid>.json */
 void sv_progress_save(ServerPlayer *sp);
@@ -201,8 +219,9 @@ void sv_progress_read_nbt(ServerPlayer *sp, const Nbt *tag);
 void sv_progress_join(ServerPlayer *sp);                       /* the advancement / recipe book / scoreboard sync */
 void sv_progress_tick(ServerPlayer *sp);                       /* the per-tick statistics and advancement triggers */
 void sv_progress_flush_recipes(ServerPlayer *sp);
+void sv_frame_maps(World *w, Entity *frame);                   /* [items] a framed map's updates for the world's players */
 void sv_send_maps(ServerPlayer *sp);                           /* SPacketMaps for the filled maps this player holds */              /* SPacketRecipeBook ADD for what was just unlocked */
-void sv_send_selected_tab(ServerPlayer *sp);                   /* SPacketSelectAdvancementsTab */
+void sv_select_advancement_tab(ServerPlayer *sp, const char *id);   /* setSelectedTab -> SPacketSelectAdvancementsTab */
 void sv_recipe_info(ServerPlayer *sp, int shown, const char *recipe, int gui_open, int filtering);
 void sv_recipe_info_by_id(ServerPlayer *sp, int registry_id);  /* CPacketRecipeInfo SHOWN (markSeen) */
 void sv_send_place_ghost_recipe(ServerPlayer *sp, int window, int registry_id);
@@ -222,6 +241,7 @@ ServerUser *sv_userlist_find(ServerUserList *l, const char *uuid, const char *na
 ServerUser *sv_userlist_add(ServerUserList *l);
 int  sv_userlist_remove(ServerUserList *l, ServerUser *u);
 void sv_usercache_add(const char *name, const char *uuid);
+void sv_usercache_load(void);   /* PlayerProfileCache's constructor (both servers) */
 int  sv_usercache_lookup(const char *name, char uuid[37], char real_name[17]);
 int  sv_is_banned(const char *uuid, const char *name, char *reason, size_t n);
 int  sv_is_ip_banned(const char *ip, char *reason, size_t n);

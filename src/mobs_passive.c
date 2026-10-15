@@ -1,6 +1,8 @@
 /* mobs_passive.c - passive animals: EntityPig, EntityCow, EntityMooshroom, EntitySheep, EntityChicken, EntityRabbit,
  * EntityWolf, EntityOcelot (the rest of the passive mobs are in mobs_passive2.c). */
 #include "entity_internal.h"
+#include "crafting.h"   /* EntitySheep: CraftingManager.findMatchingResult */
+#include "mods.h"   /* Forge's AnimalTameEvent / BabyEntitySpawnEvent (mods agent) */
 #include "gen_biome.h"   /* audit: GenBiome snow flag / class for EntityRabbit.getRandomRabbitType */
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
 
@@ -157,7 +159,13 @@ static int pig_interact(Entity *e, Entity *player, int hand) {
     if (animal_process_interact(e, player, hand)) return 1;
     ItemStack *st = held(player, hand);
     PigData *d = DATA(e, PigData);
-    if (!stack_empty(st) && st->id == I_NAME_TAG) return 0;   /* ItemStack.interactWithEntity handled by combat.c */
+    if (!stack_empty(st) && st->id == I_NAME_TAG) {
+        /* EntityPig.processInteract: itemstack.interactWithEntity, then true whatever the tag did. A named tag is
+         * applied by player_interact_entity (combat.c) when this answers 0, which has the same effect; an unnamed one
+         * does nothing but still ends the click (audit: it answered 0, so the click went on to the other hand) */
+        Nbt *disp = st->tag ? nbt_get(st->tag, "display") : NULL;
+        return !(disp && nbt_string(disp, "Name", NULL));
+    }
     if (d->saddled && e->passenger_count == 0) { entity_start_riding(player, e, 0); return 1; }
     if (!stack_empty(st) && st->id == I_SADDLE) return 0;
     return 0;
@@ -265,7 +273,10 @@ static int mooshroom_interact(Entity *e, Entity *player, int hand) {
     }
     if (!stack_empty(st) && st->id == I_SHEARS && ageable_growing_age(e) >= 0) {
         entity_set_dead(e);
+        /* both sides: the shearing client's own copy draws the puff; the cow, the mushrooms, the shears' wear and the
+         * sound are the server's (!world.isRemote) */
         world_spawn_particle(e->world, PT_EXPLOSION_LARGE, e->posX, e->posY + (double)(e->height / 2.0f), e->posZ, 0, 0, 0, 0);
+        if (e->world->is_remote) return 1;
         Entity *cow = entity_create(e->world, entity_type_by_name("cow"));
         entity_set_location_and_angles(cow, e->posX, e->posY, e->posZ, e->rotationYaw, e->rotationPitch);
         living_set_health(cow, e->health);
@@ -333,6 +344,18 @@ static void sheep_update_ai(Entity *e) {
     DATA(e, SheepData)->timer = t ? t->timer : 0;
 }
 
+/* EntitySheep.onLivingUpdate's isRemote branch: the head-down timer entity state 10 started runs out */
+static void sheep_client_tick(Entity *e) {
+    SheepData *d = DATA(e, SheepData);
+    d->timer = d->timer > 1 ? d->timer - 1 : 0;
+}
+
+/* EntitySheep.handleStatusUpdate(10) on a client: the grass eating animation (EntityAIEatGrass.startExecuting) */
+void sheep_handle_status(Entity *e, int state) {
+    if (state != 10 || !e->world || !e->world->is_remote || !entity_is_type(e, "sheep") || !e->data) return;
+    DATA(e, SheepData)->timer = 40;
+}
+
 static const char *const SHEEP_TABLES[16] = {
     "minecraft:entities/sheep/white", "minecraft:entities/sheep/orange", "minecraft:entities/sheep/magenta", "minecraft:entities/sheep/light_blue",
     "minecraft:entities/sheep/yellow", "minecraft:entities/sheep/lime", "minecraft:entities/sheep/pink", "minecraft:entities/sheep/gray",
@@ -383,17 +406,18 @@ static void sheep_eat_bonus(Entity *e) {
     if (entity_vt(e)->is_child(e)) ageable_age_up(e, 60, 0);
 }
 
-/* EnumDyeColor metadata -> dye damage mixing via the crafting recipe (approximated by vanilla dye mixing pairs) */
+/* EntitySheep.getDyeColorMixFromParents: the two parents' dye damages in a 2x1 crafting grid through
+ * CraftingManager.findMatchingResult (a mod's dye recipes included); a dye result gives the lamb's colour, anything
+ * else one parent's at random from the world Random (audit: a fixed table of the vanilla two-dye recipes) */
 static int dye_mix(int a, int b, JRandom *r) {
-    /* dye damage values */
-    int da = 15 - a, db = 15 - b;
-    static const int mixes[][3] = {
-        {1, 15, 9}, {15, 1, 9}, {1, 11, 14}, {11, 1, 14}, {4, 15, 12}, {15, 4, 12}, {2, 15, 10}, {15, 2, 10},
-        {0, 15, 8}, {15, 0, 8}, {8, 15, 7}, {15, 8, 7}, {4, 2, 6}, {2, 4, 6}, {4, 1, 5}, {1, 4, 5}, {5, 9, 13}, {9, 5, 13},
-    };
-    for (size_t i = 0; i < sizeof mixes / sizeof mixes[0]; i++)
-        if (mixes[i][0] == da && mixes[i][1] == db) return 15 - mixes[i][2];
-    return jr_next_bool(r) ? a : b;
+    int da = 15 - a, db = 15 - b;   /* EnumDyeColor.getDyeDamage */
+    ItemStack grid[2] = {stack_make(I_DYE, 1, da), stack_make(I_DYE, 1, db)};
+    ItemStack out = stack_make(0, 0, 0);
+    crafting_find(grid, 2, 1, &out);
+    int k = !stack_empty(&out) && out.id == I_DYE ? out.damage : (jr_next_bool(r) ? da : db);
+    stack_free(&out);
+    stack_free(&grid[0]); stack_free(&grid[1]);
+    return 15 - (k < 0 || k > 15 ? 0 : k);   /* EnumDyeColor.byDyeDamage: out of range reads as 0 */
 }
 
 static Entity *sheep_child(Entity *e, Entity *mate) {
@@ -432,7 +456,8 @@ static int sheep_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT SHEEP_VT = {
-    .construct = sheep_construct, .update_ai_tasks = sheep_update_ai, .loot_table = sheep_loot, .process_interact = sheep_interact,
+    .construct = sheep_construct, .update_ai_tasks = sheep_update_ai, .client_tick = sheep_client_tick, .loot_table = sheep_loot,
+    .process_interact = sheep_interact,
     .on_initial_spawn = sheep_initial, .eat_grass_bonus = sheep_eat_bonus, .create_child = sheep_child, .read_nbt = sheep_read,
     .write_nbt = sheep_write, .ambient_sound = sheep_ambient, .hurt_sound = sheep_hurt, .death_sound = sheep_death,
     .step_sound = sheep_step, .eye_height = sheep_eye, .get_int = sheep_get_int, .set_int = sheep_set_int, .y_offset = animal_y_offset,
@@ -461,8 +486,8 @@ static void chicken_construct(Entity *e) {
     ai_add(e, 7, &AI_LOOK_IDLE);
 }
 
-static void chicken_living_update(Entity *e) {
-    living_on_living_update(e);
+/* EntityChicken.onLivingUpdate after super, both sides: the wing flap (the egg laying is server-only) */
+static void chicken_update_flap(Entity *e) {
     ChickenData *d = DATA(e, ChickenData);
     d->o_flap = d->wing_rotation;
     d->o_flap_speed = d->dest_pos;
@@ -472,6 +497,12 @@ static void chicken_living_update(Entity *e) {
     d->wing_rot_delta = (float)((double)d->wing_rot_delta * 0.9);
     if (!e->onGround && e->motionY < 0.0) e->motionY *= 0.6;
     d->wing_rotation += d->wing_rot_delta * 2.0f;
+}
+
+static void chicken_living_update(Entity *e) {
+    living_on_living_update(e);
+    chicken_update_flap(e);
+    ChickenData *d = DATA(e, ChickenData);
     if (!(entity_vt(e)->is_child(e) || d->jockey || --d->egg_time > 0)) {
         entity_play_sound(e, "entity.chicken.egg", 1.0f, (jr_next_float(R(e)) - jr_next_float(R(e))) * 0.2f + 1.0f);
         entity_drop_item(e, stack_make(I_EGG, 1, 0), 0.0f);
@@ -521,7 +552,8 @@ static int chicken_get_float(const Entity *e, const char *k, float *o) {
 void chicken_set_jockey(Entity *e, int j) { if (entity_is_type(e, "chicken")) DATA(e, ChickenData)->jockey = j; }
 
 const EntityVT CHICKEN_VT = {
-    .construct = chicken_construct, .living_update = chicken_living_update, .fall = no_fall, .ambient_sound = chicken_ambient,
+    .construct = chicken_construct, .living_update = chicken_living_update, .client_tick = chicken_update_flap, .fall = no_fall,
+    .ambient_sound = chicken_ambient,
     .hurt_sound = chicken_hurt, .death_sound = chicken_death, .step_sound = chicken_step, .loot_table = chicken_loot,
     .create_child = chicken_child, .is_breeding_item = chicken_breeding, .experience = chicken_exp, .can_despawn = chicken_can_despawn,
     .eye_height = chicken_eye, .read_nbt = chicken_read, .write_nbt = chicken_write, .update_passenger = chicken_update_passenger,
@@ -682,18 +714,10 @@ static void rabbit_jump(Entity *e) {
     living_jump(e);
     double sp = e->lv->move.speed;
     if (sp > 0.0 && e->motionX * e->motionX + e->motionZ * e->motionZ < 0.010000000000000002) entity_move_relative(e, 0.0f, 0.0f, 1.0f, 0.1f);
-    /* setEntityState(1) -> handleStatusUpdate(1): createRunningParticles, jumpDuration 10, jumpTicks 0 */
-    int x = floor_i(e->posX), y = floor_i(e->posY - 0.20000000298023224), z = floor_i(e->posZ);
-    BState s = world_get_state(e->world, x, y, z);
-    if (bs_block(s)->cls->render_type(bs_block(s), s) != RENDER_INVISIBLE) {
-        int sid, meta = block_state_to_legacy(s, &sid);
-        float fx = jr_next_float(R(e)), fz = jr_next_float(R(e));
-        world_spawn_particle(e->world, PT_BLOCK_CRACK, e->posX + ((double)fx - 0.5) * (double)e->width, e->bb.minY + 0.1,
-                             e->posZ + ((double)fz - 0.5) * (double)e->width, -e->motionX * 4.0, 1.5, -e->motionZ * 4.0, sid | (meta << 12));
-    }
-    RabbitData *d = DATA(e, RabbitData);
-    d->jump_duration = 10;
-    d->jump_ticks = 0;
+    /* setEntityState(1): the clients' handleStatusUpdate(1) makes the running particles from their own copy's Random
+     * and restarts the hop animation (rabbit_handle_status). A WorldServer only sends the state, so this copy draws
+     * nothing for them; its jump counters are startJumping's alone (EntityRabbit.jump leaves them be). */
+    if (e->world && !e->world->is_remote) world_set_entity_state(e, 1);
 }
 
 static void rabbit_set_jumping(Entity *e, int j) {
@@ -737,7 +761,7 @@ static void rabbit_update_ai(Entity *e) {
         }
         Entity *tg = lv->attack_target;
         if (d->type == 99 && d->move_type_duration == 0 && tg && entity_dist_sq(e, tg) < 16.0) {
-            e->rotationYaw = (float)(atan2(tg->posZ - e->posZ, tg->posX - e->posX) * 57.2957763671875) - 90.0f;
+            e->rotationYaw = (float)(mh_atan2(tg->posZ - e->posZ, tg->posX - e->posX) * 57.2957763671875) - 90.0f;
             living_move_to(e, tg->posX, tg->posY, tg->posZ, lv->move.speed);
             rabbit_start_jumping(e);
             d->was_on_ground = 1;
@@ -747,7 +771,7 @@ static void rabbit_update_ai(Entity *e) {
                 Vec3d v = v3d(lv->move.x, lv->move.y, lv->move.z);
                 Path *p = lv->nav.path;
                 if (p && p->index < p->length) v = path_vector_at(p, e, p->index);
-                e->rotationYaw = (float)(atan2(v.z - e->posZ, v.x - e->posX) * 57.2957763671875) - 90.0f;
+                e->rotationYaw = (float)(mh_atan2(v.z - e->posZ, v.x - e->posX) * 57.2957763671875) - 90.0f;
                 rabbit_start_jumping(e);
             }
         } else if (!d->can_jump) {
@@ -757,11 +781,25 @@ static void rabbit_update_ai(Entity *e) {
     d->was_on_ground = e->onGround;
 }
 
-static void rabbit_living_update(Entity *e) {
-    living_on_living_update(e);
+/* EntityRabbit.onLivingUpdate after super, both sides: the hop animation's tick count */
+static void rabbit_update_jump(Entity *e) {
     RabbitData *d = DATA(e, RabbitData);
     if (d->jump_ticks != d->jump_duration) d->jump_ticks++;
     else if (d->jump_duration != 0) { d->jump_ticks = 0; d->jump_duration = 0; rabbit_set_jumping(e, 0); }
+}
+
+static void rabbit_living_update(Entity *e) {
+    living_on_living_update(e);
+    rabbit_update_jump(e);
+}
+
+/* EntityRabbit.handleStatusUpdate(1) on a client: createRunningParticles from this copy's Random, then a hop starts */
+void rabbit_handle_status(Entity *e, int state) {
+    if (state != 1 || !e->world || !e->world->is_remote || !entity_is_type(e, "rabbit") || !e->data) return;
+    entity_create_running_particles(e);
+    RabbitData *d = DATA(e, RabbitData);
+    d->jump_duration = 10;
+    d->jump_ticks = 0;
 }
 
 static int rabbit_attack_as_mob(Entity *e, Entity *t) {
@@ -851,6 +889,7 @@ static int rabbit_set_int(Entity *e, const char *k, int v) {
 const EntityVT RABBIT_VT = {
     .construct = rabbit_construct, .jump_motion = rabbit_jump_motion, .jump = rabbit_jump, .jump_helper = rabbit_jump_helper,
     .move_helper = rabbit_move_helper, .update_ai_tasks = rabbit_update_ai, .living_update = rabbit_living_update,
+    .client_tick = rabbit_update_jump,
     .attack_entity_as_mob = rabbit_attack_as_mob, .on_initial_spawn = rabbit_initial, .create_child = rabbit_child,
     .read_nbt = rabbit_read, .write_nbt = rabbit_write, .ambient_sound = rabbit_ambient, .hurt_sound = rabbit_hurt,
     .death_sound = rabbit_death, .loot_table = rabbit_loot, .is_breeding_item = rabbit_breeding, .get_int = rabbit_get_int, .set_int = rabbit_set_int,
@@ -935,13 +974,22 @@ static void wolf_living_update(Entity *e) {
     if (d->is_wet && !d->is_shaking && nav_no_path(e) && e->onGround) {
         d->is_shaking = 1;
         d->shake = d->prev_shake = 0.0f;
+        world_set_entity_state(e, 8);   /* the clients start shaking too (wolf_handle_status) */
     }
     if (!e->lv->attack_target && d->angry) d->angry = 0;
 }
 
-static void wolf_tick(Entity *e) {
-    living_tick(e);
-    if (e->isDead) return;
+/* EntityWolf.handleStatusUpdate(8) on a client: the shake starts */
+void wolf_handle_status(Entity *e, int state) {
+    if (state != 8 || !e->world || !e->world->is_remote || !entity_is_type(e, "wolf") || !e->data) return;
+    WolfData *d = DATA(e, WolfData);
+    d->is_shaking = 1;
+    d->shake = d->prev_shake = 0.0f;
+}
+
+/* EntityWolf.onUpdate after super.onUpdate, both sides: the begging head tilt and the shake after a swim, with the
+ * shake's splashes from each copy's own Random (only the client's world draws them) */
+static void wolf_update_animation(Entity *e) {
     WolfData *d = DATA(e, WolfData);
     d->head_course_old = d->head_course;
     d->head_course += ((d->begging ? 1.0f : 0.0f) - d->head_course) * 0.4f;
@@ -963,6 +1011,12 @@ static void wolf_tick(Entity *e) {
             }
         }
     }
+}
+
+static void wolf_tick(Entity *e) {
+    living_tick(e);
+    if (e->isDead) return;
+    wolf_update_animation(e);
 }
 
 static int wolf_attack_from(Entity *e, const DamageSource *s, float f) {
@@ -1011,7 +1065,10 @@ static int wolf_interact(Entity *e, Entity *player, int hand) {
         }
     } else if (!stack_empty(st) && st->id == I_BONE && !d->angry) {
         if (!entity_is_creative(player)) { st->count--; if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); } }
-        if (jr_next_int_n(R(e), 3) == 0) {
+        /* [particles] the roll, the taming and its hearts or smoke are the server's (!world.isRemote): a client's copy
+         * only eats the bone, and shows the result when status 7 / 6 arrives */
+        if (e->world->is_remote) return 1;
+        if (jr_next_int_n(R(e), 3) == 0 && mods_event_animal_tame(e, player)) {   /* Forge: AnimalTameEvent */
             tameable_set_tamed_by(e, player);
             nav_clear(e);
             wolf_set_attack_target(e, NULL);
@@ -1119,7 +1176,8 @@ static int wolf_set_float(Entity *e, const char *k, float v) {
 }
 const EntityVT WOLF_VT = {
     .construct = wolf_construct, .set_attack_target = wolf_set_attack_target, .update_ai_tasks = wolf_update_ai,
-    .living_update = wolf_living_update, .tick = wolf_tick, .attack_from = wolf_attack_from, .attack_entity_as_mob = wolf_attack_as_mob,
+    .living_update = wolf_living_update, .tick = wolf_tick, .client_tick = wolf_update_animation, .attack_from = wolf_attack_from,
+    .attack_entity_as_mob = wolf_attack_as_mob,
     .process_interact = wolf_interact, .ambient_sound = wolf_ambient, .hurt_sound = wolf_hurt, .death_sound = wolf_death,
     .step_sound = wolf_step, .sound_volume = wolf_volume, .loot_table = wolf_loot, .eye_height = wolf_eye,
     .vertical_face_speed = wolf_vface, .is_breeding_item = wolf_breeding, .max_spawned_in_chunk = wolf_max_spawned,
@@ -1197,7 +1255,8 @@ static int ocelot_interact(Entity *e, Entity *player, int hand) {
         AITask *tt = ai_find(e, &AI_TEMPT, 0);
         if ((!tt || tt->state) && !stack_empty(st) && st->id == I_FISH && entity_dist_sq(player, e) < 9.0) {
             if (!entity_is_creative(player)) { st->count--; if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); } }
-            if (jr_next_int_n(R(e), 3) == 0) {
+            if (e->world->is_remote) return 1;   /* [particles] the taming and its effect are the server's, as above */
+            if (jr_next_int_n(R(e), 3) == 0 && mods_event_animal_tame(e, player)) {   /* Forge: AnimalTameEvent */
                 tameable_set_tamed_by(e, player);
                 DATA(e, OcelotData)->cat_type = 1 + jr_next_int_n(&e->world->rand, 3);
                 tameable_play_tame_effect(e, 1);

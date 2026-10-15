@@ -13,6 +13,8 @@
 
 void entity_travel(Entity *e, float strafe, float vertical, float forward);
 int  entity_handle_water_movement(Entity *e);
+void entity_create_running_particles(Entity *e);   /* entity.c: Entity.createRunningParticles */
+void living_death_poof(Entity *e);                 /* entity_living.c: onDeathUpdate's twenty puffs */
 Entity *world_add_entity(World *w, Entity *e);
 Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
 const char *sound_type_break(SoundTypeId t);
@@ -22,6 +24,7 @@ float sound_type_pitch(SoundTypeId t);
 float liquid_height_percent(int level);
 void player_update_active_hand(Player *p);
 int  item_is_block_item(const Item *it);              /* item.c */
+void stack_on_block_destroyed(ItemStack *s, World *w, BState state, int x, int y, int z, Entity *e);   /* item.c */
 
 int player_xp_seed(Player *p);   /* gui_enchant.c */
 void horse_set_jump_power(Entity *e, int n);          /* mobs_passive2.c: IJumpingMount.setJumpPower */
@@ -35,6 +38,7 @@ Nbt *tile_get(World *w, int x, int y, int z);                   /* tileentity.c 
 float player_horse_jump_power(const Player *p) { return p->horse_jump_power; }
 
 static void add_exhaustion(Player *p, float f);
+void player_wake_up_ex(Player *p, int immediately, int set_spawn);   /* glue.c: EntityPlayer.wakeUpPlayer */
 
 /* EntityPlayer.jump: EntityLivingBase.jump (getJumpUpwardsMotion plus (amplifier + 1) * 0.1 with Jump Boost, and
  * the sprint nudge), then the exhaustion and the statistic EntityPlayer adds on top.  The server calls it too,
@@ -50,6 +54,7 @@ void player_jump(Player *p) {
         e->motionZ += (double)(mh_cos(f) * 0.2f);
     }
     e->isAirBorne = 1;
+    mods_event_living_jump(e);   /* the end of EntityLivingBase.jump: ForgeHooks.onLivingJump */
     add_exhaustion(p, e->sprinting ? 0.2f : 0.05f);
     e->jumpTicks = 10;
     stats_on_jump(p);
@@ -92,6 +97,7 @@ void player_free(Player *p) {
     stack_free(&p->cursor);
     stack_free(&p->dig_item);
     nbt_free(p->e.raw_nbt);   /* Tags / CommandStats (commands agent) */
+    free(p->e.passengers);
     void entity_free_living(Entity *e);   /* entity.c: attributes, modifiers, combat tracker, shoulder parrots */
     entity_free_living(&p->e);
     free(p);
@@ -110,9 +116,11 @@ void player_set_game_type(Player *p, int t) {
 
 ItemStack *player_held(Player *p) { return &p->main[p->current_item]; }
 
+/* EntityPlayer.getEyeHeight: 0.4 while gliding (or while updateSize has left the 0.6 x 0.6 gliding box) */
 float player_get_eye_height(const Player *p) {
     if (p->sleeping) return 0.2f;
-    if (entity_is_sneaking(&p->e)) return 1.62f - 0.08f;
+    if (entity_is_sneaking(&p->e) || p->e.height == 1.65f) return 1.62f - 0.08f;
+    if (entity_is_elytra_flying(&p->e) || p->e.height == 0.6f) return 0.4f;
     return 1.62f;
 }
 
@@ -189,6 +197,14 @@ void player_load(Player *p, const Nbt *t) {
     p->xp_level = (int)nbt_int(t, "XpLevel", 0);
     p->xp_total = (int)nbt_int(t, "XpTotal", 0);
     p->score = (int)nbt_int(t, "Score", 0);
+    /* EntityPlayer.readEntityFromNBT: SleepTimer, and a player saved asleep wakes up at once (wakeUpPlayer(true,
+     * true, false)) with bedLocation the block it lies in */
+    p->sleep_timer = (int)(int16_t)nbt_int(t, "SleepTimer", 0);
+    if (p->sleeping) {
+        p->bed_x = floor_i(e->posX); p->bed_y = floor_i(e->posY); p->bed_z = floor_i(e->posZ);
+        if (e->world) player_wake_up_ex(p, 1, 0);
+        else { entity_set_size(e, 0.6f, 1.8f); p->sleeping = 0; p->sleep_timer = 0; }
+    }
     if (nbt_get(t, "SpawnX")) {
         p->has_spawn = 1;
         p->spawn_x = (int)nbt_int(t, "SpawnX", 0);
@@ -408,9 +424,14 @@ void player_spawn_at_world_spawn(Player *p) {
 /* ------------------------------------------------------------------ food */
 /* [entities] EntityPlayer.addExhaustion: nothing while capabilities.disableDamage (creative / spectator), then
  * FoodStats.addExhaustion (capped at 40) */
+/* FoodStats.addExhaustion: capped at 40, no game-mode test (onUpdate's own regeneration cost uses it directly) */
+static void food_add_exhaustion(FoodStats *fs, float f) {
+    fs->exhaustion = f + fs->exhaustion < 40.0f ? fs->exhaustion + f : 40.0f;
+}
+
 static void add_exhaustion(Player *p, float f) {
     if (p->disable_damage || p->e.world->is_remote) return;
-    p->food.exhaustion = f + p->food.exhaustion < 40.0f ? p->food.exhaustion + f : 40.0f;
+    food_add_exhaustion(&p->food, f);
 }
 
 static void food_tick(Player *p) {
@@ -432,13 +453,13 @@ static void food_tick(Player *p) {
         if (++fs->food_timer >= 10) {
             float f = fs->saturation < 6.0f ? fs->saturation : 6.0f;
             entity_heal(&p->e, f / 6.0f);
-            add_exhaustion(p, f);
+            food_add_exhaustion(fs, f);
             fs->food_timer = 0;
         }
     } else if (regen && fs->food_level >= 18 && should_heal) {
         if (++fs->food_timer >= 80) {
             entity_heal(&p->e, 1.0f);
-            add_exhaustion(p, 6.0f);
+            food_add_exhaustion(fs, 6.0f);
             fs->food_timer = 0;
         }
     } else if (fs->food_level <= 0) {
@@ -505,6 +526,8 @@ static void living_base_tick(Player *p) {
     e->prevDistanceWalkedModified = e->distanceWalkedModified;
     e->prevPosX = e->posX; e->prevPosY = e->posY; e->prevPosZ = e->posZ;
     e->prevRotationPitch = e->rotationPitch; e->prevRotationYaw = e->rotationYaw;
+    /* spawnRunningParticles: the sprint dust, from the player's own Random on both sides (the client's draws it) */
+    if (e->sprinting && !e->inWater) entity_create_running_particles(e);
     entity_handle_water_movement(e);
     if (e->fire > 0) {
         if (e->fire % 20 == 0) entity_attack(e, DMG_ON_FIRE, 1.0f);
@@ -748,7 +771,10 @@ void player_tick(Player *p) {
          * would be items and orbs nobody else has (player_server_tick drops the real ones) */
         int remote = w && w->is_remote;
         if (!p->death_handled) { p->death_handled = 1; if (!remote) player_on_death(p); }
-        if (++e->deathTime == 20 && !remote) drop_death_xp(p);
+        if (++e->deathTime == 20) {
+            if (!remote) drop_death_xp(p);
+            living_death_poof(e);   /* onDeathUpdate's puffs: the client's own world draws them */
+        }
         return;
     }
     /* EntityPlayer.onUpdate */
@@ -757,6 +783,7 @@ void player_tick(Player *p) {
     if (p->sleeping) { if (++p->sleep_timer > 100) p->sleep_timer = 100; }
     else if (p->sleep_timer > 0 && ++p->sleep_timer >= 110) p->sleep_timer = 0;
     if (e->world && e->world->is_remote) entity_player_tick_client(p);   /* cooldowns, effect timers */
+    if (e->world && e->world->is_remote) mods_event_living_update(e);  /* EntityLivingBase.onUpdate's on the client */
     living_base_tick(p);
     /* EntityPlayerSP.onLivingUpdate */
     p->sprinting_ticks_left++;
@@ -867,6 +894,8 @@ void player_tick(Player *p) {
     e->cameraPitch += (tilt - e->cameraPitch) * 0.8f;
     if (e->onGround && p->is_flying && p->game_type != 3) p->is_flying = 0;
     if (!w->is_remote) food_tick(p);   /* [entities] FoodStats.onUpdate in every game mode (exhaustion gated above) */
+    entity_count_elytra_ticks(e);      /* EntityLivingBase.onUpdate: ticksElytraFlying */
+    entity_player_update_size(e);      /* EntityPlayer.onUpdate: updateSize */
     e->eyeHeight = player_get_eye_height(p);
     /* swing progress (EntityLivingBase.updateArmSwingProgress, 6 tick swing) */
     if (e->isSwingInProgress) {
@@ -901,7 +930,10 @@ void player_server_tick(Player *p) {
         /* EntityPlayer.onDeath's inventory.dropAllItems, and onDeathUpdate's XP orbs twenty ticks later - which a
          * served player never had either, so it respawned still carrying everything it died with */
         if (!p->death_handled) { p->death_handled = 1; player_on_death(p); }
-        if (++e->deathTime == 20) drop_death_xp(p);
+        if (++e->deathTime == 20) {
+            drop_death_xp(p);
+            living_death_poof(e);   /* the server's show nothing, but its Random moves as vanilla's */
+        }
         return;
     }
     /* EntityPlayer.onUpdate's first lines: a spectator passes through blocks and is never on the ground */
@@ -922,6 +954,12 @@ void player_server_tick(Player *p) {
     if (p->is_mp) player_server_travel(p);
     else if (!e->noClip) entity_do_block_collisions(e);
     if (p->dead) return;
+    /* EntityLivingBase.onUpdate's ticksElytraFlying after the travel (updateElytra wears the elytra out by it: without
+     * the count it stayed 0 and a served player's elytra never lost durability), then EntityPlayer.onUpdate's
+     * updateSize, which the eye height follows */
+    if (p->is_mp) entity_count_elytra_ticks(e);
+    entity_player_update_size(e);
+    e->eyeHeight = player_get_eye_height(p);
     food_tick(p);
 }
 
@@ -1030,6 +1068,9 @@ void player_drop_item(Player *p, int full_stack) {
     it->motionX += cos((double)a) * (double)f;
     it->motionY += (double)((jr_next_float(&e->rand) - jr_next_float(&e->rand)) * 0.1f);
     it->motionZ += sin((double)a) * (double)f;
+    /* EntityPlayer.dropItem(boolean) goes through ForgeHooks.onPlayerTossEvent: ItemTossEvent; a cancelled toss has
+     * no item (the stack is gone from the hand all the same, as under Forge) */
+    if (!w->is_remote && !mods_event_item_toss(it, e)) entity_set_dead(it);
 }
 
 /* The client's half of the actions below: EntityPlayerSP tells the server what it just did. With the world split
@@ -1054,8 +1095,9 @@ void player_swing_hand(Player *p, int hand) {
 
 /* ------------------------------------------------------------------ digging (PlayerControllerMP) */
 int player_can_harvest(Player *p, BState s) {
-    if (!blk_material(s)->requires_tool) return 1;
-    return stack_can_harvest(player_held(p), s);
+    /* EntityPlayer.canHarvestBlock ends in ForgeEventFactory.doPlayerHarvestCheck: PlayerEvent.HarvestCheck */
+    int can = !blk_material(s)->requires_tool || stack_can_harvest(player_held(p), s);
+    return mods_event_harvest_check(&p->e, s, can);
 }
 
 enum { ENCH_AQUA_AFFINITY = 6, ENCH_EFFICIENCY = 32, ENCH_SILK_TOUCH = 33, ENCH_FORTUNE = 35 };
@@ -1081,8 +1123,12 @@ float player_relative_hardness(Player *p, BState s, int x, int y, int z) {
     const Block *b = bs_block(s);
     float h = b->cls->block_hardness(b, s, p->e.world, x, y, z);
     if (h < 0.0f) return 0.0f;
-    if (!player_can_harvest(p, s)) return player_dig_speed(p, s) / h / 100.0f;
-    return player_dig_speed(p, s) / h / 30.0f;
+    /* Forge's getDigSpeed(state, pos) ends in ForgeEventFactory.getBreakSpeed: PlayerEvent.BreakSpeed; below 0, the
+     * block is not broken at all (ForgeHooks.blockStrength) */
+    float speed = mods_event_break_speed(&p->e, x, y, z, s, player_dig_speed(p, s));
+    if (speed < 0.0f) return 0.0f;
+    if (!player_can_harvest(p, s)) return speed / h / 100.0f;
+    return speed / h / 30.0f;
 }
 
 /* Block.canSilkHarvest: full-cube default state without a tile entity, plus the vanilla overrides */
@@ -1147,33 +1193,38 @@ static void harvest_block(Player *p, const Block *b, World *w, int x, int y, int
     stat_add_mined(p, s);   /* stats: Block.harvestBlock */
     if (block_plants_harvest(b, w, &p->e, x, y, z, s, tool)) return;
     if (can_silk_harvest(b) && ench_level(tool, ENCH_SILK_TOUCH) > 0) {
+        if (mods_listened(MOD_EV_HARVEST_DROPS)) {
+            /* Forge: the silk touch drop through ForgeEventFactory.fireBlockHarvesting(items, ..., 0, 1.0f, true) */
+            ItemStack one = silk_touch_drop(b, s);
+            ItemStack *drops = xmalloc(sizeof *drops);
+            int nd = 0;
+            float ch = 1.0f;
+            if (!stack_empty(&one)) drops[nd++] = one; else stack_free(&one);
+            mods_event_harvest_drops(w, x, y, z, s, &p->e, 0, 1, &ch, &drops, &nd);
+            for (int i = 0; i < nd; i++) block_spawn_as_entity(w, x, y, z, drops[i]);
+            free(drops);
+            return;
+        }
         block_spawn_as_entity(w, x, y, z, silk_touch_drop(b, s));
         return;
     }
     if (b->id == 79 && w->dimension == -1) return;                    /* ice vaporizes in the nether */
+    block_set_harvester(&p->e);                                       /* Forge's harvesters.set(player) */
     block_drop_as_item(b, w, x, y, z, s, ench_level(tool, ENCH_FORTUNE));
+    block_set_harvester(NULL);
     if (b->id == 79) {
         const Material *below = blk_material(world_get_state(w, x, y - 1, z));
         if (below->blocks_movement || below->liquid) world_set_state(w, x, y, z, block_by_id(8)->default_state, 3);
     }
 }
 
-/* ItemStack.onBlockDestroyed for the held tool: a tool wears by one (a sword by two) unless the block broke instantly */
-static void wear_tool_on_break(Player *p, const Block *b, BState s, World *w, int x, int y, int z) {
+/* ItemStack.onBlockDestroyed for the held stack (item.c: each item class's own wear, Unbreaking, the break effect and
+ * the statistics); PlayerControllerMP / PlayerInteractionManager empty the hand when it broke */
+static void wear_tool_on_break(Player *p, BState s, World *w, int x, int y, int z) {
     ItemStack *held = player_held(p);
-    const Item *it = item_by_id(held->id);
-    if (!stack_empty(held) && it && it->max_damage > 0) {
-        float hardness = b->cls->block_hardness(b, s, w, x, y, z);
-        if (hardness != 0.0f || (it->kind == ITEM_TOOL && strstr(it->name, "_sword"))) {
-            held->damage += it->kind == ITEM_TOOL && strstr(it->name, "_sword") ? 2 : 1;
-            if (held->damage > it->max_damage) {
-                stat_add_item(p, "stat.breakItem.", held->id, 1);   /* stats */
-                world_play_sound(w, &p->e, p->e.posX, p->e.posY, p->e.posZ, "entity.item.break", SC_PLAYERS, 0.8f, 0.8f + jr_next_float(&w->rand) * 0.4f);
-                stack_free(held);
-                memset(held, 0, sizeof *held);
-            }
-        }
-    }
+    if (stack_empty(held)) return;
+    stack_on_block_destroyed(held, w, s, x, y, z, &p->e);
+    if (held->count <= 0) { stack_free(held); memset(held, 0, sizeof *held); }
 }
 
 int player_destroy_block(Player *p, int x, int y, int z) {
@@ -1208,7 +1259,7 @@ int player_destroy_block(Player *p, int x, int y, int z) {
         if (r >= 0) {
             p->dig_y = -1;
             if (r && can) stat_add_mined(p, s);   /* Block.harvestBlock's addStat, in the engine's statistics */
-            if (!p->is_creative) wear_tool_on_break(p, b, s, w, x, y, z);
+            if (!p->is_creative) wear_tool_on_break(p, s, w, x, y, z);
             return r;
         }
     }
@@ -1244,12 +1295,15 @@ int player_destroy_block(Player *p, int x, int y, int z) {
     p->dig_y = -1;
     if (p->is_creative) stack_free(&te_item);
     if (!p->is_creative) {
-        /* Block.harvestBlock (the integrated server side): exhaustion + drops if harvestable */
-        if (ok) {
-            if (player_can_harvest(p, s)) harvest_block(p, b, w, x, y, z, s, held, &te_item, te_named);
-        }
+        /* PlayerInteractionManager.tryHarvestBlock: canHarvestBlock and a copy of the held stack are taken first, the
+         * held stack is worn (onBlockDestroyed), then Block.harvestBlock (exhaustion + drops) runs with the copy, so
+         * a tool that breaks on this block still applies its Fortune or Silk Touch */
+        int can = player_can_harvest(p, s);
+        ItemStack tool = stack_copy(held);
+        wear_tool_on_break(p, s, w, x, y, z);
+        if (ok && can) harvest_block(p, b, w, x, y, z, s, &tool, &te_item, te_named);
+        stack_free(&tool);
         stack_free(&te_item);   /* not harvested: the captured tile item is discarded */
-        wear_tool_on_break(p, b, s, w, x, y, z);
     }
     return ok;
 }
@@ -1437,19 +1491,22 @@ int player_use_item_on_block_ex(Player *p, int x, int y, int z, Facing face, Vec
         if (!pb->cls->is_replaceable(pb, w, x, y, z)) { px += FACE_DX[face]; py += FACE_DY[face]; pz += FACE_DZ[face]; }
         if (!mods_event_block_place(w, &p->e, px, py, pz, st->id)) return 0;
     }
-    AdvUseSnapshot adv_use; adv_use_begin(&adv_use, p, hand, x, y, z, face);   /* advancements: placed_block / useItem */
+    /* ItemStack.onItemUse: the item's onItemUse, and stat.useItem for this.item (the item the stack held, even when
+     * the use emptied it) when that answered SUCCESS - in creative too, before the server puts the count back.
+     * Every item counts here, a mod's included; FAIL and PASS count nothing. */
+    int used_id = st->id;
     if (p->is_creative) {
         int dmg = st->damage, cnt = st->count;
         int r = entity_item_use_on_block(w, &p->e, st, hand, x, y, z, face, hx, hy, hz);
         if (r == 0) r = stack_use_on_block(st, &p->e, w, x, y, z, hand, face, hx, hy, hz);
-        adv_use_end(&adv_use, r);   /* advancements */
+        if (r > 0) stat_use_item(&p->e, used_id);
         st->damage = dmg;
         st->count = cnt;
         return r > 0;
     }
     int r = entity_item_use_on_block(w, &p->e, st, hand, x, y, z, face, hx, hy, hz);
     if (r == 0) r = stack_use_on_block(st, &p->e, w, x, y, z, hand, face, hx, hy, hz);
-    adv_use_end(&adv_use, r);   /* advancements */
+    if (r > 0) stat_use_item(&p->e, used_id);
     if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
     return r > 0;
 }
@@ -1477,10 +1534,10 @@ int player_use_item(Player *p, int hand) {
     ItemStack *st = hand ? &p->offhand : player_held(p);
     if (stack_empty(st)) return 0;
     if (player_cooldown_active(&p->e, st->id)) return 0;          /* CooldownTracker */
-    AdvUseSnapshot adv_use; adv_use_begin(&adv_use, p, hand, 0, 0, 0, -1);   /* advancements: filled_bucket / useItem */
+    /* ItemStack.useItemRightClick counts nothing itself: stat.useItem is added inside the item classes that count
+     * their own use, at the point each does (projectiles.c, item.c, maps.c, item_use.c) */
     ItemStack before = p->is_creative ? stack_copy(st) : stack_make(0, 0, 0);
     int er = entity_item_right_click(p->e.world, &p->e, st, hand);
-    adv_use_end(&adv_use, er);   /* advancements */
     if (er != 0) {
         creative_restore_held(p, st, &before);
         stack_free(&before);
@@ -1490,7 +1547,6 @@ int player_use_item(Player *p, int hand) {
     const Item *it = item_by_id(st->id);
     if (!it || !it->cls || !it->cls->on_item_right_click) { stack_free(&before); return 0; }
     int r = it->cls->on_item_right_click(it, p->e.world, &p->e, hand);
-    adv_use_end(&adv_use, r);   /* advancements */
     creative_restore_held(p, st, &before);
     stack_free(&before);
     if (st->count <= 0) { stack_free(st); memset(st, 0, sizeof *st); }
@@ -1657,6 +1713,14 @@ void player_pick_entity(Player *p, Entity *e) {
 /* EntityPlayer.dropItem(stack, dropAround = true, traceItem = false): used when the inventory spills on death */
 static void drop_around(Player *p, ItemStack st) {
     Entity *e = &p->e;
+    if (entity_drops_capturing(e)) {
+        /* EntityPlayer.dropItem with captureDrops on: the item is made, flung and kept for PlayerDropsEvent */
+        float f = jr_next_float(&e->rand) * 0.5f;
+        float f1 = jr_next_float(&e->rand) * 6.2831855f;
+        entity_drops_capture_add(e, st, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, 1,
+                                 (double)(-mh_sin(f1) * f), 0.20000000298023224, (double)(mh_cos(f1) * f), 40);
+        return;
+    }
     Entity *it = entity_spawn_item(e->world, e->posX, e->posY - 0.30000001192092896 + (double)e->eyeHeight, e->posZ, st);
     if (!it) return;
     it->pickupDelay = 40;
@@ -1673,6 +1737,9 @@ static int keep_inventory(World *w) { return gamerule_int(w, "keepInventory", 0)
  * death motion. The XP orbs follow twenty ticks later (EntityLivingBase.onDeathUpdate). */
 void player_on_death(Player *p) {
     Entity *e = &p->e;
+    /* Forge's EntityPlayer.onDeath: captureDrops around dropAllItems, then PlayerDropsEvent on the server */
+    int capture = mods_listened(MOD_EV_LIVING_DROPS) && e->world && !e->world->is_remote;
+    if (capture) entity_drops_capture_begin(e);
     if (!keep_inventory(e->world) && p->game_type != 3) {
         ItemStack *lists[3] = {p->main, p->armor, &p->offhand};
         int sizes[3] = {INV_MAIN, INV_ARMOR, 1};
@@ -1689,6 +1756,7 @@ void player_on_death(Player *p) {
                     memset(&lists[l][i], 0, sizeof(ItemStack));
                 }
     }
+    if (capture) entity_drops_capture_end(e, "generic", NULL, 0, e->recentlyHit > 0);
     float yaw = (e->attackedAtYaw + e->rotationYaw) * 0.017453292f;
     e->motionX = (double)(-mh_cos(yaw) * 0.1f);
     e->motionZ = (double)(-mh_sin(yaw) * 0.1f);
@@ -1704,6 +1772,8 @@ static void drop_death_xp(Player *p) {
     if (keep_inventory(e->world) || p->game_type == 3) return;
     int xp = p->xp_level * 7;
     if (xp > 100) xp = 100;
+    /* ForgeEventFactory.getExperienceDrop (EntityLivingBase.onDeathUpdate, a player's included) */
+    if (!mods_event_living_xp_drop(e, NULL, &xp)) xp = 0;
     while (xp > 0) {
         int part = xp_orb_split(xp);
         xp -= part;

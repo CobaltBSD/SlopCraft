@@ -10,6 +10,7 @@
 #include "tile_tick.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 Nbt *nbt_clone(const Nbt *t);  /* item.c */
 
@@ -81,6 +82,11 @@ static int te_slots(const char *id) {
     return 0;
 }
 
+static void mark_chunk_modified(World *w, int x, int z) {
+    Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
+    if (c) c->is_modified = 1;
+}
+
 static Nbt **te_list(World *w, int x, int z, int create) {
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (!c) return NULL;
@@ -116,6 +122,74 @@ void tile_remove(World *w, int x, int y, int z) {
             return;
         }
     }
+}
+
+/* [blocks] World.tickableTileEntities is a list in the order tile entities joined the world: a chunk's own in the
+ * iteration order of its tileEntities HashMap when it loads (Chunk.onLoad -> World.addTileEntities), every other one
+ * when it is made (World.setTileEntity -> addTileEntity), and a tile entity put back by World.setTileEntity keeps its
+ * place. TileEntity.update runs in that order, which redstone built from hoppers, pistons and furnaces can see. The
+ * place is kept in the compound itself, in the value field a TAG_COMPOUND does not use (never saved): the low 32
+ * bits are the order key, the high 32 bits BlockPos.hashCode of the position it was handed out at, so a compound
+ * cloned to another position (a template, a moved block) counts as a new tile entity there. */
+static uint32_t te_pos_hash(int x, int y, int z) {           /* Vec3i.hashCode */
+    return ((uint32_t)y + (uint32_t)z * 31u) * 31u + (uint32_t)x;
+}
+
+void tile_order_assign(World *w, Nbt *t, int x, int y, int z) {
+    if (!t || t->type != TAG_COMPOUND) return;
+    if (++w->tile_order_seq == 0) w->tile_order_seq = 1;
+    t->v.i = (int64_t)((uint64_t)te_pos_hash(x, y, z) << 32 | w->tile_order_seq);
+}
+
+uint32_t tile_order_key(const Nbt *t, int x, int y, int z) {
+    if (!t || t->type != TAG_COMPOUND || (uint32_t)((uint64_t)t->v.i >> 32) != te_pos_hash(x, y, z)) return 0;
+    return (uint32_t)(uint64_t)t->v.i;
+}
+
+/* Chunk.onLoad: World.addTileEntities(tileEntities.values()). The map was filled in TileEntities list order by
+ * AnvilChunkLoader.loadEntities (Chunk.addTileEntity: one per position, the last one read wins), so the new keys
+ * follow java.util.HashMap's iteration order of those BlockPos keys. Compounds that already have a key (made while
+ * the chunk was being generated) keep it. */
+void tile_order_chunk_loaded(World *w, Chunk *c) {
+    if (!c || !c->tile_entities_nbt || c->tile_entities_nbt->count == 0) return;
+    Nbt *list = c->tile_entities_nbt;
+    int n = 0;
+    int32_t *hash = xmalloc(sizeof(int32_t) * (size_t)list->count);
+    int *idx = xmalloc(sizeof(int) * (size_t)list->count), *perm = xmalloc(sizeof(int) * (size_t)list->count);
+    for (int i = 0; i < list->count; i++) {
+        Nbt *t = list->children[i];
+        if (t->type != TAG_COMPOUND) continue;
+        int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", 0), z = (int)nbt_int(t, "z", 0);
+        if (tile_order_key(t, x, y, z)) continue;
+        hash[n] = (int32_t)te_pos_hash(x, y, z);
+        idx[n++] = i;
+    }
+    java_hashmap_order(hash, n, perm);
+    for (int k = 0; k < n; k++) {
+        Nbt *t = list->children[idx[perm[k]]];
+        tile_order_assign(w, t, (int)nbt_int(t, "x", 0), (int)nbt_int(t, "y", 0), (int)nbt_int(t, "z", 0));
+    }
+    free(hash); free(idx); free(perm);
+}
+
+/* World.setTileEntity(pos, te) of a tile entity that was taken out and is put back (BlockFurnace.setState): t, a
+ * compound of the tile at x/y/z that keeps its order key, replaces whatever compound the block change left there.
+ * Takes ownership of t. */
+void tile_put_back(World *w, int x, int y, int z, Nbt *t) {
+    Nbt **l = te_list(w, x, z, 1);
+    if (!l) { nbt_free(t); return; }
+    Nbt *list = *l;
+    for (int i = 0; i < list->count; i++) {
+        Nbt *o = list->children[i];
+        if (nbt_int(o, "x", 0) == x && nbt_int(o, "y", -1) == y && nbt_int(o, "z", 0) == z) {
+            nbt_free(o);
+            list->children[i] = t;
+            mark_chunk_modified(w, x, z);
+            return;
+        }
+    }
+    nbt_add(list, t);
+    mark_chunk_modified(w, x, z);
 }
 
 void tile_spawner_defaults(Nbt *t, const char *entity);
@@ -158,6 +232,7 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z) {
         nbt_set_int(t, TAG_LONG, "seed", 0);
     }
     nbt_add(*l, t);
+    tile_order_assign(w, t, x, y, z);   /* World.setTileEntity -> addTileEntity: last in the tickable list */
     Chunk *c = world_get_chunk_if_loaded(w, x >> 4, z >> 4);
     if (c) c->is_modified = 1;
     return t;
@@ -166,7 +241,12 @@ Nbt *tile_get_or_create(World *w, int x, int y, int z) {
 /* MobSpawnerBaseLogic.writeToNBT of a new TileEntityMobSpawner (spawnDelay 20, the constructor's defaults, spawnData
  * {id: entity}, no potentials so SpawnPotentials holds spawnData with weight 1). A spawner read from NBT without a
  * Delay tag starts at 0 (readFromNBT's getShort), so fresh ones need the fields written. */
+/* [adv] the spawner logic's state (tile_tick.h): a new logic's potentialSpawns is empty, readFromNBT starts over */
+void tile_spawner_mark_new(Nbt *t) { if (t) t->list_type = (TagType)SPAWNER_NEW; }
+void tile_spawner_mark_read(Nbt *t) { if (t) t->list_type = (TagType)SPAWNER_READ; }
+
 void tile_spawner_defaults(Nbt *t, const char *entity) {
+    tile_spawner_mark_new(t);
     nbt_set_int(t, TAG_SHORT, "Delay", 20);
     nbt_set_int(t, TAG_SHORT, "MinSpawnDelay", 200);
     nbt_set_int(t, TAG_SHORT, "MaxSpawnDelay", 800);
@@ -247,7 +327,15 @@ void tile_fill_loot(World *w, int x, int y, int z, Entity *player) {
     if (!w || w->is_remote) return;
     Nbt *t = tile_get(w, x, y, z);
     if (!t || !nbt_get(t, "LootTable")) return;
-    int slots = te_slots(nbt_string(t, "id", ""));
+    /* only TileEntityLockableLoot reads a loot table: chests, dispensers, droppers, hoppers and shulker boxes (a
+     * furnace, brewing stand or beacon never looks at one) */
+    const char *id = nbt_string(t, "id", "");
+    static const char *const LOOT[] = {"minecraft:chest", "minecraft:dispenser", "minecraft:dropper", "minecraft:hopper",
+                                       "minecraft:shulker_box"};
+    int lockable_loot = 0;
+    for (size_t i = 0; i < sizeof LOOT / sizeof LOOT[0]; i++) if (!strcmp(id, LOOT[i])) lockable_loot = 1;
+    if (!lockable_loot) return;
+    int slots = te_slots(id);
     float luck = player ? (float)entity_attribute(player, ATTR_LUCK) : 0.0f;   /* LootContext.Builder.withLuck */
     if (loot_fill_tile(w, t, slots, luck)) mark_dirty(w, x, z);
 }
@@ -387,29 +475,43 @@ int tile_comparator_output(World *w, int x, int y, int z) {
 
 /* InventoryHelper.dropInventoryItems (BlockContainer.breakBlock of chests, dispensers, hoppers, furnaces, brewing
  * stands); getStackInSlot rolls a pending loot table first. */
+/* InventoryHelper.spawnItemStack: InventoryHelper's own static Random (new Random(), so seeded from the clock - not the
+ * world's, whose sequence a broken chest must not move): an offset of 0.1..0.9 in the block, parts of 10..30 items, a
+ * small Gaussian velocity. Takes ownership of st. */
+Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);   /* entity.c */
+void inventory_helper_spawn_item_stack(World *w, double x, double y, double z, ItemStack st) {
+    static JRandom r;
+    static int ready;
+    if (!ready) { jr_seed(&r, (int64_t)time(NULL) * 1000000007LL ^ (int64_t)clock() ^ INT64_C(0x2545F4914F6CDD1D)); ready = 1; }
+    float fx = jr_next_float(&r) * 0.8f + 0.1f, fy = jr_next_float(&r) * 0.8f + 0.1f, fz = jr_next_float(&r) * 0.8f + 0.1f;
+    while (st.count > 0) {
+        int n = jr_next_int_n(&r, 21) + 10;
+        if (n > st.count) n = st.count;
+        ItemStack part = stack_copy(&st);
+        part.count = n;
+        st.count -= n;
+        Entity *e = entity_spawn_item(w, x + (double)fx, y + (double)fy, z + (double)fz, part);
+        if (!e) continue;
+        e->motionX = jr_next_gaussian(&r) * (double)0.05f;
+        e->motionY = jr_next_gaussian(&r) * (double)0.05f + (double)0.2f;
+        e->motionZ = jr_next_gaussian(&r) * (double)0.05f;
+    }
+    stack_free(&st);
+}
+
 void tile_drop_inventory(World *w, int x, int y, int z) {
     tile_fill_loot(w, x, y, z, NULL);
     Nbt *t = tile_get(w, x, y, z);
     if (!t) return;
-    Nbt *items = nbt_get(t, "Items");
-    for (int i = 0; items && i < items->count; i++) {
-        ItemStack s = stack_from_nbt(items->children[i]);
-        if (stack_empty(&s)) { stack_free(&s); continue; }
-        /* InventoryHelper.spawnItemStack */
-        float fx = jr_next_float(&w->rand) * 0.8f + 0.1f, fy = jr_next_float(&w->rand) * 0.8f + 0.1f, fz = jr_next_float(&w->rand) * 0.8f + 0.1f;
-        while (s.count > 0) {
-            int n = jr_next_int_n(&w->rand, 21) + 10;
-            if (n > s.count) n = s.count;
-            ItemStack part = stack_copy(&s);
-            part.count = n;
-            s.count -= n;
-            Entity *entity_spawn_item(World *w, double x, double y, double z, ItemStack stack);
-            Entity *e = entity_spawn_item(w, x + fx, y + fy, z + fz, part);
-            e->motionX = jr_next_gaussian(&w->rand) * (double)0.05f;
-            e->motionY = jr_next_gaussian(&w->rand) * (double)0.05f + (double)0.2f;
-            e->motionZ = jr_next_gaussian(&w->rand) * (double)0.05f;
-        }
-        stack_free(&s);
+    /* every slot in order (getSizeInventory: the tile's own slot count), each non-empty stack spawned */
+    int n = te_slots(nbt_string(t, "id", ""));
+    ItemStack slots[27];
+    memset(slots, 0, sizeof slots);
+    if (n > 27) n = 27;
+    tile_items_load(t, slots, n);
+    for (int i = 0; i < n; i++) {
+        if (stack_empty(&slots[i])) { stack_free(&slots[i]); continue; }
+        inventory_helper_spawn_item_stack(w, x, y, z, slots[i]);
     }
     Nbt *empty = nbt_new(TAG_LIST, "Items");
     empty->list_type = TAG_COMPOUND;
@@ -590,7 +692,8 @@ void tile_prepare_save(Nbt *list) {
         Nbt *t = list->children[i];
         if (t->type != TAG_COMPOUND) continue;
         const char *id = nbt_string(t, "id", "");
-        if (!strcmp(id, "minecraft:beacon")) nbt_remove(t, "CustomName");
+        /* TileEntityBeacon.writeToNBT: no custom name, and the payment slot (Items) lives in memory only */
+        if (!strcmp(id, "minecraft:beacon")) { nbt_remove(t, "CustomName"); nbt_remove(t, "Items"); }
         if (!strcmp(id, "minecraft:jukebox") && nbt_get(t, "Record")) {
             /* TileEntityJukebox.writeToNBT writes RecordItem only: a legacy Record becomes one */
             ItemStack r = jukebox_record_of(t);
@@ -649,7 +752,13 @@ Nbt *tile_client_nbt(World *w, int x, int y, int z) {
     static const char *const FULL[] = {"minecraft:banner", "minecraft:beacon", "minecraft:bed", "minecraft:end_gateway",
                                        "minecraft:flower_pot", "minecraft:piston", "minecraft:sign", "minecraft:structure_block",
                                        "minecraft:command_block"};
-    for (size_t i = 0; i < sizeof FULL / sizeof FULL[0]; i++) if (!strcmp(id, FULL[i])) return nbt_clone(t);
+    for (size_t i = 0; i < sizeof FULL / sizeof FULL[0]; i++) {
+        if (strcmp(id, FULL[i])) continue;
+        Nbt *c = nbt_clone(t);
+        /* TileEntityBeacon.getUpdateTag is writeToNBT: Levels, Primary and Secondary, not the name or the payment */
+        if (!strcmp(id, "minecraft:beacon")) { nbt_remove(c, "CustomName"); nbt_remove(c, "Items"); }
+        return c;
+    }
     Nbt *c = nbt_new(TAG_COMPOUND, NULL);                          /* TileEntity.writeInternal */
     nbt_set_string(c, "id", id);
     nbt_set_int(c, TAG_INT, "x", x);
@@ -715,8 +824,34 @@ int tile_shulker_make_drop(World *w, int x, int y, int z, int block_id, ItemStac
 }
 
 /* ItemBlock.setTileEntityNBT + bed/banner/skull specifics */
+/* NBTTagCompound.merge into a tile's compound: nested compounds merge, any other tag replaces the same-named one. At
+ * the top level x/y/z are the position (setInteger after the merge) and id is the tile entity's own (readFromNBT
+ * never reads it), so neither is taken; a different id still counts as a change (*id_differs). */
+static void te_nbt_merge(Nbt *dst, const Nbt *src, int top, int *id_differs) {
+    for (int i = 0; i < src->count; i++) {
+        const Nbt *c = src->children[i];
+        if (!c->name) continue;
+        if (top && (!strcmp(c->name, "x") || !strcmp(c->name, "y") || !strcmp(c->name, "z"))) continue;
+        if (top && !strcmp(c->name, "id")) {
+            const char *cur = nbt_string(dst, "id", "");
+            if (c->type != TAG_STRING || !c->str || strcmp(c->str, cur)) *id_differs = 1;
+            continue;
+        }
+        Nbt *d = nbt_get(dst, c->name);
+        if (c->type == TAG_COMPOUND && d && d->type == TAG_COMPOUND) { te_nbt_merge(d, c, 0, id_differs); continue; }
+        nbt_add(dst, nbt_clone(c));
+    }
+}
+
+/* PlayerList.canSendCommands for a player entity, registered by commands_init (server_players.c's); without it, the
+ * single-player rule: the world allows commands */
+int (*g_can_send_commands_hook)(Entity *player);
+static int can_send_commands(Entity *player) {
+    if (g_can_send_commands_hook) return g_can_send_commands_hook(player);
+    return player->world && player->world->info.allow_commands;
+}
+
 int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const ItemStack *st, int extra) {
-    (void)player;
     Nbt *t = tile_get_or_create(w, x, y, z);
     if (!t) return 0;
     int bid = BS_ID(world_get_state(w, x, y, z));
@@ -761,16 +896,27 @@ int tile_entity_apply_item(World *w, int x, int y, int z, Entity *player, const 
         mark_dirty(w, x, z);
         return 0;
     }
-    /* ItemBlock.setTileEntityNBT runs before Block.onBlockPlacedBy, so a display name wins over BlockEntityTag. */
+    /* ItemBlock.setTileEntityNBT runs before Block.onBlockPlacedBy, so a display name wins over BlockEntityTag. The
+     * tile's NBT gets BlockEntityTag merged in (NBTTagCompound.merge: nested compounds merge, everything else is
+     * replaced; x/y/z stay the position) and is read back only when that changed it, which is what the result says.
+     * A sign, a spawner or a command block (TileEntity.onlyOpsCanSetNbt) takes it only from a player who can send
+     * commands (PlayerList.canSendCommands) - with no player, never. */
     Nbt *bet = st->tag ? nbt_get(st->tag, "BlockEntityTag") : NULL;
-    int merged = bet && bet->type == TAG_COMPOUND;
-    for (int i = 0; merged && i < bet->count; i++) {
-        const char *n = bet->children[i]->name;
-        if (!n || !strcmp(n, "x") || !strcmp(n, "y") || !strcmp(n, "z")) continue;
-        nbt_add(t, nbt_clone(bet->children[i]));
-    }
     int cmd = bid == 137 || bid == 210 || bid == 211;   /* command_block, repeating_command_block, chain_command_block */
-    if (cmd && !merged) {
+    int ops_only = cmd || bid == 52 || bid == ID_STANDING_SIGN || bid == ID_WALL_SIGN;
+    int merged = 0;
+    if (bet && bet->type == TAG_COMPOUND && (!ops_only || (player && can_send_commands(player)))) {
+        size_t before_len = 0, after_len = 0;
+        uint8_t *before = nbt_serialize(t, &before_len);
+        int id_differs = 0;
+        te_nbt_merge(t, bet, 1, &id_differs);
+        uint8_t *after = nbt_serialize(t, &after_len);
+        merged = id_differs || before_len != after_len || (before && after && memcmp(before, after, before_len) != 0);
+        free(before);
+        free(after);
+        if (merged && bid == 52) tile_spawner_mark_read(t);   /* [adv] a spawner's readFromNBT */
+    }
+    if (cmd && !(bet && bet->type == TAG_COMPOUND)) {   /* no BlockEntityTag on the stack, applied or not */
         /* BlockCommandBlock.onBlockPlacedBy without a BlockEntityTag: TrackOutput from the sendCommandFeedback rule,
          * auto only for the chain command block */
         const char *fb = w->info.game_rules ? nbt_string(w->info.game_rules, "sendCommandFeedback", "true") : "true";

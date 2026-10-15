@@ -17,7 +17,7 @@
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Dmain=slopcraft_main -c src/game.c -o build/tmp/game_nomain.o
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc tests/test_dragon.c $(find src -name "*.o" ! -name game.o) \
  *     build/tmp/game_nomain.o -o build/test_dragon.exe -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm
  *   cd build && ./test_dragon.exe ..
  */
 #include "../src/entity_internal.h"
@@ -30,6 +30,7 @@
 #include <string.h>
 
 Nbt *tile_get(World *w, int x, int y, int z);
+void world_new_explosion(World *w, Entity *exploder, double x, double y, double z, float size, int fire, int smoke);
 #define TICK(e) entity_vt(e)->tick(e)
 
 static int fails, passes;
@@ -55,9 +56,12 @@ static int count_block_in_chunks(World *w, int cx0, int cz0, int cx1, int cz1, i
 static void test_structure_lookup(World *w) {
     ChunkGenerator *g = w->generator;
     int sx = 0, sz = 0;
+    /* MapGenStronghold.getNearestStructurePos reads this.world, which only MapGenBase.generate sets (a chunk generated
+     * or recreateStructures for one read from disk): before that, vanilla's lookup throws (-1 here) */
+    world_get_chunk(w, 0, 0);
     int found = structs_find_nearest(g, w, "Stronghold", 0, 0, &sx, &sz);
-    CHECK("Stronghold lookup finds a position", found, "at %d,%d", sx, sz);
-    if (!found) return;
+    CHECK("Stronghold lookup finds a position", found == 1, "at %d,%d (%d)", sx, sz, found);
+    if (found != 1) return;
     double d = sqrt((double)sx * sx + (double)sz * sz);
     /* first stronghold ring: 4*32 + (rand-0.5)*80 chunks from spawn, then snapped to a land biome within 112 */
     CHECK("Stronghold is in the first ring", d > 1000.0 && d < 3200.0, "distance %.0f blocks", d);
@@ -245,6 +249,73 @@ static int tick_until_phase_change(Entity *d, int limit) {
     return limit + 1;
 }
 
+/* ================================================================== 4b. MultiPartEntityPart
+ * The dragon's eight parts are entities of their own (ids dragon + 1 .. + 8, found by id and by the excluding box
+ * queries); hits land on a part and EntityDragon.attackEntityFromPart decides: the head takes the whole damage, any
+ * other part damage / 4 + min(damage, 1); only a player's or an explosion's damage counts; a sitting dragon sets an
+ * arrow on fire and refuses it; the dragon itself takes nothing but thorns. */
+static void test_parts(World *end) {
+    reset_fight_state(end);
+    Entity *d = spawn_dragon(end);
+    if (!d) return;
+    Entity **parts;
+    int np = entity_parts(d, &parts);
+    CHECK("the dragon has eight MultiPartEntityParts", np == 8, "%d", np);
+    if (np != 8) return;
+    int ids = 1;
+    for (int i = 0; i < 8; i++) ids &= parts[i]->id == d->id + 1 + i && world_entity_by_id(end, d->id + 1 + i) == parts[i];
+    CHECK("part ids follow the dragon's and resolve to the parts", ids, "dragon %d, head %d", d->id, parts[0]->id);
+    dragon_fight_living_update(d);
+    Entity *head = parts[DPART_HEAD], *body = parts[DPART_BODY];
+    CHECK("after an update the head is 1x1 and the body 5x3",
+          head->width == 1.0f && head->height == 1.0f && body->width == 5.0f && body->height == 3.0f &&
+          fabs((head->bb.maxX - head->bb.minX) - 1.0) < 1e-9 && fabs((body->bb.maxY - body->bb.minY) - 3.0) < 1e-9,
+          "head %.1fx%.1f body %.1fx%.1f", head->width, head->height, body->width, body->height);
+    CHECK("the head is 6.5 blocks ahead of the dragon", fabs(sqrt((head->posX - d->posX) * (head->posX - d->posX) +
+          (head->posZ - d->posZ) * (head->posZ - d->posZ)) - 6.5) < 0.6, "%.2f %.2f", head->posX - d->posX, head->posZ - d->posZ);
+    Entity *list[32];
+    /* the parts are found through the dragon's own chunk section (Chunk.getEntitiesWithinAABBForEntity): a box around
+     * the body, whose chunk the dragon is filed in, finds the body part */
+    int n = world_entities_in_aabb_parts(end, NULL, aabb_grow(body->bb, 0.1, 0.1, 0.1), NULL, NULL, list, 32), found = 0;
+    for (int i = 0; i < n; i++) found |= list[i] == body;
+    CHECK("the excluding box query finds the body part", found, "%d entities", n);
+
+    Player *pp = player_create(end);
+    DamageSource s = ds_player(&pp->e);
+    float h0 = d->health;
+    d->hurtResistantTime = 0;
+    int r = entity_attack_from(head, &s, 8.0f);
+    CHECK("a player's hit on the head takes the whole 8", r && d->health == h0 - 8.0f, "%.2f -> %.2f", h0, d->health);
+    h0 = d->health;
+    d->hurtResistantTime = 0;
+    r = entity_attack_from(body, &s, 8.0f);
+    CHECK("a player's hit on the body takes 8 / 4 + 1", r && d->health == h0 - 3.0f, "%.2f -> %.2f", h0, d->health);
+    h0 = d->health;
+    d->hurtResistantTime = 0;
+    Entity *z = entity_create_by_name(end, "zombie");
+    DamageSource m = ds_mob(z);
+    r = entity_attack_from(body, &m, 8.0f);
+    CHECK("a mob's hit on a part is taken but does nothing", r && d->health == h0, "r %d, %.2f -> %.2f", r, h0, d->health);
+    d->hurtResistantTime = 0;
+    r = entity_attack_from(d, &s, 8.0f);
+    CHECK("a hit on the dragon itself does nothing", !r && d->health == h0, "r %d, %.2f", r, d->health);
+    dragon_fight_set_phase(d, DP_SITTING_SCANNING);
+    Entity *arrow = arrow_create(end, &pp->e, 0);
+    DamageSource as = ds_arrow(arrow, &pp->e);
+    r = entity_attack_from(head, &as, 9.0f);
+    CHECK("a sitting dragon refuses an arrow and sets it on fire", !r && d->health == h0 && arrow->fire > 0,
+          "r %d, fire %d, %.2f", r, arrow->fire, d->health);
+    dragon_fight_set_phase(d, DP_HOLDING_PATTERN);
+    d->hurtResistantTime = 0;
+    world_new_explosion(end, NULL, head->posX, head->posY + 0.5, head->posZ, 4.0f, 0, 0);
+    CHECK("an explosion at the head damages the dragon through its parts", d->health < h0, "%.2f -> %.2f", h0, d->health);
+    entity_free(arrow);
+    entity_free(z);
+    entity_set_dead(d);
+    world_remove_dead_entities(end);
+    world_remove_entity_ptr(end, &pp->e);   /* player_create put it in the world: the phase tests want none */
+}
+
 static void test_phases(World *end) {
     reset_fight_state(end);
     Entity *d = spawn_dragon(end);
@@ -343,6 +414,40 @@ static void test_phases(World *end) {
     CHECK("the fight is marked finished", st.dragon_killed && st.previously_killed && st.has_exit_portal,
           "killed %d prev %d portal %d", st.dragon_killed, st.previously_killed, st.has_exit_portal);
     CHECK("one gateway was consumed", st.gateway_count == 19, "%d", st.gateway_count);
+}
+
+/* ================================================================== 4c. respawnDragon
+ * Four crystals on the sides of the exit portal (north, east, south, west, two out and one up): the portal pattern
+ * (DragonFightManager.portalPattern) is found from its end portal tile entities, every bedrock and portal block of
+ * it turns to end stone, and the podium is rebuilt without the portal. */
+static void test_respawn(World *end) {
+    DragonFightState st;
+    dragon_fight_get_state(end, &st);
+    if (!st.has_exit_portal) { CHECK("respawn needs the exit portal", 0, ""); return; }
+    static const int off[4][2] = {{0, -2}, {2, 0}, {0, 2}, {-2, 0}};
+    for (int i = 0; i < 3; i++) {
+        Entity *c = entity_create_by_name(end, "ender_crystal");
+        entity_set_location_and_angles(c, st.exit_x + off[i][0] + 0.5, st.exit_y + 1.0, st.exit_z + off[i][1] + 0.5, 0.0f, 0.0f);
+        world_add_entity(end, c);
+    }
+    dragon_fight_try_respawn(end);
+    DragonFightState s2;
+    dragon_fight_get_state(end, &s2);
+    CHECK("three crystals do not start a respawn", !s2.respawning, "");
+    Entity *c = entity_create_by_name(end, "ender_crystal");
+    entity_set_location_and_angles(c, st.exit_x + off[3][0] + 0.5, st.exit_y + 1.0, st.exit_z + off[3][1] + 0.5, 0.0f, 0.0f);
+    world_add_entity(end, c);
+    dragon_fight_try_respawn(end);
+    dragon_fight_get_state(end, &s2);
+    CHECK("the fourth crystal starts the respawn", s2.respawning, "");
+    int portal = 0;
+    for (int y = st.exit_y - 2; y <= st.exit_y + 4; y++)
+        for (int x = -4; x <= 4; x++)
+            for (int z = -4; z <= 4; z++)
+                if (BS_ID(world_get_state(end, st.exit_x + x, y, st.exit_z + z)) == 119) portal++;
+    CHECK("the exit portal is closed for the respawn", portal == 0, "%d end portal blocks", portal);
+    CHECK("the podium is rebuilt (bedrock pillar)", BS_ID(world_get_state(end, st.exit_x, st.exit_y + 1, st.exit_z)) == 7 &&
+          BS_ID(world_get_state(end, st.exit_x + 3, st.exit_y, st.exit_z)) == 7, "");
 }
 
 /* ================================================================== 5. end gateway teleport */
@@ -444,8 +549,12 @@ int main(int argc, char **argv) {
     test_dragon_fight_nbt(end);
     printf("---- end spikes\n");
     test_spikes(end);
+    printf("---- dragon parts\n");
+    test_parts(end);
     printf("---- dragon phases\n");
     test_phases(end);
+    printf("---- dragon respawn\n");
+    test_respawn(end);
     printf("---- end gateway\n");
     test_gateway(end);
 

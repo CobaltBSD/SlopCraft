@@ -279,7 +279,7 @@ static void gcf_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 
 static void gcf_key(Screen *s, Game *g, int key, uint32_t chr) {
     (void)s; (void)chr;
-    if (key == KEY_ESCAPE) game_display_screen(g, screen_create_world_resume());
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);   /* GuiScreen.keyTyped: closes to the title screen */
 }
 
 static void gcf_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((FlatData *)s->data)->list, delta); }
@@ -419,11 +419,7 @@ static void fp_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 static void fp_key(Screen *s, Game *g, int key, uint32_t chr) {
     FlatPresetsData *d = s->data;
     if (textfield_key(&d->export, key, chr)) { fp_update_validity(d); return; }
-    if (key == KEY_ESCAPE) {
-        char cur[1024];
-        flat_to_string(&g_flat, cur, sizeof cur);
-        game_display_screen(g, screen_create_flat_world(cur));
-    }
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);   /* GuiScreen.keyTyped: closes to the title screen */
 }
 
 static void fp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((FlatPresetsData *)s->data)->list, delta); }
@@ -637,31 +633,38 @@ static void cs_format(int id, float v, char *out, size_t n) {
     }
 }
 
-/* ChunkGeneratorSettings.Factory.toString(): the JSON gen_settings_parse() reads back */
+/* Float.toString, as Gson writes a Float (JsonWriter.value(Number) -> toString): "684.412", "3000.0", "1.0E-4" */
+static const char *jf(float f) {
+    static char bufs[8][40];
+    static int slot;
+    char *b = bufs[slot++ & 7];
+    options_java_float(f, b, (int)sizeof bufs[0]);
+    return b;
+}
+
+/* ChunkGeneratorSettings.Factory.toString(): Gson over Factory.Serializer, the fields in its order; the JSON
+ * gen_settings_parse() reads back */
 static void cs_to_json(const GenSettings *s, char *out, size_t n) {
     size_t k = 0;
     #define P(...) do { if (k < n) k += (size_t)snprintf(out + k, n - k, __VA_ARGS__); } while (0)
+    #define B(v) ((v) ? "true" : "false")
     P("{");
-    P("\"coordinateScale\":%g,\"heightScale\":%g,\"lowerLimitScale\":%g,\"upperLimitScale\":%g,",
-      (double)s->coordinateScale, (double)s->heightScale, (double)s->lowerLimitScale, (double)s->upperLimitScale);
-    P("\"depthNoiseScaleX\":%g,\"depthNoiseScaleZ\":%g,\"depthNoiseScaleExponent\":%g,",
-      (double)s->depthNoiseScaleX, (double)s->depthNoiseScaleZ, (double)s->depthNoiseScaleExponent);
-    P("\"mainNoiseScaleX\":%g,\"mainNoiseScaleY\":%g,\"mainNoiseScaleZ\":%g,\"baseSize\":%g,\"stretchY\":%g,",
-      (double)s->mainNoiseScaleX, (double)s->mainNoiseScaleY, (double)s->mainNoiseScaleZ,
-      (double)s->baseSize, (double)s->stretchY);
-    P("\"biomeDepthWeight\":%g,\"biomeDepthOffset\":%g,\"biomeScaleWeight\":%g,\"biomeScaleOffset\":%g,",
-      (double)s->biomeDepthWeight, (double)s->biomeDepthOffset, (double)s->biomeScaleWeight, (double)s->biomeScaleOffset);
-    P("\"seaLevel\":%d,\"useCaves\":%s,\"useDungeons\":%s,\"dungeonChance\":%d,", s->seaLevel,
-      s->useCaves ? "true" : "false", s->useDungeons ? "true" : "false", s->dungeonChance);
-    P("\"useStrongholds\":%s,\"useVillages\":%s,\"useMineShafts\":%s,\"useTemples\":%s,",
-      s->useStrongholds ? "true" : "false", s->useVillages ? "true" : "false",
-      s->useMineShafts ? "true" : "false", s->useTemples ? "true" : "false");
+    P("\"coordinateScale\":%s,\"heightScale\":%s,\"lowerLimitScale\":%s,\"upperLimitScale\":%s,",
+      jf(s->coordinateScale), jf(s->heightScale), jf(s->lowerLimitScale), jf(s->upperLimitScale));
+    P("\"depthNoiseScaleX\":%s,\"depthNoiseScaleZ\":%s,\"depthNoiseScaleExponent\":%s,",
+      jf(s->depthNoiseScaleX), jf(s->depthNoiseScaleZ), jf(s->depthNoiseScaleExponent));
+    P("\"mainNoiseScaleX\":%s,\"mainNoiseScaleY\":%s,\"mainNoiseScaleZ\":%s,\"baseSize\":%s,\"stretchY\":%s,",
+      jf(s->mainNoiseScaleX), jf(s->mainNoiseScaleY), jf(s->mainNoiseScaleZ), jf(s->baseSize), jf(s->stretchY));
+    P("\"biomeDepthWeight\":%s,\"biomeDepthOffset\":%s,\"biomeScaleWeight\":%s,\"biomeScaleOffset\":%s,",
+      jf(s->biomeDepthWeight), jf(s->biomeDepthOffset), jf(s->biomeScaleWeight), jf(s->biomeScaleOffset));
+    P("\"seaLevel\":%d,\"useCaves\":%s,\"useDungeons\":%s,\"dungeonChance\":%d,", s->seaLevel, B(s->useCaves),
+      B(s->useDungeons), s->dungeonChance);
+    P("\"useStrongholds\":%s,\"useVillages\":%s,\"useMineShafts\":%s,\"useTemples\":%s,", B(s->useStrongholds),
+      B(s->useVillages), B(s->useMineShafts), B(s->useTemples));
     P("\"useMonuments\":%s,\"useMansions\":%s,\"useRavines\":%s,\"useWaterLakes\":%s,\"waterLakeChance\":%d,",
-      s->useMonuments ? "true" : "false", s->useMansions ? "true" : "false", s->useRavines ? "true" : "false",
-      s->useWaterLakes ? "true" : "false", s->waterLakeChance);
+      B(s->useMonuments), B(s->useMansions), B(s->useRavines), B(s->useWaterLakes), s->waterLakeChance);
     P("\"useLavaLakes\":%s,\"lavaLakeChance\":%d,\"useLavaOceans\":%s,\"fixedBiome\":%d,\"biomeSize\":%d,\"riverSize\":%d,",
-      s->useLavaLakes ? "true" : "false", s->lavaLakeChance, s->useLavaOceans ? "true" : "false",
-      s->fixedBiome, s->biomeSize, s->riverSize);
+      B(s->useLavaLakes), s->lavaLakeChance, B(s->useLavaOceans), s->fixedBiome, s->biomeSize, s->riverSize);
     #define ORE(name, f) P("\"" name "Size\":%d,\"" name "Count\":%d,\"" name "MinHeight\":%d,\"" name "MaxHeight\":%d,", \
                            s->f##Size, s->f##Count, s->f##MinHeight, s->f##MaxHeight)
     ORE("dirt", dirt); ORE("gravel", gravel); ORE("granite", granite); ORE("diorite", diorite);
@@ -670,6 +673,7 @@ static void cs_to_json(const GenSettings *s, char *out, size_t n) {
     #undef ORE
     P("\"lapisSize\":%d,\"lapisCount\":%d,\"lapisCenterHeight\":%d,\"lapisSpread\":%d}",
       s->lapisSize, s->lapisCount, s->lapisCenterHeight, s->lapisSpread);
+    #undef B
     #undef P
 }
 
@@ -691,6 +695,9 @@ typedef struct {
 } CustomData;
 
 Screen *screen_customize_presets(void);
+/* the customize screen the presets were opened from (GuiCustomizeWorldScreen: the same object comes back to its page,
+ * its scroll and its "modified" flag) */
+static struct { int valid, page, modified; float amount; } g_cs_parent;
 
 static int cs_settings_equal(const GenSettings *a, const GenSettings *b) { return memcmp(a, b, sizeof *a) == 0; }
 
@@ -765,10 +772,14 @@ static void cs_draw_entry(ScrollList *l, int index, int x, int y, int w, int h, 
         const CEntry *e = cs_entry(d, index, c);
         if (!e) continue;
         if (e->kind == E_LABEL) {
+            /* GuiPageButtonList.createLabel: a centred GuiLabel, the row's whole width (less its x on both sides)
+             * when the other column is empty, else 150 wide; drawLabel puts its one line at y + 10 - 5 */
             const char *txt = i18n(e->caption);
             char buf[160];
             if (d->page == 3) { snprintf(buf, sizeof buf, "%s:", txt); txt = buf; }
-            font_draw(txt, (float)(g_game.scaled_width / 2 - 155 + c * 160), (float)(y + 5), 0xFFFFFF);
+            int lx = g_game.scaled_width / 2 - 155 + c * 160;
+            int lw = cs_entry(d, index, 1 - c) ? 150 : g_game.scaled_width - lx * 2;
+            font_draw_centered(txt, lx + lw / 2, y + 5, 0xFFFFFFFFu);
         } else if (e->kind == E_EDIT) {
             d->edit[index][c].y = y;
             textfield_draw(&d->edit[index][c]);
@@ -908,8 +919,12 @@ static void cs_mouse_down(Screen *s, Game *g, int x, int y, int button) {
             game_display_screen(g, screen_create_world_resume());
             return;
         }
-        case 305: {
+        case 305: {   /* the presets screen, which comes back to this one with its page, scroll and flag */
             cs_to_json(&d->settings, g_custom_json, sizeof g_custom_json);
+            g_cs_parent.valid = 1;
+            g_cs_parent.page = d->page;
+            g_cs_parent.amount = d->list.amount;
+            g_cs_parent.modified = d->settings_modified;
             game_display_screen(g, screen_customize_presets());
             return;
         }
@@ -986,11 +1001,7 @@ static void cs_mouse_up(Screen *s, Game *g, int x, int y, int button) {
 
 static void cs_key(Screen *s, Game *g, int key, uint32_t chr) {
     CustomData *d = s->data;
-    if (key == KEY_ESCAPE) {
-        if (d->confirm_mode) { d->confirm_mode = 0; cs_set_confirm_controls(d, 0); return; }
-        game_display_screen(g, screen_create_world_resume());
-        return;
-    }
+    if (key == KEY_ESCAPE) { game_display_screen(g, NULL); return; }   /* super.keyTyped first: to the title screen */
     if (d->confirm_mode) return;
     for (int r = 0; r < d->nrows; r++)
         for (int c = 0; c < 2; c++) {
@@ -1014,116 +1025,143 @@ Screen *screen_customize_world(const char *settings) {
     return screen_new(&CUSTOMIZE_CLASS, d);
 }
 
-/* ================================================================== GuiScreenCustomizePresets */
-typedef struct { const char *name_key; int icon_id; const char *json; } CustomPreset;
+/* ================================================================== GuiScreenCustomizePresets
+ * Vanilla's seven presets, each its 32 x 32 picture from textures/gui/presets and the settings its JSON gives
+ * (ChunkGeneratorSettings.Factory.jsonToFactory: what a preset leaves out keeps its default), shown and exported as
+ * Factory.toString writes them. The names are I18n.format'ed once, when the class is first loaded, as vanilla's
+ * static initializer does. */
+typedef struct { const char *name_key, *texture, *json; } CustomPreset;
 
 static const CustomPreset CUSTOM_PRESETS[] = {
-    {"createWorld.customize.custom.preset.waterWorld", 326,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":12.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":20,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":false,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":false,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.isleLand", 133,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":8.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":true,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":true,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.caveDelight", 7,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":12.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":true,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":true,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.mountains", 98,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":2.0,\"stretchY\":30.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":true,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":true,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.drought", 12,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":12.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":false,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":false,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":2,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.caveChaos", 1,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":12.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":true,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":true,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
-    {"createWorld.customize.custom.preset.goodLuck", 57,
-     "{\"coordinateScale\":684.412,\"heightScale\":684.412,\"lowerLimitScale\":512.0,\"upperLimitScale\":512.0,"
-     "\"depthNoiseScaleX\":200.0,\"depthNoiseScaleZ\":200.0,\"depthNoiseScaleExponent\":0.5,\"mainNoiseScaleX\":80.0,"
-     "\"mainNoiseScaleY\":160.0,\"mainNoiseScaleZ\":80.0,\"baseSize\":8.5,\"stretchY\":12.0,\"biomeDepthWeight\":1.0,"
-     "\"biomeDepthOffset\":0.0,\"biomeScaleWeight\":1.0,\"biomeScaleOffset\":0.0,\"seaLevel\":63,\"useCaves\":true,"
-     "\"useDungeons\":true,\"dungeonChance\":8,\"useStrongholds\":true,\"useVillages\":true,\"useMineShafts\":true,"
-     "\"useTemples\":true,\"useMonuments\":true,\"useMansions\":true,\"useRavines\":true,\"useWaterLakes\":true,"
-     "\"waterLakeChance\":4,\"useLavaLakes\":true,\"lavaLakeChance\":80,\"useLavaOceans\":false,\"fixedBiome\":-1,"
-     "\"biomeSize\":4,\"riverSize\":4}"},
+    {"createWorld.customize.custom.preset.waterWorld", "textures/gui/presets/water.png",
+     "{ \"coordinateScale\":684.412, \"heightScale\":684.412, \"upperLimitScale\":512.0, "
+     "\"lowerLimitScale\":512.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":5000.0, \"mainNoiseScaleY\":1000.0, "
+     "\"mainNoiseScaleZ\":5000.0, \"baseSize\":8.5, \"stretchY\":8.0, \"biomeDepthWeight\":2.0, "
+     "\"biomeDepthOffset\":0.5, \"biomeScaleWeight\":2.0, \"biomeScaleOffset\":0.375, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":false, "
+     "\"seaLevel\":255 }"},
+    {"createWorld.customize.custom.preset.isleLand", "textures/gui/presets/isles.png",
+     "{\"coordinateScale\":3000.0, \"heightScale\":6000.0, \"upperLimitScale\":250.0, "
+     "\"lowerLimitScale\":512.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":80.0, \"mainNoiseScaleY\":160.0, "
+     "\"mainNoiseScaleZ\":80.0, \"baseSize\":8.5, \"stretchY\":10.0, \"biomeDepthWeight\":1.0, "
+     "\"biomeDepthOffset\":0.0, \"biomeScaleWeight\":1.0, \"biomeScaleOffset\":0.0, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":false, "
+     "\"seaLevel\":63 }"},
+    {"createWorld.customize.custom.preset.caveDelight", "textures/gui/presets/delight.png",
+     "{\"coordinateScale\":684.412, \"heightScale\":684.412, \"upperLimitScale\":512.0, "
+     "\"lowerLimitScale\":512.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":5000.0, \"mainNoiseScaleY\":1000.0, "
+     "\"mainNoiseScaleZ\":5000.0, \"baseSize\":8.5, \"stretchY\":5.0, \"biomeDepthWeight\":2.0, "
+     "\"biomeDepthOffset\":1.0, \"biomeScaleWeight\":4.0, \"biomeScaleOffset\":1.0, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":false, "
+     "\"seaLevel\":63 }"},
+    {"createWorld.customize.custom.preset.mountains", "textures/gui/presets/madness.png",
+     "{\"coordinateScale\":738.41864, \"heightScale\":157.69133, \"upperLimitScale\":801.4267, "
+     "\"lowerLimitScale\":1254.1643, \"depthNoiseScaleX\":374.93652, \"depthNoiseScaleZ\":288.65228, "
+     "\"depthNoiseScaleExponent\":1.2092624, \"mainNoiseScaleX\":1355.9908, \"mainNoiseScaleY\":745.5343, "
+     "\"mainNoiseScaleZ\":1183.464, \"baseSize\":1.8758626, \"stretchY\":1.7137525, "
+     "\"biomeDepthWeight\":1.7553768, \"biomeDepthOffset\":3.4701107, \"biomeScaleWeight\":1.0, "
+     "\"biomeScaleOffset\":2.535211, \"useCaves\":true, \"useDungeons\":true, \"dungeonChance\":8, "
+     "\"useStrongholds\":true, \"useVillages\":true, \"useMineShafts\":true, \"useTemples\":true, "
+     "\"useRavines\":true, \"useWaterLakes\":true, \"waterLakeChance\":4, \"useLavaLakes\":true, "
+     "\"lavaLakeChance\":80, \"useLavaOceans\":false, \"seaLevel\":63 }"},
+    {"createWorld.customize.custom.preset.drought", "textures/gui/presets/drought.png",
+     "{\"coordinateScale\":684.412, \"heightScale\":684.412, \"upperLimitScale\":512.0, "
+     "\"lowerLimitScale\":512.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":1000.0, \"mainNoiseScaleY\":3000.0, "
+     "\"mainNoiseScaleZ\":1000.0, \"baseSize\":8.5, \"stretchY\":10.0, \"biomeDepthWeight\":1.0, "
+     "\"biomeDepthOffset\":0.0, \"biomeScaleWeight\":1.0, \"biomeScaleOffset\":0.0, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":false, "
+     "\"seaLevel\":20 }"},
+    {"createWorld.customize.custom.preset.caveChaos", "textures/gui/presets/chaos.png",
+     "{\"coordinateScale\":684.412, \"heightScale\":684.412, \"upperLimitScale\":2.0, "
+     "\"lowerLimitScale\":64.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":80.0, \"mainNoiseScaleY\":160.0, "
+     "\"mainNoiseScaleZ\":80.0, \"baseSize\":8.5, \"stretchY\":12.0, \"biomeDepthWeight\":1.0, "
+     "\"biomeDepthOffset\":0.0, \"biomeScaleWeight\":1.0, \"biomeScaleOffset\":0.0, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":false, "
+     "\"seaLevel\":6 }"},
+    {"createWorld.customize.custom.preset.goodLuck", "textures/gui/presets/luck.png",
+     "{\"coordinateScale\":684.412, \"heightScale\":684.412, \"upperLimitScale\":512.0, "
+     "\"lowerLimitScale\":512.0, \"depthNoiseScaleX\":200.0, \"depthNoiseScaleZ\":200.0, "
+     "\"depthNoiseScaleExponent\":0.5, \"mainNoiseScaleX\":80.0, \"mainNoiseScaleY\":160.0, "
+     "\"mainNoiseScaleZ\":80.0, \"baseSize\":8.5, \"stretchY\":12.0, \"biomeDepthWeight\":1.0, "
+     "\"biomeDepthOffset\":0.0, \"biomeScaleWeight\":1.0, \"biomeScaleOffset\":0.0, \"useCaves\":true, "
+     "\"useDungeons\":true, \"dungeonChance\":8, \"useStrongholds\":true, \"useVillages\":true, "
+     "\"useMineShafts\":true, \"useTemples\":true, \"useRavines\":true, \"useWaterLakes\":true, "
+     "\"waterLakeChance\":4, \"useLavaLakes\":true, \"lavaLakeChance\":80, \"useLavaOceans\":true, "
+     "\"seaLevel\":40 }"},
 };
 #define CUSTOM_PRESET_COUNT ((int)(sizeof CUSTOM_PRESETS / sizeof CUSTOM_PRESETS[0]))
+static char g_preset_names[CUSTOM_PRESET_COUNT][128];
 
 typedef struct {
     ButtonList buttons;
     ScrollList list;
     TextField export;
-    int inited;
 } CustomPresetsData;
 
-static void cp_update_validity(CustomPresetsData *d) {
+static void cp_update_validity(CustomPresetsData *d) {   /* updateButtonValidity: hasValidSelection */
     Button *b = bl_find(&d->buttons, 0);
-    if (b) b->enabled = (d->list.selected > -1 && d->list.selected < CUSTOM_PRESET_COUNT) || strlen(d->export.text) > 1;
+    if (b) b->enabled = (d->list.selected > -1 && d->list.selected < CUSTOM_PRESET_COUNT) || strlen(d->export.text) > 1;   /* (the JSON is ASCII) */
+}
+
+/* ListPreset.blitIcon: a light top and left edge, a darker bottom and right one, the picture inside */
+static void cp_blit_icon(int x, int y, const char *texture) {
+    int n3 = x + 5;
+    gui_draw_rect(n3 - 1, y - 1, n3 + 32 + 1, y, 0xFFE0E0E0u);              /* drawHorizontalLine(n3 - 1, n3 + 32, y - 1) */
+    gui_draw_rect(n3 - 1, y + 32, n3 + 32 + 1, y + 33, 0xFFA0A0A0u);        /* drawHorizontalLine(.., y + 32) */
+    gui_draw_rect(n3 - 1, y, n3, y + 32, 0xFFE0E0E0u);                      /* drawVerticalLine(n3 - 1, y - 1, y + 32) */
+    gui_draw_rect(n3 + 32, y, n3 + 33, y + 32, 0xFFA0A0A0u);                /* drawVerticalLine(n3 + 32, ..) */
+    glColor4f(1, 1, 1, 1);
+    tex_bind(texture);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); glVertex2i(n3, y + 32);
+    glTexCoord2f(1, 1); glVertex2i(n3 + 32, y + 32);
+    glTexCoord2f(1, 0); glVertex2i(n3 + 32, y);
+    glTexCoord2f(0, 0); glVertex2i(n3, y);
+    glEnd();
 }
 
 static void cp_draw_entry(ScrollList *l, int index, int x, int y, int w, int h, int mx, int my, int hovered) {
     (void)l; (void)w; (void)h; (void)mx; (void)my; (void)hovered;
-    draw_slot_icon_bg(x + 1, y + 1);
-    ItemStack st = stack_make(CUSTOM_PRESETS[index].icon_id, 1, 0);
-    gui_draw_item(&st, x + 2, y + 2);
-    stack_free(&st);
-    font_draw(i18n(CUSTOM_PRESETS[index].name_key), (float)(x + 18 + 5), (float)(y + 6), 0xFFFFFF);
+    cp_blit_icon(x, y, CUSTOM_PRESETS[index].texture);
+    font_draw_shadow(g_preset_names[index], (float)(x + 32 + 10), (float)(y + 14), 0xFFFFFF);
+}
+
+/* the preset's settings as Factory.toString writes them */
+static void cp_preset_json(int index, char *out, size_t n) {
+    GenSettings gs;
+    gen_settings_parse(&gs, CUSTOM_PRESETS[index].json);
+    cs_to_json(&gs, out, n);
 }
 
 static void cp_init(Screen *s, Game *g) {
     (void)g;
     CustomPresetsData *d = s->data;
     bl_clear(&d->buttons);
-    char keep[256];
-    snprintf(keep, sizeof keep, "%s", d->inited ? d->export.text : "");
-    textfield_init(&d->export, 50, 40, s->width - 100, 20, 255);
-    textfield_set(&d->export, d->inited ? keep : g_custom_json);
-    d->inited = 1;
-    float amount = d->list.amount;
-    int sel = d->list.selected;
-    sl_init(&d->list, s->width, s->height, 80, s->height - 37, 24, 220, s->width / 2 + 124);
-    d->list.amount = amount;
-    d->list.selected = sel;
+    /* initGui: a new field (setText(parent.saveValues())) and a new list every time, as vanilla's initGui makes them */
+    textfield_init(&d->export, 50, 40, s->width - 100, 20, 2000);
+    textfield_set(&d->export, g_custom_json);
+    sl_init(&d->list, s->width, s->height, 80, s->height - 32, 38, 220, s->width / 2 + 124);
+    d->list.selected = -1;
     d->list.ctx = d;
     d->list.draw_entry = cp_draw_entry;
     d->list.size = CUSTOM_PRESET_COUNT;
-    bl_add(&d->buttons, 0, s->width / 2 - 155, s->height - 28, 150, 20, i18n("createWorld.customize.presets.select"));
-    bl_add(&d->buttons, 1, s->width / 2 + 5, s->height - 28, 150, 20, i18n("gui.cancel"));
+    bl_add(&d->buttons, 0, s->width / 2 - 102, s->height - 27, 100, 20, i18n("createWorld.customize.presets.select"));
+    bl_add(&d->buttons, 1, s->width / 2 + 3, s->height - 27, 100, 20, i18n("gui.cancel"));
     cp_update_validity(d);
 }
 
@@ -1131,15 +1169,27 @@ static void cp_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)partial;
     CustomPresetsData *d = s->data;
     gui_draw_default_background(g);
-    sl_draw(&d->list, g, mx, my);
+    sl_draw(&d->list, g, mx, my);   /* (ListPreset.drawBackground draws nothing) */
     font_draw_centered(i18n("createWorld.customize.custom.presets.title"), s->width / 2, 8, 0xFFFFFF);
-    gui_draw_string(i18n("createWorld.customize.presets.share"), 50, 30, 0xFFA0A0A0u);
-    gui_draw_string(i18n("createWorld.customize.presets.list"), 50, 70, 0xFFA0A0A0u);
+    gui_draw_string(i18n("createWorld.customize.presets.share"), 50, 30, 0xA0A0A0);
+    gui_draw_string(i18n("createWorld.customize.presets.list"), 50, 70, 0xA0A0A0);
     textfield_draw(&d->export);
     bl_draw(&d->buttons, mx, my);
 }
 
 static void cp_tick(Screen *s, Game *g) { (void)g; textfield_tick(&((CustomPresetsData *)s->data)->export); }
+
+/* back to the GuiCustomizeWorldScreen it came from: loadValues(text) on Select, unchanged on Cancel */
+static void cp_back(Game *g, const char *json) {
+    Screen *p = screen_customize_world(json);
+    CustomData *cd = p->data;
+    if (g_cs_parent.valid) {
+        cd->page = g_cs_parent.page;
+        cd->list.amount = g_cs_parent.amount;
+        cd->settings_modified = g_cs_parent.modified;
+    }
+    game_display_screen(g, p);
+}
 
 static void cp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     CustomPresetsData *d = s->data;
@@ -1148,18 +1198,20 @@ static void cp_mouse_down(Screen *s, Game *g, int x, int y, int button) {
     l->mouse_x = x;
     if (button == 0 && sl_mouse_in_bounds(l, y)) {
         int idx = sl_index_at(l, x, y);
-        if (idx >= 0) {
+        if (idx >= 0) {   /* elementClicked */
+            char json[4096];
             l->selected = idx;
             l->enabled = 0;
-            textfield_set(&d->export, CUSTOM_PRESETS[idx].json);
             cp_update_validity(d);
+            cp_preset_json(idx, json, sizeof json);
+            textfield_set(&d->export, json);
             return;
         }
     }
     Button *b = bl_press(&d->buttons, x, y, button);
     if (!b) return;
-    if (b->id == 0 && b->enabled) game_display_screen(g, screen_customize_world(d->export.text));
-    else if (b->id == 1) game_display_screen(g, screen_customize_world(g_custom_json));
+    if (b->id == 0) cp_back(g, d->export.text);
+    else if (b->id == 1) cp_back(g, g_custom_json);
 }
 
 static void cp_mouse_up(Screen *s, Game *g, int x, int y, int button) {
@@ -1167,10 +1219,12 @@ static void cp_mouse_up(Screen *s, Game *g, int x, int y, int button) {
     if (button == 0) ((CustomPresetsData *)s->data)->list.enabled = 1;
 }
 
+/* keyTyped: the field first, then GuiScreen.keyTyped - Escape closes to nothing, which with no world is the title
+ * screen */
 static void cp_key(Screen *s, Game *g, int key, uint32_t chr) {
     CustomPresetsData *d = s->data;
-    if (textfield_key(&d->export, key, chr)) { cp_update_validity(d); return; }
-    if (key == KEY_ESCAPE) game_display_screen(g, screen_customize_world(g_custom_json));
+    if (textfield_key(&d->export, key, chr)) return;
+    if (key == KEY_ESCAPE) game_display_screen(g, NULL);
 }
 
 static void cp_wheel(Screen *s, Game *g, int delta) { (void)g; sl_wheel(&((CustomPresetsData *)s->data)->list, delta); }
@@ -1179,7 +1233,11 @@ static const ScreenClass CUSTOM_PRESETS_CLASS = {"GuiScreenCustomizePresets", cp
                                                  cp_mouse_down, cp_mouse_up, NULL, cp_wheel, customize_close, 1};
 
 Screen *screen_customize_presets(void) {
+    static int named;
+    if (!named) {   /* the static initializer's I18n.format, once */
+        named = 1;
+        for (int i = 0; i < CUSTOM_PRESET_COUNT; i++) snprintf(g_preset_names[i], sizeof g_preset_names[i], "%s", i18n(CUSTOM_PRESETS[i].name_key));
+    }
     CustomPresetsData *d = xcalloc(1, sizeof *d);
-    d->list.selected = -1;
     return screen_new(&CUSTOM_PRESETS_CLASS, d);
 }

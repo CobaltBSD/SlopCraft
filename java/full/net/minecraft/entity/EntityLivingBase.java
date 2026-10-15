@@ -7,10 +7,11 @@
  * is vanilla's with the engine's parts left to the engine (the equipment packets, the base tick), and every member
  * not written here has vanilla's body (java/tools/Transplant.java).
  *
- * ATTRIBUTES are real: the attribute map and its instances are vanilla's own classes, and the vanilla classes
- * between this one and a mod's run for real too, so every class registers what vanilla's does. The engine's own
- * base type supplies each attribute's starting value; slopcraft.forge.Bridge.entityCreated reads back only what the
- * mod's applyEntityAttributes actually changed. */
+ * ATTRIBUTES are real: the attribute map is vanilla's own class, and the vanilla classes between this one and a mod's
+ * run for real too, so every class registers what vanilla's does. The engine's own base type supplies each
+ * attribute's starting value; slopcraft.forge.Bridge.entityCreated reads back only what the mod's
+ * applyEntityAttributes actually changed. Once bound, the instances of the engine's attributes are the engine's
+ * (slopcraft.forge.EngineAttributes): what a mod reads and changes there is what moves and hurts the entity. */
 package net.minecraft.entity;
 
 import net.minecraft.entity.ai.attributes.AbstractAttributeMap;
@@ -120,8 +121,10 @@ public abstract class EntityLivingBase extends Entity {
         m.registerAttribute(SWIM_SPEED);
     }
 
+    /** vanilla's AttributeMap, whose instances of the engine's attributes are the engine's once this is bound
+     *  (slopcraft.forge.EngineAttributes): what a mod reads and changes there is what moves and hurts the entity */
     public AbstractAttributeMap getAttributeMap() {
-        if (this.attributeMap == null) this.attributeMap = new AttributeMap();
+        if (this.attributeMap == null) this.attributeMap = new slopcraft.forge.EngineAttributes.Map(this);
         return this.attributeMap;
     }
 
@@ -460,9 +463,13 @@ public abstract class EntityLivingBase extends Entity {
         return getItemStackFromSlot(hand == EnumHand.OFF_HAND ? EntityEquipmentSlot.OFFHAND : EntityEquipmentSlot.MAINHAND);
     }
 
+    /** vanilla's: the armour attribute's value, which the engine's instance gives with the equipment's modifiers in
+     *  it; a Java map of its own (not bound, or no armour attribute in the engine) has no equipment applied, so the
+     *  armour pieces are added up instead */
     public int getTotalArmorValue() {
         IAttributeInstance a = getEntityAttribute(SharedMonsterAttributes.ARMOR);
         int n = a == null ? 0 : net.minecraft.util.math.MathHelper.floor(a.getAttributeValue());
+        if (sc_bound && slopcraft.forge.Engine.attribute(this, "generic.armor", slopcraft.forge.Engine.ATTR_REGISTERED, 0.0D) == 1.0D) return n;
         for (ItemStack s : getArmorInventoryList())
             if (!s.isEmpty() && s.getItem() instanceof net.minecraft.item.ItemArmor) n += ((net.minecraft.item.ItemArmor) s.getItem()).damageReduceAmount;
         return sc_sim ? n : Math.max(n, 0);
@@ -470,8 +477,8 @@ public abstract class EntityLivingBase extends Entity {
 
     /** the arrows stuck in it, as the engine counts them (LayerArrow draws them) */
     public final int getArrowCountInEntity() { return slopcraft.forge.Engine.entityInt(this, "arrows_in", false, 0); }
-    /** mobs do not glide: ModelBiped asks it for the elytra pose */
-    public int getTicksElytraFlying() { return 0; }
+    /** the engine's count of the ticks it has glided (ModelBiped asks it for the elytra pose, a mod for its own) */
+    public int getTicksElytraFlying() { return slopcraft.forge.Engine.entityInt(this, "ticks_elytra_flying", false, 0); }
 
     @Override public boolean hasCapability(net.minecraftforge.common.capabilities.Capability<?> capability, net.minecraft.util.EnumFacing facing) {
         return capability == net.minecraftforge.items.CapabilityItemHandler.ITEM_HANDLER_CAPABILITY || super.hasCapability(capability, facing);
@@ -497,9 +504,6 @@ public abstract class EntityLivingBase extends Entity {
     private void sc_vanilla_collideWithNearbyEntities() {}
 
     public final boolean sc_isJumping() { return isJumping; }
-
-    /** the scoreboard's teams are the engine's (a view's) - no team, as Entity has it */
-    public net.minecraft.scoreboard.Team getTeam() { return null; }
 
     @Override public double sc_virt(int op, int i0, int i1, int i2, double d0, double d1, double d2, String s) {
         switch (op) {

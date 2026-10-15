@@ -73,6 +73,51 @@ public final class NotchNames {
     /** whether there are names to map (the full shim's jar has them) */
     public static boolean available() { load(); return !CLASS_N2S.isEmpty(); }
 
+    /** FMLDeobfTweaker's FMLDeobfuscatingRemapper.setup, as far as mods see it. The shim has Forge's own remapper class,
+     *  whose tables setup fills from Forge's deobfuscation data when FML starts; nothing here runs setup, and the
+     *  rest of the class stays as it is. But mods read two of the tables by reflection: CodeChicken Lib's ObfMapping
+     *  builds its SRG-to-obfuscated names from rawFieldMaps and rawMethodMaps, and when they are null - which under
+     *  FML means before setup - it fails to load ("ObfMapping loaded too early"), and every mod built on it after
+     *  it (Avaritia: no recipes, no textures). They are filled with the same names, from joined.srg. Once, before the
+     *  mods are constructed (Host.boot). */
+    public static void fillRemapper() {
+        try {
+            Class<?> c = Class.forName("net.minecraftforge.fml.common.asm.transformers.deobf.FMLDeobfuscatingRemapper");
+            Object inst = c.getField("INSTANCE").get(null);
+            for (String name : new String[] { "rawFieldMaps", "rawMethodMaps" }) {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                if (f.get(inst) == null) f.set(inst, name.equals("rawFieldMaps") ? rawFieldMaps() : rawMethodMaps());
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Host.log(1, "forge: FMLDeobfuscatingRemapper's tables could not be filled: " + e);
+        }
+    }
+
+    /** FMLDeobfuscatingRemapper's rawFieldMaps: obfuscated class -> "name:null" -> SRG name. joined.srg gives no field
+     *  types, which FML reads from the class files; the "name:null" entry is the one FML adds for every field. */
+    public static Map<String, Map<String, String>> rawFieldMaps() {
+        load();
+        Map<String, Map<String, String>> out = new HashMap<>();
+        for (Map.Entry<String, String> e : FIELD_N2S.entrySet()) {
+            int a = e.getKey().lastIndexOf('/');
+            out.computeIfAbsent(e.getKey().substring(0, a), k -> new HashMap<>()).put(e.getKey().substring(a + 1) + ":null", e.getValue());
+        }
+        return out;
+    }
+
+    /** FMLDeobfuscatingRemapper's rawMethodMaps: obfuscated class -> name + descriptor -> SRG name */
+    public static Map<String, Map<String, String>> rawMethodMaps() {
+        load();
+        Map<String, Map<String, String>> out = new HashMap<>();
+        for (Map.Entry<String, String> e : METHOD_N2S.entrySet()) {
+            String k = e.getKey();
+            int sp = k.indexOf(' '), a = k.lastIndexOf('/', sp);
+            out.computeIfAbsent(k.substring(0, a), x -> new HashMap<>()).put(k.substring(a + 1, sp) + k.substring(sp + 1), e.getValue());
+        }
+        return out;
+    }
+
     /** a class's MCP name from its notch name, or the name itself */
     public static String deobfClass(String notch) { load(); String s = CLASS_N2S.get(notch); return s != null ? s : notch; }
     /** a class's notch name from its MCP name, or the name itself */

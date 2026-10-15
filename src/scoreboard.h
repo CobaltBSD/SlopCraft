@@ -148,6 +148,7 @@ int  sb_death_message_shown(Entity *player);                 /* EntityPlayerMP.o
 
 /* ---- client view (the mirror in g_net; for rendering, single player and multiplayer alike) ---- */
 const char *sb_client_decorate(Entity *e, const char *name, char *out, size_t n);
+const char *sb_client_team_prefix(Entity *e);              /* rendering (rnd): Render.getTeamColor's prefix */
 int  sb_client_name_visible(Entity *e, int flag);           /* RenderLivingBase.canRenderName team part, flag = !isInvisibleToPlayer */
 int  sb_client_invisible_to_player(Entity *e);             /* Entity.isInvisibleToPlayer(mc.player) */
 int  sb_client_below_name(Entity *e, char *out, size_t n);  /* RenderPlayer belowName label; 0 when no objective */
@@ -157,8 +158,8 @@ Entity *combat_attacking_entity(Entity *e);
 Entity *combat_death_attacker(Entity *e);
 
 /* ---- criteria hooks ---- */
-void sb_on_stat(const char *stat, int amount);              /* EntityPlayerMP.addStat */
-void sb_take_stat(const char *stat);                        /* EntityPlayerMP.takeStat */
+void sb_on_stat(const char *holder, const char *stat, int amount);   /* EntityPlayerMP.addStat, holder its getName */
+void sb_take_stat(const char *holder, const char *stat);             /* EntityPlayerMP.takeStat */
 void sb_on_death(Entity *victim, Entity *attacker);         /* deathCount, awardKillScore (attacker = getAttackingEntity) */
 void sb_player_tick(Player *p);                             /* EntityPlayerMP.onUpdateEntity: health .. level */
 void sb_entity_removed(Entity *e);                          /* Scoreboard.removeEntity (dead non-players) */

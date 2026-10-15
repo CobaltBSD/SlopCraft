@@ -13,39 +13,39 @@ package slopcraft.forge.client;
 public final class GL12Recorder {
     private GL12Recorder() {}
 
-    /* ---- immediate mode, as one Tessellator draw */
-    private static float u, v;
+    /* ---- immediate mode, as one Tessellator draw: each vertex with the coordinate, colour and normal current then */
+    private static float u, v, r = 1.0F, g = 1.0F, b = 1.0F, a = 1.0F, nx, ny, nz = 1.0F;
+    private static boolean colored;
     private static boolean drawing;
 
     private static void begin(int mode) {
         if (drawing) end();
-        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX);
+        float[] c = net.minecraft.client.renderer.GlStateManager.sc_currentColor(), n = net.minecraft.client.renderer.GlStateManager.sc_currentNormal();
+        r = c[0]; g = c[1]; b = c[2]; a = c[3]; nx = n[0]; ny = n[1]; nz = n[2];
+        colored = false;
+        net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().begin(mode, net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL);
         drawing = true;
     }
 
     private static void vertex(float x, float y, float z) {
-        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).endVertex();
+        if (drawing) net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().pos(x, y, z).tex(u, v).color(r, g, b, a).normal(nx, ny, nz).endVertex();
     }
 
     private static void end() {
         if (!drawing) return;
         drawing = false;
         net.minecraft.client.renderer.Tessellator.getInstance().draw();
+        if (colored) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a);    // the last glColor is the current colour after glEnd
     }
 
-    private static void color(float r, float g, float b, float a) { if (!drawing) net.minecraft.client.renderer.GlStateManager.color(r, g, b, a); }
+    private static void color(float cr, float cg, float cb, float ca) {
+        if (drawing) { r = cr; g = cg; b = cb; a = ca; colored = true; }
+        else net.minecraft.client.renderer.GlStateManager.color(cr, cg, cb, ca);
+    }
 
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, java.nio.ByteBuffer p9) {  }
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, java.nio.DoubleBuffer p9) {  }
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, java.nio.FloatBuffer p9) {  }
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, java.nio.IntBuffer p9) {  }
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, java.nio.ShortBuffer p9) {  }
-    public static void glTexImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, long p9) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, java.nio.ByteBuffer p10) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, java.nio.DoubleBuffer p10) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, java.nio.FloatBuffer p10) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, java.nio.IntBuffer p10) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, java.nio.ShortBuffer p10) {  }
-    public static void glTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, long p10) {  }
-    public static void glCopyTexSubImage3D(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8) {  }
+    private static void normal(float x, float y, float z) {
+        if (drawing) { nx = x; ny = y; nz = z; }
+        else net.minecraft.client.renderer.GlStateManager.glNormal3f(x, y, z);
+    }
+
 }

@@ -3,6 +3,7 @@
  * EntityLlamaSpit, EntityShulkerBullet (simplified homing), EntityFishHook (simplified), ItemBow and the right-click
  * item actions that spawn projectiles / boats. */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's EnderTeleportEvent (mods agent) */
 #include "advancements.h"
 #include "gen.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
@@ -43,21 +44,23 @@ typedef struct {
 
 static int is_arrow_type(const Entity *e) { return e->kind == ENT_ARROW; }
 
+/* EntityArrow.move after Entity.move: while inGround, xTile / yTile / zTile follow the arrow's position, so an arrow a
+ * piston carries along stays stuck in the block it now sits in */
+void arrow_after_move(Entity *e) {
+    if (!e->data || e->kind != ENT_ARROW || !PD(e)->in_ground) return;
+    PD(e)->x_tile = floor_i(e->posX);
+    PD(e)->y_tile = floor_i(e->posY);
+    PD(e)->z_tile = floor_i(e->posZ);
+}
+
 void server_player_game_state(Entity *e, int reason, float value);   /* server_players.c (SPacketChangeGameState) */
 
 /* EnchantmentHelper.applyArthropodEnchantments(shooter, target): every Bane of Arthropods on the shooter's
  * equipment (main hand, off hand, then the armour, getEquipmentAndArmor's order) slows an arthropod it hit for
  * 20 + rand(10 * level) ticks at level IV, the duration drawn from the shooter's Random */
 static void arrow_apply_arthropod(Entity *shooter, Entity *t) {
-    if (!t->type || !entity_is_living(t)) return;
-    const EntityVT *tvt = entity_vt(t);
-    if (!tvt->creature_attribute || tvt->creature_attribute(t) != CREATURE_ARTHROPOD) return;
-    static const int SLOTS[6] = {EQ_MAINHAND, EQ_OFFHAND, EQ_FEET, EQ_LEGS, EQ_CHEST, EQ_HEAD};
-    for (int i = 0; i < 6; i++) {
-        const ItemStack *st = living_slot(shooter, SLOTS[i]);
-        int bane = st ? ench_level(st, 18) : 0;
-        if (bane > 0) entity_add_potion(t, EFF_SLOWNESS, 20 + jr_next_int_n(&shooter->rand, 10 * bane), 3, 0, 1);
-    }
+    /* (a player shooter's main hand a second time, and a mod enchantment's onEntityDamaged: combat.c) */
+    if (t->type && entity_is_living(t)) combat_apply_arthropod(shooter, t);
 }
 
 /* the Forge layer: a projectile of vanilla's a mod's code made and shot (a tower ghast's fireball) is its shooter's */
@@ -70,22 +73,11 @@ static JRandom *R(Entity *e) { return &e->rand; }
 /* audit: MathHelper constant (float)(180/PI) used by the vanilla projectile rotation code */
 #define RAD2DEG_F 57.2957763671875
 
-/* audit: client-only visuals (the client entity / particle manager has its own Random): a separate generator so the
- * server-side RNG sequence of the projectile (crit bonus, bite timing, loot) matches vanilla. */
-static JRandom *FX(void) {
-    static JRandom r; static int init;
-    if (!init) { jr_seed(&r, 0x5eed5eedLL); init = 1; }
-    return &r;
-}
-/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed) as NetHandlerPlayClient.handleParticles plays it */
+/* WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz, speed): one SPacketParticles to each player in reach,
+ * which NetHandlerPlayClient.handleParticles spreads with its own Random (entity.c, world_server_particles) - the
+ * projectile's Random (crit bonus, bite timing, loot) is never drawn for it */
 static void fx_particles(World *w, int type, double x, double y, double z, int count, double dx, double dy, double dz, double speed) {
-    if (count == 0) { world_spawn_particle(w, type, x, y, z, speed * dx, speed * dy, speed * dz, 0); return; }
-    JRandom *r = FX();
-    for (int i = 0; i < count; i++) {
-        double ox = jr_next_gaussian(r) * dx, oy = jr_next_gaussian(r) * dy, oz = jr_next_gaussian(r) * dz;
-        double vx = jr_next_gaussian(r) * speed, vy = jr_next_gaussian(r) * speed, vz = jr_next_gaussian(r) * speed;
-        world_spawn_particle(w, type, x + ox, y + oy, z + oz, vx, vy, vz, 0);
-    }
+    world_server_particles(w, type, x, y, z, count, dx, dy, dz, speed, 0);
 }
 /* audit: EntityDamageSourceIndirect.isDifficultyScaled tests the immediate (projectile) entity, which is never an
  * EntityLivingBase, so arrow / thrown / fireball damage is never difficulty scaled. */
@@ -96,17 +88,36 @@ static DamageSource ds_indirect_mob(Entity *immediate, Entity *owner) {
     return s;
 }
 
+/* EntityThrowable.getThrower: the thrower (shooter_id), or when there is none (a reloaded projectile) the player
+ * named by ownerName (World.getPlayerEntityByName), or on a server the living entity whose UUID that string is.
+ * owner_name is vanilla's throwerName: empty until the projectile is saved, or as read back. */
 Entity *projectile_thrower(Entity *p) {
     if (!p || !p->data) return NULL;
     ProjData *d = PD(p);
     Entity *t = d->shooter_id ? world_entity_by_id(p->world, d->shooter_id) : NULL;
     if (!t && d->owner_name[0]) {
-        for (int i = 0; i < world_entity_count(p->world); i++) {
+        for (int i = 0; i < world_entity_count(p->world) && !t; i++) {
             Entity *o = world_entity_at(p->world, i);
-            if (o->kind == ENT_PLAYER) { t = o; d->shooter_id = o->id; break; }
+            if (o->kind == ENT_PLAYER && !strcmp(entity_player_name(o), d->owner_name)) t = o;
         }
+        int64_t most, least;
+        if (!t && !p->world->is_remote && uuid_from_string(d->owner_name, &most, &least)) {
+            Entity *o = world_entity_by_uuid(p->world, most, least);
+            if (o && !o->isDead && (entity_is_living(o) || o->kind == ENT_PLAYER)) t = o;
+        }
+        if (t) d->shooter_id = t->id;
     }
     return t;
+}
+
+/* EntityEnderPearl.changeDimension: a thrower that is not in the dimension the pearl is going to is forgotten before
+ * the pearl is copied there, so the copy keeps only a throwerName an earlier save gave it (vanilla dereferences a
+ * missing thrower here and throws; a pearl without one simply goes) */
+void pearl_before_change_dimension(Entity *e, int dim) {
+    if (!e || !e->data || !entity_is_type(e, "ender_pearl")) return;
+    ProjData *d = PD(e);
+    Entity *t = d->shooter_id ? world_entity_by_id(e->world, d->shooter_id) : NULL;
+    if (t && t->world && t->world->dimension != dim) d->shooter_id = 0;
 }
 
 static void proj_free(Entity *e) {
@@ -156,6 +167,8 @@ typedef struct { Entity *self; Entity *exclude; int flags; } HitCtx;
 static int hit_filter(Entity *o, void *ctx) {
     HitCtx *c = ctx;
     if (o == c->exclude) return 0;
+    /* ProjectileHelper.forwardsRaycast: !isEntityEqual(excluded) - a MultiPartEntityPart equals its parent too */
+    if ((c->flags & RC_NOCLIP) && c->exclude && entity_part_parent(o) == c->exclude) return 0;
     if ((c->flags & RC_NOCLIP) && o->noClip) return 0;
     if (o->kind == ENT_PLAYER && o->player && o->player->game_type == 3) return 0;   /* NOT_SPECTATING */
     if ((c->flags & RC_ALIVE) && !entity_is_alive(o)) return 0;
@@ -170,8 +183,9 @@ static RayHit proj_raycast_ex(Entity *e, Entity *exclude, double grow, int flags
     if (h.type != HIT_MISS) to = h.hit;
     Entity *list[64];
     HitCtx c = {e, exclude, flags};
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(aabb_expand(e->bb, e->motionX, e->motionY, e->motionZ), 1.0, 1.0, 1.0),
-                                   hit_filter, &c, list, 64);
+    /* getEntitiesWithinAABBExcludingEntity / getEntitiesInAABBexcluding: the dragon's parts are hit, not the dragon */
+    int n = world_entities_in_aabb_parts(e->world, e, aabb_grow(aabb_expand(e->bb, e->motionX, e->motionY, e->motionZ), 1.0, 1.0, 1.0),
+                                         hit_filter, &c, list, 64);
     Entity *best = NULL;
     double bd = 0.0;
     Vec3d bh = to;
@@ -442,6 +456,7 @@ static void arrow_on_hit(Entity *e, RayHit *h) {
     if (b->material != &MAT_AIR && b->cls->on_entity_collision) b->cls->on_entity_collision(b, w, h->x, h->y, h->z, s, e);
 }
 
+static void arrow_subclass_update(Entity *e);
 static void arrow_tick(Entity *e) {
     ProjData *d = PD(e);
     World *w = e->world;
@@ -492,7 +507,9 @@ static void arrow_tick(Entity *e) {
         RayHit h = proj_raycast_ex(e, d->ticks_in_air >= 5 ? NULL : shooter, 0.30000001192092896, RC_ALIVE);
         if (h.type == HIT_ENTITY && h.entity && h.entity->kind == ENT_PLAYER && shooter && shooter->kind == ENT_PLAYER &&
             !sb_can_attack_player(shooter, h.entity)) h.type = HIT_MISS;
-        if (h.type != HIT_MISS) arrow_on_hit(e, &h);
+        /* ForgeEventFactory.onProjectileImpact: ProjectileImpactEvent.Arrow may stop the hit */
+        if (h.type != HIT_MISS && mods_event_projectile_impact(e, h.type == HIT_ENTITY ? 2 : 1, h.x, h.y, h.z, h.entity))
+            arrow_on_hit(e, &h);
         if (e->isDead) return;
         if (d->crit)
             for (int k = 0; k < 4; k++)
@@ -515,36 +532,54 @@ static void arrow_tick(Entity *e) {
         entity_set_position(e, e->posX, e->posY, e->posZ);
         entity_do_block_collisions(e);
     }
+    arrow_subclass_update(e);
+}
+
+/* EntityTippedArrow.spawnPotionParticles(n): n SPELL_MOB particles in the arrow's colour from its own Random */
+static void arrow_potion_particles(Entity *e, int n) {
+    ProjData *d = PD(e);
+    if (d->color == -1 || n <= 0) return;
+    for (int i = 0; i < n; i++) {
+        double px = e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width, py = e->posY + jr_next_double(R(e)) * (double)e->height;
+        double pz = e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width;
+        world_spawn_particle(e->world, PT_SPELL_MOB, px, py, pz, (double)(d->color >> 16 & 0xFF) / 255.0, (double)(d->color >> 8 & 0xFF) / 255.0,
+                             (double)(d->color & 0xFF) / 255.0, 0);
+    }
+}
+
+/* the subclasses' onUpdate after EntityArrow's, on both sides. EntitySpectralArrow: a client draws an instant-spell
+ * particle while it flies. EntityTippedArrow: a client draws its potion particles (1 every 5 ticks in the ground, 2
+ * a tick in flight); the server lets the custom effects (only those - vanilla ignores the potion type here) expire
+ * after 600 ticks in the ground, and its status 0 shows each client 20 particles in the old colour
+ * (arrow_handle_status). */
+static void arrow_subclass_update(Entity *e) {
+    ProjData *d = PD(e);
+    World *w = e->world;
     if (entity_is_type(e, "spectral_arrow")) {
-        /* EntitySpectralArrow.onUpdate (client): an instant-spell particle while flying */
-        if (!d->in_ground) world_spawn_particle(w, PT_SPELL_INSTANT, e->posX, e->posY, e->posZ, 0.0, 0.0, 0.0, 0);
+        if (w->is_remote && !d->in_ground) world_spawn_particle(w, PT_SPELL_INSTANT, e->posX, e->posY, e->posZ, 0.0, 0.0, 0.0, 0);
         return;
     }
-    /* EntityTippedArrow.onUpdate. Client: potion particles (1 every 5 ticks in the ground, 2 per tick in flight).
-     * Server: the custom effects (only those - vanilla ignores the potion type here) expire after 600 ticks in the
-     * ground; status 0 then shows 20 particles in the old colour. */
-    if (d->color != -1) {
-        int cnt = d->in_ground ? (d->time_in_ground % 5 == 0 ? 1 : 0) : 2;
-        for (int i = 0; i < cnt; i++) {
-            JRandom *r = FX();
-            double px = e->posX + (jr_next_double(r) - 0.5) * (double)e->width, py = e->posY + jr_next_double(r) * (double)e->height;
-            double pz = e->posZ + (jr_next_double(r) - 0.5) * (double)e->width;
-            world_spawn_particle(w, PT_SPELL_MOB, px, py, pz, (double)(d->color >> 16 & 0xFF) / 255.0, (double)(d->color >> 8 & 0xFF) / 255.0,
-                                 (double)(d->color & 0xFF) / 255.0, 0);
-        }
-    }
-    if (d->in_ground && d->time_in_ground != 0 && d->custom_effects && d->custom_effects->count > 0 && d->time_in_ground >= 600) {
-        if (d->color != -1)
-            for (int i = 0; i < 20; i++) {
-                JRandom *r = FX();
-                double px = e->posX + (jr_next_double(r) - 0.5) * (double)e->width, py = e->posY + jr_next_double(r) * (double)e->height;
-                double pz = e->posZ + (jr_next_double(r) - 0.5) * (double)e->width;
-                world_spawn_particle(w, PT_SPELL_MOB, px, py, pz, (double)(d->color >> 16 & 0xFF) / 255.0, (double)(d->color >> 8 & 0xFF) / 255.0,
-                                     (double)(d->color & 0xFF) / 255.0, 0);
-            }
+    if (w->is_remote) {
+        if (!d->in_ground) arrow_potion_particles(e, 2);
+        else if (d->time_in_ground % 5 == 0) arrow_potion_particles(e, 1);
+    } else if (d->in_ground && d->time_in_ground != 0 && d->custom_effects && d->custom_effects->count > 0 && d->time_in_ground >= 600) {
+        world_set_entity_state(e, 0);
         d->potion[0] = 0;
         nbt_free(d->custom_effects); d->custom_effects = NULL;
         d->color = -1;   /* fixedColor is left as it was */
+    }
+}
+
+/* EntityTippedArrow.handleStatusUpdate(0) on a client: twenty particles in the colour the effects had */
+void arrow_handle_status(Entity *e, int state) {
+    if (state != 0 || !e || !e->world || !e->world->is_remote || e->kind != ENT_ARROW || !e->data || !entity_is_type(e, "arrow")) return;
+    ProjData *d = PD(e);
+    if (d->color == -1) return;
+    for (int i = 0; i < 20; i++) {
+        double px = e->posX + (jr_next_double(R(e)) - 0.5) * (double)e->width, py = e->posY + jr_next_double(R(e)) * (double)e->height;
+        double pz = e->posZ + (jr_next_double(R(e)) - 0.5) * (double)e->width;
+        world_spawn_particle(e->world, PT_SPELL_MOB, px, py, pz, (double)(d->color >> 16 & 0xFF) / 255.0, (double)(d->color >> 8 & 0xFF) / 255.0,
+                             (double)(d->color & 0xFF) / 255.0, 0);
     }
 }
 
@@ -639,10 +674,116 @@ static int arrow_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "arrow.critical")) { PD(e)->crit = v != 0; return 1; }
     if (!strcmp(k, "arrow.color")) { PD(e)->color = v; PD(e)->fixed_color = v != -1; return 1; }
     if (!strcmp(k, "arrow.pickup")) { PD(e)->pickup = v; return 1; }   /* [blocks] EntityArrow.pickupStatus ordinal */
+    if (!strcmp(k, "arrow.shake")) { PD(e)->shake = v; return 1; }     /* the client copy's own block hit (entity_net.c) */
     return 0;
 }
+/* EntityArrow.onUpdate on a client copy (world.isRemote), which runs the same method: Entity.onEntityUpdate's client
+ * half, the facing from the motion, the in-ground test against the block it stuck in and the shake; in flight the
+ * ray to the next position and the entities on the way, the move, the water's drag and gravity. What differs is what
+ * the client's world answers: an EntityLivingBase (the armour stand too) refuses the hit on a client
+ * (attackEntityFrom returns false there), so the arrow turns back as vanilla's does until the server's copy is
+ * removed, while the other targets (boats, minecarts, hanging entities, crystals) accept it and the copy goes. No
+ * pickup, no item drop and no block reaction: those are behind !world.isRemote, or the block's own. The crit trail
+ * and the bubbles are this copy's own, from its own state (arrow_client_tick adds the subclasses' particles). */
+static void arrow_client_update(Entity *e) {
+    ProjData *d = PD(e);
+    World *w = e->world;
+    entity_client_base_update(e);
+    if (e->isDead) return;
+    if (e->prevRotationPitch == 0.0f && e->prevRotationYaw == 0.0f) {
+        float f = (float)sqrt(e->motionX * e->motionX + e->motionZ * e->motionZ);
+        e->rotationYaw = (float)(atan2(e->motionX, e->motionZ) * RAD2DEG_F);
+        e->rotationPitch = (float)(atan2(e->motionY, (double)f) * RAD2DEG_F);
+        e->prevRotationYaw = e->rotationYaw;
+        e->prevRotationPitch = e->rotationPitch;
+    }
+    BState s = world_get_state(w, d->x_tile, d->y_tile, d->z_tile);
+    const Block *b = bs_block(s);
+    if (b->material != &MAT_AIR) {
+        AABB box;
+        if (b->cls->collision_box(b, s, w, d->x_tile, d->y_tile, d->z_tile, &box)) {
+            box = aabb_offset(box, d->x_tile, d->y_tile, d->z_tile);
+            if (e->posX > box.minX && e->posX < box.maxX && e->posY > box.minY && e->posY < box.maxY && e->posZ > box.minZ && e->posZ < box.maxZ)
+                d->in_ground = 1;
+        }
+    }
+    if (d->shake > 0) d->shake--;
+    if (d->in_ground) {
+        int id; int meta = block_state_to_legacy(s, &id);
+        if ((BS_ID(s) != BS_ID(d->in_tile) || meta != d->in_data) && !world_collides_with_any(w, NULL, aabb_grow(e->bb, 0.05, 0.05, 0.05))) {
+            d->in_ground = 0;
+            e->motionX *= (double)(jr_next_float(R(e)) * 0.2f);
+            e->motionY *= (double)(jr_next_float(R(e)) * 0.2f);
+            e->motionZ *= (double)(jr_next_float(R(e)) * 0.2f);
+            d->ticks_in_ground = 0;
+            d->ticks_in_air = 0;
+        } else if (++d->ticks_in_ground >= 1200) {
+            e->isDead = 1;
+        }
+        d->time_in_ground++;
+        return;
+    }
+    d->time_in_ground = 0;
+    d->ticks_in_air++;
+    Entity *shooter = projectile_thrower(e);
+    RayHit h = proj_raycast_ex(e, d->ticks_in_air >= 5 ? NULL : shooter, 0.30000001192092896, RC_ALIVE);
+    if (h.type == HIT_ENTITY && h.entity) {
+        if (h.entity->lv || h.entity->kind == ENT_PLAYER) {
+            e->motionX *= -0.10000000149011612;
+            e->motionY *= -0.10000000149011612;
+            e->motionZ *= -0.10000000149011612;
+            e->rotationYaw += 180.0f;
+            e->prevRotationYaw += 180.0f;
+            d->ticks_in_air = 0;
+        } else {
+            (void)jr_next_float(R(e));   /* the hit sound's pitch (silent here) */
+            e->isDead = 1;
+            return;
+        }
+    } else if (h.type == HIT_BLOCK) {
+        d->x_tile = h.x; d->y_tile = h.y; d->z_tile = h.z;
+        BState hs = world_get_state(w, h.x, h.y, h.z);
+        d->in_tile = hs;
+        int id; d->in_data = block_state_to_legacy(hs, &id);
+        e->motionX = (double)(float)(h.hit.x - e->posX);
+        e->motionY = (double)(float)(h.hit.y - e->posY);
+        e->motionZ = (double)(float)(h.hit.z - e->posZ);
+        float f2 = (float)sqrt(e->motionX * e->motionX + e->motionY * e->motionY + e->motionZ * e->motionZ);
+        e->posX -= e->motionX / (double)f2 * 0.05000000074505806;
+        e->posY -= e->motionY / (double)f2 * 0.05000000074505806;
+        e->posZ -= e->motionZ / (double)f2 * 0.05000000074505806;
+        (void)jr_next_float(R(e));   /* the hit sound's pitch */
+        d->in_ground = 1;
+        d->shake = 7;
+        d->crit = 0;
+    }
+    /* the critical arrow's trail, four CRIT particles along the step */
+    if (d->crit)
+        for (int k = 0; k < 4; k++)
+            world_spawn_particle(w, PT_CRIT, e->posX + e->motionX * (double)k / 4.0, e->posY + e->motionY * (double)k / 4.0,
+                                 e->posZ + e->motionZ * (double)k / 4.0, -e->motionX, -e->motionY + 0.2, -e->motionZ, 0);
+    e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
+    smooth_rotation_from_motion(e);
+    float f1 = 0.99f;
+    if (entity_is_in_water(e)) {
+        for (int i = 0; i < 4; i++)
+            world_spawn_particle(w, PT_WATER_BUBBLE, e->posX - e->motionX * 0.25, e->posY - e->motionY * 0.25, e->posZ - e->motionZ * 0.25,
+                                 e->motionX, e->motionY, e->motionZ, 0);
+        f1 = 0.6f;
+    }
+    e->motionX *= (double)f1; e->motionY *= (double)f1; e->motionZ *= (double)f1;
+    if (!e->no_gravity) e->motionY -= 0.05000000074505806;
+    entity_set_position(e, e->posX, e->posY, e->posZ);
+}
+
+/* EntityArrow.onUpdate on a client's copy, then the subclass's (spectral glow, tipped potion particles) */
+static void arrow_client_tick(Entity *e) {
+    arrow_client_update(e);
+    arrow_subclass_update(e);
+}
 const EntityVT ARROW_VT = {
-    .construct = arrow_construct, .tick = arrow_tick, .read_nbt = arrow_read, .write_nbt = arrow_write, .free_data = proj_free,
+    .construct = arrow_construct, .tick = arrow_tick, .client_tick = arrow_client_tick, .read_nbt = arrow_read,
+    .write_nbt = arrow_write, .free_data = proj_free,
     .collide_with_player = arrow_collide_with_player, .get_int = arrow_get_int, .set_int = arrow_set_int, .attack_from = proj_attack_from_arrow,
     .can_be_collided_with = no_collide, .eye_height = zero_eye,
 };
@@ -673,7 +814,6 @@ Entity *throwable_create(World *w, const char *name, Entity *thrower) {
                                 thrower->posZ + (double)(thrower->width + 1.0f) * 0.5 * (double)mh_cos(thrower->renderYawOffset * RAD));
         } else {
             entity_set_position(p, thrower->posX, thrower->posY + (double)entity_get_eye_height(thrower) - 0.10000000149011612, thrower->posZ);
-            if (thrower->kind == ENT_PLAYER) snprintf(d->owner_name, sizeof d->owner_name, "Player");
             if (entity_is_type(p, "ender_pearl")) d->perl_thrower_id = thrower->id;   /* EntityEnderPearl.perlThrower */
         }
     }
@@ -681,6 +821,22 @@ Entity *throwable_create(World *w, const char *name, Entity *thrower) {
 }
 
 static void throwable_construct(Entity *e) { ProjData *d = PD(e); d->x_tile = d->y_tile = d->z_tile = -1; }
+
+/* EntitySnowball / EntityEgg.handleStatusUpdate(3) on a client: the server's impact - eight SNOWBALL particles, or
+ * eight egg ITEM_CRACKs flung at up to 0.04 from the copy's own Random */
+void throwable_handle_status(Entity *e, int state) {
+    if (state != 3 || !e || !e->world || !e->world->is_remote || !e->type) return;
+    World *w = e->world;
+    if (entity_is_type(e, "snowball")) {
+        for (int i = 0; i < 8; i++) world_spawn_particle(w, PT_SNOWBALL, e->posX, e->posY, e->posZ, 0.0, 0.0, 0.0, 0);
+    } else if (entity_is_type(e, "egg")) {
+        for (int i = 0; i < 8; i++) {
+            double vx = ((double)jr_next_float(R(e)) - 0.5) * 0.08, vy = ((double)jr_next_float(R(e)) - 0.5) * 0.08,
+                   vz = ((double)jr_next_float(R(e)) - 0.5) * 0.08;
+            world_spawn_particle(w, PT_ITEM_CRACK, e->posX, e->posY, e->posZ, vx, vy, vz, I_EGG);
+        }
+    }
+}
 
 static void throwable_impact(Entity *e, RayHit *h) {
     World *w = e->world;
@@ -691,8 +847,9 @@ static void throwable_impact(Entity *e, RayHit *h) {
             DamageSource s = unscaled(ds_thrown(e, thrower));
             entity_attack_from(h->entity, &s, entity_is_type(h->entity, "blaze") ? 3.0f : 0.0f);
         }
-        /* setEntityState(3) -> EntitySnowball.handleStatusUpdate: 8 snowball particles */
-        for (int i = 0; i < 8; i++) world_spawn_particle(w, PT_SNOWBALL, e->posX, e->posY, e->posZ, 0.0, 0.0, 0.0, 0);
+        /* setEntityState(3) -> each client's EntitySnowball.handleStatusUpdate: 8 snowball particles
+         * (throwable_handle_status) */
+        world_set_entity_state(e, 3);
         entity_set_dead(e);
     } else if (entity_is_type(e, "egg")) {
         if (h->type == HIT_ENTITY) { DamageSource s = unscaled(ds_thrown(e, thrower)); entity_attack_from(h->entity, &s, 0.0f); }
@@ -707,12 +864,9 @@ static void throwable_impact(Entity *e, RayHit *h) {
                 world_add_entity(w, c);
             }
         }
-        /* setEntityState(3) -> EntityEgg.handleStatusUpdate: 8 egg item-crack particles (client Random) */
-        for (int i = 0; i < 8; i++) {
-            JRandom *r = FX();
-            double vx = ((double)jr_next_float(r) - 0.5) * 0.08, vy = ((double)jr_next_float(r) - 0.5) * 0.08, vz = ((double)jr_next_float(r) - 0.5) * 0.08;
-            world_spawn_particle(w, PT_ITEM_CRACK, e->posX, e->posY, e->posZ, vx, vy, vz, I_EGG);
-        }
+        /* setEntityState(3) -> each client's EntityEgg.handleStatusUpdate: 8 egg item-crack particles
+         * (throwable_handle_status) */
+        world_set_entity_state(e, 3);
         entity_set_dead(e);
     } else if (entity_is_type(e, "ender_pearl")) {
         if (h->type == HIT_ENTITY) {
@@ -739,6 +893,11 @@ static void throwable_impact(Entity *e, RayHit *h) {
          * happens (the non-player branch is for mobs only) */
         if (thrower && thrower->kind == ENT_PLAYER) {
             if (!(thrower->player && !thrower->player->dead && thrower->world == w && !thrower->player->sleeping)) { entity_set_dead(e); return; }
+            /* Forge: EnderTeleportEvent(thrower, pearl's position, 5) - cancelled, nothing of the landing happens; its
+             * target and damage are what the landing uses */
+            double tx = e->posX, ty = e->posY, tz = e->posZ;
+            float dmg = 5.0f;
+            if (!mods_event_ender_teleport(thrower, &tx, &ty, &tz, &dmg)) { entity_set_dead(e); return; }
             if (jr_next_float(R(e)) < 0.05f && gamerule_bool(w, "doMobSpawning", 1)) {
                 Entity *m = entity_create_by_name(w, "endermite");
                 if (m) {
@@ -749,9 +908,9 @@ static void throwable_impact(Entity *e, RayHit *h) {
                 }
             }
             if (thrower->riding) entity_dismount(thrower);
-            entity_set_position(thrower, e->posX, e->posY, e->posZ);
+            entity_set_position(thrower, tx, ty, tz);
             thrower->fallDistance = 0.0f;
-            entity_attack(thrower, DMG_FALL, 5.0f);
+            entity_attack(thrower, DMG_FALL, dmg);
         } else if (thrower) {
             entity_set_position(thrower, e->posX, e->posY, e->posZ);
             thrower->fallDistance = 0.0f;
@@ -802,7 +961,7 @@ static RayHit throwable_raycast(Entity *e) {
     if (h.type != HIT_MISS) to = h.hit;
     Entity *list[64];
     HitCtx c = {e, NULL, RC_ANY_ENTITY};   /* NOT_SPECTATING only; canBeCollidedWith is tested in the loop */
-    int n = world_entities_in_aabb(w, e, aabb_grow(aabb_expand(e->bb, e->motionX, e->motionY, e->motionZ), 1.0, 1.0, 1.0), hit_filter, &c, list, 64);
+    int n = world_entities_in_aabb_parts(w, e, aabb_grow(aabb_expand(e->bb, e->motionX, e->motionY, e->motionZ), 1.0, 1.0, 1.0), hit_filter, &c, list, 64);
     Entity *thrower = projectile_thrower(e);
     Entity *best = NULL;
     double bd = 0.0;
@@ -826,6 +985,26 @@ static RayHit throwable_raycast(Entity *e) {
     }
     if (best) { h.type = HIT_ENTITY; h.entity = best; h.hit = bh; }
     return h;
+}
+
+/* EntityThrowable.onUpdate's ray trace and onImpact on a client's copy (entity_net.c, tick_projectile). Everything
+ * the impacts do is behind !world.isRemote except EntityEnderPearl.onImpact's 32 portal particles, which the client's
+ * copy makes from its own Random wherever its own ray trace meets something - not its perlThrower, and not an end
+ * gateway (the client's TileEntityEndGateway.teleportEntity does nothing; a known thrower ends the copy there). */
+void throwable_client_impact(Entity *e) {
+    if (!e || !e->data || !entity_is_type(e, "ender_pearl")) return;
+    World *w = e->world;
+    ProjData *d = PD(e);
+    RayHit h = throwable_raycast(e);
+    if (h.type == HIT_MISS) return;
+    if (h.type == HIT_BLOCK && BS_ID(world_get_state(w, h.x, h.y, h.z)) == ID_PORTAL) return;   /* setPortal */
+    if (h.type == HIT_ENTITY && d->perl_thrower_id && h.entity->id == d->perl_thrower_id) return;
+    if (h.type == HIT_BLOCK && BS_ID(world_get_state(w, h.x, h.y, h.z)) == ID_END_GATEWAY) {
+        if (projectile_thrower(e)) e->isDead = 1;
+        return;
+    }
+    for (int i = 0; i < 32; i++)
+        world_spawn_particle(w, PT_PORTAL, e->posX, e->posY + jr_next_double(R(e)) * 2.0, e->posZ, jr_next_gaussian(R(e)), 0.0, jr_next_gaussian(R(e)), 0);
 }
 
 static void throwable_tick(Entity *e) {
@@ -858,7 +1037,8 @@ static void throwable_tick(Entity *e) {
         if (h.type == HIT_BLOCK && BS_ID(world_get_state(w, h.x, h.y, h.z)) == ID_PORTAL) {
             entity_set_portal(e, h.x, h.y, h.z);
         } else {
-            throwable_impact(e, &h);
+            /* ForgeEventFactory.onProjectileImpact: ProjectileImpactEvent.Throwable */
+            if (mods_event_projectile_impact(e, h.type == HIT_ENTITY ? 2 : 1, h.x, h.y, h.z, h.entity)) throwable_impact(e, &h);
             if (e->isDead) return;
         }
     }
@@ -900,6 +1080,10 @@ static void throwable_write(Entity *e, Nbt *t) {
     write_tile_name(t, d->in_tile);
     nbt_set_int(t, TAG_BYTE, "shake", (int8_t)d->shake);
     nbt_set_int(t, TAG_BYTE, "inGround", d->in_ground ? 1 : 0);
+    /* EntityThrowable.writeEntityToNBT: a player thrower's name becomes throwerName the first time it is saved */
+    Entity *thrower = d->shooter_id ? world_entity_by_id(e->world, d->shooter_id) : NULL;
+    if (!d->owner_name[0] && thrower && thrower->kind == ENT_PLAYER)
+        snprintf(d->owner_name, sizeof d->owner_name, "%s", entity_player_name(thrower));
     nbt_set_string(t, "ownerName", d->owner_name);
     if (entity_is_type(e, "potion") && !stack_empty(&d->item)) nbt_add(t, stack_to_nbt(&d->item, "Potion"));
 }
@@ -910,7 +1094,7 @@ static const ItemStack *thrown_display(const Entity *e) {
     int id = entity_is_type(e, "snowball") ? I_SNOWBALL : entity_is_type(e, "egg") ? I_EGG : entity_is_type(e, "ender_pearl") ? I_ENDER_PEARL
            : entity_is_type(e, "xp_bottle") ? I_XP_BOTTLE : 0;
     int slot = id % 6;
-    icons[slot] = (ItemStack){id, id ? 1 : 0, 0, NULL, 0};
+    icons[slot] = (ItemStack){id, id ? 1 : 0, 0, NULL, 0, 0};
     return &icons[slot];
 }
 static int thrown_get_int(const Entity *e, const char *k, int *o) {
@@ -929,21 +1113,15 @@ static int thrown_set_stack(Entity *e, const char *k, ItemStack st) {
 const EntityVT THROWABLE_VT = {
     .construct = throwable_construct, .tick = throwable_tick, .read_nbt = throwable_read, .write_nbt = throwable_write,
     .free_data = proj_free, .display_item = thrown_display, .get_int = thrown_get_int, .set_stack = thrown_set_stack, .attack_from = proj_attack_from_arrow,
-    .can_be_collided_with = no_collide, .eye_height = zero_eye,
+    .can_be_collided_with = no_collide,
 };
 
 /* ================================================================== llama spit */
 static void spit_tick(Entity *e) {
     ProjData *d = PD(e);
     World *w = e->world;
-    /* the client-side EntityLlamaSpit(world, x, y, z, vx, vy, vz) constructor: 7 spit particles at the spawn point */
-    if (!d->spawn_fx_done) {
-        d->spawn_fx_done = 1;
-        for (int i = 0; i < 7; i++) {
-            double d7 = 0.4 + 0.1 * (double)i;
-            world_spawn_particle(w, PT_SPIT, e->posX, e->posY, e->posZ, e->motionX * d7, e->motionY, e->motionZ * d7, 0);
-        }
-    }
+    /* the 7 spit particles are the client's: its EntityLlamaSpit(world, x, y, z, vx, vy, vz) constructor, which
+     * handleSpawnObject calls (net_client.c) */
     entity_base_update(e);
     if (e->isDead) return;
     /* restoreOwnerFromSave: once, a llama with that UUID within 15 blocks */
@@ -990,7 +1168,7 @@ static void spit_write(Entity *e, Nbt *t) {
     nbt_add(t, o);
 }
 const EntityVT SPIT_VT = { .tick = spit_tick, .read_nbt = spit_read, .write_nbt = spit_write, .attack_from = proj_attack_from_arrow,
-                           .can_be_collided_with = no_collide, .eye_height = zero_eye };
+                           .can_be_collided_with = no_collide };
 
 /* ================================================================== fireballs */
 Entity *fireball_create(World *w, const char *name, Entity *shooter, double ax, double ay, double az) {
@@ -1116,7 +1294,11 @@ static void fireball_tick(Entity *e) {
     if (fiery) entity_set_fire(e, 1);
     d->ticks_in_air++;
     RayHit h = proj_raycast(e, d->ticks_in_air >= 25 ? NULL : shooter, 0.30000001192092896);
-    if (h.type != HIT_MISS) { fireball_impact(e, &h); if (e->isDead) return; }
+    /* ForgeEventFactory.onProjectileImpact: ProjectileImpactEvent.Fireball */
+    if (h.type != HIT_MISS && mods_event_projectile_impact(e, h.type == HIT_ENTITY ? 2 : 1, h.x, h.y, h.z, h.entity)) {
+        fireball_impact(e, &h);
+        if (e->isDead) return;
+    }
     e->posX += e->motionX; e->posY += e->motionY; e->posZ += e->motionZ;
     rotate_towards_movement(e, 0.2f);
     float f = entity_is_type(e, "wither_skull") && d->skull_invulnerable ? 0.73f : 0.95f;
@@ -1227,7 +1409,7 @@ static int fireball_set_int(Entity *e, const char *k, int v) {
 }
 const EntityVT FIREBALL_VT = {
     .construct = fireball_construct, .tick = fireball_tick, .attack_from = fireball_attack_from, .can_be_collided_with = fireball_collidable,
-    .read_nbt = fireball_read, .write_nbt = fireball_write, .get_int = fireball_get_int, .set_int = fireball_set_int, .eye_height = zero_eye,
+    .read_nbt = fireball_read, .write_nbt = fireball_write, .get_int = fireball_get_int, .set_int = fireball_set_int,
 };
 
 /* ================================================================== shulker bullet
@@ -1433,7 +1615,7 @@ static void bullet_construct(Entity *e) { PD(e)->dir = -1; e->noClip = 1; }
 const EntityVT BULLET_VT = {
     .construct = bullet_construct,
     .tick = bullet_tick, .attack_from = bullet_attack_from, .can_be_collided_with = bullet_collidable, .read_nbt = bullet_read,
-    .write_nbt = bullet_write, .eye_height = zero_eye,
+    .write_nbt = bullet_write,
 };
 
 /* ================================================================== fishing hook (simplified EntityFishHook) */
@@ -1607,12 +1789,15 @@ int fishing_hook_retract(Entity *e) {
     ProjData *d = PD(e);
     World *w = e->world;
     Entity *owner = hook_owner(e);
-    int dmg = 0;
+    int dmg = 0, fished = 0, rod = 0;
     if (!owner) { entity_set_dead(e); return 0; }
     Entity *c = d->caught_id ? world_entity_by_id(w, d->caught_id) : NULL;
     if (c) {
+        /* bringInHookedEntity, then World.setEntityState(this, 31): a client whose own player is hooked pulls it in
+         * itself (the server's motion change never reaches a player's client) */
         double dx = owner->posX - e->posX, dy = owner->posY - e->posY, dz = owner->posZ - e->posZ;
         c->motionX += dx * 0.1; c->motionY += dy * 0.1; c->motionZ += dz * 0.1;
+        world_set_entity_state(e, 31);
         dmg = c->kind == ENT_ITEM ? 3 : 5;
     } else if (d->ticks_catchable > 0) {
         LootCtx ctx = {0};
@@ -1621,6 +1806,16 @@ int fishing_hook_retract(Entity *e) {
         ctx.killer = ctx.killer_player = owner;
         ItemStack out[8];
         int n = loot_generate("minecraft:gameplay/fishing", R(e), &ctx, out, 8);
+        /* Forge's ItemFishedEvent(catch, inGround ? 2 : 1, hook): cancelled, nothing comes up, and its rod damage is
+         * the rod's wear either way */
+        rod = d->in_ground ? 2 : 1;
+        fished = 1;
+        if (!mods_event_item_fished(e, owner, out, n, &rod)) {
+            for (int i = 0; i < n; i++) stack_free(&out[i]);
+            entity_set_dead(e);
+            if (owner->player && owner->player->fishing_hook == e) owner->player->fishing_hook = NULL;
+            return rod;
+        }
         for (int i = 0; i < n; i++) {
             int item_id = out[i].id;
             Entity *it = entity_spawn_item(w, e->posX, e->posY, e->posZ, out[i]);
@@ -1640,7 +1835,7 @@ int fishing_hook_retract(Entity *e) {
     if (d->in_ground) dmg = 2;
     entity_set_dead(e);
     if (owner->player && owner->player->fishing_hook == e) owner->player->fishing_hook = NULL;
-    return dmg;
+    return fished ? rod : dmg;
 }
 
 static int hook_get_int(const Entity *e, const char *k, int *o) {
@@ -1652,15 +1847,31 @@ static int hook_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "fishing_hook.catchable")) { *o = d->ticks_catchable; return 1; }
     if (!strcmp(k, "fishing_hook.lure")) { *o = d->lure; return 1; }
     if (!strcmp(k, "fishing_hook.state")) { *o = d->hook_state; return 1; }
+    if (!strcmp(k, "fishing_hook.caught_id")) { *o = d->caught_id; return 1; }   /* DATA_HOOKED_ENTITY - 1 */
     return 0;
 }
 /* the client's copy of a server's hook learns its angler from SPacketSpawnObject's data */
 static int hook_set_int(Entity *e, const char *k, int v) {
     if (!strcmp(k, "fishing_hook.owner_id")) { PD(e)->shooter_id = v; return 1; }
+    /* notifyDataManagerChange(DATA_HOOKED_ENTITY): caughtEntity = getEntityByID(i - 1) when i > 0 */
+    if (!strcmp(k, "fishing_hook.caught_id")) { PD(e)->caught_id = v > 0 ? v : 0; return 1; }
     return 0;
 }
+
+/* EntityFishHook.handleStatusUpdate(31) on a client: when the hooked entity is this client's own player
+ * (EntityPlayer.isUser), bringInHookedEntity: its motion += (angler - hook) * 0.1 */
+void fishing_hook_handle_status(Entity *e, int state) {
+    if (state != 31 || !e->world || !e->world->is_remote || !e->data || e->kind != ENT_PROJECTILE) return;
+    if (!entity_is_type(e, "fishing_bobber")) return;
+    Entity *c = PD(e)->caught_id ? world_entity_by_id(e->world, PD(e)->caught_id) : NULL;
+    Entity *owner = hook_owner(e);
+    if (!c || !owner || c->kind != ENT_PLAYER || !c->player) return;
+    c->motionX += (owner->posX - e->posX) * 0.1;
+    c->motionY += (owner->posY - e->posY) * 0.1;
+    c->motionZ += (owner->posZ - e->posZ) * 0.1;
+}
 const EntityVT HOOK_VT = { .tick = hook_tick, .get_int = hook_get_int, .set_int = hook_set_int, .attack_from = proj_attack_from_arrow,
-                           .can_be_collided_with = no_collide, .eye_height = zero_eye };
+                           .can_be_collided_with = no_collide };
 
 /* ================================================================== items */
 static ItemStack *find_ammo(Player *p) {
@@ -1677,10 +1888,14 @@ void entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks)
     Player *p = entity_player(player);
     if (!p || stack_empty(bow)) return;
     World *w = player->world;
+    int bow_id = bow->id;
     int creative = p->is_creative;
     int infinity = ench_level(bow, EN_INFINITY) > 0;
     int flag = creative || infinity;
     ItemStack *ammo = find_ammo(p);
+    /* ForgeEventFactory.onArrowLoose(stack, world, player, charge, hasAmmo): ArrowLooseEvent's charge, none when
+     * cancelled */
+    if (!mods_event_arrow_loose(player, bow, &charge_ticks, ammo != NULL || flag) || charge_ticks < 0) return;
     if (!ammo && !flag) return;
     ItemStack fallback = stack_make(I_ARROW, 1, 0);
     ItemStack *st = ammo ? ammo : &fallback;
@@ -1714,6 +1929,9 @@ void entity_player_release_bow(Entity *player, ItemStack *bow, int charge_ticks)
         ammo->count--;
         if (ammo->count <= 0) { stack_free(ammo); memset(ammo, 0, sizeof *ammo); }
     }
+    /* ItemBow.onPlayerStoppedUsing ends with addStat(getObjectUseStats(this)): a shot arrow counts, a bow broken
+     * by this shot included; too short a draw or no ammunition returned above without it */
+    stat_use_item(player, bow_id);
     if (bow->count <= 0) { stack_free(bow); memset(bow, 0, sizeof *bow); }
     stack_free(&fallback);
 }
@@ -1728,17 +1946,22 @@ static int throw_item(World *w, Entity *player, ItemStack *st, const char *name,
                       float velocity) {
     ItemStack copy = stack_copy(st);
     copy.count = 1;
+    int id = st->id;
     shrink_unless_creative(player, st);
     if (!w->is_remote) world_play_sound(w, NULL, player->posX, player->posY, player->posZ, sound, SC_NEUTRAL, vol,
                      0.4f / (jr_next_float(&w->rand) * 0.4f + 0.8f));
     /* ItemSnowball / ItemEgg / ItemEnderPearl / ItemExpBottle / ItemSplashPotion / ItemLingeringPotion: the thrown
      * entity is spawned only when !worldIn.isRemote; a client sees the server's through SPacketSpawnObject */
     Entity *p = w->is_remote ? NULL : throwable_create(w, name, player);
-    if (!p) { stack_free(&copy); return 1; }
-    if (entity_is_type(p, "potion")) thrown_set_item(p, copy);
-    else stack_free(&copy);
-    projectile_shoot_from(p, player, player->rotationPitch, player->rotationYaw, pitch_offset, velocity, 1.0f);
-    world_add_entity(w, p);
+    if (p) {
+        if (entity_is_type(p, "potion")) thrown_set_item(p, copy);
+        else stack_free(&copy);
+        projectile_shoot_from(p, player, player->rotationPitch, player->rotationYaw, pitch_offset, velocity, 1.0f);
+        world_add_entity(w, p);
+    } else {
+        stack_free(&copy);
+    }
+    stat_use_item(player, id);   /* then addStat(getObjectUseStats(this)), the thrown item's */
     return 1;
 }
 
@@ -1757,6 +1980,7 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
         if (!area_effect_cloud_bottle_breath(w, player)) return 0;
         /* turnBottleIntoItem (creative keeps the bottle: processRightClick restores the count) */
         shrink_unless_creative(player, stack);
+        stat_use_item(player, 374);                /* turnBottleIntoItem counts the bottle's use after the shrink */
         ItemStack breath = stack_make(437, 1, 0);
         if (stack_empty(stack)) *stack = breath;   /* the last bottle becomes the breath in the same hand */
         else if (p && !player_add_item(p, &breath)) player_toss_stack(p, breath, 0);
@@ -1811,12 +2035,21 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
                 p->fishing_hook = h;
             }
             living_swing_arm(player, hand);
+            stat_use_item(player, I_FISHING_ROD);   /* ItemFishingRod counts a cast, not a retraction */
         }
         return 1;
     }
     case I_ENDER_EYE:
         return 0;   /* stronghold location is not available to the entity system */
+    case 383: {     /* ItemMonsterPlacer.onItemRightClick: a mob spawned in a liquid */
+        int spawn_egg_right_click(World *w, Entity *player, ItemStack *stack);   /* mobs_misc.c */
+        return spawn_egg_right_click(w, player, stack);
+    }
     case 401:       /* ItemFirework: boosts an elytra flight, otherwise PASS (placement is the block path) */
+        if (!entity_is_elytra_flying(player)) return 0;
+        /* the rocket and the shrink are the server's (!worldIn.isRemote); the client's copy of the rocket arrives
+         * as SPacketSpawnObject with its boosted entity, and a rocket of the client's own would push twice */
+        if (w->is_remote) return 1;
         if (!entity_firework_boost(w, player, stack)) return 0;
         if (!entity_is_creative(player)) {
             stack->count--;
@@ -1860,7 +2093,9 @@ int entity_item_right_click(World *w, Entity *player, ItemStack *stack, int hand
         /* ItemBoat: the boat is spawned only when !worldIn.isRemote (the client gets the server's) */
         if (w->is_remote) entity_free(b);
         else world_add_entity(w, b);
+        int boat_id = stack->id;
         shrink_unless_creative(player, stack);
+        stat_use_item(player, boat_id);   /* ItemBoat: after the shrink, on SUCCESS only */
         return 1;
     }
     return 0;
@@ -1875,7 +2110,8 @@ void ender_eye_move_towards(Entity *e, int x, int y, int z);   /* mobs_misc.c */
 int ender_eye_launch(World *w, Entity *player) {
     if (!w || !player || w->is_remote || !w->generator) return 0;
     int sx = 0, sz = 0;
-    if (!structs_find_nearest(w->generator, w, "Stronghold", floor_i(player->posX), floor_i(player->posZ), &sx, &sz)) return 0;
+    /* < 0: getNearestStructurePos threw (useStrongholds off) and the rest of the server's handling stops there */
+    if (structs_find_nearest(w->generator, w, "Stronghold", floor_i(player->posX), floor_i(player->posZ), &sx, &sz) <= 0) return 0;
     Entity *e = entity_create_by_name(w, "eye_of_ender_signal");
     if (!e) return 0;
     entity_set_position(e, player->posX, player->posY + (double)(player->height / 2.0f), player->posZ);

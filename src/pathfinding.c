@@ -19,13 +19,20 @@ Path *path_copy(const Path *p) {
     if (!p) return NULL;
     Path *c = xmalloc(sizeof *c);
     *c = *p;
+    c->refs = 0;
     c->pts = xmalloc(sizeof(PathPt) * (size_t)(p->count > 0 ? p->count : 1));
     memcpy(c->pts, p->pts, sizeof(PathPt) * (size_t)p->count);
     return c;
 }
 
+Path *path_share(Path *p) {
+    if (p) p->refs++;
+    return p;
+}
+
 void path_free(Path *p) {
     if (!p) return;
+    if (p->refs > 0) { p->refs--; return; }
     free(p->pts);
     free(p);
 }
@@ -87,8 +94,11 @@ static PPoint *pool_alloc(Finder *f) {
 static PPoint *open_point(Finder *f, int x, int y, int z) {
     int32_t h = make_hash(x, y, z);
     uint32_t b = ((uint32_t)h * 2654435761u) & (uint32_t)(f->nbuckets - 1);
+    /* NodeProcessor.openPoint: pointMap.lookup(PathPoint.makeHash(x, y, z)) - keyed by the hash alone, so a point
+     * whose hash collides (same y & 255, x & 0x7FFF, z & 0x7F and signs: 128 blocks apart along z) answers with the
+     * point already there, coordinates and all (audit: matched by exact coordinates) */
     for (PPoint *p = f->buckets[b]; p; p = p->hnext)
-        if (p->hash == h && p->x == x && p->y == y && p->z == z) return p;
+        if (p->hash == h) return p;
     PPoint *p = pool_alloc(f);
     if (!p) return NULL;
     memset(p, 0, sizeof *p);
@@ -817,7 +827,7 @@ static void check_for_stuck(Entity *e, Vec3d pos) {
     if (n->path && !path_is_finished(n->path)) {
         PathPt cur = n->path->pts[n->path->index];
         Vec3d cv = v3d(cur.x, cur.y, cur.z);
-        int64_t now = e->world->info.total_time * 50;
+        int64_t now = util_wall_millis();   /* System.currentTimeMillis (audit: world ticks x 50 ms) */
         if (cv.x == n->timeout_node.x && cv.y == n->timeout_node.y && cv.z == n->timeout_node.z) {
             n->timeout_timer += now - n->last_timeout_check;
         } else {

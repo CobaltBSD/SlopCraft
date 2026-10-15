@@ -60,9 +60,34 @@ public class EntityItem extends Entity {
     public void setNoPickupDelay() { setPickupDelay(0); }
     public void setInfinitePickupDelay() { setPickupDelay(32767); }
     public boolean cannotPickup() { return sc_pickupDelay > 0; }
-    public void setNoDespawn() {}
+    /** vanilla's: age -6000 (twice the usual life), on the engine's item */
+    public void setNoDespawn() { sc_setAge(-6000); }
     public void makeFakeItem() { setInfinitePickupDelay(); }
-    public void setAgeToCreativeDespawnTime() {}
+    /** vanilla's: age 4800, a minute left (an item a creative player threw) */
+    public void setAgeToCreativeDespawnTime() { sc_setAge(4800); }
+    /** the age set before the item is in the world (World.spawnEntity passes it on); Integer.MIN_VALUE: none */
+    public int sc_age = Integer.MIN_VALUE;
+    private void sc_setAge(int age) {
+        if (sc_bound) slopcraft.forge.Sim.prop(this, "item.age", true, age);
+        else sc_age = age;
+    }
+
+    /* [fgmisc] Forge's public lifespan: the engine item's (forge_sim.inc "item.lifespan"), read the first time the view
+     * is refreshed and sent back when a mod's code changed it */
+    private int sc_lifespanSeen = Integer.MIN_VALUE;
+    @Override protected void sc_pulled(double[] v) {
+        super.sc_pulled(v);
+        if (sc_lifespanSeen == Integer.MIN_VALUE) {
+            lifespan = (int) slopcraft.forge.Sim.prop(this, "item.lifespan", false, 0);
+            sc_lifespanSeen = lifespan;
+        }
+    }
+    @Override protected void sc_pushed() {
+        if (sc_lifespanSeen != Integer.MIN_VALUE && lifespan != sc_lifespanSeen) {
+            slopcraft.forge.Sim.prop(this, "item.lifespan", true, lifespan);
+            sc_lifespanSeen = lifespan;
+        }
+    }
 
     public String getName() {
         ItemStack s = getItem();
@@ -81,7 +106,7 @@ public class EntityItem extends Entity {
         this.sc_thrower = thrower;
         if (sc_bound) slopcraft.forge.Engine.setEntityString(this, "item.thrower", thrower);
     }
-    public int getAge() { return sc_bound ? slopcraft.forge.Engine.entityInt(this, "item.age", false, 0) : 0; }
+    public int getAge() { return sc_bound ? slopcraft.forge.Engine.entityInt(this, "item.age", false, 0) : sc_age == Integer.MIN_VALUE ? 0 : sc_age; }
 
     /** vanilla's: an item is not walked on, and a player's swing does not hit it */
     protected boolean canTriggerWalking() { return false; }

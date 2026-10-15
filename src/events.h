@@ -21,6 +21,9 @@ enum {
 };
 /* or-ed into a particle type: World.spawnParticle(type, ignoreRange = true, ...) (SPacketParticles long distance) */
 #define PT_FLAG_LONG_DISTANCE 0x10000
+/* World.spawnAlwaysVisibleParticle (minimiseLevel): under "minimal" particles one in ten still counts as "decreased"
+ * (RenderGlobal.calculateParticleLevel) */
+#define PT_FLAG_ALWAYS_VISIBLE 0x20000
 
 /* damage source ids used by entity_attack */
 enum { DMG_GENERIC = 0, DMG_IN_FIRE = 1, DMG_ON_FIRE = 2, DMG_LAVA = 3, DMG_FALL = 4, DMG_OUT_OF_WORLD = 5,

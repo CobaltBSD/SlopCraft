@@ -66,19 +66,71 @@
  * alternate screen is entered, and the path is printed on the way in and on the way out. Redirect stderr yourself
  * and this file leaves it alone.
  *
- * Input. On Unix the terminal is put in raw mode and stdin is parsed as VT sequences: the printable characters,
- * the control characters, the arrow / navigation / function keys with their xterm modifier parameter, and SGR 1006
- * mouse reports (any-motion tracking, so looking around works). A terminal sends no key-up event, so a key is
- * released by this file after TTY_KEY_HOLD_MS without another report of it; auto-repeat keeps a held key down.
+ * Input. On Unix the terminal is put in raw mode and stdin is parsed as VT sequences: the printable characters
+ * (UTF-8 included), the control characters, the arrow / navigation / function keys with their xterm modifier
+ * parameter, SGR 1006 mouse reports (any-motion tracking, so looking around works) and focus reports (DECSET 1004).
  * On Windows the console input records are read instead, which do carry key-up and the real modifier state, so
  * there the keyboard behaves exactly as it does in the windowed build. ENABLE_VIRTUAL_TERMINAL_INPUT would turn
  * those records back into the VT sequences the Unix path parses, i.e. throw that away, so only the output half of
  * virtual terminal processing is enabled. Over a Windows pseudo-terminal there is no console and therefore no
  * record to read, so the VT parser runs there too, on the bytes coming up the pipe.
  *
- * Not possible in a terminal, and not pretended: the pointer cannot be hidden, warped or confined, so a grab only
- * switches this file to relative motion; there is no fullscreen and nothing to vsync to; and a terminal has no
- * system clipboard, so the clipboard is a buffer inside this process, as in the headless build. */
+ * What a VT stream does not have is a key release. A terminal sends a key when it goes down and again on every
+ * auto-repeat - after the repeat delay, then every interval - and nothing when it comes up, and while two keys are
+ * held it repeats only the last. The game needs the releases: walking is "W is down", walking and jumping is two
+ * keys at once, and creative flight is a double tap of jump - a release and a second press inside seven ticks. So
+ * where releases come from is chosen at start-up, the best the terminal allows, and logged in slopcraft-tty.log
+ * as "platform: keyboard: ..."; SC_TTY_INPUT=kitty, x11 or timing restricts the choice to that tier (and timing).
+ *
+ *   kitty    The kitty keyboard protocol (kitty, foot, WezTerm with enable_kitty_keyboard, Ghostty, Alacritty
+ *            0.13+ ...). Asked with CSI ? u followed by CSI c: a terminal that knows the protocol
+ *            answers the first with its flags, and every terminal answers the second, so one that does not know it
+ *            is found out without waiting for a timeout. Flags 31 are pushed with CSI > 31 u - disambiguate, event
+ *            types, alternate keys, every key as an escape code, associated text - and asked for again: unless the
+ *            event types and the escape codes took, they are popped and the next tier is tried. Then every key,
+ *            letters, Space, Enter and the modifiers themselves included, arrives as CSI code;mods:event u (or its
+ *            legacy final, CSI 1;mods:event A for an arrow) with event 1 press, 2 repeat, 3 release: real downs and
+ *            ups, and nothing ever expires. The text comes from the associated-text field (or the codepoint, shifted
+ *            by the modifiers, from a terminal without it); a plain byte in this mode is pasted text. The flags
+ *            belong to the screen they were pushed on, so they go on after the alternate screen is entered and come
+ *            off (CSI < u) before it is left, in tty_restore - which every exit path, the signals included, runs.
+ *   x11      The terminal runs under X (DISPLAY) and says which window it is (WINDOWID: xterm, urxvt, st and others
+ *            set it). libX11 is dlopened at run time - the build neither links it nor needs its headers - and every
+ *            poll reads the server's key state with XQueryKeymap, for the keycodes XKeysymToKeycode gives the keys
+ *            the game knows, while the input focus is the terminal's window or an ancestor or a descendant of it
+ *            (XGetInputFocus, then XQueryTree up both ways); when it is elsewhere, every key is up. The VT stream is
+ *            still read for the text, for the auto-repeat (passed on as repeats) and for a tap too short for two
+ *            polls to see, and for the mouse buttons. The connection is opened in plat_init, before game.c's
+ *            drop_privileges locks the OpenBSD sandbox; afterwards there are only reads and writes on its socket,
+ *            which pledge's stdio covers, and the unveil list in src/sandbox.c has /tmp/.X11-unix, the XAUTHORITY
+ *            file and /usr/X11R6 (where OpenBSD's libX11.so.* lives) for the front ends that share it anyway.
+ *   timing   Neither: the Linux console, a terminal over ssh, xterm with no WINDOWID, tmux. The releases are
+ *            guessed from the auto-repeat, which is measured as the session goes: a key is held until its next
+ *            report is due and let go when it does not come; a report too early to be an auto-repeat is a new
+ *            press (up, then down: the double tap); a key that was repeating when another key came in stays down
+ *            as long as that key does. The rules and what they cannot do are with the code, "the timing tier".
+ *
+ * Whatever the tier, one key's changes reach the game at most once every TTY_DWELL_MS (a little over a tick), so
+ * that a release and a new press read in the same frame are still two presses to the tick that reads the keys.
+ *
+ * Looking around. A terminal reports the pointer only while it is over the terminal's window, in whole cells, so
+ * mouse look on its own would stop dead at the window's edge. Two ways round that, the first that works:
+ *   x11      Under X with WINDOWID set, the same dlopened libX11 connection as the keyboard's X11 tier (opened
+ *            for the pointer whichever keyboard tier won): while the pointer is grabbed and the terminal has the
+ *            focus, every poll reads the pointer with XQueryPointer and puts it back in the middle of the
+ *            terminal's window with XWarpPointer - what the windowed X11 client does, and with the same raw
+ *            pixels of motion. The terminal's own motion reports are then ignored for looking; its button reports
+ *            still click. The pointer stays visible: its shape belongs to the terminal's window, and this file
+ *            has no way to put the terminal's own shape back afterwards.
+ *   edges    Anywhere else: while the last report put the pointer in the outermost cells of the window, the view
+ *            keeps turning that way, at TTY_EDGE_TURN of the picture's width a second. A terminal stops reporting
+ *            once the pointer leaves it, so pushing the pointer against or past an edge turns on. A grab does
+ *            not turn until a report has come in since it began - the pointer may be left on an edge by the
+ *            inventory screen the grab came back from.
+ * plat_init logs which with "platform: pointer:".
+ *
+ * Not possible in a terminal, and not pretended: there is no fullscreen and nothing to vsync to; and a terminal
+ * has no system clipboard, so the clipboard is a buffer inside this process, as in the headless build. */
 
 #include "platform.h"
 #include "gl_fb.h"
@@ -105,8 +157,26 @@
 #include <unistd.h>
 #endif
 
+/* libX11 for the keyboard's real state (see "Input" above): only where there can be an X server, and never in the
+ * unit test, which feeds this file its bytes and its clock and has no display to ask. */
+#if !defined(_WIN32) && !defined(SC_TTY_TEST)
+#define TTY_HAVE_X11 1
+#include <dlfcn.h>
+#endif
+
 enum { TTY_MODE_AUTO, TTY_MODE_TRUECOLOR, TTY_MODE_256, TTY_MODE_ASCII };
-enum { TTY_KEY_HOLD_MS = 220 };          /* how long a Unix key stays down without another report */
+/* Where a key's releases come from - the tiers of the "Input" comment above, best first. */
+enum { TTY_IN_NONE, TTY_IN_CONSOLE, TTY_IN_KITTY, TTY_IN_X11, TTY_IN_TIMING };
+enum { KSRC_NONE, KSRC_TIMER, KSRC_KITTY, KSRC_X11 };   /* which tier holds a key down, and so may let it go */
+enum { TTY_KITTY_FLAGS = 31 };           /* disambiguate | event types | alternate keys | all keys as escapes | text */
+enum { TTY_DWELL_MS = 55 };              /* least time between two changes of one key the game is told about */
+enum { TTY_DELAY_ASSUMED_MS = 660, TTY_INTERVAL_ASSUMED_MS = 40 };   /* X's default auto-repeat, until measured */
+enum { TTY_HOLD_MARGIN_MS = 60 };        /* how late a key's next report may be before the key is let go */
+enum { TTY_FAST_GAP_MS = 60 };           /* two reports of a key this close are auto-repeat: nobody taps that fast */
+enum { TTY_QUERY_MS = 300 };             /* how long to wait for the terminal to answer a query */
+enum { TTY_X11_POLL_MS = 4, TTY_X11_STALE_MS = 150 };
+#define TTY_EDGE_TURN 0.5                /* the edges' turning speed: this much of the logical width a second */
+#define TTY_FRESH_FRACTION 0.6           /* a report sooner than this much of the repeat delay is a new press */
 enum { EVQ_SIZE = 512 };
 enum { DEF_COLS = 100, DEF_ROWS = 30 };  /* when the size cannot be asked for at all */
 enum { TTY_MIN_W = 320, TTY_MIN_H = 240 };   /* the smallest screen the vanilla GUI is laid out for */
@@ -139,14 +209,43 @@ static struct {
 
     Event queue[EVQ_SIZE];
     int q_head, q_count;
-    unsigned char keys[KEY_COUNT];
-    double key_time[KEY_COUNT];             /* Unix: when the key was last reported */
+    unsigned char keys[KEY_COUNT];          /* what the game has been told */
     unsigned char buttons[MOUSE_BUTTONS];
     int mouse_x, mouse_y, dx, dy, have_mouse;
+    int mouse_col, mouse_row;               /* the cell of the last report, for the edges */
+    int edge_armed;                         /* a report came in since the grab began */
+    double edge_last, edge_acc_x, edge_acc_y;
+    int x_pointer;                          /* the X pointer is being kept centred: look by it, not by reports */
+    int x_geom_stale;                       /* the terminal changed size: its window's geometry is asked again */
     int grabbed, focused;
     char *clip;
     unsigned char in[256];                  /* partial VT sequence carried between polls */
     int in_len;
+    int esc_waiting;                        /* kitty tier: a lone ESC, waiting to see whether more follows */
+    double esc_since;
+
+    /* The keyboard, for the VT tiers. See "Input" above and the input sections below. */
+    int input_tier;                         /* TTY_IN_* */
+    int kitty_flags;                        /* the flags the terminal reported once ours were pushed */
+    unsigned char key_src[KEY_COUNT];       /* KSRC_*: which tier holds the key down */
+    double key_edge[KEY_COUNT];             /* when the game was last told this key changed */
+    unsigned char key_q[KEY_COUNT][4];      /* changes waiting for TTY_DWELL_MS to pass since key_edge */
+    unsigned char key_qn[KEY_COUNT];
+    double key_time[KEY_COUNT];             /* timing tier: when the key was last reported */
+    double key_first[KEY_COUNT];            /* timing tier: the report this hold began with */
+    double key_rep_start[KEY_COUNT];        /* timing tier: this hold's first auto-repeat */
+    int key_reports[KEY_COUNT];             /* timing tier: reports in this hold; 1 until auto-repeat starts */
+    double key_fresh_gap[KEY_COUNT];        /* timing tier: the gap this hold was judged a new press on, or 0 */
+    int last_key;                           /* timing tier: the key reported most recently */
+    double rep_delay, rep_interval;         /* timing tier: the terminal's auto-repeat, in seconds */
+    double delay_sample[4];
+    int n_delay_samples, delay_measured, interval_measured;
+    unsigned char x_key_of[256];            /* X11 tier: X keycode -> KEY_* */
+    unsigned char x_owns[KEY_COUNT];        /* X11 tier: the key state decides this key */
+    unsigned char key_vt_seen[KEY_COUNT];   /* X11 tier: the terminal has sent this hold's first report */
+    double key_x_up[KEY_COUNT];             /* X11 tier: when the key state last showed the key come up */
+    int x_focused;                          /* X11 tier: the terminal's window has the input focus */
+    int x_warned;
 } T;
 
 /* ============================================================ terminal setup and restore */
@@ -162,8 +261,40 @@ static void on_winch(int sig) { (void)sig; g_winch = 1; }
 #endif
 
 static int g_raw_active, g_screen_active;
+static int g_kitty_pushed;      /* our kitty keyboard flags are on the terminal's stack and have to come off */
+
+#ifdef SC_TTY_TEST
+/* The unit test's seams (tests/test_tty_input.c includes this file): what is written to the terminal is kept for
+ * it to look at, the bytes read from the terminal are what it fed in, and the clock is the one it sets. Nothing
+ * else in the file knows. */
+static char g_test_out[4096];
+static size_t g_test_out_len;
+static unsigned char g_test_in[4096];
+static int g_test_in_len, g_test_in_pos;
+static double g_test_now;
+static const char *g_test_replies[4];       /* what the terminal answers each device-attributes query with */
+static int g_test_nreplies;
+static void tty_test_feed(const char *s, int n) {
+    if (g_test_in_pos == g_test_in_len) g_test_in_pos = g_test_in_len = 0;
+    if (n > (int)sizeof g_test_in - g_test_in_len) n = (int)sizeof g_test_in - g_test_in_len;
+    memcpy(g_test_in + g_test_in_len, s, (size_t)n);
+    g_test_in_len += n;
+}
+#endif
 
 static void tty_write(const char *s, size_t n) {
+#ifdef SC_TTY_TEST
+    for (size_t i = 0; i + 3 <= n; i++)
+        if (!memcmp(s + i, "\x1b[c", 3) && g_test_nreplies > 0) {
+            tty_test_feed(g_test_replies[0], (int)strlen(g_test_replies[0]));
+            memmove(g_test_replies, g_test_replies + 1, sizeof g_test_replies - sizeof g_test_replies[0]);
+            g_test_nreplies--;
+        }
+    if (n > sizeof g_test_out - g_test_out_len) n = sizeof g_test_out - g_test_out_len;
+    memcpy(g_test_out + g_test_out_len, s, n);
+    g_test_out_len += n;
+    return;
+#endif
     if (n) fwrite(s, 1, n, stdout);
 }
 
@@ -174,7 +305,15 @@ static void tty_puts(const char *s) { tty_write(s, strlen(s)); }
  * async-signal-safe; a terminal left in raw mode with the mouse reporting is the worse outcome of the two, and
  * this is what every program that restores a terminal on a signal does. */
 static void tty_restore(void) {
+    /* The kitty keyboard flags first, while still on the alternate screen: the terminal keeps one flag stack per
+     * screen, so popping after leaving it would pop the shell's. Every way out comes through here - exit, the
+     * fatal signals, plat_shutdown - so a shell is never left receiving CSI u for every key it is typed. */
+    if (g_kitty_pushed) {
+        tty_puts("\x1b[<u");
+        g_kitty_pushed = 0;
+    }
     if (g_screen_active) {
+        tty_puts("\x1b[?1004l");              /* focus reports off */
         tty_puts("\x1b[?1003l\x1b[?1006l");   /* mouse reporting off */
         tty_puts("\x1b[0m\x1b[?25h\x1b[?7h"); /* attributes, cursor, auto-wrap */
         tty_puts("\x1b[?1049l");              /* leave the alternate screen */
@@ -218,6 +357,9 @@ static void tty_install_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_winch;
+    /* SA_RESTART: a frame write blocked on a busy terminal - which is what resizing a large one usually
+     * interrupts - goes on after the handler instead of failing with EINTR and leaving the frame half written */
+    sa.sa_flags = SA_RESTART;
     sigaction(SIGWINCH, &sa, NULL);
     signal(SIGHUP, tty_fatal_signal);
     signal(SIGQUIT, tty_fatal_signal);
@@ -316,10 +458,16 @@ static void tty_raw_on(void) {
     raw.c_iflag &= (tcflag_t)~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
     raw.c_oflag &= (tcflag_t)~(OPOST);
     raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
+    /* VMIN 0 and VTIME 0 are what make a read return at once when no key is waiting - not O_NONBLOCK, which this
+     * once set as well. A terminal's stdin and stdout are usually one open file description (the shell opened
+     * the tty once and dup'ed it), and O_NONBLOCK belongs to the description: stdout became non-blocking too, so
+     * a frame bigger than the terminal's buffer - the first full frame of a large terminal is megabytes of
+     * escape sequences - ended in EAGAIN part of the way down, and since later frames only send the cells that
+     * changed, the rest of the screen was never painted: only the top of the picture ever showed. Nothing put
+     * the flag back on the way out either, so the shell was left with a non-blocking terminal. */
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return;
-    fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL, 0) | O_NONBLOCK);
     g_raw_active = 1;
 #endif
 }
@@ -349,7 +497,14 @@ static const char *size_source_name(int s) {
 /* Bytes straight off the terminal, without blocking. This is both the input parser's reader and the one the
  * cursor-position report is read with, so that the two can never fight over stdin. */
 static int tty_raw_read(unsigned char *buf, int max) {
-#ifdef _WIN32
+#ifdef SC_TTY_TEST
+    int n = g_test_in_len - g_test_in_pos;
+    if (n > max) n = max;
+    if (n <= 0) return 0;
+    memcpy(buf, g_test_in + g_test_in_pos, (size_t)n);
+    g_test_in_pos += n;
+    return n;
+#elif defined(_WIN32)
     HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     DWORD avail = 0, got = 0;
     if (h == INVALID_HANDLE_VALUE || max <= 0) return 0;
@@ -538,6 +693,7 @@ static int tty_apply_grid(void) {
 /* A resize is entirely this file's business: the scaler is rebuilt and the screen cleared, and the game is not
  * told anything, because as far as it is concerned nothing moved. */
 static void tty_resized(void) {
+    T.x_geom_stale = 1;
     if (!tty_apply_grid()) return;
     log_info("platform: terminal now %dx%d cells (%s); picture %dx%d at (%d,%d) of %dx%d grid pixels",
              T.cols, T.rows, size_source_name(T.size_source), T.dst_w, T.dst_h, T.dst_x, T.dst_y, T.pix_w, T.pix_h);
@@ -769,11 +925,52 @@ static void emit_wheel(int notches) {
     push_event(&e);
 }
 
+/* A report's position, in logical pixels. While the X pointer is kept centred, its moves are the warps' echoes. */
 static void mouse_moved(int px, int py) {
-    if (T.have_mouse) { T.dx += px - T.mouse_x; T.dy += py - T.mouse_y; }
+    if (T.have_mouse && !T.x_pointer) { T.dx += px - T.mouse_x; T.dy += py - T.mouse_y; }
     T.mouse_x = px;
     T.mouse_y = py;
     T.have_mouse = 1;
+}
+
+/* The same report's cell, 0-based from the window's top left, for the edges. */
+static void mouse_cell(int col, int row) {
+    T.mouse_col = col;
+    T.mouse_row = row;
+    T.edge_armed = 1;
+}
+
+/* How many cells deep an edge is: the last report before the pointer leaves the window may be a few cells short
+ * of it when the pointer moves fast, since the terminal reports motion only as often as X delivers it. */
+static int edge_depth(int cells) {
+    int e = cells / 40;
+    return e < 1 ? 1 : e;
+}
+
+/* The edges' turning, added to the motion each time the game takes it. See "Looking around" above. */
+static void edge_turn(void) {
+    double now = now_seconds(), dt = now - T.edge_last, step;
+    int ix, iy;
+    T.edge_last = now;
+    if (!T.grabbed || T.x_pointer || !T.edge_armed || !T.focused || T.cols < 3 || T.rows < 3) {
+        T.edge_acc_x = T.edge_acc_y = 0.0;
+        return;
+    }
+    if (dt <= 0.0) return;
+    if (dt > 0.1) dt = 0.1;                 /* a long frame, or the first: no lurch */
+    step = TTY_EDGE_TURN * (double)T.width * dt;
+    if (T.mouse_col < edge_depth(T.cols)) T.edge_acc_x -= step;
+    else if (T.mouse_col >= T.cols - edge_depth(T.cols)) T.edge_acc_x += step;
+    else T.edge_acc_x = 0.0;
+    if (T.mouse_row < edge_depth(T.rows)) T.edge_acc_y -= step;
+    else if (T.mouse_row >= T.rows - edge_depth(T.rows)) T.edge_acc_y += step;
+    else T.edge_acc_y = 0.0;
+    ix = (int)T.edge_acc_x;
+    iy = (int)T.edge_acc_y;
+    T.dx += ix;
+    T.dy += iy;
+    T.edge_acc_x -= ix;
+    T.edge_acc_y -= iy;
 }
 
 /* ============================================================ key tables */
@@ -812,6 +1009,573 @@ static int fkey(int n) {
     return (n >= 1 && n <= 12) ? f[n - 1] : 0;
 }
 
+/* The kitty keyboard protocol's numbers for the keys that are not text, as far as LWJGL has a code for them,
+ * then the text keys by their unshifted codepoint. `base` is the key's position on a US layout (the protocol's
+ * alternate-keys field), which is what a letter a US keyboard does not have is bound by. */
+static int kitty_key(int cp, int base) {
+    switch (cp) {
+    case 27:  return KEY_ESCAPE;
+    case 13:  return KEY_RETURN;
+    case 9:   return KEY_TAB;
+    case 127: case 8: return KEY_BACK;
+    case 57358: return KEY_CAPITAL;
+    case 57359: return 0x46;            /* SCROLL */
+    case 57360: return 0x45;            /* NUMLOCK */
+    case 57361: return 0xB7;            /* SYSRQ: Print Screen */
+    case 57362: return 0xC5;            /* PAUSE */
+    case 57363: return 0xDD;            /* APPS: the menu key */
+    case 57376: return 0x64; case 57377: return 0x65; case 57378: return 0x66;   /* F13 - F15 */
+    case 57379: return 0x67; case 57380: return 0x68; case 57381: return 0x69;   /* F16 - F18 */
+    case 57382: return 0x71;                                                     /* F19 */
+    case 57399: return 0x52; case 57400: return 0x4F; case 57401: return 0x50;   /* keypad 0 - 2 */
+    case 57402: return 0x51; case 57403: return 0x4B; case 57404: return 0x4C;   /* keypad 3 - 5 */
+    case 57405: return 0x4D; case 57406: return 0x47; case 57407: return 0x48;   /* keypad 6 - 8 */
+    case 57408: return 0x49;                                                     /* keypad 9 */
+    case 57409: return 0x53;            /* DECIMAL */
+    case 57410: return 0xB5;            /* DIVIDE */
+    case 57411: return KEY_MULTIPLY;
+    case 57412: return 0x4A;            /* SUBTRACT */
+    case 57413: return 0x4E;            /* ADD */
+    case 57414: return 0x9C;            /* NUMPADENTER */
+    case 57415: return 0x8D;            /* NUMPADEQUALS */
+    case 57416: return 0xB3;            /* NUMPADCOMMA */
+    case 57417: return 0x4B; case 57418: return 0x4D; case 57419: return 0x48;   /* keypad left, right, up */
+    case 57420: return 0x50; case 57421: return 0x49; case 57422: return 0x51;   /* down, page up, page down */
+    case 57423: return 0x47; case 57424: return 0x4F; case 57425: return 0x52;   /* home, end, insert */
+    case 57426: return 0x53; case 57427: return 0x4C;                            /* delete, begin */
+    case 57441: return KEY_LSHIFT;
+    case 57442: return KEY_LCONTROL;
+    case 57443: return KEY_LMENU;
+    case 57444: return 0xDB;            /* LMETA: the left Super / Windows key */
+    case 57447: return KEY_RSHIFT;
+    case 57448: return KEY_RCONTROL;
+    case 57449: return KEY_RMENU;
+    case 57450: return 0xDC;            /* RMETA */
+    case 57453: return KEY_RMENU;       /* ISO_Level3_Shift (AltGr), as platform_x11.c maps it */
+    default: break;
+    }
+    if (cp > 0 && cp < 128) {
+        int k = ascii_key((unsigned char)cp);
+        if (k) return k;
+    }
+    if (base > 0 && base < 128) return ascii_key((unsigned char)base);
+    return 0;
+}
+
+/* ============================================================ input: what the game is told about a key
+ *
+ * Every tier below says that a key went down or came up through key_request, never through emit_key. The game
+ * does not look at the keyboard as events arrive: it drains the queue once a frame and then reads the key state
+ * once a tick (game.c's main loop; the movement input is read that way). A release and a new press that land in
+ * the same frame would therefore never be seen as two presses - and that is exactly what creative flight is, two
+ * presses of jump with a tick of no jump between them. So each key's changes are passed on at most once every
+ * TTY_DWELL_MS, a little over a tick: a change that comes sooner waits, in order, for the first poll late enough.
+ * Nothing is lost or reordered, repeats go straight through, and the first press and the final release of a held
+ * key - which is what walking is made of - are not delayed at all. */
+
+static int key_wanted(int key) {
+    return T.key_qn[key] ? T.key_q[key][T.key_qn[key] - 1] : T.keys[key];
+}
+
+static void key_request(int key, int down, int repeat) {
+    double now;
+    if (key <= 0 || key >= KEY_COUNT) return;
+    down = down ? 1 : 0;
+    if (key_wanted(key) == down) {
+        if (down && repeat && !T.key_qn[key]) emit_key(key, 1, 1);
+        return;
+    }
+    now = now_seconds();
+    if (!T.key_qn[key] && now - T.key_edge[key] >= TTY_DWELL_MS / 1000.0) {
+        emit_key(key, down, 0);
+        T.key_edge[key] = now;
+        return;
+    }
+    if (T.key_qn[key] >= 4) {           /* hammered faster than ticks can show: keep the first change and the last */
+        T.key_q[key][1] = T.key_q[key][3];
+        T.key_qn[key] = 2;
+    }
+    T.key_q[key][T.key_qn[key]++] = (unsigned char)down;
+}
+
+/* The changes that had to wait, each once its key's last change is TTY_DWELL_MS old. */
+static void key_flush(void) {
+    double now = now_seconds();
+    for (int k = 1; k < KEY_COUNT; k++) {
+        if (!T.key_qn[k] || now - T.key_edge[k] < TTY_DWELL_MS / 1000.0) continue;
+        emit_key(k, T.key_q[k][0], 0);
+        T.key_edge[k] = now;
+        T.key_qn[k]--;
+        memmove(T.key_q[k], T.key_q[k] + 1, T.key_qn[k]);
+    }
+}
+
+/* ============================================================ input: the timing tier
+ *
+ * A terminal with neither the kitty protocol nor an X server behind it says when a key goes down and, while it
+ * is held, once per auto-repeat - after the repeat delay, then every repeat interval - and nothing when it comes
+ * up. So a key is held until it is due to be reported again, and let go when a report it was due does not come:
+ * its first report holds it for the delay plus TTY_HOLD_MARGIN_MS, every later one for two intervals plus the
+ * margin. Both are measured as the session goes - the delay as the gap between a hold's first two reports, the
+ * interval over each hold's repeats - and until then X's defaults (660 ms, 25 a second) are assumed, which are
+ * also the longest anyone usually has; the Linux console's are 250 ms and 30 a second.
+ *
+ * The timestamps are when a poll read the bytes, not when the terminal sent them, so they are a frame coarse. That
+ * costs nothing when a key is let go - a poll reads before it expires anything, and a report due by then has long
+ * been sent - and only blurs the measurements, which is why the delay is the largest of the last four samples:
+ * holding a key a frame too long is better than letting it go a frame early and stuttering.
+ *
+ * Two more rules make the common cases work.
+ *   A report that comes sooner than TTY_FRESH_FRACTION of the delay cannot be the auto-repeat: it is the key let
+ *   go and pressed again, so the game is told so, up then down - which is what makes a double tap of jump fly.
+ *   (Until the delay is measured, a terminal with a much shorter one has its first repeat taken for a new press
+ *   once; the repeat right after it, too close to be a finger, corrects the delay.)
+ *   A terminal auto-repeats only the last key pressed. So a key that was repeating when another key came in is
+ *   still held as far as anyone can tell, and is kept down for as long as that key is, then let go with it: hold
+ *   W and press Space, and you walk and jump. What cannot be done is to know that W is still held once Space has
+ *   come up - nothing reports W any more - so W is let go then, and has to be pressed again. A key interrupted
+ *   before it started repeating keeps its own deadline. And a key reported again after another key interrupted it
+ *   was let go and pressed again, since an interrupted key is never repeated. */
+
+static double hold_interval(int key) {
+    double iv = T.rep_interval;
+    if (T.key_reports[key] >= 4) {
+        double own = (T.key_time[key] - T.key_rep_start[key]) / (double)(T.key_reports[key] - 2);
+        if (own > iv) iv = own;
+    }
+    return iv;
+}
+
+static double hold_deadline(int key) {
+    double margin = TTY_HOLD_MARGIN_MS / 1000.0;
+    if (T.key_reports[key] <= 1) return T.key_first[key] + T.rep_delay + margin;
+    return T.key_time[key] + 2.0 * hold_interval(key) + margin;
+}
+
+static void delay_sample(double dt) {
+    double d = 0.0, old = T.rep_delay;
+    if (dt < 0.15) dt = 0.15;
+    if (dt > 1.0) dt = 1.0;
+    T.delay_sample[T.n_delay_samples++ % 4] = dt;
+    for (int i = 0; i < 4 && i < T.n_delay_samples; i++)
+        if (T.delay_sample[i] > d) d = T.delay_sample[i];
+    T.rep_delay = d;
+    if (!T.delay_measured || d - old > 0.05 || old - d > 0.05)
+        log_info("platform: keyboard: auto-repeat delay measured at %d ms", (int)(d * 1000.0 + 0.5));
+    T.delay_measured = 1;
+}
+
+static void hold_start(int key, double now) {
+    T.key_src[key] = KSRC_TIMER;
+    T.key_first[key] = T.key_time[key] = now;
+    T.key_reports[key] = 1;
+    T.key_fresh_gap[key] = 0.0;
+}
+
+/* A hold is over: what its repeats said about the interval is kept. */
+static void hold_end(int key) {
+    if (T.key_src[key] == KSRC_TIMER && T.key_reports[key] >= 5) {
+        double iv = (T.key_time[key] - T.key_rep_start[key]) / (double)(T.key_reports[key] - 2);
+        if (iv < 0.01) iv = 0.01;
+        if (iv > 0.15) iv = 0.15;
+        T.rep_interval = T.interval_measured ? (T.rep_interval + iv) * 0.5 : iv;
+        if (!T.interval_measured)
+            log_info("platform: keyboard: auto-repeat interval measured at %d ms", (int)(iv * 1000.0 + 0.5));
+        T.interval_measured = 1;
+    }
+    T.key_src[key] = KSRC_NONE;
+    T.key_reports[key] = 0;
+    T.key_fresh_gap[key] = 0.0;
+}
+
+static void timer_release(int key) {
+    hold_end(key);
+    key_request(key, 0, 0);
+}
+
+static int timer_held(int key) { return T.key_src[key] == KSRC_TIMER && key_wanted(key); }
+
+/* One report of a key from the terminal. */
+static void timer_report(int key) {
+    double now = now_seconds(), dt;
+    if (!timer_held(key)) {
+        if (T.key_src[key] != KSRC_TIMER) T.key_reports[key] = 0;
+        hold_start(key, now);
+        key_request(key, 1, 0);
+        T.last_key = key;
+        return;
+    }
+    dt = now - T.key_time[key];
+    if (T.last_key != key) {
+        /* interrupted by another key, and reported again: pressed again */
+        hold_end(key);
+        key_request(key, 0, 0);
+        key_request(key, 1, 0);
+        hold_start(key, now);
+    } else if (T.key_reports[key] <= 1) {
+        if (dt < TTY_FAST_GAP_MS / 1000.0) {
+            /* auto-repeat cadence; if this hold began as a "new press", that was the first repeat after all */
+            if (T.key_fresh_gap[key] > 0.0) delay_sample(T.key_fresh_gap[key]);
+            T.key_reports[key] = 2;
+            T.key_rep_start[key] = now;
+            key_request(key, 1, 1);
+        } else if (dt < TTY_FRESH_FRACTION * T.rep_delay) {
+            key_request(key, 0, 0);
+            key_request(key, 1, 0);
+            hold_start(key, now);
+            T.key_fresh_gap[key] = dt;
+        } else {
+            delay_sample(dt);
+            T.key_reports[key] = 2;
+            T.key_rep_start[key] = now;
+            key_request(key, 1, 1);
+        }
+    } else {
+        T.key_reports[key]++;
+        key_request(key, 1, 1);
+    }
+    T.key_time[key] = now;
+    T.last_key = key;
+}
+
+/* Shift or Ctrl, as implied by the character or the modifier parameter a key came with. Never a report of its
+ * own: it rides on the key it came with, is let go with it, and is let go at once when a key comes without it. */
+static void timer_modifier(int mod, int on) {
+    if (on) {
+        if (!timer_held(mod)) {
+            hold_start(mod, now_seconds());
+            key_request(mod, 1, 0);
+        }
+        T.key_time[mod] = now_seconds();
+    } else if (timer_held(mod)) {
+        timer_release(mod);
+    }
+}
+
+/* The keys this tier holds, let go when they are due. Only the last key reported has a deadline that matters to
+ * the rest: everything else it interrupted goes when it goes. */
+static void expire_keys_vt(void) {
+    double now = now_seconds();
+    int lk = T.last_key;
+    int last_alive = lk > 0 && timer_held(lk) && now < hold_deadline(lk);
+    for (int k = 1; k < KEY_COUNT; k++) {
+        if (T.key_src[k] != KSRC_TIMER) continue;
+        if (!key_wanted(k)) { hold_end(k); continue; }
+        if (!last_alive || k == lk) {
+            if (!last_alive) timer_release(k);
+            continue;
+        }
+        if (k == KEY_LSHIFT || k == KEY_LCONTROL) continue;          /* riding on the last key */
+        if (T.key_reports[k] <= 1 && now >= hold_deadline(k)) timer_release(k);
+    }
+    if (!last_alive) T.last_key = 0;
+}
+
+/* ============================================================ input: the X11 tier
+ *
+ * The X server knows which keys are down; the terminal's window has the focus or it does not. x11_apply is the
+ * whole decision, kept free of Xlib so that the unit test can hand it a made-up keymap: every key the keymap
+ * covers is down exactly when its bit is set and the terminal is focused. The VT stream is still read, for the
+ * text, for auto-repeat (a report of a key the keymap holds is passed on as a repeat, after the first, which is the
+ * press itself) and for a tap shorter than the gap between two polls, which the keymap never sees: a report of a
+ * key it shows up is taken as a press, and the next keymap read lets it go - unless the key came up in the last
+ * TTY_X11_STALE_MS, when the report is the tail of a hold the keymap has already ended (a spurious tap there would
+ * be a spurious double tap of jump, and flight switched off in mid-air). */
+
+static int x11_covers(int key) {
+    return T.input_tier == TTY_IN_X11 && T.x_focused && T.x_owns[key];
+}
+
+#if defined(TTY_HAVE_X11) || defined(SC_TTY_TEST)
+static void x11_apply(const unsigned char km[32], int focused) {
+    unsigned char want[KEY_COUNT];
+    double now = now_seconds();
+    memset(want, 0, sizeof want);
+    if (focused)
+        for (int kc = 8; kc < 256; kc++)
+            if (T.x_key_of[kc] && ((km[kc >> 3] >> (kc & 7)) & 1)) want[T.x_key_of[kc]] = 1;
+    for (int k = 1; k < KEY_COUNT; k++) {
+        if (!T.x_owns[k]) continue;
+        if (want[k]) {
+            if (!key_wanted(k)) {
+                T.key_vt_seen[k] = 0;
+                key_request(k, 1, 0);
+            } else if (T.key_src[k] == KSRC_TIMER) {
+                T.key_reports[k] = 0;               /* taken over from the timing tier: it was reported already */
+                T.key_vt_seen[k] = 1;
+            }
+            T.key_src[k] = KSRC_X11;
+        } else if (key_wanted(k) && (T.key_src[k] == KSRC_X11 || (focused && T.key_src[k] == KSRC_TIMER))) {
+            if (T.key_src[k] == KSRC_TIMER) hold_end(k);
+            key_request(k, 0, 0);
+            T.key_src[k] = KSRC_NONE;
+            T.key_vt_seen[k] = 0;
+            T.key_x_up[k] = now;
+        }
+    }
+}
+#endif
+
+/* The terminal reported a key the keymap decides. */
+static void x11_vt_report(int key) {
+    double now = now_seconds();
+    if (key_wanted(key)) {
+        if (T.key_src[key] != KSRC_X11) {
+            if (T.key_src[key] == KSRC_TIMER) T.key_reports[key] = 0;
+            T.key_src[key] = KSRC_X11;
+            T.key_vt_seen[key] = 1;
+        } else if (T.key_vt_seen[key]) {
+            key_request(key, 1, 1);
+        } else {
+            T.key_vt_seen[key] = 1;
+        }
+        return;
+    }
+    if (now - T.key_x_up[key] < TTY_X11_STALE_MS / 1000.0) return;
+    T.key_src[key] = KSRC_X11;
+    T.key_vt_seen[key] = 1;
+    key_request(key, 1, 0);
+}
+
+#ifdef TTY_HAVE_X11
+/* Xlib, as far as these calls use it, declared here rather than taken from <X11/Xlib.h> so that the terminal
+ * build neither needs the X headers nor links libX11: Display is opaque, Window and KeySym are XIDs (unsigned
+ * long), KeyCode is an unsigned char, Bool and Status are ints. */
+typedef void *(*XOpenDisplay_fn)(const char *);
+typedef int (*XCloseDisplay_fn)(void *);
+typedef int (*XQueryKeymap_fn)(void *, char *);
+typedef unsigned char (*XKeysymToKeycode_fn)(void *, unsigned long);
+typedef int (*XGetInputFocus_fn)(void *, unsigned long *, int *);
+typedef int (*XQueryTree_fn)(void *, unsigned long, unsigned long *, unsigned long *, unsigned long **,
+                             unsigned int *);
+typedef int (*XFree_fn)(void *);
+typedef int (*XErrorHandler_fn)(void *, void *);
+typedef XErrorHandler_fn (*XSetErrorHandler_fn)(XErrorHandler_fn);
+typedef int (*XQueryPointer_fn)(void *, unsigned long, unsigned long *, unsigned long *, int *, int *, int *, int *,
+                                unsigned int *);
+typedef int (*XWarpPointer_fn)(void *, unsigned long, unsigned long, int, int, unsigned int, unsigned int, int, int);
+typedef int (*XGetGeometry_fn)(void *, unsigned long, unsigned long *, int *, int *, unsigned int *, unsigned int *,
+                               unsigned int *, unsigned int *);
+typedef int (*XFlush_fn)(void *);
+
+static struct {
+    void *lib, *dpy;
+    XOpenDisplay_fn OpenDisplay;
+    XCloseDisplay_fn CloseDisplay;
+    XQueryKeymap_fn QueryKeymap;
+    XKeysymToKeycode_fn KeysymToKeycode;
+    XGetInputFocus_fn GetInputFocus;
+    XQueryTree_fn QueryTree;
+    XFree_fn Free;
+    XSetErrorHandler_fn SetErrorHandler;
+    XQueryPointer_fn QueryPointer;  /* the pointer's four: optional, the keyboard does without them */
+    XWarpPointer_fn WarpPointer;
+    XGetGeometry_fn GetGeometry;
+    XFlush_fn Flush;
+    int can_warp;
+    unsigned long term;             /* WINDOWID */
+    unsigned long focus;            /* the focus window last asked about, and whether it was the terminal's */
+    int focus_known;
+    double polled;
+    unsigned int win_w, win_h;      /* the terminal window's size, for its middle */
+    double geom_at;
+} X;
+
+static volatile int g_x_error;
+
+/* Xlib's default error handler exits the process. A window that went away between two calls is not worth that. */
+static int x11_on_error(void *dpy, void *ev) { (void)dpy; (void)ev; g_x_error = 1; return 0; }
+
+/* A window's parent, or 0 at the root or on an error. */
+static unsigned long x11_parent(unsigned long w, unsigned long *root_out) {
+    unsigned long root = 0, parent = 0, *kids = NULL;
+    unsigned int nkids = 0;
+    g_x_error = 0;
+    if (!X.QueryTree(X.dpy, w, &root, &parent, &kids, &nkids) || g_x_error) return 0;
+    if (kids) X.Free(kids);
+    if (root_out) *root_out = root;
+    return parent == root ? 0 : parent;
+}
+
+/* Is the focus window the terminal's? xterm puts the focus on its top-level shell window, which is an ancestor of
+ * the VT100 widget WINDOWID names; a terminal could as well put it on a child. Either way, but never the root. */
+static int x11_is_terminal(unsigned long focus) {
+    unsigned long w;
+    int depth;
+    if (focus == 0) return 0;                       /* None */
+    if (focus == 1) return 1;                       /* PointerRoot: the focus follows the pointer; cannot tell */
+    for (w = X.term, depth = 0; w && depth < 64; w = x11_parent(w, NULL), depth++)
+        if (w == focus) return 1;
+    for (w = focus, depth = 0; w && depth < 64; w = x11_parent(w, NULL), depth++)
+        if (w == X.term) return 1;
+    return 0;
+}
+
+static int x11_sym(const char *name, void *out) {
+    void *s = dlsym(X.lib, name);
+    if (!s) return 0;
+    memcpy(out, &s, sizeof s);      /* object pointer to function pointer, the way POSIX says dlsym is used */
+    return 1;
+}
+
+/* Opened in plat_init - before game.c's drop_privileges, after which OpenBSD's pledge allows no new connection
+ * and unveil no new library. What is done with it later is reads and writes on the socket it already has. */
+static int x11_open(char *why, size_t whyn) {
+    static const char *const libs[] = { "libX11.so.6", "libX11.so", "/usr/X11R6/lib/libX11.so" };
+    static const struct { unsigned char key; unsigned long sym; } syms[] = {
+        { KEY_ESCAPE, 0xff1b }, { KEY_MINUS, '-' }, { KEY_EQUALS, '=' }, { KEY_BACK, 0xff08 },
+        { KEY_TAB, 0xff09 }, { KEY_TAB, 0xfe20 /* ISO_Left_Tab */ }, { KEY_LBRACKET, '[' }, { KEY_RBRACKET, ']' },
+        { KEY_RETURN, 0xff0d }, { KEY_LCONTROL, 0xffe3 }, { KEY_SEMICOLON, ';' }, { KEY_APOSTROPHE, '\'' },
+        { KEY_GRAVE, '`' }, { KEY_LSHIFT, 0xffe1 }, { KEY_BACKSLASH, '\\' }, { KEY_COMMA, ',' },
+        { KEY_PERIOD, '.' }, { KEY_SLASH, '/' }, { KEY_RSHIFT, 0xffe2 }, { KEY_MULTIPLY, 0xffaa },
+        { KEY_LMENU, 0xffe9 }, { KEY_LMENU, 0xffe7 /* Meta_L */ }, { KEY_SPACE, ' ' }, { KEY_CAPITAL, 0xffe5 },
+        { KEY_RCONTROL, 0xffe4 }, { KEY_RMENU, 0xffea }, { KEY_RMENU, 0xfe03 /* ISO_Level3_Shift */ },
+        { KEY_HOME, 0xff50 }, { KEY_LEFT, 0xff51 }, { KEY_UP, 0xff52 }, { KEY_RIGHT, 0xff53 },
+        { KEY_DOWN, 0xff54 }, { KEY_PRIOR, 0xff55 }, { KEY_NEXT, 0xff56 }, { KEY_END, 0xff57 },
+        { KEY_INSERT, 0xff63 }, { KEY_DELETE, 0xffff },
+    };
+    const char *disp = getenv("DISPLAY"), *wid = getenv("WINDOWID"), *lib_name = NULL;
+    char *end = NULL;
+    int nkeys = 0;
+    size_t i;
+    if (!disp || !*disp) { snprintf(why, whyn, "DISPLAY is not set"); return 0; }
+    if (!wid || !*wid) {
+        snprintf(why, whyn, "WINDOWID is not set, so the terminal's X window is unknown");
+        return 0;
+    }
+    X.term = strtoul(wid, &end, 0);
+    if (!X.term || (end && *end)) { snprintf(why, whyn, "WINDOWID=\"%s\" is not a window id", wid); return 0; }
+    for (i = 0; i < sizeof libs / sizeof libs[0] && !X.lib; i++) {
+        X.lib = dlopen(libs[i], RTLD_NOW | RTLD_LOCAL);
+        lib_name = libs[i];
+    }
+    if (!X.lib) { snprintf(why, whyn, "libX11 could not be loaded"); return 0; }
+    if (!x11_sym("XOpenDisplay", &X.OpenDisplay) || !x11_sym("XCloseDisplay", &X.CloseDisplay) ||
+        !x11_sym("XQueryKeymap", &X.QueryKeymap) || !x11_sym("XKeysymToKeycode", &X.KeysymToKeycode) ||
+        !x11_sym("XGetInputFocus", &X.GetInputFocus) || !x11_sym("XQueryTree", &X.QueryTree) ||
+        !x11_sym("XFree", &X.Free) || !x11_sym("XSetErrorHandler", &X.SetErrorHandler)) {
+        snprintf(why, whyn, "%s lacks a function this needs", lib_name);
+        goto fail;
+    }
+    X.can_warp = x11_sym("XQueryPointer", &X.QueryPointer) && x11_sym("XWarpPointer", &X.WarpPointer) &&
+                 x11_sym("XGetGeometry", &X.GetGeometry) && x11_sym("XFlush", &X.Flush);
+    X.dpy = X.OpenDisplay(NULL);
+    if (!X.dpy) { snprintf(why, whyn, "cannot open display \"%s\"", disp); goto fail; }
+    X.SetErrorHandler(x11_on_error);
+    {
+        unsigned long root = 0, parent = 0, *kids = NULL;
+        unsigned int nkids = 0;
+        g_x_error = 0;
+        if (!X.QueryTree(X.dpy, X.term, &root, &parent, &kids, &nkids) || g_x_error) {
+            snprintf(why, whyn, "WINDOWID=0x%lx is not a window on display \"%s\"", X.term, disp);
+            goto fail;
+        }
+        if (kids) X.Free(kids);
+    }
+    memset(T.x_key_of, 0, sizeof T.x_key_of);
+    memset(T.x_owns, 0, sizeof T.x_owns);
+    for (i = 0; i < 26 + 10 + sizeof syms / sizeof syms[0]; i++) {
+        unsigned long sym;
+        int key;
+        unsigned char kc;
+        if (i < 26) { sym = 'a' + i; key = ascii_key((unsigned char)sym); }
+        else if (i < 36) { sym = '0' + (i - 26); key = ascii_key((unsigned char)sym); }
+        else { sym = syms[i - 36].sym; key = syms[i - 36].key; }
+        kc = X.KeysymToKeycode(X.dpy, sym);
+        if (!kc || !key || T.x_key_of[kc]) continue;
+        T.x_key_of[kc] = (unsigned char)key;
+        if (!T.x_owns[key]) nkeys++;
+        T.x_owns[key] = 1;
+    }
+    for (i = 0; i < 12; i++) {
+        unsigned char kc = X.KeysymToKeycode(X.dpy, 0xffbe + i);          /* F1 - F12 */
+        if (!kc || T.x_key_of[kc]) continue;
+        T.x_key_of[kc] = (unsigned char)fkey((int)i + 1);
+        T.x_owns[fkey((int)i + 1)] = 1;
+        nkeys++;
+    }
+    if (!nkeys) { snprintf(why, whyn, "the X keyboard map has none of the keys this needs"); goto fail; }
+    snprintf(why, whyn, "%s on display \"%s\", terminal window 0x%lx (WINDOWID), %d keys", lib_name, disp,
+             X.term, nkeys);
+    return 1;
+fail:
+    if (X.dpy) X.CloseDisplay(X.dpy);
+    dlclose(X.lib);
+    memset(&X, 0, sizeof X);
+    return 0;
+}
+
+static void x11_close(void) {
+    if (X.dpy) X.CloseDisplay(X.dpy);
+    if (X.lib) dlclose(X.lib);
+    memset(&X, 0, sizeof X);
+}
+
+/* The pointer, while it is grabbed: its motion since the last poll, then back to the middle of the terminal's
+ * window. It is first taken only from inside that window - WINDOWID could name the wrong one, and the pointer is
+ * never pulled in from elsewhere - and let go when the focus leaves. */
+static void x11_pointer(double now) {
+    unsigned long root = 0, child = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0, cx, cy;
+    unsigned int mask = 0;
+    if (!X.can_warp || !T.grabbed || !T.x_focused || !T.focused) { T.x_pointer = 0; return; }
+    if (!X.win_w || T.x_geom_stale || now - X.geom_at >= 1.0) {
+        unsigned long groot = 0;
+        int gx = 0, gy = 0;
+        unsigned int w = 0, h = 0, bw = 0, depth = 0;
+        T.x_geom_stale = 0;
+        X.geom_at = now;
+        g_x_error = 0;
+        if (!X.GetGeometry(X.dpy, X.term, &groot, &gx, &gy, &w, &h, &bw, &depth) || g_x_error) w = h = 0;
+        X.win_w = w;
+        X.win_h = h;
+    }
+    if (X.win_w < 2 || X.win_h < 2) { T.x_pointer = 0; return; }
+    g_x_error = 0;
+    if (!X.QueryPointer(X.dpy, X.term, &root, &child, &rx, &ry, &wx, &wy, &mask) || g_x_error) {
+        T.x_pointer = 0;                    /* on another screen */
+        return;
+    }
+    cx = (int)(X.win_w / 2);
+    cy = (int)(X.win_h / 2);
+    if (T.x_pointer) {
+        T.dx += wx - cx;
+        T.dy += wy - cy;
+    } else if (wx < 0 || wy < 0 || wx >= (int)X.win_w || wy >= (int)X.win_h) {
+        return;
+    } else {
+        T.x_pointer = 1;
+    }
+    if (wx != cx || wy != cy) {
+        X.WarpPointer(X.dpy, 0, X.term, 0, 0, 0, 0, cx, cy);
+        X.Flush(X.dpy);
+    }
+}
+
+/* Once a poll, at most every TTY_X11_POLL_MS: a round trip to the X server for the focus, one for the key state
+ * when the keyboard is this tier's, and one or two for the pointer while it is grabbed. */
+static void x11_poll(void) {
+    char km[32];
+    unsigned long focus = 0;
+    int revert = 0;
+    double now = now_seconds();
+    if (!X.dpy || now - X.polled < TTY_X11_POLL_MS / 1000.0) return;
+    X.polled = now;
+    X.GetInputFocus(X.dpy, &focus, &revert);
+    if (!X.focus_known || focus != X.focus) {
+        X.focus = focus;
+        X.focus_known = 1;
+        T.x_focused = x11_is_terminal(focus);
+    }
+    if (T.input_tier == TTY_IN_X11) {
+        memset(km, 0, sizeof km);
+        X.QueryKeymap(X.dpy, km);
+        x11_apply((const unsigned char *)km, T.x_focused);
+    }
+    x11_pointer(now);
+}
+#endif   /* TTY_HAVE_X11 */
+
 /* ============================================================ input: the VT parser
  *
  * Every Unix terminal, and a Windows pseudo-terminal, where there are no console input records to read because
@@ -830,70 +1594,195 @@ static void arrow_look(int key) {
     }
 }
 
+/* A key the terminal reported in the legacy encoding, which says only "this key, now" - the X11 tier's keymap
+ * decides it when it can, the timing tier otherwise. */
 static void press(int key, int shift, int ctrl) {
     if (key <= 0) return;
-    if (shift && !T.keys[KEY_LSHIFT]) emit_key(KEY_LSHIFT, 1, 0);
-    if (ctrl && !T.keys[KEY_LCONTROL]) emit_key(KEY_LCONTROL, 1, 0);
-    emit_key(key, 1, T.keys[key] ? 1 : 0);
-    T.key_time[key] = now_seconds();
-    if (shift) T.key_time[KEY_LSHIFT] = T.key_time[key];
-    if (ctrl) T.key_time[KEY_LCONTROL] = T.key_time[key];
+    if (x11_covers(key)) {
+        x11_vt_report(key);
+        arrow_look(key);
+        return;
+    }
+    if (T.input_tier == TTY_IN_X11 && !T.x_focused && T.x_owns[key] && !T.x_warned) {
+        log_warn("platform: keyboard: keys arrive while X says the terminal window does not have the focus - "
+                 "WINDOWID may name another window (tmux, screen?); timing those keys instead");
+        T.x_warned = 1;
+    }
+    if (!x11_covers(KEY_LSHIFT)) timer_modifier(KEY_LSHIFT, shift);
+    if (!x11_covers(KEY_LCONTROL)) timer_modifier(KEY_LCONTROL, ctrl);
+    timer_report(key);
     arrow_look(key);
 }
 
-/* xterm's modifier parameter: 1 + 1*shift + 2*alt + 4*ctrl */
-static void mods_of(int param, int *shift, int *ctrl) {
-    int m = param > 0 ? param - 1 : 0;
-    *shift = (m & 1) != 0;
-    *ctrl = (m & 4) != 0;
+/* A key event of the kitty protocol: 1 press, 2 repeat, 3 release. Real releases, so nothing here expires. */
+static void kitty_event(int key, int event) {
+    if (key <= 0) return;
+    if (event == 3) {
+        key_request(key, 0, 0);
+        T.key_src[key] = KSRC_NONE;
+        return;
+    }
+    T.key_src[key] = KSRC_KITTY;
+    key_request(key, 1, event == 2);
+    arrow_look(key);
+}
+
+static void text_char(unsigned int cp) {
+    if (cp < 0x20 || cp == 0x7f || (cp >= 0x80 && cp < 0xa0) || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
+        return;
+    if (cp >= 57344 && cp <= 63743) return;     /* the private use area: the kitty protocol's functional keys */
+    emit_char(cp);
+}
+
+/* The focus went to another window (DECSET 1004's CSI O): nothing is reported while it is away, so nothing this
+ * file holds down on its own account can stay down. The X11 tier's keys follow X's focus instead. */
+static void focus_lost(void) {
+    for (int k = 1; k < KEY_COUNT; k++) {
+        if (T.key_src[k] != KSRC_TIMER && T.key_src[k] != KSRC_KITTY) continue;
+        hold_end(k);
+        key_request(k, 0, 0);
+    }
+    T.last_key = 0;
+}
+
+/* One CSI sequence, split up: the private marker ('<', '=', '>' or '?', else 0), the parameters as fields of
+ * ':'-separated sub-parameters (-1 where one is left out), and the final byte (0 for a malformed sequence). */
+enum { CSI_FIELDS = 4, CSI_SUBS = 8 };
+typedef struct {
+    int marker, final, nf;
+    int ns[CSI_FIELDS];
+    int f[CSI_FIELDS][CSI_SUBS];
+} Csi;
+
+static int csi_get(const Csi *c, int field, int sub, int dflt) {
+    if (field >= c->nf || sub >= c->ns[field] || c->f[field][sub] < 0) return dflt;
+    return c->f[field][sub];
+}
+
+static void csi_store(Csi *c, int field, int sub, int v) {
+    if (field >= CSI_FIELDS || sub >= CSI_SUBS) return;
+    c->f[field][sub] = v;
+    if (c->ns[field] < sub + 1) c->ns[field] = sub + 1;
+    if (c->nf < field + 1) c->nf = field + 1;
+}
+
+/* p is what follows "ESC [". Returns the bytes the sequence takes, final included, or 0 when it is not all there
+ * yet; one that runs past 64 bytes without a final byte is junk and is dropped whole. */
+static int csi_scan(const unsigned char *p, int n, Csi *c) {
+    int j = 0, field = 0, sub = 0, have = 0, v = 0;
+    memset(c, 0, sizeof *c);
+    for (int a = 0; a < CSI_FIELDS; a++)
+        for (int b = 0; b < CSI_SUBS; b++) c->f[a][b] = -1;
+    if (j < n && p[j] >= '<' && p[j] <= '?') c->marker = p[j++];
+    for (; j < n && p[j] >= 0x30 && p[j] <= 0x3f; j++) {
+        unsigned char b = p[j];
+        if (b >= '0' && b <= '9') {
+            if (v < 10000000) v = v * 10 + (b - '0');
+            have = 1;
+        } else if (b == ':' || b == ';') {
+            csi_store(c, field, sub, have ? v : -1);
+            if (b == ':') sub++;
+            else { field++; sub = 0; }
+            v = 0;
+            have = 0;
+        }
+    }
+    if (have || field || sub) csi_store(c, field, sub, have ? v : -1);
+    while (j < n && p[j] >= 0x20 && p[j] <= 0x2f) j++;      /* intermediate bytes */
+    if (j >= n) return n >= 64 ? n : 0;
+    if (p[j] >= 0x40 && p[j] <= 0x7e) {
+        c->final = p[j];
+        return j + 1;
+    }
+    return j > 0 ? j : 1;           /* a control byte inside a sequence: drop what came before it */
+}
+
+/* CSI code[:shifted[:base]] ; mods[:event] ; text u - a key in the kitty protocol, or, from a terminal not
+ * speaking it (xterm's formatOtherKeys, say), a key with its modifiers in the same layout. */
+static void parse_csi_u(const Csi *c) {
+    int cp = csi_get(c, 0, 0, 0), shifted = csi_get(c, 0, 1, 0), base = csi_get(c, 0, 2, 0);
+    int mods = csi_get(c, 1, 0, 1) - 1, event = csi_get(c, 1, 1, 1);
+    int key = kitty_key(cp, base);
+    if (mods < 0) mods = 0;
+    if (T.input_tier != TTY_IN_KITTY) {
+        if (key) press(key, (mods & 1) != 0, (mods & 4) != 0);
+        if (!(mods & (2 | 4 | 8)) && cp >= 0x20) text_char((unsigned)((mods & 1) && shifted > 0 ? shifted : cp));
+        return;
+    }
+    kitty_event(key, event);
+    if (event == 3) return;
+    if (c->nf >= 3 && c->ns[2] > 0 && c->f[2][0] > 0) {      /* the text it typed, as the terminal worked it out */
+        for (int i = 0; i < c->ns[2]; i++)
+            if (c->f[2][i] > 0) text_char((unsigned)c->f[2][i]);
+        return;
+    }
+    /* No associated text (a terminal without flag 16): the codepoint, shifted the way the modifiers say. */
+    if (mods & (2 | 4 | 8) || cp < 0x20) return;
+    if ((mods & 1) && shifted > 0) cp = shifted;
+    else if ((((mods & 1) != 0) != ((mods & 64) != 0)) && cp >= 'a' && cp <= 'z') cp -= 32;   /* shift, caps lock */
+    text_char((unsigned)cp);
+}
+
+/* A plain byte, or a UTF-8 sequence, outside any escape sequence. Returns the bytes used, or 0 when a UTF-8
+ * sequence is not all there yet. */
+static int parse_plain(const unsigned char *p, int n) {
+    unsigned char c = p[0];
+    if (c >= 0x80) {
+        int len = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 1;
+        unsigned int cp = len == 4 ? c & 0x07u : len == 3 ? c & 0x0fu : c & 0x1fu;
+        if (len == 1 || c > 0xf4) return 1;
+        if (n < len) return 0;
+        for (int i = 1; i < len; i++) {
+            if ((p[i] & 0xc0) != 0x80) return i;
+            cp = cp << 6 | (p[i] & 0x3fu);
+        }
+        text_char(cp);
+        return len;
+    }
+    if (T.input_tier == TTY_IN_KITTY) {
+        /* With every key reported as an escape sequence, a plain byte is not a key: it is pasted text. */
+        if (c >= 0x20 && c < 0x7f) text_char(c);
+        return 1;
+    }
+    if (c == 0x0d || c == 0x0a) { press(KEY_RETURN, 0, 0); return 1; }
+    if (c == 0x09) { press(KEY_TAB, 0, 0); return 1; }
+    if (c == 0x7f || c == 0x08) { press(KEY_BACK, 0, 0); return 1; }
+    if (c < 0x20) {                           /* Ctrl + letter */
+        int key = ascii_key((unsigned char)('a' + c - 1));
+        if (key) press(key, 0, 1);
+        return 1;
+    }
+    press(ascii_key(c), c >= 'A' && c <= 'Z', 0);
+    if (c >= 0x20 && c < 0x7f) emit_char(c);
+    return 1;
 }
 
 /* Consumes one sequence from T.in starting at 0; returns how many bytes it took, or 0 when the buffer holds only
  * the start of a sequence and more input is needed. */
 static int parse_one(void) {
     unsigned char *p = T.in;
-    int n = T.in_len;
+    int n = T.in_len, len, key = 0, shift = 0, ctrl = 0, mods;
+    Csi c;
     if (n <= 0) return 0;
-    if (p[0] != 0x1b) {
-        unsigned char c = p[0];
-        if (c == 0x0d || c == 0x0a) { press(KEY_RETURN, 0, 0); return 1; }
-        if (c == 0x09) { press(KEY_TAB, 0, 0); return 1; }
-        if (c == 0x7f || c == 0x08) { press(KEY_BACK, 0, 0); return 1; }
-        if (c < 0x20) {                       /* Ctrl + letter */
-            int key = ascii_key((unsigned char)('a' + c - 1));
-            if (key) press(key, 0, 1);
-            return 1;
-        }
-        press(ascii_key(c), c >= 'A' && c <= 'Z', 0);
-        if (c >= 0x20 && c < 0x7f) emit_char(c);
-        return 1;
-    }
+    if (p[0] != 0x1b) return parse_plain(p, n);
     if (n == 1) return 0;                     /* could be a lone ESC or the start of a sequence */
     if (p[1] == 'O' ) {
         if (n < 3) return 0;
-        if (p[2] >= 'P' && p[2] <= 'S') { press(fkey(p[2] - 'P' + 1), 0, 0); return 3; }
+        if (p[2] >= 'P' && p[2] <= 'S') press(fkey(p[2] - 'P' + 1), 0, 0);
         return 3;
     }
     if (p[1] != '[') {                        /* ESC then a character: Alt+key, treated as the bare key */
-        press(ascii_key(p[1]), 0, 0);
+        if (T.input_tier != TTY_IN_KITTY) press(ascii_key(p[1]), 0, 0);
         return 2;
     }
-    /* CSI */
-    int i = 2;
-    if (i < n && p[i] == '<') {               /* SGR 1006 mouse: ESC [ < b ; x ; y M|m */
-        int par[3] = { 0, 0, 0 }, np = 0;
-        int j = i + 1;
-        while (j < n && np < 3) {
-            int v = 0, any = 0;
-            while (j < n && p[j] >= '0' && p[j] <= '9') { v = v * 10 + (p[j] - '0'); j++; any = 1; }
-            if (any) par[np++] = v;
-            if (j < n && p[j] == ';') { j++; continue; }
-            break;
-        }
-        if (j >= n) return 0;
-        if (p[j] != 'M' && p[j] != 'm') return j + 1;
-        int down = p[j] == 'M', b = par[0], px, py;
-        cell_to_logical(par[1] - 1, par[2] - 1, &px, &py);
+    len = csi_scan(p + 2, n - 2, &c);
+    if (len == 0) return 0;
+    if (!c.final) return 2 + len;
+    if (c.marker == '<') {                    /* SGR 1006 mouse: ESC [ < b ; x ; y M|m */
+        int down = c.final == 'M', b = csi_get(&c, 0, 0, 0), px, py;
+        if (c.final != 'M' && c.final != 'm') return 2 + len;
+        mouse_cell(csi_get(&c, 1, 0, 0) - 1, csi_get(&c, 2, 0, 0) - 1);
+        cell_to_logical(csi_get(&c, 1, 0, 0) - 1, csi_get(&c, 2, 0, 0) - 1, &px, &py);
         mouse_moved(px, py);
         if (b & 64) {                          /* wheel */
             if (down) emit_wheel((b & 3) == 0 ? 1 : -1);
@@ -901,52 +1790,61 @@ static int parse_one(void) {
             int btn = b & 3;
             if (btn <= 2) emit_button(btn, down, px, py);
         }
-        return j + 1;
+        return 2 + len;
     }
-    int par[4] = { 0, 0, 0, 0 }, np = 0;
-    while (i < n && np < 4) {
-        int v = 0, any = 0;
-        while (i < n && p[i] >= '0' && p[i] <= '9') { v = v * 10 + (p[i] - '0'); i++; any = 1; }
-        if (any) par[np++] = v;
-        if (i < n && p[i] == ';') { i++; continue; }
-        break;
-    }
-    if (i >= n) return 0;
-    int shift = 0, ctrl = 0, key = 0;
-    mods_of(np >= 2 ? par[1] : 0, &shift, &ctrl);
-    switch (p[i]) {
+    if (c.marker) return 2 + len;             /* replies: CSI ? flags u (kitty), CSI ? ... c (device attributes) */
+    if (c.final == 'I' && !c.nf) { T.focused = 1; return 2 + len; }
+    if (c.final == 'O' && !c.nf) { T.focused = 0; focus_lost(); return 2 + len; }
+    if (c.final == 'u') { parse_csi_u(&c); return 2 + len; }
+    /* xterm's modifier parameter, 1 + 1*shift + 2*alt + 4*ctrl; under the kitty protocol, with the event type
+     * after it as a sub-parameter */
+    mods = csi_get(&c, 1, 0, 1) - 1;
+    if (mods < 0) mods = 0;
+    shift = (mods & 1) != 0;
+    ctrl = (mods & 4) != 0;
+    switch (c.final) {
     case 'A': key = KEY_UP; break;
     case 'B': key = KEY_DOWN; break;
     case 'C': key = KEY_RIGHT; break;
     case 'D': key = KEY_LEFT; break;
     case 'H': key = KEY_HOME; break;
     case 'F': key = KEY_END; break;
+    case 'P': key = KEY_F1; break;
+    case 'Q': key = KEY_F2; break;
+    case 'S': key = KEY_F4; break;           /* not 'R': CSI 1;m R is also a cursor-position report */
     case 'Z': key = KEY_TAB; shift = 1; break;
     case '~':
-        switch (par[0]) {
+        switch (csi_get(&c, 0, 0, 0)) {
         case 1: case 7: key = KEY_HOME; break;
         case 2: key = KEY_INSERT; break;
         case 3: key = KEY_DELETE; break;
         case 4: case 8: key = KEY_END; break;
         case 5: key = KEY_PRIOR; break;
         case 6: key = KEY_NEXT; break;
-        case 11: case 12: case 13: case 14: key = fkey(par[0] - 10); break;
+        case 11: case 12: case 13: case 14: key = fkey(csi_get(&c, 0, 0, 0) - 10); break;
         case 15: key = KEY_F5; break;
-        case 17: case 18: case 19: case 20: case 21: key = fkey(par[0] - 11); break;
-        case 23: case 24: key = fkey(par[0] - 12); break;
+        case 17: case 18: case 19: case 20: case 21: key = fkey(csi_get(&c, 0, 0, 0) - 11); break;
+        case 23: case 24: key = fkey(csi_get(&c, 0, 0, 0) - 12); break;
         default: break;
         }
         break;
     default: break;
     }
-    if (key) press(key, shift, ctrl);
-    return i + 1;
+    if (!key) return 2 + len;
+    if (T.input_tier == TTY_IN_KITTY) kitty_event(key, csi_get(&c, 1, 1, 1));
+    else press(key, shift, ctrl);
+    return 2 + len;
 }
 
 static void read_input_vt(void) {
     unsigned char tmp[256];
     int got;
     if (!T.in_is_tty) return;
+#ifdef TTY_HAVE_X11
+    /* The key state first: the reports read below are then of keys it has already seen go down. The pointer
+     * too, whichever tier the keyboard is. */
+    x11_poll();
+#endif
     while ((got = tty_raw_read(tmp, (int)sizeof tmp)) > 0) {
         tty_stash(tmp, got);
         if (got == (int)sizeof tmp) continue;
@@ -957,23 +1855,166 @@ static void read_input_vt(void) {
         if (T.in_len <= 0) break;
         used = parse_one();
         if (used <= 0) {
-            /* An incomplete sequence: a bare ESC is only a bare ESC once nothing follows it. */
-            if (T.in_len == 1 && T.in[0] == 0x1b) { press(KEY_ESCAPE, 0, 0); T.in_len = 0; }
+            /* An incomplete sequence: a bare ESC is only a bare ESC once nothing follows it. Under the kitty
+             * protocol the Escape key is CSI 27 u, so a lone ESC there is far more likely the first byte of a
+             * sequence split between two reads, and it is given until the next poll 50 ms on to be completed. */
+            if (T.in_len == 1 && T.in[0] == 0x1b) {
+                if (T.input_tier != TTY_IN_KITTY) {
+                    press(KEY_ESCAPE, 0, 0);
+                    T.in_len = 0;
+                } else if (!T.esc_waiting) {
+                    T.esc_waiting = 1;
+                    T.esc_since = now_seconds();
+                } else if (now_seconds() - T.esc_since >= 0.05) {
+                    key_request(KEY_ESCAPE, 1, 0);
+                    key_request(KEY_ESCAPE, 0, 0);
+                    T.in_len = 0;
+                    T.esc_waiting = 0;
+                }
+            }
             break;
         }
+        T.esc_waiting = 0;
         T.in_len -= used;
         memmove(T.in, T.in + used, (size_t)T.in_len);
     }
 }
 
-/* The terminal never says a key came up, so a key that has not been reported for TTY_KEY_HOLD_MS is released. */
-static void expire_keys_vt(void) {
-    double now = now_seconds();
-    for (int k = 1; k < KEY_COUNT; k++) {
-        if (!T.keys[k]) continue;
-        if (now - T.key_time[k] < (double)TTY_KEY_HOLD_MS / 1000.0) continue;
-        emit_key(k, 0, 0);
+/* ============================================================ input: choosing the tier
+ *
+ * Asked once, after the alternate screen is entered (the kitty flags belong to the screen they are pushed on) and
+ * before game.c locks the OpenBSD sandbox (the X11 tier connects to the X server). */
+
+/* CSI ? u, then CSI c. A terminal that knows the kitty protocol answers the first with its current flags; every
+ * terminal answers the second (primary device attributes), so one that does not know the first is found out by
+ * the second answer rather than by waiting out a timeout. Like the cursor-position report, anything else read
+ * meanwhile - a key typed during start-up - is stashed for the parser. Returns the flags, or -1. */
+static int tty_query_kitty(void) {
+    unsigned char buf[512], rest[512];
+    int have = 0, nrest = 0, flags = -1, got_da = 0;
+    tty_puts("\x1b[?u\x1b[c");
+    fflush(stdout);
+    for (int waited = 0; waited < TTY_QUERY_MS && !got_da && have < (int)sizeof buf; ) {
+        int n = tty_raw_read(buf + have, (int)sizeof buf - have);
+        if (n <= 0) { plat_sleep_ms(2); waited += 2; continue; }
+        have += n;
+        for (int i = 0; i + 2 < have; i++) {
+            Csi c;
+            if (buf[i] != 0x1b || buf[i + 1] != '[') continue;
+            if (csi_scan(buf + i + 2, have - i - 2, &c) > 0 && c.marker == '?' && c.final == 'c') got_da = 1;
+        }
     }
+    for (int i = 0; i < have; ) {
+        Csi c;
+        int len;
+        if (buf[i] == 0x1b && i + 1 < have && buf[i + 1] == '[' &&
+            (len = csi_scan(buf + i + 2, have - i - 2, &c)) > 0 && c.marker == '?' &&
+            (c.final == 'u' || c.final == 'c')) {
+            if (c.final == 'u') flags = csi_get(&c, 0, 0, 0);
+            i += 2 + len;
+            continue;
+        }
+        rest[nrest++] = buf[i++];
+    }
+    tty_stash(rest, nrest);
+    return flags;
+}
+
+/* How looking around gets past the window's edge (see "Looking around" above): the X connection when there is one
+ * that can warp - opened here for the pointer alone if the keyboard did not need it - else the edges. */
+static void tty_pointer_select(void) {
+    char why[256];
+    snprintf(why, sizeof why, "not under X");
+#ifdef TTY_HAVE_X11
+    if (X.dpy || x11_open(why, sizeof why)) {
+        if (X.can_warp) {
+            log_info("platform: pointer: X11 - while grabbed, kept in the middle of terminal window 0x%lx with "
+                     "XWarpPointer; motion in X pixels", X.term);
+            return;
+        }
+        snprintf(why, sizeof why, "libX11 lacks XQueryPointer, XWarpPointer, XGetGeometry or XFlush");
+    }
+#endif
+    log_info("platform: pointer: terminal reports only (%s) - at the window's edges the view keeps turning", why);
+}
+
+static void tty_input_select(void) {
+    const char *want = getenv("SC_TTY_INPUT");
+    char why[256];
+    int flags;
+    snprintf(why, sizeof why, "the terminal did not answer the kitty keyboard protocol query");
+    if (want && (!*want || !strcmp(want, "auto"))) want = NULL;
+    if (want && strcmp(want, "kitty") && strcmp(want, "x11") && strcmp(want, "timing")) {
+        log_warn("platform: SC_TTY_INPUT=%s is not one of auto, kitty, x11, timing", want);
+        want = NULL;
+    }
+#ifdef _WIN32
+    if (!T.use_vt_input) {
+        T.input_tier = T.in_is_tty ? TTY_IN_CONSOLE : TTY_IN_NONE;
+        if (T.in_is_tty) log_info("platform: keyboard: Windows console records - real key presses and releases");
+        return;
+    }
+#endif
+    if (!T.in_is_tty) { T.input_tier = TTY_IN_NONE; return; }
+    if (!want || !strcmp(want, "kitty")) {
+        int can_ask = T.out_is_tty;
+#if !defined(_WIN32) && !defined(SC_TTY_TEST)
+        can_ask = can_ask && g_raw_active;      /* outside raw mode (VMIN 0) a read would wait for a whole line */
+#endif
+        if (can_ask && tty_query_kitty() >= 0) {
+            /* Pushed, then asked again: a terminal that took only some of the flags - no event types, say -
+             * would never send a release, and is better served by the next tier. */
+            char push[24];
+            snprintf(push, sizeof push, "\x1b[>%du", (int)TTY_KITTY_FLAGS);
+            tty_puts(push);
+            g_kitty_pushed = 1;
+            flags = tty_query_kitty();
+            if (flags >= 0 && (flags & 2) && (flags & 8)) {
+                T.input_tier = TTY_IN_KITTY;
+                T.kitty_flags = flags;
+                log_info("platform: keyboard: kitty keyboard protocol (flags %d) - real key presses, repeats and "
+                         "releases", flags);
+                tty_pointer_select();
+                return;
+            }
+            tty_puts("\x1b[<u");
+            fflush(stdout);
+            g_kitty_pushed = 0;
+            snprintf(why, sizeof why, "the terminal knows the kitty keyboard protocol but took flags %d, without "
+                     "release events", flags);
+        } else if (!can_ask) {
+            snprintf(why, sizeof why, "the terminal cannot be asked anything (stdout is not it, or raw mode failed)");
+        }
+    } else {
+        snprintf(why, sizeof why, "SC_TTY_INPUT=%s", want);
+    }
+#ifdef TTY_HAVE_X11
+    if (!want || !strcmp(want, "x11")) {
+        char xwhy[256];
+        if (x11_open(xwhy, sizeof xwhy)) {
+            T.input_tier = TTY_IN_X11;
+            log_info("platform: keyboard: X11 key state - %s; the terminal gives the text (%s)", xwhy, why);
+            tty_pointer_select();
+            return;
+        }
+        size_t l = strlen(why);
+        snprintf(why + l, sizeof why - l, "; no X11 key state: %s", xwhy);
+    }
+#endif
+    T.input_tier = TTY_IN_TIMING;
+    log_info("platform: keyboard: no key releases from this terminal (%s) - timing the auto-repeat instead; "
+             "a key is held until its next report is due (repeat delay %d ms until measured)", why,
+             (int)TTY_DELAY_ASSUMED_MS);
+    tty_pointer_select();
+}
+
+static void tty_input_reset(void) {
+    for (int k = 0; k < KEY_COUNT; k++) {
+        T.key_edge[k] = -1.0;
+        T.key_x_up[k] = -1.0;
+    }
+    T.rep_delay = TTY_DELAY_ASSUMED_MS / 1000.0;
+    T.rep_interval = TTY_INTERVAL_ASSUMED_MS / 1000.0;
 }
 
 #ifdef _WIN32   /* ==================================== input: Windows console records */
@@ -1051,6 +2092,7 @@ static void read_input_console(void) {
             } else if (rec[i].EventType == MOUSE_EVENT) {
                 const MOUSE_EVENT_RECORD *m = &rec[i].Event.MouseEvent;
                 int px, py;
+                mouse_cell(m->dwMousePosition.X - org_x, m->dwMousePosition.Y - org_y);
                 cell_to_logical(m->dwMousePosition.X - org_x, m->dwMousePosition.Y - org_y, &px, &py);
                 mouse_moved(px, py);
                 if (m->dwEventFlags & MOUSE_WHEELED) {
@@ -1082,9 +2124,12 @@ static void read_input(void) {
     read_input_vt();
 }
 
-/* Only the VT path has to invent key-up; a console record says so itself. */
+/* Only the VT path has to invent key-up, and only for the keys the timing tier holds; a console record says so
+ * itself. Then the changes key_request held back for a tick go out. */
 static void expire_keys(void) {
-    if (T.use_vt_input) expire_keys_vt();
+    if (!T.use_vt_input) return;
+    expire_keys_vt();
+    key_flush();
 }
 
 /* ============================================================ platform.h */
@@ -1129,6 +2174,7 @@ int plat_init(const char *title, int width, int height) {
     (void)title; (void)width; (void)height;   /* --width / --height are the window's; --tty-render is this one */
     int lw, lh;
     memset(&T, 0, sizeof T);
+    tty_input_reset();
     T.focused = 1;
     T.forced_mode = g_want_mode;
     T.forced_cols = g_want_cols;
@@ -1159,9 +2205,13 @@ int plat_init(const char *title, int width, int height) {
     if (T.out_is_tty) {
         tty_puts("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");   /* alternate screen, no cursor, no auto-wrap, clear */
         tty_puts("\x1b[?1003h\x1b[?1006h");                /* any-motion mouse tracking, SGR 1006 coordinates */
+        if (T.use_vt_input) tty_puts("\x1b[?1004h");      /* focus reports, CSI I / CSI O */
         g_screen_active = 1;
         fflush(stdout);
     }
+    /* Here and not earlier: the kitty flags are pushed on the screen they are for, the alternate one. And not
+     * later: game.c locks the OpenBSD sandbox once this returns, and the X11 tier needs its connection by then. */
+    tty_input_select();
     T.mouse_x = T.width / 2;
     T.mouse_y = T.height / 2;
     T.size_checked = now_seconds();
@@ -1180,6 +2230,13 @@ int plat_init(const char *title, int width, int height) {
 
 void plat_shutdown(void) {
     tty_restore();
+#ifdef TTY_HAVE_X11
+    x11_close();
+#endif
+    if (T.input_tier == TTY_IN_TIMING)
+        log_info("platform: keyboard: auto-repeat delay %d ms (%s), interval %d ms (%s)",
+                 (int)(T.rep_delay * 1000.0 + 0.5), T.delay_measured ? "measured" : "assumed",
+                 (int)(T.rep_interval * 1000.0 + 0.5), T.interval_measured ? "measured" : "assumed");
     if (T.log_path[0]) printf("slopcraft: terminal restored; the log is in %s\n", T.log_path);
     fflush(stdout);
     free(T.prev);
@@ -1251,15 +2308,22 @@ void plat_get_mouse(int *x, int *y) {
     if (y) *y = T.mouse_y;
 }
 
-/* There is no cursor to hide and no way to warp one, so a grab only means "report relative motion from here". */
+void plat_set_mouse(int x, int y) { T.mouse_x = x; T.mouse_y = y; }   /* [fgmisc] Mouse.setCursorPosition */
+
+/* A grab means "report relative motion from here": by the X pointer, or the reports and the edges. */
 void plat_grab_mouse(int grab) {
     grab = grab ? 1 : 0;
     if (grab == T.grabbed) return;
     T.grabbed = grab;
     T.dx = T.dy = 0;
+    T.x_pointer = 0;
+    T.edge_armed = 0;
+    T.edge_acc_x = T.edge_acc_y = 0.0;
+    T.edge_last = now_seconds();
 }
 
 void plat_mouse_delta(int *dx, int *dy) {
+    edge_turn();
     if (dx) *dx = T.dx;
     if (dy) *dy = T.dy;
     T.dx = T.dy = 0;
@@ -1267,7 +2331,12 @@ void plat_mouse_delta(int *dx, int *dy) {
 
 /* ============================================================ clock, clipboard, links */
 
-#ifdef _WIN32
+#ifdef SC_TTY_TEST
+
+static double now_seconds(void) { return g_test_now; }      /* the unit test's clock; sleeping advances it */
+void plat_sleep_ms(int ms) { if (ms > 0) g_test_now += ms / 1000.0; }
+
+#elif defined(_WIN32)
 
 static double now_seconds(void) {
     static LARGE_INTEGER freq, start;
@@ -1319,3 +2388,12 @@ int plat_open_url(const char *url_or_path) {
 
 /* --no-show (platform.h) is a Windows benchmarking option: this backend never puts anything on screen. */
 void plat_set_no_show(int on) { (void)on; }
+
+/* A GL thread of its own (platform.h): this backend has one context and no second to give, so the loading screen
+ * draws on the main thread. */
+PlatGLThread *plat_gl_thread_start(void (*fn)(PlatGLThread *t, void *arg), void *arg) { (void)fn; (void)arg; return NULL; }
+void plat_gl_thread_size(PlatGLThread *t, int *w, int *h) { (void)t; plat_get_size(w, h); }
+void plat_gl_thread_swap(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_lock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_unlock(PlatGLThread *t) { (void)t; }
+void plat_gl_thread_join(PlatGLThread *t) { (void)t; }

@@ -1,7 +1,8 @@
 /* mobs_hostile2.c - EntityGuardian / EntityElderGuardian, EntityShulker, EntityVex, EntityEvoker (+ EntityEvokerFangs),
- * EntityVindicator, EntityIllusionIllager (bow only), EntityWither (simplified) and EntityDragon (whose behaviour
+ * EntityVindicator, EntityIllusionIllager (a bow and its two spells), EntityWither and EntityDragon (whose behaviour
  * lives in dragon_fight.c). */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's LivingDestroyBlockEvent (mods agent) */
 #include "audio.h"
 #include "dragon_fight.h"
 #include "scoreboard.h"   /* scoreboard teams (commands agent) */
@@ -64,7 +65,6 @@ typedef struct {
     float tail, prev_tail, tail_speed, spikes, prev_spikes;
     int touched_ground;
     AITask *wander;
-    MovingSnd beam_sound; int beam_sound_on;   /* audit: GuardianSound, started by entity state 21 */
 } GuardianData;
 #define GD(e) DATA(e, GuardianData)
 
@@ -155,7 +155,7 @@ static void guardian_move_helper(Entity *e) {
     double d4 = (double)mhf_sqrt(dx * dx + dy * dy + dz * dz);   /* audit: MathHelper.sqrt (float) */
     if (d4 < 1e-6) d4 = 1e-6;
     dy /= d4;
-    float yaw = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
+    float yaw = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
     e->rotationYaw = limit_angle(e->rotationYaw, yaw, 90.0f);
     e->renderYawOffset = e->rotationYaw;
     float f2 = (float)(m->speed * entity_attribute(e, ATTR_MOVEMENT_SPEED));
@@ -177,37 +177,24 @@ static void guardian_move_helper(Entity *e) {
     g->moving = 1;
 }
 
-/* GuardianSound: entity state 21 (NetHandlerPlayClient.handleEntityStatus) starts it; it follows the guardian with
- * volume f^2 and pitch 0.7 + 0.5f (f = getAttackAnimationScale(0)) until the guardian dies or loses its target */
-void guardian_start_beam_sound(Entity *e) {
-    GuardianData *g = GD(e);
-    moving_sound_stop(&g->beam_sound);
-    g->beam_sound_on = 1;
+/* GuardianSound (mobs_misc.c) reads hasTargetedEntity and getAttackAnimationScale(0) through these */
+int guardian_has_targeted_entity(const Entity *e) { return GD(e)->target_id != 0; }
+float guardian_attack_animation_scale(const Entity *e, float partial) {
+    return ((float)GD(e)->attack_time + partial) / (float)guardian_attack_duration(e);
 }
 
-static void guardian_beam_sound_tick(Entity *e) {
+/* EntityGuardian.onLivingUpdate's world.isRemote block, which only a client's copy runs (guardian_client_tick): the
+ * tail and spikes, the flop the client plays itself on land (WorldClient.playSound, no packet), two bubbles behind a
+ * moving guardian, and while it has a target the attack time, the look at it and the beam's bubble trail - all from
+ * the copy's own Random */
+static void guardian_update_animation(Entity *e) {
     GuardianData *g = GD(e);
-    if (!g->beam_sound_on) return;
-    if (e->isDead || !g->target_id) { moving_sound_stop(&g->beam_sound); g->beam_sound_on = 0; return; }
-    float f = (float)g->attack_time / (float)guardian_attack_duration(e);
-    moving_sound_update(e->world, &g->beam_sound, "entity.guardian.attack", SC_HOSTILE, e->posX, e->posY, e->posZ, f * f, 0.7f + 0.5f * f, 0);
-}
-
-static void guardian_free(Entity *e) { moving_sound_stop(&GD(e)->beam_sound); }
-
-static void guardian_living_update_body(Entity *e);
-static void guardian_living_update(Entity *e) {
-    guardian_living_update_body(e);
-    guardian_beam_sound_tick(e);
-}
-
-static void guardian_living_update_body(Entity *e) {
-    GuardianData *g = GD(e);
-    /* client-side animation state kept on the server for the renderer */
     g->prev_tail = g->tail;
     if (!e->inWater) {
         g->tail_speed = 2.0f;
-        if (e->motionY > 0.0 && g->touched_ground) entity_play_sound(e, is_elder(e) ? "entity.elder_guardian.flop" : "entity.guardian.flop", 1.0f, 1.0f);
+        if (e->motionY > 0.0 && g->touched_ground && !e->silent)
+            world_play_sound(e->world, NULL, e->posX, e->posY, e->posZ, is_elder(e) ? "entity.elder_guardian.flop" : "entity.guardian.flop",
+                             living_sound_category(e), 1.0f, 1.0f);
         g->touched_ground = e->motionY < 0.0 && w_normal_cube(e->world, floor_i(e->posX), floor_i(e->posY) - 1, floor_i(e->posZ), 0);
     } else if (g->moving) {
         g->tail_speed = g->tail_speed < 0.5f ? 4.0f : g->tail_speed + (0.5f - g->tail_speed) * 0.1f;
@@ -219,7 +206,6 @@ static void guardian_living_update_body(Entity *e) {
     if (!e->inWater) g->spikes = jr_next_float(R(e));
     else if (g->moving) g->spikes += (0.0f - g->spikes) * 0.25f;
     else g->spikes += (1.0f - g->spikes) * 0.06f;
-    /* audit: swim bubbles behind a moving guardian */
     if (g->moving && e->inWater) {
         Vec3d lk = entity_look(e, 0.0f);
         for (int i = 0; i < 2; i++)
@@ -229,9 +215,11 @@ static void guardian_living_update_body(Entity *e) {
     }
     if (g->target_id) {
         if (g->attack_time < guardian_attack_duration(e)) g->attack_time++;
-        /* audit: the beam's bubble trail (the client's look-helper update is left to the server-side AI) */
         Entity *tg = world_entity_by_id(e->world, g->target_id);
         if (tg && entity_is_living(tg)) {
+            /* getLookHelper().setLookPositionWithEntity(target, 90, 90) + onUpdateLook, then the beam's bubble trail */
+            living_look_at_entity(e, tg, 90.0f, 90.0f);
+            entity_vt(e)->look_helper(e);
             double sc = (double)((float)g->attack_time / (float)guardian_attack_duration(e));   /* getAttackAnimationScale(0) */
             double eye = (double)entity_get_eye_height(e);
             double dx = tg->posX - e->posX, dy = tg->posY + (double)(tg->height * 0.5f) - (e->posY + eye), dz = tg->posZ - e->posZ;
@@ -244,7 +232,10 @@ static void guardian_living_update_body(Entity *e) {
             }
         }
     }
+}
 
+static void guardian_living_update(Entity *e) {
+    /* the animation, the bubbles and the flop are the world.isRemote block: the server's copy skips them */
     if (e->inWater) {
         e->air = 300;
     } else if (e->onGround) {
@@ -255,9 +246,19 @@ static void guardian_living_update_body(Entity *e) {
         e->onGround = 0;
         e->isAirBorne = 1;
     }
-    if (g->target_id) e->rotationYaw = e->rotationYawHead;
+    if (GD(e)->target_id) e->rotationYaw = e->rotationYawHead;
     living_on_living_update(e);
 }
+
+/* the client half of EntityGuardian.onLivingUpdate: the world.isRemote block above and the facing of the beam's
+ * target (rotationYaw = rotationYawHead runs on both sides). The hop on land changes motion only, which the client's
+ * copy takes from the server. */
+static void guardian_client_tick(Entity *e) {
+    guardian_update_animation(e);
+    if (GD(e)->target_id) e->rotationYaw = e->rotationYawHead;
+}
+
+void server_player_game_state(Entity *e, int reason, float value);   /* server_players.c (SPacketChangeGameState) */
 
 static void guardian_update_ai(Entity *e) {
     if (!is_elder(e)) return;
@@ -269,9 +270,9 @@ static void guardian_update_ai(Entity *e) {
         if (p->kind != ENT_PLAYER || !p->player || p->player->is_creative || p->player->game_type == 1 || p->player->game_type == 3) continue;
         if (entity_dist_sq(e, p) >= 2500.0) continue;
         if (entity_potion_amplifier(p, EFF_MINING_FATIGUE) >= 2 && entity_potion_duration(p, EFF_MINING_FATIGUE) >= 1200) continue;
-        /* SPacketChangeGameState(10) -> NetHandlerPlayClient: MOB_APPEARANCE particle + curse sound at the player */
-        world_spawn_particle(w, PT_MOB_APPEARANCE, p->posX, p->posY, p->posZ, 0.0, 0.0, 0.0, 0);
-        world_play_sound(w, NULL, p->posX, p->posY, p->posZ, "entity.elder_guardian.curse", SC_HOSTILE, 1.0f, 1.0f);
+        /* SPacketChangeGameState(10) to that player alone: its client's handleChangeGameState makes the MOB_APPEARANCE
+         * particle and plays the curse itself (net_client.c) - the server's world neither spawns nor plays them */
+        server_player_game_state(p, 10, 0.0f);
         entity_add_potion(p, EFF_MINING_FATIGUE, 6000, 2, 0, 1);
     }
     if (!living_has_home(e)) living_set_home(e, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), 16);
@@ -377,8 +378,9 @@ static int guardian_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT GUARDIAN_VT = {
-    .construct = guardian_construct, .free_data = guardian_free, .living_update = guardian_living_update, .update_ai_tasks = guardian_update_ai,
-    .travel = guardian_travel, .attack_from = guardian_attack_from, .block_path_weight = guardian_path_weight,
+    .construct = guardian_construct, .living_update = guardian_living_update,
+    .client_tick = guardian_client_tick, .update_ai_tasks = guardian_update_ai, .travel = guardian_travel,
+    .attack_from = guardian_attack_from, .block_path_weight = guardian_path_weight,
     .can_spawn_here = guardian_can_spawn, .is_not_colliding = guardian_not_colliding, .can_breathe_underwater = guardian_can_breathe,
     .get_int = guardian_get_int, .get_float = guardian_get_float, .set_int = guardian_set_int, .eye_height = guardian_eye, .vertical_face_speed = guardian_vface,
     .talk_interval = guardian_talk, .ambient_sound = guardian_ambient, .hurt_sound = guardian_hurt, .death_sound = guardian_death,
@@ -389,7 +391,10 @@ const EntityVT GUARDIAN_VT = {
 typedef struct {
     int attach_face, peek, color, has_pos, ax, ay, az;
     float peek_amount, prev_peek_amount, client_peek;
-    int client_ax, client_ay, client_az;
+    /* client: clientSideTeleportInterpolation and currentAttachmentPosition (getOldAttachPos), which RenderShulker
+     * slides the body from for 6 ticks after ATTACHED_BLOCK_POS changes */
+    int tp_interp, cur_set, cur_x, cur_y, cur_z;
+    int net_x, net_y, net_z;   /* the metadata's block position until "shulker.attach_present" applies it */
 } ShulkerData;
 #define SHD(e) DATA(e, ShulkerData)
 
@@ -517,14 +522,82 @@ static void shulker_construct(Entity *e) {
     t = nat(e, 3, "*living", 1); t->i1 = 10; t->pred = shulker_defense_pred; t->exec_hook = shulker_has_team;
 }
 
+/* EntityShulker.onUpdate, both sides: peekAmount moves 0.05 a tick toward the PEEK_TICK value (a client gets that from
+ * the metadata and eases its lid the same way) */
+static void shulker_ease_peek(ShulkerData *d) {
+    float target = (float)d->peek * 0.01f;
+    d->prev_peek_amount = d->peek_amount;
+    if (d->peek_amount > target) { d->peek_amount -= 0.05f; if (d->peek_amount < target) d->peek_amount = target; }
+    else if (d->peek_amount < target) { d->peek_amount += 0.05f; if (d->peek_amount > target) d->peek_amount = target; }
+    d->client_peek = d->peek_amount;
+}
+
+/* EntityShulker.onUpdate, both sides: an opening shell pushes what it grows into (MoverType.SHULKER), except shulkers
+ * and noClip entities. On a client this is what moves the local player out of the way. */
+static void shulker_push_entities(Entity *e) {
+    ShulkerData *d = SHD(e);
+    double dn = 0.5 - (double)mh_sin((0.5f + d->peek_amount) * (float)M_PI) * 0.5;
+    double dp = 0.5 - (double)mh_sin((0.5f + d->prev_peek_amount) * (float)M_PI) * 0.5;
+    double d3 = dn - dp;
+    if (d3 <= 0.0) return;
+    const int *o = FACE_OFF[d->attach_face ^ 1];
+    Entity *list[64];
+    int n = world_entities_in_aabb(e->world, e, e->bb, NULL, NULL, list, 64);
+    for (int i = 0; i < n; i++) {
+        if (entity_is_type(list[i], "shulker") || list[i]->noClip) continue;
+        entity_move(list[i], 4 /* MoverType.SHULKER */, (double)o[0] * d3, (double)o[1] * d3, (double)o[2] * d3);
+    }
+}
+
+/* the client half of EntityShulker.onUpdate (audit: only the lid eased here; the body did not follow the attachment
+ * data, the teleport slide and the push of the local player were missing). The attachment checks and teleports are
+ * server-only. */
+static void shulker_client_tick(Entity *e) {
+    ShulkerData *d = SHD(e);
+    int have = d->has_pos;
+    if (e->riding) {
+        have = 0;
+        float f = e->riding->rotationYaw;
+        e->rotationYaw = fmodf(f, 360.0f); e->rotationPitch = 0.0f;   /* setRotation(f, 0) */
+        e->renderYawOffset = e->prevRenderYawOffset = f;
+    }
+    shulker_ease_peek(d);
+    if (!have) return;
+    if (d->tp_interp > 0 && d->cur_set) d->tp_interp--;
+    else { d->cur_x = d->ax; d->cur_y = d->ay; d->cur_z = d->az; d->cur_set = 1; }
+    e->posX = d->ax + 0.5; e->posY = d->ay; e->posZ = d->az + 0.5;
+    e->prevPosX = e->lastTickPosX = e->posX;
+    e->prevPosY = e->lastTickPosY = e->posY;
+    e->prevPosZ = e->lastTickPosZ = e->posZ;
+    shulker_update_bb(e);
+    shulker_push_entities(e);
+}
+
+/* EntityShulker.notifyDataManagerChange(ATTACHED_BLOCK_POS) on a client (entity_net.c, metadata 13): the first
+ * position is taken as is, a later one starts the 6-tick slide; the entity jumps to the block (not while riding) */
+void shulker_client_set_attached(Entity *e, int present, int x, int y, int z) {
+    if (!e || !e->data || !entity_is_type(e, "shulker")) return;
+    ShulkerData *d = SHD(e);
+    d->has_pos = present;
+    if (!present) return;
+    d->ax = x; d->ay = y; d->az = z;
+    if (e->riding) return;
+    if (!d->cur_set) { d->cur_x = x; d->cur_y = y; d->cur_z = z; d->cur_set = 1; }
+    else d->tp_interp = 6;
+    e->posX = e->prevPosX = e->lastTickPosX = x + 0.5;
+    e->posY = e->prevPosY = e->lastTickPosY = y;
+    e->posZ = e->prevPosZ = e->lastTickPosZ = z + 0.5;
+}
+
 /* EntityShulker.onUpdate after super.onUpdate. audit: the attachment block is a local copy for the whole tick (a
  * teleport only moves the shulker on the next tick), piston heads / moving pistons carry the shulker along, a
  * normal cube on the open side forces a teleport, and opening pushes the entities in the growing box. */
 static void shulker_tick(Entity *e) {
     ShulkerData *d = SHD(e);
-    /* EntityShulker.setPosition (ticksExisted != 0): an outside move (/tp, dismount) re-attaches at the new block and
-     * closes the shell without the armour update */
-    if (!e->riding && d->has_pos && e->ticksExisted != 0 &&
+    /* EntityShulker.setPosition (ticksExisted != 0): an outside move (/tp, dismount, a vehicle carrying it through
+     * updatePassenger) re-attaches at the new block and closes the shell without the armour update (audit: a riding
+     * shulker was skipped, so one in a minecart stayed open across blocks) */
+    if (d->has_pos && e->ticksExisted != 0 &&
         (floor_i(e->posX) != d->ax || floor_i(e->posY) != d->ay || floor_i(e->posZ) != d->az)) {
         d->ax = floor_i(e->posX); d->ay = floor_i(e->posY); d->az = floor_i(e->posZ);
         d->peek = 0;
@@ -537,7 +610,9 @@ static void shulker_tick(Entity *e) {
     int have = 1, bx = d->ax, by = d->ay, bz = d->az;
     if (e->riding) {
         have = 0;
-        e->rotationYaw = e->renderYawOffset = e->prevRenderYawOffset = e->riding->rotationYaw;
+        float f = e->riding->rotationYaw;
+        e->rotationYaw = fmodf(f, 360.0f); e->rotationPitch = 0.0f;   /* setRotation(f, 0) */
+        e->renderYawOffset = e->prevRenderYawOffset = f;
     } else {
         BState s = world_get_state(w, bx, by, bz);
         if (blk_material(s) != &MAT_AIR) {
@@ -564,30 +639,14 @@ static void shulker_tick(Entity *e) {
         o = FACE_OFF[d->attach_face ^ 1];
         if (w_normal_cube(w, bx + o[0], by + o[1], bz + o[2], 0)) shulker_try_teleport(e);
     }
-    float target = (float)d->peek * 0.01f;
-    d->prev_peek_amount = d->peek_amount;
-    if (d->peek_amount > target) { d->peek_amount -= 0.05f; if (d->peek_amount < target) d->peek_amount = target; }
-    else if (d->peek_amount < target) { d->peek_amount += 0.05f; if (d->peek_amount > target) d->peek_amount = target; }
-    d->client_peek = d->peek_amount;
+    shulker_ease_peek(d);
     if (!have) return;
     e->posX = bx + 0.5; e->posY = by; e->posZ = bz + 0.5;
     e->prevPosX = e->lastTickPosX = e->posX;
     e->prevPosY = e->lastTickPosY = e->posY;
     e->prevPosZ = e->lastTickPosZ = e->posZ;
     shulker_update_bb(e);
-    double dn = 0.5 - (double)mh_sin((0.5f + d->peek_amount) * (float)M_PI) * 0.5;
-    double dp = 0.5 - (double)mh_sin((0.5f + d->prev_peek_amount) * (float)M_PI) * 0.5;
-    double d3 = dn - dp;
-    if (d3 > 0.0) {
-        /* audit: the opening shell pushes what it grows into (MoverType.SHULKER), except shulkers and noClip entities */
-        const int *o = FACE_OFF[d->attach_face ^ 1];
-        Entity *list[64];
-        int n = world_entities_in_aabb(w, e, e->bb, NULL, NULL, list, 64);
-        for (int i = 0; i < n; i++) {
-            if (entity_is_type(list[i], "shulker") || list[i]->noClip) continue;
-            entity_move(list[i], 4 /* MoverType.SHULKER */, (double)o[0] * d3, (double)o[1] * d3, (double)o[2] * d3);
-        }
-    }
+    shulker_push_entities(e);
 }
 
 /* EntityShulker.onLivingUpdate tail (motion and yaw pinned after the living update) + onUpdate's riding branch */
@@ -644,6 +703,16 @@ static int shulker_get_int(const Entity *e, const char *k, int *o) {
     ShulkerData *d = SHD(e);
     if (!strcmp(k, "shulker.color")) { *o = d->color; return 1; }
     if (!strcmp(k, "shulker.attach_face")) { *o = d->attach_face; return 1; }
+    if (!strcmp(k, "shulker.peek_tick")) { *o = d->peek; return 1; }   /* PEEK_TICK, what the metadata carries */
+    /* ATTACHED_BLOCK_POS (metadata 13) and the client's slide state (RenderShulker.doRender) */
+    if (!strcmp(k, "shulker.has_pos")) { *o = d->has_pos; return 1; }
+    if (!strcmp(k, "shulker.ax")) { *o = d->ax; return 1; }
+    if (!strcmp(k, "shulker.ay")) { *o = d->ay; return 1; }
+    if (!strcmp(k, "shulker.az")) { *o = d->az; return 1; }
+    if (!strcmp(k, "shulker.tp_interp")) { *o = d->cur_set ? d->tp_interp : 0; return 1; }
+    if (!strcmp(k, "shulker.old_x")) { *o = d->cur_x; return 1; }
+    if (!strcmp(k, "shulker.old_y")) { *o = d->cur_y; return 1; }
+    if (!strcmp(k, "shulker.old_z")) { *o = d->cur_z; return 1; }
     return 0;
 }
 static int shulker_get_float(const Entity *e, const char *k, float *o) {
@@ -662,21 +731,22 @@ static int shulker_vface(Entity *e) { (void)e; return 180; }
 static int shulker_hface(Entity *e) { (void)e; return 180; }
 static int shulker_can_despawn(Entity *e) { (void)e; return 0; }
 
-/* client: the peek amount jumps to the server value (the 0.05 / tick smoothing runs in the server-side tick) */
+/* client: "shulker.peek" is the PEEK_TICK entry (0..100); the lid eases toward it in shulker_client_tick */
 static int shulker_set_int(Entity *e, const char *k, int v) {
     ShulkerData *d = SHD(e);
     if (!strcmp(k, "shulker.attach_face")) { d->attach_face = v >= 0 && v < 6 ? v : 0; return 1; }
     if (!strcmp(k, "shulker.color")) { d->color = v; return 1; }
-    if (!strcmp(k, "shulker.peek")) {
-        d->peek = v;
-        d->prev_peek_amount = d->peek_amount;
-        d->peek_amount = d->client_peek = (float)v * 0.01f;
-        return 1;
-    }
+    if (!strcmp(k, "shulker.peek")) { d->peek = (int)(int8_t)v; return 1; }
+    /* metadata 13 (entity_net.c): the position, then whether it is present, which notifies */
+    if (!strcmp(k, "shulker.attach_x")) { d->net_x = v; return 1; }
+    if (!strcmp(k, "shulker.attach_y")) { d->net_y = v; return 1; }
+    if (!strcmp(k, "shulker.attach_z")) { d->net_z = v; return 1; }
+    if (!strcmp(k, "shulker.attach_present")) { shulker_client_set_attached(e, v != 0, d->net_x, d->net_y, d->net_z); return 1; }
     return 0;
 }
 const EntityVT SHULKER_VT = {
-    .construct = shulker_construct, .tick = shulker_tick, .attack_from = shulker_attack_from, .solid_box = shulker_solid_box,
+    .construct = shulker_construct, .tick = shulker_tick, .client_tick = shulker_client_tick, .attack_from = shulker_attack_from,
+    .solid_box = shulker_solid_box,
     .living_update = shulker_living_update, .apply_collision = shulker_apply_collision, .on_initial_spawn = shulker_initial,
     .read_nbt = shulker_read, .write_nbt = shulker_write, .get_int = shulker_get_int, .get_float = shulker_get_float, .set_int = shulker_set_int,
     .ambient_sound = shulker_ambient, .hurt_sound = shulker_hurt, .death_sound = shulker_death, .loot_table = shulker_loot,
@@ -685,7 +755,13 @@ const EntityVT SHULKER_VT = {
 };
 
 /* ================================================================== vex */
-typedef struct { int owner_id; int has_bound, bx, by, bz; int limited, life_ticks; int charging; } VexData;
+/* owner_*: EntityVex.owner is an object reference that outlives the owner's removal (not saved). The owner is looked
+ * up by id while it is in the world; owner_target_id / owner_most / owner_least keep what the dead object still
+ * answers once it is gone (its getAttackTarget, frozen since its AI stopped, and its scoreboard entry). */
+typedef struct {
+    int owner_id; int has_bound, bx, by, bz; int limited, life_ticks; int charging;
+    int owner_target_id; int64_t owner_most, owner_least;
+} VexData;
 #define VXD(e) DATA(e, VexData)
 
 static void vex_move_helper(Entity *e) {
@@ -704,10 +780,10 @@ static void vex_move_helper(Entity *e) {
     e->motionZ += dz / d3 * 0.05 * m->speed;
     Entity *tg = living_attack_target(e);
     if (!tg) {
-        e->rotationYaw = -((float)atan2(e->motionX, e->motionZ)) * 57.295776f;
+        e->rotationYaw = -((float)mh_atan2(e->motionX, e->motionZ)) * 57.295776f;
     } else {
         double tx = tg->posX - e->posX, tz = tg->posZ - e->posZ;
-        e->rotationYaw = -((float)atan2(tx, tz)) * 57.295776f;
+        e->rotationYaw = -((float)mh_atan2(tx, tz)) * 57.295776f;
     }
     e->renderYawOffset = e->rotationYaw;
 }
@@ -762,12 +838,21 @@ static void vrand_update(Entity *e, AITask *t) {
 }
 static const AITaskClass AI_VEX_MOVE_RANDOM = {"VexMoveRandom", 1, vrand_exec, vrand_cont, NULL, NULL, NULL, vrand_update};
 
-/* EntityVex.AICopyOwnerTarget */
-static int vcopy_exec(Entity *e, AITask *t) {
+/* EntityVex.owner.getAttackTarget(): the live owner's, else what the removed owner still holds (audit: a removed
+ * owner was forgotten, so a vex stopped copying its evoker's target once the evoker had died and despawned) */
+static Entity *vex_owner_target(Entity *e, int *has_owner) {
     VexData *d = VXD(e);
     Entity *owner = d->owner_id ? world_entity_by_id(e->world, d->owner_id) : NULL;
-    if (!owner || !owner->lv) return 0;
-    Entity *tg = living_attack_target(owner);
+    *has_owner = d->owner_id != 0;
+    if (owner && owner->lv) return living_attack_target(owner);
+    return d->owner_id && d->owner_target_id ? world_entity_by_id(e->world, d->owner_target_id) : NULL;
+}
+
+/* EntityVex.AICopyOwnerTarget */
+static int vcopy_exec(Entity *e, AITask *t) {
+    int has_owner;
+    Entity *tg = vex_owner_target(e, &has_owner);
+    if (!has_owner) return 0;
     if (!tg || !ai_is_suitable_target(e, tg, 0, 0)) return 0;
     t->target = tg;
     return 1;
@@ -797,6 +882,15 @@ static void vex_construct(Entity *e) {
 }
 
 static void vex_tick(Entity *e) {
+    {   /* keep what the owner object answers for when it leaves the world */
+        VexData *d = VXD(e);
+        Entity *owner = d->owner_id ? world_entity_by_id(e->world, d->owner_id) : NULL;
+        if (owner && owner->lv) {
+            Entity *tg = living_attack_target(owner);
+            d->owner_target_id = tg ? tg->id : 0;
+            d->owner_most = owner->uuid_most; d->owner_least = owner->uuid_least;
+        }
+    }
     e->noClip = 1;
     living_tick(e);
     e->noClip = 0;
@@ -846,6 +940,11 @@ const EntityVT VEX_VT = {
 void vex_setup(Entity *vex, Entity *owner, int bx, int by, int bz, int life) {
     VexData *d = VXD(vex);
     d->owner_id = owner ? owner->id : 0;
+    if (owner) {
+        Entity *tg = owner->lv ? living_attack_target(owner) : NULL;
+        d->owner_target_id = tg ? tg->id : 0;
+        d->owner_most = owner->uuid_most; d->owner_least = owner->uuid_least;
+    }
     d->has_bound = 1; d->bx = bx; d->by = by; d->bz = bz;
     d->limited = 1; d->life_ticks = life;
 }
@@ -875,11 +974,12 @@ static int spell_exec(Entity *e, AITask *t) {
     int spell = t->i1;
     if (spell == 3) {   /* wololo */
         if (living_attack_target(e) || illager_spellcasting(e) || e->ticksExisted < d->next_spell[3] || !gamerule_bool(e->world, "mobGriefing", 1)) return 0;
-        Entity *list[256];   /* audit: the whole list sizes rand.nextInt(list.size()) */
-        int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 16.0, 4.0, 16.0), is_blue_sheep, NULL, list, 256);
-        if (n == 0) return 0;
-        d->wololo_sheep_id = list[jr_next_int_n(R(e), n)]->id;
-        return 1;
+        Entity *local[256], **list;   /* audit: the whole list sizes rand.nextInt(list.size()), however long */
+        int n;
+        list = living_query_all(e->world, e, aabb_grow(e->bb, 16.0, 4.0, 16.0), is_blue_sheep, NULL, local, 256, &n);
+        if (n > 0) d->wololo_sheep_id = list[jr_next_int_n(R(e), n)]->id;
+        if (list != local) free(list);
+        return n > 0;
     }
     if (!living_attack_target(e) || illager_spellcasting(e) || e->ticksExisted < d->next_spell[spell]) return 0;
     if (spell == 1) {
@@ -960,7 +1060,7 @@ static void spell_update(Entity *e, AITask *t) {
         if (tg) {
             double min_y = tg->posY < e->posY ? tg->posY : e->posY;
             double max_y = (tg->posY > e->posY ? tg->posY : e->posY) + 1.0;
-            float f = (float)atan2(tg->posZ - e->posZ, tg->posX - e->posX);
+            float f = (float)mh_atan2(tg->posZ - e->posZ, tg->posX - e->posX);
             if (entity_dist_sq(e, tg) < 9.0) {
                 for (int i = 0; i < 5; i++) {
                     float f1 = f + (float)i * (float)M_PI * 0.4f;
@@ -1104,8 +1204,10 @@ static void vindicator_check_name(Entity *e) {
     if (!strcmp(n, "Johnny")) d->johnny = 1;
 }
 
-/* EntityIllusionIllager.onLivingUpdate: while invisible the illusioner shuffles four mirror-image offsets every 1200
- * ticks and whenever it is hit, and lines them all back up on itself at the end of the hurt animation. */
+/* EntityIllusionIllager.onLivingUpdate, its world.isRemote part (illager_client_tick): while invisible the illusioner
+ * shuffles four mirror-image offsets every 1200 ticks and whenever it is hit - sixteen clouds and the mirror sound the
+ * client plays itself - and lines them all back up on itself at the end of the hurt animation. The server's copy
+ * draws none of it. */
 static void illusioner_ghost_update(Entity *e) {
     IllagerData *d = ILD(e);
     World *w = e->world;
@@ -1145,7 +1247,12 @@ static float illusioner_render_offset(const Entity *e, int i, int axis) {
 static void illager_tick(Entity *e) {
     if (is_vindicator(e)) vindicator_check_name(e);
     living_tick(e);
-    if (e->isDead) return;
+}
+
+/* the client half of the illagers' updates: the illusioner's mirror images (above), then
+ * EntitySpellcasterIllager.onUpdate's world.isRemote part, two SPELL_MOB particles in the spell's colour at the
+ * hands while the data watcher says it casts */
+static void illager_client_tick(Entity *e) {
     if (!is_evoker(e) && !is_vindicator(e)) illusioner_ghost_update(e);
     if (is_vindicator(e) || !illager_spellcasting(e)) return;
     /* audit: SpellType.particleSpeed for all six spell types (DISAPPEAR and BLINDNESS were missing) */
@@ -1181,7 +1288,15 @@ static int illager_same_team(Entity *e, Entity *other) {
     if (living_is_on_same_team_default(e, other)) return 1;
     if (is_evoker(e) && entity_is_type(other, "vex")) {
         Entity *owner = VXD(other)->owner_id ? world_entity_by_id(e->world, VXD(other)->owner_id) : NULL;
-        if (!owner && VXD(other)->owner_id) return !sb_entity_team(e);   /* owner gone from the lookup: an illager, no team */
+        if (!owner && VXD(other)->owner_id) {
+            /* the owner left the world but the vex still holds it: isOnSameTeam(that evoker) - the same scoreboard
+             * team (the entry is its UUID and outlives it), else two illagers both on no team */
+            char u[40];
+            uuid_to_string(VXD(other)->owner_most, VXD(other)->owner_least, u);
+            SbTeam *mine = sb_entity_team(e), *theirs = sb_team_of(u);
+            if (mine && mine == theirs) return 1;
+            return !mine && !theirs;
+        }
         return owner ? illager_same_team(e, owner) : 0;
     }
     if (entity_is_living(other) && entity_vt(other)->creature_attribute && entity_vt(other)->creature_attribute(other) == CREATURE_ILLAGER)
@@ -1207,10 +1322,20 @@ static int illager_get_int(const Entity *e, const char *k, int *o) {
     if (!strcmp(k, "evoker.spell")) { *o = d->spell_ticks > 0 ? d->spell : 0; return 1; }
     if (!strcmp(k, "vindicator.johnny") && is_vindicator(e)) { *o = d->johnny; return 1; }
     if (!strcmp(k, "illager.aggressive")) { *o = is_vindicator(e) ? d->aggressive : e->lv->swinging_arms; return 1; }
+    if (!strcmp(k, "illusioner.ghost_time")) { *o = d->ghost_time; return 1; }
     return 0;
 }
 /* RenderIllusionIllager.getRenderLocations: "illusioner.offset<0..3>_x/_y/_z" */
 static int illager_get_float(const Entity *e, const char *k, float *o) {
+    /* renderLocations[0] / [1] themselves ("illusioner.old<i>_<axis>" / "new"), for getRenderLocations(partial) */
+    if (!strncmp(k, "illusioner.old", 14) || !strncmp(k, "illusioner.new", 14)) {
+        int which = k[11] == 'o' ? 0 : 1, i = k[14] - '0';
+        if (i < 0 || i > 3 || k[15] != '_' || k[17]) return 0;
+        int axis = k[16] == 'x' ? 0 : k[16] == 'y' ? 1 : k[16] == 'z' ? 2 : -1;
+        if (axis < 0) return 0;
+        *o = ILD(e)->ghost[which][i][axis];
+        return 1;
+    }
     if (strncmp(k, "illusioner.offset", 17)) return 0;
     int i = k[17] - '0';
     if (i < 0 || i > 3 || k[18] != '_' || k[20]) return 0;
@@ -1234,6 +1359,7 @@ static int illager_set_int(Entity *e, const char *k, int v) {
 }
 const EntityVT ILLAGER_VT = {
     .construct = illager_construct, .tick = illager_tick, .update_ai_tasks = illager_update_ai, .on_initial_spawn = illager_initial,
+    .client_tick = illager_client_tick,
     .ranged_attack = illager_ranged, .is_on_same_team = illager_same_team, .read_nbt = illager_read, .write_nbt = illager_write,
     .get_int = illager_get_int, .get_float = illager_get_float, .set_int = illager_set_int, .creature_attribute = illager_attr,
     .ambient_sound = illager_ambient, .hurt_sound = illager_hurt,
@@ -1278,9 +1404,9 @@ static void fangs_damage(Entity *f, Entity *target) {
     entity_attack_from(target, &s, 6.0f);
 }
 static int fangs_living_filter(Entity *o, void *ctx) { (void)ctx; return entity_is_living(o); }
-/* EntityEvokerFangs.onUpdate. audit: server lifeTicks 22 -> dead after 23 ticks past the warmup; the entity-state-4
- * handler (attack sound unless silent, clientSideAttackStarted) and the client lifeTicks countdown (crit burst at 14,
- * animation) are run right after the server part, as the client would in the same tick. */
+/* EntityEvokerFangs.onUpdate. audit: server lifeTicks 22 -> dead after 23 ticks past the warmup. The server sends
+ * entity state 4 once; the handler (attack sound unless silent, clientSideAttackStarted) and the client lifeTicks
+ * countdown (crit burst at 14, animation) are the client copy's (net_client.c, entity_net.c -> fangs_set_int). */
 /* EntityEvokerFangs.handleStatusUpdate(4): the attack animation starts, attack sound unless silent */
 static void fangs_status_4(Entity *e) {
     FGD(e)->client_attack_started = 1;
@@ -1294,17 +1420,18 @@ static void fangs_tick(Entity *e) {
     FangsData *d = FGD(e);
     if (--d->warmup < 0) {
         if (d->warmup == -8) {
-            Entity *list[64];
-            int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 0.2, 0.0, 0.2), fangs_living_filter, NULL, list, 64);
+            Entity *local[64], **list;
+            int n;
+            list = living_query_all(e->world, e, aabb_grow(e->bb, 0.2, 0.0, 0.2), fangs_living_filter, NULL, local, 64, &n);
             for (int i = 0; i < n; i++) fangs_damage(e, list[i]);
+            if (list != local) free(list);
         }
         if (!d->sent_spike_event) {
+            world_set_entity_state(e, 4);   /* -> each client's handleStatusUpdate(4), fangs_status_4 */
             d->sent_spike_event = 1;
-            fangs_status_4(e);   /* setEntityState(4) -> handleStatusUpdate(4) */
         }
         if (--d->life_ticks < 0) entity_set_dead(e);
     }
-    fangs_client_tick(e);
 }
 /* the world.isRemote branch of EntityEvokerFangs.onUpdate: lifeTicks countdown once the attack started, crit burst at 14 */
 static void fangs_client_tick(Entity *e) {
@@ -1347,7 +1474,7 @@ static int fangs_set_int(Entity *e, const char *k, int v) {
 const EntityVT FANGS_VT = { .construct = fangs_construct, .tick = fangs_tick, .read_nbt = fangs_read, .write_nbt = fangs_write, .get_int = fangs_get_int,
                             .set_int = fangs_set_int };
 
-/* ================================================================== wither (simplified EntityWither) */
+/* ================================================================== wither (EntityWither) */
 typedef struct {
     int invul;
     int target_ids[3];
@@ -1431,6 +1558,28 @@ static float wither_rotlerp(float cur, float target, float max) {
     return cur + f;
 }
 
+/* EntityWither.onLivingUpdate after super, both sides: the side heads turn toward their watched targets (the
+ * metadata's head target ids on a client) or back to the body (the smoke around the heads: wither_particles) */
+static void wither_update_heads(Entity *e) {
+    WitherData *d = WTD(e);
+    for (int i = 0; i < 2; i++) { d->prev_head_yaw[i] = d->head_yaw[i]; d->prev_head_pitch[i] = d->head_pitch[i]; }
+    for (int j = 0; j < 2; j++) {
+        Entity *h = d->target_ids[j + 1] ? world_entity_by_id(e->world, d->target_ids[j + 1]) : NULL;
+        if (h) {
+            double hx = wither_head_x(e, j + 1), hy = wither_head_y(e, j + 1), hz = wither_head_z(e, j + 1);
+            double dx = h->posX - hx, dy = h->posY + (double)entity_get_eye_height(h) - hy, dz = h->posZ - hz;
+            double dh = (double)mhf_sqrt(dx * dx + dz * dz);
+            float fy = (float)(mh_atan2(dz, dx) * 57.2957763671875) - 90.0f;
+            float fp = (float)(-(mh_atan2(dy, dh) * 57.2957763671875));
+            d->head_pitch[j] = wither_rotlerp(d->head_pitch[j], fp, 40.0f);
+            d->head_yaw[j] = wither_rotlerp(d->head_yaw[j], fy, 10.0f);
+        } else {
+            d->head_yaw[j] = wither_rotlerp(d->head_yaw[j], e->renderYawOffset, 10.0f);
+        }
+    }
+}
+
+static void wither_particles(Entity *e);
 static void wither_living_update(Entity *e) {
     WitherData *d = WTD(e);
     e->isInWeb = 0;   /* audit: EntityWither.setInWeb() does nothing */
@@ -1450,25 +1599,17 @@ static void wither_living_update(Entity *e) {
         }
     }
     if (e->motionX * e->motionX + e->motionZ * e->motionZ > (double)0.05f)
-        e->rotationYaw = (float)atan2(e->motionZ, e->motionX) * 57.295776f - 90.0f;
+        e->rotationYaw = (float)mh_atan2(e->motionZ, e->motionX) * 57.295776f - 90.0f;
     living_on_living_update(e);
-    for (int i = 0; i < 2; i++) { d->prev_head_yaw[i] = d->head_yaw[i]; d->prev_head_pitch[i] = d->head_pitch[i]; }
-    for (int j = 0; j < 2; j++) {
-        Entity *h = d->target_ids[j + 1] ? world_entity_by_id(e->world, d->target_ids[j + 1]) : NULL;
-        if (h) {
-            double hx = wither_head_x(e, j + 1), hy = wither_head_y(e, j + 1), hz = wither_head_z(e, j + 1);
-            double dx = h->posX - hx, dy = h->posY + (double)entity_get_eye_height(h) - hy, dz = h->posZ - hz;
-            double dh = (double)mhf_sqrt(dx * dx + dz * dz);
-            float fy = (float)(atan2(dz, dx) * 57.2957763671875) - 90.0f;
-            float fp = (float)(-(atan2(dy, dh) * 57.2957763671875));
-            d->head_pitch[j] = wither_rotlerp(d->head_pitch[j], fp, 40.0f);
-            d->head_yaw[j] = wither_rotlerp(d->head_yaw[j], fy, 10.0f);
-        } else {
-            d->head_yaw[j] = wither_rotlerp(d->head_yaw[j], e->renderYawOffset, 10.0f);
-        }
-    }
-    /* audit: gaussian * (double)0.3f; armoured withers add SPELL_MOB puffs (world.rand.nextInt(4) == 0), and an
-     * invulnerable (charging) wither three more */
+    wither_update_heads(e);
+    wither_particles(e);
+}
+
+/* EntityWither.onLivingUpdate's tail, on both sides (the server's show nothing but move its Randoms as vanilla's do;
+ * the client's copy draws them, wither_client_tick): smoke at each head, gaussian * (double)0.3f; an armoured wither
+ * adds SPELL_MOB puffs (world.rand.nextInt(4) == 0), and an invulnerable (charging) one three more */
+static void wither_particles(Entity *e) {
+    WitherData *d = WTD(e);
     int armored = e->health <= entity_max_health(e) / 2.0f;
     for (int k = 0; k < 3; k++) {
         double hx = wither_head_x(e, k), hy = wither_head_y(e, k), hz = wither_head_z(e, k);
@@ -1486,6 +1627,12 @@ static void wither_living_update(Entity *e) {
             world_spawn_particle(e->world, PT_SPELL_MOB, px, py, pz, (double)0.7f, (double)0.7f, (double)0.9f, 0);
         }
     }
+}
+
+/* the client half of EntityWither.onLivingUpdate: the heads' turn, then the particles */
+static void wither_client_tick(Entity *e) {
+    wither_update_heads(e);
+    wither_particles(e);
 }
 
 /* getEntitiesWithinAABB(EntityLivingBase, grow(20, 8, 20), NOT_UNDEAD && NOT_SPECTATING). audit: the list is not
@@ -1568,6 +1715,7 @@ static void wither_update_ai(Entity *e) {
                         if (id == 0 || id == ID_BEDROCK || id == ID_END_PORTAL || id == ID_END_PORTAL_FRAME || id == 137 || id == 210 ||
                             id == 211 || id == ID_BARRIER || id == ID_STRUCTURE_BLOCK || id == ID_END_GATEWAY || id == 166 ||
                             id == 217 || id == 36) continue;   /* EntityWither.canDestroyBlock: + structure_void, piston_extension */
+                        if (!mods_event_living_destroy_block(e, x, y, z, s)) continue;   /* Forge: LivingDestroyBlockEvent */
                         flag = world_destroy_block(w, x, y, z, 1) || flag;
                     }
             if (flag) world_play_event(w, NULL, 1022, floor_i(e->posX), floor_i(e->posY), floor_i(e->posZ), 0);
@@ -1620,7 +1768,8 @@ static int wither_set_int(Entity *e, const char *k, int v) {
     return 0;
 }
 const EntityVT WITHER_VT = {
-    .construct = wither_construct, .living_update = wither_living_update, .update_ai_tasks = wither_update_ai,
+    .construct = wither_construct, .living_update = wither_living_update, .client_tick = wither_client_tick,
+    .update_ai_tasks = wither_update_ai,
     .ranged_attack = wither_ranged, .attack_from = wither_attack_from, .drop_few_items = wither_drop_few,
     .can_despawn = wither_can_despawn, .is_potion_applicable = wither_potion_ok, .read_nbt = wither_read, .write_nbt = wither_write,
     .get_int = wither_get_int, .get_float = wither_get_float, .set_int = wither_set_int, .ambient_sound = wither_ambient, .hurt_sound = wither_hurt,
@@ -1633,9 +1782,9 @@ const EntityVT WITHER_VT = {
 static void dragon_construct(Entity *e) { dragon_fight_construct(e); }
 static void dragon_living_update(Entity *e) { dragon_fight_living_update(e); }
 static void dragon_death_update(Entity *e) { dragon_fight_death_update(e); }
-/* audit: vanilla routes raytrace / explosion hits through the MultiPartEntityPart bodies (attackEntityFromPart), while
- * damage that selects EntityLivingBase (splash / lingering / arrow potions, evoker fangs, sweeps, the void) reaches
- * EntityDragon.attackEntityFrom, which only forwards thorns to the body and otherwise returns false. /kill is
+/* [player agent] EntityDragon.attackEntityFrom: ray-trace and explosion hits land on the MultiPartEntityPart entities
+ * (dragon_fight.c, attackEntityFromPart); what reaches the dragon itself (splash / lingering / arrow potions, evoker
+ * fangs, sweeps, the void, a hit on its own id) does nothing, except thorns, which goes to the body part. /kill is
  * onKillCommand: setDead + DragonFightManager.processDragonDeath, no death animation. */
 static int dragon_attack_from(Entity *e, const DamageSource *s, float amount) {
     if (s->type == DMG_OUT_OF_WORLD) {
@@ -1645,9 +1794,10 @@ static int dragon_attack_from(Entity *e, const DamageSource *s, float amount) {
         }
         return 0;
     }
-    if ((s->flags & DS_MAGIC) && !(s->flags & DS_THORNS)) return 0;
-    return dragon_fight_attack_from(e, s, amount, 0);   /* no MultiPartEntityPart: never a head hit */
+    if (s->flags & DS_THORNS) dragon_fight_attack_from(e, s, amount, DPART_BODY);
+    return 0;
 }
+static void dragon_free(Entity *e) { dragon_fight_free_parts(e); }
 static void dragon_on_death(Entity *e, const DamageSource *s) { living_on_death(e, s); }
 static int dragon_can_despawn(Entity *e) { (void)e; return 0; }
 static int dragon_potion_ok(Entity *e, int p) { (void)e; (void)p; return 0; }
@@ -1676,11 +1826,19 @@ static int dragon_can_be_pushed(const Entity *e) { (void)e; return 0; }
 static int dragon_can_be_collided(const Entity *e) { (void)e; return 0; }
 
 static int dragon_set_int(Entity *e, const char *k, int v) {
-    if (!strcmp(k, "dragon.phase")) { DRD(e)->phase = v; return 1; }   /* client data watcher */
+    if (!strcmp(k, "dragon.phase")) {
+        /* client data watcher -> PhaseManager.setPhase: a new phase's initPhase zeroes its counter (PhaseDying.time,
+         * PhaseSittingFlaming.flameTicks), which the client's doClientRenderEffects counts with */
+        if (DRD(e)->phase != v) DRD(e)->t1 = 0;
+        DRD(e)->phase = v;
+        return 1;
+    }
     return 0;
 }
 const EntityVT DRAGON_VT = {
-    .construct = dragon_construct, .living_update = dragon_living_update, .on_death_update = dragon_death_update,
+    .construct = dragon_construct, .free_data = dragon_free, .parts = dragon_fight_parts,
+    .living_update = dragon_living_update, .client_tick = dragon_fight_client_living_update,
+    .on_death_update = dragon_death_update,
     .attack_from = dragon_attack_from, .on_death = dragon_on_death, .can_despawn = dragon_can_despawn,
     .is_potion_applicable = dragon_potion_ok, .read_nbt = dragon_read, .write_nbt = dragon_write, .get_int = dragon_get_int,
     .get_float = dragon_get_float, .set_int = dragon_set_int, .ambient_sound = dragon_ambient, .hurt_sound = dragon_hurt, .sound_volume = dragon_volume,
@@ -1740,7 +1898,9 @@ void mobs_hostile2_register(void (*reg)(const EntityType *t)) {
         {35, "minecraft:vex", "Vex", 0.4f, 0.8f, 8032420, 15265265, CAT_MONSTER, ENT_OTHER, &VEX_VT, sizeof(VexData), "minecraft:entities/vex", MONSTER | ETF_IMMUNE_FIRE},
         {34, "minecraft:evocation_illager", "EvocationIllager", 0.6f, 1.95f, 9804699, 1973274, CAT_MONSTER, ENT_OTHER, &ILLAGER_VT, sizeof(IllagerData), "minecraft:entities/evocation_illager", MONSTER},
         {36, "minecraft:vindication_illager", "VindicationIllager", 0.6f, 1.95f, 9804699, 2580065, CAT_MONSTER, ENT_OTHER, &ILLAGER_VT, sizeof(IllagerData), "minecraft:entities/vindication_illager", MONSTER},
-        {37, "minecraft:illusion_illager", "IllusionIllager", 0.6f, 1.95f, 9804699, 4547222, CAT_MONSTER, ENT_OTHER, &ILLAGER_VT, sizeof(IllagerData), NULL, MONSTER},
+        /* EntityList registers no spawn egg for the illusioner (audit: it had colours, so an egg, a creative tab entry
+         * and a kill statistic) */
+        {37, "minecraft:illusion_illager", "IllusionIllager", 0.6f, 1.95f, 0, 0, CAT_MONSTER, ENT_OTHER, &ILLAGER_VT, sizeof(IllagerData), NULL, MONSTER},
         {33, "minecraft:evocation_fangs", "EvocationFangs", 0.5f, 0.8f, 0, 0, CAT_MISC, ENT_MISC, &FANGS_VT, sizeof(FangsData), NULL, 0},
         {64, "minecraft:wither", "WitherBoss", 0.9f, 3.5f, 0, 0, CAT_MONSTER, ENT_OTHER, &WITHER_VT, sizeof(WitherData), NULL, MONSTER | ETF_BOSS | ETF_IMMUNE_FIRE},
         {63, "minecraft:ender_dragon", "EnderDragon", 16.0f, 8.0f, 0, 0, CAT_MONSTER, ENT_OTHER, &DRAGON_VT, sizeof(DragonData), NULL, MONSTER | ETF_BOSS | ETF_IMMUNE_FIRE | ETF_FLYING},

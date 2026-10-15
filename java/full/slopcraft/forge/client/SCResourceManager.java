@@ -127,6 +127,7 @@ public final class SCResourceManager extends net.minecraft.client.resources.Simp
      *  as vanilla's ModelManager is a listener registered before any mod's (slopcraft.forge.client.Models.bake) */
     public static void reloadAll() {
         reloaded = true;
+        net.minecraft.client.resources.LanguageManager.sc_invalidate();   // a pack's languages
         for (IResourceManagerReloadListener l : new ArrayList<>(INSTANCE.listeners)) {
             try { l.onResourceManagerReload(INSTANCE); }
             catch (Throwable t) { Host.log(1, "forge: " + l.getClass().getName() + " failed to reload: " + t); Host.logThrowable(t); }

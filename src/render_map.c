@@ -1,6 +1,7 @@
 /* render_map.c - MapItemRenderer (128x128 dynamic map textures + map_icons decorations), ItemRenderer's first person
  * map branches (renderMapFirstPerson / renderMapFirstPersonSide / renderArms / renderArmFirstPerson) and the
- * RenderItemFrame map branch. GL 1.1: the lightmap is folded into glColor (rw_lightmap_argb). See maps.h. */
+ * RenderItemFrame map branch. The lightmap comes from the entity pass's lightmap unit, or folded into glColor
+ * (rm_light_rgb_at) without multitexture. See maps.h. */
 #include "maps.h"
 #include "render_mobs.h"
 #include "render_world.h"
@@ -121,45 +122,17 @@ void render_map_in_frame(World *w, const ItemStack *map) {
 }
 
 /* ================================================================== first person */
-/* ItemRenderer.setLightmap: lightmap colour at the eye position */
+/* ItemRenderer.setLightmap: lightmap colour at the eye position (white with the lightmap unit, which gets the
+ * coordinates instead) */
 static void light_color(Player *p, float *rgb) {
-    World *w = p->e.world;
-    uint32_t c = 0xFFFFFFFFu;
-    if (w) {
-        int packed = world_get_combined_light(w, floor_i(p->e.posX), floor_i(p->e.posY + p->e.eyeHeight), floor_i(p->e.posZ), 0);
-        c = rw_lightmap_argb(packed);
-    }
-    rgb[0] = (float)(c >> 16 & 255) / 255.0f;
-    rgb[1] = (float)(c >> 8 & 255) / 255.0f;
-    rgb[2] = (float)(c & 255) / 255.0f;
+    rm_light_rgb_at(p->e.world, floor_i(p->e.posX), floor_i(p->e.posY + p->e.eyeHeight), floor_i(p->e.posZ), rgb);
 }
 
-/* RenderPlayer.renderRightArm / renderLeftArm: ModelPlayer arm box (default skin) at scale 1/16 */
+/* RenderPlayer.renderRightArm / renderLeftArm with the player's skin */
 static void draw_arm_model(Player *p, int right) {
-    const float s = right ? 1.0f : -1.0f;
     float rgb[3];
     light_color(p, rgb);
-    tex_bind("textures/entity/steve.png");
-    glPushMatrix();
-    glScalef(0.0625f, 0.0625f, 0.0625f);
-    glTranslatef(s * -5.0f, 2.0f, 0.0f);
-    glRotatef(0.1f * 57.295776f * s, 0.0f, 0.0f, 1.0f);   /* setRotationAngles(ageInTicks 0): rotateAngleZ = +-0.1 */
-    float x0 = right ? -3.0f : -1.0f, y0 = -2.0f, z0 = -2.0f, x1 = x0 + 4, y1 = y0 + 12, z1 = z0 + 4;
-    float tu = right ? 40.0f : 32.0f, tv = right ? 16.0f : 48.0f;
-    const float k = 1.0f / 64.0f, dx = 4, dy = 12, dz = 4;
-    glColor4f(rgb[0], rgb[1], rgb[2], 1.0f);
-    glBegin(GL_QUADS);
-    #define V(u, v, x, y, z) glTexCoord2f((u) * k, (v) * k), glVertex3f(x, y, z)
-    glNormal3f(1, 0, 0);  V(tu + dz + dx + dz, tv + dz, x1, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z1); V(tu + dz + dx, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z0);
-    glNormal3f(-1, 0, 0); V(tu + dz, tv + dz, x0, y0, z1); V(tu, tv + dz, x0, y0, z0); V(tu, tv + dz + dy, x0, y1, z0); V(tu + dz, tv + dz + dy, x0, y1, z1);
-    glNormal3f(0, -1, 0); V(tu + dz + dx, tv, x1, y0, z1); V(tu + dz, tv, x0, y0, z1); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz + dx, tv + dz, x1, y0, z0);
-    glNormal3f(0, 1, 0);  V(tu + dz + dx + dx, tv + dz, x1, y1, z0); V(tu + dz + dx, tv + dz, x0, y1, z0); V(tu + dz + dx, tv, x0, y1, z1); V(tu + dz + dx + dx, tv, x1, y1, z1);
-    glNormal3f(0, 0, -1); V(tu + dz + dx, tv + dz, x1, y0, z0); V(tu + dz, tv + dz, x0, y0, z0); V(tu + dz, tv + dz + dy, x0, y1, z0); V(tu + dz + dx, tv + dz + dy, x1, y1, z0);
-    glNormal3f(0, 0, 1);  V(tu + dz + dx + dz + dx, tv + dz, x0, y0, z1); V(tu + dz + dx + dz, tv + dz, x1, y0, z1); V(tu + dz + dx + dz, tv + dz + dy, x1, y1, z1); V(tu + dz + dx + dz + dx, tv + dz + dy, x0, y1, z1);
-    #undef V
-    glEnd();
-    glPopMatrix();
-    glColor4f(1, 1, 1, 1);
+    render_player_first_person_arm(p, right, rgb);
 }
 
 /* ItemRenderer.renderArm(side) */

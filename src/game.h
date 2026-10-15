@@ -34,10 +34,17 @@ extern int g_forge_screen_event_posted;
 /* the Forge layer's GuiScreenEvents for the engine's own screen in g->screen, by what happens to it: GSE_OPEN (it
  * opened or was resized: InitGuiEvent), GSE_DRAW (it drew itself, a and b the mouse: DrawScreenEvent, and what the
  * mods draw over it), GSE_MOUSE (a press at a, b of button c), GSE_RELEASE, GSE_KEY (key a, char b), GSE_WHEEL (a
- * notches) - each of those 1 when a mod took the input, which the screen then does not get - and GSE_CLOSE. NULL
- * without the layer. */
-enum { GSE_OPEN, GSE_DRAW, GSE_MOUSE, GSE_RELEASE, GSE_KEY, GSE_WHEEL, GSE_CLOSE };
+ * notches) - each of those 1 when a mod took the input, which the screen then does not get - GSE_CLOSE, and
+ * GSE_KEY_POST (the screen has had key a, char b and is still up: KeyboardInputEvent.Post). NULL without the
+ * layer. */
+enum { GSE_OPEN, GSE_DRAW, GSE_MOUSE, GSE_RELEASE, GSE_KEY, GSE_WHEEL, GSE_CLOSE, GSE_KEY_POST };
 extern int (*g_forge_screen_event_hook)(Game *g, int what, int a, int b, int c, float partial);
+/* [fgmisc] LWJGL's Keyboard and Mouse queues, which the Forge layer's stand-ins keep as LWJGL fills them: each frame's
+ * window events are queued there first (op 0, Display.update), then taken one at a time as the engine handles each
+ * (op 1, Minecraft's while (Keyboard.next()) / (Mouse.next())), which makes it the current event a handler reads; 0
+ * from op 1 means a mod's own next() took it, and the engine does not handle it. op 2, once a frame after the events:
+ * the pointer's position, for a move event when it moved. NULL without the layer. */
+extern int (*g_forge_input_hook)(Game *g, const Event *ev, int op);
 
 struct Screen {
     const ScreenClass *cls;
@@ -61,6 +68,7 @@ struct Game {
     double tick_accum;
     int64_t ticks;
     float partial;
+    float tick_length;          /* Minecraft.getTickLength: this frame's Timer.elapsedPartialTicks (ms / 50) */
     int left_click_counter, right_click_delay_timer;
     RayHit hit;                 /* objectMouseOver */
     int fps, frame_counter;
@@ -97,16 +105,33 @@ extern Game g_game;
 
 /* screen management (Minecraft.displayGuiScreen) */
 void game_display_screen(Game *g, Screen *s);   /* NULL closes to game (or main menu when no world) */
+/* a Forge mod's screen shown over the one that is up, which with keep stays open behind it (a container screen
+ * under JEI's recipes, as vanilla's displayGuiScreen leaves the container open) until game_resume_screen puts it
+ * back or another screen replaces the mod's; game_kept_screen is that screen, NULL none */
+void game_display_screen_over(Game *g, Screen *s, int keep);
+Screen *game_kept_screen(void);
+void game_resume_screen(Game *g);
 Screen *screen_new(const ScreenClass *cls, void *data);
 
 /* worlds */
 int  game_load_world(Game *g, const char *folder_name);   /* folder under saves/ */
 int  game_script_key_held(int key);   /* a key the --script ops hold down (key / keyup), besides the keyboard's */
 int  game_script_button_held(int button);   /* a mouse button the --script ops hold down (down / up) */
+int  game_script_mouse(int *x, int *y);   /* the pointer a --script "mouse" op put (window pixels); 0: none */
 int  game_create_world(Game *g, const char *folder_name, const char *display_name, int64_t seed, int game_type, const char *generator);
 /* Full GuiCreateWorld settings (hardcore, cheats, structures, bonus chest, generator options) */
 int  game_create_world_with(Game *g, const char *folder_name, const char *display_name, const WorldSettings *ws);
 void game_leave_world(Game *g);                           /* saves & returns to main menu */
+/* Minecraft.resize: the display's size, the screen laid out again */
+void game_resize(Game *g, int width, int height);
+/* Minecraft.launchIntegratedServer from a mod: the folder's world, or a new one of ws, at the start of the next frame */
+void game_request_launch(const char *folder, const char *name, const WorldSettings *ws);
+/* Minecraft.isDemo: started with --demo (the demo world, its main menu buttons, its HUD timer) */
+int game_launch_demo(Game *g);   /* the main menu's "Play Demo World" */
+int  game_is_demo(void);
+void game_set_demo(int on);
+/* Minecraft.setIngameFocus (on: the mouse grabbed, when the window has the focus) / setIngameNotInFocus */
+void game_set_ingame_focus(Game *g, int on);
 /* Does the integrated server tick on a thread of its own (server.h)? It does by default, as vanilla's does;
  * --no-server-thread / SC_SERVER_THREAD=0 puts its tick back on the frame loop. Single player always runs through
  * the server over a loopback connection either way; this only moves the server's clock. Set before a world is
@@ -140,5 +165,8 @@ void screen_game_over_set_cause(const char *msg);   /* SPacketCombatEvent(ENTITY
 Screen *screen_loading(const char *title);
 /* LoadingScreenRenderer.setLoadingProgress (gui_menus.c): draws one loading frame; progress < 0 draws no bar */
 void gui_draw_loading_screen(Game *g, const char *title, const char *message, int progress);
+int  game_present_frame(void);   /* r4: game.c - a frame a mod drew outside the frame loop, swapped onto the window */
+/* Minecraft.loadWorld(null)'s empty loading screen, presented at once (game.c): before a world is saved and left */
+void game_draw_leaving_frame(Game *g);
 
 #endif

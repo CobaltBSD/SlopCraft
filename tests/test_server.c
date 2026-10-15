@@ -29,7 +29,7 @@
  *   clang -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -Isrc -Itools/deps/include tests/test_server.c \
  *     $(find src -name "*.o" ! -name game.o) build/tmp/game_nomain_srv.o -o build/test_server.exe \
  *     -lopengl32 -lgdi32 -luser32 -lwinmm -lws2_32 \
- *     -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm \
+ *     $(cat build/.fastlibs 2>/dev/null) -Ltools/deps/lib -lpng -lz -lvorbisfile -lvorbis -logg -lcrypto -lbcrypt -lcrypt32 -lluajit-5.1 -lm \
  *     && ./build/test_server.exe
  */
 #include "../src/server_internal.h"
@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+void crash_trace_install(void);   /* crash_trace.h, included last: windows.h's macros stay out of the tests */
 
 ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
 void player_open_sign_editor(Entity *player, int x, int y, int z);            /* glue.c */
@@ -331,6 +332,7 @@ typedef struct FakeClient {
     int set_slot_window, set_slot_slot, set_slots;
     ItemStack set_slot_item;
     ItemStack slot_of[64];        /* the last stack SPacketSetSlot put in each slot of the open window */
+    int inv_slot_id[46];          /* the item id SPacketSetSlot last put in each slot of window 0 (ContainerPlayer) */
     int closed_window, closes;
     int prop_id, prop_value, props;
     int prop_of[16];              /* the last value of each window property id */
@@ -366,6 +368,8 @@ typedef struct FakeClient {
     int game_states;
     int last_game_state_reason;
     float last_game_state_value;
+    int credits;                  /* SPacketChangeGameState(4): the End's exit portal opened the credits */
+    float credits_value;          /* 1 with the poem, 0 when the player has seen them */
     int effects;
     int last_effect_type;
     int animations;
@@ -376,6 +380,9 @@ typedef struct FakeClient {
     int sounds, last_sound_id, last_sound_category;
     double last_sound_pos[3];
     int particles, last_particle_type;
+    /* the last SPacketParticles in full: longDistance, the float position / offsets / speed, count, the arguments */
+    int pt_long, pt_count, pt_nargs, pt_args[2];
+    float pt_pos[3], pt_off[3], pt_speed;
     /* block actions, the sign editor, explosions and the death screen (server_send.c / server_players.c) */
     int block_actions, ba_x, ba_y, ba_z, ba_id, ba_param, ba_block;
     int sign_opens, sign_x, sign_y, sign_z;
@@ -392,6 +399,7 @@ typedef struct FakeClient {
     int64_t wb_l;
     int wb_i[3];
     int break_anims, break_anim_eid, break_anim_progress;   /* SPacketBlockBreakAnim */
+    int self_flags, self_flag_updates;   /* the player's own Entity flags (metadata index 0): bit 7 is isElytraFlying */
 } FakeClient;
 
 static Game g_test_game;
@@ -407,6 +415,52 @@ static void fc_send(FakeClient *fc, int id, Buf *b) {
     net_conn_send(&fc->conn, id, b->data, b->len);
     net_conn_flush(&fc->conn);
     buf_free(b);
+    /* a real socket: the next server tick must find the packet there, however busy the machine is - wait (briefly)
+     * until the server's end of this connection has bytes to read */
+    if (fc->conn.sock != NET_INVALID_SOCKET) {
+        int port = net_sock_local_port(fc->conn.sock);
+        for (int i = 0; port && i < g_server.conn_count; i++) {
+            NetConn *sc = &g_server.conns[i]->conn;
+            if (sc->sock == NET_INVALID_SOCKET || net_sock_peer_port(sc->sock) != port) continue;
+            /* everything sent so far has arrived once the server's end holds bytes and their count stops growing
+             * (a burst of packets - twelve drops - must all be there for the same tick, as on a real connection
+             * where they arrive together) */
+            double t0 = net_time();
+            int last = -1, steady = 0;
+            while (net_time() - t0 < 0.2 && steady < 3) {
+                int n = net_sock_pending(sc->sock);
+                steady = n > 0 && n == last ? steady + 1 : 0;
+                last = n;
+                net_sleep_ms(1);
+            }
+            break;
+        }
+    }
+}
+
+/* CPacketCreativeInventoryAction: PlayerControllerMP.sendSlotPacket (slot >= 0) / sendPacketDropItem (slot -1) */
+static void fc_creative(FakeClient *fc, int slot, const ItemStack *st) {
+    Buf b = {0};
+    pw_i16(&b, slot);
+    pw_slot(&b, st);
+    fc_send(fc, CP_CREATIVE_INVENTORY_ACTION, &b);
+}
+
+/* the items of one id lying in the world, counted as items rather than entities (EntityItem merges stacks) */
+static int count_items_of(World *w, int id) {
+    int n = 0;
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_ITEM && !e->isDead && e->item.id == id) n += e->item.count;
+    }
+    return n;
+}
+
+static void kill_items_of(World *w, int id) {
+    for (int i = 0; i < world_entity_count(w); i++) {
+        Entity *e = world_entity_at(w, i);
+        if (e->kind == ENT_ITEM && !e->isDead && e->item.id == id) entity_set_dead(e);
+    }
 }
 
 static void fc_read_play(FakeClient *fc, int id, PRead *r) {
@@ -441,8 +495,11 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->join_dim = pr_i32(r);
         break;
     case SP_CHUNK_DATA: {
-        int cx = pr_i32(r), cz = pr_i32(r);
-        if (fc->chunk_count < 512) { fc->chunks[fc->chunk_count][0] = cx; fc->chunks[fc->chunk_count][1] = cz; fc->chunk_count++; }
+        int cx = pr_i32(r), cz = pr_i32(r), seen = 0;
+        /* a second full chunk replaces the first, as on a real client: the server sends one again once its light
+         * is populated (server_chunks.c, the unlit list), and that is the same chunk, not a new one */
+        for (int k = 0; k < fc->chunk_count && !seen; k++) seen = fc->chunks[k][0] == cx && fc->chunks[k][1] == cz;
+        if (!seen && fc->chunk_count < 512) { fc->chunks[fc->chunk_count][0] = cx; fc->chunks[fc->chunk_count][1] = cz; fc->chunk_count++; }
         break;
     }
     case SP_UNLOAD_CHUNK: fc->unloaded++; break;
@@ -513,7 +570,18 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
     case SP_ENTITY_LOOK_MOVE: pr_varint(r); fc->last_move_dx = pr_i16(r); fc->look_moves++; break;
     case SP_ENTITY_TELEPORT: fc->teleports++; break;
     case SP_ENTITY_HEAD_LOOK: fc->head_looks++; break;
-    case SP_ENTITY_METADATA: fc->metadata_updates++; break;
+    case SP_ENTITY_METADATA: {
+        fc->metadata_updates++;
+        /* the entries go out in index order, so the flags byte (index 0, serializer 0) leads when it changed */
+        PRead q = *r;
+        int eid = pr_varint(&q);
+        int index = pr_u8(&q);
+        if (!q.err && eid == fc->join_eid && index == 0 && pr_varint(&q) == 0) {
+            int flags = pr_u8(&q);
+            if (!q.err) { fc->self_flags = flags; fc->self_flag_updates++; }
+        }
+        break;
+    }
     case SP_ENTITY_VELOCITY: fc->velocities++; break;
     case SP_ENTITY_PROPERTIES: fc->properties++; break;
     case SP_ENTITY_EQUIPMENT: fc->equipment++; break;
@@ -551,6 +619,8 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
             stack_free(&fc->slot_of[fc->set_slot_slot]);
             fc->slot_of[fc->set_slot_slot] = stack_copy(&fc->set_slot_item);
         }
+        if (fc->set_slot_window == 0 && fc->set_slot_slot >= 0 && fc->set_slot_slot < 46)
+            fc->inv_slot_id[fc->set_slot_slot] = stack_empty(&fc->set_slot_item) ? 0 : fc->set_slot_item.id;
         fc->set_slots++;
         break;
     }
@@ -637,6 +707,7 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->last_game_state_reason = pr_u8(r);
         fc->last_game_state_value = pr_f32(r);
         fc->game_states++;
+        if (fc->last_game_state_reason == 4) { fc->credits++; fc->credits_value = fc->last_game_state_value; }
         break;
     case SP_EFFECT:
         fc->last_effect_type = pr_i32(r);
@@ -659,7 +730,19 @@ static void fc_read_play(FakeClient *fc, int id, PRead *r) {
         fc->sounds++;
         break;
     }
-    case SP_PARTICLES: fc->last_particle_type = pr_i32(r); fc->particles++; break;
+    case SP_PARTICLES:
+        fc->last_particle_type = pr_i32(r);
+        fc->pt_long = pr_bool(r);
+        for (int k = 0; k < 3; k++) fc->pt_pos[k] = pr_f32(r);
+        for (int k = 0; k < 3; k++) fc->pt_off[k] = pr_f32(r);
+        fc->pt_speed = pr_f32(r);
+        fc->pt_count = pr_i32(r);
+        /* EnumParticleTypes.getArgumentCount: ITEM_CRACK (36) two, BLOCK_CRACK / BLOCK_DUST / FALLING_DUST one */
+        fc->pt_nargs = fc->last_particle_type == 36 ? 2 : (fc->last_particle_type == 37 || fc->last_particle_type == 38 ||
+                                                            fc->last_particle_type == 46) ? 1 : 0;
+        for (int k = 0; k < fc->pt_nargs; k++) fc->pt_args[k] = pr_varint(r);
+        fc->particles++;
+        break;
     case SP_BLOCK_ACTION:
         pr_position(r, &fc->ba_x, &fc->ba_y, &fc->ba_z);
         fc->ba_id = pr_u8(r);
@@ -911,6 +994,9 @@ static void fc_pump(FakeClient *fc, int ticks) {
             }
         }
         net_conn_flush(&fc->conn);
+        /* the fake client's packets travel over a real loopback socket: give them the time to arrive before the
+         * next server tick, which otherwise runs at once and may tick past a packet the client has just sent */
+        net_sleep_ms(1);
     }
 }
 
@@ -925,6 +1011,22 @@ static void fc_pump(FakeClient *fc, int ticks) {
 static void fc_wait(FakeClient *fc, const int *counter, int want, int ticks) {
     for (int waited = 0; *counter < want && waited < 400; waited++) fc_pump(fc, 1);
     fc_pump(fc, ticks);
+}
+
+/* fc_barrier: pump until the server has handled everything fc sent so far. A packet the server refuses leaves
+ * nothing to wait for, and over the real socket one sent before a single pump is not always read in that tick (the
+ * connection's reader thread queues it when it arrives): it is then handled in a later one, under whatever state
+ * the test has set up since. So two CPacketHeldItemChanges follow it - to the next hotbar slot and back, each
+ * waited for - and the server handles a connection's packets in order. */
+static void fc_barrier(FakeClient *fc, const Player *p) {
+    int home = p->current_item;
+    for (int pass = 0; pass < 2; pass++) {
+        int slot = pass ? home : (home + 1) % 9;
+        Buf b = {0};
+        pw_i16(&b, slot);
+        fc_send(fc, CP_HELD_ITEM_CHANGE, &b);
+        for (int k = 0; k < 400 && p->current_item != slot; k++) fc_pump(fc, 1);
+    }
 }
 
 static int fc_saw(const FakeClient *fc, int id) {
@@ -1278,6 +1380,56 @@ static void test_play(int local) {
     CHECK(fc.last_block_state == (1 << 4), "the state id is id << 4 | meta");
     fc.watch_block = 0;
 
+    /* ============================================================ particles
+     * ServerWorldEventHandler.spawnParticle is empty: a WorldServer's World.spawnParticle sends nothing at all (each
+     * client spawns those particles from its own world). WorldServer.spawnParticle(type, x, y, z, count, dx, dy, dz,
+     * speed, args) sends one SPacketParticles, floats and count as given, to each player of the world whose
+     * getPosition() - BlockPos(posX, posY + 0.5, posZ) - is within distanceSq 1024 of the point. */
+    {
+        Entity *pe = &sp->p->e;
+        double bxp = (double)floor_i(pe->posX), byp = (double)floor_i(pe->posY + 0.5), bzp = (double)floor_i(pe->posZ);
+        fc_pump(&fc, 2);
+        fc.particles = 0;
+        world_spawn_particle(w, PT_FLAME, pe->posX, pe->posY + 1.0, pe->posZ, 0.0, 0.0, 0.0, 0);
+        world_spawn_particle(w, PT_HEART | PT_FLAG_LONG_DISTANCE, pe->posX, pe->posY + 1.0, pe->posZ, 0.1, 0.0, 0.1, 0);
+        fc_pump(&fc, 3);
+        CHECK(fc.particles == 0, "particles: a server world's World.spawnParticle sends nothing");
+
+        fc.particles = 0;
+        world_server_particles(w, PT_DAMAGE_INDICATOR, pe->posX + 0.25, pe->posY + 0.9, pe->posZ - 0.75, 7, 0.1, 0.0, 0.1, 0.2, 0);
+        fc_wait(&fc, &fc.particles, 1, 2);
+        CHECK(fc.particles == 1, "particles: WorldServer.spawnParticle sends one SPacketParticles");
+        CHECK(fc.last_particle_type == PT_DAMAGE_INDICATOR && !fc.pt_long && fc.pt_count == 7 && fc.pt_nargs == 0,
+              "particles: type, longDistance false and the count, unexpanded");
+        CHECK(fc.pt_pos[0] == (float)(pe->posX + 0.25) && fc.pt_pos[1] == (float)(pe->posY + 0.9) && fc.pt_pos[2] == (float)(pe->posZ - 0.75),
+              "particles: the position as floats");
+        CHECK(fc.pt_off[0] == 0.1f && fc.pt_off[1] == 0.0f && fc.pt_off[2] == 0.1f && fc.pt_speed == 0.2f,
+              "particles: the offsets and the speed as floats");
+
+        /* ITEM_CRACK's two arguments (item id, metadata), BLOCK_DUST's one (the state id) */
+        fc.particles = 0;
+        world_server_particles(w, PT_ITEM_CRACK, pe->posX, pe->posY, pe->posZ, 0, 0.5, 0.25, 0.5, 1.0, 373 | (8197 << 16));
+        fc_wait(&fc, &fc.particles, 1, 2);
+        CHECK(fc.particles == 1 && fc.last_particle_type == PT_ITEM_CRACK && fc.pt_count == 0 && fc.pt_nargs == 2 &&
+              fc.pt_args[0] == 373 && fc.pt_args[1] == 8197, "particles: ITEM_CRACK carries the item id and the metadata");
+        fc.particles = 0;
+        world_server_particles(w, PT_BLOCK_DUST, pe->posX, pe->posY, pe->posZ, 30, 0.0, 0.0, 0.0, (double)0.15f, 2 | (1 << 12));
+        fc_wait(&fc, &fc.particles, 1, 2);
+        CHECK(fc.particles == 1 && fc.last_particle_type == PT_BLOCK_DUST && fc.pt_count == 30 && fc.pt_nargs == 1 &&
+              fc.pt_args[0] == (2 | (1 << 12)) && fc.pt_speed == 0.15f, "particles: BLOCK_DUST carries the state id");
+
+        /* the reach: from the block position, distanceSq <= 1024 - 32 blocks exactly still gets it, a hair more not */
+        fc.particles = 0;
+        world_server_particles(w, PT_CRIT, bxp + 32.0, byp, bzp, 1, 0.0, 0.0, 0.0, 0.0, 0);
+        fc_wait(&fc, &fc.particles, 1, 2);
+        CHECK(fc.particles == 1, "particles: 32 blocks from the player's block position is in reach");
+        fc.particles = 0;
+        world_server_particles(w, PT_CRIT, bxp + 32.01, byp, bzp, 1, 0.0, 0.0, 0.0, 0.0, 0);
+        world_server_particles(w, PT_CRIT, bxp, byp - 40.0, bzp, 1, 0.0, 0.0, 0.0, 0.0, 0);
+        fc_pump(&fc, 3);
+        CHECK(fc.particles == 0, "particles: further than 32 blocks gets nothing");
+    }
+
     /* ============================================================ survival digging (PlayerInteractionManager)
      * The stone under the player's feet, dug by hand: 1 / 1.5 / 100 of the block per tick, 150 ticks in all. The
      * host is the other player: it is told how far the digging has got with SPacketBlockBreakAnim (breaker = the
@@ -1599,6 +1751,218 @@ static void test_play(int local) {
     CHECK(sv_window_id(sp) == 0, "the window closed: window 0 (the inventory) is current again");
     CHECK(sp->window == NULL, "the server dropped the container");
 
+    /* ---- a pickup reaches the client in the tick it happens: EntityPlayerMP.onUpdate's detectAndSendChanges runs
+     * after the world's entities, the pickups among them. When it ran before the worlds, a click that arrived
+     * before the next tick got there first and its isChangingQuantityOnly pass recorded the picked-up stack as
+     * sent: the client never heard of it, and used what it thought was in that slot while the server used the
+     * pickup (an Eye of Ender that would not go into a frame, a placed block that vanished). ---- */
+    {
+        Player *pp = sp->p;
+        int j = -1, other = -1;
+        for (int i = 0; i < 36; i++) {
+            if (!stack_empty(&pp->main[i]) && pp->main[i].id == 38) { stack_free(&pp->main[i]); memset(&pp->main[i], 0, sizeof pp->main[i]); }
+        }
+        for (int i = 0; i < 36; i++) if (stack_empty(&pp->main[i])) { if (j < 0) j = i; else if (other < 0) other = i; }
+        CHECK(j >= 0 && other >= 0 && stack_empty(&pp->cursor), "two empty inventory slots and an empty cursor");
+        fc_pump(&fc, 2);                              /* the emptied slots reach the client first */
+        int cslot = j < 9 ? 36 + j : j, cother = other < 9 ? 36 + other : other;
+        int host_mode = host->p->game_type;
+        host->p->game_type = 3;                       /* a spectator picks nothing up: only the served player may */
+        Entity *fl = entity_spawn_item(w, pp->e.posX, pp->e.posY, pp->e.posZ, stack_make(38, 1, 0));
+        CHECK(fl != NULL, "a red flower item next to the player");
+        if (fl) fl->pickupDelay = 0;
+        fc.inv_slot_id[cslot] = -1;
+        tick_server(1);                               /* picked up in this tick's entity update */
+        CHECK(j >= 0 && pp->main[j].id == 38, "the server player picked the flower up into the first empty slot");
+        ItemStack none = stack_make(0, 0, 0);
+        fc.tx_count = 0;
+        fc_click(&fc, 0, cother, 0, 0, 90, &none);    /* PICKUP on an empty slot, before the client has read a thing */
+        fc_wait(&fc, &fc.tx_count, 1, 4);
+        CHECK(fc.tx_count == 1 && fc.tx_accepted == 1, "the click on the inventory was accepted");
+        CHECK(fc.inv_slot_id[cslot] == 38, "the client was sent the picked-up flower's slot (SPacketSetSlot, window 0)");
+        host->p->game_type = host_mode;
+
+        /* ---- closing the inventory: ContainerPlayer.onContainerClosed puts the 2x2 grid back
+         * (clearContainer) and Container.onContainerClosed drops the cursor stack - which the client does too,
+         * so a server that kept them had items the client no longer showed ---- */
+        ItemStack flower = stack_make(38, 1, 0);
+        fc_click(&fc, 0, cslot, 0, 0, 91, &flower);   /* the flower onto the cursor */
+        fc_click(&fc, 0, 1, 0, 0, 92, &none);         /* into the crafting grid's first slot */
+        fc_pump(&fc, 2);
+        CHECK(j >= 0 && stack_empty(&pp->main[j]) && stack_empty(&pp->cursor), "the flower left the inventory for the grid");
+        Buf ic = {0};
+        pw_u8(&ic, 0);
+        fc_send(&fc, CP_CLOSE_WINDOW, &ic);           /* CPacketCloseWindow(0): GuiInventory closed */
+        fc_pump(&fc, 2);
+        int back = -1;
+        for (int i = 0; i < 36; i++) if (!stack_empty(&pp->main[i]) && pp->main[i].id == 38) back = i;
+        CHECK(back >= 0, "closing the inventory put the crafting grid's flower back into the inventory");
+        fc_click(&fc, 0, back < 9 ? 36 + back : back, 0, 0, 93, &flower);   /* onto the cursor again */
+        fc_pump(&fc, 2);
+        CHECK(pp->cursor.id == 38, "the flower is on the server player's cursor");
+        Buf ic2 = {0};
+        pw_u8(&ic2, 0);
+        fc_send(&fc, CP_CLOSE_WINDOW, &ic2);
+        fc_pump(&fc, 2);   /* two, as for the other closes: one tick can end before the packet is read (the
+                            * dropped stack has a 40-tick pickup delay, so it is not picked up again meanwhile) */
+        CHECK(stack_empty(&pp->cursor), "closing the inventory dropped the cursor stack");
+        stack_free(&flower);
+        int dropped = 0;   /* the dropped flower goes, or the player would pick it up again in the checks below */
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 38) { entity_set_dead(e); dropped++; }
+        }
+        CHECK(dropped == 1, "the cursor's flower was dropped as an item entity");
+        fc_pump(&fc, 2);
+
+        /* ---- the 2x2 grid's result: ContainerPlayer.slotChangedCraftingGrid sends it as SPacketSetSlot every time the
+         * grid changes - the client works none out itself - so a second batch the same as the first, after the
+         * client's click took one, comes again ---- */
+        int a = -1, b = -1;
+        for (int i = 9; i < 36; i++) if (stack_empty(&pp->main[i])) { if (a < 0) a = i; else if (b < 0) b = i; }
+        CHECK(a >= 0 && b >= 0, "two empty main inventory slots for the stone");
+        if (a >= 0 && b >= 0) {
+            int stone_before = 0;   /* the player has stone of its own from the checks above */
+            for (int i = 0; i < 36; i++) if (pp->main[i].id == 1) stone_before += pp->main[i].count;
+            pp->main[a] = stack_make(1, 2, 0);
+            pp->main[b] = stack_make(1, 2, 0);
+            fc_pump(&fc, 2);
+            ItemStack two = stack_make(1, 2, 0), plate = stack_make(70, 1, 0);
+            fc.inv_slot_id[0] = -1;
+            fc_click(&fc, 0, a, 0, 0, 100, &two);       /* two stone onto the cursor */
+            fc_click(&fc, 0, 1, 0, 0, 101, &none);      /* into the grid's top left */
+            fc_click(&fc, 0, b, 0, 0, 102, &two);
+            fc_click(&fc, 0, 2, 0, 0, 103, &none);      /* and its top right */
+            fc_pump(&fc, 2);
+            CHECK(fc.inv_slot_id[0] == 70, "the grid's result (a stone pressure plate) came as SPacketSetSlot(0, 0)");
+            fc.inv_slot_id[0] = -1;
+            fc_click(&fc, 0, 0, 0, 0, 104, &plate);    /* the result taken onto the cursor */
+            fc_pump(&fc, 2);
+            CHECK(pp->cursor.id == 70 && pp->cursor.count == 1, "the server crafted a pressure plate onto the cursor");
+            CHECK(fc.inv_slot_id[0] == 70, "the same result for the grid's second batch was sent again");
+            fc_click(&fc, 0, a, 0, 0, 105, &none);      /* the plate into the emptied slot */
+            Buf ic3 = {0};
+            pw_u8(&ic3, 0);
+            fc_send(&fc, CP_CLOSE_WINDOW, &ic3);        /* the grid's stone goes back */
+            fc_pump(&fc, 2);
+            int stone_back = 0;
+            for (int i = 0; i < 36; i++) if (pp->main[i].id == 1) stone_back += pp->main[i].count;
+            CHECK(stone_back == stone_before + 2 && pp->main[a].id == 70, "closing returned the two stone left in the grid");
+            stack_free(&pp->main[a]);
+            memset(&pp->main[a], 0, sizeof pp->main[a]);
+            for (int i = 35, left = 2; i >= 0 && left > 0; i--)   /* the two returned stone go again */
+                while (pp->main[i].id == 1 && pp->main[i].count > 0 && left > 0) { pp->main[i].count--; left--; }
+            for (int i = 0; i < 36; i++) if (pp->main[i].count <= 0) { stack_free(&pp->main[i]); memset(&pp->main[i], 0, sizeof pp->main[i]); }
+            fc_pump(&fc, 2);
+            stack_free(&two);
+            stack_free(&plate);
+        }
+    }
+
+    /* ============================================================ the creative inventory: CPacketCreativeInventoryAction
+     * (NetHandlerPlayServer.processCreativeInventoryAction). GuiContainerCreative tells the server of every hotbar
+     * change with it - a drag by its end event, which sends the whole hotbar - and drops with slot -1. A stack the
+     * client showed in its hotbar but never sent was a block that vanished when placed (the server had nothing in
+     * that hand), and a drop that the client also spawned was two items of which one could not be picked up. */
+    {
+        Player *pp = sp->p;
+        CHECK(pp->game_type == 1, "creative: the served player is in creative mode");
+        int hot = pp->current_item;
+        int hslot = 36 + hot;
+        ItemStack none = stack_make(0, 0, 0);
+        for (int i = 0; i < 9; i++) fc_creative(&fc, 36 + i, &none);
+        fc_pump(&fc, 2);
+        ItemStack furnace = stack_make(61, 1, 0);
+        fc_creative(&fc, hslot, &furnace);
+        fc.inv_slot_id[hslot] = -1;
+        fc_pump(&fc, 2);
+        CHECK(pp->main[hot].id == 61 && pp->main[hot].count == 1, "creative: the slot packet put the furnace in the held hotbar slot");
+        CHECK(fc.inv_slot_id[hslot] == 61, "creative: detectAndSendChanges echoed it (putStackInSlot leaves inventoryItemStacks behind)");
+
+        /* the drag's packets in the order the creative screen sends them: each slot the drag passes over with its
+         * old contents (empty), then the end event's nine hotbar slots with the item in */
+        int other = (hot + 1) % 9;
+        fc_creative(&fc, 36 + other, &none);
+        for (int i = 0; i < 9; i++) fc_creative(&fc, 36 + i, i == hot || i == other ? &furnace : &none);
+        fc_pump(&fc, 2);
+        CHECK(pp->main[other].id == 61 && pp->main[hot].id == 61, "creative: the drag's end event filled the dragged-to slot");
+
+        /* PacketBuffer.readItemStack: an unregistered id is ItemStack.EMPTY, which clears the slot; a count over 64
+         * is refused and leaves it alone */
+        ItemStack bogus = stack_make(31999, 1, 0);
+        fc_creative(&fc, 36 + other, &bogus);
+        fc_pump(&fc, 2);
+        CHECK(stack_empty(&pp->main[other]), "creative: an unknown item id reads as an empty stack and clears the slot");
+        ItemStack big = stack_make(1, 65, 0);
+        fc_creative(&fc, hslot, &big);
+        fc_pump(&fc, 2);
+        CHECK(pp->main[hot].id == 61, "creative: a stack of 65 is refused");
+        stack_free(&big);
+        stack_free(&bogus);
+
+        /* the furnace given that way is the one in the server player's hand: placing it works, and keeps it */
+        int px = cx, pz = cz - 2;
+        int py = world_get_height(w, px, pz);
+        world_set_state(w, px, py, pz, BS_AIR, 3);
+        Buf pu = {0};
+        pw_position(&pu, px, py - 1, pz);
+        pw_varint(&pu, 1);               /* face up */
+        pw_varint(&pu, 0);               /* main hand */
+        pw_f32(&pu, 0.5f); pw_f32(&pu, 1.0f); pw_f32(&pu, 0.5f);
+        fc_send(&fc, CP_TRY_USE_ITEM_ON_BLOCK, &pu);
+        fc_pump(&fc, 3);
+        CHECK(BS_ID(world_get_state(w, px, py, pz)) == 61, "creative: the furnace given through the creative inventory was placed");
+        CHECK(pp->main[hot].id == 61 && pp->main[hot].count == 1, "creative: placing it in creative mode kept the stack");
+        world_set_state(w, px, py, pz, BS_AIR, 3);
+
+        /* a drop is one item entity, of the creative despawn age (EntityItem.setAgeToCreativeDespawnTime) */
+        fc_pump(&fc, 30);                /* itemDropThreshold back to 0 */
+        kill_items_of(w, 4);
+        int before = count_items_of(w, 4);
+        ItemStack cobble = stack_make(4, 1, 0);
+        fc_creative(&fc, -1, &cobble);
+        fc_pump(&fc, 2);
+        CHECK(count_items_of(w, 4) == before + 1, "creative: a drop (slot -1) is exactly one item");
+        Entity *dropped = NULL;
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *e = world_entity_at(w, i);
+            if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 4) dropped = e;
+        }
+        CHECK(dropped && dropped->age >= 4800 && dropped->age < 4900, "creative: the dropped item starts at age 4800");
+        CHECK(dropped && dropped->item_thrower && !strcmp(dropped->item_thrower, sp->name), "creative: the drop names its thrower");
+        kill_items_of(w, 4);
+        fc_pump(&fc, 30);
+        /* itemDropThreshold: twenty a drop, one back a tick, none past 200 - ten drops in one go */
+        for (int i = 0; i < 12; i++) fc_creative(&fc, -1, &cobble);
+        fc_pump(&fc, 2);
+        if (count_items_of(w, 4) != 10) fprintf(stderr, "  twelve creative drops left %d items\n", count_items_of(w, 4));
+        CHECK(count_items_of(w, 4) == 10, "creative: twelve drops at once make ten items (itemDropThreshold)");
+        kill_items_of(w, 4);
+        stack_free(&cobble);
+
+        /* a Ctrl+pick-block chest: the BlockEntityTag with x, y, z is replaced by the server's own tile entity,
+         * items and all (the client never had them) */
+        ItemStack picked = stack_make(54, 1, 0);
+        picked.tag = nbt_new(TAG_COMPOUND, "tag");
+        Nbt *bet = nbt_add(picked.tag, nbt_new(TAG_COMPOUND, "BlockEntityTag"));
+        nbt_set_string(bet, "id", "minecraft:chest");
+        nbt_set_int(bet, TAG_INT, "x", cx);
+        nbt_set_int(bet, TAG_INT, "y", cy);
+        nbt_set_int(bet, TAG_INT, "z", cz);
+        Nbt *items = nbt_add(bet, nbt_new(TAG_LIST, "Items"));
+        items->list_type = TAG_COMPOUND;
+        fc_creative(&fc, 36 + other, &picked);
+        fc_pump(&fc, 2);
+        const Nbt *got = pp->main[other].tag ? nbt_get(pp->main[other].tag, "BlockEntityTag") : NULL;
+        const Nbt *got_items = got ? nbt_get(got, "Items") : NULL;
+        CHECK(pp->main[other].id == 54 && got && !nbt_get(got, "x") && got_items && got_items->count > 0,
+              "creative: a picked chest's BlockEntityTag is the server's tile entity, with its items and without x/y/z");
+        stack_free(&picked);
+        for (int i = 0; i < 9; i++) fc_creative(&fc, 36 + i, &none);
+        fc_pump(&fc, 2);
+        stack_free(&furnace);
+    }
+
     /* ============================================================ the enchanting table, anvil, beacon,
      * villager trading and the horse inventory (server_window.c's second slice) */
     {
@@ -1795,6 +2159,21 @@ static void test_play(int local) {
         CHECK(bt2 && (int)nbt_int(bt2, "Secondary", 0) == 10, "MC|Beacon wrote Secondary too");
         CHECK(fc.prop_of[1] == 1, "the beacon window reported the new primary effect");
         CHECK(stack_empty(&fc.slot_of[0]), "the payment was taken");
+        /* [items] /replaceitem on the beacon writes TileEntityBeacon.payment, which the open ContainerBeacon's slot is:
+         * its detectAndSendChanges sends the new stack */
+        g_server.commands_allowed_for_all = 1;
+        sv_update_permission_level(sp);
+        {
+            char cmd[128];
+            snprintf(cmd, sizeof cmd, "/replaceitem block %d %d %d slot.container.0 gold_ingot 3", bx2, by2, bz2);
+            Buf rc = {0};
+            pw_string(&rc, cmd);
+            fc_send(&fc, CP_CHAT, &rc);
+        }
+        fc_pump(&fc, 4);
+        g_server.commands_allowed_for_all = 0;
+        sv_update_permission_level(sp);
+        CHECK(fc.slot_of[0].id == 266 && fc.slot_of[0].count == 3, "/replaceitem's payment reached the open beacon window");
         Buf bc = {0};
         pw_u8(&bc, bwin);
         fc_send(&fc, CP_CLOSE_WINDOW, &bc);
@@ -2163,9 +2542,9 @@ static void test_play(int local) {
     /* ============================================================ statistics, advancements, the recipe book and
      * the scoreboard (server_progress.c) */
     {
-        /* ---- the join sequence carried the first sync of all three ---- */
-        CHECK(fc.adv_sync_seen, "SPacketAdvancementInfo with firstSync arrived on join");
-        CHECK(fc.adv_sync_added > 10, "it carried the advancement definitions");
+        /* ---- the join sequence: SPacketRecipeBook INIT. The advancements wait for the player's first flushDirty,
+         * which sends nothing at all to a player that can see none of them yet (PlayerAdvancements.visible) ---- */
+        CHECK(!fc.adv_sync_seen, "no SPacketAdvancementInfo for a new player with nothing visible");
         CHECK(fc.recipe_init_seen, "SPacketRecipeBook INIT arrived on join");
 
         /* ---- statistics: the per-player table is the server's, not the local client's ---- */
@@ -2233,7 +2612,8 @@ static void test_play(int local) {
             fc_pump(&fc, 6);
             CHECK(adv_player_is_done(sp->p, root), "the inventory trigger granted it to the served player");
             CHECK(!adv_is_done(root), "the local client's progress was left alone");
-            CHECK(fc.adv_packets >= 1 && !fc.adv_first_sync, "a progress-only SPacketAdvancementInfo went out");
+            CHECK(fc.adv_packets >= 1 && !fc.adv_first_sync, "an SPacketAdvancementInfo without firstSync went out");
+            CHECK(fc.adv_added >= 2, "carrying the definitions of story/root and of the children it made visible");
             CHECK(fc.adv_saw_root, "one of them was story/root, with its criterion obtained");
             CHECK(fc.adv_saw_chat, "the completion was announced to the player list");
             /* the progress file is the player's own */
@@ -2248,6 +2628,18 @@ static void test_play(int local) {
             CHECK(txt && strstr(txt, "story/root") != NULL, "it carries the advancement just earned");
             CHECK(txt && strstr(txt, "\"done\": true") != NULL, "with done: true, read off this player's own progress");
             free(txt);
+            /* ---- /reload: saveAllPlayerData, AdvancementManager.reload, then every PlayerAdvancements.reload -
+             * its file read back against the new list, and a firstSync with everything visible again ---- */
+            fc.adv_sync_seen = 0;
+            fc.adv_sync_added = 0;
+            fc.adv_saw_root = 0;
+            w->read_only = 0;
+            sv_console_command("reload");
+            fc_pump(&fc, 4);
+            w->read_only = 1;
+            root = adv_get("minecraft:story/root");    /* the list was made again */
+            CHECK(root && adv_player_is_done(sp->p, root), "/reload read the player's progress back");
+            CHECK(fc.adv_sync_seen && fc.adv_sync_added >= 2 && fc.adv_saw_root, "and sent it all again as a firstSync");
         }
 
         /* ---- the recipe book: unlocking one sends SPacketRecipeBook ADD ---- */
@@ -2366,6 +2758,131 @@ static void test_play(int local) {
         CHECK(sp->p->e.fallDistance == 0.0f, "and reset the fall distance");
         sp->p->e.health = 20.0f;
         sv_player_set_game_type(sp, 1);
+    }
+    {
+        /* ---- elytra: CPacketEntityAction START_FALL_FLYING (NetHandlerPlayServer.processEntityAction) starts a
+         * glide only in the air, falling, with a usable elytra in the chest slot; the flag (Entity flags bit 7)
+         * reaches the player's own client through its metadata, and while it is on processPlayer's speed check
+         * allows 300 instead of 100 ----
+         * the player is on the ground where the fall above landed it */
+        sv_player_set_game_type(sp, 0);
+        Player *pp = sp->p;
+        double fx = pp->e.posX, fz = pp->e.posZ;
+        int ground = world_get_height(w, (int)floor(fx), (int)floor(fz));
+        ItemStack old_chest = pp->armor[2];
+        memset(&pp->armor[2], 0, sizeof pp->armor[2]);
+        const Item *ely = item_by_id(443);
+        int ely_max = ely ? ely->max_damage : 0;
+        Buf ef = {0};
+        pw_varint(&ef, pp->e.id);
+        pw_varint(&ef, EA_START_FALL_FLYING);
+        pw_varint(&ef, 0);
+        Buf efc = {0};
+        pw_bytes(&efc, ef.data, ef.len);       /* the packet is sent several times: fc_send frees what it sends */
+        pp->armor[2] = stack_make(443, 1, 0);
+        CHECK(pp->e.onGround, "elytra: the player stands on the ground");
+        fc_send(&fc, CP_ENTITY_ACTION, &ef);
+        fc_pump(&fc, 2);
+        /* each refused START_FALL_FLYING has to have been handled before the test changes what it would see: one
+         * the socket delivered a tick late found the next setup instead - e2 the good elytra, which started the
+         * glide that e3 then ended (the else branch), and the elytra checks below failed now and then */
+        fc_barrier(&fc, pp);
+        CHECK(!entity_is_elytra_flying(&pp->e), "elytra: START_FALL_FLYING on the ground is refused");
+        /* up into the air and falling: the server's own motion (EntityPlayerMP's travel) is what motionY < 0 reads */
+        sv_set_player_location(sp, fx, (double)ground + 40.0, fz, 0.0f, 0.0f, 0);
+        fc_pump(&fc, 2);
+        Buf ct = {0};
+        pw_varint(&ct, fc.teleport_id);
+        fc_send(&fc, CP_CONFIRM_TELEPORT, &ct);
+        fc_pump(&fc, 2);
+        double y = (double)ground + 40.0;
+        for (int step = 0; step < 3; step++) {
+            y -= 0.5;
+            Buf mv = {0};
+            pw_f64(&mv, fx); pw_f64(&mv, y); pw_f64(&mv, fz); pw_bool(&mv, 0);
+            fc_send(&fc, CP_PLAYER_POSITION, &mv);
+            fc_pump(&fc, 1);
+        }
+        CHECK(!pp->e.onGround && pp->e.motionY < 0.0, "elytra: the server sees the player falling");
+        /* without an elytra, and with a broken one (ItemElytra.isUsable: damage < max - 1), nothing happens */
+        stack_free(&pp->armor[2]);
+        memset(&pp->armor[2], 0, sizeof pp->armor[2]);
+        Buf e1 = {0};
+        pw_bytes(&e1, efc.data, efc.len);
+        fc_send(&fc, CP_ENTITY_ACTION, &e1);
+        fc_pump(&fc, 1);
+        fc_barrier(&fc, pp);
+        CHECK(!entity_is_elytra_flying(&pp->e), "elytra: no glide without an elytra on");
+        pp->armor[2] = stack_make(443, 1, ely_max - 1);
+        Buf e2 = {0};
+        pw_bytes(&e2, efc.data, efc.len);
+        fc_send(&fc, CP_ENTITY_ACTION, &e2);
+        fc_pump(&fc, 1);
+        fc_barrier(&fc, pp);
+        CHECK(ely_max > 0 && !entity_is_elytra_flying(&pp->e), "elytra: no glide on a broken elytra");
+        stack_free(&pp->armor[2]);
+        pp->armor[2] = stack_make(443, 1, 0);
+        fc.self_flags = 0;
+        Buf e3 = {0};
+        pw_bytes(&e3, efc.data, efc.len);
+        fc_send(&fc, CP_ENTITY_ACTION, &e3);
+        for (int k = 0; k < 50 && !(fc.self_flags & 0x80); k++) fc_pump(&fc, 1);
+        fc_pump(&fc, 1);
+        CHECK(entity_is_elytra_flying(&pp->e), "elytra: START_FALL_FLYING while falling with an elytra starts the glide");
+        CHECK(fc.self_flags & 0x80, "elytra: the flag reached the player's own client");
+        /* gliding speeds: 15 blocks a packet (225 > 100, < 300) passes the speed check while the flag is on */
+        double gx = fx;
+        for (int step = 0; step < 2; step++) {
+            gx += 15.0;
+            y -= 1.0;
+            Buf mv = {0};
+            pw_f64(&mv, gx); pw_f64(&mv, y); pw_f64(&mv, fz); pw_bool(&mv, 0);
+            fc_send(&fc, CP_PLAYER_POSITION, &mv);
+            /* one packet a tick, as a client sends them: over a socket two sent a pump apart can land in one tick,
+             * and then the second is 30 blocks from that tick's first good position */
+            for (int k = 0; k < 50 && fabs(pp->e.posX - gx) > 1.0e-6 && !sp->has_target; k++) fc_pump(&fc, 1);
+            fc_pump(&fc, 1);
+        }
+        CHECK(fabs(pp->e.posX - gx) < 1.0e-6 && !sp->has_target, "elytra: a glide of 15 blocks a tick is not \"moved too quickly\"");
+        CHECK(entity_is_elytra_flying(&pp->e), "elytra: and the glide goes on");
+        /* updateElytra wears it out by 1 every 20 ticks of flight */
+        fc_pump(&fc, 22);
+        CHECK(entity_is_elytra_flying(&pp->e) && pp->armor[2].damage >= 1, "elytra: a glide wears the elytra");
+        /* a second START_FALL_FLYING while gliding is the else branch: clearElytraFlying */
+        Buf e4 = {0};
+        pw_bytes(&e4, efc.data, efc.len);
+        fc_send(&fc, CP_ENTITY_ACTION, &e4);
+        for (int k = 0; k < 50 && entity_is_elytra_flying(&pp->e); k++) fc_pump(&fc, 1);
+        CHECK(!entity_is_elytra_flying(&pp->e), "elytra: START_FALL_FLYING while already gliding ends the glide");
+        /* and without the flag the same step is refused */
+        int tid = fc.teleport_id;
+        Buf mv = {0};
+        pw_f64(&mv, gx + 15.0); pw_f64(&mv, y - 1.0); pw_f64(&mv, fz); pw_bool(&mv, 0);
+        fc_send(&fc, CP_PLAYER_POSITION, &mv);
+        for (int k = 0; k < 50 && fc.teleport_id == tid; k++) fc_pump(&fc, 1);
+        fc_pump(&fc, 2);
+        CHECK(fabs(pp->e.posX - gx) < 1.0e-6 && fc.teleport_id != tid, "elytra: the same step without the glide moved too quickly");
+        CHECK(!(fc.self_flags & 0x80), "elytra: the cleared flag reached the client too");
+        /* back on the ground: landing ends a glide, and a START_FALL_FLYING there clears it */
+        sv_set_player_location(sp, fx, (double)ground, fz, 0.0f, 0.0f, 0);
+        fc_pump(&fc, 2);
+        Buf ct2 = {0};
+        pw_varint(&ct2, fc.teleport_id);
+        fc_send(&fc, CP_CONFIRM_TELEPORT, &ct2);
+        fc_pump(&fc, 1);
+        Buf land = {0};
+        pw_f64(&land, fx); pw_f64(&land, (double)ground); pw_f64(&land, fz); pw_bool(&land, 1);
+        fc_send(&fc, CP_PLAYER_POSITION, &land);
+        fc_pump(&fc, 2);
+        entity_living(&pp->e)->fall_flying = 1;
+        fc_send(&fc, CP_ENTITY_ACTION, &efc);
+        fc_pump(&fc, 2);
+        CHECK(!entity_is_elytra_flying(&pp->e), "elytra: START_FALL_FLYING on the ground clears the flag");
+        stack_free(&pp->armor[2]);
+        pp->armor[2] = old_chest;
+        pp->e.health = 20.0f;
+        sv_player_set_game_type(sp, 1);
+        fc_pump(&fc, 2);
     }
     {
         /* ---- vehicles: the client drives the boat and the server follows (CPacketVehicleMove) ---- */
@@ -2525,6 +3042,15 @@ static void test_play(int local) {
                 CHECK(fc.respawns == respawns_before + 1 && fc.respawn_dim == -1, "spectating into the Nether sent SPacketRespawn(-1)");
                 CHECK(sp->p->e.world == nether, "and the spectator is in the Nether's entity list");
                 CHECK(fabs(fc.pos[0] - pig_n->posX) < 1.0e-6 && fabs(fc.pos[2] - pig_n->posZ) < 1.0e-6, "at the pig");
+                /* done with the pig: it goes now, while the spectator still holds its chunk. Not once the spectator
+                 * has left: with nobody watching it any more, the Nether's ChunkProviderServer.tick unloads the
+                 * pig's chunk (world_unload_far_chunks - a tick or two later, depending on its 2 ms budget), the
+                 * pig is saved with it and freed (world_remove_dead_entities), and pig_n dangles. Setting isDead
+                 * through it then wrote into the freed block (every run, under AddressSanitizer), which the Windows
+                 * heap sometimes found corrupt a while later: the crash after "gen: 2 terrain generation worker(s)
+                 * for dimension -1", the last line logged before it. */
+                pig_n->isDead = 1;
+                pig_n = NULL;
                 Buf ct = {0};
                 pw_varint(&ct, fc.teleport_id);
                 fc_send(&fc, CP_CONFIRM_TELEPORT, &ct);
@@ -2540,7 +3066,6 @@ static void test_play(int local) {
                 pw_varint(&ct2, fc.teleport_id);
                 fc_send(&fc, CP_CONFIRM_TELEPORT, &ct2);
                 fc_pump(&fc, 2);
-                pig_n->isDead = 1;
             }
             sv_player_set_game_type(sp, 1);
         }
@@ -2562,6 +3087,9 @@ static void test_play(int local) {
         CHECK(fc.map_first_columns == 128 && fc.map_first_rows == 128,
               "the first packet carried the whole map (MapInfo starts dirty over 0..127)");
         CHECK(fc.map_decos >= 1, "with the player's own marker on it");
+        /* the exploration loads or generates the chunks it reaches (World.getChunk), so the map keeps changing until
+         * every column has been scanned (16 ticks of MapInfo.step); after that only decorations go out */
+        for (int k = 0; k < 80 && !(fc.map_packets > 1 && fc.map_columns == 0); k++) fc_pump(&fc, 1);
         CHECK(fc.map_packets > 1 && fc.map_columns == 0,
               "later packets carry decorations only (MapInfo.getPacket every fifth tick)");
     }
@@ -2723,6 +3251,10 @@ static void test_play(int local) {
     /* Entity.changeDimension for anything else: an item lying in the overworld's portal comes out in the Nether,
      * as a new entity with the same stack, and the overworld's copy is gone */
     if (nether) {
+        /* an item already lying where it arrives (a stack an earlier step left in the Nether) would merge with it
+         * (EntityItem.searchForOtherItemsNearby), as in vanilla: none is left there */
+        for (int i = 0; i < world_entity_count(nether); i++)
+            if (world_entity_at(nether, i)->kind == ENT_ITEM) world_entity_at(nether, i)->isDead = 1;
         ItemStack st = stack_make(264, 3, 0);
         Entity *it = entity_spawn_item(w, portal_px + 0.5, portal_py + 0.05, portal_pz + 0.5, st);
         CHECK(it != NULL, "an item dropped into the portal");
@@ -2733,7 +3265,7 @@ static void test_play(int local) {
             fc_pump(&fc, 1);
             for (int i = 0; i < world_entity_count(nether); i++) {
                 Entity *e = world_entity_at(nether, i);
-                if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 264 && e->item.count == 3) arrived = e;
+                if (e->kind == ENT_ITEM && !e->isDead && e->item.id == 264 && e->item.count >= 3) arrived = e;   /* (or merged with another stack) */
             }
         }
         CHECK(arrived != NULL, "the item travelled to the Nether (Entity.changeDimension)");
@@ -2939,6 +3471,13 @@ static void test_play(int local) {
         /* EntityPlayerMP.onUpdateEntity -> EntityPlayer.onUpdate for a served player (player_server_tick) */
         Player *sp_p = sp->p;
         Entity *pe = &sp_p->e;
+        /* the superflat world spawns slimes, and one that wanders over kills the survival player these checks need
+         * alive, as it would in vanilla: no new monster for this stretch, and none left from before */
+        commands_execute_console_in(g_server.g, w, "gamerule doMobSpawning false");
+        for (int i = 0; i < world_entity_count(w); i++) {
+            Entity *m = world_entity_at(w, i);
+            if (m->type && m->type->category == CAT_MONSTER) m->isDead = 1;
+        }
         sv_player_set_game_type(sp, 0);
         fc_pump(&fc, 2);
         pe->health = 20.0f;
@@ -3016,6 +3555,7 @@ static void test_play(int local) {
         }
         CHECK(dirt == 1, "the dead player's inventory was dropped");
         CHECK(stack_empty(player_held(sp_p)), "and is gone from the player");
+        commands_execute_console_in(g_server.g, w, "gamerule doMobSpawning true");
         Buf st2 = {0};
         pw_varint(&st2, 0);                        /* PERFORM_RESPAWN */
         fc_send(&fc, CP_CLIENT_STATUS, &st2);
@@ -3269,7 +3809,12 @@ static void test_world_border(void) {
         free(l3.boxes);
         CHECK(!p->e.outside_border, "border: the player is not outside the border");
         /* moving into the wall: entity_move stops at the block edge */
-        Entity *z = entity_summon(w, "zombie", bx + 4.5, gy + 1.0, bz + 0.5);
+        /* an adult: summoned bare, onInitialSpawn makes one zombie in twenty a baby (world.rand, seeded from the
+         * clock), half as wide, which stops 0.15 from the block and failed the check below now and then. With a
+         * tag, as CommandSummon does, there is no onInitialSpawn. */
+        Nbt *adult = nbt_parse_snbt("{IsBaby:0b}");
+        Entity *z = adult ? entity_summon_nbt(w, "zombie", bx + 4.5, gy + 1.0, bz + 0.5, adult) : NULL;
+        if (adult) nbt_free(adult);
         CHECK(z != NULL, "border: a zombie to push");
         if (z) {
             if (z->lv) z->lv->no_ai = 1;
@@ -4335,7 +4880,198 @@ static void test_chm_order(void) {
     CHECK(same, "ConcurrentHashMap iteration order matches Java 8's for 24 statistics");
 }
 
+/* ================================================================== leaving the End
+ * EntityPlayerMP.changeDimension(1) in the End - the exit portal - takes the player out of the End's world there and
+ * then (World.removeEntity): whoever was watching it is told it is gone, nothing in the End can find it, and it goes
+ * nowhere until its client has shown the credits and sent CPacketClientStatus(PERFORM_RESPAWN), which recreates it
+ * in the overworld with what it carried (PlayerList.recreatePlayerEntity(player, 0, true)). Meanwhile it is still in
+ * the player list: /kill finds it by name and does nothing (invulnerableDimensionChange), @a does not find it, and
+ * logging out saves it where it stood - so it comes back in the End, in the portal, and leaves through it again. */
+static void end_pump(FakeClient *a, FakeClient *b, int ticks) {   /* ticks the server for a, keeps b drained */
+    for (int i = 0; i < ticks; i++) { fc_pump(a, 1); fc_drain(b, 1); }
+}
+
+static void end_confirm(FakeClient *fc) {           /* CPacketConfirmTeleport for the last SPacketPlayerPosLook */
+    Buf b = {0};
+    pw_varint(&b, fc->teleport_id);
+    fc_send(fc, CP_CONFIRM_TELEPORT, &b);
+}
+
+static int end_in_list(World *w, Entity *e) {
+    for (int i = 0; i < world_entity_count(w); i++) if (world_entity_at(w, i) == e) return 1;
+    return 0;
+}
+
+static int end_diamonds(const Player *p) {
+    int n = 0;
+    for (int i = 0; i < INV_MAIN; i++) if (!stack_empty(&p->main[i]) && p->main[i].id == 264) n += p->main[i].count;
+    return n;
+}
+
+static void end_respawn(FakeClient *fc) {          /* the credits screen closing: CPacketClientStatus(PERFORM_RESPAWN) */
+    Buf st = {0};
+    pw_varint(&st, 0);
+    fc_send(fc, CP_CLIENT_STATUS, &st);
+}
+
+static void test_end_exit(void) {
+    const char *dir = "build/tmp/endexittest";
+    WorldSettings ws = {0};
+    ws.seed = 2468;
+    ws.game_type = 1;             /* creative: the dragon leaves both players alone (getNearestAttackablePlayer) */
+    ws.allow_commands = 1;
+    ws.generator = "flat";
+    ws.generator_options = "";
+    dir_delete_tree(dir);
+    memset(&g_test_game, 0, sizeof g_test_game);
+    snprintf(g_test_game.game_dir, sizeof g_test_game.game_dir, "build/tmp");
+    char err[256];
+    CHECK(server_start_split(&g_test_game, dir, "endexittest", &ws, err, sizeof err) == 0, "end exit: server_start_split");
+    if (!server_is_running()) return;
+    World *w = sv_world(0), *end = sv_world(1);
+    CHECK(w && end, "end exit: the overworld and the End are open");
+    if (!w || !end) { server_stop(); return; }
+    sv_chunkmap_set_view(w, 3);
+    sv_chunkmap_set_view(end, 3);
+    g_server.commands_allowed_for_all = 1;
+    static FakeClient lc, wc;     /* the player who leaves, and one who watches it go */
+    CHECK(fc_join_local(&wc, "Watcher"), "end exit: the watcher joined");
+    CHECK(fc_join_local(&lc, "Leaver"), "end exit: the leaver joined");
+    ServerPlayer *ls = sv_player_by_name("Leaver"), *wsp = sv_player_by_name("Watcher");
+    if (!ls || !wsp || !lc.in_play || !wc.in_play) { server_stop(); return; }
+    sv_update_permission_level(wsp);
+
+    /* both into the End, onto the obsidian platform; the watcher steps two blocks along it */
+    sv_change_dimension(wsp, 1);
+    end_pump(&wc, &lc, 2);
+    end_confirm(&wc);
+    sv_change_dimension(ls, 1);
+    end_pump(&lc, &wc, 2);
+    end_confirm(&lc);
+    end_pump(&lc, &wc, 4);
+    CHECK(ls->p->e.world == end && wsp->p->e.world == end, "end exit: both players are in the End");
+    if (ls->p->e.world != end || wsp->p->e.world != end) { server_stop(); return; }
+    int lid = ls->p->e.id;
+    double px = ls->p->e.posX, py = ls->p->e.posY, pz = ls->p->e.posZ;
+    sv_set_player_location(wsp, px + 2.0, py, pz, 0.0f, 0.0f, 0);
+    end_pump(&wc, &lc, 2);
+    end_confirm(&wc);
+    for (int i = 0; i < 400 && !sv_track_is_tracking(wsp, &ls->p->e); i++) end_pump(&wc, &lc, 1);
+    end_pump(&wc, &lc, 4);
+    CHECK(sv_track_is_tracking(wsp, &ls->p->e) && wc.spawn_player_eid == lid, "end exit: the watcher sees the leaver");
+    CHECK(sv_chunkmap_player_count(end) == 2, "end exit: both are in the End's chunk map");
+
+    /* five diamonds to carry out, and the exit portal under the leaver's feet: the collisions the server runs for its
+     * player every tick (player_server_tick) find it without a movement packet */
+    stack_free(&ls->p->main[3]);
+    ls->p->main[3] = stack_make(264, 5, 0);
+    BState portal = block_state_from_legacy(119, 0);   /* minecraft:end_portal */
+    world_set_state(end, floor_i(px), floor_i(py), floor_i(pz), portal, 2);
+    wc.destroyed_n = 0;
+    for (int i = 0; i < 100 && lc.credits == 0; i++) end_pump(&lc, &wc, 1);
+    end_pump(&lc, &wc, 2);
+    fc_drain(&wc, 1);
+    CHECK(lc.credits == 1 && lc.credits_value == 1.0f, "end exit: the portal sent SPacketChangeGameState(4, 1): the credits, with the poem");
+    CHECK(ls->queued_end_exit && ls->p->seen_credits, "end exit: queuedEndExit, seenCredits");
+    CHECK(!end_in_list(end, &ls->p->e) && world_entity_by_id(end, lid) == NULL,
+          "end exit: the leaver is out of the End's entity list at once (World.removeEntity)");
+    CHECK(ls->p->e.world == end && ls->p->e.dimension == 1, "end exit: but keeps its world and dimension until the respawn");
+    CHECK(sv_player_by_name("Leaver") == ls && g_server.player_count == 2, "end exit: and its place in the player list");
+    CHECK(fc_was_destroyed(&wc, lid), "end exit: the watcher was sent SPacketDestroyEntities for it");
+    CHECK(!sv_track_is_tracking(wsp, &ls->p->e), "end exit: and tracks it no more");
+    CHECK(sv_chunkmap_player_count(end) == 2, "end exit: its chunk map entry stays until recreatePlayerEntity");
+
+    /* the credits run: it still stands in the portal, which asks again every tick, and nothing changes */
+    int spawns = wc.spawn_players, credits = lc.credits, health_before = lc.health_updates;
+    ls->p->e.health = 15.0f;                           /* onUpdateEntity's change detection goes on */
+    end_pump(&lc, &wc, 40);
+    fc_drain(&wc, 1);
+    CHECK(lc.credits == credits, "end exit: one SPacketChangeGameState(4) however long it stands in the portal");
+    CHECK(!end_in_list(end, &ls->p->e) && ls->removed_from_world, "end exit: and it stays out of the End's world");
+    CHECK(wc.spawn_players == spawns && !sv_track_is_tracking(wsp, &ls->p->e), "end exit: the watcher is not shown it again");
+    CHECK(lc.health_updates > health_before, "end exit: NetHandlerPlayServer.update still runs onUpdateEntity (SPacketUpdateHealth)");
+
+    /* commands: @a goes through the worlds' player lists and does not find it; a name goes through the player list */
+    fc_command(&wc, "/effect @a minecraft:speed 30 1");
+    fc_drain(&lc, 1);
+    CHECK(entity_potion_amplifier(&wsp->p->e, EFF_SPEED) == 1, "end exit: /effect @a reached the watcher");
+    CHECK(entity_potion_amplifier(&ls->p->e, EFF_SPEED) < 0, "end exit: but not the player who is out of the world");
+    float hp = ls->p->e.health;
+    fc_command(&wc, "/kill Leaver");
+    fc_drain(&lc, 1);
+    CHECK(strstr(wc.last_chat, "Killed Leaver") != NULL, "end exit: /kill finds it by name");
+    CHECK(!ls->p->dead && ls->p->e.health == hp, "end exit: and does nothing (invulnerableDimensionChange)");
+
+    /* the credits end: PERFORM_RESPAWN recreates it in the overworld, carrying everything */
+    lc.respawns = 0;
+    end_respawn(&lc);
+    for (int i = 0; i < 100 && lc.respawns == 0; i++) end_pump(&lc, &wc, 1);
+    end_pump(&lc, &wc, 4);
+    CHECK(lc.respawns == 1 && lc.respawn_dim == 0, "end exit: PERFORM_RESPAWN sent SPacketRespawn(0)");
+    CHECK(ls->p->e.world == w && ls->p->e.dimension == 0 && end_in_list(w, &ls->p->e) && world_entity_by_id(w, lid) == &ls->p->e,
+          "end exit: the player is in the overworld's entity list, with its id");
+    CHECK(!end_in_list(end, &ls->p->e), "end exit: and in the End's no more");
+    CHECK(!ls->queued_end_exit && !ls->removed_from_world && !ls->p->e.isDead && !ls->p->dead, "end exit: alive, nothing queued");
+    CHECK(end_diamonds(ls->p) == 5, "end exit: with its inventory (conqueredEnd)");
+    CHECK(sv_chunkmap_player_count(end) == 1 && sv_chunkmap_player_count(w) == 1, "end exit: the chunk maps moved with it");
+    CHECK(!ls->invulnerable_dimension_change, "end exit: the recreated player is not invulnerable");
+
+    /* back in, out again, and logging out during the (second) credits: saved where it stood, in the End */
+    sv_change_dimension(ls, 1);
+    end_pump(&lc, &wc, 2);
+    end_confirm(&lc);
+    end_pump(&lc, &wc, 4);
+    CHECK(ls->p->e.world == end, "end exit: into the End again");
+    px = ls->p->e.posX; py = ls->p->e.posY; pz = ls->p->e.posZ;
+    world_set_state(end, floor_i(px), floor_i(py), floor_i(pz), portal, 2);   /* the arrival cleared the platform */
+    for (int i = 0; i < 100 && lc.credits == credits; i++) end_pump(&lc, &wc, 1);
+    CHECK(lc.credits == credits + 1 && lc.credits_value == 0.0f, "end exit: the second time the credits come without the poem");
+    CHECK(ls->removed_from_world && !end_in_list(end, &ls->p->e), "end exit: and the player is out of the End's world again");
+    char uuid[37];
+    snprintf(uuid, sizeof uuid, "%s", ls->uuid_str);
+    net_conn_close(&lc.conn);
+    for (int i = 0; i < 6; i++) { tick_server(1); fc_drain(&wc, 1); }
+    CHECK(sv_player_by_name("Leaver") == NULL && g_server.player_count == 1, "end exit: logging out during the credits");
+    CHECK(sv_chunkmap_player_count(end) == 1, "end exit: let go of the End's chunk map");
+    {
+        Nbt *t = world_read_player_data(w, uuid);
+        CHECK(t != NULL, "end exit: the player was saved");
+        if (t) {
+            Nbt *pos = nbt_get(t, "Pos");
+            CHECK(nbt_int(t, "Dimension", -9) == 1, "end exit: in the End, where it stood (writePlayerData of the player as it is)");
+            CHECK(pos && pos->count == 3 && fabs(pos->children[0]->v.d - px) < 0.01 && fabs(pos->children[2]->v.d - pz) < 0.01,
+                  "end exit: at the portal");
+            CHECK(nbt_int(t, "seenCredits", 0) == 1, "end exit: having seen the credits");
+            int dia = 0;
+            Nbt *inv = nbt_get(t, "Inventory");
+            for (int i = 0; inv && i < inv->count; i++)
+                if (!strcmp(nbt_string(inv->children[i], "id", ""), "minecraft:diamond")) dia += (int)nbt_int(inv->children[i], "Count", 0);
+            CHECK(dia == 5, "end exit: with its inventory");
+            nbt_free(t);
+        }
+    }
+    /* readPlayerDataFromFile: back in the End, in the portal - which takes it out again, straight to the respawn */
+    CHECK(fc_join_local(&lc, "Leaver"), "end exit: the leaver rejoined");
+    ls = sv_player_by_name("Leaver");
+    if (!ls) { server_stop(); g_test_game.world = NULL; return; }
+    CHECK(lc.join_dim == 1, "end exit: SPacketJoinGame says dimension 1");
+    for (int i = 0; i < 100 && lc.credits == 0; i++) end_pump(&lc, &wc, 1);
+    CHECK(lc.credits == 1 && lc.credits_value == 0.0f && ls->removed_from_world,
+          "end exit: the portal it stands in takes it out again, without the poem");
+    lc.respawns = 0;
+    end_respawn(&lc);
+    for (int i = 0; i < 100 && lc.respawns == 0; i++) end_pump(&lc, &wc, 1);
+    CHECK(lc.respawns == 1 && ls->p->e.world == w && end_in_list(w, &ls->p->e) && end_diamonds(ls->p) == 5,
+          "end exit: and the client's PERFORM_RESPAWN brings it to the overworld");
+    net_conn_close(&lc.conn);
+    net_conn_close(&wc.conn);
+    tick_server(4);
+    server_stop();
+    g_test_game.world = NULL;
+}
+
 int main(void) {
+    crash_trace_install();
     net_sock_init();
     blocks_init();
     item_init();
@@ -4356,8 +5092,11 @@ int main(void) {
     test_host_player();
     test_console();
     test_world_border();
+    test_end_exit();
     test_timeouts();
     test_chm_order();
     printf("test_server: %s\n", fails ? "FAILURES" : "all checks passed");
     return fails ? 1 : 0;
 }
+
+#include "crash_trace.h"   /* a backtrace when a run crashes (link -ldbghelp) */

@@ -18,6 +18,7 @@
  * Nothing but the chat component lookup is reachable in single player: the other entry points return early unless
  * net_in_play(). */
 #include "net.h"
+#include "skins.h"   /* rendering (rnd) */
 #include "gui.h"
 #include "gui_container.h"
 #include "gui_screens.h"
@@ -57,6 +58,9 @@ typedef struct {
     int current_recipe;          /* [entities] InventoryMerchant.currentRecipe (index into g_net.trades, -1 none) */
     int recipe_index;            /* [entities] InventoryMerchant.currentRecipeIndex (set by the MC|TrSel buttons) */
     int resetting;
+    /* r4: a window the client made itself (a mod's displayGuiScreen(new GuiCrafting(...)), no server window behind
+     * it): its own slots are the client's container's, kept here, and never the server's */
+    ItemStack *local;
 } NetWinExt;
 
 static NetWinExt *ext(ContainerScreen *cs) { return cs->ext; }
@@ -111,8 +115,18 @@ static void net_handle_click(ContainerScreen *cs, Game *g, int slot, int button,
 
 /* EntityPlayerSP.closeScreen: one CPacketCloseWindow with the real window id (gui_inventory.c's generic
  * window-0 close is suppressed through g_net.close_suppress). */
+static RecipeBook *g_craft_book;   /* the crafting table's GuiRecipeBook (NW_CRAFTING, below) */
+static void craft_book_sync(ContainerScreen *cs);
+
 static void net_win_close(ContainerScreen *cs, Game *g) {
     (void)g;
+    if (ext(cs)->type == NW_CRAFTING) { recipe_book_free(g_craft_book); g_craft_book = NULL; }
+    if (ext(cs)->local) {
+        /* r4: ContainerWorkbench.onContainerClosed clears the grid only where !world.isRemote: the client's copy goes */
+        for (int i = 0; i < ext(cs)->container_slots; i++) stack_free(&ext(cs)->local[i]);
+        free(ext(cs)->local);
+        ext(cs)->local = NULL;
+    }
     net_send_close_window(ext(cs)->window_id);
     g_net.close_suppress = 1;
 }
@@ -121,6 +135,10 @@ static int net_win_tick(ContainerScreen *cs, Game *g) {
     if (!net_in_play() || g_net.window_id != ext(cs)->window_id) {
         game_display_screen(g, NULL);
         return 1;
+    }
+    if (ext(cs)->type == NW_CRAFTING && g_craft_book) {   /* GuiCrafting.updateScreen: recipeBookGui.tick() */
+        craft_book_sync(cs);
+        recipe_book_tick(g_craft_book, cs, g);
     }
     return 0;
 }
@@ -147,6 +165,85 @@ static void fg_centered(ContainerScreen *cs, Game *g, int mx, int my) {
     const char *n = ext(cs)->name;
     cs_draw_label(n, cs->xsize / 2 - font_width(n) / 2, 6);
     cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
+}
+
+/* ---- crafting table: GuiCrafting and its GuiRecipeBook ------------------------------------------------
+ * The window's result (slot 0) and 3x3 grid (slots 1-9) are the server's; the book reads them through a CraftState
+ * that mirrors them (what is in the grid counts as being at hand, and the ghost recipe is drawn over slots 1-9),
+ * and places a recipe by asking the server (CPacketPlaceRecipe for this window, gui_recipebook.c). The button is
+ * GuiCrafting's id 10 at (guiLeft + 5, height / 2 - 49), its texture the crafting table's at (0, 168). */
+static CraftState g_craft_view = {.w = 3, .h = 3, .first_grid_slot = 1};
+
+/* the window's own slot k: the server's, or the client's own (a window the client made, r4) */
+static ItemStack *win_slot(ContainerScreen *cs, int k) {
+    if (ext(cs)->local) return k >= 0 && k < ext(cs)->container_slots ? &ext(cs)->local[k] : NULL;
+    return net_window_slot(ext(cs)->window_id, k);
+}
+
+/* the server's stacks as the view's - shallow copies, owned by the window (never freed through the view) */
+static void craft_book_sync(ContainerScreen *cs) {
+    const ItemStack *st;
+    for (int i = 0; i < 9; i++) {
+        st = win_slot(cs, 1 + i);
+        if (st) g_craft_view.grid[i] = *st;
+        else memset(&g_craft_view.grid[i], 0, sizeof g_craft_view.grid[i]);
+    }
+    st = win_slot(cs, 0);
+    if (st) g_craft_view.result = *st;
+    else memset(&g_craft_view.result, 0, sizeof g_craft_view.result);
+}
+
+static void craft_book_button_pos(ContainerScreen *cs, Game *g, int *x, int *y) {
+    *x = cs->left + 5;
+    *y = g->scaled_height / 2 - 49;
+}
+
+static void craft_layout(ContainerScreen *cs, Game *g) {
+    if (g_craft_book) cs->left = recipe_book_layout(g_craft_book, cs, g, g->scaled_width, g->scaled_height);
+}
+
+static int craft_pre_click(ContainerScreen *cs, Game *g, int mx, int my, int button) {
+    int bx, by;
+    if (!g_craft_book) return 0;
+    craft_book_sync(cs);
+    craft_book_button_pos(cs, g, &bx, &by);
+    if (button == 0 && recipe_book_button_hit(bx, by, mx, my)) {
+        gui_play_click();
+        recipe_book_toggle(g_craft_book, cs, g);
+        return 1;
+    }
+    if (recipe_book_mouse_down(g_craft_book, cs, g, mx, my, button)) return 1;
+    recipe_book_slot_clicked(g_craft_book, 0);
+    return 0;
+}
+
+static int craft_pre_key(ContainerScreen *cs, Game *g, int key, uint32_t chr) {
+    return g_craft_book && recipe_book_key(g_craft_book, cs, g, key, chr);
+}
+
+static void craft_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    (void)partial;
+    if (g_craft_book) {
+        craft_book_sync(cs);
+        recipe_book_draw(g_craft_book, cs, g, mx, my);
+    }
+    bg_full(cs);
+    if (g_craft_book) {
+        int bx, by;
+        craft_book_button_pos(cs, g, &bx, &by);
+        recipe_book_draw_button(g_craft_book, bx, by, cs->texture, 0, 168, mx, my);
+    }
+}
+
+static void craft_fg(ContainerScreen *cs, Game *g, int mx, int my) {
+    cs_draw_label(i18n("container.crafting"), 28, 6);   /* GuiCrafting.drawGuiContainerForegroundLayer */
+    cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
+    if (!g_craft_book) return;
+    glPushMatrix();                                      /* the foreground is translated by guiLeft/guiTop */
+    glTranslatef((float)-cs->left, (float)-cs->top, 0.0f);
+    recipe_book_draw_ghost(g_craft_book, cs, g);
+    recipe_book_draw_tooltip(g_craft_book, cs, g, mx, my);
+    glPopMatrix();
 }
 
 /* ---- chest / container / shulker box ---------------------------------------------------------------- */
@@ -195,39 +292,64 @@ static void brewing_bg(ContainerScreen *cs, Game *g, int mx, int my, float parti
     }
 }
 
-/* ---- enchanting table -------------------------------------------------------------------------------- */
-static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)mx; (void)my; (void)partial;
-    bg_full(cs);
-    Player *p = g->player;
+/* ---- enchanting table (GuiEnchantment over the client's ContainerEnchantment) ----------------------------------
+ * The window properties are the container's fields: 0..2 the levels, 3 the xp seed, 4..6 the clues, 7..9 the clue
+ * levels (ContainerEnchantment.updateProgressBar). The book, the offers in the standard galactic alphabet, the
+ * tooltips and the click rule are GuiEnchantment's (gui_enchant.c's view, as the local table draws them). */
+static EnchantView g_net_ench;
+
+static void net_ench_sync(void) {
     for (int i = 0; i < 3; i++) {
-        int level = g_net.window_props[i];
-        int u = 0, v = 223 - i * 19;
-        (void)u; (void)v;
-        gui_draw_tex(cs->left + 60, cs->top + 14 + 19 * i, 0, 166, 108, 19);
-        if (level == 0) continue;
-        char num[8];
-        snprintf(num, sizeof num, "%d", level);
-        int enough = p && (p->xp_level >= level || p->is_creative) && !stack_empty(net_window_slot(g_net.window_id, 1));
-        font_draw_shadow(num, (float)(cs->left + 62 + 20 - font_width(num)), (float)(cs->top + 16 + 19 * i + 7),
-                         enough ? 0x80FF20u : 0x807F7Fu);
+        g_net_ench.levels[i] = g_net.window_props[i];
+        g_net_ench.clue[i] = g_net.window_props[4 + i];
+        g_net_ench.world_clue[i] = g_net.window_props[7 + i];
     }
+    g_net_ench.xp_seed = g_net.window_props[3];
 }
 
-static void enchant_click(ContainerScreen *cs, Game *g, int slot, int button, int type) {
-    net_handle_click(cs, g, slot, button, type);
+static int net_ench_lapis(void) {
+    const ItemStack *l = net_window_slot(g_net.window_id, 1);
+    return l && !stack_empty(l) ? l->count : 0;
 }
 
-/* GuiEnchantment.mouseClicked: the three rows are buttons, not slots (CPacketEnchantItem) */
+static void enchant_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
+    net_ench_sync();
+    ench_view_draw_bg(&g_net_ench, cs, g, mx, my, partial, net_ench_lapis());
+}
+
+static void enchant_fg_net(ContainerScreen *cs, Game *g, int mx, int my) {
+    (void)g; (void)mx; (void)my;
+    cs_draw_label(ext(cs)->name, 12, 5);
+    cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
+}
+
+static void enchant_screen_draw(Screen *s, Game *g, int mx, int my, float partial) {
+    ContainerScreen *cs = s->data;
+    cs_draw(s, g, mx, my, partial);
+    net_ench_sync();
+    ench_view_draw_tooltip(&g_net_ench, cs, g, mx, my, net_ench_lapis());
+}
+
+static int net_win_tick(ContainerScreen *cs, Game *g);
+
+static int enchant_net_tick(ContainerScreen *cs, Game *g) {
+    if (net_win_tick(cs, g)) return 1;
+    net_ench_sync();
+    ench_view_tick(&g_net_ench, net_window_slot(g_net.window_id, 0));
+    return 0;
+}
+
+/* GuiEnchantment.mouseClicked: the slots first, then an offer the container's enchantItem allows is sent
+ * (CPacketEnchantItem) */
 static void enchant_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
-    for (int i = 0; i < 3; i++)
-        if (cs_point_in_region(cs, 60, 14 + 19 * i, 108, 19, mx, my) && g_net.window_props[i] > 0) {
-            net_send_enchant_item(ext(cs)->window_id, i);
-            gui_play_click();
-            return;
-        }
+    int window = ext(cs)->window_id;
     cs_mouse_down(s, g, mx, my, button);
+    if (!s->data || g->screen != s) return;
+    int row = ench_view_row_at(cs, mx, my);
+    net_ench_sync();
+    if (row >= 0 && ench_view_can_enchant(&g_net_ench, g->player, net_window_slot(window, 0), net_window_slot(window, 1), row))
+        net_send_enchant_item(window, row);
 }
 
 /* ---- anvil ------------------------------------------------------------------------------------------- */
@@ -292,43 +414,81 @@ static void net_anvil_on_take(Container *c, int i, ItemStack *taken) {
 }
 
 static void anvil_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)mx; (void)my; (void)partial;
-    bg_full(cs);
-    gui_draw_tex(cs->left + 59, cs->top + 20, 0, cs->ysize + (stack_empty(net_window_slot(g_net.window_id, 0)) ? 16 : 0), 110, 16);
-    (void)g;
+    (void)g; (void)mx; (void)my; (void)partial;
+    int w = g_net.window_id;
+    anvil_view_draw_bg(cs, net_window_slot(w, 0), net_window_slot(w, 1), net_window_slot(w, 2));
 }
 
+/* the cost is ContainerRepair.maximumCost: computed on this side as the inputs change, and window property 0 */
 static void anvil_fg(ContainerScreen *cs, Game *g, int mx, int my) {
     (void)mx; (void)my;
-    cs_draw_label(ext(cs)->name, 60, 6);
-    cs_draw_label(i18n("container.inventory"), 8, cs->ysize - 96 + 2);
-    int cost = g_net.window_props[0];
-    if (cost > 0) {
-        char num[16], text[80];
-        snprintf(num, sizeof num, "%d", cost);
-        snprintf(text, sizeof text, "%s", i18n_fmt("container.repair.cost", num));
-        int color = 0x80FF20;
-        if (!g->player || (g->player->xp_level < cost && !g->player->is_creative)) color = 0xFF6060;
-        int x = cs->xsize - 8 - font_width(text);
-        gui_draw_rect(x - 2, 67, cs->xsize - 6, 79, 0x4F000000u);
-        font_draw_shadow(text, (float)x, 69.0f, (uint32_t)color);
-    }
+    anvil_view_draw_fg(cs, g, g_net.window_props[0], net_window_slot(g_net.window_id, 2), net_anvil_can_take(&cs->c, 2));
 }
 
-static void anvil_layout(ContainerScreen *cs, Game *g) {
+/* GuiRepair.sendSlotContents(slot 0): the field takes the new item's name (and is enabled only with an item), which
+ * renameItem then sends */
+static ItemStack g_anvil_last_left;
+
+int stack_tags_equal(const ItemStack *a, const ItemStack *b);       /* item.c */
+
+static int anvil_stacks_equal(const ItemStack *a, const ItemStack *b) {   /* ItemStack.areItemStacksEqual */
+    if (stack_empty(a) && stack_empty(b)) return 1;
+    if (stack_empty(a) || stack_empty(b)) return 0;
+    return a->count == b->count && a->id == b->id && a->damage == b->damage && stack_tags_equal(a, b);
+}
+
+static void net_anvil_rename(ContainerScreen *cs) {   /* GuiRepair.renameItem */
+    const ItemStack *left = net_window_slot(g_net.window_id, 0);
+    char text[256];
+    snprintf(text, sizeof text, "%s", g_anvil.name.text);
+    if (left && !stack_empty(left) && !(left->tag && nbt_get(left->tag, "display") && nbt_get(nbt_get(left->tag, "display"), "Name"))) {
+        char disp[256];
+        gui_item_display_name(left, disp, sizeof disp);
+        if (!strcmp(text, disp)) text[0] = 0;
+    }
+    anvil_set_item_name(&g_net_anvil, cs->c.slots[2].st, text);
+    net_anvil_recompute(&cs->c);
+    net_send_item_name(text);
+}
+
+static int anvil_net_tick(ContainerScreen *cs, Game *g) {
+    if (net_win_tick(cs, g)) return 1;
+    textfield_tick(&g_anvil.name);
+    const ItemStack *left = net_window_slot(g_net.window_id, 0);
+    if (left && !anvil_stacks_equal(left, &g_anvil_last_left)) {
+        stack_free(&g_anvil_last_left);
+        g_anvil_last_left = stack_copy(left);
+        if (stack_empty(left)) {
+            textfield_set(&g_anvil.name, "");
+            g_anvil.name.enabled = 0;
+        } else {
+            char disp[256];
+            gui_item_display_name(left, disp, sizeof disp);
+            textfield_set(&g_anvil.name, disp);
+            g_anvil.name.line_scroll = 0;
+            g_anvil.name.enabled = 1;
+            net_anvil_rename(cs);
+        }
+    }
+    return 0;
+}
+
+static void anvil_layout(ContainerScreen *cs, Game *g) {   /* GuiRepair.initGui */
     (void)g;
+    char keep[64];
+    snprintf(keep, sizeof keep, "%s", g_anvil.name.text);
+    int enabled = g_anvil.name.enabled;
     textfield_init(&g_anvil.name, cs->left + 62, cs->top + 24, 103, 12, 35);
     g_anvil.name.bordered = 0;
     g_anvil.name.focused = 1;
+    g_anvil.name.enabled = enabled;
+    textfield_set(&g_anvil.name, keep);
 }
 
 static void anvil_key(Screen *s, Game *g, int key, uint32_t chr) {
     ContainerScreen *cs = s->data;
     if (key != KEY_ESCAPE && textfield_key(&g_anvil.name, key, chr)) {
-        net_send_item_name(g_anvil.name.text);
-        /* ContainerRepair.updateItemName runs on this side too, so the preview follows the typing */
-        anvil_set_item_name(&g_net_anvil, cs->c.slots[2].st, g_anvil.name.text);
-        net_anvil_recompute(&cs->c);
+        net_anvil_rename(cs);   /* renameItem: ContainerRepair.updateItemName here too, and MC|ItemName */
         return;
     }
     cs_key(s, g, key, chr);
@@ -342,121 +502,116 @@ static void anvil_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
 static void anvil_draw(Screen *s, Game *g, int mx, int my, float partial) {
     cs_draw(s, g, mx, my, partial);
     glDisable(GL_DEPTH_TEST);
-    textfield_draw(&g_anvil.name);
+    anvil_view_draw_field(&g_anvil.name);
 }
 
-/* ---- beacon (TileEntityBeacon effects, confirmed with MC|Beacon) -------------------------------------- */
-/* ContainerBeacon.fields: 0 levels, 1 primary potion id, 2 secondary potion id. Tier n unlocks EFFECTS[n]. */
-static const struct { int id; const char *key; int tier; } BEACON_EFFECTS[] = {
-    {1, "potion.moveSpeed", 1}, {3, "potion.digSpeed", 1},
-    {11, "potion.damageResistance", 2}, {8, "potion.jump", 2},
-    {5, "potion.damageBoost", 3},
-};
-#define BEACON_EFFECT_COUNT ((int)(sizeof BEACON_EFFECTS / sizeof BEACON_EFFECTS[0]))
-#define BEACON_REGENERATION 10
+/* ---- beacon (GuiBeacon over ContainerLocalMenu: the window properties are the tile's fields) -------------------
+ * The fields default to 0 until the server's window properties arrive, so the power buttons are made at the first
+ * updateScreen, as on vanilla's client; choosing a power sets the local field (setField) and rebuilds the buttons;
+ * Done sends MC|Beacon with both fields and closes the window, Cancel only closes it. */
+static BeaconView g_net_beacon;
 
-static void beacon_button_rect(int index, int secondary, int *bx, int *by) {
-    /* simplified GuiBeacon layout: primary effects in a 2 x 3 grid on the left, secondaries on the right */
-    *bx = secondary ? 158 : 20 + (index % 2) * 26;
-    *by = secondary ? 32 + index * 26 : 32 + (index / 2) * 26;
+static int net_beacon_has_payment(void) { return !stack_empty(net_window_slot(g_net.window_id, 0)); }
+
+static void net_beacon_sync_fields(void) {   /* the view reads ContainerLocalMenu.getField */
+    g_net_beacon.levels = g_net.window_props[0];
+    g_net_beacon.primary = g_net.window_props[1];
+    g_net_beacon.secondary = g_net.window_props[2];
 }
 
 static void beacon_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)mx; (void)my; (void)partial;
-    tex_bind("textures/gui/container/beacon.png");
-    glColor4f(1, 1, 1, 1);
-    gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
-    (void)g;
+    (void)g; (void)partial;
+    beacon_view_draw_bg(&g_net_beacon, cs, mx, my);
 }
 
-static void beacon_button(ContainerScreen *cs, int bx, int by, int enabled, int selected, const char *label) {
-    uint32_t bg = !enabled ? 0x60303030u : selected ? 0xC04080C0u : 0xA0202020u;
-    gui_draw_rect(cs->left + bx, cs->top + by, cs->left + bx + 22, cs->top + by + 22, bg);
-    char trimmed[32];
-    font_trim(label, 20, trimmed, sizeof trimmed);
-    font_draw(trimmed, (float)(cs->left + bx + 1), (float)(cs->top + by + 7), enabled ? 0xFFFFFFu : 0x808080u);
-}
-
+/* drawGuiContainerForegroundLayer: the two titles and the hovered button's tooltip */
 static void beacon_fg(ContainerScreen *cs, Game *g, int mx, int my) {
-    (void)g; (void)mx; (void)my;
-    cs_draw_label(i18n("tile.beacon.primary"), 20, 20);
-    cs_draw_label(i18n("tile.beacon.secondary"), 158, 20);
-    char levels[96];
-    snprintf(levels, sizeof levels, "%s: %d", i18n("container.beacon"), g_net.window_props[0]);
-    cs_draw_label(levels, 8, cs->ysize - 96 + 2);
+    beacon_view_draw_fg(&g_net_beacon, cs, g, mx, my);
 }
 
-static void beacon_draw_buttons(ContainerScreen *cs) {
-    int levels = g_net.window_props[0], primary = g_net.window_props[1], secondary = g_net.window_props[2];
-    int payment = !stack_empty(net_window_slot(g_net.window_id, 0));
-    for (int i = 0; i < BEACON_EFFECT_COUNT; i++) {
-        int bx, by;
-        beacon_button_rect(i, 0, &bx, &by);
-        beacon_button(cs, bx, by, levels >= BEACON_EFFECTS[i].tier, primary == BEACON_EFFECTS[i].id, i18n(BEACON_EFFECTS[i].key));
-    }
-    int bx, by;
-    beacon_button_rect(0, 1, &bx, &by);
-    beacon_button(cs, bx, by, levels >= 4 && primary > 0, secondary == BEACON_REGENERATION, i18n("potion.regeneration"));
-    beacon_button_rect(1, 1, &bx, &by);
-    beacon_button(cs, bx, by, levels >= 4 && primary > 0, secondary == primary && primary > 0, "II");
-    /* done / cancel */
-    beacon_button_rect(2, 1, &bx, &by);
-    beacon_button(cs, bx, by, primary > 0 && payment, 0, i18n("gui.done"));
+static int net_win_tick(ContainerScreen *cs, Game *g);
+
+static int beacon_net_tick(ContainerScreen *cs, Game *g) {
+    if (net_win_tick(cs, g)) return 1;
+    net_beacon_sync_fields();
+    beacon_view_tick(&g_net_beacon, net_beacon_has_payment());
+    return 0;
 }
 
-static void beacon_screen_draw(Screen *s, Game *g, int mx, int my, float partial) {
-    ContainerScreen *cs = s->data;
-    gui_draw_default_background(g);
-    cs_draw_container(cs, g, mx, my, partial);
-    beacon_draw_buttons(cs);
-    cs_render_hovered_tooltip(cs, g, mx, my);
-}
-
+/* GuiScreen.mouseClicked over the buttons (an enabled one clicks, then actionPerformed), then GuiContainer's slots */
 static void beacon_mouse_down(Screen *s, Game *g, int mx, int my, int button) {
     ContainerScreen *cs = s->data;
-    int levels = g_net.window_props[0], primary = g_net.window_props[1];
-    for (int i = 0; i < BEACON_EFFECT_COUNT; i++) {
-        int bx, by;
-        beacon_button_rect(i, 0, &bx, &by);
-        if (cs_point_in_region(cs, bx, by, 22, 22, mx, my) && levels >= BEACON_EFFECTS[i].tier) {
-            g_net.window_props[1] = BEACON_EFFECTS[i].id;
-            gui_play_click();
+    if (button == 0) {
+        net_beacon_sync_fields();
+        int r = beacon_view_click(&g_net_beacon, cs, mx, my, net_beacon_has_payment());
+        if (r == BEACON_BTN_POWER) {   /* tileBeacon.setField */
+            g_net.window_props[1] = g_net_beacon.primary;
+            g_net.window_props[2] = g_net_beacon.secondary;
             return;
         }
-    }
-    int bx, by;
-    beacon_button_rect(0, 1, &bx, &by);
-    if (cs_point_in_region(cs, bx, by, 22, 22, mx, my) && levels >= 4 && primary > 0) {
-        g_net.window_props[2] = BEACON_REGENERATION;
-        gui_play_click();
-        return;
-    }
-    beacon_button_rect(1, 1, &bx, &by);
-    if (cs_point_in_region(cs, bx, by, 22, 22, mx, my) && levels >= 4 && primary > 0) {
-        g_net.window_props[2] = primary;
-        gui_play_click();
-        return;
-    }
-    beacon_button_rect(2, 1, &bx, &by);
-    if (cs_point_in_region(cs, bx, by, 22, 22, mx, my) && primary > 0 && !stack_empty(net_window_slot(g_net.window_id, 0))) {
-        net_send_beacon(primary, g_net.window_props[2]);
-        gui_play_click();
-        game_display_screen(g, NULL);
-        return;
+        if (r == BEACON_BTN_CONFIRM) net_send_beacon(g_net_beacon.primary, g_net_beacon.secondary);
+        if (r == BEACON_BTN_CONFIRM || r == BEACON_BTN_CANCEL) { game_display_screen(g, NULL); return; }   /* CPacketCloseWindow */
     }
     cs_mouse_down(s, g, mx, my, button);
 }
 
-/* ---- horse / minecart -------------------------------------------------------------------------------- */
+/* ---- horse (GuiScreenHorseInventory over the client's ContainerHorseInventory) ---------------------------------
+ * As on vanilla's client the horse entity of the client world decides the slots: the saddle slot is enabled for a
+ * horse that can be saddled and takes one saddle, the armour slot for one that wears armour (horse armour, or a
+ * llama's carpet; one item), and a chested donkey, mule or llama shows its columns of chest slots; the screen draws
+ * those slots' backgrounds and the animal turning to follow the mouse. */
+ItemStack *horse_inventory(Entity *e, int *size, int *columns, int *flags);   /* mobs_passive2.c */
+enum { NHF_SADDLE = 1, NHF_ARMOR = 2, NHF_LLAMA = 4 };
+static struct { int entity_id, flags, columns, size; } g_net_horse;
+
+static Entity *net_horse_entity(Game *g) {
+    Entity *e = g->world ? world_entity_by_id(g->world, g_net_horse.entity_id) : NULL;
+    return e && !e->isDead ? e : NULL;
+}
+
+/* ContainerHorseInventory's two slot overrides: isItemValid (and getSlotStackLimit 1 for the armour) */
+static int net_horse_valid(Container *c, int i, const ItemStack *st) {
+    if (c->slots[i].inv != INV_TILE) return 1;
+    int idx = c->slots[i].index, f = g_net_horse.flags;
+    if (idx == 0) return !stack_empty(st) && st->id == 329 && stack_empty(c->slots[i].st) && (f & NHF_SADDLE);
+    if (idx == 1) {
+        if (stack_empty(st) || !(f & NHF_ARMOR)) return 0;
+        return (f & NHF_LLAMA) ? st->id == 171 : st->id >= 417 && st->id <= 419;   /* carpet / HorseArmorType */
+    }
+    return 1;
+}
+
+static int net_horse_limit(Container *c, int i) { return c->slots[i].inv == INV_TILE && c->slots[i].index == 1 ? 1 : 64; }
+
+/* ContainerHorseInventory.transferStackInSlot */
+static ItemStack transfer_horse_net(Container *c, int n) {
+    int size = g_net_horse.size;
+    ItemStack ret = stack_make(0, 0, 0);
+    ItemStack *s2 = c->slots[n].st;
+    if (stack_empty(s2)) return ret;
+    ret = stack_copy(s2);
+    int fail;
+    if (n < size) fail = !container_merge(c, s2, size, c->count, 1);
+    else if (slot_is_valid(c, 1, s2) && stack_empty(c->slots[1].st)) fail = !container_merge(c, s2, 1, 2, 0);
+    else if (slot_is_valid(c, 0, s2)) fail = !container_merge(c, s2, 0, 1, 0);
+    else fail = size <= 2 || !container_merge(c, s2, 2, size, 0);
+    if (fail) { stack_free(&ret); return stack_make(0, 0, 0); }
+    st_normalize(s2);
+    c->dirty = 1;
+    return ret;
+}
+
 static void horse_bg(ContainerScreen *cs, Game *g, int mx, int my, float partial) {
-    (void)g; (void)mx; (void)my; (void)partial;
+    (void)partial;
     tex_bind("textures/gui/container/horse.png");
     glColor4f(1, 1, 1, 1);
     gui_draw_tex(cs->left, cs->top, 0, 0, cs->xsize, cs->ysize);
-    int chest_slots = ext(cs)->container_slots - 2;
-    for (int i = 0; i < chest_slots; i++)
-        gui_draw_tex(cs->left + 79 + (i % 5) * 18, cs->top + 18 + (i / 5) * 18, 0, cs->ysize, 18, 18);
-    gui_draw_tex(cs->left + 7, cs->top + 35 - 18, 18, cs->ysize, 18, 18);
+    if (g_net_horse.columns > 0) gui_draw_tex(cs->left + 79, cs->top + 17, 0, cs->ysize, g_net_horse.columns * 18, 54);
+    if (g_net_horse.flags & NHF_SADDLE) gui_draw_tex(cs->left + 7, cs->top + 35 - 18, 18, cs->ysize + 54, 18, 18);
+    if (g_net_horse.flags & NHF_ARMOR)
+        gui_draw_tex(cs->left + 7, cs->top + 35, (g_net_horse.flags & NHF_LLAMA) ? 36 : 0, cs->ysize + 54, 18, 18);
+    Entity *e = net_horse_entity(g);
+    if (e) draw_entity_on_screen(g, e, cs->left + 51, cs->top + 60, 17, (float)(cs->left + 51) - (float)mx, (float)(cs->top + 75 - 50) - (float)my);
 }
 
 /* ---- merchant (GuiMerchant, driven by MC|TrList / MC|TrSel) ------------------------------------------ */
@@ -710,7 +865,7 @@ static const ScreenClass MERCHANT_CLASS = {
     cs_wheel_noop, cs_close, 0
 };
 static const ScreenClass ENCHANT_CLASS = {
-    "GuiEnchantment", cs_init, cs_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag,
+    "GuiEnchantment", cs_init, enchant_screen_draw, cs_tick, cs_key, enchant_mouse_down, cs_mouse_up, cs_mouse_drag,
     cs_wheel_noop, cs_close, 0
 };
 static const ScreenClass ANVIL_CLASS = {
@@ -718,7 +873,7 @@ static const ScreenClass ANVIL_CLASS = {
     cs_wheel_noop, cs_close, 0
 };
 static const ScreenClass BEACON_CLASS = {
-    "GuiBeacon", cs_init, beacon_screen_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag,
+    "GuiBeacon", cs_init, cs_draw, cs_tick, cs_key, beacon_mouse_down, cs_mouse_up, cs_mouse_drag,
     cs_wheel_noop, cs_close, 0
 };
 
@@ -731,13 +886,39 @@ static void add_server_slots(Container *c, int n, const int *xy) {
     }
 }
 
+/* the window's slots with their Slot subclasses, so the client refuses what vanilla's client refuses */
+static void add_server_slots_kinds(Container *c, int n, const int *xy, const int *kinds) {
+    NetWinExt *x = c->owner;
+    for (int i = 0; i < n; i++) {
+        ItemStack *st = x && x->local ? &x->local[i] : net_window_slot(g_net.window_id, i);
+        if (!st) break;
+        container_add(c, st, INV_TILE, i, xy[i * 2], xy[i * 2 + 1], kinds[i]);
+    }
+}
+
+static ItemStack transfer_dispenser_net(Container *c, int n) { return transfer_tile_then_player(c, n, 9, 1); }   /* ContainerDispenser */
+
+static Screen *build_window_local(Game *g, int window_id, const char *type, const char *title, int slots, int local);
 static Screen *build_window(Game *g, int window_id, const char *type, const char *title, int slots) {
+    return build_window_local(g, window_id, type, title, slots, 0);
+}
+
+/* r4: GuiCrafting over a ContainerWorkbench a mod made on the client (Minecraft.displayGuiScreen(new GuiCrafting(...))
+ * with no server window): the crafting table screen with its recipe book, as vanilla's GuiCrafting is the same class
+ * whoever made its container, over a grid and result of the client's own; clicks and the book's recipe placements
+ * go to the server under the container's window id (0 unless the mod set one), as vanilla's client sends them */
+Screen *net_gui_local_window(Game *g, int window_id, const char *type, const char *title) {
+    return build_window_local(g, window_id, type, title, 0, 1);
+}
+
+static Screen *build_window_local(Game *g, int window_id, const char *type, const char *title, int slots, int local) {
     if (!g->player || !net_in_play()) return NULL;
     int t = window_type_of(type);
-    if (t == NW_UNKNOWN) return NULL;
+    if (t == NW_UNKNOWN || (local && t != NW_CRAFTING)) return NULL;
     ContainerScreen *cs = container_screen_alloc(t);
     NetWinExt *x = xcalloc(1, sizeof *x);
     cs->ext = x;
+    if (local) x->local = xcalloc(NET_MAX_WINDOW_SLOTS, sizeof *x->local);
     x->window_id = window_id;
     x->type = t;
     x->serial = g_net.trade_serial;
@@ -759,8 +940,13 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
         if (rows > 6) rows = 6;
         x->container_slots = rows * 9;
         cs->ysize = 114 + rows * 18;
-        for (int i = 0; i < rows * 9; i++) { coords[i * 2] = 8 + (i % 9) * 18; coords[i * 2 + 1] = 18 + (i / 9) * 18; }
-        add_server_slots(c, rows * 9, coords);
+        int kinds[54];
+        for (int i = 0; i < rows * 9; i++) {
+            coords[i * 2] = 8 + (i % 9) * 18;
+            coords[i * 2 + 1] = 18 + (i / 9) * 18;
+            kinds[i] = t == NW_SHULKER ? SK_SHULKER : SK_NORMAL;   /* SlotShulkerBox */
+        }
+        add_server_slots_kinds(c, rows * 9, coords, kinds);
         container_add_player_inventory(c, g->player, 8, 103 + (rows - 4) * 18);
         cs->draw_bg = t == NW_CHEST ? chest_bg : bg_simple;
         cs->texture = "textures/gui/container/shulker_box.png";
@@ -770,20 +956,30 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
     }
     case NW_CRAFTING: {
         static const int XY[10 * 2] = {124, 35, 30, 17, 48, 17, 66, 17, 30, 35, 48, 35, 66, 35, 30, 53, 48, 53, 66, 53};
+        static const int KINDS[10] = {SK_CRAFT_RESULT};   /* SlotCrafting, then the grid */
         x->container_slots = 10;
-        add_server_slots(c, 10, XY);
+        add_server_slots_kinds(c, 10, XY, KINDS);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/crafting_table.png";
-        cs->draw_fg = fg_left;
+        cs->draw_bg = craft_bg;
+        cs->draw_fg = craft_fg;
+        recipe_book_free(g_craft_book);
+        craft_book_sync(cs);
+        g_craft_book = recipe_book_create(&g_craft_view);
+        cs->layout = craft_layout;
+        cs->pre_click = craft_pre_click;
+        cs->pre_key = craft_pre_key;
         break;
     }
     case NW_FURNACE: {
         static const int XY[3 * 2] = {56, 17, 56, 53, 116, 35};
+        static const int KINDS[3] = {SK_NORMAL, SK_FURNACE_FUEL, SK_FURNACE_OUT};
         x->container_slots = 3;
-        add_server_slots(c, 3, XY);
+        add_server_slots_kinds(c, 3, XY, KINDS);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/furnace.png";
         cs->draw_bg = furnace_bg;
+        c->transfer = gui_transfer_furnace;
         break;
     }
     case NW_DISPENSER: {
@@ -792,7 +988,7 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
         add_server_slots(c, 9, coords);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/dispenser.png";
-        c->transfer = transfer_generic;
+        c->transfer = transfer_dispenser_net;
         break;
     }
     case NW_HOPPER: {
@@ -808,34 +1004,47 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
     }
     case NW_BREWING: {
         static const int XY[5 * 2] = {56, 51, 79, 58, 102, 51, 79, 17, 17, 17};
+        static const int KINDS[5] = {SK_POTION, SK_POTION, SK_POTION, SK_BREW_INGREDIENT, SK_BREW_FUEL};
         x->container_slots = 5;
-        add_server_slots(c, 5, XY);
+        add_server_slots_kinds(c, 5, XY, KINDS);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/brewing_stand.png";
         cs->draw_bg = brewing_bg;
+        c->transfer = gui_transfer_brewing;
         break;
     }
     case NW_ENCHANT: {
-        static const int XY[2 * 2] = {15, 47, 35, 47};
         x->container_slots = 2;
-        add_server_slots(c, 2, XY);
+        /* ContainerEnchantment's two slots: any item, one at a time; lapis lazuli only */
+        container_add(c, net_window_slot(g_net.window_id, 0), INV_TILE, 0, 15, 47, SK_ENCHANT_ITEM);
+        container_add(c, net_window_slot(g_net.window_id, 1), INV_TILE, 1, 35, 47, SK_ENCHANT_LAPIS);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/enchanting_table.png";
         cs->draw_bg = enchant_bg;
-        cs->handle_click = enchant_click;
+        cs->draw_fg = enchant_fg_net;
+        cs->on_tick = enchant_net_tick;
+        c->transfer = ench_transfer_stack;
+        ench_view_free(&g_net_ench);
+        ench_view_init(&g_net_ench);
         cls = &ENCHANT_CLASS;
         break;
     }
     case NW_ANVIL: {
         static const int XY[3 * 2] = {27, 47, 76, 47, 134, 47};
+        static const int KINDS[3] = {SK_NORMAL, SK_NORMAL, SK_OUTPUT};
         x->container_slots = 3;
-        add_server_slots(c, 3, XY);
+        add_server_slots_kinds(c, 3, XY, KINDS);
         container_add_player_inventory(c, g->player, 8, 84);
         cs->texture = "textures/gui/container/anvil.png";
         cs->draw_bg = anvil_bg;
         cs->draw_fg = anvil_fg;
         cs->layout = anvil_layout;
+        cs->on_tick = anvil_net_tick;
         memset(&g_net_anvil, 0, sizeof g_net_anvil);
+        textfield_set(&g_anvil.name, "");   /* a new GuiRepair: an empty, disabled field */
+        g_anvil.name.enabled = 0;
+        stack_free(&g_anvil_last_left);
+        memset(&g_anvil_last_left, 0, sizeof g_anvil_last_left);
         c->changed = net_anvil_changed;
         c->on_take = net_anvil_on_take;
         c->custom_can_take = net_anvil_can_take;
@@ -845,13 +1054,20 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
     }
     case NW_BEACON: {
         static const int XY[1 * 2] = {136, 110};
+        static const int KINDS[1] = {SK_BEACON_PAYMENT};
         x->container_slots = 1;
         cs->xsize = 230;
         cs->ysize = 219;
-        add_server_slots(c, 1, XY);
+        add_server_slots_kinds(c, 1, XY, KINDS);
+        c->transfer = gui_transfer_beacon;
         container_add_player_inventory(c, g->player, 36, 137);
         cs->draw_bg = beacon_bg;
         cs->draw_fg = beacon_fg;
+        cs->on_tick = beacon_net_tick;
+        net_beacon_sync_fields();
+        beacon_view_init(&g_net_beacon, net_beacon_has_payment());   /* initGui; the powers wait for updateScreen */
+        g_net_beacon.built = 0;
+        g_net_beacon.nbtn = 2;
         cls = &BEACON_CLASS;
         break;
     }
@@ -874,16 +1090,37 @@ static Screen *build_window(Game *g, int window_id, const char *type, const char
     }
     case NW_HORSE: {
         int n = slots > 0 ? slots : 2;
-        if (n > 19) n = 19;
+        if (n > 2 + 3 * 5) n = 2 + 3 * 5;
         x->container_slots = n;
-        coords[0] = 8; coords[1] = 18;
-        coords[2] = 8; coords[3] = 36;
-        for (int i = 2; i < n; i++) { coords[i * 2] = 80 + ((i - 2) % 5) * 18; coords[i * 2 + 1] = 18 + ((i - 2) / 5) * 18; }
-        add_server_slots(c, n, coords);
+        g_net_horse.entity_id = g_net.window_entity_id;
+        g_net_horse.size = n;
+        int size = 0, cols = 0, flags = 0;
+        Entity *he = net_horse_entity(g);
+        if (he && horse_inventory(he, &size, &cols, &flags)) {
+            g_net_horse.flags = flags;
+            g_net_horse.columns = cols;
+        } else {   /* (no such horse here: what the slot count implies) */
+            g_net_horse.flags = NHF_SADDLE | NHF_ARMOR;
+            g_net_horse.columns = (n - 2) / 3;
+        }
+        /* Slot.isEnabled == false: the slot stays (its index matters) but out of reach */
+        for (int i = 0; i < n; i++) {
+            ItemStack *st = net_window_slot(g_net.window_id, i);
+            if (!st) break;
+            if (i == 0) container_add(c, st, INV_TILE, 0, (g_net_horse.flags & NHF_SADDLE) ? 8 : -10000, 18, SK_CUSTOM);
+            else if (i == 1) container_add(c, st, INV_TILE, 1, (g_net_horse.flags & NHF_ARMOR) ? 8 : -10000, 36, SK_CUSTOM);
+            else {
+                int k = i - 2, cc = g_net_horse.columns > 0 ? g_net_horse.columns : 5;
+                int on = k < g_net_horse.columns * 3;
+                container_add(c, st, INV_TILE, i, on ? 80 + (k % cc) * 18 : -10000, 18 + (k / cc) * 18, SK_NORMAL);
+            }
+        }
         container_add_player_inventory(c, g->player, 8, 84);
+        c->custom_valid = net_horse_valid;
+        c->custom_limit = net_horse_limit;
         cs->draw_bg = horse_bg;
         cs->draw_fg = fg_left;
-        c->transfer = transfer_generic;
+        c->transfer = transfer_horse_net;
         break;
     }
     default: break;
@@ -901,7 +1138,7 @@ static Screen *factory(Game *g, int window_id, const char *type, const char *tit
 /* ================================================================== hooks installed on the connection */
 static struct {
     char text[512];
-    NetTextEvent events[8];
+    NetTextEvent events[16];
     int count;
 } g_chat_events[64];
 static int g_chat_event_head;
@@ -912,7 +1149,7 @@ void chat_add_events(const char *formatted, const NetTextEvent *events, int coun
     if (count <= 0) return;
     int i = g_chat_event_head++ % 64;
     snprintf(g_chat_events[i].text, sizeof g_chat_events[i].text, "%s", formatted);
-    g_chat_events[i].count = count > 8 ? 8 : count;
+    g_chat_events[i].count = count > 16 ? 16 : count;
     memcpy(g_chat_events[i].events, events, sizeof events[0] * (size_t)g_chat_events[i].count);
 }
 
@@ -944,6 +1181,34 @@ static void hook_display_title(Game *g, const char *title, const char *subtitle,
 
 static void hook_overlay_message(Game *g, const char *text) { hud_set_overlay_message(g, text, 0); }
 
+/* NarratorChatListener.say: getUnformattedText of the message, or for player chat (a chat.type.text translation)
+ * the same arguments in chat.type.text.narrate */
+static void hook_narrate(Game *g, int type, const char *json) {
+    (void)g;
+    if (!g_options.narrator || !narrator_active() || !json) return;
+    JVal *v = json_parse(json);
+    char *text;
+    if (v && v->type == J_OBJ && !strcmp(json_str(v, "translate", ""), "chat.type.text")) {
+        JVal *with = json_get(v, "with");
+        static const char HEAD[] = "{\"translate\":\"chat.type.text.narrate\",\"with\":";
+        Buf b = {0};
+        buf_push(&b, HEAD, sizeof HEAD - 1);
+        char *args = with ? json_to_text(with) : NULL;
+        buf_push(&b, args ? args : "[]", strlen(args ? args : "[]"));
+        free(args);
+        buf_push(&b, "}", 2);
+        text = net_text_format_json((const char *)b.data);
+        free(b.data);
+    } else {
+        text = net_text_format_json(json);
+    }
+    json_free(v);
+    net_strip_formatting(text);
+    narrator_chat(type, text);
+    free(text);
+}
+static void hook_default_title_times(Game *g) { (void)g; hud_set_default_title_times(); }
+
 /* SPacketChangeGameState 4 with value 0: GuiDownloadTerrain until the server's Respawn / position arrive */
 static void hook_download_terrain(Game *g) { game_display_screen(g, screen_loading(i18n("multiplayer.downloadingTerrain"))); }
 
@@ -957,6 +1222,22 @@ static void hook_stats_updated(Game *g) { (void)g; stats_screen_updated(); }
 
 /* SPacketPlaceGhostRecipe -> the open screen's GuiRecipeBook.setupGhostRecipe */
 static void hook_place_ghost_recipe(Game *g, int recipe) { (void)g; recipe_book_server_ghost(recipe); }
+
+/* NetHandlerPlayClient.handleChangeGameState(5): GuiScreenDemo, or one of its help lines into the chat with the
+ * keys' current names */
+static void hook_demo_event(Game *g, float value) {
+    #define KN(k) key_display_name(g_options.keys[k].code)
+    char a[32], b[32], c[32], d[32];
+    snprintf(a, sizeof a, "%s", KN(KB_FORWARD));
+    snprintf(b, sizeof b, "%s", KN(KB_LEFT));
+    snprintf(c, sizeof c, "%s", KN(KB_BACK));
+    snprintf(d, sizeof d, "%s", KN(KB_RIGHT));
+    if (value == 0.0f) game_display_screen(g, screen_demo());
+    else if (value == 101.0f) game_chat(g, "%s", i18n_fmt("demo.help.movement", a, b, c, d));
+    else if (value == 102.0f) { snprintf(a, sizeof a, "%s", KN(KB_JUMP)); game_chat(g, "%s", i18n_fmt("demo.help.jump", a)); }
+    else if (value == 103.0f) { snprintf(a, sizeof a, "%s", KN(KB_INVENTORY)); game_chat(g, "%s", i18n_fmt("demo.help.inventory", a)); }
+    #undef KN
+}
 
 /* GameSettings.getKeyDisplayString for TextComponentKeybind */
 static const char *keybind_display(const char *id) {
@@ -975,7 +1256,10 @@ void net_gui_init(void) {
     g_net_hooks.download_terrain = hook_download_terrain;
     g_net_hooks.display_title = hook_display_title;
     g_net_hooks.overlay_message = hook_overlay_message;
+    g_net_hooks.narrate = hook_narrate;
+    g_net_hooks.default_title_times = hook_default_title_times;
     g_net_hooks.place_ghost_recipe = hook_place_ghost_recipe;
+    g_net_hooks.demo_event = hook_demo_event;
     g_net_hooks.stats_updated = hook_stats_updated;
     g_chat_event_head = 0;
     memset(g_chat_events, 0, sizeof g_chat_events);
@@ -1197,13 +1481,15 @@ void net_tab_overlay_draw(Game *g) {
         gui_draw_rect(x, ry, x + column_width, ry + 8, 0x20FFFFFFu);
         glColor4f(1, 1, 1, 1);
         if (heads) {
-            /* the skin's face and (when worn) hat layer; Dinnerbone / Grumm wearing a cape are drawn upside down */
-            int flip = g->player && !strcmp(list[i].name, sb_player_name()) && g_options.model_parts[0] &&
+            /* the skin's face and (when worn) hat layer; Dinnerbone / Grumm wearing a cape are drawn upside down.
+             * rendering (rnd): the entry's own skin (skins.c), and the cape / hat parts of whichever player entity
+             * has the entry's UUID (World.getPlayerEntityByUUID), not only the local player's */
+            Entity *pe = skins_player_by_uuid(g->world, list[i].uuid);
+            int flip = pe && skins_wearing(pe, SKIN_PART_CAPE) &&
                        (!strcmp(list[i].name, "Dinnerbone") || !strcmp(list[i].name, "Grumm"));
-            tex_bind("textures/entity/steve.png");
+            tex_bind(skins_for_uuid(list[i].uuid));
             gui_draw_tex_scaled(x, ry, 8.0f, (float)(8 + (flip ? 8 : 0)), 8, flip ? -8 : 8, 8, 8, 64.0f, 64.0f);
-            int is_me = g->player && !strcmp(list[i].name, sb_player_name());
-            if (is_me && g_options.model_parts[6])
+            if (pe && skins_wearing(pe, SKIN_PART_HAT))
                 gui_draw_tex_scaled(x, ry, 40.0f, (float)(8 + (flip ? 8 : 0)), 8, flip ? -8 : 8, 8, 8, 64.0f, 64.0f);
             x += 9;
         }
@@ -1324,38 +1610,33 @@ void net_sidebar_draw(Game *g) {
 }
 
 /* ================================================================== chat click / hover events */
-/* GuiNewChat.getChatComponent: hud_chat_line_at (gui.c) maps the mouse to a chat message and a pixel column in it. */
-/* byte offset in a formatted string at pixel x (FontRenderer.trimStringToWidth) */
-static int byte_offset_at(const char *s, int x) {
-    char buf[512];
-    for (size_t n = 0; n < sizeof buf - 1 && s[n]; n++) {
-        memcpy(buf, s, n + 1);
-        buf[n + 1] = 0;
-        if (font_width(buf) > x) return (int)n;
-    }
-    return (int)strlen(s);
-}
-
-const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y) {
-    int col = 0;
-    int line = hud_chat_line_at(g, mouse_x, mouse_y, &col);   /* gui.c: the drawn (wrapped, scaled) chat layout */
-    if (line < 0) return NULL;
-    const char *text = g->chat[line].text;
+/* GuiNewChat.getChatComponent: hud_chat_component_at (gui.c) finds the component under the pointer in the drawn
+ * lines - the message it came from and its place in it - and the message's events say what that component does. */
+/* the event of a message's component that starts at off (the innermost span there), or NULL */
+const NetTextEvent *chat_event_in(const char *text, int off) {
+    if (!text) return NULL;
     for (int k = 0; k < 64; k++) {
         if (!g_chat_events[k].count || strcmp(g_chat_events[k].text, text)) continue;
-        int off = byte_offset_at(text, col);
+        const NetTextEvent *found = NULL;   /* the innermost span: spans are recorded parent first */
         for (int e = 0; e < g_chat_events[k].count; e++) {
             const NetTextEvent *ev = &g_chat_events[k].events[e];
-            if (off >= ev->start && off < ev->end) return ev;
+            if (off >= ev->start && off < ev->end) found = ev;
         }
-        return NULL;
+        return found;
     }
     return NULL;
 }
 
+const NetTextEvent *chat_event_at(Game *g, int mouse_x, int mouse_y) {
+    (void)mouse_x; (void)mouse_y;   /* (getChatComponent reads Mouse.getX / getY itself) */
+    int off = 0;
+    const char *text = hud_chat_component_at(g, &off);
+    return text ? chat_event_in(text, off) : NULL;
+}
+
 int net_chat_hover(Game *g, int mouse_x, int mouse_y, char *out, size_t n) {
     const NetTextEvent *ev = chat_event_at(g, mouse_x, mouse_y);
-    if (!ev || !ev->hover[0]) return 0;
+    if (!ev || ev->hover_action != NET_HOVER_TEXT) return 0;
     snprintf(out, n, "%s", ev->hover);
     return 1;
 }

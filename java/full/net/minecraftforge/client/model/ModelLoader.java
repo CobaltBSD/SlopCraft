@@ -97,8 +97,18 @@ public final class ModelLoader extends net.minecraft.client.renderer.block.model
 
     public boolean isLoading() { return isLoading; }
 
+    /** ModelBakery.registerVariantNames, which Forge runs as the item models start loading (loadItemModels), before the
+     *  stitch: vanilla's items' variant names and every one a mod registered (Forge's customVariantNames, which
+     *  setCustomModelResourceLocation adds to) - what getVariantNames answers from then on. A mod's own model loader
+     *  asks it for an item's locations (CodeChicken Lib's blockstate loader, at the stitch). slopcraft.forge.client.Models
+     *  calls this as soon as it has made a loader. */
+    public void sc_registerVariantNames() { registerVariantNames(); }
+
     public static void setCustomModelResourceLocation(Item item, int metadata, ModelResourceLocation model) {
         customModels.put(Pair.of(item.delegate, metadata), model);
+        // as Forge's: the location is one of the item's variant names from then on (ModelBakery.getVariantNames),
+        // which is where a model loader of a mod's looks for an item's locations (CodeChicken Lib's blockstate loader)
+        net.minecraft.client.renderer.block.model.ModelBakery.registerItemVariants(item, model);
     }
 
     public static void setCustomStateMapper(Block block, IStateMapper mapper) { customStateMappers.put(block.delegate, mapper); }
@@ -254,9 +264,13 @@ public final class ModelLoader extends net.minecraft.client.renderer.block.model
     public Map<ModelResourceLocation, IBakedModel> sc_bake(Function<ResourceLocation, TextureAtlasSprite> textureGetter) {
         Map<IModel, IBakedModel> baked = new IdentityHashMap<>();
         Map<ModelResourceLocation, IBakedModel> out = new LinkedHashMap<>();
+        // setupModelRegistry's bar, a step per model as Forge's (the same model at many locations is baked once)
+        net.minecraftforge.fml.common.ProgressManager.ProgressBar bar =
+            net.minecraftforge.fml.common.ProgressManager.push("ModelLoader: baking", stateModels.size());
         for (Map.Entry<ModelResourceLocation, IModel> e : stateModels.entrySet()) {
             IModel model = e.getValue();
             IBakedModel b = baked.get(model);
+            bar.step(e.getKey().toString());
             if (b == null && !baked.containsKey(model)) {
                 try {
                     b = model.bake(model.getDefaultState(), DefaultVertexFormats.ITEM, textureGetter);
@@ -268,6 +282,7 @@ public final class ModelLoader extends net.minecraft.client.renderer.block.model
             }
             if (b != null) out.put(e.getKey(), b);
         }
+        net.minecraftforge.fml.common.ProgressManager.pop(bar);
         return out;
     }
 

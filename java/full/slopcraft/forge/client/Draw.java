@@ -31,9 +31,9 @@ public final class Draw {
         DEPTH_FUNC = 16, POLYGON_OFFSET = 17, DRAW = 18, TEXT = 19, ITEM = 20, BLOCK = 21, MATRIX_MODE = 22,
         LOAD_IDENTITY = 23, SKULL = 24, FOG = 25, CULL_FACE = 26, TEX_ENV = 27, TEX_ENV_COLOR = 28, FOGI = 29,
         PUSH_ATTRIB = 30, POP_ATTRIB = 31, LOAD_MATRIX = 32, CLEAR = 33, BLEND_COLOR = 34, BLEND_EQUATION = 35, FOGF = 36,
-        FOGV = 37;
+        FOGV = 37, STD_LIGHTING = 38, NORMAL = 39, ACTIVE_TEXTURE = 40, MULTI_TEX_COORD = 41, LIGHTMAP = 42, BLEND_FUNC_SEPARATE = 43, CALL_GL_LIST = 44;
     public static final int CAP_BLEND = 1, CAP_TEXTURE = 2, CAP_DEPTH = 3, CAP_CULL = 4, CAP_LIGHTING = 5, CAP_ALPHA = 6,
-        CAP_FOG = 7, CAP_RESCALE_NORMAL = 8, CAP_POLYGON_OFFSET = 9, CAP_COLOR_MATERIAL = 10;
+        CAP_FOG = 7, CAP_RESCALE_NORMAL = 8, CAP_POLYGON_OFFSET = 9, CAP_COLOR_MATERIAL = 10, CAP_NORMALIZE = 11;
     public static final int VF_TEX = 1, VF_COLOR = 2, VF_LIGHT = 4, VF_NORMAL = 8;
     static final int PASS_TILES = 0, PASS_WORLD = 1, PASS_HUD = 2;
 
@@ -66,6 +66,7 @@ public final class Draw {
     }
 
     private static void op(int... v) {
+        if (compiling >= 0 && v.length > 0 && v[0] != CALL_GL_LIST) GLBridge.after();
         if (nops + v.length > ops.length) ops = java.util.Arrays.copyOf(ops, Math.max(ops.length * 2, nops + v.length));
         System.arraycopy(v, 0, ops, nops, v.length);
         nops += v.length;
@@ -104,30 +105,70 @@ public final class Draw {
         if (on && m16 != null && m16.length >= 16) { float[] m = java.util.Arrays.copyOf(m16, 16); op(MULT_MATRIX); fl(m); track(MULT_MATRIX, m); }
     }
     public static void color(float r, float g, float b, float a) { if (on) { op(COLOR); fl(r, g, b, a); } }
-    public static void bind(String location) { if (on && unit0()) op(BIND, str(location)); }
-    public static void enable(int cap) { if (on && (cap != CAP_TEXTURE || unit0())) op(ENABLE, cap); }
-    public static void disable(int cap) { if (on && (cap != CAP_TEXTURE || unit0())) op(DISABLE, cap); }
+    public static void bind(String location) { if (on) op(BIND, str(location)); }
+    public static void enable(int cap) { if (on) op(ENABLE, cap); else if (GuiOps.recording()) guiCap(cap, true); }
+    public static void disable(int cap) { if (on) op(DISABLE, cap); else if (GuiOps.recording()) guiCap(cap, false); }
 
-    /* ---- the texture unit (GL13.glActiveTexture, OpenGlHelper.setActiveTexture): the replay draws with unit 0; the
-     * second unit is the engine's light map, which it sets itself, so what a mod does there (vanilla's
-     * disableLightmap / enableLightmap: the unit's texturing and binding) is the engine's light, not drawing */
+    /** r4: a capability a screen's drawing turns on or off through a path of the world's (GL11.glEnable, a recorder) */
+    private static void guiCap(int cap, boolean e) {
+        switch (cap) {
+            case CAP_BLEND: GuiOps.blend(e); break;
+            case CAP_TEXTURE: GuiOps.texture(e); break;
+            case CAP_DEPTH: GuiOps.capability(2929, e); break;
+            case CAP_ALPHA: GuiOps.capability(3008, e); break;
+            case CAP_CULL: GuiOps.capability(2884, e); break;
+            case CAP_FOG: GuiOps.capability(2912, e); break;
+            default: break;
+        }
+    }
+
+    /* ---- the texture unit (GL13.glActiveTexture, OpenGlHelper.setActiveTexture): what a mod binds, enables and sets
+     * the environment of is on the unit it made active, as in GL - the light map's (unit 1), or the third a hurt
+     * mob's red flash is drawn with (RenderLivingBase.setBrightness) */
     private static int activeUnit = 33984;                 // GL_TEXTURE0
-    public static void activeTexture(int unit) { activeUnit = unit; }
+    public static void activeTexture(int unit) {
+        if (unit < 33984 || unit > 33984 + 31) return;
+        if (on && unit != activeUnit) op(ACTIVE_TEXTURE, unit);
+        else if (GuiOps.recording() && unit != activeUnit) GuiOps.activeTexture(unit);   // r4: a screen's units too
+        activeUnit = unit;
+    }
     public static boolean unit0() { return activeUnit == 33984; }
+    /** the active texture unit, 0 for GL_TEXTURE0 */
+    public static int activeUnitIndex() { return activeUnit - 33984; }
+
+    /* ---- the light map (EntityRenderer.enableLightmap / disableLightmap: the engine's light map texture on unit 1,
+     * the coordinates 0..240 mapped onto its texels) and the coordinates a vertex without its own takes
+     * (OpenGlHelper.setLightmapTextureCoords: glMultiTexCoord2f on a unit - a glowing layer's full brightness, the
+     * light of the block an entity or tile entity stands in) */
+    public static void lightmap(boolean enable) { if (on) op(LIGHTMAP, enable ? 1 : 0); else if (GuiOps.recording()) GuiOps.lightmap(enable); }
+    public static void multiTexCoord(int unit, float s, float t) {
+        if (on) { op(MULTI_TEX_COORD, unit); fl(s, t); }
+        else if (GuiOps.recording()) GuiOps.multiTexCoord(unit, s, t);
+    }
 
     /* ---- state the replay sets (mods_draw.c): the texture environment, fog parameters, the attribute stack, cull
      * face, a loaded matrix, clears, the blend colour and equation */
-    public static void texEnv(int target, int pname, int param) { if (on && unit0()) op(TEX_ENV, target, pname, param); }
+    public static void texEnv(int target, int pname, int param) { if (on) op(TEX_ENV, target, pname, param); }
     public static void texEnvColor(int target, int pname, java.nio.FloatBuffer b) {
-        if (!on || !unit0() || b == null || b.remaining() < 4) return;
+        if (!on || b == null || b.remaining() < 4) return;
         int at = b.position();
         op(TEX_ENV_COLOR, target, pname);
         fl(b.get(at), b.get(at + 1), b.get(at + 2), b.get(at + 3));
     }
-    public static void fogi(int pname, int param) { if (on) op(FOGI, pname, param); else Sky.fogi(pname, param); }
-    public static void fogf(int pname, float param) { if (on) { op(FOGF, pname); fl(param); } }
+    public static void fogi(int pname, int param) {
+        if (on) op(FOGI, pname, param);
+        else if (GuiOps.recording()) GuiOps.fogi(pname, param);      // r4: a screen's fog
+        else Sky.fogi(pname, param);
+    }
+    public static void fogf(int pname, float param) { if (on) { op(FOGF, pname); fl(param); } else if (GuiOps.recording()) GuiOps.fogf(pname, param); }
     public static void fogv(int pname, java.nio.FloatBuffer b) {
-        if (!on || b == null || b.remaining() < 1) return;
+        if (b == null || b.remaining() < 1) return;
+        if (!on && GuiOps.recording()) {
+            int at = b.position(), n = Math.min(4, b.remaining());
+            GuiOps.fogv(pname, b.get(at), n > 1 ? b.get(at + 1) : 0.0F, n > 2 ? b.get(at + 2) : 0.0F, n > 3 ? b.get(at + 3) : 0.0F);
+            return;
+        }
+        if (!on) return;
         int at = b.position(), n = Math.min(4, b.remaining());
         op(FOGV, pname);
         fl(b.get(at), n > 1 ? b.get(at + 1) : 0.0F, n > 2 ? b.get(at + 2) : 0.0F, n > 3 ? b.get(at + 3) : 0.0F);
@@ -168,7 +209,7 @@ public final class Draw {
         return r;
     }
 
-    private static void resetTracking() { mv = identity(); mvAbsolute = false; MV_STACK.clear(); matrixMode = 5888; activeUnit = 33984; }
+    private static void resetTracking() { mv = identity(); mvAbsolute = false; MV_STACK.clear(); matrixMode = 5888; activeUnit = 33984; GLTextures.resetBound(); }
 
     /** the modelview tracking of one recorded matrix op (texture-matrix ops leave it alone) */
     private static void track(int code, float[] a) {
@@ -193,6 +234,7 @@ public final class Draw {
             }
             case MULT_MATRIX: mv = mul(mv, a); break;
             case LOAD_MATRIX: mv = a.clone(); mvAbsolute = true; break;
+            case LOAD_IDENTITY: mv = identity(); mvAbsolute = true; break;
             default: break;
         }
     }
@@ -218,9 +260,14 @@ public final class Draw {
     public static String glString(int name) { return GLInfo.string(name); }
     public static void depthMask(boolean b) { if (on) op(DEPTH_MASK, b ? 1 : 0); }
     public static void blendFunc(int src, int dst) { if (on) op(BLEND_FUNC, src, dst); }
+    public static void blendFuncSeparate(int src, int dst, int srcA, int dstA) { if (on) op(BLEND_FUNC_SEPARATE, src, dst, srcA, dstA); }
     public static void lineWidth(float w) { if (on) { op(LINE_WIDTH); fl(w); } }
     public static void alphaFunc(int func, float ref) { if (on) { op(ALPHA_FUNC, func); fl(ref); } }
     public static void shade(boolean smooth) { if (on) op(SHADE, smooth ? 1 : 0); }
+    /** RenderHelper's lights: 0 off, 1 the standard item lighting at the current matrix, 2 the GUI's */
+    public static void stdLighting(int kind) { if (on) op(STD_LIGHTING, kind); }
+    /** GlStateManager.glNormal3f: the current normal */
+    public static void normal(float x, float y, float z) { if (on) { op(NORMAL); fl(x, y, z); } }
     public static void depthFunc(int func) { if (on) op(DEPTH_FUNC, func); }
     /** GlStateManager.cullFace: which faces GL_CULL_FACE culls (the replay's attributes put it back afterwards) */
     public static void cullFace(int mode) { if (on) op(CULL_FACE, mode); }
@@ -235,7 +282,9 @@ public final class Draw {
 
     /** GlStateManager.matrixMode: GL_MODELVIEW (5888) or GL_TEXTURE (5890) - an enchantment glint scrolls the latter */
     public static void matrixMode(int mode) { if (on) { op(MATRIX_MODE, mode); track(MATRIX_MODE, new float[] {mode}); } }
-    public static void loadIdentity() { if (on) op(LOAD_IDENTITY); }
+    /** glLoadIdentity of the current matrix: the modelview's is the identity, not the camera (a mod drawing into a
+     *  framebuffer of its own sets its own view) */
+    public static void loadIdentity() { if (on) { op(LOAD_IDENTITY); track(LOAD_IDENTITY, null); } }
 
     /** TileEntitySkullRenderer.renderSkull: the engine's skull model (a head a mob wears, LayerCustomHead) */
     public static void skull(float x, float y, float z, int facing, float rotation, int type, float anim) {
@@ -263,9 +312,9 @@ public final class Draw {
 
     /** the int arguments each op carries (the floats follow in f in the same order) */
     private static final int[] ARGS = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 0, 1, 1, 1, 0, 3, 3, 3, 2, 1, 0, 2, 1, 1, 3, 2, 2, 1, 0, 0,
-                                       1, 0, 1, 1, 1};
+                                       1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 4, 1};
 
-    private static final class DisplayList { int[] ops; float[] f; String[] strings; }
+    private static final class DisplayList { int[] ops; float[] f; String[] strings; int[] glLists; }
     private static final java.util.Map<Integer, DisplayList> LISTS = new java.util.HashMap<>();
     private static int nextList = 1;
 
@@ -276,7 +325,25 @@ public final class Draw {
 
     public static synchronized int genLists(int range) { int id = nextList; nextList += Math.max(1, range); return id; }
 
-    public static void deleteLists(int list, int range) { for (int i = 0; i < range; i++) LISTS.remove(list + i); }
+    public static void deleteLists(int list, int range) { for (int i = 0; i < range; i++) forget(LISTS.remove(list + i)); }
+
+    /** a list's GL display lists (its mod's own GL calls) deleted with it */
+    private static void forget(DisplayList d) {
+        if (d == null || d.glLists == null) return;
+        for (int id : d.glLists) GLBridge.deleteList(id);
+    }
+
+    /* ---- a mod's own GL calls while it compiles a list (GLBridge.sync): they go into a GL display list of their own
+     * - GL compiling what it compiles into lists and doing at once what it does not (a query, a buffer's data, a
+     * framebuffer's binding) - which the recording calls in their place */
+    private static final List<Integer> compiledGl = new ArrayList<>();
+    public static boolean compilingList() { return compiling >= 0; }
+    /** the GL list a raw call during the compilation goes into, opened (0: none could be) and called in its place */
+    static int rawListOpen() {
+        int id = GLBridge.listBegin();
+        if (id != 0) { op(CALL_GL_LIST, id); compiledGl.add(id); }
+        return id;
+    }
 
     private static int vertexFloats(int fmt) {
         return 3 + ((fmt & VF_TEX) != 0 ? 2 : 0) + ((fmt & VF_COLOR) != 0 ? 4 : 0) + ((fmt & VF_LIGHT) != 0 ? 2 : 0) + ((fmt & VF_NORMAL) != 0 ? 3 : 0);
@@ -286,6 +353,7 @@ public final class Draw {
 
     public static void newList(int list, int mode) {
         if (compiling >= 0) endList();
+        compiledGl.clear();
         savedMv = mv; savedMvAbs = mvAbsolute; savedMvStack = new java.util.ArrayDeque<>(MV_STACK);
         savedOps = ops; savedF = f; savedNops = nops; savedNf = nf; savedStrings = new ArrayList<>(strings); savedOn = on;
         ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
@@ -296,11 +364,17 @@ public final class Draw {
 
     public static void endList() {
         if (compiling < 0) return;
+        GLBridge.after();
         DisplayList d = new DisplayList();
         d.ops = java.util.Arrays.copyOf(ops, nops);
         d.f = java.util.Arrays.copyOf(f, nf);
         d.strings = strings.toArray(new String[0]);
-        LISTS.put(compiling, d);
+        if (!compiledGl.isEmpty()) {
+            d.glLists = new int[compiledGl.size()];
+            for (int i = 0; i < d.glLists.length; i++) d.glLists[i] = compiledGl.get(i);
+            compiledGl.clear();
+        }
+        forget(LISTS.put(compiling, d));
         int list = compiling;
         compiling = -1;
         ops = savedOps; f = savedF; nops = savedNops; nf = savedNf;
@@ -314,6 +388,7 @@ public final class Draw {
 
     public static void callList(int list) {
         DisplayList d = LISTS.get(list);
+        if (d != null && !on && GuiOps.recording()) { callListGui(d); return; }
         if (!on || d == null) return;
         int base = strings.size();
         for (String s : d.strings) strings.add(s);
@@ -324,7 +399,7 @@ public final class Draw {
             int code = ops[i];
             if (code == BIND || code == TEXT) ops[i + 1] += base;
             int nfl = code == DRAW ? ops[i + 3] * vertexFloats(ops[i + 2]) : code >= 0 && code < FLOATS.length ? Math.max(0, FLOATS[code]) : 0;
-            if (code == PUSH || code == POP) track(code, null);
+            if (code == PUSH || code == POP || code == LOAD_IDENTITY) track(code, null);
             else if (code == MATRIX_MODE) track(code, new float[] {ops[i + 1]});
             else if ((code == TRANSLATE || code == ROTATE || code == SCALE || code == MULT_MATRIX || code == LOAD_MATRIX) && fi + nfl <= d.f.length)
                 track(code, java.util.Arrays.copyOfRange(d.f, fi, fi + nfl));
@@ -332,6 +407,69 @@ public final class Draw {
             i += 1 + (code >= 0 && code < ARGS.length ? ARGS[code] : 0);
         }
         fl(d.f);
+    }
+
+    /** a display list called on a screen or over the HUD (a model a screen draws: ModelRenderer compiles its boxes
+     *  into one): its recording as the GUI drawing it is (GuiOps), what the GUI's replay draws - the matrices, the
+     *  colour and texture, blending, the depth and alpha tests, the item lighting, vertices, text, a mod's own GL */
+    private static void callListGui(DisplayList d) {
+        float[] f = d.f;
+        int fi = 0;
+        for (int i = 0; i < d.ops.length; ) {
+            int code = d.ops[i];
+            if (code <= 0 || code >= ARGS.length) break;
+            int na = ARGS[code];
+            if (i + na >= d.ops.length) break;
+            int a1 = na > 0 ? d.ops[i + 1] : 0;
+            int nfl = code == DRAW ? d.ops[i + 3] * vertexFloats(d.ops[i + 2]) : Math.max(0, FLOATS[code]);
+            if (fi + nfl > f.length) break;
+            switch (code) {
+                case PUSH: GuiOps.push(); break;
+                case POP: GuiOps.pop(); break;
+                case TRANSLATE: GuiOps.translate(f[fi], f[fi + 1], f[fi + 2]); break;
+                case ROTATE: GuiOps.rotate(f[fi], f[fi + 1], f[fi + 2], f[fi + 3]); break;
+                case SCALE: GuiOps.scale(f[fi], f[fi + 1], f[fi + 2]); break;
+                case MULT_MATRIX: GuiOps.mult(java.util.Arrays.copyOfRange(f, fi, fi + 16)); break;
+                case LOAD_MATRIX: GuiOps.loadIdentity(); GuiOps.mult(java.util.Arrays.copyOfRange(f, fi, fi + 16)); break;
+                case LOAD_IDENTITY: GuiOps.loadIdentity(); break;
+                case MATRIX_MODE: GuiOps.matrixMode(a1); break;
+                case COLOR: GuiOps.color(f[fi], f[fi + 1], f[fi + 2], f[fi + 3]); break;
+                case BIND: if (a1 >= 0 && a1 < d.strings.length) GuiOps.bind(d.strings[a1]); break;
+                case ENABLE: case DISABLE: {
+                    boolean e = code == ENABLE;
+                    switch (a1) {
+                        case CAP_BLEND: GuiOps.blend(e); break;
+                        case CAP_TEXTURE: GuiOps.texture(e); break;
+                        case CAP_DEPTH: GuiOps.capability(2929, e); break;
+                        case CAP_ALPHA: GuiOps.capability(3008, e); break;
+                        case CAP_CULL: GuiOps.capability(2884, e); break;
+                        default: break;
+                    }
+                    break;
+                }
+                case DEPTH_MASK: GuiOps.depthMask(a1 != 0); break;
+                case DEPTH_FUNC: GuiOps.depthFunc(a1); break;
+                case BLEND_FUNC: GuiOps.blendFunc(a1, d.ops[i + 2]); break;
+                case BLEND_FUNC_SEPARATE: GuiOps.blendFuncSeparate(a1, d.ops[i + 2], d.ops[i + 3], d.ops[i + 4]); break;
+                case ALPHA_FUNC: GuiOps.alphaFunc(a1, f[fi]); break;
+                case CLEAR: GuiOps.clear(a1); break;
+                case STD_LIGHTING: GuiOps.stdLighting(a1); break;
+                case DRAW: GuiOps.vertices(d.ops[i + 1], d.ops[i + 2], d.ops[i + 3], java.util.Arrays.copyOfRange(f, fi, fi + nfl), nfl); break;
+                case TEXT: if (a1 >= 0 && a1 < d.strings.length) GuiOps.text(d.strings[a1], f[fi], f[fi + 1], d.ops[i + 3], d.ops[i + 2] != 0); break;
+                case CALL_GL_LIST: GuiOps.callGlList(a1); break;
+                // r4: the units, the light map and the fog, as a screen's own drawing has them
+                case ACTIVE_TEXTURE: GuiOps.activeTexture(a1); break;
+                case LIGHTMAP: GuiOps.lightmap(a1 != 0); break;
+                case MULTI_TEX_COORD: GuiOps.multiTexCoord(a1, f[fi], f[fi + 1]); break;
+                case FOG: GuiOps.fog(a1, f[fi], f[fi + 1], f[fi + 2]); break;
+                case FOGI: GuiOps.fogi(a1, d.ops[i + 2]); break;
+                case FOGF: GuiOps.fogf(a1, f[fi]); break;
+                case FOGV: GuiOps.fogv(a1, f[fi], f[fi + 1], f[fi + 2], f[fi + 3]); break;
+                default: break;
+            }
+            fi += nfl;
+            i += 1 + na;
+        }
     }
 
     /** a recording of its own (a mod's sky or weather renderer, slopcraft.forge.client.Sky): {ops, f, strings, FALSE} */
@@ -352,6 +490,28 @@ public final class Draw {
         return out;
     }
 
+    /** a recording of what r draws, which the engine replays at once where it asked for it - at the GL matrix it has
+     *  there, a mod's own GL calls splitting it (RenderHooks: a player's layers, a render event's handlers):
+     *  {ops, f, strings, FALSE} */
+    static Object[] recordHere(Runnable r) {
+        int[] savedOps = ops; float[] savedF = f; int sn = nops, sf = nf; List<String> ss = new ArrayList<>(strings); boolean son = on;
+        boolean sfl = flushable;
+        int savedUnit = activeUnit;
+        ops = new int[256]; f = new float[1024]; nops = nf = 0; strings.clear();
+        on = true;
+        resetTracking();
+        flushable = true;
+        try { r.run(); }
+        catch (Throwable t) {
+            net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().sc_abandon();
+            if (FAILED.add(r.getClass())) { Host.log(1, "forge: drawing for the engine failed: " + t); Host.logThrowable(t); }
+        }
+        Object[] out = {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0]), Boolean.FALSE};
+        ops = savedOps; f = savedF; nops = sn; nf = sf; strings.clear(); strings.addAll(ss); on = son; flushable = sfl;
+        activeUnit = savedUnit;
+        return out;
+    }
+
     /** the engine's XFS_* transform slot (render_mobs.h) as the perspective it is */
     static net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType transformType(int slot) {
         switch (slot) {
@@ -366,6 +526,11 @@ public final class Draw {
             default: return net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType.NONE;
         }
     }
+
+    private static int itemRendererDepth;
+
+    /** a built-in item model is being drawn (itemStack): RenderItem.renderItem(stack, model) draws as vanilla's */
+    public static boolean inItemRenderer() { return itemRendererDepth > 0; }
 
     /** a Forge item whose model is builtin/entity (render_tile.c): its TileEntityItemStackRenderer's drawing, recorded
      *  on its own - the engine replays it at the matrix it set up for the item */
@@ -389,9 +554,29 @@ public final class Draw {
                     m = m.getOverrides().handleItemState(m, s, Minecraft.getMinecraft().world, Minecraft.getMinecraft().player);
                     if (m != null) m.handlePerspective(transformType(slot));
                 }
-                color(1.0F, 1.0F, 1.0F, 1.0F);
-                enable(CAP_RESCALE_NORMAL);
-                s.getItem().getTileEntityItemStackRenderer().renderByItem(s);
+                net.minecraft.client.renderer.RenderItem ri = Minecraft.getMinecraft().getRenderItem();
+                if (m != null && ri != null && ri.getClass() != net.minecraft.client.renderer.RenderItem.class) {
+                    // a mod's RenderItem (CodeChicken Lib's CCRenderItem) in Minecraft's: under Forge every item is
+                    // drawn through it, renderItem(stack, model) - where it draws the models it draws itself (an
+                    // IItemRenderer: Avaritia's halo and cosmic items) and hands the rest back to vanilla's. The
+                    // engine's matrix is vanilla's after renderItem's translate(-0.5), which that call makes again.
+                    itemRendererDepth++;
+                    try {
+                        net.minecraft.client.renderer.GlStateManager.pushMatrix();
+                        net.minecraft.client.renderer.GlStateManager.translate(0.5F, 0.5F, 0.5F);
+                        // with the block atlas bound, as vanilla's renderItemModel binds it before renderItem: a
+                        // renderer that draws baked quads takes it for granted (Avaritia's cosmic items)
+                        Minecraft.getMinecraft().getTextureManager().bindTexture(net.minecraft.client.renderer.texture.TextureMap.LOCATION_BLOCKS_TEXTURE);
+                        ri.renderItem(s, m);
+                        net.minecraft.client.renderer.GlStateManager.popMatrix();
+                    } finally {
+                        itemRendererDepth--;
+                    }
+                } else {
+                    color(1.0F, 1.0F, 1.0F, 1.0F);
+                    enable(CAP_RESCALE_NORMAL);
+                    s.getItem().getTileEntityItemStackRenderer().renderByItem(s);
+                }
             }
         } catch (Throwable t) {
             net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().sc_abandon();
@@ -401,10 +586,15 @@ public final class Draw {
                 Host.logThrowable(t);
             }
         }
+        // -Dslopcraft.forge.dumpItem=<registry name>: that built-in item's recording, once, in the log (a debugging aid)
+        if (DUMP_ITEM != null && s != null && !s.isEmpty() && DUMP_ITEM.equals(String.valueOf(s.getItem().getRegistryName())) && DUMPED_ITEMS.add(slot)) dump();
         Object[] out = {java.util.Arrays.copyOf(ops, nops), java.util.Arrays.copyOf(f, nf), strings.toArray(new String[0]), Boolean.FALSE};
         ops = savedOps; f = savedF; nops = sn; nf = sf; strings.clear(); strings.addAll(ss); on = son; flushable = sfl;
         return out;
     }
+
+    private static final String DUMP_ITEM = System.getProperty("slopcraft.forge.dumpItem");
+    private static final java.util.Set<Integer> DUMPED_ITEMS = new java.util.HashSet<>();
 
     /* ---- the engine's pass (forge_ext.c) */
 
@@ -455,9 +645,10 @@ public final class Draw {
     private static final String[] NAMES = {"?", "PUSH", "POP", "TRANSLATE", "ROTATE", "SCALE", "MULT_MATRIX", "COLOR", "BIND", "ENABLE",
         "DISABLE", "DEPTH_MASK", "BLEND_FUNC", "LINE_WIDTH", "ALPHA_FUNC", "SHADE", "DEPTH_FUNC", "POLYGON_OFFSET", "DRAW", "TEXT", "ITEM",
         "BLOCK", "MATRIX_MODE", "LOAD_IDENTITY", "SKULL", "FOG", "CULL_FACE", "TEX_ENV", "TEX_ENV_COLOR", "FOGI", "PUSH_ATTRIB",
-        "POP_ATTRIB", "LOAD_MATRIX", "CLEAR", "BLEND_COLOR", "BLEND_EQUATION", "FOGF", "FOGV"};
+        "POP_ATTRIB", "LOAD_MATRIX", "CLEAR", "BLEND_COLOR", "BLEND_EQUATION", "FOGF", "FOGV", "STD_LIGHTING", "NORMAL",
+        "ACTIVE_TEXTURE", "MULTI_TEX_COORD", "LIGHTMAP", "BLEND_FUNC_SEPARATE", "CALL_GL_LIST"};
     private static final int[] FLOATS = {0, 0, 0, 3, 4, 3, 16, 4, 0, 0, 0, 0, 0, 1, 1, 0, 0, 2, -1, 2, 0, 1, 0, 0, 5, 3, 0, 0, 4, 0, 0,
-                                         0, 16, 0, 4, 0, 1, 4};
+                                         0, 16, 0, 4, 0, 1, 4, 0, 3, 0, 2, 0, 0, 0};
 
     private static void dump() {
         StringBuilder sb = new StringBuilder("draw dump:");
@@ -546,7 +737,12 @@ public final class Draw {
             if (s != null) fr.drawStringWithShadow(s, width - fr.getStringWidth(s) - 2, 2 + i * 10, 0xE0E0E0);
         }
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.TEXT));
-        element(parent, ElementType.CHAT);
+        // GuiIngameForge.renderChat: RenderGameOverlayEvent.Chat (its Pre, at the chat's corner: 0, height - 48), the
+        // chat, then Post(CHAT) - with GuiNewChat's lines the engine's as they are drawn (r4: Quark's item icons read
+        // them and the corner)
+        try { mc.ingameGUI.getChatGUI().sc_refresh(); } catch (Throwable t) { Host.log(1, "forge: the chat's lines: " + t); }
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Chat(parent, 0, height - 48));
+        post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.CHAT));
         post(new net.minecraftforge.client.event.RenderGameOverlayEvent.Post(parent, ElementType.ALL));
         // RenderTickEvent.END, after the frame's HUD: what a mod draws in it is drawn over the HUD, as in vanilla
         post(new net.minecraftforge.fml.common.gameevent.TickEvent.RenderTickEvent(
@@ -565,11 +761,10 @@ public final class Draw {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static void entities(World w, double[] cam, float partial) {
-        int[] ids = slopcraft.forge.Engine.javaEntities();
-        if (ids == null) ids = new int[0];
-        if (ids.length == 0 && w.weatherEffects.isEmpty()) return;
         Minecraft mc = Minecraft.getMinecraft();
         net.minecraft.client.renderer.entity.RenderManager rm = mc.getRenderManager();
+        // RenderGlobal.renderEntities sets these every frame, whether or not anything of a mod's is drawn: a mod that
+        // draws at RenderWorldLastEvent relative to the viewer (Neat's health bars) reads them
         rm.viewerPosX = cam[0]; rm.viewerPosY = cam[1]; rm.viewerPosZ = cam[2];
         rm.world = w;
         // RenderManager.cacheActiveRenderInfo: vanilla's own renderers (RenderSnowball's billboard) read the options,
@@ -580,6 +775,10 @@ public final class Draw {
             rm.playerViewX = mc.player.rotationPitch;
             rm.renderViewEntity = mc.player;
         }
+        rm.pointedEntity = mc.pointedEntity;     // RenderManager.cacheActiveRenderInfo: a mob's name tag shows when pointed at
+        int[] ids = slopcraft.forge.Engine.javaEntities();
+        if (ids == null) ids = new int[0];
+        if (ids.length == 0 && w.weatherEffects.isEmpty()) return;
         java.util.List<Entity> all = new java.util.ArrayList<>();
         for (int i = 0; i + 1 < ids.length; i += 2) {
             Entity e = slopcraft.forge.Peers.entity(w, ids[i], ids[i + 1]);
@@ -595,9 +794,15 @@ public final class Draw {
             double z = e.lastTickPosZ + (e.posZ - e.lastTickPosZ) * partial - cam[2];
             float yaw = e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * partial;
             try {
+                // RenderManager.renderEntityStatic: the entity's light on the light map's unit (full brightness when it
+                // burns), white
+                int light = e.isBurning() ? 0xF000F0 : e.getBrightnessForRender();
+                net.minecraft.client.renderer.OpenGlHelper.setLightmapTextureCoords(net.minecraft.client.renderer.OpenGlHelper.lightmapTexUnit,
+                                                                                    light % 65536, light / 65536);
                 color(1.0F, 1.0F, 1.0F, 1.0F);
                 push();
                 r.doRender(e, x, y, z, yaw, partial);
+                r.doRenderShadowAndFire(e, x, y, z, yaw, partial);   // RenderManager.renderEntity, after doRender
                 pop();
             } catch (Throwable t) {
                 pop();
@@ -613,7 +818,11 @@ public final class Draw {
         net.minecraft.client.particle.Particle.interpPosX = cam[0];
         net.minecraft.client.particle.Particle.interpPosY = cam[1];
         net.minecraft.client.particle.Particle.interpPosZ = cam[2];
-        try { mc.effectRenderer.renderParticles(mc.player, partial); }
+        try {
+            mc.effectRenderer.renderLitParticles(mc.player, partial);
+            stdLighting(0);
+            mc.effectRenderer.renderParticles(mc.player, partial);
+        }
         catch (Throwable t) { if (FAILED.add(net.minecraft.client.particle.Particle.class)) Host.log(1, "forge: drawing the mods' particles failed: " + t); }
     }
 
@@ -627,8 +836,24 @@ public final class Draw {
         if (w == null) return;
         double[] cam = wired ? nViewPos(partial) : null;
         if (cam == null) return;
-        entities(w, cam, partial);
-        particles(mc, cam, partial);
+        // EntityRenderer.renderWorldPass around RenderGlobal.renderEntities: the standard item lighting, and the light
+        // map on for the entities and tile entities, each drawn at its own light (setLightmapTextureCoords)
+        stdLighting(1);
+        mc.entityRenderer.enableLightmap();
+        try {
+            entities(w, cam, partial);
+            tileEntities(mc, w, cam, partial);
+            // then the particles, still with the light map: renderLitParticles under the item lighting, the rest
+            // without it (each particle's vertices carry their own light map coordinates)
+            particles(mc, cam, partial);
+        } finally {
+            stdLighting(0);
+            mc.entityRenderer.disableLightmap();
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void tileEntities(Minecraft mc, World w, double[] cam, float partial) {
         if (!TileRenderers.any()) return;
         net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher d = net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher.instance;
         net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher.staticPlayerX = cam[0];
@@ -644,6 +869,13 @@ public final class Draw {
             double dx = te.getPos().getX() - cam[0], dy = te.getPos().getY() - cam[1], dz = te.getPos().getZ() - cam[2];
             if (dx * dx + dy * dy + dz * dz >= te.getMaxRenderDistanceSquared() && !r.isGlobalRenderer(te)) continue;
             try {
+                // TileEntityRendererDispatcher.render(te, partialTicks, destroyStage): the item lighting, the light of
+                // the tile entity's block on the light map's unit, white
+                net.minecraft.client.renderer.RenderHelper.enableStandardItemLighting();
+                int light = w.getCombinedLight(te.getPos(), 0);
+                net.minecraft.client.renderer.OpenGlHelper.setLightmapTextureCoords(net.minecraft.client.renderer.OpenGlHelper.lightmapTexUnit,
+                                                                                    light % 65536, light / 65536);
+                color(1.0F, 1.0F, 1.0F, 1.0F);
                 r.render(te, dx, dy, dz, partial, -1, 1.0F);
             } catch (Throwable t) {
                 net.minecraft.client.renderer.Tessellator.getInstance().getBuffer().sc_abandon();

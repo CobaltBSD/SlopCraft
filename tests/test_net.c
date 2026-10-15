@@ -7,7 +7,8 @@
  *   clang -std=c99 -Wall -Wextra -Wno-unused-parameter -O2 -Isrc -Itools/deps/include tests/test_net.c \
  *     src/net_protocol.c src/net_crypto.c \
  *     src/net_socket.c src/net_dns.c src/net_client.c src/net_play.c src/world.c src/region.c src/block.c src/tileentity.c \
- *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c -o build/test_net.exe \
+ *     src/mathx.c src/util.c src/json.c src/nbt.c src/compress.c src/entity_net.c src/datafix.c src/net_fml.c \
+ *     -o build/test_net.exe \
  *     -lws2_32 -Ltools/deps/lib -lcrypto -lbcrypt -lcrypt32 -lz \
  *     && ./build/test_net.exe
  *   (entity_net.c is the real multiplayer entity code; the rest of the entity system is stubbed below; stats.c /
@@ -850,6 +851,38 @@ static const char *fake_score(const char *entry, const char *objective) {
     return !strcmp(entry, "Steve") && !strcmp(objective, "kills") ? "7" : "";
 }
 
+/* java.util.HashMap with tree bins against Java 8: 30 keys to grow the table to 64, then 16 keys that share one
+ * hashCode (Aa / BB) interleaved with 14 more of the same bucket - the bin becomes a TreeNode tree, whose order is
+ * the root first and then each node after its parent, and the equal hashes order by String.compareTo. The expected
+ * order was printed by Java 8's HashMap.values() after the same 60 put()s. */
+static void test_hashmap_tree_order(void) {
+    static const char *const K[60] = {"f0", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+        "f14", "f16", "f17", "f18", "f19", "f21", "f22", "f23", "f24", "f25", "f26", "f27", "f28", "f29", "f30", "f31",
+        "f32", "AaAaAaAa", "b24", "AaAaAaBB", "b46", "AaBBAaAa", "b68", "AaBBAaBB", "b181", "AaAaBBAa", "b280",
+        "AaAaBBBB", "b1091", "AaBBBBAa", "b1190", "AaBBBBBB", "b2081", "BBAaAaAa", "b2180", "BBAaAaBB", "b3071",
+        "BBBBAaAa", "b3093", "BBBBAaBB", "b3170", "BBAaBBAa", "b3192", "BBAaBBBB", "b3291", "BBBBBBAa", "BBBBBBBB"};
+    static const int JAVA[60] = {9, 11, 10, 13, 12, 0, 14, 1, 16, 2, 15, 3, 4, 17, 5, 6, 7, 8, 18, 31, 35, 39, 41, 47,
+        49, 55, 20, 19, 22, 21, 24, 23, 26, 25, 27, 29, 28, 36, 32, 46, 48, 54, 56, 50, 52, 58, 59, 30, 34, 38, 40, 42,
+        44, 37, 33, 43, 45, 51, 53, 57};
+    int32_t h[60];
+    int perm[60], same = 1;
+    for (int i = 0; i < 60; i++) h[i] = java_string_hash(K[i]);
+    java_hashmap_order_keys(h, K, 60, perm);
+    for (int i = 0; i < 60; i++) if (perm[i] != JAVA[i]) same = 0;
+    CHECK(same);
+}
+
+static const char *bad_translate(const char *key) {
+    if (!strcmp(key, "test.count") || !strcmp(key, "test.both")) return "%d items";
+    if (!strcmp(key, "test.stray")) return "50% off";
+    return key;
+}
+static const char *good_fallback(const char *key) {
+    if (!strcmp(key, "test.count")) return "%s items";
+    if (!strcmp(key, "test.both")) return "%x items";
+    return NULL;
+}
+
 static void test_chat_components(void) {
     char *s;
     NetTextEvent ev[8];
@@ -916,6 +949,53 @@ static void test_chat_components(void) {
     CHECK(n == 0);
     CHECK_STR(s, "plain\xC2\xA7r");
     free(s);
+
+    /* show_item / show_entity keep the value's unformatted text (the NBT JsonToNBT reads), show_text its formatted
+     * text; an insertion makes a span of its own and is inherited, like the events */
+    n = -1;
+    s = net_text_format_events("{\"text\":\"[Sword]\",\"hoverEvent\":{\"action\":\"show_item\","
+                               "\"value\":\"{id:\\\"minecraft:diamond_sword\\\",Count:1b}\"}}", ev, 8, &n);
+    CHECK(n == 1 && ev[0].hover_action == NET_HOVER_ITEM);
+    if (n == 1) CHECK_STR(ev[0].hover, "{id:\"minecraft:diamond_sword\",Count:1b}");
+    free(s);
+    n = -1;
+    s = net_text_format_events("{\"text\":\"\",\"extra\":[{\"text\":\"Steve\",\"insertion\":\"Steve\",\"hoverEvent\":"
+                               "{\"action\":\"show_entity\",\"value\":{\"text\":\"{name:\\\"Steve\\\",id:\\\"0-0\\\"}\"}},"
+                               "\"extra\":[{\"text\":\"!\",\"clickEvent\":{\"action\":\"run_command\",\"value\":\"/hi\"}}]}]}",
+                               ev, 8, &n);
+    CHECK(n == 2);
+    if (n == 2) {
+        CHECK(ev[0].hover_action == NET_HOVER_ENTITY);
+        CHECK_STR(ev[0].hover, "{name:\"Steve\",id:\"0-0\"}");
+        CHECK_STR(ev[0].insertion, "Steve");
+        CHECK(ev[1].click == NET_CLICK_RUN_COMMAND && ev[1].hover_action == NET_HOVER_ENTITY);   /* inherited */
+        CHECK_STR(ev[1].insertion, "Steve");
+        CHECK(ev[1].start >= ev[0].end);   /* the child's own span follows the parent's text */
+    }
+    free(s);
+    n = -1;
+    s = net_text_format_events("{\"text\":\"x\",\"insertion\":\"ins\"}", ev, 8, &n);
+    CHECK(n == 1 && ev[0].click == NET_CLICK_NONE && ev[0].hover_action == NET_HOVER_NONE);
+    if (n == 1) CHECK_STR(ev[0].insertion, "ins");
+    free(s);
+
+    /* TextComponentTranslation.ensureInitialized: a string with a conversion other than %s falls back to en_us; when
+     * that fails as well the component cannot be shown at all */
+    net_translate = bad_translate;
+    net_translate_fallback = good_fallback;
+    s = net_text_format_json("{\"translate\":\"test.count\",\"with\":[\"3\"]}");
+    CHECK_STR(s, "3\xC2\xA7r items\xC2\xA7r"); free(s);
+    int failed = 0;
+    s = net_text_format_events_ex("{\"translate\":\"test.both\",\"with\":[\"3\"]}", ev, 8, &n, &failed);
+    CHECK(failed == 1); free(s);
+    failed = 0;
+    s = net_text_format_events_ex("{\"translate\":\"test.stray\"}", ev, 8, &n, &failed);
+    CHECK(failed == 1); free(s);   /* a '%' the pattern does not take: String.format throws, no fallback */
+    failed = 0;
+    s = net_text_format_events_ex("{\"translate\":\"test.count\",\"with\":[\"3\"]}", ev, 8, &n, &failed);
+    CHECK(failed == 0); free(s);
+    net_translate = NULL;
+    net_translate_fallback = NULL;
 }
 
 #ifndef NET_TEST_UNIT_ONLY
@@ -940,12 +1020,16 @@ float gen_biome_temperature_at(int id, int x, int y, int z) { (void)id; (void)x;
 int gen_biome_can_rain(int id) { (void)id; return 1; }
 void cauldron_fill_with_rain(World *w, int x, int y, int z) { (void)w; (void)x; (void)y; (void)z; }
 void tutorial_handle_set_slot(const ItemStack *st) { (void)st; }   /* tutorial.c (GUI) */
+void sound_stop_all(void) {}                                        /* sound.c: Minecraft.loadWorld's stopSounds */
 /* net_client.c's SPacketResourcePackSend handler reaches into assets.c, which is not linked here (it would pull in
  * the zip and PNG readers and the whole resource stack); the test never exercises a server resource pack. */
 const char *assets_game_dir(void) { return "1.12.2"; }
 int assets_set_server_pack(const char *path) { (void)path; return 0; }
 void *assets_server_pack(void) { return NULL; }
 void assets_clear_server_pack(void) {}
+/* skins.c is not linked: a player's textures property is the client renderer's */
+int skins_parse_property(const char *value, const char *signature, const uint8_t profile_uuid[16], char hashes[3][72],
+                         uint8_t *slim) { (void)value; (void)signature; (void)profile_uuid; (void)hashes; (void)slim; return 0; }
 /* net_http.c is not linked: no pack is ever downloaded here */
 int net_http_download(const char *url, const char *const *headers, int nheaders, const char *path, int64_t max_size,
                       NetHttpProgress progress, void *ctx, volatile int *cancel, char *err, size_t errlen) {
@@ -1005,6 +1089,7 @@ void entity_free(Entity *e) {
     if (e->lv) { for (int i = 0; i < 2; i++) stack_free(&e->lv->hands[i]); for (int i = 0; i < 4; i++) stack_free(&e->lv->armor[i]); }
     free(e->lv);
     free(e->custom_name);
+    free(e->passengers);
     stack_free(&e->item);
     free(e);
     stub_entities_freed++;
@@ -1045,7 +1130,11 @@ static const EntityVT STUB_VT = {.set_int = stub_set_int};
 /* entity.c riding (SPacketSetPassengers) */
 int entity_start_riding(Entity *e, Entity *vehicle, int force) {
     (void)force;
-    if (!e || !vehicle || vehicle->passenger_count >= 4) return 0;
+    if (!e || !vehicle) return 0;
+    if (vehicle->passenger_count == vehicle->passenger_cap) {
+        vehicle->passenger_cap = vehicle->passenger_cap ? vehicle->passenger_cap * 2 : 4;
+        vehicle->passengers = xrealloc(vehicle->passengers, sizeof(Entity *) * (size_t)vehicle->passenger_cap);
+    }
     e->riding = vehicle;
     vehicle->passengers[vehicle->passenger_count++] = e;
     return 1;
@@ -1095,8 +1184,17 @@ void entity_set_location_and_angles(Entity *e, double x, double y, double z, flo
     entity_set_position(e, x, y, z);
 }
 void entity_move(Entity *e, int move_type, double dx, double dy, double dz) {}
+int entity_material_acceleration(World *w, AABB bb, const Material *m, Entity *e) { return 0; }   /* no blocks to swim in here */
 void entity_set_size(Entity *e, float w, float h) { e->width = w; e->height = h; }
 void player_wake_up(Player *p) { p->sleeping = 0; p->sleep_timer = 0; }
+void mods_event_client_connection(int connected, int local) { (void)connected; (void)local; }   /* no mods here */
+void living_update_active_hand(Entity *e) { (void)e; }   /* EntityLivingBase.updateActiveHand: no item use here */
+void tile_spawners_chunk_read(World *w, Chunk *c) { (void)w; (void)c; }   /* no spawner logic here */
+static ItemStack stub_craft[5];   /* gui_inventory.c's ContainerPlayer result and 2x2 grid */
+ItemStack *inventory_craft_slot(int slot) { return slot >= 0 && slot <= 4 ? &stub_craft[slot] : NULL; }
+void inventory_craft_reset(void) { for (int i = 0; i < 5; i++) { stack_free(&stub_craft[i]); memset(&stub_craft[i], 0, sizeof stub_craft[i]); } }
+void player_wake_up_ex(Player *p, int immediately, int set_spawn) { (void)immediately; (void)set_spawn; player_wake_up(p); }
+void entity_chunk_refile(World *w, Entity *e) { (void)w; (void)e; }   /* no chunk entity lists here */
 static const ItemStack STUB_EMPTY;
 const ItemStack *entity_equipment(const Entity *e, int slot) { return &STUB_EMPTY; }
 int item_use_duration(const ItemStack *s) { return 0; }
@@ -1179,6 +1277,7 @@ static int stub_cooldown_item, stub_cooldown_ticks;
 void player_cooldown_set(Entity *player, int item_id, int ticks) { stub_cooldown_item = item_id; stub_cooldown_ticks = ticks; }
 void player_cooldown_remove(Entity *player, int item_id) { stub_cooldown_item = item_id; stub_cooldown_ticks = 0; }
 void entity_remove_potion(Entity *e, int potion) { stub_potion_removed_entity = e->id; stub_potion_removed_id = potion; }
+void potion_remove_active(Entity *e, int potion) { entity_remove_potion(e, potion); }   /* removeActivePotionEffect */
 int attribute_by_name(const char *n) {
     if (!strcmp(n, "generic.movementSpeed")) return ATTR_MOVEMENT_SPEED;
     if (!strcmp(n, "generic.maxHealth")) return ATTR_MAX_HEALTH;
@@ -1207,6 +1306,17 @@ void world_spawn_particle(World *w, int type, double x, double y, double z, doub
     if (type >= 0 && type < 64) particles_by_type[type]++;
     if (type == PT_ITEM_CRACK) last_item_crack_param = param;
 }
+/* the client copies' own particle code (entity.c / entity_living.c / potion.c / item_use.c / projectiles.c /
+ * mobs_misc.c) and the rest entity_net.c and net_client.c call: nothing under test reaches them */
+void entity_create_running_particles(Entity *e) {}
+void entity_do_water_splash(Entity *e) {}
+void living_client_air_update(Entity *e) {}
+void potion_tick_effects(Entity *e) {}
+void living_death_poof(Entity *e) {}
+void entity_update_item_use(Entity *e, const ItemStack *st, int particles) {}
+void ageable_client_update(Entity *e) {}
+void throwable_client_impact(Entity *e) {}
+void ender_eye_trail(Entity *e) {}
 /* tileentity.c references (unused by the client paths under test) */
 ItemStack stack_from_nbt(const Nbt *c) { ItemStack s = stack_make(0, 0, 0); (void)c; return s; }
 int stack_max_size(const ItemStack *s) { return 64; }
@@ -1215,6 +1325,7 @@ Nbt *stack_to_nbt(const ItemStack *s, const char *name) { return nbt_new(TAG_COM
 ItemStack stack_make(int id, int count, int damage) { ItemStack s = {.id = id, .count = count, .damage = damage}; return s; }
 const Item *item_by_name(const char *name) { return NULL; }
 const Item *item_by_id(int id) { return NULL; }
+void item_alias_add(const char *from, const char *to) { (void)from; (void)to; }
 void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s, int fortune) {}
 void block_observer_notify(World *w, int x, int y, int z, const Block *changed, int fx, int fy, int fz) {}
 void entity_collect_collision_boxes(World *w, Entity *except, AABB area, BoxList *out) {}
@@ -1223,6 +1334,8 @@ void entity_set_motion_y(Entity *e, double my) {}
 Facing entity_horizontal_facing(const Entity *e) { return FACE_NORTH; }
 void entity_set_portal(Entity *e, int x, int y, int z) {}
 void entity_change_dimension(Entity *e, int dimension) {}
+void entity_count_elytra_ticks(Entity *e) {}
+void entity_player_update_size(Entity *player) {}
 int block_is_exception_for_attaching(const Block *b) { return 0; }
 ChunkGenerator *gen_create(const char *generator_name, const char *options, int64_t seed, int dimension, int map_features) { return NULL; }
 void gen_destroy(ChunkGenerator *g) {}
@@ -1231,8 +1344,10 @@ struct Nbt *(*gen_pool_read_fn)(const char *region_dir, int cx, int cz);
 void (*gen_pool_light_fn)(struct Chunk *c, int has_sky_light);
 void (*gw_notify_neighbors_fn)(struct World *w, int x, int y, int z, int block_id);   /* gen.c: world.c sets it */
 void (*gw_immediate_tick_fn)(struct World *w, int x, int y, int z, int block_id, JRandom *rand);
+void (*gw_tile_mark_dirty_fn)(struct World *w, int x, int y, int z);   /* gen.c: world.c sets it */
 void gen_prefetch(ChunkGenerator *g, int cx, int cz) {}
 void gen_prefetch_read(ChunkGenerator *g, const char *region_dir, int cx, int cz) {}
+void gen_prefetch_round(ChunkGenerator *g) {}
 struct Nbt *gen_pool_take_read(ChunkGenerator *g, int cx, int cz, int *found) { if (found) *found = 0; return NULL; }
 void gen_pool_set_sky(ChunkGenerator *g, int has_sky_light) {}
 int gen_chunk_check_light(ChunkGenerator *g, struct World *w, struct Chunk *c) { return 1; }
@@ -1282,6 +1397,7 @@ Advancement *adv_client_define(const AdvClientDef *d) {
 }
 void adv_client_remove(const char *id) { (void)id; }
 Advancement *adv_get(const char *id) { return !strcmp(id, stub_adv.id) ? &stub_adv : NULL; }
+Advancement *adv_client_get(const char *id) { return stub_adv_defined && !strcmp(id, stub_adv.id) ? &stub_adv : NULL; }
 void adv_client_set_progress(Advancement *a, const char *const *names, const int64_t *times, int n) {
     (void)a;
     stub_adv_progress_calls++;
@@ -2616,7 +2732,7 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(stub_last_stat_value == 7);
     /* ClientAdvancementManager.read: the first sync starts over, the definition is loaded with its DisplayInfo, and
      * the progress replaces the advancement's (the date as unix seconds); no toast on a first sync */
-    CHECK(stub_adv_resets == 1 && stub_adv_begins == 1);
+    CHECK(stub_adv_resets == 0 && stub_adv_begins == 1);           /* [adv] the client's own list starts over */
     CHECK(stub_adv_defined == 1);
     CHECK_STR(stub_adv_defined_id, "minecraft:story/root");
     CHECK_STR(stub_adv_defined_bg, "minecraft:textures/gui/advancements/backgrounds/stone.png");
@@ -2664,7 +2780,7 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(stub_book_clears == 1);                                    /* new RecipeBookClient on join */
     CHECK(stub_book_state == 0 && stub_book_gui == 1 && stub_book_filter == 0 && stub_book_n == 2 &&
           stub_book_ids[0] == 11 && stub_book_ids[1] == 20 && stub_book_m == 1 && stub_book_shown[0] == 20);
-    CHECK(stub_book_rw == 2);                                        /* kept across the first advancement sync */
+    CHECK(stub_book_rw == 0);                                        /* [adv] a first advancement sync leaves it be */
     CHECK(ghost_calls == 1 && ghost_recipe == 14 && g_net.ghost_recipes == 2);
     CHECK(stats_updates == 1);                                       /* IProgressMeter.onStatsUpdated */
     CHECK(obs.exploded_ok);
@@ -2677,24 +2793,20 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK_STR(obs.overlay_seen, "bar\xC2\xA7r");
 
     /* ---- sidebar selection and ordering (GuiIngame.renderScoreboard), on a hand-made scoreboard ---- */
-    memset(g_net.objectives, 0, sizeof g_net.objectives);
-    memset(g_net.scores, 0, sizeof g_net.scores);
-    memset(g_net.teams, 0, sizeof g_net.teams);
-    memset(g_net.display_slot, 0, sizeof g_net.display_slot);
-    g_net.objectives[0] = (NetObjective){1, "main", "Main", 0};
-    g_net.objectives[1] = (NetObjective){1, "blue", "Blue", 0};
+    net_mirror_clear();
+    *net_mirror_new_objective() = (NetObjective){1, "main", "Main", 0};
+    *net_mirror_new_objective() = (NetObjective){1, "blue", "Blue", 0};
     snprintf(g_net.display_slot[1], sizeof g_net.display_slot[1], "main");
     snprintf(g_net.display_slot[3 + 9], sizeof g_net.display_slot[0], "blue");   /* sidebar.team.blue (colour 9) */
     for (int i = 0; i < 18; i++) {                          /* 17 visible holders + one "#hidden", values 0..17 */
-        NetScore *s = &g_net.scores[i];
-        s->used = 1;
+        NetScore *s = net_mirror_new_score();
         snprintf(s->objective, sizeof s->objective, "main");
         if (i == 0) snprintf(s->entry, sizeof s->entry, "#hidden");
         else snprintf(s->entry, sizeof s->entry, "p%02d", i);
         s->value = i;
     }
-    g_net.scores[18] = (NetScore){1, "apple", "main", 17};   /* ties with p17: reverse case-insensitive order */
-    g_net.scores[19] = (NetScore){1, "Zed", "main", 17};
+    *net_mirror_new_score() = (NetScore){1, "apple", "main", 17};   /* ties with p17: reverse case-insensitive order */
+    *net_mirror_new_score() = (NetScore){1, "Zed", "main", 17};
     const NetScore *rows[15];
     int nrows = net_sidebar_rows(rows, 15);
     /* sorted: #hidden(0) p01..p16, then the 17s as Zed, p17, apple; 19 visible, skip = 20 - 15 = 5 (unfiltered size) */
@@ -2702,10 +2814,12 @@ void test_net_loopback(int *fails_io, int *checks_io) {
     CHECK(nrows == 14 && !strcmp(rows[0]->entry, "p06") && !strcmp(rows[11]->entry, "Zed") &&
           !strcmp(rows[12]->entry, "p17") && !strcmp(rows[13]->entry, "apple"));
     snprintf(g_net.username, sizeof g_net.username, "Tester");
-    g_net.teams[0] = (NetTeam){.used = 1, .name = "b", .color = 9, .member_count = 1};
-    snprintf(g_net.teams[0].members[0], sizeof g_net.teams[0].members[0], "Tester");
+    NetTeam *bt = net_mirror_new_team();
+    snprintf(bt->name, sizeof bt->name, "b");
+    bt->color = 9;
+    net_mirror_team_add_member(bt, "Tester");
     CHECK(net_sidebar_objective() == &g_net.objectives[1]);
-    g_net.teams[0].color = 21;                               /* no colour: the plain sidebar */
+    bt->color = 21;                                          /* no colour: the plain sidebar */
     CHECK(net_sidebar_objective() == &g_net.objectives[0]);
 
     /* explosion: EXPLOSION_HUGE + (EXPLOSION_NORMAL, SMOKE_NORMAL) per block; the critical hit emitter: <= 3 x 16 */
@@ -2803,6 +2917,7 @@ int main(void) {
     test_block_states();
     test_text();
     test_chat_components();
+    test_hashmap_tree_order();
     test_dns();
     test_socket_reader();
     printf("unit tests: %d checks, %d failures\n", checks, fails);

@@ -22,14 +22,14 @@ public class WorldInfo {
     /** net.minecraft.world.World.getWorldInfo: the engine's info of that world */
     public WorldInfo(int dim, boolean remote) { this.sc_bound = true; this.sc_dim = dim; this.sc_remote = remote; }
 
-    private long[] v() { return slopcraft.forge.Bridge.worldInfo(sc_dim, sc_remote); }
+    private long[] v() { return sc_nbt != null ? sc_nbtValues() : slopcraft.forge.Bridge.worldInfo(sc_dim, sc_remote); }
     private long at(int i) { long[] a = v(); return a != null && a.length > i ? a[i] : 0L; }
 
     public long getSeed() { return at(0); }
     public long getWorldTime() { return at(1); }
     public long getWorldTotalTime() { return at(2); }
-    public boolean isRaining() { return sc_bound ? at(3) != 0 : raining; }
-    public boolean isThundering() { return sc_bound ? at(4) != 0 : thundering; }
+    public boolean isRaining() { return sc_bound || sc_nbt != null ? at(3) != 0 : raining; }
+    public boolean isThundering() { return sc_bound || sc_nbt != null ? at(4) != 0 : thundering; }
     /* the weather a mod sets (Twilight Forest's ur-ghast clears the sky when it dies): the engine's world's */
     public void setRaining(boolean isRaining) { this.raining = isRaining; set("raining", isRaining ? 1 : 0); }
     public void setThundering(boolean thunderingIn) { this.thundering = thunderingIn; set("thundering", thunderingIn ? 1 : 0); }
@@ -39,20 +39,42 @@ public class WorldInfo {
     public int getCleanWeatherTime() { return (int) slopcraft.forge.Sim.worldInfo(sc_dim, sc_remote, "clear_weather_time", false, 0); }
     private void set(String key, int value) { if (sc_bound && !sc_remote) slopcraft.forge.Sim.worldInfo(sc_dim, false, key, true, value); }
     public int getSpawnX() { return (int) at(6); }
-    public int getSpawnY() { return sc_bound ? (int) at(7) : 64; }
+    public int getSpawnY() { return sc_bound || sc_nbt != null ? (int) at(7) : 64; }
     public int getSpawnZ() { return (int) at(8); }
     public int getRainTime() { return (int) at(11); }
     public int getThunderTime() { return (int) at(12); }
     public GameType getGameType() { return GameType.getByID((int) at(9)); }
     public boolean isHardcoreModeEnabled() { return at(10) != 0; }
-    public boolean areCommandsAllowed() { return true; }
-    public boolean isMapFeaturesEnabled() { return true; }
-    public boolean isInitialized() { return true; }
-    public String getWorldName() { return levelName; }
+    /* level.dat's allowCommands, MapFeatures, initialized, LevelName and generatorOptions: the engine's level's */
+    private int flag(String key, boolean unbound) {
+        if (sc_nbt != null) {
+            String k = "allow_commands".equals(key) ? "allowCommands" : "map_features".equals(key) ? "MapFeatures"
+                     : "difficulty_locked".equals(key) ? "DifficultyLocked" : key;
+            return sc_nbt.hasKey(k) ? (sc_nbt.getBoolean(k) ? 1 : 0) : unbound ? 1 : 0;
+        }
+        return sc_bound ? (int) slopcraft.forge.Sim.worldInfo(sc_dim, sc_remote, key, false, 0) : unbound ? 1 : 0;
+    }
+    public boolean areCommandsAllowed() { return flag("allow_commands", true) != 0; }
+    public boolean isMapFeaturesEnabled() { return flag("map_features", true) != 0; }
+    public boolean isInitialized() { return flag("initialized", true) != 0; }
+    public String getWorldName() {
+        String s = sc_bound ? slopcraft.forge.Engine.worldInfoString(sc_dim, sc_remote, "level_name") : null;
+        return s != null ? s : levelName;
+    }
     public void setWorldName(String worldNameIn) { this.levelName = worldNameIn; }
-    public String getGeneratorOptions() { return ""; }
+    public String getGeneratorOptions() {
+        if (sc_nbt != null) return sc_nbt.getString("generatorOptions");
+        String s = sc_bound ? slopcraft.forge.Engine.worldInfoString(sc_dim, sc_remote, "generator_options") : null;
+        return s != null ? s : "";
+    }
 
     public WorldType getTerrainType() {
+        WorldType set = sc_bound ? SC_TERRAIN.get(sc_dim) : sc_terrain;
+        if (set != null) return set;
+        if (sc_nbt != null) {
+            WorldType t = WorldType.byName(sc_nbt.hasKey("generatorName", 8) ? sc_nbt.getString("generatorName") : "default");
+            return t == null ? WorldType.DEFAULT : t;
+        }
         switch ((int) at(15)) {
             case 1: return WorldType.FLAT;
             case 2: return WorldType.LARGE_BIOMES;
@@ -71,7 +93,7 @@ public class WorldInfo {
         return sc_bound ? slopcraft.forge.Peers.world(sc_dim, sc_remote).getDifficulty() : EnumDifficulty.NORMAL;
     }
 
-    public boolean isDifficultyLocked() { return false; }
+    public boolean isDifficultyLocked() { return flag("difficulty_locked", false) != 0; }
 
     /* Forge's per-dimension compounds (a mod's own data for its dimension: Twilight Forest's seed and sky light),
      * shared by the server's and the client's view of the level, as a single player game shares its level.dat */
@@ -96,25 +118,71 @@ public class WorldInfo {
     public void setSpawnZ(int z) { set64("spawn_z", z); }
     private void set64(String key, long value) { if (sc_bound && !sc_remote) slopcraft.forge.Sim.worldInfo(sc_dim, false, key, true, value); }
 
-    /* the world border: the engine has none of its own, so it is vanilla's default border */
-    public double getBorderCenterX() { return 0.0D; }
-    public double getBorderCenterZ() { return 0.0D; }
-    public double getBorderSize() { return 6.0E7D; }
-    public long getBorderLerpTime() { return 0L; }
-    public double getBorderLerpTarget() { return 6.0E7D; }
-    public double getBorderSafeZone() { return 5.0D; }
-    public double getBorderDamagePerBlock() { return 0.2D; }
-    public int getBorderWarningDistance() { return 5; }
-    public int getBorderWarningTime() { return 15; }
-
-    /* the version the world is saved as: 1.12.2's */
-    public int getSaveVersion() { return 19133; }
-    public int getVersionId() { return 1343; }
-    public String getVersionName() { return "1.12.2"; }
-    public boolean isVersionSnapshot() { return false; }
-    /** a world being played: now */
-    public long getLastTimePlayed() { return System.currentTimeMillis(); }
+    /* the world border level.dat keeps (WorldServer.saveLevel writes the border's state into these): the engine's
+     * border of this world as it stands (World.getWorldBorder); vanilla's defaults for a WorldInfo of a mod's own */
+    private net.minecraft.world.border.WorldBorder sc_border() {
+        net.minecraft.world.World w = sc_bound ? slopcraft.forge.Peers.world(sc_dim, sc_remote) : null;
+        return w == null ? null : w.getWorldBorder();
+    }
+    public double getBorderCenterX() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 0.0D : b.getCenterX(); }
+    public double getBorderCenterZ() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 0.0D : b.getCenterZ(); }
+    public double getBorderSize() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 6.0E7D : b.getDiameter(); }
+    public long getBorderLerpTime() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 0L : b.getTimeUntilTarget(); }
+    public double getBorderLerpTarget() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 6.0E7D : b.getTargetSize(); }
+    public double getBorderSafeZone() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 5.0D : b.getDamageBuffer(); }
+    public double getBorderDamagePerBlock() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 0.2D : b.getDamageAmount(); }
+    public int getBorderWarningDistance() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 5 : b.getWarningDistance(); }
+    public int getBorderWarningTime() { net.minecraft.world.border.WorldBorder b = sc_border(); return b == null ? 15 : b.getWarningTime(); }
 
     public float sc_rainStrength() { return at(13) / 1000.0F; }
     public float sc_thunderStrength() { return at(14) / 1000.0F; }
+
+    /* ---- [fgmisc] */
+    /** setTerrainType: the world type the level says it is from now on, as vanilla's field (The Lost Cities sets
+     *  Biomes O' Plenty's while it asks it for a biome provider, then sets it back). The engine's chunk generator was
+     *  made when the world opened, as vanilla's, and is not changed by it; a level.dat the engine writes keeps the
+     *  generator it has. Shared by a world's server and client views, as a single player game shares its level */
+    private static final java.util.Map<Integer, WorldType> SC_TERRAIN = new java.util.concurrent.ConcurrentHashMap<>();
+    private WorldType sc_terrain;
+    public void setTerrainType(WorldType type) {
+        if (type == null) return;
+        if (sc_bound) SC_TERRAIN.put(sc_dim, type);
+        else sc_terrain = type;
+    }
+
+    /** vanilla's WorldInfo(NBTTagCompound): a level.dat's Data compound, read where it is asked for (ISaveFormat's
+     *  getWorldInfo and world list: AnvilSaveConverter) */
+    private net.minecraft.nbt.NBTTagCompound sc_nbt;
+    public WorldInfo(net.minecraft.nbt.NBTTagCompound nbt) {
+        this.sc_bound = false;
+        this.sc_dim = 0;
+        this.sc_remote = false;
+        this.sc_nbt = nbt == null ? new net.minecraft.nbt.NBTTagCompound() : nbt;
+        this.levelName = this.sc_nbt.getString("LevelName");
+    }
+    /** the compound as Bridge.worldInfo's numbers */
+    private long[] sc_nbtValues() {
+        net.minecraft.nbt.NBTTagCompound n = sc_nbt;
+        WorldType t = getTerrainType();
+        int terrain = t == WorldType.FLAT ? 1 : t == WorldType.LARGE_BIOMES ? 2 : t == WorldType.AMPLIFIED ? 3
+                    : t == WorldType.CUSTOMIZED ? 4 : t == WorldType.DEBUG_ALL_BLOCK_STATES ? 5 : 0;
+        return new long[] {n.getLong("RandomSeed"), n.hasKey("DayTime", 99) ? n.getLong("DayTime") : n.getLong("Time"), n.getLong("Time"),
+                           n.getBoolean("raining") ? 1 : 0, n.getBoolean("thundering") ? 1 : 0, 1, n.getInteger("SpawnX"), n.getInteger("SpawnY"),
+                           n.getInteger("SpawnZ"), n.getInteger("GameType"), n.getBoolean("hardcore") ? 1 : 0, n.getInteger("rainTime"),
+                           n.getInteger("thunderTime"), 0, 0, terrain};
+    }
+    /** vanilla's: when the world was last played (ms: a world being played, now), its size on disk, the version it
+     *  is saved as (1.12.2's for a world being played) */
+    public long getLastTimePlayed() { return sc_nbt != null ? sc_nbt.getLong("LastPlayed") : System.currentTimeMillis(); }
+    public long getSizeOnDisk() { return sc_nbt != null ? sc_nbt.getLong("SizeOnDisk") : 0L; }
+    public int getSaveVersion() { return sc_nbt != null ? sc_nbt.getInteger("version") : 19133; }
+    public String getVersionName() {
+        if (sc_nbt != null && sc_nbt.hasKey("Version", 10)) return sc_nbt.getCompoundTag("Version").getString("Name");
+        return sc_nbt != null ? "" : "1.12.2";
+    }
+    public int getVersionId() {
+        if (sc_nbt != null && sc_nbt.hasKey("Version", 10)) return sc_nbt.getCompoundTag("Version").getInteger("Id");
+        return sc_nbt != null ? 0 : 1343;
+    }
+    public boolean isVersionSnapshot() { return sc_nbt != null && sc_nbt.hasKey("Version", 10) && sc_nbt.getCompoundTag("Version").getBoolean("Snapshot"); }
 }

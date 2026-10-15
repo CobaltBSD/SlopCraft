@@ -13,6 +13,23 @@
 
 #ifdef FORGE
 
+/* The loading screen (src/gui_splash.c), before and while the mods load:
+ *   forge_will_boot        forge_boot is going to start a JVM (settings, jars in mods/, a shim jar): FML's splash
+ *   forge_shim_jar         the shim jar it found, "" when none (FML's anvil, assets/fml/textures/gui/forge.png, is in it)
+ *   forge_memory           the JVM's Runtime.maxMemory / totalMemory / freeMemory (the splash's memory bar), from
+ *                          any thread: one that is not the JVM's yet is attached to it
+ *   forge_thread_detach    a thread other than the game's that called forge_memory leaves the JVM (before it ends)
+ *   forge_set_splash_hooks ProgressManager.push / step / pop from the Java side (op 0 / 1 / 2: the push returns the
+ *                          bar's handle), and a chance to redraw at every Java log line
+ *   forge_loading_complete Loader.loadingComplete, once the engine has baked the models: FMLLoadCompleteEvent, and
+ *                          FML's "Loading" bar is done */
+int forge_will_boot(const char *root, const char *gamedir);
+const char *forge_shim_jar(void);
+int forge_memory(long long *max, long long *total, long long *free_bytes);
+void forge_thread_detach(void);
+void forge_set_splash_hooks(int (*progress)(int op, int bar, const char *text, int steps), void (*pump)(void));
+void forge_loading_complete(void);
+
 /* Starts the JVM (if there is anything to load), discovers <gamedir>/mods, constructs the mods and runs
  * construction, pre-initialisation and the registry events. Never fatal. Returns
  *
@@ -25,7 +42,8 @@ int forge_boot(const char *root, const char *gamedir);
  * first; a program that links only the loader does not, and gets the loader without the bridge. */
 void forge_bridge_register(void);
 
-/* The rest of the lifecycle - init, inter-mod comms, post-init, load complete - after the resources are up. */
+/* The rest of the lifecycle - init, inter-mod comms, post-init - after the resources are up (load complete is
+ * forge_loading_complete's). */
 void forge_finish_loading(void);
 
 /* Saves and stops the Java side. Safe to call when forge_boot did nothing. */
@@ -44,8 +62,24 @@ const char *forge_status(void);
  * could not be). */
 int forge_mod_config(const char *modid, int open);
 
+/* What FML would show instead of the main menu, or 0 lines: FMLClientHandler's errorToDisplay (GuiModsMissing when
+ * a mod's required mods are not installed: no mod was loaded) or a registry that overflowed (FML's haltGame). Line 0
+ * is the kind, "missing" or "severe"; the rest are ready to draw. Asked once the language is loaded. */
+int forge_halt_report(const char *const **lines);
+
 #else
 
+static inline int forge_will_boot(const char *root, const char *gamedir) { (void)root; (void)gamedir; return 0; }
+static inline const char *forge_shim_jar(void) { return ""; }
+static inline int forge_memory(long long *max, long long *total, long long *free_bytes) {
+    (void)max; (void)total; (void)free_bytes;
+    return 0;
+}
+static inline void forge_thread_detach(void) {}
+static inline void forge_set_splash_hooks(int (*progress)(int op, int bar, const char *text, int steps), void (*pump)(void)) {
+    (void)progress; (void)pump;
+}
+static inline void forge_loading_complete(void) {}
 static inline int forge_boot(const char *root, const char *gamedir) { (void)root; (void)gamedir; return 0; }
 static inline void forge_bridge_register(void) {}
 static inline void forge_finish_loading(void) {}
@@ -53,6 +87,7 @@ static inline void forge_shutdown(void) {}
 static inline int forge_mod_count(void) { return 0; }
 static inline const char *forge_mod_line(int i) { (void)i; return 0; }
 static inline int forge_mod_config(const char *modid, int open) { (void)modid; (void)open; return 0; }
+static inline int forge_halt_report(const char *const **lines) { (void)lines; return 0; }
 static inline const char *forge_status(void) {
     return "this build has no Forge layer, so .jar mods are ignored - rebuild with \"make forge\" (needs a JDK)";
 }

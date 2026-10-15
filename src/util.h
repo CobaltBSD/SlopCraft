@@ -6,6 +6,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
+/* Floating point rounds as Java's does: every multiply and every add on its own. A compiler may otherwise fuse a*b+c
+ * into one FMA instruction wherever the target has one (-march=native, -mfma), and one rounding instead of two
+ * moves worldgen, physics and mob AI off vanilla's numbers. Clang honours this pragma in every file that includes
+ * this header or mathx.h (all of the simulation); gcc ignores it but does not contract in the ISO C mode the build
+ * uses (-std=c99), and the Makefile's release flags say -ffp-contract=off to both. Never build with -ffast-math. */
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 /* ---- logging ---- */
 void log_info(const char *fmt, ...);
 void log_warn(const char *fmt, ...);
@@ -13,6 +22,7 @@ void fatal(const char *fmt, ...);
 
 /* ---- memory / files ---- */
 void *xmalloc(size_t n);
+extern int (*g_util_oom_hook)(void);   /* [gui] 1 when memory was given back and the allocation may be retried */
 void *xcalloc(size_t n, size_t sz);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
@@ -26,6 +36,10 @@ int dir_delete_tree(const char *path);              /* the folder and everything
 int dir_list(const char *path, void (*cb)(void *ctx, const char *name, int is_dir), void *ctx);
 double file_mtime(const char *path);                 /* File.lastModified in seconds (0 when missing) */
 int64_t util_wall_millis(void);                     /* System.currentTimeMillis (wall clock, ms) */
+/* the process's memory in bytes (SC_TIMELOG's start-up marks): resident now and at its peak (Windows: the working
+ * set; Unix: getrusage's maxrss, with no figure for now), and committed private memory (Windows only). 0 for what
+ * the system does not say. */
+void util_process_memory(int64_t *resident, int64_t *peak_resident, int64_t *committed);
 
 typedef struct { uint8_t *data; size_t len, cap; } Buf;
 void buf_reserve(Buf *b, size_t extra);
@@ -45,10 +59,15 @@ void  strmap_free(StrMap *m);
 /* Raw inflate. Returns malloc'd buffer or NULL. out_len receives size. expected may be 0. */
 uint8_t *inflate_raw(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len);
 uint8_t *zlib_decompress(const uint8_t *src, size_t src_len, size_t *out_len);
+/* the same with the inflated size known in advance (a packet's Data Length): only a sizing hint, never trusted */
+uint8_t *zlib_decompress_sized(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len);
 uint8_t *gzip_decompress(const uint8_t *src, size_t src_len, size_t *out_len);
 /* DEFLATE at level 6 in a zlib or gzip wrapper: byte for byte what java.util.zip writes (used when writing saves). */
 uint8_t *zlib_compress(const uint8_t *src, size_t len, size_t *out_len);
 uint8_t *gzip_compress(const uint8_t *src, size_t len, size_t *out_len);
+/* any valid zlib stream at level 6, for the wire only (NettyCompressionEncoder): libdeflate's when compress.c has
+ * it, which is not vanilla's bytes but is written faster; zlib_compress's when it has not */
+uint8_t *zlib_compress_fast(const uint8_t *src, size_t len, size_t *out_len);
 uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n);
 /* adler32 is compress.c's own business: it is only ever the zlib stream trailer, and the name would collide with
  * the system zlib's, which that file includes. */
@@ -60,6 +79,7 @@ Zip *zip_open(const char *path);
 void zip_close(Zip *z);
 uint8_t *zip_read(Zip *z, const char *name, size_t *len);  /* NULL if missing */
 int zip_has(Zip *z, const char *name);
+int zip_write_dir(const char *dir, const char *base, const char *path);   /* a folder into a new zip; 1 on success */
 
 /* ---- PNG (png.c) ---- always decodes to 8-bit RGBA ---- */
 uint8_t *png_decode(const uint8_t *data, size_t len, int *w, int *h);
@@ -84,6 +104,11 @@ const char *json_str(const JVal *v, const char *key, const char *def);
 double json_num(const JVal *v, const char *key, double def);
 int json_bool(const JVal *v, const char *key, int def);
 char *json_to_text(const JVal *v);   /* Gson's compact form (malloc'd); a text component as it crosses the wire */
+/* Gson 2.8.0's JsonReader (setLenient(lenient)) through Streams.parse: the JsonElement (J_NULL for an empty document),
+ * or NULL with err set to the message Minecraft reports (the root cause's: "Unterminated object at line 1 column 9
+ * path $.a"). Text after the first value is not read, as JsonUtils.gsonDeserialize does not. Numbers keep their
+ * text in str. */
+JVal *json_parse_gson(const char *text, int lenient, char *err, size_t errlen);
 
 /* ---- NBT (nbt.c) ---- */
 typedef enum { TAG_END, TAG_BYTE, TAG_SHORT, TAG_INT, TAG_LONG, TAG_FLOAT, TAG_DOUBLE,
@@ -105,6 +130,9 @@ Nbt *nbt_parse(const uint8_t *data, size_t len);     /* raw (uncompressed) */
 /* java.util.HashMap (capacity 16, load factor 0.75) iteration order of n keys inserted in index order with the given
  * hashCode()s; the writer puts every compound's children in this order (NBTTagCompound is a HashMap) */
 void java_hashmap_order(const int32_t *hash, int n, int *perm);
+/* the same with the keys (UTF-8 Strings) as well, so that a bin Java 8 turns into a red-black tree (9 or more keys in
+ * one bin of a table of 64 or more) is ordered as that tree orders it; keys may be NULL (such a bin keeps list order) */
+void java_hashmap_order_keys(const int32_t *hash, const char *const *keys, int n, int *perm);
 /* java.util.concurrent.ConcurrentHashMap (Java 8, default constructor) iteration order of n keys: when put_all >= 0
  * the first put_all keys arrive through putAll (tryPresize(put_all) first), the rest through put, all in index order */
 void java_chm_order(const int32_t *hash, int n, int put_all, int *perm);

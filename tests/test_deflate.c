@@ -25,6 +25,12 @@
  *     tests/test_deflate.c src/util.c -Ltools/deps/lib -lz \
  *     -o build/test_deflate.exe && ./build/test_deflate.exe [saves_dir [world]]
  *   (default build/testgame/saves, every world; on Linux/BSD add -D_POSIX_C_SOURCE=200809L, drop the deps paths)
+ *
+ * With libdeflate ("make fastlibs"), build it a second time the way the client is built, which adds the inflate
+ * check below - every stream decoded by libdeflate (the client's path) and by zlib, byte for byte the same - and
+ * the round trips of the wire's deflate (zlib_compress_fast):
+ *   clang ... -DSC_HAVE_LIBDEFLATE -Ibuild/deps/include tests/test_deflate.c src/util.c \
+ *     -Lbuild/deps/lib -ldeflate -Ltools/deps/lib -lz -o build/test_deflate.exe
  */
 /* count_len3 below reads a DEFLATE stream symbol by symbol with the bit reader and Huffman decoder that compress.c
  * keeps behind this macro and compiles for nobody else; this asks for them (the client never does). */
@@ -169,6 +175,35 @@ static void unit_checks(void) {
             CHECK(pn == zn - 6 && !memcmp(pz, z + 2, pn), "case %d: fed in %zu-byte pieces differs", c, pieces[p]);
             free(pz);
         }
+#ifdef SC_HAVE_LIBDEFLATE
+        {   /* the wire's deflate: any valid stream, so a round trip through both inflaters, and about zlib's size */
+            size_t fn, f1, f2;
+            uint8_t *f = zlib_compress_fast(d, len, &fn);
+            uint8_t *b1 = zlib_decompress(f, fn, &f1);
+            uint8_t *b2 = inflate_raw_zlib(f + 2, fn - 2, 0, &f2);
+            CHECK(b1 && f1 == len && !memcmp(b1, d, len) && b2 && f2 == len && !memcmp(b2, d, len),
+                  "case %d: zlib_compress_fast round trip", c);
+            /* same level, different match finder: within a few per cent either way (chunk data: +0.02 %; the
+             * word soup of case 7, libdeflate's worst here: +8.6 %) */
+            CHECK(fn <= zn + zn / 8 + 16, "case %d: zlib_compress_fast %zu bytes against zlib's %zu", c, fn, zn);
+            free(f); free(b1); free(b2);
+            /* trailing bytes after the stream are ignored, and a truncated stream is refused, by both inflaters */
+            uint8_t *t = xmalloc(zn + 16);
+            memcpy(t, z, zn);
+            memset(t + zn, 0xA5, 16);
+            b1 = zlib_decompress(t, zn + 16, &f1);
+            CHECK(b1 && f1 == len && !memcmp(b1, d, len), "case %d: trailing bytes", c);
+            free(b1);
+            if (zn > 8) {
+                b1 = inflate_raw(z + 2, zn - 2 - 4 - 3, len, &f1);
+                b2 = inflate_raw_zlib(z + 2, zn - 2 - 4 - 3, len, &f2);
+                CHECK(!b1 && !b2, "case %d: a truncated stream is refused (libdeflate %s, zlib %s)", c,
+                      b1 ? "decodes it" : "refuses", b2 ? "decodes it" : "refuses");
+                free(b1); free(b2);
+            }
+            free(t);
+        }
+#endif
         printf("case %2d: %7zu -> %7zu bytes, %.1f ms\n", c, len, zn, ms);
         free(z); free(d);
     }
@@ -178,6 +213,7 @@ static void unit_checks(void) {
 static struct {
     int zlib_total, zlib_match, zlib_old, zlib_fork, zlib_mismatch;
     int gz_chunk_total, gz_chunk_match;
+    int inflate_checked, inflate_same;   /* SC_HAVE_LIBDEFLATE: libdeflate's inflate against zlib's */
     int mcr_total, mcr_match;
     int dat_total, dat_match, dat_old, dat_fork, dat_mismatch;
     int piece_checked, piece_same, streams;
@@ -281,6 +317,22 @@ static int check_stream(const char *where, const uint8_t *z, size_t n, int gz, i
     *old = 0;
     if (!raw) { S.bad_streams++; CHECK(0, "%s: unreadable stream", where); return 0; }
     S.raw_bytes += un;
+#ifdef SC_HAVE_LIBDEFLATE
+    {   /* the client inflated that with libdeflate; zlib must give the very same bytes */
+        size_t body = gz ? 10 : 2, zn2 = 0;
+        if (gz) { size_t p = 10; uint8_t flg = z[3];   /* gzip_decompress's header walk, for the body's start */
+            if (flg & 4) p += 2 + (z[p] | (z[p + 1] << 8));
+            if (flg & 8) { while (p < n && z[p]) p++; p++; }
+            if (flg & 16) { while (p < n && z[p]) p++; p++; }
+            if (flg & 2) p += 2;
+            body = p; }
+        uint8_t *zr = inflate_raw_zlib(z + body, n - body, 0, &zn2);
+        S.inflate_checked++;
+        if (zr && zn2 == un && !memcmp(zr, raw, un)) S.inflate_same++;
+        else CHECK(0, "%s: libdeflate and zlib inflate it differently", where);
+        free(zr);
+    }
+#endif
     clock_t t0 = clock();
     uint8_t *re = gz ? gzip_compress(raw, un, &rn) : zlib_compress(raw, un, &rn);
     S.ms += 1000.0 * (double)(clock() - t0) / CLOCKS_PER_SEC;
@@ -413,6 +465,10 @@ int main(int argc, char **argv) {
     if (S.gz_chunk_total) pct("gzip (type 1) region chunks identical:", S.gz_chunk_match, S.gz_chunk_total);
     if (S.mcr_total) pct("legacy McRegion .mcr chunks identical (info):", S.mcr_match, S.mcr_total);
     pct("every 8th fed in 512 / 8192-byte pieces, same:", S.piece_same, S.piece_checked);
+#ifdef SC_HAVE_LIBDEFLATE
+    pct("streams inflated identically by libdeflate and zlib:", S.inflate_same, S.inflate_checked);
+    CHECK(S.inflate_same == S.inflate_checked, "%d streams inflate differently", S.inflate_checked - S.inflate_same);
+#endif
     CHECK(world || S.zlib_total > 0, "no region chunks found under %s - run  sh tools/testworlds.sh", saves);
     CHECK(S.zlib_mismatch == 0, "%d vanilla region chunks differ", S.zlib_mismatch);
     CHECK(S.dat_mismatch == 0, "%d vanilla .dat files differ", S.dat_mismatch);

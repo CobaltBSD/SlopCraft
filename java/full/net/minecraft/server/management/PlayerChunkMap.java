@@ -56,4 +56,18 @@ public class PlayerChunkMap {
     /** the engine sends changed blocks itself */
     public void markBlockForUpdate(BlockPos pos) {}
     public void tick() {}
+
+    /* ---- [fgmisc] the engine's map (server_chunks.c) */
+    /** vanilla's: the player's view radius of entries watched from where they stand */
+    public void addPlayer(net.minecraft.entity.player.EntityPlayerMP player) {
+        if (player != null) slopcraft.forge.Fml.chunkMap(3, world.provider.getDimension(), 0, 0, player.getEntityId());
+    }
+    /** vanilla's: the player watches none of this world's chunks any more */
+    public void removePlayer(net.minecraft.entity.player.EntityPlayerMP player) {
+        if (player != null) slopcraft.forge.Fml.chunkMap(4, world.provider.getDimension(), 0, 0, player.getEntityId());
+    }
+    /** vanilla's: the entry dropped as it is, nobody told (Valkyrien Skies' ship chunks) */
+    public void removeEntry(PlayerChunkMapEntry entry) {
+        if (entry != null) slopcraft.forge.Fml.chunkMap(2, world.provider.getDimension(), entry.getPos().x, entry.getPos().z, 0);
+    }
 }

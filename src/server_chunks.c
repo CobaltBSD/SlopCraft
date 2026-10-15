@@ -10,10 +10,14 @@
  * watching player every fourth tick, on the same tick parities vanilla uses (totalWorldTime % 4 == 0 and == 2), so
  * the chunk a player is standing in arrives first.
  *
- * Differences from vanilla, all of them noted where they happen: an entry losing its last watcher does not queue the
- * chunk for unloading (the integrated server shares its world with the host's client, which owns chunk unloading),
- * providePlayerChunk(false) is "already loaded" rather than "read from disk without generating", and the tile entity
- * update tag is the tile's full NBT rather than TileEntity.getUpdateTag's per-class subset. */
+ * An entry losing its last watcher queues its chunk for unloading (removeEntry -> queueUnload, world.c), and a world
+ * no player is in whose provider cannot be respawned in queues every chunk at the end of each tick, as
+ * PlayerChunkMap.tick does; an entry adds the time it was watched to its chunk's InhabitedTime
+ * (updateChunkInhabitedTime) every 8000 ticks and when it goes.
+ *
+ * Differences from vanilla, all of them noted where they happen: providePlayerChunk(false) is "already loaded" rather
+ * than "read from disk without generating", and the tile entity update tag is the tile's full NBT rather than
+ * TileEntity.getUpdateTag's per-class subset. */
 #include "mods.h"
 #include "server_internal.h"
 #include "world.h"
@@ -32,6 +36,7 @@ typedef struct SvChunkEntry {
     int changes, changed_filter;
     struct SvChunkEntry *hash_next;
     int dirty_listed;
+    int64_t last_inhabited;         /* lastUpdateInhabitedTime */
 } SvChunkEntry;
 
 typedef struct SvChunkMap {
@@ -43,9 +48,11 @@ typedef struct SvChunkMap {
     SvChunkEntry **without;    int without_count, without_cap;     /* entriesWithoutChunks */
     SvChunkEntry **pending;    int pending_count, pending_cap;     /* pendingSendToPlayers */
     SvChunkEntry **dirty;      int dirty_count, dirty_cap;
+    SvChunkEntry **unlit;      int unlit_count, unlit_cap;         /* sent before Chunk.checkLight succeeded */
     ServerPlayer **players;    int player_count, player_cap;
     int sort_missing, sort_send;
     int64_t prev_total_time;
+    unsigned removals;              /* entries freed so far: an entry held across a yield is still there if unchanged */
 } SvChunkMap;
 
 #define SV_MAX_MAPS SV_MAX_WORLDS     /* one per world the server can hold, the mods' dimensions included */
@@ -197,6 +204,14 @@ Nbt *sv_tile_update_tag(const Nbt *te) {
             }
         return t;
     }
+    /* [items] TileEntityBeacon.writeToNBT has no payment (Items, kept in the compound only while loaded) and no
+     * CustomName - what tile_prepare_save leaves out of the save */
+    if (!strcmp(id, "minecraft:beacon")) {
+        Nbt *t = nbt_clone(te);
+        nbt_remove(t, "Items");
+        nbt_remove(t, "CustomName");
+        return t;
+    }
     for (size_t i = 0; i < sizeof FULL / sizeof FULL[0]; i++) if (!strcmp(id, FULL[i])) return nbt_clone(te);
     for (size_t i = 0; i < sizeof BARE / sizeof BARE[0]; i++)
         if (!strcmp(id, BARE[i])) {
@@ -290,13 +305,22 @@ void sv_chunkmap_send_to_watchers(World *w, int cx, int cz, int id, const Buf *b
     if (e) entry_send_packet(e, id, b);
 }
 
-/* PlayerChunkMapEntry.sendToPlayers: 1 once the chunk exists, is populated and has gone out to every watcher */
+/* PlayerChunkMapEntry.sendToPlayers: 1 once the chunk exists, is populated and has gone out to every watcher.
+ *
+ * Vanilla waits for Chunk.isPopulated - ticked, terrain populated and light populated - before the first send. Here
+ * the chunk goes out once its terrain is populated, because Chunk.checkLight needs every chunk within two of it
+ * loaded (World.checkLight's isAreaLoaded(pos, 17)) and this server neither generates nor keeps those beyond the view
+ * radius, so the outer rings of the view would never qualify. A chunk sent before its light was populated is
+ * remembered (unlit) and sent once more when it is (sv_chunkmap_tick): until then it has only the straight-down
+ * skylight of generation, without checkLight's sideways spread, so the ground under every overhang reached the
+ * client black and stayed so. */
 static int entry_send_to_players(SvChunkMap *m, SvChunkEntry *e) {
     if (e->sent) return 1;
     if (!e->chunk || !e->chunk->terrain_populated) return 0;
     e->changes = 0;
     e->changed_filter = 0;
     e->sent = 1;
+    if (!e->chunk->light_populated) vec_push(&m->unlit, &m->unlit_count, &m->unlit_cap, e);
     Buf b = {0};
     sv_write_chunk_packet(&b, m->w, e->chunk, 65535);
     for (int i = 0; i < e->player_count; i++) {
@@ -310,20 +334,31 @@ static int entry_send_to_players(SvChunkMap *m, SvChunkEntry *e) {
     return 1;
 }
 
+/* PlayerChunkMapEntry.updateChunkInhabitedTime */
+static void entry_update_inhabited(SvChunkMap *m, SvChunkEntry *e) {
+    int64_t t = m->w->info.total_time;
+    if (e->chunk) e->chunk->inhabited_time += t - e->last_inhabited;
+    e->last_inhabited = t;
+}
+
+/* PlayerChunkMap.removeEntry */
 static void entry_remove(SvChunkMap *m, SvChunkEntry *e) {
+    entry_update_inhabited(m, e);
     entry_unhash(m, e);
     vec_remove(m->entries, &m->entry_count, e);
     vec_remove(m->dirty, &m->dirty_count, e);
     vec_remove(m->pending, &m->pending_count, e);
     vec_remove(m->without, &m->without_count, e);
-    /* vanilla: getChunkProvider().queueUnload(chunk). Here the World the server owns unloads its own chunks
-     * (world_unload_far_chunks, driven by sv_unload_far_chunks), so nothing is queued here. */
+    vec_remove(m->unlit, &m->unlit_count, e);
+    if (e->chunk) world_queue_unload(m->w, e->cx, e->cz);   /* getChunkProvider().queueUnload(chunk) */
     free(e->players);
     free(e);
+    m->removals++;
 }
 
 static void entry_add_player(SvChunkMap *m, SvChunkEntry *e, ServerPlayer *sp) {
     if (pvec_has(e->players, e->player_count, sp)) return;
+    if (!e->player_count) e->last_inhabited = m->w->info.total_time;
     pvec_push(&e->players, &e->player_count, &e->player_cap, sp);
     if (e->sent) entry_send_to_player(m, e, sp);
 }
@@ -393,7 +428,7 @@ void sv_chunkmap_free(World *w) {
         if (!m || m->w != w) continue;
         if (w->on_chunk_unload == sv_chunk_unloaded) w->on_chunk_unload = NULL;
         for (int k = 0; k < m->entry_count; k++) { free(m->entries[k]->players); free(m->entries[k]); }
-        free(m->hash); free(m->entries); free(m->without); free(m->pending); free(m->dirty); free(m->players);
+        free(m->hash); free(m->entries); free(m->without); free(m->pending); free(m->dirty); free(m->unlit); free(m->players);
         free(m);
         g_maps[i] = NULL;
         return;
@@ -596,12 +631,42 @@ static void entry_update(SvChunkMap *m, SvChunkEntry *e) {
  * would never let it out. Vanilla gets those neighbours from its other provideChunk callers (entity ticking, light,
  * random ticks); here they are asked for directly - the same one-chunk overscan - and the populate pass is re-run for
  * the chunk itself, which is a no-op once it has happened. */
-static void ensure_populated(World *w, SvChunkEntry *e) {
-    if (!e->chunk || e->chunk->terrain_populated || !w->generator) return;
-    world_get_chunk(w, e->cx + 1, e->cz);
-    world_get_chunk(w, e->cx, e->cz + 1);
-    world_get_chunk(w, e->cx + 1, e->cz + 1);
-    gen_populate_around(w->generator, w, e->cx, e->cz);
+/* The chunk map's own loading is where a client thread waiting for the mods' tick lock is let in (sv_bus_yield): between
+ * two chunks of one entry - its own and the three ensure_populated asks for - and before each populate one load
+ * runs (gen.c, g_gen_between_populates_hook), the points where the world is whole. A mod dimension's chunk (the
+ * Twilight Forest's) is milliseconds of its Java to generate and tens of them to populate, and one load can be four
+ * populates: a long time for a client's tick event to wait. The client's code let in may move a player and so free
+ * entries; m->removals tells, and the loop starts over from its lists (the entry in hand may be gone). Without Lua
+ * mods sv_bus_yield does nothing and nothing is freed, so the loads are the same, in the same order. */
+static int g_map_loading;
+static void map_between_populates(void) { if (g_map_loading) sv_bus_yield(); }
+
+static Chunk *map_load(World *w, int cx, int cz) {
+    g_gen_between_populates_hook = map_between_populates;
+    g_map_loading = 1;
+    Chunk *c = world_get_chunk(w, cx, cz);
+    g_map_loading = 0;
+    return c;
+}
+
+/* 0 when the client's code let in freed entries (e may be one of them) */
+static int ensure_populated(SvChunkMap *m, World *w, SvChunkEntry *e) {
+    unsigned r0 = m->removals;
+    int cx = e->cx, cz = e->cz;
+    if (!e->chunk || e->chunk->terrain_populated || !w->generator) return 1;
+    map_load(w, cx + 1, cz);
+    sv_bus_yield();
+    if (m->removals != r0) return 0;
+    map_load(w, cx, cz + 1);
+    sv_bus_yield();
+    if (m->removals != r0) return 0;
+    map_load(w, cx + 1, cz + 1);
+    sv_bus_yield();
+    if (m->removals != r0) return 0;
+    g_map_loading = 1;
+    gen_populate_around(w->generator, w, cx, cz);
+    g_map_loading = 0;
+    return m->removals == r0;
 }
 
 /* ChunkPos.getDistanceSq(Entity) for the closest watcher */
@@ -639,18 +704,36 @@ static void prefetch_ahead(SvChunkMap *m) {
     }
 }
 
+/* the end of PlayerChunkMap.tick: a dimension nobody is in, and nobody can respawn in, lets every chunk go */
+static void map_queue_when_empty(SvChunkMap *m, World *w) {
+    if ((!m || !m->player_count) && !world_dimension_can_respawn(w->dimension)) world_queue_unload_all(w, NULL);
+}
+
 void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
     SvChunkMap *m = map_of(w);
-    if (!m) return;
+    if (!m) { map_queue_when_empty(NULL, w); return; }
     int64_t t = w->info.total_time;
     if (t - m->prev_total_time > 8000) {
         m->prev_total_time = t;
-        for (int i = 0; i < m->entry_count; i++) entry_update(m, m->entries[i]);
+        for (int i = 0; i < m->entry_count; i++) {
+            entry_update(m, m->entries[i]);
+            entry_update_inhabited(m, m->entries[i]);
+        }
         m->dirty_count = 0;
     }
     if (m->dirty_count) {
         for (int i = 0; i < m->dirty_count; i++) entry_update(m, m->dirty[i]);
         m->dirty_count = 0;
+    }
+    /* the chunks that went out before their light was populated (entry_send_to_players), once again now that it is */
+    for (int i = 0; i < m->unlit_count; ) {
+        SvChunkEntry *e = m->unlit[i];
+        if (!e->chunk || !e->chunk->light_populated) { i++; continue; }
+        Buf b = {0};
+        sv_write_chunk_packet(&b, m->w, e->chunk, 65535);
+        entry_send_packet(e, SP_CHUNK_DATA, &b);
+        buf_free(&b);
+        m->unlit[i] = m->unlit[--m->unlit_count];
     }
     if (m->sort_missing && t % 4 == 0) {
         m->sort_missing = 0;
@@ -671,8 +754,14 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
                 int may_generate = 0;
                 for (int k = 0; k < e->player_count; k++)
                     if (e->players[k]->p->game_type != 3 || gamerule_int(w, "spectatorsGenerateChunks", 1)) { may_generate = 1; break; }
-                e->chunk = may_generate ? world_get_chunk(w, e->cx, e->cz) : world_get_chunk_if_loaded(w, e->cx, e->cz);
-                if (may_generate) ensure_populated(w, e);
+                unsigned r0 = m->removals;
+                Chunk *c = may_generate ? map_load(w, e->cx, e->cz) : world_get_chunk_if_loaded(w, e->cx, e->cz);
+                if (m->removals != r0) continue;           /* e may be gone: start again from the lists */
+                e->chunk = c;
+                if (may_generate) {
+                    sv_bus_yield();
+                    if (m->removals != r0 || !ensure_populated(m, w, e)) continue;
+                }
             }
             if (!e->chunk) { i++; continue; }
             memmove(m->without + i, m->without + i + 1, sizeof *m->without * (size_t)(m->without_count - i - 1));
@@ -686,7 +775,7 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
         int budget = 81;
         for (int i = 0; i < m->pending_count; ) {
             SvChunkEntry *e = m->pending[i];
-            ensure_populated(w, e);
+            if (!ensure_populated(m, w, e)) continue;
             if (!entry_send_to_players(m, e)) { i++; sv_bus_yield(); continue; }
             memmove(m->pending + i, m->pending + i + 1, sizeof *m->pending * (size_t)(m->pending_count - i - 1));
             m->pending_count--;
@@ -694,7 +783,12 @@ void sv_chunkmap_tick(World *w, double gen_budget_seconds) {
             break;
         }
     }
+    map_queue_when_empty(m, w);
 }
+
+/* WorldServer.saveAllChunks: every loaded chunk no player's map holds is queued for unloading */
+static int map_holds(World *w, int cx, int cz) { return sv_chunkmap_contains(w, cx, cz); }
+void sv_chunkmap_queue_unwatched(World *w) { world_queue_unload_all(w, map_holds); }
 
 /* world.c: is this chunk within radius chunks of a player watching this world (random ticks, unloading)? */
 /* PlayerChunkMap.getChunkIterator, the chunks WorldServer.updateBlocks ticks: the entries in list order, and of those
@@ -748,4 +842,21 @@ int sv_chunkmap_near_player(World *w, int cx, int cz, int radius) {
         if (dx <= radius && dz <= radius) return 1;
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ the Forge layer's PlayerChunkMap [fgmisc]
+ * op 0 getOrCreateEntry(cx, cz).addPlayer(sp), 1 the entry's removePlayer(sp), 2 removeEntry (dropped as it is, nobody
+ * told), 3 addPlayer(sp), 4 removePlayer(sp) */
+void sv_chunkmap_op(World *w, int op, int cx, int cz, ServerPlayer *sp) {
+    SvChunkMap *m = map_of(w);
+    if (!m) return;
+    SvChunkEntry *e;
+    switch (op) {
+    case 0: if (sp) { entry_add_player(m, entry_get_or_create(m, cx, cz), sp); m->sort_missing = m->sort_send = 1; } break;
+    case 1: if (sp && (e = entry_get(m, cx, cz))) entry_remove_player(m, e, sp); break;
+    case 2: if ((e = entry_get(m, cx, cz))) entry_remove(m, e); break;
+    case 3: if (sp && sp->p && sp->p->e.world == w && !sp->chunk_map_added) sv_chunkmap_add_player(sp); break;
+    case 4: if (sp) sv_chunkmap_remove_player(sp, w); break;
+    default: break;
+    }
 }

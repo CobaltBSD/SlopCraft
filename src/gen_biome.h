@@ -27,6 +27,8 @@ void gen_biome_register_mod(int id, const char *name, float temperature, float r
                             int grass, int foliage, int snow, int rain);
 /* a mod biome's registry name ("twilightforest:fire_swamp"), and the id of the one with that name (-1 none) */
 void gen_biome_set_mod_registry_name(int id, const char *registry_name);
+int  gen_biome_mod_registry_name(int id, char *out, size_t n);   /* 0 when it has none */
+int  gen_biome_sky_color(int id);   /* a Lua mod's biome's getSkyColorByTemp override (0xRRGGBB), -1 for vanilla's */
 int  gen_biome_mod_by_registry_name(const char *registry_name);
 
 /* ================================================================== internal API */
@@ -130,16 +132,59 @@ typedef struct GenBiome {
     /* BiomeDecorator fields */
     int waterlily, trees, flowers, grass, dead_bush, mushrooms, reeds, cacti, gravel_patches, sand_patches, clay, big_mushrooms;
     float extra_tree_chance;
+    /* a Lua mod's biome (gen_biome_add): a class of its own that extends cls, so Biome.isEqualTo matches it alone; its
+     * getGrassColorAtPos / getFoliageColorAtPos when it overrides them (-1: the colour maps') */
+    uint8_t lua;
+    int grass_color, foliage_color;
+    int sky_color;                  /* getSkyColorByTemp's answer, -1: vanilla's from the temperature */
 } GenBiome;
 
 extern GenBiome gen_biomes[256];
 void gen_biomes_init(void);        /* idempotent */
+/* A Lua mod's biome (mods_reg.c): one of the engine's generators' biomes like vanilla's, at an id vanilla leaves free,
+ * of the vanilla class named by base ("plains", "forest", "birch_forest", "taiga", "mega_taiga", "swamp", "desert",
+ * "hills", "snow", "jungle", "savanna", "mesa", "beach", ...; "" for Biome itself) with that class's decorator and
+ * top blocks, which the caller then overrides with what the mod's BiomeProperties and decorator say. NULL for an
+ * id taken or a base no class has. *spawn_base: the vanilla biome whose spawn lists the class starts from. */
+GenBiome *gen_biome_add(int id, const char *reg_name, const char *name, const char *base, int *spawn_base);
+void gen_biome_remove(int id);     /* mods_shutdown */
+void gen_biome_relink(void);       /* Biome.MUTATION_TO_BASE_ID_MAP again, once the mods' mutations are set */
+/* Forge's BiomeManager. The overworld's GenLayerBiome draws from these lists, one per BiomeType, Forge's own vanilla
+ * entries first (WARM: forest, roofed forest, extreme hills, plains, birch forest, swamp, each 10; COOL: forest,
+ * extreme hills, taiga, plains; ICY: ice plains 30, cold taiga 10; DESERT: none, GenLayerBiome adding desert 30,
+ * savanna 20, plains 10 after them). A list nobody changed draws as vanilla's array does (nextInt(total / 10) * 10
+ * over the same order), one a mod changed draws nextInt(total) - Forge's isTypeListModded. */
+enum { BMT_DESERT, BMT_WARM, BMT_COOL, BMT_ICY, BMT_COUNT };
+void biome_manager_add(int type, int biome, int weight);          /* addBiome(type, new BiomeEntry(biome, weight)) */
+int  biome_manager_remove(int type, int biome);                   /* removeBiome of that biome's entry; 0: none */
+int  biome_manager_count(int type);                               /* getBiomes(type).size() */
+int  biome_manager_at(int type, int i, int *weight);              /* its i-th biome id */
+int  biome_manager_modded(int type);                              /* isTypeListModded */
+/* addSpawnBiome / removeSpawnBiome (BiomeProvider.allowedBiomes, where a world's spawn is looked for),
+ * addVillageBiome / removeVillageBiome (MapGenVillage.VILLAGE_SPAWN_BIOMES), addStrongholdBiome /
+ * removeStrongholdBiome (MapGenStronghold's list: every biome above sea level unless black-listed), and
+ * oceanBiomes (GenLayer.isBiomeOceanic) */
+void biome_manager_spawn(int biome, int allow);
+int  biome_manager_spawn_allowed(int biome);
+void biome_manager_village(int biome, int allow);
+int  biome_manager_village_allowed(int biome);
+void biome_manager_stronghold(int biome, int allow);
+int  biome_manager_stronghold_allowed(int biome);                 /* -1: no word, vanilla's own test stands */
+void biome_manager_ocean(int biome);
+/* the lists themselves (vanilla's, then what mods added, less what they removed), for the searches that take one */
+int  biome_manager_spawn_list(int *out, int max);
+int  biome_manager_village_list(int *out, int max);
+void biome_manager_reset(void);                                   /* mods_shutdown: Forge's defaults again */
+/* a Lua mod's biome's own Biome.decorate (after its class's, drawing from the decorator's Random) and
+ * getRandomTreeFeature (*kind a feature_tree kind): 0 when it has none (mods_reg.c; NULL without the mod layer) */
+extern int (*g_gen_biome_decorate_hook)(struct World *w, JRandom *rand, int biome, int bx, int bz);
+extern int (*g_gen_biome_tree_hook)(int biome, JRandom *rand, int *kind);
 static inline int biome_valid(int id) { return id >= 0 && id < 256 && gen_biomes[id].valid; }
 static inline GenBiome *biome_get(int id) { return biome_valid(id) ? &gen_biomes[id] : 0; }
 int gen_biome_is_mod(int id);                          /* a biome a mod registered (gen_biome_register_mod) */
 int gw_biome_any(struct World *w, int x, int z);       /* gw_biome, a mod's biome included (World.getBiome for a mod) */
 int biome_temp_category(int id);
-int biome_is_oceanic(int id);                         /* GenLayer.isBiomeOceanic */
+int biome_is_oceanic(int id);                         /* GenLayer.isBiomeOceanic (Forge: BiomeManager.oceanBiomes) */
 int biome_equal_or_mesa_plateau(int a, int b);        /* GenLayer.biomesEqualOrMesaPlateau */
 float biome_temperature_pos(int id, int x, int y, int z);
 double biome_grass_noise(double x, double z);         /* Biome.GRASS_COLOR_NOISE.getValue */
@@ -238,6 +283,7 @@ void gw_set_spawner_entity(struct World *w, int x, int y, int z, const char *ent
 void gw_spawn_structure_mob(struct World *w, const char *name, double x, double y, double z, int profession);
 /* world.spawnEntity for an entity described by its save compound (takes ownership of tag) */
 void gw_spawn_entity_nbt(struct World *w, struct Nbt *tag);
+void gw_spawn_template_entity(struct World *w, struct Nbt *tag, float yaw);   /* Template.addEntitiesToWorld */
 int gw_top_solid_or_liquid(struct World *w, int x, int z);            /* World.getTopSolidOrLiquidBlock */
 int gw_precipitation_height(struct World *w, int x, int z);           /* World.getPrecipitationHeight */
 int gw_light_block(struct World *w, int x, int y, int z);

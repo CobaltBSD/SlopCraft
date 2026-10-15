@@ -385,38 +385,274 @@ void java_chm_order(const int32_t *hash, int n, int put_all, int *perm) {
     free(m.head); free(m.tree); free(m.next); free(h);
 }
 
-/* Iteration order of a HashMap (default capacity 16, load factor 0.75) after inserting n distinct keys with the given
- * hashCode()s in index order: writes the indices in iteration order to perm. The table size is replayed from the
- * insertion history (putVal resizes when size exceeds the threshold, and treeifyBin resizes instead of treeifying
- * while the table is smaller than 64); a bin keeps insertion order across resizes (resize splits bins stably). */
-void java_hashmap_order(const int32_t *hash, int n, int *perm) {
+/* ---- java.util.HashMap with its tree bins (Java 8) ----
+ * A bin that reaches TREEIFY_THRESHOLD (8) nodes in a table of at least MIN_TREEIFY_CAPACITY (64) becomes a red-black
+ * tree of TreeNodes. Iteration still walks the bin's next links, but a tree bin's order is not insertion order:
+ * treeify and every putTreeVal move the tree's root to the front of the bin (moveRootToFront), and putTreeVal links
+ * a new node in right after its parent. The order is replayed here node for node: putVal, treeifyBin, treeify,
+ * putTreeVal, balanceInsertion with its rotations, and resize's split (a half of 6 or fewer untreeifies, a half that
+ * shares the bin treeifies again, a half that kept every node keeps its tree). The tree is ordered by the spread hash
+ * as an int, then by String.compareTo for equal hashes (keys given), then by tieBreakOrder, whose
+ * System.identityHashCode is not reproducible - insertion order stands in for it. */
+typedef struct { int next, prev, left, right, parent; char red; } HNode;
+typedef struct { int cap; int *tab; char *tree; HNode *nd; const int32_t *h; const char *const *keys; } HSim;
+
+/* String.compareTo over the UTF-16 code units of two UTF-8 strings */
+static int utf16_next(const unsigned char **p, uint32_t *pending) {
+    if (*pending) { int u = (int)*pending; *pending = 0; return u; }
+    const unsigned char *s = *p;
+    if (!*s) return -1;
+    uint32_t cp;
+    if (*s < 0x80) cp = *s++;
+    else if ((*s & 0xE0) == 0xC0 && s[1]) { cp = ((uint32_t)(s[0] & 0x1F) << 6) | (s[1] & 0x3F); s += 2; }
+    else if ((*s & 0xF0) == 0xE0 && s[1] && s[2]) { cp = ((uint32_t)(s[0] & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F); s += 3; }
+    else if ((*s & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        cp = ((uint32_t)(s[0] & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) | ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        s += 4;
+    } else cp = *s++;
+    *p = s;
+    if (cp >= 0x10000) { uint32_t v = cp - 0x10000; *pending = 0xDC00u + (v & 0x3FF); return (int)(0xD800u + (v >> 10)); }
+    return (int)cp;
+}
+
+static int java_string_compare(const char *a, const char *b) {
+    const unsigned char *pa = (const unsigned char *)a, *pb = (const unsigned char *)b;
+    uint32_t qa = 0, qb = 0;
+    for (;;) {
+        int ca = utf16_next(&pa, &qa), cb = utf16_next(&pb, &qb);
+        if (ca < 0 || cb < 0) return ca < 0 && cb < 0 ? 0 : ca < 0 ? -1 : 1;   /* the shorter one first */
+        if (ca != cb) return ca - cb;
+    }
+}
+
+/* the dir of treeify / putTreeVal for inserting key x below key p */
+static int hs_dir(const HSim *m, int x, int p) {
+    if (m->h[p] > m->h[x]) return -1;
+    if (m->h[p] < m->h[x]) return 1;
+    int d = m->keys ? java_string_compare(m->keys[x], m->keys[p]) : 0;
+    if (d) return d;
+    return x <= p ? -1 : 1;   /* tieBreakOrder */
+}
+
+static int hs_rotate_left(HSim *m, int root, int p) {
+    HNode *n = m->nd;
+    int r = n[p].right, pp, rl;
+    if (p >= 0 && r >= 0) {
+        if ((rl = n[p].right = n[r].left) >= 0) n[rl].parent = p;
+        if ((pp = n[r].parent = n[p].parent) < 0) { root = r; n[r].red = 0; }
+        else if (n[pp].left == p) n[pp].left = r;
+        else n[pp].right = r;
+        n[r].left = p;
+        n[p].parent = r;
+    }
+    return root;
+}
+
+static int hs_rotate_right(HSim *m, int root, int p) {
+    HNode *n = m->nd;
+    int l = n[p].left, pp, lr;
+    if (p >= 0 && l >= 0) {
+        if ((lr = n[p].left = n[l].right) >= 0) n[lr].parent = p;
+        if ((pp = n[l].parent = n[p].parent) < 0) { root = l; n[l].red = 0; }
+        else if (n[pp].right == p) n[pp].right = l;
+        else n[pp].left = l;
+        n[l].right = p;
+        n[p].parent = l;
+    }
+    return root;
+}
+
+static int hs_balance_insertion(HSim *m, int root, int x) {
+    HNode *n = m->nd;
+    n[x].red = 1;
+    for (;;) {
+        int xp = n[x].parent, xpp, xppl, xppr;
+        if (xp < 0) { n[x].red = 0; return x; }
+        if (!n[xp].red || (xpp = n[xp].parent) < 0) return root;
+        if (xp == (xppl = n[xpp].left)) {
+            if ((xppr = n[xpp].right) >= 0 && n[xppr].red) {
+                n[xppr].red = 0; n[xp].red = 0; n[xpp].red = 1;
+                x = xpp;
+            } else {
+                if (x == n[xp].right) {
+                    root = hs_rotate_left(m, root, x = xp);
+                    xpp = (xp = n[x].parent) < 0 ? -1 : n[xp].parent;
+                }
+                if (xp >= 0) {
+                    n[xp].red = 0;
+                    if (xpp >= 0) { n[xpp].red = 1; root = hs_rotate_right(m, root, xpp); }
+                }
+            }
+        } else {
+            if (xppl >= 0 && n[xppl].red) {
+                n[xppl].red = 0; n[xp].red = 0; n[xpp].red = 1;
+                x = xpp;
+            } else {
+                if (x == n[xp].left) {
+                    root = hs_rotate_right(m, root, x = xp);
+                    xpp = (xp = n[x].parent) < 0 ? -1 : n[xp].parent;
+                }
+                if (xp >= 0) {
+                    n[xp].red = 0;
+                    if (xpp >= 0) { n[xpp].red = 1; root = hs_rotate_left(m, root, xpp); }
+                }
+            }
+        }
+    }
+}
+
+static void hs_move_root_to_front(HSim *m, int root) {
+    HNode *n = m->nd;
+    int index = (m->cap - 1) & m->h[root];
+    int first = m->tab[index];
+    if (root == first) return;
+    m->tab[index] = root;
+    int rp = n[root].prev, rn = n[root].next;
+    if (rn >= 0) n[rn].prev = rp;
+    if (rp >= 0) n[rp].next = rn;
+    if (first >= 0) n[first].prev = root;
+    n[root].next = first;
+    n[root].prev = -1;
+}
+
+/* TreeNode.treeify over the bin that starts at head */
+static void hs_treeify(HSim *m, int head) {
+    HNode *n = m->nd;
+    int root = -1;
+    for (int x = head, next; x >= 0; x = next) {
+        next = n[x].next;
+        n[x].left = n[x].right = -1;
+        if (root < 0) { n[x].parent = -1; n[x].red = 0; root = x; continue; }
+        for (int p = root;;) {
+            int dir = hs_dir(m, x, p), xp = p;
+            if ((p = dir <= 0 ? n[p].left : n[p].right) < 0) {
+                n[x].parent = xp;
+                if (dir <= 0) n[xp].left = x; else n[xp].right = x;
+                root = hs_balance_insertion(m, root, x);
+                break;
+            }
+        }
+    }
+    hs_move_root_to_front(m, root);
+}
+
+/* TreeNode.putTreeVal of a new key (the first node of a tree bin is its root) */
+static void hs_put_tree(HSim *m, int b, int x) {
+    HNode *n = m->nd;
+    int root = m->tab[b];
+    while (n[root].parent >= 0) root = n[root].parent;
+    for (int p = root;;) {
+        int dir = hs_dir(m, x, p), xp = p;
+        if ((p = dir <= 0 ? n[p].left : n[p].right) < 0) {
+            int xpn = n[xp].next;
+            n[x].next = xpn;
+            n[x].left = n[x].right = -1;
+            if (dir <= 0) n[xp].left = x; else n[xp].right = x;
+            n[xp].next = x;
+            n[x].parent = n[x].prev = xp;
+            if (xpn >= 0) n[xpn].prev = x;
+            hs_move_root_to_front(m, hs_balance_insertion(m, root, x));
+            return;
+        }
+    }
+}
+
+/* HashMap.resize: double the table; a list splits stably, a tree bin as TreeNode.split */
+static void hs_resize(HSim *m) {
+    int old = m->cap, cap = old << 1;
+    int *otab = m->tab;
+    char *otree = m->tree;
+    m->tab = xmalloc(sizeof(int) * (size_t)cap);
+    m->tree = xcalloc((size_t)cap, 1);
+    for (int i = 0; i < cap; i++) m->tab[i] = -1;
+    m->cap = cap;
+    HNode *n = m->nd;
+    for (int j = 0; j < old; j++) {
+        int e = otab[j];
+        if (e < 0) continue;
+        int lo = -1, lt = -1, hi = -1, ht = -1, lc = 0, hc = 0;
+        for (int p = e, nx; p >= 0; p = nx) {
+            nx = n[p].next;
+            n[p].next = -1;
+            if ((m->h[p] & old) == 0) { n[p].prev = lt; if (lt < 0) lo = p; else n[lt].next = p; lt = p; lc++; }
+            else { n[p].prev = ht; if (ht < 0) hi = p; else n[ht].next = p; ht = p; hc++; }
+        }
+        m->tab[j] = lo;
+        m->tab[j + old] = hi;
+        if (!otree[j]) continue;
+        if (lo >= 0 && lc > 6) { m->tree[j] = 1; if (hi >= 0) hs_treeify(m, lo); }       /* UNTREEIFY_THRESHOLD */
+        if (hi >= 0 && hc > 6) { m->tree[j + old] = 1; if (lo >= 0) hs_treeify(m, hi); }
+    }
+    free(otab);
+    free(otree);
+}
+
+void java_hashmap_order_keys(const int32_t *hash, const char *const *keys, int n, int *perm) {
     if (n <= 0) return;
-    uint32_t *spread = xmalloc(sizeof(uint32_t) * (size_t)n);
-    for (int i = 0; i < n; i++) spread[i] = (uint32_t)hash[i] ^ ((uint32_t)hash[i] >> 16);
-    int cap = 16, thr = 12;
+    int32_t *spread = xmalloc(sizeof(int32_t) * (size_t)n);
+    for (int i = 0; i < n; i++) spread[i] = (int32_t)((uint32_t)hash[i] ^ ((uint32_t)hash[i] >> 16));
+    /* the table size alone decides the order unless a bin is ever treeified: find out first */
+    int cap = 16, thr = 12, trees = 0;
     int *cnt = xcalloc((size_t)cap, sizeof(int));
-    for (int i = 0; i < n; i++) {
-        int b = (int)(spread[i] & (uint32_t)(cap - 1));
+    for (int i = 0; i < n && !trees; i++) {
+        int b = (int)((uint32_t)spread[i] & (uint32_t)(cap - 1));
         int before = cnt[b]++;
         int grow = 0;
         /* putVal: a bin that already held 8 nodes -> treeifyBin, which resizes while the table is below 64 */
-        if (before >= 8 && cap < 64) { cap <<= 1; thr = cap / 4 * 3; grow = 1; }
+        if (before >= 8) { if (cap < 64) { cap <<= 1; thr = cap / 4 * 3; grow = 1; } else trees = 1; }
         if (i + 1 > thr) { cap <<= 1; thr = cap / 4 * 3; grow = 1; }   /* ++size > threshold */
         if (grow) {
             free(cnt);
             cnt = xcalloc((size_t)cap, sizeof(int));
-            for (int k = 0; k <= i; k++) cnt[spread[k] & (uint32_t)(cap - 1)]++;
+            for (int k = 0; k <= i; k++) cnt[(uint32_t)spread[k] & (uint32_t)(cap - 1)]++;
         }
     }
-    /* counting sort by bucket, stable */
-    int *start = xcalloc((size_t)cap + 1, sizeof(int));
-    for (int i = 0; i < n; i++) start[(spread[i] & (uint32_t)(cap - 1)) + 1]++;
-    for (int b = 0; b < cap; b++) start[b + 1] += start[b];
-    for (int i = 0; i < n; i++) perm[start[spread[i] & (uint32_t)(cap - 1)]++] = i;
-    free(start);
     free(cnt);
-    free(spread);
+    if (!trees) {
+        /* every bin keeps insertion order (resize splits bins stably): a counting sort by bucket */
+        int *start = xcalloc((size_t)cap + 1, sizeof(int));
+        for (int i = 0; i < n; i++) start[((uint32_t)spread[i] & (uint32_t)(cap - 1)) + 1]++;
+        for (int b = 0; b < cap; b++) start[b + 1] += start[b];
+        for (int i = 0; i < n; i++) perm[start[(uint32_t)spread[i] & (uint32_t)(cap - 1)]++] = i;
+        free(start);
+        free(spread);
+        return;
+    }
+    HSim m = {16, NULL, NULL, NULL, spread, keys};
+    m.tab = xmalloc(sizeof(int) * 16);
+    m.tree = xcalloc(16, 1);
+    m.nd = xmalloc(sizeof(HNode) * (size_t)n);
+    for (int i = 0; i < 16; i++) m.tab[i] = -1;
+    thr = 12;
+    for (int i = 0; i < n; i++) {
+        HNode *x = &m.nd[i];
+        x->next = x->prev = x->left = x->right = x->parent = -1;
+        x->red = 0;
+        int b = (int)((uint32_t)spread[i] & (uint32_t)(m.cap - 1));
+        if (m.tab[b] < 0) m.tab[b] = i;
+        else if (m.tree[b]) hs_put_tree(&m, b, i);
+        else {
+            int p = m.tab[b], bin_count = 0;
+            while (m.nd[p].next >= 0) { p = m.nd[p].next; bin_count++; }
+            m.nd[p].next = i;
+            m.nd[i].prev = p;
+            if (bin_count >= 7) {                                /* TREEIFY_THRESHOLD - 1: treeifyBin */
+                if (m.cap < 64) { hs_resize(&m); thr = m.cap / 4 * 3; }
+                else { m.tree[b] = 1; hs_treeify(&m, m.tab[b]); }
+            }
+        }
+        if (i + 1 > thr) { hs_resize(&m); thr = m.cap / 4 * 3; }
+    }
+    int k = 0;
+    for (int b = 0; b < m.cap; b++)
+        for (int p = m.tab[b]; p >= 0; p = m.nd[p].next) perm[k++] = p;
+    free(m.tab); free(m.tree); free(m.nd); free(spread);
 }
+
+/* Iteration order of a HashMap (default capacity 16, load factor 0.75) after inserting n distinct keys with the given
+ * hashCode()s in index order: writes the indices in iteration order to perm (java_hashmap_order_keys without the
+ * keys: equal hashes in a tree bin fall to insertion order) */
+void java_hashmap_order(const int32_t *hash, int n, int *perm) { java_hashmap_order_keys(hash, NULL, n, perm); }
 
 /* ---- writing ---- */
 static void w8(Buf *b, uint8_t v) { buf_push(b, &v, 1); }
@@ -465,7 +701,12 @@ static void write_payload(Buf *b, const Nbt *t) {
         int *perm = n <= 32 ? stack_perm : xmalloc(sizeof(int) * (size_t)n);
         int32_t *hash = n <= 32 ? stack_hash : xmalloc(sizeof(int32_t) * (size_t)n);
         for (int i = 0; i < n; i++) hash[i] = java_string_hash(t->children[i]->name);
-        if (n > 1) java_hashmap_order(hash, n, perm);
+        if (n > 8) {   /* a tree bin needs nine keys in one bucket: only then do the names matter */
+            const char **keys = xmalloc(sizeof(char *) * (size_t)n);
+            for (int i = 0; i < n; i++) keys[i] = t->children[i]->name ? t->children[i]->name : "";
+            java_hashmap_order_keys(hash, keys, n, perm);
+            free(keys);
+        } else if (n > 1) java_hashmap_order(hash, n, perm);
         else if (n == 1) perm[0] = 0;
         for (int i = 0; i < n; i++) {
             const Nbt *c = t->children[perm[i]];

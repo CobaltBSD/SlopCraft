@@ -104,7 +104,7 @@ static ContainerScreen *ent_screen(Game *g, int kind, Entity *e) {
 }
 
 /* GuiInventory.drawEntityOnScreen for any living entity (mouse_x/y already relative as in the Java callers) */
-static void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y) {
+void draw_entity_on_screen(Game *g, Entity *e, int x, int y, int scale, float mouse_x, float mouse_y) {
     render_mobs_init();
     if (!e || !render_lookup(entity_type_name(e))) return;
     RenderMgr saved = g_rm;

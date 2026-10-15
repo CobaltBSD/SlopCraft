@@ -72,8 +72,9 @@ public class PlayerList {
         return out;
     }
 
-    /** single player: the host may use commands (cheats are the engine's question); operators on a LAN */
-    public boolean canSendCommands(com.mojang.authlib.GameProfile profile) { return true; }
+    /** vanilla's: an operator (ops.json), the owner of an integrated server whose world allows commands, everybody
+     *  when the LAN game was opened with cheats (the engine's PlayerList, server_players.c) */
+    public boolean canSendCommands(com.mojang.authlib.GameProfile profile) { return slopcraft.forge.Engine.canSendCommands(profile); }
 
     /* ---- a dimension change: the engine's (EntityPlayerMP.changeDimension). What a mod's own transfer calls after
      * moving the player (IndustrialCraft's teleporter) is already done by it. */
@@ -84,7 +85,8 @@ public class PlayerList {
     public void preparePlayer(EntityPlayerMP playerIn, net.minecraft.world.WorldServer worldIn) {}
     public void updateTimeAndWeatherForPlayer(EntityPlayerMP playerIn, net.minecraft.world.WorldServer worldIn) {}
     public void syncPlayerInventory(EntityPlayerMP playerIn) {}
-    public void updatePermissionLevel(EntityPlayerMP player) {}
+    /** vanilla's: the player's level worked out again and sent (entity status 24..28) */
+    public void updatePermissionLevel(EntityPlayerMP player) { slopcraft.forge.Engine.updatePermission(player); }
 
     public void sendMessage(ITextComponent component) { sendMessage(component, true); }
 

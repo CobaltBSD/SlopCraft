@@ -243,10 +243,25 @@ public class Oracle {
             net.minecraft.world.storage.ThreadedFileIOBase.getThreadedIOInstance().waitForFinish();
             break;
         }
-        case "find": {
-            WorldServer w = world(seed, Integer.parseInt(a[2]), a[3], true, "", tmp());
-            BlockPos p = gen(w).getNearestStructurePos(w, a[4], new BlockPos(Integer.parseInt(a[5]), 64, Integer.parseInt(a[6])), false);
-            System.out.println("oracle: nearest " + a[4] + " " + p);
+        case "find": {   /* SEED DIM TYPE NAME X Z [OPTIONS [FEATURES]]: what /locate asks, or the exception it hits */
+            WorldServer w = world(seed, Integer.parseInt(a[2]), a[3], a.length <= 8 || !a[8].equals("0"), a.length > 7 ? a[7] : "", tmp());
+            try {
+                BlockPos p = gen(w).getNearestStructurePos(w, a[4], new BlockPos(Integer.parseInt(a[5]), 64, Integer.parseInt(a[6])), false);
+                System.out.println("oracle: nearest " + a[4] + " " + p);
+            } catch (RuntimeException e) {
+                System.out.println("oracle: nearest " + a[4] + " threw " + e);
+            }
+            break;
+        }
+        case "debugstates": {   /* ChunkGeneratorDebug.ALL_VALID_STATES: "index id meta" per state */
+            Field f = net.minecraft.world.gen.ChunkGeneratorDebug.class.getDeclaredField("ALL_VALID_STATES");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<IBlockState> l = (List<IBlockState>) f.get(null);
+            try (PrintStream out = new PrintStream(new FileOutputStream(a[2]))) {
+                for (int i = 0; i < l.size(); i++)
+                    out.println(i + " " + Block.getIdFromBlock(l.get(i).getBlock()) + " " + l.get(i).getBlock().getMetaFromState(l.get(i)));
+            }
             break;
         }
         case "fixtures":

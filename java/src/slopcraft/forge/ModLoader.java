@@ -4,10 +4,12 @@
  *   become mods, mcmod.info supplies metadata, and the other annotations Forge acts on (EventBusSubscriber,
  *   Mod.Instance, Mod.Metadata, SidedProxy, Config, ObjectHolder, CapabilityInject) go into the ASMDataTable.
  * sort: mods are ordered by their "dependencies" (required-after / after / before / required-before), keeping the
- *   discovery order (jar name, then class name) where the rules allow; a mod with a missing required dependency is
- *   not loaded.
+ *   discovery order (jar name, then class name) where the rules allow. A mod whose required mods are missing (or
+ *   not in a version it accepts) stops the loading as FML's MissingModsException does: no mod is constructed, and
+ *   the game shows FML's missing mods screen (Host.haltReport).
  * construct -> preInit -> registries (RegistryEvent.NewRegistry, Register<T> per registry, object holders) ->
- *   ModelRegistryEvent; after the resources are loaded: Register<IRecipe> -> init -> IMC -> postInit -> loadComplete.
+ *   ModelRegistryEvent; after the resources are loaded: Register<IRecipe> -> init -> IMC -> postInit; after the
+ *   engine's model bake: loadComplete.
  */
 package slopcraft.forge;
 
@@ -63,6 +65,53 @@ public final class ModLoader {
     }
 
     static final String MOD = "Lnet/minecraftforge/fml/common/Mod;";
+
+    /** Loader.sortModList's verdict: each mod whose requirements are not met, with what it misses - {mod id, the
+     *  version range it asks for or "", the installed version or "" when it is not there, "1" when required} */
+    static final Map<SCModContainer, List<String[]>> MISSING = new LinkedHashMap<>();
+
+    /** FML stopped loading mods (MissingModsException / MultipleModsErrored): nothing is constructed */
+    public static boolean halted() { return !MISSING.isEmpty(); }
+
+    /** whether version is in a Maven version range as FML's VersionRange reads one: "[1.0,2.0)", "[1.2]", several
+     *  of them joined by commas, or a bare version (a recommendation: any version does) */
+    static boolean versionIn(String range, String version) {
+        if (range == null || range.trim().isEmpty() || version == null) return true;
+        String r = range.trim();
+        if (!r.startsWith("[") && !r.startsWith("(")) return true;
+        boolean any = false;
+        for (int i = 0; i < r.length(); ) {
+            char open = r.charAt(i);
+            int close = -1;
+            for (int k = i + 1; k < r.length(); k++) if (r.charAt(k) == ']' || r.charAt(k) == ')') { close = k; break; }
+            if ((open != '[' && open != '(') || close < 0) return true;      // not a range FML could parse either
+            String body = r.substring(i + 1, close);
+            int comma = body.indexOf(',');
+            String lo = (comma < 0 ? body : body.substring(0, comma)).trim(), hi = (comma < 0 ? body : body.substring(comma + 1)).trim();
+            boolean in = true;
+            if (!lo.isEmpty()) { int c = compareVersions(version, lo); in = c > 0 || (c == 0 && open == '['); }
+            if (in && !hi.isEmpty()) { int c = compareVersions(version, hi); in = c < 0 || (c == 0 && r.charAt(close) == ']'); }
+            any |= in;
+            i = close + 1;
+            while (i < r.length() && (r.charAt(i) == ',' || r.charAt(i) == ' ')) i++;
+        }
+        return any;
+    }
+
+    /** ComparableVersion's order, near enough: numbers as numbers, separators '.' and '-', a qualifier below a number */
+    static int compareVersions(String a, String b) {
+        String[] x = a.trim().split("[.\\-_]"), y = b.trim().split("[.\\-_]");
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            String p = i < x.length ? x[i] : "0", q = i < y.length ? y[i] : "0";
+            boolean pn = !p.isEmpty() && p.chars().allMatch(Character::isDigit), qn = !q.isEmpty() && q.chars().allMatch(Character::isDigit);
+            int c;
+            if (pn && qn) c = new java.math.BigInteger(p).compareTo(new java.math.BigInteger(q));
+            else if (pn != qn) c = pn ? 1 : -1;
+            else c = p.compareToIgnoreCase(q);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
 
     /* ------------------------------------------------------------------ discovery */
     static int discover(File modsDir) throws IOException {
@@ -172,13 +221,32 @@ public final class ModLoader {
         if (o.has("url")) md.url = o.get("url").getAsString();
         if (o.has("credits")) md.credits = o.get("credits").getAsString();
         if (o.has("logoFile")) md.logoFile = o.get("logoFile").getAsString();
+        if (o.has("updateUrl")) md.updateUrl = o.get("updateUrl").getAsString();
+        if (o.has("parent")) md.parent = o.get("parent").getAsString();   // GuiModList lists it under that mod
         JsonElement authors = o.has("authorList") ? o.get("authorList") : o.get("authors");
         if (authors != null && authors.isJsonArray()) for (JsonElement a : authors.getAsJsonArray()) md.authorList.add(a.getAsString());
-        // "modid" or "modid@versionRange" (Mekanism's "forge@[14.23.5.2768,)"), as FML's MetadataCollection reads them
-        if (useMeta && o.has("dependencies") && o.get("dependencies").isJsonArray())
-            for (JsonElement d : o.getAsJsonArray("dependencies")) m.after.add(idOf(d.getAsString()));
-        if (useMeta && o.has("requiredMods") && o.get("requiredMods").isJsonArray())
-            for (JsonElement d : o.getAsJsonArray("requiredMods")) m.required.add(idOf(d.getAsString()));
+        // FMLModContainer.bindMetadata: mcmod.info's dependency lists stand instead of the annotation's when the file
+        // says "useDependencyInformation" and the @Mod does not say useMetadata = false (Underground Biomes': it
+        // orders itself after IndustrialCraft and two others, and requires nothing). Each entry is "modid" or
+        // "modid@versionRange" (Mekanism's "forge@[14.23.5.2768,)"), as FML's MetadataCollection reads them.
+        Object um = m.modAnnotation.get("useMetadata");
+        boolean overrides = um instanceof Boolean && !(Boolean) um;
+        if (!overrides && o.has("useDependencyInformation") && o.get("useDependencyInformation").getAsBoolean()) {
+            m.required.clear(); m.requiredAfter.clear(); m.after.clear(); m.before.clear();
+            m.versions.clear(); m.requiredVersions.clear();
+            for (String[] list : new String[][] {{"requiredMods", "r"}, {"dependencies", "a"}, {"dependants", "b"}}) {
+                if (!o.has(list[0]) || !o.get(list[0]).isJsonArray()) continue;
+                for (JsonElement d : o.getAsJsonArray(list[0])) {
+                    String s = d.getAsString(), id = idOf(s);
+                    int at = s.indexOf('@');
+                    if (id.isEmpty()) continue;
+                    if (at >= 0) m.versions.put(id, s.substring(at + 1).trim());
+                    if (list[1].equals("r")) { m.required.add(id); if (at >= 0) m.requiredVersions.put(id, s.substring(at + 1).trim()); }
+                    else if (list[1].equals("a")) m.after.add(id);
+                    else m.before.add(id);
+                }
+            }
+        }
     }
 
     /** the mod id of a dependency entry, without its "@versionRange" */
@@ -193,9 +261,9 @@ public final class ModLoader {
         String cn = ci.className();
         net.minecraftforge.fml.common.discovery.ModCandidate c = CANDIDATES.computeIfAbsent(jar,
             j -> new net.minecraftforge.fml.common.discovery.ModCandidate(j, j, net.minecraftforge.fml.common.discovery.ContainerType.JAR));
-        for (ClassScanner.Annotation a : ci.annotations) asmData.addASMData(c, descToName(a.desc), cn, cn, a.values);
-        for (ClassScanner.Member f : ci.fields) for (ClassScanner.Annotation a : f.annotations) asmData.addASMData(c, descToName(a.desc), cn, f.name, a.values);
-        for (ClassScanner.Member m : ci.methods) for (ClassScanner.Annotation a : m.annotations) asmData.addASMData(c, descToName(a.desc), cn, m.name + m.desc, a.values);
+        for (ClassScanner.Annotation a : ci.annotations) asmData.addASMData(c, descToName(a.desc), cn, cn, Compat.asmValues(a.values));
+        for (ClassScanner.Member f : ci.fields) for (ClassScanner.Annotation a : f.annotations) asmData.addASMData(c, descToName(a.desc), cn, f.name, Compat.asmValues(a.values));
+        for (ClassScanner.Member m : ci.methods) for (ClassScanner.Annotation a : m.annotations) asmData.addASMData(c, descToName(a.desc), cn, m.name + m.desc, Compat.asmValues(a.values));
     }
 
     static String descToName(String desc) { return desc.substring(1, desc.length() - 1).replace('/', '.'); }
@@ -222,30 +290,41 @@ public final class ModLoader {
             }
             byId.put(m.modid, m);
         }
-        /* missing required dependencies: drop the mod (and whatever requires it) */
-        Set<File> dropped = new HashSet<>();
-        boolean changed = true;
-        while (changed) {
-            changed = false;
-            for (Iterator<SCModContainer> it = byId.values().iterator(); it.hasNext(); ) {
-                SCModContainer m = it.next();
-                for (String r : m.required) {
-                    if (r.equals("forge") || r.equals("minecraft") || r.equals("FML") || r.equals("Forge") || r.equals("mcp")) continue;
-                    boolean foreign = false;
-                    for (ModContainer c : foreignContainers()) if (r.equals(c.getModId())) foreign = true;
-                    if (!byId.containsKey(r) && !foreign) {
-                        Host.log(1, "forge: mod " + m.modid + " requires " + r + ", which is not installed; " + m.modid + " is not loaded");
-                        if (m.source != null) dropped.add(m.source);
-                        it.remove();
-                        changed = true;
-                        break;
-                    }
-                }
+        /* Loader.sortModList: every mod's required mods are installed, and each mod it names that is installed has a
+         * version it accepts. When one is not, FML loads none of the mods - MissingModsException (or, for more than
+         * one mod, MultipleModsErrored) comes before any is constructed, the event bus is shut down, and the game
+         * comes up on GuiModsMissing and goes no further. So does this (Host.haltReport, the C side's
+         * screen_mod_loading_error): leaving just that mod out would be a game FML never runs, with that mod's
+         * blocks gone from every world it was in. */
+        Map<String, String> installed = new HashMap<>();
+        installed.put("minecraft", MINECRAFT.getVersion());
+        installed.put("mcp", "9.42");
+        for (String f : new String[] {"forge", "Forge", "FML"}) installed.put(f, FORGE.getVersion());
+        for (ModContainer c : foreignContainers()) installed.put(c.getModId(), c.getVersion());
+        for (SCModContainer m : byId.values()) installed.put(m.modid, m.getVersion());
+        for (SCModContainer m : byId.values()) {
+            Set<String> all = new LinkedHashSet<>(m.before);
+            all.addAll(m.requiredAfter);
+            all.addAll(m.after);
+            all.addAll(m.required);
+            List<String[]> missing = new ArrayList<>();
+            for (String dep : all) {
+                if (dep.equals("*")) continue;
+                boolean req = m.required.contains(dep);
+                String cur = installed.get(dep), range = m.versions.get(dep);
+                if (!req && cur == null) continue;
+                if (cur == null || !versionIn(range, cur)) missing.add(new String[] {dep, range == null ? "" : range, cur == null ? "" : cur, req ? "1" : "0"});
             }
+            if (missing.isEmpty()) continue;
+            MISSING.put(m, missing);
+            StringBuilder b = new StringBuilder();
+            for (String[] x : missing)
+                b.append(' ').append(x[0]).append(x[1].isEmpty() ? "" : "@" + x[1]).append(x[2].isEmpty() ? " (missing)" : " (installed: " + x[2] + ")");
+            Host.log(2, "forge: the mod " + m.modid + " (" + m.getName() + ") requires mods that are not installed, or not in a version it accepts:" + b);
         }
-        // the annotations of a jar left with no loaded mod are not the game's to find
-        for (SCModContainer m : byId.values()) dropped.remove(m.source);
-        for (File j : dropped) asmData.sc_removeCandidate(j);
+        if (!MISSING.isEmpty())
+            Host.log(2, "forge: as FML does, no mod is loaded: the game stops on FML's missing mods screen (install the mods it names, or remove "
+                        + MISSING.keySet().iterator().next().getName() + (MISSING.size() > 1 ? " and the others" : "") + ")");
         List<SCModContainer> list = new ArrayList<>(byId.values());
         Map<SCModContainer, Set<SCModContainer>> preds = new HashMap<>();
         for (SCModContainer m : list) preds.put(m, new LinkedHashSet<>());
@@ -298,7 +377,10 @@ public final class ModLoader {
         // the coremods' own containers first, as FML lists them before the mods: MixinBooter queues its late mixins
         // (the ones aimed at mods' classes) here, before any mod class is loaded
         Coremods.postForeign(new FMLConstructionEvent(classLoader, asmData, null));
+        // LoadController.propogateStateMessage's bar: one step per mod, on the loading screen
+        ProgressManager.ProgressBar bar = ProgressManager.push(description(FMLConstructionEvent.class), MODS.size(), true);
         for (SCModContainer m : MODS) {
+            bar.step(m.getName());
             Loader.instance().setActiveModContainer(m);
             try {
                 m.modClass = Class.forName(m.className, true, classLoader);
@@ -313,9 +395,11 @@ public final class ModLoader {
                 Constructor<?> ctor = m.modClass.getDeclaredConstructor();
                 ctor.setAccessible(true);
                 m.instance = ctor.newInstance();
+                fingerprints(m);
                 injectProxies(m);
                 injectInstances(m);
                 subscribeAutomatic(m);
+                networkMod(m);
                 Compat.loadConfig(asmData, m.modid, jarClasses.get(m.source));
             } catch (Throwable t) {
                 Throwable c = t instanceof InvocationTargetException ? t.getCause() : t;
@@ -323,8 +407,74 @@ public final class ModLoader {
             }
             Loader.instance().setActiveModContainer(null);
         }
+        ProgressManager.pop(bar);
         for (SCModContainer m : MODS) m.dispatch(new FMLConstructionEvent());
         ObjectHolders.find(asmData);
+        // the scanned classes were for the mods' @Config classes, read above; what the rest of the loading needs of
+        // them is in the ASMDataTable (FML's discoverer keeps no more than that either)
+        jarClasses.clear();
+    }
+
+    /** FMLModContainer.constructMod's certificate check: the fingerprints (SHA-1 of each certificate, as
+     *  CertificateHelper makes them) of the certificates the mod's class is signed with in its jar, against @Mod's
+     *  certificateFingerprint; FMLFingerprintViolationEvent to the mod unless one matches - a mod that names none
+     *  gets it too, as under FML. [fgmisc] */
+    private static void fingerprints(SCModContainer m) {
+        java.util.List<String> fps = new java.util.ArrayList<>();
+        java.security.cert.Certificate[] certs = null;
+        if (m.source != null && m.source.isFile()) {
+            try (java.util.jar.JarFile jar = new java.util.jar.JarFile(m.source, true)) {
+                java.util.jar.JarEntry e = jar.getJarEntry(m.className.replace('.', '/') + ".class");
+                if (e != null) {
+                    try (java.io.InputStream in = jar.getInputStream(e)) {
+                        byte[] buf = new byte[8192];
+                        while (in.read(buf) >= 0) { /* the entry read to its end: its certificates are known then */ }
+                    }
+                    certs = e.getCertificates();
+                }
+            } catch (Exception ex) {
+                Host.log(1, "forge: " + m.modid + "'s jar signature could not be read: " + ex);
+            }
+        }
+        for (int i = 0; certs != null && i < certs.length; i++) {
+            try {
+                byte[] d = java.security.MessageDigest.getInstance("SHA-1").digest(certs[i].getEncoded());
+                StringBuilder b = new StringBuilder();
+                for (byte x : d) b.append("0123456789abcdef".charAt((x & 0xF0) >> 4)).append("0123456789abcdef".charAt(x & 0x0F));
+                fps.add(b.toString());
+            } catch (Exception ex) {
+                fps.add("CERTIFICATE FINGERPRINT EXCEPTION");
+            }
+        }
+        String expected = m.modAnnotation == null ? null : m.modAnnotation.str("certificateFingerprint", null);
+        boolean present = false;
+        if (expected != null && !expected.isEmpty()) {
+            if (!fps.contains(expected))
+                Host.log(m.source != null && m.source.isDirectory() ? 0 : 1, "forge: The mod " + m.modid + " is expecting signature " + expected
+                         + " for source " + (m.source == null ? "?" : m.source.getName()) + ", however there is no signature matching that description");
+            else present = true;
+        }
+        if (!present)
+            m.dispatch(new net.minecraftforge.fml.common.event.FMLFingerprintViolationEvent(m.source != null && m.source.isDirectory(), m.source,
+                com.google.common.collect.ImmutableSet.copyOf(fps), expected));
+    }
+
+    /** FMLModContainer.constructMod: NetworkRegistry.register(container, its class, @Mod acceptableRemoteVersions, the
+     *  ASMDataTable) - the mod's NetworkModHolder, which FML's handshake checks the other side's mod list against
+     *  (a @NetworkCheckHandler method, "*", a version range, or this version exactly). Through reflection: the
+     *  loader-only shim has no NetworkModHolder. [fgmisc] */
+    private static void networkMod(SCModContainer m) {
+        try {
+            Class<?> nr = Class.forName("net.minecraftforge.fml.common.network.NetworkRegistry", true, ModLoader.class.getClassLoader());
+            Object inst = nr.getField("INSTANCE").get(null);
+            Method reg = null;
+            for (Method x : nr.getMethods()) if (x.getName().equals("register") && x.getParameterCount() == 4) reg = x;
+            if (reg == null) return;
+            String range = m.modAnnotation == null ? null : m.modAnnotation.str("acceptableRemoteVersions", null);
+            reg.invoke(inst, m, m.modClass, range, asmData);
+        } catch (Throwable t) {
+            Host.log(1, "forge: the network checks of " + m.modid + " could not be set up: " + t);
+        }
     }
 
     private static boolean ownsClass(SCModContainer m, String className) {
@@ -391,10 +541,10 @@ public final class ModLoader {
             Object sides = d.getAnnotationInfo().get("value");
             if (sides instanceof List) {
                 boolean client = false;
-                for (Object s : (List<?>) sides) if (String.valueOf(s).equals("CLIENT")) client = true;
+                for (Object s : (List<?>) sides) if (Compat.enumName(s).equals("CLIENT")) client = true;
                 if (!client) {
                     boolean server = false;
-                    for (Object s : (List<?>) sides) if (String.valueOf(s).equals("SERVER")) server = true;
+                    for (Object s : (List<?>) sides) if (Compat.enumName(s).equals("SERVER")) server = true;
                     if (!server) continue;
                 }
             }
@@ -414,9 +564,31 @@ public final class ModLoader {
         try { Class.forName("slopcraft.forge.ChunkLoading").getMethod("config").invoke(null); }
         catch (ClassNotFoundException e) { /* the loader-only shim */ }
         catch (Throwable t) { Host.log(1, "forge: ForgeChunkManager's configuration: " + t); }
+        // Minecraft.init's OpenGlHelper.initializeTextures, which comes before FML loads the mods: a mod's
+        // pre-initialisation finds what the GL context offers (Avaritia makes its shader there, if shaders are)
+        try { Class.forName("slopcraft.forge.Registrar").getMethod("initGl").invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        catch (Throwable t) { Host.log(1, "forge: OpenGlHelper.initializeTextures: " + t); }
         Coremods.postForeign(new FMLPreInitializationEvent());
-        for (SCModContainer m : MODS) m.dispatch(new FMLPreInitializationEvent());
+        dispatchStage(FMLPreInitializationEvent.class, () -> new FMLPreInitializationEvent());
         ObjectHolders.apply();
+    }
+
+    /** FMLEvent.description: what FML's loading screen calls a stage ("PreInitialization", ...) */
+    static String description(Class<?> event) {
+        String cn = event.getName();
+        return cn.substring(cn.lastIndexOf('.') + 4, cn.length() - 5);
+    }
+
+    /** LoadController.propogateStateMessage: the stage's event to every mod, a fresh one each (as the layer has always
+     *  made them), under a progress bar of one step per mod named after it */
+    private static void dispatchStage(Class<? extends FMLEvent> event, java.util.function.Supplier<FMLEvent> make) {
+        ProgressManager.ProgressBar bar = ProgressManager.push(description(event), MODS.size(), true);
+        for (SCModContainer m : MODS) {
+            bar.step(m.getName());
+            m.dispatch(make.get());
+        }
+        ProgressManager.pop(bar);
     }
 
     static void registries() {
@@ -424,22 +596,38 @@ public final class ModLoader {
         ObjectHolders.apply();
         Loader.instance().setActiveModContainer(null);
         MinecraftForge.EVENT_BUS.post(new net.minecraftforge.client.event.ModelRegistryEvent());
+        // the model loader Forge has from here on (the full shim: slopcraft.forge.client.Models.earlyLoader)
+        try { Class.forName("slopcraft.forge.client.Models").getMethod("earlyLoader").invoke(null); }
+        catch (ClassNotFoundException e) { /* the loader-only shim */ }
+        catch (Throwable t) { Host.log(1, "forge: the model loader: " + t); }
     }
 
+    /** Register<IRecipe>, init, IMC and post-init: Loader.initializeMods up to its "Finishing up" */
     static void finish() {
         Registrar.fireRegistryEvents(true);
         ObjectHolders.apply();
         state = LoaderState.INITIALIZATION;
+        Host.loadingStep("Initializing mods Phase 2");     // Loader.initializeMods
         Coremods.postForeign(new FMLInitializationEvent());
-        for (SCModContainer m : MODS) m.dispatch(new FMLInitializationEvent());
-        for (SCModContainer m : MODS) m.dispatch(new FMLInterModComms.IMCEvent());
+        dispatchStage(FMLInitializationEvent.class, () -> new FMLInitializationEvent());
+        Host.loadingStep("Initializing mods Phase 3");
+        dispatchStage(FMLInterModComms.IMCEvent.class, () -> new FMLInterModComms.IMCEvent());
         state = LoaderState.POSTINITIALIZATION;
         Coremods.postForeign(new FMLPostInitializationEvent());
-        for (SCModContainer m : MODS) m.dispatch(new FMLPostInitializationEvent());
+        dispatchStage(FMLPostInitializationEvent.class, () -> new FMLPostInitializationEvent());
+        Host.loadingStep("Finishing up");
+    }
+
+    /** FMLLoadCompleteEvent and what follows it, once the engine has stitched the atlas and baked the models
+     *  (Host.loadingComplete). Under Forge the models are baked before init, so a mod meets them baked at its
+     *  load complete - JEI starts there, and builds its ingredient list from them; were it started before the
+     *  engine's one bake, the resource reload after the bake would start it a second time ("Restarting JEI"). */
+    static void complete() {
         state = LoaderState.AVAILABLE;
         Coremods.postForeign(new FMLLoadCompleteEvent());
-        for (SCModContainer m : MODS) m.dispatch(new FMLLoadCompleteEvent());
+        dispatchStage(FMLLoadCompleteEvent.class, () -> new FMLLoadCompleteEvent());
         Registrar.afterInit();
+        Host.loadingStep("Completing Minecraft initialization");
         int ok = 0;
         for (SCModContainer m : MODS) if (!m.disabled) ok++;
         Host.log(0, "forge: " + ok + " of " + MODS.size() + " mod(s) loaded");

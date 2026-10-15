@@ -349,6 +349,44 @@ static int *layer_river_init(LayerStack *s, Layer *l, int x, int z, int w, int h
     return out;
 }
 
+/* Forge's GenLayerBiome lists: for each BiomeManager.BiomeType, BiomeManager.getBiomes(type), and for DESERT then
+ * GenLayerBiome's own desert 30, savanna 20, plains 10 - or, in a default_1_1 world, those cleared for six of 10 each */
+typedef struct { int n, total, modded, id[80], weight[80]; } WeightedList;
+
+static void weighted_list(LayerStack *s, int type, WeightedList *wl) {
+    wl->n = 0;
+    for (int i = 0; i < biome_manager_count(type) && wl->n < 72; i++) {
+        wl->id[wl->n] = biome_manager_at(type, i, &wl->weight[wl->n]);
+        wl->n++;
+    }
+    if (type == BMT_DESERT) {
+        static const int D[3][2] = {{BIOME_DESERT, 30}, {BIOME_SAVANNA, 20}, {BIOME_PLAINS, 10}};
+        static const int D11[6] = {BIOME_DESERT, BIOME_FOREST, BIOME_EXTREME_HILLS, BIOME_SWAMPLAND, BIOME_PLAINS, BIOME_TAIGA};
+        if (s->world_type == 4) {
+            wl->n = 0;
+            for (int i = 0; i < 6; i++) { wl->id[wl->n] = D11[i]; wl->weight[wl->n++] = 10; }
+        } else {
+            for (int i = 0; i < 3; i++) { wl->id[wl->n] = D[i][0]; wl->weight[wl->n++] = D[i][1]; }
+        }
+    }
+    wl->total = 0;
+    for (int i = 0; i < wl->n; i++) wl->total += wl->weight[i];
+    wl->modded = biome_manager_modded(type);
+}
+
+/* GenLayerBiome.getWeightedBiomeEntry: a list nobody changed draws nextInt(total / 10) * 10, which over Forge's
+ * entries is exactly vanilla's array draw; a changed one nextInt(total). WeightedRandom.getRandomItem then walks
+ * the list. */
+static int weighted_biome(Layer *l, const WeightedList *wl) {
+    if (wl->total <= 0) return BIOME_PLAINS;
+    int weight = wl->modded ? next_int(l, wl->total) : next_int(l, wl->total / 10) * 10;
+    for (int i = 0; i < wl->n; i++) {
+        weight -= wl->weight[i];
+        if (weight < 0) return wl->id[i];
+    }
+    return BIOME_PLAINS;
+}
+
 static int *layer_biome(LayerStack *s, Layer *l, int x, int z, int w, int h) {
     static const int warm_default[6] = {BIOME_DESERT, BIOME_DESERT, BIOME_DESERT, BIOME_SAVANNA, BIOME_SAVANNA, BIOME_PLAINS};
     static const int warm_11[6] = {BIOME_DESERT, BIOME_FOREST, BIOME_EXTREME_HILLS, BIOME_SWAMPLAND, BIOME_PLAINS, BIOME_TAIGA};
@@ -359,6 +397,11 @@ static int *layer_biome(LayerStack *s, Layer *l, int x, int z, int w, int h) {
     int fixed = s->world_type == 4 ? -1 : s->fixed_biome;
     int *in = get_ints(s, l->parent, x, z, w, h);
     int *out = arena_get(s, w * h);
+    /* a mod's addition to BiomeManager: Forge's weighted lists (identical draws for the lists it left alone) */
+    int forge = 0;
+    WeightedList wls[BMT_COUNT];
+    for (int t = 0; t < BMT_COUNT; t++) forge |= biome_manager_modded(t);
+    if (forge) for (int t = 0; t < BMT_COUNT; t++) weighted_list(s, t, &wls[t]);
     for (int i = 0; i < h; i++)
         for (int j = 0; j < w; j++) {
             init_chunk_seed(l, x + j, z + i);
@@ -371,20 +414,20 @@ static int *layer_biome(LayerStack *s, Layer *l, int x, int z, int w, int h) {
             if (k == BIOME_MUSHROOM_ISLAND) { *o = k; continue; }
             if (k == 1) {
                 if (special > 0) *o = next_int(l, 3) == 0 ? BIOME_MESA_CLEAR_ROCK : BIOME_MESA_ROCK;
-                else *o = warm[next_int(l, 6)];
+                else *o = forge ? weighted_biome(l, &wls[BMT_DESERT]) : warm[next_int(l, 6)];
                 continue;
             }
             if (k == 2) {
                 if (special > 0) *o = BIOME_JUNGLE;
-                else *o = medium[next_int(l, 6)];
+                else *o = forge ? weighted_biome(l, &wls[BMT_WARM]) : medium[next_int(l, 6)];
                 continue;
             }
             if (k == 3) {
                 if (special > 0) *o = BIOME_REDWOOD_TAIGA;
-                else *o = cold[next_int(l, 4)];
+                else *o = forge ? weighted_biome(l, &wls[BMT_COOL]) : cold[next_int(l, 4)];
                 continue;
             }
-            *o = k == 4 ? icy[next_int(l, 4)] : BIOME_MUSHROOM_ISLAND;
+            *o = k == 4 ? (forge ? weighted_biome(l, &wls[BMT_ICY]) : icy[next_int(l, 4)]) : BIOME_MUSHROOM_ISLAND;
         }
     return out;
 }
@@ -578,7 +621,9 @@ static int *layer_rare(LayerStack *s, Layer *l, int x, int z, int w, int h) {
     return out;
 }
 
-static int is_jungle_class(int id) { return biome_valid(id) && gen_biomes[id].cls == BC_JUNGLE; }
+/* getBiomeClass() == BiomeJungle.class: vanilla's jungles, not a mod's biome extending the class (isMesa below is an
+ * instanceof, which one is) */
+static int is_jungle_class(int id) { return biome_valid(id) && gen_biomes[id].cls == BC_JUNGLE && !gen_biomes[id].lua; }
 static int jungle_compatible(int id) {
     if (is_jungle_class(id)) return 1;
     return id == BIOME_JUNGLE_EDGE || id == BIOME_JUNGLE || id == BIOME_JUNGLE_HILLS || id == BIOME_FOREST || id == BIOME_TAIGA ||

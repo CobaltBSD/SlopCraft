@@ -20,7 +20,8 @@ enum { DP_HOLDING_PATTERN = 0, DP_STRAFE_PLAYER = 1, DP_LANDING_APPROACH = 2, DP
 enum { DPART_HEAD, DPART_NECK, DPART_BODY, DPART_TAIL1, DPART_TAIL2, DPART_TAIL3, DPART_WING1, DPART_WING2,
        DPART_COUNT };
 
-/* MultiPartEntityPart: position + size only (the parts are not real entities here) */
+/* the position and size onLivingUpdate gives a MultiPartEntityPart (the part entity itself is DragonData.part_ent,
+ * moved to the same place every tick) */
 typedef struct { double x, y, z, prev_x, prev_y, prev_z; float w, h; } DragonPart;
 
 /* EntityDragon.findPath result (at most the 24 ring nodes plus one appended target node) */
@@ -40,6 +41,8 @@ typedef struct DragonData {
     int healing_crystal_id;          /* healingEnderCrystal (0 = none) */
     DragonPart parts[DPART_COUNT];
     int parts_ready;
+    Entity *part_ent[DPART_COUNT];   /* dragonPartArray: the MultiPartEntityPart entities (head, neck, body, tail x3,
+                                      * wing x2), ids dragon + 1 .. dragon + 8, owned by the dragon */
     /* PathPoint[24] / neighbors[24] (initPathPoints) */
     int pp_ready;
     int pp[24][3];
@@ -62,10 +65,15 @@ typedef struct DragonData {
 /* ------------------------------------------------------------------ EntityDragon (called from mobs_hostile2.c) */
 void dragon_fight_construct(Entity *e);                 /* EntityDragon(World) tail */
 void dragon_fight_living_update(Entity *e);             /* EntityDragon.onLivingUpdate */
+void dragon_fight_client_living_update(Entity *e);      /* the same on a client (EntityVT.client_tick) */
+/* EntityDragon.getMovementOffsets (the ring buffer of past yaw / y): 0 until the dragon has ticked once */
+int  dragon_fight_movement_offsets(const Entity *e, int n, float partial, double out[3]);
 void dragon_fight_death_update(Entity *e);              /* EntityDragon.onDeathUpdate */
-/* EntityDragon.attackEntityFromPart for the body (the parts are not separate entities, so every hit that is not
- * a head hit goes through here). Returns 1 when the hit counted. */
-int  dragon_fight_attack_from(Entity *e, const DamageSource *s, float amount, int is_head);
+/* EntityDragon.attackEntityFromPart(dragonPartArray[part], source, damage): 1 when the part took the hit */
+int  dragon_fight_attack_from(Entity *e, const DamageSource *s, float amount, int part);
+int  dragon_fight_parts(Entity *e, Entity ***out);      /* EntityDragon.getParts */
+void dragon_fight_free_parts(Entity *e);                /* the parts go with the dragon */
+Entity *entity_part_parent(const Entity *e);            /* MultiPartEntityPart.parent, NULL for any other entity */
 void dragon_fight_set_phase(Entity *e, int phase);      /* PhaseManager.setPhase */
 int  dragon_fight_phase_is_stationary(int phase);
 

@@ -115,7 +115,17 @@ int  commands_match_entities(Game *g, Entity *sender, const char *selector, Enti
 /* JsonToNBT.getTagFromJson: strict SNBT compound parser with the vanilla NBTException messages
  * ("Expected '}' but got '<EOF>' at: {a:1<--[HERE]"). NULL on error (message in err when err != NULL). */
 Nbt *commands_parse_snbt(const char *text, char *err, int errlen);
+/* Entity.writeToNBT of an entity (no "id"; a player's inventory, ender chest and the rest as EntityPlayer writes
+ * them), and with selected CommandBase.entityToNBT's SelectedItem: /entitydata, /testfor, the Forge layer */
+struct Entity;
+Nbt *commands_entity_to_nbt(struct Entity *e, int selected);
 /* NBTTagCompound.toString (1.12 SNBT, insertion order instead of HashMap order). Returns out. */
 char *commands_nbt_to_string(const Nbt *t, char *out, int len);
+
+/* the server's Profiler (/debug): MinecraftServer.tick calls tick_start first, then the sections nest */
+void commands_profiler_tick_start(void);
+void commands_profiler_start(const char *name);
+void commands_profiler_end(void);
+void commands_profiler_end_start(const char *name);
 
 #endif

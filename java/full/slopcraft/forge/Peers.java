@@ -31,6 +31,11 @@ public final class Peers {
     /** mod dimension id -> its WorldProvider class, from DimensionManager.registerDimension (Registrar) */
     static final Map<Integer, Class<? extends WorldProvider>> MOD_PROVIDERS = new HashMap<>();
 
+    /** [fgmisc] the world of dim if Java has made it, else null (nothing is made) */
+    public static synchronized World existing(int dim, boolean remote) {
+        return WORLDS.get(((long) dim << 1) | (remote ? 1 : 0));
+    }
+
     public static synchronized World world(int dim, boolean remote) {
         return WORLDS.computeIfAbsent(((long) dim << 1) | (remote ? 1 : 0), k -> {
             WorldProvider p = provider(dim);
@@ -71,7 +76,7 @@ public final class Peers {
         }
         if (!e.sc_pull()) { ENTITIES.get(w).remove(id); return null; }
         touch(e);
-        ((EntityPlayer) e).sc_refreshPlayer();
+        ((EntityPlayer) e).sc_refreshPlayerPulled();
         return (EntityPlayer) e;
     }
 
@@ -233,6 +238,20 @@ public final class Peers {
             server.sc_refresh();
         }
         return server;
+    }
+
+    /** PlayerEvent.Clone: the player respawned. Forge's recreatePlayerEntity makes a new EntityPlayerMP, and the
+     *  engine keeps its one player, so here the view a mod held becomes the old player and a new view (with
+     *  capabilities of its own, from AttachCapabilitiesEvent) stands for the player from now on. {new, old}; old is
+     *  null when there was no view of it */
+    public static synchronized EntityPlayer[] renewPlayer(World w, int id) {
+        Entity old = null;
+        for (Map<Integer, Entity> m : ENTITIES.values()) {
+            Entity e = m.get(id);
+            if (e instanceof EntityPlayer && e.sc_id == id) { old = e; m.remove(id); }
+        }
+        EntityPlayer now = player(w, id);
+        return new EntityPlayer[] {now, old instanceof EntityPlayer ? (EntityPlayer) old : null};
     }
 
     /** The engine removed an entity: forget its view. */

@@ -244,7 +244,7 @@ static void process_player(ServerPlayer *sp, int has_pos, int has_rot, double x,
     int elytra = entity_is_elytra_flying(&p->e);
     if (!(sp->invulnerable_dimension_change || (gamerule_int(p->e.world, "disableElytraMovementCheck", 0) && elytra))) {
         float limit = elytra ? 300.0f : 100.0f;
-        int owner = !g_server.dedicated && g_server.owner[0] && !strcmp(g_server.owner, sp->name);
+        int owner = g_server.owner[0] && !strcmp(g_server.owner, sp->name);   /* isSinglePlayer && getServerOwner */
         if (moved - motion > (double)(limit * (float)n) && !owner) {
             sv_warn("%s moved too quickly! %f,%f,%f", sp->name, dx, dy, dz);
             sv_set_player_location(sp, p->e.posX, p->e.posY, p->e.posZ, p->e.rotationYaw, p->e.rotationPitch, 0);
@@ -389,7 +389,7 @@ static void process_vehicle_move(ServerPlayer *sp, PRead *r) {
     double moved = dx * dx + dy * dy + dz * dz;
     double motion = e->motionX * e->motionX + e->motionY * e->motionY + e->motionZ * e->motionZ;
     /* vanilla compares the server owner's name with the VEHICLE's getName, so in practice nobody is exempt */
-    int owner = !g_server.dedicated && g_server.owner[0] && e->custom_name && !strcmp(g_server.owner, e->custom_name);
+    int owner = g_server.owner[0] && e->custom_name && !strcmp(g_server.owner, e->custom_name);
     if (moved - motion > 100.0 && !owner) {
         sv_warn("%s (vehicle of %s) moved too quickly! %f,%f,%f", entity_type_name(e), sp->name, dx, dy, dz);
         sv_send_move_vehicle(sp, e);
@@ -460,8 +460,50 @@ static int sv_extinguish_fire(World *w, Entity *player, int x, int y, int z, int
     return 1;
 }
 
+/* ------------------------------------------------------------------ DemoPlayerInteractionManager ([gui] sweep)
+ * A demo server's players: the welcome screen a second in, the day messages and the three help lines on day one,
+ * and from total time 120500 on (five days and a little) no digging, no harvesting and no right-click, with
+ * demo.reminder at most every 100 ticks of trying. */
+static void sv_demo_reminder(ServerPlayer *sp) {
+    if (sp->demo_reminder > 100) {
+        sv_send_chat_json(sp, "{\"translate\":\"demo.reminder\"}", CHAT_SYSTEM);
+        sp->demo_reminder = 0;
+    }
+}
+
+static int sv_demo_blocked(ServerPlayer *sp) { return g_server.demo && sp->demo_expired; }
+
+/* DemoPlayerInteractionManager.updateBlockRemoving, after PlayerInteractionManager's (the world's total time is the
+ * overworld's: a WorldServerMulti reads it through its DerivedWorldInfo) */
+static void sv_demo_tick(ServerPlayer *sp) {
+    World *w = g_server.worlds[0] ? g_server.worlds[0] : sp->p->e.world;
+    ++sp->demo_ticks;
+    int64_t i = w->info.total_time;
+    int64_t j = i / 24000 + 1;
+    if (!sp->demo_intro_shown && sp->demo_ticks > 20) {
+        sp->demo_intro_shown = 1;
+        sv_send_game_state(sp, 5, 0.0f);
+    }
+    sp->demo_expired = i > 120500;
+    if (sp->demo_expired) ++sp->demo_reminder;
+    if (i % 24000 == 500) {
+        if (j <= 6) {
+            char json[64];
+            snprintf(json, sizeof json, "{\"translate\":\"demo.day.%lld\"}", (long long)j);
+            sv_send_chat_json(sp, json, CHAT_SYSTEM);
+        }
+    } else if (j == 1) {
+        if (i == 100) sv_send_game_state(sp, 5, 101.0f);
+        else if (i == 175) sv_send_game_state(sp, 5, 102.0f);
+        else if (i == 250) sv_send_game_state(sp, 5, 103.0f);
+    } else if (j == 5 && i % 24000 == 22000) {
+        sv_send_chat_json(sp, "{\"translate\":\"demo.day.warning\"}", CHAT_SYSTEM);
+    }
+}
+
 /* PlayerInteractionManager.tryHarvestBlock; in creative the player's own client is sent the block's state too */
 static int sv_try_harvest(ServerPlayer *sp, int x, int y, int z) {
+    if (sv_demo_blocked(sp)) return 0;   /* the demo's tryHarvestBlock */
     Player *p = sp->p;
     const ItemStack *held = player_held(p);
     const Item *it = stack_empty(held) ? NULL : item_by_id(held->id);
@@ -472,8 +514,13 @@ static int sv_try_harvest(ServerPlayer *sp, int x, int y, int z) {
 }
 
 static void sv_on_block_clicked(ServerPlayer *sp, int x, int y, int z, int face) {
+    if (sv_demo_blocked(sp)) { sv_demo_reminder(sp); return; }   /* the demo's onBlockClicked */
     Player *p = sp->p;
     World *w = p->e.world;
+    /* Forge's onBlockClicked starts with PlayerInteractEvent.LeftClickBlock: cancelled, the client is told the block
+     * as it is and nothing happens; its useBlock / useItem DENY skip the block's onBlockClicked / the digging */
+    int deny = 0;
+    if (!mods_event_block_click(w, &p->e, x, y, z, face, &deny)) { sv_send_block_change(sp, w, x, y, z); return; }
     if (p->is_creative) {
         if (!sv_extinguish_fire(w, NULL, x, y, z, face)) sv_try_harvest(sp, x, y, z);
         return;
@@ -486,8 +533,12 @@ static void sv_on_block_clicked(ServerPlayer *sp, int x, int y, int z, int face)
     const Block *b = bs_block(s);
     float f = 1.0f;
     if (b->material != &MAT_AIR) {
-        b->cls->on_clicked(b, w, x, y, z, &p->e);      /* the note block's note, the dragon egg's jump */
+        if (!(deny & 1)) b->cls->on_clicked(b, w, x, y, z, &p->e);   /* the note block's note, the dragon egg's jump */
         f = player_relative_hardness(p, s, x, y, z);
+    }
+    if (deny & 2) {
+        if (f >= 1.0f) sv_send_block_change(sp, w, x, y, z);
+        return;
     }
     if (b->material != &MAT_AIR && f >= 1.0f) {
         sv_try_harvest(sp, x, y, z);
@@ -501,6 +552,7 @@ static void sv_on_block_clicked(ServerPlayer *sp, int x, int y, int z, int face)
 }
 
 static void sv_block_removing(ServerPlayer *sp, int x, int y, int z) {
+    if (sv_demo_blocked(sp)) return;   /* the demo's blockRemoving */
     if (x != sp->dig_x || y != sp->dig_y || z != sp->dig_z) return;
     Player *p = sp->p;
     World *w = p->e.world;
@@ -528,7 +580,14 @@ static void sv_cancel_destroying(ServerPlayer *sp) {
 /* PlayerInteractionManager.updateBlockRemoving, the first thing EntityPlayerMP.onUpdate does every tick. The
  * hardness of the block being dug is asked at delayedDestroyPos, as vanilla asks it - only its state is the one at
  * destroyPos. */
+static void sv_dig_tick_base(ServerPlayer *sp);
+
 void sv_dig_tick(ServerPlayer *sp) {
+    sv_dig_tick_base(sp);
+    if (g_server.demo && sp->p && sp->p->e.world) sv_demo_tick(sp);
+}
+
+static void sv_dig_tick_base(ServerPlayer *sp) {
     Player *p = sp->p;
     if (!p || !p->e.world) return;
     World *w = p->e.world;
@@ -600,7 +659,9 @@ static void process_digging(ServerPlayer *sp, PRead *r) {
     }
     case DIG_START: case DIG_ABORT: case DIG_STOP: {
         double ddx = p->e.posX - (x + 0.5), ddy = p->e.posY - (y + 0.5) + 1.5, ddz = p->e.posZ - (z + 0.5);
-        if (ddx * ddx + ddy * ddy + ddz * ddz > 36.0) return;
+        /* Forge's processPlayerDigging: (REACH_DISTANCE + 1) squared - vanilla's 36 for the attribute's 5 [fgmisc] */
+        double dist = player_reach_distance(&p->e) + 1.0;
+        if (ddx * ddx + ddy * ddy + ddz * ddz > dist * dist) return;
         if (y >= g_server.build_limit) return;
         break;
     }
@@ -633,13 +694,16 @@ static void process_use_on_block(ServerPlayer *sp, PRead *r) {
     int limit = g_server.build_limit;
     if (y < limit - 1 || (face != 1 && y < limit)) {
         double dx = p->e.posX - (x + 0.5), dy = p->e.posY - (y + 0.5), dz = p->e.posZ - (z + 0.5);
-        if (!sp->has_target && dx * dx + dy * dy + dz * dz < 64.0 && !sv_is_block_protected(sp, w, x, z) &&
+        /* Forge's processTryUseItemOnBlock: (REACH_DISTANCE + 3) squared - vanilla's 64 for 5 [fgmisc] */
+        double dist = player_reach_distance(&p->e) + 3.0;
+        if (!sp->has_target && dx * dx + dy * dy + dz * dz < dist * dist && !sv_is_block_protected(sp, w, x, z) &&
             wb_contains_block(world_border(w), x, z)) {
             Vec3d hit = {x + (double)hx, y + (double)hy, z + (double)hz};
             /* PlayerInteractEvent.RightClickBlock: cancelled, nothing happens; its useBlock / useItem DENY skip
              * the block's activation / the item's use (PlayerInteractionManager.processRightClickBlock) */
             int deny = 0;
-            if (mods_event_block_interact_ex(w, &p->e, x, y, z, world_get_state(w, x, y, z), face, &deny))
+            if (sv_demo_blocked(sp)) sv_demo_reminder(sp);   /* the demo's processRightClickBlock: PASS */
+            else if (mods_event_block_interact_ex(w, &p->e, x, y, z, world_get_state(w, x, y, z), face, &deny))
                 player_use_item_on_block_ex(p, x, y, z, (Facing)face, hit, hand, deny);
         }
     } else {
@@ -710,12 +774,16 @@ static void process_use_entity(ServerPlayer *sp, PRead *r) {
      * on it. Running interactOn for both made a spectator hear "container.spectatorCantOpen" twice, opened a cart's
      * window twice, took a lead straight off again and spent two name tags on one stand. */
     if (action == 2) {
+        /* ForgeHooks.onInteractEntityAt first: PlayerInteractEvent.EntityInteractSpecific, cancelled is PASS */
+        if (!mods_event_entity_interact_at(&p->e, e, hx, hy, hz, hand)) return;
         player_apply_entity_interaction(p, e, (Vec3d){hx, hy, hz}, hand);
         return;
     }
-    /* a Forge entity's processInitialInteract first (riding a mod's boat, its GUI) */
+    /* EntityPlayer.interactOn: Forge's EntityInteract first, then a Forge entity's processInitialInteract (riding a
+     * mod's boat, its GUI), then the engine's */
+    if (p->game_type != 3 && !mods_event_entity_interact(&p->e, e, hand)) return;
     if (e->type && (e->type->flags & ETF_SCRIPTED) && g_mods_entity_interact_hook && g_mods_entity_interact_hook(e, &p->e, hand)) return;
-    player_interact_entity(p, e, hand);
+    player_interact_entity_ex(p, e, hand, 0);
 }
 
 /* ------------------------------------------------------------------ chat */
@@ -766,7 +834,10 @@ static void process_chat(ServerPlayer *sp, PRead *r) {
             for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], line, CHAT_CHAT);
             free(line);
         } else {
-            const char *args[2] = {sp->name, msg};
+            /* new TextComponentTranslation("chat.type.text", player.getDisplayName(), s) */
+            char name[1024];
+            sv_player_display_json(&sp->p->e, sp->name, name, sizeof name);
+            const char *args[2] = {name, msg};
             char *json = sv_translate_json("chat.type.text", 2, args);
             sv_log("<%s> %s", sp->name, msg);
             for (int i = 0; i < g_server.player_count; i++) sv_send_chat_json(g_server.players[i], json, CHAT_CHAT);
@@ -828,8 +899,9 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         if (r->err || hand < 0 || hand > 1) break;
         sv_mark_active(sp);
         ItemStack *st = hand ? &p->offhand : player_held(p);
-        /* PlayerInteractEvent.RightClickItem */
-        if (!stack_empty(st) && mods_event_item_use(p->e.world, &p->e, st->id, hand)) player_use_item(p, hand);
+        /* PlayerInteractEvent.RightClickItem; a demo past its time answers PASS with a reminder */
+        if (!stack_empty(st) && sv_demo_blocked(sp)) sv_demo_reminder(sp);
+        else if (!stack_empty(st) && mods_event_item_use(p->e.world, &p->e, st->id, hand)) player_use_item(p, hand);
         break;
     }
     case CP_CHAT: process_chat(sp, r); break;
@@ -840,7 +912,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
             int ms = (int)((int64_t)(net_time() * 1000.0) - sp->keepalive_time);
             sp->ping = (sp->ping * 3 + ms) / 4;
             sp->keepalive_pending = 0;
-        } else if (g_server.dedicated || !g_server.owner[0] || strcmp(g_server.owner, sp->name)) {
+        } else if (!g_server.owner[0] || strcmp(g_server.owner, sp->name)) {
             /* processKeepAlive: an unexpected key drops anybody but the integrated server's owner */
             sv_disconnect_tr(sp->c, "disconnect.timeout");
         }
@@ -887,7 +959,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         case EA_STOP_SPRINTING:  p->e.sprinting = 0; break;
         case EA_STOP_SLEEPING:
             if (p->sleeping) {
-                player_wake_up(p);
+                player_wake_up_ex(p, 0, 1);   /* wakeUpPlayer(false, true, true) */
                 /* wakeUpPlayer moves the player: the client is told where it ended up */
                 sp->has_target = 1;
                 sp->target[0] = p->e.posX;
@@ -963,7 +1035,7 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
     }
     case CP_CLOSE_WINDOW: {
         pr_u8(r);
-        if (!r->err) sv_window_close(sp, 0);
+        if (!r->err) sv_window_close_packet(sp);
         break;
     }
     case CP_CLICK_WINDOW: sv_window_click(sp, r); break;
@@ -1068,11 +1140,12 @@ void sv_handle_play(ServerPlayer *sp, int id, PRead *r) {
         break;
     }
     case CP_SEEN_ADVANCEMENTS: {
-        /* Action OPENED_TAB carries the tab id, CLOSED_SCREEN carries nothing */
+        /* Action OPENED_TAB carries the tab id, CLOSED_SCREEN carries nothing (and does nothing) */
         int action = pr_varint(r);
-        if (r->err) break;
-        if (action == 0) pr_string(r, sp->selected_tab, sizeof sp->selected_tab, 32767);
-        else sp->selected_tab[0] = 0;
+        if (r->err || action != 0) break;
+        char tab[128];
+        pr_string(r, tab, sizeof tab, 32767);
+        if (!r->err) sv_select_advancement_tab(sp, tab);
         break;
     }
     case CP_VEHICLE_MOVE: process_vehicle_move(sp, r); break;

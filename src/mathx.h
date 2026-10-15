@@ -5,6 +5,10 @@
 #include <math.h>
 #include <stdint.h>
 
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF   /* Java's rounding: no fused multiply-add (util.h says why) */
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -57,6 +61,10 @@ static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v
 static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 float mh_sin(float v);  /* MathHelper.sin lookup table (matches vanilla precision) */
 float mh_cos(float v);
+/* MathHelper.atan2 (y, x): the 257-entry arcsine table with fastInvSqrt and a cubic correction, which differs from
+ * libm's atan2 in the low bits; the entity yaws and pitches vanilla computes go through this one */
+double mh_atan2(double y, double x);
+double mh_fast_inv_sqrt(double v);   /* MathHelper.fastInvSqrt */
 float wrap_degrees(float v);
 
 /* java.util.Random clone */

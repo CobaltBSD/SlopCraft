@@ -50,7 +50,9 @@ public class BufferBuilder {
 
     public BufferBuilder pos(double x, double y, double z) { px = x + xOffset; py = y + yOffset; pz = z + zOffset; return this; }
     public BufferBuilder tex(double uIn, double vIn) { u = (float) uIn; v = (float) vIn; return this; }
-    public BufferBuilder lightmap(int skyLight, int blockLight) { lu = skyLight; lv = blockLight; return this; }
+    /** vanilla's: the second value is the vertex's first light map coordinate (the block light), the first its second
+     *  (the sky's) - the order it writes the two shorts of the format's UV element in */
+    public BufferBuilder lightmap(int skyLight, int blockLight) { lu = blockLight; lv = skyLight; return this; }
     public BufferBuilder color(float red, float green, float blue, float alpha) {
         if (!noColor) { r = red; g = green; b = blue; a = alpha; }
         return this;
@@ -123,6 +125,14 @@ public class BufferBuilder {
         data[i] *= red; data[i + 1] *= green; data[i + 2] *= blue;
     }
 
+    /** the colour of one of the last four vertices (1 to 4), multiplied - alpha too (ForgeHooksClient.putQuadColor) */
+    public void sc_multiplyColor(float red, float green, float blue, float alpha, int vertexIndex) {
+        if ((fmt & 2) == 0 || noColor) return;
+        int i = (vertexCount - 4 + vertexIndex - 1) * perVertex() + colorAt();
+        if (i < 0 || i + 4 > n) return;
+        data[i] *= red; data[i + 1] *= green; data[i + 2] *= blue; data[i + 3] *= alpha;
+    }
+
     public void putColorRGB_F4(float red, float green, float blue) { for (int k = 1; k <= 4; k++) putColorRGB_F(red, green, blue, k); }
 
     public void putColorRGB_F(float red, float green, float blue, int vertexIndex) {
@@ -145,7 +155,12 @@ public class BufferBuilder {
     public void putBrightness4(int vertex0, int vertex1, int vertex2, int vertex3) {}
     public void putNormal(float x, float y, float z) {}
     public void setTranslation(double x, double y, double z) { xOffset = x; yOffset = y; zOffset = z; }
-    public int getColorIndex(int vertexIndex) { return 0; }
+    /** vanilla's (public in Forge): the int index of vertex (vertexCount - vertexIndex)'s colour in the buffer's own
+     *  layout, as putColorRGBA takes it back */
+    public int getColorIndex(int vertexIndex) {
+        if (vertexFormat == null) return 0;
+        return ((vertexCount - vertexIndex) * vertexFormat.getSize() + vertexFormat.getColorOffset()) / 4;
+    }
     public void sortVertexData(float cameraX, float cameraY, float cameraZ) {}
 
     public void finishDrawing() {
@@ -157,7 +172,7 @@ public class BufferBuilder {
     public void sc_abandon() { isDrawing = false; reset(); }
 
     /** the vertices in their VertexFormat's own layout, as vanilla's buffer holds them: what a mod hands a
-     *  VertexBuffer (a sky's stars in a VBO: Ice and Fire's) or reads back */
+     *  VertexBuffer (a sky's stars in a buffer object: Ice and Fire's) or reads back */
     public java.nio.ByteBuffer getByteBuffer() {
         VertexFormat f = vertexFormat != null ? vertexFormat : net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION;
         int size = Math.max(1, f.getSize()), per = perVertex();
@@ -206,5 +221,57 @@ public class BufferBuilder {
         int mode = drawMode & 7;
         if (slopcraft.forge.GuiOps.recording()) slopcraft.forge.GuiOps.vertices(mode, fmt, vertexCount, data, n);
         else slopcraft.forge.client.Draw.vertices(mode, fmt, vertexCount, data, n);
+    }
+
+    /* ---- [fgmisc] vanilla's raw state, in the VertexFormat's own layout (CodeChicken Lib bakes quads from it,
+     * Valkyrien Skies keeps a model's and puts it back) */
+    public State getVertexState() {
+        java.nio.IntBuffer ib = getByteBuffer().asIntBuffer();
+        int[] raw = new int[vertexFormat == null ? 0 : vertexCount * vertexFormat.getIntegerSize()];
+        ib.get(raw, 0, Math.min(raw.length, ib.remaining()));
+        return new State(raw, new VertexFormat(vertexFormat != null ? vertexFormat : net.minecraft.client.renderer.vertex.DefaultVertexFormats.POSITION));
+    }
+
+    /** vanilla's: the buffer holds the state's vertices, in its format, from now on (as they were: no translation) */
+    public void setVertexState(State state) {
+        double ox = xOffset, oy = yOffset, oz = zOffset;
+        xOffset = yOffset = zOffset = 0.0D;
+        n = 0;
+        vertexCount = 0;
+        vertexFormat = new VertexFormat(state.getVertexFormat());
+        fmt = 0;
+        for (VertexFormatElement e : vertexFormat.getElements()) {
+            switch (e.getUsage()) {
+            case UV: fmt |= e.getIndex() == 0 ? slopcraft.forge.client.Draw.VF_TEX : slopcraft.forge.client.Draw.VF_LIGHT; break;
+            case COLOR: fmt |= slopcraft.forge.client.Draw.VF_COLOR; break;
+            case NORMAL: fmt |= slopcraft.forge.client.Draw.VF_NORMAL; break;
+            default: break;
+            }
+        }
+        addVertexData(state.getRawBuffer());
+        xOffset = ox; yOffset = oy; zOffset = oz;
+    }
+
+    /** Forge's: the colour at getColorIndex's index set to these (0-255) */
+    public void putColorRGBA(int index, int red, int green, int blue, int alpha) {
+        if ((fmt & 2) == 0 || vertexFormat == null || vertexFormat.getSize() <= 0) return;
+        int v = (index * 4 - vertexFormat.getColorOffset()) / vertexFormat.getSize();
+        int i = v * perVertex() + colorAt();
+        if (v < 0 || v >= vertexCount || i + 4 > n) return;
+        data[i] = (red & 255) / 255.0F; data[i + 1] = (green & 255) / 255.0F; data[i + 2] = (blue & 255) / 255.0F; data[i + 3] = (alpha & 255) / 255.0F;
+    }
+
+    public class State {
+        private final int[] stateRawBuffer;
+        private final VertexFormat stateVertexFormat;
+
+        public State(int[] buffer, VertexFormat format) {
+            this.stateRawBuffer = buffer;
+            this.stateVertexFormat = format;
+        }
+
+        public int[] getRawBuffer() { return stateRawBuffer; }
+        public int getVertexCount() { return stateRawBuffer.length / stateVertexFormat.getIntegerSize(); }
+        public VertexFormat getVertexFormat() { return stateVertexFormat; }
     }
 }

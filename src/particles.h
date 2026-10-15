@@ -6,6 +6,12 @@
 #include "player.h"
 
 void particles_spawn(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param);
+/* RenderGlobal.spawnParticle0 for a caller that adjusts the particle it gets back (playEvent 2002 / 2006 / 2007):
+ * the spawn, then multiplyVelocity(vel_mul); 0 when the range or the particles option culled it (spawnParticle0's
+ * null). particles_tint_last is setRBGColorF on that same particle. */
+int  particles_spawn_adjusted(World *w, int type, double x, double y, double z, double vx, double vy, double vz, int param,
+                              float vel_mul);
+void particles_tint_last(float r, float g, float b);
 void particles_add_block_destroy(World *w, int x, int y, int z, BState s);
 void particles_add_block_hit(World *w, int x, int y, int z, Facing face);
 void particles_tick(World *w);

@@ -6,6 +6,8 @@
                                                              populated in both (default R 2)
   python tests/oracle/oracle.py data VANILLA_DIR ENGINE_DIR  the data/*.dat files vanilla wrote, gunzipped, byte for
                                                              byte, and per structure start when they differ
+  python tests/oracle/oracle.py debug STATES.txt ENGINE.bin  debug world chunks against ALL_VALID_STATES ("i id meta"
+                                                             lines) laid out by ChunkGeneratorDebug.getBlockStateFor
 Exit status 1 when anything differs. Needs numpy."""
 import sys, os, gzip, zlib, struct, collections
 import numpy as np
@@ -150,10 +152,37 @@ def cmd_data(vdir, edir):
             len(fa), len(fb), len([k for k in fa if k not in fb]), len([k for k in fb if k not in fa]), len(diff), diff[:6]))
     return bad
 
+def cmd_debug(states, engine):
+    # (vanilla's own records cannot be used here: Chunk.getBlockState of a debug world recomputes the state from the
+    # coordinates it is given, which the oracle passes chunk-local)
+    lst = []
+    for line in open(states):
+        i, bid, meta = (int(v) for v in line.split())
+        lst.append(bid << 4 | meta)
+    W = int(len(lst) ** 0.5)
+    while W * W < len(lst): W += 1                                  # MathHelper.ceil(MathHelper.sqrt(n))
+    H = -(-len(lst) // W)
+    def want(x, z):
+        if x > 0 and z > 0 and x % 2 and z % 2:
+            x //= 2; z //= 2
+            if x <= W and z <= H and abs(x * W + z) < len(lst): return lst[abs(x * W + z)]
+        return 0
+    bad = cells = 0
+    for (cx, cz, st), d in load_records(engine).items():
+        for x in range(16):
+            for z in range(16):
+                cells += 1
+                got, w = int(d[x << 12 | z << 8 | 70]), want(cx * 16 + x, cz * 16 + z)
+                if got != w or int(d[x << 12 | z << 8 | 60]) != 166 << 4:
+                    if bad < 10: print('    at', cx * 16 + x, cz * 16 + z, 'vanilla', name(w), 'engine', name(got))
+                    bad += 1
+    print('%d states, grid %d x %d, %d cells, %d differ' % (len(lst), W, H, cells, bad))
+    return bad
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     r = {'records': lambda: cmd_records(*args), 'pop': lambda: cmd_pop(args[0], args[1], int(args[2]) if len(args) > 2 else 2),
-         'region': lambda: cmd_region(*args), 'data': lambda: cmd_data(*args)}[cmd]()
+         'region': lambda: cmd_region(*args), 'data': lambda: cmd_data(*args), 'debug': lambda: cmd_debug(*args)}[cmd]()
     sys.exit(1 if r else 0)
 
 if __name__ == '__main__':

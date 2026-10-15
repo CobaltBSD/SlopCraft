@@ -50,16 +50,9 @@ int gui_subtitles_count(void) { return g_sub_count; }
 
 static void listener(void *ctx, const char *event, const char *subtitle_key, float x, float y, float z, float volume,
                      int positional) {
-    (void)ctx; (void)event;
-    /* a client only hears the world sounds the server sends it: PlayerList.sendToAllNearExcept within 16 blocks
-     * (16 * volume above 1). The integrated world here reports every sound, so the range is applied before the
-     * subtitle is added. */
-    if (positional && g_game.player) {
-        const Entity *e = &g_game.player->e;
-        double r = volume > 1.0f ? 16.0 * (double)volume : 16.0;
-        double dx = (double)x - e->posX, dy = (double)y - e->posY, dz = (double)z - e->posZ;
-        if (dx * dx + dy * dy + dz * dz >= r * r) return;
-    }
+    (void)ctx; (void)event; (void)volume; (void)positional;
+    /* GuiSubtitleOverlay.soundPlay: every sound with a subtitle, at any distance (what reaches this client at all is
+     * what the server sent it) */
     gui_subtitles_sound_played(subtitle_key, x, y, z);
 }
 

@@ -10,12 +10,24 @@
  * wrote in the test worlds).
  *
  * zlib is required - there is no second implementation in this file any more, and the Makefile fails the build
- * with instructions when it cannot find one. tests/test_deflate.c is what proves the parity claim above. */
+ * with instructions when it cannot find one. tests/test_deflate.c is what proves the parity claim above.
+ *
+ * libdeflate is optional (SC_HAVE_LIBDEFLATE: the Makefile's probe finds it in build/deps, which
+ * "make fastlibs" builds) and takes the two jobs that do not need vanilla's bytes:
+ *   - every inflate, through inflate_raw: region chunks, NBT .dat files, packets, zip entries. Inflate is
+ *     deterministic - a valid stream has exactly one decoding - so the bytes out are the bytes zlib gives, and
+ *     libdeflate's one-shot decoder gives them about four times as fast (docs/manual ch. 16, "Libraries");
+ *   - the wire's deflate (zlib_compress_fast): NettyCompressionEncoder's Deflater, whose stream any inflater
+ *     reads; libdeflate at the same level 6 makes a stream as small as zlib's, 2.6 times as fast.
+ * Saves stay on zlib: what is written to disk is java.util.zip's byte for byte, in UltraFPS mode too. */
 #include "util.h"
 #include <string.h>
 #include <stdlib.h>
 
 #include <zlib.h>
+#ifdef SC_HAVE_LIBDEFLATE
+#include <libdeflate.h>
+#endif
 
 /* zlib's own lengths are uInt, so feed anything larger a window at a time. In practice nothing here is close. */
 #define ZCHUNK 0x20000000u
@@ -41,7 +53,7 @@ static uint32_t sc_adler32(const uint8_t *p, size_t n) {
 
 /* Raw inflate. The contract: malloc'd and NUL terminated past the end, NULL on a malformed or truncated stream,
  * trailing bytes after the final block ignored, "expected" only a sizing hint. */
-uint8_t *inflate_raw(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len) {
+static uint8_t *inflate_raw_zlib(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len) {
     z_stream z;
     memset(&z, 0, sizeof z);
     if (inflateInit2(&z, -15) != Z_OK) return NULL;
@@ -72,6 +84,50 @@ uint8_t *inflate_raw(const uint8_t *src, size_t src_len, size_t expected, size_t
     out.data[out.len] = 0;
     *out_len = out.len;
     return out.data;
+}
+
+#ifdef SC_HAVE_LIBDEFLATE
+/* The same contract on libdeflate, which decodes a whole stream in one call into a buffer that must be big enough:
+ * it answers LIBDEFLATE_INSUFFICIENT_SPACE otherwise, and the stream is decoded again into one twice the size.
+ * With an exact "expected" (a gzip trailer's ISIZE, a zip entry's size, a packet's Data Length) that never happens.
+ * Without one - a region chunk - the first guess is 32 times the compressed size: a chunk's NBT is 18 times its
+ * zlib stream on average over the reference worlds and the halloween save (16191 chunks), and at 32 times only 1
+ * in 76 of them needs a second pass (at 4 times every chunk needed three, which made the whole slower than
+ * zlib-ng's streaming inflate). The buffer is trimmed to the size afterwards. The _ex call reports how much input
+ * the stream used, which is what lets trailing bytes through, as zlib's inflate does. */
+static uint8_t *inflate_raw_libdeflate(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len) {
+    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+    if (!d) return NULL;
+    size_t cap = expected ? expected : (src_len < ((size_t)1 << 20) ? src_len * 32 : src_len * 8) + 4096;
+    uint8_t *out = NULL;
+    for (;;) {
+        out = xmalloc(cap + 1);
+        size_t used = 0, n = 0;
+        enum libdeflate_result r = libdeflate_deflate_decompress_ex(d, src, src_len, out, cap, &used, &n);
+        if (r == LIBDEFLATE_SUCCESS) {
+            if (cap - n > 4096) out = xrealloc(out, n + 1);
+            out[n] = 0;
+            *out_len = n;
+            break;
+        }
+        free(out);
+        out = NULL;
+        if (r != LIBDEFLATE_INSUFFICIENT_SPACE || cap > ((size_t)-1) / 4) break;
+        cap *= 2;
+    }
+    libdeflate_free_decompressor(d);
+    return out;
+}
+#endif
+
+uint8_t *inflate_raw(const uint8_t *src, size_t src_len, size_t expected, size_t *out_len) {
+#ifdef SC_HAVE_LIBDEFLATE
+    uint8_t *r = inflate_raw_libdeflate(src, src_len, expected, out_len);
+    if (r) return r;
+    /* A stream libdeflate refuses goes to zlib as well, so a damaged chunk or pack is refused (or not) exactly as
+     * java.util.zip's zlib refuses it; only the failure path pays for the second try. */
+#endif
+    return inflate_raw_zlib(src, src_len, expected, out_len);
 }
 
 /* Raw DEFLATE of src appended to *out, as Java's Deflater(DEFAULT_COMPRESSION) writes it. piece > 0 feeds the input
@@ -170,9 +226,13 @@ static const uint8_t dist_extra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9
 /* ================================================================== the zlib and gzip containers
  * The framing java.util.zip puts around the raw DEFLATE stream: header, then the checksum trailer. */
 
-uint8_t *zlib_decompress(const uint8_t *src, size_t len, size_t *out_len) {
+uint8_t *zlib_decompress_sized(const uint8_t *src, size_t len, size_t expected, size_t *out_len) {
     if (len < 6 || (src[0] & 0x0F) != 8) return NULL;
-    return inflate_raw(src + 2, len - 2, 0, out_len);
+    return inflate_raw(src + 2, len - 2, expected, out_len);
+}
+
+uint8_t *zlib_decompress(const uint8_t *src, size_t len, size_t *out_len) {
+    return zlib_decompress_sized(src, len, 0, out_len);
 }
 
 uint8_t *gzip_decompress(const uint8_t *src, size_t len, size_t *out_len) {
@@ -199,6 +259,37 @@ uint8_t *zlib_compress(const uint8_t *src, size_t len, size_t *out_len) {
     buf_push(&out, tail, 4);
     *out_len = out.len;
     return out.data;
+}
+
+/* NettyCompressionEncoder: a Deflater at the default level in the zlib wrapper. Nothing compares these bytes - the
+ * other end inflates them, whatever wrote them - so libdeflate writes them when it is there, at the same level 6
+ * (as small a stream, so vanilla's bandwidth). A compressor is a few hundred kB of match-finder tables, so the
+ * ones the writer threads use are kept in four slots rather than made per packet: a thread takes one out with an
+ * atomic exchange, or makes one when all four are out, and puts it back the same way; one that finds the four
+ * slots full again is freed. */
+#ifdef SC_HAVE_LIBDEFLATE
+static struct libdeflate_compressor *g_net_deflaters[4];
+#endif
+
+uint8_t *zlib_compress_fast(const uint8_t *src, size_t len, size_t *out_len) {
+#ifdef SC_HAVE_LIBDEFLATE
+    struct libdeflate_compressor *c = NULL;
+    for (int i = 0; i < 4 && !c; i++) c = __atomic_exchange_n(&g_net_deflaters[i], NULL, __ATOMIC_ACQ_REL);
+    if (!c) c = libdeflate_alloc_compressor(6);
+    if (c) {
+        size_t bound = libdeflate_zlib_compress_bound(c, len);
+        uint8_t *out = xmalloc(bound);
+        size_t n = libdeflate_zlib_compress(c, src, len, out, bound);
+        for (int i = 0; i < 4 && c; i++) c = __atomic_exchange_n(&g_net_deflaters[i], c, __ATOMIC_ACQ_REL);
+        if (c) libdeflate_free_compressor(c);
+        if (n) {
+            *out_len = n;
+            return out;
+        }
+        free(out);   /* cannot happen with a buffer of the bound's size; zlib below answers if it ever does */
+    }
+#endif
+    return zlib_compress(src, len, out_len);
 }
 
 uint8_t *gzip_compress(const uint8_t *src, size_t len, size_t *out_len) {

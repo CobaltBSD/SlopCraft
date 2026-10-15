@@ -45,4 +45,28 @@ public class EntityXPOrb extends Entity {
         if (expValue >= 7) return 7;
         return expValue >= 3 ? 3 : 1;
     }
+
+    /* [fgmisc] */
+    /** vanilla's: which of the orb sizes (0-10) its value draws */
+    public int getTextureByXP() {
+        int v = getXpValue();
+        if (v >= 2477) return 10;
+        if (v >= 1237) return 9;
+        if (v >= 617) return 8;
+        if (v >= 307) return 7;
+        if (v >= 149) return 6;
+        if (v >= 73) return 5;
+        if (v >= 37) return 4;
+        if (v >= 17) return 3;
+        if (v >= 7) return 2;
+        return v >= 3 ? 1 : 0;
+    }
+    /** vanilla's: the player takes the orb (PlayerPickupXpEvent, the cooldown, Mending, the experience) - the engine's
+     *  pickup of its orb (mobs_misc.c xp_orb_tick_pickup), on the server */
+    public void onCollideWithPlayer(net.minecraft.entity.player.EntityPlayer entityIn) {
+        if (world == null || world.isRemote || entityIn == null) return;
+        slopcraft.forge.Fml.xpPickup(world.provider.getDimension(), getEntityId(), entityIn.getEntityId());
+        sc_pull();
+        entityIn.sc_pull();   // its experience, as the engine has it now
+    }
 }

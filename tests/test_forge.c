@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+char g_jvm_java_version[64];   /* mods.c's, which this test does not link */
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -80,6 +81,7 @@ int main(int argc, char **argv) {
     CHECK(forge_mod_line(1) == NULL && forge_mod_line(-1) == NULL);
 
     forge_finish_loading();
+    forge_loading_complete();         /* the client calls it after its model bake: FMLLoadCompleteEvent */
 
     /* what the mod itself recorded: every callback, in order, including the injected @Mod.Instance and the client
      * side of its @SidedProxy */

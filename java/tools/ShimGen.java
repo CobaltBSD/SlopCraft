@@ -266,7 +266,9 @@ public class ShimGen {
         // a packet leaves for the engine's connection), the handshake and FML's own internal handlers are the engine's
         "net/minecraftforge/fml/common/network/NetworkRegistry", "net/minecraftforge/fml/common/network/FMLOutboundHandler",
         "net/minecraftforge/fml/common/network/handshake/", "net/minecraftforge/fml/common/network/internal/FMLNetworkHandler",
-        "net/minecraftforge/fml/common/network/internal/NetworkModHolder", "net/minecraftforge/fml/common/network/internal/EntitySpawnHandler",
+        // (NetworkModHolder is Forge's real code: a mod's network check - @NetworkCheckHandler, "*", a version range -
+        // which the engine's FML handshake asks through NetworkRegistry [fgmisc])
+        "net/minecraftforge/fml/common/network/internal/EntitySpawnHandler",
         "net/minecraftforge/fml/common/network/internal/OpenGuiHandler", "net/minecraftforge/fml/common/network/internal/HandshakeCompletionHandler",
         "net/minecraftforge/fml/common/ProgressManager", "net/minecraftforge/fml/common/LoadController",
         "net/minecraftforge/fml/common/ModClassLoader",
@@ -326,6 +328,10 @@ public class ShimGen {
         // read from LWJGL's Mouse and Keyboard is the engine's (java/full/org/lwjgl/input)
         "net/minecraftforge/fml/client/config/", "net/minecraftforge/fml/client/event/",
         "net/minecraft/client/gui/GuiSlot", "net/minecraft/client/gui/GuiListExtended",
+        // a server list entry (name, address, its texture mode, its NBT) and servers.dat read into a list of them are
+        // values and a file: Minecraft.getCurrentServerData is the entry of the server the engine is connected to
+        // (map mods keep their maps per server by it)
+        "net/minecraft/client/multiplayer/ServerData", "net/minecraft/client/multiplayer/ServerList",
         // a resource's metadata sections (a texture's animation, a pack's description) and the serializer that reads
         // them are values parsed from JSON: a mod's sprite loads its frames through them (TextureAtlasSprite)
         "net/minecraft/client/resources/data/",
@@ -442,15 +448,39 @@ public class ShimGen {
         // the toasts a mod shows (Minecraft.getToastGui: vanilla's queue of them, drawn over the HUD by
         // slopcraft.forge.client.Draw through the recorded calls); the engine shows its own advancement toasts itself
         "net/minecraft/client/gui/toasts/",
+        // [fgmisc] values a mod reads or builds (a chat line, a boss bar's progress, a block's crack progress, a
+        // vector, a recipe list, the text splitter over the bridged font), the stitcher and PNG reader a mod's own
+        // atlas uses (JEI's), the banner and shield texture caches (DynamicTexture over the engine's upload), and the
+        // save format and region file a mod reads worlds with (level.dat, the world list, JourneyMap's chunks)
+        "net/minecraft/client/gui/ChatLine", "net/minecraft/client/gui/BossInfoClient", "net/minecraft/client/gui/GuiUtilRenderComponents",
+        "net/minecraft/client/renderer/DestroyBlockProgress", "net/minecraft/client/renderer/Vector3d",
+        "net/minecraft/client/gui/recipebook/RecipeList",
+        "net/minecraft/client/renderer/texture/Stitcher", "net/minecraft/client/renderer/StitcherException",
+        "net/minecraft/client/renderer/texture/PngSizeInfo", "net/minecraft/client/renderer/texture/LayeredColorMaskTexture",
+        "net/minecraft/client/renderer/BannerTextures",
+        "net/minecraft/world/storage/SaveFormatOld", "net/minecraft/world/chunk/storage/AnvilSaveConverter",
+        "net/minecraft/world/chunk/storage/RegionFile",
+        // screens a mod shows or builds its own from that the engine does not open itself (a disconnection message,
+        // Forge's config dialogs over it, a book, the key list Controlling extends, a merchant's screen a mod's
+        // merchant has, Realms' proxy screen - whose Realms half is not there, as DESIGN.md has no Realms)
+        "net/minecraft/client/gui/GuiDisconnected", "net/minecraft/client/gui/GuiScreenWorking", "net/minecraft/client/gui/GuiScreenBook",
+        "net/minecraft/client/gui/GuiKeyBindingList", "net/minecraft/client/gui/GuiMerchant", "net/minecraft/client/gui/GuiScreenRealmsProxy",
+        // renderers and sounds a mod extends (Quark's flashing items, Tinkers' fancy frames, Quark's guardian sound),
+        // drawing and playing through the bridged calls; two of vanilla's particles a mod makes through their factories
+        "net/minecraft/client/renderer/entity/RenderEntityItem", "net/minecraft/client/renderer/entity/RenderItemFrame",
+        "net/minecraft/client/audio/GuardianSound",
+        "net/minecraft/client/particle/ParticleDigging", "net/minecraft/client/particle/ParticleRedstone",
+        // FML's own: the error a mod throws to show its own screen, a mod folder's resource pack
+        "net/minecraftforge/fml/client/CustomModLoadingErrorDisplayException", "net/minecraftforge/fml/client/FMLFolderResourcePack",
     };
 
     /* Classes under a REAL_EXCEPTIONS prefix that stay the engine's all the same: they have hand-written views the
-     * engine's state is read through (an item on the ground, the sheep's fleece, a villager's trades), or stand for
-     * GL objects the layer does not report (a VertexBuffer, kept as vertices the recording draws). */
+     * engine's state is read through (an item on the ground, the sheep's fleece, a villager's trades). (A VertexBuffer
+     * is vanilla's: its buffer object is the driver's, through LWJGL's GL15 on the engine's context.) */
     static final Set<String> ENGINE_FORCED = new HashSet<>(Arrays.asList(
         "net/minecraft/entity/item/EntityItem", "net/minecraft/entity/item/EntityXPOrb", "net/minecraft/entity/item/EntityBoat",
         "net/minecraft/entity/effect/EntityLightningBolt", "net/minecraft/entity/passive/EntitySheep",
-        "net/minecraft/entity/passive/EntityVillager", "net/minecraft/client/renderer/vertex/VertexBuffer"));
+        "net/minecraft/entity/passive/EntityVillager"));
 
     /* The engine's classes java/tools/Transplant.java gives vanilla's own bodies (java/tools/transplant-classes.txt):
      * their vanilla overrides of a hand-written superclass's methods are generated too, so they get theirs
@@ -640,17 +670,19 @@ public class ShimGen {
      * doing nothing and returning zero - or answering from the engine where LWJGL_BRIDGE says so (the window size,
      * the clock). The jar takes them last, so they come before LWJGL's own jar on the class path.
      *
-     * OpenGL: the layer reports GL 1.4 and no extension with entry points (java/full/org/lwjgl/opengl: GLContext,
-     * ContextCapabilities, from slopcraft.forge.client.GLInfo), so GL11 to GL14 are real: LWJGL's own bytecode over
-     * natives the engine implements on its context (slopcraft.forge.client.GLBridge, src/forge/forge_gl_natives.inc),
-     * each public method beginning with GLBridge.sync() - false off the game's thread or with no context, when it
-     * returns zero as a stand-in would - except the ones of the same name and signature as a method of the class's
-     * recorder (slopcraft.forge.client.GL11Recorder ... GL14Recorder, java/tools/gen_gl11.py), which call it instead:
-     * the matrix stack, the state GlStateManager has calls for, immediate mode and texture objects, recorded with the
-     * drawing vanilla's calls record. Every other GL class (GL15 and later, the extensions) is LWJGL's own from its
-     * jar, whose functions have no address here: a call throws IllegalStateException ("Function is not supported"),
-     * as LWJGL does on a card without them - which is what the capabilities say. The classes GL11 to GL14 need and
-     * nothing else does (GLChecks, the state tracker) come from LWJGL's jar as they are too. */
+     * OpenGL: every GL class of LWJGL's - GL11 to GL45 and every extension's (ARB..., EXT..., NV...) - is real:
+     * LWJGL's own bytecode over natives the engine implements on its context (slopcraft.forge.client.GLBridge,
+     * src/forge/forge_gl_natives.inc), whose entry points LWJGL's own ContextCapabilities looks up as it does on a
+     * real context (java/full/org/lwjgl/opengl/GLContext.java answers getFunctionAddress from the engine's): a function
+     * the driver has is called, one it has not throws IllegalStateException ("Function is not supported") as LWJGL
+     * does on a card without it. Each public method begins with GLBridge.sync() - false off the game's thread or with
+     * no context, when it returns zero as a stand-in would - and a texture name it takes (glFramebufferTexture2D's
+     * texture...) is made the GL texture the layer's texture id stands for (GLTextures.glName); the methods of the
+     * same name and signature as a method of the class's recorder (slopcraft.forge.client.GL11Recorder ...
+     * GL14Recorder, java/tools/gen_gl11.py) call it instead: the matrix stack, the state GlStateManager has calls for,
+     * immediate mode and texture objects, recorded with the drawing vanilla's calls record. The classes they need
+     * around them (GLChecks, the state tracker, ContextCapabilities, the debug callbacks) come from LWJGL's jar as they
+     * are. */
     static final Map<String, String> LWJGL_BRIDGE = new HashMap<>();
     static {
         String b = "slopcraft/forge/LwjglBridge.";
@@ -670,21 +702,20 @@ public class ShimGen {
         LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getDesktopDisplayMode()Lorg/lwjgl/opengl/DisplayMode;", b + "displayMode()Lorg/lwjgl/opengl/DisplayMode;");
         LWJGL_BRIDGE.put("org/lwjgl/opengl/Display.getPixelScaleFactor()F", b + "one()F");
     }
-    /* org.lwjgl.opengl classes taken from LWJGL's jar as they are: what its GL classes need around them */
+    /* org.lwjgl.opengl classes taken from LWJGL's jar as they are: what its GL classes need around them - and its
+     * ContextCapabilities, over the engine's entry points (GLContext), and the debug callbacks a mod hands
+     * glDebugMessageCallback (their natives are the engine's: forge_ext.c, CallbackUtil) */
     static final Set<String> LWJGL_GL_SUPPORT = new HashSet<>(Arrays.asList(
         "org/lwjgl/opengl/APIUtil", "org/lwjgl/opengl/BaseReferences", "org/lwjgl/opengl/CallbackUtil",
         "org/lwjgl/opengl/FastIntMap", "org/lwjgl/opengl/GLChecks",
         "org/lwjgl/opengl/GLSync", "org/lwjgl/opengl/References", "org/lwjgl/opengl/ReferencesStack",
-        "org/lwjgl/opengl/StateStack", "org/lwjgl/opengl/StateTracker"));
+        "org/lwjgl/opengl/StateStack", "org/lwjgl/opengl/StateTracker", "org/lwjgl/opengl/ContextCapabilities",
+        "org/lwjgl/opengl/ARBDebugOutputCallback", "org/lwjgl/opengl/AMDDebugOutputCallback", "org/lwjgl/opengl/KHRDebugCallback"));
 
     static boolean glFunctionClass(ClassNode cn) {
         for (MethodNode m : cn.methods) if ((m.access & Opcodes.ACC_NATIVE) != 0 && m.name.startsWith("ngl")) return true;
         return false;
     }
-
-    /* the GL classes that are real: the core versions the layer reports */
-    static final Set<String> LWJGL_GL_REAL = new HashSet<>(Arrays.asList(
-        "org/lwjgl/opengl/GL11", "org/lwjgl/opengl/GL12", "org/lwjgl/opengl/GL13", "org/lwjgl/opengl/GL14"));
 
     /* the methods a GL class's recorder (slopcraft.forge.client.GL11Recorder ...) stands in for, as name + descriptor
      * (gen_gl11.py writes it from javap's types) */
@@ -718,8 +749,26 @@ public class ShimGen {
         }
     }
 
-    /* a GL class of LWJGL's, real: its public methods guarded by GLBridge.sync(), its recorded ones forwarding to its
-     * recorder */
+    /* The parameters of a GL function that name a texture object, by position: a mod's texture id is the layer's
+     * (an engine texture of its pixels: TextureUtil, GLTextures), which GLTextures.glName turns into the GL texture
+     * it stands for before the call - attaching a texture to a framebuffer, the direct-state-access calls on one, an
+     * image unit's binding. glCopyImageSubData's names are textures unless their target is GL_RENDERBUFFER, which
+     * GLTextures.glNameFor tells apart (the target is the parameter after the name). */
+    static int[] textureParams(String name, Type[] at) {
+        if (name.matches("glFramebufferTexture(1D|2D|3D)(EXT|ARB)?|glNamedFramebufferTexture(1D|2D|3D)EXT")) return new int[] {3};
+        if (name.matches("glFramebufferTexture(Layer|Face)?(EXT|ARB)?|glNamedFramebufferTexture(Layer|Face)?(EXT)?")) return new int[] {2};
+        if (name.matches("glBindImageTexture(EXT)?|glBindTextureUnit")) return new int[] {1};
+        if (name.equals("glBindMultiTextureEXT")) return new int[] {2};
+        if (name.matches("glCopyImageSubData(NV)?")) return new int[] {0, 6};
+        if (name.matches("gl(Get)?Texture(Parameter|Image|SubImage|Storage|Buffer|LevelParameter|Renderbuffer|Page)\\w*|glCopyTexture\\w*"
+                         + "|glCompressedTexture\\w*|glGetCompressedTexture\\w*|glGenerateTextureMipmap\\w*|glClearTex(Sub)?Image"
+                         + "|glInvalidateTex(Sub)?Image|glGetTextureHandle\\w*|glMakeTexture\\w*|glTextureView|glIsTexture(EXT)?"))
+            return new int[] {0};
+        return new int[0];
+    }
+
+    /* a GL class of LWJGL's, real: its public methods guarded by GLBridge.sync(), its texture names made GL's, its
+     * recorded ones forwarding to its recorder */
     static void emitRealGl(ClassNode cn, Path out) throws IOException {
         Set<String> recorded = glRecorded(cn.name);
         String recorder = "slopcraft/forge/client/" + cn.name.substring(cn.name.lastIndexOf('/') + 1) + "Recorder";
@@ -737,6 +786,31 @@ public class ShimGen {
                 continue;
             }
             if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0) continue;
+            Type[] args = Type.getArgumentTypes(mn.desc);
+            // name = GLTextures.glName(name), for each texture name the function takes (after the guard below)
+            jdk.internal.org.objectweb.asm.tree.InsnList tx = new jdk.internal.org.objectweb.asm.tree.InsnList();
+            for (int ti : textureParams(mn.name, args)) {
+                if (ti >= args.length || args[ti].getSort() != Type.INT) continue;
+                int slot = 0;
+                for (int i = 0; i < ti; i++) slot += args[i].getSize();
+                if (mn.name.startsWith("glCopyImageSubData")) {
+                    if (ti + 1 >= args.length || args[ti + 1].getSort() != Type.INT) continue;
+                    tx.add(new VarInsnNode(Opcodes.ILOAD, slot + 1));
+                    tx.add(new VarInsnNode(Opcodes.ILOAD, slot));
+                    tx.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "slopcraft/forge/client/GLTextures", "glNameFor", "(II)I", false));
+                } else {
+                    tx.add(new VarInsnNode(Opcodes.ILOAD, slot));
+                    tx.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "slopcraft/forge/client/GLTextures", "glName", "(I)I", false));
+                }
+                tx.add(new VarInsnNode(Opcodes.ISTORE, slot));
+            }
+            // glBindFramebuffer(target, 0): the window's framebuffer is the one the engine draws the frame into
+            if (mn.name.matches("glBindFramebuffer(EXT)?") && args.length == 2 && args[1].getSort() == Type.INT) {
+                tx.add(new VarInsnNode(Opcodes.ILOAD, 1));
+                tx.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "slopcraft/forge/client/GLBridge", "framebufferName", "(I)I", false));
+                tx.add(new VarInsnNode(Opcodes.ISTORE, 1));
+            }
+            if (tx.size() > 0) { mn.instructions.insert(tx); mn.maxStack = Math.max(mn.maxStack, 2); }
             // if (!GLBridge.sync()) return 0;  - the frame at the jump's target is the method's entry frame
             jdk.internal.org.objectweb.asm.tree.InsnList g = new jdk.internal.org.objectweb.asm.tree.InsnList();
             jdk.internal.org.objectweb.asm.tree.LabelNode go = new jdk.internal.org.objectweb.asm.tree.LabelNode();
@@ -764,7 +838,7 @@ public class ShimGen {
             }
             if (!frameAtStart) {
                 List<Object> locals = new ArrayList<>();
-                for (Type a : Type.getArgumentTypes(mn.desc)) {
+                for (Type a : args) {
                     switch (a.getSort()) {
                         case Type.BOOLEAN: case Type.BYTE: case Type.CHAR: case Type.SHORT: case Type.INT: locals.add(Opcodes.INTEGER); break;
                         case Type.FLOAT: locals.add(Opcodes.FLOAT); break;
@@ -776,147 +850,14 @@ public class ShimGen {
                 g.add(new jdk.internal.org.objectweb.asm.tree.FrameNode(Opcodes.F_NEW, locals.size(), locals.toArray(), 0, new Object[0]));
             }
             mn.instructions.insert(g);
-            mn.maxStack = Math.max(mn.maxStack, 2);
-        }
-        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
-        cn.accept(cw);
-        Path dst = out.resolve(cn.name + ".class");
-        Files.createDirectories(dst.getParent());
-        Files.write(dst, cw.toByteArray());
-    }
-    /* the calls of an unsupported GL class that bind or delete nothing - glUseProgram(0), glBindBuffer(target, 0),
-     * glBindFramebuffer(target, 0), glDeleteObjectARB(0)...: with no program, buffer or framebuffer of a mod's own
-     * there can be, binding "none" is the state the context is already in and deleting object 0 is nothing, so such
-     * a call does nothing rather than throw (JourneyMap unbinds its map filter's program after every tile, whether
-     * it made one or not; Prefab cleans up the shader it could not make). Any other call of the class is LWJGL's: it
-     * throws, the function having no address. */
-    static final java.util.regex.Pattern GL_UNBIND = java.util.regex.Pattern.compile(
-        "glUseProgram(ObjectARB)?|glBind(Buffer|Framebuffer|Renderbuffer|VertexArray|Program|ProgramPipeline|Sampler|TransformFeedback)(ARB|EXT|NV|APPLE)?"
-        + "|glDelete(ObjectARB|Shader|Program|Buffers|Framebuffers|Renderbuffers|VertexArrays|Queries|ProgramsARB|Samplers|ProgramPipelines)(ARB|EXT|NV|APPLE)?");
-
-    static boolean emitNeutralGl(ClassNode cn, Path out) throws IOException {
-        boolean changed = false;
-        for (MethodNode mn : cn.methods) {
-            if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0 || (mn.access & Opcodes.ACC_NATIVE) != 0) continue;
-            if (!GL_UNBIND.matcher(mn.name).matches()) continue;
-            Type[] at = Type.getArgumentTypes(mn.desc);
-            if (at.length == 0 || at[at.length - 1].getSort() != Type.INT || Type.getReturnType(mn.desc).getSort() != Type.VOID) continue;
-            if (mn.name.startsWith("glDelete") && at.length != 1) continue;     // the one-object form: glDeleteBuffers(int)
-            int slot = 0;
-            for (int i = 0; i < at.length - 1; i++) slot += at[i].getSize();
-            // if (name == 0) return;
-            jdk.internal.org.objectweb.asm.tree.InsnList g = new jdk.internal.org.objectweb.asm.tree.InsnList();
-            jdk.internal.org.objectweb.asm.tree.LabelNode go = new jdk.internal.org.objectweb.asm.tree.LabelNode();
-            g.add(new VarInsnNode(Opcodes.ILOAD, slot));
-            g.add(new jdk.internal.org.objectweb.asm.tree.JumpInsnNode(Opcodes.IFNE, go));
-            g.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.RETURN));
-            g.add(go);
-            boolean frameAtStart = false;
+            // GLBridge.after() before each return: the call is over (a display list's compilation closes the GL list
+            // the call went into; with none open it does nothing, the guard's own return included)
             for (AbstractInsnNode in = mn.instructions.getFirst(); in != null; in = in.getNext()) {
-                if (in instanceof jdk.internal.org.objectweb.asm.tree.FrameNode) { frameAtStart = true; break; }
-                if (in.getOpcode() >= 0) break;
+                int op = in.getOpcode();
+                if (op >= Opcodes.IRETURN && op <= Opcodes.RETURN)
+                    mn.instructions.insertBefore(in, new MethodInsnNode(Opcodes.INVOKESTATIC, "slopcraft/forge/client/GLBridge", "after", "()V", false));
             }
-            if (!frameAtStart) {
-                List<Object> locals = new ArrayList<>();
-                for (Type a : at) {
-                    switch (a.getSort()) {
-                        case Type.BOOLEAN: case Type.BYTE: case Type.CHAR: case Type.SHORT: case Type.INT: locals.add(Opcodes.INTEGER); break;
-                        case Type.FLOAT: locals.add(Opcodes.FLOAT); break;
-                        case Type.LONG: locals.add(Opcodes.LONG); break;
-                        case Type.DOUBLE: locals.add(Opcodes.DOUBLE); break;
-                        default: locals.add(a.getInternalName()); break;
-                    }
-                }
-                g.add(new jdk.internal.org.objectweb.asm.tree.FrameNode(Opcodes.F_NEW, locals.size(), locals.toArray(), 0, new Object[0]));
-            }
-            mn.instructions.insert(g);
-            mn.maxStack = Math.max(mn.maxStack, 1);
-            changed = true;
-        }
-        if (!changed) return false;
-        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
-        cn.accept(cw);
-        Path dst = out.resolve(cn.name + ".class");
-        Files.createDirectories(dst.getParent());
-        Files.write(dst, cw.toByteArray());
-        return true;
-    }
-
-    /* The shader-object calls of GL 2.0 and its ARB extensions: the layer reports neither, but a mod that makes a
-     * shader without asking (Prefab, Twilight Forest) gets one that does nothing rather than an exception
-     * (slopcraft.forge.client.GLShaders). Their other calls (draw buffers, separate stencil) stay LWJGL's. */
-    static final Set<String> SHADER_CLASSES = new HashSet<>(Arrays.asList(
-        "org/lwjgl/opengl/GL20", "org/lwjgl/opengl/GL21", "org/lwjgl/opengl/ARBShaderObjects", "org/lwjgl/opengl/ARBVertexShader"));
-    static final java.util.regex.Pattern SHADER_CALL = java.util.regex.Pattern.compile(
-        "gl(ShaderSource|CreateShader|IsShader|CompileShader|DeleteShader|CreateProgram|IsProgram|AttachShader|AttachObject|DetachShader"
-        + "|DetachObject|LinkProgram|UseProgram|ValidateProgram|DeleteProgram|DeleteObject|GetHandle|GetShader|GetProgram|GetObjectParameter"
-        + "|GetInfoLog|GetAttached|GetUniform|GetActiveUniform|GetActiveAttrib|GetAttribLocation|BindAttribLocation|Uniform|VertexAttrib"
-        + "|EnableVertexAttribArray|DisableVertexAttribArray|GetVertexAttrib).*");
-
-    static void emitShaderObjects(ClassNode cn, Path out) throws IOException {
-        final String gs = "slopcraft/forge/client/GLShaders";
-        for (MethodNode mn : cn.methods) {
-            if ((mn.access & Opcodes.ACC_STATIC) == 0 || (mn.access & Opcodes.ACC_PUBLIC) == 0 || (mn.access & Opcodes.ACC_NATIVE) != 0) continue;
-            String nm = mn.name;
-            if (!SHADER_CALL.matcher(nm).matches()) continue;
-            Type[] at = Type.getArgumentTypes(mn.desc);
-            Type rt = Type.getReturnType(mn.desc);
-            String d = mn.desc;
-            jdk.internal.org.objectweb.asm.tree.InsnList l = new jdk.internal.org.objectweb.asm.tree.InsnList();
-            String call = null, callDesc = null;
-            int[] args = new int[0];
-            if (nm.startsWith("glCreate") && rt.getSort() == Type.INT) { call = "create"; callDesc = "()I"; }
-            else if ((nm.startsWith("glDelete")) && d.equals("(I)V")) { call = "delete"; callDesc = "(I)V"; args = new int[] {0}; }
-            else if (nm.startsWith("glIs") && d.equals("(I)Z")) { call = "known"; callDesc = "(I)Z"; args = new int[] {0}; }
-            else if (nm.startsWith("glUseProgram") && d.equals("(I)V")) { call = "use"; callDesc = "(I)V"; args = new int[] {0}; }
-            else if (nm.equals("glGetHandleARB")) { call = "current"; callDesc = "()I"; }
-            else if (nm.matches("glGet(Shader|Program|ObjectParameter)(i|f)?(ARB)?") && at.length == 2 && rt.getSort() == Type.INT) {
-                call = "param"; callDesc = "(I)I"; args = new int[] {1};
-            } else if (nm.matches("glGetObjectParameterfARB") && at.length == 2) { call = "paramf"; callDesc = "(I)F"; args = new int[] {1}; }
-            else if (nm.matches("glGet(Shader|Program|ObjectParameter)(ARB)?") && at.length == 3 && d.endsWith("Ljava/nio/IntBuffer;)V")) {
-                call = "param"; callDesc = "(ILjava/nio/IntBuffer;)V"; args = new int[] {1, 2};
-            } else if (nm.matches("glGet(Shader|Program|ObjectParameter)(ARB)?") && at.length == 3 && d.endsWith("Ljava/nio/FloatBuffer;)V")) {
-                call = "param"; callDesc = "(ILjava/nio/FloatBuffer;)V"; args = new int[] {1, 2};
-            } else if (rt.getSort() == Type.VOID && at.length == 3 && d.endsWith("Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)V")
-                       && nm.matches("glGet(ShaderInfoLog|ProgramInfoLog|InfoLogARB|ShaderSource|ShaderSourceARB)")) {
-                call = "empty"; callDesc = "(Ljava/nio/IntBuffer;Ljava/nio/ByteBuffer;)V"; args = new int[] {1, 2};
-            } else if (nm.startsWith("glGetAttached") && at.length == 3) { call = "none"; callDesc = "(Ljava/nio/IntBuffer;)V"; args = new int[] {1}; }
-            else if (nm.matches("glGet(Uniform|Attrib)Location(ARB)?") && at.length == 2) {
-                call = "location"; callDesc = "(ILjava/lang/Object;)I"; args = new int[] {0, 1};
-            }
-            if (call != null) {
-                for (int a : args) {
-                    int slot = 0;
-                    for (int i = 0; i < a; i++) slot += at[i].getSize();
-                    l.add(new VarInsnNode(at[a].getOpcode(Opcodes.ILOAD), slot));
-                }
-                l.add(new MethodInsnNode(Opcodes.INVOKESTATIC, gs, call, callDesc, false));
-                Type cr = Type.getReturnType(callDesc);
-                if (rt.getSort() == Type.VOID && cr.getSort() != Type.VOID) l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(cr.getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
-                if (rt.getSort() != Type.VOID && cr.getSort() == Type.VOID) call = null;
-            }
-            if (call == null || rt.getSort() != Type.getReturnType(callDesc).getSort()) {
-                // nothing to answer with: the neutral value (a String is empty: a log, a name, a source)
-                if (call != null) l = new jdk.internal.org.objectweb.asm.tree.InsnList();
-                switch (rt.getSort()) {
-                    case Type.VOID: break;
-                    case Type.LONG: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.LCONST_0)); break;
-                    case Type.FLOAT: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.FCONST_0)); break;
-                    case Type.DOUBLE: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.DCONST_0)); break;
-                    case Type.OBJECT:
-                        if (rt.getDescriptor().equals("Ljava/lang/String;")) l.add(new LdcInsnNode(""));
-                        else l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL));
-                        break;
-                    case Type.ARRAY: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ACONST_NULL)); break;
-                    default: l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(Opcodes.ICONST_0)); break;
-                }
-            }
-            l.add(new jdk.internal.org.objectweb.asm.tree.InsnNode(rt.getOpcode(Opcodes.IRETURN)));
-            mn.instructions = l;
-            mn.tryCatchBlocks = new ArrayList<>();
-            mn.localVariables = null;
-            mn.visibleLocalVariableAnnotations = null;
-            mn.invisibleLocalVariableAnnotations = null;
+            mn.maxStack = Math.max(mn.maxStack, 2);
         }
         ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         cn.accept(cw);
@@ -933,7 +874,7 @@ public class ShimGen {
         String jar = null;
         for (String j : libJars) if (j.replace('\\', '/').matches(".*/lwjgl-[^/]*\\.jar")) jar = j;
         if (jar == null) { log("lwjgl: no LWJGL jar among the libraries, no stand-ins"); return; }
-        int n = 0, real = 0, neutral = 0, shaders = 0;
+        int n = 0, real = 0;
         try (ZipFile z = new ZipFile(jar)) {
             for (Enumeration<? extends ZipEntry> en = z.entries(); en.hasMoreElements(); ) {
                 String e = en.nextElement().getName();
@@ -946,18 +887,9 @@ public class ShimGen {
                 if (name.startsWith("org/lwjgl/opengl/")) {
                     ClassNode full = new ClassNode();
                     try (InputStream in = z.getInputStream(z.getEntry(e))) { new ClassReader(in).accept(full, ClassReader.EXPAND_FRAMES); }
-                    if (LWJGL_GL_REAL.contains(name)) {
+                    if (glFunctionClass(full)) {                // every GL class: LWJGL's, over the engine's context
                         emitRealGl(full, out);
                         real++;
-                        continue;
-                    }
-                    if (SHADER_CLASSES.contains(name)) {        // shader objects: made, but with no effect
-                        emitShaderObjects(full, out);
-                        shaders++;
-                        continue;
-                    }
-                    if (glFunctionClass(full)) {                // GL 1.5 and later, the extensions: LWJGL's, unsupported
-                        if (emitNeutralGl(full, out)) neutral++;
                         continue;
                     }
                 }
@@ -1005,8 +937,7 @@ public class ShimGen {
                 n++;
             }
         }
-        log("lwjgl: %d stand-in classes for LWJGL's native half (the window, .input, .openal, Sys); %d GL classes real (GL11 - GL14); "
-            + "%d with their unbinding calls neutral; %d with shader objects that do nothing", n, real, neutral, shaders);
+        log("lwjgl: %d stand-in classes for LWJGL's native half (the window, .input, .openal, Sys); %d GL classes real", n, real);
     }
 
     static jdk.internal.org.objectweb.asm.tree.InsnList standInCtor(ClassNode cn) {

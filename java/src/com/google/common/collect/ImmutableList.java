@@ -36,6 +36,7 @@ public abstract class ImmutableList<E> extends ImmutableCollection<E> implements
     public static <E> ImmutableList<E> copyOf(Iterator<? extends E> it) { List<Object> l = new ArrayList<>(); while (it.hasNext()) l.add(it.next()); return make(l.toArray()); }
     public static <E> ImmutableList<E> copyOf(E[] a) { return make(a.clone()); }
     public static <E extends Comparable<? super E>> ImmutableList<E> sortedCopyOf(Iterable<? extends E> it) { List<E> l = new ArrayList<>(); for (E e : it) l.add(e); Collections.sort(l); return copyOf(l); }
+    public static <E> ImmutableList<E> sortedCopyOf(Comparator<? super E> c, Iterable<? extends E> it) { List<E> l = new ArrayList<>(); for (E e : it) l.add(e); l.sort(c); return copyOf(l); }
     public static <E> Builder<E> builder() { return new Builder<>(); }
     public abstract E get(int i);
     public UnmodifiableIterator<E> iterator() {

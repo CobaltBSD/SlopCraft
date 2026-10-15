@@ -30,7 +30,7 @@ public final class Villagers {
         List<String> rows = new java.util.ArrayList<>();
         for (VillagerProfession p : ForgeRegistries.VILLAGER_PROFESSIONS.getValuesCollection()) {
             int id = VillagerRegistry.getId(p);
-            if (id < 0 || p.getRegistryName() == null) continue;
+            if (id < 0 || p.getRegistryName() == null || EngineThings.isProxy(p)) continue;   // a Lua mod's: the engine's
             StringBuilder careers = new StringBuilder();
             for (int c = 0; ; c++) {
                 VillagerCareer career = careerAt(p, c);

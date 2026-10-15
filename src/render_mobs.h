@@ -37,12 +37,22 @@ typedef struct RenderMgr {
     int overlay_active;            /* hurt/colour multiplier pass requested */
     float overlay[4];
     float alpha;                   /* colour alpha multiplier for rm_color (0 = 1): ParticleMobAppearance's fade */
+    int light_packed;              /* the lightmap coordinates last set (rm_set_light_packed) */
+    int lm_unit;                   /* the lightmap is the texture on unit 1 (rm_lightmap_begin): light[] stays white */
+    int outline;                   /* RenderManager.renderOutlines: drawing into the entity outline framebuffer */
 } RenderMgr;
 extern RenderMgr g_rm;
 
 /* ---- state helpers ---- */
 void rm_color(float r, float g, float b, float a);           /* glColor * lightmap colour */
 void rm_set_light_packed(int packed);                         /* sky<<20 | block<<4 lightmap coords */
+/* EntityRenderer.enableLightmap / disableLightmap: with multitexture the lightmap becomes unit 1's texture and
+ * rm_set_light_packed sets its coordinates; without, it is folded into the colour (light[]) as before */
+void rm_lightmap_begin(void);
+void rm_lightmap_end(void);
+/* ItemRenderer.setLightmap and friends: the light at a block as a colour to multiply by, which is white while the
+ * lightmap unit is active (its coordinates are set instead) */
+void rm_light_rgb_at(World *w, int x, int y, int z, float rgb[3]);
 void rm_fullbright(void);                                     /* = rm_set_light_packed(0xF000F0) */
 void rm_bind(const char *path);                               /* textures/entity/... */
 void rm_lighting(int on);                                     /* RenderHelper.enable/disableStandardItemLighting */
@@ -86,6 +96,23 @@ struct LivingRenderer {
     void *data;
 };
 
+/* The Forge layer around the engine's drawing of a living thing (src/forge/forge_ext.c; NULL without it):
+ *  - g_rm_render_event_hook: Forge's RenderLivingEvent.Pre / Post around RenderLivingBase.doRender, and for a
+ *    player RenderPlayerEvent.Pre / Post around RenderPlayer.doRender (player 1) - phase 0 before, which cancels the
+ *    drawing when it answers non-zero, and 1 after; what the handlers draw is drawn where the event is posted;
+ *  - g_rm_layers_hook: the layers a mod added to the renderer of the thing's kind (a player's skin map renderer, a
+ *    vanilla mob's renderer: RenderLivingBase.addLayer), drawn after the engine's own layers with the model posed as
+ *    the engine posed its own, at the model's matrix;
+ *  - g_rm_hand_hook: EntityRenderer.renderHand's RenderHandEvent (hand -1) and ItemRenderer.renderItemInFirstPerson's
+ *    RenderSpecificHandEvent (0 the main hand, 1 the off hand): non-zero when a handler cancelled it. */
+extern int  (*g_rm_render_event_hook)(Entity *e, int player, int phase, double x, double y, double z, float partial);
+extern void (*g_rm_layers_hook)(Entity *e, float limb_swing, float limb_amount, float partial, float age, float head_yaw,
+                                float head_pitch, float scale);
+extern int  (*g_rm_hand_hook)(int hand, float partial, float pitch, float swing, float equip, const ItemStack *stack);
+/* the vanilla layers a player's renderer keeps, a bit each in RenderPlayer's order (armour, held item, arrows,
+ * deadmau5's ears, cape, head, elytra, shoulder): one a mod took out of the skin map's renderers is not drawn */
+extern unsigned g_rm_player_layers;
+
 LivingRenderer *rl_new(Model *model, float shadow_size, const char *texture);
 void  rl_add_layer(LivingRenderer *r, LayerFn fn, int combine_textures, void *data);
 void  rl_do_render(LivingRenderer *r, Entity *e, double x, double y, double z, float yaw, float partial);
@@ -125,6 +152,16 @@ void render_mobs_register_passive(void);
 void render_mobs_register_hostile(void);
 void render_misc_register(void);
 void render_player_register(void);
+void render_mobs_init(void);
+
+/* EntityLivingBase.getPrimaryHand == LEFT: the local player's option, another player's or a mob's own flag */
+int  rm_main_hand_left(Entity *e);
+/* render_player.c: LayerElytra's texture for a player (its elytra or worn cape), NULL for the plain elytra */
+const char *render_player_elytra_texture(Entity *e);
+/* render_player.c: RenderPlayer.renderRightArm / renderLeftArm with the player's skin (ItemRenderer) */
+void render_player_first_person_arm(Player *p, int right, const float light[3]);
+/* RenderGlobal.renderEntityOutlineFramebuffer: the glowing outlines over the finished world (GLSL path only) */
+void render_entity_outline_overlay(int width, int height);
 
 /* ---- tile entity renderer hooks used by entity layers (render_tile.c) ---- */
 /* TileEntitySkullRenderer.renderSkull(x, y, z, facing, rotation, skullType, profile, destroyStage, animateTicks); facing Facing */

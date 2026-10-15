@@ -1,0 +1,12 @@
+[
+  {
+    "modid": "rendertest",
+    "name": "RenderTest",
+    "description": "Draws with a framebuffer of its own, a vertex buffer and a GLSL program over the HUD, the light map in the world, a layer on the players and a re-skinned spider of its own, and listens to the player and hand render events: the acceptance test for the layer's drawing.",
+    "version": "1.0.0",
+    "mcversion": "1.12.2",
+    "url": "",
+    "authorList": ["SlopCraft"],
+    "credits": ""
+  }
+]

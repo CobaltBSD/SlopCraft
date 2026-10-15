@@ -43,7 +43,7 @@ case --- this client has to make the lifetime explicit instead.
         of a tick's cost says they still fit in 25\,ms;
   \item renders one frame with the leftover fraction as the interpolation factor (\java{partialTicks}), or with a
         factor of 1 --- the newest tick's state --- when ticks are still owed;
-  \item swaps buffers, then sleeps if a frame rate limit applies and vsync is off.
+  \item swaps buffers, then sleeps down to the frame rate limit as \texttt{Display.sync(getLimitFramerate())} does --- with vsync on as well, and at 30\,fps on a menu with no world loaded, whatever the slider says (the main menu's panorama turns by \texttt{partialTicks} a frame, so it would otherwise spin at the monitor's rate).
 \end{enumerate}
 
 \noindent Step 2 is the one place the loop departs from \java{Minecraft.runGameLoop}, and it only matters when the
@@ -116,6 +116,9 @@ stops mattering: what is left in the frame loop is the client's own tick, a frac
   Chunk meshing and drawing, entity and tile entity renderers, items, particles, sky, weather, the lightmap. \\
 \src{gui*.c}, \src{options.c} &
   Font rendering, widgets, HUD, every screen, and the options file. \\
+\src{ultrafps.c}, \src{gui\_ultrafps.c} &
+  UltraFPS mode (\flag{--ultrafps}, Chapter~\ref{ch:ultrafps}): its settings, their file and their screen; every
+  hook elsewhere reads it through \src{ultrafps.h}. \\
 \src{net\_*.c}, \src{entity\_net.c} &
   The 1.12.2 protocol: framing, compression, encryption, login, and the play-state handlers. \\
 \src{advancements.c}, \src{stats.c}, \src{commands.c} &
@@ -157,15 +160,16 @@ quite enough on its own: a build that has finished but is still waiting in the d
 its time budget. A chunk with a reference outstanding therefore stays on the pending list for another sweep rather
 than being freed, or the eventual decrement would write into memory that is gone.
 
-Chunk loading and saving are bounded in time rather than in count, which is a deliberate difference:
+The autosave is bounded in time rather than done in one go, which is a deliberate difference:
 
-\begin{deviation}{chunk loading and autosave are time-budgeted}
-Vanilla's integrated server loads, generates and saves chunks on its own thread, so the client's frame rate is only
-indirectly affected. Meshing has its own threads here (Chapter~\ref{ch:rendering}), but generation does not: it
-runs on the simulation thread, so it is capped instead. Chunk loading runs at most once per rendered frame with a
-10\,ms budget, and the autosave sweeps the chunk table a few milliseconds at a time across successive ticks rather
-than writing every loaded chunk at once; only the serialised bytes go to the writer thread. The visible effect is
-that terrain appears slightly later when flying fast, in exchange for a steady frame rate.
+\begin{deviation}{the autosave is spread over ticks}
+Chunks are generated, loaded and sent as vanilla's \java{PlayerChunkMap.tick} does it, at most 49 a tick and for at
+most 50\,ms, in every world, on the server's own thread (with \flag{--no-server-thread}, which ticks the server from
+the frame loop, the budget is 10\,ms once per rendered frame). The autosave differs: vanilla's every 900 ticks
+serialises every changed chunk at once, while here the sweep takes the chunk table a few milliseconds at a time
+across successive ticks, and only the serialised bytes go to the writer thread. The same chunks are written with the
+same contents, and only the moment each reaches the disk moves. Allowed under DESIGN.md's fourth exception (a steady
+tick rate; worlds, gameplay and compatibility are unchanged).
 \end{deviation}
 
 \subsection{The server thread, and the world split under it}
@@ -197,7 +201,8 @@ running.
 \begin{enumerate}
 \item \textbf{Finish the play stack}, so that everything the host can see and do can also be expressed as packets.
       Respawning, changing dimension, the Nether and the End as server worlds, remote combat,
-      \java{ServerWorldEventHandler} (sounds, world events and particles as packets), every container screen
+      \java{ServerWorldEventHandler} (sounds and world events as packets) and \java{WorldServer.spawnParticle},
+      every container screen
       including the enchanting table, the anvil, the beacon, villager trading and the horse inventory, the
       per-player statistics, advancements and recipe book, the scoreboard, filled maps, vehicles, spectating,
       fall damage and the command-block tick. Nothing in the list is missing now (\src{server.h}).
@@ -229,7 +234,8 @@ Tile entities & authoritative & the subset the protocol sends \\
 Lighting & computed & received in the chunk packet, recomputed on change \\
 Time, weather & authoritative & \java{SPacketTimeUpdate} / \java{SPacketChangeGameState} \\
 Scheduled and random ticks & yes & no (\texttt{is\_remote} already returns early) \\
-Particles, sounds & spawned as packets & played locally \\
+Particles & \java{WorldServer.spawnParticle} packets only & spawned locally \\
+Sounds & sent as packets & played locally \\
 Local player prediction & --- & yes, as against a remote server \\
 \bottomrule
 \end{longtable}
@@ -252,6 +258,12 @@ client end has no 30-second read time-out (a LocalChannel has no \java{ReadTimeo
 keep-alive answer is written by the pipe itself as the server's keep-alive goes in, the way Netty's event loop answers
 it in vanilla (\texttt{NetPipeIoHandler}, chapter~\ref{ch:network}).
 Because both queues are taken under the pipe's own mutex, the two ends may sit on different threads.
+Opening a world waits for the login's answer as \java{launchIntegratedServer}'s caller does, for as long as the
+server runs: its side of the login runs the mods' login handlers, and they may be slow --- Advent of Ascension
+fetches a list from the web there with no read time-out, and a slow machine generates a new world's spawn area.
+The window is kept alive meanwhile, over the blank dirt of \java{GuiScreenWorking}, a warning is logged after
+ten seconds, and closing the window gives up. It used to give up by itself after ten seconds and go back to the
+title screen, which with those mods looked like a world that would not open.
 \src{tests/test\_server.c} runs the entire join-and-play sequence twice, once over a real socket and once over a
 pipe, against the same assertions.
 
@@ -323,6 +335,7 @@ at its next frame. A client Lua call that arrives mid-tick waits for the tick's 
 of a tick spent generating terrain, where the server steps aside until the client's frame is on screen
 (\src{server\_chunks.c}, \texttt{mods\_lock\_yield}). Vanilla's client thread waits for no server tick. The Forge
 layer's calls take the bus lock alone and never wait for the tick, Lua mods or not.
+It belongs to the LuaJIT API, DESIGN.md's third exception, and changes nothing without Lua mods.
 \end{deviation}
 
 \paragraph{The shapes that were rejected.} A lock around the shared world would be held for the length of a tick,

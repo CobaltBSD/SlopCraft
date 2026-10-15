@@ -534,6 +534,8 @@ static int minable_ok(uint16_t s, int predicate) {
     }
 }
 
+#define MINABLE_SPAN 16   /* a blob's box per axis that fits feature_minable's tables; vanilla's sizes reach 7 */
+
 int feature_minable(W *w, JRandom *rand, int x, int y, int z, uint16_t ore, int count, int predicate) {
     float f = gr_float(rand) * 3.1415927f;
     double d = (double)((float)(x + 8) + mh_sin(f) * (float)count / 8.0f);
@@ -552,6 +554,29 @@ int feature_minable(W *w, JRandom *rand, int x, int y, int z, uint16_t ore, int 
         double d12 = (double)(mh_sin(3.1415927f * f2) + 1.0f) * d10 + 1.0;
         int x0 = mh_floor(d7 - d11 / 2.0), y0 = mh_floor(d8 - d12 / 2.0), z0 = mh_floor(d9 - d11 / 2.0);
         int x1 = mh_floor(d7 + d11 / 2.0), y1 = mh_floor(d8 + d12 / 2.0), z1 = mh_floor(d9 + d11 / 2.0);
+        if (x1 - x0 < MINABLE_SPAN && y1 - y0 < MINABLE_SPAN && z1 - z0 < MINABLE_SPAN) {
+            /* d13 depends on a alone, d14 on b alone and d15 on c alone, so their squares are worked out once per
+             * axis instead of once per cell - the divisions were most of this function's time. The test below is
+             * vanilla's expression on the very same doubles, so the same cells pass it. */
+            double sa[MINABLE_SPAN], sb[MINABLE_SPAN], sc[MINABLE_SPAN];
+            for (int a = x0; a <= x1; a++) { double d13 = ((double)a + 0.5 - d7) / (d11 / 2.0); sa[a - x0] = d13 * d13; }
+            for (int b = y0; b <= y1; b++) { double d14 = ((double)b + 0.5 - d8) / (d12 / 2.0); sb[b - y0] = d14 * d14; }
+            for (int c = z0; c <= z1; c++) { double d15 = ((double)c + 0.5 - d9) / (d11 / 2.0); sc[c - z0] = d15 * d15; }
+            for (int a = x0; a <= x1; a++) {
+                double s13 = sa[a - x0];
+                if (!(s13 < 1.0)) continue;
+                for (int b = y0; b <= y1; b++) {
+                    double s1314 = s13 + sb[b - y0];
+                    if (!(s1314 < 1.0)) continue;
+                    for (int c = z0; c <= z1; c++) {
+                        if (!(s1314 + sc[c - z0] < 1.0)) continue;
+                        if (!minable_ok(G(w, a, b, c), predicate)) continue;
+                        SET(w, a, b, c, ore, 2);
+                    }
+                }
+            }
+            continue;
+        }
         for (int a = x0; a <= x1; a++) {
             double d13 = ((double)a + 0.5 - d7) / (d11 / 2.0);
             if (!(d13 * d13 < 1.0)) continue;
@@ -1928,10 +1953,18 @@ static struct { int x, z; uint16_t flower; } deco[256];
 
 typedef struct { int kind, p1; } TreeSel;
 
+int (*g_gen_biome_decorate_hook)(struct World *w, JRandom *rand, int biome, int bx, int bz);
+int (*g_gen_biome_tree_hook)(int biome, JRandom *rand, int *kind);
+
 /* Biome.getRandomTreeFeature */
 static TreeSel random_tree(int id, JRandom *rand) {
     const GenBiome *b = &gen_biomes[id];
     TreeSel t = {TREE_OAK, 0};
+    if (b->lua && g_gen_biome_tree_hook && g_gen_biome_tree_hook(id, rand, &t.kind)) {
+        /* a Lua mod's biome's own: a jungle tree's height from the Random, as BiomeJungle's WorldGenTrees is made */
+        if (t.kind == TREE_JUNGLE) t.p1 = 4 + gr_int(rand, 7);
+        return t;
+    }
     switch (b->cls) {
     case BC_PLAINS: t.kind = gr_int(rand, 3) == 0 ? TREE_BIG : TREE_OAK; break;
     case BC_HILLS:
@@ -2269,8 +2302,17 @@ static void double_plants(W *w, JRandom *rand, int bx, int bz, int type, int cou
     }
 }
 
-/* Biome.decorate for every biome class, with the Decorate and ore events Forge's patches to them post */
+static void biome_decorate_class(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int bz);
+
+/* Biome.decorate: the biome's class's; a Lua mod's biome then runs its own, which a Forge mod's override does after
+ * super.decorate, drawing from the same Random */
 void biome_decorate(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int bz) {
+    biome_decorate_class(g, w, rand, id, bx, bz);
+    if (biome_valid(id) && gen_biomes[id].lua && g_gen_biome_decorate_hook) g_gen_biome_decorate_hook(w, rand, id, bx, bz);
+}
+
+/* Biome.decorate for every biome class, with the Decorate and ore events Forge's patches to them post */
+static void biome_decorate_class(ChunkGenerator *g, W *w, JRandom *rand, int id, int bx, int bz) {
     GenBiome *b = biome_get(id);
     if (!b) return;
     int cx = bx >> 4, cz = bz >> 4;

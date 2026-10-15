@@ -1,0 +1,298 @@
+\chapter{UltraFPS mode}
+\label{ch:ultrafps}
+
+DESIGN.md gives SlopCraft a second way to run: an UltraFPS mode, chosen with a command-line flag, that ``aggressively
+optimizes for performance and memory usage, and unlocks granular performance settings, especially on constrained
+platforms, and will tolerate larger parity deviations to make that happen. Compatibility/worldgen must still be
+identical, but everything else is fair game. It is compatible with the LuaJIT mod loader, but not the Forge layer.''
+This chapter is that mode: what it guarantees, what it changes, the settings it unlocks and what each of them buys.
+It is SlopCraft's own design, worked out from what a slow GPU, a small memory or a battery actually pays for in this
+client; it imitates no other client's settings.
+
+The mode is \emph{off} unless the client is started with \flag{--ultrafps}. Without the flag, nothing in this chapter
+applies: every place the mode touches asks \src{src/ultrafps.h} first, and the answer is always the vanilla value
+when the flag was not given. The other chapters describe the client in that state.
+
+\section{What it never changes}
+\label{sec:ultra-never}
+
+UltraFPS is a client-side and resource-side mode. Three things are out of its reach, and the code is arranged so that
+they cannot drift into it:
+
+\begin{itemize}
+  \item \textbf{Compatibility.} Saves are read and written by the same code in both modes; the network protocol,
+        what the client sends and what it keeps of what the server sends are untouched, so a vanilla server is as
+        playable as without the flag. \texttt{options.txt} stays exactly the file vanilla reads and writes: the
+        UltraFPS settings have a file of their own (Section~\ref{sec:ultra-start}).
+  \item \textbf{World generation.} No file under \src{src/gen\_*.c} has an UltraFPS hook; terrain, structures and
+        population are bit-identical, which \src{tests/test\_gen.c} keeps checking.
+  \item \textbf{The simulation.} The integrated server, the client's tick, block updates, redstone, mobs and items
+        have no hook either. Where the client makes random calls while deciding what to draw --- the particle
+        level rolls of \java{RenderGlobal.spawnParticle0} --- the UltraFPS cull comes \emph{after} them, so the
+        client's random sequence is the same whether a particle is then kept or not.
+\end{itemize}
+
+\noindent Every hook reads the mode through one of two forms: \texttt{UF\_ON(field)}, which is 1 whenever
+\texttt{g\_ultrafps} is 0, and the \texttt{ultra\_*} accessors, each of which returns the vanilla value it is handed
+when the mode is off. A \texttt{grep} for those names over \src{src/} is therefore the complete list of what the mode
+can change, and is how \src{docs/parity/ultrafps.md} was made. \src{tests/test\_ultrafps.c} sets every setting to an
+extreme value, turns the mode off and checks that every accessor still answers vanilla's value; then turns it on and
+checks that they follow the settings.
+
+\section{Starting it}
+\label{sec:ultra-start}
+
+\begin{lstlisting}
+build/slopcraft --ultrafps
+\end{lstlisting}
+
+\noindent The title screen shows \emph{SlopCraft UltraFPS} above its version line, and the F3 screen adds a line
+naming the mode with the two settings that change the picture most (render scale and particle limit). The settings
+are read from \texttt{<gamedir>/ultrafps.txt} at start-up --- \texttt{key:value} lines like options.txt's, a missing
+key keeps its default, a value out of range is clamped to what the settings screen could have set --- and written
+back whenever one changes and on exit.
+
+\paragraph{The Forge layer.} DESIGN.md makes UltraFPS incompatible with the Forge layer, so under the flag the layer
+does not start at all: no JVM, no FML splash. A \texttt{.jar} in \texttt{mods/} is listed on the Mods screen as not
+loaded, with the reason (``UltraFPS mode (\flag{--ultrafps}) does not run the Forge layer, so .jar mods are not
+loaded; start without \flag{--ultrafps} to use them''), and the log says the same. Lua mods load exactly as without
+the flag.
+
+\section{The settings screen}
+\label{sec:ultra-screen}
+
+Under the flag, Video Settings' bottom row holds two buttons, \emph{UltraFPS Settings\dots} and \emph{Done}, 150
+pixels wide each as on vanilla's other two-button screens; without the flag it is vanilla's single Done. The
+UltraFPS screen is built the way \java{GuiVideoSettings} is --- a \java{GuiOptionsRowList} of two 150-pixel option
+buttons and sliders a row, slot height 25, title centred at the top, Done at the bottom --- and behaves the same way:
+a button cycles forward on a click, a slider follows the mouse while it is held, Escape leaves to the game and Done
+returns to Video Settings.
+
+A change applies at once where it can. Biome Blend and Mesh Copies rebuild the chunk meshes, as Graphics or Smooth
+Lighting do. Textures and Atlas Limit need the atlas stitched again, which waits for Done (a resource reload, as
+Mipmap Levels does in vanilla); the screen says so under its title. Chunk Builders sizes a thread pool that exists
+from the first world on, so it applies at the next start, which the screen also says.
+
+\section{The settings}
+\label{sec:ultra-settings}
+
+They were chosen by asking where a constrained machine spends its time and memory in this client, and offering one
+control per real cost: fill rate (render scale), draw calls and vertices (distances, detail), CPU work per frame
+(chunk updates, lightmap, animations), threads, and memory (atlas, meshes, sound). The defaults are what
+\flag{--ultrafps} alone gives: every setting that changes the picture starts at vanilla's value, the two caps that
+cost nothing visible on an ordinary scene start lower, and the memory settings, which are invisible, start at their
+saving values.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.19\linewidth}>{\raggedright\arraybackslash}p{0.20\linewidth}>{\raggedright\arraybackslash}p{0.55\linewidth}@{}}
+\toprule
+\textbf{Setting} & \textbf{Values (default)} & \textbf{What it trades} \\
+\midrule
+\endhead
+Render Scale      & 25--100\,\% (100) & the world is drawn into that fraction of the window and stretched over it,
+                                        bilinear; the GUI stays sharp. The fill-rate control. \\
+Frame Cap         & Video Settings, 15--240\,fps (Video Settings) & a fixed rate instead of the Max Framerate slider's
+                                        steps of ten; 24, 25, 30, 72, 144 and 165 included. \\
+Unfocused Cap     & Off, 1--60\,fps (10) & the frame rate while the window has no focus. \\
+Chunk Updates     & Auto, 1--32 (Auto) & finished meshes swapped in per frame; Auto is vanilla's time budget. A
+                                        fixed count evens out frame times while terrain streams. \\
+Chunk Builders    & Auto, 1--8 (Auto) & mesh threads; Auto is cores $-$ 1. Fewer leave cores to the game and the
+                                        server on a small machine. Next start. \\
+Biome Blend       & On, Off (On) & Off colours grass, foliage and water by the block's own biome instead of
+                                        vanilla's 3$\times$3 average: cheaper meshing, hard biome edges. \\
+Entity Distance   & 25--100\,\% (100) & scales \java{Entity.renderDistanceWeight}. \\
+Block Entities    & 8--64 blocks (64) & the range of chests, signs, banners, skulls\dots; beacons and end gateways
+                                        keep 256. \\
+Entity Detail     & Full, 8--64 blocks (Full) & beyond the distance a mob is drawn without its layers --- armour,
+                                        held items, wool, eyes, saddles --- and without its name tag. \\
+Dropped Items     & Fancy, Fast (Fancy) & Fast draws one model for any stack, not up to five. \\
+Particle Distance & 4--32 blocks (32) & the range particles spawn in. \\
+Particle Limit    & 256--16384 (4096) & live particles per list; the oldest go first, as at vanilla's 16384. \\
+Sky, Stars, Sun \& Moon & On, Off (On) & Sky Off leaves the whole sky out (the fog colour shows); the other two
+                                        leave out their part of it. \\
+Fog               & On, Off (On) & Off pushes the terrain's distance fog past the far plane; water, lava and
+                                        blindness fogs stay. \\
+Weather           & On, Off (On) & Off draws no rain or snow; the splashes and the sound stay. \\
+Vignette          & On, Off (On) & Off leaves out the darkened edges; the world border warning stays. \\
+Animated Textures & On, Off (On) & Off holds water, lava, fire and portals on their current frame: no
+                                        \gl{glTexSubImage2D} per tick. \\
+Lightmap          & every 1--10 ticks (1) & how often the lightmap is recomputed; on the CPU-lightmap path that
+                                        is a recolour of every visible section. \\
+Textures          & Full, Half, Quarter, Eighth (Full) & the block atlas's resolution on the GPU. Done reloads. \\
+Atlas Limit       & Driver, 8192--1024 (Driver) & the largest atlas side the GPU is given; a larger atlas is
+                                        halved until it fits. Done reloads. \\
+Sound Channels    & 4--28 (28) & simultaneous non-streaming sounds; the mixer's cost is per channel. \\
+Sound Cache       & Unlimited, 8--256\,MB (32) & decoded sound kept in memory (Section~\ref{sec:ultra-memory}). \\
+Mesh Copies       & Drop, Keep (Drop) & whether the CPU copy of an opaque section mesh is kept after upload
+                                        (Section~\ref{sec:ultra-memory}). \\
+\bottomrule
+\end{longtable}
+
+\noindent Smooth lighting quality and mipmap levels are not repeated here: vanilla's own Smooth Lighting (Off,
+Minimum, Maximum) and Mipmap Levels sliders already are those controls, and they work as always under the flag.
+
+\paragraph{How render scale draws.} The world pass is told the window is smaller --- its viewport, projection and
+the entity outline targets all follow the display size --- so it draws into the bottom-left corner of the back
+buffer. \gl{glCopyTexSubImage2D} then copies that corner into a power-of-two texture and one textured quad stretches
+it over the window, after which the outlines, the view entity's shader and the GUI draw at full size on top. All of
+it is OpenGL~1.1, so it works on every driver the client runs on, Mesa's software rasterisers included.
+
+\paragraph{How the texture settings draw.} The GPU's atlas starts $k$ levels down the mip chain the stitcher already
+builds (TextureUtil's gamma-correct box filter), so the sprites' texture coordinates --- fractions of the atlas ---
+stay what they are and nothing else in the renderer notices. For that, the sprites are laid out on the grid of four
+mip levels whatever the Mipmap Levels slider says, and an animated sprite's frames are uploaded from the same level
+down.
+
+\section{Memory}
+\label{sec:ultra-memory}
+
+UltraFPS keeps less resident in three places, all invisible:
+
+\begin{itemize}
+  \item \textbf{Mesh copies.} Normal mode keeps every section's mesh on the CPU after uploading it --- 36 bytes a
+        vertex (the \texttt{Vertex} and its \texttt{RVAttr}) --- because a fragmented region buffer is repacked
+        from those copies. Vanilla keeps none (its \java{RegionRenderCacheBuilder} buffers are reused, only the
+        translucent layer's sort state is kept). Under UltraFPS an opaque layer's copy is freed as soon as it is
+        in its region's vertex buffer, and a region is compacted on the GPU instead: every live section is copied
+        from the old buffer to its packed place with \gl{glCopyBufferSubData}. The translucent layer keeps its copy,
+        because its back-to-front sort is redone on the CPU. This needs GL~3.1's \gl{glCopyBufferSubData} and the
+        lightmap texture path (on the CPU-lightmap path the colours are rewritten from the copies); without them the
+        copies are kept whatever the setting says.
+  \item \textbf{Decoded sound.} Vanilla's sound system keeps every sound it has decoded for the rest of the session;
+        a long one grows towards every sound the game has. The Sound Cache setting caps the total (default
+        32\,MB) and drops the least recently started sound that no channel is playing and no paused sound may
+        resume. A dropped sound is decoded again by the loader thread the next time it is played.
+  \item \textbf{Particle arrays} give back what a burst grew them to once it is over, instead of keeping the
+        high-water mark.
+\end{itemize}
+
+\noindent The atlas settings (Textures, Atlas Limit) cut GPU memory --- a quarter-resolution atlas is a sixteenth
+of the texture --- but at vanilla's 16-pixel resolution the atlas is only 1024$\times$512, so they matter with a
+high-resolution resource pack, where the atlas can reach 8192$\times$8192 (256\,MB for level 0 alone).
+
+\paragraph{Measured.} The scene is the frozen benchmark world of this copy (seed 12345, spectator at $0, 90, 0$,
+noon, render distance~12, $854\times480$, \flag{--no-show}), settled, and the new \texttt{mem} script operation
+logging the process's resident set (working set), its committed memory and the breakdown below. Three runs of each,
+interleaved, each from a fresh copy of the world:
+
+\begin{longtable}{@{}lrrr@{}}
+\toprule
+ & \textbf{resident} & \textbf{committed} & \textbf{meshes on the CPU} \\
+\midrule
+\endhead
+normal mode             & 273.2 / 275.2 / 275.6\,MB & 402.6--404.5\,MB & 47.2\,MB \\
+\flag{--ultrafps}       & 229.5 / 230.3 / 232.3\,MB & 356.4--360.0\,MB & 1.5\,MB (translucent) \\
+\bottomrule
+\end{longtable}
+
+\noindent That is 44\,MB (16\,\%) less resident and 45\,MB less committed. The rest of the in-world footprint, for
+the record: the client's own chunk store (625 chunks, 3866 non-empty sections, 45.3\,MB of block and light arrays,
+which the integrated server holds a second copy of, as vanilla's does), about 41\,MB of vertices in 66\,MB of region
+buffers on the GPU, and the 73\,MB the client already has at the main menu (the GL driver, the models, the atlas, the
+sound registry). None of those is the mode's to cut (Section~\ref{sec:ultra-not}).
+
+The sound cache was measured with a script that plays 400 different sound events one per frame (the \texttt{sound}
+operation): normal mode's resident set grew by 48.3\,MB over the script, UltraFPS's by 31.2\,MB, the 32\,MB cap
+holding the decoded total and the rest being dropped as the script went on. A longer session only widens the gap: in
+normal mode the decoded total keeps growing with every new sound, under UltraFPS it stays at the cap.
+
+\section{Frame rate}
+\label{sec:ultra-fps}
+
+The method is Chapter~\ref{ch:performance}'s, scaled down: every run starts from a fresh copy of one frozen world,
+holds one spectator camera, waits for the terrain to settle, then logs twenty one-second windows
+(\texttt{SC\_FRAMELOG=1}); arms are interleaved and their order rotated between repeats
+(\src{build/tmp/uc\_bench.py} in the copy this was measured in). Two figures are taken from each run: the 90th
+percentile of the per-second frame counts, as in Chapter~\ref{ch:performance}, and the median of the per-second
+50th-percentile \emph{render} times (the CPU time of \texttt{render\_frame}, without the swap), which is the steadier
+of the two on a machine that is shared.
+
+\paragraph{The machine was not quiet.} These figures were taken while three other copies of the client and their
+compilers were running on the same four cores. Two runs of the \emph{same} arm, minutes apart, gave 32 and 106
+frames a second at the 90th percentile; frame counts per second measured the contention as much as the client. The
+render times held still where the frame counts did not, so the comparison below rests on them, and the frame counts
+are given only so that the spread is visible.
+
+\paragraph{GPU (RX~590), render distance~12, 854$\times$480.}
+
+\begin{longtable}{@{}lll@{}}
+\toprule
+\textbf{Arm} & \textbf{render p50 (median of runs)} & \textbf{p90 fps per run} \\
+\midrule
+\endhead
+normal mode                         & 2.43\,ms (6 runs) & 78, 84, 66, 88, 106, 92 \\
+\flag{--ultrafps}, defaults         & 2.47\,ms (6 runs) & 32, 57, 45, 73, 45, 93 \\
+Render Scale 50\,\%                  & 2.55\,ms (3 runs) & 75, 48, 44 \\
+``lite'' (below)                    & 2.17\,ms (3 runs) & 63, 58, 40 \\
+\bottomrule
+\end{longtable}
+
+\noindent ``Lite'' is Render Scale 50\,\%, Entity Distance 50\,\%, Block Entities 32, Entity Detail 16, Dropped
+Items Fast, Particle Distance 16, Particle Limit 1024, Animated Textures off, Lightmap every 4 ticks, Biome Blend off,
+Textures Half and Stars off. The defaults cost nothing measurable (2.47 against 2.43\,ms, inside the spread of either
+arm); one ultra run that came out at 32\,fps was looked into with the game's own counters, and nothing of the mode's
+was doing anything in it --- no particle over the limit, no sound evicted, no change of focus --- so it is the
+machine. ``Lite'' takes 11\,\% off the CPU's frame. Render Scale on its own costs this GPU slightly more than it
+saves (+5\,\% of CPU time for the copy and the extra quad): at 854$\times$480 an RX~590 is nowhere near its fill
+rate, and the setting is not for it.
+
+\paragraph{Software rendering (Mesa llvmpipe).} The same binary with Mesa's \texttt{opengl32.dll} beside it
+(\S\ref{sec:runmesa}), \texttt{GALLIUM\_DRIVER=llvmpipe}. At render distance~8 and 854$\times$480 the frame is
+geometry, not pixels: 160\,ms at the median whether the world is drawn at 100, 75 or 50\,\% (7--9\,fps in every
+arm), because llvmpipe's cost there is transforming half a million quads. At 1920$\times$1080 and render
+distance~6, where it is the pixels, Render Scale 50\,\% takes the median frame from 346 to 233\,ms (two runs each;
+p90 4--5 against 5--6\,fps) --- a third of the frame, which is what the setting is for: a weak GPU or a software
+rasteriser driving a large window. On geometry-bound machines the levers are Render Distance (vanilla's) and the
+distances and detail settings above.
+
+\section{Deviations}
+\label{sec:ultra-deviations}
+
+Everything below happens only under \flag{--ultrafps}, and each item is allowed by DESIGN.md's ``UltraFPS Mode''
+section: it changes what is drawn, heard or kept in memory, never compatibility, world generation or the simulation.
+
+\begin{deviation}{UltraFPS: the picture}
+Render Scale draws the world at a fraction of the window and stretches it, bilinear. Sky, Stars, Sun \& Moon, Fog,
+Weather and Vignette leave their part of the picture out (the world border warning, and the fogs of water, lava and
+blindness, stay). Biome Blend Off colours by the block's own biome. Animated Textures Off freezes animated sprites.
+Textures and Atlas Limit lower the block atlas's resolution. Lightmap updates it every few ticks.
+Allowed under DESIGN.md's UltraFPS Mode: drawing only, off by default, nothing a world, a save or a server sees.
+\end{deviation}
+
+\begin{deviation}{UltraFPS: what is drawn how far}
+Entity Distance, Block Entities, Particle Distance and Particle Limit shorten vanilla's ranges and caps (the
+particle level rolls are still made, in vanilla's order). Entity Detail drops a far mob's layers and name tag;
+Dropped Items Fast draws one model per stack.
+Allowed under DESIGN.md's UltraFPS Mode: drawing only; the entities and particles exist and behave as in vanilla.
+\end{deviation}
+
+\begin{deviation}{UltraFPS: pacing, threads and sound}
+Frame Cap and Unfocused Cap replace the Max Framerate slider's pacing; Chunk Updates and Chunk Builders change how
+the mesh work is spread over frames and threads; Sound Channels lowers the number of simultaneous sounds and Sound
+Cache drops decoded sounds that a later play decodes again.
+Allowed under DESIGN.md's UltraFPS Mode: no tick, no packet and no save changes; the tick rate stays 20\,Hz.
+\end{deviation}
+
+\begin{deviation}{UltraFPS: the screens and the Forge layer}
+The title screen and the F3 screen carry an extra line naming the mode, Video Settings has an UltraFPS Settings
+button beside Done, and the Forge layer does not start (its jars are listed on the Mods screen with the reason).
+Allowed under DESIGN.md's UltraFPS Mode, which excludes the Forge layer by name.
+\end{deviation}
+
+\section{What it does not do}
+\label{sec:ultra-not}
+
+\begin{itemize}
+  \item \textbf{No cap on the client's chunk store.} The client keeps every chunk the server sends; one dropped
+        early would be a chunk the server believes the client has, and it would not be sent again --- a vanilla
+        server would no longer be fully playable. The store is bounded by the server's view distance, which is the
+        render distance in single player, so Render Distance is the control for it.
+  \item \textbf{No smaller vertex format.} Packing the region buffers' 32-byte vertices tighter (short positions,
+        byte light coordinates) would roughly halve their size, but it belongs to the vertex pipeline and the GL
+        work of the renderer, not to this mode's settings; it is listed for that work.
+  \item \textbf{Nothing in the integrated server.} Its chunk cache, entity lists and tick are the simulation.
+\end{itemize}
+
+\section{Parity tables}
+
+\IfFileExists{ch/gen-ultrafps.tex}{\input{ch/gen-ultrafps}}{\emph{The parity tables for this chapter have not been
+generated yet; run \texttt{python tools/gen/parity\_to\_tex.py}.}}

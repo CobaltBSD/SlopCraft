@@ -268,6 +268,57 @@ public final class Worldgen {
         }
     }
 
+    private static volatile boolean creaturesFailed;
+
+    /** The engine's WorldEntitySpawner (src/spawner.c) where a mod decides what spawns - a dimension of a mod's own
+     *  generator, or a mod's biome. what 0: Forge's WorldServer.getSpawnListEntryForTypeAt / canCreatureTypeSpawnHere
+     *  list (the generator's getPossibleCreatures - Twilight Forest's answers for its major features and, below
+     *  y 31, a TF biome's underground monsters - then WorldEvent.PotentialSpawns); what 1: performWorldGenSpawning's
+     *  (the biome's getSpawnableList and getSpawningChance). -> {String[] registry names, int[] weight, min, max
+     *  and the EntitySpawnPlacementRegistry type (1 IN_WATER, 0 else) per entry, float[] {chance}}; null when it
+     *  cannot be answered (the engine's own list then). An entry whose class nobody registered is left out: the
+     *  engine has no entity to make of it. */
+    static Object[] possibleCreatures(int dim, int what, int cat, int x, int y, int z) {
+        boolean saved = Host.logicalServer();
+        Host.setLogicalServer(true);
+        try {
+            World w = Peers.world(dim, false);
+            if (!(w instanceof net.minecraft.world.WorldServer)) return null;
+            net.minecraft.entity.EnumCreatureType[] types = net.minecraft.entity.EnumCreatureType.values();
+            if (cat < 0 || cat >= types.length) return null;
+            net.minecraft.util.math.BlockPos pos = new net.minecraft.util.math.BlockPos(x, y, z);
+            List<net.minecraft.world.biome.Biome.SpawnListEntry> list;
+            float chance = 0.1F;
+            if (what == 1) {
+                net.minecraft.world.biome.Biome b = w.getBiome(pos);
+                list = b.getSpawnableList(types[cat]);
+                chance = b.getSpawningChance();
+            } else {
+                list = ((net.minecraft.world.WorldServer) w).sc_potentialSpawns(types[cat], pos);
+            }
+            int n = list == null ? 0 : list.size();
+            java.util.List<String> names = new java.util.ArrayList<>(n);
+            int[] data = new int[n * 4];
+            for (int i = 0; i < n; i++) {
+                net.minecraft.world.biome.Biome.SpawnListEntry e = list.get(i);
+                net.minecraft.util.ResourceLocation key = e == null ? null : net.minecraft.entity.EntityList.getKey(e.entityClass);
+                if (key == null) continue;
+                net.minecraft.entity.EntityLiving.SpawnPlacementType p =
+                    net.minecraft.entity.EntitySpawnPlacementRegistry.getPlacementForEntity(e.entityClass);
+                int k = names.size() * 4;
+                data[k] = e.itemWeight; data[k + 1] = e.minGroupCount; data[k + 2] = e.maxGroupCount;
+                data[k + 3] = p == net.minecraft.entity.EntityLiving.SpawnPlacementType.IN_WATER ? 1 : 0;
+                names.add(key.toString());
+            }
+            return new Object[] {names.toArray(new String[0]), data, new float[] {chance}};
+        } catch (Throwable t) {
+            if (!creaturesFailed) { creaturesFailed = true; Host.log(1, "forge: the spawn list of dimension " + dim + " at " + x + "," + y + "," + z + ": " + t); }
+            return null;
+        } finally {
+            Host.setLogicalServer(saved);
+        }
+    }
+
     /** ChunkPrimer's own array of state ids (its only char[]) */
     static char[] stateIds(ChunkPrimer p) throws IllegalAccessException {
         if (primerData == null) {

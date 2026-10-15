@@ -31,6 +31,7 @@
 int world_entity_count(World *w);
 Entity *world_entity_at(World *w, int i);
 Entity *world_add_entity(World *w, Entity *e);
+void world_remove_entity_ptr(World *w, Entity *e);
 void sound_play_ui(const char *name, float pitch);
 
 /* PortalState (player.h) now lives on the Player, because the integrated server has one EntityPlayerMP per
@@ -205,11 +206,10 @@ void dimension_place_in_portal(World *w, Entity *e, float yaw) {
 static void move_player_to_world(Game *g, World *nw) {
     Player *p = g->player;
     World *ow = g->world;
-    /* detach player from the old entity list */
+    /* detach player from the old entity list (the End's exit portal may have done that already) */
     for (int i = 0; i < world_entity_count(ow); i++) {
         if (world_entity_at(ow, i) == &p->e) { world_entity_at(ow, i)->isDead = 0; break; }
     }
-    void world_remove_entity_ptr(World *w, Entity *e);
     world_remove_entity_ptr(ow, &p->e);
     world_add_entity(nw, &p->e);
     p->e.world = nw;
@@ -229,12 +229,20 @@ void game_change_dimension(Game *g, int dim) {
     if (!p || !ow) return;
     /* EntityPlayerMP.changeDimension: the End exit portal asks for dimension 1 again, which means "leave the End".
      * The first time, the end poem and credits (GuiWinGame) are shown and the player leaves when they finish; while
-     * the exit is queued further portal contact is ignored. */
+     * the exit is queued further portal contact is ignored.
+     *
+     * This is the old shape of single player, in which the local player lived in a World of its own. Every world is
+     * served now: g->world is a WorldClient and the host is a loopback client, whose End exit is
+     * sv_change_dimension_ex's (World.removeEntity, the credits, recreatePlayerEntity). In a world of its own the
+     * player leaves the End's entity list while the credits run, as vanilla's does, so nothing there can see, target
+     * or collide with it; move_player_to_world finds it already gone. It is not set dead: in this shape it is also
+     * the client's own player. A WorldClient's list is left alone - it cannot be left (world_open fails below). */
     if (ow->dimension == 1 && dim == 1) {
         if (end_exit_queued) return;
         if (!p->seen_credits) {
             p->seen_credits = 1;
             end_exit_queued = 1;
+            if (!ow->is_remote) world_remove_entity_ptr(ow, &p->e);
             game_display_screen(g, screen_win_game(1, end_exit_after_credits));
             return;
         }

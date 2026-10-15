@@ -1,6 +1,7 @@
 /* entity_ai.c - net.minecraft.entity.ai.EntityAI* tasks, EntityAITarget.isSuitableTarget and
  * RandomPositionGenerator. Task state lives in AITask (entity_internal.h). */
 #include "entity_internal.h"
+#include "mods.h"   /* Forge's AnimalTameEvent / BabyEntitySpawnEvent (mods agent) */
 #include "advancements.h"   /* advancements + statistics hooks */
 #include "village.h"
 #include "gen_biome.h"      /* Biome.canRain (enableSnow / enableRain) for EntityAIMoveIndoors */
@@ -340,15 +341,17 @@ static int near_filter(Entity *o, void *ctx) {
 
 /* World.findNearestEntityWithinAABB */
 static Entity *nearest_in_aabb(Entity *self, const char *type, AABB box) {
-    Entity *list[256];
+    Entity *local[256], **list;
     NearCtx c = {self, type};
-    int n = world_entities_in_aabb(self->world, self, box, near_filter, &c, list, 256);
+    int n;
+    list = living_query_all(self->world, self, box, near_filter, &c, local, 256, &n);
     Entity *best = NULL; double bd = 1.7976931348623157E308;
     for (int i = 0; i < n; i++) {
         double d = entity_dist_sq(self, list[i]);
         if (d > bd) continue;
         best = list[i]; bd = d;
     }
+    if (list != local) free(list);
     return best;
 }
 
@@ -416,10 +419,11 @@ static int mate_class_filter(Entity *o, void *ctx) {
     return ai_type_matches(o, t->type_name);
 }
 static Entity *nearby_mate(Entity *e, AITask *t) {
-    Entity *list[128];
+    Entity *local[128], **list;
     AABB box = aabb_grow(e->bb, 8.0, 8.0, 8.0);
-    int n = t->type_name ? world_entities_in_aabb(e->world, e, box, mate_class_filter, t, list, 128)
-                         : world_entities_in_aabb(e->world, e, box, mate_filter, e, list, 128);
+    int n;
+    list = t->type_name ? living_query_all(e->world, e, box, mate_class_filter, t, local, 128, &n)
+                        : living_query_all(e->world, e, box, mate_filter, e, local, 128, &n);
     double bd = 1.7976931348623157E308;
     Entity *best = NULL;
     const EntityVT *vt = entity_vt(e);
@@ -429,6 +433,7 @@ static Entity *nearby_mate(Entity *e, AITask *t) {
         if (!(d < bd)) continue;
         best = list[i]; bd = d;
     }
+    if (list != local) free(list);
     return best;
 }
 static int mate_exec(Entity *e, AITask *t) {
@@ -445,15 +450,32 @@ static void mate_update(Entity *e, AITask *t) {
     if (++t->timer >= 60 && entity_dist_sq(e, t->target) < 9.0) {
         Entity *mate = t->target;
         Entity *child = vt->create_child ? vt->create_child(e, mate) : NULL;
+        /* Forge's BabyEntitySpawnEvent (EntityAIMate.spawnBaby), posted with the child createChild made, even none:
+         * cancelled, the two are out of love and nobody is born; otherwise the child born is the one the event ends
+         * with - the parents' own, none, or a listener's own (setChild), which it has put in the world already */
+        Entity *made = child;
+        int spawned = 0;
+        int go = mods_event_baby_spawn(e, mate, &child, &spawned);
+        if (made && child != made) entity_free(made);
+        if (!go) {
+            if (spawned && child) entity_set_dead(child);
+            ageable_set_growing_age(e, 6000);
+            ageable_set_growing_age(mate, 6000);
+            e->lv->in_love = 0;
+            mate->lv->in_love = 0;
+            return;
+        }
         if (!child) return;
         adv_on_bred(e, mate, child);   /* advancements + stats: bred_animals, animalsBred */
         ageable_set_growing_age(e, 6000);
         ageable_set_growing_age(mate, 6000);
         e->lv->in_love = 0;
         mate->lv->in_love = 0;
-        ageable_set_growing_age(child, -24000);
-        entity_set_location_and_angles(child, e->posX, e->posY, e->posZ, 0.0f, 0.0f);
-        world_add_entity(e->world, child);
+        if (!spawned) {   /* a listener's own child was given its age and place before it went into the world */
+            ageable_set_growing_age(child, -24000);
+            entity_set_location_and_angles(child, e->posX, e->posY, e->posZ, 0.0f, 0.0f);
+            world_add_entity(e->world, child);
+        }
         JRandom *r = RNG(e);
         /* audit: spawnBaby calls World.spawnParticle on the server world, whose ServerWorldEventHandler drops it: the
          * 7 hearts are never seen in vanilla (the love hearts come from EntityAnimal.onLivingUpdate). Only the RNG
@@ -507,8 +529,9 @@ const AITaskClass AI_TEMPT = {"Tempt", 3, tempt_exec, tempt_cont, NULL, tempt_st
 static int fp_filter(Entity *o, void *ctx) { return same_java_class_or_sub(o, (Entity *)ctx); }
 static int fp_exec(Entity *e, AITask *t) {
     if (ageable_growing_age(e) >= 0) return 0;
-    Entity *list[128];
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 8.0, 4.0, 8.0), fp_filter, e, list, 128);
+    Entity *local[128], **list;
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, 8.0, 4.0, 8.0), fp_filter, e, local, 128, &n);
     Entity *best = NULL;
     double bd = 1.7976931348623157E308;
     for (int i = 0; i < n; i++) {
@@ -517,6 +540,7 @@ static int fp_exec(Entity *e, AITask *t) {
         if (d > bd) continue;
         bd = d; best = list[i];
     }
+    if (list != local) free(list);
     if (!best || bd < 9.0) return 0;
     t->target = best;
     return 1;
@@ -848,8 +872,9 @@ static void hbt_alert_others(Entity *e, AITask *t) {
     Entity *rt = lv->revenge_target;
     double d = follow_range(e);
     AABB box = aabb_grow(aabb(e->posX, e->posY, e->posZ, e->posX + 1.0, e->posY + 1.0, e->posZ + 1.0), d, 10.0, d);
-    Entity *list[128];
-    int n = world_entities_in_aabb(e->world, NULL, box, hbt_help_filter, e, list, 128);
+    Entity *local[128], **list;
+    int n;
+    list = living_query_all(e->world, NULL, box, hbt_help_filter, e, local, 128, &n);
     for (int i = 0; i < n; i++) {
         Entity *o = list[i];
         if (o == e || living_attack_target(o)) continue;
@@ -862,6 +887,7 @@ static void hbt_alert_others(Entity *e, AITask *t) {
         if (t->attack_hook) t->attack_hook(o, t, rt, 0.0);
         else ovt->set_attack_target(o, rt);
     }
+    if (list != local) free(list);
 }
 static void hbt_start(Entity *e, AITask *t) {
     Living *lv = e->lv;
@@ -937,16 +963,18 @@ static int nat_exec(Entity *e, AITask *t) {
         return t->target != NULL;
     }
     double d = nat_target_distance(e, t);
-    Entity *list[256];
+    Entity *local[256], **list;
     NatCtx c = {e, t};
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, d, 4.0, d), nat_filter, &c, list, 256);
-    if (n <= 0) return 0;
-    Entity *best = list[0];
-    double bd = entity_dist_sq(e, best);
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, d, 4.0, d), nat_filter, &c, local, 256, &n);
+    Entity *best = n > 0 ? list[0] : NULL;
+    double bd = best ? entity_dist_sq(e, best) : 0.0;
     for (int i = 1; i < n; i++) {
         double dd = entity_dist_sq(e, list[i]);
         if (dd < bd) { bd = dd; best = list[i]; }
     }
+    if (list != local) free(list);
+    if (!best) return 0;
     t->target = best;
     return 1;
 }
@@ -971,11 +999,13 @@ static int fnp_filter(Entity *o, void *ctx) {
 }
 static int fnp_exec(Entity *e, AITask *t) {
     double d = follow_range(e);
-    Entity *list[16];
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, d, 4.0, d), fnp_filter, e, list, 16);
-    if (n <= 0) return 0;
-    Entity *best = list[0];
+    Entity *local[16], **list;
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, d, 4.0, d), fnp_filter, e, local, 16, &n);
+    Entity *best = n > 0 ? list[0] : NULL;
     for (int i = 1; i < n; i++) if (entity_dist_sq(e, list[i]) < entity_dist_sq(e, best)) best = list[i];
+    if (list != local) free(list);
+    if (!best) return 0;
     t->target = best;
     return 1;
 }
@@ -1004,12 +1034,14 @@ static int fn_filter(Entity *o, void *ctx) {
 }
 static int fn_exec(Entity *e, AITask *t) {
     double d = follow_range(e);
-    Entity *list[64];
+    Entity *local[64], **list;
     FnCtx c = {e, t->type_name};
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, d, 4.0, d), fn_filter, &c, list, 64);
-    if (n <= 0) return 0;
-    Entity *best = list[0];
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, d, 4.0, d), fn_filter, &c, local, 64, &n);
+    Entity *best = n > 0 ? list[0] : NULL;
     for (int i = 1; i < n; i++) if (entity_dist_sq(e, list[i]) < entity_dist_sq(e, best)) best = list[i];
+    if (list != local) free(list);
+    if (!best) return 0;
     t->target = best;
     return 1;
 }
@@ -1531,8 +1563,9 @@ static int play_filter(Entity *o, void *ctx) { (void)ctx; return entity_is_type(
 static int play_exec(Entity *e, AITask *t) {
     if (ageable_growing_age(e) >= 0) return 0;
     if (jr_next_int_n(RNG(e), 400) != 0) return 0;
-    Entity *list[64];
-    int n = world_entities_in_aabb(e->world, NULL, aabb_grow(e->bb, 6.0, 3.0, 6.0), play_filter, NULL, list, 64);
+    Entity *local[64], **list;
+    int n;
+    list = living_query_all(e->world, NULL, aabb_grow(e->bb, 6.0, 3.0, 6.0), play_filter, NULL, local, 64, &n);
     double bd = 1.7976931348623157E308;
     t->target = NULL;
     for (int i = 0; i < n; i++) {
@@ -1542,6 +1575,7 @@ static int play_exec(Entity *e, AITask *t) {
         if (d > bd) continue;
         bd = d; t->target = v;
     }
+    if (list != local) free(list);
     Vec3d vv;
     return t->target != NULL || rpg_find_random_target(e, 16, 3, &vv);
 }
@@ -1594,12 +1628,20 @@ static void vm_update(Entity *e, AITask *t) {
         ageable_set_growing_age(e, 6000);
         villager_set_willing(t->target, 0);
         villager_set_willing(e, 0);
-        if (child) {
-            ageable_set_growing_age(child, -24000);
-            entity_set_location_and_angles(child, e->posX, e->posY, e->posZ, 0.0f, 0.0f);
-            world_add_entity(e->world, child);
+        /* Forge's EntityAIVillagerMate.giveBirth: BabyEntitySpawnEvent, cancelled or left with no child: none */
+        Entity *made = child;
+        int spawned = 0;
+        int go = mods_event_baby_spawn(e, t->target, &child, &spawned);
+        if (made && child != made) entity_free(made);
+        if (!go && spawned && child) { entity_set_dead(child); child = NULL; }
+        if (go && child) {
+            if (!spawned) {
+                ageable_set_growing_age(child, -24000);
+                entity_set_location_and_angles(child, e->posX, e->posY, e->posZ, 0.0f, 0.0f);
+                world_add_entity(e->world, child);
+            }
             world_set_entity_state(child, 12);
-        }
+        } else if (made && child == made) entity_free(made);
     }
     if (jr_next_int_n(RNG(e), 35) == 0) world_set_entity_state(e, 12);
 }
@@ -1878,8 +1920,9 @@ static int llama_filter(Entity *o, void *ctx) { (void)ctx; return entity_is_type
 static int lfc_exec(Entity *e, AITask *t) {
     (void)t;
     if (e->lv->leashed || llama_in_caravan(e)) return 0;
-    Entity *list[64];
-    int n = world_entities_in_aabb(e->world, e, aabb_grow(e->bb, 9.0, 4.0, 9.0), llama_filter, NULL, list, 64);
+    Entity *local[64], **list;
+    int n;
+    list = living_query_all(e->world, e, aabb_grow(e->bb, 9.0, 4.0, 9.0), llama_filter, NULL, local, 64, &n);
     Entity *best = NULL;
     double bd = 1.7976931348623157E308;
     for (int i = 0; i < n; i++) {
@@ -1898,6 +1941,7 @@ static int lfc_exec(Entity *e, AITask *t) {
             bd = d; best = l;
         }
     }
+    if (list != local) free(list);
     if (!best || bd < 4.0) return 0;
     if (!(best->lv && best->lv->leashed) && !caravan_leashed(best, 1)) return 0;
     llama_join_caravan(e, best);

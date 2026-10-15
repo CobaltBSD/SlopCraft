@@ -104,7 +104,8 @@ public abstract class MinecraftServer implements net.minecraft.command.ICommandS
     public boolean isSinglePlayer() { return true; }
     public boolean isDedicatedServer() { return false; }
     public String getServerOwner() { return Engine.playerName(); }
-    public String getFolderName() { return "world"; }
+    /** the save's folder name (the overworld's directory), as IntegratedServer was given it */
+    public String getFolderName() { String s = Engine.serverFolder(); return s != null ? s : "world"; }
     public int getTickCounter() { return tickCounter; }
     public long getCurrentTime() { return System.currentTimeMillis(); }
     public static long getCurrentTimeMillis() { return System.currentTimeMillis(); }
@@ -130,4 +131,24 @@ public abstract class MinecraftServer implements net.minecraft.command.ICommandS
     }
 
     public boolean canUseCommand(int permLevel, String commandName) { return true; }
+
+    /** vanilla's: the overworld's sendCommandFeedback rule (the server as a command's sender) */
+    public boolean sendCommandFeedback() {
+        WorldServer w = getWorld(0);
+        return w != null && w.getGameRules().getBoolean("sendCommandFeedback");
+    }
+
+    /** vanilla's: a file in the server's data directory */
+    public java.io.File getFile(String fileName) { return new java.io.File(getDataDirectory(), fileName); }
+
+    /* ---- [fgmisc] */
+    /** vanilla's: the save format over the folder the worlds are in (the client's saves/) */
+    private net.minecraft.world.storage.ISaveFormat sc_anvil;
+    public synchronized net.minecraft.world.storage.ISaveFormat getActiveAnvilConverter() {
+        if (sc_anvil == null)
+            sc_anvil = new net.minecraft.world.chunk.storage.AnvilSaveConverter(net.minecraftforge.fml.client.FMLClientHandler.instance().getSavesDirectory(), getDataFixer());
+        return sc_anvil;
+    }
+    /** vanilla's: the session service - the offline one (Mojang's session server is never asked: DESIGN.md) */
+    public com.mojang.authlib.minecraft.MinecraftSessionService getMinecraftSessionService() { return slopcraft.forge.OfflineSessionService.INSTANCE; }
 }

@@ -16,4 +16,16 @@ public class WorldClient extends net.minecraft.world.World {
         @Override public java.util.Iterator<net.minecraft.entity.Entity> iterator() { return new java.util.ArrayList<>(getLoadedEntityList()).iterator(); }
         @Override public int size() { return getLoadedEntityList().size(); }
     };
+
+    /* [fgmisc] */
+    /** vanilla's: the client's own sound at the middle of a block */
+    public void playSound(net.minecraft.util.math.BlockPos pos, net.minecraft.util.SoundEvent soundIn, net.minecraft.util.SoundCategory category,
+                          float volume, float pitch, boolean distanceDelay) {
+        playSound(pos.getX() + 0.5D, pos.getY() + 0.5D, pos.getZ() + 0.5D, soundIn, category, volume, pitch, distanceDelay);
+    }
+    /** vanilla's: a packet to the server over the client's connection */
+    public void sendPacketToServer(net.minecraft.network.Packet<?> packetIn) {
+        net.minecraft.client.network.NetHandlerPlayClient c = net.minecraft.client.Minecraft.getMinecraft().getConnection();
+        if (c != null) c.sendPacket(packetIn);
+    }
 }

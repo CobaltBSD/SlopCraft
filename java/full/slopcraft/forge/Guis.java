@@ -311,6 +311,9 @@ public final class Guis {
         catch (Throwable t) { Host.fail(modId, "opening screen " + guiId, t); return null; }
         if (!(gui instanceof GuiScreen)) return null;
         GuiScreen s = (GuiScreen) gui;
+        // vanilla's own crafting table screen over the mod's ContainerWorkbench: the engine's crafting table screen of
+        // the window, as a vanilla client shows SPacketOpenWindow's "minecraft:crafting_table" [fgmisc]
+        if (s.getClass() == net.minecraft.client.gui.inventory.GuiCrafting.class) return new int[] {0, 2, 0, 0, 0};
         int handle = HANDLES.getAndIncrement();
         SCREENS.put(handle, s);
         try { s.setWorldAndResolution(m, width, height); }
@@ -385,6 +388,9 @@ public final class Guis {
     /* ---- a mod's config screen, from the Mods screen (FMLClientHandler.getGuiFactoryFor, GuiModList's Config) */
     private static final Map<String, net.minecraftforge.fml.client.IModGuiFactory> FACTORIES = new HashMap<>();
 
+    /** FMLClientHandler.getGuiFactoryFor */
+    public static net.minecraftforge.fml.client.IModGuiFactory guiFactory(String modId) { return factory(modId); }
+
     /** the mod's @Mod(guiFactory), made and initialised once; null when it names none or it failed */
     private static net.minecraftforge.fml.client.IModGuiFactory factory(String modId) {
         if (FACTORIES.containsKey(modId)) return FACTORIES.get(modId);
@@ -428,14 +434,31 @@ public final class Guis {
         }
     }
 
+    /** what the engine's screen of s is opened with: GuiChat's text, the sign GuiEditSign edits, whether GuiWinGame
+     *  shows the poem [fgmisc] */
+    private static String engineArg(GuiScreen s) {
+        if (s instanceof net.minecraft.client.gui.GuiChat) return ((net.minecraft.client.gui.GuiChat) s).sc_defaultText();
+        if (s instanceof net.minecraft.client.gui.inventory.GuiEditSign) return ((net.minecraft.client.gui.inventory.GuiEditSign) s).sc_engineArg();
+        if (s instanceof net.minecraft.client.gui.GuiWinGame) return ((net.minecraft.client.gui.GuiWinGame) s).sc_poem() ? "1" : "0";
+        return null;
+    }
+
     /** a mod asked for one of vanilla's own screens by class (new GuiOptions(...)): the engine's, when it has it */
     public static boolean openEngineScreen(GuiScreen s) {
         Class<?> c = s.getClass();
         String n = c.getName();
         for (String p : VANILLA_PACKAGES)
-            if (n.startsWith(p) && n.indexOf('.', p.length()) < 0 && n.indexOf('$') < 0)
-                return Engine.openEngineScreen(c.getSimpleName(),
-                                               s instanceof net.minecraft.client.gui.GuiChat ? ((net.minecraft.client.gui.GuiChat) s).sc_defaultText() : null);
+            if (n.startsWith(p) && n.indexOf('.', p.length()) < 0 && n.indexOf('$') < 0) {
+                if (Engine.openEngineScreen(c.getSimpleName(), engineArg(s))) {
+                    // GuiWinGame.onFinished: run when the engine's credits end (Fml.winFinished)
+                    if (s instanceof net.minecraft.client.gui.GuiWinGame) Fml.sc_winFinished = ((net.minecraft.client.gui.GuiWinGame) s).sc_onFinished();
+                    return true;
+                }
+                // the view of an engine container screen that has closed since (a mod's screen's way back to its
+                // parent, the chest gone meanwhile): there is nothing to go back to
+                if (s instanceof GuiContainer && ((GuiContainer) s).sc_isEngineView()) { display(null); return true; }
+                return false;
+            }
         return false;
     }
 
@@ -446,7 +469,17 @@ public final class Guis {
     public static void display(GuiScreen s) {
         Minecraft m = Minecraft.getMinecraft();
         if (s == null) {
-            if (shown != 0) { NativeBridge.closeScreen(); }
+            // a mod's screen, or the engine's own screen that is up (a mod closing the inventory)
+            if (shown != 0 || (m.currentScreen != null && m.currentScreen == engineView)) NativeBridge.closeScreen();
+            return;
+        }
+        // r4: vanilla's own GuiCrafting over a workbench the mod made on the client (no window from the server): the
+        // engine's crafting table screen, recipe book and all, as vanilla's class is the same screen whoever made its
+        // container - its grid the client's, its clicks under the container's window id
+        if (s.getClass() == net.minecraft.client.gui.inventory.GuiCrafting.class && ((GuiContainer) s).inventorySlots != null
+            && Engine.openLocalWindow("minecraft:crafting_table", ((GuiContainer) s).inventorySlots.windowId,
+                                      net.minecraft.client.resources.I18n.format("container.crafting"))) {
+            m.currentScreen = s;
             return;
         }
         int handle = HANDLES.getAndIncrement();
@@ -537,9 +570,25 @@ public final class Guis {
             open = true;
         }
         Minecraft m = Minecraft.getMinecraft();
+        m.sc_display();
         engineView.sc_engineView(m, width, height);
-        if (engineView instanceof GuiContainer && geom != null && geom.length >= 4)
-            ((GuiContainer) engineView).sc_engineGeometry(geom[0], geom[1], geom[2], geom[3]);
+        // Minecraft.currentScreen is the screen that is up: what a key binding's KeyConflictContext.GUI asks, and
+        // where JEI looks for the slot under the pointer
+        m.currentScreen = engineView;
+        if (engineView instanceof GuiContainer && geom != null && geom.length >= 4) {
+            GuiContainer g = (GuiContainer) engineView;
+            g.sc_engineGeometry(geom[0], geom[1], geom[2], geom[3]);
+            if (geom.length >= 6) g.sc_engineSlots(engineSlots(name, geom, open), geom[4]);
+            // the recipe book beside the inventory and the crafting table: {visible, xOffset, width, height, tabs}
+            // after the slots, what getRecipeGui() answers with (JEI keeps its item list clear of it)
+            if (engineView instanceof net.minecraft.client.gui.recipebook.IRecipeShownListener && geom.length >= 6) {
+                int at = 6 + geom[5] * 3;
+                net.minecraft.client.gui.recipebook.GuiRecipeBook book =
+                    ((net.minecraft.client.gui.recipebook.IRecipeShownListener) engineView).func_194310_f();
+                if (book != null && geom.length >= at + 5) book.sc_engineState(geom[at] != 0, geom[at + 1], geom[at + 2], geom[at + 3], geom[at + 4]);
+                else if (book != null) book.sc_engineState(false, 0, width, height, 0);
+            }
+        }
         if (open) {
             List<net.minecraft.client.gui.GuiButton> buttons = engineView.sc_buttonList();
             buttons.clear();
@@ -547,6 +596,90 @@ public final class Guis {
             post(new net.minecraftforge.client.event.GuiScreenEvent.InitGuiEvent.Post(engineView, buttons));
         }
         return engineView;
+    }
+
+    /* The engine's container screen's slots, as the Container of vanilla's class for the screen (ContainerPlayer for
+     * GuiInventory, ContainerChest for GuiChest ... made without its constructor, as the screen is) holds them: in
+     * the window's order, at the engine's positions, a player's slot over the player's InventoryPlayer at its index
+     * and any other reading the engine's slot (Engine.screenSlot), so getSlotUnderMouse().getStack() is what the
+     * engine shows there. Made again when the slots change (a creative tab). */
+    private static final Map<String, String> CONTAINERS = new HashMap<>();
+    static {
+        String[] m = {"GuiInventory", "ContainerPlayer", "GuiChest", "ContainerChest", "GuiCrafting", "ContainerWorkbench",
+            "GuiFurnace", "ContainerFurnace", "GuiDispenser", "ContainerDispenser", "GuiEnchantment", "ContainerEnchantment",
+            "GuiBrewingStand", "ContainerBrewingStand", "GuiMerchant", "ContainerMerchant", "GuiBeacon", "ContainerBeacon",
+            "GuiRepair", "ContainerRepair", "GuiHopper", "ContainerHopper", "GuiShulkerBox", "ContainerShulkerBox",
+            "GuiScreenHorseInventory", "ContainerHorseInventory"};
+        for (int i = 0; i < m.length; i += 2) CONTAINERS.put(m[i], m[i + 1]);
+    }
+    private static Container engineSlots;
+    private static int[] engineLayout;
+
+    /** geom: {guiLeft, guiTop, xSize, ySize, hovered slot, n, (x, y, code) * n}, code -1 - the player's inventory
+     *  index for a player's slot, 0 for one of the screen's own */
+    private static Container engineSlots(String name, int[] geom, boolean open) {
+        int n = geom[5];
+        if (n < 0 || geom.length < 6 + n * 3) return null;
+        int[] layout = java.util.Arrays.copyOfRange(geom, 5, 6 + n * 3);
+        if (!open && engineSlots != null && java.util.Arrays.equals(layout, engineLayout)) return engineSlots;
+        Container c = vanillaContainer(CONTAINERS.get(name));
+        EntityPlayer p = Minecraft.getMinecraft().player;
+        ScreenSlots own = new ScreenSlots(n);
+        for (int i = 0; i < n; i++) {
+            int x = geom[6 + i * 3], y = geom[7 + i * 3], code = geom[8 + i * 3];
+            Slot s = code < 0 && p != null && p.inventory != null ? new Slot(p.inventory, -1 - code, x, y) : new Slot(own, i, x, y);
+            s.slotNumber = c.inventorySlots.size();     // Container.addSlotToContainer
+            c.inventorySlots.add(s);
+            c.inventoryItemStacks.add(ItemStack.EMPTY);
+        }
+        engineSlots = c;
+        engineLayout = layout;
+        return c;
+    }
+
+    /** an empty Container of vanilla's class (null: a plain one), its own fields as Container's constructor leaves them */
+    private static Container vanillaContainer(String simpleName) {
+        Container plain = new Container() {
+            @Override public boolean canInteractWith(EntityPlayer playerIn) { return true; }
+        };
+        if (simpleName == null) return plain;
+        try {
+            Class<?> k = Class.forName("net.minecraft.inventory." + simpleName, false, Guis.class.getClassLoader());
+            if (!Container.class.isAssignableFrom(k)) return plain;
+            Container c = (Container) Reflect.allocate(k);
+            for (java.lang.reflect.Field f : Container.class.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                f.set(c, f.get(plain));
+            }
+            return c;
+        } catch (Throwable t) {
+            return plain;
+        }
+    }
+
+    /** the engine's container screen's own slots, read where it keeps them */
+    private static final class ScreenSlots extends net.minecraft.inventory.InventoryBasic {
+        private final byte[][] seen;
+        private final ItemStack[] made;
+
+        ScreenSlots(int n) {
+            super("container", false, Math.max(1, n));
+            seen = new byte[Math.max(1, n)][];
+            made = new ItemStack[Math.max(1, n)];
+        }
+
+        @Override
+        public ItemStack getStackInSlot(int index) {
+            if (index < 0 || index >= seen.length) return ItemStack.EMPTY;
+            byte[] b = Engine.screenSlot(index);
+            if (b == null) return ItemStack.EMPTY;
+            if (seen[index] != null && java.util.Arrays.equals(b, seen[index])) return made[index];
+            ItemStack s = Bridge.stackFromNbt(b);
+            seen[index] = b;
+            made[index] = s;
+            return s;
+        }
     }
 
     /** an engine screen was drawn: what the mods draw over it, as GuiOps recorded it ({ops, strings}), or null */
@@ -573,20 +706,25 @@ public final class Guis {
     }
 
     /** what happened to an engine screen (game.h GSE_*): 0 opened or resized, 2 a press (a, b the point, c the
-     *  button), 3 a release, 4 a key (a the key, b the char), 5 the wheel (a notches), 6 closed. True when a mod
-     *  took the input, which the engine's screen then does not get. */
+     *  button), 3 a release, 4 a key (a the key, b the char), 5 the wheel (a notches), 6 closed, 7 the screen has
+     *  had the key of 4 and is still up (KeyboardInputEvent.Post, where JEI shows the recipes of the slot under the
+     *  pointer). True when a mod took the input, which the engine's screen then does not get. */
     public static boolean engineScreenInput(String name, int what, int a, int b, int c, int[] geom, int width, int height) {
         boolean saved = Host.logicalServer();
         Host.setLogicalServer(false);
         try {
-            if (what == 6) { engineView = null; engineName = null; return false; }
+            if (what == 6) {
+                Minecraft m = Minecraft.getMinecraft();
+                if (m.currentScreen != null && m.currentScreen == engineView) m.currentScreen = null;
+                engineView = null; engineName = null; engineSlots = null; engineLayout = null;
+                return false;
+            }
             GuiScreen s = engineView(name, geom, width, height, what == 0);
             if (s == null || what == 0) return false;
-            if (what == 4) {
+            if (what == 4 || what == 7) {
                 org.lwjgl.input.Keyboard.sc_event((char) b, a, true);
-                if (post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Pre(s))) return true;
-                post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Post(s));
-                return false;
+                if (what == 4) return post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Pre(s));
+                return post(new net.minecraftforge.client.event.GuiScreenEvent.KeyboardInputEvent.Post(s));
             }
             int x = what == 5 ? -1 : a, y = what == 5 ? -1 : b;
             if (what == 5) { int[] st = Engine.mouse(); x = 0; y = 0; if (st != null && st.length >= 5) { mouseAt(s, st); x = sx; y = sy; } }
@@ -755,6 +893,9 @@ public final class Guis {
     public static void clientClosed(int handle) {
         GuiScreen s = SCREENS.remove(handle);
         if (shown == handle) shown = 0;
+        // the same screen shown again (JEI's recipes showing another focus: displayGuiScreen(this)) is still up, and
+        // vanilla's displayGuiScreen closes only a screen it replaces with another
+        if (s != null && SCREENS.containsValue(s)) return;
         Minecraft m = Minecraft.getMinecraft();
         if (m.currentScreen == s) m.currentScreen = null;
         if (s == null) return;

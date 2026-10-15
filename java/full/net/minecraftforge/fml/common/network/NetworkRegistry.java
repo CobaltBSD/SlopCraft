@@ -137,16 +137,23 @@ public enum NetworkRegistry {
         return handler != null ? handler.getClientGuiElement(modGuiId, player, world, x, y, z) : null;
     }
 
+    /** Forge's: the mod's NetworkModHolder (slopcraft.forge.ModLoader, as FMLModContainer.constructMod makes it), and
+     *  whether it would take a vanilla client and server (testVanillaAcceptance) [fgmisc] */
     public void register(ModContainer fmlModContainer, Class<?> clazz, String remoteVersionRange, ASMDataTable asmHarvestedData) {
         NetworkModHolder holder = new NetworkModHolder(fmlModContainer, clazz, remoteVersionRange, asmHarvestedData);
         registry.put(fmlModContainer, holder);
+        holder.testVanillaAcceptance();
     }
 
-    /** SlopCraft talks to vanilla servers and clients too; a mod's @NetworkMod checks are not run against them */
-    public boolean isVanillaAccepted(Side from) { return true; }
+    /** Forge's: every network mod accepts a vanilla peer on that side (FMLCommonHandler.handleServerHandshake refuses
+     *  a client without FML's marker otherwise) [fgmisc] */
+    public boolean isVanillaAccepted(Side from) {
+        return registry.values().stream().allMatch(mod -> mod.acceptsVanilla(from));
+    }
 
     public Collection<String> getRequiredMods(Side from) {
-        return registry.keySet().stream().map(ModContainer::getName).sorted().collect(Collectors.toList());
+        return registry.values().stream().filter(mod -> !mod.acceptsVanilla(from)).map(mod -> mod.getContainer().getName())
+                       .sorted().collect(Collectors.toList());
     }
 
     public Map<ModContainer, NetworkModHolder> registry() { return ImmutableMap.copyOf(registry); }

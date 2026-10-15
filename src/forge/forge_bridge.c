@@ -24,6 +24,7 @@
 #include "forge_internal.h"
 #include "../forge.h"
 #include "../mods.h"
+#include "../mods_reg.h"   /* r4: the Forge mods' enchantments in the engine's registry (forge_sim.inc) */
 #include "../world.h"
 #include "../entity.h"
 #include "../entity_internal.h"
@@ -42,6 +43,7 @@
 #include "../platform.h"
 #include "../net.h"
 #include "../gen_biome.h"
+#include <jvmti.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -291,6 +293,7 @@ static jint JNICALL n_item_id(JNIEnv *env, jclass c, jstring name) {
 /* A block state crosses as its legacy id, id << 4 | meta: the number vanilla's Block.getStateId gives it, and the
  * one the engine keeps a table for. -1 for a position whose chunk is not loaded. */
 static jint JNICALL n_get_state(JNIEnv *env, jclass c, jint dim, jboolean remote, jint x, jint y, jint z) {
+    mods_gen_yield_point();      /* a mod's populator reads and writes blocks all the time: mods.c, A MOD'S WORLDGEN */
     World *w = world_of(dim, remote);
     int id = 0, meta;
     (void)env; (void)c;
@@ -308,6 +311,7 @@ static jint JNICALL n_get_state(JNIEnv *env, jclass c, jint dim, jboolean remote
 
 static jboolean JNICALL n_set_state(JNIEnv *env, jclass c, jint dim, jboolean remote, jint x, jint y, jint z,
                                     jint legacy, jint flags) {
+    mods_gen_yield_point();
     World *w = world_of(dim, remote);
     (void)env; (void)c;
     if (!w || y < 0 || y > 255) return JNI_FALSE;
@@ -322,6 +326,7 @@ static jboolean JNICALL n_raining_at(JNIEnv *env, jclass c, jint dim, jboolean r
 
 /* [seed, world time, total time, raining, thundering, loaded] */
 static jlongArray JNICALL n_world_info(JNIEnv *env, jclass c, jint dim, jboolean remote) {
+    mods_gen_yield_point();
     World *w = world_of(dim, remote);
     /* {seed, time, total time, raining, thundering, valid, spawn x, y, z, game type, hardcore, rain time, thunder time,
      *  rain strength * 1000, thunder strength * 1000, terrain type (0 default 1 flat 2 largeBiomes 3 amplified
@@ -390,12 +395,8 @@ static jdoubleArray JNICALL n_world_border(JNIEnv *env, jclass c, jint dim, jboo
  *  [45] invisible, [46..48] last position, [49] noClip, [50] recently hit, [51] absorption, [52] the stuck arrows'
  *  timer, [53] the attacking player's id (-1). */
 #define ENTITY_FIELDS 54
-static jdoubleArray JNICALL n_entity(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id) {
-    Entity *e = entity_of(dim, remote, id);
-    jdouble v[ENTITY_FIELDS];
-    jdoubleArray a;
-    (void)c;
-    memset(v, 0, sizeof v);
+static void entity_fields(Entity *e, jdouble v[ENTITY_FIELDS]) {
+    memset(v, 0, sizeof(jdouble) * ENTITY_FIELDS);
     if (e) {
         v[0] = e->posX; v[1] = e->posY; v[2] = e->posZ;
         v[3] = e->motionX; v[4] = e->motionY; v[5] = e->motionZ;
@@ -420,9 +421,41 @@ static jdoubleArray JNICALL n_entity(JNIEnv *env, jclass c, jint dim, jboolean r
         v[52] = e->lv ? e->lv->arrow_hit_timer : 0;
         v[53] = e->lv && e->lv->attacking_player && !e->lv->attacking_player->isDead ? e->lv->attacking_player->id : -1;
     }
+}
+
+static jdoubleArray JNICALL n_entity(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id) {
+    jdouble v[ENTITY_FIELDS];
+    jdoubleArray a;
+    (void)c;
+    entity_fields(entity_of(dim, remote, id), v);
     a = (*env)->NewDoubleArray(env, ENTITY_FIELDS);
     if (a) (*env)->SetDoubleArrayRegion(env, a, 0, ENTITY_FIELDS, v);
     return a;
+}
+
+/* The same, into an array the view keeps (Entity.sc_pull: a pull is the commonest crossing there is, four for every
+ * tick of every sim, and the array it came back in was garbage straight away), and for a player its abilities after
+ * it, which Peers.player read with a second crossing every time a view was handed out: [54] 1 for a player, then
+ * Engine.abilities' eleven values as it gives them (floats). */
+#define ENTITY_FIELDS_X (ENTITY_FIELDS + 12)
+static void JNICALL n_entity_into(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jdoubleArray out) {
+    jdouble v[ENTITY_FIELDS_X];
+    Entity *e = entity_of(dim, remote, id);
+    Player *p = e && e->kind == ENT_PLAYER ? e->player : NULL;
+    jsize n;
+    (void)c;
+    if (!out) return;
+    n = (*env)->GetArrayLength(env, out);
+    entity_fields(e, v);
+    memset(v + ENTITY_FIELDS, 0, sizeof(jdouble) * (ENTITY_FIELDS_X - ENTITY_FIELDS));
+    if (p) {
+        jdouble *a = v + ENTITY_FIELDS + 1;
+        v[ENTITY_FIELDS] = 1;
+        a[0] = (jfloat)p->is_creative; a[1] = (jfloat)p->is_flying; a[2] = (jfloat)p->allow_flying;
+        a[3] = (jfloat)p->disable_damage; a[4] = (jfloat)p->allow_edit; a[5] = (jfloat)p->fly_speed; a[6] = (jfloat)p->walk_speed;
+        a[7] = (jfloat)p->xp_level; a[8] = (jfloat)p->xp; a[9] = (jfloat)p->xp_total; a[10] = (jfloat)p->game_type;
+    }
+    (*env)->SetDoubleArrayRegion(env, out, 0, n < ENTITY_FIELDS_X ? n : ENTITY_FIELDS_X, v);
 }
 
 static void JNICALL n_entity_move(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id, jdouble x, jdouble y,
@@ -546,14 +579,22 @@ static jboolean JNICALL n_ride(JNIEnv *env, jclass c, jint dim, jboolean remote,
 /* {the entity it rides (-1), then its passengers' ids} */
 static jintArray JNICALL n_riding(JNIEnv *env, jclass c, jint dim, jboolean remote, jint id) {
     Entity *e = entity_of(dim, remote, id);
-    jint v[5];
+    int count = e && e->passenger_count > 0 ? e->passenger_count : 0;
+    jint *v = xmalloc(sizeof *v * (size_t)(count + 1));   /* getPassengers has no limit, nor has this */
     int n = 1;
     (void)c;
     v[0] = e && e->riding ? e->riding->id : -1;
-    for (int i = 0; e && i < e->passenger_count && n < 5; i++) if (e->passengers[i]) v[n++] = e->passengers[i]->id;
+    for (int i = 0; i < count; i++) if (e->passengers[i]) v[n++] = e->passengers[i]->id;
     jintArray a = (*env)->NewIntArray(env, n);
     if (a) (*env)->SetIntArrayRegion(env, a, 0, n, v);
+    free(v);
     return a;
+}
+
+/* NativeBridge.ridingEpoch: entity.h's count of riding changes, which the Java side reads where it lies */
+static jobject JNICALL n_riding_epoch(JNIEnv *env, jclass c) {
+    (void)c;
+    return (*env)->NewDirectByteBuffer(env, (void *)&g_entity_riding_epoch, (jlong)sizeof g_entity_riding_epoch);
 }
 
 /* EntityRegistry.registerModEntity's tracking numbers for one of the mod's types */
@@ -835,8 +876,12 @@ static void JNICALL n_show_screen(JNIEnv *env, jclass c, jint handle, jboolean c
         s = net_gui_forge_screen(&g_game, handle);
     }
     if (s) {
+        int geom[4];
         g_forge_screen_event_posted = 1;      /* Minecraft.displayGuiScreen posted GuiOpenEvent already */
-        game_display_screen(&g_game, s);
+        /* a screen of the mod's own over the engine's container screen leaves that open behind it, as vanilla's
+         * displayGuiScreen does (JEI's recipes over a chest go back to it); one with a window of its own replaces it */
+        if (container) game_display_screen(&g_game, s);
+        else game_display_screen_over(&g_game, s, g_game.screen && net_gui_vanilla_container(g_game.screen, geom));
         g_forge_screen_event_posted = 0;
     }
 }
@@ -928,7 +973,80 @@ static jboolean JNICALL n_on_server_thread(JNIEnv *env, jclass c) {
 /* ------------------------------------------------------------------ the table */
 
 #define NM(n, s, f) {(char *)(n), (char *)(s), (void *)(void (*)(void))(f)}
+/* mods.c g_mods_gen_yield_ok_hook (A MOD'S WORLDGEN, LET INTO): may the calling thread's Java stop where it is,
+ * inside a native, while the client's thread runs Java? The danger is a lock the stopped thread holds that the client's
+ * code then asks for: the client would wait for this thread, which waits for the bus lock the client holds. The layer's
+ * own locks are the monitors of its classes (Peers, Tiles, Net, ...), taken by the client's calls all the time; a
+ * class's static initialiser is the same kind of lock; and the class loaders hold theirs while they load. So the Java
+ * stack is read (JVMTI, which the layer asks for nothing else) and the answer is no when any frame is in a static
+ * initialiser, in a class loader, or in one of the layer's classes other than the path a worldgen call reaches a
+ * block by (Worldgen and its terrain events, Bridge, NativeBridge, Engine, EngineSection: no lock and no shared
+ * scratch among them). A mod's own worldgen code is not looked into
+ * (JVMTI tells which monitors a thread owns only to an agent loaded with the JVM, not to an environment asked for
+ * afterwards): a mod that took a Java lock of its own around a block read in its worldgen, and took the same lock in
+ * its client code, would hang here. None of the mods measured does - Twilight Forest and IndustrialCraft have no
+ * Java lock at all, Underground Biomes one, around a list of its own with no block read inside - and SC_GEN_YIELD=0
+ * turns the yield off. Asked only when a client thread is waiting for the bus lock (a few hundred times a second at
+ * most); without JVMTI there is no yield. */
+static jvmtiEnv *g_jvmti;
+
+static int frame_may_stop(jmethodID m) {
+    char *name = NULL, *sig = NULL;
+    jclass k = NULL;
+    int ok = 0;
+    if ((*g_jvmti)->GetMethodName(g_jvmti, m, &name, NULL, NULL) != JVMTI_ERROR_NONE) return 0;
+    if ((*g_jvmti)->GetMethodDeclaringClass(g_jvmti, m, &k) == JVMTI_ERROR_NONE && k &&
+        (*g_jvmti)->GetClassSignature(g_jvmti, k, &sig, NULL) == JVMTI_ERROR_NONE && sig) {
+        ok = strcmp(name, "<clinit>") != 0 && !strstr(sig, "ClassLoader;");
+        if (ok && !strncmp(sig, "Lslopcraft/", 11))
+            ok = !strcmp(sig, "Lslopcraft/forge/NativeBridge;") || !strcmp(sig, "Lslopcraft/forge/Bridge;") ||
+                 !strcmp(sig, "Lslopcraft/forge/Engine;") || !strcmp(sig, "Lslopcraft/forge/EngineSection;") ||
+                 !strcmp(sig, "Lslopcraft/forge/Worldgen;") || !strncmp(sig, "Lslopcraft/forge/Worldgen$", 26) ||
+                 !strcmp(sig, "Lslopcraft/forge/TerrainEvents;") || !strncmp(sig, "Lslopcraft/forge/TerrainEvents$", 31);
+    }
+    if (sig) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)sig);
+    if (name) (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)name);
+    if (k) {
+        JNIEnv *env = fj_get_env();
+        if (env) (*env)->DeleteLocalRef(env, k);
+    }
+    return ok;
+}
+
+static int gen_yield_ok(void) {
+    jvmtiFrameInfo frames[256];
+    jint count = 0;
+    if (!g_jvmti) return 0;
+    if ((*g_jvmti)->GetStackTrace(g_jvmti, NULL, 0, 256, frames, &count) != JVMTI_ERROR_NONE || count >= 256) return 0;
+    for (jint i = 0; i < count; i++) if (!frame_may_stop(frames[i].method)) return 0;
+    return 1;
+}
+
+static void gen_yield_install(void) {
+    const char *off = getenv("SC_GEN_YIELD");
+    if (g_jvmti || !fj_vm || (off && !strcmp(off, "0"))) return;
+    if ((*fj_vm)->GetEnv(fj_vm, (void **)&g_jvmti, JVMTI_VERSION_1_0) != JNI_OK || !g_jvmti) {
+        g_jvmti = NULL;
+        log_info("forge: no JVMTI; a mod's worldgen holds the bus lock to its end");
+        return;
+    }
+    g_mods_gen_yield_ok_hook = gen_yield_ok;
+}
+
+/* r4: a structure template's compound (Template.writeToNBT) through the save's registry numbering - to the engine's
+ * as TemplateManager reads one, back to the world's as it writes one (slopcraft.forge.SCTemplateManager) */
+static jbyteArray JNICALL n_regids_template(JNIEnv *env, jclass c, jbyteArray nbt, jboolean to_world) {
+    (void)c;
+    Nbt *root = nbt ? fj_nbt_from_java(env, nbt) : NULL;
+    if (!root) return nbt;
+    world_regids_template_translate(world_of(0, 0), root, to_world == JNI_TRUE);
+    jbyteArray out = fj_nbt_to_java(env, root);
+    nbt_free(root);
+    return out;
+}
+
 static const JNINativeMethod g_bridge_natives[] = {
+    NM("regidsTemplate", "([BZ)[B", n_regids_template),
     NM("addBlock", "(Ljava/lang/String;Ljava/lang/String;IFFILjava/lang/String;Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;II)Z", n_add_block),
     NM("blockExtra", "(ILjava/lang/String;Ljava/lang/String;[II)V", n_block_extra),
     NM("addItem", "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;ILjava/lang/String;IZ)Z", n_add_item),
@@ -947,6 +1065,7 @@ static const JNINativeMethod g_bridge_natives[] = {
     NM("worldInfo", "(IZ)[J", n_world_info),
     NM("worldBorder", "(IZ)[D", n_world_border),
     NM("entity", "(IZI)[D", n_entity),
+    NM("entityInto", "(IZI[D)V", n_entity_into),
     NM("entityMove", "(IZIDDDDDD)V", n_entity_move),
     NM("spawnMod", "(IILjava/lang/String;DDDFFDDD)I", n_spawn_mod),
     NM("move", "(IZIIDDD)[D", n_move),
@@ -959,6 +1078,7 @@ static const JNINativeMethod g_bridge_natives[] = {
     NM("entityFlags", "(Ljava/lang/String;Ljava/lang/String;ZZZ)V", n_entity_flags),
     NM("entityOverrides", "(Ljava/lang/String;Ljava/lang/String;I)V", n_entity_overrides),
     NM("riding", "(IZI)[I", n_riding),
+    NM("ridingEpoch", "()Ljava/nio/ByteBuffer;", n_riding_epoch),
     NM("entityAttack", "(IZILjava/lang/String;F)Z", n_entity_attack),
     NM("entityKill", "(IZI)V", n_entity_kill),
     NM("changeDimension", "(IIIZ)I", n_change_dimension),
@@ -1356,6 +1476,13 @@ static void c_open(Game *g, int window, const char *mod, int gui, int x, int y, 
             free(slots);
         } else if (!v[1]) {
             s = net_gui_forge_screen(g, v[0]);
+        } else if (v[1] == 2) {
+            /* vanilla's GuiCrafting over the mod's ContainerWorkbench: the engine's crafting table screen of the
+             * window, as SPacketOpenWindow's "minecraft:crafting_table" opens it [fgmisc] */
+            (*env)->ReleaseIntArrayElements(env, a, v, JNI_ABORT);
+            (*env)->DeleteLocalRef(env, a);
+            net_client_open_window(g, window, "minecraft:crafting_table", i18n("container.crafting"), 0, 0);
+            return;
         }
     }
     if (v) (*env)->ReleaseIntArrayElements(env, a, v, JNI_ABORT);
@@ -1408,8 +1535,9 @@ static void gui_replay_begin(void) {
     g_gr.depth = g_gr.pdepth = g_gr.tdepth = g_gr.moved = g_gr.blendset = 0;
     g_gr.tex = 1;
     g_gr.mode = GL_MODELVIEW;
-    /* the state a drawing may change (depth, alpha, blend, colour mask, the capabilities), back at its end */
-    glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT);
+    /* the state a drawing may change (depth, alpha, blend, colour mask, the capabilities, the fog), back at its end */
+    glPushAttrib(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_FOG_BIT);
+    mods_draw_gui_begin();   /* r4: the texture units past 0 and the light map (mods_draw.c) */
     glGetFloatv(GL_MODELVIEW_MATRIX, g_gr.base);
     glGetFloatv(GL_PROJECTION_MATRIX, g_gr.proj);
     glGetFloatv(GL_TEXTURE_MATRIX, g_gr.texm);
@@ -1457,20 +1585,13 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
     glEnable(GL_TEXTURE_2D);
     for (jsize i = 0; op && i < n;) {
         switch (op[i]) {
-        case 1: {                                                   /* BIND loc */
-            char path[256];
-            const char *loc = STR(op[i + 1]);
-            /* the block atlas (TextureMap's GL id, locationBlocksTexture): an item or block sprite drawn on a screen */
-            if (!strcmp(loc, "minecraft:textures/atlas/blocks.png") || !strcmp(loc, "textures/atlas/blocks.png"))
-                glBindTexture(GL_TEXTURE_2D, g_block_atlas.gl_texture);
-            else {
-                texture_path(loc, path, sizeof path);
-                tex_bind(path);
-            }
+        case 1:                                                     /* BIND loc */
+            /* the block atlas (an item or block sprite drawn on a screen), a resource, a mod's own texture - a
+             * framebuffer's it draws into and then onto the screen - or the frame's pixels (mods_texture_bind) */
+            mods_texture_bind(STR(op[i + 1]));
             i += 2;
             break;
-        }
-        case 2: glColor4f(fbits(op[i + 1]), fbits(op[i + 2]), fbits(op[i + 3]), fbits(op[i + 4])); i += 5; break;
+        case 2: mods_draw_gui_color(fbits(op[i + 1]), fbits(op[i + 2]), fbits(op[i + 3]), fbits(op[i + 4])); i += 5; break;
         case 3:                                                     /* BLIT x y u v uw vh w h tw th */
             gui_draw_tex_scaled(op[i + 1], op[i + 2], fbits(op[i + 3]), fbits(op[i + 4]), op[i + 7], op[i + 8],
                                 op[i + 5], op[i + 6], fbits(op[i + 9]), fbits(op[i + 10]));
@@ -1533,7 +1654,9 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
             break;
         case 21: {                                                  /* CAPABILITY cap on: depth test, alpha test, culling */
             GLenum cap = (GLenum)op[i + 1];
-            if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_CULL_FACE) {
+            /* r4: the fog, and texturing on a unit past 0 (unit 0's is the TEXTURE switch) */
+            if (cap == GL_DEPTH_TEST || cap == GL_ALPHA_TEST || cap == GL_CULL_FACE || cap == GL_FOG ||
+                (cap == GL_TEXTURE_2D && mods_draw_gui_unit_now() != 0)) {
                 if (op[i + 2]) glEnable(cap);
                 else glDisable(cap);
             }
@@ -1545,30 +1668,59 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
         case 24: glColorMask((op[i + 1] & 1) != 0, (op[i + 1] & 2) != 0, (op[i + 1] & 4) != 0, (op[i + 1] & 8) != 0); i += 2; break;
         case 25: {                                                  /* CLEAR: the depth and stencil buffers, never the frame */
             GLbitfield mask = (GLbitfield)op[i + 1] & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            /* ... but all of a framebuffer of a mod's own, which it clears before drawing into it (Framebuffer.
+             * framebufferClear on a minimap's) */
+            if (op[i + 1] & GL_COLOR_BUFFER_BIT) {
+                GLint fb = 0;
+                glGetIntegerv(0x8CA6, &fb);                         /* GL_FRAMEBUFFER_BINDING: 0 without framebuffers */
+                if ((unsigned)fb != mods_frame_framebuffer()) mask |= GL_COLOR_BUFFER_BIT;
+            }
             if (mask) glClear(mask);
             i += 2;
             break;
         }
         case 26: glAlphaFunc((GLenum)op[i + 1], fbits(op[i + 2])); i += 3; break;
         case 27: glBlendFunc((GLenum)op[i + 1], (GLenum)op[i + 2]); g_gr.blendset = 1; i += 3; break;
+        case 29:                                                    /* CALL_GL_LIST id: a mod's own GL, compiled */
+            if (g_mods_draw_raw_hook) g_mods_draw_raw_hook();
+            if (op[i + 1] > 0) glCallList((GLuint)op[i + 1]);
+            glEnable(GL_TEXTURE_2D);
+            i += 2;
+            break;
+        case 30: mods_draw_std_lighting(op[i + 1]); i += 2; break; /* STD_LIGHTING kind (RenderHelper) */
+        case 28: {                                                  /* BLEND_FUNC_SEPARATE src dst srcA dstA */
+            typedef void (APIENTRY *SepFn)(GLenum, GLenum, GLenum, GLenum);
+            static SepFn sep;
+            static int looked;
+            if (!looked) {
+                looked = 1;
+                sep = (SepFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparate");
+                if (!sep) sep = (SepFn)(uintptr_t)plat_gl_proc("glBlendFuncSeparateEXT");
+            }
+            if (sep) sep((GLenum)op[i + 1], (GLenum)op[i + 2], (GLenum)op[i + 3], (GLenum)op[i + 4]);
+            else glBlendFunc((GLenum)op[i + 1], (GLenum)op[i + 2]);
+            g_gr.blendset = 1;
+            i += 5;
+            break;
+        }
         case 13: {                                                  /* VERTICES mode fmt count floats... (Tessellator) */
             static const GLenum MODES[8] = {GL_POINTS, GL_LINES, GL_LINE_LOOP, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP,
                                             GL_TRIANGLE_FAN, GL_QUADS};
             int mode = op[i + 1] & 7, fmt = op[i + 2], cnt = op[i + 3];
             int per = mods_draw_vertex_floats(fmt);
-            const jint *d = op + i + 4;
             if (i + 4 + (jsize)cnt * per > n) { i = n; break; }
+            /* r4: as the world replay draws a batch - the light map coordinates a vertex carries on unit 1 when the
+             * light map is on, a model's normals lit on a screen - from the floats as they were recorded */
+            static float *fv;
+            static size_t fv_cap;
+            size_t nf = (size_t)cnt * (size_t)per;
+            if (nf > fv_cap) { fv_cap = nf; fv = xrealloc(fv, sizeof(float) * fv_cap); }
+            memcpy(fv, op + i + 4, sizeof(float) * nf);
             if (!tex) glDisable(GL_TEXTURE_2D);
-            glBegin(MODES[mode]);
-            for (int v = 0; v < cnt; v++, d += per) {
-                int k = 3;
-                if (fmt & MOD_VF_TEX) { glTexCoord2f(fbits(d[k]), fbits(d[k + 1])); k += 2; }
-                if (fmt & MOD_VF_COLOR) { glColor4f(fbits(d[k]), fbits(d[k + 1]), fbits(d[k + 2]), fbits(d[k + 3])); k += 4; }
-                glVertex3f(fbits(d[0]), fbits(d[1]), fbits(d[2]));
-            }
-            glEnd();
+            mods_draw_gui_vertices(MODES[mode], fmt, fv, cnt);
             glEnable(GL_TEXTURE_2D);      /* the engine's own drawing (text, items, blits) keeps it on */
-            glColor4f(1, 1, 1, 1);
+            /* the colour stays as the vertices left it, or as it was: a mod that set it once draws the next batch in
+             * it too (WorldVertexBufferUploader leaves GL's colour to the arrays) */
             i += 4 + cnt * per;
             break;
         }
@@ -1595,6 +1747,27 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
             i += 4;
             break;
         }
+        /* r4: the texture unit, the light map, a unit's coordinates, the fog */
+        case 31: mods_draw_gui_unit(op[i + 1] - 0x84C0); i += 2; break;          /* ACTIVE_TEXTURE GL_TEXTURE0 + n */
+        case 32: mods_draw_gui_lightmap(op[i + 1] != 0); i += 2; break;          /* LIGHTMAP on */
+        case 33: mods_draw_gui_multi_tex_coord(op[i + 1] - 0x84C0, fbits(op[i + 2]), fbits(op[i + 3])); i += 4; break;
+        case 34: {                                                  /* FOG mode start end density (0 / negative: unchanged) */
+            float start = fbits(op[i + 2]), end = fbits(op[i + 3]), density = fbits(op[i + 4]);
+            if (op[i + 1]) glFogi(GL_FOG_MODE, op[i + 1]);
+            if (start >= 0.0f) glFogf(GL_FOG_START, start);
+            if (end >= 0.0f) glFogf(GL_FOG_END, end);
+            if (density >= 0.0f) glFogf(GL_FOG_DENSITY, density);
+            i += 5;
+            break;
+        }
+        case 35: glFogi((GLenum)op[i + 1], op[i + 2]); i += 3; break;           /* FOGI pname param */
+        case 36: glFogf((GLenum)op[i + 1], fbits(op[i + 2])); i += 3; break;    /* FOGF pname f */
+        case 37: {                                                  /* FOGV pname f4 (the fog colour) */
+            GLfloat v[4] = {fbits(op[i + 2]), fbits(op[i + 3]), fbits(op[i + 4]), fbits(op[i + 5])};
+            glFogfv((GLenum)op[i + 1], v);
+            i += 6;
+            break;
+        }
         case 17: {                                                  /* MULT 16 floats */
             GLfloat m[16];
             for (int k = 0; k < 16; k++) m[k] = fbits(op[i + 1 + k]);
@@ -1608,6 +1781,10 @@ void forge_gui_replay_chunk(JNIEnv *env, jobjectArray res, int strings_at) {
 #undef STR
     g_gr.depth = depth;
     g_gr.tex = tex;
+    /* the texture switch as GL state where the piece ends: a mod's own GL call comes next (client arrays it draws
+     * itself, untextured where it turned texturing off) */
+    if (tex) glEnable(GL_TEXTURE_2D);
+    else glDisable(GL_TEXTURE_2D);
     if (op) (*env)->ReleaseIntArrayElements(env, ja, op, JNI_ABORT);
     for (jsize i = 0; i < ns; i++) free(strs[i]);
     free(strs);
@@ -1632,6 +1809,7 @@ void forge_gui_replay_end(void) {
         glLoadMatrixf(g_gr.texm);
         glMatrixMode(GL_MODELVIEW);
         glLoadMatrixf(g_gr.base);
+        mods_draw_gui_end();     /* r4: the units' texture matrices and texturing, the light map off */
         glPopAttrib();
         glColor4f(1, 1, 1, 1);
         g_gr.active = 0;
@@ -1952,8 +2130,179 @@ static void it_use_event(Entity *player, int hand, int op, int count) {
     mods_unlock();
 }
 
+/* A mod item worn: where it goes, whether an armour slot takes it, the modifiers it gives, how it is drawn, and an
+ * ISpecialArmor's share of a hit (Items.equipSlot, validArmor, attributes, armorTexture, applyArmor). */
+static jmethodID m_it_equip, m_it_valid_armor, m_it_attrs, m_it_armor_tex, m_it_apply_armor;
+
+static int it_equip_slot(const ItemStack *s, int *slot, int *flags) {
+    JNIEnv *env = fj_get_env();
+    jint r;
+    if (!env || !g_items || !m_it_equip) return 0;
+    mods_lock_forge();
+    jbyteArray b = stack_bytes(env, s);
+    r = (*env)->CallStaticIntMethod(env, g_items, m_it_equip, b);
+    (*env)->DeleteLocalRef(env, b);
+    mods_unlock();
+    if (fj_check(env, "Items.equipSlot") || r < 0) return 0;
+    *slot = r & 0xFF;
+    *flags = (r >> 8) & 0xFF;
+    return 1;
+}
+
+static int it_valid_armor(const ItemStack *s, int slot, Entity *e, int *ok) {
+    JNIEnv *env = fj_get_env();
+    jint r;
+    if (!env || !g_items || !m_it_valid_armor) return 0;
+    mods_lock_forge();
+    jbyteArray b = stack_bytes(env, s);
+    r = (*env)->CallStaticIntMethod(env, g_items, m_it_valid_armor, b, slot, e ? e->id : -1,
+                                    e && e->world ? e->world->dimension : 0,
+                                    e && e->world && e->world->is_remote ? JNI_TRUE : JNI_FALSE);
+    (*env)->DeleteLocalRef(env, b);
+    mods_unlock();
+    if (fj_check(env, "Items.validArmor") || r < 0) return 0;
+    *ok = r;
+    return 1;
+}
+
+static int it_attributes(const ItemStack *s, int slot, ItemAttrMod *out, int max) {
+    JNIEnv *env = fj_get_env();
+    jobjectArray r;
+    int n = 0;
+    if (!env || !g_items || !m_it_attrs) return -1;
+    mods_lock_forge();
+    jbyteArray b = stack_bytes(env, s);
+    r = (jobjectArray)(*env)->CallStaticObjectMethod(env, g_items, m_it_attrs, b, slot);
+    (*env)->DeleteLocalRef(env, b);
+    if (fj_check(env, "Items.attributes") || !r) { mods_unlock(); return -1; }
+    jsize k = (*env)->GetArrayLength(env, r);
+    for (jsize i = 0; i < k && n < max; i++) {
+        /* "name|uuidMost|uuidLeast|amount|operation" */
+        char line[160], *p, *q;
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, r, i);
+        if (!js) continue;
+        jcopy(env, js, line, sizeof line);
+        (*env)->DeleteLocalRef(env, js);
+        if (!(p = strchr(line, '|'))) continue;
+        *p++ = 0;
+        ItemAttrMod *m = &out[n];
+        snprintf(m->attr, sizeof m->attr, "%s", line);
+        m->most = strtoll(p, &q, 10);
+        if (*q != '|') continue;
+        m->least = strtoll(q + 1, &q, 10);
+        if (*q != '|') continue;
+        m->amount = strtod(q + 1, &q);
+        if (*q != '|') continue;
+        m->op = (int)strtol(q + 1, NULL, 10);
+        m->is_default = 1;
+        n++;
+    }
+    (*env)->DeleteLocalRef(env, r);
+    mods_unlock();
+    return n;
+}
+
+/* drawn every frame for every piece worn: the answer is kept per stack (item, damage, tag), slot and layer */
+#define ARMOR_TEX_CACHE 16
+typedef struct { int id, damage, slot, overlay, ok, rgb, flags; uint64_t tag; char path[160]; } ArmorTexEntry;
+static __thread ArmorTexEntry t_armor_tex[ARMOR_TEX_CACHE];
+static __thread int t_armor_tex_next;
+
+static int it_armor_texture(Entity *e, const ItemStack *s, int slot, int overlay, char *path, int len, int *rgb, int *flags) {
+    JNIEnv *env = fj_get_env();
+    uint64_t tag = s->tag ? nbt_content_hash(s->tag) : 0;
+    for (int i = 0; i < ARMOR_TEX_CACHE; i++) {
+        const ArmorTexEntry *c = &t_armor_tex[i];
+        if (c->id && c->id == s->id && c->damage == s->damage && c->slot == slot && c->overlay == overlay && c->tag == tag) {
+            snprintf(path, (size_t)len, "%s", c->path);
+            *rgb = c->rgb;
+            *flags = c->flags;
+            return c->ok;
+        }
+    }
+    if (!env || !g_items || !m_it_armor_tex) return 0;
+    ArmorTexEntry *c = &t_armor_tex[t_armor_tex_next];
+    t_armor_tex_next = (t_armor_tex_next + 1) % ARMOR_TEX_CACHE;
+    memset(c, 0, sizeof *c);
+    c->id = s->id; c->damage = s->damage; c->slot = slot; c->overlay = overlay; c->tag = tag; c->rgb = -1;
+    mods_lock_forge();
+    jbyteArray b = stack_bytes(env, s);
+    jstring r = (jstring)(*env)->CallStaticObjectMethod(env, g_items, m_it_armor_tex, b, slot, overlay ? JNI_TRUE : JNI_FALSE,
+                                                        e ? e->id : -1, e && e->world ? e->world->dimension : 0);
+    (*env)->DeleteLocalRef(env, b);
+    if (!fj_check(env, "Items.armorTexture") && r) {
+        /* "loc|rgb|flags" */
+        char line[300], *p;
+        jcopy(env, r, line, sizeof line);
+        if ((p = strchr(line, '|'))) {
+            *p++ = 0;
+            texture_path(line, c->path, sizeof c->path);
+            c->rgb = (int)strtol(p, &p, 10);
+            if (*p == '|') c->flags = (int)strtol(p + 1, NULL, 10);
+            c->ok = 1;
+        }
+    }
+    if (r) (*env)->DeleteLocalRef(env, r);
+    mods_unlock();
+    snprintf(path, (size_t)len, "%s", c->path);
+    *rgb = c->rgb;
+    *flags = c->flags;
+    return c->ok;
+}
+
+static int it_apply_armor(Entity *e, const char *damage_type, Entity *immediate, Entity *source, int flags, float damage,
+                          float *out) {
+    JNIEnv *env = fj_get_env();
+    jfloat r;
+    if (!env || !g_items || !m_it_apply_armor || !e || !e->world) return 0;
+    mods_lock_forge();
+    jstring t = fj_str(env, damage_type ? damage_type : "generic");
+    r = (*env)->CallStaticFloatMethod(env, g_items, m_it_apply_armor, e->id, e->world->dimension,
+                                      e->world->is_remote ? JNI_TRUE : JNI_FALSE, t, immediate ? immediate->id : -1,
+                                      source ? source->id : -1, flags, damage);
+    (*env)->DeleteLocalRef(env, t);
+    mods_unlock();
+    if (fj_check(env, "Items.applyArmor") || r != r) return 0;
+    *out = r;
+    return 1;
+}
+
+static jmethodID m_it_repairable;
+
+static int it_repairable(const ItemStack *tool, const ItemStack *material, int *ok) {
+    JNIEnv *env = fj_get_env();
+    jint r;
+    if (!env || !g_items || !m_it_repairable) return 0;
+    mods_lock_forge();
+    jbyteArray a = stack_bytes(env, tool), b = stack_bytes(env, material);
+    r = (*env)->CallStaticIntMethod(env, g_items, m_it_repairable, a, b);
+    (*env)->DeleteLocalRef(env, a);
+    (*env)->DeleteLocalRef(env, b);
+    mods_unlock();
+    if (fj_check(env, "Items.repairable") || r < 0) return 0;
+    *ok = r;
+    return 1;
+}
+
+/* [fgmisc] Item.getEntityLifespan(stack, world), for the engine's EntityItem constructor */
+static jmethodID m_it_lifespan;
+static int it_lifespan(const ItemStack *s, World *w, int *out) {
+    JNIEnv *env = fj_get_env();
+    jint r;
+    if (!env || !g_items || !m_it_lifespan) return 0;
+    mods_lock_forge();
+    jbyteArray a = stack_bytes(env, s);
+    r = (*env)->CallStaticIntMethod(env, g_items, m_it_lifespan, a, w ? w->dimension : 0);
+    (*env)->DeleteLocalRef(env, a);
+    mods_unlock();
+    if (fj_check(env, "Items.entityLifespan") || r < 0) return 0;
+    *out = r;
+    return 1;
+}
+
 static const ItemModHooks g_forge_item_hooks = {
     it_name, it_info, it_bar, it_speed, it_harvest, it_limit, it_use_first, it_use_info, it_use_event,
+    it_equip_slot, it_valid_armor, it_attributes, it_armor_texture, it_apply_armor, it_repairable, it_lifespan,
 };
 
 /* ------------------------------------------------------------------ Forge's recipe book (crafting.h CraftingModHooks)
@@ -2065,6 +2414,13 @@ static void install_items(JNIEnv *env) {
     SM(m_it_use_first, "useFirst", "(IIIZIIIIIFFF)I");
     SM(m_it_use_info, "useInfo", "([B)I");
     SM(m_it_use_event, "useEvent", "(IIZIII)V");
+    SM(m_it_equip, "equipSlot", "([B)I");
+    SM(m_it_valid_armor, "validArmor", "([BIIIZ)I");
+    SM(m_it_attrs, "attributes", "([BI)[Ljava/lang/String;");
+    SM(m_it_armor_tex, "armorTexture", "([BIZII)Ljava/lang/String;");
+    SM(m_it_apply_armor, "applyArmor", "(IIZLjava/lang/String;IIIF)F");
+    SM(m_it_repairable, "repairable", "([B[B)I");
+    SM(m_it_lifespan, "entityLifespan", "([BI)I");   /* [fgmisc] */
 #undef SM
     g_item_mod_hooks = &g_forge_item_hooks;
 }
@@ -2079,6 +2435,7 @@ int forge_bridge_install(JNIEnv *env) {
         return 0;
     }
     (*env)->DeleteLocalRef(env, nb);
+    gen_yield_install();
     br = (*env)->FindClass(env, "slopcraft/forge/Bridge");
     if (!br) { fj_check(env, "finding slopcraft.forge.Bridge"); return 0; }
     g_bridge = (jclass)(*env)->NewGlobalRef(env, br);
@@ -2090,11 +2447,11 @@ int forge_bridge_install(JNIEnv *env) {
     if (!m_item_use || !m_block_drop || !m_entity_created || !m_entity_tick) { fj_check(env, "Bridge methods"); return 0; }
     m_entity_interact = (*env)->GetStaticMethodID(env, g_bridge, "entityInteract", "(IIIII)Z");
     m_entity_attacked = (*env)->GetStaticMethodID(env, g_bridge, "entityAttacked", "(IIIIF)Z");
-    if (m_entity_interact && m_entity_attacked) { g_mods_entity_interact_hook = entity_interact; g_mods_entity_attack_hook = entity_attacked; }
+    if (m_entity_interact && m_entity_attacked) { g_forge_entity_interact_hook = entity_interact; g_mods_entity_attack_hook = entity_attacked; }
     else fj_check(env, "Bridge.entityInteract");
     m_entity_damaged = (*env)->GetStaticMethodID(env, g_bridge, "entityDamaged", "(IIIZLjava/lang/String;IIIF)Z");
     m_entity_fall = (*env)->GetStaticMethodID(env, g_bridge, "entityFall", "(IIIZDZ)F");
-    if (m_entity_damaged && m_entity_fall) { g_mods_entity_attack_from_hook = entity_attack_from_java; g_mods_entity_fall_hook = entity_fall_java; }
+    if (m_entity_damaged && m_entity_fall) { g_forge_entity_attack_from_hook = entity_attack_from_java; g_mods_entity_fall_hook = entity_fall_java; }
     else fj_check(env, "Bridge.entityDamaged");
     m_entity_tracked = (*env)->GetStaticMethodID(env, g_bridge, "entityTracked", "(IIIIZ)V");
     if (m_entity_tracked) g_sv_track_changed_hook = entity_tracked;
@@ -2119,7 +2476,7 @@ int forge_bridge_install(JNIEnv *env) {
         fj_check(env, "Bridge.blockHarvest");   /* an older jar: the engine's own drops */
     }
     g_forge_entity_created_hook = entity_created;
-    g_mods_entity_tick_hook = entity_tick;
+    g_forge_entity_tick_hook = entity_tick;
     forge_ext_install(env);
     forge_sim_install(env);
     install_items(env);

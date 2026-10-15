@@ -1,7 +1,10 @@
 /* org.lwjgl.input.Keyboard - the Forge layer's stand-in for LWJGL 2's, written by java/tools/gen_lwjgl_input.py
  * (do not edit by hand). The engine owns the window and the keyboard: the keys held are the engine's (its key codes
- * are LWJGL's), and the event is the one slopcraft.forge.Guis is handing a mod's screen (sc_event). There is no
- * queue of its own to read: next() is always false, as the engine delivers every key itself. */
+ * are LWJGL's). The event queue is filled as LWJGL fills it: the frame's key events arrive together (sc_push, the
+ * engine's Display.update: src/forge/forge_fml.inc), a key's character joins its key event (sc_char), repeats only
+ * while enableRepeatEvents is on; the engine then takes each in turn as it handles it (sc_take: Minecraft's
+ * while (Keyboard.next())), which makes it the current event, and a mod's own next() takes the next one before the
+ * engine does, as under LWJGL. slopcraft.forge.Guis also sets the event it hands a screen (sc_event). [fgmisc] */
 package org.lwjgl.input;
 
 public class Keyboard {
@@ -283,15 +286,72 @@ public class Keyboard {
 
     private static char eventChar;
     private static int eventKey;
-    private static boolean eventState, repeat = true;
+    private static boolean eventState, eventRepeat, repeat;
     private static long eventNanos;
+
+    /* the queue: LWJGL's keyboard buffer holds BUFFER_SIZE events; each has the engine's number for it */
+    private static final int BUFFER_SIZE = 50;
+    private static final int[] qKey = new int[BUFFER_SIZE], qSeq = new int[BUFFER_SIZE];
+    private static final char[] qChar = new char[BUFFER_SIZE];
+    private static final boolean[] qState = new boolean[BUFFER_SIZE], qRepeat = new boolean[BUFFER_SIZE];
+    private static final long[] qNanos = new long[BUFFER_SIZE];
+    private static int qHead, qCount;
+    private static boolean lastOpen;   /* the last event queued is a key press still without its character */
 
     /** slopcraft.forge.Guis: the key event a mod's screen is being handed */
     public static void sc_event(char c, int key, boolean down) {
         eventChar = c;
         eventKey = key;
         eventState = down;
+        eventRepeat = false;
         eventNanos = System.nanoTime();
+    }
+
+    /** the engine: a key event arrived (seq: its number among the frame's events); false when it is not queued (a
+     *  repeat while repeat events are off, or a full buffer, which LWJGL drops too) */
+    public static synchronized boolean sc_push(int seq, int key, boolean down, boolean rep) {
+        lastOpen = false;
+        if (rep && !repeat) return false;
+        if (qCount == BUFFER_SIZE) return false;
+        int i = (qHead + qCount++) % BUFFER_SIZE;
+        qKey[i] = key; qChar[i] = 0; qState[i] = down; qRepeat[i] = rep; qNanos[i] = System.nanoTime(); qSeq[i] = seq;
+        lastOpen = down;
+        return true;
+    }
+
+    /** the engine: a character typed - LWJGL's event carries a key and its character together, so it joins the key
+     *  press just queued (true: it is read with that one), or is an event of its own (KEY_NONE) */
+    public static synchronized boolean sc_char(int seq, char c) {
+        if (lastOpen && qCount > 0) {
+            qChar[(qHead + qCount - 1) % BUFFER_SIZE] = c;
+            lastOpen = false;
+            return true;
+        }
+        if (qCount == BUFFER_SIZE) return false;
+        int i = (qHead + qCount++) % BUFFER_SIZE;
+        qKey[i] = KEY_NONE; qChar[i] = c; qState[i] = true; qRepeat[i] = false; qNanos[i] = System.nanoTime(); qSeq[i] = seq;
+        return false;
+    }
+
+    private static void pop() {
+        eventKey = qKey[qHead]; eventChar = qChar[qHead]; eventState = qState[qHead]; eventRepeat = qRepeat[qHead];
+        eventNanos = qNanos[qHead];
+        qHead = (qHead + 1) % BUFFER_SIZE;
+        qCount--;
+    }
+
+    /** the engine handles its event seq: what is still queued up to it is read in turn (Minecraft's loop reads every
+     *  event), so the last read is the current event; false when a mod's own next() read seq already */
+    public static synchronized boolean sc_take(int seq) {
+        boolean found = false;
+        while (qCount > 0 && qSeq[qHead] <= seq) { found |= qSeq[qHead] == seq; pop(); }
+        return found;
+    }
+
+    /** the engine: whether its event seq is still queued, unread by a mod */
+    public static synchronized boolean sc_queued(int seq) {
+        for (int k = 0; k < qCount; k++) if (qSeq[(qHead + k) % BUFFER_SIZE] == seq) return true;
+        return false;
     }
 
     public static void create() throws org.lwjgl.LWJGLException {}
@@ -301,8 +361,12 @@ public class Keyboard {
     public static boolean isKeyDown(int key) { return key > 0 && key < KEYBOARD_SIZE && slopcraft.forge.NativeBridge.keyDown(key); }
     public static synchronized String getKeyName(int key) { return key >= 0 && key < KEYBOARD_SIZE ? NAMES[key] : null; }
     public static synchronized int getKeyIndex(String name) { Integer k = INDEX.get(name); return k == null ? KEY_NONE : k; }
-    public static int getNumKeyboardEvents() { return 0; }
-    public static boolean next() { return false; }
+    public static synchronized int getNumKeyboardEvents() { return qCount; }
+    public static synchronized boolean next() {
+        if (qCount == 0) return false;
+        pop();
+        return true;
+    }
     public static void enableRepeatEvents(boolean enable) { repeat = enable; }
     public static boolean areRepeatEventsEnabled() { return repeat; }
     public static int getKeyCount() { return 133; }
@@ -310,5 +374,5 @@ public class Keyboard {
     public static int getEventKey() { return eventKey; }
     public static boolean getEventKeyState() { return eventState; }
     public static long getEventNanoseconds() { return eventNanos; }
-    public static boolean isRepeatEvent() { return false; }
+    public static boolean isRepeatEvent() { return eventRepeat; }
 }

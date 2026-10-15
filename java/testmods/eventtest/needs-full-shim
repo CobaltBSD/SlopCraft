@@ -1,0 +1,2 @@
+This mod listens to Forge's game events (living, player, block, chunk), so it needs the full shim, which has the
+vanilla and Forge classes (make -C java full full-mods). The loader-only testmods target skips it.

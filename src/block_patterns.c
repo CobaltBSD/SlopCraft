@@ -36,7 +36,13 @@ static void translate(const PatternMatch *m, int palm, int thumb, int finger, in
     for (int i = 0; i < 3; i++) out[i] = base[i] + up[i] * -thumb + cr[i] * palm + fw[i] * finger;
 }
 
+/* BlockWorldState.getBlockState of BlockPattern.createLoadingCache(world, false): null where the block is not loaded
+ * (World.isBlockLoaded: y outside 0..255 or the chunk missing), and every predicate but "anything" ('.' / ' ', which
+ * is Predicates.alwaysTrue) fails on null - an unloaded cell is not air */
 static int cell_matches(const Pattern *p, World *w, char c, int x, int y, int z) {
+    int any = p->portal ? c == '.' : !(c == P_PUMPKIN || c == P_BODY || c == P_AIR);
+    if (any) return 1;
+    if (y < 0 || y >= 256 || !world_get_chunk_if_loaded(w, x >> 4, z >> 4)) return 0;
     BState s = world_get_state(w, x, y, z);
     int id = BS_ID(s);
     if (p->portal) {
@@ -143,6 +149,15 @@ int block_end_portal_try_create(World *w, int x, int y, int z) {
     return 1;
 }
 
+/* new EntitySnowman / EntityIronGolem / EntityWither(world) and setLocationAndAngles: no random yaw and no
+ * onInitialSpawn, unlike a spawn egg or /summon (no follow-range bonus, never left-handed) */
+static Entity *pattern_entity(World *w, const char *name, double x, double y, double z, float yaw) {
+    const EntityType *t = entity_type_by_name(name);
+    Entity *e = t && !(t->flags & ETF_UNKNOWN) ? entity_create(w, t) : NULL;
+    if (e) entity_set_location_and_angles(e, x, y, z, yaw, 0.0f);
+    return e;
+}
+
 /* BlockPumpkin.onBlockAdded -> trySpawnGolem */
 void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
     if (w->is_remote) return;
@@ -151,8 +166,8 @@ void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
     if (pattern_match(&SNOWMAN, w, x, y, z, &m)) {
         clear_pattern(&SNOWMAN, w, &m);
         translate(&m, 0, 2, 0, pos);
-        Entity *e = entity_summon(w, "snowman", pos[0] + 0.5, pos[1] + 0.05, pos[2] + 0.5);
-        if (e) e->rotationYaw = e->rotationPitch = 0.0f;
+        Entity *e = pattern_entity(w, "snowman", pos[0] + 0.5, pos[1] + 0.05, pos[2] + 0.5, 0.0f);
+        if (e) world_add_entity(w, e);
         if (e) adv_on_summoned(e, 5.0);   /* advancements: summoned_entity */
         for (int i = 0; i < 120; i++)
             world_spawn_particle(w, PT_SNOW_SHOVEL, pos[0] + jr_next_double(&w->rand), pos[1] + jr_next_double(&w->rand) * 2.5,
@@ -163,12 +178,12 @@ void block_pumpkin_try_spawn_golem(World *w, int x, int y, int z) {
     if (pattern_match(&GOLEM, w, x, y, z, &m)) {
         clear_pattern(&GOLEM, w, &m);
         translate(&m, 1, 2, 0, pos);
-        Nbt *tag = nbt_new(TAG_COMPOUND, "");
-        nbt_set_int(tag, TAG_BYTE, "PlayerCreated", 1);
-        Entity *e = entity_summon_nbt(w, "villager_golem", pos[0] + 0.5, pos[1] + 0.05, pos[2] + 0.5, tag);
-        nbt_free(tag);
-        if (e) e->rotationYaw = e->rotationPitch = 0.0f;
-        if (e) adv_on_summoned(e, 5.0);   /* advancements: summoned_entity */
+        Entity *e = pattern_entity(w, "villager_golem", pos[0] + 0.5, pos[1] + 0.05, pos[2] + 0.5, 0.0f);
+        if (e) {
+            entity_set_int(e, "iron_golem.player_created", 1);   /* setPlayerCreated(true) */
+            world_add_entity(w, e);
+            adv_on_summoned(e, 5.0);   /* advancements: summoned_entity */
+        }
         for (int i = 0; i < 120; i++)
             world_spawn_particle(w, PT_SNOWBALL, pos[0] + jr_next_double(&w->rand), pos[1] + jr_next_double(&w->rand) * 3.9,
                                  pos[2] + jr_next_double(&w->rand), 0, 0, 0, 0);
@@ -194,13 +209,12 @@ void block_skull_check_wither_spawn(World *w, int x, int y, int z) {
     translate(&m, 1, 0, 0, head);
     translate(&m, 1, 2, 0, pos);
     float yaw = (m.forwards == FACE_WEST || m.forwards == FACE_EAST) ? 0.0f : 90.0f;
-    Entity *e = entity_summon(w, "wither", pos[0] + 0.5, pos[1] + 0.55, pos[2] + 0.5);
+    Entity *e = pattern_entity(w, "wither", pos[0] + 0.5, pos[1] + 0.55, pos[2] + 0.5, yaw);
     if (e) {
-        e->rotationYaw = yaw;
-        e->rotationPitch = 0.0f;
         e->renderYawOffset = yaw;
         wither_ignite(e);
-        adv_on_summoned(e, 50.0);   /* advancements: summoned_entity */
+        adv_on_summoned(e, 50.0);   /* advancements: summoned_entity, before spawnEntity */
+        world_add_entity(w, e);
     }
     for (int i = 0; i < 120; i++)
         world_spawn_particle(w, PT_SNOWBALL, head[0] + jr_next_double(&w->rand), head[1] - 2 + jr_next_double(&w->rand) * 3.9,

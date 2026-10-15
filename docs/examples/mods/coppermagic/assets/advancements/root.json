@@ -1,0 +1,13 @@
+{
+    "display": {
+        "icon": { "item": "minecraft:iron_nugget" },
+        "title": { "translate": "advancements.coppermagic.root.title" },
+        "description": { "translate": "advancements.coppermagic.root.description" },
+        "background": "minecraft:textures/blocks/hardened_clay_stained_orange.png",
+        "frame": "task"
+    },
+    "criteria": {
+        "galvanized": { "trigger": "coppermagic:galvanized", "conditions": { "amplifier": 0 } }
+    },
+    "conditions": [ { "type": "forge:mod_loaded", "modid": "coppermagic" } ]
+}

@@ -1,0 +1,12 @@
+{
+    "parent": "coppermagic:root",
+    "display": {
+        "icon": { "item": "minecraft:sapling", "data": 2 },
+        "title": { "translate": "advancements.coppermagic.grove.title" },
+        "description": { "translate": "advancements.coppermagic.grove.description" },
+        "frame": "goal"
+    },
+    "criteria": {
+        "entered": { "trigger": "minecraft:location", "conditions": { "biome": "coppermagic:copper_grove" } }
+    }
+}

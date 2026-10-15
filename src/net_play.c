@@ -17,7 +17,10 @@ void net_send_client_settings(void) {
     pw_u8(&b, g_options.render_distance > 0 ? g_options.render_distance : 8);
     pw_varint(&b, g_options.chat_visibility);        /* EnumChatVisibility: 0 full, 1 system, 2 hidden */
     pw_bool(&b, g_options.chat_colors);
-    pw_u8(&b, 0x7F);                                 /* all EnumPlayerModelParts enabled */
+    /* GameSettings.sendSettingsToServer: the mask of the EnumPlayerModelParts shown (getPartMask = 1 << partId) [fgmisc] */
+    int parts = 0;
+    for (int i = 0; i < 7; i++) if (g_options.model_parts[i]) parts |= 1 << i;
+    pw_u8(&b, parts);
     pw_varint(&b, g_options.main_hand_right ? 1 : 0); /* EnumHandSide: 0 left, 1 right */
     send_pkt(CP_CLIENT_SETTINGS, &b);
 }

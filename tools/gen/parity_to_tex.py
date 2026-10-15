@@ -172,8 +172,12 @@ def emit(domain, entries, coverage, verified):
 DOMAIN_TITLES = {
     'blocks': 'Blocks and tile entities', 'items': 'Items, recipes and loot', 'entities': 'Entities',
     'worldgen': 'World generation', 'rendering': 'Rendering', 'sound': 'Sound', 'gui': 'User interface',
-    'commands': 'Commands', 'network': 'Multiplayer and save formats',
+    'commands': 'Commands', 'network': 'Multiplayer and save formats', 'ultrafps': 'UltraFPS mode',
 }
+
+# reports of a mode rather than of vanilla's systems: their own tables (gen-<name>.tex) are made, but their entries
+# are deviations the mode is allowed (docs/DESIGN.md), not parity gaps, so the summary and its totals leave them out
+MODES = {'ultrafps'}
 
 
 def emit_summary(all_entries):
@@ -212,10 +216,11 @@ def main():
             continue
         domain = fn[:-3]
         entries, coverage, verified = parse(os.path.join(PARITY, fn))
-        all_entries.append((domain, entries))
         counts = emit(domain, entries, coverage, verified)
-        for s in SECTIONS:
-            total[s] += counts[s]
+        if domain not in MODES:
+            all_entries.append((domain, entries))
+            for s in SECTIONS:
+                total[s] += counts[s]
         print('%-12s exact %4d  simplified %4d  missing %4d' % (domain, counts['Exact'], counts['Simplified'], counts['Missing']))
     emit_summary(all_entries)
     print('%-12s exact %4d  simplified %4d  missing %4d' % ('TOTAL', total['Exact'], total['Simplified'], total['Missing']))

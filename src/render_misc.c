@@ -7,6 +7,7 @@
 #include "maps.h"
 #include "model_entity_misc.h"
 #include "render_tile.h"
+#include "model_entity_tile.h"
 #include "options.h"
 #include "model.h"
 #include "world.h"
@@ -108,7 +109,7 @@ static const ItemStack *thrown_stack(Entity *e, int def_id, int def_damage, Item
 }
 
 static void snowball_render_item(Entity *e, double d, double d2, double d3, int item_id, int damage) {
-    ItemStack tmp = {0, 0, 0, NULL, 0};
+    ItemStack tmp = {0, 0, 0, NULL, 0, 0};
     const ItemStack *st = thrown_stack(e, item_id, damage, &tmp);
     glPushMatrix();
     glTranslatef((float)d, (float)d2, (float)d3);
@@ -174,7 +175,10 @@ static void dragon_fireball_render(Entity *e, double d, double d2, double d3, fl
 /* ================================================================== RenderWitherSkull */
 static void wither_skull_render(Entity *e, double d, double d2, double d3, float f, float f2) {
     (void)f;
-    Model *m = model_get("ModelSkeletonHead");
+    /* RenderWitherSkull's own new ModelSkeletonHead(): texture offset (0, 35) on a 64x64 texture, not the skull
+     * block renderer's (0, 0, 64x32) */
+    static Model *m;
+    if (!m) m = mdl_skeleton_head_new(0, 35, 64, 64);
     if (!m) return;
     glPushMatrix();
     glDisable(GL_CULL_FACE);

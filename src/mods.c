@@ -16,6 +16,7 @@
 #include "crafting.h"      /* crafting_mods_clear */
 #include "gen_biome.h"     /* feature_minable, LEG, MINABLE_*: a mod's ores */
 #include "mods.h"
+#include "mods_reg.h"      /* luareg: potions, enchantments, biomes, professions, sounds (mods_reg.c) */
 #include "sound.h"
 #include "net.h"           /* NetMutex: the bus lock */
 #include "assets.h"
@@ -29,6 +30,7 @@
 #include "model.h"
 #include "util.h"
 #include "world.h"
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,22 +44,33 @@
 #include <pthread.h>
 #endif
 
+char g_jvm_java_version[64];   /* mods.h: the Forge layer's JVM, "" without one */
+
 #define MAX_MODS 64
 /* Forge mods are loaded by the layer; here they are only resources and names, and a modpack has hundreds */
 #define MAX_FORGE_SOURCES 512
 #define MAX_MOD_FILES 512
 #define MAX_DEPS 16
-#define MAX_MOD_BLOCKS 1024
-#define MAX_MOD_ITEMS 2048
-#define MAX_MOD_ENTITIES 256
-#define MAX_MOD_DIMENSIONS 16
+/* The registries' own limits, not this file's: a block id is 12 bits (Forge's GameData.MAX_BLOCK_ID is 4095, and the
+ * chunk stores (id << 4) | meta), an item id is below Forge's MAX_ITEM_ID 31999 (item.c ITEM_ID_LIMIT). A mod set can
+ * fill them - Advent of Ascension alone has 1400 blocks, 2700 items and 740 entities - and when it does, the game
+ * says so before any world is opened (mods_registry_full), as Forge's registry throws. Entities and dimensions have
+ * no fixed limit in Forge; these are the engine's tables (the server keeps a world slot per dimension). */
+#define MAX_MOD_BLOCKS 4096
+#define MAX_MOD_ITEMS 32000
+#define MAX_MOD_ENTITIES 4096
+#define MAX_MOD_DIMENSIONS 64
 #define MAX_MOD_GUIS 32
 
 typedef struct Mod {
     char id[64];
     char name[128];
     char version[32];
-    char description[256];
+    char description[4096];       /* the whole of it: the Mods screen wraps and scrolls it (GuiModList.Info) */
+    char authors[256];            /* mod.json "authors" (a string, or an array joined with ", ") */
+    char url[256];
+    char credits[256];
+    char logo[128];               /* mod.json "logoFile": a PNG inside the mod, for the Mods screen */
     char entry[128];              /* the Lua file, relative to the mod root */
     char coremod[128];            /* mod.json "coremod": a Lua file run before every mod's entry point, "" = none */
     char path[1024];              /* the directory, or the .zip */
@@ -67,6 +80,10 @@ typedef struct Mod {
     int dep_count;
     int loaded;
     int forge;                    /* a Forge mod's jar: its files are under assets/<id>/, Forge's layout */
+    /* [luaent] what FML's @Mod says about the other side of a connection: acceptableRemoteVersions ("" the same
+     * version, "*" any or none, else a Maven version range), clientSideOnly, serverSideOnly */
+    char remote_versions[64];
+    int client_side_only, server_side_only;
 } Mod;
 
 static Mod g_mods[MAX_MODS];
@@ -94,16 +111,107 @@ const char *mods_jar_at(int i) { return (i >= 0 && i < g_jar_count) ? g_jars[i] 
 int mods_active(void) { return g_active; }
 void mods_client_frame(void) { if (g_active) modlua_client_frame(); }
 int mods_count(void) { return g_mod_count; }
+
+/* ---- [luaent] the Lua mods as FML's handshake presents mods (FMLHandshakeMessage.ModList): each loaded one's id and
+ * version, so a SlopCraft client and server - and a Forge one - see each other's Lua mods as they see Forge mods. The
+ * Forge layer's own handshake (FMLHandshakeMessage, NetworkRegistry.checkModList) calls these. */
+int mods_handshake_entries(ModHandshakeEntry *out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_mod_count && n < max; i++) {
+        if (!g_mods[i].loaded) continue;
+        snprintf(out[n].id, sizeof out[n].id, "%s", g_mods[i].id);
+        snprintf(out[n].version, sizeof out[n].version, "%s", g_mods[i].version);
+        n++;
+    }
+    return n;
+}
+
+/* fgmisc's VersionRange.containsVersion, below: one Maven range check for FML's handshake and for this one */
+static int version_in_range(const char *range, const char *v);
+
+/* NetworkModHolder.acceptVersion / checkCompatible for a Lua mod: 1 when the other side's version (NULL: it has not
+ * got the mod) is acceptable. remote_is_server: the other side is the server (a client-only mod is never required
+ * there, a server-only one never on a client). */
+int mods_handshake_accepts(const char *id, const char *remote_version, int remote_is_server) {
+    for (int i = 0; i < g_mod_count; i++) {
+        const Mod *m = &g_mods[i];
+        if (!m->loaded || strcmp(m->id, id)) continue;
+        if (!strcmp(m->remote_versions, "*")) return 1;
+        if (remote_is_server ? m->client_side_only : m->server_side_only) return 1;
+        if (!remote_version) return 0;
+        return m->remote_versions[0] ? version_in_range(m->remote_versions, remote_version) : !strcmp(m->version, remote_version);
+    }
+    return 1;
+}
+
+/* FMLNetworkHandler.checkModList over the Lua mods: NULL when the other side's list (n entries) is acceptable, else
+ * FML's rejection, "Mod rejections [id: missing, id: 1.0 (wanted 2.0)]", written to why */
+const char *mods_handshake_check(const ModHandshakeEntry *remote, int n, int remote_is_server, char *why, size_t cap) {
+    size_t at = 0;
+    int bad = 0;
+    if (!why || !cap) return NULL;
+    why[0] = 0;
+    for (int i = 0; i < g_mod_count; i++) {
+        const Mod *m = &g_mods[i];
+        const char *rv = NULL;
+        if (!m->loaded) continue;
+        for (int k = 0; k < n; k++) if (!strcmp(remote[k].id, m->id)) rv = remote[k].version;
+        if (mods_handshake_accepts(m->id, rv, remote_is_server)) continue;
+        at += (size_t)snprintf(why + at, at < cap ? cap - at : 0, "%s%s: %s", bad ? ", " : "Mod rejections [", m->id,
+                               rv ? rv : "missing");
+        bad++;
+    }
+    if (!bad) return NULL;
+    if (at < cap) snprintf(why + at, cap - at, "]");
+    return why;
+}
 const char *mods_id_at(int i) { return (i >= 0 && i < g_mod_count) ? g_mods[i].id : NULL; }
 const char *mods_version_at(int i) { return (i >= 0 && i < g_mod_count) ? g_mods[i].version : NULL; }
 const char *mods_name_at(int i) { return (i >= 0 && i < g_mod_count) ? g_mods[i].name : ""; }
 const char *mods_desc_at(int i) { return (i >= 0 && i < g_mod_count) ? g_mods[i].description : ""; }
+
+/* GuiModList.Info's lines for a Lua mod: mod.json's "authors", "url", "credits" (field 0 / 1 / 2), never NULL */
+const char *mods_info_at(int i, int field) {
+    if (i < 0 || i >= g_mod_count) return "";
+    return field == 0 ? g_mods[i].authors : field == 1 ? g_mods[i].url : field == 2 ? g_mods[i].credits : "";
+}
+
+static uint8_t *mod_read_file(const Mod *m, const char *name, size_t *len) {
+    if (!name || !name[0] || strstr(name, "..")) return NULL;
+    while (*name == '/') name++;                  /* mcmod.info's logoFile is often "/assets/..." */
+    if (m->zip) return zip_read(m->zip, name, len);
+    char p[1300];
+    snprintf(p, sizeof p, "%s/%s", m->path, name);
+    return file_read(p, len);
+}
+
+/* the logo of Lua mod i (mod.json "logoFile"), the PNG's bytes, or NULL */
+uint8_t *mods_logo_at(int i, size_t *len) {
+    if (i < 0 || i >= g_mod_count || !g_mods[i].logo[0]) return NULL;
+    return mod_read_file(&g_mods[i], g_mods[i].logo, len);
+}
 int mods_failed_count(void) { return g_failed_count; }
 const char *mods_failed_at(int i, const char **reason) {
     if (i < 0 || i >= g_failed_count) return NULL;
     if (reason) *reason = g_failed[i].reason;
     return g_failed[i].id;
 }
+
+/* mods.h: the registrations an engine table refused for want of room (the first 64 kept for the screen) */
+#define MAX_FULL_LINES 64
+static char g_full_lines[MAX_FULL_LINES][192];
+static int g_full_count;
+
+void mods_registry_full(const char *kind, const char *mod, const char *name, const char *why) {
+    if (g_full_count < MAX_FULL_LINES)
+        snprintf(g_full_lines[g_full_count], sizeof g_full_lines[0], "%s %s:%s: %s", kind, mod ? mod : "?", name ? name : "?", why ? why : "");
+    if (g_full_count < 8 || g_full_count % 500 == 0)
+        log_warn("mods: %s %s:%s could not be registered: %s - the game will not open a world (see the screen after loading)",
+                 kind, mod ? mod : "?", name ? name : "?", why ? why : "");
+    g_full_count++;
+}
+int mods_registry_full_count(void) { return g_full_count; }
+const char *mods_registry_full_line(int i) { return i >= 0 && i < g_full_count && i < MAX_FULL_LINES ? g_full_lines[i] : NULL; }
 
 static void fail(const char *id, const char *fmt, ...) {
     va_list ap;
@@ -124,6 +232,15 @@ static int valid_id(const char *s) {
     if (!s || !*s || strlen(s) >= 64) return 0;
     for (const char *p = s; *p; p++)
         if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_')) return 0;
+    return 1;
+}
+
+/* A Forge registry name's path: 1.12's ResourceLocation takes any characters, and mods use '.', '-' and '/'
+ * (IndustrialCraft's "ic2:tile.water"); what the engine needs is a name that fits and has no ':' or space. */
+static int valid_forge_name(const char *s) {
+    if (!s || !*s || strlen(s) >= 64) return 0;
+    for (const char *p = s; *p; p++)
+        if (*p == ':' || *p == ' ' || (unsigned char)*p < 32) return 0;
     return 1;
 }
 
@@ -227,11 +344,31 @@ static int read_manifest(Mod *m, const char *display) {
     snprintf(m->id, sizeof m->id, "%s", id);
     snprintf(m->name, sizeof m->name, "%s", json_str(j, "name", id));
     snprintf(m->version, sizeof m->version, "%s", json_str(j, "version", "0.0.0"));
+    snprintf(m->remote_versions, sizeof m->remote_versions, "%s", json_str(j, "acceptableRemoteVersions", ""));
     snprintf(m->description, sizeof m->description, "%s", json_str(j, "description", ""));
+    /* the rest of what FML's mcmod.info gives the Mods screen */
+    JVal *authors = json_get(j, "authors");
+    if (!authors) authors = json_get(j, "authorList");
+    if (authors && authors->type == J_ARR) {
+        for (int i = 0; i < authors->count; i++) {
+            JVal *a = authors->items[i];
+            size_t at = strlen(m->authors);
+            if (a && a->type == J_STR && a->str) snprintf(m->authors + at, sizeof m->authors - at, "%s%s", at ? ", " : "", a->str);
+        }
+    } else {
+        snprintf(m->authors, sizeof m->authors, "%s", json_str(j, "authors", ""));
+    }
+    snprintf(m->url, sizeof m->url, "%s", json_str(j, "url", ""));
+    snprintf(m->credits, sizeof m->credits, "%s", json_str(j, "credits", ""));
+    snprintf(m->logo, sizeof m->logo, "%s", json_str(j, "logoFile", ""));
     snprintf(m->entry, sizeof m->entry, "%s", json_str(j, "entry", "init.lua"));
     if (strstr(m->entry, "..")) { fail(m->id, "\"entry\" may not contain .."); json_free(j); return 0; }
     snprintf(m->coremod, sizeof m->coremod, "%s", json_str(j, "coremod", ""));
     if (strstr(m->coremod, "..")) { fail(m->id, "\"coremod\" may not contain .."); json_free(j); return 0; }
+    /* [luaent] @Mod(acceptableRemoteVersions, clientSideOnly, serverSideOnly) */
+    snprintf(m->remote_versions, sizeof m->remote_versions, "%s", json_str(j, "acceptable_remote_versions", ""));
+    m->client_side_only = json_bool(j, "client_side_only", 0);
+    m->server_side_only = json_bool(j, "server_side_only", 0);
 
     JVal *deps = json_get(j, "dependencies");
     if (deps && deps->type == J_ARR) {
@@ -373,13 +510,42 @@ static void sort_by_deps(void) {
 
 /* Reads a file out of a mod, whether it is a directory or a .zip. rel is always '/'-separated and relative to the
  * mod root; ".." is refused so a manifest cannot reach outside the mods directory. */
+/* FMLClientHandler.addModAsResource: a mod jar whose pack.mcmeta says pack_format 2 - or that has none, for which
+ * FMLFileResourcePack makes up one that says 2 - is wrapped in LegacyV2Adapter, which asks for a language as the
+ * packs of 1.10 named it, "lang/en_US.lang" for "lang/en_us.lang" (assets.c pack_name_for does the same for a
+ * resource pack). Avaritia ships only en_US.lang and no pack.mcmeta. */
+static int forge_jar_legacy_v2(const Mod *m) {
+    size_t n = 0;
+    uint8_t *meta;
+    const char *f;
+    int format = 2;
+    if (!m->zip) return 0;
+    if (!(meta = zip_read(m->zip, "pack.mcmeta", &n))) return 1;
+    meta = xrealloc(meta, n + 1);
+    meta[n] = 0;
+    if ((f = strstr((const char *)meta, "\"pack_format\"")) != NULL && (f = strchr(f, ':')) != NULL) format = atoi(f + 1);
+    free(meta);
+    return format == 2;
+}
+
 static uint8_t *mod_read(const Mod *m, const char *rel, size_t *len) {
     char p[1400];
     if (strstr(rel, "..")) return NULL;
     /* a Forge jar keeps a mod's resources under assets/<modid>/, where a Lua mod keeps them under assets/ */
     if (m->forge && !strncmp(rel, "assets/", 7)) {
+        uint8_t *d;
+        const char *us;
+        size_t rl = strlen(rel);
         snprintf(p, sizeof p, "assets/%s/%s", m->id, rel + 7);
-        return m->zip ? zip_read(m->zip, p, len) : NULL;
+        d = m->zip ? zip_read(m->zip, p, len) : NULL;
+        /* LegacyV2Adapter.fudgePath: lang/xx_yy.lang -> lang/xx_YY.lang (and never swg_de, as there) */
+        if (!d && !strncmp(rel + 7, "lang/", 5) && rl > 17 && !strcmp(rel + rl - 5, ".lang") &&
+            strcmp(rel + 7, "lang/swg_de.lang") && (us = strchr(rel + 12, '_')) != NULL && forge_jar_legacy_v2(m)) {
+            size_t at = strlen(p) - strlen(us);
+            for (size_t i = at + 1; p[i] && p[i] != '.'; i++) p[i] = (char)toupper((unsigned char)p[i]);
+            d = zip_read(m->zip, p, len);
+        }
+        return d;
     }
     if (m->zip) return zip_read(m->zip, rel, len);
     snprintf(p, sizeof p, "%s/%s", m->path, rel);
@@ -388,27 +554,59 @@ static uint8_t *mod_read(const Mod *m, const char *rel, size_t *len) {
 
 /* =========================================================================== 3. the asset layer */
 
-static ModBlockDef g_block_defs[MAX_MOD_BLOCKS];
-static int g_block_def_count;
-static ModItemDef g_item_defs[MAX_MOD_ITEMS];
-static int g_item_def_count;
-static ModEntityDef g_entity_defs[MAX_MOD_ENTITIES];
-static int g_entity_def_count;
-static ModDimensionDef g_dim_defs[MAX_MOD_DIMENSIONS];
-static int g_dim_def_count;
+/* Each definition is allocated on its own and stays where it is (a Block's data points at its def), and the tables of
+ * them grow as the mods queue more: a fixed table sized for the biggest mod set would be megabytes for every game. */
+static ModBlockDef **g_block_defs;
+static int g_block_def_count, g_block_def_cap;
+static ModItemDef **g_item_defs;
+static int g_item_def_count, g_item_def_cap;
+static ModEntityDef **g_entity_defs;
+static int g_entity_def_count, g_entity_def_cap;
+static ModDimensionDef **g_dim_defs;
+static int g_dim_def_count, g_dim_def_cap;
+
+/* room for one more pointer in a table of them, and a copy of def for it */
+static void *def_table_room(void *table, int count, int *cap, size_t ptr_size) {
+    if (count < *cap) return table;
+    *cap = *cap ? *cap * 2 : 256;
+    return xrealloc(table, ptr_size * (size_t)*cap);
+}
+static void *def_copy(const void *def, size_t size) {
+    void *d = xmalloc(size);
+    memcpy(d, def, size);
+    return d;
+}
+
+/* What the queues look things up by, so that a mod set of thousands is not a scan of thousands per lookup: every
+ * queued "mod:name" (blocks and items share Forge's namespace check here), a Forge block's def by the id it wants,
+ * an item's def by its engine id, and a mod entity's def by its legacy id. */
+static StrMap g_def_names;                /* "b mod:name" / "i mod:name" -> def + 1 (never NULL) */
+static int g_block_def_by_want[4096];     /* want_id -> def index + 1 */
+static int *g_item_def_by_id;             /* engine item id -> def index + 1 (ITEM_ID_LIMIT entries) */
+static int *g_entity_def_by_legacy;       /* legacy id - MOD_ENTITY_ID_FIRST -> def index + 1 */
+static int g_entity_def_by_legacy_cap;
+
+static void def_name_key(char *out, size_t n, char kind, const char *mod, const char *name) {
+    snprintf(out, n, "%c %s:%s", kind, mod, name);
+}
 static ModGuiDef g_gui_defs[MAX_MOD_GUIS];
 static int g_gui_def_count;
 static ItemStack g_gui_items[MAX_MOD_GUIS][54];   /* one inventory per screen definition */
 
 static const ModBlockDef *block_def(const char *mod, const char *name) {
-    for (int i = 0; i < g_block_def_count; i++)
-        if (!strcmp(g_block_defs[i].mod, mod) && !strcmp(g_block_defs[i].name, name)) return &g_block_defs[i];
-    return NULL;
+    char key[160];
+    def_name_key(key, sizeof key, 'b', mod, name);
+    return (const ModBlockDef *)strmap_get(&g_def_names, key);
 }
 static const ModItemDef *item_def(const char *mod, const char *name) {
-    for (int i = 0; i < g_item_def_count; i++)
-        if (!strcmp(g_item_defs[i].mod, mod) && !strcmp(g_item_defs[i].name, name)) return &g_item_defs[i];
-    return NULL;
+    char key[160];
+    def_name_key(key, sizeof key, 'i', mod, name);
+    return (const ModItemDef *)strmap_get(&g_def_names, key);
+}
+/* the mod item def with that engine id, or NULL */
+static ModItemDef *item_def_by_id(int item_id) {
+    if (!g_item_def_by_id || item_id < 0 || item_id >= ITEM_ID_LIMIT || !g_item_def_by_id[item_id]) return NULL;
+    return g_item_defs[g_item_def_by_id[item_id] - 1];
 }
 
 static uint8_t *dup_text(const char *s, size_t *len) {
@@ -424,8 +622,11 @@ static uint8_t *dup_text(const char *s, size_t *len) {
  * the rest is looked up in that mod as "a/b/c.png" under its assets/. Vanilla has no path with a mod id in it, so
  * this can only ever fire for a mod's own resources - and assets.c asks this loader last in any case.
  *
- * Sets *m and writes the mod-relative name. Returns 0 when no segment names a mod. */
-static int split_mod_path(const char *path, const Mod **m, char *out, size_t out_len) {
+ * Sets *m and writes the mod-relative name. Returns 0 when no segment names a mod. More than one segment may name
+ * one: Advent of Ascension's "aoa3:ic2/items/dust/x" is "textures/ic2/aoa3/items/dust/x.png", and "ic2" is
+ * IndustrialCraft's id too; skip passes over that many candidates, so the caller can try the next when the first
+ * mod has no such file. */
+static int split_mod_path(const char *path, const Mod **m, char *out, size_t out_len, int skip) {
     const char *p = path;
     char pre[512];
     size_t pre_len = 0;
@@ -438,7 +639,7 @@ static int split_mod_path(const char *path, const Mod **m, char *out, size_t out
             memcpy(id, p, seg);
             id[seg] = 0;
             cand = mod_by_id(id);
-            if (cand && slash) {
+            if (cand && slash && skip-- <= 0) {
                 snprintf(out, out_len, "assets/%.*s%s", (int)pre_len, pre, slash + 1);
                 *m = cand;
                 return 1;
@@ -640,9 +841,17 @@ static uint8_t *mod_asset_load(void *ctx, const char *ns, const char *path, size
         return generated_json(m, path, len);
     }
     if (!ns || !strcmp(ns, "minecraft")) {
-        if (!split_mod_path(path, &m, rel, sizeof rel)) return NULL;
+        if (!split_mod_path(path, &m, rel, sizeof rel, 0)) return NULL;
         if ((d = pack_read(m->id, rel + 7, len)) != NULL) return d;
         if ((d = mod_read(m, rel, len)) != NULL) return d;
+        /* a later segment that names a mod too, whose file it is */
+        for (int k = 1; k < 8; k++) {
+            const Mod *m2;
+            char rel2[1100];
+            if (!split_mod_path(path, &m2, rel2, sizeof rel2, k)) break;
+            if ((d = pack_read(m2->id, rel2 + 7, len)) != NULL) return d;
+            if ((d = mod_read(m2, rel2, len)) != NULL) return d;
+        }
         return generated_json(m, rel + 7 /* skip "assets/" */, len);
     }
     /* a domain no mod has: only a pack can */
@@ -652,9 +861,50 @@ static uint8_t *mod_asset_load(void *ctx, const char *ns, const char *path, size
 /* assets_list's mod half. The atlas stitcher finds item textures by listing models/item/, so a mod item whose
  * model is generated has to appear in that listing or its texture never reaches the atlas and the item renders
  * with the missing-texture checkerboard. */
+/* luareg: a Lua mod's files under assets/<dir>, recursively, as paths in its namespace ("advancements/x.json") */
+typedef struct { char dir[1400]; size_t root; AssetVisitor fn; void *fn_ctx; int depth; } LuaListCtx;
+static void lua_list_dir(void *ctx, const char *name, int is_dir) {
+    LuaListCtx *c = ctx;
+    char full[1400];
+    snprintf(full, sizeof full, "%s/%s", c->dir, name);
+    if (!is_dir) { if (strlen(full) > c->root) c->fn(c->fn_ctx, full + c->root); return; }
+    if (c->depth >= 16) return;
+    LuaListCtx sub = *c;
+    snprintf(sub.dir, sizeof sub.dir, "%s", full);
+    sub.depth++;
+    dir_list(sub.dir, lua_list_dir, &sub);
+}
+static void list_lua_mod(const Mod *m, const char *dir_prefix, AssetVisitor fn, void *fn_ctx) {
+    char pre[300];
+    size_t pl;
+    snprintf(pre, sizeof pre, "assets/%s", dir_prefix ? dir_prefix : "");
+    pl = strlen(pre);
+    if (m->zip) {
+        for (int k = 0; k < m->zip->count; k++) {
+            const char *n = m->zip->entries[k].name;
+            size_t nl = n ? strlen(n) : 0;
+            if (nl > pl && !strncmp(n, pre, pl) && n[nl - 1] != '/') fn(fn_ctx, n + 7);
+        }
+        return;
+    }
+    while (pl > 0 && pre[pl - 1] == '/') pre[--pl] = 0;
+    LuaListCtx c;
+    memset(&c, 0, sizeof c);
+    snprintf(c.dir, sizeof c.dir, "%s/%s", m->path, pre);
+    c.root = strlen(m->path) + strlen("/assets/");
+    c.fn = fn;
+    c.fn_ctx = fn_ctx;
+    dir_list(c.dir, lua_list_dir, &c);
+}
+
 static void mod_asset_list(void *ctx, const char *ns, const char *dir_prefix, AssetVisitor fn, void *fn_ctx) {
     char rel[256];
     (void)ctx;
+    /* a Lua mod's own namespace: its assets/ (luareg: its advancements, ForgeHooks.loadAdvancements' place) */
+    if (ns && *ns && strcmp(ns, "minecraft") && g_active) {
+        const Mod *lm = mod_by_id(ns);
+        if (lm && !lm->forge) { list_lua_mod(lm, dir_prefix, fn, fn_ctx); return; }
+    }
     /* a Forge mod's own namespace: what its jar has under assets/<modid>/ (its advancements, its functions) */
     if (ns && *ns && strcmp(ns, "minecraft")) {
         for (int i = 0; i < g_forge_source_count; i++) {
@@ -676,11 +926,11 @@ static void mod_asset_list(void *ctx, const char *ns, const char *dir_prefix, As
     if (!g_active || (ns && *ns && strcmp(ns, "minecraft"))) return;
     if (strncmp(dir_prefix, "models/item/", 12) && strcmp(dir_prefix, "models/item")) return;
     for (int i = 0; i < g_item_def_count; i++) {
-        snprintf(rel, sizeof rel, "models/item/%s/%s.json", g_item_defs[i].mod, g_item_defs[i].name);
+        snprintf(rel, sizeof rel, "models/item/%s/%s.json", g_item_defs[i]->mod, g_item_defs[i]->name);
         fn(fn_ctx, rel);
     }
     for (int i = 0; i < g_block_def_count; i++) {
-        snprintf(rel, sizeof rel, "models/item/%s/%s.json", g_block_defs[i].mod, g_block_defs[i].name);
+        snprintf(rel, sizeof rel, "models/item/%s/%s.json", g_block_defs[i]->mod, g_block_defs[i]->name);
         fn(fn_ctx, rel);
     }
 }
@@ -706,7 +956,7 @@ static const char *const SOUND_NAMES[SOUND_COUNT] = {
 
 /* A Forge mod's own Material ("~<identity>:" and its properties, slopcraft.forge.Registrar.materialName): a material
  * of its own here too, since vanilla's checks compare a Material's identity, with the mod's properties. */
-#define MAX_MOD_MATERIALS 32
+#define MAX_MOD_MATERIALS 256
 static Material g_mod_materials[MAX_MOD_MATERIALS];
 static char g_mod_material_names[MAX_MOD_MATERIALS][48];
 static int g_mod_material_count;
@@ -767,7 +1017,7 @@ int mods_creative_vanilla_tab(const char *name) {
     return -1;
 }
 
-#define MAX_MOD_TABS 32
+#define MAX_MOD_TABS 256
 
 typedef struct { char id[64], label[128], icon[96]; } ModTabDef;
 static ModTabDef g_tab_defs[MAX_MOD_TABS];
@@ -833,28 +1083,42 @@ static int resolve_tab(const char *mod, const char *name, const char **err) {
 }
 
 static int name_taken(const char *mod, const char *name) {
-    for (int i = 0; i < g_block_def_count; i++)
-        if (!strcmp(g_block_defs[i].mod, mod) && !strcmp(g_block_defs[i].name, name)) return 1;
-    for (int i = 0; i < g_item_def_count; i++)
-        if (!strcmp(g_item_defs[i].mod, mod) && !strcmp(g_item_defs[i].name, name)) return 1;
-    return 0;
+    return block_def(mod, name) || item_def(mod, name);
 }
 
 /* the creative tab each queued definition resolved to, in the same order: see resolve_tab */
-static int g_block_tab[MAX_MOD_BLOCKS];
-static int g_block_item_done[MAX_MOD_BLOCKS];   /* its item form exists: registration runs more than once */
-static int g_item_tab[MAX_MOD_ITEMS];
+static int *g_block_tab;
+static int *g_block_item_done;   /* its item form exists: registration runs more than once */
+static int *g_item_tab;
 
 int mods_queue_block(const ModBlockDef *def, const char **err) {
     int tab;
-    if (g_block_def_count >= MAX_MOD_BLOCKS) { *err = "too many mod blocks"; return 0; }
-    if (!valid_id(def->name)) { *err = "block name must be lower-case letters, digits and _"; return 0; }
+    char key[160];
+    if (g_block_def_count >= MAX_MOD_BLOCKS) { *err = "too many mod blocks (4096 block ids in all)"; mods_registry_full("block", def->mod, def->name, *err); return 0; }
+    if (def->java > 0 ? !valid_forge_name(def->name) : !valid_id(def->name)) { *err = "block name must be lower-case letters, digits and _"; return 0; }
     if (name_taken(def->mod, def->name)) { *err = "a block or item of that name is already registered"; return 0; }
+    /* [luaent] a chunk stores a block's metadata, 16 values: a block with more states says which metadata each is
+     * (getMetaFromState / getStateFromMeta) and works the rest out from the world (getActualState) */
+    if (def->props[0] && !def->state_meta && mods_props_check(def->props, def->default_props, err) > 16) {
+        *err = "more than 16 states: every state is a metadata value unless the block says which properties are "
+               "not stored (actual) or how its states map to metadata (to_meta / from_meta)";
+        return 0;
+    }
     tab = resolve_tab(def->mod, def->tab, err);
     if (tab == -2) return 0;
-    g_block_defs[g_block_def_count] = *def;
-    g_block_defs[g_block_def_count].id = -1;
+    if (g_block_def_count >= g_block_def_cap) {
+        int cap = g_block_def_cap;
+        g_block_defs = def_table_room(g_block_defs, g_block_def_count, &g_block_def_cap, sizeof *g_block_defs);
+        g_block_tab = xrealloc(g_block_tab, sizeof *g_block_tab * (size_t)g_block_def_cap);
+        g_block_item_done = xrealloc(g_block_item_done, sizeof *g_block_item_done * (size_t)g_block_def_cap);
+        for (int i = cap; i < g_block_def_cap; i++) g_block_item_done[i] = 0;
+    }
+    g_block_defs[g_block_def_count] = def_copy(def, sizeof *def);
+    g_block_defs[g_block_def_count]->id = -1;
     g_block_tab[g_block_def_count] = tab;
+    def_name_key(key, sizeof key, 'b', def->mod, def->name);
+    strmap_put(&g_def_names, key, g_block_defs[g_block_def_count]);
+    if (def->want_id > 0 && def->want_id < 4096) g_block_def_by_want[def->want_id] = g_block_def_count + 1;
     g_block_def_count++;
     return 1;
 }
@@ -863,31 +1127,34 @@ int mods_queue_block(const ModBlockDef *def, const char **err) {
  * and its ItemBlock is queued in the same pass, before either is registered. -1 when no queued block has the name
  * or it has no id of its own yet. */
 int mods_queued_block_id(const char *full) {
-    for (int i = 0; i < g_block_def_count; i++) {
-        const ModBlockDef *d = &g_block_defs[i];
-        size_t n = strlen(d->mod);
-        if (strncmp(full, d->mod, n) || full[n] != ':' || strcmp(full + n + 1, d->name)) continue;
-        return d->id >= 0 ? d->id : d->want_id > 0 ? d->want_id : -1;
-    }
-    return -1;
+    char key[160];
+    snprintf(key, sizeof key, "b %s", full);
+    const ModBlockDef *d = strmap_get(&g_def_names, key);
+    return !d ? -1 : d->id >= 0 ? d->id : d->want_id > 0 ? d->want_id : -1;
 }
 
 int mods_queue_item(const ModItemDef *def, const char **err) {
     int tab;
-    if (g_item_def_count >= MAX_MOD_ITEMS) { *err = "too many mod items"; return 0; }
-    if (!valid_id(def->name)) { *err = "item name must be lower-case letters, digits and _"; return 0; }
+    char key[160];
+    if (g_item_def_count >= MAX_MOD_ITEMS) { *err = "too many mod items"; mods_registry_full("item", def->mod, def->name, *err); return 0; }
+    if (def->java > 0 ? !valid_forge_name(def->name) : !valid_id(def->name)) { *err = "item name must be lower-case letters, digits and _"; return 0; }
     /* A Forge item may have a block's name, as it may in Forge: the two registries are separate there (an ItemBlock
      * has its block's name; Twilight Forest's trophy item is not an ItemBlock but shares the trophy block's name).
      * Only another item of the same name is a clash for it. */
     if (def->java > 0) {
-        for (int i = 0; i < g_item_def_count; i++)
-            if (!strcmp(g_item_defs[i].mod, def->mod) && !strcmp(g_item_defs[i].name, def->name)) { *err = "an item of that name is already registered"; return 0; }
+        if (item_def(def->mod, def->name)) { *err = "an item of that name is already registered"; return 0; }
     } else if (name_taken(def->mod, def->name)) { *err = "a block or item of that name is already registered"; return 0; }
     tab = resolve_tab(def->mod, def->tab, err);
     if (tab == -2) return 0;
-    g_item_defs[g_item_def_count] = *def;
-    g_item_defs[g_item_def_count].id = -1;
+    if (g_item_def_count >= g_item_def_cap) {
+        g_item_defs = def_table_room(g_item_defs, g_item_def_count, &g_item_def_cap, sizeof *g_item_defs);
+        g_item_tab = xrealloc(g_item_tab, sizeof *g_item_tab * (size_t)g_item_def_cap);
+    }
+    g_item_defs[g_item_def_count] = def_copy(def, sizeof *def);
+    g_item_defs[g_item_def_count]->id = -1;
     g_item_tab[g_item_def_count] = tab;
+    def_name_key(key, sizeof key, 'i', def->mod, def->name);
+    strmap_put(&g_def_names, key, g_item_defs[g_item_def_count]);
     g_item_def_count++;
     return 1;
 }
@@ -906,39 +1173,41 @@ int mods_category_index(const char *name) {
 }
 
 int mods_queue_entity(const ModEntityDef *def, const char **err) {
-    if (g_entity_def_count >= MAX_MOD_ENTITIES) { *err = "too many mod entities"; return 0; }
-    if (!valid_id(def->name)) { *err = "entity name must be lower-case letters, digits and _"; return 0; }
+    if (g_entity_def_count >= MAX_MOD_ENTITIES) { *err = "too many mod entities"; mods_registry_full("entity", def->mod, def->name, *err); return 0; }
+    if (def->java > 0 ? !valid_forge_name(def->name) : !valid_id(def->name)) { *err = "entity name must be lower-case letters, digits and _"; return 0; }
     /* EntityList is its own namespace: a mob may share a name with one of the mod's blocks, as it may in Forge */
     for (int i = 0; i < g_entity_def_count; i++)
-        if (!strcmp(g_entity_defs[i].mod, def->mod) && !strcmp(g_entity_defs[i].name, def->name)) {
+        if (!strcmp(g_entity_defs[i]->mod, def->mod) && !strcmp(g_entity_defs[i]->name, def->name)) {
             *err = "an entity of that name is already registered"; return 0;
         }
     /* a Forge entity with no vanilla ancestor the engine runs is its Java's alone (ETF_JAVA) */
     if (!(def->java > 0 && !def->base[0]) && !entity_type_by_name(def->base)) { *err = "base is not an entity type"; return 0; }
     if (def->model[0] && !entity_type_by_name(def->model)) { *err = "model is not an entity type"; return 0; }
-    g_entity_defs[g_entity_def_count] = *def;
-    g_entity_defs[g_entity_def_count].legacy_id = -1;
+    g_entity_defs = def_table_room(g_entity_defs, g_entity_def_count, &g_entity_def_cap, sizeof *g_entity_defs);
+    g_entity_defs[g_entity_def_count] = def_copy(def, sizeof *def);
+    g_entity_defs[g_entity_def_count]->legacy_id = -1;
     g_entity_def_count++;
     return 1;
 }
 
 int mods_queue_dimension(ModDimensionDef *def, const char **err) {
-    if (g_dim_def_count >= MAX_MOD_DIMENSIONS) { *err = "too many mod dimensions"; return 0; }
-    if (!valid_id(def->name)) { *err = "dimension name must be lower-case letters, digits and _"; return 0; }
+    if (g_dim_def_count >= MAX_MOD_DIMENSIONS) { *err = "too many mod dimensions (64)"; mods_registry_full("dimension", def->mod, def->name, *err); return 0; }
+    if (def->java > 0 ? !valid_forge_name(def->name) : !valid_id(def->name)) { *err = "dimension name must be lower-case letters, digits and _"; return 0; }
     /* 0 is "give me one", not "the overworld": a mod that wants a particular id says so, and one that does
      * not care leaves the field out and reads the id back from the call. -1 and 1 are refused outright. */
     if (def->id == -1 || def->id == 1) { *err = "dimensions -1 and 1 are the nether and the end"; return 0; }
     for (int i = 0; i < g_dim_def_count; i++) {
-        if (!strcmp(g_dim_defs[i].mod, def->mod) && !strcmp(g_dim_defs[i].name, def->name)) { *err = "a dimension of that name is already registered"; return 0; }
-        if (def->id && g_dim_defs[i].id == def->id) { *err = "another mod dimension already has that id"; return 0; }
+        if (!strcmp(g_dim_defs[i]->mod, def->mod) && !strcmp(g_dim_defs[i]->name, def->name)) { *err = "a dimension of that name is already registered"; return 0; }
+        if (def->id && g_dim_defs[i]->id == def->id) { *err = "another mod dimension already has that id"; return 0; }
     }
-    g_dim_defs[g_dim_def_count] = *def;
-    if (!g_dim_defs[g_dim_def_count].id) {
+    g_dim_defs = def_table_room(g_dim_defs, g_dim_def_count, &g_dim_def_cap, sizeof *g_dim_defs);
+    g_dim_defs[g_dim_def_count] = def_copy(def, sizeof *def);
+    if (!g_dim_defs[g_dim_def_count]->id) {
         int next = MOD_DIM_ID_FIRST;
-        for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i].id >= next) next = g_dim_defs[i].id + 1;
-        g_dim_defs[g_dim_def_count].id = next;
+        for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i]->id >= next) next = g_dim_defs[i]->id + 1;
+        g_dim_defs[g_dim_def_count]->id = next;
     }
-    def->id = g_dim_defs[g_dim_def_count].id;   /* the caller asked for one; tell it which it got */
+    def->id = g_dim_defs[g_dim_def_count]->id;   /* the caller asked for one; tell it which it got */
     g_dim_def_count++;
     return 1;
 }
@@ -956,9 +1225,9 @@ int mods_queue_gui(const ModGuiDef *def, const char **err) {
 }
 
 int mods_dimension_count(void) { return g_dim_def_count; }
-const ModDimensionDef *mods_dimension_at(int i) { return i >= 0 && i < g_dim_def_count ? &g_dim_defs[i] : NULL; }
+const ModDimensionDef *mods_dimension_at(int i) { return i >= 0 && i < g_dim_def_count ? g_dim_defs[i] : NULL; }
 const ModDimensionDef *mods_dimension_by_id(int id) {
-    for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i].id == id) return &g_dim_defs[i];
+    for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i]->id == id) return g_dim_defs[i];
     return NULL;
 }
 int mods_gui_count(void) { return g_gui_def_count; }
@@ -974,7 +1243,8 @@ const ModGuiDef *mods_gui_find(const char *mod, const char *name) {
 const ModEntityDef *mods_entity_def_of(const struct Entity *e);
 const ModEntityDef *mods_entity_def_by_id(int legacy_id) {
     if (legacy_id < MOD_ENTITY_ID_FIRST) return NULL;
-    for (int i = 0; i < g_entity_def_count; i++) if (g_entity_defs[i].legacy_id == legacy_id) return &g_entity_defs[i];
+    int k = legacy_id - MOD_ENTITY_ID_FIRST;
+    if (k < g_entity_def_by_legacy_cap && g_entity_def_by_legacy[k]) return g_entity_defs[g_entity_def_by_legacy[k] - 1];
     return NULL;
 }
 
@@ -1002,13 +1272,14 @@ static int mod_dimension_info(int dim, int what) {
     case WORLD_DIM_HAS_SKY: return d->has_sky != 0;
     case WORLD_DIM_SURFACE: return d->surface != 0;
     case WORLD_DIM_CELESTIAL: return d->celestial_fixed ? (int)(d->celestial * 1000000.0f) : -1;
+    case WORLD_DIM_RESPAWN: return d->respawn_here != 0;      /* WorldProvider.canRespawnHere */
     default: return d->fog_color;
     }
 }
 
 void mods_dimension_set_celestial(int dim, float angle) {
     for (int i = 0; i < g_dim_def_count; i++)
-        if (g_dim_defs[i].id == dim) { g_dim_defs[i].celestial_fixed = angle >= 0.0f; g_dim_defs[i].celestial = angle; }
+        if (g_dim_defs[i]->id == dim) { g_dim_defs[i]->celestial_fixed = angle >= 0.0f; g_dim_defs[i]->celestial = angle; }
 }
 
 float mods_dimension_celestial(int dim) {
@@ -1028,12 +1299,12 @@ static int mod_asset_domains(const char **out, int max) {
 
 /* the registration order of a mod dimension, which is the server world slot it gets above the vanilla three */
 static int mod_dim_slot(int dim) {
-    for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i].id == dim) return i;
+    for (int i = 0; i < g_dim_def_count; i++) if (g_dim_defs[i]->id == dim) return i;
     return -1;
 }
 
 static int mod_entity_count(void) { return g_entity_def_count; }
-static const ModEntityDef *mod_entity_at(int i) { return i >= 0 && i < g_entity_def_count ? &g_entity_defs[i] : NULL; }
+static const ModEntityDef *mod_entity_at(int i) { return i >= 0 && i < g_entity_def_count ? g_entity_defs[i] : NULL; }
 
 int mods_open_gui(int index) {
     if (index < 0 || index >= g_gui_def_count || !g_mods_open_gui_impl) return 0;
@@ -1052,13 +1323,13 @@ int mods_change_dimension(int dim, const char **err) {
 }
 
 const ModEntityDef *mods_entity_def_by_java(int handle) {
-    for (int i = 0; i < g_entity_def_count; i++) if (handle > 0 && g_entity_defs[i].java == handle) return &g_entity_defs[i];
+    for (int i = 0; i < g_entity_def_count; i++) if (handle > 0 && g_entity_defs[i]->java == handle) return g_entity_defs[i];
     return NULL;
 }
 
 void mods_entity_set_tracking(const char *mod, const char *name, int range, int freq, int velocity) {
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         if (strcmp(d->mod, mod) || strcmp(d->name, name)) continue;
         d->track_range = range;
         d->track_freq = freq;
@@ -1068,14 +1339,14 @@ void mods_entity_set_tracking(const char *mod, const char *name, int range, int 
 
 void mods_entity_set_java_render(const char *mod, const char *name, int on) {
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         if (!strcmp(d->mod, mod) && !strcmp(d->name, name)) d->java_render = on;
     }
 }
 
 void mods_entity_set_overrides(const char *mod, const char *name, int mask) {
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         if (!strcmp(d->mod, mod) && !strcmp(d->name, name)) d->overrides = mask;
     }
 }
@@ -1084,7 +1355,7 @@ void (*g_forge_sim_type_hook)(const EntityType *t, const ModEntityDef *d);
 
 void mods_entity_set_sim(const char *mod, const char *name, int flags) {
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         if (!strcmp(d->mod, mod) && !strcmp(d->name, name)) { d->sim = flags & 0xFFFF; d->parts = (flags >> 16) & 0xFF; }
     }
 }
@@ -1100,7 +1371,7 @@ static int sim_type_flags(int flags, int sim) {
 
 void mods_entity_set_flags(const char *mod, const char *name, int collidable, int pushable, int solid) {
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         if (strcmp(d->mod, mod) || strcmp(d->name, name)) continue;
         d->collidable = collidable;
         d->pushable = pushable;
@@ -1147,13 +1418,27 @@ static int mods_entity_tracking(const EntityType *t, int *range, int *freq, int 
     return 1;
 }
 
+/* mods_entity_def_by_id's index: def i has that legacy id */
+static void entity_def_index(int i, int legacy_id) {
+    int k = legacy_id - MOD_ENTITY_ID_FIRST;
+    if (k < 0) return;
+    if (k >= g_entity_def_by_legacy_cap) {
+        int cap = g_entity_def_by_legacy_cap ? g_entity_def_by_legacy_cap : 256;
+        while (cap <= k) cap *= 2;
+        g_entity_def_by_legacy = xrealloc(g_entity_def_by_legacy, sizeof *g_entity_def_by_legacy * (size_t)cap);
+        memset(g_entity_def_by_legacy + g_entity_def_by_legacy_cap, 0, sizeof *g_entity_def_by_legacy * (size_t)(cap - g_entity_def_by_legacy_cap));
+        g_entity_def_by_legacy_cap = cap;
+    }
+    g_entity_def_by_legacy[k] = i + 1;
+}
+
 void mods_register_entities(void) {
     int next = MOD_ENTITY_ID_FIRST;
     if (!g_active) return;
     /* this runs again for the Forge layer's late registrations: carry on from the ids the first pass gave out */
-    for (int i = 0; i < g_entity_def_count; i++) if (g_entity_defs[i].legacy_id >= next) next = g_entity_defs[i].legacy_id + 1;
+    for (int i = 0; i < g_entity_def_count; i++) if (g_entity_defs[i]->legacy_id >= next) next = g_entity_defs[i]->legacy_id + 1;
     for (int i = 0; i < g_entity_def_count; i++) {
-        ModEntityDef *d = &g_entity_defs[i];
+        ModEntityDef *d = g_entity_defs[i];
         const EntityType *base = entity_type_by_name(d->base), *added;
         EntityType t;
         char full[160], old[160];
@@ -1177,6 +1462,7 @@ void mods_register_entities(void) {
             added = entity_type_register_mod(&t, NULL);
             if (!added) { fail(d->mod, "entity \"%s\" could not be registered (table full or name taken)", d->name); continue; }
             d->legacy_id = next++;
+            entity_def_index(i, d->legacy_id);
             if (d->sim && g_forge_sim_type_hook) g_forge_sim_type_hook(added, d);
             continue;
         }
@@ -1193,11 +1479,14 @@ void mods_register_entities(void) {
         t.egg_secondary = d->egg_secondary;
         t.loot_table = NULL;               /* a mod mob drops what its Lua on_death gives it, not the base's loot */
         t.vt = NULL;                       /* entity_type_register_mod takes the base's resolved table */
-        if (d->java > 0) t.flags |= ETF_SCRIPTED;   /* its Java onLivingUpdate runs after the base's tick */
+        if (d->java > 0 || d->lua_behaviour) t.flags |= ETF_SCRIPTED;   /* its Java onLivingUpdate (or Lua on_tick)
+                                                                          * runs after the base's tick */
+        if (d->loot_table[0]) t.loot_table = xstrdup(d->loot_table);
         if (d->sim) t.flags = sim_type_flags(t.flags, d->sim);   /* ... or its Java is its whole simulation */
         added = entity_type_register_mod(&t, base);
         if (!added) { fail(d->mod, "entity \"%s\" could not be registered (table full or name taken)", d->name); continue; }
         d->legacy_id = next++;
+        entity_def_index(i, d->legacy_id);
         if (d->sim && g_forge_sim_type_hook) g_forge_sim_type_hook(added, d);
     }
 }
@@ -1208,6 +1497,32 @@ void mods_register_entities(void) {
 /* A Forge entity's attributes are whatever its applyEntityAttributes set (forge_bridge.c asks the Java class once
  * per type); its per-tick overrides run through g_mods_entity_tick_hook, which forge_bridge.c also sets. */
 void (*g_forge_entity_created_hook)(int handle, struct Entity *e);
+void (*g_forge_entity_tick_hook)(struct Entity *e);
+int (*g_forge_entity_interact_hook)(struct Entity *e, struct Entity *player, int hand);
+int (*g_forge_entity_attack_from_hook)(struct Entity *e, const struct DamageSource *s, float amount, int *result);
+
+/* entity.h's g_mods_entity_tick/interact/attack_from hooks: the subclass's override, which is the Forge mod's Java
+ * for a Forge type and the Lua mod's function for a Lua one. Only ETF_SCRIPTED types get here. */
+static void mod_entity_tick(struct Entity *e) {
+    const ModEntityDef *d = e && e->type ? mods_entity_def_by_id(e->type->legacy_id) : NULL;
+    if (!d) return;
+    if (d->java > 0) { if (g_forge_entity_tick_hook) g_forge_entity_tick_hook(e); return; }
+    if (d->lua_behaviour && e->world && !e->world->is_remote) modlua_entity_tick(d->mod, d->name, e);
+}
+
+static int mod_entity_interact(struct Entity *e, struct Entity *player, int hand) {
+    const ModEntityDef *d = e && e->type ? mods_entity_def_by_id(e->type->legacy_id) : NULL;
+    if (!d) return 0;
+    if (d->java > 0) return g_forge_entity_interact_hook ? g_forge_entity_interact_hook(e, player, hand) : 0;
+    return d->lua_behaviour && e->world && !e->world->is_remote ? modlua_entity_interact(d->mod, d->name, e, player, hand) : 0;
+}
+
+static int mod_entity_attack_from(struct Entity *e, const struct DamageSource *s, float amount, int *result) {
+    const ModEntityDef *d = e && e->type ? mods_entity_def_by_id(e->type->legacy_id) : NULL;
+    if (!d) return 0;
+    if (d->java > 0) return g_forge_entity_attack_from_hook ? g_forge_entity_attack_from_hook(e, s, amount, result) : 0;
+    return d->lua_behaviour && e->world && !e->world->is_remote ? modlua_entity_hurt(d->mod, d->name, e, s, amount, result) : 0;
+}
 
 static void mod_entity_created(struct Entity *e) {
     const ModEntityDef *d;
@@ -1223,7 +1538,9 @@ static void mod_entity_created(struct Entity *e) {
     }
     if (d->speed > 0.0f) living_register_attr(e, ATTR_MOVEMENT_SPEED, (double)d->speed);
     if (d->attack_damage > 0.0f) living_register_attr(e, ATTR_ATTACK_DAMAGE, (double)d->attack_damage);
+    if (g_mods_lua_entity_created_hook) g_mods_lua_entity_created_hook(d, e);   /* [luaent] its initEntityAI */
 }
+void (*g_mods_lua_entity_created_hook)(const ModEntityDef *d, struct Entity *e);   /* [luaent] mod_lua_mob.c */
 
 /* ---- the block class ----
  * One class for every mod block, completed from BLOCK_BASE like any other. It overrides exactly two things: where
@@ -1240,11 +1557,21 @@ static int mod_model_location(const Block *b, BState s, char *file, int flen, ch
     return 1;
 }
 
-/* A mod block's states are its metadata values (ModBlockDef.props: at most 16 of them) */
+/* A mod block's states are its metadata values (ModBlockDef.props: at most 16 of them) - or, for a block with
+ * properties its metadata does not store, getStateFromMeta / getMetaFromState as the mod gave them (state_meta) */
 static BState mod_state_from_meta(const Block *b, int meta) {
+    const ModBlockDef *d = (const ModBlockDef *)b->data;
+    if (d && d->state_meta) {
+        int i = meta >= 0 && meta < 16 ? d->meta_state[meta] : -1;
+        return i >= 0 && i < b->state_count ? BS_MAKE(b->id, i) : b->default_state;
+    }
     return b->state_count <= 16 && meta >= 0 && meta < b->state_count ? BS_MAKE(b->id, meta) : b->default_state;
 }
-static int mod_meta_from_state(const Block *b, BState s) { return b->state_count <= 16 ? BS_INDEX(s) & 15 : 0; }
+static int mod_meta_from_state(const Block *b, BState s) {
+    const ModBlockDef *d = (const ModBlockDef *)b->data;
+    if (d && d->state_meta) return BS_INDEX(s) < b->state_count ? d->state_meta[BS_INDEX(s)] & 15 : 0;
+    return b->state_count <= 16 ? BS_INDEX(s) & 15 : 0;
+}
 
 /* ---- the behaviour: the front end that registered the block answers (mods.h, ModBlockHooks) */
 static ModBlockHooks g_block_hooks[2];
@@ -1261,6 +1588,8 @@ static const ModBlockHooks *bhooks(const Block *b, uint32_t bit) {
     return (d->callbacks & bit) && g_block_hooks_set[f] ? &g_block_hooks[f] : NULL;
 }
 #define BDEF(b) ((const ModBlockDef *)(b)->data)
+/* [luaent] mods_blocks.c reaches the same hooks */
+const ModBlockHooks *mods_block_hooks_for(const struct Block *b, uint32_t bit) { return b && b->data ? bhooks(b, bit) : NULL; }
 
 int (*g_forge_bonemeal_hook)(struct World *w, struct Entity *player, int x, int y, int z, int hand);
 
@@ -1323,9 +1652,15 @@ static void mod_neighbor_changed(const Block *b, BState s, World *w, int x, int 
     mods_unlock();
 }
 
+/* A Forge block's ticks take the bus lock alone (mods_lock_forge), as every other entry into the Forge layer does:
+ * its code cannot run Lua, and an event it fires that a Lua handler listens to takes the tick lock on its way
+ * (mods_fire). With mods_lock, Block.randomDisplayTick on the client's thread waited for whatever was left of the
+ * server's tick each time - in a Twilight Forest canopy, a few hundred times a second. A Lua block's take both. */
 static void mod_tick_kind(const Block *b, World *w, int x, int y, int z, BState s, int kind) {
     const ModBlockHooks *h = bhooks(b, (uint32_t)kind);
-    mods_lock();
+    const char *site = kind == MOD_BCB_DISPLAY ? "display_tick" : kind == MOD_BCB_RANDOM ? "random_tick" : "update_tick";
+    if (BDEF(b)->java > 0) mods_lock_forge_at(site);
+    else mods_lock_at(site);
     h->tick(h->ctx, BDEF(b), w, x, y, z, s, kind);
     mods_unlock();
 }
@@ -1450,7 +1785,8 @@ static int parse_props(const char *spec, Property *out, int max, int *states, co
         out[n].count = vc;
         n++;
         total *= vc;
-        if (total > 16) { *err = "more than 16 states: every state of a mod block is a metadata value"; goto bad; }
+        /* past 16 states the metadata cannot hold them all: mods_queue_block wants the block's own mapping then */
+        if (total > 0xFFFF) { *err = "more states than a block can have (65535)"; goto bad; }
         p += len;
         if (*p == ';') p++;
     }
@@ -1527,6 +1863,7 @@ static void setup_mod_block(Block *b, ModBlockDef *d) {
         }
     }
     if (d->callbacks & MOD_BCB_RANDOM) b->flags |= BF_TICKS_RANDOMLY;
+    mods_blocks_settle(b);   /* [luaent] its shape's fullBlock and lightOpacity, from its default state */
 }
 
 /* A Forge block's drops are its Java getItemDropped / quantityDropped / damageDropped, which is exactly what
@@ -1647,13 +1984,15 @@ int (*g_forge_fluid_hook)(int op, const struct Block *b, struct World *w, int x,
 
 void mods_block_extra(int want_id, const char *props, const char *values, const int *flags, int fluid) {
     ModBlockDef *d = NULL;
-    for (int i = 0; i < g_block_def_count; i++)
-        if (g_block_defs[i].want_id == want_id || (g_block_defs[i].want_id <= 0 && g_block_defs[i].id == want_id)) { d = &g_block_defs[i]; break; }
+    if (want_id > 0 && want_id < 4096 && g_block_def_by_want[want_id]) d = g_block_defs[g_block_def_by_want[want_id] - 1];
+    for (int i = 0; !d && i < g_block_def_count; i++)
+        if (g_block_defs[i]->want_id <= 0 && g_block_defs[i]->id == want_id) d = g_block_defs[i];
     if (!d) return;
     for (int m = 0; m < 16; m++) d->state_flags[m] = (uint8_t)flags[m];
     d->has_state_flags = 1;
     d->fluid = fluid & 15;
-    d->fluid_layer = fluid >> 4;     /* the Java block's getRenderLayer + 1 (a fluid's) */
+    d->render_layer = (fluid >> 4) & 15;   /* the Java block's BlockRenderLayer + 1 (Blocks.pushExtra) */
+    d->leaves_layer = (fluid >> 8) & 1;    /* ... which follows the graphics setting, as leaves' does */
     if (props && props[0]) {
         ForeignProps *f = xcalloc(1, sizeof *f);
         const char *p = props;
@@ -1702,7 +2041,14 @@ static void settle_mod_block_extra(Block *b, const ModBlockDef *d) {
     if (d->foreign) b->flags |= BF_FOREIGN_PROPS;
     if (d->fluid == MOD_FLUID_LIQUID) b->flags |= BF_MOD_LIQUID;
     if (d->fluid == MOD_FLUID_FORGE) b->flags |= BF_MOD_FLUID;
-    if (d->fluid && d->fluid_layer > 0 && d->fluid_layer <= LAYER_COUNT) b->layer = (RenderLayer)(d->fluid_layer - 1);
+    /* the layer the Java block says it is drawn in (getRenderLayer / canRenderInLayer), rather than the guess from its
+     * opacity: an ore whose model is a stone and an ore overlay with holes in it is a full, opaque cube drawn
+     * CUTOUT_MIPPED, and drawn solid the overlay's see-through texels hide the stone (Underground Biomes' ores looked
+     * like vanilla's). A BlockLeaves, or a block drawn as leaves are (Twilight Forest's giant leaves ask vanilla's), is
+     * drawn in the engine's leaves' layer, which follows the graphics setting. */
+    if (d->leaves_layer) b->flags |= BF_LEAVES;
+    if (d->render_layer > 0 && d->render_layer <= LAYER_COUNT && !(b->flags & BF_LEAVES))
+        b->layer = (RenderLayer)(d->render_layer - 1);
 }
 
 static void settle_mod_block_shape(Block *b, const ModBlockDef *d) {
@@ -1753,6 +2099,7 @@ static const BlockClass *mod_block_class(void) {
         g_mod_block_class.collision_box = mod_collision_box;
         g_mod_block_class.can_collide_check = mod_can_collide_check;
         g_mod_block_class.render_type = mod_render_type;
+        mods_blocks_class(&g_mod_block_class);   /* [luaent] shapes, states past the metadata, comparators */
         g_mod_block_class_ready = 1;
         g_block_foreign_prop_hook = mod_foreign_prop;
     }
@@ -1763,14 +2110,20 @@ void mods_register_blocks(void) {
     int next = MOD_BLOCK_ID_FIRST;
     if (!g_active) return;
     for (int i = 0; i < g_block_def_count; i++) {
-        ModBlockDef *d = &g_block_defs[i];
+        ModBlockDef *d = g_block_defs[i];
         char full[160];
         Block *b;
         if (d->id >= 0) continue;          /* registered by an earlier pass: this runs again for the Forge layer */
         if (d->want_id > 0) {
             /* A Forge block keeps the id Forge's registry gave it, so that the state ids the Java side computes
              * (Block.getStateId) and the engine's legacy ids are the same numbers. */
-            if (d->want_id >= 4096 || BLOCKS[d->want_id]) { fail(d->mod, "block id %d for \"%s\" is taken", d->want_id, d->name); continue; }
+            if (d->want_id >= 4096 || BLOCKS[d->want_id]) {
+                char why[96];
+                snprintf(why, sizeof why, "block id %d, which Forge's registry gave it, is the engine's already", d->want_id);
+                fail(d->mod, "block id %d for \"%s\" is taken", d->want_id, d->name);
+                mods_registry_full("block", d->mod, d->name, why);
+                continue;
+            }
             snprintf(full, sizeof full, "%s:%s", d->mod, d->name);
             b = block_register(d->want_id, xstrdup(full), mod_block_class(), material_at(d->material), 0);
             b->data = d;
@@ -1789,7 +2142,7 @@ void mods_register_blocks(void) {
             continue;
         }
         while (next < 4096 && BLOCKS[next]) next++;
-        if (next >= 4096) { fail(d->mod, "no free block id left for \"%s\"", d->name); continue; }
+        if (next >= 4096) { fail(d->mod, "no free block id left for \"%s\"", d->name); mods_registry_full("block", d->mod, d->name, "no free block id left (4096 in all)"); continue; }
         /* "examplemod:copper_block": block_by_name strips only "minecraft:", so a mod block is reached by its
          * full name and can never collide with a vanilla one */
         snprintf(full, sizeof full, "%s:%s", d->mod, d->name);
@@ -1817,7 +2170,7 @@ void mods_register_items(void) {
      * first (the Forge layer registers late) only adds what is new. A Forge block's item is a Forge ItemBlock
      * registered as an item in its own right, so it is not made here. */
     for (int i = 0; i < g_block_def_count; i++) {
-        ModBlockDef *d = &g_block_defs[i];
+        ModBlockDef *d = g_block_defs[i];
         char full[160], key[160];
         if (d->id < 0 || g_block_item_done[i] || d->java > 0) continue;
         snprintf(full, sizeof full, "%s:%s", d->mod, d->name);
@@ -1826,18 +2179,55 @@ void mods_register_items(void) {
         g_block_item_done[i] = 1;
     }
     for (int i = 0; i < g_item_def_count; i++) {
-        ModItemDef *d = &g_item_defs[i];
+        ModItemDef *d = g_item_defs[i];
         char full[160], key[160];
         if (d->id >= 0) continue;
         snprintf(full, sizeof full, "%s:%s", d->mod, d->name);
         snprintf(key, sizeof key, "%s.%s", d->mod, d->name);
         /* a Forge item names the block it places (an ItemBlock), and its use is always Java's */
         d->id = item_register_mod(full, key, d->block_id, d->max_stack > 0 ? d->max_stack : 64, d->has_use || d->java > 0);
+        if (d->id < 0) mods_registry_full("item", d->mod, d->name, "no free item id left (Forge's limit is 31999)");
+        if (d->id >= 0 && d->id < ITEM_ID_LIMIT) {
+            if (!g_item_def_by_id) g_item_def_by_id = xcalloc(ITEM_ID_LIMIT, sizeof *g_item_def_by_id);
+            g_item_def_by_id[d->id] = i + 1;
+        }
         if (d->id >= 0 && d->java > 0) item_set_mod(d->id, d->java, d->max_damage, d->has_subtypes);
+    }
+    /* a Lua item's kind - a tool, a weapon, armour, food - once every item exists, so its repair material can be one */
+    for (int i = 0; i < g_item_def_count; i++) {
+        ModItemDef *d = g_item_defs[i];
+        if (d->id < 0 || !d->has_kind || d->java > 0) continue;
+        ItemModKind k;
+        memset(&k, 0, sizeof k);
+        k.kind = d->kind;
+        k.max_damage = d->uses;
+        k.harvest_level = d->harvest_level;
+        k.efficiency = d->efficiency;
+        k.attack_damage = d->attack_damage;
+        k.attack_speed = d->attack_speed;
+        k.enchantability = d->enchantability;
+        k.armor_slot = d->armor_slot;
+        k.armor_points = d->armor_points;
+        k.toughness = d->toughness;
+        k.armor_texture = d->armor_texture;
+        k.equip_sound = d->equip_sound;
+        k.hunger = d->hunger;
+        k.saturation = d->saturation;
+        k.always_edible = d->always_edible;
+        k.eat_ticks = d->eat_ticks;
+        k.repair_item = -1;
+        k.lua_use = d->has_use;
+        if (d->repair[0]) {
+            const Item *r = item_by_name(d->repair);
+            if (r) k.repair_item = r->id;
+            else fail(d->mod, "item \"%s\" is repaired with \"%s\", which is not an item", d->name, d->repair);
+        }
+        item_set_mod_kind(d->id, &k);
+        d->has_kind = 0;                               /* once: a later pass (the Forge layer's) does not redo it */
     }
     /* drops are resolved now that every mod item exists */
     for (int i = 0; i < g_block_def_count; i++) {
-        ModBlockDef *d = &g_block_defs[i];
+        ModBlockDef *d = g_block_defs[i];
         const Item *it;
         if (d->id < 0 || !d->drop[0]) continue;
         it = item_by_name(d->drop);
@@ -1852,9 +2242,17 @@ void mods_register_items(void) {
  * no tab (tab = "none") is left out entirely and is then reachable only through /give, which is what Forge's
  * own default does. */
 /* one creative entry, or its subtypes when the item has them */
+/* an item's subtypes, by its engine id: index + 1 into g_subtypes */
+static int *g_subtype_of;
+static int g_creative_dirty;          /* a subtype list changed: the creative list is built again when next asked */
+
+static const Subtypes *subtypes_of(int item_id) {
+    if (!g_subtype_of || item_id < 0 || item_id >= ITEM_ID_LIMIT || !g_subtype_of[item_id]) return NULL;
+    return &g_subtypes[g_subtype_of[item_id] - 1];
+}
+
 static int creative_add(int n, int item_id, int tab) {
-    const Subtypes *s = NULL;
-    for (int i = 0; i < g_subtype_count; i++) if (g_subtypes[i].item_id == item_id) { s = &g_subtypes[i]; break; }
+    const Subtypes *s = subtypes_of(item_id);
     int want = n + (s ? s->count : 1);
     if (want > g_creative_cap) {
         while (want > g_creative_cap) g_creative_cap = g_creative_cap ? g_creative_cap * 2 : 1024;
@@ -1879,8 +2277,9 @@ static int creative_add(int n, int item_id, int tab) {
 
 void mods_creative_subtypes(int item_id, int count, const int *damages, struct Nbt *const *tags) {
     Subtypes *s = NULL;
-    if (count < 0) return;             /* 0 is a list of its own: getSubItems gave the item's tab nothing */
-    for (int i = 0; i < g_subtype_count; i++) if (g_subtypes[i].item_id == item_id) { s = &g_subtypes[i]; break; }
+    if (count < 0 || item_id < 0 || item_id >= ITEM_ID_LIMIT) return;   /* 0 is a list of its own: getSubItems gave the item's tab nothing */
+    if (!g_subtype_of) g_subtype_of = xcalloc(ITEM_ID_LIMIT, sizeof *g_subtype_of);
+    if (g_subtype_of[item_id]) s = &g_subtypes[g_subtype_of[item_id] - 1];
     if (s) {
         for (int k = 0; k < s->count; k++) nbt_free(s->tag[k]);
         free(s->damage);
@@ -1891,6 +2290,7 @@ void mods_creative_subtypes(int item_id, int count, const int *damages, struct N
             g_subtypes = xrealloc(g_subtypes, sizeof *g_subtypes * (size_t)g_subtype_cap);
         }
         s = &g_subtypes[g_subtype_count++];
+        g_subtype_of[item_id] = g_subtype_count;
     }
     s->item_id = item_id;
     s->count = count;
@@ -1900,24 +2300,24 @@ void mods_creative_subtypes(int item_id, int count, const int *damages, struct N
         s->damage[k] = damages[k];
         s->tag[k] = tags && tags[k] ? nbt_clone(tags[k]) : NULL;
     }
-    build_creative();
+    g_creative_dirty = 1;   /* one call per item, thousands of them: the list is built once, when it is next read */
 }
 
 static void build_creative(void) {
     int n = 0;
     for (int i = 0; i < g_block_def_count; i++) {
         const Item *it;
-        if (g_block_defs[i].id < 0 || g_block_tab[i] == MOD_TAB_NONE) continue;
+        if (g_block_defs[i]->id < 0 || g_block_tab[i] == MOD_TAB_NONE) continue;
         /* a Forge block is in creative through its ItemBlock, an item in its own right (below), as vanilla's
          * creative menu lists items only: listing the block too put each one there twice */
-        if (g_block_defs[i].java > 0) continue;
-        it = item_from_block(BLOCKS[g_block_defs[i].id]);
+        if (g_block_defs[i]->java > 0) continue;
+        it = item_from_block(BLOCKS[g_block_defs[i]->id]);
         if (!it) continue;
         n = creative_add(n, it->id, g_block_tab[i]);
     }
     for (int i = 0; i < g_item_def_count; i++) {
-        if (g_item_defs[i].id < 0 || g_item_tab[i] == MOD_TAB_NONE) continue;
-        n = creative_add(n, g_item_defs[i].id, g_item_tab[i]);
+        if (g_item_defs[i]->id < 0 || g_item_tab[i] == MOD_TAB_NONE) continue;
+        n = creative_add(n, g_item_defs[i]->id, g_item_tab[i]);
     }
     for (int t = 0; t < g_tab_def_count; t++) {
         const Item *it = g_tab_defs[t].icon[0] ? item_by_name(g_tab_defs[t].icon) : NULL;
@@ -1937,7 +2337,10 @@ static void build_creative(void) {
     g_creative.tab_count = g_tab_def_count;
 }
 
-const ModCreative *mods_creative(void) { return &g_creative; }
+const ModCreative *mods_creative(void) {
+    if (g_creative_dirty) { g_creative_dirty = 0; build_creative(); }
+    return &g_creative;
+}
 
 static char **g_injected;               /* key, value, key, value ... (mods_lang_inject) */
 static int g_injected_count, g_injected_cap;
@@ -1964,28 +2367,29 @@ void mods_lang(void) {
     /* LanguageMap.inject's entries win over the files, as its putAll does, whenever the table is rebuilt */
     for (int i = 0; i < g_injected_count; i += 2) i18n_put(g_injected[i], g_injected[i + 1]);
     if (!g_active) return;
+    mods_reg_lang();   /* luareg: potions, potion types, enchantments, careers */
     /* A display name given in Lua is the simplest thing a mod can do, and it goes straight into the table rather
      * than through a .lang file. A mod that ships assets/lang/en_us.lang has already been merged by
      * assets_load_all before this runs, so the file wins where both name the same key - the same way a resource
      * pack wins over the default resources. */
     for (int i = 0; i < g_block_def_count; i++) {
         char key[200];
-        if (!g_block_defs[i].display[0]) continue;
-        snprintf(key, sizeof key, "tile.%s.%s.name", g_block_defs[i].mod, g_block_defs[i].name);
-        if (!i18n_has(key)) i18n_put(key, g_block_defs[i].display);
+        if (!g_block_defs[i]->display[0]) continue;
+        snprintf(key, sizeof key, "tile.%s.%s.name", g_block_defs[i]->mod, g_block_defs[i]->name);
+        if (!i18n_has(key)) i18n_put(key, g_block_defs[i]->display);
     }
     for (int i = 0; i < g_item_def_count; i++) {
         char key[200];
-        if (!g_item_defs[i].display[0]) continue;
-        snprintf(key, sizeof key, "item.%s.%s.name", g_item_defs[i].mod, g_item_defs[i].name);
-        if (!i18n_has(key)) i18n_put(key, g_item_defs[i].display);
+        if (!g_item_defs[i]->display[0]) continue;
+        snprintf(key, sizeof key, "item.%s.%s.name", g_item_defs[i]->mod, g_item_defs[i]->name);
+        if (!i18n_has(key)) i18n_put(key, g_item_defs[i]->display);
     }
     for (int i = 0; i < g_entity_def_count; i++) {
         char key[200];
-        if (!g_entity_defs[i].display[0]) continue;
+        if (!g_entity_defs[i]->display[0]) continue;
         /* EntityList.getTranslationName: entity.<name>.name, and a mod type's name is "<mod>.<name>" */
-        snprintf(key, sizeof key, "entity.%s.%s.name", g_entity_defs[i].mod, g_entity_defs[i].name);
-        if (!i18n_has(key)) i18n_put(key, g_entity_defs[i].display);
+        snprintf(key, sizeof key, "entity.%s.%s.name", g_entity_defs[i]->mod, g_entity_defs[i]->name);
+        if (!i18n_has(key)) i18n_put(key, g_entity_defs[i]->display);
     }
     for (int i = 0; i < g_gui_def_count; i++) {
         char key[200];
@@ -2012,19 +2416,18 @@ const char *mods_item_model_name(int item_id, int damage) {
     static char buf[160];
     (void)damage;
     if (!g_active) return NULL;
-    for (int i = 0; i < g_item_def_count; i++)
-        if (g_item_defs[i].id == item_id) {
-            snprintf(buf, sizeof buf, "%s/%s", g_item_defs[i].mod, g_item_defs[i].name);
-            return buf;
-        }
-    for (int i = 0; i < g_block_def_count; i++) {
-        const Item *it;
-        if (g_block_defs[i].id < 0) continue;
-        it = item_from_block(BLOCKS[g_block_defs[i].id]);
-        if (it && it->id == item_id) {
-            snprintf(buf, sizeof buf, "%s/%s", g_block_defs[i].mod, g_block_defs[i].name);
-            return buf;
-        }
+    const ModItemDef *d = item_def_by_id(item_id);
+    if (d) {
+        snprintf(buf, sizeof buf, "%s/%s", d->mod, d->name);
+        return buf;
+    }
+    /* a Lua block's item form: its block's def */
+    const Item *it = item_by_id(item_id);
+    const Block *b = it ? block_from_item(it) : NULL;
+    for (int i = 0; b && i < g_block_def_count; i++) {
+        if (g_block_defs[i]->id != b->id || g_block_defs[i]->java > 0) continue;
+        snprintf(buf, sizeof buf, "%s/%s", g_block_defs[i]->mod, g_block_defs[i]->name);
+        return buf;
     }
     return NULL;
 }
@@ -2046,10 +2449,8 @@ static int split_item_name(const struct Item *it, char *mod, size_t mod_len, con
 int (*g_forge_item_use_hook)(int handle, struct Entity *player, struct World *w, int on_block,
                              int x, int y, int z, int hand, int face, float hx, float hy, float hz);
 
-static const ModItemDef *item_def_of(const struct Item *it) {
-    for (int i = 0; i < g_item_def_count; i++) if (g_item_defs[i].id == it->id) return &g_item_defs[i];
-    return NULL;
-}
+static const ModItemDef *item_def_of(const struct Item *it) { return it ? item_def_by_id(it->id) : NULL; }
+int g_mods_use_hand;   /* [luaent] the hand of the item use modlua_item_use is called for */
 
 int mods_item_use_on_block(const struct Item *it, struct Entity *player, struct World *w,
                            int x, int y, int z, int hand, int face, float hx, float hy, float hz) {
@@ -2060,7 +2461,24 @@ int mods_item_use_on_block(const struct Item *it, struct Entity *player, struct 
     d = item_def_of(it);
     if (d && d->java > 0) return g_forge_item_use_hook ? g_forge_item_use_hook(d->java, player, w, 1, x, y, z, hand, face, hx, hy, hz) : 0;
     if (!split_item_name(it, mod, sizeof mod, &name)) return 0;
+    g_mods_use_hand = hand;   /* [luaent] the callback's e.hand and e.stack */
     return modlua_item_use(mod, name, "on_use_block", player, w, x, y, z);
+}
+
+/* r4: Item.getEntityLifespan(stack, world) for a Lua item: sc.items.register's entity_lifespan, a number or the mod's
+ * function of the stack and the world (EntityItem's constructor asks, through item.c's item_entity_lifespan) */
+int mods_item_entity_lifespan(const struct ItemStack *s, struct World *w, int *out) {
+    char mod[64];
+    const char *name;
+    const struct Item *it;
+    const ModItemDef *d;
+    if (!g_active || !s || s->id <= 0 || !(it = item_by_id(s->id)) || !(d = item_def_of(it)) || d->java > 0) return 0;
+    if (d->lifespan_fn) {
+        if (!split_item_name(it, mod, sizeof mod, &name)) return 0;
+        return modlua_item_lifespan(mod, name, s, w, out);
+    }
+    if (d->lifespan > 0) { *out = d->lifespan; return 1; }
+    return 0;
 }
 
 int mods_item_right_click(const struct Item *it, struct World *w, struct Entity *player, int hand) {
@@ -2071,12 +2489,22 @@ int mods_item_right_click(const struct Item *it, struct World *w, struct Entity 
     d = item_def_of(it);
     if (d && d->java > 0) return g_forge_item_use_hook ? g_forge_item_use_hook(d->java, player, w, 0, 0, 0, 0, hand, 0, 0, 0, 0) : 0;
     if (!split_item_name(it, mod, sizeof mod, &name)) return 0;
+    g_mods_use_hand = hand;   /* [luaent] */
     return modlua_item_use(mod, name, "on_use", player, w, 0, 0, 0);
+}
+
+/* luareg: Loader.isModLoaded for a condition or a check of a mod's - a Lua mod that loaded, or a Forge mod's jar */
+int mods_mod_present(const char *modid) {
+    for (int i = 0; modid && g_active && i < g_mod_count; i++) if (g_mods[i].loaded && !strcmp(g_mods[i].id, modid)) return 1;
+    for (int i = 0; modid && i < g_forge_source_count; i++) if (!strcmp(g_forge_sources[i].id, modid)) return 1;
+    return 0;
 }
 
 /* advancements.h g_adv_namespaces_hook: the Forge mods' namespaces, whose jars' advancements load beside vanilla's */
 static int forge_namespaces(const char **out, int max) {
     int n = 0;
+    /* luareg: the Lua mods' assets/advancements first (they load before the Forge mods), then the Forge jars' */
+    for (int i = 0; g_active && i < g_mod_count && n < max; i++) if (g_mods[i].loaded) out[n++] = g_mods[i].id;
     for (int i = 0; i < g_forge_source_count && n < max; i++) out[n++] = g_forge_sources[i].id;
     return n;
 }
@@ -2098,6 +2526,13 @@ static uint8_t *forge_jar_asset(void *ctx, const char *ns, const char *path, siz
         if (again) continue;
         if ((d = zip_read(m->zip, p, len)) != NULL) return d;
     }
+    return NULL;
+}
+
+/* a file inside the jar a Forge mod came from (its mcmod.info logoFile), or NULL */
+uint8_t *mods_forge_jar_file(const char *modid, const char *name, size_t *len) {
+    for (int i = 0; modid && i < g_forge_source_count; i++)
+        if (!strcmp(g_forge_sources[i].id, modid) && g_forge_sources[i].zip) return mod_read_file(&g_forge_sources[i], name, len);
     return NULL;
 }
 
@@ -2144,15 +2579,21 @@ void mods_add_forge_source(const char *modid, const char *name, const char *jar_
  * because a Forge mod's registry events need the vanilla registries to exist). This registers whatever is new
  * exactly as the first pass registered the Lua mods' - the same ids, the same classes, the same creative list -
  * and gives each new block the treatment blocks_init gave the rest (block_post_register_late). */
+static void chunk_data_event(World *w, int cx, int cz, Nbt *root, int op);   /* [fgmisc] below */
+static void missing_event(WorldMissing *m);                                     /* [fgmisc] below */
+static const FmlHooks FML_HOOKS;
 void mods_flush_late(void) {
     int first_new_block = 0;
     g_active = 1;
     g_mods_world_hook = world_event;
     g_mods_chunk_watch_hook = chunk_watch_event;
-    for (int i = 0; i < g_block_def_count; i++) if (g_block_defs[i].id < 0) { first_new_block = i; break; }
+    g_mods_chunk_data_hook = chunk_data_event;   /* [fgmisc] */
+    g_mods_missing_hook = missing_event;         /* [fgmisc] */
+    g_fml_hooks = &FML_HOOKS;                    /* [fgmisc] a modded game is a Forge game on the wire */
+    for (int i = 0; i < g_block_def_count; i++) if (g_block_defs[i]->id < 0) { first_new_block = i; break; }
     mods_register_blocks();
     for (int i = first_new_block; i < g_block_def_count; i++)
-        if (g_block_defs[i].id >= 0) block_post_register_late(g_block_defs[i].id);
+        if (g_block_defs[i]->id >= 0) block_post_register_late(g_block_defs[i]->id);
     mods_register_items();
     mods_register_entities();
 }
@@ -2165,6 +2606,7 @@ typedef struct Listener {
     int priority;
     int receive_cancelled;
     int seq;                       /* registration order, to keep equal priorities stable */
+    int bus_only;                  /* the Forge layer's (mods_listen_forge): gated from MOD_EV_FIRST_GATED on */
 } Listener;
 
 #define MAX_LISTENERS 128
@@ -2175,6 +2617,53 @@ static int g_listener_seq;
 /* An event type with any listener but the Forge layer's needs the tick lock as well as the bus lock (mods_lock):
  * the Lua runtime's listeners run Lua code, and a listener nobody declared bus-only is treated as one that may. */
 static unsigned char g_listener_lua[MOD_EV_COUNT];
+
+/* Whether the Forge layer's listener wants an event of the type now (mods_forge_gate): always for the types before
+ * MOD_EV_FIRST_GATED, and for the rest while a Forge handler listens for the event's class. An event whose only
+ * listener is a closed gate is not dispatched at all - no lock, no call. */
+static volatile unsigned char g_forge_gate[MOD_EV_COUNT];
+
+void mods_forge_gate(int type, int on) {
+    if (type >= MOD_EV_FIRST_GATED && type < MOD_EV_COUNT) g_forge_gate[type] = (unsigned char)(on != 0);
+}
+
+static int gate_open(int type, const Listener *l) {
+    return !l->bus_only || type < MOD_EV_FIRST_GATED || g_forge_gate[type];
+}
+
+int mods_listened(int type) {
+    if (!g_active || type < 0 || type >= MOD_EV_COUNT || !g_listener_count[type]) return 0;
+    if (g_listener_lua[type] || type < MOD_EV_FIRST_GATED) return 1;
+    return g_forge_gate[type] != 0;
+}
+
+void mods_event_stacks_free(ModEvent *ev) {
+    for (int i = 0; ev->stacks && i < ev->nstacks; i++) stack_free(&ev->stacks[i]);
+    free(ev->stacks);
+    ev->stacks = NULL;
+    ev->nstacks = 0;
+}
+
+void mods_event_lines_free(ModEvent *ev) {
+    for (int i = 0; ev->lines && i < ev->nlines; i++) free(ev->lines[i]);
+    free(ev->lines);
+    ev->lines = NULL;
+    ev->nlines = 0;
+}
+
+void mods_event_lines_set(ModEvent *ev, char **lines, int n) {
+    if (lines == ev->lines) { ev->nlines = n; return; }
+    mods_event_lines_free(ev);
+    ev->lines = lines;
+    ev->nlines = lines ? n : 0;
+}
+
+void mods_event_stacks_set(ModEvent *ev, ItemStack *st, int n) {
+    if (st == ev->stacks) { ev->nstacks = n; return; }
+    mods_event_stacks_free(ev);
+    ev->stacks = st;
+    ev->nstacks = st ? n : 0;
+}
 
 static void add_listener(int type, int priority, int receive_cancelled, ModListener fn, void *ctx, int bus_only);
 
@@ -2203,6 +2692,7 @@ static void add_listener(int type, int priority, int receive_cancelled, ModListe
     g_listeners[type][i].priority = priority;
     g_listeners[type][i].receive_cancelled = receive_cancelled;
     g_listeners[type][i].seq = g_listener_seq++;
+    g_listeners[type][i].bus_only = bus_only;
     g_listener_count[type] = n + 1;
     if (!bus_only) g_listener_lua[type] = 1;
 }
@@ -2217,7 +2707,7 @@ int mods_fire(ModEvent *ev) {
     int n;
     if (!g_active || ev->type < 0 || ev->type >= MOD_EV_COUNT) return 1;
     n = g_listener_count[ev->type];
-    if (!n) return 1;
+    if (!n || !mods_listened(ev->type)) return 1;
     /* The threading rule. The integrated server runs on a thread of its own, and its events (a block broken, a
      * player joining) reach the bus there; the listeners - the Lua state, the Java side - are not reentrant across
      * threads, so a whole dispatch holds the bus lock (mods_lock), and the other thread waits for it. The lock is
@@ -2227,6 +2717,7 @@ int mods_fire(ModEvent *ev) {
     else mods_lock_forge();
     for (int i = 0; i < n; i++) {
         if (ev->cancelled && !g_listeners[ev->type][i].receive_cancelled) continue;
+        if (!gate_open(ev->type, &g_listeners[ev->type][i])) continue;
         g_listeners[ev->type][i].fn(g_listeners[ev->type][i].ctx, ev);
         /* Forge's Event.setCanceled throws on an event that is not cancellable; here the flag is simply not
          * honoured, so a listener that sets it on a tick event is a mistake with no consequences. */
@@ -2304,24 +2795,124 @@ static void wait_end(double t0) {
     if (d > g_bus_wait_max_s) g_bus_wait_max_s = d;
 }
 
+/* SC_JNILOG=1: every five seconds, each call site that entered the mods' code (the function that called mods_lock or
+ * mods_lock_forge - for the Forge layer, one crossing into the JVM each), per thread: entries per second, the time
+ * the outermost entries held the bus lock and the time they waited for it. All of it is updated with the bus lock
+ * held, so the two threads never race on it. Off, the cost is one branch per entry. */
+#define JL_SITES 256
+typedef struct { const char *site; int n[2]; double held[2], wait[2]; } JniSite;
+static JniSite g_jl[JL_SITES];
+static int g_jl_count, g_jl_on = -1;
+static double g_jl_window;
+static __thread const char *t_jl_site;      /* the outermost entry's site, while this thread holds the bus lock */
+static int g_jl_gen_yields, g_jl_gen_refused; /* mods_gen_yield_point's, in the window, and the ones its check refused */
+static __thread double t_jl_t0;
+
+static int jl_enabled(void) {
+    if (g_jl_on < 0) g_jl_on = getenv("SC_JNILOG") != NULL;
+    return g_jl_on;
+}
+
+static JniSite *jl_site(const char *site) {
+    for (int i = 0; i < g_jl_count; i++) if (g_jl[i].site == site) return &g_jl[i];
+    if (g_jl_count == JL_SITES) return NULL;
+    g_jl[g_jl_count].site = site;
+    return &g_jl[g_jl_count++];
+}
+
+static int jl_cmp(const void *a, const void *b) {
+    const JniSite *x = a, *y = b;
+    double hx = x->held[0] + x->held[1] + x->wait[0], hy = y->held[0] + y->held[1] + y->wait[0];
+    return hx < hy ? 1 : hx > hy ? -1 : 0;
+}
+
+static void jl_report(double now) {
+    double secs = now - g_jl_window;
+    int total[2] = {0, 0};
+    double held[2] = {0, 0}, wait[2] = {0, 0};
+    qsort(g_jl, (size_t)g_jl_count, sizeof g_jl[0], jl_cmp);
+    for (int i = 0; i < g_jl_count; i++)
+        for (int t = 0; t < 2; t++) { total[t] += g_jl[i].n[t]; held[t] += g_jl[i].held[t]; wait[t] += g_jl[i].wait[t]; }
+    log_info("jnilog: %.1fs | client %.0f/s held %.1f ms/s waited %.1f ms/s | server %.0f/s held %.1f ms/s waited %.1f ms/s"
+             " | worldgen let the client in %.1f/s (refused %.1f/s)", secs, total[0] / secs, held[0] / secs * 1e3,
+             wait[0] / secs * 1e3, total[1] / secs, held[1] / secs * 1e3, wait[1] / secs * 1e3, g_jl_gen_yields / secs,
+             g_jl_gen_refused / secs);
+    g_jl_gen_yields = g_jl_gen_refused = 0;
+    for (int i = 0; i < g_jl_count && i < 24; i++) {
+        JniSite *j = &g_jl[i];
+        if (!j->n[0] && !j->n[1]) continue;
+        log_info("jnilog:   %-28s client %8.1f/s %7.2f ms/s wait %7.2f | server %8.1f/s %7.2f ms/s wait %7.2f", j->site,
+                 j->n[0] / secs, j->held[0] / secs * 1e3, j->wait[0] / secs * 1e3, j->n[1] / secs, j->held[1] / secs * 1e3,
+                 j->wait[1] / secs * 1e3);
+    }
+    for (int i = 0; i < g_jl_count; i++) {
+        memset(g_jl[i].n, 0, sizeof g_jl[i].n);
+        memset(g_jl[i].held, 0, sizeof g_jl[i].held);
+        memset(g_jl[i].wait, 0, sizeof g_jl[i].wait);
+    }
+    g_jl_window = now;
+}
+
+/* an entry at site has the bus lock (outer: it took it, waiting from t_wait0) */
+static void jl_enter(const char *site, int outer, double t_wait0) {
+    JniSite *j = jl_site(site);
+    int t = thread_is_client() ? 0 : 1;
+    if (!j) return;
+    j->n[t]++;
+    if (!outer) return;
+    t_jl_site = site;
+    t_jl_t0 = net_time();
+    j->wait[t] += t_jl_t0 - t_wait0;
+}
+
+/* the outermost entry lets the bus lock go */
+static void jl_leave(void) {
+    double now = net_time();
+    JniSite *j = t_jl_site ? jl_site(t_jl_site) : NULL;
+    if (j) j->held[thread_is_client() ? 0 : 1] += now - t_jl_t0;
+    t_jl_site = NULL;
+    if (g_jl_window == 0.0) g_jl_window = now;
+    else if (now - g_jl_window >= 5.0) jl_report(now);
+}
+
+/* threads blocked on the bus lock right now: the server's thread lets one in at a point inside a mod's long worldgen
+ * call (mods_gen_yield_point) */
+static volatile int g_bus_waiters;
+
 static void bus_acquire(int depth) {
     if (!g_bus_mutex) g_bus_mutex = net_mutex_new();
     double t0 = wait_begin();
-    net_mutex_lock(g_bus_mutex);
+    if (!net_mutex_trylock(g_bus_mutex)) {
+        __atomic_add_fetch(&g_bus_waiters, 1, __ATOMIC_SEQ_CST);
+        net_mutex_lock(g_bus_mutex);
+        __atomic_sub_fetch(&g_bus_waiters, 1, __ATOMIC_SEQ_CST);
+    }
     wait_end(t0);
     g_bus_owner = self_id();
     g_bus_depth = depth;
 }
 
+/* how long the client's thread has waited for the tick lock since mods_tick_lock_waited last asked */
+static double g_client_tick_wait;
+
 static void tick_acquire(int depth) {
     if (!g_tick_mutex) g_tick_mutex = net_mutex_new();
-    double t0 = wait_begin();
-    __atomic_add_fetch(&g_tick_waiters, 1, __ATOMIC_SEQ_CST);
-    net_mutex_lock(g_tick_mutex);
-    __atomic_sub_fetch(&g_tick_waiters, 1, __ATOMIC_SEQ_CST);
-    wait_end(t0);
+    if (!net_mutex_trylock(g_tick_mutex)) {
+        double t0 = wait_begin(), c0 = thread_is_client() ? net_time() : 0.0;
+        __atomic_add_fetch(&g_tick_waiters, 1, __ATOMIC_SEQ_CST);
+        net_mutex_lock(g_tick_mutex);
+        __atomic_sub_fetch(&g_tick_waiters, 1, __ATOMIC_SEQ_CST);
+        wait_end(t0);
+        if (c0 > 0.0) g_client_tick_wait += net_time() - c0;
+    }
     g_tick_owner = self_id();
     g_tick_depth = depth;
+}
+
+double mods_tick_lock_waited(void) {
+    double w = g_client_tick_wait;
+    g_client_tick_wait = 0.0;
+    return w;
 }
 
 static void tick_release_all(void) {
@@ -2329,13 +2920,16 @@ static void tick_release_all(void) {
     net_mutex_unlock(g_tick_mutex);
 }
 
-void mods_lock_forge(void) {
-    if (bus_mine()) { g_bus_depth++; return; }
+void mods_lock_forge_at(const char *site) {
+    if (bus_mine()) { g_bus_depth++; if (g_jl_on > 0) jl_enter(site, 0, 0.0); return; }
+    double t0 = jl_enabled() ? net_time() : 0.0;
     bus_acquire(1);
+    if (g_jl_on > 0) jl_enter(site, 1, t0);
 }
 
-void mods_lock(void) {
-    if (!g_tick_in_use || tick_mine()) { mods_lock_forge(); return; }
+void mods_lock_at(const char *site) {
+    if (!g_tick_in_use || tick_mine()) { mods_lock_forge_at(site); return; }
+    double t0 = jl_enabled() ? net_time() : 0.0;
     if (bus_mine()) {
         /* inside a bus-only section: never wait for the tick lock with the bus lock held */
         int depth = g_bus_depth;
@@ -2344,22 +2938,27 @@ void mods_lock(void) {
         tick_acquire(1);
         bus_acquire(depth + 1);
         g_tick_mark = depth + 1;
+        if (g_jl_on > 0) jl_enter(site, 0, 0.0);
         return;
     }
     tick_acquire(1);
     bus_acquire(1);
     g_tick_mark = 1;
+    if (g_jl_on > 0) jl_enter(site, 1, t0);
 }
 
 void mods_unlock(void) {
     if (!bus_mine()) return;
     --g_bus_depth;
     if (g_tick_mark && g_bus_depth < g_tick_mark && tick_mine()) { g_tick_mark = 0; tick_release_all(); }
-    if (g_bus_depth == 0) net_mutex_unlock(g_bus_mutex);
+    if (g_bus_depth == 0) {
+        if (g_jl_on > 0 && t_jl_site) jl_leave();
+        net_mutex_unlock(g_bus_mutex);
+    }
 }
 
-int mods_lock_try(void) {
-    if (bus_mine() || tick_mine()) { mods_lock(); return 1; }
+int mods_lock_try_at(const char *site) {
+    if (bus_mine() || tick_mine()) { mods_lock_at(site); return 1; }
     if (!g_bus_mutex) return 0;                /* made by mods_tick_set_in_use before a second thread exists */
     if (g_tick_in_use) {
         if (!g_tick_mutex || !net_mutex_trylock(g_tick_mutex)) return 0;
@@ -2369,11 +2968,18 @@ int mods_lock_try(void) {
         g_bus_owner = self_id();
         g_bus_depth = 1;
         g_tick_mark = 1;
+        if (jl_enabled()) jl_enter(site, 1, net_time());
         return 1;
     }
-    if (!net_mutex_trylock(g_bus_mutex)) return 0;
+    return mods_lock_forge_try_at(site);
+}
+
+int mods_lock_forge_try_at(const char *site) {
+    if (bus_mine()) { mods_lock_forge_at(site); return 1; }
+    if (!g_bus_mutex || !net_mutex_trylock(g_bus_mutex)) return 0;
     g_bus_owner = self_id();
     g_bus_depth = 1;
+    if (jl_enabled()) jl_enter(site, 1, net_time());
     return 1;
 }
 
@@ -2396,11 +3002,14 @@ void mods_tick_release(void) {
 
 /* The mutex is not fair: a thread that unlocks and at once locks again can starve one that is waiting. So a holder
  * of the outermost tick lock that means to keep it checks for a waiter, and if there is one steps aside - and stays
- * aside for the rest of the waiter's turn. The client's frame takes the lock several times (the tick event, each
- * Lua drawing pass), and a server that took it back after the first would make every one of them wait out another
- * piece of its tick; so the turn lasts until the client's frame is on screen (mods_lock_turn_end), and at most
- * BUS_TURN_MAX_S in case the waiter was some other thread, or the frame is a slow one. Never with the bus lock
- * held: the thread let in may need it. */
+ * aside for the rest of the waiter's turn. The client's frame takes the lock more than once (the start and the end
+ * of each of its ticks, then the Lua mods' drawing callbacks), and a server that took it back after the first would
+ * make each of the others wait out another piece of its tick; so the turn lasts until the client has done what it
+ * needs the lock for this frame - game.c ends it (mods_lock_turn_end) once the drawing callbacks are recorded,
+ * before the frame is drawn, and again after the swap - and at most BUS_TURN_MAX_S in case the waiter was some
+ * other thread, or the ticks are slow ones. A turn that lasted until the frame was on screen kept a server that was
+ * generating terrain standing idle for most of every frame (the performance chapter has the numbers). Never with the
+ * bus lock held: the thread let in may need it. */
 #define BUS_TURN_MAX_S 0.025
 static volatile int g_bus_turn;
 
@@ -2417,6 +3026,60 @@ void mods_lock_yield(void) {
 }
 
 void mods_lock_turn_end(void) { g_bus_turn = 0; }
+
+/* A MOD'S WORLDGEN, LET INTO. A Forge mod's chunk generator and populator are one call into the JVM each, and the
+ * server's thread holds the bus lock for the whole of it: tens of milliseconds a chunk for the Twilight Forest's
+ * populate (its trees, its hollow hills). Every Forge call of the client's frame - the sky, the fog, the mods'
+ * drawing, a chunk's models - waited out whatever was left of it, several times a frame. So the call is let into
+ * while it runs, at its calls back into the engine's world (mods_gen_yield_point, from the natives a populator
+ * calls for every block it reads and writes): when the client's thread is waiting for the bus lock, the server's
+ * lets it go there and takes it back once the client has had it.
+ *
+ * Why that is safe. The client's Forge calls take the bus lock alone, never the tick lock, which the server's thread
+ * keeps: the Lua state, and with it every handler that may look at the server's worlds, stays shut out, so a world
+ * half populated is never seen by anything but the mod's own server-side code. The Forge layer's calls reach only
+ * the world of their own side (forge_bridge.c, THREADING), and the Java side's per-side state is per thread
+ * (Host.logicalServer); what the client's Java does while the server's is stopped inside a native is one of the
+ * orders the two threads run in under Forge itself, where they run at once. What would not be safe is a Java monitor
+ * the stopped thread holds and the client's code then asks for - the client would wait for the server's thread,
+ * which waits for the bus lock the client has - so the layer's check must pass (g_mods_gen_yield_ok_hook,
+ * forge_bridge.c gen_yield_ok: no static initialiser, class loader or class of the layer's own, whose locks the
+ * client's calls take, on the Java stack), and without the hook there is no yield at all. And only at the depth the
+ * worldgen call itself holds the lock: a callback the mod's code set off (a block's onBlockAdded, an event) is never
+ * stopped in the middle. The C side of the stopped thread is in its own server world's code, which the client's
+ * calls never touch, and with Lua mods loaded it keeps the tick lock throughout. */
+static __thread int t_gen_depth;          /* the bus depth of this thread's innermost mod worldgen call (0: none) */
+int (*g_mods_gen_yield_ok_hook)(void);
+
+int mods_gen_begin(void) {
+    int saved = t_gen_depth;
+    if (bus_mine()) t_gen_depth = g_bus_depth;
+    return saved;
+}
+
+void mods_gen_end(int saved) { t_gen_depth = saved; }
+
+/* the longest the server's thread waits for a waiter to take the lock it let go (the waiter is woken by the unlock) */
+#define GEN_YIELD_MAX_S 0.002
+
+void mods_gen_yield_point(void) {
+    if (!t_gen_depth || !__atomic_load_n(&g_bus_waiters, __ATOMIC_SEQ_CST)) return;
+    if (!bus_mine() || g_bus_depth != t_gen_depth || thread_is_client()) return;
+    if (!g_mods_gen_yield_ok_hook || !g_mods_gen_yield_ok_hook()) { if (g_jl_on > 0) g_jl_gen_refused++; return; }
+    int depth = g_bus_depth;
+    const char *site = t_jl_site;
+    double now = net_time();
+    if (g_jl_on > 0) {
+        JniSite *j = site ? jl_site(site) : NULL;
+        if (j) j->held[1] += now - t_jl_t0;
+        g_jl_gen_yields++;
+    }
+    g_bus_depth = 0;
+    net_mutex_unlock(g_bus_mutex);
+    while (__atomic_load_n(&g_bus_waiters, __ATOMIC_SEQ_CST) > 0 && net_time() - now < GEN_YIELD_MAX_S) net_sleep_ms(0);
+    bus_acquire(depth);
+    if (site) t_jl_t0 = net_time();
+}
 
 /* The calling thread lets go of both locks however deep it holds them, and later takes them back to those depths:
  * for a thread about to wait for another that may be blocked on one (server_thread_stop joining the server thread).
@@ -2763,6 +3426,865 @@ int mods_event_command(const char *sender, const char *line) {
     return mods_fire(&ev);
 }
 
+/* ---- the events from MOD_EV_LIVING_UPDATE on. Each starts with mods_listened, so with nobody listening a call
+ * costs a load and a branch and makes nothing. */
+
+static void ev_init(ModEvent *ev, int type, int cancellable, struct World *w, struct Entity *e, struct Entity *other) {
+    memset(ev, 0, sizeof *ev);
+    ev->type = type;
+    ev->cancellable = cancellable;
+    ev->w = w ? w : e ? e->world : NULL;
+    ev->entity = e;
+    ev->other = other;
+}
+
+int mods_event_living_update(struct Entity *e) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LIVING_UPDATE) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_UPDATE, 1, NULL, e, NULL);
+    return mods_fire(&ev);
+}
+
+void mods_event_living_jump(struct Entity *e) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LIVING_JUMP) || !e) return;
+    ev_init(&ev, MOD_EV_LIVING_JUMP, 0, NULL, e, NULL);
+    mods_fire(&ev);
+}
+
+int mods_event_living_fall(struct Entity *e, float *distance, float *multiplier) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_LIVING_FALL) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_FALL, 1, NULL, e, NULL);
+    ev.f0 = *distance;
+    ev.f1 = *multiplier;
+    ok = mods_fire(&ev);
+    if (ok) { *distance = ev.f0; *multiplier = ev.f1; }
+    return ok;
+}
+
+/* a stack list through an event: taken over, handed to the listeners, given back as they left it */
+static int fire_stacks(ModEvent *ev, ItemStack **drops, int *n) {
+    int ok;
+    ev->stacks = *drops;
+    ev->nstacks = *n;
+    ok = mods_fire(ev);
+    if (!ok) mods_event_stacks_free(ev);
+    *drops = ev->stacks;
+    *n = ev->nstacks;
+    return ok;
+}
+
+int mods_event_living_drops(struct Entity *e, const char *damage_type, struct Entity *source, int looting,
+                            int recently_hit, ItemStack **drops, int *n) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LIVING_DROPS) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_DROPS, 1, NULL, e, source);
+    ev.s0 = damage_type;
+    ev.i0 = looting;
+    ev.i1 = recently_hit;
+    return fire_stacks(&ev, drops, n);
+}
+
+int mods_event_living_xp_drop(struct Entity *e, struct Entity *player, int *xp) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_LIVING_XP_DROP) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_XP_DROP, 1, NULL, e, player);
+    ev.i0 = ev.i1 = *xp;
+    ok = mods_fire(&ev);
+    if (ok) *xp = ev.i0;
+    return ok;
+}
+
+void mods_event_living_set_target(struct Entity *e, struct Entity *target) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LIVING_SET_TARGET) || !e) return;
+    ev_init(&ev, MOD_EV_LIVING_SET_TARGET, 0, NULL, e, target);
+    mods_fire(&ev);
+}
+
+int mods_event_living_heal(struct Entity *e, float *amount) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_LIVING_HEAL) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_HEAL, 1, NULL, e, NULL);
+    ev.f0 = *amount;
+    ok = mods_fire(&ev);
+    if (ok) *amount = ev.f0;
+    return ok;
+}
+
+int mods_event_living_damage(struct Entity *e, const char *damage_type, struct Entity *source, float *amount) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_LIVING_DAMAGE) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_DAMAGE, 1, NULL, e, source);
+    ev.s0 = damage_type;
+    ev.f0 = *amount;
+    ok = mods_fire(&ev);
+    if (ok) *amount = ev.f0;
+    return ok;
+}
+
+int mods_event_living_knockback(struct Entity *e, struct Entity *attacker, float *strength, double *xr, double *zr) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_LIVING_KNOCKBACK) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_KNOCKBACK, 1, NULL, e, attacker);
+    ev.f0 = *strength;
+    ev.d0 = *xr;
+    ev.d1 = *zr;
+    ok = mods_fire(&ev);
+    if (ok) { *strength = ev.f0; *xr = ev.d0; *zr = ev.d1; }
+    return ok;
+}
+
+int mods_event_struck_by_lightning(struct Entity *e, struct Entity *bolt) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_STRUCK_BY_LIGHTNING) || !e) return 1;
+    ev_init(&ev, MOD_EV_STRUCK_BY_LIGHTNING, 1, NULL, e, bolt);
+    return mods_fire(&ev);
+}
+
+int mods_event_entity_mount(struct Entity *rider, struct Entity *mount, int mounting) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ENTITY_MOUNT) || !rider) return 1;
+    ev_init(&ev, MOD_EV_ENTITY_MOUNT, 1, NULL, rider, mount);
+    ev.i0 = mounting;
+    return mods_fire(&ev);
+}
+
+int mods_event_travel_dimension(struct Entity *e, int dim) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_TRAVEL_DIMENSION) || !e) return 1;
+    ev_init(&ev, MOD_EV_TRAVEL_DIMENSION, 1, NULL, e, NULL);
+    ev.i0 = dim;
+    return mods_fire(&ev);
+}
+
+int mods_event_item_toss(struct Entity *item, struct Entity *player) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ITEM_TOSS) || !item) return 1;
+    ev_init(&ev, MOD_EV_ITEM_TOSS, 1, NULL, item, player);
+    return mods_fire(&ev);
+}
+
+int mods_event_item_expire(struct Entity *item, int *extra_life) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_ITEM_EXPIRE) || !item) return 1;
+    ev_init(&ev, MOD_EV_ITEM_EXPIRE, 1, NULL, item, NULL);
+    ev.i0 = *extra_life;
+    ok = mods_fire(&ev);
+    *extra_life = ev.i0;
+    return ok;
+}
+
+int mods_event_entity_interact(struct Entity *player, struct Entity *target, int hand) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ENTITY_INTERACT) || !player) return 1;
+    ev_init(&ev, MOD_EV_ENTITY_INTERACT, 1, NULL, player, target);
+    ev.i0 = hand;
+    return mods_fire(&ev);
+}
+
+int mods_event_block_click(struct World *w, struct Entity *player, int x, int y, int z, int face, int *deny) {
+    ModEvent ev;
+    int ok;
+    if (deny) *deny = 0;
+    if (!mods_listened(MOD_EV_BLOCK_CLICK) || !player) return 1;
+    ev_init(&ev, MOD_EV_BLOCK_CLICK, 1, w, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = face;
+    ok = mods_fire(&ev);
+    if (deny) *deny = ev.result;
+    return ok;
+}
+
+void mods_event_player_clone(struct Entity *now, struct Entity *before, int death) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PLAYER_CLONE) || !now) return;
+    ev_init(&ev, MOD_EV_PLAYER_CLONE, 0, NULL, now, before);
+    ev.i0 = death;
+    mods_fire(&ev);
+}
+
+void mods_event_tracking(struct Entity *player, struct Entity *target, int start) {
+    ModEvent ev;
+    int type = start ? MOD_EV_START_TRACKING : MOD_EV_STOP_TRACKING;
+    if (!mods_listened(type) || !player || !target) return;
+    ev_init(&ev, type, 0, NULL, player, target);
+    mods_fire(&ev);
+}
+
+int mods_event_player_sleep(struct Entity *player, int x, int y, int z) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PLAYER_SLEEP) || !player) return 0;
+    ev_init(&ev, MOD_EV_PLAYER_SLEEP, 0, NULL, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    mods_fire(&ev);
+    return ev.i0 > 0 ? ev.i0 : 0;
+}
+
+void mods_event_player_wake(struct Entity *player, int immediately, int update_world, int set_spawn) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PLAYER_WAKE) || !player) return;
+    ev_init(&ev, MOD_EV_PLAYER_WAKE, 0, NULL, player, NULL);
+    ev.i0 = immediately;
+    ev.i1 = update_world;
+    ev.i2 = set_spawn;
+    mods_fire(&ev);
+}
+
+int mods_event_pickup_xp(struct Entity *player, struct Entity *orb) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PICKUP_XP) || !player) return 1;
+    ev_init(&ev, MOD_EV_PICKUP_XP, 1, NULL, player, orb);
+    return mods_fire(&ev);
+}
+
+int mods_event_harvest_drops(struct World *w, int x, int y, int z, uint32_t state, struct Entity *harvester,
+                             int fortune, int silk_touch, float *chance, ItemStack **drops, int *n) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_HARVEST_DROPS) || !w) return 1;
+    ev_init(&ev, MOD_EV_HARVEST_DROPS, 0, w, harvester, NULL);
+    ev.w = w;
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    ev.i1 = fortune;
+    ev.i2 = silk_touch;
+    ev.f0 = *chance;
+    ok = fire_stacks(&ev, drops, n);
+    *chance = ev.f0;
+    return ok;
+}
+
+void mods_event_chunk(struct World *w, int cx, int cz, int load) {
+    ModEvent ev;
+    int type = load ? MOD_EV_CHUNK_LOAD : MOD_EV_CHUNK_UNLOAD;
+    if (!mods_listened(type) || !w) return;
+    ev_init(&ev, type, 0, w, NULL, NULL);
+    ev.x = cx;
+    ev.z = cz;
+    mods_fire(&ev);
+}
+
+int mods_event_crop_grow_pre(struct World *w, int x, int y, int z, uint32_t state) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_CROP_GROW_PRE) || !w) return 0;
+    ev_init(&ev, MOD_EV_CROP_GROW_PRE, 0, w, NULL, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    mods_fire(&ev);
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+void mods_event_crop_grow_post(struct World *w, int x, int y, int z, uint32_t before, uint32_t after) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_CROP_GROW_POST) || !w) return;
+    ev_init(&ev, MOD_EV_CROP_GROW_POST, 0, w, NULL, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)before;
+    ev.i1 = (int)after;
+    mods_fire(&ev);
+}
+
+int mods_event_check_spawn(struct World *w, struct Entity *e, double x, double y, double z, int spawner) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_CHECK_SPAWN) || !e) return 0;
+    ev_init(&ev, MOD_EV_CHECK_SPAWN, 0, w, e, NULL);
+    ev.d0 = x; ev.d1 = y; ev.d2 = z;
+    ev.i0 = spawner;
+    ev.s0 = entity_type_name(e);        /* not in the world yet: a listener knows it by its type */
+    mods_fire(&ev);
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+/* ForgeEventFactory.doSpecialSpawn: before a natural or spawner mob's onInitialSpawn */
+int mods_event_special_spawn(struct World *w, struct Entity *e, double x, double y, double z, int spawner) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_SPECIAL_SPAWN) || !e) return 1;
+    ev_init(&ev, MOD_EV_SPECIAL_SPAWN, 1, w, e, NULL);
+    ev.d0 = x; ev.d1 = y; ev.d2 = z;
+    ev.i0 = spawner;
+    ev.s0 = entity_type_name(e);
+    return mods_fire(&ev);
+}
+
+/* ---- EntityLivingBase's potion events (potion.c) ---- */
+int mods_event_potion_applicable(struct Entity *e, int potion, int amplifier, int duration) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_APPLICABLE) || !e) return 0;
+    ev_init(&ev, MOD_EV_POTION_APPLICABLE, 0, NULL, e, NULL);
+    ev.i0 = potion; ev.i2 = amplifier; ev.x = duration;
+    mods_fire(&ev);
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+void mods_event_potion_added(struct Entity *e, int potion, int duration, int amplifier, int had, int old_amp, int old_dur) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_ADDED) || !e) return;
+    ev_init(&ev, MOD_EV_POTION_ADDED, 0, NULL, e, NULL);
+    ev.i0 = potion; ev.i1 = duration; ev.i2 = amplifier;
+    ev.x = had; ev.y = old_amp; ev.z = old_dur;
+    mods_fire(&ev);
+}
+
+int mods_event_potion_remove(struct Entity *e, int potion, int duration, int amplifier) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_REMOVE) || !e) return 1;
+    ev_init(&ev, MOD_EV_POTION_REMOVE, 1, NULL, e, NULL);
+    ev.i0 = potion; ev.i1 = duration; ev.i2 = amplifier;
+    return mods_fire(&ev);
+}
+
+void mods_event_potion_expiry(struct Entity *e, int potion, int duration, int amplifier) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_EXPIRY) || !e) return;
+    ev_init(&ev, MOD_EV_POTION_EXPIRY, 0, NULL, e, NULL);
+    ev.i0 = potion; ev.i1 = duration; ev.i2 = amplifier;
+    mods_fire(&ev);
+}
+
+/* luareg: PlayerEvent.AdvancementEvent */
+void mods_event_advancement(struct Entity *player, const char *advancement) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ADVANCEMENT) || !player || !advancement) return;
+    ev_init(&ev, MOD_EV_ADVANCEMENT, 0, NULL, player, NULL);
+    ev.s0 = advancement;
+    mods_fire(&ev);
+}
+
+/* the stand's five slots as the event's stacks (copies), and back */
+static void brew_event(ModEvent *ev, int type, int cancellable, struct World *w, int x, int y, int z, const ItemStack *slots, int n) {
+    ev_init(ev, type, cancellable, w, NULL, NULL);
+    ev->x = x; ev->y = y; ev->z = z;
+    ev->stacks = xcalloc((size_t)n, sizeof *ev->stacks);
+    for (int i = 0; i < n; i++) ev->stacks[i] = stack_empty(&slots[i]) ? stack_make(0, 0, 0) : stack_copy(&slots[i]);
+    ev->nstacks = n;
+}
+static void brew_back(ModEvent *ev, ItemStack *slots, int n) {
+    for (int i = 0; i < n; i++) {
+        stack_free(&slots[i]);
+        slots[i] = i < ev->nstacks && !stack_empty(&ev->stacks[i]) ? stack_copy(&ev->stacks[i]) : stack_make(0, 0, 0);
+    }
+}
+
+int stack_tags_equal(const ItemStack *a, const ItemStack *b);   /* item.c */
+/* ItemStack.areItemStacksEqual */
+static int stacks_equal(const ItemStack *a, const ItemStack *b) {
+    if (stack_empty(a) || stack_empty(b)) return stack_empty(a) && stack_empty(b);
+    return a->id == b->id && a->count == b->count && a->damage == b->damage && stack_tags_equal(a, b);
+}
+
+/* ForgeEventFactory.onPotionAttemptBrew: Pre over a copy of the slots; a handler that cancels has the slots become
+ * the event's, and then Post is fired when any slot is still equal to its copy - Forge's own test, which reads as the
+ * opposite of what it means (changed |= areItemStacksEqual) and is kept as it is */
+int mods_event_potion_brew_pre(struct World *w, int x, int y, int z, ItemStack *slots, int n) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_BREW_PRE)) return 1;
+    brew_event(&ev, MOD_EV_POTION_BREW_PRE, 1, w, x, y, z, slots, n);
+    int go = mods_fire(&ev);
+    if (!go) {
+        int changed = 0;
+        for (int i = 0; i < n; i++) changed |= i < ev.nstacks && stacks_equal(&ev.stacks[i], &slots[i]);
+        brew_back(&ev, slots, n);
+        if (changed) mods_event_potion_brew_post(w, x, y, z, slots, n);
+    }
+    mods_event_stacks_free(&ev);
+    return go;
+}
+
+void mods_event_potion_brew_post(struct World *w, int x, int y, int z, ItemStack *slots, int n) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_POTION_BREW_POST)) return;
+    brew_event(&ev, MOD_EV_POTION_BREW_POST, 0, w, x, y, z, slots, n);
+    mods_fire(&ev);
+    brew_back(&ev, slots, n);
+    mods_event_stacks_free(&ev);
+}
+
+void mods_event_flyable_fall(struct Entity *player, float distance, float multiplier) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_FLYABLE_FALL) || !player) return;
+    ev_init(&ev, MOD_EV_FLYABLE_FALL, 0, NULL, player, NULL);
+    ev.f0 = distance; ev.f1 = multiplier;
+    mods_fire(&ev);
+}
+
+int mods_event_allow_despawn(struct World *w, struct Entity *e) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ALLOW_DESPAWN) || !e) return 0;
+    ev_init(&ev, MOD_EV_ALLOW_DESPAWN, 0, w, e, NULL);
+    mods_fire(&ev);
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+int mods_event_ender_teleport(struct Entity *e, double *x, double *y, double *z, float *damage) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_ENDER_TELEPORT) || !e) return 1;
+    ev_init(&ev, MOD_EV_ENDER_TELEPORT, 1, NULL, e, NULL);
+    ev.d0 = *x; ev.d1 = *y; ev.d2 = *z;
+    ev.f0 = *damage;
+    ok = mods_fire(&ev);
+    if (ok) { *x = ev.d0; *y = ev.d1; *z = ev.d2; *damage = ev.f0; }
+    return ok;
+}
+
+void mods_event_equipment_change(struct Entity *e, int slot, const ItemStack *from, const ItemStack *to) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_EQUIPMENT_CHANGE) || !e) return;
+    ev_init(&ev, MOD_EV_EQUIPMENT_CHANGE, 0, NULL, e, NULL);
+    ev.i0 = slot;
+    ev.stacks = xcalloc(2, sizeof *ev.stacks);
+    ev.nstacks = 2;
+    if (from) ev.stacks[0] = stack_copy(from);
+    if (to) ev.stacks[1] = stack_copy(to);
+    mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+}
+
+int mods_event_note_play(struct World *w, int x, int y, int z, uint32_t state, int *instrument, int *note) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_NOTE_PLAY) || !w) return 1;
+    ev_init(&ev, MOD_EV_NOTE_PLAY, 1, w, NULL, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = *instrument;
+    ev.i1 = *note;
+    ev.i2 = (int)state;
+    ok = mods_fire(&ev);
+    if (ok) { *instrument = ev.i0; *note = ev.i1; }
+    return ok;
+}
+
+int mods_event_farmland_trample(struct World *w, int x, int y, int z, struct Entity *e, float distance) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_FARMLAND_TRAMPLE) || !w) return 1;
+    ev_init(&ev, MOD_EV_FARMLAND_TRAMPLE, 1, w, e, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.f0 = distance;
+    return mods_fire(&ev);
+}
+
+void mods_event_client_connection(int connected, int local) {
+    ModEvent ev;
+    int type = connected ? MOD_EV_CLIENT_CONNECT : MOD_EV_CLIENT_DISCONNECT;
+    if (!mods_listened(type)) return;
+    ev_init(&ev, type, 0, NULL, NULL, NULL);
+    ev.i0 = local & 1;
+    ev.i1 = (local >> 1) & 1;   /* [fgmisc] FML's connection type: MODDED (1) or VANILLA */
+    mods_fire(&ev);
+}
+
+float mods_event_fov_update(struct Entity *player, float fov) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_FOV_UPDATE) || !player) return fov;
+    ev_init(&ev, MOD_EV_FOV_UPDATE, 0, NULL, player, NULL);
+    ev.f0 = ev.f1 = fov;
+    mods_fire(&ev);
+    return ev.f1;
+}
+
+int mods_event_entity_interact_at(struct Entity *player, struct Entity *target, double hx, double hy, double hz, int hand) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ENTITY_INTERACT_AT) || !player) return 1;
+    ev_init(&ev, MOD_EV_ENTITY_INTERACT_AT, 1, NULL, player, target);
+    ev.d0 = hx; ev.d1 = hy; ev.d2 = hz;
+    ev.i0 = hand;
+    return mods_fire(&ev);
+}
+
+int mods_event_player_set_spawn(struct Entity *player, int x, int y, int z, int forced, int clear) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PLAYER_SET_SPAWN) || !player) return 1;
+    ev_init(&ev, MOD_EV_PLAYER_SET_SPAWN, 1, NULL, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = forced;
+    ev.i2 = !clear;
+    return mods_fire(&ev);
+}
+
+int mods_event_explosion_detonate(struct World *w, struct Entity *exploder, double x, double y, double z, float size,
+                                  int **blocks, int *nblocks, struct Entity **victims, int *nvictims) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_EXPLOSION_DETONATE) || !w) return 1;
+    ev_init(&ev, MOD_EV_EXPLOSION_DETONATE, 0, w, exploder, NULL);
+    ev.w = w;
+    ev.d0 = x; ev.d1 = y; ev.d2 = z;
+    ev.f0 = size;
+    ev.list = *blocks;
+    ev.nlist = *nblocks;
+    ev.ents = victims;
+    ev.nents = *nvictims;
+    ok = mods_fire(&ev);
+    *blocks = ev.list;
+    *nblocks = ev.nlist;
+    *nvictims = ev.nents;
+    return ok;
+}
+
+int mods_event_neighbor_notify(struct World *w, int x, int y, int z, uint32_t state, int sides, int force_redstone) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_NEIGHBOR_NOTIFY) || !w) return 1;
+    ev_init(&ev, MOD_EV_NEIGHBOR_NOTIFY, 1, w, NULL, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    ev.i1 = sides;
+    ev.i2 = force_redstone;
+    return mods_fire(&ev);
+}
+
+/* world.c's hook: the state is read only when somebody listens */
+static int neighbor_notify_hook(struct World *w, int x, int y, int z, int sides, int force_redstone) {
+    if (!mods_listened(MOD_EV_NEIGHBOR_NOTIFY)) return 1;
+    return mods_event_neighbor_notify(w, x, y, z, world_get_state(w, x, y, z), sides, force_redstone);
+}
+
+void mods_event_container(struct Entity *player, int window, int open) {
+    ModEvent ev;
+    int type = open ? MOD_EV_CONTAINER_OPEN : MOD_EV_CONTAINER_CLOSE;
+    if (!mods_listened(type) || !player) return;
+    ev_init(&ev, type, 0, NULL, player, NULL);
+    ev.i0 = window;
+    mods_fire(&ev);
+}
+
+void mods_event_click_empty(struct Entity *player, int right, int hand) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_CLICK_EMPTY) || !player) return;
+    ev_init(&ev, MOD_EV_CLICK_EMPTY, 0, NULL, player, NULL);
+    ev.i0 = right;
+    ev.i1 = hand;
+    mods_fire(&ev);
+}
+
+/* a stack an event carries for its listeners to look at (not change): a copy in a list of its own */
+static void ev_stacks_copy(ModEvent *ev, const ItemStack *const *st, int n) {
+    ev->stacks = xcalloc((size_t)n, sizeof *ev->stacks);
+    ev->nstacks = n;
+    for (int i = 0; i < n; i++) if (st[i] && !stack_empty(st[i])) ev->stacks[i] = stack_copy(st[i]);
+}
+
+int mods_event_use_hoe(struct Entity *player, int x, int y, int z, const ItemStack *hoe) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_USE_HOE) || !player) return 0;
+    ev_init(&ev, MOD_EV_USE_HOE, 1, NULL, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev_stacks_copy(&ev, &hoe, 1);
+    int ok = mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    return !ok ? -1 : ev.i0 > 0 ? 1 : 0;
+}
+
+int mods_event_arrow_nock(struct Entity *player, const ItemStack *bow, int hand, int has_ammo) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ARROW_NOCK) || !player) return 0;
+    ev_init(&ev, MOD_EV_ARROW_NOCK, 0, NULL, player, NULL);
+    ev.i0 = hand;
+    ev.i1 = has_ammo;
+    ev_stacks_copy(&ev, &bow, 1);
+    mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    return ev.i2 > 0 ? 1 : ev.i2 < 0 ? -1 : 0;
+}
+
+int mods_event_arrow_loose(struct Entity *player, const ItemStack *bow, int *charge, int has_ammo) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_ARROW_LOOSE) || !player) return 1;
+    ev_init(&ev, MOD_EV_ARROW_LOOSE, 1, NULL, player, NULL);
+    ev.i0 = *charge;
+    ev.i1 = has_ammo;
+    ev_stacks_copy(&ev, &bow, 1);
+    ok = mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    if (ok) *charge = ev.i0;
+    return ok;
+}
+
+int mods_event_use_item(int phase, struct Entity *e, const ItemStack *st, int *duration) {
+    static const int TYPES[3] = {MOD_EV_USE_ITEM_START, MOD_EV_USE_ITEM_TICK, MOD_EV_USE_ITEM_STOP};
+    ModEvent ev;
+    int ok;
+    if (phase < 0 || phase > 2 || !mods_listened(TYPES[phase]) || !e) return 1;
+    ev_init(&ev, TYPES[phase], 1, NULL, e, NULL);
+    ev.i0 = *duration;
+    ev_stacks_copy(&ev, &st, 1);
+    ok = mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    *duration = ev.i0;
+    return ok;
+}
+
+void mods_event_use_item_finish(struct Entity *e, const ItemStack *item, ItemStack *result) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_USE_ITEM_FINISH) || !e) return;
+    ev_init(&ev, MOD_EV_USE_ITEM_FINISH, 0, NULL, e, NULL);
+    const ItemStack *two[2] = {item, result};
+    ev_stacks_copy(&ev, two, 2);
+    mods_fire(&ev);
+    if (ev.nstacks >= 2) {
+        stack_free(result);
+        *result = ev.stacks[1];
+        memset(&ev.stacks[1], 0, sizeof ev.stacks[1]);
+    }
+    mods_event_stacks_free(&ev);
+}
+
+int mods_event_critical_hit(struct Entity *player, struct Entity *target, int vanilla, float *modifier) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_CRITICAL_HIT) || !player) return vanilla;
+    ev_init(&ev, MOD_EV_CRITICAL_HIT, 0, NULL, player, target);
+    ev.i0 = vanilla;
+    ev.f0 = *modifier;
+    mods_fire(&ev);
+    /* ForgeHooks.getCriticalHit: ALLOW, or DEFAULT with vanilla's crit, is a crit at the event's modifier */
+    if (ev.i1 > 0 || (ev.i1 == 0 && vanilla)) { *modifier = ev.f0; return 1; }
+    return 0;
+}
+
+int mods_event_sleep_check(int location, struct Entity *player, int x, int y, int z) {
+    ModEvent ev;
+    int type = location ? MOD_EV_SLEEP_LOCATION_CHECK : MOD_EV_SLEEP_TIME_CHECK;
+    if (!mods_listened(type) || !player) return 0;
+    ev_init(&ev, type, 0, NULL, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    mods_fire(&ev);
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+int mods_event_looting_level(struct Entity *target, struct Entity *killer, const char *damage_type, int level) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LOOTING_LEVEL) || !target) return level;
+    ev_init(&ev, MOD_EV_LOOTING_LEVEL, 0, NULL, target, killer);
+    ev.s0 = damage_type;
+    ev.i0 = level;
+    mods_fire(&ev);
+    return ev.i0;
+}
+
+int mods_event_anvil_update(const ItemStack *left, const ItemStack *right, const char *name, int base_cost,
+                            ItemStack *out, int *cost, int *material_cost) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ANVIL_UPDATE)) return 1;
+    ev_init(&ev, MOD_EV_ANVIL_UPDATE, 1, NULL, NULL, NULL);
+    const ItemStack *three[3] = {left, right, NULL};
+    ev_stacks_copy(&ev, three, 3);
+    ev.s0 = name;
+    ev.i0 = base_cost;
+    ev.i1 = 0;
+    int ok = mods_fire(&ev);
+    int r = !ok ? 0 : 1;
+    if (ok && ev.nstacks >= 3 && !stack_empty(&ev.stacks[2])) {
+        /* ForgeHooks.onAnvilChange: an output a listener set is the anvil's, with its cost and material cost */
+        stack_free(out);
+        *out = ev.stacks[2];
+        memset(&ev.stacks[2], 0, sizeof ev.stacks[2]);
+        *cost = ev.i0;
+        *material_cost = ev.i1;
+        r = 2;
+    }
+    mods_event_stacks_free(&ev);
+    return r;
+}
+
+float mods_event_anvil_repair(struct Entity *player, const ItemStack *left, const ItemStack *right, const ItemStack *out,
+                              float chance) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ANVIL_REPAIR) || !player) return chance;
+    ev_init(&ev, MOD_EV_ANVIL_REPAIR, 0, NULL, player, NULL);
+    const ItemStack *three[3] = {left, right, out};
+    ev_stacks_copy(&ev, three, 3);
+    ev.f0 = chance;
+    mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    return ev.f0;
+}
+
+int mods_event_projectile_impact(struct Entity *projectile, int hit, int x, int y, int z, struct Entity *hit_entity) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_PROJECTILE_IMPACT) || !projectile) return 1;
+    ev_init(&ev, MOD_EV_PROJECTILE_IMPACT, 1, NULL, projectile, hit_entity);
+    ev.i0 = hit;
+    ev.x = x; ev.y = y; ev.z = z;
+    return mods_fire(&ev);
+}
+
+int mods_event_animal_tame(struct Entity *animal, struct Entity *player) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ANIMAL_TAME) || !animal) return 1;
+    ev_init(&ev, MOD_EV_ANIMAL_TAME, 1, NULL, animal, player);
+    return mods_fire(&ev);
+}
+
+int mods_event_baby_spawn(struct Entity *a, struct Entity *b, struct Entity **child, int *spawned) {
+    ModEvent ev;
+    Entity *c = child ? *child : NULL;
+    if (spawned) *spawned = 0;
+    if (!mods_listened(MOD_EV_BABY_SPAWN) || !a) return 1;
+    ev_init(&ev, MOD_EV_BABY_SPAWN, 1, NULL, a, b);
+    /* [fgmisc] the child, by its id: it is not in the world yet, so it is found as the pending entity while the
+     * event is posted (entity.c world_entity_pending); i0 comes back as the one to be born (-1: none) */
+    ev.i0 = c ? c->id : -1;
+    world_entity_pending(c);
+    int ok = mods_fire(&ev);
+    world_entity_pending(NULL);
+    if (child && ev.i0 != (c ? c->id : -1)) {
+        *child = ev.i0 >= 0 ? world_entity_by_id(a->world, ev.i0) : NULL;
+        if (*child && spawned) *spawned = 1;
+    }
+    return ok;
+}
+
+int mods_event_item_fished(struct Entity *hook, struct Entity *angler, const ItemStack *drops, int n, int *rod_damage) {
+    ModEvent ev;
+    int ok;
+    if (!mods_listened(MOD_EV_ITEM_FISHED) || !hook) return 1;
+    ev_init(&ev, MOD_EV_ITEM_FISHED, 1, NULL, hook, angler);
+    ev.stacks = n > 0 ? xcalloc((size_t)n, sizeof *ev.stacks) : NULL;
+    ev.nstacks = n;
+    for (int i = 0; i < n; i++) ev.stacks[i] = stack_copy(&drops[i]);
+    ev.i0 = *rod_damage;
+    ok = mods_fire(&ev);
+    mods_event_stacks_free(&ev);
+    *rod_damage = ev.i0;
+    return ok;
+}
+
+int mods_event_living_destroy_block(struct Entity *e, int x, int y, int z, uint32_t state) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_LIVING_DESTROY_BLOCK) || !e) return 1;
+    ev_init(&ev, MOD_EV_LIVING_DESTROY_BLOCK, 1, NULL, e, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    return mods_fire(&ev);
+}
+
+int mods_event_mouse(int button, int pressed, int wheel, int dx, int dy) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_MOUSE)) return 1;
+    ev_init(&ev, MOD_EV_MOUSE, 1, NULL, NULL, NULL);
+    ev.i0 = button;
+    ev.i1 = pressed;
+    ev.i2 = wheel;
+    ev.x = dx;
+    ev.y = dy;
+    return mods_fire(&ev);
+}
+
+int mods_event_play_sound(const char *name, int category, float volume, float pitch, double x, double y, double z,
+                          char **replacement) {
+    ModEvent ev;
+    int ok;
+    *replacement = NULL;
+    if (!mods_listened(MOD_EV_PLAY_SOUND) || !name) return 1;
+    ev_init(&ev, MOD_EV_PLAY_SOUND, 1, NULL, NULL, NULL);
+    ev.s0 = name;
+    ev.s1 = name;
+    ev.i0 = category;
+    ev.f0 = volume;
+    ev.f1 = pitch;
+    ev.d0 = x; ev.d1 = y; ev.d2 = z;
+    ok = mods_fire(&ev);
+    if (ok) *replacement = ev.replacement;
+    else free(ev.replacement);
+    return ok;
+}
+
+int mods_event_loot_table_load(const char *name, const char *json, char **replacement) {
+    ModEvent ev;
+    int ok;
+    *replacement = NULL;
+    if (!mods_listened(MOD_EV_LOOT_TABLE_LOAD) || !name) return 1;
+    ev_init(&ev, MOD_EV_LOOT_TABLE_LOAD, 1, NULL, NULL, NULL);
+    ev.s0 = name;
+    ev.s1 = json;
+    ok = mods_fire(&ev);
+    if (ok) *replacement = ev.replacement;
+    else free(ev.replacement);
+    return ok;
+}
+
+int mods_event_gui_open(const char *screen) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_GUI_OPEN)) return 1;
+    ev_init(&ev, MOD_EV_GUI_OPEN, 1, NULL, NULL, NULL);
+    ev.s0 = screen;
+    return mods_fire(&ev);
+}
+
+float mods_event_break_speed(struct Entity *player, int x, int y, int z, uint32_t state, float speed) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_BREAK_SPEED) || !player) return speed;
+    ev_init(&ev, MOD_EV_BREAK_SPEED, 1, NULL, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    ev.f0 = ev.f1 = speed;
+    return mods_fire(&ev) ? ev.f1 : -1.0f;
+}
+
+int mods_event_harvest_check(struct Entity *player, uint32_t state, int can) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_HARVEST_CHECK) || !player) return can;
+    ev_init(&ev, MOD_EV_HARVEST_CHECK, 0, NULL, player, NULL);
+    ev.i0 = (int)state;
+    ev.i1 = can;
+    mods_fire(&ev);
+    return ev.i1 != 0;
+}
+
+int mods_event_bonemeal(struct World *w, struct Entity *player, int x, int y, int z, uint32_t state) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_BONEMEAL) || !w) return 0;
+    ev_init(&ev, MOD_EV_BONEMEAL, 1, w, player, NULL);
+    ev.x = x; ev.y = y; ev.z = z;
+    ev.i0 = (int)state;
+    if (!mods_fire(&ev)) return -1;
+    return ev.i1 > 0 ? 1 : ev.i1 < 0 ? -1 : 0;
+}
+
+int mods_event_fill_bucket(struct Entity *player, const ItemStack *bucket, int hit, int x, int y, int z, ItemStack *filled) {
+    ModEvent ev;
+    int r;
+    if (!mods_listened(MOD_EV_FILL_BUCKET) || !player) return 0;
+    ev_init(&ev, MOD_EV_FILL_BUCKET, 1, NULL, player, NULL);
+    const ItemStack *two[2] = {bucket, NULL};
+    ev_stacks_copy(&ev, two, 2);
+    ev.i0 = hit;
+    ev.x = x; ev.y = y; ev.z = z;
+    if (!mods_fire(&ev)) r = -1;
+    else if (ev.i1 > 0 && ev.nstacks > 1 && !stack_empty(&ev.stacks[1])) {
+        *filled = ev.stacks[1];
+        memset(&ev.stacks[1], 0, sizeof ev.stacks[1]);
+        r = 1;
+    } else r = 0;
+    mods_event_stacks_free(&ev);
+    return r;
+}
+
+void mods_event_item_tooltip(const ItemStack *st, struct Entity *player, int advanced, char lines[][256], int *n, int max) {
+    ModEvent ev;
+    if (!mods_listened(MOD_EV_ITEM_TOOLTIP) || !st) return;
+    ev_init(&ev, MOD_EV_ITEM_TOOLTIP, 0, NULL, player, NULL);
+    ev.i0 = advanced;
+    ev_stacks_copy(&ev, &st, 1);
+    ev.lines = *n > 0 ? xmalloc(sizeof(char *) * (size_t)*n) : NULL;
+    ev.nlines = *n;
+    for (int i = 0; i < *n; i++) ev.lines[i] = xstrdup(lines[i]);
+    mods_fire(&ev);
+    int k = 0;
+    for (int i = 0; i < ev.nlines && k < max; i++) snprintf(lines[k++], 256, "%s", ev.lines[i] ? ev.lines[i] : "");
+    *n = k;
+    mods_event_lines_free(&ev);
+    mods_event_stacks_free(&ev);
+}
+
 /* =========================================================================== 6. lifecycle */
 
 void mods_disable(void) { g_disabled = 1; }
@@ -2836,7 +4358,11 @@ static void mods_load(const char *game_dir) {
     g_active = 1;
     g_mods_world_hook = world_event;
     g_mods_chunk_watch_hook = chunk_watch_event;
+    g_mods_chunk_data_hook = chunk_data_event;   /* [fgmisc] */
+    g_mods_missing_hook = missing_event;         /* [fgmisc] */
+    g_fml_hooks = &FML_HOOKS;                    /* [fgmisc] */
     assets_set_fallback(mod_asset_load, mod_asset_list, NULL);
+    g_adv_namespaces_hook = forge_namespaces;   /* luareg: the Lua mods' advancements load too */
 
     /* Coremods first, as FML loads its coremods before any mod: each one's "coremod" file, with sc.core open, in
      * dependency order. A coremod that fails takes its mod with it. */
@@ -2892,6 +4418,7 @@ static void mods_load(const char *game_dir) {
     if (!loaded) {
         g_active = 0;
         assets_set_fallback(NULL, NULL, NULL); assets_set_override(NULL, NULL);
+        mods_reg_clear();   /* luareg */
         modlua_close();
         return;
     }
@@ -3014,6 +4541,180 @@ static void mod_list_nbt(Nbt *list) {
     }
 }
 
+/* [fgmisc] ------------------------------------------------ FML's handshake (net.h FmlHooks, net_fml.c)
+ * The Lua mods present themselves as FML mods: their ids and versions in FML's ModList, after the Forge mods', and a
+ * NetworkModHolder's check each (FML's DefaultNetworkChecker over mod.json's acceptableRemoteVersions: "*" takes
+ * anything and a vanilla peer, a range takes a version in it, "" this version only - and a server's list is never
+ * refused on the client). The Forge layer's part (its mods, FMLNetworkHandler.checkModList, NetworkRegistry.
+ * isVanillaAccepted) comes through g_mods_forge_fml. */
+const struct FmlHooks *g_mods_forge_fml;
+
+int mods_handshake_list(const char **ids, const char **versions, int max) {
+    int n = 0;
+    for (int i = 0; i < g_mod_count && n < max; i++) {
+        if (!g_mods[i].loaded) continue;
+        ids[n] = g_mods[i].id;
+        versions[n++] = g_mods[i].version;
+    }
+    return n;
+}
+
+/* ComparableVersion, as far as mods' versions go: dotted numbers compared as numbers, the rest as text */
+static int version_cmp(const char *a, const char *b) {
+    while (*a || *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            long x = strtol(a, (char **)&a, 10), y = strtol(b, (char **)&b, 10);
+            if (x != y) return x < y ? -1 : 1;
+        } else if (*a != *b) {
+            if (!*a) return isdigit((unsigned char)*b) && atol(b) == 0 ? 0 : -1;
+            if (!*b) return isdigit((unsigned char)*a) && atol(a) == 0 ? 0 : 1;
+            return (unsigned char)*a < (unsigned char)*b ? -1 : 1;
+        } else {
+            a++; b++;
+        }
+        if (*a == '.' || *a == '-') a++;
+        if (*b == '.' || *b == '-') b++;
+    }
+    return 0;
+}
+
+/* VersionRange.containsVersion for "[a,b)", "(a,)", "[a]" and the like, several separated by commas */
+static int version_in_range(const char *range, const char *v) {
+    const char *p = range;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        if (*p != '[' && *p != '(') return !version_cmp(range, v);   /* a plain version: that one */
+        int lo_inc = *p++ == '[';
+        char lo[64] = "", hi[64] = "";
+        int k = 0, single = 1;
+        while (*p && *p != ',' && *p != ']' && *p != ')' && k < 63) lo[k++] = *p++;
+        lo[k] = 0;
+        if (*p == ',') {
+            single = 0;
+            p++;
+            k = 0;
+            while (*p && *p != ']' && *p != ')' && k < 63) hi[k++] = *p++;
+            hi[k] = 0;
+        }
+        int hi_inc = *p == ']';
+        if (*p) p++;
+        int ok;
+        if (single) ok = !version_cmp(lo, v);
+        else ok = (!lo[0] || (lo_inc ? version_cmp(v, lo) >= 0 : version_cmp(v, lo) > 0)) &&
+                  (!hi[0] || (hi_inc ? version_cmp(v, hi) <= 0 : version_cmp(v, hi) < 0));
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+static int fml_mods(FmlMod *out, int max) {
+    int n = g_mods_forge_fml && g_mods_forge_fml->mods ? g_mods_forge_fml->mods(out, max) : 0;
+    for (int i = 0; i < g_mod_count && n < max; i++) {
+        if (!g_mods[i].loaded) continue;
+        snprintf(out[n].id, sizeof out[n].id, "%s", g_mods[i].id);
+        snprintf(out[n].version, sizeof out[n].version, "%s", g_mods[i].version);
+        n++;
+    }
+    return n;
+}
+
+/* DefaultNetworkChecker.checkCompatible for one Lua mod: NULL, or why */
+static const char *lua_mod_check(const Mod *m, const FmlMod *remote, int n, int from_client, char *why, size_t cap) {
+    if (!strcmp(m->remote_versions, "*")) return NULL;   /* IgnoredChecker */
+    const char *v = NULL;
+    for (int i = 0; i < n && !v; i++) if (!strcmp(remote[i].id, m->id)) v = remote[i].version;
+    if (v && (m->remote_versions[0] ? version_in_range(m->remote_versions, v) : !strcmp(v, m->version))) return NULL;
+    if (!from_client) return NULL;   /* a server's list: FML's client takes it */
+    char want[160];
+    if (m->remote_versions[0]) snprintf(want, sizeof want, "version range %s", m->remote_versions);
+    else snprintf(want, sizeof want, "version %s", m->version);
+    if (v) snprintf(why, cap, "Requires %s but client has %s.", want, v);
+    else snprintf(why, cap, "Requires %s but mod is not found on client.", want);
+    return why;
+}
+
+static char *fml_check(const FmlMod *remote, int n, int from_client) {
+    char *forge = g_mods_forge_fml && g_mods_forge_fml->check ? g_mods_forge_fml->check(remote, n, from_client) : NULL;
+    size_t cap = 4096 + (forge ? strlen(forge) : 0), at = 0;
+    char *out = xmalloc(cap), why[256];
+    out[0] = 0;
+    if (forge) at = (size_t)snprintf(out, cap, "%s", forge);
+    for (int i = 0; i < g_mod_count; i++) {
+        if (!g_mods[i].loaded || !lua_mod_check(&g_mods[i], remote, n, from_client, why, sizeof why)) continue;
+        if (!at) at = (size_t)snprintf(out, cap, "Server Mod rejections:");
+        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "\n%s: %s", g_mods[i].name, why);
+    }
+    free(forge);
+    if (!at) { free(out); return NULL; }
+    log_info("mods: Rejecting connection %s: %s", from_client ? "CLIENT" : "SERVER", out);
+    return out;
+}
+
+static int fml_vanilla_ok(int from_client, char *refusing, size_t cap) {
+    int ok = g_mods_forge_fml && g_mods_forge_fml->vanilla_ok ? g_mods_forge_fml->vanilla_ok(from_client, refusing, cap) : 1;
+    size_t at = refusing && cap ? strlen(refusing) : 0;
+    for (int i = 0; from_client && i < g_mod_count; i++) {
+        if (!g_mods[i].loaded || !strcmp(g_mods[i].remote_versions, "*")) continue;
+        ok = 0;
+        if (refusing && at < cap) at += (size_t)snprintf(refusing + at, cap - at, "%s%s", at ? ", " : "", g_mods[i].name);
+    }
+    return ok;
+}
+
+static int fml_channels(const char **out, int max) { return mods_channel_names(out, max); }
+
+static void missing_event(WorldMissing *m);
+static const FmlHooks FML_HOOKS = {fml_mods, fml_check, fml_vanilla_ok, fml_channels, missing_event};
+
+/* [fgmisc] FML's missing mappings (world.c g_mods_missing_hook, game.c before a world opens): the Forge layer posts
+ * RegistryEvent.MissingMappings for each registry with entries and fills in the mods' answers */
+void (*g_mods_forge_missing)(struct WorldMissing *m);
+static void missing_event(WorldMissing *m) {
+    if (!g_active || !m) return;
+    /* r4: the Lua mods' RegistryEvent.MissingMappings, one event per registry with entries, in the order the entries
+     * were read (GameData.injectSnapshot walks the registries, posting each one's event) */
+    if (mods_listened(MOD_EV_MISSING_MAPPINGS)) {
+        char done[32][48];
+        int ndone = 0;
+        for (int i = 0; i < m->count && ndone < 32; i++) {
+            int seen = 0;
+            for (int k = 0; k < ndone && !seen; k++) seen = !strcmp(done[k], m->e[i].registry);
+            if (seen) continue;
+            snprintf(done[ndone++], sizeof done[0], "%s", m->e[i].registry);
+            ModEvent ev;
+            ev_init(&ev, MOD_EV_MISSING_MAPPINGS, 0, NULL, NULL, NULL);
+            ev.s0 = done[ndone - 1];
+            ev.data = m;
+            mods_fire(&ev);
+        }
+    }
+    if (!g_mods_forge_missing) return;
+    mods_lock_forge();
+    g_mods_forge_missing(m);
+    mods_unlock();
+}
+
+/* [fgmisc] Forge's ChunkDataEvent (world.c g_mods_chunk_data_hook): the chunk's compound to the Forge layer, which
+ * posts ChunkDataEvent.Load / .Save with it (and keeps its Chunk views and their capabilities by it) */
+void (*g_mods_forge_chunk_data)(struct World *w, int cx, int cz, struct Nbt *root, int op);
+static void chunk_data_event(World *w, int cx, int cz, Nbt *root, int op) {
+    if (!g_active) return;
+    /* r4: the Lua mods' ChunkDataEvent.Load / Save, on the server's chunks (AnvilChunkLoader's), before the Forge
+     * layer's: a listener reads the compound and adds to it, and what it adds is written */
+    if (root && op < 2 && w && !w->is_remote && mods_listened(op ? MOD_EV_CHUNK_DATA_SAVE : MOD_EV_CHUNK_DATA_LOAD)) {
+        ModEvent ev;
+        ev_init(&ev, op ? MOD_EV_CHUNK_DATA_SAVE : MOD_EV_CHUNK_DATA_LOAD, 0, w, NULL, NULL);
+        ev.x = cx;
+        ev.z = cz;
+        ev.data = root;
+        mods_fire(&ev);
+    }
+    if (!g_mods_forge_chunk_data) return;
+    mods_lock_forge();
+    g_mods_forge_chunk_data(w, cx, cz, root, op);
+    mods_unlock();
+}
+
 void mods_init(const char *game_dir) {
     /* the three registry hooks, before anything can go wrong below: blocks_init and item_init run after this and
      * are where the queued registrations become real objects */
@@ -3023,6 +4724,9 @@ void mods_init(const char *game_dir) {
     g_mods_lang_hook = mods_lang;
     g_mods_creative_hook = mods_creative;
     g_mods_entity_created_hook = mod_entity_created;
+    g_mods_entity_tick_hook = mod_entity_tick;
+    g_mods_entity_interact_hook = mod_entity_interact;
+    g_mods_entity_attack_from_hook = mod_entity_attack_from;
     g_mods_gui_lookup_hook = mod_gui_lookup;
     g_mods_gui_click_hook = mod_gui_click;
     g_mods_entity_count_hook = mod_entity_count;
@@ -3033,6 +4737,11 @@ void mods_init(const char *game_dir) {
     g_mods_dim_slot_hook = mod_dim_slot;
     g_mods_populate_hook = mods_populate;
     g_mods_chunk_loaded_hook = mods_chunk_loaded;
+    g_mods_chunk_event_hook = mods_event_chunk;
+    g_mods_neighbor_notify_hook = neighbor_notify_hook;
+    g_sound_play_hook = mods_event_play_sound;
+    mods_reg_init();   /* luareg: the world's FML/Registries numbering, the biome decorator's hooks */
+    g_loot_table_hook = mods_event_loot_table_load;
     g_mods_entity_tracking_hook = mods_entity_tracking;
     g_mods_entity_base_hook = mods_entity_base;
     snprintf(g_game_dir_copy, sizeof g_game_dir_copy, "%s", game_dir ? game_dir : ".");
@@ -3071,6 +4780,7 @@ void mods_start(struct Game *g) {
 void mods_shutdown(void) {
     g_ore_def_count = 0;
     crafting_mods_clear();
+    mods_reg_clear();   /* luareg */
     if (!g_active) return;
     modlua_lifecycle("shutdown");
     modlua_close();

@@ -11,30 +11,41 @@ public class LanguageManager implements IResourceManagerReloadListener {
 
     public void onResourceManagerReload(IResourceManager resourceManager) {}
 
-    public SortedSet<Language> getLanguages() {
-        SortedSet<Language> out = new TreeSet<>();
-        for (String row : slopcraft.forge.Engine.languages()) {
-            String[] f = row.split("\t", -1);
-            if (f.length >= 4) out.add(new Language(f[0], f[2], f[1], "1".equals(f[3])));
+    /* The engine's languages, read once and kept until the resources reload (SCResourceManager.reloadAll), as
+     * vanilla's languageMap is filled by onResourceManagerReload. Reading them is a call into the engine and a
+     * Language per row, and getCurrentLanguage is asked for every string a mod lower-cases in the player's locale
+     * (JEI's Translator, for every ingredient of its list: tens of thousands of times as it starts). */
+    private static volatile java.util.Map<String, Language> sc_languages;
+
+    /** the resources reloaded: the languages are read again when next asked */
+    public static void sc_invalidate() { sc_languages = null; }
+
+    private static java.util.Map<String, Language> sc_languages() {
+        java.util.Map<String, Language> m = sc_languages;
+        if (m == null) {
+            m = new java.util.LinkedHashMap<>();
+            for (String row : slopcraft.forge.Engine.languages()) {
+                String[] f = row.split("\t", -1);
+                if (f.length >= 4) m.putIfAbsent(f[0].toLowerCase(java.util.Locale.ROOT), new Language(f[0], f[2], f[1], "1".equals(f[3])));
+            }
+            if (!m.isEmpty()) sc_languages = m;      // none yet (the engine not wired): asked again next time
         }
-        return out;
+        return m;
     }
+
+    public SortedSet<Language> getLanguages() { return new TreeSet<>(sc_languages().values()); }
 
     public Language getCurrentLanguage() {
         String code = slopcraft.forge.Engine.language();
         if (code == null) code = "en_us";
-        for (Language l : getLanguages()) if (l.getLanguageCode().equalsIgnoreCase(code)) return l;
-        return new Language("en_us", "US", "English", false);
+        Language l = sc_languages().get(code.toLowerCase(java.util.Locale.ROOT));
+        return l != null ? l : new Language("en_us", "US", "English", false);
     }
 
     public boolean isCurrentLocaleUnicode() { return slopcraft.forge.Engine.clientFlags()[0] != 0; }
 
     public boolean isCurrentLanguageBidirectional() { return getCurrentLanguage().isBidirectional(); }
-    public Language getLanguage(String code) {
-        if (code == null) return null;
-        for (Language l : getLanguages()) if (l.getLanguageCode().equalsIgnoreCase(code)) return l;
-        return null;
-    }
+    public Language getLanguage(String code) { return code == null ? null : sc_languages().get(code.toLowerCase(java.util.Locale.ROOT)); }
     /** the engine's options choose the language; a mod's choice is not applied */
     public void setCurrentLanguage(Language currentLanguageIn) {}
 }

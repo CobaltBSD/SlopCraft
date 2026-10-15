@@ -228,6 +228,7 @@ typedef struct {
     int tab_count;
     int selected;
     int scrolling, last_mx, last_my;
+    unsigned generation;       /* adv_client_generation() the tabs were built from */
 } AdvScreen;
 
 static Widget *tab_widget(Tab *t, const Advancement *a) {
@@ -332,14 +333,21 @@ static void free_tabs(AdvScreen *d) {
     d->tab_count = 0;
 }
 
+/* The tabs are the client's list (adv_visible_list) laid out as GuiScreenAdvancements' listener calls lay it out:
+ * rootAdvancementAdded makes a tab, nonRootAdvancementAdded a widget in its root's. They are made again when the
+ * list changed (an SPacketAdvancementInfo added, removed or started over: the old Advancements may be gone) and every
+ * 10 ticks for the progress; a tab keeps its scroll and fade, found again by its root's id. */
 static void rebuild(AdvScreen *d) {
-    Advancement *selected = d->selected >= 0 && d->selected < d->tab_count ? d->tabs[d->selected].root : NULL;
+    char selected[112] = "";
+    if (d->selected >= 0 && d->selected < d->tab_count) snprintf(selected, sizeof selected, "%s", d->tabs[d->selected].root->id);
     int keep_x[MAX_TABS], keep_y[MAX_TABS], keep_c[MAX_TABS];
     float keep_fade[MAX_TABS];
-    Advancement *keep_root[MAX_TABS];
+    char keep_root[MAX_TABS][112];
     int keep_n = d->tab_count;
+    d->generation = adv_client_generation();
     for (int i = 0; i < keep_n; i++) {
-        keep_root[i] = d->tabs[i].root; keep_x[i] = d->tabs[i].scroll_x; keep_y[i] = d->tabs[i].scroll_y; keep_c[i] = d->tabs[i].centered;
+        snprintf(keep_root[i], sizeof keep_root[i], "%s", d->tabs[i].root->id);
+        keep_x[i] = d->tabs[i].scroll_x; keep_y[i] = d->tabs[i].scroll_y; keep_c[i] = d->tabs[i].centered;
         /* A GuiAdvancementTab lives as long as the screen in vanilla - onUpdateAdvancementProgress mutates the
          * existing GuiAdvancement rather than rebuilding anything - so its fade keeps converging on 0.3 while the
          * cursor stays put. Rebuilding the tabs here every 10 ticks resets it, and the hover tint visibly
@@ -363,7 +371,7 @@ static void rebuild(AdvScreen *d) {
         t->max_x = t->max_y = -0x7FFFFFFF;
         adv_title(a, t->title, sizeof t->title);
         for (int k = 0; k < keep_n; k++)
-            if (keep_root[k] == a) { t->scroll_x = keep_x[k]; t->scroll_y = keep_y[k]; t->centered = keep_c[k]; t->fade = keep_fade[k]; }
+            if (!strcmp(keep_root[k], a->id)) { t->scroll_x = keep_x[k]; t->scroll_y = keep_y[k]; t->centered = keep_c[k]; t->fade = keep_fade[k]; }
         tab_add(t, a);
     }
     for (int i = 0; i < n; i++) {
@@ -385,13 +393,24 @@ static void rebuild(AdvScreen *d) {
         }
     }
     d->selected = d->tab_count ? 0 : -1;
-    for (int k = 0; k < d->tab_count; k++) if (d->tabs[k].root == selected) d->selected = k;
+    for (int k = 0; k < d->tab_count; k++) if (!strcmp(d->tabs[k].root->id, selected)) d->selected = k;
+}
+
+/* the list changed under the screen: its widgets may point at advancements that are gone */
+static void sync_list(AdvScreen *d) {
+    if (d->generation != adv_client_generation()) rebuild(d);
 }
 
 /* ClientAdvancementManager.selectedTab: kept for the connection, so the screen reopens on the same tab. On a server
  * it is g_net.selected_advancement_tab, which SPacketSelectAdvancementsTab also sets (setSelectedTab(tab, false)). */
 static char g_sp_selected_tab[128];
 static char *manager_tab(void) { return net_active() ? g_net.selected_advancement_tab : g_sp_selected_tab; }
+
+/* GuiScreenAdvancements.setSelectedTab from a mod (Botania's lexicon): the manager's tab, which the screen shows when
+ * it is open (its tick takes it up) or as it opens [fgmisc] */
+void gui_advancements_select_tab(const char *id) {
+    if (id) snprintf(manager_tab(), 128, "%s", id);
+}
 
 static int tab_by_id(const AdvScreen *d, const char *id) {
     for (int k = 0; id && id[0] && k < d->tab_count; k++) if (!strcmp(d->tabs[k].root->id, id)) return k;
@@ -422,6 +441,7 @@ static void adv_screen_tick(Screen *s, Game *g) {
     /* progress may change while the screen is open (the game keeps ticking behind a non-pausing screen) */
     static int counter;
     if (++counter % 10 == 0) rebuild(d);
+    else sync_list(d);
     /* a tab selected by the server (SPacketSelectAdvancementsTab) while the screen is open: listener.setSelectedTab */
     int k = tab_by_id(d, manager_tab());
     if (manager_tab()[0] && k >= 0 && k != d->selected) d->selected = k;
@@ -430,6 +450,7 @@ static void adv_screen_tick(Screen *s, Game *g) {
 static void adv_screen_draw(Screen *s, Game *g, int mx, int my, float partial) {
     (void)partial;
     AdvScreen *d = s->data;
+    sync_list(d);
     int wx = (s->width - WIN_W) / 2, wy = (s->height - WIN_H) / 2;
     Tab *sel = d->selected >= 0 && d->selected < d->tab_count ? &d->tabs[d->selected] : NULL;
     if (plat_mouse_down(0)) {
@@ -496,6 +517,7 @@ static void adv_screen_mouse_down(Screen *s, Game *g, int mx, int my, int button
     (void)g;
     AdvScreen *d = s->data;
     if (button != 0) return;
+    sync_list(d);
     int wx = (s->width - WIN_W) / 2, wy = (s->height - WIN_H) / 2;
     for (int i = 0; i < d->tab_count; i++)
         if (tab_mouse_over(&d->tabs[i], wx, wy, mx, my)) { select_tab(d, i); break; }
@@ -521,7 +543,6 @@ static const ScreenClass ADV_SCREEN_CLASS = {"GuiScreenAdvancements", adv_screen
                                              adv_screen_key, adv_screen_mouse_down, NULL, NULL, NULL, adv_screen_close, 1};
 
 Screen *screen_advancements(void) {
-    advancements_init();
     AdvScreen *d = xcalloc(1, sizeof *d);
     d->selected = -1;
     return screen_new(&ADV_SCREEN_CLASS, d);
@@ -532,7 +553,10 @@ Screen *screen_advancements(void) {
 typedef struct {
     int kind;                              /* 0 AdvancementToast, 1 RecipeToast, 2 SystemToast, 3 TutorialToast */
     int id;                                /* handle for the tutorial steps (toasts_tutorial_*) */
-    const Advancement *adv;
+    /* AdvancementToast: the advancement's DisplayInfo as it was when the toast was made (title in title[]) - the
+     * client's list may forget the advancement while the toast is still up */
+    int adv_frame;
+    ItemStack adv_icon;
     ItemStack outputs[RECIPE_TOAST_MAX];   /* RecipeToast.recipesOutputs (id / damage only) */
     int output_count, has_new_outputs;
     double first_draw_time;
@@ -558,7 +582,9 @@ void toasts_add_advancement(const Advancement *a) {
     if (!a || toast_count == 64) return;
     ToastInstance *t = &toast_queue[(toast_head + toast_count++) % 64];
     memset(t, 0, sizeof *t);
-    t->adv = a;
+    adv_title(a, t->title, sizeof t->title);
+    t->adv_frame = (int)a->frame;
+    t->adv_icon = stack_make(a->icon.id, a->icon.count > 0 ? a->icon.count : 1, a->icon.damage);
 }
 
 /* RecipeToast.addOrUpdate: joins a recipe toast that is visible or still queued, else queues a new one */
@@ -663,16 +689,15 @@ static double toast_visibility(const ToastInstance *t, double now) {
 
 /* AdvancementToast.draw; returns 1 = HIDE */
 static int advancement_toast_draw(ToastInstance *t, double l) {
-    const Advancement *a = t->adv;
     glColor4f(1, 1, 1, 1);
     tex_bind("textures/gui/toasts.png");
     gui_draw_tex(0, 0, 0, 0, 160, 32);
-    char title[256], lines[4][256], key[64];
-    adv_title(a, title, sizeof title);
+    char lines[4][256], key[64];
+    const char *title = t->title;
     int n = split_lines(title, 125, lines, 4);
-    uint32_t col = a->frame == FRAME_CHALLENGE ? 0xFF88FF : 0xFFFF00;
+    uint32_t col = t->adv_frame == FRAME_CHALLENGE ? 0xFF88FF : 0xFFFF00;
     static const char *const FRAMES[3] = {"task", "challenge", "goal"};
-    snprintf(key, sizeof key, "advancements.toast.%s", FRAMES[a->frame]);
+    snprintf(key, sizeof key, "advancements.toast.%s", FRAMES[t->adv_frame >= 0 && t->adv_frame <= 2 ? t->adv_frame : 0]);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     if (n <= 1) {
@@ -693,9 +718,9 @@ static int advancement_toast_draw(ToastInstance *t, double l) {
     glDisable(GL_BLEND);
     if (!t->played && l > 0.0) {
         t->played = 1;
-        if (a->frame == FRAME_CHALLENGE) sound_play_ui("ui.toast.challenge_complete", 1.0f);
+        if (t->adv_frame == FRAME_CHALLENGE) sound_play_ui("ui.toast.challenge_complete", 1.0f);
     }
-    gui_draw_item(&a->icon, 8, 8);
+    gui_draw_item(&t->adv_icon, 8, 8);
     return l >= 5000.0;
 }
 

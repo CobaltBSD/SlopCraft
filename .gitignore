@@ -25,6 +25,7 @@
 !/tools/deps/fetch.sh
 !/tools/deps/manifest.txt
 !/tools/deps/un7z.py
+!/tools/deps/fastlibs.sh
 
 # tools/deps/mesa is prebuilt Mesa for Windows, fetched by "sh tools/deps/fetch.sh mesa" and excluded by the
 # line above like the rest of tools/deps. It is worth saying separately that this one is deliberate and not an

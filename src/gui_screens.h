@@ -50,6 +50,8 @@ void sl_wheel(ScrollList *l, int delta);
 /* ---- GuiYesNo ---- */
 typedef void (*YesNoCallback)(Game *g, int yes, int id, const char *arg);
 Screen *screen_yes_no(YesNoCallback cb, const char *line1, const char *line2, const char *yes, const char *no, int id, const char *arg, int button_delay);
+/* FML's GuiConfirmation (StartupQuery.confirm): text of '\n' separated lines over Yes / No; cb gets arg */
+Screen *screen_startup_query(YesNoCallback cb, const char *text, const char *arg);
 /* GuiConfirmOpenLink: "Yes" / "Copy to Clipboard" / "No" (trusted: "Open in browser" / copy / "Cancel" without the
  * security warning); the callback gets yes = 1 only for the first button. Nothing is opened here. */
 Screen *screen_confirm_open_link(YesNoCallback cb, const char *link, int id, const char *arg, int trusted);
@@ -119,10 +121,15 @@ void lan_clear(void);
 int  lan_parse_ping(const char *msg, char *motd, size_t motd_len, char *ad, size_t ad_len);
 void lan_add_server(const char *msg, const char *host_address);   /* LanServerList.addServer */
 
+/* GuiScreenAddServer.addressFilter: the address field takes an edit only when IDN.toASCII accepts the host part */
+int gui_add_server_address_ok(const char *text);
+
 /* ---- server_lan.c: GuiShareToLan, the pause menu's "Open to LAN" ---- */
 Screen *screen_share_to_lan(void);
 
 /* ---- gui_menus.c ---- */
+Screen *screen_demo(void);                 /* GuiScreenDemo: the demo's welcome */
+Screen *screen_memory_error(void);         /* GuiMemoryErrorScreen: after running out of memory */
 Screen *screen_main_menu_resume(void);     /* back to the same GuiMainMenu (splash kept) */
 /* GuiModList, the main menu's "Mods" button: the Lua mods that loaded and failed, plus the Forge layer's jars */
 Screen *screen_mod_list(void);
@@ -132,16 +139,38 @@ void gui_menu_displayed(Game *g);          /* displayGuiScreen(GuiMainMenu / Gui
 void gui_chat_clear(Game *g, int sent);
 void gui_chat_add_sent(const char *msg);                   /* GuiNewChat.addToSentMessages */
 int  gui_chat_sent(const char ***out);                     /* GuiNewChat.getSentMessages */
-int  narrator_active(void);                /* Narrator.active(): 0, no text-to-speech engine */
+/* narrator.c: text2speech's Narrator - init at start-up, active() when the system has a speech engine, say() queues,
+ * clear() empties the queue */
+void narrator_start(void);   /* the engine search, on the narrator's thread, early (narrator.c) */
+void narrator_init(void);
+int  narrator_active(void);
+void narrator_say(const char *text);
+void narrator_clear(void);
 void narrator_announce_mode(int mode);     /* NarratorChatListener.announceMode (the SystemToast) */
+void narrator_chat(int type, const char *narrate_text);   /* NarratorChatListener.say for ChatType CHAT (0) / SYSTEM (1) */
 /* ---- gui_options.c ---- */
+/* [fgmisc] GameSettings' option calls by GameSettings.Options ordinal (getOptionFloatValue, getOptionOrdinalValue,
+ * getKeyBinding, setOptionFloatValue, setOptionValue), and what follows a field a mod set (options.txt key) */
+float gui_option_float(int opt);
+int   gui_option_bool(int opt);
+void  gui_option_label(int opt, char *out, size_t n);
+void  gui_option_set_float(Game *g, int opt, float f);
+void  gui_option_cycle(Game *g, int opt, int n);
+void  gui_option_changed(Game *g, const char *key);
 Screen *screen_snooper(Screen *parent);    /* GuiSnooper */
+/* UltraFPS (gui_ultrafps.c, ultrafps.h): the settings screen Video Settings opens, which goes back to a Video Settings
+ * whose GuiOptions goes back to options_parent; and the chunk renderer told the settings changed, as Graphics does */
+Screen *screen_ultrafps_settings(const ScreenClass *options_parent);
+Screen *screen_video_settings_back(const ScreenClass *options_parent);
+void gui_apply_render_settings(Game *g);
 /* ---- misc ---- */
 void gui_save_options(Game *g);
 void gui_draw_string(const char *s, int x, int y, uint32_t color);    /* Gui.drawString (with shadow) */
-void gui_panorama_draw(Game *g, float timer);                           /* GuiMainMenu.renderSkybox, simplified */
+void gui_panorama_draw(Game *g, float timer);                           /* GuiMainMenu.renderSkybox */
 
 /* gui_inventory.c: the creative screen's selected tab (vanilla's CreativeTabs index; a mod's tabs from 12) */
 int gui_creative_selected_tab(void);
+int gui_item_creative_tab(int item_id);   /* Item.getCreativeTab as a CreativeTabs index, -1 none */
+int gui_item_sub_damages(int item_id, int *out, int max);   /* getSubItems(SEARCH)'s metadata values */
 
 #endif

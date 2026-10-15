@@ -7,10 +7,49 @@ package net.minecraft.client.gui;
 import net.minecraft.util.text.ITextComponent;
 
 public class GuiNewChat extends Gui {
-    /** vanilla's line lists, which mods read by reflection to draw over the chat (Quark's item symbols): the engine
-     *  draws the chat and keeps its lines, so these are empty */
+    /** vanilla's line lists, which mods read by reflection to draw over the chat (Quark's items beside an item link):
+     *  the engine draws the chat and keeps its lines, and these are views of them - each a ChatLine of the line's
+     *  components with their styles and events, as GuiUtilRenderComponents.splitText made it - brought up to date
+     *  before the HUD's chat events are posted (sc_refresh, r4), with scrollPos and isScrolled */
     private final java.util.List<ChatLine> chatLines = new java.util.ArrayList<>();
     private final java.util.List<ChatLine> drawnChatLines = new java.util.ArrayList<>();
+    private int scrollPos;
+    private boolean isScrolled;
+    private long sc_version = -1;
+
+    /** the lists, the scroll position as the engine's chat has them now (they are made again only when it changed) */
+    public void sc_refresh() {
+        String[] st = slopcraft.forge.Engine.chatGui(8, null, 0);
+        if (st == null || st.length == 0) return;
+        String[] f = st[0].split("\t");
+        long version;
+        try {
+            version = Long.parseLong(f[0]);
+            scrollPos = Integer.parseInt(f[1]);
+            isScrolled = Integer.parseInt(f[2]) != 0;
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (version == sc_version) return;
+        sc_version = version;
+        sc_fill(drawnChatLines, slopcraft.forge.Engine.chatGui(7, null, 0));
+        sc_fill(chatLines, slopcraft.forge.Engine.chatGui(9, null, 0));
+    }
+
+    private static void sc_fill(java.util.List<ChatLine> into, String[] rows) {
+        into.clear();
+        if (rows == null) return;
+        for (String r : rows) {
+            String[] f = r.split("\t", 3);
+            if (f.length < 3) continue;
+            try {
+                ITextComponent c = ITextComponent.Serializer.jsonToComponent(f[2]);
+                if (c != null) into.add(new ChatLine(Integer.parseInt(f[0]), c, Integer.parseInt(f[1])));
+            } catch (RuntimeException e) {
+                // a line JSON could not hold: left out of the view
+            }
+        }
+    }
 
     public GuiNewChat(net.minecraft.client.Minecraft mcIn) {}
 

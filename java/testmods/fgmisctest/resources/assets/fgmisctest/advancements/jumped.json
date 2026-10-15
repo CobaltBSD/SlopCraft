@@ -1,0 +1,7 @@
+{
+  "criteria": {
+    "jump": {
+      "trigger": "fgmisctest:jumped"
+    }
+  }
+}

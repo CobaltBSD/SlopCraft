@@ -9,7 +9,7 @@
 #include "entity_internal.h"
 #include "assets.h"
 #include "gen_biome.h"
-#include "gen.h"        /* structs_position_in_structure: the location predicate's "feature" test */
+#include "gen.h"        /* structs_inside_structure: the location predicate's "feature" test */
 #include "gui.h"
 #include "gui_enchant.h"
 #include "crafting.h"
@@ -19,6 +19,9 @@
 #include "commands.h"   /* AdvancementRewards.function */
 #include <math.h>
 #include <time.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #define NO_DIM 99
 
@@ -30,6 +33,17 @@ static void norm_id(const char *in, char *out, size_t n) {
 }
 
 static const char *strip_ns(const char *s) { return s && !strncmp(s, "minecraft:", 10) ? s + 10 : s; }
+
+/* Item.REGISTRY.getObject(new ResourceLocation(name)) / Item.getByNameOrId: ResourceLocation lower-cases the whole id
+ * (a mod's "botania:specialFlower" is its botania:specialflower), where item_by_name keeps a mod's path as written */
+static const Item *item_by_rl(const char *name) {
+    char low[160];
+    size_t k = 0;
+    if (!name) return NULL;
+    for (; name[k] && k < sizeof low - 1; k++) low[k] = (char)tolower((unsigned char)name[k]);
+    low[k] = 0;
+    return item_by_name(low);
+}
 
 static int dim_by_name(const char *s) {
     s = strip_ns(s);
@@ -157,6 +171,8 @@ typedef struct {
 } ItemPred;
 
 static int ench_by_name(const char *name) {
+    int mod = name ? ench_lookup(name) : -1;    /* a mod's "mod:name" */
+    if (mod >= 0) return mod;
     name = strip_ns(name);
     for (int i = 0; i < ench_count(); i++) {
         int id = ench_id_at(i);
@@ -180,7 +196,7 @@ static void item_pred_parse(ItemPred *ip, const JVal *v) {
     ip->nbt = nbt_pred_parse(json_get(v, "nbt"), &ip->nbt_present);
     const char *item = json_str(v, "item", NULL);
     if (item) {
-        const Item *it = item_by_name(item);
+        const Item *it = item_by_rl(item);
         if (!it && !g_parse_error[0]) snprintf(g_parse_error, sizeof g_parse_error, "Unknown item id '%s'", item);
         ip->item = it ? it->id : -2;
     }
@@ -205,10 +221,10 @@ static void item_pred_free(ItemPred *ip) {
     nbt_free(ip->nbt);
 }
 
-/* EnchantmentHelper.getEnchantments (enchanted books use StoredEnchantments) */
+/* EnchantmentHelper.getEnchantments (enchanted books use StoredEnchantments; an emptied stack's getItem() is air) */
 static const Nbt *stack_ench_list(const ItemStack *st) {
-    if (!st->tag) return NULL;
-    return nbt_get(st->tag, st->id == 403 ? "StoredEnchantments" : "ench");
+    if (!st || !st->id || !st->tag) return NULL;
+    return nbt_get(st->tag, !stack_empty(st) && st->id == 403 ? "StoredEnchantments" : "ench");
 }
 
 static int ench_pred_test(const EnchPred *ep, const ItemStack *st) {
@@ -224,25 +240,31 @@ static int ench_pred_test(const EnchPred *ep, const ItemStack *st) {
     return 0;
 }
 
+/* ItemPredicate.test. An ItemStack that shrink() emptied (ItemPotion's last potion, which CONSUME_ITEM sees after the
+ * shrink) is not ItemStack.EMPTY: getItem() and getCount() answer air and 0 and it is not damageable, but getMetadata,
+ * getItemDamage, the tag, its enchantments and its potion are still the stack's own. Here that is a stack with an id
+ * and a count of 0; an id of 0 is EMPTY itself (no damage, no tag). */
 static int item_pred_test(const ItemPred *ip, const ItemStack *st) {
     int empty = stack_empty(st);
     int id = empty ? 0 : st->id;
+    int damage = st && st->id ? st->damage : 0;
+    const Nbt *tag = st && st->id ? st->tag : NULL;
     if (ip->item == -2) return 0;
     if (ip->item >= 0 && id != ip->item) return 0;
-    if (ip->has_data && (empty ? 0 : st->damage) != ip->data) return 0;
+    if (ip->has_data && damage != ip->data) return 0;
     if (!mm_test(&ip->count, (float)(empty ? 0 : st->count))) return 0;
     const Item *it = empty ? NULL : item_by_id(id);
     int max = it ? it->max_damage : 0;
-    int unbreakable = !empty && st->tag && nbt_int(st->tag, "Unbreakable", 0);
+    int unbreakable = !empty && tag && nbt_int(tag, "Unbreakable", 0);
     int damageable = max > 0 && !unbreakable;
     if (mm_set(&ip->durability) && !damageable) return 0;
-    if (!mm_test(&ip->durability, (float)(max - (empty ? 0 : st->damage)))) return 0;
-    if (!nbt_pred_test(ip->nbt_present, ip->nbt, empty ? NULL : st->tag)) return 0;
+    if (!mm_test(&ip->durability, (float)(max - damage))) return 0;
+    if (!nbt_pred_test(ip->nbt_present, ip->nbt, tag)) return 0;
     for (int i = 0; i < ip->ench_count; i++)
-        if (empty || !ench_pred_test(&ip->ench[i], st)) return 0;
+        if (!ench_pred_test(&ip->ench[i], st)) return 0;
     if (ip->has_potion) {
         char have[64];
-        const char *p = !empty && st->tag ? nbt_string(st->tag, "Potion", NULL) : NULL;
+        const char *p = tag ? nbt_string(tag, "Potion", NULL) : NULL;
         norm_id(p ? p : "minecraft:empty", have, sizeof have);
         if (strcmp(have, ip->potion)) return 0;
     }
@@ -298,8 +320,9 @@ static void loc_pred_parse(LocPred *lp, const JVal *v) {
     }
 }
 
-/* ChunkProviderServer.isInsideStructure -> MapGenStructure.isInsideStructure: the saved structure start whose
- * bounding box contains the position.
+/* ChunkProviderServer.isInsideStructure -> IChunkGenerator.isInsideStructure -> MapGenStructure.isInsideStructure:
+ * a structure start one of whose components contains the position (getStructureAt), asked of the generator of the
+ * world the player is in (an overworld with structures off, or a flat world without that structure, has none).
  *
  * This used to count characteristic blocks around the position, because the start boxes were not reachable from
  * here. They are now (structs_position_in_structure), and the old heuristic granted the advancement for any
@@ -308,7 +331,7 @@ static void loc_pred_parse(LocPred *lp, const JVal *v) {
  * EndCity had the same flaw with nether brick and purpur. */
 static int inside_feature(World *w, const char *feature, int x, int y, int z) {
     if (!w || !w->generator) return 0;
-    return structs_position_in_structure(w->generator, w, feature, x, y, z);
+    return structs_inside_structure(w->generator, w, feature, x, y, z);
 }
 
 static int loc_pred_test(const LocPred *lp, World *w, float x, float y, float z) {
@@ -352,8 +375,10 @@ static void effects_pred_parse(EffectsPred *ep, const JVal *v) {
     ep->e = xcalloc((size_t)(v->count ? v->count : 1), sizeof(EffPred));
     for (int i = 0; i < v->count; i++) {
         EffPred *e = &ep->e[ep->count++];
-        e->potion = potion_id_by_name(v->keys[i]);
-        if (!e->potion) { log_warn("advancements: unknown effect '%s'", v->keys[i]); e->potion = -2; }
+        /* Potion.REGISTRY.getObject: a mod's potion too, whose number may be 0 (luareg) */
+        char full[160];
+        snprintf(full, sizeof full, "%s%s", strchr(v->keys[i], ':') ? "" : "minecraft:", v->keys[i]);
+        if (!potion_lookup(full, &e->potion)) { log_warn("advancements: unknown effect '%s'", v->keys[i]); e->potion = -2; }
         e->amplifier = mm_parse(json_get(v->items[i], "amplifier"));
         e->duration = mm_parse(json_get(v->items[i], "duration"));
         e->ambient = tri_bool(v->items[i], "ambient");
@@ -580,7 +605,6 @@ static const struct { const char *name; AdvTrigger t; } TRIGGER_NAMES[] = {
     {"levitation", TRIG_LEVITATION}, {"changed_dimension", TRIG_CHANGED_DIMENSION}, {"tick", TRIG_TICK},
     {"tame_animal", TRIG_TAME_ANIMAL}, {"placed_block", TRIG_PLACED_BLOCK}, {"consume_item", TRIG_CONSUME_ITEM},
     {"effects_changed", TRIG_EFFECTS_CHANGED}, {"used_totem", TRIG_USED_TOTEM}, {"nether_travel", TRIG_NETHER_TRAVEL},
-    {"filled_bucket", TRIG_FILLED_BUCKET},
 };
 
 static AdvTrigger trigger_by_name(const char *s) {
@@ -668,10 +692,19 @@ static void cond_free(AdvConditions *ac) {
 typedef struct { Advancement *a; int ci; } Listener;
 typedef struct { int result_id, result_data; char name[112]; } RecipeInfo;
 
+/* AdvancementManager / AdvancementList: the server's, one per process as vanilla's static ADVANCEMENT_LIST is.
+ * WorldServer.init of the overworld makes it from <world>/data/advancements (advancements_server_open) and /reload
+ * makes it again (advancements_reload); before a world opens, and in the tests, it holds the built-in and the mods'
+ * advancements only (Bootstrap's new AdvancementManager(null)). Only the thread that runs the server reads it: the
+ * client has its own list (C, below), which SPacketAdvancementInfo builds. */
 static struct {
     int loaded;
-    Advancement **list;
+    unsigned generation;       /* bumped by every load: a PlayerAdvancements made for an older list starts over */
+    char dir[1200];            /* the world's data/advancements, "" for none */
+    int read_only;             /* a world that is not written to: its folder is not made */
+    Advancement **list;        /* in the order loadAdvancements added them (Advancement.index) */
     int count;
+    Advancement **values;      /* AdvancementList.advancements.values(): that HashMap's iteration order */
     Advancement **roots;       /* all roots (with and without display) in AdvancementList order */
     int root_count;
     StrMap by_id;
@@ -683,17 +716,27 @@ static struct {
 } R;
 
 /* ---- PlayerAdvancements and RecipeBookServer, per player -----------------------------------------------------
- * The registry above is read-only once it is loaded and is shared; the progress is not.  One of each of these
- * belongs to the local client (what GuiScreenAdvancements and the recipe book read) and one to every player the
- * integrated or dedicated server serves, hung off that player's ServerProgress (server.h).  Everything that reads
- * or writes progress takes the set it works on, so nothing is ever swapped and a served player's progress stays
- * on the server's thread. */
-typedef struct { int x, y, z, levels; } BeaconSeen;
+ * The registry above is read-only once it is loaded and is shared; the progress is not. One of each of these
+ * belongs to every player the integrated or dedicated server serves, hung off that player's ServerProgress
+ * (server.h), and one more (PR_local / BK_local) to a player no server serves - the tests' - and to the client's
+ * recipe book. Everything that reads or writes progress takes the set it works on, so nothing is ever swapped and
+ * a served player's progress stays on the server's thread. */
 
 typedef struct AdvProgress {
     uint8_t *obtained;         /* AdvancementProgress: one byte per registry criterion index */
     int64_t *time;             /* CriterionProgress.obtainingDate, unix seconds */
-    int n;
+    unsigned generation;       /* the registry these are sized for (progress_size) */
+    /* PlayerAdvancements. progress is a LinkedHashMap: rank is an advancement's place in it, -1 while it has no
+     * entry; visible; visibilityChanged and progressChanged, LinkedHashSets: registry indices in insertion order */
+    int *rank;
+    int next_rank;
+    uint8_t *visible;
+    int *vis_changed, vis_changed_n;
+    uint8_t *in_vis_changed;
+    int *prog_changed, prog_changed_n;
+    uint8_t *in_prog_changed;
+    int first_packet;          /* isFirstPacket */
+    int last_tab;              /* lastSelectedTab: a registry index, -1 for none */
     int dirty;
     /* the per-player session tracker: what the last tick saw, so this one can tell what changed */
     Player *player;
@@ -704,8 +747,6 @@ typedef struct AdvProgress {
     int have_nether; double nether_x, nether_y, nether_z;
     int levitating; double lev_x, lev_y, lev_z; int lev_since;
     int sleeping;
-    BeaconSeen beacons[64];
-    int beacon_count;
 } AdvProgress;
 
 typedef struct RecipeBookState {
@@ -718,16 +759,11 @@ typedef struct RecipeBookState {
 
 static AdvProgress PR_local;
 static RecipeBookState BK_local;
-/* the ClientAdvancementManager's list (see adv_client_begin) */
-static uint8_t *CL_known;
-static int CL_known_n, CL_active;
-static void cl_size(void);
 
 static void progress_size(AdvProgress *pr);
-static int  progress_from_json_of(AdvProgress *pr, const char *text);
 static char *adv_progress_to_json_of(AdvProgress *pr);
 
-/* the progress / recipe book of a player: its own when the server serves it, the local client's otherwise */
+/* the progress / recipe book of a player: its own when the server serves it, the local one otherwise */
 static AdvProgress *progress_for(Player *p) {
     ServerProgress *sp = p ? server_player_progress(&p->e) : NULL;
     if (!sp) { progress_size(&PR_local); return &PR_local; }
@@ -745,38 +781,63 @@ static RecipeBookState *book_for(Player *p) {
 
 #define CRIT(pr, a, ci) ((pr)->obtained[(a)->crit_base + (ci)])
 #define CRIT_TIME(pr, a, ci) ((pr)->time[(a)->crit_base + (ci)])
+/* a criterion's progress: the PlayerAdvancements' for one of the server's advancements, the one its packet said for
+ * one of the client's (pr is not read then) */
+#define GOT(pr, a, ci) ((a)->client ? (a)->got[ci] : CRIT(pr, a, ci))
 
-/* java.lang.String.hashCode (ASCII ids) */
-static int32_t java_hash(const char *s, size_t n) {
-    uint32_t h = 0;
-    for (size_t i = 0; i < n; i++) h = 31u * h + (uint8_t)s[i];
-    return (int32_t)h;
-}
-
-/* bucket of a ResourceLocation key in a java.util.HashMap of the given capacity */
-static uint32_t rl_bucket(const char *id, uint32_t cap) {
+/* ResourceLocation.hashCode: 31 * namespace.hashCode() + path.hashCode() ("minecraft" when the id names none) */
+int32_t adv_rl_hash(const char *id) {
     const char *colon = strchr(id, ':');
-    size_t nl = colon ? (size_t)(colon - id) : 9;
-    const char *ns = colon ? id : "minecraft";
-    const char *path = colon ? colon + 1 : id;
-    uint32_t h = (uint32_t)(31 * java_hash(ns, nl) + java_hash(path, strlen(path)));
-    h ^= h >> 16;
-    return h & (cap - 1);
+    char ns[112];
+    snprintf(ns, sizeof ns, "%.*s", colon ? (int)(colon - id) : 0, id);
+    return (int32_t)(31u * (uint32_t)java_string_hash(ns[0] ? ns : "minecraft") +
+                     (uint32_t)java_string_hash(colon ? colon + 1 : id));
 }
 
-static uint32_t hashmap_capacity(int entries) {
-    uint32_t cap = 16;
-    while ((double)entries > 0.75 * cap) cap *= 2;
-    return cap;
+/* the iteration order of a java.util.HashMap<ResourceLocation, ?> the ids were put into in this order: perm[k] is
+ * the index of its k-th entry (a bin Java 8 turns into a tree orders by the id text) */
+static void rl_hashmap_order(const char *const *ids, int n, int *perm) {
+    if (n <= 0) return;
+    int32_t *h = xmalloc(sizeof(int32_t) * (size_t)n);
+    for (int i = 0; i < n; i++) h[i] = adv_rl_hash(ids[i]);
+    java_hashmap_order_keys(h, ids, n, perm);
+    free(h);
 }
 
-typedef struct { Advancement *a; char parent[112]; uint32_t bucket; int order; } Pending;
-
-static int pending_cmp(const void *x, const void *y) {
-    const Pending *a = x, *b = y;
-    if (a->bucket != b->bucket) return a->bucket < b->bucket ? -1 : 1;
-    return a->order - b->order;
+/* the same for advancements: list reordered in place */
+static void adv_hashmap_order(Advancement **list, int n) {
+    if (n <= 1) return;
+    const char **ids = xmalloc(sizeof(char *) * (size_t)n);
+    int *perm = xmalloc(sizeof(int) * (size_t)n);
+    Advancement **tmp = xmalloc(sizeof(Advancement *) * (size_t)n);
+    for (int i = 0; i < n; i++) ids[i] = list[i]->id;
+    rl_hashmap_order(ids, n, perm);
+    for (int i = 0; i < n; i++) tmp[i] = list[perm[i]];
+    memcpy(list, tmp, sizeof(Advancement *) * (size_t)n);
+    free(ids); free(perm); free(tmp);
 }
+
+/* new HashMap<>(map) of a map iterated in list's order: a table of tableSizeFor(size / 0.75 + 1) that never resizes
+ * while the entries go in, so each bin keeps the order they came in. list is reordered in place. */
+static void adv_hashmap_copy_order(Advancement **list, int n) {
+    if (n <= 1) return;
+    int t = (int)((float)n / 0.75f + 1.0f), cap = 1;
+    while (cap < t) cap <<= 1;
+    int *start = xcalloc((size_t)cap + 1, sizeof(int));
+    uint32_t *b = xmalloc(sizeof(uint32_t) * (size_t)n);
+    Advancement **tmp = xmalloc(sizeof(Advancement *) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        uint32_t h = (uint32_t)adv_rl_hash(list[i]->id);
+        b[i] = (h ^ h >> 16) & (uint32_t)(cap - 1);
+        start[b[i] + 1]++;
+    }
+    for (int k = 0; k < cap; k++) start[k + 1] += start[k];
+    for (int i = 0; i < n; i++) tmp[start[b[i]]++] = list[i];
+    memcpy(list, tmp, sizeof(Advancement *) * (size_t)n);
+    free(start); free(b); free(tmp);
+}
+
+typedef struct { Advancement *a; char parent[112]; } Pending;
 
 typedef struct { char **paths; int count, cap; } PathList;
 static void collect_path(void *ctx, const char *path) {
@@ -802,9 +863,18 @@ static const char *frame_names[3] = {"task", "challenge", "goal"};
 /* Advancement.Builder.deserialize; returns NULL on errors (vanilla skips the file) */
 static Advancement *parse_advancement(const char *id, JVal *root, char *parent_out, size_t parent_n) {
     parent_out[0] = 0;
-    if (!root || root->type != J_OBJ) return NULL;
+    /* JsonUtils.getJsonObject(element, "advancement") / getJsonObject(json, "criteria"), and then the empty map */
+    if (!root || root->type != J_OBJ) {
+        if (!g_parse_error[0]) snprintf(g_parse_error, sizeof g_parse_error, "Expected advancement to be a JsonObject");
+        return NULL;
+    }
     JVal *crit = json_get(root, "criteria");
-    if (!crit || crit->type != J_OBJ || crit->count == 0) { log_warn("advancements: %s has no criteria", id); return NULL; }
+    if (!crit || crit->type != J_OBJ || crit->count == 0) {
+        if (!g_parse_error[0])
+            snprintf(g_parse_error, sizeof g_parse_error, "%s", !crit ? "Missing criteria, expected to find a JsonObject" :
+                     crit->type != J_OBJ ? "Expected criteria to be a JsonObject" : "Advancement criteria cannot be empty");
+        return NULL;
+    }
     Advancement *a = xcalloc(1, sizeof *a);
     snprintf(a->id, sizeof a->id, "%s", id);
     const char *parent = json_str(root, "parent", NULL);
@@ -816,8 +886,10 @@ static Advancement *parse_advancement(const char *id, JVal *root, char *parent_o
         a->description = json_get(disp, "description");
         JVal *icon = json_get(disp, "icon");
         const char *item = json_str(icon, "item", NULL);
-        const Item *it = item ? item_by_name(item) : NULL;
-        if (item && !it) log_warn("advancements: %s: unknown icon item %s", id, item);
+        const Item *it = item ? item_by_rl(item) : NULL;
+        /* DisplayInfo.deserializeIcon -> JsonUtils.getItem throws: the advancement is not loaded */
+        if (item && !it && !g_parse_error[0])
+            snprintf(g_parse_error, sizeof g_parse_error, "Expected item to be an item, was unknown string '%s'", item);
         a->icon = stack_make(it ? it->id : 1, 1, (int)json_num(icon, "data", 0));
         const char *bg = json_str(disp, "background", NULL);
         if (bg) snprintf(a->background, sizeof a->background, "%s", strip_ns(bg));
@@ -829,19 +901,39 @@ static Advancement *parse_advancement(const char *id, JVal *root, char *parent_o
     }
     a->criteria_count = crit->count;
     a->criteria = xcalloc((size_t)crit->count, sizeof(AdvCriterion));
+    /* Criterion.criteriaFromJson fills a HashMap: the criteria are kept in its iteration order, which is the order
+     * Advancement.Builder.writeTo sends them in and the order of the requirements when the file gives none */
+    int *cperm = xmalloc(sizeof(int) * (size_t)crit->count);
+    {
+        int32_t *ch = xmalloc(sizeof(int32_t) * (size_t)crit->count);
+        for (int i = 0; i < crit->count; i++) ch[i] = java_string_hash(crit->keys[i]);
+        java_hashmap_order_keys(ch, (const char *const *)crit->keys, crit->count, cperm);
+        free(ch);
+    }
     for (int i = 0; i < crit->count; i++) {
         AdvCriterion *c = &a->criteria[i];
-        c->name = xstrdup(crit->keys[i]);
-        const char *trig = json_str(crit->items[i], "trigger", "");
+        int src = cperm[i];
+        c->name = xstrdup(crit->keys[src]);
+        const char *trig = json_str(crit->items[src], "trigger", "");
         c->trigger = trigger_by_name(trig);
-        if (c->trigger == TRIG_UNKNOWN && strchr(trig, ':') && strncmp(trig, "minecraft:", 10)) {
+        if (c->trigger == TRIG_UNKNOWN && strchr(trig, ':') && strncmp(trig, "minecraft:", 10) &&
+            g_adv_trigger_known_hook && g_adv_trigger_known_hook(trig) == 0 && !g_parse_error[0]) {
+            /* a Lua mod's namespace and no trigger of that name registered (luareg): CriteriaTriggers.get is null */
+            snprintf(g_parse_error, sizeof g_parse_error, "Invalid criterion trigger: %s", trig);
+        } else if (c->trigger == TRIG_UNKNOWN && strchr(trig, ':') && strncmp(trig, "minecraft:", 10)) {
             /* a mod's own trigger: its code tests the conditions and grants the criterion (the Forge layer) */
-            JVal *cj = json_get(crit->items[i], "conditions");
+            JVal *cj = json_get(crit->items[src], "conditions");
             c->mod_trigger = xstrdup(trig);
             c->mod_conditions = cj ? json_to_text(cj) : xstrdup("{}");
-        } else if (c->trigger == TRIG_UNKNOWN) log_warn("advancements: %s: unsupported trigger %s", id, trig);
-        c->cond = cond_parse(c->trigger, json_get(crit->items[i], "conditions"));
+        } else if (c->trigger == TRIG_UNKNOWN && !g_parse_error[0]) {
+            /* Criterion.criteriaFromJson: CriteriaTriggers.get(...) == null throws, and the advancement is dropped */
+            char rl[160];
+            snprintf(rl, sizeof rl, "%s%s", strchr(trig, ':') ? "" : "minecraft:", trig);
+            snprintf(g_parse_error, sizeof g_parse_error, "Invalid criterion trigger: %s", rl);
+        }
+        c->cond = cond_parse(c->trigger, json_get(crit->items[src], "conditions"));
     }
+    free(cperm);
     JVal *req = json_get(root, "requirements");
     if (req && req->type == J_ARR && req->count > 0) {
         a->requirement_count = req->count;
@@ -853,8 +945,11 @@ static Advancement *parse_advancement(const char *id, JVal *root, char *parent_o
             a->requirements[i] = xcalloc((size_t)(n ? n : 1), sizeof(int));
             for (int k = 0; k < n; k++) {
                 int ci = g->items[k]->type == J_STR ? criterion_index(a, g->items[k]->str) : -1;
-                if (ci < 0) log_warn("advancements: %s: unknown required criterion", id);
-                else a->requirements[i][a->requirement_len[i]++] = ci;
+                if (ci < 0) {   /* Advancement.Builder.deserialize throws */
+                    if (!g_parse_error[0])
+                        snprintf(g_parse_error, sizeof g_parse_error, "Unknown required criterion '%s'",
+                                 g->items[k]->type == J_STR ? g->items[k]->str : "");
+                } else a->requirements[i][a->requirement_len[i]++] = ci;
             }
         }
     } else {
@@ -1073,11 +1168,20 @@ static void register_recipe(const char *name) {
 }
 
 static void adv_free_one(Advancement *a) {
-    for (int k = 0; k < a->criteria_count; k++) { free(a->criteria[k].name); cond_free(a->criteria[k].cond); }
+    for (int k = 0; k < a->criteria_count; k++) {
+        free(a->criteria[k].name);
+        cond_free(a->criteria[k].cond);
+        free(a->criteria[k].mod_trigger);
+        free(a->criteria[k].mod_conditions);
+    }
     for (int k = 0; k < a->requirement_count; k++) free(a->requirements[k]);
     for (int k = 0; k < a->reward_loot_count; k++) free(a->reward_loot[k]);
     for (int k = 0; k < a->reward_recipe_count; k++) free(a->reward_recipes[k]);
     free(a->criteria); free(a->requirements); free(a->requirement_len); free(a->reward_loot); free(a->reward_recipes);
+    free(a->reward_function);
+    free(a->children);
+    free(a->got); free(a->got_time);
+    stack_free(&a->icon);
     json_free(a->json);
     free(a);
 }
@@ -1092,10 +1196,132 @@ static int root_order(const Advancement *a) {
 void (*g_adv_completed_hook)(Player *p, Advancement *a);
 int (*g_adv_namespaces_hook)(const char **out, int max);
 int (*g_adv_conditions_hook)(const char *ns, const char *conditions_json);
+int (*g_adv_lua_conditions_hook)(const char *ns, const char *conditions_json);
+int (*g_adv_trigger_known_hook)(const char *name);
+void (*g_adv_reloaded_hook)(void);
 
-int advancements_init(void) {
-    if (R.loaded) return R.count;
+/* AdvancementList.clear: every advancement goes, and the listener index and recipe table made from them */
+static void registry_free(void) {
+    for (int i = 0; i < R.count; i++) adv_free_one(R.list[i]);
+    free(R.list); free(R.values); free(R.roots);
+    strmap_free(&R.by_id);
+    for (int t = 0; t < TRIG_COUNT; t++) free(R.listeners[t]);
+    free(R.recipes);
+    R.list = R.values = R.roots = NULL;
+    R.count = R.root_count = R.recipe_count = R.criterion_count = 0;
+    memset(&R.by_id, 0, sizeof R.by_id);
+    memset(R.listeners, 0, sizeof R.listeners);
+    memset(R.listener_count, 0, sizeof R.listener_count);
+    R.recipes = NULL;
+    R.loaded = 0;
+}
+
+/* the part of File.toURI().toString() that URI.relativize leaves: what java.net.URI quotes in a path comes out as
+ * %XX (a space as %20); letters, digits, "-_.!~*'()", ",;:$&+=@/" and characters beyond ASCII stay as they are */
+static void uri_path(const char *in, char *out, size_t n) {
+    size_t k = 0;
+    for (const unsigned char *c = (const unsigned char *)in; *c && k + 4 < n; c++) {
+        if (*c >= 0x80 || isalnum(*c) || strchr("-_.!~*'(),;:$&+=@/", *c)) out[k++] = (char)*c;
+        else k += (size_t)snprintf(out + k, n - k, "%%%02X", *c);
+    }
+    out[k] = 0;
+}
+
+/* FileUtils.listFiles(advancementsDir, {"json"}, true): every file under the folder whose name ends in ".json",
+ * depth first, in the order File.listFiles has a directory's entries (the system's own order, as readdir's) */
+static void custom_walk(PathList *l, const char *root, const char *rel, int depth) {
+    char dir[1600];
+    snprintf(dir, sizeof dir, "%s%s%s", root, rel[0] ? "/" : "", rel);
+    DIR *d = depth < 32 ? opendir(dir) : NULL;
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char sub[1000], full[2700];
+        snprintf(sub, sizeof sub, "%s%s%s", rel, rel[0] ? "/" : "", de->d_name);
+        snprintf(full, sizeof full, "%s/%s", root, sub);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) custom_walk(l, root, sub, depth + 1);
+        else collect_path(l, sub);
+    }
+    closedir(d);
+}
+
+/* map.put(id, builder) into the HashMap every source loads into: a key it has already keeps its place */
+static void pending_put(Pending **pend, int *np, int *cap, StrMap *taken, Advancement *a, const char *parent) {
+    for (int i = 0; strmap_get(taken, a->id) && i < *np; i++) {
+        if (strcmp((*pend)[i].a->id, a->id)) continue;
+        adv_free_one((*pend)[i].a);
+        (*pend)[i].a = a;
+        snprintf((*pend)[i].parent, sizeof (*pend)[i].parent, "%s", parent);
+        strmap_put(taken, a->id, a);
+        return;
+    }
+    if (*np == *cap) { *cap = *cap ? *cap * 2 : 256; *pend = xrealloc(*pend, sizeof(Pending) * (size_t)*cap); }
+    (*pend)[*np].a = a;
+    snprintf((*pend)[*np].parent, sizeof (*pend)[*np].parent, "%s", parent);
+    (*np)++;
+    strmap_put(taken, a->id, a);
+}
+
+/* AdvancementManager.loadCustomAdvancements: <world>/data/advancements/<namespace>/<path>.json, each in the map
+ * under ResourceLocation(namespace, path) (lower case); a file right in the folder (no namespace) is not one */
+static void load_custom(Pending **pend, int *np, int *cap, StrMap *taken) {
+    if (!R.dir[0]) return;
+    if (!R.read_only) dir_create_all(R.dir);           /* advancementsDir.mkdirs() */
+    PathList files = {0};
+    custom_walk(&files, R.dir, "", 0);
+    for (int i = 0; i < files.count; i++) {
+        char rel[1000], enc[3000], id[112], full[2400];
+        snprintf(rel, sizeof rel, "%.*s", (int)strlen(files.paths[i]) - 5, files.paths[i]);   /* removeExtension */
+        uri_path(rel, enc, sizeof enc);
+        char *slash = strchr(enc, '/');                 /* split("/", 2) must give two parts */
+        snprintf(full, sizeof full, "%s/%s", R.dir, files.paths[i]);
+        free(files.paths[i]);
+        if (!slash) continue;
+        snprintf(id, sizeof id, "%.*s:%s", (int)(slash - enc), enc, slash + 1);
+        for (char *q = id; *q; q++) *q = (char)tolower((unsigned char)*q);
+        size_t len;
+        char *txt = (char *)file_read(full, &len);
+        if (!txt) { log_warn("Couldn't read custom advancement %s from %s", id, full); continue; }
+        char err[200] = "";
+        JVal *root = json_parse_gson(txt, 0, err, sizeof err);   /* JsonUtils.gsonDeserialize: not lenient */
+        free(txt);
+        if (!root) { log_warn("Parsing error loading custom advancement %s: %s", id, err); continue; }
+        if (root->type == J_NULL) {
+            log_warn("Couldn't load custom advancement %s from %s as it's empty or null", id, full);
+            json_free(root);
+            continue;
+        }
+        char parent[112];
+        g_parse_error[0] = 0;
+        Advancement *a = parse_advancement(id, root, parent, sizeof parent);
+        if (!a || g_parse_error[0]) {
+            log_warn("Parsing error loading custom advancement %s: %s", id, g_parse_error);
+            if (a) adv_free_one(a);
+            json_free(root);
+            continue;
+        }
+        if (a->has_display) a->json = root;
+        else json_free(root);
+        pending_put(pend, np, cap, taken, a, parent);
+    }
+    free(files.paths);
+}
+
+/* AdvancementManager.reload: loadCustomAdvancements, then loadBuiltInAdvancements and ForgeHooks.loadAdvancements
+ * (each mod's assets/<modid>/advancements), both skipping an id the map already has - a world's own file overrides
+ * a built-in advancement - then AdvancementList.loadAdvancements over that HashMap and AdvancementTreeNode.layout of
+ * every root with a display */
+static void registry_load(void) {
     R.loaded = 1;
+    R.generation++;
+    Pending *pend = NULL;
+    int np = 0, pcap = 0;
+    StrMap taken;
+    memset(&taken, 0, sizeof taken);
+    load_custom(&pend, &np, &pcap, &taken);
     PathList paths = {0};
     /* vanilla's, then each mod's own (ForgeHooks.loadAdvancements: assets/<modid>/advancements in the mod's jar) */
     const char *ns_list[33];
@@ -1106,27 +1332,28 @@ int advancements_init(void) {
         first_of[n] = paths.count;
         assets_list(ns_list[n], "advancements/", collect_path, &paths);
     }
-    Pending *pend = xcalloc((size_t)(paths.count ? paths.count : 1), sizeof(Pending));
-    int np = 0;
     for (int i = 0; i < paths.count; i++) {
         size_t len;
         int n = 0;
         while (n + 1 < ns_count && i >= first_of[n + 1]) n++;
         if (strlen(paths.paths[i]) < strlen("advancements/") + 5 || strcmp(paths.paths[i] + strlen(paths.paths[i]) - 5, ".json")) continue;
-        char *txt = (char *)assets_load(ns_list[n], paths.paths[i], &len);
-        if (!txt) continue;
         char id[112];
         const char *rel = paths.paths[i] + strlen("advancements/");
         /* ForgeHooks.loadAdvancements: a mod's file whose path starts with "_" (_factories.json) is not one */
-        if (n > 0 && rel[0] == '_') { free(txt); continue; }
+        if (n > 0 && rel[0] == '_') continue;
         snprintf(id, sizeof id, "%s:%.*s", ns_list[n], (int)(strlen(rel) - 5), rel);
+        if (strmap_get(&taken, id)) continue;          /* map.containsKey: a world's own file took this id */
+        char *txt = (char *)assets_load(ns_list[n], paths.paths[i], &len);
+        if (!txt) continue;
         JVal *root = json_parse(txt);
         free(txt);
         /* ... and one whose "conditions" are not met (a mod it names is not loaded) is left out without a word */
         JVal *cj = n > 0 && root ? json_get(root, "conditions") : NULL;
-        if (cj && g_adv_conditions_hook) {
+        if (cj && (g_adv_lua_conditions_hook || g_adv_conditions_hook)) {
             char *ct = json_to_text(cj);
-            int ok = g_adv_conditions_hook(ns_list[n], ct);
+            /* a Lua mod's file (luareg, mods_reg.c), else the Forge layer's CraftingHelper */
+            int ok = g_adv_lua_conditions_hook ? g_adv_lua_conditions_hook(ns_list[n], ct) : -2;
+            if (ok == -2) ok = g_adv_conditions_hook ? g_adv_conditions_hook(ns_list[n], ct) : 1;
             free(ct);
             if (ok <= 0) {
                 if (ok < 0) log_warn("Parsing error loading built-in advancement %s", id);
@@ -1134,26 +1361,37 @@ int advancements_init(void) {
                 continue;
             }
         }
-        Pending *p = &pend[np];
+        char parent[112];
         g_parse_error[0] = 0;
-        p->a = parse_advancement(id, root, p->parent, sizeof p->parent);
-        if (p->a && g_parse_error[0]) {
+        Advancement *a = parse_advancement(id, root, parent, sizeof parent);
+        if (!a || g_parse_error[0]) {
             /* AdvancementManager / ForgeHooks: a JsonParseException drops the advancement, with an error */
             log_warn("Parsing error loading built-in advancement %s: %s", id, g_parse_error);
-            adv_free_one(p->a);
-            p->a = NULL;
+            if (a) adv_free_one(a);
+            json_free(root);
+            continue;
         }
-        if (!p->a) { json_free(root); continue; }
-        if (p->a->has_display) p->a->json = root;
+        if (a->has_display) a->json = root;
         else json_free(root);
-        p->order = np++;
+        pending_put(&pend, &np, &pcap, &taken, a, parent);
     }
     for (int i = 0; i < paths.count; i++) free(paths.paths[i]);
     free(paths.paths);
-    /* AdvancementList.loadAdvancements over a HashMap: iteration in bucket order, repeated passes */
-    uint32_t cap = hashmap_capacity(np);
-    for (int i = 0; i < np; i++) pend[i].bucket = rl_bucket(pend[i].a->id, cap);
-    qsort(pend, (size_t)np, sizeof(Pending), pending_cmp);
+    strmap_free(&taken);
+    /* AdvancementList.loadAdvancements: passes over the HashMap's entries in its iteration order (customs, built-ins
+     * and mods in the order they were put, a table grown to fit them all), each pass adding what has its parent */
+    {
+        const char **ids = xmalloc(sizeof(char *) * (size_t)(np + 1));
+        int *perm = xmalloc(sizeof(int) * (size_t)(np + 1));
+        Pending *ord = xmalloc(sizeof(Pending) * (size_t)(np + 1));
+        for (int i = 0; i < np; i++) ids[i] = pend[i].a->id;
+        rl_hashmap_order(ids, np, perm);
+        for (int i = 0; i < np; i++) ord[i] = pend[perm[i]];
+        free(pend);
+        pend = ord;
+        free(ids);
+        free(perm);
+    }
     R.list = xcalloc((size_t)(np ? np : 1), sizeof(Advancement *));
     int remaining = np;
     while (remaining > 0) {
@@ -1174,6 +1412,7 @@ int advancements_init(void) {
                 R.roots[R.root_count++] = a;
             }
             strmap_put(&R.by_id, a->id, a);
+            a->index = R.count;
             R.list[R.count++] = a;
             p->a = NULL;
             remaining--;
@@ -1181,7 +1420,7 @@ int advancements_init(void) {
         }
         if (!progress) {
             for (int i = 0; i < np; i++)
-                if (pend[i].a) { log_warn("advancements: couldn't load %s (parent %s)", pend[i].a->id, pend[i].parent); }
+                if (pend[i].a) { log_warn("Couldn't load advancement %s (its parent %s is not there)", pend[i].a->id, pend[i].parent); }
             break;
         }
     }
@@ -1190,6 +1429,11 @@ int advancements_init(void) {
         if (a) adv_free_one(a);
     }
     free(pend);
+    log_info("Loaded %d advancements", R.count);
+    /* the HashMap the list keeps them in, for getAdvancements(): put in the order they were added */
+    R.values = xcalloc((size_t)R.count + 1, sizeof(Advancement *));
+    memcpy(R.values, R.list, sizeof(Advancement *) * (size_t)R.count);
+    adv_hashmap_order(R.values, R.count);
     for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) layout_root(R.roots[i]);
     /* every criterion of the registry gets one index, which is what a PlayerAdvancements is an array over */
     for (int i = 0; i < R.count; i++) {
@@ -1207,12 +1451,31 @@ int advancements_init(void) {
         }
         for (int k = 0; k < a->reward_recipe_count; k++) register_recipe(a->reward_recipes[k]);
     }
-    log_info("advancements: loaded %d advancements (%d roots, %d recipes)", R.count, R.root_count, R.recipe_count);
+    log_info("advancements: %d advancements (%d roots, %d recipes)%s%s", R.count, R.root_count, R.recipe_count,
+             R.dir[0] ? " with the world's own from " : "", R.dir);
+    if (g_adv_reloaded_hook) g_adv_reloaded_hook();
+}
+
+int advancements_init(void) {
+    if (!R.loaded) registry_load();
     return R.count;
 }
 
+void advancements_server_open(const char *world_dir, int read_only) {
+    registry_free();
+    if (world_dir && world_dir[0]) snprintf(R.dir, sizeof R.dir, "%s/data/advancements", world_dir);
+    else R.dir[0] = 0;
+    R.read_only = read_only;
+    registry_load();
+}
+
+void advancements_reload(void) {
+    registry_free();
+    registry_load();
+}
+
 int adv_count(void) { advancements_init(); return R.count; }
-Advancement *adv_at(int i) { advancements_init(); return i >= 0 && i < R.count ? R.list[i] : NULL; }
+Advancement *adv_at(int i) { advancements_init(); return i >= 0 && i < R.count ? R.values[i] : NULL; }
 
 Advancement *adv_get(const char *id) {
     advancements_init();
@@ -1238,7 +1501,10 @@ Advancement *adv_root_at(int idx) {
     advancements_init();
     static Advancement **sorted;
     static int sorted_n = -1;
-    if (sorted_n < 0) {
+    static unsigned sorted_gen;
+    if (sorted_n < 0 || sorted_gen != R.generation) {
+        sorted_gen = R.generation;
+        free(sorted);
         sorted = xcalloc((size_t)(R.root_count + 1), sizeof(Advancement *));
         sorted_n = 0;
         for (int i = 0; i < R.root_count; i++) if (R.roots[i]->has_display) sorted[sorted_n++] = R.roots[i];
@@ -1305,18 +1571,36 @@ void adv_description(const Advancement *a, char *out, int n) {
 }
 
 /* ================================================================== progress */
-/* the registry's criterion indices, assigned once (advancements_init) and never moved */
+static void progress_free_arrays(AdvProgress *pr) {
+    free(pr->obtained); free(pr->time); free(pr->rank); free(pr->visible);
+    free(pr->vis_changed); free(pr->in_vis_changed); free(pr->prog_changed); free(pr->in_prog_changed);
+    pr->obtained = NULL; pr->time = NULL; pr->rank = NULL; pr->visible = NULL;
+    pr->vis_changed = pr->prog_changed = NULL; pr->in_vis_changed = pr->in_prog_changed = NULL;
+}
+
+/* the arrays of a PlayerAdvancements for the registry as it is now; one sized for an older registry (a world was
+ * opened since, or /reload ran) starts over empty, as PlayerAdvancements.reload does - its owner loads it again */
 static void progress_size(AdvProgress *pr) {
-    if (pr->n == R.criterion_count) return;
-    pr->obtained = xrealloc(pr->obtained, (size_t)R.criterion_count + 1);
-    pr->time = xrealloc(pr->time, sizeof(int64_t) * ((size_t)R.criterion_count + 1));
-    memset(pr->obtained + pr->n, 0, (size_t)(R.criterion_count - pr->n) + 1);
-    memset(pr->time + pr->n, 0, sizeof(int64_t) * ((size_t)(R.criterion_count - pr->n) + 1));
-    pr->n = R.criterion_count;
+    if (pr->obtained && pr->generation == R.generation) return;
+    progress_free_arrays(pr);
+    size_t nc = (size_t)R.criterion_count + 1, na = (size_t)R.count + 1;
+    pr->obtained = xcalloc(nc, 1);
+    pr->time = xcalloc(nc, sizeof(int64_t));
+    pr->rank = xmalloc(sizeof(int) * na);
+    for (size_t i = 0; i < na; i++) pr->rank[i] = -1;
+    pr->visible = xcalloc(na, 1);
+    pr->vis_changed = xcalloc(na, sizeof(int));
+    pr->in_vis_changed = xcalloc(na, 1);
+    pr->prog_changed = xcalloc(na, sizeof(int));
+    pr->in_prog_changed = xcalloc(na, 1);
+    pr->next_rank = pr->vis_changed_n = pr->prog_changed_n = 0;
+    pr->first_packet = 1;
+    pr->last_tab = -1;
+    pr->generation = R.generation;
 }
 
 static int group_done(const AdvProgress *pr, const Advancement *a, int g) {
-    for (int k = 0; k < a->requirement_len[g]; k++) if (CRIT(pr, a, a->requirements[g][k])) return 1;
+    for (int k = 0; k < a->requirement_len[g]; k++) if (GOT(pr, a, a->requirements[g][k])) return 1;
     return 0;
 }
 
@@ -1327,12 +1611,20 @@ static int is_done(const AdvProgress *pr, const Advancement *a) {
 }
 
 static int has_progress(const AdvProgress *pr, const Advancement *a) {
-    for (int i = 0; a && i < a->criteria_count; i++) if (CRIT(pr, a, i)) return 1;
+    for (int i = 0; a && i < a->criteria_count; i++) if (GOT(pr, a, i)) return 1;
     return 0;
 }
 
-int adv_is_done(const Advancement *a) { progress_size(&PR_local); return is_done(&PR_local, a); }
-int adv_has_progress(const Advancement *a) { progress_size(&PR_local); return has_progress(&PR_local, a); }
+/* what the screen-side calls read: the progress the server sent for one of the client's advancements, the local
+ * player's (one no server serves: the tests') for one of the server's */
+static const AdvProgress *view_of(const Advancement *a) {
+    if (a && a->client) return NULL;
+    progress_size(&PR_local);
+    return &PR_local;
+}
+
+int adv_is_done(const Advancement *a) { return is_done(view_of(a), a); }
+int adv_has_progress(const Advancement *a) { return has_progress(view_of(a), a); }
 
 static int completed_groups(const AdvProgress *pr, const Advancement *a) {
     int n = 0;
@@ -1340,17 +1632,15 @@ static int completed_groups(const AdvProgress *pr, const Advancement *a) {
     return n;
 }
 
-float adv_percent(const Advancement *a) {
+float adv_percent(const Advancement *a) {   /* AdvancementProgress.getPercent */
     if (!a || a->criteria_count == 0 || a->requirement_count == 0) return 0.0f;
-    progress_size(&PR_local);
-    return (float)completed_groups(&PR_local, a) / (float)a->requirement_count;
+    return (float)completed_groups(view_of(a), a) / (float)a->requirement_count;
 }
 
-int adv_progress_text(const Advancement *a, char *out, int n) {
+int adv_progress_text(const Advancement *a, char *out, int n) {   /* AdvancementProgress.getProgressText */
     if (n > 0) out[0] = 0;
     if (!a || a->criteria_count == 0 || a->requirement_count <= 1) return 0;
-    progress_size(&PR_local);
-    return snprintf(out, (size_t)n, "%d/%d", completed_groups(&PR_local, a), a->requirement_count);
+    return snprintf(out, (size_t)n, "%d/%d", completed_groups(view_of(a), a), a->requirement_count);
 }
 
 static int completed_children_or_self(const Advancement *a) {
@@ -1369,43 +1659,6 @@ int adv_is_visible(Advancement *a) {
     return 0;
 }
 
-/* ClientAdvancementManager view: the advancements sent to the client (visible ones) in the order its AdvancementList
- * adds them (HashMap bucket order of SPacketAdvancementInfo, repeated passes until parents resolve) */
-int adv_visible_list(Advancement ***out) {
-    advancements_init();
-    Pending *pend = xcalloc((size_t)(R.count + 1), sizeof(Pending));
-    int n = 0;
-    cl_size();
-    for (int i = 0; i < R.count; i++) {
-        /* a connected client shows what the server sent it; otherwise what PlayerAdvancements would send */
-        if (CL_active ? !CL_known[i] : !adv_is_visible(R.list[i])) continue;
-        pend[n].a = R.list[i];
-        pend[n].order = i;
-        n++;
-    }
-    uint32_t cap = hashmap_capacity(n);
-    for (int i = 0; i < n; i++) pend[i].bucket = rl_bucket(pend[i].a->id, cap);
-    qsort(pend, (size_t)n, sizeof(Pending), pending_cmp);
-    Advancement **list = xcalloc((size_t)(n + 1), sizeof(Advancement *));
-    int count = 0, progress = 1;
-    while (progress) {
-        progress = 0;
-        for (int i = 0; i < n; i++) {
-            Advancement *a = pend[i].a;
-            if (!a) continue;
-            int ok = !a->parent;
-            for (int k = 0; !ok && k < count; k++) ok = list[k] == a->parent;
-            if (!ok) continue;
-            list[count++] = a;
-            pend[i].a = NULL;
-            progress = 1;
-        }
-    }
-    free(pend);
-    *out = list;
-    return count;
-}
-
 static void book_clear(RecipeBookState *bk) {
     for (uint32_t i = 0; i < bk->unlocked.cap; i++) if (bk->unlocked.keys && bk->unlocked.keys[i]) free(bk->unlocked.vals[i]);
     strmap_free(&bk->unlocked);
@@ -1419,10 +1672,19 @@ static void book_clear(RecipeBookState *bk) {
     bk->gui_open = bk->filtering = 0;
 }
 
+/* PlayerAdvancements.reload's clearing: progress, visible, visibilityChanged, progressChanged, isFirstPacket = true,
+ * lastSelectedTab = null (the session tracker is the player's, not the PlayerAdvancements', and stays) */
 static void progress_clear(AdvProgress *pr) {
     progress_size(pr);
-    memset(pr->obtained, 0, (size_t)pr->n + 1);
-    memset(pr->time, 0, sizeof(int64_t) * ((size_t)pr->n + 1));
+    memset(pr->obtained, 0, (size_t)R.criterion_count + 1);
+    memset(pr->time, 0, sizeof(int64_t) * ((size_t)R.criterion_count + 1));
+    for (int i = 0; i <= R.count; i++) pr->rank[i] = -1;
+    memset(pr->visible, 0, (size_t)R.count + 1);
+    memset(pr->in_vis_changed, 0, (size_t)R.count + 1);
+    memset(pr->in_prog_changed, 0, (size_t)R.count + 1);
+    pr->next_rank = pr->vis_changed_n = pr->prog_changed_n = 0;
+    pr->first_packet = 1;
+    pr->last_tab = -1;
     pr->dirty = 0;
 }
 
@@ -1433,133 +1695,160 @@ void adv_reset_progress(void) {
 }
 
 /* ================================================================== ClientAdvancementManager
- * What a client connected to a server has: the AdvancementList the server's SPacketAdvancementInfo built (the
- * advancements that player may see, plus any the server has that the jar does not - a world's data/advancements),
- * and the progress of each as last sent, which replaces rather than merges. CL_known flags registry entries that
- * are in the list; an advancement only the server has is added to the registry (this process runs no server of
- * its own while connected to another), with its DisplayInfo from the packet. */
-static void cl_size(void) {
-    if (CL_known_n >= R.count) return;
-    CL_known = xrealloc(CL_known, (size_t)R.count + 1);
-    memset(CL_known + CL_known_n, 0, (size_t)(R.count - CL_known_n) + 1);
-    CL_known_n = R.count;
+ * The client's AdvancementList, which SPacketAdvancementInfo fills and nothing else: every Advancement in it is built
+ * from its packet (Advancement.Builder.readFrom: the display with the server's layout, the criteria names and the
+ * requirements), whatever the jar has under that id, keeps the progress the server last sent for it (got,
+ * got_time), and goes when the server removes it, when a first sync starts over and when the connection ends. The
+ * advancements screen and the toasts read only this list, on the client's thread, which is the only one that
+ * touches it. */
+static struct {
+    Advancement **list;        /* roots and non-roots in the order loadAdvancements added them */
+    int count, cap;
+    StrMap by_id;
+    unsigned generation;
+} C;
+
+static void cl_free_one(Advancement *a) {
+    json_free(a->title);
+    json_free(a->description);
+    a->title = a->description = NULL;
+    adv_free_one(a);
 }
 
-static int registry_index(const Advancement *a) {
-    for (int i = 0; i < R.count; i++) if (R.list[i] == a) return i;
-    return -1;
+/* AdvancementList.clear and advancementToProgress.clear */
+static void cl_clear(void) {
+    for (int i = 0; i < C.count; i++) cl_free_one(C.list[i]);
+    free(C.list);
+    strmap_free(&C.by_id);
+    unsigned gen = C.generation + 1;
+    memset(&C, 0, sizeof C);
+    C.generation = gen;
 }
 
-void adv_client_begin(int first_sync) {
-    advancements_init();
-    cl_size();
-    if (first_sync || !CL_active) memset(CL_known, 0, (size_t)CL_known_n);
-    CL_active = 1;
+void adv_client_begin(int first_sync) { if (first_sync) cl_clear(); }
+void adv_client_end(void) { cl_clear(); }
+unsigned adv_client_generation(void) { return C.generation; }
+
+Advancement *adv_client_get(const char *id) {
+    char nm[160];
+    if (!id || !C.count) return NULL;
+    norm_id(id, nm, sizeof nm);
+    return strmap_get(&C.by_id, nm);
 }
 
-void adv_client_end(void) { CL_active = 0; }
+int adv_client_known(const char *id) { return adv_client_get(id) != NULL; }
 
-int adv_client_known(const char *id) {
-    Advancement *a = adv_get(id);
-    int i = a ? registry_index(a) : -1;
-    cl_size();
-    return i >= 0 && CL_active && CL_known[i];
-}
-
+/* AdvancementList.loadAdvancements, one entry: resolveParent, Builder.build, into the list. An id the list holds
+ * already keeps its advancement (vanilla's sets keep the old object too; only its map takes the new one) */
 Advancement *adv_client_define(const AdvClientDef *d) {
-    advancements_init();
-    Advancement *parent = d->parent ? adv_get(d->parent) : NULL;
-    if (d->parent && (!parent || !adv_client_known(d->parent))) return NULL;   /* resolveParent: not yet */
-    Advancement *a = adv_get(d->id);
-    if (!a) {
-        /* one the jar does not have: built from the packet (Advancement.Builder.readFrom) */
-        a = xcalloc(1, sizeof *a);
-        snprintf(a->id, sizeof a->id, "%s%s", strchr(d->id, ':') ? "" : "minecraft:", d->id);
-        a->parent = parent;
-        a->has_display = d->has_display;
-        if (d->has_display) {
-            a->icon = d->icon;
-            a->title = json_parse(d->title_json ? d->title_json : "\"\"");
-            a->description = json_parse(d->description_json ? d->description_json : "\"\"");
-            a->frame = d->frame >= 0 && d->frame <= 2 ? (AdvFrame)d->frame : FRAME_TASK;
-            a->show_toast = (d->flags & 2) != 0;
-            a->announce_to_chat = 0;           /* DisplayInfo.read: announceToChat is not on the wire */
-            a->hidden = (d->flags & 4) != 0;
-            if ((d->flags & 1) && d->background) {
-                const char *bg = strchr(d->background, ':') ? strchr(d->background, ':') + 1 : d->background;
-                snprintf(a->background, sizeof a->background, "%s", bg);
-            }
-            a->x = d->x;
-            a->y = d->y;
+    Advancement *parent = d->parent ? adv_client_get(d->parent) : NULL;
+    if (d->parent && !parent) return NULL;   /* resolveParent: not yet */
+    Advancement *a = adv_client_get(d->id);
+    if (a) { stack_free((ItemStack *)&d->icon); return a; }
+    a = xcalloc(1, sizeof *a);
+    a->client = 1;
+    snprintf(a->id, sizeof a->id, "%s%s", strchr(d->id, ':') ? "" : "minecraft:", d->id);
+    a->parent = parent;
+    a->has_display = d->has_display;
+    if (d->has_display) {
+        a->icon = d->icon;
+        a->title = json_parse(d->title_json ? d->title_json : "\"\"");
+        a->description = json_parse(d->description_json ? d->description_json : "\"\"");
+        a->frame = d->frame >= 0 && d->frame <= 2 ? (AdvFrame)d->frame : FRAME_TASK;
+        a->show_toast = (d->flags & 2) != 0;
+        a->announce_to_chat = 0;           /* DisplayInfo.read: announceToChat is not on the wire */
+        a->hidden = (d->flags & 4) != 0;
+        if ((d->flags & 1) && d->background) {
+            const char *bg = strchr(d->background, ':') ? strchr(d->background, ':') + 1 : d->background;
+            snprintf(a->background, sizeof a->background, "%s", bg);
         }
-        a->criteria_count = d->criteria_count;
-        a->criteria = xcalloc((size_t)(d->criteria_count + 1), sizeof(AdvCriterion));
-        for (int k = 0; k < d->criteria_count; k++) {
-            a->criteria[k].name = xstrdup(d->criteria[k]);
-            a->criteria[k].trigger = TRIG_IMPOSSIBLE;
-        }
-        a->requirement_count = d->requirement_count;
-        a->requirements = xcalloc((size_t)(d->requirement_count + 1), sizeof(int *));
-        a->requirement_len = xcalloc((size_t)(d->requirement_count + 1), sizeof(int));
-        for (int g = 0; g < d->requirement_count; g++) {
-            a->requirements[g] = xcalloc((size_t)(d->requirement_len[g] + 1), sizeof(int));
-            for (int k = 0; k < d->requirement_len[g]; k++) {
-                int ci = criterion_index(a, d->requirements[g][k]);
-                if (ci >= 0) a->requirements[g][a->requirement_len[g]++] = ci;
-            }
-        }
-        if (parent) add_child(parent, a);
-        else {
-            R.roots = xrealloc(R.roots, sizeof(Advancement *) * (size_t)(R.root_count + 1));
-            R.roots[R.root_count++] = a;
-        }
-        strmap_put(&R.by_id, a->id, a);
-        R.list = xrealloc(R.list, sizeof(Advancement *) * (size_t)(R.count + 1));
-        R.list[R.count++] = a;
-        a->crit_base = R.criterion_count;
-        R.criterion_count += a->criteria_count;
+        a->x = d->x;
+        a->y = d->y;
     } else {
         stack_free((ItemStack *)&d->icon);
     }
-    cl_size();
-    int i = registry_index(a);
-    if (i >= 0) CL_known[i] = 1;
+    a->criteria_count = d->criteria_count;
+    a->criteria = xcalloc((size_t)(d->criteria_count + 1), sizeof(AdvCriterion));
+    for (int k = 0; k < d->criteria_count; k++) {
+        a->criteria[k].name = xstrdup(d->criteria[k]);
+        a->criteria[k].trigger = TRIG_IMPOSSIBLE;
+    }
+    a->requirement_count = d->requirement_count;
+    a->requirements = xcalloc((size_t)(d->requirement_count + 1), sizeof(int *));
+    a->requirement_len = xcalloc((size_t)(d->requirement_count + 1), sizeof(int));
+    for (int g = 0; g < d->requirement_count; g++) {
+        a->requirements[g] = xcalloc((size_t)(d->requirement_len[g] + 1), sizeof(int));
+        for (int k = 0; k < d->requirement_len[g]; k++) {
+            int ci = criterion_index(a, d->requirements[g][k]);
+            if (ci >= 0) a->requirements[g][a->requirement_len[g]++] = ci;
+        }
+    }
+    a->got = xcalloc((size_t)d->criteria_count + 1, 1);
+    a->got_time = xcalloc((size_t)d->criteria_count + 1, sizeof(int64_t));
+    if (parent) add_child(parent, a);
+    if (C.count == C.cap) { C.cap = C.cap ? C.cap * 2 : 64; C.list = xrealloc(C.list, sizeof(Advancement *) * (size_t)C.cap); }
+    a->index = C.count;
+    C.list[C.count++] = a;
+    strmap_put(&C.by_id, a->id, a);
+    C.generation++;
     return a;
 }
 
+/* AdvancementList.remove: the children first, each logged */
 static void cl_forget(Advancement *a) {
     for (int k = 0; k < a->child_count; k++) cl_forget(a->children[k]);
-    int i = registry_index(a);
-    if (i >= 0 && i < CL_known_n && CL_known[i]) {
-        CL_known[i] = 0;
-        log_info("Forgot about advancement %s", a->id);
-    }
+    log_info("Forgot about advancement %s", a->id);
+    strmap_put(&C.by_id, a->id, NULL);
+    a->index = -1;
 }
 
+/* AdvancementList.removeAll: it and its children */
 void adv_client_remove(const char *id) {
-    Advancement *a = adv_get(id);
-    if (!a || !adv_client_known(id)) { log_warn("Told to remove advancement %s but I don't know what that is", id); return; }
+    Advancement *a = adv_client_get(id);
+    if (!a) { log_warn("Told to remove advancement %s but I don't know what that is", id); return; }
     cl_forget(a);
+    Advancement *p = a->parent;
+    for (int k = 0; p && k < p->child_count; k++)
+        if (p->children[k] == a) { memmove(&p->children[k], &p->children[k + 1], sizeof(Advancement *) * (size_t)(p->child_count - k - 1)); p->child_count--; break; }
+    int n = 0;
+    for (int i = 0; i < C.count; i++) {
+        Advancement *x = C.list[i];
+        if (x->index < 0) { cl_free_one(x); continue; }
+        x->index = n;
+        C.list[n++] = x;
+    }
+    C.count = n;
+    C.generation++;
 }
 
+/* ClientAdvancementManager.read: the progress the server sent replaces the advancement's (AdvancementProgress.update
+ * keeps the criteria the advancement has) */
 void adv_client_set_progress(Advancement *a, const char *const *names, const int64_t *times, int n) {
-    if (!a) return;
-    progress_size(&PR_local);
-    for (int ci = 0; ci < a->criteria_count; ci++) { CRIT(&PR_local, a, ci) = 0; CRIT_TIME(&PR_local, a, ci) = 0; }
+    if (!a || !a->client) return;
+    memset(a->got, 0, (size_t)a->criteria_count + 1);
+    memset(a->got_time, 0, sizeof(int64_t) * ((size_t)a->criteria_count + 1));
     for (int k = 0; k < n; k++) {
         int ci = criterion_index(a, names[k]);
         if (ci < 0) continue;
-        CRIT(&PR_local, a, ci) = 1;
-        CRIT_TIME(&PR_local, a, ci) = times[k];
+        a->got[ci] = 1;
+        a->got_time[ci] = times[k];
     }
+}
+
+/* GuiScreenAdvancements.setListener: the client's roots, then its other advancements, each in the order the list
+ * added them (malloc'd array in *out) */
+int adv_visible_list(Advancement ***out) {
+    Advancement **list = xcalloc((size_t)C.count + 1, sizeof(Advancement *));
+    if (C.count) memcpy(list, C.list, sizeof(Advancement *) * (size_t)C.count);
+    *out = list;
+    return C.count;
 }
 
 /* ServerProgress teardown (server_players.c) */
 void adv_player_free(void *progress) {
     AdvProgress *pr = progress;
     if (!pr) return;
-    free(pr->obtained);
-    free(pr->time);
+    progress_free_arrays(pr);
     free(pr);
 }
 
@@ -1620,30 +1909,192 @@ int adv_parse_date(const char *s, int64_t *t) {
     return 1;
 }
 
-int adv_progress_from_json(const char *text) { return progress_from_json_of(&PR_local, text); }
+/* ================================================================== PlayerAdvancements */
+/* getProgress: an advancement without an entry gets one at the end of the progress LinkedHashMap */
+static void pr_get(AdvProgress *pr, const Advancement *a) {
+    if (pr->rank[a->index] < 0) pr->rank[a->index] = pr->next_rank++;
+}
 
-static int progress_from_json_of(AdvProgress *pr, const char *text) {
+/* LinkedHashSet.add */
+static void set_add(int *list, int *n, uint8_t *in, int i) {
+    if (in[i]) return;
+    in[i] = 1;
+    list[(*n)++] = i;
+}
+
+static int pr_has_completed(AdvProgress *pr, const Advancement *a) {   /* hasCompletedChildrenOrSelf */
+    pr_get(pr, a);
+    if (is_done(pr, a)) return 1;
+    for (int k = 0; k < a->child_count; k++) if (pr_has_completed(pr, a->children[k])) return 1;
+    return 0;
+}
+
+static int pr_should_be_visible(AdvProgress *pr, const Advancement *a) {   /* shouldBeVisible */
+    for (int n = 0; a && n <= 2; a = a->parent, n++) {
+        if (n == 0 && pr_has_completed(pr, a)) return 1;
+        if (!a->has_display) return 0;
+        pr_get(pr, a);
+        if (is_done(pr, a)) return 1;
+        if (a->hidden) return 0;
+    }
+    return 0;
+}
+
+static void pr_ensure_visibility(AdvProgress *pr, const Advancement *a) {   /* ensureVisibility */
+    int i = a->index;
+    int bl = pr_should_be_visible(pr, a), bl2 = pr->visible[i];
+    if (bl && !bl2) {
+        pr->visible[i] = 1;
+        set_add(pr->vis_changed, &pr->vis_changed_n, pr->in_vis_changed, i);
+        if (pr->rank[i] >= 0) set_add(pr->prog_changed, &pr->prog_changed_n, pr->in_prog_changed, i);
+    } else if (!bl && bl2) {
+        pr->visible[i] = 0;
+        set_add(pr->vis_changed, &pr->vis_changed_n, pr->in_vis_changed, i);
+    }
+    if (bl != bl2 && a->parent) pr_ensure_visibility(pr, a->parent);
+    for (int k = 0; k < a->child_count; k++) pr_ensure_visibility(pr, a->children[k]);
+}
+
+typedef struct { Advancement *a; const JVal *crit; int64_t first; int has_first; } LoadEntry;
+
+/* PlayerAdvancements.load, its fields already cleared. Gson reads the whole file first - any malformed entry or
+ * date fails all of it - into a map in file order; the advancements of it go into progress sorted by their first
+ * criterion date (Stream.sorted is stable: the file's order between equal ones, none last), each keeping the criteria
+ * it has (AdvancementProgress.update). Then checkForAutomaticTriggers (an advancement without criteria: there is
+ * none, a file must give some), ensureAllVisible and registerListeners, whose getProgress calls put every other
+ * advancement into progress in that order. Returns the advancements read. */
+static int pr_load(AdvProgress *pr, const char *text, const char *path) {
     advancements_init();
     progress_size(pr);
-    JVal *j = text ? json_parse(text) : NULL;
-    if (!j || j->type != J_OBJ) { json_free(j); return 0; }
     int applied = 0;
-    for (int i = 0; i < j->count; i++) {
-        Advancement *a = adv_get(j->keys[i]);
-        if (!a) { log_warn("advancements: ignored advancement '%s' in progress file - it doesn't exist anymore?", j->keys[i]); continue; }
-        JVal *crit = json_get(j->items[i], "criteria");
-        for (int k = 0; crit && crit->type == J_OBJ && k < crit->count; k++) {
-            int ci = criterion_index(a, crit->keys[k]);
-            if (ci < 0 || crit->items[k]->type != J_STR) continue;
-            int64_t t;
-            if (!adv_parse_date(crit->items[k]->str, &t)) { log_warn("advancements: invalid datetime %s", crit->items[k]->str); continue; }
-            CRIT(pr, a, ci) = 1;
-            CRIT_TIME(pr, a, ci) = t;
+    char err[200] = "";
+    JVal *j = text ? json_parse_gson(text, 0, err, sizeof err) : NULL;
+    if (text && (!j || j->type != J_OBJ)) {
+        log_warn("Couldn't parse player advancements in %s: %s", path,
+                 !j ? err : j->type == J_NULL ? "Found null for advancements" : "Expected BEGIN_OBJECT");
+    } else if (j) {
+        LoadEntry *e = xcalloc((size_t)j->count + 1, sizeof(LoadEntry));
+        int ne = 0, bad = 0;
+        for (int i = 0; i < j->count && !bad; i++) {   /* AdvancementProgress.Serializer.deserialize, each */
+            const JVal *v = j->items[i], *crit = v && v->type == J_OBJ ? json_get(v, "criteria") : NULL;
+            if (!v || v->type != J_OBJ || (crit && crit->type != J_OBJ)) { bad = 1; snprintf(err, sizeof err, "Expected advancement to be a JsonObject"); break; }
+            e[ne].a = adv_get(j->keys[i]);
+            e[ne].crit = crit;
+            for (int k = 0; crit && k < crit->count; k++) {
+                const JVal *c = crit->items[k];
+                int64_t t;
+                if (!c || c->type == J_OBJ || c->type == J_ARR || !c->str || !adv_parse_date(c->str, &t)) {
+                    bad = 1;
+                    snprintf(err, sizeof err, "Invalid datetime: %s", c && c->str ? c->str : "?");
+                    break;
+                }
+                if (!e[ne].has_first || t < e[ne].first) { e[ne].first = t; e[ne].has_first = 1; }
+            }
+            ne++;
         }
-        applied++;
+        if (bad) {
+            log_warn("Couldn't parse player advancements in %s: %s", path, err);
+        } else {
+            for (int i = 1; i < ne; i++) {   /* stable insertion sort by the first date, none last */
+                LoadEntry x = e[i];
+                int k = i;
+                while (k > 0 && (x.has_first && (!e[k - 1].has_first || e[k - 1].first > x.first))) { e[k] = e[k - 1]; k--; }
+                e[k] = x;
+            }
+            for (int i = 0; i < ne; i++) {
+                Advancement *a = e[i].a;
+                if (!a) {
+                    const char *key = NULL;
+                    for (int k = 0; k < j->count && !key; k++) if (j->items[k] && json_get(j->items[k], "criteria") == e[i].crit) key = j->keys[k];
+                    log_warn("Ignored advancement '%s' in progress file %s - it doesn't exist anymore?", key ? key : "?", path);
+                    continue;
+                }
+                for (int k = 0; e[i].crit && k < e[i].crit->count; k++) {   /* startProgress: update(criteria, ...) */
+                    int ci = criterion_index(a, e[i].crit->keys[k]);
+                    int64_t t;
+                    if (ci < 0 || !adv_parse_date(e[i].crit->items[k]->str, &t)) continue;
+                    CRIT(pr, a, ci) = 1;
+                    CRIT_TIME(pr, a, ci) = t;
+                }
+                pr_get(pr, a);
+                applied++;
+            }
+        }
+        free(e);
     }
     json_free(j);
+    /* ensureAllVisible: the done ones in progress order are progressChanged, then each one's ensureVisibility */
+    int n = 0;
+    int *order = xmalloc(sizeof(int) * ((size_t)R.count + 1));
+    for (int i = 0; i < R.count; i++) if (pr->rank[i] >= 0) order[pr->rank[i]] = i;
+    for (int r = 0; r < pr->next_rank; r++) {
+        Advancement *a = R.list[order[r]];
+        if (!is_done(pr, a)) continue;
+        order[n++] = order[r];
+        set_add(pr->prog_changed, &pr->prog_changed_n, pr->in_prog_changed, a->index);
+    }
+    for (int i = 0; i < n; i++) pr_ensure_visibility(pr, R.list[order[i]]);
+    free(order);
+    /* registerListeners: getProgress of every advancement, in getAdvancements() order */
+    for (int i = 0; i < R.count; i++) pr_get(pr, R.values[i]);
     return applied;
+}
+
+int adv_progress_from_json(const char *text) { return pr_load(&PR_local, text, "(progress)"); }
+
+/* PlayerAdvancements.flushDirty */
+int adv_player_flush(Player *p, AdvFlush *f) {
+    memset(f, 0, sizeof *f);
+    if (!p) return 0;
+    AdvProgress *pr = progress_for(p);
+    int sent = 0;
+    if (pr->vis_changed_n || pr->prog_changed_n) {
+        Advancement **prog = xmalloc(sizeof(Advancement *) * ((size_t)pr->prog_changed_n + 1));
+        Advancement **add = xmalloc(sizeof(Advancement *) * ((size_t)pr->vis_changed_n + 1));
+        Advancement **rem = xmalloc(sizeof(Advancement *) * ((size_t)pr->vis_changed_n + 1));
+        int np = 0, na = 0, nr = 0;
+        for (int k = 0; k < pr->prog_changed_n; k++)
+            if (pr->visible[pr->prog_changed[k]]) prog[np++] = R.list[pr->prog_changed[k]];
+        for (int k = 0; k < pr->vis_changed_n; k++) {
+            Advancement *a = R.list[pr->vis_changed[k]];
+            if (pr->visible[a->index]) add[na++] = a;
+            else rem[nr++] = a;
+        }
+        if (np || na || nr) {
+            /* new SPacketAdvancementInfo(isFirstPacket, set, set1, map): advancementsToAdd a new HashMap filled from
+             * the set, advancementsToRemove the LinkedHashSet itself, progressUpdates Maps.newHashMap(map) - a copy
+             * of flushDirty's own HashMap */
+            adv_hashmap_order(add, na);
+            adv_hashmap_order(prog, np);
+            adv_hashmap_copy_order(prog, np);
+            f->first_sync = pr->first_packet;
+            f->added = add; f->n_added = na;
+            f->removed = rem; f->n_removed = nr;
+            f->progress = prog; f->n_progress = np;
+            for (int k = 0; k < pr->vis_changed_n; k++) pr->in_vis_changed[pr->vis_changed[k]] = 0;
+            for (int k = 0; k < pr->prog_changed_n; k++) pr->in_prog_changed[pr->prog_changed[k]] = 0;
+            pr->vis_changed_n = pr->prog_changed_n = 0;
+            sent = 1;
+        } else {
+            free(prog); free(add); free(rem);
+        }
+    }
+    pr->first_packet = 0;
+    return sent;
+}
+
+void adv_flush_free(AdvFlush *f) {
+    free(f->added); free(f->removed); free(f->progress);
+    memset(f, 0, sizeof *f);
+}
+
+/* PlayerAdvancements.setSelectedTab: a root with a display, or none */
+int adv_player_select_tab(Player *p, Advancement *a, const char **tab) {
+    AdvProgress *pr = progress_for(p);
+    int last = pr->last_tab;
+    pr->last_tab = a && !a->client && !a->parent && a->has_display ? a->index : -1;
+    if (tab) *tab = pr->last_tab >= 0 ? R.list[pr->last_tab]->id : NULL;
+    return last != pr->last_tab;
 }
 
 char *adv_progress_to_json(void) { return adv_progress_to_json_of(&PR_local); }
@@ -1661,15 +2112,26 @@ static char *adv_progress_to_json_of(AdvProgress *pr) {
     int32_t *hash = xcalloc((size_t)R.count + 1, sizeof(int32_t));
     int *perm = xcalloc((size_t)R.count + 1, sizeof(int));
     int nw = 0;
-    for (int i = 0; i < R.count; i++) {
-        Advancement *a = R.list[i];
+    /* the progress LinkedHashMap's order (rank; an advancement with progress always has an entry) */
+    int *order = xmalloc(sizeof(int) * (size_t)(R.count + 1));
+    for (int i = 0; i < R.count; i++) order[i] = -1;
+    int nr = 0;
+    for (int i = 0; i < R.count; i++) if (pr->rank[i] >= 0 && pr->rank[i] < R.count) order[pr->rank[i]] = i;
+    for (int i = 0; i < R.count; i++) if (order[i] >= 0) order[nr++] = order[i];
+    for (int i = 0; i < R.count; i++) if (pr->rank[i] < 0) order[nr++] = i;
+    for (int oi = 0; oi < R.count; oi++) {
+        Advancement *a = R.list[order[oi]];
         if (!has_progress(pr, a)) continue;
-        const char *colon = strchr(a->id, ':');
-        hash[nw] = colon ? (int32_t)(31u * (uint32_t)java_hash(a->id, (size_t)(colon - a->id)) + (uint32_t)java_hash(colon + 1, strlen(colon + 1)))
-                         : (int32_t)(31u * (uint32_t)java_hash("minecraft", 9) + (uint32_t)java_hash(a->id, strlen(a->id)));
+        hash[nw] = adv_rl_hash(a->id);
         with[nw++] = a;
     }
-    java_hashmap_order(hash, nw, perm);
+    {   /* a tree bin orders equal hashes by ResourceLocation.compareTo, namespace then path - the same as comparing
+         * "ns:path" whole except for a namespace that is another's prefix followed by a character below ':' */
+        const char **ids = xcalloc((size_t)nw + 1, sizeof(char *));
+        for (int i = 0; i < nw; i++) ids[i] = with[i]->id;
+        java_hashmap_order_keys(hash, ids, nw, perm);
+        free(ids);
+    }
     for (int wi = 0; wi < nw; wi++) {
         Advancement *a = with[perm[wi]];
         sb_str(&b, first ? "\n  " : ",\n  ");
@@ -1680,8 +2142,10 @@ static char *adv_progress_to_json_of(AdvProgress *pr) {
         /* AdvancementProgress.criteria: a HashMap<String, CriterionProgress> holding every criterion */
         int32_t *ch = xcalloc((size_t)a->criteria_count + 1, sizeof(int32_t));
         int *cp = xcalloc((size_t)a->criteria_count + 1, sizeof(int));
-        for (int k = 0; k < a->criteria_count; k++) ch[k] = java_string_hash(a->criteria[k].name);
-        java_hashmap_order(ch, a->criteria_count, cp);
+        const char **cn = xcalloc((size_t)a->criteria_count + 1, sizeof(char *));
+        for (int k = 0; k < a->criteria_count; k++) { ch[k] = java_string_hash(a->criteria[k].name); cn[k] = a->criteria[k].name; }
+        java_hashmap_order_keys(ch, cn, a->criteria_count, cp);
+        free(cn);
         for (int kk = 0; kk < a->criteria_count; kk++) {
             int k = cp[kk];
             if (!CRIT(pr, a, k)) continue;
@@ -1699,7 +2163,7 @@ static char *adv_progress_to_json_of(AdvProgress *pr) {
         sb_str(&b, "\n  }");
     }
     sb_str(&b, first ? "}" : "\n}");
-    free(with); free(hash); free(perm);
+    free(with); free(hash); free(perm); free(order);
     return b.data;
 }
 
@@ -1750,6 +2214,7 @@ static void on_completed(Player *p, Advancement *a) {
         commands_execute_as((Game *)p->e.world->game, &p->e, p->e.posX, p->e.posY, p->e.posZ, line, 0);
     }
     if (g_adv_completed_hook && world_ok(p)) g_adv_completed_hook(p, a);
+    if (world_ok(p)) mods_event_advancement(&p->e, a->id);   /* luareg: AdvancementEvent on the engine's bus */
     if (!a->has_display) return;
     World *w = p ? p->e.world : NULL;
     Game *g = w ? (Game *)w->game : NULL;
@@ -1762,38 +2227,53 @@ static void on_completed(Player *p, Advancement *a) {
         const char *col = a->frame == FRAME_CHALLENGE ? "\xC2\xA7" "5" : "\xC2\xA7" "a";
         snprintf(disp, sizeof disp, "%s[%s]\xC2\xA7r", col, title);
         snprintf(key, sizeof key, "chat.type.advancement.%s", frame_names[a->frame]);
-        if (!served || !server_advancement_announce(&p->e, key, disp))
+        if (!served || !server_advancement_announce(&p->e, key, a))
             game_chat(g, "%s", i18n_fmt(key, player_name(), disp, NULL, NULL, NULL, NULL, NULL, NULL));
     }
     if (served) return;
     if (a->show_toast && (!w || !w->is_remote)) toasts_add_advancement(a);
 }
 
+/* PlayerAdvancements.grantCriterion: progressChanged, the rewards and the announcement when it completes, and then
+ * ensureVisibility of a done advancement (granted now or before) */
 static int grant_index(Player *p, Advancement *a, int ci) {
     AdvProgress *pr = progress_for(p);
-    if (CRIT(pr, a, ci)) return 0;
-    int was_done = is_done(pr, a);
-    CRIT(pr, a, ci) = 1;
-    CRIT_TIME(pr, a, ci) = (int64_t)time(NULL);
-    pr->dirty = 1;
-    server_advancement_progress(&p->e, a);   /* SPacketAdvancementInfo for a served player, nothing otherwise */
-    if (!was_done && is_done(pr, a)) on_completed(p, a);
-    return 1;
+    pr_get(pr, a);
+    int was_done = is_done(pr, a), granted = 0;
+    if (ci >= 0 && !CRIT(pr, a, ci)) {
+        CRIT(pr, a, ci) = 1;
+        CRIT_TIME(pr, a, ci) = (int64_t)time(NULL);
+        pr->dirty = 1;
+        set_add(pr->prog_changed, &pr->prog_changed_n, pr->in_prog_changed, a->index);
+        granted = 1;
+        if (!was_done && is_done(pr, a)) on_completed(p, a);
+    }
+    if (is_done(pr, a)) pr_ensure_visibility(pr, a);
+    return granted;
 }
 
 int adv_grant(Player *p, Advancement *a, const char *criterion) {
-    if (!a) return 0;
-    int ci = criterion_index(a, criterion);
-    return ci >= 0 ? grant_index(p, a, ci) : 0;
+    if (!a || a->client) return 0;
+    advancements_init();
+    return grant_index(p, a, criterion_index(a, criterion));
 }
 
-int adv_revoke(Advancement *a, const char *criterion) {
-    int ci = a ? criterion_index(a, criterion) : -1;
-    progress_size(&PR_local);
-    if (ci < 0 || !CRIT(&PR_local, a, ci)) return 0;
-    CRIT(&PR_local, a, ci) = 0;
-    PR_local.dirty = 1;
-    return 1;
+/* PlayerAdvancements.revokeCriterion: progressChanged, and ensureVisibility once nothing is left */
+int adv_revoke(Player *p, Advancement *a, const char *criterion) {
+    if (!a || a->client) return 0;
+    advancements_init();
+    AdvProgress *pr = progress_for(p);
+    pr_get(pr, a);
+    int ci = criterion_index(a, criterion), revoked = 0;
+    if (ci >= 0 && CRIT(pr, a, ci)) {
+        CRIT(pr, a, ci) = 0;
+        CRIT_TIME(pr, a, ci) = 0;
+        pr->dirty = 1;
+        set_add(pr->prog_changed, &pr->prog_changed_n, pr->in_prog_changed, a->index);
+        revoked = 1;
+    }
+    if (!has_progress(pr, a)) pr_ensure_visibility(pr, a);
+    return revoked;
 }
 
 static int book_unlocked(RecipeBookState *bk, const char *recipe) {
@@ -1806,6 +2286,35 @@ int adv_recipe_unlocked(const char *recipe) { return book_unlocked(&BK_local, re
 
 /* ---- the same four calls for a player the server serves (advancements.h) ---- */
 int adv_player_recipe_unlocked(Player *p, const char *recipe) { return book_unlocked(book_for(p), recipe); }
+
+/* RecipeBookServer.remove's book half: every recipe of the list the book has is locked (RecipeBook.lock clears it
+ * from recipes and newRecipes); the ones that were are handed back (malloc'd names) for SPacketRecipeBook REMOVE */
+int adv_player_recipe_lock(Player *p, const char *const *names, int n, char ***removed) {
+    RecipeBookState *bk = book_for(p);
+    char **out = xmalloc(sizeof(char *) * (size_t)(n > 0 ? n : 1));
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        char nm[112];
+        norm_id(names[i], nm, sizeof nm);
+        void *v = strmap_get(&bk->unlocked, nm);
+        if (!v) continue;
+        free(v);
+        strmap_put(&bk->unlocked, nm, NULL);
+        if (strmap_get(&bk->new_recipes, nm)) strmap_put(&bk->new_recipes, nm, NULL);
+        out[k++] = xstrdup(nm);
+    }
+    if (k) {   /* drop the locked names so the unlocked count stays right */
+        StrMap keep;
+        memset(&keep, 0, sizeof keep);
+        for (uint32_t i = 0; i < bk->unlocked.cap; i++)
+            if (bk->unlocked.keys && bk->unlocked.keys[i] && bk->unlocked.vals[i]) strmap_put(&keep, bk->unlocked.keys[i], bk->unlocked.vals[i]);
+        strmap_free(&bk->unlocked);
+        bk->unlocked = keep;
+        if (bk == &BK_local) recipe_book_recipes_updated();   /* no server: the client's own book changed */
+    }
+    *removed = out;
+    return k;
+}
 
 int adv_player_recipe_is_new(Player *p, const char *recipe) {
     char nm[112];
@@ -1920,6 +2429,7 @@ void adv_recipe_book_apply(int state, int gui_open, int filtering, const int *id
         strmap_free(&BK_local.unlocked);
         BK_local.unlocked = keep;
     }
+    recipe_book_recipes_updated();   /* gui sweep: handleRecipeBook ends with the open screen's recipesUpdated */
 }
 
 static Nbt *book_write(RecipeBookState *bk, const char *name) {
@@ -2188,6 +2698,7 @@ void adv_trigger_recipe_unlocked(Player *p, const char *recipe) {
                 if (ri->result_id > 0) toasts_add_recipe(ri->result_id, ri->result_data < 0 ? 0 : ri->result_data);
                 break;
             }
+            recipe_book_recipes_updated();   /* gui sweep: and the open screen's recipesUpdated */
         } else {
             bk->pending = xrealloc(bk->pending, sizeof(char *) * (size_t)(bk->pending_count + 1));
             bk->pending[bk->pending_count++] = xstrdup(nm);
@@ -2247,7 +2758,6 @@ void adv_trigger_enchanted_item(Player *p, const ItemStack *item, int levels) {
     if (item) fire(p, TRIG_ENCHANTED_ITEM, t_enchanted, &c);
 }
 
-void adv_trigger_filled_bucket(Player *p, const ItemStack *item) { if (item) fire(p, TRIG_FILLED_BUCKET, t_item, (void *)item); }
 void adv_trigger_effects_changed(Player *p) { fire(p, TRIG_EFFECTS_CHANGED, t_effects, NULL); }
 
 void adv_trigger_cured_zombie_villager(Player *p, Entity *zombie, Entity *villager) {
@@ -2366,76 +2876,13 @@ void adv_on_crafted(Player *p, const ItemStack *grid, int w, int h) {
     if (!world_ok(p) || !grid) return;
     advancements_init();
     ItemStack out;
-    if (crafting_find(grid, w, h, &out) < 0 || stack_empty(&out)) { stack_free(&out); return; }
+    int idx = crafting_find(grid, w, h, &out);
+    if (idx < 0 || stack_empty(&out)) { stack_free(&out); return; }
     stat_add_item(p, "stat.craftItem.", out.id, out.count);
-    /* SlotCrafting.onCrafting -> unlockRecipes (recipes known through advancements are matched by result) */
-    for (int i = 0; i < R.recipe_count; i++) {
-        const RecipeInfo *ri = &R.recipes[i];
-        if (ri->result_id == out.id && (ri->result_data < 0 || ri->result_data == out.damage) && !adv_recipe_unlocked(ri->name))
-            adv_trigger_recipe_unlocked(p, ri->name);
-    }
+    /* SlotCrafting.onCrafting -> EntityPlayer.unlockRecipes(the recipe used), unless it is dynamic */
+    char nm[200];
+    if (crafting_recipe_registry_name(idx, nm, sizeof nm)) adv_trigger_recipe_unlocked(p, nm);
     stack_free(&out);
-}
-
-/* ---- item use bracketing ---- */
-static void count_buckets(Player *p, int out[3]) {
-    static const int IDS[3] = {326, 327, 335};
-    for (int k = 0; k < 3; k++) out[k] = 0;
-    for (int i = 0; i < INV_MAIN; i++)
-        for (int k = 0; k < 3; k++) if (p->main[i].count > 0 && p->main[i].id == IDS[k]) out[k] += p->main[i].count;
-    for (int k = 0; k < 3; k++) if (p->offhand.count > 0 && p->offhand.id == IDS[k]) out[k] += p->offhand.count;
-}
-
-void adv_use_begin(AdvUseSnapshot *s, Player *p, int hand, int x, int y, int z, int face) {
-    memset(s, 0, sizeof *s);
-    if (!world_ok(p)) return;
-    ItemStack *st = hand ? &p->offhand : player_held(p);
-    s->p = p; s->hand = hand; s->x = x; s->y = y; s->z = z; s->face = face; s->valid = 1;
-    s->id = stack_empty(st) ? 0 : st->id;
-    s->count = stack_empty(st) ? 0 : st->count;
-    s->damage = stack_empty(st) ? 0 : st->damage;
-    if (face >= 0 && face < 6) {
-        World *w = p->e.world;
-        s->at = world_get_state(w, x, y, z);
-        s->adj = world_get_state(w, x + FACE_DX[face], y + FACE_DY[face], z + FACE_DZ[face]);
-    }
-    count_buckets(p, s->buckets);
-}
-
-void adv_use_end(AdvUseSnapshot *s, int result) {
-    if (!s->valid || !s->id || result <= 0 || !world_ok(s->p)) return;
-    Player *p = s->p;
-    World *w = p->e.world;
-    ItemStack *st = s->hand ? &p->offhand : player_held(p);
-    ItemStack used = stack_make(s->id, s->count, s->damage);
-    int changed = stack_empty(st) || st->id != s->id || st->count != s->count || st->damage != s->damage;
-    /* placed block: the clicked block (replaceable) or the neighbour on the clicked face changed */
-    if (s->face >= 0 && s->face < 6) {
-        int px = -1, py = -1, pz = -1, placed = 0;
-        int ax = s->x + FACE_DX[s->face], ay = s->y + FACE_DY[s->face], az = s->z + FACE_DZ[s->face];
-        if (world_get_state(w, s->x, s->y, s->z) != s->at && !world_is_air(w, s->x, s->y, s->z)) { px = s->x; py = s->y; pz = s->z; placed = 1; }
-        else if (world_get_state(w, ax, ay, az) != s->adj && !world_is_air(w, ax, ay, az)) { px = ax; py = ay; pz = az; placed = 1; }
-        /* simplified: any item use that put a block into the world (ItemBlock, seeds, redstone, signs, beds, buckets,
-         * flint and steel ...); tools (hoes / shovels changing the ground) are excluded */
-        const Item *it = item_by_id(s->id);
-        if (placed && (changed || p->is_creative) && it && (it->kind != ITEM_TOOL || s->id == 259))
-            adv_trigger_placed_block(p, px, py, pz, &used);
-    }
-    /* ItemBucket: a filled bucket replaced the empty one or was added to the inventory */
-    if (s->id == 325) {
-        static const int IDS[3] = {326, 327, 335};
-        int now[3];
-        count_buckets(p, now);
-        for (int k = 0; k < 3; k++) {
-            if (now[k] > s->buckets[k]) {
-                ItemStack filled = stack_make(IDS[k], 1, 0);
-                adv_trigger_filled_bucket(p, &filled);
-                break;
-            }
-        }
-    }
-    if (changed || p->is_creative) stat_add_item(p, "stat.useItem.", s->id, 1);
-    stack_free(&used);
 }
 
 /* ================================================================== session tick / persistence */
@@ -2471,38 +2918,6 @@ static uint32_t effects_hash(Entity *e) {
     return h;
 }
 
-static void check_beacons(Player *p, AdvProgress *pr) {
-    World *w = p->e.world;
-    int pcx = floor_i(p->e.posX) >> 4, pcz = floor_i(p->e.posZ) >> 4;
-    for (int cx = pcx - 1; cx <= pcx + 1; cx++)
-        for (int cz = pcz - 1; cz <= pcz + 1; cz++) {
-            Chunk *c = world_get_chunk_if_loaded(w, cx, cz);
-            if (!c || !c->tile_entities_nbt) continue;
-            for (int i = 0; i < c->tile_entities_nbt->count; i++) {
-                const Nbt *t = c->tile_entities_nbt->children[i];
-                const char *id = nbt_string(t, "id", "");
-                if (strcmp(strip_ns(id), "beacon") && strcmp(id, "Beacon")) continue;
-                int x = (int)nbt_int(t, "x", 0), y = (int)nbt_int(t, "y", 0), z = (int)nbt_int(t, "z", 0);
-                int levels = (int)nbt_int(t, "Levels", -1);
-                BeaconSeen *b = NULL;
-                for (int k = 0; k < pr->beacon_count; k++)
-                    if (pr->beacons[k].x == x && pr->beacons[k].y == y && pr->beacons[k].z == z) b = &pr->beacons[k];
-                if (!b) {
-                    if (pr->beacon_count == 64) pr->beacon_count = 0;
-                    b = &pr->beacons[pr->beacon_count++];
-                    b->x = x; b->y = y; b->z = z;
-                    b->levels = nbt_get(t, "Levels") ? levels : -1;
-                    continue;
-                }
-                if (levels > b->levels) {
-                    /* TileEntityBeacon.updateSegmentColors: players in (x, y - 4, z)..(x, y, z) grown by 10 / 5 / 10 */
-                    AABB box = aabb((double)x - 10.0, (double)(y - 4) - 5.0, (double)z - 10.0, (double)x + 10.0, (double)y + 5.0, (double)z + 10.0);
-                    if (aabb_intersects(box, p->e.bb)) adv_trigger_construct_beacon(p, levels);
-                }
-                b->levels = levels;
-            }
-        }
-}
 
 /* the per-player tracker half of AdvProgress starts over for a new player object */
 static void tracker_init(AdvProgress *pr, Player *p) {
@@ -2512,7 +2927,6 @@ static void tracker_init(AdvProgress *pr, Player *p) {
     pr->inv_hash = 0; pr->have_inv = 0;
     pr->have_nether = 0;
     pr->levitating = 0;
-    pr->beacon_count = 0;
     pr->last_x = e->posX; pr->last_y = e->posY; pr->last_z = e->posZ;
     pr->eff_hash = effects_hash(e);
     pr->sleeping = p->sleeping;
@@ -2548,7 +2962,6 @@ static void tick_player(Player *p, AdvProgress *pr) {
         if (from == 0 && to == -1) { S.have_nether = 1; S.nether_x = S.last_x; S.nether_y = S.last_y; S.nether_z = S.last_z; }
         else if (from != -1 && to != 0) S.have_nether = 0;
         S.dimension = to;
-        S.beacon_count = 0;
         adv_trigger_changed_dimension(p, from, to);
         if (to == 0 && from == -1 && S.have_nether) adv_trigger_nether_travel(p, S.nether_x, S.nether_y, S.nether_z);
     }
@@ -2577,7 +2990,7 @@ static void tick_player(Player *p, AdvProgress *pr) {
     }
     if (p->sleeping && !S.sleeping) adv_trigger_slept_in_bed(p);
     S.sleeping = p->sleeping;
-    if (e->ticksExisted % 20 == 0 && has_listeners(pr, TRIG_CONSTRUCT_BEACON)) check_beacons(p, pr);
+    /* construct_beacon fires from TileEntityBeacon.updateSegmentColors itself (blocks), not from a poll here */
     S.last_x = e->posX; S.last_y = e->posY; S.last_z = e->posZ;
 #undef S
 }
@@ -2611,14 +3024,11 @@ void advancements_load(Game *g) {
     toasts_clear();
     memset(&PR_local.player, 0, sizeof PR_local - offsetof(AdvProgress, player));
     char path[1300];
-    if (!progress_path(g, "advancements", path, sizeof path)) return;
     size_t len;
-    char *txt = (char *)file_read(path, &len);
-    if (txt) {
-        int n = adv_progress_from_json(txt);
-        log_info("advancements: loaded progress of %d advancements from %s", n, path);
-        free(txt);
-    }
+    char *txt = progress_path(g, "advancements", path, sizeof path) ? (char *)file_read(path, &len) : NULL;
+    int n = pr_load(&PR_local, txt, path);
+    if (txt) log_info("advancements: loaded progress of %d advancements from %s", n, path);
+    free(txt);
     PR_local.dirty = 0;
 }
 
@@ -2634,26 +3044,32 @@ void advancements_save(Game *g) {
 }
 
 /* ---- PlayerAdvancements of a served player: <world>/advancements/<uuid>.json (advancements.h) ---- */
-int adv_player_load(Player *p, const char *path) {
+static int served_load(Player *p, const char *path, int fresh) {
     AdvProgress *pr = progress_for(p);
     if (pr == &PR_local) return 0;
     advancements_init();
     progress_clear(pr);
-    tracker_init(pr, p);
+    if (fresh) tracker_init(pr, p);
     size_t len;
-    char *txt = (char *)file_read(path, &len);
-    if (!txt) return 0;
-    int n = progress_from_json_of(pr, txt);
+    char *txt = file_exists(path) ? (char *)file_read(path, &len) : NULL;
+    int n = pr_load(pr, txt, path);
     free(txt);
     pr->dirty = 0;
     return n;
 }
 
+int adv_player_load(Player *p, const char *path) { return served_load(p, path, 1); }
+
+/* PlayerAdvancements.reload (PlayerList.reloadResources after /reload): the listeners and every field start over and
+ * load() reads the file again - which saveAllPlayerData wrote just before - against the new list */
+int adv_player_reload(Player *p, const char *path) { return served_load(p, path, 0); }
+
 int adv_player_save(Player *p, const char *path) {
     AdvProgress *pr = progress_for(p);
-    if (pr == &PR_local || !R.loaded) return 0;
+    if (pr == &PR_local) return 0;
     char *json = adv_progress_to_json_of(pr);
     int ok = file_write(path, (const uint8_t *)json, strlen(json));
+    if (!ok) log_warn("advancements: couldn't save %s", path);
     free(json);
     pr->dirty = 0;
     return ok;

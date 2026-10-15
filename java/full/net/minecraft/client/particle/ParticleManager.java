@@ -33,14 +33,28 @@ public class ParticleManager {
         this.renderer = rendererIn;
     }
 
-    public void registerParticle(int id, IParticleFactory particleFactory) {}
+    /** the factories a mod registered (vanilla's particleTypes, under the mod's own ids): spawnEffectParticle makes
+     *  its particles with them; vanilla's own types are the engine's */
+    private final java.util.Map<Integer, IParticleFactory> particleTypes = new java.util.HashMap<>();
+    public void registerParticle(int id, IParticleFactory particleFactory) { if (particleFactory != null) particleTypes.put(id, particleFactory); }
 
-    public void emitParticleAtEntity(Entity entityIn, EnumParticleTypes particleTypes) {}
-    public void emitParticleAtEntity(Entity entityIn, EnumParticleTypes particleTypes, int lifetime) {}
+    /** vanilla's ParticleEmitter: 16 of the type around the entity's middle now and on each of the next ticks (3) */
+    public void emitParticleAtEntity(Entity entityIn, EnumParticleTypes particleTypes) { emitParticleAtEntity(entityIn, particleTypes, 3); }
+    public void emitParticleAtEntity(Entity entityIn, EnumParticleTypes particleTypes, int lifetime) {
+        if (entityIn == null || particleTypes == null || !entityIn.sc_bound) return;
+        slopcraft.forge.Engine.particleOp(2, entityIn.world, 0, 0, 0, entityIn.sc_id, particleTypes.getParticleID(), lifetime);
+    }
 
-    /** a vanilla particle type: the engine's particle system spawns it */
+    /** a particle type: a mod's registered factory makes it (and it joins the effects, as vanilla's does), a vanilla
+     *  type the engine's particle system spawns */
     public Particle spawnEffectParticle(int particleId, double x, double y, double z, double xSpeed, double ySpeed, double zSpeed,
                                         int... parameters) {
+        IParticleFactory factory = particleTypes.get(particleId);
+        if (factory != null) {
+            Particle p = factory.createParticle(particleId, this.world, x, y, z, xSpeed, ySpeed, zSpeed, parameters);
+            if (p != null) addEffect(p);
+            return p;
+        }
         net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getMinecraft();
         if (mc.world == null) return null;
         int param = 0;
@@ -67,7 +81,9 @@ public class ParticleManager {
         }
     }
 
-    /** the world pass: vanilla's layers 0 (the particle sheet) and 1 (the block atlas), camera-facing quads */
+    /** the world pass (slopcraft.forge.client.Draw, after renderLitParticles as EntityRenderer has it): vanilla's
+     *  layers 0 (the particle sheet), 1 (the block atlas) and 2 (the particle sheet), each with the particles that
+     *  disable the depth mask first, camera-facing quads */
     public synchronized void renderParticles(Entity entityIn, float partialTicks) {
         if (particles.isEmpty() || entityIn == null) return;
         float rx = MathHelper.cos(entityIn.rotationYaw * 0.017453292F);
@@ -75,36 +91,69 @@ public class ParticleManager {
         float ryz = -rz * MathHelper.sin(entityIn.rotationPitch * 0.017453292F);
         float rxy = rx * MathHelper.sin(entityIn.rotationPitch * 0.017453292F);
         float rxz = MathHelper.cos(entityIn.rotationPitch * 0.017453292F);
+        Particle.cameraViewDir = entityIn.getLook(partialTicks);
         GlStateManager.enableBlend();
         GlStateManager.blendFunc(770, 771);
         GlStateManager.alphaFunc(516, 0.003921569F);
-        GlStateManager.depthMask(false);
-        for (int layer = 0; layer < 2; layer++) {
-            boolean any = false;
-            for (Particle p : particles) if (p.getFXLayer() == layer) { any = true; break; }
-            if (!any) continue;
-            net.minecraft.client.Minecraft.getMinecraft().getTextureManager()
-                .bindTexture(layer == 0 ? PARTICLE_TEXTURES : net.minecraft.client.renderer.texture.TextureMap.LOCATION_BLOCKS_TEXTURE);
-            Tessellator t = Tessellator.getInstance();
-            BufferBuilder b = t.getBuffer();
-            b.begin(7, net.minecraft.client.renderer.vertex.DefaultVertexFormats.PARTICLE_POSITION_TEX_COLOR_LMAP);
-            for (Particle p : particles) {
-                if (p.getFXLayer() != layer) continue;
-                try { p.renderParticle(b, entityIn, partialTicks, rx, rxz, rz, ryz, rxy); } catch (Throwable ignored) {}
+        for (int layer = 0; layer < 3; layer++) {
+            for (int j = 0; j < 2; j++) {
+                boolean any = false;
+                for (Particle p : particles) if (p.getFXLayer() == layer && (p.shouldDisableDepth() ? 0 : 1) == j) { any = true; break; }
+                if (!any) continue;
+                GlStateManager.depthMask(j == 1);
+                net.minecraft.client.Minecraft.getMinecraft().getTextureManager()
+                    .bindTexture(layer == 1 ? net.minecraft.client.renderer.texture.TextureMap.LOCATION_BLOCKS_TEXTURE : PARTICLE_TEXTURES);
+                GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
+                Tessellator t = Tessellator.getInstance();
+                BufferBuilder b = t.getBuffer();
+                b.begin(7, net.minecraft.client.renderer.vertex.DefaultVertexFormats.PARTICLE_POSITION_TEX_COLOR_LMAP);
+                for (Particle p : particles) {
+                    if (p.getFXLayer() != layer || (p.shouldDisableDepth() ? 0 : 1) != j) continue;
+                    try { p.renderParticle(b, entityIn, partialTicks, rx, rxz, rz, ryz, rxy); } catch (Throwable ignored) { }
+                }
+                t.draw();
             }
-            t.draw();
         }
         GlStateManager.depthMask(true);
         GlStateManager.disableBlend();
         GlStateManager.alphaFunc(516, 0.1F);
     }
 
-    public void renderLitParticles(Entity entityIn, float partialTick) {}
+    /** vanilla's: the particles of layer 3 (a mod's that draw themselves, with their own texture and state) */
+    public synchronized void renderLitParticles(Entity entityIn, float partialTick) {
+        if (particles.isEmpty() || entityIn == null) return;
+        float f3 = MathHelper.cos(entityIn.rotationYaw * 0.017453292F);
+        float f4 = MathHelper.sin(entityIn.rotationYaw * 0.017453292F);
+        float f5 = -f4 * MathHelper.sin(entityIn.rotationPitch * 0.017453292F);
+        float f6 = f3 * MathHelper.sin(entityIn.rotationPitch * 0.017453292F);
+        float f7 = MathHelper.cos(entityIn.rotationPitch * 0.017453292F);
+        BufferBuilder b = Tessellator.getInstance().getBuffer();
+        for (int j = 0; j < 2; j++)
+            for (Particle p : particles) {
+                if (p.getFXLayer() != 3 || (p.shouldDisableDepth() ? 0 : 1) != j) continue;
+                try { p.renderParticle(b, entityIn, partialTick, f3, f7, f4, f5, f6); } catch (Throwable ignored) { }
+            }
+    }
 
     public synchronized void clearEffects(World worldIn) { this.world = worldIn; particles.clear(); }
 
-    public void addBlockDestroyEffects(BlockPos pos, IBlockState state) {}
-    public void addBlockHitEffects(BlockPos pos, EnumFacing side) {}
-    public void addBlockHitEffects(BlockPos pos, net.minecraft.util.math.RayTraceResult target) {}
+    /** Forge's: the block's own addDestroyEffects first, else vanilla's digging particles (the engine's) */
+    public void addBlockDestroyEffects(BlockPos pos, IBlockState state) {
+        if (pos == null || state == null || this.world == null) return;
+        if (state.getBlock().isAir(state, this.world, pos) || state.getBlock().addDestroyEffects(this.world, pos, this)) return;
+        int id = net.minecraft.block.Block.getStateId(state);
+        slopcraft.forge.Engine.particleOp(0, this.world, pos.getX(), pos.getY(), pos.getZ(), (id & 4095) << 4 | (id >> 12 & 15), 0, 0);
+    }
+    /** vanilla's digging particle on the face being hit (the engine's) */
+    public void addBlockHitEffects(BlockPos pos, EnumFacing side) {
+        if (pos == null || side == null || this.world == null) return;
+        slopcraft.forge.Engine.particleOp(1, this.world, pos.getX(), pos.getY(), pos.getZ(), side.getIndex(), 0, 0);
+    }
+    /** Forge's: the block's own addHitEffects first */
+    public void addBlockHitEffects(BlockPos pos, net.minecraft.util.math.RayTraceResult target) {
+        if (pos == null || target == null || this.world == null) return;
+        IBlockState state = this.world.getBlockState(pos);
+        if (state != null && !state.getBlock().addHitEffects(state, this.world, target, this)) addBlockHitEffects(pos, target.sideHit);
+    }
     public synchronized String getStatistics() { return String.valueOf(particles.size()); }
 }

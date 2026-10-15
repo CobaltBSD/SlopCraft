@@ -1,6 +1,7 @@
 /* blocks_terrain.c - natural terrain and simple building blocks (stone, dirt, ores, logs, leaves, falling
  * blocks, ...) ported from net.minecraft.block, plus shared drop/attach helpers. */
 #include "blocks_internal.h"
+#include <stdlib.h>
 #include "mods.h"   /* a Forge block's own dropBlockAsItemWithChance */
 
 void entity_spawn_falling_block(World *w, double x, double y, double z, BState s);
@@ -92,7 +93,7 @@ void block_spawn_as_entity(World *w, int x, int y, int z, ItemStack st) {
     world_spawn_item(w, x + dx, y + dy, z + dz, st);
 }
 
-static ItemStack mkstack(int id, int damage) { ItemStack st = {id, 1, damage, NULL, 0}; return st; }
+static ItemStack mkstack(int id, int damage) { ItemStack st = {id, 1, damage, NULL, 0, 0}; return st; }
 
 static int mh_get_int(JRandom *r, int lo, int hi) { return lo >= hi ? lo : lo + jr_next_int_n(r, hi - lo + 1); }
 
@@ -134,6 +135,9 @@ void block_drop_as_item(const Block *b, World *w, int x, int y, int z, BState s,
 
 /* Block.dropBlockAsItemWithChance and its overrides; explosions pass chance 1/size and fortune 0
  * (Explosion.doExplosionB), everything else goes through block_drop_as_item with chance 1. */
+static __thread Entity *t_harvester;
+void block_set_harvester(Entity *player) { t_harvester = player; }
+
 void block_drop_as_item_with_chance(const Block *b, World *w, int x, int y, int z, BState s, float chance, int fortune) {
     if (w->is_remote) return;
     {
@@ -181,6 +185,24 @@ void block_drop_as_item_with_chance(const Block *b, World *w, int x, int y, int 
         return;
     }
     int n = b->cls->quantity_dropped(b, s, fortune, &w->rand);
+    if (mods_listened(MOD_EV_HARVEST_DROPS)) {
+        /* Forge's dropBlockAsItemWithChance: the drops made first (getDrops), offered to HarvestDropsEvent with the
+         * chance, and only then each one's draw against the chance */
+        ItemStack *drops = n > 0 ? xmalloc(sizeof *drops * (size_t)n) : NULL;
+        int nd = 0;
+        float ch = chance;
+        for (int i = 0; i < n; i++) {
+            int item = b->cls->item_dropped(b, s, &w->rand, fortune);
+            if (item > 0) drops[nd++] = mkstack(item, b->cls->damage_dropped(b, s));
+        }
+        mods_event_harvest_drops(w, x, y, z, s, t_harvester, fortune, 0, &ch, &drops, &nd);
+        for (int i = 0; i < nd; i++) {
+            if (jr_next_float(&w->rand) <= ch) block_spawn_as_entity(w, x, y, z, drops[i]);
+            else stack_free(&drops[i]);
+        }
+        free(drops);
+        n = 0;
+    }
     for (int i = 0; i < n; i++) {
         if (!(jr_next_float(&w->rand) <= chance)) continue;
         int item = b->cls->item_dropped(b, s, &w->rand, fortune);
@@ -911,9 +933,9 @@ static void magma_tick(const Block *b, World *w, int x, int y, int z, BState s, 
     world_set_air(w, x, y + 1, z);
     float pitch = 2.6f + (jr_next_float(&w->rand) - jr_next_float(&w->rand)) * 0.8f;
     world_play_sound(w, NULL, x + 0.5, y + 0.5, z + 0.5, "block.fire.extinguish", SOUND_CAT_BLOCKS, 0.5f, pitch);
-    for (int i = 0; i < 8; i++) /* WorldServer.spawnParticle(count 8, offsets .5/.25/.5, speed 0) as expanded by the client */
-        world_spawn_particle(w, PT_SMOKE_LARGE, x + 0.5 + jr_next_gaussian(&w->rand) * 0.5, y + 1.25 + jr_next_gaussian(&w->rand) * 0.25,
-                             z + 0.5 + jr_next_gaussian(&w->rand) * 0.5, 0, 0, 0, 0);
+    /* ((WorldServer)world).spawnParticle(SMOKE_LARGE, above + (0.5, 0.25, 0.5), 8, 0.5, 0.25, 0.5, 0.0): one packet;
+     * each client spreads the eight from its own Random */
+    world_server_particles(w, PT_SMOKE_LARGE, x + 0.5, y + 1.25, z + 0.5, 8, 0.5, 0.25, 0.5, 0.0, 0);
 }
 static const BlockClass CLS_MAGMA = {.java_name = "BlockMagma", .on_entity_walk = magma_walk, .update_tick = magma_tick};
 

@@ -7,6 +7,7 @@ package slopcraft.forge;
 import java.io.*;
 import java.util.*;
 import net.minecraftforge.fml.common.ModContainer;
+import net.minecraftforge.fml.common.ProgressManager;
 
 public final class Host {
     private Host() {}
@@ -86,6 +87,124 @@ public final class Host {
             log(1, "forge: " + (m != null ? "mod " + m.modid + ": " : "") + what + (m != null ? " (the mod stays loaded)" : ""));
             logThrowable(t);
         }
+        // a registry full under Forge's own limit (ForgeRegistry.add: "Invalid id 4096 - maximum id range exceeded."):
+        // FML halts the game there, and so does this once loading is over, rather than go on without the entry
+        for (Throwable c = t; c != null; c = c.getCause() == c ? null : c.getCause()) {
+            String msg = c.getMessage();
+            if (msg != null && msg.contains("maximum id range exceeded")) {
+                registryFull((m != null ? m.modid : "?") + ": " + msg);
+                break;
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------------ what stops the game after loading */
+
+    private static final List<String> SEVERE = new ArrayList<>();
+
+    /** a registry entry Forge's registry refused for want of ids: the game stops after loading (haltReport) */
+    static void registryFull(String what) {
+        synchronized (SEVERE) { if (SEVERE.size() < 32) SEVERE.add(what); }
+        log(2, "forge: " + what + " - the registry is full; the game will stop when loading is over, as FML halts it");
+    }
+
+    /** What FMLClientHandler shows instead of the main menu, or null: the lines of FML's GuiModsMissing (one mod
+     *  whose requirements are not met) or GuiMultipleModsErrored (several), ready to draw, after "missing"; or
+     *  "severe" and what made a registry overflow, which FML's haltGame turns into a crash report. Built when the C
+     *  side asks, once the language is loaded: the text is FML's own lines (fml.messages.*), in the game's language. */
+    public static String[] haltReport() {
+        try {
+            List<String> out = new ArrayList<>();
+            if (ModLoader.halted()) {
+                out.add("missing");
+                boolean many = ModLoader.MISSING.size() > 1;
+                if (many) {
+                    out.add(tr("fml.messages.mod.missing.dependencies.multiple", "Some mods are missing mods they depends on."));
+                    out.add(tr("fml.messages.mod.missing.dependencies.multiple.issues", "You must include the right dependencies for the following mods:"));
+                }
+                for (Map.Entry<SCModContainer, List<String[]>> e : ModLoader.MISSING.entrySet()) {
+                    String name = "\u00a7l" + e.getKey().getName() + "\u00a7r";
+                    out.add(many ? name + ":" : tr("fml.messages.mod.missing.dependencies.compatibility", "You must include the right dependencies for %s:", name));
+                    for (String[] x : e.getValue()) {
+                        SCModContainer had = ModLoader.byId(x[0]);
+                        String depName = had != null ? had.getName() : x[0];
+                        String reason = x[2].isEmpty() ? tr("fml.messages.mod.missing.dependencies.missing", "missing")
+                                                       : tr("fml.messages.mod.missing.dependencies.you.have", "you have %s", x[2]);
+                        String info = String.format("\u00a7l%s \u00a7r%s (%s)", depName, friendlyRange(x[1]), reason);
+                        out.add((many ? "  " : "") + (x[3].equals("1") ? tr("fml.messages.mod.missing.dependencies.requires", "Requires %s", info)
+                                                                         : tr("fml.messages.mod.missing.dependencies.compatible.with", "Only compatible with %s", info)));
+                    }
+                }
+                return out.toArray(new String[0]);
+            }
+            synchronized (SEVERE) {
+                if (SEVERE.isEmpty()) return null;
+                out.add("severe");
+                out.addAll(SEVERE);
+            }
+            return out.toArray(new String[0]);
+        } catch (Throwable t) {
+            logThrowable(t);
+            return null;
+        }
+    }
+
+    private static String tr(String key, String english, Object... args) {
+        String s = null;
+        try { if (net.minecraft.client.resources.I18n.hasKey(key)) s = net.minecraft.client.resources.I18n.format(key, args); }
+        catch (Throwable t) { s = null; }
+        return s != null ? s : String.format(english, args);
+    }
+
+    /** VersionRange.toStringFriendly: "[3.1.9,)" is "3.1.9 or above", as FML's GuiModsMissing says it */
+    static String friendlyRange(String range) {
+        String r = range == null ? "" : range.trim();
+        if (r.isEmpty()) return tr("fml.messages.version.restriction.any", "any");
+        if (!r.startsWith("[") && !r.startsWith("(")) return r;          // a recommended version: itself
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < r.length(); ) {
+            char open = r.charAt(i);
+            int close = -1;
+            for (int k = i + 1; k < r.length(); k++) if (r.charAt(k) == ']' || r.charAt(k) == ')') { close = k; break; }
+            if (close < 0) return r;
+            String body = r.substring(i + 1, close);
+            int comma = body.indexOf(',');
+            String lo = (comma < 0 ? body : body.substring(0, comma)).trim(), hi = (comma < 0 ? body : body.substring(comma + 1)).trim();
+            boolean li = open == '[', hiInc = r.charAt(close) == ']';
+            String one;
+            if (lo.isEmpty() && hi.isEmpty()) one = tr("fml.messages.version.restriction.any", "any");
+            else if (!lo.isEmpty() && !hi.isEmpty()) {
+                if (lo.equals(hi)) one = lo;
+                else if (li && hiInc) one = tr("fml.messages.version.restriction.bounded.inclusive", "between %s and %s (inclusive)", lo, hi);
+                else if (li) one = tr("fml.messages.version.restriction.bounded.upperexclusive", "%s or above, and below %s", lo, hi);
+                else if (hiInc) one = tr("fml.messages.version.restriction.bounded.lowerexclusive", "above %s, and %s or below", lo, hi);
+                else one = tr("fml.messages.version.restriction.bounded.exclusive", "between %s and %s (exclusive)", lo, hi);
+            } else if (!lo.isEmpty()) one = li ? tr("fml.messages.version.restriction.lower.inclusive", "%s or above", lo)
+                                               : tr("fml.messages.version.restriction.lower.exclusive", "above %s", lo);
+            else one = hiInc ? tr("fml.messages.version.restriction.upper.inclusive", "%s or below", hi)
+                             : tr("fml.messages.version.restriction.upper.exclusive", "below %s", hi);
+            if (b.length() > 0) b.append(", ");
+            b.append(one);
+            i = close + 1;
+            while (i < r.length() && (r.charAt(i) == ',' || r.charAt(i) == ' ')) i++;
+        }
+        return b.toString();
+    }
+
+    /* SC_TIMELOG (the C side's start-up marks): how long each part of the loading took on the Java side, and the
+     * heap after it (Runtime: used / committed) */
+    private static final boolean TIMELOG = System.getenv("SC_TIMELOG") != null;
+    private static long markTime;
+
+    static void mark(String what) {
+        if (!TIMELOG) return;
+        long now = System.nanoTime();
+        if (markTime != 0 && what != null) {
+            Runtime rt = Runtime.getRuntime();
+            log(0, String.format("startup: java: %s %d ms (heap %d / %d MB)", what, (now - markTime) / 1000000,
+                                 (rt.totalMemory() - rt.freeMemory()) >> 20, rt.totalMemory() >> 20));
+        }
+        markTime = now;
     }
 
     /* ------------------------------------------------------------------ lifecycle (called from C) */
@@ -93,6 +212,7 @@ public final class Host {
      *  Returns the number of mods loaded (0: nothing to do). */
     public static int boot(String gameDirPath, String rootPath) {
         clientThread = Thread.currentThread();
+        mark(null);
         try {
             gameDir = new File(gameDirPath);
             root = new File(rootPath);
@@ -101,19 +221,42 @@ public final class Host {
             try { Class.forName("slopcraft.forge.ModAccessTransformer").getMethod("install", File.class).invoke(null, new File(gameDir, "mods")); }
             catch (ClassNotFoundException e) { /* the loader-only shim */ }
             catch (Throwable t) { log(1, "forge: mod access transformers: " + t); }
+            mark("access transformers");
+            // FMLDeobfTweaker's remapper setup, the tables mods read (the full shim: slopcraft.forge.NotchNames)
+            try { Class.forName("slopcraft.forge.NotchNames").getMethod("fillRemapper").invoke(null); }
+            catch (ClassNotFoundException e) { /* the loader-only shim */ }
+            catch (Throwable t) { log(1, "forge: FMLDeobfuscatingRemapper: " + t); }
+            mark("deobfuscation tables");
+            // Minecraft.init, before Bootstrap.register: ImageIO reads a stream without a temporary file on disk for
+            // each image (a mod that decodes its sprites itself - IndustrialCraft's sheets - reads many)
+            try { javax.imageio.ImageIO.setUseCache(false); } catch (Throwable t) { /* a JRE without java.desktop */ }
             Registrar.importVanilla();
+            mark("vanilla's registries (Bootstrap)");
+            // Loader.loadMods: FML's "Loading" bar, the top one on the loading screen until loadingComplete
+            loadingBar = ProgressManager.push("Loading", 7);
+            loadingBar.step("Constructing Mods");
             int n = ModLoader.discover(new File(gameDir, "mods"));
-            if (n == 0) return 0;
+            mark("discovery");
+            if (n == 0) { loadingComplete(); return 0; }
+            // FMLClientHandler.beginMinecraftLoading: Loader.loadMods threw MissingModsException - no mod is
+            // constructed, the bus is shut down, and the error screen comes up once the game has loaded
+            if (ModLoader.halted()) { loadingComplete(); return ModLoader.MODS.size(); }
             // the engine's GL context, the mods' too from here on (the full shim: slopcraft.forge.client.GLBridge),
             // as Forge's mods find the display made before they are constructed
             glBridge("init");
             ModLoader.construct();
+            mark("construction");
+            loadingStep("Initializing mods Phase 1");
             ModLoader.preInit();
+            mark("pre-initialisation");
             ModLoader.registries();
+            mark("registry events");
+            loadingStep("Initializing Minecraft Engine");     // Loader.preinitializeMods
             return ModLoader.MODS.size();
         } catch (Throwable t) {
             log(1, "forge: mod loading failed");
             logThrowable(t);
+            loadingComplete();
             return -1;
         } finally {
             glBridge("settle");
@@ -127,32 +270,74 @@ public final class Host {
         catch (Throwable t) { log(1, "forge: GLBridge." + method + ": " + t); }
     }
 
-    /** After the resource reload (models, textures, sounds): init, IMC, postInit, load complete. */
+    private static ProgressManager.ProgressBar loadingBar;
+
+    /** Loader.loadMods / initializeMods: the next of the "Loading" bar's seven steps */
+    static void loadingStep(String message) {
+        if (loadingBar != null) loadingBar.step(message);
+    }
+
+    /** finishLoading ran ModLoader.finish, and its load complete (ModLoader.complete) is still to come */
+    private static boolean loadCompletePending;
+
+    /** Loader.loadingComplete (from FMLClientHandler.finishMinecraftLoading): FMLLoadCompleteEvent, then the
+     *  "Loading" bar is done. The C side calls it once the engine has baked the mods' models, the last of the
+     *  loading - so the mods' load complete meets the models baked, as under Forge. */
+    public static void loadingComplete() {
+        if (loadCompletePending) {
+            loadCompletePending = false;
+            mark(null);
+            try { ModLoader.complete(); mark("load complete"); } catch (Throwable t) { log(1, "forge: mod initialisation failed"); logThrowable(t); }
+            glBridge("settle");
+        }
+        if (loadingBar == null) return;
+        try { ProgressManager.pop(loadingBar); } catch (Throwable t) { logThrowable(t); }
+        loadingBar = null;
+    }
+
+    /** After the resource reload (models, textures, sounds): init, IMC, postInit (load complete: loadingComplete). */
     public static void finishLoading() {
         // the full shim's resource reload listeners (IReloadableResourceManager), before init as in vanilla
         try { Class.forName("slopcraft.forge.client.SCResourceManager").getMethod("reloadIfNeeded").invoke(null); }
         catch (ClassNotFoundException e) { /* the loader-only shim has none */ }
         catch (Throwable t) { log(1, "forge: resource reload listeners: " + t); }
-        try { ModLoader.finish(); } catch (Throwable t) { log(1, "forge: mod initialisation failed"); logThrowable(t); }
+        if (ModLoader.halted()) return;       // FMLClientHandler.finishMinecraftLoading: hasError, nothing to do
+        mark(null);
+        try { ModLoader.finish(); loadCompletePending = true; mark("recipes, init, IMC, post-init"); } catch (Throwable t) { log(1, "forge: mod initialisation failed"); logThrowable(t); }
         glBridge("settle");
     }
 
-    /** One line per mod for the Mods screen: modid \t name \t version \t authors \t description \t url \t state */
+    /** a free-text field of a mod line: no tabs, and its line breaks as U+001E (the Mods screen turns them back) */
+    private static String field(Object o) {
+        return o == null ? "" : String.valueOf(o).replace("\r\n", "\n").replace('\t', ' ').replace('\n', '\u001e');
+    }
+
+    /** One line per mod for the Mods screen (GuiModList's info panel):
+     *  modid \t name \t version \t authors \t description \t url \t state \t file
+     *  \t credits \t logoFile \t displayVersion \t parent \t autogenerated (1 when there was no mcmod.info) */
     public static String[] modList() {
         List<String> out = new ArrayList<>();
         // a coremod's own container (MixinBooter's) is in FML's mod list too
         for (ModContainer c : ModLoader.foreignContainers()) {
             try {
                 File src = c.getSource();
-                out.add(c.getModId() + "\t" + c.getName() + "\t" + c.getVersion() + "\t\t" + String.valueOf(c.getMetadata() == null ? "" : c.getMetadata().description).replace('\t', ' ').replace('\n', ' ')
-                        + "\t\tloaded\t" + (src == null ? "" : src.getName()));
+                net.minecraftforge.fml.common.ModMetadata md = c.getMetadata();
+                out.add(c.getModId() + "\t" + field(c.getName()) + "\t" + field(c.getVersion()) + "\t" + (md == null ? "" : field(md.getAuthorList()))
+                        + "\t" + (md == null ? "" : field(md.description)) + "\t" + (md == null ? "" : field(md.url)) + "\tloaded\t" + (src == null ? "" : src.getName())
+                        + "\t" + (md == null ? "" : field(md.credits)) + "\t" + (md == null ? "" : field(md.logoFile)) + "\t" + field(c.getDisplayVersion())
+                        + "\t" + (md == null ? "" : field(md.parent)) + "\t" + (md == null || md.autogenerated ? "1" : "0"));
             } catch (Throwable t) { /* a container that cannot describe itself is left off the list */ }
         }
         for (SCModContainer m : ModLoader.MODS) {
-            String state = m.disabled ? "errored: " + m.error : "loaded";
+            String state = m.disabled ? "errored: " + m.error
+                           : ModLoader.MISSING.containsKey(m) ? "errored: requires mods that are not installed (see the log)"
+                           : ModLoader.halted() ? "not loaded: another mod's requirements are not met" : "loaded";
             String desc = m.metadata.description;
-            if (!m.disabled && m.errors > 0) desc = m.errors + " error(s) in its code (see the log), the first: " + m.firstError + ". " + desc;
-            out.add(m.modid + "\t" + m.getName() + "\t" + m.getVersion() + "\t" + m.metadata.getAuthorList() + "\t" + desc.replace('\t', ' ').replace('\n', ' ') + "\t" + m.metadata.url + "\t" + state + "\t" + (m.source == null ? "" : m.source.getName()));
+            if (!m.disabled && m.errors > 0) desc = m.errors + " error(s) in its code (see the log), the first: " + m.firstError + ".\n\n" + desc;
+            out.add(m.modid + "\t" + field(m.getName()) + "\t" + field(m.getVersion()) + "\t" + field(m.metadata.getAuthorList()) + "\t" + field(desc)
+                    + "\t" + field(m.metadata.url) + "\t" + field(state) + "\t" + (m.source == null ? "" : m.source.getName())
+                    + "\t" + field(m.metadata.credits) + "\t" + field(m.metadata.logoFile) + "\t" + field(m.getDisplayVersion())
+                    + "\t" + field(m.metadata.parent) + "\t" + (m.metadata.autogenerated ? "1" : "0"));
         }
         return out.toArray(new String[0]);
     }

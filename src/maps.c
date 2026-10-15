@@ -4,6 +4,7 @@
 #include "entity.h"
 #include "gen_biome.h"   /* gen_provider_biomes, biome_get (ItemMap.renderBiomePreviewMap) */
 #include "server.h"      /* server_player_name: map decorations are keyed by it */
+#include "stats.h"       /* stat.useItem of the empty map and the books */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -185,14 +186,17 @@ typedef struct MapInfo {
 } MapInfo;
 
 static MapInfo *map_info(MapData *d, Player *p, int create) {
-    for (MapInfo *i = d->infos; i; i = i->next) if (i->player == p) return i;
+    MapInfo **tail = (MapInfo **)&d->infos;
+    for (MapInfo *i = d->infos; i; i = i->next) {
+        if (i->player == p) return i;
+        tail = &i->next;
+    }
     if (!create) return NULL;
-    MapInfo *i = xcalloc(1, sizeof *i);
+    MapInfo *i = xcalloc(1, sizeof *i);   /* playersHashMap.put + playersArrayList.add: appended */
     i->player = p;
     i->dirty = 1;
     i->max_x = i->max_y = 127;
-    i->next = d->infos;
-    d->infos = i;
+    *tail = i;
     return i;
 }
 
@@ -683,8 +687,10 @@ void maps_update_map_data(World *w, Entity *viewer, MapData *d) {
             int bl2 = n9 * n9 + n10 * n10 > (n6 - 2) * (n6 - 2);
             int n11 = (xc / n + i - 64) * n;
             int n12 = (zc / n + j - 64) * n;
-            Chunk *c = world_get_chunk_if_loaded(w, n11 >> 4, n12 >> 4);
-            if (!c) continue;   /* vanilla's server getChunk would load/generate; unloaded chunks are skipped here */
+            /* World.getChunk: a server world loads the chunk, or generates and populates it (ChunkProviderServer.provideChunk);
+             * a world without a generator has only what it was sent (ChunkEmpty is skipped) */
+            Chunk *c = w->generator ? world_get_chunk(w, n11 >> 4, n12 >> 4) : world_get_chunk_if_loaded(w, n11 >> 4, n12 >> 4);
+            if (!c) continue;
             /* multiset of map colours with counts, first-inserted wins ties */
             int counts[64] = {0};
             unsigned char order[64];
@@ -764,18 +770,42 @@ static int player_has_stack(Player *p, const ItemStack *st) {   /* InventoryPlay
 }
 
 
-void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st) {
+static const char *player_key(Player *p) {
     /* the decoration key is the player's own name (MapData.mapDecorations is keyed by it), so two players
      * carrying the same map each get their own marker rather than moving one another's */
     const char *key = server_player_name(&p->e);
-    if (!key) key = PLAYER_NAME;
-    d->has_player_info = 1;
-    int has = player_has_stack(p, st);
-    if (!has) deco_remove(d, key);
-    /* item frames are not tracked (no FRAME markers) */
-    if (p->e.isDead || !has) d->has_player_info = 0;
-    else if (w->dimension == d->dimension && d->tracking_position)
-        update_decorations(d, MAPDECO_PLAYER, w, key, p->e.posX, p->e.posZ, (double)p->e.rotationYaw);
+    return key ? key : PLAYER_NAME;
+}
+
+/* MapData.updateVisiblePlayers(player, mapStack): the player gets a MapInfo; every player of the list that is alive
+ * and carries the stack (or, for a framed stack, every one) keeps it and - for a carried stack, in the map's
+ * dimension, with tracking on - has its marker moved, the rest are dropped; a framed stack adds the green
+ * "frame-<entity id>" marker at the frame's block, turned by its facing. frame is the EntityItemFrame the stack
+ * hangs in (ItemStack.isOnItemFrame), NULL for a carried one. */
+void maps_update_visible_players(World *w, Player *p, MapData *d, const ItemStack *st, const Entity *frame) {
+    map_info(d, p, 1);
+    if (!player_has_stack(p, st)) deco_remove(d, player_key(p));
+    for (MapInfo **q = (MapInfo **)&d->infos; *q;) {
+        MapInfo *i = *q;
+        Player *o = i->player;
+        if (!o->e.isDead && (player_has_stack(o, st) || frame)) {
+            if (!frame && o->e.world && o->e.world->dimension == d->dimension && d->tracking_position)
+                update_decorations(d, MAPDECO_PLAYER, o->e.world, player_key(o), o->e.posX, o->e.posZ, (double)o->e.rotationYaw);
+            q = &i->next;
+        } else {
+            *q = i->next;
+            free(i);
+        }
+    }
+    d->has_player_info = map_info(d, p, 0) != NULL;
+    if (frame && d->tracking_position) {
+        char key[32];
+        int face = entity_get_int(frame, "hanging.facing", FACE_SOUTH);
+        int h = face == FACE_SOUTH ? 0 : face == FACE_WEST ? 1 : face == FACE_NORTH ? 2 : 3;   /* getHorizontalIndex */
+        snprintf(key, sizeof key, "frame-%d", frame->id);
+        update_decorations(d, MAPDECO_FRAME, w, key, (double)entity_get_int(frame, "hanging.x", 0),
+                           (double)entity_get_int(frame, "hanging.z", 0), (double)(h * 90));
+    }
     Nbt *list = st->tag ? nbt_get(st->tag, "Decorations") : NULL;
     if (list && list->type == TAG_LIST) {
         for (int i = 0; i < list->count; i++) {
@@ -802,11 +832,13 @@ static void nbt_remove_child(Nbt *c, const char *name) {
 
 static int is_numeric_tag(const Nbt *t) { return t && t->type >= TAG_BYTE && t->type <= TAG_DOUBLE; }
 
+/* ItemMap.onCreated (ItemStack.onCrafting, when the crafted map is taken): map_scale_direction scales it, else
+ * map_tracking_position turns tracking on; either way a new map id */
 void maps_on_crafted(World *w, ItemStack *st) {
-    if (!w || stack_empty(st) || st->id != ITEM_FILLED_MAP || !st->tag) return;
+    if (!w || w->is_remote || stack_empty(st) || st->id != ITEM_FILLED_MAP || !st->tag) return;
     Nbt *dir = nbt_get(st->tag, "map_scale_direction");
     if (is_numeric_tag(dir)) {
-        int n = (int)(dir->type >= TAG_FLOAT ? (int)dir->v.d : dir->v.i);
+        int n = dir->type >= TAG_FLOAT ? floor_i(dir->v.d) : (int)dir->v.i;   /* getInteger: floor of a float */
         MapData *old = maps_data_for_stack(w, st);   /* ItemMap.scaleMap */
         st->damage = maps_unique_id(w);
         if (old) {
@@ -838,12 +870,21 @@ void maps_on_crafted(World *w, ItemStack *st) {
     }
 }
 
+/* ItemMap.onUpdate */
 static void map_on_update(World *w, Player *p, ItemStack *st, int selected) {
-    maps_on_crafted(w, st);
     MapData *d = maps_data_for_stack(w, st);
     if (!d) return;
-    maps_update_visible_players(w, p, d, st);
+    maps_update_visible_players(w, p, d, st, NULL);
     if (selected || st == &p->offhand) maps_update_map_data(w, &p->e, d);
+}
+
+/* EntityItemFrame.removeFrameFromMap: the frame's marker leaves the map */
+void maps_frame_removed(World *w, ItemStack *st, int frame_entity_id) {
+    if (!w || w->is_remote || stack_empty(st) || st->id != ITEM_FILLED_MAP) return;
+    MapData *d = maps_data_for_stack(w, st);
+    char key[32];
+    snprintf(key, sizeof key, "frame-%d", frame_entity_id);
+    if (d) deco_remove(d, key);
 }
 
 void maps_tick_player(Player *p) {
@@ -878,6 +919,7 @@ void maps_apply_packet(World *w, int id, int scale, int tracking, const uint8_t 
 
 /* ================================================================== item hooks */
 void book_open(Player *p, int hand, int is_unsigned);   /* gui_book.c */
+void sv_send_open_book(ServerPlayer *sp, int hand, int resolved_main);   /* server_send.c */
 
 int item_extra_right_click(const Item *it, World *w, Entity *player, int hand) {
     if (!it || !player || player->kind != ENT_PLAYER || !player->player) return 0;
@@ -897,15 +939,29 @@ int item_extra_right_click(const Item *it, World *w, Entity *player, int hand) {
         if (!player_add_item(p, &copy) || copy.count > 0) player_toss_stack(p, map, 0);
         else stack_free(&map);
         stack_free(&copy);
+        /* counted only here: the last empty map turned into the filled one returned before addStat */
+        stat_use_item(player, ITEM_EMPTY_MAP);
         return 1;
     }
-    case ITEM_WRITABLE_BOOK:
-        book_open(p, hand, 1);
+    case ITEM_WRITABLE_BOOK: {
+        /* EntityPlayer.openBook: EntityPlayerSP shows the editor; EntityPlayerMP does nothing for a writable book */
+        ServerPlayer *sp = w->is_remote ? NULL : sv_player_of(player);
+        if (!sp) book_open(p, hand, 1);
+        stat_use_item(player, ITEM_WRITABLE_BOOK);
         return 1;
-    case ITEM_WRITTEN_BOOK:
-        if (!w->is_remote) book_resolve(held);
-        book_open(p, hand, 0);
+    }
+    case ITEM_WRITTEN_BOOK: {
+        /* ItemWrittenBook.onItemRightClick: the server resolves the pages and EntityPlayerMP.openBook sends MC|BOpen,
+         * which is what opens the screen on the client (EntityPlayerSP.openBook does nothing for a written book).
+         * A world no server serves opens it here. */
+        if (w->is_remote) return 1;
+        int resolved = book_resolve(held, player);
+        ServerPlayer *sp = sv_player_of(player);
+        if (sp) sv_send_open_book(sp, hand, resolved && hand == 0);
+        else book_open(p, hand, 0);
+        stat_use_item(player, ITEM_WRITTEN_BOOK);
         return 1;
+    }
     default:
         return 0;
     }
