@@ -24,7 +24,7 @@ SlopCraft supports an "UltraFPS" mode which can be enabled using a command-line 
 ## Optimization
 SlopCraft is intended for x86_64 platforms and shall be optimized utilizing the following:
 - Multithreading/parallelism
-- Assembly-level optimizations where acceptable
+- Assembly-level optimizations where acceptable (x86_64)
 - Optimized third-party libraries
 - OpenGL/shader optimizations
 
